@@ -2,12 +2,13 @@ import assert from 'node:assert/strict';
 import {readFile,writeFile,mkdir} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
+import {extractBetween,extractValue} from './source-extract.mjs';
 
 export async function instanceSplineCPUChecks(){
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[],timings=[],check=(name,fn)=>{fn();checks.push({name,pass:true});};
  try{
   const supported=new Set(['cube','spline','extrude','sweep','lathe','spline_patch']),nodes=[],children=id=>nodes.filter(n=>n.parent===id),objectReference=ref=>nodes.find(n=>n.id===ref||n.nativeHash===ref||n.name===ref);
-  const start=html.indexOf('  function inputNode('),end=html.indexOf('  function addGenerator(',start),api=Function('nodes','children','objectReference','supported','solids','generators','node',html.slice(start,end)+';return {splineSources,dependencyValid,inputNode,generatorSources,consumesInput};')(nodes,children,objectReference,supported,new Set(['cube']),new Set(['extrude','sweep','lathe','spline_patch']),id=>nodes.find(n=>n.id===id));
+  const api=Function('nodes','children','objectReference','supported','solids','generators','node',extractBetween(html,'function inputNode(','function addGenerator(')+';return {splineSources,dependencyValid,inputNode,generatorSources,consumesInput};')(nodes,children,objectReference,supported,new Set(['cube']),new Set(['extrude','sweep','lathe','spline_patch']),id=>nodes.find(n=>n.id===id));
   const add=(id,type,parent=null,object)=>{const n={id,nativeHash:'h'+id,name:id,type,parent,params:{object}};nodes.push(n);return n;};
   const stock=add('stock','group'),source=add('source','spline','stock'),copy=add('copy','instance',null,'hsource'),extrude=add('ex','extrude'),second=add('second','instance',null,'hcopy');
   check('Direct spline, Instance and nested Instance retain one authored cage',()=>{assert.equal(api.splineSources(source)[0].node,source);assert.deepEqual(api.splineSources(copy).map(r=>[r.node.id,r.instances.map(n=>n.id)]),[['source',['copy']]]);assert.deepEqual(api.splineSources(second).map(r=>[r.node.id,r.instances.map(n=>n.id)]),[['source',['second','copy']]]);assert.equal(nodes.filter(n=>n.type==='spline').length,1);});
@@ -23,8 +24,8 @@ export async function instanceSplineCPUChecks(){
   check('Other cage generator resolution is unchanged',()=>assert.deepEqual(api.splineSources(solid).map(r=>r.node.id),['solid']));
   const mixedCopy=add('mixedCopy','instance',null,'hmixed');
   check('Mixed group Instance filters each leaf without duplicating or losing occurrence frames',()=>assert.deepEqual(api.splineSources(mixedCopy,[],new Set(),true).map(r=>[r.node.id,r.instances.map(n=>n.id)]),[['profile',['mixedCopy']]]));
-  const FM=Function('return '+html.slice(html.indexOf('const FM=')+9,html.indexOf('\n    })();',html.indexOf('const FM='))+11))(),worlds=new Map(),pivots=new Map();
-  const functions=html.slice(html.indexOf('    function instanceSourceFrame('),html.indexOf('    function instanceCreationFrame(')),math=Function('FM','objectWorld','objectPivot','objectReference','objectRelativeFrame',functions+';return {splineOccurrenceFrame,splineOccurrencePivot};')(FM,h=>worlds.get(h)||FM.I(),h=>pivots.get(h)||FM.I(),objectReference,(from,to)=>FM.mul(FM.inv(worlds.get(to)||FM.I()),worlds.get(from)||FM.I())),near=(a,b)=>assert.ok(a.every((v,i)=>Math.abs(v-b[i])<1e-8),JSON.stringify({a:[...a],b:[...b]}));
+  const FM=Function('return ('+extractValue(html,'const FM=')+')')(),worlds=new Map(),pivots=new Map();
+  const functions=extractBetween(html,'function instanceSourceFrame(','function instanceCreationFrame('),math=Function('FM','objectWorld','objectPivot','objectReference','objectRelativeFrame',functions+';return {splineOccurrenceFrame,splineOccurrencePivot};')(FM,h=>worlds.get(h)||FM.I(),h=>pivots.get(h)||FM.I(),objectReference,(from,to)=>FM.mul(FM.inv(worlds.get(to)||FM.I()),worlds.get(from)||FM.I())),near=(a,b)=>assert.ok(a.every((v,i)=>Math.abs(v-b[i])<1e-8),JSON.stringify({a:[...a],b:[...b]}));
   worlds.set('hsource',FM.translation([4800,200,30]));pivots.set('hsource',FM.translation([5,7,0]));worlds.set('hcopy',FM.translation([120,230,340]));worlds.set('hex',FM.translation([-10,20,30]));
   check('Source stock placement cancels, authored source pivot stays at occurrence origin',()=>{const m=math.splineOccurrenceFrame('hsource','hex',[copy]);near(FM.point(m,[5,7,0]),[130,210,310]);near(FM.point(m,[15,27,0]),[140,230,310]);});
   const shear=FM.I();shear[0]=-2;shear[4]=.4;shear[5]=3;shear[10]=.5;shear.set([120,230,340],12);worlds.set('hcopy',shear);

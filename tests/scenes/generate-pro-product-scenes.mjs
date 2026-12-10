@@ -6,6 +6,7 @@ import {readFile, writeFile, mkdir} from 'node:fs/promises';
 import {createHash, webcrypto} from 'node:crypto';
 import {dirname, resolve, join} from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {extractBetween, extractScript, extractStatement} from '../source-extract.mjs';
 
 globalThis.crypto ??= webcrypto;
 export const MAX_TOTAL_BYTES = 2_000_000; // Decimal MB: stricter than two MiB.
@@ -40,9 +41,7 @@ export const PLANT_PRESETS = Object.freeze([
 ]);
 
 function between(source, first, last) {
-  const a = source.indexOf(first), b = source.indexOf(last, a + first.length);
-  assert(a >= 0 && b > a, 'Production extraction anchors changed: ' + first);
-  return source.slice(a, b);
+  return extractBetween(source, first, last);
 }
 
 let codecsPromise;
@@ -55,16 +54,14 @@ export function loadProductionCodecs() {
     const H = new Function('CompressionStream',
       between(html, 'function createFrameHashCodec(){', 'const FrameHash=createFrameHashCodec();') +
       '\nreturn createFrameHashCodec();')(undefined);
-    const kernel = html.match(/<script id="frame-spline-kernel"[^>]*>([\s\S]*?)<\/script>/);
-    assert(kernel, 'Missing production spline kernel');
-    const K = new Function(kernel[1] + '\nreturn FrameSplineKernel();')();
-    const definitionsSource = between(html, 'const approximation = ', '\nconst polygonGenerator=');
-    const boltLabels = html.match(/^const boltLabels = .+;$/m)?.[0];
-    assert(boltLabels, 'Missing production hardware labels');
+    const kernel = extractScript(html, 'frame-spline-kernel');
+    const K = new Function(kernel + '\nreturn FrameSplineKernel();')();
+    const definitionsSource = between(html, 'const approximation = ', 'const polygonGenerator=');
+    const boltLabels = extractStatement(html, 'const boltLabels =');
     const parameterSource = between(html, 'const FrameParameters=(()=>{', 'const FrameFields=(()=>{');
     const authorDataSource = between(html, 'const FrameAuthorData=(()=>{', 'const FrameParameters=(()=>{');
     const splineSource = between(html, 'function frameCellLoops(', '// The cubic kernel, workers and GPU pipelines are lazy');
-    const tagSource = between(html, 'const curvatureModes=', 'const materials = [{uid:');
+    const tagSource = extractStatement(html, 'const tagDefinitions =');
     const validatePhysics = between(html, 'function frameValidatePatchUV(', 'function frameAuthoring(');
     const validateAuthoring = between(html, 'function frameValidateMorphKeys(', 'function frameUIMaterialSlots(');
     // The only host stub is "no optional plugin is loaded". All schema/codec/

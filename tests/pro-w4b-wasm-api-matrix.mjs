@@ -12,6 +12,7 @@ import path from 'node:path';
 import {execFileSync} from 'node:child_process';
 import {Worker, isMainThread, parentPort, workerData} from 'node:worker_threads';
 import {loadFrameWasm} from '../native/wasm/frame_wasm_loader.mjs';
+import {extractStatement, findCode} from './source-extract.mjs';
 
 const ROOT = fileURLToPath(new URL('../', import.meta.url));
 const WASM_PATH = path.join(ROOT, 'wasm/frame-core.wasm');
@@ -452,9 +453,9 @@ async function auditContract({root, module, bytes, check}) {
   const noBrowserWrapper = actualApi.filter(name => !browserNames.has(name));
 
   const section = (startMarker,endMarker,label) => {
-    const start = html.indexOf(startMarker), end = start < 0 ? -1 : html.indexOf(endMarker,start + startMarker.length);
-    if (start < 0 || end < 0) throw Error(`Cannot locate ${label} boundaries`);
-    return {start,end,label,source:html.slice(start,end)};
+    const sHit = findCode(html, startMarker), eHit = sHit ? findCode(html, endMarker, sHit.end) : null;
+    if (!sHit || !eHit) throw Error(`Cannot locate ${label} boundaries`);
+    return {start:sHit.start,end:eHit.start,label,source:html.slice(sHit.start,eHit.start)};
   };
   const regions = [
     section('function FrameAffineSIMD(){','function frameBooleanProgress','embedded affine/STL SIMD'),
@@ -980,9 +981,10 @@ function buildIoEdgeCases() {
 
 
 async function auditBrowserWrappers({html,bytes,module,api,check}) {
-  const start=html.indexOf('const FrameWasmCore=(()=>{');
-  const end=html.indexOf('// A directional solid field',start);
-  assert(start>=0&&end>start,'Actual FrameWasmCore IIFE boundary');
+  const startHit=findCode(html,'const FrameWasmCore=(()=>{');
+  assert(startHit,'Actual FrameWasmCore IIFE boundary');
+  const start=startHit.start;
+  const wasmCoreSource=extractStatement(html,'const FrameWasmCore=(()=>{');
   const calls=[],instances=[];
   let hashBridge;
   const wasmFacade={...WebAssembly,compile:WebAssembly.compile,Module:WebAssembly.Module,
@@ -996,7 +998,7 @@ async function auditBrowserWrappers({html,bytes,module,api,check}) {
   const context=vm.createContext({WebAssembly:wasmFacade,TextEncoder,TextDecoder,performance,Date,
     fetch:async()=>({ok:true,status:200,headers:{get:()=> 'application/octet-stream'},arrayBuffer:async()=>Uint8Array.from(bytes).buffer}),
     FrameHash:{attachWasm(bridge){hashBridge=bridge;}}});
-  vm.runInContext(html.slice(start,end)+'\nglobalThis.actualFrameWasmCore=FrameWasmCore;',context,{timeout:5000});
+  vm.runInContext(wasmCoreSource+'\nglobalThis.actualFrameWasmCore=FrameWasmCore;',context,{timeout:5000});
   const browser=context.actualFrameWasmCore;
   assert(await browser.ready,'Actual browser wrapper must initialize real WASM');
   assert(hashBridge,'Actual browser HASH bridge attached');

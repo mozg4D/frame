@@ -2,9 +2,10 @@
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import {webcrypto} from 'node:crypto';
+import {extractBetween,extractStatement} from './source-extract.mjs';
 const id=i=>i.toString(16).padStart(32,'0');
-const line=(html,start)=>{const at=html.indexOf(start);assert.ok(at>=0,start);return html.slice(at,html.indexOf('\n',at));};
-const range=(html,a,b)=>{const at=html.indexOf(a),end=html.indexOf(b,at+a.length);assert.ok(at>=0&&end>at,a);return html.slice(at,end);};
+const line=(html,start)=>extractStatement(html,start);
+const range=(html,a,b)=>extractBetween(html,a,b);
 export function textureHistoryFixture(html){
  const no=()=>{},c={crypto:webcrypto,structuredClone,console,performance,TextEncoder,TextDecoder,Blob,Response,CompressionStream,DecompressionStream,Uint8Array,Uint32Array,Float32Array,Float64Array,Map,Set,
   materials:[{uid:id(1),name:'Default',h:0,s:0,l:50,emm:0,rough:50,metal:0,opac:100,bump:0}],frameDefaultMaterials:[{uid:id(1),name:'Default',h:0,s:0,l:50,emm:0,rough:50,metal:0,opac:100,bump:0}],nodes:[],selectionArea:'materials',selected:new Set(),selectedTags:new Set(),selectedTag:null,focusId:null,activeMaterial:0,materialAnchor:0,selectedMaterials:new Set([0]),materialSerial:0,materialThumbnails:new Map(),textureImages:new Map(),timelineFrame:0,timelineTotal:120,frameChannels:new Map(),frameChannelSelection:[],frameCurves:{context:[],selection:[],editing:false},undoStack:[],redoStack:[],frameUIUndoSequence:[],frameUIRedoSequence:[],frameUITransaction:0,frameBatchDepth:0,root:null,

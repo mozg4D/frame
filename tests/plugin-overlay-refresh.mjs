@@ -3,9 +3,10 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import {readFile} from 'node:fs/promises';
 import {fileURLToPath} from 'node:url';
+import {extractStatement,extractValue,hasCode,replaceCode} from './source-extract.mjs';
 
-const sourceLine=(source,prefix)=>{const line=source.split(/\r?\n/).find(line=>line.trimStart().startsWith(prefix));assert.ok(line,'Missing source seam: '+prefix);return line.trim();};
-function requestAttributesSource(source){const start=source.indexOf('requestAttributes:'),end=source.indexOf(',requestDraw:',start);assert.ok(start>=0&&end>start,'Missing plugin attribute refresh callback');return source.slice(start+'requestAttributes:'.length,end);}
+const sourceLine=(source,prefix)=>extractStatement(source,prefix);
+function requestAttributesSource(source){return extractValue(source,'requestAttributes:');}
 function harness(source,atomic){
  const draw=sourceLine(source,'function drawOverlays('),overlay=sourceLine(atomic,'function overlay()'),cancel=sourceLine(atomic,'function cancelPlacement()'),request=requestAttributesSource(source);
  return vm.runInNewContext(`(()=>{
@@ -36,17 +37,18 @@ export function pluginOverlayRefreshChecks(source,atomic){
  h.activate();h.refresh();check('Reactivation publishes pressed state through the same owner refresh',h.state().aria==='true');
  h.hide();h.refresh();check('An absent owner descriptor removes its previous overlay',h.state().aria===undefined);
  h.reset();h.withoutOverlay();h.refresh();check('Plugins without overlay hooks keep attribute refresh without overlay work',h.metrics.attributes===1&&h.metrics.nodeScans===0&&h.metrics.otherOverlays===0&&h.metrics.rebuilds===0);
- check('High-frequency plugin requestDraw remains unchanged',source.includes('requestDraw:()=>window.frameEngine?.draw(true)'));
+ check('High-frequency plugin requestDraw remains unchanged',hasCode(source,'requestDraw:()=>window.frameEngine?.draw(true)'));
  return checks;
 }
 export function pluginOverlayRefreshNegatives(source,atomic){
  const current=requestAttributesSource(source),old='()=>refreshAttributes(entry)';assert.notEqual(current,old);
- const stale=harness(source.replace('requestAttributes:'+current,'requestAttributes:'+old),atomic);stale.draw();stale.reset();stale.cancel();assert.equal(stale.state().placing,false);assert.equal(stale.state().aria,'true');
- assert.throws(()=>pluginOverlayRefreshChecks(source.replace('requestAttributes:'+current,'requestAttributes:'+old),atomic),/Working Atomic cancellation/);
+ const replaced=replaceCode(source,'requestAttributes:'+current,'requestAttributes:'+old);
+ const stale=harness(replaced,atomic);stale.draw();stale.reset();stale.cancel();assert.equal(stale.state().placing,false);assert.equal(stale.state().aria,'true');
+ assert.throws(()=>pluginOverlayRefreshChecks(replaced,atomic),/Working Atomic cancellation/);
  const mutations=[
-  ['Owner refresh cannot scan the scene Browser',s=>s.replace('if(!only)for(const n of nodes)','for(const n of nodes)')],
-  ['Owner refresh cannot visit unrelated overlays',s=>s.replace('for(const entry of only?[only]:entries.values())','for(const entry of entries.values())')],
-  ['The unchanged-descriptor DOM stamp cache must remain active',s=>s.replace('if(panel?.dataset.stamp===stamp)continue;','')]
+  ['Owner refresh cannot scan the scene Browser',s=>replaceCode(s,'if(!only)for(const n of nodes)','for(const n of nodes)')],
+  ['Owner refresh cannot visit unrelated overlays',s=>replaceCode(s,'for(const entry of only?[only]:entries.values())','for(const entry of entries.values())')],
+  ['The unchanged-descriptor DOM stamp cache must remain active',s=>replaceCode(s,'if(panel?.dataset.stamp===stamp)continue;','')]
  ];
  for(const [name,mutate]of mutations){const changed=mutate(source);assert.notEqual(changed,source,name);assert.throws(()=>pluginOverlayRefreshChecks(changed,atomic),undefined,name);}
  return ['Old requestAttributes leaves stale aria despite working cancellation',...mutations.map(([name])=>name)];

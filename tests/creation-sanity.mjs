@@ -2,12 +2,14 @@ import assert from 'node:assert/strict';
 import {readFile,writeFile,mkdir} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
+import {extractBetween,extractFunction,extractScript,extractValue,hasCode,replaceCode} from './source-extract.mjs';
 
 export async function creationSanityCPUChecks(){
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[],timings=[];
  const check=(name,fn)=>{fn();checks.push({name,pass:true});};
  try{
-  const K=Function('return ('+html.match(/<script id="frame-spline-kernel" type="text\/plain">([\s\S]*?)<\/script>/)[1]+')')()();
+  const kernelSource=extractScript(html,'frame-spline-kernel');
+  const K=Function('return ('+kernelSource+')')()();
   // Reference flank handles from the last working catalogue before the text fitter was removed.
   const flanks={GT2:[.170912322608,.137184018241,-.066731016709],GT3:[.291404400392,.202727689542,-.085288995661],GT5:[.549893187533,.399630604923,-.185752152822],H3M:[.327103268490,.220075309013,-.080043011169],H5M:[.603756502856,.392293008188,-.142576267574]};
   for(const [profile,expected] of Object.entries(flanks))check(profile+' pulley retains its fitted tooth flank',()=>{
@@ -15,8 +17,8 @@ export async function creationSanityCPUChecks(){
    const actual=[edge.ha[1],edge.hb[0],edge.hb[1]];
    assert.ok(edge.soft&&actual.every((value,i)=>Math.abs(value-expected[i])<1e-9),profile);
   });
-  const FM=Function('return '+html.slice(html.indexOf('const FM=')+9,html.indexOf('\n    })();',html.indexOf('const FM='))+11))();
-  const start=html.indexOf('    function splineCreationFrame('),end=html.indexOf('    function splinePlanePoint(',start),functions=html.slice(start,end);
+  const FM=Function('return ('+extractValue(html,'const FM=')+')')();
+  const functions=extractBetween(html,'function splineCreationFrame(','function splinePlanePoint(');
   const make=view=>Function('FM','frameViewKind','activeView',functions+';return {frame:splineCreationFrame,pivot:splineCreationPivot,initialize:initializeSplineCreation};')(FM,x=>x,view);
   const expected=[FM.unpack([1,0,0,0,0,1,0,-1,0,0,0,0]),FM.unpack([1,0,0,0,0,1,0,-1,0,0,0,0]),FM.I(),FM.unpack([0,0,-1,0,1,0,1,0,0,0,0,0])];
   for(const view of [0,1,2,3])check('View '+view+' keeps authored geometry plane and neutral origin',()=>{
@@ -45,7 +47,7 @@ export async function creationSanityCPUChecks(){
    else {const bottom=Object.values(data.vertices).filter(p=>p[1]===0);assert.ok(bottom.length>=4);close([0,1,2].map(k=>bottom.reduce((n,p)=>n+p[k],0)/bottom.length),[0,0,0]);}
   });
   // The mounting changes are translations only: retain topology, tangent vectors and every cubic sample.
-  const kernelSource=html.match(/<script id="frame-spline-kernel" type="text\/plain">([\s\S]*?)<\/script>/)[1],offsetSource="const offset=e===\"square\"?[n.w,n.h,0]:e===\"cube\"?[n.sizeX??n.size,n.sizeY??n.size,n.sizeZ??n.size]:e===\"cylinder\"||e===\"tube\"?[0,n.height,0]:null;if(offset)for(const p of Object.values(data.vertices))for(let k=0;k<3;k++)p[k]+=.5*Math.max(0,+offset[k]||0);";assert.ok(kernelSource.includes(offsetSource));const legacy=Function('return ('+kernelSource.replace(offsetSource,'')+')')()();
+  const offsetSource="const offset=e===\"square\"?[n.w,n.h,0]:e===\"cube\"?[n.sizeX??n.size,n.sizeY??n.size,n.sizeZ??n.size]:e===\"cylinder\"||e===\"tube\"?[0,n.height,0]:null;if(offset)for(const p of Object.values(data.vertices))for(let k=0;k<3;k++)p[k]+=.5*Math.max(0,+offset[k]||0);";assert.ok(hasCode(kernelSource,offsetSource));const legacy=Function('return ('+replaceCode(kernelSource,offsetSource,'')+')')()();
   for(const [type,params,min,max]of anchored)check(type+' mounting preserves exact cage topology and cubic shape '+JSON.stringify(params),()=>{
    const current=K.primitive(type,params),old=legacy.primitive(type,params),offset=type==='square'||type==='cube'?max.map(v=>v/2):[0,max[1]/2,0];
    assert.deepEqual(current.segments,old.segments);assert.deepEqual(current.sequences,old.sequences);assert.deepEqual(current.approximation,old.approximation);
@@ -54,12 +56,12 @@ export async function creationSanityCPUChecks(){
    if(offset.some(v=>v>0)){const before=bounds(old);assert.ok(before.min.some((v,k)=>Math.abs(v-min[k])>1e-9),'Pre-fix geometry must fail the mounting oracle');}
   });
   check('Other primitive families keep their exact authored cages',()=>{for(const [type,params]of [['circle',{diameter:100}],['polyhedron',{faces:5,diameter:100}],['sphere',{diameter:100}],['capsule',{diameter:100,'cylinder height':100,'total height':200}],['helix',{'start diameter':30,'end diameter':50,pitch:12,turns:2.5}]])assert.deepEqual(K.primitive(type,params),legacy.primitive(type,params));});
-  const definitionSource=html.slice(html.indexOf('const approximation ='),html.indexOf('const generatorTypes'));
+  const definitionSource=extractBetween(html,'const approximation =','const generatorTypes');
   const definitions=Function('boltLabels',definitionSource+';return definitions;')({}),defaults=fields=>Object.fromEntries(Object.entries(fields).map(([k,v])=>[k,Array.isArray(v)?v[0]:v]));
   const types=['spline','square','circle','polyhedron','text','helix','gear','pulley','spline_patch','extrude','sweep','lathe','boolean','cube','cylinder','tube','sphere','capsule','nut','washer','bolt','render','instance','cloner','symmetry','target'];
-  const codecSource=html.slice(html.indexOf('function createFrameSplineCodec('),html.indexOf('// The cubic kernel'));
+  const codecSource=extractFunction(html,'createFrameSplineCodec');
   const codec=Function('defaults','definitions',codecSource+';return createFrameSplineCodec;')(defaults,definitions)(types);
-  const lifeSource=html.slice(html.indexOf('  function shape(n){'),html.indexOf('  const isEditing=',html.indexOf('  function shape(n){')));
+  const lifeSource=extractBetween(html,'function shape(n){','const isEditing=');
   const life=Function('supported','special','defaults','definitions','bakedHashes',lifeSource+';return {shape,restore};')(new Set(types),new Set(),defaults,definitions,new Set());
   for(const [type,params]of anchored.slice(0,2).concat(anchored.slice(3,5),anchored.slice(6,8),anchored.slice(9,11)))check(type+' single origin contract survives native typed serialization',()=>{
    const accepted=Object.fromEntries(Object.entries(params).filter(([key])=>Object.hasOwn(definitions[type][2],key))),shape=life.shape({type,params:accepted}),bytes=codec.encode(shape),decoded=codec.decode(bytes.slice()),n={};life.restore(n,decoded);assert.deepEqual(K.primitive(type,n.params),K.primitive(type,params));assert.deepEqual(Array.from(codec.encode(life.shape(n))),Array.from(bytes));assert.deepEqual(Object.keys(shape).sort(),['params','type']);
@@ -69,7 +71,7 @@ export async function creationSanityCPUChecks(){
   const anchorAt=performance.now();for(let i=0;i<2000;i++){const [type,params]=anchored[i%anchored.length];K.primitive(type,params);}const anchorMs=performance.now()-anchorAt;timings.push({name:'2000 complete anchored primitive cage builds',ms:anchorMs,budget:2000});check('Anchored primitive cage builds bounded latency',()=>assert.ok(anchorMs<2000));
   const pentagon=K.primitive('polyhedron',{faces:5,diameter:100}),vertices=Object.values(pentagon.vertices),center=[0,1,2].map(k=>(Math.min(...vertices.map(p=>p[k]))+Math.max(...vertices.map(p=>p[k])))/2);
   check('Odd polygon exposes the original bounds-center offset',()=>assert.ok(Math.abs(center[1]-4.774575140626315)<1e-10));
-  const pivotSource=html.slice(html.indexOf('function createFrameNodeLookup('),html.indexOf('let frameLoadNodeIndex='))+html.slice(html.indexOf('    function objectPivot('),html.indexOf('\n    function putFrame('));
+  const pivotSource=extractBetween(html,'function createFrameNodeLookup(','let frameLoadNodeIndex=')+'\n'+extractFunction(html,'objectPivot');
   for(const type of ['polyhedron','cylinder','text','helix'])check('Actual native '+type+' pivot avoids measured-bounds drift and honors explicit edits',()=>{
    let saved,boundsReads=0;const pivot=Function('FM','nativeValue','nodes','FrameSpline','pluginViewport','objectWorld','nodeBounds',pivotSource+';return objectPivot;')(FM,()=>saved,[{nativeHash:'p',type,params:{}}],{K:()=>K},()=>null,()=>FM.I(),()=>{boundsReads++;return {center};});
    assert.deepEqual(Array.from(pivot('p').slice(12,15)),[0,0,0]);assert.equal(boundsReads,0);
@@ -84,8 +86,7 @@ export async function creationSanityCPUChecks(){
    assert.match(html,/if\(creaseSettings\.y==2\.0\)\{return select\(0u,1u,patchHard\(u,v\)\);\}return select\(0u,1u,dot\(a\.xyz,b\.xyz\)<creaseSettings\.x\);/);
    assert.equal(count(html,/0\.7193398/g),2);
    assert.ok(!html.includes('0.6946584'));
-   const start=html.indexOf('    function writeCreaseSettings('),end=html.indexOf('\n    }',start);
-   const write=Function(html.slice(start,end+6)+';return writeCreaseSettings;')();
+   const write=Function(extractFunction(html,'writeCreaseSettings')+';return writeCreaseSettings;')();
    const payload=(policy,creaseAngle,patchHardEdges)=>{
     let words;
     const buffer={},gpu={device:{queue:{writeBuffer:(target,offset,values)=>{assert.equal(target,buffer);assert.equal(offset,0);words=values;}}}};
@@ -103,12 +104,11 @@ export async function creationSanityCPUChecks(){
    assert.equal(payload(2,44,Uint32Array.of(0,1,2,3)).edges,2);
   });
   check('Boolean worker defaults to 44 degrees and accepts an explicit polygon threshold',()=>{
-   assert.ok(html.includes("backend:'worker-polygon-crease-area'"));
-   const at=html.indexOf('if(data.prepareRender!==false&&report.trusted'),end=html.indexOf('report.renderPreparationMilliseconds=',at);
-   assert.match(html.slice(at,end),/},data\.creaseCos\)/);
+   assert.ok(hasCode(html,"backend:'worker-polygon-crease-area'"));
+   const prep=extractBetween(html,'if(data.prepareRender!==false&&report.trusted','report.renderPreparationMilliseconds=');
+   assert.ok(hasCode(prep,'},data.creaseCos)'));
   });
-  const workerStart=html.indexOf('function polygonCreaseData('),workerEnd=html.indexOf('\n}',html.indexOf('function prepareBooleanRender('))+2;
-  const prepare=Function(html.slice(workerStart,workerEnd)+';return prepareBooleanRender;')();
+  const prepare=Function(extractFunction(html,'polygonCreaseData')+'\n'+extractFunction(html,'prepareBooleanRender')+';return prepareBooleanRender;')();
   for(const degrees of [43,43.9,44.1,45,46,47])check('Actual Boolean normal aliases at '+degrees+' degrees',()=>{
    const rad=degrees*Math.PI/180,r=prepare(new Float32Array([0,-30,0,0,30,0,-60,0,0,60*Math.cos(rad),0,60*Math.sin(rad)]),new Uint32Array([0,1,2,1,0,3]));
    assert.equal(r.positions.length/3,degrees>44?6:4);assert.equal(r.creaseCos,Math.cos(44*Math.PI/180));assert.equal(r.indices.length,6);

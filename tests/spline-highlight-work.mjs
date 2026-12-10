@@ -2,7 +2,8 @@
 import assert from 'node:assert/strict';
 import {readFile,writeFile,mkdir} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
-const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),start=html.indexOf('    let splineHighlightState=null;'),end=html.indexOf('    function clearSplineWire(',start);assert(start>=0&&end>start);const source=html.slice(start,end),checks=[];
+import {extractBetween} from './source-extract.mjs';
+const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),source=extractBetween(html,'let splineHighlightState=null;','function clearSplineWire('),checks=[];
 function fixture(count=10000){
  const counters={world:0,active:0,owners:0,allocations:0,writes:0},owners=new Map(),displays=new Map(),identity=[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1];
  const display=i=>({hash:String(i),selection:new Set(),selectionRevision:0,lineValues:new Float32Array(6),ranges:new Map([['edge',{line:0,length:6}]]),data:{},buffers:[],groups:[]});for(let i=0;i<count;i++){const d=display(i);displays.set(d.hash,d);owners.set(d.hash,{hash:d.hash});}

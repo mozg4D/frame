@@ -1,4 +1,5 @@
 import vm from 'node:vm';
+import {extractBetween} from './source-extract.mjs';
 
 // Transport and permission tests stream arbitrary bytes. The browser tests cover actual HASH records.
 export function installProjectFileFixture(context, source) {
@@ -6,14 +7,14 @@ export function installProjectFileFixture(context, source) {
   context.createFrameFileIndex=()=>({read:async()=>index,written:async()=>index,record:async()=>{}});
   context.frameCompareFileIndexes=()=>[];
   context.FrameFileSources={boundFolder:()=>null,findProjectFolder:async()=>null,projectPaths:async()=>[],prepareProject:async()=>{}};
+  context.frameClearInstanceNotice??=()=>{};
+  context.frameInstanceNotice??=()=>{};
   context.window.addEventListener=()=>{};
   context.document.addEventListener=()=>{};
   context.$??=()=>({hidden:true});
   context.setInterval=()=>1;
   context.clearInterval=()=>{};
-  const a=source.indexOf('// The open project and its external changes');
-  const b=source.indexOf('function frameHostFileHandle(',a);
-  vm.runInContext(source.slice(a,b),context);
+  vm.runInContext(extractBetween(source,'const FrameProjectFile=(()=>{','function frameHostFileHandle('),context);
 }
 
 // Run inside the test page. Repeated saves must be able to read the bytes previously written.

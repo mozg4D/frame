@@ -6,10 +6,10 @@ import {execFileSync} from 'node:child_process';
 import {randomBytes, createHash, webcrypto} from 'node:crypto';
 import vm from 'node:vm';
 import {H} from './hash-codec-fixture.mjs';
+import {extractFunction} from './source-extract.mjs';
 
 const html = await readFile(new URL('../index.html', import.meta.url), 'utf8');
-const start = html.indexOf('function createFrameHTMLPackage('), end = html.indexOf('// End self-contained HTML package.', start);
-assert.ok(start >= 0 && end > start, 'Shipped package helper boundary');
+const packagerSource = extractFunction(html, 'createFrameHTMLPackage');
 function decodeEntities(s){
   return s.replace(/&(#x[\da-f]+|#\d+|amp|lt|gt|quot|apos);/gi,(_,e)=>{
     const k=e.toLowerCase();
@@ -83,7 +83,7 @@ class Document {
 class DOMParser {parseFromString(source) {return new Document(source);}}
 const globals = {Blob, URL, TextEncoder, Uint8Array, Map, Set, atob, btoa, crypto: webcrypto, DOMParser};
 const factoryContext = vm.createContext(globals);
-const packager = vm.runInContext(html.slice(start, end) + '\ncreateFrameHTMLPackage()', factoryContext);
+const packager = vm.runInContext(packagerSource + '\ncreateFrameHTMLPackage()', factoryContext);
 const source = '<!doctype html><html><head><meta charset="utf-8"><meta name="frame-version" content="Player test"><link rel="manifest" href="manifest.webmanifest"><link rel="icon" href="frame.ico"><style>body{margin:0}</style><script>window.headBoot = !!window.frameHTMLPlayer;</script></head><body><script>window.appBoot = !!window.frameHTMLPlayer;</script></body></html>';
 const sourceURL = 'https://frame.example/releases/current/index.html';
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');

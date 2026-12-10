@@ -4,11 +4,13 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import {readFile,writeFile,mkdir} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
+import {keySource} from './hash-codec-fixture.mjs';
+import {extractBetween,extractFunction,hasCode,replaceCode} from './source-extract.mjs';
 const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[];
-const take=(a,b,from=0)=>{const at=html.indexOf(a,from),end=html.indexOf(b,at+a.length);assert(at>=0&&end>at,a);return html.slice(at,end);};
-const start=html.indexOf('      const signature=()=>frameReadHierarchy(',html.indexOf('    async function evaluateBoolean(')),end=html.indexOf('      const key=signature();',start);assert(start>=0&&end>start);
-const signatureSource=html.slice(start,end),canonical="c.tags.map(t=>{if(t.kind!=='material')return t;const {material,materialUID,...tag}=t;return [(materials[material||0]||materials[0]).uid,tag];})";assert(signatureSource.includes(canonical));
-const legacySignature=signatureSource.replace(canonical,'c.tags'),valueSource=take('function frameValueKey(input){','// Derived normal images',html.indexOf('const FrameHash=createFrameHashCodec();'));
+const take=(a,b)=>extractBetween(html,a,b);
+const boolBody=extractFunction(html,'evaluateBoolean');
+const signatureSource=extractBetween(boolBody,'const signature=()=>frameReadHierarchy(','const key=signature();'),canonical="c.tags.map(t=>{if(t.kind!=='material')return t;const {material,materialUID,...tag}=t;return [(materials[material||0]||materials[0]).uid,tag];})";assert(hasCode(signatureSource,canonical));
+const legacySignature=replaceCode(signatureSource,canonical,'c.tags'),valueSource=keySource;
 function fixture(){
  const I=[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1],materials=['default','unused','A','B','C'].map(uid=>({uid})),tag=(uid,material,extra={})=>({uid,kind:'material',material,params:{},...extra}),rows=[
  {id:'ancestor',nativeHash:'ancestor',parent:null,type:'group',enabled:true,visible:true,tags:[tag('ancestor-tag',2)]},

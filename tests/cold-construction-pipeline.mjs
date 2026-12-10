@@ -2,13 +2,13 @@ import assert from 'node:assert/strict';
 import {readFile,writeFile,mkdir} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
+import {extractBetween,extractFunction,replaceCode} from './source-extract.mjs';
 
 const deferred=()=>{let resolve,reject;const promise=new Promise((ok,no)=>{resolve=ok;reject=no;});return {promise,resolve,reject};};
 export async function coldConstructionPipelineChecks(){
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[],timings=[],check=async(name,fn)=>{await fn();checks.push({name,pass:true});};
  try{
-  const begin=html.indexOf('      async function evaluate(n){'),end=html.indexOf('      for(const n of nodes)if(supported.has(n.type)&&n.engineIndex',begin),buildStart=html.indexOf('  function build(data,key='),buildEnd=html.indexOf('  function beginColdBuilds()',buildStart);assert.ok(begin>=0&&end>begin&&buildStart>=0&&buildEnd>buildStart);
-  const source=html.slice(begin,end),buildSource=html.slice(buildStart,buildEnd);
+  const source=extractBetween(html,'async function evaluate(n){','for(const n of nodes)if(supported.has(n.type)&&n.engineIndex'),buildSource=extractBetween(html,'function build(data,key=','function beginColdBuilds()');
   function fixture({type='cube',enabled=true,baked=false,rejectBuild=false,earlyRelease=true,dependencyOnSecond=false}={}){
    const nodes=['first','second'].map((id,index)=>({id,nativeHash:id,type,enabled,params:{index},tags:[],...baked?{engineIndex:index}:{}})),gpuEntered=deferred(),gpuRelease=deferred(),secondWorker=deferred(),events=[],state=new Map();let activePlans=0,maxPlans=0;
    const data=()=>({version:2,vertices:{a:[0,0,0]},segments:{},sequences:[],freeHandles:{}});
@@ -17,9 +17,9 @@ export async function coldConstructionPipelineChecks(){
    const call=async(_lane,operation,args)=>{if(operation==='resolve'){const owner=dataOwner.get(args.data);await buildNow(args.data,(owner?.id||'node')+':'+(owner?.type||type));return {fills:[{id:'0',loops:[]}],diagnostics:{}};}events.push(operation+':'+args.params.index);if(args.params.index===1&&(type!=='cube'||!enabled||baked))secondWorker.resolve();const d=data();dataOwner.set(d,nodes[args.params.index]);return d;};
    const buildNow=async(_data,key)=>{events.push('worker:'+key);activePlans++;maxPlans=Math.max(maxPlans,activePlans);if(key.startsWith('second'))secondWorker.resolve();await new Promise(resolve=>setTimeout(resolve,0));activePlans--;events.push('workerDone:'+key);if(rejectBuild&&key.startsWith('first'))throw Error('worker failed');return {report:{cells:1},unchanged:false};};
    const env={nodes,node:id=>nodes.find(n=>n.id===id),profiles:new Map(),sourceLinks:()=>[],publicationChanged:false,engine,call,buildNow,states:state,solids:new Set(type==='cube'?['cube']:[]),generators:new Set(type==='extrude'?['extrude']:[]),polygonGenerator:()=>false,supported:new Set([type]),special:new Set(),bakedHashes:new Set(baked?nodes.map(n=>n.nativeHash):[]),isEditing:()=>false,isEditable:()=>false,patchConfig:()=>({mode:'cad',subdiv:8,autoLod:false}),cellTopoKey:()=>'t',isTopologicalCellPlan:()=>true,offsetDisplayBases:new WeakMap(),frameValueKey:JSON.stringify,shape:n=>({type:n.type,params:n.params}),liveVersions:new Map(),liveChanges:new Map(),generatorSources:()=>[],directSurfaces:new WeakMap(),resolvedCages:new WeakMap(),generatedSources:new WeakMap(),displayCages:new WeakMap(),loadFont:async()=>{},FrameHash:{newId:()=>{throw Error('Unexpected owner creation');}},K:()=>({createSplineData:data,classifySurfaceCell:()=>({flat:true,mode:0})}),current:()=>null,renderAttributes:()=>{},generate:()=>{throw Error('Unexpected generator input');},mergeData:()=>{throw Error('Unexpected merge');},dependenciesFor:n=>dependencyOnSecond&&n.id==='first'?[nodes[1]]:[],seen:new Set(),evaluating:new Set(),pending:new Map(),dirty:false,parallel:true,lanes:new Map(),coldBuilds:{ready:Promise.resolve(),globalFence:Promise.resolve(),next:0,groups:[{id:0,threads:1,tail:Promise.resolve()}]},constructionSerial:Promise.resolve(),buildSerial:Promise.resolve()};
-   env.requireEvaluationScene=Function(html.split('\n').find(line=>line.startsWith('  function requireEvaluationScene('))+';return requireEvaluationScene;')();env.evaluationSpace=engine.scene;
-   const versions=html.slice(html.indexOf('  function createCageVersions()'),html.indexOf('  function restore(n,s)',html.indexOf('  function createCageVersions()')));
-   const names=Object.keys(env),values=Object.values(env),evaluate=Function(...names,versions+'\n'+buildSource+'\n'+(earlyRelease?source:source.replaceAll('await finishConstruction?.();',''))+';return evaluate;')(...values);
+   env.requireEvaluationScene=Function(extractFunction(html,'requireEvaluationScene')+';return requireEvaluationScene;')();env.evaluationSpace=engine.scene;
+   const versions=extractBetween(html,'function createCageVersions()','function restore(n,s)');
+   const names=Object.keys(env),values=Object.values(env),evaluate=Function(...names,versions+'\n'+buildSource+'\n'+(earlyRelease?source:replaceCode(source,'await finishConstruction?.();','',{all:true}))+';return evaluate;')(...values);
    return {nodes,engine,events,evaluate,gpuEntered,gpuRelease,secondWorker,state,get groupTail(){return env.coldBuilds.groups[0].tail;},get maxPlans(){return maxPlans;}};
   }
   const timeout=async p=>{let timer;try{return await Promise.race([p,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('Cold construction overlap timed out')),1000);})]);}finally{clearTimeout(timer);}};

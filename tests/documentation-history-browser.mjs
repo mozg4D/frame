@@ -1,5 +1,6 @@
 // Own Chromium context; actual Doc editor/ports/native CAS, no GPU or scene model.
 import {documentationHostSource,documentationPopupMarkup} from './documentation-source.mjs';
+import {extractStatement} from './source-extract.mjs';
 import assert from 'node:assert/strict';
 import {readFile,writeFile,mkdir} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
@@ -13,8 +14,8 @@ const server=await serve();let browser;
 try{
  browser=await chromium.launch({headless:true,executablePath:process.env.FRAME_BROWSER,ignoreDefaultArgs:['--enable-unsafe-swiftshader']});
  const context=await browser.newContext({serviceWorkers:'block'}),page=await context.newPage();context.on('request',r=>report.requests.push(new URL(r.url()).pathname));context.on('page',p=>p.on('pageerror',e=>report.errors.push(e.message)));
- const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),start=html.indexOf('const FrameDocumentation='),end=html.indexOf('const FramePlugins=',start);assert.ok(start>=0&&end>start);
- const body=`${documentationPopupMarkup}<button id="doc">Doc</button><script type="module">${documentationHostSource}${html.slice(start,end)}let text='';const docs=FrameDocumentation.create({read:()=>text,write:v=>text=v,notify:state=>dispatchEvent(new CustomEvent('frame-documentation-change',{detail:state}))});window.docs=docs;window.reset=()=>{text='';docs.reset();};window.delay=0;installDocumentationWindow({button:document.getElementById('doc'),read:()=>docs.get(),write:async(a,g)=>{if(window.delay)await new Promise(r=>setTimeout(r,window.delay));g();return docs.update(a);}});window.ready=true;</script>`;
+ const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),docStmt=extractStatement(html,'const FrameDocumentation=');
+ const body=`${documentationPopupMarkup}<button id="doc">Doc</button><script type="module">${documentationHostSource}${docStmt}let text='';const docs=FrameDocumentation.create({read:()=>text,write:v=>text=v,notify:state=>dispatchEvent(new CustomEvent('frame-documentation-change',{detail:state}))});window.docs=docs;window.reset=()=>{text='';docs.reset();};window.delay=0;installDocumentationWindow({button:document.getElementById('doc'),read:()=>docs.get(),write:async(a,g)=>{if(window.delay)await new Promise(r=>setTimeout(r,window.delay));g();return docs.update(a);}});window.ready=true;</script>`;
  await page.route('**/documentation-history-host.html',route=>route.fulfill({contentType:'text/html',body}));await page.goto(server.url+'/documentation-history-host.html');await page.waitForFunction(()=>window.ready);
  let popup;
  const fresh=async()=>{await popup?.close();await page.evaluate(()=>{window.delay=0;reset();});const pending=page.waitForEvent('popup');await page.click('#doc');popup=await pending;await popup.waitForFunction(()=>{const a=document.querySelector('textarea');return a&&!a.disabled&&!a.readOnly;});return popup.locator('textarea');};

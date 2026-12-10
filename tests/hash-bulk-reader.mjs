@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
-const html=await readFile(process.argv[2]||new URL('../index.html',import.meta.url),'utf8'),start=html.indexOf('function createFrameHashCodec(){'),end=html.indexOf('const FrameHash=createFrameHashCodec();',start),H=Function(html.slice(start,end)+'return createFrameHashCodec();')();
+import {extractBetween,extractFunction} from './source-extract.mjs';
+const html=await readFile(process.argv[2]||new URL('../index.html',import.meta.url),'utf8'),H=Function(extractBetween(html,'function createFrameHashCodec(){','const FrameHash=createFrameHashCodec();')+'\nreturn createFrameHashCodec();')();
 const id=i=>i.toString(16).padStart(32,'0'),rows=[];
 for(let i=1;i<=12000;i++)rows.push({id:id(i),type:H.T.uint32,value:new Uint32Array([i,0xffffffff-i])});
 rows.push({id:id(12001),type:H.T.float64,value:new Float64Array([0,-0,Math.PI,Number.MIN_VALUE])},{id:id(12002),type:H.T.text,value:'UTF-8: Ω русский 😀 '.repeat(100)},{id:id(12003),type:H.T.float32,value:new Float32Array([0,-0,1/3,-1e20])});
@@ -22,9 +23,7 @@ for(const offset of [page,2*page,3*page,0,4*page,0])await grouped.range(offset+3
 assert.equal(requests,6,'a recently used metadata page survives eviction');
 await grouped.range(page+300,4);assert.equal(requests,7,'least recently used page was released');
 assert.deepEqual(await grouped.range(page-3,9),new Uint8Array(9).fill(173));
-const decoderStart=html.indexOf('      function sceneBase64Bytes('),decoderEnd=html.indexOf("      register('scene.open',",decoderStart);
-assert(decoderStart>0&&decoderEnd>decoderStart);
-const makeDecoder=Function('Uint8Array','atob','fail',html.slice(decoderStart,decoderEnd)+'return sceneBase64Bytes;');
+const makeDecoder=Function('Uint8Array','atob','fail',extractFunction(html,'sceneBase64Bytes')+'\nreturn sceneBase64Bytes;');
 class WithoutNativeBase64 extends Uint8Array {static fromBase64=undefined;}
 const binary=Uint8Array.from({length:65537},(_,i)=>i%256),encoded=Buffer.from(binary).toString('base64');
 for(const bytes of [Uint8Array,WithoutNativeBase64]){

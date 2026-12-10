@@ -1,16 +1,15 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {resolve} from 'node:path';
+import {extractBetween,extractFunction} from './source-extract.mjs';
 
 const text=readFileSync(resolve(process.argv[2]||'index.html'),'utf8');
 function span(from,to){
- const i=text.indexOf(from),j=text.indexOf(to,i+from.length);
- assert.ok(i>=0&&j>i,`Exact runtime block missing: ${from}`);
- return text.slice(i,j);
+ return extractBetween(text,from,to);
 }
-const safe=span('    const frameReplicaArrayMax=', '    function surfacePlacements(');
-const pathIndices=span('    function frameClonerPathIndices(', '    function frameClonerPathPlan(');
-const selection=span('    function unionSelectionBounds(', '\n    function ');
+const safe=span('const frameReplicaArrayMax=', 'function surfacePlacements(');
+const pathIndices=extractFunction(text,'frameClonerPathIndices');
+const selection=extractFunction(text,'unionSelectionBounds');
 const {frameClonerPlacementCount,countChecked,layout,pathIndex,jump,union,selectionBytes}=new Function(`
  ${safe}${pathIndices}${selection}
  return {frameClonerPlacementCount,countChecked:frameReplicaPlacementCount,layout:frameReplicaLayout,

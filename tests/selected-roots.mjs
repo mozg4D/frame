@@ -2,12 +2,13 @@ import assert from 'node:assert/strict';
 import {readFile,writeFile,mkdir} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
+import {extractBetween,extractFunction} from './source-extract.mjs';
 
 export async function selectedRootsChecks(){
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[],timings=[],check=(name,fn)=>{fn();checks.push({name,pass:true});};
  try{
-  const a=html.indexOf('function createFrameNodeLookup('),b=html.indexOf('const frameLookupNode=',a),c=html.indexOf('function roots(ids){'),d=html.indexOf('function treeOrder(',c);assert.ok(a>=0&&b>a&&c>=0&&d>c);
-  const lookupFactory=Function(html.slice(a,b)+';return createFrameNodeLookup;')();let nodes=[],visits=0;const get=lookupFactory(()=>nodes),roots=Function('node',html.slice(c,d)+';return roots;')(id=>{visits++;return get(id);});
+  const rootsBlock=extractBetween(html,'function roots(ids){','function treeOrder(');
+  const lookupFactory=Function(extractFunction(html,'createFrameNodeLookup')+';return createFrameNodeLookup;')();let nodes=[],visits=0;const get=lookupFactory(()=>nodes),roots=Function('node',rootsBlock+';return roots;')(id=>{visits++;return get(id);});
   nodes=[{id:'a',parent:null},{id:'b',parent:'a'},{id:'c',parent:'b'},{id:'d',parent:null},{id:'e',parent:'missing'}];
   check('Selected descendants collapse under the nearest selected ancestor',()=>assert.deepEqual(roots(new Set(['c','a','b'])),['a']));
   check('Unselected intermediate owners do not break selected ancestry',()=>assert.deepEqual(roots(new Set(['c','a'])),['a']));
@@ -20,9 +21,9 @@ export async function selectedRootsChecks(){
   check('Shared unselected ancestry is traversed once per root selection calculation',()=>{assert.equal(leaves.length,5000);assert.ok(visits<=20000);});
   nodes=[{id:'x',parent:'y'},{id:'y',parent:'x'}];visits=0;
   check('Corrupt cyclic hierarchy is bounded instead of recursively overflowing',()=>{assert.deepEqual(roots(new Set(['x'])),['x']);assert.ok(visits<=4);});
-  const nativeSource=html.split('\n').find(line=>line.includes('function selectedRoots(){'));
+  const nativeSource=extractFunction(html,'selectedRoots');
   const parents=new Map([['leaf','group'],['group','root'],['cloned',null]]),selection=[];let reads=0;
-  const native=Function('objectSelection','transformParent',html.slice(c,d)+nativeSource+';return selectedRoots;')(selection,hash=>{reads++;return parents.get(hash);});
+  const native=Function('objectSelection','transformParent',rootsBlock+'\n'+nativeSource+';return selectedRoots;')(selection,hash=>{reads++;return parents.get(hash);});
   check('Native empty and single-object gizmos read no parent records',()=>{assert.deepEqual(native(),[]);selection.push('leaf');assert.deepEqual(native(),['leaf']);assert.equal(reads,0);});
   check('Native transforms collapse selected ancestors and respect independent Cloner inputs',()=>{selection.push('root','cloned','leaf');assert.deepEqual(native(),['root','cloned']);assert.ok(reads<=5);});
   return {pass:true,checks,timings};

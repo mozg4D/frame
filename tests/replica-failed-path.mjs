@@ -2,21 +2,20 @@ import assert from 'node:assert/strict';
 import {readFile,writeFile,mkdir} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
+import {countCode,extractBetween,extractFunction,hasCode,replaceCode} from './source-extract.mjs';
 
 const identity=()=>[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1];
 const owner=(id,type='instance',parent=null)=>({id,nativeHash:id,type,parent,enabled:true,visible:true,params:type==='cloner'?{type:'matrix','count x':2,'count y':1,'count z':1,'spacing x':5,'spacing y':0,'spacing z':0}:{object:'source'}});
 function actualSyncSource(html){
- const start=html.indexOf('    function syncReplicas(requested=null){'),end=html.indexOf('    function syncNativeObjects(',start),capAt=html.indexOf('    const frameReplicaArrayMax='),capEnd=html.indexOf('    const frameReplicaFeatureLayouts=',capAt),helper=html.indexOf('    let replicaAuthoringIndexCache=null;');
- assert.ok(start>=0&&end>start,'Actual native replica sync is required');
- return (capAt>=0&&capEnd>capAt?html.slice(capAt,capEnd):'')+(helper>=0?html.slice(helper,start):'')+html.slice(start,end);
+ return extractBetween(html,'const frameReplicaArrayMax=','const frameReplicaFeatureLayouts=')+'\n'+extractBetween(html,'let replicaAuthoringIndexCache=null;','function syncNativeObjects(');
 }
 function legacyFailureSource(source){
  const call='catch(e){failReplicaOwners(n,e);}';
- if(!source.includes(call))return source;
- assert.equal(source.split(call).length,2);
+ if(!hasCode(source,call))return source;
+ assert.equal(countCode(source,call),1);
  // Negative control: the exact former directly-requested-owner catch. The rest
  // of the tested runtime, including current index/count helpers, is unchanged.
- return source.replace(call,"catch(e){n.splineError=e.message;for(let i=built.length-1;i>=0;i--)if(built[i].hashId===n.nativeHash){const m=built.splice(i,1)[0];if(!existing.includes(m))disposeMesh(m);}for(let i=builtCurves.length-1;i>=0;i--)if(builtCurves[i].hashId===n.nativeHash){const m=builtCurves.splice(i,1)[0];if(!oldCurves.includes(m))for(const b of m.buffers)releaseGPU(b);}wanted.set(n.nativeHash,[]);}");
+ return replaceCode(source,call,"catch(e){n.splineError=e.message;for(let i=built.length-1;i>=0;i--)if(built[i].hashId===n.nativeHash){const m=built.splice(i,1)[0];if(!existing.includes(m))disposeMesh(m);}for(let i=builtCurves.length-1;i>=0;i--)if(builtCurves[i].hashId===n.nativeHash){const m=builtCurves.splice(i,1)[0];if(!oldCurves.includes(m))for(const b of m.buffers)releaseGPU(b);}wanted.set(n.nativeHash,[]);}");
 }
 function fixture(source,{polygon=false,failAtAllocation=0}={}){
  const rows=[{id:'source',nativeHash:'source',type:polygon?'mesh':'spline',parent:null,params:{},enabled:true,visible:true}],scene={meshes:[],curveReplicas:[]},splineDisplays=new Map(),released=[],disposed=[],counts={pose:[]};let serial=0;

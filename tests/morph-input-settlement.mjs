@@ -4,15 +4,12 @@ import assert from 'node:assert/strict';
 import {readFile,writeFile} from 'node:fs/promises';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 import {createHash} from 'node:crypto';
+import {countCode,extractFunction,hasCode,replaceCode} from './source-extract.mjs';
 
 const oldAnchor='await editSerial;await appearanceQueue;await FrameMorph.flush();if(api.transforming||heldPointers.size||boxDrag||drag)';
 const newAnchor='await editSerial;await appearanceQueue;if(allowGesture){if(gizmoRAF){FrameViewWindows.cancelFrame(gizmoRAF);gizmoRAF=0;if(gizmoSession&&!gizmoSession.ending)applyGizmoEvent(gizmoSession,gizmoSession.event);}await editSerial;flushTransform();}await FrameMorph.flush();if(api.transforming||heldPointers.size||boxDrag||drag)';
 function harness(html,{active=true,ready=true,dirty=false,weight=40,target=50,session=true,ending=false,history=Promise.resolve(),creaseGate=Promise.resolve()}={}){
- const start=html.indexOf('      async function settle(allowGesture=false){'),end=html.indexOf('\n      function describe(',start);
- assert.ok(start>=0&&end>start,'Actual API settlement source is present');
- const settle=html.slice(start,end),moveStart=html.indexOf('    function gizmoPointerMove(event){'),moveEnd=html.indexOf('\n    async function finishGizmo(',moveStart);
- assert.ok(moveStart>=0&&moveEnd>moveStart,'Actual native coalescer source is present');
- const move=html.slice(moveStart,moveEnd);
+ const settle=extractFunction(html,'settle'),move=extractFunction(html,'gizmoPointerMove');
  return Function('state',`
   const trace=state.trace=[],frames=new Map();let ticket=0,gizmoRAF=0;
   const FrameViewWindows={frame:callback=>{const id=++ticket;frames.set(id,callback);return id;},cancelFrame:id=>{trace.push('cancel-frame');frames.delete(id);}};
@@ -72,7 +69,7 @@ export async function morphInputSettlementChecks(html=null){
  await check('No pending or dirty input causes no duplicate native evaluation',async()=>{
   const p=harness(html);await p.settle(true);await p.settle(true);assert.equal(p.state.applied,0);assert.equal(p.state.transforms,0);assert.equal(p.state.weight,40);
  });
- if(html.includes('async function flushCreasePolicies()'))await check('Ordinary settlement awaits crease policies after Morph, active gestures bypass the drain',async()=>{
+ if(hasCode(html,'async function flushCreasePolicies()'))await check('Ordinary settlement awaits crease policies after Morph, active gestures bypass the drain',async()=>{
   let release;const creaseGate=new Promise(resolve=>{release=resolve;});
   const idle=harness(html,{active:false,session:false,creaseGate});let done=false;
   const result=idle.settle().then(()=>{done=true;});await new Promise(resolve=>setImmediate(resolve));
@@ -81,10 +78,10 @@ export async function morphInputSettlementChecks(html=null){
   const active=harness(html);await active.settle(true);assert(!active.state.trace.includes('crease-flush'));
  });
  await check('Old source negative control returns the stale fourth-step weight40',async()=>{
-  assert.equal(html.split(newAnchor).length,2,'Exactly one reviewed settlement insertion');const old=html.replace(newAnchor,oldAnchor),p=harness(old);p.move(50);await p.settle(true);assert.equal(p.state.weight,40);assert.equal(p.pending(),1);assert.equal(p.state.applied,0);
+  assert.equal(countCode(html,newAnchor),1,'Exactly one reviewed settlement insertion');const old=replaceCode(html,newAnchor,oldAnchor),p=harness(old);p.move(50);await p.settle(true);assert.equal(p.state.weight,40);assert.equal(p.pending(),1);assert.equal(p.state.applied,0);
  });
  await check('Missing native-preparation await negative control is rejected',async()=>{
-  const altered=html.replace('applyGizmoEvent(gizmoSession,gizmoSession.event);}await editSerial;flushTransform();','applyGizmoEvent(gizmoSession,gizmoSession.event);}flushTransform();');assert.notEqual(altered,html);const p=harness(altered,{ready:false});p.move(50);await assert.rejects(()=>p.settle(true),/Preparation was not awaited/);
+  const altered=replaceCode(html,'applyGizmoEvent(gizmoSession,gizmoSession.event);}await editSerial;flushTransform();','applyGizmoEvent(gizmoSession,gizmoSession.event);}flushTransform();');const p=harness(altered,{ready:false});p.move(50);await assert.rejects(()=>p.settle(true),/Preparation was not awaited/);
  });
  await check('Ending gesture cancels a pending late move without applying hover as final input',async()=>{
   const p=harness(html,{ending:true});p.move(60);await p.settle(true);assert.equal(p.state.weight,40);assert.equal(p.state.applied,0);assert.equal(p.state.transforms,0);assert.equal(p.pending(),0);p.drainFrameOnly();assert.equal(p.state.applied,0);

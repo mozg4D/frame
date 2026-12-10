@@ -11,7 +11,6 @@ import {viewportConnectedBrowserChecks} from './viewport-connected-browser.mjs';
 import {motionPathPerspectiveChecks} from './motion-path-perspective.mjs';
 import {cornerScreenshotContractChecks} from './corner-screenshot-contract.mjs';
 import {diagnosticPixelsContractChecks} from './diagnostic-pixels-contract.mjs';
-import {splineCornerEvidenceContractChecks} from './spline-corner-evidence-contract.mjs';
 import {cameraAnimationNavigationChecks} from './camera-animation-navigation.mjs';
 import {splineDepthChecks} from './spline-depth.mjs';
 import {cameraRelativeDepthChecks} from './camera-relative-depth.mjs';
@@ -173,7 +172,7 @@ import {uiChecks} from './ui.mjs';
 import {nextInteractionChecks} from './next-interaction.mjs';
 import {viewLiveChecks} from './view-live.mjs';
 const args=process.argv.slice(2),output=join(root,'tests/results');await mkdir(output,{recursive:true});
-const sourceHashes=async()=>{const catalogue=JSON.parse(await readFile(join(root,'plugins/index.json'),'utf8')),paths=[...(await readdir(join(root,'tests'))).filter(name=>/\.(?:mjs|js|json)$/.test(name)).map(name=>'tests/'+name),'tests/plugin-loading.mjs','frame-sw.js','tests/plugin-warning-modes.mjs','index.html','plugins/index.json','tests/numeric-display.mjs','tests/numeric-display-browser.mjs','tests/scene-create-name.mjs','tests/scene-create-name-browser.mjs','tests/texture-history-fixture.mjs','tests/texture-slot-drag.mjs','tests/texture-slot-drag-browser.mjs','tests/texture-dnd-source-contract.mjs','tests/texture-dnd-source-contract.json'];for(const manifest of catalogue){const path='plugins/'+manifest,base=path.replace(/[^/]+$/,''),data=JSON.parse(await readFile(join(root,path),'utf8'));paths.push(path,...[data.module,data.icon,...data.assets||[]].map(file=>base+file));}return Object.fromEntries(await Promise.all([...new Set(paths)].map(async path=>[path,createHash('sha256').update(await readFile(join(root,path))).digest('hex')])));};
+const sourceHashes=async()=>{const catalogue=JSON.parse(await readFile(join(root,'plugins/index.json'),'utf8')),paths=[...(await readdir(join(root,'tests'))).filter(name=>/\.(?:mjs|js|json)$/.test(name)).map(name=>'tests/'+name),'tests/plugin-loading.mjs','frame-sw.js','tests/plugin-warning-modes.mjs','index.html','plugins/index.json','tests/numeric-display.mjs','tests/numeric-display-browser.mjs','tests/scene-create-name.mjs','tests/scene-create-name-browser.mjs','tests/texture-history-fixture.mjs','tests/texture-slot-drag.mjs','tests/texture-slot-drag-browser.mjs','tests/texture-dnd-source-contract.mjs'];for(const manifest of catalogue){const path='plugins/'+manifest,base=path.replace(/[^/]+$/,''),data=JSON.parse(await readFile(join(root,path),'utf8'));paths.push(path,...[data.module,data.icon,...data.assets||[]].map(file=>base+file));}return Object.fromEntries(await Promise.all([...new Set(paths)].map(async path=>[path,createHash('sha256').update(await readFile(join(root,path))).digest('hex')])));};
 const report={sources:await sourceHashes(),started:new Date().toISOString(),indexSHA256:createHash('sha256').update(await readFile(join(root,'index.html'))).digest('hex'),profile:args.includes('--stress')?'stress':'standard',dpr:Number(process.env.FRAME_DPR||1),plugins:selectedPlugins,pluginRuntimeLoads:[],stageTimings:[],errors:[],consoleErrors:[]};let session,timer;
 
 const omittedStages=new Map(extraPluginsEnabled?[]:[['pluginIconAlignmentCPU','Other-plugin artwork is opt-in'],['iconRasterContractCPU','Other-plugin artwork is opt-in'],['pluginWarningModes','Other-plugin rendering is opt-in']]);
@@ -227,7 +226,6 @@ try{
   report.hashParentMembership=await runStage('hashParentMembership',()=>hashParentMembershipChecks());
   report.cornerScreenshotContractCPU=await runStage('cornerScreenshotContractCPU',()=>cornerScreenshotContractChecks());
   report.diagnosticPixelsContractCPU=await runStage('diagnosticPixelsContractCPU',()=>diagnosticPixelsContractChecks());
-  report.splineCornerEvidenceCPU=await runStage('splineCornerEvidenceCPU',()=>splineCornerEvidenceContractChecks());
   report.animationTransactionCPU=await runStage('animationTransactionCPU',()=>animationTransactionChecks());
   report.booleanKernelCPU=await runStage('booleanKernelCPU',booleanKernelChecks);
   report.motionPathPerspectiveCPU=await runStage('motionPathPerspectiveCPU',()=>motionPathPerspectiveChecks());

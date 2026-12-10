@@ -8,12 +8,10 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {H} from './hash-codec-fixture.mjs';
+import {extractFunction} from './source-extract.mjs';
 
 const html = await readFile(new URL('../index.html', import.meta.url), 'utf8');
-const begin = html.indexOf('function createFrameHTMLPackage(');
-const end = html.indexOf('// End self-contained HTML package.', begin);
-assert.ok(begin >= 0 && end > begin, 'The shipped HTML packager has an explicit extraction boundary');
-const packagerSource = html.slice(begin, end);
+const packagerSource = extractFunction(html, 'createFrameHTMLPackage');
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const report = {
   pass: false,

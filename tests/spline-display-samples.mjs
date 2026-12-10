@@ -1,11 +1,12 @@
 import {keySource} from './hash-codec-fixture.mjs';
+import {extractFunction,extractScript} from './source-extract.mjs';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
-const kernel=html.match(/<script id="frame-spline-kernel"[^>]*>([\s\S]*?)<\/script>/)[1];
+const kernel=extractScript(html,'frame-spline-kernel');
 const K=Function('return ('+kernel+')')()();
-const source=html.slice(html.indexOf('  function surfaceDisplaySamples('),html.indexOf('  async function buildNow('));
-const lookupSource=html.slice(html.indexOf('    function createFrameSplineDisplayLookup('),html.indexOf('    const splineDisplayLookup=')),displays=new Map(),lookup=Function(lookupSource+';return createFrameSplineDisplayLookup;')()(displays),samplesFor=Function('window',keySource+source+';return surfaceDisplaySamples;')({frameEngine:{splineDisplaysForData:data=>lookup.get(data)}});
+const source=extractFunction(html,'surfaceDisplaySamples');
+const lookupSource=extractFunction(html,'createFrameSplineDisplayLookup'),displays=new Map(),lookup=Function(lookupSource+';return createFrameSplineDisplayLookup;')()(displays),samplesFor=Function('window',keySource+source+';return surfaceDisplaySamples;')({frameEngine:{splineDisplaysForData:data=>lookup.get(data)}});
 const data=K.createSplineData({angle:15}),sequence=K.addSplineSequence(data),ids=[];
 for(const point of [[0,0,0],[10,0,1],[10,10,0],[0,10,-1]])ids.push(K.addSplineVertex(data,point));
 for(let i=0;i<4;i++)K.addSplineSegment(data,sequence,ids[i],ids[(i+1)%4],[2,1,i*.2],[-1,-2,-i*.1]);
@@ -29,8 +30,8 @@ rejectEdit(()=>data.segments[entries[0]].approximation={angle:8});
 display.samples.delete(entries[0]);assert.equal(samplesFor(data),null);display.samples.set(entries[0],samples.get(entries[1]));
 // Restore the real sample and confirm native worker preparation reuses its exact values.
 display.samples.set(entries[0],K.sampleSplineSegment(data,entries[0]));
-const worker=html.match(/<script id="frame-spline-worker"[^>]*>([\s\S]*?)<\/script>/)[1];
-const prepareSource=worker.slice(worker.indexOf('function prepareFresh('),worker.indexOf('function buildBatch('));
+const worker=extractScript(html,'frame-spline-worker');
+const prepareSource=extractFunction(worker,'prepareFresh');
 let calls=0;const measuredK={...K,sampleSplineSegment(...args){calls++;return K.sampleSplineSegment(...args);}};
 const prepare=Function('K','regularQuad','quadSamplesMatch',prepareSource+';return prepareFresh;')(measuredK,()=>null,()=>false);
 const cells={fills:[{loops:[]}],diagnostics:{cycleSearchComplete:true}},original=prepare(data,cells);

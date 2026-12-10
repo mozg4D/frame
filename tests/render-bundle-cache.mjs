@@ -2,13 +2,14 @@
 import assert from 'node:assert/strict';
 import {readFile,writeFile,mkdir} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
+import {extractBetween,hasCode} from './source-extract.mjs';
 const sourceOverride=process.argv.find(arg=>arg.startsWith('--source='))?.slice(9);
 const html=await readFile(sourceOverride||new URL('../index.html',import.meta.url),'utf8');
-const start=html.indexOf('    function opaqueMeshDraw('),end=html.indexOf('    function renderGeometry(',start);
-assert(start>=0&&end>start);
-const renderEnd=html.indexOf('    function makeWireIDTarget(',end);assert(renderEnd>end);
-const dense=html.indexOf('    const NAVIGATION_DRAW_WGSL=',start),bundle=html.indexOf('    function tryRenderGeometryBundles(',start);assert(bundle>=start&&(dense<0||bundle>dense));
-const source=dense<0?html.slice(start,renderEnd):html.slice(start,dense)+html.slice(bundle,renderEnd),checks=[];
+const hasDense=hasCode(html,'const NAVIGATION_DRAW_WGSL=');
+const source=hasDense
+ ?extractBetween(html,'function opaqueMeshDraw(','const NAVIGATION_DRAW_WGSL=')+'\n'+extractBetween(html,'function tryRenderGeometryBundles(','function makeWireIDTarget(')
+ :extractBetween(html,'function opaqueMeshDraw(','function makeWireIDTarget(');
+const checks=[];
 function fixture(count=513){
  let serial=0;const resource=()=>({id:++serial}),pipeline=resource(),posed=resource(),wire=resource(),plain=resource(),ortho=resource(),library=resource(),materialPipeline={...resource(),material:true};
  const meshes=Array.from({length:count},(_,i)=>({id:i,triangleCount:2,count:6,renderIndices:resource(),shadingBindGroup:resource(),boundsMin:[i,0,0],boundsMax:[i+1,1,1]}));

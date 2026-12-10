@@ -3,13 +3,14 @@ import assert from 'node:assert/strict';
 import {readFile,writeFile,mkdir} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
+import {extractBetween,extractFunction,extractStatement,hasCode} from './source-extract.mjs';
 
 // Execute the shipped helpers, whole native copy function, and HASH spec path.
 // Scene bookkeeping is stubbed; no browser/GPU qualification is implied.
 export async function pluginReferenceChecks(){
  let FramePlugins;const {FrameAuthorData,FrameParameters}=authorRuntime({FramePlugins:{owner:n=>FramePlugins?.owner(n)}});const runtimeFunction=(...args)=>new Function('FrameAuthorData','FrameParameters',...args).bind(null,FrameAuthorData,FrameParameters);
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[],timings=[];
- const between=(start,end)=>{const a=html.indexOf(start),b=html.indexOf(end,a);assert.ok(a>=0&&b>a,start);return html.slice(a,b);},line=start=>between(start,'\n');
+ const between=(start,end)=>extractBetween(html,start,end),line=start=>extractStatement(html,start);
  const check=(name,test)=>{test();checks.push(name);},hash=c=>c.repeat(32),A=hash('a'),B=hash('b'),C=hash('c'),E=hash('e'),R=hash('f');
  try{
  const declaration={type:'reference_fixture',fields:{Owner:'',External:'',Note:'',Path:'',Choice:[A,'other'],Number:1},textFields:['Note','Path'],parameterResets:{Owner:{Number:0}}};
@@ -70,7 +71,7 @@ export async function pluginReferenceChecks(){
  check('Actual authoring serializer persists the dropped native hash',()=>assert.equal(savedAuthoring.plugin.params.Owner,A));
  const restoreAuthoring=runtimeFunction('FramePlugins','defaults','definitions','tagDefinitions',line('function frameRestoreAuthoring(')+';return frameRestoreAuthoring;')(FramePlugins,f=>Object.fromEntries(Object.entries(f).map(([k,v])=>[k,Array.isArray(v)?v[0]:v])),{[declaration.type]:['Fixture','icon',declaration.fields]},{}),restored={tags:[]};restoreAuthoring(restored,savedAuthoring);
  check('Actual authoring restore preserves native references and literal controls',()=>assert.deepEqual(restored.params,ref.params));
- check('Pointer drop and Delete/Backspace are wired to the shared validated path',()=>{assert.match(html,/if\(d.link\)\{frameSetObjectReference\(d.link,g.ids\[0\]\);\}/);assert.match(html,/for\(const field of all\('\.cloner-object-drop',content\)\).*frameSetObjectReference\(field\);/);});
+ check('Pointer drop and Delete/Backspace are wired to the shared validated path',()=>{assert.ok(hasCode(html,'if(d.link){frameSetObjectReference(d.link,g.ids[0]);}'));assert.ok(hasCode(extractFunction(html,'renderAttributes'),"for(const field of all('.cloner-object-drop',content))")&&hasCode(extractFunction(html,'renderAttributes'),'frameSetObjectReference(field);'));});
  const recordValues={[R]:{type:4,value:[B,E]},[hash('0')]:{type:7,value:A}},objects=[
   {hash:A,type:0,name:'Parent A',parent:null,tags:[],authoring:{version:1,tags:[],animation:[]}},
   {hash:B,type:0,name:'Owner B',parent:null,tags:[],authoring:{version:1,plugin:{id:A,type:A,params:{Owner:A}},tags:[],animation:[]}},

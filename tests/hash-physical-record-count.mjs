@@ -1,11 +1,10 @@
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {performance} from 'node:perf_hooks';
+import {extractBetween} from './source-extract.mjs';
 
 const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
-const start=html.indexOf('function createFrameHashCodec(){'),end=html.indexOf('\nconst FrameHash=',start);
-assert(start>=0&&end>start);
-const source=html.slice(start,end);
+const source=extractBetween(html,'function createFrameHashCodec(){','const FrameHash=');
 class MillionRows extends Map {
   // Exercise an actual index-guard boundary without a million-entry heap.
   get size(){return 999999+super.size;}

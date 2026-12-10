@@ -62,8 +62,9 @@ When triggered in a fresh chat:
 
 ---
 
-### [ ] Wave 3 — Decouple Brittle `index.html` Substring/Line-Slicing Tests
+### [x] Wave 3 — Decouple Brittle `index.html` Substring/Line-Slicing Tests
 **Goal:** Ensure formatting and refactoring inside `index.html` never causes false failures in fragile string-slicing tests (unlocking safe code edits in Waves 6–7).
+- **Completed:** Added JS-lexer-aware balanced extractor `tests/source-extract.mjs` (`19.8 KB`, `557` lines), decoupled `156` source-slicing/route-injection tests & fixtures (`tests/**/*.mjs` + `plugins/atomic/tests/display-bounds.mjs`, net `+923 / -1,377` lines across `161` existing files), and retired `tests/spline-corner-evidence-contract.mjs` + `tests/texture-dnd-source-contract.json`. Verified `143/143` core + Atomic CPU contract/perf suites pass on both current `index.html` (`46,053` lines) and stripped-indent multi-line reformatted `index.html` (`71,824` lines).
 - **Actions:**
   1. Audit the ~70 tests in `tests/*.mjs` that inspect `index.html` text via `indexOf` / `slice` / `.replace` / single-line `line(start)` helpers (including `tests/pro-w3c-html-core-contracts.mjs`, `tests/baked-cloner-selection.mjs`, `tests/diagnostic-pixels-contract.mjs`, `tests/*-contract.mjs`, etc.):
      - Keep legitimate embedded-script extractors (`tests/documentation-source.mjs`, `<script id="...">` extraction) and replace brittle whitespace/single-line assumptions (`indexOf('\n', a)`, exact 4-space indentation prefixes, or `source.replace('exact,minified,code','')` synthetic negative controls) with brace-balanced function extraction, VM evaluation against real functions, or direct behavioral assertions.

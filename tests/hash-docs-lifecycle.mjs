@@ -6,15 +6,17 @@ import vm from 'node:vm';
 import {readFile,writeFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {pathToFileURL} from 'node:url';
+import {extractBetween,extractFunction,extractStatement,hasCode} from './source-extract.mjs';
 const indexURL=new URL('../index.html',import.meta.url);
 const plain=x=>JSON.parse(JSON.stringify(x));
 const deferred=()=>{let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b;});return {promise,resolve,reject};};
 export async function hashDocsLifecycleChecks(){
  const started=performance.now(),html=await readFile(indexURL,'utf8'),checks=[],timings={budgetMs:5000};
- const fragment=(start,end)=>{const a=html.indexOf(start),b=html.indexOf(end,a+start.length);assert.ok(a>=0&&b>a,`Missing runtime anchors: ${start}`);return html.slice(a,b);};
- const appearance=fragment('function captureMergeAppearance(space)','    async function loadHash');
- const newSource=fragment('async function newFile()','\n\n    async function start()');
- const apiSource=fragment('async function call(name,args={},bridgeGuard=null,sessionGuard=null,admitted=false,signal=null)','\n');
+ const ai=extractFunction(html,'initializeFrameAI');
+ const fragment=(start,end)=>end==='\n'?extractStatement(html,start):extractBetween(html,start,end);
+ const appearance=fragment('function captureMergeAppearance(space)','async function loadHash');
+ const newSource=extractFunction(html,'newFile');
+ const apiSource=extractFunction(ai,'call');
  const documentation=fragment('const FrameDocumentation=','const FrameUVWindow=');
  const check=async(name,fn)=>{const t=performance.now();try{await fn();checks.push({name,pass:true,elapsedMs:performance.now()-t});}catch(e){checks.push({name,pass:false,error:e.stack,elapsedMs:performance.now()-t});}};
  function env(mode='flush'){
@@ -57,12 +59,12 @@ export async function hashDocsLifecycleChecks(){
   const source=fragment("FrameViewWindows.onWindow('frame-engine-scene',e=>{","FrameViewWindows.onWindow('frame-engine-selection'");let reset=0,serial=0;const c={copy:structuredClone,FrameValue,$:()=>({hidden:true}),nodes:[{nativeHash:'obsolete'}],selected:new Set(),selectedTags:new Set(),frameChannels:new Map(),frameCurves:{ranges:new Map(),timeSeen:new Map()},FrameProjectFile:{reset:()=>{}},FramePlugins:{hooks:()=>[]},FrameMorph:{closePose:()=>{}},FramePluginRecords:{collect:()=>{}},frameChangedMaterials:new Set(),frameShareBoundMaterials:()=>{},frameInstallMaterialState:()=>{},frameRestoreChannels:()=>{},frameUIMaterialSlots:()=>new Map(),frameUITags:x=>x,frameRestoreAuthoring:()=>{},render:()=>{},$:()=>({}),create:(type,parent,name)=>{const n={id:++serial,type,parent,name};c.nodes.push(n);return n;},window:{addEventListener:(name,fn)=>c.handler=fn,frameDocumentation:{reset:()=>{reset++;assert.equal(c.nodes.length,2);const child=c.nodes.find(n=>n.nativeHash==='child'),parent=c.nodes.find(n=>n.nativeHash==='parent');assert.equal(child.parent,parent.id);assert.equal(parent.parent,null);}}}};
   c.frameSetSceneFileName=name=>{c.sceneFileName=name;};c.FrameViewWindows={onWindow:(...args)=>c.window.addEventListener(...args)};c.FrameAuthorData=authorRuntime().FrameAuthorData;vm.createContext(c);vm.runInContext(source,c);c.handler({detail:{name:'new.hash',objects:[{hash:'child',parent:'parent',type:1,flags:3},{hash:'parent',type:0,flags:3}]}});assert.equal(reset,1);
  });
- await check('Successful copy history excludes rollback-only appearance snapshots',()=>{assert.match(appearance,/const g=\{copyBefore:\{objects:before.objects,selection:before.selection,frames:before.frames\},copyCreated:created\}/);});
+ await check('Successful copy history excludes rollback-only appearance snapshots',()=>{assert.ok(hasCode(appearance,'const g={copyBefore:{objects:before.objects,selection:before.selection,frames:before.frames},copyCreated:created}'));});
  await check('Baseline snapshot failure releases native IO without rollback mutation',async()=>{const c=env();c.captureMergeAppearance=()=>{throw Error('capture failure');};await assert.rejects(c.mergeFile({name:'test.hash'}),/capture failure/);assert.equal(c.nativeIOBusy,false);assert.deepEqual(c.events,['unlock']);assert.deepEqual(c.scene.meshes,[c.originalMesh]);});
- const queueSource=fragment('let documentationWindow=null;','      async function settleDocument')+'\n'+fragment('async function settleDocument(replace=false)','\n')+'\n'+fragment('frameNativeFileTask=(run,','\n');
+ const queueSource=extractBetween(ai,'let documentationWindow=null;','async function settleDocument')+'\n'+extractFunction(ai,'settleDocument')+'\n'+extractStatement(ai,'frameNativeFileTask=(run,');
  const openSource=fragment('async function openSceneFile(',"FrameViewWindows.onWindow('dragover'");
  const saveSource=fragment('async function saveSceneFile(',"$('btnNew').onclick");
- const settleSource=fragment('async function settle(allowGesture=false)','\n');
+ const settleSource=extractFunction(ai,'settle');
  const tick=async()=>{for(let i=0;i<100;i++)await Promise.resolve();};
  function queueEnv(){
   const events=[],c={copy:structuredClone,FrameValue,$:()=>({hidden:true}),events,api:{ready:Promise.resolve()},canvas:{dataset:{ready:'true'}},scene:{},objectActionQueue:Promise.resolve(),clipboardSerial:Promise.resolve(),selectionQueue:Promise.resolve(),editSerial:Promise.resolve(),appearanceQueue:Promise.resolve(),replicaQueue:Promise.resolve(),animationSerial:Promise.resolve(),tail:Promise.resolve(),sequence:0,nativeIOBusy:false,tools:new Map(),validate:()=>{},json:x=>x,stop:()=>{},fail:(code,message)=>{throw Object.assign(Error(message),{code});},settle:async()=>{},CustomEvent:class {},sceneFileHandle:null,sceneFileName:'old.hash',lastSavedFormat:'hash',closeMenu:()=>{},FrameProjectFile:{reset:()=>{}},frameClearImportNotice:()=>{},frameImportNotice:()=>{},frameSaveBoundFile:async(_path,handle)=>{const writable=await handle.createWritable();try{await c.window.frameEngine.saveHash(writable);}catch(error){try{await writable.abort?.(error);}catch{}throw error;}c.sceneFileHandle=handle;c.frameSetSceneFileName(handle.name);c.lastSavedFormat='hash';await c.rememberSceneFile(handle);},frameSyncEngineVisibility:()=>events.push('visibility'),rememberSceneFile:async()=>events.push('remember'),fileOperationError:e=>events.push('error:'+e.message),window:{dispatchEvent:()=>{},frameEngine:{loadFile:async()=>events.push('open'),saveHash:async()=>events.push('save')}}};

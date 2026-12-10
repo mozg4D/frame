@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {H} from './hash-codec-fixture.mjs';
+import {extractFunction} from './source-extract.mjs';
 
 const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
 const value={name:'\ufeffРусский 😀\n\t',empty:'',surrogates:'\ud800x\udfff',nullable:null,missing:undefined,flags:[true,false],numbers:[0,-0,Math.PI,Number.MIN_VALUE,Number.MAX_SAFE_INTEGER,-Number.MAX_SAFE_INTEGER,Infinity,-Infinity,NaN],typed:new Float64Array([0,-0,1/3]),bytes:new Uint8Array([0,255,13]),nested:[{name:'\ufeffРусский 😀\n\t'}]};
@@ -18,5 +19,5 @@ assert.throws(()=>H.openSnapshot(snapshot.subarray(0,-1)));const cycle={};cycle.
 const id=H.K.parameters,record=await H.pack({id,type:H.T.value,value}),file=record.blob,input=H.reader(file),index=await input.index();assert.equal(index.get(id).type,H.T.value);assert.deepEqual(await input.read(index.get(id)),value);
 const repeated={nodes:Array.from({length:1000},(_,i)=>({name:'Object',visible:true,enabled:true,params:{size:i,segments:16}}))};
 assert(H.snapshot(repeated).byteLength<JSON.stringify(repeated).length,'Repeated authoring keys must be interned');
-for(const symbol of ['function snapshot(){','function checkpoint(before)','function restore(value,heldAnimation=null){','function frameSnapshotContent(','async function frameUndoUI(']){const at=html.indexOf(symbol),line=html.slice(at,html.indexOf('\n',at));assert(!/JSON\./.test(line),symbol+' cannot use JSON');}
+for(const symbol of ['snapshot','checkpoint','restore','frameSnapshotContent','frameUndoUI']){const fn=extractFunction(html,symbol);assert(!/JSON\./.test(fn),symbol+' cannot use JSON');}
 console.log({pass:true,checks:14,historyBytes:snapshot.byteLength,nativeType:H.T.value});

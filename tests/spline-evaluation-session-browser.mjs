@@ -7,15 +7,16 @@ import {fileURLToPath} from 'node:url';
 import {resolve} from 'node:path';
 import {launch,ready} from '../tools/browser.mjs';
 import {gridCage} from './scenes/generate-zoo-10k.mjs';
+import {countCode,replaceCode} from './source-extract.mjs';
 
 export function instrumentSplineEvaluationSession(source){
- const markers={install:'    async function installSplineSurface(n,result,current=()=>true){\n      const space=scene;if(!space)return false;',renderer:'    async function getRenderer() {',batch:'    let splineRecordBatch=null;',visibility:'    function updateSplineVisibility(){',sync:'function frameSyncEngineVisibility(){'};
- for(const marker of Object.values(markers))assert.equal(source.split(marker).length,2,marker);
- return source.replace(markers.install,markers.install+`\n      const testGate=window.__evaluationGate;if(testGate?.armed&&testGate.hash===n.nativeHash){testGate.armed=false;testGate.space=space;testGate.gpu=space.gpu;testGate.reached=true;await testGate.wait;}`)
-  .replace(markers.renderer,markers.renderer+'window.__evaluationRendererCalls=(window.__evaluationRendererCalls||0)+1;')
-  .replace(markers.batch,markers.batch+'window.__evaluationRecordBatch=()=>splineRecordBatch?{depth:splineRecordBatch.depth,spaceCurrent:splineRecordBatch.space===scene}:null;')
-  .replace(markers.visibility,markers.visibility+'if(window.__evaluationGate?.released)window.__evaluationStaleVisibility=(window.__evaluationStaleVisibility||0)+1;')
-  .replace(markers.sync,markers.sync+'if(window.__evaluationGate?.released)window.__evaluationStaleSync=(window.__evaluationStaleSync||0)+1;');
+ const markers={install:'async function installSplineSurface(n,result,current=()=>true){const space=scene;if(!space)return false;',renderer:'async function getRenderer() {',batch:'let splineRecordBatch=null;',visibility:'function updateSplineVisibility(){',sync:'function frameSyncEngineVisibility(){'};
+ for(const marker of Object.values(markers))assert.equal(countCode(source,marker),1,marker);
+ let out=replaceCode(source,markers.install,markers.install+`\n      const testGate=window.__evaluationGate;if(testGate?.armed&&testGate.hash===n.nativeHash){testGate.armed=false;testGate.space=space;testGate.gpu=space.gpu;testGate.reached=true;await testGate.wait;}`);
+ out=replaceCode(out,markers.renderer,markers.renderer+'window.__evaluationRendererCalls=(window.__evaluationRendererCalls||0)+1;');
+ out=replaceCode(out,markers.batch,markers.batch+'window.__evaluationRecordBatch=()=>splineRecordBatch?{depth:splineRecordBatch.depth,spaceCurrent:splineRecordBatch.space===scene}:null;');
+ out=replaceCode(out,markers.visibility,markers.visibility+'if(window.__evaluationGate?.released)window.__evaluationStaleVisibility=(window.__evaluationStaleVisibility||0)+1;');
+ return replaceCode(out,markers.sync,markers.sync+'if(window.__evaluationGate?.released)window.__evaluationStaleSync=(window.__evaluationStaleSync||0)+1;');
 }
 
 export async function splineEvaluationSessionBrowserChecks(page){

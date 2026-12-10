@@ -5,6 +5,9 @@ import {writeFile,mkdir} from 'node:fs/promises';
 import {createHash,webcrypto} from 'node:crypto';
 import {pathToFileURL} from 'node:url';
 import {html,fragment} from './scene-data-runtime.mjs';
+import {extractBetween,extractFunction,extractStatement} from './source-extract.mjs';
+const aiSource=extractFunction(html,'initializeFrameAI');
+const aiFragment=(a,b)=>b?extractBetween(aiSource,a,b):extractStatement(aiSource,a);
 const H=c=>c.repeat(32),A=H('a'),B=H('b'),C=H('c'),R=H('1'),S=H('2'),U=H('3');
 const plain=x=>JSON.parse(JSON.stringify(x));
 const source=(id=R,text='// 😀 Привет\nthrow new Error("must stay inert");\nimport("data:text/javascript,not-run");')=>({id,revision:0,name:'Source',kind:'source',refs:[],payload:{language:'javascript',text}});
@@ -33,15 +36,15 @@ function environment(){
  ${fragment('function nativePut(map,id,field,type,value){')}
  ${fragment('function installNativeRecords(objects,camera=null){','    function deformationRevision(')}
  const version='test',tools=new Map();let tail=Promise.resolve(),sequence=0,nativeIOBusy=false,undoBusy=false,treeGesture=null;const api={ready:Promise.resolve(),transforming:false},heldPointers=new Set(),boxDrag=null,drag=null,copy=v=>structuredClone(v);
- ${fragment('      const fail=(code,message)=>')}
- ${fragment('      function validate(s,v,path=', '      const register=')}
- ${fragment('      const register=')}
+ ${aiFragment('const fail=(code,message)=>')}
+ ${aiFragment('function validate(s,v,path=', 'const register=')}
+ ${aiFragment('const register=')}
  const settle=async()=>{settles++;};
- ${fragment('      FrameAuthorData.attach(', "      register('app.describe'")}
+ ${aiFragment('FrameAuthorData.attach(', "register('app.describe'")}
  FrameAuthorData.installed();
  const docs={get:()=>({version:'fixture:0'})};
- ${fragment('      let documentationWindow=null;', '      async function settleDocument')}
- ${fragment('      async function call(name,args={},bridgeGuard=null,sessionGuard=null,admitted=false,signal=null)')}
+ ${aiFragment('let documentationWindow=null;', 'async function settleDocument')}
+ ${extractFunction(aiSource,'call')}
  return {FrameAuthorData,FrameFields,call,tools,get nodes(){return nodes;},scene,installNativeRecords,frameUndoUI,commit,snapshot,get undo(){return undoStack;},get settles(){return settles;},block(v){nativeIOBusy=v;},restoreData(s){const value=FrameHash.openSnapshot(s);nodes.splice(0,nodes.length,...value.nodes);FrameAuthorData.reset();FrameAuthorData.setRoot(value.authorData);},setValue(owner,field,value){commit(()=>{nodes.find(n=>n.nativeHash===owner)[field]=value;},false);}};
  `;
  return new Function('input','crypto',body)({A,B,codec},webcrypto);

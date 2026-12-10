@@ -2,13 +2,14 @@ import assert from 'node:assert/strict';
 import {readFile,writeFile,mkdir} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
+import {extractBetween} from './source-extract.mjs';
 
 export async function replicaBatchOrderChecks(){
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[],timings=[],check=(name,fn)=>{fn();checks.push({name,pass:true});};
  try{
-  const start=html.indexOf('    function frameReplicaScreenBounds('),end=html.indexOf('    let visibilityFrustum=null;',start);assert.ok(start>=0&&end>start);
+  const block=extractBetween(html,'function frameReplicaScreenBounds(','let visibilityFrustum=null;');
   const context={scene:null,canvas:{width:1000,height:1000},frame:1,view:0,epoch:0,camera:null};
-  const api=Function('context',`let scene,canvas,frameCount,viewIndex,poseEpoch;const cameraUniform=()=>context.camera,meshVisible=mesh=>mesh.visible!==false;${html.slice(start,end)};return {bounds:frameReplicaScreenBounds,index:createFrameReplicaOrderIndex,safe(list){scene=context.scene;canvas=context.canvas;frameCount=context.frame;viewIndex=context.view;poseEpoch=context.epoch;return replicaBatchOrderSafe(list);}};`)(context);
+  const api=Function('context',`let scene,canvas,frameCount,viewIndex,poseEpoch;const cameraUniform=()=>context.camera,meshVisible=mesh=>mesh.visible!==false;${block};return {bounds:frameReplicaScreenBounds,index:createFrameReplicaOrderIndex,safe(list){scene=context.scene;canvas=context.canvas;frameCount=context.frame;viewIndex=context.view;poseEpoch=context.epoch;return replicaBatchOrderSafe(list);}};`)(context);
   const camera=(orthographic=false)=>{const c=new Float32Array(36);c[0]=c[5]=c[10]=c[15]=1;c[19]=1;c[20]=1;c[21]=1;c[24]=.001;c[25]=100;c[26]=orthographic?1:0;c[27]=1;c[28]=c[29]=1000;return c;};
   const box=(name,rect)=>({name,rect,triangleCount:1,boundsMin:[-.1,-.1,0],boundsMax:[.1,.1,0]});
   check('Coplanar and quantized near-depth overlapping pixels keep their authored draw order',()=>{for(const name of ['coplanar','near-depth']){const a=box('first',[100,100,110,110]),middle=box(name,[500,500,510,510]),later=box('later',[505,505,515,515]),rows=[a,middle,later],i=api.index(rows,m=>m.rect,()=>true,1000,1000);assert.equal(i.safe([a,later]),false);}});

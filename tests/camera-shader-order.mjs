@@ -6,13 +6,11 @@ import {readFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
 import vm from 'node:vm';
+import {extractFunction,extractValue,findCode} from './source-extract.mjs';
 const sha=s=>createHash('sha256').update(s).digest('hex');
-function quotedEnd(s,i){const q=s[i++];while(i<s.length){if(s[i]==='\\'){i+=2;continue;}if(s[i]===q)return i+1;if(q==='`'&&s[i]==='$'&&s[i+1]==='{'){i=groupEnd(s,i+1);continue;}i++;}throw Error('Unterminated source literal');}
-function groupEnd(s,i){const close={ '(':')','[':']','{':'}' }[s[i++]];while(i<s.length){if(s[i]===close)return i+1;if('"\'`'.includes(s[i])){i=quotedEnd(s,i);continue;}if('([{'.includes(s[i])){i=groupEnd(s,i);continue;}i++;}throw Error('Unterminated source group');}
-function expression(s,anchor){let i=s.indexOf(anchor);assert.ok(i>=0,anchor);i+=anchor.length;while(/\s/.test(s[i]))i++;const start=i;while(i<s.length){if('"\'`'.includes(s[i])){i=quotedEnd(s,i);continue;}if('([{'.includes(s[i])){i=groupEnd(s,i);continue;}if(',;})]'.includes(s[i]))return s.slice(start,i);i++;}throw Error('No source expression end: '+anchor);}
 const evaluate=(source,env={})=>vm.runInNewContext('('+source+')',env,{timeout:1000});
-const value=(s,anchor,env)=>evaluate(expression(s,anchor),env);
-const scope=(s,anchor)=>{const i=s.indexOf(anchor);assert.ok(i>=0,anchor);const rest=s.slice(i),m=/\n    (?:async )?function /.exec(rest);return m?rest.slice(0,m.index):rest;};
+const value=(s,anchor,env)=>evaluate(extractValue(s,anchor),env);
+const scope=(s,anchor)=>{const m=/function\s+([A-Za-z_$][\w$]*)/.exec(anchor);assert.ok(m,anchor);return extractFunction(s,m[1]);};
 function withoutComments(s){let out='',i=0;while(i<s.length){if(s.slice(i,i+2)==='//'){const end=s.indexOf('\n',i);i=end<0?s.length:end;out+=' ';continue;}if(s.slice(i,i+2)==='/*'){let n=1;i+=2;while(i<s.length&&n){if(s.slice(i,i+2)==='/*'){n++;i+=2;}else if(s.slice(i,i+2)==='*/'){n--;i+=2;}else i++;}assert.equal(n,0,'Unterminated WGSL comment');out+=' ';continue;}out+=s[i++];}return out;}
 export function directiveOrder(code){const clean=withoutComments(code),tokens=clean.match(/@[A-Za-z_][\w]*|[A-Za-z_][\w]*|[{}]/g)||[];let depth=0,declared=false;const directives=[];for(const token of tokens){if(token==='{'){depth++;continue;}if(token==='}'){depth--;continue;}if(depth!==0)continue;if(['fn','struct','var','override','const','alias','const_assert'].includes(token))declared=true;if(['enable','requires','diagnostic'].includes(token)){assert.equal(declared,false,'Global '+token+' directive follows a declaration');directives.push(token);}}assert.equal(depth,0,'Unbalanced WGSL braces');return directives;}
 // Inspect the code passed to the viewport module, independent of comments and other JS object keys.
@@ -43,7 +41,7 @@ function assemblies(html,plugins){
  const feature=scope(html,'async function createFeatureHover(');
  for(const primitiveIndex of [false,true])add('core/feature/primitiveIndex='+primitiveIndex,value(feature,"label:'logical vertex and unique edge ID maps',code:",{...env,primitiveIndex}));
  add('core/spline-visibility',value(scope(html,'async function visibleSplinePoints('),'const code=',env));
- const snapAt=html.indexOf('const code=`${CAMERA_RELATIVE_WGSL}struct Params');assert.ok(snapAt>=0);add('core/snap',value(html.slice(snapAt),'const code=',env));
+ const snapAt=findCode(html,'const code=`${CAMERA_RELATIVE_WGSL}struct Params');assert.ok(snapAt);add('core/snap',value(html.slice(snapAt.start),'const code=',env));
  const box=scope(html,'async function createBoxPipelines('),common=value(box,'const common=',env),raster=value(box,'const raster=',env);
  for(const label of ['vertex mask and element reconstruction','GPU element selection overlay','object rectangle geometry intersection'])add('core/box/'+label,value(box,"label:'"+label+"',code:",{...env,common,raster}));
  add('core/cage',value(scope(html,'async function ensureSplinePipelines('),"label:'spline cage display',code:",env));
@@ -61,8 +59,8 @@ function assemblies(html,plugins){
  }
  const context={viewport:{cameraWGSL:env.CAMERA_RELATIVE_WGSL}};
  for(const [path,s]of Object.entries(plugins)){
-  if(path.startsWith('atomic')){for(const name of ['RENDER_SHADER','PICK_SHADER'])add('plugin/atomic/'+name,value(s.slice(s.indexOf('{code:context.viewport.cameraWGSL+'+name)),'{code:',{context,[name]:value(s,'const '+name+'=')}));}
-  else if(path.startsWith('mill')){const millPreviewRender=value(s,'const millPreviewRender=');add('plugin/mill',evaluate(expression(s,"'Mill compact preview',"),{context,millPreviewRender}));}
+  if(path.startsWith('atomic')){for(const name of ['RENDER_SHADER','PICK_SHADER'])add('plugin/atomic/'+name,value(s.slice(findCode(s,'{code:context.viewport.cameraWGSL+'+name).start),'code:',{context,[name]:value(s,'const '+name+'=')}));}
+  else if(path.startsWith('mill')){const millPreviewRender=value(s,'const millPreviewRender=');add('plugin/mill',value(s,"'Mill compact preview',",{context,millPreviewRender}));}
   else if(path.startsWith('3d-printer')){const beadShader=value(s,'const beadShader='),previewShader=value(s,'const previewShader=',{beadShader});add('plugin/printer',value(s,"'Printer layer preview',",{context,previewShader}));}
   else if(path.startsWith('optics/')||path.startsWith('cut/')){for(const {name,code} of viewportShaderModules(path,s,env.CAMERA_RELATIVE_WGSL))add('plugin/'+name,code);}
   else {const shader=value(s,'const shader=');add('plugin/'+path.split('/')[0],value(s,'code:',{context,shader}));}

@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import {createHash,webcrypto} from 'node:crypto';
 import {readFileSync} from 'node:fs';
+import {extractBetween} from './source-extract.mjs';
 
 const source=readFileSync(process.argv[2]||'index.html','utf8');
-const first=source.indexOf('      const frameExportSha256K='),last=source.indexOf("      tools.get('scene.file').dataOnly",first);
-assert.ok(first>=0&&last>first,'Exact API export block not found');
+const exportBlock=extractBetween(source,'const frameExportSha256K=',"tools.get('scene.file').dataOnly");
 const setup=new Function('env',`
  const {active,exportTransfers,tools,runtime}=env,crypto=env.crypto,URL=env.URL,document=env.document,
   performance=env.clock,setTimeout=env.yieldTimer,sceneFileName='source.hash',
@@ -14,14 +14,14 @@ const setup=new Function('env',`
   saveHash=()=>active('hash'),saveSTL=()=>active('stl'),savePLY=()=>active('ply'),saveVTK=()=>active('vtk'),
   save3MF=()=>active('3mf'),saveGLB=()=>active('glb'),exportPartHash=ids=>active('part:'+ids.join(',')),
   frameSaveBoundFile=(...a)=>{runtime.bound.push(a);return {bound:true};};
- ${source.slice(first,last)}
+ ${exportBlock}
  return {frameExportSha256,frameExportBlobDigest};
 `);
-let ticks=0;
+let ticks=0,uuids=0;
 const env={runtime:{bound:[],clicks:[],yields:0,created:0,released:[],serializer:[],clickError:null},exportTransfers:new Map(),tools:new Map(),
  active:name=>{env.runtime.serializer.push(name);return env.blob;},
  clock:{now:()=>ticks+=20},yieldTimer:cb=>{env.runtime.yields++;queueMicrotask(cb);},
- crypto:{subtle:webcrypto.subtle,randomUUID:()=>String(env.runtime.created)},
+ crypto:{subtle:webcrypto.subtle,randomUUID:()=>String(uuids++)},
  URL:{createObjectURL:()=> 'blob:mock-'+(++env.runtime.created),revokeObjectURL:url=>env.runtime.released.push(url)},
  document:{createElement:type=>{assert.equal(type,'a');return {click(){if(env.runtime.clickError)throw env.runtime.clickError;env.runtime.clicks.push([this.href,this.download]);}};}}
 };
@@ -111,12 +111,12 @@ assert.equal(legacy.whole,1);assert.deepEqual(legacy.reads,[]);
 assert.equal(Buffer.from(inline.base64,'base64').length,legacy.size);assert.equal(inline.sha256,incrementalExpected(legacy.size));
 assert.equal(sha(Buffer.from(inline.base64,'base64')),inline.sha256);
 env.blob=new GuardedBlob(513);
-const download=await run('scene.export',{download:true});
+const download=await run('scene.export',{download:true,transfer:true});
 assert.equal(download.downloadRequested,true);assert.equal(download.transfer.chunkBytes,MiB);
 assert.deepEqual(env.runtime.clicks,[[download.transfer.url,'source.hash']]);
 await run('scene.export.release',{id:download.transfer.id});
 env.runtime.clickError=new Error('Browser refused download');
-await assert.rejects(run('scene.export',{download:true}),/refused download/);
+await assert.rejects(run('scene.export',{download:true,transfer:true}),/refused download/);
 assert.equal(env.exportTransfers.size,0);assert.equal(env.runtime.released.length,3);env.runtime.clickError=null;
 
 const created=env.runtime.created,abort=new AbortController();

@@ -5,6 +5,7 @@ import {fileURLToPath} from 'node:url';
 import {resolve} from 'node:path';
 import {launch,ready} from '../tools/browser.mjs';
 import {gridCage} from './scenes/generate-zoo-10k.mjs';
+import {replaceCode} from './source-extract.mjs';
 
 export async function nativeLineBatchOrderChecks(page,family='instance'){
  const checks=[],rows=[],call=(name,args={})=>page.evaluate(([name,args])=>frameAI.call(name,args),[name,args]),check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});assert.ok(pass,name+': '+JSON.stringify(detail));console.log('[line batch order] '+name);};
@@ -35,6 +36,6 @@ export async function nativeLineBatchOrderChecks(page,family='instance'){
  }catch(error){return {pass:false,checks,rows,error:error.stack};}
 }
 if(process.argv[1]===fileURLToPath(import.meta.url)){
- const option=(name,fallback)=>process.argv.find(a=>a.startsWith('--'+name+'='))?.slice(name.length+3)??fallback,label=option('label','latest'),family=option('family','instance'),source=await readFile(resolve(option('source',fileURLToPath(new URL('../index.html',import.meta.url)))),'utf8'),injected=source.replace('function replicaBatchOrderSafe(list){','function replicaBatchOrderSafe(list){if(window.__lineBatchMode==="ordinary")return false;if(window.__lineBatchMode==="forced")return true;'),session=await launch({headless:true}),errors=[];
+ const option=(name,fallback)=>process.argv.find(a=>a.startsWith('--'+name+'='))?.slice(name.length+3)??fallback,label=option('label','latest'),family=option('family','instance'),source=await readFile(resolve(option('source',fileURLToPath(new URL('../index.html',import.meta.url)))),'utf8'),injected=replaceCode(source,'function replicaBatchOrderSafe(list){','function replicaBatchOrderSafe(list){if(window.__lineBatchMode==="ordinary")return false;if(window.__lineBatchMode==="forced")return true;'),session=await launch({headless:true}),errors=[];
  try{await session.page.route('**/index.html',route=>route.fulfill({contentType:'text/html',body:injected}));await session.page.reload();await ready(session.page);session.page.on('pageerror',e=>errors.push(e.stack));await session.page.evaluate(()=>{window.__lineBatchErrors=[];frameEngine.renderer.device.addEventListener('uncapturederror',e=>__lineBatchErrors.push(e.error.message));frameEngine.renderer.device.pushErrorScope('validation');});const report=await nativeLineBatchOrderChecks(session.page,family);report.family=family;report.errors=errors;report.gpu=await session.page.evaluate(async()=>({validation:(await frameEngine.renderer.device.popErrorScope())?.message||null,uncaptured:__lineBatchErrors}));report.pass&&=!errors.length&&!report.gpu.validation&&!report.gpu.uncaptured.length;report.sourceSHA256=createHash('sha256').update(source).digest('hex');await mkdir(new URL('./results/',import.meta.url),{recursive:true});await writeFile(new URL('./results/native-line-batch-order-'+label+'.json',import.meta.url),JSON.stringify(report,null,2));console.log(JSON.stringify(report,null,2));process.exitCode=report.pass?0:1;}finally{await session.close();}
 }

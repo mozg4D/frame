@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {launch,ready} from '../tools/browser.mjs';
+import {replaceCode} from './source-extract.mjs';
 const session=await launch({headless:true}),{page}=session;
 const call=(name,args={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]);
 const capture=()=>page.evaluate(async()=>{
@@ -10,9 +11,9 @@ const capture=()=>page.evaluate(async()=>{
  }finally{if(b.mapState==='mapped')b.unmap();b.destroy();}
 });
 try{
- const source=await readFile(new URL('../index.html',import.meta.url),'utf8'),anchor='    function orderedReplicaFrameBytes(instances,limits){';
- assert.equal(source.split(anchor).length,2);
- await page.route('**/index.html',r=>r.fulfill({contentType:'text/html',body:source.replace(anchor,anchor+'if(globalThis.qaLimits)limits=globalThis.qaLimits;')}));
+ const source=await readFile(new URL('../index.html',import.meta.url),'utf8'),anchor='function orderedReplicaFrameBytes(instances,limits){';
+ const injected=replaceCode(source,anchor,anchor+'if(globalThis.qaLimits)limits=globalThis.qaLimits;');
+ await page.route('**/index.html',r=>r.fulfill({contentType:'text/html',body:injected}));
  await page.goto(session.url+'/index.html');await ready(page);
  const errors=[];page.on('pageerror',e=>errors.push(e.message));
  await page.evaluate(()=>{const d=frameEngine.renderer.device;window.qaCapacityGPU={d,errors:[]};d.pushErrorScope('validation');d.addEventListener('uncapturederror',e=>qaCapacityGPU.errors.push(e.error.message));});

@@ -2,18 +2,19 @@ import assert from 'node:assert/strict';
 import {readFile,writeFile,mkdir} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
+import {extractBetween,extractFunction,extractScript,extractStatement,hasCode,replaceCode} from './source-extract.mjs';
 
 // Execute the actual API schema/validator, handler, native factory, defaults and catalogue. Only
 // unrelated editor/rendering ownership is inert; no replacement naming algorithm.
 function harness(html){
- const kernel=Function('return ('+html.match(/<script id="frame-spline-kernel" type="text\/plain">([\s\S]*?)<\/script>/)[1]+')')()();
- const defaultsStart=html.indexOf('const defaults = fields =>');
- const definitionSource=html.match(/^const boltLabels = .*$/m)[0]+'\n'+html.slice(html.indexOf('const approximation ='),html.indexOf('const generatorTypes'))+'\n'+html.slice(defaultsStart,html.indexOf('\n\n',defaultsStart));
- const factorySource=html.slice(html.indexOf('function hardwareName('),html.indexOf('function demo()'));
- const parameterSource=html.slice(html.indexOf('      function parameters('),html.indexOf("      register('scene.catalogue'",html.indexOf('      function parameters(')));
- const handlerSource=html.slice(html.indexOf("      register('scene.create'"),html.indexOf("      register('morph.edit'"));
- const schemaSource=html.slice(html.indexOf('      const fail=(code,message)=>'),html.indexOf('      const register=(name,description,inputSchema,'));
- const anyParamsSource=html.match(/^      const anyParams=.*$/m)[0];
+ const kernel=Function('return ('+extractScript(html,'frame-spline-kernel')+')')()();
+ const ai=extractFunction(html,'initializeFrameAI');
+ const definitionSource=extractStatement(html,'const boltLabels =')+'\n'+extractBetween(html,'const approximation =','const generatorTypes')+'\n'+extractStatement(html,'const defaults = fields =>');
+ const factorySource=extractBetween(html,'function hardwareName(','function demo()');
+ const parameterSource=extractBetween(ai,'function parameters(',"register('scene.catalogue'");
+ const handlerSource=extractStatement(ai,"register('scene.create'");
+ const schemaSource=extractBetween(ai,'const fail=(code,message)=>', 'const register=(name,description,inputSchema,');
+ const anyParamsSource=extractStatement(ai,'const anyParams=');
  const code=`${definitionSource}
  let handler,inputSchema,nodes=[],serial=0,selected,focusId,anchorId,selectedTag;const selectedTags=new Set();
  const FramePlugins={ensureType:async()=>{},owner:()=>null,dispatch:()=>{},parameterPatch:(_n,params)=>({...params})},FrameParameters={validate:()=>{}};
@@ -63,8 +64,8 @@ export async function sceneCreateNameCPUChecks(){
   }
   const repeated=[];for(let i=0;i<3;i++)repeated.push(await h.call({type:'nut',name:'Nut',params:{type:'high',size:'M10'}}));
   check('Repeated explicit names remain exact on distinct metadata owners',()=>{assert.ok(repeated.every(n=>n.name==='Nut'));assert.equal(new Set(repeated.map(n=>n.id)).size,3);});
-  const fixed='n.name=a.name??(hardwareName(n)||n.name);';assert.ok(html.includes(fixed));
-  const legacy=harness(html.replace(fixed,'if(a.name===undefined)n.name=hardwareName(n)||n.name;'));
+  const fixed='n.name=a.name??(hardwareName(n)||n.name);';assert.ok(hasCode(html,fixed));
+  const legacy=harness(replaceCode(html,fixed,'if(a.name===undefined)n.name=hardwareName(n)||n.name;'));
   for(const [c,wrong]of [[cases[0],'regular M6'],[cases[1],'DIN 125 M6'],[cases[2],'DIN 912 M6*20'],[cases[3],'Oak']]){
    const n=await legacy.call({type:c.type,name:c.label,params:c.params});check('Historical '+c.type+' handler fails the explicit-name oracle',()=>{assert.equal(n.name,wrong);assert.notEqual(n.name,c.label);});
   }

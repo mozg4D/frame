@@ -8,11 +8,12 @@ import {readFile} from 'node:fs/promises';
 import {createHash,webcrypto} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
 import vm from 'node:vm';
+import {extractBetween,extractFunction,extractStatement} from './source-extract.mjs';
 export async function sceneControlDataReviewChecks({html:providedHtml}={}){
 const frozenHTML=providedHtml??await readFile(new URL('../index.html',import.meta.url),'utf8');
 const readIndex=async()=>frozenHTML,sha=source=>createHash('sha256').update(source).digest('hex');
-const slice=(source,start,end)=>{const a=source.indexOf(start),b=source.indexOf(end,a+start.length);assert.ok(a>=0&&b>a,`Missing native extraction anchors: ${start} / ${end}`);return source.slice(a,b);};
-const line=(source,start)=>slice(source,start,'\n'),plain=value=>JSON.parse(JSON.stringify(value));
+const slice=(source,start,end)=>extractBetween(source,start,end);
+const line=(source,start)=>extractStatement(source,start),plain=value=>JSON.parse(JSON.stringify(value));
 const defer=()=>{let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b;});return {promise,resolve,reject};};
 const tick=async(n=100)=>{for(let i=0;i<n;i++)await Promise.resolve();};
 const groups=[],checks=[],started=performance.now();
@@ -68,8 +69,8 @@ await suite('independent-copy-probes',html,async check=>{
 }
 
 {
-const html=await readIndex(),callSource=line(html,'async function call(name,args={},bridgeGuard=null,sessionGuard=null,admitted=false,signal=null)');
-const code=slice(html,"      const fail=(code,message)=>","      const register=");
+const html=await readIndex(),ai=extractFunction(html,'initializeFrameAI'),callSource=extractFunction(ai,'call');
+const code=slice(ai,"const fail=(code,message)=>","const register=");
 function env({readOnly=true,settle=async()=>{},tail=Promise.resolve(),run=()=>({data:'inert'})}={}){let settlements=0,runs=0;const tool={inputSchema:{type:'object',properties:{},additionalProperties:true},annotations:{readOnlyHint:readOnly},authoringData:true,dataOnly:readOnly,run:(...args)=>{runs++;return run(...args);}};const c={copy:structuredClone,FrameAuthorData:{json:plain,busy:false},scene:{},nativeIOBusy:false,undoBusy:false,frameUITransaction:0,numericSession:null,treeGesture:null,api:{transforming:false},heldPointers:new Set(),boxDrag:null,drag:null,tools:new Map([['authorData.get',tool]]),tail,sequence:0,json:plain,stop:()=>{throw Error('unexpected pause');},resolve:()=>{throw Error('unexpected owner resolution');},FramePlugins:{},settle:async()=>{settlements++;await settle(c);},window:{dispatchEvent:()=>{}},CustomEvent:class{},statistics:()=>({settlements,runs})};vm.createContext(c);vm.runInContext(code+slice(html,'let documentationWindow=null;','      async function settleDocument')+callSource,c);return c;}
 await suite('independent-queue-probes',html,async check=>{
  await check('Data-only read never invokes forced plugin/GPU settlement',async()=>{const c=env({settle:async()=>{throw Error('must not settle');}});assert.deepEqual(plain(await c.call('authorData.get')),{data:'inert'});assert.deepEqual(c.statistics(),{settlements:0,runs:1});});
@@ -103,7 +104,7 @@ await suite('independent-history-probes',html,async check=>{
 {
 const html=await readIndex();
 function lifecycleEnvironment({initial=true}={}){
- const service=codecSource+'const FrameValue=createFrameHashCodec().values;'+keySource+slice(html,'const FrameAuthorData=(()=>{','const FrameDocumentation='),listener=slice(html,"FrameViewWindows.onWindow('frame-engine-scene',e=>{","FrameViewWindows.onWindow('frame-engine-selection'"),dispose=line(html,'function disposeScene(value){'),event=line(html,'function canonicalMeshIndices(){')+'\n'+slice(html,'function nativeSceneEvent(','    function nativeSceneStats(name){'),load=slice(html,'async function loadHash(file,','\n\n    async function newFile(){'),fresh=slice(html,'async function newFile(){','\n\n    async function start(){'),startup=slice(html,'async function start(){','    const zipCRC32='),fileTask=line(html,'frameNativeFileTask=(run,'),settleDocument=line(html,'async function settleDocument(replace=false)'),call=line(html,'async function call(name,args={},bridgeGuard=null,sessionGuard=null,admitted=false,signal=null)'),schemas=slice(html,'      const fail=(code,message)=>','      const register=');
+ const service=codecSource+'const FrameValue=createFrameHashCodec().values;'+keySource+slice(html,'const FrameAuthorData=(()=>{','const FrameDocumentation='),ai=extractFunction(html,'initializeFrameAI'),listener=slice(html,"FrameViewWindows.onWindow('frame-engine-scene',e=>{","FrameViewWindows.onWindow('frame-engine-selection'"),dispose=extractFunction(html,'disposeScene'),event=extractFunction(html,'canonicalMeshIndices')+'\n'+slice(html,'function nativeSceneEvent(','function nativeSceneStats(name){'),load=extractFunction(html,'loadHash'),fresh=extractFunction(html,'newFile'),startup=slice(html,'async function start(){','const zipCRC32='),fileTask=line(html,'frameNativeFileTask=(run,'),settleDocument=extractFunction(ai,'settleDocument'),call=extractFunction(ai,'call'),schemas=slice(ai,'const fail=(code,message)=>','const register=');
  const code=`
  let mode='ok',strictSettle=false,settlements=0,ordinaryRuns=0,disposed=0,rendered=0,completedEvents=0,listenerErrors=[],allocation=0;
  let replicaAuthoringIndexCache=null,objectPickCycle=null,objectSelectionOccurrence=null;

@@ -5,13 +5,16 @@ import {readFile,writeFile,mkdir} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
 import {H} from './hash-codec-fixture.mjs';
+import {extractBetween,extractFunction,extractStatement,findCode} from './source-extract.mjs';
 
 function fixture(html,{legacy=false,type='spline_patch'}={}){
- const start=html.indexOf('const editingNow=isEditing(),version=liveVersions.get(n)||0,old=states.get(n.id);'),end=html.indexOf('        try{publicationChanged=true;',start),shape=html.split('\n').find(s=>s.startsWith('  function shape(n){')),preview=html.split('\n').find(s=>s.startsWith('  function preview(n,')),finish=html.split('\n').find(s=>s.startsWith('  function finishTransform(t,'));assert(start>=0&&end>start&&shape&&preview&&finish);
- let source=html.slice(start,end);if(legacy){const a=source.indexOf('const staticSignature='),b=source.indexOf('const changes=',a);assert(a>=0&&b>a);source=source.slice(0,a)+'const signature=editingNow?null:frameValueKey([n.enabled,shape(n),inputs,inputPivots]);if(!editingNow&&old?.signature===signature)return old.data;\n'+source.slice(b);}
+ const splineBlock=extractBetween(html,'window.FrameSpline=(()=>{','</script>');
+ const shape=extractFunction(splineBlock,'shape'),preview=extractStatement(splineBlock,'function preview(n,'),finish=extractFunction(splineBlock,'finishTransform');
+ let source=extractBetween(splineBlock,'const editingNow=isEditing(),version=liveVersions.get(n)||0,old=states.get(n.id);','try{publicationChanged=true;');
+ if(legacy){const a=findCode(source,'const staticSignature='),b=a?findCode(source,'const changes=',a.end):null;assert(a&&b);source=source.slice(0,a.start)+'const signature=editingNow?null:frameValueKey([n.enabled,shape(n),inputs,inputPivots]);if(!editingNow&&old?.signature===signature)return old.data;\n'+source.slice(b.start);}
  const data=()=>({version:2,vertices:{v0:[0,0,0],v1:[4,0,0]},segments:{s0:{a:'v0',b:'v1',ha:[1,0,0],hb:[-1,0,0]}},sequences:[{id:'q0',segments:['s0'],closed:false}]}),n={id:'owner',nativeHash:'hash',enabled:true,type,params:{offset:5},...type==='spline'?{splineData:data()}:{}},counts={keys:0,admissions:0,requests:0,refreshes:0,checkpoints:0,previews:0},env={n,states:new Map(),liveChanges:new WeakMap(),liveVersions:new WeakMap(),inputs:type==='spline'?[]:[data()],inputPivots:type==='spline'?[]:[[1,0,0,0,1,0,0,0,1,0,0,0]],dependencies:[],inputSources:[],inputFrames:[],transformEdit:null,edit:{selection:new Set(['v0'])},supported:new Set(['spline','spline_patch','extrude','instance']),special:new Set(),objectReference:()=>null,node:()=>null,counts,
   frameValueKey:value=>{counts.keys++;return H.values.key(value);},isEditing:()=>!!env.transformEdit,patchOwner:()=>null,previewIncidentCells:()=>false,FrameMorph:{previewEdit:()=>false,afterEdit:()=>{}},FrameMorphMath:{points:()=>({})},window:{frameEngine:{previewSplineData:()=>counts.previews++,setSplineDisplay:async()=>{}}},request:()=>counts.requests++,refresh:()=>counts.refreshes++,finishTopology:()=>{},weldSingle:()=>{},checkpoint:()=>counts.checkpoints++};
- const versions=html.slice(html.indexOf('  function createCageVersions()'),html.indexOf('  function restore(n,s)',html.indexOf('  function createCageVersions()')));
+ const versions=extractBetween(splineBlock,'function createCageVersions()','function restore(n,s)');
  env.inputSources=env.inputs.map(()=>({node:{id:'profile'}}));
  const run=Function('env',`with(env){${shape};${versions};return function(){${source};counts.admissions++;state.data={admission:counts.admissions};return state.data;};}`)(env),handlers=Function('env',`with(env){${preview}\n${finish};return {preview,finishTransform};}`)(env);
  const baseline=()=>run(),editing=value=>{env.transformEdit=value?{}:null;},state=()=>env.states.get(n.id),version=value=>env.liveVersions.set(n,value);

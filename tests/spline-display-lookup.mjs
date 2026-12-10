@@ -2,18 +2,16 @@ import assert from 'node:assert/strict';
 import {readFile,writeFile,mkdir} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
+import {extractFunction} from './source-extract.mjs';
 
 export async function splineDisplayLookupChecks(){
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[];
  const check=(name,fn)=>{fn();checks.push({name,pass:true});};
  try{
-  const start=html.indexOf('    function createFrameSplineDisplayLookup('),end=html.indexOf('    const splineDisplayLookup=',start);assert.ok(start>=0&&end>start);
-  const factory=Function(html.slice(start,end)+';return createFrameSplineDisplayLookup;')();
+  const factory=Function(extractFunction(html,'createFrameSplineDisplayLookup')+';return createFrameSplineDisplayLookup;')();
   const displays=new Map(),lookup=factory(displays),key=JSON.stringify,data=()=>({vertices:{a:[0,0,0],b:[2,0,0]},segments:{s:{a:'a',b:'b',ha:[0,0,0],hb:[0,0,0]}},approximation:{angle:10}});
   const make=(hash,cage=data())=>{const display={hash,data:cage,ranges:new Map([['s',{}]]),edgeKeys:new Map([['s',key([cage.vertices.a,cage.vertices.b,cage.segments.s.ha,cage.segments.s.hb,undefined,cage.approximation])]]),samples:new Map([['s',[[0,0,0],[2,0,0]]]])};displays.set(hash,display);lookup.set(display);return display;};
-  const sampleStart=html.indexOf('  function surfaceDisplaySamples(data,'),sampleEnd=html.indexOf('  async function buildNow(',sampleStart);assert.ok(sampleStart>=0&&sampleEnd>sampleStart);
-  const segKeyStart=html.indexOf('function frameSplineSegmentKey('),segKeyEnd=html.indexOf('// Derived normal images',segKeyStart);assert.ok(segKeyStart>=0&&segKeyEnd>segKeyStart);
-  const samples=Function('window','frameValueKey',html.slice(segKeyStart,segKeyEnd)+'\n'+html.slice(sampleStart,sampleEnd)+';return surfaceDisplaySamples;')({frameEngine:{splineDisplaysForData:cage=>lookup.get(cage)}},key);
+  const samples=Function('window','frameValueKey',extractFunction(html,'frameSplineSegmentKey')+'\n'+extractFunction(html,'surfaceDisplaySamples')+';return surfaceDisplaySamples;')({frameEngine:{splineDisplaysForData:cage=>lookup.get(cage)}},key);
   const live=make('live');
   check('Current display samples use exact authored cage identity',()=>{assert.deepEqual(lookup.get(live.data),[live]);assert.equal(samples(live.data)[0][1],live.samples.get('s'));assert.equal(samples(structuredClone(live.data)),null);});
   check('Negative and positive lookup never scan unrelated displays',()=>{for(let i=0;i<10000;i++)make('unrelated'+i);displays.values=()=>{throw Error('Unexpected display scan');};assert.equal(samples(data()),null);assert.equal(samples(live.data)[0][1],live.samples.get('s'));});

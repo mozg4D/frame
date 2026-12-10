@@ -3,13 +3,10 @@ import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {createHash, webcrypto} from 'node:crypto';
 import vm from 'node:vm';
+import {extractBetween,extractStatement,findCode} from './source-extract.mjs';
 
 const html = await readFile(new URL('../index.html', import.meta.url), 'utf8');
-const extract = (first, next, from = 0) => {
-  const start = html.indexOf(first, from), end = html.indexOf(next, start);
-  assert.ok(start >= 0 && end > start, 'Source boundary: ' + first);
-  return html.slice(start, end);
-};
+const extract = (first, next, from = 0) => extractBetween(html, first, next, from);
 const checks = [], check = (name, value) => {assert.ok(value, name);checks.push({name, pass: true});};
 class Element extends EventTarget {
   constructor(tag, document) {super();this.tagName = tag.toUpperCase();this.ownerDocument = document;this.children = [];this.parentNode = null;this.attributes = {};this.textContent = '';}
@@ -60,7 +57,7 @@ check('Player skips editor input while retaining direct scene input and lifecycl
 control.register(mount);await Promise.resolve();window.dispatchEvent(new Event('pagehide'));
 check('Page retirement cleans inline UI without closing its host', state.cleanup === 4 && state.close === 0 && control.inspect().panels === 0);
 
-const startSource = extract('async function start(){', 'const zipCRC32=', html.indexOf('async function newFile(){'));
+const startSource = extract('async function start(){', 'const zipCRC32=', findCode(html, 'async function newFile(){').start);
 let releaseResources, releaseScene, releaseLoad;
 const loadCalls = [], startContext = vm.createContext({frameHTMLPlayer: {name: 'Example.hash', ready: new Promise(resolve => {releaseResources = resolve;}), scene: new Promise(resolve => {releaseScene = resolve;})}, document: {title: 'Frame'}, loadHash: async (...args) => {loadCalls.push(args);await new Promise(resolve => {releaseLoad = resolve;});}});
 const start = vm.runInContext(startSource + '\nstart', startContext), pendingStart = start();
@@ -74,14 +71,14 @@ check('Player startup completes with the scene title', startContext.document.tit
 const failure = Error('WebGPU unavailable');startContext.loadHash = async () => {throw failure;};
 await assert.rejects(start, error => error === failure);
 check('Player startup propagates renderer/HASH loading failures', true);
-const catchSource = html.match(/api\.ready=start\(\)\.catch\(error=>\{[^\n]+\}\);/)?.[0];
+const catchSource = extractStatement(html, 'api.ready=start().catch(error=>{');
 assert.ok(catchSource, 'Shipped ready error handler');
 const readyContext = vm.createContext({api: {}, start: () => Promise.reject(failure), frameHTMLPlayer: {}, canvas: {dataset: {}}, status: {hidden: true}, fileOperationError() {}});
 vm.runInContext(catchSource, readyContext);
 await assert.rejects(readyContext.api.ready, error => error === failure);
 check('API readiness rejects and exposes a visible player failure', readyContext.canvas.dataset.ready === 'error' && !readyContext.status.hidden && readyContext.status.textContent === failure.message);
 
-const cameraSource = extract('function applyNativeCamera(v,preservePerspective=false){', 'function nativeSceneEvent(', html.indexOf('async function getRenderer('));
+const cameraSource = extract('function applyNativeCamera(v,preservePerspective=false){', 'function nativeSceneEvent(', findCode(html, 'async function getRenderer(').start);
 const camera = vm.createContext({frameHTMLPlayer: {}, scene: {center: [0, 0, 0], scale: 1}, viewStates: [[], [], [], []], rotatePoint: point => point, defaultCamera: () => new Array(12).fill(0), viewIndex: 3, activeView: 3, mainActiveView: 3, single: false, viewShadings: [], viewShadingNames: ['solid', 'solid-wire', 'wire', 'off'], defaultViewShadings: [], shadingMode: '', restoreCamera(value) {camera.restored = value;}, orbitGeneration: 0, renderViews() {}, window: {dispatchEvent() {}}, CustomEvent: class {}, elementMode: 'object'});
 const applyCamera = vm.runInContext(cameraSource + '\napplyNativeCamera', camera);
 const saved = new Float64Array(27);saved[2] = 2;saved[11] = 5;saved[14] = saved[17] = saved[20] = 1;saved[21] = 3;saved[22] = 0;saved.set([1, 2, 0, 3], 23);
@@ -89,7 +86,7 @@ applyCamera(saved);
 check('Player restores the saved Perspective camera in a single viewport', camera.single && camera.viewIndex === 0 && camera.activeView === 0 && camera.mainActiveView === 0 && camera.restored === camera.viewStates[0] && camera.viewStates[0][2] === saved[2]);
 check('Player preserves authored per-view shading', Array.from(camera.viewShadings).join(',') === 'solid-wire,wire,solid,off');
 
-const fileStart = html.indexOf('const FrameFileSources=(()=>{');
+const fileStart = findCode(html, 'const FrameFileSources=(()=>{').start;
 const exportSource = extract('async function exportResources(add){', 'function inspect(){', fileStart);
 const sha256 = async bytes => createHash('sha256').update(bytes).digest('hex');
 function linkedHarness() {

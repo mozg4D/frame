@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
+import {extractBetween,extractFunction} from './source-extract.mjs';
 const html=readFileSync(process.argv[2]||'index.html','utf8');
-const take=(a,b)=>{const x=html.indexOf(a),y=html.indexOf(b,x+a.length);assert.ok(x>=0&&y>x,a);return html.slice(x,y);};
-const scope=take('    const frameReplicaArrayMax=', '    function surfacePlacements(')+take('    function syncReplicas(', '    function syncNativeObjects');
+const scope=extractBetween(html,'const frameReplicaArrayMax=','function surfacePlacements(')+'\n'+extractFunction(html,'syncReplicas');
 const harness=new Function('env',`
  const {scene,nodes,track,FM}=env, noop=()=>{},renderer={device:{queue:{writeBuffer:noop}}},gpuLeases=new WeakMap(),
   splineDisplays=new Map(),replicaPlacements=new Map(),surfaceSamplers=new Map(),splineLoadBatch=false,selectionScope='objects',objectSelection=[],

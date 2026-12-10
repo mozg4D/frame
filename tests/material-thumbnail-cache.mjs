@@ -2,14 +2,15 @@ import assert from 'node:assert/strict';
 import {readFile,writeFile,mkdir} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
+import {extractFunction} from './source-extract.mjs';
 
 export async function materialThumbnailCacheChecks(){
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[],timings=[];const check=(name,fn)=>{fn();checks.push({name,pass:true});};
  try{
-  const a=html.indexOf('function frameMaterialThumbnailStamp('),b=html.indexOf('\n}',html.indexOf('function materialThumbnail(index)',a))+2;assert.ok(a>=0&&b>a);let encodes=0,draws=0;
+  const thumbSrc=extractFunction(html,'frameMaterialThumbnailStamp')+'\n'+extractFunction(html,'materialThumbnail');let encodes=0,draws=0;
   const materials=[{uid:'default',name:'Default',h:0,s:0,l:50,emm:0,rough:50,metal:0,opac:0,bump:0},{uid:'metal',name:'Metal',h:30,s:80,l:40,emm:0,rough:10,metal:100,opac:0,bump:0}],cache=new Map();
   const document={createElement:()=>({getContext:()=>({}),toDataURL:()=>`data:image/png;fixture,${++encodes}`})};
-  const api=Function('materials','materialThumbnails','document','renderMatToCanvas',html.slice(a,b)+';return {thumbnail:materialThumbnail};')(materials,cache,document,()=>{draws++;});
+  const api=Function('materials','materialThumbnails','document','renderMatToCanvas',thumbSrc+';return {thumbnail:materialThumbnail};')(materials,cache,document,()=>{draws++;});
   const first=api.thumbnail(0),at=performance.now();for(let i=0;i<10000;i++)assert.equal(api.thumbnail(0),first);timings.push({name:'10000 unchanged browser chips',ms:performance.now()-at,pngEncodes:encodes,previewDraws:draws});
   check('10000 unchanged material chips share one rendered PNG',()=>{assert.equal(encodes,1);assert.equal(draws,1);});
   check('Name-only editing preserves the rendered preview',()=>{materials[0].name='Renamed';assert.equal(api.thumbnail(0),first);assert.equal(encodes,1);});

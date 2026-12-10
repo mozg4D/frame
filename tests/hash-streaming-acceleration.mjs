@@ -3,6 +3,7 @@ import {readFile} from 'node:fs/promises';
 import {randomBytes} from 'node:crypto';
 import {H} from './hash-codec-fixture.mjs';
 import {launch,ready} from '../tools/browser.mjs';
+import {extractFunction,hasCode} from './source-extract.mjs';
 
 const checks=[],check=(name,pass,detail)=>{assert.ok(pass,name+(detail!==undefined?': '+JSON.stringify(detail):''));checks.push({name,pass:true});console.log('PASS',name);};
 
@@ -100,10 +101,8 @@ const checks=[],check=(name,pass,detail)=>{assert.ok(pass,name+(detail!==undefin
 
   // 1e. Verify no artificial 100000/10000 caps remain in decodeAppearancePlan
   const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
-  const appStart=html.indexOf('    async function decodeAppearancePlan('),appEnd=html.indexOf('    function validateOwnerPolygonMasks(',appStart);
-  assert.ok(appStart>0&&appEnd>appStart);
-  const appSrc=html.slice(appStart,appEnd);
-  assert.ok(!appSrc.includes('<=100000')&&!appSrc.includes('>10000'),'No artificial 100k/10k appearance caps');
+  const appSrc=extractFunction(html,'decodeAppearancePlan');
+  assert.ok(!hasCode(appSrc,'<=100000')&&!hasCode(appSrc,'>10000'),'No artificial 100k/10k appearance caps');
   check('Artificial appearance caps removed from decodeAppearancePlan',true);
 }
 

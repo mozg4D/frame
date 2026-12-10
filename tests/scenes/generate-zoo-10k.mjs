@@ -8,6 +8,7 @@ import {fileURLToPath} from 'node:url';
 globalThis.crypto??=webcrypto;
 const defaultOutput=new URL('stress-zoo-10k.hash',import.meta.url);
 const supported=['spline','square','circle','polyhedron','text','helix','gear','pulley','spline_patch','extrude','sweep','lathe','boolean','cube','cylinder','tube','sphere','capsule','nut','washer','bolt','render','instance','cloner','symmetry','target'];
+import {extractBetween} from '../source-extract.mjs';
 const stableId=(space,index)=>createHash('sha256').update('frame-native-zoo-v1:'+space+':'+index).digest('hex').slice(0,32);
 const matrix=(x=0,y=0,z=0)=>Float64Array.from([1,0,0,0,1,0,0,0,1,x,y,z]);
 
@@ -100,9 +101,9 @@ export async function ensureZooScene({output,metadataOutput,count=10000,force=fa
  const outputPath=output instanceof URL?fileURLToPath(output):resolve(output),metaPath=metadataOutput instanceof URL?fileURLToPath(metadataOutput):metadataOutput?resolve(metadataOutput):outputPath.replace(/\.hash$/i,'.json');
  if(!force)try{const metadata=JSON.parse(await readFile(metaPath,'utf8'));if(metadata.count===count&&metadata.version===2){await stat(outputPath);return {existing:true,output:outputPath,path:outputPath,metadataPath:metaPath,metadata};}}catch{}
  const html=await readFile(new URL('../../index.html',import.meta.url),'utf8');
- const hashSource=html.slice(html.indexOf('function createFrameHashCodec(){'),html.indexOf('const FrameHash=createFrameHashCodec();'));
- const defs=html.slice(html.indexOf('const approximation = '),html.indexOf('\nconst generatorTypes ='));
- const codec=html.slice(html.indexOf('function createFrameSplineCodec(types){'),html.indexOf('// The cubic kernel, workers and GPU pipelines are lazy'));
+ const hashSource=extractBetween(html,'function createFrameHashCodec(){','const FrameHash=createFrameHashCodec();');
+ const defs=extractBetween(html,'const approximation = ','const generatorTypes =');
+ const codec=extractBetween(html,'function createFrameSplineCodec(types){','// The cubic kernel, workers and GPU pipelines are lazy');
  const H=Function(hashSource+';return createFrameHashCodec()')(),S=Function('types','const boltLabels={DIN912:"DIN 912"};'+defs+';const defaults=fields=>Object.fromEntries(Object.entries(fields).map(([k,v])=>[k,Array.isArray(v)?v[0]:v]));'+codec+';return createFrameSplineCodec(types)')(supported),{K,T}=H;
  const scene=buildZooScene({count}),records=[],put=(id,type,value)=>records.push({id,type,value}),field=(id,key,type,value)=>put(H.address(id,key),type,value);
  put(K.version,T.uint32,new Uint32Array([1]));put(K.all,T.ids,scene.objects.map(n=>n.hash));

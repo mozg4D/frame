@@ -2,9 +2,10 @@
 // qualification is provided separately by material-replica-batches-browser.mjs.
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
+import {extractBetween,hasCode} from './source-extract.mjs';
 
-const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),start=html.indexOf('    function issueReplicaSurface('),end=html.indexOf('    function retireOrderedReplicas(',start);assert.ok(start>0&&end>start);
-const source=html.slice(start,end),identity=()=>Float64Array.from([1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]);
+const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
+const source=extractBetween(html,'function issueReplicaSurface(','function retireOrderedReplicas('),identity=()=>Float64Array.from([1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]);
 function fixture(){
  const scene={meshes:[]},record={writes:[],draws:[],bindings:[],released:[]},state={pipeline:{},instances:{}},materialState={...state,material:true},library={group:{}},r={device:{queue:{writeBuffer(buffer,offset,data){buffer.data=new Uint8Array(data.buffer,data.byteOffset,data.byteLength).slice();record.writes.push(buffer);}},createBindGroup:descriptor=>descriptor}},pass={setPipeline(){},setBindGroup(...args){record.bindings.push(args);},setIndexBuffer(){},draw(count,instances){record.draws.push({count,instances,indexed:false});},drawIndexed(count,instances){record.draws.push({count,instances,indexed:true});}},options={safe:true,pending:false};
  const collect=Function('scene','viewIndex','frameCount','pluginSurfaceStyle','pluginSurfaceFilter','meshVisible','materialTransparent','materialMeshGPU','materialReplicaPipeline','replicaPipeline','replicaBatchOrderSafe','releaseGPU','meshAllocator','GPUBufferUsage','FM','polygonWire','floatingOriginRebases',source+';return drawReplicaBatches;')(scene,0,5,m=>m.style,m=>m.filter,m=>m.visible!==false,m=>m.transparent,(r,m)=>m.material,(r,m,a)=>options.pending?null:materialState,()=>options.pending?null:state,()=>options.safe,buffer=>{assert.ok(!buffer.dead);buffer.dead=true;record.released.push(buffer);},(r,owner)=>(label,size)=>{const buffer={label,size};owner.buffers.push(buffer);return buffer;},{STORAGE:1,COPY_DST:2},{determinant:()=>1},()=>false,0);
@@ -35,6 +36,6 @@ function fixture(){
 {
  const f=fixture(),a=f.mesh('a'),b=f.mesh('b');b.connected={flags:{}};assert.equal(f.run().size,0,'different component selection buffers never share a draw');b.connected=a.connected;b.normals={};assert.equal(f.run().size,0,'stale shading publication does not enter source batch');
 }
-assert.ok(html.includes('[0,3,4,5,10,11,13].map(binding=>'),'material mesh reserves seven vertex storage bindings plus one instance array');
-const shader=html.slice(html.indexOf('        const shaderSource = `'),html.indexOf('    function clearFeatureDraws('));assert.equal((shader.match(/logicalIndices/g)||[]).length,1,'removed material binding2 is only an unused shared shader declaration');
+assert.ok(hasCode(html,'[0,3,4,5,10,11,13].map(binding=>'),'material mesh reserves seven vertex storage bindings plus one instance array');
+const shader=extractBetween(html,'const shaderSource = `','function clearFeatureDraws(');assert.equal((shader.match(/logicalIndices/g)||[]).length,1,'removed material binding2 is only an unused shared shader declaration');
 console.log('PASS: material replica grouping, first-occurrence draw order, affine/face/highlight flags, UV/mask addressing, exclusions, publication resources and bounded slot retirement (CPU only)');

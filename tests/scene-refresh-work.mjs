@@ -2,10 +2,11 @@ import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
+import {extractStatement} from './source-extract.mjs';
 
 export async function sceneRefreshWorkChecks(){
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[];
- const line=start=>{const a=html.indexOf(start);assert.ok(a>=0,'Native source exists: '+start);return html.slice(a,html.indexOf('\n',a));};
+ const line=start=>extractStatement(html,start);
  const counts={},count=name=>(...args)=>{counts[name]=(counts[name]||0)+1;return args;};
  const dependencies={
   window:{frameEngine:{draw:count('draw'),requestLibrary:count('library')},FrameSpline:{request:count('spline')}},document:{},definitions:{},FrameSceneControl:{},FrameAuthorData:{},FrameFields:{},FrameParameters:{},FramePlugins:{dispatch:count('dispatch')},

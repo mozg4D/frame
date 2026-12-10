@@ -3,8 +3,9 @@ import {readFile,writeFile,mkdir} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
 import {textureHistoryFixture} from './texture-history-fixture.mjs';
-const line=(s,a)=>{const at=s.indexOf(a);assert.ok(at>=0,a);return s.slice(at,s.indexOf('\n',at));};
-const range=(s,a,b)=>{const at=s.indexOf(a),end=s.indexOf(b,at+a.length);assert.ok(at>=0&&end>at,a);return s.slice(at,end);};
+import {extractBetween,extractStatement,replaceCode} from './source-extract.mjs';
+const line=(s,a)=>extractStatement(s,a);
+const range=(s,a,b)=>extractBetween(s,a,b);
 const plain=v=>JSON.parse(JSON.stringify(v)),slots={map:'colorAsset',opacityMap:'opacityAsset',emissionAsset:'emissionAsset',roughAsset:'roughAsset',metalAsset:'metalAsset',normalAsset:'normalAsset',aoAsset:'aoAsset'};
 function fixture(html){
  const c=textureHistoryFixture(html),noop=()=>{},events=new Map(),buttons=new Map(),elements=new Map();
@@ -168,7 +169,7 @@ export async function textureSlotDragChecks(){
   const c=fixture(html),owner=c.object(1,1),card=c.textureCard('textures/loading.png','Loading'),img=c.textureImages.get('textures/loading.png');img.complete=false;img.naturalWidth=0;let release;c.decodeWait=new Promise(r=>release=r);const before=c.snapshot();c.frameHasAlpha=image=>{assert.ok(image.complete&&image.naturalWidth);return false;};const task=c.assignTexture(owner.id,'textures/loading.png');await Promise.resolve();assert.equal(c.decodes,1);assert.deepEqual(c.snapshot(),before);assert.equal(c.undoStack.length,0);release();await task;assert.equal(c.materials[owner.tags[0].material].map,img);assert.equal(c.imageCreates,1);assert.equal(c.undoStack.length,1);
  });
  await test('Historical cached-image assignment without decode is rejected by the readiness oracle',async()=>{
-  const c=fixture(html);c.run(range(html,'async function assignTexture(','const textureInput=').replace("const img=frameMaterialImage(url);if(!img.complete||!img.naturalWidth)await frameDecodeMaterialImage(url,img);","let img=textureImages.get(url);if(!img){img=new Image();img.src=url;await img.decode();textureImages.set(url,img);}"));const owner=c.object(1,1),img=c.frameMaterialImage('textures/loading.png');img.complete=false;img.naturalWidth=0;c.frameHasAlpha=image=>{assert.ok(image.complete&&image.naturalWidth,'Undecoded image reached material transaction');return false;};await assert.rejects(c.assignTexture(owner.id,'textures/loading.png'),/Undecoded image/);assert.equal(c.decodes,0);
+  const c=fixture(html);c.run(replaceCode(range(html,'async function assignTexture(','const textureInput='),'const img=frameMaterialImage(url);if(!img.complete||!img.naturalWidth)await frameDecodeMaterialImage(url,img);','let img=textureImages.get(url);if(!img){img=new Image();img.src=url;await img.decode();textureImages.set(url,img);}'));const owner=c.object(1,1),img=c.frameMaterialImage('textures/loading.png');img.complete=false;img.naturalWidth=0;c.frameHasAlpha=image=>{assert.ok(image.complete&&image.naturalWidth,'Undecoded image reached material transaction');return false;};await assert.rejects(c.assignTexture(owner.id,'textures/loading.png'),/Undecoded image/);assert.equal(c.decodes,0);
  });
  await test('Keyboard Enter/Space activations survive canceled-drag suppression while pointer release clicks remain suppressed',async()=>{
   for(const key of ['Enter','Space']){const c=fixture(html);await c.loadMaterialTexture('blob:one','roughAsset');c.press('roughAsset');c.dispatch('pointermove',{pointerId:1,clientX:25,clientY:25});c.dispatch('keydown',{key:'Escape'});assert.equal(c.suppressMaterialClick,true);c.buttons.get('roughAsset').onclick({detail:0,key});assert.equal(c.suppressMaterialClick,false);assert.equal(c.materials[1].roughAsset,undefined);c.buttons.get('roughAsset').onclick({detail:0,key});assert.equal(c.picker,1);}
@@ -228,7 +229,8 @@ export async function textureSlotDragChecks(){
   for(const change of ['cancel','new','source']){const c=fixture(html);await c.loadMaterialTexture('blob:object-drag','roughAsset');const owner=c.object(1,1);let release,picks=0;c.frameViewportAt=()=>0;c.window.frameEngine.materialDropTarget=()=>{picks++;return new Promise(resolve=>release=()=>resolve(owner.nativeHash));};c.hit={closest:()=>null};c.press('roughAsset');await c.dispatch('pointermove',{pointerId:1,clientX:25,clientY:25});if(change==='cancel')await c.dispatch('keydown',{key:'Escape'});await c.dispatch('pointerup',{pointerId:1,clientX:25,clientY:25});if(change==='cancel')assert.equal(picks,0);else if(change==='new'){c.nodes=[];c.undoStack=[];c.redoStack=[];c.frameInstallMaterialState(null);c.object(1,0);}else delete c.materials[1].roughAsset;const before=c.snapshot(),history=c.undoStack.length;if(release)release();for(let i=0;i<20;i++)await Promise.resolve();assert.deepEqual(c.snapshot(),before,change);assert.equal(c.undoStack.length,history);assert.equal(c.materialGesture,null);assert.equal(c.$('dragInfo'),null);}
  });
  await test('Historical missing slot handler is rejected by the gesture oracle',async()=>{
-  const old=html.replace(/button\.onpointerdown=e=>\{if\(e\.button!==0\)return;suppressMaterialClick=false;const material=materials\[activeMaterial\][\s\S]*?captureMaterialGesture\(e\);\};button\.onclick=/,'button.onclick=');assert.notEqual(old,html);const c=fixture(old);await c.loadMaterialTexture('blob:one','roughAsset');assert.equal(c.buttons.get('roughAsset').onpointerdown,undefined);
+  const pointerStmt=extractStatement(html,'button.onpointerdown=e=>{if(e.button!==0)return;suppressMaterialClick=false;');
+  const old=html.replace(pointerStmt,'');assert.notEqual(old,html);const c=fixture(old);await c.loadMaterialTexture('blob:one','roughAsset');assert.equal(c.buttons.get('roughAsset').onpointerdown,undefined);
  });
  return {pass:checks.every(x=>x.pass),checks,timings,indexSHA256:createHash('sha256').update(html).digest('hex'),browserVerified:false,gpuVerified:false};
 }
