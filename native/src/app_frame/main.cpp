@@ -2527,6 +2527,20 @@ int main(int argc, char** argv) {
                     return false;
                 }
                 scene.ensureDefaultMaterial();
+                if (gpuPatchFn && scene.hasCadGenerators()) {
+                    scene.markSplinePatchesDirtyForGpu();
+                    std::vector<u32> reb;
+                    if (scene.evaluateCadGenerators(assets.canonical, reb, gpuPatchFn, quadPatchGpuFn, &jobs)) {
+                        while (assets.meshlets.size() < assets.canonical.size()) {
+                            const u32 idx = static_cast<u32>(assets.meshlets.size());
+                            assets.spheres.push_back(assets.canonical[idx].sphere);
+                            assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
+                        }
+                        for (u32 mi : reb) {
+                            if (mi < assets.meshlets.size()) assets.rebuildMesh(mi);
+                        }
+                    }
+                }
                 while (assets.meshlets.size() < assets.canonical.size()) {
                     const u32 idx = static_cast<u32>(assets.meshlets.size());
                     assets.spheres.push_back(assets.canonical[idx].sphere);
@@ -2546,6 +2560,20 @@ int main(int argc, char** argv) {
                 for (auto& cm : hashMeshes) assets.addMesh(std::move(cm));
                 scene.setSurfaceClonerMeshes(assets.canonical);
                 scene.ensureDefaultMaterial();
+                if (gpuPatchFn && scene.hasCadGenerators()) {
+                    scene.markSplinePatchesDirtyForGpu();
+                    std::vector<u32> reb;
+                    if (scene.evaluateCadGenerators(assets.canonical, reb, gpuPatchFn, quadPatchGpuFn, &jobs)) {
+                        while (assets.meshlets.size() < assets.canonical.size()) {
+                            const u32 idx = static_cast<u32>(assets.meshlets.size());
+                            assets.spheres.push_back(assets.canonical[idx].sphere);
+                            assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
+                        }
+                        for (u32 mi : reb) {
+                            if (mi < assets.meshlets.size()) assets.rebuildMesh(mi);
+                        }
+                    }
+                }
                 syncGpuMeshes();
 
                 currentFilePath = path;
@@ -7353,7 +7381,7 @@ int main(int argc, char** argv) {
     if (initialUv)      openOrFocusToolWindow(ui::StandaloneToolKind::UvEditor);
     if (initialControl) openOrFocusToolWindow(ui::StandaloneToolKind::SceneControl);
     syncSceneControlIfNeeded(false);
-    if (initialDoc)     editorUi.toggleDoc();
+    if (initialDoc)     openOrFocusToolWindow(ui::StandaloneToolKind::Doc);
     if (initialHelp)    editorUi.toggleHelp();
     f32 userUiScale       = 1.0f;
 
@@ -7993,14 +8021,16 @@ int main(int argc, char** argv) {
                             statusBanner = "Removed tag";
                         }
                     } else if (viewportHovered && editMode != mesh_edit::EditMode::Object) {
-                        // Canonical HTML OP-10.11: In component mode over viewport, Delete only deletes selected components;
-                        // empty component selection is a no-op (never destroys the whole mesh object!).
-                        if (syncSplineSelOwner().isValid()) {
-                            if (!splineSel.empty()) performSplineDeleteSel();
+                        // In component mode over viewport: delete selected components if any; otherwise delete selected object(s)!
+                        if (syncSplineSelOwner().isValid() && !splineSel.empty()) {
+                            performSplineDeleteSel();
                         } else {
                             EntityId ow{}; u32 mi = kInvalidU32;
                             if (ensureComponentTopology(ow, mi) && !compSel.empty(editMode)) {
                                 performComponentDelete();
+                            } else {
+                                auto r = cmdBus.dispatch("scene.deleteSelected");
+                                statusBanner = r.message;
                             }
                         }
                     } else {
@@ -11314,13 +11344,14 @@ int main(int argc, char** argv) {
                             if (const auto* sd = scene.splineData(mSplineId)) {
                                 const Mat4d& sw = scene.worldTransforms()[scene.toDense(mSplineId)];
                                 if (!marqueeAddLatched && !marqueeToggleLatched) splineSel.clear();
-                                for (u32 vi = 0; vi < sd->cage.vertices.size(); ++vi) {
-                                    Vec2f px{};
-                                    if (activeCam.projectWorldToScreen(sw.transformPoint(sd->cage.vertices[vi].pos), pw, ph, px) && inRect(px)) {
-                                        splineSel.selectVertex(vi, true, marqueeToggleLatched);
+                                if (editMode == mesh_edit::EditMode::Vertex) {
+                                    for (u32 vi = 0; vi < sd->cage.vertices.size(); ++vi) {
+                                        Vec2f px{};
+                                        if (activeCam.projectWorldToScreen(sw.transformPoint(sd->cage.vertices[vi].pos), pw, ph, px) && inRect(px)) {
+                                            splineSel.selectVertex(vi, true, marqueeToggleLatched);
+                                        }
                                     }
-                                }
-                                if (editMode == mesh_edit::EditMode::Edge) {
+                                } else if (editMode == mesh_edit::EditMode::Edge) {
                                     for (u32 si = 0; si < sd->cage.segments.size(); ++si) {
                                         const auto& s = sd->cage.segments[si];
                                         if (s.a >= sd->cage.vertices.size() || s.b >= sd->cage.vertices.size()) continue;
@@ -12098,13 +12129,7 @@ int main(int argc, char** argv) {
                                     }
                                 }
                             }
-                            if (!startedCompViewDrag) {
-                                // W3.5: Orthographic LMB drag starts Marquee box selection (MMB remains pan, matching HTML 1:1!)
-                                marqueeDragging      = true;
-                                marqueeAddLatched    = in.shiftDown;
-                                marqueeToggleLatched = in.ctrlDown;
-                                marqueeRectPx        = {mainLeftPressPx.x, mainLeftPressPx.y, in.mouseX, in.mouseY};
-                            }
+                            (void)startedCompViewDrag;
                         } else if (!(activePaneIdx == 0u && lookThroughCamera && scene.isCameraNavigationOwnedByAnimation(activeCameraEntity))) {
                             mainOrbitAccumDx += static_cast<f64>(in.mouseDeltaX);
                             mainOrbitAccumDy += static_cast<f64>(in.mouseDeltaY);
@@ -13069,13 +13094,14 @@ int main(int argc, char** argv) {
                             if (const auto* sd = scene.splineData(dActiveSplineId)) {
                                 const Mat4d& sw = scene.worldTransforms()[scene.toDense(dActiveSplineId)];
                                 if (!dw.marqueeAddLatched && !dw.marqueeToggleLatched) splineSel.clear();
-                                for (u32 vi = 0; vi < sd->cage.vertices.size(); ++vi) {
-                                    Vec2f px{};
-                                    if (dCam.projectWorldToScreen(sw.transformPoint(sd->cage.vertices[vi].pos), paneW, paneH, px) && inRect(px)) {
-                                        splineSel.selectVertex(vi, true, dw.marqueeToggleLatched);
+                                if (editMode == mesh_edit::EditMode::Vertex) {
+                                    for (u32 vi = 0; vi < sd->cage.vertices.size(); ++vi) {
+                                        Vec2f px{};
+                                        if (dCam.projectWorldToScreen(sw.transformPoint(sd->cage.vertices[vi].pos), paneW, paneH, px) && inRect(px)) {
+                                            splineSel.selectVertex(vi, true, dw.marqueeToggleLatched);
+                                        }
                                     }
-                                }
-                                if (editMode == mesh_edit::EditMode::Edge) {
+                                } else if (editMode == mesh_edit::EditMode::Edge) {
                                     for (u32 si = 0; si < sd->cage.segments.size(); ++si) {
                                         const auto& s = sd->cage.segments[si];
                                         if (s.a >= sd->cage.vertices.size() || s.b >= sd->cage.vertices.size()) continue;
@@ -13401,13 +13427,7 @@ int main(int argc, char** argv) {
                                 }
                             }
                         }
-                        if (!startedDetCompViewDrag) {
-                            // W3.5: Orthographic LMB drag starts Marquee box selection (MMB remains pan!)
-                            dw.marqueeDragging      = true;
-                            dw.marqueeAddLatched    = din.shiftDown;
-                            dw.marqueeToggleLatched = din.ctrlDown;
-                            dw.marqueeRectPx        = {dw.leftPressPx.x, dw.leftPressPx.y, din.mouseX, din.mouseY};
-                        }
+                        (void)startedDetCompViewDrag;
                     } else {
                         dw.orbitAccumDx += static_cast<f64>(din.mouseDeltaX);
                         dw.orbitAccumDy += static_cast<f64>(din.mouseDeltaY);

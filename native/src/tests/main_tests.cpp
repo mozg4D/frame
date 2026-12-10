@@ -5703,7 +5703,7 @@ static void testWave4GizmoInputMenusParity(JobSystem& jobs) {
         ui.openViewportContextMenu(10.0f, 10.0f, sc, mesh_edit::EditMode::Vertex, &ssel, nullptr, false);
         CHECK(ui.isContextMenuOpen() &&
               hasLabel("Outline") && hasLabel("Bevel") && hasLabel("Soft") && hasLabel("Equal Tangents") &&
-              hasLabel("Line Cut") && hasLabel("Select Connected") && hasLabel("Invert Selection (I)") &&
+              hasLabel("Line Cut") && hasLabel("Select Connected (U)") && hasLabel("Invert Selection (I)") &&
               hasLabel("Loop Selection") && !hasDeleteLabel(),
               "Spline Vertex context menu matches HTML items with ZERO Delete");
 
@@ -10420,8 +10420,14 @@ static void testWave6Cat10To12Parity(JobSystem& jobs,
               std::find(boltTypes.begin(), boltTypes.end(), "DIN 933") != boltTypes.end(),
               "OP-12.01 Bolt hardware types match HTML catalogue (all 8 DIN/ISO standards)");
         const auto nutSizes = parametric::hardwareSizesForType(SplineShapeType::Nut, "regular");
-        CHECK(nutSizes.size() == 9u && nutSizes[0] == "M3" && nutSizes.back() == "M20",
-              "OP-12.01 Regular Nut sizes match HTML catalogue (M3..M20)");
+        CHECK(nutSizes.size() == 12u && nutSizes[0] == "M2" && nutSizes.back() == "M24",
+              "OP-12.01 Regular Nut sizes match HTML catalogue (M2..M24)");
+        const auto flangeSizes = parametric::hardwareSizesForType(SplineShapeType::Nut, "flange");
+        CHECK(flangeSizes.size() == 9u && flangeSizes[0] == "M3" && flangeSizes[1] == "M4" && flangeSizes.back() == "M20",
+              "OP-12.01 Flange Nut sizes match HTML catalogue (M3..M20)");
+        const auto tslotSizes = parametric::hardwareSizesForType(SplineShapeType::Nut, "T-slot slide");
+        CHECK(tslotSizes.size() == 13u && tslotSizes[0] == "5/M3" && tslotSizes.back() == "10/M8",
+              "OP-12.01 T-slot slide Nut sizes match HTML catalogue (5/M3..10/M8)");
         const auto m6Lens = parametric::boltLengthsMmForTypeSize("DIN 933", "M6");
         CHECK(!m6Lens.empty() && std::abs(m6Lens.front() - 8.0) < 1e-6 && std::abs(m6Lens.back() - 150.0) < 1e-6,
               "OP-12.01 DIN 933 M6 bolt discrete lengths match HTML (8..150 mm)");
@@ -11940,7 +11946,7 @@ static void testWave6Cat15To17Parity(JobSystem& jobs,
                   cTris == 0u,
                   "OP-15.02 Curves 3D Delaunay degrades gracefully (0 triangles) for collinear data");
 
-            // Standalone Doc window rendering + Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y handling
+            // Standalone Doc window rendering: 100% pure borderless text field (zero buttons/headers/chrome!)
             scUi.documentation().setText("Line one\nLine two", true, 1.0);
             editorUi.setStandaloneDocOpen(true);
             uiRenderer.beginFrame(640u, 480u, 1.0f);
@@ -11948,8 +11954,56 @@ static void testWave6Cat15To17Parity(JobSystem& jobs,
             editorUi.renderStandaloneToolWindow(ui::StandaloneToolKind::Doc, uiRenderer, docYoga, idle, 640u, 480u, 1.0f,
                                                 scUi, busUi, matSys, visBuf.lastCullStats(), dx12.profiler(), "TestGPU",
                                                 st, msUi, nullptr);
-            CHECK(uiRenderer.quads().size() > 10u,
-                  "OP-17.01 Standalone Doc window renders text and chrome cleanly");
+            CHECK(uiRenderer.quads().size() > 10u && docYoga.hoveredAction() == 0u,
+                  "OP-17.01 Standalone Doc window renders pure borderless text field without chrome");
+
+            // Regression checks: Bolt analytical cages, Oil Tank cylH=0 smooth sphere, Text bottom-left (0,0), Soft Cube CAD/Organic fullness
+            {
+                for (const char* bt : {"DIN 912", "DIN 933", "DIN 6921", "DIN 7991", "ISO 7380-1", "DIN 7985 H", "DIN 965 H", "DIN 7982 C-H"}) {
+                    parametric::ParamSolidDesc bd{};
+                    bd.shape = SplineShapeType::Bolt;
+                    bd.hardwareType = bt;
+                    bd.hardwareSize = (std::string(bt) == "DIN 7982 C-H") ? "ST4.2" : "M6";
+                    bd.boltLength = 0.02;
+                    bd.unitScale = 0.001;
+                    SplineCageData cage{};
+                    CanonicalMesh cm{};
+                    CHECK(parametric::generateParamSolidCage(bd, cage) && !cage.sourceCells.empty() &&
+                          parametric::generateParamSolid(bd, cm) && !cm.indices.empty(),
+                          "Bolt analytical cage & surface valid for every DIN/ISO standard");
+                }
+                parametric::ParamSolidDesc oil{};
+                oil.shape = SplineShapeType::Capsule;
+                oil.diameter = 0.1; oil.height = 0.0; oil.totalHeight = 0.1; oil.unitScale = 0.001;
+                SplineCageData oilCage{};
+                CHECK(parametric::generateParamSolidCage(oil, oilCage) && oilCage.sourceCells.size() == 8u,
+                      "Oil Tank cylinder height = 0 produces 8-cell smooth sphere cage without equatorial seam");
+
+                parametric::ParamSplineDesc txt{};
+                txt.shape = SplineShapeType::Text; txt.text = "Frame"; txt.textHeight = 0.1; txt.unitScale = 0.001;
+                SplineCageData txtCage{};
+                CHECK(parametric::generateParamSpline(txt, txtCage) && !txtCage.vertices.empty(),
+                      "Text spline generates cleanly");
+                f64 minX = 1e30, minY = 1e30;
+                for (const auto& v : txtCage.vertices) { minX = std::min(minX, v.pos.x); minY = std::min(minY, v.pos.y); }
+                CHECK(minX >= -1e-6 && minX <= 5e-3 && minY >= -1e-6 && minY <= 5e-3,
+                      "Text spline bottom-left corner sits at (0, 0) in X+ Y+ quadrant");
+
+                parametric::ParamSolidDesc cb{};
+                cb.shape = SplineShapeType::Cube; cb.sizeX = cb.sizeY = cb.sizeZ = 0.1;
+                SplineCageData softCube{};
+                CHECK(parametric::generateParamSolidCage(cb, softCube) && softCube.vertices.size() == 8u,
+                      "Cube generates 8-vertex cage");
+                for (u32 vi = 0; vi < 8u; ++vi) spline_edit::setVertexHandlesSoft(softCube, vi);
+                CanonicalMesh scCad{}, scOrg{};
+                CHECK(evaluateSplinePatch(softCube, SplinePatchOptions{.mode = SplinePatchMode::Cad, .subdiv = 6}, scCad) &&
+                      evaluateSplinePatch(softCube, SplinePatchOptions{.mode = SplinePatchMode::Organic, .subdiv = 10}, scOrg),
+                      "Soft Cube evaluates cleanly in CAD & Organic modes");
+                const f64 vCad = cad::computeSignedMeshVolume(scCad);
+                const f64 vOrg = cad::computeSignedMeshVolume(scOrg);
+                CHECK(vCad > 0.0023 && vOrg > 0.0024 && std::abs(vOrg - vCad) / vCad < 0.04,
+                      "Organic Soft Cube matches CAD fullness without deflation");
+            }
 
             dx12.waitIdle();
             uiRenderer.shutdown();

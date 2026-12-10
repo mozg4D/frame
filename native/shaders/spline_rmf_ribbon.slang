@@ -362,9 +362,11 @@ inline CrossBuild buildCrossParamsSrv(StructuredBuffer<float4> edgeTables, uint 
     } else if (l0 > 1e-5f) {
         float3 n0p = n0pRaw / l0;
         phi0 = atan2(dot(n0p, f0.s), dot(n0p, f0.r));
+        g1   = RMF_PI * 0.5f;
     } else if (l1 > 1e-5f) {
         float3 n1p = n1pRaw / l1;
         phi0 = atan2(dot(n1p, f1.s), dot(n1p, f1.r));
+        g0   = RMF_PI * 0.5f;
     } else {
         RMFQuery fm = queryRMFSrv(edgeTables, packed, 0.5f);
         float3 cp[4];
@@ -375,6 +377,8 @@ inline CrossBuild buildCrossParamsSrv(StructuredBuffer<float4> edgeTables, uint 
             hint = safeUnit(hint);
             phi0 = atan2(dot(hint, fm.s), dot(hint, fm.r));
         }
+        g0 = RMF_PI * 0.5f;
+        g1 = RMF_PI * 0.5f;
     }
     float wWorld = 0.0f;
     if (allowWorld && l0 > 1e-5f && l1 > 1e-5f) {
@@ -661,7 +665,9 @@ void csPrepCells(uint3 dtid : SV_DispatchThreadID) {
             float3 D3 = -aimInPlane(bezEval(cur[0], cur[1], cur[2], cur[3], 0.75f) - P3, fOpp1.T, fOpp1.R);
             float3 vn = vNorms[opp0Idx];
             float3 cm = P2 - bezEval(cur[0], cur[1], cur[2], cur[3], 0.5f);
-            float3 D2 = (length(vn) > 0.5f) ? safeUnit(perpVec(cm, vn)) : safeUnit(D0 + D4);
+            float3 avgR = fOpp0.R + fOpp1.R;
+            float3 smoothFallback = (length(avgR) > 1e-4f) ? safeUnit(-avgR) : safeUnit(D0 + D4);
+            float3 D2 = (length(vn) > 0.5f) ? safeUnit(perpVec(cm, vn)) : smoothFallback;
             if (dot(D2, cm) < 0.0f) D2 = -D2;
             float3 c0 = P0 - cur[0];
             float3 c1 = P4 - cur[3];
@@ -1180,6 +1186,57 @@ inline float3 orgLoadB3(const float3 cCur[4], const float3 cNext[4]) {
     return length(raw) > 1e-6f * max(1e-12f, length(ch)) ? raw : (ch * (1.0f / 3.0f));
 }
 
+inline OrgEdgeCD orgEdgeCDQuad(const float3 cPrev[4], const float3 cCur[4], const float3 cNext[4], const float3 cOpp[4]) {
+    float3 p0 = cCur[0], p1 = cCur[1], p2 = cCur[2], p3 = cCur[3];
+    float ch = max(1e-12f, length(p3 - p0));
+    float3 a0 = p1 - p0, a1 = p2 - p1, a3 = p3 - p2;
+    float3 t0Fallback = length(p2 - p0) > 1e-6f * ch ? (p2 - p0) : (p3 - p0);
+    float3 t3Fallback = length(p3 - p1) > 1e-6f * ch ? (p3 - p1) : (p3 - p0);
+    float3 T0 = safeUnit(length(a0) > 1e-6f * ch ? a0 : t0Fallback);
+    float3 T3 = safeUnit(length(a3) > 1e-6f * ch ? a3 : t3Fallback);
+
+    float3 b0 = orgLoadB0(cPrev, cCur);
+    float3 b3 = orgLoadB3(cCur, cNext);
+
+    float3 g0Raw = b0 - T0 * dot(b0, T0);
+    float h0 = length(g0Raw);
+    float3 g0 = h0 > 1e-7f * max(1.0f, ch) ? (g0Raw / max(h0, 1e-20f)) : float3(0, 0, 0);
+    float3 g3Raw = b3 - T3 * dot(b3, T3);
+    float h3 = length(g3Raw);
+    float3 g3 = h3 > 1e-7f * max(1.0f, ch) ? (g3Raw / max(h3, 1e-20f)) : float3(0, 0, 0);
+
+    float a0Len = length(a0), a3Len = length(a3);
+    bool hasA0 = a0Len > 1e-6f * max(1.0f, ch);
+    bool hasA3 = a3Len > 1e-6f * max(1.0f, ch);
+    float k0 = hasA0 ? (dot(b0, T0) / max(a0Len, 1e-20f)) : 0.0f;
+    float k3 = hasA3 ? (dot(b3, T3) / max(a3Len, 1e-20f)) : 0.0f;
+    float3 res0 = hasA0 ? float3(0, 0, 0) : (T0 * dot(b0, T0));
+    float3 res3 = hasA3 ? float3(0, 0, 0) : (T3 * dot(b3, T3));
+
+    float hLin = 0.5f * (h0 + h3);
+    float hm = hLin;
+    if (h0 > 1e-7f * max(1.0f, ch) && h3 > 1e-7f * max(1.0f, ch)) {
+        float3 ch0 = cOpp[3] - p0;
+        float3 ch1 = cOpp[0] - p3;
+        float3 chM = bezEval(cOpp[0], cOpp[1], cOpp[2], cOpp[3], 0.5f) - bezEval(p0, p1, p2, p3, 0.5f);
+        float3 gMid = safeUnit(g0 + g3);
+        if (length(gMid) > 0.5f) {
+            float id0 = idealSpeed(ch0, safeUnit(b0)) * (1.0f / 3.0f);
+            float id1 = idealSpeed(ch1, safeUnit(b3)) * (1.0f / 3.0f);
+            float idM = idealSpeed(chM, gMid) * (1.0f / 3.0f);
+            float tau0 = (id0 > 1e-6f) ? clamp(length(b0) / max(id0, 1e-12f), 0.1f, 2.5f) : 1.0f;
+            float tau1 = (id1 > 1e-6f) ? clamp(length(b3) / max(id1, 1e-12f), 0.1f, 2.5f) : 1.0f;
+            float hTarget = 0.5f * (tau0 + tau1) * idM;
+            hm = clamp(2.0f * hTarget - hLin, 0.25f * hLin, 3.0f * max(h0, h3));
+        }
+    }
+
+    OrgEdgeCD cd;
+    cd.d0 = (a1 * (2.0f * k0) + a0 * k3 + g0 * (2.0f * hm) + g3 * h0 + res0 * 2.0f + res3) * (1.0f / 3.0f);
+    cd.d1 = (a3 * k0 + a1 * (2.0f * k3) + g0 * h3 + g3 * (2.0f * hm) + res0 + res3 * 2.0f) * (1.0f / 3.0f);
+    return cd;
+}
+
 inline OrgEdgeCD orgEdgeCD(const float3 cPrev[4], const float3 cCur[4], const float3 cNext[4]) {
     float3 p0 = cCur[0], p1 = cCur[1], p2 = cCur[2], p3 = cCur[3];
     float ch = max(1e-12f, length(p3 - p0));
@@ -1227,10 +1284,10 @@ inline OrgSample evalOrgQuadGpu(StructuredBuffer<float4> cageVerts, StructuredBu
     orgShiftEdge(raw2, refP, c2);
     orgShiftEdge(raw3, refP, c3);
 
-    OrgEdgeCD cd0 = orgEdgeCD(c3, c0, c1);
-    OrgEdgeCD cd1 = orgEdgeCD(c0, c1, c2);
-    OrgEdgeCD cd2 = orgEdgeCD(c1, c2, c3);
-    OrgEdgeCD cd3 = orgEdgeCD(c2, c3, c0);
+    OrgEdgeCD cd0 = orgEdgeCDQuad(c3, c0, c1, c2);
+    OrgEdgeCD cd1 = orgEdgeCDQuad(c0, c1, c2, c3);
+    OrgEdgeCD cd2 = orgEdgeCDQuad(c1, c2, c3, c0);
+    OrgEdgeCD cd3 = orgEdgeCDQuad(c2, c3, c0, c1);
 
     float3 p00 = c0[0], p10 = c0[1], p20 = c0[2];
     float3 p30 = c1[0], p31 = c1[1], p32 = c1[2];

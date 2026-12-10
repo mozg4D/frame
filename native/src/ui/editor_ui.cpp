@@ -787,7 +787,7 @@ void EditorUi::openViewportContextMenu(f32 mouseX,
         }
         if (editMode != mesh_edit::EditMode::Object) {
             items.push_back({"Line Cut",             EditorHostEvent::ToggleSplineLineCut});
-            items.push_back({"Select Connected",     EditorHostEvent::MeshSelectIsland});
+            items.push_back({"Select Connected (U)", EditorHostEvent::MeshSelectIsland});
             items.push_back({"Invert Selection (I)", EditorHostEvent::MeshInvertSelection});
         }
         if ((editMode == mesh_edit::EditMode::Vertex || editMode == mesh_edit::EditMode::Edge) && hasSegs) {
@@ -817,7 +817,7 @@ void EditorUi::openViewportContextMenu(f32 mouseX,
         items.push_back({"Loop Selection", EditorHostEvent::MeshSelectLoop,     0u, editable});
     }
     items.push_back({"Close Polygonal Hole",  EditorHostEvent::MeshCloseHole,      0u, editable && hasHole});
-    items.push_back({"Select Connected",      EditorHostEvent::MeshSelectIsland});
+    items.push_back({"Select Connected (U)",  EditorHostEvent::MeshSelectIsland});
     items.push_back({"Invert Selection (I)",  EditorHostEvent::MeshInvertSelection});
     openMenu(mouseX, mouseY, "viewport", std::move(items));
 }
@@ -1923,7 +1923,7 @@ void EditorUi::handleDocKeyInput(SceneStore& scene, const gpu::WindowInputState&
     const bool docShift = input.shiftDown;
 
     if (input.keyPressed == VK_ESCAPE) {
-        editingDoc_ = false;
+        if (!standaloneDocOpen_) editingDoc_ = false;
         scene.documentation().sealUndoBarrier();
         return;
     }
@@ -7643,41 +7643,25 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         doc.posTopDip           = 20.0f;
         doc.widthDip            = std::min(520.0f, std::max(300.0f, vpRect.z / sc - 40.0f));
         doc.heightDip           = std::min(360.0f, std::max(220.0f, vpRect.w / sc - 40.0f));
-        doc.padX                = 10.0f;
-        doc.padY                = 8.0f;
-        doc.gap                 = 6.0f;
-        doc.bgColor             = packRgba8(0x1B, 0x1B, 0x1B, 252);
-        doc.borderColor         = packRgba8(0x44, 0x44, 0x44, 255);
-        doc.borderWidth         = 1.0f;
-        doc.radiusDip           = 5.0f;
+        doc.padX                = 0.0f;
+        doc.padY                = 0.0f;
+        doc.gap                 = 0.0f;
+        doc.bgColor             = packRgba8(0x1B, 0x1B, 0x1B, 255);
+        doc.borderWidth         = 0.0f;
+        doc.radiusDip           = 0.0f;
         doc.blocksViewportInput = true;
         yoga.beginBox(doc);
 
-        BoxStyle dh{}; dh.dir = FlexDir::Row; dh.align = Align::Center; dh.justify = Justify::SpaceBetween;
-        yoga.beginBox(dh);
-        yoga.addText("Scene Documentation", FontKind::Mono, 14.0f, palette::kTextEdit);
-        BoxStyle db{}; db.dir = FlexDir::Row; db.gap = 3.0f; yoga.beginBox(db);
-        yoga.addButton(editingDoc_ ? "Editing" : "Edit", kActDocEditToggle, editingDoc_, 14.0f, 5, 1.5f);
-        yoga.addButton("Undo", kActDocUndo, false, 14.0f, 5, 1.5f);
-        yoga.addButton("Redo", kActDocRedo, false, 14.0f, 5, 1.5f);
-        yoga.addButton("Pop",  kActBaseHost + static_cast<u32>(EditorHostEvent::DetachDoc), false, 14.0f, 4, 1.5f);
-        yoga.addButton("\xC3\x97", kActToggleDoc, false, 14.0f, 5, 1.5f);
-        yoga.endBox(); yoga.endBox();
-
         BoxStyle body{};
-        body.dir = FlexDir::Column; body.flexGrow = 1.0f; body.padX = 6.0f; body.padY = 6.0f; body.clipChildren = true;
-        body.bgColor = packRgba8(0x12, 0x12, 0x12, 255);
-        body.borderColor = editingDoc_ ? palette::kMatCardSel : packRgba8(0x33, 0x33, 0x33, 255);
-        body.borderWidth = 1.0f; body.radiusDip = 3.0f; body.interactive = true;
+        body.dir = FlexDir::Column; body.flexGrow = 1.0f; body.padX = 16.0f; body.padY = 14.0f; body.clipChildren = true;
+        body.bgColor = packRgba8(0x1B, 0x1B, 0x1B, 255);
+        body.borderWidth = 0.0f; body.radiusDip = 0.0f; body.interactive = true;
         docBodyNode = yoga.beginBox(body, kActDocBodyClick);
         const std::string& dtxt = scene.documentation().text();
-        std::string show = dtxt.empty()
-            ? (editingDoc_ ? "|" : "Click to write scene documentation...")
-            : (editingDoc_ ? withCaretMarker(dtxt, docCaret_) : dtxt);
+        std::string show = dtxt.empty() ? std::string("|") : withCaretMarker(dtxt, docCaret_);
 
-        // Word/column wrap & scrollable viewport (no hard 11x50 truncation!)
-        const size_t colsPerLine = static_cast<size_t>(std::max(28, static_cast<int>((doc.widthDip - 36.0f) / 7.2f)));
-        const int    visLines    = std::max(8, static_cast<int>((doc.heightDip - 58.0f) / 16.0f));
+        const size_t colsPerLine = static_cast<size_t>(std::max(16, static_cast<int>((doc.widthDip - 32.0f) / 8.4f)));
+        const int    visLines    = std::max(4, static_cast<int>((doc.heightDip - 28.0f) / 16.0f));
         std::vector<std::string> wrappedLines;
         size_t pos = 0;
         while (pos <= show.size()) {
@@ -7690,7 +7674,6 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 size_t off = 0;
                 while (off < seg.size()) {
                     size_t take = std::min(colsPerLine, seg.size() - off);
-                    // Avoid splitting mid-UTF-8 multibyte sequence
                     while (off + take < seg.size() && (static_cast<u8>(seg[off + take]) & 0xC0u) == 0x80u) ++take;
                     wrappedLines.push_back(seg.substr(off, take));
                     off += take;
@@ -7703,7 +7686,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         docScrollLine_ = std::clamp(docScrollLine_, 0, maxScrollL);
         for (int li = docScrollLine_; li < std::min<int>(static_cast<int>(wrappedLines.size()), docScrollLine_ + visLines); ++li) {
             yoga.addText(wrappedLines[static_cast<size_t>(li)].empty() ? " " : wrappedLines[static_cast<size_t>(li)],
-                         FontKind::Mono, 14.0f, dtxt.empty() ? palette::kTextDim : palette::kTextEdit);
+                         FontKind::Mono, 14.0f, palette::kTextEdit);
         }
         yoga.endBox();
         yoga.endBox();
@@ -12449,14 +12432,15 @@ EditorHostEvent EditorUi::renderStandaloneToolWindow(StandaloneToolKind kind,
     const f32 H  = static_cast<f32>(std::max(viewH, 1u));
     const Vec4f fullRect{0.0f, 0.0f, W, H};
 
-    uiRenderer.pushRect(fullRect, fullRect, packRgba8(0x18, 0x18, 0x1A, 255));
+    uiRenderer.pushRect(fullRect, fullRect,
+                        (kind == StandaloneToolKind::Doc) ? packRgba8(0x1B, 0x1B, 0x1B, 255)
+                                                          : packRgba8(0x18, 0x18, 0x1A, 255));
     EditorHostEvent hostEvent = EditorHostEvent::None;
 
-    // Handle keyboard editing for detached Scene Documentation window
+    // Handle keyboard editing for detached Scene Documentation window (100% pure text field, always editable!)
     if (kind == StandaloneToolKind::Doc) {
-        if (editingDoc_ || input.keyPressed == 'Z' || input.keyPressed == 'Y' || input.keyPressed == VK_ESCAPE) {
-            handleDocKeyInput(scene, input);
-        }
+        editingDoc_ = true;
+        handleDocKeyInput(scene, input);
         if (std::abs(input.wheelDelta) > 1e-4f) {
             docScrollLine_ = std::max(0, docScrollLine_ - static_cast<int>(std::lround(input.wheelDelta * 3.0f)));
         }
@@ -12473,37 +12457,28 @@ EditorHostEvent EditorUi::renderStandaloneToolWindow(StandaloneToolKind kind,
     root.dir       = FlexDir::Column;
     root.widthDip  = W / sc;
     root.heightDip = H / sc;
-    root.padX      = (kind == StandaloneToolKind::UvEditor) ? 0.0f : 12.0f;
-    root.padY      = (kind == StandaloneToolKind::UvEditor) ? 0.0f : 10.0f;
-    root.gap       = (kind == StandaloneToolKind::UvEditor) ? 0.0f : 6.0f;
+    const bool fullBleed = (kind == StandaloneToolKind::UvEditor || kind == StandaloneToolKind::Doc);
+    root.padX      = fullBleed ? 0.0f : 12.0f;
+    root.padY      = fullBleed ? 0.0f : 10.0f;
+    root.gap       = fullBleed ? 0.0f : 6.0f;
     if (kind == StandaloneToolKind::SceneControl) root.bgColor = packRgba8(0x20, 0x20, 0x20, 255);
     else if (kind == StandaloneToolKind::Help)    root.bgColor = packRgba8(0x1D, 0x1D, 0x1D, 255);
+    else if (kind == StandaloneToolKind::Doc)     root.bgColor = packRgba8(0x1B, 0x1B, 0x1B, 255);
     yoga.beginBox(root);
 
     u32 uvCanvasNode = 0;
 
     if (kind == StandaloneToolKind::Doc) {
-        BoxStyle dh{}; dh.dir = FlexDir::Row; dh.align = Align::Center; dh.justify = Justify::SpaceBetween;
-        yoga.beginBox(dh);
-        yoga.addText("Scene Documentation (Detached)", FontKind::Mono, 14.0f, palette::kTextEdit);
-        BoxStyle db{}; db.dir = FlexDir::Row; db.gap = 3.0f; yoga.beginBox(db);
-        yoga.addButton(editingDoc_ ? "Editing" : "Edit", kActDocEditToggle, editingDoc_, 14.0f, 5, 1.5f);
-        yoga.addButton("Undo", kActDocUndo, false, 14.0f, 5, 1.5f);
-        yoga.addButton("Redo", kActDocRedo, false, 14.0f, 5, 1.5f);
-        yoga.endBox(); yoga.endBox();
-
+        // 100% pure borderless text field matching HTML Scene Documentation popup (zero chrome, headers, buttons, or borders!)
         BoxStyle body{};
-        body.dir = FlexDir::Column; body.flexGrow = 1.0f; body.padX = 8.0f; body.padY = 6.0f; body.clipChildren = true;
-        body.bgColor = packRgba8(0x12, 0x12, 0x12, 255);
-        body.borderColor = editingDoc_ ? palette::kMatCardSel : packRgba8(0x33, 0x33, 0x33, 255);
-        body.borderWidth = 1.0f; body.radiusDip = 3.0f; body.interactive = true;
+        body.dir = FlexDir::Column; body.flexGrow = 1.0f; body.padX = 16.0f; body.padY = 14.0f; body.clipChildren = true;
+        body.bgColor = packRgba8(0x1B, 0x1B, 0x1B, 255);
+        body.borderWidth = 0.0f; body.radiusDip = 0.0f; body.interactive = true;
         yoga.beginBox(body, kActDocBodyClick);
         const std::string& dtxt = scene.documentation().text();
-        std::string show = dtxt.empty()
-            ? (editingDoc_ ? "|" : "Click to write scene documentation...")
-            : (editingDoc_ ? withCaretMarker(dtxt, docCaret_) : dtxt);
-        const size_t colsPerLine = static_cast<size_t>(std::max(28, static_cast<int>((W / sc - 44.0f) / 7.2f)));
-        const int    visLines    = std::max(8, static_cast<int>((H / sc - 64.0f) / 16.0f));
+        std::string show = dtxt.empty() ? std::string("|") : withCaretMarker(dtxt, docCaret_);
+        const size_t colsPerLine = static_cast<size_t>(std::max(16, static_cast<int>((W / sc - 32.0f) / 8.4f)));
+        const int    visLines    = std::max(4, static_cast<int>((H / sc - 28.0f) / 16.0f));
         std::vector<std::string> wrappedLines;
         size_t pos = 0;
         while (pos <= show.size()) {
@@ -12527,7 +12502,7 @@ EditorHostEvent EditorUi::renderStandaloneToolWindow(StandaloneToolKind kind,
         docScrollLine_ = std::clamp(docScrollLine_, 0, maxScrollL);
         for (int li = docScrollLine_; li < std::min<int>(static_cast<int>(wrappedLines.size()), docScrollLine_ + visLines); ++li) {
             yoga.addText(wrappedLines[static_cast<size_t>(li)].empty() ? " " : wrappedLines[static_cast<size_t>(li)],
-                         FontKind::Mono, 14.0f, dtxt.empty() ? palette::kTextDim : palette::kTextEdit);
+                         FontKind::Mono, 14.0f, palette::kTextEdit);
         }
         yoga.endBox();
     } else if (kind == StandaloneToolKind::UvEditor) {

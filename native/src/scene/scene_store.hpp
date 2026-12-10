@@ -781,6 +781,19 @@ public:
     }
     bool hasActivePhysics() const { return !physicsTags_.empty(); }
     void markCadDirty() { ++cadGeneratorRevision_; }
+    void markSplinePatchesDirtyForGpu() {
+        const u32 n = count();
+        for (u32 i = 0; i < n; ++i) {
+            const EntityId id = entityIds_[i];
+            if (kinds_[i] == EntityKind::SplinePatch) {
+                pendingAutoLodEntities_.insert(id.raw);
+            } else if (kinds_[i] == EntityKind::Spline) {
+                if (const auto* sd = splineData(id); sd && sd->isSurfacePatch) {
+                    pendingAutoLodEntities_.insert(id.raw);
+                }
+            }
+        }
+    }
     u64  cadGeneratorRevision() const { return cadGeneratorRevision_; }
     void setInteractiveTransformActive(bool active) {
         if (interactiveTransformActive_ == active) return;
