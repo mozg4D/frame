@@ -88,8 +88,9 @@ When triggered in a fresh chat:
 
 ---
 
-### [ ] Wave 5 — `plugins/atomic/` Layout, Multi-line WGSL & Test Cleanup
+### [x] Wave 5 — `plugins/atomic/` Layout, Multi-line WGSL & Test Cleanup
 **Goal:** Eliminate megabyte/100KB single-line hazards in the middle of `plugins/atomic/plugin.js` and streamline Atomic code & tests without altering NEP4/ZBL physics.
+- **Completed:** Isolated the 3.62 MB `NEP89_MODEL_GZIP_BASE64` payload at the bottom of `plugins/atomic/plugin.js` (`3,825.6 KB` / `1,386` lines -> `3,864.0 KB` / `6,860` lines; all editable JS & multi-line WGSL in lines `1..6,859`, max editable line `117` chars, 100% token-exact WGSL/weights + factored GPU buffer/compute/record helpers) and consolidated `plugins/atomic/tests/` (`20 -> 8` files, `-60.0%`; `1,077 -> 3,999` multi-line lines, `145.2 KB -> 165.0 KB` with quiet CLI output). Verified `node tests/syntax.mjs` (`16` checks), `npm run test:atomic:bounds:cpu` (`36` checks), `npm run test:atomic` (`182` checks), and `npm run test:plugins` (`479` checks).
 - **Actions:**
   1. Move the 3.62 MB base64 NEP89-1 payload (`loadModel`) to the very bottom of `plugins/atomic/plugin.js` below `// === BINARY WEIGHTS BELOW: DO NOT READ ===` so all editable code resides in lines `1..~2200`.
   2. Expand the 107 KB single-line `\n`-escaped `GPU_SHADER` and 10.5 KB `CHARGE_SHADER` into clean multi-line WGSL template literals; format `ELEMENTS` and long single-line methods (~100–110 chars/line); factor minor repeated UI/buffer helpers inside `plugin.js` while keeping all runtime code in `plugin.js` (no sidecar files).

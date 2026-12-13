@@ -9,8 +9,7 @@ import {
 import {syntax} from './syntax.mjs';
 import {ensureHeavyScene} from './scenes/generate-heavy.mjs';
 import {heavyPerformanceChecks, fixtureTransformChecks} from './performance-browser.mjs';
-import {atomicMaterialReadinessChecks} from '../plugins/atomic/tests/material-readiness.mjs';
-import {atomicDisplayBoundsChecks} from '../plugins/atomic/tests/display-bounds.mjs';
+import {atomicDisplayBoundsChecks, atomicMaterialReadinessChecks} from '../plugins/atomic/tests/display-bounds.mjs';
 import {hashSaveStreamingChecks, hashParentMembershipChecks} from './hash-cpu.mjs';
 import {
   fileHostConcurrencyChecks, filePermissionChecks, recentFileChecks,
