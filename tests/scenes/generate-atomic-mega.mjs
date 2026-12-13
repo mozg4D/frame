@@ -4,7 +4,7 @@ const s=await launch({headless:true}),errors=[],gpuErrors=[];
 s.page.on('pageerror',e=>errors.push(e.stack));s.page.on('console',m=>{if(m.type()==='error')errors.push(m.text());});
 try{
  await ready(s.page);await s.page.setViewportSize({width:1920,height:1080});await s.page.evaluate(()=>{window.__megaGPU=[];frameEngine.renderer.device.addEventListener('uncapturederror',e=>__megaGPU.push(e.error.message));});
- const elements=JSON.parse((await readFile(new URL('../../plugins/atomic/plugin.js',import.meta.url),'utf8')).match(/const ELEMENTS=(\[[^\r\n]+\]);/)[1]);
+ const elements=JSON.parse((await readFile(new URL('../../plugins/atomic/plugin.js',import.meta.url),'utf8')).match(/const ELEMENTS\s*=\s*(\[[\s\S]*?\]);/)[1]);
  const call=(n,a={})=>s.page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]);
  const old=await call('scene.inspect');await call('scene.delete',{ids:old.objects.filter(o=>!o.parent).map(o=>o.hash)});
  const root=await call('scene.create',{type:'group',name:'ATOMIC / A million possibilities'}),exhibits=[];const labelMaterial=await call('material.create',{name:'Gallery lettering',params:{h:195,s:18,l:86,rough:75,emm:15}});

@@ -1,6 +1,5 @@
 import {isMainModule, runCPUSuite, createCapturedConsole, createScopedProcess, finalizeCapturedScript, testDprs} from "./test-policy.mjs";
-import {atomicMaterialReadinessChecks} from "../plugins/atomic/tests/material-readiness.mjs";
-import {atomicDisplayBoundsChecks} from "../plugins/atomic/tests/display-bounds.mjs";
+import {atomicDisplayBoundsChecks, atomicMaterialReadinessChecks} from "../plugins/atomic/tests/display-bounds.mjs";
 import assert from "node:assert/strict";
 import {readFile, writeFile, mkdir} from "node:fs/promises";
 import {fileURLToPath} from "node:url";

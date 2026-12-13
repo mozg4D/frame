@@ -125,8 +125,6 @@ tests/viewport-pointer-priority.mjs text eol=lf
 
 tests/plugin-overlay-refresh.mjs text eol=lf
 
-plugins/atomic/tests/feedback.mjs text eol=lf
-
 tests/native-file-completion.mjs text eol=lf
 
 tests/october23-feedback.mjs text eol=lf
@@ -237,7 +235,6 @@ tests/texture-history-fixture.mjs text eol=lf
 tests/texture-slot-drag-browser.mjs text eol=lf
 tests/view-live.mjs text eol=lf
 frame-icon.svg text eol=lf
-plugins/atomic/tests/material-readiness.mjs text eol=crlf
 tests/animation-transaction-browser.mjs text eol=lf
 tests/animation-transaction.mjs text eol=lf
 tests/camera-animation-navigation.mjs text eol=lf
@@ -288,8 +285,6 @@ tests/spline-patch-normals.mjs text eol=lf
 .gitignore text eol=lf
 
 # Keep repaired core and Atomic regression sources byte-identical across checkouts.
-plugins/atomic/tests/line-occlusion.mjs text eol=lf
-plugins/atomic/tests/material-readiness.mjs text eol=lf
 tests/component-feedback.mjs text eol=lf
 tests/followup.mjs text eol=lf
 tests/hash-codec-fixture.mjs text eol=lf
