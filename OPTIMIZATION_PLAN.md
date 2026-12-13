@@ -99,8 +99,9 @@ When triggered in a fresh chat:
 
 ---
 
-### [ ] Wave 6 — `index.html` De-minification of Giant Single-Line Code & Binary Isolation (Zero Logic Changes)
+### [x] Wave 6 — `index.html` De-minification of Giant Single-Line Code & Binary Isolation (Zero Logic Changes)
 **Goal:** Unpack the ~85 editable JS lines >1,500 chars (up to 16.3 KB on a single line!) in `index.html` so `grep` and `edit` consume 10x–20x fewer input/output tokens.
+- **Completed:** Unpacked `3,744` dense JS lines across all JS `<script>` blocks in `index.html` with 100% token & Babel-AST parity (`4,458.5 KB` / `46,053` lines -> `5,035.6 KB` / `92,567` lines; unpackable JS code lines `>250` chars: `2,471 -> 0`; total lines `>1,500` chars: `87 -> 9`, `>1,000` chars: `205 -> 15`, `>300` chars: `2,066 -> 230`), bracketed all 4 binary payloads (`frame-spline-font`, `frame-unite-wasm`, and 2 inline base64 WASM strings) with `BINARY PAYLOAD: DO NOT READ` comments, refreshed `AGENTS.md` landmarks via `node tools/index-map.mjs`, synced `frame-version` / `frame-sw.js` `VERSION`, and fixed `DevToolsActivePort` `ws://` CDP connection + process cleanup in `tests/popup-packaging.mjs`. Verified `node tests/syntax.mjs` (`16` checks), `node tests/pro-w3c-html-core-contracts.mjs` (`101` checks), `npm run test:js:cpu` (`3,878` checks), `node tests/popup-packaging.mjs --headless` (`362` checks), `npm run test:html-player` (`136` checks), and `npm test -- --headless` (`12,220` checks, DPR 1, core + Atomic).
 - **Actions:**
   1. Pure structural formatting pass across `index.html` JS `<script>` blocks (zero semantic/behavioral changes):
      - Format dense single-line JS functions (>250–300 chars/line, including `frame-spline-kernel`, authoring validators, `window.frameAI` `call`, UI action renderers, and `frame-native-engine` one-liners) into readable multi-line code (~100–115 chars/line).
