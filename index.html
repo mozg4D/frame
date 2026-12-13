@@ -6,7 +6,7 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-version" content="2026 13 dec 12:50">
+<meta name="frame-version" content="2026 13 dec 16:00">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -1050,11 +1050,6 @@ const t=(()=>{
   const c01=x=>x<=0?0:x>=1?1:x;
   const perp=(v,u)=>sub(v,mul(u,dot(v,u)));
   const s5=x=>x<=0?0:x>=1?1:x*x*x*(x*(6*x-15)+10);
-  function findPiece(c,t){
-    const k=c.knots;let lo=0,hi=k.length-1;t=c01(t);
-    while(hi-lo>1){const m=lo+hi>>1;k[m]<=t?lo=m:hi=m;}
-    const dt=k[lo+1]-k[lo];return [lo,(t-k[lo])/(dt||1),dt];
-  }
   function cloneEdge(e,off){
     const shift=p=>[p[0]-(off?.[0]||0),p[1]-(off?.[1]||0),p[2]-(off?.[2]||0)];
     const r=e.map(shift);
@@ -1271,11 +1266,6 @@ const t=(()=>{
   }
   function idealArcSpeed(cVec,dUnit){
     return idealSpeedScalar(cVec[0],cVec[1],cVec[2],dUnit[0],dUnit[1],dUnit[2]);
-  }
-  function interpCotAngle(g0,g1,f){
-    const s0=Math.sin(g0),s1=Math.sin(g1);
-    if(s0<1e-6||s1<1e-6)return g0+f*(g1-g0);
-    return Math.atan2(s0*s1,(1-f)*Math.cos(g0)*s1+f*Math.cos(g1)*s0);
   }
   function hermiteEval(A,B,da,db,s,out){
     const s2=s*s,s3=s2*s,h00=2*s3-3*s2+1,h10=s3-2*s2+s,h01=-2*s3+3*s2,h11=s3-s2;
@@ -25660,14 +25650,25 @@ function setTimelinePlaying(on){if(Boolean(playing)!==Boolean(on))$('tlPlay').cl
 function setEditPivot(on){$('btnPivot').classList.toggle('on',on);window.frameEngine?.setTransformOptions({pivot:on});}
 function undo(){history(true);}function redo(){history(false);}
 function refreshAttributesPanel(){renderAttributes();}
-function attrRow(label) {
-  const row = document.createElement('div');
+function attrRow(label, host = $('attrContent')) {
+  const row = document.createElement('div'), lab = document.createElement('span'), ctrl = document.createElement('div');
   row.className = 'attr-row';
-  row.innerHTML = `<span class="attr-lab">${label}</span><span class="attr-ctrl"></span>`;
-  $('attrContent').append(row);
-  return row.lastElementChild;
+  lab.className = 'attr-lab';
+  lab.textContent = label;
+  ctrl.className = 'attr-ctrl';
+  row.append(lab, ctrl);
+  host.append(row);
+  return ctrl;
 }
-function attrInput(ctrl,options){const input=document.createElement('input');input.className='attr-inp';ctrl.append(input);bindNumber(input,options);input._frameSetDisplay=()=>input._sync(true);return input;}
+function attrInput(ctrl, options, ariaLabel) {
+  const input = document.createElement('input');
+  input.className = 'attr-inp';
+  if (ariaLabel) input.setAttribute('aria-label', ariaLabel);
+  ctrl.append(input);
+  bindNumber(input, options);
+  input._frameSetDisplay = () => input._sync(true);
+  return input;
+}
 
 
 const CURVE_GIZMO = {
@@ -27617,8 +27618,8 @@ function frameCurvesRenderAttributes(){
           frameDrawCurves();
         }
       }
+      , 'Curve ' + label
     );
-    input.setAttribute('aria-label', 'Curve ' + label);
     input.dataset.curveField = field;
     c.numericInputs[field] = input;
   }
@@ -27656,10 +27657,12 @@ function frameTrackPopupURL(host,child,url){
  const release=()=>{host.clearInterval(timer);host.removeEventListener('pagehide',release);URL.revokeObjectURL(url);};
  const timer=host.setInterval(()=>{if(child.closed)release();},1000);host.addEventListener('pagehide',release,{once:true});
 }
+function frameGeometryPopupScript(sourceId,keyArg=''){
+ const source=document.getElementById(sourceId).textContent;
+ return 'const FrameValue=('+createFrameHashCodec.toString()+')().values;const {installDocumentationGeometry}=('+createFrameDocumentationGeometry.toString()+')('+keyArg+');\n'+source;
+}
 function openDocumentationPopup(host,token,features){
- const source=document.getElementById('frame-documentation-editor').textContent;
- const script='const FrameValue=('+createFrameHashCodec.toString()+')().values;const {installDocumentationGeometry}=('+createFrameDocumentationGeometry.toString()+')();\n'+source;
- const url=framePopupDocumentURL('documentation',script),child=host.open(url+'#'+token,'frame-docs-'+token,features);frameTrackPopupURL(host,child,url);return child;
+ const url=framePopupDocumentURL('documentation',frameGeometryPopupScript('frame-documentation-editor')),child=host.open(url+'#'+token,'frame-docs-'+token,features);frameTrackPopupURL(host,child,url);return child;
 }
 
 // Documentation window geometry.
@@ -29795,7 +29798,6 @@ const definitions = {
 const polygonGenerator=type=>type==='boolean'||type==='unite';
 const generatorTypes = ['spline_patch','extrude','lathe','sweep','boolean','unite','symmetry','cloner','instance'];
 let frameViewportNoticeTimer=null;
-const frameViewportNoticeBusy=new Set();
 function frameViewportNotice(message,autoHideMs=0){
   let notice=$('frame-recognition-notice');
   if(!message){
@@ -29806,12 +29808,7 @@ function frameViewportNotice(message,autoHideMs=0){
   if(!notice){notice=document.createElement('div');notice.id='frame-recognition-notice';notice.setAttribute('role','status');$('frame-engine-host')?.append(notice);}
   clearTimeout(frameViewportNoticeTimer);
   notice.textContent=message;
-  if(autoHideMs>0)frameViewportNoticeTimer=setTimeout(()=>{if(!frameViewportNoticeBusy.size)notice.remove();},autoHideMs);
-}
-function frameSetComputingNotice(key,busy,label='Computing…'){
-  if(busy)frameViewportNoticeBusy.add(key);else frameViewportNoticeBusy.delete(key);
-  if(frameViewportNoticeBusy.size)frameViewportNotice(label,0);
-  else frameViewportNotice('',0);
+  if(autoHideMs>0)frameViewportNoticeTimer=setTimeout(()=>notice.remove(),autoHideMs);
 }
 const tagDefinitions = {
   material:{name:'Material',text:'',fields:{}},
@@ -30950,9 +30947,7 @@ const FrameUVWindow=(()=>{
   targetHash=hash;
   if(child&&!child.closed){child.focus();push();return {open:true,target:targetHash};}
   port?.close();port=null;token=crypto.randomUUID();
-  const source=document.getElementById('frame-uvedit-viewer').textContent;
-  const script='const FrameValue=('+createFrameHashCodec.toString()+')().values;const {installDocumentationGeometry}=('+createFrameDocumentationGeometry.toString()+')("frame-uvedit-window-v1");\n'+source;
-  const url=framePopupDocumentURL('uvedit',script);
+  const url=framePopupDocumentURL('uvedit',frameGeometryPopupScript('frame-uvedit-viewer','"frame-uvedit-window-v1"'));
   child=window.open(url+'#'+token,'frame-uvedit-'+token,geometry.documentationWindowFeatures(window));
   frameTrackPopupURL(window,child,url);
   return {open:!!child&&!child.closed,target:targetHash};
@@ -31659,11 +31654,9 @@ return entry.pending;
     for(const item of numbers||[]){
       let input=content.querySelector('[data-plugin-number="'+item.id+'"]');
       if(!input&&create){
-        const row=document.createElement('div'),label=document.createElement('span'),ctrl=document.createElement('div');
-        row.className='attr-row';label.className='attr-lab';label.textContent=item.label;ctrl.className='attr-ctrl';
-        input=document.createElement('input');input.className='attr-inp';input.dataset.pluginNumber=item.id;input.setAttribute('aria-label',item.label);
-        ctrl.append(input);row.append(label,ctrl);content.append(row);input._pluginControl=item;
         const get=()=>input._pluginControl.value,set=v=>input._pluginControl.set(v);
+        input=document.createElement('input');input.className='attr-inp';input.dataset.pluginNumber=item.id;input.setAttribute('aria-label',item.label);
+        input._pluginControl=item;attrRow(item.label,content).append(input);
         bindNumber(input,{transient:true,min:item.min,max:item.max,int:item.integer,get,set,snap:get,commit:()=>{},revert:set});
       }
       if(!input)continue;input._pluginControl=item;input.closest('.attr-row').style.display=item.visible===false?'none':'';
@@ -31702,6 +31695,16 @@ return entry.pending;
       Array.from(row.querySelectorAll('output')).forEach((el,i)=>{el.textContent=item.values[i];});
     }
   }
+  function syncPluginActionButton(button, action) {
+    button.textContent = action.busy && action.cancel ? 'Stop' : action.label;
+    button.disabled = !!action.disabled || !!action.busy && !action.cancel;
+    button.classList.toggle('on', !!action.active);
+    button.setAttribute('aria-pressed', String(!!action.active));
+    button.setAttribute('aria-busy', String(!!action.busy));
+    const progress = button.previousElementSibling;
+    if (progress?.hasAttribute('data-plugin-progress'))
+      progress.textContent = String(action.progress || '').slice(0, 32);
+  }
   function refreshAttributes(entry) {
     const n = current();
     if (owner(n) !== entry) return;
@@ -31717,15 +31720,7 @@ return entry.pending;
     }
     for (const button of $('attrContent').querySelectorAll('[data-plugin-action-button]')) {
       const action = state?.actions?.find(a => a.id === button.dataset.pluginActionButton);
-      if (!action) continue;
-      button.textContent = action.busy && action.cancel ? 'Stop' : action.label;
-      button.disabled = !!action.disabled || !!action.busy && !action.cancel;
-      button.classList.toggle('on', !!action.active);
-      button.setAttribute('aria-pressed', String(!!action.active));
-      button.setAttribute('aria-busy', String(!!action.busy));
-      const progress = button.previousElementSibling;
-      if (progress?.hasAttribute('data-plugin-progress'))
-        progress.textContent = String(action.progress || '').slice(0, 32);
+      if (action) syncPluginActionButton(button, action);
     }
   }
   function renderActions(n, content) {
@@ -31737,28 +31732,7 @@ return entry.pending;
       if (field && typeof label === 'string')
         field.closest('.attr-row').querySelector('.attr-lab').textContent = label;
     }
-    for (const [key, unit] of Object.entries(state?.units || {})) {
-      const field = content.querySelector('[data-field="' + key + '"]');
-      if (field) {
-        const label = field.closest('.attr-row').querySelector('.attr-lab');
-        label.textContent += ' (' + unit + ')';
-      }
-    }
-    for (const vector of state?.vectors || []) {
-      const fields = vector.fields.map(key => content.querySelector('[data-field="' + key + '"]'));
-      if (fields.some(f => !f)) continue;
-      const row = fields[0].closest('.attr-row'), controls = row.querySelector('.attr-ctrl');
-      row.querySelector('.attr-lab').textContent = vector.label + (vector.unit ? ' (' +
-          vector.unit + ')' : '');
-      fields.forEach((field, i) => {
-          field.classList.add('ax-' + ['x', 'y', 'z'][i]);
-          field.style.cssText = 'width:38px;min-width:0;flex:1';
-          if (i) {
-            field.closest('.attr-row').remove();
-            controls.append(field);
-          }
-        });
-    }
+    frameApplyPluginFieldLayout(content, state);
     for (const group of state?.groups || []) {
       const section = document.createElement('div');
       section.className = 'frame-attribute-group';
@@ -31802,14 +31776,8 @@ return entry.pending;
       progress.dataset.pluginProgress = '';
       if (action.progressAlign === 'left')
         progress.style.cssText = 'flex:1;text-align:left';
-      progress.textContent = String(action.progress || '').slice(0, 32);
       const button = document.createElement('button');
-      button.className = 'attr-btn frame-attribute-button' + (action.active ? ' on' : '');
-      button.setAttribute('aria-pressed', String(!!action.active));
-      button.textContent = action.label;
-      button.textContent = action.busy && action.cancel ? 'Stop' : action.label;
-      button.disabled = !!action.disabled || !!action.busy && !action.cancel;
-      button.setAttribute('aria-busy', String(!!action.busy));
+      button.className = 'attr-btn frame-attribute-button';
       button.dataset.pluginActionButton = action.id;
       button.onclick = () => window.frameAI.call('plugins.command',
         {
@@ -31819,6 +31787,7 @@ return entry.pending;
         }
       ).catch(fileOperationError);
       controls.append(progress, button);
+      syncPluginActionButton(button, action);
       row.append(controls);
       if (action.row) {
         const existing = content.querySelector('[data-plugin-action-row="' + action.row + '"]');
@@ -32177,10 +32146,15 @@ const FrameSceneControl=(()=>{
   for(const slot of defaultMounted.values())releaseSlot(slot);
   defaultMounted.clear();activeDocument=null;
  }
+ function clearDefaultOverlay(){if(defaultOverlayEl){defaultOverlayEl.remove();defaultOverlayEl=null;}}
+ function closeDefaultChild(mode=defaultMode){if(!(inline&&mode==='auto')&&child){try{if(!child.closed)child.close();}catch{}}child=null;}
+ function dropEntrySlot(entry){if(entry.slot){releaseSlot(entry.slot);entry.slot=null;}entry.winDoc=null;}
+ function closeEntryWin(entry){if(!entry.win)return;const w=entry.win;entry.win=null;dropEntrySlot(entry);try{if(!w.closed)w.close();}catch{}}
+ const controlPopupURL=()=>framePopupDocumentURL('control',"window.opener?.postMessage({type:'frame-control-ready'},location.origin);window.addEventListener('pagehide',()=>window.opener?.postMessage({type:'frame-control-leaving'},location.origin));");
  function syncDefault(){
   const autos=autoEntries();
   if(defaultMode==='overlay'){
-   if(!defaultOverlayOpen){clearDefault();if(defaultOverlayEl){defaultOverlayEl.remove();defaultOverlayEl=null;}return;}
+   if(!defaultOverlayOpen){clearDefault();clearDefaultOverlay();return;}
    const host=ensureOverlayHost();if(!host)return;
    if(!defaultOverlayEl){
     defaultOverlayEl=document.createElement('div');
@@ -32199,7 +32173,7 @@ const FrameSceneControl=(()=>{
    }
    return;
   }
-  if(defaultOverlayEl){defaultOverlayEl.remove();defaultOverlayEl=null;clearDefault();}
+  if(defaultOverlayEl){clearDefaultOverlay();clearDefault();}
   const useInline=inline&&defaultMode==='auto';
   if(!child||child.closed)return;
   let doc;try{doc=child.document;}catch{return;}
@@ -32219,10 +32193,7 @@ const FrameSceneControl=(()=>{
   if(entry.observer){try{entry.observer.disconnect();}catch{}entry.observer=null;}
   if(entry.slot){releaseSlot(entry.slot);entry.slot=null;}
   if(entry.overlayEl){entry.overlayEl.remove();entry.overlayEl=null;}
-  if(closePopup&&entry.win){
-   const w=entry.win;entry.win=null;entry.winDoc=null;
-   try{if(!w.closed)w.close();}catch{}
-  }
+  if(closePopup)closeEntryWin(entry);
  }
  function layoutOverlayEntry(entry){
   if(!entry.overlayEl)return;
@@ -32265,7 +32236,7 @@ const FrameSceneControl=(()=>{
  }
  function mountWindowEntry(entry){
   const w=entry.win;
-  if(!w||w.closed){entry.win=null;entry.winDoc=null;if(entry.slot){releaseSlot(entry.slot);entry.slot=null;}return;}
+  if(!w||w.closed){entry.win=null;dropEntrySlot(entry);return;}
   let doc;try{doc=w.document;}catch{return;}
   if(!doc||!doc.body)return;
   if(doc===entry.winDoc&&entry.slot){doc.title=entry.title||'Scene Control | Frame';return;}
@@ -32289,16 +32260,14 @@ const FrameSceneControl=(()=>{
   const parts=['popup=yes','width='+w,'height='+h,'resizable='+(entry.resizable?'yes':'no')];
   if(typeof entry.x==='number')parts.push('left='+Math.round(entry.x));
   if(typeof entry.y==='number')parts.push('top='+Math.round(entry.y));
-  const url = framePopupDocumentURL('control',
-    "window.opener?.postMessage({type:'frame-control-ready'},location.origin);window.addEventListener('pagehide',()=>window.opener?.postMessage({type:'frame-control-leaving'},location.origin));"
-  );
+  const url=controlPopupURL();
   const target='frame-control-surface-'+entry.id.replace(/[^A-Za-z0-9_-]/g,'_');
   const opened=window.open(url,target,parts.join(','));
   frameTrackPopupURL(window,opened,url);
   if(!opened){if(strict)throw Error('Allow popup windows for Frame, then try again.');return false;}
   entry.win=opened;entry.winDoc=null;
   opened.addEventListener('load',()=>{if(entry.win===opened)mountWindowEntry(entry);});
-  opened.addEventListener('pagehide',()=>{if(entry.win===opened){if(entry.slot){releaseSlot(entry.slot);entry.slot=null;}entry.winDoc=null;}});
+  opened.addEventListener('pagehide',()=>{if(entry.win===opened)dropEntrySlot(entry);});
   opened.focus();
   try{if(opened.document?.readyState==='complete')mountWindowEntry(entry);}catch{}
   return true;
@@ -32308,14 +32277,14 @@ const FrameSceneControl=(()=>{
   if(entry.mode==='auto'){teardownSurface(entry,true);syncDefault();return;}
   if(defaultMounted.has(entry)){releaseSlot(defaultMounted.get(entry));defaultMounted.delete(entry);syncDefault();}
   if(entry.mode==='overlay'){
-   if(entry.win){const w=entry.win;entry.win=null;entry.winDoc=null;if(entry.slot){releaseSlot(entry.slot);entry.slot=null;}try{if(!w.closed)w.close();}catch{}}
+   closeEntryWin(entry);
    mountOverlayEntry(entry);
    return;
   }
   if(entry.mode==='window'){
-   if(entry.overlayEl){if(entry.observer){try{entry.observer.disconnect();}catch{}entry.observer=null;}if(entry.slot){releaseSlot(entry.slot);entry.slot=null;}entry.overlayEl.remove();entry.overlayEl=null;}
+   teardownSurface(entry,false);
    if(entry.visible)openWindowEntry(entry,strictWindow);
-   else if(entry.win){const w=entry.win;entry.win=null;entry.winDoc=null;if(entry.slot){releaseSlot(entry.slot);entry.slot=null;}try{if(!w.closed)w.close();}catch{}}
+   else closeEntryWin(entry);
   }
  }
  function openDefaultPopup(){
@@ -32324,9 +32293,7 @@ const FrameSceneControl=(()=>{
   if(useInline){child=window;syncDefault();return inspect();}
   if(child&&!child.closed){child.focus();syncDefault();return inspect();}
   clearDefault();
-  const url = framePopupDocumentURL('control',
-    "window.opener?.postMessage({type:'frame-control-ready'},location.origin);window.addEventListener('pagehide',()=>window.opener?.postMessage({type:'frame-control-leaving'},location.origin));"
-  );
+  const url=controlPopupURL();
   child=window.open(url,'frame-control',geometry.documentationWindowFeatures(window));frameTrackPopupURL(window,child,url);
   if(!child)throw Error('Allow the Scene Control window to open, then click Scene Control again.');
   const opened=child;opened.addEventListener('load',()=>{if(child===opened)syncDefault();});
@@ -32344,11 +32311,7 @@ const FrameSceneControl=(()=>{
  function focus(id){return open(id);}
  function close(id){
   if(id===undefined||id===null){
-   clearDefault();
-   if(defaultOverlayEl){defaultOverlayEl.remove();defaultOverlayEl=null;}
-   defaultOverlayOpen=false;
-   if(!(inline&&defaultMode==='auto')&&child){try{if(!child.closed)child.close();}catch{}}
-   child=null;
+   clearDefault();clearDefaultOverlay();defaultOverlayOpen=false;closeDefaultChild();
    return inspect();
   }
   const entry=entries.get(id);if(!entry)throw Error('Unknown Scene Control surface: '+id);
@@ -32367,8 +32330,8 @@ const FrameSceneControl=(()=>{
   }
   if(defaultMode!==prevMode){
    clearDefault();
-   if(prevMode==='overlay'&&defaultOverlayEl){defaultOverlayEl.remove();defaultOverlayEl=null;defaultOverlayOpen=false;}
-   if(prevMode!=='overlay'&&!(inline&&prevMode==='auto')&&child){try{if(!child.closed)child.close();}catch{}child=null;}
+   if(prevMode==='overlay'){clearDefaultOverlay();defaultOverlayOpen=false;}
+   else closeDefaultChild(prevMode);
    if(defaultMode==='overlay'){defaultOverlayOpen=defaultConfig.visible!==false;syncDefault();}
    else if(defaultMode==='auto'&&inline){child=window;syncDefault();}
   }else if(defaultMode==='overlay'){
@@ -32467,11 +32430,8 @@ const FrameSceneControl=(()=>{
  }
  function reset(){
   for(const entry of [...entries.values()])teardownSurface(entry,true);
-  entries.clear();
-  clearDefault();
-  if(defaultOverlayEl){defaultOverlayEl.remove();defaultOverlayEl=null;defaultOverlayOpen=false;}
-  defaultMode='auto';
-  syncDefault();
+  entries.clear();clearDefault();clearDefaultOverlay();defaultOverlayOpen=false;
+  defaultMode='auto';syncDefault();
  }
  window.addEventListener('message',event=>{
   if(safeOrigin()&&event.origin!==safeOrigin())return;
@@ -32483,7 +32443,7 @@ const FrameSceneControl=(()=>{
   for(const entry of entries.values()){
    if(entry.mode==='window'&&entry.win&&event.source===entry.win){
     if(event.data?.type==='frame-control-ready')mountWindowEntry(entry);
-    else if(event.data?.type==='frame-control-leaving'){if(entry.slot){releaseSlot(entry.slot);entry.slot=null;}entry.winDoc=null;}
+    else if(event.data?.type==='frame-control-leaving')dropEntrySlot(entry);
     return;
    }
   }
@@ -32494,11 +32454,9 @@ const FrameSceneControl=(()=>{
  }
  window.addEventListener('pagehide',()=>{
   for(const entry of [...entries.values()])teardownSurface(entry,true);
-  entries.clear();clearDefault();
-  if(defaultOverlayEl){defaultOverlayEl.remove();defaultOverlayEl=null;defaultOverlayOpen=false;}
+  entries.clear();clearDefault();clearDefaultOverlay();defaultOverlayOpen=false;
   if(overlayHostObserver){try{overlayHostObserver.disconnect();}catch{}overlayHostObserver=null;}
-  if(!(inline&&defaultMode==='auto')&&child){try{if(!child.closed)child.close();}catch{}}
-  child=null;
+  closeDefaultChild();
  });
  if(inline)window.addEventListener('pageshow',event=>{if(event.persisted){if(defaultMode==='auto')child=window;syncDefault();relayoutOverlays();}});
  return Object.freeze({register,open,focus,close,update,remove,list,inspect,fullscreen,get defaultNavigation(){return navigationOwners===0;},reset});
@@ -34427,34 +34385,22 @@ function bindNumber(input,o){
     }
     apply(value,false,true);input.value=format(read());getSelection()?.removeAllRanges();
   };
-  input._scrubEnd = (e = {}) => {
+  const endScrub = (accept, e = {}) => {
     if (!drag || e.pointerId !== undefined && e.pointerId !== drag.id)
       return false;
-    const { moved, id }= drag;
+    const { moved, id } = drag;
     drag = null;
     try {
       if (input.hasPointerCapture(id)) input.releasePointerCapture(id);
     } catch {}
     input.style.userSelect = '';
     document.body.classList.remove('number-dragging');
-    finish(true);
+    finish(accept);
     display(true);
     return moved;
   };
-  input._scrubCancel = (e = {}) => {
-    if (!drag || e.pointerId !== undefined && e.pointerId !== drag.id)
-      return false;
-    const { moved, id }= drag;
-    drag = null;
-    try {
-      if (input.hasPointerCapture(id)) input.releasePointerCapture(id);
-    } catch {}
-    input.style.userSelect = '';
-    document.body.classList.remove('number-dragging');
-    finish(false);
-    display(true);
-    return moved;
-  };
+  input._scrubEnd = e => endScrub(true, e);
+  input._scrubCancel = e => endScrub(false, e);
   input.addEventListener('lostpointercapture',e=>{if(numericDragInput===input&&framePointerLock?.element!==input)finishNumericDrag(e);});
   input.addEventListener('dblclick',e=>{e.preventDefault();input.focus();input.select();});
   input.addEventListener('input',e=>{begin();textEdited=true;if(e.isComposing)return;writing=true;try{typed();}finally{writing=false;}});
@@ -34503,22 +34449,15 @@ function bindNumber(input,o){
 }
 FrameViewWindows.onDocument('pointerdown',e=>{if(numericSession&&!numericSession.input.contains(e.target)){numericSession.input.blur();numericSession?.finish(true);}},{capture:true});
 let numericDragInput=null,numericTextGesture=null,numericClickBlocked=false;
-function finishNumericDrag(e = {}) {
+function settleNumericDrag(accept, e = {}) {
   const input = numericDragInput;
   if (input && e.pointerId !== undefined && e.pointerId !== input._scrubPointerId)
     return;
   numericTextGesture = null;
   numericDragInput = null;
-  if (input) numericClickBlocked = input._scrubEnd(e) || numericClickBlocked;
+  if (input) numericClickBlocked = (accept ? input._scrubEnd(e) : input._scrubCancel(e)) || numericClickBlocked;
 }
-function cancelNumericDrag(e = {}) {
-  const input = numericDragInput;
-  if (input && e.pointerId !== undefined && e.pointerId !== input._scrubPointerId)
-    return;
-  numericTextGesture = null;
-  numericDragInput = null;
-  if (input) numericClickBlocked = input._scrubCancel(e) || numericClickBlocked;
-}
+const finishNumericDrag = e => settleNumericDrag(true, e), cancelNumericDrag = e => settleNumericDrag(false, e);
 FrameViewWindows.onDocument('keydown',
   e => {
     if (e.key === 'Escape' && (numericDragInput || numericTextGesture)) {
@@ -34746,22 +34685,44 @@ function frameSetObjectReference(field, source = null) {
   }
 }
 function isSplineObject(n){return !!n&&['spline','square','circle','polyhedron','text','helix','gear','pulley'].includes(n.type);}
+function attrRowHTML(label, control, { animate = null, textRow = false, labelAttrs = '', ctrlAttrs = '' } = {}) {
+  const anim = animate !== null ? ` data-animate="${escapeHTML(animate)}"` : '';
+  return `<div class="attr-row${textRow ? ' attr-text-row' : ''}"><span class="attr-lab"${anim}${labelAttrs}>${label}</span><div class="attr-ctrl"${ctrlAttrs}>${control}</div></div>`;
+}
+function attrBtnHTML(label, active, attrs = '', mixed = false) {
+  return `<button class="attr-btn${!mixed && active ? ' on' : ''}" ${attrs} aria-pressed="${mixed ? 'mixed' : Boolean(active)}">${label}</button>`;
+}
+function frameApplyPluginFieldLayout(content, spec, skipVectorUnits = false) {
+  if (!spec) return;
+  for (const [key, unit] of Object.entries(spec.units || {})) {
+    if (skipVectorUnits && spec.vectors?.some(v => v.fields.includes(key))) continue;
+    const label = content.querySelector('[data-field="' + key + '"]')?.closest('.attr-row')?.querySelector('.attr-lab');
+    if (label) label.textContent += ' (' + unit + ')';
+  }
+  for (const vector of spec.vectors || []) {
+    const fields = vector.fields.map(key => content.querySelector('[data-field="' + key + '"]'));
+    if (fields.some(f => !f)) continue;
+    const row = fields[0].closest('.attr-row'), controls = row.querySelector('.attr-ctrl');
+    row.querySelector('.attr-lab').textContent = vector.label + (vector.unit ? ' (' + vector.unit + ')' : '');
+    fields.forEach((field, i) => {
+      field.classList.add('ax-' + ['x', 'y', 'z'][i]);
+      field.style.cssText = 'width:38px;min-width:0;flex:1';
+      if (i) { field.closest('.attr-row').remove(); controls.append(field); }
+    });
+  }
+}
 function fieldRow(label,value,spec,key=label,mixed=false){
   const safe=escapeHTML(label),attrs=`data-field="${escapeHTML(key)}"`;
   let control;
   if(Array.isArray(spec)){
     if (spec.length === 2 && spec.includes('off') && spec.includes('on'))
-      control = `<button class="attr-btn${!mixed && value === 'on' ? ' on' : ''}" ${attrs} data-value="${mixed ? 'on' : value === 'on' ? 'off' : 'on'}" aria-pressed="${mixed ? 'mixed' : value === 'on'}">${escapeHTML(
-        mixed ? 'multiple' : value
-      )}</button>`;
+      control = attrBtnHTML(escapeHTML(mixed ? 'multiple' : value), value === 'on', `${attrs} data-value="${mixed ? 'on' : value === 'on' ? 'off' : 'on'}"`, mixed);
     else if (spec.length <= 3 && !['nut', 'washer', 'bolt'].includes(current()?.type) ||
         current()?.type === 'tree' && key === 'type')
-      control = spec.map(v => `<button class="attr-btn${!mixed && value === v ? ' on' : ''}" ${attrs} data-value="${escapeHTML(
-          v
-        )}" aria-pressed="${!mixed && value === v}">${escapeHTML(v)}</button>`).join('');
+      control = spec.map(v => attrBtnHTML(escapeHTML(v), !mixed && value === v, `${attrs} data-value="${escapeHTML(v)}"`)).join('');
     else control=`<button class="attr-cycle" ${attrs} data-cycle aria-label="${safe}">${mixed?'multiple':`${escapeHTML(value)}${current()?.type==='bolt'&&key==='length'?' mm':''}`}</button>`;
-} else if (typeof spec === 'boolean')
-  control = `<button class="attr-btn${!mixed && value ? ' on' : ''}" ${attrs} aria-label="${safe}" data-value="${mixed ? 'true' : !value}" aria-pressed="${mixed ? 'mixed' : value}">${mixed ? 'multiple' : value ? 'on' : 'off'}</button>`;
+  } else if (typeof spec === 'boolean')
+    control = attrBtnHTML(mixed ? 'multiple' : value ? 'on' : 'off', value, `${attrs} aria-label="${safe}" data-value="${mixed ? 'true' : !value}"`, mixed);
   else if (FramePlugins.owner(current())?.manifest.objects.find(o => o.type === current().type)?.textFields?.includes(
       key
     ))
@@ -34782,7 +34743,7 @@ function fieldRow(label,value,spec,key=label,mixed=false){
       key
     )}">${escapeHTML(mixed ? 'multiple' : objectReference(value)?.name || 'Drop object')}</div>`;
   else control=`<input class="attr-inp" ${attrs} aria-label="${safe}" inputmode="decimal" value="${escapeHTML(value)}">`;
-  return `<div class="attr-row${control.startsWith('<textarea')?' attr-text-row':''}"><span class="attr-lab" data-animate="${escapeHTML(key)}">${safe}</span><div class="attr-ctrl">${control}</div></div>`;
+  return attrRowHTML(safe, control, { animate: key, textRow: control.startsWith('<textarea') });
 }
 function bindChoiceScrub(element,items,get,set,refresh=()=>{},complete=()=>{}){
   let drag=null;
@@ -34883,14 +34844,16 @@ function renderAttributes(){
   let list=Object.entries(fields).filter(([k])=>tag||n.type!=='render'||k!=='environment image'),html='';
   const isMixed=key=>!tag&&[...selected].some(id=>node(id)?.params[key]!==values[key]);
   const row=key=>fieldRow(key,values[key],fields[key],key,isMixed(key));
-  const capRow = () => '<div class="attr-row"><span class="attr-lab">Caps</span><div class="attr-ctrl" role="group" aria-label="Extrude caps">' +
+  const capRow = () => attrRowHTML('Caps',
     ['start', 'end'].map(end => {
-      const key = end + ' cap', mixed = isMixed(key), enabled = values[key] !== false;
-      return `<button class="attr-btn${!mixed && enabled ? ' on' : ''}" data-field="${key}" data-value="${mixed ? true : !enabled}" aria-label="${end === 'start' ? 'Start' : 'End'} cap" aria-pressed="${mixed ? 'mixed' : enabled}">${end === 'start' ? 'Start' : 'End'}</button>`;
-    }).join('') + '</div></div>';
-  const triple = (label, keys) => `<div class="attr-row"><span class="attr-lab">${label}</span><div class="attr-ctrl">${keys.map(
+      const key = end + ' cap', mixed = isMixed(key), enabled = values[key] !== false, label = end === 'start' ? 'Start' : 'End';
+      return attrBtnHTML(label, enabled, `data-field="${key}" data-value="${mixed ? true : !enabled}" aria-label="${label} cap"`, mixed);
+    }).join(''),
+    { ctrlAttrs: ' role="group" aria-label="Extrude caps"' }
+  );
+  const triple = (label, keys) => attrRowHTML(label, keys.map(
       (key, i) => `<input class="attr-inp3" data-field="${key}" aria-label="${label} ${'XYZ'[i]}" value="${values[key]}">`
-    ).join('')}</div></div>`;
+    ).join(''));
   if (!tag && n.type === 'unite')
     html = row('resolution') + fieldRow('smoothing mm', values.smoothing, fields.smoothing, 'smoothing',
     isMixed('smoothing')
@@ -34917,16 +34880,11 @@ function renderAttributes(){
 );
   else if (!tag && n.type === 'symmetry')
     html = (descendants(n.id).some(id => node(id)?.tags.some(t => t.kind === 'morph')) ?
-      `<div class="attr-row"><span class="attr-lab">Morph</span><div class="attr-ctrl"><button class="attr-btn${!isMixed(
-        'Morph symmetry'
-      ) && values['Morph symmetry'] ? ' on' : ''}" data-field="Morph symmetry" data-value="${isMixed(
-        'Morph symmetry'
-      ) ? true : !values['Morph symmetry']}" aria-pressed="${isMixed('Morph symmetry') ? 'mixed' : values['Morph symmetry']}">symmetry</button></div></div>` :
-      '') + '<div class="attr-row"><span class="attr-lab">axis</span><div class="attr-ctrl">' +
-    ['X', 'Y', 'Z'].map(k => {
+      attrRowHTML('Morph', attrBtnHTML('symmetry', values['Morph symmetry'], `data-field="Morph symmetry" data-value="${isMixed('Morph symmetry') ? true : !values['Morph symmetry']}"`, isMixed('Morph symmetry'))) :
+      '') + attrRowHTML('axis', ['X', 'Y', 'Z'].map(k => {
       const m = isMixed(k);
-      return `<button class="attr-btn${!m && values[k] ? ' on' : ''}" data-field="${k}" data-value="${m ? true : !values[k]}" aria-pressed="${m ? 'mixed' : !!values[k]}">${k}</button>`;
-    }).join('') + '</div></div>';
+      return attrBtnHTML(k, values[k], `data-field="${k}" data-value="${m ? true : !values[k]}"`, m);
+    }).join(''));
   else{
     if(!tag&&n.type==='extrude')list=list.filter(([k])=>k!=='end cap'&&(!k.includes('fillet')||values[k.split(' ')[0]+' cap']!==false&&(!k.endsWith('fillet type')||values[k.replace(' type','')]!==0)));
     if(!tag&&n.type==='spline_patch'&&values.mode!=='organic')list=list.filter(([k])=>k!=='subdivision');
@@ -34940,10 +34898,7 @@ function renderAttributes(){
     }
     html = list.map(([k, spec]) => !tag && n.type === 'extrude' && k === 'start cap' ?
         capRow() : !tag && n.type === 'pulley' && k === 'profile' ?
-        '<div class="attr-row"><span class="attr-lab">profile</span><div class="attr-ctrl">' +
-        spec.map(v => `<button class="attr-btn${!isMixed(k) && values[k] === v ? ' on' : ''}" data-field="profile" data-value="${v}" aria-pressed="${!isMixed(
-            k
-          ) && values[k] === v}">${v}</button>`).join('') + '</div></div>' :
+        attrRowHTML('profile', spec.map(v => attrBtnHTML(v, !isMixed(k) && values[k] === v, `data-field="profile" data-value="${v}"`)).join('')) :
         fieldRow(tag?.kind === 'morph' && k === 'mode' ?
           '' : !tag && framePolygonCreaseType(n.type) && k === frameCreaseAngleKey ? 'Crease Angle' : k,
         values[k],
@@ -34952,16 +34907,16 @@ function renderAttributes(){
         isMixed(k)
       )).join('');
     if (!tag && n.type === 'render')
-      html = '<div class="attr-row"><span class="attr-lab">resolution</span><div class="attr-ctrl">' +
+      html = attrRowHTML('resolution',
         ['resolution x', 'resolution y'].map((key, i) =>
-        `<input class="attr-inp" data-field="${key}" aria-label="Output ${i ? 'height' : 'width'}" value="${values[key]}">`).join(
-      ''
-    ) + '</div></div>' + list.filter(([key]) => !['resolution x', 'resolution y'].includes(key)).map(
-      ([key, spec]) => fieldRow(key, values[key], spec, key, isMixed(key))
-    ).join('');
-
-    if (!tag && n.type === 'render')
-      html += '<div class="attr-row"><span class="attr-lab" id="frameRenderLabel">render</span><div class="attr-ctrl"><button class="attr-btn" id="frameRenderToggle" aria-label="Save viewport image">view</button><button class="attr-btn" id="frameRenderImage">image</button><button class="attr-btn" id="frameRenderVideo">video</button></div></div>';
+          `<input class="attr-inp" data-field="${key}" aria-label="Output ${i ? 'height' : 'width'}" value="${values[key]}">`
+        ).join('')
+      ) + list.filter(([key]) => !['resolution x', 'resolution y'].includes(key)).map(
+        ([key, spec]) => fieldRow(key, values[key], spec, key, isMixed(key))
+      ).join('') + attrRowHTML('render',
+        '<button class="attr-btn" id="frameRenderToggle" aria-label="Save viewport image">view</button><button class="attr-btn" id="frameRenderImage">image</button><button class="attr-btn" id="frameRenderVideo">video</button>',
+        { labelAttrs: ' id="frameRenderLabel"' }
+      );
     if(tag?.kind==='morph'&&values.mode==='Edit')html+='<button class="attr-btn" id="addMorph">Add Morph</button>';
   }
   if(!tag&&n.type==='instance'&&!n.params.file&&objectReference(values.object)?.browserHidden)html='';
@@ -34988,30 +34943,7 @@ function renderAttributes(){
   );
   const pluginFields=!tag?FramePlugins.attributes(n):tagDefinitions[tag.kind]?.plugin?tagDefinitions[tag.kind]:null;
   if(!tag)FramePlugins.renderActions(n,content);
-  else if (pluginFields) {
-    for (const [key, unit] of Object.entries(pluginFields.units || {})) {
-      const field = content.querySelector('[data-field="' + key + '"]');
-      if (field && !pluginFields.vectors?.some(v => v.fields.includes(key))) {
-        const label = field.closest('.attr-row')?.querySelector('.attr-lab');
-        if (label) label.textContent += ' (' + unit + ')';
-      }
-    }
-    for (const vector of pluginFields.vectors || []) {
-      const vfields = vector.fields.map(key => content.querySelector('[data-field="' + key + '"]'));
-      if (vfields.some(f => !f)) continue;
-      const row = vfields[0].closest('.attr-row'), controls = row.querySelector('.attr-ctrl');
-      row.querySelector('.attr-lab').textContent = vector.label + (vector.unit ? ' (' +
-          vector.unit + ')' : '');
-      vfields.forEach((field, i) => {
-          field.classList.add('ax-' + ['x', 'y', 'z'][i]);
-          field.style.cssText = 'width:38px;min-width:0;flex:1';
-          if (i) {
-            field.closest('.attr-row').remove();
-            controls.append(field);
-          }
-        });
-    }
-  }
+  else if(pluginFields)frameApplyPluginFieldLayout(content,pluginFields,true);
   if (!tag)
     for (const key of FramePlugins.owner(n)?.manifest.objects.find(o => o.type === n.type)?.breakAfter ||
       []) {
@@ -35019,6 +34951,13 @@ function renderAttributes(){
     if (input) input.closest('.attr-row').style.marginBottom = '8px';
   }
   const update = (key, value) => {
+    const syncHardware = (o, v = o.params) => {
+      if (['nut', 'washer', 'bolt'].includes(o.type) && window.FrameSpline) {
+        const opts = FrameSpline.K().catalogue(o.type, v);
+        v.size = opts.size;
+        if (opts.length) v.length = opts.length;
+      }
+    };
     if (!tag && key === frameCreaseAngleKey && framePolygonCreaseType(n.type)) {
       if (!validFrameCreaseAngle(value)) return;
       values[key] = value;
@@ -35038,11 +34977,7 @@ function renderAttributes(){
       FramePluginTags.params(tagDefinitions[tag.kind], { ...values, [key]: value })
     );
     else values[key] = value;
-    if (!tag && ['nut', 'washer', 'bolt'].includes(n.type) && window.FrameSpline) {
-      const opts = FrameSpline.K().catalogue(n.type, values);
-      values.size = opts.size;
-      if (opts.length) values.length = opts.length;
-    }
+    if (!tag) syncHardware(n, values);
     if (auto) n.name = hardwareName(n);
     window.FrameSpline?.request();
     if (!tag)
@@ -35051,11 +34986,7 @@ function renderAttributes(){
       if (other && other !== n && other.type === n.type) {
         const auto = other.name === hardwareName(other);
         Object.assign(other.params, FramePlugins.parameterPatch(other, { [key]: value }));
-        if (['nut', 'washer', 'bolt'].includes(other.type) && window.FrameSpline) {
-          const opts = FrameSpline.K().catalogue(other.type, other.params);
-          other.params.size = opts.size;
-          if (opts.length) other.params.length = opts.length;
-        }
+        syncHardware(other);
         if (auto) other.name = hardwareName(other);
       }
     }
@@ -35100,7 +35031,7 @@ function renderAttributes(){
           } else if (!tag && n.type === 'extrude' && key.endsWith('fillet'))
             renderAttributes();
         },
-        multiple: () => !tag && [...selected].some(id => node(id)?.params[key] !== values[key])
+        multiple: () => isMixed(key)
       }
     );
   }
@@ -35966,30 +35897,23 @@ FrameViewWindows.onDocument('pointerup',e=>{
   if(g.kind==='tag'){selectTag(g.id,g.index,g.original);return;}
   if(g.id){selectRow(g.id,g.original);if(g.kind==='fold')toggleFold(node(g.id));}else if(!g.add)clearTreeSelection();
 });
-FrameViewWindows.onDocument('pointercancel',
-  () => {
-    const nodeDrag = treeGesture?.kind === 'node';
-    finishTreeMarquee(treeGesture, true);
-    treeGesture?.box?.remove();
-    treeGesture = null;
-    hideTreeDrop();
-    endTreeCursor();
-    $('obScroll').style.cursor = '';
-    if (nodeDrag) refreshSelection();
-  }
-);
-FrameViewWindows.onWindow('blur',()=>{finishTreeMarquee(treeGesture,true);treeGesture?.box?.remove();treeGesture=null;hideTreeDrop();endTreeCursor();$('obScroll').style.cursor='';});
+function cancelTreeGesture(refreshNodeDrag = true) {
+  const nodeDrag = refreshNodeDrag && treeGesture?.kind === 'node';
+  finishTreeMarquee(treeGesture, true);
+  treeGesture?.box?.remove();
+  treeGesture = null;
+  hideTreeDrop();
+  endTreeCursor();
+  $('obScroll').style.cursor = '';
+  if (nodeDrag) refreshSelection();
+}
+FrameViewWindows.onDocument('pointercancel', () => cancelTreeGesture(true));
+FrameViewWindows.onWindow('blur', () => cancelTreeGesture(false));
 $('obScroll').onauxclick=e=>{if(e.button===1)e.preventDefault();};
 FrameViewWindows.onDocument('keydown',
   e => {
     if (e.key === 'Escape' && treeGesture) {
-      const nodeDrag = treeGesture.kind === 'node';
-      finishTreeMarquee(treeGesture, true);
-      treeGesture.box?.remove();
-      treeGesture = null;
-      hideTreeDrop();
-      endTreeCursor();
-      if (nodeDrag) refreshSelection();
+      cancelTreeGesture(true);
       e.preventDefault();
     }
   }
@@ -36255,20 +36179,22 @@ function insertMaterialCopies(records, index = 1) {
   renderTree();
   syncMaterial();
 }
+function pruneDeletedMaterialChannels(indices) {
+  const removedUIDs = new Set();
+  for (const i of indices) {
+    removedUIDs.add(materials[i].uid);
+    frameChannels.delete('mat:' + materials[i].uid);
+  }
+  const keep = d => !d.h.startsWith('mat:') || !removedUIDs.has(d.h.slice(4));
+  frameChannelSelection = frameChannelSelection.filter(keep);
+  frameCurves.context = frameCurves.context.filter(keep);
+}
 function deleteSelectedMaterials() {
   const deleted = new Set([...selectedMaterials].filter(i =>
         materials[i]?.uid !== frameDefaultMaterials[0].uid));
   if (!deleted.size) return;
   commit(() => {
-      const removedUIDs = new Set();
-      for (const i of deleted) {
-        removedUIDs.add(materials[i].uid);
-        frameChannels.delete('mat:' + materials[i].uid);
-      }
-      frameChannelSelection = frameChannelSelection.filter(d =>
-          !d.h.startsWith('mat:') || !removedUIDs.has(d.h.slice(4)));
-      frameCurves.context = frameCurves.context.filter(d =>
-          !d.h.startsWith('mat:') || !removedUIDs.has(d.h.slice(4)));
+      pruneDeletedMaterialChannels(deleted);
       for (const n of nodes)
         n.tags = n.tags.filter(t => t.kind !== 'material' || !deleted.has(t.material || 0));
       const next = materials.filter((m, i) => !deleted.has(i));
@@ -36298,16 +36224,7 @@ $('tabDelUnused').onclick = async() => {
       materialCleanupPlan(empty);
     if (!toDelete.size && !empty.size) return;
     commit(() => {
-        const removedUIDs = new Set();
-        for (const i of toDelete) {
-          removedUIDs.add(materials[i].uid);
-          frameChannels.delete('mat:' + materials[i].uid);
-        }
-        frameChannelSelection = frameChannelSelection.filter(
-          d => !d.h.startsWith('mat:') || !removedUIDs.has(d.h.slice(4))
-        );
-        frameCurves.context = frameCurves.context.filter(d =>
-            !d.h.startsWith('mat:') || !removedUIDs.has(d.h.slice(4)));
+        pruneDeletedMaterialChannels(toDelete);
         for (const n of nodes) n.tags = n.tags.filter(t => !empty.has(t.uid));
         const next = materials.filter((m, i) => !toDelete.has(i));
         replaceMaterials(next.length ? next : [{ ...frameDefaultMaterials[0], ...frameMaterialDefaults }],
@@ -41180,8 +41097,8 @@ const FrameGeometry=(()=>{
   );
   function attributes(content,n){
     if(tool&&tool.n!==n&&tool.owner!==n){const old=tool;tool=null;Promise.resolve(old.pending).finally(()=>old.worker?.terminate());}if(!tool)return false;const t=tool;
-    content.innerHTML='<div class="attr-row"><span class="attr-lab">distance</span><div class="attr-ctrl"><input class="attr-inp" aria-label="Outline distance"></div></div>';
-    bindNumber(content.querySelector('input'),
+    content.replaceChildren();
+    attrInput(attrRow('distance', content),
       {
         length: true,
         diagonal: true,
@@ -41204,7 +41121,8 @@ const FrameGeometry=(()=>{
           await updateOutline(t);
         },
         stepFixed: .1
-      }
+      },
+      'Outline distance'
     );
     return true;
   }
@@ -41291,8 +41209,8 @@ function bevelAttributes(content, n) {
     return false;
   }
   const t = bevelTool;
-  content.innerHTML = '<div class="attr-row"><span class="attr-lab">size</span><div class="attr-ctrl"><input class="attr-inp" aria-label="Bevel size"></div></div>';
-  bindNumber(content.querySelector('input'),
+  content.replaceChildren();
+  attrInput(attrRow('size', content),
     {
       length: true,
       min: 0,
@@ -41317,7 +41235,8 @@ function bevelAttributes(content, n) {
         endBevel();
       },
       stepFixed: .1
-    }
+    },
+    'Bevel size'
   );
   return true;
 }
@@ -51887,6 +51806,26 @@ window.frameEngine=(()=>{
       resource.destroy();
       scheduleMemoryStats();
     }
+    const clamp01=v=>Number.isFinite(v)?Math.max(0,Math.min(1,v)):0;
+    function rgbToHSL(rgb){
+      const hi=Math.max(...rgb),lo=Math.min(...rgb),d=hi-lo,l=(hi+lo)/2;
+      let h=0;
+      if(d)h=(hi===rgb[0]?(rgb[1]-rgb[2])/d+(rgb[1]<rgb[2]?6:0):hi===rgb[1]?(rgb[2]-rgb[0])/d+2:(rgb[0]-rgb[1])/d+4)*60;
+      return {h,s:d?d/(1-Math.abs(2*l-1))*100:0,l:l*100};
+    }
+    const sha256Hex=async bytes=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)),v=>v.toString(16).padStart(2,'0')).join('');
+    async function mapReadGPUBuffer(device,size,label,encode,extract){
+      const read=makeGPUBuffer(device,{label,size:Math.max(4,size),usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
+      try{
+        const encoder=device.createCommandEncoder();
+        encode(encoder,read);
+        device.queue.submit([encoder.finish()]);
+        await read.mapAsync(GPUMapMode.READ);
+        const value=extract(read.getMappedRange());
+        read.unmap();
+        return value;
+      }finally{releaseGPU(read);}
+    }
     function allocatedBufferBytes(){return allocatedBytes;}
     function scheduleMemoryStats(){if(memoryPending)return;memoryPending=true;queueMicrotask(()=>{memoryPending=false;updateMemoryStats();});}
     function updateMemoryStats(){
@@ -56599,12 +56538,8 @@ window.frameEngine=(()=>{
     function isViewInteractiveMotion(i=0){
       return isSceneInteractiveMotion()||isViewCameraNavigation(i);
     }
-    function isCameraInteractiveMotion(){
-      return isViewInteractiveMotion(0);
-    }
     function pathTracerPreemptForInput(view=null){
-      if(pathTracerRefineRAF){FrameViewWindows.cancelFrame(pathTracerRefineRAF);pathTracerRefineRAF=0;}
-      if(pathTracerSettleTimer){clearTimeout(pathTracerSettleTimer);pathTracerSettleTimer=0;}
+      pathTracerCancelRefine();
       pathTracer?.cancelPendingSlice(view,view!==null&&!pathTracerSettings().rtDuringNav);
     }
     function syncActiveCameraAutoStart(){
@@ -56619,11 +56554,6 @@ window.frameEngine=(()=>{
         }
       }
       return cam;
-    }
-    function cameraRenderEnabled(cam=syncActiveCameraAutoStart()){
-      if(cam&&cam.params.renderer==='Path tracer'&&((cam.params.realtime==='on'&&renderStoppedCamera!==cam.nativeHash)||previewCamera===cam.nativeHash))return true;
-      for(const i of frameViewSections.keys())if(isRenderShading(viewShadings[i]))return true;
-      return false;
     }
     function isPathTracedView(i=0,cam=syncActiveCameraAutoStart()){
       const mode=viewShadings[i];
@@ -79138,22 +79068,16 @@ state.pending = false; }
     }
     function parseMTLSource(text){
       const out=new Map();let cur=null;
-      const clamp01=v=>Number.isFinite(v)?Math.max(0,Math.min(1,v)):0;
       const finish = () => {
         if (!cur) return;
-        const rgb = cur.kd.map(clamp01), hi = Math.max(...rgb), lo = Math.min(...rgb), d = hi - lo, l = (hi +
-            lo) / 2;
-        let h = 0;
-        if (d)
-          h = (hi === rgb[0] ? (rgb[1] - rgb[2]) / d + (rgb[1] < rgb[2] ? 6 : 0) :
-            hi === rgb[1] ? (rgb[2] - rgb[0]) / d + 2 : (rgb[0] - rgb[1]) / d + 4) * 60;
+        const { h, s, l } = rgbToHSL(cur.kd.map(clamp01));
         out.set(cur.name,
           {
             ...frameMaterialDefaults,
             name: cur.name,
             h,
-            s: d ? d / (1 - Math.abs(2 * l - 1)) * 100 : 0,
-            l: l * 100,
+            s,
+            l,
             rough: cur.rough * 100,
             metal: cur.metal * 100,
             emm: cur.emm * 100,
@@ -79412,7 +79336,7 @@ state.pending = false; }
             }
           }
         ));
-      const clamp01=v=>Number.isFinite(v)?Math.max(0,Math.min(1,v)):0,finiteOr=(v,d)=>Number.isFinite(v)?v:d;
+      const finiteOr=(v,d)=>Number.isFinite(v)?v:d;
       const validTransform = t => {
         if (!t || typeof t !== 'object') return undefined;
         const out = {};
@@ -79456,14 +79380,13 @@ state.pending = false; }
         const alphaCutoff=clamp01(m.alphaCutoff??.5);
         const normalScale=Math.abs(finiteOr(m.normalTexture?.scale,1));
         const aoStrength=clamp01(m.occlusionTexture?.strength??1);
-        const rgb=c.slice(0,3).map(v=>Math.max(0,v)**(1/2.2)),hi=Math.max(...rgb),lo=Math.min(...rgb),d=hi-lo,l=(hi+lo)/2;
-        let h=0;if(d)h=(hi===rgb[0]?(rgb[1]-rgb[2])/d+(rgb[1]<rgb[2]?6:0):hi===rgb[1]?(rgb[2]-rgb[0])/d+2:(rgb[0]-rgb[1])/d+4)*60;
+        const {h,s,l}=rgbToHSL(c.slice(0,3).map(v=>Math.max(0,v)**(1/2.2)));
         const primaryTex=baseTex||normTex||mrTex||aoTex||emTex,transform=primaryTex?.transform;
         return {
           name: typeof m.name === 'string' && m.name ? m.name : 'Material ' + (i + 1),
           h,
-          s: d ? d / (1 - Math.abs(2 * l - 1)) * 100 : 0,
-          l: l * 100,
+          s,
+          l,
           rough: roughFactor * 100,
           metal: metalFactor * 100,
           emm: emTex ? 0 : Math.min(1, Math.max(...emRaw || [0, 0, 0])) * 100,
@@ -79709,9 +79632,6 @@ state.pending = false; }
         const local=o.matrix?FM.unpack(o.matrix):FM.I(),world=worlds.has(o.parent)?FM.mul(worlds.get(o.parent),local):local;
         worlds.set(o.hash,world);if(o.raw)warmImportedSurface(r,o.raw,catalog,world);
       }
-    }
-    function warmPlantSurfaces(r){
-      return warmPlantSurfacesAsync(r);
     }
     async function warmPlantSurfacesAsync(r){
       try{
@@ -86564,10 +86484,9 @@ function FramePolygonKernel(d){
     }
 
     async function polygonBatchFaceIndices(mesh,faces){
-      const gpu=renderer,encoder=gpu.device.createCommandEncoder(),count=faces.length;
+      const count=faces.length;
       if(!count)return [];
-      const byteSize=count*12,read=makeGPUBuffer(gpu.device,{label:'polygon face indices readback',size:byteSize,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
-      try{
+      return mapReadGPUBuffer(renderer.device,count*12,'polygon face indices readback',(encoder,read)=>{
         if(!mesh.paged){
           for(let f=0;f<count;f++)encoder.copyBufferToBuffer(mesh.indices,faces[f]*12,read,f*12,12);
         }else{
@@ -86577,11 +86496,8 @@ function FramePolygonKernel(d){
             encoder.copyTextureToBuffer({texture:tile.texture,origin:[i%tile.width,row%tile.height,Math.floor(row/tile.height)]},{buffer:read,offset:(f*3+k)*4},[1,1,1]);
           }
         }
-        gpu.device.queue.submit([encoder.finish()]);await read.mapAsync(GPUMapMode.READ);
-        const out=new Uint32Array(read.getMappedRange()).slice();read.unmap();return out;
-      }finally{releaseGPU(read);}
+      },buf=>new Uint32Array(buf).slice());
     }
-    async function polygonFaceIndices(mesh,face){return Array.from(await polygonBatchFaceIndices(mesh,[face]));}
     function inViewCamera(view,read){
       if(view===viewIndex)return read();
       const active=viewIndex,activeCanvas=canvas,saved=captureCamera();
@@ -86703,14 +86619,9 @@ function FramePolygonKernel(d){
       const x0=Math.max(0,cx-rx),y0=Math.max(0,cy-ry),x1=Math.min(texW-1,cx+rx),y1=Math.min(texH-1,cy+ry);
       if(x0>x1||y0>y1)return null;
       const pw=x1-x0+1,ph=y1-y0+1,rowBytes=Math.ceil(pw*4/256)*256,rowWords=rowBytes>>>2;
-      const read=makeGPUBuffer(gpu.device,{label:'polygon hover ID patch',size:rowBytes*ph,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
-      let words;
-      try{
-        const enc=gpu.device.createCommandEncoder();
+      const words=await mapReadGPUBuffer(gpu.device,rowBytes*ph,'polygon hover ID patch',(enc,read)=>{
         enc.copyTextureToBuffer({texture:idTex,origin:[x0,y0]},{buffer:read,bytesPerRow:rowBytes},[pw,ph]);
-        gpu.device.queue.submit([enc.finish()]);await read.mapAsync(GPUMapMode.READ);
-        words=new Uint32Array(read.getMappedRange()).slice();read.unmap();
-      }finally{releaseGPU(read);}
+      },buf=>new Uint32Array(buf).slice());
       if(!valid())return null;
       const findEditable=id=>{for(const m of editableMeshes)if(id>m.faceBase&&id<=m.faceBase+m.triangleCount)return m;return null;};
       const centerId=cx>=x0&&cx<=x1&&cy>=y0&&cy<=y1?words[(cy-y0)*rowWords+(cx-x0)]:0;
@@ -86784,28 +86695,11 @@ function FramePolygonKernel(d){
     }
     let polygonClick=Promise.resolve();
     function showLoopPreview(hit, result, raw) {
-      drawPolygonGuide();
-      if (!hit || !result) return;
-      if (!polygonGuide) {
-        polygonGuide = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-        polygonGuide.id = 'frame-polygon-guide';
-        polygonGuide.style.cssText = 'position:fixed;inset:0;width:100vw;height:100vh;pointer-events:none;z-index:8';
-        $('frame-engine-canvas').ownerDocument.body.append(polygonGuide);
-      }
-      const path = document.createElementNS(polygonGuide.namespaceURI, 'path');
-      path.setAttribute('stroke', '#8affab');
-      path.setAttribute('stroke-width', '2');
-      path.setAttribute('fill', 'none');
-      path.setAttribute('d',
-        result.edges.map(key => {
-            const points = key.split(':').map(Number).map(v =>
-                worldScreen(FM.point(objectWorld(hit.n.nativeHash),
-                  Array.from(raw.vertices.subarray(v * 3, v * 3 + 3))
-                )));
-            return 'M' + points[0].join(',') + 'L' + points[1].join(',');
-          }).join('')
-      );
-      polygonGuide.replaceChildren(path);
+      if (!hit || !result) { drawPolygonGuide(); return; }
+      const world = objectWorld(hit.n.nativeHash);
+      showGuidePaths(result.edges.map(key => key.split(':').map(v =>
+        worldScreen(FM.point(world, Array.from(raw.vertices.subarray(v * 3, v * 3 + 3))))
+      )));
     }
     function showGuidePaths(paths) {
       drawPolygonGuide();
@@ -87587,16 +87481,29 @@ function FramePolygonKernel(d){
           return result;
         }, { documentation: replace ? 'replace' : 'save' });
       const fail = (code, message) => {
-        const e = new Error(message);
-        e.code = code;
-        throw e;
-      },
+          const e = new Error(message);
+          e.code = code;
+          throw e;
+        },
         obj = properties => ({ type: 'object', properties, additionalProperties: false }),
+        emptyObj = obj({}),
+        openObj = { type: 'object', properties: {}, additionalProperties: true },
         str = { type: 'string', maxLength: 4096 }, bool = { type: 'boolean' },
         num = { type: 'number' }, integer = { type: 'integer', minimum: 0 },
+        strMax = maxLength => ({ type: 'string', maxLength }),
+        strExact = n => ({ type: 'string', minLength: n, maxLength: n }),
+        numRange = (minimum, maximum) => ({
+          ...num, ...(minimum !== undefined ? { minimum } : {}), ...(maximum !== undefined ? { maximum } : {})
+        }),
+        intRange = (minimum, maximum) => ({
+          ...integer, ...(minimum !== undefined ? { minimum } : {}), ...(maximum !== undefined ? { maximum } : {})
+        }),
         array = (items, maxItems = 100000) => ({ type: 'array', items, maxItems }),
+        nonEmpty = (items, maxItems = 100000) => ({ ...array(items, maxItems), minItems: 1 }),
+        vec2 = { ...array(num, 2), minItems: 2 },
         vector = { ...array(num, 3), minItems: 3 }, choice = (...values) => ({ enum: values }),
-        required = (schema, ...keys) => ({ ...schema, required: keys });
+        required = (schema, ...keys) => ({ ...schema, required: keys }),
+        reqObj = (properties, ...keys) => required(obj(properties), ...keys);
       function validate(s,v,path='arguments'){
         if (Array.isArray(s.anyOf)) {
           let matched = false;
@@ -87656,7 +87563,7 @@ function FramePolygonKernel(d){
           }, run
         }
       );
-      const batchCommand=required(obj({name:str,args:{type:'object',properties:{},additionalProperties:true},as:str}),'name');
+      const batchCommand = reqObj({ name: str, args: openObj, as: str }, 'name');
       function batchReference(value,results){
         if(Array.isArray(value))return value.map(v=>batchReference(v,results));
         if (value && typeof value === 'object') {
@@ -87680,9 +87587,7 @@ function FramePolygonKernel(d){
       }
       register('api.batch',
         'Run commands consecutively in one FIFO admission. Optional as names and {$ref:"name.hash"} arguments reference earlier results. Stops on error by default; completed commands retain their normal Undo entries. This is not an atomic transaction.',
-        required(obj({ commands: { ...array(batchCommand, 1000), minItems: 1 }, continueOnError: bool }),
-          'commands'
-        ),
+        reqObj({ commands: nonEmpty(batchCommand, 1000), continueOnError: bool }, 'commands'),
         false,
         async(a, _, context) => {
         const names = new Set();
@@ -87727,13 +87632,10 @@ function FramePolygonKernel(d){
         }
         return { ok: results.every(r => r.ok), completed: results.filter(r => r.ok).length, results };
       });
-      register('tag.list','Open Plugins and list installed native plugin tags without executing unused modules.',obj({}),true,async()=>{await FramePlugins.open();return FramePlugins.tagList();});
+      register('tag.list','Open Plugins and list installed native plugin tags without executing unused modules.',emptyObj,true,async()=>{await FramePlugins.open();return FramePlugins.tagList();});
       register('tag.set',
         'Assign, edit, add or remove a registered plugin tag on native objects/groups in one Undo transaction. Existing tag identity is preserved; multiple-instance tags accept add:true or uid.',
-        required(obj({
-              ids: array(str, 10000), kind: str, enabled: bool, uid: str, add: bool,
-              params: { type: 'object', properties: {}, additionalProperties: true }
-            }), 'ids', 'kind', 'enabled'),
+        reqObj({ ids: array(str, 10000), kind: str, enabled: bool, uid: str, add: bool, params: openObj }, 'ids', 'kind', 'enabled'),
         false,
         async a => {
           const targets = refs(a.ids);
@@ -87756,7 +87658,7 @@ function FramePolygonKernel(d){
       );
       register('tag.read',
         'Read validated registered plugin tag parameters and stable tag identities without loading unused modules.',
-        required(obj({ ids: array(str, 10000), kind: str }), 'ids', 'kind'),
+        reqObj({ ids: array(str, 10000), kind: str }, 'ids', 'kind'),
         true,
         async a => {
           const targets = refs(a.ids);
@@ -87770,18 +87672,15 @@ function FramePolygonKernel(d){
             fail('INVALID_ARGUMENT', e.message); }
         }
       );
-      register('plugins.list','Open Plugins and list installed metadata without executing unused JavaScript.',obj({}),true,async()=>{await FramePlugins.open();return FramePlugins.list();});
+      register('plugins.list','Open Plugins and list installed metadata without executing unused JavaScript.',emptyObj,true,async()=>{await FramePlugins.open();return FramePlugins.list();});
       register('plugins.describe', 'Load and discover one plugin operation registry and argument schemas.',
-        required(obj({ plugin: str }), 'plugin'),
+        reqObj({ plugin: str }, 'plugin'),
         true,
         async a => ({ plugin: a.plugin, operations: await FramePlugins.operations(a.plugin) })
       );
       register('plugins.command',
         'Run a registered plugin operation after schema validation. Slice starts a background job; status observes completion.',
-        required(obj({
-              id: str, operation: str,
-              args: { type: 'object', properties: {}, additionalProperties: true }
-            }), 'id', 'operation'),
+        reqObj({ id: str, operation: str, args: openObj }, 'id', 'operation'),
         false,
         async(a, interruption) => {
           const n = resolve(a.id);
@@ -87794,7 +87693,7 @@ function FramePolygonKernel(d){
         }
       );
       register('plugins.create', 'Load one installed plugin and add its object using native Undo.',
-        required(obj({ plugin: str, type: str }), 'plugin'),
+        reqObj({ plugin: str, type: str }, 'plugin'),
         false,
         async a => {
           const n = await FramePlugins.create(a.plugin, a.type);
@@ -87804,7 +87703,7 @@ function FramePolygonKernel(d){
       );
       register('curves.inspect',
         'Inspect open Curves channels, dependency plot mode (time, 2d or 3d surface), axis assignment and computed surface triangulation.',
-        obj({}),
+        emptyObj,
         true,
         () => {
           const c = frameCurves, raw = c.open ? frameCurvesChannels() : [],
@@ -88077,30 +87976,28 @@ function FramePolygonKernel(d){
   }
       register('scene.catalogue',
         'Read implemented parameter choices and manufacturer dimensions for a primitive without creating geometry. Hardware size and length choices depend on family.',
-        required(obj({ type: str, params: { type: 'object', properties: {}, additionalProperties: true } }),
-          'type'
-        ),
+        reqObj({ type: str, params: openObj }, 'type'),
         true,
         a => {
           const params = parameters(a.type, a.params || {}), fields = definitions[a.type][2],
             values = { ...defaults(fields), ...params },
-            catalogue = FrameSpline.K().catalogue(a.type, values);
+            catalogue = FrameSpline.K().catalogue(a.type, values),
+            baseChoices = Object.fromEntries(Object.entries(fields).filter(([, v]) => Array.isArray(v)));
           return {
             type: a.type,
             params: values,
-            choices: Object.fromEntries(Object.entries(fields).filter(([, v]) => Array.isArray(v))),
+            choices: baseChoices,
             ...catalogue ? {
               ...catalogue,
               choices: {
-                ...Object.fromEntries(Object.entries(fields).filter(([, v]) => Array.isArray(v))),
-                size: catalogue.sizes,
-                ...catalogue.lengths ? { length: catalogue.lengths }: {}
+                ...baseChoices, size: catalogue.sizes,
+                ...catalogue.lengths ? { length: catalogue.lengths } : {}
               }
-            }: {}
+            } : {}
           };
         }
       );
-      const anyParams={type:'object',properties:{},additionalProperties:true};
+      const anyParams=openObj;
       FrameAuthorData.attach(() => {
           if (!scene?.records) return null;
           return (scene.records.get(FrameHash.K.parameters)?.value || {}).authorData || null;
@@ -88122,14 +88019,14 @@ function FramePolygonKernel(d){
           sceneFrameDirty = true;
         }
       );
-      const dataOwner={type:'string',maxLength:32},dataRevision={type:'integer',minimum:0,maximum:Number.MAX_SAFE_INTEGER-1},dataJSON={};
+      const dataOwner=strMax(32),dataRevision=intRange(0,Number.MAX_SAFE_INTEGER-1),dataJSON={};
       const dataTool=(name,description,schema,readOnly,run)=>{register(name,description,schema,readOnly,run);Object.assign(tools.get(name),{authoringData:true,dataOnly:readOnly});};
-      const programTarget=required(obj({owner:dataOwner,id:{type:'string',minLength:32,maxLength:32}}),'owner','id');
+      const programTarget=reqObj({owner:dataOwner,id:strExact(32)},'owner','id');
       const programTool=(name,description,schema,readOnly,run)=>{register(name,description,schema,readOnly,run);Object.assign(tools.get(name),{dataOnly:true});};
-      programTool('programs.describe','Describe Scene Control execution, panel registration and descriptor format. Does not run source.',obj({}),true,()=>FrameScenePrograms.describe());
+      programTool('programs.describe','Describe Scene Control execution, panel registration and descriptor format. Does not run source.',emptyObj,true,()=>FrameScenePrograms.describe());
       programTool('programs.status',
         'Inspect current program instances, contexts and bounded execution diagnostics without waiting for user code.',
-        obj({ owner: dataOwner, id: { type: 'string', maxLength: 32 } }),
+        obj({ owner: dataOwner, id: dataOwner }),
         true,
         a => FrameScenePrograms.status(a)
       );
@@ -88140,52 +88037,28 @@ function FramePolygonKernel(d){
       const optSize={anyOf:[{type:'number',minimum:1},{enum:['auto']},{type:'null'}]};
       const surfaceZIndex={anyOf:[{type:'integer',minimum:-1000,maximum:10000},{type:'null'}]};
       const surfacePatchProps = {
-        mode: surfaceMode,
-        anchor: surfaceAnchor,
-        x: optNum,
-        y: optNum,
-        right: optNum,
-        bottom: optNum,
-        width: optSize,
-        height: optSize,
-        minWidth: optPosNum,
-        minHeight: optPosNum,
-        maxWidth: optPosNum,
-        maxHeight: optPosNum,
-        zIndex: surfaceZIndex,
-        visible: bool,
-        title: { type: 'string', maxLength: 128 },
-        resizable: bool,
-        background: { type: 'string', maxLength: 64 }
+        mode: surfaceMode, anchor: surfaceAnchor, x: optNum, y: optNum, right: optNum, bottom: optNum,
+        width: optSize, height: optSize, minWidth: optPosNum, minHeight: optPosNum,
+        maxWidth: optPosNum, maxHeight: optPosNum, zIndex: surfaceZIndex, visible: bool,
+        title: strMax(128), resizable: bool, background: strMax(64)
       };
       const extractSurfacePatch=a=>{const patch={};for(const k of Object.keys(surfacePatchProps))if(a[k]!==undefined)patch[k]=a[k];return patch;};
       programTool('programs.panel',
         'Inspect, open, focus, close or configure the Scene Control panel (or a specific surface by id, including switching between overlay and external window).',
-        obj({
-            action: choice('inspect', 'open', 'focus', 'close'), id: { type: 'string', maxLength: 128 },
-            ...surfacePatchProps
-          }),
+        obj({ action: choice('inspect', 'open', 'focus', 'close'), id: strMax(128), ...surfacePatchProps }),
         false,
         a => {
-        const patch=extractSurfacePatch(a);
-        if(a.id!==undefined){
-          if(Object.keys(patch).length)FrameSceneControl.update(a.id,patch);
-          if(!a.action||a.action==='inspect')return FrameSceneControl.inspect(a.id);
-          if(a.action==='close')return FrameSceneControl.close(a.id);
-          return FrameSceneControl.open(a.id);
-        }
-        if(Object.keys(patch).length)FrameSceneControl.update(null,patch);
-        if(!a.action||a.action==='inspect')return FrameSceneControl.inspect();
-        if(a.action==='close'){FrameSceneControl.close();return FrameSceneControl.inspect();}
-        return FrameSceneControl.open();
+        const patch=extractSurfacePatch(a),target=a.id??null;
+        if(Object.keys(patch).length)FrameSceneControl.update(target,patch);
+        if(!a.action||a.action==='inspect')return a.id!==undefined?FrameSceneControl.inspect(a.id):FrameSceneControl.inspect();
+        if(a.action==='close')return a.id!==undefined?FrameSceneControl.close(a.id):(FrameSceneControl.close(),FrameSceneControl.inspect());
+        return a.id!==undefined?FrameSceneControl.open(a.id):FrameSceneControl.open();
       });
       programTool('programs.surfaces',
         'Manage unlimited Scene Control inline overlays and external windows (list, inspect, open, focus, close, update placement/mode, remove, or toggle fullscreen).',
         obj({
             action: choice('list', 'inspect', 'open', 'focus', 'close', 'update', 'remove', 'fullscreen'),
-            id: { type: 'string', maxLength: 128 },
-            enabled: bool,
-            ...surfacePatchProps
+            id: strMax(128), enabled: bool, ...surfacePatchProps
           }),
         false,
         async a => {
@@ -88194,8 +88067,7 @@ function FramePolygonKernel(d){
         if(action==='fullscreen')return FrameSceneControl.fullscreen(a.enabled);
         if(action==='inspect')return a.id!==undefined?FrameSceneControl.inspect(a.id):FrameSceneControl.inspect();
         if(!a.id)fail('INVALID_ARGUMENT','Surface id is required for action: '+action);
-        if(action==='open')return FrameSceneControl.open(a.id);
-        if(action==='focus')return FrameSceneControl.focus(a.id);
+        if(action==='open'||action==='focus')return FrameSceneControl[action](a.id);
         if(action==='close')return FrameSceneControl.close(a.id);
         if(action==='remove')return {id:a.id,removed:FrameSceneControl.remove(a.id)};
         if(action==='update')return FrameSceneControl.update(a.id,extractSurfacePatch(a));
@@ -88216,78 +88088,67 @@ function FramePolygonKernel(d){
       programTool('programs.restart','Stop then start one program as a managed asynchronous job; source and dependency revisions are rechecked.',programTarget,false,a=>FrameScenePrograms.restart(a));
       programTool('programs.invoke',
         'Invoke a running program method outside the Frame FIFO and return a job receipt. This structured API accepts JSON; native SDK messaging separately supports transferables.',
-        required(obj({
-              owner: dataOwner, id: { type: 'string', minLength: 32, maxLength: 32 },
-              method: { type: 'string', maxLength: 128 }, args: array({}, 128)
-            }), 'owner', 'id', 'method'),
+        reqObj({ owner: dataOwner, id: strExact(32), method: strMax(128), args: array({}, 128) }, 'owner', 'id', 'method'),
         false,
         a => FrameScenePrograms.invoke(a)
       );
       programTool('programs.job',
         'Read one bounded runtime job result/error. Pending, failed and cancelled work are distinct from completed work.',
-        required(obj({ jobId: { type: 'string', maxLength: 64 } }), 'jobId'),
+        reqObj({ jobId: strMax(64) }, 'jobId'),
         true,
         a => FrameScenePrograms.poll(a)
       );
       programTool('programs.terminateContext',
         'Force-terminate a named Worker context and report every affected instance. This does not roll back prior scene changes.',
-        required(obj({ context: { type: 'string', maxLength: 71 } }), 'context'),
+        reqObj({ context: strMax(71) }, 'context'),
         false,
         a => FrameScenePrograms.terminateContext(a)
       );
-      dataTool('authorData.get','Read inert scene/object author records without activating plugins or settling GPU work.',required(obj({owner:dataOwner}),'owner'),true,a=>FrameAuthorData.get(a.owner));
-      dataTool('authorData.inspect','Inspect inert author records and exact typed reference availability.',required(obj({owner:dataOwner}),'owner'),true,a=>FrameAuthorData.inspect(a.owner));
+      const ownerOnlySchema = reqObj({ owner: dataOwner }, 'owner');
+      dataTool('authorData.get','Read inert scene/object author records without activating plugins or settling GPU work.',ownerOnlySchema,true,a=>FrameAuthorData.get(a.owner));
+      dataTool('authorData.inspect','Inspect inert author records and exact typed reference availability.',ownerOnlySchema,true,a=>FrameAuthorData.inspect(a.owner));
       dataTool('authorData.replace',
         'Replace native author records atomically with revision checks. Sources stay inert; ready program descriptors reconcile asynchronously outside this transaction.',
-        required(obj({
-              owner: dataOwner,
-              expected: required(obj({ epoch: str, revision: dataRevision }), 'epoch', 'revision'),
-              records: array(dataJSON, 512)
-            }), 'owner', 'expected', 'records'),
+        reqObj({
+            owner: dataOwner,
+            expected: reqObj({ epoch: str, revision: dataRevision }, 'epoch', 'revision'),
+            records: array(dataJSON, 512)
+          }, 'owner', 'expected', 'records'),
         false,
         a => FrameAuthorData.replace(a.owner, a.expected, a.records)
       );
       dataTool('fields.list',
         'Discover native metadata and scalar/enum parameters, including declared units/ranges and authoring access, without loading plugins.',
-        required(obj({ owner: dataOwner }), 'owner'),
+        ownerOnlySchema,
         true,
         a => FrameFields.list(a.owner)
       );
+      const ownerFieldSchema = reqObj({ owner: dataOwner, field: strMax(128) }, 'owner', 'field');
       dataTool('fields.read',
         'Read native metadata or a current scalar/enum parameter; observation is not simulation completion.',
-        required(obj({ owner: dataOwner, field: { type: 'string', maxLength: 128 } }), 'owner', 'field'),
+        ownerFieldSchema,
         true,
         a => FrameFields.read(a.owner, a.field)
       );
       dataTool('fields.readBatch',
         'Read up to 128 ordered native fields in one synchronous epoch/frame observation; per-item availability, bounded output, no settlement.',
-        required(obj({
-              reads: {
-                ...array(required(obj({ owner: dataOwner, field: { type: 'string', maxLength: 128 } }),
-                    'owner',
-                    'field'
-                  ), 128), minItems: 1
-              }, epoch: str
-            }), 'reads'),
+        reqObj({ reads: nonEmpty(ownerFieldSchema, 128), epoch: str }, 'reads'),
         true,
         a => FrameFields.readBatch(a.reads, a.epoch)
       );
       dataTool('fields.write',
         'Write metadata and declared non-animated scalar parameters with epoch/revision CAS; preflight every target before one native Undo transaction.',
-        required(obj({
-              writes: {
-                ...array(required(obj({
-                        owner: dataOwner, field: str, value: dataJSON, epoch: str, revision: dataRevision
-                      }), 'owner', 'field', 'value', 'epoch', 'revision'), 128),
-                minItems: 1
-              }
-            }), 'writes'),
+        reqObj({
+            writes: nonEmpty(reqObj({
+                  owner: dataOwner, field: str, value: dataJSON, epoch: str, revision: dataRevision
+                }, 'owner', 'field', 'value', 'epoch', 'revision'), 128)
+          }, 'writes'),
         false,
         a => FrameFields.write(a.writes)
       );
 
       register('app.describe', 'Discover API version, supported object parameters, units and limitations.',
-        obj({}),
+        emptyObj,
         true,
         () => ({
             version,
@@ -88327,50 +88188,40 @@ function FramePolygonKernel(d){
       );
       register('view.solo',
         'Isolate the selected objects and descendants without changing saved visibility flags. An empty selection cannot enable Solo.',
-        required(obj({ enabled: bool }), 'enabled'),
+        reqObj({ enabled: bool }, 'enabled'),
         false,
         a => ({ enabled: frameSetSolo(a.enabled) })
       );
       register('diagnostics.import',
         'Read the last successful import report, including HASH unavailable plugins/tags and omitted extension records, or interchange omissions and approximations. No geometry readback.',
-        obj({}),
+        emptyObj,
         true,
         () => copy(lastImportReport)
       );
       register('diagnostics.softSelection',
         'Read actual soft influence weights for selected mesh vertex IDs without retaining CPU geometry.',
-        required(obj({ id: str, vertices: array(integer, 1000) }), 'id', 'vertices'),
+        reqObj({ id: str, vertices: array(integer, 1000) }, 'id', 'vertices'),
         true,
         async a => {
-          const n = resolve(a.id), mesh = scene.meshes.find(m => m.hashId === n.nativeHash);
+          const n = resolve(a.id), mesh = meshOf(n);
           if (!mesh || a.vertices.some(v => v >= mesh.vertexCount))
             fail('INVALID_ARGUMENT', 'Address mesh vertex IDs');
           const state = requestSoftOverlay(mesh);
           await state?.task;
           if (!state?.weights)
             return { enabled: polygonTools.soft, influenced: 0, weights: a.vertices.map(() => 0) };
-          const d = renderer.device,
-            read = makeGPUBuffer(d,
-            {
-              size: Math.max(4, a.vertices.length * 4),
-              usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
-            }
+          const weights = await mapReadGPUBuffer(renderer.device,
+            Math.max(4, a.vertices.length * 4),
+            'soft selection weights readback',
+            (e, read) => a.vertices.forEach((v, i) => e.copyBufferToBuffer(state.weights, v * 4, read, i * 4, 4)),
+            buf => Array.from(new Float32Array(buf).slice(0, a.vertices.length))
           );
-          try {
-            const e = d.createCommandEncoder();
-            a.vertices.forEach((v, i) => e.copyBufferToBuffer(state.weights, v * 4, read, i * 4, 4));
-            d.queue.submit([e.finish()]);
-            await read.mapAsync(GPUMapMode.READ);
-            const weights = Array.from(new Float32Array(read.getMappedRange()).slice(0, a.vertices.length));
-            read.unmap();
-            return { enabled: true, influenced: state.count, weights };
-          } finally {
-            releaseGPU(read); }
+          return { enabled: true, influenced: state.count, weights };
         }
       );
       register('scene.inspect',
         'Read lightweight scene, selection, camera and performance state. No geometry readback.',
-        obj({}),
+        emptyObj,
         true,
         () => {
           const ownerHashes = new Set(poseObjects().map(o => o.hash));
@@ -88435,9 +88286,7 @@ function FramePolygonKernel(d){
       );
       register('scene.create',
         'Create an implemented primitive, editable spline, group, light or generator. An explicit name is preserved; omitted names use the final parameters. Parent/inputs are object ids or hashes.',
-        required(obj({
-              type: str, name: str, parent: str, inputs: array(str, 128), params: anyParams
-            }), 'type'),
+        reqObj({ type: str, name: str, parent: str, inputs: array(str, 128), params: anyParams }, 'type'),
         false,
         async a => {
         await FramePlugins.ensureType(a.type);
@@ -88503,31 +88352,22 @@ function FramePolygonKernel(d){
       });
       register('morph.edit',
         'Morph Tag r248: edit pose trajectories in the native Curves editor, set region keys/options, and solve selected component targets. Display weights and pose frames use 0..100; region angles use degrees.',
-        required(obj({
-              id: str,
-              action: choice('create', 'add', 'capture', 'mode', 'set', 'solve', 'key', 'options',
-                'inspect',
-                'remove'
-              ),
-              name: str,
-              pose: str,
-              mode: choice('Modelling', 'Edit', 'Solve'),
-              values: anyParams,
-              deltas: array({ type: 'array', maxItems: 2 }, 1000000),
-              regions: array(required(obj({
-                      controls: array(str, 1000000), center: array(num, 3), axis: array(num, 3), angle: num,
-                      position: array(num, 3), scale: array(num, 3), referenceFrame: bool
-                    }), 'controls', 'center', 'axis', 'angle'), 10000),
-              frame: { ...integer, maximum: 100 },
-              min: num,
-              max: num,
-              interpolation: choice('Arc', 'Linear', 'Spline'),
-              nativeCurves: bool,
-              groups: array(required(obj({
-                      controls: array(str, 1000000), axes: array(str, 3), center: array(num, 3)
-                    }), 'controls', 'axes'), 10000),
-              reference: bool
-            }), 'id', 'action'),
+        reqObj({
+            id: str,
+            action: choice('create', 'add', 'capture', 'mode', 'set', 'solve', 'key', 'options', 'inspect', 'remove'),
+            name: str, pose: str, mode: choice('Modelling', 'Edit', 'Solve'), values: anyParams,
+            deltas: array({ type: 'array', maxItems: 2 }, 1000000),
+            regions: array(reqObj({
+                  controls: array(str, 1000000), center: array(num, 3), axis: array(num, 3), angle: num,
+                  position: array(num, 3), scale: array(num, 3), referenceFrame: bool
+                }, 'controls', 'center', 'axis', 'angle'), 10000),
+            frame: intRange(undefined, 100), min: num, max: num,
+            interpolation: choice('Arc', 'Linear', 'Spline'), nativeCurves: bool,
+            groups: array(reqObj({
+                  controls: array(str, 1000000), axes: array(str, 3), center: array(num, 3)
+                }, 'controls', 'axes'), 10000),
+            reference: bool
+          }, 'id', 'action'),
         false,
         async a => {
         const n=resolve(a.id),existing=FrameMorph.tagOf(n);if(!['mesh','spline','spline_patch'].includes(n.type))fail('UNSUPPORTED','Convert to editable geometry before Morph');
@@ -88658,11 +88498,12 @@ function FramePolygonKernel(d){
         if(!n)return isQuat?[0,0,0,1]:new Array(c).fill(0);
         const stride=sp.interpolation==='CUBICSPLINE'?c*3:c,valOff=sp.interpolation==='CUBICSPLINE'?c:0;
         const readAt=i=>Array.from(vals.subarray(i*stride+valOff,i*stride+valOff+c));
-        if(time<=times[0]||n===1){const v=readAt(0);if(isQuat){const l=Math.hypot(...v)||1;return v.map(x=>x/l);}return v;}
-        if(time>=times[n-1]){const v=readAt(n-1);if(isQuat){const l=Math.hypot(...v)||1;return v.map(x=>x/l);}return v;}
+        const norm=v=>{if(!isQuat)return v;const l=Math.hypot(...v)||1;return v.map(x=>x/l);};
+        if(time<=times[0]||n===1)return norm(readAt(0));
+        if(time>=times[n-1])return norm(readAt(n-1));
         let lo=0,hi=n-1;
         while(hi-lo>1){const m=(lo+hi)>>1;if(times[m]<=time)lo=m;else hi=m;}
-        if(sp.interpolation==='STEP'){const v=readAt(lo);if(isQuat){const l=Math.hypot(...v)||1;return v.map(x=>x/l);}return v;}
+        if(sp.interpolation==='STEP')return norm(readAt(lo));
         const dt=Math.max(1e-12,times[hi]-times[lo]),t=(time-times[lo])/dt;
         if(sp.interpolation==='CUBICSPLINE'){
           const t2=t*t,t3=t2*t,h00=2*t3-3*t2+1,h10=t3-2*t2+t,h01=-2*t3+3*t2,h11=t3-t2;
@@ -88672,12 +88513,10 @@ function FramePolygonKernel(d){
             const a1=vals[hi*stride+k]*dt,v1=vals[hi*stride+c+k];
             out[k]=h00*v0+h10*b0+h01*v1+h11*a1;
           }
-          if(isQuat){const l=Math.hypot(...out)||1;return out.map(x=>x/l);}
-          return out;
+          return norm(out);
         }
         const a=readAt(lo),b=readAt(hi);
-        if(isQuat)return quatSlerp(a,b,t);
-        return a.map((x,k)=>x+(b[k]-x)*t);
+        return isQuat?quatSlerp(a,b,t):a.map((x,k)=>x+(b[k]-x)*t);
       }
       function evaluateGLTFSkeleton(skel,animIndex,skinIndex,meshNodeIndex,timeSec){
         const anim=skel.animations[animIndex],skin=skel.skins[skinIndex],units=skel.units||1000;
@@ -88776,33 +88615,39 @@ function FramePolygonKernel(d){
         return out;
       }
 
+      const encodeBase64=bytes=>{const parts=[];for(let i=0;i<bytes.length;i+=16384)parts.push(String.fromCharCode(...bytes.subarray(i,i+16384)));return btoa(parts.join(''));};
+      function sceneBase64Bytes(value){
+        try{
+          if(Uint8Array.fromBase64)return Uint8Array.fromBase64(value);
+          const decoded=atob(value),bytes=new Uint8Array(decoded.length);
+          for(let i=0;i<bytes.length;i++)bytes[i]=decoded.charCodeAt(i);
+          return bytes;
+        }catch{fail('INVALID_ARGUMENT','Invalid base64');}
+      }
+      function parseSameOriginURL(raw,invalidMsg){
+        const u=new URL(raw,location.href);
+        if(u.origin!==location.origin||!['http:','https:'].includes(u.protocol))fail('INVALID_ARGUMENT',invalidMsg);
+        return u;
+      }
+      async function fetchChecked(u,prefix='HTTP '){
+        const r=await fetch(u);if(!r.ok)fail('IO_ERROR',prefix+r.status);return r;
+      }
       register('morph.importSkeleton',
         'Import a skeletal animation from a glTF/GLB (same-origin URL or base64) and bake it into native Morph Tag linear poses + timeline keyframes on an existing spline_patch/mesh (or newly imported skinned mesh). Spline cages automatically rotate incident cubic handles via 3x3 polar decomposition.',
         obj({
-            url: str,
-            base64: { type: 'string', maxLength: 180 * 1024 * 1024 },
-            name: str,
-            id: str,
-            animation: integer,
-            skin: integer,
-            samples: { ...integer, minimum: 1, maximum: 300 },
-            fps: { ...num, exclusiveMinimum: 0, maximum: 240 },
-            frameStart: { ...integer, minimum: 0, maximum: 100000 },
-            frameEnd: { ...integer, minimum: 1, maximum: 100000 },
-            mode: choice('keyframes', 'poses'),
-            times: array(num, 300),
-            inspectOnly: bool,
-            clearExisting: bool
+            url: str, base64: strMax(180 * 1024 * 1024), name: str, id: str, animation: integer, skin: integer,
+            samples: intRange(1, 300), fps: { ...num, exclusiveMinimum: 0, maximum: 240 },
+            frameStart: intRange(0, 100000), frameEnd: intRange(1, 100000),
+            mode: choice('keyframes', 'poses'), times: array(num, 300), inspectOnly: bool, clearExisting: bool
           }),
         false,
         async a => {
         if([a.url,a.base64].filter(v=>v!==undefined).length!==1)fail('INVALID_ARGUMENT','Provide exactly one of url or base64');
         let bytes,baseURL=null,filename=a.name||'skeleton.glb';
         if(a.url){
-          const u=new URL(a.url,location.href);
-          if(u.origin!==location.origin||!['http:','https:'].includes(u.protocol))fail('INVALID_ARGUMENT','Only same-origin glTF/GLB URLs are supported');
-          const r=await fetch(u);if(!r.ok)fail('IO_ERROR','glTF HTTP '+r.status);
-          bytes=new Uint8Array(await r.arrayBuffer());baseURL=u.href;filename=decodeURIComponent(u.pathname.split('/').pop())||filename;
+          const u=parseSameOriginURL(a.url,'Only same-origin glTF/GLB URLs are supported');
+          bytes=new Uint8Array(await (await fetchChecked(u,'glTF HTTP ')).arrayBuffer());
+          baseURL=u.href;filename=decodeURIComponent(u.pathname.split('/').pop())||filename;
         }else bytes=sceneBase64Bytes(a.base64);
         const file=new File([bytes],filename);
         const decoded=await decodeGLTF(file,{baseURL,allowSkeletonOnly:!!a.id||!!a.inspectOnly});
@@ -88851,6 +88696,12 @@ function FramePolygonKernel(d){
         }
         const clipPrefix=(anim?.name||'Anim').replace(/[:]/g,'_');
         const bakedPoses=[];
+        const pushPose=(deltas,si)=>{
+          let pname=`${clipPrefix}_${si}`,suffix=1;
+          while(t.poses.some(p=>p.name===pname))pname=`${clipPrefix}_${si}_${suffix++}`;
+          const pose={id:FrameHash.newId(),name:pname,min:0,max:1,interpolation:'Linear',nativeCurves:false,deltas};
+          t.poses.push(pose);t.params[pose.name]=0;bakedPoses.push(pose);
+        };
         if(t.domain==='spline'){
           const vIds=Object.keys(ref.vertices),vPts=vIds.map(id=>ref.vertices[id]);
           const sw=computeTargetSkinWeights(vPts,skel,skinIdx,skMesh?.raw);
@@ -88879,9 +88730,7 @@ function FramePolygonKernel(d){
                 if(dh[0]*dh[0]+dh[1]*dh[1]+dh[2]*dh[2]>1e-12)deltas.push([side+':'+sid,dh]);
               }
             }
-            let pname=`${clipPrefix}_${si}`;let suffix=1;while(t.poses.some(p=>p.name===pname))pname=`${clipPrefix}_${si}_${suffix++}`;
-            const pose={id:FrameHash.newId(),name:pname,min:0,max:1,interpolation:'Linear',nativeCurves:false,deltas};
-            t.poses.push(pose);t.params[pose.name]=0;bakedPoses.push(pose);
+            pushPose(deltas,si);
           }
         }else{
           const vIds=t.vertexIds||Object.keys(ref.vertices),vPts=vIds.map(id=>ref.vertices[id]);
@@ -88897,9 +88746,7 @@ function FramePolygonKernel(d){
               const dz=bm[2]*p[0]+bm[6]*p[1]+bm[10]*p[2]+bm[14]-p[2];
               if(dx*dx+dy*dy+dz*dz>1e-12)deltas.push([vIds[i],[dx,dy,dz]]);
             }
-            let pname=`${clipPrefix}_${si}`;let suffix=1;while(t.poses.some(p=>p.name===pname))pname=`${clipPrefix}_${si}_${suffix++}`;
-            const pose={id:FrameHash.newId(),name:pname,min:0,max:1,interpolation:'Linear',nativeCurves:false,deltas};
-            t.poses.push(pose);t.params[pose.name]=0;bakedPoses.push(pose);
+            pushPose(deltas,si);
           }
         }
         t.params.mode='Solve';t.active=bakedPoses[0]?.id||t.active;
@@ -88942,28 +88789,29 @@ function FramePolygonKernel(d){
         if(!['spline','spline_patch'].includes(n.type)||!src?.splineData)fail('UNSUPPORTED','Physics requires an editable spline or spline_patch');
         return {n,src};
       }
-      register('physics.inspect','Inspect spline cage vertex-mass physics configuration, dynamic/pinned counts, and runtime energy/displacement.',required(obj({id:str}),'id'),true,a=>{
+      const clonePhysics=n=>({...FrameSplinePhysics.defaults(),...(n.physics?structuredClone(n.physics):{})});
+      async function savePhysics(n,next){
+        try{frameValidatePhysics(next);}catch(e){fail('INVALID_ARGUMENT',e.message);}
+        commit(()=>{n.physics=next;});
+        await settle();
+        return FrameSplinePhysics.inspect(n);
+      }
+      const unit01=numRange(0,1);
+      register('physics.inspect','Inspect spline cage vertex-mass physics configuration, dynamic/pinned counts, and runtime energy/displacement.',reqObj({id:str},'id'),true,a=>{
         const {n}=resolvePhysicsTarget(a.id);return FrameSplinePhysics.inspect(n);
       });
       register('physics.configure',
         'Configure or remove spline cage vertex-mass XPBD physics (gravity in mm/s^2, damping, stretch/bend/follow stiffness, substeps, groundY, sphere/capsule colliders) in one Undo.',
-        required(obj({
-              id: str,
-              enabled: bool,
-              defaultMass: { ...num, minimum: 0 },
-              gravity: vector,
-              damping: { ...num, minimum: 0, maximum: 1 },
-              stiffness: { ...num, minimum: 0, maximum: 1 },
-              bendStiffness: { ...num, minimum: 0, maximum: 1 },
-              followStiffness: { ...num, minimum: 0, maximum: 1 },
-              substeps: { ...integer, minimum: 1, maximum: 32 },
-              groundY: { type: ['number', 'null'] },
-              colliders: array(obj({
-                    type: choice('sphere', 'capsule'), center: vector, a: vector, b: vector,
-                    radius: { ...num, exclusiveMinimum: 0 }
-                  }), 128),
-              remove: bool
-            }), 'id'),
+        reqObj({
+            id: str, enabled: bool, defaultMass: numRange(0), gravity: vector,
+            damping: unit01, stiffness: unit01, bendStiffness: unit01, followStiffness: unit01,
+            substeps: intRange(1, 32), groundY: { type: ['number', 'null'] },
+            colliders: array(obj({
+                  type: choice('sphere', 'capsule'), center: vector, a: vector, b: vector,
+                  radius: { ...num, exclusiveMinimum: 0 }
+                }), 128),
+            remove: bool
+          }, 'id'),
         false,
         async a => {
         const {n}=resolvePhysicsTarget(a.id);
@@ -88971,50 +88819,32 @@ function FramePolygonKernel(d){
           if(n.physics){commit(()=>{FrameSplinePhysics.resetNode(n);FrameSplinePhysics.forget(n);delete n.physics;});await settle();}
           return FrameSplinePhysics.inspect(n);
         }
-        const next={...FrameSplinePhysics.defaults(),...(n.physics?structuredClone(n.physics):{})};
-        if(a.enabled!==undefined)next.enabled=a.enabled;
-        if(a.defaultMass!==undefined)next.defaultMass=a.defaultMass;
+        const next=clonePhysics(n);
+        for(const k of ['enabled','defaultMass','damping','stiffness','bendStiffness','followStiffness','substeps','groundY'])
+          if(a[k]!==undefined)next[k]=a[k];
         if(a.gravity!==undefined)next.gravity=a.gravity.slice();
-        if(a.damping!==undefined)next.damping=a.damping;
-        if(a.stiffness!==undefined)next.stiffness=a.stiffness;
-        if(a.bendStiffness!==undefined)next.bendStiffness=a.bendStiffness;
-        if(a.followStiffness!==undefined)next.followStiffness=a.followStiffness;
-        if(a.substeps!==undefined)next.substeps=a.substeps;
-        if(a.groundY!==undefined)next.groundY=a.groundY;
         if(a.colliders!==undefined)next.colliders=structuredClone(a.colliders);
-        try{frameValidatePhysics(next);}catch(e){fail('INVALID_ARGUMENT',e.message);}
-        commit(()=>{n.physics=next;});
-        await settle();
-        return FrameSplinePhysics.inspect(n);
+        return savePhysics(n,next);
       });
       register('physics.setMasses',
         'Assign per-vertex masses on a spline cage (0 = pinned/kinematic, > 0 = dynamic mass) in one Undo.',
-        required(obj({ id: str, masses: anyParams, defaultMass: { ...num, minimum: 0 }, replace: bool }),
-          'id'
-        ),
+        reqObj({ id: str, masses: anyParams, defaultMass: numRange(0), replace: bool }, 'id'),
         false,
         async a => {
-        const {n,src}=resolvePhysicsTarget(a.id),verts=src.splineData.vertices;
-        const incoming=a.masses||{};
+        const {n,src}=resolvePhysicsTarget(a.id),verts=src.splineData.vertices,incoming=a.masses||{};
         for(const [vid,m]of Object.entries(incoming)){
           if(!Object.hasOwn(verts,vid))fail('INVALID_ARGUMENT','Unknown spline vertex: '+vid);
           if(typeof m!=='number'||!Number.isFinite(m)||m<0)fail('INVALID_ARGUMENT','Invalid mass for vertex '+vid);
         }
-        const next={...FrameSplinePhysics.defaults(),...(n.physics?structuredClone(n.physics):{})};
+        const next=clonePhysics(n);
         if(a.replace)next.masses={};
         Object.assign(next.masses,incoming);
         if(a.defaultMass!==undefined)next.defaultMass=a.defaultMass;
-        try{frameValidatePhysics(next);}catch(e){fail('INVALID_ARGUMENT',e.message);}
-        commit(()=>{n.physics=next;});
-        await settle();
-        return FrameSplinePhysics.inspect(n);
+        return savePhysics(n,next);
       });
       register('physics.step',
         'Advance spline cage vertex-mass physics by 1..600 steps (default 1 step at dt=1/60 s) and push updated cage & handles directly to GPU.',
-        obj({
-            id: str, steps: { ...integer, minimum: 1, maximum: 600 },
-            dt: { ...num, exclusiveMinimum: 0, maximum: 1 }
-          }),
+        obj({ id: str, steps: intRange(1, 600), dt: { ...num, exclusiveMinimum: 0, maximum: 1 } }),
         false,
         async a => {
         const steps=a.steps??1,dt=a.dt??(1/60);
@@ -89050,11 +88880,11 @@ function FramePolygonKernel(d){
       };
       register('animation.key',
         'Set a native PSR or numeric attribute key using the shared curve editor and editor Undo.',
-        required(obj({
-              id: str, path: str, frame: integer,
-              value: { type: ['number', 'array'], items: num, maxItems: 3 },
-              interpolation: choice('soft', 'hard')
-            }), 'id', 'path', 'frame', 'value'),
+        reqObj({
+            id: str, path: str, frame: integer,
+            value: { type: ['number', 'array'], items: num, maxItems: 3 },
+            interpolation: choice('soft', 'hard')
+          }, 'id', 'path', 'frame', 'value'),
         false,
         async a => {
           const n = animationOwner(a.id);
@@ -89112,7 +88942,7 @@ function FramePolygonKernel(d){
       );
       register('animation.seek',
         'Evaluate all native transform, parameter, material and tag curves at a frame. An optional fromFrame guards a paused playhead. Set includeObjects to false for a compact acknowledgement.',
-        required(obj({ frame: integer, fromFrame: integer, includeObjects: bool }), 'frame'),
+        reqObj({ frame: integer, fromFrame: integer, includeObjects: bool }, 'frame'),
         false,
         async a => {
         if(a.fromFrame!==undefined&&(playing||timelineFrame!==a.fromFrame))fail('STALE_FRAME','The native playhead moved before this seek');
@@ -89122,7 +88952,7 @@ function FramePolygonKernel(d){
       });
       register('animation.trajectory',
         'Read position key vertices, spatial tangent vectors and evaluated world positions without creating scene objects.',
-        required(obj({ id: str, frame: integer }), 'id'),
+        reqObj({ id: str, frame: integer }, 'id'),
         true,
         a => {
           const n = resolve(a.id), t = motionTrack(n);
@@ -89140,9 +88970,7 @@ function FramePolygonKernel(d){
       );
       register('animation.tangent',
         'Edit a native position key spatial tangent in parent coordinates, preserving its time handles and editor Undo.',
-        required(obj({
-              id: str, frame: integer, side: choice('in', 'out'), vector, independent: bool
-            }), 'id', 'frame', 'side', 'vector'),
+        reqObj({ id: str, frame: integer, side: choice('in', 'out'), vector, independent: bool }, 'id', 'frame', 'side', 'vector'),
         false,
         async a => {
           const n = resolve(a.id), t = motionTrack(n);
@@ -89197,12 +89025,12 @@ function FramePolygonKernel(d){
           };
         }
       );
-      register('animation.loop','Enable or disable continuous simulation at timeline wrap.',required(obj({enabled:bool}),'enabled'),false,a=>setTimelineLoop(a.enabled));
-      register('animation.play','Start the shared 60 fps timeline and await each simulation frame.',obj({}),false,()=>{playTimeline();return timelineStatus();});
-      register('animation.pause','Pause the shared timeline after its current simulation frame.',obj({}),false,async()=>{stop();await timelineWork;return timelineStatus();});
+      register('animation.loop','Enable or disable continuous simulation at timeline wrap.',reqObj({enabled:bool},'enabled'),false,a=>setTimelineLoop(a.enabled));
+      register('animation.play','Start the shared 60 fps timeline and await each simulation frame.',emptyObj,false,()=>{playTimeline();return timelineStatus();});
+      register('animation.pause','Pause the shared timeline after its current simulation frame.',emptyObj,false,async()=>{stop();await timelineWork;return timelineStatus();});
       register('animation.sampleTransforms',
         'Sample native affine world matrices at physical seconds, including parent, Target and camera transforms, without seeking the timeline.',
-        required(obj({ ids: array(str, 10000), timeSec: num }), 'ids', 'timeSec'),
+        reqObj({ ids: array(str, 10000), timeSec: num }, 'ids', 'timeSec'),
         true,
         a => pluginSampleTransforms(refs(a.ids).map(n => n.nativeHash), a.timeSec)
       );
@@ -89216,10 +89044,10 @@ function FramePolygonKernel(d){
             )
           })
       );
-      register('edit.copy','Copy selected native objects to the GPU-owned clipboard, preserving source-time geometry and authoring.',obj({}),false,()=>copySelection());
+      register('edit.copy','Copy selected native objects to the GPU-owned clipboard, preserving source-time geometry and authoring.',emptyObj,false,()=>copySelection());
       register('edit.paste',
         'Paste an independent clipboard copy through the native copy Undo transaction.',
-        obj({}),
+        emptyObj,
         false,
         async() => {
           const hashes = await pasteSelection();
@@ -89229,7 +89057,7 @@ function FramePolygonKernel(d){
       );
       register('scene.duplicate',
         'Make an independent copy using the native object copy transaction; spline cages and isoparms are reconstructed.',
-        required(obj({ ids: array(str, 10000) }), 'ids'),
+        reqObj({ ids: array(str, 10000) }, 'ids'),
         false,
         async a => {
           await choose(refs(a.ids));
@@ -89239,9 +89067,7 @@ function FramePolygonKernel(d){
         }
       );
       register('scene.update', 'Update object metadata/parameters through one editor Undo transaction.',
-        required(obj({
-              id: str, name: str, parent: str, visible: bool, enabled: bool, params: anyParams
-            }), 'id'),
+        reqObj({ id: str, name: str, parent: str, visible: bool, enabled: bool, params: anyParams }, 'id'),
         false,
         async a => {
           const n = resolve(a.id);
@@ -89327,29 +89153,27 @@ function FramePolygonKernel(d){
             ))
         });
       window.frameDocumentation=Object.freeze({reset:()=>docs.reset(),get:()=>docs.get(),importText:text=>docs.update({text,version:docs.get().version})});
-      const docText={type:'string',maxLength:FrameDocumentation.limit},docVersion={type:'string',maxLength:128};
-      register('docs.get','Read the full current scene documentation and concurrency version.',obj({}),true,()=>docs.get());
-      register('docs.create','Create scene documentation with expected version; stored in native HASH.',required(obj({text:docText,version:docVersion}),'text','version'),false,a=>docs.create(a));
-      register('docs.update','Replace current documentation only at the expected version.',required(obj({text:docText,version:docVersion}),'text','version'),false,a=>docs.update(a));
-      register('docs.delete','Delete documentation only at the expected version.',required(obj({version:docVersion}),'version'),false,a=>docs.delete(a));
+      const docText=strMax(FrameDocumentation.limit),docVersion=strMax(128),docPayload=reqObj({text:docText,version:docVersion},'text','version');
+      register('docs.get','Read the full current scene documentation and concurrency version.',emptyObj,true,()=>docs.get());
+      register('docs.create','Create scene documentation with expected version; stored in native HASH.',docPayload,false,a=>docs.create(a));
+      register('docs.update','Replace current documentation only at the expected version.',docPayload,false,a=>docs.update(a));
+      register('docs.delete','Delete documentation only at the expected version.',reqObj({version:docVersion},'version'),false,a=>docs.delete(a));
       register('docs.replace', 'Replace an exact UTF-16 text range with version and original text checks.',
-        required(obj({
-              start: integer, end: integer, expected: docText, text: docText, version: docVersion
-            }), 'start', 'end', 'expected', 'text', 'version'),
+        reqObj({ start: integer, end: integer, expected: docText, text: docText, version: docVersion }, 'start', 'end', 'expected', 'text', 'version'),
         false,
         a => docs.replace(a)
       );
-      register('docs.search','Search literal text in scene documentation; at most 1000 matches.',required(obj({query:{type:'string',maxLength:FrameDocumentation.limit}}),'query'),true,a=>docs.search(a));
-      register('docs.inspect','Inspect documentation presence and native HASH references without deleting stale mentions.',obj({}),true,()=>docs.inspect());
+      register('docs.search','Search literal text in scene documentation; at most 1000 matches.',reqObj({query:docText},'query'),true,a=>docs.search(a));
+      register('docs.inspect','Inspect documentation presence and native HASH references without deleting stale mentions.',emptyObj,true,()=>docs.inspect());
       register('instance.files',
         'Inspect linked-file instances, loaded content versions, errors and granted project folder identities. Pending changes settle through the native importer.',
-        obj({}),
+        emptyObj,
         true,
         () => FrameFileSources.inspect()
       );
       register('scene.new',
         'Create an empty document using the native scene lifecycle; reset file target, materials, timeline and history.',
-        obj({}),
+        emptyObj,
         false,
         async() => {
           await newFile();
@@ -89359,7 +89183,7 @@ function FramePolygonKernel(d){
       );
       register('scene.delete',
         'Delete explicit objects and descendants using the normal recoverable editor Undo.',
-        required(obj({ ids: array(str, 10000) }), 'ids'),
+        reqObj({ ids: array(str, 10000) }, 'ids'),
         false,
         async a => {
           const list = refs(a.ids);
@@ -89371,10 +89195,10 @@ function FramePolygonKernel(d){
       );
       register('scene.select',
         'Select objects, or explicit Vertex/Polygon IDs on one editable mesh/spline. Spline keys may also be segment/handle IDs in Edge/Vertex.',
-        required(obj({
-              ids: array(str, 10000), mode: choice('object', 'vertex', 'edge', 'polygon'),
-              components: array({ type: ['integer', 'string'] }, 100000)
-            }), 'ids'),
+        reqObj({
+            ids: array(str, 10000), mode: choice('object', 'vertex', 'edge', 'polygon'),
+            components: array({ type: ['integer', 'string'] }, 100000)
+          }, 'ids'),
         false,
         async a => {
         const list = refs(a.ids), mode = a.mode || 'object';
@@ -89438,22 +89262,23 @@ function FramePolygonKernel(d){
         }
         selectionArea=mode==='object'?'objects':'viewport';await draw(true);return selectionInfo();
       });
-      register('selection.invert','Invert vertices, edges or polygons within the active editable objects.',obj({}),false,async()=>{await invertSelection();return selectionInfo();});
+      function prepareViewportPick(index, requireSwitch = false) {
+        const ok = activateFrameView(index);
+        if (requireSwitch && !ok) fail('BUSY', 'Cannot switch viewport during a gesture');
+        if (frameReplicaViewportStale())
+          fail('BUSY', 'The viewport retains its previous frame: ' + frameReplicaViewportStale());
+        selectionArea = 'viewport';
+      }
+      register('selection.invert','Invert vertices, edges or polygons within the active editable objects.',emptyObj,false,async()=>{await invertSelection();return selectionInfo();});
       register('selection.rectangle',
         'Select the objects/components inside a CSS rectangle using the native GPU marquee operation.',
-        required(obj({
-              rect: { ...array(num, 4), minItems: 4 }, operation: choice('replace', 'add', 'toggle')
-            }), 'rect'),
+        reqObj({ rect: { ...array(num, 4), minItems: 4 }, operation: choice('replace', 'add', 'toggle') }, 'rect'),
         false,
         async a => {
           const [x, y, u, v] = a.rect, index = frameViewportAt(x, y);
           if (index === null || x >= u || y >= v || frameViewportAt(u, v) !== index)
             fail('INVALID_ARGUMENT', 'Rectangle must stay inside one viewport');
-          if (!activateFrameView(index))
-            fail('BUSY', 'Cannot switch viewport during a gesture');
-          if (frameReplicaViewportStale())
-            fail('BUSY', 'The viewport retains its previous frame: ' + frameReplicaViewportStale());
-          selectionArea = 'viewport';
+          prepareViewportPick(index, true);
           await selectRectangle(a.rect, a.operation || 'replace');
           await selectionQueue;
           return {
@@ -89464,10 +89289,9 @@ function FramePolygonKernel(d){
       );
       register('selection.pick',
         'Pick at CSS client coordinates in the main window or the specified view window, optionally select the connected component. Object Replace clicks within 8 CSS pixels cycle through transparent owners; with Solid off, only displayed lines are hit. Selection mode comes from view.set or scene.select.',
-        required(obj({
-              x: num, y: num, view: integer, connected: bool,
-              operation: choice('replace', 'add', 'toggle')
-            }), 'x', 'y'),
+        reqObj({
+            x: num, y: num, view: integer, connected: bool, operation: choice('replace', 'add', 'toggle')
+          }, 'x', 'y'),
         false,
         async a => {
           if (a.view !== undefined && !frameViewSections.has(a.view))
@@ -89476,10 +89300,7 @@ function FramePolygonKernel(d){
             a.view === undefined ? document : frameViewElement(a.view).ownerDocument
           );
           if (index === null) fail('INVALID_ARGUMENT', 'Point is outside viewports');
-          activateFrameView(index);
-          if (frameReplicaViewportStale())
-            fail('BUSY', 'The viewport retains its previous frame: ' + frameReplicaViewportStale());
-          selectionArea = 'viewport';
+          prepareViewportPick(index);
           if (a.connected) await selectConnected(a.x, a.y, a.operation || 'replace');
           else await selectElement(a.x, a.y, a.operation || 'replace');
           await selectionQueue;
@@ -89489,7 +89310,7 @@ function FramePolygonKernel(d){
           };
         }
       );
-      register('material.rename','Rename a shared material in one Undo step.',required(obj({material:str,name:str}),'material','name'),false,async a=>{
+      register('material.rename','Rename a shared material in one Undo step.',reqObj({material:str,name:str},'material','name'),false,async a=>{
         const m=materials.find(m=>m.uid===a.material);if(!m)fail('NOT_FOUND','Material UID not found');
         if(m.uid===frameDefaultMaterials[0].uid||!a.name.trim())fail('INVALID_ARGUMENT','Choose an editable material and a nonempty name');
         let name;try{name=FrameFields.validate('name',a.name.trim());}catch(error){fail('INVALID_ARGUMENT',error.message);}
@@ -89531,16 +89352,11 @@ function FramePolygonKernel(d){
       register('material.texture',
         'Load, instance or remove a material image through the editor. asset reuses an existing image UID and preserves target slot settings. Packed ORM shares one asset; channel selects R/G/B/A or luminance.',
         required(obj({
-              material: str,
-              slot: choice('baseColor', 'emissive', 'roughness', 'metalness', 'opacity', 'normal', 'ao'),
-              url: str,
-              asset: str,
-              base64: { type: 'string', maxLength: 180 * 1024 * 1024 },
-              name: str,
-              channel: choice('r', 'g', 'b', 'a', 'luminance'),
-              packed: bool,
-              remove: bool
-            }), 'material', 'slot'),
+            material: str,
+            slot: choice('baseColor', 'emissive', 'roughness', 'metalness', 'opacity', 'normal', 'ao'),
+            url: str, asset: str, base64: { type: 'string', maxLength: 180 * 1024 * 1024 }, name: str,
+            channel: choice('r', 'g', 'b', 'a', 'luminance'), packed: bool, remove: bool
+          }), 'material', 'slot'),
         false,
         async a => {
         const m = materials.find(m => m.uid === a.material);
@@ -89549,16 +89365,12 @@ function FramePolygonKernel(d){
             a.channel && !['roughness', 'metalness', 'opacity', 'ao'].includes(a.slot))
           fail('INVALID_ARGUMENT', 'This slot does not take a packed/channel option');
         const slot = {
-          baseColor: 'map',
-          emissive: 'emissionAsset',
-          roughness: 'roughAsset',
-          metalness: 'metalAsset',
-          opacity: 'opacityMap',
-          normal: 'normalAsset',
-          ao: 'aoAsset'
+          baseColor: 'map', emissive: 'emissionAsset', roughness: 'roughAsset', metalness: 'metalAsset',
+          opacity: 'opacityMap', normal: 'normalAsset', ao: 'aoAsset'
         }[a.slot];
         if (slot === 'aoAsset' && !frameMaterialUV(m))
           fail('INVALID_ARGUMENT', 'AO requires a UV tag');
+        const chIdx = a.channel === undefined ? null : ['r', 'g', 'b', 'a', 'luminance'].indexOf(a.channel);
         if (a.remove) {
           if (a.url !== undefined || a.base64 !== undefined || a.asset !== undefined ||
               a.packed || a.channel)
@@ -89572,11 +89384,7 @@ function FramePolygonKernel(d){
             if (!frameMaterialAssets.has(a.asset))
               fail('NOT_FOUND', 'Texture asset UID not found');
             activeMaterial = materials.indexOf(m);
-            await instanceMaterialTexture(a.asset, slot, m,
-              a.channel === undefined ? null : ['r', 'g', 'b', 'a', 'luminance'].indexOf(a.channel),
-              a.packed,
-              null
-            );
+            await instanceMaterialTexture(a.asset, slot, m, chIdx, a.packed, null);
           } else {
             let bytes, libraryPath = null;
             if (a.url) {
@@ -89588,25 +89396,17 @@ function FramePolygonKernel(d){
               const r = await fetch(u);
               if (!r.ok) fail('IO_ERROR', 'Texture HTTP ' + r.status);
               bytes = new Uint8Array(await r.arrayBuffer());
-            } else {
-              bytes = sceneBase64Bytes(a.base64); }
+            } else bytes = sceneBase64Bytes(a.base64);
             if (bytes.length > 128 * 1024 * 1024)
               fail('LIMIT', 'Image exceeds 128 MiB');
-            let image;
             try {
-              image = await createImageBitmap(new Blob([bytes]));
-              image.close();
+              (await createImageBitmap(new Blob([bytes]))).close();
             } catch {
               fail('INVALID_ARGUMENT', 'Invalid image'); }
             const url = libraryPath || URL.createObjectURL(new Blob([bytes]));
             frameMaterialAsset(url, libraryPath ? null : bytes);
             activeMaterial = materials.indexOf(m);
-            await loadMaterialTexture(url, slot, m,
-              a.channel === undefined ? null : ['r', 'g', 'b', 'a', 'luminance'].indexOf(a.channel),
-              a.packed,
-              false,
-              null
-            );
+            await loadMaterialTexture(url, slot, m, chIdx, a.packed, false, null);
           }
         }
         await settle();
@@ -89620,9 +89420,7 @@ function FramePolygonKernel(d){
       });
       register('material.assign',
         'Assign a material to an owner, explicit triangle IDs, or the current polygon/Spline Patch cell selection.',
-        required(obj({
-              id: str, material: str, selection: bool, faces: { ...array(integer, 500000), minItems: 1 }
-            }), 'id', 'material'),
+        reqObj({ id: str, material: str, selection: bool, faces: nonEmpty(integer, 500000) }, 'id', 'material'),
         false,
         async a => {
           const picked = resolve(a.id),
@@ -89667,7 +89465,7 @@ function FramePolygonKernel(d){
       );
       register('material.remove',
         'Remove material tags from an object through the native tag deletion transaction. Omit tag to remove all its material tags.',
-        required(obj({ id: str, tag: str }), 'id'),
+        reqObj({ id: str, tag: str }, 'id'),
         false,
         async a => {
           const n = resolve(a.id), tags = n.tags.filter(t =>
@@ -89897,22 +89695,37 @@ function FramePolygonKernel(d){
         return {...base,triangles:uv?Array.from(uv):[],bounds:Number.isFinite(minU)?{min:[minU,minV],max:[maxU,maxV]}:{min:[0,0],max:[1,1]}};
       }
       FrameUVWindow.attach(buildUVSnapshot);
+      function uvTriangleLoops(uv,count){
+        const loops=[];
+        if(uv)for(let f=0;f<count;f++){const o=f*6;loops.push([[uv[o],uv[o+1]],[uv[o+2],uv[o+3]],[uv[o+4],uv[o+5]]]);}
+        return loops;
+      }
+      async function uvCommitPatch(n,byIndex,byKey,oldRev=0){
+        const rev=oldRev+1;
+        commit(()=>{
+          let tag=n.tags.find(t=>t.kind==='uv');
+          if(!tag){tag={uid:FrameHash.newId(),kind:'uv',params:{}};n.tags.push(tag);}
+          tag.patchUV={version:1,revision:rev,byIndex,byKey};
+        });
+        FrameSpline.request();await settle();FrameUVWindow.refresh(n.nativeHash);
+        return rev;
+      }
+      async function uvCommitMesh(n,out,changed=true){
+        if(changed)commit(()=>{setMeshUV(n.nativeHash,out);});
+        await settle();FrameUVWindow.refresh(n.nativeHash);
+      }
 
       register('uv.inspect',
         'Inspect UV coordinates, bounds, area, island count, flipped polygons/patches, and active texture metadata on a spline_patch or polygon mesh.',
-        required(obj({
-              id: str, includeCells: bool, includeTriangles: bool,
-              maxItems: { ...integer, minimum: 1, maximum: 100000 }
-            }), 'id'),
+        reqObj({ id: str, includeCells: bool, includeTriangles: bool, maxItems: intRange(1, 100000) }, 'id'),
         true,
         async a => {
         const n=resolve(a.id),uvTag=n.tags.find(t=>t.kind==='uv'),tex=uvActiveTextureInfo(n);
         const texOut=tex?{uid:tex.uid,width:tex.width,height:tex.height,tier:tex.tier,atlasWidth:tex.atlasWidth,atlasHeight:tex.atlasHeight,hasAlpha:tex.hasAlpha}:null;
+        const emptyStats={bounds:{min:[0,0],max:[0,0]},uvArea:0,flippedCount:0,outOfUnitRangeCount:0,islandCount:0};
         if(n.type==='spline_patch'){
           const info=uvPatchCells(n);if(!info)fail('NOT_READY','Spline patch has no resolved cells');
-          const loops=uvPatchLoopsFromTag(uvTag,info);
-          const stats=loops?uvComputeStats(loops):{bounds:{min:[0,0],max:[0,0]},uvArea:0,flippedCount:0,outOfUnitRangeCount:0,islandCount:0};
-          const maxItems=a.maxItems??2000;
+          const loops=uvPatchLoopsFromTag(uvTag,info),stats=loops?uvComputeStats(loops):emptyStats,maxItems=a.maxItems??2000;
           return {
             id:n.nativeHash,objectType:n.type,domain:'patch',hasUV:!!uvTag?.patchUV,tagUid:uvTag?.uid||null,
             cellCount:info.fills.length,texture:texOut,...stats,
@@ -89920,19 +89733,14 @@ function FramePolygonKernel(d){
           };
         }
         const mesh=meshOf(n);if(!mesh)fail('UNSUPPORTED','UV inspection requires a spline_patch or polygon mesh');
-        const uv=await readUV(mesh),triCount=mesh.triangleCount;
-        const maxItems=a.maxItems??10000;
+        const uv=await readUV(mesh),triCount=mesh.triangleCount,maxItems=a.maxItems??10000;
         let stats,trianglesOut;
         if(uv&&FrameWasmCore?.isReady?.()){
           stats=FrameWasmCore.uvStats(uv,triCount);
-          if(a.includeTriangles){
-            const lim=Math.min(triCount,maxItems);trianglesOut=[];
-            for(let f=0;f<lim;f++){const o=f*6;trianglesOut.push({face:f,uv:[[uv[o],uv[o+1]],[uv[o+2],uv[o+3]],[uv[o+4],uv[o+5]]]});}
-          }
+          if(a.includeTriangles)trianglesOut=uvTriangleLoops(uv,Math.min(triCount,maxItems)).map((tri,face)=>({face,uv:tri}));
         }else{
-          const loops=[];
-          if(uv)for(let f=0;f<triCount;f++){const o=f*6;loops.push([[uv[o],uv[o+1]],[uv[o+2],uv[o+3]],[uv[o+4],uv[o+5]]]);}
-          stats=loops.length?uvComputeStats(loops):{bounds:{min:[0,0],max:[0,0]},uvArea:0,flippedCount:0,outOfUnitRangeCount:0,islandCount:0};
+          const loops=uvTriangleLoops(uv,triCount);
+          stats=loops.length?uvComputeStats(loops):emptyStats;
           if(a.includeTriangles&&uv)trianglesOut=loops.slice(0,maxItems).map((tri,face)=>({face,uv:tri}));
         }
         return {
@@ -89944,14 +89752,12 @@ function FramePolygonKernel(d){
 
       register('uv.set',
         'Create, replace, partially update, or remove UV coordinates on a spline_patch (face-varying per cell) or polygon mesh (per triangle corner) in one native Undo.',
-        required(obj({
-              id: str,
-              cells: array(obj({
-                    index: integer, edgeKey: str, uv: array({ ...array(num, 2), minItems: 2 }, 1024)
-                  }), 200000),
-              triangles: array(num, 6000000),
-              remove: bool
-            }), 'id'),
+        reqObj({
+            id: str,
+            cells: array(obj({ index: integer, edgeKey: str, uv: array(vec2, 1024) }), 200000),
+            triangles: array(num, 6000000),
+            remove: bool
+          }, 'id'),
         false,
         async a => {
         const n=resolve(a.id);
@@ -89980,13 +89786,7 @@ function FramePolygonKernel(d){
             updates.push({cell,uv:item.uv.map(p=>[+p[0],+p[1]])});
           }
           for(const {cell,uv}of updates){byIndex[cell.index]=uv;byKey[cell.edgeKey]=uv;}
-          const rev=(oldTag?.patchUV?.revision||0)+1;
-          commit(()=>{
-            let tag=n.tags.find(t=>t.kind==='uv');
-            if(!tag){tag={uid:FrameHash.newId(),kind:'uv',params:{}};n.tags.push(tag);}
-            tag.patchUV={version:1,revision:rev,byIndex,byKey};
-          });
-          FrameSpline.request();await settle();FrameUVWindow.refresh(n.nativeHash);
+          const rev=await uvCommitPatch(n,byIndex,byKey,oldTag?.patchUV?.revision);
           return {id:n.nativeHash,hasUV:true,domain:'patch',cellCount:info.fills.length,updated:updates.length,revision:rev};
         }
         if(n.type!=='mesh')fail('UNSUPPORTED','uv.set supports spline_patch or editable polygon mesh');
@@ -89994,22 +89794,21 @@ function FramePolygonKernel(d){
         if(!a.triangles||a.triangles.length!==mesh.triangleCount*6)fail('INVALID_ARGUMENT',`Expected ${mesh.triangleCount*6} finite UV floats`);
         const f32=Float32Array.from(a.triangles);
         if(!f32.every(Number.isFinite))fail('INVALID_ARGUMENT','UV coordinates must be finite');
-        commit(()=>{setMeshUV(n.nativeHash,f32);});
-        await settle();FrameUVWindow.refresh(n.nativeHash);
+        await uvCommitMesh(n,f32);
         return {id:n.nativeHash,hasUV:true,domain:'mesh',triangleCount:mesh.triangleCount};
       });
 
       register('uv.unwrap',
         'Generate non-overlapping or projected UVs (atlas, box, planar, cylindrical, spherical, grid) on a spline_patch or polygon mesh in one native Undo.',
-        required(obj({
-              id: str,
-              method: choice('atlas', 'box', 'planar', 'cylindrical', 'spherical', 'grid'),
-              axis: choice('x', 'y', 'z'),
-              padding: { ...num, minimum: 0, maximum: 0.4 },
-              scale: { ...num, exclusiveMinimum: 0 },
-              cells: array(integer, 200000),
-              faces: array(integer, 500000)
-            }), 'id'),
+        reqObj({
+            id: str,
+            method: choice('atlas', 'box', 'planar', 'cylindrical', 'spherical', 'grid'),
+            axis: choice('x', 'y', 'z'),
+            padding: numRange(0, 0.4),
+            scale: { ...num, exclusiveMinimum: 0 },
+            cells: array(integer, 200000),
+            faces: array(integer, 500000)
+          }, 'id'),
         false,
         async a => {
         const n=resolve(a.id),method=a.method||'atlas',axis=a.axis||'y',padding=a.padding??0.01,scale=a.scale??1;
@@ -90022,13 +89821,7 @@ function FramePolygonKernel(d){
           const byIndex=oldTag?.patchUV?.byIndex?structuredClone(oldTag.patchUV.byIndex):new Array(info.fills.length).fill(null);
           const byKey=oldTag?.patchUV?.byKey?structuredClone(oldTag.patchUV.byKey):{};
           for(let i=0;i<subset.length;i++){const f=info.fills[subset[i]];byIndex[f.index]=projected[i];byKey[f.edgeKey]=projected[i];}
-          const rev=(oldTag?.patchUV?.revision||0)+1;
-          commit(()=>{
-            let tag=n.tags.find(t=>t.kind==='uv');
-            if(!tag){tag={uid:FrameHash.newId(),kind:'uv',params:{}};n.tags.push(tag);}
-            tag.patchUV={version:1,revision:rev,byIndex,byKey};
-          });
-          FrameSpline.request();await settle();FrameUVWindow.refresh(n.nativeHash);
+          await uvCommitPatch(n,byIndex,byKey,oldTag?.patchUV?.revision);
           return {id:n.nativeHash,domain:'patch',method,cellCount:subset.length,...uvComputeStats(byIndex.filter(Boolean))};
         }
         if(n.type!=='mesh')fail('UNSUPPORTED','uv.unwrap supports spline_patch or editable polygon mesh');
@@ -90041,22 +89834,12 @@ function FramePolygonKernel(d){
             subArr=Uint32Array.from(a.faces);subLen=subArr.length;
           }
           const projected=FrameWasmCore.uvUnwrapMesh(raw.vertices,raw.indices,method,axis,padding,scale,subArr);
-          let out;
-          if(!subArr){out=projected;}
-          else{
+          let out=projected;
+          if(subArr){
             const existing=await readUV(mesh);out=existing?existing.slice():new Float32Array(T*6);
-            for (let i = 0; i < subArr.length; i++) {
-              const f = subArr[i] * 6, s = i * 6;
-              out[f] = projected[s];
-              out[f + 1] = projected[s + 1];
-              out[f + 2] = projected[s + 2];
-              out[f + 3] = projected[s + 3];
-              out[f + 4] = projected[s + 4];
-              out[f + 5] = projected[s + 5];
-            }
+            for(let i=0;i<subArr.length;i++)out.set(projected.subarray(i*6,i*6+6),subArr[i]*6);
           }
-          commit(()=>{setMeshUV(n.nativeHash,out);});
-          await settle();FrameUVWindow.refresh(n.nativeHash);
+          await uvCommitMesh(n,out);
           return {id:n.nativeHash,domain:'mesh',method,triangleCount:subLen,...FrameWasmCore.uvStats(out,T)};
         }
         const subset=a.faces?a.faces:Array.from({length:T},(_,i)=>i);
@@ -90071,27 +89854,17 @@ function FramePolygonKernel(d){
           const f=subset[i],tri=projected[i],o=f*6;
           out[o]=tri[0][0];out[o+1]=tri[0][1];out[o+2]=tri[1][0];out[o+3]=tri[1][1];out[o+4]=tri[2][0];out[o+5]=tri[2][1];
         }
-        commit(()=>{setMeshUV(n.nativeHash,out);});
-        await settle();FrameUVWindow.refresh(n.nativeHash);
-        const allLoops=[];for(let f=0;f<T;f++){const o=f*6;allLoops.push([[out[o],out[o+1]],[out[o+2],out[o+3]],[out[o+4],out[o+5]]]);}
-        return {id:n.nativeHash,domain:'mesh',method,triangleCount:subset.length,...uvComputeStats(allLoops)};
+        await uvCommitMesh(n,out);
+        return {id:n.nativeHash,domain:'mesh',method,triangleCount:subset.length,...uvComputeStats(uvTriangleLoops(out,T))};
       });
 
       register('uv.transform',
         'Translate, scale, rotate, flip, or normalize UV coordinates (whole object or selected cells/faces) in one native Undo.',
-        required(obj({
-              id: str,
-              translate: { ...array(num, 2), minItems: 2 },
-              scale: { ...array(num, 2), minItems: 2 },
-              rotate: num,
-              pivot: { ...array(num, 2), minItems: 2 },
-              flipU: bool,
-              flipV: bool,
-              normalize: bool,
-              padding: { ...num, minimum: 0, maximum: 0.4 },
-              cells: array(integer, 200000),
-              faces: array(integer, 500000)
-            }), 'id'),
+        reqObj({
+            id: str, translate: vec2, scale: vec2, rotate: num, pivot: vec2,
+            flipU: bool, flipV: bool, normalize: bool, padding: numRange(0, 0.4),
+            cells: array(integer, 200000), faces: array(integer, 500000)
+          }, 'id'),
         false,
         async a => {
         const n=resolve(a.id),rad=((a.rotate||0)*Math.PI)/180,cosR=Math.cos(rad),sinR=Math.sin(rad);
@@ -90123,9 +89896,7 @@ function FramePolygonKernel(d){
           const src=subset.map(ci=>byIndex[ci]??byKey[info.fills[ci].edgeKey]??null);
           const dst=transformLoops(src);
           for(let i=0;i<subset.length;i++){if(!dst[i])continue;const f=info.fills[subset[i]];byIndex[f.index]=dst[i];byKey[f.edgeKey]=dst[i];}
-          const rev=(uvTag.patchUV.revision||0)+1;
-          commit(()=>{const tag=n.tags.find(t=>t.kind==='uv');if(tag)tag.patchUV={version:1,revision:rev,byIndex,byKey};});
-          FrameSpline.request();await settle();FrameUVWindow.refresh(n.nativeHash);
+          await uvCommitPatch(n,byIndex,byKey,uvTag.patchUV.revision);
           return {id:n.nativeHash,domain:'patch',transformed:subset.length,...uvComputeStats(byIndex.filter(Boolean))};
         }
         if(n.type!=='mesh')fail('UNSUPPORTED','uv.transform supports spline_patch or editable polygon mesh');
@@ -90139,33 +89910,18 @@ function FramePolygonKernel(d){
           const f=subset[i],tri=dst[i],o=f*6;
           out[o]=tri[0][0];out[o+1]=tri[0][1];out[o+2]=tri[1][0];out[o+3]=tri[1][1];out[o+4]=tri[2][0];out[o+5]=tri[2][1];
         }
-        if(!out.every((value,i)=>value===uv[i]))commit(()=>{setMeshUV(n.nativeHash,out);});
-        await settle();FrameUVWindow.refresh(n.nativeHash);
-        const uvStatsOut = FrameWasmCore?.isReady?.() ?
-          FrameWasmCore.uvStats(out, T) : (() => {
-            const allLoops = [];
-            for (let f = 0; f < T; f++) {
-              const o = f * 6;
-              allLoops.push([[out[o], out[o + 1]], [out[o + 2], out[o + 3]], [out[o + 4], out[o + 5]]]);
-            }
-            return uvComputeStats(allLoops);
-          })();
+        await uvCommitMesh(n,out,!out.every((value,i)=>value===uv[i]));
+        const uvStatsOut=FrameWasmCore?.isReady?.()?FrameWasmCore.uvStats(out,T):uvComputeStats(uvTriangleLoops(out,T));
         return {id:n.nativeHash,domain:'mesh',transformed:subset.length,...uvStatsOut};
       });
 
       register('uv.renderTemplate',
         'Render a UV layout wireframe template PNG (up to 8192x8192) for AI texture painting or inspection.',
-        required(obj({
-              id: str,
-              width: { ...integer, minimum: 64, maximum: 8192 },
-              height: { ...integer, minimum: 64, maximum: 8192 },
-              background: str,
-              lineColor: str,
-              lineWidth: { ...num, exclusiveMinimum: 0, maximum: 32 },
-              fillIslands: bool,
-              includeTexture: bool,
-              labels: bool
-            }), 'id'),
+        reqObj({
+            id: str, width: intRange(64, 8192), height: intRange(64, 8192), background: str, lineColor: str,
+            lineWidth: { ...num, exclusiveMinimum: 0, maximum: 32 },
+            fillIslands: bool, includeTexture: bool, labels: bool
+          }, 'id'),
         true,
         async a => {
         const n=resolve(a.id),w=a.width??1024,h=a.height??1024;
@@ -90207,13 +89963,11 @@ function FramePolygonKernel(d){
           ctx.stroke();
         }
         const blob=await new Promise((res,rej)=>c.toBlob(b=>b?res(b):rej(Error('Failed to encode PNG')),'image/png'));
-        const bytes=new Uint8Array(await blob.arrayBuffer());
-        let bin='';for(let i=0;i<bytes.length;i+=32768)bin+=String.fromCharCode(...bytes.subarray(i,i+32768));
-        const base64=btoa(bin);
+        const bytes=new Uint8Array(await blob.arrayBuffer()),base64=encodeBase64(bytes);
         return {id:n.nativeHash,width:w,height:h,elements:count,mime:'image/png',bytes:bytes.length,base64,dataUrl:'data:image/png;base64,'+base64};
       });
 
-      register('uv.window','Open, focus, close, or inspect the detached uvedit UV inspection window.',required(obj({action:choice('open','focus','close','status'),id:str}),'action'),false,a=>{
+      register('uv.window','Open, focus, close, or inspect the detached uvedit UV inspection window.',reqObj({action:choice('open','focus','close','status'),id:str},'action'),false,a=>{
         if(a.action==='status')return FrameUVWindow.status();
         if(a.action==='close'){FrameUVWindow.close();return FrameUVWindow.status();}
         if(a.action==='focus')return {focused:FrameUVWindow.focus(),...FrameUVWindow.status()};
@@ -90221,25 +89975,26 @@ function FramePolygonKernel(d){
         if(!target)fail('INVALID_ARGUMENT','Specify an object id or select an object first');
         return FrameUVWindow.open(target.nativeHash);
       });
+      function editableSplineOf(id,msg='An editable spline is required'){
+        const owner=resolve(id),n=FrameSpline.sourceNode(owner)||owner;
+        if(!FrameSpline.isEditable(n)||!n.splineData)fail('UNSUPPORTED',msg);
+        return {owner,n};
+      }
+      const screenPolyline={...array(vec2,1000),minItems:2};
       register('spline.outline',
         'Offset segments whose two endpoints are selected, or explicitly supplied cubic segments, on a Float64 worker with one Undo transaction.',
-        required(obj({ id: str, distance: num, segments: array(str, 200000), inner: bool }), 'id',
-          'distance'
-        ),
+        reqObj({ id: str, distance: num, segments: array(str, 200000), inner: bool }, 'id', 'distance'),
         false,
         async a => FrameGeometry.outline(resolve(a.id), a.distance, a.segments, a.inner)
       );
       register('spline.lineCut',
         'Cut editable cubic splines with a finite screen polyline, preserving curves and connecting intersections inside filled cells in one Undo. Explicit segments restrict subdivision to those edges. Set useSelection to false to cut across the editable surface.',
-        required(obj({
-              id: str, line: { ...array({ ...array(num, 2), minItems: 2 }, 1000), minItems: 2 },
-              visibleOnly: bool, useSelection: bool, segments: array(str, 200000)
-            }), 'id', 'line'),
+        reqObj({
+            id: str, line: screenPolyline, visibleOnly: bool, useSelection: bool, segments: array(str, 200000)
+          }, 'id', 'line'),
         false,
         async a => {
-          const owner = resolve(a.id), n = FrameSpline.sourceNode(owner) || owner;
-          if (!FrameSpline.isEditable(n))
-            fail('UNSUPPORTED', 'Choose an editable spline or one Spline Patch source');
+          const { owner, n } = editableSplineOf(a.id, 'Choose an editable spline or one Spline Patch source');
           if (a.segments?.some(id => !n.splineData.segments[id]))
             fail('INVALID_ARGUMENT', 'Unknown spline segment');
           const result = await cutSpline(owner, a.line, a.visibleOnly ?? true, a.segments,
@@ -90251,10 +90006,10 @@ function FramePolygonKernel(d){
       );
       register('mesh.inspect',
         'Read explicit native vertex/triangle IDs and positions (up to 32 MiB). Topology reports exact-position welded incidence, raw dihedral angles and the applicable crease policy. An optional angle override is only for polygons.',
-        required(obj({
-              id: str, vertices: array(integer, 10000), faces: array(integer, 10000), topology: bool,
-              angle: { ...num, minimum: 0, maximum: 180 }
-            }), 'id'),
+        reqObj({
+            id: str, vertices: array(integer, 10000), faces: array(integer, 10000), topology: bool,
+            angle: numRange(0, 180)
+          }, 'id'),
         true,
         async a => {
         const started = performance.now(), n = resolve(a.id),
@@ -90351,13 +90106,10 @@ function FramePolygonKernel(d){
       });
       register('mesh.replace',
         'Replace an editable polygon mesh through native topology publication and one Undo. sourceFaces maps each new triangle to its old material selection; -1 is unassigned. Existing UV requires explicit new corner UVs. Morph owners reject.',
-        required(obj({
-              id: str,
-              vertices: array(num, 750000),
-              indices: array(integer, 1500000),
-              sourceFaces: array({ type: 'integer', minimum: -1 }, 500000),
-              uv: array(num, 3000000)
-            }), 'id', 'vertices', 'indices'),
+        reqObj({
+            id: str, vertices: array(num, 750000), indices: array(integer, 1500000),
+            sourceFaces: array({ type: 'integer', minimum: -1 }, 500000), uv: array(num, 3000000)
+          }, 'id', 'vertices', 'indices'),
         false,
         async a => {
         const n = resolve(a.id), mesh = meshOf(n);
@@ -90389,22 +90141,13 @@ function FramePolygonKernel(d){
       });
       register('mesh.edit',
         'Edit native polygon topology in one Undo transaction. Add Point uses a min:max edge key with t measured from the lower vertex ID, or a face and barycentric weights. Line Cut takes CSS screen points in the active view. Set useSelection to false to ignore the current component selection. Bridge requires boundary edge keys min:max. Delete removes selected vertex/edge incident faces or selected polygons.',
-        required(obj({
-              id: str,
-              op: choice('addPoint', 'lineCut', 'bridge', 'closeHole', 'delete'),
-              mode: choice('vertex', 'edge', 'polygon'),
-              vertices: array(integer, 100000),
-              faces: array(integer, 500000),
-              edge: str,
-              t: { ...num, exclusiveMinimum: 0, exclusiveMaximum: 1 },
-              face: integer,
-              barycentric: vector,
-              visibleOnly: bool,
-              useSelection: bool,
-              edges: array(str, 200000),
-              vertex: integer,
-              line: { ...array({ ...array(num, 2), minItems: 2 }, 1000), minItems: 2 }
-            }), 'id', 'op'),
+        reqObj({
+            id: str, op: choice('addPoint', 'lineCut', 'bridge', 'closeHole', 'delete'),
+            mode: choice('vertex', 'edge', 'polygon'), vertices: array(integer, 100000),
+            faces: array(integer, 500000), edge: str,
+            t: { ...num, exclusiveMinimum: 0, exclusiveMaximum: 1 }, face: integer, barycentric: vector,
+            visibleOnly: bool, useSelection: bool, edges: array(str, 200000), vertex: integer, line: screenPolyline
+          }, 'id', 'op'),
         false,
         async a => {
           const n = resolve(a.id);
@@ -90415,13 +90158,13 @@ function FramePolygonKernel(d){
       );
       register('selection.loop',
         'Follow a polygon edge loop using the Frame direction/length rule. Edge keys are minVertex:maxVertex.',
-        required(obj({ id: str, edge: str }), 'id', 'edge'),
+        reqObj({ id: str, edge: str }, 'id', 'edge'),
         false,
         a => polygonLoop(resolve(a.id), a.edge)
       );
       register('selection.soft',
         'Enable surface-distance cosine falloff for vertex transforms. Radius is in world millimetres.',
-        required(obj({ enabled: bool, radius: { ...num, exclusiveMinimum: 0 } }), 'enabled'),
+        reqObj({ enabled: bool, radius: { ...num, exclusiveMinimum: 0 } }, 'enabled'),
         false,
         a => {
           if (a.radius !== undefined && !(a.radius > 0))
@@ -90434,9 +90177,9 @@ function FramePolygonKernel(d){
       );
       register('geometry.bevel',
         'Bevel selected authored spline vertices/edges using the original Float64 profile kernel. Polygon mesh Bevel is unavailable.',
-        required(obj({
-              id: str, size: num, edges: array(str, 200000), vertices: array(str, 200000), round: bool
-            }), 'id', 'size'),
+        reqObj({
+            id: str, size: num, edges: array(str, 200000), vertices: array(str, 200000), round: bool
+          }, 'id', 'size'),
         false,
         async a => {
           if (a.edges && a.vertices)
@@ -90451,22 +90194,18 @@ function FramePolygonKernel(d){
       );
       register('mesh.toSplinePatch',
         'Recognize polygon surfaces as editable spline cages. A partial result groups the recognized patch and the remaining polygon mesh.',
-        required(obj({ id: str }), 'id'),
+        reqObj({ id: str }, 'id'),
         false,
         async a => {
           const n = await FrameGeometry.toPatch(resolve(a.id));
           await settle();
-          return n.type === 'group' ? { ...describe(n), children: describeMany(children(n.id)) }: describe(
-            n
-          );
+          return n.type === 'group' ? { ...describe(n), children: describeMany(children(n.id)) }: describe(n);
         }
       );
-      register('render.start',"Toggle the enabled Camera's viewport preview.",obj({}),false,async()=>{if(!cameraConfig())fail('INVALID_ARGUMENT','Create an enabled Camera first');return renderStart();});
+      register('render.start',"Toggle the enabled Camera's viewport preview.",emptyObj,false,async()=>{if(!cameraConfig())fail('INVALID_ARGUMENT','Create an enabled Camera first');return renderStart();});
       register('render.export',
         'Render the current frame as AVIF/WebP or the inclusive animation range as HEVC/AV1/H.264 MP4 at Camera output resolution.',
-        required(obj({ kind: choice('image', 'video'), start: integer, end: integer, download: bool }),
-          'kind'
-        ),
+        reqObj({ kind: choice('image', 'video'), start: integer, end: integer, download: bool }, 'kind'),
         false,
         async a => {
           if (!cameraConfig() || a.start !== undefined && a.start > timelineTotal ||
@@ -90475,51 +90214,42 @@ function FramePolygonKernel(d){
           return renderExport(a.kind, a);
         }
       );
-      register('render.stop','Stop Camera rendering or export and hide its preview.',obj({}),false,(_,interrupted)=>interrupted?renderState():renderStop());
+      register('render.stop','Stop Camera rendering or export and hide its preview.',emptyObj,false,(_,interrupted)=>interrupted?renderState():renderStop());
       register('render.pixels',
         'Read display RGBA (or linear HDR radiance for Path tracer) at up to 64 normalized coordinates in the last Camera output or active Path tracer view.',
-        required(obj({
-              points: array({ ...array(num, 2), minItems: 2 }, 64), linear: bool, view: integer
-            }), 'points'),
+        reqObj({ points: array(vec2, 64), linear: bool, view: integer }, 'points'),
         true,
         async a => {
         const st=renderState();
         if(a.linear&&st.renderer!=='Path tracer')fail('INVALID_ARGUMENT','Viewport pixels are display RGBA');
         if(a.points.some(p=>p.some(v=>v<0||v>1)))fail('INVALID_ARGUMENT','Camera coordinates must be within 0..1');
-        if(a.view!==undefined){
-          if(!frameViewSections.has(a.view))fail('INVALID_ARGUMENT','Unknown view instance');
-          if(st.renderer!=='Path tracer'||!pathTracer?.viewInfo(a.view)?.hasImage)fail('NOT_READY','Path tracer has no image for view '+a.view);
-          const atlas=materialLibraryGPU(renderer).atlas;
-          const src=await pathTracer.readOutput(atlas,!!a.linear,'Camera pixel probe',a.view);
-          if(a.linear&&!src.linear)fail('NOT_READY','Linear radiance is unavailable for this output');
+        const sample=src=>{
+          if(!src||(a.linear&&!src.linear))fail('NOT_READY','Linear radiance is unavailable for this output');
           const {width,height}=src,buf=a.linear?src.linear:src.rgba;
           const colors=a.points.map(([u,v])=>{
             const x=Math.min(width-1,Math.floor(u*width)),y=Math.min(height-1,Math.floor(v*height)),offset=(y*width+x)*4;
             return Array.from(buf.subarray(offset,offset+4));
           });
           return {colors,width,height,...a.linear?{samples:src.samples}:{}};
+        };
+        if(a.view!==undefined){
+          if(!frameViewSections.has(a.view))fail('INVALID_ARGUMENT','Unknown view instance');
+          if(st.renderer!=='Path tracer'||!pathTracer?.viewInfo(a.view)?.hasImage)fail('NOT_READY','Path tracer has no image for view '+a.view);
+          return sample(await pathTracer.readOutput(materialLibraryGPU(renderer).atlas,!!a.linear,'Camera pixel probe',a.view));
         }
         if(!st.hasImage)fail('NOT_READY','Export a Camera image first');
         let src=cameraConfig()&&lastViewportOutput?.camera===cameraConfig().nativeHash?lastViewportOutput:null;
         if((!src||(a.linear&&!src.linear))&&st.renderer==='Path tracer'){
           const probeView=pathTracer?.viewInfo(viewIndex)?.hasImage?viewIndex:(pathTracer?.hasImage?0:st.views?.[0]?.index);
-          if(probeView!==undefined&&pathTracer?.viewInfo(probeView)?.hasImage){
-            const atlas=materialLibraryGPU(renderer).atlas;
-            src=await pathTracer.readOutput(atlas,!!a.linear,'Camera pixel probe',probeView);
-          }
+          if(probeView!==undefined&&pathTracer?.viewInfo(probeView)?.hasImage)
+            src=await pathTracer.readOutput(materialLibraryGPU(renderer).atlas,!!a.linear,'Camera pixel probe',probeView);
         }
-        if(!src||(a.linear&&!src.linear))fail('NOT_READY','Linear radiance is unavailable for this output');
-        const {width,height}=src,buf=a.linear?src.linear:src.rgba;
-        const colors=a.points.map(([u,v])=>{
-          const x=Math.min(width-1,Math.floor(u*width)),y=Math.min(height-1,Math.floor(v*height)),offset=(y*width+x)*4;
-          return Array.from(buf.subarray(offset,offset+4));
-        });
-        return {colors,width,height,...a.linear?{samples:src.samples}:{}};
+        return sample(src);
       });
-      register('render.inspect','Read Camera viewport preview and export status.',obj({}),true,()=>renderState());
+      register('render.inspect','Read Camera viewport preview and export status.',emptyObj,true,()=>renderState());
       register('scene.group',
         'Group selected roots at the first browser row, preserving hierarchy and world transforms.',
-        required(obj({ ids: array(str, 100000) }), 'ids'),
+        reqObj({ ids: array(str, 100000) }, 'ids'),
         false,
         async a => {
           const ns = refs(a.ids);
@@ -90543,7 +90273,7 @@ function FramePolygonKernel(d){
         }
       );
       register('scene.connect', 'Convert one stage and connect compatible selected object families.',
-        required(obj({ ids: array(str, 100000) }), 'ids'),
+        reqObj({ ids: array(str, 100000) }, 'ids'),
         false,
         async a => {
           const ns = refs(a.ids);
@@ -90560,7 +90290,7 @@ function FramePolygonKernel(d){
       );
       register('scene.convert',
         'One To Editable step: Unite -> evaluated polygon mesh; parametric solid -> spline patch -> polygon mesh; parametric curve -> editable spline; Instance -> independent authored hierarchy; Group, Cloner or Symmetry -> named group of editable evaluated objects.',
-        required(obj({ id: str }), 'id'),
+        reqObj({ id: str }, 'id'),
         false,
         async a => {
           const n = resolve(a.id);
@@ -90595,7 +90325,7 @@ function FramePolygonKernel(d){
       );
       register('spline.inspect',
         'Read one authored/evaluated spline cage; optional cells returns freshly resolved editable cell loops.',
-        required(obj({ id: str, cells: bool }), 'id'),
+        reqObj({ id: str, cells: bool }, 'id'),
         true,
         a => {
           const owner = resolve(a.id), n = FrameSpline.sourceNode(owner) || owner,
@@ -90626,7 +90356,7 @@ function FramePolygonKernel(d){
       );
       register('spline.replace',
         'Replace an editable spline/patch cage in one Undo transaction. Validated by the HASH codec and shared spline kernel.',
-        required(obj({ id: str, data: anyParams }), 'id', 'data'),
+        reqObj({ id: str, data: anyParams }, 'id', 'data'),
         false,
         async a => {
           const owner = resolve(a.id);
@@ -90660,7 +90390,7 @@ function FramePolygonKernel(d){
       );
       register('spline.rebuild',
         'Rebuild a surface from source with a fresh resolver; diagnostic oracle, no source or Undo changes.',
-        required(obj({ id: str }), 'id'),
+        reqObj({ id: str }, 'id'),
         false,
         async a => {
           const n = resolve(a.id);
@@ -90672,11 +90402,10 @@ function FramePolygonKernel(d){
       );
       register('spline.delete',
         'Dissolve spline vertices along unbranched paths or cut explicit segments in one Undo.',
-        required(obj({ id: str, vertices: array(str, 100000), segments: array(str, 200000) }), 'id'),
+        reqObj({ id: str, vertices: array(str, 100000), segments: array(str, 200000) }, 'id'),
         false,
         async a => {
-        const owner=resolve(a.id),n=FrameSpline.sourceNode(owner)||owner;
-        if(!FrameSpline.isEditable(n)||!n.splineData)fail('UNSUPPORTED','Choose an editable spline or one Spline Patch source');
+        const { n } = editableSplineOf(a.id, 'Choose an editable spline or one Spline Patch source');
         const vertices=a.vertices||[],segments=a.segments||[];
         if (!vertices.length && !segments.length || vertices.some(
             id => !Object.hasOwn(n.splineData.vertices, id)
@@ -90687,12 +90416,10 @@ function FramePolygonKernel(d){
       });
       register('spline.border',
         'Set or clear geometric border segments and resolve the smaller fill region out of the surface.',
-        required(obj({ id: str, segments: array(str, 200000), enabled: bool }), 'id', 'segments', 'enabled'),
+        reqObj({ id: str, segments: array(str, 200000), enabled: bool }, 'id', 'segments', 'enabled'),
         false,
         async a => {
-          const owner = resolve(a.id), n = FrameSpline.sourceNode(owner) || owner;
-          if (!FrameSpline.isEditable(n))
-            fail('UNSUPPORTED', 'An editable spline is required');
+          const { owner, n } = editableSplineOf(a.id);
           if (!a.segments.length || a.segments.some(id => !n.splineData.segments[id]))
             fail('INVALID_ARGUMENT', 'Choose valid spline segments');
           commit(() => {
@@ -90708,14 +90435,10 @@ function FramePolygonKernel(d){
       );
       register('spline.tangents',
         'Set Soft/Hard/Equal Tangents on explicit authored vertex IDs; uses the UI spline command.',
-        required(obj({
-              id: str, vertices: array(str, 100000), action: choice('soft', 'hard', 'equal')
-            }), 'id', 'vertices', 'action'),
+        reqObj({ id: str, vertices: array(str, 100000), action: choice('soft', 'hard', 'equal') }, 'id', 'vertices', 'action'),
         false,
         async a => {
-          const owner = resolve(a.id), n = FrameSpline.sourceNode(owner) || owner;
-          if (!FrameSpline.isEditable(n))
-            fail('UNSUPPORTED', 'An editable spline is required');
+          const { n } = editableSplineOf(a.id);
           for (const v of a.vertices)
             if (!n.splineData.vertices[v])
             fail('INVALID_ARGUMENT', 'Unknown spline vertex');
@@ -90735,15 +90458,13 @@ function FramePolygonKernel(d){
         setTransformOptions({ coordinates: coordinates || 'world', pivot: false });
         await selectionQueue;
       }
+      const transformIds = nonEmpty(str, 10000);
       register('transform.set',
         'Set Position/Rotation/Size axis. Optional ids target whole objects in world coordinates by default and leave them selected in Object mode with Pivot Edit off; omit ids for the current object/component selection. One native Undo.',
-        required(obj({
-              ids: { ...array(str, 10000), minItems: 1 },
-              channel: choice('position', 'rotation', 'size'),
-              axis: { ...integer, maximum: 2 },
-              value: num,
-              coordinates: choice('world', 'object')
-            }), 'channel', 'axis', 'value'),
+        reqObj({
+            ids: transformIds, channel: choice('position', 'rotation', 'size'),
+            axis: intRange(undefined, 2), value: num, coordinates: choice('world', 'object')
+          }, 'channel', 'axis', 'value'),
         false,
         async a => {
           await targetTransform(a.ids, a.coordinates);
@@ -90769,7 +90490,7 @@ function FramePolygonKernel(d){
       register('transform.apply',
         'Set Position/Rotation/Size in ONE native Undo. Optional ids address whole objects (default World, Object mode, Pivot Edit off) and leave targets selected; otherwise uses current selection. Millimetres/degrees. Size uses initial axes, then rotation, then position. Flat dimensions stay zero.',
         obj({
-            ids: { ...array(str, 10000), minItems: 1 }, position: vector, rotation: vector, size: vector,
+            ids: transformIds, position: vector, rotation: vector, size: vector,
             coordinates: choice('world', 'object')
           }),
         false,
@@ -90837,16 +90558,13 @@ function FramePolygonKernel(d){
       });
       register('transform.setLiveBatch',
         'High-rate non-Undo batch transform update for virtual controllers and live kinematics (mm/degrees). Updates local or world transforms without recording Undo or changing selection.',
-        required(obj({
-              items: {
-                ...array(obj({
-                      id: str, position: vector, rotation: vector, scale: vector,
-                      matrix: { type: 'array', items: num, minItems: 16, maxItems: 16 }
-                    }), 4096),
-                minItems: 1
-              },
-              coordinates: choice('local', 'world')
-            }), 'items'),
+        reqObj({
+            items: nonEmpty(obj({
+                  id: str, position: vector, rotation: vector, scale: vector,
+                  matrix: { ...array(num, 16), minItems: 16 }
+                }), 4096),
+            coordinates: choice('local', 'world')
+          }, 'items'),
         false,
         a => {
         const coords=a.coordinates||'local';
@@ -90894,7 +90612,7 @@ function FramePolygonKernel(d){
       });
       register('measure.gap',
         'Measure signed separation of two parts projected along a world direction. Positive gap separates their projection intervals; negative gap is projection overlap, NOT a collision/distance certificate. Mesh extrema use bounded GPU reductions; curves/plugin helpers use conservative bounds. Does not change selection.',
-        required(obj({ from: str, to: str, direction: vector }), 'from', 'to', 'direction'),
+        reqObj({ from: str, to: str, direction: vector }, 'from', 'to', 'direction'),
         true,
         async a => {
         const from = resolve(a.from), to = resolve(a.to), length = Math.hypot(...a.direction);
@@ -90947,7 +90665,7 @@ function FramePolygonKernel(d){
       });
       register('edit.history',
         'Undo or Redo one normal editor transaction, including metadata and geometry.',
-        required(obj({ action: choice('undo', 'redo') }), 'action'),
+        reqObj({ action: choice('undo', 'redo') }, 'action'),
         false,
         async a => {
           await requestHistory(a.action === 'undo');
@@ -90955,10 +90673,10 @@ function FramePolygonKernel(d){
           return selectionInfo();
         }
       );
-      register('view.windows','Inspect main and additional independent camera instances sharing one live scene and GPU device.',obj({}),true,()=>FrameViewWindows.inspect());
+      register('view.windows','Inspect main and additional independent camera instances sharing one live scene and GPU device.',emptyObj,true,()=>FrameViewWindows.inspect());
       register('view.window',
         'Open an additional independent view from a main view (0..3), or focus/close an additional instance. Opening needs browser popup permission. Main views remain in place.',
-        required(obj({ index: integer, action: choice('open', 'focus', 'close') }), 'index', 'action'),
+        reqObj({ index: integer, action: choice('open', 'focus', 'close') }, 'index', 'action'),
         false,
         a => {
           if (a.action === 'open' ? a.index > 3 : !FrameViewWindows.available(a.index))
@@ -91021,7 +90739,7 @@ function FramePolygonKernel(d){
       );
       register('view.project',
         'Project a world point (or local point on an object) to CSS screen coordinates in the active view.',
-        required(obj({ point: vector, id: str }), 'point'),
+        reqObj({ point: vector, id: str }, 'point'),
         true,
         a => {
           const p = a.id ? FM.point(objectWorld(resolve(a.id).nativeHash), a.point) : a.point;
@@ -91030,21 +90748,19 @@ function FramePolygonKernel(d){
       );
       register('view.pick',
         'Read navigation world-space target under a CSS screen point: native mesh, plugin surface, visible spline or finite XZ guide fallback.',
-        required(obj({ x: num, y: num }), 'x', 'y'),
+        reqObj({ x: num, y: num }, 'x', 'y'),
         true,
         async a => ({ point: await pickWorldPoint(a.x, a.y) })
       );
       register('scene.merge',
         'Merge a same-origin scene URL into the current scene using native import and one Undo.',
-        required(obj({ url: str }), 'url'),
+        reqObj({ url: str }, 'url'),
         false,
         async a => {
-          const u = new URL(a.url, location.href);
-          if (u.origin !== location.origin || !['http:', 'https:'].includes(u.protocol) ||
-              !frameIsModelFile(u.pathname))
+          const u = parseSameOriginURL(a.url, 'Expected same-origin scene URL');
+          if (!frameIsModelFile(u.pathname))
             fail('INVALID_ARGUMENT', 'Expected same-origin scene URL');
-          const r = await fetch(u);
-          if (!r.ok) fail('IO_ERROR', 'HTTP ' + r.status);
+          const r = await fetchChecked(u);
           const roots = await mergeFile(new File([await r.blob()],
               decodeURIComponent(u.pathname.split('/').pop())
             ), { baseURL: u.href });
@@ -91052,14 +90768,6 @@ function FramePolygonKernel(d){
           return { objects: roots.map(h => describe(resolve(h))) };
         }
       );
-      function sceneBase64Bytes(value){
-        try{
-          if(Uint8Array.fromBase64)return Uint8Array.fromBase64(value);
-          const decoded=atob(value),bytes=new Uint8Array(decoded.length);
-          for(let i=0;i<bytes.length;i++)bytes[i]=decoded.charCodeAt(i);
-          return bytes;
-        }catch{fail('INVALID_ARGUMENT','Invalid base64');}
-      }
       register('scene.open',
         'Open an authorized local HASH path through the file host, or a same-origin HASH/OBJ/STL/glTF/GLB/PLY/VTK/3MF/SVG/STEP/DXF URL, or base64 + filename (no inline file-size cap). Replaces the current scene using the normal importer.',
         obj({ path: str, url: { type: 'string' }, base64: { type: 'string' }, name: str }),
@@ -91092,13 +90800,11 @@ function FramePolygonKernel(d){
               await settle();
               return { objects: describeMany(nodes) };
             }
-            if (u.origin !== location.origin || !['http:', 'https:'].includes(u.protocol))
-              fail('INVALID_ARGUMENT', 'Only same-origin scene URLs are supported');
+            parseSameOriginURL(a.url, 'Only same-origin scene URLs are supported');
             baseURL = u.href;
             if (!frameIsModelFile(u.pathname))
               fail('UNSUPPORTED', 'Expected HASH, OBJ, STL, glTF, GLB, PLY, VTK, 3MF, SVG, STEP or DXF');
-            const response = await fetch(u);
-            if (!response.ok) fail('IO_ERROR', 'HTTP ' + response.status);
+            const response = await fetchChecked(u);
             file = new File([await response.blob()], decodeURIComponent(u.pathname.split('/').pop()));
           } else {
             if (!a.name || !frameIsModelFile(a.name))
@@ -91114,7 +90820,7 @@ function FramePolygonKernel(d){
           return { objects: describeMany(nodes) };
         }
       );
-      register('scene.share','Return a portable v1 scene link containing gzip-compressed HASH, without uploading or changing clipboard.',obj({}),true,async()=>({url:await frameShareURL()}));
+      register('scene.share','Return a portable v1 scene link containing gzip-compressed HASH, without uploading or changing clipboard.',emptyObj,true,async()=>({url:await frameShareURL()}));
       register('diagnostics.pixels',
         'Read up to 64 RGBA pixels at active-view CSS coordinates. presentation includes native component hover; SVG overlays are excluded.',
         required(obj({ points: array({ ...array(num, 2), minItems: 2 }, 64), presentation: bool }),
@@ -91183,7 +90889,7 @@ function FramePolygonKernel(d){
         }
       });
 
-      register('scene.file','Inspect the current project file binding, browser permission request and last host receipt.',obj({}),true,()=>frameFileInfo());
+      register('scene.file','Inspect the current project file binding, browser permission request and last host receipt.',emptyObj,true,()=>frameFileInfo());
       register('scene.file.sync',
         'Check the saved project version. A clean scene follows disk changes; a dirty scene retains its draft. Set verify to check the content even if metadata is unchanged.',
         obj({ verify: bool }),
@@ -91192,34 +90898,32 @@ function FramePolygonKernel(d){
       );
       register('scene.file.reload',
         'Replace this draft with the reviewed disk version. Obtain both versions from scene.file first.',
-        required(obj({ baseVersion: str, version: str }), 'baseVersion', 'version'),
+        reqObj({ baseVersion: str, version: str }, 'baseVersion', 'version'),
         false,
         a => FrameProjectFile.sync({ ...a, reload: true })
       );
       register('scene.file.changes',
         'Read saved changes by event cursor, with paged objects and properties. Omit cursor for the latest change.',
-        obj({ offset: integer, limit: { ...integer, minimum: 1, maximum: 1000 }, cursor: integer }),
+        obj({ offset: integer, limit: intRange(1, 1000), cursor: integer }),
         true,
         a => FrameProjectFile.changes(a.offset, a.limit, a.cursor)
       );
       register('scene.file.request',
         'Use the native browser picker for HASH open/saveAs, or renew permission and save. With browser activation it starts immediately; otherwise returns pending with an existing toolbar button target. Inspect scene.file for completion.',
-        required(obj({
-              action: choice('open', 'saveAs', 'save'), name: { type: 'string', maxLength: 255 }
-            }), 'action'),
+        reqObj({ action: choice('open', 'saveAs', 'save'), name: strMax(255) }, 'action'),
         false,
         a => frameRequestFileAccess(a)
       );
-      register('scene.file.cancel','Cancel a pending file request before its native picker starts.',obj({}),false,()=>frameCancelFileRequest());
+      register('scene.file.cancel','Cancel a pending file request before its native picker starts.',emptyObj,false,()=>frameCancelFileRequest());
       register('scene.host.connect',
         'Attach an authorized local filesystem host to this PWA document without reload. Use the URL and ephemeral token printed by tools/file-host.mjs.',
-        required(obj({ url: str, token: str }), 'url', 'token'),
+        reqObj({ url: str, token: str }, 'url', 'token'),
         false,
         a => connectFrameFileHost(a)
       );
       register('scene.host.disconnect',
         'Disconnect this document from its local loopback file host without changing the current scene or file target.',
-        obj({}),
+        emptyObj,
         false,
         async() => {
           if (window.__frameFileHostConnection)
@@ -91230,8 +90934,7 @@ function FramePolygonKernel(d){
         }
       );
       register('scene.save','Save HASH to the current file, or bind an authorized local path. Streams without the inline data limit.',obj({path:str}),false,a=>frameSaveBoundFile(a.path));
-      const exportTransfers=new Map(),exportIds={...array(str,10000),minItems:1};
-      const encodeBase64=bytes=>{const parts=[];for(let i=0;i<bytes.length;i+=16384)parts.push(String.fromCharCode(...bytes.subarray(i,i+16384)));return btoa(parts.join(''));};
+      const exportTransfers=new Map(),exportIds=nonEmpty(str,10000);
       async function exportPartHash(ids){
         await FramePlugins.flush({author:true});await FrameMorph.flush();frameSyncEngineVisibility();await FrameSpline.flush();
         const selectedNodes=refs(ids),all=poseObjects(),wanted=new Set(selectedNodes.flatMap(n=>objectDescendants(n.nativeHash))),rootData=FrameAuthorData.root();
@@ -91487,7 +91190,7 @@ function FramePolygonKernel(d){
       tools.get('scene.export.read').dataOnly=tools.get('scene.export.release').dataOnly=true;
       register('diagnostics.replicas',
         'Inspect shared derived occurrences, triangle counts and placement matrices without geometry readback.',
-        required(obj({ id: str, limit: { ...integer, maximum: 1000 } }), 'id'),
+        reqObj({ id: str, limit: intRange(undefined, 1000) }, 'id'),
         true,
         a => {
           const n = resolve(a.id),
@@ -91543,181 +91246,146 @@ function FramePolygonKernel(d){
         await editSerial;const n=resolve(id);if(n.type==='spline_patch')await FrameSpline.flush(true);
         const m=meshOf(n);if(m?.fastPatch)await ensureFastPatchFullLOD(m);
       }
+      async function withFullLodLock(fn){
+        fastPatchFullLodLocks++;
+        try{return await fn();}
+        finally{fastPatchFullLodLocks=Math.max(0,fastPatchFullLodLocks-1);}
+      }
+      function requireDiagnosticMesh(id){
+        const n=resolve(id),mesh=meshOf(n);
+        if(!mesh)fail('UNSUPPORTED','Object has no mesh');
+        return {n,mesh};
+      }
       register('diagnostics.appearance',
         'Inspect imported UV corners and material polygon sets with explicit bounded GPU readback.',
-        required(obj({ id: str, corners: array(integer, 64), faces: array(integer, 64) }), 'id'),
+        reqObj({ id: str, corners: array(integer, 64), faces: array(integer, 64) }, 'id'),
         true,
-        async a => {
-          fastPatchFullLodLocks++;
-          try {
-            await settleDiagnosticSurface(a.id);
-            const n = resolve(a.id), mesh = meshOf(n);
-            if (!mesh) fail('UNSUPPORTED', 'Object has no mesh');
-            if (a.faces?.some(f => f >= mesh.triangleCount) || a.corners?.some(c => c >= mesh.count))
-              fail('INVALID_ARGUMENT', 'Sample is outside mesh');
-            const uv = importedUV(mesh), result = { uv: null, materials: [] };
-            if (uv) {
-              if (uv.count * 4 > 32 * 1024 * 1024)
-                fail('LIMIT', 'UV readback exceeds 32 MiB');
-              const raw = await nativeReadGPU(renderer, uv.resource, uv.count), values =
-                new Float32Array(raw.buffer);
-              result.uv = {
-                corners: uv.count / 2,
-                sha256: Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', raw)),
-                  v => v.toString(16).padStart(2, '0')
-                ).join(''),
-                samples: (a.corners || []).map(c => ({ corner: c,
-                      value: Array.from(values.subarray(c * 2, c * 2 + 2))
-                    }))
-              };
-            }
-            for (const tag of n.tags.filter(t => t.kind === 'material')) {
-              const set = tag.mask && polygonSet(tag.mask);
-              let bits = null, count = mesh.triangleCount;
-              if (set) {
-                if (set.count * 4 > 32 * 1024 * 1024)
-                  fail('LIMIT', 'Material mask readback exceeds 32 MiB');
-                bits = new Uint32Array((await nativeReadGPU(renderer, set.resource, set.count)).buffer);
-                count = 0;
-                for (let x of bits) {
-                  x = x - ((x >>> 1) & 0x55555555);
-                  x = (x & 0x33333333) + ((x >>> 2) & 0x33333333);
-                  count += (((x + (x >>> 4)) & 0x0f0f0f0f) * 0x01010101) >>> 24;
-                }
-              }
-              result.materials.push({
-                  tag: tag.uid,
-                  material: materials[tag.material || 0]?.uid,
-                  triangles: count,
-                  samples: (a.faces || []).map(f => ({ face: f,
-                        selected: !bits || !!(bits[f >> 5] >> (f & 31) & 1)
-                      }))
-                });
-            }
-            return result;
-          } finally {
-            fastPatchFullLodLocks = Math.max(0, fastPatchFullLodLocks - 1);
+        a => withFullLodLock(async () => {
+          await settleDiagnosticSurface(a.id);
+          const { n, mesh } = requireDiagnosticMesh(a.id);
+          if (a.faces?.some(f => f >= mesh.triangleCount) || a.corners?.some(c => c >= mesh.count))
+            fail('INVALID_ARGUMENT', 'Sample is outside mesh');
+          const uv = importedUV(mesh), result = { uv: null, materials: [] };
+          if (uv) {
+            if (uv.count * 4 > 32 * 1024 * 1024)
+              fail('LIMIT', 'UV readback exceeds 32 MiB');
+            const raw = await nativeReadGPU(renderer, uv.resource, uv.count), values = new Float32Array(raw.buffer);
+            result.uv = {
+              corners: uv.count / 2,
+              sha256: await sha256Hex(raw),
+              samples: (a.corners || []).map(c => ({ corner: c, value: Array.from(values.subarray(c * 2, c * 2 + 2)) }))
+            };
           }
-        }
+          for (const tag of n.tags.filter(t => t.kind === 'material')) {
+            const set = tag.mask && polygonSet(tag.mask);
+            let bits = null, count = mesh.triangleCount;
+            if (set) {
+              if (set.count * 4 > 32 * 1024 * 1024)
+                fail('LIMIT', 'Material mask readback exceeds 32 MiB');
+              bits = new Uint32Array((await nativeReadGPU(renderer, set.resource, set.count)).buffer);
+              count = 0;
+              for (let x of bits) {
+                x = x - ((x >>> 1) & 0x55555555);
+                x = (x & 0x33333333) + ((x >>> 2) & 0x33333333);
+                count += (((x + (x >>> 4)) & 0x0f0f0f0f) * 0x01010101) >>> 24;
+              }
+            }
+            result.materials.push({
+                tag: tag.uid,
+                material: materials[tag.material || 0]?.uid,
+                triangles: count,
+                samples: (a.faces || []).map(f => ({ face: f, selected: !bits || !!(bits[f >> 5] >> (f & 31) & 1) }))
+              });
+          }
+          return result;
+        })
       );
       register('diagnostics.mesh',
         'Explicit geometry validation/digest (up to 32 MiB readback), or lightweight mesh summary.',
-        required(obj({ id: str, geometry: bool, cells: array(integer, 64), volumeOrigin: vector }), 'id'),
+        reqObj({ id: str, geometry: bool, cells: array(integer, 64), volumeOrigin: vector }, 'id'),
         true,
         async a => {
         if(a.geometry||a.cells?.length)await settleDiagnosticSurface(a.id);
-        const read = editSerial.then(async() => {
-            fastPatchFullLodLocks++;
-            try {
-              const n = resolve(a.id), m = meshOf(n);
-              if (!m) fail('UNSUPPORTED', 'Object has no mesh');
-              if ((a.geometry || a.cells?.length) && m.fastPatch)
-                await ensureFastPatchFullLOD(m);
-              const vCount = m.vertexCount, iCount = m.count, posBuf = m.positions,
-                idxBuf = m.indices,
-                result = { ...describe(n).mesh, bounds: { min: m.boundsMin, max: m.boundsMax } };
-              if (a.geometry || a.cells?.length) {
-                if ((vCount * 3 + iCount) * 4 > 32 * 1024 * 1024)
-                  fail('LIMIT', 'Geometry digest exceeds 32 MiB');
-                const positions = await nativeReadGPU(renderer, posBuf, vCount * 3),
-                  indices = await nativeReadGPU(renderer, idxBuf, iCount),
-                  p = new Float32Array(positions.buffer, positions.byteOffset, vCount * 3),
-                  ix = new Uint32Array(indices.buffer, indices.byteOffset, iCount),
-                  digest = async bytes => Array.from(new Uint8Array(
-                    await crypto.subtle.digest('SHA-256', bytes)
-                  ), v => v.toString(16).padStart(2, '0')).join('');
-                result.finite = p.every(Number.isFinite);
-                result.indicesValid = ix.every(i => i < vCount);
-          if (result.finite && result.indicesValid) {
-            let volume = 0, correction = 0;
-            const origin = a.volumeOrigin || [p[0], p[1], p[2]];
-            for (let i = 0; i < ix.length; i += 3) {
-              const a = ix[i] * 3, b = ix[i + 1] * 3, c = ix[i + 2] * 3, ax = p[a] - origin[0],
-                ay = p[a + 1] - origin[1], az = p[a + 2] - origin[2], bx = p[b] - origin[0],
-                by = p[b + 1] - origin[1], bz = p[b + 2] - origin[2], cx = p[c] - origin[0],
-                cy = p[c + 1] - origin[1], cz = p[c + 2] - origin[2],
-                v = (ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx)) / 6 - correction,
-                next = volume + v;
-              correction = (next - volume) - v;
-              volume = next;
+        const read = editSerial.then(() => withFullLodLock(async () => {
+          const { n, mesh: m } = requireDiagnosticMesh(a.id);
+          if ((a.geometry || a.cells?.length) && m.fastPatch)
+            await ensureFastPatchFullLOD(m);
+          const vCount = m.vertexCount, iCount = m.count, posBuf = m.positions, idxBuf = m.indices,
+            result = { ...describe(n).mesh, bounds: { min: m.boundsMin, max: m.boundsMax } };
+          if (a.geometry || a.cells?.length) {
+            if ((vCount * 3 + iCount) * 4 > 32 * 1024 * 1024)
+              fail('LIMIT', 'Geometry digest exceeds 32 MiB');
+            const positions = await nativeReadGPU(renderer, posBuf, vCount * 3),
+              indices = await nativeReadGPU(renderer, idxBuf, iCount),
+              p = new Float32Array(positions.buffer, positions.byteOffset, vCount * 3),
+              ix = new Uint32Array(indices.buffer, indices.byteOffset, iCount);
+            result.finite = p.every(Number.isFinite);
+            result.indicesValid = ix.every(i => i < vCount);
+            if (result.finite && result.indicesValid) {
+              let volume = 0, correction = 0;
+              const origin = a.volumeOrigin || [p[0], p[1], p[2]];
+              for (let i = 0; i < ix.length; i += 3) {
+                const a = ix[i] * 3, b = ix[i + 1] * 3, c = ix[i + 2] * 3, ax = p[a] - origin[0],
+                  ay = p[a + 1] - origin[1], az = p[a + 2] - origin[2], bx = p[b] - origin[0],
+                  by = p[b + 1] - origin[1], bz = p[b + 2] - origin[2], cx = p[c] - origin[0],
+                  cy = p[c + 1] - origin[1], cz = p[c + 2] - origin[2],
+                  v = (ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx)) / 6 - correction,
+                  next = volume + v;
+                correction = (next - volume) - v;
+                volume = next;
+              }
+              result.signedVolume = volume;
             }
-            result.signedVolume = volume;
+            result.positionsSHA256 = await sha256Hex(positions);
+            result.indicesSHA256 = await sha256Hex(indices);
+            if (a.cells) {
+              if (!m.splineGenerated || !m.splineCells || a.cells.some(i => !m.splineCells[i]))
+                fail('INVALID_ARGUMENT', 'Cells require valid general spline surface cell IDs');
+              result.cells = await Promise.all(a.cells.map(async id => {
+                    const [start, count] = m.splineCells[id];
+                    return { id, vertices: count, positionsSHA256: await sha256Hex(positions.subarray(start * 12, (start + count) * 12)) };
+                  }));
+            }
           }
-          result.positionsSHA256 = await digest(positions);
-          result.indicesSHA256 = await digest(indices);
-          if (a.cells) {
-            if (!m.splineGenerated || !m.splineCells || a.cells.some(i => !m.splineCells[i]))
-              fail('INVALID_ARGUMENT', 'Cells require valid general spline surface cell IDs');
-            result.cells = await Promise.all(a.cells.map(async id => {
-                  const [start, count] = m.splineCells[id];
-                  return {
-                    id, vertices: count,
-                    positionsSHA256: await digest(positions.subarray(start * 12, (start + count) * 12))
-                  };
-                }));
+          return result;
+        }));
+        editSerial = read.catch(() => {});
+        return read;
+      });
+      register('diagnostics.normals','Inspect native shading aliases and sampled corner normals (up to 32 MiB temporary GPU readback).',reqObj({id:str,corners:array(integer,64)},'id'),true,a=>withFullLodLock(async()=>{
+        await settleDiagnosticSurface(a.id);
+        await flushCreasePolicies();
+        const {mesh}=requireDiagnosticMesh(a.id);
+        if(a.corners?.some(c=>c>=mesh.count))fail('INVALID_ARGUMENT','Corner is outside mesh');
+        const parts=mesh.parts||[mesh],bytes=(mesh.count*2+parts.reduce((sum,p)=>sum+p.normalCount*2,0))*4;if(bytes>32*1024*1024)fail('LIMIT','Normal readback exceeds 32 MiB');
+        const indices=new Uint32Array((await nativeReadGPU(renderer,mesh.indices,mesh.count)).buffer),
+          result={records:mesh.normalCount,corners:mesh.count,invalidAliases:0,logicalVertexMismatches:0,samples:[]},
+          samples=new Set(a.corners||[]);
+        const snorm=x=>Math.max(-1,(x<<16>>16)/32767),decode=bits=>{
+          let x=snorm(bits&65535),y=snorm(bits>>>16),z=1-Math.abs(x)-Math.abs(y);
+          if(z<0){const a=x;x=(1-Math.abs(y))*(a>=0?1:-1);y=(1-Math.abs(a))*(y>=0?1:-1);}
+          const length=Math.hypot(x,y,z)||1;return [x/length,y/length,z/length];
+        };
+        for(const part of parts){
+          const aliases=new Uint32Array((await nativeReadGPU(renderer,part.renderIndices,part.count)).buffer),
+            records=new Uint32Array((await nativeReadGPU(renderer,part.normals,part.normalCount*2)).buffer),
+            start=(part.faceStart||0)*3;
+          for(let i=0;i<part.count;i++){
+            const alias=aliases[i],corner=start+i;
+            if(alias>=part.normalCount){result.invalidAliases++;continue;}
+            const vertex=records[alias*2];
+            if(vertex!==indices[corner])result.logicalVertexMismatches++;
+            if(samples.has(corner))result.samples.push({corner,vertex,normal:decode(records[alias*2+1])});
           }
         }
         return result;
-      } finally {
-        fastPatchFullLodLocks = Math.max(0, fastPatchFullLodLocks - 1);
-      }
-    });
-  editSerial = read.catch(() => {});
-  return read;
-});
-      register('diagnostics.normals','Inspect native shading aliases and sampled corner normals (up to 32 MiB temporary GPU readback).',required(obj({id:str,corners:array(integer,64)}),'id'),true,async a=>{
-        fastPatchFullLodLocks++;
-        try {
-          await settleDiagnosticSurface(a.id);
-          await flushCreasePolicies();
-          const mesh = meshOf(resolve(a.id));
-          if (!mesh) fail('UNSUPPORTED', 'Object has no mesh');
-          if (a.corners?.some(c => c >= mesh.count))
-            fail('INVALID_ARGUMENT', 'Corner is outside mesh');
-        const parts=mesh.parts||[mesh],bytes=(mesh.count*2+parts.reduce((sum,p)=>sum+p.normalCount*2,0))*4;if(bytes>32*1024*1024)fail('LIMIT','Normal readback exceeds 32 MiB');
-        const indices = new Uint32Array((await nativeReadGPU(renderer, mesh.indices, mesh.count)).buffer),
-          result = {
-          records: mesh.normalCount, corners: mesh.count, invalidAliases: 0, logicalVertexMismatches: 0,
-          samples: []
-        }, samples = new Set(a.corners || []);
-        const snorm = x => Math.max(-1, (x << 16 >> 16) / 32767),
-          decode = bits => {
-          let x = snorm(bits & 65535), y = snorm(bits >>> 16), z = 1 - Math.abs(x) - Math.abs(y);
-          if (z < 0) {
-            const a = x;
-            x = (1 - Math.abs(y)) * (a >= 0 ? 1 : -1);
-            y = (1 - Math.abs(a)) * (y >= 0 ? 1 : -1);
-          }
-          const length = Math.hypot(x, y, z) || 1;
-          return [x / length, y / length, z / length];
-        };
-        for (const part of parts) {
-          const aliases = new Uint32Array((await nativeReadGPU(renderer, part.renderIndices, part.count)).buffer),
-            records = new Uint32Array((await nativeReadGPU(renderer, part.normals, part.normalCount * 2)).buffer),
-            start = (part.faceStart || 0) * 3;
-          for (let i = 0; i < part.count; i++) {
-            const alias = aliases[i], corner = start + i;
-            if (alias >= part.normalCount) {
-              result.invalidAliases++;
-              continue;
-            }
-            const vertex = records[alias * 2];
-            if (vertex !== indices[corner]) result.logicalVertexMismatches++;
-            if (samples.has(corner))
-              result.samples.push({ corner, vertex, normal: decode(records[alias * 2 + 1]) });
-          }
-        }
-        return result;}finally{fastPatchFullLodLocks=Math.max(0,fastPatchFullLodLocks-1);}
-      });
+      }));
       register('mesh.create',
         'Create explicit triangle geometry in millimetres; storage auto/buffer or texture-backed. For large assets use scene.open.',
-        required(obj({
-              name: str,
-              vertices: array(num, 750000),
-              indices: array(integer, 1500000),
-              storage: choice('auto', 'texture'),
-              creaseAngle: { ...num, minimum: 0, maximum: 180 }
-            }), 'vertices', 'indices'),
+        reqObj({
+            name: str, vertices: array(num, 750000), indices: array(integer, 1500000),
+            storage: choice('auto', 'texture'), creaseAngle: numRange(0, 180)
+          }, 'vertices', 'indices'),
         false,
         async a => {
         if (!a.vertices.length || a.vertices.length % 3 || !a.indices.length || a.indices.length % 3)
@@ -91764,7 +91432,7 @@ function FramePolygonKernel(d){
       });
       register('diagnostics.frame',
         'Render frames and collect CPU/GPU timing; no selection or scene changes.',
-        obj({ frames: { ...integer, minimum: 1, maximum: 120 } }),
+        obj({ frames: intRange(1, 120) }),
         true,
         async a => {
           const frames = [];
@@ -91814,12 +91482,21 @@ function FramePolygonKernel(d){
           sessionGuard?.();
           return copy(await tool.run(input, null, { bridgeGuard, sessionGuard, signal }));
         }
+        const checkNoNativeIO = () => { if (nativeIOBusy) fail('BUSY', 'Finish the native file operation first'); };
+        const checkDocReady = () => {
+          if (tool.authoringData && (!scene || FrameAuthorData.ready === false) ||
+              scene && FrameAuthorData.ready === false && !['scene.new', 'scene.open'].includes(name))
+            fail('NOT_READY', 'Native authoring document is not installed');
+        };
+        const checkAuthorIdle = () => {
+          if (tool.authoringData && (FrameAuthorData.busy || undoBusy || frameUITransaction ||
+                numericSession || treeGesture || api.transforming || heldPointers.size || boxDrag || drag))
+            fail('BUSY', 'Finish native authoring work first');
+        };
         if (tool.authoringData && (!scene || FrameAuthorData.ready === false))
           fail('NOT_READY', 'Native authoring document is not installed');
-        if (nativeIOBusy && !bridgeGuard)
-          fail('BUSY', 'Finish the native file operation first');
-        if (scene && FrameAuthorData.ready === false && !['scene.new', 'scene.open'].includes(name))
-          fail('NOT_READY', 'Native authoring document is not installed');
+        if (!bridgeGuard) checkNoNativeIO();
+        checkDocReady();
         if (name === 'animation.pause') stop();
         let interruption;
         if (name === 'render.stop' && renderExportJob) {
@@ -91833,61 +91510,45 @@ function FramePolygonKernel(d){
             interruption = operation.interrupt(n.nativeHash, input.args || {});
           }
         }
+        const allowGesture = name === 'view.window' && input.action === 'close' ||
+          tool.annotations.readOnlyHint && !['scene.share', 'scene.export'].includes(name);
+        const replaceCommands = ['scene.new', 'scene.open', 'scene.file.sync', 'scene.file.reload'];
         const execute = async seal => {
           bridgeGuard?.();
           sessionGuard?.();
-          if (nativeIOBusy) fail('BUSY', 'Finish the native file operation first');
-          if (tool.authoringData && (FrameAuthorData.busy || undoBusy ||
-                frameUITransaction || numericSession || treeGesture ||
-                api.transforming || heldPointers.size || boxDrag || drag))
-            fail('BUSY', 'Finish native authoring work first');
-          if ([
-              'scene.new', 'scene.open', 'scene.merge', 'scene.share', 'scene.export', 'scene.save',
-              'scene.saveAs'
-            ].includes(name))
+          checkNoNativeIO();
+          checkAuthorIdle();
+          if (['scene.new', 'scene.open', 'scene.merge', 'scene.share', 'scene.export', 'scene.save', 'scene.saveAs'].includes(name))
             await settleDocument(name === 'scene.new' || name === 'scene.open');
           else if (!tool.dataOnly)
-            await settle(name === 'view.window' && input.action === 'close' ||
-                tool.annotations.readOnlyHint && !['scene.share', 'scene.export'].includes(name));
-          if (nativeIOBusy) fail('BUSY', 'Finish the native file operation first');
+            await settle(allowGesture);
+          checkNoNativeIO();
           bridgeGuard?.();
           sessionGuard?.();
           if (seal) await seal();
-          if (nativeIOBusy) fail('BUSY', 'Finish the native file operation first');
-          if (scene && FrameAuthorData.ready === false && !['scene.new', 'scene.open'].includes(name))
-            fail('NOT_READY', 'Native authoring document is not installed');
-          if (tool.authoringData && (!scene || FrameAuthorData.ready === false))
-            fail('NOT_READY', 'Native authoring document is not installed');
-          if (tool.authoringData && (FrameAuthorData.busy || undoBusy ||
-                frameUITransaction || numericSession || treeGesture ||
-                api.transforming || heldPointers.size || boxDrag || drag))
-            fail('BUSY', 'Finish native authoring work first');
+          checkNoNativeIO();
+          checkDocReady();
+          checkAuthorIdle();
           const id = ++sequence;
           window.dispatchEvent(new CustomEvent('frame-ai-call', { detail: { id, name, state: 'start' } }));
           let value, handlerCompleted = false;
           try {
             sessionGuard?.();
-            value = await tool.run(input, interruption,
-              {
+            value = await tool.run(input, interruption, {
                 bridgeGuard, sessionGuard,
                 signal: name === 'scene.export' || name === 'scene.saveAs' ? signal : null
-              }
-            );
+              });
             handlerCompleted = true;
-            if (!tool.dataOnly)
-              await settle(name === 'view.window' && input.action === 'close' ||
-                  tool.annotations.readOnlyHint && !['scene.share', 'scene.export'].includes(name));
+            if (!tool.dataOnly) await settle(allowGesture);
             const result = copy(value ?? null);
-            window.dispatchEvent(new CustomEvent('frame-ai-call',
-                { detail: { id, name, state: 'complete' } }
-              ));
+            window.dispatchEvent(new CustomEvent('frame-ai-call', { detail: { id, name, state: 'complete' } }));
             return result;
           } catch (error) {
             if (tool.authoringData && !tool.dataOnly && handlerCompleted)
               error = Object.assign(new Error('Authoring operation completed before settlement failed; reread current state before retrying: ' +
                     (error.message || String(error)), { cause: error }),
-              { code: 'AUTHORING_POST_SETTLE_FAILED', completed: true, receipt: copy(value ?? null) }
-            );
+                { code: 'AUTHORING_POST_SETTLE_FAILED', completed: true, receipt: copy(value ?? null) }
+              );
             if (typeof error.code !== 'string') {
               const wrapped = new Error(error.message || String(error), { cause: error });
               wrapped.code = 'COMMAND_FAILED';
@@ -91900,18 +91561,11 @@ function FramePolygonKernel(d){
             throw error;
           }
         };
-        return admitted ? execute() : enqueueCommand(execute,
-          {
-            documentation: ['scene.new', 'scene.open', 'scene.file.sync', 'scene.file.reload'].includes(
-              name
-            ) || name === 'api.batch' && input.commands.some(
-              c => ['scene.new', 'scene.open', 'scene.file.sync', 'scene.file.reload'].includes(c.name)
-            ) ? 'replace' : [
-              'scene.share', 'scene.export', 'scene.save', 'scene.saveAs', 'api.batch'
-            ].includes(name) ? 'save' : null,
+        return admitted ? execute() : enqueueCommand(execute, {
+            documentation: replaceCommands.includes(name) || name === 'api.batch' && input.commands.some(c => replaceCommands.includes(c.name)) ?
+              'replace' : ['scene.share', 'scene.export', 'scene.save', 'scene.saveAs', 'api.batch'].includes(name) ? 'save' : null,
             bridge: !!bridgeGuard
-          }
-        );
+          });
       }
       const collaboration = createFrameCollaboration({
           getDocument: () => ({
@@ -91922,64 +91576,56 @@ function FramePolygonKernel(d){
           invoke: (name, args, guard) => call(name, args, null, guard),
           key: frameValueKey
         });
-      const participantId = { type: 'string', maxLength: 64 }, requestId = { type: 'string', maxLength: 128 },
-        taskText = { type: 'string', maxLength: 4096 },
-        ttlSeconds = { ...integer, minimum: 1, maximum: 86400 },
-        paging = { offset: integer, limit: { ...integer, minimum: 1, maximum: 1000 } };
+      const participantId = strMax(64), requestId = strMax(128), taskText = str, participantName = strMax(256),
+        ttlSeconds = intRange(1, 86400), claimIds = nonEmpty(str, 1000),
+        paging = { offset: integer, limit: intRange(1, 1000) };
       const coordination=(name,description,schema,readOnly,run)=>{register(name,description,schema,readOnly,run);tools.get(name).coordination=true;};
       coordination('scene.file.wait',
         'Wait for a saved project or linked-file change after a cursor from scene.file. Returns immediately on a missed update and releases the editor while waiting.',
-        required(obj({ after: integer, timeoutMs: { ...integer, maximum: 60000 } }), 'after'),
+        reqObj({ after: integer, timeoutMs: intRange(undefined, 60000) }, 'after'),
         true,
         (a, _, context) => FrameProjectFile.wait(a.after, a.timeoutMs ?? 30000, context.signal)
       );
       coordination('collab.join',
         'Join this Frame page as a chat/agent. Presence, notes and messages are ephemeral and advisory; no objects are locked. Keep the returned participant ID for later calls.',
-        required(obj({ name: { type: 'string', maxLength: 256 }, task: taskText, ttlSeconds }), 'name'),
+        reqObj({ name: participantName, task: taskText, ttlSeconds }, 'name'),
         false,
         a => collaboration.join(a)
       );
       coordination('collab.update',
         'Heartbeat or update participant/task. Attributed requests also renew presence. Default idle expiry is 30 minutes; active requests do not expire.',
-        required(obj({
-              session: participantId, name: { type: 'string', maxLength: 256 }, task: taskText, ttlSeconds
-            }), 'session'),
+        reqObj({ session: participantId, name: participantName, task: taskText, ttlSeconds }, 'session'),
         false,
         a => collaboration.update(a)
       );
       coordination('collab.leave',
         'Leave and remove this participant\'s advisory notes. Queued requests recheck presence; already admitted effects are not rolled back. Safe to repeat.',
-        required(obj({ session: participantId }), 'session'),
+        reqObj({ session: participantId }, 'session'),
         false,
         a => collaboration.leave(a)
       );
       coordination('collab.participants','List active chats/tasks, current document token and coordination policy without waiting for native GPU/editor work.',obj(paging),true,a=>collaboration.participants(a));
       coordination('collab.claims',
         'List advisory work notes. Optional ids filter overlapping hierarchy scopes; shared materials/Instance sources outside the hierarchy require separate notes.',
-        obj({
-            ...paging, session: participantId, ids: { ...array(str, 1000), minItems: 1 }, descendants: bool
-          }),
+        obj({ ...paging, session: participantId, ids: claimIds, descendants: bool }),
         true,
         a => collaboration.listClaims(a)
       );
       coordination('collab.claim',
         'Mark native objects/groups (or scene) as your working scope. Descendants are included by default. Overlaps are returned as information and always allowed; claims never block native/UI edits.',
-        required(obj({
-              session: participantId, ids: { ...array(str, 1000), minItems: 1 }, task: taskText,
-              descendants: bool
-            }), 'session', 'ids'),
+        reqObj({ session: participantId, ids: claimIds, task: taskText, descendants: bool }, 'session', 'ids'),
         false,
         a => collaboration.claim(a)
       );
       coordination('collab.release',
         'Release one of your work notes, or all when claim is omitted. No scene/history changes.',
-        required(obj({ session: participantId, claim: participantId }), 'session'),
+        reqObj({ session: participantId, claim: participantId }, 'session'),
         false,
         a => collaboration.release(a)
       );
       coordination('collab.message',
         'Publish a coordination message, optionally addressed to another participant. Messages are public within this page; read them through collab.events.',
-        required(obj({ session: participantId, to: participantId, text: taskText }), 'session', 'text'),
+        reqObj({ session: participantId, to: participantId, text: taskText }, 'session', 'text'),
         false,
         a => collaboration.message(a)
       );
@@ -91991,20 +91637,16 @@ function FramePolygonKernel(d){
       );
       coordination('collab.run',
         'Run one native command or api.batch with participant attribution and a unique request ID. Repeating identical arguments returns its receipt without executing again. Optional document/expected pins reject stale work. Result retention is bounded; expired result payloads never cause re-execution. Check state and batch partial results.',
-        required(obj({
-              session: participantId,
-              requestId,
-              name: str,
-              args: anyParams,
-              document: participantId,
-              expected: required(obj({ epoch: str, revision: integer }), 'epoch', 'revision')
-            }), 'session', 'requestId', 'name'),
+        reqObj({
+            session: participantId, requestId, name: str, args: anyParams, document: participantId,
+            expected: reqObj({ epoch: str, revision: integer }, 'epoch', 'revision')
+          }, 'session', 'requestId', 'name'),
         false,
         (a, _, context) => collaboration.run(a, context.sessionGuard)
       );
       coordination('collab.request',
         'Inspect a request, including pending state, without waiting for the native FIFO. Request IDs remain reserved for the participant lifetime; large/old payloads may have resultAvailable:false.',
-        required(obj({ session: participantId, requestId, includeResult: bool }), 'session', 'requestId'),
+        reqObj({ session: participantId, requestId, includeResult: bool }, 'session', 'requestId'),
         true,
         a => collaboration.request(a)
       );

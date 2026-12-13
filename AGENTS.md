@@ -1,7 +1,5 @@
 # Frame
 
-> **Active optimization roadmap:** When the user writes `продолжай с оптимизацией` (or `continue optimization`), read `OPTIMIZATION_PLAN.md` first and execute **only** the next unchecked `[ ]` wave following its protocol.
-
 ## Development
 
 - Core runtime and worker/popup factories live in `index.html` within `<script>` boundaries; plugins live in `plugins/<id>/`. Native WebGPU/WGSL only (no Three.js, WebGL, CDN, or second scene/editor). Reuse kernels/txs/GPU buffers; prioritize large-scene latency and bounded RAM/VRAM; no unrequested compat/migrations.
@@ -16,17 +14,17 @@ Run `node tools/index-map.mjs` (`--json` optional) for live line numbers; never 
 - `1..319` `<style>` (`11..164`) & DOM (`#app`, `#vp`, `#frame-engine-canvas`, panels, dialogs)
 - `320..950` Popup shells (`frame-{control,documentation,viewport,uvedit}-shell`) & clients (`frame-{uvedit-viewer,documentation-editor}`)
 - `951..991` `frame-popup-bootstrap` (exec): sync `?frame-window=viewport|documentation|control|uvedit` pre-SW router
-- `992..19197` Modeling workers: `frame-spline-{kernel,font,worker}` (`FrameSplineKernel`), `frame-geometry-kernel` (`FrameGeometryKernel`), `frame-boolean-worker`
-- `19199..23842` Render/map kernels: `frame-camera-aa`, `frame-bvh-worker`, `frame-pathtracer` (`createFramePathTracer`), `frame-normal-map-kernel`
-- `23843..46751` Main UI & authoring `<script>` (exec):
+- `992..19187` Modeling workers: `frame-spline-{kernel,font,worker}` (`FrameSplineKernel`), `frame-geometry-kernel` (`FrameGeometryKernel`), `frame-boolean-worker`
+- `19189..23832` Render/map kernels: `frame-camera-aa`, `frame-bvh-worker`, `frame-pathtracer` (`createFramePathTracer`), `frame-normal-map-kernel`
+- `23833..46670` Main UI & authoring `<script>` (exec):
   - Packaging/HASH: `createFrameHTMLPackage`, `FrameHash`/`FrameValue`, `FrameNormalMaps`, `frameObjectPalette`, `NUMERIC_CONSTANTS`
   - Anim/Curves: `frameChannels`, `frameEvaluateAnimation`, `frameAnimationTransaction`, `CURVE_GIZMO`, `frameCurves*`
   - Windows/Plants/Tree: `framePopupDocumentURL`, `createFrameDocumentationGeometry`, `installDocumentationWindow`, `FrameViewWindows`, `FramePlants`, `frameReadHierarchy`
   - Plugins/Programs: `FramePlugin{Records,Tags}`, `Frame{AuthorData,Parameters,Fields,Documentation,UVWindow,Plugins,SceneControl,ScenePrograms}`
   - UI/Files: `frameTrimUIUndo`, `render{Tree,Attributes,Materials}`, `bindNumber`, `frame{MaterialState,InstallMaterialState,ViewKind,SetSceneFileName,SaveHTML}`, `Frame{ProjectFile,FileSources}`
   - Spline/Morph: `FrameGeometry`, `FrameMorph{Math,}`, `window.FrameSpline{Physics,}`
-- `46769..50410` Unite & Patch: `frame-unite-{wasm,worker,wgsl,filter,restore-wgsl,qef-wgsl,relax-wgsl}`, `frame-fast-patch-wgsl`
-- `50411..92564` `frame-native-engine` (exec):
+- `46689..50329` Unite & Patch: `frame-unite-{wasm,worker,wgsl,filter,restore-wgsl,qef-wgsl,relax-wgsl}`, `frame-fast-patch-wgsl`
+- `50330..92206` `frame-native-engine` (exec):
   - Core: `Frame{WasmCore,Unite}`, `window.frameEngine`, `initializeCreaseSettings`, `writePoseUniform`, `evaluateBoolean`, `flushCameraGeometry`
   - Render/Pick: `withRenderMaterials`, tiered atlas, `GPURenderBundle`s, `draw{NativeSurfaceLines,ReplicaBatches}`, `renderFrameNow`, `createRayPick`, `pickWorldPoint`
   - History/Input/Replicas: `{undo,redo}Edit`, `drawGizmo`, `selectObjects`, `syncReplicas`
