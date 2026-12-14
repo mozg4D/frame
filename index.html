@@ -6,7 +6,7 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-version" content="2026 14 dec 04:10">
+<meta name="frame-version" content="2026 14 dec 04:25">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -25416,7 +25416,7 @@ function frameWriteAttribute(h, path, value) {
       for(const [k,value]of Object.entries(FramePlugins.parameterPatch(target,{[key]:v})))if(k===key||!frameGetTrack(target.id,'param:'+k)?.keys.size)container[k]=value;
       if(auto)target.name=hardwareName(target);window.frameEngine?.requestLibrary();
     }
-  }else container[key]=next;}
+  }else{container[key]=next;if(key==='mode')frameEvaluateAnimation._morphCache=null;}}
 function frameDescriptor(h, path, extra = {}) {
   const target = frameTarget(h);
   if (!target || FramePlugins.dispatch('forbidAnimation', target, path))
@@ -25472,19 +25472,63 @@ function frameEvaluateAnimation(frame, loopWrap = false) {
     for (const [path, t] of tracks)
     if (!path.startsWith('pose:') && frameTarget(h) && t.keys.size)
     frameWriteAttribute(h, path, frameSampleRaw(t, frame));
-  for (const n of nodes)
-    if (n.tags.some(t => t.kind === 'morph' && t.params.mode === 'Solve'))
+  let morphOwners;
+  const ad = typeof FrameAuthorData !== 'undefined' ? FrameAuthorData : null,
+    mc = frameEvaluateAnimation._morphCache;
+  if (ad?.epoch && mc && mc.nodes === nodes && mc.len === nodes.length &&
+      mc.epoch === ad.epoch && mc.gen === ad.generation) {
+    morphOwners = mc.list;
+  } else {
+    morphOwners = [];
+    for (let i = 0; i < nodes.length; i++) {
+      const n = nodes[i];
+      if (n.tags.some(t => t.kind === 'morph' && t.params.mode === 'Solve'))
+        morphOwners.push(n);
+    }
+    if (ad?.epoch)
+      frameEvaluateAnimation._morphCache = {
+        nodes, len: nodes.length, epoch: ad.epoch, gen: ad.generation, list: morphOwners
+      };
+  }
+  for (let i = 0; i < morphOwners.length; i++) {
+    const n = morphOwners[i];
     if (!FrameMorph.applyFastSync(n)) FrameMorph.request(n);
+  }
   if (window.FrameSplinePhysics)
     FrameSplinePhysics.onTimelineFrame(frame, loopWrap);
   window.frameEngine?.animationFinish();
   FramePlugins.dispatch('animation', frame);
   syncHUD();
   if (activeTab === 'tabMaterialMgr') syncMaterial();
-  if (!numericSession && (!playing || [...frameChannels.get(current()?.id)?.keys() || []].some(
-        path => !FRAME_TRANSFORM_FIELDS.includes(path) && !frameIsPLAPath(path)
-      )))
-    renderAttributes();
+  if (!numericSession) {
+    if (!playing) renderAttributes();
+    else {
+      const owner = (typeof selectedTag !== 'undefined' && selectedTag ? node(selectedTag.owner) : null) || current(),
+        tracks = owner ? frameChannels.get(owner.id) : null;
+      if (tracks) {
+        let hasAttr = false, needsFull = false;
+        for (const [path, t] of tracks) {
+          if (!t.keys.size || FRAME_TRANSFORM_FIELDS.includes(path) || frameIsPLAPath(path))
+            continue;
+          hasAttr = true;
+          if (t.kind === 'discrete' || owner.type === 'extrude' && path.endsWith('fillet')) {
+            needsFull = true;
+            break;
+          }
+        }
+        if (hasAttr) {
+          const tag = typeof selectedTag !== 'undefined' && selectedTag ?
+            node(selectedTag.owner)?.tags[selectedTag.index] : null,
+            content = typeof $ === 'function' ? $('attrContent') : null;
+          if (!needsFull && content && typeof attributesNumberOwner !== 'undefined' &&
+              owner === attributesNumberOwner && tag === attributesNumberTag && !attributesRefreshPending) {
+            for (const input of content.querySelectorAll('input')) input._sync?.();
+            frameRefreshAnimationUI();
+          } else renderAttributes();
+        }
+      }
+    }
+  }
   frameDrawCurves();
 }
 function frameAnimationTransaction(ds,mutate){
@@ -29983,21 +30027,36 @@ const tagKey=(owner,index)=>owner+':'+index;
 function createFrameNodeLookup(readNodes){
   let table=null;
   function rebuild(list) {
-    const byId = new Map(), byHash = new Map(), slots = new WeakMap();
-    for (let i = 0; i < list.length; i++) {
+    const len = list.length, byId = new Map(), byHash = new Map(), slots = new WeakMap(),
+      owners = new Array(len), ids = new Array(len), hashes = new Array(len);
+    for (let i = 0; i < len; i++) {
       const n = list[i];
+      owners[i] = n;
+      ids[i] = n.id;
+      hashes[i] = n.nativeHash;
       if (!byId.has(n.id)) byId.set(n.id, n);
       if (!byHash.has(n.nativeHash)) byHash.set(n.nativeHash, n);
       slots.set(n, i);
     }
-    return table = { list, count: list.length, byId, byHash, slots };
+    return table = { list, count: len, owners, ids, hashes, byId, byHash, slots };
+  }
+  function stale(list) {
+    const { owners, ids, hashes, count } = table;
+    for (let i = 0; i < count; i++) {
+      const n = list[i];
+      if (n !== owners[i] || n.id !== ids[i] || n.nativeHash !== hashes[i]) return true;
+    }
+    return false;
   }
   return function(value,field='id'){
-    if(value==null&&field==='id')return undefined;const list=readNodes();if(!table||table.list!==list||table.count!==list.length)rebuild(list);
+    if(value==null&&field!=='nativeHash')return undefined;const list=readNodes();if(!table||table.list!==list||table.count!==list.length)rebuild(list);
     const find=()=>field==='nativeHash'?table.byHash.get(value):field===null?table.byId.get(value)||table.byHash.get(value):table.byId.get(value);let n=find();
     // Live owner hashes can change during conversion. A slot check also catches
     // replacement/reordering without relying on unrelated editor generations.
-    if(!n||list[table.slots.get(n)]!==n||(field===null?n.id!==value&&n.nativeHash!==value:n[field]!==value)){rebuild(list);n=find();}return n;
+    if(n){
+      if(list[table.slots.get(n)]!==n||(field===null?n.id!==value&&n.nativeHash!==value:n[field]!==value)){rebuild(list);n=find();}
+    }else if(stale(list)){rebuild(list);n=find();}
+    return n;
   };
 }
 const frameLookupNode=createFrameNodeLookup(()=>nodes);
@@ -32558,7 +32617,7 @@ function createSceneProgramRuntime(services) {
   const instances = new Map(), workers = new Map(), jobs = new Map();
   const notifications=[];let notificationScheduled=false,droppedNotifications=0;
   const runtimeId=globalThis.crypto?.randomUUID?.()||(Date.now().toString(36)+'-'+Math.random().toString(36).slice(2));
-  let documentToken = services.getDocument().token, serial = 0, jobSerial = 0, disposed = false, autoPending = false, reconcileScheduled = false;
+  let documentToken = services.getDocument().token, serial = 0, jobSerial = 0, disposed = false;
   const clock = () => performance.now();
   const error = (code, message) => Object.assign(new Error(message), {code});
   const problem = e => ({code:typeof e?.code === 'string' ? e.code : 'PROGRAM_FAILED', message:String(e?.message || e).slice(0,4096)});
@@ -32761,7 +32820,8 @@ function createSceneProgramRuntime(services) {
       pendingWork++;try{const result=await fn.apply(i.hooks,message?[args]:args);assert(i);
       return transfers.get(result)||{value:result,transfer:[]};}finally{pendingWork--;}
     }
-    return {start,stop,invoke,stats:()=>({modules:modules.size,moduleBytes,pendingWork,activations:active.size,resources:[...active.values()].reduce((n,i)=>n+i.cleanups.size,0)})};
+    function clearModules(){modules.clear();moduleBytes=0;}
+    return {start,stop,invoke,clearModules,stats:()=>({modules:modules.size,moduleBytes,pendingWork,activations:active.size,resources:[...active.values()].reduce((n,i)=>n+i.cleanups.size,0)})};
   }
   const main=createRealm({
     guard:key=>{const i=[...instances.values()].find(value=>value.realmKey===key);if(!i)throw error('STALE_INSTANCE','Activation no longer exists');guard(i,false);},
@@ -32894,27 +32954,11 @@ function createSceneProgramRuntime(services) {
       }
     }
   }
-  function admit(control=false){
+  function admit(){
     if(disposed)throw error('RUNTIME_DISPOSED','Scene program runtime is disposed');
-
-
-  }
-  function kickReconcile() {
-    if (!autoPending || reconcileScheduled || disposed) return;
-    reconcileScheduled = true;
-    setTimeout(() => {
-        reconcileScheduled = false;
-        if (disposed) return;
-        autoPending = false;
-        try {
-          reconcile({ reason: 'autostart-capacity' });
-        } catch (e) {
-          notify({ type: 'diagnostic', phase: 'reconcile', error: problem(e) });
-        }
-      }, 0);
   }
   function job(operation,i,run){
-    admit(operation==='stop'||operation==='terminateContext');
+    admit();
     trimJobs();const id='scene-job-'+runtimeId+'-'+(++jobSerial),j={jobId:id,operation,state:'queued',createdAt:clock(),startedAt:null,finishedAt:null,instance:i};jobs.set(id,j);
     setTimeout(()=>{
       if(j.state!=='queued')return;j.state='running';j.startedAt=clock();
@@ -32938,7 +32982,6 @@ function createSceneProgramRuntime(services) {
           j.instance = null;
           trimJobs();
           notify({ type: 'job', jobId: id, operation, state: j.state, error: j.error || null });
-          kickReconcile();
         });
     },0);
     return {jobId:id,operation,state:'queued',owner:i?.owner||null,id:i?.id||null};
@@ -33060,6 +33103,7 @@ function createSceneProgramRuntime(services) {
         retire(i, 'document-changed').catch(e => notify({ type: 'diagnostic', phase: 'cleanup',
             error: problem(e)
           }));
+      main.clearModules();
       instances.clear();
       documentToken = document.token;
     }
@@ -33075,14 +33119,12 @@ function createSceneProgramRuntime(services) {
       else if(!i.live&&i.desired&&['dependency-unavailable','descriptor-changed','native-not-ready'].includes(i.reason)&&available(plan))restartPlans.push(plan);
     }
     const receipts=[];
-    for(const p of restartPlans){try{receipts.push(start(p));}catch(e){if(e.code==='JOB_LIMIT')autoPending=true;else notify({type:'diagnostic',phase:'reconcile',error:problem(e)});}}
+    for(const p of restartPlans){try{receipts.push(start(p));}catch(e){notify({type:'diagnostic',phase:'reconcile',error:problem(e)});}}
     for (const p of plans) {
       if (p.start === 'ready' && available(p) && !instances.has(keyOf(p))) {
         try {
           receipts.push(start(p)); } catch (e) {
-          if (e.code === 'JOB_LIMIT') autoPending = true;
-          else
-            notify({
+          notify({
               type: 'diagnostic', phase: 'autostart', owner: p.owner, id: p.id, error: problem(e)
             });
         }
@@ -33125,6 +33167,7 @@ function createSceneProgramRuntime(services) {
           error: problem(e)
         }));
     disposed = true;
+    main.clearModules();
     instances.clear();
     for (const j of jobs.values())
       if (['queued', 'running'].includes(j.state)) {
@@ -33565,17 +33608,22 @@ function checkpoint(before) {
     timeline.restoreFrame = true;
   if (timeline && timeline.total !== timelineTotal)
     timeline.restoreTotal = true;
-  const cameras = old.nodes.filter(n => n.type === 'render' && nodes.some(q =>
-        q.nativeHash === n.nativeHash));
-  if (cameras.length) {
-    const nativeFrames = window.frameEngine?.uiFrames?.();
-    old.preserveCameraFrames = cameras.filter(n => old.nativeFrames?.find(f => f.hash === n.nativeHash)?.navigation !== nativeFrames?.find(
-        f => f.hash === n.nativeHash
-      )?.navigation || frameValueKey(old.nativeFrames?.find(f => f.hash === n.nativeHash)?.matrix) === frameValueKey(
-        nativeFrames?.find(f => f.hash === n.nativeHash)?.matrix
-      )).map(n => n.nativeHash);
+  const oldCameras = old.nodes.filter(n => n.type === 'render');
+  if (oldCameras.length) {
+    const liveHashes = new Set(nodes.map(q => q.nativeHash));
+    const cameras = oldCameras.filter(n => liveHashes.has(n.nativeHash));
+    if (cameras.length) {
+      const nativeFrames = window.frameEngine?.uiFrames?.(),
+        oldByHash = new Map((old.nativeFrames || []).map(f => [f.hash, f])),
+        curByHash = new Map((nativeFrames || []).map(f => [f.hash, f]));
+      old.preserveCameraFrames = cameras.filter(n => {
+        const prev = oldByHash.get(n.nativeHash), cur = curByHash.get(n.nativeHash);
+        return prev?.navigation !== cur?.navigation ||
+          frameValueKey(prev?.matrix) === frameValueKey(cur?.matrix);
+      }).map(n => n.nativeHash);
+    }
   }
-  if (cameras.length || timeline?.restoreFrame || timeline?.restoreTotal)
+  if (old.preserveCameraFrames?.length || timeline?.restoreFrame || timeline?.restoreTotal)
     before = FrameHash.snapshot(old);
   undoStack.push(before);
   if (removedCards) frameTextureRemovalHistory.set(before, removedCards);
@@ -34920,7 +34968,8 @@ function renderAttributes(){
   if(frameCurvesRenderAttributes())return;
   if(!n){content.replaceChildren();return;}
   if(!selectedTag&&(FrameGeometry.bevelAttributes(content,n)||FrameGeometry.attributes(content,n)||window.frameEngine?.polygonAttributes(content,n)))return;
-  if(!selectedTag&&[...selected].some(id=>node(id)?.type!==n.type)){content.replaceChildren();return;}
+  const selectedNodes=!selectedTag&&selected.size>1?[...selected].map(node):null;
+  if(!selectedTag&&(selectedNodes?selectedNodes.some(q=>q?.type!==n.type):[...selected].some(id=>node(id)?.type!==n.type))){content.replaceChildren();return;}
   const values=tag?tag.params:n.params;if(FrameMorph.attributes(content,n,tag))return;
   let fields=tag?tag.kind==='morph'?{...tagDefinitions.morph.fields,...Object.fromEntries(Object.keys(tag.params).filter(k=>k!=='mode').map(k=>[k,0]))}:tagDefinitions[tag.kind].fields:definitions[n.type][2];
   if (!tag && ['nut', 'washer', 'bolt'].includes(n.type) && window.FrameSpline) {
@@ -34931,7 +34980,7 @@ function renderAttributes(){
   }
   if(!tag&&framePolygonCreaseType(n.type)&&!Object.hasOwn(values,frameCreaseAngleKey))values[frameCreaseAngleKey]=frameDefaultCreaseAngle;
   let list=Object.entries(fields).filter(([k])=>tag||n.type!=='render'||k!=='environment image'),html='';
-  const isMixed=key=>!tag&&[...selected].some(id=>node(id)?.params[key]!==values[key]);
+  const isMixed=key=>!tag&&(selectedNodes?selectedNodes.some(q=>q?.params[key]!==values[key]):selected.size===1&&selected.has(n.id)?false:[...selected].some(id=>node(id)?.params[key]!==values[key]));
   const row=key=>fieldRow(key,values[key],fields[key],key,isMixed(key));
   const capRow = () => attrRowHTML('Caps',
     ['start', 'end'].map(end => {
@@ -39091,7 +39140,7 @@ const FrameFileSources=(()=>{
      observed.push(read.dependency);if(read.dependency.digest!==dep.digest)same=false;
     }
     if(same){
-     await ensureChildren(e.token,chain,visited);e.signature=signature;e.dependencies=observed;e.dirty=false;visited.add(e);return;
+     await ensureChildren(e.token,chain,visited);e.signature=signature;e.dependencies=observed;e.lastFullCheck=performance.now();e.dirty=false;visited.add(e);return;
     }
    }
    const definition={descriptor:d,root:FrameHash.newId(),key:d.key};definitions.set(token,definition);const used=new Map(),missing=new Set();
@@ -39134,6 +39183,7 @@ const FrameFileSources=(()=>{
    e.folderGrant = null;
    e.waitingGrant = null;
    e.permissionDenied = false;
+   e.lastFullCheck = performance.now();
    e.dirty = false;
    visited.add(e);
    frameSyncEngineVisibility();FrameSpline.request();await FrameSpline.flush();await window.frameEngine.replicaQueue;
@@ -39215,10 +39265,12 @@ const FrameFileSources=(()=>{
        if (e.waitingGrant && e.waitingGrant.row === picked.get(e.descriptor.mount) &&
            e.waitingGrant.signature === signature)
          continue;
-       let dirty = e.dirty || signature === null || signature !== e.signature;
+       const now = performance.now(),
+         unvalidatedStale = (stamp, prev) => stamp === null && (prev !== null || force || now - (e.lastFullCheck || 0) >= 30000);
+       let dirty = e.dirty || unvalidatedStale(signature, e.signature) || signature !== null && signature !== e.signature;
        for (const resource of e.dependencies) {
          const stamp = await metadata(resource.descriptor);
-         if (stamp === null || stamp !== resource.signature)
+         if (unvalidatedStale(stamp, resource.signature) || stamp !== null && stamp !== resource.signature)
            dirty = true;
        }
        if (dirty) {
@@ -40316,10 +40368,9 @@ FrameViewWindows.onWindow('frame-engine-scene',e=>{
   frameRestoreChannels(global.materials);
   const mapping = new Map(), slots = frameUIMaterialSlots();
   const authored=e.detail.objects;
-  // Plain Nulls have no restore side effects. Keep reverse creation for stable
-  // local IDs, but append then reverse once instead of shifting every prefix.
-  // A create observer must continue seeing the legacy prefix and order.
-  const append=authored.every(o=>o.type===0&&!o.spline&&!o.authoring&&!o.tags?.length)&&!FramePlugins.hooks().some(h=>h.created!=null);
+  // Keep reverse creation for stable local IDs, but append then reverse once
+  // instead of O(N^2) prefix shifts whenever no plugin created observer is active.
+  const append=!FramePlugins.hooks().some(h=>h.created!=null);
   for (let i = authored.length - 1; i >= 0; i--) {
     const o = authored[i], n = create(o.type === 0 ? 'group' : o.type === 2 ? 'infinite' : 'mesh', null,
       o.name,
@@ -40410,9 +40461,49 @@ function frameSyncEngineVisibility(){
     if (i < 0) delete n.engineIndex;
     else n.engineIndex = i;
   }
-  const visible = (n, child = false) => n.visible && (n.enabled || FramePlugins.owner(n)?.viewport?.enabledAffectsVisibility === false ||
-      child && (window.FrameSpline?.generators.has(n.type) || ['cloner', 'symmetry'].includes(n.type))) &&
-    (!n.parent || visible(node(n.parent), true));
+  const visSelf = new Map(), visAnc = new Map(),
+    nodeAllowed = (n, child) => !!n && n.visible && (n.enabled ||
+      FramePlugins.owner(n)?.viewport?.enabledAffectsVisibility === false ||
+      child && (window.FrameSpline?.generators.has(n.type) || ['cloner', 'symmetry'].includes(n.type))),
+    visible = n => {
+      if (visSelf.has(n)) return visSelf.get(n);
+      if (!nodeAllowed(n, false)) {
+        visSelf.set(n, false);
+        return false;
+      }
+      let ok = true;
+      if (n.parent) {
+        const chain = [], seen = new Set([n]);
+        let cur = node(n.parent);
+        if (!cur) ok = false;
+        while (cur) {
+          if (visAnc.has(cur)) {
+            ok = visAnc.get(cur);
+            break;
+          }
+          if (seen.has(cur) || !nodeAllowed(cur, true)) {
+            ok = false;
+            chain.push(cur);
+            break;
+          }
+          seen.add(cur);
+          chain.push(cur);
+          if (!cur.parent) break;
+          cur = node(cur.parent);
+          if (!cur) {
+            ok = false;
+            break;
+          }
+        }
+        for (let i = chain.length - 1; i >= 0; i--) {
+          const anc = chain[i];
+          ok = ok && nodeAllowed(anc, true);
+          visAnc.set(anc, ok);
+        }
+      }
+      visSelf.set(n, ok);
+      return ok;
+    };
   const eligible = nodes.filter(n => n.emptyMesh || FramePlugins.owner(n) ||
       n.type === 'group' || n.type === 'infinite' || n.engineIndex !== undefined ||
       window.FrameSpline?.supported.has(n.type) || [
@@ -43692,8 +43783,17 @@ window.FrameSplinePhysics=(()=>{
     return true;
   }
   function resetAll(){lastTimelineFrame=0;for(const n of nodes)if(n.physics)resetNode(n);}
+  let activeCache=null;
+  function activePhysicsNodes(){
+    const ad=typeof FrameAuthorData!=='undefined'?FrameAuthorData:null;
+    if(ad?.epoch&&activeCache&&activeCache.nodes===nodes&&activeCache.len===nodes.length&&activeCache.epoch===ad.epoch&&activeCache.gen===ad.generation)return activeCache.list;
+    const list=[];
+    for(let i=0;i<nodes.length;i++){const n=nodes[i];if(n.physics?.enabled)list.push(n);}
+    if(ad?.epoch)activeCache={nodes,len:nodes.length,epoch:ad.epoch,gen:ad.generation,list};
+    return list;
+  }
   function onTimelineFrame(frame,loopWrap=false){
-    const active=nodes.filter(n=>n.physics?.enabled);
+    const active=activePhysicsNodes();
     if(!active.length){lastTimelineFrame=frame;return;}
     if(frame<=0&&!loopWrap){for(const n of active)resetNode(n);lastTimelineFrame=0;return;}
     const steps=loopWrap?1:frame>lastTimelineFrame?Math.min(10,Math.round(frame-lastTimelineFrame)):1;

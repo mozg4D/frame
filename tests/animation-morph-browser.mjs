@@ -107,6 +107,7 @@ async function animationTransactionBrowserChecks(page){
   await page.locator('[data-curves-toggle="position"]').click({modifiers:['Shift']});
   check('Shift-click of a transform label adds its three animated axes',(await visible()).length===5);
   check('Attribute gestures complete within 3 seconds',performance.now()-appendStart<3000);
+  await page.evaluate(()=>frameShowCurves(false));
   return {pass:true,checks,timings};
  }catch(error){return {pass:false,checks,timings,error:error.stack};}finally{await page.keyboard.up('Control');await page.mouse.up();}
 }

@@ -1,20 +1,31 @@
 // Bump with the visible application version for each published runtime release.
-const VERSION='2026 14 dec 04:10',CACHE='frame-native-'+VERSION,ROOT=self.registration.scope;
+const VERSION='2026 14 dec 04:25',CACHE='frame-native-'+VERSION,ROOT=self.registration.scope;
 const SHELL=new URL('index.html',ROOT).href;
 const CORE=["index.html","manifest.webmanifest","wasm/frame-core.wasm","frame-icon.svg","frame-icon-192.png","frame-icon-512.png","frame-icon-maskable-512.png","frame-hash-256.png","frame.ico"];
 const local=path=>{const url=new URL(path,ROOT);if(url.origin!==self.location.origin||!url.href.startsWith(ROOT))throw Error('Invalid offline resource');return url.href;};
+const validShell=html=>html.includes('name="frame-version" content="'+VERSION+'"')&&/<\/html>\s*$/i.test(html);
+const escapeAttr=s=>s.replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
 async function download(url){const response=await fetch(url,{cache:'no-store'});if(!response.ok)throw Error('Offline resource HTTP '+response.status);return response;}
 async function cacheShell(cache){
   const response=await download(SHELL),html=await response.clone().text();
-  if(!html.includes('name="frame-version" content="'+VERSION+'"')||!/<\/html>\s*$/i.test(html))throw Error('Frame release mismatch');
+  if(!validShell(html))throw Error('Frame release mismatch');
   await cache.put(SHELL,response);return cache.match(SHELL);
+}
+async function readCachedShell(cache){
+  const cached=await cache.match(SHELL);
+  if(cached){
+    const html=await cached.clone().text();
+    if(validShell(html))return cached;
+    await cache.delete(SHELL);
+  }
+  return cacheShell(cache);
 }
 const popupShells=new Map();
 async function popupDocument(kind){
   if(!popupShells.has(kind)){
-    const cache=await caches.open(CACHE),response=await cache.match(SHELL)||await cacheShell(cache),html=await response.text();
+    const cache=await caches.open(CACHE),response=await readCachedShell(cache),html=await response.text();
     const block=id=>{const source=html.match(new RegExp('<script id="'+id+'" type="text/plain">([\\s\\S]*?)<\\/script>'))?.[1];if(!source)throw Error('Missing embedded popup '+id);return source;};
-    let source=block('frame-'+kind+'-shell').replace('<head>','<head><base href="'+ROOT+'">'),script='';
+    let source=block('frame-'+kind+'-shell').replace('<head>','<head><base href="'+escapeAttr(ROOT)+'">'),script='';
     if(kind==='documentation'||kind==='uvedit'){
       const extract=(start,end)=>{const a=html.indexOf(start),b=html.indexOf(end,a);if(a<0||b<a)throw Error('Missing embedded popup helper');return html.slice(a,b).trim();};
       const codec=extract('function createFrameHashCodec(){','const FrameHash=createFrameHashCodec();'),geometry=extract('function createFrameDocumentationGeometry(','// Documentation popup host.');
@@ -60,7 +71,7 @@ self.addEventListener('fetch',event=>{
   const launch=url.pathname===new URL(ROOT).pathname||url.pathname===new URL(SHELL).pathname;
   const popup=url.searchParams.get('frame-window');
   if(request.mode==='navigate'&&launch&&['viewport','documentation','control','uvedit'].includes(popup)){event.respondWith(popupDocument(popup));return;}
-  if(request.mode==='navigate'&&launch){event.respondWith((async()=>{const cache=await caches.open(CACHE);return await cache.match(SHELL)||await cacheShell(cache);})());return;}
+  if(request.mode==='navigate'&&launch){event.respondWith((async()=>{const cache=await caches.open(CACHE);return readCachedShell(cache);})());return;}
   // Models and scenes remain ordinary files; only application resources and visited textures cache.
   const resource=CORE.some(p=>url.href===local(p))||['plugins/','models/','textures/','wasm/'].some(p=>url.href.startsWith(local(p)));
   if(!resource)return;
