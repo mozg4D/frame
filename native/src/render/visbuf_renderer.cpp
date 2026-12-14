@@ -140,7 +140,7 @@ void ViewportTargets::destroy(gpu::Dx12Context& ctx) {
     ctx.destroyTexture(visBuf);
     ctx.destroyTexture(depthBuf);
     if (depthRoDsv != kInvalidU32) {
-        ctx.dsvHeap().free(depthRoDsv);
+        ctx.deferFreeDsvDescriptor(depthRoDsv);
         depthRoDsv = kInvalidU32;
     }
     ctx.destroyTexture(wireDepthBuf);
@@ -366,6 +366,7 @@ void VisBufRenderer::shutdown() {
     ctx_->destroyBuffer(zero48Buf_);
     ctx_->destroyBuffer(pickResultBuf_);
     ctx_->destroyBuffer(syncPickReadback_);
+    ctx_->destroyBuffer(colorReadbackBuf_);
     ctx_->destroyBuffer(marqueeBitsBuf_);
     ctx_->destroyBuffer(marqueeOutBuf_);
     ctx_->destroyBuffer(marqueeReadbackBuf_);
@@ -784,7 +785,6 @@ void VisBufRenderer::createWorkingBuffers() {
 void VisBufRenderer::ensureInstancesBuffer(u32 minCapacity) {
     if (instancesBuf_.valid() && minCapacity <= instanceCapacity_) return;
     if (instancesBuf_.valid()) {
-        ctx_->waitIdle();
         ctx_->destroyBuffer(instancesBuf_);
     }
     const u32 initialCap = (minCapacity <= 64u && instanceCapacity_ == 0u) ? 64u : 65536u;
@@ -800,7 +800,6 @@ void VisBufRenderer::ensureInstancesBuffer(u32 minCapacity) {
 void VisBufRenderer::ensureLightsBuffer(u32 minCapacity) {
     if (lightsBuf_.valid() && minCapacity <= lightsCapacity_) return;
     if (lightsBuf_.valid()) {
-        ctx_->waitIdle();
         ctx_->destroyBuffer(lightsBuf_);
     }
     lightsCapacity_ = std::max(minCapacity, std::max(kInitialSceneLights, lightsCapacity_ * 2u));
@@ -915,30 +914,72 @@ bool VisBufRenderer::updateMeshVerticesInPlace(u32 meshIdx, const MeshletizedMes
     }
     if (!mesh.vertices.empty()) {
         const u64 byteOff = static_cast<u64>(meshVertexBases_[meshIdx]) * sizeof(GpuVertex);
-        ctx_->uploadBufferDataSync(verticesBuf_, byteOff, mesh.vertices.data(), mesh.vertices.size() * sizeof(GpuVertex));
+        ctx_->queueBufferUpload(verticesBuf_, byteOff, mesh.vertices.data(), mesh.vertices.size() * sizeof(GpuVertex));
     }
     if (updateMeshletBounds && meshIdx < uploadedMeshDescs_.size() && meshletsBuf_.valid()) {
         const GpuMeshDesc& d = uploadedMeshDescs_[meshIdx];
         const u32 expectedMl = d.meshletCount + (d.lod1CountAndFlags & 0xFFFFu);
         if (!mesh.meshlets.empty() && mesh.meshlets.size() == expectedMl) {
-            ctx_->uploadBufferDataSync(meshletsBuf_,
-                                       static_cast<u64>(d.meshletBase) * sizeof(GpuMeshlet),
-                                       mesh.meshlets.data(),
-                                       mesh.meshlets.size() * sizeof(GpuMeshlet));
+            ctx_->queueBufferUpload(meshletsBuf_,
+                                    static_cast<u64>(d.meshletBase) * sizeof(GpuMeshlet),
+                                    mesh.meshlets.data(),
+                                    mesh.meshlets.size() * sizeof(GpuMeshlet));
         }
     }
-    if (updateSoftFlag && meshIdx < uploadedMeshDescs_.size() && meshesBuf_.valid()) {
-        GpuMeshDesc& d = uploadedMeshDescs_[meshIdx];
-        const u32 oldFlags = d.lod1CountAndFlags;
-        if (mesh.hasSoftWeights) d.lod1CountAndFlags |= kMeshHasSoftWeightsFlag;
-        else                     d.lod1CountAndFlags &= ~kMeshHasSoftWeightsFlag;
-        if (d.lod1CountAndFlags != oldFlags) {
-            ctx_->uploadBufferDataSync(meshesBuf_, static_cast<u64>(meshIdx) * sizeof(GpuMeshDesc), &d, sizeof(GpuMeshDesc));
+    if (meshIdx < uploadedMeshDescs_.size() && meshesBuf_.valid()) {
+        GpuMeshDesc nextDesc = uploadedMeshDescs_[meshIdx];
+        if (updateSoftFlag) {
+            if (mesh.hasSoftWeights) nextDesc.lod1CountAndFlags |= kMeshHasSoftWeightsFlag;
+            else                     nextDesc.lod1CountAndFlags &= ~kMeshHasSoftWeightsFlag;
+            if (meshIdx < meshStaticFlags_.size()) {
+                const u8 prevFlags = meshStaticFlags_[meshIdx];
+                if (mesh.hasSoftWeights) meshStaticFlags_[meshIdx] |= 1u;
+                else                     meshStaticFlags_[meshIdx] &= ~static_cast<u8>(1u);
+                if (meshStaticFlags_[meshIdx] != prevFlags) sceneFlagsDirty_ = true;
+            }
         }
-        if (meshIdx < meshStaticFlags_.size()) {
-            if (mesh.hasSoftWeights) meshStaticFlags_[meshIdx] |= 1u;
-            else                     meshStaticFlags_[meshIdx] &= ~static_cast<u8>(1u);
-            sceneFlagsDirty_ = true;
+        if (mesh.hasAuthoredUv) nextDesc.lod1CountAndFlags |= kMeshHasAuthoredUvFlag;
+        else                    nextDesc.lod1CountAndFlags &= ~kMeshHasAuthoredUvFlag;
+        nextDesc.curvBendInvMax  = mesh.curvBendInvMax;
+        nextDesc.curvGaussInvMax = mesh.curvGaussInvMax;
+        packMeshUvProjection(mesh.hasCustomUvProjection, mesh.uvProjectionMatrix, nextDesc);
+
+        if (std::memcmp(&nextDesc, &uploadedMeshDescs_[meshIdx], sizeof(GpuMeshDesc)) != 0) {
+            uploadedMeshDescs_[meshIdx] = nextDesc;
+            ctx_->queueBufferUpload(meshesBuf_, static_cast<u64>(meshIdx) * sizeof(GpuMeshDesc), &uploadedMeshDescs_[meshIdx], sizeof(GpuMeshDesc));
+        }
+    }
+    return true;
+}
+
+bool VisBufRenderer::updateMeshVerticesFromGpuBuffer(u32 meshIdx,
+                                                     const gpu::GpuBuffer& srcGpuVertices,
+                                                     u32 vertexCount,
+                                                     std::span<const GpuMeshlet> updatedMeshlets,
+                                                     u64 waitComputeFenceVal) {
+    if (!ctx_ || !verticesBuf_.valid() || !srcGpuVertices.valid() ||
+        meshIdx >= meshVertexBases_.size() || meshIdx >= meshVertexCounts_.size()) {
+        return false;
+    }
+    if (vertexCount != meshVertexCounts_[meshIdx] ||
+        srcGpuVertices.sizeBytes < static_cast<u64>(vertexCount) * sizeof(GpuVertex)) {
+        return false;
+    }
+    if (waitComputeFenceVal > 0 && ctx_->computeFence()) {
+        DX_CHECK(ctx_->directQueue()->Wait(ctx_->computeFence(), waitComputeFenceVal));
+    }
+    if (vertexCount > 0) {
+        const u64 byteOff = static_cast<u64>(meshVertexBases_[meshIdx]) * sizeof(GpuVertex);
+        ctx_->queueGpuBufferCopy(verticesBuf_, byteOff, srcGpuVertices, 0ull, static_cast<u64>(vertexCount) * sizeof(GpuVertex));
+    }
+    if (!updatedMeshlets.empty() && meshIdx < uploadedMeshDescs_.size() && meshletsBuf_.valid()) {
+        const GpuMeshDesc& d = uploadedMeshDescs_[meshIdx];
+        const u32 expectedMl = d.meshletCount + (d.lod1CountAndFlags & 0xFFFFu);
+        if (updatedMeshlets.size() == expectedMl) {
+            ctx_->queueBufferUpload(meshletsBuf_,
+                                    static_cast<u64>(d.meshletBase) * sizeof(GpuMeshlet),
+                                    updatedMeshlets.data(),
+                                    updatedMeshlets.size() * sizeof(GpuMeshlet));
         }
     }
     return true;
@@ -952,8 +993,8 @@ bool VisBufRenderer::updateMeshMaterialTableInPlace(u32 meshIdx, std::span<const
         meshMaterialPalettes_[meshIdx].assign(matTable.begin(), matTable.end());
     }
     if (!matTable.empty()) {
-        ctx_->uploadBufferDataSync(meshMatTableBuf_, static_cast<u64>(d.matTableBase) * sizeof(u32),
-                                   matTable.data(), matTable.size() * sizeof(u32));
+        ctx_->queueBufferUpload(meshMatTableBuf_, static_cast<u64>(d.matTableBase) * sizeof(u32),
+                                matTable.data(), matTable.size() * sizeof(u32));
     }
     sceneFlagsDirty_ = true;
     return true;
@@ -962,8 +1003,8 @@ bool VisBufRenderer::updateMeshMaterialTableInPlace(u32 meshIdx, std::span<const
 bool VisBufRenderer::updateMeshUvProjectionInPlace(u32 meshIdx, bool hasCustom, const Mat4d& localProj) {
     if (!ctx_ || !meshesBuf_.valid() || meshIdx >= uploadedMeshDescs_.size()) return false;
     packMeshUvProjection(hasCustom, localProj, uploadedMeshDescs_[meshIdx]);
-    ctx_->uploadBufferDataSync(meshesBuf_, static_cast<u64>(meshIdx) * sizeof(GpuMeshDesc),
-                               &uploadedMeshDescs_[meshIdx], sizeof(GpuMeshDesc));
+    ctx_->queueBufferUpload(meshesBuf_, static_cast<u64>(meshIdx) * sizeof(GpuMeshDesc),
+                            &uploadedMeshDescs_[meshIdx], sizeof(GpuMeshDesc));
     return true;
 }
 
@@ -977,9 +1018,8 @@ void VisBufRenderer::renderWorldLinesOverlay(ID3D12GraphicsCommandList7* cmd,
     if (lvCount < 2u) return;
 
     if (!worldLinesBuf_.valid() || worldLinesCap_ < lvCount) {
-        ctx_->waitIdle();
         ctx_->destroyBuffer(worldLinesBuf_);
-        worldLinesCap_ = std::max(lvCount, 4096u);
+        worldLinesCap_ = std::max({lvCount, worldLinesCap_ * 2u, 4096u});
         worldLinesBuf_ = ctx_->createBuffer(
             static_cast<u64>(worldLinesCap_) * sizeof(WorldLineVertex),
             D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_NONE, L"WorldLinesBuf");
@@ -2189,9 +2229,8 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
         const u32 lvCount = static_cast<u32>(opts.worldLines.size()) & ~1u;
         if (lvCount >= 2u) {
             if (!worldLinesBuf_.valid() || worldLinesCap_ < lvCount) {
-                ctx_->waitIdle();
                 ctx_->destroyBuffer(worldLinesBuf_);
-                worldLinesCap_ = std::max(lvCount, 4096u);
+                worldLinesCap_ = std::max({lvCount, worldLinesCap_ * 2u, 4096u});
                 worldLinesBuf_ = ctx_->createBuffer(
                     static_cast<u64>(worldLinesCap_) * sizeof(WorldLineVertex),
                     D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_NONE, L"WorldLinesBuf");
@@ -2400,10 +2439,9 @@ bool VisBufRenderer::pickPixelSync(ViewportTargets& targets,
     const u32 cx = std::min(cursorX, targets.width - 1u);
     const u32 cy = std::min(cursorY, targets.height - 1u);
 
-    ctx_->waitIdle();
-    auto* cmd = ctx_->beginFrameCommands(0);
+    auto* cmd = ctx_->beginUtilityCommands();
 
-    auto cbAlloc = ctx_->allocFrameUpload(0, sizeof(GpuFrameConstants), 256);
+    auto cbAlloc = ctx_->allocUtilityUpload(sizeof(GpuFrameConstants), 256);
     auto* fc = static_cast<GpuFrameConstants*>(cbAlloc.cpu);
     std::memset(fc, 0, sizeof(GpuFrameConstants));
     fc->viewProjCameraRel    = camera.viewProjCameraRel();
@@ -2463,22 +2501,24 @@ bool VisBufRenderer::pickPixelSync(ViewportTargets& targets,
     gpu::Dx12Context::emitBarriers(cmd, {&copyBuf, 1}, postTex);
     cmd->CopyBufferRegion(syncPickReadback_.resource.Get(), 0, pickResultBuf_.resource.Get(), 0, sizeof(PickResultCpu));
 
-    const u64 fv = ctx_->submitFrameCommands(0);
-    ctx_->waitForFenceValue(fv);
+    ctx_->submitUtilityCommandsSync();
     std::memcpy(&outPick, syncPickReadback_.mapped, sizeof(PickResultCpu));
     return true;
 }
 
 std::vector<u8> VisBufRenderer::readbackColorRgbaSync(ViewportTargets& targets) {
-    ctx_->waitIdle();
+    if (!ctx_ || !targets.colorTex.valid() || targets.width == 0 || targets.height == 0) return {};
     const u32 w = targets.width;
     const u32 h = targets.height;
     const u32 rowPitch = alignUpU32(w * 4u, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
     const u64 totalBytes = static_cast<u64>(rowPitch) * h;
 
-    gpu::GpuBuffer rb = ctx_->createBuffer(totalBytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, L"ColorReadback");
+    if (!colorReadbackBuf_.valid() || colorReadbackBuf_.sizeBytes < totalBytes) {
+        ctx_->destroyBuffer(colorReadbackBuf_);
+        colorReadbackBuf_ = ctx_->createBuffer(totalBytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, L"ColorReadback");
+    }
 
-    auto* cmd = ctx_->beginFrameCommands(0);
+    auto* cmd = ctx_->beginUtilityCommands();
     auto b0 = gpu::Dx12Context::makeTextureBarrier(
         targets.colorTex.resource.Get(),
         D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY,
@@ -2492,7 +2532,7 @@ std::vector<u8> VisBufRenderer::readbackColorRgbaSync(ViewportTargets& targets) 
     src.SubresourceIndex = 0;
 
     D3D12_TEXTURE_COPY_LOCATION dst{};
-    dst.pResource                         = rb.resource.Get();
+    dst.pResource                         = colorReadbackBuf_.resource.Get();
     dst.Type                              = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
     dst.PlacedFootprint.Offset            = 0;
     dst.PlacedFootprint.Footprint.Format  = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -2510,15 +2550,13 @@ std::vector<u8> VisBufRenderer::readbackColorRgbaSync(ViewportTargets& targets) 
         D3D12_BARRIER_LAYOUT_COPY_SOURCE, D3D12_BARRIER_LAYOUT_RENDER_TARGET);
     gpu::Dx12Context::emitBarriers(cmd, {}, {&b1, 1});
 
-    const u64 fv = ctx_->submitFrameCommands(0);
-    ctx_->waitForFenceValue(fv);
+    ctx_->submitUtilityCommandsSync();
 
     std::vector<u8> pixels(static_cast<size_t>(w) * h * 4u);
-    const auto* srcBytes = static_cast<const u8*>(rb.mapped);
+    const auto* srcBytes = static_cast<const u8*>(colorReadbackBuf_.mapped);
     for (u32 y = 0; y < h; ++y) {
         std::memcpy(pixels.data() + static_cast<size_t>(y) * w * 4u, srcBytes + static_cast<size_t>(y) * rowPitch, w * 4u);
     }
-    ctx_->destroyBuffer(rb);
     return pixels;
 }
 
@@ -2541,8 +2579,9 @@ std::vector<EntityId> VisBufRenderer::marqueeSelectSync(ViewportTargets& targets
     const u32 clampedInst = std::min(instanceCount, kMaxMarqueeInstances);
     const u32 wordCount   = (clampedInst + 31u) / 32u;
 
-    ctx_->waitIdle();
-    auto* cmd = ctx_->beginFrameCommands(0);
+    ensureDeferredPso(5u);
+    ensureDeferredPso(6u);
+    auto* cmd = ctx_->beginUtilityCommands();
 
     // Transition VisBuf RENDER_TARGET -> SHADER_RESOURCE and prepare UAVs
     auto visToSrv = gpu::Dx12Context::makeTextureBarrier(
@@ -2576,8 +2615,6 @@ std::vector<EntityId> VisBufRenderer::marqueeSelectSync(ViewportTargets& targets
     push.wordCount      = wordCount;
 
     // 1. Clear bitset & output counter
-    ensureDeferredPso(5u);
-    ensureDeferredPso(6u);
     cmd->SetPipelineState(psoMarqueeClear_.Get());
     cmd->SetComputeRoot32BitConstants(0, sizeof(push) / 4, &push, 0);
     cmd->Dispatch((wordCount + 63u) / 64u, 1u, 1u);
@@ -2615,8 +2652,7 @@ std::vector<EntityId> VisBufRenderer::marqueeSelectSync(ViewportTargets& targets
 
     cmd->CopyResource(marqueeReadbackBuf_.resource.Get(), marqueeOutBuf_.resource.Get());
 
-    const u64 fv = ctx_->submitFrameCommands(0);
-    ctx_->waitForFenceValue(fv);
+    ctx_->submitUtilityCommandsSync();
 
     if (marqueeReadbackBuf_.mapped) {
         const auto* words = static_cast<const u32*>(marqueeReadbackBuf_.mapped);

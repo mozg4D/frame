@@ -10,6 +10,8 @@
 
 #include <array>
 #include <filesystem>
+#include <mutex>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -152,6 +154,18 @@ public:
     void waitIdle();
     void waitForFenceValue(u64 value);
     u64  signalDirectQueue();
+    ID3D12Fence* directFence() const { return directFence_.Get(); }
+    u64  lastDirectFenceValue() const { return lastSignaledDirectFence_; }
+
+    void waitForComputeFenceValue(u64 value);
+    u64  signalComputeQueue();
+    ID3D12Fence* computeFence() const { return computeFence_.Get(); }
+    u64  lastComputeFenceValue() const { return lastSignaledComputeFence_; }
+
+    void waitForCopyFenceValue(u64 value);
+    u64  signalCopyQueue();
+    ID3D12Fence* copyFence() const { return copyFence_.Get(); }
+    u64  lastCopyFenceValue() const { return lastSignaledCopyFence_; }
 
     // Direct DX12 accessors (no RHI indirection)
     IDXGIFactory7*       factory() const { return factory_.Get(); }
@@ -197,12 +211,30 @@ public:
     void uploadBufferDataSync(GpuBuffer& dstBuffer, u64 dstOffset, const void* data, u64 sizeBytes);
     void uploadTexture2DMipsSync(GpuTexture& dstTex, std::span<const std::span<const u8>> mipRgba8Data);
 
+    // Non-blocking batched/ring-staged sub-range buffer upload (zero waitIdle stalls on deformation/patch edits)
+    void queueBufferUpload(GpuBuffer& dstBuffer, u64 dstOffset, const void* data, u64 sizeBytes);
+    void queueGpuBufferCopy(GpuBuffer& dstBuffer, u64 dstOffset, const GpuBuffer& srcBuffer, u64 srcOffset, u64 sizeBytes);
+    u64  flushStagedUploads();
+    bool hasPendingStagedUploads() const { return activeStagedCopySlot_ != kInvalidU32; }
+
+    // Fence-tracked deferred descriptor retirement (safe while Direct/Compute/Copy queues are in flight)
+    void deferFreeBindlessDescriptor(u32 index);
+    void deferFreeRtvDescriptor(u32 index);
+    void deferFreeDsvDescriptor(u32 index);
+    void reclaimDeferredResources();
+    u32  pendingDeferredRetirementCount() const;
+
     // Shader DXIL loader helper
     static std::vector<u8> loadShaderBinary(const std::filesystem::path& path);
 
     // Frame command list lifecycle (direct queue)
     ID3D12GraphicsCommandList7* beginFrameCommands(u32 frameIdx);
     u64                         submitFrameCommands(u32 frameIdx);
+
+    // Dedicated utility command list lifecycle (for pickPixelSync / marqueeSelectSync / readbackColorRgbaSync,
+    // isolated from slot-0 upload ring state and GpuProfiler timestamp queries)
+    ID3D12GraphicsCommandList7* beginUtilityCommands();
+    u64                         submitUtilityCommandsSync();
 
     // Enhanced Barrier convenience wrappers (Agility SDK 621)
     static D3D12_BUFFER_BARRIER makeBufferBarrier(ID3D12Resource* res,
@@ -232,9 +264,68 @@ public:
         u64                       offset = 0;
     };
     TempAllocation allocFrameUpload(u32 frameIdx, u64 sizeBytes, u64 alignment = 256);
+    TempAllocation allocUtilityUpload(u64 sizeBytes, u64 alignment = 256);
+    u32            frameOverflowPageCount(u32 frameIdx) const;
+    u64            frameUploadOffset(u32 frameIdx) const;
 
 private:
+    struct OverflowUploadPage {
+        GpuBuffer buffer;
+        u64       offset = 0;
+    };
+
+    struct RetiredItem {
+        ComPtr<ID3D12Resource>      resource;
+        ComPtr<D3D12MA::Allocation> allocation;
+        void*                       mapped   = nullptr;
+        u32                         srvIndex = kInvalidU32;
+        u32                         uavIndex = kInvalidU32;
+        u32                         rtvIndex = kInvalidU32;
+        u32                         dsvIndex = kInvalidU32;
+        std::vector<u32>            extraCbvSrvUavIndices;
+        u64                         directFence  = 0;
+        u64                         computeFence = 0;
+        u64                         copyFence    = 0;
+    };
+
+    struct StagedBufferCopy {
+        ID3D12Resource* dstResource = nullptr;
+        u64             dstOffset   = 0;
+        ID3D12Resource* srcResource = nullptr;
+        u64             srcOffset   = 0;
+        u64             sizeBytes   = 0;
+    };
+
+    struct StagedCopySlot {
+        ComPtr<ID3D12CommandAllocator>     allocator;
+        ComPtr<ID3D12GraphicsCommandList7> cmdList;
+        GpuBuffer                          uploadRing;
+        u64                                uploadOffset = 0;
+        std::vector<OverflowUploadPage>    overflowPages;
+        std::vector<StagedBufferCopy>      copies;
+        std::vector<ID3D12Resource*>       uniqueTargets;
+        std::vector<ID3D12Resource*>       uniqueGpuSources;
+        u64                                fenceValue = 0;
+    };
+
     void createGlobalRootSignature();
+    void releaseBufferImmediate(GpuBuffer& buf);
+    void releaseTextureImmediate(GpuTexture& tex);
+    void releaseRetiredItemImmediate(RetiredItem& item);
+    bool hasOpenDirectRecordingLocked() const {
+        return (frameRecordingMask_ != 0u) || utilityRecording_ || (activeStagedCopySlot_ != kInvalidU32);
+    }
+    void computeRetirementFencesLocked(u64& outDirect, u64& outCompute, u64& outCopy) const;
+    bool areFencesCompletedLocked(u64 directVal, u64 computeVal, u64 copyVal) const;
+    void reclaimDeferredResourcesLocked(bool forceAll);
+    TempAllocation allocFromRingWithOverflow(GpuBuffer& ring,
+                                             u64& ringOffset,
+                                             std::vector<OverflowUploadPage>& overflowPages,
+                                             u64 sizeBytes,
+                                             u64 alignment,
+                                             u64 minOverflowPageBytes,
+                                             const wchar_t* overflowDebugName);
+    u32 acquireStagedCopySlot();
 
     ComPtr<IDXGIFactory7>        factory_;
     ComPtr<IDXGIFactory7>        proxyFactory_;
@@ -253,6 +344,17 @@ private:
     ComPtr<ID3D12Fence>          directFence_;
     HANDLE                       fenceEvent_ = nullptr;
     u64                          nextFenceValue_ = 1;
+    u64                          lastSignaledDirectFence_ = 0;
+
+    ComPtr<ID3D12Fence>          computeFence_;
+    HANDLE                       computeFenceEvent_ = nullptr;
+    u64                          nextComputeFenceValue_ = 1;
+    u64                          lastSignaledComputeFence_ = 0;
+
+    ComPtr<ID3D12Fence>          copyFence_;
+    HANDLE                       copyFenceEvent_ = nullptr;
+    u64                          nextCopyFenceValue_ = 1;
+    u64                          lastSignaledCopyFence_ = 0;
 
     struct FrameCmd {
         ComPtr<ID3D12CommandAllocator>     allocator;
@@ -260,12 +362,32 @@ private:
         u64                                fenceValue = 0;
         GpuBuffer                          uploadRing;
         u64                                uploadOffset = 0;
+        std::vector<OverflowUploadPage>    overflowPages;
     };
     std::array<FrameCmd, kFramesInFlight> frameCmds_{};
+    u32                                   frameRecordingMask_ = 0;
+    u32                                   activeFrameIdx_     = 0;
 
     // Dedicated one-shot upload allocator for sync uploads
     ComPtr<ID3D12CommandAllocator>     uploadAlloc_;
     ComPtr<ID3D12GraphicsCommandList7> uploadCmd_;
+
+    // Dedicated utility command list for sync picking / marquee / color readback (never touches frameCmds_[0] or GpuProfiler)
+    ComPtr<ID3D12CommandAllocator>     utilityAlloc_;
+    ComPtr<ID3D12GraphicsCommandList7> utilityCmd_;
+    GpuBuffer                          utilityUploadRing_;
+    u64                                utilityUploadOffset_ = 0;
+    std::vector<OverflowUploadPage>    utilityOverflowPages_;
+    u64                                utilityFenceValue_ = 0;
+    bool                               utilityRecording_  = false;
+
+    // Non-blocking ring-staged sub-range buffer upload pool
+    std::vector<StagedCopySlot>        stagedCopyPool_;
+    u32                                activeStagedCopySlot_ = kInvalidU32;
+
+    // Fence-tracked deferred resource & descriptor retirement queue
+    mutable std::mutex                 deferredMutex_;
+    std::vector<RetiredItem>           deferredRetireQueue_;
 
     DescriptorAllocator cbvSrvUavHeap_;
     DescriptorAllocator rtvHeap_;

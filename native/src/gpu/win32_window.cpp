@@ -277,7 +277,7 @@ void Win32Window::releaseBackBufferRtvs() {
     for (u32 i = 0; i < kBackBufferCount; ++i) {
         backBuffers_[i].Reset();
         if (ctx_ && rtvSlots_[i] != kInvalidU32) {
-            ctx_->rtvHeap().free(rtvSlots_[i]);
+            ctx_->deferFreeRtvDescriptor(rtvSlots_[i]);
             rtvSlots_[i] = kInvalidU32;
         }
     }

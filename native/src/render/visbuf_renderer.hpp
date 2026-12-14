@@ -149,6 +149,13 @@ public:
     // in-place without destroying mega-buffers or resetting DXR accumulation. Returns false if full upload is required.
     bool updateMeshVerticesInPlace(u32 meshIdx, const MeshletizedMesh& mesh, bool updateSoftFlag = false, bool updateMeshletBounds = false);
 
+    // Zero-readback GPU-to-GPU sub-range vertex update from a ComputeQueue output buffer (e.g. Dx12SplinePatchGenerator).
+    bool updateMeshVerticesFromGpuBuffer(u32 meshIdx,
+                                         const gpu::GpuBuffer& srcGpuVertices,
+                                         u32 vertexCount,
+                                         std::span<const GpuMeshlet> updatedMeshlets = {},
+                                         u64 waitComputeFenceVal = 0);
+
     // P1-04: Updates a single mesh's resident material palette table in-place. Returns false if full upload is required.
     bool updateMeshMaterialTableInPlace(u32 meshIdx, std::span<const u32> matTable);
 
@@ -327,6 +334,7 @@ private:
     gpu::GpuBuffer zero48Buf_;        // 48 bytes static zeros for fast Clear
     gpu::GpuBuffer pickResultBuf_;     // 32 bytes GPU UAV
     gpu::GpuBuffer syncPickReadback_;  // 32 bytes readback for on-press exact pick
+    gpu::GpuBuffer colorReadbackBuf_;  // Pooled readback buffer for readbackColorRgbaSync
 
     // GPU Marquee selection working buffers (128 KB bitset for 1M instances + 64 KB compacted output)
     static constexpr u32 kMaxMarqueeInstances = 1048576u;

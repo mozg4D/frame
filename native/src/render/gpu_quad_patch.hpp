@@ -54,9 +54,6 @@ private:
 
     gpu::ComPtr<ID3D12CommandAllocator>    computeAlloc_;
     gpu::ComPtr<ID3D12GraphicsCommandList7> computeCmd_;
-    gpu::ComPtr<ID3D12Fence>               computeFence_;
-    HANDLE                                 computeEvent_ = nullptr;
-    u64                                    computeFenceVal_ = 0;
 
     gpu::ComPtr<ID3D12PipelineState> psoRelax_;
     gpu::ComPtr<ID3D12PipelineState> psoBezierFit_;

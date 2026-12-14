@@ -12464,6 +12464,375 @@ static void testStage62ModularExeAndHtmlPlayer(JobSystem& jobs,
     std::printf("  Stage 6.2 modular FRMP overlay, EXE Player & autonomous HTML Player verified\n");
 }
 
+#if !defined(FRAME_TEST_CPU_ONLY)
+static void testWave4Dx12MultiQueueRetirementAndInPlaceMesh(JobSystem& jobs, const std::filesystem::path& shaderDir) {
+    std::printf("[Test] Wave 4 DX12 Hardware: Multi-Queue Fences, Deferred Retirement, Utility CmdList, Overflow Upload & Zero-Stall In-Place Mesh/BLAS Refit ...\n");
+
+    gpu::Dx12Context dx12;
+    gpu::Dx12InitOptions opts{};
+    opts.enableDebugLayer = true;
+    if (!dx12.init(opts) || !dx12.device()) {
+        gBlockedHardware.emplace_back("Wave4 DX12 context initialization failed");
+        std::printf("[BLOCKED hardware] Wave4 DX12 context initialization failed\n");
+        return;
+    }
+
+    CHECK(dx12.directQueue() != nullptr && dx12.computeQueue() != nullptr && dx12.copyQueue() != nullptr &&
+          dx12.directFence() != nullptr && dx12.computeFence() != nullptr && dx12.copyFence() != nullptr,
+          "W4.1 DX12 Direct, Compute, and Copy queues + fences initialized");
+
+    // 1. Cross-queue fence signaling & multi-queue waitIdle() drain across Direct + Compute + Copy queues
+    {
+        const u64 dVal = dx12.signalDirectQueue();
+        const u64 cVal = dx12.signalComputeQueue();
+        const u64 pVal = dx12.signalCopyQueue();
+        dx12.waitIdle();
+        CHECK(dx12.directFence()->GetCompletedValue() >= dVal &&
+              dx12.computeFence()->GetCompletedValue() >= cVal &&
+              dx12.copyFence()->GetCompletedValue() >= pVal,
+              "W4.1 waitIdle() drains DirectQueue, ComputeQueue, and CopyQueue fences");
+    }
+
+    // 2. Fence-tracked deferred deletion queue for buffers, textures, and bindless/RTV descriptors
+    {
+        gpu::GpuBuffer bufA = dx12.createBuffer(1024, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, L"W4RetireBufA");
+        dx12.createBufferSrv(bufA, 256u, 4u, false);
+        dx12.createBufferUav(bufA, 256u, 4u, false);
+        const u32 srvA = bufA.srvIndex;
+        const u32 uavA = bufA.uavIndex;
+
+        gpu::GpuTexture texA = dx12.createTexture2D(
+            32u, 32u, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, 1u, nullptr, L"W4RetireTexA");
+        texA.srvIndex = dx12.bindlessHeap().allocate();
+        texA.rtvIndex = dx12.rtvHeap().allocate();
+        dx12.device()->CreateShaderResourceView(texA.resource.Get(), nullptr, dx12.bindlessHeap().cpu(texA.srvIndex));
+        dx12.device()->CreateRenderTargetView(texA.resource.Get(), nullptr, dx12.rtvHeap().cpu(texA.rtvIndex));
+        const u32 texSrvA = texA.srvIndex;
+        const u32 texRtvA = texA.rtvIndex;
+        CHECK(srvA != kInvalidU32 && uavA != kInvalidU32 && texSrvA != kInvalidU32 && texRtvA != kInvalidU32,
+              "W4.1 Allocated test buffer & texture with bindless SRV/UAV/RTV descriptors");
+
+        // Open DirectQueue frame 0 command recording so resources destroyed mid-frame must defer retirement!
+        auto* cmd0 = dx12.beginFrameCommands(0u);
+        CHECK(cmd0 != nullptr, "W4.1 beginFrameCommands(0) opened frame recording");
+        dx12.destroyBuffer(bufA);
+        dx12.destroyTexture(texA);
+        CHECK(!bufA.valid() && bufA.srvIndex == kInvalidU32 && !texA.valid() && texA.srvIndex == kInvalidU32 && texA.rtvIndex == kInvalidU32,
+              "W4.1 destroyBuffer/destroyTexture cleared caller handles immediately");
+        CHECK(dx12.pendingDeferredRetirementCount() >= 2u,
+              "W4.1 Resources destroyed during active frame recording queued for fence-deferred retirement");
+
+        // Allocating new SRV/RTV descriptors while frame 0 is still open MUST NOT reuse retired in-flight slots!
+        gpu::GpuBuffer bufWhileOpen = dx12.createBuffer(256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_NONE, L"W4BufWhileOpen");
+        dx12.createBufferSrv(bufWhileOpen, 64u, 4u, false);
+        const u32 rtvWhileOpen = dx12.rtvHeap().allocate();
+        CHECK(bufWhileOpen.srvIndex != srvA && bufWhileOpen.srvIndex != uavA && bufWhileOpen.srvIndex != texSrvA &&
+              rtvWhileOpen != texRtvA,
+              "W4.1 In-flight retired bindless & RTV descriptor indices are protected from premature reuse");
+
+        dx12.submitFrameCommands(0u);
+        dx12.waitIdle();
+        CHECK(dx12.pendingDeferredRetirementCount() == 0u,
+              "W4.1 Fence completion reclaims all deferred buffers, textures, and descriptor slots");
+
+        // Now that fences completed, newly allocated SRV & RTV recycle the reclaimed descriptor slots cleanly!
+        gpu::GpuBuffer bufRecycled = dx12.createBuffer(256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_NONE, L"W4BufRecycled");
+        dx12.createBufferSrv(bufRecycled, 64u, 4u, false);
+        const u32 rtvRecycled = dx12.rtvHeap().allocate();
+        CHECK((bufRecycled.srvIndex == srvA || bufRecycled.srvIndex == uavA || bufRecycled.srvIndex == texSrvA) &&
+              rtvRecycled == texRtvA,
+              "W4.1 Completed deferred retirement recycles bindless & RTV descriptor slots back to free-lists");
+
+        dx12.rtvHeap().free(rtvWhileOpen);
+        dx12.rtvHeap().free(rtvRecycled);
+        dx12.destroyBuffer(bufWhileOpen);
+        dx12.destroyBuffer(bufRecycled);
+        dx12.waitIdle();
+    }
+
+    // 3. Overflow-safe allocFrameUpload (> 64 MiB chained upload pages without std::abort) & auto-reclaim
+    {
+        auto* cmdOv = dx12.beginFrameCommands(0u);
+        CHECK(cmdOv != nullptr && dx12.frameOverflowPageCount(0u) == 0u, "W4.2 Slot-0 begins with 0 overflow upload pages");
+
+        constexpr u64 kChunk40MiB = 40ull * 1024ull * 1024ull;
+        constexpr u64 kChunk20MiB = 20ull * 1024ull * 1024ull;
+        const auto a0 = dx12.allocFrameUpload(0u, kChunk40MiB, 256ull);
+        const auto a1 = dx12.allocFrameUpload(0u, kChunk40MiB, 256ull); // 80 MiB > 64 MiB primary ring!
+        const auto a2 = dx12.allocFrameUpload(0u, kChunk20MiB, 256ull); // > 16 MiB default overflow page!
+        CHECK(a0.cpu != nullptr && a0.gpu != 0ull && a0.resource != nullptr &&
+              a1.cpu != nullptr && a1.gpu != 0ull && a1.resource != nullptr &&
+              a2.cpu != nullptr && a2.gpu != 0ull && a2.resource != nullptr,
+              "W4.2 100 MiB total allocFrameUpload succeeds via chained overflow upload pages (zero abort)");
+        CHECK(dx12.frameOverflowPageCount(0u) >= 2u,
+              "W4.2 Chained overflow upload pages allocated for >64 MiB frame uploads");
+        std::memset(a0.cpu, 0x3C, 256);
+        std::memset(a1.cpu, 0x5A, 256);
+        std::memset(a2.cpu, 0xA5, 256);
+
+        dx12.submitFrameCommands(0u);
+        // Re-opening slot 0 waits for slot 0's fence and reclaims overflow pages automatically
+        auto* cmdReclaim = dx12.beginFrameCommands(0u);
+        CHECK(cmdReclaim != nullptr && dx12.frameOverflowPageCount(0u) == 0u && dx12.frameUploadOffset(0u) == 0u,
+              "W4.2 beginFrameCommands(0) automatically reclaims completed overflow upload pages");
+        dx12.submitFrameCommands(0u);
+        dx12.waitIdle();
+    }
+
+    // 4. Dedicated utility command list isolation + Pooled GPU SplinePatch + Zero-stall in-place MegaVertices + Cross-Queue DXR BLAS Refit
+    {
+        render::VisBufRenderer visBuf;
+        render::MaterialSystem matSys;
+        render::DxrPathTracer pt;
+        render::Dx12SplinePatchGenerator gpuSp;
+        CHECK(visBuf.init(dx12, shaderDir) && matSys.init(dx12) && gpuSp.init(dx12, shaderDir),
+              "W4.3 VisBufRenderer, MaterialSystem, and Dx12SplinePatchGenerator initialized");
+        pt.init(dx12, shaderDir);
+
+        SplineCageData patchCage = makeTestCurvedCubeCage(0.55f, 0.25f);
+        const SplinePatchOptions patchOpts{.mode = SplinePatchMode::Organic, .subdiv = 8u, .autoLod = false};
+        CanonicalMesh patchCanon0{};
+        CHECK(gpuSp.evaluateCageOnGpu(patchCage, patchOpts, 1.0f, patchCanon0) && !patchCanon0.indices.empty(),
+              "W4.3 Initial GPU SplinePatch evaluation succeeded");
+        const u64 pooledRbCap0 = gpuSp.readbackBufferCapacityBytes();
+        CHECK(pooledRbCap0 >= patchCanon0.positions.size() * sizeof(GpuVertex),
+              "W4.3 Dx12SplinePatchGenerator allocated pooled readback buffer");
+
+        CanonicalMesh boxCanon0 = primitives::makeCube(0.8f, 0.8f, 0.8f); // [0..0.8]^3
+        std::vector<MeshletizedMesh> mls;
+        mls.push_back(buildMeshlets(patchCanon0));
+        mls.push_back(buildMeshlets(boxCanon0));
+        visBuf.uploadMeshes(mls);
+        const u64 uploadRev0 = visBuf.meshUploadRevision();
+
+        // Intentionally mark mesh 0 updatable and mesh 1 static-compacted so we test BOTH fast refit AND lazy static->updatable BLAS promotion!
+        const bool allowUpd[2] = {true, false};
+        if (pt.isSupported()) {
+            CHECK(pt.syncMeshes(mls, visBuf, allowUpd), "W4.3 Initial DXR syncMeshes (1 updatable, 1 compacted static)");
+            CHECK(pt.accelStats().updatableBlasCount == 1u && pt.accelStats().compactedBlasCount == 1u,
+                  "W4.3 DXR built 1 updatable BLAS and 1 compacted static BLAS");
+        }
+
+        SceneStore sc;
+        sc.ensureDefaultMaterial();
+        EntityCreateDesc dPatch{};
+        dPatch.name = "LivePatch"; dPatch.kind = EntityKind::Mesh; dPatch.meshIndex = 0u;
+        dPatch.local = Mat4d::translation({-0.95, 0.0, 0.0});
+        dPatch.localSphere = patchCanon0.sphere;
+        dPatch.colorRgba8 = packRgba8(25, 185, 255, 255);
+        const EntityId patchId = sc.createEntity(dPatch);
+
+        EntityCreateDesc dBox{};
+        dBox.name = "StaticThenDeformedBox"; dBox.kind = EntityKind::Mesh; dBox.meshIndex = 1u;
+        dBox.local = Mat4d::translation({0.95, 0.0, 0.0}); // primitives::makeCube is centered at (0,0,0)!
+        dBox.localSphere = boxCanon0.sphere;
+        dBox.colorRgba8 = packRgba8(255, 65, 25, 255);
+        const EntityId boxId = sc.createEntity(dBox);
+
+        sc.evaluateHierarchy(jobs);
+        matSys.syncFromScene(sc);
+
+        render::ViewportTargets vt;
+        vt.resize(dx12, 320u, 240u);
+        // yaw=0 places camera along +Z looking at XY plane, giving cleanly separated X=-0.95 and X=+0.95 columns!
+        ViewportCamera cam(ViewKind::Perspective);
+        cam.setTargetAndAngles({0.0, 0.45, 0.0}, 0.0, 0.05, 4.8);
+        cam.updateMatrices(320.0f / 240.0f, sc.gpuOrigin());
+
+        std::vector<GpuInstanceData> gpuInst;
+        std::vector<u32> dirty;
+        const bool full0 = sc.syncGpuInstances(cam.positionWorld(), jobs, gpuInst, dirty);
+
+        // Render frame on slot 0 and record slot-0 upload offset + GpuProfiler timestamps
+        auto* cmd0 = dx12.beginFrameCommands(0u);
+        const auto slot0Marker = dx12.allocFrameUpload(0u, 512ull, 256ull);
+        CHECK(slot0Marker.cpu != nullptr, "W4.2 Slot-0 marker upload allocated");
+        visBuf.syncInstances(cmd0, 0u, gpuInst, full0, dirty, &matSys);
+        visBuf.renderViewport(cmd0, 0u, vt, nullptr, cam, sc.gpuOrigin(),
+                              static_cast<u32>(gpuInst.size()), render::ShadingMode::Solid, true,
+                              160u, 120u, 0.0f, false, &matSys);
+        const u64 slot0OffsetAfterRender = dx12.frameUploadOffset(0u);
+        dx12.submitFrameCommands(0u);
+        dx12.waitIdle();
+        dx12.profiler().readCompleted(0u);
+        const size_t profCountBefore = dx12.profiler().timings().size();
+        CHECK(slot0OffsetAfterRender >= 512ull && profCountBefore > 0u,
+              "W4.2 Slot-0 recorded non-zero upload ring offset and GpuProfiler pass timings");
+
+        // Verify initial screen positions: project centers at Y=0 and raised positions at Y=+1.05
+        Vec2f patchCenterPx{}, boxCenterPx{}, patchRaisedPx{}, boxRaisedPx{};
+        CHECK(cam.projectWorldToScreen({-0.95, 0.0, 0.0}, 320u, 240u, patchCenterPx) &&
+              cam.projectWorldToScreen({ 0.95, 0.0, 0.0}, 320u, 240u, boxCenterPx) &&
+              cam.projectWorldToScreen({-0.95, 1.05, 0.0}, 320u, 240u, patchRaisedPx) &&
+              cam.projectWorldToScreen({ 0.95, 1.05, 0.0}, 320u, 240u, boxRaisedPx),
+              "W4.3 Projected initial and raised test pixels");
+
+        // Execute pickPixelSync, marqueeSelectSync, and readbackColorRgbaSync via dedicated utility command list!
+        render::PickResultCpu pickCenter0{}, pickRaised0{};
+        CHECK(visBuf.pickPixelSync(vt, cam, static_cast<u32>(gpuInst.size()),
+                                   static_cast<u32>(patchCenterPx.x), static_cast<u32>(patchCenterPx.y), pickCenter0) &&
+              pickCenter0.hitValid != 0u && EntityId{pickCenter0.entityRaw} == patchId,
+              "W4.2 pickPixelSync on utility command list hits LivePatch at initial center");
+        CHECK(visBuf.pickPixelSync(vt, cam, static_cast<u32>(gpuInst.size()),
+                                   static_cast<u32>(patchRaisedPx.x), static_cast<u32>(patchRaisedPx.y), pickRaised0) &&
+              pickRaised0.hitValid == 0u,
+              "W4.2 Raised Y=+1.05 pixel is empty prior to upward patch deformation");
+
+        const auto marqueeHits = visBuf.marqueeSelectSync(vt, 0u, 0u, 319u, 239u, static_cast<u32>(gpuInst.size()));
+        CHECK(marqueeHits.size() == 2u, "W4.2 marqueeSelectSync on utility command list selects both entities");
+
+        const auto rgbaBefore = visBuf.readbackColorRgbaSync(vt);
+        CHECK(rgbaBefore.size() == 320ull * 240ull * 4ull,
+              "W4.2 readbackColorRgbaSync on utility command list reads full RGBA8 viewport");
+
+        // Confirm slot-0 upload offset and GpuProfiler timings were completely untouched by utility calls!
+        dx12.profiler().readCompleted(0u);
+        CHECK(dx12.frameUploadOffset(0u) == slot0OffsetAfterRender &&
+              dx12.profiler().timings().size() == profCountBefore,
+              "W4.2 Utility command list preserves slot-0 upload ring state and GpuProfiler queries");
+
+        // Render baseline DXR PathTracer BEFORE deformation so we also exercise live PT accumulation reset & TLAS update across refit!
+        render::PathTracerSettings ptCfg{};
+        ptCfg.denoiser      = render::PathTracerDenoiser::Progressive;
+        ptCfg.dlssQuality   = gpu::DlssQuality::Off;
+        ptCfg.sppPerFrame   = 4u;
+        ptCfg.maxBounces    = 2u;
+        ptCfg.showGrid      = false;
+        ptCfg.showWireframe = false;
+        auto sampleChromaBMinusR = [](const std::vector<u8>& rgba, u32 w, u32 h, Vec2f px) -> i32 {
+            const u32 x = std::min<u32>(static_cast<u32>(std::max(0.0f, px.x)), w - 1u);
+            const u32 y = std::min<u32>(static_cast<u32>(std::max(0.0f, px.y)), h - 1u);
+            const size_t idx = (static_cast<size_t>(y) * w + x) * 4u;
+            return static_cast<i32>(rgba[idx + 2u]) - static_cast<i32>(rgba[idx]);
+        };
+        if (pt.isSupported()) {
+            auto* cmdPt0 = dx12.beginFrameCommands(1u);
+            visBuf.renderViewport(cmdPt0, 1u, vt, nullptr, cam, sc.gpuOrigin(),
+                                  static_cast<u32>(gpuInst.size()), render::ShadingMode::Render, false,
+                                  160u, 120u, 0.008f, false, &matSys, true);
+            CHECK(pt.render(cmdPt0, 1u, vt, visBuf, sc, cam, ptCfg, 0u),
+                  "W4.3 Baseline DXR PathTracer rendered pre-deformation BLASes");
+            dx12.submitFrameCommands(1u);
+            const auto ptRgba0 = visBuf.readbackColorRgbaSync(vt);
+            CHECK(sampleChromaBMinusR(ptRgba0, vt.width, vt.height, patchCenterPx) > 35 &&
+                  sampleChromaBMinusR(ptRgba0, vt.width, vt.height, boxCenterPx) < -35 &&
+                  std::abs(sampleChromaBMinusR(ptRgba0, vt.width, vt.height, patchRaisedPx)) < 25 &&
+                  std::abs(sampleChromaBMinusR(ptRgba0, vt.width, vt.height, boxRaisedPx)) < 25,
+                  "W4.3 Baseline DXR PathTracer shades cyan Patch & red Box at Y=0 with neutral sky at Y=+1.05");
+        }
+        // Deform BOTH meshes upward by +1.05 m in local space (topology-preserving!):
+        // - Mesh 0: re-evaluate deformed SplinePatch cage on GPU (verifying pooled readback buffer reuse!)
+        // - Mesh 1: deform CanonicalMesh vertices directly (testing lazy static-BLAS -> updatable-BLAS promotion!)
+        for (auto& v : patchCage.vertices) v.pos.y += 1.05;
+        CanonicalMesh patchCanon1{};
+        CHECK(gpuSp.evaluateCageOnGpu(patchCage, patchOpts, 1.0f, patchCanon1) &&
+              patchCanon1.positions.size() == patchCanon0.positions.size() &&
+              patchCanon1.indices.size() == patchCanon0.indices.size(),
+              "W4.3 Deformed GPU SplinePatch evaluation preserved exact vertex/triangle topology");
+        CHECK(gpuSp.readbackBufferCapacityBytes() == pooledRbCap0,
+              "W4.3 Dx12SplinePatchGenerator reused pooled readback staging buffer with zero reallocation");
+
+        CanonicalMesh boxCanon1 = boxCanon0;
+        for (auto& p : boxCanon1.positions) p.y += 1.05f;
+        boxCanon1.recomputeBounds();
+
+        CHECK(updateMeshletVerticesAndBoundsInPlace(patchCanon1, mls[0]) &&
+              updateMeshletVerticesAndBoundsInPlace(boxCanon1, mls[1]),
+              "W4.3 updateMeshletVerticesAndBoundsInPlace updated vertices & meshlet spheres without re-meshletizing");
+
+        CHECK(visBuf.updateMeshVerticesInPlace(0u, mls[0], false, true) &&
+              visBuf.updateMeshVerticesInPlace(1u, mls[1], false, true),
+              "W4.3 updateMeshVerticesInPlace staged both sub-range MegaVertices + MegaMeshlets updates");
+        CHECK(dx12.hasPendingStagedUploads(),
+              "W4.3 updateMeshVerticesInPlace batched sub-range copies without synchronous waitIdle stalls");
+        CHECK(visBuf.meshUploadRevision() == uploadRev0,
+              "W4.3 In-place vertex/meshlet update did NOT rebuild the 6 scene mega-buffers");
+
+        if (pt.isSupported()) {
+            const auto& bases = visBuf.meshVertexBases();
+            const D3D12_GPU_VIRTUAL_ADDRESS baseVa = visBuf.verticesBuf().gpuAddress();
+            CHECK(pt.refitMeshBlas(0u, baseVa + static_cast<u64>(bases[0]) * sizeof(GpuVertex),
+                                   static_cast<u32>(mls[0].vertices.size())),
+                  "W4.1/W4.3 Cross-queue ComputeQueue BLAS refit succeeded on pre-flagged updatable mesh 0");
+            CHECK(pt.refitMeshBlas(1u, baseVa + static_cast<u64>(bases[1]) * sizeof(GpuVertex),
+                                   static_cast<u32>(mls[1].vertices.size())),
+                  "W4.1/W4.3 Cross-queue ComputeQueue BLAS lazy promotion + refit succeeded on static mesh 1");
+            CHECK(pt.accelStats().updatableBlasCount == 2u && pt.accelStats().compactedBlasCount == 0u,
+                  "W4.3 Static compacted BLAS lazily promoted to updatable BLAS without full-scene BLAS rebuild");
+        }
+
+        // Update SceneStore local bounding spheres and render immediately (NO CPU waitIdle() between refit and render!)
+        sc.setMeshIndex(patchId, 0u, patchCanon1.sphere);
+        sc.setMeshIndex(boxId, 1u, boxCanon1.sphere);
+        sc.evaluateHierarchy(jobs);
+        const bool full1 = sc.syncGpuInstances(cam.positionWorld(), jobs, gpuInst, dirty);
+
+        auto* cmd1 = dx12.beginFrameCommands(1u);
+        visBuf.syncInstances(cmd1, 1u, gpuInst, full1, dirty, &matSys);
+        visBuf.renderViewport(cmd1, 1u, vt, nullptr, cam, sc.gpuOrigin(),
+                              static_cast<u32>(gpuInst.size()), render::ShadingMode::Solid, true,
+                              static_cast<u32>(patchRaisedPx.x), static_cast<u32>(patchRaisedPx.y),
+                              0.016f, false, &matSys);
+        dx12.submitFrameCommands(1u);
+
+        // Verify VisBuf pick now hits BOTH raised meshes at Y=+1.05 and misses old center Y=0!
+        render::PickResultCpu pickCenter1{}, pickRaisedPatch1{}, pickRaisedBox1{};
+        CHECK(visBuf.pickPixelSync(vt, cam, static_cast<u32>(gpuInst.size()),
+                                   static_cast<u32>(patchCenterPx.x), static_cast<u32>(patchCenterPx.y), pickCenter1) &&
+              pickCenter1.hitValid == 0u,
+              "W4.3 Old Y=0 center is now empty after in-place upward deformation");
+        CHECK(visBuf.pickPixelSync(vt, cam, static_cast<u32>(gpuInst.size()),
+                                   static_cast<u32>(patchRaisedPx.x), static_cast<u32>(patchRaisedPx.y), pickRaisedPatch1) &&
+              pickRaisedPatch1.hitValid != 0u && EntityId{pickRaisedPatch1.entityRaw} == patchId,
+              "W4.3 Raised Y=+1.05 pixel now hits deformed LivePatch via in-place MegaVertices + MegaMeshlets");
+        CHECK(visBuf.pickPixelSync(vt, cam, static_cast<u32>(gpuInst.size()),
+                                   static_cast<u32>(boxRaisedPx.x), static_cast<u32>(boxRaisedPx.y), pickRaisedBox1) &&
+              pickRaisedBox1.hitValid != 0u && EntityId{pickRaisedBox1.entityRaw} == boxId,
+              "W4.3 Raised Y=+1.05 pixel now hits deformed Box via in-place MegaVertices + MegaMeshlets");
+
+        // Verify DXR PathTracer renders the cross-queue refitted + promoted BLASes accurately at Y=+1.05!
+        if (pt.isSupported()) {
+            auto* cmdPt = dx12.beginFrameCommands(0u);
+            visBuf.renderViewport(cmdPt, 0u, vt, nullptr, cam, sc.gpuOrigin(),
+                                  static_cast<u32>(gpuInst.size()), render::ShadingMode::Render, false,
+                                  160u, 120u, 0.032f, false, &matSys, true);
+            CHECK(pt.render(cmdPt, 0u, vt, visBuf, sc, cam, ptCfg, 0u),
+                  "W4.1/W4.3 DXR PathTracer rendered cross-queue refitted & promoted BLASes");
+            dx12.submitFrameCommands(0u);
+
+            const auto ptRgba = visBuf.readbackColorRgbaSync(vt);
+            CHECK(std::abs(sampleChromaBMinusR(ptRgba, vt.width, vt.height, patchCenterPx)) < 25 &&
+                  std::abs(sampleChromaBMinusR(ptRgba, vt.width, vt.height, boxCenterPx)) < 25 &&
+                  sampleChromaBMinusR(ptRgba, vt.width, vt.height, patchRaisedPx) > 35 &&
+                  sampleChromaBMinusR(ptRgba, vt.width, vt.height, boxRaisedPx) < -35,
+                  "W4.1/W4.3 DXR PathTracer pixels confirm refitted & promoted BLASes moved cleanly from Y=0 to Y=+1.05");
+        }
+
+        // Also verify zero-readback ComputeQueue -> DirectQueue GPU-to-GPU sub-range vertex copy!
+        RmfRibbonPlan directPlan{};
+        CHECK(buildRmfRibbonPlan(patchCage, patchOpts, directPlan), "W4.3 Built RmfRibbonPlan for zero-readback GPU copy");
+        GpuGeneratedMeshRef genRef{};
+        CHECK(gpuSp.evaluatePlanOnComputeQueue(directPlan, 1.0f, genRef, false) &&
+              genRef.vertexCount == mls[0].vertices.size(),
+              "W4.3 evaluatePlanOnComputeQueue(copyToReadback=false) dispatched zero-readback compute eval");
+        CHECK(visBuf.updateMeshVerticesFromGpuBuffer(0u, gpuSp.outputVertexBuffer(), genRef.vertexCount,
+                                                     mls[0].meshlets, gpuSp.lastComputeFenceValue()) &&
+              visBuf.meshUploadRevision() == uploadRev0,
+              "W4.3 updateMeshVerticesFromGpuBuffer queued cross-queue GPU-to-GPU sub-range copy without mega-buffer rebuild");
+
+        dx12.waitIdle();
+        vt.destroy(dx12);
+        gpuSp.shutdown();
+        pt.shutdown();
+        matSys.shutdown();
+        visBuf.shutdown();
+    }
+
+    dx12.shutdown();
+    std::printf("  Wave 4 DX12 multi-queue fences, deferred retirement, utility command list, >64 MiB overflow & zero-stall in-place mesh/BLAS refit verified\n");
+}
+#endif
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
 #if defined(FRAME_TEST_CPU_ONLY)
@@ -12555,6 +12924,7 @@ int main(int argc, char** argv) {
         {"Stage2MaterialsAndGpuRmfSplinePatch", "hardware", {}},
         {"Stage3DxrPathTracerAndStreamline", "hardware", {}},
         {"Dx12Hardware500k", "hardware", {}},
+        {"Wave4Dx12MultiQueueRetirementAndInPlaceMesh", "hardware", {}},
 #else
         {"SharedSlangParity", "hardware", [&]{ testSharedSlangParity(shaderDir); }},
         {"FullCoreDx12Sync009OrganicIsoparmsAndGlass", "hardware", [&]{ testFullCoreDx12Sync009OrganicIsoparmsAndGlass(jobs, shaderDir); }},
@@ -12563,6 +12933,7 @@ int main(int argc, char** argv) {
         {"Stage2MaterialsAndGpuRmfSplinePatch", "hardware", [&]{ testStage2MaterialsAndGpuRmfSplinePatch(jobs, shaderDir, repoRoot); }},
         {"Stage3DxrPathTracerAndStreamline", "hardware", [&]{ testStage3DxrPathTracerAndStreamline(jobs, exeDir, shaderDir, repoRoot); }},
         {"Dx12Hardware500k", "hardware", [&]{ testDx12Hardware500k(jobs, shaderDir); }},
+        {"Wave4Dx12MultiQueueRetirementAndInPlaceMesh", "hardware", [&]{ testWave4Dx12MultiQueueRetirementAndInPlaceMesh(jobs, shaderDir); }},
 #endif
     };
     bool matched = false;

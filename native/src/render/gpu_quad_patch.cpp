@@ -40,10 +40,6 @@ bool Dx12QuadPatchSolver::init(gpu::Dx12Context& ctx, const std::filesystem::pat
         0, D3D12_COMMAND_LIST_TYPE_COMPUTE, computeAlloc_.Get(), nullptr, IID_PPV_ARGS(&computeCmd_)));
     DX_CHECK(computeCmd_->Close());
 
-    DX_CHECK(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&computeFence_)));
-    computeEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    FRAME_ASSERT(computeEvent_ != nullptr);
-
     if (!deferPsos) {
         ensurePipelines();
         return psoRelax_ && psoBezierFit_ && psoG1Align_;
@@ -80,13 +76,8 @@ void Dx12QuadPatchSolver::ensurePipelines() {
 }
 
 void Dx12QuadPatchSolver::waitComputeIdle() {
-    if (!ctx_ || !computeFence_) return;
-    const u64 val = ++computeFenceVal_;
-    DX_CHECK(ctx_->computeQueue()->Signal(computeFence_.Get(), val));
-    if (computeFence_->GetCompletedValue() < val) {
-        DX_CHECK(computeFence_->SetEventOnCompletion(val, computeEvent_));
-        WaitForSingleObject(computeEvent_, INFINITE);
-    }
+    if (!ctx_ || !ctx_->computeQueue() || !ctx_->computeFence()) return;
+    ctx_->waitForComputeFenceValue(ctx_->signalComputeQueue());
 }
 
 void Dx12QuadPatchSolver::shutdown() {
@@ -125,11 +116,6 @@ void Dx12QuadPatchSolver::shutdown() {
     shaderDir_.clear();
     computeCmd_.Reset();
     computeAlloc_.Reset();
-    computeFence_.Reset();
-    if (computeEvent_) {
-        CloseHandle(computeEvent_);
-        computeEvent_ = nullptr;
-    }
     ctx_ = nullptr;
 }
 
