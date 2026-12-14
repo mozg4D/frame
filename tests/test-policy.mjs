@@ -464,7 +464,8 @@ export async function runBrowserSuite(suiteName, stages, {
           return async (launchOpts) => {
             if (launchOpts && (
               (launchOpts.headless !== undefined && Boolean(launchOpts.headless) !== Boolean(headless)) ||
-              launchOpts.args?.some(a => a.startsWith('--window-') || a.startsWith('--screen-'))
+              (launchOpts.channel && launchOpts.channel !== 'chromium') ||
+              launchOpts.args?.some(a => a.startsWith('--window-') || a.startsWith('--screen-') || a.includes('WebMCP'))
             )) {
               return target.launch(launchOpts);
             }
