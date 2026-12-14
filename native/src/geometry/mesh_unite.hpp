@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/job_system.hpp"
 #include "core/math.hpp"
 #include "core/types.hpp"
 #include "geometry/canonical_mesh.hpp"
@@ -28,6 +29,7 @@ struct UniteOperand {
 // - Emits watertight manifold mesh with 44° crease normals and cubic UVs.
 bool computeMeshUnite(std::span<const UniteOperand> operands,
                       const UniteParams& params,
-                      CanonicalMesh& outMesh);
+                      CanonicalMesh& outMesh,
+                      JobSystem* jobs = nullptr);
 
 } // namespace frame::cad

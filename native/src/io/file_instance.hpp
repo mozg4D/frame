@@ -23,6 +23,12 @@ namespace frame::io {
 class FileInstanceManager {
 public:
     void clear() { cache_.clear(); }
+    void pruneDeadMeshSlots(std::span<const u8> aliveSlotMask) {
+        std::erase_if(cache_, [&](const auto& kv) {
+            const u32 mi = kv.second.meshIndex;
+            return mi != kInvalidU32 && (mi >= aliveSlotMask.size() || aliveSlotMask[mi] == 0u);
+        });
+    }
     void setRootScenePath(std::filesystem::path p) { rootScenePath_ = std::move(p); }
 
     struct SyncedPartInfo {

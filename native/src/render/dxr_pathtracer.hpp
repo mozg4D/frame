@@ -89,7 +89,12 @@ public:
     // Synchronizes BLASes from uploaded MeshletizedMesh assets sharing VisBufRenderer's MegaVertices[].
     bool syncMeshes(std::span<const MeshletizedMesh> meshes,
                     const VisBufRenderer& visBuf,
-                    std::span<const bool> allowUpdateFlags = {});
+                    std::span<const bool> allowUpdateFlags = {},
+                    std::span<const u8> activeMeshMask = {});
+
+    // Prunes BLAS VRAM for dead/unreferenced mesh slots without rebuilding surviving BLASes.
+    u32  pruneDeadMeshes(std::span<const u8> activeMeshMask);
+    bool hasMeshBlas(u32 meshIdx) const { return accel_.hasValidBlas(meshIdx); }
 
     // In-place ComputeQueue BLAS refit (Morph / Neira / SplinePatch) + invalidates accumulation.
     bool refitMeshBlas(u32 meshIdx, D3D12_GPU_VIRTUAL_ADDRESS vertexVa, u32 vertexCount);

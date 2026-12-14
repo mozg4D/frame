@@ -8,9 +8,6 @@
 #include <bit>
 #include <cmath>
 #include <limits>
-#ifndef __EMSCRIPTEN__
-#include <thread>
-#endif
 #include <unordered_map>
 
 namespace frame::cad {
@@ -531,7 +528,8 @@ static bool computeMeshUniteNormalized(std::span<const UniteOperand> operands,
                       const UniteParams& params,
                       Vec3d worldCenter,
                       f64 worldScale,
-                      CanonicalMesh& outMesh) {
+                      CanonicalMesh& outMesh,
+                      JobSystem* jobs) {
     outMesh = CanonicalMesh{};
     outMesh.name = "Unite";
     if (operands.empty()) return false;
@@ -702,25 +700,12 @@ static bool computeMeshUniteNormalized(std::span<const UniteOperand> operands,
         }
     };
 
-#ifndef __EMSCRIPTEN__
-    const u32 hwThreads = std::max(1u, std::min<u32>(std::thread::hardware_concurrency(), nz));
-    if (hwThreads > 1u && totalPts >= 8192u) {
-        std::atomic<u32> nextZ{0u};
-        std::vector<std::thread> workers;
-        workers.reserve(hwThreads);
-        for (u32 t = 0; t < hwThreads; ++t) {
-            workers.emplace_back([&]() {
-                while (true) {
-                    const u32 z = nextZ.fetch_add(1u, std::memory_order_relaxed);
-                    if (z >= nz) break;
-                    sampleZSlice(z);
-                }
-            });
-        }
-        for (auto& w : workers) w.join();
-    } else
-#endif
-    {
+    JobSystem& jobPool = jobs ? *jobs : JobSystem::shared();
+    if (totalPts >= 8192u && nz > 1u && jobPool.threadCount() > 1u) {
+        jobPool.parallelFor(nz, 1u, [&](u32 zb, u32 ze) {
+            for (u32 z = zb; z < ze; ++z) sampleZSlice(z);
+        });
+    } else {
         for (u32 z = 0; z < nz; ++z) sampleZSlice(z);
     }
 
@@ -1008,7 +993,8 @@ static bool computeMeshUniteNormalized(std::span<const UniteOperand> operands,
 
 bool computeMeshUnite(std::span<const UniteOperand> operands,
                       const UniteParams& params,
-                      CanonicalMesh& outMesh) {
+                      CanonicalMesh& outMesh,
+                      JobSystem* jobs) {
     outMesh = CanonicalMesh{};
     outMesh.name = "Unite";
     // Evaluate the field in a translated, unit-extent frame. Distance, area,
@@ -1045,7 +1031,7 @@ bool computeMeshUnite(std::span<const UniteOperand> operands,
     UniteParams localParams = params;
     localParams.smoothing /= scale;
     if (!std::isfinite(localParams.smoothing) || localParams.smoothing > std::numeric_limits<f32>::max()) return false;
-    if (!computeMeshUniteNormalized(normalized, localParams, center, scale, outMesh)) {
+    if (!computeMeshUniteNormalized(normalized, localParams, center, scale, outMesh, jobs)) {
         outMesh = CanonicalMesh{};
         outMesh.name = "Unite";
         return false;

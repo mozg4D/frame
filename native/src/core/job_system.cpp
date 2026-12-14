@@ -4,6 +4,42 @@
 
 namespace frame {
 
+namespace {
+
+struct ActiveJobSystemScope {
+    const JobSystem*            sys  = nullptr;
+    const ActiveJobSystemScope* prev = nullptr;
+
+    explicit ActiveJobSystemScope(const JobSystem* s) noexcept;
+    ~ActiveJobSystemScope() noexcept;
+};
+
+thread_local const ActiveJobSystemScope* tlActiveJobChain = nullptr;
+
+ActiveJobSystemScope::ActiveJobSystemScope(const JobSystem* s) noexcept
+    : sys(s), prev(tlActiveJobChain) {
+    tlActiveJobChain = this;
+}
+
+ActiveJobSystemScope::~ActiveJobSystemScope() noexcept {
+    tlActiveJobChain = prev;
+}
+
+bool isCurrentThreadInside(const JobSystem* sys) noexcept {
+    for (const ActiveJobSystemScope* cur = tlActiveJobChain; cur != nullptr; cur = cur->prev) {
+        if (cur->sys == sys) return true;
+    }
+    return false;
+}
+
+} // namespace
+
+JobSystem& JobSystem::shared() {
+    // Heap-allocated process-lifetime singleton avoids Win32 ExitProcess atexit thread-join deadlocks.
+    static JobSystem* sInstance = new JobSystem();
+    return *sInstance;
+}
+
 JobSystem::JobSystem(u32 workerCount) {
 #if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
     (void)workerCount;
@@ -36,10 +72,22 @@ JobSystem::~JobSystem() {
 void JobSystem::parallelFor(u32 count, u32 grainSize, const std::function<void(u32, u32)>& fn) {
     if (count == 0) return;
     grainSize = std::max(grainSize, 1u);
-    if (count <= grainSize || workers_.empty()) {
+    if (count <= grainSize || workers_.empty() || isCurrentThreadInside(this)) {
         fn(0, count);
         return;
     }
+
+    // Contention-safe: if another thread is already driving a batch on this JobSystem, execute inline immediately.
+    bool expectedBusy = false;
+    if (!dispatchBusy_.compare_exchange_strong(expectedBusy, true, std::memory_order_acquire, std::memory_order_relaxed)) {
+        fn(0, count);
+        return;
+    }
+
+    struct BusyReleaseGuard {
+        std::atomic<bool>& flag;
+        ~BusyReleaseGuard() { flag.store(false, std::memory_order_release); }
+    } busyGuard{dispatchBusy_};
 
     Batch batch{};
     batch.fn = &fn;
@@ -55,12 +103,15 @@ void JobSystem::parallelFor(u32 count, u32 grainSize, const std::function<void(u
     }
     wakeCv_.notify_all();
 
-    // Main thread participates
-    while (true) {
-        const u32 start = batch.nextIndex.fetch_add(grainSize, std::memory_order_relaxed);
-        if (start >= count) break;
-        const u32 end = std::min(start + grainSize, count);
-        fn(start, end);
+    // Main thread participates (marked active so nested parallelFor falls back inline cleanly)
+    {
+        ActiveJobSystemScope activeScope(this);
+        while (true) {
+            const u32 start = batch.nextIndex.fetch_add(grainSize, std::memory_order_relaxed);
+            if (start >= count) break;
+            const u32 end = std::min(start + grainSize, count);
+            fn(start, end);
+        }
     }
 
     // Wait for workers to finish current batch
@@ -70,6 +121,7 @@ void JobSystem::parallelFor(u32 count, u32 grainSize, const std::function<void(u
 }
 
 void JobSystem::workerLoop(u32 /*workerIndex*/) {
+    ActiveJobSystemScope activeScope(this);
     u64 seenEpoch = 0;
     while (true) {
         Batch* batch = nullptr;

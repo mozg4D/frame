@@ -1361,19 +1361,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
     };
 
     auto canonicalMeshBytes = [](const CanonicalMesh& m) -> u64 {
-        return sizeof(CanonicalMesh) +
-               m.name.capacity() +
-               m.positions.size() * sizeof(Vec3f) +
-               m.normals.size() * sizeof(Vec3f) +
-               m.uvs.size() * sizeof(Vec2f) +
-               m.indices.size() * sizeof(u32) +
-               m.vertexEdgeFlags.size() * sizeof(u32) +
-               m.vertexSoftWeights.size() * sizeof(f32) +
-               m.triEdgeFlags.size() * sizeof(u8) +
-               m.triCurvatureMask.size() * sizeof(u8) +
-               m.triCellIds.size() * sizeof(u32) +
-               m.triMaterialIds.size() * sizeof(u16) +
-               m.materialPalette.size() * sizeof(u32);
+        return sizeof(CanonicalMesh) + canonicalMeshHeapBytes(m);
     };
 
     auto commitMeshUndo = [&scene, meshes, restoreCompSel, canonicalMeshBytes](EntityId id,
@@ -1388,6 +1376,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         he.label = label;
         HistoryCustomOp op{};
         op.approxBytes = canonicalMeshBytes(before) + canonicalMeshBytes(after) + 256u;
+        op.meshLeases.push_back(mi);
         const Guid128 g = scene.isAlive(id) ? scene.guids()[scene.toDense(id)] : Guid128{};
         op.undoFn = [&scene, meshes, restoreCompSel, mi, g, b = std::move(before), bSel = std::move(beforeSel)]() {
             if (mi < meshes->size()) {
@@ -3157,6 +3146,8 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     he.label = "Bake Quad Patch";
                     HistoryCustomOp op{};
                     op.approxBytes = 4096u;
+                    if (origDesc.meshIndex != kInvalidU32)  op.meshLeases.push_back(origDesc.meshIndex);
+                    if (patchDesc.meshIndex != kInvalidU32) op.meshLeases.push_back(patchDesc.meshIndex);
                     op.undoFn = [s = &scene, origDesc, patchGuid, savedCells]() {
                         if (EntityId p = s->findByGuid(patchGuid); p.isValid()) s->destroyEntity(p);
                         EntityId e = s->createEntity(origDesc);
@@ -5433,7 +5424,9 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 HistoryEntry he{};
                 he.label = "Quad Patch";
                 HistoryCustomOp op{};
-                op.approxBytes = 1024u + (hasMesh ? (beforeMesh.positions.size() + afterMesh.positions.size()) * sizeof(Vec3f) : 0u);
+                op.approxBytes = 1024u + (hasMesh ? ((sizeof(CanonicalMesh) + canonicalMeshHeapBytes(beforeMesh)) * 2u +
+                                                     (sizeof(CanonicalMesh) + canonicalMeshHeapBytes(afterMesh))) : 0u);
+                if (hasMesh && mi != kInvalidU32) op.meshLeases.push_back(mi);
                 op.undoFn = [&scene, meshes, g, mi, hasMesh, beforePresent, beforeCells, beforeMesh, beforeCage]() {
                     const EntityId eid = scene.findByGuid(g);
                     if (!eid.isValid() || !scene.isAlive(eid)) return;

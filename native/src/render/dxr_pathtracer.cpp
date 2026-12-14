@@ -219,13 +219,24 @@ void DxrPathTracer::freeViewport(u32 viewportId) {
 
 bool DxrPathTracer::syncMeshes(std::span<const MeshletizedMesh> meshes,
                                const VisBufRenderer& visBuf,
-                               std::span<const bool> allowUpdateFlags) {
+                               std::span<const bool> allowUpdateFlags,
+                               std::span<const u8> activeMeshMask) {
     if (!ctx_ || !accel_.isSupported()) return false;
-    const bool ok = accel_.buildBlasFromMeshes(meshes, visBuf.verticesBuf(), visBuf.meshVertexBases(), allowUpdateFlags);
+    const bool ok = accel_.buildBlasFromMeshes(meshes, visBuf.verticesBuf(), visBuf.meshVertexBases(), allowUpdateFlags, activeMeshMask);
     lastTlasMeshRev_ = visBuf.meshUploadRevision();
     tlasBuiltOnce_   = false;
     resetAccumulation();
     return ok;
+}
+
+u32 DxrPathTracer::pruneDeadMeshes(std::span<const u8> activeMeshMask) {
+    if (!ctx_ || !accel_.isSupported()) return 0u;
+    const u32 pruned = accel_.pruneDeadBlases(activeMeshMask);
+    if (pruned > 0u) {
+        tlasBuiltOnce_ = false;
+        resetAccumulation();
+    }
+    return pruned;
 }
 
 bool DxrPathTracer::refitMeshBlas(u32 meshIdx, D3D12_GPU_VIRTUAL_ADDRESS vertexVa, u32 vertexCount) {

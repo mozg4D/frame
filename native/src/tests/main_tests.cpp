@@ -17,6 +17,7 @@
 #include "geometry/mesh_unite.hpp"
 #include "geometry/primitives.hpp"
 #include "geometry/procedural_plants.hpp"
+#include "geometry/quad_spline_patch.hpp"
 #include "geometry/retopology.hpp"
 #include "geometry/rmf_ribbon_plan.hpp"
 #include "geometry/spline_edit.hpp"
@@ -73,6 +74,7 @@
 #include "tests/core_coverage_combinations.hpp"
 #include "tests/surface_coverage.hpp"
 
+#include <atomic>
 #include <bit>
 #include <functional>
 #include <exception>
@@ -83,6 +85,7 @@
 #include <fstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -12833,6 +12836,682 @@ static void testWave4Dx12MultiQueueRetirementAndInPlaceMesh(JobSystem& jobs, con
 }
 #endif
 
+static void testWave5CoreUndoJobGeometryAndStep(JobSystem& jobs) {
+    std::printf("[Test] Wave 5 (SceneAssets GC, Exact 256 MiB Undo Cap, Reentrant JobSystem, Geometry & STEP B-Rep) ...\n");
+
+    // -------------------------------------------------------------------------
+    // W5.1: Mesh-slot live/history tracking, reclamation & generator slot reuse
+    // -------------------------------------------------------------------------
+    {
+        SceneStore sc;
+        std::vector<CanonicalMesh> meshes;
+        sc.setCanonicalMeshesRef(&meshes);
+        sc.ensureDefaultMaterial();
+
+        for (int k = 0; k < 3; ++k) {
+            meshes.push_back(primitives::makeCube(0.2f + 0.05f * static_cast<f32>(k), 0.2f, 0.2f));
+            EntityCreateDesc d{};
+            d.name        = "Mesh_" + std::to_string(k);
+            d.kind        = EntityKind::Mesh;
+            d.meshIndex   = static_cast<u32>(k);
+            d.localSphere = meshes.back().sphere;
+            const EntityId id = sc.createEntity(d);
+            if (k == 1) sc.selectSingle(id);
+        }
+        const EntityId delId = sc.selectedEntities().front();
+
+        std::vector<u8> liveMask, refMask;
+        sc.collectLiveMeshSlots(3u, liveMask);
+        sc.collectReferencedMeshSlots(3u, refMask);
+        CHECK(liveMask.size() == 3u && liveMask[0] == 1u && liveMask[1] == 1u && liveMask[2] == 1u,
+              "W5.1 All 3 mesh slots initially live");
+
+        // Delete slot 1 with Undo -> slot 1 leaves liveMask, stays in refMask (leased by Undo stack!)
+        CHECK(sc.deleteEntitiesWithUndo({&delId, 1}), "W5.1 Deleted middle mesh entity with Undo");
+        sc.collectLiveMeshSlots(3u, liveMask);
+        sc.collectReferencedMeshSlots(3u, refMask);
+        CHECK(liveMask[0] == 1u && liveMask[1] == 0u && liveMask[2] == 1u,
+              "W5.1 Deleted slot 1 excluded from liveMask immediately");
+        CHECK(refMask[0] == 1u && refMask[1] == 1u && refMask[2] == 1u,
+              "W5.1 Deleted slot 1 retained in refMask while Undo entry holds meshIndex=1");
+        CHECK(sc.reclaimUnreferencedMeshes(meshes) == 0u && !meshes[1].indices.empty(),
+              "W5.1 reclaimUnreferencedMeshes preserves history-leased slot 1");
+
+        // Undo restores slot 1 to liveMask, Redo removes it again
+        CHECK(sc.undo() && sc.redoDepth() > 0u, "W5.1 Undo restored deleted mesh entity");
+        sc.collectLiveMeshSlots(3u, liveMask);
+        CHECK(liveMask[1] == 1u, "W5.1 Undone slot 1 is live again");
+        CHECK(sc.redo(), "W5.1 Redo re-deleted slot 1");
+
+        // Clear history -> slot 1 loses its last reference and is reclaimed!
+        sc.clearHistory();
+        sc.collectReferencedMeshSlots(3u, refMask);
+        CHECK(refMask[0] == 1u && refMask[1] == 0u && refMask[2] == 1u,
+              "W5.1 Clearing history releases slot 1 from refMask");
+        CHECK(sc.reclaimUnreferencedMeshes(meshes) == 1u &&
+              meshes[1].positions.capacity() == 0u && meshes[1].indices.capacity() == 0u &&
+              !meshes[0].indices.empty() && !meshes[2].indices.empty(),
+              "W5.1 reclaimUnreferencedMeshes freed unreferenced slot 1 heap buffers while keeping slots 0 and 2");
+
+        // Creating a new procedural ParamSolid reuses dead slot 1 instead of growing meshes past 3!
+        EntityCreateDesc sd{};
+        sd.name = "ReusedSlotSphere";
+        sd.kind = EntityKind::ParamSolid;
+        const EntityId sphId = sc.createEntity(sd);
+        parametric::ParamSolidDesc psd{};
+        psd.shape    = SplineShapeType::Sphere;
+        psd.diameter = 0.4;
+        sc.setParamSolidDesc(sphId, psd);
+        std::vector<u32> rebuilt;
+        CHECK(sc.evaluateCadGenerators(meshes, rebuilt, {}, {}, &jobs), "W5.1 Evaluated ParamSolid into free slot");
+        CHECK(meshes.size() == 3u && sc.meshIndices()[sc.toDense(sphId)] == 1u && !meshes[1].indices.empty(),
+              "W5.1 evaluateCadGenerators reused reclaimed slot 1 without growing canonical mesh vector");
+    }
+
+    // -------------------------------------------------------------------------
+    // W5.2: Exact 256 MiB Undo accounting & std::variant HistoryEntityMetaOp
+    // -------------------------------------------------------------------------
+    {
+        volatile size_t metaOpSize = sizeof(HistoryEntityMetaOp);
+        CHECK(metaOpSize < 1024u,
+              "W5.2 std::variant HistoryEntityMetaOp compacted well below legacy multi-kilobyte struct");
+        static_assert(sizeof(HistoryEntityMetaOp) < 1024u);
+
+        CanonicalMesh richMesh = primitives::makeCube(1.0f, 1.0f, 1.0f);
+        richMesh.uvs.assign(richMesh.positions.size(), {0.5f, 0.5f});
+        richMesh.vertexEdgeFlags.assign(richMesh.positions.size(), 1u);
+        richMesh.vertexSoftWeights.assign(richMesh.positions.size(), 0.75f);
+        richMesh.triMaterialIds.assign(richMesh.indices.size() / 3u, 2u);
+        const u64 richMeshBytes = canonicalMeshHeapBytes(richMesh);
+        const u64 minExpectedMeshBytes = richMesh.positions.capacity() * sizeof(Vec3f) +
+                                         richMesh.normals.capacity() * sizeof(Vec3f) +
+                                         richMesh.uvs.capacity() * sizeof(Vec2f) +
+                                         richMesh.indices.capacity() * sizeof(u32) +
+                                         richMesh.vertexEdgeFlags.capacity() * sizeof(u8) +
+                                         richMesh.vertexSoftWeights.capacity() * sizeof(f32) +
+                                         richMesh.triMaterialIds.capacity() * sizeof(u32);
+        CHECK(richMeshBytes >= minExpectedMeshBytes,
+              "W5.2 canonicalMeshHeapBytes accounts for all vertex/UV/flag/weight/triangle buffers");
+
+        SceneStore sc;
+        std::vector<CanonicalMesh> ms;
+        ms.push_back(richMesh);
+        sc.setCanonicalMeshesRef(&ms);
+        EntityCreateDesc ed{};
+        ed.name = "TaggedObj"; ed.kind = EntityKind::Mesh; ed.meshIndex = 0u; ed.localSphere = ms[0].sphere;
+        const EntityId eid = sc.createEntity(ed);
+
+        MorphTag& mt = sc.ensureMorphTag(eid);
+        mt.restPositions.assign(4096u, {1.0f, 2.0f, 3.0f});
+        MorphPose mp{};
+        mp.name = "Smile";
+        mp.deltas.assign(2048u, {0u, {0.1f, 0.0f, 0.0f}});
+        mp.rawKeysValue.assign(1024u, 7u);
+        mt.poses.push_back(std::move(mp));
+        mt.editSession.origWeights.assign(64u, 1.0);
+
+        SplinePhysicsTag& pt = sc.ensurePhysicsTag(eid);
+        pt.vertexMasses.assign(1024u, 1.0);
+        pt.restPos.assign(1024u, {0.0, 0.0, 0.0});
+
+        MaterialFaceTag mft{};
+        mft.tagUid      = sc.allocateFreshGuid();
+        mft.materialId  = 0u;
+        mft.faceIndices = {0u, 1u, 2u, 3u, 4u, 5u};
+        sc.setMaterialTags(eid, {mft});
+
+        CurvatureTag ct{};
+        ct.maskedFaces.assign(512u, 1u);
+        sc.addCurvatureTag(eid, std::move(ct));
+
+        AuthorRecord arec{};
+        arec.id      = "meta_blob";
+        arec.payload = std::string(8192u, 'x');
+        sc.authorData().replace(sc.guids()[sc.toDense(eid)], std::move(arec));
+
+        const EntitySnapshot snap = sc.snapshotEntity(eid);
+        const u64 snapBytes = snapshotHeapBytes(snap);
+        CHECK(snapBytes >= 4096ull * sizeof(Vec3f) + 2048ull * sizeof(std::pair<u32, Vec3f>) + 8192ull,
+              "W5.2 snapshotHeapBytes includes MorphTag, SplinePhysicsTag, MaterialFaceTag, CurvatureTag & AuthorEnvelope");
+
+        // Enforce strict 256 MiB Undo cap and verify historyEvictionRevision increments on eviction
+        constexpr u64 kUndoRamCap = 256ull * 1024ull * 1024ull;
+        const u64 evictRev0 = sc.historyEvictionRevision();
+        constexpr u64 kChunkBytes = 96ull * 1024ull * 1024ull; // 96 MiB logical reservation per custom op
+        for (int step = 0; step < 4; ++step) {
+            HistoryEntry he{};
+            he.label = "HeavyChunk_" + std::to_string(step);
+            HistoryCustomOp cop{};
+            cop.approxBytes = kChunkBytes;
+            cop.meshLeases  = {static_cast<u32>(step)};
+            cop.undoFn = []() {};
+            cop.redoFn = []() {};
+            he.ops.push_back(std::move(cop));
+            sc.commitHistory(std::move(he));
+        }
+        CHECK(sc.historyBytes() <= kUndoRamCap &&
+              sc.historyEvictionRevision() > evictRev0,
+              "W5.2 256 MiB Undo budget evicted oldest heavy history entries & bumped historyEvictionRevision");
+    }
+
+    // -------------------------------------------------------------------------
+    // W5.3: Reentrant/contended JobSystem, Boolean creaseAngleDeg, 27-neighbor weld,
+    //       MaterialFaceTag auto-weld remap, Morph spatial grid & BVH generationId
+    // -------------------------------------------------------------------------
+    {
+        // 1. Nested reentrant JobSystem::parallelFor
+        std::atomic<u64> nestedSum{0ull};
+        jobs.parallelFor(32u, 2u, [&](u32 b0, u32 e0) {
+            for (u32 outer = b0; outer < e0; ++outer) {
+                jobs.parallelFor(16u, 2u, [&](u32 b1, u32 e1) {
+                    for (u32 inner = b1; inner < e1; ++inner) {
+                        nestedSum.fetch_add(static_cast<u64>(outer * 16u + inner + 1u), std::memory_order_relaxed);
+                    }
+                });
+            }
+        });
+        constexpr u64 kTotalN = 32ull * 16ull;
+        CHECK(nestedSum.load() == (kTotalN * (kTotalN + 1ull)) / 2ull,
+              "W5.3 Nested reentrant JobSystem::parallelFor completes without deadlock with exact sum");
+
+        // 2. Concurrent multi-thread contention on shared JobSystem::parallelFor
+        std::atomic<u64> contendedSum{0ull};
+        std::vector<std::thread> callers;
+        for (u32 t = 0; t < 4u; ++t) {
+            callers.emplace_back([&]() {
+                for (u32 iter = 0; iter < 8u; ++iter) {
+                    jobs.parallelFor(64u, 4u, [&](u32 b, u32 e) {
+                        for (u32 idx = b; idx < e; ++idx) {
+                            contendedSum.fetch_add(static_cast<u64>(idx + 1u), std::memory_order_relaxed);
+                        }
+                    });
+                }
+            });
+        }
+        for (auto& th : callers) th.join();
+        CHECK(contendedSum.load() == 4ull * 8ull * ((64ull * 65ull) / 2ull),
+              "W5.3 Concurrent callers into JobSystem::parallelFor complete without deadlock");
+
+        // 3. Boolean preserves input.meshA->creaseAngleDeg (e.g. 72 deg vs default 44 deg)
+        CanonicalMesh cylA = primitives::makeCylinder(0.5f, 1.0f, 8u); // 45-deg side facets (>44 deg, <72 deg!)
+        cylA.creaseAngleDeg = 72.0f;
+        cylA.computeCreaseNormals();
+        CanonicalMesh cutter = primitives::makeCube(0.3f, 0.3f, 0.3f);
+        for (auto& p : cutter.positions) p = p + Vec3f{0.35f, 0.5f, 0.0f};
+        cutter.recomputeBounds();
+        cad::BooleanInput bi{};
+        bi.meshA = &cylA;
+        bi.meshB = &cutter;
+        bi.op    = cad::BooleanOp::Subtract;
+        CanonicalMesh boolOut{};
+        const bool boolOk = cad::computeMeshBoolean(bi, boolOut, &jobs);
+        CHECK(boolOk && std::abs(boolOut.creaseAngleDeg - 72.0f) < 1e-4f,
+              "W5.3 computeMeshBoolean preserved meshA->creaseAngleDeg (72 deg) & used JobSystem");
+
+        // 4. 27-neighbor LogicalMeshTopology::build across cell boundary
+        {
+            // Place two shared-corner vertices straddling x = 0.0 (cell -1 vs cell 0!) within 0.2 * weldRadius
+            CanonicalMesh straddle{};
+            constexpr f32 kEps = 1.5e-7f; // < weldRadius ~1e-6f on 2m-span mesh, opposite sides of 0.0!
+            straddle.positions = {
+                {-kEps, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f},
+                {+kEps, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {-1.0f, 0.0f, 0.0f}
+            };
+            straddle.normals.assign(6u, {0.0f, 0.0f, 1.0f});
+            straddle.indices = {0u, 1u, 2u, 3u, 4u, 5u};
+            straddle.recomputeBounds();
+            const auto sTopo = mesh_edit::LogicalMeshTopology::build(straddle);
+            CHECK(sTopo.logicalVertexCount() == 4u && sTopo.vertToLogical[0] == sTopo.vertToLogical[3],
+                  "W5.3 LogicalMeshTopology::build 27-neighbor lookup welds vertices straddling cell boundary x=0");
+        }
+
+        // 5. autoWeldSingleVertex remaps MaterialFaceTag::faceIndices cleanly
+        {
+            CanonicalMesh wmA = primitives::makeCube(1.0f, 1.0f, 1.0f); // 12 tris (0..11)
+            const auto wt = mesh_edit::LogicalMeshTopology::build(wmA);
+            const Vec3f dstP = wt.logicalPositions[1];
+            for (u32 ai : wt.logicalToAliases[0]) wmA.positions[ai] = dstP;
+            CanonicalMesh wmB = wmA;
+
+            std::vector<u32> triMap;
+            const u32 wDestA = mesh_edit::autoWeldSingleVertex(wmA, 0u, -1.0f, wt.logicalToAliases[0], &triMap);
+
+            MaterialFaceTag tag{};
+            tag.faceIndices = {0u, 5u, 10u, 11u};
+            std::vector<MaterialFaceTag> tags = {tag};
+            const u32 wDestB = mesh_edit::autoWeldSingleVertex(wmB, 0u, -1.0f, wt.logicalToAliases[0], tags);
+            const u32 newTriCount = static_cast<u32>(wmB.indices.size() / 3u);
+            CHECK(wDestA != kInvalidU32 && wDestB == wDestA && newTriCount == 10u && triMap.size() == 12u,
+                  "W5.3 autoWeldSingleVertex produced old->new triangle map (12 -> 10 tris)");
+            bool allInBounds = !tags[0].faceIndices.empty();
+            std::vector<u32> expectedFaces;
+            for (u32 oldF : {0u, 5u, 10u, 11u}) {
+                if (triMap[oldF] != kInvalidU32) expectedFaces.push_back(triMap[oldF]);
+            }
+            for (u32 nf : tags[0].faceIndices) {
+                if (nf >= newTriCount) allInBounds = false;
+            }
+            CHECK(allInBounds && tags[0].faceIndices == expectedFaces,
+                  "W5.3 autoWeldSingleVertex remapped MaterialFaceTag::faceIndices to exact surviving triangles");
+        }
+
+        // 6. MorphTag::adaptPolygonReference 3D spatial-grid adaptation
+        {
+            CanonicalMesh baseM = primitives::makeCube(1.0f, 1.0f, 1.0f);
+            MorphTag morph{};
+            morph.capturePolygonRest(baseM);
+            CanonicalMesh posedM = baseM;
+            for (auto& p : posedM.positions) {
+                if (p.y > 0.0f) p.y += 0.35f;
+            }
+            const u32 pIdx = morph.addPoseFromPolygon(posedM, "StretchTop");
+            morph.setPoseWeight(pIdx, 100.0);
+
+            // Split an edge on baseM (adding new vertices & changing vertex count) and adapt via spatial grid
+            const auto bt = mesh_edit::LogicalMeshTopology::build(baseM);
+            u32 splitV = kInvalidU32;
+            CHECK(mesh_edit::insertVertexOnEdge(baseM, bt.uniqueEdges[0].a, bt.uniqueEdges[0].b, 0.5f, splitV),
+                  "W5.3 Split cube edge before MorphTag::adaptPolygonReference");
+            morph.adaptPolygonReference(baseM);
+            CanonicalMesh evalM = baseM;
+            CHECK(morph.evaluatePolygon(evalM), "W5.3 Evaluated adapted MorphTag");
+            f32 maxY = -1e9f;
+            for (const auto& p : evalM.positions) maxY = std::max(maxY, p.y);
+            CHECK(std::abs(maxY - 0.85f) < 1e-4f,
+                  "W5.3 MorphTag::adaptPolygonReference spatial grid preserved +0.35m top displacement");
+        }
+
+        // 7. Monotonic QuadPatchGpuBvh::generationId prevents pointer-ABA collisions
+        {
+            const CanonicalMesh sph = primitives::makeSphere(0.5f, 16u, 12u);
+            u64 gen1 = 0ull, gen2 = 0ull;
+            {
+                cad::QuadPatchGpuBvh bvh1{};
+                CHECK(cad::buildQuadPatchGpuBvh(sph, bvh1) && bvh1.generationId > 0ull,
+                      "W5.3 First QuadPatchGpuBvh stamped non-zero generationId");
+                gen1 = bvh1.generationId;
+            }
+            {
+                cad::QuadPatchGpuBvh bvh2{};
+                CHECK(cad::buildQuadPatchGpuBvh(sph, bvh2) && bvh2.generationId > gen1,
+                      "W5.3 Second QuadPatchGpuBvh stamped strictly greater generationId even after freeing bvh1");
+                gen2 = bvh2.generationId;
+            }
+            CHECK(gen2 > gen1, "W5.3 QuadPatchGpuBvh::generationId is strictly monotonic");
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // W5.4: STEP NURBS SplinePatch child-cage relative handles, MAPPED_ITEM assemblies,
+    //       FACE_BOUND UV-trimmed analytic surfaces & non-overlapping triangulatePlanarFace
+    // -------------------------------------------------------------------------
+    {
+        // 1. EntityKind::SplinePatch with child Spline having relative Bezier handles + world translation
+        {
+            SceneStore sc;
+            std::vector<CanonicalMesh> ms;
+            sc.setCanonicalMeshesRef(&ms);
+
+            EntityCreateDesc pd{};
+            pd.name  = "DomedPatch";
+            pd.kind  = EntityKind::SplinePatch;
+            pd.local = Mat4d::translation({1.5, 0.4, -0.8});
+            const EntityId patchParent = sc.createEntity(pd);
+            SplinePatchParams spp{};
+            spp.mode    = SplinePatchMode::Organic;
+            spp.subdiv  = 8u;
+            spp.autoLod = false;
+            sc.setSplinePatchParams(patchParent, spp);
+
+            // Child Spline (1m x 1m in XZ, with relative Bezier handles arching +0.35m in +Y!)
+            SplineCageData domeCage = spline_edit::makeSquareSpline(1.0, 1.0, 0.0, 1); // XZ plane
+            for (auto& seg : domeCage.segments) {
+                const Vec3d dir = domeCage.vertices[seg.b].pos - domeCage.vertices[seg.a].pos;
+                seg.ha = dir * (1.0 / 3.0) + Vec3d{0.0, 0.35, 0.0};
+                seg.hb = dir * (-1.0 / 3.0) + Vec3d{0.0, 0.35, 0.0};
+            }
+            EntityCreateDesc cd{};
+            cd.name   = "ChildCage";
+            cd.kind   = EntityKind::Spline;
+            cd.parent = patchParent;
+            const EntityId childSp = sc.createEntity(cd);
+            SplineNodeData snd{};
+            snd.cage           = domeCage;
+            snd.isSurfacePatch = false; // Child spline of SplinePatch generator!
+            sc.setSplineData(childSp, snd);
+
+            sc.evaluateHierarchy(jobs);
+            std::vector<u32> rebuilt;
+            sc.evaluateCadGenerators(ms, rebuilt, {}, {}, &jobs);
+
+            std::vector<u8> stepBytes;
+            CHECK(io::exportSceneToStepBytes(sc, ms, stepBytes),
+                  "W5.4 Exported EntityKind::SplinePatch with child Spline to STEP");
+            const std::string stepTxt(reinterpret_cast<const char*>(stepBytes.data()), stepBytes.size());
+            CHECK(stepTxt.find("B_SPLINE_SURFACE_WITH_KNOTS") != std::string::npos,
+                  "W5.4 EntityKind::SplinePatch child cage exported as analytic B_SPLINE_SURFACE_WITH_KNOTS");
+
+            SceneStore impSc;
+            std::vector<CanonicalMesh> impMs;
+            io::MeshImportResult impRes{};
+            std::string impErr;
+            CHECK(io::importStepBytes(stepBytes, "DomedPatch", impSc, impMs, jobs, impRes, false, &impErr),
+                  "W5.4 Re-imported SplinePatch NURBS STEP cleanly");
+            // Base corners are at Y = 0.4, dome apex rises above 0.4 + 0.20 = 0.60, and X stays in [1.0, 2.0] (NOT pulled toward origin 0!)
+            CHECK(impRes.worldBounds.min.x > 0.95f && impRes.worldBounds.max.x < 2.05f &&
+                  impRes.worldBounds.min.y > 0.38f && impRes.worldBounds.max.y > 0.62f &&
+                  impRes.worldBounds.min.z > -1.35f && impRes.worldBounds.max.z < -0.25f,
+                  "W5.4 Relative Bezier handles preserved world translation & dome height on NURBS STEP round-trip");
+        }
+
+        // 2. STEP MAPPED_ITEM multi-instance assembly import (1 prototype mesh, 3 transformed occurrences) + DRAUGHTING_MODEL rejection
+        {
+            const std::string stepAsm =
+                "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('Asm'),'2;1');\nFILE_NAME('asm.step','2026',(''),(''),'','','');\n"
+                "FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n"
+                "#1=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n"
+                "#2=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));\n"
+                "#3=(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT());\n"
+                "#4=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNIT_ASSIGNED_CONTEXT((#1,#2,#3))REPRESENTATION_CONTEXT('3D','3D'));\n"
+                "#10=CARTESIAN_POINT('',(0.,0.,0.));\n"
+                "#11=DIRECTION('',(0.,0.,1.));\n"
+                "#12=DIRECTION('',(1.,0.,0.));\n"
+                "#13=AXIS2_PLACEMENT_3D('',#10,#11,#12);\n"
+                // Simple 100mm triangle-plate shell in part representation #30
+                "#20=CARTESIAN_POINT('',(0.,0.,0.));\n"
+                "#21=CARTESIAN_POINT('',(100.,0.,0.));\n"
+                "#22=CARTESIAN_POINT('',(0.,100.,0.));\n"
+                "#23=POLY_LOOP('',(#20,#21,#22));\n"
+                "#24=FACE_OUTER_BOUND('',#23,.T.);\n"
+                "#25=PLANE('',#13);\n"
+                "#26=ADVANCED_FACE('',(#24),#25,.T.);\n"
+                "#27=OPEN_SHELL('PartShell',(#26));\n"
+                "#28=SHELL_BASED_SURFACE_MODEL('BracketProto',(#27));\n"
+                "#30=MANIFOLD_SURFACE_SHAPE_REPRESENTATION('PartRep',(#13,#28),#4);\n"
+                "#31=REPRESENTATION_MAP(#13,#30);\n"
+                // 3 assembly placements in STEP Z-up (mm): (0,0,0), (500,0,0), (0,0,300)
+                "#40=CARTESIAN_POINT('',(500.,0.,0.));\n"
+                "#41=AXIS2_PLACEMENT_3D('',#40,#11,#12);\n"
+                "#42=CARTESIAN_POINT('',(0.,0.,300.));\n"
+                "#43=AXIS2_PLACEMENT_3D('',#42,#11,#12);\n"
+                "#50=MAPPED_ITEM('Inst_A',#31,#13);\n"
+                "#51=MAPPED_ITEM('Inst_B',#31,#41);\n"
+                "#52=MAPPED_ITEM('Inst_C',#31,#43);\n"
+                "#60=SHAPE_REPRESENTATION('RootAsm',(#13,#50,#51,#52),#4);\n"
+                "ENDSEC;\nEND-ISO-10303-21;\n";
+
+            SceneStore asmSc;
+            std::vector<CanonicalMesh> asmMs;
+            io::MeshImportResult asmRes{};
+            std::string asmErr;
+            const std::span<const u8> asmSpan(reinterpret_cast<const u8*>(stepAsm.data()), stepAsm.size());
+            CHECK(io::importStepBytes(asmSpan, "AsmTest", asmSc, asmMs, jobs, asmRes, false, &asmErr),
+                  "W5.4 Imported 3-instance MAPPED_ITEM STEP assembly cleanly");
+            CHECK(asmRes.importedMeshes == 1u && asmMs.size() == 1u,
+                  "W5.4 MAPPED_ITEM assembly shares 1 prototype CanonicalMesh across 3 instances");
+            u32 meshEntCount = 0u;
+            for (u32 s = 0; s < asmSc.count(); ++s) {
+                if (asmSc.kinds()[s] == EntityKind::Mesh) ++meshEntCount;
+            }
+            // In Frame Y-up (X, Z, -Y): X reaches 500+100 = 600mm (0.6m), Y reaches STEP Z = 300mm (0.3m)
+            CHECK(meshEntCount == 3u &&
+                  std::abs(asmRes.worldBounds.max.x - 0.6f) < 1e-4f &&
+                  std::abs(asmRes.worldBounds.max.y - 0.3f) < 1e-4f,
+                  "W5.4 MAPPED_ITEM assembly instantiated 3 positioned entities with exact STEP Z-up -> Frame Y-up transforms");
+
+            // DRAUGHTING_MODEL MAPPED_ITEM must reject atomically
+            std::string drwStep = stepAsm;
+            const size_t repPos = drwStep.find("SHAPE_REPRESENTATION('RootAsm'");
+            drwStep.replace(repPos, std::strlen("SHAPE_REPRESENTATION"), "DRAUGHTING_MODEL");
+            SceneStore drwSc;
+            std::vector<CanonicalMesh> drwMs;
+            io::MeshImportResult drwRes{};
+            std::string drwErr;
+            CHECK(!io::importStepBytes({reinterpret_cast<const u8*>(drwStep.data()), drwStep.size()},
+                                       "DrwReject", drwSc, drwMs, jobs, drwRes, false, &drwErr) && !drwErr.empty(),
+                  "W5.4 DRAUGHTING_MODEL MAPPED_ITEM rejected atomically with non-empty error");
+        }
+
+        // 3. UV-trimmed 90-degree partial CONICAL_SURFACE (+X,+Y quadrant only in STEP space) & concave dual-hole PLANE
+        {
+            const std::string trimStep =
+                "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('Trim'),'2;1');\nFILE_NAME('trim.step','2026',(''),(''),'','','');\n"
+                "FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n"
+                "#1=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n"
+                "#2=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));\n"
+                "#3=(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT());\n"
+                "#4=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNIT_ASSIGNED_CONTEXT((#1,#2,#3))REPRESENTATION_CONTEXT('3D','3D'));\n"
+                "#10=CARTESIAN_POINT('',(0.,0.,0.));\n"
+                "#11=DIRECTION('',(0.,0.,1.));\n"
+                "#12=DIRECTION('',(1.,0.,0.));\n"
+                "#13=AXIS2_PLACEMENT_3D('',#10,#11,#12);\n"
+                "#14=CARTESIAN_POINT('',(0.,0.,100.));\n"
+                "#15=AXIS2_PLACEMENT_3D('',#14,#11,#12);\n"
+                // 90-deg conical patch: r0=100 at z=0, semiAngle=0.25 rad -> r1=100+100*tan(0.25) at z=100, theta in [0, pi/2]
+                "#20=CONICAL_SURFACE('',#13,100.,0.25);\n"
+                "#21=CIRCLE('',#13,100.);\n"
+                "#22=CIRCLE('',#15,125.53419212210363);\n"
+                "#23=CARTESIAN_POINT('',(100.,0.,0.));\n"
+                "#24=CARTESIAN_POINT('',(0.,100.,0.));\n"
+                "#25=CARTESIAN_POINT('',(0.,125.53419212210363,100.));\n"
+                "#26=CARTESIAN_POINT('',(125.53419212210363,0.,100.));\n"
+                "#27=VERTEX_POINT('',#23);\n"
+                "#28=VERTEX_POINT('',#24);\n"
+                "#29=VERTEX_POINT('',#25);\n"
+                "#30=VERTEX_POINT('',#26);\n"
+                "#31=LINE('',#24,#35);\n"
+                "#32=LINE('',#26,#35);\n"
+                "#35=VECTOR('',#11,1.);\n"
+                "#40=EDGE_CURVE('',#27,#28,#21,.T.);\n"
+                "#41=EDGE_CURVE('',#28,#29,#31,.T.);\n"
+                "#42=EDGE_CURVE('',#30,#29,#22,.T.);\n"
+                "#43=EDGE_CURVE('',#27,#30,#32,.T.);\n"
+                "#50=ORIENTED_EDGE('',*,*,#40,.T.);\n"
+                "#51=ORIENTED_EDGE('',*,*,#41,.T.);\n"
+                "#52=ORIENTED_EDGE('',*,*,#42,.F.);\n"
+                "#53=ORIENTED_EDGE('',*,*,#43,.F.);\n"
+                "#54=EDGE_LOOP('',(#50,#51,#52,#53));\n"
+                "#55=FACE_OUTER_BOUND('',#54,.T.);\n"
+                "#56=ADVANCED_FACE('',(#55),#20,.T.);\n"
+                // Concave L-shaped PLANE (0..100 x 0..100 minus 50..100 x 50..100 => area 7500 mm^2) with two 10x10mm holes (-200 mm^2 => 7300 mm^2 = 0.0073 m^2)
+                "#60=CARTESIAN_POINT('',(200.,0.,0.));\n"
+                "#61=CARTESIAN_POINT('',(300.,0.,0.));\n"
+                "#62=CARTESIAN_POINT('',(300.,50.,0.));\n"
+                "#63=CARTESIAN_POINT('',(250.,50.,0.));\n"
+                "#64=CARTESIAN_POINT('',(250.,100.,0.));\n"
+                "#65=CARTESIAN_POINT('',(200.,100.,0.));\n"
+                "#66=POLY_LOOP('',(#60,#61,#62,#63,#64,#65));\n"
+                "#67=FACE_OUTER_BOUND('',#66,.T.);\n"
+                "#70=CARTESIAN_POINT('',(210.,10.,0.));\n"
+                "#71=CARTESIAN_POINT('',(220.,10.,0.));\n"
+                "#72=CARTESIAN_POINT('',(220.,20.,0.));\n"
+                "#73=CARTESIAN_POINT('',(210.,20.,0.));\n"
+                "#74=POLY_LOOP('',(#70,#71,#72,#73));\n"
+                "#75=FACE_BOUND('',#74,.T.);\n"
+                "#80=CARTESIAN_POINT('',(210.,70.,0.));\n"
+                "#81=CARTESIAN_POINT('',(220.,70.,0.));\n"
+                "#82=CARTESIAN_POINT('',(220.,80.,0.));\n"
+                "#83=CARTESIAN_POINT('',(210.,80.,0.));\n"
+                "#84=POLY_LOOP('',(#80,#81,#82,#83));\n"
+                "#85=FACE_BOUND('',#84,.T.);\n"
+                "#86=ADVANCED_FACE('',(#67,#75,#85),#25,.T.);\n"
+                "#90=OPEN_SHELL('',(#56));\n"
+                "#91=OPEN_SHELL('',(#86));\n"
+                "ENDSEC;\nEND-ISO-10303-21;\n";
+
+            SceneStore trSc;
+            std::vector<CanonicalMesh> trMs;
+            io::MeshImportResult trRes{};
+            std::string trErr;
+            CHECK(io::importStepBytes({reinterpret_cast<const u8*>(trimStep.data()), trimStep.size()},
+                                      "TrimTest", trSc, trMs, jobs, trRes, false, &trErr) && trMs.size() == 2u,
+                  "W5.4 Imported trimmed 90-deg CONICAL_SURFACE and concave 2-hole PLANE");
+
+            // Shell 0: 90-deg cone in STEP (+X, +Y, +Z) -> Frame Y-up (X>=0, Y>=0, Z<=0): X must NEVER go negative!
+            CHECK(trMs[0].bounds.min.x >= -1e-4f && trMs[0].bounds.max.z <= 1e-4f,
+                  "W5.4 UV-trimmed 90-deg CONICAL_SURFACE stayed strictly inside trimmed quadrant (no 360-deg wrap)");
+
+            // Shell 1: Concave L-shape with 2 holes -> sum of oriented triangle areas must equal exact net area 0.0073 m^2 (no overlapping/inverted fallback tris!)
+            f64 signedAreaY = 0.0;
+            bool allConsistentNormal = true;
+            for (size_t t = 0; t + 2 < trMs[1].indices.size(); t += 3) {
+                const Vec3f& a = trMs[1].positions[trMs[1].indices[t + 0]];
+                const Vec3f& b = trMs[1].positions[trMs[1].indices[t + 1]];
+                const Vec3f& c = trMs[1].positions[trMs[1].indices[t + 2]];
+                const Vec3f cr = cross(b - a, c - a);
+                // STEP +Z normal maps to Frame +Y normal!
+                if (cr.y <= 0.0f) allConsistentNormal = false;
+                signedAreaY += 0.5 * static_cast<f64>(cr.y);
+            }
+            CHECK(allConsistentNormal && std::abs(signedAreaY - 0.0073) < 1e-6,
+                  "W5.4 Concave 2-hole PLANE triangulated with 100% positive normals and exact net area (zero overlapping fallback tris)");
+        }
+    }
+}
+
+#if !defined(FRAME_TEST_CPU_ONLY)
+static void testWave5Dx12AssetGcAndDeadBlasPruning(JobSystem& jobs,
+                                                   const std::filesystem::path& shaderDir) {
+    std::printf("[Test] Wave 5 Hardware (DX12 VisBuf Dead-Slot Skipping & DXR Dead-BLAS Pruning) ...\n");
+
+    gpu::Dx12Context dx12;
+    gpu::Dx12InitOptions opts{};
+    opts.enableDebugLayer    = false;
+    opts.enableGpuValidation = false;
+    if (!dx12.init(opts) || !dx12.device()) {
+        gBlockedHardware.emplace_back("Wave5 DX12 context initialization failed");
+        std::printf("[BLOCKED hardware] Wave5 DX12 context initialization failed\n");
+        return;
+    }
+
+    render::VisBufRenderer visBuf;
+    render::MaterialSystem matSys;
+    render::DxrPathTracer  pt;
+    CHECK(visBuf.init(dx12, shaderDir) && matSys.init(dx12), "W5.1 Hardware VisBufRenderer & MaterialSystem initialized");
+    const bool ptOk = pt.init(dx12, shaderDir) && pt.isSupported();
+    CHECK(ptOk, "W5.1 Hardware DxrPathTracer initialized");
+
+    SceneStore sc;
+    std::vector<CanonicalMesh> canon;
+    std::vector<MeshletizedMesh> mls;
+    sc.setCanonicalMeshesRef(&canon);
+    sc.ensureDefaultMaterial();
+
+    EntityId ids[3]{};
+    for (u32 i = 0; i < 3u; ++i) {
+        canon.push_back(primitives::makeSphere(0.35f, 16u, 12u));
+        mls.push_back(buildMeshlets(canon.back()));
+        EntityCreateDesc d{};
+        d.name        = "Sphere_" + std::to_string(i);
+        d.kind        = EntityKind::Mesh;
+        d.local       = Mat4d::translation({(static_cast<f64>(i) - 1.0) * 1.2, 0.0, 0.0});
+        d.meshIndex   = i;
+        d.localSphere = canon.back().sphere;
+        ids[i] = sc.createEntity(d);
+    }
+    sc.evaluateHierarchy(jobs);
+    matSys.syncFromScene(sc);
+
+    std::vector<u8> liveMask;
+    sc.collectLiveMeshSlots(3u, liveMask);
+    visBuf.uploadMeshes(mls, liveMask);
+    CHECK(visBuf.residentMeshCount() == 3u && visBuf.isMeshResident(1u),
+          "W5.1 Hardware VisBuf uploaded all 3 initial live meshes");
+    if (ptOk) {
+        CHECK(pt.syncMeshes(mls, visBuf, {}, liveMask) && pt.accelStats().blasCount == 3u && pt.hasMeshBlas(1u),
+              "W5.1 Hardware DXR built BLASes for all 3 live meshes");
+    }
+
+    // Delete middle entity (slot 1) with Undo -> CPU mesh stays in canon[1] for Undo, but GPU prunes BLAS & skips mega-buffer upload!
+    CHECK(sc.deleteEntitiesWithUndo({&ids[1], 1}), "W5.1 Hardware deleted middle entity with Undo");
+    const Guid128 midGuid = sc.guids()[0]; // ensure we find revived entity by name after Undo
+    (void)midGuid;
+    sc.evaluateHierarchy(jobs);
+    sc.collectLiveMeshSlots(3u, liveMask);
+    CHECK(liveMask[0] == 1u && liveMask[1] == 0u && liveMask[2] == 1u, "W5.1 Hardware slot 1 marked non-live");
+
+    if (ptOk) {
+        pt.pruneDeadMeshes(liveMask);
+        CHECK(!pt.hasMeshBlas(1u) && pt.hasMeshBlas(0u) && pt.hasMeshBlas(2u) && pt.accelStats().blasCount == 2u,
+              "W5.1 Hardware DxrPathTracer::pruneDeadMeshes immediately released dead BLAS 1 while keeping BLAS 0 & 2");
+    }
+    visBuf.uploadMeshes(mls, liveMask);
+    CHECK(visBuf.residentMeshCount() == 2u && !visBuf.isMeshResident(1u) &&
+          visBuf.isMeshResident(0u) && visBuf.isMeshResident(2u),
+          "W5.1 Hardware VisBufRenderer::uploadMeshes skipped non-live slot 1 in VRAM mega-buffers");
+
+    // Render VisBuf + DXR frame with pruned slot 1
+    render::ViewportTargets vt;
+    vt.resize(dx12, 320u, 240u);
+    ViewportCamera cam(ViewKind::Perspective);
+    cam.setTargetAndAngles({0.0, 0.0, 0.0}, 0.0, 0.0, 3.8);
+    cam.updateMatrices(320.0f / 240.0f, sc.gpuOrigin());
+    std::vector<GpuInstanceData> gpuInst;
+    std::vector<u32> dirty;
+    const bool full0 = sc.syncGpuInstances(cam.positionWorld(), jobs, gpuInst, dirty);
+    {
+        auto* cmd = dx12.beginFrameCommands(0u);
+        visBuf.syncInstances(cmd, 0u, gpuInst, full0, dirty, &matSys);
+        visBuf.renderViewport(cmd, 0u, vt, nullptr, cam, sc.gpuOrigin(),
+                              static_cast<u32>(gpuInst.size()), render::ShadingMode::Render, false,
+                              160u, 120u, 0.016f, false, &matSys, ptOk);
+        if (ptOk) {
+            render::PathTracerSettings ptCfg{};
+            ptCfg.denoiser      = render::PathTracerDenoiser::Progressive;
+            ptCfg.dlssQuality   = gpu::DlssQuality::Off;
+            ptCfg.sppPerFrame   = 2u;
+            ptCfg.maxBounces    = 2u;
+            ptCfg.showGrid      = false;
+            ptCfg.showWireframe = false;
+            CHECK(pt.render(cmd, 0u, vt, visBuf, sc, cam, ptCfg, 0u),
+                  "W5.1 Hardware DXR PathTracer rendered cleanly with pruned dead BLAS slot");
+        }
+        dx12.submitFrameCommands(0u);
+    }
+
+    // Center pixel (where deleted Sphere_1 stood at X=0) must miss!
+    render::PickResultCpu centerPick0{};
+    CHECK(visBuf.pickPixelSync(vt, cam, static_cast<u32>(gpuInst.size()), 160u, 120u, centerPick0) &&
+          centerPick0.hitValid == 0u,
+          "W5.1 Hardware center pixel misses while Sphere_1 is deleted");
+
+    // Undo revives slot 1 -> non-resident check re-uploads slot 1 and rebuilds only missing BLAS 1!
+    CHECK(sc.undo(), "W5.1 Hardware Undo revived Sphere_1");
+    sc.evaluateHierarchy(jobs);
+    sc.collectLiveMeshSlots(3u, liveMask);
+    CHECK(liveMask[1] == 1u && !visBuf.isMeshResident(1u),
+          "W5.1 Hardware detected revived slot 1 is non-resident in VisBuf");
+    visBuf.uploadMeshes(mls, liveMask);
+    if (ptOk) {
+        CHECK(pt.syncMeshes(mls, visBuf, {}, liveMask) && pt.hasMeshBlas(1u) && pt.accelStats().blasCount == 3u,
+              "W5.1 Hardware DXR restored BLAS for revived slot 1 on Undo");
+    }
+    const bool full1 = sc.syncGpuInstances(cam.positionWorld(), jobs, gpuInst, dirty);
+    {
+        auto* cmd = dx12.beginFrameCommands(1u);
+        visBuf.syncInstances(cmd, 1u, gpuInst, full1, dirty, &matSys);
+        visBuf.renderViewport(cmd, 1u, vt, nullptr, cam, sc.gpuOrigin(),
+                              static_cast<u32>(gpuInst.size()), render::ShadingMode::Solid, true,
+                              160u, 120u, 0.016f, false, &matSys);
+        dx12.submitFrameCommands(1u);
+    }
+    render::PickResultCpu centerPick1{};
+    const bool hitRevived = visBuf.pickPixelSync(vt, cam, static_cast<u32>(gpuInst.size()), 160u, 120u, centerPick1) &&
+                            centerPick1.hitValid != 0u &&
+                            sc.isAlive(EntityId{centerPick1.entityRaw}) &&
+                            sc.meshIndices()[sc.toDense(EntityId{centerPick1.entityRaw})] == 1u;
+    CHECK(hitRevived,
+          "W5.1 Hardware center pixel hits revived Sphere_1 (meshIndex=1) after Undo re-upload");
+
+    dx12.waitIdle();
+    vt.destroy(dx12);
+    pt.shutdown();
+    matSys.shutdown();
+    visBuf.shutdown();
+    dx12.shutdown();
+}
+#endif
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
 #if defined(FRAME_TEST_CPU_ONLY)
@@ -12916,6 +13595,7 @@ int main(int argc, char** argv) {
             gFailures += runSurfaceCoverage(jobs);
             gAssertions += surfaceCoverageAssertionCount();
         }},
+        {"Wave5CoreUndoJobGeometryAndStep", "cpu", [&]{ testWave5CoreUndoJobGeometryAndStep(jobs); }},
 #if defined(FRAME_TEST_CPU_ONLY)
         {"SharedSlangParity", "hardware", {}},
         {"FullCoreDx12Sync009OrganicIsoparmsAndGlass", "hardware", {}},
@@ -12925,6 +13605,7 @@ int main(int argc, char** argv) {
         {"Stage3DxrPathTracerAndStreamline", "hardware", {}},
         {"Dx12Hardware500k", "hardware", {}},
         {"Wave4Dx12MultiQueueRetirementAndInPlaceMesh", "hardware", {}},
+        {"Wave5Dx12AssetGcAndDeadBlasPruning", "hardware", {}},
 #else
         {"SharedSlangParity", "hardware", [&]{ testSharedSlangParity(shaderDir); }},
         {"FullCoreDx12Sync009OrganicIsoparmsAndGlass", "hardware", [&]{ testFullCoreDx12Sync009OrganicIsoparmsAndGlass(jobs, shaderDir); }},
@@ -12934,6 +13615,7 @@ int main(int argc, char** argv) {
         {"Stage3DxrPathTracerAndStreamline", "hardware", [&]{ testStage3DxrPathTracerAndStreamline(jobs, exeDir, shaderDir, repoRoot); }},
         {"Dx12Hardware500k", "hardware", [&]{ testDx12Hardware500k(jobs, shaderDir); }},
         {"Wave4Dx12MultiQueueRetirementAndInPlaceMesh", "hardware", [&]{ testWave4Dx12MultiQueueRetirementAndInPlaceMesh(jobs, shaderDir); }},
+        {"Wave5Dx12AssetGcAndDeadBlasPruning", "hardware", [&]{ testWave5Dx12AssetGcAndDeadBlasPruning(jobs, shaderDir); }},
 #endif
     };
     bool matched = false;

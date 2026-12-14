@@ -164,7 +164,8 @@ bool Dx12QuadPatchSolver::solve(u64 bvhCacheKey,
     const u32 diagCnt   = std::max<u32>(1u, static_cast<u32>(topo.diagData.size()));
     const u32 incCnt    = std::max<u32>(1u, static_cast<u32>(topo.incSegData.size()));
 
-    const bool needBvhUpload = (bvhCacheKey == 0ull) || (bvhCacheKey != cachedBvhKey_) ||
+    const u64 effectiveKey = (bvh.generationId != 0ull) ? bvh.generationId : bvhCacheKey;
+    const bool needBvhUpload = (effectiveKey == 0ull) || (effectiveKey != cachedBvhKey_) ||
                                (cachedBvhNodes_ != nodeCount) || (cachedBvhTris_ != triCount) ||
                                !bvhNodesBuf_.valid() || !bvhTrisBuf_.valid();
     if (needBvhUpload) {
@@ -401,7 +402,7 @@ bool Dx12QuadPatchSolver::solve(u64 bvhCacheKey,
     waitComputeIdle();
 
     if (needBvhUpload) {
-        cachedBvhKey_   = bvhCacheKey;
+        cachedBvhKey_   = effectiveKey;
         cachedBvhNodes_ = nodeCount;
         cachedBvhTris_  = triCount;
     }

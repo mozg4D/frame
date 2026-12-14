@@ -72,25 +72,103 @@ struct SceneAssets {
     std::vector<CanonicalMesh>    canonical;
     std::vector<MeshletizedMesh>  meshlets;
     std::vector<BoundingSphere4f> spheres;
+    std::vector<u8>               slotAlive;
+    std::vector<u32>              freeSlots; // Sorted descending so back() pops lowest free index
 
     void clear() {
         canonical.clear();
         meshlets.clear();
         spheres.clear();
+        slotAlive.clear();
+        freeSlots.clear();
+    }
+
+    void syncAppendedFromCanonical() {
+        if (canonical.size() < meshlets.size()) {
+            meshlets.resize(canonical.size());
+            spheres.resize(canonical.size());
+            slotAlive.resize(canonical.size());
+            std::erase_if(freeSlots, [&](u32 idx) { return idx >= canonical.size(); });
+        }
+        while (slotAlive.size() < canonical.size()) slotAlive.push_back(1u);
+        while (spheres.size() < canonical.size())   spheres.push_back(canonical[spheres.size()].sphere);
+        while (meshlets.size() < canonical.size()) {
+            const u32 idx = static_cast<u32>(meshlets.size());
+            meshlets.push_back(buildMeshlets(canonical[idx]));
+        }
     }
 
     u32 addMesh(CanonicalMesh cm) {
+        syncAppendedFromCanonical();
+        while (!freeSlots.empty()) {
+            const u32 idx = freeSlots.back();
+            freeSlots.pop_back();
+            if (idx < canonical.size() && idx < slotAlive.size() && slotAlive[idx] == 0u) {
+                spheres[idx]   = cm.sphere;
+                meshlets[idx]  = buildMeshlets(cm);
+                canonical[idx] = std::move(cm);
+                slotAlive[idx] = 1u;
+                return idx;
+            }
+        }
         const u32 idx = static_cast<u32>(canonical.size());
         spheres.push_back(cm.sphere);
         meshlets.push_back(buildMeshlets(cm));
         canonical.push_back(std::move(cm));
+        slotAlive.push_back(1u);
         return idx;
     }
 
     void rebuildMesh(u32 idx) {
+        syncAppendedFromCanonical();
         if (idx >= canonical.size()) return;
-        spheres[idx]  = canonical[idx].sphere;
-        meshlets[idx] = buildMeshlets(canonical[idx]);
+        slotAlive[idx] = 1u;
+        spheres[idx]   = canonical[idx].sphere;
+        meshlets[idx]  = buildMeshlets(canonical[idx]);
+    }
+
+    u32 collectGarbage(const SceneStore& scene,
+                       std::vector<u8>& outRefMask,
+                       std::vector<u8>& outLiveMask) {
+        syncAppendedFromCanonical();
+        const u32 n = static_cast<u32>(canonical.size());
+        scene.collectReferencedMeshSlots(n, outRefMask);
+        scene.collectLiveMeshSlots(n, outLiveMask);
+        u32 reclaimed = 0u;
+        for (u32 i = 0; i < n; ++i) {
+            if (outRefMask[i] == 0u) {
+                if (slotAlive[i] != 0u || !canonical[i].positions.empty() || !meshlets[i].vertices.empty()) {
+                    canonical[i] = CanonicalMesh{};
+                    meshlets[i]  = MeshletizedMesh{};
+                    spheres[i]   = {};
+                    slotAlive[i] = 0u;
+                    ++reclaimed;
+                }
+            } else {
+                slotAlive[i] = 1u;
+                if (outLiveMask[i] != 0u && meshlets[i].vertices.empty() && !canonical[i].positions.empty()) {
+                    spheres[i]  = canonical[i].sphere;
+                    meshlets[i] = buildMeshlets(canonical[i]);
+                }
+            }
+        }
+        u32 newSize = n;
+        while (newSize > 0u && slotAlive[newSize - 1u] == 0u) {
+            --newSize;
+        }
+        if (newSize < n) {
+            canonical.resize(newSize);
+            meshlets.resize(newSize);
+            spheres.resize(newSize);
+            slotAlive.resize(newSize);
+            outRefMask.resize(newSize);
+            outLiveMask.resize(newSize);
+        }
+        freeSlots.clear();
+        for (u32 idx = newSize; idx > 0u; --idx) {
+            if (slotAlive[idx - 1u] == 0u) freeSlots.push_back(idx - 1u);
+        }
+        return reclaimed;
     }
 };
 
@@ -2006,10 +2084,7 @@ int main(int argc, char** argv) {
                                             const cad::QuadPatchGpuTopo& topo,
                                             std::vector<Vec4f>& outPos,
                                             std::vector<Vec4f>& outHandles) -> bool {
-            const u64 bvhKey = reinterpret_cast<uintptr_t>(bvh.nodes.data()) ^
-                               (static_cast<u64>(bvh.tris.size()) << 32) ^
-                               static_cast<u64>(bvh.nodes.size());
-            return quadPatchSolver.solve(bvhKey, bvh, topo, outPos, outHandles);
+            return quadPatchSolver.solve(bvh.generationId, bvh, topo, outPos, outHandles);
         };
     }
 
@@ -2183,22 +2258,47 @@ int main(int argc, char** argv) {
     scene.setCloneMeshCallback([&](u32 srcMeshIdx) -> u32 {
         if (srcMeshIdx >= assets.canonical.size()) return kInvalidU32;
         CanonicalMesh cloned = assets.canonical[srcMeshIdx];
-        const u32 newIdx = static_cast<u32>(assets.canonical.size());
-        assets.spheres.push_back(cloned.sphere);
-        assets.meshlets.push_back(buildMeshlets(cloned));
-        assets.canonical.push_back(std::move(cloned));
+        const u32 newIdx = assets.addMesh(std::move(cloned));
         gpuMeshesDirty = true;
         return newIdx;
     });
+
+    std::vector<u8> meshRefMask;
+    std::vector<u8> meshLiveMask;
+    u64             lastAssetGcStructRev = 0;
+    u64             lastAssetGcHistRev   = 0;
+
+    auto syncAssetGarbage = [&]() {
+        assets.collectGarbage(scene, meshRefMask, meshLiveMask);
+        fileInstanceMgr.pruneDeadMeshSlots(meshRefMask);
+        lastAssetGcStructRev = scene.structureRevision();
+        lastAssetGcHistRev   = scene.historyEvictionRevision();
+        if (compTopoMeshIdx != kInvalidU32 &&
+            (compTopoMeshIdx >= assets.slotAlive.size() || assets.slotAlive[compTopoMeshIdx] == 0u)) {
+            compTopoMeshIdx = kInvalidU32;
+            compTopoDirty   = true;
+        }
+        // If Undo revived a previously skipped/non-resident mesh slot, trigger upload cleanly.
+        for (u32 mi = 0; mi < static_cast<u32>(meshLiveMask.size()); ++mi) {
+            if (meshLiveMask[mi] != 0u && !assets.canonical[mi].positions.empty() && !renderer.isMeshResident(mi)) {
+                gpuMeshesDirty = true;
+                break;
+            }
+        }
+        if (!gpuMeshesDirty && pathTracer.isSupported()) {
+            pathTracer.pruneDeadMeshes(meshLiveMask);
+        }
+    };
 
     auto syncDxrBlas = [&]() {
         if (!pathTracer.isSupported()) {
             dxrBlasDirty = false;
             return;
         }
-        if (assets.meshlets.empty()) buildDefaultPrimitiveAssets(assets);
+        assets.collectGarbage(scene, meshRefMask, meshLiveMask);
+        fileInstanceMgr.pruneDeadMeshSlots(meshRefMask);
         const size_t mc = assets.meshlets.size();
-        auto allowUpdate = std::make_unique<bool[]>(mc);
+        auto allowUpdate = std::make_unique<bool[]>(std::max<size_t>(mc, 1u));
         std::fill_n(allowUpdate.get(), mc, false);
         for (u32 s = 0; s < scene.count(); ++s) {
             const EntityId eid = scene.entityIds()[s];
@@ -2223,16 +2323,19 @@ int main(int argc, char** argv) {
             }
             if (dyn) allowUpdate[mi] = true;
         }
-        pathTracer.syncMeshes(assets.meshlets, renderer, std::span<const bool>(allowUpdate.get(), mc));
+        pathTracer.syncMeshes(assets.meshlets, renderer, std::span<const bool>(allowUpdate.get(), mc), meshLiveMask);
         dxrBlasDirty = false;
     };
 
     auto syncGpuMeshes = [&]() {
-        if (assets.meshlets.empty()) buildDefaultPrimitiveAssets(assets);
+        assets.collectGarbage(scene, meshRefMask, meshLiveMask);
+        fileInstanceMgr.pruneDeadMeshSlots(meshRefMask);
+        lastAssetGcStructRev = scene.structureRevision();
+        lastAssetGcHistRev   = scene.historyEvictionRevision();
         for (size_t i = 0; i < assets.canonical.size() && i < assets.meshlets.size(); ++i) {
             assets.meshlets[i].materialTable = assets.canonical[i].materialPalette;
         }
-        renderer.uploadMeshes(assets.meshlets);
+        renderer.uploadMeshes(assets.meshlets, meshLiveMask);
         gpuMeshesDirty = false;
         if (pathTracer.isSupported()) dxrBlasDirty = true;
     };
@@ -2337,14 +2440,49 @@ int main(int argc, char** argv) {
             }
         }
 
+        // Remap masked MaterialFaceTag::faceIndices when single-vertex Auto-Weld dropped degenerate faces!
+        const std::vector<u32> weldTriRemap = gizmo.takeLastWeldTriRemap();
+        bool hasMatTagsSnap = false;
+        std::vector<MaterialFaceTag> beforeMatTags, afterMatTags;
+        if (!weldTriRemap.empty() && ownerEnt.isValid() && scene.isAlive(ownerEnt)) {
+            if (const auto* curTags = scene.materialTags(ownerEnt); curTags && !curTags->empty()) {
+                beforeMatTags = *curTags;
+                const u32 newTriCount = static_cast<u32>(assets.canonical[meshIdx].indices.size() / 3u);
+                if (scene.remapEntityMaterialFaceTags(ownerEnt, weldTriRemap, newTriCount)) {
+                    hasMatTagsSnap = true;
+                    if (const auto* updTags = scene.materialTags(ownerEnt)) afterMatTags = *updTags;
+                }
+            }
+        }
+
         CanonicalMesh afterMesh = assets.canonical[meshIdx];
         const mesh_edit::ComponentSelection savedBeforeSel = beforeSelOpt.value_or(compSel);
         const mesh_edit::ComponentSelection savedAfterSel  = compSel;
         const mesh_edit::EditMode savedEditMode            = editMode;
         const Guid128 savedOwnerGuid = (ownerEnt.isValid() && scene.isAlive(ownerEnt)) ? scene.guids()[scene.toDense(ownerEnt)] : Guid128{};
         const auto savedPivotAfter   = gizmo.tempComponentPivotState();
-        const u64 estBytes = (beforeMesh.positions.size() + afterMesh.positions.size()) * sizeof(Vec3f) +
-                             (beforeMesh.indices.size() + afterMesh.indices.size()) * sizeof(u32) + 512u;
+
+        auto compSelBytes = [](const mesh_edit::ComponentSelection& s) -> u64 {
+            return sizeof(mesh_edit::ComponentSelection) +
+                   static_cast<u64>(s.vertices.capacity()) * sizeof(u32) +
+                   static_cast<u64>(s.edges.capacity()) * sizeof(mesh_edit::EdgeKey) +
+                   static_cast<u64>(s.faces.capacity()) * sizeof(u32);
+        };
+        auto matTagsBytes = [](const std::vector<MaterialFaceTag>& tags) -> u64 {
+            u64 b = static_cast<u64>(tags.capacity()) * sizeof(MaterialFaceTag);
+            for (const auto& t : tags) {
+                b += static_cast<u64>(t.faceIndices.capacity()) * sizeof(u32) +
+                     static_cast<u64>(t.cellIndices.capacity()) * sizeof(u32);
+            }
+            return b;
+        };
+        const u64 estBytes = sizeof(CanonicalMesh) * 2u +
+                             canonicalMeshHeapBytes(beforeMesh) + canonicalMeshHeapBytes(afterMesh) +
+                             compSelBytes(savedBeforeSel) + compSelBytes(savedAfterSel) +
+                             sizeof(MorphTag) * 2u +
+                             (hasMorphSnap ? (morphTagHeapBytes(beforeMorphTag) + morphTagHeapBytes(afterMorphTag)) : 0ull) +
+                             (hasMatTagsSnap ? (matTagsBytes(beforeMatTags) + matTagsBytes(afterMatTags)) : 0ull) +
+                             256u;
 
         auto restoreSelectionSafe = [&scene, &compSel, &compTopo, &compTopoMeshIdx, &compTopoDirty, &editMode, &gizmo, meshIdx, savedOwnerGuid, savedEditMode](
                                         const mesh_edit::ComponentSelection& srcSel,
@@ -2374,20 +2512,33 @@ int main(int argc, char** argv) {
         he.label = label;
         HistoryCustomOp op{};
         op.approxBytes = estBytes;
-        op.undoFn = [&scene, &applyMeshMutation, restoreSelectionSafe, meshIdx, b = std::move(beforeMesh), savedBeforeSel, savedPivotAfter, hasMorphSnap, morphOwnerGuid, beforeMorphTag]() mutable {
+        op.meshLeases.push_back(meshIdx);
+        op.undoFn = [&scene, &applyMeshMutation, restoreSelectionSafe, meshIdx, savedOwnerGuid,
+                     b = std::move(beforeMesh), savedBeforeSel, savedPivotAfter,
+                     hasMorphSnap, morphOwnerGuid, bm = std::move(beforeMorphTag),
+                     hasMatTagsSnap, bTags = std::move(beforeMatTags)]() mutable {
             applyMeshMutation(meshIdx, b);
+            if (hasMatTagsSnap && savedOwnerGuid.isValid()) {
+                if (EntityId oe = scene.findByGuid(savedOwnerGuid); oe.isValid()) scene.setMaterialTags(oe, bTags);
+            }
             if (hasMorphSnap) {
                 if (EntityId me = scene.findByGuid(morphOwnerGuid); me.isValid()) {
-                    if (auto* mt = scene.morphTag(me)) { *mt = beforeMorphTag; scene.markCadDirty(); }
+                    if (auto* mt = scene.morphTag(me)) { *mt = bm; scene.markCadDirty(); }
                 }
             }
             restoreSelectionSafe(savedBeforeSel, b, savedPivotAfter);
         };
-        op.redoFn = [&scene, &applyMeshMutation, restoreSelectionSafe, meshIdx, a = std::move(afterMesh), savedAfterSel, savedPivotAfter, hasMorphSnap, morphOwnerGuid, afterMorphTag]() mutable {
+        op.redoFn = [&scene, &applyMeshMutation, restoreSelectionSafe, meshIdx, savedOwnerGuid,
+                     a = std::move(afterMesh), savedAfterSel, savedPivotAfter,
+                     hasMorphSnap, morphOwnerGuid, am = std::move(afterMorphTag),
+                     hasMatTagsSnap, aTags = std::move(afterMatTags)]() mutable {
             applyMeshMutation(meshIdx, a);
+            if (hasMatTagsSnap && savedOwnerGuid.isValid()) {
+                if (EntityId oe = scene.findByGuid(savedOwnerGuid); oe.isValid()) scene.setMaterialTags(oe, aTags);
+            }
             if (hasMorphSnap) {
                 if (EntityId me = scene.findByGuid(morphOwnerGuid); me.isValid()) {
-                    if (auto* mt = scene.morphTag(me)) { *mt = afterMorphTag; scene.markCadDirty(); }
+                    if (auto* mt = scene.morphTag(me)) { *mt = am; scene.markCadDirty(); }
                 }
             }
             restoreSelectionSafe(savedAfterSel, a, savedPivotAfter);
@@ -2406,13 +2557,14 @@ int main(int argc, char** argv) {
         if (resetTransientTools) resetTransientTools();
         scene.clear();
         scene.ensureDefaultMaterial();
+        fileInstanceMgr.clear();
         materials.clearTextures();
         materials.setEnvironmentMode(0u);
         lastSyncedEnvCam = EntityId::invalid();
         lastSyncedEnvModeStr.clear();
         lastSyncedEnvPath.clear();
         pathTracer.resetAccumulation();
-        buildDefaultPrimitiveAssets(assets);
+        assets.clear();
         syncGpuMeshes();
         compSel.clear();
         compTopoDirty = true;
@@ -3015,6 +3167,8 @@ int main(int argc, char** argv) {
                 he.label = "Bake Quad Patch";
                 HistoryCustomOp op{};
                 op.approxBytes = 4096u;
+                if (origDesc.meshIndex != kInvalidU32)  op.meshLeases.push_back(origDesc.meshIndex);
+                if (patchDesc.meshIndex != kInvalidU32) op.meshLeases.push_back(patchDesc.meshIndex);
                 op.undoFn = [s = &scene, origDesc, patchGuid, savedCells]() {
                     if (EntityId p = s->findByGuid(patchGuid); p.isValid()) s->destroyEntity(p);
                     EntityId e = s->createEntity(origDesc);
@@ -5774,6 +5928,8 @@ int main(int argc, char** argv) {
                 he.label = "Bake Quad Patch";
                 HistoryCustomOp op{};
                 op.approxBytes = 4096u;
+                if (origDesc.meshIndex != kInvalidU32)  op.meshLeases.push_back(origDesc.meshIndex);
+                if (patchDesc.meshIndex != kInvalidU32) op.meshLeases.push_back(patchDesc.meshIndex);
                 op.undoFn = [s = &scene, origDesc, patchGuid, savedCells]() {
                     if (EntityId p = s->findByGuid(patchGuid); p.isValid()) s->destroyEntity(p);
                     EntityId e = s->createEntity(origDesc);
@@ -10262,7 +10418,12 @@ int main(int argc, char** argv) {
                         updateDeformedMeshesFast(rebuilt);
                     }
                 }
-                if (gpuMeshesDirty) syncGpuMeshes();
+                if (!gpuMeshesDirty &&
+            (scene.structureRevision() != lastAssetGcStructRev ||
+             scene.historyEvictionRevision() != lastAssetGcHistRev)) {
+            syncAssetGarbage();
+        }
+        if (gpuMeshesDirty) syncGpuMeshes();
                 materials.syncFromScene(scene, exePlayerMode ? exePlayerFilesRoot
                                                      : (currentFilePath.empty() ? std::filesystem::path{} : currentFilePath.parent_path()));
                 const bool fu = scene.syncGpuInstances(scene.gpuOrigin(), jobs, cpuInstances, dirtySlots);
@@ -10334,7 +10495,12 @@ int main(int argc, char** argv) {
                     gpuMeshesDirty = true;
                 }
             }
-            if (gpuMeshesDirty) syncGpuMeshes();
+            if (!gpuMeshesDirty &&
+            (scene.structureRevision() != lastAssetGcStructRev ||
+             scene.historyEvictionRevision() != lastAssetGcHistRev)) {
+            syncAssetGarbage();
+        }
+        if (gpuMeshesDirty) syncGpuMeshes();
 
             statusBanner = exportCancelRequested ? "Video export cancelled"
                          : saved ? ("Rendered " + std::to_string(writtenFrames) + " frames (" + std::to_string(rw) + "x" +
@@ -14131,6 +14297,11 @@ int main(int argc, char** argv) {
                     }
                 }
             }
+        }
+        if (!gpuMeshesDirty &&
+            (scene.structureRevision() != lastAssetGcStructRev ||
+             scene.historyEvictionRevision() != lastAssetGcHistRev)) {
+            syncAssetGarbage();
         }
         if (gpuMeshesDirty) syncGpuMeshes();
         const EntityId rtCamEnt = (lookThroughCamera && activeCameraEntity.isValid() && scene.isAlive(activeCameraEntity))
