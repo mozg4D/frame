@@ -19,10 +19,7 @@ f32 calcPosWeldEps(const CanonicalMesh& mesh) {
     return std::max(r * 1e-5f, 1e-6f);
 }
 
-u64 quantizePosKey(Vec3f p, f32 invGrid) {
-    const i64 qx = static_cast<i64>(std::llround(static_cast<f64>(p.x) * static_cast<f64>(invGrid)));
-    const i64 qy = static_cast<i64>(std::llround(static_cast<f64>(p.y) * static_cast<f64>(invGrid)));
-    const i64 qz = static_cast<i64>(std::llround(static_cast<f64>(p.z) * static_cast<f64>(invGrid)));
+u64 packPosCellKey(i64 qx, i64 qy, i64 qz) {
     const u64 ux = static_cast<u64>(qx) & 0x1FFFFFull;
     const u64 uy = static_cast<u64>(qy) & 0x1FFFFFull;
     const u64 uz = static_cast<u64>(qz) & 0x1FFFFFull;
@@ -100,21 +97,47 @@ LogicalMeshTopology LogicalMeshTopology::build(const CanonicalMesh& mesh) {
 
     topo.vertToLogical.resize(vc, 0u);
     const f32 eps = calcPosWeldEps(mesh);
-    const f32 invGrid = 1.0f / eps;
+    const f32 weldRadius = eps * 2.0f;
+    const f32 weldRadSq  = weldRadius * weldRadius;
+    // Cell width slightly larger than weldRadius guarantees |floor(a/C) - floor(b/C)| <= 1 for all |a - b| <= weldRadius!
+    const f64 invCell = 1.0 / (static_cast<f64>(weldRadius) * 1.01);
 
     std::unordered_map<u64, std::vector<u32>> buckets;
     buckets.reserve(vc);
 
     for (size_t v = 0; v < vc; ++v) {
         const Vec3f& p = mesh.positions[v];
-        const u64 key = quantizePosKey(p, invGrid);
+        const i64 qx = static_cast<i64>(std::floor(static_cast<f64>(p.x) * invCell));
+        const i64 qy = static_cast<i64>(std::floor(static_cast<f64>(p.y) * invCell));
+        const i64 qz = static_cast<i64>(std::floor(static_cast<f64>(p.z) * invCell));
+        const u64 centerKey = packPosCellKey(qx, qy, qz);
         u32 foundLog = kInvalidU32;
-        if (auto it = buckets.find(key); it != buckets.end()) {
+        if (auto it = buckets.find(centerKey); it != buckets.end()) {
             for (u32 lid : it->second) {
                 const Vec3f d = topo.logicalPositions[lid] - p;
-                if (dot(d, d) <= eps * eps * 4.0f) {
+                if (dot(d, d) <= weldRadSq) {
                     foundLog = lid;
                     break;
+                }
+            }
+        }
+        if (foundLog == kInvalidU32) {
+            f32 bestD2 = weldRadSq;
+            for (i64 dz = -1; dz <= 1; ++dz) {
+                for (i64 dy = -1; dy <= 1; ++dy) {
+                    for (i64 dx = -1; dx <= 1; ++dx) {
+                        if (dx == 0 && dy == 0 && dz == 0) continue;
+                        auto it = buckets.find(packPosCellKey(qx + dx, qy + dy, qz + dz));
+                        if (it == buckets.end()) continue;
+                        for (u32 lid : it->second) {
+                            const Vec3f d = topo.logicalPositions[lid] - p;
+                            const f32 d2 = dot(d, d);
+                            if (d2 <= bestD2) {
+                                bestD2   = d2;
+                                foundLog = lid;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -122,7 +145,7 @@ LogicalMeshTopology LogicalMeshTopology::build(const CanonicalMesh& mesh) {
             foundLog = static_cast<u32>(topo.logicalPositions.size());
             topo.logicalPositions.push_back(p);
             topo.logicalToAliases.emplace_back();
-            buckets[key].push_back(foundLog);
+            buckets[centerKey].push_back(foundLog);
         }
         topo.vertToLogical[v] = foundLog;
         topo.logicalToAliases[foundLog].push_back(static_cast<u32>(v));
@@ -315,7 +338,9 @@ void applyLogicalVertexDelta(CanonicalMesh& mesh,
 u32 autoWeldSingleVertex(CanonicalMesh& mesh,
                          u32 movedLogicalVert,
                          f32 weldToleranceLocal,
-                         std::span<const u32> movedAliasIndices) {
+                         std::span<const u32> movedAliasIndices,
+                         std::vector<u32>* outOldToNewTriMap) {
+    if (outOldToNewTriMap) outOldToNewTriMap->clear();
     if (mesh.positions.empty() || mesh.indices.size() < 3) return kInvalidU32;
 
     std::unordered_set<u32> movedAliasSet;
@@ -401,6 +426,8 @@ u32 autoWeldSingleVertex(CanonicalMesh& mesh,
     newIndices.reserve(mesh.indices.size());
     if (hasTriMats) newTriMats.reserve(triCount);
     if (hasTriEdge) newTriEdges.reserve(triCount);
+    if (outOldToNewTriMap) outOldToNewTriMap->assign(triCount, kInvalidU32);
+    bool droppedAnyTri = false;
 
     for (size_t t = 0; t < triCount; ++t) {
         const u32 i0 = mesh.indices[t * 3 + 0];
@@ -413,15 +440,19 @@ u32 autoWeldSingleVertex(CanonicalMesh& mesh,
             const Vec3f c  = cross(e1, e2);
             const f32 scale = std::max({dot(e1, e1), dot(e2, e2), 1e-30f});
             if (dot(c, c) <= scale * scale * 1e-12f || (c.x == 0.0f && c.y == 0.0f && c.z == 0.0f)) {
+                droppedAnyTri = true;
                 continue;
             }
         }
+        const u32 newTriIdx = static_cast<u32>(newIndices.size() / 3u);
+        if (outOldToNewTriMap) (*outOldToNewTriMap)[t] = newTriIdx;
         newIndices.push_back(i0);
         newIndices.push_back(i1);
         newIndices.push_back(i2);
         if (hasTriMats) newTriMats.push_back(mesh.triMaterialIds[t]);
         if (hasTriEdge) newTriEdges.push_back(mesh.triEdgeFlags[t]);
     }
+    if (outOldToNewTriMap && !droppedAnyTri) outOldToNewTriMap->clear();
 
     mesh.indices = std::move(newIndices);
     if (hasTriMats) mesh.triMaterialIds = std::move(newTriMats);

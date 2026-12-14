@@ -342,6 +342,9 @@ public:
                           mesh_edit::ComponentSelection* outBeforeSel = nullptr,
                           bool* outNeedGpuRebuild = nullptr);
 
+    // Consumes any old-to-new triangle index map produced by single-vertex Auto-Weld during the last completed drag.
+    std::vector<u32> takeLastWeldTriRemap() { return std::move(compLastWeldTriRemap_); }
+
     void cancelComponentDrag(CanonicalMesh& mesh,
                              mesh_edit::ComponentSelection* sel = nullptr);
 
@@ -559,6 +562,7 @@ private:
     bool                            compUseSoftSel_      = false;
     bool                            compTopologyMutated_ = false;
     bool                            compSingleVertex_    = false;
+    std::vector<u32>                compLastWeldTriRemap_;
     f32                             startUiScale_        = 1.0f;
 
     // Cached multi-selection gizmo frame (O(1) per frame even when 500k objects are selected via Ctrl+A!)

@@ -230,10 +230,36 @@ u64 fieldHeapBytes(const FrameFieldEntry& field) {
 
 u64 morphHeapBytes(const MorphTag& morph) {
     u64 bytes = stringHeapBytes(morph.uid) + stringHeapBytes(morph.activePoseId) +
-                vectorHeapBytes(morph.restPositions) + splineCageHeapBytes(morph.restCage) + vectorHeapBytes(morph.poses);
+                vectorHeapBytes(morph.restPositions) + splineCageHeapBytes(morph.restCage) +
+                vectorHeapBytes(morph.poses) + vectorHeapBytes(morph.editSession.origWeights);
     for (const auto& pose : morph.poses) {
-        bytes += stringHeapBytes(pose.id) + stringHeapBytes(pose.name) + vectorHeapBytes(pose.deltas);
+        bytes += stringHeapBytes(pose.id) + stringHeapBytes(pose.name) +
+                 vectorHeapBytes(pose.deltas) + vectorHeapBytes(pose.handleDeltas) +
+                 vectorHeapBytes(pose.rawKeysValue) + vectorHeapBytes(pose.rawCurveMetaValue) +
+                 vectorHeapBytes(pose.rawTransformGroupsValue);
+        for (const auto& [hKey, _] : pose.handleDeltas) bytes += stringHeapBytes(hKey);
     }
+    return bytes;
+}
+
+u64 authorRecordHeapBytes(const AuthorRecord& rec) {
+    u64 bytes = stringHeapBytes(rec.id) + stringHeapBytes(rec.kind) + stringHeapBytes(rec.format) +
+                stringHeapBytes(rec.payload) + stringHeapBytes(rec.name) +
+                vectorHeapBytes(rec.refsJson) + vectorHeapBytes(rec.rawDataValue) + vectorHeapBytes(rec.rawRefsValue);
+    for (const auto& r : rec.refsJson) bytes += stringHeapBytes(r);
+    return bytes;
+}
+
+u64 authorEnvelopeHeapBytes(const AuthorEnvelope& env) {
+    u64 bytes = 0;
+    if (env.records.bucket_count() > 1u) bytes += env.records.bucket_count() * sizeof(void*);
+    bytes += env.records.size() * (sizeof(decltype(env.records)::value_type) + 2u * sizeof(void*));
+    for (const auto& [key, rec] : env.records) {
+        bytes += stringHeapBytes(key) + authorRecordHeapBytes(rec);
+    }
+    if (env.retired.bucket_count() > 1u) bytes += env.retired.bucket_count() * sizeof(void*);
+    bytes += env.retired.size() * (sizeof(std::string) + 2u * sizeof(void*));
+    for (const auto& id : env.retired) bytes += stringHeapBytes(id);
     return bytes;
 }
 
@@ -262,14 +288,6 @@ u64 sceneProgramHeapBytes(const SceneControlProgram& program) {
     return bytes;
 }
 
-u64 snapshotHeapBytes(const EntitySnapshot& snap) {
-    return stringHeapBytes(snap.name) + splineCageHeapBytes(snap.splineData.cage) +
-           patchUvHeapBytes(snap.splinePatchParams.patchUV) + stringHeapBytes(snap.instanceParams.externalFile) +
-           cameraHeapBytes(snap.cameraParams) + solidHeapBytes(snap.paramSolidDesc) +
-           paramSplineHeapBytes(snap.paramSplineDesc) + plantHeapBytes(snap.plantParams) +
-           stockAssetHeapBytes(snap.stockAssetParams) + vectorHeapBytes(snap.opaqueObjectParams);
-}
-
 bool guidLess(Guid128 lhs, Guid128 rhs) {
     return lhs.hi != rhs.hi ? lhs.hi < rhs.hi : lhs.lo < rhs.lo;
 }
@@ -282,6 +300,54 @@ struct ScopedHistoryReplay {
 };
 
 } // namespace
+
+u64 canonicalMeshHeapBytes(const CanonicalMesh& mesh) {
+    return stringHeapBytes(mesh.name) +
+           vectorHeapBytes(mesh.positions) +
+           vectorHeapBytes(mesh.normals) +
+           vectorHeapBytes(mesh.uvs) +
+           vectorHeapBytes(mesh.indices) +
+           vectorHeapBytes(mesh.vertexEdgeFlags) +
+           vectorHeapBytes(mesh.vertexSoftWeights) +
+           vectorHeapBytes(mesh.triEdgeFlags) +
+           vectorHeapBytes(mesh.triCurvatureMask) +
+           vectorHeapBytes(mesh.triCellIds) +
+           vectorHeapBytes(mesh.triMaterialIds) +
+           vectorHeapBytes(mesh.materialPalette);
+}
+
+u64 morphTagHeapBytes(const MorphTag& morph) {
+    return morphHeapBytes(morph);
+}
+
+u64 snapshotHeapBytes(const EntitySnapshot& snap) {
+    u64 bytes = stringHeapBytes(snap.name) + splineCageHeapBytes(snap.splineData.cage) +
+                patchUvHeapBytes(snap.splinePatchParams.patchUV) + stringHeapBytes(snap.instanceParams.externalFile) +
+                cameraHeapBytes(snap.cameraParams) + solidHeapBytes(snap.paramSolidDesc) +
+                paramSplineHeapBytes(snap.paramSplineDesc) + plantHeapBytes(snap.plantParams) +
+                stockAssetHeapBytes(snap.stockAssetParams) + vectorHeapBytes(snap.opaqueObjectParams) +
+                morphHeapBytes(snap.morphTag) + physicsHeapBytes(snap.physicsTag) +
+                vectorHeapBytes(snap.materialTags) + vectorHeapBytes(snap.curvatureTags) +
+                authorEnvelopeHeapBytes(snap.authorEnvelope);
+    for (const auto& tag : snap.materialTags) {
+        bytes += vectorHeapBytes(tag.faceIndices) + vectorHeapBytes(tag.cellIndices);
+    }
+    for (const auto& ct : snap.curvatureTags) {
+        bytes += vectorHeapBytes(ct.maskedFaces) + canonicalMeshHeapBytes(ct.sourceBackup);
+    }
+    if (snap.quadPatchTag.sourceBackup) {
+        bytes += sizeof(CanonicalMesh) + canonicalMeshHeapBytes(*snap.quadPatchTag.sourceBackup);
+    }
+    if (snap.quadPatchTag.cachedBvh) {
+        bytes += sizeof(cad::QuadPatchGpuBvh) +
+                 vectorHeapBytes(snap.quadPatchTag.cachedBvh->nodes) +
+                 vectorHeapBytes(snap.quadPatchTag.cachedBvh->tris);
+    }
+    if (snap.quadPatchTag.liveCage) {
+        bytes += sizeof(SplineCageData) + splineCageHeapBytes(*snap.quadPatchTag.liveCage);
+    }
+    return bytes;
+}
 
 u64 HistoryEntry::approxBytes() const {
     // Every vector element occupies sizeof(HistoryOp), even if its active
@@ -300,18 +366,30 @@ u64 HistoryEntry::approxBytes() const {
             } else if constexpr (std::is_same_v<T, HistoryBatchDeleteOp>) {
                 total += vectorHeapBytes(item.records);
             } else if constexpr (std::is_same_v<T, HistoryEntityMetaOp>) {
-                total += stringHeapBytes(item.beforeStr) + stringHeapBytes(item.afterStr) +
-                         stringHeapBytes(item.beforeInst.externalFile) + stringHeapBytes(item.afterInst.externalFile) +
-                         cameraHeapBytes(item.beforeCam) + cameraHeapBytes(item.afterCam) +
-                         splineCageHeapBytes(item.beforeSpline.cage) + splineCageHeapBytes(item.afterSpline.cage) +
-                         patchUvHeapBytes(item.beforePatch.patchUV) + patchUvHeapBytes(item.afterPatch.patchUV) +
-                         solidHeapBytes(item.beforeSolid) + solidHeapBytes(item.afterSolid) +
-                         paramSplineHeapBytes(item.beforePSpline) + paramSplineHeapBytes(item.afterPSpline) +
-                         plantHeapBytes(item.beforePlant) + plantHeapBytes(item.afterPlant);
+                std::visit([&](const auto& pay) {
+                    using P = std::decay_t<decltype(pay)>;
+                    if constexpr (std::is_same_v<P, MetaBeforeAfter<std::string>>) {
+                        total += stringHeapBytes(pay.before) + stringHeapBytes(pay.after);
+                    } else if constexpr (std::is_same_v<P, MetaBeforeAfter<InstanceParams>>) {
+                        total += stringHeapBytes(pay.before.externalFile) + stringHeapBytes(pay.after.externalFile);
+                    } else if constexpr (std::is_same_v<P, MetaBeforeAfter<CameraParams>>) {
+                        total += cameraHeapBytes(pay.before) + cameraHeapBytes(pay.after);
+                    } else if constexpr (std::is_same_v<P, MetaBeforeAfter<SplineNodeData>>) {
+                        total += splineCageHeapBytes(pay.before.cage) + splineCageHeapBytes(pay.after.cage);
+                    } else if constexpr (std::is_same_v<P, MetaBeforeAfter<SplinePatchParams>>) {
+                        total += patchUvHeapBytes(pay.before.patchUV) + patchUvHeapBytes(pay.after.patchUV);
+                    } else if constexpr (std::is_same_v<P, MetaBeforeAfter<parametric::ParamSolidDesc>>) {
+                        total += solidHeapBytes(pay.before) + solidHeapBytes(pay.after);
+                    } else if constexpr (std::is_same_v<P, MetaBeforeAfter<parametric::ParamSplineDesc>>) {
+                        total += paramSplineHeapBytes(pay.before) + paramSplineHeapBytes(pay.after);
+                    } else if constexpr (std::is_same_v<P, MetaBeforeAfter<plants::PlantParams>>) {
+                        total += plantHeapBytes(pay.before) + plantHeapBytes(pay.after);
+                    }
+                }, item.payload);
             } else if constexpr (std::is_same_v<T, HistoryMaterialOp>) {
                 total += stringHeapBytes(item.beforeMat.name) + stringHeapBytes(item.afterMat.name);
             } else if constexpr (std::is_same_v<T, HistoryCustomOp>) {
-                total += item.approxBytes + vectorHeapBytes(item.textureLeases);
+                total += item.approxBytes + vectorHeapBytes(item.textureLeases) + vectorHeapBytes(item.meshLeases);
             }
         }, op);
     }
@@ -2063,8 +2141,10 @@ void SceneStore::prepareHistoryTextureLeases(HistoryEntry& entry) const {
         } else if (auto* deleted = std::get_if<HistoryEntityDeleteOp>(&op)) {
             if (deleted->snap.hasCamera) appendCamera(deleted->snap.cameraParams);
         } else if (auto* meta = std::get_if<HistoryEntityMetaOp>(&op); meta && meta->field == EntityMetaField::CameraParams) {
-            appendCamera(meta->beforeCam);
-            appendCamera(meta->afterCam);
+            if (const auto* camPair = std::get_if<MetaBeforeAfter<CameraParams>>(&meta->payload)) {
+                appendCamera(camPair->before);
+                appendCamera(camPair->after);
+            }
         }
     }
     std::sort(entry.textureLeases.begin(), entry.textureLeases.end(), guidLess);
@@ -3228,11 +3308,7 @@ bool SceneStore::setNameWithUndo(EntityId id, std::string name) {
     const u32 slot = handles_.toDense(id);
     if (slot == kInvalidU32) return false;
     if (names_[slot] == name) return false;
-    HistoryEntityMetaOp op{};
-    op.entityGuid = guids_[slot];
-    op.field      = EntityMetaField::Name;
-    op.beforeStr  = names_[slot];
-    op.afterStr   = name;
+    auto op = HistoryEntityMetaOp::make<std::string>(guids_[slot], EntityMetaField::Name, names_[slot], name);
     setName(id, std::move(name));
     HistoryEntry h{};
     h.label = "Rename";
@@ -3246,11 +3322,7 @@ bool SceneStore::setVisibleWithUndo(EntityId id, bool visible) {
     if (slot == kInvalidU32) return false;
     const bool cur = (flags_[slot] & kEntityVisible) != 0;
     if (cur == visible) return false;
-    HistoryEntityMetaOp op{};
-    op.entityGuid = guids_[slot];
-    op.field      = EntityMetaField::Visible;
-    op.beforeBool = cur;
-    op.afterBool  = visible;
+    auto op = HistoryEntityMetaOp::make<bool>(guids_[slot], EntityMetaField::Visible, cur, visible);
     setVisible(id, visible);
     HistoryEntry h{};
     h.label = visible ? "Show" : "Hide";
@@ -3270,21 +3342,13 @@ bool SceneStore::setEnabledWithUndo(EntityId id, bool enabled) {
     if (enabled && kinds_[slot] == EntityKind::Camera) {
         for (u32 i = 0; i < count(); ++i) {
             if (i != slot && kinds_[i] == EntityKind::Camera && (flags_[i] & kEntityEnabled) != 0) {
-                HistoryEntityMetaOp disOp{};
-                disOp.entityGuid = guids_[i];
-                disOp.field      = EntityMetaField::Enabled;
-                disOp.beforeBool = true;
-                disOp.afterBool  = false;
+                auto disOp = HistoryEntityMetaOp::make<bool>(guids_[i], EntityMetaField::Enabled, true, false);
                 setEnabled(entityIds_[i], false);
                 h.ops.push_back(std::move(disOp));
             }
         }
     }
-    HistoryEntityMetaOp op{};
-    op.entityGuid = guids_[slot];
-    op.field      = EntityMetaField::Enabled;
-    op.beforeBool = cur;
-    op.afterBool  = enabled;
+    auto op = HistoryEntityMetaOp::make<bool>(guids_[slot], EntityMetaField::Enabled, cur, enabled);
     setEnabled(id, enabled);
     h.ops.push_back(std::move(op));
     commitHistory(std::move(h));
@@ -3299,11 +3363,7 @@ bool SceneStore::setVisibleBatchWithUndo(std::span<const std::pair<EntityId, boo
         if (slot == kInvalidU32) continue;
         const bool cur = (flags_[slot] & kEntityVisible) != 0;
         if (cur == target) continue;
-        HistoryEntityMetaOp op{};
-        op.entityGuid = guids_[slot];
-        op.field      = EntityMetaField::Visible;
-        op.beforeBool = cur;
-        op.afterBool  = target;
+        auto op = HistoryEntityMetaOp::make<bool>(guids_[slot], EntityMetaField::Visible, cur, target);
         setVisible(id, target);
         h.ops.push_back(std::move(op));
     }
@@ -3324,11 +3384,7 @@ bool SceneStore::setEnabledBatchWithUndo(std::span<const std::pair<EntityId, boo
     if (lastEnabledCam.isValid()) {
         for (u32 i = 0; i < count(); ++i) {
             if (entityIds_[i] != lastEnabledCam && kinds_[i] == EntityKind::Camera && (flags_[i] & kEntityEnabled) != 0) {
-                HistoryEntityMetaOp disOp{};
-                disOp.entityGuid = guids_[i];
-                disOp.field      = EntityMetaField::Enabled;
-                disOp.beforeBool = true;
-                disOp.afterBool  = false;
+                auto disOp = HistoryEntityMetaOp::make<bool>(guids_[i], EntityMetaField::Enabled, true, false);
                 setEnabled(entityIds_[i], false);
                 h.ops.push_back(std::move(disOp));
             }
@@ -3342,11 +3398,7 @@ bool SceneStore::setEnabledBatchWithUndo(std::span<const std::pair<EntityId, boo
                                    : target;
         const bool cur = (flags_[slot] & kEntityEnabled) != 0;
         if (cur == effTarget) continue;
-        HistoryEntityMetaOp op{};
-        op.entityGuid = guids_[slot];
-        op.field      = EntityMetaField::Enabled;
-        op.beforeBool = cur;
-        op.afterBool  = effTarget;
+        auto op = HistoryEntityMetaOp::make<bool>(guids_[slot], EntityMetaField::Enabled, cur, effTarget);
         setEnabled(id, effTarget);
         h.ops.push_back(std::move(op));
     }
@@ -3361,11 +3413,7 @@ bool SceneStore::removeEntityMaterialTagWithUndo(EntityId id, u32 chipIndex) {
     const u32 baseMat = materialIds_[slot];
     const bool hasBase = (baseMat != kInvalidU32 && baseMat < materials_.size());
     if (hasBase && chipIndex == 0u) {
-        HistoryEntityMetaOp op{};
-        op.entityGuid = guids_[slot];
-        op.field      = EntityMetaField::MaterialId;
-        op.beforeU32  = baseMat;
-        op.afterU32   = kInvalidU32;
+        auto op = HistoryEntityMetaOp::make<u32>(guids_[slot], EntityMetaField::MaterialId, baseMat, kInvalidU32);
         setEntityMaterial(id, kInvalidU32);
         commitHistory(HistoryEntry{"Remove Material Tag", {std::move(op)}});
         return true;
@@ -3649,21 +3697,13 @@ bool SceneStore::transferMaterialTagWithUndo(EntityId srcId, u32 srcChipIndex, E
     h.label = copyMode ? "Copy Material Tag" : "Move Material Tag";
     const u32 dstBeforeMat = materialIds_[dstSlot];
     if (dstBeforeMat != matId) {
-        HistoryEntityMetaOp dstOp{};
-        dstOp.entityGuid = guids_[dstSlot];
-        dstOp.field      = EntityMetaField::MaterialId;
-        dstOp.beforeU32  = dstBeforeMat;
-        dstOp.afterU32   = matId;
+        auto dstOp = HistoryEntityMetaOp::make<u32>(guids_[dstSlot], EntityMetaField::MaterialId, dstBeforeMat, matId);
         setEntityMaterial(dstId, matId);
         h.ops.push_back(std::move(dstOp));
     }
     if (!copyMode) {
         if (!isMaskedTag && hasBase && srcChipIndex == 0u) {
-            HistoryEntityMetaOp srcOp{};
-            srcOp.entityGuid = guids_[srcSlot];
-            srcOp.field      = EntityMetaField::MaterialId;
-            srcOp.beforeU32  = baseMat;
-            srcOp.afterU32   = kInvalidU32;
+            auto srcOp = HistoryEntityMetaOp::make<u32>(guids_[srcSlot], EntityMetaField::MaterialId, baseMat, kInvalidU32);
             setEntityMaterial(srcId, kInvalidU32);
             h.ops.push_back(std::move(srcOp));
         } else if (isMaskedTag) {
@@ -3732,19 +3772,9 @@ bool SceneStore::setPlantParamsAndNameWithUndo(EntityId id, const plants::PlantP
     if (!newName.empty() && newName != beforeName) setName(id, newName);
     HistoryEntry h{};
     h.label = "Edit Plant";
-    HistoryEntityMetaOp pOp{};
-    pOp.entityGuid  = guids_[slot];
-    pOp.field       = EntityMetaField::PlantParams;
-    pOp.beforePlant = beforeP;
-    pOp.afterPlant  = afterP;
-    h.ops.push_back(std::move(pOp));
+    h.ops.push_back(HistoryEntityMetaOp::make<plants::PlantParams>(guids_[slot], EntityMetaField::PlantParams, beforeP, afterP));
     if (!newName.empty() && newName != beforeName) {
-        HistoryEntityMetaOp nOp{};
-        nOp.entityGuid = guids_[slot];
-        nOp.field      = EntityMetaField::Name;
-        nOp.beforeStr  = beforeName;
-        nOp.afterStr   = newName;
-        h.ops.push_back(std::move(nOp));
+        h.ops.push_back(HistoryEntityMetaOp::make<std::string>(guids_[slot], EntityMetaField::Name, beforeName, newName));
     }
     commitHistory(std::move(h));
     return true;
@@ -3757,11 +3787,7 @@ bool SceneStore::setEntityMaterialWithUndo(std::span<const EntityId> ids, u32 ma
         const u32 slot = handles_.toDense(id);
         if (slot == kInvalidU32) continue;
         if (materialIds_[slot] == materialId) continue;
-        HistoryEntityMetaOp op{};
-        op.entityGuid = guids_[slot];
-        op.field      = EntityMetaField::MaterialId;
-        op.beforeU32  = materialIds_[slot];
-        op.afterU32   = materialId;
+        auto op = HistoryEntityMetaOp::make<u32>(guids_[slot], EntityMetaField::MaterialId, materialIds_[slot], materialId);
         setEntityMaterial(id, materialId);
         h.ops.push_back(std::move(op));
     }
@@ -3949,6 +3975,50 @@ void SceneStore::setMaterialTags(EntityId id, std::vector<MaterialFaceTag> tags)
     ++materialRevision_;
 }
 
+bool SceneStore::remapEntityMaterialFaceTags(EntityId id, std::span<const u32> oldToNewTriMap, u32 newTriCount) {
+    auto it = materialTags_.find(id.raw);
+    if (it == materialTags_.end() || it->second.empty()) return false;
+    bool changed = false;
+    const u32 maskByteCount = std::max<u32>(1u, (newTriCount + 7u) / 8u);
+    for (auto& tag : it->second) {
+        if (tag.faceIndices.empty()) {
+            if (tag.authoredFaceMaskBytes > 0u && tag.authoredFaceMaskBytes != maskByteCount) {
+                tag.authoredFaceMaskBytes = maskByteCount;
+                changed = true;
+            }
+            continue;
+        }
+        std::vector<u32> remapped;
+        remapped.reserve(tag.faceIndices.size());
+        for (u32 oldFi : tag.faceIndices) {
+            if (oldFi < oldToNewTriMap.size()) {
+                const u32 newFi = oldToNewTriMap[oldFi];
+                if (newFi != kInvalidU32 && newFi < newTriCount) {
+                    remapped.push_back(newFi);
+                }
+            }
+        }
+        std::sort(remapped.begin(), remapped.end());
+        remapped.erase(std::unique(remapped.begin(), remapped.end()), remapped.end());
+        if (remapped != tag.faceIndices) {
+            tag.faceIndices = std::move(remapped);
+            // If all masked faces were collapsed/dropped, preserve an explicit empty bitmask
+            // rather than silently promoting a masked tag into an unmasked whole-object override!
+            if (tag.faceIndices.empty() && tag.cellIndices.empty()) {
+                tag.authoredFaceMaskBytes = maskByteCount;
+            } else if (tag.authoredFaceMaskBytes > 0u) {
+                tag.authoredFaceMaskBytes = maskByteCount;
+            }
+            changed = true;
+        }
+    }
+    if (changed) {
+        fullGpuUploadPending_ = true;
+        ++materialRevision_;
+    }
+    return changed;
+}
+
 void SceneStore::applyMaterialTagsToMesh(EntityId id, CanonicalMesh& mesh) const {
     auto it = materialTags_.find(id.raw);
     if (it == materialTags_.end() || it->second.empty()) return;
@@ -4013,11 +4083,7 @@ void SceneStore::setInstanceParams(EntityId id, const InstanceParams& p, bool re
     fullGpuUploadPending_ = true;
     ++structureRevision_;
     if (recordUndo) {
-        HistoryEntityMetaOp op{};
-        op.entityGuid = guids_[slot];
-        op.field      = EntityMetaField::InstanceParams;
-        op.beforeInst = before;
-        op.afterInst  = p;
+        auto op = HistoryEntityMetaOp::make<InstanceParams>(guids_[slot], EntityMetaField::InstanceParams, before, p);
         HistoryEntry h{"Edit Instance", {std::move(op)}};
         commitHistory(std::move(h));
     }
@@ -4032,11 +4098,7 @@ void SceneStore::setSymmetryParams(EntityId id, const SymmetryParams& p, bool re
     fullGpuUploadPending_ = true;
     ++structureRevision_;
     if (recordUndo) {
-        HistoryEntityMetaOp op{};
-        op.entityGuid = guids_[slot];
-        op.field      = EntityMetaField::SymmetryParams;
-        op.beforeSym  = before;
-        op.afterSym   = p;
+        auto op = HistoryEntityMetaOp::make<SymmetryParams>(guids_[slot], EntityMetaField::SymmetryParams, before, p);
         HistoryEntry h{"Edit Symmetry", {std::move(op)}};
         commitHistory(std::move(h));
     }
@@ -4051,11 +4113,7 @@ void SceneStore::setClonerParams(EntityId id, const ClonerParams& p, bool record
     fullGpuUploadPending_ = true;
     ++structureRevision_;
     if (recordUndo) {
-        HistoryEntityMetaOp op{};
-        op.entityGuid   = guids_[slot];
-        op.field        = EntityMetaField::ClonerParams;
-        op.beforeCloner = before;
-        op.afterCloner  = p;
+        auto op = HistoryEntityMetaOp::make<ClonerParams>(guids_[slot], EntityMetaField::ClonerParams, before, p);
         HistoryEntry h{"Edit Cloner", {std::move(op)}};
         commitHistory(std::move(h));
     }
@@ -4070,11 +4128,7 @@ void SceneStore::setLightParams(EntityId id, const LightParams& p, bool recordUn
     ++lightRevision_;
     ++structureRevision_;
     if (recordUndo) {
-        HistoryEntityMetaOp op{};
-        op.entityGuid  = guids_[slot];
-        op.field       = EntityMetaField::LightParams;
-        op.beforeLight = before;
-        op.afterLight  = p;
+        auto op = HistoryEntityMetaOp::make<LightParams>(guids_[slot], EntityMetaField::LightParams, before, p);
         HistoryEntry h{"Edit Light", {std::move(op)}};
         commitHistory(std::move(h));
     }
@@ -4111,26 +4165,22 @@ void SceneStore::setSplineData(EntityId id, const SplineNodeData& d, bool record
     ++cadGeneratorRevision_;
     ++structureRevision_;
     if (recordUndo) {
-        HistoryEntityMetaOp op{};
-        op.entityGuid   = guids_[slot];
-        op.field        = EntityMetaField::SplineData;
-        op.beforeSpline = before;
-        op.afterSpline  = d;
+        auto op = HistoryEntityMetaOp::make<SplineNodeData>(guids_[slot], EntityMetaField::SplineData, before, d);
         HistoryEntry h{"Edit Spline", {std::move(op)}};
         if (adaptedMorph && morphOwnerGuid.isValid()) {
             HistoryCustomOp mop{};
-            mop.approxBytes = 512u;
-            mop.undoFn = [this, morphOwnerGuid, beforeMorph]() {
+            mop.approxBytes = sizeof(MorphTag) * 2u + morphHeapBytes(beforeMorph) + morphHeapBytes(afterMorph) + 128u;
+            mop.undoFn = [this, morphOwnerGuid, bm = std::move(beforeMorph)]() {
                 const EntityId eid = findByGuid(morphOwnerGuid);
                 if (eid.isValid() && isAlive(eid)) {
-                    ensureMorphTag(eid) = beforeMorph;
+                    ensureMorphTag(eid) = bm;
                     markCadDirty();
                 }
             };
-            mop.redoFn = [this, morphOwnerGuid, afterMorph]() {
+            mop.redoFn = [this, morphOwnerGuid, am = std::move(afterMorph)]() {
                 const EntityId eid = findByGuid(morphOwnerGuid);
                 if (eid.isValid() && isAlive(eid)) {
-                    ensureMorphTag(eid) = afterMorph;
+                    ensureMorphTag(eid) = am;
                     markCadDirty();
                 }
             };
@@ -4150,11 +4200,7 @@ void SceneStore::setExtrudeParams(EntityId id, const cad::ExtrudeParams& p, bool
     ++cadGeneratorRevision_;
     ++structureRevision_;
     if (recordUndo) {
-        HistoryEntityMetaOp op{};
-        op.entityGuid    = guids_[slot];
-        op.field         = EntityMetaField::ExtrudeParams;
-        op.beforeExtrude = before;
-        op.afterExtrude  = p;
+        auto op = HistoryEntityMetaOp::make<cad::ExtrudeParams>(guids_[slot], EntityMetaField::ExtrudeParams, before, p);
         HistoryEntry h{"Edit Extrude", {std::move(op)}};
         commitHistory(std::move(h));
     }
@@ -4170,11 +4216,7 @@ void SceneStore::setLatheParams(EntityId id, const cad::LatheParams& p, bool rec
     ++cadGeneratorRevision_;
     ++structureRevision_;
     if (recordUndo) {
-        HistoryEntityMetaOp op{};
-        op.entityGuid  = guids_[slot];
-        op.field       = EntityMetaField::LatheParams;
-        op.beforeLathe = before;
-        op.afterLathe  = p;
+        auto op = HistoryEntityMetaOp::make<cad::LatheParams>(guids_[slot], EntityMetaField::LatheParams, before, p);
         HistoryEntry h{"Edit Lathe", {std::move(op)}};
         commitHistory(std::move(h));
     }
@@ -4190,11 +4232,7 @@ void SceneStore::setSweepParams(EntityId id, const cad::SweepParams& p, bool rec
     ++cadGeneratorRevision_;
     ++structureRevision_;
     if (recordUndo) {
-        HistoryEntityMetaOp op{};
-        op.entityGuid  = guids_[slot];
-        op.field       = EntityMetaField::SweepParams;
-        op.beforeSweep = before;
-        op.afterSweep  = p;
+        auto op = HistoryEntityMetaOp::make<cad::SweepParams>(guids_[slot], EntityMetaField::SweepParams, before, p);
         HistoryEntry h{"Edit Sweep", {std::move(op)}};
         commitHistory(std::move(h));
     }
@@ -4210,11 +4248,7 @@ void SceneStore::setBooleanParams(EntityId id, const BooleanParams& p, bool reco
     ++cadGeneratorRevision_;
     ++structureRevision_;
     if (recordUndo) {
-        HistoryEntityMetaOp op{};
-        op.entityGuid    = guids_[slot];
-        op.field         = EntityMetaField::BooleanParams;
-        op.beforeBoolean = before;
-        op.afterBoolean  = p;
+        auto op = HistoryEntityMetaOp::make<BooleanParams>(guids_[slot], EntityMetaField::BooleanParams, before, p);
         HistoryEntry h{"Edit Boolean", {std::move(op)}};
         commitHistory(std::move(h));
     }
@@ -4228,11 +4262,7 @@ void SceneStore::setCameraParams(EntityId id, const CameraParams& p, bool record
     cameraParams_[id.raw] = p;
     ++structureRevision_;
     if (recordUndo) {
-        HistoryEntityMetaOp op{};
-        op.entityGuid = guids_[slot];
-        op.field      = EntityMetaField::CameraParams;
-        op.beforeCam  = before;
-        op.afterCam   = p;
+        auto op = HistoryEntityMetaOp::make<CameraParams>(guids_[slot], EntityMetaField::CameraParams, before, p);
         commitHistory(HistoryEntry{"Edit Camera", {std::move(op)}});
     } else {
         refreshHistoryTextureBytes();
@@ -4250,11 +4280,7 @@ void SceneStore::setSplinePatchParams(EntityId id, const SplinePatchParams& p, b
     ++cadGeneratorRevision_;
     ++structureRevision_;
     if (recordUndo) {
-        HistoryEntityMetaOp op{};
-        op.entityGuid  = guids_[slot];
-        op.field       = EntityMetaField::SplinePatchParams;
-        op.beforePatch = before;
-        op.afterPatch  = p;
+        auto op = HistoryEntityMetaOp::make<SplinePatchParams>(guids_[slot], EntityMetaField::SplinePatchParams, before, p);
         commitHistory(HistoryEntry{"Edit SplinePatch", {std::move(op)}});
     }
 }
@@ -4275,11 +4301,7 @@ void SceneStore::setTargetParams(EntityId id, const TargetParams& p, bool record
     ++transformRevision_;
     ++structureRevision_;
     if (recordUndo) {
-        HistoryEntityMetaOp op{};
-        op.entityGuid   = guids_[slot];
-        op.field        = EntityMetaField::TargetParams;
-        op.beforeTarget = before;
-        op.afterTarget  = sanitized;
+        auto op = HistoryEntityMetaOp::make<TargetParams>(guids_[slot], EntityMetaField::TargetParams, before, sanitized);
         commitHistory(HistoryEntry{"Edit Target", {std::move(op)}});
     }
 }
@@ -4294,11 +4316,7 @@ void SceneStore::setUniteParams(EntityId id, const cad::UniteParams& p, bool rec
     ++cadGeneratorRevision_;
     ++structureRevision_;
     if (recordUndo) {
-        HistoryEntityMetaOp op{};
-        op.entityGuid  = guids_[slot];
-        op.field       = EntityMetaField::UniteParams;
-        op.beforeUnite = before;
-        op.afterUnite  = p;
+        auto op = HistoryEntityMetaOp::make<cad::UniteParams>(guids_[slot], EntityMetaField::UniteParams, before, p);
         commitHistory(HistoryEntry{"Edit Unite", {std::move(op)}});
     }
 }
@@ -4313,11 +4331,7 @@ void SceneStore::setParamSolidDesc(EntityId id, const parametric::ParamSolidDesc
     ++cadGeneratorRevision_;
     ++structureRevision_;
     if (recordUndo) {
-        HistoryEntityMetaOp op{};
-        op.entityGuid  = guids_[slot];
-        op.field       = EntityMetaField::ParamSolidDesc;
-        op.beforeSolid = before;
-        op.afterSolid  = p;
+        auto op = HistoryEntityMetaOp::make<parametric::ParamSolidDesc>(guids_[slot], EntityMetaField::ParamSolidDesc, before, p);
         commitHistory(HistoryEntry{"Edit Parametric Solid", {std::move(op)}});
     }
 }
@@ -4332,11 +4346,7 @@ void SceneStore::setParamSplineDesc(EntityId id, const parametric::ParamSplineDe
     ++cadGeneratorRevision_;
     ++structureRevision_;
     if (recordUndo) {
-        HistoryEntityMetaOp op{};
-        op.entityGuid    = guids_[slot];
-        op.field         = EntityMetaField::ParamSplineDesc;
-        op.beforePSpline = before;
-        op.afterPSpline  = p;
+        auto op = HistoryEntityMetaOp::make<parametric::ParamSplineDesc>(guids_[slot], EntityMetaField::ParamSplineDesc, before, p);
         commitHistory(HistoryEntry{"Edit Parametric Spline", {std::move(op)}});
     }
 }
@@ -4365,11 +4375,7 @@ void SceneStore::setPlantParams(EntityId id, const plants::PlantParams& p, bool 
     ++cadGeneratorRevision_;
     ++structureRevision_;
     if (recordUndo) {
-        HistoryEntityMetaOp op{};
-        op.entityGuid  = guids_[slot];
-        op.field       = EntityMetaField::PlantParams;
-        op.beforePlant = before;
-        op.afterPlant  = next;
+        auto op = HistoryEntityMetaOp::make<plants::PlantParams>(guids_[slot], EntityMetaField::PlantParams, before, next);
         commitHistory(HistoryEntry{"Edit Plant", {std::move(op)}});
     }
 }
@@ -6310,7 +6316,9 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
                 HistoryEntry hist{};
                 hist.label = "Make Editable";
                 HistoryCustomOp op{};
-                op.approxBytes = 2048u;
+                op.approxBytes = sizeof(EntitySnapshot) * 2u + snapshotHeapBytes(beforeSnap) + snapshotHeapBytes(afterSnap) + 128u;
+                if (beforeSnap.meshIndex != kInvalidU32) op.meshLeases.push_back(beforeSnap.meshIndex);
+                if (afterSnap.meshIndex != kInvalidU32)  op.meshLeases.push_back(afterSnap.meshIndex);
                 op.undoFn = [this, targetGuid, beforeSnap, applyConvertedSnapInPlace]() {
                     const EntityId e = findByGuid(targetGuid);
                     if (e.isValid()) {
@@ -6379,7 +6387,11 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
                     HistoryEntry hist{};
                     hist.label = "Make Editable";
                     HistoryCustomOp op{};
-                    op.approxBytes = 4096u;
+                    op.approxBytes = sizeof(EntitySnapshot) * 3u + snapshotHeapBytes(beforeSnap) +
+                                     snapshotHeapBytes(afterSnap) + snapshotHeapBytes(childSnap) + 128u;
+                    if (beforeSnap.meshIndex != kInvalidU32) op.meshLeases.push_back(beforeSnap.meshIndex);
+                    if (afterSnap.meshIndex != kInvalidU32)  op.meshLeases.push_back(afterSnap.meshIndex);
+                    if (childSnap.meshIndex != kInvalidU32)  op.meshLeases.push_back(childSnap.meshIndex);
                     op.undoFn = [this, targetGuid, childGuid, beforeSnap, applyConvertedSnapInPlace]() {
                         if (const EntityId ch = findByGuid(childGuid); ch.isValid()) destroyEntity(ch);
                         if (const EntityId e = findByGuid(targetGuid); e.isValid()) {
@@ -6445,7 +6457,14 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
             HistoryEntry hist{};
             hist.label = "Make Editable";
             HistoryCustomOp op{};
-            op.approxBytes = 4096u + consumedSnaps.size() * 2048u;
+            op.approxBytes = sizeof(EntitySnapshot) * 2u + snapshotHeapBytes(beforeSnap) + snapshotHeapBytes(afterSnap) +
+                             vectorHeapBytes(consumedSnaps) * 2u + 128u;
+            if (beforeSnap.meshIndex != kInvalidU32) op.meshLeases.push_back(beforeSnap.meshIndex);
+            if (afterSnap.meshIndex != kInvalidU32)  op.meshLeases.push_back(afterSnap.meshIndex);
+            for (const auto& cs : consumedSnaps) {
+                op.approxBytes += snapshotHeapBytes(cs) * 2u;
+                if (cs.meshIndex != kInvalidU32) op.meshLeases.push_back(cs.meshIndex);
+            }
             op.undoFn = [this, targetGuid, beforeSnap, consumedSnaps, applyConvertedSnapInPlace]() {
                 if (const EntityId e = findByGuid(targetGuid); e.isValid()) {
                     applyConvertedSnapInPlace(e, beforeSnap);
@@ -6480,23 +6499,13 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
         if (wasEnabled) {
             setEnabled(genId, false);
             if (recordUndo) {
-                HistoryEntityMetaOp mop{};
-                mop.entityGuid = guids_[gSlot];
-                mop.field      = EntityMetaField::Enabled;
-                mop.beforeBool = true;
-                mop.afterBool  = false;
-                hist.ops.push_back(std::move(mop));
+                hist.ops.push_back(HistoryEntityMetaOp::make<bool>(guids_[gSlot], EntityMetaField::Enabled, true, false));
             }
         }
         if (wasVisible) {
             setVisible(genId, false);
             if (recordUndo) {
-                HistoryEntityMetaOp mop{};
-                mop.entityGuid = guids_[gSlot];
-                mop.field      = EntityMetaField::Visible;
-                mop.beforeBool = true;
-                mop.afterBool  = false;
-                hist.ops.push_back(std::move(mop));
+                hist.ops.push_back(HistoryEntityMetaOp::make<bool>(guids_[gSlot], EntityMetaField::Visible, true, false));
             }
         }
     };
@@ -6749,6 +6758,7 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
 // =============================================================================
 
 void SceneStore::clearHistory() {
+    const bool hadEntries = !undoStack_.empty() || !redoStack_.empty();
     for (const auto& entry : undoStack_) adjustHistoryTextureLeases(entry, false);
     for (const auto& entry : redoStack_) adjustHistoryTextureLeases(entry, false);
     std::vector<HistoryEntry>{}.swap(undoStack_);
@@ -6757,6 +6767,7 @@ void SceneStore::clearHistory() {
     historyBytes_ = 0;
     historyTextureBytes_ = 0;
     historyTransformActions_ = 0;
+    if (hadEntries) ++historyEvictionRevision_;
 }
 
 void SceneStore::commitTransformDelta(TransformDeltaEntry&& entry) {
@@ -6793,12 +6804,14 @@ void SceneStore::commitHistory(HistoryEntry&& entry) {
     // A branch may still need an image referenced by the discarded Redo
     // records. Publish the new lease before releasing the old one.
     adjustHistoryTextureLeases(entry, true);
+    const bool hadRedo = !redoStack_.empty();
     for (const auto& e : redoStack_) {
         historyBytes_ -= std::min(historyBytes_, e.approxBytes());
         historyTransformActions_ -= e.isTransformOnly() ? 1u : 0u;
         adjustHistoryTextureLeases(e, false);
     }
     std::vector<HistoryEntry>{}.swap(redoStack_);
+    if (hadRedo) ++historyEvictionRevision_;
     historyBytes_ += entry.approxBytes();
     historyTransformActions_ += entry.isTransformOnly() ? 1u : 0u;
     undoStack_.push_back(std::move(entry));
@@ -6859,7 +6872,119 @@ void SceneStore::enforceHistoryBudget() {
         stack->erase(stack->begin() + static_cast<ptrdiff_t>(evictIdx));
         if (stack->empty()) std::vector<HistoryEntry>{}.swap(*stack);
         refreshHistoryTextureBytes();
+        ++historyEvictionRevision_;
     }
+}
+
+void SceneStore::collectLiveMeshSlots(u32 slotCount, std::vector<u8>& outLiveMask) const {
+    outLiveMask.assign(slotCount, 0u);
+    if (slotCount == 0u) return;
+    const u32 n = count();
+    for (u32 i = 0; i < n; ++i) {
+        const u32 mi = meshIndices_[i];
+        if (mi < slotCount) outLiveMask[mi] = 1u;
+    }
+}
+
+void SceneStore::collectReferencedMeshSlots(u32 slotCount, std::vector<u8>& outReferencedMask) const {
+    collectLiveMeshSlots(slotCount, outReferencedMask);
+    if (slotCount == 0u) return;
+    auto markStack = [&](const std::vector<HistoryEntry>& stack) {
+        for (const auto& entry : stack) {
+            for (const auto& op : entry.ops) {
+                std::visit([&](const auto& item) {
+                    using T = std::decay_t<decltype(item)>;
+                    if constexpr (std::is_same_v<T, HistoryEntityCreateOp> || std::is_same_v<T, HistoryEntityDeleteOp>) {
+                        if (item.snap.meshIndex < slotCount) outReferencedMask[item.snap.meshIndex] = 1u;
+                    } else if constexpr (std::is_same_v<T, HistoryBatchDeleteOp>) {
+                        for (const auto& rec : item.records) {
+                            if (rec.meshIndex < slotCount) outReferencedMask[rec.meshIndex] = 1u;
+                        }
+                    } else if constexpr (std::is_same_v<T, HistoryEntityMetaOp>) {
+                        if (const auto* mb = std::get_if<MetaBeforeAfter<MetaMeshBinding>>(&item.payload)) {
+                            if (mb->before.meshIndex < slotCount) outReferencedMask[mb->before.meshIndex] = 1u;
+                            if (mb->after.meshIndex < slotCount)  outReferencedMask[mb->after.meshIndex]  = 1u;
+                        }
+                    } else if constexpr (std::is_same_v<T, HistoryCustomOp>) {
+                        for (u32 mi : item.meshLeases) {
+                            if (mi < slotCount) outReferencedMask[mi] = 1u;
+                        }
+                    }
+                }, op);
+            }
+        }
+    };
+    markStack(undoStack_);
+    markStack(redoStack_);
+}
+
+bool SceneStore::isMeshSlotReferencedInHistory(u32 meshIdx, Guid128 ignoreSameEntityGuid) const {
+    if (meshIdx == kInvalidU32) return false;
+    auto scanStack = [&](const std::vector<HistoryEntry>& stack) -> bool {
+        for (const auto& entry : stack) {
+            for (const auto& op : entry.ops) {
+                bool hit = false;
+                std::visit([&](const auto& item) {
+                    using T = std::decay_t<decltype(item)>;
+                    if constexpr (std::is_same_v<T, HistoryEntityCreateOp> || std::is_same_v<T, HistoryEntityDeleteOp>) {
+                        if (item.snap.meshIndex == meshIdx &&
+                            (!ignoreSameEntityGuid.isValid() || item.snap.guid != ignoreSameEntityGuid)) {
+                            hit = true;
+                        }
+                    } else if constexpr (std::is_same_v<T, HistoryBatchDeleteOp>) {
+                        for (const auto& rec : item.records) {
+                            if (rec.meshIndex == meshIdx &&
+                                (!ignoreSameEntityGuid.isValid() || rec.guid != ignoreSameEntityGuid)) {
+                                hit = true;
+                                break;
+                            }
+                        }
+                    } else if constexpr (std::is_same_v<T, HistoryEntityMetaOp>) {
+                        if (const auto* mb = std::get_if<MetaBeforeAfter<MetaMeshBinding>>(&item.payload)) {
+                            if (mb->before.meshIndex == meshIdx || mb->after.meshIndex == meshIdx) hit = true;
+                        }
+                    } else if constexpr (std::is_same_v<T, HistoryCustomOp>) {
+                        for (u32 mi : item.meshLeases) {
+                            if (mi == meshIdx) { hit = true; break; }
+                        }
+                    }
+                }, op);
+                if (hit) return true;
+            }
+        }
+        return false;
+    };
+    return scanStack(undoStack_) || scanStack(redoStack_);
+}
+
+u32 SceneStore::reclaimUnreferencedMeshes(std::vector<CanonicalMesh>& meshes, std::vector<u32>* outFreeSlots) const {
+    std::vector<u8> refMask;
+    const u32 n = static_cast<u32>(meshes.size());
+    collectReferencedMeshSlots(n, refMask);
+    u32 reclaimed = 0u;
+    for (u32 i = 0; i < n; ++i) {
+        if (refMask[i] == 0u) {
+            if (!meshes[i].positions.empty() || !meshes[i].indices.empty() || !meshes[i].name.empty()) {
+                meshes[i] = CanonicalMesh{};
+                ++reclaimed;
+            }
+        }
+    }
+    u32 newSize = n;
+    while (newSize > 0u && refMask[newSize - 1u] == 0u) {
+        --newSize;
+    }
+    if (newSize < n) {
+        meshes.resize(newSize);
+        refMask.resize(newSize);
+    }
+    if (outFreeSlots) {
+        outFreeSlots->clear();
+        for (u32 idx = newSize; idx > 0u; --idx) {
+            if (refMask[idx - 1u] == 0u) outFreeSlots->push_back(idx - 1u);
+        }
+    }
+    return reclaimed;
 }
 
 void SceneStore::applyHistoryOp(const HistoryOp& op, bool isUndo) {
@@ -6941,28 +7066,75 @@ void SceneStore::applyHistoryOp(const HistoryOp& op, bool isUndo) {
             EntityId id = findByGuid(item.entityGuid);
             if (!id.isValid()) return;
             switch (item.field) {
-            case EntityMetaField::Name:           setName(id, isUndo ? item.beforeStr : item.afterStr); break;
-            case EntityMetaField::Visible:        setVisible(id, isUndo ? item.beforeBool : item.afterBool); break;
-            case EntityMetaField::Enabled:        setEnabled(id, isUndo ? item.beforeBool : item.afterBool); break;
-            case EntityMetaField::MaterialId:     setEntityMaterial(id, isUndo ? item.beforeU32 : item.afterU32); break;
-            case EntityMetaField::Color:          setColor(id, isUndo ? item.beforeU32 : item.afterU32); break;
-            case EntityMetaField::MeshIndex:      setMeshIndex(id, isUndo ? item.beforeU32 : item.afterU32, isUndo ? item.beforeSphere : item.afterSphere); break;
-            case EntityMetaField::InstanceParams: setInstanceParams(id, isUndo ? item.beforeInst : item.afterInst, false); break;
-            case EntityMetaField::SymmetryParams: setSymmetryParams(id, isUndo ? item.beforeSym : item.afterSym, false); break;
-            case EntityMetaField::ClonerParams:   setClonerParams(id, isUndo ? item.beforeCloner : item.afterCloner, false); break;
-            case EntityMetaField::LightParams:    setLightParams(id, isUndo ? item.beforeLight : item.afterLight, false); break;
-            case EntityMetaField::SplineData:     setSplineData(id, isUndo ? item.beforeSpline : item.afterSpline, false); break;
-            case EntityMetaField::ExtrudeParams:  setExtrudeParams(id, isUndo ? item.beforeExtrude : item.afterExtrude, false); break;
-            case EntityMetaField::LatheParams:    setLatheParams(id, isUndo ? item.beforeLathe : item.afterLathe, false); break;
-            case EntityMetaField::SweepParams:    setSweepParams(id, isUndo ? item.beforeSweep : item.afterSweep, false); break;
-            case EntityMetaField::BooleanParams:     setBooleanParams(id, isUndo ? item.beforeBoolean : item.afterBoolean, false); break;
-            case EntityMetaField::SplinePatchParams: setSplinePatchParams(id, isUndo ? item.beforePatch : item.afterPatch, false); break;
-            case EntityMetaField::TargetParams:      setTargetParams(id, isUndo ? item.beforeTarget : item.afterTarget, false); break;
-            case EntityMetaField::CameraParams:      setCameraParams(id, isUndo ? item.beforeCam : item.afterCam, false); break;
-            case EntityMetaField::UniteParams:       setUniteParams(id, isUndo ? item.beforeUnite : item.afterUnite, false); break;
-            case EntityMetaField::ParamSolidDesc:    setParamSolidDesc(id, isUndo ? item.beforeSolid : item.afterSolid, false); break;
-            case EntityMetaField::ParamSplineDesc:   setParamSplineDesc(id, isUndo ? item.beforePSpline : item.afterPSpline, false); break;
-            case EntityMetaField::PlantParams:       setPlantParams(id, isUndo ? item.beforePlant : item.afterPlant, false); break;
+            case EntityMetaField::Name:
+                if (const auto* p = std::get_if<MetaBeforeAfter<std::string>>(&item.payload)) setName(id, isUndo ? p->before : p->after);
+                break;
+            case EntityMetaField::Visible:
+                if (const auto* p = std::get_if<MetaBeforeAfter<bool>>(&item.payload)) setVisible(id, isUndo ? p->before : p->after);
+                break;
+            case EntityMetaField::Enabled:
+                if (const auto* p = std::get_if<MetaBeforeAfter<bool>>(&item.payload)) setEnabled(id, isUndo ? p->before : p->after);
+                break;
+            case EntityMetaField::MaterialId:
+                if (const auto* p = std::get_if<MetaBeforeAfter<u32>>(&item.payload)) setEntityMaterial(id, isUndo ? p->before : p->after);
+                break;
+            case EntityMetaField::Color:
+                if (const auto* p = std::get_if<MetaBeforeAfter<u32>>(&item.payload)) setColor(id, isUndo ? p->before : p->after);
+                break;
+            case EntityMetaField::MeshIndex:
+                if (const auto* p = std::get_if<MetaBeforeAfter<MetaMeshBinding>>(&item.payload)) {
+                    const MetaMeshBinding& mb = isUndo ? p->before : p->after;
+                    setMeshIndex(id, mb.meshIndex, mb.sphere);
+                }
+                break;
+            case EntityMetaField::InstanceParams:
+                if (const auto* p = std::get_if<MetaBeforeAfter<InstanceParams>>(&item.payload)) setInstanceParams(id, isUndo ? p->before : p->after, false);
+                break;
+            case EntityMetaField::SymmetryParams:
+                if (const auto* p = std::get_if<MetaBeforeAfter<SymmetryParams>>(&item.payload)) setSymmetryParams(id, isUndo ? p->before : p->after, false);
+                break;
+            case EntityMetaField::ClonerParams:
+                if (const auto* p = std::get_if<MetaBeforeAfter<ClonerParams>>(&item.payload)) setClonerParams(id, isUndo ? p->before : p->after, false);
+                break;
+            case EntityMetaField::LightParams:
+                if (const auto* p = std::get_if<MetaBeforeAfter<LightParams>>(&item.payload)) setLightParams(id, isUndo ? p->before : p->after, false);
+                break;
+            case EntityMetaField::SplineData:
+                if (const auto* p = std::get_if<MetaBeforeAfter<SplineNodeData>>(&item.payload)) setSplineData(id, isUndo ? p->before : p->after, false);
+                break;
+            case EntityMetaField::ExtrudeParams:
+                if (const auto* p = std::get_if<MetaBeforeAfter<cad::ExtrudeParams>>(&item.payload)) setExtrudeParams(id, isUndo ? p->before : p->after, false);
+                break;
+            case EntityMetaField::LatheParams:
+                if (const auto* p = std::get_if<MetaBeforeAfter<cad::LatheParams>>(&item.payload)) setLatheParams(id, isUndo ? p->before : p->after, false);
+                break;
+            case EntityMetaField::SweepParams:
+                if (const auto* p = std::get_if<MetaBeforeAfter<cad::SweepParams>>(&item.payload)) setSweepParams(id, isUndo ? p->before : p->after, false);
+                break;
+            case EntityMetaField::BooleanParams:
+                if (const auto* p = std::get_if<MetaBeforeAfter<BooleanParams>>(&item.payload)) setBooleanParams(id, isUndo ? p->before : p->after, false);
+                break;
+            case EntityMetaField::SplinePatchParams:
+                if (const auto* p = std::get_if<MetaBeforeAfter<SplinePatchParams>>(&item.payload)) setSplinePatchParams(id, isUndo ? p->before : p->after, false);
+                break;
+            case EntityMetaField::TargetParams:
+                if (const auto* p = std::get_if<MetaBeforeAfter<TargetParams>>(&item.payload)) setTargetParams(id, isUndo ? p->before : p->after, false);
+                break;
+            case EntityMetaField::CameraParams:
+                if (const auto* p = std::get_if<MetaBeforeAfter<CameraParams>>(&item.payload)) setCameraParams(id, isUndo ? p->before : p->after, false);
+                break;
+            case EntityMetaField::UniteParams:
+                if (const auto* p = std::get_if<MetaBeforeAfter<cad::UniteParams>>(&item.payload)) setUniteParams(id, isUndo ? p->before : p->after, false);
+                break;
+            case EntityMetaField::ParamSolidDesc:
+                if (const auto* p = std::get_if<MetaBeforeAfter<parametric::ParamSolidDesc>>(&item.payload)) setParamSolidDesc(id, isUndo ? p->before : p->after, false);
+                break;
+            case EntityMetaField::ParamSplineDesc:
+                if (const auto* p = std::get_if<MetaBeforeAfter<parametric::ParamSplineDesc>>(&item.payload)) setParamSplineDesc(id, isUndo ? p->before : p->after, false);
+                break;
+            case EntityMetaField::PlantParams:
+                if (const auto* p = std::get_if<MetaBeforeAfter<plants::PlantParams>>(&item.payload)) setPlantParams(id, isUndo ? p->before : p->after, false);
+                break;
             }
         } else if constexpr (std::is_same_v<T, HistoryMaterialOp>) {
             if (item.isAdd) {
@@ -7644,10 +7816,31 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                     break;
                 }
             }
+            if (!sharedWithOther && isMeshSlotReferencedInHistory(mIdx, guids_[slot])) {
+                sharedWithOther = true;
+            }
         }
         if (mIdx == kInvalidU32 || mIdx >= meshes.size() || sharedWithOther) {
-            mIdx = static_cast<u32>(meshes.size());
-            meshes.push_back(std::move(generated));
+            if (appendMeshFn_ && canonicalMeshesMut_ == &meshes) {
+                mIdx = appendMeshFn_(std::move(generated));
+            } else {
+                // Reuse any dead/unreferenced slot in `meshes` before growing `meshes`
+                u32 freeSlot = kInvalidU32;
+                if (!meshes.empty()) {
+                    std::vector<u8> refMask;
+                    collectReferencedMeshSlots(static_cast<u32>(meshes.size()), refMask);
+                    for (u32 fi = 0; fi < static_cast<u32>(refMask.size()); ++fi) {
+                        if (refMask[fi] == 0u) { freeSlot = fi; break; }
+                    }
+                }
+                if (freeSlot != kInvalidU32) {
+                    mIdx = freeSlot;
+                    meshes[mIdx] = std::move(generated);
+                } else {
+                    mIdx = static_cast<u32>(meshes.size());
+                    meshes.push_back(std::move(generated));
+                }
+            }
         } else {
             meshes[mIdx] = std::move(generated);
         }
@@ -8223,7 +8416,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                     bi.baseMatB = branchMats[biIdx];
                     bi.op       = bp->op;
                     CanonicalMesh next{};
-                    if (cad::computeMeshBoolean(bi, next)) {
+                    if (cad::computeMeshBoolean(bi, next, jobs)) {
                         acc = std::move(next);
                         if (acc.indices.empty()) {
                             if (bp->op != cad::BooleanOp::Union) break;
@@ -8269,7 +8462,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                 cad::UniteParams evalUp = *up;
                 if (interactiveTransformActive_ && !evalUp.fast) evalUp.fast = true; // Live Fast preview during held drag!
                 CanonicalMesh cm{};
-                if (cad::computeMeshUnite(uOps, evalUp, cm)) {
+                if (cad::computeMeshUnite(uOps, evalUp, cm, jobs)) {
                     clearEntityError(id);
                     cm.name = names_[i];
                     assignGeneratedMesh(id, std::move(cm));
@@ -9588,10 +9781,7 @@ static bool applySceneControlPropertyImpl(SceneStore& self,
         if (log) {
             self.setVisible(target, boolVal);
             if (before != boolVal) {
-                HistoryEntityMetaOp op{};
-                op.entityGuid = tGuid; op.field = EntityMetaField::Visible;
-                op.beforeBool = before; op.afterBool = boolVal;
-                log->metaOps.push_back(std::move(op));
+                log->metaOps.push_back(HistoryEntityMetaOp::make<bool>(tGuid, EntityMetaField::Visible, before, boolVal));
             }
         } else {
             self.setVisibleWithUndo(target, boolVal);
@@ -9603,10 +9793,7 @@ static bool applySceneControlPropertyImpl(SceneStore& self,
         if (log) {
             self.setEnabled(target, boolVal);
             if (before != boolVal) {
-                HistoryEntityMetaOp op{};
-                op.entityGuid = tGuid; op.field = EntityMetaField::Enabled;
-                op.beforeBool = before; op.afterBool = boolVal;
-                log->metaOps.push_back(std::move(op));
+                log->metaOps.push_back(HistoryEntityMetaOp::make<bool>(tGuid, EntityMetaField::Enabled, before, boolVal));
             }
         } else {
             self.setEnabledWithUndo(target, boolVal);
@@ -9677,8 +9864,7 @@ static bool applySceneControlPropertyImpl(SceneStore& self,
             else n.bevelSize = std::max(0.0, v);
             self.setExtrudeParams(target, n, false);
             if (log) {
-                HistoryEntityMetaOp op{}; op.entityGuid = tGuid; op.field = EntityMetaField::ExtrudeParams;
-                op.beforeExtrude = before; op.afterExtrude = n; log->metaOps.push_back(std::move(op));
+                log->metaOps.push_back(HistoryEntityMetaOp::make<cad::ExtrudeParams>(tGuid, EntityMetaField::ExtrudeParams, before, n));
             }
             return true;
         }
@@ -9691,8 +9877,7 @@ static bool applySceneControlPropertyImpl(SceneStore& self,
             else n.density = std::clamp(v, 0.0, 100.0);
             self.setPlantParams(target, n, false);
             if (log) {
-                HistoryEntityMetaOp op{}; op.entityGuid = tGuid; op.field = EntityMetaField::PlantParams;
-                op.beforePlant = before; op.afterPlant = n; log->metaOps.push_back(std::move(op));
+                log->metaOps.push_back(HistoryEntityMetaOp::make<plants::PlantParams>(tGuid, EntityMetaField::PlantParams, before, n));
             }
             return true;
         }
@@ -9702,8 +9887,7 @@ static bool applySceneControlPropertyImpl(SceneStore& self,
             CameraParams n = before; n.fovDeg = std::clamp(v, 10.0, 140.0);
             self.setCameraParams(target, n, false);
             if (log) {
-                HistoryEntityMetaOp op{}; op.entityGuid = tGuid; op.field = EntityMetaField::CameraParams;
-                op.beforeCam = before; op.afterCam = n; log->metaOps.push_back(std::move(op));
+                log->metaOps.push_back(HistoryEntityMetaOp::make<CameraParams>(tGuid, EntityMetaField::CameraParams, before, n));
             }
             return true;
         }
@@ -9715,8 +9899,7 @@ static bool applySceneControlPropertyImpl(SceneStore& self,
             else n.radius = static_cast<f32>(std::max(0.01, v));
             self.setLightParams(target, n, false);
             if (log) {
-                HistoryEntityMetaOp op{}; op.entityGuid = tGuid; op.field = EntityMetaField::LightParams;
-                op.beforeLight = before; op.afterLight = n; log->metaOps.push_back(std::move(op));
+                log->metaOps.push_back(HistoryEntityMetaOp::make<LightParams>(tGuid, EntityMetaField::LightParams, before, n));
             }
             return true;
         }
@@ -9726,8 +9909,7 @@ static bool applySceneControlPropertyImpl(SceneStore& self,
             cad::LatheParams n = before; n.angleDeg = std::clamp(v, 1.0, 360.0);
             self.setLatheParams(target, n, false);
             if (log) {
-                HistoryEntityMetaOp op{}; op.entityGuid = tGuid; op.field = EntityMetaField::LatheParams;
-                op.beforeLathe = before; op.afterLathe = n; log->metaOps.push_back(std::move(op));
+                log->metaOps.push_back(HistoryEntityMetaOp::make<cad::LatheParams>(tGuid, EntityMetaField::LatheParams, before, n));
             }
             return true;
         }
@@ -9737,8 +9919,7 @@ static bool applySceneControlPropertyImpl(SceneStore& self,
             cad::SweepParams n = before; n.twistDeg = v;
             self.setSweepParams(target, n, false);
             if (log) {
-                HistoryEntityMetaOp op{}; op.entityGuid = tGuid; op.field = EntityMetaField::SweepParams;
-                op.beforeSweep = before; op.afterSweep = n; log->metaOps.push_back(std::move(op));
+                log->metaOps.push_back(HistoryEntityMetaOp::make<cad::SweepParams>(tGuid, EntityMetaField::SweepParams, before, n));
             }
             return true;
         }
@@ -9751,8 +9932,7 @@ static bool applySceneControlPropertyImpl(SceneStore& self,
             else n.countZ = static_cast<u32>(std::clamp(std::llround(v), 1ll, 64ll));
             self.setClonerParams(target, n, false);
             if (log) {
-                HistoryEntityMetaOp op{}; op.entityGuid = tGuid; op.field = EntityMetaField::ClonerParams;
-                op.beforeCloner = before; op.afterCloner = n; log->metaOps.push_back(std::move(op));
+                log->metaOps.push_back(HistoryEntityMetaOp::make<ClonerParams>(tGuid, EntityMetaField::ClonerParams, before, n));
             }
             return true;
         }

@@ -395,6 +395,16 @@ void VisBufRenderer::shutdown() {
     psoPick_.Reset();
     psoMarqueeClear_.Reset();
     psoMarqueeSelect_.Reset();
+    // Scene-active shader feature flags (cached on upload/sync/material rev -> ZERO cost on 500k opaque orbit!)
+    meshMaterialPalettes_.clear();
+    meshVertexBases_.clear();
+    meshVertexCounts_.clear();
+    uploadedMeshDescs_.clear();
+    meshStaticFlags_.clear();
+    meshResidentMask_.clear();
+    cachedMeshMatKind_.clear();
+    cachedCpuInstances_.clear();
+
     for (auto& f : deferredReady_) f.store(false, std::memory_order_relaxed);
     shaderDir_.clear();
     ctx_ = nullptr;
@@ -811,7 +821,7 @@ void VisBufRenderer::ensureLightsBuffer(u32 minCapacity) {
     ctx_->createBufferSrv(lightsBuf_, lightsCapacity_, sizeof(GpuSceneLight), false);
 }
 
-void VisBufRenderer::uploadMeshes(std::span<const MeshletizedMesh> meshes) {
+void VisBufRenderer::uploadMeshes(std::span<const MeshletizedMesh> meshes, std::span<const u8> activeMeshMask) {
     ctx_->waitIdle();
     ctx_->destroyBuffer(meshesBuf_);
     ctx_->destroyBuffer(verticesBuf_);
@@ -836,15 +846,31 @@ void VisBufRenderer::uploadMeshes(std::span<const MeshletizedMesh> meshes) {
     meshMaterialPalettes_.reserve(meshes.size());
     meshStaticFlags_.clear();
     meshStaticFlags_.reserve(meshes.size());
-    for (const auto& m : meshes) {
+    meshResidentMask_.clear();
+    meshResidentMask_.reserve(meshes.size());
+    for (size_t mi = 0; mi < meshes.size(); ++mi) {
+        const auto& m = meshes[mi];
+        const bool isSlotActive = activeMeshMask.empty() ||
+                                  (mi < activeMeshMask.size() && activeMeshMask[mi] != 0u);
         GpuMeshDesc d{};
         d.vertexBase          = static_cast<u32>(allVerts.size());
-        meshVertexBases_.push_back(d.vertexBase);
-        meshVertexCounts_.push_back(static_cast<u32>(m.vertices.size()));
         d.meshletBase         = static_cast<u32>(allMeshlets.size());
-        d.meshletCount        = m.lod0MeshletCount > 0 ? m.lod0MeshletCount : static_cast<u32>(m.meshlets.size());
         d.meshletVertexBase   = static_cast<u32>(allMlVerts.size());
         d.meshletTriangleBase = static_cast<u32>(allMlTris.size());
+        d.matTableBase        = static_cast<u32>(allMatTable.size());
+        if (!isSlotActive || m.vertices.empty() || m.meshlets.empty()) {
+            packMeshUvProjection(false, Mat4d::identity(), d);
+            allDescs.push_back(d);
+            meshVertexBases_.push_back(d.vertexBase);
+            meshVertexCounts_.push_back(0u);
+            meshMaterialPalettes_.emplace_back();
+            meshStaticFlags_.push_back(0u);
+            meshResidentMask_.push_back(0u);
+            continue;
+        }
+        meshVertexBases_.push_back(d.vertexBase);
+        meshVertexCounts_.push_back(static_cast<u32>(m.vertices.size()));
+        d.meshletCount        = m.lod0MeshletCount > 0 ? m.lod0MeshletCount : static_cast<u32>(m.meshlets.size());
         d.totalTriangles      = m.totalTriangles;
         d.lod1MeshletOffset   = m.lod1MeshletOffset;
         d.lod1CountAndFlags   = (m.lod1MeshletCount & 0xFFFFu) |
@@ -852,7 +878,6 @@ void VisBufRenderer::uploadMeshes(std::span<const MeshletizedMesh> meshes) {
                                 (m.hasAuthoredUv ? kMeshHasAuthoredUvFlag : 0u) |
                                 (m.hasCurvatureMask ? kMeshHasCurvatureMaskFlag : 0u) |
                                 (m.hasSoftWeights ? kMeshHasSoftWeightsFlag : 0u);
-        d.matTableBase        = static_cast<u32>(allMatTable.size());
         d.matTableCount       = static_cast<u32>(m.materialTable.size());
         d.curvBendInvMax      = m.curvBendInvMax;
         d.curvGaussInvMax     = m.curvGaussInvMax;
@@ -868,6 +893,7 @@ void VisBufRenderer::uploadMeshes(std::span<const MeshletizedMesh> meshes) {
             }
         }
         meshStaticFlags_.push_back(sFlags);
+        meshResidentMask_.push_back(1u);
 
         allVerts.insert(allVerts.end(), m.vertices.begin(), m.vertices.end());
         allMeshlets.insert(allMeshlets.end(), m.meshlets.begin(), m.meshlets.end());

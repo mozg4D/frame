@@ -2177,6 +2177,7 @@ bool TransformGizmo::endComponentDrag(CanonicalMesh& mesh,
                                       mesh_edit::ComponentSelection* outBeforeSel,
                                       bool* outNeedGpuRebuild) {
     if (outNeedGpuRebuild) *outNeedGpuRebuild = false;
+    compLastWeldTriRemap_.clear();
     if (!dragging_ || !componentDrag_) return false;
     const GizmoPart finishedPart = activePart_;
     const bool wasPivotEdit = dragPivotEdit_;
@@ -2236,7 +2237,7 @@ bool TransformGizmo::endComponentDrag(CanonicalMesh& mesh,
     if (isMoveGizmoPart(finishedPart) && compSingleVertex_ && !compTopologyMutated_ &&
         mode == mesh_edit::EditMode::Vertex && compAffectedLogVerts_.size() == 1) {
         std::vector<u32> movedAliases(compExcludedVerts_.begin(), compExcludedVerts_.end());
-        weldedDest = mesh_edit::autoWeldSingleVertex(mesh, compAffectedLogVerts_[0], -1.0f, movedAliases);
+        weldedDest = mesh_edit::autoWeldSingleVertex(mesh, compAffectedLogVerts_[0], -1.0f, movedAliases, &compLastWeldTriRemap_);
         if (mesh.indices.empty()) {
             sel.clear();
         } else if (weldedDest != kInvalidU32) {

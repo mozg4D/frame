@@ -126,10 +126,49 @@ void recomputeCreaseNormalsPreservingUvs(CanonicalMesh& mesh);
 // Completed single-vertex Move Auto-Weld within its editable owner:
 // Uses stationary target vertex position, removes zero-area incident triangles & orphans,
 // remaps surviving UV corners & K.faces masks, returns destination logical vertex ID (or kInvalidU32 if no weld).
+// When `outOldToNewTriMap` is provided and triangles are dropped, maps old triangle index -> new index (or kInvalidU32).
 u32 autoWeldSingleVertex(CanonicalMesh& mesh,
                          u32 movedLogicalVert,
                          f32 weldToleranceLocal = -1.0f,
-                         std::span<const u32> movedAliasIndices = {});
+                         std::span<const u32> movedAliasIndices = {},
+                         std::vector<u32>* outOldToNewTriMap = nullptr);
+
+template <typename MaterialFaceTagContainer>
+    requires (!std::is_pointer_v<std::remove_cvref_t<MaterialFaceTagContainer>>)
+u32 autoWeldSingleVertex(CanonicalMesh& mesh,
+                         u32 movedLogicalVert,
+                         f32 weldToleranceLocal,
+                         std::span<const u32> movedAliasIndices,
+                         MaterialFaceTagContainer& inOutMaterialTags) {
+    std::vector<u32> oldToNewTri;
+    const u32 res = autoWeldSingleVertex(mesh, movedLogicalVert, weldToleranceLocal, movedAliasIndices, &oldToNewTri);
+    if (!oldToNewTri.empty()) {
+        const u32 newTriCount = static_cast<u32>(mesh.indices.size() / 3u);
+        const u32 maskBytes   = std::max<u32>(1u, (newTriCount + 7u) / 8u);
+        for (auto& tag : inOutMaterialTags) {
+            if (tag.faceIndices.empty()) {
+                if (tag.authoredFaceMaskBytes > 0u) tag.authoredFaceMaskBytes = maskBytes;
+                continue;
+            }
+            std::vector<u32> remapped;
+            remapped.reserve(tag.faceIndices.size());
+            for (u32 oldFi : tag.faceIndices) {
+                if (oldFi < oldToNewTri.size() && oldToNewTri[oldFi] < newTriCount) {
+                    remapped.push_back(oldToNewTri[oldFi]);
+                }
+            }
+            std::sort(remapped.begin(), remapped.end());
+            remapped.erase(std::unique(remapped.begin(), remapped.end()), remapped.end());
+            tag.faceIndices = std::move(remapped);
+            if (tag.faceIndices.empty() && tag.cellIndices.empty()) {
+                tag.authoredFaceMaskBytes = maskBytes;
+            } else if (tag.authoredFaceMaskBytes > 0u) {
+                tag.authoredFaceMaskBytes = maskBytes;
+            }
+        }
+    }
+    return res;
+}
 
 // Deletes selected faces (or faces incident to selected edges/vertices), compacts orphaned vertices,
 // preserves UVs & per-triangle material masks. Returns number of deleted triangles.

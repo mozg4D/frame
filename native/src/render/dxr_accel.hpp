@@ -48,10 +48,19 @@ public:
     bool hasTlas() const { return tlasValid_ && tlasSrvIndex_ != kInvalidU32; }
 
     // Builds BLASes for all uploaded meshes sharing `megaVerticesBuf` (LOD0 exact canonical geometry + K.faces slots).
+    // When `activeMeshMask` is non-empty, slots with `activeMeshMask[mIdx] == 0` are skipped without allocating BLAS VRAM.
     bool buildBlasFromMeshes(std::span<const MeshletizedMesh> meshes,
                              const gpu::GpuBuffer& megaVerticesBuf,
                              std::span<const u32> meshVertexBases,
-                             std::span<const bool> allowUpdateFlags = {});
+                             std::span<const bool> allowUpdateFlags = {},
+                             std::span<const u8> activeMeshMask = {});
+
+    // Releases BLAS VRAM immediately (via fence-deferred retirement) for any mesh slot with `activeMeshMask[mIdx] == 0`
+    // and zeroes its GPU virtual address entry in `blasAddrsBuf_` without rebuilding surviving BLASes.
+    u32  pruneDeadBlases(std::span<const u8> activeMeshMask);
+    bool hasValidBlas(u32 meshIdx) const {
+        return meshIdx < blasEntries_.size() && blasEntries_[meshIdx].buffer.valid();
+    }
 
     // In-place BLAS refit on Async ComputeQueue for dynamic/deformable meshes built with allowUpdate=true.
     bool refitBlasOnComputeQueue(u32 meshIdx,

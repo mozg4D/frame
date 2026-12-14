@@ -6,9 +6,6 @@
 #include <bit>
 #include <cmath>
 #include <limits>
-#ifndef __EMSCRIPTEN__
-#include <thread>
-#endif
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -907,10 +904,12 @@ f64 computeSignedMeshVolume(const CanonicalMesh& mesh) {
     return vol6 / 6.0;
 }
 
-bool computeMeshBoolean(const BooleanInput& input, CanonicalMesh& outMesh) {
+bool computeMeshBoolean(const BooleanInput& input, CanonicalMesh& outMesh, JobSystem* jobs) {
     outMesh = CanonicalMesh{};
     outMesh.name = std::string("Boolean_") + booleanOpLabel(input.op);
     if (!input.meshA || !input.meshB) return false;
+    const f32 creaseDeg = std::clamp(input.meshA->creaseAngleDeg, 0.0f, 180.0f);
+    outMesh.creaseAngleDeg = creaseDeg;
 
     std::vector<u32> combinedPalette;
     std::unordered_map<u32, u16> matToSlot;
@@ -946,40 +945,41 @@ bool computeMeshBoolean(const BooleanInput& input, CanonicalMesh& outMesh) {
         bvhA.build(trisA);
         bvhB.build(trisB);
 
-        // 1. Split A's triangles against intersecting triangles of B, and vice versa (parallelized across CPU cores!)
+        // 1. Split A's triangles against intersecting triangles of B, and vice versa (parallelized via JobSystem!)
+        JobSystem& jobPool = jobs ? *jobs : JobSystem::shared();
         std::vector<BoolTri> piecesA, piecesB;
         auto splitParallel = [&](const std::vector<BoolTri>& src, const TriBvh& oppBvh,
                                  const std::vector<BoolTri>& oppTris, std::vector<BoolTri>& outPieces) {
             outPieces.clear();
             outPieces.reserve(src.size() * 2);
-#ifndef __EMSCRIPTEN__
-            std::atomic<bool> splitOk{true};
-            const u32 hw = std::max(1u, std::min<u32>(std::thread::hardware_concurrency(), static_cast<u32>(src.size() / 64u)));
-            if (hw > 1u) {
-                std::vector<std::vector<BoolTri>> locals(hw);
-                std::vector<std::thread> workers;
-                workers.reserve(hw);
-                const size_t chunk = (src.size() + hw - 1u) / hw;
-                for (u32 wi = 0; wi < hw; ++wi) {
-                    const size_t b = wi * chunk;
-                    const size_t e = std::min(src.size(), b + chunk);
-                    workers.emplace_back([&, wi, b, e]() {
-                        std::vector<u32> ov;
-                        locals[wi].reserve((e - b) * 2u);
+            constexpr u32 kSplitChunkTris = 64u;
+            const u32 numChunks = static_cast<u32>((src.size() + kSplitChunkTris - 1u) / kSplitChunkTris);
+            if (numChunks > 1u && jobPool.threadCount() > 1u) {
+                std::atomic<bool> splitOk{true};
+                std::vector<std::vector<BoolTri>> locals(numChunks);
+                jobPool.parallelFor(numChunks, 1u, [&](u32 cb, u32 ce) {
+                    std::vector<u32> ov;
+                    for (u32 ci = cb; ci < ce; ++ci) {
+                        if (!splitOk.load(std::memory_order_relaxed)) return;
+                        const size_t b = static_cast<size_t>(ci) * kSplitChunkTris;
+                        const size_t e = std::min(src.size(), b + kSplitChunkTris);
+                        locals[ci].reserve((e - b) * 2u);
                         for (size_t i = b; i < e; ++i) {
                             ov.clear();
                             oppBvh.queryOverlap({src[i].bmin, src[i].bmax}, eps * 2.0, ov);
                             std::sort(ov.begin(), ov.end());
-                            if (ov.empty()) locals[wi].push_back(src[i]);
-                            else if (!splitTriangleByOpponents(src[i], ov, oppTris, eps, locals[wi])) splitOk.store(false);
+                            if (ov.empty()) locals[ci].push_back(src[i]);
+                            else if (!splitTriangleByOpponents(src[i], ov, oppTris, eps, locals[ci])) {
+                                splitOk.store(false, std::memory_order_relaxed);
+                                break;
+                            }
                         }
-                    });
-                }
-                for (auto& w : workers) w.join();
+                    }
+                });
+                if (!splitOk.load(std::memory_order_relaxed)) return false;
                 for (auto& lv : locals) outPieces.insert(outPieces.end(), lv.begin(), lv.end());
-                return splitOk.load();
+                return true;
             }
-#endif
             std::vector<u32> overlapBuf;
             for (const auto& t : src) {
                 overlapBuf.clear();
@@ -1028,26 +1028,19 @@ bool computeMeshBoolean(const BooleanInput& input, CanonicalMesh& outMesh) {
             }
         };
 
-#ifndef __EMSCRIPTEN__
         const size_t totalPieces = piecesA.size() + piecesB.size();
-        const u32 hwC = std::max(1u, std::min<u32>(std::thread::hardware_concurrency(), static_cast<u32>(totalPieces / 128u)));
-        if (hwC > 1u) {
-            std::vector<std::thread> workers;
-            workers.reserve(hwC);
-            const size_t chunkA = (piecesA.size() + hwC - 1u) / hwC;
-            const size_t chunkB = (piecesB.size() + hwC - 1u) / hwC;
-            for (u32 wi = 0; wi < hwC; ++wi) {
-                workers.emplace_back([&, wi]() {
-                    const size_t ba = wi * chunkA, ea = std::min(piecesA.size(), ba + chunkA);
-                    if (ba < ea) runClassifyA(ba, ea);
-                    const size_t bb = wi * chunkB, eb = std::min(piecesB.size(), bb + chunkB);
-                    if (bb < eb) runClassifyB(bb, eb);
-                });
-            }
-            for (auto& w : workers) w.join();
-        } else
-#endif
-        {
+        if (totalPieces >= 256u && jobPool.threadCount() > 1u) {
+            const u32 countA = static_cast<u32>(piecesA.size());
+            jobPool.parallelFor( static_cast<u32>(totalPieces), 128u, [&](u32 b, u32 e) {
+                if (b < countA) {
+                    runClassifyA(b, std::min(e, countA));
+                }
+                if (e > countA) {
+                    const u32 bb = (b > countA) ? (b - countA) : 0u;
+                    runClassifyB(bb, e - countA);
+                }
+            });
+        } else {
             runClassifyA(0, piecesA.size());
             runClassifyB(0, piecesB.size());
         }
@@ -1236,6 +1229,56 @@ bool computeMeshBoolean(const BooleanInput& input, CanonicalMesh& outMesh) {
             outTris.reserve(tc + openVerts.size() * 2);
             bool anySplit = false;
 
+            // Flat point-AABB BVH over openVerts so collinear edge queries run in O(log K) instead of O(K)
+            struct OpenVertBvhNode {
+                Vec3d bmin{};
+                Vec3d bmax{};
+                u32   first = 0; // child0 when count == 0, else start in bvhVerts[]
+                u32   count = 0;
+            };
+            std::vector<u32> bvhVerts = openVerts;
+            std::vector<OpenVertBvhNode> bvhNodes;
+            const bool useOpenBvh = (bvhVerts.size() > 32u);
+            if (useOpenBvh) {
+                bvhNodes.reserve(bvhVerts.size() / 4u + 8u);
+                bvhNodes.push_back(OpenVertBvhNode{});
+                auto buildPtBvh = [&](auto& self, u32 nodeIdx, u32 begin, u32 end) -> void {
+                    Vec3d mn{+1e300, +1e300, +1e300}, mx{-1e300, -1e300, -1e300};
+                    for (u32 i = begin; i < end; ++i) {
+                        const Vec3d& p = seamPositions[bvhVerts[i]];
+                        mn.x = std::min(mn.x, p.x); mn.y = std::min(mn.y, p.y); mn.z = std::min(mn.z, p.z);
+                        mx.x = std::max(mx.x, p.x); mx.y = std::max(mx.y, p.y); mx.z = std::max(mx.z, p.z);
+                    }
+                    bvhNodes[nodeIdx].bmin = mn;
+                    bvhNodes[nodeIdx].bmax = mx;
+                    const u32 cnt = end - begin;
+                    if (cnt <= 16u) {
+                        bvhNodes[nodeIdx].first = begin;
+                        bvhNodes[nodeIdx].count = cnt;
+                        return;
+                    }
+                    const Vec3d ext = mx - mn;
+                    int axis = 0;
+                    if (ext.y > ext.x && ext.y >= ext.z) axis = 1;
+                    else if (ext.z > ext.x && ext.z > ext.y) axis = 2;
+                    const u32 mid = begin + cnt / 2u;
+                    std::nth_element(bvhVerts.begin() + begin, bvhVerts.begin() + mid, bvhVerts.begin() + end,
+                                     [&](u32 a, u32 b) {
+                                         const Vec3d& pa = seamPositions[a];
+                                         const Vec3d& pb = seamPositions[b];
+                                         return axis == 0 ? (pa.x < pb.x) : (axis == 1 ? (pa.y < pb.y) : (pa.z < pb.z));
+                                     });
+                    const u32 childBase = static_cast<u32>(bvhNodes.size());
+                    bvhNodes[nodeIdx].first = childBase;
+                    bvhNodes[nodeIdx].count = 0u;
+                    bvhNodes.push_back(OpenVertBvhNode{});
+                    bvhNodes.push_back(OpenVertBvhNode{});
+                    self(self, childBase, begin, mid);
+                    self(self, childBase + 1u, mid, end);
+                };
+                buildPtBvh(buildPtBvh, 0u, 0u, static_cast<u32>(bvhVerts.size()));
+            }
+
             auto findCollinearSplit = [&](u32 va, u32 vb, u32 vc, u32& outVert, f64& outT) -> bool {
                 const Vec3d pa = seamPositions[va];
                 const Vec3d pb = seamPositions[vb];
@@ -1254,14 +1297,14 @@ bool computeMeshBoolean(const BooleanInput& input, CanonicalMesh& outMesh) {
 
                 f64 bestDistFromMid = 1.0;
                 bool found = false;
-                for (u32 cand : openVerts) {
-                    if (cand == va || cand == vb || cand == vc) continue;
+                auto testCandidate = [&](u32 cand) {
+                    if (cand == va || cand == vb || cand == vc) return;
                     const Vec3d p = seamPositions[cand];
-                    if (p.x < minX || p.x > maxX || p.y < minY || p.y > maxY || p.z < minZ || p.z > maxZ) continue;
+                    if (p.x < minX || p.x > maxX || p.y < minY || p.y > maxY || p.z < minZ || p.z > maxZ) return;
                     const Vec3d ap = p - pa;
                     const f64 t = dot(ap, ab) / lenSq;
-                    if (t <= 0.0 || t >= 1.0) continue;
-                    if (t * len <= tol || (1.0 - t) * len <= tol) continue;
+                    if (t <= 0.0 || t >= 1.0) return;
+                    if (t * len <= tol || (1.0 - t) * len <= tol) return;
                     const Vec3d proj = pa + ab * t;
                     const Vec3d diff = p - proj;
                     if (dot(diff, diff) <= tolSq) {
@@ -1275,14 +1318,51 @@ bool computeMeshBoolean(const BooleanInput& input, CanonicalMesh& outMesh) {
                         const Vec3d n = cross(b - a, c - a);
                         if (!hasTriangleArea(a, q, c) || !hasTriangleArea(q, b, c) ||
                             dot(cross(q - a, c - a), n) <= 0.0 ||
-                            dot(cross(b - q, c - q), n) <= 0.0) continue;
+                            dot(cross(b - q, c - q), n) <= 0.0) return;
                         const f64 dm = std::abs(t - 0.5);
-                        if (!found || dm < bestDistFromMid) {
+                        if (!found || dm < bestDistFromMid - 1e-15 ||
+                            (std::abs(dm - bestDistFromMid) <= 1e-15 && cand < outVert)) {
                             bestDistFromMid = dm;
                             outVert = cand;
                             outT = t;
                             found = true;
                         }
+                    }
+                };
+
+                if (!useOpenBvh) {
+                    for (u32 cand : openVerts) testCandidate(cand);
+                    return found;
+                }
+
+                auto slabClip = [](f64 p0, f64 d, f64 boxMin, f64 boxMax, f64& t0, f64& t1) -> bool {
+                    if (std::abs(d) <= 1e-18) return p0 >= boxMin && p0 <= boxMax;
+                    const f64 invD = 1.0 / d;
+                    f64 s0 = (boxMin - p0) * invD;
+                    f64 s1 = (boxMax - p0) * invD;
+                    if (s0 > s1) std::swap(s0, s1);
+                    t0 = std::max(t0, s0);
+                    t1 = std::min(t1, s1);
+                    return t0 <= t1;
+                };
+
+                u32 nodeStack[64];
+                u32 sp = 0;
+                nodeStack[sp++] = 0u;
+                while (sp > 0u) {
+                    const OpenVertBvhNode& node = bvhNodes[nodeStack[--sp]];
+                    if (maxX < node.bmin.x - tol || minX > node.bmax.x + tol ||
+                        maxY < node.bmin.y - tol || minY > node.bmax.y + tol ||
+                        maxZ < node.bmin.z - tol || minZ > node.bmax.z + tol) continue;
+                    f64 st0 = 0.0, st1 = 1.0;
+                    if (!slabClip(pa.x, ab.x, node.bmin.x - tol, node.bmax.x + tol, st0, st1) ||
+                        !slabClip(pa.y, ab.y, node.bmin.y - tol, node.bmax.y + tol, st0, st1) ||
+                        !slabClip(pa.z, ab.z, node.bmin.z - tol, node.bmax.z + tol, st0, st1)) continue;
+                    if (node.count > 0u) {
+                        for (u32 i = 0; i < node.count; ++i) testCandidate(bvhVerts[node.first + i]);
+                    } else if (sp + 2u <= 64u) {
+                        nodeStack[sp++] = node.first + 1u;
+                        nodeStack[sp++] = node.first;
                     }
                 }
                 return found;
@@ -1377,7 +1457,7 @@ bool computeMeshBoolean(const BooleanInput& input, CanonicalMesh& outMesh) {
     // 4. Tag Boolean intersection seams (edges shared between operand A and B) and hard crease edges (> creaseAngle)
     {
         const size_t tc = outMesh.indices.size() / 3;
-        const f32 cosHard = std::cos(44.0f * (kPiF / 180.0f));
+        const f32 cosHard = std::cos(creaseDeg * (kPiF / 180.0f));
         struct EdgeRef { u32 tri = 0; u8 bit = 0; };
         std::unordered_map<u64, std::vector<EdgeRef>> edgeMap;
         edgeMap.reserve(tc * 2);
@@ -1484,7 +1564,7 @@ bool computeMeshBoolean(const BooleanInput& input, CanonicalMesh& outMesh) {
     }
 
     const bool preservedUv = input.meshA->hasAuthoredUv || input.meshB->hasAuthoredUv;
-    outMesh.creaseAngleDeg = 44.0f;
+    outMesh.creaseAngleDeg = creaseDeg;
     outMesh.computeCreaseNormals(preservedUv ? std::span<const Vec2f>(cornerUvs) : std::span<const Vec2f>{});
     outMesh.hasAuthoredUv  = preservedUv;
     outMesh.recomputeBounds();

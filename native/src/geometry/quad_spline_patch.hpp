@@ -47,6 +47,7 @@ struct alignas(16) GpuBvhTri {
 static_assert(sizeof(GpuBvhTri) == 48);
 
 struct QuadPatchGpuBvh {
+    u64   generationId = 0ull; // Monotonic ID stamped on build (prevents pointer-reuse ABA cache collisions)
     Vec3d normCenter{0.0, 0.0, 0.0};
     f64   normScale = 1.0;
     u32   origTris  = 0u;

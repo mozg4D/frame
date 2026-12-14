@@ -21,8 +21,12 @@ public:
 
     u32 threadCount() const { return static_cast<u32>(workers_.size()) + 1u; }
 
+    // Process-wide shared pool for callers that do not own an explicit JobSystem instance.
+    static JobSystem& shared();
+
     // Runs fn(begin, end) across parallel chunks covering [0, count).
     // Calling thread participates in work to avoid idle waits.
+    // Reentrant & contention-safe: nested or concurrent calls execute inline without deadlocking.
     void parallelFor(u32 count, u32 grainSize, const std::function<void(u32, u32)>& fn);
 
 private:
@@ -40,6 +44,7 @@ private:
     std::mutex mutex_;
     std::condition_variable wakeCv_;
     std::condition_variable doneCv_;
+    std::atomic<bool> dispatchBusy_{false};
     Batch* currentBatch_ = nullptr;
     u64 batchEpoch_ = 0;
     bool stopping_ = false;

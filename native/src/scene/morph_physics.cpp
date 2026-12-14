@@ -232,30 +232,121 @@ void MorphTag::adaptPolygonReference(const CanonicalMesh& newRest, std::span<con
         }
     } else {
         // Fallback when caller does not supply an explicit vertex remap: match surviving vertices by nearest old position
-        std::vector<Vec3f> oldRest = restPositions;
-        for (auto& pose : poses) {
-            std::vector<std::pair<u32, Vec3f>> remapped;
-            remapped.reserve(pose.deltas.size());
-            for (const auto& [oldVi, d] : pose.deltas) {
-                if (oldVi < newCount && oldVi < oldRest.size()) {
-                    const Vec3f diff = newRest.positions[oldVi] - oldRest[oldVi];
-                    if (dot(diff, diff) < 1e-10f) {
-                        remapped.push_back({oldVi, d});
-                        continue;
-                    }
-                }
-                if (oldVi < oldRest.size()) {
-                    u32 best = kInvalidU32;
-                    f32 bestD2 = 1e-6f;
-                    for (size_t ni = 0; ni < newCount; ++ni) {
-                        const Vec3f diff = newRest.positions[ni] - oldRest[oldVi];
-                        const f32 d2 = dot(diff, diff);
-                        if (d2 < bestD2) { bestD2 = d2; best = static_cast<u32>(ni); }
-                    }
-                    if (best != kInvalidU32) remapped.push_back({best, d});
+        // via an O(N) 3D spatial hash grid (cell width 1.01e-3 > search radius 1e-3 => 27-neighbor probe is exact!).
+        const std::vector<Vec3f>& oldRest = restPositions;
+        bool anyDeltas = false;
+        for (const auto& pose : poses) {
+            if (!pose.deltas.empty()) { anyDeltas = true; break; }
+        }
+        if (anyDeltas && newCount > 0u && !oldRest.empty()) {
+            constexpr f64 kInvCell = 1.0 / 1.01e-3;
+            auto packCell = [](i64 qx, i64 qy, i64 qz) -> u64 {
+                const u64 ux = static_cast<u64>(qx) & 0x1FFFFFull;
+                const u64 uy = static_cast<u64>(qy) & 0x1FFFFFull;
+                const u64 uz = static_cast<u64>(qz) & 0x1FFFFFull;
+                return ux | (uy << 21) | (uz << 42);
+            };
+            std::unordered_map<u64, u32> cellHead;
+            cellHead.reserve(newCount);
+            std::vector<u32> nextInCell(newCount, kInvalidU32);
+            // Insert in reverse order so linked-list traversal visits indices in ascending order (deterministic tie-break!).
+            for (size_t ni = newCount; ni-- > 0u;) {
+                const Vec3f& p = newRest.positions[ni];
+                const u64 key = packCell(static_cast<i64>(std::floor(static_cast<f64>(p.x) * kInvCell)),
+                                         static_cast<i64>(std::floor(static_cast<f64>(p.y) * kInvCell)),
+                                         static_cast<i64>(std::floor(static_cast<f64>(p.z) * kInvCell)));
+                auto [it, inserted] = cellHead.emplace(key, static_cast<u32>(ni));
+                if (!inserted) {
+                    nextInCell[ni] = it->second;
+                    it->second     = static_cast<u32>(ni);
                 }
             }
-            pose.deltas = std::move(remapped);
+
+            std::vector<u8> claimed(newCount, 0u);
+            for (auto& pose : poses) {
+                std::fill(claimed.begin(), claimed.end(), u8{0});
+                std::vector<std::pair<u32, Vec3f>> remapped;
+                remapped.reserve(pose.deltas.size() + 8u);
+
+                // Pass 1: claim stationary same-index vertices in O(1)
+                std::vector<u8> oldHandled(pose.deltas.size(), 0u);
+                for (size_t di = 0; di < pose.deltas.size(); ++di) {
+                    const auto& [oldVi, d] = pose.deltas[di];
+                    if (oldVi < newCount && oldVi < oldRest.size() && claimed[oldVi] == 0u) {
+                        const Vec3f diff = newRest.positions[oldVi] - oldRest[oldVi];
+                        if (dot(diff, diff) < 1e-10f) {
+                            claimed[oldVi] = 1u;
+                            oldHandled[di] = 1u;
+                            remapped.push_back({oldVi, d});
+                        }
+                    }
+                }
+
+                // Pass 2: match shifted aliases 1-to-1 against unclaimed vertices via 27-neighbor spatial grid
+                for (size_t di = 0; di < pose.deltas.size(); ++di) {
+                    if (oldHandled[di] != 0u) continue;
+                    const auto& [oldVi, d] = pose.deltas[di];
+                    if (oldVi >= oldRest.size()) continue;
+                    const Vec3f& target = oldRest[oldVi];
+                    const i64 qx = static_cast<i64>(std::floor(static_cast<f64>(target.x) * kInvCell));
+                    const i64 qy = static_cast<i64>(std::floor(static_cast<f64>(target.y) * kInvCell));
+                    const i64 qz = static_cast<i64>(std::floor(static_cast<f64>(target.z) * kInvCell));
+                    u32 best   = kInvalidU32;
+                    f32 bestD2 = 1e-6f;
+                    for (i64 dz = -1; dz <= 1; ++dz) {
+                        for (i64 dy = -1; dy <= 1; ++dy) {
+                            for (i64 dx = -1; dx <= 1; ++dx) {
+                                auto it = cellHead.find(packCell(qx + dx, qy + dy, qz + dz));
+                                if (it == cellHead.end()) continue;
+                                for (u32 ni = it->second; ni != kInvalidU32; ni = nextInCell[ni]) {
+                                    if (claimed[ni] != 0u) continue;
+                                    const Vec3f diff = newRest.positions[ni] - target;
+                                    const f32 d2 = dot(diff, diff);
+                                    if (d2 < bestD2 || (d2 == bestD2 && best != kInvalidU32 && ni < best)) {
+                                        bestD2 = d2;
+                                        best   = ni;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (best != kInvalidU32) {
+                        claimed[best] = 1u;
+                        remapped.push_back({best, d});
+                    }
+                }
+
+                // Pass 3: propagate corner delta to any newly split shading aliases sharing an identical logical vertex position
+                const size_t baseRemapped = remapped.size();
+                for (size_t ri = 0; ri < baseRemapped; ++ri) {
+                    const u32 matchedNi = remapped[ri].first;
+                    const Vec3f d       = remapped[ri].second;
+                    const Vec3f& target = newRest.positions[matchedNi];
+                    const i64 qx = static_cast<i64>(std::floor(static_cast<f64>(target.x) * kInvCell));
+                    const i64 qy = static_cast<i64>(std::floor(static_cast<f64>(target.y) * kInvCell));
+                    const i64 qz = static_cast<i64>(std::floor(static_cast<f64>(target.z) * kInvCell));
+                    for (i64 dz = -1; dz <= 1; ++dz) {
+                        for (i64 dy = -1; dy <= 1; ++dy) {
+                            for (i64 dx = -1; dx <= 1; ++dx) {
+                                auto it = cellHead.find(packCell(qx + dx, qy + dy, qz + dz));
+                                if (it == cellHead.end()) continue;
+                                for (u32 ni = it->second; ni != kInvalidU32; ni = nextInCell[ni]) {
+                                    if (claimed[ni] != 0u) continue;
+                                    const Vec3f diff = newRest.positions[ni] - target;
+                                    if (dot(diff, diff) < 1e-10f) {
+                                        claimed[ni] = 1u;
+                                        remapped.push_back({ni, d});
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                pose.deltas = std::move(remapped);
+            }
+        } else {
+            for (auto& pose : poses) pose.deltas.clear();
         }
     }
     restPositions = newRest.positions;

@@ -143,7 +143,17 @@ public:
     void ensureDeferredPsos();
 
     // Uploads all meshletized assets into the unified bindless mega-heap.
-    void uploadMeshes(std::span<const MeshletizedMesh> meshes);
+    // When `activeMeshMask` is non-empty, slots with `activeMeshMask[mIdx] == 0` emit zero-triangle descriptors
+    // without consuming VRAM in `MegaVertices`, `MegaMeshlets`, `MegaMeshletVerts`, `MegaMeshletTris`, or `MegaMeshMatTable`.
+    void uploadMeshes(std::span<const MeshletizedMesh> meshes, std::span<const u8> activeMeshMask = {});
+    bool isMeshResident(u32 meshIdx) const {
+        return meshIdx < meshResidentMask_.size() && meshResidentMask_[meshIdx] != 0u;
+    }
+    u32  residentMeshCount() const {
+        u32 n = 0u;
+        for (u8 r : meshResidentMask_) if (r != 0u) ++n;
+        return n;
+    }
 
     // P1-14 / P1-22: Updates a single mesh's resident vertices (and optional soft-weight flag / meshlet bounds)
     // in-place without destroying mega-buffers or resetting DXR accumulation. Returns false if full upload is required.
@@ -367,6 +377,7 @@ private:
     std::vector<u32>              meshVertexCounts_;
     std::vector<GpuMeshDesc>      uploadedMeshDescs_;
     std::vector<u8>               meshStaticFlags_; // bit0=hasSoftWeights, bit1=hasClassifiedEdges
+    std::vector<u8>               meshResidentMask_; // 1 = mesh vertices/meshlets uploaded to VRAM mega-buffers
     std::vector<u8>               cachedMeshMatKind_; // bit0=trans, bit1=cutout per mesh
     std::vector<GpuInstanceData>  cachedCpuInstances_;
     const MaterialSystem*         lastFlagsMaterials_       = nullptr;

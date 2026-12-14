@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/job_system.hpp"
 #include "core/math.hpp"
 #include "core/types.hpp"
 #include "geometry/canonical_mesh.hpp"
@@ -36,7 +37,7 @@ struct BooleanInput {
 // Polygon CSG Boolean (BVH triangle intersections + finite-segment constrained triangulation,
 // winding classification and coplanar tie-breaking). Preserves UVs, cage edges and K.faces;
 // incomplete triangulation or newly introduced exact Float32 edge defects reject publication.
-bool computeMeshBoolean(const BooleanInput& input, CanonicalMesh& outMesh);
+bool computeMeshBoolean(const BooleanInput& input, CanonicalMesh& outMesh, JobSystem* jobs = nullptr);
 
 // Computes signed volume of a closed triangle mesh (positive for outward CCW winding).
 f64 computeSignedMeshVolume(const CanonicalMesh& mesh);

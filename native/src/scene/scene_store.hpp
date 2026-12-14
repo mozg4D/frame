@@ -455,30 +455,53 @@ enum class EntityMetaField : u8 {
     PlantParams,
 };
 
-struct HistoryEntityMetaOp {
-    Guid128         entityGuid{};
-    EntityMetaField field = EntityMetaField::Name;
+template <typename T>
+struct MetaBeforeAfter {
+    T before{};
+    T after{};
+};
 
-    std::string                 beforeStr, afterStr;
-    bool                        beforeBool = false, afterBool = false;
-    u32                         beforeU32  = kInvalidU32, afterU32 = kInvalidU32;
-    BoundingSphere4f            beforeSphere{}, afterSphere{};
-    InstanceParams              beforeInst{}, afterInst{};
-    SymmetryParams              beforeSym{}, afterSym{};
-    ClonerParams                beforeCloner{}, afterCloner{};
-    LightParams                 beforeLight{}, afterLight{};
-    CameraParams                beforeCam{}, afterCam{};
-    SplineNodeData              beforeSpline{}, afterSpline{};
-    SplinePatchParams           beforePatch{}, afterPatch{};
-    TargetParams                beforeTarget{}, afterTarget{};
-    cad::ExtrudeParams          beforeExtrude{}, afterExtrude{};
-    cad::LatheParams            beforeLathe{}, afterLathe{};
-    cad::SweepParams            beforeSweep{}, afterSweep{};
-    BooleanParams               beforeBoolean{}, afterBoolean{};
-    cad::UniteParams            beforeUnite{}, afterUnite{};
-    parametric::ParamSolidDesc  beforeSolid{}, afterSolid{};
-    parametric::ParamSplineDesc beforePSpline{}, afterPSpline{};
-    plants::PlantParams         beforePlant{}, afterPlant{};
+struct MetaMeshBinding {
+    u32              meshIndex = kInvalidU32;
+    BoundingSphere4f sphere{};
+};
+
+using HistoryMetaPayload = std::variant<
+    std::monostate,
+    MetaBeforeAfter<std::string>,
+    MetaBeforeAfter<bool>,
+    MetaBeforeAfter<u32>,
+    MetaBeforeAfter<MetaMeshBinding>,
+    MetaBeforeAfter<InstanceParams>,
+    MetaBeforeAfter<SymmetryParams>,
+    MetaBeforeAfter<ClonerParams>,
+    MetaBeforeAfter<LightParams>,
+    MetaBeforeAfter<CameraParams>,
+    MetaBeforeAfter<SplineNodeData>,
+    MetaBeforeAfter<SplinePatchParams>,
+    MetaBeforeAfter<TargetParams>,
+    MetaBeforeAfter<cad::ExtrudeParams>,
+    MetaBeforeAfter<cad::LatheParams>,
+    MetaBeforeAfter<cad::SweepParams>,
+    MetaBeforeAfter<BooleanParams>,
+    MetaBeforeAfter<cad::UniteParams>,
+    MetaBeforeAfter<parametric::ParamSolidDesc>,
+    MetaBeforeAfter<parametric::ParamSplineDesc>,
+    MetaBeforeAfter<plants::PlantParams>>;
+
+struct HistoryEntityMetaOp {
+    Guid128            entityGuid{};
+    EntityMetaField    field = EntityMetaField::Name;
+    HistoryMetaPayload payload{};
+
+    template <typename T>
+    static HistoryEntityMetaOp make(Guid128 guid, EntityMetaField f, T beforeVal, T afterVal) {
+        HistoryEntityMetaOp op{};
+        op.entityGuid = guid;
+        op.field      = f;
+        op.payload    = MetaBeforeAfter<T>{std::move(beforeVal), std::move(afterVal)};
+        return op;
+    }
 };
 
 struct HistoryMaterialOp {
@@ -497,6 +520,8 @@ struct HistoryCustomOp {
     // Stable leases for material snapshots hidden inside callbacks. Their map
     // GUIDs are resolved after replay, so asset compaction cannot stale indices.
     std::vector<Guid128>   textureLeases;
+    // Mesh slot indices retained inside undoFn/redoFn closures while entities are destroyed or converted.
+    std::vector<u32>       meshLeases;
 };
 
 struct CompactMeshDeleteRecord {
@@ -534,6 +559,10 @@ struct HistoryEntry {
     u64 approxBytes() const;
     bool isTransformOnly() const;
 };
+
+u64 canonicalMeshHeapBytes(const CanonicalMesh& mesh);
+u64 morphTagHeapBytes(const MorphTag& morph);
+u64 snapshotHeapBytes(const EntitySnapshot& snap);
 
 class SceneStore;
 
@@ -676,6 +705,7 @@ public:
 
     const std::vector<MaterialFaceTag>* materialTags(EntityId id) const;
     void setMaterialTags(EntityId id, std::vector<MaterialFaceTag> tags);
+    bool remapEntityMaterialFaceTags(EntityId id, std::span<const u32> oldToNewTriMap, u32 newTriCount);
     void applyMaterialTagsToMesh(EntityId id, CanonicalMesh& mesh) const;
     u32  effectiveMaterialId(EntityId id) const; // Resolves own unmasked material or inherited ancestor material!
 
@@ -913,6 +943,13 @@ public:
     u64                                    meshPaletteRevision() const { return meshPaletteRevision_; }
     void                                   setCanonicalMeshesRef(std::vector<CanonicalMesh>* meshes) { canonicalMeshesMut_ = meshes; }
     const std::vector<CanonicalMesh>*      canonicalMeshesPtr() const { return canonicalMeshesMut_; }
+
+    // Mesh slot garbage-collection & retention tracking across live entities + Undo/Redo history
+    void collectReferencedMeshSlots(u32 slotCount, std::vector<u8>& outReferencedMask) const;
+    void collectLiveMeshSlots(u32 slotCount, std::vector<u8>& outLiveMask) const;
+    bool isMeshSlotReferencedInHistory(u32 meshIdx, Guid128 ignoreSameEntityGuid = {}) const;
+    u32  reclaimUnreferencedMeshes(std::vector<CanonicalMesh>& meshes, std::vector<u32>* outFreeSlots = nullptr) const;
+    u64  historyEvictionRevision() const { return historyEvictionRevision_; }
 
     // Unified Chronological Undo/Redo (256 MiB RAM cap)
     void commitTransformDelta(TransformDeltaEntry&& entry);
@@ -1215,6 +1252,7 @@ private:
     std::vector<HistoryTextureRef> historyTextureRefs_;
     u64 historyTextureBytes_ = 0;
     u32 historyTransformActions_ = 0;
+    u64 historyEvictionRevision_ = 1;
     bool historyReplay_ = false;
     static constexpr u64 kMaxHistoryBytes = 256ull * 1024ull * 1024ull;
     static constexpr u32 kMaxHistoryTransformActions = 100u;

@@ -146,7 +146,8 @@ void DxrAccelManager::shutdown() {
 bool DxrAccelManager::buildBlasFromMeshes(std::span<const MeshletizedMesh> meshes,
                                           const gpu::GpuBuffer& megaVerticesBuf,
                                           std::span<const u32> meshVertexBases,
-                                          std::span<const bool> allowUpdateFlags) {
+                                          std::span<const bool> allowUpdateFlags,
+                                          std::span<const u8> activeMeshMask) {
     if (!ctx_ || !supported_ || !megaVerticesBuf.valid()) return false;
     const f64 t0 = Clock::nowMs();
 
@@ -167,13 +168,18 @@ bool DxrAccelManager::buildBlasFromMeshes(std::span<const MeshletizedMesh> meshe
     std::vector<DxrMeshDesc> rtDescs(meshCount);
 
     for (u32 mIdx = 0; mIdx < meshCount; ++mIdx) {
+        const bool isSlotActive = activeMeshMask.empty() ||
+                                  (mIdx < activeMeshMask.size() && activeMeshMask[mIdx] != 0u);
         const MeshletizedMesh& m = meshes[mIdx];
-        const u32 lod0Count = m.lod0MeshletCount > 0 ? m.lod0MeshletCount : static_cast<u32>(m.meshlets.size());
-
         DxrMeshDesc d{};
         d.indexBase  = static_cast<u32>(allIndices.size());
         d.triMatBase = static_cast<u32>(allTriMatsPacked.size());
         d.vertexBase = (mIdx < meshVertexBases.size()) ? meshVertexBases[mIdx] : 0u;
+        if (!isSlotActive || m.vertices.empty() || m.meshlets.empty()) {
+            rtDescs[mIdx] = d;
+            continue;
+        }
+        const u32 lod0Count = m.lod0MeshletCount > 0 ? m.lod0MeshletCount : static_cast<u32>(m.meshlets.size());
 
         std::vector<u8> triSlots;
         for (u32 mlIdx = 0; mlIdx < lod0Count; ++mlIdx) {
@@ -421,6 +427,42 @@ bool DxrAccelManager::buildBlasFromMeshes(std::span<const MeshletizedMesh> meshe
                 static_cast<f64>(totalCompacted) / (1024.0 * 1024.0),
                 totalUncompacted > 0 ? (100.0 * (1.0 - static_cast<f64>(totalCompacted) / static_cast<f64>(totalUncompacted))) : 0.0);
     return true;
+}
+
+u32 DxrAccelManager::pruneDeadBlases(std::span<const u8> activeMeshMask) {
+    if (!ctx_ || !supported_ || blasEntries_.empty()) return 0u;
+    u32 pruned = 0u;
+    const u64 zeroVa = 0ull;
+    for (u32 mIdx = 0; mIdx < static_cast<u32>(blasEntries_.size()); ++mIdx) {
+        const bool isActive = mIdx < activeMeshMask.size() && activeMeshMask[mIdx] != 0u;
+        if (isActive) continue;
+        BlasEntry& entry = blasEntries_[mIdx];
+        if (!entry.buffer.valid()) continue;
+
+        if (stats_.blasCount > 0u) --stats_.blasCount;
+        if (entry.allowUpdate) {
+            if (stats_.updatableBlasCount > 0u) --stats_.updatableBlasCount;
+        } else {
+            if (stats_.compactedBlasCount > 0u) --stats_.compactedBlasCount;
+        }
+        if (stats_.blasCompactedBytes >= entry.buffer.sizeBytes) {
+            stats_.blasCompactedBytes -= entry.buffer.sizeBytes;
+        } else {
+            stats_.blasCompactedBytes = 0ull;
+        }
+
+        ctx_->destroyBuffer(entry.buffer); // Fence-deferred retirement keeps in-flight frames valid
+        entry = BlasEntry{};
+
+        if (blasAddrsBuf_.valid() && static_cast<u64>(mIdx + 1u) * sizeof(u64) <= blasAddrsBuf_.sizeBytes) {
+            ctx_->queueBufferUpload(blasAddrsBuf_, static_cast<u64>(mIdx) * sizeof(u64), &zeroVa, sizeof(u64));
+        }
+        ++pruned;
+    }
+    if (pruned > 0u) {
+        tlasValid_ = false;
+    }
+    return pruned;
 }
 
 bool DxrAccelManager::refitBlasOnComputeQueue(u32 meshIdx,

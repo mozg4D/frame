@@ -804,6 +804,8 @@ bool buildQuadPatchGpuBvh(const CanonicalMesh& input, QuadPatchGpuBvh& outBvh, s
         const Vec3f n = triNrm[t];
         outBvh.tris[i] = {a.x, a.y, a.z, n.x, b.x, b.y, b.z, n.y, c.x, c.y, c.z, n.z};
     }
+    static std::atomic<u64> sNextQuadPatchBvhGen{1ull};
+    outBvh.generationId = sNextQuadPatchBvhGen.fetch_add(1ull, std::memory_order_relaxed);
     return true;
 }
 
