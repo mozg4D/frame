@@ -41,10 +41,7 @@ bool DxrAccelManager::init(gpu::Dx12Context& ctx, const std::filesystem::path& s
     DX_CHECK(dev->CreateCommandList(
         0, D3D12_COMMAND_LIST_TYPE_COMPUTE, computeAlloc_.Get(), nullptr, IID_PPV_ARGS(&computeCmd_)));
     DX_CHECK(computeCmd_->Close());
-
-    DX_CHECK(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&computeFence_)));
-    computeEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    FRAME_ASSERT(computeEvent_ != nullptr);
+    refitCmdPool_.clear();
     return true;
 }
 
@@ -65,13 +62,39 @@ void DxrAccelManager::ensurePipelines() {
 }
 
 void DxrAccelManager::waitComputeIdle() {
-    if (!ctx_ || !computeFence_) return;
-    const u64 val = ++computeFenceVal_;
-    DX_CHECK(ctx_->computeQueue()->Signal(computeFence_.Get(), val));
-    if (computeFence_->GetCompletedValue() < val) {
-        DX_CHECK(computeFence_->SetEventOnCompletion(val, computeEvent_));
-        WaitForSingleObject(computeEvent_, INFINITE);
+    if (!ctx_ || !ctx_->computeQueue() || !ctx_->computeFence()) return;
+    ctx_->waitForComputeFenceValue(ctx_->signalComputeQueue());
+}
+
+u32 DxrAccelManager::acquireRefitCmdSlot() {
+    const u64 completed = ctx_->computeFence() ? ctx_->computeFence()->GetCompletedValue() : 0;
+    for (u32 i = 0; i < refitCmdPool_.size(); ++i) {
+        if (refitCmdPool_[i].fenceValue <= completed) return i;
     }
+
+    constexpr u32 kMaxRefitCmdSlots = 16u;
+    if (refitCmdPool_.size() < kMaxRefitCmdSlots) {
+        ComputeCmdSlot slot{};
+        auto* dev = ctx_->device();
+        DX_CHECK(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE, IID_PPV_ARGS(&slot.alloc)));
+        DX_CHECK(dev->CreateCommandList(
+            0, D3D12_COMMAND_LIST_TYPE_COMPUTE, slot.alloc.Get(), nullptr, IID_PPV_ARGS(&slot.cmd)));
+        DX_CHECK(slot.cmd->Close());
+        const u32 idx = static_cast<u32>(refitCmdPool_.size());
+        refitCmdPool_.push_back(std::move(slot));
+        return idx;
+    }
+
+    u32 oldestIdx = 0;
+    u64 oldestFv  = refitCmdPool_[0].fenceValue;
+    for (u32 i = 1; i < refitCmdPool_.size(); ++i) {
+        if (refitCmdPool_[i].fenceValue < oldestFv) {
+            oldestFv  = refitCmdPool_[i].fenceValue;
+            oldestIdx = i;
+        }
+    }
+    ctx_->waitForComputeFenceValue(oldestFv);
+    return oldestIdx;
 }
 
 void DxrAccelManager::destroyBlasResources() {
@@ -88,7 +111,7 @@ void DxrAccelManager::destroyBlasResources() {
 void DxrAccelManager::destroyTlasResources() {
     if (!ctx_) return;
     if (tlasSrvIndex_ != kInvalidU32) {
-        ctx_->bindlessHeap().free(tlasSrvIndex_);
+        ctx_->deferFreeBindlessDescriptor(tlasSrvIndex_);
         tlasSrvIndex_ = kInvalidU32;
     }
     ctx_->destroyBuffer(tlasInstancesBuf_);
@@ -102,7 +125,6 @@ void DxrAccelManager::destroyTlasResources() {
 void DxrAccelManager::shutdown() {
     if (!ctx_) return;
     ctx_->waitIdle();
-    waitComputeIdle();
 
     destroyTlasResources();
     destroyBlasResources();
@@ -110,13 +132,13 @@ void DxrAccelManager::shutdown() {
     psoBuildTlasInstances_.Reset();
     psoReady_.store(false, std::memory_order_relaxed);
     shaderDir_.clear();
+    for (auto& slot : refitCmdPool_) {
+        slot.cmd.Reset();
+        slot.alloc.Reset();
+    }
+    refitCmdPool_.clear();
     computeCmd_.Reset();
     computeAlloc_.Reset();
-    computeFence_.Reset();
-    if (computeEvent_) {
-        CloseHandle(computeEvent_);
-        computeEvent_ = nullptr;
-    }
     ctx_       = nullptr;
     supported_ = false;
 }
@@ -405,19 +427,15 @@ bool DxrAccelManager::refitBlasOnComputeQueue(u32 meshIdx,
                                               D3D12_GPU_VIRTUAL_ADDRESS vertexVa,
                                               u32 vertexCount,
                                               u32 vertexStride) {
-    if (!ctx_ || !supported_ || meshIdx >= blasEntries_.size()) return false;
+    if (!ctx_ || !supported_ || meshIdx >= blasEntries_.size() || !dxrIndicesBuf_.valid()) return false;
     BlasEntry& entry = blasEntries_[meshIdx];
-    if (!entry.allowUpdate || !entry.buffer.valid() || entry.triCount == 0) return false;
+    if (entry.triCount == 0 || vertexCount == 0 || vertexVa == 0) return false;
+    if (entry.allowUpdate && entry.buffer.valid() && entry.vertexCount != vertexCount) {
+        // Topology vertex count changed; caller must trigger full BLAS rebuild
+        return false;
+    }
 
     const f64 t0 = Clock::nowMs();
-    waitComputeIdle();
-
-    if (!blasUpdateScratchBuf_.valid() || blasUpdateScratchBuf_.sizeBytes < entry.updateScratchBytes) {
-        ctx_->destroyBuffer(blasUpdateScratchBuf_);
-        blasUpdateScratchBuf_ = ctx_->createBuffer(
-            std::max<u64>(entry.updateScratchBytes, 256ull),
-            D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, L"BlasUpdateScratch");
-    }
 
     D3D12_RAYTRACING_GEOMETRY_DESC g{};
     g.Type                                 = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
@@ -430,9 +448,66 @@ bool DxrAccelManager::refitBlasOnComputeQueue(u32 meshIdx,
     g.Triangles.VertexBuffer.StartAddress  = vertexVa;
     g.Triangles.VertexBuffer.StrideInBytes = vertexStride;
 
+    bool doInPlaceUpdate = entry.allowUpdate && entry.buffer.valid();
+    u64 reqScratchBytes  = std::max<u64>(entry.updateScratchBytes, 256ull);
+
+    if (!doInPlaceUpdate) {
+        // Lazily promote this single static BLAS to an ALLOW_UPDATE BLAS without rebuilding the rest of the scene!
+        D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS promoteIn{};
+        promoteIn.Type           = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
+        promoteIn.DescsLayout    = D3D12_ELEMENTS_LAYOUT_ARRAY;
+        promoteIn.NumDescs       = 1;
+        promoteIn.pGeometryDescs = &g;
+        promoteIn.Flags          = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD |
+                                   D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
+
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO prebuild{};
+        ctx_->device()->GetRaytracingAccelerationStructurePrebuildInfo(&promoteIn, &prebuild);
+        const u64 resBytes = alignUp(std::max<u64>(prebuild.ResultDataMaxSizeInBytes, 256ull),
+                                     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT);
+        const u64 scrBytes = alignUp(std::max<u64>(prebuild.ScratchDataSizeInBytes, 256ull),
+                                     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT);
+        const u64 updBytes = alignUp(std::max<u64>(prebuild.UpdateScratchDataSizeInBytes, 256ull),
+                                     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT);
+
+        if (entry.buffer.valid()) {
+            if (stats_.blasCompactedBytes >= entry.buffer.sizeBytes) {
+                stats_.blasCompactedBytes -= entry.buffer.sizeBytes;
+            }
+            if (!entry.allowUpdate && stats_.compactedBlasCount > 0) {
+                --stats_.compactedBlasCount;
+            }
+            ctx_->destroyBuffer(entry.buffer); // Fence-deferred retirement keeps old BLAS alive for in-flight DirectQueue frames
+        }
+
+        constexpr D3D12_RESOURCE_FLAGS kAsFlags =
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE;
+        entry.buffer             = ctx_->createBuffer(resBytes, D3D12_HEAP_TYPE_DEFAULT, kAsFlags, L"BlasUpdatable");
+        entry.vertexCount        = vertexCount;
+        entry.allowUpdate        = true;
+        entry.updateScratchBytes = updBytes;
+        reqScratchBytes          = std::max(scrBytes, updBytes);
+        ++stats_.updatableBlasCount;
+        stats_.blasCompactedBytes += resBytes;
+
+        if (blasAddrsBuf_.valid()) {
+            const u64 newVa = entry.buffer.gpuAddress();
+            ctx_->queueBufferUpload(blasAddrsBuf_, static_cast<u64>(meshIdx) * sizeof(u64), &newVa, sizeof(u64));
+        }
+    }
+
+    if (!blasUpdateScratchBuf_.valid() || blasUpdateScratchBuf_.sizeBytes < reqScratchBytes) {
+        ctx_->destroyBuffer(blasUpdateScratchBuf_);
+        blasUpdateScratchBuf_ = ctx_->createBuffer(
+            reqScratchBytes,
+            D3D12_HEAP_TYPE_DEFAULT,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            L"BlasUpdateScratch");
+    }
+
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC desc{};
     desc.DestAccelerationStructureData    = entry.buffer.gpuAddress();
-    desc.SourceAccelerationStructureData  = entry.buffer.gpuAddress(); // In-place refit!
+    desc.SourceAccelerationStructureData  = doInPlaceUpdate ? entry.buffer.gpuAddress() : 0ull;
     desc.ScratchAccelerationStructureData = blasUpdateScratchBuf_.gpuAddress();
     desc.Inputs.Type                      = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
     desc.Inputs.DescsLayout               = D3D12_ELEMENTS_LAYOUT_ARRAY;
@@ -440,23 +515,55 @@ bool DxrAccelManager::refitBlasOnComputeQueue(u32 meshIdx,
     desc.Inputs.pGeometryDescs            = &g;
     desc.Inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD |
                         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE |
-                        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
+                        (doInPlaceUpdate ? D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE
+                                         : D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_NONE);
 
-    DX_CHECK(computeAlloc_->Reset());
-    DX_CHECK(computeCmd_->Reset(computeAlloc_.Get(), nullptr));
-    computeCmd_->BuildRaytracingAccelerationStructure(&desc, 0, nullptr);
-    auto b = gpu::Dx12Context::makeBufferBarrier(
+    // Flush any pending DirectQueue sub-range MegaVertices / blasAddrsBuf_ uploads and synchronize DirectQueue -> ComputeQueue on GPU
+    ctx_->flushStagedUploads();
+    const u64 directWaitVal = ctx_->signalDirectQueue();
+    DX_CHECK(ctx_->computeQueue()->Wait(ctx_->directFence(), directWaitVal));
+
+    const u32 slotIdx = acquireRefitCmdSlot();
+    ComputeCmdSlot& slot = refitCmdPool_[slotIdx];
+    DX_CHECK(slot.alloc->Reset());
+    DX_CHECK(slot.cmd->Reset(slot.alloc.Get(), nullptr));
+
+    D3D12_BUFFER_BARRIER preBars[2]{
+        gpu::Dx12Context::makeBufferBarrier(
+            blasUpdateScratchBuf_.resource.Get(),
+            D3D12_BARRIER_SYNC_ALL,
+            D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+            D3D12_BARRIER_ACCESS_COMMON,
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
+        gpu::Dx12Context::makeBufferBarrier(
+            entry.buffer.resource.Get(),
+            D3D12_BARRIER_SYNC_ALL,
+            D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+            D3D12_BARRIER_ACCESS_COMMON,
+            doInPlaceUpdate ? (D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE |
+                               D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ)
+                            : D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE),
+    };
+    gpu::Dx12Context::emitBarriers(slot.cmd.Get(), preBars, {});
+
+    slot.cmd->BuildRaytracingAccelerationStructure(&desc, 0, nullptr);
+
+    auto postBar = gpu::Dx12Context::makeBufferBarrier(
         entry.buffer.resource.Get(),
         D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
         D3D12_BARRIER_SYNC_ALL,
         D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
         D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ);
-    gpu::Dx12Context::emitBarriers(computeCmd_.Get(), {&b, 1}, {});
-    DX_CHECK(computeCmd_->Close());
+    gpu::Dx12Context::emitBarriers(slot.cmd.Get(), {&postBar, 1}, {});
+    DX_CHECK(slot.cmd->Close());
 
-    ID3D12CommandList* lists[] = {computeCmd_.Get()};
+    ID3D12CommandList* lists[] = {slot.cmd.Get()};
     ctx_->computeQueue()->ExecuteCommandLists(1, lists);
-    waitComputeIdle();
+    const u64 compVal = ctx_->signalComputeQueue();
+    slot.fenceValue = compVal;
+
+    // Synchronize ComputeQueue -> DirectQueue on GPU so subsequent TLAS build & RayQuery wait for refit completion
+    DX_CHECK(ctx_->directQueue()->Wait(ctx_->computeFence(), compVal));
 
     stats_.lastBlasRefitMs = static_cast<f32>(Clock::nowMs() - t0);
     return true;

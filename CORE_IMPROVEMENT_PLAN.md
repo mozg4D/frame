@@ -82,8 +82,9 @@ When triggered in a fresh chat:
 
 ---
 
-### [ ] Wave 4 — Native DX12 Multi-Queue Fences, Frame-Deferred Retirement, Isolated Pick Commands & Sub-Range Mesh Updates (`native/src/gpu/`, `native/src/render/`, `native/src/app_frame/`)
+### [x] Wave 4 — Native DX12 Multi-Queue Fences, Frame-Deferred Retirement, Isolated Pick Commands & Sub-Range Mesh Updates (`native/src/gpu/`, `native/src/render/`, `native/src/app_frame/`)
 **Goal:** Fix cross-queue DX12 synchronization hazards, frame-deferred resource retirement, slot-0 command-allocator hijacking on pick/marquee, hard 64 MiB upload aborts, and full-scene mega-buffer rebuild stalls on patch/deformation updates.
+- **Completed Summary:** Added Direct/Compute/Copy queue fences + full 3-queue `Dx12Context::waitIdle()`, a thread-safe fence-tracked deferred retirement queue (`deferredRetireQueue_`) for buffers, textures, and bindless/RTV/DSV descriptor slots, and GPU-side `DirectQueue <-> ComputeQueue` fence `Wait`s + lazy static-to-updatable BLAS promotion in `DxrAccelManager::refitBlasOnComputeQueue`; isolated `pickPixelSync`, `marqueeSelectSync`, and `readbackColorRgbaSync` onto a dedicated utility command allocator/list/ring (preserving slot-0 uploads and `GpuProfiler` queries) and added chained `OverflowUploadPage`s in `allocFrameUpload` (`> 64 MiB` without `std::abort()`); and added pooled `StagedCopySlot` non-blocking sub-range buffer copies (`queueBufferUpload`/`queueGpuBufferCopy`), `updateMeshletVerticesAndBoundsInPlace`, pooled `Dx12SplinePatchGenerator` readback staging, and topology-preserving in-place `MegaVertices`/`MegaMeshlets` + DXR BLAS refit updates across interactive CAD/SplinePatch/component drags in `main.cpp`. Verified on DX12 Ultimate / DXR 1.1 hardware via `frame_tests.exe` (47 suites, 743,702 assertions passed, 0 failures, 0 skipped/blocked, including 45 new Wave 4 hardware checks) and `node tests/web-sync-contract.mjs` (4/4 checks passed).
 - **Actions:**
   1. **Cross-queue fences & frame-deferred deletion (`dx12_context.{hpp,cpp}`, `dxr_accel.cpp`):**
      - Drain `directQueue_`, `computeQueue_`, and `copyQueue_` in `Dx12Context::waitIdle()`.

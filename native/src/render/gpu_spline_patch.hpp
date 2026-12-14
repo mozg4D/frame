@@ -32,13 +32,14 @@ public:
     bool dispatchGenerate(const GeneratorInputBlob& input, GpuGeneratedMeshRef& outRef) override;
 
     // Direct structured dispatch from an already-built RmfRibbonPlan into VRAM GpuVertex[].
-    bool evaluatePlanOnComputeQueue(const RmfRibbonPlan& plan, f32 posScale, GpuGeneratedMeshRef& outRef);
+    // When `copyToReadback` is true, copies outVerticesBuf_ into the pooled readbackStaging_ buffer in the same ComputeQueue submission.
+    bool evaluatePlanOnComputeQueue(const RmfRibbonPlan& plan, f32 posScale, GpuGeneratedMeshRef& outRef, bool copyToReadback = false);
 
-    // Optional diagnostic / meshletization readback from VRAM outVerticesBuf_ into CanonicalMesh.
+    // Optional diagnostic / meshletization readback from VRAM outVerticesBuf_ into CanonicalMesh (uses pooled readbackStaging_).
     bool readbackToCanonicalMesh(const RmfRibbonPlan& plan, CanonicalMesh& outMesh);
 
     // Full GPU-accelerated evaluation convenience: builds RmfRibbonPlan (CAD or Organic), dispatches on ComputeQueue,
-    // and reads back into a ready-to-meshletize CanonicalMesh.
+    // and reads back via pooled readbackStaging_ into a ready-to-meshletize CanonicalMesh.
     bool evaluateCageOnGpu(const SplineCageData& cage,
                            const SplinePatchOptions& options,
                            f32 posScale,
@@ -46,10 +47,13 @@ public:
                            f64* outGpuMs = nullptr);
 
     const gpu::GpuBuffer& outputVertexBuffer() const { return outVerticesBuf_; }
+    u64                   readbackBufferCapacityBytes() const { return readbackStagingCap_; }
+    u64                   lastComputeFenceValue() const { return lastComputeFenceVal_; }
 
 private:
     void ensureBuffer(gpu::GpuBuffer& buf, u32& cap, u32 needed, u32 stride,
                       D3D12_RESOURCE_FLAGS flags, bool needSrv, bool needUav, const wchar_t* name);
+    void ensureReadbackBuffer(u64 neededBytes);
     void waitComputeIdle();
 
     gpu::Dx12Context*     ctx_ = nullptr;
@@ -59,28 +63,28 @@ private:
 
     gpu::ComPtr<ID3D12CommandAllocator>     computeAlloc_;
     gpu::ComPtr<ID3D12GraphicsCommandList7> computeCmd_;
-    gpu::ComPtr<ID3D12Fence>                computeFence_;
-    HANDLE                                  computeEvent_ = nullptr;
-    u64                                     computeFenceVal_ = 0;
+    u64                                     lastComputeFenceVal_ = 0;
 
     gpu::ComPtr<ID3D12PipelineState> psoPrepEdges_;
     gpu::ComPtr<ID3D12PipelineState> psoPrepCells_;
     gpu::ComPtr<ID3D12PipelineState> psoEvalAliases_;
     gpu::ComPtr<ID3D12PipelineState> psoOrganicEval_;
 
-    // Persistent reusable GPU compute buffers (grown monotonically to avoid per-edit churn)
-    gpu::GpuBuffer cageVertsBuf_;   u32 cageVertsCap_   = 0;
-    gpu::GpuBuffer cageEdgesBuf_;   u32 cageEdgesCap_   = 0;
-    gpu::GpuBuffer edgeTablesBuf_;  u32 edgeTablesCap_  = 0;
-    gpu::GpuBuffer cellDefsBuf_;    u32 cellDefsCap_    = 0;
-    gpu::GpuBuffer cellPacketsBuf_; u32 cellPacketsCap_ = 0;
-    gpu::GpuBuffer aliasTasksBuf_;  u32 aliasTasksCap_  = 0;
-    gpu::GpuBuffer aliasMetaBuf_;   u32 aliasMetaCap_   = 0;
-    gpu::GpuBuffer outVerticesBuf_; u32 outVerticesCap_ = 0;
-    gpu::GpuBuffer uploadStaging_;  u64 uploadStagingCap_ = 0;
+    // Persistent reusable GPU compute & readback buffers (grown monotonically to avoid per-edit churn)
+    gpu::GpuBuffer cageVertsBuf_;    u32 cageVertsCap_      = 0;
+    gpu::GpuBuffer cageEdgesBuf_;    u32 cageEdgesCap_      = 0;
+    gpu::GpuBuffer edgeTablesBuf_;   u32 edgeTablesCap_     = 0;
+    gpu::GpuBuffer cellDefsBuf_;     u32 cellDefsCap_       = 0;
+    gpu::GpuBuffer cellPacketsBuf_;  u32 cellPacketsCap_    = 0;
+    gpu::GpuBuffer aliasTasksBuf_;   u32 aliasTasksCap_     = 0;
+    gpu::GpuBuffer aliasMetaBuf_;    u32 aliasMetaCap_      = 0;
+    gpu::GpuBuffer outVerticesBuf_;  u32 outVerticesCap_    = 0;
+    gpu::GpuBuffer uploadStaging_;   u64 uploadStagingCap_  = 0;
+    gpu::GpuBuffer readbackStaging_; u64 readbackStagingCap_ = 0;
 
-    u32 lastAliasCount_ = 0;
-    f32 lastPosScale_   = 1.0f;
+    u32  lastAliasCount_ = 0;
+    f32  lastPosScale_   = 1.0f;
+    bool readbackFresh_  = false;
 };
 
 } // namespace frame::render

@@ -2204,7 +2204,12 @@ int main(int argc, char** argv) {
             const EntityId eid = scene.entityIds()[s];
             const u32 mi = scene.meshIndices()[s];
             if (mi >= mc) continue;
-            bool dyn = (scene.morphTag(eid) != nullptr) || (scene.physicsTag(eid) != nullptr);
+            const EntityKind ek = scene.kinds()[s];
+            bool dyn = (scene.morphTag(eid) != nullptr) ||
+                       (scene.physicsTag(eid) != nullptr) ||
+                       (ek == EntityKind::SplinePatch) ||
+                       (ek == EntityKind::Spline && scene.splineData(eid) && scene.splineData(eid)->isSurfacePatch) ||
+                       (editMode != mesh_edit::EditMode::Object && (scene.flags()[s] & kEntitySelected) != 0u);
             if (!dyn && !scene.animation().pointTracks().empty()) {
                 const Guid128 g = scene.guids()[s];
                 for (const auto& pt : scene.animation().pointTracks()) {
@@ -2212,9 +2217,7 @@ int main(int argc, char** argv) {
                 }
             }
             if (!dyn && scene.hasActivePhysics()) {
-                const EntityKind ek = scene.kinds()[s];
-                if (ek == EntityKind::SplinePatch || ek == EntityKind::Extrude ||
-                    ek == EntityKind::Lathe || ek == EntityKind::Sweep) {
+                if (ek == EntityKind::Extrude || ek == EntityKind::Lathe || ek == EntityKind::Sweep) {
                     dyn = true;
                 }
             }
@@ -7579,59 +7582,65 @@ int main(int argc, char** argv) {
         editorUi.cancelActiveInteractions(scene, cmdBus, gizmo, assets.canonical, &compSel);
     };
 
-    // P1-22: In-place vertex & meshlet-bound upload + ComputeQueue BLAS refit for physics / point-deform animations!
+    // Zero-stall batched sub-range MegaVertices + MegaMeshlets upload + ComputeQueue DXR BLAS refit
+    // for interactive SplinePatch edits, component/morph deformations, and spline physics / point-deform animations!
     auto updateDeformedMeshesFast = [&](std::span<const u32> meshIndices) {
+        if (meshIndices.empty()) return;
+        bool anyCurvatureView = false;
+        for (const auto& p : panes) {
+            if (p.shadingMode == render::ShadingMode::Curvature) { anyCurvatureView = true; break; }
+        }
+        if (!anyCurvatureView) {
+            for (const auto& dw : detachedWindows) {
+                for (const auto& p : dw.panes) {
+                    if (p.shadingMode == render::ShadingMode::Curvature) { anyCurvatureView = true; break; }
+                }
+                if (anyCurvatureView) break;
+            }
+        }
+
+        std::vector<u32> fastUpdated;
+        fastUpdated.reserve(meshIndices.size());
+
         for (u32 mi : meshIndices) {
             if (mi >= assets.canonical.size()) continue;
             const auto& cm = assets.canonical[mi];
             assets.spheres[mi] = cm.sphere;
+            bool meshHasCurvTag = false;
             for (u32 s = 0; s < scene.count(); ++s) {
                 if (scene.meshIndices()[s] == mi) {
-                    scene.setMeshIndex(scene.entityIds()[s], mi, cm.sphere);
+                    const EntityId eid = scene.entityIds()[s];
+                    scene.setMeshIndex(eid, mi, cm.sphere);
+                    if (!meshHasCurvTag && scene.curvatureTag(eid) != nullptr) meshHasCurvTag = true;
                 }
             }
             bool fastOk = false;
             if (!gpuMeshesDirty && mi < assets.meshlets.size() && mi < renderer.meshVertexBases().size()) {
                 auto& ml = assets.meshlets[mi];
-                const u32 triCount = static_cast<u32>(cm.indices.size() / 3u);
-                u64 idxHash = 1469598103934665603ull;
-                for (u32 idx : cm.indices) { idxHash ^= static_cast<u64>(idx); idxHash *= 1099511628211ull; }
-                if (ml.vertices.size() == cm.positions.size() && ml.totalTriangles == triCount && ml.indicesHash == idxHash) {
-                    const bool hasNormals = (cm.normals.size() == cm.positions.size());
-                    for (size_t vi = 0; vi < cm.positions.size(); ++vi) {
-                        ml.vertices[vi].pos       = cm.positions[vi];
-                        ml.vertices[vi].octNormal = packOctNormal(hasNormals ? cm.normals[vi] : Vec3f{0.0f, 1.0f, 0.0f});
-                    }
-                    ml.localSphere = cm.sphere;
-                    for (auto& gml : ml.meshlets) {
-                        Aabb3f bb{};
-                        for (u32 k = 0; k < gml.vertexCount; ++k) {
-                            const u32 idxPos = gml.vertexOffset + k;
-                            if (idxPos < ml.meshletVertices.size()) {
-                                const u32 vIdx = ml.meshletVertices[idxPos];
-                                if (vIdx < ml.vertices.size()) bb.expand(ml.vertices[vIdx].pos);
-                            }
-                        }
-                        gml.boundCenter = bb.center();
-                        gml.boundRadius = std::max(bb.radius(), 1e-4f);
-                        gml.coneCutoff  = 1.0f; // Conservative: deformed normals may flip orientation
-                    }
-                    if (renderer.updateMeshVerticesInPlace(mi, ml, false, true)) {
-                        fastOk = true;
-                        if (pathTracer.isSupported() && !dxrBlasDirty && !ml.vertices.empty()) {
-                            const D3D12_GPU_VIRTUAL_ADDRESS va =
-                                renderer.verticesBuf().gpuAddress() +
-                                static_cast<u64>(renderer.meshVertexBases()[mi]) * sizeof(GpuVertex);
-                            if (!pathTracer.refitMeshBlas(mi, va, static_cast<u32>(ml.vertices.size()))) {
-                                dxrBlasDirty = true;
-                            }
-                        }
-                    }
+                const bool recomputeCurv = anyCurvatureView || meshHasCurvTag;
+                if (updateMeshletVerticesAndBoundsInPlace(cm, ml, recomputeCurv) &&
+                    renderer.updateMeshVerticesInPlace(mi, ml, true, true)) {
+                    fastOk = true;
+                    fastUpdated.push_back(mi);
                 }
             }
             if (!fastOk) {
                 assets.rebuildMesh(mi);
                 gpuMeshesDirty = true;
+            }
+        }
+
+        if (!gpuMeshesDirty && pathTracer.isSupported() && !dxrBlasDirty) {
+            for (u32 mi : fastUpdated) {
+                const auto& ml = assets.meshlets[mi];
+                if (ml.vertices.empty()) continue;
+                const D3D12_GPU_VIRTUAL_ADDRESS va =
+                    renderer.verticesBuf().gpuAddress() +
+                    static_cast<u64>(renderer.meshVertexBases()[mi]) * sizeof(GpuVertex);
+                if (!pathTracer.refitMeshBlas(mi, va, static_cast<u32>(ml.vertices.size()))) {
+                    dxrBlasDirty = true;
+                    break;
+                }
             }
         }
     };
@@ -10219,28 +10228,38 @@ int main(int argc, char** argv) {
                 if (!scene.animation().pointTracks().empty()) {
                     std::vector<u32> pdReb;
                     if (scene.animation().evaluatePointDeforms(scene, assets.canonical, static_cast<f64>(fi), &pdReb)) {
-                        for (u32 mi : pdReb) assets.rebuildMesh(mi);
-                        gpuMeshesDirty = true;
+                        updateDeformedMeshesFast(pdReb);
                     }
                 }
                 scene.evaluateHierarchy(jobs);
                 if (scene.hasActivePhysics()) {
                     std::vector<u32> physReb;
                     if (scene.stepSplinePhysics(1.0 / 60.0, assets.canonical, physReb, gpuPatchFn)) {
-                        for (u32 mi : physReb) assets.rebuildMesh(mi);
-                        gpuMeshesDirty = true;
+                        bool addedNewMesh = false;
+                        while (assets.meshlets.size() < assets.canonical.size()) {
+                            const u32 idx = static_cast<u32>(assets.meshlets.size());
+                            assets.spheres.push_back(assets.canonical[idx].sphere);
+                            assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
+                            addedNewMesh = true;
+                        }
+                        if (addedNewMesh) gpuMeshesDirty = true;
+                        updateDeformedMeshesFast(physReb);
                     }
                 }
                 if (scene.hasCadGenerators()) {
                     std::vector<u32> rebuilt;
                     if (scene.evaluateCadGenerators(assets.canonical, rebuilt, gpuPatchFn, quadPatchGpuFn, &jobs)) {
+                        bool addedNewMesh = false;
                         while (assets.meshlets.size() < assets.canonical.size()) {
                             const u32 idx = static_cast<u32>(assets.meshlets.size());
                             assets.spheres.push_back(assets.canonical[idx].sphere);
                             assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
+                            addedNewMesh = true;
                         }
-                        for (u32 mi : rebuilt) assets.rebuildMesh(mi);
-                        gpuMeshesDirty = true;
+                        if (addedNewMesh) gpuMeshesDirty = true;
+                        std::sort(rebuilt.begin(), rebuilt.end());
+                        rebuilt.erase(std::unique(rebuilt.begin(), rebuilt.end()), rebuilt.end());
+                        updateDeformedMeshesFast(rebuilt);
                     }
                 }
                 if (gpuMeshesDirty) syncGpuMeshes();
@@ -11056,13 +11075,8 @@ int main(int argc, char** argv) {
                                     pOpts.lodScale = sdDrag->autoLod ? sdDrag->runtimeLodScale : 1.0f;
                                 }
                                 if (evaluateSplinePatchIncidentCells(sdDrag->cage, pOpts, splineSel.vertices, assets.canonical[miD])) {
-                                    assets.rebuildMesh(miD);
-                                    for (u32 s = 0; s < scene.count(); ++s) {
-                                        if (scene.meshIndices()[s] == miD) {
-                                            scene.setMeshIndex(scene.entityIds()[s], miD, assets.spheres[miD]);
-                                        }
-                                    }
-                                    gpuMeshesDirty = true;
+                                    const u32 rebMi = miD;
+                                    updateDeformedMeshesFast({&rebMi, 1});
                                     splinePartialDragActive = true;
                                 }
                             }
@@ -11184,14 +11198,9 @@ int main(int argc, char** argv) {
                                     assets.canonical[mi].recomputeBounds();
                                 }
                             }
-                            assets.rebuildMesh(mi);
-                            for (u32 s = 0; s < scene.count(); ++s) {
-                                if (scene.meshIndices()[s] == mi) {
-                                    scene.setMeshIndex(scene.entityIds()[s], mi, assets.spheres[mi]);
-                                }
-                            }
-                            gpuMeshesDirty = true;
-                            compTopoDirty  = true;
+                            const u32 rebMi = mi;
+                            updateDeformedMeshesFast({&rebMi, 1});
+                            compTopoDirty = true;
                         }
                     } else {
                         CanonicalMesh beforeMesh{};
@@ -12839,13 +12848,8 @@ int main(int argc, char** argv) {
                                     pOpts.lodScale = sdDrag->autoLod ? sdDrag->runtimeLodScale : 1.0f;
                                 }
                                 if (evaluateSplinePatchIncidentCells(sdDrag->cage, pOpts, splineSel.vertices, assets.canonical[miD])) {
-                                    assets.rebuildMesh(miD);
-                                    for (u32 s = 0; s < scene.count(); ++s) {
-                                        if (scene.meshIndices()[s] == miD) {
-                                            scene.setMeshIndex(scene.entityIds()[s], miD, assets.spheres[miD]);
-                                        }
-                                    }
-                                    gpuMeshesDirty = true;
+                                    const u32 rebMi = miD;
+                                    updateDeformedMeshesFast({&rebMi, 1});
                                     splinePartialDragActive = true;
                                 }
                             }
@@ -12965,14 +12969,9 @@ int main(int argc, char** argv) {
                                     assets.canonical[dCompMeshIdx].recomputeBounds();
                                 }
                             }
-                            assets.rebuildMesh(dCompMeshIdx);
-                            for (u32 s = 0; s < scene.count(); ++s) {
-                                if (scene.meshIndices()[s] == dCompMeshIdx) {
-                                    scene.setMeshIndex(scene.entityIds()[s], dCompMeshIdx, assets.spheres[dCompMeshIdx]);
-                                }
-                            }
-                            gpuMeshesDirty = true;
-                            compTopoDirty  = true;
+                            const u32 rebMi = dCompMeshIdx;
+                            updateDeformedMeshesFast({&rebMi, 1});
+                            compTopoDirty = true;
                         }
                     } else {
                         CanonicalMesh beforeMesh{};
@@ -14049,13 +14048,17 @@ int main(int argc, char** argv) {
         if (scene.hasCadGenerators() && !splinePartialDragActive) {
             std::vector<u32> rebuiltMeshes;
             if (scene.evaluateCadGenerators(assets.canonical, rebuiltMeshes, gpuPatchFn, quadPatchGpuFn, &jobs)) {
+                bool addedNewMesh = false;
                 while (assets.meshlets.size() < assets.canonical.size()) {
                     const u32 idx = static_cast<u32>(assets.meshlets.size());
                     assets.spheres.push_back(assets.canonical[idx].sphere);
                     assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
+                    addedNewMesh = true;
                 }
-                for (u32 mi : rebuiltMeshes) assets.rebuildMesh(mi);
-                gpuMeshesDirty = true;
+                if (addedNewMesh) gpuMeshesDirty = true;
+                std::sort(rebuiltMeshes.begin(), rebuiltMeshes.end());
+                rebuiltMeshes.erase(std::unique(rebuiltMeshes.begin(), rebuiltMeshes.end()), rebuiltMeshes.end());
+                updateDeformedMeshesFast(rebuiltMeshes);
             }
         }
         // P1-14: Per-vertex GPU Soft Selection heatmap updated IN-PLACE (zero mega-buffer rebuild, zero DXR reset!)

@@ -72,7 +72,14 @@ public:
     const DxrAccelStats& stats() const { return stats_; }
 
 private:
+    struct ComputeCmdSlot {
+        gpu::ComPtr<ID3D12CommandAllocator>     alloc;
+        gpu::ComPtr<ID3D12GraphicsCommandList7> cmd;
+        u64                                     fenceValue = 0;
+    };
+
     void waitComputeIdle();
+    u32  acquireRefitCmdSlot();
     void destroyBlasResources();
     void destroyTlasResources();
 
@@ -93,12 +100,10 @@ private:
 
     gpu::ComPtr<ID3D12PipelineState> psoBuildTlasInstances_;
 
-    // Dedicated ComputeQueue command list for BLAS build/compaction & in-place refit
+    // Dedicated ComputeQueue command list for full BLAS build/compaction + pooled slots for non-blocking in-place refits
     gpu::ComPtr<ID3D12CommandAllocator>     computeAlloc_;
     gpu::ComPtr<ID3D12GraphicsCommandList7> computeCmd_;
-    gpu::ComPtr<ID3D12Fence>                computeFence_;
-    HANDLE                                  computeEvent_    = nullptr;
-    u64                                     computeFenceVal_ = 0;
+    std::vector<ComputeCmdSlot>             refitCmdPool_;
 
     // Geometry lookup tables for RayQuery hit shading
     gpu::GpuBuffer         dxrIndicesBuf_;   // StructuredBuffer<uint> (3 * totalTris)

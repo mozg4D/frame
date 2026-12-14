@@ -448,6 +448,186 @@ void CanonicalMesh::computeCreaseNormals(std::span<const Vec2f> cornerUvs) {
     indices = std::move(newIdx);
 }
 
+void computeCanonicalMeshTopoHashes(const CanonicalMesh& mesh, u64& outIndicesHash, u64& outTriMetaHash) {
+    u64 ih = 1469598103934665603ull;
+    for (u32 idx : mesh.indices) {
+        ih ^= static_cast<u64>(idx);
+        ih *= 1099511628211ull;
+    }
+    outIndicesHash = ih;
+
+    u64 mh = 14695981039346656037ull;
+    auto mix = [&](u64 v) {
+        mh ^= v;
+        mh *= 1099511628211ull;
+    };
+    mix(mesh.triEdgeFlags.size());
+    for (u8 ef : mesh.triEdgeFlags) mix(ef);
+    mix(mesh.triMaterialIds.size());
+    for (u16 mid : mesh.triMaterialIds) mix(mid);
+    mix(mesh.triCurvatureMask.size());
+    for (u8 cm : mesh.triCurvatureMask) mix(cm);
+    mix(mesh.materialPalette.size());
+    for (u32 pid : mesh.materialPalette) mix(pid);
+    outTriMetaHash = mh;
+}
+
+void computeMeshCurvatureInvMax(const CanonicalMesh& mesh, f32& outBendInvMax, f32& outGaussInvMax) {
+    outBendInvMax  = 0.0f;
+    outGaussInvMax = 0.0f;
+    const size_t vCount   = mesh.positions.size();
+    const size_t triCount = mesh.indices.size() / 3;
+    if (mesh.normals.size() != vCount || triCount == 0) return;
+
+    std::array<u32, 256> bendHist{};
+    std::array<u32, 256> gaussHist{};
+    u32 bendNonZero = 0, gaussNonZero = 0;
+    f32 bendPeak = 0.0f, gaussPeak = 0.0f;
+    auto smoothstepF = [](f32 e0, f32 e1, f32 x) -> f32 {
+        const f32 t = std::clamp((x - e0) / std::max(e1 - e0, 1e-20f), 0.0f, 1.0f);
+        return t * t * (3.0f - 2.0f * t);
+    };
+    auto recordSample = [](f32 v, std::array<u32, 256>& hist, u32& nonZero, f32& peak) {
+        if (!(v > 1e-12f) || !std::isfinite(v)) return;
+        ++nonZero;
+        if (v > peak) peak = v;
+        const i32 b = std::clamp(static_cast<i32>(std::floor((std::log2(v) + 24.0f) * (255.0f / 40.0f))), 0, 255);
+        ++hist[static_cast<size_t>(b)];
+    };
+    const bool masked = (mesh.triCurvatureMask.size() == triCount);
+    for (size_t t = 0; t < triCount; ++t) {
+        if (masked && mesh.triCurvatureMask[t] == 0u) continue;
+        const u32 i0 = mesh.indices[t * 3 + 0];
+        const u32 i1 = mesh.indices[t * 3 + 1];
+        const u32 i2 = mesh.indices[t * 3 + 2];
+        if (i0 >= vCount || i1 >= vCount || i2 >= vCount) continue;
+        const Vec3f p0 = mesh.positions[i0], p1 = mesh.positions[i1], p2 = mesh.positions[i2];
+        const Vec3f e0 = p2 - p1, e1 = p0 - p2, e2 = p1 - p0;
+        const Vec3f nRaw = cross(p1 - p0, p2 - p0);
+        const f32 a2 = length(nRaw);
+        const f32 l0 = dot(e0, e0), l1 = dot(e1, e1), l2 = dot(e2, e2);
+        const f32 maxL2 = std::max(l0, std::max(l1, l2));
+        const f32 minL2 = std::min(l0, std::min(l1, l2));
+        if (!(a2 > 1e-12f) || !(a2 > 5e-3f * maxL2) || !(minL2 > 1e-6f * maxL2)) continue;
+        const Vec3f nT = nRaw * (1.0f / a2);
+        const f32 qShape = smoothstepF(0.005f, 0.08f, a2 / maxL2);
+        auto alignN = [&](Vec3f n) {
+            if (dot(n, nT) < 0.0f) n = n * -1.0f;
+            const f32 cLo = 0.88f + (0.74f - 0.88f) * qShape;
+            const f32 cHi = 0.95f + (0.84f - 0.95f) * qShape;
+            const f32 w = smoothstepF(cLo, cHi, dot(n, nT));
+            return normalize(nT * (1.0f - w) + n * w);
+        };
+        const Vec3f an0 = alignN(mesh.normals[i0]), an1 = alignN(mesh.normals[i1]), an2 = alignN(mesh.normals[i2]);
+        const Vec3f dn0 = an2 - an1, dn1 = an0 - an2, dn2 = an1 - an0;
+        Vec3f longE = e0;
+        if (l1 > l0 && l1 >= l2) longE = e1;
+        else if (l2 > l0 && l2 > l1) longE = e2;
+        const f32 longLen = length(longE);
+        if (!(longLen > 1e-20f)) continue;
+        const Vec3f uT = longE * (1.0f / longLen);
+        const Vec3f vT = cross(nT, uT);
+        const f32 dnMax = std::max(dot(dn0, dn0), std::max(dot(dn1, dn1), dot(dn2, dn2)));
+        if (dnMax < 1e-8f) continue;
+        const Vec3f es[3] = {e0, e1, e2};
+        const Vec3f dns[3] = {dn0, dn1, dn2};
+        f32 m00 = 0.0f, m01 = 0.0f, m22 = 0.0f, r0 = 0.0f, r1 = 0.0f, r2 = 0.0f;
+        for (int k = 0; k < 3; ++k) {
+            const f32 el = length(es[k]);
+            if (el > 1e-20f) {
+                const f32 invL = 1.0f / el;
+                const f32 a = dot(es[k], uT) * invL, b = dot(es[k], vT) * invL;
+                const f32 c = dot(dns[k], uT) * invL, d = dot(dns[k], vT) * invL;
+                m00 += a * a; m01 += a * b; m22 += b * b;
+                r0  += a * c; r1  += b * c + a * d; r2 += b * d;
+            }
+        }
+        const f32 D = m00 * m22 - m01 * m01;
+        const f32 m11 = m00 + m22;
+        if (!(D > 0.015f * m00 * m00) || !(m00 > 1e-12f) || !(m22 > 0.02f * m00)) continue;
+        const f32 x1 = (m00 * m22 * r1 - m01 * (m22 * r0 + m00 * r2)) / (m11 * D);
+        const f32 x0 = (r0 - m01 * x1) / m00;
+        const f32 x2 = (r2 - m01 * x1) / m22;
+        if (!(std::abs(x0) < 1e9f && std::abs(x1) < 1e9f && std::abs(x2) < 1e9f)) continue;
+        const f32 H = 0.5f * (x0 + x2);
+        const f32 df = 0.5f * (x0 - x2);
+        const f32 rad = std::sqrt(df * df + x1 * x1);
+        const f32 k1 = H + rad, k2 = H - rad;
+        recordSample(std::max(std::abs(k1), std::abs(k2)), bendHist, bendNonZero, bendPeak);
+        recordSample(std::sqrt(std::abs(k1 * k2)), gaussHist, gaussNonZero, gaussPeak);
+    }
+    auto p95InvMax = [](const std::array<u32, 256>& hist, u32 nonZero, f32 peak) -> f32 {
+        if (nonZero == 0u || !(peak > 1e-12f)) return 0.0f;
+        const u32 target = std::max(1u, static_cast<u32>(std::ceil(static_cast<f64>(nonZero) * 0.95)));
+        u32 acc = 0;
+        f32 p95 = peak;
+        for (u32 b = 0; b < 256u; ++b) {
+            acc += hist[b];
+            if (acc >= target) {
+                const f32 val = static_cast<f32>(std::pow(2.0, (static_cast<f64>(b) + 1.0) * (40.0 / 255.0) - 24.0));
+                p95 = std::min(peak, val);
+                break;
+            }
+        }
+        return (p95 > 1e-12f) ? (1.0f / p95) : 0.0f;
+    };
+    outBendInvMax  = p95InvMax(bendHist, bendNonZero, bendPeak);
+    outGaussInvMax = p95InvMax(gaussHist, gaussNonZero, gaussPeak);
+}
+
+bool updateMeshletVerticesAndBoundsInPlace(const CanonicalMesh& mesh,
+                                           MeshletizedMesh& ml,
+                                           bool recomputeCurvatureScale) {
+    const size_t vCount   = mesh.positions.size();
+    const size_t triCount = mesh.indices.size() / 3u;
+    if (vCount == 0 || triCount == 0) return false;
+    if (ml.vertices.size() != vCount || ml.totalTriangles != static_cast<u32>(triCount)) return false;
+
+    u64 idxHash = 0, metaHash = 0;
+    computeCanonicalMeshTopoHashes(mesh, idxHash, metaHash);
+    if (ml.indicesHash != idxHash || ml.triMetaHash != metaHash) return false;
+
+    const bool hasNormals   = (mesh.normals.size() == vCount);
+    const bool hasUvs       = (mesh.uvs.size() == vCount);
+    const bool hasEdgeFlags = (mesh.vertexEdgeFlags.size() == vCount);
+    const bool hasSoftW     = (mesh.vertexSoftWeights.size() == vCount);
+
+    for (size_t vi = 0; vi < vCount; ++vi) {
+        GpuVertex& gv = ml.vertices[vi];
+        gv.pos        = mesh.positions[vi];
+        gv.octNormal  = packOctNormal(hasNormals ? mesh.normals[vi] : Vec3f{0.0f, 1.0f, 0.0f});
+        gv.uv         = hasUvs ? mesh.uvs[vi] : Vec2f{0.0f, 0.0f};
+        gv.edgeFlags  = hasEdgeFlags ? mesh.vertexEdgeFlags[vi] : 0u;
+        gv.pad        = hasSoftW
+                            ? static_cast<u32>(std::clamp(mesh.vertexSoftWeights[vi], 0.0f, 1.0f) * 65535.0f + 0.5f)
+                            : 0u;
+    }
+
+    ml.localSphere           = mesh.sphere;
+    ml.hasAuthoredUv         = mesh.hasAuthoredUv;
+    ml.hasCustomUvProjection = mesh.hasCustomUvProjection;
+    ml.uvProjectionMatrix    = mesh.uvProjectionMatrix;
+    ml.hasSoftWeights        = hasSoftW;
+    if (recomputeCurvatureScale) {
+        computeMeshCurvatureInvMax(mesh, ml.curvBendInvMax, ml.curvGaussInvMax);
+    }
+
+    for (auto& gml : ml.meshlets) {
+        Aabb3f bb{};
+        for (u32 k = 0; k < gml.vertexCount; ++k) {
+            const u32 idxPos = gml.vertexOffset + k;
+            if (idxPos < ml.meshletVertices.size()) {
+                const u32 vIdx = ml.meshletVertices[idxPos];
+                if (vIdx < ml.vertices.size()) bb.expand(ml.vertices[vIdx].pos);
+            }
+        }
+        gml.boundCenter = bb.center();
+        gml.boundRadius = std::max(bb.radius(), 1e-4f);
+        gml.coneCutoff  = 1.0f; // Conservative: deformed normals may flip orientation
+    }
+    return true;
+}
+
 MeshletizedMesh buildMeshlets(const CanonicalMesh& mesh) {
     MeshletizedMesh out{};
     const size_t vCount = mesh.positions.size();
@@ -465,113 +645,11 @@ MeshletizedMesh buildMeshlets(const CanonicalMesh& mesh) {
     out.hasSoftWeights   = (mesh.vertexSoftWeights.size() == vCount);
     out.materialTable    = mesh.materialPalette;
 
-    // Topology hash for fast deformation check (rejects index-topology edits from taking in-place vertex fast path).
-    {
-        u64 h = 1469598103934665603ull;
-        for (u32 idx : mesh.indices) {
-            h ^= static_cast<u64>(idx);
-            h *= 1099511628211ull;
-        }
-        out.indicesHash = h;
-    }
+    // Topology & triangle-metadata hashes for fast deformation check.
+    computeCanonicalMeshTopoHashes(mesh, out.indicesHash, out.triMetaHash);
 
     // 256-bin log2 95th-percentile curvature normalization (exact parity with Web curvBuildMeshState / curvFragEval).
-    if (mesh.normals.size() == vCount && triCount > 0) {
-        std::array<u32, 256> bendHist{};
-        std::array<u32, 256> gaussHist{};
-        u32 bendNonZero = 0, gaussNonZero = 0;
-        f32 bendPeak = 0.0f, gaussPeak = 0.0f;
-        auto smoothstepF = [](f32 e0, f32 e1, f32 x) -> f32 {
-            const f32 t = std::clamp((x - e0) / std::max(e1 - e0, 1e-20f), 0.0f, 1.0f);
-            return t * t * (3.0f - 2.0f * t);
-        };
-        auto recordSample = [](f32 v, std::array<u32, 256>& hist, u32& nonZero, f32& peak) {
-            if (!(v > 1e-12f) || !std::isfinite(v)) return;
-            ++nonZero;
-            if (v > peak) peak = v;
-            const i32 b = std::clamp(static_cast<i32>(std::floor((std::log2(v) + 24.0f) * (255.0f / 40.0f))), 0, 255);
-            ++hist[static_cast<size_t>(b)];
-        };
-        const bool masked = out.hasCurvatureMask;
-        for (size_t t = 0; t < triCount; ++t) {
-            if (masked && mesh.triCurvatureMask[t] == 0u) continue;
-            const u32 i0 = mesh.indices[t * 3 + 0];
-            const u32 i1 = mesh.indices[t * 3 + 1];
-            const u32 i2 = mesh.indices[t * 3 + 2];
-            if (i0 >= vCount || i1 >= vCount || i2 >= vCount) continue;
-            const Vec3f p0 = mesh.positions[i0], p1 = mesh.positions[i1], p2 = mesh.positions[i2];
-            const Vec3f e0 = p2 - p1, e1 = p0 - p2, e2 = p1 - p0;
-            const Vec3f nRaw = cross(p1 - p0, p2 - p0);
-            const f32 a2 = length(nRaw);
-            const f32 l0 = dot(e0, e0), l1 = dot(e1, e1), l2 = dot(e2, e2);
-            const f32 maxL2 = std::max(l0, std::max(l1, l2));
-            const f32 minL2 = std::min(l0, std::min(l1, l2));
-            if (!(a2 > 1e-12f) || !(a2 > 5e-3f * maxL2) || !(minL2 > 1e-6f * maxL2)) continue;
-            const Vec3f nT = nRaw * (1.0f / a2);
-            const f32 qShape = smoothstepF(0.005f, 0.08f, a2 / maxL2);
-            auto alignN = [&](Vec3f n) {
-                if (dot(n, nT) < 0.0f) n = n * -1.0f;
-                const f32 cLo = 0.88f + (0.74f - 0.88f) * qShape;
-                const f32 cHi = 0.95f + (0.84f - 0.95f) * qShape;
-                const f32 w = smoothstepF(cLo, cHi, dot(n, nT));
-                return normalize(nT * (1.0f - w) + n * w);
-            };
-            const Vec3f an0 = alignN(mesh.normals[i0]), an1 = alignN(mesh.normals[i1]), an2 = alignN(mesh.normals[i2]);
-            const Vec3f dn0 = an2 - an1, dn1 = an0 - an2, dn2 = an1 - an0;
-            Vec3f longE = e0;
-            if (l1 > l0 && l1 >= l2) longE = e1;
-            else if (l2 > l0 && l2 > l1) longE = e2;
-            const f32 longLen = length(longE);
-            if (!(longLen > 1e-20f)) continue;
-            const Vec3f uT = longE * (1.0f / longLen);
-            const Vec3f vT = cross(nT, uT);
-            const f32 dnMax = std::max(dot(dn0, dn0), std::max(dot(dn1, dn1), dot(dn2, dn2)));
-            if (dnMax < 1e-8f) continue;
-            const Vec3f es[3] = {e0, e1, e2};
-            const Vec3f dns[3] = {dn0, dn1, dn2};
-            f32 m00 = 0.0f, m01 = 0.0f, m22 = 0.0f, r0 = 0.0f, r1 = 0.0f, r2 = 0.0f;
-            for (int k = 0; k < 3; ++k) {
-                const f32 el = length(es[k]);
-                if (el > 1e-20f) {
-                    const f32 invL = 1.0f / el;
-                    const f32 a = dot(es[k], uT) * invL, b = dot(es[k], vT) * invL;
-                    const f32 c = dot(dns[k], uT) * invL, d = dot(dns[k], vT) * invL;
-                    m00 += a * a; m01 += a * b; m22 += b * b;
-                    r0  += a * c; r1  += b * c + a * d; r2 += b * d;
-                }
-            }
-            const f32 D = m00 * m22 - m01 * m01;
-            const f32 m11 = m00 + m22;
-            if (!(D > 0.015f * m00 * m00) || !(m00 > 1e-12f) || !(m22 > 0.02f * m00)) continue;
-            const f32 x1 = (m00 * m22 * r1 - m01 * (m22 * r0 + m00 * r2)) / (m11 * D);
-            const f32 x0 = (r0 - m01 * x1) / m00;
-            const f32 x2 = (r2 - m01 * x1) / m22;
-            if (!(std::abs(x0) < 1e9f && std::abs(x1) < 1e9f && std::abs(x2) < 1e9f)) continue;
-            const f32 H = 0.5f * (x0 + x2);
-            const f32 df = 0.5f * (x0 - x2);
-            const f32 rad = std::sqrt(df * df + x1 * x1);
-            const f32 k1 = H + rad, k2 = H - rad;
-            recordSample(std::max(std::abs(k1), std::abs(k2)), bendHist, bendNonZero, bendPeak);
-            recordSample(std::sqrt(std::abs(k1 * k2)), gaussHist, gaussNonZero, gaussPeak);
-        }
-        auto p95InvMax = [](const std::array<u32, 256>& hist, u32 nonZero, f32 peak) -> f32 {
-            if (nonZero == 0u || !(peak > 1e-12f)) return 0.0f;
-            const u32 target = std::max(1u, static_cast<u32>(std::ceil(static_cast<f64>(nonZero) * 0.95)));
-            u32 acc = 0;
-            f32 p95 = peak;
-            for (u32 b = 0; b < 256u; ++b) {
-                acc += hist[b];
-                if (acc >= target) {
-                    const f32 val = static_cast<f32>(std::pow(2.0, (static_cast<f64>(b) + 1.0) * (40.0 / 255.0) - 24.0));
-                    p95 = std::min(peak, val);
-                    break;
-                }
-            }
-            return (p95 > 1e-12f) ? (1.0f / p95) : 0.0f;
-        };
-        out.curvBendInvMax  = p95InvMax(bendHist, bendNonZero, bendPeak);
-        out.curvGaussInvMax = p95InvMax(gaussHist, gaussNonZero, gaussPeak);
-    }
+    computeMeshCurvatureInvMax(mesh, out.curvBendInvMax, out.curvGaussInvMax);
 
     // 1. Pack canonical GPU vertices once (shared across LOD0 and compact LOD1!)
     out.vertices.resize(vCount);

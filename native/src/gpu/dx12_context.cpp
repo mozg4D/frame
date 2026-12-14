@@ -389,19 +389,43 @@ bool Dx12Context::init(const Dx12InitOptions& opts) {
 
     // Unified Descriptor Heaps (SM 6.6 Bindless)
     cbvSrvUavHeap_.init(device_.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 65536, true);
-    rtvHeap_.init(device_.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 256, false);
-    dsvHeap_.init(device_.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 64, false);
+    rtvHeap_.init(device_.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 512, false);
+    dsvHeap_.init(device_.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 256, false);
 
     createGlobalRootSignature();
 
-    // Synchronization fence
+    // Multi-queue synchronization fences (Direct, Async Compute, DMA Copy)
+    nextFenceValue_             = 1;
+    lastSignaledDirectFence_    = 0;
+    nextComputeFenceValue_      = 1;
+    lastSignaledComputeFence_   = 0;
+    nextCopyFenceValue_         = 1;
+    lastSignaledCopyFence_      = 0;
+    frameRecordingMask_         = 0;
+    activeFrameIdx_             = 0;
+    utilityUploadOffset_        = 0;
+    utilityFenceValue_          = 0;
+    utilityRecording_           = false;
+    activeStagedCopySlot_       = kInvalidU32;
+
     DX_CHECK(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&directFence_)));
     fenceEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     FRAME_ASSERT(fenceEvent_ != nullptr);
 
-    // Per-frame command allocators + upload rings (64 MB ring per frame for 500k full upload / streaming)
+    DX_CHECK(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&computeFence_)));
+    computeFenceEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    FRAME_ASSERT(computeFenceEvent_ != nullptr);
+
+    DX_CHECK(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&copyFence_)));
+    copyFenceEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    FRAME_ASSERT(copyFenceEvent_ != nullptr);
+
+    // Per-frame command allocators + upload rings (64 MB primary ring per frame + chained overflow pages)
     constexpr u64 kFrameUploadRingBytes = 64ull * 1024ull * 1024ull;
     for (u32 i = 0; i < kFramesInFlight; ++i) {
+        frameCmds_[i].fenceValue   = 0;
+        frameCmds_[i].uploadOffset = 0;
+        frameCmds_[i].overflowPages.clear();
         DX_CHECK(device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&frameCmds_[i].allocator)));
         DX_CHECK(device_->CreateCommandList(
             0, D3D12_COMMAND_LIST_TYPE_DIRECT, frameCmds_[i].allocator.Get(), nullptr, IID_PPV_ARGS(&frameCmds_[i].cmdList)));
@@ -416,6 +440,15 @@ bool Dx12Context::init(const Dx12InitOptions& opts) {
         0, D3D12_COMMAND_LIST_TYPE_DIRECT, uploadAlloc_.Get(), nullptr, IID_PPV_ARGS(&uploadCmd_)));
     DX_CHECK(uploadCmd_->Close());
 
+    // Dedicated utility command list (pickPixelSync / marqueeSelectSync / readbackColorRgbaSync)
+    constexpr u64 kUtilityUploadRingBytes = 64ull * 1024ull;
+    DX_CHECK(device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&utilityAlloc_)));
+    DX_CHECK(device_->CreateCommandList(
+        0, D3D12_COMMAND_LIST_TYPE_DIRECT, utilityAlloc_.Get(), nullptr, IID_PPV_ARGS(&utilityCmd_)));
+    DX_CHECK(utilityCmd_->Close());
+    utilityUploadRing_ = createBuffer(
+        kUtilityUploadRingBytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, L"UtilityUploadRing");
+
     profiler_.init(device_.Get(), directQueue_.Get());
 
     initialized_ = true;
@@ -424,17 +457,55 @@ bool Dx12Context::init(const Dx12InitOptions& opts) {
 
 void Dx12Context::shutdown() {
     if (!initialized_) return;
+    frameRecordingMask_ = 0;
+    utilityRecording_   = false;
     waitIdle();
+    {
+        std::lock_guard<std::mutex> lock(deferredMutex_);
+        reclaimDeferredResourcesLocked(true);
+    }
 
     profiler_.shutdown();
     for (u32 i = 0; i < kFramesInFlight; ++i) {
-        destroyBuffer(frameCmds_[i].uploadRing);
+        for (auto& p : frameCmds_[i].overflowPages) releaseBufferImmediate(p.buffer);
+        frameCmds_[i].overflowPages.clear();
+        releaseBufferImmediate(frameCmds_[i].uploadRing);
         frameCmds_[i].cmdList.Reset();
         frameCmds_[i].allocator.Reset();
+        frameCmds_[i].fenceValue   = 0;
+        frameCmds_[i].uploadOffset = 0;
     }
+    for (auto& slot : stagedCopyPool_) {
+        for (auto& p : slot.overflowPages) releaseBufferImmediate(p.buffer);
+        slot.overflowPages.clear();
+        releaseBufferImmediate(slot.uploadRing);
+        slot.cmdList.Reset();
+        slot.allocator.Reset();
+    }
+    stagedCopyPool_.clear();
+    activeStagedCopySlot_ = kInvalidU32;
+
+    for (auto& p : utilityOverflowPages_) releaseBufferImmediate(p.buffer);
+    utilityOverflowPages_.clear();
+    releaseBufferImmediate(utilityUploadRing_);
+    utilityCmd_.Reset();
+    utilityAlloc_.Reset();
+    utilityUploadOffset_ = 0;
+    utilityFenceValue_   = 0;
+
     uploadCmd_.Reset();
     uploadAlloc_.Reset();
 
+    if (copyFenceEvent_) {
+        CloseHandle(copyFenceEvent_);
+        copyFenceEvent_ = nullptr;
+    }
+    copyFence_.Reset();
+    if (computeFenceEvent_) {
+        CloseHandle(computeFenceEvent_);
+        computeFenceEvent_ = nullptr;
+    }
+    computeFence_.Reset();
     if (fenceEvent_) {
         CloseHandle(fenceEvent_);
         fenceEvent_ = nullptr;
@@ -532,23 +603,221 @@ void Dx12Context::createGlobalRootSignature() {
 u64 Dx12Context::signalDirectQueue() {
     const u64 val = nextFenceValue_++;
     DX_CHECK(directQueue_->Signal(directFence_.Get(), val));
+    lastSignaledDirectFence_ = val;
     return val;
 }
 
 void Dx12Context::waitForFenceValue(u64 value) {
-    if (value == 0) return;
+    if (value == 0 || !directFence_) return;
     if (directFence_->GetCompletedValue() < value) {
         DX_CHECK(directFence_->SetEventOnCompletion(value, fenceEvent_));
         WaitForSingleObject(fenceEvent_, INFINITE);
     }
 }
 
+u64 Dx12Context::signalComputeQueue() {
+    const u64 val = nextComputeFenceValue_++;
+    DX_CHECK(computeQueue_->Signal(computeFence_.Get(), val));
+    lastSignaledComputeFence_ = val;
+    return val;
+}
+
+void Dx12Context::waitForComputeFenceValue(u64 value) {
+    if (value == 0 || !computeFence_) return;
+    if (computeFence_->GetCompletedValue() < value) {
+        DX_CHECK(computeFence_->SetEventOnCompletion(value, computeFenceEvent_));
+        WaitForSingleObject(computeFenceEvent_, INFINITE);
+    }
+}
+
+u64 Dx12Context::signalCopyQueue() {
+    const u64 val = nextCopyFenceValue_++;
+    DX_CHECK(copyQueue_->Signal(copyFence_.Get(), val));
+    lastSignaledCopyFence_ = val;
+    return val;
+}
+
+void Dx12Context::waitForCopyFenceValue(u64 value) {
+    if (value == 0 || !copyFence_) return;
+    if (copyFence_->GetCompletedValue() < value) {
+        DX_CHECK(copyFence_->SetEventOnCompletion(value, copyFenceEvent_));
+        WaitForSingleObject(copyFenceEvent_, INFINITE);
+    }
+}
+
 void Dx12Context::waitIdle() {
-    if (!directQueue_ || !directFence_) return;
-    waitForFenceValue(signalDirectQueue());
+    if (!device_) return;
+    if (activeStagedCopySlot_ != kInvalidU32) {
+        flushStagedUploads();
+    }
+    const u64 dVal = (directQueue_  && directFence_)  ? signalDirectQueue()  : 0;
+    const u64 cVal = (computeQueue_ && computeFence_) ? signalComputeQueue() : 0;
+    const u64 pVal = (copyQueue_    && copyFence_)    ? signalCopyQueue()    : 0;
+    waitForFenceValue(dVal);
+    waitForComputeFenceValue(cVal);
+    waitForCopyFenceValue(pVal);
+
+    // Reclaim completed overflow upload pages on idle slots
+    for (u32 i = 0; i < kFramesInFlight; ++i) {
+        if ((frameRecordingMask_ & (1u << i)) == 0u && !frameCmds_[i].overflowPages.empty()) {
+            for (auto& p : frameCmds_[i].overflowPages) releaseBufferImmediate(p.buffer);
+            frameCmds_[i].overflowPages.clear();
+        }
+    }
+    for (u32 i = 0; i < stagedCopyPool_.size(); ++i) {
+        if (i != activeStagedCopySlot_ && !stagedCopyPool_[i].overflowPages.empty()) {
+            for (auto& p : stagedCopyPool_[i].overflowPages) releaseBufferImmediate(p.buffer);
+            stagedCopyPool_[i].overflowPages.clear();
+        }
+    }
+    if (!utilityRecording_ && !utilityOverflowPages_.empty()) {
+        for (auto& p : utilityOverflowPages_) releaseBufferImmediate(p.buffer);
+        utilityOverflowPages_.clear();
+    }
+    reclaimDeferredResources();
+}
+
+void Dx12Context::releaseBufferImmediate(GpuBuffer& buf) {
+    if (buf.resource && buf.mapped) {
+        buf.resource->Unmap(0, nullptr);
+        buf.mapped = nullptr;
+    }
+    if (buf.srvIndex != kInvalidU32) {
+        cbvSrvUavHeap_.free(buf.srvIndex);
+        buf.srvIndex = kInvalidU32;
+    }
+    if (buf.uavIndex != kInvalidU32) {
+        cbvSrvUavHeap_.free(buf.uavIndex);
+        buf.uavIndex = kInvalidU32;
+    }
+    buf.resource.Reset();
+    buf.allocation.Reset();
+    buf.sizeBytes = 0;
+}
+
+void Dx12Context::releaseTextureImmediate(GpuTexture& tex) {
+    if (tex.srvIndex != kInvalidU32) { cbvSrvUavHeap_.free(tex.srvIndex); tex.srvIndex = kInvalidU32; }
+    if (tex.uavIndex != kInvalidU32) { cbvSrvUavHeap_.free(tex.uavIndex); tex.uavIndex = kInvalidU32; }
+    if (tex.rtvIndex != kInvalidU32) { rtvHeap_.free(tex.rtvIndex);       tex.rtvIndex = kInvalidU32; }
+    if (tex.dsvIndex != kInvalidU32) { dsvHeap_.free(tex.dsvIndex);       tex.dsvIndex = kInvalidU32; }
+    for (u32 idx : tex.mipSrvIndices) cbvSrvUavHeap_.free(idx);
+    for (u32 idx : tex.mipUavIndices) cbvSrvUavHeap_.free(idx);
+    tex.mipSrvIndices.clear();
+    tex.mipUavIndices.clear();
+    tex.resource.Reset();
+    tex.allocation.Reset();
+    tex.width = tex.height = 0;
+}
+
+void Dx12Context::releaseRetiredItemImmediate(RetiredItem& item) {
+    if (item.resource && item.mapped) {
+        item.resource->Unmap(0, nullptr);
+        item.mapped = nullptr;
+    }
+    if (item.srvIndex != kInvalidU32) { cbvSrvUavHeap_.free(item.srvIndex); item.srvIndex = kInvalidU32; }
+    if (item.uavIndex != kInvalidU32) { cbvSrvUavHeap_.free(item.uavIndex); item.uavIndex = kInvalidU32; }
+    if (item.rtvIndex != kInvalidU32) { rtvHeap_.free(item.rtvIndex);       item.rtvIndex = kInvalidU32; }
+    if (item.dsvIndex != kInvalidU32) { dsvHeap_.free(item.dsvIndex);       item.dsvIndex = kInvalidU32; }
+    for (u32 idx : item.extraCbvSrvUavIndices) cbvSrvUavHeap_.free(idx);
+    item.extraCbvSrvUavIndices.clear();
+    item.resource.Reset();
+    item.allocation.Reset();
+}
+
+void Dx12Context::computeRetirementFencesLocked(u64& outDirect, u64& outCompute, u64& outCopy) const {
+    outDirect  = hasOpenDirectRecordingLocked() ? nextFenceValue_ : lastSignaledDirectFence_;
+    outCompute = lastSignaledComputeFence_;
+    outCopy    = lastSignaledCopyFence_;
+}
+
+bool Dx12Context::areFencesCompletedLocked(u64 directVal, u64 computeVal, u64 copyVal) const {
+    if (directVal > 0 && (!directFence_ || directFence_->GetCompletedValue() < directVal)) return false;
+    if (computeVal > 0 && (!computeFence_ || computeFence_->GetCompletedValue() < computeVal)) return false;
+    if (copyVal > 0 && (!copyFence_ || copyFence_->GetCompletedValue() < copyVal)) return false;
+    return true;
+}
+
+void Dx12Context::reclaimDeferredResourcesLocked(bool forceAll) {
+    if (deferredRetireQueue_.empty()) return;
+    size_t writeIdx = 0;
+    for (size_t i = 0; i < deferredRetireQueue_.size(); ++i) {
+        RetiredItem& item = deferredRetireQueue_[i];
+        if (forceAll || areFencesCompletedLocked(item.directFence, item.computeFence, item.copyFence)) {
+            releaseRetiredItemImmediate(item);
+        } else {
+            if (writeIdx != i) deferredRetireQueue_[writeIdx] = std::move(item);
+            ++writeIdx;
+        }
+    }
+    deferredRetireQueue_.resize(writeIdx);
+}
+
+void Dx12Context::reclaimDeferredResources() {
+    std::lock_guard<std::mutex> lock(deferredMutex_);
+    reclaimDeferredResourcesLocked(false);
+}
+
+u32 Dx12Context::pendingDeferredRetirementCount() const {
+    std::lock_guard<std::mutex> lock(deferredMutex_);
+    return static_cast<u32>(deferredRetireQueue_.size());
+}
+
+void Dx12Context::deferFreeBindlessDescriptor(u32 index) {
+    if (index == kInvalidU32) return;
+    std::lock_guard<std::mutex> lock(deferredMutex_);
+    reclaimDeferredResourcesLocked(false);
+    u64 dVal = 0, cVal = 0, pVal = 0;
+    computeRetirementFencesLocked(dVal, cVal, pVal);
+    if (!hasOpenDirectRecordingLocked() && areFencesCompletedLocked(dVal, cVal, pVal)) {
+        cbvSrvUavHeap_.free(index);
+        return;
+    }
+    RetiredItem item{};
+    item.srvIndex     = index;
+    item.directFence  = dVal;
+    item.computeFence = cVal;
+    item.copyFence    = pVal;
+    deferredRetireQueue_.push_back(std::move(item));
+}
+
+void Dx12Context::deferFreeRtvDescriptor(u32 index) {
+    if (index == kInvalidU32) return;
+    std::lock_guard<std::mutex> lock(deferredMutex_);
+    reclaimDeferredResourcesLocked(false);
+    u64 dVal = 0, cVal = 0, pVal = 0;
+    computeRetirementFencesLocked(dVal, cVal, pVal);
+    if (!hasOpenDirectRecordingLocked() && areFencesCompletedLocked(dVal, cVal, pVal)) {
+        rtvHeap_.free(index);
+        return;
+    }
+    RetiredItem item{};
+    item.rtvIndex     = index;
+    item.directFence  = dVal;
+    item.computeFence = cVal;
+    item.copyFence    = pVal;
+    deferredRetireQueue_.push_back(std::move(item));
+}
+
+void Dx12Context::deferFreeDsvDescriptor(u32 index) {
+    if (index == kInvalidU32) return;
+    std::lock_guard<std::mutex> lock(deferredMutex_);
+    reclaimDeferredResourcesLocked(false);
+    u64 dVal = 0, cVal = 0, pVal = 0;
+    computeRetirementFencesLocked(dVal, cVal, pVal);
+    if (!hasOpenDirectRecordingLocked() && areFencesCompletedLocked(dVal, cVal, pVal)) {
+        dsvHeap_.free(index);
+        return;
+    }
+    RetiredItem item{};
+    item.dsvIndex     = index;
+    item.directFence  = dVal;
+    item.computeFence = cVal;
+    item.copyFence    = pVal;
+    deferredRetireQueue_.push_back(std::move(item));
 }
 
 GpuBuffer Dx12Context::createBuffer(u64 sizeBytes, D3D12_HEAP_TYPE heapType, D3D12_RESOURCE_FLAGS flags, const wchar_t* debugName) {
+    reclaimDeferredResources();
     GpuBuffer out{};
     out.sizeBytes = std::max<u64>(sizeBytes, 16);
     if (flags & D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE) {
@@ -638,20 +907,33 @@ u32 Dx12Context::createRaytracingAsSrv(D3D12_GPU_VIRTUAL_ADDRESS location, u32 e
 }
 
 void Dx12Context::destroyBuffer(GpuBuffer& buf) {
-    if (buf.resource && buf.mapped) {
-        buf.resource->Unmap(0, nullptr);
-        buf.mapped = nullptr;
+    if (!buf.resource && !buf.allocation && buf.srvIndex == kInvalidU32 && buf.uavIndex == kInvalidU32) {
+        buf.mapped    = nullptr;
+        buf.sizeBytes = 0;
+        return;
     }
-    if (buf.srvIndex != kInvalidU32) {
-        cbvSrvUavHeap_.free(buf.srvIndex);
-        buf.srvIndex = kInvalidU32;
+    std::lock_guard<std::mutex> lock(deferredMutex_);
+    reclaimDeferredResourcesLocked(false);
+    u64 dVal = 0, cVal = 0, pVal = 0;
+    computeRetirementFencesLocked(dVal, cVal, pVal);
+    if (!hasOpenDirectRecordingLocked() && areFencesCompletedLocked(dVal, cVal, pVal)) {
+        releaseBufferImmediate(buf);
+        return;
     }
-    if (buf.uavIndex != kInvalidU32) {
-        cbvSrvUavHeap_.free(buf.uavIndex);
-        buf.uavIndex = kInvalidU32;
-    }
-    buf.resource.Reset();
-    buf.allocation.Reset();
+    RetiredItem item{};
+    item.resource     = std::move(buf.resource);
+    item.allocation   = std::move(buf.allocation);
+    item.mapped       = buf.mapped;
+    item.srvIndex     = buf.srvIndex;
+    item.uavIndex     = buf.uavIndex;
+    item.directFence  = dVal;
+    item.computeFence = cVal;
+    item.copyFence    = pVal;
+    deferredRetireQueue_.push_back(std::move(item));
+
+    buf.mapped    = nullptr;
+    buf.srvIndex  = kInvalidU32;
+    buf.uavIndex  = kInvalidU32;
     buf.sizeBytes = 0;
 }
 
@@ -662,6 +944,7 @@ GpuTexture Dx12Context::createTexture2D(u32 width,
                                         u32 mipLevels,
                                         const D3D12_CLEAR_VALUE* clearValue,
                                         const wchar_t* debugName) {
+    reclaimDeferredResources();
     GpuTexture out{};
     out.format    = format;
     out.width     = width;
@@ -704,26 +987,62 @@ GpuTexture Dx12Context::createTexture2D(u32 width,
 }
 
 void Dx12Context::destroyTexture(GpuTexture& tex) {
-    if (tex.srvIndex != kInvalidU32) { cbvSrvUavHeap_.free(tex.srvIndex); tex.srvIndex = kInvalidU32; }
-    if (tex.uavIndex != kInvalidU32) { cbvSrvUavHeap_.free(tex.uavIndex); tex.uavIndex = kInvalidU32; }
-    if (tex.rtvIndex != kInvalidU32) { rtvHeap_.free(tex.rtvIndex);       tex.rtvIndex = kInvalidU32; }
-    if (tex.dsvIndex != kInvalidU32) { dsvHeap_.free(tex.dsvIndex);       tex.dsvIndex = kInvalidU32; }
-    for (u32 idx : tex.mipSrvIndices) cbvSrvUavHeap_.free(idx);
-    for (u32 idx : tex.mipUavIndices) cbvSrvUavHeap_.free(idx);
+    if (!tex.resource && !tex.allocation &&
+        tex.srvIndex == kInvalidU32 && tex.uavIndex == kInvalidU32 &&
+        tex.rtvIndex == kInvalidU32 && tex.dsvIndex == kInvalidU32 &&
+        tex.mipSrvIndices.empty() && tex.mipUavIndices.empty()) {
+        tex.width = tex.height = 0;
+        return;
+    }
+    std::lock_guard<std::mutex> lock(deferredMutex_);
+    reclaimDeferredResourcesLocked(false);
+    u64 dVal = 0, cVal = 0, pVal = 0;
+    computeRetirementFencesLocked(dVal, cVal, pVal);
+    if (!hasOpenDirectRecordingLocked() && areFencesCompletedLocked(dVal, cVal, pVal)) {
+        releaseTextureImmediate(tex);
+        return;
+    }
+    RetiredItem item{};
+    item.resource   = std::move(tex.resource);
+    item.allocation = std::move(tex.allocation);
+    item.srvIndex   = tex.srvIndex;
+    item.uavIndex   = tex.uavIndex;
+    item.rtvIndex   = tex.rtvIndex;
+    item.dsvIndex   = tex.dsvIndex;
+    item.extraCbvSrvUavIndices.reserve(tex.mipSrvIndices.size() + tex.mipUavIndices.size());
+    item.extraCbvSrvUavIndices.insert(item.extraCbvSrvUavIndices.end(), tex.mipSrvIndices.begin(), tex.mipSrvIndices.end());
+    item.extraCbvSrvUavIndices.insert(item.extraCbvSrvUavIndices.end(), tex.mipUavIndices.begin(), tex.mipUavIndices.end());
+    item.directFence  = dVal;
+    item.computeFence = cVal;
+    item.copyFence    = pVal;
+    deferredRetireQueue_.push_back(std::move(item));
+
+    tex.srvIndex = kInvalidU32;
+    tex.uavIndex = kInvalidU32;
+    tex.rtvIndex = kInvalidU32;
+    tex.dsvIndex = kInvalidU32;
     tex.mipSrvIndices.clear();
     tex.mipUavIndices.clear();
-    tex.resource.Reset();
-    tex.allocation.Reset();
     tex.width = tex.height = 0;
 }
 
 void Dx12Context::uploadBufferDataSync(GpuBuffer& dstBuffer, u64 dstOffset, const void* data, u64 sizeBytes) {
-    if (sizeBytes == 0) return;
+    if (sizeBytes == 0 || !dstBuffer.valid()) return;
+    flushStagedUploads();
+
     GpuBuffer staging = createBuffer(sizeBytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, L"SyncUploadStaging");
     std::memcpy(staging.mapped, data, static_cast<size_t>(sizeBytes));
 
     DX_CHECK(uploadAlloc_->Reset());
     DX_CHECK(uploadCmd_->Reset(uploadAlloc_.Get(), nullptr));
+
+    D3D12_BUFFER_BARRIER pre = makeBufferBarrier(
+        dstBuffer.resource.Get(),
+        D3D12_BARRIER_SYNC_ALL,
+        D3D12_BARRIER_SYNC_COPY,
+        D3D12_BARRIER_ACCESS_COMMON,
+        D3D12_BARRIER_ACCESS_COPY_DEST);
+    emitBarriers(uploadCmd_.Get(), {&pre, 1}, {});
 
     uploadCmd_->CopyBufferRegion(dstBuffer.resource.Get(), dstOffset, staging.resource.Get(), 0, sizeBytes);
 
@@ -738,13 +1057,14 @@ void Dx12Context::uploadBufferDataSync(GpuBuffer& dstBuffer, u64 dstOffset, cons
     DX_CHECK(uploadCmd_->Close());
     ID3D12CommandList* lists[] = {uploadCmd_.Get()};
     directQueue_->ExecuteCommandLists(1, lists);
-    waitIdle();
+    waitForFenceValue(signalDirectQueue());
 
-    destroyBuffer(staging);
+    releaseBufferImmediate(staging);
 }
 
 void Dx12Context::uploadTexture2DMipsSync(GpuTexture& dstTex, std::span<const std::span<const u8>> mipRgba8Data) {
     if (!dstTex.valid() || mipRgba8Data.empty()) return;
+    flushStagedUploads();
     const UINT numMips = static_cast<UINT>(std::min<size_t>(mipRgba8Data.size(), dstTex.mipLevels));
     const D3D12_RESOURCE_DESC desc = dstTex.resource->GetDesc();
 
@@ -803,9 +1123,216 @@ void Dx12Context::uploadTexture2DMipsSync(GpuTexture& dstTex, std::span<const st
     DX_CHECK(uploadCmd_->Close());
     ID3D12CommandList* lists[] = {uploadCmd_.Get()};
     directQueue_->ExecuteCommandLists(1, lists);
-    waitIdle();
+    waitForFenceValue(signalDirectQueue());
 
-    destroyBuffer(staging);
+    releaseBufferImmediate(staging);
+}
+
+u32 Dx12Context::acquireStagedCopySlot() {
+    if (activeStagedCopySlot_ != kInvalidU32) return activeStagedCopySlot_;
+
+    const u64 completed = directFence_ ? directFence_->GetCompletedValue() : 0;
+    u32 chosen = kInvalidU32;
+    for (u32 i = 0; i < stagedCopyPool_.size(); ++i) {
+        if (stagedCopyPool_[i].fenceValue <= completed) {
+            chosen = i;
+            break;
+        }
+    }
+
+    constexpr u32 kMaxStagedCopySlots = 8u;
+    constexpr u64 kStagedCopyRingBytes = 4ull * 1024ull * 1024ull;
+    if (chosen == kInvalidU32) {
+        if (stagedCopyPool_.size() < kMaxStagedCopySlots) {
+            StagedCopySlot slot{};
+            DX_CHECK(device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&slot.allocator)));
+            DX_CHECK(device_->CreateCommandList(
+                0, D3D12_COMMAND_LIST_TYPE_DIRECT, slot.allocator.Get(), nullptr, IID_PPV_ARGS(&slot.cmdList)));
+            DX_CHECK(slot.cmdList->Close());
+            slot.uploadRing = createBuffer(
+                kStagedCopyRingBytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, L"StagedCopyUploadRing");
+            chosen = static_cast<u32>(stagedCopyPool_.size());
+            stagedCopyPool_.push_back(std::move(slot));
+        } else {
+            // Pool bounded at 8 slots; wait only on the oldest in-flight slot
+            u32 oldestIdx = 0;
+            u64 oldestFv  = stagedCopyPool_[0].fenceValue;
+            for (u32 i = 1; i < stagedCopyPool_.size(); ++i) {
+                if (stagedCopyPool_[i].fenceValue < oldestFv) {
+                    oldestFv  = stagedCopyPool_[i].fenceValue;
+                    oldestIdx = i;
+                }
+            }
+            waitForFenceValue(oldestFv);
+            chosen = oldestIdx;
+        }
+    }
+
+    StagedCopySlot& slot = stagedCopyPool_[chosen];
+    for (auto& p : slot.overflowPages) releaseBufferImmediate(p.buffer);
+    slot.overflowPages.clear();
+    slot.uploadOffset = 0;
+    slot.copies.clear();
+    slot.uniqueTargets.clear();
+    slot.uniqueGpuSources.clear();
+    activeStagedCopySlot_ = chosen;
+    return chosen;
+}
+
+void Dx12Context::queueBufferUpload(GpuBuffer& dstBuffer, u64 dstOffset, const void* data, u64 sizeBytes) {
+    if (sizeBytes == 0 || !data || !dstBuffer.valid()) return;
+
+    // If a frame command list is actively recording, record directly onto it using the frame upload ring
+    if (frameRecordingMask_ != 0u) {
+        auto alloc = allocFrameUpload(activeFrameIdx_, sizeBytes, 16);
+        std::memcpy(alloc.cpu, data, static_cast<size_t>(sizeBytes));
+        auto* cmd = frameCmds_[activeFrameIdx_].cmdList.Get();
+        D3D12_BUFFER_BARRIER pre = makeBufferBarrier(
+            dstBuffer.resource.Get(),
+            D3D12_BARRIER_SYNC_ALL,
+            D3D12_BARRIER_SYNC_COPY,
+            D3D12_BARRIER_ACCESS_COMMON,
+            D3D12_BARRIER_ACCESS_COPY_DEST);
+        emitBarriers(cmd, {&pre, 1}, {});
+        cmd->CopyBufferRegion(dstBuffer.resource.Get(), dstOffset, alloc.resource, alloc.offset, sizeBytes);
+        D3D12_BUFFER_BARRIER post = makeBufferBarrier(
+            dstBuffer.resource.Get(),
+            D3D12_BARRIER_SYNC_COPY,
+            D3D12_BARRIER_SYNC_ALL,
+            D3D12_BARRIER_ACCESS_COPY_DEST,
+            D3D12_BARRIER_ACCESS_SHADER_RESOURCE);
+        emitBarriers(cmd, {&post, 1}, {});
+        return;
+    }
+
+    const u32 slotIdx = acquireStagedCopySlot();
+    StagedCopySlot& slot = stagedCopyPool_[slotIdx];
+    TempAllocation alloc = allocFromRingWithOverflow(
+        slot.uploadRing,
+        slot.uploadOffset,
+        slot.overflowPages,
+        sizeBytes,
+        16ull,
+        4ull * 1024ull * 1024ull,
+        L"StagedCopyOverflowPage");
+    std::memcpy(alloc.cpu, data, static_cast<size_t>(sizeBytes));
+
+    ID3D12Resource* dstRes = dstBuffer.resource.Get();
+    slot.copies.push_back({dstRes, dstOffset, alloc.resource, alloc.offset, sizeBytes});
+    if (std::find(slot.uniqueTargets.begin(), slot.uniqueTargets.end(), dstRes) == slot.uniqueTargets.end()) {
+        slot.uniqueTargets.push_back(dstRes);
+    }
+}
+
+void Dx12Context::queueGpuBufferCopy(GpuBuffer& dstBuffer,
+                                     u64 dstOffset,
+                                     const GpuBuffer& srcBuffer,
+                                     u64 srcOffset,
+                                     u64 sizeBytes) {
+    if (sizeBytes == 0 || !dstBuffer.valid() || !srcBuffer.valid() || dstBuffer.resource.Get() == srcBuffer.resource.Get()) {
+        return;
+    }
+
+    if (frameRecordingMask_ != 0u) {
+        auto* cmd = frameCmds_[activeFrameIdx_].cmdList.Get();
+        D3D12_BUFFER_BARRIER pre[2]{
+            makeBufferBarrier(srcBuffer.resource.Get(), D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY,
+                              D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COPY_SOURCE),
+            makeBufferBarrier(dstBuffer.resource.Get(), D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY,
+                              D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COPY_DEST),
+        };
+        emitBarriers(cmd, pre, {});
+        cmd->CopyBufferRegion(dstBuffer.resource.Get(), dstOffset, srcBuffer.resource.Get(), srcOffset, sizeBytes);
+        D3D12_BUFFER_BARRIER post[2]{
+            makeBufferBarrier(srcBuffer.resource.Get(), D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_ALL,
+                              D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_ACCESS_SHADER_RESOURCE),
+            makeBufferBarrier(dstBuffer.resource.Get(), D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_ALL,
+                              D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_SHADER_RESOURCE),
+        };
+        emitBarriers(cmd, post, {});
+        return;
+    }
+
+    const u32 slotIdx = acquireStagedCopySlot();
+    StagedCopySlot& slot = stagedCopyPool_[slotIdx];
+    ID3D12Resource* dstRes = dstBuffer.resource.Get();
+    ID3D12Resource* srcRes = srcBuffer.resource.Get();
+    slot.copies.push_back({dstRes, dstOffset, srcRes, srcOffset, sizeBytes});
+    if (std::find(slot.uniqueTargets.begin(), slot.uniqueTargets.end(), dstRes) == slot.uniqueTargets.end()) {
+        slot.uniqueTargets.push_back(dstRes);
+    }
+    if (std::find(slot.uniqueGpuSources.begin(), slot.uniqueGpuSources.end(), srcRes) == slot.uniqueGpuSources.end() &&
+        std::find(slot.uniqueTargets.begin(), slot.uniqueTargets.end(), srcRes) == slot.uniqueTargets.end()) {
+        slot.uniqueGpuSources.push_back(srcRes);
+    }
+}
+
+u64 Dx12Context::flushStagedUploads() {
+    if (activeStagedCopySlot_ == kInvalidU32) return lastSignaledDirectFence_;
+    const u32 slotIdx = activeStagedCopySlot_;
+    activeStagedCopySlot_ = kInvalidU32;
+
+    StagedCopySlot& slot = stagedCopyPool_[slotIdx];
+    if (slot.copies.empty()) return lastSignaledDirectFence_;
+
+    DX_CHECK(slot.allocator->Reset());
+    DX_CHECK(slot.cmdList->Reset(slot.allocator.Get(), nullptr));
+
+    std::vector<D3D12_BUFFER_BARRIER> barriers;
+    barriers.reserve(slot.uniqueTargets.size() + slot.uniqueGpuSources.size());
+    for (ID3D12Resource* srcRes : slot.uniqueGpuSources) {
+        if (std::find(slot.uniqueTargets.begin(), slot.uniqueTargets.end(), srcRes) == slot.uniqueTargets.end()) {
+            barriers.push_back(makeBufferBarrier(
+                srcRes,
+                D3D12_BARRIER_SYNC_ALL,
+                D3D12_BARRIER_SYNC_COPY,
+                D3D12_BARRIER_ACCESS_COMMON,
+                D3D12_BARRIER_ACCESS_COPY_SOURCE));
+        }
+    }
+    for (ID3D12Resource* dstRes : slot.uniqueTargets) {
+        barriers.push_back(makeBufferBarrier(
+            dstRes,
+            D3D12_BARRIER_SYNC_ALL,
+            D3D12_BARRIER_SYNC_COPY,
+            D3D12_BARRIER_ACCESS_COMMON,
+            D3D12_BARRIER_ACCESS_COPY_DEST));
+    }
+    emitBarriers(slot.cmdList.Get(), barriers, {});
+
+    for (const StagedBufferCopy& c : slot.copies) {
+        slot.cmdList->CopyBufferRegion(c.dstResource, c.dstOffset, c.srcResource, c.srcOffset, c.sizeBytes);
+    }
+
+    barriers.clear();
+    for (ID3D12Resource* srcRes : slot.uniqueGpuSources) {
+        if (std::find(slot.uniqueTargets.begin(), slot.uniqueTargets.end(), srcRes) == slot.uniqueTargets.end()) {
+            barriers.push_back(makeBufferBarrier(
+                srcRes,
+                D3D12_BARRIER_SYNC_COPY,
+                D3D12_BARRIER_SYNC_ALL,
+                D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                D3D12_BARRIER_ACCESS_SHADER_RESOURCE));
+        }
+    }
+    for (ID3D12Resource* dstRes : slot.uniqueTargets) {
+        barriers.push_back(makeBufferBarrier(
+            dstRes,
+            D3D12_BARRIER_SYNC_COPY,
+            D3D12_BARRIER_SYNC_ALL,
+            D3D12_BARRIER_ACCESS_COPY_DEST,
+            D3D12_BARRIER_ACCESS_SHADER_RESOURCE));
+    }
+    emitBarriers(slot.cmdList.Get(), barriers, {});
+
+    DX_CHECK(slot.cmdList->Close());
+    ID3D12CommandList* lists[] = {slot.cmdList.Get()};
+    directQueue_->ExecuteCommandLists(1, lists);
+    slot.fenceValue = signalDirectQueue();
+    slot.copies.clear();
+    slot.uniqueTargets.clear();
+    slot.uniqueGpuSources.clear();
+    return slot.fenceValue;
 }
 
 std::vector<u8> Dx12Context::loadShaderBinary(const std::filesystem::path& path) {
@@ -832,13 +1359,24 @@ std::vector<u8> Dx12Context::loadShaderBinary(const std::filesystem::path& path)
 }
 
 ID3D12GraphicsCommandList7* Dx12Context::beginFrameCommands(u32 frameIdx) {
+    FRAME_ASSERT(frameIdx < kFramesInFlight);
+    flushStagedUploads();
+
     FrameCmd& fc = frameCmds_[frameIdx];
     waitForFenceValue(fc.fenceValue);
+    if (!fc.overflowPages.empty()) {
+        for (auto& p : fc.overflowPages) releaseBufferImmediate(p.buffer);
+        fc.overflowPages.clear();
+    }
+    reclaimDeferredResources();
     profiler_.readCompleted(frameIdx);
 
     fc.uploadOffset = 0;
     DX_CHECK(fc.allocator->Reset());
     DX_CHECK(fc.cmdList->Reset(fc.allocator.Get(), nullptr));
+
+    frameRecordingMask_ |= (1u << frameIdx);
+    activeFrameIdx_ = frameIdx;
 
     ID3D12DescriptorHeap* heaps[] = {cbvSrvUavHeap_.heap()};
     fc.cmdList->SetDescriptorHeaps(1, heaps);
@@ -850,9 +1388,11 @@ ID3D12GraphicsCommandList7* Dx12Context::beginFrameCommands(u32 frameIdx) {
 }
 
 u64 Dx12Context::submitFrameCommands(u32 frameIdx) {
+    FRAME_ASSERT(frameIdx < kFramesInFlight);
     FrameCmd& fc = frameCmds_[frameIdx];
     profiler_.resolve(fc.cmdList.Get(), frameIdx);
     DX_CHECK(fc.cmdList->Close());
+    frameRecordingMask_ &= ~(1u << frameIdx);
 
     ID3D12CommandList* lists[] = {fc.cmdList.Get()};
     directQueue_->ExecuteCommandLists(1, lists);
@@ -860,17 +1400,128 @@ u64 Dx12Context::submitFrameCommands(u32 frameIdx) {
     return fc.fenceValue;
 }
 
-Dx12Context::TempAllocation Dx12Context::allocFrameUpload(u32 frameIdx, u64 sizeBytes, u64 alignment) {
-    FrameCmd& fc = frameCmds_[frameIdx];
-    const u64 offset = alignUp(fc.uploadOffset, alignment);
-    FRAME_ASSERT_MSG(offset + sizeBytes <= fc.uploadRing.sizeBytes, "Frame upload ring overflow");
-    fc.uploadOffset = offset + sizeBytes;
+ID3D12GraphicsCommandList7* Dx12Context::beginUtilityCommands() {
+    FRAME_ASSERT(!utilityRecording_);
+    flushStagedUploads();
+    waitForFenceValue(utilityFenceValue_);
+    if (!utilityOverflowPages_.empty()) {
+        for (auto& p : utilityOverflowPages_) releaseBufferImmediate(p.buffer);
+        utilityOverflowPages_.clear();
+    }
+
+    utilityUploadOffset_ = 0;
+    DX_CHECK(utilityAlloc_->Reset());
+    DX_CHECK(utilityCmd_->Reset(utilityAlloc_.Get(), nullptr));
+    utilityRecording_ = true;
+
+    ID3D12DescriptorHeap* heaps[] = {cbvSrvUavHeap_.heap()};
+    utilityCmd_->SetDescriptorHeaps(1, heaps);
+    utilityCmd_->SetGraphicsRootSignature(globalRootSig_.Get());
+    utilityCmd_->SetComputeRootSignature(globalRootSig_.Get());
+    return utilityCmd_.Get();
+}
+
+u64 Dx12Context::submitUtilityCommandsSync() {
+    FRAME_ASSERT(utilityRecording_);
+    DX_CHECK(utilityCmd_->Close());
+    utilityRecording_ = false;
+
+    ID3D12CommandList* lists[] = {utilityCmd_.Get()};
+    directQueue_->ExecuteCommandLists(1, lists);
+    utilityFenceValue_ = signalDirectQueue();
+    waitForFenceValue(utilityFenceValue_);
+
+    if (!utilityOverflowPages_.empty()) {
+        for (auto& p : utilityOverflowPages_) releaseBufferImmediate(p.buffer);
+        utilityOverflowPages_.clear();
+    }
+    reclaimDeferredResources();
+    return utilityFenceValue_;
+}
+
+Dx12Context::TempAllocation Dx12Context::allocFromRingWithOverflow(GpuBuffer& ring,
+                                                                   u64& ringOffset,
+                                                                   std::vector<OverflowUploadPage>& overflowPages,
+                                                                   u64 sizeBytes,
+                                                                   u64 alignment,
+                                                                   u64 minOverflowPageBytes,
+                                                                   const wchar_t* overflowDebugName) {
+    const u64 align = std::max<u64>(alignment, 1ull);
+    const u64 req   = std::max<u64>(sizeBytes, 1ull);
+
+    if (overflowPages.empty() && ring.valid()) {
+        const u64 offset = alignUp(ringOffset, align);
+        if (offset + req <= ring.sizeBytes) {
+            ringOffset = offset + req;
+            TempAllocation a{};
+            a.cpu      = static_cast<u8*>(ring.mapped) + offset;
+            a.gpu      = ring.gpuAddress() + offset;
+            a.resource = ring.resource.Get();
+            a.offset   = offset;
+            return a;
+        }
+    }
+
+    if (!overflowPages.empty()) {
+        OverflowUploadPage& cur = overflowPages.back();
+        const u64 pageOff = alignUp(cur.offset, align);
+        if (pageOff + req <= cur.buffer.sizeBytes) {
+            cur.offset = pageOff + req;
+            TempAllocation a{};
+            a.cpu      = static_cast<u8*>(cur.buffer.mapped) + pageOff;
+            a.gpu      = cur.buffer.gpuAddress() + pageOff;
+            a.resource = cur.buffer.resource.Get();
+            a.offset   = pageOff;
+            return a;
+        }
+    }
+
+    const u64 pageBytes = std::max<u64>(alignUp(req + align, 65536ull), minOverflowPageBytes);
+    OverflowUploadPage page{};
+    page.buffer = createBuffer(pageBytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, overflowDebugName);
+    const u64 pageOff = alignUp(0ull, align);
+    page.offset = pageOff + req;
     TempAllocation a{};
-    a.cpu      = static_cast<u8*>(fc.uploadRing.mapped) + offset;
-    a.gpu      = fc.uploadRing.gpuAddress() + offset;
-    a.resource = fc.uploadRing.resource.Get();
-    a.offset   = offset;
+    a.cpu      = static_cast<u8*>(page.buffer.mapped) + pageOff;
+    a.gpu      = page.buffer.gpuAddress() + pageOff;
+    a.resource = page.buffer.resource.Get();
+    a.offset   = pageOff;
+    overflowPages.push_back(std::move(page));
     return a;
+}
+
+Dx12Context::TempAllocation Dx12Context::allocFrameUpload(u32 frameIdx, u64 sizeBytes, u64 alignment) {
+    FRAME_ASSERT(frameIdx < kFramesInFlight);
+    FrameCmd& fc = frameCmds_[frameIdx];
+    return allocFromRingWithOverflow(
+        fc.uploadRing,
+        fc.uploadOffset,
+        fc.overflowPages,
+        sizeBytes,
+        alignment,
+        16ull * 1024ull * 1024ull,
+        L"FrameUploadOverflowPage");
+}
+
+Dx12Context::TempAllocation Dx12Context::allocUtilityUpload(u64 sizeBytes, u64 alignment) {
+    return allocFromRingWithOverflow(
+        utilityUploadRing_,
+        utilityUploadOffset_,
+        utilityOverflowPages_,
+        sizeBytes,
+        alignment,
+        1ull * 1024ull * 1024ull,
+        L"UtilityUploadOverflowPage");
+}
+
+u32 Dx12Context::frameOverflowPageCount(u32 frameIdx) const {
+    if (frameIdx >= kFramesInFlight) return 0;
+    return static_cast<u32>(frameCmds_[frameIdx].overflowPages.size());
+}
+
+u64 Dx12Context::frameUploadOffset(u32 frameIdx) const {
+    if (frameIdx >= kFramesInFlight) return 0;
+    return frameCmds_[frameIdx].uploadOffset;
 }
 
 D3D12_BUFFER_BARRIER Dx12Context::makeBufferBarrier(ID3D12Resource* res,

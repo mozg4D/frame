@@ -160,6 +160,7 @@ struct MeshletizedMesh {
     f32                     curvBendInvMax    = 0.0f;
     f32                     curvGaussInvMax   = 0.0f;
     u64                     indicesHash       = 0;
+    u64                     triMetaHash       = 0;
 
     u32 resolveCanonicalTriangle(u32 localMeshlet, u32 localTri) const {
         if (localMeshlet >= lod0MeshletCount || localMeshlet >= meshlets.size()) return kInvalidU32;
@@ -172,6 +173,18 @@ struct MeshletizedMesh {
 
 // Converts CanonicalMesh into cache-optimized 64-vert / 64-tri Meshlets with bounding spheres & normal cones.
 MeshletizedMesh buildMeshlets(const CanonicalMesh& mesh);
+
+// Computes 64-bit topology & triangle-metadata hashes for verifying in-place vertex deformation compatibility.
+void computeCanonicalMeshTopoHashes(const CanonicalMesh& mesh, u64& outIndicesHash, u64& outTriMetaHash);
+
+// Computes 95th-percentile Bend and Gaussian curvature normalization scales (matching Web curvBuildMeshState).
+void computeMeshCurvatureInvMax(const CanonicalMesh& mesh, f32& outBendInvMax, f32& outGaussInvMax);
+
+// Updates `ml.vertices` and `ml.meshlets` bounds in-place when vertex/triangle topology & triangle masks match `mesh`.
+// Returns false if full `buildMeshlets` + mega-buffer re-upload is required.
+bool updateMeshletVerticesAndBoundsInPlace(const CanonicalMesh& mesh,
+                                           MeshletizedMesh& ml,
+                                           bool recomputeCurvatureScale = false);
 
 // Isolated pure-data Generator contract (CPU fallback / WASM path).
 struct GeneratorInputBlob {
