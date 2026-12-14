@@ -65,8 +65,9 @@ When triggered in a fresh chat:
 
 ---
 
-### [ ] Wave 3 — Web Geometry Kernels (`FramePolygonKernel`, `transferMeshUVToPatch`, `frame-boolean-worker`) & 60 FPS WASM Arena (`index.html`)
+### [x] Wave 3 — Web Geometry Kernels (`FramePolygonKernel`, `transferMeshUVToPatch`, `frame-boolean-worker`) & 60 FPS WASM Arena (`index.html`)
 **Goal:** Remove boxed JS array explosions and `O(N²)`/`O(M³)` geometry stalls in Web modeling/UV/Boolean kernels and eliminate 18-per-frame WASM heap allocations in 60 FPS spline physics.
+- **Completed Summary:** Rewrote `FramePolygonKernel` around unboxed TypedArrays, numeric edge keys, open-addressed typed edge tables + CSR adjacency, lazy AABB BVH overlap queries in `fits()`, and witness-cached min-heap ear-clipping in `triangulate()`; accelerated `transferMeshUVToPatch` via a reusable flat AABB BVH nearest-triangle Voronoi sampler (`createMeshUVSampler`) with exact-hit early exit and zero per-triangle array allocations; replaced `.toFixed(7)` string welding in `polygonCreaseData` with `diag`-scaled 8-cell numeric spatial hashing, scaled `pointInPoly` area/linear tolerances (`scale * scale * 1e-13`), replaced `O(M²)` restart-from-zero collinear stripping with an `O(M)` doubly-linked pass, and accelerated PSLG `earClipSimpleOuter`, 2D-grid `insertPoint`, and triangle-tunnel `insertConstraint`; and replaced the 18 per-frame `frame_wasm_alloc`/`free` calls in `FrameWasmCore.splinePhysicsStep` with an 8-byte-aligned growable WASM scratch arena + `Uint8Array.fromBase64` / preallocated base64 decoding in `FrameUnite.kernel()` and `loadFont()`. Verified across 7 CPU/WASM suites (1,724 checks) and 5 hardware WebGPU browser suites (4,252 checks) — 5,976 checks passed, 0 failures.
 - **Actions:**
   1. **`FramePolygonKernel` TypedArray + spatial acceleration (`index.html` ~L85264–85860):**
      - Replace full-mesh `Array.from(d.vertices|indices|uv)` boxing and `"min:max"` string edge keys with typed buffers + numeric edge keys; accelerate `fits()` triangle-overlap tests with AABB/spatial bucketing instead of full-mesh linear scans; harden `triangulate(loop)` ear-clipping against `O(M³)` stalls.
