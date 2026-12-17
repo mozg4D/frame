@@ -23,27 +23,43 @@ bool DirectWriteTextAtlas::init(gpu::Dx12Context& ctx) {
     }
     FRAME_ASSERT_MSG(fontSans_ != nullptr, "Failed to load any system UI font via DirectWrite");
 
-    cpuAtlas_.assign(static_cast<size_t>(kAtlasSize) * kAtlasSize, 0u);
-    gpuAtlas_ = ctx.createTexture2D(
+    addPage();
+    return true;
+}
+
+void DirectWriteTextAtlas::beginFrame() {
+    // Reclaim overflow only between frames. Prior draws retain their resources
+    // through the context's fence-tracked retirement queue.
+    if (pages_.size() <= 8) return;
+    for (auto& page : pages_) ctx_->destroyTexture(page.gpu);
+    pages_.clear();
+    cache_.clear();
+    addPage();
+}
+
+void DirectWriteTextAtlas::addPage() {
+    auto& ctx = *ctx_;
+    auto& page = pages_.emplace_back();
+    shelfX_ = shelfY_ = 1;
+    shelfH_ = 0;
+    page.pixels.assign(static_cast<size_t>(kAtlasSize) * kAtlasSize, 0u);
+    page.gpu = ctx.createTexture2D(
         kAtlasSize, kAtlasSize, DXGI_FORMAT_R8_UNORM, D3D12_RESOURCE_FLAG_NONE, 1, nullptr, L"UiGlyphAtlas");
 
-    gpuAtlas_.srvIndex = ctx.bindlessHeap().allocate();
+    page.gpu.srvIndex = ctx.bindlessHeap().allocate();
     D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
     srv.Format                  = DXGI_FORMAT_R8_UNORM;
     srv.ViewDimension           = D3D12_SRV_DIMENSION_TEXTURE2D;
     srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     srv.Texture2D.MipLevels     = 1;
-    ctx.device()->CreateShaderResourceView(gpuAtlas_.resource.Get(), &srv, ctx.bindlessHeap().cpu(gpuAtlas_.srvIndex));
+    ctx.device()->CreateShaderResourceView(page.gpu.resource.Get(), &srv, ctx.bindlessHeap().cpu(page.gpu.srvIndex));
 
-    dirty_ = true;
-    atlasUploadedOnce_ = false;
-    return true;
 }
 
 void DirectWriteTextAtlas::shutdown() {
-    if (ctx_) ctx_->destroyTexture(gpuAtlas_);
+    if (ctx_) for (auto& page : pages_) ctx_->destroyTexture(page.gpu);
+    pages_.clear();
     cache_.clear();
-    cpuAtlas_.clear();
     fontMono_.Reset();
     fontSans_.Reset();
     dwriteFactory_.Reset();
@@ -150,26 +166,23 @@ GlyphInfo DirectWriteTextAtlas::rasterizeGlyph(u32 codepoint, FontKind fontKind,
     const int bh = bounds.bottom - bounds.top;
     if (bw <= 0 || bh <= 0) return g;
 
-    // Shelf-pack into atlas (reset if full)
+    // Shelf-pack into atlas (start a new page if full)
     if (shelfX_ + static_cast<u32>(bw) + 2 >= kAtlasSize) {
         shelfX_ = 1;
         shelfY_ += shelfH_ + 2;
         shelfH_ = 0;
     }
     if (shelfY_ + static_cast<u32>(bh) + 2 >= kAtlasSize) {
-        // Clear atlas and start fresh if completely full
-        std::fill(cpuAtlas_.begin(), cpuAtlas_.end(), u8{0});
-        cache_.clear();
-        shelfX_ = 1;
-        shelfY_ = 1;
-        shelfH_ = 0;
+        addPage();
     }
+    auto& page = pages_.back();
+    g.atlasSrv = page.gpu.srvIndex;
 
     if (useClearType) {
         std::vector<u8> rgb(static_cast<size_t>(bw) * bh * 3u, 0u);
         if (SUCCEEDED(analysis->CreateAlphaTexture(DWRITE_TEXTURE_CLEARTYPE_3x1, &bounds, rgb.data(), static_cast<UINT32>(rgb.size())))) {
             for (int y = 0; y < bh; ++y) {
-                u8* dstRow = &cpuAtlas_[static_cast<size_t>(shelfY_ + y) * kAtlasSize + shelfX_];
+                u8* dstRow = &page.pixels[static_cast<size_t>(shelfY_ + y) * kAtlasSize + shelfX_];
                 const u8* srcRow = &rgb[static_cast<size_t>(y) * bw * 3u];
                 for (int x = 0; x < bw; ++x) {
                     const u32 avg = (static_cast<u32>(srcRow[x * 3 + 0]) +
@@ -183,7 +196,7 @@ GlyphInfo DirectWriteTextAtlas::rasterizeGlyph(u32 codepoint, FontKind fontKind,
         std::vector<u8> alpha(static_cast<size_t>(bw) * bh, 0u);
         if (SUCCEEDED(analysis->CreateAlphaTexture(DWRITE_TEXTURE_ALIASED_1x1, &bounds, alpha.data(), static_cast<UINT32>(alpha.size())))) {
             for (int y = 0; y < bh; ++y) {
-                std::memcpy(&cpuAtlas_[static_cast<size_t>(shelfY_ + y) * kAtlasSize + shelfX_],
+                std::memcpy(&page.pixels[static_cast<size_t>(shelfY_ + y) * kAtlasSize + shelfX_],
                             &alpha[static_cast<size_t>(y) * bw],
                             static_cast<size_t>(bw));
             }
@@ -202,7 +215,7 @@ GlyphInfo DirectWriteTextAtlas::rasterizeGlyph(u32 codepoint, FontKind fontKind,
 
     shelfX_ += static_cast<u32>(bw) + 2u;
     shelfH_ = std::max(shelfH_, static_cast<u32>(bh));
-    dirty_ = true;
+    page.dirty = true;
     return g;
 }
 
@@ -242,8 +255,11 @@ Vec2f DirectWriteTextAtlas::measureUtf8(std::string_view utf8, FontKind font, f3
 }
 
 void DirectWriteTextAtlas::syncToGpu(ID3D12GraphicsCommandList7* cmd, u32 frameIdx) {
-    if (!dirty_) return;
-    dirty_ = false;
+    for (auto& page : pages_) if (page.dirty) upload(page, cmd, frameIdx);
+}
+
+void DirectWriteTextAtlas::upload(Page& page, ID3D12GraphicsCommandList7* cmd, u32 frameIdx) {
+    page.dirty = false;
 
     const u32 rowPitch = alignUpU32(kAtlasSize, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
     const u64 bytes = static_cast<u64>(rowPitch) * kAtlasSize;
@@ -252,17 +268,17 @@ void DirectWriteTextAtlas::syncToGpu(ID3D12GraphicsCommandList7* cmd, u32 frameI
     auto* dstBytes = static_cast<u8*>(alloc.cpu);
     for (u32 y = 0; y < kAtlasSize; ++y) {
         std::memcpy(dstBytes + static_cast<size_t>(y) * rowPitch,
-                    cpuAtlas_.data() + static_cast<size_t>(y) * kAtlasSize,
+                    page.pixels.data() + static_cast<size_t>(y) * kAtlasSize,
                     kAtlasSize);
     }
 
     auto pre = gpu::Dx12Context::makeTextureBarrier(
-        gpuAtlas_.resource.Get(),
+        page.gpu.resource.Get(),
         D3D12_BARRIER_SYNC_PIXEL_SHADING,
         D3D12_BARRIER_SYNC_COPY,
-        atlasUploadedOnce_ ? D3D12_BARRIER_ACCESS_SHADER_RESOURCE : D3D12_BARRIER_ACCESS_COMMON,
+        page.uploaded ? D3D12_BARRIER_ACCESS_SHADER_RESOURCE : D3D12_BARRIER_ACCESS_COMMON,
         D3D12_BARRIER_ACCESS_COPY_DEST,
-        atlasUploadedOnce_ ? D3D12_BARRIER_LAYOUT_SHADER_RESOURCE : D3D12_BARRIER_LAYOUT_COMMON,
+        page.uploaded ? D3D12_BARRIER_LAYOUT_SHADER_RESOURCE : D3D12_BARRIER_LAYOUT_COMMON,
         D3D12_BARRIER_LAYOUT_COPY_DEST);
     gpu::Dx12Context::emitBarriers(cmd, {}, {&pre, 1});
 
@@ -277,14 +293,14 @@ void DirectWriteTextAtlas::syncToGpu(ID3D12GraphicsCommandList7* cmd, u32 frameI
     src.PlacedFootprint.Footprint.RowPitch = rowPitch;
 
     D3D12_TEXTURE_COPY_LOCATION dst{};
-    dst.pResource        = gpuAtlas_.resource.Get();
+    dst.pResource        = page.gpu.resource.Get();
     dst.Type             = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     dst.SubresourceIndex = 0;
 
     cmd->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
 
     auto post = gpu::Dx12Context::makeTextureBarrier(
-        gpuAtlas_.resource.Get(),
+        page.gpu.resource.Get(),
         D3D12_BARRIER_SYNC_COPY,
         D3D12_BARRIER_SYNC_PIXEL_SHADING,
         D3D12_BARRIER_ACCESS_COPY_DEST,
@@ -292,7 +308,7 @@ void DirectWriteTextAtlas::syncToGpu(ID3D12GraphicsCommandList7* cmd, u32 frameI
         D3D12_BARRIER_LAYOUT_COPY_DEST,
         D3D12_BARRIER_LAYOUT_SHADER_RESOURCE);
     gpu::Dx12Context::emitBarriers(cmd, {}, {&post, 1});
-    atlasUploadedOnce_ = true;
+    page.uploaded = true;
 }
 
 } // namespace frame::ui

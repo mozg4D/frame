@@ -2,6 +2,10 @@
 
 #include "core/types.hpp"
 
+#include <condition_variable>
+#include <future>
+#include <functional>
+#include <thread>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -48,6 +52,15 @@ private:
     bool openMediaFoundation(const std::filesystem::path& path, std::string* outError);
     bool openStreamingAvi(const std::filesystem::path& path, std::string* outError);
     void releaseMf();
+    bool writeMediaFrame();
+    bool onEncoder(std::function<bool()> job);
+    void stopEncoder();
+
+    std::mutex mutex_;
+    std::condition_variable available_;
+    std::packaged_task<bool()> pending_;
+    std::thread encoder_;
+    bool stopping_ = false;
 
     bool                  open_        = false;
     bool                  aviFallback_ = false;

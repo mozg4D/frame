@@ -145,6 +145,13 @@ add_library(frame_scene STATIC
     src/scene/animation.cpp
     src/scene/morph_physics.cpp
     src/scene/scene_store.cpp
+    src/scene/scene_store_helpers.cpp
+    src/scene/scene_properties.cpp
+    src/scene/scene_hierarchy.cpp
+    src/scene/scene_history.cpp
+    src/scene/scene_evaluation.cpp
+    src/scene/scene_instances.cpp
+    src/scene/scene_programs.cpp
     src/scene/viewport_camera.cpp
 )
 target_include_directories(frame_scene PUBLIC src)
@@ -152,6 +159,7 @@ target_link_libraries(frame_scene PUBLIC frame_core frame_geometry)
 
 add_library(frame_io STATIC
     src/io/extra_io.cpp
+    src/platform/executable_path_win32.cpp
     src/io/file_instance.cpp
     src/io/gltf_io.cpp
     src/io/hash_codec.cpp
@@ -166,6 +174,12 @@ add_library(frame_editor STATIC
     src/editor/command_bus.cpp
     src/editor/frame_ai_bridge.cpp
     src/editor/frame_ai_tools.cpp
+    src/editor/frame_ai_values.cpp
+    src/editor/frame_ai_editing.cpp
+    src/editor/frame_ai_materials.cpp
+    src/editor/frame_ai_animation.cpp
+    src/editor/frame_ai_views.cpp
+    src/editor/frame_ai_collaboration.cpp
     src/editor/plugin_host.cpp
     src/editor/transform_gizmo.cpp
     src/editor/selection_tools.cpp
@@ -232,6 +246,10 @@ endif()
 
 add_library(frame_ui STATIC
     src/ui/editor_ui.cpp
+    src/ui/editor_ui_helpers.cpp
+    src/ui/editor_ui_fields.cpp
+    src/ui/editor_ui_frame.cpp
+    src/ui/editor_ui_windows.cpp
     src/ui/scene_control_host.cpp
     src/ui/svg_icon_atlas.cpp
     src/ui/text_atlas.cpp
@@ -434,6 +452,8 @@ endif()
 
 add_executable(frame_native
     src/app_frame/main.cpp
+    src/app_frame/viewport_bounds.cpp
+    src/app_frame/viewport_picking.cpp
     ${FRAME_NATIVE_RC_SRC}
 )
 if(TARGET frame_bundle_gen)
@@ -478,6 +498,7 @@ add_executable(frame_tests
     src/tests/core_coverage_combinations.cpp
     src/tests/surface_coverage.cpp
 )
+target_compile_options(frame_tests PRIVATE /bigobj)
 target_link_libraries(frame_tests PRIVATE
     frame_core
     frame_scene

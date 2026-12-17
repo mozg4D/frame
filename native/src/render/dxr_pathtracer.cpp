@@ -635,6 +635,7 @@ bool DxrPathTracer::render(ID3D12GraphicsCommandList7* cmd,
 
     // 6. Final AgX Tonemap + Modeling Overlays (Render+Wire, Selection/Hover Rim, World Grid) -> vpTargets.colorTex
     {
+        vpTargets.initializeColor(cmd);
         D3D12_TEXTURE_BARRIER preRes[3]{
             gpu::Dx12Context::makeTextureBarrier(vpTargets.visBuf.resource.Get(),   D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
             gpu::Dx12Context::makeTextureBarrier(vpTargets.depthBuf.resource.Get(), D3D12_BARRIER_SYNC_DEPTH_STENCIL, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),

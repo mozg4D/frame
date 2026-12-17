@@ -1,0 +1,327 @@
+#pragma once
+
+#include "core/job_system.hpp"
+#include "core/math.hpp"
+#include "core/types.hpp"
+#include "core/utf8_path.hpp"
+#include "editor/command_bus.hpp"
+#include "editor/frame_ai_bridge.hpp"
+#include "editor/plugin_host.hpp"
+#include "editor/selection_tools.hpp"
+#include "editor/transform_gizmo.hpp"
+#include "geometry/cad_generators.hpp"
+#include "geometry/canonical_mesh.hpp"
+#include "geometry/frame_parametric.hpp"
+#include "geometry/mesh_boolean.hpp"
+#include "geometry/mesh_edit.hpp"
+#include "geometry/mesh_unite.hpp"
+#include "geometry/primitives.hpp"
+#include "geometry/procedural_plants.hpp"
+#include "geometry/quad_spline_patch.hpp"
+#include "geometry/retopology.hpp"
+#include "geometry/spline_edit.hpp"
+#include "geometry/spline_patch.hpp"
+#include "geometry/uv_tools.hpp"
+#include "gpu/dx12_context.hpp"
+#include "gpu/embedded_bundle.hpp"
+#include "gpu/streamline_bridge.hpp"
+#include "gpu/win32_window.hpp"
+#include "io/extra_io.hpp"
+#include "io/file_instance.hpp"
+#include "io/gltf_io.hpp"
+#include "io/hash_codec.hpp"
+#include "io/mesh_io.hpp"
+#include "io/player_overlay.hpp"
+#include "io/step_io.hpp"
+#include "render/dxr_pathtracer.hpp"
+#include "render/gpu_quad_patch.hpp"
+#include "render/gpu_spline_patch.hpp"
+#include "render/material_system.hpp"
+#include "render/mp4_video_writer.hpp"
+#include "render/visbuf_renderer.hpp"
+#include "scene/scene_store.hpp"
+#include "scene/viewport_camera.hpp"
+#include "ui/editor_ui.hpp"
+#include "ui/scene_control_host.hpp"
+#include "ui/ui_renderer.hpp"
+#include "ui/yoga_ui.hpp"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cctype>
+#include <cmath>
+#include <condition_variable>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <functional>
+#include <iostream>
+#include <fstream>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace frame::app {
+
+struct SceneAssets {
+    std::vector<CanonicalMesh>    canonical;
+    std::vector<MeshletizedMesh>  meshlets;
+    std::vector<BoundingSphere4f> spheres;
+    std::vector<u8>               slotAlive;
+    std::vector<u32>              freeSlots; // Sorted descending so back() pops lowest free index
+
+    void clear() {
+        canonical.clear();
+        meshlets.clear();
+        spheres.clear();
+        slotAlive.clear();
+        freeSlots.clear();
+    }
+
+    void syncAppendedFromCanonical() {
+        if (canonical.size() < meshlets.size()) {
+            meshlets.resize(canonical.size());
+            spheres.resize(canonical.size());
+            slotAlive.resize(canonical.size());
+            std::erase_if(freeSlots, [&](u32 idx) { return idx >= canonical.size(); });
+        }
+        while (slotAlive.size() < canonical.size()) slotAlive.push_back(1u);
+        while (spheres.size() < canonical.size())   spheres.push_back(canonical[spheres.size()].sphere);
+        while (meshlets.size() < canonical.size()) {
+            const u32 idx = static_cast<u32>(meshlets.size());
+            meshlets.push_back(buildMeshlets(canonical[idx]));
+        }
+    }
+
+    u32 addMesh(CanonicalMesh cm) {
+        syncAppendedFromCanonical();
+        while (!freeSlots.empty()) {
+            const u32 idx = freeSlots.back();
+            freeSlots.pop_back();
+            if (idx < canonical.size() && idx < slotAlive.size() && slotAlive[idx] == 0u) {
+                spheres[idx]   = cm.sphere;
+                meshlets[idx]  = buildMeshlets(cm);
+                canonical[idx] = std::move(cm);
+                slotAlive[idx] = 1u;
+                return idx;
+            }
+        }
+        const u32 idx = static_cast<u32>(canonical.size());
+        spheres.push_back(cm.sphere);
+        meshlets.push_back(buildMeshlets(cm));
+        canonical.push_back(std::move(cm));
+        slotAlive.push_back(1u);
+        return idx;
+    }
+
+    void rebuildMesh(u32 idx) {
+        syncAppendedFromCanonical();
+        if (idx >= canonical.size()) return;
+        slotAlive[idx] = 1u;
+        spheres[idx]   = canonical[idx].sphere;
+        meshlets[idx]  = buildMeshlets(canonical[idx]);
+    }
+
+    u32 collectGarbage(const SceneStore& scene,
+                       std::vector<u8>& outRefMask,
+                       std::vector<u8>& outLiveMask) {
+        syncAppendedFromCanonical();
+        const u32 n = static_cast<u32>(canonical.size());
+        scene.collectReferencedMeshSlots(n, outRefMask);
+        scene.collectLiveMeshSlots(n, outLiveMask);
+        u32 reclaimed = 0u;
+        for (u32 i = 0; i < n; ++i) {
+            if (outRefMask[i] == 0u) {
+                if (slotAlive[i] != 0u || !canonical[i].positions.empty() || !meshlets[i].vertices.empty()) {
+                    canonical[i] = CanonicalMesh{};
+                    meshlets[i]  = MeshletizedMesh{};
+                    spheres[i]   = {};
+                    slotAlive[i] = 0u;
+                    ++reclaimed;
+                }
+            } else {
+                slotAlive[i] = 1u;
+                if (outLiveMask[i] != 0u && meshlets[i].vertices.empty() && !canonical[i].positions.empty()) {
+                    spheres[i]  = canonical[i].sphere;
+                    meshlets[i] = buildMeshlets(canonical[i]);
+                }
+            }
+        }
+        u32 newSize = n;
+        while (newSize > 0u && slotAlive[newSize - 1u] == 0u) {
+            --newSize;
+        }
+        if (newSize < n) {
+            canonical.resize(newSize);
+            meshlets.resize(newSize);
+            spheres.resize(newSize);
+            slotAlive.resize(newSize);
+            outRefMask.resize(newSize);
+            outLiveMask.resize(newSize);
+        }
+        freeSlots.clear();
+        for (u32 idx = newSize; idx > 0u; --idx) {
+            if (slotAlive[idx - 1u] == 0u) freeSlots.push_back(idx - 1u);
+        }
+        return reclaimed;
+    }
+};
+
+struct ViewportPane {
+    ViewportCamera          cam{ViewKind::Perspective};
+    render::ViewportTargets targets;
+    Vec4f                   rectPx{};
+    render::ShadingMode     shadingMode = render::ShadingMode::SolidIsoparms;
+};
+
+struct MeshComponentHover {
+    bool               valid       = false;
+    EntityId           owner       = EntityId::invalid();
+    u32                logicalVert = kInvalidU32;
+    mesh_edit::EdgeKey edge{};
+    u32                triIndex    = kInvalidU32;
+    void clear() { *this = {}; }
+};
+
+struct SplineControlHover {
+    bool                        valid         = false;
+    EntityId                    owner         = EntityId::invalid();
+    spline_edit::SplinePickKind kind          = spline_edit::SplinePickKind::None;
+    u32                         index         = kInvalidU32;
+    bool                        handleIsStart = false;
+    u32                         patchCellId   = kInvalidU32;
+    void clear() { *this = {}; }
+};
+
+std::string lowerExtension(const std::filesystem::path& p);
+void buildDefaultPrimitiveAssets(SceneAssets& assets);
+void populateStressScene(SceneStore& scene,
+                         SceneAssets& assets,
+                         render::VisBufRenderer& renderer,
+                         u32 targetCount,
+                         JobSystem& jobs);
+void writeBmpRgba(const std::filesystem::path& path, u32 w, u32 h, const std::vector<u8>& rgba);
+void offsetDrawList(editor::GizmoDrawList& dl, f32 ox, f32 oy);
+u64 computeComponentPivotSelectionSig(mesh_edit::EditMode editMode,
+                                      u64 selRev,
+                                      EntityId splineOwner,
+                                      const spline_edit::SplineSelection& splineSel,
+                                      EntityId compOwner,
+                                      const mesh_edit::ComponentSelection& compSel);
+bool computeEntityTightWorldAabb(const SceneStore& scene,
+                                 const SceneAssets& assets,
+                                 EntityId rootId,
+                                 const ViewportCamera& cam,
+                                 u32 paneH,
+                                 Vec3d& outLo,
+                                 Vec3d& outHi);
+void appendProjectedBoundsFlashBox(Vec3d lo,
+                                   Vec3d hi,
+                                   const ViewportCamera& cam,
+                                   Vec4f paneRectPx,
+                                   f32 uiScale,
+                                   u8 alphaByte,
+                                   editor::GizmoDrawList& out);
+void appendSelectionBoundsFlashForPane(const SceneStore& scene,
+                                       const SceneAssets& assets,
+                                       const ViewportCamera& cam,
+                                       Vec4f paneRectPx,
+                                       f32 uiScale,
+                                       u8 alphaByte,
+                                       editor::GizmoDrawList& out);
+bool computeSelectionOrSceneBounds(const SceneStore& scene, Aabb3f& outBox);
+void frameSelectionOrScene(const SceneStore& scene, ViewportCamera& cam);
+void frameAllPanes(const SceneStore& scene, std::array<ViewportPane, 4>& panes);
+bool rayTriangleHitLocalDist(Vec3d ro, Vec3d rd, Vec3d a, Vec3d b, Vec3d c, f64& outT);
+bool isLocalPointOccludedByOwnMesh(const CanonicalMesh& cm,
+                                   const Mat4d& world,
+                                   const Mat4d& invWorld,
+                                   const ViewportCamera& cam,
+                                   Vec3d localTarget,
+                                   u32 skipLogicalVertA,
+                                   u32 skipLogicalVertB,
+                                   const mesh_edit::LogicalMeshTopology* topo);
+MeshComponentHover pickMeshComponentScreen(const SceneStore& scene,
+                                           const SceneAssets& assets,
+                                           EntityId compOwner,
+                                           const mesh_edit::LogicalMeshTopology& topo,
+                                           mesh_edit::EditMode editMode,
+                                           const ViewportCamera& cam,
+                                           u32 paneW,
+                                           u32 paneH,
+                                           f32 uiScale,
+                                           f32 lx,
+                                           f32 ly,
+                                           bool hasSurfacePick,
+                                           const render::PickResultCpu& pk,
+                                           bool checkOcclusion);
+EntityId pickEdgeOnOrWireMeshEntity(const SceneStore& scene,
+                                    const SceneAssets& assets,
+                                    const ViewportCamera& cam,
+                                    u32 paneW,
+                                    u32 paneH,
+                                    f32 uiScale,
+                                    f32 lx,
+                                    f32 ly,
+                                    bool edgeOnOnly = false,
+                                    ActiveSymmetryOccurrence* outSymOcc = nullptr);
+void buildComponentOverlay(const SceneStore& scene,
+                           const SceneAssets& assets,
+                           EntityId ownerId,
+                           const mesh_edit::LogicalMeshTopology& topo,
+                           const mesh_edit::ComponentSelection& sel,
+                           mesh_edit::EditMode mode,
+                           const ViewportCamera& cam,
+                           u32 paneW,
+                           u32 paneH,
+                           f32 uiScale,
+                           bool softSel,
+                           f32 softRadius,
+                           editor::GizmoDrawList& out,
+                           const MeshComponentHover* hover = nullptr,
+                           std::span<const mesh_edit::EdgeKey> toolHighlightEdges = {});
+bool isConsumedGeneratorChildSpline(const SceneStore& scene, u32 slot, bool allowWhenGeneratorSelected);
+bool pickVisibleSplineWorldPoint(const SceneStore& scene,
+                                        const ViewportCamera& cam,
+                                        u32 viewW,
+                                        u32 viewH,
+                                        f32 lx,
+                                        f32 ly,
+                                        f32 uiScale,
+                                        Vec3d& outWorldPos,
+                                        f32* outViewDepth = nullptr,
+                                        EntityId* outEntity = nullptr);
+void collectMarqueeVisibleSplines(const SceneStore& scene,
+                                  const ViewportCamera& cam,
+                                  u32 viewW,
+                                  u32 viewH,
+                                  f32 rx0,
+                                  f32 ry0,
+                                  f32 rx1,
+                                  f32 ry1,
+                                  std::vector<EntityId>& ioHits);
+void collectWorldSplineLines(const SceneStore& scene,
+                             Vec3d gpuOrigin,
+                             render::ShadingMode mode,
+                             EntityId splineSelOwner,
+                             const spline_edit::SplineSelection& splineSel,
+                             std::vector<render::WorldLineVertex>& outLines);
+void appendSplineAndMotionOverlays(const SceneStore& scene,
+                                   const SceneAssets& assets,
+                                   EntityId splineSelOwner,
+                                   const spline_edit::SplineSelection& splineSel,
+                                   mesh_edit::EditMode editMode,
+                                   const ViewportCamera& cam,
+                                   u32 paneW,
+                                   u32 paneH,
+                                   f32 uiScale,
+                                   editor::GizmoDrawList& out,
+                                   const SplineControlHover* spHover = nullptr,
+                                   EntityId drawEntity = EntityId::invalid(),
+                                   u32 drawLastVert = kInvalidU32,
+                                   const Vec3d* drawPendingOutHandle = nullptr);
+
+} // namespace frame::app

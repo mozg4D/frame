@@ -146,6 +146,7 @@ void ViewportTargets::destroy(gpu::Dx12Context& ctx) {
     ctx.destroyTexture(wireDepthBuf);
     ctx.destroyTexture(hizTex);
     ctx.destroyTexture(colorTex);
+    colorInitialized = false;
     ctx.destroyTexture(motionTex);
     ctx.destroyTexture(wboitAccum);
     ctx.destroyTexture(wboitReveal);
@@ -1493,11 +1494,14 @@ void VisBufRenderer::syncLights(ID3D12GraphicsCommandList7* cmd,
 }
 
 void VisBufRenderer::copyColorRegion(ID3D12GraphicsCommandList7* cmd,
-                                     ID3D12Resource* dstTex,
+                                     ViewportTargets& destination,
                                      u32 dstX,
                                      u32 dstY,
                                      ViewportTargets& srcPane) {
+    auto* dstTex = destination.colorTex.resource.Get();
     if (!dstTex || !srcPane.colorTex.valid()) return;
+    // Partial pane copies do not initialize an entire placed render target.
+    destination.initializeColor(cmd);
     D3D12_TEXTURE_BARRIER pre[2]{
         gpu::Dx12Context::makeTextureBarrier(
             srcPane.colorTex.resource.Get(),
@@ -1608,6 +1612,7 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
                                     bool writePickAndStats,
                                     const RenderViewportOptions& opts) {
     if (targets.width == 0 || targets.height == 0 || !instancesBuf_.valid()) return;
+    targets.initializeColor(cmd);
 
     auto& prof = ctx_->profiler();
     refreshSceneActiveFlags(materials);

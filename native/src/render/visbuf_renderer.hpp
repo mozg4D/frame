@@ -122,6 +122,16 @@ struct ViewportTargets {
 
     bool hizValid    = false;
     bool visBufValid = false;
+    bool colorInitialized = false;
+
+    // A placed RTV needs an explicit initialization even if the first
+    // shading dispatch will overwrite every pixel through its UAV.
+    void initializeColor(ID3D12GraphicsCommandList7* cmd) {
+        if (!colorInitialized) {
+            cmd->DiscardResource(colorTex.resource.Get(), nullptr);
+            colorInitialized = true;
+        }
+    }
 
     void resize(gpu::Dx12Context& ctx, u32 w, u32 h);
     void ensureWboitTargets(gpu::Dx12Context& ctx);
@@ -219,9 +229,9 @@ public:
                         bool writePickAndStats = true,
                         const RenderViewportOptions& opts = {});
 
-    // Copies a pane's `colorTex` into a quadrant `(dstX, dstY)` of `dstTex` (both in RENDER_TARGET layout).
+    // Copies a pane's `colorTex` into a quadrant `(dstX, dstY)` of `destination` (both in RENDER_TARGET layout).
     static void copyColorRegion(ID3D12GraphicsCommandList7* cmd,
-                                ID3D12Resource* dstTex,
+                                ViewportTargets& destination,
                                 u32 dstX,
                                 u32 dstY,
                                 ViewportTargets& srcPane);

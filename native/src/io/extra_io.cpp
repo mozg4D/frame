@@ -7,6 +7,9 @@
 #include "io/hash_codec.hpp"
 #ifndef __EMSCRIPTEN__
 #include "io/player_overlay.hpp"
+#ifdef _WIN32
+#include "platform/executable_path.hpp"
+#endif
 #endif
 #include "io/step_io.hpp"
 
@@ -26,16 +29,6 @@
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
-
-#if defined(_WIN32) && !defined(__EMSCRIPTEN__)
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#endif
 
 namespace frame::io {
 
@@ -3280,10 +3273,8 @@ bool exportSceneToHtmlPlayerBytes(const SceneStore& scene, std::span<const Canon
     };
 #if defined(_WIN32)
     {
-        wchar_t exeBuf[MAX_PATH * 4]{};
-        const DWORD n = GetModuleFileNameW(nullptr, exeBuf, static_cast<DWORD>(std::size(exeBuf)));
-        if (n > 0 && n < std::size(exeBuf)) {
-            selfExePath = std::filesystem::path(exeBuf);
+        selfExePath = platform::executablePath();
+        if (!selfExePath.empty()) {
             const std::filesystem::path exeDir = selfExePath.parent_path();
             templateCandidates.push_back(exeDir / "index.html");
             templateCandidates.push_back(exeDir / ".." / "index.html");

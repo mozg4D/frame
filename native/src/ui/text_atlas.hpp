@@ -20,6 +20,7 @@ enum class FontKind : u8 {
 };
 
 struct GlyphInfo {
+    u32 atlasSrv = kInvalidU32;
     f32 u0 = 0.0f, v0 = 0.0f, u1 = 0.0f, v1 = 0.0f;
     f32 bearingX = 0.0f;
     f32 bearingY = 0.0f;
@@ -50,7 +51,8 @@ public:
     // Uploads dirty atlas bytes to GPU texture if any new glyphs were rasterized this frame
     void syncToGpu(ID3D12GraphicsCommandList7* cmd, u32 frameIdx);
 
-    u32 atlasSrvIndex() const { return gpuAtlas_.srvIndex; }
+    void beginFrame();
+    u32 atlasSrvIndex() const { return pages_.front().gpu.srvIndex; }
 
     // Decodes next UTF-8 codepoint
     static u32 nextUtf8(std::string_view s, size_t& pos);
@@ -79,13 +81,18 @@ private:
     gpu::ComPtr<IDWriteFontFace>   fontSans_;
     gpu::ComPtr<IDWriteFontFace>   fontMono_;
 
-    gpu::GpuTexture                gpuAtlas_;
-    std::vector<u8>                cpuAtlas_;
+    struct Page {
+        gpu::GpuTexture gpu;
+        std::vector<u8> pixels;
+        bool dirty = true;
+        bool uploaded = false;
+    };
+    std::vector<Page> pages_;
+    void addPage();
+    void upload(Page& page, ID3D12GraphicsCommandList7* cmd, u32 frameIdx);
     u32                            shelfX_ = 1;
     u32                            shelfY_ = 1;
     u32                            shelfH_ = 0;
-    bool                           dirty_  = true;
-    bool                           atlasUploadedOnce_ = false;
 
     std::unordered_map<GlyphKey, GlyphInfo, GlyphKeyHash> cache_;
 };
