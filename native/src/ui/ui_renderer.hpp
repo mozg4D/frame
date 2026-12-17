@@ -32,7 +32,7 @@ static_assert(sizeof(GpuUiQuad) == 80);
 
 class UiRenderer {
 public:
-    static constexpr u32 kMaxQuads = 24576;
+    static constexpr u32 kInitialQuads = 24576;
 
     bool init(gpu::Dx12Context& ctx, const std::filesystem::path& shaderDir);
     void shutdown();

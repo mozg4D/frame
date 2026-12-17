@@ -14,6 +14,7 @@
 #endif
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -76,14 +77,19 @@ std::string jsonEsc(std::string_view s) {
     return out;
 }
 
-const char* entityKindToCanonicalType(EntityKind k) {
+const char* entityKindToCanonicalType(const SceneStore& scene, u32 slot) {
+    const auto id = scene.entityIds()[slot];
+    const auto k = scene.kinds()[slot];
     switch (k) {
     case EntityKind::Group:       return "group";
     case EntityKind::Mesh:        return "mesh";
     case EntityKind::Instance:    return "instance";
     case EntityKind::Symmetry:    return "symmetry";
     case EntityKind::Cloner:      return "cloner";
-    case EntityKind::Light:       return "infinite";
+    case EntityKind::Light: {
+        const auto* light = scene.lightParams(id);
+        return light && light->kind == LightKind::Point ? "point" : "infinite";
+    }
     case EntityKind::Camera:      return "render";
     case EntityKind::Target:      return "target";
     case EntityKind::Spline:      return "spline";
@@ -93,10 +99,16 @@ const char* entityKindToCanonicalType(EntityKind k) {
     case EntityKind::Sweep:       return "sweep";
     case EntityKind::Boolean:     return "boolean";
     case EntityKind::Unite:       return "unite";
-    case EntityKind::ParamSolid:  return "cube";
-    case EntityKind::ParamSpline: return "circle";
+    case EntityKind::ParamSolid:
+        if (const auto* desc = scene.paramSolidDesc(id)) return splineShapeTypeName(desc->shape);
+        return "cube";
+    case EntityKind::ParamSpline:
+        if (const auto* desc = scene.paramSplineDesc(id)) return splineShapeTypeName(desc->shape);
+        return "circle";
     case EntityKind::Plant:       return "tree";
-    case EntityKind::StockAsset:  return "car";
+    case EntityKind::StockAsset:
+        if (const auto* asset = scene.stockAssetParams(id)) return asset->kind.c_str();
+        return "car";
     }
     return "group";
 }
@@ -145,17 +157,31 @@ bool parseSimpleJson(std::string_view src, SimpleJson& out) {
                 case 'r':  dst.push_back('\r'); break;
                 case 't':  dst.push_back('\t'); break;
                 case 'u': {
-                    if (p + 4 > src.size()) return false;
+                    const auto readUnit = [&](unsigned& code) {
+                        if (p + 4 > src.size()) return false;
+                        for (int k = 0; k < 4; ++k) {
+                            const char h = src[p++];
+                            code <<= 4;
+                            if (h >= '0' && h <= '9') code |= static_cast<unsigned>(h - '0');
+                            else if (h >= 'a' && h <= 'f') code |= static_cast<unsigned>(10 + h - 'a');
+                            else if (h >= 'A' && h <= 'F') code |= static_cast<unsigned>(10 + h - 'A');
+                            else return false;
+                        }
+                        return true;
+                    };
                     unsigned code = 0;
-                    for (int k = 0; k < 4; ++k) {
-                        const char h = src[p++];
-                        code <<= 4;
-                        if (h >= '0' && h <= '9') code |= static_cast<unsigned>(h - '0');
-                        else if (h >= 'a' && h <= 'f') code |= static_cast<unsigned>(10 + h - 'a');
-                        else if (h >= 'A' && h <= 'F') code |= static_cast<unsigned>(10 + h - 'A');
-                        else return false;
-                    }
-                    if (code < 0x80u) dst.push_back(static_cast<char>(code));
+                    if (!readUnit(code)) return false;
+                    if (code >= 0xD800 && code <= 0xDFFF) {
+                        if (code >= 0xDC00 || src.substr(p, 2) != "\\u") return false;
+                        p += 2;
+                        unsigned low = 0;
+                        if (!readUnit(low) || low < 0xDC00 || low > 0xDFFF) return false;
+                        code = 0x10000 + ((code - 0xD800) << 10) + low - 0xDC00;
+                        dst.push_back(static_cast<char>(0xF0 | (code >> 18)));
+                        dst.push_back(static_cast<char>(0x80 | ((code >> 12) & 63)));
+                        dst.push_back(static_cast<char>(0x80 | ((code >> 6) & 63)));
+                        dst.push_back(static_cast<char>(0x80 | (code & 63)));
+                    } else if (code < 0x80u) dst.push_back(static_cast<char>(code));
                     else if (code < 0x800u) {
                         dst.push_back(static_cast<char>(0xC0u | (code >> 6)));
                         dst.push_back(static_cast<char>(0x80u | (code & 0x3Fu)));
@@ -244,18 +270,18 @@ bool parseSimpleJson(std::string_view src, SimpleJson& out) {
         if (src.substr(p, 5) == "false") { p += 5; v.kind = SimpleJson::Kind::Bool; v.bVal = false; v.rawSlice = "false"; return true; }
         if (src.substr(p, 4) == "null")  { p += 4; v.kind = SimpleJson::Kind::Null; v.rawSlice = "null"; return true; }
         if (c == '-' || (c >= '0' && c <= '9')) {
-            char* endPtr = nullptr;
-            std::string tmp(src.substr(p, std::min<size_t>(64u, src.size() - p)));
-            v.nVal = std::strtod(tmp.c_str(), &endPtr);
-            if (!endPtr || endPtr == tmp.c_str()) return false;
-            p += static_cast<size_t>(endPtr - tmp.c_str());
+            const auto [end, ec] = std::from_chars(src.data()+p, src.data()+src.size(), v.nVal);
+            if (ec != std::errc{} || !std::isfinite(v.nVal)) return false;
+            p = static_cast<size_t>(end - src.data());
             v.kind = SimpleJson::Kind::Number;
             v.rawSlice = std::string(src.substr(startPos, p - startPos));
             return true;
         }
         return false;
     };
-    return parseVal(parseVal, out, 0);
+    if (!parseVal(parseVal, out, 0)) return false;
+    skipWs();
+    return p == src.size();
 }
 
 bool recordIsReadySceneControl(const AuthorRecord& r, bool& outIsAnyProgram) {
@@ -2272,15 +2298,14 @@ void pumpOwnerSendMessagesIfSameThread(HWND owner) {
     if (!owner) return;
     if (GetWindowThreadProcessId(owner, nullptr) != GetCurrentThreadId()) return;
     MSG msg{};
-    // Dispatches queued cross-thread SendMessages (e.g. CreateWindowExW / ShowWindow / DestroyWindow
-    // on owned WebView2 overlay windows) without removing or reordering posted input messages.
+    // Dispatch pending system messages without consuming posted input.
     PeekMessageW(&msg, nullptr, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
 }
 
 void SceneControlHost::shutdown() {
     if (!threadStarted_.exchange(false, std::memory_order_acq_rel)) return;
-    stopRequested_.store(true, std::memory_order_release);
-    if (HWND h = hwnd_.load(std::memory_order_acquire)) {
+    stopRequested_.store(true, std::memory_order_seq_cst);
+    if (HWND h = hwnd_.load(std::memory_order_seq_cst)) {
         PostMessageW(h, kWmShutdown, 0, 0);
     }
     if (staThread_.joinable()) {
@@ -2345,9 +2370,9 @@ void SceneControlHost::staThreadMain(HWND ownerHwnd, bool showInitially) {
 
     static constexpr wchar_t kClassName[]        = L"FrameSceneControlWebView2Wnd";
     static constexpr wchar_t kSurfaceClassName[] = L"FrameSceneControlSurfaceWnd";
-    static std::atomic<bool> classRegistered{false};
+    static std::once_flag classRegistered;
     HINSTANCE hInst = GetModuleHandleW(nullptr);
-    if (!classRegistered.exchange(true)) {
+    std::call_once(classRegistered, [hInst] {
         WNDCLASSEXW wc{};
         wc.cbSize        = sizeof(wc);
         wc.style         = CS_HREDRAW | CS_VREDRAW;
@@ -2367,18 +2392,20 @@ void SceneControlHost::staThreadMain(HWND ownerHwnd, bool showInitially) {
         swc.hbrBackground = nullptr;
         swc.lpszClassName = kSurfaceClassName;
         RegisterClassExW(&swc);
-    }
+    });
 
     ownerHwnd_.store(ownerHwnd, std::memory_order_release);
     const UINT dpi = ownerHwnd ? GetDpiForWindow(ownerHwnd) : 96u;
     const int winW = MulDiv(420, static_cast<int>(dpi), 96);
     const int winH = MulDiv(520, static_cast<int>(dpi), 96);
 
+    // The render thread can be waiting on a GPU fence. Never join its input queue
+    // via Win32 ownership. Overlay placement uses the published host metrics.
     HWND hwnd = CreateWindowExW(
         0, kClassName, L"Scene Control | Frame",
         WS_OVERLAPPEDWINDOW,
         CW_USEDEFAULT, CW_USEDEFAULT, winW, winH,
-        ownerHwnd, nullptr, hInst, nullptr);
+        nullptr, nullptr, hInst, nullptr);
     if (!hwnd) {
         {
             std::lock_guard<std::mutex> lk(stateMutex_);
@@ -2502,7 +2529,15 @@ void SceneControlHost::staThreadMain(HWND ownerHwnd, bool showInitially) {
     };
 
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&st));
-    hwnd_.store(hwnd, std::memory_order_release);
+    hwnd_.store(hwnd, std::memory_order_seq_cst);
+    // shutdown() can race window creation, before an HWND can receive a post.
+    if (stopRequested_.load(std::memory_order_seq_cst)) {
+        DestroyWindow(hwnd);
+        hwnd_.store(nullptr, std::memory_order_release);
+        ownerHwnd_.store(nullptr, std::memory_order_release);
+        if (didCoInit) CoUninitialize();
+        return;
+    }
 
     if (showInitially) {
         ShowWindow(hwnd, SW_SHOW);
@@ -2522,6 +2557,21 @@ void SceneControlHost::staThreadMain(HWND ownerHwnd, bool showInitially) {
     }
     std::error_code ec;
     std::filesystem::create_directories(userDataDir, ec);
+    // Reuse idle profile directories across launches. Concurrent hosts hold
+    // exclusive leases so their shell files and browser state cannot collide.
+    HANDLE lease = INVALID_HANDLE_VALUE;
+    for (unsigned slot = 0; ; ++slot) {
+        const auto path = std::filesystem::path(userDataDir) / (L"host-" + std::to_wstring(slot));
+        std::filesystem::create_directories(path, ec);
+        if (!ec) {
+            lease = CreateFileW((path / L"session.lock").c_str(), GENERIC_WRITE, 0, nullptr,
+                                OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (lease != INVALID_HANDLE_VALUE) { userDataDir = path.wstring(); break; }
+            if (GetLastError() == ERROR_SHARING_VIOLATION) continue;
+        }
+        userDataDir += L"\\host-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetCurrentThreadId());
+        break;
+    }
     const std::filesystem::path shellDir = std::filesystem::path(userDataDir) / L"shell";
     std::filesystem::create_directories(shellDir, ec);
     st.shellDir = shellDir;
@@ -2715,7 +2765,7 @@ void SceneControlHost::staThreadMain(HWND ownerHwnd, bool showInitially) {
                         L"",
                         WS_POPUP | WS_CLIPSIBLINGS,
                         sx, sy, sw, sh,
-                        st.ownerHwnd, nullptr, hInst, nullptr);
+                        nullptr, nullptr, hInst, nullptr);
                 } else {
                     const DWORD style = surf->resizable
                         ? WS_OVERLAPPEDWINDOW
@@ -2733,7 +2783,7 @@ void SceneControlHost::staThreadMain(HWND ownerHwnd, bool showInitially) {
                         wtitle.c_str(),
                         style,
                         px, py, pw, ph,
-                        st.ownerHwnd, nullptr, hInst, nullptr);
+                        nullptr, nullptr, hInst, nullptr);
                     if (childHwnd) applyDarkChrome(childHwnd);
                 }
                 if (!childHwnd) return S_OK;
@@ -3128,6 +3178,7 @@ void SceneControlHost::staThreadMain(HWND ownerHwnd, bool showInitially) {
     }
     st.webview.Reset();
     st.env.Reset();
+    if (lease != INVALID_HANDLE_VALUE) CloseHandle(lease);
     hwnd_.store(nullptr, std::memory_order_release);
     ownerHwnd_.store(nullptr, std::memory_order_release);
     windowVisible_.store(false, std::memory_order_release);
@@ -3175,14 +3226,14 @@ void SceneControlHost::syncDocument(editor::CommandBus& bus,
     }
     oss << "},\"objects\":[";
 
-    const u32 lim = std::min<u32>(scene.count(), 2048u);
+    const u32 lim = scene.count();
     for (u32 i = 0; i < lim; ++i) {
         if (i > 0u) oss << ",";
         const u32 pSlot = scene.parentSlots()[i];
         const std::string parentHex = (pSlot != kInvalidU32 && pSlot < scene.count()) ? scene.guids()[pSlot].toHex() : "";
         oss << "{\"hash\":" << jsonEsc(scene.guids()[i].toHex())
             << ",\"name\":" << jsonEsc(scene.names()[i])
-            << ",\"type\":" << jsonEsc(entityKindToCanonicalType(scene.kinds()[i]))
+            << ",\"type\":" << jsonEsc(entityKindToCanonicalType(scene, i))
             << ",\"parent\":" << (parentHex.empty() ? "null" : jsonEsc(parentHex))
             << ",\"visible\":" << ((scene.flags()[i] & kEntityVisible) ? "true" : "false")
             << ",\"enabled\":" << ((scene.flags()[i] & kEntityEnabled) ? "true" : "false") << "}";

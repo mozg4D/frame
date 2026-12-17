@@ -53,11 +53,11 @@ bool UiRenderer::init(gpu::Dx12Context& ctx, const std::filesystem::path& shader
 
     for (u32 i = 0; i < gpu::kFramesInFlight; ++i) {
         quadBuffers_[i] = ctx.createBuffer(
-            static_cast<u64>(kMaxQuads) * sizeof(GpuUiQuad),
+            static_cast<u64>(kInitialQuads) * sizeof(GpuUiQuad),
             D3D12_HEAP_TYPE_UPLOAD,
             D3D12_RESOURCE_FLAG_NONE,
             L"UiQuadBuffer");
-        ctx.createBufferSrv(quadBuffers_[i], kMaxQuads, sizeof(GpuUiQuad), false);
+        ctx.createBufferSrv(quadBuffers_[i], kInitialQuads, sizeof(GpuUiQuad), false);
     }
 
     quads_.reserve(2048);
@@ -79,6 +79,7 @@ void UiRenderer::beginFrame(u32 viewportWidth, u32 viewportHeight, f32 uiScale) 
     viewportH_ = std::max(viewportHeight, 1u);
     iconAtlas_.ensureScale(uiScale);
     quads_.clear();
+    textAtlas_.beginFrame();
     passStart_ = 0u;
 }
 
@@ -88,13 +89,12 @@ void UiRenderer::beginSubPass(u32 viewportWidth, u32 viewportHeight, f32 uiScale
     if (quads_.empty()) {
         iconAtlas_.ensureScale(uiScale);
     }
-    passStart_ = std::min<u32>(static_cast<u32>(quads_.size()), kMaxQuads);
+    passStart_ = static_cast<u32>(quads_.size());
 }
 
 void UiRenderer::pushRect(Vec4f rectPx, Vec4f clipPx, u32 fillRgba8, f32 radiusPx,
                           u32 borderRgba8, f32 borderWidthPx,
                           bool topOnlyRadius, u32 borderTopRgba8, f32 borderTopWidthPx) {
-    if (quads_.size() >= kMaxQuads) return;
     GpuUiQuad q{};
     q.rectPx        = rectPx;
     q.uvRect        = {0, 0, 1, 1};
@@ -111,7 +111,6 @@ void UiRenderer::pushRect(Vec4f rectPx, Vec4f clipPx, u32 fillRgba8, f32 radiusP
 
 void UiRenderer::pushCheckerRect(Vec4f rectPx, Vec4f clipPx, u32 colorARgba8, u32 colorBRgba8,
                                  f32 cellPx, f32 radiusPx) {
-    if (quads_.size() >= kMaxQuads) return;
     GpuUiQuad q{};
     q.rectPx        = rectPx;
     q.uvRect        = {0, 0, 1, 1};
@@ -126,7 +125,7 @@ void UiRenderer::pushCheckerRect(Vec4f rectPx, Vec4f clipPx, u32 colorARgba8, u3
 
 void UiRenderer::pushTextureRect(Vec4f rectPx, Vec4f clipPx, u32 textureSrv, f32 radiusPx,
                                  u32 borderRgba8, f32 borderWidthPx, u32 tintRgba8) {
-    if (quads_.size() >= kMaxQuads || textureSrv == kInvalidU32) return;
+    if (textureSrv == kInvalidU32) return;
     GpuUiQuad q{};
     q.rectPx        = rectPx;
     q.uvRect        = {0, 0, 1, 1};
@@ -140,7 +139,6 @@ void UiRenderer::pushTextureRect(Vec4f rectPx, Vec4f clipPx, u32 textureSrv, f32
 }
 
 void UiRenderer::pushIcon(IconId id, Vec4f targetRectPx, Vec4f clipPx, f32 opacity, u32 tintRgba8) {
-    if (quads_.size() >= kMaxQuads) return;
     const IconAtlasEntry& e = iconAtlas_.get(id);
     if (!e.valid || iconAtlas_.atlasSrvIndex() == kInvalidU32) return;
 
@@ -163,7 +161,6 @@ void UiRenderer::pushIcon(IconId id, Vec4f targetRectPx, Vec4f clipPx, f32 opaci
 
 void UiRenderer::pushHslGradient(Vec4f rectPx, Vec4f clipPx, f32 hDeg, f32 sPct, f32 lPct,
                                  u32 axisMode, f32 radiusPx) {
-    if (quads_.size() >= kMaxQuads) return;
     GpuUiQuad q{};
     q.rectPx     = rectPx;
     q.uvRect     = {hDeg, sPct, lPct, static_cast<f32>(axisMode)};
@@ -175,7 +172,6 @@ void UiRenderer::pushHslGradient(Vec4f rectPx, Vec4f clipPx, f32 hDeg, f32 sPct,
 }
 
 void UiRenderer::pushMaterialSphere(Vec4f rectPx, Vec4f clipPx, const MaterialRecord& mat, u32 albedoSrv, bool darkPreviewBg) {
-    if (quads_.size() >= kMaxQuads) return;
     const u32 r8 = static_cast<u32>(std::clamp(std::lround(mat.rough * 2.55), 0l, 255l));
     const u32 m8 = static_cast<u32>(std::clamp(std::lround(mat.metal * 2.55), 0l, 255l));
     const u32 e8 = static_cast<u32>(std::clamp(std::lround(std::min(mat.emm, 100.0) * 2.55), 0l, 255l));
@@ -195,7 +191,6 @@ void UiRenderer::pushMaterialSphere(Vec4f rectPx, Vec4f clipPx, const MaterialRe
 }
 
 void UiRenderer::pushLine(Vec2f p0Px, Vec2f p1Px, Vec4f clipPx, f32 thicknessPx, u32 colorRgba8) {
-    if (quads_.size() >= kMaxQuads) return;
     const f32 pad = std::max(thicknessPx * 0.5f, 1.0f) + 2.0f;
     GpuUiQuad q{};
     q.rectPx = {
@@ -213,7 +208,6 @@ void UiRenderer::pushLine(Vec2f p0Px, Vec2f p1Px, Vec4f clipPx, f32 thicknessPx,
 }
 
 void UiRenderer::pushTriangle(Vec2f aPx, Vec2f bPx, Vec2f cPx, Vec4f clipPx, u32 colorRgba8) {
-    if (quads_.size() >= kMaxQuads) return;
     constexpr f32 pad = 2.0f;
     GpuUiQuad q{};
     q.rectPx = {
@@ -238,7 +232,7 @@ void UiRenderer::pushText(std::string_view utf8, f32 xPx, f32 yPx, Vec4f clipPx,
     f32 penX = std::floor(xPx);
 
     size_t pos = 0;
-    while (pos < utf8.size() && quads_.size() < kMaxQuads) {
+    while (pos < utf8.size()) {
         const u32 cp = DirectWriteTextAtlas::nextUtf8(utf8, pos);
         if (cp == 0) break;
         const GlyphInfo& g = textAtlas_.getGlyph(cp, font, szInt);
@@ -250,7 +244,7 @@ void UiRenderer::pushText(std::string_view utf8, f32 xPx, f32 yPx, Vec4f clipPx,
             q.uvRect     = {g.u0, g.v0, g.u1, g.v1};
             q.clipRectPx = clipPx;
             q.colorRgba8 = colorRgba8;
-            q.kindAndTex = 1u;
+            q.kindAndTex = 1u | (g.atlasSrv << 8u);
             quads_.push_back(q);
         }
         penX += g.advanceX;
@@ -265,10 +259,21 @@ void UiRenderer::render(ID3D12GraphicsCommandList7* cmd,
     textAtlas_.syncToGpu(cmd, frameIdx);
     iconAtlas_.syncToGpu(cmd, frameIdx);
 
-    const u32 totalQuads = std::min<u32>(static_cast<u32>(quads_.size()), kMaxQuads);
+    const u32 totalQuads = static_cast<u32>(quads_.size());
     const u32 passCount  = (totalQuads > passStart_) ? (totalQuads - passStart_) : 0u;
     if (passCount > 0u) {
-        auto* dstBytes = static_cast<u8*>(quadBuffers_[frameIdx].mapped) + static_cast<size_t>(passStart_) * sizeof(GpuUiQuad);
+        auto& buffer = quadBuffers_[frameIdx];
+        const auto capacity = static_cast<u32>(buffer.sizeBytes / sizeof(GpuUiQuad));
+        if (totalQuads > capacity) {
+            const u32 count = std::max(totalQuads, capacity + capacity / 2);
+            auto next = ctx_->createBuffer(static_cast<u64>(count) * sizeof(GpuUiQuad),
+                D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, L"UiQuadBuffer");
+            ctx_->createBufferSrv(next, count, sizeof(GpuUiQuad), false);
+            // Earlier passes in this command list still reference the old SRV.
+            ctx_->destroyBuffer(buffer);
+            buffer = std::move(next);
+        }
+        auto* dstBytes = static_cast<u8*>(buffer.mapped) + static_cast<size_t>(passStart_) * sizeof(GpuUiQuad);
         std::memcpy(dstBytes, quads_.data() + passStart_, static_cast<size_t>(passCount) * sizeof(GpuUiQuad));
 
         const D3D12_VIEWPORT vp{0.0f, 0.0f, static_cast<f32>(viewportW_), static_cast<f32>(viewportH_), 0.0f, 1.0f};

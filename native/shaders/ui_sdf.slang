@@ -198,7 +198,7 @@ float4 psUiQuad(UiVertOut pin) : SV_Target0 {
 
     if (kind == 1u) {
         // DirectWrite alpha-masked glyph from R8 atlas
-        Texture2D<float> atlas = ResourceDescriptorHeap[gPush.atlasSrv];
+        Texture2D<float> atlas = ResourceDescriptorHeap[NonUniformResourceIndex(q.kindAndTex >> 8u)];
         float cov = atlas.Sample(gSampPointClamp, pin.uv);
         if (cov <= 0.002f) discard;
         return float4(fill.rgb, fill.a * cov);

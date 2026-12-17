@@ -1,0 +1,445 @@
+#pragma once
+
+#include "editor/command_bus.hpp"
+#include "editor/frame_ai_bridge.hpp"
+#include "editor/plugin_host.hpp"
+
+#include "core/job_system.hpp"
+#include "core/utf8_path.hpp"
+#include "geometry/cad_generators.hpp"
+#include "geometry/frame_parametric.hpp"
+#include "geometry/mesh_edit.hpp"
+#include "geometry/primitives.hpp"
+#include "geometry/procedural_plants.hpp"
+#include "geometry/quad_spline_patch.hpp"
+#include "geometry/retopology.hpp"
+#include "geometry/spline_edit.hpp"
+#include "geometry/uv_tools.hpp"
+#include "io/extra_io.hpp"
+#include "io/file_instance.hpp"
+#include "io/gltf_io.hpp"
+#include "io/hash_codec.hpp"
+#include "io/mesh_io.hpp"
+#include "io/player_overlay.hpp"
+#include "io/step_io.hpp"
+#include "scene/viewport_camera.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <initializer_list>
+#include <limits>
+#include <memory>
+#include <sstream>
+#include <unordered_map>
+#include <unordered_set>
+
+namespace frame::editor::ai_detail {
+
+std::string jsonEscapeStr(std::string_view s);
+
+struct MiniJson {
+    enum class Kind { Null, Bool, Number, String, Array, Object } kind = Kind::Null;
+    bool bVal = false;
+    f64  nVal = 0.0;
+    std::string sVal;
+    std::string raw;
+    std::vector<MiniJson> arr;
+    std::vector<std::pair<std::string, MiniJson>> obj;
+    const MiniJson* get(std::string_view k) const {
+        if (kind != Kind::Object) return nullptr;
+        for (const auto& [key, val] : obj) if (key == k) return &val;
+        return nullptr;
+    }
+};
+bool parseMiniJsonValue(std::string_view src, MiniJson& out);
+
+hash::FrameValue jsonFrameValue(const MiniJson& value);
+
+std::optional<std::string> frameValueJson(const hash::FrameValue& value);
+
+std::optional<hash::FrameValue> pluginAuthoring(const SceneStore& scene, EntityId id);
+
+std::optional<size_t> wellFormedUtf16Length(std::string_view text);
+
+bool authorId(std::string_view id);
+
+bool jsonKeys(const MiniJson& value, std::initializer_list<std::string_view> allowed);
+
+bool validAuthorJson(const MiniJson& value, std::string& error);
+
+bool parseAuthorRecord(const MiniJson& item, AuthorRecord& record, std::string& error);
+
+std::string toLowerCopy(std::string_view s);
+
+// Lightweight WASM-clean JSON DOM parser for strict validation & canonical signatures
+struct SimpleJson {
+    enum class K : u8 { Null, Bool, Num, Str, Arr, Obj };
+    K k = K::Null;
+    bool b = false;
+    f64  n = 0.0;
+    std::string s;
+    std::vector<SimpleJson> a;
+    std::vector<std::pair<std::string, SimpleJson>> o;
+
+    const SimpleJson* find(std::string_view key) const {
+        if (k != K::Obj) return nullptr;
+        for (const auto& kv : o) if (kv.first == key) return &kv.second;
+        return nullptr;
+    }
+    bool asExactInt(i64& out) const {
+        if (k != K::Num || !std::isfinite(n)) return false;
+        const f64 r = std::round(n);
+        if (std::abs(n - r) > 1e-9 || r < -9e15 || r > 9e15) return false;
+        out = static_cast<i64>(r);
+        return true;
+    }
+};
+
+bool parseSimpleJson(std::string_view src, SimpleJson& outRoot);
+
+// Canonical key-sorted JSON serializer for semantic idempotency signatures (P03, WASM-clean)
+std::string canonicalizeJsonText(std::string_view src);
+
+size_t utf8ByteOffsetToUtf16(std::string_view s, size_t bytePos);
+
+std::string sha256Hex(const u8* data, size_t len);
+
+bool decodeBase64Any(std::string_view input, std::vector<u8>& outBytes);
+
+std::string canonicalShadingName(u8 mode);
+
+bool parseCanonicalShadingMode(std::string_view raw, u8& outCode, std::string& outName);
+
+bool extractTopLevelJsonKeys(std::string_view json, std::vector<std::string>& outKeys);
+
+bool validateCanonicalParamsKeys(std::string_view typeName, std::string_view pj, std::string& outErr);
+
+std::vector<f64> parseFlatNumbers(std::string_view text);
+
+std::vector<std::string> parseJsonStringList(std::string_view json);
+
+bool extractJsonNumberField(std::string_view json, std::string_view key, f64& outVal);
+
+bool extractJsonStringField(std::string_view json, std::string_view key, std::string& outVal);
+
+bool extractJsonBoolField(std::string_view json, std::string_view key, bool& outVal);
+
+bool utf16OffsetToUtf8Byte(std::string_view utf8, i64 targetUtf16, size_t& outByte);
+
+bool resolveMaterialToken(const SceneStore& scene, const std::string& token, u32& outIdx);
+
+// Exact point-to-triangle squared distance (Ericson, Real-Time Collision Detection)
+f64 pointTriangleDistSq(Vec3d p, Vec3d a, Vec3d b, Vec3d c, Vec3d& outClosest);
+
+struct CollabRequestRecord {
+    std::string signature;
+    std::string sessionId;
+    std::string requestId;
+    std::string name;
+    std::string documentId;
+    std::string finalDocumentId;
+    std::string state = "complete"; // pending|complete|failed
+    i64         startedAtMs  = 0;
+    i64         finishedAtMs = 0;
+    bool        ok = true;
+    std::string errorCode;
+    std::string errorMessage;
+    std::string resultJson;
+    bool        resultAvailable = true;
+};
+
+struct CollabSession {
+    std::string id;
+    std::string name;
+    std::string task;
+    u32         ttlSeconds  = 1800u;
+    i64         lastSeenMs  = 0;
+    i64         expiresAtMs = 0;
+    u32         pending     = 0u;
+    std::unordered_map<std::string, CollabRequestRecord> requests;
+};
+
+struct CollabClaim {
+    std::string              id;
+    std::string              sessionId;
+    std::vector<std::string> roots;
+    bool                     descendants = true;
+    std::string              task;
+    i64                      createdAtMs = 0;
+};
+
+struct CollabEvent {
+    u64         cursor = 0u;
+    i64         timeMs = 0;
+    std::string type;
+    std::string documentId;
+    std::string sessionId;
+    std::string toSessionId;
+    std::string extraJson; // key-value pairs appended inside event object
+};
+
+struct FrameAiSessionState {
+    std::shared_ptr<PluginHost>              ownedPlugins;
+    PluginHost*                              plugins = nullptr;
+    io::FileInstanceManager                  fileMgr;
+    std::unordered_map<u32, std::vector<u8>> exportHandles;
+    u32                                      nextExportHandle = 1;
+    std::string                              currentFilePath;
+    bool                                     externalModified = false;
+    bool                                     pendingFileReq   = false;
+    std::string                              requestedFilePath;
+    bool                                     hostConnected    = false;
+    std::string                              hostEndpoint;
+    std::string                              collabSessionId;
+    u64                                      collabRevision   = 0;
+    bool                                     softSelEnabled   = false;
+    f64                                      softSelRadius    = 100.0;
+    std::string                              softSelFalloff   = "smooth";
+    std::string                              selectionMode    = "object";
+    std::vector<std::string>                 selectedComponents;
+    bool                                     curvesVisible    = false;
+    std::string                              curvesMode       = "time";
+    std::vector<u32>                         curvesAxes;
+    bool                                     uvWindowOpen     = false;
+    bool                                     renderRunning    = false;
+    u32                                      renderSamples    = 64;
+    std::vector<std::string>                 extraWindows;
+    ViewportCamera                           activeViewCam{ViewKind::Perspective};
+    u32                                      activeViewIndex  = 0u;
+    bool                                     activeViewSingle = true;
+    std::array<std::string, 4>               viewShadings     = {"solid-isoparms", "isoparms", "isoparms", "isoparms"};
+    u32                                      activeViewW      = 1440u;
+    u32                                      activeViewH      = 860u;
+    bool                                     pivotEdit        = false;
+    std::string                              coordSpace       = "world";
+    bool                                     snapEnabled      = false;
+    bool                                     quantizeEnabled  = false;
+    HostViewportAccessor                     viewport;
+
+    // Canonical Frame Collaboration state (matches index.html:46718-46784, BUG-C001)
+    std::string                                     collabStreamId;
+    std::string                                     collabDocId;
+    std::string                                     collabDocEpoch;
+    u64                                             collabObservedDocGen = 0u;
+    u64                                             collabObservedRev = 0u;
+    u64                                             collabWriteBump   = 0u;
+    u64                                             collabEventCursor = 0u;
+    u64                                             collabNextSeq     = 1u;
+    std::unordered_map<std::string, CollabSession>  collabSessions;
+    std::vector<std::string>                        collabSessionOrder;
+    std::unordered_map<std::string, CollabClaim>    collabClaims;
+    std::vector<std::string>                        collabClaimOrder;
+    std::vector<CollabEvent>                        collabEvents;
+    u64                                             fieldCasGeneration = 0;
+    std::array<u64, 12>                             fieldObservedRevisions{};
+    // The legacy numeric-only CAS form has no epoch. Its global runtime token
+    // therefore survives document replacement and never rewinds or wraps.
+    u64                                             typedFieldCasGeneration = 0;
+    bool                                            typedFieldCasExhausted = false;
+    // Identity reservations are runtime document state: Undo can restore data,
+    // but cannot make an already allocated author identity available again.
+    u64                                             authorReservationDocGen = ~u64{0};
+    std::unordered_map<std::string, std::unordered_set<std::string>> authorAllocations;
+};
+
+
+struct CompSelSnap {
+    std::vector<Guid128>     owners;
+    std::string              mode;
+    std::vector<std::string> components;
+};
+
+inline auto makeResolveEditableSpline(SceneStore& scene) {
+    return [&scene](EntityId id) -> std::pair<EntityId, const SplineNodeData*> {
+        if (!id.isValid() || !scene.isAlive(id)) return {EntityId::invalid(), nullptr};
+        const SplineNodeData* own = scene.splineData(id);
+        if (own && !own->cage.vertices.empty()) return {id, own};
+        const u32 sl = scene.toDense(id);
+        if (scene.kinds()[sl] == EntityKind::SplinePatch) {
+            for (EntityId ch : scene.childrenOf(id)) {
+                if (const SplineNodeData* csd = scene.splineData(ch); csd && !csd->cage.vertices.empty()) {
+                    return {ch, csd};
+                }
+            }
+        }
+        return own ? std::pair<EntityId, const SplineNodeData*>{id, own}
+                   : std::pair<EntityId, const SplineNodeData*>{EntityId::invalid(), nullptr};
+    };
+}
+
+inline auto makeParseStrictJsonIntArray() {
+    return [](std::string_view inner, std::vector<i64>& out) -> bool {
+        out.clear();
+        size_t i = 0;
+        auto skipWs = [&]() {
+            while (i < inner.size() && std::isspace(static_cast<unsigned char>(inner[i]))) ++i;
+        };
+        skipWs();
+        if (i >= inner.size()) return true;
+        while (i < inner.size()) {
+            skipWs();
+            if (i >= inner.size()) return false;
+            const size_t start = i;
+            if (inner[i] == '-') ++i;
+            const size_t digStart = i;
+            while (i < inner.size() && std::isdigit(static_cast<unsigned char>(inner[i]))) ++i;
+            if (i == digStart) return false;
+            const size_t endTok = i;
+            skipWs();
+            if (i < inner.size() && inner[i] != ',') return false;
+            const std::string tok(inner.substr(start, endTok - start));
+            char* ep = nullptr;
+            const long long v = std::strtoll(tok.c_str(), &ep, 10);
+            if (!ep || *ep != '\0') return false;
+            out.push_back(static_cast<i64>(v));
+            if (i < inner.size()) {
+                ++i;
+                skipWs();
+                if (i >= inner.size()) return false;
+            }
+        }
+        return true;
+    };
+}
+
+inline auto makeReadDouble() {
+    return [](const CommandArgs& args, const std::string& key, f64 def) -> f64 {
+        auto it = args.find(key);
+        if (it == args.end()) return def;
+        if (const auto* d = std::get_if<f64>(&it->second)) return *d;
+        if (const auto* i = std::get_if<i64>(&it->second)) return static_cast<f64>(*i);
+        if (const auto* u = std::get_if<u32>(&it->second)) return static_cast<f64>(*u);
+        return def;
+    };
+}
+
+inline auto makeResolveEntity(SceneStore& scene) {
+    return [&scene](const CommandArgs& args, const std::string& key = "id") -> EntityId {
+        if (const auto* e = CommandBus::getArg<EntityId>(args, key)) return *e;
+        return scene.selectedEntity();
+    };
+}
+
+inline auto makeCaptureCompSel(SceneStore& scene, const std::shared_ptr<FrameAiSessionState>& state) {
+    return [&scene, state]() -> CompSelSnap {
+        CompSelSnap s{};
+        for (EntityId eid : scene.selectedEntities()) {
+            if (eid.isValid() && scene.isAlive(eid)) s.owners.push_back(scene.guids()[scene.toDense(eid)]);
+        }
+        s.mode = state->selectionMode;
+        s.components = state->selectedComponents;
+        return s;
+    };
+}
+
+inline auto makeRestoreCompSel(SceneStore& scene, const std::shared_ptr<FrameAiSessionState>& state) {
+    return [&scene, state](const CompSelSnap& s) {
+        std::vector<EntityId> ids;
+        ids.reserve(s.owners.size());
+        for (const Guid128& og : s.owners) {
+            const EntityId eid = scene.findByGuid(og);
+            if (eid.isValid() && scene.isAlive(eid)) ids.push_back(eid);
+        }
+        scene.setSelection(ids);
+        state->selectionMode = s.mode;
+        state->selectedComponents = s.components;
+    };
+}
+
+inline auto makeCanonicalMeshBytes() {
+    return [](const CanonicalMesh& m) -> u64 {
+        return sizeof(CanonicalMesh) + canonicalMeshHeapBytes(m);
+    };
+}
+
+inline auto makeCommitMeshUndo(SceneStore& scene, std::vector<CanonicalMesh>* meshes, const std::shared_ptr<FrameAiSessionState>& state) {
+    auto restoreCompSel = makeRestoreCompSel(scene, state);
+    auto canonicalMeshBytes = makeCanonicalMeshBytes();
+    return [&scene, meshes, restoreCompSel, canonicalMeshBytes](EntityId id,
+                                                                               u32 mi,
+                                                                               CanonicalMesh before,
+                                                                               const std::string& label,
+                                                                               std::optional<CompSelSnap> beforeSel = std::nullopt,
+                                                                               std::optional<CompSelSnap> afterSel = std::nullopt) {
+        if (!meshes || mi >= meshes->size()) return;
+        CanonicalMesh after = (*meshes)[mi];
+        HistoryEntry he{};
+        he.label = label;
+        HistoryCustomOp op{};
+        op.approxBytes = canonicalMeshBytes(before) + canonicalMeshBytes(after) + 256u;
+        op.meshLeases.push_back(mi);
+        const Guid128 g = scene.isAlive(id) ? scene.guids()[scene.toDense(id)] : Guid128{};
+        op.undoFn = [&scene, meshes, restoreCompSel, mi, g, b = std::move(before), bSel = std::move(beforeSel)]() {
+            if (mi < meshes->size()) {
+                (*meshes)[mi] = b;
+                const EntityId eid = scene.findByGuid(g);
+                if (eid.isValid() && scene.isAlive(eid)) scene.setMeshIndex(eid, mi, (*meshes)[mi].sphere);
+            }
+            if (bSel) restoreCompSel(*bSel);
+        };
+        op.redoFn = [&scene, meshes, restoreCompSel, mi, g, a = std::move(after), aSel = std::move(afterSel)]() {
+            if (mi < meshes->size()) {
+                (*meshes)[mi] = a;
+                const EntityId eid = scene.findByGuid(g);
+                if (eid.isValid() && scene.isAlive(eid)) scene.setMeshIndex(eid, mi, (*meshes)[mi].sphere);
+            }
+            if (aSel) restoreCompSel(*aSel);
+        };
+        he.ops.push_back(std::move(op));
+        scene.commitHistory(std::move(he));
+    };
+}
+
+inline auto makeEnsureMeshVec(std::vector<CanonicalMesh>* meshes) {
+    return [meshes]() -> std::vector<CanonicalMesh>& {
+        static std::vector<CanonicalMesh> fallbackMeshes;
+        return meshes ? *meshes : fallbackMeshes;
+    };
+
+    // Command handlers outlive this registration frame. Keep the helper by
+    // value: capturing its local lambda by reference leaves dangling state.
+}
+
+inline auto makeEnsureMeshSlot(SceneStore& scene, std::vector<CanonicalMesh>* meshes) {
+    auto ensureMeshVec = makeEnsureMeshVec(meshes);
+    return [&scene, ensureMeshVec](EntityId id, CanonicalMesh cm) -> u32 {
+        auto& mv = ensureMeshVec();
+        const u32 slot = scene.toDense(id);
+        u32 mi = scene.meshIndices()[slot];
+        if (mi < mv.size()) {
+            mv[mi] = std::move(cm);
+            scene.setMeshIndex(id, mi, mv[mi].sphere);
+            return mi;
+        }
+        mi = static_cast<u32>(mv.size());
+        const BoundingSphere4f sph = cm.sphere;
+        mv.push_back(std::move(cm));
+        scene.setMeshIndex(id, mi, sph);
+        return mi;
+    };
+}
+
+void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMesh>* meshes,
+    const std::shared_ptr<FrameAiSessionState>& state);
+
+void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMesh>* meshes,
+    const std::shared_ptr<FrameAiSessionState>& state);
+
+void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMesh>* meshes,
+    const std::shared_ptr<FrameAiSessionState>& state);
+
+void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMesh>* meshes,
+    const std::shared_ptr<FrameAiSessionState>& state);
+
+void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMesh>* meshes,
+    const std::shared_ptr<FrameAiSessionState>& state);
+
+} // namespace frame::editor::ai_detail

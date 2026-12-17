@@ -1,5 +1,12 @@
 # Web (`index.html`) ↔ Native (`native/`) Sync Log
 
+## December 17, 2026
+
+- Web Sweep limits the fitted derivatives for the whole section. Ordered planar Extrude profiles share cap triangulation and boundary samples with the spline kernel. Make Editable still resolves an ordinary Spline Patch. These web construction changes do not alter the HASH format.
+- Native Scene Control publishes all scene objects with canonical shape and light names. The desktop, portable CPU bridge and WebAssembly builds share the split SceneStore implementation. The standalone editor bundles the versioned web shell, speed-optimized WASM and Atomic overlay.
+- Native viewport rendering initializes newly placed color targets before UAV shading. Text quads retain their atlas page. Video writing owns Media Foundation on a dedicated MTA thread and indexes AVI frames for seeking.
+- Wave 6 verification passed with 49 native suites (743,761 assertions), 3,030 native bridge checks, 3,155 standalone checks, 2,631 web checks, native HASH interop and 16 syntax checks. The DX12 debug layer still warns about feature queries and reports live objects at shutdown.
+
 ## Current automated qualification
 
 The historical implementation status below is not a current all-features test

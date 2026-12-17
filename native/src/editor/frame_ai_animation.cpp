@@ -1,0 +1,783 @@
+#include "frame_ai_internal.hpp"
+
+namespace frame::editor::ai_detail {
+
+void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMesh>* meshes,
+    const std::shared_ptr<FrameAiSessionState>& state) {
+    auto readDouble = makeReadDouble();
+    auto resolveEntity = makeResolveEntity(scene);
+    auto commitMeshUndo = makeCommitMeshUndo(scene, meshes, state);
+
+    // =========================================================================
+    // 7. Animation & Curves (12 canonical tools — exact Web schemas)
+    // =========================================================================
+    bus.registerCommand(
+        {"animation.capture", "Capture PSR keyframes for entity at current frame",
+         {{"id", ArgType::EntityId, false}, {"vertices", ArgType::Any, false}}},
+        [&bus, resolveEntity](const CommandArgs& args) -> CommandResult {
+            CommandArgs a;
+            const EntityId id = resolveEntity(args, "id");
+            if (id.isValid()) a["entity"] = id;
+            return bus.dispatch("anim.setKey", a);
+        });
+
+    bus.registerCommand(
+        {"animation.inspect", "Inspect timeline range, playhead, FPS, playback state, and tracks",
+         {{"id", ArgType::EntityId, false}}},
+        [&scene](const CommandArgs& args) -> CommandResult {
+            const auto& tl = scene.animation().timeline();
+            const EntityId filterId = CommandBus::getArg<EntityId>(args, "id") ? *CommandBus::getArg<EntityId>(args, "id") : EntityId::invalid();
+            const Guid128 filterGuid = (filterId.isValid() && scene.isAlive(filterId)) ? scene.guids()[scene.toDense(filterId)] : Guid128{};
+            std::ostringstream oss;
+            oss << "{\"currentFrame\":" << tl.currentFrame
+                << ",\"frame\":" << tl.currentFrame
+                << ",\"startFrame\":" << tl.startFrame
+                << ",\"endFrame\":" << tl.endFrame
+                << ",\"total\":" << tl.endFrame
+                << ",\"fps\":" << tl.fps
+                << ",\"playing\":" << (tl.playing ? "true" : "false")
+                << ",\"loop\":" << (tl.loop ? "true" : "false")
+                << ",\"tracks\":" << scene.animation().tracks().size()
+                << ",\"channels\":[";
+            bool firstCh = true;
+            for (const auto& tr : scene.animation().tracks()) {
+                if (filterGuid.isValid() && tr.targetGuid != filterGuid) continue;
+                if (!firstCh) oss << ",";
+                firstCh = false;
+                const std::string chPath = (tr.channel == AnimChannelKind::CustomProperty && !tr.propertyPath.empty())
+                                               ? tr.propertyPath
+                                               : std::string(animChannelName(tr.channel));
+                oss << "{\"target\":" << jsonEscapeStr(tr.targetGuid.toHex())
+                    << ",\"path\":" << jsonEscapeStr(chPath)
+                    << ",\"keys\":" << tr.keys.size() << "}";
+            }
+            oss << "]}";
+            return {true, oss.str()};
+        });
+
+    bus.registerCommand(
+        {"animation.key", "Set a keyframe on an entity or material channel/path at frame",
+         {{"id", ArgType::Any, true}, {"path", ArgType::String, true},
+          {"frame", ArgType::Int, true}, {"value", ArgType::Any, true}, {"interpolation", ArgType::String, false}}},
+        [&scene](const CommandArgs& args) -> CommandResult {
+            EntityId id = EntityId::invalid();
+            Guid128 g{};
+            bool isMatTarget = false;
+            if (const auto* eid = CommandBus::getArg<EntityId>(args, "id")) {
+                id = *eid;
+                if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
+                g = scene.guids()[scene.toDense(id)];
+            } else if (const auto* iRaw = CommandBus::getArg<i64>(args, "id")) {
+                id = EntityId{static_cast<u32>(*iRaw)};
+                if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
+                g = scene.guids()[scene.toDense(id)];
+            } else if (const auto* sId = CommandBus::getArg<std::string>(args, "id"); sId && !sId->empty()) {
+                if (sId->rfind("mat:", 0) == 0) {
+                    const auto mg = Guid128::fromHex(sId->substr(4));
+                    if (!mg) return {false, "Invalid material UID"};
+                    const u32 mid = scene.findMaterialByGuid(*mg);
+                    if (mid >= scene.materials().size() || scene.isDefaultMaterial(mid)) {
+                        return {false, "Address an editable material"};
+                    }
+                    g = *mg;
+                    isMatTarget = true;
+                } else if (auto eg = Guid128::fromHex(*sId)) {
+                    id = scene.findByGuid(*eg);
+                    if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
+                    g = *eg;
+                } else {
+                    char* ep = nullptr;
+                    const unsigned long raw = std::strtoul(sId->c_str(), &ep, 10);
+                    if (ep && *ep == '\0') id = EntityId{static_cast<u32>(raw)};
+                    if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
+                    g = scene.guids()[scene.toDense(id)];
+                }
+            } else {
+                return {false, "id is required"};
+            }
+            const std::string& path = *CommandBus::getArg<std::string>(args, "path");
+            const std::string pLo = toLowerCopy(path);
+            const f64 frame = static_cast<f64>(*CommandBus::getArg<i64>(args, "frame"));
+            if (frame < 0.0) return {false, "frame must be >= 0"};
+
+            InterpMode interp = (pLo == "position" || pLo == "rotation" || pLo == "scale")
+                                    ? InterpMode::CubicBezier : InterpMode::Linear;
+            if (const auto* is = CommandBus::getArg<std::string>(args, "interpolation"); is && !is->empty()) {
+                const std::string il = toLowerCopy(*is);
+                if (il == "hard" || il == "linear") interp = InterpMode::Linear;
+                else if (il == "soft" || il == "cubic" || il == "bezier") interp = InterpMode::CubicBezier;
+                else if (il == "step") interp = InterpMode::Step;
+                else return {false, "Invalid interpolation mode: " + *is};
+            }
+
+            std::vector<f64> vals;
+            if (const auto* d = CommandBus::getArg<f64>(args, "value")) vals.push_back(*d);
+            else if (const auto* iv = CommandBus::getArg<i64>(args, "value")) vals.push_back(static_cast<f64>(*iv));
+            else if (const auto* v3 = CommandBus::getArg<Vec3d>(args, "value")) {
+                vals = {v3->x, v3->y, v3->z};
+            } else if (const auto* s = CommandBus::getArg<std::string>(args, "value")) {
+                vals = parseFlatNumbers(*s);
+            }
+            if (vals.empty()) return {false, "value is required"};
+
+            auto& anim = scene.animation();
+            std::vector<AnimationTrack> beforeTracks = anim.tracks();
+
+            if (isMatTarget) {
+                std::string prop = path;
+                if (prop.rfind("material:", 0) == 0) prop.erase(0, 9);
+                else if (prop.rfind("mat.", 0) == 0) prop.erase(0, 4);
+                if (prop == "h") anim.setKey(g, AnimChannelKind::MatHue, frame, vals[0], interp);
+                else if (prop == "rough") anim.setKey(g, AnimChannelKind::MatRough, frame, vals[0], interp);
+                else if (prop == "metal") anim.setKey(g, AnimChannelKind::MatMetal, frame, vals[0], interp);
+                else if (prop == "opac") anim.setKey(g, AnimChannelKind::MatOpac, frame, vals[0], interp);
+                else anim.setKey(g, AnimChannelKind::CustomProperty, frame, vals[0], interp, "mat." + prop);
+            } else if (pLo == "position" || pLo == "rotation" || pLo == "scale") {
+                if (vals.size() != 3u) return {false, "PSR key requires a 3-element vector"};
+                if (pLo == "scale" && (std::abs(vals[0]) < 1e-9 || std::abs(vals[1]) < 1e-9 || std::abs(vals[2]) < 1e-9)) {
+                    return {false, "Scale must be nonzero"};
+                }
+                const f64 unitMul = (pLo == "position") ? 0.001 : 1.0;
+                const AnimChannelKind chs[3] = {
+                    (pLo == "position") ? AnimChannelKind::PosX : (pLo == "rotation" ? AnimChannelKind::RotX : AnimChannelKind::SclX),
+                    (pLo == "position") ? AnimChannelKind::PosY : (pLo == "rotation" ? AnimChannelKind::RotY : AnimChannelKind::SclY),
+                    (pLo == "position") ? AnimChannelKind::PosZ : (pLo == "rotation" ? AnimChannelKind::RotZ : AnimChannelKind::SclZ),
+                };
+                for (int k = 0; k < 3; ++k) {
+                    anim.setKey(g, chs[k], frame, vals[k] * unitMul, interp);
+                }
+            } else {
+                anim.setKey(g, AnimChannelKind::CustomProperty, frame, vals[0], interp, path);
+            }
+
+            anim.timeline().endFrame = std::max(anim.timeline().endFrame, frame);
+            std::vector<AnimationTrack> afterTracks = anim.tracks();
+            HistoryCustomOp op{};
+            op.approxBytes = (beforeTracks.size() + afterTracks.size()) * 128u + 256u;
+            op.undoFn = [&scene, b = std::move(beforeTracks)]() {
+                scene.animation().tracksMut() = b;
+                scene.animation().evaluateIntoScene(scene, scene.animation().timeline().currentFrame);
+            };
+            op.redoFn = [&scene, a = std::move(afterTracks)]() {
+                scene.animation().tracksMut() = a;
+                scene.animation().evaluateIntoScene(scene, scene.animation().timeline().currentFrame);
+            };
+            scene.commitHistory(HistoryEntry{"Set Animation Key", {std::move(op)}});
+            anim.evaluateIntoScene(scene, anim.timeline().currentFrame);
+            JobSystem jobs(1);
+            scene.evaluateHierarchy(jobs);
+            return {true, "{\"id\":" + jsonEscapeStr(g.toHex()) + ",\"path\":" + jsonEscapeStr(path) +
+                          ",\"frame\":" + std::to_string(static_cast<i64>(std::llround(frame))) + "}", id};
+        });
+
+    bus.registerCommand(
+        {"animation.loop", "Enable or disable timeline loop playback",
+         {{"enabled", ArgType::Bool, true}}},
+        [&scene](const CommandArgs& args) -> CommandResult {
+            auto& tl = scene.animation().timeline();
+            tl.loop = *CommandBus::getArg<bool>(args, "enabled");
+            return {true, tl.loop ? "Loop ON" : "Loop OFF"};
+        });
+
+    bus.registerCommand({"animation.play", "Start timeline playback", {}},
+        [&scene](const CommandArgs&) -> CommandResult {
+            scene.animation().resetPlaybackClock();
+            scene.animation().timeline().playing = true;
+            return {true, "Playing"};
+        });
+    bus.registerCommand({"animation.pause", "Pause timeline playback", {}},
+        [&scene](const CommandArgs&) -> CommandResult {
+            scene.animation().stopPlayback();
+            return {true, "Paused"};
+        });
+
+    bus.registerCommand(
+        {"animation.seek", "Seek timeline to frame and evaluate animation",
+         {{"frame", ArgType::Int, true}, {"fromFrame", ArgType::Int, false}, {"includeObjects", ArgType::Bool, false}}},
+        [&scene, meshes](const CommandArgs& args) -> CommandResult {
+            const i64 fInt = *CommandBus::getArg<i64>(args, "frame");
+            if (fInt < 0) return {false, "frame must be >= 0"};
+            auto& tl = scene.animation().timeline();
+            if (const auto* fromF = CommandBus::getArg<i64>(args, "fromFrame")) {
+                if (tl.playing || std::llround(tl.currentFrame) != *fromF) {
+                    return {false, "STALE_FRAME: The native playhead moved before this seek"};
+                }
+            }
+            scene.animation().stopPlayback();
+            const f64 f = static_cast<f64>(fInt);
+            tl.endFrame = std::max(tl.endFrame, f);
+            tl.currentFrame = f;
+            if (fInt == 0) {
+                scene.restoreAllSplinePhysicsToRest();
+            }
+            scene.animation().evaluateIntoScene(scene, f);
+            if (meshes && fInt == 0 && scene.hasActivePhysics()) {
+                std::vector<u32> reb;
+                scene.evaluateCadGenerators(*meshes, reb);
+            }
+            JobSystem jobs(1);
+            scene.evaluateHierarchy(jobs);
+            return {true, "{\"frame\":" + std::to_string(fInt) + "}"};
+        });
+
+    bus.registerCommand(
+        {"animation.sampleTransforms", "Sample entity world transforms at timeSec",
+         {{"ids", ArgType::EntityList, true}, {"timeSec", ArgType::Double, true}}},
+        [&scene, readDouble](const CommandArgs& args) -> CommandResult {
+            const auto& ids = *CommandBus::getArg<std::vector<EntityId>>(args, "ids");
+            if (ids.empty()) return {false, "ids must not be empty"};
+            // Validate every entity BEFORE temporarily evaluating another frame!
+            for (EntityId eid : ids) {
+                if (!eid.isValid() || !scene.isAlive(eid)) return {false, "Entity not alive"};
+            }
+            const f64 tSec = readDouble(args, "timeSec", 0.0);
+            if (!std::isfinite(tSec)) return {false, "timeSec must be finite"};
+            const auto& tl = scene.animation().timeline();
+            const f64 savedF = tl.currentFrame;
+            const f64 targetF = tSec * std::max(1.0, tl.fps);
+            JobSystem jobs(1);
+            scene.animation().evaluateIntoScene(scene, targetF);
+            scene.evaluateHierarchy(jobs);
+            std::ostringstream oss;
+            oss.precision(12);
+            oss << "{\"timeSec\":" << tSec << ",\"items\":[";
+            for (size_t i = 0; i < ids.size(); ++i) {
+                const Mat4d& wm = scene.worldTransforms()[scene.toDense(ids[i])];
+                const Vec3d wp = wm.translationVec();
+                if (i > 0) oss << ",";
+                oss << "{\"id\":" << ids[i].raw
+                    << ",\"pos\":[" << wp.x << "," << wp.y << "," << wp.z << "]"
+                    << ",\"matrix\":[";
+                for (int c = 0; c < 16; ++c) {
+                    if (c > 0) oss << ",";
+                    const f64 val = (c == 12 || c == 13 || c == 14) ? (wm.m[c] * 1000.0) : wm.m[c];
+                    oss << val;
+                }
+                oss << "]}";
+            }
+            oss << "]}";
+            scene.animation().evaluateIntoScene(scene, savedF);
+            scene.evaluateHierarchy(jobs);
+            return {true, oss.str(), ids[0]};
+        });
+
+    bus.registerCommand(
+        {"animation.tangent", "Configure keyframe tangent handle vector on an entity's tracks",
+         {{"id", ArgType::EntityId, true}, {"frame", ArgType::Int, true},
+          {"side", ArgType::String, true}, {"vector", ArgType::Vec3d, true}, {"independent", ArgType::Bool, false}}},
+        [&scene](const CommandArgs& args) -> CommandResult {
+            const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
+            if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
+            const Guid128 g = scene.guids()[scene.toDense(id)];
+            const f64 targetF = static_cast<f64>(*CommandBus::getArg<i64>(args, "frame"));
+            const std::string side = toLowerCopy(*CommandBus::getArg<std::string>(args, "side"));
+            if (side != "in" && side != "out") {
+                return {false, "Invalid tangent side: " + side + " (expected in|out)"};
+            }
+            const Vec3d vec = *CommandBus::getArg<Vec3d>(args, "vector");
+            if (!std::isfinite(vec.x) || !std::isfinite(vec.y) || !std::isfinite(vec.z)) {
+                return {false, "Tangent vector must be finite"};
+            }
+            const bool indep = CommandBus::getArg<bool>(args, "independent") ? *CommandBus::getArg<bool>(args, "independent") : false;
+
+            // Locate matching position tracks at targetF BEFORE mutating
+            bool foundAny = false;
+            for (const auto& tr : scene.animation().tracks()) {
+                if (tr.targetGuid != g) continue;
+                if (tr.channel != AnimChannelKind::PosX && tr.channel != AnimChannelKind::PosY && tr.channel != AnimChannelKind::PosZ) continue;
+                for (const auto& k : tr.keys) {
+                    if (std::abs(k.frame - targetF) <= 1e-3) { foundAny = true; break; }
+                }
+            }
+            if (!foundAny) return {false, "No position keyframe found at frame"};
+
+            struct TrackKeysSnap {
+                AnimChannelKind       channel;
+                std::vector<Keyframe> keys;
+            };
+            std::vector<TrackKeysSnap> beforeSnaps, afterSnaps;
+            // Compute existing 3D spatial in/out lengths BEFORE editing so opposite handle preserves |other|/|old| ratio!
+            Vec3d oldInM{0, 0, 0}, oldOutM{0, 0, 0};
+            for (const auto& tr : scene.animation().tracks()) {
+                if (tr.targetGuid != g) continue;
+                const int ax = (tr.channel == AnimChannelKind::PosX) ? 0 : (tr.channel == AnimChannelKind::PosY ? 1 : (tr.channel == AnimChannelKind::PosZ ? 2 : -1));
+                if (ax < 0) continue;
+                for (const auto& k : tr.keys) {
+                    if (std::abs(k.frame - targetF) <= 1e-3) {
+                        if (ax == 0) { oldInM.x = k.inTangent.y; oldOutM.x = k.outTangent.y; }
+                        else if (ax == 1) { oldInM.y = k.inTangent.y; oldOutM.y = k.outTangent.y; }
+                        else { oldInM.z = k.inTangent.y; oldOutM.z = k.outTangent.y; }
+                    }
+                }
+            }
+            const f64 oldSideLen = (side == "in") ? length(oldInM) : length(oldOutM);
+            const f64 oldOtherLen = (side == "in") ? length(oldOutM) : length(oldInM);
+            const f64 oppRatio = (oldSideLen > 1e-9 && oldOtherLen > 1e-9) ? (oldOtherLen / oldSideLen) : 1.0;
+
+            u32 touched = 0;
+            for (auto& tr : scene.animation().tracksMut()) {
+                if (tr.targetGuid != g) continue;
+                f64 dvMeters = 0.0;
+                if (tr.channel == AnimChannelKind::PosX) dvMeters = vec.x * 0.001;
+                else if (tr.channel == AnimChannelKind::PosY) dvMeters = vec.y * 0.001;
+                else if (tr.channel == AnimChannelKind::PosZ) dvMeters = vec.z * 0.001;
+                else continue;
+
+                bool hitTrack = false;
+                for (size_t ki = 0; ki < tr.keys.size(); ++ki) {
+                    if (std::abs(tr.keys[ki].frame - targetF) > 1e-3) continue;
+                    if (!hitTrack) {
+                        beforeSnaps.push_back({tr.channel, tr.keys});
+                        // Freeze auto-tangents across track so neighbor tangents remain intact
+                        for (auto& fk : tr.keys) fk.autoTangent = false;
+                        hitTrack = true;
+                    }
+                    auto& k = tr.keys[ki];
+                    k.autoTangent = false;
+                    k.interp = InterpMode::CubicBezier;
+                    const f64 dtPrev = (ki > 0) ? (k.frame - tr.keys[ki - 1].frame) / 3.0 : 5.0;
+                    const f64 dtNext = (ki + 1 < tr.keys.size()) ? (tr.keys[ki + 1].frame - k.frame) / 3.0 : 5.0;
+                    const f64 inDt  = (k.inTangent.x < -1e-6) ? k.inTangent.x : -dtPrev;
+                    const f64 outDt = (k.outTangent.x >  1e-6) ? k.outTangent.x :  dtNext;
+                    if (side == "in") {
+                        k.inTangent = {inDt, dvMeters};
+                        k.hasInTangent = true;
+                        if (!indep) { k.outTangent = {outDt, -dvMeters * oppRatio}; k.hasOutTangent = true; }
+                    } else {
+                        k.outTangent = {outDt, dvMeters};
+                        k.hasOutTangent = true;
+                        if (!indep) { k.inTangent = {inDt, -dvMeters * oppRatio}; k.hasInTangent = true; }
+                    }
+                    ++touched;
+                }
+                if (hitTrack) afterSnaps.push_back({tr.channel, tr.keys});
+            }
+            if (touched > 0) {
+                HistoryEntry he{};
+                he.label = "Edit Animation Tangent";
+                HistoryCustomOp op{};
+                op.approxBytes = 512u;
+                auto applySnap = [&scene, g](const std::vector<TrackKeysSnap>& snaps) {
+                    for (const auto& s : snaps) {
+                        if (auto* tr = scene.animation().findTrack(g, s.channel)) {
+                            tr->keys = s.keys;
+                        }
+                    }
+                    scene.animation().evaluateIntoScene(scene, scene.animation().timeline().currentFrame);
+                    JobSystem jobs(1);
+                    scene.evaluateHierarchy(jobs);
+                };
+                op.undoFn = [applySnap, bs = std::move(beforeSnaps)]() { applySnap(bs); };
+                op.redoFn = [applySnap, as = std::move(afterSnaps)]() { applySnap(as); };
+                he.ops.push_back(std::move(op));
+                scene.commitHistory(std::move(he));
+                scene.animation().evaluateIntoScene(scene, scene.animation().timeline().currentFrame);
+                JobSystem jobs(1);
+                scene.evaluateHierarchy(jobs);
+            }
+            return {touched > 0, "{\"updatedKeys\":" + std::to_string(touched) + "}", id};
+        });
+
+    bus.registerCommand(
+        {"animation.trajectory", "Sample 3D motion path trajectory and keyframe points for an entity",
+         {{"id", ArgType::EntityId, true}, {"frame", ArgType::Int, false}}},
+        [&scene](const CommandArgs& args) -> CommandResult {
+            const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
+            if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
+            std::vector<Vec3d> pts, keys;
+            std::vector<f64> keyFrames;
+            if (!scene.animation().sampleEntityMotionPath(scene, id, 32u, pts, keys, &keyFrames)) {
+                return {true, "{\"samples\":[],\"keys\":[],\"sample\":null}", id};
+            }
+            const f64 reqFrame = CommandBus::getArg<i64>(args, "frame")
+                                     ? static_cast<f64>(*CommandBus::getArg<i64>(args, "frame"))
+                                     : scene.animation().timeline().currentFrame;
+            // Read-only world evaluation at reqFrame without mutating SceneStore
+            std::vector<EntityId> chain;
+            for (EntityId cur = id; cur.isValid() && scene.isAlive(cur); cur = scene.parentOf(cur)) {
+                chain.push_back(cur);
+                if (chain.size() > 64) break;
+            }
+            std::reverse(chain.begin(), chain.end());
+            Mat4d acc = Mat4d::identity();
+            for (EntityId node : chain) {
+                const u32 ns = scene.toDense(node);
+                const Guid128 ng = scene.guids()[ns];
+                const Mat4d& loc = scene.localTransforms()[ns];
+                Vec3d p = loc.translationVec();
+                Vec3d r = Mat4d::extractEulerXYZ(loc) * (180.0 / kPiD);
+                Vec3d s = loc.columnLengths();
+                bool anim = false;
+                for (const auto& tr : scene.animation().tracks()) {
+                    if (tr.targetGuid != ng || tr.keys.empty()) continue;
+                    const f64 v = tr.evaluate(reqFrame);
+                    switch (tr.channel) {
+                    case AnimChannelKind::PosX: p.x = v; anim = true; break;
+                    case AnimChannelKind::PosY: p.y = v; anim = true; break;
+                    case AnimChannelKind::PosZ: p.z = v; anim = true; break;
+                    case AnimChannelKind::RotX: r.x = v; anim = true; break;
+                    case AnimChannelKind::RotY: r.y = v; anim = true; break;
+                    case AnimChannelKind::RotZ: r.z = v; anim = true; break;
+                    case AnimChannelKind::SclX: s.x = std::max(v, 1e-4); anim = true; break;
+                    case AnimChannelKind::SclY: s.y = std::max(v, 1e-4); anim = true; break;
+                    case AnimChannelKind::SclZ: s.z = std::max(v, 1e-4); anim = true; break;
+                    default: break;
+                    }
+                }
+                acc = Mat4d::mulAffine(acc, anim ? Mat4d::trs(p, r * (kPiD / 180.0), s) : loc);
+            }
+            const Vec3d sampleW = acc.translationVec() * 1000.0;
+
+            std::ostringstream oss;
+            oss.precision(12);
+            oss << "{\"samples\":[";
+            for (size_t i = 0; i < pts.size(); ++i) {
+                if (i > 0) oss << ",";
+                oss << "[" << (pts[i].x * 1000.0) << "," << (pts[i].y * 1000.0) << "," << (pts[i].z * 1000.0) << "]";
+            }
+            const Guid128 ownerGuid = scene.guids()[scene.toDense(id)];
+            const Mat4d& ownerLoc = scene.localTransforms()[scene.toDense(id)];
+            oss << "],\"keys\":[";
+            for (size_t i = 0; i < keys.size(); ++i) {
+                if (i > 0) oss << ",";
+                const f64 kf = (i < keyFrames.size()) ? keyFrames[i] : 0.0;
+                Vec3d localPos = ownerLoc.translationVec();
+                Vec3d inV{0, 0, 0}, outV{0, 0, 0};
+                for (int a = 0; a < 3; ++a) {
+                    const auto* tr = scene.animation().findTrack(ownerGuid, static_cast<AnimChannelKind>(a));
+                    if (!tr || tr->keys.empty()) continue;
+                    const f64 v = tr->evaluate(kf);
+                    if (a == 0) localPos.x = v; else if (a == 1) localPos.y = v; else localPos.z = v;
+                    for (const auto& k : tr->keys) {
+                        if (std::abs(k.frame - kf) <= 1e-3) {
+                            if (a == 0) { inV.x = k.inTangent.y; outV.x = k.outTangent.y; }
+                            else if (a == 1) { inV.y = k.inTangent.y; outV.y = k.outTangent.y; }
+                            else { inV.z = k.inTangent.y; outV.z = k.outTangent.y; }
+                            break;
+                        }
+                    }
+                }
+                oss << "{\"frame\":" << kf
+                    << ",\"position\":[" << (localPos.x * 1000.0) << "," << (localPos.y * 1000.0) << "," << (localPos.z * 1000.0) << "]"
+                    << ",\"in\":[" << (inV.x * 1000.0) << "," << (inV.y * 1000.0) << "," << (inV.z * 1000.0) << "]"
+                    << ",\"out\":[" << (outV.x * 1000.0) << "," << (outV.y * 1000.0) << "," << (outV.z * 1000.0) << "]"
+                    << ",\"world\":[" << (keys[i].x * 1000.0) << "," << (keys[i].y * 1000.0) << "," << (keys[i].z * 1000.0) << "]}";
+            }
+            oss << "],\"sample\":{\"frame\":" << reqFrame << ",\"world\":[" << sampleW.x << "," << sampleW.y << "," << sampleW.z << "]}}";
+            return {true, oss.str(), id};
+        });
+
+    bus.registerCommand(
+        {"curves.inspect", "Inspect Curves Editor visibility, mode, and animated track count", {}},
+        [&scene, state](const CommandArgs&) -> CommandResult {
+            bool open = state->curvesVisible;
+            std::string mode = state->curvesMode;
+            std::vector<u32> axes = state->curvesAxes;
+            u32 channels = static_cast<u32>(scene.animation().tracks().size());
+            u32 samples = 0u, triangles = 0u;
+            if (state->viewport.getCurvesState) {
+                state->viewport.getCurvesState(open, mode, axes, channels, samples, triangles);
+            }
+            std::ostringstream oss;
+            oss << "{\"open\":" << (open ? "true" : "false")
+                << ",\"visible\":" << (open ? "true" : "false")
+                << ",\"mode\":" << jsonEscapeStr(mode)
+                << ",\"axes\":[";
+            for (size_t i = 0; i < axes.size(); ++i) {
+                if (i > 0) oss << ",";
+                oss << axes[i];
+            }
+            oss << "],\"tracks\":" << scene.animation().tracks().size()
+                << ",\"samples\":" << samples
+                << ",\"triangles\":" << triangles << "}";
+            return {true, oss.str()};
+        });
+
+    bus.registerCommand(
+        {"curves.view", "Configure Curves Editor visibility, mode, axes, and fit",
+         {{"open", ArgType::Bool, false}, {"mode", ArgType::String, false},
+          {"axes", ArgType::Any, false}, {"fit", ArgType::Bool, false}}},
+        [&scene, state](const CommandArgs& args) -> CommandResult {
+            std::string nextMode = state->curvesMode;
+            if (const auto* m = CommandBus::getArg<std::string>(args, "mode")) {
+                const std::string lm = toLowerCopy(*m);
+                if (lm != "time" && lm != "2d" && lm != "3d") {
+                    return {false, "Invalid curves mode: " + *m + " (expected time|2d|3d)"};
+                }
+                nextMode = lm;
+            }
+            const size_t trackCount = scene.animation().tracks().size();
+            const bool nextOpen = CommandBus::getArg<bool>(args, "open") ? *CommandBus::getArg<bool>(args, "open") : state->curvesVisible;
+            if (!nextOpen && CommandBus::getArg<std::string>(args, "mode") == nullptr) {
+                nextMode = "time";
+            }
+            if (nextOpen || CommandBus::getArg<std::string>(args, "mode") != nullptr) {
+                if (nextMode == "2d" && trackCount < 2u) {
+                    return {false, "2d dependency mode requires at least 2 animation channels"};
+                }
+                if (nextMode == "3d" && trackCount < 3u) {
+                    return {false, "3d dependency mode requires at least 3 animation channels"};
+                }
+            }
+            std::vector<u32> nextAxes = state->curvesAxes;
+            if (const auto* aStr = CommandBus::getArg<std::string>(args, "axes"); aStr && !aStr->empty()) {
+                SimpleJson arr{};
+                if (!parseSimpleJson(*aStr, arr) || arr.k != SimpleJson::K::Arr || arr.a.empty()) {
+                    return {false, "axes must be a non-empty JSON array of channel indices"};
+                }
+                std::vector<u32> parsed;
+                std::unordered_set<u32> seen;
+                for (const auto& el : arr.a) {
+                    i64 iv = -1;
+                    if (!el.asExactInt(iv) || iv < 0 || static_cast<size_t>(iv) >= trackCount) {
+                        return {false, "Curves axis index out of range"};
+                    }
+                    const u32 idx = static_cast<u32>(iv);
+                    if (!seen.insert(idx).second) {
+                        return {false, "Duplicate curves axis index"};
+                    }
+                    parsed.push_back(idx);
+                }
+                if (nextMode == "2d" && parsed.size() != 2u) return {false, "2d mode requires exactly 2 distinct axes"};
+                if (nextMode == "3d" && parsed.size() != 3u) return {false, "3d mode requires exactly 3 distinct axes"};
+                nextAxes = std::move(parsed);
+            } else if (nextMode == "2d" && nextAxes.size() != 2u && trackCount >= 2u) {
+                nextAxes = {0u, 1u};
+            } else if (nextMode == "3d" && nextAxes.size() != 3u && trackCount >= 3u) {
+                nextAxes = {0u, 1u, 2u};
+            }
+
+            const bool doFit = CommandBus::getArg<bool>(args, "fit") ? *CommandBus::getArg<bool>(args, "fit") : false;
+            state->curvesVisible = nextOpen;
+            state->curvesMode    = nextMode;
+            state->curvesAxes    = std::move(nextAxes);
+            if (state->viewport.setCurvesView) {
+                state->viewport.setCurvesView(state->curvesVisible, state->curvesMode, state->curvesAxes, doFit);
+            }
+
+            std::ostringstream oss;
+            oss << "{\"open\":" << (state->curvesVisible ? "true" : "false")
+                << ",\"mode\":" << jsonEscapeStr(state->curvesMode)
+                << ",\"axes\":[";
+            for (size_t i = 0; i < state->curvesAxes.size(); ++i) {
+                if (i > 0) oss << ",";
+                oss << state->curvesAxes[i];
+            }
+            oss << "]}";
+            return {true, oss.str()};
+        });
+
+    // =========================================================================
+    // 8. UV Tools (6 canonical tools — exact Web schemas)
+    // =========================================================================
+    bus.registerCommand(
+        {"uv.inspect", "Inspect UV diagnostics (islands, coverage, flipped tris, texel density, custom cubic box projection)",
+         {{"id", ArgType::EntityId, true}, {"includeCells", ArgType::Bool, false},
+          {"includeTriangles", ArgType::Bool, false}, {"maxItems", ArgType::Int, false}}},
+        [&scene, meshes](const CommandArgs& args) -> CommandResult {
+            const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
+            if (!id.isValid() || !scene.isAlive(id) || !meshes) return {false, "Mesh not available"};
+            const u32 mi = scene.meshIndices()[scene.toDense(id)];
+            if (mi >= meshes->size()) return {false, "Entity has no polygon mesh"};
+            const CanonicalMesh& cm = (*meshes)[mi];
+            const auto d = uv_tools::computeUvDiagnostics(cm);
+            const size_t tc = cm.indices.size() / 3u;
+            const bool hasUv = cm.hasAuthoredUv && cm.uvs.size() == cm.positions.size();
+            f64 totalUvArea = 0.0;
+            if (hasUv) {
+                for (size_t f = 0; f < tc; ++f) {
+                    const Vec2f& a = cm.uvs[cm.indices[f * 3 + 0]];
+                    const Vec2f& b = cm.uvs[cm.indices[f * 3 + 1]];
+                    const Vec2f& c = cm.uvs[cm.indices[f * 3 + 2]];
+                    const f64 area2 = static_cast<f64>(b.x - a.x) * static_cast<f64>(c.y - a.y) -
+                                      static_cast<f64>(b.y - a.y) * static_cast<f64>(c.x - a.x);
+                    totalUvArea += std::abs(area2) * 0.5;
+                }
+            }
+            const bool incTris = CommandBus::getArg<bool>(args, "includeTriangles") ? *CommandBus::getArg<bool>(args, "includeTriangles") : false;
+            const size_t maxItems = CommandBus::getArg<i64>(args, "maxItems")
+                                        ? static_cast<size_t>(std::clamp<i64>(*CommandBus::getArg<i64>(args, "maxItems"), 1, 100000))
+                                        : 10000u;
+            std::ostringstream oss;
+            oss.precision(9);
+            oss << "{\"id\":" << jsonEscapeStr(scene.guids()[scene.toDense(id)].toHex())
+                << ",\"hasUV\":" << (hasUv ? "true" : "false")
+                << ",\"hasAuthoredUv\":" << (hasUv ? "true" : "false")
+                << ",\"uvArea\":" << totalUvArea
+                << ",\"coverage\":" << d.uvCoverage
+                << ",\"islandCount\":" << d.islandCount
+                << ",\"islands\":" << d.islandCount
+                << ",\"flippedCount\":" << d.flippedTris
+                << ",\"flippedTris\":" << d.flippedTris
+                << ",\"triangleCount\":" << tc
+                << ",\"hasCustomUvProjection\":" << (cm.hasCustomUvProjection ? "true" : "false");
+            if (incTris && hasUv) {
+                const size_t lim = std::min(tc, maxItems);
+                oss << ",\"triangles\":[";
+                for (size_t f = 0; f < lim; ++f) {
+                    if (f > 0) oss << ",";
+                    const Vec2f& u0 = cm.uvs[cm.indices[f * 3 + 0]];
+                    const Vec2f& u1 = cm.uvs[cm.indices[f * 3 + 1]];
+                    const Vec2f& u2 = cm.uvs[cm.indices[f * 3 + 2]];
+                    oss << "{\"face\":" << f << ",\"uv\":[[" << u0.x << "," << u0.y << "],["
+                        << u1.x << "," << u1.y << "],[" << u2.x << "," << u2.y << "]]}";
+                }
+                oss << "]";
+            }
+            oss << "}";
+            return {true, oss.str(), id};
+        });
+
+    bus.registerCommand(
+        {"uv.unwrap", "Run Smart UV Unwrap or projection & shelf packing on entity mesh (1 Undo)",
+         {{"id", ArgType::EntityId, true}, {"method", ArgType::String, false}, {"axis", ArgType::String, false},
+          {"padding", ArgType::Double, false}, {"scale", ArgType::Double, false},
+          {"cells", ArgType::Any, false}, {"faces", ArgType::Any, false}}},
+        [&scene, meshes, commitMeshUndo, readDouble](const CommandArgs& args) -> CommandResult {
+            const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
+            if (!id.isValid() || !scene.isAlive(id) || !meshes) return {false, "Mesh not available"};
+            const u32 mi = scene.meshIndices()[scene.toDense(id)];
+            if (mi >= meshes->size()) return {false, "Entity has no polygon mesh"};
+            CanonicalMesh before = (*meshes)[mi];
+            const std::string meth = CommandBus::getArg<std::string>(args, "method") ? toLowerCopy(*CommandBus::getArg<std::string>(args, "method")) : "smart";
+            bool ok = false;
+            if (meth == "box" || meth == "cubic") {
+                ok = uv_tools::applyUvProjection((*meshes)[mi], uv_tools::UvProjectionKind::Box);
+            } else if (meth == "planar") {
+                ok = uv_tools::applyUvProjection((*meshes)[mi], uv_tools::UvProjectionKind::PlanarBestFit);
+            } else if (meth == "cylindrical") {
+                ok = uv_tools::applyUvProjection((*meshes)[mi], uv_tools::UvProjectionKind::Cylindrical);
+            } else if (meth == "spherical") {
+                ok = uv_tools::applyUvProjection((*meshes)[mi], uv_tools::UvProjectionKind::Spherical);
+            } else {
+                uv_tools::UvUnwrapParams p{};
+                p.angleLimitDeg = 62.0f;
+                p.islandMargin  = static_cast<f32>(std::clamp(readDouble(args, "padding", 0.012), 0.0, 0.25));
+                ok = uv_tools::unwrapUvSmart((*meshes)[mi], p);
+            }
+            if (!ok) return {false, "UV unwrap failed"};
+            if (args.contains("scale")) {
+                const f32 sc = static_cast<f32>(std::max(1e-4, readDouble(args, "scale", 1.0)));
+                uv_tools::UvTransformParams tp{};
+                tp.scale = {sc, sc};
+                uv_tools::transformUv((*meshes)[mi], tp);
+            }
+            commitMeshUndo(id, mi, std::move(before), "UV Unwrap");
+            const auto d = uv_tools::computeUvDiagnostics((*meshes)[mi]);
+            return {true, "{\"islands\":" + std::to_string(d.islandCount) + ",\"coverage\":" + std::to_string(d.uvCoverage) + "}", id};
+        });
+
+    bus.registerCommand(
+        {"uv.set", "Set or remove explicit cell/triangle UVs on entity mesh (1 Undo)",
+         {{"id", ArgType::EntityId, true}, {"cells", ArgType::Any, false},
+          {"triangles", ArgType::Any, false}, {"remove", ArgType::Bool, false}}},
+        [&scene, meshes, commitMeshUndo](const CommandArgs& args) -> CommandResult {
+            const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
+            if (!id.isValid() || !scene.isAlive(id) || !meshes) return {false, "Mesh not available"};
+            const u32 mi = scene.meshIndices()[scene.toDense(id)];
+            if (mi >= meshes->size()) return {false, "Entity has no polygon mesh"};
+            CanonicalMesh before = (*meshes)[mi];
+            if (const auto* rem = CommandBus::getArg<bool>(args, "remove"); rem && *rem) {
+                (*meshes)[mi].hasAuthoredUv = false;
+                (*meshes)[mi].uvs.clear();
+                commitMeshUndo(id, mi, std::move(before), "Remove UVs");
+                return {true, "{\"hasUV\":false}", id};
+            }
+            if (const auto* triStr = CommandBus::getArg<std::string>(args, "triangles"); triStr && !triStr->empty()) {
+                const auto nums = parseFlatNumbers(*triStr);
+                const size_t tc = before.indices.size() / 3u;
+                if (nums.size() != tc * 6u) {
+                    return {false, "triangles requires exactly 6 * triangleCount finite UV floats"};
+                }
+                CanonicalMesh next = before;
+                const size_t cornerCount = tc * 3u;
+                next.positions.resize(cornerCount);
+                next.normals.resize(cornerCount);
+                next.uvs.resize(cornerCount);
+                next.indices.resize(cornerCount);
+                for (size_t f = 0; f < tc; ++f) {
+                    for (size_t k = 0; k < 3u; ++k) {
+                        const size_t ci = f * 3u + k;
+                        const u32 oldVi = before.indices[ci];
+                        next.positions[ci] = before.positions[oldVi];
+                        next.normals[ci] = (oldVi < before.normals.size()) ? before.normals[oldVi] : Vec3f{0.0f, 1.0f, 0.0f};
+                        const f32 u = static_cast<f32>(nums[ci * 2u + 0u]);
+                        const f32 v = static_cast<f32>(nums[ci * 2u + 1u]);
+                        if (!std::isfinite(u) || !std::isfinite(v)) return {false, "UV coordinates must be finite"};
+                        next.uvs[ci] = {u, v};
+                        next.indices[ci] = static_cast<u32>(ci);
+                    }
+                }
+                next.hasAuthoredUv = true;
+                next.recomputeBounds();
+                (*meshes)[mi] = std::move(next);
+                scene.setMeshIndex(id, mi, (*meshes)[mi].sphere);
+                commitMeshUndo(id, mi, std::move(before), "Set UVs");
+                return {true, "{\"hasUV\":true,\"domain\":\"mesh\",\"triangleCount\":" + std::to_string(tc) + "}", id};
+            }
+            if (!uv_tools::applyUvProjection((*meshes)[mi], uv_tools::UvProjectionKind::Box)) return {false, "UV set failed"};
+            commitMeshUndo(id, mi, std::move(before), "Set UVs");
+            return {true, "{\"hasUV\":true}", id};
+        });
+
+    bus.registerCommand(
+        {"uv.transform", "Translate, rotate, scale, flip, or normalize UVs on entity mesh (1 Undo)",
+         {{"id", ArgType::EntityId, true}, {"translate", ArgType::Any, false}, {"scale", ArgType::Any, false},
+          {"rotate", ArgType::Double, false}, {"pivot", ArgType::Any, false}, {"flipU", ArgType::Bool, false},
+          {"flipV", ArgType::Bool, false}, {"normalize", ArgType::Bool, false}, {"padding", ArgType::Double, false},
+          {"cells", ArgType::Any, false}, {"faces", ArgType::Any, false}}},
+        [&scene, meshes, commitMeshUndo, readDouble](const CommandArgs& args) -> CommandResult {
+            const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
+            if (!id.isValid() || !scene.isAlive(id) || !meshes) return {false, "Mesh not available"};
+            const u32 mi = scene.meshIndices()[scene.toDense(id)];
+            if (mi >= meshes->size()) return {false, "Entity has no polygon mesh"};
+            CanonicalMesh before = (*meshes)[mi];
+            uv_tools::UvTransformParams tp{};
+            if (const auto* tStr = CommandBus::getArg<std::string>(args, "translate"); tStr && !tStr->empty()) {
+                const auto nums = parseFlatNumbers(*tStr);
+                if (nums.size() >= 2u) tp.offset = {static_cast<f32>(nums[0]), static_cast<f32>(nums[1])};
+            }
+            if (const auto* sStr = CommandBus::getArg<std::string>(args, "scale"); sStr && !sStr->empty()) {
+                const auto nums = parseFlatNumbers(*sStr);
+                if (nums.size() >= 2u) tp.scale = {static_cast<f32>(nums[0]), static_cast<f32>(nums[1])};
+                else if (nums.size() == 1u) tp.scale = {static_cast<f32>(nums[0]), static_cast<f32>(nums[0])};
+            }
+            if (const auto* fu = CommandBus::getArg<bool>(args, "flipU"); fu && *fu) tp.scale.x = -tp.scale.x;
+            if (const auto* fv = CommandBus::getArg<bool>(args, "flipV"); fv && *fv) tp.scale.y = -tp.scale.y;
+            tp.rotationDeg = static_cast<f32>(readDouble(args, "rotate", 0.0));
+            if (!uv_tools::transformUv((*meshes)[mi], tp)) return {false, "UV transform failed"};
+            commitMeshUndo(id, mi, std::move(before), "Transform UVs");
+            return {true, "Transformed UVs", id};
+        });
+
+    bus.registerCommand(
+        {"uv.renderTemplate", "Rasterize UV wireframe layout template into RGBA8 buffer",
+         {{"id", ArgType::EntityId, true}, {"width", ArgType::Int, false}, {"height", ArgType::Int, false},
+          {"background", ArgType::String, false}, {"lineColor", ArgType::String, false}, {"lineWidth", ArgType::Double, false},
+          {"fillIslands", ArgType::Bool, false}, {"includeTexture", ArgType::Bool, false}, {"labels", ArgType::Bool, false}}},
+        [&scene, meshes](const CommandArgs& args) -> CommandResult {
+            const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
+            if (!id.isValid() || !scene.isAlive(id) || !meshes) return {false, "Mesh not available"};
+            const u32 mi = scene.meshIndices()[scene.toDense(id)];
+            if (mi >= meshes->size()) return {false, "Entity has no polygon mesh"};
+            const u32 w = CommandBus::getArg<i64>(args, "width")  ? static_cast<u32>(std::clamp<i64>(*CommandBus::getArg<i64>(args, "width"),  64, 2048)) : 512u;
+            const u32 h = CommandBus::getArg<i64>(args, "height") ? static_cast<u32>(std::clamp<i64>(*CommandBus::getArg<i64>(args, "height"), 64, 2048)) : w;
+            std::vector<u8> rgba;
+            if (!uv_tools::renderUvTemplateRgba((*meshes)[mi], w, h, rgba, false)) return {false, "UV template render failed"};
+            return {true, "{\"width\":" + std::to_string(w) + ",\"height\":" + std::to_string(h) + ",\"bytes\":" + std::to_string(rgba.size()) + "}", id};
+        });
+
+    bus.registerCommand(
+        {"uv.window", "Open, close, toggle, or inspect standalone UV Editor window",
+         {{"action", ArgType::String, true}, {"id", ArgType::EntityId, false}}},
+        [state](const CommandArgs& args) -> CommandResult {
+            const std::string act = toLowerCopy(*CommandBus::getArg<std::string>(args, "action"));
+            if (act == "open" || act == "focus") state->uvWindowOpen = true;
+            else if (act == "close") state->uvWindowOpen = false;
+            else if (act == "toggle") state->uvWindowOpen = !state->uvWindowOpen;
+            else if (act != "inspect" && act != "status") return {false, "Unknown uv.window action: " + act};
+            return {true, "{\"open\":" + std::string(state->uvWindowOpen ? "true" : "false") + "}"};
+        });
+}
+
+} // namespace frame::editor::ai_detail

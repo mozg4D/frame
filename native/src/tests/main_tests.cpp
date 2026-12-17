@@ -1907,7 +1907,7 @@ static void testCoreDx12OrthoWireLightsAndPng(JobSystem& jobs, const std::filesy
     visBuf.syncLights(cmd, 0, gLights);
     visBuf.renderViewport(cmd, 0, tPane, nullptr, camTop, sc.gpuOrigin(),
                           static_cast<u32>(gpuInst.size()), render::ShadingMode::Solid, false, 160, 120, 0.0f, false, &matSys);
-    render::VisBufRenderer::copyColorRegion(cmd, tComposite.colorTex.resource.Get(), 320, 0, tPane);
+    render::VisBufRenderer::copyColorRegion(cmd, tComposite, 320, 0, tPane);
     dx12.submitFrameCommands(0);
     dx12.waitIdle();
 
@@ -11112,6 +11112,24 @@ static void testWave6Cat13To14Parity(JobSystem& jobs,
                       "OP-13.05 UV Viewer draws SplinePatch patchUV cell loops with ZERO text");
             }
 
+            // Queue more than the initial allocation and force multiple atlas pages.
+            {
+                uiRenderer.beginFrame(640, 480);
+                for (u32 i = 0; i < 25000; ++i)
+                    uiRenderer.pushRect({0, 0, 2, 2}, {0, 0, 640, 480}, 0xffffffffu);
+                uiRenderer.beginSubPass(640, 480);
+                CHECK(uiRenderer.passStart() == 25000, "UI subpass retains more than 24576 quads");
+                auto& atlas = uiRenderer.textAtlas();
+                const auto first = atlas.getGlyph('A', ui::FontKind::Sans, 72);
+                bool paged = false;
+                for (u32 size = 72; size > 40 && !paged; --size)
+                    for (u32 cp = 33; cp < 127; ++cp)
+                        if (atlas.getGlyph(cp, ui::FontKind::Sans, size).atlasSrv != first.atlasSrv) paged = true;
+                const auto again = atlas.getGlyph('A', ui::FontKind::Sans, 72);
+                CHECK(paged && first.atlasSrv != kInvalidU32 && first.atlasSrv == again.atlasSrv &&
+                      first.u0 == again.u0 && first.v0 == again.v0, "Full glyph page preserves queued UVs");
+            }
+
             // 2. OP-13.06 GPU Live Cubic UV Projection Pixel Diff (updateMeshUvProjectionInPlace)
             {
                 SceneStore scGpu;
@@ -11286,6 +11304,34 @@ static void testWave6Cat13To14Parity(JobSystem& jobs,
                           "OP-14.05 Streaming video starts with valid MP4 'ftyp' (or AVI 'RIFF') container header");
                 }
                 std::error_code ec;
+                std::filesystem::remove(actualOut, ec);
+
+                const auto aviPath = tmpMp4.parent_path() / "frame_w65_index.avi";
+                CHECK(!writer.open(aviPath, 32768, 2, 60), "AVI rejects signed rectangle overflow");
+                CHECK(writer.open(aviPath, 17, 19, 60) &&
+                      writer.writeFrameRgba(frameRgba.data(), 320, 240) &&
+                      writer.writeFrameRgba(frameRgba.data(), 320, 240) && writer.finalize(),
+                      "Odd AVI dimensions retain authored rectangle");
+                {
+                    std::ifstream file(aviPath, std::ios::binary);
+                    const std::string bytes((std::istreambuf_iterator<char>(file)), {});
+                    const auto index = bytes.find("idx1"), movi = bytes.find("movi");
+                    auto word = [&](size_t pos) {
+                        u32 value = 0;
+                        if (pos <= bytes.size() && bytes.size() - pos >= 4)
+                            std::memcpy(&value, bytes.data() + pos, 4);
+                        return value;
+                    };
+                    CHECK(index != std::string::npos && movi != std::string::npos &&
+                          word(4) + 8 == bytes.size() && (word(44) & 16) && word(index+4) == 32 &&
+                          word(index+16) == 4 && word(index+20) == 52*19 &&
+                          bytes.substr(movi + word(index+32), 4) == "00db",
+                          "AVI idx1 locates second keyframe relative to movi with padded BGR rows");
+                }
+                std::filesystem::remove(aviPath, ec);
+                CHECK(writer.open(tmpMp4, 319, 239, 60, &actualOut) &&
+                      writer.writeFrameRgba(frameRgba.data(), 320, 240) && writer.finalize(),
+                      "Odd source size and larger input buffer encode safely");
                 std::filesystem::remove(actualOut, ec);
 
                 // Verify cancel() removes partial file

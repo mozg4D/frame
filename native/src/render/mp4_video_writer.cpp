@@ -44,6 +44,45 @@ void writeFourCc(std::ofstream& f, const char cc[4]) {
 
 Mp4VideoWriter::~Mp4VideoWriter() {
     if (open_) cancel();
+    stopEncoder();
+}
+
+// The caller can be a Win32 STA. All COM and sink operations, including
+// failure cleanup, belong to one MTA. Synchronous submission bounds the queue
+// and keeps the caller's scratch frame alive until WriteSample returns.
+bool Mp4VideoWriter::onEncoder(std::function<bool()> job) {
+    if (!encoder_.joinable()) {
+        stopping_ = false;
+        encoder_ = std::thread([this] {
+            for (;;) {
+                std::unique_lock lock(mutex_);
+                available_.wait(lock, [&] { return stopping_ || pending_.valid(); });
+                if (stopping_) break;
+                auto task = std::move(pending_);
+                lock.unlock();
+                task();
+            }
+            releaseMf();
+        });
+    }
+    std::packaged_task<bool()> task(std::move(job));
+    auto result = task.get_future();
+    {
+        std::lock_guard lock(mutex_);
+        pending_ = std::move(task);
+    }
+    available_.notify_one();
+    return result.get();
+}
+
+void Mp4VideoWriter::stopEncoder() {
+    if (!encoder_.joinable()) return;
+    {
+        std::lock_guard lock(mutex_);
+        stopping_ = true;
+    }
+    available_.notify_one();
+    encoder_.join();
 }
 
 void Mp4VideoWriter::releaseMf() {
@@ -65,7 +104,7 @@ bool Mp4VideoWriter::openMediaFoundation(const std::filesystem::path& path, std:
     HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     if (SUCCEEDED(hr)) {
         comInited_ = true;
-    } else if (hr != RPC_E_CHANGED_MODE) {
+    } else {
         if (outError) *outError = "CoInitializeEx failed";
         return false;
     }
@@ -96,6 +135,15 @@ bool Mp4VideoWriter::openMediaFoundation(const std::filesystem::path& path, std:
     }
     sinkWriter_ = writer;
 
+    const auto setFrame = [&](IMFMediaType* type) {
+        HRESULT status = MFSetAttributeSize(type, MF_MT_FRAME_SIZE, encW_, encH_);
+        if (SUCCEEDED(status) && (encW_ != srcW_ || encH_ != srcH_)) {
+            MFVideoArea crop{};
+            crop.Area = {static_cast<LONG>(srcW_), static_cast<LONG>(srcH_)};
+            status = type->SetBlob(MF_MT_GEOMETRIC_APERTURE, reinterpret_cast<const UINT8*>(&crop), sizeof(crop));
+        }
+        return status;
+    };
     // Configure H.264 output media type
     IMFMediaType* outType = nullptr;
     hr = MFCreateMediaType(&outType);
@@ -107,7 +155,7 @@ bool Mp4VideoWriter::openMediaFoundation(const std::filesystem::path& path, std:
         hr = outType->SetUINT32(MF_MT_AVG_BITRATE, bitrate);
     }
     if (SUCCEEDED(hr)) hr = outType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-    if (SUCCEEDED(hr)) hr = MFSetAttributeSize(outType, MF_MT_FRAME_SIZE, encW_, encH_);
+    if (SUCCEEDED(hr)) hr = setFrame(outType);
     if (SUCCEEDED(hr)) hr = MFSetAttributeRatio(outType, MF_MT_FRAME_RATE, fps_, 1);
     if (SUCCEEDED(hr)) hr = MFSetAttributeRatio(outType, MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
     if (SUCCEEDED(hr)) outType->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main);
@@ -128,7 +176,7 @@ bool Mp4VideoWriter::openMediaFoundation(const std::filesystem::path& path, std:
     if (SUCCEEDED(hr)) hr = inType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
     if (SUCCEEDED(hr)) hr = inType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
     if (SUCCEEDED(hr)) hr = inType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-    if (SUCCEEDED(hr)) hr = MFSetAttributeSize(inType, MF_MT_FRAME_SIZE, encW_, encH_);
+    if (SUCCEEDED(hr)) hr = setFrame(inType);
     if (SUCCEEDED(hr)) hr = MFSetAttributeRatio(inType, MF_MT_FRAME_RATE, fps_, 1);
     if (SUCCEEDED(hr)) hr = MFSetAttributeRatio(inType, MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
     if (SUCCEEDED(hr)) hr = inType->SetUINT32(MF_MT_DEFAULT_STRIDE, static_cast<UINT32>(static_cast<INT32>(encW_ * 4u)));
@@ -152,6 +200,10 @@ bool Mp4VideoWriter::openMediaFoundation(const std::filesystem::path& path, std:
 }
 
 bool Mp4VideoWriter::openStreamingAvi(const std::filesystem::path& path, std::string* outError) {
+    if (srcW_ > 32767u || srcH_ > 32767u) {
+        if (outError) *outError = "AVI frame exceeds the signed 16-bit stream rectangle";
+        return false;
+    }
     aviFile_.open(path, std::ios::binary | std::ios::trunc);
     if (!aviFile_) {
         if (outError) *outError = "Cannot open AVI fallback output file";
@@ -176,9 +228,9 @@ bool Mp4VideoWriter::openStreamingAvi(const std::filesystem::path& path, std::st
     writeFourCc(aviFile_, "avih");
     writeLe32(aviFile_, 56u);
     writeLe32(aviFile_, usPerFrame);
-    writeLe32(aviFile_, imgBytes * fps_);
+    writeLe32(aviFile_, static_cast<u32>(std::min<u64>(u64(imgBytes) * fps_, UINT32_MAX)));
     writeLe32(aviFile_, 0u);
-    writeLe32(aviFile_, 0u);
+    writeLe32(aviFile_, 0x10u); // AVIF_HASINDEX
     aviTotalFramesPos1_ = static_cast<u64>(aviFile_.tellp());
     writeLe32(aviFile_, 0u);
     writeLe32(aviFile_, 0u);
@@ -242,7 +294,8 @@ bool Mp4VideoWriter::open(const std::filesystem::path& path,
                           std::filesystem::path* outActualPath,
                           std::string* outError) {
     if (open_) cancel();
-    if (width < 2u || height < 2u) {
+    if (width < 2u || height < 2u || width > 65535u || height > 65535u ||
+        u64(std::max(16u, (width + 1u) & ~1u)) * std::max(16u, (height + 1u) & ~1u) * 4u > UINT32_MAX) {
         if (outError) *outError = "Invalid video dimensions";
         return false;
     }
@@ -258,12 +311,13 @@ bool Mp4VideoWriter::open(const std::filesystem::path& path,
 
     std::string mfErr;
     const bool wantsAvi = (path.extension() == ".avi" || path.extension() == ".AVI");
-    if (!wantsAvi && openMediaFoundation(path, &mfErr)) {
+    if (!wantsAvi && onEncoder([&] { return openMediaFoundation(path, &mfErr); })) {
         open_ = true;
         if (outActualPath) *outActualPath = actualPath_;
         return true;
     }
 
+    stopEncoder();
     // Fallback to streaming O(1)-RAM AVI if MF H.264 encoder is unavailable
     std::filesystem::path aviPath = path;
     if (!wantsAvi) aviPath.replace_extension(".avi");
@@ -285,7 +339,8 @@ bool Mp4VideoWriter::writeFrameRgba(const u8* rgba, u32 width, u32 height) {
         const u32 rowBytes = ((srcW_ * 3u) + 3u) & ~3u;
         const u32 imgBytes = rowBytes * srcH_;
         // Guard RIFF AVI 1.0 32-bit size limit (~4 GiB) cleanly
-        if (aviMoviBytes_ + static_cast<u64>(imgBytes) + 16ull > 0xEFFFFFFFull) return false;
+        const u64 projected = aviMoviSizePos_ + 4 + aviMoviBytes_ + 8 + imgBytes + 8 + 16ull * (frameCount_ + 1);
+        if (projected - 8 > UINT32_MAX) return false;
         writeFourCc(aviFile_, "00db");
         writeLe32(aviFile_, imgBytes);
         const u32 copyW = std::min(width, srcW_);
@@ -309,22 +364,26 @@ bool Mp4VideoWriter::writeFrameRgba(const u8* rgba, u32 width, u32 height) {
     }
 
     // Convert RGBA -> BGRA top-down into reusable scratch buffer (O(1) RAM across all frames!)
-    const u32 copyW = std::min(width, encW_);
-    const u32 copyH = std::min(height, encH_);
-    if (copyW < encW_ || copyH < encH_) {
-        std::fill(scratchBgra_.begin(), scratchBgra_.end(), static_cast<u8>(0));
-    }
-    for (u32 y = 0; y < copyH; ++y) {
-        const u8* srcRow = rgba + static_cast<size_t>(y) * static_cast<size_t>(width) * 4u;
-        u8* dstRow       = scratchBgra_.data() + static_cast<size_t>(y) * static_cast<size_t>(encW_) * 4u;
-        for (u32 x = 0; x < copyW; ++x) {
-            dstRow[x * 4u + 0u] = srcRow[x * 4u + 2u]; // B
-            dstRow[x * 4u + 1u] = srcRow[x * 4u + 1u]; // G
-            dstRow[x * 4u + 2u] = srcRow[x * 4u + 0u]; // R
+    // Crop to the authored rectangle and extend the last pixel into the
+    // encoder's even-sized padding so 4:2:0 filtering cannot add a black rim.
+    const u32 copyW = std::min(width, srcW_);
+    const u32 copyH = std::min(height, srcH_);
+    for (u32 y = 0; y < encH_; ++y) {
+        const u8* srcRow = rgba + size_t(std::min(y, copyH - 1)) * width * 4;
+        u8* dstRow = scratchBgra_.data() + size_t(y) * encW_ * 4;
+        for (u32 x = 0; x < encW_; ++x) {
+            const auto* pixel = srcRow + 4 * std::min(x, copyW - 1);
+            dstRow[x * 4u + 0u] = pixel[2];
+            dstRow[x * 4u + 1u] = pixel[1];
+            dstRow[x * 4u + 2u] = pixel[0];
             dstRow[x * 4u + 3u] = 255u;                // X/A
         }
     }
 
+    return onEncoder([this] { return writeMediaFrame(); });
+}
+
+bool Mp4VideoWriter::writeMediaFrame() {
     const DWORD cbBuffer = static_cast<DWORD>(scratchBgra_.size());
     IMFMediaBuffer* buf = nullptr;
     HRESULT hr = MFCreateMemoryBuffer(cbBuffer, &buf);
@@ -367,6 +426,16 @@ bool Mp4VideoWriter::finalize() {
     if (!open_) return false;
     bool ok = true;
     if (aviFallback_) {
+        // Constant-size uncompressed chunks need no in-memory index.
+        const u32 bytes = ((srcW_ * 3u + 3u) & ~3u) * srcH_;
+        writeFourCc(aviFile_, "idx1");
+        writeLe32(aviFile_, 16u * frameCount_);
+        for (u32 i = 0; i < frameCount_; ++i) {
+            writeFourCc(aviFile_, "00db");
+            writeLe32(aviFile_, 0x10u); // AVIIF_KEYFRAME
+            writeLe32(aviFile_, 4u + i * (bytes + 8u));
+            writeLe32(aviFile_, bytes);
+        }
         const u64 endPos = static_cast<u64>(aviFile_.tellp());
         const u32 riffSz = static_cast<u32>(std::min<u64>(endPos - 8ull, 0xFFFFFFFFull));
         const u32 moviSz = static_cast<u32>(std::min<u64>(aviMoviBytes_, 0xFFFFFFFFull));
@@ -381,9 +450,9 @@ bool Mp4VideoWriter::finalize() {
         aviFile_.flush();
         ok = aviFile_.good();
         aviFile_.close();
-    } else if (sinkWriter_) {
-        ok = SUCCEEDED(sinkWriter_->Finalize());
-        releaseMf();
+    } else {
+        ok = onEncoder([this] { return SUCCEEDED(sinkWriter_->Finalize()); });
+        stopEncoder();
     }
     open_ = false;
     scratchBgra_.clear();
@@ -396,7 +465,7 @@ void Mp4VideoWriter::cancel() {
     if (aviFallback_) {
         aviFile_.close();
     } else {
-        releaseMf();
+        stopEncoder();
     }
     open_ = false;
     scratchBgra_.clear();

@@ -80,6 +80,13 @@ add_library(frame_scene STATIC
     "${FRAME_SRC_DIR}/scene/animation.cpp"
     "${FRAME_SRC_DIR}/scene/morph_physics.cpp"
     "${FRAME_SRC_DIR}/scene/scene_store.cpp"
+    "${FRAME_SRC_DIR}/scene/scene_store_helpers.cpp"
+    "${FRAME_SRC_DIR}/scene/scene_properties.cpp"
+    "${FRAME_SRC_DIR}/scene/scene_hierarchy.cpp"
+    "${FRAME_SRC_DIR}/scene/scene_history.cpp"
+    "${FRAME_SRC_DIR}/scene/scene_evaluation.cpp"
+    "${FRAME_SRC_DIR}/scene/scene_instances.cpp"
+    "${FRAME_SRC_DIR}/scene/scene_programs.cpp"
     "${FRAME_SRC_DIR}/scene/viewport_camera.cpp"
 )
 target_include_directories(frame_scene PUBLIC "${FRAME_SRC_DIR}")
