@@ -2346,6 +2346,40 @@ report.indexSHA256=createHash('sha256').update(await readFile(new URL('../index.
   })();
 }
 
+async function splineCursorZoomChecks(page) {
+  const checks=[],call=(name,args={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]);
+  const check=(name,pass,detail)=>{checks.push({name,pass,detail});assert.ok(pass,name);};
+  try{
+    await call('scene.new');
+    const source=await call('scene.create',{type:'text',params:{text:'Frame '.repeat(40)}});
+    await call('view.set',{index:0,single:true,mode:'object',shading:'solid',focus:source.hash});
+    const probe=()=>page.evaluate(id=>{
+      const display=frameEngine.splineDisplays.get(id),canvas=document.getElementById('frame-engine-canvas');
+      const rect=canvas.getBoundingClientRect();
+      for(const list of display.samples.values())for(const {position} of list){
+        const p=frameEngine.projectSplinePoint(id,position,0);
+        if(p[0]>rect.left+60&&p[0]<rect.right-60&&p[1]>rect.top+60&&p[1]<rect.bottom-60)
+          return {p,position};
+      }
+    },source.hash);
+    for(const button of ['wheel','right']){
+      const {p,position}=await probe(),x=Math.round(p[0]),y=Math.round(p[1])+5;
+      await page.mouse.move(x,y);
+      await page.evaluate(()=>{delete document.getElementById('frame-engine-canvas').dataset.zoomAnchor;});
+      if(button==='wheel')await page.mouse.wheel(0,-1);
+      else{await page.mouse.down({button});await page.mouse.move(x+2,y);}
+      await page.waitForFunction(()=>document.getElementById('frame-engine-canvas').dataset.zoomAnchor,undefined,{timeout:4000});
+      if(button==='right')await page.mouse.up({button});
+      const after=await page.evaluate(([id,position])=>{
+        const d=document.getElementById('frame-engine-canvas').dataset;
+        return {p:frameEngine.projectSplinePoint(id,position,0),anchor:JSON.parse(d.zoomAnchor),screen:JSON.parse(d.zoomScreen)};
+      },[source.hash,position]);
+      const move=Math.hypot(after.p[0]-p[0],after.p[1]-p[1]);
+      check(button+' starts a continuous perspective zoom near a spline',move>0&&move<.3&&Math.hypot(after.anchor[0]-after.screen[0],after.anchor[1]-after.screen[1])<1e-4,{p,after,move});
+    }
+    return {pass:true,checks};
+  }catch(error){return {pass:false,checks,error:error.stack};}
+}
 async function curvedTextSweepChecks(page) {
   const checks=[],call=(name,args={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]);
   const check=(name,ok,detail)=>{assert.ok(ok,name+' '+JSON.stringify(detail));checks.push({name,pass:true});};
@@ -2380,6 +2414,27 @@ async function curvedTextSweepChecks(page) {
         return [{start:projected(b)/length2,end:projected(c)/length2,subdiv:lod.edgeSubdivs[i]}];
       });
     },id);
+    // Any affine relation in the profile must survive at both cubic controls.
+    const residual=await page.evaluate(id=>{
+      const fp=frameEngine.scene.meshes.find(m=>m.hashId===id).fastPatch;
+      const chains=fp.data.sequences.filter(q=>q.segments.length&&fp.data.segments[q.segments[0]].approximation?.angle===10);
+      const sub=(a,b)=>a.map((x,i)=>x-b[i]),dot=(a,b)=>a.reduce((sum,x,i)=>sum+x*b[i],0);
+      let error=0;
+      for(let j=0;j<chains[0].segments.length;j++){
+        const cp=chains.map(q=>FrameSpline.K().segmentPoints(fp.data,q.segments[j]));
+        const delta=cp.map(row=>row.map((p,i)=>sub(p,cp[0][i])));
+        const [a]=delta[1],aa=dot(a,a);
+        const basis=delta.find(([b])=>aa*dot(b,b)-dot(a,b)**2>1e-6);
+        const [b]=basis,ab=dot(a,b),bb=dot(b,b),det=aa*bb-ab*ab;
+        for(const row of delta){
+          const [p]=row,x=(bb*dot(p,a)-ab*dot(p,b))/det,y=(aa*dot(p,b)-ab*dot(p,a))/det;
+          for(let k=1;k<=3;k++)for(let i=0;i<3;i++)
+            error=Math.max(error,Math.abs(row[k][i]-x*delta[1][k][i]-y*basis[k][i]));
+        }
+      }
+      return error;
+    },id);
+    check('Sweep preserves section proportions between stations',residual<1e-6,{residual});
     const folded=rails.filter(r=>!(r.start>=0&&r.start<=1&&r.end>=0&&r.end<=1));
     check('Offset rails retain path accuracy without folding back',rails.length>0&&!folded.length&&rails.every(r=>r.subdiv<18),folded);
     await call('scene.convert',{id});
@@ -2401,6 +2456,7 @@ async function curvedTextSweepChecks(page) {
 }
 
 export const splineSurfacesBrowserStages = [
+  {id: "splineCursorZoom", run: splineCursorZoomChecks, isolated: true},
   {id: "curvedTextSweep", run: curvedTextSweepChecks, isolated: true},
   {id: "splineTopologyBrowser", run: splineTopologyBrowserChecks},
   {id: "splineDisplaySamples", run: (page) => splineDisplaySampleChecks(page, {expectReuse: true})},
