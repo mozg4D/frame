@@ -6,7 +6,7 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-version" content="2026 17 dec 05:09">
+<meta name="frame-version" content="2026 17 dec 13:49">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -2924,7 +2924,58 @@ return {
       for (const e of [t.ha, t.hb]) {
       const t = e[0], r = e[1], s = e[2];
       e[0] = n[0] * t + n[4] * r + n[8] * s, e[1] = n[1] * t + n[5] * r + n[9] * s,
-e[2]=n[2]*t+n[6]*r+n[10]*s}return e}function h(){
+e[2]=n[2]*t+n[6]*r+n[10]*s}return e}
+// Both the general cage resolver and ordered planar profiles use strict even-odd nesting.
+function nestPlanarRegions(simple,children,eps){
+  const contains=(outer,inner)=>inner.every(([x,y])=>{
+    let inside=false;
+    for(let i=0,j=outer.length-1;i<outer.length;j=i++){
+      const [ax,ay]=outer[j],[bx,by]=outer[i],dx=bx-ax,dy=by-ay;
+      if((ay>y)!==(by>y)&&x<dx*(y-by)/dy+bx)inside=!inside;
+      const length2=dx*dx+dy*dy;
+      const t=length2?Math.max(0,Math.min(1,((x-ax)*dx+(y-ay)*dy)/length2)):0;
+      if(Math.hypot(x-ax-t*dx,y-ay-t*dy)<=eps)return false;
+    }
+    return inside;
+  });
+  // Sweep projected bounds along the longer axis. Keep the original loop order
+  // for ties and for the holes passed to the cap triangulator.
+  let minX=Infinity,minY=Infinity,maxX=-Infinity,maxY=-Infinity;
+  const boxes=simple.map((region,order)=>{
+    let left=Infinity,bottom=Infinity,right=-Infinity,top=-Infinity;
+    for(const [x,y] of region.poly){
+      left=Math.min(left,x);right=Math.max(right,x);
+      bottom=Math.min(bottom,y);top=Math.max(top,y);
+    }
+    minX=Math.min(minX,left);maxX=Math.max(maxX,right);
+    minY=Math.min(minY,bottom);maxY=Math.max(maxY,top);
+    return {region,order,left,right,bottom,top};
+  });
+  const horizontal=maxX-minX>=maxY-minY,lo=horizontal?'left':'bottom',hi=horizontal?'right':'top';
+  boxes.sort((a,b)=>a[lo]-b[lo]||b.region.area-a.region.area);
+  const active=[];
+  for(const box of boxes){
+    const {region}=box;
+    let best=null,count=0;
+    for(const other of active){
+      if(other[hi]<box[lo])continue;
+      active[count++]=other;
+      const candidate=other.region;
+      if(other.left>box.left||other.right<box.right||other.top<box.top||other.bottom>box.bottom||
+        candidate.component===region.component||candidate.area<=region.area||
+        best&&(candidate.area>best.region.area||candidate.area===best.region.area&&other.order>best.order))continue;
+      if(contains(candidate.poly,region.poly))best=other;
+    }
+    active.length=count;active.push(box);
+    if(best)region.parentRegion=best.region;
+  }
+  for(const region of simple)if(region.parentRegion){
+    let list=children.get(region.parentRegion);
+    if(!list)children.set(region.parentRegion,list=[]);
+    list.push(region);
+  }
+}
+function h(){
     const e = (e, t) => 2 === e.length ? [e[0] + t[0], e[1] + t[1]] : [e[0] + t[0], e[1] + t[1],
       e[2] + t[2]
     ],
@@ -3118,10 +3169,17 @@ for (let e = 0; e < s.length; e++) {
           a.has(e) || a.set(e, []), a.get(e).push(t)
         }
         if (a.size < 2) return;
+        // Each face belongs to exactly one connected edge component.
+        const candidates=new Map();
+        for(let k=0;k<t.length;k++){
+          const key=o(t[k].edgeIds[0]);
+          if(!candidates.has(key))candidates.set(key,[]);
+          candidates.get(key).push(k);
+        }
         const i = [];
         let l = !1, c = 0, u = !1, h = 0, d = !0
           ;
-          for (const r of a.values()) {
+          for (const [component,r] of a) {
             const s = new Map(r.map((e, t) => [e, t])),
               o = [...new Set(r.flatMap(t => [e.edges[t].a, e.edges[t].b]))],
               p = new Map(o.map((e, t) => [e, t])),
@@ -3131,10 +3189,7 @@ for (let e = 0; e < s.length; e++) {
         M[e.a].push(2 * t), M[e.b].push(2 * t + 1) });
     const b = e => 1 & e ? m[e >> 1].b : m[e >> 1].a, v = { ...e, nodes: g, edges: m, adj: M, from: b,
       to: e => b(1 ^ e)
-    }, y = [];
-    t.forEach((e, t) => {
-        s.has(e.edgeIds[0]) && y.push(t) })
-          ;
+    }, y = candidates.get(component)||[];
           const x = {},
             w = f(v,
             y.map(e => ({
@@ -3938,43 +3993,35 @@ const s=h([...c[t[n]>>1].cp,...c[t[r]>>1].cp]);if(!s)continue;const firstPlane=m
             if (axisPlane) break pairs;
             continue;
           }
-          const o = s.n.map(e => Math.floor(e / 1e-6));
+          // Parallel faces may occupy thousands of distinct planes. Index
+          // signed distance as well as direction, then apply the exact tests.
+          const o = s.n.map(e => Math.floor(e / 1e-6)),bin=Math.floor(s.d/f);
           let a = null;
-          for (let e = -1; e <= 1; e++)
-            for (let t = -1; t <= 1; t++)
-            for (let n = -1; n <= 1; n++) {
-            const r = v.get([o[0] + e, o[1] + t, o[2] + n].join(","))
-          ;
-          if (r)
-            for (const e of r)
-            (!a || e.order < a.order) && Math.hypot(s.n[0] - e.n[0], s.n[1] - e.n[1], s.n[2] - e.n[2]) < 1e-8 &&
-            Math.abs(s.d - e.d) < f && (a = e)
-        }
-        if (!a) {
-          s.order = m.length, s.seeds = new Set, m.push(s);
-          const e = o.join(",");
-          v.has(e) || v.set(e, []),
-          v.get(e).push(s), a = s
-        }
+          for (let x=-1;x<=1;x++)
+            for(let y=-1;y<=1;y++)
+              for(let z=-1;z<=1;z++){
+                const distances=v.get([o[0]+x,o[1]+y,o[2]+z].join(','));
+                if(!distances)continue;
+                for(let offset=-1;offset<=1;offset++){
+                  const group=distances.get(bin+offset);
+                  if(group)for(const p of group)
+                    if((!a||p.order<a.order)&&Math.abs(s.d-p.d)<f&&
+                       Math.hypot(s.n[0]-p.n[0],s.n[1]-p.n[1],s.n[2]-p.n[2])<1e-8)a=p;
+                }
+              }
+          if (!a) {
+            s.order=m.length;s.seeds=new Set();m.push(s);
+            const key=o.join(',');
+            if(!v.has(key))v.set(key,new Map());
+            const distances=v.get(key);
+            if(!distances.has(bin))distances.set(bin,[]);
+            distances.get(bin).push(s);a=s;
+          }
         a.seeds.add(e);
         if (axisPlane) break pairs;
       }
     }
     let y = 0, x = 0;
-    const w = (e, t) => t.every(t => {
-        if (!function(e, t) {
-            let n = !1;
-            for (let r = 0, s = t.length - 1; r < t.length; s = r++) {
-              const o = t[r], a = t[s]
-;o[1]>e[1]!=a[1]>e[1]&&e[0]<(a[0]-o[0])*(e[1]-o[1])/(a[1]-o[1])+o[0]&&(n=!n)}return n}(t,e))return!1;for(let n=0;n<e.length;n++){
-          const r = e[n], s = e[(n + 1) % e.length], o = s[0] - r[0], a = s[1] - r[1],
-            i = o * o + a * a,
-            l = i ? Math.max(0, Math.min(1, ((t[0] - r[0]) * o + (t[1] - r[1]) * a) / i)) : 0;
-          if (Math.hypot(t[0] - r[0] - l * o, t[1] - r[1] - l * a) <= f)
-            return !1
-        }
-        return !0
-      });
     for (const s of m) {
           const l = new Set, h = new Set, m = new Map, g = [...s.seeds], v = new Set(g);
           for (; g.length;) {
@@ -4055,14 +4102,7 @@ const s=h([...c[t[n]>>1].cp,...c[t[r]>>1].cp]);if(!s)continue;const firstPlane=m
           o > f * f && N.push({ loop: e, poly: r, area: o, component: E.get(d(t)), parent: -1 })
         }
         const simple = N.filter(region => j[region.component]), children = new Map();
-for(const region of simple){let best=Infinity;
-  for (const candidate of simple)
-    if (candidate.component !== region.component && candidate.area > region.area &&
-        candidate.area < best && w(candidate.poly, region.poly)) {
-    region.parentRegion=candidate;best=candidate.area;
-  }
-  if(region.parentRegion){let list=children.get(region.parentRegion);if(!list)children.set(region.parentRegion,list=[]);list.push(region);}
-}
+        nestPlanarRegions(simple,children,f);
 for(const region of N){let depth=0;for(let p=region.parentRegion;p;p=p.parentRegion)depth++;
   if(depth%2)continue;const holes=children.get(region)||[];
   a([region.loop,...holes.map(h=>i(h.loop))],true,region.area-holes.reduce((sum,h)=>sum+h.area,0));y++;x+=holes.length;
@@ -4524,80 +4564,7 @@ function patchCellTangents(data,build,boundary,wanted){
     result[edge]=values;
   }return result;
 }
-function y(e,r,h,f,d=!1,creaseEdges=null){const m=[],g=[],v=new Map,y={preview:d},x=function(e,r,h,f,d,m,g,v,y,x=null){
-        if (!r.loops?.length || r.loops.some(l => l.length < 2))
-          throw Error("SurfaceBuilder: a cell requires closed boundary loops");
-        const w = r.loops.map(t => function(e, t, n, r, s, a, i) {
-            const l = [], u = [], h = [];
-            for (const o of t) {
-          const t = e.segments[String(o.edge)];
-          if (!t) throw new Error("Surface Builder: missing segment " + o.edge);
-          const c = M(e, o, n, r, i), f = o.reversed ? t.b : t.a, d = o.reversed ? t.a : t.b, p = [], m = [];
-          for (let e = 0; e < c.length; e++) {
-          const t = c[e], n = 0 === e, r = e === c.length - 1, i =
-            n ? "v:" + f : r ? "v:" + d : "s:" + o.edge + ":" + t.index;
-          let h = s.get(i);
-          void 0 === h && (h = a.length / 3, s.set(i, h), a.push(t.p[0], t.p[1], t.p[2])),
-          p.push(t),
-          m.push(h),
-          l.length && 0 === e || (l.push(t), u.push(h))
-        }
-        h.push({
-          samples: p, keys: m, refs: [o] })
-    }
-    if (l.length > 1 && c(o(l[0].p, l.at(-1).p)) < 1e-8 && (l.pop(), u.pop()), l.length < 3)
-      throw new Error("Surface Builder: cell boundary is degenerate");
-    return { samples: l, keys: u, sideRanges: h, fractions: b(l) }
-      }(e, t, h, f, d, m, y)), S = m.length / 3;
-    x && (x.loops = w);
-    if (r.planar && w.length === 1 && w[0].keys.length === 4 && classifySurfaceCell(e, r)?.flat) {
-      const ids = w[0].keys;
-      g.push(ids[0], ids[1], ids[2], ids[0], ids[2], ids[3]);
-      return {
-        builder: "frame-planar",
-        algorithm: "planar-two-triangles",
-        sides: 4,
-        loops: 1,
-        holes: 0,
-        boundary: 4,
-        interior: 0,
-        triangles: 2,
-        preservedCollinearSamples: 0,
-        boundaryChordSplits: 0
-      };
-    }
-    const A = r.planar && 1 === w.length && r.loops[0].length <= 5 &&
-      function(e) {
-      const t = e.samples.map(e => e.p);
-      if (t.length < 4) return !1;
-      const n = t[0];
-      let r = [0, 0, 0];
-      for (let e = 1; e + 1 < t.length; e++) {
-const s=l(o(t[e],n),o(t[e+1],n));c(s)>c(r)&&(r=s)}let s=0;for(let e=1;e<3;e++)Math.abs(r[e])>Math.abs(r[s])&&(s=e)
-          ;
-          const a = (s + 1) % 3, i = (s + 2) % 3,
-            u = Math.max(...t.map(e => c(o(e, n))), 1e-30), h = 1e-10,
-            f = t.map(e => [(e[a] - n[a]) / u, (e[i] - n[i]) / u]),
-            d = (e, t, n) => (t[0] - e[0]) * (n[1] - e[1]) - (t[1] - e[1]) * (n[0] - e[0]);
-          for (let e = 0; e < f.length; e++)
-            for (let t = e + 2; t < f.length; t++) {
-if(0===e&&t===f.length-1)continue;const n=f[e],r=f[(e+1)%f.length],s=f[t],o=f[(t+1)%f.length]
-          ;
-          if (Math.max(n[0], r[0]) + h < Math.min(s[0], o[0]) || Math.max(s[0], o[0]) +
-              h < Math.min(n[0], r[0]) || Math.max(n[1], r[1]) + h < Math.min(s[1], o[1]) ||
-              Math.max(s[1], o[1]) + h < Math.min(n[1], r[1]))
-            continue;
-          const a = d(n, r, s), i = d(n, r, o), l = d(s, o, n), c = d(s, o, r)
-          ;
-          if ((a > h && i < -h || a < -h && i > h) && (l > h && c < -h || l < -h && c > h))
-            return !0
-        }
-        return !1
-      }(w[0]);
-      if (x && (x.folded = A), (r.planar || w.length > 1) && !A) {
-        const e = [m.length, g.length, v.length];
-        try {
-          return function(e, n, r, a, i) {
+    function triangulatePlanar(e, n, r, a, i) {
             const h = e[0].samples.map(e => e.p), f = h[0];
             let d = [0, 0, 0]
           ;
@@ -4701,7 +4668,7 @@ const n=A(e[t],e[(t+1)%3]);T.set(n,(T.get(n)||0)+1)}}
           ;
           S(t, n, r) < 0 && ([n, r] = [r, n]), a.push(w[t], w[n], w[r])
         }
-        for (let e = 0; e < w.length; e++)
+        if(i)for (let e = 0; e < w.length; e++)
           i[2 * w[e]] = x[e].x * v, i[2 * w[e] + 1] = x[e].y * v;
         return {
           builder: "frame-planar",
@@ -4712,7 +4679,82 @@ const n=A(e[t],e[(t+1)%3]);T.set(n,(T.get(n)||0)+1)}}
           boundary: w.length,
           interior: 0, triangles: E.length, preservedCollinearSamples: x.length - I.size,
           boundaryChordSplits: j.reduce((e, t) => e + t.length - 2, 0) }
-      }(w, r, 0, g, v)
+      }
+function y(e,r,h,f,d=!1,creaseEdges=null){const m=[],g=[],v=new Map,y={preview:d},x=function(e,r,h,f,d,m,g,v,y,x=null){
+        if (!r.loops?.length || r.loops.some(l => l.length < 2))
+          throw Error("SurfaceBuilder: a cell requires closed boundary loops");
+        const w = r.loops.map(t => function(e, t, n, r, s, a, i) {
+            const l = [], u = [], h = [];
+            for (const o of t) {
+          const t = e.segments[String(o.edge)];
+          if (!t) throw new Error("Surface Builder: missing segment " + o.edge);
+          const c = M(e, o, n, r, i), f = o.reversed ? t.b : t.a, d = o.reversed ? t.a : t.b, p = [], m = [];
+          for (let e = 0; e < c.length; e++) {
+          const t = c[e], n = 0 === e, r = e === c.length - 1, i =
+            n ? "v:" + f : r ? "v:" + d : "s:" + o.edge + ":" + t.index;
+          let h = s.get(i);
+          void 0 === h && (h = a.length / 3, s.set(i, h), a.push(t.p[0], t.p[1], t.p[2])),
+          p.push(t),
+          m.push(h),
+          l.length && 0 === e || (l.push(t), u.push(h))
+        }
+        h.push({
+          samples: p, keys: m, refs: [o] })
+    }
+    if (l.length > 1 && c(o(l[0].p, l.at(-1).p)) < 1e-8 && (l.pop(), u.pop()), l.length < 3)
+      throw new Error("Surface Builder: cell boundary is degenerate");
+    return { samples: l, keys: u, sideRanges: h, fractions: b(l) }
+      }(e, t, h, f, d, m, y)), S = m.length / 3;
+    x && (x.loops = w);
+    if (r.planar && w.length === 1 && w[0].keys.length === 4 && classifySurfaceCell(e, r)?.flat) {
+      const ids = w[0].keys;
+      g.push(ids[0], ids[1], ids[2], ids[0], ids[2], ids[3]);
+      return {
+        builder: "frame-planar",
+        algorithm: "planar-two-triangles",
+        sides: 4,
+        loops: 1,
+        holes: 0,
+        boundary: 4,
+        interior: 0,
+        triangles: 2,
+        preservedCollinearSamples: 0,
+        boundaryChordSplits: 0
+      };
+    }
+    const A = r.planar && 1 === w.length && r.loops[0].length <= 5 &&
+      function(e) {
+      const t = e.samples.map(e => e.p);
+      if (t.length < 4) return !1;
+      const n = t[0];
+      let r = [0, 0, 0];
+      for (let e = 1; e + 1 < t.length; e++) {
+const s=l(o(t[e],n),o(t[e+1],n));c(s)>c(r)&&(r=s)}let s=0;for(let e=1;e<3;e++)Math.abs(r[e])>Math.abs(r[s])&&(s=e)
+          ;
+          const a = (s + 1) % 3, i = (s + 2) % 3,
+            u = Math.max(...t.map(e => c(o(e, n))), 1e-30), h = 1e-10,
+            f = t.map(e => [(e[a] - n[a]) / u, (e[i] - n[i]) / u]),
+            d = (e, t, n) => (t[0] - e[0]) * (n[1] - e[1]) - (t[1] - e[1]) * (n[0] - e[0]);
+          for (let e = 0; e < f.length; e++)
+            for (let t = e + 2; t < f.length; t++) {
+if(0===e&&t===f.length-1)continue;const n=f[e],r=f[(e+1)%f.length],s=f[t],o=f[(t+1)%f.length]
+          ;
+          if (Math.max(n[0], r[0]) + h < Math.min(s[0], o[0]) || Math.max(s[0], o[0]) +
+              h < Math.min(n[0], r[0]) || Math.max(n[1], r[1]) + h < Math.min(s[1], o[1]) ||
+              Math.max(s[1], o[1]) + h < Math.min(n[1], r[1]))
+            continue;
+          const a = d(n, r, s), i = d(n, r, o), l = d(s, o, n), c = d(s, o, r)
+          ;
+          if ((a > h && i < -h || a < -h && i > h) && (l > h && c < -h || l < -h && c > h))
+            return !0
+        }
+        return !1
+      }(w[0]);
+      if (x && (x.folded = A), (r.planar || w.length > 1) && !A) {
+        const e = [m.length, g.length, v.length];
+        try {
+          return triangulatePlanar(w, r, 0, g, v)
+
     } catch (t) {
       if (1 !== w.length || r.loops[0].length < 2 || r.loops[0].length > 5)
         throw t;
@@ -4944,7 +4986,8 @@ function x(data,previous){
   result.diagnostics.supportedSides=[2,3,4,5];result.diagnostics.planarRule='even-odd';result.diagnostics.planarSideLimit=null;
   return result;
 }
-    return v.cell = y,
+    return v.triangulatePlanar = triangulatePlanar,
+    v.cell = y,
     v.resolve = x,
     v.orient = orientSurface,
     v.patchCross = patchCross,
@@ -9346,6 +9389,43 @@ origin:(new r).fromArray(n.origin),normal:(new r).fromArray(n.normal),u:(new r).
   b = D()
 }
 }
+    // Limit the two fitted frame derivatives once per span. As long as the
+    // controls are affine in the profile coordinates, adjacent rails retain
+    // their relative positions throughout the bend, including holes.
+    const railLimits = y.controls.map((curve,index)=>{
+      const start=b[index],end=b[(index+1)%b.length];
+      if(o!=='tangent'||start.t.dot(end.t)<=0)return null;
+      const base=[new a().fromArray(curve[1]).sub(start.p),end.p.clone().sub(new a().fromArray(curve[2]))];
+      const factors=[1,1],linear=[false,false],linearFactors=[1,1];
+      const position=(f,p)=>f.p.clone().addScaledVector(f.n,p[0]).addScaledVector(f.b,p[1]).addScaledVector(f.t,p[2]);
+      for(const p of B.values()){
+        const from=position(start,p),to=position(end,p),chord=to.clone().sub(from);
+        const length=chord.length();
+        if(length<=1e-12)continue;
+        const forward=chord.multiplyScalar(1/length);
+        const [h,k]=mt(curve,0,0,start,end,p,C);
+        const handles=[new a().fromArray(h).sub(from),to.sub(new a().fromArray(k))];
+        for(let j=0;j<2;j++){
+          const fit=handles[j],speed=fit.dot(forward);
+          const valid=(d,s)=>s>=.5*d.length()&&s<=length;
+          const ref=base[j],along=ref.dot(forward);
+          if(!valid(ref,along)||along<=1e-12)linear[j]=true;
+          if(valid(fit,speed)&&speed>=Math.min(along,length/3)*.1)continue;
+          // Intersect the fitted derivative with the admissible forward cone.
+          const limit=(target,min)=>{
+            let lo=0,hi=1;
+            for(let i=0;i<20;i++){
+              const mid=(lo+hi)/2,d=target.clone().lerp(fit,mid),s=d.dot(forward);
+              if(s>=min&&valid(d,s))lo=mid;else hi=mid;
+            }
+            return lo;
+          };
+          if(!linear[j])factors[j]=Math.min(factors[j],limit(ref,.1*along));
+          linearFactors[j]=Math.min(linearFactors[j],limit(forward.clone().multiplyScalar(length/3),length/30));
+        }
+      }
+      return base.map((delta,j)=>({delta:delta.toArray(),linear:linear[j],factor:linear[j]?linearFactors[j]:factors[j]}));
+    });
     const R = new Map(d.map(e => [e, [...new Set(e.vertices)]])), L = y.points.map((e, t) => t),
       H = E(e.approximation), U = new Map, profileCopies = new Map, railCopies = new Map,
       edgeAliases = new Map;
@@ -9405,24 +9485,17 @@ origin:(new r).fromArray(n.origin),normal:(new r).fromArray(n.normal),u:(new r).
             t = m && 0 === u ? 1 : y.stations[u] ?? u / Math.max(1, y.points.length - 1),
             n = (b.closureCorrection || 0) * (t - e);
           [h, f] = mt(g, 0, 0, M, v, i, C, n);
-          // A wide profile can extend past the centre of curvature. The fitted offset
-          // then doubles back at a station. Keep its endpoint on the section and use
-          // the path tangent for the affected handle.
-          const chord = new a().fromArray(w).sub(new a().fromArray(x)), length = chord.length();
-          if (length > 1e-12 && M.t.dot(v.t) > 0) {
-            const forward = chord.multiplyScalar(1 / length);
-            const limit = (handle, origin, frame, sign) => {
-              const base = new a().fromArray(origin), delta = new a().fromArray(handle).sub(base);
-              const speed = sign * delta.dot(forward);
-              if (delta.lengthSq() === 0 || speed > 0 && speed < length && speed >= 0.5 * delta.length()) return handle;
-              const tangent = frame.t.clone().multiplyScalar(C);
-              // Beyond the bend radius even the section tangent may lead
-              // away from the next station. Use the rail chord in that case.
-              if (tangent.dot(forward) < 0.5) tangent.copy(forward);
-              return base.addScaledVector(tangent, sign * length / 3).toArray();
+          const limits=railLimits[c];
+          if(limits){
+            const adjust=(handle,origin,other,j)=>{
+              const {factor,linear,delta}=limits[j];
+              if(factor===1)return handle;
+              return handle.map((p,k)=>{
+                const target=origin[k]+(linear?(other[k]-origin[k])/3:(j?-1:1)*delta[k]);
+                return target+(p-target)*factor;
+              });
             };
-            h = limit(h, x, M, 1);
-            f = limit(f, w, v, -1);
+            h=adjust(h,x,w,0);f=adjust(f,w,x,1);
           }
         }
           let S = O(H, n, s[c], s[u], le(h, ce(x, -1)), le(f, ce(w, -1)));
@@ -9713,6 +9786,113 @@ function reusePlanarExtrusion(token,params){
   }
   return null;
 }
+// A degree-two profile already supplies its cycles. Use the same planar
+// triangulator with indices into the final boundary, without rebuilding a
+// half-edge graph or welding a second copy of every boundary sample.
+function orderedExtrusion(profile,params){
+ if(!directExtrusionSettings(params))return null;
+ const started=performance.now(),points=[],used=new Set(),edges=new Set();
+ for(const q of profile.sequences){
+   if(!q.closed||q.segments.length<2)return null;
+   let vertex=q.first;
+   for(const id of q.segments){
+     const edge=profile.segments[id];
+     if(!edge||edge.boundary||edge.a!==vertex||used.has(vertex)||edges.has(id))return null;
+     const cp=P(profile,edge);
+     if(A(cp[0],cp[3])<=1e-9)return null;
+     points.push(...cp);edges.add(id);used.add(vertex);vertex=edge.b;
+   }
+   if(vertex!==q.first)return null;
+ }
+ if(edges.size!==Object.keys(profile.segments).length||!edges.size)return null;
+ const plane=ne(points);
+ if(!plane?.planar||v(profileNormal(profile),plane.normal)<1-1e-12)return null;
+ let scale=1;
+ for(const p of points)for(const x of p)scale=Math.max(scale,Math.abs(x));
+ if(plane.maxError>128*Number.EPSILON*scale)return null;
+ const {normal,u,v:axis}=plane,regions=[],children=new Map(),xyz=[],indices=[],walls=[],ranges=[],parameters=[];
+ let minX=Infinity,minY=Infinity,maxX=-Infinity,maxY=-Infinity;
+ for(const q of profile.sequences){
+   const samples=[],keys=[],poly=[];
+   for(const id of q.segments){
+     const list=Z(profile,id);
+     if(list.length<2)return null;
+     for(let i=0;i<list.length-1;i++){
+       const p=list[i].position;
+       if(A(p,list[i+1].position)===0)return null;
+       parameters.push(list[i+1].t);
+       keys.push(xyz.length/3);xyz.push(...p);samples.push({p});
+       const rel=M(p,plane.origin),x=v(rel,u),y=v(rel,axis);
+       poly.push([x,y]);
+       minX=Math.min(minX,x);minY=Math.min(minY,y);maxX=Math.max(maxX,x);maxY=Math.max(maxY,y);
+     }
+   }
+   if(poly.length<3)return null;
+   let area=0;
+   for(let i=1;i+1<poly.length;i++){
+     const a=poly[0],b=poly[i],c=poly[i+1];
+     area+=(b[0]-a[0])*(c[1]-a[1])-(c[0]-a[0])*(b[1]-a[1]);
+   }
+   if(area<0){keys.reverse();samples.reverse();poly.reverse();}
+   regions.push({component:regions.length,poly,samples,keys,area:Math.abs(area)/2});
+ }
+ const eps=Math.max(maxX-minX,maxY-minY)*1e-7;
+ if(regions.some(r=>r.area<=eps*eps))return null;
+ nestPlanarRegions(regions,children,eps);
+ for(const region of regions){
+   let depth=0;
+   for(let parent=region.parentRegion;parent;parent=parent.parentRegion)depth++;
+   const ids=region.keys;
+   for(let i=0;i<ids.length;i++){
+     const a=ids[i],b=ids[(i+1)%ids.length];
+     if(depth%2)walls.push(b,a);else walls.push(a,b);
+   }
+   if(depth%2)continue;
+   const loops=[region,...children.get(region)||[]],start=indices.length/3;
+   try{d.triangulatePlanar(loops,{},0,indices,null);}
+   catch{return null;} // Ambiguous or intersecting contours need the general resolver.
+   ranges.push([start,indices.length/3-start]);
+ }
+ const plan={positions:Float64Array.from(xyz),indices:Uint32Array.from(indices),
+   walls:Uint32Array.from(walls),normal,ends:[],ranges,cells:edges.size+2*ranges.length};
+ // The main thread validates the source revision, occurrence frame and worker identity.
+ cacheExtrusionPlan(Symbol(),plan);
+ const delta=normal.map(x=>x*params.offset);
+ return {delta,parameters:Float64Array.from(parameters),profileToken:plan.token,surface:extrusionMesh(plan,params,delta,false,started)};
+}
+function extrusionCage(profile,params,delta,ends=[]){
+ const data=E(profile.approximation);
+ vt(data,profile,'bottom:');vt(data,profile,'top:');
+ for(const id of Object.keys(profile.vertices)){
+   const p=profile.vertices[id];
+   data.vertices['top:'+id]=[p[0]+delta[0],p[1]+delta[1],p[2]+delta[2]];
+ }
+ for(const id of Object.keys(profile.segments)){
+   const top=data.segments['top:'+id];
+   top.ha=top.ha.slice();top.hb=top.hb.slice();
+   if(params['start cap']===false)data.segments['bottom:'+id].boundary=true;
+   if(params['end cap']===false)data.segments['top:'+id].boundary=true;
+ }
+ const boundary=new Set(ends);
+ for(const id of Object.keys(profile.vertices)){
+   const edge=O(data,N(data),'bottom:'+id,'top:'+id);
+   data.segments[edge].boundary=boundary.has(id);
+ }
+ return data;
+}
+function cacheExtrusionPlan(key,plan){
+  const bytes=(key.length||0)*2+plan.positions.byteLength+plan.indices.byteLength+plan.walls.byteLength;
+  if (bytes <= 16 * 1024 * 1024) {
+    plan.token = ++extrusionProfileToken;
+    extrusionProfiles.set(key, { ...plan, bytes });
+    extrusionProfileBytes += bytes;
+    while (extrusionProfileBytes > 16 * 1024 * 1024 || extrusionProfiles.size > 8) {
+      const oldest = extrusionProfiles.keys().next().value;
+      extrusionProfileBytes -= extrusionProfiles.get(oldest).bytes;
+      extrusionProfiles.delete(oldest);
+    }
+  }
+}
 function planarExtrusion(profile,params){
  if(!directExtrusionSettings(params))return null;
  const started=performance.now(),key=frameValueKey(profile);let plan=extrusionProfiles.get(key),reused=!!plan;
@@ -9818,17 +9998,7 @@ function planarExtrusion(profile,params){
     ranges,
     cells: Object.keys(profile.segments).length + 2 * fills.length
   };
-  const bytes=key.length*2+plan.positions.byteLength+plan.indices.byteLength+plan.walls.byteLength;
-  if (bytes <= 16 * 1024 * 1024) {
-    plan.token = ++extrusionProfileToken;
-    extrusionProfiles.set(key, { ...plan, bytes });
-    extrusionProfileBytes += bytes;
-    while (extrusionProfileBytes > 16 * 1024 * 1024 || extrusionProfiles.size > 8) {
-      const oldest = extrusionProfiles.keys().next().value;
-      extrusionProfileBytes -= extrusionProfiles.get(oldest).bytes;
-      extrusionProfiles.delete(oldest);
-    }
-  }
+  cacheExtrusionPlan(key,plan);
  }
  const delta=plan.normal.map(x=>x*params.offset),data=E(profile.approximation),top=I(profile);
  for(const p of Object.values(top.vertices))for(let k=0;k<3;k++)p[k]+=delta[k];
@@ -10068,7 +10238,7 @@ function weldSplineVertices(data,target,source){
 }
   return e && (At = e),
   {
-    planarExtrusion,
+    planarExtrusion,orderedExtrusion,extrusionCage,
     reusePlanarExtrusion,
     primitivePivot,
     createSplineData: E,
@@ -11495,6 +11665,7 @@ result = true;
 } else if (m.op === 'buildCells') result = buildBatch(batchInput(m), m.indices);
 else if (m.op === 'batch') result = buildBatch(active, m.indices);
 else if (m.op === 'assemble') result = assemble(active, m.parts);
+else if (m.op === 'orderedExtrusion') result=K.orderedExtrusion(m.profile,m.params);
 else if (m.op === 'extrusionOffset')
 result = K.reusePlanarExtrusion(m.token, m.params);
 else if (m.op === 'generate') {
@@ -44421,7 +44592,7 @@ window.FrameSpline=(()=>{
     moveFrame = 0, pendingMove = null, box = null, boxTask = null, pointerInside = false,
     hoverFrame = 0, hoverPoint = null;
   const edits=new Map();
-  const directSurfaces=new WeakMap(),displayCages=new WeakMap(),extrusionInputs=new WeakMap(),offsetDisplayBases=new WeakMap();
+  const directSurfaces=new WeakMap(),ringParameters=new WeakMap(),displayCages=new WeakMap(),extrusionInputs=new WeakMap(),offsetDisplayBases=new WeakMap();
   const liveChanges = new WeakMap(), liveVersions = new WeakMap(), states = new Map(),
     bakedHashes = new Set(), lanes = new Map(),
     solids = new Set(['cube', 'cylinder', 'tube', 'sphere', 'capsule', 'nut', 'washer', 'bolt']),
@@ -44676,10 +44847,11 @@ window.FrameSpline=(()=>{
     if (result.sources) generatedSources.set(data, result.sources);
     if (n.type === 'extrude' && inputs.reduce((sum, d) => sum + Object.keys(d.segments).length, 0) > 1000 &&
         inputs.every(d => d.sequences.filter(q => q.segments.length).every(q => q.closed))) {
-      const sequences = data.sequences.filter(q => q.closed),
-        ids = new Set(sequences.flatMap(q => q.segments)),
-        segments = Object.fromEntries(Object.entries(data.segments).filter(([id]) => ids.has(id)));
-      displayCages.set(data, { ...data, segments, sequences });
+      const sequences=data.sequences.filter(q=>q.closed),segments={};
+      for(const q of sequences)for(const id of q.segments)segments[id]=data.segments[id];
+      const display={...data,segments,sequences};
+      if(result.parameters)ringParameters.set(display,result.parameters);
+      displayCages.set(data,display);
     }
     return data;
   }
@@ -44697,8 +44869,17 @@ window.FrameSpline=(()=>{
           const data={...base,vertices},display=displayCages.get(base);
           const nextDisplay=display?{...display,vertices}:data;
           if(display)displayCages.set(data,nextDisplay);
+          if(ringParameters.has(display))ringParameters.set(nextDisplay,ringParameters.get(display));
           offsetDisplayBases.set(nextDisplay,display||base);
           extrusionInputs.set(data,prior);directSurfaces.set(data,update.surface);n.validFillet={...n.params};return data;
+        }
+      }
+      if(profileKey&&Object.keys(inputs[0].segments).length>1000&&inputs[0].sequences.every(q=>q.closed)){
+        const result=await call(lane,'orderedExtrusion',{profile:inputs[0],params:n.params});
+        if(result){
+          result.data=K().extrusionCage(inputs[0],n.params,result.delta);
+          n.validFillet={...n.params};
+          return generatedResult(n,inputs,result,{key:profileKey,worker:lanes.get(lane)?.identity});
         }
       }
       const result=await call(lane,'generate',{type:n.type,inputs,direct:n.enabled,params:{...n.params,...n.type==='sweep'?{profilePivot}:{}}});
@@ -45256,7 +45437,7 @@ window.FrameSpline=(()=>{
               generators.has(n.type) || solids.has(n.type),
               current,
               editingNow && ['spline', 'spline_patch'].includes(n.type) ? changes : null,
-              offsetBase
+              offsetBase,ringParameters.get(displayData)
             ) === false) {
             state.signature = null;
             dirty = true;
@@ -66556,10 +66737,15 @@ fn occupied(p:vec2i,channel:u32)->bool{
       const depth=3.2-r[2]-orbitOffset[2];if(!(depth>0))return;
       const next=depth/factor;if(!(next>0)||!Number.isFinite(next))return;
       orbitOffset[2]+=depth-next;
-      panX=((x-rect.left)/rect.width*2-1)*(rect.width/rect.height)*next/cameraFocal()-r[0]-orbitOffset[0];
-      panY=(1-(y-rect.top)/rect.height*2)*next/cameraFocal()-r[1]-orbitOffset[1];
-      zoom=value;orbitPivot=p;orbitDepth=next;deferHoverMaps();draw(true,true,true);
-      canvas.dataset.zoomWorld=JSON.stringify(point);canvas.dataset.zoomAnchor=JSON.stringify([x,y]);canvas.dataset.zoomScreen=JSON.stringify(projectOrbitPoint(p));
+      // A spline hit can be several pixels off the cursor. Use its depth only.
+      const dx=((x-rect.left)/rect.width*2-1)*(rect.width/rect.height)/cameraFocal(),
+        dy=(1-(y-rect.top)/rect.height*2)/cameraFocal();
+      panX+=dx*(next-depth);
+      panY+=dy*(next-depth);
+      const anchor=inverseView([dx*next-panX-orbitOffset[0],dy*next-panY-orbitOffset[1],r[2]]);
+      zoom=value;orbitPivot=anchor;orbitDepth=next;deferHoverMaps();draw(true,true,true);
+      canvas.dataset.zoomWorld=JSON.stringify(anchor.map((v,i)=>v/scene.scale+scene.center[i]));
+      canvas.dataset.zoomAnchor=JSON.stringify([x,y]);canvas.dataset.zoomScreen=JSON.stringify(projectOrbitPoint(anchor));
       canvas.dataset.camera=JSON.stringify({yaw,pitch,fov:45,offset:orbitOffset,pan:[panX,panY]});
     }
 
@@ -84651,7 +84837,20 @@ return splinePipelinePromise;
       }finally{for(const b of temporary)releaseGPU(b);}
     }
 
-    async function setSplineDisplay(hash,data,generated=false,current=()=>true,changes=null,offsetBase=null){
+    // The two rings share the exact sample parameters already used for the cap
+    // and wall triangles. No second CAD subdivision or global sample cache.
+    function ringSamples(data,id,parameters,at){
+      const cp=FrameSpline.K().segmentPoints(data,id);
+      const list=[];
+      let t=0;
+      for(;;){
+        list.push({t,bezierT:t,position:fastPatchBezEval(...cp,t),exactTangent:fastPatchBezDeriv(...cp,t)});
+        if(t===1)return list;
+        if(at>=parameters.length)throw Error('Incomplete planar boundary samples');
+        t=parameters[at++];
+      }
+    }
+    async function setSplineDisplay(hash,data,generated=false,current=()=>true,changes=null,offsetBase=null,parameters=null){
       const space=scene;if(!space||space.gpu?.dead||renderer?.dead)return false;if(current())freezeAncestorPivots([hash]);
       const gpu = await getRenderer(),
         valid = () => scene === space && renderer === gpu && !space.gpu?.dead && !gpu.dead && current();
@@ -84673,7 +84872,7 @@ return splinePipelinePromise;
         await markSplineSurface(hash, prior, valid);
         return valid();
       }
-      const topology = frameValueKey([
+      const topology = parameters?Symbol():frameValueKey([
           Object.keys(data.vertices),
           Object.entries(data.segments).map(([id, e]) =>
               [
@@ -84681,7 +84880,7 @@ return splinePipelinePromise;
             ]),
           data.freeHandles
         ]);
-      const edgeKeys = new Map(Object.entries(data.segments).map(
+      const edgeKeys = parameters?new Map():new Map(Object.entries(data.segments).map(
           ([id, e]) => [id, frameSplineSegmentKey(data, e, patchInfo)]
         ));
       if (prior?.topology === topology) {
@@ -84713,7 +84912,8 @@ return splinePipelinePromise;
         }
       }
       for (const [id, s] of Object.entries(data.segments)) {
-        const a = sampledDisplaySegment(data, id, edgeKeys.get(id), patchInfo);
+        const start=parameters?lines.length/6%parameters.length:0;
+        const a=parameters?ringSamples(data,id,parameters,start):sampledDisplaySegment(data,id,edgeKeys.get(id),patchInfo);
         samples.set(id, a);
         const range = {
           line: lines.length, length: Math.max(0, a.length - 1) * 6, handle: handles.length
@@ -84758,6 +84958,7 @@ return splinePipelinePromise;
         hash,
         data,
         topology,
+        parameters,
         patchKey,
         edgeKeys,
         incident,
@@ -84862,9 +85063,10 @@ return splinePipelinePromise;
       for (const id of segments) {
         const edge = data.segments[id], range = d.ranges.get(id);
         if (!edge || !range) continue;
-        const key = edgeKeys?.get(id) ?? frameSplineSegmentKey(data, edge, patchInfo),
-          samples = sampledDisplaySegment(data, id, key, patchInfo);
-        d.edgeKeys.set(id, key);
+        const key=d.parameters?null:edgeKeys?.get(id)??frameSplineSegmentKey(data,edge,patchInfo),
+          samples=d.parameters?ringSamples(data,id,d.parameters,range.line/6%d.parameters.length):
+            sampledDisplaySegment(data,id,key,patchInfo);
+        if(key!==null)d.edgeKeys.set(id,key);
         d.samples.set(id, samples);
         d.projected?.segments.delete(id);
         d.projected?.controls.delete(edge.a);
