@@ -1,5 +1,6 @@
 import {isMainModule, runBrowserSuite, createCapturedConsole, createScopedProcess, finalizeCapturedScript, pluginEnabled} from "./test-policy.mjs";
 import assert from "node:assert/strict";
+import {gunzipSync} from "node:zlib";
 import {readFile, writeFile, mkdir} from "node:fs/promises";
 import {fileURLToPath} from "node:url";
 import {launch, ready} from "../tools/browser.mjs";
@@ -807,7 +808,14 @@ try{
       cur.vertices[firstId][1]+=25;
       await frameAI.call('spline.replace',{id:sp.hash,data:cur});
       const afterMove=JSON.parse(document.querySelector('#frame-engine-canvas').dataset.splineBuild||'{}');
-      return {name,subdiv,cadBackend:cadBuild.backend,cadTriCount:cadMesh.triangleCount,orgTriCount:orgMesh.triangleCount,centroidDist,allFinite,backend:buildInfo.backend,inPlaceAfterMove:afterMove.inPlace===true,normOk:normDiag.invalidAliases===0&&normDiag.logicalVertexMismatches===0};
+      const moved=await frameAI.call('mesh.inspect',{id:patch.hash});
+      const world=(await frameAI.call('scene.inspect')).objects.find(o=>o.hash===sp.hash).worldMatrix;
+      let gap=0;
+      for(const samples of frameEngine.splineDisplays.get(sp.hash).samples.values())for(const {position:p} of samples){
+        const w=p.map((_,i)=>world[i]*p[0]+world[4+i]*p[1]+world[8+i]*p[2]+world[12+i]);
+        gap=Math.max(gap,Math.min(...moved.vertices.map(({position:q})=>Math.hypot(w[0]-q[0],w[1]-q[1],w[2]-q[2]))));
+      }
+      return {name,subdiv,gap,cadBackend:cadBuild.backend,cadTriCount:cadMesh.triangleCount,orgTriCount:orgMesh.triangleCount,centroidDist,allFinite,backend:buildInfo.backend,inPlaceAfterMove:afterMove.inPlace===true,normOk:normDiag.invalidAliases===0&&normDiag.logicalVertexMismatches===0};
     }
 
     const mkLoop=(pts,bulge=35)=>{
@@ -843,7 +851,7 @@ try{
   });
   for(const [k,r]of Object.entries(abResult)){
     check(`GPU CAD & Organic ${k} (N=${r.subdiv}) evaluate validly with in-place Organic update`,
-      r.cadBackend==='gpu-rmf-patch'&&r.backend==='gpu-organic-patch'&&r.cadTriCount>0&&r.orgTriCount>0&&r.allFinite&&r.inPlaceAfterMove&&r.normOk&&r.centroidDist<16,r);
+      r.cadBackend==='gpu-rmf-patch'&&r.backend==='gpu-organic-patch'&&r.cadTriCount>0&&r.orgTriCount>0&&r.allFinite&&r.inPlaceAfterMove&&r.gap<.001&&r.normOk&&r.centroidDist<16,r);
   }
 
   // 3. Flat cap (>5 sides), Subdivision=256 single patch, Long narrow curved CAD strip, Sphere exactness, & Display spline sync
@@ -958,8 +966,8 @@ try{
     flatCapRes.backend==='gpu-organic-patch'&&flatCapRes.tris>=6&&flatCapRes.finite,flatCapRes);
   check('Organic Subdivision = 256 builds 131,072 finite triangles on GPU cleanly',
     flatCapRes.sub256.tris===131072&&flatCapRes.sub256.finite&&flatCapRes.sub256.indicesValid,flatCapRes.sub256);
-  check('CAD long narrow curved strip preserves n=1 short ends while subdividing twisting straight seam cleanly',
-    flatCapRes.narrow.finite&&flatCapRes.narrow.indicesValid&&flatCapRes.narrow.normOk&&flatCapRes.narrow.s1Sub===1&&flatCapRes.narrow.s3Sub===1&&flatCapRes.narrow.s5Sub>1,flatCapRes.narrow);
+  check('CAD long narrow curved strip keeps every straight boundary at n=1 (twist stays inside cells) cleanly',
+    flatCapRes.narrow.finite&&flatCapRes.narrow.indicesValid&&flatCapRes.narrow.normOk&&flatCapRes.narrow.s1Sub===1&&flatCapRes.narrow.s3Sub===1&&flatCapRes.narrow.s5Sub===1,flatCapRes.narrow);
   check('CAD RMF-Ribbon Sphere stays an exact sphere (max radial error < 0.05 mm)',
     flatCapRes.maxSphErr<0.05,{maxSphErr:flatCapRes.maxSphErr});
   check('Child spline display matches GPU surface edges across CAD and Organic (subdivision 3, 8)',
@@ -1290,8 +1298,13 @@ async function generatorRevisionChecks(page){
   await call('scene.create',{type:'cube'});await call('view.set',{index:0,single:true});await call('scene.create',{type:'render',params:{realtime:'off'}});await call('render.start');await timed('New file during Camera preview',1500,()=>call('scene.new'));const render=await call('render.inspect');check('New file clears the render preview and scene statistics',!render.running&&!render.visible&&(await page.locator('#frame-engine-triangles').innerText())==='Triangles: 0'&&(await state()).objects.length===0,render);
   const rect=(x,y,w,h,z=0)=>[[x,y,z],[x+w,y,z],[x+w,y+h,z],[x,y+h,z]];
   for(const family of ['extrude','lathe']){
-   await clear();const group=await call('scene.create',{type:'group'}),a=await cage(family==='extrude'?rect(-20,-20,40,40):rect(10,0,10,30)),b=await cage(family==='extrude'?rect(-10,-10,20,20):rect(30,0,5,20),{parent:group.hash}),c=await cage(family==='extrude'?rect(50,0,10,20):rect(45,0,5,10));
-   let owner=await timed(family+' three independent children build',3000,()=>call('scene.create',{type:family,inputs:[a.hash,group.hash,c.hash],params:family==='extrude'?{offset:10}:{angle:360}}));check(family+' includes nested group and every child',!owner.buildError&&owner.evaluation.report.diagnostics.independentSources===3,owner);const expected=family==='extrude'?22000:Math.PI*(300*30+325*20+475*10);const before=await volume(owner.hash,expected,family+' independent nested contours');
+   await clear();const a=await cage(family==='extrude'?rect(-20,-20,40,40):rect(10,0,10,30)),b=await cage(family==='extrude'?rect(-10,-10,20,20):rect(30,0,5,20)),c=await cage(family==='extrude'?rect(50,0,10,20):rect(45,0,5,10));
+   let owner=await timed(family+' three independent children build',3000,()=>call('scene.create',{type:family,inputs:[a.hash,b.hash,c.hash],params:family==='extrude'?{offset:10}:{angle:360}}));check(family+' includes every direct child',!owner.buildError&&owner.evaluation.report.diagnostics.independentSources===3,owner);const expected=family==='extrude'?22000:Math.PI*(300*30+325*20+475*10);const before=await volume(owner.hash,expected,family+' independent contours');
+   const group=await call('scene.create',{type:'group',parent:owner.hash});
+   const nested=await cage(rect(15,15,10,10),{parent:group.hash});
+   const active=(await state()).objects.find(o=>o.hash===owner.hash);
+   check(family+' ignores nested profiles',active.sources.length===3&&!active.sources.includes(nested.hash)&&
+     active.evaluation.report.diagnostics.independentSources===3&&(await mesh(owner.hash)).triangles===before.triangles,active);
    await timed(family+' Make Editable',3000,()=>call('scene.convert',{id:owner.hash}));const editable=(await state()).objects.find(n=>n.hash===owner.hash);check(family+' Make Editable yields Spline Patch with three cages',editable.type==='spline_patch'&&editable.sources.length===3,editable);await volume(owner.hash,expected,family+' editable');await call('edit.history',{action:'undo'});check(family+' Undo restores generator',(await state()).objects.find(n=>n.hash===owner.hash).type===family);await volume(owner.hash,expected,family+' Undo');await call('edit.history',{action:'redo'});await volume(owner.hash,expected,family+' Redo');const hash=await call('scene.export',{includeData:true});await call('scene.open',{name:'multiple-generators.hash',base64:hash.base64});await volume(owner.hash,expected,family+' HASH round trip');
    check(family+' independent sources retain all triangles',(await mesh(owner.hash)).triangles===before.triangles);
   }
@@ -2333,7 +2346,62 @@ report.indexSHA256=createHash('sha256').update(await readFile(new URL('../index.
   })();
 }
 
+async function curvedTextSweepChecks(page) {
+  const checks=[],call=(name,args={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]);
+  const check=(name,ok,detail)=>{assert.ok(ok,name+' '+JSON.stringify(detail));checks.push({name,pass:true});};
+  try{
+    await call('scene.new');
+    await call('view.set',{index:2,single:true,mode:'object',shading:'solid'});
+    const profile=await call('scene.create',{type:'text',params:{text:'Text','angle approximation':2}});
+    const path=await call('scene.create',{type:'spline'});
+    const data=await page.evaluate(()=>{
+      const K=FrameSpline.K(),d=K.createSplineData(),q=K.addSplineSequence(d,false);
+      const v=[[0,0,0],[11,178,-9],[-13,290,-9],[28,467,-9]].map(p=>K.addSplineVertex(d,p));
+      K.addSplineSegment(d,q,v[0],v[1],[-2,52,-3],[5,-18,-.4]);
+      K.addSplineSegment(d,q,v[1],v[2],[-5,18,.4],[-5,-31,0]);
+      K.addSplineSegment(d,q,v[2],v[3],[5,31,0],[3,-36,10]);
+      return d;
+    });
+    await call('spline.replace',{id:path.hash,data});
+    const start=performance.now();
+    const owner=await call('scene.create',{type:'sweep',inputs:[profile.hash,path.hash],params:{movement:'tangent'}});
+    const id=owner.hash,inspect=()=>call('diagnostics.mesh',{id,geometry:true});
+    const first=await inspect();
+    check('Curved Text Sweep builds a finite mesh within 3 seconds',first.indicesValid&&first.finite&&first.triangles>0&&performance.now()-start<3000,first);
+    const rails=await page.evaluate(id=>{
+      const fp=frameEngine.scene.meshes.find(m=>m.hashId===id).fastPatch,lod=fp.lods.get(fp.fullLod);
+      return fp.cageEdgeIds.flatMap((key,i)=>{
+        const edge=fp.data.segments[key];
+        if(edge?.approximation?.angle!==10)return [];
+        const [a,b,c,d]=FrameSpline.K().segmentPoints(fp.data,key);
+        const chord=d.map((x,k)=>x-a[k]);
+        const projected=p=>chord.reduce((s,x,k)=>s+x*(p[k]-a[k]),0);
+        const length2=projected(d);
+        return [{start:projected(b)/length2,end:projected(c)/length2,subdiv:lod.edgeSubdivs[i]}];
+      });
+    },id);
+    const folded=rails.filter(r=>!(r.start>=0&&r.start<=1&&r.end>=0&&r.end<=1));
+    check('Offset rails retain path accuracy without folding back',rails.length>0&&!folded.length&&rails.every(r=>r.subdiv<18),folded);
+    await call('scene.convert',{id});
+    const share=await call('scene.share');
+    const encoded=share.url.split('#scene=v1.')[1];
+    await call('scene.open',{name:'editable-sweep.hash',base64:gunzipSync(Buffer.from(encoded,'base64url')).toString('base64')});
+    for(const mode of ['organic','cad']){
+      const patch=await call('scene.update',{id,params:{mode}}),mesh=await inspect();
+      check('Shared editable Sweep rebuilds in '+mode,patch.type==='spline_patch'&&!patch.buildError&&mesh.finite&&mesh.indicesValid&&mesh.triangles>0&&
+        (mode!=='cad'||mesh.triangles===first.triangles),mesh);
+    }
+    await call('scene.update',{id,enabled:false});
+    check('Disabling the converted patch releases its generated surface',
+      await page.evaluate(id=>!frameEngine.scene.meshes.some(m=>m.hashId===id&&m.splineGenerated),id));
+    await call('scene.update',{id,enabled:true});
+    check('Re-enabling the converted patch restores its triangles',(await inspect()).triangles===first.triangles);
+    return {pass:true,checks};
+  }catch(error){return {pass:false,checks,error:error.stack};}
+}
+
 export const splineSurfacesBrowserStages = [
+  {id: "curvedTextSweep", run: curvedTextSweepChecks, isolated: true},
   {id: "splineTopologyBrowser", run: splineTopologyBrowserChecks},
   {id: "splineDisplaySamples", run: (page) => splineDisplaySampleChecks(page, {expectReuse: true})},
   {id: "splineModeling", run: splineModelingChecks, isolated: true},

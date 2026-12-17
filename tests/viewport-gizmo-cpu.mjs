@@ -380,7 +380,7 @@ const {pointerPriorityChecks, pointerPriorityNegatives} = (() => {
  }
  const end=extractFunction(source,'endPolygonTool');
  for(const mode of [null,'loop','soft','bridge','closeHole','lineCut']){
-  const scope={polygonTools:{mode,line:[1],pendingPoints:2},bridgeGesture:null,polygonToolGeneration:1,polygonClickGesture:{},loopPreview:{},loopRevision:1,loopCursor:[1,2],drawPolygonGuide(){scope.guides++;},drawGizmo(){scope.gizmos++;},guides:0,gizmos:0};vm.runInNewContext(end+';endPolygonTool()',scope);
+  const scope={polygonTools:{mode,line:[1],pendingPoints:2},bridgeGesture:null,polygonToolGeneration:1,polygonClickGesture:{},loopPreview:{},loopRevision:1,loopCursor:[1,2],cutSnapRequest:0,insertMarker:{hidden:false},drawPolygonGuide(){scope.guides++;},drawGizmo(){scope.gizmos++;},guides:0,gizmos:0};vm.runInNewContext(end+';endPolygonTool()',scope);
   check('Tool exit clears native state '+mode,scope.polygonTools.mode===null&&scope.polygonTools.line.length===0&&scope.polygonTools.pendingPoints===0&&scope.polygonClickGesture===null&&scope.loopPreview===null&&scope.loopCursor===null&&scope.loopRevision===2&&scope.guides===1);
   check('Leaving a pointer-owned tool immediately restores gizmo '+mode,scope.gizmos===(['loop','lineCut','bridge','closeHole'].includes(mode)?1:0));
  }

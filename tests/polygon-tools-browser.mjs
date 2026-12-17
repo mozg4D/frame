@@ -552,7 +552,91 @@ const {largeDeleteChecks} = await (async () => {
 })();
 export {largeDeleteChecks};
 
+async function cageInteractionChecks(page) {
+  const checks=[],call=(name,args={})=>page.evaluate(([name,args])=>frameAI.call(name,args),[name,args]);
+  const check=(name,ok,detail)=>{assert.ok(ok,name+' '+JSON.stringify(detail));checks.push({name,pass:true});};
+  try {
+    await call('scene.new');
+    await call('view.set',{index:2,single:true,mode:'edge',shading:'solid-wire',snap:true});
+    await page.mouse.click(310,270,{button:'right'});
+    const menu=await page.locator('#menu button').allTextContents();
+    check('Empty scene omits component selection commands',!menu.some(s=>/Select Connected|Invert Selection/.test(s)),menu);
+    await page.keyboard.press('Escape');
+    const square=[[-50,-50,0],[50,-50,0],[50,50,0],[-50,50,0]];
+    const data=await page.evaluate(points=>{
+      const K=FrameSpline.K(),d=K.createSplineData(),q=K.addSplineSequence(d,true),v=points.map(p=>K.addSplineVertex(d,p));
+      v.forEach((a,i)=>K.addSplineSegment(d,q,a,v[(i+1)%4]));
+      return d;
+    },square);
+    for(const storage of ['auto','texture','spline']){
+      await call('scene.new');
+      const spline=storage==='spline';
+      await call('view.set',{index:2,single:true,mode:'object'});
+      const n=await call(spline?'scene.create':'mesh.create',spline?{type:'spline'}:{storage,vertices:square.flat(),indices:[0,1,2,0,2,3]});
+      const id=n.hash;
+      if(spline)await call('spline.replace',{id,data});
+      await call('view.set',{index:2,single:true,focus:id,mode:'polygon',shading:'solid-wire',snap:true});
+      await call('scene.select',{ids:[id],mode:'polygon',components:[]});
+      const project=async point=>(await call('view.project',{id,point})).screen;
+      const edge=await project([0,-50,0]),vertex=await project(square[0]);
+      async function hover(point,offset,label){
+        await page.mouse.move(point[0]+offset[0],point[1]+offset[1]);
+        await page.waitForFunction(([x,y])=>{
+          const marker=document.querySelector('#frame-spline-insert');
+          return !marker.hidden&&Math.hypot(parseFloat(marker.style.left)-x,parseFloat(marker.style.top)-y)<1;
+        },point,{timeout:2000});
+        check(storage+' '+label,true);
+      }
+      await page.mouse.click(...edge,{button:'right'});
+      await page.getByRole('menuitem',{name:'Line Cut',exact:true}).click({timeout:2500});
+      await hover(edge,[0,5],'Line Cut previews an edge in polygon mode');
+      await hover(vertex,[-3,4],'Line Cut previews a vertex outside the face');
+      await page.keyboard.press('Escape');
+      if(spline){
+        await call('scene.select',{ids:[id],mode:'vertex',components:[Object.keys(data.vertices)[2]]});
+        await page.keyboard.down('Control');
+        await hover(vertex,[4,3],'Ctrl previews the active vertex');
+        await hover(edge,[0,6],'Ctrl previews the active edge');
+        await page.mouse.down();await page.mouse.up();await page.keyboard.up('Control');
+        const d=(await call('spline.inspect',{id})).data;
+        check('Ctrl splits at the preview and connects the new vertex',Object.values(d.vertices).some(([x,y])=>Math.abs(x)<.02&&Math.abs(y+50)<.001)&&Object.keys(d.segments).length===6,d);
+        await call('edit.history',{action:'undo'});
+        await page.keyboard.down('Control');
+        await page.mouse.click(...await project([5,5,0]));
+        await call('scene.inspect');
+        await hover(vertex,[4,3],'Ctrl keeps snapping after a free point');
+        await page.mouse.down();await page.mouse.up();await page.keyboard.up('Control');
+        const connected=(await call('spline.inspect',{id})).data;
+        const first=Object.keys(data.vertices)[0];
+        check('Continued Ctrl drawing reuses the snapped vertex',Object.keys(connected.vertices).length===5&&
+          Object.values(connected.segments).some(e=>[e.a,e.b].includes(first)&&(!data.vertices[e.a]||!data.vertices[e.b])),connected);
+        await call('edit.history',{action:'undo'});
+        await call('edit.history',{action:'undo'});
+      }
+      await call('view.set',{mode:'edge',snap:false});
+      const key=spline?Object.keys(data.segments)[0]:'0:1';
+      for(const modifier of ['Shift','Control']){
+        await call('scene.select',{ids:[id],mode:'edge',...spline?{components:[key]}:{}});
+        if(!spline)await call('selection.pick',{x:edge[0],y:edge[1]});
+        await call('diagnostics.frame',{frames:2});
+        const at=await page.evaluate(()=>frameEngine.gizmoState.handles.find(h=>h.part==='move1').suggested);
+        await page.mouse.move(...at);await page.keyboard.down(modifier);await page.mouse.down();
+        await page.mouse.move(at[0],at[1]-40,{steps:5});await page.mouse.up();await page.keyboard.up(modifier);
+        await page.waitForFunction(()=>!frameEngine.transforming);
+        await call('scene.inspect');
+        const changed=spline?Object.keys((await call('spline.inspect',{id})).data.segments).length>4:(await call('diagnostics.mesh',{id})).triangles===4;
+        check(storage+' '+modifier+' edge drag changes topology',changed);
+        await call('edit.history',{action:'undo'});
+        const restored=await page.evaluate(([id,spline])=>spline?[...FrameSpline.selection(id)]:frameEngine.polygonSelection(id).then(s=>s.edges),[id,spline]);
+        check(storage+' '+modifier+' Undo restores selected edge',restored.length===1&&restored[0]===key,restored);
+      }
+    }
+    return {pass:true,checks};
+  } catch(error){return {pass:false,checks,error:error.stack};}
+}
+
 export const polygonToolsBrowserStages = [
+  {id: "cageInteraction", run: cageInteractionChecks, isolated: true},
   {id: "polygonToolGestures", run: polygonToolGesturesChecks, script: true},
   {id: "splineLineCutBrowser", run: splineLineCutBrowserChecks, script: true},
   {id: "polygonFeedback", run: polygonFeedbackChecks},

@@ -772,15 +772,20 @@ function affineChecks() {
 function historyChecks() {
   // BEGIN HISTORY CHECKS
   const MiB = 1024 * 1024;
+  const budgetSource = html.slice(html.indexOf('const frameHistoryBudget = '), html.indexOf('window.frameUIUndoBytes='));
+  assert.ok(budgetSource.includes('steps'), 'Adaptive history budget declaration exists');
+  const historyBudget = (deviceMemory, jsHeapSizeLimit) => vm.runInNewContext(budgetSource + ';frameHistoryBudget',
+    {navigator: {deviceMemory}, performance: {memory: jsHeapSizeLimit === undefined ? undefined : {jsHeapSizeLimit}}});
+  const desktop = historyBudget(undefined, undefined);
   const budgetExpression = extractValue(html, 'RAM_UNDO_LIMIT=');
   assert.ok(budgetExpression, 'History budget declaration exists');
-  const budget = vm.runInNewContext(budgetExpression);
+  const budget = vm.runInNewContext(budgetExpression, {frameHistoryBudget: desktop});
   const no = () => {};
   function uiFixture() {
     // The existing fixture executes the actual binary HASH codec, snapshot,
     // checkpoint, restore and frameUndoUI; only DOM/native transports are inert.
     const e = textureHistoryFixture(html);
-    Object.assign(e, {undoRAM: [], undoBytes: 0, undoReservedBytes: 0, RAM_UNDO_LIMIT: budget,
+    Object.assign(e, {undoRAM: [], undoBytes: 0, undoReservedBytes: 0, RAM_UNDO_LIMIT: budget, frameHistoryBudget: desktop,
       transformSequence: 0, disposed: [], collected: 0, frames: [], evaluations: []});
     e.FramePluginRecords.bytes = () => 0;
     e.FramePluginRecords.collect = () => e.collected++;
@@ -802,41 +807,49 @@ function historyChecks() {
     run(e, 'window.frameEngine.noteUIUndo=' + note + ';window.frameEngine.reserveUIUndo=reserveUIUndo;');
     return e;
   }
-  check('History constants are 256 MiB overall and 64 MiB UI, with 100 metadata actions', () => {
-    assert.equal(budget, 256 * MiB);
+  check('History budget adapts to device memory: 1 GiB/500 desktop, 512 MiB/300 mid, 256 MiB/150 low', () => {
+    assert.deepEqual({...desktop}, {bytes: 1024 * MiB, uiBytes: 256 * MiB, steps: 500});
+    assert.deepEqual({...historyBudget(8, 4096 * MiB)}, {...desktop});
+    assert.deepEqual({...historyBudget(4, undefined)}, {bytes: 512 * MiB, uiBytes: 128 * MiB, steps: 300});
+    assert.deepEqual({...historyBudget(undefined, 1536 * MiB)}, {bytes: 512 * MiB, uiBytes: 128 * MiB, steps: 300});
+    assert.deepEqual({...historyBudget(2, 4096 * MiB)}, {bytes: 256 * MiB, uiBytes: 64 * MiB, steps: 150});
+    assert.deepEqual({...historyBudget(8, 768 * MiB)}, {bytes: 256 * MiB, uiBytes: 64 * MiB, steps: 150});
+  });
+  check('History constants follow the budget overall, for UI snapshots and metadata actions', () => {
+    assert.equal(budget, desktop.bytes);
     const e = uiFixture();
-    e.undoStack = [{byteLength: 32 * MiB}, {byteLength: 32 * MiB}];
+    e.undoStack = [{byteLength: 128 * MiB}, {byteLength: 128 * MiB}];
     e.frameUIUndoSequence = [1, 2];
     e.frameTrimUIUndo();
-    assert.equal(e.undoStack.length, 2, 'The exact 64 MiB boundary remains usable');
+    assert.equal(e.undoStack.length, 2, 'The exact UI snapshot boundary remains usable');
     e.undoStack.push({byteLength: 1}); e.frameUIUndoSequence.push(3);
     e.frameTrimUIUndo();
     assert.deepEqual(e.frameUIUndoSequence, [2, 3]);
-    e.metaUndo = Array.from({length: 103}, (_, sequence) => ({sequence}));
+    e.metaUndo = Array.from({length: desktop.steps + 3}, (_, sequence) => ({sequence}));
     e.trimMetadataHistory();
-    assert.equal(e.metaUndo.length, 100);
+    assert.equal(e.metaUndo.length, desktop.steps);
     assert.equal(e.metaUndo[0].sequence, 3);
   });
   check('UI trimming counts Redo snapshots, plugin leases and pending GPU reservations', () => {
-    const e = uiFixture();
-    e.undoBytes = 200 * MiB;
-    e.undoReservedBytes = 16 * MiB;
-    e.FramePluginRecords.bytes = () => 8 * MiB;
-    e.undoStack = [{byteLength: 24 * MiB}, {byteLength: 16 * MiB}];
-    e.redoStack = [{byteLength: 16 * MiB}];
+    const e = uiFixture(), s = budget / (256 * MiB);
+    e.undoBytes = 200 * s * MiB;
+    e.undoReservedBytes = 16 * s * MiB;
+    e.FramePluginRecords.bytes = () => 8 * s * MiB;
+    e.undoStack = [{byteLength: 24 * s * MiB}, {byteLength: 16 * s * MiB}];
+    e.redoStack = [{byteLength: 16 * s * MiB}];
     e.frameUIUndoSequence = [1, 2]; e.frameUIRedoSequence = [3];
     e.frameTrimUIUndo();
     assert.deepEqual(e.frameUIUndoSequence, [2]);
     assert.deepEqual(e.frameUIRedoSequence, [3]);
-    assert.equal(e.window.frameUIUndoBytes(), 40 * MiB);
+    assert.equal(e.window.frameUIUndoBytes(), 40 * s * MiB);
     assert.equal(e.undoBytes + e.undoReservedBytes + e.window.frameUIUndoBytes(), budget);
   });
   check('UI reservation evicts old geometry first and releases the retired RAM reference', () => {
-    const e = uiFixture(), old = {bytes: 32 * MiB, ram: [{}]};
-    e.undoRAM = [old]; e.undoBytes = 240 * MiB; e.undoReservedBytes = 8 * MiB;
-    const available = e.reserveUIUndo(16 * MiB);
-    assert.equal(available, 40 * MiB);
-    assert.equal(e.undoBytes, 208 * MiB);
+    const s = budget / (256 * MiB), e = uiFixture(), old = {bytes: 32 * s * MiB, ram: [{}]};
+    e.undoRAM = [old]; e.undoBytes = 240 * s * MiB; e.undoReservedBytes = 8 * s * MiB;
+    const available = e.reserveUIUndo(16 * s * MiB);
+    assert.equal(available, 40 * s * MiB);
+    assert.equal(e.undoBytes, 208 * s * MiB);
     assert.equal(e.undoRAM.length, 0);
     assert.equal(old.ram, null);
   });
@@ -873,7 +886,7 @@ function historyChecks() {
         ['matrix', 'pivot', 'projection'].reduce((m, key) => m + (row[key]?.byteLength || 0), 0), 0), 0);
     assert.equal(typedBytes, 448, 'Real snapshots retain two matrices and two world arrays');
     assert.ok(e.reserveUIUndo(0) <= budget - typedBytes,
-      'W3C-H3: retained affine metadata consumes RAM but admission still offers all 256 MiB');
+      'W3C-H3: retained affine metadata consumes RAM but admission still offers the entire budget');
   });
   check('A UI edit clears both Redo branches and releases their retained geometry', () => {
     const e = uiFixture(); e.object(1, 0).name = 'before';
@@ -986,7 +999,7 @@ function historyChecks() {
       }, finish: () => ({})}; }
     };
     const gpu = {device};
-    const globals = {RAM_UNDO_LIMIT: budget, window: {frameUIUndoBytes: () => 0,
+    const globals = {RAM_UNDO_LIMIT: budget, frameHistoryBudget: desktop, window: {frameUIUndoBytes: () => 0,
       frameClearUIRedo() { globals.uiRedo = []; }}, renderer: gpu, scene: {meshes: []},
       undoGPU: null, undoRAM: [], undoBytes: 0, undoReservedBytes: 0, metaUndo: [], metaRedo: [],
       uiRedo: [], activity: 0, archiveTask: null, transformSequence: 0, capturingRedo: false,
@@ -1067,7 +1080,7 @@ function historyChecks() {
   bug('W3C-H2', 'Pending Redo readback must reserve RAM before admitting another UI snapshot', async () => {
     const e = memoryFixture(), record = e.record(16); let resume, uiBytes = 0;
     // A redone object copy retains its archive in metaUndo. Model its byte
-    // accounting without allocating a 256 MiB fixture; it is not undoRAM and
+    // accounting without allocating a full-budget fixture; it is not undoRAM and
     // reserveUIUndo cannot evict it.
     e.metaUndo = [{copy: true, archive: [{}], archiveBytes: budget - 16}];
     e.undoBytes = budget - 16;
@@ -1078,7 +1091,7 @@ function historyChecks() {
     if (admitted >= 16) uiBytes = 16;
     resume(); await pending;
     assert.ok(e.undoBytes + e.undoReservedBytes + uiBytes <= budget,
-      'W3C-H2: an unreserved Redo readback plus admitted UI exceeds the 256 MiB cap');
+      'W3C-H2: an unreserved Redo readback plus admitted UI exceeds the history cap');
   });
   function installEndTransform(e) {
     Object.assign(e, {editFinishing: false, editDrag: null, FrameMorph: {tagOf: () => null,
