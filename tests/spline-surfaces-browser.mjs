@@ -1050,8 +1050,8 @@ try{
   });
   check('Auto LOD (default ON) reduces Organic subdivision when distant & restores full LOD on Make Editable',
     lodRes.orgLod.fullLod===8&&lodRes.orgLod.farLod<lodRes.orgLod.fullLod&&lodRes.orgLod.farTris<lodRes.orgLod.fullTris&&lodRes.orgLod.bakedTris===lodRes.orgLod.fullTris&&lodRes.orgLod.quadCpuMs<25,lodRes.orgLod);
-  check('Auto LOD (default ON) reduces CAD tessellation with valid smooth+hard-seam normals & restores full LOD on Make Editable',
-    lodRes.cadLod.fullLod>2&&lodRes.cadLod.farLod<lodRes.cadLod.fullLod&&lodRes.cadLod.farTris<lodRes.cadLod.fullTris&&lodRes.cadLod.shadingOk&&lodRes.cadLod.bakedTris===lodRes.cadLod.fullTris&&lodRes.cadLod.quadCpuMs<25,lodRes.cadLod);
+  check('CAD cylinder LOD preserves its angular boundary and seam normals through Make Editable',
+    lodRes.cadLod.fullLod>2&&lodRes.cadLod.farLod<lodRes.cadLod.fullLod&&lodRes.cadLod.farTris===lodRes.cadLod.fullTris&&lodRes.cadLod.farVerts===lodRes.cadLod.fullVerts&&lodRes.cadLod.shadingOk&&lodRes.cadLod.bakedTris===lodRes.cadLod.fullTris&&lodRes.cadLod.quadCpuMs<25,lodRes.cadLod);
 
   // 4b. Orbit target ray-pick works 100% across alternating full <-> coarse LOD transitions (no stale pickPool buffers)
   const orbitPickRes=await (async()=>{
@@ -2493,6 +2493,69 @@ async function symmetricSweepChecks(page){
   }catch(e){return {pass:false,checks,error:e.stack};}
 }
 
+async function incidentPatchChecks(page) {
+  const checks=[],call=(name,args={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]);
+  const check=(name,ok,detail)=>{assert.ok(ok,name+' '+JSON.stringify(detail));checks.push({name,pass:true,detail});};
+  try{
+    await call('scene.open',{url:'tests/scenes/unique-patches.hash'});
+    const patch=(await call('scene.inspect')).objects.find(n=>n.type==='spline_patch'),source=patch.sources[0];
+    await call('view.set',{index:2,single:true,mode:'vertex',shading:'solid-isoparms',coordinates:'world',focus:patch.hash});
+    const cage=await call('spline.inspect',{id:patch.hash}),key=Object.keys(cage.data.vertices)[1200];
+    const inspect=id=>call('diagnostics.mesh',{id,geometry:true});
+    const move=async delta=>{
+      await call('scene.select',{ids:[source],mode:'vertex',components:[key]});
+      const live=await page.evaluate(async({id,delta})=>{
+        const m=frameEngine.scene.meshes.find(m=>m.hashId===id),fp=m.fastPatch,d=m.gpu.device;
+        const read=async()=>{
+          const size=m.vertexCount*12,b=d.createBuffer({size,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ}),cmd=d.createCommandEncoder();
+          cmd.copyBufferToBuffer(m.positions,0,b,0,size);d.queue.submit([cmd.finish()]);await b.mapAsync(GPUMapMode.READ);
+          const arr=new Uint32Array(b.getMappedRange()).slice();b.unmap();b.destroy();return arr;
+        };
+        const before=await read(),t=FrameSpline.beginTransform(),at=performance.now();
+        for(let j=1;j<=4;j++)FrameSpline.applyTransform(t,[1,0,0,0,0,1,0,0,0,0,1,0,0,delta*j/4,0,1]);
+        const stats=JSON.parse(document.querySelector('#frame-engine-canvas').dataset.splineBuild);
+        await d.queue.onSubmittedWorkDone();
+        const ms=performance.now()-at,after=await read(),allowed=new Set(),lod=fp.lods.get(fp.activeLod);
+        const changed=new Set(t.plan.segments);
+        for(const v of t.plan.vertices)allowed.add(fp.cageVertIds.indexOf(v));
+        for(const id of changed){
+          const i=fp.edgeMap.get(id);
+          for(let j=0;j<lod.edgeSubdivs[i]-1;j++)allowed.add(lod.edgeVertOffset[i]+j);
+        }
+        fp.resolvedCells.fills.forEach((f,i)=>{
+          if(!f.loops[0].some(r=>changed.has(r.edge)))return;
+          const [v,n]=lod.cellRanges[i];
+          for(let j=0;j<n;j++)allowed.add(v+j);
+        });
+        let outside=0,inside=0;
+        for(let i=0;i<before.length;i++)if(before[i]!==after[i])allowed.has(Math.floor(i/3))?inside++:outside++;
+        FrameSpline.finishTransform(t,true);
+        return {...stats,ms,outside,inside};
+      },{id:patch.hash,delta});
+      const mesh=await inspect(patch.hash);
+      const settled=await page.evaluate(()=>JSON.parse(document.querySelector('#frame-engine-canvas').dataset.splineBuild));
+      check('Only four of 2304 cells change during drag '+delta,live.updatedCells===4&&live.updatedEdges===4&&live.localNormals&&live.outside===0&&live.inside>0&&live.ms<250,live);
+      check('Committed drag keeps incident GPU work '+delta,settled.updatedCells===4&&settled.updatedEdges===4,settled);
+      return {settled,mesh};
+    };
+    const seamDigest=id=>page.evaluate(async id=>{
+      const fp=frameEngine.scene.meshes.find(m=>m.hashId===id).fastPatch;
+      const pairs=fp.lods.get(fp.fullLod).patchHardEdges;
+      return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',pairs))).join(',');
+    },id);
+    const small=await move(.4),large=await move(4.4),seams=await seamDigest(patch.hash);
+    check('Changed angular counts repack the mesh',small.settled.inPlace&&!large.settled.inPlace&&small.mesh.vertices!==large.mesh.vertices,large.settled);
+    const data=await page.evaluate(id=>structuredClone(frameEngine.scene.meshes.find(m=>m.hashId===id).fastPatch.data),patch.hash);
+    await call('scene.new');
+    const fresh=await call('scene.create',{type:'spline_patch'});
+    await call('spline.replace',{id:fresh.hash,data});
+    const cold=await inspect(fresh.hash);
+    check('Relocated seam pairs match a cold build',seams===await seamDigest(fresh.hash),{seams});
+    check('Relocated CAD vertices and triangles match an independent cold build',cold.positionsSHA256===large.mesh.positionsSHA256&&cold.indicesSHA256===large.mesh.indicesSHA256,{cold,actual:large.mesh});
+    return {pass:true,checks};
+  }catch(error){return {pass:false,checks,error:error.stack};}
+}
+
 async function curvedTextSweepChecks(page) {
   const checks=[],call=(name,args={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]);
   const check=(name,ok,detail)=>{assert.ok(ok,name+' '+JSON.stringify(detail));checks.push({name,pass:true});};
@@ -2515,6 +2578,22 @@ async function curvedTextSweepChecks(page) {
     const id=owner.hash,inspect=()=>call('diagnostics.mesh',{id,geometry:true});
     const first=await inspect();
     check('Curved Text Sweep builds a finite mesh within 3 seconds',first.indicesValid&&first.finite&&first.triangles>0&&performance.now()-start<3000,first);
+    const boundary=await page.evaluate(async id=>{
+      const m=frameEngine.scene.meshes.find(m=>m.hashId===id),fp=m.fastPatch,lod=fp.lods.get(fp.fullLod);
+      const {vertices}=await frameEngine.readGeometry(id),K=FrameSpline.K();
+      let wrong=0,points=0,maxError=0;
+      for(const [key,i] of fp.edgeMap){
+        const samples=K.sampleSplineSegment(fp.data,key),n=lod.edgeSubdivs[i];
+        if(samples.length!==n+1){wrong++;continue;}
+        for(let j=1;j<n;j++){
+          const v=3*(lod.edgeVertOffset[i]+j-1);
+          maxError=Math.max(maxError,Math.hypot(...samples[j].position.map((x,k)=>x-vertices[v+k])));
+          points++;
+        }
+      }
+      return {wrong,points,maxError};
+    },id);
+    check('CAD GPU boundaries contain exactly the spline knots',boundary.points>100&&!boundary.wrong&&boundary.maxError<.00015,boundary);
     const rails=await page.evaluate(id=>{
       const fp=frameEngine.scene.meshes.find(m=>m.hashId===id).fastPatch,lod=fp.lods.get(fp.fullLod);
       return fp.cageEdgeIds.flatMap((key,i)=>{
@@ -2585,6 +2664,7 @@ async function curvedTextSweepChecks(page) {
 export const splineSurfacesBrowserStages = [
   {id: "splineCursorZoom", run: splineCursorZoomChecks, isolated: true},
   {id: "symmetricSweep", run: symmetricSweepChecks, isolated: true},
+  {id: "incidentPatch", run: incidentPatchChecks, isolated: true},
   {id: "curvedTextSweep", run: curvedTextSweepChecks, isolated: true},
   {id: "splineTopologyBrowser", run: splineTopologyBrowserChecks},
   {id: "splineDisplaySamples", run: (page) => splineDisplaySampleChecks(page, {expectReuse: true})},
