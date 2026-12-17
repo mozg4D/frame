@@ -6,7 +6,7 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-version" content="2026 17 dec 19:10">
+<meta name="frame-version" content="2026 18 dec 00:33">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -1792,87 +1792,14 @@ const t=(()=>{
         for (let e of o) a += e.theta, c.push({ t: e.b, theta: a });
         return { table: c, total: a, stationary: t }
       }
-      function u(e, t, n) {
-        if (n <= 0) return 0
-        ;
-        if (n >= t.total) return 1;
-        let r = 0, s = t.table.length - 1;
-        for (; s - r > 1;) {
-          let e = r + s >> 1;
-          t.table[e].theta < n ? r = e : s = e }
-        let o = t.table[r], c = t.table[s], u = o.theta, h = o.t, f = h, d = c.t, p =
-          f + (d - f) * (n - u) / (c.theta - u);
-        for (let t = 0; t < 24; t++) {
-          let t = u + l(e, h, p, 1e-10, 0, i(e, h, p), []).reduce((e, t) => e + t.theta, 0) - n;
-          if (Math.abs(t) < 1e-10) return p;
-          t > 0 ? d = p : f = p;
-          let r = a(e, p), s = r > 1e-12 ? p - t / r : NaN;
-          p = Number.isFinite(s) && s > f && s < d ? s : (f + d) / 2
-        }
-        return p
-      }
-      var h = new Map;
-      function f(e, t) {
-        let n = t + "|" + frameValueKey(e), s = h.get(n);
-        if (s) return h.delete(n), h.set(n, s), s;
-        const a = function(e, t) {
-          const n = (e, t) => [e[0] - t[0], e[1] - t[1], e[2] - t[2]], s = e => Math.hypot(...e),
-            a = Math.max(...e.slice(1).map(t => s(n(t, e[0]))))
-          ;
-          if (!(a > 0) || Math.min(s(n(e[1], e[0])), s(n(e[3], e[2]))) > 1e-5 * a)
-            return null;
-          const i = 64 * Number.EPSILON * a, l = t * Math.PI / 180, c = e.map(t => n(t, e[0])),
-            u = [{ t: 0, position: e[0].slice() }], h = [{ p: c, a: 0, b: 1, depth: 0 }];
-          let f = !1;
-          const d = (e, t) => {
-          const n = s(e), r = s(t);
-          if (!n || !r) return 0;
-          const o = e.map(e => e / n), a = t.map(e => e / r);
-          return Math.atan2(s([o[1] * a[2] - o[2] * a[1], o[2] * a[0] - o[0] * a[2],
-                o[0] * a[1] - o[1] * a[0]
-              ]), o[0] * a[0] + o[1] * a[1] + o[2] * a[2])
-        },
-          p = (e, t) => e.map((e, n) => .5 * (e + t[n]))
-          ;
-          for (; h.length;) {
-            const t = h.pop(), o = t.p, a = [n(o[1], o[0]), n(o[2], o[1]), n(o[3], o[2])].filter(
-              e => s(e) > 0
-            );
-            let m = 0;
-            for (let e = 1; e < a.length; e++) m += d(a[e - 1], a[e]);
-            const g = Math.max(...o.slice(1).map(e => s(n(e, o[0]))));
-            if (m > l && t.depth < 44 && g > i) {
-          const e = p(o[0], o[1]), n = p(o[1], o[2]), r = p(o[2], o[3]), s = p(e, n), a = p(n, r), i =
-            p(s, a), l = .5 * (t.a + t.b);
-          h.push({ p: [i, a, r, o[3]], a: l, b: t.b, depth: t.depth + 1 },
-            { p: [o[0], e, s, i], a: t.a, b: l, depth: t.depth + 1 }
-          );
-          continue
-        }
-        m > l && (f = !0)
-          ;
-          const M = t.b, b = 1 === M ? e[3].slice() : r(c, M).map((t, n) => t + e[0][n]), v = u.at(-1);
-          if (1 !== M && s(n(b, v.position)) <= i) f = !0;
-          else {
-            if (1 === M) for (; u.length > 1 && s(n(b, u.at(-1).position)) <= i;)
-              u.pop(), f = !0;
-            u.push({ t: M, position: b })
-          }
-        }
-          for (const t of u)
-            t.exactTangent = o(e, t.t), t.stationary = !1, t.precisionLimited = f;
-          return u
-        }(e, t);
-        if (a) return h.set(n, a), h.size > 2048 && h.delete(h.keys().next().value), a;
-        let i = c(e), l = t * Math.PI / 180, f = Math.max(1, Math.ceil(i.total / l - 1e-10)), d = [0]
-        ;
-        for (let t = 1; t < f; t++) d.push(u(e, i, t * i.total / f));
-        for (let e of i.stationary)
-          e > 1e-9 && e < 1 - 1e-9 && !d.some(t => Math.abs(t - e) < 1e-7) && d.push(e);
-        d.push(1), d.sort((e, t) => e - t);
-        let p = d.map(t => ({
-              t: t, position: r(e, t), exactTangent: o(e, t),
-        stationary: i.stationary.some(e => Math.abs(e - t) < 1e-7) }));
+      const h = new Map;
+      function f(e,t){
+        const n=t+"|"+frameValueKey(e),cached=h.get(n);
+        if(cached)return cached;
+        const relative=e.map(p=>p.map((x,k)=>x-e[0][k]));
+        const p=U(relative,t).map(knot=>({
+          ...knot,position:r(e,knot.t),exactTangent:o(e,knot.t)
+        }));
   return h.set(n, p), h.size > 2048 && h.delete(h.keys().next().value), p
 }
 return {
@@ -4349,25 +4276,12 @@ const t=c(e);return t>1e-12?a(e,1/t):[0,0,0]},h=e=>Math.max(0,Math.min(1,e));fun
                   index: n,
                   precisionLimited: !!t.precisionLimited
                 }))
-;return r.set(t,n),n}}const a=p(e,t);if(!a)return[];const i=[0];let l=d(a,0),c=0;for(let e=1;e<=128;e++){const t=d(a,e/128);c+=g(l,t),i.push(c),l=t}
-        const u = Math.max(1, Math.min(180, +n || 10)) * Math.PI / 180,
-          h = Math.max(1, Math.ceil(c / u - 1e-10)),
-          M = e => {
-          if (e <= 0) return 0;
-          if (e >= c) return 1;
-          if (c <= 1e-12) return 1;
-          let t = 0, n = i.length - 1;
-          for (; n - t > 1;) {
-            const r = t + n >> 1;
-            i[r] < e ? t = r : n = r }
-          const r = i[n] - i[t]
-          ;
-          return (t + (r > 1e-12 ? (e - i[t]) / r : 0)) / 128
-        }, b = [];
-        for (let e = 0; e <= h; e++) {
-          const t = 0 === e ? 0 : e === h ? 1 : M(c * e / h);
-          b.push({ t: t, p: f(a, t), tangent: m(a, t), index: e })
-        }
+;return r.set(t,n),n}}
+        const a=p(e,t);
+        if(!a)return [];
+        const b=splineBreaks(e,t,{angle:n},a).map(({t,stationary,precisionLimited},index)=>({
+          t,p:f(a,t),tangent:m(a,t),index,stationary,precisionLimited
+        }));
         return r.set(t, b), b
       }(e, String(t.edge), n, r, s);
       return t.reversed ? o.slice().reverse().map(e => ({
@@ -5436,6 +5350,102 @@ function splineTurnParameter(rate,table,target){
   }
   return t;
 }
+// Equal tangent increments are only a seed. Fit the actual turns of the
+// inscribed polyline. Each residual sees three knots, so a damped least
+// squares step needs only two subdiagonals and one shared angle unknown.
+function balanceChordTurns(cp,seed,limit){
+  const n=seed.length-1;
+  if(n<=1)return {ts:seed,error:0};
+  const vec=()=>new Float64Array(n+1),lo=vec(),diag=vec(),hi=vec(),phi=vec(),scale=vec(),
+    D=vec(),L=vec(),B=vec(),rhs=vec(),ones=vec(),p=[],tangent=[],dir=[],len=vec();
+  const dot=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+  const start=V(cp,0),end=V(cp,1);
+  function measure(ts){
+    let sum=0,min=Infinity,max=0;
+    for(let i=0;i<=n;i++){
+      p[i]=T(cp,ts[i]);
+      if(!i)continue;
+      const v=M(p[i],p[i-1]),d=Math.hypot(v[0],v[1],v[2]);
+      if(!(d>0))return {error:Infinity,cost:Infinity};
+      len[i]=d;
+      dir[i]=[v[0]/d,v[1]/d,v[2]/d];
+      if(i===1)continue;
+      const a=dir[i-1],b=dir[i],angle=Math.atan2(Math.hypot(a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]),dot(a,b));
+      sum+=angle;min=Math.min(min,angle);max=Math.max(max,angle);phi[i-1]=angle;
+    }
+    const mean=Math.min(limit,sum/(n-1));
+    let cost=0;
+    for(let i=1;i<n;i++)cost+=(phi[i]-mean)**2;
+    // Each smooth joint shares its angular budget between the two spans.
+    const boundary=(v,d)=>{
+      const h=Math.hypot(...v);
+      return h>0?Math.acos(Math.max(-1,Math.min(1,dot(v,d)/h))):0;
+    };
+    const first=boundary(start,dir[1]),last=boundary(end,dir[n]);
+    const head=Math.max(0,first-.5*limit),tail=Math.max(0,last-.5*limit);
+    return {mean,cost:cost+head*head+tail*tail,error:Math.max(max-min,max-limit,head,tail),
+      first,last,head,tail,excess:Math.max(max-limit,head,tail)};
+  }
+  let ts=seed,fit=measure(ts),damping=fit.error>.05*limit ? .02 : 1e-5;
+  for(let iter=0;iter<12&&fit.error>1e-8&&Number.isFinite(fit.error);iter++){
+    for(let i=1;i<n;i++){
+      tangent[i]=C(cp,ts[i]);
+      scale[i]=Math.min(ts[i]-ts[i-1],ts[i+1]-ts[i]);
+    }
+    for(let i=1;i<n;i++){
+      const a=dir[i],b=dir[i+1],cos=dot(a,b),sin=Math.max(1e-12,Math.sin(phi[i]));
+      const left=v=>(dot(b,v)-cos*dot(a,v))/(sin*len[i]);
+      const right=v=>(cos*dot(b,v)-dot(a,v))/(sin*len[i+1]);
+      lo[i]=i===1?0:left(tangent[i-1])*scale[i-1];
+      hi[i]=i===n-1?0:right(tangent[i+1])*scale[i+1];
+      diag[i]=-(left(tangent[i])+right(tangent[i]))*scale[i];
+    }
+    // LDL' solve for both the residual and the response to a constant turn.
+    let delta=0,weight=n-1;
+    for(let i=1;i<n;i++){
+      const a=hi[i-1],b=diag[i],c=lo[i+1];
+      let d=a*a+b*b+c*c+damping*limit*limit;
+      let r=a*(fit.mean-phi[i-1])+b*(fit.mean-phi[i])+c*(fit.mean-phi[i+1]),h=a+b+c;
+      if(i===1&&fit.head>0){
+        const p=tangent[i],v=dir[1],s=scale[i]/(len[1]*Math.max(1e-12,Math.sin(fit.first)));
+        const g=s*(Math.cos(fit.first)*dot(v,p)-dot(start,p)/Math.hypot(...start));
+        d+=g*g;r-=g*fit.head;
+      }
+      if(i===n-1&&fit.tail>0){
+        const p=tangent[i],v=dir[n],s=scale[i]/(len[n]*Math.max(1e-12,Math.sin(fit.last)));
+        const g=s*(dot(end,p)/Math.hypot(...end)-Math.cos(fit.last)*dot(v,p));
+        d+=g*g;r-=g*fit.tail;
+      }
+      let l=a*diag[i-1]+b*lo[i];
+      if(i>2){
+        const z=hi[i-1]*lo[i-1];
+        B[i]=z/D[i-2];d-=B[i]*z;l-=L[i-1]*z;
+        r-=B[i]*rhs[i-2];h-=B[i]*ones[i-2];
+      }
+      L[i]=i>1?l/D[i-1]:0;
+      D[i]=d-L[i]*l;
+      rhs[i]=r-L[i]*rhs[i-1];ones[i]=h-L[i]*ones[i-1];
+      delta+=(ones[i]*rhs[i]/D[i])+phi[i]-fit.mean;
+      weight-=ones[i]*ones[i]/D[i];
+    }
+    const shift=Math.min(limit-fit.mean,delta/Math.max(1e-12,weight));
+    let step=1;
+    for(let i=n-1;i>0;i--){
+      rhs[i]=(rhs[i]+shift*ones[i])/D[i]-L[i+1]*rhs[i+1]-(i+2<n?B[i+2]*rhs[i+2]:0);
+      if(Math.abs(rhs[i])>.45)step=Math.min(step,.45/Math.abs(rhs[i]));
+    }
+    let accepted=false;
+    for(let j=0;j<6;j++,step*=.5){
+      const next=ts.map((v,i)=>v+step*rhs[i]*scale[i]);
+      const trial=measure(next);
+      if(trial.cost<fit.cost){
+        ts=next;fit=trial;accepted=true;damping=Math.max(1e-10,damping*.25);break;
+      }
+    }
+    if(!accepted)break;
+  }
+  return {ts,error:fit.error,excess:fit.excess};
+}
 function U(e,t){
 const s=function(e,t){const n=(e,t)=>[e[0]-t[0],e[1]-t[1],e[2]-t[2]],r=e=>Math.hypot(...e),s=Math.max(...e.slice(1).map(t=>r(n(t,e[0]))))
       ;
@@ -5479,7 +5489,7 @@ const s=function(e,t){const n=(e,t)=>[e[0]-t[0],e[1]-t[1],e[2]-t[2]],r=e=>Math.h
       }
       return l.map(e => ({ t: e.t, stationary: !1, precisionLimited: u }))
     }(e, t);
-    if (s) return s;
+    if(s&&(s.length<=2||s[0].precisionLimited))return s;
     const rate = cubicTurnRate(e);
     let o = function(e) {
       let t = stationaryParameters(e), n = [0, ...t, 1].sort((e, t) => e - t), r = [];
@@ -5492,11 +5502,40 @@ const s=function(e,t){const n=(e,t)=>[e[0]-t[0],e[1]-t[1],e[2]-t[2]],r=e=>Math.h
       return { table: o, total: s, stationary: t }
     }(e), a = t * Math.PI / 180,
       i = Math.max(1, Math.ceil(o.total / a - 1e-10)), l = [0];
+    // An almost stationary endpoint can produce a spike narrower than the
+    // integration tolerance. Keep the bounded control-polygon solution then.
+    if(s&&o.total>2*Math.PI+1e-6)return s;
     for (let t = 1; t < i; t++) l.push(splineTurnParameter(rate, o, t * o.total / i))
     ;
     for (let e of o.stationary)
       e > 1e-9 && e < 1 - 1e-9 && !l.some(t => Math.abs(t - e) < 1e-7) && l.push(e);
     l.push(1), l.sort((e, t) => e - t);
+    if(!o.stationary.length&&i>1){
+      // An inflection may put the middle chord on the wrong side of
+      // the turn. Try neighboring counts before increasing the density.
+      let fit=balanceChordTurns(e,l,a),count=i;
+      for(let pass=0;pass<10&&(fit.excess>1e-6||fit.error>(pass<4?1e-5:1e-4));pass++){
+        count=pass<4?count+1:Math.max(count+1,Math.ceil(count*1.12));
+        const seed=[0];
+        for(let j=1;j<count;j++)seed.push(splineTurnParameter(rate,o,j*o.total/count));
+        seed.push(1);
+        const trial=balanceChordTurns(e,seed,a);
+        const improve=trial=>{
+          const over=fit.excess>1e-6,trialOver=trial.excess>1e-6;
+          if(over!==trialOver?!trialOver:over?trial.excess<fit.excess:trial.error<fit.error)fit=trial;
+        };
+        improve(trial);
+        if(fit.error>.001&&pass<3){
+          for(const bias of [-.45,.45]){
+            const shifted=[0];
+            for(let j=1;j<count;j++)shifted.push(splineTurnParameter(rate,o,(j+bias)*o.total/count));
+            shifted.push(1);
+            improve(balanceChordTurns(e,shifted,a));
+          }
+        }
+      }
+      l=fit.ts;
+    }
     return l.map(t => ({
           t: t, stationary: o.stationary.some(e => Math.abs(e - t) < 1e-7), precisionLimited: void 0
         }))
@@ -5527,6 +5566,21 @@ function stationaryParameters(points){
   }
   return roots;
 }
+  const endKnots=Object.freeze([Object.freeze({t:0}),Object.freeze({t:1})]);
+  function splineBreaks(data,id,approximation=data.approximation,cp=null){
+    const edge=data.segments[id];
+    if(!cp&&rt(data.vertices[edge.a],data.vertices[edge.b],edge.ha,edge.hb))return endKnots;
+    cp??=P(data,edge);
+    const relative=cp.map(p=>M(p,cp[0])),angle=Math.max(1,Math.round(+edge.approximation?.angle||+approximation?.angle||10));
+    const key=frameValueKey([angle,relative]);
+    let knots=St.get(key);
+    if(!knots){
+      knots=U(relative,angle);
+      if(St.size>=2048)St.delete(St.keys().next().value);
+      St.set(key,knots);
+    }
+    return knots;
+  }
   function Z(e, t, n = e.approximation) {
     let r = P(e, t), s = e.segments[t];
     if (r && s && rt(r[0], r[3], s.ha, s.hb))
@@ -5540,11 +5594,7 @@ function stationaryParameters(points){
           hardOrSoft: s.soft ? "soft" : "hard"
         }));
     if (!r || !s) return [];
-const d=function(e,t){
-      const n = e[0], r = e.map(e => e.map((e, t) => e - n[t])), o = frameValueKey([t, r]);
-      let a = St.get(o);
-      return a || (a = U(r, t), St.size >= 2048 && St.delete(St.keys().next().value), St.set(o, a)), a
-  }(r, Math.max(1, Math.round(+s.approximation?.angle || +n?.angle || 10))), soft = s.soft ? "soft" : "hard";
+    const d=splineBreaks(e,t,n,r),soft=s.soft?'soft':'hard';
   return d.map(e => ({
         ...e, position: T(r, e.t), exactTangent: V(r, e.t), originalSpanID: t,
         hardOrSoft: e.t <= 1e-9 || e.t >= 1 - 1e-9 ? soft : "soft"
@@ -10158,7 +10208,7 @@ function weldSplineVertices(data,target,source){
     segmentPoints: P,
     cubicPoint: T,
     cubicDerivative: C,
-    sampleSplineSegment: Z,
+    sampleSplineSegment: Z, splineBreaks,
     approximateSpline: $,
     splitSplineSegment: Q,
 deleteSplineElements,weldSplineVertices,setSplineSoft:function(e,t,n=!0,r=null){
@@ -45285,12 +45335,12 @@ window.FrameSpline=(()=>{
             }
             const editingLive=editingNow||isEditing();
             const liveLock=editingLive;
-            const sKey=sameTopo&&mode==='cad'&&!liveLock?engine.fastPatchSubdivKey(data,existing.fastPatch.resolvedCells.fills,'cad',0,existing.fastPatch.patchUV):null;
+            const sKey=sameTopo&&mode==='cad'&&!liveLock?engine.fastPatchSubdivKey(data,existing.fastPatch.resolvedCells.fills,'cad',0,existing.fastPatch.patchUV,existing.fastPatch,type==='spline_patch'&&dependencies.length===1?changes:null):null;
               if(sameTopo&&(mode==='organic'||liveLock||existing.fastPatch.subdivKey===sKey)){
                 await finishConstruction?.();
                 state.cellBindings=old?.cellBindings;state.cellSources=old?.cellSources;
                 const priorSigs=existing.fastPatch.cellSigs;
-                engine.updateFastPatchInPlace(n,existing,data,{autoLod,live:editingLive,liveTopo:editingLive&&mode==='cad'});
+                engine.updateFastPatchInPlace(n,existing,data,{autoLod,live:editingLive,liveTopo:editingLive&&mode==='cad',changedSegments:type==='spline_patch'&&dependencies.length===1?changes:null});
                 if(!editingLive&&existing.fastPatch?.normalTask)await existing.fastPatch.normalTask;
                 if(editingLive)state.signature=null;
                 const { gpuCells, knownSurfaceKinds }= editingLive &&
@@ -45327,6 +45377,7 @@ window.FrameSpline=(()=>{
                 if (!await engine.installFastPatch(n, data, resolved,
                     {
                       mode, subdiv, autoLod, topoKey: tKey, subdivKey: sKey,
+                      changedSegments: sameTopo&&type==='spline_patch'&&dependencies.length===1?changes:null,
                       priorCellSigs: priorFP?.cellSigs || null,
                       priorPlanarProofs: priorFP?.planarProofs || null
                     },
@@ -45971,8 +46022,8 @@ window.FrameSpline=(()=>{
           isTopologicalCellPlan(fastFP.resolvedCells)) && window.frameEngine.updateFastPatchInPlace(
         fastOwner,
         fastMesh,
-        n.splineData,
-        { autoLod: fastOwner.params?.['auto lod'] !== false, live: true, liveTopo: fastFP.mode === 'cad' }
+        window.frameEngine.splineOccurrenceInFrame(n.splineData,n.nativeHash,fastOwner.nativeHash),
+        { autoLod: fastOwner.params?.['auto lod'] !== false, live: true, liveTopo: fastFP.mode === 'cad', changedSegments: segments }
       )) {
       dirty = true;
       return;
@@ -49691,7 +49742,7 @@ struct RMFQuery { t: vec3f, r: vec3f, s: vec3f, f: f32 };
 struct CrossSample { d: vec3f, R: vec3f, T: vec3f, f: f32 };
 
 // === EDGES ===
-struct EdgeParams { edgeCount: u32, vertCount: u32, pad0: u32, pad1: u32 };
+struct EdgeParams { edgeCount: u32, vertCount: u32, pad0: u32, jobCount: u32, jobs: array<vec4u,256> };
 @group(0) @binding(0) var<storage, read> cageVerts: array<vec4f>;
 @group(0) @binding(1) var<storage, read> cageEdges: array<vec4f>;
 @group(0) @binding(2) var<storage, read_write> edgeTables: array<vec4f>;
@@ -49699,8 +49750,11 @@ struct EdgeParams { edgeCount: u32, vertCount: u32, pad0: u32, pad1: u32 };
 
 @compute @workgroup_size(64)
 fn prepEdges(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) groups: vec3u) {
-  let ei = gid.x + gid.y * groups.x * 64u;
-  if (ei >= edgeParams.edgeCount) { return; }
+  var ei = gid.x + gid.y * groups.x * 64u;
+  if (edgeParams.jobCount != 0u) {
+    if (ei >= edgeParams.jobCount) { return; }
+    ei = edgeParams.jobs[ei].x;
+  } else if (ei >= edgeParams.edgeCount) { return; }
   let e0 = cageEdges[ei * 2u];
   let e1 = cageEdges[ei * 2u + 1u];
   let aIdx = bitcast<u32>(e0.w);
@@ -49774,7 +49828,7 @@ fn prepEdges(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups)
 }
 
 // === PREP ===
-struct PrepParams { cellCount: u32, edgeCount: u32, vertCount: u32, pad: u32 };
+struct PrepParams { cellCount: u32, edgeCount: u32, vertCount: u32, jobCount: u32, jobs: array<vec4u,256> };
 @group(0) @binding(0) var<storage, read> edgeTables: array<vec4f>;
 @group(0) @binding(1) var<storage, read> cellDefs: array<vec4u>;
 @group(0) @binding(2) var<storage, read_write> cellPackets: array<vec4f>;
@@ -49925,8 +49979,11 @@ fn hypot_f(a: f32, b: f32) -> f32 { return sqrt(a * a + b * b); }
 
 @compute @workgroup_size(64)
 fn prepCells(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) groups: vec3u) {
-  let ci = gid.x + gid.y * groups.x * 64u;
-  if (ci >= prepParams.cellCount) { return; }
+  var ci = gid.x + gid.y * groups.x * 64u;
+  if (prepParams.jobCount != 0u) {
+    if (ci >= prepParams.jobCount) { return; }
+    ci = prepParams.jobs[ci].x;
+  } else if (ci >= prepParams.cellCount) { return; }
   let d0 = cellDefs[ci * 2u];
   let d1 = cellDefs[ci * 2u + 1u];
   let sides = d0.x;
@@ -50162,7 +50219,7 @@ fn prepCells(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups)
 }
 
 // === EVAL ===
-struct EvalParams { aliasCount: u32, positionsOnly: u32, pad1: u32, pad2: u32 };
+struct EvalParams { aliasCount: u32, positionsOnly: u32, pad1: u32, jobCount: u32, jobs: array<vec4u,256> };
 @group(0) @binding(0) var<storage, read> edgeTables: array<vec4f>;
 @group(0) @binding(1) var<storage, read> cellDefs: array<vec4u>;
 @group(0) @binding(2) var<storage, read> cellPackets: array<vec4f>;
@@ -50516,12 +50573,31 @@ fn evalCellPos(sides: u32, ci: u32, base: u32, u: f32, v: f32) -> vec3f {
 
 @compute @workgroup_size(128)
 fn evalAliases(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) groups: vec3u) {
-  let i = gid.x + gid.y * groups.x * 128u;
-  if (i >= evalParams.aliasCount) { return; }
+  var i = gid.x + gid.y * groups.x * 128u;
+  if (evalParams.jobCount != 0u) {
+    let group = i / 128u;
+    if (group >= evalParams.jobCount) { return; }
+    let range = evalParams.jobs[group];
+    if (i % 128u >= range.y) { return; }
+    i = range.x + i % 128u;
+  } else if (i >= evalParams.aliasCount) { return; }
   let task = aliasTasks[i];
   if ((task.x & 0x80000000u) == 0u) { return; }
   let ci = task.x & 0x7fffffffu;
   let vid = task.y;
+  // The tail of the CAD task buffer stores one Bezier parameter per
+  // non-corner perimeter vertex. Both incident cells share this writer.
+  if ((ci & 0x40000000u) != 0u) {
+    let k = task.z;
+    let t = bitcast<f32>(aliasTasks[evalParams.aliasCount + k / 4u][k % 4u]);
+    let e = loadEdgePts((ci & 0x3fffffffu) << 1u);
+    let s = 1.0 - t;
+    let p = e[0] + (3.0*s*s*t*(e[1]-e[0]) + 3.0*s*t*t*(e[2]-e[0]) + t*t*t*(e[3]-e[0]));
+    positions[vid*3u] = p.x;
+    positions[vid*3u+1u] = p.y;
+    positions[vid*3u+2u] = p.z;
+    return;
+  }
   let u = bitcast<f32>(task.z);
   let v = bitcast<f32>(task.w);
   let def0 = cellDefs[ci * 2u];
@@ -50540,7 +50616,7 @@ fn evalAliases(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroup
 }
 
 // === ORGANIC ===
-struct OrganicParams { aliasCount: u32, edgeCount: u32, pad1: u32, pad2: u32 };
+struct OrganicParams { aliasCount: u32, edgeCount: u32, pad1: u32, jobCount: u32, jobs: array<vec4u,256> };
 @group(0) @binding(0) var<storage, read> cageVerts: array<vec4f>;
 @group(0) @binding(1) var<storage, read> cageEdges: array<vec4f>;
 @group(0) @binding(2) var<storage, read> cellDefs: array<vec4u>;
@@ -51068,8 +51144,14 @@ fn evalOrgPent(ci: u32, x: f32, y: f32) -> OrgSample {
 
 @compute @workgroup_size(128)
 fn organicEval(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) groups: vec3u) {
-  let i = gid.x + gid.y * groups.x * 128u;
-  if (i >= orgParams.aliasCount) { return; }
+  var i = gid.x + gid.y * groups.x * 128u;
+  if (orgParams.jobCount != 0u) {
+    let group = i / 128u;
+    if (group >= orgParams.jobCount) { return; }
+    let range = orgParams.jobs[group];
+    if (i % 128u >= range.y) { return; }
+    i = range.x + i % 128u;
+  } else if (i >= orgParams.aliasCount) { return; }
   let task = aliasTasks[i];
   let writePos = (task.x & 0x80000000u) != 0u;
   let ci = task.x & 0x7fffffffu;
@@ -51121,6 +51203,59 @@ fn organicEval(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroup
     positions[at + 2u] = pos.z;
   }
   normals[i] = vec2u(vid, orgNormalPack(norm));
+}
+// === INCIDENT NORMALS ===
+// During a drag the existing crease partition stays fixed. Visit only corners
+// of changed cells, accumulating their complete smoothing fans at shared seams.
+struct IncidentParams { header: vec4u, ranges: array<vec4u,256> };
+@group(0) @binding(0) var<storage,read> pos: array<f32>;
+@group(0) @binding(1) var<storage,read> indices: array<u32>;
+@group(0) @binding(2) var<storage,read> heads: array<u32>;
+@group(0) @binding(3) var<storage,read> links: array<u32>;
+@group(0) @binding(4) var<storage,read> aliases: array<u32>;
+@group(0) @binding(5) var<storage,read_write> normals: array<vec2u>;
+@group(0) @binding(6) var<uniform> work: IncidentParams;
+@group(0) @binding(7) var<storage,read> info: array<vec4f>;
+fn point(c:u32)->vec3f {
+  let i=indices[c]*3u;
+  return vec3f(pos[i],pos[i+1u],pos[i+2u]);
+}
+fn dirty(c:u32)->bool {
+  for(var j=0u;j<work.header.w;j++){
+    let r=work.ranges[j];
+    if(c-r.z<r.w){return true;}
+  }
+  return false;
+}
+@compute @workgroup_size(128)
+fn incidentNormals(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lane:u32){
+  let r=work.ranges[id.x];
+  if(lane>=r.w){return;}
+  let c=r.z+lane;
+  let v=indices[c];
+  let slot=aliases[c];
+  let s=exp2(floor(log2(max(info[0].w,1e-30))));
+  var sum=vec3f(0);
+  var it=heads[v];
+  loop {
+    if(it==0u){break;}
+    let j=it-1u;
+    if(aliases[j]==slot){
+      // Exactly one dirty corner writes each shading alias.
+      if(j<c && dirty(j)){return;}
+      let b=j/3u*3u;
+      let a=point(b);
+      sum+=cross((point(b+1u)-a)*s,(point(b+2u)-a)*s);
+    }
+    it=links[j];
+  }
+  let len=dot(abs(sum),vec3f(1));
+  var oct=vec2f(0);
+  if(len>0.){
+    oct=sum.xy/len;
+    if(sum.z<0.){oct=(vec2f(1)-abs(oct.yx))*select(vec2f(-1),vec2f(1),oct>=vec2f(0));}
+  }
+  normals[slot]=vec2u(v,pack2x16snorm(oct));
 }
 </script>
 <script id="frame-native-engine">
@@ -81517,30 +81652,57 @@ state.pending = false; }
       const cap=Math.max(1,Math.floor(Math.sqrt(FAST_PATCH_MAX_QUADS/Math.max(1,cellCount))));
       return Math.min(req,cap);
     }
-    function fastPatchEdgeSubdiv(data,edge,subdiv=0,lodScale=1){
-      if(subdiv>0)return Math.max(1,Math.min(FAST_PATCH_MAX_SUBDIV,Math.round(subdiv*lodScale)));
-      const p0=data.vertices[edge.a],p3=data.vertices[edge.b],ha=edge.ha||[0,0,0],hb=edge.hb||[0,0,0];
-      if(!p0||!p3||fastPatchEdgeIsStraight(p0,p3,ha,hb))return 1;
-      const p1=[p0[0]+ha[0],p0[1]+ha[1],p0[2]+ha[2]],p2=[p3[0]+hb[0],p3[1]+hb[1],p3[2]+hb[2]];
-      let prevT=fastPatchBezTangent(p0,p1,p2,p3,0),turnRad=0;
-      for(let i=1;i<=FAST_RMF_N;i++){
-        const curT=fastPatchBezTangent(p0,p1,p2,p3,i/FAST_RMF_N);
-        const dp=Math.max(-1,Math.min(1,prevT[0]*curT[0]+prevT[1]*curT[1]+prevT[2]*curT[2]));
-        turnRad+=Math.acos(dp);prevT=curT;
+    // CAD consumes the very same angular breakpoints as the drawn spline.
+    // A transient live deformation can still own the previous index buffer.
+    // Keep its vertex count only until the replacement topology is published.
+    function cadEdgeKnots(data,id,count=0){
+      const breaks=FrameSpline.K().splineBreaks(data,id);
+      if(!count||count===breaks.length-1)return breaks;
+      const result=[breaks[0]],last=breaks.length-1;
+      for(let k=1;k<count;k++){
+        const at=k*last/count,j=Math.floor(at);
+        result.push({t:breaks[j].t+(breaks[j+1].t-breaks[j].t)*(at-j)});
       }
-      const turnDeg=turnRad*(180/Math.PI);
-      if(turnDeg<0.5)return 1;
-      const angDeg=Math.max(1,Math.min(90,+(edge.approximation?.angle??data.approximation?.angle??10)||10));
-      let n=Math.max(2,Math.ceil(Math.max(0,turnDeg-0.05)/angDeg));
-      if(lodScale<1)n=Math.max(1,Math.round(n*lodScale));
-      return Math.max(1,Math.min(FAST_PATCH_MAX_SUBDIV,n));
+      result.push(breaks[last]);
+      return result;
+    }
+    function fastPatchEdgeSubdiv(data,edge){
+      return cadEdgeKnots(data,edge.id).length-1;
+    }
+    function cadEdgeSamples(data,id,count=0){
+      const K=FrameSpline.K(),cp=K.segmentPoints(data,id);
+      return cadEdgeKnots(data,id,count).map(({t})=>({
+        t,bezierT:t,position:K.cubicPoint(cp,t),exactTangent:K.cubicDerivative(cp,t)
+      }));
+    }
+    function cadRefreshKnots(gpu,fp,lod,edges=null){
+      const all=edges?null:new Float32Array(lod.knotCount);
+      const flat=fp.flatControls;
+      for(let j=0;j<(edges?.length??lod.edgeSubdivs.length);j++){
+        const i=edges?edges[j]:j,n=lod.edgeSubdivs[i];if(n<2)continue;
+        const id=fp.cageEdgeIds[i],offset=lod.edgeVertOffset[i]-fp.cageVertIds.length;
+        let data=fp.data;
+        if(flat){
+          const e=data.segments[id],v=fp.cageVerts,h=fp.cageEdges;
+          const point=j=>Array.from(v.subarray(4*j,4*j+3));
+          data={approximation:data.approximation,vertices:{[e.a]:point(fp.edgeEndpoints[2*i]),[e.b]:point(fp.edgeEndpoints[2*i+1])},
+            segments:{[id]:{...e,ha:Array.from(h.subarray(i*8,i*8+3)),hb:Array.from(h.subarray(i*8+4,i*8+7))}}};
+        }
+        const row=cadEdgeKnots(data,id,n),knots=all?all.subarray(offset,offset+n-1):new Float32Array(n-1);
+        for(let k=1;k<n;k++){
+          knots[k-1]=row[k].t;
+          if(lod.parameters)lod.parameters[offset+k-1]=row[k].t;
+        }
+        if(!all)gpu.device.queue.writeBuffer(lod.aliasTasks,lod.aliasCount*16+offset*4,knots);
+      }
+      if(all)gpu.device.queue.writeBuffer(lod.aliasTasks,lod.aliasCount*16,all);
     }
     // Store normalized cumulative lengths beside Organic cage controls. The
     // topology stays immutable across in-place deformation and every LOD uses
     // the same 16 intervals as the displayed curve. No per-vertex CPU work.
-    function packOrganicArcLengths(verts,edges,count){
+    function packOrganicArcLengths(verts,edges,count,start=0,end=count){
       const ids=new Uint32Array(edges.buffer,edges.byteOffset,edges.length);
-      for(let i=0;i<count;i++){
+      for(let i=start;i<end;i++){
         const k=8*i,a=4*ids[k+3],b=4*ids[k+7],offset=8*count+i*FAST_RMF_N;
         const x=verts[b]-verts[a],y=verts[b+1]-verts[a+1],z=verts[b+2]-verts[a+2];
         const ax=edges[k],ay=edges[k+1],az=edges[k+2],bx=edges[k+4],by=edges[k+5],bz=edges[k+6];
@@ -81557,7 +81719,7 @@ state.pending = false; }
         if(total>0)for(let j=0;j<FAST_RMF_N;j++)edges[offset+j]/=total;
       }
     }
-    // Match WGSL prepEdges and arcToBez for display curves and flat caps.
+    // Organic mode uses the shader arc-length table.
     function fastPatchEdgeArcSamples(p0,p3,ha,hb,n){
       const ch=Math.hypot(p3[0]-p0[0],p3[1]-p0[1],p3[2]-p0[2]);
       const straight=ch>1e-12&&Math.hypot(ha[0],ha[1],ha[2])<=1e-6*ch&&Math.hypot(hb[0],hb[1],hb[2])<=1e-6*ch;
@@ -81725,11 +81887,22 @@ state.pending = false; }
       const angDeg=Math.max(1,Math.min(90,+(data.approximation?.angle??10)||10));
       return Math.max(2,Math.min(16,Math.ceil(maxAng/angDeg)));
     }
-    function fastPatchSubdivKey(data,fills,modeOrSubdiv,subdivOrUV=null,patchUVArg=null){
+    function fastPatchSubdivKey(data,fills,modeOrSubdiv,subdivOrUV=null,patchUVArg=null,prior=null,changes=null){
       const mode=typeof modeOrSubdiv==='string'?modeOrSubdiv:(modeOrSubdiv>0?'organic':'cad');
       const subdiv=typeof modeOrSubdiv==='string'?Math.max(0,Math.min(FAST_PATCH_MAX_SUBDIV,Math.round(subdivOrUV||0))):Math.max(0,Math.min(FAST_PATCH_MAX_SUBDIV,Math.round(modeOrSubdiv||0)));
       const patchUV=typeof modeOrSubdiv==='string'?patchUVArg:subdivOrUV;
       if(mode==='organic')return 'O:'+subdiv;
+      const lod=prior?.lods.get(prior.fullLod),jobs=changes&&fastPatchJobs(prior,lod,changes);
+      if(jobs){
+        const parts=lod.edgeSubdivs.slice(),cellParts=prior.subdivKey.split('|')[1].split(',');
+        for(const i of jobs.edges)parts[i]=fastPatchEdgeSubdiv(data,data.segments[prior.cageEdgeIds[i]]);
+        for(const i of jobs.cells){
+          const fill=fills[i];
+          cellParts[i]=fastPatchUseFlatCap(data,fill,0,patchUV,parts,prior.edgeMap)?'C':
+            fill.loops[0].length===4?fastPatchQuadTwistMin(data,fill.loops[0],0):'0';
+        }
+        return 'A:'+parts.join(',')+'|'+cellParts.join(',');
+      }
       const ids=Object.keys(data.segments),edgeMap=new Map(ids.map((id,i)=>[id,i])),parts=new Uint32Array(ids.length);
       for(let i=0;i<ids.length;i++)parts[i]=fastPatchEdgeSubdiv(data,data.segments[ids[i]],0,1);
       const cellParts=fills?new Array(fills.length):[];
@@ -81751,14 +81924,16 @@ state.pending = false; }
         const edgesMod=d.createShaderModule({label:'fast spline patch edges',code:common+raw.slice(iEdges,iPrep)});
         const prepMod=d.createShaderModule({label:'fast spline patch prep',code:common+raw.slice(iPrep,iEval)});
         const evalMod=d.createShaderModule({label:'fast spline patch eval',code:common+raw.slice(iEval,iOrg)});
-        const orgMod=d.createShaderModule({label:'fast spline patch organic',code:common+raw.slice(iOrg)});
-        const [edges,prep,evalP,organic]=await bg(()=>Promise.all([
+        const orgMod=d.createShaderModule({label:'fast spline patch organic',code:common+raw.slice(iOrg,raw.indexOf('// === INCIDENT NORMALS ==='))});
+        const normalMod=d.createShaderModule({label:'fast spline patch incident normals',code:raw.slice(raw.indexOf('// === INCIDENT NORMALS ==='))});
+        const [edges,prep,evalP,organic,incidentNormals]=await bg(()=>Promise.all([
           d.createComputePipelineAsync({label:'fast patch prepEdges',layout:'auto',compute:{module:edgesMod,entryPoint:'prepEdges'}}),
           d.createComputePipelineAsync({label:'fast patch prepCells',layout:'auto',compute:{module:prepMod,entryPoint:'prepCells'}}),
           d.createComputePipelineAsync({label:'fast patch evalAliases',layout:'auto',compute:{module:evalMod,entryPoint:'evalAliases'}}),
-          d.createComputePipelineAsync({label:'fast patch organicEval',layout:'auto',compute:{module:orgMod,entryPoint:'organicEval'}})
+          d.createComputePipelineAsync({label:'fast patch organicEval',layout:'auto',compute:{module:orgMod,entryPoint:'organicEval'}}),
+          d.createComputePipelineAsync({label:'fast patch incident normals',layout:'auto',compute:{module:normalMod,entryPoint:'incidentNormals'}})
         ]));
-        return gpu.fastPatchPipelines={edges,prep,eval:evalP,organic};
+        return gpu.fastPatchPipelines={edges,prep,eval:evalP,organic,incidentNormals};
       })().catch(e=>{gpu.fastPatchPipelinesInit=null;throw e;});
     }
     function fastPatchTopoKey(data,modeOrSubdiv,subdivArg=0){
@@ -81915,19 +82090,21 @@ state.pending = false; }
       let u=0,v=0;for(let k=0;k<5;k++){const wk=w[k]/(sum||1);u+=wk*corners[k][0];v+=wk*corners[k][1];}
       return [u,v];
     }
-    function fastPatchComputeHardEdges(data,fills,edgeMap,edgeSubdivs,edgeVert){
+    function fastPatchComputeHardEdges(data,fills,edgeMap,edgeSubdivs,edgeVert,partial=null){
       const K=FrameSpline.K(),dot=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
       const cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
       const unit=a=>{const l=Math.hypot(a[0],a[1],a[2]);return l>1e-12?[a[0]/l,a[1]/l,a[2]/l]:null;};
       const perp=(v,t)=>{const d=dot(v,t);return unit([v[0]-t[0]*d,v[1]-t[1]*d,v[2]-t[2]*d]);};
       const s5=t=>t*t*t*(10+t*(-15+6*t));
-      const ownersMap=new Map();
+      const ownersMap=new Map(),seams=partial?new Set():null;
+      if(partial)for(const ci of partial.jobs.cells)for(const r of fills[ci].loops[0])seams.add(r.edge);
       for(let fi=0;fi<fills.length;fi++){
         const fill=fills[fi];
         for(let li=0;li<fill.loops.length;li++){
           const loop=fill.loops[li];
           for(let ei=0;ei<loop.length;ei++){
             const r=loop[ei];
+            if(seams&&!seams.has(r.edge))continue;
             let list=ownersMap.get(r.edge);if(!list)ownersMap.set(r.edge,list=[]);
             list.push({fi,li,ei,rev:!!r.reversed});
           }
@@ -81970,6 +82147,29 @@ state.pending = false; }
         return true;
       };
       const pairs=[];
+      if(partial){
+        const {lod}=partial,keep=lod.patchHardEdges,skip=new Set(),key=(u,v)=>Math.min(u,v)+'|'+Math.max(u,v);
+        const oldVert=(i,j)=>j===0?edgeVert(i,false,0):j===lod.edgeSubdivs[i]?
+          edgeVert(i,false,edgeSubdivs[i]):lod.edgeVertOffset[i]+j-1;
+        for(const id of seams){
+          const i=edgeMap.get(id);
+          for(let j=0;j<lod.edgeSubdivs[i];j++)skip.add(key(oldVert(i,j),oldVert(i,j+1)));
+        }
+        // A changed count shifts the contiguous ranges of all later edges.
+        // Remap old seam pairs without rerunning their ribbon tests.
+        let remap=null;
+        if(lod.edgeSubdivs!==edgeSubdivs){
+          const first=lod.edgeVertOffset[0];
+          remap=new Uint32Array(first+lod.knotCount);
+          for(let v=0;v<first;v++)remap[v]=v;
+          for(let i=0;i<edgeSubdivs.length;i++)if(lod.edgeSubdivs[i]===edgeSubdivs[i])
+            for(let k=1;k<edgeSubdivs[i];k++)remap[oldVert(i,k)]=edgeVert(i,false,k);
+        }
+        for(let j=0;j<keep.length;j+=2){
+          const u=keep[j],v=keep[j+1];
+          if(!skip.has(key(u,v)))pairs.push(remap?[remap[u],remap[v]]:[u,v]);
+        }
+      }
       for(const [segId,owners]of ownersMap){
         if(owners.length!==2||owners[0].fi===owners[1].fi)continue;
         const eid=edgeMap.get(segId),n=edgeSubdivs[eid];if(!n)continue;
@@ -82051,12 +82251,19 @@ state.pending = false; }
           };
         };
         const fn0=mkTransverse(owners[0]),fn1=mkTransverse(owners[1]);
+        const knots=n>1?cadEdgeKnots(data,segId,n):null;
+        const arcAt=t=>{
+          const z=(canonFlip?1-t:t)*FAST_RMF_N,k=Math.min(FAST_RMF_N-1,Math.floor(z));
+          const a=totLen>1e-12?(cum[k]+(z-k)*(cum[k+1]-cum[k]))/totLen:z/FAST_RMF_N;
+          return canonFlip?1-a:a;
+        };
         for(let j=0;j<n;j++){
+          const startArc=j?arcAt(knots[j].t):0,endArc=j+1<n?arcAt(knots[j+1].t):1;
           let hard=false;
           if(!fn0||!fn1){hard=true;}
           else{
             for(const p of [0.25,0.5,0.75]){
-              const sEdge=(j+p)/n,sCanon=canonFlip?1-sEdge:sEdge;
+              const sEdge=startArc+(endArc-startArc)*p,sCanon=canonFlip?1-sEdge:sEdge;
               const vA=fn0(sCanon),vB=fn1(sCanon);
               if(!vA||!vB||Math.hypot(...cross(vA,vB))>0.015){hard=true;break;}
             }
@@ -82083,18 +82290,46 @@ state.pending = false; }
       const cageVertIds=Object.keys(data.vertices),vertMap=new Map(cageVertIds.map((id,i)=>[id,i]));
       const cageEdgeIds=Object.keys(data.segments),edgeMap=new Map(cageEdgeIds.map((id,i)=>[id,i]));
       const Vcage=cageVertIds.length,Ecage=cageEdgeIds.length;
+      const angular=mode==='cad'?new Array(Ecage):null;
+      const reuse=opts.reuse,dirtyEdges=reuse?.lod.parameters?new Set(reuse.jobs.edges):null;
       const edgeEndpoints=new Uint32Array(Ecage*2),edgeSubdivs=new Uint32Array(Ecage),edgeVertOffset=new Uint32Array(Ecage);
       for(let i=0;i<Ecage;i++){
         const e=data.segments[cageEdgeIds[i]];
         edgeEndpoints[i*2]=vertMap.get(e.a);edgeEndpoints[i*2+1]=vertMap.get(e.b);
         // CAD boundaries depend only on their own curve, so neighboring cells stay independent.
-        edgeSubdivs[i]=mode==='organic'?effOrgSubdiv:fastPatchEdgeSubdiv(data,e,0,lodScale);
+        edgeSubdivs[i]=dirtyEdges&&!dirtyEdges.has(i)?reuse.lod.edgeSubdivs[i]:
+          angular?(angular[i]=cadEdgeKnots(data,e.id)).length-1:effOrgSubdiv;
       }
       let boundaryVertCount=Vcage,maxEdgeSubdiv=1;
       for(let i=0;i<Ecage;i++){
         const n=edgeSubdivs[i];if(n>maxEdgeSubdiv)maxEdgeSubdiv=n;
         edgeVertOffset[i]=boundaryVertCount;boundaryVertCount+=n-1;
       }
+      // Keep the angular perimeter intact at every CAD LOD. The interior
+      // lattice can shrink independently. Strip matching uses chord distance.
+      const knotCount=angular?boundaryVertCount-Vcage:0;
+      const knotT=new Float32Array(knotCount),knotEdge=new Uint32Array(knotCount),fractions=new Float64Array(knotCount);
+      // Keep exact spline parameters, never a CPU mirror of polygon positions.
+      const parameters=opts.cacheParameters&&knotCount&&knotCount<=1048576?new Float64Array(knotCount):null;
+      if(angular)for(let eid=0;eid<Ecage;eid++){
+        const n=edgeSubdivs[eid];if(n===1)continue;
+        const base=edgeVertOffset[eid]-Vcage,cp=K.segmentPoints(data,cageEdgeIds[eid]);
+        let last=cp[0],len=0;
+        for(let j=1;j<=n;j++){
+          const t=j===n?1:angular[eid]?angular[eid][j].t:
+            reuse.lod.parameters[reuse.lod.edgeVertOffset[eid]-Vcage+j-1];
+          if(parameters&&j<n)parameters[base+j-1]=t;
+          const p=j===n?cp[3]:K.cubicPoint(cp,t);
+          len+=Math.hypot(p[0]-last[0],p[1]-last[1],p[2]-last[2]);last=p;
+          if(j<n){const k=base+j-1;knotT[k]=t;knotEdge[k]=eid;fractions[k]=len;}
+        }
+        if(len>0)for(let k=base;k<base+n-1;k++)fractions[k]/=len;
+      }
+      const edgeFraction=(eid,rev,j,n)=>{
+        if(!angular||!j||j===n)return j/n;
+        const f=fractions[edgeVertOffset[eid]-Vcage+(rev?n-j:j)-1];
+        return rev?1-f:f;
+      };
       let nextVert=boundaryVertCount;
       const edgeVert=(eid,rev,k)=>{
         const n=edgeSubdivs[eid];
@@ -82120,7 +82355,7 @@ state.pending = false; }
       const ringEdges=opts.ringEdges;
       const {closed,flips}=ringEdges?{closed:true,flips:new Uint8Array(fills.length)}:fastPatchClosedOrient(data,fills);
       const posWritten=new Uint8Array(boundaryVertCount);
-      const cellDefsList=[],aliasTasksList=[],indicesList=[],renderIndicesList=[],faceRanges=[],cellRanges=new Array(fills.length),uvList=patchUV?[]:null,virtualEdges=[];
+      const jobOffsets=[],cellDefsList=[],aliasTasksList=[],indicesList=[],renderIndicesList=[],faceRanges=[],cellRanges=new Array(fills.length),uvList=patchUV?[]:null,virtualEdges=[];
       const addAlias=(ci,v,u,w)=>{
         let wp=0;
         if(v>=boundaryVertCount){wp=0x80000000;}
@@ -82162,12 +82397,13 @@ state.pending = false; }
       const sampleEdgeArc=id=>{
         let s=sampleCache.get(id);if(s)return s;
         const eid=edgeMap.get(id),n=edgeSubdivs[eid],e=data.segments[id];
-        s=fastPatchEdgeArcSamples(data.vertices[e.a],data.vertices[e.b],e.ha||[0,0,0],e.hb||[0,0,0],n);
+        s=mode==='cad'?cadEdgeSamples(data,id,n):fastPatchEdgeArcSamples(data.vertices[e.a],data.vertices[e.b],e.ha||[0,0,0],e.hb||[0,0,0],n);
         sampleCache.set(id,s);return s;
       };
       const emitCurvedCell=(fi,fill,flip,groups=null)=>{
         const rawLoop=fill.loops[0];
         const gList=groups||rawLoop.map(r=>{const e=data.segments[r.edge];return {refs:[r],startVert:r.reversed?e.b:e.a,endVert:r.reversed?e.a:e.b};});
+        jobOffsets.push(aliasTasksList.length/4,indicesList.length);
         const sides=gList.length,firstTri=indicesList.length/3,firstVert=nextVert;
         const ci=cellDefsList.length/8,packed=[0,0,0,0,0],S=[];
         for(let k=0;k<sides;k++){
@@ -82175,7 +82411,7 @@ state.pending = false; }
           if(g.refs.length===1){
             const r=g.refs[0],eid=edgeMap.get(r.edge),rev=!!r.reversed,n=edgeSubdivs[eid];
             packed[k]=((eid<<1)|(rev?1:0))>>>0;
-            S.push({n,merged:false,vert:i=>edgeVert(eid,rev,i),param:i=>i/n});
+            S.push({n,merged:false,vert:i=>edgeVert(eid,rev,i),param:i=>edgeFraction(eid,rev,i,n)});
           }else{
             const vEid=Ecage+virtualEdges.length;virtualEdges.push([g.startVert,g.endVert]);
             packed[k]=(vEid<<1)>>>0;
@@ -82206,10 +82442,11 @@ state.pending = false; }
           const ruledCell=(n1===1&&n3===1)!==(n0===1&&n2===1);
           const rawTwistMin=mode==='organic'||ruledCell?1:fastPatchQuadTwistMin(data,gList.map(g=>g.refs[0]),0);
           const twistMin=lodScale<1&&rawTwistMin>1?Math.max(1,Math.round(rawTwistMin*lodScale)):rawTwistMin;
-          const nu=Math.max(n0,n2,twistMin),nv=Math.max(n1,n3,twistMin);
+          const interior=n=>angular&&n>1&&lodScale<1?Math.max(2,Math.round(n*lodScale)):n;
+          const nu=Math.max(interior(Math.max(n0,n2)),twistMin),nv=Math.max(interior(Math.max(n1,n3)),twistMin);
           // Boundary vertices are fixed by each edge alone. Interior vertices adapt to them.
           const cv0=[S[0].vert(0),S[1].vert(0),S[2].vert(0),S[3].vert(0)];
-          const regular=nu>1&&nv>1&&!anyMerged&&n0===nu&&n2===nu&&n1===nv&&n3===nv;
+          const regular=!angular&&nu>1&&nv>1&&!anyMerged&&n0===nu&&n2===nu&&n1===nv&&n3===nv;
           const ca0=regular?null:[addAlias(ci,cv0[0],0,0),addAlias(ci,cv0[1],1,0),addAlias(ci,cv0[2],1,1),addAlias(ci,cv0[3],0,1)];
           const cuv0=cUV&&!regular?[uvQ(0,0),uvQ(1,0),uvQ(1,1),uvQ(0,1)]:null;
           const outerSide=(sideObj,cS,cE,uFn,vFn)=>{
@@ -82302,7 +82539,9 @@ state.pending = false; }
               let v;
               if(j===0)v=S[0].vert(i);else if(i+j===M)v=S[1].vert(j);
               else if(i===0)v=S[2].vert(M-j);else v=nextVert++;
-              const idx=j*m1+i,w1=i/M,w2=j/M;gv[idx]=v;ga[idx]=addAlias(ci,v,w1,w2);
+              const idx=j*m1+i,w1=j===0?S[0].param(i):i+j===M?1-S[1].param(j):i/M,
+                w2=i===0?1-S[2].param(M-j):i+j===M?S[1].param(j):j/M;
+              gv[idx]=v;ga[idx]=addAlias(ci,v,w1,w2);
               if(cUV){const uv=uvT(w1,w2);guv[idx*2]=uv[0];guv[idx*2+1]=uv[1];}
             }
             const uvOf=idx=>cUV?[guv[idx*2],guv[idx*2+1]]:null;
@@ -82375,7 +82614,7 @@ state.pending = false; }
           const ns=S.map(s=>s.n);
           const uvPent=(x,y)=>cUV?fastPatchPentMVC(x,y,cUV):null;
           const vC=nextVert++,aC=addAlias(ci,vC,0,0),uvC=uvPent(0,0);
-          const uniform=!anyMerged&&ns.every(n=>n===ns[0]);
+          const uniform=!anyMerged&&ns.every(n=>n===ns[0])&&(!angular||ns[0]===1);
           if(uniform&&ns[0]%2===0){
             const subdiv=ns[0],M=subdiv/2,mX=[],mY=[],spokeV=[],spokeA=[],spokeUV=[];
             for(let k=0;k<5;k++){
@@ -82473,7 +82712,7 @@ state.pending = false; }
               cUV[0][1] + (cUV[1][1] - cUV[0][1]) * u + (v - 0.5) * 0.25 * Math.sin(Math.PI * u)
             ]) : null;
           const uvS=uvDig(0,0.5),uvE=uvDig(1,0.5);
-          if(!anyMerged&&n0===n1&&n0>=2){
+          if(!angular&&!anyMerged&&n0===n1&&n0>=2){
             const m1=M+1,colsV=[],colsA=[],colsUV=[];
             for(let i=1;i<n0;i++){
               const cv=new Uint32Array(m1),ca=new Uint32Array(m1),cuv=[];
@@ -82544,6 +82783,7 @@ state.pending = false; }
           emitCurvedCell(fi,fill,flip);continue;
         }
         if(built.report?.builder==='frame-planar')planarCells.set(fi,{planar:true,positions:built.positions,indices:built.indices,boundary:built.boundary});
+        jobOffsets.push(aliasTasksList.length/4,indicesList.length);
         const firstTri=indicesList.length/3,firstVert=nextVert,capCi=cellDefsList.length/8;
         const bKeyToVert=new Map(),bVertToEdge=new Map();
         for(const loop of fill.loops)for(const r of loop){
@@ -82612,7 +82852,8 @@ state.pending = false; }
         for(let j=0;j<out.length;j++){pairs[2*j]=out[j][0];pairs[2*j+1]=out[j][1];}
         return pairs;
       };
-      const patchHardEdges=mode!=='cad'?new Uint32Array(0):ringEdges?ringCreases():fastPatchComputeHardEdges(data,fills,edgeMap,edgeSubdivs,edgeVert);
+      const patchHardEdges=mode!=='cad'?new Uint32Array(0):ringEdges?ringCreases():fastPatchComputeHardEdges(data,fills,edgeMap,edgeSubdivs,edgeVert,
+        !virtualEdges.length&&!deferredFlatCaps.length?reuse:null);
       const indices=Uint32Array.from(indicesList),renderIndices=Uint32Array.from(renderIndicesList);
       // Build unique edges (lines) + exact static cage boundary masks (wireMasks[0]=1 for native Solid+Isoparms & Solid+Wire)
       let uniqueEdges,lines,triWireFlags,wireMasks,lineStream,cageSubEdgeRefs;
@@ -82652,6 +82893,36 @@ state.pending = false; }
       }
       const avgPatchSize=fills.length?diagSum/fills.length:10;
       const effSubdiv=mode==='organic'?effOrgSubdiv:Math.max(1,Math.round(maxEdgeSubdiv));
+      // Store incidence once, in GPU cell order (deferred caps reorder the fills).
+      jobOffsets.push(aliasCount,indicesList.length);
+      let incidence=null;
+      if(!virtualEdges.length&&!deferredFlatCaps.length&&jobOffsets.length===2*(gpuCellCount+1)){
+        const starts=new Uint32Array(Ecage+1);
+        for(let i=0;i<cellDefsList.length;i+=8){
+          if(cellDefsList[i]>5)continue;
+          for(let j=0;j<cellDefsList[i];j++)starts[1+(cellDefsList[i+2+j]>>>1)]++;
+        }
+        for(let i=1;i<=Ecage;i++)starts[i]+=starts[i-1];
+        const cells=new Uint32Array(starts[Ecage]),cursor=starts.slice();
+        for(let i=0;i<cellDefsList.length;i+=8){
+          if(cellDefsList[i]>5)continue;
+          for(let j=0;j<cellDefsList[i];j++)cells[cursor[cellDefsList[i+2+j]>>>1]++]=i/8;
+        }
+        if(cells.length===cellDefsList.reduce((n,x,j)=>j%8?n:n+x,0))
+          incidence={starts,cells,offsets:Uint32Array.from(jobOffsets)};
+      }
+      const aliasTasks=new Uint32Array(aliasTasksList.length+4*Math.ceil(knotCount/4));
+      aliasTasks.set(aliasTasksList);
+      if(knotCount){
+        for(let j=0;j<aliasTasksList.length;j+=4){
+          const v=aliasTasks[j+1];
+          if(!(aliasTasks[j]&0x80000000)||v<Vcage||v>=boundaryVertCount)continue;
+          const k=v-Vcage;
+          aliasTasks[j]=(0xc0000000|knotEdge[k])>>>0;
+          aliasTasks[j+2]=k;
+        }
+        new Float32Array(aliasTasks.buffer,aliasCount*16,knotCount).set(knotT);
+      }
       const allEdgeIds=virtualEdges.length?[...cageEdgeIds,...virtualEdges]:cageEdgeIds;
       let allEdgeEndpoints=edgeEndpoints;
       if(virtualEdges.length){
@@ -82665,7 +82936,7 @@ state.pending = false; }
       return {
         mode,subdiv:effSubdiv,rawSubdiv,lodScale,maxEdgeSubdiv,closed,vertexCount,triangleCount,aliasCount,gpuCellCount,uniqueEdges,avgPatchSize,
         cageVertIds,cageEdgeIds:allEdgeIds,edgeMap,edgeEndpoints:allEdgeEndpoints,edgeSubdivs,edgeVertOffset,patchHardEdges,
-        cellDefs:Uint32Array.from(cellDefsList),aliasTasks:Uint32Array.from(aliasTasksList),
+        cellDefs:Uint32Array.from(cellDefsList),aliasTasks,knotCount,incidence,parameters,
         indices,renderIndices,lines,wireMasks,triWireFlags,cageSubEdgeRefs,lineStream,
         faceRanges,cellRanges,uv:uvList?Float32Array.from(uvList):null,planarCells
       };
@@ -82679,7 +82950,7 @@ state.pending = false; }
     async function buildFastPatchLodGPU(gpu,compiled,sharedBufs,runTopology=true,useAnalyticNormals=(compiled.mode==='organic')){
       const d=gpu.device,pipes=await ensureFastPatchPipelines(gpu),bufs=[];
       const mk=(label,size,usage)=>{const b=makeGPUBuffer(d,{label,size:Math.max(16,size),usage});bufs.push(b);return b;};
-      const up=(label,arr,usage)=>{const b=mk(label,arr.byteLength,usage|GPUBufferUsage.COPY_DST);if(arr.byteLength)writeBufferChunked(d,b,0,arr);return b;};
+      const up=(label,arr,usage)=>{const b=mk(label,usage===GPUBufferUsage.UNIFORM?Math.max(FAST_JOB_BYTES,arr.byteLength):arr.byteLength,usage|GPUBufferUsage.COPY_DST);if(arr.byteLength)writeBufferChunked(d,b,0,arr);return b;};
       const st=GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC|GPUBufferUsage.COPY_DST;
       const isOrg=compiled.mode==='organic';
       try{
@@ -82744,13 +83015,13 @@ state.pending = false; }
           mode:compiled.mode,subdiv:compiled.subdiv,lodScale:compiled.lodScale,useAnalyticNormals,
           vertexCount:v,triangleCount:t,count:c,normalCount:a,
           edgeCounts:[compiled.uniqueEdges,0,0,0,0,a],faceRanges:compiled.faceRanges,cellRanges:compiled.cellRanges,
-          edgeSubdivs:compiled.edgeSubdivs,edgeVertOffset:compiled.edgeVertOffset,
+          edgeSubdivs:compiled.edgeSubdivs,edgeVertOffset:compiled.edgeVertOffset,knotCount:compiled.knotCount,parameters:compiled.parameters,
           patchHardEdges:validHard,patchHardEdgeBuffer,
           positions,indices,renderIndices,normals,lines,splineWireEdges,splineLineStream,splineHighlightOffset:0,
           triWireFlags:compiled.triWireFlags,cageSubEdgeRefs:compiled.cageSubEdgeRefs,
           counts,info,rep,other,heads,next,flags,stats,connected,
           cellDefs,cellPackets,aliasTasks,prepParams,evalParams,prepGroup,evalGroup,orgGroup,
-          gpuCellCount:compiled.gpuCellCount,aliasCount:a,uvResource,uvCount:compiled.uv?.length||0,
+          incidence:compiled.incidence,gpuCellCount:compiled.gpuCellCount,aliasCount:a,uvResource,uvCount:compiled.uv?.length||0,
           controlStamp:-1,buffers:bufs
         };
       }catch(e){for(const b of bufs)releaseGPU(b);throw e;}
@@ -82870,30 +83141,131 @@ state.pending = false; }
         }finally{bSlot.busy=false;releaseGPU(meta);releaseGPU(creaseBuf);if(lod.renderIndices!==aliases)releaseGPU(aliases);if(packed&&lod.normals!==packed)releaseGPU(packed);}
       });
     }
-    function dispatchFastPatchLod(gpu,fp,lod){
+    // Jobs share the uniform header with full dispatches. One evaluation
+    // workgroup covers up to 128 alias writers and 128 triangle corners.
+    const FAST_JOB_BYTES=16*(1+256);
+    function fastPatchJobs(fp,lod,segments,relocating=false){
+      if(!lod?.incidence||(!relocating&&lod.controlStamp!==fp.controlStamp)||!segments||fp.flatControls)return null;
+      const {starts,cells,offsets}=lod.incidence,edges=[],affected=new Set(),verts=new Set();
+      for(const id of new Set(segments)){
+        const e=fp.edgeMap.get(id);
+        if(e==null||edges.length===256)return null;
+        edges.push(e);
+        verts.add(fp.edgeEndpoints[2*e]);verts.add(fp.edgeEndpoints[2*e+1]);
+        for(let j=starts[e];j<starts[e+1];j++)affected.add(cells[j]);
+      }
+      if(!edges.length||!affected.size||affected.size===lod.gpuCellCount)return null;
+      const ranges=[];
+      let aliases=0;
+      for(const ci of affected){
+        const a=offsets[2*ci],c=offsets[2*ci+1],na=offsets[2*ci+2]-a,nc=offsets[2*ci+3]-c;
+        aliases+=na;
+        for(let j=0;j<Math.max(na,nc);j+=128){
+          if(ranges.length>=1024)return null;
+          ranges.push(a+j,Math.max(0,Math.min(128,na-j)),c+j,Math.max(0,Math.min(128,nc-j)));
+        }
+      }
+      return {edges,verts,cells:[...affected],ranges,aliases};
+    }
+    // A new angular count shifts the packed vertex ranges. Copy untouched
+    // runs on the device and evaluate only writers incident on the edit.
+    function relocatePatchCells(gpu,prior,fp,lod,changed){
+      const old=prior?.lods.get(prior.fullLod);
+      if(!changed||!old?.incidence||!lod.incidence||old.controlStamp!==prior.controlStamp||
+          prior.edgeStamp!==prior.controlStamp||prior.resolvedCells!==fp.resolvedCells||
+          prior.topoKey!==fp.topoKey||old.gpuCellCount!==lod.gpuCellCount||
+          !prior.edgeTablesBuf||!fp.edgeTablesBuf||prior.edgeTablesBuf.size!==fp.edgeTablesBuf.size)return null;
+      const jobs=fastPatchJobs(fp,lod,changed,true);
+      if(!jobs)return null;
+      const edges=new Set(jobs.edges),cells=new Set(jobs.cells),runs=[];
+      const copy=(from,to,n)=>{
+        if(!n)return;
+        const prev=runs.at(-1);
+        if(prev&&prev[0]+prev[2]===from&&prev[1]+prev[2]===to)prev[2]+=n;
+        else runs.push([from,to,n]);
+      };
+      copy(0,0,fp.cageVertIds.length);
+      for(let i=0;i<lod.edgeSubdivs.length;i++){
+        const count=lod.edgeSubdivs[i];
+        if(edges.has(i))continue;
+        if(old.edgeSubdivs[i]!==count)return null;
+        copy(old.edgeVertOffset[i],lod.edgeVertOffset[i],count-1);
+      }
+      for(let i=0;i<lod.gpuCellCount;i++){
+        if(cells.has(i))continue;
+        const [from,n]=old.cellRanges[i],[to,count]=lod.cellRanges[i];
+        if(count!==n)return null;
+        copy(from,to,n);
+      }
+      const enc=gpu.device.createCommandEncoder();
+      for(const [from,to,count] of runs)enc.copyBufferToBuffer(old.positions,12*from,lod.positions,12*to,12*count);
+      enc.copyBufferToBuffer(prior.edgeTablesBuf,0,fp.edgeTablesBuf,0,fp.edgeTablesBuf.size);
+      gpu.device.queue.submit([enc.finish()]);
+      return jobs;
+    }
+    function writeFastPatchJobs(d,buffer,ids,ranges){
+      const size=ranges?ranges.length/4:ids?.length||0;
+      const words=new Uint32Array(1+4*size);
+      words[0]=size;
+      if(ranges)words.set(ranges,1);
+      else if(ids)for(let j=0;j<size;j++)words[j*4+1]=ids[j];
+      d.queue.writeBuffer(buffer,12,words);
+    }
+    function packIncidentControls(gpu,fp,jobs){
+      // Grow conservative drag bounds locally. Exact bounds are reduced on settle.
+      const min=fp.bounds.min.slice(),max=fp.bounds.max.slice(),q=gpu.device.queue;
+      const include=(k,v)=>{min[k]=Math.min(min[k],v);max[k]=Math.max(max[k],v);};
+      for(const i of jobs.verts){
+        const p=fp.data.vertices[fp.cageVertIds[i]];
+        for(let k=0;k<3;k++){fp.cageVerts[4*i+k]=p[k];include(k,p[k]);}
+        q.writeBuffer(fp.cageVertsBuf,16*i,fp.cageVerts,4*i,4);
+      }
+      for(const i of jobs.edges){
+        const e=fp.data.segments[fp.cageEdgeIds[i]],a=fp.data.vertices[e.a],b=fp.data.vertices[e.b];
+        for(let k=0;k<3;k++){
+          include(k,a[k]+(fp.cageEdges[8*i+k]=e.ha?.[k]||0));
+          include(k,b[k]+(fp.cageEdges[8*i+4+k]=e.hb?.[k]||0));
+        }
+        q.writeBuffer(fp.cageEdgesBuf,32*i,fp.cageEdges,8*i,8);
+        if(fp.mode==='organic'){
+          const count=fp.cageEdgeIds.length,off=8*count+FAST_RMF_N*i;
+          packOrganicArcLengths(fp.cageVerts,fp.cageEdges,count,i,i+1);
+          q.writeBuffer(fp.cageEdgesBuf,4*off,fp.cageEdges,off,FAST_RMF_N);
+        }
+      }
+      return {min,max};
+    }
+    function dispatchFastPatchLod(gpu,fp,lod,jobs=null,localNormals=false){
       const d=gpu.device,pipes=gpu.fastPatchPipelines;if(!pipes||!fp||!lod)return;
       const maxX=d.limits.maxComputeWorkgroupsPerDimension;
-      const enc=d.createCommandEncoder();
-      if(fp.mode==='organic'){
-        if(lod.aliasCount>0){
-          const p=enc.beginComputePass();p.setPipeline(pipes.organic);p.setBindGroup(0,lod.orgGroup);
-          const g=Math.ceil(lod.aliasCount/128),x=Math.min(g,maxX);p.dispatchWorkgroups(x,Math.ceil(g/x));p.end();
+      const enc=d.createCommandEncoder(),cad=fp.mode!=='organic';
+      if(jobs||lod.sparse){
+        writeFastPatchJobs(d,lod.evalParams,null,jobs?.ranges);
+        if(cad)writeFastPatchJobs(d,lod.prepParams,jobs?.cells);
+        lod.sparse=!!jobs;
+      }
+      const dispatch=(pipe,group,count)=>{
+        if(!count)return;
+        const p=enc.beginComputePass(),x=Math.min(count,maxX);
+        p.setPipeline(pipe);p.setBindGroup(0,group);p.dispatchWorkgroups(x,Math.ceil(count/x));p.end();
+      };
+      if(cad){
+        if(lod.knotCount&&lod.controlStamp>=0&&lod.controlStamp!==fp.controlStamp)cadRefreshKnots(gpu,fp,lod,jobs?.edges);
+        if(fp.edgeStamp!==fp.controlStamp&&fp.cageEdgeIds.length>0){
+          if(jobs||fp.sparseEdges)writeFastPatchJobs(d,fp.edgeParamsBuf,jobs?.edges);
+          fp.sparseEdges=!!jobs;
+          dispatch(pipes.edges,fp.edgesGroup,Math.ceil((jobs?.edges.length??fp.cageEdgeIds.length)/64));
+          fp.edgeStamp=fp.controlStamp;
         }
-        d.queue.submit([enc.finish()]);
-        return;
+        dispatch(pipes.prep,lod.prepGroup,Math.ceil((jobs?.cells.length??lod.gpuCellCount)/64));
       }
-      if(fp.edgeStamp!==fp.controlStamp&&fp.cageEdgeIds.length>0){
-        const p0=enc.beginComputePass();p0.setPipeline(pipes.edges);p0.setBindGroup(0,fp.edgesGroup);
-        const g0=Math.ceil(fp.cageEdgeIds.length/64),x0=Math.min(g0,maxX);p0.dispatchWorkgroups(x0,Math.ceil(g0/x0));p0.end();
-        fp.edgeStamp=fp.controlStamp;
-      }
-      if(lod.gpuCellCount>0){
-        const p1=enc.beginComputePass();p1.setPipeline(pipes.prep);p1.setBindGroup(0,lod.prepGroup);
-        const g1=Math.ceil(lod.gpuCellCount/64),x1=Math.min(g1,maxX);p1.dispatchWorkgroups(x1,Math.ceil(g1/x1));p1.end();
-      }
-      if(lod.aliasCount>0){
-        const p2=enc.beginComputePass();p2.setPipeline(pipes.eval);p2.setBindGroup(0,lod.evalGroup);
-        const g2=Math.ceil(lod.aliasCount/128),x2=Math.min(g2,maxX);p2.dispatchWorkgroups(x2,Math.ceil(g2/x2));p2.end();
+      const groups=jobs?jobs.ranges.length/4:Math.ceil(lod.aliasCount/128);
+      dispatch(cad?pipes.eval:pipes.organic,cad?lod.evalGroup:lod.orgGroup,groups);
+      if(localNormals){
+        const pipe=pipes.incidentNormals;
+        const buffers=[lod.positions,lod.indices,lod.heads,lod.next,lod.renderIndices,lod.normals,lod.evalParams,lod.info];
+        const group=d.createBindGroup({layout:pipe.getBindGroupLayout(0),entries:buffers.map((buffer,binding)=>({binding,resource:{buffer}}))});
+        dispatch(pipe,group,groups);
       }
       d.queue.submit([enc.finish()]);
     }
@@ -83085,7 +83457,7 @@ state.pending = false; }
       const sampleEdgeForProof=id=>{
         let s=sampleCache.get(id);if(s)return s;
         const eid=edgeMap?.get(id),n=Math.max(1,eid!==undefined&&edgeSubdivs?edgeSubdivs[eid]:1),e=data.segments[id];
-        s=fastPatchEdgeArcSamples(data.vertices[e.a],data.vertices[e.b],e.ha||[0,0,0],e.hb||[0,0,0],n);
+        s=mode==='cad'?cadEdgeSamples(data,id,n):fastPatchEdgeArcSamples(data.vertices[e.a],data.vertices[e.b],e.ha||[0,0,0],e.hb||[0,0,0],n);
         sampleCache.set(id,s);return s;
       };
       const edgeParams=ref=>{
@@ -83407,7 +83779,7 @@ state.pending = false; }
         };
       }catch(error){return unknown(error.message==='SOURCE_ACCURACY_WORK_LIMIT'?error.message:'SOURCE_ACCURACY_NUMERIC');}
     }
-    async function installFastPatch(n,data,resolvedCells,{mode='cad',subdiv=0,autoLod=false,topoKey=null,subdivKey=null,priorCellSigs=null,priorPlanarProofs=null}={},current=()=>true){
+    async function installFastPatch(n,data,resolvedCells,{mode='cad',subdiv=0,autoLod=false,topoKey=null,subdivKey=null,priorCellSigs=null,priorPlanarProofs=null,changedSegments=null}={},current=()=>true){
       const t0=performance.now(),space=scene;if(!space)return false;
       if(current())freezeAncestorPivots([n.nativeHash]);
       await selectionQueue;await editSerial;if(scene!==space||space.gpu?.dead||!nodes.includes(n)||!current())return false;
@@ -83417,7 +83789,13 @@ state.pending = false; }
       const reqSubdiv=patchMode==='organic'?Math.max(1,Math.min(FAST_PATCH_MAX_SUBDIV,Math.round(subdiv||6))):0;
       const useAnalyticNormals=patchMode==='organic';
       const patchUV=n.type==='spline_patch'?frameNodePatchUV(n,resolvedCells):null;
+      const prior=changedSegments&&space.meshes.find(m=>m.hashId===n.nativeHash&&!m.replicaMatrix)?.fastPatch;
+      const oldLod=prior?.lods.get(prior.fullLod);
+      const incident=patchMode==='cad'&&prior&&prior.topoKey===topoKey&&prior.resolvedCells===resolvedCells&&
+        fastPatchJobs(prior,oldLod,changedSegments);
+      const reuse=incident?{jobs:incident,lod:oldLod}:null;
       const compiled=compileFastPatchTopology(data,resolvedCells,{mode:patchMode,subdiv:reqSubdiv,lodScale:1,patchUV,
+        cacheParameters:n.type==='spline_patch'&&resolvedCells.fills.length>256,reuse,
         ringEdges:resolvedCells.ringHardEdges});
       delete resolvedCells.ringHardEdges;
       const d=gpu.device;
@@ -83431,8 +83809,8 @@ state.pending = false; }
       let edgeTablesBuf=null,edgeParamsBuf=null,edgesGroup=null;
       const ownedBase=[cageVertsBuf,cageEdgesBuf];
       if(patchMode==='cad'){
-        edgeTablesBuf=makeGPUBuffer(d,{label:'fast patch edge RMF tables',size:Math.max(16,compiled.cageEdgeIds.length*FAST_EDGE_STRIDE*16),usage:GPUBufferUsage.STORAGE});
-        edgeParamsBuf=makeGPUBuffer(d,{label:'fast patch edge params',size:16,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});
+        edgeTablesBuf=makeGPUBuffer(d,{label:'fast patch edge RMF tables',size:Math.max(16,compiled.cageEdgeIds.length*FAST_EDGE_STRIDE*16),usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC|GPUBufferUsage.COPY_DST});
+        edgeParamsBuf=makeGPUBuffer(d,{label:'fast patch edge params',size:FAST_JOB_BYTES,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});
         d.queue.writeBuffer(edgeParamsBuf,0,new Uint32Array([compiled.cageEdgeIds.length,compiled.cageVertIds.length,0,0]));
         edgesGroup=d.createBindGroup({layout:pipes.edges.getBindGroupLayout(0),entries:[cageVertsBuf,cageEdgesBuf,edgeTablesBuf,edgeParamsBuf].map((buffer,binding)=>({binding,resource:{buffer}}))});
         ownedBase.push(edgeTablesBuf,edgeParamsBuf);
@@ -83465,7 +83843,8 @@ state.pending = false; }
       };
       bindFastPatchLodToMesh(gpu,next,lodFull);
       initializeCreaseSettings(gpu,next,{patchHardEdges:compiled.patchHardEdges});
-      dispatchFastPatchLod(gpu,next.fastPatch,lodFull);lodFull.controlStamp=1;
+      const jobs=reuse&&relocatePatchCells(gpu,prior,next.fastPatch,lodFull,changedSegments);
+      dispatchFastPatchLod(gpu,next.fastPatch,lodFull,jobs);lodFull.controlStamp=1;
       writeFastPatchBounds(gpu,next,bounds);
       if(!useAnalyticNormals){
         const ok=await computeFastPatchNormals(gpu,next,lodFull,()=>nodes.includes(n)&&scene===space&&current());
@@ -83523,16 +83902,19 @@ state.pending = false; }
           vertices: next.vertexCount,
           triangles: next.triangleCount,
           buildMs: ms,
+          updatedEdges: jobs?.edges.length??compiled.cageEdgeIds.length,
+          updatedCells: jobs?.cells.length??lodFull.gpuCellCount,
+          updatedAliases: jobs?.aliases??lodFull.aliasCount,
           inPlace: false
         });
       deferHoverMaps();if(splineRecordBatch?.space===space)draw(true);else await draw(true);return true;
     }
     let fastPatchTokenCounter=900000;
-    function triggerFastPatchNormals(gpu,mesh,fp,live,redraw){
+    function triggerFastPatchNormals(gpu,mesh,fp,live,redraw,hardReady=false){
       const launchNormals=()=>{
         const space=scene,stamp=fp.controlStamp,targetLod=fp.lods.get(fp.activeLod);
         if(!targetLod||targetLod.useAnalyticNormals||!fp.edgeMap||!targetLod.edgeSubdivs)return;
-        if(!live||fp.resolvedCells.fills.length<=256){
+        if(!hardReady&&(!live||fp.resolvedCells.fills.length<=256)){
           const edgeVert = (eid, rev, k) => {
             const nn = targetLod.edgeSubdivs[eid];
             if (k === 0) return rev ? fp.edgeEndpoints[eid * 2 + 1] : fp.edgeEndpoints[eid * 2];
@@ -83578,8 +83960,8 @@ state.pending = false; }
             packFastPatchControls(fp.data,compiled.cageVertIds,compiled.cageEdgeIds,fp.cageVerts,newCageEdgesArr,fp.vertIndexMap);
             sharedCageEdgesBuf=makeGPUBuffer(d,{label:'fast patch cage edges',size:Math.max(16,newCageEdgesArr.byteLength),usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST});
             writeBufferChunked(d,sharedCageEdgesBuf,0,newCageEdgesArr);
-            sharedEdgeTablesBuf=makeGPUBuffer(d,{label:'fast patch edge RMF tables',size:Math.max(16,compiled.cageEdgeIds.length*FAST_EDGE_STRIDE*16),usage:GPUBufferUsage.STORAGE});
-            newEdgeParamsBuf=makeGPUBuffer(d,{label:'fast patch edge params',size:16,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});
+            sharedEdgeTablesBuf=makeGPUBuffer(d,{label:'fast patch edge RMF tables',size:Math.max(16,compiled.cageEdgeIds.length*FAST_EDGE_STRIDE*16),usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC|GPUBufferUsage.COPY_DST});
+            newEdgeParamsBuf=makeGPUBuffer(d,{label:'fast patch edge params',size:FAST_JOB_BYTES,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});
             d.queue.writeBuffer(newEdgeParamsBuf,0,new Uint32Array([compiled.cageEdgeIds.length,compiled.cageVertIds.length,0,0]));
             newEdgesGroup = d.createBindGroup({
                 layout: pipes.edges.getBindGroupLayout(0),
@@ -83694,7 +84076,7 @@ state.pending = false; }
       })().catch(e=>{if(fp.liveTopoTask===task)fp.liveTopoTask=null;fp.liveTopoPending=false;editError(e);});
       fp.liveTopoTask=task;
     }
-    function updateFastPatchInPlace(n,mesh,data,{autoLod=undefined,flatPositions=null,flatHandles=null,redraw=true,live=false,liveTopo=false}={}){
+    function updateFastPatchInPlace(n,mesh,data,{autoLod=undefined,flatPositions=null,flatHandles=null,redraw=true,live=false,liveTopo=false,changedSegments=null}={}){
       const fp=mesh?.fastPatch,gpu=renderer;if(!fp||!gpu||gpu.dead||!gpu.fastPatchPipelines)return false;
       const t0=performance.now();
       if (autoLod !== undefined) {
@@ -83711,22 +84093,38 @@ state.pending = false; }
       }
       if(data)fp.data=data;
       if(!fp.vertIndexMap&&fp.cageVertIds){fp.vertIndexMap=new Map();for(let i=0;i<fp.cageVertIds.length;i++)fp.vertIndexMap.set(fp.cageVertIds[i],i);}
-      const bounds=flatPositions&&flatHandles
+      const lod=fp.lods.get(fp.activeLod);
+      const jobs=!flatPositions&&changedSegments?fastPatchJobs(fp,lod,changedSegments):null;
+      fp.flatControls=!!(flatPositions&&flatHandles);
+      const bounds=jobs?packIncidentControls(gpu,fp,jobs):flatPositions&&flatHandles
         ?fastPatchPackFlat(flatPositions,flatHandles,fp.edgeEndpoints,fp.cageVerts,fp.cageEdges)
         :packFastPatchControls(fp.data,fp.cageVertIds,fp.cageEdgeIds,fp.cageVerts,fp.cageEdges,fp.vertIndexMap);
-      if(fp.mode==='organic')packOrganicArcLengths(fp.cageVerts,fp.cageEdges,fp.cageEdgeIds.length);
-      writeBufferChunked(gpu.device,fp.cageVertsBuf,0,fp.cageVerts);
-      writeBufferChunked(gpu.device,fp.cageEdgesBuf,0,fp.cageEdges);
+      if(!jobs){
+        if(fp.mode==='organic')packOrganicArcLengths(fp.cageVerts,fp.cageEdges,fp.cageEdgeIds.length);
+        writeBufferChunked(gpu.device,fp.cageVertsBuf,0,fp.cageVerts);
+        writeBufferChunked(gpu.device,fp.cageEdgesBuf,0,fp.cageEdges);
+      }
       fp.controlStamp++;
-      const lod=fp.lods.get(fp.activeLod);
-      if(lod){dispatchFastPatchLod(gpu,fp,lod);lod.controlStamp=fp.controlStamp;}
+      let localNormals=!!(jobs&&!lod.useAnalyticNormals&&!fp.normalTask&&fp.resolvedCells.fills.length>256);
+      let hardReady=false;
+      if(localNormals&&!live){
+        const edgeVert=(i,rev,k)=>k===0?fp.edgeEndpoints[2*i]:
+          k===lod.edgeSubdivs[i]?fp.edgeEndpoints[2*i+1]:lod.edgeVertOffset[i]+k-1;
+        const hard=fastPatchComputeHardEdges(fp.data,fp.resolvedCells.fills,fp.edgeMap,lod.edgeSubdivs,edgeVert,{jobs,lod});
+        if(hard.length!==lod.patchHardEdges.length||hard.some((v,i)=>v!==lod.patchHardEdges[i])){
+          setFastPatchHardEdges(gpu,mesh,hard,lod);
+          hardReady=true;localNormals=false;
+        }
+      }
+      if(lod){dispatchFastPatchLod(gpu,fp,lod,jobs,localNormals);lod.controlStamp=fp.controlStamp;}
       writeFastPatchBounds(gpu,mesh,bounds);
-      if(lod&&!lod.useAnalyticNormals&&mesh.creasePolicy===2&&fp.edgeMap&&lod.edgeSubdivs){
-        triggerFastPatchNormals(gpu,mesh,fp,live,redraw);
+      if(lod&&!localNormals&&!lod.useAnalyticNormals&&mesh.creasePolicy===2&&fp.edgeMap&&lod.edgeSubdivs){
+        triggerFastPatchNormals(gpu,mesh,fp,live,redraw,hardReady);
       }else if(lod){
         fp.boundsDirty=true;
       }
-      if(live&&liveTopo&&fp.mode==='cad'&&fp.resolvedCells?.fills?.length>0&&fp.resolvedCells.fills.length<=256){
+      // Keep sparse drag ranges stable until release, including on small cages.
+      if(live&&liveTopo&&!jobs&&fp.mode==='cad'&&fp.resolvedCells?.fills?.length>0&&fp.resolvedCells.fills.length<=256){
         const wantKey=fastPatchSubdivKey(fp.data,fp.resolvedCells.fills,'cad',0,fp.patchUV);
         if(wantKey!==fp.subdivKey){
           fp.liveTopoPending=true;
@@ -83735,7 +84133,13 @@ state.pending = false; }
       }
       mesh.version=(mesh.version||0)+1;mesh.fastPatchDeformVersion=(mesh.fastPatchDeformVersion||0)+1;
       if(!live&&lod){
-        const prevSigs=fp.cellSigs,nextSigs=computeFastPatchCellSigs(fp.data,fp.resolvedCells.fills,fp.edgeMap,lod.edgeSubdivs);
+        const prevSigs=fp.cellSigs,subset=jobs&&prevSigs?.length===lod.gpuCellCount?jobs.cells:null;
+        let nextSigs=computeFastPatchCellSigs(fp.data,subset?subset.map(i=>fp.resolvedCells.fills[i]):fp.resolvedCells.fills,fp.edgeMap,lod.edgeSubdivs);
+        if(subset){
+          const updated=prevSigs.slice();
+          subset.forEach((i,j)=>updated[i]=nextSigs[j]);
+          nextSigs=updated;
+        }
         let cachedCount=0;
         const nextProofs=new Map();
         if(prevSigs&&prevSigs.length===nextSigs.length){
@@ -83765,6 +84169,10 @@ state.pending = false; }
           vertices: mesh.vertexCount,
           triangles: mesh.triangleCount,
           updateMs: ms,
+          updatedEdges: jobs?.edges.length??fp.cageEdgeIds.length,
+          updatedCells: jobs?.cells.length??lod?.gpuCellCount,
+          updatedAliases: jobs?.aliases??lod?.aliasCount,
+          localNormals,
           inPlace: true
         });
       sceneFrameDirty=true;if(redraw)draw(true);return true;
@@ -84068,9 +84476,8 @@ return splinePipelinePromise;
           const n=Math.max(1,Math.min(FAST_PATCH_MAX_SUBDIV,patchInfo.subdiv||6));
           samples=fastPatchEdgeArcSamples(data.vertices[e.a],data.vertices[e.b],e.ha||[0,0,0],e.hb||[0,0,0],n);
         }else{
-          const eid=patchInfo.edgeMap?.get(id);
-          const n=eid!==undefined&&patchInfo.edgeSubdivs?patchInfo.edgeSubdivs[eid]:fastPatchEdgeSubdiv(data,e,0,1);
-          samples=fastPatchEdgeArcSamples(data.vertices[e.a],data.vertices[e.b],e.ha||[0,0,0],e.hb||[0,0,0],n);
+          const count=FrameSpline.isEditing()?patchInfo.edgeSubdivs?.[patchInfo.edgeMap?.get(id)]:0;
+          samples=cadEdgeSamples(data,id,count);
         }
       }else{
         samples=FrameSpline.K().sampleSplineSegment(data,id);

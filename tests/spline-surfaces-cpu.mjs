@@ -110,6 +110,25 @@ export async function splineDisplaySamplesCPUChecks() {
     const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
 const kernel=extractScript(html,'frame-spline-kernel');
 const K=Function('return ('+kernel+')')()();
+// Uneven speed, almost straight tangents and inflections amplify the difference
+// between equal tangent turns and the turns of consecutive chords.
+for(const [a,b,ha,hb] of [
+  [[146.972,-9.03,.904],[157.84,188.783,-12.784],[2.825,45.66,-3.217],[6.089,-81.223,3.686]],
+  [[243.097,195.086,-14.737],[219.737,287.809,-16.331],[-3.164,42.212,-1.916],[-.091,-10.948,.217]],
+  [[0,0,0],[30,10,0],[0,14,0],[-1,3,0]]
+]){
+  const d=K.createSplineData({angle:10}),q=K.addSplineSequence(d,false);
+  const edge=K.addSplineSegment(d,q,K.addSplineVertex(d,a),K.addSplineVertex(d,b),ha,hb);
+  d.segments[edge].approximation={angle:1};
+  const samples=K.sampleSplineSegment(d,edge);
+  const chords=samples.slice(1).map(({position:p},j)=>p.map((x,k)=>x-samples[j].position[k]));
+  const angles=chords.slice(1).map((p,j)=>{
+    const r=chords[j];
+    return Math.acos(Math.min(1,p.reduce((s,x,k)=>s+x*r[k],0)/Math.hypot(...p)/Math.hypot(...r)))*180/Math.PI;
+  });
+  assert.ok(angles.length>=5&&Math.max(...angles)<=1.0001&&Math.max(...angles)-Math.min(...angles)<.001,JSON.stringify(angles));
+  assert.ok(samples.some(({t},j)=>Math.abs(t-j/chords.length)>.01));
+}
 const source=extractFunction(html,'surfaceDisplaySamples');
 const lookupSource=extractFunction(html,'createFrameSplineDisplayLookup'),displays=new Map(),lookup=Function(lookupSource+';return createFrameSplineDisplayLookup;')()(displays),samplesFor=Function('window',keySource+source+';return surfaceDisplaySamples;')({frameEngine:{splineDisplaysForData:data=>lookup.get(data)}});
 const data=K.createSplineData({angle:15}),sequence=K.addSplineSequence(data),ids=[];
