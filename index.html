@@ -6,7 +6,7 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-version" content="2026 17 dec 14:04">
+<meta name="frame-version" content="2026 17 dec 19:10">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -4949,6 +4949,8 @@ function resolvePinchedFans(data,input,result){
   return recovered;
 }
 function x(data,previous){
+  const rings=translatedRingCells(data);
+  if(rings)return rings;
   const nodes = Object.entries(data.vertices || {}).filter(([, p]) =>
       Array.isArray(p) && p.length === 3 && p.every(Number.isFinite)).map(
     ([id, p]) => ({ id, p: p.slice() })
@@ -9028,14 +9030,11 @@ from:e.to,to:e.from,reversed:!e.reversed}))}}function ut(e){let t=0;for(let n=1;
       ;
       const h = (t, r) => t.t.dot((new a).fromArray(n.SurfacePatch.tangentVector(e, r)).normalize().multiplyScalar(
           s
-        )) > 1 - 1e-10,
-        f = e.planarSweep && ["n", "b"].find(n => t[n].dot(r[n]) > 1 - 1e-10 &&
-          e.slice(1).every(r => Math.abs((new a).fromArray(r).sub((new a).fromArray(e[0])).dot(t[n])) < 1e-10 * Math.max(
-            1,
-            ut(e)
-          )))
-      ;
-      if (e.planarSweep && f && h(t, 0) && h(r, 1)) {
+        )) > 1 - 1e-10;
+      // The derivative of either transverse axis of a rotation-minimizing
+      // frame is parallel to the tangent, also on a spatial curve. Fit
+      // just the two signed speeds instead of rotating the end handles.
+      if (h(t, 0) && h(r, 1)) {
         const e = 3 / 35, n = 9 * t.t.dot(r.t) / 140, s = e * e - n * n;
         for (let a = 0; a < 2; a++) {
           const i = t.t.dot(c[a][0]), u = r.t.dot(c[a][1]);
@@ -9059,12 +9058,6 @@ from:e.to,to:e.from,reversed:!e.reversed}))}}function ut(e){let t=0;for(let n=1;
 }
 return l
 }
-function mt(e, t, n, r, s, o, i = 1, l = 0) {
-    const c = pt(e, r, s, i), u = (new a).fromArray(e[1]), h = (new a).fromArray(e[2]);
-    for (let e = 0; e < 3; e++)
-      u.addScaledVector(c.handles[e][0], o[e]), h.addScaledVector(c.handles[e][1], o[e]);
-    return [u.toArray(), h.toArray()]
-  }
   function gt(e, t) {
     let n = t.segments.map(t => e.segments[t]).filter(Boolean);
     if (!n.length) return { vertices: [], edges: [] };
@@ -9107,18 +9100,6 @@ function mt(e, t, n, r, s, o, i = 1, l = 0) {
       n.has(t) || s(t, r.a);
     return r
   }
-  function bt(e, t) {
-    const n = E(e.approximation), r = new Map(t.vertices.map(t => [t, F(n, e.vertices[t])])), s =
-      N(n, t.closed);
-    for (const o of t.edges) {
-      const t = e.segments[o.id], a = O(n, s, r.get(o.from), r.get(o.to), o.reversed ? t.hb : t.ha,
-        o.reversed ? t.ha : t.hb
-      )
-      ;
-      Object.assign(n.segments[a], { soft: !!t.soft, boundary: !!t.boundary }), ot(e, o.id, n, a)
-    }
-    return n
-  }
   function vt(e, t, n) {
     const r = e => null == e ? e : n + e;
     for (const [n, s] of Object.entries(t.vertices))
@@ -9129,468 +9110,289 @@ function mt(e, t, n, r, s, o, i = 1, l = 0) {
     for (const n of t.sequences)
       e.sequences.push({ ...n, id: r(n.id), first: r(n.first), segments: n.segments.map(r) })
   }
-  function yt(e) {
-    let t = Object.keys(e.segments).filter(t => e.segments[t] && e.segments[t].a !== e.segments[t].b),
-      n = new Map,
-      r = (e, t) => {
-      let r = n.get(e);
-      r || n.set(e, r = []), r.push(t) };
-    if (!t.length) return { vertices: [], edges: [], closed: !1 };
-    for (let n of t) {
-      let t = e.segments[n]
-      ;
-      r(t.a, n), r(t.b, n)
+  // Treat each spline as one coordinate of a tensor product. Traversal is
+  // local to a chain, never a property of the authored spline.
+  const comparePoint=(p,q)=>p[0]-q[0]||p[1]-q[1]||p[2]-q[2];
+  function sweepAxis(source){
+    const data=I(source);
+    for(const chain of Mt(data))if(chain.closed&&chain.edges.length===2)
+      for(const edge of chain.edges)Q(data,edge.id,.5);
+    const chains=Mt(data),controls=[],vertices=new Map(),ends=new Set();
+    for(const chain of chains){
+      for(const id of chain.vertices)vertices.set(id,data.vertices[id]);
+      for(const edge of chain.edges)controls.push(...P(data,edge.id));
+      if(!chain.closed){ends.add(chain.vertices[0]);ends.add(chain.vertices.at(-1));}
     }
-    if ([...n.values()].some(e => e.length > 2))
-      throw new Error("Sweep path must be one unbranched component");
-    let s = new Set, o = [e.segments[t[0]].a];
-    for (; o.length;) {
-      let t = o.pop();
-      if (!s.has(t)) {
-        s.add(t);
-        for (let r of n.get(t) || []) {
-          let n = e.segments[r];
-          o.push(n.a === t ? n.b : n.a)
-        }
-      }
+    if(!chains.length)throw Error('Sweep needs two splines with segments');
+    const lo=controls[0].slice(),hi=lo.slice();
+    for(const p of controls)for(let k=0;k<3;k++){
+      lo[k]=Math.min(lo[k],p[k]);hi[k]=Math.max(hi[k],p[k]);
     }
-    if (s.size !== n.size)
-      throw new Error("Sweep path must contain exactly one connected component");
-    let a = [...n].filter(([, e]) => 1 === e.length).map(([e]) => e), i = 0 === a.length
-;if(!i&&2!==a.length)throw new Error("Sweep path must be open or closed")
-    ;
-    let l = e.sequences.find(t => t.segments.some(t => e.segments[t])), c = l ? gt(e, l) : null,
-      u = i ? c?.vertices[0] || e.segments[t[0]].a :
-      a.includes(c?.vertices[0]) ? c.vertices[0] :
-      a.includes(c?.vertices?.at(-1)) ? c.vertices.at(-1) : a[0], h = c?.edges[0]?.id || null,
-      f = [u], d = [], p = new Set, m = u
-    ;
-    for (; p.size < t.length;) {
-      let t = (n.get(m) || []).filter(e => !p.has(e)), r = 0 === d.length && h && t.includes(h) ? h : t[0];
-      if (!r) throw new Error("Sweep path segments cannot be ordered");
-      let s = e.segments[r], o = s.a === m ? s.b : s.a;
-      p.add(r), d.push({ id: r, from: m,
-      to: o, reversed: s.a !== m }), f.push(o), m = o
-}
-if (i) {
-  if (f.at(-1) !== u) throw new Error("Sweep path loop is not closed");
-  f.pop()
-}
-return { vertices: f, edges: d, closed: i }
-}
-function xt(e, t, n = null, r = "tangent") {
-const s = Mt(t)
-    ;
-    if (!s.length) throw Error("Sweep path has no segments");
-    if (1 === s.length) return wt(e, bt(t, s[0]), n, r);
-    return ConstructedSurface.merge(s.map(path => wt(e, bt(t, path), n, r)), "sweep")
+    const center=S(lo,hi,.5),plane=ne(controls);
+    return {data,chains,controls,vertices,ends,center,normal:plane?.planar?plane.normal:null,
+      frames:new Map(),spans:new Map(),copies:new Map()};
   }
-  function wt(e, t, s = null, o = "tangent") {
-    o = "tangent" === o ? "tangent" : "parallel";
-    let l = new i, h = null, f = !!s;
-    if (s) {
-      let t = c(s);
-      l.setFromRotationMatrix(t), h = (new a).setFromMatrixPosition(t), u(e = I(e), t.invert())
+  function sweepJoint(left,right){
+    // Include the interior of a section: a rail often meets the centre of
+    // a ring without touching a single control point. Break equal distances
+    // by physical location, so swapping inputs or relabelling vertices is inert.
+    const contacts=axis=>[...axis.vertices.values(),axis.center];
+    let distance=Infinity,joint;
+    const L=contacts(left),R=contacts(right);
+    for(const p of L)for(const q of R){
+      const d=A(p,q);
+      if(d>distance)continue;
+      const mid=b(g(p,q),.5);
+      if(d<distance||comparePoint(mid,joint)<0){joint=mid;distance=d;}
     }
-    ({ profile: e, path: t }= function(e, t) {
-        e = I(e), t = I(t);
-        const n = Mt(e)
-      ;
-      for (const t of n)
-        if (t.closed && 2 === t.edges.length)
-        for (const n of t.edges) Q(e, n.id, .5);
-      const r = yt(t);
-      if (r.closed && 2 === r.vertices.length)
-        for (const e of r.edges) Q(t, e.id, .5);
-      return { profile: e, path: t }
-    }(e, t));
-  let d = Mt(e), p = yt(t), m = p.closed
-    ;
-    if (!d.length || !p.edges.length)
-      throw new Error("Sweep cage needs a profile and a path");
-    if (p.vertices.length < 2 || p.edges.length < 1)
-      throw new Error("Sweep path needs at least two vertices");
-    if (!h) {
-      let t = Object.values(e.vertices)
-      ;
-      h = t.reduce((e, t) => e.add((new a).fromArray(t)), new a).multiplyScalar(
-        1 / Math.max(1, t.length)
-      )
-    }
-    if (m) {
-      let e = 0, n = 1 / 0;
-      for (let r = 0; r < p.vertices.length; r++) {
-        let s = h.distanceToSquared((new a).fromArray(t.vertices[p.vertices[r]]));
-        s < n && (n = s, e = r)
-      }
-      M = e,
-      p = !(g = p).vertices.length || M <= 0 ?
-        g : {
-        vertices: g.vertices.slice(M).concat(g.vertices.slice(0, M)),
-        edges: g.edges.slice(M).concat(g.edges.slice(0, M))
-      }
-    } else {
-      let e = (new a).fromArray(t.vertices[p.vertices[0]])
-      ;
-      (new a).fromArray(t.vertices[p.vertices.at(-1)]).distanceToSquared(h) < e.distanceToSquared(h) &&
-        (p = ct(p, !1))
-    }
-    var g, M;
-    let b,
-      v = () => {
-      let e = p.vertices.map(e => t.vertices[e].slice()),
-        r = p.edges.map(e => {
-          let n = t.segments[e.id];
-          return e.reversed ? {
-        ha: n.hb.slice(), hb: n.ha.slice() }: { ha: n.ha.slice(), hb: n.hb.slice() }
-    }),
-    s = p.edges.map(e => {
-      let n = P(t, e.id);
-      return e.reversed ? n.slice().reverse() : n.slice()
-    }), o = s.map(ut), i = o.reduce((e, t) => e + t, 0) || 1, l = [], c = 0
-      ;
-      for (let t = 0; t < e.length; t++) l.push(c / i), c += o[t] || 0;
-      let u = e.map((e, t) => {
-          const r = [];
-          (m || t > 0) && r.push(n.SurfacePatch.tangentVector(s[(t - 1 + s.length) % s.length], 1)),
-          (m || t < s.length) && r.push(n.SurfacePatch.tangentVector(s[t % s.length], 0))
-;const o=new a;for(const e of r){const t=(new a).fromArray(e);t.lengthSq()>0&&o.add(t.normalize())}return o})
-      ;
-      const h = (new a).fromArray(s[0][0]),
-        f = s.flat().map(e => (new a).fromArray(e).sub(h)),
-        d = f.reduce((e, t) => t.lengthSq() > e.lengthSq() ? t : e),
-        g = f.map(e => (new a).crossVectors(d, e)).reduce((e, t) => t.lengthSq() > e.lengthSq() ? t : e).normalize(),
-        M = f.every(e => Math.abs(e.dot(g)) <= 1e-10 * Math.max(1, d.length()))
-      ;
-      for (const e of s) e.planarSweep = M;
-      return { points: e, handles: r, controls: s, lengths: o, total: i, stations: l, tangents: u }
-    }, y = v(), x = d.flatMap(e => e.edges.map(e => e.id)),
-      w = f ? null : function(e, t) {
-      const n = ne(t.flatMap(t => P(e, t)));
-      return n && {
-origin:(new r).fromArray(n.origin),normal:(new r).fromArray(n.normal),u:(new r).fromArray(n.u),v:(new r).fromArray(n.v)}
-  }(e, x),
-    S = f ? new a(1, 0, 0) : w?.u.clone() || new a(1, 0, 0),
-    A = f ? new a(0, 1, 0) : w?.v.clone() || new a(0, 1, 0),
-    k = f ? new a(0, 0, 1) : w?.normal.clone() || new a(0, 0, 1),
-    z = k.clone().applyQuaternion(l).normalize(),
-    q = S.clone().applyQuaternion(l).normalize(),
-    j = A.clone().applyQuaternion(l).normalize(),
-    T = y.tangents[0].lengthSq() > 1e-12 ? y.tangents[0].clone().normalize() :
-    (new a).fromArray(y.points[1]).sub((new a).fromArray(y.points[0])).normalize()
-    ;
-    m && z.dot(T) < 0 && (p = ct(p, !0),
-      y = v(),
-      T = y.tangents[0].lengthSq() > 1e-12 ? y.tangents[0].clone().normalize() :
-        (new a).fromArray(y.points[1]).sub((new a).fromArray(y.points[0])).normalize());
-    let C = z.dot(T) < 0 ? -1 : 1, V = T.clone().multiplyScalar(C), D = () => {
-      if ("parallel" === o)
-        return y.points.map(e => ({ p: (new a).fromArray(e), t: z.clone(), n: q.clone(), b: j.clone() }));
-      let e = (new i).setFromUnitVectors(z, V);
-      return function(e, t, n, r = null, s = null, o = 1) {
-        let l = e.length,
-          c = e.map((t, n) => (new a).fromArray(e[(n + 1) % l]).sub((new a).fromArray(e[(n - 1 + l) % l])).normalize().multiplyScalar(
-            o
-          ));
-        t || (c[0] = (new a).fromArray(e[1]).sub((new a).fromArray(e[0])).normalize().multiplyScalar(o),
-        c[l - 1] = (new a).fromArray(e[l - 1]).sub((new a).fromArray(e[l - 2])).normalize().multiplyScalar(
-          o
-        ));
-      let u = c.map((e, t) => {
-          let n = r?.[t]?.clone?.() || null;
-          return n && n.lengthSq() > 1e-12 ? n.normalize().multiplyScalar(o) : e
-      }),
-      h = n.clone().addScaledVector(u[0], -n.dot(u[0]));
-    h.lengthSq() < 1e-12 && (h = new a(Math.abs(u[0].x) < .8 ? 1 : 0, Math.abs(u[0].x) < .8 ? 0 : 1, 0).addScaledVector(
-        u[0],
-        -(Math.abs(u[0].x) < .8 ? u[0].x : u[0].y)
-      )),
-    h.normalize();
-    let f = [];
-    for (let t = 0; t < l; t++) {
-          t && h.applyQuaternion((new i).setFromUnitVectors(u[t - 1], u[t])).addScaledVector(u[t],
-            -h.dot(u[t])
-          ).normalize();
-          let n = (new a).crossVectors(u[t], h).normalize();
-          f.push({ p: (new a).fromArray(e[t]), t: u[t], n: h.clone(), b: n })
-        }
-        let d = 0;
-        if (t && l > 2) {
-          let e = h.clone().applyQuaternion((new i).setFromUnitVectors(u.at(-1), u[0]));
-          e.addScaledVector(u[0], -e.dot(u[0])).normalize();
-          let t = Math.atan2(u[0].dot((new a).crossVectors(e, f[0].n)), e.dot(f[0].n));
-          d = t
-          ;
-          for (let e = 1; e < l; e++)
-            f[e].n.applyAxisAngle(f[e].t, t * (s?.[e] ?? e / l)).normalize(),
-          f[e].b.crossVectors(f[e].t, f[e].n).normalize()
-        }
-        return f.closureCorrection = d, f
-      }(y.points, m, q.clone().applyQuaternion(e), y.tangents, y.stations, C)
-    };
-    b = D()
-    ;
-    let B = new Map;
-    for (let t of d)
-      for (let n of t.vertices)
-      if (!B.has(n)) {
-      let t = (new a).fromArray(e.vertices[n]);
-      B.set(n, [t.dot(S), t.dot(A), t.dot(k)])
-    }
-    if ("tangent" === o) {
-      const r = [];
-      let s = 0;
-      for (const t of x)
-        for (const n of P(e, t)) {
-        const e = (new a).fromArray(n), t = [e.dot(S), e.dot(A), e.dot(k)];
-        r.push(t), s = Math.max(s, Math.hypot(...t))
-      }
-      const o = (.005 * s) ** 2, i = new Map;
-      for (let e = 0; e <= 8; e++) {
-        const e = [];
-        for (let t = 0; t < y.controls.length; t++) {
-          const s = (t + 1) % b.length, a = p.edges[t], l = i.get(a.id) || 0;
-          if (l >= 8) continue;
-          let c = 0, u = null;
-          for (let e = 0; e <= 16; e++) {
-            const r = n.SurfacePatch.tangentVector(y.controls[t], e / 16), s = Math.hypot(...r);
-            if (!(s > 0)) continue;
-            const o = r.map(e => e / s);
-            if (u) {
-          const [e, t, n] = u, [r, s, a] = o;
-          c += Math.atan2(Math.hypot(t * a - n * s, n * r - e * a, e * s - t * r), e * r + t * s + n * a)
-        }
-        u = o
-      }
-      c <= Math.PI / 2 + 1e-5 || pt(y.controls[t], b[t], b[s], C, 0, !0).residuals.some(e => r.some(t => {
-          const n = e[0] * t[0] + e[3] * t[1] + e[6] * t[2], r = e[1] * t[0] + e[4] * t[1] + e[7] * t[2], s =
-            e[2] * t[0] + e[5] * t[1] + e[8] * t[2];
-          return n * n + r * r + s * s > o + 1e-24
-        })) && e.push({ id: a.id, depth: l })
+    return joint;
   }
-  if (!e.length) break;
-  const s = new Map;
-  for (const { id: n, depth: r } of e) {
-    const e = Q(t, n, .5)
-          ;
-          s.set(n, e), i.set(e.left, r + 1), i.set(e.right, r + 1)
-        }
-        if (Object.keys(t.segments).length > 4096)
-          throw Error("Sweep path station budget exceeded");
-        p.edges = p.edges.flatMap(e => {
-            const t = s.get(e.id);
-            return t ? [
-              { ...e, id: e.reversed ? t.right : t.left,
-          to: t.vertex }, { ...e, id: e.reversed ? t.left : t.right, from: t.vertex }] : [e]
-    }),
-  p.vertices = p.edges.map(e => e.from),
-  m || p.vertices.push(p.edges.at(-1).to),
-  y = v(),
-  b = D()
-}
-}
-    // Limit the two fitted frame derivatives once per span. As long as the
-    // controls are affine in the profile coordinates, adjacent rails retain
-    // their relative positions throughout the bend, including holes.
-    const railLimits = y.controls.map((curve,index)=>{
-      const start=b[index],end=b[(index+1)%b.length];
-      if(o!=='tangent'||start.t.dot(end.t)<=0)return null;
-      const base=[new a().fromArray(curve[1]).sub(start.p),end.p.clone().sub(new a().fromArray(curve[2]))];
-      const factors=[1,1],linear=[false,false],linearFactors=[1,1];
-      const position=(f,p)=>f.p.clone().addScaledVector(f.n,p[0]).addScaledVector(f.b,p[1]).addScaledVector(f.t,p[2]);
-      for(const p of B.values()){
-        const from=position(start,p),to=position(end,p),chord=to.clone().sub(from);
-        const length=chord.length();
-        if(length<=1e-12)continue;
-        const forward=chord.multiplyScalar(1/length);
-        const [h,k]=mt(curve,0,0,start,end,p,C);
-        const handles=[new a().fromArray(h).sub(from),to.sub(new a().fromArray(k))];
-        for(let j=0;j<2;j++){
-          const fit=handles[j],speed=fit.dot(forward);
-          const valid=(d,s)=>s>=.5*d.length()&&s<=length;
-          const ref=base[j],along=ref.dot(forward);
-          if(!valid(ref,along)||along<=1e-12)linear[j]=true;
-          if(valid(fit,speed)&&speed>=Math.min(along,length/3)*.1)continue;
-          // Intersect the fitted derivative with the admissible forward cone.
-          const limit=(target,min)=>{
-            let lo=0,hi=1;
-            for(let i=0;i<20;i++){
-              const mid=(lo+hi)/2,d=target.clone().lerp(fit,mid),s=d.dot(forward);
-              if(s>=min&&valid(d,s))lo=mid;else hi=mid;
-            }
-            return lo;
-          };
-          if(!linear[j])factors[j]=Math.min(factors[j],limit(ref,.1*along));
-          linearFactors[j]=Math.min(linearFactors[j],limit(forward.clone().multiplyScalar(length/3),length/30));
-        }
+  function sweepChain(axis,chain,joint){
+    const {data,vertices}=axis;
+    const compare=(s,t)=>A(vertices.get(s),joint)-A(vertices.get(t),joint)||comparePoint(vertices.get(s),vertices.get(t));
+    let order=chain;
+    if(chain.closed){
+      const start=chain.vertices.reduce((a,b)=>compare(a,b)<=0?a:b),at=chain.vertices.indexOf(start);
+      const rotate=list=>list.slice(at).concat(list.slice(0,at));
+      order={vertices:rotate(chain.vertices),edges:rotate(chain.edges)};
+      if(compare(order.vertices[1],order.vertices.at(-1))>0)order=ct(order,true);
+    }else if(compare(chain.vertices[0],chain.vertices.at(-1))>0)order=ct(chain);
+    const {edges,vertices:ids}=order;
+    const curves=edges.map(e=>e.reversed?P(data,e.id).reverse():P(data,e.id));
+    const tangent=(cp,t)=>new a().fromArray(n.SurfacePatch.tangentVector(cp,t)).normalize();
+    const dirs=curves.map(cp=>[tangent(cp,0),tangent(cp,1)]);
+    const total=curves.reduce((sum,cp)=>sum+ut(cp),0)||1;
+    let dist=0;
+    const frames=ids.map((id,j)=>{
+      const incoming=j?dirs[j-1][1]:chain.closed?dirs.at(-1)[1]:null;
+      const outgoing=dirs[j]?.[0]||(chain.closed?dirs[0][0]:null);
+      const t=(incoming||outgoing).clone().add(outgoing||incoming);
+      if(t.lengthSq()<1e-18)t.copy(outgoing||incoming);
+      t.normalize();
+      const f={p:new a().fromArray(vertices.get(id)),t,station:dist/total};
+      if(incoming&&outgoing&&incoming.dot(outgoing)<1-1e-10){
+        // Intersect the adjacent offset lines in the bend plane. A plain
+        // bisector rotation shrinks both offsets at a sharp corner.
+        f.bend=outgoing.clone().sub(incoming).normalize();
+        f.stretch=Math.min(4,1/Math.max(1e-8,t.dot(incoming)));
       }
-      return base.map((delta,j)=>({delta:delta.toArray(),linear:linear[j],factor:linear[j]?linearFactors[j]:factors[j]}));
+      if(curves[j])dist+=ut(curves[j]);
+      return f;
     });
-    const R = new Map(d.map(e => [e, [...new Set(e.vertices)]])), L = y.points.map((e, t) => t),
-      H = E(e.approximation), U = new Map, profileCopies = new Map, railCopies = new Map,
-      edgeAliases = new Map;
-    let Z = (e, t = 0) => {
-      let n = e + "@" + t;
-      if (U.has(n)) return U.get(n)
-      ;
-      let [r, s, o] = B.get(e), a = b[t],
-        i = a.p.clone().addScaledVector(a.n, r).addScaledVector(a.b, s).addScaledVector(a.t, o).toArray(),
-        l = F(H, i);
-      return U.set(n, l), l
-    },
-      $ = (e, t) => {
-      let n = b[t], r = (new a).fromArray(e)
-      ;
-      return n.n.clone().multiplyScalar(r.dot(S)).addScaledVector(n.b, r.dot(A)).addScaledVector(n.t,
-        r.dot(k)
-      ).toArray()
-    },
-      Y = (t, n = 0, r = null) => {
-      let s = N(H, t.closed), o = [], a = t.edges;
-      if (t.closed && null != r) {
-        let e = a.findIndex(e => e.from === r)
-        ;
-        e >= 0 && (a = a.slice(e).concat(a.slice(0, e)))
+    const first=frames[0];
+    let normal=new a().fromArray(axis.normal||[0,0,1]);
+    if(Math.abs(normal.dot(first.t))>.9999)normal.set(1,0,0);
+    normal.addScaledVector(first.t,-normal.dot(first.t)).normalize();
+    for(let j=0;j<frames.length;j++){
+      const f=frames[j];
+      if(j)normal.applyQuaternion(new i().setFromUnitVectors(frames[j-1].t,f.t));
+      f.n=normal.addScaledVector(f.t,-normal.dot(f.t)).normalize().clone();
+      f.b=new a().crossVectors(f.t,f.n).normalize();
+    }
+    if(chain.closed){
+      const last=frames.at(-1),end=last.n.clone().applyQuaternion(new i().setFromUnitVectors(last.t,first.t));
+      const twist=Math.atan2(first.t.dot(new a().crossVectors(end,first.n)),end.dot(first.n));
+      for(const f of frames){
+        f.n.applyAxisAngle(f.t,twist*f.station);
+        f.b.crossVectors(f.t,f.n).normalize();
       }
-      for (let r of a) {
-        let a = e.segments[r.id], i = r.reversed ? a.hb : a.ha, l = r.reversed ? a.ha : a.hb,
-          c = O(H, s, Z(r.from, n), Z(r.to, n), $(i, n), $(l, n));
-        profileCopies.set(n + ':' + r.id, { edge: c, reversed: r.reversed }),
-        ot(e, r.id, H, c),
-        H.segments[c].soft = !!a.soft,
-        H.segments[c].boundary = !!a.boundary || !t.closed && !m && (0 === n || n === y.points.length - 1),
-        o.push(c)
+    }
+    const anchor=ids.reduce((s,t)=>compare(s,t)<=0?s:t);
+    return {frames,curves,edges,ids,first:frames[ids.indexOf(anchor)]};
+  }
+  function sweepFields(axis,other,joint,tangent){
+    // Each coordinate supplies a linear displacement field to the other.
+    // Bound the field by its change over each span: a turn whose offset
+    // crosses its centre of curvature cannot define a regular outline.
+    const basis=[[1,0,0],[0,1,0],[0,0,1]];
+    const strips=axis.chains.map(chain=>sweepChain(axis,chain,joint));
+    const displaced=other.controls.map(p=>M(p,joint));
+    let reach=0;
+    for(const strip of strips){
+      const {frames,first}=strip;
+      const makeColumns=(f,cols)=>basis.map(p=>{
+        const out=cols[0].clone().multiplyScalar(v(p,first.n.toArray()))
+          .addScaledVector(cols[1],v(p,first.b.toArray())).addScaledVector(cols[2],v(p,first.t.toArray()));
+        if(f?.bend)out.addScaledVector(f.bend,(f.stretch-1)*out.dot(f.bend));
+        return out.toArray();
+      });
+      for(const f of frames)f.columns=makeColumns(f,[f.n,f.b,f.t]);
+      strip.makeColumns=makeColumns;
+      if(!tangent)continue;
+      for(let j=0;j<strip.edges.length;j++){
+        const f=frames[j],h=frames[(j+1)%frames.length],dir=h.p.clone().sub(f.p),len=dir.length();
+        if(len<=1e-10)continue;
+        const slope=f.columns.map((col,k)=>v(M(h.columns[k],col),dir.toArray())/(len*len));
+        for(const p of displaced)reach=Math.max(reach,-v(slope,p));
       }
-      return o
-    };
-    for (let e of d) {
-      let n = R.get(e);
-      for (let t of L) Y(e, t, e.closed ? n[0] ?? null : null);
-      for (let r of n) {
-        let n = N(H, m), s = y.points.map((e, t) => Z(r, t)), i = B.get(r),
-          l = e => e.n.clone().multiplyScalar(i[0]).addScaledVector(e.b, i[1]).addScaledVector(e.t, i[2]);
-        for (let c = 0; c + 1 < s.length || m && c < s.length; c++) {
-          let u = m ? (c + 1) % s.length : c + 1;
-          if (s[c] === s[u]) continue
-          ;
-          let h, f, d = p.edges[c % p.edges.length], g = y.controls[c % y.controls.length],
-            M = b[c], v = b[u], x = M.p.clone().add(l(M)).toArray(),
-            w = v.p.clone().add(l(v)).toArray();
-          if ("parallel" === o) {
-            let e = l(M);
-            h = (new a).fromArray(g[1]).add(e).toArray(),
-          f = (new a).fromArray(g[2]).add(e).toArray()
-        } else {
-          let e = y.stations[c] ?? c / Math.max(1, y.points.length - 1),
-            t = m && 0 === u ? 1 : y.stations[u] ?? u / Math.max(1, y.points.length - 1),
-            n = (b.closureCorrection || 0) * (t - e);
-          [h, f] = mt(g, 0, 0, M, v, i, C, n);
-          const limits=railLimits[c];
-          if(limits){
-            const adjust=(handle,origin,other,j)=>{
-              const {factor,linear,delta}=limits[j];
-              if(factor===1)return handle;
-              return handle.map((p,k)=>{
-                const target=origin[k]+(linear?(other[k]-origin[k])/3:(j?-1:1)*delta[k]);
-                return target+(p-target)*factor;
-              });
-            };
-            h=adjust(h,x,w,0);f=adjust(f,w,x,1);
+    }
+    // Leave at least a quarter of the forward span for its two end
+    // tangents. Fade turns continuously before an offset folds back.
+    const strength=tangent?Math.max(0,Math.min(1,.75/Math.max(.75,reach),2-reach)):0;
+    return {strips,strength};
+  }
+  function sweepOffsets(axis,other,joint){
+    const {strips,strength}=axis.field,split=[];
+    const offsets=other.controls.map(p=>M(p,joint));
+    let extent=0;
+    for(const p of offsets)extent=Math.max(extent,x(p));
+    for(const strip of strips){
+      const {first,frames,curves,edges,ids,makeColumns}=strip;
+      const align=new i();
+      if(strength&&other.normal){
+        const n=new a().fromArray(other.normal),target=first.t.clone();
+        if(n.dot(target)<0)target.multiplyScalar(-1);
+        align.slerp(new i().setFromUnitVectors(n,target),1-other.field.strength);
+      }
+      // Store only the displacement from a pure translation. The same
+      // formula is used for knots and both Bezier control columns.
+      const field=cols=>[[1,0,0],[0,1,0],[0,0,1]].map(p=>{
+        const q=new a().fromArray(p).applyQuaternion(align).toArray();
+        const rotated=g(g(b(cols[0],q[0]),b(cols[1],q[1])),b(cols[2],q[2]));
+        return M(S(q,rotated,strength),p);
+      });
+      for(let j=0;j<ids.length;j++)axis.frames.set(ids[j],field(frames[j].columns));
+      for(let j=0;j<edges.length;j++){
+        const e=edges[j],cp=curves[j],start=frames[j],end=frames[(j+1)%frames.length];
+        const chord=M(cp[3],cp[0]);
+        const line=cp.slice(1,3).every(p=>x(y(M(p,cp[0]),chord))<=1e-11*v(chord,chord));
+        let handles;
+        if(!strength||line){
+          handles=[axis.frames.get(e.from),axis.frames.get(e.to)];
+        }else{
+          const turn=splineTurnIntegral(cubicTurnRate(cp),0,1,1e-5);
+          const refine=turn>Math.PI/2+1e-5;
+          const fit=pt(cp,start,end,1,0,refine);
+          if(refine){
+            // Subdivide the whole strip, never individual rails, so
+            // subsequent stations still share a single transverse curve.
+            const samples=offsets.map(p=>{
+              const q=new a().fromArray(p).applyQuaternion(align);
+              return [q.dot(first.n),q.dot(first.b),q.dot(first.t)];
+            });
+            if(fit.residuals.some(m=>samples.some(([u,v,w])=>
+              Math.hypot(m[0]*u+m[3]*v+m[6]*w,m[1]*u+m[4]*v+m[7]*w,m[2]*u+m[5]*v+m[8]*w)*strength>
+              .005*extent+1e-12)))split.push(e.id);
+          }
+          handles=[0,1].map(k=>field(makeColumns(null,fit.handles.map(pair=>pair[k]))));
+        }
+        axis.spans.set(e.id,{line,handles:e.reversed?handles.reverse():handles});
+      }
+    }
+    return split;
+  }
+  function sweepApply(cols,p){
+    return g(g(b(cols[0],p[0]),b(cols[1],p[1])),b(cols[2],p[2]));
+  }
+  function xt(left,right,_unused=null,movement='tangent'){
+    let U=sweepAxis(left),V=sweepAxis(right);
+    const joint=sweepJoint(U,V);
+    for(let pass=0;pass<=8;pass++){
+      for(const [a,b] of [[U,V],[V,U]])a.field=sweepFields(a,b,joint,movement==='tangent');
+      const u=sweepOffsets(U,V,joint),v=sweepOffsets(V,U,joint);
+      if(!u.length&&!v.length||pass===8)break;
+      const refine=(axis,ids)=>{
+        if(!ids.length)return axis;
+        for(const id of ids)Q(axis.data,id,.5);
+        return sweepAxis(axis.data);
+      };
+      U=refine(U,u);V=refine(V,v);
+    }
+    const data=E({angle:Math.min(left.approximation?.angle||10,right.approximation?.angle||10)});
+    const pairs=new Map(),faces=[];
+    // S(u,v) = J + u + v + Du(v) + Dv(u), with u and v relative to J.
+    // Swapping the coordinates just transposes this same lattice.
+    for(const [s,p] of U.vertices){
+      const col=new Map();pairs.set(s,col);
+      for(const [t,q] of V.vertices){
+        const offset=g(sweepApply(U.frames.get(s),M(q,joint)),sweepApply(V.frames.get(t),M(p,joint)));
+        col.set(t,F(data,g(M(g(p,q),joint),offset)));
+      }
+    }
+    function emit(axis,other,vertex){
+      const {data:src}=axis;
+      for(const id of other.vertices.keys())axis.copies.set(id,new Map());
+      for(const chain of axis.chains){
+        const rows=[...other.vertices].map(([id,p])=>({id,p,q:N(data,chain.closed)}));
+        for(const span of chain.edges){
+          const e=src.segments[span.id],{line,handles}=axis.spans.get(e.id);
+          const samples=[],factors=[1,1],scale=[1,1],fallback=[false,false];
+          for(const {id,p,q} of rows){
+            const s=vertex(e.a,id),t=vertex(e.b,id),a=data.vertices[s],b=data.vertices[t];
+            const ab=M(b,a),length2=v(ab,ab);
+            const refs=[e.ha,e.hb].map(h=>g(h,sweepApply(other.frames.get(id),h)));
+            const h=refs.map((ref,k)=>{
+              if(line)return [0,0,0];
+              const base=axis.frames.get(k?e.b:e.a);
+              const delta=handles[k].map((col,j)=>M(col,base[j]));
+              const fitted=g(ref,sweepApply(delta,M(p,joint)));
+              const forward=(k?-1:1)*v(ref,ab);
+              if(length2>1e-18){
+                if(forward<=0&&(k?-1:1)*v(fitted,ab)<0)fallback[k]=true;
+                scale[k]=Math.min(scale[k],.45*Math.sqrt(length2/Math.max(1e-30,v(ref,ref))));
+              }
+              return fitted;
+            });
+            samples.push({s,t,h,ab,id,q,refs});
+          }
+          // Bound each signed speed across the whole strip. Blending toward
+          // the transverse copy of the original derivative preserves G1 at
+          // smooth knots. Only an already reversed tangent needs a chord.
+          for(const sample of samples){
+            const {h,ab,refs}=sample,length2=v(ab,ab);
+            if(line||!axis.field.strength||length2<1e-18)continue;
+            for(let k=0;k<2;k++){
+              const sign=k?-1:1,ref=refs[k]=fallback[k]?b(ab,sign/3):b(refs[k],scale[k]);
+              const target=sign*v(ref,ab),speed=sign*v(h[k],ab);
+              if(target<=0)continue;
+              const min=.25*target,max=.45*length2;
+              if(speed<min||speed>max)factors[k]=Math.min(factors[k],
+                ((speed<min?min:max)-target)/(speed-target));
+              // Keep both control polygons monotone on the chord. Projection
+              // alone misses a long transverse handle on a compressed bend.
+              const distance=x(h[k]),limit=.48*Math.sqrt(length2);
+              if(distance>limit){
+                const base=x(ref);
+                factors[k]=Math.min(factors[k],(limit-base)/(distance-base));
+              }
+            }
+          }
+          for(const {s,t,h,refs,id,q} of samples){
+            for(let k=0;k<2;k++)if(factors[k]<1)h[k]=S(refs[k],h[k],factors[k]);
+            const r=span.reversed,key=r?O(data,q,t,s,h[1],h[0]):O(data,q,s,t,h[0],h[1]);
+            const copy=data.segments[key];
+            copy.soft=!!e.soft;
+            copy.boundary=!!e.boundary||!chain.closed&&other.ends.has(id);
+            ot(src,e.id,data,key);
+            axis.copies.get(id).set(e.id,{edge:key,reversed:r});
           }
         }
-          let S = O(H, n, s[c], s[u], le(h, ce(x, -1)), le(f, ce(w, -1)));
-          railCopies.set(r + ':' + c, S),
-          H.segments[S].boundary = !!t.segments[d.id]?.boundary || !e.closed &&
-            (r === e.vertices[0] || r === e.vertices.at(-1)),
-          H.segments[S].soft = !!t.segments[d.id]?.soft,
-          ot(t, d.id, H, S)
-        }
       }
     }
-    !function(e) {
-      const t = Object.values(e.vertices),
-        n = 1e-9 * Math.max(1,
-        ...[0, 1, 2].map(e => Math.max(...t.map(t => t[e])) - Math.min(...t.map(t => t[e])))
-      ), r = new Map,
-        s = e => {
-        for (; r.has(e);) e = r.get(e);
-        return e
-      },
-        o = (e, t) => Math.hypot(...e.map((e, n) => e - t[n])) <= n
-      ;
-      for (const t of Object.values(e.segments))
-        if (o(e.vertices[t.a], e.vertices[t.b]) && o(t.ha, [0, 0, 0]) && o(t.hb, [0, 0, 0])) {
-        const e = s(t.a), n = s(t.b);
-        e !== n && r.set(n, e)
-      }
-      if (!r.size) return K(e);
-      for (const t of Object.values(e.segments))
-        if (s(t.a) === s(t.b)) edgeAliases.set(t.id, null);
-      for (const t of Object.values(e.segments))
-        t.a = s(t.a),
-      t.b = s(t.b);
-      for (const t of e.sequences) t.first && (t.first = s(t.first));
-      K(e);
-      const a = new Map, i = new Set([...r.keys()].map(s));
-      for (const [t, n] of Object.entries(e.segments)) {
-        const r = n.a > n.b, s = r ? n.b + ":" + n.a : n.a + ":" + n.b, l = r ? n.hb : n.ha,
-          c = r ? n.ha : n.hb, u = a.get(s) || [], h = u.find(e => o(l, e.a) && o(c, e.b));
-        h ? (edgeAliases.set(t, { edge: h.id, reversed: n.a !== h.e.a }),
-          h.e.boundary ||= n.boundary,
-          delete e.segments[t],
-          i.has(n.a) && i.has(n.b) && (edgeAliases.set(t, null), edgeAliases.set(h.id, null),
-            delete e.segments[h.id])) : (u.push({ id: t, e: n, a: l,
-        b: c }), a.set(s, u))
-}
-K(e)
-}(H);
-let X = ae(H);
-if (!X.ok) throw new Error(X.errors.join("; "));
-st(H);
-const normalize = ref => {
-if (!ref) return null;
-let edge = ref.edge, reversed = ref.reversed, seen = new Set;
-while (edgeAliases.has(edge)) {
-  if (seen.has(edge)) return null;
-  seen.add(edge);
-  const alias = edgeAliases.get(edge);
-  if (!alias) return null;
-  reversed = reversed !== alias.reversed;
-  edge = alias.edge;
-}
-return H.segments[edge] ? { edge, reversed }: null;
-}, faces = [];
-for (const [id, edge] of Object.entries(e.segments))
-for (let station = 0; station < p.edges.length; station++) {
-const next = m ? (station + 1) % y.points.length : station + 1, a = profileCopies.get(station + ':' + id),
-  b = profileCopies.get(next + ':' + id);
-if (a && b)
-  faces.push({
-    loops: [
-      [
-        a,
-        { edge: railCopies.get(edge.b + ':' + station), reversed: false },
-        { edge: b.edge, reversed: !b.reversed },
-        { edge: railCopies.get(edge.a + ':' + station), reversed: true }
-      ].map(normalize).filter(Boolean)
-    ]
-  });
-}
-    if (!m) {
-      const source = ConstructedSurface.sourceCaps(e);
-      if (!source) return H;
-      for (const station of [0, y.points.length - 1]) {
-        const map = new Map(Object.keys(e.segments).map(id => {
-              const ref = normalize(profileCopies.get(station + ':' + id));
-              return [id, ref ? [ref] : null];
-            })),
-          caps = ConstructedSurface.mappedCaps(H, e, map, source);
-        if (!caps) return H;
-        faces.push(...caps);
-      }
+    emit(U,V,(s,t)=>pairs.get(s).get(t));
+    emit(V,U,(t,s)=>pairs.get(s).get(t));
+    const opposite=ref=>({edge:ref.edge,reversed:!ref.reversed});
+    for(const u of Object.values(U.data.segments))for(const v of Object.values(V.data.segments)){
+      faces.push({loops:[[U.copies.get(v.a).get(u.id),V.copies.get(u.b).get(v.id),
+        opposite(U.copies.get(v.b).get(u.id)),opposite(V.copies.get(u.a).get(v.id))]]});
     }
-    ConstructedSurface.finish(H, faces, 'sweep');
-    return H
+    function caps(axis,other){
+      if(!other.ends.size||!axis.chains.some(q=>q.closed))return true;
+      const source=ConstructedSurface.sourceCaps(axis.data);
+      if(!source)return false;
+      for(const id of other.ends){
+        const map=new Map([...axis.copies.get(id)].map(([k,r])=>[k,[r]]));
+        const list=ConstructedSurface.mappedCaps(data,axis.data,map,source);
+        if(!list)return false;
+        faces.push(...list);
+      }
+      return true;
+    }
+    const valid=ae(data);
+    if(!valid.ok)throw Error(valid.errors.join('; '));
+    st(data);
+    if(caps(U,V)&&caps(V,U))ConstructedSurface.finish(data,faces,'sweep');
+    return data;
   }
   const St = new Map;
   function At(e, t, n, r, s) {
@@ -9859,6 +9661,113 @@ function orderedExtrusion(profile,params){
  cacheExtrusionPlan(Symbol(),plan);
  const delta=normal.map(x=>x*params.offset);
  return {delta,parameters:Float64Array.from(parameters),profileToken:plan.token,surface:extrusionMesh(plan,params,delta,false,started)};
+}
+// A cage of two matching planar ring sets and straight transverse spans
+// determines its cells without a cycle search. Prove the whole incidence
+// graph and control offsets on every resolution, including after HASH open.
+// Any loose span, partial Border, deformed control or ambiguity falls back.
+function translatedRingCells(data){
+ const sequences=data.sequences;
+ if(!sequences||sequences.length<1000)return null;
+ const rails=new Map(),upper=new Map(),rings=[],seen=new Set(),points=[];
+ let delta=null,baseCount=0,topCount=0;
+ for(const q of sequences){
+   if(q.closed)continue;
+   if(q.segments.length!==1)return null;
+   const e=data.segments[q.segments[0]];
+   if(!e||rails.has(e.a)||upper.has(e.b)||e.boundary||e.ha?.some(Boolean)||e.hb?.some(Boolean))return null;
+   const a=data.vertices[e.a],b=data.vertices[e.b];
+   if(!a||!b)return null;
+   delta??=M(b,a);
+   if(!b.every((v,k)=>Math.abs(v-a[k]-delta[k])<=32*Number.EPSILON*Math.max(1,Math.abs(v),Math.abs(a[k]))))return null;
+   rails.set(e.a,e);upper.set(e.b,e);seen.add(e.id);
+ }
+ if(!delta||rails.size*2!==Object.keys(data.vertices).length||seen.size!==rails.size)return null;
+ const top=new Map();
+ for(const q of sequences){
+   if(!q.closed)continue;
+   if(q.segments.length<3)return null;
+   const bottom=rails.has(q.first);
+   let at=q.first;
+   for(const id of q.segments){
+     const e=data.segments[id];
+     if(!e||e.id!==id||e.a!==at||seen.has(id)||e.boundary||!e.ha||!e.hb)return null;
+     if(bottom){
+       if(!rails.has(at)||upper.has(at))return null;
+       points.push(...P(data,e));baseCount++;
+     }else{
+       if(!upper.has(at)||rails.has(at)||top.has(at))return null;
+       top.set(at,e);topCount++;
+     }
+     seen.add(id);at=e.b;
+   }
+   if(at!==q.first)return null;
+   if(bottom)rings.push(q);
+ }
+ if(baseCount!==rails.size||topCount!==baseCount||seen.size!==Object.keys(data.segments).length)return null;
+ const plane=ne(points);
+ if(!plane?.planar||Math.abs(v(plane.normal,delta))<1e-8||plane.maxError>1e-9)return null;
+ const regions=[],children=new Map(),mapped=new Set(),fills=[];
+ const hardEdges=Math.abs(v(plane.normal,w(delta)))>1-1e-12?[]:null;
+ const ref=(edge,reversed=false)=>({edge:edge.id,reversed});
+ const reverse=loop=>loop.slice().reverse().map(r=>({edge:r.edge,reversed:!r.reversed}));
+ const face=(loops,planar,area)=>fills.push({id:fills.length,planar,sides:loops[0].length,area,loops});
+ let scale=0;
+ for(const q of rings){
+   const poly=[],bottom=[],lid=[],walls=[];
+   for(const id of q.segments){
+     const e=data.segments[id],a=rails.get(e.a),b=rails.get(e.b),t=top.get(a.b);
+     if(!t||t.b!==b.b||mapped.has(t.id)||!e.ha.every((x,k)=>x===t.ha[k])||!e.hb.every((x,k)=>x===t.hb[k]))return null;
+     mapped.add(t.id);
+     const cp=P(data,e),chord=M(cp[3],cp[0]);
+     if(hardEdges){
+       // Cap seams are perpendicular. The two transverse tangents are
+       // constant along a straight rail, so one comparison is exact.
+       hardEdges.push(e.id,t.id);
+       const prev=data.segments[q.segments[(bottom.length+q.segments.length-1)%q.segments.length]];
+       const before=w(n.SurfacePatch.tangentVector(P(data,prev),1)),after=w(n.SurfacePatch.tangentVector(cp,0));
+       if(x(y(before,after))>.015)hardEdges.push(a.id);
+     }
+     if(A(cp[0],cp[3])<=1e-9)return null;
+     const flat=[e.ha,e.hb].every(h=>x(y(chord,h))<=1e-10*x(chord));
+     const samples=Z(data,id);
+     for(let i=0;i+1<samples.length;i++){
+       const rel=M(samples[i].position,plane.origin),u=v(rel,plane.u),w=v(rel,plane.v);
+       scale=Math.max(scale,Math.abs(u),Math.abs(w));poly.push([u,w]);
+     }
+     bottom.push(ref(e));lid.push(ref(t));
+     walls.push({flat,loop:[ref(e),ref(b),ref(t,true),ref(a,true)]});
+   }
+   let twice=0;
+   for(let j=1;j+1<poly.length;j++){
+     const a=poly[0],b=poly[j],c=poly[j+1];
+     twice+=(b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0]);
+   }
+   if(!(Math.abs(twice)>1e-14))return null;
+   if(twice<0)poly.reverse();
+   regions.push({component:regions.length,poly,area:Math.abs(twice)/2,bottom,lid,walls,flip:twice*v(plane.normal,delta)<0});
+ }
+ nestPlanarRegions(regions,children,scale*2e-7);
+ let components=0,genus=0;
+ for(const r of regions){
+   let inside=false;
+   for(let p=r.parentRegion;p;p=p.parentRegion)inside=!inside;
+   if(inside)continue;
+   const base=[],lid=[],holes=children.get(r)||[];
+   components++;genus+=holes.length;
+   for(const part of [r,...holes]){
+     const flip=part.flip!==(r!==part);
+     for(const w of part.walls)face([flip?reverse(w.loop):w.loop],w.flat);
+     base.push(flip?part.bottom:reverse(part.bottom));lid.push(flip?reverse(part.lid):part.lid);
+   }
+   const area=holes.reduce((a,h)=>a-h.area,r.area);
+   face(base,true,area);face(lid,true,area);
+ }
+ return {sourceClosed:true,status:'closed-candidate',fills,shell:fills,holes:[],discarded:[],boundaryEdges:[],unusedEdges:[],
+   ringHardEdges:hardEdges,
+   diagnostics:{translatedRings:true,components,genus,eulerCharacteristic:2*(components-genus),vertexManifold:true,
+     cycleSearchComplete:true,selectionSearchComplete:true,candidateCapReached:false,ambiguousSelection:false,
+     unresolvedBoundary:[],pinchedVertices:0,planarRule:'even-odd',supportedSides:[2,3,4,5],planarSideLimit:null}};
 }
 function extrusionCage(profile,params,delta,ends=[]){
  const data=E(profile.approximation);
@@ -10238,7 +10147,7 @@ function weldSplineVertices(data,target,source){
 }
   return e && (At = e),
   {
-    planarExtrusion,orderedExtrusion,extrusionCage,
+    planarExtrusion,orderedExtrusion,extrusionCage,translatedRingCells,
     reusePlanarExtrusion,
     primitivePivot,
     createSplineData: E,
@@ -10363,8 +10272,8 @@ if (!n.length) return { ok: !1,
     if ("extrude" === e && t.length > 1)
       return kt(t.map(input => this.generate(e, [input], n)));
     if ("sweep" === e) {
-      if (!t[1]) throw Error("Sweep needs a profile and a path");
-      return xt(r, t[1], n.profilePivot || null, n.movement)
+      if (!t[1]) throw Error("Sweep needs two splines");
+      return xt(r, t[1], null, n.movement)
     }
     const s = se(r),
       o = profileNormal(r).map(e => e * (+n.offset || 0)),
@@ -34055,8 +33964,11 @@ function checkpoint(before) {
   const old = FrameHash.openSnapshot(before),
     aliases = frameChangedMaterials.size ? frameShareBoundMaterials(frameChangedMaterials) : undefined;
   frameChangedMaterials.clear();
-  const removedCards = framePruneRemovedMaterials(old), after = snapshot();
-  if (FrameHash.sameSnapshotContent(before, after))
+  const removedCards = framePruneRemovedMaterials(old);
+  // A type or object-count change already proves that the transaction changed
+  // the document. Only the pre-edit snapshot enters the undo stack.
+  if (old.nodes.length===nodes.length && old.nodes.every((n,i)=>n.type===nodes[i].type) &&
+      FrameHash.sameSnapshotContent(before, snapshot()))
     return aliases;
   FrameAuthorData.changed();
   const timeline = old.timeline;
@@ -44855,7 +44767,7 @@ window.FrameSpline=(()=>{
     }
     return data;
   }
-  async function generate(n,inputs,old,profilePivot,construction=null,profileKey=null){
+  async function generate(n,inputs,old,construction=null,profileKey=null){
     const lane=construction?'cold:'+construction.group.id+':0':0;
     try{
       const prior=profileKey&&extrusionInputs.get(old?.data),worker=lanes.get(lane)?.identity;
@@ -44882,7 +44794,7 @@ window.FrameSpline=(()=>{
           return generatedResult(n,inputs,result,{key:profileKey,worker:lanes.get(lane)?.identity});
         }
       }
-      const result=await call(lane,'generate',{type:n.type,inputs,direct:n.enabled,params:{...n.params,...n.type==='sweep'?{profilePivot}:{}}});
+      const result=await call(lane,'generate',{type:n.type,inputs,direct:n.enabled,params:n.params});
       if(n.type==='extrude')n.validFillet={...n.params};
       return generatedResult(n,inputs,result,profileKey?{key:profileKey,worker:lanes.get(lane)?.identity}:null);
     }
@@ -44960,7 +44872,7 @@ window.FrameSpline=(()=>{
   }
   const cageVersions=createCageVersions();
   function evaluationShape(n){const value=shape(n);if(value?.data)value.data=cageVersions.version(n,value.data);return value;}
-  function inputVersion(row,data){return cageVersions.version(row.node,data,true);}
+  function inputVersion(row,data){return cageVersions.version(row.node,data,data!==row.node.splineData);}
   function patchConfig(n){
     if(n?.type!=='spline_patch')return {mode:'cad',subdiv:0,autoLod:false};
     const mode=n.params?.mode==='organic'?'organic':'cad';
@@ -44988,7 +44900,9 @@ window.FrameSpline=(()=>{
     if(n.type==='spline')n.params={'angle approximation':s.data?.approximation?.angle||n.params['angle approximation']||10};if(s.data)n.splineData=s.data;else delete n.splineData;bakedHashes.add(n.nativeHash);}
   const isEditing=()=>!!(edit?.drag||drawDrag||transformEdit||window.frameEngine?.transforming);
   let uniteAfterGesture=false;const booleanStates=new Set();
+  let splineRequestRevision=0;
   function request() {
+    splineRequestRevision++;
     if (window.frameEngine) FrameUnite.retain();
     if (!states.size && !nodes.some(n => supported.has(n.type) || special.has(n.type)))
       return;
@@ -45226,7 +45140,7 @@ window.FrameSpline=(()=>{
                 const source = row.node.nativeHash, frame =
                   engine.splineOccurrenceFrame(source, n.nativeHash, row.instances);
               inputs.push(d);inputSources.push(row);inputFrames.push([source,row.instances.map(c=>c.nativeHash),frame]);
-              inputPivots.push(engine.splineOccurrencePivot(source, n.nativeHash, row.instances, frame));
+              if(n.type!=='sweep')inputPivots.push(engine.splineOccurrencePivot(source,n.nativeHash,row.instances,frame));
             }
           }
         } catch (error) {
@@ -45291,7 +45205,7 @@ window.FrameSpline=(()=>{
           if(n.type==='spline_patch'&&n.splineData)data=isEditing()?structuredClone(n.splineData):n.splineData;
           else if(n.type==='spline_patch'&&inputs.length===1)data=inputs[0];
           else if(n.type==='spline_patch')data=mergeData(inputs,true);
-          else if(generators.has(n.type))data=await generate(n,inputs,old,inputPivots[0],construction,profileKey);
+          else if(generators.has(n.type))data=await generate(n,inputs,old,construction,profileKey);
           else if(n.type==='spline')data=(n.splineData??=K().createSplineData({angle:n.params['angle approximation']}));
           else{
             const primRes=await call(construction?'cold:'+construction.group.id+':0':0,'primitive',{type:n.type,params:n.params});
@@ -45312,20 +45226,33 @@ window.FrameSpline=(()=>{
               n.type !== 'spline_patch' && n.engineIndex !== undefined &&
               engine.scene.meshes[n.engineIndex]?.hashId === n.nativeHash;
             if (!baked) {
-            const dependencyStamp = () => frameValueKey([
+            // An authored mutation schedules a new evaluation. Recheck the full
+            // scalar snapshot across such requests, and always check occurrence
+            // frames and node identity, including during asynchronous uploads.
+            const snapshots=new Map();
+            const dependencyShape=(q,verify)=>{
+              if(!q.splineData)return evaluationShape(q);
+              const saved=snapshots.get(q);
+              if(!verify&&saved&&saved.data===q.splineData&&saved.request===splineRequestRevision)
+                return {...shape(q),data:saved.version};
+              const value=evaluationShape(q);
+              snapshots.set(q,{data:q.splineData,version:value.data,request:splineRequestRevision});
+              return value;
+            };
+            const dependencyStamp = (verify=false) => frameValueKey([
                 n.enabled,
                 evaluationShape(n),
                 generatorSources(n).map(({ node: q, instances }) =>
                     [
                     q.id,
-                    evaluationShape(q),
+                    dependencyShape(q,verify),
                     instances.map(c => [c.id, evaluationShape(c)]),
                     engine.splineOccurrenceFrame(q.nativeHash, n.nativeHash, instances),
-                    engine.packLocalPivot(q.nativeHash)
+                    n.type==='sweep'?null:engine.packLocalPivot(q.nativeHash)
                   ])
               ]);
             const validity=generator&&!editingNow?dependencyStamp():null;
-            current=()=>node(n.id)===n&&(editingNow||n.enabled&&(generator?dependencyStamp()===validity:frameValueKey(shape(n))===token));
+            current=(verify=false)=>node(n.id)===n&&(editingNow||n.enabled&&(generator?dependencyStamp(verify)===validity:frameValueKey(shape(n))===token));
             const directSurface=directSurfaces.get(data);
             if(directSurface){
               await finishConstruction?.();
@@ -45335,7 +45262,7 @@ window.FrameSpline=(()=>{
             const space=engine.scene,type=n.type,{mode,subdiv,autoLod}=patchConfig(n);
             const existing=engine.scene.meshes.find(m=>m.hashId===n.nativeHash&&!m.replicaMatrix),tKey=engine.fastPatchTopoKey(data,mode,subdiv);
             const uvRev=n.tags?.find(t=>t.kind==='uv')?.patchUV?.revision||0;
-            const preResolved=resolvedCages.get(data);
+            const preResolved=resolvedCages.get(data) || (type==='spline_patch' && !existing?.fastPatch && K().translatedRingCells(data));
             const wantFamily=preResolved?.diagnostics?.generatedFamily||null;
             const sameFamily=existing?.fastPatch?.ownerType===type&&(existing.fastPatch.resolvedCells?.diagnostics?.generatedFamily||null)===wantFamily;
             const reportSurfaceMeta = fills => {
@@ -45386,14 +45313,14 @@ window.FrameSpline=(()=>{
                   diagnostics: { ...existing.fastPatch.resolvedCells.diagnostics, knownSurfaceKinds }
                 };
               }else{
-                const cTopo=cellTopoKey(data),priorFP=existing?.fastPatch;
+                const cTopo=mode==='cad'?tKey:cellTopoKey(data),priorFP=existing?.fastPatch;
                 const reusePlan=sameFamily&&priorFP?.cellTopoKey===cTopo&&isTopologicalCellPlan(priorFP.resolvedCells)?priorFP.resolvedCells:null;
                 const resolverReused=!!(preResolved?.fills||reusePlan);
                 const resolved=preResolved?.fills?preResolved:(reusePlan||await call(construction?'cold:'+construction.group.id+':0':0,'resolve',{data}));
                 await finishConstruction?.();
                 const editing=isEditing();if(node(n.id)!==n||n.type!==type||engine.scene!==space||(!editingNow&&editing)||(!editing&&!editingNow&&!current())){dirty=true;return null;}
                 if(editingNow){current=()=>node(n.id)===n&&n.type===type&&engine.scene===space;state.signature=null;if(!editing)dirty=true;}
-                else{const baseCurrent=current;current=()=>!isEditing()&&baseCurrent();}
+                else{const baseCurrent=current;current=verify=>!isEditing()&&baseCurrent(verify);}
                 if(!resolved?.fills?.length)throw Error('Cage has no fillable cells');
                 if(resolved.diagnostics?.candidateCapReached||resolved.diagnostics?.cycleSearchComplete===false)throw Error('Spline cage exceeds the resolver search budget');
                 state.cellBindings=resolved.fills.map(fill=>({id:fill.id,edges:[...new Set(fill.loops.flatMap(loop=>loop.map(ref=>ref.edge)))]}));
@@ -45448,7 +45375,11 @@ window.FrameSpline=(()=>{
             const wantKey=cfg.mode==='organic'?'O:'+cfg.subdiv:'C:'+(installedFP?.subdivKey||'');
             for(const row of inputSources){
               const q=row.node,qd=engine.splineDisplays.get(q.nativeHash);
-              if(q.splineData&&qd&&qd.patchKey!==wantKey)await engine.setSplineDisplay(q.nativeHash,q.splineData,false,current);
+              if(q.splineData&&qd&&qd.patchKey!==wantKey){
+                if(qd.unboundCAD===q.splineData&&q.splineData===data&&cfg.mode==='cad'&&installedFP?.mode==='cad'){
+                  qd.patchKey=wantKey;qd.unboundCAD=null;
+                }else await engine.setSplineDisplay(q.nativeHash,q.splineData,false,current);
+              }
             }
           }
           delete n.splineError;
@@ -45598,7 +45529,7 @@ window.FrameSpline=(()=>{
   const cellCache=new WeakMap(),resolvedCages=new WeakMap(),generatedSources=new WeakMap();
   function cellTopoKey(data){return frameValueKey([Object.keys(data.vertices),Object.entries(data.segments).map(([id,e])=>[id,e.a,e.b,e.sequence,!!e.boundary]),data.sequences]);}
   function isTopologicalCellPlan(plan) {
-    return !!(plan?.fills?.length && !plan.unusedEdges?.length && !plan.discarded?.length &&
+    return !!(plan?.fills?.length && !plan.diagnostics?.translatedRings && !plan.unusedEdges?.length && !plan.discarded?.length &&
         plan.diagnostics?.cycleSearchComplete && !plan.diagnostics.candidateCapReached &&
         !plan.diagnostics.ambiguousSelection && plan.fills.every(
         f => f.loops.length === 1 && f.loops[0].length >= 2 && f.loops[0].length <= 5
@@ -81834,7 +81765,7 @@ state.pending = false; }
       const mode=typeof modeOrSubdiv==='string'?modeOrSubdiv:(modeOrSubdiv>0?'organic':'cad');
       const subdiv=typeof modeOrSubdiv==='string'?Math.max(0,Math.min(FAST_PATCH_MAX_SUBDIV,Math.round(subdivArg||0))):Math.max(0,Math.min(FAST_PATCH_MAX_SUBDIV,Math.round(modeOrSubdiv||0)));
       const verts=Object.keys(data.vertices),segs=Object.entries(data.segments).map(([id,e])=>[id,e.a,e.b,e.sequence,!!e.boundary]);
-      return frameValueKey(['fast-patch-v3',mode,mode==='organic'?subdiv:0,verts,segs,data.sequences]);
+      return mode==='cad'?frameValueKey([verts,segs,data.sequences]):frameValueKey(['fast-patch-v3',mode,subdiv,verts,segs,data.sequences]);
     }
     function packFastPatchControls(data,cageVertIds,cageEdgeIds,vertArr,edgeArr,cachedVertMap=null){
       const min=[Infinity,Infinity,Infinity],max=[-Infinity,-Infinity,-Infinity];
@@ -82186,7 +82117,8 @@ state.pending = false; }
           cseAt++;
         }
       }
-      const {closed,flips}=fastPatchClosedOrient(data,fills);
+      const ringEdges=opts.ringEdges;
+      const {closed,flips}=ringEdges?{closed:true,flips:new Uint8Array(fills.length)}:fastPatchClosedOrient(data,fills);
       const posWritten=new Uint8Array(boundaryVertCount);
       const cellDefsList=[],aliasTasksList=[],indicesList=[],renderIndicesList=[],faceRanges=[],cellRanges=new Array(fills.length),uvList=patchUV?[]:null,virtualEdges=[];
       const addAlias=(ci,v,u,w)=>{
@@ -82666,7 +82598,21 @@ state.pending = false; }
         cellRanges[fi]=[firstVert,nextVert-firstVert];
       }
       const vertexCount=nextVert,triangleCount=indicesList.length/3,aliasCount=aliasTasksList.length/4,gpuCellCount=cellDefsList.length/8;
-      const patchHardEdges=mode==='cad'?fastPatchComputeHardEdges(data,fills,edgeMap,edgeSubdivs,edgeVert):new Uint32Array(0);
+      const ringCreases=()=>{
+        const out=[];
+        for(const id of ringEdges){
+          const e=edgeMap.get(id);
+          for(let k=0;k<edgeSubdivs[e];k++){
+            const a=edgeVert(e,false,k),b=edgeVert(e,false,k+1);
+            out.push([Math.min(a,b),Math.max(a,b)]);
+          }
+        }
+        out.sort((a,b)=>a[0]-b[0]||a[1]-b[1]);
+        const pairs=new Uint32Array(2*out.length);
+        for(let j=0;j<out.length;j++){pairs[2*j]=out[j][0];pairs[2*j+1]=out[j][1];}
+        return pairs;
+      };
+      const patchHardEdges=mode!=='cad'?new Uint32Array(0):ringEdges?ringCreases():fastPatchComputeHardEdges(data,fills,edgeMap,edgeSubdivs,edgeVert);
       const indices=Uint32Array.from(indicesList),renderIndices=Uint32Array.from(renderIndicesList);
       // Build unique edges (lines) + exact static cage boundary masks (wireMasks[0]=1 for native Solid+Isoparms & Solid+Wire)
       let uniqueEdges,lines,triWireFlags,wireMasks,lineStream,cageSubEdgeRefs;
@@ -83471,7 +83417,9 @@ state.pending = false; }
       const reqSubdiv=patchMode==='organic'?Math.max(1,Math.min(FAST_PATCH_MAX_SUBDIV,Math.round(subdiv||6))):0;
       const useAnalyticNormals=patchMode==='organic';
       const patchUV=n.type==='spline_patch'?frameNodePatchUV(n,resolvedCells):null;
-      const compiled=compileFastPatchTopology(data,resolvedCells,{mode:patchMode,subdiv:reqSubdiv,lodScale:1,patchUV});
+      const compiled=compileFastPatchTopology(data,resolvedCells,{mode:patchMode,subdiv:reqSubdiv,lodScale:1,patchUV,
+        ringEdges:resolvedCells.ringHardEdges});
+      delete resolvedCells.ringHardEdges;
       const d=gpu.device;
       const cageVerts=new Float32Array(compiled.cageVertIds.length*4);
       const cageEdges=new Float32Array(compiled.cageEdgeIds.length*(patchMode==='organic'?8+FAST_RMF_N:8));
@@ -83551,7 +83499,7 @@ state.pending = false; }
       const publishMaterials=await prepareSplineMaterials(n,oldPre,next);
       const display=splineDisplays.get(n.nativeHash);
       if(display)await markSplineSurface(n.nativeHash,display,current,next);
-      if(scene!==space||!current()){disposeMesh(next);return false;}
+      if(scene!==space||!current(true)){disposeMesh(next);return false;}
       const old=scene.meshes.find(m=>m.hashId===n.nativeHash&&!m.replicaMatrix);
       next.version=(old?.version||0)+1;
       publishMaterials?.();
@@ -84112,7 +84060,7 @@ return splinePipelinePromise;
       return null;
     }
     function sampledDisplaySegment(data,id,key,patchInfo=null){
-      const old=splineSampleCache.get(key);if(old)return old.samples;
+      const old=key!=null&&splineSampleCache.get(key);if(old)return old.samples;
       let samples;
       if(patchInfo!==null&&patchInfo!==undefined){
         const e=data.segments[id];
@@ -84127,6 +84075,7 @@ return splinePipelinePromise;
       }else{
         samples=FrameSpline.K().sampleSplineSegment(data,id);
       }
+      if(key==null)return samples;
       const bytes=samples.length*128+key.length*2;
       splineSampleCache.set(key,{samples,bytes});splineSampleBytes+=bytes;
       while(splineSampleBytes>8*1024*1024&&splineSampleCache.size){const [k,value]=splineSampleCache.entries().next().value;splineSampleBytes-=value.bytes;splineSampleCache.delete(k);}
@@ -84872,7 +84821,10 @@ return splinePipelinePromise;
         await markSplineSurface(hash, prior, valid);
         return valid();
       }
-      const topology = parameters?Symbol():frameValueKey([
+      // A full cage can dwarf the 8 MiB sample cache. Stream its first
+      // display without inserting and immediately evicting every segment.
+      const bulkPatch=!prior&&patchInfo&&data.sequences.length>=1000;
+      const topology = parameters||bulkPatch?Symbol():frameValueKey([
           Object.keys(data.vertices),
           Object.entries(data.segments).map(([id, e]) =>
               [
@@ -84880,7 +84832,7 @@ return splinePipelinePromise;
             ]),
           data.freeHandles
         ]);
-      const edgeKeys = parameters?new Map():new Map(Object.entries(data.segments).map(
+      const edgeKeys = parameters||bulkPatch?new Map():new Map(Object.entries(data.segments).map(
           ([id, e]) => [id, frameSplineSegmentKey(data, e, patchInfo)]
         ));
       if (prior?.topology === topology) {
@@ -84898,7 +84850,23 @@ return splinePipelinePromise;
           refreshSplineSelection(hash, FrameSpline.selection());
         return true;
       }
-      const K = FrameSpline.K(), lines = [], control = [], handles = [], samples = new Map(),
+      // An identity child and its patch can use the same freshly sampled
+      // controls. Mutable display buffers, ranges and selections remain private.
+      const shared=bulkPatch&&generated&&patchInfo.mode==='cad'&&patchInfo.edgeMap&&
+        splineDisplayLookup.get(data).find(d=>d.unboundCAD===data);
+      let display;
+      if(shared){
+        const {controlKeys,keyIndex,incident,freeOffsets,vertexOffsets,handleOffsets,count,controlCount,handleCount}=shared;
+        const ranges=new Map();
+        for(const [id,r] of shared.ranges)ranges.set(id,{...r});
+        display={hash,data,topology,parameters,patchKey,edgeKeys,incident,freeOffsets,
+          samples:new Map(shared.samples),ranges,vertexOffsets,handleOffsets,controlKeys,keyIndex,
+          pointFlags:Uint32Array.from(controlKeys,k=>/^(h:|free:)/.test(k)?12:0),generated,buffers:[],
+          min:shared.min.slice(),max:shared.max.slice(),count,controlCount,handleCount,
+          selection:new Set(),groups:[],visible:true,lineValues:shared.lineValues.slice(),
+          controlValues:shared.controlValues.slice(),handleValues:shared.handleValues.slice()};
+      }else{
+      const lines = [], control = [], handles = [], samples = new Map(),
         ranges = new Map(), vertexOffsets = new Map(), handleOffsets = new Map(),
         controlKeys = [], freeOffsets = new Map(), min = [Infinity, Infinity, Infinity],
         max = [-Infinity, -Infinity, -Infinity];
@@ -84954,10 +84922,11 @@ return splinePipelinePromise;
         incident.get(e.a).push(id);
         incident.get(e.b).push(id);
       }
-      const display = {
+      display = {
         hash,
         data,
         topology,
+        unboundCAD:bulkPatch&&patchInfo.mode==='cad'&&!patchInfo.edgeMap?data:null,
         parameters,
         patchKey,
         edgeKeys,
@@ -84979,8 +84948,12 @@ return splinePipelinePromise;
         handleCount: handles.length / 3,
         selection: new Set(),
         groups: [],
-        visible: true
+        visible: true,
+        lineValues:Float32Array.from(lines),
+        controlValues:Float32Array.from(control),
+        handleValues:Float32Array.from(handles)
       };
+      }
       const make = (label, array) => {
         const b = makeGPUBuffer(gpu.device,
           {
@@ -85000,9 +84973,6 @@ return splinePipelinePromise;
         return buffer;
       };
       try {
-        display.lineValues = Float32Array.from(lines);
-        display.controlValues = Float32Array.from(control);
-        display.handleValues = Float32Array.from(handles);
         display.lines = make('spline sampled cage', display.lineValues);
         display.controls = make('spline control vertices', display.controlValues);
         display.handles = make('spline handle lines', display.handleValues);
@@ -85056,6 +85026,7 @@ return splinePipelinePromise;
       const patchInfo = displayPatchInfo(hash, d.generated, data, segments);
       d.patchKey = patchInfo?.key ?? null;
       splineDisplayLookup.set(d, data);
+      d.unboundCAD=null;
       d.wireVersion = (d.wireVersion || 0) + 1;
       const queue = renderer.device.queue, vertices = new Set(affectedVertices),
         bulk = (segments.size ?? segments.length) >= 256 && (segments.size ?? segments.length) >= d.ranges.size / 4;

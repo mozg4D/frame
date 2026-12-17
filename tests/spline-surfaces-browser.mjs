@@ -346,6 +346,32 @@ const {planarExtrudeChecks} = (() => {
   await timed('Large Text repeated generation',limit,()=>call('scene.update',{id:source.hash,params:{text:text+'Frame O8B'}}));
   if(benchmark){await call('scene.new');return{pass:true,checks,timings,frames,segments:source.spline.segments};}
   const denseBefore=await mesh(owner.hash);await timed('Dense negative Extrude Make Editable',5000,()=>call('scene.convert',{id:owner.hash}));const densePatch=await state(owner.hash),denseAfter=await mesh(owner.hash);check('Dense Make Editable restores complete ordinary cage and signed volume',densePatch.type==='spline_patch'&&!densePatch.evaluation.report.diagnostics.directPlanar&&Math.abs(denseAfter.signedVolume/denseBefore.signedVolume-1)<.002,densePatch.evaluation.report);
+  check('Matching rings enter the editable fast path',densePatch.evaluation.report.diagnostics.translatedRings===true);
+  const denseSaved=await call('scene.export',{includeData:true});
+  await timed('Reopen the dense editable cage',5000,()=>call('scene.open',{name:'dense.hash',base64:denseSaved.base64}));
+  const live=await state(owner.hash),restored=await mesh(owner.hash);
+  check('Dense editable HASH retains cap holes and orientation',restored.finite&&restored.indicesValid&&
+    restored.triangles===denseAfter.triangles&&Math.abs(restored.signedVolume/denseAfter.signedVolume-1)<1e-6);
+  const sourceId=live.sources[0],editable=(await call('spline.inspect',{id:sourceId})).data;
+  const changed=await page.evaluate(d=>{
+    const K=FrameSpline.K(),plan=K.translatedRingCells(d);
+    const e=d.segments[d.sequences.find(q=>q.closed).segments[0]],p=d.vertices[e.a];
+    const initial=plan?.fills.length;
+    p[2]+=1;
+    const deformed=K.translatedRingCells(d);
+    p[2]-=1;e.boundary=true;
+    return initial>1000&&deformed===null&&K.translatedRingCells(d)===null;
+  },editable);
+  check('Moving one station or marking a partial Border rejects ring reuse',changed);
+  const vertex=Object.keys(editable.vertices)[0];
+  await call('scene.select',{ids:[sourceId],mode:'vertex',components:[vertex]});
+  const pos=await page.evaluate(()=>frameEngine.transformState.position[2]);
+  await call('transform.set',{channel:'position',axis:2,value:pos+.5,coordinates:'world'});
+  const edited=await state(owner.hash),moved=await mesh(owner.hash);
+  check('A real control edit rebuilds a general patch',!edited.buildError&&!edited.evaluation.report.diagnostics.translatedRings&&
+    moved.finite&&moved.indicesValid&&Math.abs(moved.signedVolume-denseAfter.signedVolume)>1e-5);
+  await call('edit.history',{action:'undo'});
+  check('Undo restores the dense editable cage',Math.abs((await mesh(owner.hash)).signedVolume/denseAfter.signedVolume-1)<1e-6);
   // The source controls remain ordinary native splines after conversion and HASH.
   await call('scene.new');const small=await call('scene.create',{type:'text',params:{text:'O8B'}}),ex=await call('scene.create',{type:'extrude',inputs:[small.hash],params:{offset:10}}),before=await mesh(ex.hash);
   check('Small planar Extrude displays cap-connecting rails',await page.evaluate(id=>Object.values(frameEngine.splineDisplays.get(id).data.segments).some(e=>e.a.startsWith('bottom:')&&e.b.startsWith('top:')),ex.hash));
@@ -2380,6 +2406,93 @@ async function splineCursorZoomChecks(page) {
     return {pass:true,checks};
   }catch(error){return {pass:false,checks,error:error.stack};}
 }
+async function symmetricSweepChecks(page){
+  const checks=[],check=(name,ok,detail)=>{assert.ok(ok,name+' '+JSON.stringify(detail));checks.push({name,pass:true});};
+  const call=(name,args={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]);
+  try{
+    await call('scene.new');
+    const result=await page.evaluate(()=>{
+      const K=FrameSpline.K();
+      function chain(points,closed=false){
+        const d=K.createSplineData(),q=K.addSplineSequence(d,closed),ids=points.map(p=>K.addSplineVertex(d,p));
+        for(let j=1;j<ids.length+Number(closed);j++)K.addSplineSegment(d,q,ids[j-1],ids[j%ids.length]);
+        return d;
+      }
+      function reverse(data){
+        const d=structuredClone(data);
+        for(const q of d.sequences){
+          q.segments.reverse();
+          for(const id of q.segments){
+            const e=d.segments[id];[e.a,e.b]=[e.b,e.a];[e.ha,e.hb]=[e.hb,e.ha];
+          }
+          q.first=d.segments[q.segments[0]].a;
+        }
+        d.segments=Object.fromEntries(Object.entries(d.segments).reverse());
+        return d;
+      }
+      const digest=d=>Object.values(d.segments).map(e=>{
+        const cp=K.segmentPoints(d,e.id).map(p=>p.map(x=>Math.round(x*1e7)).join(','));
+        return [cp.join('/'),cp.reverse().join('/')].sort()[0]+' '+!!e.boundary+' '+e.approximation.angle;
+      }).sort().join('|');
+      const a=chain([[0,0,0],[2,0,0]]),b=chain([[0,0,0],[0,10,0],[10,10,0]]);
+      const c=chain([[0,0,0],[10,10,0]]),arc=Object.values(c.segments)[0],handle=40*(Math.SQRT2-1)/3;
+      arc.ha=[0,handle,0];arc.hb=[-handle,0,0];
+      const spatial=chain([[0,0,0],[0,0,20],[6,-7,38],[12,25,67]]);
+      const r=chain([[-3,-1,0],[2,-2,0],[4,1,0],[1,4,0],[-3,2,0]],true);
+      const circle=K.primitive('circle',{diameter:4}),loop=K.primitive('circle',{diameter:40});
+      const build=(a,b,movement='tangent')=>K.generate('sweep',[a,b],{movement});
+      const failures=[];
+      for(const [j,[u,v]] of [[a,b],[a,c],[b,spatial],[r,spatial],[circle,loop],[circle,b]].entries()){
+        for(const mode of ['tangent','parallel']){
+          const base=digest(build(u,v,mode));
+          for(const [x,y] of [[v,u],[reverse(u),v],[u,reverse(v)],[reverse(v),reverse(u)]]){
+            if(base!==digest(build(x,y,mode)))failures.push([j,mode]);
+          }
+        }
+      }
+      const corner=build(a,b),curve=build(a,c);
+      const has=(d,p)=>Object.values(d.vertices).some(v=>Math.hypot(...p.map((x,i)=>x-v[i]))<1e-8);
+      const inside=Object.values(curve.segments).map(e=>K.segmentPoints(curve,e.id)).find(cp=>cp[0][0]===2&&cp[3][0]===10);
+      const error=Math.max(...Array.from({length:101},(_,i)=>{
+        const [x,y]=K.cubicPoint(inside,i/100);return Math.abs(Math.hypot(x-10,y)-8);
+      }));
+      return {r,spatial,failures,error,miter:has(corner,[2,8,0])&&has(corner,[10,8,0]),
+        parallel:has(build(a,b,'parallel'),[2,10,0])};
+    });
+    check('Swap and reverse reproduce the same cubic rails for open, spatial and closed inputs',!result.failures.length,result.failures);
+    check('The inside outline meets both offsets at the miter',result.miter&&result.parallel);
+    check('A circular bend retains its offset along the cubic',result.error<.003,result.error);
+    const make=async data=>{
+      const o=await call('scene.create',{type:'spline'});
+      await call('spline.replace',{id:o.hash,data});return o.hash;
+    };
+    const first=await make(result.r),second=await make(result.spatial);
+    const owner=await call('scene.create',{type:'sweep',inputs:[first,second]});
+    const read=()=>page.evaluate(id=>{
+      const fp=frameEngine.scene.meshes.find(m=>m.hashId===id)?.fastPatch;
+      return fp?Object.keys(fp.data.segments).map(id=>FrameSpline.K().segmentPoints(fp.data,id)):null;
+    },owner.hash);
+    const before=await read();check('Asymmetric section on a spatial rail publishes a GPU patch',before?.length>0);
+    for(const id of [first,second,owner.hash]){
+      await call('scene.select',{ids:[id],mode:'object'});
+      await call('view.set',{pivot:true});
+      await call('transform.set',{channel:'position',axis:0,value:113});
+      await call('transform.set',{channel:'rotation',axis:1,value:31});
+      await call('view.set',{pivot:false});
+      await call('spline.rebuild',{id:owner.hash});
+      assert.deepEqual(await read(),before);
+    }
+    check('Moving and rotating each pivot leaves every rebuilt Sweep control unchanged',true);
+    const a=await call('diagnostics.mesh',{id:owner.hash,geometry:true});
+    const swapped=await call('scene.create',{type:'sweep',inputs:[await make(result.spatial),await make(result.r)]});
+    const b=await call('diagnostics.mesh',{id:swapped.hash,geometry:true});
+    check('Swapping inputs publishes a finite mesh with matching volume and tessellation',a.finite&&b.finite&&
+      a.indicesValid&&b.indicesValid&&a.triangles===b.triangles&&Math.abs(a.signedVolume-b.signedVolume)<1e-4,
+      {triangles:[a.triangles,b.triangles],volumes:[a.signedVolume,b.signedVolume]});
+    return {pass:true,checks};
+  }catch(e){return {pass:false,checks,error:e.stack};}
+}
+
 async function curvedTextSweepChecks(page) {
   const checks=[],call=(name,args={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]);
   const check=(name,ok,detail)=>{assert.ok(ok,name+' '+JSON.stringify(detail));checks.push({name,pass:true});};
@@ -2435,6 +2548,20 @@ async function curvedTextSweepChecks(page) {
       return error;
     },id);
     check('Sweep preserves section proportions between stations',residual<1e-6,{residual});
+    const alignment=await page.evaluate(id=>{
+      const {data}=frameEngine.scene.meshes.find(m=>m.hashId===id).fastPatch;
+      let min=1,count=0;
+      for(const q of data.sequences){
+        if(!q.segments.length||data.segments[q.segments[0]].approximation.angle!==10)continue;
+        for(let j=1;j<q.segments.length;j++){
+          const a=data.segments[q.segments[j-1]].hb,b=data.segments[q.segments[j]].ha;
+          min=Math.min(min,-a.reduce((s,x,k)=>s+x*b[k],0)/(Math.hypot(...a)*Math.hypot(...b)));
+          count++;
+        }
+      }
+      return {min,count};
+    },id);
+    check('Smooth input joints retain aligned tangents on every offset',alignment.count>0&&alignment.min>1-1e-8,alignment);
     const folded=rails.filter(r=>!(r.start>=0&&r.start<=1&&r.end>=0&&r.end<=1));
     check('Offset rails retain path accuracy without folding back',rails.length>0&&!folded.length&&rails.every(r=>r.subdiv<18),folded);
     await call('scene.convert',{id});
@@ -2457,6 +2584,7 @@ async function curvedTextSweepChecks(page) {
 
 export const splineSurfacesBrowserStages = [
   {id: "splineCursorZoom", run: splineCursorZoomChecks, isolated: true},
+  {id: "symmetricSweep", run: symmetricSweepChecks, isolated: true},
   {id: "curvedTextSweep", run: curvedTextSweepChecks, isolated: true},
   {id: "splineTopologyBrowser", run: splineTopologyBrowserChecks},
   {id: "splineDisplaySamples", run: (page) => splineDisplaySampleChecks(page, {expectReuse: true})},
