@@ -47,6 +47,12 @@ struct MeshImportResult {
 // STL (Binary & ASCII) — Frame contract: Z-up <-> Y-up, exact vertex weld, 44° crease normals
 // =============================================================================
 
+// Both entry points decode into caller-owned staging vectors. Discard them on
+// failure. Scene import requires complete files, web preview accepts partial ASCII.
+enum class StlPolicy { CompleteFile, WebImport };
+bool decodeStlGeometry(std::span<const u8> bytes, f64 mmToSceneScale, StlPolicy policy,
+                       std::vector<Vec3f>& positions, std::vector<u32>& indices, std::string* outError);
+
 bool importStlBytes(std::span<const u8> bytes,
                     const std::string& meshName,
                     SceneStore& scene,

@@ -231,6 +231,9 @@ void extendImportedMeshAliases(SceneStore& scene, EntityId owner,
                                size_t beforeVertexCount, std::span<const u32> beforeIndices,
                                const CanonicalMesh& after, std::span<const u32> afterVertexToBefore);
 
+// The public physics.inspect and HASH records use the same millimetre-based configuration.
+FrameValue physicsConfig(const SceneStore& scene, EntityId owner, const SplinePhysicsTag& tag, f64 sceneToMmScale);
+
 // Exports a native SceneStore + CanonicalMesh list into a canonical binary HASH v1 byte stream.
 bool exportSceneToHash(const SceneStore& scene,
                        std::span<const CanonicalMesh> meshes,

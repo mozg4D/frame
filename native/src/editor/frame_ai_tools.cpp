@@ -658,6 +658,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             if (parentArg && parentArg->isValid() && !scene.isAlive(*parentArg)) {
                 return {false, "Parent entity not alive"};
             }
+            const bool profileGenerator = t == "extrude" || t == "lathe" || t == "sweep";
             const auto* inputs = CommandBus::getArg<std::vector<EntityId>>(args, "inputs");
             if (inputs && !inputs->empty()) {
                 for (EntityId inp : *inputs) {
@@ -666,7 +667,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                         return {false, "Parent/input would create a hierarchy cycle"};
                     }
                 }
-                scene.setSelection(*inputs);
+                if (!profileGenerator) scene.setSelection(*inputs);
             }
 
             CommandResult res{};
@@ -726,12 +727,9 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 std::string mStr;
                 if (extractJsonStringField(pView, "mode", mStr)) a["mode"] = mStr;
                 res = bus.dispatch("cad.createSplinePatch", a);
-            } else if (t == "extrude") {
-                res = bus.dispatch("cad.createExtrude", {});
-            } else if (t == "lathe") {
-                res = bus.dispatch("cad.createLathe", {});
-            } else if (t == "sweep") {
-                res = bus.dispatch("cad.createSweep", {});
+            } else if (profileGenerator) {
+                const char* command = t == "extrude" ? "cad.createExtrude" : t == "lathe" ? "cad.createLathe" : "cad.createSweep";
+                res = bus.dispatch(command, {{"inputs", inputs ? *inputs : std::vector<EntityId>{}}});
             } else if (t == "boolean") {
                 res = bus.dispatch("cad.createBoolean", {});
             } else if (t == "unite") {
@@ -842,7 +840,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 }
                 // Ensure every explicit input is owned by the created generator (preserving inputs order).
                 if (inputs && !inputs->empty() &&
-                    (t == "extrude" || t == "lathe" || t == "sweep" || t == "boolean" || t == "unite" ||
+                    (t == "boolean" || t == "unite" ||
                      t == "symmetry" || t == "cloner" || t == "splinepatch" || t == "spline_patch" ||
                      t == "patch" || t == "spline patch")) {
                     for (EntityId inp : *inputs) {
@@ -868,7 +866,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     << ",\"hash\":" << jsonEscapeStr(hx)
                     << ",\"guid\":" << jsonEscapeStr(hx)
                     << ",\"name\":" << jsonEscapeStr(scene.names()[sl])
-                    << ",\"type\":" << jsonEscapeStr(entityKindBadge(scene.kinds()[sl]));
+                    << ",\"type\":" << jsonEscapeStr(canonicalObjectType(scene, eid));
                 if (meshes && mi < meshes->size()) {
                     const auto& cm = (*meshes)[mi];
                     oss << ",\"mesh\":{\"vertices\":" << cm.positions.size()
@@ -1361,7 +1359,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     << ",\"guid\":" << jsonEscapeStr(hashHex)
                     << ",\"name\":" << jsonEscapeStr(scene.names()[i])
                     << ",\"kind\":" << jsonEscapeStr(entityKindBadge(scene.kinds()[i]))
-                    << ",\"type\":" << jsonEscapeStr(entityKindBadge(scene.kinds()[i]))
+                    << ",\"type\":" << jsonEscapeStr(canonicalObjectType(scene, eid))
                     << ",\"parent\":" << (pSlot != kInvalidU32 ? jsonEscapeStr(scene.guids()[pSlot].toHex()) : "null")
                     << ",\"visible\":" << ((scene.flags()[i] & kEntityVisible) ? "true" : "false")
                     << ",\"enabled\":" << ((scene.flags()[i] & kEntityEnabled) ? "true" : "false")
@@ -1799,7 +1797,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                                 ",\"hash\":" + jsonEscapeStr(hx) +
                                 ",\"guid\":" + jsonEscapeStr(hx) +
                                 ",\"name\":" + jsonEscapeStr(scene.names()[sl]) +
-                                ",\"type\":" + jsonEscapeStr(entityKindBadge(scene.kinds()[sl])) + "}";
+                                ",\"type\":" + jsonEscapeStr(canonicalObjectType(scene, eid)) + "}";
                 }
             }
             return r;

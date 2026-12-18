@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <fstream>
 #include <iomanip>
 #include <limits>
@@ -144,15 +145,6 @@ struct ExactVec3Key {
     u32 x, y, z;
     bool operator==(const ExactVec3Key&) const = default;
 };
-struct ExactVec3KeyHash {
-    size_t operator()(const ExactVec3Key& k) const noexcept {
-        u64 h = static_cast<u64>(k.x) * 0x9e3779b97f4a7c15ull;
-        h ^= static_cast<u64>(k.y) * 0xbf58476d1ce4e5b9ull + (h << 6) + (h >> 2);
-        h ^= static_cast<u64>(k.z) * 0x94d049bb133111ebull + (h << 6) + (h >> 2);
-        return static_cast<size_t>(h);
-    }
-};
-
 ExactVec3Key makeExactPosKey(Vec3f p) {
     // Normalize -0.0f -> +0.0f so coincident vertices hash identically without tolerance chaining
     if (p.x == 0.0f) p.x = 0.0f;
@@ -273,52 +265,127 @@ bool parseMtlFile(const std::filesystem::path& mtlPath,
 // STL Import / Export
 // =============================================================================
 
-bool importStlBytes(std::span<const u8> bytes,
-                    const std::string& meshName,
-                    SceneStore& scene,
-                    std::vector<CanonicalMesh>& meshes,
-                    JobSystem& jobs,
-                    MeshImportResult& outResult,
-                    bool merge,
-                    f64 mmToSceneScale,
-                    std::string* outError) {
-    return checkedImport([&]() -> bool {
-    outResult = MeshImportResult{};
+bool decodeStlGeometry(std::span<const u8> bytes, f64 mmToSceneScale, StlPolicy policy,
+                       std::vector<Vec3f>& positions, std::vector<u32>& indices, std::string* outError) {
+    positions.clear();
+    indices.clear();
+    const bool strict = policy == StlPolicy::CompleteFile;
     if (!std::isfinite(mmToSceneScale)) { if (outError) *outError = "Non-finite STL scale"; return false; }
     if (bytes.size() < 15) {
-        if (outError) *outError = "STL buffer too small";
+        if (outError) *outError = "STL file is too short.";
         return false;
     }
 
-    // Binary STL check: exact size match (84 + triCount * 50)
+    // Binary STL check: exact size match (84 + triCount * 50), or padded binary when header is not ASCII `solid ... facet`
+    auto looksLikeAsciiStlHeader = [](std::span<const u8> b) -> bool {
+        const size_t n = std::min<size_t>(256u, b.size());
+        auto isWs = [](u8 c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f'; };
+        auto isWord = [](u8 c) {
+            return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+        };
+        auto ieq = [&](size_t pos, const char* lit, size_t len) {
+            if (pos + len > n) return false;
+            for (size_t i = 0; i < len; ++i) {
+                u8 c = b[pos + i];
+                if (c >= 'A' && c <= 'Z') c = static_cast<u8>(c + 32u);
+                if (c != static_cast<u8>(lit[i])) return false;
+            }
+            return true;
+        };
+        size_t i = 0u;
+        while (i < n && isWs(b[i])) ++i;
+        if (!ieq(i, "solid", 5u) || (i + 5u < n && isWord(b[i + 5u]))) return false;
+        for (size_t j = i + 5u; j + 5u <= n; ++j) {
+            if (!isWord(b[j - 1u]) && ieq(j, "facet", 5u) && (j + 5u == n || !isWord(b[j + 5u]))) return true;
+        }
+        return false;
+    };
+
     bool isBinary = false;
     u32 binaryTriCount = 0;
     if (bytes.size() >= 84) {
         std::memcpy(&binaryTriCount, bytes.data() + 80, 4);
         const u64 expected = 84ull + static_cast<u64>(binaryTriCount) * 50ull;
-        if (expected == bytes.size() && binaryTriCount > 0) {
+        if (expected == bytes.size()) {
+            isBinary = true;
+        } else if (binaryTriCount > 0 && expected < bytes.size() && !looksLikeAsciiStlHeader(bytes)) {
             isBinary = true;
         }
     }
 
-    CanonicalMesh cm{};
-    cm.name = meshName.empty() ? "STL_Mesh" : meshName;
-    std::unordered_map<ExactVec3Key, u32, ExactVec3KeyHash> vertWeld;
+    if (isBinary && !binaryTriCount) {
+        if (outError) *outError = "STL contains no triangles.";
+        return false;
+    }
+    // Flat open-addressed Float32 bit-exact weld table (zero per-vertex heap node allocations)
+    struct FlatPosWeldTable {
+        std::vector<u32> slots; // 0 = empty, else vertIndex + 1
+        size_t mask = 0;
+
+        void init(size_t expectedVerts) {
+            size_t cap = 64u;
+            const size_t target = std::max<size_t>(64u, expectedVerts * 2u);
+            while (cap < target) cap <<= 1u;
+            slots.assign(cap, 0u);
+            mask = cap - 1u;
+        }
+
+        static u32 hashBits(u32 x, u32 y, u32 z) {
+            u32 h = (x * 0x8da6b343u) ^ (y * 0xd8163841u) ^ (z * 0xcb1ab31fu);
+            h = (h ^ (h >> 16)) * 0x85ebca6bu;
+            return h ^ (h >> 13);
+        }
+
+        void grow(const std::vector<Vec3f>& positions) {
+            const size_t newCap = slots.empty() ? 64u : (slots.size() * 2u);
+            slots.assign(newCap, 0u);
+            mask = newCap - 1u;
+            for (u32 idx = 0; idx < static_cast<u32>(positions.size()); ++idx) {
+                const ExactVec3Key k = makeExactPosKey(positions[idx]);
+                size_t s = hashBits(k.x, k.y, k.z) & mask;
+                while (slots[s] != 0u) s = (s + 1u) & mask;
+                slots[s] = idx + 1u;
+            }
+        }
+
+        u32 findOrInsert(Vec3f p, std::vector<Vec3f>& positions) {
+            if (p.x == 0.0f) p.x = 0.0f;
+            if (p.y == 0.0f) p.y = 0.0f;
+            if (p.z == 0.0f) p.z = 0.0f;
+            if ((positions.size() + 1u) * 10u >= slots.size() * 7u) {
+                grow(positions);
+            }
+            const auto k = makeExactPosKey(p);
+            size_t s = hashBits(k.x, k.y, k.z) & mask;
+            while (true) {
+                const u32 entry = slots[s];
+                if (entry == 0u) {
+                    const u32 id = static_cast<u32>(positions.size());
+                    positions.push_back(p);
+                    slots[s] = id + 1u;
+                    return id;
+                }
+                const u32 idx = entry - 1u;
+                const auto cur = makeExactPosKey(positions[idx]);
+                if (cur == k) return idx;
+                s = (s + 1u) & mask;
+            }
+        }
+    } vertWeld;
+    vertWeld.init(isBinary ? binaryTriCount : 256u);
 
     auto addWeldedVert = [&](f32 sx, f32 sy, f32 sz) -> u32 {
         // Frame contract: STL Z-up -> Frame Y-up: (x, y, z)_stl -> (x, z, -y)_frame
         Vec3f p{};
-        if (!scaledPosition(sx, sz, -sy, mmToSceneScale, p) || cm.positions.size() >= kInvalidU32) return kInvalidU32;
-        const ExactVec3Key key = makeExactPosKey(p);
-        auto [it, inserted] = vertWeld.emplace(key, static_cast<u32>(cm.positions.size()));
-        if (inserted) cm.positions.push_back(p);
-        return it->second;
+        if (positions.size() >= kInvalidU32) return kInvalidU32;
+        if (mmToSceneScale == 1.0) p = {sx, sz, -sy};
+        else if (!scaledPosition(sx, sz, -sy, mmToSceneScale, p)) return kInvalidU32;
+        return vertWeld.findOrInsert(p, positions);
     };
 
     if (isBinary) {
-        cm.positions.reserve(binaryTriCount);
-        cm.indices.reserve(static_cast<size_t>(binaryTriCount) * 3u);
-        vertWeld.reserve(binaryTriCount);
+        positions.reserve(binaryTriCount);
+        indices.reserve(static_cast<size_t>(binaryTriCount) * 3u);
         const u8* ptr = bytes.data() + 84;
         for (u32 t = 0; t < binaryTriCount; ++t) {
             // Skip 12-byte STL stored normal (Frame contract: stored STL normals are not authoritative!)
@@ -327,7 +394,12 @@ bool importStlBytes(std::span<const u8> bytes,
             ptr += 50;
             bool finite = true;
             for (f32 f : v) if (!std::isfinite(f)) { finite = false; break; }
-            if (!finite) { if (outError) *outError = "Non-finite STL vertex"; return false; }
+            if (!finite) {
+                // As in convertBinarySTL, small web imports skip a bad facet.
+                if (!strict && binaryTriCount < 8192u) continue;
+                if (outError) *outError = "STL contains a NaN or infinite coordinate.";
+                return false;
+            }
             const u32 i0 = addWeldedVert(v[0], v[1], v[2]);
             const u32 i1 = addWeldedVert(v[3], v[4], v[5]);
             const u32 i2 = addWeldedVert(v[6], v[7], v[8]);
@@ -335,12 +407,12 @@ bool importStlBytes(std::span<const u8> bytes,
                 if (outError) *outError = "STL coordinate or index exceeds storage range";
                 return false;
             }
-            if (i0 == i1 || i1 == i2 || i2 == i0) continue;
-            cm.indices.push_back(i0);
-            cm.indices.push_back(i1);
-            cm.indices.push_back(i2);
+            if (strict && (i0 == i1 || i1 == i2 || i2 == i0)) continue;
+            indices.push_back(i0);
+            indices.push_back(i1);
+            indices.push_back(i2);
         }
-    } else {
+    } else if (strict) {
         // A facet is published only after its complete grammar has been read.
         std::istringstream iss(std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
         std::string tok, tail;
@@ -367,17 +439,92 @@ bool importStlBytes(std::span<const u8> bytes,
                 }
                 if (!token("endloop") || !token("endfacet")) return malformed();
                 if (tri[0] != tri[1] && tri[1] != tri[2] && tri[0] != tri[2])
-                    cm.indices.insert(cm.indices.end(), tri, tri + 3);
+                    indices.insert(indices.end(), tri, tri + 3);
             }
             if (!ended) return malformed();
         }
         if (!haveSolid) return malformed();
+    } else {
+        // The PWA can recover unwrapped ASCII vertex triples. Match its decimal
+        // grammar (including exponents) without copying the entire source.
+        const auto ws = [](u8 c) { return c == ' ' || (c >= 9 && c <= 13); };
+        const auto digit = [](u8 c) { return c >= '0' && c <= '9'; };
+        const auto word = [&](u8 c) { return digit(c) || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'; };
+        const size_t n = bytes.size();
+        auto number = [&](size_t& i, f32& value) {
+            if (i >= n || !ws(bytes[i])) return false;
+            while (i < n && ws(bytes[i])) ++i;
+            const size_t start = i;
+            if (i < n && (bytes[i] == '+' || bytes[i] == '-')) ++i;
+            size_t before = i;
+            while (i < n && digit(bytes[i])) ++i;
+            bool any = i > before;
+            if (i < n && bytes[i] == '.') {
+                before = ++i;
+                while (i < n && digit(bytes[i])) ++i;
+                any |= i > before;
+            }
+            if (!any) return false;
+            if (i < n && (bytes[i] == 'E' || bytes[i] == 'e')) {
+                size_t end = i + 1;
+                if (end < n && (bytes[end] == '+' || bytes[end] == '-')) ++end;
+                if (end < n && digit(bytes[end])) {
+                    while (end < n && digit(bytes[end])) ++end;
+                    i = end;
+                }
+            }
+            const auto* data = reinterpret_cast<const char*>(bytes.data() + start);
+            const std::string token(data, i - start);
+            value = static_cast<f32>(std::strtod(token.c_str(), nullptr));
+            return true;
+        };
+        Vec3f tri[3]{};
+        size_t count = 0;
+        for (size_t pos = 0; pos + 6 < n; ++pos) {
+            if (pos && word(bytes[pos - 1])) continue;
+            size_t i = pos;
+            for (char c : std::string_view("vertex")) {
+                if ((bytes[i] | 32) != c) break;
+                ++i;
+            }
+            auto& p = tri[count];
+            if (i != pos + 6 || !number(i, p.x) || !number(i, p.y) || !number(i, p.z)) continue;
+            pos = i - 1;
+            if (++count != 3) continue;
+            count = 0;
+            bool finite = true;
+            for (auto v : tri) finite &= std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+            if (!finite) continue;
+            for (auto v : tri) {
+                const auto id = addWeldedVert(v.x, v.y, v.z);
+                if (id == kInvalidU32) { if (outError) *outError = "STL vertex out of range"; return false; }
+                indices.push_back(id);
+            }
+        }
     }
 
-    if (cm.indices.size() < 3) {
-        if (outError) *outError = "STL contains no valid triangles";
+    if (indices.size() < 3) {
+        if (outError) *outError = isBinary ? "STL contains no valid triangles." : "Invalid STL: no valid triangles found.";
         return false;
     }
+
+    return true;
+}
+
+bool importStlBytes(std::span<const u8> bytes,
+                    const std::string& meshName,
+                    SceneStore& scene,
+                    std::vector<CanonicalMesh>& meshes,
+                    JobSystem& jobs,
+                    MeshImportResult& outResult,
+                    bool merge,
+                    f64 mmToSceneScale,
+                    std::string* outError) {
+    return checkedImport([&]() -> bool {
+    outResult = MeshImportResult{};
+    CanonicalMesh cm{};
+    cm.name = meshName.empty() ? "STL_Mesh" : meshName;
+    if (!decodeStlGeometry(bytes, mmToSceneScale, StlPolicy::CompleteFile, cm.positions, cm.indices, outError)) return false;
 
     cm.creaseAngleDeg = 44.0f;
     cm.computeCreaseNormals();

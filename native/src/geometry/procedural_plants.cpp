@@ -15,11 +15,13 @@ namespace frame::plants {
 
 namespace {
 
-constexpr f64 kTau = 2.0 * 3.14159265358979323846;
-constexpr f64 kPiD = 3.14159265358979323846;
-constexpr f64 kGolden = kPiD * (3.0 - 2.23606797749978969641); // pi * (3 - sqrt(5))
-constexpr f64 kCreaseMinCos = 0.7217602247391502;              // cos(43.8 deg)
+constexpr f64 kPiD = 3.1415926535897932384626433832795;
+constexpr f64 kTau = 2.0 * kPiD;
+const f64 kGolden = kPiD * (3.0 - std::sqrt(5.0));
+const f64 kCreaseMinCos = std::cos(43.8 * kPiD / 180.0);
 constexpr u32 kFoliageSize = 384u;
+
+inline int jsRound(f64 x) { return static_cast<int>(std::floor(x + 0.5)); }
 
 inline f64 sat(f64 x) { return std::clamp(x, 0.0, 1.0); }
 inline f32 satF(f32 x) { return std::clamp(x, 0.0f, 1.0f); }
@@ -1387,6 +1389,61 @@ std::vector<u8> rasterizeGardenFoliagePng(const PlantParams& p) {
     return encodeRgbaPng(side, side, rgba);
 }
 
+void buildBarkRgbaPixels(std::vector<u8>& color, std::vector<u8>& normal) {
+    constexpr u32 size = 192u;
+    std::vector<f32> height(size * size, 0.0f);
+    color.assign(size * size * 4u, 255u);
+    normal.assign(size * size * 4u, 255u);
+
+    auto grain = [](f64 x, f64 y, i32 nx, i32 ny, i32 seed) -> f64 {
+        const f64 xx = x * nx, yy = y * ny;
+        const i32 ix = static_cast<i32>(std::floor(xx));
+        const i32 iy = static_cast<i32>(std::floor(yy));
+        const f64 a = easeD(0.0, 1.0, xx - ix);
+        const f64 b = easeD(0.0, 1.0, yy - iy);
+        auto at = [&](i32 i, i32 j) -> f64 {
+            return plantNoise(seed, ((ix + i) % nx + nx) % nx, ((iy + j) % ny + ny) % ny);
+        };
+        return lerpD(lerpD(at(0, 0), at(1, 0), a), lerpD(at(0, 1), at(1, 1), a), b);
+    };
+
+    for (u32 y = 0; y < size; ++y) {
+        for (u32 x = 0; x < size; ++x) {
+            const f64 u = static_cast<f64>(x) / size;
+            const f64 v = static_cast<f64>(y) / size;
+            const f64 w = u + 0.039 * grain(u, v, 5, 3, 11) + 0.012 * grain(u, v, 11, 8, 8);
+            const f64 furrow = std::abs(2.0 * grain(w, v, 19, 4, 13) - 1.0);
+            const f64 fibre = grain(w, v, 63, 9, 4);
+            const f64 fine = grain(u, v, 89, 59, 17);
+            const f64 h = 0.64 * easeD(0.08, 0.48, furrow) + 0.23 * fibre + 0.13 * fine;
+            const size_t i = static_cast<size_t>(y) * size + x;
+            const size_t o = i * 4u;
+            height[i] = static_cast<f32>(h);
+            color[o + 0] = static_cast<u8>(static_cast<i32>(69.0 + 32.0 * h + 2.0 * fine) & 0xFF);
+            color[o + 1] = static_cast<u8>(static_cast<i32>(58.0 + 29.0 * h + 2.0 * fine) & 0xFF);
+            color[o + 2] = static_cast<u8>(static_cast<i32>(49.0 + 23.0 * h + 2.0 * fine) & 0xFF);
+            color[o + 3] = 255u;
+        }
+    }
+    auto atH = [&](i32 x, i32 y) -> f64 {
+        const u32 wx = static_cast<u32>((x + static_cast<i32>(size)) % static_cast<i32>(size));
+        const u32 wy = static_cast<u32>((y + static_cast<i32>(size)) % static_cast<i32>(size));
+        return static_cast<f64>(height[static_cast<size_t>(wy) * size + wx]);
+    };
+    for (i32 y = 0; y < static_cast<i32>(size); ++y) {
+        for (i32 x = 0; x < static_cast<i32>(size); ++x) {
+            const f64 nx = 0.55 * (atH(x - 1, y) - atH(x + 1, y));
+            const f64 ny = 0.55 * (atH(x, y - 1) - atH(x, y + 1));
+            const f64 inv = 1.0 / std::hypot(nx, ny, 1.0);
+            const size_t o = static_cast<size_t>(y * static_cast<i32>(size) + x) * 4u;
+            normal[o + 0] = static_cast<u8>(std::clamp(jsRound((0.5 + 0.5 * nx * inv) * 255.0), 0, 255));
+            normal[o + 1] = static_cast<u8>(std::clamp(jsRound((0.5 + 0.5 * ny * inv) * 255.0), 0, 255));
+            normal[o + 2] = static_cast<u8>(std::clamp(jsRound((0.5 + 0.5 * inv) * 255.0), 0, 255));
+            normal[o + 3] = 255u;
+        }
+    }
+}
+
 struct BarkTextures {
     std::vector<u8> colorPng;
     std::vector<u8> normalPng;
@@ -1395,57 +1452,8 @@ struct BarkTextures {
 const BarkTextures& getCachedBarkTextures() {
     static const BarkTextures kBark = []() -> BarkTextures {
         constexpr u32 size = 192u;
-        std::vector<f64> height(size * size, 0.0);
-        std::vector<u8> color(size * size * 4u, 255u);
-        std::vector<u8> normal(size * size * 4u, 255u);
-
-        auto grain = [](f64 x, f64 y, i32 nx, i32 ny, i32 seed) -> f64 {
-            const f64 xx = x * nx, yy = y * ny;
-            const i32 ix = static_cast<i32>(std::floor(xx));
-            const i32 iy = static_cast<i32>(std::floor(yy));
-            const f64 a = easeD(0.0, 1.0, xx - ix);
-            const f64 b = easeD(0.0, 1.0, yy - iy);
-            auto at = [&](i32 i, i32 j) -> f64 {
-                return plantNoise(seed, ((ix + i) % nx + nx) % nx, ((iy + j) % ny + ny) % ny);
-            };
-            return lerpD(lerpD(at(0, 0), at(1, 0), a), lerpD(at(0, 1), at(1, 1), a), b);
-        };
-
-        for (u32 y = 0; y < size; ++y) {
-            for (u32 x = 0; x < size; ++x) {
-                const f64 u = static_cast<f64>(x) / size;
-                const f64 v = static_cast<f64>(y) / size;
-                const f64 w = u + 0.039 * grain(u, v, 5, 3, 11) + 0.012 * grain(u, v, 11, 8, 8);
-                const f64 furrow = std::abs(2.0 * grain(w, v, 19, 4, 13) - 1.0);
-                const f64 fibre = grain(w, v, 63, 9, 4);
-                const f64 fine = grain(u, v, 89, 59, 17);
-                const f64 h = 0.64 * easeD(0.08, 0.48, furrow) + 0.23 * fibre + 0.13 * fine;
-                const size_t i = static_cast<size_t>(y) * size + x;
-                const size_t o = i * 4u;
-                height[i] = h;
-                color[o + 0] = static_cast<u8>(std::clamp(std::lround(69.0 + 32.0 * h + 2.0 * fine), 0l, 255l));
-                color[o + 1] = static_cast<u8>(std::clamp(std::lround(58.0 + 29.0 * h + 2.0 * fine), 0l, 255l));
-                color[o + 2] = static_cast<u8>(std::clamp(std::lround(49.0 + 23.0 * h + 2.0 * fine), 0l, 255l));
-                color[o + 3] = 255u;
-            }
-        }
-        auto atH = [&](i32 x, i32 y) -> f64 {
-            const u32 wx = static_cast<u32>((x + static_cast<i32>(size)) % static_cast<i32>(size));
-            const u32 wy = static_cast<u32>((y + static_cast<i32>(size)) % static_cast<i32>(size));
-            return height[static_cast<size_t>(wy) * size + wx];
-        };
-        for (i32 y = 0; y < static_cast<i32>(size); ++y) {
-            for (i32 x = 0; x < static_cast<i32>(size); ++x) {
-                const f64 nx = 0.55 * (atH(x - 1, y) - atH(x + 1, y));
-                const f64 ny = 0.55 * (atH(x, y - 1) - atH(x, y + 1));
-                const f64 inv = 1.0 / std::sqrt(nx * nx + ny * ny + 1.0);
-                const size_t o = static_cast<size_t>(y * static_cast<i32>(size) + x) * 4u;
-                normal[o + 0] = static_cast<u8>(std::clamp(std::lround((0.5 + 0.5 * nx * inv) * 255.0), 0l, 255l));
-                normal[o + 1] = static_cast<u8>(std::clamp(std::lround((0.5 + 0.5 * ny * inv) * 255.0), 0l, 255l));
-                normal[o + 2] = static_cast<u8>(std::clamp(std::lround((0.5 + 0.5 * inv) * 255.0), 0l, 255l));
-                normal[o + 3] = 255u;
-            }
-        }
+        std::vector<u8> color, normal;
+        buildBarkRgbaPixels(color, normal);
         return {encodeRgbaPng(size, size, color), encodeRgbaPng(size, size, normal)};
     }();
     return kBark;
@@ -1647,19 +1655,21 @@ PlantParams defaultPlantParams(PlantPreset preset, f64 unitScale) {
     return p;
 }
 
-bool generateProceduralPlant(const PlantParams& params,
-                             CanonicalMesh& outMesh,
-                             u32 barkMaterialId,
-                             u32 foliageMaterialId) {
-    outMesh = CanonicalMesh{};
-    outMesh.name = plantPresetDisplayName(params.preset);
+void generateProceduralBarkPixels(std::vector<u8>& outColorRgba,
+                                  std::vector<u8>& outNormalRgba) {
+    buildBarkRgbaPixels(outColorRgba, outNormalRgba);
+}
 
+bool generateProceduralPlantWeb(const PlantParams& params,
+                                bool withPreview,
+                                WebPlantResult& out) {
+    out = {};
     const f64 age = std::clamp(params.growth, 0.0, 100.0) / 100.0;
     const f64 densPct = std::clamp(params.density, 0.0, 100.0);
     const bool ground = isGroundPreset(params.preset);
     const bool fern = (params.preset == PlantPreset::Fern);
-    if (age <= 1e-6 || (ground && densPct <= 1e-6)) {
-        outMesh.recomputeBounds();
+    if (!(age > 0.0) || (ground && !(densPct > 0.0))) {
+        out.empty = true;
         return true;
     }
 
@@ -1720,7 +1730,7 @@ bool generateProceduralPlant(const PlantParams& params,
         pushCard(root, direction, size, width, roll, arch, (rand(id, 87) - 0.5) * 0.28, layer, id);
     };
 
-    const i32 nTrunks = std::clamp(static_cast<i32>(params.trunks), 1, 8);
+    const i32 nTrunks = std::max(1, static_cast<i32>(params.trunks));
     const f64 spread = std::clamp(params.spread, 0.0, 100.0) / 100.0;
     const f64 habit = std::clamp(params.coniferShape, 0.0, 100.0) / 100.0;
     const f64 branchiness = std::clamp(params.branching, 0.0, 100.0) / 100.0;
@@ -1855,7 +1865,7 @@ bool generateProceduralPlant(const PlantParams& params,
             const f64 narrow = 1.0 - spread;
             const f64 multi = 1.0 / std::sqrt(1.0 + 0.40 * (nTrunks - 1));
             if (broad > 0.025) {
-                const int limbs = std::max(1, static_cast<int>(std::llround((5.0 + 8.0 * branchiness) * broad / (1.0 + 0.52 * (nTrunks - 1)))));
+                const int limbs = std::max(1, jsRound((5.0 + 8.0 * branchiness) * broad / (1.0 + 0.52 * (nTrunks - 1))));
                 for (int i = 0; i < limbs; ++i) {
                     const i32 limb = id + 60 + 48 * i;
                     const f64 q = (static_cast<f64>(i) + 0.23 + 0.42 * rand(limb, 0)) / limbs;
@@ -1884,7 +1894,7 @@ bool generateProceduralPlant(const PlantParams& params,
                     }
                     appendSleeve(limbPath, limbR);
 
-                    const int sprays = static_cast<int>(std::llround((5.0 + 7.0 * branchiness) * (0.79 + 0.21 * multi)));
+                    const int sprays = jsRound((5.0 + 7.0 * branchiness) * (0.79 + 0.21 * multi));
                     for (int j = 0; j < sprays; ++j) {
                         const i32 bud = limb + j + 10;
                         const f64 f = (static_cast<f64>(j) + 0.38 + 0.28 * rand(bud, 1)) / sprays;
@@ -1919,7 +1929,7 @@ bool generateProceduralPlant(const PlantParams& params,
                         }
                     }
                 }
-                const int apex = static_cast<int>(std::llround((5.0 + 6.0 * branchiness) * broad * (0.44 + 0.56 * multi)));
+                const int apex = jsRound((5.0 + 6.0 * branchiness) * broad * (0.44 + 0.56 * multi));
                 for (int j = 0; j < apex; ++j) {
                     const i32 bud = id + 760 + j;
                     const f64 a = phase + j * kGolden;
@@ -1928,7 +1938,7 @@ bool generateProceduralPlant(const PlantParams& params,
                             0.47, bud, rand(bud, 3) < 0.5 ? 0 : 1, 0.84);
                 }
                 if (nTrunks > 1 && stem > 0) {
-                    const int cIn = static_cast<int>(std::llround((3.0 + 2.0 * branchiness) * broad));
+                    const int cIn = jsRound((3.0 + 2.0 * branchiness) * broad);
                     for (int j = 0; j < cIn; ++j) {
                         const i32 bud = id + 840 + j;
                         const f64 t = 0.47 + 0.089 * j;
@@ -1937,7 +1947,7 @@ bool generateProceduralPlant(const PlantParams& params,
                     }
                 }
                 if (nTrunks > 1) {
-                    const int cLow = static_cast<int>(std::llround((4.0 + 2.0 * branchiness) * broad));
+                    const int cLow = jsRound((4.0 + 2.0 * branchiness) * broad);
                     for (int j = 0; j < cLow; ++j) {
                         const i32 bud = id + 820 + j;
                         const f64 at = lerpD(0.09, 0.55, (j + 0.4) / 6.0);
@@ -1948,13 +1958,13 @@ bool generateProceduralPlant(const PlantParams& params,
             }
 
             if (params.preset == PlantPreset::Pine && pine > 0.025) {
-                const int tiers = static_cast<int>(std::llround(4.0 + 4.0 * branchiness));
+                const int tiers = jsRound(4.0 + 4.0 * branchiness);
                 const f64 crownBase = lerpD(0.22, 0.45, age);
                 for (int i = 0; i < tiers; ++i) {
                     const f64 q = static_cast<f64>(i) / std::max(tiers - 1, 1);
                     const i32 tier = id + 1200 + i * 90;
                     const f64 level = lerpD(crownBase, 0.94, q);
-                    const int rays = static_cast<int>(std::llround(lerpD(4.8, 3.4, q) + rand(tier, 1)));
+                    const int rays = jsRound(lerpD(4.8, 3.4, q) + rand(tier, 1));
                     for (int j = 0; j < rays; ++j) {
                         const i32 bud = tier + j * 12;
                         const f64 angle = phase + i * kGolden + kTau * (j + 0.34 * (rand(bud, 1) - 0.5)) / rays;
@@ -1990,7 +2000,7 @@ bool generateProceduralPlant(const PlantParams& params,
                              -0.145, 0.04, 2 + (i % 2), id + 2400 + i);
                 }
             } else if (pine > 0.025) {
-                const int tiers = std::max(2, static_cast<int>(std::llround((6.0 + 8.0 * branchiness) * pine / (1.0 + 0.25 * (nTrunks - 1)))));
+                const int tiers = std::max(2, jsRound((6.0 + 8.0 * branchiness) * pine / (1.0 + 0.25 * (nTrunks - 1))));
                 const bool spruce = (params.preset == PlantPreset::Spruce);
                 const f64 sapling = spruce ? (1.0 - easeD(0.16, 0.60, age)) : 0.0;
                 const f64 visible = spruce ? lerpD(std::min(static_cast<f64>(tiers), 1.85 + 1.65 * easeD(0.0, 0.09, age)),
@@ -2003,14 +2013,14 @@ bool generateProceduralPlant(const PlantParams& params,
                     const f64 t = lerpD(spruce ? 0.155 : 0.44, 0.989, q);
                     const f64 mature = spruce ? easeD(0.0, 0.90, visible - i) : easeD(0.02 + 0.29 * t, 0.30 + 0.40 * t, age);
                     if (mature < 0.045) continue;
-                    const int rays = std::max(3, static_cast<int>(std::llround((4.0 + 3.5 * branchiness - q * 2.0 + (spruce ? 1.4 * q * q : 0.0)) / (1.0 + 0.13 * (nTrunks - 1)))));
+                    const int rays = std::max(3, jsRound((4.0 + 3.5 * branchiness - q * 2.0 + (spruce ? 1.4 * q * q : 0.0)) / (1.0 + 0.13 * (nTrunks - 1))));
                     for (int j = 0; j < rays; ++j) {
                         const i32 bud = tier + 3 * j;
                         const f64 at = t + (rand(bud, 0) - 0.5) * 0.049;
                         const f64 angle = phase + i * kGolden + kTau * (j + 0.24 * (rand(bud, 1) - 0.5)) / rays;
                         const Vec3d anchor = sampleStem(path, at);
                         Vec3d dir = azimuthD(angle);
-                        dir.y = (spruce ? (lerpD(-0.16, 0.16, q * q * q) + (0.58 + 0.30 * q) * sapling) : lerpD(0.11, 0.66, q * q)) + 0.12 * (rand(bud, 2) - 0.5);
+                        dir.y = (spruce ? (lerpD(-0.16, 0.16, std::pow(q, 3.0)) + (0.58 + 0.30 * q) * sapling) : lerpD(0.11, 0.66, q * q)) + 0.12 * (rand(bud, 2) - 0.5);
                         const f64 crown = spruce ? std::pow(1.0 - 0.89 * q, 0.78) : (0.70 + 0.32 * std::sin(kPiD * q) - 0.63 * std::pow(q, 5.0));
                         const f64 size = (0.14 + 0.45 * spread) * crown * (0.87 + 0.22 * rand(bud, 3)) * stature * pine * mature;
                         const f64 roll = ((j % 2) ? 1.0 : -1.0) * (spruce ? (0.09 + 0.21 * rand(bud, 5)) : (0.14 + 0.28 * rand(bud, 5)));
@@ -2048,7 +2058,6 @@ bool generateProceduralPlant(const PlantParams& params,
         }
     }
 
-    // Build subdivided leaf cards (in normalized unscaled space) + track maximum height `high`
     f64 high = 0.0;
     auto measureY = [&](f64 y) { high = std::max(high, y); };
     for (const auto& s : sleeves) {
@@ -2059,15 +2068,19 @@ bool generateProceduralPlant(const PlantParams& params,
     }
 
     std::vector<Vec3d> cardPts;
-    std::vector<Vec2f> cardUV;
+    std::vector<std::array<f64, 2>> cardUV;
     std::vector<u32> cardIndices;
     std::vector<size_t> cardRanges;
+    std::vector<std::array<u32, 4>> footprints;
     cardRanges.reserve(cards.size() + 1u);
     cardRanges.push_back(0);
+    if (withPreview) footprints.reserve(cards.size());
+
     for (const CardRecord& cr : cards) {
         const Vec3d up = normD(cross(cr.dir, cr.side));
         const f64 halfAngle = (params.preset == PlantPreset::Palm)
-                                  ? 2.0 * std::atan2(2.0 * length(cr.normal), length(cr.dir))
+                                  ? 2.0 * std::atan2(2.0 * std::hypot(cr.normal.x, cr.normal.y, cr.normal.z),
+                                                     std::hypot(cr.dir.x, cr.dir.y, cr.dir.z))
                                   : 0.0;
         const f64 sinHalf = std::sin(halfAngle), cosHalf = std::cos(halfAngle);
         auto addCardV = [&](f64 t, f64 s, f64 chord, f64 bend) -> u32 {
@@ -2077,8 +2090,8 @@ bool generateProceduralPlant(const PlantParams& params,
             measureY(p.y);
             const u32 idx = static_cast<u32>(cardPts.size());
             cardPts.push_back(p);
-            const bool odd = (cr.layer & 1) != 0;
-            cardUV.push_back({static_cast<f32>(odd ? v : u), static_cast<f32>(1.0 - (odd ? u : v))});
+            const bool odd = (cr.layer % 2) != 0;
+            cardUV.push_back({odd ? v : u, 1.0 - (odd ? u : v)});
             return idx;
         };
         const u32 baseV = addCardV(0.0, 0.0, 0.0, 0.0);
@@ -2086,8 +2099,8 @@ bool generateProceduralPlant(const PlantParams& params,
             const f64 t = static_cast<f64>(j) / cr.spans;
             const f64 r = 2.0 * std::min(t, 1.0 - t);
             const f64 ang = (2.0 * t - 1.0) * halfAngle;
-            const f64 chord = (std::abs(halfAngle) > 1e-12) ? (0.5 + 0.5 * std::sin(ang) / sinHalf) : t;
-            const f64 bend = (std::abs(halfAngle) > 1e-12) ? ((std::cos(ang) - cosHalf) / (1.0 - cosHalf)) : (4.0 * t * (1.0 - t));
+            const f64 chord = (halfAngle != 0.0) ? (0.5 + 0.5 * std::sin(ang) / sinHalf) : t;
+            const f64 bend = (halfAngle != 0.0) ? ((std::cos(ang) - cosHalf) / (1.0 - cosHalf)) : (4.0 * t * (1.0 - t));
             const u32 left = addCardV(t, -r, chord, bend);
             addCardV(t, +r, chord, bend);
             if (j == 1) {
@@ -2100,20 +2113,23 @@ bool generateProceduralPlant(const PlantParams& params,
         const u32 tipV = addCardV(1.0, 0.0, 1.0, 0.0);
         cardIndices.push_back(tipV - 2u); cardIndices.push_back(tipV); cardIndices.push_back(tipV - 1u);
         cardRanges.push_back(cardPts.size());
+        if (withPreview) {
+            const u32 sp = static_cast<u32>(cr.spans);
+            footprints.push_back({baseV, baseV + sp - 1u, tipV, baseV + sp});
+        }
     }
 
-    if (high <= 1e-9) {
-        outMesh.recomputeBounds();
+    if (high <= 1e-18) {
+        out.empty = true;
         return true;
     }
 
-    const f64 heightWorld = std::max(params.heightMm, 1.0) * params.unitScale;
+    const f64 heightWorld = params.heightMm * params.unitScale;
     const f64 scale = heightWorld * age / high;
 
-    std::vector<Vec2f> cornerUvs;
-    std::vector<u8> triMatSlot;
-    std::vector<Vec3f>& positions = outMesh.positions;
-    std::vector<u32>& indices = outMesh.indices;
+    std::vector<f64> positionsF64;
+    auto& indices = out.indices;
+    auto& uvOut = out.uv;
 
     // 1. Woody sleeves (bark slot = 0)
     for (const auto& s : sleeves) {
@@ -2124,13 +2140,13 @@ bool generateProceduralPlant(const PlantParams& params,
             sides = count;
             shell = shadeSleeve(openSleeve(s.points, s.radii, sides, s.grounded), scale);
         }
-        const u32 offset = static_cast<u32>(positions.size());
-        for (size_t k = 0; k < shell.pos.size(); k += 3u) {
-            positions.push_back({shell.pos[k], shell.pos[k + 1], shell.pos[k + 2]});
-        }
+        const u32 offset = static_cast<u32>(positionsF64.size() / 3u);
+        for (f32 val : shell.pos) positionsF64.push_back(static_cast<f64>(val));
+
         std::vector<f64> heightArr(1, 0.0);
         for (size_t i = 0; i + 1u < s.points.size(); ++i) {
-            heightArr.push_back(heightArr.back() + length(s.points[i + 1u] - s.points[i]));
+            const Vec3d d = s.points[i + 1u] - s.points[i];
+            heightArr.push_back(heightArr.back() + std::hypot(d.x, d.y, d.z));
         }
         const f64 circumference = kTau * s.radii[0];
         const size_t nVerts = shell.pos.size() / 3u;
@@ -2138,7 +2154,7 @@ bool generateProceduralPlant(const PlantParams& params,
         for (size_t i = 0; i < nVerts; ++i) {
             const size_t ring = i / sides, j = i % sides;
             coordU[i] = (static_cast<f64>(j) + ((ring & 1u) ? 0.5 : 0.0)) / sides;
-            coordV[i] = (circumference > 1e-12) ? (heightArr[ring] / circumference) : 0.0;
+            coordV[i] = heightArr[ring] / circumference;
         }
         for (size_t t = 0; t < shell.ids.size(); t += 3u) {
             const u16 tri[3] = {shell.ids[t], shell.ids[t + 1u], shell.ids[t + 2u]};
@@ -2150,46 +2166,44 @@ bool generateProceduralPlant(const PlantParams& params,
             }
             for (int k = 0; k < 3; ++k) {
                 indices.push_back(offset + tri[k]);
-                cornerUvs.push_back({static_cast<f32>(us[k] * 2.0), static_cast<f32>(coordV[tri[k]] * 2.0)});
+                uvOut.push_back(static_cast<f32>(us[k] * 2.0));
+                uvOut.push_back(static_cast<f32>(coordV[tri[k]] * 2.0));
             }
-            triMatSlot.push_back(0u);
         }
     }
 
+    const u32 wood = static_cast<u32>(indices.size() / 3u);
+    const u32 cardBase = static_cast<u32>(positionsF64.size() / 3u);
+
     // 2. Curved foliage cards (foliage slot = 1)
-    const u32 cardBase = static_cast<u32>(positions.size());
     for (size_t ci = 0; ci < cards.size(); ++ci) {
         const f64 dx = ground ? (cards[ci].root.x * (heightWorld - scale)) : 0.0;
         const f64 dz = ground ? (cards[ci].root.z * (heightWorld - scale)) : 0.0;
         for (size_t j = cardRanges[ci]; j < cardRanges[ci + 1u]; ++j) {
-            const Vec3d& cp = cardPts[j];
-            positions.push_back({
-                static_cast<f32>(cp.x * scale + dx),
-                static_cast<f32>(std::max(0.0, cp.y) * scale),
-                static_cast<f32>(cp.z * scale + dz)
-            });
+            Vec3d& cp = cardPts[j];
+            cp.x = cp.x * scale + dx;
+            cp.y = std::max(0.0, cp.y) * scale;
+            cp.z = cp.z * scale + dz;
+            positionsF64.push_back(cp.x);
+            positionsF64.push_back(cp.y);
+            positionsF64.push_back(cp.z);
         }
     }
-    for (size_t t = 0; t < cardIndices.size(); t += 3u) {
-        for (int k = 0; k < 3; ++k) {
-            const u32 j = cardIndices[t + k];
-            indices.push_back(cardBase + j);
-            cornerUvs.push_back(cardUV[j]);
-        }
-        triMatSlot.push_back(1u);
+    for (u32 j : cardIndices) {
+        indices.push_back(cardBase + j);
+        uvOut.push_back(static_cast<f32>(cardUV[j][0]));
+        uvOut.push_back(static_cast<f32>(cardUV[j][1]));
     }
 
     // 3. Staged/ground crossed patch quads (foliage slot = 1)
     const bool staged = isStagedFoliagePreset(params.preset);
     for (size_t i = 0; i < patchCards.size(); ++i) {
-        const u32 at = static_cast<u32>(positions.size());
+        const u32 at = static_cast<u32>(positionsF64.size() / 3u);
         for (int k = 0; k < 4; ++k) {
             const Vec3d& cp = patchCards[i].c[k];
-            positions.push_back({
-                static_cast<f32>(cp.x * heightWorld),
-                static_cast<f32>(cp.y * scale),
-                static_cast<f32>(cp.z * heightWorld)
-            });
+            positionsF64.push_back(cp.x * heightWorld);
+            positionsF64.push_back(cp.y * scale);
+            positionsF64.push_back(cp.z * heightWorld);
         }
         static constexpr int kQuadIdx[6] = {0, 1, 2, 0, 2, 3};
         const bool flipU = (i % 2u) != 0u;
@@ -2201,13 +2215,141 @@ bool generateProceduralPlant(const PlantParams& params,
             const f64 x = flipU ? (1.0 - u) : u;
             const f64 y = (j < 2) ? 1.0 : 0.0;
             if (staged) {
-                cornerUvs.push_back({static_cast<f32>(((stage & 1) + x) * 0.5),
-                                     static_cast<f32>(((stage >> 1) + y) * 0.5)});
+                uvOut.push_back(static_cast<f32>(((stage & 1) + x) * 0.5));
+                uvOut.push_back(static_cast<f32>(((stage >> 1) + y) * 0.5));
             } else {
-                cornerUvs.push_back({static_cast<f32>(x), static_cast<f32>(y)});
+                uvOut.push_back(static_cast<f32>(x));
+                uvOut.push_back(static_cast<f32>(y));
             }
-            if ((m % 3) == 2) triMatSlot.push_back(1u);
         }
+    }
+
+    // 4. Optional <12px Solid preview & bounding sphere diameter (1:1 makePlantPreview)
+    f64 radiusSquared = 0.0;
+    if (withPreview && !patch) {
+        out.hasPreview = true;
+        std::vector<Vec3d> prevPos;
+        std::vector<std::array<f64, 2>> prevUvs;
+        struct PrevTri { u32 a, b, c, face; };
+        std::vector<PrevTri> prevTris;
+
+        auto pushPrevV = [&](Vec3d pt, f64 u, f64 v, f64 units) -> u32 {
+            const u32 id = static_cast<u32>(prevPos.size());
+            prevPos.push_back({pt.x * units, std::max(0.0, pt.y) * units, pt.z * units});
+            prevUvs.push_back({u, v});
+            return id;
+        };
+
+        for (const auto& s : sleeves) {
+            const size_t last = s.points.size() - 1u;
+            std::vector<size_t> steps;
+            if (last >= 5u) {
+                steps = {0u, static_cast<size_t>(jsRound(static_cast<f64>(last) * 0.5)), last};
+            } else {
+                steps = {0u, last};
+            }
+            const Vec3d axis = normD(s.points[last] - s.points[0]);
+            const Vec3d ref = (std::abs(axis.x) < 0.8) ? Vec3d{1.0, 0.0, 0.0} : Vec3d{0.0, 1.0, 0.0};
+            const Vec3d side = normD(cross(ref, axis));
+            const Vec3d other = cross(axis, side);
+            const u32 base = static_cast<u32>(prevPos.size());
+            const Vec3d start = s.points[0];
+            const f64 circumference = kTau * s.radii[0];
+            for (size_t idx : steps) {
+                for (int j = 0; j <= 3; ++j) {
+                    const f64 a = static_cast<f64>(j % 3) * kTau / 3.0;
+                    Vec3d pt = s.points[idx] + side * (std::cos(a) * s.radii[idx]) + other * (std::sin(a) * s.radii[idx]);
+                    if (idx == 0u && s.grounded) pt.y = 0.0;
+                    pushPrevV(pt, static_cast<f64>(j) / 3.0, dot(s.points[idx] - start, axis) / circumference, scale);
+                }
+            }
+            for (size_t si = 1u; si < steps.size(); ++si) {
+                for (u32 j = 0u; j < 3u; ++j) {
+                    const u32 a = base + static_cast<u32>((si - 1u) * 4u) + j;
+                    const u32 b = a + 4u;
+                    prevTris.push_back({a, a + 1u, b + 1u, 0u});
+                    prevTris.push_back({a, b + 1u, b, 0u});
+                }
+            }
+        }
+
+        const size_t nCards = footprints.size();
+        const size_t sampleCount = std::min<size_t>(nCards, 28u);
+        for (size_t i = 0; i < sampleCount; ++i) {
+            const size_t pick = static_cast<size_t>(std::floor((static_cast<f64>(i) + 0.5) * static_cast<f64>(nCards) / static_cast<f64>(sampleCount)));
+            const auto& corners = footprints[pick];
+            const u32 base = static_cast<u32>(prevPos.size());
+            for (u32 cj : corners) {
+                pushPrevV(cardPts[cj], cardUV[cj][0], cardUV[cj][1], 1.0);
+            }
+            prevTris.push_back({base, base + 1u, base + 2u, wood});
+            prevTris.push_back({base, base + 2u, base + 3u, wood});
+        }
+
+        out.preview.resize(prevTris.size() * 27u, 0.0f);
+        for (size_t i = 0; i < prevTris.size(); ++i) {
+            const PrevTri& tr = prevTris[i];
+            const Vec3d& pa = prevPos[tr.a];
+            const Vec3d n = normD(cross(prevPos[tr.b] - pa, prevPos[tr.c] - pa));
+            const u32 ids[3] = {tr.a, tr.b, tr.c};
+            for (size_t c = 0; c < 3u; ++c) {
+                const u32 vid = ids[c];
+                const size_t at = i * 27u + c * 9u;
+                out.preview[at + 0] = static_cast<f32>(prevPos[vid].x);
+                out.preview[at + 1] = static_cast<f32>(prevPos[vid].y);
+                out.preview[at + 2] = static_cast<f32>(prevPos[vid].z);
+                out.preview[at + 3] = static_cast<f32>(n.x);
+                out.preview[at + 4] = static_cast<f32>(n.y);
+                out.preview[at + 5] = static_cast<f32>(n.z);
+                out.preview[at + 6] = static_cast<f32>(prevUvs[vid][0]);
+                out.preview[at + 7] = static_cast<f32>(prevUvs[vid][1]);
+                std::memcpy(&out.preview[at + 8], &tr.face, sizeof(u32));
+            }
+        }
+
+        const f64 midHeight = heightWorld * age * 0.5;
+        for (size_t i = 0; i < positionsF64.size(); i += 3u) {
+            const f64 x = positionsF64[i];
+            const f64 y = positionsF64[i + 1u] - midHeight;
+            const f64 z = positionsF64[i + 2u];
+            radiusSquared = std::max(radiusSquared, x * x + y * y + z * z);
+        }
+    }
+
+    out.vertices.resize(positionsF64.size());
+    for (size_t i = 0; i < positionsF64.size(); ++i) {
+        out.vertices[i] = static_cast<f32>(positionsF64[i]);
+    }
+    out.vertexCount = static_cast<u32>(positionsF64.size() / 3u);
+    out.triCount = static_cast<u32>(indices.size() / 3u);
+    out.woodTriCount = wood;
+    out.diameter = 2.0 * std::sqrt(radiusSquared);
+    return true;
+}
+
+bool generateProceduralPlant(const PlantParams& params,
+                             CanonicalMesh& outMesh,
+                             u32 barkMaterialId,
+                             u32 foliageMaterialId) {
+    outMesh = CanonicalMesh{};
+    outMesh.name = plantPresetDisplayName(params.preset);
+
+    WebPlantResult web;
+    if (!generateProceduralPlantWeb(params, false, web)) return false;
+    if (web.empty || web.triCount == 0u) {
+        outMesh.recomputeBounds();
+        return true;
+    }
+
+    outMesh.positions.resize(web.vertexCount);
+    for (u32 v = 0; v < web.vertexCount; ++v) {
+        outMesh.positions[v] = {web.vertices[v * 3u], web.vertices[v * 3u + 1u], web.vertices[v * 3u + 2u]};
+    }
+    outMesh.indices = std::move(web.indices);
+
+    std::vector<Vec2f> cornerUvs(static_cast<size_t>(web.triCount) * 3u);
+    for (size_t i = 0; i < cornerUvs.size(); ++i) {
+        cornerUvs[i] = {web.uv[i * 2u], web.uv[i * 2u + 1u]};
     }
 
     outMesh.creaseAngleDeg = std::clamp(params.creaseAngleDeg, 0.0f, 180.0f);
@@ -2215,16 +2357,16 @@ bool generateProceduralPlant(const PlantParams& params,
 
     if (barkMaterialId != kInvalidU32 && foliageMaterialId != kInvalidU32) {
         outMesh.materialPalette = {barkMaterialId, foliageMaterialId};
-        outMesh.triMaterialIds.resize(triMatSlot.size());
-        for (size_t i = 0; i < triMatSlot.size(); ++i) {
-            outMesh.triMaterialIds[i] = static_cast<u16>(triMatSlot[i] + 1u);
+        outMesh.triMaterialIds.resize(web.triCount);
+        for (u32 t = 0; t < web.triCount; ++t) {
+            outMesh.triMaterialIds[t] = (t < web.woodTriCount) ? 1u : 2u;
         }
     } else if (foliageMaterialId != kInvalidU32) {
         outMesh.materialPalette = {foliageMaterialId};
-        outMesh.triMaterialIds.assign(triMatSlot.size(), 1u);
+        outMesh.triMaterialIds.assign(web.triCount, 1u);
     } else if (barkMaterialId != kInvalidU32) {
         outMesh.materialPalette = {barkMaterialId};
-        outMesh.triMaterialIds.assign(triMatSlot.size(), 1u);
+        outMesh.triMaterialIds.assign(web.triCount, 1u);
     }
 
     outMesh.computeCreaseNormals(cornerUvs);

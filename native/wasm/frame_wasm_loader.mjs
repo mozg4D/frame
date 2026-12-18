@@ -438,6 +438,84 @@ export async function loadFrameWasm(wasmSource) {
             return takeBytesHandle(h);
         },
 
+        makePlantWeb(p, withPreview = false) {
+            const presets = ['bush','spruce','oak','poplar','pine','birch','palm','willow','fern','shrub','grass','tall-grass','daisy','poppy','lavender','iris'];
+            const presetIdx = typeof p.form === 'number' ? p.form : presets.indexOf(p.form);
+            if (presetIdx < 0) return null;
+            let h = 0;
+            try {
+                h = ex.frame_wasm_plant_build_web(
+                    presetIdx >>> 0,
+                    (p.seed ?? 29) >>> 0,
+                    Math.max(1, Math.round(p.trunks ?? 1)) >>> 0,
+                    withPreview ? 1 : 0,
+                    (p.height ?? 10) * 1000,
+                    p.spread ?? 86,
+                    p.habit ?? 0,
+                    p.branching ?? 76,
+                    p.kink ?? 61,
+                    p.thickness ?? 74,
+                    p.growth ?? 100,
+                    p.day ?? 172,
+                    p.twigThickness ?? 43,
+                    p.density ?? 88,
+                    p.thinness ?? 40,
+                    1.0
+                );
+                if (!h) throw new Error(lastError());
+                const hp = ex.frame_wasm_plant_web_header(h);
+                if (!hp) throw new Error('Invalid WASM plant header');
+                const view = dv();
+                const vc = view.getUint32(hp + 0, true);
+                const tc = view.getUint32(hp + 4, true);
+                const wood = view.getUint32(hp + 8, true);
+                const pfc = view.getUint32(hp + 12, true);
+                const fl = view.getUint32(hp + 16, true);
+                const vp = view.getUint32(hp + 20, true);
+                const ip = view.getUint32(hp + 24, true);
+                const up = view.getUint32(hp + 28, true);
+                const pp = view.getUint32(hp + 32, true);
+                const diameter = view.getFloat64(hp + 40, true);
+                if (fl & 1) {
+                    return {
+                        nativeExact: true,
+                        vertexCount: 0,
+                        triangleCount: 0,
+                        vertices: new Float32Array(0),
+                        indices: new Uint32Array(0),
+                        uv: new Float32Array(0),
+                        ranges: [],
+                    };
+                }
+                return {
+                    vertices: vp && vc ? new Float32Array(mem.buffer, vp, vc * 3).slice() : new Float32Array(0),
+                    indices: ip && tc ? new Uint32Array(mem.buffer, ip, tc * 3).slice() : new Uint32Array(0),
+                    uv: up && tc ? new Float32Array(mem.buffer, up, tc * 6).slice() : new Float32Array(0),
+                    nativeExact: true,
+                    preview: (fl & 2) ? (pp && pfc ? new Float32Array(mem.buffer, pp, pfc).slice() : new Float32Array(0)) : null,
+                    diameter,
+                    vertexCount: vc,
+                    triangleCount: tc,
+                    baseMaterial: wood ? 0 : 1,
+                    ranges: [
+                        { start: 0, count: wood, material: 0 },
+                        { start: wood, count: tc - wood, material: 1 },
+                    ],
+                };
+            } finally {
+                if (h) ex.frame_wasm_plant_web_free(h);
+            }
+        },
+
+        plantBarkPixels() {
+            const raw = takeBytesHandle(ex.frame_wasm_plant_bark_pixels());
+            const plane = 192 * 192 * 4;
+            return {
+                color: raw.slice(0, plane),
+                normal: raw.slice(plane, plane * 2),
+            };
+        },
+
         convertFormat(srcFormat, bytes, dstFormat, mmToSceneScale = 0.001) {
             if (!api.hasIo) throw new Error('WASM binary built without I/O module');
             const ptr = allocBytes(bytes);
@@ -813,19 +891,228 @@ export async function loadFrameWasm(wasmSource) {
                 const ip = view.getUint32(hp + 16, true);
                 const up = view.getUint32(hp + 20, true);
                 const sp = view.getUint32(hp + 24, true);
+                const sourceFaces = sp && triCount ? new Int32Array(mem.buffer, sp, triCount).slice() : new Int32Array(triCount);
                 if (unchanged) {
-                    return { vertices: positions, indices, uv: uv || null, sourceFaces: new Int32Array(triCount), vertexCount, triangleCount: triCount, nativeExact: true };
+                    return { vertices: positions, indices, uv: uv || null, sourceFaces, vertexCount, triangleCount: triCount, nativeExact: true };
                 }
                 return {
                     vertices: vp ? new Float32Array(mem.buffer, vp, vertexCount * 3).slice() : new Float32Array(0),
                     indices: ip ? new Uint32Array(mem.buffer, ip, triCount * 3).slice() : new Uint32Array(0),
                     uv: up ? new Float32Array(mem.buffer, up, triCount * 6).slice() : null,
-                    sourceFaces: sp ? new Int32Array(mem.buffer, sp, triCount).slice() : new Int32Array(0),
+                    sourceFaces,
                     vertexCount, triangleCount: triCount, nativeExact: true,
                 };
             } finally {
                 if (h) ex.frame_wasm_mesh_delete_free(h);
                 ex.frame_wasm_free(p); ex.frame_wasm_free(ix); if (u) ex.frame_wasm_free(u); if (r) ex.frame_wasm_free(r);
+            }
+        },
+
+        polygonKernel(d) {
+            const parseEdgePair = (s) => {
+                if (typeof s === 'string') {
+                    const sep = s.indexOf(':');
+                    if (sep > 0) {
+                        const a = +s.slice(0, sep), b = +s.slice(sep + 1);
+                        if (Number.isInteger(a) && Number.isInteger(b) && a >= 0 && b >= 0) return [a >>> 0, b >>> 0];
+                    }
+                } else if (typeof s === 'number' && Number.isInteger(s) && s >= 0) {
+                    const lo = Math.floor(s / 67108864), hi = s - lo * 67108864;
+                    return [lo >>> 0, hi >>> 0];
+                }
+                return [0xffffffff, 0xffffffff];
+            };
+            const packEdges = (list) => {
+                const out = new Uint32Array(list.length * 2);
+                for (let i = 0; i < list.length; ++i) {
+                    const [a, b] = parseEdgePair(list[i]);
+                    out[i * 2] = a; out[i * 2 + 1] = b;
+                }
+                return out;
+            };
+            const posF32 = d.vertices instanceof Float32Array ? d.vertices : Float32Array.from(d.vertices);
+            const idxU32 = d.indices instanceof Uint32Array ? d.indices : Uint32Array.from(d.indices);
+            const uvF32 = d.uv ? (d.uv instanceof Float32Array ? d.uv : Float32Array.from(d.uv)) : null;
+            const vCount = (posF32.length / 3) >>> 0, triCount = (idxU32.length / 3) >>> 0;
+
+            if (d.op === 'soft') {
+                if (!(d.radius > 0) || !d.seeds?.length || d.seeds.some(i => !Number.isInteger(i) || i < 0 || i >= vCount)) {
+                    throw new Error('Soft Selection needs a positive radius and selected vertices');
+                }
+                return { weights: api.softSelectionWeights(posF32, idxU32, d.seeds, d.radius, d.matrix || null) };
+            }
+            if (d.op === 'delete') {
+                const mode = d.mode === 'polygon' ? 2 : d.mode === 'edge' ? 1 : 0;
+                const rArr = mode === 1
+                    ? packEdges(d.removeEdges || [])
+                    : Uint32Array.from(((mode === 2 ? d.removeFaces : d.removeVertices) || []).filter(x => Number.isInteger(x) && x >= 0));
+                const res = api.meshDelete(posF32, idxU32, uvF32, mode, rArr);
+                if (res.vertices === posF32) res.vertices = d.vertices;
+                if (res.indices === idxU32) res.indices = d.indices;
+                if (uvF32 && res.uv === uvF32) res.uv = d.uv;
+                return res;
+            }
+
+            const takePolyEdit = (h) => {
+                if (!h) throw new Error(lastError());
+                try {
+                    const hp = ex.frame_wasm_poly_edit_header(h);
+                    if (!hp) throw new Error('Invalid WASM polygon edit header');
+                    const view = dv();
+                    const vc = view.getUint32(hp + 0, true);
+                    const tc = view.getUint32(hp + 4, true);
+                    const fl = view.getUint32(hp + 8, true);
+                    const created = view.getInt32(hp + 12, true);
+                    const vp = view.getUint32(hp + 16, true);
+                    const ip = view.getUint32(hp + 20, true);
+                    const up = view.getUint32(hp + 24, true);
+                    const sp = view.getUint32(hp + 28, true);
+                    if (fl & 2) return { vertexCount: vc, triangleCount: tc };
+                    const out = {
+                        vertices: vp && vc ? new Float32Array(mem.buffer, vp, vc * 3).slice() : new Float32Array(0),
+                        indices: ip && tc ? new Uint32Array(mem.buffer, ip, tc * 3).slice() : new Uint32Array(0),
+                        uv: uvF32 ? (up && tc ? new Float32Array(mem.buffer, up, tc * 6).slice() : new Float32Array(0)) : null,
+                        sourceFaces: sp && tc ? new Int32Array(mem.buffer, sp, tc).slice() : new Int32Array(tc),
+                        vertexCount: vc,
+                        triangleCount: tc,
+                        nativeExact: true,
+                        createdVertex: (fl & 4) ? created : d.createdVertex,
+                    };
+                    return out;
+                } finally {
+                    ex.frame_wasm_poly_edit_free(h);
+                }
+            };
+
+            const pPos = posF32.length ? allocBytes(posF32) : ex.frame_wasm_alloc(4);
+            const pIdx = idxU32.length ? allocBytes(idxU32) : ex.frame_wasm_alloc(4);
+            const pUv = uvF32?.length ? allocBytes(uvF32) : 0;
+            const extraAllocs = [];
+            const allocTemp = (arr) => { const ptr = allocBytes(arr); extraAllocs.push(ptr); return ptr; };
+            try {
+                if (d.op === 'availability') {
+                    const bits = ex.frame_wasm_poly_availability(pPos, vCount, pIdx, idxU32.length >>> 0);
+                    if (!bits) throw new Error(lastError());
+                    return { closeHole: (bits & 2) !== 0, bridge: (bits & 4) !== 0 };
+                }
+                if (d.op === 'boundary' || d.op === 'loop') {
+                    const isLoop = d.op === 'loop' ? 1 : 0;
+                    let targetKind = 0, tA = 0, tB = 0;
+                    if (isLoop) {
+                        [tA, tB] = parseEdgePair(d.edge);
+                        targetKind = tA === 0xffffffff ? 3 : 1;
+                    } else if (d.edge !== undefined) {
+                        [tA, tB] = parseEdgePair(d.edge);
+                        targetKind = tA === 0xffffffff ? 3 : 1;
+                    } else if (d.vertex !== undefined) {
+                        if (Number.isInteger(d.vertex) && d.vertex >= 0) { targetKind = 2; tA = d.vertex >>> 0; }
+                        else targetKind = 3;
+                    }
+                    const raw = takeBytesHandle(ex.frame_wasm_poly_loop_or_boundary(
+                        pPos, vCount, pIdx, idxU32.length >>> 0, isLoop, targetKind, tA, tB));
+                    const words = new Uint32Array(raw.buffer, raw.byteOffset, raw.byteLength >>> 2);
+                    const found = (words[0] & 1) !== 0, closed = (words[0] & 2) !== 0, cnt = words[1];
+                    if (!isLoop && !found) return { vertices: [], edges: [] };
+                    const ids = Array.from(words.subarray(2, 2 + cnt));
+                    const fmt = (a, b) => a < b ? a + ':' + b : b + ':' + a;
+                    if (!isLoop) {
+                        return { vertices: ids, edges: ids.map((v, i) => fmt(v, ids[(i + 1) % ids.length])), closed: true };
+                    }
+                    return {
+                        vertices: ids,
+                        edges: ids.slice(1).map((b, i) => fmt(ids[i], b)).concat(closed ? [fmt(ids[ids.length - 1], ids[0])] : []),
+                        closed,
+                    };
+                }
+                if (d.op === 'addPoint') {
+                    if (d.edge) {
+                        const [tA, tB] = parseEdgePair(d.edge);
+                        const t = d.t ?? 0.5;
+                        return takePolyEdit(ex.frame_wasm_poly_add_point(
+                            pPos, vCount, pIdx, idxU32.length >>> 0, pUv, uvF32 ? uvF32.length >>> 0 : 0,
+                            1, tA, tB, +t, 0, 0));
+                    }
+                    if (!Number.isInteger(d.face) || d.face < 0 || d.face >= triCount) throw new Error('Choose a triangle');
+                    const w = d.barycentric || [1 / 3, 1 / 3, 1 / 3];
+                    if (w.length !== 3) throw new Error('Point must lie inside the triangle');
+                    return takePolyEdit(ex.frame_wasm_poly_add_point(
+                        pPos, vCount, pIdx, idxU32.length >>> 0, pUv, uvF32 ? uvF32.length >>> 0 : 0,
+                        0, d.face >>> 0, 0, +w[0], +w[1], +w[2]));
+                }
+                if (d.op === 'closeHole') {
+                    let flags = d.interactive ? 1 : 0, tA = 0, tB = 0;
+                    if (d.edge !== undefined) {
+                        [tA, tB] = parseEdgePair(d.edge);
+                        flags |= (tA === 0xffffffff ? 4 : 2);
+                    } else if (d.vertex !== undefined) {
+                        if (Number.isInteger(d.vertex) && d.vertex >= 0) { flags |= 8; tA = d.vertex >>> 0; }
+                        else flags |= 4;
+                    }
+                    const selE = d.selectedEdges?.length ? packEdges(d.selectedEdges) : null;
+                    const selV = d.selectedVertices?.length ? Uint32Array.from(d.selectedVertices.filter(x => Number.isInteger(x) && x >= 0)) : null;
+                    const selF = d.selectedFaces?.length ? Uint32Array.from(d.selectedFaces.filter(x => Number.isInteger(x) && x >= 0)) : null;
+                    return takePolyEdit(ex.frame_wasm_poly_close_hole(
+                        pPos, vCount, pIdx, idxU32.length >>> 0, pUv, uvF32 ? uvF32.length >>> 0 : 0,
+                        flags, tA, tB,
+                        selE?.length ? allocTemp(selE) : 0, selE ? (selE.length >>> 1) : 0,
+                        selV?.length ? allocTemp(selV) : 0, selV ? selV.length : 0,
+                        selF?.length ? allocTemp(selF) : 0, selF ? selF.length : 0));
+                }
+                if (d.op === 'bridge') {
+                    const hasExplicit = d.edges?.length ? 1 : 0;
+                    const eArr = hasExplicit ? packEdges(d.edges) : null;
+                    return takePolyEdit(ex.frame_wasm_poly_bridge(
+                        pPos, vCount, pIdx, idxU32.length >>> 0, pUv, uvF32 ? uvF32.length >>> 0 : 0,
+                        eArr?.length ? allocTemp(eArr) : 0, eArr ? (eArr.length >>> 1) : 0, hasExplicit));
+                }
+                if (d.op === 'lineCut') {
+                    if (!d.line || d.line.length < 2) throw new Error('Line Cut needs projected vertices and a line');
+                    let flags = 0, pProjOrScreen = 0, screenLen = 0;
+                    if (d.projection) {
+                        flags |= 1;
+                        const q = d.projection, pr = new Float64Array(22);
+                        pr.set(q.matrix, 0); pr.set(q.rect, 12); pr.set(q.offset, 16);
+                        pr[19] = q.orthographic ? 1 : 0; pr[20] = q.zoom; pr[21] = q.focal;
+                        pProjOrScreen = allocTemp(pr);
+                    } else {
+                        if (!d.screen || d.screen.length !== vCount * 3) throw new Error('Line Cut needs projected vertices and a line');
+                        const sc = d.screen instanceof Float64Array ? d.screen : Float64Array.from(d.screen);
+                        screenLen = sc.length >>> 0;
+                        pProjOrScreen = screenLen ? allocTemp(sc) : 0;
+                    }
+                    const ln = new Float64Array(d.line.length * 2);
+                    for (let i = 0; i < d.line.length; ++i) { ln[i * 2] = d.line[i][0]; ln[i * 2 + 1] = d.line[i][1]; }
+                    const pLine = allocTemp(ln);
+                    let pVis = 0, visCnt = 0;
+                    if (d.visibleLines != null) {
+                        flags |= 2;
+                        visCnt = d.visibleLines.length >>> 0;
+                        if (visCnt) {
+                            const vr = new Float64Array(visCnt * 9);
+                            for (let i = 0; i < visCnt; ++i) {
+                                const r = d.visibleLines[i], o = i * 9;
+                                vr[o] = r.segment; vr[o + 1] = r.face;
+                                vr[o + 2] = r.a[0]; vr[o + 3] = r.a[1]; vr[o + 4] = r.b[0]; vr[o + 5] = r.b[1];
+                                vr[o + 6] = r.start; vr[o + 7] = r.end; vr[o + 8] = r.step;
+                            }
+                            pVis = allocTemp(vr);
+                        }
+                    }
+                    const cf = d.cutFaces?.length ? Uint32Array.from(d.cutFaces.filter(x => Number.isInteger(x) && x >= 0)) : null;
+                    const ce = d.cutEdges?.length ? packEdges(d.cutEdges) : null;
+                    return takePolyEdit(ex.frame_wasm_poly_line_cut(
+                        pPos, vCount, pIdx, idxU32.length >>> 0, pUv, uvF32 ? uvF32.length >>> 0 : 0,
+                        flags, pProjOrScreen, screenLen, pLine, d.line.length >>> 0,
+                        pVis, visCnt,
+                        cf?.length ? allocTemp(cf) : 0, cf ? cf.length : 0,
+                        ce?.length ? allocTemp(ce) : 0, ce ? (ce.length >>> 1) : 0));
+                }
+                throw new Error('Unknown polygon operation');
+            } finally {
+                for (const ptr of extraAllocs) ex.frame_wasm_free(ptr);
+                if (pUv) ex.frame_wasm_free(pUv);
+                ex.frame_wasm_free(pIdx);
+                ex.frame_wasm_free(pPos);
             }
         },
 
@@ -910,12 +1197,14 @@ export async function loadFrameWasm(wasmSource) {
         },
 
         parseMeshFormat(kind, bytes) {
-            const p = allocBytes(bytes);
+            const u8Bytes = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+            const p = u8Bytes.byteLength ? allocBytes(u8Bytes) : ex.frame_wasm_alloc(1);
             let h = 0;
             try {
-                if (kind === 'ply') h = ex.frame_wasm_parse_ply(p, bytes.byteLength);
-                else if (kind === 'vtk') h = ex.frame_wasm_parse_vtk(p, bytes.byteLength);
-                else if (kind === 'obj') h = ex.frame_wasm_parse_obj(p, bytes.byteLength);
+                if (kind === 'ply') h = ex.frame_wasm_parse_ply(p, u8Bytes.byteLength);
+                else if (kind === 'vtk') h = ex.frame_wasm_parse_vtk(p, u8Bytes.byteLength);
+                else if (kind === 'obj') h = ex.frame_wasm_parse_obj(p, u8Bytes.byteLength);
+                else if (kind === 'stl') h = ex.frame_wasm_parse_stl(p, u8Bytes.byteLength);
                 else throw new Error('Unsupported mesh parser kind: ' + kind);
                 if (!h) throw new Error(lastError());
                 const hp = ex.frame_wasm_parsed_mesh_header(h);
@@ -932,7 +1221,9 @@ export async function loadFrameWasm(wasmSource) {
                     indices: ip ? new Uint32Array(mem.buffer, ip, triCount * 3).slice() : new Uint32Array(0),
                     vertexCount, triangleCount: triCount, nativeExact: true,
                 };
-                if (kind === 'obj') {
+                if (kind === 'stl') {
+                    out.backend = mp && ml ? textDecoder.decode(new Uint8Array(mem.buffer, mp, ml)) : 'wasm-core';
+                } else if (kind === 'obj') {
                     out.uv = up ? new Float32Array(mem.buffer, up, triCount * 6).slice() : null;
                     const meta = mp && ml ? JSON.parse(textDecoder.decode(new Uint8Array(mem.buffer, mp, ml))) : { mtllibs: [], ranges: [] };
                     out.mtllibs = meta.mtllibs;

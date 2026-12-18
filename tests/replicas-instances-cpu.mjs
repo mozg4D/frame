@@ -23,7 +23,14 @@ const {instanceSplineCPUChecks} = await (async () => {
   check('Direct self, chained Instance and generator-source cycles reject before mutation',()=>{assert.equal(api.dependencyValid(new Map(),new Map([['copy','hcopy']])),false);assert.equal(api.dependencyValid(new Map(),new Map([['copy','hsecond']])),false);assert.equal(api.dependencyValid(new Map([['copy','ex']]),new Map([['copy','hex']])),false);assert.equal(api.dependencyValid(new Map([['copy','stock']]),new Map([['copy','hstock']])),false);assert.equal(copy.parent,null);});
   check('Creation validates the proposed hierarchy including a new generator',()=>{const n={id:Symbol('new'),type:'extrude',parent:'stock',params:{}};assert.equal(api.dependencyValid(new Map([['copy',n.id]]),new Map([['copy','hstock']]),[n]),false);});
   const group=add('group','group'),leaf=add('leaf','spline','group'),groupCopy=add('groupCopy','instance',null,'hgroup');
-  check('Group Instances resolve editable child cages without authoring copies',()=>assert.deepEqual(api.splineSources(groupCopy).map(r=>r.node.id),['leaf']));
+  check('Only Spline Patch follows a direct Instance into a group of profile cages',()=>{
+    for(const owner of [extrude,add('lathe','lathe'),add('sweep','sweep'),add('cages','spline_patch')]){
+      groupCopy.parent=owner.id;
+      const resolved=api.generatorSources(owner).map(r=>[r.node.id,r.instances.map(n=>n.id)]);
+      assert.deepEqual(resolved,owner.type==='spline_patch'?[['leaf',['groupCopy']]]:[]);
+    }
+    groupCopy.parent=null;
+  });
   const mixed=add('mixed','group','ex'),solid=add('solid','cube','mixed'),profile=add('profile','spline','mixed'),nestedSolid=add('nestedSolid','extrude','mixed'),hiddenProfile=add('hiddenProfile','spline','nestedSolid'),mesh=add('mesh','mesh','mixed'),meshCopy=add('meshCopy','instance','mixed','hmesh');
   check('Extrude reads only direct children: grouped profiles, solids, surface generators and mesh Instances are ignored',()=>{assert.deepEqual(api.generatorSources(extrude).map(r=>r.node.id),[]);assert.equal(api.consumesInput(extrude,solid),false);assert.equal(api.consumesInput(extrude,profile),false);assert.equal(api.consumesInput(extrude,hiddenProfile),false);
     const direct=add('direct','spline','ex'),directSolid=add('directSolid','cube','ex');
@@ -33,7 +40,7 @@ const {instanceSplineCPUChecks} = await (async () => {
   check('Patch consumes its cage while solid children and their Instances stay independent',()=>{assert.deepEqual(api.generatorSources(patch).map(r=>r.node.id),['patchCage']);assert.equal(api.consumesInput(patch,patchCage),true);assert.equal(api.consumesInput(patch,patchSolid),false);assert.equal(api.consumesInput(patch,patchSolidCopy,'hpatchSolid'),false);});
   check('Other cage generator resolution is unchanged',()=>assert.deepEqual(api.splineSources(solid).map(r=>r.node.id),['solid']));
   const mixedCopy=add('mixedCopy','instance',null,'hmixed');
-  check('Mixed group Instance filters each leaf without duplicating or losing occurrence frames',()=>assert.deepEqual(api.splineSources(mixedCopy,[],new Set(),true).map(r=>[r.node.id,r.instances.map(n=>n.id)]),[['profile',['mixedCopy']]]));
+  check('Mixed group Instance filters each leaf without duplicating or losing occurrence frames',()=>assert.deepEqual(api.splineSources(mixedCopy,[],new Set(),true,null,true).map(r=>[r.node.id,r.instances.map(n=>n.id)]),[['profile',['mixedCopy']]]));
   const FM=Function('return ('+extractValue(html,'const FM=')+')')(),worlds=new Map(),pivots=new Map();
   const functions=extractBetween(html,'function instanceSourceFrame(','function instanceCreationFrame('),math=Function('FM','objectWorld','objectPivot','objectReference','objectRelativeFrame',functions+';return {splineOccurrenceFrame,splineOccurrencePivot};')(FM,h=>worlds.get(h)||FM.I(),h=>pivots.get(h)||FM.I(),objectReference,(from,to)=>FM.mul(FM.inv(worlds.get(to)||FM.I()),worlds.get(from)||FM.I())),near=(a,b)=>assert.ok(a.every((v,i)=>Math.abs(v-b[i])<1e-8),JSON.stringify({a:[...a],b:[...b]}));
   worlds.set('hsource',FM.translation([4800,200,30]));pivots.set('hsource',FM.translation([5,7,0]));worlds.set('hcopy',FM.translation([120,230,340]));worlds.set('hex',FM.translation([-10,20,30]));

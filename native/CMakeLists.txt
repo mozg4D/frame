@@ -115,74 +115,34 @@ endif()
 # Platform-agnostic Frame Core Libraries (Zero Win32/DX12 headers -> WASM-ready)
 # =============================================================================
 
+include(src/core_sources.cmake)
 add_library(frame_core STATIC
-    src/core/job_system.cpp
-    src/io/gzip_codec.cpp
+    ${FRAME_CORE_SOURCES}
 )
 target_include_directories(frame_core PUBLIC src)
 target_link_libraries(frame_core PUBLIC frame_compile_opts)
 
 add_library(frame_geometry STATIC
-    src/geometry/cad_generators.cpp
-    src/geometry/canonical_mesh.cpp
-    src/geometry/frame_parametric.cpp
-    src/geometry/mesh_boolean.cpp
-    src/geometry/mesh_edit.cpp
-    src/geometry/mesh_unite.cpp
-    src/geometry/primitives.cpp
-    src/geometry/procedural_plants.cpp
-    src/geometry/quad_spline_patch.cpp
-    src/geometry/retopology.cpp
-    src/geometry/rmf_ribbon_plan.cpp
-    src/geometry/spline_edit.cpp
-    src/geometry/spline_patch.cpp
-    src/geometry/uv_tools.cpp
+    ${FRAME_GEOMETRY_SOURCES}
 )
 target_include_directories(frame_geometry PUBLIC src)
 target_link_libraries(frame_geometry PUBLIC frame_core meshoptimizer)
 
 add_library(frame_scene STATIC
-    src/scene/animation.cpp
-    src/scene/morph_physics.cpp
-    src/scene/scene_store.cpp
-    src/scene/scene_store_helpers.cpp
-    src/scene/scene_properties.cpp
-    src/scene/scene_hierarchy.cpp
-    src/scene/scene_history.cpp
-    src/scene/scene_evaluation.cpp
-    src/scene/scene_instances.cpp
-    src/scene/scene_programs.cpp
-    src/scene/viewport_camera.cpp
+    ${FRAME_SCENE_SOURCES}
 )
 target_include_directories(frame_scene PUBLIC src)
 target_link_libraries(frame_scene PUBLIC frame_core frame_geometry)
 
 add_library(frame_io STATIC
-    src/io/extra_io.cpp
-    src/platform/executable_path_win32.cpp
-    src/io/file_instance.cpp
-    src/io/gltf_io.cpp
-    src/io/hash_codec.cpp
-    src/io/mesh_io.cpp
-    src/io/player_overlay.cpp
-    src/io/step_io.cpp
+    ${FRAME_IO_SOURCES}
+    ${FRAME_HOST_IO_SOURCES}
 )
 target_include_directories(frame_io PUBLIC src)
 target_link_libraries(frame_io PUBLIC frame_core frame_scene frame_geometry)
 
 add_library(frame_editor STATIC
-    src/editor/command_bus.cpp
-    src/editor/frame_ai_bridge.cpp
-    src/editor/frame_ai_tools.cpp
-    src/editor/frame_ai_values.cpp
-    src/editor/frame_ai_editing.cpp
-    src/editor/frame_ai_materials.cpp
-    src/editor/frame_ai_animation.cpp
-    src/editor/frame_ai_views.cpp
-    src/editor/frame_ai_collaboration.cpp
-    src/editor/plugin_host.cpp
-    src/editor/transform_gizmo.cpp
-    src/editor/selection_tools.cpp
+    ${FRAME_EDITOR_SOURCES}
 )
 target_include_directories(frame_editor PUBLIC src)
 target_link_libraries(frame_editor PUBLIC frame_core frame_scene frame_geometry frame_io)

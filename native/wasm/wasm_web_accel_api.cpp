@@ -1,4 +1,7 @@
 #include "frame_wasm_abi.hpp"
+#include "geometry/mesh_edit.hpp"
+#include "io/mesh_io.hpp"
+#include "scene/morph_physics.hpp"
 
 #include <algorithm>
 #include <array>
@@ -77,6 +80,11 @@ struct DeleteSlot {
     WasmDeleteResultHeader header{};
 };
 
+struct PolyEditSlot {
+    frame::mesh_edit::web_poly::PolyEditOutput out;
+    WasmPolyEditHeader                         header{};
+};
+
 struct FastPatchWireSlot {
     std::vector<uint32_t> lines;
     std::vector<uint32_t> triWireFlags;
@@ -87,6 +95,7 @@ struct FastPatchWireSlot {
 };
 
 struct ParsedMeshSlot {
+    std::vector<Vec3f> stlPositions; // Directly exposed as packed xyz, no second mesh copy.
     std::vector<float>    vertices;
     std::vector<uint32_t> indices;
     std::vector<float>    uv;
@@ -97,6 +106,7 @@ struct ParsedMeshSlot {
 std::unordered_map<uint32_t, std::unique_ptr<BlasSlot>>          gBlas;
 std::unordered_map<uint32_t, std::unique_ptr<TlasSlot>>          gTlas;
 std::unordered_map<uint32_t, std::unique_ptr<DeleteSlot>>        gDeletes;
+std::unordered_map<uint32_t, std::unique_ptr<PolyEditSlot>>      gPolyEdits;
 std::unordered_map<uint32_t, std::unique_ptr<FastPatchWireSlot>> gFastPatchWires;
 std::unordered_map<uint32_t, std::unique_ptr<ParsedMeshSlot>>    gParsedMeshes;
 
@@ -189,115 +199,6 @@ inline uint16_t float32ToFloat16Finite(float v) {
     if (exp > 30) return static_cast<uint16_t>(sign | 0x7bffu);
     const uint32_t rounded = (static_cast<uint32_t>(exp) << 10) + ((mant + 0x00001000u) >> 13);
     return static_cast<uint16_t>(rounded >= 0x7c00u ? (sign | 0x7bffu) : (sign | rounded));
-}
-
-// =============================================================================
-// XPBD Spline Physics Helpers (exact Float64 parity with FrameSplinePhysics)
-// =============================================================================
-
-inline void polarSO3(double s00, double s10, double s20,
-                     double s01, double s11, double s21,
-                     double s02, double s12, double s22,
-                     double out[9]) {
-    double r00 = s00, r10 = s10, r20 = s20;
-    double r01 = s01, r11 = s11, r21 = s21;
-    double r02 = s02, r12 = s12, r22 = s22;
-    const double det = r00 * (r11 * r22 - r12 * r21) -
-                       r01 * (r10 * r22 - r12 * r20) +
-                       r02 * (r10 * r21 - r11 * r20);
-    if (!std::isfinite(det) || std::abs(det) < 1e-12) {
-        out[0] = 1; out[1] = 0; out[2] = 0;
-        out[3] = 0; out[4] = 1; out[5] = 0;
-        out[6] = 0; out[7] = 0; out[8] = 1;
-        return;
-    }
-    if (det < 0.0) {
-        r00 = -r00; r10 = -r10; r20 = -r20;
-        r01 = -r01; r11 = -r11; r21 = -r21;
-        r02 = -r02; r12 = -r12; r22 = -r22;
-    }
-    for (int it = 0; it < 5; ++it) {
-        const double c00 = r11 * r22 - r12 * r21;
-        const double c01 = r12 * r20 - r10 * r22;
-        const double c02 = r10 * r21 - r11 * r20;
-        const double c10 = r02 * r21 - r01 * r22;
-        const double c11 = r00 * r22 - r02 * r20;
-        const double c12 = r01 * r20 - r00 * r21;
-        const double c20 = r01 * r12 - r02 * r11;
-        const double c21 = r02 * r10 - r00 * r12;
-        const double c22 = r00 * r11 - r01 * r10;
-        const double d = r00 * c00 + r01 * c01 + r02 * c02;
-        if (!std::isfinite(d) || std::abs(d) < 1e-12) break;
-        const double inv = 0.5 / d;
-        r00 = 0.5 * r00 + c00 * inv; r01 = 0.5 * r01 + c01 * inv; r02 = 0.5 * r02 + c02 * inv;
-        r10 = 0.5 * r10 + c10 * inv; r11 = 0.5 * r11 + c11 * inv; r12 = 0.5 * r12 + c12 * inv;
-        r20 = 0.5 * r20 + c20 * inv; r21 = 0.5 * r21 + c21 * inv; r22 = 0.5 * r22 + c22 * inv;
-    }
-    out[0] = r00; out[1] = r10; out[2] = r20;
-    out[3] = r01; out[4] = r11; out[5] = r21;
-    out[6] = r02; out[7] = r12; out[8] = r22;
-}
-
-inline void vecToVecRot(double ax, double ay, double az,
-                        double bx, double by, double bz,
-                        double out[9]) {
-    const double al = std::sqrt(ax * ax + ay * ay + az * az);
-    const double bl = std::sqrt(bx * bx + by * by + bz * bz);
-    if (al < 1e-10 || bl < 1e-10) {
-        out[0] = 1; out[1] = 0; out[2] = 0;
-        out[3] = 0; out[4] = 1; out[5] = 0;
-        out[6] = 0; out[7] = 0; out[8] = 1;
-        return;
-    }
-    ax /= al; ay /= al; az /= al;
-    bx /= bl; by /= bl; bz /= bl;
-    const double vx = ay * bz - az * by;
-    const double vy = az * bx - ax * bz;
-    const double vz = ax * by - ay * bx;
-    const double c = ax * bx + ay * by + az * bz;
-    if (c < -0.999999) {
-        const double px = std::abs(ax) < 0.9 ? 1.0 : 0.0;
-        const double py = std::abs(ax) < 0.9 ? 0.0 : 1.0;
-        const double pz = 0.0;
-        double kx = ay * pz - az * py;
-        double ky = az * px - ax * pz;
-        double kz = ax * py - ay * px;
-        const double kl = std::sqrt(kx * kx + ky * ky + kz * kz);
-        const double inv = kl > 0.0 ? 1.0 / kl : 1.0;
-        kx *= inv; ky *= inv; kz *= inv;
-        out[0] = 2 * kx * kx - 1; out[1] = 2 * kx * ky;     out[2] = 2 * kx * kz;
-        out[3] = 2 * kx * ky;     out[4] = 2 * ky * ky - 1; out[5] = 2 * ky * kz;
-        out[6] = 2 * kx * kz;     out[7] = 2 * ky * kz;     out[8] = 2 * kz * kz - 1;
-        return;
-    }
-    const double k = 1.0 / (1.0 + c);
-    out[0] = 1.0 - (vy * vy + vz * vz) * k; out[1] = vz + vx * vy * k;             out[2] = -vy + vx * vz * k;
-    out[3] = -vz + vx * vy * k;             out[4] = 1.0 - (vx * vx + vz * vz) * k; out[5] = vx + vy * vz * k;
-    out[6] = vy + vx * vz * k;              out[7] = -vx + vy * vz * k;             out[8] = 1.0 - (vx * vx + vy * vy) * k;
-}
-
-inline void solveDistanceConstraint(double* pos, const double* invMass,
-                                    int32_t a, int32_t b, double restLen, double compliance) {
-    const double wa = invMass[a];
-    const double wb = invMass[b];
-    const double wSum = wa + wb;
-    if (wSum <= 0.0) return;
-    const size_t oa = static_cast<size_t>(a) * 3u;
-    const size_t ob = static_cast<size_t>(b) * 3u;
-    const double dx = pos[ob] - pos[oa];
-    const double dy = pos[ob + 1] - pos[oa + 1];
-    const double dz = pos[ob + 2] - pos[oa + 2];
-    const double dist = std::sqrt(dx * dx + dy * dy + dz * dz);
-    if (dist < 1e-12) return;
-    const double diff = (dist - restLen) / (dist * (wSum + compliance));
-    if (wa > 0.0) {
-        const double s = wa * diff;
-        pos[oa] += dx * s; pos[oa + 1] += dy * s; pos[oa + 2] += dz * s;
-    }
-    if (wb > 0.0) {
-        const double s = wb * diff;
-        pos[ob] -= dx * s; pos[ob + 1] -= dy * s; pos[ob + 2] -= dz * s;
-    }
 }
 
 // =============================================================================
@@ -415,6 +316,7 @@ inline bool parseStrictDouble(const char* ptr, size_t len, double& out) {
         size_t i = 0u;
         bool neg = false;
         if (ptr[0] == '-') { neg = true; i = 1u; }
+        else if (ptr[0] == '+') { i = 1u; }
         if (i < len) {
             uint64_t mant = 0u;
             uint32_t sigDigits = 0u;
@@ -569,6 +471,11 @@ uint32_t storeParsedMesh(std::unique_ptr<ParsedMeshSlot> slot) {
     h.vertexCount = static_cast<uint32_t>(slot->vertices.size() / 3u);
     h.triCount    = static_cast<uint32_t>(slot->indices.size() / 3u);
     h.verticesPtr = slot->vertices.empty() ? 0u : ptrToU32(slot->vertices.data());
+    if (!slot->stlPositions.empty()) {
+        static_assert(sizeof(Vec3f) == sizeof(float) * 3u);
+        h.vertexCount = static_cast<uint32_t>(slot->stlPositions.size());
+        h.verticesPtr = ptrToU32(slot->stlPositions.data());
+    }
     h.indicesPtr  = slot->indices.empty() ? 0u : ptrToU32(slot->indices.data());
     h.uvPtr       = slot->uv.empty() ? 0u : ptrToU32(slot->uv.data());
     h.metaJsonPtr = slot->metaJson.empty() ? 0u : ptrToU32(slot->metaJson.data());
@@ -1407,206 +1314,80 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_physics_step(const WasmPhysicsStepD
         }
     }
 
-    const uint32_t substeps = std::max(1u, std::min(32u, desc->substeps));
-    const double h = desc->dt / static_cast<double>(substeps);
-    const double gx = desc->gravity[0], gy = desc->gravity[1], gz = desc->gravity[2];
-    const double dampFactor = std::pow(std::max(0.0, 1.0 - desc->damping), 1.0 / static_cast<double>(substeps));
-    const double stiff = std::max(0.0, std::min(1.0, desc->stiffness));
-    const double stretchComp = stiff >= 0.999 ? 0.0 : (1.0 - stiff) * 1e-3 / (h * h);
-    const double bendStiff = std::max(0.0, std::min(1.0, desc->bendStiffness));
-    const double bendComp = bendStiff >= 0.999 ? 0.0 : (1.0 - bendStiff) * 5e-3 / (h * h);
-    const double follow = std::max(0.0, std::min(1.0, desc->followStiffness));
-    const double followStep = follow > 0.0 ? 1.0 - std::pow(1.0 - follow, 1.0 / static_cast<double>(substeps)) : 0.0;
-    const bool hasGround = desc->hasGroundY != 0u;
-    const double groundY = desc->groundY;
-
-    for (uint32_t s = 0; s < substeps; ++s) {
-        for (uint32_t i = 0; i < vCount; ++i) {
-            const size_t o = static_cast<size_t>(i) * 3u;
-            if (invM[i] <= 0.0) {
-                pos[o] = prevPos[o] = targP[o];
-                pos[o + 1] = prevPos[o + 1] = targP[o + 1];
-                pos[o + 2] = prevPos[o + 2] = targP[o + 2];
-                vel[o] = vel[o + 1] = vel[o + 2] = 0.0;
-                continue;
-            }
-            prevPos[o] = pos[o]; prevPos[o + 1] = pos[o + 1]; prevPos[o + 2] = pos[o + 2];
-            vel[o]     = (vel[o]     + gx * h) * dampFactor;
-            vel[o + 1] = (vel[o + 1] + gy * h) * dampFactor;
-            vel[o + 2] = (vel[o + 2] + gz * h) * dampFactor;
-            pos[o]     += vel[o] * h;
-            pos[o + 1] += vel[o + 1] * h;
-            pos[o + 2] += vel[o + 2] * h;
-        }
-        if (stiff > 0.0) {
-            for (uint32_t e = 0; e < eCount; ++e) {
-                solveDistanceConstraint(pos, invM, edges[e * 2u], edges[e * 2u + 1u], restL[e], stretchComp);
-            }
-        }
-        if (bendStiff > 0.0) {
-            for (uint32_t b = 0; b < bendCount; ++b) {
-                solveDistanceConstraint(pos, invM, bends[b * 2u], bends[b * 2u + 1u], bendL[b], bendComp);
-            }
-        }
-        if (followStep > 0.0) {
-            for (uint32_t i = 0; i < vCount; ++i) {
-                if (invM[i] <= 0.0) continue;
-                const size_t o = static_cast<size_t>(i) * 3u;
-                pos[o]     += (targP[o]     - pos[o])     * followStep;
-                pos[o + 1] += (targP[o + 1] - pos[o + 1]) * followStep;
-                pos[o + 2] += (targP[o + 2] - pos[o + 2]) * followStep;
-            }
-        }
-        if (hasGround || colCount > 0u) {
-            for (uint32_t i = 0; i < vCount; ++i) {
-                if (invM[i] <= 0.0) continue;
-                const size_t o = static_cast<size_t>(i) * 3u;
-                double px = pos[o], py = pos[o + 1], pz = pos[o + 2];
-                if (hasGround && py < groundY) py = groundY;
-                for (uint32_t ci = 0; ci < colCount; ++ci) {
-                    const double* c = cols + static_cast<size_t>(ci) * 8u;
-                    const double rad = c[7];
-                    if (c[0] < 0.5) {
-                        const double dx = px - c[1], dy = py - c[2], dz = pz - c[3];
-                        const double d = std::sqrt(dx * dx + dy * dy + dz * dz);
-                        if (d < rad) {
-                            const double sc = d > 1e-9 ? rad / d : 1.0;
-                            px = c[1] + (d > 1e-9 ? dx * sc : 0.0);
-                            py = c[2] + (d > 1e-9 ? dy * sc : rad);
-                            pz = c[3] + (d > 1e-9 ? dz * sc : 0.0);
-                        }
-                    } else {
-                        const double abx = c[4] - c[1], aby = c[5] - c[2], abz = c[6] - c[3];
-                        const double ab2 = abx * abx + aby * aby + abz * abz;
-                        const double t = ab2 > 1e-12
-                            ? std::max(0.0, std::min(1.0, ((px - c[1]) * abx + (py - c[2]) * aby + (pz - c[3]) * abz) / ab2))
-                            : 0.0;
-                        const double qx = c[1] + abx * t, qy = c[2] + aby * t, qz = c[3] + abz * t;
-                        const double dx = px - qx, dy = py - qy, dz = pz - qz;
-                        const double d = std::sqrt(dx * dx + dy * dy + dz * dz);
-                        if (d < rad) {
-                            const double sc = d > 1e-9 ? rad / d : 1.0;
-                            px = qx + (d > 1e-9 ? dx * sc : 0.0);
-                            py = qy + (d > 1e-9 ? dy * sc : rad);
-                            pz = qz + (d > 1e-9 ? dz * sc : 0.0);
-                        }
-                    }
-                }
-                pos[o] = px; pos[o + 1] = py; pos[o + 2] = pz;
-            }
-        }
-        const double invH = 1.0 / h;
-        for (uint32_t i = 0; i < vCount; ++i) {
-            if (invM[i] <= 0.0) continue;
-            const size_t o = static_cast<size_t>(i) * 3u;
-            vel[o]     = (pos[o]     - prevPos[o])     * invH;
-            vel[o + 1] = (pos[o + 1] - prevPos[o + 1]) * invH;
-            vel[o + 2] = (pos[o + 2] - prevPos[o + 2]) * invH;
-        }
-    }
-
-    double ke = 0.0, maxDisp = 0.0;
-    for (uint32_t i = 0; i < vCount; ++i) {
-        const size_t o = static_cast<size_t>(i) * 3u;
-        if (invM[i] > 0.0) {
-            const double m = 1.0 / invM[i];
-            ke += 0.5 * m * (vel[o] * vel[o] + vel[o + 1] * vel[o + 1] + vel[o + 2] * vel[o + 2]);
-        }
-        const double dx = pos[o] - restP[o], dy = pos[o + 1] - restP[o + 1], dz = pos[o + 2] - restP[o + 2];
-        const double d = std::sqrt(dx * dx + dy * dy + dz * dz);
-        if (d > maxDisp) maxDisp = d;
-    }
-    outStats[0] = ke;
-    outStats[1] = maxDisp;
-
-    // Local-star Kabsch/Higham polar rotations + rotated scaled handles
-    std::vector<double> rotMats(static_cast<size_t>(vCount) * 9u);
-    for (uint32_t i = 0; i < vCount; ++i) {
-        const size_t o3 = static_cast<size_t>(i) * 3u;
-        outPos[o3]     = static_cast<float>(pos[o3]);
-        outPos[o3 + 1] = static_cast<float>(pos[o3 + 1]);
-        outPos[o3 + 2] = static_cast<float>(pos[o3 + 2]);
-
-        const uint32_t aBeg = adjOff[i], aEnd = adjOff[i + 1u];
-        const uint32_t deg = aEnd - aBeg;
-        double* R = rotMats.data() + static_cast<size_t>(i) * 9u;
-        if (deg == 0u) {
-            R[0] = 1; R[1] = 0; R[2] = 0; R[3] = 0; R[4] = 1; R[5] = 0; R[6] = 0; R[7] = 0; R[8] = 1;
-            continue;
-        }
-        const double rx = restP[o3], ry = restP[o3 + 1], rz = restP[o3 + 2];
-        const double px = pos[o3],   py = pos[o3 + 1],   pz = pos[o3 + 2];
-        if (deg == 1u) {
-            const size_t jo = static_cast<size_t>(adjDat[aBeg]) * 3u;
-            vecToVecRot(restP[jo] - rx, restP[jo + 1] - ry, restP[jo + 2] - rz,
-                        pos[jo] - px,   pos[jo + 1] - py,   pos[jo + 2] - pz, R);
-            continue;
-        }
-        double s00 = 0, s10 = 0, s20 = 0, s01 = 0, s11 = 0, s21 = 0, s02 = 0, s12 = 0, s22 = 0, lSum = 0;
-        for (uint32_t k = aBeg; k < aEnd; ++k) {
-            const size_t jo = static_cast<size_t>(adjDat[k]) * 3u;
-            const double d0x = restP[jo] - rx, d0y = restP[jo + 1] - ry, d0z = restP[jo + 2] - rz;
-            const double d1x = pos[jo]   - px, d1y = pos[jo + 1]   - py, d1z = pos[jo + 2]   - pz;
-            lSum += d0x * d0x + d0y * d0y + d0z * d0z;
-            s00 += d1x * d0x; s10 += d1y * d0x; s20 += d1z * d0x;
-            s01 += d1x * d0y; s11 += d1y * d0y; s21 += d1z * d0y;
-            s02 += d1x * d0z; s12 += d1y * d0z; s22 += d1z * d0z;
-        }
-        const int32_t su = stars[i * 2u], sv = stars[i * 2u + 1u];
-        if (su >= 0 && sv >= 0 && su < vCountI && sv < vCountI) {
-            const size_t uo = static_cast<size_t>(su) * 3u, vo = static_cast<size_t>(sv) * 3u;
-            const double a0x = restP[uo] - rx, a0y = restP[uo + 1] - ry, a0z = restP[uo + 2] - rz;
-            const double b0x = restP[vo] - rx, b0y = restP[vo + 1] - ry, b0z = restP[vo + 2] - rz;
-            const double n0x = a0y * b0z - a0z * b0y, n0y = a0z * b0x - a0x * b0z, n0z = a0x * b0y - a0y * b0x;
-            const double n0l = std::sqrt(n0x * n0x + n0y * n0y + n0z * n0z);
-            const double a1x = pos[uo] - px, a1y = pos[uo + 1] - py, a1z = pos[uo + 2] - pz;
-            const double b1x = pos[vo] - px, b1y = pos[vo + 1] - py, b1z = pos[vo + 2] - pz;
-            const double n1x = a1y * b1z - a1z * b1y, n1y = a1z * b1x - a1x * b1z, n1z = a1x * b1y - a1y * b1x;
-            const double n1l = std::sqrt(n1x * n1x + n1y * n1y + n1z * n1z);
-            if (n0l > 1e-10 && n1l > 1e-10) {
-                const double scale = (lSum / static_cast<double>(deg)) / (n0l * n1l);
-                s00 += n1x * n0x * scale; s10 += n1y * n0x * scale; s20 += n1z * n0x * scale;
-                s01 += n1x * n0y * scale; s11 += n1y * n0y * scale; s21 += n1z * n0y * scale;
-                s02 += n1x * n0z * scale; s12 += n1y * n0z * scale; s22 += n1z * n0z * scale;
-            }
-        }
-        polarSO3(s00, s10, s20, s01, s11, s21, s02, s12, s22, R);
-    }
-
-    for (uint32_t e = 0; e < eCount; ++e) {
-        const uint32_t a = static_cast<uint32_t>(edges[e * 2u]);
-        const uint32_t b = static_cast<uint32_t>(edges[e * 2u + 1u]);
-        const double l0 = restL[e];
-        const size_t oa = static_cast<size_t>(a) * 3u, ob = static_cast<size_t>(b) * 3u;
-        const double dx = pos[ob] - pos[oa], dy = pos[ob + 1] - pos[oa + 1], dz = pos[ob + 2] - pos[oa + 2];
-        const double l1 = std::sqrt(dx * dx + dy * dy + dz * dz);
-        const double sc = l0 > 1e-8 ? l1 / l0 : 1.0;
-        const size_t ho = static_cast<size_t>(e) * 6u;
-        const double hax = restH[ho], hay = restH[ho + 1], haz = restH[ho + 2];
-        if (hax * hax + hay * hay + haz * haz > 1e-18) {
-            const double* ra = rotMats.data() + static_cast<size_t>(a) * 9u;
-            outHandles[ho]     = static_cast<float>((ra[0] * hax + ra[3] * hay + ra[6] * haz) * sc);
-            outHandles[ho + 1] = static_cast<float>((ra[1] * hax + ra[4] * hay + ra[7] * haz) * sc);
-            outHandles[ho + 2] = static_cast<float>((ra[2] * hax + ra[5] * hay + ra[8] * haz) * sc);
-        } else {
-            outHandles[ho] = outHandles[ho + 1] = outHandles[ho + 2] = 0.0f;
-        }
-        const double hbx = restH[ho + 3], hby = restH[ho + 4], hbz = restH[ho + 5];
-        if (hbx * hbx + hby * hby + hbz * hbz > 1e-18) {
-            const double* rb = rotMats.data() + static_cast<size_t>(b) * 9u;
-            outHandles[ho + 3] = static_cast<float>((rb[0] * hbx + rb[3] * hby + rb[6] * hbz) * sc);
-            outHandles[ho + 4] = static_cast<float>((rb[1] * hbx + rb[4] * hby + rb[7] * hbz) * sc);
-            outHandles[ho + 5] = static_cast<float>((rb[2] * hbx + rb[5] * hby + rb[8] * hbz) * sc);
-        } else {
-            outHandles[ho + 3] = outHandles[ho + 4] = outHandles[ho + 5] = 0.0f;
-        }
-    }
+    frame::XpbdStepInputs xpbd{};
+    xpbd.vCount             = vCount;
+    xpbd.eCount             = eCount;
+    xpbd.bendCount          = bendCount;
+    xpbd.substeps           = std::max(1u, std::min(32u, desc->substeps));
+    xpbd.dt                 = desc->dt;
+    xpbd.gravity[0]         = desc->gravity[0];
+    xpbd.gravity[1]         = desc->gravity[1];
+    xpbd.gravity[2]         = desc->gravity[2];
+    xpbd.damping            = desc->damping;
+    xpbd.stiffness          = desc->stiffness;
+    xpbd.bendStiffness      = desc->bendStiffness;
+    xpbd.followStiffness    = desc->followStiffness;
+    xpbd.hasGroundY         = (desc->hasGroundY != 0u);
+    xpbd.groundY            = desc->groundY;
+    xpbd.pos                = pos;
+    xpbd.prevPos            = prevPos;
+    xpbd.vel                = vel;
+    xpbd.restPos            = restP;
+    xpbd.targetPos          = targP;
+    xpbd.invMass            = invM;
+    xpbd.edges              = edges;
+    xpbd.restEdgeLen        = restL;
+    xpbd.restHandles        = restH;
+    xpbd.bendPairs          = bends;
+    xpbd.bendRestLen        = bendL;
+    xpbd.adjOffsets         = adjOff;
+    xpbd.adjData            = adjDat;
+    xpbd.starPairs          = stars;
+    xpbd.packedColliders    = cols;
+    xpbd.colliderCount      = colCount;
+    xpbd.outPosF32          = outPos;
+    xpbd.outHandlesF32      = outHandles;
+    xpbd.outKineticEnergy   = &outStats[0];
+    xpbd.outMaxDisplacement = &outStats[1];
+    frame::stepSplineXpbdAndHandles(xpbd);
     return 1u;
 }
 
 // =============================================================================
-// 5. Polygon Soft Selection Geodesic Dijkstra & Polygon Mesh Delete Compaction
+// 5. Unified Polygon Modeling Kernels (Soft Selection, Delete, Availability, Loop, Boundary, AddPoint, CloseHole, Bridge, LineCut)
 // =============================================================================
+
+namespace {
+
+uint32_t storePolyEditResult(frame::mesh_edit::web_poly::PolyEditOutput&& editOut) {
+    auto slot = std::make_unique<PolyEditSlot>();
+    slot->out = std::move(editOut);
+    WasmPolyEditHeader& h = slot->header;
+    h.vertexCount   = slot->out.vertexCount;
+    h.triCount      = slot->out.triCount;
+    h.flags         = (slot->out.unchanged ? 1u : 0u) |
+                      (slot->out.interactiveNoOp ? 2u : 0u) |
+                      (slot->out.hasCreatedVertex ? 4u : 0u);
+    h.createdVertex = slot->out.createdVertex;
+    h.verticesPtr   = slot->out.vertices.empty() ? 0u : ptrToU32(slot->out.vertices.data());
+    h.indicesPtr    = slot->out.indices.empty() ? 0u : ptrToU32(slot->out.indices.data());
+    h.uvPtr         = slot->out.uv.empty() ? 0u : ptrToU32(slot->out.uv.data());
+    h.sourceFacesPtr = slot->out.sourceFaces.empty() ? 0u : ptrToU32(slot->out.sourceFaces.data());
+    const uint32_t handle = gNextAccelHandle++;
+    gPolyEdits.emplace(handle, std::move(slot));
+    return handle;
+}
+
+} // namespace
+
+FRAME_WASM_EXPORT const WasmPolyEditHeader* frame_wasm_poly_edit_header(uint32_t handle) {
+    auto it = gPolyEdits.find(handle);
+    return it != gPolyEdits.end() ? &it->second->header : nullptr;
+}
+
+FRAME_WASM_EXPORT void frame_wasm_poly_edit_free(uint32_t handle) {
+    gPolyEdits.erase(handle);
+}
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_soft_selection_weights(
     const float* posPtr, uint32_t vertCount,
@@ -1614,10 +1395,6 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_soft_selection_weights(
     const uint32_t* seedsPtr, uint32_t seedCount,
     double radius, const double* mat16Ptr) {
     setLastError("");
-    if (!std::isfinite(radius) || !(radius > 0.0) || seedCount == 0u || vertCount == 0u) {
-        setLastError("Soft Selection needs a positive radius and selected vertices");
-        return 0u;
-    }
     if (!readableRange(posPtr, static_cast<size_t>(vertCount) * 3u, sizeof(float), alignof(float)) ||
         !readableRange(idxPtr, idxCount, sizeof(uint32_t), alignof(uint32_t)) ||
         !readableRange(seedsPtr, seedCount, sizeof(uint32_t), alignof(uint32_t)) ||
@@ -1625,128 +1402,16 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_soft_selection_weights(
         setLastError("Soft Selection input buffer out of bounds");
         return 0u;
     }
-    for (uint32_t i = 0; i < seedCount; ++i) {
-        if (seedsPtr[i] >= vertCount) {
-            setLastError("Soft Selection needs a positive radius and selected vertices");
-            return 0u;
-        }
+    std::vector<float> weights;
+    std::string err;
+    if (!frame::mesh_edit::web_poly::softSelectionWeights(
+            posPtr, vertCount, idxPtr, idxCount, seedsPtr, seedCount, radius, mat16Ptr, weights, err)) {
+        setLastError(std::move(err));
+        return 0u;
     }
-    const uint32_t triCount = idxCount / 3u;
-    for (uint32_t i = 0; i < triCount * 3u; ++i) {
-        if (idxPtr[i] >= vertCount) {
-            setLastError("Soft Selection mesh index out of bounds");
-            return 0u;
-        }
-    }
-
-    // Build compact CSR adjacency via counting sort (zero hash maps / zero strings)
-    std::vector<uint32_t> deg(vertCount, 0u);
-    for (uint32_t f = 0; f < triCount; ++f) {
-        const uint32_t a = idxPtr[f * 3u], b = idxPtr[f * 3u + 1u], c = idxPtr[f * 3u + 2u];
-        deg[a] += 2u; deg[b] += 2u; deg[c] += 2u;
-    }
-    std::vector<uint32_t> offsets(static_cast<size_t>(vertCount) + 1u, 0u);
-    for (uint32_t v = 0; v < vertCount; ++v) offsets[v + 1u] = offsets[v] + deg[v];
-    std::vector<uint32_t> cursor(offsets.begin(), offsets.begin() + vertCount);
-    std::vector<uint32_t> adj(offsets[vertCount]);
-    for (uint32_t f = 0; f < triCount; ++f) {
-        const uint32_t a = idxPtr[f * 3u], b = idxPtr[f * 3u + 1u], c = idxPtr[f * 3u + 2u];
-        adj[cursor[a]++] = b; adj[cursor[a]++] = c;
-        adj[cursor[b]++] = a; adj[cursor[b]++] = c;
-        adj[cursor[c]++] = a; adj[cursor[c]++] = b;
-    }
-    // Sort and deduplicate each vertex's adjacency slice in-place
-    std::vector<uint32_t> adjEnd(vertCount);
-    for (uint32_t v = 0; v < vertCount; ++v) {
-        uint32_t* beg = adj.data() + offsets[v];
-        uint32_t* end = adj.data() + offsets[v + 1u];
-        if (end - beg > 1) {
-            std::sort(beg, end);
-            end = std::unique(beg, end);
-        }
-        adjEnd[v] = static_cast<uint32_t>(end - adj.data());
-    }
-
-    const bool hasMat = mat16Ptr != nullptr;
-    double m00 = 1, m10 = 0, m20 = 0, m01 = 0, m11 = 1, m21 = 0, m02 = 0, m12 = 0, m22 = 1;
-    if (hasMat) {
-        m00 = mat16Ptr[0]; m10 = mat16Ptr[1]; m20 = mat16Ptr[2];
-        m01 = mat16Ptr[4]; m11 = mat16Ptr[5]; m21 = mat16Ptr[6];
-        m02 = mat16Ptr[8]; m12 = mat16Ptr[9]; m22 = mat16Ptr[10];
-    }
-
-    const double kInf = std::numeric_limits<double>::infinity();
-    std::vector<double> dist(vertCount, kInf);
-    struct HeapNode { double d; uint32_t v; };
-    std::vector<HeapNode> heap;
-    heap.reserve(std::min<size_t>(vertCount, 4096u));
-    auto pushHeap = [&](double d, uint32_t v) {
-        size_t i = heap.size();
-        heap.push_back({d, v});
-        while (i > 0u) {
-            const size_t p = (i - 1u) >> 1u;
-            if (heap[p].d <= d) break;
-            heap[i] = heap[p];
-            i = p;
-        }
-        heap[i] = {d, v};
-    };
-    auto popHeap = [&]() -> HeapNode {
-        const HeapNode top = heap[0];
-        const HeapNode last = heap.back();
-        heap.pop_back();
-        if (!heap.empty()) {
-            size_t i = 0u, n = heap.size();
-            heap[0] = last;
-            while (i * 2u + 1u < n) {
-                size_t j = i * 2u + 1u;
-                if (j + 1u < n && heap[j + 1u].d < heap[j].d) ++j;
-                if (heap[i].d <= heap[j].d) break;
-                std::swap(heap[i], heap[j]);
-                i = j;
-            }
-        }
-        return top;
-    };
-
-    for (uint32_t i = 0; i < seedCount; ++i) {
-        const uint32_t s = seedsPtr[i];
-        if (dist[s] != 0.0) {
-            dist[s] = 0.0;
-            pushHeap(0.0, s);
-        }
-    }
-
-    while (!heap.empty()) {
-        const HeapNode cur = popHeap();
-        if (cur.d != dist[cur.v] || cur.d > radius) continue;
-        const size_t np = static_cast<size_t>(cur.v) * 3u;
-        const double nx = posPtr[np], ny = posPtr[np + 1u], nz = posPtr[np + 2u];
-        const uint32_t aBeg = offsets[cur.v], aEnd = adjEnd[cur.v];
-        for (uint32_t k = aBeg; k < aEnd; ++k) {
-            const uint32_t q = adj[k];
-            const size_t qp = static_cast<size_t>(q) * 3u;
-            double dx = nx - posPtr[qp], dy = ny - posPtr[qp + 1u], dz = nz - posPtr[qp + 2u];
-            if (hasMat) {
-                const double tx = m00 * dx + m01 * dy + m02 * dz;
-                const double ty = m10 * dx + m11 * dy + m12 * dz;
-                const double tz = m20 * dx + m21 * dy + m22 * dz;
-                dx = tx; dy = ty; dz = tz;
-            }
-            const double nextD = cur.d + std::sqrt(dx * dx + dy * dy + dz * dz);
-            if (nextD < dist[q] && nextD <= radius) {
-                dist[q] = nextD;
-                pushHeap(nextD, q);
-            }
-        }
-    }
-
     std::vector<uint8_t> out(static_cast<size_t>(vertCount) * sizeof(float));
-    float* w = reinterpret_cast<float*>(out.data());
-    const double invR = kPi / radius;
-    for (uint32_t i = 0; i < vertCount; ++i) {
-        const double x = dist[i];
-        w[i] = (x > radius) ? 0.0f : static_cast<float>(0.5 + 0.5 * std::cos(x * invR));
+    if (!weights.empty()) {
+        std::memcpy(out.data(), weights.data(), out.size());
     }
     return storeBytesResult(std::move(out));
 }
@@ -1767,118 +1432,27 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_mesh_delete(
         setLastError("Invalid mesh delete input buffers");
         return 0u;
     }
-
-    std::vector<uint8_t> removed(triCount, 0u);
-    std::vector<uint8_t> used(vertCount, 0u);
-    uint32_t keepCount = 0u;
-
-    if (mode == 2u) {
-        std::vector<uint8_t> faceDrop(triCount, 0u);
-        for (uint32_t i = 0; i < removeCount; ++i) {
-            if (removeIdsPtr[i] < triCount) faceDrop[removeIdsPtr[i]] = 1u;
-        }
-        for (uint32_t f = 0; f < triCount; ++f) {
-            if (faceDrop[f]) { removed[f] = 1u; continue; }
-            const uint32_t a = idxPtr[f * 3u], b = idxPtr[f * 3u + 1u], c = idxPtr[f * 3u + 2u];
-            if (a >= vertCount || b >= vertCount || c >= vertCount) {
-                setLastError("Mesh delete index out of bounds");
-                return 0u;
-            }
-            used[a] = used[b] = used[c] = 1u;
-            ++keepCount;
-        }
-    } else if (mode == 1u) {
-        std::vector<uint8_t> endpointMask(vertCount, 0u);
-        FlatMapU64ToU64 edgeSet(removeCount);
-        for (uint32_t i = 0; i < removeCount; ++i) {
-            const uint32_t u = removeIdsPtr[i * 2u], v = removeIdsPtr[i * 2u + 1u];
-            if (u < vertCount) endpointMask[u] = 1u;
-            if (v < vertCount) endpointMask[v] = 1u;
-            edgeSet.insert(packUndirectedEdge(u, v), 1u, false);
-        }
-        for (uint32_t f = 0; f < triCount; ++f) {
-            const uint32_t a = idxPtr[f * 3u], b = idxPtr[f * 3u + 1u], c = idxPtr[f * 3u + 2u];
-            if (a >= vertCount || b >= vertCount || c >= vertCount) {
-                setLastError("Mesh delete index out of bounds");
-                return 0u;
-            }
-            const bool drop = (endpointMask[a] && endpointMask[b] && edgeSet.find(packUndirectedEdge(a, b))) ||
-                              (endpointMask[b] && endpointMask[c] && edgeSet.find(packUndirectedEdge(b, c))) ||
-                              (endpointMask[c] && endpointMask[a] && edgeSet.find(packUndirectedEdge(c, a)));
-            if (drop) { removed[f] = 1u; continue; }
-            used[a] = used[b] = used[c] = 1u;
-            ++keepCount;
-        }
-    } else {
-        std::vector<uint8_t> vertDrop(vertCount, 0u);
-        for (uint32_t i = 0; i < removeCount; ++i) {
-            if (removeIdsPtr[i] < vertCount) vertDrop[removeIdsPtr[i]] = 1u;
-        }
-        for (uint32_t f = 0; f < triCount; ++f) {
-            const uint32_t a = idxPtr[f * 3u], b = idxPtr[f * 3u + 1u], c = idxPtr[f * 3u + 2u];
-            if (a >= vertCount || b >= vertCount || c >= vertCount) {
-                setLastError("Mesh delete index out of bounds");
-                return 0u;
-            }
-            if (vertDrop[a] || vertDrop[b] || vertDrop[c]) { removed[f] = 1u; continue; }
-            used[a] = used[b] = used[c] = 1u;
-            ++keepCount;
-        }
+    frame::mesh_edit::web_poly::PolyEditOutput editOut;
+    std::string err;
+    if (!frame::mesh_edit::web_poly::deleteComponents(
+            posPtr, vertCount, idxPtr, idxCount, hasUv ? uvPtr : nullptr, uvFloatCount,
+            mode, removeIdsPtr, removeCount, editOut, err)) {
+        setLastError(std::move(err));
+        return 0u;
     }
-
     auto slot = std::make_unique<DeleteSlot>();
-    slot->sourceFaces.resize(keepCount);
-    if (keepCount == triCount) {
-        slot->header.vertexCount = vertCount;
-        slot->header.triCount = triCount;
-        slot->header.unchanged = 1u;
-        slot->header.sourceFacesPtr = slot->sourceFaces.empty() ? 0u : ptrToU32(slot->sourceFaces.data());
-        const uint32_t handle = gNextAccelHandle++;
-        gDeletes.emplace(handle, std::move(slot));
-        return handle;
-    }
-
-    std::vector<uint32_t> remap(vertCount, 0u);
-    uint32_t newVertCount = 0u;
-    for (uint32_t i = 0; i < vertCount; ++i) {
-        if (used[i]) remap[i] = newVertCount++;
-    }
-    slot->vertices.resize(static_cast<size_t>(newVertCount) * 3u);
-    slot->indices.resize(static_cast<size_t>(keepCount) * 3u);
-    if (hasUv) slot->uv.resize(static_cast<size_t>(keepCount) * 6u);
-
-    for (uint32_t i = 0; i < vertCount; ++i) {
-        if (used[i]) {
-            const size_t dst = static_cast<size_t>(remap[i]) * 3u;
-            const size_t src = static_cast<size_t>(i) * 3u;
-            slot->vertices[dst]     = posPtr[src];
-            slot->vertices[dst + 1] = posPtr[src + 1];
-            slot->vertices[dst + 2] = posPtr[src + 2];
-        }
-    }
-    uint32_t j = 0u;
-    for (uint32_t f = 0; f < triCount; ++f) {
-        if (!removed[f]) {
-            slot->sourceFaces[j] = static_cast<int32_t>(f);
-            slot->indices[j * 3u + 0u] = remap[idxPtr[f * 3u + 0u]];
-            slot->indices[j * 3u + 1u] = remap[idxPtr[f * 3u + 1u]];
-            slot->indices[j * 3u + 2u] = remap[idxPtr[f * 3u + 2u]];
-            if (hasUv) {
-                std::memcpy(&slot->uv[static_cast<size_t>(j) * 6u], &uvPtr[static_cast<size_t>(f) * 6u], 6u * sizeof(float));
-            }
-            ++j;
-        }
-    }
-
+    slot->vertices    = std::move(editOut.vertices);
+    slot->indices     = std::move(editOut.indices);
+    slot->uv          = std::move(editOut.uv);
+    slot->sourceFaces = std::move(editOut.sourceFaces);
     WasmDeleteResultHeader& h = slot->header;
-    h.vertexCount = newVertCount;
-    h.triCount = keepCount;
-    h.unchanged = 0u;
-    h.verticesPtr = slot->vertices.empty() ? 0u : ptrToU32(slot->vertices.data());
-    h.indicesPtr = slot->indices.empty() ? 0u : ptrToU32(slot->indices.data());
-    h.uvPtr = slot->uv.empty() ? 0u : ptrToU32(slot->uv.data());
+    h.vertexCount    = editOut.vertexCount;
+    h.triCount       = editOut.triCount;
+    h.unchanged      = editOut.unchanged ? 1u : 0u;
+    h.verticesPtr    = slot->vertices.empty() ? 0u : ptrToU32(slot->vertices.data());
+    h.indicesPtr     = slot->indices.empty() ? 0u : ptrToU32(slot->indices.data());
+    h.uvPtr          = slot->uv.empty() ? 0u : ptrToU32(slot->uv.data());
     h.sourceFacesPtr = slot->sourceFaces.empty() ? 0u : ptrToU32(slot->sourceFaces.data());
-
     const uint32_t handle = gNextAccelHandle++;
     gDeletes.emplace(handle, std::move(slot));
     return handle;
@@ -1891,6 +1465,204 @@ FRAME_WASM_EXPORT const WasmDeleteResultHeader* frame_wasm_mesh_delete_header(ui
 
 FRAME_WASM_EXPORT void frame_wasm_mesh_delete_free(uint32_t handle) {
     gDeletes.erase(handle);
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_poly_availability(
+    const float* posPtr, uint32_t vertCount,
+    const uint32_t* idxPtr, uint32_t idxCount) {
+    setLastError("");
+    if (!readableRange(posPtr, static_cast<size_t>(vertCount) * 3u, sizeof(float), alignof(float)) ||
+        !readableRange(idxPtr, idxCount, sizeof(uint32_t), alignof(uint32_t))) {
+        setLastError("Invalid polygon availability buffers");
+        return 0u;
+    }
+    bool canClose = false, canBridge = false;
+    std::string err;
+    if (!frame::mesh_edit::web_poly::availability(posPtr, vertCount, idxPtr, idxCount, canClose, canBridge, err)) {
+        setLastError(std::move(err));
+        return 0u;
+    }
+    return 1u | (canClose ? 2u : 0u) | (canBridge ? 4u : 0u);
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_poly_loop_or_boundary(
+    const float* posPtr, uint32_t vertCount,
+    const uint32_t* idxPtr, uint32_t idxCount,
+    uint32_t isLoop, uint32_t targetKind, uint32_t targetA, uint32_t targetB) {
+    setLastError("");
+    if (!readableRange(posPtr, static_cast<size_t>(vertCount) * 3u, sizeof(float), alignof(float)) ||
+        !readableRange(idxPtr, idxCount, sizeof(uint32_t), alignof(uint32_t))) {
+        setLastError("Invalid polygon topology buffers");
+        return 0u;
+    }
+    frame::mesh_edit::web_poly::LoopOrBoundaryOutput res;
+    std::string err;
+    if (!frame::mesh_edit::web_poly::loopOrBoundary(
+            posPtr, vertCount, idxPtr, idxCount, isLoop != 0u, targetKind, targetA, targetB, res, err)) {
+        setLastError(std::move(err));
+        return 0u;
+    }
+    const uint32_t count = static_cast<uint32_t>(res.vertices.size());
+    std::vector<uint8_t> out((2u + static_cast<size_t>(count)) * sizeof(uint32_t));
+    uint32_t* dst = reinterpret_cast<uint32_t*>(out.data());
+    dst[0] = (res.found ? 1u : 0u) | (res.closed ? 2u : 0u);
+    dst[1] = count;
+    if (count > 0u) {
+        std::memcpy(dst + 2u, res.vertices.data(), static_cast<size_t>(count) * sizeof(uint32_t));
+    }
+    return storeBytesResult(std::move(out));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_poly_add_point(
+    const float* posPtr, uint32_t vertCount,
+    const uint32_t* idxPtr, uint32_t idxCount,
+    const float* uvPtr, uint32_t uvFloatCount,
+    uint32_t isEdge, uint32_t targetA, uint32_t targetB,
+    double param0, double param1, double param2) {
+    setLastError("");
+    const uint32_t triCount = idxCount / 3u;
+    const bool hasUv = uvPtr != nullptr && uvFloatCount >= static_cast<size_t>(triCount) * 6u;
+    if (!readableRange(posPtr, static_cast<size_t>(vertCount) * 3u, sizeof(float), alignof(float)) ||
+        !readableRange(idxPtr, idxCount, sizeof(uint32_t), alignof(uint32_t)) ||
+        (hasUv && !readableRange(uvPtr, static_cast<size_t>(triCount) * 6u, sizeof(float), alignof(float)))) {
+        setLastError("Invalid polygon addPoint buffers");
+        return 0u;
+    }
+    frame::mesh_edit::web_poly::PolyEditOutput editOut;
+    std::string err;
+    if (!frame::mesh_edit::web_poly::addPoint(
+            posPtr, vertCount, idxPtr, idxCount, hasUv ? uvPtr : nullptr, uvFloatCount,
+            isEdge != 0u, targetA, targetB, param0, param1, param2, editOut, err)) {
+        setLastError(std::move(err));
+        return 0u;
+    }
+    return storePolyEditResult(std::move(editOut));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_poly_close_hole(
+    const float* posPtr, uint32_t vertCount,
+    const uint32_t* idxPtr, uint32_t idxCount,
+    const float* uvPtr, uint32_t uvFloatCount,
+    uint32_t flags, uint32_t targetA, uint32_t targetB,
+    const uint32_t* selEdgesPtr, uint32_t selEdgePairCount,
+    const uint32_t* selVertsPtr, uint32_t selVertCount,
+    const uint32_t* selFacesPtr, uint32_t selFaceCount) {
+    setLastError("");
+    const uint32_t triCount = idxCount / 3u;
+    const bool hasUv = uvPtr != nullptr && uvFloatCount >= static_cast<size_t>(triCount) * 6u;
+    if (!readableRange(posPtr, static_cast<size_t>(vertCount) * 3u, sizeof(float), alignof(float)) ||
+        !readableRange(idxPtr, idxCount, sizeof(uint32_t), alignof(uint32_t)) ||
+        (hasUv && !readableRange(uvPtr, static_cast<size_t>(triCount) * 6u, sizeof(float), alignof(float))) ||
+        (selEdgePairCount > 0u && !readableRange(selEdgesPtr, static_cast<size_t>(selEdgePairCount) * 2u, sizeof(uint32_t), alignof(uint32_t))) ||
+        (selVertCount > 0u && !readableRange(selVertsPtr, selVertCount, sizeof(uint32_t), alignof(uint32_t))) ||
+        (selFaceCount > 0u && !readableRange(selFacesPtr, selFaceCount, sizeof(uint32_t), alignof(uint32_t)))) {
+        setLastError("Invalid polygon closeHole buffers");
+        return 0u;
+    }
+    frame::mesh_edit::web_poly::PolyEditOutput editOut;
+    std::string err;
+    if (!frame::mesh_edit::web_poly::closeHole(
+            posPtr, vertCount, idxPtr, idxCount, hasUv ? uvPtr : nullptr, uvFloatCount,
+            flags, targetA, targetB,
+            selEdgesPtr, selEdgePairCount, selVertsPtr, selVertCount, selFacesPtr, selFaceCount,
+            editOut, err)) {
+        setLastError(std::move(err));
+        return 0u;
+    }
+    return storePolyEditResult(std::move(editOut));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_poly_bridge(
+    const float* posPtr, uint32_t vertCount,
+    const uint32_t* idxPtr, uint32_t idxCount,
+    const float* uvPtr, uint32_t uvFloatCount,
+    const uint32_t* edgesPtr, uint32_t edgePairCount, uint32_t hasExplicitEdges) {
+    setLastError("");
+    const uint32_t triCount = idxCount / 3u;
+    const bool hasUv = uvPtr != nullptr && uvFloatCount >= static_cast<size_t>(triCount) * 6u;
+    if (!readableRange(posPtr, static_cast<size_t>(vertCount) * 3u, sizeof(float), alignof(float)) ||
+        !readableRange(idxPtr, idxCount, sizeof(uint32_t), alignof(uint32_t)) ||
+        (hasUv && !readableRange(uvPtr, static_cast<size_t>(triCount) * 6u, sizeof(float), alignof(float))) ||
+        (edgePairCount > 0u && !readableRange(edgesPtr, static_cast<size_t>(edgePairCount) * 2u, sizeof(uint32_t), alignof(uint32_t)))) {
+        setLastError("Invalid polygon bridge buffers");
+        return 0u;
+    }
+    frame::mesh_edit::web_poly::PolyEditOutput editOut;
+    std::string err;
+    if (!frame::mesh_edit::web_poly::bridge(
+            posPtr, vertCount, idxPtr, idxCount, hasUv ? uvPtr : nullptr, uvFloatCount,
+            edgesPtr, edgePairCount, hasExplicitEdges != 0u, editOut, err)) {
+        setLastError(std::move(err));
+        return 0u;
+    }
+    return storePolyEditResult(std::move(editOut));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_poly_line_cut(
+    const float* posPtr, uint32_t vertCount,
+    const uint32_t* idxPtr, uint32_t idxCount,
+    const float* uvPtr, uint32_t uvFloatCount,
+    uint32_t flags,
+    const double* projOrScreenPtr, uint32_t screenFloatCount,
+    const double* linePtr, uint32_t linePointCount,
+    const double* visRunsPtr, uint32_t visRunCount,
+    const uint32_t* cutFacesPtr, uint32_t cutFaceCount,
+    const uint32_t* cutEdgesPtr, uint32_t cutEdgePairCount) {
+    setLastError("");
+    const uint32_t triCount = idxCount / 3u;
+    const bool hasUv = uvPtr != nullptr && uvFloatCount >= static_cast<size_t>(triCount) * 6u;
+    const bool hasProj = (flags & 1u) != 0u;
+    const bool hasVis  = (flags & 2u) != 0u;
+    const size_t projOrScreenDoubles = hasProj ? 22u : static_cast<size_t>(screenFloatCount);
+    if (!readableRange(posPtr, static_cast<size_t>(vertCount) * 3u, sizeof(float), alignof(float)) ||
+        !readableRange(idxPtr, idxCount, sizeof(uint32_t), alignof(uint32_t)) ||
+        (hasUv && !readableRange(uvPtr, static_cast<size_t>(triCount) * 6u, sizeof(float), alignof(float))) ||
+        (projOrScreenDoubles > 0u && !readableRange(projOrScreenPtr, projOrScreenDoubles, sizeof(double), alignof(double))) ||
+        (linePointCount > 0u && !readableRange(linePtr, static_cast<size_t>(linePointCount) * 2u, sizeof(double), alignof(double))) ||
+        (visRunCount > 0u && !readableRange(visRunsPtr, static_cast<size_t>(visRunCount) * 9u, sizeof(double), alignof(double))) ||
+        (cutFaceCount > 0u && !readableRange(cutFacesPtr, cutFaceCount, sizeof(uint32_t), alignof(uint32_t))) ||
+        (cutEdgePairCount > 0u && !readableRange(cutEdgesPtr, static_cast<size_t>(cutEdgePairCount) * 2u, sizeof(uint32_t), alignof(uint32_t)))) {
+        setLastError("Invalid polygon lineCut buffers");
+        return 0u;
+    }
+
+    frame::mesh_edit::web_poly::ProjectionParams projParams{};
+    if (hasProj && projOrScreenPtr != nullptr) {
+        std::memcpy(projParams.matrix, projOrScreenPtr, 12u * sizeof(double));
+        std::memcpy(projParams.rect, projOrScreenPtr + 12u, 4u * sizeof(double));
+        std::memcpy(projParams.offset, projOrScreenPtr + 16u, 3u * sizeof(double));
+        projParams.orthographic = (projOrScreenPtr[19] != 0.0);
+        projParams.zoom = projOrScreenPtr[20];
+        projParams.focal = projOrScreenPtr[21];
+    }
+
+    std::vector<frame::mesh_edit::web_poly::VisibleLineRun> visRuns;
+    if (hasVis && visRunCount > 0u && visRunsPtr != nullptr) {
+        visRuns.resize(visRunCount);
+        for (uint32_t i = 0; i < visRunCount; ++i) {
+            const double* r = visRunsPtr + static_cast<size_t>(i) * 9u;
+            visRuns[i] = {
+                static_cast<uint32_t>(r[0]),
+                static_cast<uint32_t>(r[1]),
+                r[2], r[3], r[4], r[5], r[6], r[7], r[8]
+            };
+        }
+    }
+
+    frame::mesh_edit::web_poly::PolyEditOutput editOut;
+    std::string err;
+    if (!frame::mesh_edit::web_poly::lineCut(
+            posPtr, vertCount, idxPtr, idxCount, hasUv ? uvPtr : nullptr, uvFloatCount,
+            hasProj ? &projParams : nullptr,
+            hasProj ? nullptr : projOrScreenPtr, screenFloatCount,
+            linePtr, linePointCount,
+            hasVis, visRuns.empty() ? nullptr : visRuns.data(), visRunCount,
+            cutFacesPtr, cutFaceCount, cutEdgesPtr, cutEdgePairCount,
+            editOut, err)) {
+        setLastError(std::move(err));
+        return 0u;
+    }
+    return storePolyEditResult(std::move(editOut));
 }
 
 // =============================================================================
@@ -1913,33 +1685,10 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_surface_sample_areas(
 
     std::vector<uint8_t> out(sizeof(double) * (static_cast<size_t>(triCount) + 1u));
     double* dst = reinterpret_cast<double*>(out.data());
-    double* cum = dst + 1;
-    const double m0 = cols9Ptr[0], m1 = cols9Ptr[1], m2 = cols9Ptr[2];
-    const double m3 = cols9Ptr[3], m4 = cols9Ptr[4], m5 = cols9Ptr[5];
-    const double m6 = cols9Ptr[6], m7 = cols9Ptr[7], m8 = cols9Ptr[8];
     double total = 0.0;
-
-    for (uint32_t f = 0; f < triCount; ++f) {
-        const uint32_t ia = idxPtr[f * 3u], ib = idxPtr[f * 3u + 1u], ic = idxPtr[f * 3u + 2u];
-        if (ia >= vertCount || ib >= vertCount || ic >= vertCount) {
-            setLastError("Surface sampler index out of bounds");
-            return 0u;
-        }
-        const size_t a = static_cast<size_t>(ia) * 3u, b = static_cast<size_t>(ib) * 3u, c = static_cast<size_t>(ic) * 3u;
-        const double ax = posPtr[a], ay = posPtr[a + 1], az = posPtr[a + 2];
-        const double bx = posPtr[b], by = posPtr[b + 1], bz = posPtr[b + 2];
-        const double cx = posPtr[c], cy = posPtr[c + 1], cz = posPtr[c + 2];
-        const double ux = bx - ax, uy = by - ay, uz = bz - az;
-        const double vx = cx - ax, vy = cy - ay, vz = cz - az;
-        const double x = uy * vz - uz * vy, y = uz * vx - ux * vz, z = ux * vy - uy * vx;
-        const double tx = m0 * x + m3 * y + m6 * z;
-        const double ty = m1 * x + m4 * y + m7 * z;
-        const double tz = m2 * x + m5 * y + m8 * z;
-        total += std::sqrt(tx * tx + ty * ty + tz * tz);
-        cum[f] = total;
-    }
-    if (!(total > 0.0) || !std::isfinite(total)) {
-        setLastError("Object Cloner needs a nondegenerate surface");
+    const char* err = nullptr;
+    if (!frame::computeSurfaceSampleAreas(posPtr, vertCount, idxPtr, triCount, cols9Ptr, total, dst + 1, &err)) {
+        setLastError(err ? err : "Object Cloner needs a nondegenerate surface");
         return 0u;
     }
     dst[0] = total;
@@ -1965,42 +1714,11 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_surface_sample_points(
     }
     std::vector<uint8_t> out(static_cast<size_t>(count) * 6u * sizeof(double));
     double* dst = reinterpret_cast<double*>(out.data());
-    auto nextRand = [&]() -> double {
-        seed = seed * 1664525u + 1013904223u;
-        return static_cast<double>(seed) / 4294967296.0;
-    };
-
-    for (uint32_t i = 0; i < count; ++i) {
-        const double area = nextRand() * totalArea;
-        uint32_t lo = 0u, hi = triCount - 1u;
-        while (lo < hi) {
-            const uint32_t mid = (lo + hi) >> 1u;
-            if (cumulativePtr[mid] <= area) lo = mid + 1u;
-            else hi = mid;
-        }
-        const uint32_t ia = idxPtr[lo * 3u], ib = idxPtr[lo * 3u + 1u], ic = idxPtr[lo * 3u + 2u];
-        if (ia >= vertCount || ib >= vertCount || ic >= vertCount) {
-            setLastError("Surface sampler index out of bounds");
-            return 0u;
-        }
-        const size_t a = static_cast<size_t>(ia) * 3u, b = static_cast<size_t>(ib) * 3u, c = static_cast<size_t>(ic) * 3u;
-        const double u = std::sqrt(nextRand());
-        const double v = nextRand();
-        const double w0 = 1.0 - u, w1 = u * (1.0 - v), w2 = u * v;
-        const double ax = posPtr[a], ay = posPtr[a + 1], az = posPtr[a + 2];
-        const double bx = posPtr[b], by = posPtr[b + 1], bz = posPtr[b + 2];
-        const double cx = posPtr[c], cy = posPtr[c + 1], cz = posPtr[c + 2];
-        const double ux = bx - ax, uy = by - ay, uz = bz - az;
-        const double vx = cx - ax, vy = cy - ay, vz = cz - az;
-        const double nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
-        const double len = std::sqrt(nx * nx + ny * ny + nz * nz);
-        const size_t o = static_cast<size_t>(i) * 6u;
-        dst[o + 0] = ax * w0 + bx * w1 + cx * w2;
-        dst[o + 1] = ay * w0 + by * w1 + cy * w2;
-        dst[o + 2] = az * w0 + bz * w1 + cz * w2;
-        dst[o + 3] = nx / len;
-        dst[o + 4] = ny / len;
-        dst[o + 5] = nz / len;
+    const char* err = nullptr;
+    if (count > 0u && !frame::sampleSurfacePointsLcg(
+            posPtr, vertCount, idxPtr, cumulativePtr, triCount, totalArea, count, seed, dst, &err)) {
+        setLastError(err ? err : "Invalid surface sampling inputs");
+        return 0u;
     }
     return storeBytesResult(std::move(out));
 }
@@ -3268,6 +2986,24 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_parse_obj(const uint8_t* dataPtr, uint32_t
     }
     js += "]}";
 
+    return storeParsedMesh(std::move(slot));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_parse_stl(const uint8_t* dataPtr, uint32_t byteLen) {
+    setLastError("");
+    if (!dataPtr || byteLen < 15u || !readableRange(dataPtr, byteLen, 1u)) {
+        setLastError("STL file is too short.");
+        return 0u;
+    }
+
+    auto slot = std::make_unique<ParsedMeshSlot>();
+    std::string error;
+    if (!frame::io::decodeStlGeometry({dataPtr, byteLen}, 1.0, frame::io::StlPolicy::WebImport,
+                                      slot->stlPositions, slot->indices, &error)) {
+        setLastError(error.c_str());
+        return 0u;
+    }
+    slot->metaJson = "wasm-core";
     return storeParsedMesh(std::move(slot));
 }
 

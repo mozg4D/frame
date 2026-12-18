@@ -15,54 +15,14 @@ set(MESHOPT_BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 add_subdirectory("${FRAME_MESHOPT_DIR}" meshoptimizer EXCLUDE_FROM_ALL)
 find_package(Threads REQUIRED)
 
+include("${FRAME_TEST_SRC}/core_sources.cmake")
 add_library(frame_test_core STATIC
-    "${FRAME_TEST_SRC}/core/job_system.cpp"
-    "${FRAME_TEST_SRC}/geometry/cad_generators.cpp"
-    "${FRAME_TEST_SRC}/geometry/canonical_mesh.cpp"
-    "${FRAME_TEST_SRC}/geometry/frame_parametric.cpp"
-    "${FRAME_TEST_SRC}/geometry/mesh_boolean.cpp"
-    "${FRAME_TEST_SRC}/geometry/mesh_edit.cpp"
-    "${FRAME_TEST_SRC}/geometry/mesh_unite.cpp"
-    "${FRAME_TEST_SRC}/geometry/primitives.cpp"
-    "${FRAME_TEST_SRC}/geometry/procedural_plants.cpp"
-    "${FRAME_TEST_SRC}/geometry/quad_spline_patch.cpp"
-    "${FRAME_TEST_SRC}/geometry/retopology.cpp"
-    "${FRAME_TEST_SRC}/geometry/rmf_ribbon_plan.cpp"
-    "${FRAME_TEST_SRC}/geometry/spline_edit.cpp"
-    "${FRAME_TEST_SRC}/geometry/spline_patch.cpp"
-    "${FRAME_TEST_SRC}/geometry/uv_tools.cpp"
-    "${FRAME_TEST_SRC}/scene/animation.cpp"
-    "${FRAME_TEST_SRC}/scene/morph_physics.cpp"
-    "${FRAME_TEST_SRC}/scene/scene_store.cpp"
-    "${FRAME_TEST_SRC}/scene/scene_store_helpers.cpp"
-    "${FRAME_TEST_SRC}/scene/scene_properties.cpp"
-    "${FRAME_TEST_SRC}/scene/scene_hierarchy.cpp"
-    "${FRAME_TEST_SRC}/scene/scene_history.cpp"
-    "${FRAME_TEST_SRC}/scene/scene_evaluation.cpp"
-    "${FRAME_TEST_SRC}/scene/scene_instances.cpp"
-    "${FRAME_TEST_SRC}/scene/scene_programs.cpp"
-    "${FRAME_TEST_SRC}/scene/viewport_camera.cpp"
-    "${FRAME_TEST_SRC}/io/extra_io.cpp"
-    "$<$<PLATFORM_ID:Windows>:${FRAME_TEST_SRC}/platform/executable_path_win32.cpp>"
-    "${FRAME_TEST_SRC}/io/file_instance.cpp"
-    "${FRAME_TEST_SRC}/io/gltf_io.cpp"
-    "${FRAME_TEST_SRC}/io/gzip_codec.cpp"
-    "${FRAME_TEST_SRC}/io/hash_codec.cpp"
-    "${FRAME_TEST_SRC}/io/mesh_io.cpp"
-    "${FRAME_TEST_SRC}/io/player_overlay.cpp"
-    "${FRAME_TEST_SRC}/io/step_io.cpp"
-    "${FRAME_TEST_SRC}/editor/command_bus.cpp"
-    "${FRAME_TEST_SRC}/editor/frame_ai_bridge.cpp"
-    "${FRAME_TEST_SRC}/editor/frame_ai_tools.cpp"
-    "${FRAME_TEST_SRC}/editor/frame_ai_values.cpp"
-    "${FRAME_TEST_SRC}/editor/frame_ai_editing.cpp"
-    "${FRAME_TEST_SRC}/editor/frame_ai_materials.cpp"
-    "${FRAME_TEST_SRC}/editor/frame_ai_animation.cpp"
-    "${FRAME_TEST_SRC}/editor/frame_ai_views.cpp"
-    "${FRAME_TEST_SRC}/editor/frame_ai_collaboration.cpp"
-    "${FRAME_TEST_SRC}/editor/plugin_host.cpp"
-    "${FRAME_TEST_SRC}/editor/selection_tools.cpp"
-    "${FRAME_TEST_SRC}/editor/transform_gizmo.cpp"
+    ${FRAME_CORE_SOURCES}
+    ${FRAME_GEOMETRY_SOURCES}
+    ${FRAME_SCENE_SOURCES}
+    ${FRAME_IO_SOURCES}
+    ${FRAME_HOST_IO_SOURCES}
+    ${FRAME_EDITOR_SOURCES}
 )
 target_include_directories(frame_test_core PUBLIC "${FRAME_TEST_SRC}")
 target_link_libraries(frame_test_core PUBLIC meshoptimizer Threads::Threads)
@@ -115,7 +75,7 @@ set_target_properties(frame_core_tests frame_core_bridge PROPERTIES
 # One process per suite: a crash is isolated and CTest can still run the rest.
 # Existing temporary-file fixtures have fixed names, so keep these serial.
 set(FRAME_CPU_SUITES
-    CoreMath SoaScene500k Meshletizer SplinePatchGenerator HashCodecAndRealFiles
+    SharedPwaCore CoreMath SoaScene500k Meshletizer SplinePatchGenerator HashCodecAndRealFiles
     EditorCoreGizmoCommandBus CoreSceneHistoryGeneratorsAndCommands
     CorePolygonModelingAndPrimitives CoreIoAndCamerasAndGizmo
     CadInteractiveSplinesAndGenerators CadBooleanAndRetopology

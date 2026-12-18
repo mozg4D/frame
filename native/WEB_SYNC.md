@@ -1,5 +1,13 @@
 # Web (`index.html`) ↔ Native (`native/`) Sync Log
 
+## December 18, 2026
+
+- The Windows editor, portable CPU tests and WebAssembly build use the source lists in `src/core_sources.cmake`. File watching, PE packaging and Win32 path lookup belong to the host. The standalone exporter embeds the same PWA shell and optimized WASM file served by the service worker.
+- Shared C++ algorithms cover polygon graph traversal, geodesic weights, component removal, plant geometry and bark, STL coordinate conversion and welding, spline physics and surface sampling. The PWA worker and main thread dispatch polygon operations through one WASM adapter. JS remains the reference and fallback. Native editing retains its own mesh representation and history. Native complete-file import rejects malformed STL input more strictly than browser import.
+- Cloner uses the PWA random sequence, family pivots and surface frames. Morph Solve stops at the PWA residual tolerance. XPBD uses the PWA defaults, damping fraction and pinned mass semantics. Public gravity uses mm/s² and ground coordinates use mm. Native storage uses metres. HASH and physics inspection share configuration serialization. Named pins follow authored vertex IDs across save and reload.
+- Scene Control and frameAI use the same canonical type names, including plugin-defined types. Extrude, Lathe and Sweep take explicit inputs in `scene.create`, including an empty list. Interactive native CAD commands retain their sample profiles. Group expansion follows the PWA direct-profile rules. Native RMF Sweep still uses separate profile and path roles, scale and twist. The web symmetric Sweep and WebGPU CAD grid changes remain intact.
+- The upstream Wave 6 host, atlas paging, recording and modular packaging are retained. Targeted tests cover desktop glyph page selection and quad readback, spline reparent and Undo, named pins, high drag, HASH round trips and 18 rope trajectories against the PWA. Generator, replica and physics scenarios passed 169 checks per runtime on the browser, portable bridge and standalone DX12 editor.
+
 ## December 17, 2026
 
 - Web Sweep now builds a symmetric two-spline lattice with a geometry-based joint and no pivot input. The independent native C++ Sweep still uses profile and path roles. Web editable cages with matching translated rings can skip cycle search after geometric validation. Ordered planar Extrude profiles share cap triangulation and boundary samples with the spline kernel. Make Editable still resolves an ordinary Spline Patch. These web construction changes do not alter the HASH format.

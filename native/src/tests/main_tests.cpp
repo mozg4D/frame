@@ -2620,7 +2620,7 @@ static void testFullCoreGeneratorsTagsDocAndFrameAi(JobSystem& jobs) {
         CHECK(mt.evaluatePolygon(m), "MorphTag polygon evaluation succeeds");
         CHECK(std::abs(m.positions[0].y - (mt.restPositions[0].y + 0.5f)) < 1e-3f, "MorphTag 50% Linear weight shifts vertices accurately");
 
-        // Spline Physics XPBD drop & ground collision (v0 pinned by default, v1..v3 free-fall to groundY)
+        // Spline Physics XPBD drop & ground collision (pin v0, let the other vertices fall to groundY)
         SplineCageData cage = spline_edit::makeSquareSpline(1.0, 1.0, 0.2, 2);
         for (auto& v : cage.vertices) v.pos.y += 2.0;
         SplinePhysicsTag phys{};
@@ -2628,6 +2628,8 @@ static void testFullCoreGeneratorsTagsDocAndFrameAi(JobSystem& jobs) {
         phys.hasGroundY = true;
         phys.groundY = 0.0;
         phys.followStiff = 0.0;
+        phys.vertexMass = 1.0;
+        phys.pinVertices(std::array<u32, 1>{0}, true, cage.vertices.size(), &cage);
         phys.resetFromCage(cage);
         const f64 startY0 = cage.vertices[0].pos.y;
         const f64 startY2 = cage.vertices[2].pos.y;
@@ -11114,20 +11116,50 @@ static void testWave6Cat13To14Parity(JobSystem& jobs,
 
             // Queue more than the initial allocation and force multiple atlas pages.
             {
-                uiRenderer.beginFrame(640, 480);
-                for (u32 i = 0; i < 25000; ++i)
-                    uiRenderer.pushRect({0, 0, 2, 2}, {0, 0, 640, 480}, 0xffffffffu);
-                uiRenderer.beginSubPass(640, 480);
-                CHECK(uiRenderer.passStart() == 25000, "UI subpass retains more than 24576 quads");
+                constexpr u32 width = 640, height = 360;
+                const Vec4f clip{0, 0, width, height};
+                uiRenderer.beginFrame(width, height);
+                for (u32 i = 0; i < 30000; ++i)
+                    uiRenderer.pushRect({0, 0, 2, 2}, clip, 0xffffffffu);
                 auto& atlas = uiRenderer.textAtlas();
                 const auto first = atlas.getGlyph('A', ui::FontKind::Sans, 72);
-                bool paged = false;
-                for (u32 size = 72; size > 40 && !paged; --size)
-                    for (u32 cp = 33; cp < 127; ++cp)
-                        if (atlas.getGlyph(cp, ui::FontKind::Sans, size).atlasSrv != first.atlasSrv) paged = true;
+                uiRenderer.pushText("A", 340, 40, clip, ui::FontKind::Sans, 72, 0xffffffffu);
+                u32 spillSize = 0;
+                for (u32 size = 72; size > 40 && !spillSize; --size) {
+                    for (u32 cp = 33; cp < 127; ++cp) atlas.getGlyph(cp, ui::FontKind::Sans, size);
+                    if (atlas.getGlyph('A', ui::FontKind::Sans, size).atlasSrv != first.atlasSrv) spillSize = size;
+                }
                 const auto again = atlas.getGlyph('A', ui::FontKind::Sans, 72);
-                CHECK(paged && first.atlasSrv != kInvalidU32 && first.atlasSrv == again.atlasSrv &&
+                CHECK(spillSize && first.atlasSrv != kInvalidU32 && first.atlasSrv == again.atlasSrv &&
                       first.u0 == again.u0 && first.v0 == again.v0, "Full glyph page preserves queued UVs");
+                if (spillSize) uiRenderer.pushText("A", 440, 40, clip, ui::FontKind::Sans,
+                                                   static_cast<f32>(spillSize), 0xffffffffu);
+                uiRenderer.pushRect({520, 240, 620, 340}, clip, packRgba8(20, 235, 80, 255));
+                render::ViewportTargets rt;
+                rt.resize(dx12, width, height);
+                auto* cmd = dx12.beginFrameCommands(0);
+                const float black[4] = {0, 0, 0, 1};
+                auto rtv = dx12.rtvHeap().cpu(rt.colorTex.rtvIndex);
+                cmd->ClearRenderTargetView(rtv, black, 0, nullptr);
+                uiRenderer.render(cmd, 0, rt.colorTex.resource.Get(), rtv, false);
+                dx12.submitFrameCommands(0);
+                dx12.waitIdle();
+                const auto pixels = visBuf.readbackColorRgbaSync(rt);
+                CHECK(pixels.size() == width * height * 4, "Read back UI frame");
+                if (pixels.size() == width * height * 4) {
+                    const size_t marker = (290 * width + 570) * 4;
+                    CHECK(pixels[marker + 1] > 220 && pixels[marker] < 40, "GPU draws beyond initial UI capacity");
+                    auto lit = [&](u32 left) {
+                        u32 count = 0;
+                        for (u32 y = 40; y < 150; ++y) for (u32 x = left; x < left + 80; ++x)
+                            count += pixels[(y * width + x) * 4] > 80;
+                        return count;
+                    };
+                    CHECK(lit(335) > 20 && lit(435) > 20, "GPU samples both glyph atlas pages in one draw");
+                }
+                rt.destroy(dx12);
+                uiRenderer.beginSubPass(width, height);
+                CHECK(uiRenderer.passStart() >= 30003, "UI subpass retains all queued quads");
             }
 
             // 2. OP-13.06 GPU Live Cubic UV Projection Pixel Diff (updateMeshUvProjectionInPlace)
@@ -11633,7 +11665,7 @@ static void testWave6Cat15To17Parity(JobSystem& jobs,
         SplinePhysicsTag phys{};
         phys.enabled      = true;
         phys.gravity      = {0.0, -9.81, 0.0};
-        phys.damping      = 0.94; // retention = 1 - 0.06 drag
+        phys.damping      = 0.94; // High drag must not be reinterpreted as velocity retention.
         phys.stretchStiff = 0.85;
         phys.bendStiff    = 0.45;
         phys.hasGroundY   = true;
@@ -11681,7 +11713,7 @@ static void testWave6Cat15To17Parity(JobSystem& jobs,
                   "OP-15.04 vertexMass == 0.0 keeps all vertices stationary");
         }
 
-        // HASH round-trip preserves damping retention (drag conversion) & analytic sphere/capsule colliders (mm<->m)
+        // HASH round-trip preserves the PWA damping fraction & analytic sphere/capsule colliders (mm<->m)
         std::vector<u8> pBytes;
         std::string pErr;
         CHECK(hash::exportSceneToHash(sc, meshes, pBytes), "OP-15.04 exportSceneToHash for Physics");
@@ -11701,7 +11733,7 @@ static void testWave6Cat15To17Parity(JobSystem& jobs,
               std::abs(rtPhys->colliders[0].radius - 0.25) < 1e-3 &&
               rtPhys->colliders[1].kind == PhysicsCollider::Kind::Capsule &&
               std::abs(rtPhys->colliders[1].b.y - 0.5) < 1e-3,
-              "OP-15.04 Physics HASH round-trip preserves damping retention and sphere+capsule colliders (mm<->m)");
+              "OP-15.04 Physics HASH round-trip preserves high damping and sphere+capsule colliders (mm<->m)");
 
         // CommandBus physics.inspect / reset / setMasses / step
         const auto pInspRes = bus.dispatch("physics.inspect", {{"id", spId}});
@@ -12882,6 +12914,149 @@ static void testWave4Dx12MultiQueueRetirementAndInPlaceMesh(JobSystem& jobs, con
 }
 #endif
 
+static void testSharedPwaCore() {
+    {
+        SplineCageData cage;
+        cage.vertices.resize(3);
+        cage.vertices[0].id = "v2";
+        cage.vertices[1].id = "v0";
+        cage.vertices[2].id = "tip";
+        SplinePhysicsTag tag;
+        tag.vertexMass = 2.0;
+        tag.namedMasses = {{"v2", 0.0}};
+        tag.syncNamedMasses(cage);
+        CHECK(tag.vertexMasses == std::vector<f64>({0.0,2.0,2.0}), "Named pins follow HASH vertex IDs, not array slots");
+        const u32 tip = 2;
+        tag.pinVertices({&tip, 1}, true, cage.vertices.size(), &cage);
+        tag.syncNamedMasses(cage);
+        CHECK(tag.namedMasses.size() == 2 && tag.namedMasses.back().first == "tip" &&
+              tag.vertexMasses == std::vector<f64>({0.0,2.0,0.0}), "Pin edits retain non-numeric vertex IDs");
+    }
+    {
+        // Shading aliases on the common edge carry distinct authored UVs.
+        CanonicalMesh mesh;
+        mesh.positions = {{0,0,0}, {1,0,0}, {0,1,0}, {1,0,0}, {1,1,0}, {0,1,0}};
+        mesh.indices = {0,1,2,3,4,5};
+        mesh.uvs = {{0,0},{1,0},{0,1},{0.25f,0.5f},{1,1},{0.5f,0.75f}};
+        mesh.hasAuthoredUv = true;
+        mesh.triMaterialIds = {1,2};
+        mesh.triCellIds = {23,27};
+        mesh.triCurvatureMask = {1,0};
+        mesh.triEdgeFlags = {2,5};
+        mesh.recomputeBounds();
+        const auto topo = mesh_edit::LogicalMeshTopology::build(mesh);
+        const f32 xyz[] = {0,0,0, 1,0,0, 0,1,0, 1,1,0};
+        const u32 indices[] = {0,1,2,1,3,2};
+        const u32 seed = 0;
+        auto world = Mat4d::identity();
+        world.m[0] = 2;
+        world.m[4] = 0.25;
+        world.m[12] = 1e10;
+        const auto native = mesh_edit::computeSoftSelectionWeights(topo, {&seed, 1}, 4.0f, &world);
+        std::vector<f32> packed;
+        std::string err;
+        CHECK(mesh_edit::web_poly::softSelectionWeights(xyz, 4, indices, 6, &seed, 1, 4.0, world.m, packed, err) &&
+              native == packed && native.size() == 4 && native[3] > 0,
+              "Soft Selection matches packed PWA topology through a UV seam under shear");
+        mesh_edit::ComponentSelection sel;
+        sel.vertices = {0};
+        CHECK(mesh_edit::deleteSelectedComponents(mesh, sel, mesh_edit::EditMode::Vertex) == 1 &&
+              mesh.triCellIds == std::vector<u32>{27} && mesh.triCurvatureMask == std::vector<u8>{0} &&
+              mesh.triMaterialIds == std::vector<u16>{2} && mesh.triEdgeFlags == std::vector<u8>{5} &&
+              mesh.indices.size() == 3 && mesh.uvs.size() == mesh.positions.size() &&
+              mesh.uvs[mesh.indices[0]].x == 0.25f, "Delete retains source face attributes and corner UVs");
+        sel.edges = {mesh_edit::EdgeKey::make(0, 1)};
+        CHECK(mesh_edit::deleteSelectedComponents(mesh, sel, mesh_edit::EditMode::Edge) == 1 &&
+              mesh.indices.empty() && mesh.positions.empty() && mesh.triMaterialIds.empty(),
+              "Deleting last edge leaves an empty mesh");
+    }
+    {
+        std::vector<u8> stl(84 + 2 * 50 + 12, 0);
+        stl[80] = 2;
+        const f32 vertices[] = {-0.0f,0,0, 3,0,0, 0,4,0, 0,0,0, 0,4,0, 0,0,5};
+        for (size_t face = 0; face < 2; ++face)
+            std::memcpy(stl.data() + 96 + 50 * face, vertices + 9 * face, 36);
+        std::vector<Vec3f> pos;
+        std::vector<u32> idx;
+        std::string err;
+        for (const auto policy : {io::StlPolicy::CompleteFile, io::StlPolicy::WebImport}) {
+            const std::vector<u32> expected{0,1,2,0,2,3};
+            CHECK(io::decodeStlGeometry(stl, 1, policy, pos, idx, &err) &&
+                  idx == expected && pos.size() == 4 && !std::signbit(pos[0].x) &&
+                  pos[2].z == -4 && pos[3].y == 5, "Padded binary STL weld and axis mapping");
+        }
+        const f32 nan = std::numeric_limits<f32>::quiet_NaN();
+        std::memcpy(stl.data() + 146, &nan, 4);
+        CHECK(!io::decodeStlGeometry(stl, 1, io::StlPolicy::CompleteFile, pos, idx, &err) &&
+              io::decodeStlGeometry(stl, 1, io::StlPolicy::WebImport, pos, idx, &err) && idx.size() == 3,
+              "Strict STL rejects a bad second facet while web import recovers the first");
+    }
+    {
+        SceneStore sc;
+        std::vector<CanonicalMesh> ms;
+        sc.setCanonicalMeshesRef(&ms);
+        sc.ensureDefaultMaterial();
+        editor::CommandBus bus;
+        editor::registerCoreSceneCommands(bus, sc, nullptr, &ms);
+
+        for (const char* type : {"sphere", "cylinder", "tube", "capsule", "nut", "washer", "bolt",
+                                 "square", "circle", "polyhedron", "text", "helix", "gear", "pulley",
+                                 "tree", "spline_patch"}) {
+            const auto r = bus.dispatch("scene.create", {{"type", std::string(type)}});
+            const auto jsonType = std::string("\"type\":\"") + type + "\"";
+            CHECK(r.ok && r.affectedEntity.isValid() && editor::canonicalObjectType(sc, r.affectedEntity) == type &&
+                  r.message.find(jsonType) != std::string::npos, (std::string("Canonical scene.create type ") + type).c_str());
+        }
+
+        // Point light vs Infinite light, StockAsset car/human, and Plugin opaque object type
+        const auto ptRes  = bus.dispatch("scene.createLight", {{"point", true}});
+        const auto infRes = bus.dispatch("scene.create", {{"type", std::string("infinite")}});
+        CHECK(ptRes.ok && infRes.ok &&
+              editor::canonicalObjectType(sc, ptRes.affectedEntity) == "point" &&
+              editor::canonicalObjectType(sc, infRes.affectedEntity) == "infinite",
+              "canonicalEntityType distinguishes 'point' vs 'infinite' lights");
+
+        EntityCreateDesc carD{};
+        carD.name                  = "StockCar";
+        carD.kind                  = EntityKind::StockAsset;
+        carD.stockAssetParams.kind = "car";
+        const EntityId carId       = sc.createEntity(carD);
+        EntityCreateDesc humD{};
+        humD.name                  = "StockHuman";
+        humD.kind                  = EntityKind::StockAsset;
+        humD.stockAssetParams.kind = "human";
+        const EntityId humId       = sc.createEntity(humD);
+        CHECK(editor::canonicalObjectType(sc, carId) == "car" &&
+              editor::canonicalObjectType(sc, humId) == "human",
+              "canonicalEntityType reports 'car' and 'human' stock subtypes");
+
+        EntityCreateDesc plgD{};
+        plgD.name            = "Crystal";
+        plgD.kind            = EntityKind::Group;
+        const EntityId plgId = sc.createEntity(plgD);
+        hash::FrameValue fvId{}, fvType{}, fvPlugin{}, fvRoot{};
+        fvId.kind     = hash::FrameValue::Kind::String;
+        fvId.strVal   = "atomic";
+        fvType.kind   = hash::FrameValue::Kind::String;
+        fvType.strVal = "atomic:crystal";
+        fvPlugin.kind = hash::FrameValue::Kind::Object;
+        fvPlugin.objectVal.emplace_back("id", std::move(fvId));
+        fvPlugin.objectVal.emplace_back("type", std::move(fvType));
+        fvRoot.kind = hash::FrameValue::Kind::Object;
+        fvRoot.objectVal.emplace_back("plugin", std::move(fvPlugin));
+        std::vector<u8> opqBytes;
+        CHECK(hash::encodeFrameValue(fvRoot, opqBytes), "encodeFrameValue plugin opaque params");
+        sc.setOpaqueObjectParams(plgId, std::move(opqBytes));
+        CHECK(editor::canonicalObjectType(sc, plgId) == "atomic:crystal",
+              "Scene Control resolves plugin object type");
+        const auto inspect = bus.dispatch("scene.inspect", {});
+        CHECK(inspect.ok && inspect.message.find("\"type\":\"atomic:crystal\"") != std::string::npos &&
+              inspect.message.find("\"type\":\"sphere\"") != std::string::npos,
+              "scene.inspect uses canonical types for plugin and built-in objects");
+    }
+
+}
+
 static void testWave5CoreUndoJobGeometryAndStep(JobSystem& jobs) {
     std::printf("[Test] Wave 5 (SceneAssets GC, Exact 256 MiB Undo Cap, Reentrant JobSystem, Geometry & STEP B-Rep) ...\n");
 
@@ -13641,6 +13816,7 @@ int main(int argc, char** argv) {
             gFailures += runSurfaceCoverage(jobs);
             gAssertions += surfaceCoverageAssertionCount();
         }},
+        {"SharedPwaCore", "cpu", [&]{ testSharedPwaCore(); }},
         {"Wave5CoreUndoJobGeometryAndStep", "cpu", [&]{ testWave5CoreUndoJobGeometryAndStep(jobs); }},
 #if defined(FRAME_TEST_CPU_ONLY)
         {"SharedSlangParity", "hardware", {}},

@@ -8,6 +8,9 @@
 
 namespace frame::editor {
 
+// PWA object type for Scene Control and frameAI. Native kind badges are separate.
+std::string canonicalObjectType(const SceneStore& scene, EntityId id);
+
 // Platform-agnostic (WASM-clean) JSON Automation Bridge matching web `window.frameAI`:
 // Supports:
 //   {"op":"listTools"}

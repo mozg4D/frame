@@ -31,6 +31,31 @@ enum class MorphInterp : u8 {
     Spline = 2,
 };
 
+struct MorphRegionFrame {
+    std::vector<std::string>   anchorIds;
+    std::vector<f64>           anchorWeights;
+    bool                       hasAnchorOffset = false;
+    Vec3d                      anchorOffset{};
+    std::array<std::string, 3> axes{};
+};
+
+struct MorphRegionOp {
+    std::vector<std::string> ids;
+    std::string              supportKey; // Canonical `_key` or `ids` joined by '|'
+    MorphRegionFrame         frame;
+    bool                     referenceFrame = false;
+    std::array<f64, 4>       r{0.0, 0.0, 0.0, 1.0}; // Quaternion (x, y, z, w)
+    Vec3d                    t{0.0, 0.0, 0.0};      // Local translation / basis.length
+    Vec3d                    s{1.0, 1.0, 1.0};      // Local scale
+};
+
+struct MorphKeyFrame {
+    f64                        q        = 0.0;
+    f64                        slopeIn  = 1.0;
+    f64                        slopeOut = 1.0;
+    std::vector<MorphRegionOp> regions;
+};
+
 struct MorphPose {
     std::string                               id;
     std::string                               name;
@@ -41,6 +66,7 @@ struct MorphPose {
     MorphInterp                               interp = MorphInterp::Linear;
     std::vector<std::pair<u32, Vec3f>>        deltas;       // (vertexIndex, localDelta)
     std::vector<std::pair<std::string, Vec3f>> handleDeltas; // Canonical spline handle deltas ("ha:<seg>", "hb:<seg>", "fi:<v>", "fo:<v>")
+    std::vector<MorphKeyFrame>                keys;         // Decoded FrameMorphMath region keys (Arc / Spline / multi-key Linear)
     // Preserved verbatim Web FrameMorph HASH blobs (region keys, curveMeta, transformGroups)
     std::vector<u8>                           rawKeysValue;
     std::vector<u8>                           rawCurveMetaValue;
@@ -67,6 +93,8 @@ struct MorphTag {
     std::string          uid;                 // Canonical 32-hex tag UID for HASH round-trip
     std::string          activePoseId;        // Canonical active pose id for HASH round-trip
     std::vector<Vec3f>   restPositions;     // Rest positions for polygon mesh
+    std::vector<std::string>          polygonVertexIds;      // Optional stable Web polygon vertex IDs (`t.vertexIds`)
+    std::vector<std::vector<u32>>     polygonLogicalAliases; // Optional logical-vertex -> split mesh shading aliases
     SplineCageData       restCage;          // Rest cage for spline/SplinePatch
     std::vector<MorphPose> poses;
     MorphEditSession     editSession;       // Transient Edit-mode isolation session (never saved directly to HASH)
@@ -121,15 +149,15 @@ struct PhysicsMeshCollider {
 
 struct SplinePhysicsTag {
     u32                          version         = 1;
-    bool                         enabled         = false;
+    bool                         enabled         = true;
     Vec3d                        gravity{0.0, -9.81, 0.0};
-    f64                          damping         = 0.985;
-    u32                          iterations      = 6;
-    f64                          stretchStiff    = 0.95;
-    f64                          bendStiff       = 0.35;
-    f64                          followStiff     = 0.06;
-    f64                          vertexMass      = 1.0;  // Default dynamic vertex mass scale (Web defaultMass)
-    bool                         hasGroundY      = true;
+    f64                          damping         = 0.04; // Fraction of velocity lost in one frame, as in HASH and frameAI.
+    u32                          iterations      = 4;
+    f64                          stretchStiff    = 0.90;
+    f64                          bendStiff       = 0.25;
+    f64                          followStiff     = 0.0;
+    f64                          vertexMass      = 0.0;  // Mass of vertices without an override. Zero pins them.
+    bool                         hasGroundY      = false;
     f64                          groundY         = 0.0;
     std::vector<f64>             vertexMasses;   // 0 = pinned/kinematic, >0 = dynamic
     std::vector<std::pair<std::string, f64>> namedMasses; // Canonical Web vertex-id -> mass overrides
@@ -146,7 +174,11 @@ struct SplinePhysicsTag {
     u32                          lastPinnedVerts = 0;
     std::vector<Vec3d>           restPos;
     std::vector<Vec3d>           prevPos;
+    std::vector<Vec3d>           vel;
     std::vector<std::pair<Vec3d, Vec3d>> restHandles;
+    std::vector<u32>             adjOffsets;
+    std::vector<u32>             adjData;
+    std::vector<std::array<i32, 2>> starPairs;
     struct DistConstraint { u32 a = 0, b = 0; f64 restLen = 0.0; f64 stiff = 1.0; };
     std::vector<DistConstraint>  stretchConstraints;
     std::vector<DistConstraint>  bendConstraints;
@@ -157,6 +189,47 @@ struct SplinePhysicsTag {
     bool restoreToRest(SplineCageData& cage);
     bool step(SplineCageData& cage, f64 dtSec, const std::vector<Vec3d>* kinematicTargets = nullptr);
 };
+
+// Shared PWA + Native XPBD Substep Integrator & Best-Area Star Polar SO(3) Handle Transport
+struct XpbdStepInputs {
+    u32             vCount = 0;
+    u32             eCount = 0;
+    u32             bendCount = 0;
+    u32             substeps = 4;
+    f64             dt = 1.0 / 60.0;
+    f64             gravity[3]{0.0, -9.81, 0.0};
+    f64             damping = 0.04;
+    f64             stiffness = 0.90;
+    f64             bendStiffness = 0.25;
+    f64             followStiffness = 0.0;
+    bool            hasGroundY = false;
+    f64             groundY = 0.0;
+    f64*            pos = nullptr;            // [vCount * 3] in/out
+    f64*            prevPos = nullptr;        // [vCount * 3] in/out
+    f64*            vel = nullptr;            // [vCount * 3] in/out
+    const f64*      restPos = nullptr;        // [vCount * 3]
+    const f64*      targetPos = nullptr;      // [vCount * 3]
+    const f64*      invMass = nullptr;        // [vCount]
+    const i32*      edges = nullptr;          // [eCount * 2]
+    const f64*      restEdgeLen = nullptr;    // [eCount]
+    const f64*      restHandles = nullptr;    // [eCount * 6]
+    const i32*      bendPairs = nullptr;      // [bendCount * 2]
+    const f64*      bendRestLen = nullptr;    // [bendCount]
+    const u32*      adjOffsets = nullptr;     // [vCount + 1]
+    const u32*      adjData = nullptr;        // [adjOffsets[vCount]]
+    const i32*      starPairs = nullptr;      // [vCount * 2] (-1 if none)
+    const f64*      packedColliders = nullptr;// [colliderCount * 8]: (kind, ax, ay, az, bx, by, bz, radius)
+    u32             colliderCount = 0;
+    const PhysicsMeshCollider* meshColliders = nullptr;
+    u32             meshColliderCount = 0;
+    f64*            outHandlesF64 = nullptr;  // optional [eCount * 6] f64 handles
+    f32*            outPosF32 = nullptr;      // optional [vCount * 3] f32 positions
+    f32*            outHandlesF32 = nullptr;  // optional [eCount * 6] f32 handles
+    f64*            outKineticEnergy = nullptr;
+    f64*            outMaxDisplacement = nullptr;
+};
+
+void stepSplineXpbdAndHandles(const XpbdStepInputs& in);
 
 // =============================================================================
 // Frame Curvature Tag (Bend / Gaussian + Live Non-Destructive Retopology)

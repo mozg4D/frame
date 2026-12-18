@@ -77,42 +77,6 @@ std::string jsonEsc(std::string_view s) {
     return out;
 }
 
-const char* entityKindToCanonicalType(const SceneStore& scene, u32 slot) {
-    const auto id = scene.entityIds()[slot];
-    const auto k = scene.kinds()[slot];
-    switch (k) {
-    case EntityKind::Group:       return "group";
-    case EntityKind::Mesh:        return "mesh";
-    case EntityKind::Instance:    return "instance";
-    case EntityKind::Symmetry:    return "symmetry";
-    case EntityKind::Cloner:      return "cloner";
-    case EntityKind::Light: {
-        const auto* light = scene.lightParams(id);
-        return light && light->kind == LightKind::Point ? "point" : "infinite";
-    }
-    case EntityKind::Camera:      return "render";
-    case EntityKind::Target:      return "target";
-    case EntityKind::Spline:      return "spline";
-    case EntityKind::SplinePatch: return "spline_patch";
-    case EntityKind::Extrude:     return "extrude";
-    case EntityKind::Lathe:       return "lathe";
-    case EntityKind::Sweep:       return "sweep";
-    case EntityKind::Boolean:     return "boolean";
-    case EntityKind::Unite:       return "unite";
-    case EntityKind::ParamSolid:
-        if (const auto* desc = scene.paramSolidDesc(id)) return splineShapeTypeName(desc->shape);
-        return "cube";
-    case EntityKind::ParamSpline:
-        if (const auto* desc = scene.paramSplineDesc(id)) return splineShapeTypeName(desc->shape);
-        return "circle";
-    case EntityKind::Plant:       return "tree";
-    case EntityKind::StockAsset:
-        if (const auto* asset = scene.stockAssetParams(id)) return asset->kind.c_str();
-        return "car";
-    }
-    return "group";
-}
-
 // Lightweight top-level JSON string/number/object extractor for WebView2 messages.
 struct SimpleJson {
     enum class Kind { Null, Bool, Number, String, Array, Object } kind = Kind::Null;
@@ -3233,7 +3197,7 @@ void SceneControlHost::syncDocument(editor::CommandBus& bus,
         const std::string parentHex = (pSlot != kInvalidU32 && pSlot < scene.count()) ? scene.guids()[pSlot].toHex() : "";
         oss << "{\"hash\":" << jsonEsc(scene.guids()[i].toHex())
             << ",\"name\":" << jsonEsc(scene.names()[i])
-            << ",\"type\":" << jsonEsc(entityKindToCanonicalType(scene, i))
+            << ",\"type\":" << jsonEsc(editor::canonicalObjectType(scene, scene.entityIds()[i]))
             << ",\"parent\":" << (parentHex.empty() ? "null" : jsonEsc(parentHex))
             << ",\"visible\":" << ((scene.flags()[i] & kEntityVisible) ? "true" : "false")
             << ",\"enabled\":" << ((scene.flags()[i] & kEntityEnabled) ? "true" : "false") << "}";

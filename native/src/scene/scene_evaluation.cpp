@@ -450,7 +450,8 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
         return evaluateSplinePatch(cage, opts, outCm);
     };
 
-    // Recursively extracts spline cage(s) from a child (supports Spline, ParamSpline, Instance, Group!)
+    // FrameSpline.generatorSources accepts direct profiles and instances.
+    // Only a patch may expand a group reached through one of those instances.
     auto collectSplineCagesInGenSpace = [&](EntityId genId, EntityId childId, std::vector<SplineCageData>& outCages) {
         const u32 gSlot = handles_.toDense(genId);
         const Mat4d invGenW = Mat4d::inverseAffine(worldTransforms_[gSlot]);
@@ -484,7 +485,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                         self(self, src, instPrefix, depth + 1);
                     }
                 }
-            } else if (ck == EntityKind::Group) {
+            } else if (ck == EntityKind::Group && depth > 0 && kinds_[gSlot] == EntityKind::SplinePatch) {
                 for (EntityId gc : childrenOf(cur)) self(self, gc, prefix, depth + 1);
             }
         };

@@ -2395,8 +2395,17 @@ bool importHashToSceneImpl(const HashDocument& doc,
                             mt.restCage = std::move(rc);
                         } else if (!mt.isSplineDomain && meshIdx < outMeshes.size()) {
                             mt.capturePolygonRest(outMeshes[meshIdx]);
+                            mt.polygonLogicalAliases = importedVertexAliases;
                         } else if (mt.isSplineDomain) {
                             if (const auto* sd = scene.splineData(eid)) mt.captureSplineRest(sd->cage);
+                        }
+                        if (!mt.isSplineDomain) {
+                            if (const FrameValue* vids = tv.findKey("vertexIds"); vids && vids->kind == FrameValue::Kind::Array) {
+                                mt.polygonVertexIds.reserve(vids->arrayVal.size());
+                                for (const auto& iv : vids->arrayVal) {
+                                    if (iv.kind == FrameValue::Kind::String) mt.polygonVertexIds.push_back(iv.strVal);
+                                }
+                            }
                         }
                         const FrameValue* paramsObj = tv.findKey("params");
                         if (const FrameValue* posesArr = tv.findKey("poses"); posesArr && posesArr->kind == FrameValue::Kind::Array) {
@@ -2418,6 +2427,77 @@ bool importHashToSceneImpl(const HashDocument& doc,
                                 }
                                 if (const FrameValue* keysVal = pv.findKey("keys")) {
                                     encodeFrameValue(*keysVal, mp.rawKeysValue);
+                                    if (keysVal->kind == FrameValue::Kind::Array) {
+                                        mp.keys.reserve(keysVal->arrayVal.size());
+                                        for (const auto& kvItem : keysVal->arrayVal) {
+                                            if (kvItem.kind != FrameValue::Kind::Object) continue;
+                                            MorphKeyFrame kf{};
+                                            if (const FrameValue* qv = kvItem.findKey("q")) kf.q = qv->asNumber(0.0);
+                                            if (const FrameValue* si = kvItem.findKey("slopeIn")) kf.slopeIn = si->asNumber(1.0);
+                                            if (const FrameValue* so = kvItem.findKey("slopeOut")) kf.slopeOut = so->asNumber(1.0);
+                                            if (const FrameValue* regs = kvItem.findKey("regions"); regs && regs->kind == FrameValue::Kind::Array) {
+                                                kf.regions.reserve(regs->arrayVal.size());
+                                                for (const auto& rv : regs->arrayVal) {
+                                                    if (rv.kind != FrameValue::Kind::Object) continue;
+                                                    MorphRegionOp rop{};
+                                                    if (const FrameValue* idsV = rv.findKey("ids"); idsV && idsV->kind == FrameValue::Kind::Array) {
+                                                        rop.ids.reserve(idsV->arrayVal.size());
+                                                        for (const auto& idV : idsV->arrayVal) {
+                                                            if (idV.kind == FrameValue::Kind::String) {
+                                                                if (!rop.supportKey.empty()) rop.supportKey.push_back('|');
+                                                                rop.supportKey += idV.strVal;
+                                                                rop.ids.push_back(idV.strVal);
+                                                            }
+                                                        }
+                                                    }
+                                                    if (const FrameValue* skV = rv.findKey("_key"); skV && skV->kind == FrameValue::Kind::String && !skV->strVal.empty()) {
+                                                        rop.supportKey = skV->strVal;
+                                                    }
+                                                    if (const FrameValue* rfV = rv.findKey("referenceFrame"); rfV && rfV->kind == FrameValue::Kind::Bool) {
+                                                        rop.referenceFrame = rfV->boolVal;
+                                                    }
+                                                    if (const FrameValue* frV = rv.findKey("frame"); frV && frV->kind == FrameValue::Kind::Object) {
+                                                        if (const FrameValue* axV = frV->findKey("axes"); axV && axV->kind == FrameValue::Kind::Array && axV->arrayVal.size() >= 3) {
+                                                            for (size_t ai = 0; ai < 3u; ++ai) {
+                                                                if (axV->arrayVal[ai].kind == FrameValue::Kind::String) rop.frame.axes[ai] = axV->arrayVal[ai].strVal;
+                                                            }
+                                                        }
+                                                        if (const FrameValue* ancV = frV->findKey("anchor"); ancV && ancV->kind == FrameValue::Kind::Object) {
+                                                            if (const FrameValue* aIds = ancV->findKey("ids"); aIds && aIds->kind == FrameValue::Kind::Array) {
+                                                                for (const auto& aid : aIds->arrayVal) {
+                                                                    if (aid.kind == FrameValue::Kind::String) rop.frame.anchorIds.push_back(aid.strVal);
+                                                                }
+                                                            }
+                                                            if (const FrameValue* aW = ancV->findKey("w"); aW && aW->kind == FrameValue::Kind::Array) {
+                                                                for (const auto& aw : aW->arrayVal) rop.frame.anchorWeights.push_back(aw.asNumber(0.0));
+                                                            }
+                                                            if (const FrameValue* aOff = ancV->findKey("offset"); aOff && aOff->kind == FrameValue::Kind::Array && aOff->arrayVal.size() >= 3) {
+                                                                rop.frame.hasAnchorOffset = true;
+                                                                const f64 offScale = (rop.frame.anchorIds.size() <= 1u) ? mmToSceneScale : 1.0;
+                                                                rop.frame.anchorOffset = {
+                                                                    aOff->arrayVal[0].asNumber(0.0) * offScale,
+                                                                    aOff->arrayVal[1].asNumber(0.0) * offScale,
+                                                                    aOff->arrayVal[2].asNumber(0.0) * offScale,
+                                                                };
+                                                            }
+                                                        }
+                                                    }
+                                                    if (const FrameValue* rV = rv.findKey("r"); rV && rV->kind == FrameValue::Kind::Array && rV->arrayVal.size() >= 4) {
+                                                        rop.r = {rV->arrayVal[0].asNumber(0.0), rV->arrayVal[1].asNumber(0.0),
+                                                                 rV->arrayVal[2].asNumber(0.0), rV->arrayVal[3].asNumber(1.0)};
+                                                    }
+                                                    if (const FrameValue* tV = rv.findKey("t"); tV && tV->kind == FrameValue::Kind::Array && tV->arrayVal.size() >= 3) {
+                                                        rop.t = {tV->arrayVal[0].asNumber(0.0), tV->arrayVal[1].asNumber(0.0), tV->arrayVal[2].asNumber(0.0)};
+                                                    }
+                                                    if (const FrameValue* sV = rv.findKey("s"); sV && sV->kind == FrameValue::Kind::Array && sV->arrayVal.size() >= 3) {
+                                                        rop.s = {sV->arrayVal[0].asNumber(1.0), sV->arrayVal[1].asNumber(1.0), sV->arrayVal[2].asNumber(1.0)};
+                                                    }
+                                                    if (!rop.ids.empty()) kf.regions.push_back(std::move(rop));
+                                                }
+                                            }
+                                            mp.keys.push_back(std::move(kf));
+                                        }
+                                    }
                                 }
                                 if (const FrameValue* cmv = pv.findKey("curveMeta")) {
                                     encodeFrameValue(*cmv, mp.rawCurveMetaValue);
@@ -2443,7 +2523,16 @@ bool importHashToSceneImpl(const HashDocument& doc,
                                                 std::string_view key = idStr;
                                                 if (key.rfind("v:", 0) == 0) key.remove_prefix(2);
                                                 bool matchedVert = false;
-                                                for (u32 k = 0; k < mt.restCage.vertices.size(); ++k) {
+                                                if (!mt.isSplineDomain && !mt.polygonVertexIds.empty()) {
+                                                    for (u32 k = 0; k < mt.polygonVertexIds.size(); ++k) {
+                                                        if (mt.polygonVertexIds[k] == idStr || mt.polygonVertexIds[k] == key) {
+                                                            vi = k;
+                                                            matchedVert = true;
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                                for (u32 k = 0; !matchedVert && k < mt.restCage.vertices.size(); ++k) {
                                                     if (mt.restCage.vertices[k].id == key || mt.restCage.vertices[k].id == idStr) {
                                                         vi = k;
                                                         matchedVert = true;
@@ -2538,19 +2627,17 @@ bool importHashToSceneImpl(const HashDocument& doc,
                 if (const FrameValue* v = phVal->findKey("version")) pt.version = static_cast<u32>(std::max<i64>(1, std::llround(v->asNumber(1.0))));
                 if (const FrameValue* v = phVal->findKey("enabled"); v && v->kind == FrameValue::Kind::Bool) pt.enabled = v->boolVal;
                 if (const FrameValue* v = phVal->findKey("damping")) {
-                    const f64 rawD = std::clamp(v->asNumber(0.04), 0.0, 1.0);
-                    // Canonical Web HASH stores drag fraction (<= 0.5, e.g. 0.04); native uses retention (0.96).
-                    pt.damping = (rawD <= 0.5) ? (1.0 - rawD) : rawD;
+                    pt.damping = std::clamp(v->asNumber(pt.damping), 0.0, 1.0);
                 }
-                if (const FrameValue* v = phVal->findKey("defaultMass")) pt.vertexMass = v->asNumber(1.0);
-                if (const FrameValue* v = phVal->findKey("substeps")) pt.iterations = static_cast<u32>(std::clamp(std::lround(v->asNumber(6.0)), 1l, 32l));
+                if (const FrameValue* v = phVal->findKey("defaultMass")) pt.vertexMass = v->asNumber(pt.vertexMass);
+                if (const FrameValue* v = phVal->findKey("substeps")) pt.iterations = static_cast<u32>(std::clamp(std::lround(v->asNumber(pt.iterations)), 1l, 32l));
                 else if (const FrameValue* v2 = phVal->findKey("iterations")) pt.iterations = static_cast<u32>(std::clamp(std::lround(v2->asNumber(6.0)), 1l, 32l));
-                if (const FrameValue* v = phVal->findKey("stiffness")) pt.stretchStiff = v->asNumber(0.95);
-                else if (const FrameValue* v2 = phVal->findKey("stretchStiff")) pt.stretchStiff = v2->asNumber(0.95);
-                if (const FrameValue* v = phVal->findKey("bendStiffness")) pt.bendStiff = v->asNumber(0.35);
-                else if (const FrameValue* v2 = phVal->findKey("bendStiff")) pt.bendStiff = v2->asNumber(0.35);
-                if (const FrameValue* v = phVal->findKey("followStiffness")) pt.followStiff = v->asNumber(0.06);
-                else if (const FrameValue* v2 = phVal->findKey("followStiff")) pt.followStiff = v2->asNumber(0.06);
+                if (const FrameValue* v = phVal->findKey("stiffness")) pt.stretchStiff = v->asNumber(pt.stretchStiff);
+                else if (const FrameValue* v2 = phVal->findKey("stretchStiff")) pt.stretchStiff = v2->asNumber(pt.stretchStiff);
+                if (const FrameValue* v = phVal->findKey("bendStiffness")) pt.bendStiff = v->asNumber(pt.bendStiff);
+                else if (const FrameValue* v2 = phVal->findKey("bendStiff")) pt.bendStiff = v2->asNumber(pt.bendStiff);
+                if (const FrameValue* v = phVal->findKey("followStiffness")) pt.followStiff = v->asNumber(pt.followStiff);
+                else if (const FrameValue* v2 = phVal->findKey("followStiff")) pt.followStiff = v2->asNumber(pt.followStiff);
                 if (const FrameValue* v = phVal->findKey("hasGroundY"); v && v->kind == FrameValue::Kind::Bool) pt.hasGroundY = v->boolVal;
                 if (const FrameValue* v = phVal->findKey("groundY")) {
                     if (v->kind == FrameValue::Kind::Null || v->kind == FrameValue::Kind::Undefined) {
@@ -2958,6 +3045,14 @@ bool importHashToSceneImpl(const HashDocument& doc,
     // Ensure spline-domain MorphTags attached to SplinePatch parents without inline `reference` capture their child Spline cage (BUG-P038)
     for (u32 slot = 0; slot < scene.count(); ++slot) {
         const EntityId eid = scene.entityIds()[slot];
+        // Resolve named overrides once the complete parent/child graph is available,
+        // including inspection and pin edits before the first simulation step.
+        if (auto* pt = scene.physicsTag(eid); pt && !pt->initialized && !pt->namedMasses.empty()) {
+            const auto source = scene.resolveSplineSource(eid);
+            if (source.isValid()) {
+                if (const auto* data = scene.splineData(source)) pt->syncNamedMasses(data->cage);
+            }
+        }
         MorphTag* mt = scene.morphTag(eid);
         if (!mt || !mt->isSplineDomain || !mt->restCage.vertices.empty()) continue;
         for (EntityId ch : scene.childrenOf(eid)) {
@@ -3362,6 +3457,89 @@ bool mergeHashToScene(const HashDocument& doc,
                       f64 mmToSceneScale,
                       bool recordUndo) {
     return importHashToSceneImpl(doc, scene, meshes, jobs, outResult, mmToSceneScale, true, recordUndo, nullptr);
+}
+
+FrameValue physicsConfig(const SceneStore& scene, EntityId owner, const SplinePhysicsTag& tag, f64 sceneToMmScale) {
+    auto makeDbl = [](f64 v) { FrameValue fv{}; fv.kind = FrameValue::Kind::Double; fv.dblVal = v; return fv; };
+    auto makeStr = [](std::string s) { FrameValue fv{}; fv.kind = FrameValue::Kind::String; fv.strVal = std::move(s); return fv; };
+    auto makeBool = [](bool b) { FrameValue fv{}; fv.kind = FrameValue::Kind::Bool; fv.boolVal = b; return fv; };
+    FrameValue ph{}; ph.kind = FrameValue::Kind::Object;
+    FrameValue verV{}; verV.kind = FrameValue::Kind::Int; verV.intVal = static_cast<i64>(std::max<u32>(1u, tag.version));
+    FrameValue subV{}; subV.kind = FrameValue::Kind::Int; subV.intVal = static_cast<i64>(tag.iterations);
+    ph.objectVal.push_back({"version", std::move(verV)});
+    ph.objectVal.push_back({"enabled", makeBool(tag.enabled)});
+    ph.objectVal.push_back({"defaultMass", makeDbl(tag.vertexMass)});
+    ph.objectVal.push_back({"damping", makeDbl(tag.damping)});
+    ph.objectVal.push_back({"stiffness", makeDbl(tag.stretchStiff)});
+    ph.objectVal.push_back({"bendStiffness", makeDbl(tag.bendStiff)});
+    ph.objectVal.push_back({"followStiffness", makeDbl(tag.followStiff)});
+    ph.objectVal.push_back({"substeps", std::move(subV)});
+    if (tag.hasGroundY) {
+        ph.objectVal.push_back({"groundY", makeDbl(tag.groundY * sceneToMmScale)});
+    } else {
+        FrameValue nullV{}; nullV.kind = FrameValue::Kind::Null;
+        ph.objectVal.push_back({"groundY", std::move(nullV)});
+    }
+    FrameValue gv{}; gv.kind = FrameValue::Kind::Array;
+    gv.arrayVal.push_back(makeDbl(tag.gravity.x * sceneToMmScale));
+    gv.arrayVal.push_back(makeDbl(tag.gravity.y * sceneToMmScale));
+    gv.arrayVal.push_back(makeDbl(tag.gravity.z * sceneToMmScale));
+    ph.objectVal.push_back({"gravity", std::move(gv)});
+    FrameValue massesObj{}; massesObj.kind = FrameValue::Kind::Object;
+    if (!tag.namedMasses.empty()) {
+        for (const auto& [vid, m] : tag.namedMasses) {
+            massesObj.objectVal.push_back({vid, makeDbl(m)});
+        }
+    } else if (!tag.vertexMasses.empty()) {
+        const SplineCageData* cg = nullptr;
+        if (const auto* sdOwn = scene.splineData(owner); sdOwn && !sdOwn->cage.vertices.empty()) cg = &sdOwn->cage;
+        else {
+            for (EntityId ch : scene.childrenOf(owner)) {
+                if (const auto* sdCh = scene.splineData(ch); sdCh && !sdCh->cage.vertices.empty()) { cg = &sdCh->cage; break; }
+            }
+        }
+        for (size_t vi = 0; vi < tag.vertexMasses.size(); ++vi) {
+            const std::string vid = (cg && vi < cg->vertices.size() && !cg->vertices[vi].id.empty())
+                                        ? cg->vertices[vi].id
+                                        : ("v" + std::to_string(vi));
+            massesObj.objectVal.push_back({vid, makeDbl(tag.vertexMasses[vi])});
+        }
+    }
+    ph.objectVal.push_back({"masses", std::move(massesObj)});
+    // Canonical Web HASH physics.colliders contains analytic {type:"sphere"|"capsule"} objects in mm
+    FrameValue cv{}; cv.kind = FrameValue::Kind::Array;
+    for (const auto& col : tag.colliders) {
+        FrameValue co{}; co.kind = FrameValue::Kind::Object;
+        if (col.kind == PhysicsCollider::Kind::Sphere) {
+            co.objectVal.push_back({"type", makeStr("sphere")});
+            FrameValue ctr{}; ctr.kind = FrameValue::Kind::Array;
+            ctr.arrayVal.push_back(makeDbl(col.a.x * sceneToMmScale));
+            ctr.arrayVal.push_back(makeDbl(col.a.y * sceneToMmScale));
+            ctr.arrayVal.push_back(makeDbl(col.a.z * sceneToMmScale));
+            co.objectVal.push_back({"center", std::move(ctr)});
+        } else {
+            co.objectVal.push_back({"type", makeStr("capsule")});
+            FrameValue av{}; av.kind = FrameValue::Kind::Array;
+            av.arrayVal.push_back(makeDbl(col.a.x * sceneToMmScale));
+            av.arrayVal.push_back(makeDbl(col.a.y * sceneToMmScale));
+            av.arrayVal.push_back(makeDbl(col.a.z * sceneToMmScale));
+            FrameValue bv{}; bv.kind = FrameValue::Kind::Array;
+            bv.arrayVal.push_back(makeDbl(col.b.x * sceneToMmScale));
+            bv.arrayVal.push_back(makeDbl(col.b.y * sceneToMmScale));
+            bv.arrayVal.push_back(makeDbl(col.b.z * sceneToMmScale));
+            co.objectVal.push_back({"a", std::move(av)});
+            co.objectVal.push_back({"b", std::move(bv)});
+        }
+        co.objectVal.push_back({"radius", makeDbl(col.radius * sceneToMmScale)});
+        cv.arrayVal.push_back(std::move(co));
+    }
+    ph.objectVal.push_back({"colliders", std::move(cv)});
+    if (!tag.colliderEntityGuids.empty()) {
+        FrameValue ce{}; ce.kind = FrameValue::Kind::Array;
+        for (const Guid128& cg : tag.colliderEntityGuids) ce.arrayVal.push_back(makeStr(cg.toHex()));
+        ph.objectVal.push_back({"colliderEntities", std::move(ce)});
+    }
+    return ph;
 }
 
 bool exportSceneToHash(const SceneStore& scene,
@@ -4382,7 +4560,10 @@ bool exportSceneToHash(const SceneStore& scene,
                             } else if (mt->isSplineDomain) {
                                 keyStr = "v:v" + std::to_string(vi);
                             } else {
-                                keyStr = std::to_string(vi < sourceVertexMap.size() ? sourceVertexMap[vi] : vi);
+                                const u32 srcVi = vi < sourceVertexMap.size() ? sourceVertexMap[vi] : vi;
+                                keyStr = (srcVi < mt->polygonVertexIds.size() && !mt->polygonVertexIds[srcVi].empty())
+                                             ? mt->polygonVertexIds[srcVi]
+                                             : std::to_string(srcVi);
                             }
                             if (!emittedKeys.insert(keyStr).second) continue;
                             FrameValue row{}; row.kind = FrameValue::Kind::Array;
@@ -4406,8 +4587,18 @@ bool exportSceneToHash(const SceneStore& scene,
                             dArr.arrayVal.push_back(std::move(row));
                         }
                         pv.objectVal.push_back({"deltas", std::move(dArr)});
+                    } else {
+                        // Region Morph poses require `deltas: []` in Web authoring validation!
+                        FrameValue emptyDeltas{}; emptyDeltas.kind = FrameValue::Kind::Array;
+                        pv.objectVal.push_back({"deltas", std::move(emptyDeltas)});
                     }
                     pArr.arrayVal.push_back(std::move(pv));
+                }
+                if (!mt->isSplineDomain && !mt->polygonVertexIds.empty()) {
+                    FrameValue vIdsArr{}; vIdsArr.kind = FrameValue::Kind::Array;
+                    vIdsArr.arrayVal.reserve(mt->polygonVertexIds.size());
+                    for (const auto& vid : mt->polygonVertexIds) vIdsArr.arrayVal.push_back(makeStr(vid));
+                    tv.objectVal.push_back({"vertexIds", std::move(vIdsArr)});
                 }
                 tv.objectVal.push_back({"params", std::move(prObj)});
                 tv.objectVal.push_back({"poses", std::move(pArr)});
@@ -4559,85 +4750,7 @@ bool exportSceneToHash(const SceneStore& scene,
             }
             if (!tagsArr.arrayVal.empty()) objParams.objectVal.push_back({"tags", std::move(tagsArr)});
             if (const SplinePhysicsTag* pt = scene.physicsTag(eids[i])) {
-                FrameValue ph{}; ph.kind = FrameValue::Kind::Object;
-                FrameValue verV{}; verV.kind = FrameValue::Kind::Int; verV.intVal = static_cast<i64>(std::max<u32>(1u, pt->version));
-                FrameValue subV{}; subV.kind = FrameValue::Kind::Int; subV.intVal = static_cast<i64>(pt->iterations);
-                ph.objectVal.push_back({"version", std::move(verV)});
-                ph.objectVal.push_back({"enabled", makeBool(pt->enabled)});
-                ph.objectVal.push_back({"defaultMass", makeDbl(pt->vertexMass)});
-                // Canonical Web HASH damping is drag fraction (1 - retention) in [0..1]
-                const f64 webDrag = (pt->damping > 0.5) ? std::clamp(1.0 - pt->damping, 0.0, 1.0) : std::clamp(pt->damping, 0.0, 1.0);
-                ph.objectVal.push_back({"damping", makeDbl(webDrag)});
-                ph.objectVal.push_back({"stiffness", makeDbl(pt->stretchStiff)});
-                ph.objectVal.push_back({"bendStiffness", makeDbl(pt->bendStiff)});
-                ph.objectVal.push_back({"followStiffness", makeDbl(pt->followStiff)});
-                ph.objectVal.push_back({"substeps", std::move(subV)});
-                if (pt->hasGroundY) {
-                    ph.objectVal.push_back({"groundY", makeDbl(pt->groundY * sceneToMmScale)});
-                } else {
-                    FrameValue nullV{}; nullV.kind = FrameValue::Kind::Null;
-                    ph.objectVal.push_back({"groundY", std::move(nullV)});
-                }
-                FrameValue gv{}; gv.kind = FrameValue::Kind::Array;
-                gv.arrayVal.push_back(makeDbl(pt->gravity.x * sceneToMmScale));
-                gv.arrayVal.push_back(makeDbl(pt->gravity.y * sceneToMmScale));
-                gv.arrayVal.push_back(makeDbl(pt->gravity.z * sceneToMmScale));
-                ph.objectVal.push_back({"gravity", std::move(gv)});
-                FrameValue massesObj{}; massesObj.kind = FrameValue::Kind::Object;
-                if (!pt->namedMasses.empty()) {
-                    for (const auto& [vid, m] : pt->namedMasses) {
-                        massesObj.objectVal.push_back({vid, makeDbl(m)});
-                    }
-                } else if (!pt->vertexMasses.empty()) {
-                    const SplineCageData* cg = nullptr;
-                    if (const auto* sdOwn = scene.splineData(eids[i]); sdOwn && !sdOwn->cage.vertices.empty()) cg = &sdOwn->cage;
-                    else {
-                        for (EntityId ch : scene.childrenOf(eids[i])) {
-                            if (const auto* sdCh = scene.splineData(ch); sdCh && !sdCh->cage.vertices.empty()) { cg = &sdCh->cage; break; }
-                        }
-                    }
-                    for (size_t vi = 0; vi < pt->vertexMasses.size(); ++vi) {
-                        const std::string vid = (cg && vi < cg->vertices.size() && !cg->vertices[vi].id.empty())
-                                                    ? cg->vertices[vi].id
-                                                    : ("v" + std::to_string(vi));
-                        massesObj.objectVal.push_back({vid, makeDbl(pt->vertexMasses[vi])});
-                    }
-                }
-                ph.objectVal.push_back({"masses", std::move(massesObj)});
-                // Canonical Web HASH physics.colliders contains analytic {type:"sphere"|"capsule"} objects in mm
-                FrameValue cv{}; cv.kind = FrameValue::Kind::Array;
-                for (const auto& col : pt->colliders) {
-                    FrameValue co{}; co.kind = FrameValue::Kind::Object;
-                    if (col.kind == PhysicsCollider::Kind::Sphere) {
-                        co.objectVal.push_back({"type", makeStr("sphere")});
-                        FrameValue ctr{}; ctr.kind = FrameValue::Kind::Array;
-                        ctr.arrayVal.push_back(makeDbl(col.a.x * sceneToMmScale));
-                        ctr.arrayVal.push_back(makeDbl(col.a.y * sceneToMmScale));
-                        ctr.arrayVal.push_back(makeDbl(col.a.z * sceneToMmScale));
-                        co.objectVal.push_back({"center", std::move(ctr)});
-                    } else {
-                        co.objectVal.push_back({"type", makeStr("capsule")});
-                        FrameValue av{}; av.kind = FrameValue::Kind::Array;
-                        av.arrayVal.push_back(makeDbl(col.a.x * sceneToMmScale));
-                        av.arrayVal.push_back(makeDbl(col.a.y * sceneToMmScale));
-                        av.arrayVal.push_back(makeDbl(col.a.z * sceneToMmScale));
-                        FrameValue bv{}; bv.kind = FrameValue::Kind::Array;
-                        bv.arrayVal.push_back(makeDbl(col.b.x * sceneToMmScale));
-                        bv.arrayVal.push_back(makeDbl(col.b.y * sceneToMmScale));
-                        bv.arrayVal.push_back(makeDbl(col.b.z * sceneToMmScale));
-                        co.objectVal.push_back({"a", std::move(av)});
-                        co.objectVal.push_back({"b", std::move(bv)});
-                    }
-                    co.objectVal.push_back({"radius", makeDbl(col.radius * sceneToMmScale)});
-                    cv.arrayVal.push_back(std::move(co));
-                }
-                ph.objectVal.push_back({"colliders", std::move(cv)});
-                if (!pt->colliderEntityGuids.empty()) {
-                    FrameValue ce{}; ce.kind = FrameValue::Kind::Array;
-                    for (const Guid128& cg : pt->colliderEntityGuids) ce.arrayVal.push_back(makeStr(cg.toHex()));
-                    ph.objectVal.push_back({"colliderEntities", std::move(ce)});
-                }
-                objParams.objectVal.push_back({"physics", std::move(ph)});
+                objParams.objectVal.emplace_back("physics", physicsConfig(scene, eids[i], *pt, sceneToMmScale));
             }
             // Keep native-only authored controls in a standard typed opaque
             // AuthorData record, which survives the Web's SPL1 default filter.

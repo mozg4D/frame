@@ -51,9 +51,15 @@ struct RmfPlanSlot {
     WasmRmfPlanHeader header{};
 };
 
-std::unordered_map<uint32_t, std::unique_ptr<MeshSlot>>         gMeshes;
-std::unordered_map<uint32_t, std::vector<uint8_t>>              gBytes;
-std::unordered_map<uint32_t, std::unique_ptr<RmfPlanSlot>>      gRmfPlans;
+struct WebPlantSlot {
+    plants::WebPlantResult plant;
+    WasmWebPlantHeader     header{};
+};
+
+std::unordered_map<uint32_t, std::unique_ptr<MeshSlot>>             gMeshes;
+std::unordered_map<uint32_t, std::vector<uint8_t>>                  gBytes;
+std::unordered_map<uint32_t, std::unique_ptr<RmfPlanSlot>>          gRmfPlans;
+std::unordered_map<uint32_t, std::unique_ptr<WebPlantSlot>>         gWebPlants;
 std::unordered_map<uint32_t, std::unique_ptr<cad::QuadPatchGpuBvh>> gQuadBvhs;
 
 inline uint32_t ptrToU32(const void* p) {
@@ -601,6 +607,72 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_plant_texture_png(
         return 0u;
     }
     return storeBytesResult(std::move(png));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_plant_build_web(
+    uint32_t preset, uint32_t seed, uint32_t trunks, uint32_t withPreview,
+    double heightMm, double spread, double coniferShape, double branching,
+    double crookedness, double trunkThickness, double growth, double dayOfYear,
+    double twigThickness, double density, double leafSlenderness, double unitScale) {
+    gLastError.clear();
+    const auto p = (preset < static_cast<uint32_t>(plants::PlantPreset::Count))
+                       ? static_cast<plants::PlantPreset>(preset)
+                       : plants::PlantPreset::Oak;
+    plants::PlantParams params = plants::defaultPlantParams(p, unitScale > 0.0 ? unitScale : 1.0);
+    params.seed            = seed;
+    params.trunks          = trunks > 0u ? trunks : 1u;
+    params.heightMm        = heightMm;
+    params.spread          = spread;
+    params.coniferShape    = coniferShape;
+    params.branching       = branching;
+    params.crookedness     = crookedness;
+    params.trunkThickness  = trunkThickness;
+    params.growth          = growth;
+    params.dayOfYear       = dayOfYear;
+    params.twigThickness   = twigThickness;
+    params.density         = density;
+    params.leafSlenderness = leafSlenderness;
+
+    auto slot = std::make_unique<WebPlantSlot>();
+    if (!plants::generateProceduralPlantWeb(params, withPreview != 0u, slot->plant)) {
+        setLastError("Procedural Web plant generation failed");
+        return 0u;
+    }
+    WasmWebPlantHeader& h = slot->header;
+    h.vertexCount       = slot->plant.vertexCount;
+    h.triCount          = slot->plant.triCount;
+    h.woodTriCount      = slot->plant.woodTriCount;
+    h.previewFloatCount = static_cast<uint32_t>(slot->plant.preview.size());
+    h.flags             = (slot->plant.empty ? 1u : 0u) | (slot->plant.hasPreview ? 2u : 0u);
+    h.verticesPtr       = slot->plant.vertices.empty() ? 0u : ptrToU32(slot->plant.vertices.data());
+    h.indicesPtr        = slot->plant.indices.empty()  ? 0u : ptrToU32(slot->plant.indices.data());
+    h.uvPtr             = slot->plant.uv.empty()       ? 0u : ptrToU32(slot->plant.uv.data());
+    h.previewPtr        = slot->plant.preview.empty()  ? 0u : ptrToU32(slot->plant.preview.data());
+    h.diameter          = slot->plant.diameter;
+
+    const uint32_t handle = gNextHandle++;
+    gWebPlants.emplace(handle, std::move(slot));
+    return handle;
+}
+
+FRAME_WASM_EXPORT const WasmWebPlantHeader* frame_wasm_plant_web_header(uint32_t handle) {
+    const auto it = gWebPlants.find(handle);
+    return it != gWebPlants.end() ? &it->second->header : nullptr;
+}
+
+FRAME_WASM_EXPORT void frame_wasm_plant_web_free(uint32_t handle) {
+    gWebPlants.erase(handle);
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_plant_bark_pixels() {
+    gLastError.clear();
+    std::vector<u8> color, normal;
+    plants::generateProceduralBarkPixels(color, normal);
+    std::vector<u8> packed;
+    packed.reserve(color.size() + normal.size());
+    packed.insert(packed.end(), color.begin(), color.end());
+    packed.insert(packed.end(), normal.begin(), normal.end());
+    return storeBytesResult(std::move(packed));
 }
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_quad_patch_bvh(

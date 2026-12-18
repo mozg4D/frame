@@ -181,12 +181,39 @@ void SceneStore::collectGeneratorOccurrencesFor(EntityId genId,
         const auto kids = childSlotsOf(gSlot);
         if (kids.empty()) return;
 
-        // Deterministic per-copy PRNG with strict seed/index prefix stability!
-        auto hashRand = [](u32 seed, u32 copyIdx, u32 ch) -> f64 {
-            u32 h = (seed * 747796405u) ^ (copyIdx * 2891336453u) ^ (ch * 277803737u);
-            h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
-            h = (h >> 22u) ^ h;
-            return (static_cast<f64>(h & 0x00FFFFFFu) / static_cast<f64>(0x00800000u)) - 1.0; // [-1, +1]
+        // Canonical PWA 32-bit LCG jump-ahead (`frameReplicaRandomJump` in index.html):
+        // each placement `i` consumes exactly 9 draws of `seed = seed * 1664525u + 1013904223u`.
+        auto replicaRandomJump = [](u64 steps, u32 seed) -> u32 {
+            u32 a = 1664525u, b = 1013904223u, ma = 1u, mb = 0u;
+            for (u64 n = steps; n != 0u; n >>= 1u) {
+                if (n & 1u) {
+                    mb = a * mb + b;
+                    ma = a * ma;
+                }
+                b = a * b + b;
+                a = a * a;
+            }
+            return ma * seed + mb;
+        };
+
+        // Canonical PWA `placementFrame(point, direction, normal)` (index.html:73850)
+        auto placementFrame = [](Vec3d point, Vec3d direction, bool normalMode = false) -> Mat4d {
+            const f64 dl = length(direction);
+            const Vec3d x = (dl > 1e-12) ? (direction * (1.0 / dl)) : Vec3d{1.0, 0.0, 0.0};
+            const Vec3d up = (std::abs(x.y) < 0.95) ? Vec3d{0.0, 1.0, 0.0} : Vec3d{0.0, 0.0, 1.0};
+            const Vec3d cr = cross(x, up);
+            const f64 cl = length(cr);
+            const Vec3d z = (cl > 1e-12) ? (cr * (1.0 / cl)) : Vec3d{0.0, 0.0, 1.0};
+            const Vec3d y = cross(z, x);
+            const Vec3d c0 = normalMode ? y : x;
+            const Vec3d c1 = normalMode ? x : y;
+            const Vec3d c2 = normalMode ? (z * -1.0) : z;
+            Mat4d m = Mat4d::identity();
+            m.m[0] = c0.x; m.m[1] = c0.y; m.m[2]  = c0.z;
+            m.m[4] = c1.x; m.m[5] = c1.y; m.m[6]  = c1.z;
+            m.m[8] = c2.x; m.m[9] = c2.y; m.m[10] = c2.z;
+            m.m[12] = point.x; m.m[13] = point.y; m.m[14] = point.z;
+            return m;
         };
 
         const bool hasRandom =
@@ -196,18 +223,20 @@ void SceneStore::collectGeneratorOccurrencesFor(EntityId genId,
 
         // Regular distributions are evaluated directly into the output instead
         // of allocating a 128-byte matrix buffer for every generated copy.
+        constexpr u64 kMaxEvalClones = 250000ull;
         std::vector<Mat4d> cloneLocals;
         u32 cloneCount = 0;
         u32 gridX = 1, gridY = 1, gridZ = 1;
         f64 radialStart = 0.0, radialSpan = 0.0, radialDenom = 1.0;
         bool surfaceLocals = false;
         if (cp->mode == ClonerMode::Grid) {
-            gridX = std::clamp(cp->countX, 1u, 256u);
-            gridY = std::clamp(cp->countY, 1u, 64u);
-            gridZ = std::clamp(cp->countZ, 1u, 256u);
-            cloneCount = static_cast<u32>(std::min<u64>(static_cast<u64>(gridX) * gridY * gridZ, 100000ull));
+            gridX = std::max(cp->countX, 1u);
+            gridY = std::max(cp->countY, 1u);
+            gridZ = std::max(cp->countZ, 1u);
+            const u64 prodXY = std::min<u64>(static_cast<u64>(gridX) * static_cast<u64>(gridY), kMaxEvalClones);
+            cloneCount = static_cast<u32>(std::min<u64>(prodXY * static_cast<u64>(gridZ), kMaxEvalClones));
         } else if (cp->mode == ClonerMode::Linear) {
-            cloneCount = std::clamp(cp->countX, 1u, 4096u);
+            cloneCount = static_cast<u32>(std::min<u64>(std::max(cp->countX, 1u), kMaxEvalClones));
         } else if (cp->mode == ClonerMode::Surface && cp->targetGuid.isValid()) {
             surfaceLocals = true;
             // Supports Spline/ParamSpline (step/offset/align) AND Mesh/Generator/Group targets!
@@ -224,7 +253,7 @@ void SceneStore::collectGeneratorOccurrencesFor(EntityId genId,
                         const Mat4d toGen = Mat4d::mulAffine(invGenW, worldTransforms_[tSlot]);
                         const f64 step = std::max(cp->splineStep, 1e-6);
                         const f64 offset = cp->splineOffset;
-                        const u32 maxClones = 50000u;
+                        const size_t maxClones = static_cast<size_t>(kMaxEvalClones);
                         for (const auto& pl : pls) {
                             if (pl.points.size() < 2u || cloneLocals.size() >= maxClones) continue;
                             std::vector<Vec3d> pts;
@@ -239,8 +268,6 @@ void SceneStore::collectGeneratorOccurrencesFor(EntityId genId,
                             for (size_t i = 1; i < pts.size(); ++i) cum[i] = cum[i - 1] + length(pts[i] - pts[i - 1]);
                             const f64 totalLen = cum.back();
                             if (!(totalLen > 1e-12)) continue;
-                            const size_t approxCount = std::min<size_t>(maxClones - cloneLocals.size(),
-                                                                        static_cast<size_t>(std::floor(totalLen / step)) + 2u);
                             auto evalAtDist = [&](f64 d, Vec3d& outPos, Vec3d& outTan) {
                                 size_t lo = 1, hi = pts.size() - 1;
                                 while (lo < hi) {
@@ -256,27 +283,14 @@ void SceneStore::collectGeneratorOccurrencesFor(EntityId genId,
                             auto pushSplineFrame = [&](const Vec3d& p, const Vec3d& dir) {
                                 if (!cp->splineAlignTangent) {
                                     cloneLocals.push_back(Mat4d::translation(p));
-                                    return;
+                                } else {
+                                    cloneLocals.push_back(placementFrame(p, dir, false));
                                 }
-                                const f64 dl = length(dir);
-                                if (dl < 1e-10) {
-                                    cloneLocals.push_back(Mat4d::translation(p));
-                                    return;
-                                }
-                                const Vec3d axX = dir * (1.0 / dl);
-                                const Vec3d refUp = (std::abs(axX.y) < 0.95) ? Vec3d{0.0, 1.0, 0.0} : Vec3d{0.0, 0.0, 1.0};
-                                const Vec3d axZ = normalize(cross(axX, refUp));
-                                const Vec3d axY = cross(axZ, axX);
-                                Mat4d m = Mat4d::identity();
-                                m.m[0] = axX.x; m.m[1] = axX.y; m.m[2]  = axX.z;
-                                m.m[4] = axY.x; m.m[5] = axY.y; m.m[6]  = axY.z;
-                                m.m[8] = axZ.x; m.m[9] = axZ.y; m.m[10] = axZ.z;
-                                m.m[12] = p.x;  m.m[13] = p.y;  m.m[14] = p.z;
-                                cloneLocals.push_back(m);
                             };
+                            // Exact PWA `frameClonerPathIndices` (index.html:74108)
+                            const i64 rawCount = std::max<i64>(1, static_cast<i64>(std::floor(totalLen / step + 1e-10)) + (pl.closed ? 0 : 1));
                             if (pl.closed) {
-                                const size_t cnt = std::min<size_t>(maxClones - cloneLocals.size(),
-                                                                    std::max<size_t>(1u, static_cast<size_t>(std::floor(totalLen / step))));
+                                const size_t cnt = std::min<size_t>(maxClones - cloneLocals.size(), static_cast<size_t>(rawCount));
                                 for (size_t si = 0; si < cnt; ++si) {
                                     f64 d = std::fmod(static_cast<f64>(si) * step + offset, totalLen);
                                     if (d < 0.0) d += totalLen;
@@ -285,170 +299,264 @@ void SceneStore::collectGeneratorOccurrencesFor(EntityId genId,
                                     pushSplineFrame(p, t);
                                 }
                             } else {
-                                const i64 firstIdx = static_cast<i64>(std::ceil((-offset - 1e-12) / step));
-                                for (size_t si = 0; si < approxCount; ++si) {
-                                    const f64 d = static_cast<f64>(firstIdx + static_cast<i64>(si)) * step + offset;
-                                    if (d < 0.0) continue;
-                                    if (d > totalLen + 1e-9) break;
+                                auto findBoundary = [&](auto&& pred) -> i64 {
+                                    i64 lo = 0, hi = rawCount;
+                                    while (lo < hi) {
+                                        const i64 mid = lo + (hi - lo) / 2;
+                                        if (pred(static_cast<f64>(mid) * step + offset)) hi = mid;
+                                        else lo = mid + 1;
+                                    }
+                                    return lo;
+                                };
+                                const i64 firstIdx = findBoundary([](f64 v) { return v >= 0.0; });
+                                const i64 endIdx   = findBoundary([totalLen](f64 v) { return v > totalLen + 1e-9; });
+                                for (i64 si = firstIdx; si < endIdx && cloneLocals.size() < maxClones; ++si) {
+                                    const f64 d = std::clamp(static_cast<f64>(si) * step + offset, 0.0, totalLen);
                                     Vec3d p{}, t{};
-                                    evalAtDist(std::clamp(d, 0.0, totalLen), p, t);
+                                    evalAtDist(d, p, t);
                                     pushSplineFrame(p, t);
                                 }
                             }
                         }
                     }
                 } else if (!surfaceClonerMeshes_.empty()) {
-                struct TargetMeshRef { u32 meshIdx; Mat4d toGen; };
-                std::vector<TargetMeshRef> targetRefs;
-                if (meshIndices_[tSlot] < surfaceClonerMeshes_.size() && surfaceClonerMeshes_[meshIndices_[tSlot]].indices.size() >= 3) {
-                    targetRefs.push_back({meshIndices_[tSlot], Mat4d::mulAffine(invGenW, worldTransforms_[tSlot])});
-                } else {
-                    std::vector<EvaluatedOccurrence> tgtOccs;
-                    collectSubtreeMeshes(targetId, Mat4d::identity(), targetId, flags_[tSlot], tgtOccs, depth + 1, false);
-                    for (const auto& o : tgtOccs) {
-                        if (o.meshIndex < surfaceClonerMeshes_.size() && surfaceClonerMeshes_[o.meshIndex].indices.size() >= 3) {
-                            targetRefs.push_back({o.meshIndex, Mat4d::mulAffine(invGenW, o.world)});
-                        }
-                    }
-                }
-
-                auto frameFromPosNormal = [](Vec3d p, Vec3d up) -> Mat4d {
-                    if (length(up) < 1e-6) up = {0.0, 1.0, 0.0};
-                    else up = normalize(up);
-                    Vec3d axX = normalize(std::abs(up.x) < 0.8 ? cross({1.0, 0.0, 0.0}, up) : cross({0.0, 0.0, 1.0}, up));
-                    Vec3d axZ = cross(axX, up);
-                    Mat4d m = Mat4d::identity();
-                    m.m[0] = axX.x; m.m[1] = axX.y; m.m[2]  = axX.z;
-                    m.m[4] = up.x;  m.m[5] = up.y;  m.m[6]  = up.z;
-                    m.m[8] = axZ.x; m.m[9] = axZ.y; m.m[10] = axZ.z;
-                    m.m[12] = p.x;  m.m[13] = p.y;  m.m[14] = p.z;
-                    return m;
-                };
-
-                if (!targetRefs.empty()) {
-                    const u32 maxClones = std::clamp(cp->effectiveRadialOrObjectCount(), 1u, 50000u);
-                    if (cp->surfaceDistribution == 1u) {
-                        // Vertex mode: unique vertices across target meshes (inverse-transpose normal transform for shear/scale!)
-                        std::unordered_set<u64> seenV;
-                        for (const auto& tr : targetRefs) {
-                            const CanonicalMesh& tm = surfaceClonerMeshes_[tr.meshIdx];
-                            const Mat4d invToGen = Mat4d::inverseAffine(tr.toGen);
-                            for (size_t vi = 0; vi < tm.positions.size() && cloneLocals.size() < maxClones; ++vi) {
-                                const Vec3d p = tr.toGen.transformPoint({tm.positions[vi].x, tm.positions[vi].y, tm.positions[vi].z});
-                                const u64 vk = (static_cast<u64>(static_cast<i64>(std::llround(p.x * 1e4)) & 0x1FFFFF) |
-                                               (static_cast<u64>(static_cast<i64>(std::llround(p.y * 1e4)) & 0x1FFFFF) << 21) |
-                                               (static_cast<u64>(static_cast<i64>(std::llround(p.z * 1e4)) & 0x1FFFFF) << 42));
-                                if (!seenV.insert(vk).second) continue;
-                                Vec3d n{0.0, 1.0, 0.0};
-                                if (vi < tm.normals.size()) {
-                                    const Vec3d ln{tm.normals[vi].x, tm.normals[vi].y, tm.normals[vi].z};
-                                    // Cofactor / inverse-transpose M^{-T} preserves dot(M*p, M^{-T}*n) = dot(p, n) even for det(M) < 0!
-                                    n = {
-                                        invToGen.m[0] * ln.x + invToGen.m[1] * ln.y + invToGen.m[2]  * ln.z,
-                                        invToGen.m[4] * ln.x + invToGen.m[5] * ln.y + invToGen.m[6]  * ln.z,
-                                        invToGen.m[8] * ln.x + invToGen.m[9] * ln.y + invToGen.m[10] * ln.z,
-                                    };
-                                }
-                                cloneLocals.push_back(frameFromPosNormal(p, n));
-                            }
-                        }
-                    } else if (cp->surfaceDistribution == 2u) {
-                        // Edge midpoint mode
-                        std::unordered_set<u64> seenE;
-                        for (const auto& tr : targetRefs) {
-                            const CanonicalMesh& tm = surfaceClonerMeshes_[tr.meshIdx];
-                            const f64 nSign = (tr.toGen.determinant3x3() < 0.0) ? -1.0 : 1.0;
-                            const size_t tc = tm.indices.size() / 3;
-                            for (size_t t = 0; t < tc && cloneLocals.size() < maxClones; ++t) {
-                                const u32 idx[3] = {tm.indices[t * 3 + 0], tm.indices[t * 3 + 1], tm.indices[t * 3 + 2]};
-                                const Vec3d pts[3] = {
-                                    tr.toGen.transformPoint({tm.positions[idx[0]].x, tm.positions[idx[0]].y, tm.positions[idx[0]].z}),
-                                    tr.toGen.transformPoint({tm.positions[idx[1]].x, tm.positions[idx[1]].y, tm.positions[idx[1]].z}),
-                                    tr.toGen.transformPoint({tm.positions[idx[2]].x, tm.positions[idx[2]].y, tm.positions[idx[2]].z}),
-                                };
-                                const Vec3d fn = cross(pts[1] - pts[0], pts[2] - pts[0]) * nSign;
-                                for (int e = 0; e < 3 && cloneLocals.size() < maxClones; ++e) {
-                                    const Vec3d mid = (pts[e] + pts[(e + 1) % 3]) * 0.5;
-                                    const u64 ek = (static_cast<u64>(static_cast<i64>(std::llround(mid.x * 1e4)) & 0x1FFFFF) |
-                                                   (static_cast<u64>(static_cast<i64>(std::llround(mid.y * 1e4)) & 0x1FFFFF) << 21) |
-                                                   (static_cast<u64>(static_cast<i64>(std::llround(mid.z * 1e4)) & 0x1FFFFF) << 42));
-                                    if (!seenE.insert(ek).second) continue;
-                                    cloneLocals.push_back(frameFromPosNormal(mid, fn));
-                                }
-                            }
-                        }
+                    struct TargetMeshRef { u32 meshIdx; Mat4d world; Mat4d toGen; };
+                    std::vector<TargetMeshRef> targetRefs;
+                    if (meshIndices_[tSlot] < surfaceClonerMeshes_.size() && surfaceClonerMeshes_[meshIndices_[tSlot]].indices.size() >= 3) {
+                        targetRefs.push_back({meshIndices_[tSlot], worldTransforms_[tSlot], Mat4d::mulAffine(invGenW, worldTransforms_[tSlot])});
                     } else {
-                        // Surface (Area-Weighted) or Poisson Blue-Noise Disk sampling across all target meshes!
-                        struct TriSampleRec { Vec3d a, b, c, up; f64 cdf; };
-                        std::vector<TriSampleRec> tris;
-                        f64 totalArea = 0.0;
-                        for (const auto& tr : targetRefs) {
-                            const CanonicalMesh& tm = surfaceClonerMeshes_[tr.meshIdx];
-                            const f64 nSign = (tr.toGen.determinant3x3() < 0.0) ? -1.0 : 1.0;
-                            const size_t tc = tm.indices.size() / 3;
-                            tris.reserve(tris.size() + tc);
-                            for (size_t t = 0; t < tc; ++t) {
-                                const Vec3d a = tr.toGen.transformPoint({tm.positions[tm.indices[t * 3 + 0]].x, tm.positions[tm.indices[t * 3 + 0]].y, tm.positions[tm.indices[t * 3 + 0]].z});
-                                const Vec3d b = tr.toGen.transformPoint({tm.positions[tm.indices[t * 3 + 1]].x, tm.positions[tm.indices[t * 3 + 1]].y, tm.positions[tm.indices[t * 3 + 1]].z});
-                                const Vec3d c = tr.toGen.transformPoint({tm.positions[tm.indices[t * 3 + 2]].x, tm.positions[tm.indices[t * 3 + 2]].y, tm.positions[tm.indices[t * 3 + 2]].z});
-                                const Vec3d cr = cross(b - a, c - a) * nSign;
-                                const f64 area = 0.5 * length(cr);
-                                if (area < 1e-12) continue;
-                                totalArea += area;
-                                tris.push_back({a, b, c, cr * (0.5 / area), totalArea});
-                            }
-                        }
-                        if (totalArea > 1e-12 && !tris.empty()) {
-                            const bool isPoisson = (cp->surfaceDistribution == 3u);
-                            const f64 minDist = isPoisson
-                                                    ? (cp->poissonRadius > 1e-5 ? cp->poissonRadius : std::sqrt(totalArea / std::max<f64>(2.0 * maxClones, 1.0)))
-                                                    : 0.0;
-                            const f64 minDistSq = minDist * minDist;
-                            const u32 maxTrials = isPoisson ? std::min<u32>(maxClones * 12u, 200000u) : maxClones;
-                            std::vector<Vec3d> acceptedPts;
-                            if (isPoisson) acceptedPts.reserve(maxClones);
-                            cloneLocals.reserve(maxClones);
-                            for (u32 trial = 0; trial < maxTrials && cloneLocals.size() < maxClones; ++trial) {
-                                const f64 r0 = (hashRand(cp->seed, trial, 10u) + 1.0) * 0.5 * totalArea;
-                                auto it = std::lower_bound(tris.begin(), tris.end(), r0,
-                                                           [](const TriSampleRec& rec, f64 v) { return rec.cdf < v; });
-                                const size_t ti = (it == tris.end()) ? (tris.size() - 1u) : static_cast<size_t>(it - tris.begin());
-                                const f64 u1 = std::sqrt(std::clamp((hashRand(cp->seed, trial, 11u) + 1.0) * 0.5, 0.0, 1.0));
-                                const f64 u2 = std::clamp((hashRand(cp->seed, trial, 12u) + 1.0) * 0.5, 0.0, 1.0);
-                                const f64 w0 = 1.0 - u1, w1 = u1 * (1.0 - u2), w2 = u1 * u2;
-                                const Vec3d p = tris[ti].a * w0 + tris[ti].b * w1 + tris[ti].c * w2;
-                                if (isPoisson) {
-                                    bool tooClose = false;
-                                    for (const Vec3d& ap : acceptedPts) {
-                                        const Vec3d dd = p - ap;
-                                        if (dot(dd, dd) < minDistSq) { tooClose = true; break; }
-                                    }
-                                    if (tooClose) continue;
-                                    acceptedPts.push_back(p);
-                                }
-                                cloneLocals.push_back(frameFromPosNormal(p, tris[ti].up));
+                        std::vector<EvaluatedOccurrence> tgtOccs;
+                        collectSubtreeMeshes(targetId, Mat4d::identity(), targetId, flags_[tSlot], tgtOccs, depth + 1, false);
+                        for (const auto& o : tgtOccs) {
+                            if (o.meshIndex < surfaceClonerMeshes_.size() && surfaceClonerMeshes_[o.meshIndex].indices.size() >= 3) {
+                                targetRefs.push_back({o.meshIndex, o.world, Mat4d::mulAffine(invGenW, o.world)});
                             }
                         }
                     }
-                }
+
+                    // Exact PWA `surfacePlacements` rigid world-to-cloner surface frame (index.html:74093..74104)
+                    auto surfaceSampleToClonerFrame = [&](const Mat4d& targetWorld, const Mat4d& invTargetWorld,
+                                                          Vec3d localPos, Vec3d localUnitN) -> Mat4d {
+                        const Vec3d worldPt = targetWorld.transformPoint(localPos);
+                        const Vec3d rawY{
+                            localUnitN.x * invTargetWorld.m[0] + localUnitN.y * invTargetWorld.m[1] + localUnitN.z * invTargetWorld.m[2],
+                            localUnitN.x * invTargetWorld.m[4] + localUnitN.y * invTargetWorld.m[5] + localUnitN.z * invTargetWorld.m[6],
+                            localUnitN.x * invTargetWorld.m[8] + localUnitN.y * invTargetWorld.m[9] + localUnitN.z * invTargetWorld.m[10],
+                        };
+                        const f64 yl = length(rawY);
+                        const Vec3d y = (yl > 1e-12) ? (rawY * (1.0 / yl)) : Vec3d{0.0, 1.0, 0.0};
+                        const Mat4d pf = placementFrame({0.0, 0.0, 0.0}, localUnitN, true);
+                        const Vec3d localTan{pf.m[0], pf.m[1], pf.m[2]};
+                        const Vec3d cr = cross(targetWorld.transformVector(localTan), y);
+                        const f64 zl = length(cr);
+                        Vec3d z;
+                        if (zl > 1e-12) {
+                            z = cr * (1.0 / zl);
+                        } else {
+                            const Vec3d fb = cross(std::abs(y.x) < 0.8 ? Vec3d{1.0, 0.0, 0.0} : Vec3d{0.0, 0.0, 1.0}, y);
+                            z = normalize(fb);
+                        }
+                        const Vec3d x = cross(y, z);
+                        Mat4d wf = Mat4d::identity();
+                        wf.m[0] = x.x;  wf.m[1] = x.y;  wf.m[2]  = x.z;
+                        wf.m[4] = y.x;  wf.m[5] = y.y;  wf.m[6]  = y.z;
+                        wf.m[8] = z.x;  wf.m[9] = z.y;  wf.m[10] = z.z;
+                        wf.m[12] = worldPt.x; wf.m[13] = worldPt.y; wf.m[14] = worldPt.z;
+                        return Mat4d::mulAffine(invGenW, wf);
+                    };
+
+                    auto buildCofactorMeasure = [](const Mat4d& w, f64 cols9[9]) -> bool {
+                        const Vec3d a0{w.m[0], w.m[1], w.m[2]};
+                        const Vec3d a1{w.m[4], w.m[5], w.m[6]};
+                        const Vec3d a2{w.m[8], w.m[9], w.m[10]};
+                        const Vec3d c0 = cross(a1, a2);
+                        const Vec3d c1 = cross(a2, a0);
+                        const Vec3d c2 = cross(a0, a1);
+                        const f64 largest = std::max({length(c0), length(c1), length(c2)});
+                        if (!(largest > 1e-18) || !std::isfinite(largest)) return false;
+                        const f64 invL = 1.0 / largest;
+                        cols9[0] = c0.x * invL; cols9[1] = c0.y * invL; cols9[2] = c0.z * invL;
+                        cols9[3] = c1.x * invL; cols9[4] = c1.y * invL; cols9[5] = c1.z * invL;
+                        cols9[6] = c2.x * invL; cols9[7] = c2.y * invL; cols9[8] = c2.z * invL;
+                        return true;
+                    };
+
+                    if (!targetRefs.empty()) {
+                        const u32 maxClones = static_cast<u32>(std::min<u64>(std::max(cp->effectiveRadialOrObjectCount(), 1u), kMaxEvalClones));
+                        if (cp->surfaceDistribution == 1u) {
+                            // Vertex mode: unique vertices across target meshes
+                            std::unordered_set<u64> seenV;
+                            for (const auto& tr : targetRefs) {
+                                const CanonicalMesh& tm = surfaceClonerMeshes_[tr.meshIdx];
+                                const Mat4d invTargetW = Mat4d::inverseAffine(tr.world);
+                                for (size_t vi = 0; vi < tm.positions.size() && cloneLocals.size() < maxClones; ++vi) {
+                                    const Vec3d lp{tm.positions[vi].x, tm.positions[vi].y, tm.positions[vi].z};
+                                    const Vec3d p = tr.toGen.transformPoint(lp);
+                                    const u64 vk = (static_cast<u64>(static_cast<i64>(std::llround(p.x * 1e4)) & 0x1FFFFF) |
+                                                   (static_cast<u64>(static_cast<i64>(std::llround(p.y * 1e4)) & 0x1FFFFF) << 21) |
+                                                   (static_cast<u64>(static_cast<i64>(std::llround(p.z * 1e4)) & 0x1FFFFF) << 42));
+                                    if (!seenV.insert(vk).second) continue;
+                                    Vec3d ln{0.0, 1.0, 0.0};
+                                    if (vi < tm.normals.size()) {
+                                        ln = {tm.normals[vi].x, tm.normals[vi].y, tm.normals[vi].z};
+                                        if (length(ln) > 1e-9) ln = normalize(ln);
+                                        else ln = {0.0, 1.0, 0.0};
+                                    }
+                                    cloneLocals.push_back(surfaceSampleToClonerFrame(tr.world, invTargetW, lp, ln));
+                                }
+                            }
+                        } else if (cp->surfaceDistribution == 2u) {
+                            // Edge midpoint mode
+                            std::unordered_set<u64> seenE;
+                            for (const auto& tr : targetRefs) {
+                                const CanonicalMesh& tm = surfaceClonerMeshes_[tr.meshIdx];
+                                const Mat4d invTargetW = Mat4d::inverseAffine(tr.world);
+                                const size_t tc = tm.indices.size() / 3;
+                                for (size_t t = 0; t < tc && cloneLocals.size() < maxClones; ++t) {
+                                    const u32 idx[3] = {tm.indices[t * 3 + 0], tm.indices[t * 3 + 1], tm.indices[t * 3 + 2]};
+                                    const Vec3d lpts[3] = {
+                                        {tm.positions[idx[0]].x, tm.positions[idx[0]].y, tm.positions[idx[0]].z},
+                                        {tm.positions[idx[1]].x, tm.positions[idx[1]].y, tm.positions[idx[1]].z},
+                                        {tm.positions[idx[2]].x, tm.positions[idx[2]].y, tm.positions[idx[2]].z},
+                                    };
+                                    Vec3d lfn = cross(lpts[1] - lpts[0], lpts[2] - lpts[0]);
+                                    lfn = (length(lfn) > 1e-12) ? normalize(lfn) : Vec3d{0.0, 1.0, 0.0};
+                                    for (int e = 0; e < 3 && cloneLocals.size() < maxClones; ++e) {
+                                        const Vec3d lmid = (lpts[e] + lpts[(e + 1) % 3]) * 0.5;
+                                        const Vec3d mid = tr.toGen.transformPoint(lmid);
+                                        const u64 ek = (static_cast<u64>(static_cast<i64>(std::llround(mid.x * 1e4)) & 0x1FFFFF) |
+                                                       (static_cast<u64>(static_cast<i64>(std::llround(mid.y * 1e4)) & 0x1FFFFF) << 21) |
+                                                       (static_cast<u64>(static_cast<i64>(std::llround(mid.z * 1e4)) & 0x1FFFFF) << 42));
+                                        if (!seenE.insert(ek).second) continue;
+                                        cloneLocals.push_back(surfaceSampleToClonerFrame(tr.world, invTargetW, lmid, lfn));
+                                    }
+                                }
+                            }
+                        } else if (targetRefs.size() == 1u && cp->surfaceDistribution == 0u) {
+                            // Canonical single-mesh Surface Cloner: 100% bit-exact with PWA `surfacePlacements` + WASM `surface_sample_*`!
+                            const auto& tr = targetRefs[0];
+                            const CanonicalMesh& tm = surfaceClonerMeshes_[tr.meshIdx];
+                            const u32 vCount = static_cast<u32>(tm.positions.size());
+                            const u32 tCount = static_cast<u32>(tm.indices.size() / 3u);
+                            f64 cols9[9]{};
+                            if (vCount > 0u && tCount > 0u && buildCofactorMeasure(tr.world, cols9)) {
+                                std::vector<f64> cumAreas(tCount);
+                                f64 totalArea = 0.0;
+                                if (computeSurfaceSampleAreas(&tm.positions[0].x, vCount, tm.indices.data(), tCount, cols9, totalArea, cumAreas.data())) {
+                                    std::vector<f64> samples(static_cast<size_t>(maxClones) * 6u);
+                                    if (sampleSurfacePointsLcg(&tm.positions[0].x, vCount, tm.indices.data(), cumAreas.data(), tCount, totalArea, maxClones, cp->seed, samples.data())) {
+                                        const Mat4d invTargetW = Mat4d::inverseAffine(tr.world);
+                                        cloneLocals.reserve(maxClones);
+                                        for (u32 si = 0; si < maxClones; ++si) {
+                                            const size_t o = static_cast<size_t>(si) * 6u;
+                                            cloneLocals.push_back(surfaceSampleToClonerFrame(
+                                                tr.world, invTargetW,
+                                                {samples[o + 0], samples[o + 1], samples[o + 2]},
+                                                {samples[o + 3], samples[o + 4], samples[o + 5]}));
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            // Multi-mesh Area-Weighted or Poisson Blue-Noise Disk sampling using the same 3-draw LCG & rigid surface frame
+                            struct MultiTriRec { u32 refIdx; u32 triIdx; f64 cdf; };
+                            std::vector<MultiTriRec> tris;
+                            std::vector<Mat4d> invTargetWorlds(targetRefs.size());
+                            f64 totalArea = 0.0;
+                            for (size_t ri = 0; ri < targetRefs.size(); ++ri) {
+                                const auto& tr = targetRefs[ri];
+                                invTargetWorlds[ri] = Mat4d::inverseAffine(tr.world);
+                                const CanonicalMesh& tm = surfaceClonerMeshes_[tr.meshIdx];
+                                const u32 tc = static_cast<u32>(tm.indices.size() / 3u);
+                                tris.reserve(tris.size() + tc);
+                                for (u32 t = 0; t < tc; ++t) {
+                                    const Vec3d a = tr.world.transformPoint({tm.positions[tm.indices[t * 3 + 0]].x, tm.positions[tm.indices[t * 3 + 0]].y, tm.positions[tm.indices[t * 3 + 0]].z});
+                                    const Vec3d b = tr.world.transformPoint({tm.positions[tm.indices[t * 3 + 1]].x, tm.positions[tm.indices[t * 3 + 1]].y, tm.positions[tm.indices[t * 3 + 1]].z});
+                                    const Vec3d c = tr.world.transformPoint({tm.positions[tm.indices[t * 3 + 2]].x, tm.positions[tm.indices[t * 3 + 2]].y, tm.positions[tm.indices[t * 3 + 2]].z});
+                                    const f64 area = length(cross(b - a, c - a));
+                                    if (!(area > 0.0) || !std::isfinite(area)) continue;
+                                    totalArea += area;
+                                    tris.push_back({static_cast<u32>(ri), t, totalArea});
+                                }
+                            }
+                            if (totalArea > 0.0 && !tris.empty()) {
+                                const bool isPoisson = (cp->surfaceDistribution == 3u);
+                                const f64 minDist = isPoisson
+                                                        ? (cp->poissonRadius > 1e-5 ? cp->poissonRadius : std::sqrt((0.5 * totalArea) / std::max<f64>(2.0 * maxClones, 1.0)))
+                                                        : 0.0;
+                                const f64 minDistSq = minDist * minDist;
+                                const u32 maxTrials = isPoisson ? std::min<u32>(maxClones * 12u, 200000u) : maxClones;
+                                std::vector<Vec3d> acceptedPts;
+                                if (isPoisson) acceptedPts.reserve(maxClones);
+                                cloneLocals.reserve(maxClones);
+                                u32 lcgSeed = cp->seed;
+                                auto nextRand01 = [&]() -> f64 {
+                                    lcgSeed = lcgSeed * 1664525u + 1013904223u;
+                                    return static_cast<f64>(lcgSeed) / 4294967296.0;
+                                };
+                                for (u32 trial = 0; trial < maxTrials && cloneLocals.size() < maxClones; ++trial) {
+                                    const f64 rArea = nextRand01() * totalArea;
+                                    size_t lo = 0u, hi = tris.size() - 1u;
+                                    while (lo < hi) {
+                                        const size_t mid = lo + (hi - lo) / 2u;
+                                        if (tris[mid].cdf <= rArea) lo = mid + 1u;
+                                        else hi = mid;
+                                    }
+                                    const f64 u = std::sqrt(nextRand01());
+                                    const f64 v = nextRand01();
+                                    const f64 w0 = 1.0 - u, w1 = u * (1.0 - v), w2 = u * v;
+                                    const auto& rec = tris[lo];
+                                    const auto& tr = targetRefs[rec.refIdx];
+                                    const CanonicalMesh& tm = surfaceClonerMeshes_[tr.meshIdx];
+                                    const u32 ia = tm.indices[rec.triIdx * 3u], ib = tm.indices[rec.triIdx * 3u + 1u], ic = tm.indices[rec.triIdx * 3u + 2u];
+                                    const Vec3d la{tm.positions[ia].x, tm.positions[ia].y, tm.positions[ia].z};
+                                    const Vec3d lb{tm.positions[ib].x, tm.positions[ib].y, tm.positions[ib].z};
+                                    const Vec3d lc{tm.positions[ic].x, tm.positions[ic].y, tm.positions[ic].z};
+                                    const Vec3d lp = la * w0 + lb * w1 + lc * w2;
+                                    if (isPoisson) {
+                                        const Vec3d gp = tr.toGen.transformPoint(lp);
+                                        bool tooClose = false;
+                                        for (const Vec3d& ap : acceptedPts) {
+                                            const Vec3d dd = gp - ap;
+                                            if (dot(dd, dd) < minDistSq) { tooClose = true; break; }
+                                        }
+                                        if (tooClose) continue;
+                                        acceptedPts.push_back(gp);
+                                    }
+                                    Vec3d ln = cross(lb - la, lc - la);
+                                    ln = (length(ln) > 1e-12) ? normalize(ln) : Vec3d{0.0, 1.0, 0.0};
+                                    cloneLocals.push_back(surfaceSampleToClonerFrame(tr.world, invTargetWorlds[rec.refIdx], lp, ln));
+                                }
+                            }
+                        }
+                    }
                 }
             }
         } else { // Radial
-            cloneCount = std::clamp(cp->effectiveRadialOrObjectCount(), 1u, 4096u);
+            cloneCount = static_cast<u32>(std::min<u64>(std::max(cp->effectiveRadialOrObjectCount(), 1u), kMaxEvalClones));
             radialStart = cp->startAngleDeg * (kPiD / 180.0);
             radialSpan = cp->endAngleDeg * (kPiD / 180.0) - radialStart;
-            const bool fullCircle = std::abs(std::abs(radialSpan) - 2.0 * kPiD) < 1e-4;
-            radialDenom = cloneCount > 1u ? static_cast<f64>(fullCircle ? cloneCount : cloneCount - 1u) : 1.0;
+            radialDenom = std::max<f64>(1.0, static_cast<f64>(cloneCount));
         }
         if (surfaceLocals) cloneCount = static_cast<u32>(cloneLocals.size());
 
-        // Apply deterministic Random PSR about copy pivots & alternate across top-level child source families
+        // Precompute pivot-cancelling world-offset translation for each top-level child family
+        // (index.html:74830..74835: cancels world pivot position while keeping child's authored world rotation & scale!)
+        std::vector<Mat4d> familyPivotCancel(kids.size());
+        for (size_t ki = 0; ki < kids.size(); ++ki) {
+            const u32 sSlot = kids[ki];
+            const Vec3d pivotLocal = localPivots_[sSlot].translationVec();
+            const Vec3d pivotWorld = worldTransforms_[sSlot].transformPoint(pivotLocal);
+            familyPivotCancel[ki] = Mat4d::translation({-pivotWorld.x, -pivotWorld.y, -pivotWorld.z});
+        }
+
+        // Apply deterministic 9-draw LCG Random PSR about copy pivots & alternate across top-level child source families
         for (u32 i = 0; i < cloneCount; ++i) {
             Mat4d localM;
             if (cp->mode == ClonerMode::Grid) {
                 const u32 x = i % gridX;
-                const u32 z = (i / gridX) % gridZ;
-                const u32 y = i / (gridX * gridZ);
+                const u32 y = (i / gridX) % gridY;
+                const u32 z = i / (gridX * gridY);
                 localM = Mat4d::translation({
                     (static_cast<f64>(x) - 0.5 * static_cast<f64>(gridX - 1u)) * cp->spacing.x,
                     (static_cast<f64>(y) - 0.5 * static_cast<f64>(gridY - 1u)) * cp->spacing.y,
@@ -460,36 +568,43 @@ void SceneStore::collectGeneratorOccurrencesFor(EntityId genId,
                 localM = cloneLocals[i];
             } else {
                 const f64 ang = radialStart + radialSpan * (static_cast<f64>(i) / radialDenom);
-                localM = Mat4d::translation({cp->radius * std::cos(ang), 0.0, cp->radius * std::sin(ang)});
-                if (cp->alignToCircle) localM = Mat4d::mulAffine(localM, Mat4d::rotationY(-ang));
+                const f64 s = std::sin(ang), c = std::cos(ang);
+                if (cp->alignToCircle) {
+                    localM = placementFrame({cp->radius * c, 0.0, cp->radius * s}, {-s, 0.0, c}, false);
+                } else {
+                    localM = Mat4d::translation({cp->radius * c, 0.0, cp->radius * s});
+                }
             }
             if (hasRandom) {
-                const u32 idx = static_cast<u32>(i);
-                const Vec3d dp{
-                    hashRand(cp->seed, idx, 0u) * cp->randomPos.x,
-                    hashRand(cp->seed, idx, 1u) * cp->randomPos.y,
-                    hashRand(cp->seed, idx, 2u) * cp->randomPos.z
+                u32 seed = replicaRandomJump(static_cast<u64>(i) * 9ull, cp->seed);
+                auto randSym = [&]() -> f64 {
+                    seed = seed * 1664525u + 1013904223u;
+                    return static_cast<f64>(seed) / 2147483648.0 - 1.0;
                 };
-                const Vec3d dr{
-                    hashRand(cp->seed, idx, 3u) * cp->randomAngleDeg.x * (kPiD / 180.0),
-                    hashRand(cp->seed, idx, 4u) * cp->randomAngleDeg.y * (kPiD / 180.0),
-                    hashRand(cp->seed, idx, 5u) * cp->randomAngleDeg.z * (kPiD / 180.0)
-                };
-                const f64 rs0 = hashRand(cp->seed, idx, 6u);
-                const Vec3d ds = cp->uniformScale
-                                     ? Vec3d{std::max(0.05, 1.0 + rs0 * cp->randomScale.x * 0.01),
-                                             std::max(0.05, 1.0 + rs0 * cp->randomScale.x * 0.01),
-                                             std::max(0.05, 1.0 + rs0 * cp->randomScale.x * 0.01)}
-                                     : Vec3d{std::max(0.05, 1.0 + rs0 * cp->randomScale.x * 0.01),
-                                             std::max(0.05, 1.0 + hashRand(cp->seed, idx, 7u) * cp->randomScale.y * 0.01),
-                                             std::max(0.05, 1.0 + hashRand(cp->seed, idx, 8u) * cp->randomScale.z * 0.01)};
-                localM = Mat4d::mulAffine(localM, Mat4d::trs(dp, dr, ds));
+                const f64 rx = randSym() * cp->randomAngleDeg.x * (kPiD / 180.0);
+                const f64 ry = randSym() * cp->randomAngleDeg.y * (kPiD / 180.0);
+                const f64 rz = randSym() * cp->randomAngleDeg.z * (kPiD / 180.0);
+                Mat4d variation = Mat4d::mulAffine(Mat4d::mulAffine(Mat4d::rotationX(rx), Mat4d::rotationY(ry)), Mat4d::rotationZ(rz));
+                const f64 sx0 = std::max(1e-6, 1.0 + randSym() * cp->randomScale.x * 0.01);
+                const f64 sy0 = std::max(1e-6, 1.0 + randSym() * cp->randomScale.y * 0.01);
+                const f64 sz0 = std::max(1e-6, 1.0 + randSym() * cp->randomScale.z * 0.01);
+                const f64 sx = sx0;
+                const f64 sy = cp->uniformScale ? sx0 : sy0;
+                const f64 sz = cp->uniformScale ? sx0 : sz0;
+                for (int c = 0; c < 3; ++c) {
+                    variation.m[0 + c] *= sx;
+                    variation.m[4 + c] *= sy;
+                    variation.m[8 + c] *= sz;
+                }
+                localM = Mat4d::mulAffine(localM, variation);
+                localM.m[12] += randSym() * cp->randomPos.x;
+                localM.m[13] += randSym() * cp->randomPos.y;
+                localM.m[14] += randSym() * cp->randomPos.z;
             }
-            const u32 sSlot = kids[i % kids.size()];
-            const EntityId src = entityIds_[sSlot];
-            const Mat4d srcPivotW = Mat4d::mulAffine(worldTransforms_[sSlot], localPivots_[sSlot]);
+            const size_t famIdx = static_cast<size_t>(i) % kids.size();
+            const EntityId src = entityIds_[kids[famIdx]];
             const Mat4d cloneWorld = Mat4d::mulAffine(genWorld, localM);
-            const Mat4d prefix = Mat4d::mulAffine(cloneWorld, Mat4d::inverseAffine(srcPivotW));
+            const Mat4d prefix = Mat4d::mulAffine(cloneWorld, familyPivotCancel[famIdx]);
             collectSubtreeMeshes(src, prefix, genId, ownerFlags, outOccurrences, depth + 1);
         }
     }

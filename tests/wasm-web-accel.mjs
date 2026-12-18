@@ -134,14 +134,36 @@ function extractJsReferences() {
     const uvSrc = extractBetween('function uvComputeStats(loops){', 'async function buildUVSnapshot(hash){');
     const jsUv = new Function(uvSrc + '\nreturn {uvComputeStats, uvProjectPoints3D};')();
 
-    // 6. PLY / VTK / OBJ parsers + triangulatePolygon
+    // 6. PLY / VTK / OBJ / STL parsers + triangulatePolygon
     const vtkSrc = extractBetween('function parseVTKSource(buffer){', 'function meshFileParser(name){');
     const plySrc = extractBetween('function parsePLYSource(buffer){', 'async function saveIndexedMesh(');
     const objSrc = extractBetween('function triangulatePolygon(vertices,polygon){', 'function parseMTLSource(text){');
+    const stlSrc = extractBetween('function convertBinarySTL(buffer,scalar=false) {', 'const computeCommon =');
     const jsParsers = new Function(
-        vtkSrc + '\n' + plySrc + '\n' + objSrc +
-        '\nreturn {parseVTKSource, parsePLYSource, parseOBJSource};'
+        vtkSrc + '\n' + plySrc + '\n' + objSrc + '\n' + stlSrc +
+        '\nreturn {parseVTKSource, parsePLYSource, parseOBJSource, convertBinarySTL};'
     )();
+
+    // 7. FramePlants pure-JS reference (with frameWasm disabled and raw-RGBA OffscreenCanvas stub for bark())
+    const plantsSrc = extractBetween('const FramePlants=(()=>{', 'const frameDefaultCreaseAngle=44');
+    const plantsSandbox = {
+        globalThis: {},
+        Math, Number, Object, Array, Map, Set, WeakMap, Promise, Error, String,
+        Float32Array, Float64Array, Int32Array, Uint32Array, Uint16Array, Uint8Array, Uint8ClampedArray,
+        ImageData: class ImageData {
+            constructor(data, width, height) { this.data = data; this.width = width; this.height = height; }
+        },
+        OffscreenCanvas: class OffscreenCanvas {
+            constructor(w, h) { this.width = w; this.height = h; this._img = null; }
+            getContext() { return { putImageData: (img) => { this._img = img; } }; }
+            async convertToBlob() {
+                const raw = Uint8Array.from(this._img.data);
+                return { arrayBuffer: async () => raw.buffer };
+            }
+        },
+    };
+    plantsSandbox.globalThis = plantsSandbox;
+    vm.runInNewContext(plantsSrc + '\nglobalThis.__plants = FramePlants;', plantsSandbox);
 
     return {
         jsBuildBLAS,
@@ -155,6 +177,8 @@ function extractJsReferences() {
         jsParsePLY: jsParsers.parsePLYSource,
         jsParseVTK: jsParsers.parseVTKSource,
         jsParseOBJ: jsParsers.parseOBJSource,
+        jsParseSTL: jsParsers.convertBinarySTL,
+        jsPlants: plantsSandbox.__plants,
     };
 }
 
@@ -241,6 +265,7 @@ async function main() {
     const loader = await loadFrameWasm(WASM_BYTES);
     const core = await loadActualBrowserFrameWasmCore();
     const refs = extractJsReferences();
+    const plain = (x) => JSON.parse(JSON.stringify(x));
     const results = [];
 
     // =========================================================================
@@ -565,6 +590,131 @@ async function main() {
         const dNoop = core.meshDelete(grid.positions, grid.indices, uv, 'polygon', []);
         assert.equal(dNoop.triangleCount, triCount);
         assert.equal(dNoop.vertexCount, grid.positions.length / 3);
+
+        // All 7 newly unified FramePolygonKernel operations (availability, boundary, loop, addPoint, closeHole, bridge, lineCut)
+        const box = makeClosedBoxMesh(20);
+        const avClosedJs = refs.jsPolygonKernel({ op: 'availability', vertices: box.positions, indices: box.indices });
+        const avClosedWasm = core.polygonKernel({ op: 'availability', vertices: box.positions, indices: box.indices });
+        assert.deepEqual(plain(avClosedWasm), plain(avClosedJs), 'Polygon availability (closed)');
+
+        // Open box (drop top 2 triangles -> 4-edge hole)
+        const openBoxIdx = box.indices.slice(0, 30);
+        const openBoxUv = new Float32Array((openBoxIdx.length / 3) * 6);
+        for (let i = 0; i < openBoxUv.length; i++) openBoxUv[i] = ((i * 7) % 31) / 31;
+        const avOpenJs = refs.jsPolygonKernel({ op: 'availability', vertices: box.positions, indices: openBoxIdx });
+        const avOpenWasm = core.polygonKernel({ op: 'availability', vertices: box.positions, indices: openBoxIdx });
+        assert.deepEqual(plain(avOpenWasm), plain(avOpenJs), 'Polygon availability (open hole)');
+        assert.equal(avOpenWasm.closeHole, true);
+
+        // Boundary & Loop edge walks (openBoxIdx dropped last 2 tris [1,2,6], [1,6,5] -> hole on 1:2:6:5)
+        const bndReq = { op: 'boundary', vertices: box.positions, indices: openBoxIdx, edge: '1:2' };
+        assert.deepEqual(plain(core.polygonKernel(bndReq)), plain(refs.jsPolygonKernel(bndReq)), 'Polygon boundary walk');
+        assert.deepEqual(plain(loader.polygonKernel(bndReq)), plain(refs.jsPolygonKernel(bndReq)), 'Polygon boundary walk (loader)');
+        assert.equal(core.polygonKernel(bndReq).edges.length, 4);
+
+        const gLoop = makeGridMesh(20, 20, 40);
+        const loopReq = { op: 'loop', vertices: gLoop.positions, indices: gLoop.indices, edge: `${21 * 5 + 3}:${21 * 5 + 4}` };
+        assert.deepEqual(plain(core.polygonKernel(loopReq)), plain(refs.jsPolygonKernel(loopReq)), 'Polygon quad-like edge loop');
+
+        // AddPoint (edge split + face insert with UVs)
+        const apEdgeReq = { op: 'addPoint', vertices: box.positions, indices: openBoxIdx, uv: openBoxUv, edge: '0:1', t: 0.35 };
+        const apEdgeJs = refs.jsPolygonKernel(apEdgeReq), apEdgeWasm = core.polygonKernel(apEdgeReq);
+        assert.equal(apEdgeWasm.createdVertex, apEdgeJs.createdVertex, 'AddPoint edge createdVertex');
+        assertCloseArray(apEdgeWasm.vertices, apEdgeJs.vertices, 1e-6, 'AddPoint edge vertices');
+        assertBitExact(apEdgeWasm.indices, apEdgeJs.indices, 'AddPoint edge indices');
+        assertCloseArray(apEdgeWasm.uv, apEdgeJs.uv, 1e-6, 'AddPoint edge uv');
+        assertBitExact(apEdgeWasm.sourceFaces, apEdgeJs.sourceFaces, 'AddPoint edge sourceFaces');
+
+        const apFaceReq = { op: 'addPoint', vertices: box.positions, indices: openBoxIdx, uv: openBoxUv, face: 2, barycentric: [0.25, 0.5, 0.25] };
+        const apFaceJs = refs.jsPolygonKernel(apFaceReq), apFaceWasm = core.polygonKernel(apFaceReq);
+        assert.equal(apFaceWasm.createdVertex, apFaceJs.createdVertex, 'AddPoint face createdVertex');
+        assertCloseArray(apFaceWasm.vertices, apFaceJs.vertices, 1e-6, 'AddPoint face vertices');
+        assertBitExact(apFaceWasm.indices, apFaceJs.indices, 'AddPoint face indices');
+        assertCloseArray(apFaceWasm.uv, apFaceJs.uv, 1e-6, 'AddPoint face uv');
+        assertBitExact(apFaceWasm.sourceFaces, apFaceJs.sourceFaces, 'AddPoint face sourceFaces');
+
+        // CloseHole
+        const chReq = { op: 'closeHole', vertices: box.positions, indices: openBoxIdx, uv: openBoxUv, edge: '1:2', selectedFaces: [4, 5] };
+        const chJs = refs.jsPolygonKernel(chReq), chWasm = core.polygonKernel(chReq);
+        assert.equal(chWasm.triangleCount, chJs.triangleCount, 'CloseHole triangleCount');
+        assertBitExact(chWasm.indices, chJs.indices, 'CloseHole indices');
+        assertCloseArray(chWasm.uv, chJs.uv, 1e-6, 'CloseHole uv');
+        assertBitExact(chWasm.sourceFaces, chJs.sourceFaces, 'CloseHole sourceFaces');
+
+        // Bridge (2-edge pair + multi-edge closed hole loop)
+        const twoQuadsPos = Float32Array.from([
+            0,0,0, 10,0,0, 10,0,10, 0,0,10,
+            0,20,0, 10,20,0, 10,20,10, 0,20,10,
+        ]);
+        const twoQuadsIdx = Uint32Array.from([0,1,2, 0,2,3,  4,6,5, 4,7,6]);
+        const twoQuadsUv = new Float32Array(24);
+        for (let i = 0; i < 24; i++) twoQuadsUv[i] = (i % 7) / 7;
+        const brPairReq = { op: 'bridge', vertices: twoQuadsPos, indices: twoQuadsIdx, uv: twoQuadsUv, edges: ['0:1', '4:5'] };
+        const brPairJs = refs.jsPolygonKernel(brPairReq), brPairWasm = core.polygonKernel(brPairReq);
+        assertBitExact(brPairWasm.indices, brPairJs.indices, 'Bridge pair indices');
+        assertCloseArray(brPairWasm.uv, brPairJs.uv, 1e-6, 'Bridge pair uv');
+        assertBitExact(brPairWasm.sourceFaces, brPairJs.sourceFaces, 'Bridge pair sourceFaces');
+
+        const brRingReq = {
+            op: 'bridge', vertices: twoQuadsPos, indices: twoQuadsIdx, uv: twoQuadsUv,
+            edges: ['0:1','1:2','2:3','0:3', '4:5','5:6','6:7','4:7'],
+        };
+        const brRingJs = refs.jsPolygonKernel(brRingReq), brRingWasm = core.polygonKernel(brRingReq);
+        assert.equal(brRingWasm.triangleCount, brRingJs.triangleCount, 'Bridge ring triangleCount');
+        assertBitExact(brRingWasm.indices, brRingJs.indices, 'Bridge ring indices');
+        assertBitExact(brRingWasm.sourceFaces, brRingJs.sourceFaces, 'Bridge ring sourceFaces');
+
+        // LineCut (screen + projection + UVs benchmark on 5,000-tri grid)
+        const cutGrid = makeGridMesh(50, 50, 100); // 5,000 tris
+        const cutVCount = cutGrid.positions.length / 3;
+        const cutUv = new Float32Array((cutGrid.indices.length / 3) * 6);
+        for (let i = 0; i < cutUv.length; i++) cutUv[i] = (i % 53) / 53;
+        const cutScreen = new Float64Array(cutVCount * 3);
+        for (let i = 0; i < cutVCount; i++) {
+            cutScreen[i * 3]     = cutGrid.positions[i * 3] * 4 + 400;
+            cutScreen[i * 3 + 1] = cutGrid.positions[i * 3 + 2] * 4 + 300;
+            cutScreen[i * 3 + 2] = 1;
+        }
+        const cutReq = {
+            op: 'lineCut',
+            vertices: cutGrid.positions,
+            indices: cutGrid.indices,
+            uv: cutUv,
+            screen: cutScreen,
+            line: [[210, 130], [590, 470]],
+        };
+        const bCutJs = bench(() => refs.jsPolygonKernel({ ...cutReq }));
+        const bCutWasm = bench(() => core.polygonKernel({ ...cutReq }));
+        assert.equal(bCutWasm.res.vertexCount, bCutJs.res.vertexCount, 'LineCut vertexCount');
+        assert.equal(bCutWasm.res.triangleCount, bCutJs.res.triangleCount, 'LineCut triangleCount');
+        assertCloseArray(bCutWasm.res.vertices, bCutJs.res.vertices, 1e-5, 'LineCut vertices');
+        assertBitExact(bCutWasm.res.indices, bCutJs.res.indices, 'LineCut indices');
+        assertCloseArray(bCutWasm.res.uv, bCutJs.res.uv, 1e-5, 'LineCut uv');
+        assertBitExact(bCutWasm.res.sourceFaces, bCutJs.res.sourceFaces, 'LineCut sourceFaces');
+
+        // Also test 3x4 perspective projection LineCut mode
+        const projCutReq = {
+            op: 'lineCut',
+            vertices: cutGrid.positions,
+            indices: cutGrid.indices,
+            uv: cutUv,
+            projection: {
+                matrix: [0.02, 0, 0,  0, 0, 0.02,  0, -0.02, 0,  0, 0, 0],
+                rect: [0, 0, 800, 600],
+                offset: [0, 0, 0],
+                orthographic: false,
+                zoom: 1,
+                focal: 2.4,
+            },
+            line: [[240, 160], [560, 440]],
+        };
+        const pjCut = refs.jsPolygonKernel({ ...projCutReq });
+        const pwCut = core.polygonKernel({ ...projCutReq });
+        assert.equal(pwCut.vertexCount, pjCut.vertexCount, 'LineCut perspective vertexCount');
+        assert.equal(pwCut.triangleCount, pjCut.triangleCount, 'LineCut perspective triangleCount');
+        assertCloseArray(pwCut.vertices, pjCut.vertices, 1e-5, 'LineCut perspective vertices');
+        assertBitExact(pwCut.indices, pjCut.indices, 'LineCut perspective indices');
+        results.push({ name: 'Polygon LineCut (5k tris)', jsMs: bCutJs.ms, wasmMs: bCutWasm.ms });
     }
 
     // =========================================================================
@@ -822,6 +972,130 @@ async function main() {
         assert.deepEqual(tw.ranges, tj.ranges, 'OBJ tricky ranges');
         assert.throws(() => core.parseMeshFormat('obj', Buffer.from('# empty\n')), /OBJ has no polygon faces/);
         results.push({ name: `OBJ Import (${objFiles.length} fixtures)`, jsMs: objJsTotal, wasmMs: objWasmTotal });
+
+        // Binary & ASCII STL Import (Z-up -> Y-up, -0.0 canonicalization, padded binary, NaN contract, 10k-tri benchmark)
+        const asciiStl = Buffer.from([
+            'solid test_part',
+            '  facet normal 0 0 1',
+            '    outer loop',
+            '      vertex -0.0 0.0 0.0',
+            '      vertex 10.5 0.0 2.25',
+            '      vertex 0.0 8.75 -0.0',
+            '    endloop',
+            '  endfacet',
+            '  facet normal 0 0 1',
+            '    outer loop',
+            '      vertex 10.5 0.0 2.25',
+            '      vertex 10.5 8.75 2.25',
+            '      vertex 0.0 8.75 0.0',
+            '    endloop',
+            '  endfacet',
+            'endsolid test_part',
+        ].join('\n'), 'utf8');
+        const ajStl = refs.jsParseSTL(asciiStl.buffer.slice(asciiStl.byteOffset, asciiStl.byteOffset + asciiStl.byteLength));
+        const awStl = core.parseMeshFormat('stl', asciiStl);
+        assert.equal(awStl.vertexCount, ajStl.vertexCount, 'ASCII STL vertexCount');
+        assert.equal(awStl.triangleCount, ajStl.triangleCount, 'ASCII STL triangleCount');
+        assertBitExact(awStl.vertices, ajStl.vertices, 'ASCII STL vertices');
+        assertBitExact(awStl.indices, ajStl.indices, 'ASCII STL indices');
+
+        const makeBinaryStl = (nx, ny, padBytes = 0) => {
+            const tris = nx * ny * 2;
+            const buf = new ArrayBuffer(84 + tris * 50 + padBytes);
+            const dv = new DataView(buf);
+            // Put 'solid ' in binary header to verify non-ASCII-facet binary detection + padded binary support
+            const hdr = Buffer.from('solid binary_cad_export');
+            new Uint8Array(buf, 0, hdr.length).set(hdr);
+            dv.setUint32(80, tris, true);
+            let off = 84;
+            const writeTri = (ax, ay, az, bx, by, bz, cx, cy, cz) => {
+                dv.setFloat32(off + 12, ax, true); dv.setFloat32(off + 16, ay, true); dv.setFloat32(off + 20, az, true);
+                dv.setFloat32(off + 24, bx, true); dv.setFloat32(off + 28, by, true); dv.setFloat32(off + 32, bz);
+                dv.setFloat32(off + 32, bz, true);
+                dv.setFloat32(off + 36, cx, true); dv.setFloat32(off + 40, cy, true); dv.setFloat32(off + 44, cz, true);
+                off += 50;
+            };
+            for (let y = 0; y < ny; y++) {
+                for (let x = 0; x < nx; x++) {
+                    const x0 = x * 2.5, x1 = (x + 1) * 2.5, y0 = y * 2.5, y1 = (y + 1) * 2.5;
+                    const z00 = Math.sin(x * 0.2) * Math.cos(y * 0.2), z10 = Math.sin((x + 1) * 0.2) * Math.cos(y * 0.2);
+                    const z01 = Math.sin(x * 0.2) * Math.cos((y + 1) * 0.2), z11 = Math.sin((x + 1) * 0.2) * Math.cos((y + 1) * 0.2);
+                    writeTri(x0, y0, z00, x1, y0, z10, x1, y1, z11);
+                    writeTri(x0, y0, z00, x1, y1, z11, x0, y1, z01);
+                }
+            }
+            return new Uint8Array(buf);
+        };
+        const paddedStl = makeBinaryStl(4, 4, 16);
+        const pjStl = refs.jsParseSTL(paddedStl.buffer);
+        const pwStl = core.parseMeshFormat('stl', paddedStl);
+        assertBitExact(pwStl.vertices, pjStl.vertices, 'Padded Binary STL vertices');
+        assertBitExact(pwStl.indices, pjStl.indices, 'Padded Binary STL indices');
+
+        const bigStl = makeBinaryStl(75, 75, 0); // 11,250 tris
+        const bStlJs = bench(() => refs.jsParseSTL(bigStl.buffer));
+        const bStlWasm = bench(() => core.parseMeshFormat('stl', bigStl));
+        assert.equal(bStlWasm.res.vertexCount, bStlJs.res.vertexCount, 'Binary STL 11k vertexCount');
+        assert.equal(bStlWasm.res.triangleCount, bStlJs.res.triangleCount, 'Binary STL 11k triangleCount');
+        assertBitExact(bStlWasm.res.vertices, bStlJs.res.vertices, 'Binary STL 11k vertices');
+        assertBitExact(bStlWasm.res.indices, bStlJs.res.indices, 'Binary STL 11k indices');
+        results.push({ name: 'STL Binary Import+Weld (11k tris)', jsMs: bStlJs.ms, wasmMs: bStlWasm.ms });
+    }
+
+    // =========================================================================
+    // 10. FramePlants Procedural Generator (All 16 Presets + Preview + 192x192 Bark)
+    // =========================================================================
+    {
+        const presetIds = Object.keys(refs.jsPlants.presets);
+        assert.equal(presetIds.length, 16, 'Expected 16 FramePlants presets');
+        let plantsJsMs = 0, plantsWasmMs = 0;
+        for (const id of presetIds) {
+            const rawParams = { ...refs.jsPlants.fields, ...refs.jsPlants.presets[id], type: id };
+            const s = refs.jsPlants.settings(rawParams);
+            const t0 = performance.now();
+            const jPlant = refs.jsPlants.makePlant(s, true);
+            plantsJsMs += performance.now() - t0;
+
+            const t1 = performance.now();
+            const wPlant = core.makePlant(s, true);
+            plantsWasmMs += performance.now() - t1;
+
+            assert.equal(wPlant.vertexCount, jPlant.vertexCount, `Plant(${id}) vertexCount`);
+            assert.equal(wPlant.triangleCount, jPlant.triangleCount, `Plant(${id}) triangleCount`);
+            assert.equal(wPlant.baseMaterial, jPlant.baseMaterial, `Plant(${id}) baseMaterial`);
+            assert.deepEqual(plain(wPlant.ranges), plain(jPlant.ranges), `Plant(${id}) ranges`);
+            assert(Math.abs(wPlant.diameter - jPlant.diameter) <= 1e-4, `Plant(${id}) diameter ${wPlant.diameter} vs ${jPlant.diameter}`);
+            assertBitExact(wPlant.indices, jPlant.indices, `Plant(${id}) indices`);
+            assertCloseArray(wPlant.vertices, jPlant.vertices, 1e-3, `Plant(${id}) vertices`);
+            assertCloseArray(wPlant.uv, jPlant.uv, 1e-4, `Plant(${id}) uv`);
+            if (jPlant.preview) {
+                assert(wPlant.preview, `Plant(${id}) missing preview`);
+                assertCloseArray(wPlant.preview, jPlant.preview, 1e-3, `Plant(${id}) preview`);
+            } else {
+                assert.equal(wPlant.preview, null, `Plant(${id}) unexpected preview`);
+            }
+        }
+        // Without preview + empty growth=0 + loader wrapper check
+        const oakNoPrev = core.makePlant(refs.jsPlants.settings({ ...refs.jsPlants.fields, type: 'oak' }), false);
+        assert.equal(oakNoPrev.preview, null);
+        const lPlant = loader.makePlantWeb(refs.jsPlants.settings({ ...refs.jsPlants.fields, type: 'pine' }), true);
+        assert(lPlant.triangleCount > 100 && lPlant.preview && lPlant.preview.length > 0);
+        const emptyTree = core.makePlant(refs.jsPlants.settings({ ...refs.jsPlants.fields, type: 'oak', growth: 0 }), true);
+        assert.equal(emptyTree.vertexCount, 0);
+        assert.equal(emptyTree.triangleCount, 0);
+        const emptyGrass = core.makePlant(refs.jsPlants.settings({ ...refs.jsPlants.fields, type: 'grass', 'leaf density': 0 }), true);
+        assert.equal(emptyGrass.triangleCount, 0);
+        results.push({ name: 'FramePlants (all 16 presets)', jsMs: plantsJsMs, wasmMs: plantsWasmMs });
+
+        // 192x192 procedural bark albedo + normal RGBA pixels
+        const [jsBarkColor, jsBarkNormal] = await refs.jsPlants.bark();
+        const bBarkWasm = bench(() => core.plantBarkPixels());
+        assert.equal(bBarkWasm.res.color.length, 192 * 192 * 4);
+        assert.equal(bBarkWasm.res.normal.length, 192 * 192 * 4);
+        assertCloseArray(bBarkWasm.res.color, jsBarkColor, 1, 'Plant bark 192x192 color');
+        assertCloseArray(bBarkWasm.res.normal, jsBarkNormal, 1, 'Plant bark 192x192 normal');
+        const lBark = loader.plantBarkPixels();
+        assertBitExact(lBark.color, bBarkWasm.res.color, 'Bark loader vs core');
     }
 
     // =========================================================================
@@ -851,6 +1125,10 @@ async function main() {
             core.parseMeshFormat('ply', plyBuf);
             core.parseMeshFormat('vtk', vtkBuf);
             core.parseMeshFormat('obj', objBuf);
+            core.polygonKernel({ op: 'availability', vertices: box.positions, indices: box.indices });
+            core.polygonKernel({ op: 'closeHole', vertices: box.positions, indices: box.indices.slice(0, 30), edge: '1:2' });
+            core.makePlant(refs.jsPlants.settings({ ...refs.jsPlants.fields, type: 'fern' }), true);
+            core.plantBarkPixels();
         };
         for (let i = 0; i < 5; i++) runAllOnce();
         const memBefore = core.diagnostics().memoryBytes;
