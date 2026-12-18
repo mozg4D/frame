@@ -6,7 +6,7 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-version" content="2026 18 dec 21:00">
+<meta name="frame-version" content="2026 19 dec 01:45">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -50821,8 +50821,25 @@ fn evalAliases(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroup
       let d0 = def0;
       let d1 = cellDefs[ci * 2u + 1u];
       if (sides == 4u && u < 1.0 && v < 1.0) {
-        uv.x = mix(edgeFraction(d0.z,u),1.0-edgeFraction(d1.x,1.0-u),v);
-        uv.y = mix(1.0-edgeFraction(d1.y,1.0-v),edgeFraction(d0.w,v),u);
+        if ((d0.y & 4u) != 0u) {
+          // Measure both axes from the corner with two single-span edges.
+          // Its sides have no interior knots to constrain the first rows.
+          let reverse = (vec2u(d0.y) & vec2u(8u,16u)) != vec2u(0u);
+          let q = select(uv,1.0-uv,reverse);
+          let rails = vec2u(select(d1.x^1u,d0.z,reverse.y),select(d0.w,d1.y^1u,reverse.x));
+          let knots = vec2f(edgeFraction(rails.x,u),edgeFraction(rails.y,v));
+          let railUV = select(knots,1.0-knots,reverse);
+          // Ramp the knot displacement from zero at the sparse end to
+          // half at the far end. Ease in the rest toward the sampled rim.
+          // For knots pulled toward the sparse end, keep parallel rows
+          // instead of letting both axes shear inward.
+          let t = q.yx*q.yx;
+          let w = select(vec2f(1.0),mix(q-0.5*q*q,vec2f(1.0),t*t),railUV>q);
+          uv = mix(uv,knots,w);
+        } else {
+          uv.x = mix(edgeFraction(d0.z,u),1.0-edgeFraction(d1.x,1.0-u),v);
+          uv.y = mix(1.0-edgeFraction(d1.y,1.0-v),edgeFraction(d0.w,v),u);
+        }
       } else if (sides == 3u && u+v < 1.0) {
         uv = gridTriangle(vec3u(d0.z,d0.w,d1.x),u,v);
       }
@@ -82994,6 +83011,8 @@ state.pending = false; }
           const regular=nu>1&&nv>1&&!anyMerged&&n0===nu&&n2===nu&&n1===nv&&n3===nv;
           const followEdges=angular&&!anyMerged&&nu>1&&nv>1&&Math.max(n0,n1,n2,n3)>1;
           if(followEdges)cellDefsList[ci*8+1]|=2;
+          const graded=followEdges&&((n0===1)!==(n2===1))&&((n1===1)!==(n3===1));
+          if(graded)cellDefsList[ci*8+1]|=4|(n1===1?8:0)|(n2===1?16:0);
           const ca0=regular?null:[addAlias(ci,cv0[0],0,0),addAlias(ci,cv0[1],1,0),addAlias(ci,cv0[2],1,1),addAlias(ci,cv0[3],0,1)];
           const cuv0=cUV&&!regular?[uvQ(0,0),uvQ(1,0),uvQ(1,1),uvQ(0,1)]:null;
           const outerSide=(sideObj,cS,cE,uFn,vFn)=>{
@@ -83043,18 +83062,55 @@ state.pending = false; }
               emitTri(gv[a],ga[a],gv[c],ga[c],gv[d],ga[d],flip,uvOf(a),uvOf(c),uvOf(d));
             }
           }else{
-            // One interior lattice sized by the densest side or the interior twist, stitched to the
-            // fixed boundary chains. No boundary vertex is added and no shrinking rings are used.
-            const iw=nu-1,ih=nv-1,gi=(i,j)=>(j-1)*iw+(i-1);
-            const gV=new Uint32Array(iw*ih),gA=new Uint32Array(iw*ih),gU=cUV?new Array(iw*ih):null;
-            for(let j=1;j<=ih;j++)for(let i=1;i<=iw;i++){
+            const outer=[
+              outerSide(S[0],0,1,t=>t,()=>0),
+              outerSide(S[1],1,2,()=>1,t=>t),
+              outerSide(S[2],2,3,t=>1-t,()=>1),
+              outerSide(S[3],3,0,()=>0,t=>1-t)
+            ];
+            // A single span facing a dense rail would otherwise fan across
+            // half the first row. Double its interval count one row at a
+            // time, stopping as soon as the regular core fits. Counts alone
+            // determine connectivity so knot motion can stay on the GPU.
+            let inset=1;
+            while(graded&&2*(inset+1)<=Math.min(nu,nv)){
+              const w=nu-2*inset,h=nv-2*inset,limit=2**inset;
+              if(w<=limit&&h<=limit)break;
+              const point=(i,j)=>{
+                const u=i/nu,t=j/nv,v=nextVert++;
+                return [v,addAlias(ci,v,u,t),uvQ(u,t)];
+              };
+              const x=nu-inset,y=nv-inset;
+              const corners=[point(inset,inset),point(x,inset),point(x,y),point(inset,y)];
+              for(let k=0;k<4;k++){
+                const length=k%2?h:w,total=k%2?nv:nu,n=Math.min(length,S[k].n*limit);
+                const V=[],A=[],U=cUV?[]:null,T=[];
+                for(let j=0;j<=n;j++){
+                  const d=length*j/n;
+                  const [v,a,uv]=!j?corners[k]:j===n?corners[(k+1)%4]:
+                    k===0?point(inset+d,inset):k===1?point(x,inset+d):
+                    k===2?point(x-d,y):point(inset,y-d);
+                  V.push(v);A.push(a);if(U)U.push(uv);T.push((inset+d)/total);
+                }
+                stitchStrip(...outer[k],V,A,U,T,flip);
+                outer[k]=[V,A,U,T];
+              }
+              inset++;
+            }
+            const iw=nu-inset,ih=nv-inset,width=iw-inset+1,height=ih-inset+1;
+            const gi=(i,j)=>(j-inset)*width+i-inset;
+            const gV=new Uint32Array(width*height),gA=new Uint32Array(width*height),gU=cUV?new Array(width*height):null;
+            for(let j=inset;j<=ih;j++)for(let i=inset;i<=iw;i++){
               const u=i/nu,vt=j/nv,v=nextVert++,k=gi(i,j);
               gV[k]=v;gA[k]=addAlias(ci,v,u,vt);if(cUV)gU[k]=uvQ(u,vt);
             }
-            for(let j=1;j<ih;j++)for(let i=1;i<iw;i++){
-              const a=gi(i,j),b=gi(i+1,j),c=gi(i+1,j+1),d=gi(i,j+1);
-              emitTri(gV[a],gA[a],gV[b],gA[b],gV[c],gA[c],flip,cUV?gU[a]:null,cUV?gU[b]:null,cUV?gU[c]:null);
-              emitTri(gV[a],gA[a],gV[c],gA[c],gV[d],gA[d],flip,cUV?gU[a]:null,cUV?gU[c]:null,cUV?gU[d]:null);
+            // Split across the direction of stretching from the sparse corner.
+            const crossDiagonal=graded&&((n0===1)===(n3===1));
+            const tri=(a,b,c)=>emitTri(gV[a],gA[a],gV[b],gA[b],gV[c],gA[c],flip,gU?.[a],gU?.[b],gU?.[c]);
+            for(let j=inset;j<ih;j++)for(let i=inset;i<iw;i++){
+              const a=gi(i,j),b=a+1,c=b+width,d=a+width;
+              if(crossDiagonal){tri(a,b,d);tri(b,c,d);}
+              else{tri(a,b,c);tri(a,c,d);}
             }
             const chain=pts=>{
               const V=[],A=[],U=cUV?[]:null,T=[];
@@ -83062,16 +83118,10 @@ state.pending = false; }
               return [V,A,U,T];
             };
             const inner=[[],[],[],[]];
-            for(let i=1;i<=iw;i++)inner[0].push([i,1,i/nu]);
-            for(let j=1;j<=ih;j++)inner[1].push([iw,j,j/nv]);
-            for(let i=iw;i>=1;i--)inner[2].push([i,ih,1-i/nu]);
-            for(let j=ih;j>=1;j--)inner[3].push([1,j,1-j/nv]);
-            const outer=[
-              outerSide(S[0],0,1,t=>t,()=>0),
-              outerSide(S[1],1,2,()=>1,t=>t),
-              outerSide(S[2],2,3,t=>1-t,()=>1),
-              outerSide(S[3],3,0,()=>0,t=>1-t)
-            ];
+            for(let i=inset;i<=iw;i++)inner[0].push([i,inset,i/nu]);
+            for(let j=inset;j<=ih;j++)inner[1].push([iw,j,j/nv]);
+            for(let i=iw;i>=inset;i--)inner[2].push([i,ih,1-i/nu]);
+            for(let j=ih;j>=inset;j--)inner[3].push([inset,j,1-j/nv]);
             for(let s=0;s<4;s++){
               const o=outer[s],q=chain(inner[s]);
               stitchStrip(o[0],o[1],o[2],o[3],q[0],q[1],q[2],q[3],flip);
