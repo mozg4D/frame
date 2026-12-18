@@ -127,6 +127,8 @@ add_library(frame_geometry STATIC
 )
 target_include_directories(frame_geometry PUBLIC src)
 target_link_libraries(frame_geometry PUBLIC frame_core meshoptimizer)
+include(cmake/PwaCage.cmake)
+frame_add_cage_kernel(frame_geometry)
 
 add_library(frame_scene STATIC
     ${FRAME_SCENE_SOURCES}

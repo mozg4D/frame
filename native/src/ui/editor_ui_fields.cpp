@@ -96,7 +96,7 @@ bool EditorUi::resolveFieldAnimChannel(const SceneStore& scene,
     } else if (fid == kExtBevel || fid == kExtEndBevel) {
         if (const auto* ep = scene.extrudeParams(selE)) {
             outCh = AnimChannelKind::CustomProperty;
-            outPropPath = (fid == kExtBevel) ? "extrude.bevel" : "extrude.endBevel";
+            outPropPath = (fid == kExtBevel) ? "extrude.startBevel" : "extrude.endBevel";
             if (outRawVal) *outRawVal = (fid == kExtBevel)
                 ? (ep->startBevelSize >= 0.0 ? ep->startBevelSize : ep->bevelSize)
                 : (ep->endBevelSize >= 0.0 ? ep->endBevelSize : ep->bevelSize);
@@ -127,14 +127,6 @@ bool EditorUi::resolveFieldAnimChannel(const SceneStore& scene,
             outCh = AnimChannelKind::CustomProperty; outPropPath = "lathe.angle";
             if (outRawVal) *outRawVal = lp->angleDeg;
             if (outLabel) *outLabel = truncStr(eName, 8) + ".angle";
-            return true;
-        }
-    } else if (fid == kSwpTwist || fid == kSwpScale) {
-        if (const auto* sp = scene.sweepParams(selE)) {
-            outCh = AnimChannelKind::CustomProperty;
-            outPropPath = (fid == kSwpTwist) ? "sweep.twist" : "sweep.scale";
-            if (outRawVal) *outRawVal = (fid == kSwpTwist) ? sp->twistDeg : sp->scaleEnd;
-            if (outLabel) *outLabel = truncStr(eName, 8) + (fid == kSwpTwist ? ".twist" : ".scale");
             return true;
         }
     } else if (fid == kUniteSmooth) {
@@ -1348,8 +1340,7 @@ EditorHostEvent EditorUi::applyLightOrGenField(SceneStore& scene, u32 fieldId, f
                 }
                 scene.setClonerParams(tgt, next, perItemUndo);
             }
-        } else if (fieldId == kExtDepth || fieldId == kExtBevel || fieldId == kExtEndBevel ||
-                   (fieldId >= kExtCustomDirX && fieldId <= kExtCustomDirZ)) {
+        } else if (fieldId == kExtDepth || fieldId == kExtBevel || fieldId == kExtEndBevel) {
             if (const cad::ExtrudeParams* ep = scene.extrudeParams(tgt)) {
                 cad::ExtrudeParams next = *ep;
                 const f64 v = newValue * invSc;
@@ -1362,12 +1353,6 @@ EditorHostEvent EditorUi::applyLightOrGenField(SceneStore& scene, u32 fieldId, f
                 } else if (fieldId == kExtEndBevel) {
                     next.endBevelSize = std::clamp(v, 0.0, 1e3);
                     if (next.startBevelSize < 0.0) next.startBevelSize = next.bevelSize;
-                } else if (fieldId == kExtCustomDirX) {
-                    next.customDir.x = std::clamp(newValue, -100.0, 100.0);
-                } else if (fieldId == kExtCustomDirY) {
-                    next.customDir.y = std::clamp(newValue, -100.0, 100.0);
-                } else if (fieldId == kExtCustomDirZ) {
-                    next.customDir.z = std::clamp(newValue, -100.0, 100.0);
                 }
                 scene.setExtrudeParams(tgt, next, perItemUndo);
             }
@@ -1376,13 +1361,6 @@ EditorHostEvent EditorUi::applyLightOrGenField(SceneStore& scene, u32 fieldId, f
                 cad::LatheParams next = *lp;
                 next.angleDeg = std::clamp(newValue, 0.0, 360.0);
                 scene.setLatheParams(tgt, next, perItemUndo);
-            }
-        } else if (fieldId == kSwpTwist || fieldId == kSwpScale) {
-            if (const cad::SweepParams* sp = scene.sweepParams(tgt)) {
-                cad::SweepParams next = *sp;
-                if (fieldId == kSwpTwist) next.twistDeg = std::clamp(newValue, -3600.0, 3600.0);
-                else                      next.scaleEnd = std::clamp(newValue, 0.05, 10.0);
-                scene.setSweepParams(tgt, next, perItemUndo);
             }
         } else if (fieldId == kUniteRes || fieldId == kUniteSmooth || fieldId == kUniteOpt) {
             if (const cad::UniteParams* up = scene.uniteParams(tgt)) {
@@ -1572,12 +1550,7 @@ EditorUi::NumericFieldSpec EditorUi::numericFieldSpec(u32 fid, const SceneStore&
     case kExtDepth:      spec.minVal = -1e4 * us; spec.maxVal = 1e4 * us; spec.prec = 2; return spec;
     case kExtBevel:
     case kExtEndBevel:   spec.minVal = 0.0; spec.maxVal = 1e3 * us; spec.prec = 2; return spec;
-    case kExtCustomDirX:
-    case kExtCustomDirY:
-    case kExtCustomDirZ: spec.minVal = -100.0; spec.maxVal = 100.0; spec.stepFixed = 0.05; spec.prec = 2; return spec;
     case kLatAngle:      spec.minVal = 0.0; spec.maxVal = 360.0; spec.stepFixed = 1.0; spec.prec = 1; return spec;
-    case kSwpTwist:      spec.minVal = -3600.0; spec.maxVal = 3600.0; spec.stepFixed = 1.0; spec.prec = 1; return spec;
-    case kSwpScale:      spec.minVal = 0.05; spec.maxVal = 10.0; spec.stepFixed = 0.05; spec.prec = 2; return spec;
     case kUniteRes:      spec.isInt = true; spec.minVal = 8.0; spec.maxVal = 2048.0; spec.stepFixed = 1.0; spec.prec = 0; return spec;
     case kUniteSmooth:   spec.minVal = 0.0; spec.maxVal = 100000.0; spec.prec = 6; return spec;
     case kUniteOpt:      spec.isInt = true; spec.minVal = 0.0; spec.maxVal = 100.0; spec.stepFixed = 1.0; spec.prec = 0; return spec;
@@ -1724,15 +1697,8 @@ f64 EditorUi::readAttrNumericForEntity(const SceneStore& scene, EntityId sel, u3
         if (fieldId == kExtDepth)      return ep->depth * sc;
         if (fieldId == kExtBevel)      return (ep->startBevelSize >= 0.0 ? ep->startBevelSize : ep->bevelSize) * sc;
         if (fieldId == kExtEndBevel)   return (ep->endBevelSize >= 0.0 ? ep->endBevelSize : ep->bevelSize) * sc;
-        if (fieldId == kExtCustomDirX) return ep->customDir.x;
-        if (fieldId == kExtCustomDirY) return ep->customDir.y;
-        if (fieldId == kExtCustomDirZ) return ep->customDir.z;
     }
     if (const cad::LatheParams* lp = scene.latheParams(sel); lp && fieldId == kLatAngle) return lp->angleDeg;
-    if (const cad::SweepParams* sp = scene.sweepParams(sel)) {
-        if (fieldId == kSwpTwist) return sp->twistDeg;
-        if (fieldId == kSwpScale) return sp->scaleEnd;
-    }
     if (const cad::UniteParams* up = scene.uniteParams(sel)) {
         if (fieldId == kUniteRes)    return static_cast<f64>(up->resolution);
         if (fieldId == kUniteSmooth) return up->smoothing * 1000.0;

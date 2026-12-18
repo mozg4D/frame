@@ -8157,12 +8157,10 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     });
                 } else if (actClicked == kActExtCapStart || actClicked == kActExtCapEnd ||
                            actClicked == kActExtStartFlat || actClicked == kActExtStartRound ||
-                           actClicked == kActExtEndFlat || actClicked == kActExtEndRound ||
-                           actClicked == kActExtCustomDirTog) {
+                           actClicked == kActExtEndFlat || actClicked == kActExtEndRound) {
                     if (const auto* lead = scene.extrudeParams(sel)) {
                         const bool nextCS = !lead->capStart;
                         const bool nextCE = !lead->capEnd;
-                        const bool nextCD = !lead->hasCustomDir;
                         applySameTypeAttr("Edit Extrude", [&](EntityId tgt) {
                             if (const auto* ep = scene.extrudeParams(tgt)) {
                                 cad::ExtrudeParams next = *ep;
@@ -8172,7 +8170,6 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                                 else if (actClicked == kActExtStartRound) next.startBevelRound = true;
                                 else if (actClicked == kActExtEndFlat)    next.endBevelRound   = false;
                                 else if (actClicked == kActExtEndRound)   next.endBevelRound   = true;
-                                else                                      next.hasCustomDir    = nextCD;
                                 scene.setExtrudeParams(tgt, next, false);
                                 return true;
                             }

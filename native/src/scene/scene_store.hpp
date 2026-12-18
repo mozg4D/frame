@@ -834,6 +834,15 @@ public:
         }
     }
     bool interactiveTransformActive() const { return interactiveTransformActive_; }
+    struct ProfileSurface {
+        SplineCageData cage;
+        CanonicalMesh planar;
+        std::vector<EntityId> consumed;
+        std::vector<SplineCageData> sources;
+        std::string error;
+    };
+    enum class ProfilePurpose { Display, Inspect, MakeEditable };
+    bool buildGeneratorCage(EntityId owner, ProfileSurface& out, ProfilePurpose purpose) const;
     bool evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                                std::vector<u32>& outRebuiltMeshIndices,
                                const GpuSplinePatchFn& gpuPatchFn = {},
@@ -1075,6 +1084,7 @@ public:
     Guid128  allocateFreshGuid();
 
 private:
+    void collectSplineCagesInGenSpace(EntityId owner, EntityId child, std::vector<SplineCageData>& out) const;
     void ensureChildIndex() const;
     std::span<const u32> childSlotsOf(u32 parentSlot) const;
     void rebuildDepthOrder();

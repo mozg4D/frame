@@ -381,20 +381,10 @@ static bool applySceneControlPropertyImpl(SceneStore& self,
     } else if (p == "lathe.angle") {
         if (const auto* lp = self.latheParams(target)) {
             const cad::LatheParams before = *lp;
-            cad::LatheParams n = before; n.angleDeg = std::clamp(v, 1.0, 360.0);
+            cad::LatheParams n = before; n.angleDeg = std::clamp(v, 0.0, 360.0);
             self.setLatheParams(target, n, false);
             if (log) {
                 log->metaOps.push_back(HistoryEntityMetaOp::make<cad::LatheParams>(tGuid, EntityMetaField::LatheParams, before, n));
-            }
-            return true;
-        }
-    } else if (p == "sweep.twist") {
-        if (const auto* sp = self.sweepParams(target)) {
-            const cad::SweepParams before = *sp;
-            cad::SweepParams n = before; n.twistDeg = v;
-            self.setSweepParams(target, n, false);
-            if (log) {
-                log->metaOps.push_back(HistoryEntityMetaOp::make<cad::SweepParams>(tGuid, EntityMetaField::SweepParams, before, n));
             }
             return true;
         }

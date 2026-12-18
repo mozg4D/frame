@@ -119,7 +119,6 @@ constexpr u32 kActCurvesAxisY       = 671u;
 constexpr u32 kActCurvesAxisZ       = 672u;
 constexpr u32 kActDocBodyClick      = 673u;
 constexpr u32 kActPhysicsGroundTog  = 594u;
-constexpr u32 kActExtCustomDirTog   = 595u;
 constexpr u32 kActClnSurfDistCyc    = 596u;
 constexpr u32 kActSwpMoveParallel   = 597u;
 constexpr u32 kActSwpMoveTangent    = 598u;

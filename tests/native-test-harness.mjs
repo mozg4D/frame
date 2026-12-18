@@ -38,7 +38,8 @@ async function sourceFiles(directory) {
 
 export async function sourceIdentity({native = false, executable} = {}) {
   const files = ['index.html', 'wasm/frame-core.wasm', 'tests/shared-contract-suite.mjs', 'tests/native-test-harness.mjs', 'tests/native-shared.mjs', 'tests/web-shared.mjs', 'tests/suite.js', 'tests/features-suite.js', 'tests/view-suite.js'];
-  if (native) files.push('native/tests/frame_core_bridge.cpp', ...(await sourceFiles(resolve(repoRoot, 'native/src'))).map(p => relative(repoRoot, p)));
+  if (native) files.push('native/tests/frame_core_bridge.cpp', 'native/cmake/pack_cage.py', 'native/cmake/PwaCage.cmake',
+    'native/src/geometry/pwa_cage.js', ...(await sourceFiles(resolve(repoRoot, 'native/src'))).map(p => relative(repoRoot, p)));
   else files.push('tools/browser.mjs');
   if (executable) files.push(resolve(executable));
   const result = {};
@@ -173,7 +174,7 @@ export function parseNativeSuiteCatalog(listing, expectedCPU) {
 }
 
 export async function nativeBuildSources(root) {
-  const paths = new Set(['native/CMakeLists.txt', 'native/tests/CMakeLists.txt', 'native/tests/build_cpu.py']);
+  const paths = new Set(['native/CMakeLists.txt', 'native/tests/CMakeLists.txt', 'native/tests/build_cpu.py', 'index.html', 'native/cmake/pack_cage.py', 'native/cmake/PwaCage.cmake', 'native/src/geometry/pwa_cage.js']);
   async function walk(directory) {
     for (const entry of await readdir(directory, {withFileTypes: true})) {
       if (entry.name === '.git') continue;
@@ -337,7 +338,7 @@ export async function nativeHarnessSelfChecks() {
   await check('Build provenance rejects changed sources and swapped executables', async () => {
     const root = await mkdtemp(join(tmpdir(), 'frame-build-receipt-test-'));
     try {
-      const sources = ['native/CMakeLists.txt', 'native/tests/CMakeLists.txt', 'native/tests/build_cpu.py', 'native/src/core/test.cpp', 'native/third_party/meshoptimizer/test.cpp', 'native/tests/check_runner.py', 'native/third_party/meshoptimizer/tools/build.py'];
+      const sources = ['native/CMakeLists.txt', 'native/tests/CMakeLists.txt', 'native/tests/build_cpu.py', 'index.html', 'native/cmake/pack_cage.py', 'native/cmake/PwaCage.cmake', 'native/src/geometry/pwa_cage.js', 'native/src/core/test.cpp', 'native/third_party/meshoptimizer/test.cpp', 'native/tests/check_runner.py', 'native/third_party/meshoptimizer/tools/build.py'];
       const hashes = {};
       for (const path of sources) { await mkdir(join(root, path, '..'), {recursive: true}); await writeFile(join(root, path), path); hashes[path] = digest(path); }
       const executable = join(root, 'test-executable'), receiptPath = join(root, 'receipt.json');
