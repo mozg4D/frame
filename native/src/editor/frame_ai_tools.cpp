@@ -337,37 +337,17 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 if (extractJsonNumberField(pj, "end fillet", nv))   { ep.endBevelSize = std::max(0.0, nv * kMmToM); changed = true; }
                 if (extractJsonStringField(pj, "start fillet type", sv)) { ep.startBevelRound = (toLowerCopy(sv) == "round"); changed = true; }
                 if (extractJsonStringField(pj, "end fillet type", sv))   { ep.endBevelRound = (toLowerCopy(sv) == "round"); changed = true; }
-                if (extractJsonStringField(pj, "direction", sv))    { ep.hasCustomDir = (toLowerCopy(sv) != "auto" && toLowerCopy(sv) != "normal"); changed = true; }
-                if (extractJsonNumberField(pj, "direction x", nv))  { ep.customDir.x = nv; ep.hasCustomDir = true; changed = true; }
-                if (extractJsonNumberField(pj, "direction y", nv))  { ep.customDir.y = nv; ep.hasCustomDir = true; changed = true; }
-                if (extractJsonNumberField(pj, "direction z", nv))  { ep.customDir.z = nv; ep.hasCustomDir = true; changed = true; }
                 if (changed) { scene.setExtrudeParams(id, ep, false); scene.markCadDirty(); }
             }
         } else if (kind == EntityKind::Lathe) {
             if (const auto* cur = scene.latheParams(id)) {
                 auto lp = *cur;
-                if (extractJsonNumberField(pj, "angle", nv))    { lp.angleDeg = std::clamp(nv, 1.0, 360.0); changed = true; }
-                if (extractJsonNumberField(pj, "segments", nv)) { lp.segments = static_cast<u32>(std::clamp(std::lround(nv), 3l, 256l)); changed = true; }
-                if (extractJsonStringField(pj, "axis", sv)) {
-                    const std::string la = toLowerCopy(sv);
-                    lp.axis = (la == "x") ? 0u : (la == "z" ? 2u : 1u);
-                    changed = true;
-                }
-                if (extractJsonBoolField(pj, "start cap", bv) || extractJsonBoolField(pj, "end cap", bv)) {
-                    lp.capEnds = bv; changed = true;
-                }
+                if (extractJsonNumberField(pj, "angle", nv))    { lp.angleDeg = std::clamp(nv, 0.0, 360.0); changed = true; }
                 if (changed) { scene.setLatheParams(id, lp, false); scene.markCadDirty(); }
             }
         } else if (kind == EntityKind::Sweep) {
             if (const auto* cur = scene.sweepParams(id)) {
                 auto swp = *cur;
-                if (extractJsonNumberField(pj, "twist", nv)) { swp.twistDeg = std::clamp(nv, -3600.0, 3600.0); changed = true; }
-                if (extractJsonNumberField(pj, "scale", nv) || extractJsonNumberField(pj, "scale end", nv)) {
-                    swp.scaleEnd = std::clamp(nv, 0.05, 10.0); changed = true;
-                }
-                if (extractJsonBoolField(pj, "start cap", bv) || extractJsonBoolField(pj, "end cap", bv)) {
-                    swp.capEnds = bv; changed = true;
-                }
                 if (extractJsonStringField(pj, "movement", sv)) {
                     swp.parallelMovement = (toLowerCopy(sv) == "parallel");
                     changed = true;
@@ -1029,6 +1009,10 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 SimpleJson pobj{};
                 if (!parseSimpleJson(*pj, pobj) || pobj.k != SimpleJson::K::Obj) {
                     return {false, "params must be a JSON object"};
+                }
+                if (kind == EntityKind::Extrude || kind == EntityKind::Lathe || kind == EntityKind::Sweep) {
+                    std::string error;
+                    if (!validateCanonicalParamsKeys(canonicalObjectType(scene, id), *pj, error)) return {false, error};
                 }
                 if (kind == EntityKind::Boolean) {
                     const SimpleJson* opV = pobj.find("op");

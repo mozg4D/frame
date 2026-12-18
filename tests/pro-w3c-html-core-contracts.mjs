@@ -1230,7 +1230,7 @@ function gestureRenderChecks() {
   check('Q/S options remain mutually exclusive for every Boolean API transition', () => {
     const buttons = new Map(), c = load(nativeFunction('setTransformOptions', 'quantStepForView'), {
       coordinateMode: 'object', pivotEditing: false, quantize: false, snapping: false,
-      uvEditing: false, measurementCache: {}, document: {getElementById(id) {
+      uvEditing: false, insertMarker: {hidden: false}, measurementCache: {}, document: {getElementById(id) {
         if (!buttons.has(id)) buttons.set(id, {classList: {toggle(_name, on) {this.on = on;}}});
         return buttons.get(id);
       }}, notifyTransformUI() {}, draw() {}, frameDrawCurves() {},
@@ -1238,7 +1238,9 @@ function gestureRenderChecks() {
     for (const q of [undefined, false, true]) for (const s of [undefined, false, true]) {
       for (const initial of [[false, false], [true, false], [false, true]]) {
         [c.quantize, c.snapping] = initial; c.options = {quantize: q, snap: s};
+        c.insertMarker.hidden = false;
         run(c, 'setTransformOptions(options)');
+        if (initial[1] && !c.snapping) assert.equal(c.insertMarker.hidden, true);
         assert.ok(!(c.quantize && c.snapping), `both options active: ${JSON.stringify(c.options)}`);
         if (s === true && q !== true) assert.equal(c.snapping, true);
         else if (q === true && s !== true) assert.equal(c.quantize, true);

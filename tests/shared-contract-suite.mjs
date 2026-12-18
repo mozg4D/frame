@@ -326,6 +326,92 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
     await verify();
   });
 
+  function chain(points){
+    const vertices={},segments={},sequence={id:'q1',closed:false,first:'v2',segments:[]};
+    points.forEach((p,i)=>{
+      const id='v'+(i+2);
+      vertices[id]=p;
+      if(!i)return;
+      const key='s'+(i+points.length+1);
+      segments[key]={id:key,a:'v'+(i+1),b:id,ha:[0,0,0],hb:[0,0,0],sequence:'q1'};
+      sequence.segments.push(key);
+    });
+    return {version:2,next:points.length*2+1,approximation:{angle:10},vertices,segments,sequences:[sequence],freeHandles:{}};
+  }
+
+  for(const swapped of [false,true]){
+    add('generator/sweep/miter/swapped='+swapped,'generators',async()=>{
+      const inputs=[];
+      for(const points of [[[0,0,0],[2,0,0]],[[0,0,0],[0,10,0],[10,10,0]]]){
+        const source=await create('spline','Sweep input');
+        await call('spline.replace',{id:source.hash,data:chain(points)});
+        inputs.push(source.hash);
+      }
+      if(swapped)inputs.reverse();
+      const {hash:id}=await create('sweep','Right-angle Sweep',{inputs});
+      const verify=async parallel=>{
+        const {data}=await call('spline.inspect',{id,cells:true}),points=Object.values(data.vertices);
+        const expected=parallel?[[2,0,10],[12,0,10]]:[[2,0,8],[10,0,8]];
+        check('Swept lattice keeps six controls and seven edges',points.length===6&&Object.keys(data.segments).length===7,data);
+        check(parallel?'Parallel movement translates the section':'Tangent movement miters the inner rail',
+          expected.every(p=>points.some(v=>closeVector(v,p,1e-8))),points);
+      };
+      await verify(false);
+      await rejected('scene.update',{id,params:{movement:'invalid'}});
+      await verify(false);
+      await call('scene.update',{id,params:{movement:'parallel'}});
+      await verify(true);
+      await roundtrip();
+      await verify(true);
+      await call('scene.convert',{id});
+      const patch=await object(id),children=(await inspect()).objects.filter(n=>n.parent===id);
+      check('Make Editable creates one editable spline on the original patch owner',
+        patch?.type==='spline_patch'&&children.length===1&&children[0].type==='spline',{patch,children});
+      await verify(true);
+      await history('undo');
+      check('Undo restores both original inputs',await Promise.all(inputs.map(object)).then(nodes=>nodes.every(n=>n?.parent===id)));
+      await verify(true);
+      await history('redo');
+      await verify(true);
+    });
+  }
+
+  add('generator/sweep/helix-controls','generators',async()=>{
+    const ring=await create('circle','Section',{params:{diameter:100}});
+    const rail=await create('helix','Rail',{params:{turns:1,pitch:10,'start diameter':20,'end diameter':20}});
+    const {data:path}=await call('spline.inspect',{id:rail.hash});
+    const first=Object.values(path.segments)[0];
+    check('Helix uses the centered PWA cubic and pitch',closeVector(path.vertices[first.a],[10,0,-5])&&
+      closeVector(first.ha,[0,5.522847498307933,10/12]),first);
+    const owner=await create('sweep','Helical Sweep',{inputs:[ring.hash,rail.hash]});
+    const {data}=await call('spline.inspect',{id:owner.hash});
+    const points=Object.values(data.vertices);
+    check('One-turn Sweep retains all cubic spans',points.length===20&&Object.keys(data.segments).length===36);
+    check('The ring follows the centered rail',[[40,5,0],[60,0,0],[0,-5,40]].every(p=>points.some(v=>closeVector(v,p))),points);
+  });
+
+  add('generator/sweep/equal-distance-anchors','generators',async()=>{
+    const ring=await create('polyhedron','Hexagonal section',{params:{faces:6,diameter:100}});
+    const rail=await create('helix','Rail',{params:{turns:1,pitch:10}});
+    const {hash:id}=await create('sweep','Symmetric section',{inputs:[ring.hash,rail.hash]});
+    const {data}=await call('spline.inspect',{id});
+    check('Equal-radius anchor ties preserve section orientation across math libraries',
+      closeVector(data.vertices.v1,[-5,5,40])&&closeVector(data.vertices.v3,[5,0,60]),data.vertices);
+  });
+
+  add('generator/extrude/independent-caps','generators',async()=>{
+    const inputs=[(await create('square','First')).hash,(await create('circle','Second')).hash];
+    const {hash:id}=await create('extrude','Independent profiles',{inputs,params:{offset:-20,'end cap':false}});
+    const {data}=await call('spline.inspect',{id});
+    check('Both profiles extrude independently in the negative direction',Object.keys(data.vertices).length===16&&
+      Object.values(data.vertices).filter(p=>closeNumber(p[1],-20)).length===8);
+    await call('scene.convert',{id});
+    const children=(await inspect()).objects.filter(n=>n.parent===id);
+    check('Conversion preserves two editable source cages',children.length===2&&children.every(n=>n.type==='spline'),children);
+    await history('undo');
+    check('Undo restores both original profiles',await Promise.all(inputs.map(object)).then(nodes=>nodes.every(n=>n?.parent===id)));
+  });
+
   add('generator/direct-profile-and-types','generators',async()=>{
     const owner=await create('extrude','Only direct profiles');
     const group=await create('group','Nested profiles',{parent:owner.hash});
@@ -350,7 +436,9 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
       check('generator produces nonempty surface',triangles(generated)>0,generated);
       await call('scene.convert',{id:owner.hash});
       const converted=(await inspect()).objects.find(n=>n.hash===owner.hash);
-      check('first conversion retains stable generator identity',!!converted,converted);
+      check('first conversion retains stable generator identity as a spline patch',converted?.type==='spline_patch',converted);
+      const cage=await call('spline.inspect',{id:owner.hash});
+      check('first conversion exposes an editable spline child',cage.editable&&cage.id!==owner.hash&&Object.keys(cage.data.segments).length>0,cage.id);
       await history('undo');check('Undo restores original generator kind',(await object(owner.hash))?.type===owner.type);
     });
   }
@@ -456,6 +544,21 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
       await history('redo');check('Redo restores record payload',payloadJSON((await call('authorData.get',{owner})).data.records[0].payload)===payloadJSON(record.payload));
     });
   }
+
+  add('materials/import-delete-undo','materials',async()=>{
+    const obj='o Triangle\nv 0 0 0\nv 100 0 0\nv 0 100 0\nf 1 2 3\n';
+    await call('scene.open',{name:'triangle.obj',base64:btoa(obj)});
+    const owner=(await inspect()).objects.find(n=>n.mesh?.triangles===1);
+    check('OBJ has a triangle owner',!!owner);
+    const {uid}=await call('material.create',{name:'Imported red',params:{h:0,s:100,l:50}});
+    await call('material.assign',{id:owner.hash,material:uid});
+    await call('scene.delete',{ids:[owner.hash]});
+    check('the imported owner was deleted',!(await inspect()).objects.some(n=>n.hash===owner.hash));
+    await history('undo');
+    const restored=await object(owner.hash);
+    check('Undo restores imported geometry and material binding',
+      restored?.mesh?.triangles===1&&restored.tags.some(t=>t.kind==='material'),restored);
+  });
 
   for(const rough of [0,50,100])for(const metal of [0,100]){
     add(`materials/rough=${rough}/metal=${metal}`,'materials',async()=>{

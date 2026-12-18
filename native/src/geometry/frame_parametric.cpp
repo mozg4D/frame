@@ -1,3 +1,4 @@
+#include "geometry/pwa_cage.hpp"
 #include "geometry/frame_parametric.hpp"
 
 #include "geometry/cad_generators.hpp"
@@ -1873,6 +1874,13 @@ bool generateParamSpline(const ParamSplineDesc& desc, SplineCageData& outCage) {
     outCage = SplineCageData{};
     outCage.version = 4;
     outCage.approxAngle = std::clamp(desc.approxAngleDeg, 2.0, 60.0);
+
+#ifndef __EMSCRIPTEN__
+    // Text uses the native decoder for the shared embedded font. Other
+    // profiles use the same primitive builder as the PWA spline worker.
+    if (desc.shape != SplineShapeType::Text)
+        return cad::buildPwaProfile(paramSplineToSplineBlob(desc, 1000.0), outCage);
+#endif
 
     switch (desc.shape) {
     case SplineShapeType::Square: {

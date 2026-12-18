@@ -412,6 +412,14 @@ int main(int argc, char** argv) {
     SceneClipboard         clipboard;
     SceneAssets            assets;
     scene.setCanonicalMeshesRef(&assets.canonical);
+    // File importers may bind the scene to a temporary destination vector.
+    // Transfer ownership and both mesh references together before it expires.
+    auto installSceneMeshes = [&](std::vector<CanonicalMesh>& imported) {
+        assets.clear();
+        scene.setCanonicalMeshesRef(&assets.canonical);
+        for (auto& mesh : imported) assets.addMesh(std::move(mesh));
+        scene.setSurfaceClonerMeshes(assets.canonical);
+    };
     editor::CommandBus     cmdBus;
     editor::PluginHost     pluginHost;
     editor::TransformGizmo gizmo;
@@ -1022,9 +1030,7 @@ int main(int argc, char** argv) {
                 lastSyncedEnvCam = EntityId::invalid();
                 lastSyncedEnvModeStr.clear();
                 lastSyncedEnvPath.clear();
-                assets.clear();
-                for (auto& cm : hashMeshes) assets.addMesh(std::move(cm));
-                scene.setSurfaceClonerMeshes(assets.canonical);
+                installSceneMeshes(hashMeshes);
                 scene.ensureDefaultMaterial();
                 if (gpuPatchFn && scene.hasCadGenerators()) {
                     scene.markSplinePatchesDirtyForGpu();
@@ -1133,9 +1139,7 @@ int main(int argc, char** argv) {
             lastSyncedEnvCam = EntityId::invalid();
             lastSyncedEnvModeStr.clear();
             lastSyncedEnvPath.clear();
-            assets.clear();
-            for (auto& cm : tempMeshes) assets.addMesh(std::move(cm));
-            scene.setSurfaceClonerMeshes(assets.canonical);
+            installSceneMeshes(tempMeshes);
             scene.ensureDefaultMaterial();
             syncGpuMeshes();
             currentFilePath = path;
@@ -4083,9 +4087,7 @@ int main(int argc, char** argv) {
                         return {false, err.empty() ? "Invalid HASH payload" : err};
                     }
                     materials.clearTextures();
-                    assets.clear();
-                    for (auto& cm : hashMeshes) assets.addMesh(std::move(cm));
-                    scene.setSurfaceClonerMeshes(assets.canonical);
+                    installSceneMeshes(hashMeshes);
                     syncGpuMeshes();
                     currentFilePath.clear();
                     recordRootFileStamp({});
@@ -4122,9 +4124,7 @@ int main(int argc, char** argv) {
                 lastSyncedEnvCam = EntityId::invalid();
                 lastSyncedEnvModeStr.clear();
                 lastSyncedEnvPath.clear();
-                assets.clear();
-                for (auto& cm : hashMeshes) assets.addMesh(std::move(cm));
-                scene.setSurfaceClonerMeshes(assets.canonical);
+                installSceneMeshes(hashMeshes);
                 syncGpuMeshes();
                 currentFilePath.clear();
                 recordRootFileStamp({});
@@ -5599,9 +5599,7 @@ int main(int argc, char** argv) {
         lastSyncedEnvCam = EntityId::invalid();
         lastSyncedEnvModeStr.clear();
         lastSyncedEnvPath.clear();
-        assets.clear();
-        for (auto& cm : hashMeshes) assets.addMesh(std::move(cm));
-        scene.setSurfaceClonerMeshes(assets.canonical);
+        installSceneMeshes(hashMeshes);
         scene.ensureDefaultMaterial();
         scene.evaluateHierarchy(jobs);
         if (scene.hasActiveGenerators()) {

@@ -1,4 +1,5 @@
 #include "scene_store_internal.hpp"
+#include "geometry/pwa_cage.hpp"
 
 namespace frame {
 
@@ -356,6 +357,94 @@ bool SceneStore::updateSplinePatchAutoLodViews(std::span<const AutoLodView> view
     return changed;
 }
 
+// FrameSpline.generatorSources accepts direct profiles and instances.
+// Only a patch may expand a group reached through one of those instances.
+void SceneStore::collectSplineCagesInGenSpace(EntityId genId, EntityId childId,
+                                             std::vector<SplineCageData>& outCages) const {
+    const u32 gSlot = handles_.toDense(genId);
+    const Mat4d invGenW = Mat4d::inverseAffine(worldTransforms_[gSlot]);
+    auto appendTransformedCage = [&](const SplineCageData& src, const Mat4d& srcWorld) {
+        if (src.vertices.empty()) return;
+        SplineCageData c = src;
+        const Mat4d rel = Mat4d::mulAffine(invGenW, srcWorld);
+        for (auto& v : c.vertices) v.pos = rel.transformPoint(v.pos);
+        for (auto& s : c.segments) {
+            s.ha = rel.transformVector(s.ha);
+            s.hb = rel.transformVector(s.hb);
+        }
+        for (auto& h : c.freeHandles) {
+            h.in = rel.transformVector(h.in);
+            h.out = rel.transformVector(h.out);
+        }
+        outCages.push_back(std::move(c));
+    };
+    auto visit = [&](auto& self, EntityId cur, const Mat4d& prefix, u32 depth) -> void {
+        if (depth > 6 || !isAlive(cur)) return;
+        const u32 cs = handles_.toDense(cur);
+        const EntityKind ck = kinds_[cs];
+        if (ck == EntityKind::Spline || ck == EntityKind::ParamSpline) {
+            if (const SplineNodeData* sd = splineData(cur)) {
+                appendTransformedCage(sd->cage, Mat4d::mulAffine(prefix, worldTransforms_[cs]));
+            }
+        } else if (ck == EntityKind::Instance && (flags_[cs] & kEntityEnabled)) {
+            if (const auto* ip = instanceParams(cur); ip && ip->sourceGuid.isValid()) {
+                const EntityId src = findByGuid(ip->sourceGuid);
+                if (src.isValid() && src != cur && !isAncestorOf(src, cur)) {
+                    const u32 ss = handles_.toDense(src);
+                    const Mat4d srcPivotW = Mat4d::mulAffine(worldTransforms_[ss], localPivots_[ss]);
+                    const Mat4d instPrefix = Mat4d::mulAffine(Mat4d::mulAffine(prefix, worldTransforms_[cs]),
+                                                              Mat4d::inverseAffine(srcPivotW));
+                    self(self, src, instPrefix, depth + 1);
+                }
+            }
+        } else if (ck == EntityKind::Group && depth > 0 && kinds_[gSlot] == EntityKind::SplinePatch) {
+            for (EntityId gc : childrenOf(cur)) self(self, gc, prefix, depth + 1);
+        }
+    };
+    visit(visit, childId, Mat4d::identity(), 0);
+}
+
+bool SceneStore::buildGeneratorCage(EntityId owner, ProfileSurface& out, ProfilePurpose purpose) const {
+    if (!isAlive(owner)) return false;
+    const u32 slot = handles_.toDense(owner);
+    cad::CageGenerator gen{};
+    if (const auto* ep = extrudeParams(owner)) {
+        gen.type = SplineShapeType::Extrude;
+        gen.extrude = *ep;
+    } else if (const auto* lp = latheParams(owner)) {
+        gen.type = SplineShapeType::Lathe;
+        gen.lathe = *lp;
+        const auto& pivot = localPivots_[slot];
+        gen.latheAxis = Mat4d::polarDecomposeBasis(pivot);
+        for (int i = 12; i < 15; ++i) gen.latheAxis.m[i] = pivot.m[i];
+    } else if (const auto* sp = sweepParams(owner)) {
+        gen.type = SplineShapeType::Sweep;
+        gen.sweep = *sp;
+    } else return false;
+
+    std::vector<SplineCageData> inputs;
+    for (EntityId child : childrenOf(owner)) {
+        const size_t before = inputs.size();
+        collectSplineCagesInGenSpace(owner, child, inputs);
+        if (inputs.size() != before) out.consumed.push_back(child);
+        if (gen.type == SplineShapeType::Sweep && inputs.size() == 2) break;
+    }
+#ifndef __EMSCRIPTEN__
+    if (purpose == ProfilePurpose::MakeEditable && gen.type != SplineShapeType::Sweep && inputs.size() > 1) {
+        for (const auto& input : inputs) {
+            if (!cad::buildPwaCage(gen, {&input, 1}, out.sources.emplace_back(), &out.error)) return false;
+        }
+        return true;
+    }
+    return cad::buildPwaCage(gen, inputs, out.cage, &out.error,
+                             purpose == ProfilePurpose::Display ? &out.planar : nullptr);
+#else
+    // Browser workers call FrameSplineKernel directly. The standalone WASM
+    // binary has no JS runtime and exposes file conversion only.
+    return false;
+#endif
+}
+
 bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                                        std::vector<u32>& outRebuiltMeshIndices,
                                        const GpuSplinePatchFn& gpuPatchFn,
@@ -448,48 +537,6 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
             return true;
         }
         return evaluateSplinePatch(cage, opts, outCm);
-    };
-
-    // FrameSpline.generatorSources accepts direct profiles and instances.
-    // Only a patch may expand a group reached through one of those instances.
-    auto collectSplineCagesInGenSpace = [&](EntityId genId, EntityId childId, std::vector<SplineCageData>& outCages) {
-        const u32 gSlot = handles_.toDense(genId);
-        const Mat4d invGenW = Mat4d::inverseAffine(worldTransforms_[gSlot]);
-        auto appendTransformedCage = [&](const SplineCageData& src, const Mat4d& srcWorld) {
-            if (src.vertices.empty()) return;
-            SplineCageData c = src;
-            const Mat4d rel = Mat4d::mulAffine(invGenW, srcWorld);
-            for (auto& v : c.vertices) v.pos = rel.transformPoint(v.pos);
-            for (auto& s : c.segments) {
-                s.ha = rel.transformVector(s.ha);
-                s.hb = rel.transformVector(s.hb);
-            }
-            outCages.push_back(std::move(c));
-        };
-        auto visit = [&](auto& self, EntityId cur, const Mat4d& prefix, u32 depth) -> void {
-            if (depth > 6 || !isAlive(cur)) return;
-            const u32 cs = handles_.toDense(cur);
-            const EntityKind ck = kinds_[cs];
-            if (ck == EntityKind::Spline || ck == EntityKind::ParamSpline) {
-                if (const SplineNodeData* sd = splineData(cur)) {
-                    appendTransformedCage(sd->cage, Mat4d::mulAffine(prefix, worldTransforms_[cs]));
-                }
-            } else if (ck == EntityKind::Instance && (flags_[cs] & kEntityEnabled)) {
-                if (const auto* ip = instanceParams(cur); ip && ip->sourceGuid.isValid()) {
-                    const EntityId src = findByGuid(ip->sourceGuid);
-                    if (src.isValid() && src != cur && !isAncestorOf(src, cur)) {
-                        const u32 ss = handles_.toDense(src);
-                        const Mat4d srcPivotW = Mat4d::mulAffine(worldTransforms_[ss], localPivots_[ss]);
-                        const Mat4d instPrefix = Mat4d::mulAffine(Mat4d::mulAffine(prefix, worldTransforms_[cs]),
-                                                                  Mat4d::inverseAffine(srcPivotW));
-                        self(self, src, instPrefix, depth + 1);
-                    }
-                }
-            } else if (ck == EntityKind::Group && depth > 0 && kinds_[gSlot] == EntityKind::SplinePatch) {
-                for (EntityId gc : childrenOf(cur)) self(self, gc, prefix, depth + 1);
-            }
-        };
-        visit(visit, childId, Mat4d::identity(), 0);
     };
 
     const u32 n = count();
@@ -858,16 +905,45 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
 
         if (k == EntityKind::Spline || k == EntityKind::SplinePatch) {
             evaluateSplinePatchEntity(i, id);
-        } else if (k == EntityKind::Extrude) {
-            const cad::ExtrudeParams* ep = extrudeParams(id);
-            if (!ep) continue;
-            std::vector<SplineCageData> cages;
-            for (EntityId child : childrenOf(id)) collectSplineCagesInGenSpace(id, child, cages);
-            std::vector<CanonicalMesh> parts;
-            for (const auto& cg : cages) {
-                CanonicalMesh part{};
-                if (cad::generateExtrude(cg, *ep, part) && !part.indices.empty()) parts.push_back(std::move(part));
+        } else if (k == EntityKind::Extrude || k == EntityKind::Lathe || k == EntityKind::Sweep) {
+            CanonicalMesh generated{};
+#ifndef __EMSCRIPTEN__
+            ProfileSurface surface;
+            if (!buildGeneratorCage(id, surface, ProfilePurpose::Display)) {
+                const auto* ep = extrudeParams(id);
+                // Keep the last valid fillet during editing. A removed profile
+                // must always clear its old geometry.
+                if (!ep || surface.consumed.empty() ||
+                    std::max({ep->startBevelSize, ep->endBevelSize, ep->bevelSize}) <= 0)
+                    clearGeneratedMesh(id);
+                continue;
             }
+            if (!surface.planar.indices.empty()) generated = std::move(surface.planar);
+            else if (!evalPatch(surface.cage, {}, generated) || generated.indices.empty()) {
+                clearGeneratedMesh(id);
+                continue;
+            }
+#else
+            // Standalone WASM file conversion has no JS host.
+            std::vector<SplineCageData> inputs;
+            for (EntityId child : childrenOf(id)) collectSplineCagesInGenSpace(id, child, inputs);
+            std::vector<CanonicalMesh> parts;
+            for (const auto& input : inputs) {
+                CanonicalMesh part{};
+                const bool ok = k == EntityKind::Extrude ? cad::generateExtrude(input, *extrudeParams(id), part)
+                    : k == EntityKind::Lathe ? cad::generateLathe(input, *latheParams(id), part)
+                    : inputs.size() >= 2 && cad::generateSweep(inputs[0], inputs[1], *sweepParams(id), part);
+                if (ok && !part.indices.empty()) parts.push_back(std::move(part));
+                if (k == EntityKind::Sweep) break;
+            }
+            if (parts.size() == 1) generated = std::move(parts[0]);
+            else if (!parts.empty()) {
+                std::vector<mesh_edit::ConnectSource> srcs;
+                for (const auto& p : parts) srcs.push_back({&p, Mat4d::identity(), kInvalidU32});
+                mesh_edit::connectMeshes(srcs, generated);
+            }
+            if (generated.indices.empty()) { clearGeneratedMesh(id); continue; }
+#endif
             auto applyExtrudeDefaultPivot = [&](const CanonicalMesh& m) {
                 if (extrudeDefaultPivotSet_.contains(id.raw)) return;
                 // Only set default minimum-corner pivot if pivot is still un-edited identity!
@@ -879,70 +955,9 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                 }
                 extrudeDefaultPivotSet_.insert(id.raw);
             };
-            if (parts.size() == 1) {
-                parts[0].name = names_[i];
-                applyExtrudeDefaultPivot(parts[0]);
-                assignGeneratedMesh(id, std::move(parts[0]));
-            } else if (parts.size() > 1) {
-                std::vector<mesh_edit::ConnectSource> srcs;
-                for (const auto& p : parts) srcs.push_back({&p, Mat4d::identity(), kInvalidU32});
-                CanonicalMesh merged{};
-                if (mesh_edit::connectMeshes(srcs, merged)) {
-                    merged.name = names_[i];
-                    applyExtrudeDefaultPivot(merged);
-                    assignGeneratedMesh(id, std::move(merged));
-                } else {
-                    clearGeneratedMesh(id);
-                }
-            } else {
-                clearGeneratedMesh(id);
-            }
-        } else if (k == EntityKind::Lathe) {
-            const cad::LatheParams* lp = latheParams(id);
-            if (!lp) continue;
-            std::vector<SplineCageData> cages;
-            for (EntityId child : childrenOf(id)) collectSplineCagesInGenSpace(id, child, cages);
-            std::vector<CanonicalMesh> parts;
-            for (const auto& cg : cages) {
-                CanonicalMesh part{};
-                if (cad::generateLathe(cg, *lp, part) && !part.indices.empty()) parts.push_back(std::move(part));
-            }
-            if (parts.size() == 1) {
-                parts[0].name = names_[i];
-                assignGeneratedMesh(id, std::move(parts[0]));
-            } else if (parts.size() > 1) {
-                std::vector<mesh_edit::ConnectSource> srcs;
-                srcs.reserve(parts.size());
-                for (const auto& p : parts) srcs.push_back({&p, Mat4d::identity(), kInvalidU32});
-                CanonicalMesh merged{};
-                if (mesh_edit::connectMeshes(srcs, merged)) {
-                    merged.name = names_[i];
-                    assignGeneratedMesh(id, std::move(merged));
-                } else {
-                    clearGeneratedMesh(id);
-                }
-            } else {
-                clearGeneratedMesh(id);
-            }
-        } else if (k == EntityKind::Sweep) {
-            const cad::SweepParams* sp = sweepParams(id);
-            if (!sp) continue;
-            std::vector<SplineCageData> cages;
-            for (EntityId child : childrenOf(id)) {
-                collectSplineCagesInGenSpace(id, child, cages);
-                if (cages.size() >= 2) break;
-            }
-            if (cages.size() >= 2) {
-                CanonicalMesh cm{};
-                if (cad::generateSweep(cages[0], cages[1], *sp, cm)) {
-                    cm.name = names_[i];
-                    assignGeneratedMesh(id, std::move(cm));
-                } else {
-                    clearGeneratedMesh(id);
-                }
-            } else {
-                clearGeneratedMesh(id);
-            }
+            generated.name = names_[i];
+            if (k == EntityKind::Extrude) applyExtrudeDefaultPivot(generated);
+            assignGeneratedMesh(id, std::move(generated));
         }
     }
 

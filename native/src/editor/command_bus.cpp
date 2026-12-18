@@ -249,7 +249,6 @@ bool validateProgramProperty(const SceneStore& scene, const std::string& target,
     if (property == "light.intensity" || property == "light.radius")
         return scene.lightParams(entity) && value <= std::numeric_limits<f32>::max();
     if (property == "lathe.angle") return scene.latheParams(entity) != nullptr;
-    if (property == "sweep.twist") return scene.sweepParams(entity) != nullptr;
     if (property == "cloner.radius" || property == "cloner.countX" || property == "cloner.countZ")
         return scene.clonerParams(entity) &&
                (property == "cloner.radius" || (value >= static_cast<f64>(std::numeric_limits<i64>::min()) &&
@@ -1112,7 +1111,7 @@ void registerCoreSceneCommands(CommandBus& bus,
         });
 
     // scene.create passes an explicit list, including the empty list. Only
-    // interactive CAD commands may use selection or create example profiles.
+    // interactive CAD commands read the current selection.
     auto createProfileGenerator = [&scene](EntityCreateDesc d, const CommandArgs& args) -> CommandResult {
         const auto* inputs = CommandBus::getArg<std::vector<EntityId>>(args, "inputs");
         std::vector<EntityId> children;
@@ -1125,9 +1124,9 @@ void registerCoreSceneCommands(CommandBus& bus,
             for (EntityId child : scene.selectedRoots()) {
                 if (!scene.isAlive(child)) continue;
                 const auto kind = scene.kinds()[scene.toDense(child)];
-                if (kind != EntityKind::Spline && kind != EntityKind::ParamSpline) continue;
+                if (kind != EntityKind::Spline && kind != EntityKind::ParamSpline && kind != EntityKind::Instance) continue;
                 children.push_back(child);
-                if (d.kind == EntityKind::Lathe || (d.kind == EntityKind::Sweep && children.size() == 2)) break;
+                if (d.kind == EntityKind::Sweep && children.size() == 2) break;
             }
         }
         auto beforeSelection = captureSelectionGuids(scene);
@@ -1137,32 +1136,14 @@ void registerCoreSceneCommands(CommandBus& bus,
         HistoryEntry hist{};
         hist.label = "Create " + d.name;
         hist.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(owner)});
-        auto addExample = [&](const char* name, SplineCageData cage) {
-            EntityCreateDesc sp{};
-            sp.name = name;
-            sp.kind = EntityKind::Spline;
-            sp.parent = owner;
-            sp.splineData.cage = std::move(cage);
-            sp.localSphere = spline_edit::computeCageSphere(sp.splineData.cage);
-            hist.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(scene.createEntity(sp))});
-        };
-        if (!inputs && children.size() < (d.kind == EntityKind::Sweep ? 2u : 1u)) {
-            if (d.kind == EntityKind::Extrude) addExample("Profile_Hollow", spline_edit::makeSplineWithHole(1.0, 0.42, 2));
-            else if (d.kind == EntityKind::Lathe) addExample("Lathe_Profile", spline_edit::makeLatheProfileSpline(0.75, 2.0));
-            else {
-                addExample("Sweep_Profile", spline_edit::makeCircleSpline(0.18, 2));
-                addExample("Sweep_Path", spline_edit::makeHelixSpline(0.75, 2.4, 2.0, 8));
-            }
-        } else {
-            for (EntityId child : children) {
-                const u32 slot = scene.toDense(child);
-                const auto oldParent = scene.parentSlots()[slot];
-                const Guid128 oldGuid = oldParent != kInvalidU32 ? scene.guids()[oldParent] : Guid128{};
-                const Guid128 guid = scene.guids()[slot];
-                const Mat4d local = scene.localTransforms()[slot];
-                if (scene.reparentEntity(child, owner, true, false)) {
-                    hist.ops.push_back(HistoryReparentOp{guid, oldGuid, parentGuid, local, scene.localTransforms()[scene.toDense(child)]});
-                }
+        for (EntityId child : children) {
+            const u32 slot = scene.toDense(child);
+            const auto oldParent = scene.parentSlots()[slot];
+            const Guid128 oldGuid = oldParent != kInvalidU32 ? scene.guids()[oldParent] : Guid128{};
+            const Guid128 guid = scene.guids()[slot];
+            const Mat4d local = scene.localTransforms()[slot];
+            if (scene.reparentEntity(child, owner, true, false)) {
+                hist.ops.push_back(HistoryReparentOp{guid, oldGuid, parentGuid, local, scene.localTransforms()[scene.toDense(child)]});
             }
         }
         scene.markCadDirty();
@@ -1184,26 +1165,26 @@ void registerCoreSceneCommands(CommandBus& bus,
 
     bus.registerCommand(
         {"cad.createLathe", "Create a live parametric Lathe generator over spline inputs or selection",
-         {{"segments", ArgType::UInt32, false}, {"angleDeg", ArgType::Double, false}, {"inputs", ArgType::EntityList, false}}},
+         {{"angleDeg", ArgType::Double, false}, {"inputs", ArgType::EntityList, false}}},
         [createProfileGenerator, readDouble](const CommandArgs& args) -> CommandResult {
             EntityCreateDesc d{};
             d.name = "Lathe";
             d.kind = EntityKind::Lathe;
-            if (const auto* s = CommandBus::getArg<u32>(args, "segments")) d.latheParams.segments = std::clamp(*s, 3u, 128u);
-            d.latheParams.angleDeg = std::clamp(readDouble(args, "angleDeg", 360.0), 1.0, 360.0);
+            d.latheParams.angleDeg = std::clamp(readDouble(args, "angleDeg", 360.0), 0.0, 360.0);
             return createProfileGenerator(std::move(d), args);
         });
 
     bus.registerCommand(
-        {"cad.createSweep", "Create a live RMF Sweep generator over spline inputs or selection",
-         {{"twistDeg", ArgType::Double, false}, {"scaleEnd", ArgType::Double, false}, {"inputs", ArgType::EntityList, false}}},
-        [createProfileGenerator, readDouble](const CommandArgs& args) -> CommandResult {
+        {"cad.createSweep", "Create a symmetric two-spline Sweep from inputs or selection",
+         {{"movement", ArgType::String, false}, {"inputs", ArgType::EntityList, false}}},
+        [createProfileGenerator](const CommandArgs& args) -> CommandResult {
             EntityCreateDesc d{};
             d.name = "Sweep";
             d.kind = EntityKind::Sweep;
-            d.sweepParams.twistDeg = readDouble(args, "twistDeg", 0.0);
-            d.sweepParams.scaleEnd = std::clamp(readDouble(args, "scaleEnd", 1.0), 0.05, 10.0);
-            d.sweepParams.parallelMovement = false;
+            if (const auto* movement = CommandBus::getArg<std::string>(args, "movement")) {
+                if (*movement != "tangent" && *movement != "parallel") return {false, "Invalid Sweep movement"};
+                d.sweepParams.parallelMovement = *movement == "parallel";
+            }
             return createProfileGenerator(std::move(d), args);
         });
 

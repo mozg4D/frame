@@ -1796,8 +1796,17 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
         [&scene, resolveEditableSpline](const CommandArgs& args) -> CommandResult {
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
-            const auto [splineEid, sd] = resolveEditableSpline(id);
-            if (!sd) return {false, "Entity has no spline cage"};
+            auto [splineEid, sd] = resolveEditableSpline(id);
+            SplineNodeData generated;
+            if (!sd) {
+                SceneStore::ProfileSurface surface;
+                if (!scene.buildGeneratorCage(id, surface, SceneStore::ProfilePurpose::Inspect))
+                    return {false, surface.error.empty() ? "Entity has no spline cage" : surface.error};
+                generated.cage = std::move(surface.cage);
+                generated.isSurfacePatch = true;
+                splineEid = id;
+                sd = &generated;
+            }
             const u32 ownerSl = scene.toDense(id);
             const u32 srcSl   = scene.toDense(splineEid);
             const bool isPatch = sd->isSurfacePatch || (scene.kinds()[ownerSl] == EntityKind::SplinePatch);

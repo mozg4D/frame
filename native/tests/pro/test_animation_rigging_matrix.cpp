@@ -159,12 +159,12 @@ std::vector<PropertySpec> propertySpecs() {
          [](const SceneStore& s, EntityId e) { return s.plantParams(e)->dayOfYear; }},
         {"plant.density", EntityKind::Plant, 15, 85, 0, 100,
          [](const SceneStore& s, EntityId e) { return s.plantParams(e)->density; }},
-        {"lathe.angle", EntityKind::Lathe, 30, 270, 1, 360,
+        {"lathe.angle", EntityKind::Lathe, 30, 270, 0, 360,
          [](const SceneStore& s, EntityId e) { return s.latheParams(e)->angleDeg; }},
-        {"sweep.twist", EntityKind::Sweep, -120, 420, -inf, inf,
-         [](const SceneStore& s, EntityId e) { return s.sweepParams(e)->twistDeg; }},
-        {"sweep.scale", EntityKind::Sweep, 0.25, 4, 0.05, 10,
-         [](const SceneStore& s, EntityId e) { return s.sweepParams(e)->scaleEnd; }},
+        {"extrude.startBevel", EntityKind::Extrude, 0.25, 1.75, 0, inf,
+         [](const SceneStore& s, EntityId e) { return s.extrudeParams(e)->startBevelSize; }},
+        {"extrude.endBevel", EntityKind::Extrude, 0.125, 2, 0, inf,
+         [](const SceneStore& s, EntityId e) { return s.extrudeParams(e)->endBevelSize; }},
         {"extrude.depth", EntityKind::Extrude, -2, 6, -inf, inf,
          [](const SceneStore& s, EntityId e) { return s.extrudeParams(e)->depth; }},
         {"extrude.bevel", EntityKind::Extrude, 0.125, 1.5, 0, inf,
@@ -277,7 +277,9 @@ void addChannelTests(Suite& suite) {
                 twoKeys(s.animation(), ownerGuid(s, id), AnimChannelKind::CustomProperty, spec.a, spec.b, mode, spec.path);
                 for (double frame : {-20.0, -3.5, -0.5, 2.5, 5.5, 8.5, 30.0}) {
                     c.expect(s.animation().evaluateIntoScene(s, frame), "supported path is applied");
-                    c.near(spec.read(s, id), pairValue(mode, frame, spec.a, spec.b), 1e-5,
+                    const double sample = pairValue(mode, frame, spec.a, spec.b);
+                    const double expected = std::string_view(spec.path) == "plant.day" ? std::round(sample) : sample;
+                    c.near(spec.read(s, id), expected, 1e-5,
                            std::string(spec.path) + " @ " + number(frame));
                     if (std::string_view(spec.path) == "extrude.bevel") {
                         c.near(s.extrudeParams(id)->startBevelSize, spec.read(s, id), 0, "bevel front follows animated size");

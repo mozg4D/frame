@@ -6,7 +6,7 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-version" content="2026 18 dec 12:29">
+<meta name="frame-version" content="2026 18 dec 21:00">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -9180,7 +9180,10 @@ return l
   }
   // Treat each spline as one coordinate of a tensor product. Traversal is
   // local to a chain, never a property of the authored spline.
-  const comparePoint=(p,q)=>p[0]-q[0]||p[1]-q[1]||p[2]-q[2];
+  // A symmetric section may have several equally close anchors. A few ulps
+  // of trig or unit-conversion noise must not rotate the whole section.
+  const sweepCompare=(a,b)=>Math.abs(a-b)<=16*Number.EPSILON*Math.max(Math.abs(a),Math.abs(b))?0:a-b;
+  const comparePoint=(p,q)=>sweepCompare(p[0],q[0])||sweepCompare(p[1],q[1])||sweepCompare(p[2],q[2]);
   function sweepAxis(source){
     const data=I(source);
     for(const chain of Mt(data))if(chain.closed&&chain.edges.length===2)
@@ -9208,16 +9211,17 @@ return l
     let distance=Infinity,joint;
     const L=contacts(left),R=contacts(right);
     for(const p of L)for(const q of R){
-      const d=A(p,q);
-      if(d>distance)continue;
+      const d=A(p,q),order=joint?sweepCompare(d,distance):-1;
+      if(order>0)continue;
       const mid=b(g(p,q),.5);
-      if(d<distance||comparePoint(mid,joint)<0){joint=mid;distance=d;}
+      if(order<0||comparePoint(mid,joint)<0){joint=mid;distance=d;}
     }
     return joint;
   }
   function sweepChain(axis,chain,joint){
     const {data,vertices}=axis;
-    const compare=(s,t)=>A(vertices.get(s),joint)-A(vertices.get(t),joint)||comparePoint(vertices.get(s),vertices.get(t));
+    const compare=(s,t)=>sweepCompare(A(vertices.get(s),joint),A(vertices.get(t),joint))||
+      comparePoint(vertices.get(s),vertices.get(t));
     let order=chain;
     if(chain.closed){
       const start=chain.vertices.reduce((a,b)=>compare(a,b)<=0?a:b),at=chain.vertices.indexOf(start);

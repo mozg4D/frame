@@ -790,14 +790,13 @@ bool validateCanonicalParamsKeys(std::string_view typeName, std::string_view pj,
     };
     static const std::unordered_set<std::string> kAllowedExtrude = {
         "offset", "start cap", "end cap", "start fillet", "end fillet",
-        "start fillet type", "end fillet type", "direction", "direction x", "direction y", "direction z",
-        "angle approximation", "crease angle", "creaseAngle"
+        "start fillet type", "end fillet type"
     };
     static const std::unordered_set<std::string> kAllowedLathe = {
-        "angle", "segments", "axis", "start cap", "end cap", "angle approximation", "crease angle", "creaseAngle"
+        "angle"
     };
     static const std::unordered_set<std::string> kAllowedSweep = {
-        "twist", "scale", "scale end", "start cap", "end cap", "movement", "angle approximation", "crease angle", "creaseAngle"
+        "movement"
     };
     static const std::unordered_set<std::string> kAllowedBoolean = {
         "op", "operation", "crease angle", "creaseAngle"
@@ -862,6 +861,25 @@ bool validateCanonicalParamsKeys(std::string_view typeName, std::string_view pj,
         if (!allowed->count(k)) {
             outErr = "Unknown parameter '" + k + "' for type '" + std::string(typeName) + "'";
             return false;
+        }
+    }
+    if (t == "extrude" || t == "lathe" || t == "sweep") {
+        SimpleJson obj{};
+        if (!parseSimpleJson(pj, obj) || obj.k != SimpleJson::K::Obj) {
+            outErr = "Generator params must be an object";
+            return false;
+        }
+        for (const auto& [key, value] : obj.o) {
+            bool ok = false;
+            if (key == "movement") ok = value.k == SimpleJson::K::Str && (value.s == "tangent" || value.s == "parallel");
+            else if (key == "start cap" || key == "end cap") ok = value.k == SimpleJson::K::Bool;
+            else if (key == "start fillet type" || key == "end fillet type")
+                ok = value.k == SimpleJson::K::Str && (value.s == "round" || value.s == "flat");
+            else ok = value.k == SimpleJson::K::Num && std::isfinite(value.n);
+            if (!ok) {
+                outErr = "Invalid generator parameter '" + key + "'";
+                return false;
+            }
         }
     }
     if (t == "boolean") {

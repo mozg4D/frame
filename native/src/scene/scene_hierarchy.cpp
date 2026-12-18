@@ -1772,6 +1772,12 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
         meshIndices_[sl]  = snap.meshIndex;
         localSpheres_[sl] = snap.localSphere;
         flags_[sl]        = static_cast<u8>((snap.flags & ~kEntityHovered) | (flags_[sl] & kEntitySelected));
+        extrudeParams_.erase(target.raw);
+        latheParams_.erase(target.raw);
+        sweepParams_.erase(target.raw);
+        if (snap.hasExtrude) extrudeParams_[target.raw] = snap.extrudeParams;
+        if (snap.hasLathe)   latheParams_[target.raw] = snap.latheParams;
+        if (snap.hasSweep)   sweepParams_[target.raw] = snap.sweepParams;
         splineData_.erase(target.raw);
         splinePatchParams_.erase(target.raw);
         paramSolidDescs_.erase(target.raw);
@@ -1843,149 +1849,87 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
         }
     }
 
-    // 2. Parametric Solid (Cube/Sphere/Cylinder/Tube/Capsule/Nut/Washer/Bolt) ->
-    //    Stage 1 IN-PLACE conversion into SplinePatch + editable Spline child (1 Undo!)
-    if (k == EntityKind::ParamSolid) {
-        if (const auto* pd = paramSolidDesc(genId)) {
-            SplineCageData solidCage{};
-            if (parametric::generateParamSolidCage(*pd, solidCage) && !solidCage.vertices.empty()) {
-                const EntitySnapshot beforeSnap = snapshotEntity(genId);
-                const Guid128 targetGuid = guids_[gSlot];
-
-                // Convert solid in-place to SplinePatch (keeping GUID, name, parent, siblingOrder, local, pivot, material!)
-                kinds_[gSlot] = EntityKind::SplinePatch;
-                paramSolidDescs_.erase(genId.raw);
-                splineData_.erase(genId.raw);
-                SplinePatchParams sp{};
-                sp.mode    = SplinePatchMode::Cad;
-                sp.subdiv  = 6u;
-                sp.autoLod = true;
-                splinePatchParams_[genId.raw] = sp;
-                markDirtySlot(gSlot);
-                markCadDirty();
-
-                // Create editable child Spline holding the parametric solid's cubic Bezier cage
-                EntityCreateDesc childDesc{};
-                childDesc.guid                   = allocateFreshGuid();
-                childDesc.name                   = "Spline";
-                childDesc.kind                   = EntityKind::Spline;
-                childDesc.parent                 = genId;
-                childDesc.local                  = Mat4d::identity();
-                childDesc.pivot                  = Mat4d::identity();
-                childDesc.splineData.cage        = std::move(solidCage);
-                childDesc.splineData.isSurfacePatch = false;
-                childDesc.localSphere            = spline_edit::computeCageSphere(childDesc.splineData.cage);
-                childDesc.flags                  = kEntityVisible | kEntityEnabled;
-                const EntityId childId = createEntity(childDesc);
-                const EntitySnapshot childSnap = snapshotEntity(childId);
-                const Guid128 childGuid = childSnap.guid;
-
-                ++structureRevision_;
-                fullGpuUploadPending_ = true;
-
-                const EntitySnapshot afterSnap = snapshotEntity(genId);
-                if (recordUndo) {
-                    HistoryEntry hist{};
-                    hist.label = "Make Editable";
-                    HistoryCustomOp op{};
-                    op.approxBytes = sizeof(EntitySnapshot) * 3u + snapshotHeapBytes(beforeSnap) +
-                                     snapshotHeapBytes(afterSnap) + snapshotHeapBytes(childSnap) + 128u;
-                    if (beforeSnap.meshIndex != kInvalidU32) op.meshLeases.push_back(beforeSnap.meshIndex);
-                    if (afterSnap.meshIndex != kInvalidU32)  op.meshLeases.push_back(afterSnap.meshIndex);
-                    if (childSnap.meshIndex != kInvalidU32)  op.meshLeases.push_back(childSnap.meshIndex);
-                    op.undoFn = [this, targetGuid, childGuid, beforeSnap, applyConvertedSnapInPlace]() {
-                        if (const EntityId ch = findByGuid(childGuid); ch.isValid()) destroyEntity(ch);
-                        if (const EntityId e = findByGuid(targetGuid); e.isValid()) {
-                            applyConvertedSnapInPlace(e, beforeSnap);
-                            selectSingle(e);
-                        }
-                    };
-                    op.redoFn = [this, targetGuid, afterSnap, childSnap, applyConvertedSnapInPlace]() {
-                        if (const EntityId e = findByGuid(targetGuid); e.isValid()) {
-                            applyConvertedSnapInPlace(e, afterSnap);
-                            if (!findByGuid(childSnap.guid).isValid()) restoreEntitySnapshot(childSnap);
-                            markCadDirty();
-                            selectSingle(e);
-                        }
-                    };
-                    hist.ops.push_back(std::move(op));
-                    commitHistory(std::move(hist));
-                }
-                baked.push_back(genId);
-                setSelection(baked);
-                return baked;
+    // The first conversion keeps the owner and creates editable spline children.
+    // The second conversion bakes the patch to a polygon on that same owner.
+    const bool profile = k == EntityKind::Extrude || k == EntityKind::Lathe || k == EntityKind::Sweep;
+    const bool toPatch = profile || k == EntityKind::ParamSolid;
+    if (toPatch || (k == EntityKind::SplinePatch && meshIndices_[gSlot] != kInvalidU32)) {
+        ProfileSurface surface;
+        auto& consumed = surface.consumed;
+        if (profile) {
+            if (!buildGeneratorCage(genId, surface, ProfilePurpose::MakeEditable)) return baked;
+        } else if (toPatch) {
+            const auto* pd = paramSolidDesc(genId);
+            if (!pd || !parametric::generateParamSolidCage(*pd, surface.cage) || surface.cage.vertices.empty()) return baked;
+        } else {
+            for (EntityId child : childrenOf(genId)) {
+                std::vector<SplineCageData> inputs;
+                collectSplineCagesInGenSpace(genId, child, inputs);
+                if (!inputs.empty()) consumed.push_back(child);
             }
         }
-    }
 
-    // 3. SplinePatch -> Stage 2 IN-PLACE conversion into editable Polygon Mesh (removes consumed spline source children, 1 Undo!)
-    if (k == EntityKind::SplinePatch && meshIndices_[gSlot] != kInvalidU32) {
-        const EntitySnapshot beforeSnap = snapshotEntity(genId);
+        const EntitySnapshot before = snapshotEntity(genId);
         const Guid128 targetGuid = guids_[gSlot];
-
-        // Collect consumed spline source children (Spline / ParamSpline directly under this SplinePatch)
-        std::vector<EntityId> consumedIds;
-        std::vector<EntitySnapshot> consumedSnaps;
-        for (EntityId ch : childrenOf(genId)) {
-            if (!isAlive(ch)) continue;
-            const EntityKind ck = kinds_[handles_.toDense(ch)];
-            if (ck == EntityKind::Spline || ck == EntityKind::ParamSpline) {
-                consumedIds.push_back(ch);
-                consumedSnaps.push_back(snapshotEntity(ch));
-            }
+        HistoryEntry hist{};
+        hist.label = "Make Editable";
+        // Extra inputs and nested children survive, with their world transforms.
+        const EntityId destination = profile ? parentOf(genId) : genId;
+        const Guid128 destGuid = destination.isValid() ? guids_[handles_.toDense(destination)] : Guid128{};
+        auto lift = [&](EntityId child) {
+            const u32 slot = handles_.toDense(child);
+            const auto oldParent = guids_[parentSlots_[slot]];
+            const auto local = localTransforms_[slot];
+            if (reparentEntity(child, destination, true, false) && recordUndo)
+                hist.ops.push_back(HistoryReparentOp{guids_[slot], oldParent, destGuid, local, localTransforms_[slot]});
+        };
+        const auto direct = childrenOf(genId);
+        for (EntityId child : direct) {
+            if (std::find(consumed.begin(), consumed.end(), child) != consumed.end()) {
+                for (EntityId nested : childrenOf(child)) lift(nested);
+            } else if (profile) lift(child);
         }
-        // Preserve any non-spline children of consumed splines by lifting them under genId
-        for (EntityId cid : consumedIds) {
-            for (EntityId grandChild : childrenOf(cid)) {
-                if (isAlive(grandChild)) reparentEntity(grandChild, genId, true, false);
-            }
-            destroyEntity(cid);
-        }
-
-        const u32 curSlot = handles_.toDense(genId);
-        if (curSlot != kInvalidU32) {
-            kinds_[curSlot] = EntityKind::Mesh;
-            splinePatchParams_.erase(genId.raw);
-            splineData_.erase(genId.raw);
-            markDirtySlot(curSlot);
-            markCadDirty();
-            ++structureRevision_;
-            fullGpuUploadPending_ = true;
+        for (EntityId child : consumed) {
+            if (recordUndo) hist.ops.push_back(HistoryEntityDeleteOp{snapshotEntity(child)});
+            destroyEntity(child);
         }
 
-        const EntitySnapshot afterSnap = snapshotEntity(genId);
+        EntitySnapshot after = before;
+        after.kind = toPatch ? EntityKind::SplinePatch : EntityKind::Mesh;
+        after.hasExtrude = after.hasLathe = after.hasSweep = false;
+        after.hasSplinePatch = toPatch;
+        after.hasSpline = after.hasParamSolid = false;
+        after.splinePatchParams = {};
+        after.splineData = {};
+        applyConvertedSnapInPlace(genId, after);
         if (recordUndo) {
-            HistoryEntry hist{};
-            hist.label = "Make Editable";
             HistoryCustomOp op{};
-            op.approxBytes = sizeof(EntitySnapshot) * 2u + snapshotHeapBytes(beforeSnap) + snapshotHeapBytes(afterSnap) +
-                             vectorHeapBytes(consumedSnaps) * 2u + 128u;
-            if (beforeSnap.meshIndex != kInvalidU32) op.meshLeases.push_back(beforeSnap.meshIndex);
-            if (afterSnap.meshIndex != kInvalidU32)  op.meshLeases.push_back(afterSnap.meshIndex);
-            for (const auto& cs : consumedSnaps) {
-                op.approxBytes += snapshotHeapBytes(cs) * 2u;
-                if (cs.meshIndex != kInvalidU32) op.meshLeases.push_back(cs.meshIndex);
-            }
-            op.undoFn = [this, targetGuid, beforeSnap, consumedSnaps, applyConvertedSnapInPlace]() {
+            op.approxBytes = sizeof(EntitySnapshot) * 2u + snapshotHeapBytes(before) + snapshotHeapBytes(after) + 128u;
+            if (before.meshIndex != kInvalidU32) op.meshLeases.push_back(before.meshIndex);
+            auto restore = [this, targetGuid, applyConvertedSnapInPlace](const EntitySnapshot& snap) {
                 if (const EntityId e = findByGuid(targetGuid); e.isValid()) {
-                    applyConvertedSnapInPlace(e, beforeSnap);
-                    for (const auto& cs : consumedSnaps) {
-                        if (!findByGuid(cs.guid).isValid()) restoreEntitySnapshot(cs);
-                    }
-                    markCadDirty();
+                    applyConvertedSnapInPlace(e, snap);
                     selectSingle(e);
                 }
             };
-            op.redoFn = [this, targetGuid, afterSnap, consumedSnaps, applyConvertedSnapInPlace]() {
-                for (const auto& cs : consumedSnaps) {
-                    if (const EntityId ch = findByGuid(cs.guid); ch.isValid()) destroyEntity(ch);
-                }
-                if (const EntityId e = findByGuid(targetGuid); e.isValid()) {
-                    applyConvertedSnapInPlace(e, afterSnap);
-                    selectSingle(e);
-                }
-            };
+            op.undoFn = [restore, before]() { restore(before); };
+            op.redoFn = [restore, after = std::move(after)]() { restore(after); };
             hist.ops.push_back(std::move(op));
+        }
+        if (toPatch) {
+            if (surface.sources.empty()) surface.sources.push_back(std::move(surface.cage));
+            for (auto& cage : surface.sources) {
+                EntityCreateDesc child{};
+                child.kind = EntityKind::Spline;
+                child.name = "Spline";
+                child.parent = genId;
+                child.localSphere = spline_edit::computeCageSphere(cage);
+                child.splineData.cage = std::move(cage);
+                const auto id = createEntity(child);
+                if (recordUndo) hist.ops.push_back(HistoryEntityCreateOp{snapshotEntity(id)});
+            }
+        }
+        if (recordUndo) {
             commitHistory(std::move(hist));
         }
         baked.push_back(genId);

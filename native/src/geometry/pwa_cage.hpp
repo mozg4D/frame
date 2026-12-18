@@ -1,0 +1,20 @@
+#pragma once
+#include "geometry/cad_generators.hpp"
+
+namespace frame::cad {
+
+struct CageGenerator {
+    SplineShapeType type;
+    ExtrudeParams extrude{};
+    LatheParams lathe{};
+    SweepParams sweep{};
+    Mat4d latheAxis = Mat4d::identity();
+};
+
+bool buildPwaProfile(const SplineAuthoringBlob& profile, SplineCageData& output, std::string* error = nullptr);
+
+// Input and output cages are in scene metres. The embedded PWA works in mm.
+bool buildPwaCage(const CageGenerator& generator, std::span<const SplineCageData> inputs,
+                  SplineCageData& output, std::string* error = nullptr, CanonicalMesh* planar = nullptr);
+
+} // namespace frame::cad

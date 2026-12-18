@@ -1359,19 +1359,6 @@ bool validNativeParameters(const FrameValue& data) {
             } else if (key == "fov" || key == "near" || key == "far") {
                 if (!number(value) || value.asNumber() <= 0.0 || (key == "fov" && value.asNumber() >= 180.0)) return false;
             } else return false;
-        } else if (kind->strVal == "lathe") {
-            if (key == "capEnds") { if (value.kind != FrameValue::Kind::Bool) return false; }
-            else if (key == "segments" || key == "axis" || key == "subdivPerCurve") {
-                if (!number(value) || value.asNumber() < 0.0 || value.asNumber() > 4294967295.0 || std::floor(value.asNumber()) != value.asNumber()) return false;
-                if (key == "axis" && value.asNumber() > 2.0) return false;
-                if (key == "segments" && value.asNumber() < 3.0) return false;
-            } else return false;
-        } else if (kind->strVal == "sweep") {
-            if (key == "capEnds" || key == "preserveProfilePivot") { if (value.kind != FrameValue::Kind::Bool) return false; }
-            else if (key == "scaleStart" || key == "scaleEnd" || key == "twistDeg") { if (!number(value)) return false; }
-            else if (key == "profileSubdiv" || key == "pathSubdiv") {
-                if (!number(value) || value.asNumber() < 0.0 || value.asNumber() > 4294967295.0 || std::floor(value.asNumber()) != value.asNumber()) return false;
-            } else return false;
         } else if (kind->strVal == "light") {
             if (key == "point" || key == "showHelper") { if (value.kind != FrameValue::Kind::Bool) return false; }
             else if (key == "rgb") {
@@ -1385,7 +1372,7 @@ bool validNativeParameters(const FrameValue& data) {
         const auto* far = data.findKey("far");
         if ((far ? far->asNumber() : 10000.0) <= (near ? near->asNumber() : 0.05)) return false;
     }
-    return kind->strVal == "camera" || kind->strVal == "lathe" || kind->strVal == "sweep" || kind->strVal == "light";
+    return kind->strVal == "camera" || kind->strVal == "light";
 }
 
 bool sameNativeParameters(const FrameValue& a, const FrameValue& b) {
@@ -2046,29 +2033,12 @@ bool importHashToSceneImpl(const HashDocument& doc,
             desc.extrudeParams.startBevelRound = false;
             desc.extrudeParams.endBevelRound   = false;
             if (auto v = obj.spline->findNumberParam("offset"))        desc.extrudeParams.depth = (*v) * mmToSceneScale;
-            else if (auto v2 = obj.spline->findNumberParam("depth"))   desc.extrudeParams.depth = (*v2) * mmToSceneScale;
-            if (auto v2 = obj.spline->findNumberParam("bevelSize")) {
-                const f64 bv = (*v2) * mmToSceneScale;
-                desc.extrudeParams.bevelSize      = bv;
-                desc.extrudeParams.startBevelSize = bv;
-                desc.extrudeParams.endBevelSize   = bv;
-            }
             if (auto v = obj.spline->findNumberParam("start fillet"))  desc.extrudeParams.startBevelSize = (*v) * mmToSceneScale;
             if (auto v = obj.spline->findNumberParam("end fillet"))    desc.extrudeParams.endBevelSize   = (*v) * mmToSceneScale;
             if (auto s = obj.spline->findStringParam("start fillet type")) desc.extrudeParams.startBevelRound = (*s == "round");
             if (auto s = obj.spline->findStringParam("end fillet type"))   desc.extrudeParams.endBevelRound   = (*s == "round");
-            if (auto v = obj.spline->findBoolParam("startBevelRound")) desc.extrudeParams.startBevelRound = *v;
-            if (auto v = obj.spline->findBoolParam("endBevelRound"))   desc.extrudeParams.endBevelRound = *v;
-            if (auto v = obj.spline->findNumberParam("bevelSegments")) desc.extrudeParams.bevelSegments = static_cast<u32>(std::clamp(std::lround(*v), 0l, 8l));
-            if (auto v = obj.spline->findBoolParam("start cap"))       desc.extrudeParams.capStart = *v;
-            else if (auto v2 = obj.spline->findBoolParam("capStart"))  desc.extrudeParams.capStart = *v2;
-            if (auto v = obj.spline->findBoolParam("end cap"))         desc.extrudeParams.capEnd = *v;
-            else if (auto v2 = obj.spline->findBoolParam("capEnd"))    desc.extrudeParams.capEnd = *v2;
-            if (auto v = obj.spline->findNumberParam("subdiv"))        desc.extrudeParams.subdivPerCurve = static_cast<u32>(std::clamp(std::lround(*v), 2l, 48l));
-            if (auto v = obj.spline->findBoolParam("hasCustomDir"))    desc.extrudeParams.hasCustomDir = *v;
-            if (auto v = obj.spline->findNumberParam("customDirX"))    desc.extrudeParams.customDir.x = *v;
-            if (auto v = obj.spline->findNumberParam("customDirY"))    desc.extrudeParams.customDir.y = *v;
-            if (auto v = obj.spline->findNumberParam("customDirZ"))    desc.extrudeParams.customDir.z = *v;
+            if (auto v = obj.spline->findBoolParam("start cap")) desc.extrudeParams.capStart = *v;
+            if (auto v = obj.spline->findBoolParam("end cap")) desc.extrudeParams.capEnd = *v;
             // Also read Web's authoritative `parameters.fillet` object when present (BUG-C020)
             if (obj.parameters.has_value() && obj.parameters->kind == FrameValue::Kind::Object) {
                 if (const FrameValue* fv = obj.parameters->findKey("fillet"); fv && fv->kind == FrameValue::Kind::Object) {
@@ -2084,19 +2054,10 @@ bool importHashToSceneImpl(const HashDocument& doc,
             }
         } else if (obj.spline.has_value() && obj.spline->type == SplineShapeType::Lathe) {
             desc.kind = EntityKind::Lathe;
-            if (auto v = obj.spline->findNumberParam("segments"))      desc.latheParams.segments = static_cast<u32>(std::clamp(std::lround(*v), 3l, 128l));
-            if (auto v = obj.spline->findNumberParam("angle"))         desc.latheParams.angleDeg = std::clamp(*v, 1.0, 360.0);
-            else if (auto v2 = obj.spline->findNumberParam("angleDeg")) desc.latheParams.angleDeg = std::clamp(*v2, 1.0, 360.0);
-            if (auto v = obj.spline->findNumberParam("axis"))          desc.latheParams.axis = static_cast<u8>(std::clamp(std::lround(*v), 0l, 2l));
-            if (auto v = obj.spline->findBoolParam("capEnds"))         desc.latheParams.capEnds = *v;
+            if (auto v = obj.spline->findNumberParam("angle")) desc.latheParams.angleDeg = std::clamp(*v, 0.0, 360.0);
         } else if (obj.spline.has_value() && obj.spline->type == SplineShapeType::Sweep) {
             desc.kind = EntityKind::Sweep;
-            if (auto v = obj.spline->findNumberParam("scaleStart")) desc.sweepParams.scaleStart = *v;
-            if (auto v = obj.spline->findNumberParam("scaleEnd"))   desc.sweepParams.scaleEnd = *v;
-            if (auto v = obj.spline->findNumberParam("twistDeg"))   desc.sweepParams.twistDeg = *v;
-            if (auto v = obj.spline->findBoolParam("capEnds"))      desc.sweepParams.capEnds = *v;
-            if (auto s = obj.spline->findStringParam("movement"))   desc.sweepParams.parallelMovement = (*s == "parallel");
-            else desc.sweepParams.parallelMovement = false;
+            if (auto v = obj.spline->findStringParam("movement")) desc.sweepParams.parallelMovement = *v == "parallel";
         } else if (obj.spline.has_value() && obj.spline->type == SplineShapeType::Boolean) {
             desc.kind = EntityKind::Boolean;
             if (auto s = obj.spline->findStringParam("op")) {
@@ -2226,27 +2187,11 @@ bool importHashToSceneImpl(const HashDocument& doc,
             auto readNum = [&](const char* key, auto& destination) {
                 if (const auto* v = native->findKey(key)) destination = static_cast<std::remove_reference_t<decltype(destination)>>(v->asNumber());
             };
-            auto readBool = [&](const char* key, bool& destination) {
-                if (const auto* v = native->findKey(key)) destination = v->boolVal;
-            };
             if (kind == "camera" && desc.kind == EntityKind::Camera) {
                 readNum("fov", desc.cameraParams.fovDeg);
                 readNum("near", desc.cameraParams.nearClip);
                 readNum("far", desc.cameraParams.farClip);
                 if (const auto* v = native->findKey("projection")) desc.cameraParams.projection = v->strVal;
-            } else if (kind == "lathe" && desc.kind == EntityKind::Lathe) {
-                readNum("segments", desc.latheParams.segments);
-                readNum("axis", desc.latheParams.axis);
-                readNum("subdivPerCurve", desc.latheParams.subdivPerCurve);
-                readBool("capEnds", desc.latheParams.capEnds);
-            } else if (kind == "sweep" && desc.kind == EntityKind::Sweep) {
-                readNum("scaleStart", desc.sweepParams.scaleStart);
-                readNum("scaleEnd", desc.sweepParams.scaleEnd);
-                readNum("twistDeg", desc.sweepParams.twistDeg);
-                readNum("profileSubdiv", desc.sweepParams.profileSubdiv);
-                readNum("pathSubdiv", desc.sweepParams.pathSubdiv);
-                readBool("capEnds", desc.sweepParams.capEnds);
-                readBool("preserveProfilePivot", desc.sweepParams.preserveProfilePivot);
             } else if (kind == "light" && desc.kind == EntityKind::Light) {
                 if (const auto* rgb = native->findKey("rgb")) desc.lightParams.color = {
                     static_cast<f32>(rgb->arrayVal[0].asNumber()), static_cast<f32>(rgb->arrayVal[1].asNumber()), static_cast<f32>(rgb->arrayVal[2].asNumber())};
@@ -4179,28 +4124,15 @@ bool exportSceneToHash(const SceneStore& scene,
                 sb.params.push_back({"end fillet", ebv * sceneToMmScale});
                 sb.params.push_back({"start fillet type", std::string(ep->startBevelRound ? "round" : "flat")});
                 sb.params.push_back({"end fillet type", std::string(ep->endBevelRound ? "round" : "flat")});
-                sb.params.push_back({"startBevelRound", ep->startBevelRound});
-                sb.params.push_back({"endBevelRound", ep->endBevelRound});
-                sb.params.push_back({"bevelSegments", static_cast<f64>(ep->bevelSegments)});
                 sb.params.push_back({"start cap", ep->capStart});
                 sb.params.push_back({"end cap", ep->capEnd});
-                sb.params.push_back({"subdiv", static_cast<f64>(ep->subdivPerCurve)});
-                if (ep->hasCustomDir) {
-                    sb.params.push_back({"hasCustomDir", true});
-                    sb.params.push_back({"customDirX", ep->customDir.x});
-                    sb.params.push_back({"customDirY", ep->customDir.y});
-                    sb.params.push_back({"customDirZ", ep->customDir.z});
-                }
                 writeSplineBlob(sb);
             }
         } else if (kinds[i] == EntityKind::Lathe) {
             if (const cad::LatheParams* lp = scene.latheParams(eids[i])) {
                 SplineAuthoringBlob sb{};
                 sb.type = SplineShapeType::Lathe;
-                sb.params.push_back({"segments", static_cast<f64>(lp->segments)});
                 sb.params.push_back({"angle", lp->angleDeg});
-                sb.params.push_back({"axis", static_cast<f64>(lp->axis)});
-                sb.params.push_back({"capEnds", lp->capEnds});
                 writeSplineBlob(sb);
             }
         } else if (kinds[i] == EntityKind::Sweep) {
@@ -4208,10 +4140,6 @@ bool exportSceneToHash(const SceneStore& scene,
                 SplineAuthoringBlob sb{};
                 sb.type = SplineShapeType::Sweep;
                 sb.params.push_back({"movement", std::string(sp->parallelMovement ? "parallel" : "tangent")});
-                sb.params.push_back({"scaleStart", sp->scaleStart});
-                sb.params.push_back({"scaleEnd", sp->scaleEnd});
-                sb.params.push_back({"twistDeg", sp->twistDeg});
-                sb.params.push_back({"capEnds", sp->capEnds});
                 writeSplineBlob(sb);
             }
         } else if (kinds[i] == EntityKind::Boolean) {
@@ -4762,23 +4690,6 @@ bool exportSceneToHash(const SceneStore& scene,
                 if (camera->farClip != defaults.farClip) native.objectVal.emplace_back("far", makeDbl(camera->farClip));
                 if (camera->projection != defaults.projection) native.objectVal.emplace_back("projection", makeStr(camera->projection));
                 if (!native.objectVal.empty()) native.objectVal.emplace_back("kind", makeStr("camera"));
-            } else if (const auto* lathe = scene.latheParams(eids[i]); lathe && kinds[i] == EntityKind::Lathe) {
-                const cad::LatheParams defaults{};
-                if (lathe->segments != defaults.segments) native.objectVal.emplace_back("segments", makeDbl(lathe->segments));
-                if (lathe->axis != defaults.axis) native.objectVal.emplace_back("axis", makeDbl(lathe->axis));
-                if (lathe->subdivPerCurve != defaults.subdivPerCurve) native.objectVal.emplace_back("subdivPerCurve", makeDbl(lathe->subdivPerCurve));
-                if (lathe->capEnds != defaults.capEnds) native.objectVal.emplace_back("capEnds", makeBool(lathe->capEnds));
-                if (!native.objectVal.empty()) native.objectVal.emplace_back("kind", makeStr("lathe"));
-            } else if (const auto* sweep = scene.sweepParams(eids[i]); sweep && kinds[i] == EntityKind::Sweep) {
-                const cad::SweepParams defaults{};
-                if (sweep->scaleStart != defaults.scaleStart) native.objectVal.emplace_back("scaleStart", makeDbl(sweep->scaleStart));
-                if (sweep->scaleEnd != defaults.scaleEnd) native.objectVal.emplace_back("scaleEnd", makeDbl(sweep->scaleEnd));
-                if (sweep->twistDeg != defaults.twistDeg) native.objectVal.emplace_back("twistDeg", makeDbl(sweep->twistDeg));
-                if (sweep->profileSubdiv != defaults.profileSubdiv) native.objectVal.emplace_back("profileSubdiv", makeDbl(sweep->profileSubdiv));
-                if (sweep->pathSubdiv != defaults.pathSubdiv) native.objectVal.emplace_back("pathSubdiv", makeDbl(sweep->pathSubdiv));
-                if (sweep->capEnds != defaults.capEnds) native.objectVal.emplace_back("capEnds", makeBool(sweep->capEnds));
-                if (sweep->preserveProfilePivot != defaults.preserveProfilePivot) native.objectVal.emplace_back("preserveProfilePivot", makeBool(sweep->preserveProfilePivot));
-                if (!native.objectVal.empty()) native.objectVal.emplace_back("kind", makeStr("sweep"));
             } else if (const auto* light = scene.lightParams(eids[i]); light && isLight) {
                 const Vec3f kelvin = kelvinToLinearRgb(linearRgbToKelvin(light->color));
                 if (light->color.x != kelvin.x || light->color.y != kelvin.y || light->color.z != kelvin.z) {

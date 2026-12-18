@@ -9,6 +9,7 @@
 #include "editor/selection_tools.hpp"
 #include "editor/transform_gizmo.hpp"
 #include "geometry/cad_generators.hpp"
+#include "geometry/pwa_cage.hpp"
 #include "geometry/canonical_mesh.hpp"
 #include "geometry/frame_parametric.hpp"
 #include "geometry/gpu_geometry_generator.hpp"
@@ -2139,7 +2140,12 @@ static void testCadInteractiveSplinesAndGenerators(JobSystem& jobs) {
     editor::registerCoreSceneCommands(bus, sc);
     std::vector<CanonicalMesh> meshes;
 
-    auto rExt = bus.dispatch("cad.createExtrude", {{"depth", 1.2}, {"bevelSize", 0.04}});
+    EntityCreateDesc profile{};
+    profile.kind = EntityKind::Spline;
+    profile.splineData.cage = spline_edit::makeSplineWithHole(1.0, 0.42, 2);
+    const EntityId profileId = sc.createEntity(profile);
+    auto rExt = bus.dispatch("cad.createExtrude", {{"depth", 1.2}, {"bevelSize", 0.04},
+                                                   {"inputs", std::vector<EntityId>{profileId}}});
     CHECK(rExt.ok && rExt.affectedEntity.isValid(), "CommandBus cad.createExtrude succeeds");
     sc.evaluateHierarchy(jobs);
     std::vector<u32> rebuilt;
@@ -2155,11 +2161,20 @@ static void testCadInteractiveSplinesAndGenerators(JobSystem& jobs) {
     const f64 volAfter = cad::computeSignedMeshVolume(meshes[sc.meshIndices()[sc.toDense(extId)]]);
     CHECK(volAfter > volBefore * 1.85, "Doubling Extrude depth doubles live solid volume");
 
-    // Make Editable bakes generator into Mesh and disables source generator in 1 Undo!
-    auto rBake = bus.dispatch("scene.makeEditable", {{"entity", extId}});
-    CHECK(rBake.ok && sc.kinds()[sc.toDense(rBake.affectedEntity)] == EntityKind::Mesh, "Make Editable bakes Extrude to Mesh");
-    CHECK((sc.flags()[sc.toDense(extId)] & kEntityEnabled) == 0, "Baked Extrude generator disabled");
-    CHECK(sc.undo() && (sc.flags()[sc.toDense(extId)] & kEntityEnabled) != 0, "Undo restores Extrude generator");
+    const Guid128 profileGuid = sc.guids()[sc.toDense(profileId)];
+    const auto rBake = bus.dispatch("scene.makeEditable", {{"entity", extId}});
+    CHECK(rBake.ok && rBake.affectedEntity == extId && sc.kinds()[sc.toDense(extId)] == EntityKind::SplinePatch,
+          "Make Editable turns Extrude into a patch on the same owner");
+    CHECK(!sc.extrudeParams(extId) && !sc.findByGuid(profileGuid).isValid() && sc.childrenOf(extId).size() == 1,
+          "The generated cage replaces the original profile");
+    CHECK(sc.undo() && sc.extrudeParams(extId) && sc.extrudeParams(extId)->depth == 2.4 &&
+          sc.parentOf(sc.findByGuid(profileGuid)) == extId, "Undo restores Extrude, parameters and input");
+    CHECK(sc.redo() && sc.splinePatchParams(extId), "Redo restores editable patch");
+    CHECK(bus.dispatch("scene.makeEditable", {{"entity", extId}}).ok &&
+          sc.kinds()[sc.toDense(extId)] == EntityKind::Mesh && sc.childrenOf(extId).empty(),
+          "The second conversion bakes the same owner into a mesh");
+    CHECK(sc.undo() && sc.splinePatchParams(extId) && sc.childrenOf(extId).size() == 1,
+          "Undo polygon conversion restores child spline");
     std::printf("  CAD Splines & Generators verified: ExtrudeVol=%.2f->%.2f, SweepVol=%.2f\n", volBefore, volAfter, swpVol);
 }
 
@@ -2272,7 +2287,12 @@ static void testCadUvToolsAndAnimationHashRoundTrip(JobSystem& jobs) {
     editor::CommandBus bus;
     editor::registerCoreSceneCommands(bus, sc);
 
-    auto rExt = bus.dispatch("cad.createExtrude", {{"depth", 0.5}, {"bevelSize", 0.04}});
+    EntityCreateDesc profile{};
+    profile.kind = EntityKind::Spline;
+    profile.splineData.cage = spline_edit::makeSplineWithHole(1.0, 0.42, 2);
+    const EntityId profileId = sc.createEntity(profile);
+    auto rExt = bus.dispatch("cad.createExtrude", {{"depth", 0.5}, {"bevelSize", 0.04},
+                                                   {"inputs", std::vector<EntityId>{profileId}}});
     CHECK(rExt.ok, "Create Extrude for animation test");
     const EntityId extId = rExt.affectedEntity;
     sc.evaluateHierarchy(jobs);
@@ -9230,13 +9250,13 @@ static void testWave6Cat7To9Parity(JobSystem& jobs, const std::filesystem::path&
         const f64 vol2 = (extMi2 < ms.size()) ? std::abs(meshSignedVolume(ms[extMi2])) : 0.0;
         CHECK(vol1 > 0.0 && vol2 > vol1 * 1.8, "W6.3 OP-08.04 Extrude closed capped filleted solid updates live");
 
-        // Extrude Make Editable hides+disables generator and clones independent meshIndex
-        const u32 origExtMi = sc.meshIndices()[sc.toDense(ext.affectedEntity)];
+        const Mat4d priorPivot = sc.localPivots()[sc.toDense(ext.affectedEntity)];
         const auto extBaked = sc.bakeGeneratorToEntities(ext.affectedEntity, true);
-        CHECK(!extBaked.empty() && sc.kinds()[sc.toDense(extBaked[0])] == EntityKind::Mesh &&
-              sc.meshIndices()[sc.toDense(extBaked[0])] != origExtMi &&
-              (sc.flags()[sc.toDense(ext.affectedEntity)] & (kEntityEnabled | kEntityVisible)) == 0u,
-              "W6.3 OP-08.04 Extrude Make Editable clones independent mesh and hides+disables generator");
+        CHECK(extBaked.size() == 1 && extBaked[0] == ext.affectedEntity &&
+              sc.kinds()[sc.toDense(extBaked[0])] == EntityKind::SplinePatch && sc.childrenOf(extBaked[0]).size() == 1 &&
+              (sc.flags()[sc.toDense(ext.affectedEntity)] & kEntityEnabled) &&
+              std::memcmp(priorPivot.m, sc.localPivots()[sc.toDense(ext.affectedEntity)].m, sizeof(priorPivot.m)) == 0,
+              "W6.3 OP-08.04 Extrude conversion retains the enabled owner, child cage and pivot");
 
         // Extrude OPEN spline (arc ribbon wall!)
         CHECK(bus.dispatch("scene.new").ok, "W6.3 OP-08.04 clear for open extrude");
@@ -9269,6 +9289,7 @@ static void testWave6Cat7To9Parity(JobSystem& jobs, const std::filesystem::path&
         CHECK(bus.dispatch("scene.new").ok, "W6.3 OP-08.04 clear for sweep");
         const auto swProf = bus.dispatch("scene.create", {{"type", std::string("circle")}, {"params", std::string("{\"diameter\":30}")}});
         const auto swPath = bus.dispatch("scene.create", {{"type", std::string("helix")}, {"params", std::string("{\"turns\":1.5,\"start diameter\":120,\"end diameter\":120,\"pitch\":80}")}});
+        sc.clearSelection();
         const auto sw = bus.dispatch("cad.createSweep");
         CHECK(sw.ok && sc.sweepParams(sw.affectedEntity) && !sc.sweepParams(sw.affectedEntity)->parallelMovement,
               "W6.3 OP-08.04 Sweep defaults to tangent (parallelMovement == false)");
@@ -12915,6 +12936,39 @@ static void testWave4Dx12MultiQueueRetirementAndInPlaceMesh(JobSystem& jobs, con
 #endif
 
 static void testSharedPwaCore() {
+    {
+        SplineCageData section, path;
+        section.vertices = {{"v1", {}}, {"v2", {.002, 0, 0}}};
+        section.segments = {{"e1", 0, 1}};
+        path.vertices = {{"v1", {}}, {"v2", {0, .01, 0}}, {"v3", {.01, .01, 0}}};
+        path.segments = {{"e1", 0, 1}, {"e2", 1, 2}};
+        cad::CageGenerator gen{SplineShapeType::Sweep};
+        SplineCageData cage;
+        std::array inputs{section, path};
+        auto has = [&](f64 x, f64 y) {
+            return std::any_of(cage.vertices.begin(), cage.vertices.end(), [&](const auto& v) {
+                return std::abs(v.pos.x - x) < 1e-12 && std::abs(v.pos.y - y) < 1e-12;
+            });
+        };
+        for (int i = 0; i < 2; ++i) {
+            CHECK(cad::buildPwaCage(gen, inputs, cage) && cage.vertices.size() == 6 && cage.segments.size() == 7 &&
+                  cage.sourceCells.size() == 2 && has(.002, .008) && has(.01, .008), "PWA tangent Sweep miter in either input order");
+            std::swap(inputs[0], inputs[1]);
+        }
+        gen.sweep.parallelMovement = true;
+        CHECK(cad::buildPwaCage(gen, inputs, cage) && has(.002, .01) && has(.012, .01), "PWA parallel Sweep preserves frame");
+        gen.type = SplineShapeType::Lathe;
+        gen.lathe.angleDeg = 90;
+        gen.latheAxis = Mat4d::translation({-.005, 0, 0});
+        CHECK(cad::buildPwaCage(gen, {&path, 1}, cage) && has(-.005, .01), "Lathe uses the translated owner axis in mm");
+        gen.type = SplineShapeType::Extrude;
+        gen.extrude.depth = -.02;
+        const auto square = spline_edit::makeSquareSpline(.02, .01, 0, 2);
+        CanonicalMesh planar;
+        CHECK(cad::buildPwaCage(gen, {&square, 1}, cage, nullptr, &planar) && planar.indices.size() == 36 &&
+              std::abs(planar.bounds.min.z + .02) < 1e-7 && cad::computeSignedMeshVolume(planar) > 0,
+              "PWA planar Extrude emits outward-facing triangles for negative offsets");
+    }
     {
         SplineCageData cage;
         cage.vertices.resize(3);

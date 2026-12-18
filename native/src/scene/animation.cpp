@@ -251,10 +251,8 @@ RestoreAuthoring captureUnkeyedAuthoring(SceneStore& scene, Guid128 target,
         return captureParameterFields(scene, target, &SceneStore::plantParams, &SceneStore::setPlantParams, &plants::PlantParams::density);
     if (path == "lathe.angle")
         return captureParameterFields(scene, target, &SceneStore::latheParams, &SceneStore::setLatheParams, &cad::LatheParams::angleDeg);
-    if (path == "sweep.twist")
-        return captureParameterFields(scene, target, &SceneStore::sweepParams, &SceneStore::setSweepParams, &cad::SweepParams::twistDeg);
-    if (path == "sweep.scale")
-        return captureParameterFields(scene, target, &SceneStore::sweepParams, &SceneStore::setSweepParams, &cad::SweepParams::scaleEnd);
+    if (path == "extrude.startBevel")
+        return captureParameterFields(scene, target, &SceneStore::extrudeParams, &SceneStore::setExtrudeParams, &cad::ExtrudeParams::startBevelSize);
     if (path == "extrude.bevel")
         return captureParameterFields(scene, target, &SceneStore::extrudeParams, &SceneStore::setExtrudeParams,
                                       &cad::ExtrudeParams::bevelSize, &cad::ExtrudeParams::startBevelSize, &cad::ExtrudeParams::endBevelSize);
@@ -954,22 +952,15 @@ bool AnimationSystem::evaluateIntoScene(SceneStore& scene, f64 frame) {
                 }
             } else if (p == "lathe.angle") {
                 if (const cad::LatheParams* lp = scene.latheParams(eid)) {
-                    cad::LatheParams next = *lp; next.angleDeg = std::clamp(val, 1.0, 360.0);
+                    cad::LatheParams next = *lp; next.angleDeg = std::clamp(val, 0.0, 360.0);
                     scene.setLatheParams(eid, next, false);
                     anyMutated = true;
                 }
-            } else if (p == "sweep.twist" || p == "sweep.scale") {
-                if (const cad::SweepParams* sp = scene.sweepParams(eid)) {
-                    cad::SweepParams next = *sp;
-                    if (p == "sweep.twist") next.twistDeg = val;
-                    else                    next.scaleEnd = std::clamp(val, 0.05, 10.0);
-                    scene.setSweepParams(eid, next, false);
-                    anyMutated = true;
-                }
-            } else if (p == "extrude.depth" || p == "extrude.bevel" || p == "extrude.endBevel") {
+            } else if (p == "extrude.depth" || p == "extrude.bevel" || p == "extrude.startBevel" || p == "extrude.endBevel") {
                 if (const cad::ExtrudeParams* ep = scene.extrudeParams(eid)) {
                     cad::ExtrudeParams next = *ep;
                     if (p == "extrude.depth") next.depth = val;
+                    else if (p == "extrude.startBevel") next.startBevelSize = std::max(0.0, val);
                     else if (p == "extrude.endBevel") next.endBevelSize = std::max(0.0, val);
                     else { next.bevelSize = std::max(0.0, val); next.startBevelSize = next.endBevelSize = next.bevelSize; }
                     scene.setExtrudeParams(eid, next, false);
