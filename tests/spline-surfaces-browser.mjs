@@ -2543,6 +2543,55 @@ async function surfaceGridChecks(page){
     },patch.hash);
     check('Straight CAD rails need no knot table for twist refinement',
       straight.knots===0&&straight.count>4&&straight.finite,straight);
+    // Two straight edges meet opposite the two clustered angular chains.
+    // Reorder the cage so each corner can be the sparse one.
+    await call('scene.new');
+    const corner=await call('scene.create',{type:'spline_patch',params:{'auto lod':false}});
+    const sampleCorner=(turn,a,b)=>page.evaluate(async ({id,turn,a,b})=>{
+      const K=FrameSpline.K(),d=K.createSplineData(),h=13.60827634879543;
+      const points=[[100,0,0],[100,100,0],[149.71893645610234,100,100],[100,0,100]];
+      const v=points.map((_,i)=>K.addSplineVertex(d,points[(i+turn)%4]));
+      d.approximation={angle:a};
+      for(let i=0;i<4;i++){
+        const k=(i+turn)%4,q=K.addSplineSequence(d,false);
+        const key=K.addSplineSegment(d,q,v[i],v[(i+1)%4],k===2?[h,-2*h,h]:[0,0,0],k===1?[h,h,-2*h]:[0,0,0]);
+        d.segments[key].soft=k===1||k===2;
+        d.segments[key].approximation={angle:k===2?b:a};
+      }
+      const start=performance.now();
+      await frameAI.call('spline.replace',{id,data:d});
+      const {vertices:p,indices:ix}=await frameEngine.readGeometry(id);
+      const ms=performance.now()-start,fp=frameEngine.scene.meshes.find(m=>m.hashId===id).fastPatch;
+      const lod=fp.lods.get(fp.fullLod),edges=Array.from(lod.edgeSubdivs);
+      const adj=new Map(),dot=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+      let minQuality=1,maxTurn=0,folds=0,boundary=0,invalid=0;
+      for(let i=0;i<ix.length;i+=3){
+        const delta=(j,k)=>[0,1,2].map(t=>p[3*ix[i+j]+t]-p[3*ix[i+k]+t]);
+        const u=delta(1,0),v=delta(2,0),w=delta(2,1);
+        const n=[u[1]*v[2]-u[2]*v[1],u[2]*v[0]-u[0]*v[2],u[0]*v[1]-u[1]*v[0]];
+        const area2=Math.hypot(...n);
+        if(!(n[0]>0))folds++;
+        minQuality=Math.min(minQuality,2*Math.sqrt(3)*area2/(dot(u,u)+dot(v,v)+dot(w,w)));
+        for(let j=0;j<3;j++){
+          const x=ix[i+j],y=ix[i+(j+1)%3],key=Math.min(x,y)*p.length+Math.max(x,y),prev=adj.get(key);
+          if(!prev){adj.set(key,{x,n});boundary++;continue;}
+          if(prev.paired||prev.x===x)invalid++;
+          prev.paired=true;boundary--;
+          const cos=dot(prev.n,n)/(Math.hypot(...prev.n)*area2);
+          maxTurn=Math.max(maxTurn,Math.acos(Math.max(-1,Math.min(1,cos)))*180/Math.PI);
+        }
+      }
+      return {turn,edges,triangles:ix.length/3,folds,minQuality,maxTurn,boundary,invalid,ms,
+        disk:p.length/3-adj.size+ix.length/3===1};
+    },{id:corner.hash,turn,a,b});
+    for(const [turn,a,b] of [[0,10,10],[1,10,10],[2,5,5],[3,10,10],[0,5,15],[1,20,10]]){
+      const r=await sampleCorner(turn,a,b);
+      const perimeter=r.edges.reduce((s,x)=>s+x,0);
+      check('CAD graded corner '+turn+' at '+a+'/'+b+' degrees preserves winding and perimeter',
+        r.disk&&!r.folds&&!r.invalid&&r.boundary===perimeter&&r.edges.filter(n=>n===1).length===2&&r.ms<2000,r);
+      if(a===b)check('CAD grades the straight sides without long fans or sharp ridges at '+a+' degrees',
+        r.minQuality>(a===10?.22:.11)&&r.maxTurn<45&&r.triangles<(a===10?140:850)&&perimeter===(a===10?20:46),r);
+    }
     await call('scene.new');return {pass:true,checks};
   }catch(error){return {pass:false,checks,error:error.stack};}
 }
