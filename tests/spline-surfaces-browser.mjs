@@ -415,9 +415,11 @@ const {extrudeMixedChildrenChecks} = (() => {
   const saved=await call('scene.export',{includeData:true});await timed('HASH restores mixed children and independent outputs',()=>call('scene.open',{name:'mixed-extrude.hash',base64:saved.base64}),6000);check('HASH keeps ignored children and correct Extrude geometry',same(baseline,await mesh(parent.hash))&&(await state(cube.hash)).mesh.visible&&(await state(polygonCopy.hash)).mesh.visible&&(await state(child.hash)).mesh.visible&&!(await state(parent.hash)).buildError);
   await call('scene.new');await call('view.set',{index:2,single:true,mode:'object'});
   const stock=await call('scene.create',{type:'group'}),stockProfile=await profile(stock.hash),stockCube=await call('scene.create',{type:'cube',parent:stock.hash}),instance=await call('scene.create',{type:'instance',params:{object:stock.hash}}),generated=await timed('Extrude mixed group Instance',()=>call('scene.create',{type:'extrude',inputs:[instance.hash],params:{offset:21}}));
-  check('Mixed group Instance produces only spline extrusion',!generated.buildError&&Math.abs(Math.abs((await mesh(generated.hash)).signedVolume)-168000)<.01);
-  const flags=await page.evaluate(h=>({curves:frameEngine.scene.curveReplicas.filter(m=>m.hashId===h).map(m=>m.frameVisible),meshes:frameEngine.scene.meshes.filter(m=>m.hashId===h).map(m=>m.frameVisible)}),instance.hash);check('Only consumed curve occurrence is hidden, ignored mesh occurrence stays visible',flags.curves.length===1&&flags.curves[0]===false&&flags.meshes.length===1&&flags.meshes[0]===true,flags);
-  await timed('Edit spline source inside mixed group Instance',()=>call('spline.replace',{id:stockProfile.hash,data:rectangle(120,80)}));check('Instance source edits still rebuild dependent Extrude',Math.abs(Math.abs((await mesh(generated.hash)).signedVolume)-201600)<.01);const prior=await mesh(generated.hash);await call('scene.update',{id:stockCube.hash,params:{'size x':30}});check('Ignored Instance source mesh edit leaves extrusion unchanged',same(prior,await mesh(generated.hash)));
+  check('Group Instance does not expose descendants to Extrude',!generated.buildError&&!(await state(generated.hash)).mesh);
+  const flags=await page.evaluate(h=>({curves:frameEngine.scene.curveReplicas.filter(m=>m.hashId===h).map(m=>m.frameVisible),meshes:frameEngine.scene.meshes.filter(m=>m.hashId===h).map(m=>m.frameVisible)}),instance.hash);check('Ignored group retains both curve and mesh occurrences',flags.curves.length===1&&flags.curves[0]===true&&flags.meshes.length===1&&flags.meshes[0]===true,flags);
+  await call('scene.update',{id:instance.hash,params:{object:stockProfile.hash}});
+  check('Direct profile Instance supplies an Extrude input',Math.abs(Math.abs((await mesh(generated.hash)).signedVolume)-168000)<.01);
+  await timed('Edit spline source of direct Instance',()=>call('spline.replace',{id:stockProfile.hash,data:rectangle(120,80)}));check('Instance source edits still rebuild dependent Extrude',Math.abs(Math.abs((await mesh(generated.hash)).signedVolume)-201600)<.01);const prior=await mesh(generated.hash);await call('scene.update',{id:stockCube.hash,params:{'size x':30}});check('Ignored Instance source mesh edit leaves extrusion unchanged',same(prior,await mesh(generated.hash)));
   await call('scene.select',{ids:[generated.hash]});await call('view.set',{focusSelection:true});const frames=await timed('Render mixed native children',()=>call('diagnostics.frame',{frames:6}),5000);check('Mixed children meet native CPU and GPU frame budgets',frames.timestampQueries&&frames.frames.every(f=>f.cpuMs<35&&f.gpuMs>0&&f.gpuMs<80),frames);
   await call('scene.new');return {pass:true,checks,timings,frames};
  }catch(error){return {pass:false,checks,timings,error:error.stack};}
@@ -2406,6 +2408,84 @@ async function splineCursorZoomChecks(page) {
     return {pass:true,checks};
   }catch(error){return {pass:false,checks,error:error.stack};}
 }
+async function surfaceGridChecks(page){
+  const checks=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]);
+  const check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});assert.ok(pass,name+' '+JSON.stringify(detail));};
+  const inspect=id=>call('diagnostics.mesh',{id,geometry:true});
+  try{
+    await call('scene.new');
+    await call('view.set',{index:2,single:true,mode:'object',pivot:false});
+    const profile=await call('scene.create',{type:'spline'});
+    await call('spline.replace',{id:profile.hash,data:await page.evaluate(()=>{
+      const K=FrameSpline.K(),d=K.createSplineData(),q=K.addSplineSequence(d,true);
+      const v=[[20,0,0],[30,0,0],[30,30,0],[20,30,0]].map(x=>K.addSplineVertex(d,x));
+      for(let i=0;i<4;i++)K.addSplineSegment(d,q,v[i],v[(i+1)%4]);
+      return d;
+    })});
+    const lathe=await call('scene.create',{type:'lathe',inputs:[profile.hash]}),id=lathe.hash;
+    const initial=await inspect(id);
+    await call('view.set',{pivot:true});
+    await call('transform.set',{channel:'position',axis:0,value:10});
+    const moved=await inspect(id);
+    check('Lathe rotates around the translated local Y axis',initial.bounds.min[0]===-30&&moved.bounds.min[0]===-10&&moved.bounds.max[0]===30,moved.bounds);
+    await call('transform.set',{channel:'rotation',axis:2,value:20});
+    await call('view.set',{pivot:false});
+    const tilted=await inspect(id);
+    await call('spline.rebuild',{id});
+    check('Tilted Lathe axis survives a cold reconstruction',tilted.bounds.min[1]<-10&&tilted.positionsSHA256===(await inspect(id)).positionsSHA256,tilted.bounds);
+    await call('scene.new');
+    const group=await call('scene.create',{type:'group'});
+    await call('scene.create',{type:'circle',parent:group.hash});
+    for(const type of ['lathe','sweep','extrude']){
+      const instance=await call('scene.create',{type:'instance',params:{object:group.hash}});
+      const owner=await call('scene.create',{type,inputs:[instance.hash]});
+      const count=await page.evaluate(hash=>FrameSpline.generatorSources(nodes.find(n=>n.nativeHash===hash)).length,owner.hash);
+      check(type+' ignores nested group profiles',count===0&&!owner.mesh,count);
+    }
+    await call('scene.new');
+    const sphere=await call('scene.create',{type:'sphere'}),patch=await call('scene.convert',{id:sphere.hash});
+    const source=(await call('scene.inspect')).objects.find(n=>n.type==='spline').hash;
+    const data=(await call('spline.inspect',{id:source})).data;
+    const key=Object.keys(data.vertices).find(k=>data.vertices[k][1]>45);
+    await call('scene.select',{ids:[source],mode:'vertex',components:[key]});
+    await page.evaluate(hash=>selectRow(nodes.find(n=>n.nativeHash===hash).id),source);
+    await page.waitForFunction(()=>frameEngine.transformState?.position?.every(x=>Math.abs(x)<1e-6));
+    const jumps=await page.evaluate(async id=>{
+      const seen=[],listen=()=>{const p=frameEngine.transformState?.position;if(p?.some(x=>Math.abs(x)>1e-6))seen.push([...p]);};
+      addEventListener('frame-engine-transform',listen);
+      try{for(const angle of [4,15,1])await frameAI.call('scene.update',{id,params:{'angle approximation':angle}});}
+      finally{removeEventListener('frame-engine-transform',listen);}
+      return seen;
+    },source);
+    check('Browser selection keeps its pivot throughout approximation changes',!jumps.length,jumps);
+    data.vertices[key][1]=131.21;
+    await call('spline.replace',{id:source,data});
+    await call('scene.update',{id:source,params:{'angle approximation':1}});
+    const grid=async mode=>{
+      await call('scene.update',{id:patch.hash,params:{mode,subdivision:9,'auto lod':false}});
+      return page.evaluate(async id=>{
+        const {vertices:p,indices:ix}=await frameEngine.readGeometry(id);
+        const m=frameEngine.scene.meshes.find(m=>m.hashId===id),fp=m.fastPatch,lod=fp.lods.get(fp.fullLod);
+        let bad=0;
+        for(let j=0;j<ix.length;j+=3){
+          const a=3*ix[j],b=3*ix[j+1],c=3*ix[j+2];
+          const volume=p[a]*(p[b+1]*p[c+2]-p[b+2]*p[c+1])+p[a+1]*(p[b+2]*p[c]-p[b]*p[c+2])+p[a+2]*(p[b]*p[c+1]-p[b+1]*p[c]);
+          if(!(volume>0))bad++;
+        }
+        const edges=Array.from(lod.edgeSubdivs);
+        return {bad,faces:ix.length/3,edges};
+      },patch.hash);
+    };
+    const cad=await grid('cad'),organic=await grid('organic');
+    check('Unequal angular sides retain a filled triangular grid without folds',!cad.bad&&cad.faces>60000&&new Set(cad.edges).size>1,cad);
+    check('Organic rows follow subdivision independently of approximation',!organic.bad&&organic.faces===8*9*9&&organic.edges.every(n=>n===9),organic);
+    const original=await inspect(patch.hash);
+    await call('scene.update',{id:source,params:{'angle approximation':23}});
+    check('Organic vertex positions ignore CAD angle',(await inspect(patch.hash)).positionsSHA256===original.positionsSHA256);
+    await call('scene.new');return {pass:true,checks};
+  }catch(error){return {pass:false,checks,error:error.stack};}
+}
+
 async function symmetricSweepChecks(page){
   const checks=[],check=(name,ok,detail)=>{assert.ok(ok,name+' '+JSON.stringify(detail));checks.push({name,pass:true});};
   const call=(name,args={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]);
@@ -2643,6 +2723,17 @@ async function curvedTextSweepChecks(page) {
     check('Smooth input joints retain aligned tangents on every offset',alignment.count>0&&alignment.min>1-1e-8,alignment);
     const folded=rails.filter(r=>!(r.start>=0&&r.start<=1&&r.end>=0&&r.end<=1));
     check('Offset rails retain path accuracy without folding back',rails.length>0&&!folded.length&&rails.every(r=>r.subdiv<18),folded);
+    await page.evaluate(id=>{window.__sweepGrid=frameEngine.scene.meshes.find(m=>m.hashId===id).fastPatch.data.vertices;},id);
+    await call('scene.update',{id:profile.hash,params:{'angle approximation':5}});
+    const resampled=await inspect();
+    const reused=await page.evaluate(id=>{
+      const same=window.__sweepGrid===frameEngine.scene.meshes.find(m=>m.hashId===id).fastPatch.data.vertices;
+      delete window.__sweepGrid;return same;
+    },id);
+    check('Sweep reuses control points when only one input angle changes',reused&&first.triangles!==resampled.triangles);
+    await call('scene.update',{id:profile.hash,params:{'angle approximation':2}});
+    const back=await inspect();
+    check('Resampling restores both angular partitions exactly',back.positionsSHA256===first.positionsSHA256&&back.indicesSHA256===first.indicesSHA256);
     await call('scene.convert',{id});
     const share=await call('scene.share');
     const encoded=share.url.split('#scene=v1.')[1];
@@ -2663,6 +2754,7 @@ async function curvedTextSweepChecks(page) {
 
 export const splineSurfacesBrowserStages = [
   {id: "splineCursorZoom", run: splineCursorZoomChecks, isolated: true},
+  {id: "surfaceGrid", run: surfaceGridChecks, isolated: true},
   {id: "symmetricSweep", run: symmetricSweepChecks, isolated: true},
   {id: "incidentPatch", run: incidentPatchChecks, isolated: true},
   {id: "curvedTextSweep", run: curvedTextSweepChecks, isolated: true},
