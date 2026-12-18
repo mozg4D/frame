@@ -1,5 +1,7 @@
 #include "scene_store_internal.hpp"
 
+#include <cstring>
+
 namespace frame {
 
 using namespace store_detail;
