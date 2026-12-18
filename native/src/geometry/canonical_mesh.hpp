@@ -200,4 +200,18 @@ public:
     virtual bool generate(const GeneratorInputBlob& input, CanonicalMesh& outMesh) const = 0;
 };
 
+// Shared PWA + Native Cloner Surface Area-CDF & 32-bit LCG Surface Sampler
+bool computeSurfaceSampleAreas(const f32* posPtr, u32 vertCount,
+                               const u32* idxPtr, u32 triCount,
+                               const f64 cols9[9],
+                               f64& outTotalArea,
+                               f64* outCumAreas,
+                               const char** outError = nullptr);
+
+bool sampleSurfacePointsLcg(const f32* posPtr, u32 vertCount,
+                            const u32* idxPtr, const f64* cumAreas, u32 triCount,
+                            f64 totalArea, u32 count, u32 seed,
+                            f64* outSamples6,
+                            const char** outError = nullptr);
+
 } // namespace frame

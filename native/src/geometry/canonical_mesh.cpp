@@ -726,4 +726,96 @@ MeshletizedMesh buildMeshlets(const CanonicalMesh& mesh) {
     return out;
 }
 
+bool computeSurfaceSampleAreas(const f32* posPtr, u32 vertCount,
+                               const u32* idxPtr, u32 triCount,
+                               const f64 cols9[9],
+                               f64& outTotalArea,
+                               f64* outCumAreas,
+                               const char** outError) {
+    outTotalArea = 0.0;
+    if (!posPtr || !idxPtr || !cols9 || !outCumAreas || vertCount == 0u || triCount == 0u) {
+        if (outError) *outError = "Object Cloner needs a nondegenerate surface";
+        return false;
+    }
+    const f64 m0 = cols9[0], m1 = cols9[1], m2 = cols9[2];
+    const f64 m3 = cols9[3], m4 = cols9[4], m5 = cols9[5];
+    const f64 m6 = cols9[6], m7 = cols9[7], m8 = cols9[8];
+    f64 total = 0.0;
+    for (u32 f = 0; f < triCount; ++f) {
+        const u32 ia = idxPtr[f * 3u], ib = idxPtr[f * 3u + 1u], ic = idxPtr[f * 3u + 2u];
+        if (ia >= vertCount || ib >= vertCount || ic >= vertCount) {
+            if (outError) *outError = "Surface sampler index out of bounds";
+            return false;
+        }
+        const size_t a = static_cast<size_t>(ia) * 3u, b = static_cast<size_t>(ib) * 3u, c = static_cast<size_t>(ic) * 3u;
+        const f64 ax = posPtr[a], ay = posPtr[a + 1], az = posPtr[a + 2];
+        const f64 bx = posPtr[b], by = posPtr[b + 1], bz = posPtr[b + 2];
+        const f64 cx = posPtr[c], cy = posPtr[c + 1], cz = posPtr[c + 2];
+        const f64 ux = bx - ax, uy = by - ay, uz = bz - az;
+        const f64 vx = cx - ax, vy = cy - ay, vz = cz - az;
+        const f64 x = uy * vz - uz * vy, y = uz * vx - ux * vz, z = ux * vy - uy * vx;
+        const f64 tx = m0 * x + m3 * y + m6 * z;
+        const f64 ty = m1 * x + m4 * y + m7 * z;
+        const f64 tz = m2 * x + m5 * y + m8 * z;
+        total += std::sqrt(tx * tx + ty * ty + tz * tz);
+        outCumAreas[f] = total;
+    }
+    if (!(total > 0.0) || !std::isfinite(total)) {
+        if (outError) *outError = "Object Cloner needs a nondegenerate surface";
+        return false;
+    }
+    outTotalArea = total;
+    return true;
+}
+
+bool sampleSurfacePointsLcg(const f32* posPtr, u32 vertCount,
+                            const u32* idxPtr, const f64* cumAreas, u32 triCount,
+                            f64 totalArea, u32 count, u32 seed,
+                            f64* outSamples6,
+                            const char** outError) {
+    if (!posPtr || !idxPtr || !cumAreas || (!outSamples6 && count > 0u) ||
+        !std::isfinite(totalArea) || !(totalArea > 0.0) || triCount == 0u) {
+        if (outError) *outError = "Invalid surface sampling inputs";
+        return false;
+    }
+    auto nextRand = [&]() -> f64 {
+        seed = seed * 1664525u + 1013904223u;
+        return static_cast<f64>(seed) / 4294967296.0;
+    };
+    for (u32 i = 0; i < count; ++i) {
+        const f64 area = nextRand() * totalArea;
+        u32 lo = 0u, hi = triCount - 1u;
+        while (lo < hi) {
+            const u32 mid = (lo + hi) >> 1u;
+            if (cumAreas[mid] <= area) lo = mid + 1u;
+            else hi = mid;
+        }
+        const u32 ia = idxPtr[lo * 3u], ib = idxPtr[lo * 3u + 1u], ic = idxPtr[lo * 3u + 2u];
+        if (ia >= vertCount || ib >= vertCount || ic >= vertCount) {
+            if (outError) *outError = "Surface sampler index out of bounds";
+            return false;
+        }
+        const size_t a = static_cast<size_t>(ia) * 3u, b = static_cast<size_t>(ib) * 3u, c = static_cast<size_t>(ic) * 3u;
+        const f64 u = std::sqrt(nextRand());
+        const f64 v = nextRand();
+        const f64 w0 = 1.0 - u, w1 = u * (1.0 - v), w2 = u * v;
+        const f64 ax = posPtr[a], ay = posPtr[a + 1], az = posPtr[a + 2];
+        const f64 bx = posPtr[b], by = posPtr[b + 1], bz = posPtr[b + 2];
+        const f64 cx = posPtr[c], cy = posPtr[c + 1], cz = posPtr[c + 2];
+        const f64 ux = bx - ax, uy = by - ay, uz = bz - az;
+        const f64 vx = cx - ax, vy = cy - ay, vz = cz - az;
+        const f64 nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+        const f64 len = std::sqrt(nx * nx + ny * ny + nz * nz);
+        const f64 invLen = len > 0.0 ? (1.0 / len) : 0.0;
+        const size_t o = static_cast<size_t>(i) * 6u;
+        outSamples6[o + 0] = ax * w0 + bx * w1 + cx * w2;
+        outSamples6[o + 1] = ay * w0 + by * w1 + cy * w2;
+        outSamples6[o + 2] = az * w0 + bz * w1 + cz * w2;
+        outSamples6[o + 3] = len > 0.0 ? (nx * invLen) : 0.0;
+        outSamples6[o + 4] = len > 0.0 ? (ny * invLen) : 1.0;
+        outSamples6[o + 5] = len > 0.0 ? (nz * invLen) : 0.0;
+    }
+    return true;
+}
+
 } // namespace frame

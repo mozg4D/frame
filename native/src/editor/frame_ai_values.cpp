@@ -1061,3 +1061,48 @@ f64 pointTriangleDistSq(Vec3d p, Vec3d a, Vec3d b, Vec3d c, Vec3d& outClosest) {
 }
 
 } // namespace frame::editor::ai_detail
+
+namespace frame::editor {
+
+std::string canonicalObjectType(const SceneStore& scene, EntityId id) {
+    if (!scene.isAlive(id)) return "group";
+    if (auto plugin = ai_detail::pluginAuthoring(scene, id)) {
+        const auto& type = plugin->findKey("type")->strVal;
+        if (!type.empty() && !plugin->findKey("id")->strVal.empty()) return type;
+    }
+    const u32 slot = scene.toDense(id);
+    const auto k = scene.kinds()[slot];
+    switch (k) {
+    case EntityKind::Group:       return "group";
+    case EntityKind::Mesh:        return "mesh";
+    case EntityKind::Instance:    return "instance";
+    case EntityKind::Symmetry:    return "symmetry";
+    case EntityKind::Cloner:      return "cloner";
+    case EntityKind::Light: {
+        const auto* light = scene.lightParams(id);
+        return light && light->kind == LightKind::Point ? "point" : "infinite";
+    }
+    case EntityKind::Camera:      return "render";
+    case EntityKind::Target:      return "target";
+    case EntityKind::Spline:      return "spline";
+    case EntityKind::SplinePatch: return "spline_patch";
+    case EntityKind::Extrude:     return "extrude";
+    case EntityKind::Lathe:       return "lathe";
+    case EntityKind::Sweep:       return "sweep";
+    case EntityKind::Boolean:     return "boolean";
+    case EntityKind::Unite:       return "unite";
+    case EntityKind::ParamSolid:
+        if (const auto* desc = scene.paramSolidDesc(id)) return splineShapeTypeName(desc->shape);
+        return "cube";
+    case EntityKind::ParamSpline:
+        if (const auto* desc = scene.paramSplineDesc(id)) return splineShapeTypeName(desc->shape);
+        return "circle";
+    case EntityKind::Plant:       return "tree";
+    case EntityKind::StockAsset:
+        if (const auto* asset = scene.stockAssetParams(id); asset && !asset->kind.empty()) return asset->kind;
+        return "car";
+    }
+    return "group";
+}
+
+} // namespace frame::editor

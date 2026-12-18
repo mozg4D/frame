@@ -165,6 +165,19 @@ struct alignas(8) WasmDeleteResultHeader {
 };
 static_assert(sizeof(WasmDeleteResultHeader) == 32);
 
+// Unified Polygon Kernel edit result (delete, addPoint, closeHole, bridge, lineCut)
+struct alignas(8) WasmPolyEditHeader {
+    uint32_t vertexCount;
+    uint32_t triCount;
+    uint32_t flags;          // bit0=unchanged, bit1=interactiveNoOp, bit2=hasCreatedVertex
+    int32_t  createdVertex;  // >= 0 when flags & 4, else -1
+    uint32_t verticesPtr;    // f32[vertexCount * 3]
+    uint32_t indicesPtr;     // u32[triCount * 3]
+    uint32_t uvPtr;          // f32[triCount * 6] (0 if no input uv)
+    uint32_t sourceFacesPtr; // i32[triCount]
+};
+static_assert(sizeof(WasmPolyEditHeader) == 32);
+
 // FastPatch unique-edge / wire-mask / line-stream pack result
 struct alignas(8) WasmFastPatchWireHeader {
     uint32_t uniqueEdges;
@@ -180,7 +193,7 @@ struct alignas(8) WasmFastPatchWireHeader {
 };
 static_assert(sizeof(WasmFastPatchWireHeader) == 40);
 
-// Zero-copy Web-contract mesh importer result (PLY / VTK / OBJ)
+// Zero-copy Web-contract mesh importer result (PLY / VTK / OBJ / STL)
 struct alignas(8) WasmParsedMeshHeader {
     uint32_t vertexCount;
     uint32_t triCount;
@@ -192,6 +205,22 @@ struct alignas(8) WasmParsedMeshHeader {
     uint32_t pad;
 };
 static_assert(sizeof(WasmParsedMeshHeader) == 32);
+
+// Direct WebGPU-layout procedural plant result (FramePlants.makePlant)
+struct alignas(8) WasmWebPlantHeader {
+    uint32_t vertexCount;
+    uint32_t triCount;
+    uint32_t woodTriCount;
+    uint32_t previewFloatCount;
+    uint32_t flags;          // bit0 = empty, bit1 = hasPreview
+    uint32_t verticesPtr;    // f32[vertexCount * 3]
+    uint32_t indicesPtr;     // u32[triCount * 3]
+    uint32_t uvPtr;          // f32[triCount * 6]
+    uint32_t previewPtr;     // f32[previewFloatCount]
+    uint32_t pad;
+    double   diameter;
+};
+static_assert(sizeof(WasmWebPlantHeader) == 48);
 
 // Internal shared helpers between wasm_geometry_api.cpp, wasm_core_io_api.cpp and wasm_web_accel_api.cpp
 void setLastError(std::string msg);

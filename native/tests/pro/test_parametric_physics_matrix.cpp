@@ -1288,10 +1288,10 @@ void testPhysics(Suite& s) {
     constexpr double dt=1.0/60.0;
     for(double stiffness:{.5,.95,1.0})for(double damping:{.8,.985,1.0})for(double follow:{0.0,.06}) {
         const std::string id="XPBD rope9, x=i*.2,y=2,z=.03*sin(pi*i/8), pins=0/8, masses=.5/1/2, frames=300, dt=1/60, stretch="+num(stiffness)
-            +", damping="+num(damping)+", follow="+num(follow)+", bend=.35, iterations=12, gravity=(0,-9.81,0), ground=off";
+            +", velocity retention="+num(damping)+", follow="+num(follow)+", bend=.35, iterations=12, gravity=(0,-9.81,0), ground=off";
         if(!s.begin("physics",id,mpPhysicsSource))continue;
         const auto rest=mpRope();auto a=rest,b=rest;
-        SplinePhysicsTag ta;ta.enabled=true;ta.gravity={0,-9.81,0};ta.damping=damping;ta.iterations=12;
+        SplinePhysicsTag ta;ta.enabled=true;ta.gravity={0,-9.81,0};ta.damping=1.0-damping;ta.iterations=12;
         ta.stretchStiff=stiffness;ta.bendStiff=.35;ta.followStiff=follow;ta.hasGroundY=false;
         ta.vertexMasses.resize(rest.vertices.size());
         for(size_t i=0;i<rest.vertices.size();++i)ta.vertexMasses[i]=(i==0||i+1==rest.vertices.size())?0:std::array<double,3>{.5,1,2}[i%3];
@@ -1325,9 +1325,18 @@ void testPhysics(Suite& s) {
         s.check(m.deterministic,"every frame and previous-state component byte-identical","first difference frame="+std::to_string(m.firstDifferenceFrame),"none");
         s.check(std::isfinite(m.pinDrift)&&m.pinDrift<1e-9,"pinned vertex drift",
                 "max="+num(m.pinDrift)+", frame="+std::to_string(m.pinFrame)+", vertex="+std::to_string(m.pinVertex),"<1e-9");
-        // Explicit acceptance envelope, not a purported exact XPBD solution.
-        s.check(std::isfinite(m.stretch)&&m.stretch<=.25,"edge stretch bounded across trajectory",
-                "max abs(length/rest-1)="+num(m.stretch)+", ratio range=["+num(m.minRatio)+","+num(m.maxRatio)+"], frame="+std::to_string(m.stretchFrame)+", edge="+std::to_string(m.stretchEdge),"<=0.25 for this rope/settings matrix");
+        // Peak relative stretch measured by FrameSplinePhysics.stepNode over the
+        // same 300 frames in mm. Columns are velocity retention .8, .985, 1.
+        constexpr double reference[3][3][2] = {
+            {{.13786715949,.00027992678},{.32664134254,.00039327530},{.36611891886,.00040393359}},
+            {{.03277391695,.00013516177},{.06686000202,.00018670285},{.07271452643,.00019161232}},
+            {{.00818944889,.00018208711},{.01341328271,.00024897056},{.01401074946,.00025508360}}
+        };
+        const double peak=reference[stiffness==.5?0:stiffness==.95?1:2][damping==.8?0:damping==.985?1:2][follow>0];
+        // PWA samples Float32 positions in mm. Allow for rounding both ends of
+        // a 200 mm edge near 2000 mm against native Float64 positions in metres.
+        s.check(std::isfinite(m.stretch)&&std::abs(m.stretch-peak)<1e-6,"peak edge stretch matches PWA",
+                "max abs(length/rest-1)="+num(m.stretch)+", frame="+std::to_string(m.stretchFrame)+", edge="+std::to_string(m.stretchEdge),num(peak));
         s.check(a.vertices[4].pos.y<rest.vertices[4].pos.y-1e-6,"free vertices respond to gravity",num(a.vertices[4].pos.y),"<1.999999");
         // resetFromCage is a const-input recapture operation. Verify its actual
         // contract using the saved initial cage; visible reset is tested below.
@@ -1338,9 +1347,9 @@ void testPhysics(Suite& s) {
     }
 
     for(double damping:{.8,.985,1.0}) {
-        if(!s.begin("physics","XPBD rigid pendulum, rest=(0,2,0)/(1,2,0), pin0, mass1=1, frames=300, dt=1/60, stiffness=1, bend=follow=0, iterations=1, damping="+num(damping)+", ground=off",mpPhysicsSource))continue;
+        if(!s.begin("physics","XPBD rigid pendulum, rest=(0,2,0)/(1,2,0), pin0, mass1=1, frames=300, dt=1/60, stiffness=1, bend=follow=0, iterations=1, velocity retention="+num(damping)+", ground=off",mpPhysicsSource))continue;
         const auto rest=mpPendulum();auto a=rest,b=rest;
-        SplinePhysicsTag ta;ta.enabled=true;ta.vertexMasses={0,1};ta.stretchStiff=1;ta.bendStiff=0;ta.followStiff=0;ta.iterations=1;ta.damping=damping;ta.hasGroundY=false;
+        SplinePhysicsTag ta;ta.enabled=true;ta.vertexMasses={0,1};ta.stretchStiff=1;ta.bendStiff=0;ta.followStiff=0;ta.iterations=1;ta.damping=1.0-damping;ta.hasGroundY=false;
         ta.resetFromCage(rest);auto tb=ta;
         bool ok=true,deterministic=true,finiteValues=true;double radialError=0,pinDrift=0;size_t worstFrame=0;
         for(size_t frame=1;frame<=300;++frame) {
@@ -1358,9 +1367,9 @@ void testPhysics(Suite& s) {
                 "max radius error="+num(radialError)+", frame="+std::to_string(worstFrame),"<=1e-12 for radius 1");
     }
 
-    if(s.begin("physics","XPBD analytic freefall, rest=(0,2,0)/(1,2,0), pin0, masses1vs4, frames=300, dt=1/60, gravity=(0,-9.81,0), stretch=bend=follow=0, damping=1, ground=off",mpPhysicsSource)) {
+    if(s.begin("physics","XPBD analytic freefall, rest=(0,2,0)/(1,2,0), pin0, masses1vs4, frames=300, dt=1/60, gravity=(0,-9.81,0), stretch=bend=follow=0, damping=0, ground=off",mpPhysicsSource)) {
         const auto rest=mpPendulum();auto a=rest,b=rest;
-        SplinePhysicsTag ta;ta.enabled=true;ta.vertexMasses={0,1};ta.stretchStiff=0;ta.bendStiff=0;ta.followStiff=0;ta.damping=1;ta.hasGroundY=false;ta.iterations=1;
+        SplinePhysicsTag ta;ta.enabled=true;ta.vertexMasses={0,1};ta.stretchStiff=0;ta.bendStiff=0;ta.followStiff=0;ta.damping=0;ta.hasGroundY=false;ta.iterations=1;
         ta.resetFromCage(rest);auto tb=ta;tb.vertexMasses[1]=4;
         bool calls=true,finiteValues=true,massIndependent=true;double error=0,pinDrift=0;size_t worstFrame=0;Vec3d actualWorst{},expectedWorst{};
         for(size_t frame=1;frame<=300;++frame) {
@@ -1385,7 +1394,7 @@ void testPhysics(Suite& s) {
         const auto rest=mpPendulum();
         EntityCreateDesc desc;desc.name="Reset pendulum";desc.kind=EntityKind::Spline;desc.splineData.cage=rest;
         const EntityId id=scene.createEntity(desc);
-        auto& tag=scene.ensurePhysicsTag(id);tag.enabled=true;tag.vertexMasses={0,1};tag.stretchStiff=1;tag.bendStiff=0;tag.followStiff=0;tag.damping=.985;tag.hasGroundY=false;tag.iterations=1;
+        auto& tag=scene.ensurePhysicsTag(id);tag.enabled=true;tag.vertexMasses={0,1};tag.stretchStiff=1;tag.bendStiff=0;tag.followStiff=0;tag.damping=.015;tag.hasGroundY=false;tag.iterations=1;
         tag.resetFromCage(rest);
         auto* data=scene.splineDataMut(id);
         if(s.check(data!=nullptr,"scene owns editable spline cage")) {

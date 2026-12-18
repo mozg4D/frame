@@ -291,6 +291,54 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
     await call('scene.export.release',{id});
   });
 
+  add('physics/config-and-hash','physics',async()=>{
+    const owner=await create('square','Dynamic cage');
+    await call('scene.convert',{id:owner.hash});
+    const id=owner.hash,read=()=>call('physics.inspect',{id});
+    await call('physics.configure',{id,enabled:true});
+    const initial=await read();
+    check('default mass pins every vertex',initial.vertexCount>0&&initial.pinnedVertices===initial.vertexCount&&initial.config.defaultMass===0,initial);
+    check('PWA solver defaults are preserved',initial.config.substeps===4&&initial.config.groundY===null&&initial.config.damping===.04&&initial.config.stiffness===.9&&initial.config.bendStiffness===.25&&initial.config.followStiffness===0,initial);
+    const gravity=[50,-9810,20];
+    await call('physics.configure',{id,defaultMass:2,damping:.85,gravity,substeps:8});
+    const verify=async()=>{
+      const state=await read();
+      check('no implicit first-vertex pin',state.dynamicVertices===state.vertexCount&&state.dynamicVertices>0,state);
+      check('high damping and mm/s² gravity survive',state.config.damping===.85&&state.config.substeps===8&&closeVector(state.config.gravity,gravity),state);
+    };
+    await verify();
+    await rejected('physics.configure',{id,damping:1.1});
+    await verify();
+    await roundtrip();
+    await verify();
+    const vertex=Object.keys((await call('spline.inspect',{id})).data.vertices)[0];
+    await call('physics.setMasses',{id,masses:{[vertex]:0}});
+    const verifyPin=async()=>{
+      const state=await read();
+      check('a single named pin overrides defaultMass',state.pinnedVertices===1&&state.config.masses[vertex]===0,state);
+    };
+    await verifyPin();
+    await rejected('physics.setMasses',{id,replace:true,masses:{unknownVertex:1}});
+    await verifyPin();
+    await roundtrip();
+    await verifyPin();
+    await call('physics.setMasses',{id,replace:true,masses:{}});
+    await verify();
+  });
+
+  add('generator/direct-profile-and-types','generators',async()=>{
+    const owner=await create('extrude','Only direct profiles');
+    const group=await create('group','Nested profiles',{parent:owner.hash});
+    const profile=await create('square','Profile',{parent:group.hash});
+    check('scene.inspect reports PWA object types',owner.type==='extrude'&&group.type==='group'&&profile.type==='square',
+      [owner.type,group.type,profile.type]);
+    check('a grouped profile contributes no triangles',!((await object(owner.hash)).mesh?.triangles>0));
+    await call('scene.update',{id:profile.hash,parent:owner.hash});
+    check('a direct profile builds the surface',(await object(owner.hash)).mesh?.triangles>0);
+    await history('undo');
+    check('undoing the reparent clears the surface',!((await object(owner.hash)).mesh?.triangles>0));
+  });
+
   for(const generator of ['extrude','lathe','sweep'])for(const profileType of ['square','circle'])for(const nested of [false,true]){
     add(`generator/${generator}/${profileType}/nested=${nested}`,'generators',async()=>{
       const parent=nested?await create('group','Generator parent'):null;

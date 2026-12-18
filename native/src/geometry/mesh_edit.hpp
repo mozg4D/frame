@@ -5,6 +5,7 @@
 #include "geometry/canonical_mesh.hpp"
 
 #include <span>
+#include <string>
 #include <vector>
 
 namespace frame::mesh_edit {
@@ -302,5 +303,114 @@ bool assignMaterialToFaces(CanonicalMesh& mesh,
 // Frame Ctrl+Drag polygon copy: duplicates complete selected triangles only (preserving UVs & K.faces)
 // and updates `sel.faces` to the newly created detached faces. Returns number of copied triangles.
 u32 duplicateSelectedFaces(CanonicalMesh& mesh, ComponentSelection& sel);
+
+// =============================================================================
+// Unified PWA / WASM Polygon Kernel (1:1 Float64 topology & UV parity with FramePolygonKernel)
+// =============================================================================
+namespace web_poly {
+
+struct PolyEditOutput {
+    std::vector<f32> vertices;
+    std::vector<u32> indices;
+    std::vector<f32> uv;
+    std::vector<i32> sourceFaces;
+    u32              vertexCount      = 0;
+    u32              triCount         = 0;
+    bool             unchanged        = false;
+    bool             interactiveNoOp  = false;
+    bool             hasCreatedVertex = false;
+    i32              createdVertex    = -1;
+};
+
+struct LoopOrBoundaryOutput {
+    std::vector<u32> vertices;
+    bool             found  = false;
+    bool             closed = false;
+};
+
+struct VisibleLineRun {
+    u32 segment = 0; // 1-based polyline segment index
+    u32 face    = 0; // 0-based source face index
+    f64 ax      = 0.0;
+    f64 ay      = 0.0;
+    f64 bx      = 0.0;
+    f64 by      = 0.0;
+    f64 start   = 0.0;
+    f64 end     = 0.0;
+    f64 step    = 0.0;
+};
+
+struct ProjectionParams {
+    f64  matrix[12]{};
+    f64  rect[4]{};
+    f64  offset[3]{};
+    bool orthographic = false;
+    f64  zoom         = 1.0;
+    f64  focal        = 1.0;
+};
+
+bool softSelectionWeights(const f32* posPtr, u32 vertCount,
+                          const u32* idxPtr, u32 idxCount,
+                          const u32* seedsPtr, u32 seedCount,
+                          f64 radius, const f64* mat16Ptr,
+                          std::vector<f32>& outWeights,
+                          std::string& outError);
+
+bool deleteComponents(const f32* posPtr, u32 vertCount,
+                      const u32* idxPtr, u32 idxCount,
+                      const f32* uvPtr, u32 uvFloatCount,
+                      u32 mode, const u32* removeIdsPtr, u32 removeCount,
+                      PolyEditOutput& out,
+                      std::string& outError);
+
+bool availability(const f32* posPtr, u32 vertCount,
+                  const u32* idxPtr, u32 idxCount,
+                  bool& outCloseHole, bool& outBridge,
+                  std::string& outError);
+
+bool loopOrBoundary(const f32* posPtr, u32 vertCount,
+                    const u32* idxPtr, u32 idxCount,
+                    bool isLoop, u32 targetKind, u32 targetA, u32 targetB,
+                    LoopOrBoundaryOutput& out,
+                    std::string& outError);
+
+bool addPoint(const f32* posPtr, u32 vertCount,
+              const u32* idxPtr, u32 idxCount,
+              const f32* uvPtr, u32 uvFloatCount,
+              bool isEdge, u32 targetA, u32 targetB,
+              f64 param0, f64 param1, f64 param2,
+              PolyEditOutput& out,
+              std::string& outError);
+
+bool closeHole(const f32* posPtr, u32 vertCount,
+               const u32* idxPtr, u32 idxCount,
+               const f32* uvPtr, u32 uvFloatCount,
+               u32 flags, u32 targetA, u32 targetB,
+               const u32* selEdgesPtr, u32 selEdgePairCount,
+               const u32* selVertsPtr, u32 selVertCount,
+               const u32* selFacesPtr, u32 selFaceCount,
+               PolyEditOutput& out,
+               std::string& outError);
+
+bool bridge(const f32* posPtr, u32 vertCount,
+            const u32* idxPtr, u32 idxCount,
+            const f32* uvPtr, u32 uvFloatCount,
+            const u32* edgesPtr, u32 edgePairCount, bool hasExplicitEdges,
+            PolyEditOutput& out,
+            std::string& outError);
+
+bool lineCut(const f32* posPtr, u32 vertCount,
+             const u32* idxPtr, u32 idxCount,
+             const f32* uvPtr, u32 uvFloatCount,
+             const ProjectionParams* proj,
+             const f64* screenPtr, u32 screenFloatCount,
+             const f64* linePtr, u32 linePointCount,
+             bool hasVisibleLines, const VisibleLineRun* visRunsPtr, u32 visRunCount,
+             const u32* cutFacesPtr, u32 cutFaceCount,
+             const u32* cutEdgesPtr, u32 cutEdgePairCount,
+             PolyEditOutput& out,
+             std::string& outError);
+
+} // namespace web_poly
 
 } // namespace frame::mesh_edit

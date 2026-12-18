@@ -355,8 +355,8 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                         }
                     }
                     if (const SimpleJson* dm = pObj.find("defaultMass")) {
-                        if (dm->k != SimpleJson::K::Num || !std::isfinite(dm->n) || dm->n <= 0.0) {
-                            return {false, "defaultMass must be > 0"};
+                        if (dm->k != SimpleJson::K::Num || !std::isfinite(dm->n) || dm->n < 0.0) {
+                            return {false, "defaultMass must be >= 0"};
                         }
                     }
                 } else if (k == "curvature") {
@@ -430,12 +430,13 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                         }
                         if (const SimpleJson* mv = pObj.find("defaultMass"); mv && mv->k == SimpleJson::K::Num) {
                             pt.vertexMass = mv->n;
+                            if (const auto* data = scene.splineData(scene.resolveSplineSource(id))) pt.syncNamedMasses(data->cage);
                         }
                         if (const SimpleJson* iv = pObj.find("substeps"); iv && iv->k == SimpleJson::K::Num) {
-                            pt.iterations = static_cast<u32>(std::clamp(std::lround(iv->n), 1l, 64l));
+                            pt.iterations = static_cast<u32>(std::clamp(std::lround(iv->n), 1l, 32l));
                         }
                         if (const SimpleJson* gv = pObj.find("gravity"); gv && gv->k == SimpleJson::K::Arr && gv->a.size() == 3u) {
-                            pt.gravity = {gv->a[0].n, gv->a[1].n, gv->a[2].n};
+                            pt.gravity = Vec3d{gv->a[0].n, gv->a[1].n, gv->a[2].n} * 0.001;
                         }
                     }
                 } else if (k == "curvature") {
@@ -869,16 +870,21 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
             const u32 vCount = (splineSrc.isValid() && scene.splineData(splineSrc))
                                    ? static_cast<u32>(scene.splineData(splineSrc)->cage.vertices.size())
                                    : static_cast<u32>(pt->restPos.size());
+            const auto config = frameValueJson(hash::physicsConfig(scene, id, *pt, 1000.0));
+            if (!config) return {false, "Invalid physics configuration"};
+            u32 dynamic = 0;
+            for (u32 i = 0; i < vCount; ++i)
+                dynamic += (i < pt->vertexMasses.size() ? pt->vertexMasses[i] : pt->vertexMass) > 1e-9;
             std::ostringstream oss;
-            oss << "{\"version\":" << pt->version
+            oss << "{\"config\":" << *config << ",\"version\":" << pt->version
                 << ",\"enabled\":" << (pt->enabled ? "true" : "false")
                 << ",\"initialized\":" << (pt->initialized ? "true" : "false")
                 << ",\"particles\":" << pt->restPos.size()
                 << ",\"vertexCount\":" << vCount
-                << ",\"dynamicVertices\":" << pt->lastDynamicVerts
-                << ",\"pinnedVertices\":" << pt->lastPinnedVerts
+                << ",\"dynamicVertices\":" << dynamic
+                << ",\"pinnedVertices\":" << (vCount - dynamic)
                 << ",\"step\":" << pt->simStep
-                << ",\"kineticEnergy\":" << pt->lastKinetic
+                << ",\"kineticEnergy\":" << (pt->lastKinetic * 1e6)
                 << ",\"maxDisplacement\":" << (pt->lastMaxDisp * 1000.0)
                 << ",\"substeps\":" << pt->iterations
                 << ",\"defaultMass\":" << pt->vertexMass
@@ -890,7 +896,7 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
             if (pt->hasGroundY) oss << (pt->groundY * 1000.0);
             else oss << "null";
             oss << ",\"colliders\":" << (pt->colliders.size() + pt->colliderEntityGuids.size())
-                << ",\"gravity\":[" << pt->gravity.x << "," << pt->gravity.y << "," << pt->gravity.z << "]}";
+                << ",\"gravity\":[" << pt->gravity.x * 1000.0 << "," << pt->gravity.y * 1000.0 << "," << pt->gravity.z * 1000.0 << "]}";
             return {true, oss.str(), id};
         });
 
@@ -943,6 +949,20 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                     parsedMasses.emplace_back(mk, mv.n);
                 }
             }
+            const EntityId splineSrc = scene.resolveSplineSource(id);
+            const auto* sd = splineSrc.isValid() ? scene.splineData(splineSrc) : nullptr;
+            if (!sd) return {false, "Physics requires a spline cage"};
+            if (!parsedMasses.empty()) {
+                std::unordered_set<std::string> ids;
+                ids.reserve(sd->cage.vertices.size());
+                for (size_t vi = 0; vi < sd->cage.vertices.size(); ++vi) {
+                    const auto& key = sd->cage.vertices[vi].id;
+                    ids.emplace(key.empty() ? "v" + std::to_string(vi) : key);
+                }
+                for (const auto& [key, mass] : parsedMasses) {
+                    if (!ids.contains(key)) return {false, "Unknown spline vertex: " + key};
+                }
+            }
             const Guid128 targetGuid = scene.guids()[scene.toDense(id)];
             const std::optional<SplinePhysicsTag> beforeTag = scene.physicsTag(id) ? std::optional<SplinePhysicsTag>(*scene.physicsTag(id)) : std::nullopt;
 
@@ -952,26 +972,17 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 pt.namedMasses.clear();
                 pt.vertexMasses.clear();
             }
-            const EntityId splineSrc = scene.resolveSplineSource(id);
-            const auto* sd = splineSrc.isValid() ? scene.splineData(splineSrc) : nullptr;
             if (!parsedMasses.empty()) {
+                std::unordered_map<std::string, size_t> byId;
+                byId.reserve(pt.namedMasses.size() + parsedMasses.size());
+                for (size_t i = 0; i < pt.namedMasses.size(); ++i) byId.emplace(pt.namedMasses[i].first, i);
                 for (const auto& [key, mv] : parsedMasses) {
-                    bool updatedNamed = false;
-                    for (auto& kv : pt.namedMasses) {
-                        if (kv.first == key) { kv.second = mv; updatedNamed = true; break; }
-                    }
-                    if (!updatedNamed) pt.namedMasses.emplace_back(key, mv);
-                    if (sd) {
-                        for (size_t vi = 0; vi < sd->cage.vertices.size(); ++vi) {
-                            if (sd->cage.vertices[vi].id == key || ("v" + sd->cage.vertices[vi].id) == key || std::to_string(vi) == key) {
-                                if (pt.vertexMasses.size() <= vi) pt.vertexMasses.resize(vi + 1u, pt.vertexMass);
-                                pt.vertexMasses[vi] = mv;
-                            }
-                        }
-                    }
+                    const auto [it, inserted] = byId.try_emplace(key, pt.namedMasses.size());
+                    if (inserted) pt.namedMasses.emplace_back(key, mv);
+                    else pt.namedMasses[it->second].second = mv;
                 }
             }
-            if (sd && !pt.namedMasses.empty()) pt.syncNamedMasses(sd->cage);
+            pt.syncNamedMasses(sd->cage);
             const SplinePhysicsTag afterTag = pt;
             HistoryCustomOp op{};
             op.approxBytes = 512u;
@@ -1011,7 +1022,7 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                     oss << ",\"step\":" << pt->simStep
                         << ",\"dynamicVertices\":" << pt->lastDynamicVerts
                         << ",\"pinnedVertices\":" << pt->lastPinnedVerts
-                        << ",\"kineticEnergy\":" << pt->lastKinetic
+                        << ",\"kineticEnergy\":" << (pt->lastKinetic * 1e6)
                         << ",\"maxDisplacement\":" << (pt->lastMaxDisp * 1000.0);
                 }
             }

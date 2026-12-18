@@ -89,4 +89,26 @@ bool generateProceduralPlant(const PlantParams& params,
                              u32 barkMaterialId = kInvalidU32,
                              u32 foliageMaterialId = kInvalidU32);
 
+struct WebPlantResult {
+    std::vector<f32> vertices; // 3 * vertexCount (unsplit logical positions)
+    std::vector<u32> indices;  // 3 * triCount
+    std::vector<f32> uv;       // 6 * triCount (face-varying corner UVs)
+    std::vector<f32> preview;  // 27 * previewTriCount (optional <12px Solid preview)
+    u32              vertexCount  = 0;
+    u32              triCount     = 0;
+    u32              woodTriCount = 0;
+    f64              diameter     = 0.0;
+    bool             empty        = false;
+    bool             hasPreview   = false;
+};
+
+// Direct WebGPU-layout procedural plant builder (1:1 parity with index.html FramePlants.makePlant).
+bool generateProceduralPlantWeb(const PlantParams& params,
+                                bool withPreview,
+                                WebPlantResult& out);
+
+// Raw 192x192 RGBA bark albedo & tangent-space normal pixels (1:1 parity with index.html FramePlants.bark).
+void generateProceduralBarkPixels(std::vector<u8>& outColorRgba,
+                                  std::vector<u8>& outNormalRgba);
+
 } // namespace frame::plants

@@ -243,7 +243,9 @@ u64 physicsHeapBytes(const SplinePhysicsTag& physics) {
     u64 bytes = vectorHeapBytes(physics.vertexMasses) + vectorHeapBytes(physics.namedMasses) +
                 vectorHeapBytes(physics.colliders) + vectorHeapBytes(physics.meshColliders) +
                 vectorHeapBytes(physics.colliderEntityGuids) + vectorHeapBytes(physics.restPos) +
-                vectorHeapBytes(physics.prevPos) + vectorHeapBytes(physics.restHandles) +
+                vectorHeapBytes(physics.prevPos) + vectorHeapBytes(physics.vel) +
+                vectorHeapBytes(physics.adjOffsets) + vectorHeapBytes(physics.adjData) +
+                vectorHeapBytes(physics.starPairs) + vectorHeapBytes(physics.restHandles) +
                 vectorHeapBytes(physics.stretchConstraints) + vectorHeapBytes(physics.bendConstraints);
     for (const auto& [name, mass] : physics.namedMasses) bytes += stringHeapBytes(name);
     for (const auto& collider : physics.meshColliders) bytes += vectorHeapBytes(collider.tris);
