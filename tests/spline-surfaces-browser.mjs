@@ -2461,8 +2461,8 @@ async function surfaceGridChecks(page){
     data.vertices[key][1]=131.21;
     await call('spline.replace',{id:source,data});
     await call('scene.update',{id:source,params:{'angle approximation':1}});
-    const grid=async mode=>{
-      await call('scene.update',{id:patch.hash,params:{mode,subdivision:9,'auto lod':false}});
+    const grid=async (mode,subdivision=9)=>{
+      await call('scene.update',{id:patch.hash,params:{mode,subdivision,'auto lod':false}});
       return page.evaluate(async id=>{
         const {vertices:p,indices:ix}=await frameEngine.readGeometry(id);
         const m=frameEngine.scene.meshes.find(m=>m.hashId===id),fp=m.fastPatch,lod=fp.lods.get(fp.fullLod);
@@ -2472,8 +2472,27 @@ async function surfaceGridChecks(page){
           const volume=p[a]*(p[b+1]*p[c+2]-p[b+2]*p[c+1])+p[a+1]*(p[b+2]*p[c]-p[b]*p[c+2])+p[a+2]*(p[b]*p[c+1]-p[b+1]*p[c]);
           if(!(volume>0))bad++;
         }
-        const edges=Array.from(lod.edgeSubdivs);
-        return {bad,faces:ix.length/3,edges};
+        const edges=Array.from(lod.edgeSubdivs),faces=ix.length/3;
+        if(faces>10000)return {bad,faces,edges};
+        const first=fp.cageVertIds.length,end=first+edges.reduce((s,n)=>s+n-1,0);
+        const adjacent=new Map(),dot=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+        let maxTurn=0,highest=-Infinity;
+        for(let i=first;i<end;i++)highest=Math.max(highest,p[3*i+1]);
+        for(let j=0;j<ix.length;j+=3){
+          const a=ix[j]*3,delta=i=>[0,1,2].map(k=>p[3*i+k]-p[a+k]);
+          const [x,y,z]=delta(ix[j+1]),[u,v,w]=delta(ix[j+2]),n=[y*w-z*v,z*u-x*w,x*v-y*u];
+          for(let i=0;i<3;i++){
+            const b=ix[j+i],c=ix[j+(i+1)%3],key=Math.min(b,c)*p.length+Math.max(b,c);
+            const pair=adjacent.get(key)||[];
+            if(pair.length&&b<end&&c<end){
+              const cos=dot(n,pair[0])/(Math.hypot(...n)*Math.hypot(...pair[0]));
+              maxTurn=Math.max(maxTurn,180/Math.PI*Math.acos(Math.min(1,Math.max(-1,cos))));
+            }
+            pair.push(n);adjacent.set(key,pair);
+          }
+        }
+        const closed=[...adjacent.values()].every(pair=>pair.length===2);
+        return {bad,faces,edges,maxTurn,highest,closed};
       },patch.hash);
     };
     const cad=await grid('cad'),organic=await grid('organic');
@@ -2482,6 +2501,48 @@ async function surfaceGridChecks(page){
     const original=await inspect(patch.hash);
     await call('scene.update',{id:source,params:{'angle approximation':23}});
     check('Organic vertex positions ignore CAD angle',(await inspect(patch.hash)).positionsSHA256===original.positionsSHA256);
+    const stretch=async (height,angle)=>{
+      data.vertices[key][1]=height;
+      await call('spline.replace',{id:source,data});
+      await call('scene.update',{id:source,params:{'angle approximation':angle}});
+      return grid('cad',6);
+    };
+    const rim=await stretch(179.71587737088143,10);
+    check('CAD carries unequal angular rows into a narrow pole without a rim crease',
+      rim.closed&&!rim.bad&&rim.maxTurn<20&&Math.min(...rim.edges)===9&&Math.max(...rim.edges)===11,rim);
+    const bent=await grid('organic',6);
+    check('Organic concentrates a fixed sample budget near a tight bend',
+      bent.closed&&!bent.bad&&bent.faces===288&&bent.edges.every(n=>n===6)&&bent.highest>178&&bent.maxTurn<35,bent);
+    const tall=await stretch(240,15);
+    check('CAD preserves winding between steep rails',tall.closed&&!tall.bad&&tall.maxTurn<25,tall);
+    await call('scene.update',{id:patch.hash,params:{mode:'organic',subdivision:6}});
+    const quad=async height=>{
+      const data=await page.evaluate(h=>{
+        const K=FrameSpline.K(),d=K.createSplineData(),q=K.addSplineSequence(d,true);
+        const v=[[0,0,0],[100,0,0],[100,100,h],[0,100,0]].map(p=>K.addSplineVertex(d,p));
+        v.forEach((a,i)=>K.addSplineSegment(d,q,a,v[(i+1)%4]));
+        return d;
+      },height);
+      await call('spline.replace',{id:source,data});
+      return page.evaluate(async id=>{
+        const {vertices:p}=await frameEngine.readGeometry(id);
+        // Six intervals per side, followed by the five-by-five interior.
+        return {rim:Array.from(p.slice(12,27)),center:Array.from(p.slice(108,110))};
+      },patch.hash);
+    };
+    const flat=await quad(0),twisted=await quad(300);
+    check('Organic responds to surface twist while keeping the shared straight edge fixed',
+      flat.center.every(x=>Math.abs(x-50)<1e-4)&&twisted.center.every(x=>x>40&&x<49)&&
+      flat.rim.every((x,i)=>Math.abs(x-twisted.rim[i])<1e-4),{flat,twisted});
+    await call('scene.update',{id:patch.hash,params:{mode:'cad'}});
+    const straight=await page.evaluate(async id=>{
+      const {vertices:p}=await frameEngine.readGeometry(id);
+      const fp=frameEngine.scene.meshes.find(m=>m.hashId===id).fastPatch;
+      const lod=fp.lods.get(fp.fullLod);
+      return {knots:lod.knotCount,count:p.length/3,finite:p.every(Number.isFinite)};
+    },patch.hash);
+    check('Straight CAD rails need no knot table for twist refinement',
+      straight.knots===0&&straight.count>4&&straight.finite,straight);
     await call('scene.new');return {pass:true,checks};
   }catch(error){return {pass:false,checks,error:error.stack};}
 }
