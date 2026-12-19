@@ -59,6 +59,20 @@ Mat4d clonerPathFrame(Vec3d a, Vec3d b, f64 start, f64 end, f64 distance, bool t
 
 Mat4d placementFrame(Vec3d point, Vec3d direction, bool normalMode = false);
 
+// Shared PWA + Native cofactor area measure and rigid right-handed surface frame.
+bool buildSurfaceCofactorMeasure(const Mat4d& world, f64 outCols9[9]);
+
+Mat4d surfaceSampleWorldFrame(const Mat4d& targetWorld,
+                              const Mat4d& invTargetWorld,
+                              Vec3d localPos,
+                              Vec3d localUnitN);
+
+Mat4d surfaceSampleToClonerFrame(const Mat4d& targetWorld,
+                                 const Mat4d& invTargetWorld,
+                                 const Mat4d& invClonerWorld,
+                                 Vec3d localPos,
+                                 Vec3d localUnitN);
+
 // A family takes every stride-th placement. Matrices and distances use the
 // caller's units. Surface and spline hosts supply sampled frames to next().
 class ClonerPlacements {

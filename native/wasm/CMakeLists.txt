@@ -182,6 +182,7 @@ set(CORE_IO_EXPORTS
     _frame_wasm_poly_line_cut
     _frame_wasm_surface_sample_areas
     _frame_wasm_surface_sample_points
+    _frame_wasm_surface_sample_points_range
     _frame_wasm_cloner_path_indices
     _frame_wasm_cloner_placements
     _frame_wasm_fast_patch_wire_pack

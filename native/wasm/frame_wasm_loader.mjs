@@ -1137,6 +1137,32 @@ export async function loadFrameWasm(wasmSource) {
             }
         },
 
+        surfaceSamplePointsRange(positions, indices, cumulative, totalArea, first, stride, count, seed) {
+            const n = count >>> 0;
+            const p = allocBytes(positions), ix = allocBytes(indices), c = allocBytes(cumulative);
+            const outBytes = n * 48;
+            const outPtr = outBytes ? ex.frame_wasm_alloc(outBytes) : 0;
+            const seedPtr = ex.frame_wasm_alloc(4);
+            if ((outBytes && !outPtr) || !seedPtr) {
+                if (seedPtr) ex.frame_wasm_free(seedPtr);
+                if (outPtr) ex.frame_wasm_free(outPtr);
+                ex.frame_wasm_free(p); ex.frame_wasm_free(ix); ex.frame_wasm_free(c);
+                throw new Error('Could not allocate Cloner surface sample storage');
+            }
+            const fLo = first >>> 0, fHi = Math.floor(first / 4294967296) >>> 0;
+            const sLo = stride >>> 0, sHi = Math.floor(stride / 4294967296) >>> 0;
+            try {
+                if (!ex.frame_wasm_surface_sample_points_range(p, positions.length / 3, ix, indices.length, c, cumulative.length, totalArea, fLo, fHi, sLo, sHi, n, seed >>> 0, outPtr, seedPtr)) {
+                    throw new Error(lastError());
+                }
+                return n ? new Float64Array(mem.buffer, outPtr, n * 6).slice() : new Float64Array(0);
+            } finally {
+                ex.frame_wasm_free(seedPtr);
+                if (outPtr) ex.frame_wasm_free(outPtr);
+                ex.frame_wasm_free(p); ex.frame_wasm_free(ix); ex.frame_wasm_free(c);
+            }
+        },
+
         fastPatchWirePack(indices, cageEdgePairs, cageEdgeRefs) {
             const ix = indices.length ? allocBytes(indices) : 0;
             const cp = cageEdgePairs.length ? allocBytes(cageEdgePairs) : 0;

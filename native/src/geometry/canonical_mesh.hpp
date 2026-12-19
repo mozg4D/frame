@@ -221,6 +221,19 @@ bool computeSurfaceSampleAreas(const f32* posPtr, u32 vertCount,
                                f64* outCumAreas,
                                const char** outError = nullptr);
 
+bool sampleSurfacePointsLcgContinue(const f32* posPtr, u32 vertCount,
+                                    const u32* idxPtr, const f64* cumAreas, u32 triCount,
+                                    f64 totalArea, u64 stride, u32 count, u32& inOutSeed,
+                                    f64* outSamples6,
+                                    const char** outError = nullptr);
+
+bool sampleSurfacePointsLcgRange(const f32* posPtr, u32 vertCount,
+                                 const u32* idxPtr, const f64* cumAreas, u32 triCount,
+                                 f64 totalArea, u64 first, u64 stride, u32 count, u32 seed,
+                                 f64* outSamples6,
+                                 u32* outNextSeed = nullptr,
+                                 const char** outError = nullptr);
+
 bool sampleSurfacePointsLcg(const f32* posPtr, u32 vertCount,
                             const u32* idxPtr, const f64* cumAreas, u32 triCount,
                             f64 totalArea, u32 count, u32 seed,

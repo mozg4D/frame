@@ -1704,14 +1704,33 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_cloner_placements(
         }
     }
     const bool path = settings[0] == 4;
-    if ((settings[0] != 0 && settings[0] != 2 && settings[0] != 3 && !path) || settings[18] > 1 ||
+    const bool surfSample = settings[0] == 5;
+    if ((settings[0] != 0 && settings[0] != 2 && settings[0] != 3 && !path && !surfSample) || settings[18] > 1 ||
         (path && settings[1] > 1) ||
         (settings[0] == 0 && (settings[1] * settings[2] * settings[3] != total))) {
         setLastError("Invalid Cloner distribution");
         return 0;
     }
+    frame::Mat4d targetWorld{}, invTargetWorld{}, invClonerWorld{};
+    if (surfSample) {
+        if (!readableRange(settings, 52, sizeof(double), alignof(double))) {
+            setLastError("Invalid Cloner surface transform range");
+            return 0;
+        }
+        for (unsigned k = 20; k < 52; ++k) {
+            if (!std::isfinite(settings[k])) {
+                setLastError("Invalid Cloner surface transform");
+                return 0;
+            }
+        }
+        std::memcpy(targetWorld.m, settings + 20, sizeof(targetWorld.m));
+        frame::Mat4d clonerWorld{};
+        std::memcpy(clonerWorld.m, settings + 36, sizeof(clonerWorld.m));
+        invTargetWorld = frame::Mat4d::inverseAffine(targetWorld);
+        invClonerWorld = frame::Mat4d::inverseAffine(clonerWorld);
+    }
     frame::ClonerParams p;
-    p.mode = path ? frame::ClonerMode::Surface : static_cast<frame::ClonerMode>(settings[0]);
+    p.mode = (path || surfSample) ? frame::ClonerMode::Surface : static_cast<frame::ClonerMode>(settings[0]);
     p.countX = static_cast<uint32_t>(settings[1]);
     p.countY = static_cast<uint32_t>(settings[2]);
     p.countZ = static_cast<uint32_t>(settings[3]);
@@ -1728,7 +1747,12 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_cloner_placements(
     const bool sampled = p.mode == frame::ClonerMode::Surface;
     for (uint32_t i = 0; i < count; ++i, frames += 16) {
         frame::Mat4d sample;
-        if (path) {
+        if (surfSample) {
+            sample = frame::surfaceSampleToClonerFrame(
+                targetWorld, invTargetWorld, invClonerWorld,
+                {frames[0], frames[1], frames[2]},
+                {frames[3], frames[4], frames[5]});
+        } else if (path) {
             sample = frame::clonerPathFrame({frames[0], frames[1], frames[2]}, {frames[3], frames[4], frames[5]},
                 frames[6], frames[7], frames[8], settings[1] != 0);
         } else if (sampled) std::memcpy(sample.m, frames, sizeof(sample.m));
@@ -1764,13 +1788,49 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_surface_sample_areas(
     return storeBytesResult(std::move(out));
 }
 
+FRAME_WASM_EXPORT uint32_t frame_wasm_surface_sample_points_range(
+    const float* posPtr, uint32_t vertCount,
+    const uint32_t* idxPtr, uint32_t idxCount,
+    const double* cumulativePtr, uint32_t triCount,
+    double totalArea,
+    uint32_t firstLo, uint32_t firstHi,
+    uint32_t strideLo, uint32_t strideHi,
+    uint32_t count, uint32_t seed,
+    double* outSamples6,
+    uint32_t* outNextSeed) {
+    setLastError("");
+    const uint64_t first = (static_cast<uint64_t>(firstHi) << 32u) | static_cast<uint64_t>(firstLo);
+    const uint64_t stride = (static_cast<uint64_t>(strideHi) << 32u) | static_cast<uint64_t>(strideLo);
+    if (!std::isfinite(totalArea) || !(totalArea > 0.0) || triCount == 0u || stride == 0u ||
+        triCount > idxCount / 3u ||
+        vertCount > std::numeric_limits<size_t>::max() / 3u ||
+        triCount > std::numeric_limits<size_t>::max() / 3u ||
+        count > std::numeric_limits<size_t>::max() / 6u ||
+        !readableRange(posPtr, static_cast<size_t>(vertCount) * 3u, sizeof(float), alignof(float)) ||
+        !readableRange(idxPtr, static_cast<size_t>(triCount) * 3u, sizeof(uint32_t), alignof(uint32_t)) ||
+        !readableRange(cumulativePtr, triCount, sizeof(double), alignof(double)) ||
+        (count > 0u && (!outSamples6 || !readableRange(outSamples6, static_cast<size_t>(count) * 6u, sizeof(double), alignof(double)))) ||
+        (outNextSeed && !readableRange(outNextSeed, 1u, sizeof(uint32_t), alignof(uint32_t)))) {
+        setLastError("Invalid surface sampling inputs");
+        return 0u;
+    }
+    const char* err = nullptr;
+    if (!frame::sampleSurfacePointsLcgRange(
+            posPtr, vertCount, idxPtr, cumulativePtr, triCount, totalArea,
+            first, stride, count, seed, outSamples6, outNextSeed, &err)) {
+        setLastError(err ? err : "Invalid surface sampling inputs");
+        return 0u;
+    }
+    return 1u;
+}
+
 FRAME_WASM_EXPORT uint32_t frame_wasm_surface_sample_points(
     const float* posPtr, uint32_t vertCount,
     const uint32_t* idxPtr, uint32_t idxCount,
     const double* cumulativePtr, uint32_t triCount,
     double totalArea, uint32_t count, uint32_t seed) {
     setLastError("");
-    if (!std::isfinite(totalArea) || !(totalArea > 0.0) || triCount == 0u || triCount * 3u > idxCount ||
+    if (!std::isfinite(totalArea) || !(totalArea > 0.0) || triCount == 0u || triCount > idxCount / 3u ||
         !readableRange(posPtr, static_cast<size_t>(vertCount) * 3u, sizeof(float), alignof(float)) ||
         !readableRange(idxPtr, static_cast<size_t>(triCount) * 3u, sizeof(uint32_t), alignof(uint32_t)) ||
         !readableRange(cumulativePtr, triCount, sizeof(double), alignof(double))) {
@@ -1784,8 +1844,8 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_surface_sample_points(
     std::vector<uint8_t> out(static_cast<size_t>(count) * 6u * sizeof(double));
     double* dst = reinterpret_cast<double*>(out.data());
     const char* err = nullptr;
-    if (count > 0u && !frame::sampleSurfacePointsLcg(
-            posPtr, vertCount, idxPtr, cumulativePtr, triCount, totalArea, count, seed, dst, &err)) {
+    if (count > 0u && !frame::sampleSurfacePointsLcgRange(
+            posPtr, vertCount, idxPtr, cumulativePtr, triCount, totalArea, 0u, 1u, count, seed, dst, nullptr, &err)) {
         setLastError(err ? err : "Invalid surface sampling inputs");
         return 0u;
     }

@@ -13018,6 +13018,169 @@ static void testSharedPwaCore(JobSystem& jobs) {
               "Spline range follows millimetre arithmetic below one micron");
     }
     {
+        // Shared bounded Surface Cloner range/continuation sampler, two-family striding,
+        // high logical offset, reflected+nonuniform transform, prefix stability, failure & recovery.
+        CanonicalMesh targetMesh;
+        targetMesh.positions = {
+            {0.2f, 0.1f, -0.3f},   {0.9f, 0.1f, -0.3f},   {0.2f, 0.8142857f, 0.1f},
+            {2.0f, -1.0f, 1.0f},   {16.1421f, -1.0f, 1.0f}, {3.5f, 13.1421f, 5.2f},
+            {5.0f, 5.0f, 5.0f},    {6.0f, 6.0f, 6.0f},    {7.0f, 7.0f, 7.0f},
+            {-3.0f, 2.0f, -4.0f},  {-1.2f, 2.3f, -4.0f},  {-2.9f, 3.1f, -3.5f},
+            {-10.0f, 0.5f, 2.0f},  {-6.5f, 0.8f, 2.2f},   {-9.8f, 3.3f, 4.1f},
+        };
+        targetMesh.indices = {0,1,2, 3,4,5, 6,7,8, 9,10,11, 12,13,14};
+        targetMesh.recomputeBounds();
+        const Mat4d targetWorld = Mat4d::mulAffine(
+            Mat4d::mulAffine(Mat4d::rotationX(0.41), Mat4d::rotationY(-0.63)),
+            Mat4d::mulAffine(Mat4d::rotationZ(0.27),
+                             Mat4d::mulAffine(Mat4d::translation({0.0125, -0.00425, 0.00875}),
+                                              Mat4d::scale({-1.5, 0.7, 2.3}))));
+        f64 cols9[9]{};
+        CHECK(buildSurfaceCofactorMeasure(targetWorld, cols9), "Cofactor measure succeeds for reflected nonuniform transform");
+        std::vector<f64> cumAreas(5);
+        f64 totalArea = 0.0;
+        CHECK(computeSurfaceSampleAreas(&targetMesh.positions[0].x, static_cast<u32>(targetMesh.positions.size()),
+                                        targetMesh.indices.data(), 5u, cols9, totalArea, cumAreas.data()),
+              "Asymmetric surface areas computed with degenerate triangle");
+
+        std::vector<f64> full(600u * 6u);
+        CHECK(sampleSurfacePointsLcgRange(&targetMesh.positions[0].x, static_cast<u32>(targetMesh.positions.size()),
+                                          targetMesh.indices.data(), cumAreas.data(), 5u, totalArea,
+                                          0u, 1u, 600u, 0u, full.data()),
+              "Surface range one-shot seed=0 succeeds");
+        std::vector<f64> stitched(600u * 6u);
+        u32 contSeed = 0u;
+        const u32 parts[] = {1u, 17u, 256u, 257u, 69u};
+        size_t off = 0u;
+        bool contOk = true;
+        for (u32 n : parts) {
+            contOk = contOk && sampleSurfacePointsLcgContinue(
+                &targetMesh.positions[0].x, static_cast<u32>(targetMesh.positions.size()),
+                targetMesh.indices.data(), cumAreas.data(), 5u, totalArea,
+                1u, n, contSeed, stitched.data() + off * 6u);
+            off += n;
+        }
+        CHECK(contOk && std::memcmp(stitched.data(), full.data(), full.size() * sizeof(f64)) == 0,
+              "Partitioned surface continuation matches one-shot bit-exact");
+
+        std::vector<f64> fam0(300u * 6u), fam1(300u * 6u);
+        CHECK(sampleSurfacePointsLcgRange(&targetMesh.positions[0].x, static_cast<u32>(targetMesh.positions.size()),
+                                          targetMesh.indices.data(), cumAreas.data(), 5u, totalArea,
+                                          0u, 2u, 300u, 0u, fam0.data()) &&
+              sampleSurfacePointsLcgRange(&targetMesh.positions[0].x, static_cast<u32>(targetMesh.positions.size()),
+                                          targetMesh.indices.data(), cumAreas.data(), 5u, totalArea,
+                                          1u, 2u, 300u, 0u, fam1.data()),
+              "Two-family strided surface sampling succeeds");
+        bool strideMatch = true;
+        for (size_t i = 0; i < 300u && strideMatch; ++i) {
+            strideMatch = std::memcmp(fam0.data() + i * 6u, full.data() + (i * 2u) * 6u, 6u * sizeof(f64)) == 0 &&
+                          std::memcmp(fam1.data() + i * 6u, full.data() + (i * 2u + 1u) * 6u, 6u * sizeof(f64)) == 0;
+        }
+        CHECK(strideMatch, "Strided two-family samples match interleaved one-shot bit-exact");
+
+        // High logical offset matching direct LCG reference
+        for (u64 stride : {1ull, 2ull}) {
+            const u64 hiFirst = 10000007ull;
+            std::vector<f64> hiOut(16u * 6u), hiRef(16u * 6u);
+            CHECK(sampleSurfacePointsLcgRange(&targetMesh.positions[0].x, static_cast<u32>(targetMesh.positions.size()),
+                                              targetMesh.indices.data(), cumAreas.data(), 5u, totalArea,
+                                              hiFirst, stride, 16u, 0u, hiOut.data()),
+                  "High logical offset surface range succeeds with tiny buffer");
+            u32 refSeed = lcg32Advance(0u, 3ull * hiFirst);
+            bool hiOk = true;
+            for (u32 i = 0; i < 16u && hiOk; ++i) {
+                hiOk = sampleSurfacePointsLcgContinue(
+                    &targetMesh.positions[0].x, static_cast<u32>(targetMesh.positions.size()),
+                    targetMesh.indices.data(), cumAreas.data(), 5u, totalArea,
+                    1u, 1u, refSeed, hiRef.data() + static_cast<size_t>(i) * 6u);
+                if (stride > 1u) refSeed = lcg32Advance(refSeed, 3ull * (stride - 1u));
+            }
+            CHECK(hiOk && std::memcmp(hiOut.data(), hiRef.data(), hiOut.size() * sizeof(f64)) == 0,
+                  "High logical offset matches direct LCG reference bit-exact");
+        }
+
+        // SceneStore two-family Surface Cloner with reflected+nonuniform target, seed=0, PSR, prefix stability & failure/recovery
+        SceneStore surfScene;
+        std::vector<CanonicalMesh> surfMeshes{targetMesh, primitives::makeCube()};
+        surfScene.setSurfaceClonerMeshes(surfMeshes);
+        EntityCreateDesc keeperD{}; keeperD.kind = EntityKind::Mesh; keeperD.meshIndex = 1u;
+        const auto keeperId = surfScene.createEntity(keeperD);
+        EntityCreateDesc tgtD{}; tgtD.kind = EntityKind::Mesh; tgtD.meshIndex = 0u; tgtD.local = targetWorld;
+        const auto tgtId = surfScene.createEntity(tgtD);
+        EntityCreateDesc clnD{}; clnD.kind = EntityKind::Cloner;
+        clnD.clonerParams.mode = ClonerMode::Surface;
+        clnD.clonerParams.targetGuid = surfScene.guids()[surfScene.toDense(tgtId)];
+        clnD.clonerParams.radialOrObjectCount = 300u;
+        clnD.clonerParams.seed = 0u;
+        clnD.clonerParams.randomPos = {0.0035, -0.002, 0.00125};
+        clnD.clonerParams.randomAngleDeg = {37.0, -53.0, 19.0};
+        clnD.clonerParams.uniformScale = false;
+        clnD.clonerParams.randomScale = {25.0, 12.0, 30.0};
+        const auto clnId = surfScene.createEntity(clnD);
+        EntityCreateDesc srcD{}; srcD.kind = EntityKind::Mesh; srcD.meshIndex = 1u; srcD.parent = clnId;
+        const auto srcA = surfScene.createEntity(srcD);
+        const auto srcB = surfScene.createEntity(srcD);
+        surfScene.evaluateHierarchy(jobs);
+
+        std::vector<GpuInstanceData> gpuInst;
+        std::vector<u32> dirtySlots;
+        CHECK(surfScene.syncGpuInstances({0,0,0}, jobs, gpuInst, dirtySlots), "Initial surface cloner GPU sync succeeds");
+        std::vector<EvaluatedOccurrence> occ300;
+        CHECK(surfScene.collectGeneratorOccurrencesFor(clnId, occ300) && occ300.size() == 300u,
+              "Two-family Surface Cloner emits 300 occurrences");
+        // Verify sourceA and sourceB each got 150 placements and prefix stability on count=120
+        u32 cntA = 0u, cntB = 0u;
+        for (const auto& o : occ300) { if (o.sourceId == srcA) ++cntA; else if (o.sourceId == srcB) ++cntB; }
+        CHECK(cntA == 150u && cntB == 150u, "Two-family Surface Cloner splits 300 copies 150/150");
+
+        ClonerParams cp120 = *surfScene.clonerParams(clnId);
+        cp120.radialOrObjectCount = 120u;
+        surfScene.setClonerParams(clnId, cp120);
+        std::vector<EvaluatedOccurrence> occ120;
+        CHECK(surfScene.collectGeneratorOccurrencesFor(clnId, occ120) && occ120.size() == 120u,
+              "Reduced Surface Cloner emits 120 occurrences");
+        bool prefixMatch = true;
+        for (size_t i = 0; i < 60u && prefixMatch; ++i) {
+            for (int k = 0; k < 16; ++k) {
+                if (std::abs(occ120[i].world.m[k] - occ300[i].world.m[k]) > 1e-12 ||
+                    std::abs(occ120[60u + i].world.m[k] - occ300[150u + i].world.m[k]) > 1e-12) {
+                    prefixMatch = false; break;
+                }
+            }
+        }
+        CHECK(prefixMatch, "Surface Cloner count change 300->120 preserves prefix per family");
+
+        // Overflow preserves prior live GPU instances and rejects STL export with unrelated keeper mesh
+        surfScene.syncGpuInstances({0,0,0}, jobs, gpuInst, dirtySlots);
+        const size_t goodGpuCount = gpuInst.size();
+        ClonerParams cpOv = cp120;
+        cpOv.radialOrObjectCount = 0xffffffffu;
+        surfScene.setClonerParams(clnId, cpOv);
+        std::vector<u8> stlBytes;
+        CHECK(!io::exportSceneToStlBytes(surfScene, surfMeshes, stlBytes, 1000.0) && stlBytes.empty(),
+              "STL rejects export on overflowing Surface Cloner with unrelated keeper mesh");
+        CHECK(!surfScene.syncGpuInstances({0,0,0}, jobs, gpuInst, dirtySlots) && gpuInst.size() == goodGpuCount,
+              "syncGpuInstances preserves last valid occurrences on Surface Cloner overflow");
+        CHECK(surfScene.isAlive(keeperId), "Keeper remains alive after rejected export");
+
+        // Degenerate zero-area target mesh fails cleanly and rejects export
+        CanonicalMesh degenMesh;
+        degenMesh.positions = {{0,0,0}, {1,1,1}, {2,2,2}};
+        degenMesh.indices = {0, 1, 2};
+        surfMeshes[0] = degenMesh;
+        surfScene.setSurfaceClonerMeshes(surfMeshes);
+        surfScene.setClonerParams(clnId, cp120);
+        stlBytes.clear();
+        CHECK(!io::exportSceneToStlBytes(surfScene, surfMeshes, stlBytes, 1000.0) && stlBytes.empty(),
+              "STL rejects export on degenerate zero-area Surface Cloner target");
+
+        // Recover with valid mesh and count=120
+        surfMeshes[0] = targetMesh;
+        surfScene.setSurfaceClonerMeshes(surfMeshes);
+        CHECK(io::exportSceneToStlBytes(surfScene, surfMeshes, stlBytes, 1000.0) && stlBytes.size() > 84u,
+              "STL succeeds after Surface Cloner target recovers");
+    }
+    {
         SplineCageData section, path;
         section.vertices = {{"v1", {}}, {"v2", {.002, 0, 0}}};
         section.segments = {{"e1", 0, 1}};

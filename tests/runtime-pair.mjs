@@ -134,6 +134,138 @@ async function largeCloner(call) {
   return copies;
 }
 
+async function surfaceClonerPair(web, native) {
+  const targetVerts = [
+    0.2, 0.1, -0.3,   0.9, 0.1, -0.3,   0.2, 0.8142857, 0.1,
+    2.0, -1.0, 1.0,   16.1421, -1.0, 1.0,  3.5, 13.1421, 5.2,
+    -3.0, 2.0, -4.0,  -1.2, 2.3, -4.0,  -2.9, 3.1, -3.5,
+    -10.0, 0.5, 2.0,  -6.5, 0.8, 2.2,   -9.8, 3.3, 4.1,
+  ];
+  const targetIdx = [0,1,2, 3,4,5, 6,7,8, 9,10,11];
+  const mul = (a, b) => {
+    const r = Array(16).fill(0);
+    for (let c = 0; c < 4; c++) for (let row = 0; row < 4; row++) {
+      for (let k = 0; k < 4; k++) r[c*4+row] += a[k*4+row] * b[c*4+k];
+    }
+    return r;
+  };
+  const rx = 0.41, ry = -0.63, rz = 0.27;
+  const rot = mul(
+    mul([1,0,0,0, 0,Math.cos(rx),Math.sin(rx),0, 0,-Math.sin(rx),Math.cos(rx),0, 0,0,0,1],
+        [Math.cos(ry),0,-Math.sin(ry),0, 0,1,0,0, Math.sin(ry),0,Math.cos(ry),0, 0,0,0,1]),
+    [Math.cos(rz),Math.sin(rz),0,0, -Math.sin(rz),Math.cos(rz),0,0, 0,0,1,0, 0,0,0,1]
+  );
+  // Reflected (det < 0), nonuniform scale, rotation and mm translation
+  const targetMat = mul(rot, [-1.5,0,0,0, 0,0.7,0,0, 0,0,2.3,0, 12.5,-4.25,8.75,1]);
+  const clonerMat = [0.8,0.6,0,0, -0.6,0.8,0,0, 0,0,1,0, -3.0,7.5,2.25,1];
+  const psr = {
+    seed: 0,
+    'random position x': 3.5, 'random position y': 2.0, 'random position z': 1.25,
+    'random angle x': 37, 'random angle y': 53, 'random angle z': 19,
+    'uniform scale': false,
+    'random scale x': 25, 'random scale y': 12, 'random scale z': 30,
+  };
+  const setup = async call => {
+    await call('scene.new');
+    const target = await call('mesh.create', { vertices: targetVerts, indices: targetIdx });
+    const srcA = await call('scene.create', { type: 'cube', params: { 'size x': 4, 'size y': 5, 'size z': 6 } });
+    const srcB = await call('scene.create', { type: 'cube', params: { 'size x': 9, 'size y': 3, 'size z': 7 } });
+    const cloner = await call('scene.create', {
+      type: 'cloner', inputs: [srcA.hash, srcB.hash],
+      params: { type: 'object', object: target.hash, count: 300, ...psr }
+    });
+    await call('transform.setLiveBatch', {
+      coordinates: 'world',
+      items: [
+        { id: target.hash, matrix: targetMat },
+        { id: cloner.hash, matrix: clonerMat },
+      ]
+    });
+    return { target: target.hash, id: cloner.hash };
+  };
+  const beforeSurfaceOps = (await web('diagnostics.frame')).wasm.stats.surfaceOps;
+  const [w, n] = await Promise.all([setup(web), setup(native)]);
+  const w300 = await inspect(web, w.id, 300);
+  const n300 = await inspect(native, n.id, 300);
+  compare('surface asymmetric reflected 2-family 300', w300, n300, 1e-6);
+  assert.ok((await web('diagnostics.frame')).wasm.stats.surfaceOps > beforeSurfaceOps, 'Expected PWA WASM surfaceOps to increment');
+
+  const compareFamilyPrefix = (label, prev, cur) => {
+    const groupBy = list => {
+      const m = new Map();
+      for (const c of list) {
+        if (!m.has(c.source)) m.set(c.source, []);
+        m.get(c.source).push(c);
+      }
+      return m;
+    };
+    const a = groupBy(prev), b = groupBy(cur);
+    assert.deepEqual([...a.keys()], [...b.keys()], label + ' family keys');
+    for (const [k, pa] of a) {
+      const pb = b.get(k), n = Math.min(pa.length, pb.length);
+      compare(label + ' family ' + k.slice(0, 6), pa.slice(0, n), pb.slice(0, n), 1e-9);
+    }
+  };
+
+  for (const [label, count, prevW, prevN] of [['600', 600, w300, n300], ['120', 120, w300, n300]]) {
+    await Promise.all([
+      web('scene.update', { id: w.id, params: { count } }),
+      native('scene.update', { id: n.id, params: { count } }),
+    ]);
+    const wCur = await inspect(web, w.id, count);
+    const nCur = await inspect(native, n.id, count);
+    compare('surface count ' + label, wCur, nCur, 1e-6);
+    compareFamilyPrefix('surface prefix PWA ' + label, prevW, wCur);
+    compareFamilyPrefix('surface prefix EXE ' + label, prevN, nCur);
+  }
+
+  // Failure, recovery, and export completeness with an unrelated visible mesh.
+  const setupFail = async call => {
+    await call('scene.new');
+    await call('mesh.create', { vertices: [0,0,0, 10,0,0, 0,10,0], indices: [0,1,2] }); // unrelated keeper
+    const target = await call('mesh.create', { vertices: targetVerts, indices: targetIdx });
+    const src = await call('scene.create', { type: 'cube', params: { 'size x': 4, 'size y': 4, 'size z': 4 } });
+    const cloner = await call('scene.create', {
+      type: 'cloner', inputs: [src.hash],
+      params: { type: 'object', object: target.hash, count: 20, seed: 0 }
+    });
+    return cloner.hash;
+  };
+  const [wfId, nfId] = await Promise.all([setupFail(web), setupFail(native)]);
+  const w20 = await inspect(web, wfId, 20);
+  const n20 = await inspect(native, nfId, 20);
+  compare('surface fail-setup 20', w20, n20, 1e-6);
+  const okW = await web('scene.export', { format: 'stl' });
+  const okN = await native('scene.export', { format: 'stl' });
+  assert.ok(okW.bytes > 84 && okN.bytes > 84);
+
+  // Trigger unexpandable count on both hosts.
+  await web('scene.update', { id: wfId, params: { count: 4294967295 } });
+  const wObjFail = (await web('scene.inspect')).objects.find(o => o.hash === wfId);
+  assert.ok(wObjFail?.buildError, 'Expected PWA Cloner buildError on overflow count');
+  const wKept = await inspect(web, wfId, 20);
+  compare('surface retained after PWA overflow', w20, wKept, 1e-9);
+  await assert.rejects(() => web('scene.export', { format: 'stl' }), /exceed|allocat|memory|Cloner|capacity|32-bit/i);
+
+  await native('scene.update', { id: nfId, params: { count: 4294967295 } });
+  await assert.rejects(() => native('scene.export', { format: 'stl' }));
+
+  // Recovery: lower count back to 12, verify prefix and export succeed again.
+  await Promise.all([
+    web('scene.update', { id: wfId, params: { count: 12 } }),
+    native('scene.update', { id: nfId, params: { count: 12 } }),
+  ]);
+  const wObjRec = (await web('scene.inspect')).objects.find(o => o.hash === wfId);
+  assert.equal(wObjRec?.buildError ?? null, null, 'Expected PWA Cloner buildError to clear on recovery');
+  const w12 = await inspect(web, wfId, 12);
+  const n12 = await inspect(native, nfId, 12);
+  compare('surface recovered 12', w12, n12, 1e-6);
+  compare('surface recovered prefix PWA', w20.slice(0, 12), w12, 1e-9);
+  compare('surface recovered prefix EXE', n20.slice(0, 12), n12, 1e-9);
+  assert.ok((await web('scene.export', { format: 'stl' })).bytes > 84);
+  assert.ok((await native('scene.export', { format: 'stl' })).bytes > 84);
+}
+
 async function simulation(call) {
   await call('scene.new');
   const {hash:id}=await call('scene.create',{type:'square'});
@@ -264,6 +396,7 @@ try {
     if(shape==='square')assert.ok(a.length>256,'Expected a second WASM batch');
     compare('object '+shape,a,b,shape==='mesh'?1e-6:1e-9);
   }
+  await surfaceClonerPair(web,native);
   await Promise.all([edit(web),edit(native)]);
   assert.ok((await web('diagnostics.frame')).wasm.stats.polygonOps>start.wasm.stats.polygonOps);
   console.log('PASS face deletion, undo and redo');
