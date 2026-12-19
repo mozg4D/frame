@@ -2480,7 +2480,7 @@ bool exportSceneToStepBytes(const SceneStore& scene,
                             f64 sceneToMmScale) {
     outBytes.clear();
     std::vector<EvaluatedOccurrence> occs;
-    scene.collectEvaluatedOccurrences(occs, false);
+    if (!scene.collectEvaluatedOccurrences(occs, false)) return false;
 
     std::ostringstream data;
     data << std::setprecision(15);

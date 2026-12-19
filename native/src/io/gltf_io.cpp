@@ -1591,7 +1591,7 @@ static bool exportSceneToGlbBytesImpl(const SceneStore& scene,
                            std::span<const CanonicalMesh> meshes,
                            std::vector<u8>& outBytes) {
     std::vector<EvaluatedOccurrence> occs;
-    scene.collectEvaluatedOccurrences(occs, false);
+    if (!scene.collectEvaluatedOccurrences(occs, false)) return false;
     if (occs.empty()) return false;
 
     std::vector<u8> bin;

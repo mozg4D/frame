@@ -1,5 +1,6 @@
 #pragma once
 #include "geometry/cad_generators.hpp"
+#include "geometry/spline_edit.hpp"
 #include "geometry/rmf_ribbon_plan.hpp"
 
 namespace frame::cad {
@@ -11,6 +12,9 @@ struct CageGenerator {
     SweepParams sweep{};
     Mat4d latheAxis = Mat4d::identity();
 };
+
+// Return the PWA samples in millimetres, including each closing endpoint.
+bool samplePwaPaths(const SplineCageData& cage, std::vector<spline_edit::SampledPolyline>& paths);
 
 bool buildPwaCadPlan(const SplineCageData& cage, const SplinePatchOptions& options,
                      RmfRibbonPlan& plan, std::string* error = nullptr);

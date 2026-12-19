@@ -274,7 +274,11 @@ bool loadExternalFileAsCombinedMesh(const std::filesystem::path& path,
     }
 
     std::vector<EvaluatedOccurrence> occs;
-    tmpScene.collectEvaluatedOccurrences(occs, false);
+    if (!tmpScene.collectEvaluatedOccurrences(occs, false)) {
+        visitedChain.erase(key);
+        if (outError) *outError = "Could not expand all generators in the referenced scene";
+        return false;
+    }
     std::vector<mesh_edit::ConnectSource> srcs;
     srcs.reserve(occs.size());
     for (const auto& o : occs) {

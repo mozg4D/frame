@@ -55,6 +55,8 @@ inline u32 clonerSeed(f64 value) {
 // can exceed 32 bits before an offset clips it to the actual open path.
 std::optional<std::pair<u64,u64>> clonerPathIndices(f64 length, f64 step, f64 offset, bool closed);
 
+Mat4d clonerPathFrame(Vec3d a, Vec3d b, f64 start, f64 end, f64 distance, bool tangent);
+
 Mat4d placementFrame(Vec3d point, Vec3d direction, bool normalMode = false);
 
 // A family takes every stride-th placement. Matrices and distances use the

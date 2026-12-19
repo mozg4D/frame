@@ -162,10 +162,9 @@ bool construct(SplineCageData& output, std::string* error, Prepare prepare, Cano
     return ok;
 }
 
-} // namespace
-
-bool buildPwaCadPlan(const SplineCageData& cage, const SplinePatchOptions& options,
-                     RmfRibbonPlan& plan, std::string* error) {
+template<class Read>
+bool readCageResult(const SplineCageData& cage, const char* type, double scale,
+                    std::string* error, Read read) {
     auto& kernel = threadKernel();
     JSContext* ctx = kernel.ctx;
     if (!ctx || !JS_IsFunction(ctx, kernel.generate)) return false;
@@ -180,19 +179,41 @@ bool buildPwaCadPlan(const SplineCageData& cage, const SplinePatchOptions& optio
     std::vector<u8> bytes;
     if (!encodeSplineBlob(blob, bytes, error)) return false;
     Arguments args{ctx};
-    if (!args.add(JS_NewString(ctx, "cad-plan")) || !args.buffer(bytes.data(), bytes.size()) ||
-        !args.add(JS_NewFloat64(ctx, options.lodScale))) return failed();
+    if (!args.add(JS_NewString(ctx, type)) || !args.buffer(bytes.data(), bytes.size()) ||
+        !args.add(JS_NewFloat64(ctx, scale))) return failed();
     JSValue result = JS_Call(ctx, kernel.generate, JS_UNDEFINED, args.count, args.values.data());
     if (JS_IsException(result)) return failed();
-    std::vector<u32> ranges, pairs, counts;
-    std::vector<Vec3f> boundary;
-    const bool valid = readArray(ctx, result, 0, plan.cageVerts) &&
-        readArray(ctx, result, 1, plan.cageEdges) && readArray(ctx, result, 2, plan.cellDefs) &&
-        readArray(ctx, result, 3, plan.aliasTasks) && readArray(ctx, result, 4, plan.indices) &&
-        readArray(ctx, result, 5, ranges) && readArray(ctx, result, 6, pairs) &&
-        readArray(ctx, result, 7, boundary) && readArray(ctx, result, 8, counts);
+    const bool valid = read(ctx, result);
     JS_FreeValue(ctx, result);
     if (!valid && JS_HasException(ctx)) return failed();
+    return valid;
+}
+
+} // namespace
+
+bool samplePwaPaths(const SplineCageData& cage, std::vector<spline_edit::SampledPolyline>& paths) {
+    static_assert(sizeof(Vec3d) == 3 * sizeof(double));
+    return readCageResult(cage, "cloner-paths", 1.0, nullptr, [&](JSContext* ctx, JSValueConst result) {
+        paths.resize(cage.sequences.size());
+        for (u32 i = 0; i < paths.size(); ++i) {
+            paths[i].closed = cage.sequences[i].closed;
+            if (!cage.sequences[i].segments.empty() && !readArray(ctx, result, i, paths[i].points)) return false;
+        }
+        return true;
+    });
+}
+
+bool buildPwaCadPlan(const SplineCageData& cage, const SplinePatchOptions& options,
+                     RmfRibbonPlan& plan, std::string* error) {
+    std::vector<u32> ranges, pairs, counts;
+    std::vector<Vec3f> boundary;
+    const bool valid = readCageResult(cage, "cad-plan", options.lodScale, error, [&](JSContext* ctx, JSValueConst result) {
+        return readArray(ctx, result, 0, plan.cageVerts) &&
+            readArray(ctx, result, 1, plan.cageEdges) && readArray(ctx, result, 2, plan.cellDefs) &&
+            readArray(ctx, result, 3, plan.aliasTasks) && readArray(ctx, result, 4, plan.indices) &&
+            readArray(ctx, result, 5, ranges) && readArray(ctx, result, 6, pairs) &&
+            readArray(ctx, result, 7, boundary) && readArray(ctx, result, 8, counts);
+    });
     if (!valid || plan.cageEdges.size() % 2 || plan.cellDefs.size() % 8 ||
         plan.aliasTasks.size() % 4 || plan.indices.size() % 3 || ranges.size() % 2 || pairs.size() % 2) return false;
     plan.lodScale = options.lodScale;

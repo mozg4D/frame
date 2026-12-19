@@ -44,8 +44,14 @@ function createPwaCageAdapter() {
     return data;
   }
   return function construct(type, settings, axisBuffer, buffers) {
-    if (type === 'cad-plan') {
+    if (type === 'cad-plan' || type === 'cloner-paths') {
       const data = scaleCage(codec.decode(new Uint8Array(settings)).data, 1000);
+      if (type === 'cloner-paths') return data.sequences.map(seq => {
+        const points = [];
+        for (const id of seq.segments) for (const sample of kernel.sampleSplineSegment(data, id))
+          points.push(...sample.position);
+        return Float64Array.from(points).buffer;
+      });
       const cells = data.sourceCells?.length ? {fills:data.sourceCells} : kernel.buildSplineSurface.resolve(data);
       return compileFastPatchTopology(data, cells, {mode:'cad', lodScale:axisBuffer});
     }

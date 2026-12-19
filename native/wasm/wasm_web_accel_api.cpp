@@ -1680,7 +1680,8 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_cloner_path_indices(
     return 1;
 }
 
-// A bounded in-place batch. Sampled paths supply one matrix per placement.
+// A bounded in-place batch. Mode 3 supplies full surface frames. Mode 4
+// supplies spline segment endpoints, cumulative lengths and a sample distance.
 // Regular distributions only write output. Keep the full distribution size
 // independent of batch boundaries and the stride between source families.
 FRAME_WASM_EXPORT uint32_t frame_wasm_cloner_placements(
@@ -1702,13 +1703,15 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_cloner_placements(
             return 0;
         }
     }
-    if ((settings[0] != 0 && settings[0] != 2 && settings[0] != 3) || settings[18] > 1 ||
+    const bool path = settings[0] == 4;
+    if ((settings[0] != 0 && settings[0] != 2 && settings[0] != 3 && !path) || settings[18] > 1 ||
+        (path && settings[1] > 1) ||
         (settings[0] == 0 && (settings[1] * settings[2] * settings[3] != total))) {
         setLastError("Invalid Cloner distribution");
         return 0;
     }
     frame::ClonerParams p;
-    p.mode = static_cast<frame::ClonerMode>(settings[0]);
+    p.mode = path ? frame::ClonerMode::Surface : static_cast<frame::ClonerMode>(settings[0]);
     p.countX = static_cast<uint32_t>(settings[1]);
     p.countY = static_cast<uint32_t>(settings[2]);
     p.countZ = static_cast<uint32_t>(settings[3]);
@@ -1725,7 +1728,10 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_cloner_placements(
     const bool sampled = p.mode == frame::ClonerMode::Surface;
     for (uint32_t i = 0; i < count; ++i, frames += 16) {
         frame::Mat4d sample;
-        if (sampled) std::memcpy(sample.m, frames, sizeof(sample.m));
+        if (path) {
+            sample = frame::clonerPathFrame({frames[0], frames[1], frames[2]}, {frames[3], frames[4], frames[5]},
+                frames[6], frames[7], frames[8], settings[1] != 0);
+        } else if (sampled) std::memcpy(sample.m, frames, sizeof(sample.m));
         const auto frame = plan.next(sampled ? &sample : nullptr);
         std::memcpy(frames, frame.m, sizeof(frame.m));
     }
