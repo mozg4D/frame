@@ -6,11 +6,31 @@
 #include <array>
 #include <cmath>
 #include <limits>
+#include <utility>
 
 namespace frame {
 
 constexpr f64 kPiD = 3.1415926535897932384626433832795;
 constexpr f32 kPiF = 3.14159265358979323846f;
+
+// Advance the canonical 32-bit LCG (s = s * 1664525 + 1013904223) by composing powers.
+inline std::pair<u32, u32> lcg32Jump(u64 draws) {
+    u32 a = 1664525u, b = 1013904223u, mul = 1u, add = 0u;
+    for (u64 n = draws; n != 0u; n >>= 1u) {
+        if (n & 1u) {
+            add = a * add + b;
+            mul *= a;
+        }
+        b = a * b + b;
+        a *= a;
+    }
+    return {mul, add};
+}
+
+inline u32 lcg32Advance(u32 seed, u64 draws) {
+    const auto [mul, add] = lcg32Jump(draws);
+    return mul * seed + add;
+}
 
 struct Vec2f {
     f32 x = 0.0f, y = 0.0f;

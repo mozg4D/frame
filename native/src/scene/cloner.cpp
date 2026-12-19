@@ -49,31 +49,71 @@ Mat4d placementFrame(Vec3d point, Vec3d direction, bool normalMode) {
     return m;
 }
 
-namespace {
-// Advance the 32-bit LCG by composing powers of its affine transform.
-// Every placement consumes nine draws, including uniform scale.
-std::pair<u32, u32> jump(u64 placements) {
-    u32 a = 1664525u, b = 1013904223u, mul = 1, add = 0;
-    for (u64 n = 9 * placements; n; n >>= 1) {
-        if (n & 1) {
-            add = a * add + b;
-            mul *= a;
-        }
-        b = a * b + b;
-        a *= a;
-    }
-    return {mul, add};
+bool buildSurfaceCofactorMeasure(const Mat4d& world, f64 outCols9[9]) {
+    if (!outCols9) return false;
+    const Vec3d a0{world.m[0], world.m[1], world.m[2]};
+    const Vec3d a1{world.m[4], world.m[5], world.m[6]};
+    const Vec3d a2{world.m[8], world.m[9], world.m[10]};
+    const Vec3d c0 = cross(a1, a2);
+    const Vec3d c1 = cross(a2, a0);
+    const Vec3d c2 = cross(a0, a1);
+    const f64 largest = std::max({length(c0), length(c1), length(c2)});
+    if (!(largest > 1e-18) || !std::isfinite(largest)) return false;
+    const f64 invL = 1.0 / largest;
+    outCols9[0] = c0.x * invL; outCols9[1] = c0.y * invL; outCols9[2] = c0.z * invL;
+    outCols9[3] = c1.x * invL; outCols9[4] = c1.y * invL; outCols9[5] = c1.z * invL;
+    outCols9[6] = c2.x * invL; outCols9[7] = c2.y * invL; outCols9[8] = c2.z * invL;
+    return true;
 }
-} // namespace
+
+Mat4d surfaceSampleWorldFrame(const Mat4d& targetWorld,
+                              const Mat4d& invTargetWorld,
+                              Vec3d localPos,
+                              Vec3d localUnitN) {
+    const Vec3d worldPt = targetWorld.transformPoint(localPos);
+    const Vec3d rawY{
+        localUnitN.x * invTargetWorld.m[0] + localUnitN.y * invTargetWorld.m[1] + localUnitN.z * invTargetWorld.m[2],
+        localUnitN.x * invTargetWorld.m[4] + localUnitN.y * invTargetWorld.m[5] + localUnitN.z * invTargetWorld.m[6],
+        localUnitN.x * invTargetWorld.m[8] + localUnitN.y * invTargetWorld.m[9] + localUnitN.z * invTargetWorld.m[10],
+    };
+    const f64 yl = length(rawY);
+    const Vec3d y = (yl > 1e-12) ? (rawY * (1.0 / yl)) : Vec3d{0.0, 1.0, 0.0};
+    const Mat4d pf = placementFrame({0.0, 0.0, 0.0}, localUnitN, true);
+    const Vec3d localTan{pf.m[0], pf.m[1], pf.m[2]};
+    const Vec3d cr = cross(targetWorld.transformVector(localTan), y);
+    const f64 zl = length(cr);
+    Vec3d z;
+    if (zl > 1e-12) {
+        z = cr * (1.0 / zl);
+    } else {
+        const Vec3d fb = cross(std::abs(y.x) < 0.8 ? Vec3d{1.0, 0.0, 0.0} : Vec3d{0.0, 0.0, 1.0}, y);
+        z = normalize(fb);
+    }
+    const Vec3d x = cross(y, z);
+    Mat4d wf = Mat4d::identity();
+    wf.m[0] = x.x;  wf.m[1] = x.y;  wf.m[2]  = x.z;
+    wf.m[4] = y.x;  wf.m[5] = y.y;  wf.m[6]  = y.z;
+    wf.m[8] = z.x;  wf.m[9] = z.y;  wf.m[10] = z.z;
+    wf.m[12] = worldPt.x; wf.m[13] = worldPt.y; wf.m[14] = worldPt.z;
+    return wf;
+}
+
+Mat4d surfaceSampleToClonerFrame(const Mat4d& targetWorld,
+                                 const Mat4d& invTargetWorld,
+                                 const Mat4d& invClonerWorld,
+                                 Vec3d localPos,
+                                 Vec3d localUnitN) {
+    return Mat4d::mulAffine(invClonerWorld, surfaceSampleWorldFrame(targetWorld, invTargetWorld, localPos, localUnitN));
+}
 
 ClonerPlacements::ClonerPlacements(const ClonerParams& p, u32 total, u32 first, u32 stride)
     : params_(p), total_(std::max(1u, total)), index_(first), stride_(stride), seed_(p.seed) {
     const auto active = [](Vec3d v) { return v.x != 0 || v.y != 0 || v.z != 0; };
     random_ = active(p.randomPos) || active(p.randomAngleDeg) || active(p.randomScale);
     if (random_) {
-        auto [mul, add] = jump(first);
+        auto [mul, add] = lcg32Jump(9ull * static_cast<u64>(first));
         seed_ = mul * seed_ + add;
-        auto skip = jump(stride - 1u);
+        auto skip = lcg32Jump(9ull * static_cast<u64>(stride - 1u));
         skipMul_ = skip.first;
         skipAdd_ = skip.second;
     }

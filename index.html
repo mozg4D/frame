@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-q3NmoGSfud5YsQnAViaHhpNNnEcGgxuVOQFDalkRUKU=">
-<meta name="frame-version" content="2026 20 dec 01:10">
+<meta name="frame-wasm" content="sha256-mEUTg5s0jFRbfCaRuYjrdHagpPGU/wMRUlbq7wiqPJ0=">
+<meta name="frame-version" content="2026 20 dec 01:48">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -51383,11 +51383,15 @@ const FrameWasmCore=(()=>{
     clonerPlacements(p,distribution,first,stride){
       requireReady();
       const axes=['x','y','z'],vector=key=>axes.map(a=>p[key+' '+a]??0);
-      const {length,at,writePath}=distribution,settings=new Float64Array([
-        p.type==='matrix'?0:p.type==='radial'?2:writePath?4:3,...(writePath?[+(p.align==='tangent'),0,0]:distribution.grid||[1,1,1]),
+      const {length,at,writePath,surface}=distribution;
+      const baseSettings=[
+        p.type==='matrix'?0:p.type==='radial'?2:surface?5:writePath?4:3,
+        ...(writePath?[+(p.align==='tangent'),0,0]:distribution.grid||[1,1,1]),
         ...vector('spacing'),p.radius??0,p.angle??0,...vector('random position'),
         ...vector('random angle'),...vector('random scale'),+!!p['uniform scale'],(p.seed??1)>>>0
-      ]);
+      ];
+      const settings=surface?new Float64Array(52):Float64Array.from(baseSettings);
+      if(surface){settings.set(baseSettings,0);settings.set(surface.world,20);settings.set(surface.distributor,36);}
       // Cap transient storage at 32 KiB per active source, even for a large grid.
       // Copy matrices out of the growable heap before publishing occurrences.
       let i=first,rows,cursor=0;
@@ -51399,10 +51403,11 @@ const FrameWasmCore=(()=>{
           try{
             new Float64Array(mem.buffer,ptr,settings.length).set(settings);
             const base=ptr+settings.byteLength;
-            if(at||writePath){
+            if(at||writePath||surface){
               const samples=new Float64Array(mem.buffer,base,count*16);
-              for(let j=0;j<count;j++) {
-                if(writePath)writePath(i+j*stride,samples,j*16);
+              for(let j=0;j<count;j++){
+                if(surface)surface.writeSample(i+j*stride,samples,j*16);
+                else if(writePath)writePath(i+j*stride,samples,j*16);
                 else samples.set(at(i+j*stride),j*16);
               }
             }
@@ -51563,6 +51568,26 @@ const FrameWasmCore=(()=>{
         const raw=takeBytes(ex.frame_wasm_surface_sample_points(pPos,vCount,pIdx,indices.length>>>0,pCum,cumulative.length>>>0,totalArea,count>>>0,seed>>>0));
         return new Float64Array(raw.buffer,raw.byteOffset,count*6).slice();
       }finally{ex.frame_wasm_free(pPos);ex.frame_wasm_free(pIdx);ex.frame_wasm_free(pCum);}
+    },
+    surfaceSamplePointsRange(positions,indices,cumulative,totalArea,first,stride,count,seed){
+      requireReady();stats.surfaceOps++;
+      const n=count>>>0,vCount=(positions.length/3)>>>0;
+      const pPos=allocCopy(positions),pIdx=allocCopy(indices),pCum=allocCopy(cumulative);
+      const outBytes=n*48,outPtr=outBytes?ex.frame_wasm_alloc(outBytes):0,seedPtr=ex.frame_wasm_alloc(4);
+      if((outBytes&&!outPtr)||!seedPtr){
+        if(seedPtr)ex.frame_wasm_free(seedPtr);if(outPtr)ex.frame_wasm_free(outPtr);
+        ex.frame_wasm_free(pPos);ex.frame_wasm_free(pIdx);ex.frame_wasm_free(pCum);
+        throw Error('Could not allocate Cloner surface sample storage');
+      }
+      const fLo=first>>>0,fHi=Math.floor(first/4294967296)>>>0;
+      const sLo=stride>>>0,sHi=Math.floor(stride/4294967296)>>>0;
+      try{
+        if(!ex.frame_wasm_surface_sample_points_range(pPos,vCount,pIdx,indices.length>>>0,pCum,cumulative.length>>>0,totalArea,fLo,fHi,sLo,sHi,n,seed>>>0,outPtr,seedPtr))throw Error(lastErr());
+        return n?new Float64Array(mem.buffer,outPtr,n*6).slice():new Float64Array(0);
+      }finally{
+        ex.frame_wasm_free(seedPtr);if(outPtr)ex.frame_wasm_free(outPtr);
+        ex.frame_wasm_free(pPos);ex.frame_wasm_free(pIdx);ex.frame_wasm_free(pCum);
+      }
     },
     fastPatchWirePack(indices,cageEdgePairs,cageEdgeRefs){
       requireReady();stats.fastPatchPacks++;
@@ -73918,16 +73943,7 @@ throw e;
 state.pending = false; }
 }
     const replicaPlacements=new Map();let replicaQueue=Promise.resolve(),replicaBuilding=false;
-    function placementFrame(point, direction, normal = false) {
-      const x = FM.unit(direction),
-        up = Math.abs(x[1]) < .95 ? [0, 1, 0] : [0, 0, 1], z = FM.unit(FM.cross(x, up)),
-        y = FM.cross(z, x), m = FM.I();
-      m.set(normal ? y : x, 0);
-      m.set(normal ? x : y, 4);
-      m.set(normal ? FM.scale(z, -1) : z, 8);
-      m.set(point, 12);
-      return m;
-    }
+    const SURFACE_PAGE_SHIFT=14,SURFACE_PAGE_SAMPLES=1<<SURFACE_PAGE_SHIFT,SURFACE_PAGE_MASK=SURFACE_PAGE_SAMPLES-1;
     const surfaceSamplers=new Map();
     // The cofactor maps a triangle's oriented area vector into world space.
     // A common scale cancels from every sampling probability.
@@ -73935,82 +73951,66 @@ state.pending = false; }
       const axes=[0,4,8].map(k=>world.subarray(k,k+3));
       const columns=axes.map((_,i)=>FM.cross(axes[(i+1)%3],axes[(i+2)%3]));
       const lengths=columns.map(v=>Math.hypot(...v)),largest=Math.max(...lengths);
-      const ratios=lengths.map(n=>n/largest),unit=columns.map((v,i)=>FM.scale(v,1/lengths[i]));
+      if(!(largest>1e-18)||!Number.isFinite(largest))return {key:'degenerate',columns:[0,0,0,0,0,0,0,0,0]};
+      const ratios=lengths.map(n=>n/largest),unit=columns.map((v,i)=>lengths[i]>0?FM.scale(v,1/lengths[i]):[0,0,0]);
       const cosines=unit.map((v,i)=>FM.dot(v,unit[(i+1)%3]));
       const key=[...ratios,...cosines.map(v=>Math.abs(v)<1e-14?0:v)].map(v=>v.toPrecision(13)).join('/');
       return {key,columns:columns.flatMap(v=>v.map(x=>x/largest))};
     }
     function surfaceWorker(){
-      let positions,indices,cumulative,measureKey,total,wRt=null,wPos=0,wIdx=0,wCum=0,wVerts=0,wTris=0;
+      const MAX_CHUNK=16384;
+      let measureKey=null,total=0,wRt=null,wPos=0,wIdx=0,wCum=0,wOut=0,wOutCap=0,wSeedPtr=0,wVerts=0,wTris=0;
       function freeWasmMesh(){
         if(!wRt)return;
         if(wPos){wRt.ex.frame_wasm_free(wPos);wPos=0;}
         if(wIdx){wRt.ex.frame_wasm_free(wIdx);wIdx=0;}
         if(wCum){wRt.ex.frame_wasm_free(wCum);wCum=0;}
+        if(wOut){wRt.ex.frame_wasm_free(wOut);wOut=0;wOutCap=0;}
+        if(wSeedPtr){wRt.ex.frame_wasm_free(wSeedPtr);wSeedPtr=0;}
       }
       function updateAreas(measure){
         if(measure.key===measureKey)return;
-        if(wRt&&wPos&&wIdx){
-          const pCols=wRt.alloc(Float64Array.from(measure.columns));
-          try{
-            const raw=wRt.takeBytes(wRt.ex.frame_wasm_surface_sample_areas(wPos,wVerts,wIdx,wTris*3,pCols));
-            const f64=new Float64Array(raw.buffer,raw.byteOffset,raw.byteLength>>>3);
-            total=f64[0];
-            if(wCum){wRt.ex.frame_wasm_free(wCum);wCum=0;}
-            wCum=wRt.alloc(f64.subarray(1));
-            measureKey=measure.key;
-            return;
-          }finally{wRt.ex.frame_wasm_free(pCols);}
-        }
-        const m=measure.columns;
-        total=0;
-        for(let i=0;i<indices.length;i+=3){
-          const a=indices[i]*3,b=indices[i+1]*3,c=indices[i+2]*3;
-          const ux=positions[b]-positions[a],uy=positions[b+1]-positions[a+1],uz=positions[b+2]-positions[a+2];
-          const vx=positions[c]-positions[a],vy=positions[c+1]-positions[a+1],vz=positions[c+2]-positions[a+2];
-          const x=uy*vz-uz*vy,y=uz*vx-ux*vz,z=ux*vy-uy*vx;
-          total+=Math.hypot(m[0]*x+m[3]*y+m[6]*z,m[1]*x+m[4]*y+m[7]*z,m[2]*x+m[5]*y+m[8]*z);
-          cumulative[i/3]=total;
-        }
-        if(!(total>0))throw Error('Object Cloner needs a nondegenerate surface');
-        measureKey=measure.key;
+        if(!wRt||!wPos||!wIdx)throw Error('Object Cloner needs a nondegenerate surface');
+        const pCols=wRt.alloc(Float64Array.from(measure.columns));
+        try{
+          const raw=wRt.takeBytes(wRt.ex.frame_wasm_surface_sample_areas(wPos,wVerts,wIdx,wTris*3,pCols));
+          const f64=new Float64Array(raw.buffer,raw.byteOffset,raw.byteLength>>>3);
+          total=f64[0];
+          if(wCum){wRt.ex.frame_wasm_free(wCum);wCum=0;}
+          wCum=wRt.alloc(f64.subarray(1));
+          measureKey=measure.key;
+        }finally{wRt.ex.frame_wasm_free(pCols);}
       }
       onmessage=({data:d})=>{try{
         if(d.op==='init-wasm'){wRt=typeof createWorkerWasmRuntime==='function'?createWorkerWasmRuntime(d.module):null;return;}
+        if(!wRt)throw Error('Frame WASM core is unavailable for surface sampling');
         if(d.op==='prepare'){
-          positions=d.positions;indices=d.indices;measureKey=null;
-          if(wRt){
-            freeWasmMesh();
-            wVerts=(positions.length/3)>>>0;wTris=(indices.length/3)>>>0;
-            if(wVerts&&wTris){wPos=wRt.alloc(positions);wIdx=wRt.alloc(indices);}
-            postMessage({id:d.id,result:{triangles:wTris}});return;
-          }
-          cumulative=new Float64Array(indices.length/3);
-          postMessage({id:d.id,result:{triangles:cumulative.length}});return;
+          freeWasmMesh();measureKey=null;total=0;
+          wVerts=(d.positions.length/3)>>>0;wTris=(d.indices.length/3)>>>0;
+          if(wVerts&&wTris){wPos=wRt.alloc(d.positions);wIdx=wRt.alloc(d.indices);}
+          wSeedPtr=wRt.ex.frame_wasm_alloc(4);
+          if(!wSeedPtr)throw Error('Could not allocate Cloner surface sample storage');
+          postMessage({id:d.id,result:{triangles:wTris}});return;
         }
         updateAreas(d.measure);
-        if(!Number.isSafeInteger(d.count)||d.count<0||!Number.isSafeInteger(d.count*48))throw Error('Cloner sample storage exceeds addressable bytes');
-        if(wRt&&wCum&&d.count<=10000000){
-          const raw=wRt.takeBytes(wRt.ex.frame_wasm_surface_sample_points(wPos,wVerts,wIdx,wTris*3,wCum,wTris,total,d.count>>>0,d.seed>>>0));
-          const out=new Float64Array(raw.buffer,raw.byteOffset,d.count*6).slice();
-          postMessage({id:d.id,result:out,wasmUsed:true},[out.buffer]);return;
+        const count=d.count>>>0;
+        if(!Number.isSafeInteger(d.first)||d.first<0||!Number.isSafeInteger(d.count)||d.count<0||count>MAX_CHUNK)
+          throw Error('Cloner sample storage exceeds addressable bytes');
+        if(count===0){postMessage({id:d.id,result:new Float64Array(0),wasmUsed:true});return;}
+        const bytes=count*48;
+        if(bytes>wOutCap){
+          if(wOut){wRt.ex.frame_wasm_free(wOut);wOut=0;wOutCap=0;}
+          wOut=wRt.ex.frame_wasm_alloc(bytes);
+          if(!wOut)throw Error('Could not allocate Cloner surface sample storage');
+          wOutCap=bytes;
         }
-        let seed=d.seed>>>0;
-        const rand=()=>{seed=(Math.imul(seed,1664525)+1013904223)>>>0;return seed/4294967296;};
+        const fLo=d.first>>>0,fHi=Math.floor(d.first/4294967296)>>>0;
+        if(!wRt.ex.frame_wasm_surface_sample_points_range(wPos,wVerts,wIdx,wTris*3,wCum,wTris,total,fLo,fHi,1,0,count,d.seed>>>0,wOut,wSeedPtr))
+          throw Error(wRt.err());
         let out;
-        try{out=new Float64Array(d.count*6);}
+        try{out=new Float64Array(wRt.mem.buffer,wOut,count*6).slice();}
         catch(error){if(error instanceof RangeError)throw Error('Could not allocate Cloner surface sample storage');throw error;}
-        for(let i=0;i<d.count;i++){
-          const area=rand()*total;
-          let lo=0,hi=cumulative.length-1;
-          while(lo<hi){const mid=(lo+hi)>>>1;if(cumulative[mid]<=area)lo=mid+1;else hi=mid;}
-          const a=indices[lo*3]*3,b=indices[lo*3+1]*3,c=indices[lo*3+2]*3,u=Math.sqrt(rand()),v=rand();
-          const ux=positions[b]-positions[a],uy=positions[b+1]-positions[a+1],uz=positions[b+2]-positions[a+2];
-          const vx=positions[c]-positions[a],vy=positions[c+1]-positions[a+1],vz=positions[c+2]-positions[a+2];
-          const normal=[uy*vz-uz*vy,uz*vx-ux*vz,ux*vy-uy*vx],length=Math.hypot(...normal);
-          for(let k=0;k<3;k++){out[i*6+k]=positions[a+k]*(1-u)+positions[b+k]*u*(1-v)+positions[c+k]*u*v;out[i*6+3+k]=normal[k]/length;}
-        }
-        postMessage({id:d.id,result:out},[out.buffer]);
+        postMessage({id:d.id,result:out,wasmUsed:true},[out.buffer]);
       }catch(e){postMessage({id:d.id,error:e.message});}};
     }
     function disposeSurfaceSampler(state) {
@@ -74070,10 +74070,29 @@ state.pending = false; }
             [raw.vertices.buffer, raw.indices.buffer]
           );
         });
-      state.sample = async(count, seed, measure) => {
+      state.sample = async(count, seed, measure, opts = {}) => {
         await state.ready;
         state.requests++;
-        return request('sample', { count, seed, measure });
+        const isCurrent = opts.isCurrent || (() => !state.disposed);
+        const abortErr = () => new DOMException('Surface sample cancelled', 'AbortError');
+        if (!isCurrent()) throw abortErr();
+        const reuse = opts.reuse && opts.reuse.seed === seed && opts.reuse.measureKey === measure.key ? opts.reuse : null;
+        const fullPages = Math.floor(count / SURFACE_PAGE_SAMPLES);
+        const reusedPages = reuse ? Math.min(reuse.fullPages, fullPages) : 0;
+        const pages = reuse ? reuse.pages.slice(0, reusedPages) : [];
+        let filled = reusedPages * SURFACE_PAGE_SAMPLES;
+        if (count === 0 || filled === count) {
+          await request('sampleChunk', { first: filled, count: 0, seed, measure });
+          if (!isCurrent()) throw abortErr();
+        }
+        while (filled < count) {
+          const chunkCount = Math.min(SURFACE_PAGE_SAMPLES, count - filled);
+          const chunk = await request('sampleChunk', { first: filled, count: chunkCount, seed, measure });
+          if (!isCurrent()) throw abortErr();
+          pages.push(chunk);
+          filled += chunkCount;
+        }
+        return { pages, count, seed, measureKey: measure.key, fullPages };
       };
       return state;
     }
@@ -74130,44 +74149,44 @@ state.pending = false; }
         throw frameReplicaCapacityError('Native component selection exceeds the GPU storage limit');
       return bytes;
     }
-    function surfacePlacements(n,target,mesh){
+    function surfacePlacements(n,target,mesh,checkCount){
       const targetWorld=objectWorld(target.nativeHash),world=mesh.replicaMatrix?FM.mul(targetWorld,mesh.replicaMatrix):targetWorld;
       const distributor=objectWorld(n.nativeHash);
       const sampler=surfaceSampler(mesh),measure=surfaceAreaMeasure(world),p=n.params;
-      const key=[target.nativeHash,p.count,p.seed,measure.key].join(':');
+      const seed=(p.seed??1)>>>0;
+      const key=[target.nativeHash,p.count,seed,measure.key].join(':');
       let cache=replicaPlacements.get(n.id);
       if(cache?.key!==key||cache.sampler!==sampler){
-        cache={key,sampler,targetHash:target.nativeHash,ownerHash:n.nativeHash,pending:true,frames:cache?.frames||[]};
+        const count=frameReplicaPlacementCount(Number(frameClonerPlacementCount(p)));
+        if(checkCount)checkCount(count);
+        const priorData=cache?.sampler===sampler&&cache?.targetHash===target.nativeHash?(cache.sampleData||cache.priorData||null):null;
+        cache={key,sampler,targetHash:target.nativeHash,ownerHash:n.nativeHash,pending:true,sampleData:null,priorData};
         replicaPlacements.set(n.id,cache);
         const space=scene,current=()=>scene===space&&replicaPlacements.get(n.id)===cache;
         replicaQueue=replicaQueue.then(async()=>{
           if(!current())return;
-          const count=frameReplicaPlacementCount(Number(frameClonerPlacementCount(p)));
-          const samples=await sampler.sample(count,p.seed|0,measure);
+          const data=await sampler.sample(count,seed,measure,{isCurrent:current,reuse:priorData});
           if(!current())return;
-          cache.samples=samples;cache.pending=false;syncReplicas();draw(true);
-        }).catch(e=>{if(current()){cache.pending=false;cache.error=/Cloner (?:sample storage|surface sample storage)|Could not allocate Cloner/.test(e.message)?
+          cache.sampleData=data;cache.priorData=null;cache.pending=false;syncReplicas();draw(true);
+        }).catch(e=>{if(current()&&e?.name!=='AbortError'){cache.pending=false;cache.error=/Cloner (?:sample storage|surface sample storage)|Could not allocate Cloner/.test(e.message)?
             frameReplicaCapacityError(e.message):e;syncReplicas(new Set([n.id]));draw(true);}});
       }
       if(cache.error)throw cache.error;
-      if(!cache.samples||cache.world&&FM.equal(cache.world,world)&&FM.equal(cache.distributor,distributor))return cache.frames;
-      const samples=cache.samples,toCloner=FM.inv(distributor);
-      if(!cache.world||!FM.equal(cache.world,world)||!cache.worldFrames){
-        const inverse=FM.inv(world),wf=[];
-        for(let i=0;i<samples.length;i+=6){
-          const point=FM.point(world,samples.subarray(i,i+3)),normal=samples.subarray(i+3,i+6);
-          const y=FM.unit([0,4,8].map(j=>FM.dot(normal,inverse.subarray(j,j+3))));
-          const tangent=placementFrame([0,0,0],normal,true).subarray(0,3);
-          const z=FM.unit(FM.cross(FM.point(world,tangent,0),y)),frame=FM.I();
-          frame.set(FM.cross(y,z),0);frame.set(y,4);frame.set(z,8);frame.set(point,12);
-          wf.push(frame);
+      const active=cache.sampleData||cache.priorData;
+      if(!active||!active.count)return {length:0,at:()=>FM.I()};
+      const pages=active.pages;
+      return {
+        length:active.count,
+        surface:{
+          world,
+          distributor,
+          writeSample(index,dst,base){
+            const page=pages[index>>>SURFACE_PAGE_SHIFT],off=(index&SURFACE_PAGE_MASK)*6;
+            dst[base]=page[off];dst[base+1]=page[off+1];dst[base+2]=page[off+2];
+            dst[base+3]=page[off+3];dst[base+4]=page[off+4];dst[base+5]=page[off+5];
+          }
         }
-        cache.world=world.slice();cache.worldFrames=wf;
-      }
-      const wf=cache.worldFrames,frames=new Array(wf.length);
-      for(let i=0;i<wf.length;i++)frames[i]=FM.mul(toCloner,wf[i]);
-      cache.distributor=distributor.slice();cache.frames=frames;
-      return frames;
+      };
     }
     function frameClonerPathIndices(length,step,offset,closed){
       const range=FrameWasmCore.clonerPathIndices(length,step,offset,closed);
@@ -74233,12 +74252,9 @@ state.pending = false; }
       if(!target.splineData&&!FrameSpline.states.get(target.id)?.data)return null;
       return frameClonerPathPlan(n,target,p).length;
     }
-    function objectPlacements(n,target){
+    function objectPlacements(n,target,checkCount){
       const mesh=scene.meshes.find(m=>m.hashId===target.nativeHash);
-      if(mesh){
-        const list=surfacePlacements(n,target,mesh);
-        return {length:list.length,at:i=>list[i]};
-      }
+      if(mesh)return surfacePlacements(n,target,mesh,checkCount);
       const plan=frameClonerPathPlan(n,target,n.params);
       replicaPlacements.set(n.id,{isPath:true,targetHash:target.nativeHash,ownerHash:n.nativeHash,ownerWorld:objectWorld(n.nativeHash).slice(),targetWorld:objectWorld(target.nativeHash).slice()});
       return {length:frameReplicaPlacementCount(Number(plan.length)),writePath:plan.writePath};
@@ -74789,7 +74805,7 @@ state.pending = false; }
         let canonical=source;while(canonical.replicaSource)canonical=canonical.replicaSource;return inputs.get(c.id)?.has(source.curve?source.display.hash:canonical.hashId)||false;
       }
       const placementArray=list=>({length:list.length,at:i=>list[i]});
-      function matrix(n){
+      function matrix(n,checkCount){
         const p=n.params,axes=['x','y','z'];
         if(n.type==='instance')return placementArray([FM.I()]);
         if(n.type==='symmetry'){
@@ -74812,7 +74828,7 @@ state.pending = false; }
         }
         const target=objectReference(p.object);
         if(!target||target===n||sourceDescendant(n.id,target.id))throw Error('Object Cloner requires an independent source');
-        return objectPlacements(n,target);
+        return objectPlacements(n,target,checkCount);
       }
       function evaluate(n) {
         if (wanted.has(n.nativeHash)) return wanted.get(n.nativeHash);
@@ -74845,12 +74861,20 @@ state.pending = false; }
             for (const child of sourceChildren.get(n.id) || [])
             collect(child);
         }
-        const result = [], updates = [],
-          transforms = n.enabled ? matrix(n) : placementArray([]), cloner = n.type === 'cloner',
-          p = n.params;
+        const result = [], updates = [], cloner = n.type === 'cloner', p = n.params;
       const choices=[...new Set(families.values())],familyIndices=new Map(choices.map((family,i)=>[family,i])),
         reference=n.type==='instance'?objectReference(p.object,n):null,step=cloner?choices.length:1,
         firstFor=source=>cloner?familyIndices.get(families.get(source)):0;
+      const checkCount=count=>{
+        let check=layout,ownerTotal=0;
+        for(const source of sources){
+          const first=firstFor(source),nCopies=first<count?1+Math.floor((count-1-first)/step):0;
+          ownerTotal=frameReplicaPlacementCount(ownerTotal+nCopies);
+          check=frameReplicaLayout(check,source.curve?{meshes:0,curves:nCopies,faces:0}:
+            {meshes:nCopies,curves:0,faces:nCopies*source.triangleCount});
+        }
+      };
+        const transforms = n.enabled ? matrix(n, checkCount) : placementArray([]);
       let planned=layout,ownerCount=0;
       for(const source of sources){
         const first=firstFor(source),count=first<transforms.length?1+Math.floor((transforms.length-1-first)/step):0;
@@ -75890,8 +75914,22 @@ state.pending = false; }
         while(scopes){await device.popErrorScope().catch(()=>{});scopes--;}
       }
     }
+    function assertExportableVisibleScene(){
+      const isVisible=n=>{
+        for(let cur=n,seen=new Set();cur;cur=cur.parent?node(cur.parent):null){
+          if(seen.has(cur.id))break;
+          seen.add(cur.id);
+          if(!cur.visible)return false;
+        }
+        return true;
+      };
+      const invalid=nodes.find(n=>!n.fileSource&&n.enabled&&(n.splineError||n.fileError)&&
+        isVisible(n)&&frameSoloContains(n));
+      if(invalid)throw Error(invalid.name+': '+(invalid.fileError||invalid.splineError));
+    }
     async function saveSTL(writable=null){
       await FrameMorph.flush();await FrameSpline.flush();await selectionQueue;await editSerial;await replicaQueue;
+      assertExportableVisibleScene();
       const space=scene,meshes=nativeSurfaceOccurrences().filter(m=>m.frameVisible!==false&&m.triangleCount),count=meshes.reduce((n,m)=>n+m.triangleCount,0);
       if(!count||count>0xffffffff)throw Error('STL needs 1..4294967295 visible triangles');
       const parts = [],
@@ -75931,6 +75969,7 @@ state.pending = false; }
     }
     async function saveGLB(writable=null){
       await FrameMorph.flush();await FrameSpline.flush();await selectionQueue;await editSerial;await replicaQueue;await appearanceQueue;
+      assertExportableVisibleScene();
       const input=await glbSceneSnapshot(),doc={asset:{version:'2.0',generator:'Frame'},scene:0,scenes:[{nodes:[]}],nodes:[],meshes:[],materials:[],accessors:[],bufferViews:[],buffers:[]},parts=[];let length=0;
       const block = (bytes, target) => {
         const id = doc.bufferViews.length;
@@ -79374,7 +79413,7 @@ state.pending = false; }
       return { objects, materials, images: [] };
     }
     async function save3MF(writable=null){
-      await FrameMorph.flush();await FrameSpline.flush();await selectionQueue;await editSerial;await replicaQueue;await appearanceQueue;nativeIOStart('Saving 3MF…');try{
+      await FrameMorph.flush();await FrameSpline.flush();await selectionQueue;await editSerial;await replicaQueue;await appearanceQueue;assertExportableVisibleScene();nativeIOStart('Saving 3MF…');try{
       const space = scene, meshes = nativeSurfaceOccurrences().filter(
         m => m.frameVisible !== false && m.triangleCount
       );
@@ -79792,7 +79831,7 @@ state.pending = false; }
     }
     async function saveIndexedMesh(format,writable=null){
       const vtk=format==='vtk';
-      await FrameMorph.flush();await FrameSpline.flush();await selectionQueue;await editSerial;await replicaQueue;nativeIOStart('Saving '+format.toUpperCase()+'…');try{
+      await FrameMorph.flush();await FrameSpline.flush();await selectionQueue;await editSerial;await replicaQueue;assertExportableVisibleScene();nativeIOStart('Saving '+format.toUpperCase()+'…');try{
       const space = scene,
         meshes = nativeSurfaceOccurrences().filter(m => m.frameVisible !== false && m.triangleCount),
         vertices = meshes.reduce((n, m) => n + m.vertexCount, 0),

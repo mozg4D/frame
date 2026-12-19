@@ -739,6 +739,203 @@ async function main() {
         const s100 = core.surfaceSamplePoints(grid.positions, grid.indices, aWasm.cumulative, aWasm.total, 100, 42);
         assertBitExact(s100, bSampWasm.res.subarray(0, 600), 'Surface Cloner prefix stability');
         results.push({ name: 'Surface Cloner (50k samples)', jsMs: bSampJs.ms, wasmMs: bSampWasm.ms });
+
+        // Bounded range/continuation sampler, asymmetric uneven-area mesh with degenerate tri,
+        // seed 0, high logical offset, two source families, reflected+nonuniform transform & 9-draw PSR independence.
+        const jsLcgAdvance = (seedIn, draws) => {
+            let a = 1664525, b = 1013904223, mul = 1, add = 0;
+            let n = BigInt(draws);
+            while (n > 0n) {
+                if (n & 1n) {
+                    add = (Math.imul(a, add) + b) >>> 0;
+                    mul = Math.imul(mul, a) >>> 0;
+                }
+                b = (Math.imul(a, b) + b) >>> 0;
+                a = Math.imul(a, a) >>> 0;
+                n >>= 1n;
+            }
+            return (Math.imul(mul, seedIn >>> 0) + add) >>> 0;
+        };
+        const jsSampleRange = (pos, idx, cum, total, first, stride, count, seedIn) => {
+            const out = new Float64Array(count * 6);
+            let seed = jsLcgAdvance(seedIn, 3n * BigInt(first));
+            const rand = () => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed / 4294967296; };
+            for (let i = 0; i < count; i++) {
+                const area = rand() * total;
+                let lo = 0, hi = cum.length - 1;
+                while (lo < hi) { const mid = (lo + hi) >>> 1; if (cum[mid] <= area) lo = mid + 1; else hi = mid; }
+                const a = idx[lo * 3] * 3, b = idx[lo * 3 + 1] * 3, c = idx[lo * 3 + 2] * 3, u = Math.sqrt(rand()), v = rand();
+                const ux = pos[b] - pos[a], uy = pos[b + 1] - pos[a + 1], uz = pos[b + 2] - pos[a + 2];
+                const vx = pos[c] - pos[a], vy = pos[c + 1] - pos[a + 1], vz = pos[c + 2] - pos[a + 2];
+                const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx, l = Math.hypot(nx, ny, nz);
+                for (let k = 0; k < 3; k++) {
+                    out[i * 6 + k] = pos[a + k] * (1 - u) + pos[b + k] * u * (1 - v) + pos[c + k] * u * v;
+                }
+                if (l > 0) { out[i * 6 + 3] = nx / l; out[i * 6 + 4] = ny / l; out[i * 6 + 5] = nz / l; }
+                else { out[i * 6 + 3] = 0; out[i * 6 + 4] = 1; out[i * 6 + 5] = 0; }
+                if (stride > 1) seed = jsLcgAdvance(seed, 3n * BigInt(stride - 1));
+            }
+            return out;
+        };
+        const mat4Mul = (a, b) => {
+            const r = new Float64Array(16);
+            for (let c = 0; c < 4; c++) for (let row = 0; row < 4; row++) {
+                let s = 0;
+                for (let k = 0; k < 4; k++) s += a[k * 4 + row] * b[c * 4 + k];
+                r[c * 4 + row] = s;
+            }
+            return r;
+        };
+        const mat4Inv = (m) => {
+            const c0 = [m[0], m[1], m[2]], c1 = [m[4], m[5], m[6]], c2 = [m[8], m[9], m[10]];
+            const cross = (u, v) => [u[1]*v[2]-u[2]*v[1], u[2]*v[0]-u[0]*v[2], u[0]*v[1]-u[1]*v[0]];
+            const dot = (u, v) => u[0]*v[0]+u[1]*v[1]+u[2]*v[2];
+            const r0 = cross(c1, c2), r1 = cross(c2, c0), r2 = cross(c0, c1), det = dot(c0, r0);
+            const o = Float64Array.from([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
+            for (let k = 0; k < 3; k++) { o[k*4] = r0[k]/det; o[k*4+1] = r1[k]/det; o[k*4+2] = r2[k]/det; }
+            for (let row = 0; row < 3; row++) o[12+row] = -(o[row]*m[12]+o[4+row]*m[13]+o[8+row]*m[14]);
+            return o;
+        };
+        const refSurfaceFrame = (world, distributor, sample) => {
+            const inv = mat4Inv(world), toCloner = mat4Inv(distributor);
+            const cross = (u, v) => [u[1]*v[2]-u[2]*v[1], u[2]*v[0]-u[0]*v[2], u[0]*v[1]-u[1]*v[0]];
+            const dot = (u, v) => u[0]*v[0]+u[1]*v[1]+u[2]*v[2];
+            const unit = v => { const l = Math.hypot(...v); return l > 1e-12 ? v.map(x => x / l) : [0, 1, 0]; };
+            const pt = (m, v, w = 1) => [0,1,2].map(r => m[r]*v[0]+m[4+r]*v[1]+m[8+r]*v[2]+m[12+r]*w);
+            const point = pt(world, sample.subarray(0, 3), 1), normal = Array.from(sample.subarray(3, 6));
+            const y = unit([0,4,8].map(j => dot(normal, inv.subarray(j, j+3))));
+            const nx = unit(normal), up = Math.abs(nx[1]) < 0.95 ? [0,1,0] : [0,0,1];
+            const cz = unit(cross(nx, up)), localTan = cross(cz, nx);
+            const cr = cross(pt(world, localTan, 0), y), cl = Math.hypot(...cr);
+            const z = cl > 1e-12 ? cr.map(x => x / cl) : unit(cross(Math.abs(y[0]) < 0.8 ? [1,0,0] : [0,0,1], y));
+            const x = cross(y, z);
+            const wf = Float64Array.from([...x, 0, ...y, 0, ...z, 0, ...point, 1]);
+            return mat4Mul(toCloner, wf);
+        };
+        const refApplyPsr = (frame, p, index) => {
+            let s = jsLcgAdvance(p.seed >>> 0, 9n * BigInt(index));
+            const randSym = () => { s = (Math.imul(s, 1664525) + 1013904223) >>> 0; return s / 2147483648 - 1; };
+            const rx = randSym() * p['random angle x'] * Math.PI / 180;
+            const ry = randSym() * p['random angle y'] * Math.PI / 180;
+            const rz = randSym() * p['random angle z'] * Math.PI / 180;
+            const rotX = Float64Array.from([1,0,0,0, 0,Math.cos(rx),Math.sin(rx),0, 0,-Math.sin(rx),Math.cos(rx),0, 0,0,0,1]);
+            const rotY = Float64Array.from([Math.cos(ry),0,-Math.sin(ry),0, 0,1,0,0, Math.sin(ry),0,Math.cos(ry),0, 0,0,0,1]);
+            const rotZ = Float64Array.from([Math.cos(rz),Math.sin(rz),0,0, -Math.sin(rz),Math.cos(rz),0,0, 0,0,1,0, 0,0,0,1]);
+            const v = mat4Mul(mat4Mul(rotX, rotY), rotZ);
+            const sx0 = Math.max(1e-6, 1 + randSym() * p['random scale x'] / 100);
+            const sy0 = Math.max(1e-6, 1 + randSym() * p['random scale y'] / 100);
+            const sz0 = Math.max(1e-6, 1 + randSym() * p['random scale z'] / 100);
+            const sx = sx0, sy = p['uniform scale'] ? sx0 : sy0, sz = p['uniform scale'] ? sx0 : sz0;
+            for (let k = 0; k < 3; k++) { v[k] *= sx; v[4+k] *= sy; v[8+k] *= sz; }
+            const out = mat4Mul(frame, v);
+            out[12] += randSym() * p['random position x'];
+            out[13] += randSym() * p['random position y'];
+            out[14] += randSym() * p['random position z'];
+            return out;
+        };
+
+        // 5 asymmetric triangles: areas ~0.25, ~100, 0 (degenerate), ~1, ~5
+        const asymPos = Float32Array.from([
+            0.2, 0.1, -0.3,   0.9, 0.1, -0.3,   0.2, 0.8142857, 0.1,  // small (~0.25)
+            2.0, -1.0, 1.0,   16.1421, -1.0, 1.0,  3.5, 13.1421, 5.2, // huge (~100)
+            5.0, 5.0, 5.0,    6.0, 6.0, 6.0,    7.0, 7.0, 7.0,        // degenerate (0)
+            -3.0, 2.0, -4.0,  -1.2, 2.3, -4.0,  -2.9, 3.1, -3.5,      // medium-small (~1)
+            -10.0, 0.5, 2.0,  -6.5, 0.8, 2.2,   -9.8, 3.3, 4.1,       // medium (~5)
+        ]);
+        const asymIdx = Uint32Array.from([0,1,2, 3,4,5, 6,7,8, 9,10,11, 12,13,14]);
+        // Reflected (det < 0) + nonuniform scale + rotation + translation
+        const rxT = 0.41, ryT = -0.63, rzT = 0.27;
+        const tRot = mat4Mul(
+            mat4Mul(Float64Array.from([1,0,0,0, 0,Math.cos(rxT),Math.sin(rxT),0, 0,-Math.sin(rxT),Math.cos(rxT),0, 0,0,0,1]),
+                    Float64Array.from([Math.cos(ryT),0,-Math.sin(ryT),0, 0,1,0,0, Math.sin(ryT),0,Math.cos(ryT),0, 0,0,0,1])),
+            Float64Array.from([Math.cos(rzT),Math.sin(rzT),0,0, -Math.sin(rzT),Math.cos(rzT),0,0, 0,0,1,0, 0,0,0,1])
+        );
+        const targetWorld = mat4Mul(tRot, Float64Array.from([-1.5,0,0,0, 0,0.7,0,0, 0,0,2.3,0, 12.5,-4.25,8.75,1]));
+        const clonerWorld = Float64Array.from([0.8,0.6,0,0, -0.6,0.8,0,0, 0,0,1,0, -3.0,7.5,2.25,1]);
+        const axesW = [0, 4, 8].map(k => Array.from(targetWorld.subarray(k, k + 3)));
+        const cross3 = (u, v) => [u[1]*v[2]-u[2]*v[1], u[2]*v[0]-u[0]*v[2], u[0]*v[1]-u[1]*v[0]];
+        const cof = [0, 1, 2].map(i => cross3(axesW[(i + 1) % 3], axesW[(i + 2) % 3]));
+        const maxCof = Math.max(...cof.map(v => Math.hypot(...v)));
+        const asymCols9 = cof.flatMap(v => v.map(x => x / maxCof));
+
+        assert.equal(typeof core.surfaceSamplePointsRange, 'function', 'browser FrameWasmCore missing surfaceSamplePointsRange');
+        assert.equal(typeof loader.surfaceSamplePointsRange, 'function', 'frame_wasm_loader missing surfaceSamplePointsRange');
+
+        const asymAreas = core.surfaceSampleAreas(asymPos, asymIdx, asymCols9);
+        const asymJsAreas = jsAreas(asymPos, asymIdx, asymCols9);
+        assertCloseArray(asymAreas.cumulative, asymJsAreas.cumulative, 1e-12, 'Asymmetric surface CDF');
+
+        for (const seed of [0, 42, 0xfffffffe]) {
+            const full700 = core.surfaceSamplePointsRange(asymPos, asymIdx, asymAreas.cumulative, asymAreas.total, 0, 1, 700, seed);
+            const loader700 = loader.surfaceSamplePointsRange(asymPos, asymIdx, asymAreas.cumulative, asymAreas.total, 0, 1, 700, seed);
+            assertBitExact(full700, loader700, `Surface range browser vs loader seed=${seed}`);
+            const ref700 = jsSampleRange(asymPos, asymIdx, asymAreas.cumulative, asymAreas.total, 0, 1, 700, seed);
+            assertCloseArray(full700, ref700, 1e-11, `Surface range vs JS ref seed=${seed}`);
+
+            // Partitioned chunks crossing batch boundaries (256)
+            const chunkSizes = [1, 17, 256, 257, 169];
+            const stitched = new Float64Array(700 * 6);
+            let off = 0;
+            for (const sz of chunkSizes) {
+                const part = core.surfaceSamplePointsRange(asymPos, asymIdx, asymAreas.cumulative, asymAreas.total, off, 1, sz, seed);
+                stitched.set(part, off * 6);
+                off += sz;
+            }
+            assertBitExact(stitched, full700, `Partitioned surface samples seed=${seed}`);
+
+            // Prefix stability (count edit 700 -> 300)
+            const prefix300 = core.surfaceSamplePointsRange(asymPos, asymIdx, asymAreas.cumulative, asymAreas.total, 0, 1, 300, seed);
+            assertBitExact(prefix300, full700.subarray(0, 300 * 6), `Surface range prefix seed=${seed}`);
+
+            // Two source families (stride = 2) interleaved == stride = 1 bit-exact
+            const fam0 = core.surfaceSamplePointsRange(asymPos, asymIdx, asymAreas.cumulative, asymAreas.total, 0, 2, 350, seed);
+            const fam1 = core.surfaceSamplePointsRange(asymPos, asymIdx, asymAreas.cumulative, asymAreas.total, 1, 2, 350, seed);
+            const interleaved = new Float64Array(700 * 6);
+            for (let i = 0; i < 350; i++) {
+                interleaved.set(fam0.subarray(i * 6, i * 6 + 6), (i * 2) * 6);
+                interleaved.set(fam1.subarray(i * 6, i * 6 + 6), (i * 2 + 1) * 6);
+            }
+            assertBitExact(interleaved, full700, `Two-family strided surface samples seed=${seed}`);
+        }
+
+        // High logical offset random access (>10M) with tiny 16-sample output buffer and seed=0
+        for (const stride of [1, 2]) {
+            const hiFirst = 10000007;
+            const hiWasm = core.surfaceSamplePointsRange(asymPos, asymIdx, asymAreas.cumulative, asymAreas.total, hiFirst, stride, 16, 0);
+            const hiRef = jsSampleRange(asymPos, asymIdx, asymAreas.cumulative, asymAreas.total, hiFirst, stride, 16, 0);
+            assertCloseArray(hiWasm, hiRef, 1e-11, `High-offset surface range stride=${stride}`);
+        }
+
+        // Reflected+nonuniform target + non-identity Cloner + random PSR through Mode 5 clonerPlacements (crossing 256 boundary)
+        const psrParams = {
+            type: 'object', seed: 0,
+            'random position x': 3.5, 'random position y': -2.0, 'random position z': 1.25,
+            'random angle x': 37, 'random angle y': -53, 'random angle z': 19,
+            'uniform scale': false,
+            'random scale x': 25, 'random scale y': 12, 'random scale z': 30,
+        };
+        const full600 = core.surfaceSamplePointsRange(asymPos, asymIdx, asymAreas.cumulative, asymAreas.total, 0, 1, 600, 0);
+        for (const stride of [1, 2]) for (let first = 0; first < stride; first++) {
+            const dist = {
+                length: 600,
+                surface: {
+                    world: targetWorld,
+                    distributor: clonerWorld,
+                    writeSample(idx, dst, base) { dst.set(full600.subarray(idx * 6, idx * 6 + 6), base); },
+                },
+            };
+            const next = core.clonerPlacements(psrParams, dist, first, stride);
+            for (let idx = first; idx < 600; idx += stride) {
+                const actual = next();
+                const expected = refApplyPsr(refSurfaceFrame(targetWorld, clonerWorld, full600.subarray(idx * 6, idx * 6 + 6)), psrParams, idx);
+                assertCloseArray(actual, expected, 1e-10, `Mode 5 surface frame + PSR stride=${stride} idx=${idx}`);
+            }
+        }
+
+        // Ensure production surfaceWorker no longer has the 10M cutoff or duplicate JS fallback sampler
+        const swSrc = extractBetween('function surfaceWorker(){', 'function disposeSurfaceSampler(');
+        assert(!/10000000/.test(swSrc), 'surfaceWorker must not retain the 10M WASM cutoff');
+        assert(!/1664525/.test(swSrc), 'surfaceWorker must not retain a duplicate JS LCG sampler');
     }
 
     // =========================================================================

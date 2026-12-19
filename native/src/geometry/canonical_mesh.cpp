@@ -768,16 +768,20 @@ bool computeSurfaceSampleAreas(const f32* posPtr, u32 vertCount,
     return true;
 }
 
-bool sampleSurfacePointsLcg(const f32* posPtr, u32 vertCount,
-                            const u32* idxPtr, const f64* cumAreas, u32 triCount,
-                            f64 totalArea, u32 count, u32 seed,
-                            f64* outSamples6,
-                            const char** outError) {
+bool sampleSurfacePointsLcgContinue(const f32* posPtr, u32 vertCount,
+                                    const u32* idxPtr, const f64* cumAreas, u32 triCount,
+                                    f64 totalArea, u64 stride, u32 count, u32& inOutSeed,
+                                    f64* outSamples6,
+                                    const char** outError) {
     if (!posPtr || !idxPtr || !cumAreas || (!outSamples6 && count > 0u) ||
-        !std::isfinite(totalArea) || !(totalArea > 0.0) || triCount == 0u) {
+        !std::isfinite(totalArea) || !(totalArea > 0.0) || triCount == 0u || stride == 0u) {
         if (outError) *outError = "Invalid surface sampling inputs";
         return false;
     }
+    if (count == 0u) return true;
+    u32 seed = inOutSeed;
+    const bool hasSkip = stride > 1u;
+    const auto [skipMul, skipAdd] = hasSkip ? lcg32Jump(3ull * (stride - 1ull)) : std::pair<u32, u32>{1u, 0u};
     auto nextRand = [&]() -> f64 {
         seed = seed * 1664525u + 1013904223u;
         return static_cast<f64>(seed) / 4294967296.0;
@@ -814,8 +818,39 @@ bool sampleSurfacePointsLcg(const f32* posPtr, u32 vertCount,
         outSamples6[o + 3] = len > 0.0 ? (nx * invLen) : 0.0;
         outSamples6[o + 4] = len > 0.0 ? (ny * invLen) : 1.0;
         outSamples6[o + 5] = len > 0.0 ? (nz * invLen) : 0.0;
+        if (hasSkip) seed = skipMul * seed + skipAdd;
     }
+    inOutSeed = seed;
     return true;
+}
+
+bool sampleSurfacePointsLcgRange(const f32* posPtr, u32 vertCount,
+                                 const u32* idxPtr, const f64* cumAreas, u32 triCount,
+                                 f64 totalArea, u64 first, u64 stride, u32 count, u32 seed,
+                                 f64* outSamples6,
+                                 u32* outNextSeed,
+                                 const char** outError) {
+    if (!posPtr || !idxPtr || !cumAreas || (!outSamples6 && count > 0u) ||
+        !std::isfinite(totalArea) || !(totalArea > 0.0) || triCount == 0u || stride == 0u) {
+        if (outError) *outError = "Invalid surface sampling inputs";
+        return false;
+    }
+    u32 curSeed = lcg32Advance(seed, 3ull * first);
+    if (!sampleSurfacePointsLcgContinue(posPtr, vertCount, idxPtr, cumAreas, triCount,
+                                        totalArea, stride, count, curSeed, outSamples6, outError)) {
+        return false;
+    }
+    if (outNextSeed) *outNextSeed = curSeed;
+    return true;
+}
+
+bool sampleSurfacePointsLcg(const f32* posPtr, u32 vertCount,
+                            const u32* idxPtr, const f64* cumAreas, u32 triCount,
+                            f64 totalArea, u32 count, u32 seed,
+                            f64* outSamples6,
+                            const char** outError) {
+    return sampleSurfacePointsLcgRange(posPtr, vertCount, idxPtr, cumAreas, triCount,
+                                       totalArea, 0u, 1u, count, seed, outSamples6, nullptr, outError);
 }
 
 } // namespace frame
