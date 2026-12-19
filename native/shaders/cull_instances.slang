@@ -82,7 +82,7 @@ inline bool isMeshletVisible(GpuInstanceData inst,
 void csCullInstances(uint3 dtid : SV_DispatchThreadID) {
     RWByteAddressBuffer counters = ResourceDescriptorHeap[gPush.countersUav];
 
-    uint instIdx = dtid.x;
+    uint instIdx = dtid.x + dtid.y * (65535u * 64u);
     if (gPush.passIndex == 0u) {
         if (instIdx >= gFrame.counts.x) return;
     } else {
@@ -139,8 +139,9 @@ void csCullInstances(uint3 dtid : SV_DispatchThreadID) {
                 if (slot < gPush.maxOccluded) {
                     RWStructuredBuffer<uint> occOut = ResourceDescriptorHeap[gPush.occludedListUav];
                     occOut[slot] = instIdx;
+                    return;
                 }
-                return;
+                // If the retest queue is full, draw conservatively on this pass.
             }
         } else {
             if (isOccludedByHiZ(centerCamRel, radius, gFrame.viewCameraRel, gFrame.viewProjCameraRel, gFrame.projParams.x, gFrame.projParams.y, gFrame.cameraOffsetGpuOrigin.w)) {
@@ -255,14 +256,15 @@ void csCullLargeMeshlets(uint gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
     RWByteAddressBuffer counters = ResourceDescriptorHeap[gPush.countersUav];
     uint largeCntOff = (gPush.passIndex == 0u) ? 12u : 24u;
     uint totalLarge  = min(counters.Load(largeCntOff), gPush.maxLargeItems);
-    if (gid.x >= totalLarge) return;
+    uint itemIndex = gid.x + gid.y * 65535u;
+    if (itemIndex >= totalLarge) return;
 
     StructuredBuffer<LargeMeshItem>   items     = ResourceDescriptorHeap[gPush.largeItemsSrv];
     StructuredBuffer<GpuInstanceData> instances = ResourceDescriptorHeap[gFrame.bindless0.x];
     StructuredBuffer<GpuMeshDesc>     meshes    = ResourceDescriptorHeap[gFrame.bindless0.y];
     StructuredBuffer<GpuMeshlet>      meshlets  = ResourceDescriptorHeap[gFrame.bindless0.w];
 
-    LargeMeshItem   item = items[gid.x];
+    LargeMeshItem   item = items[itemIndex];
     GpuInstanceData inst = instances[item.instanceIdx];
     GpuMeshDesc     mesh = meshes[inst.meshIndex];
 
@@ -319,7 +321,7 @@ void csFinalizeIndirect() {
         uint largeCntOff = (gPush.passIndex == 0u) ? 12u : 24u;
         uint largeCnt    = min(counters.Load(largeCntOff), gPush.maxLargeItems);
         uint argOff      = (gPush.passIndex == 0u) ? 0u : 48u;
-        indirect.Store3(argOff, uint3(largeCnt, largeCnt > 0u ? 1u : 0u, largeCnt > 0u ? 1u : 0u));
+        indirect.Store3(argOff, uint3(min(largeCnt, 65535u), (largeCnt + 65534u) / 65535u, 1u));
 
         if (gPush.passIndex == 0u) {
             uint occCount  = min(counters.Load(8), gPush.maxOccluded);

@@ -2,6 +2,8 @@
 
 #include <quickjs.h>
 #include <algorithm>
+#include <bit>
+#include <unordered_set>
 #include <array>
 #include <cstring>
 
@@ -96,23 +98,25 @@ Kernel& threadKernel() {
     return kernel;
 }
 
+template<typename T>
+bool readArray(JSContext* ctx, JSValueConst result, u32 index, std::vector<T>& dest) {
+    const JSValue buffer = JS_GetPropertyUint32(ctx, result, index);
+    if (JS_IsException(buffer)) return false;
+    size_t size = 0;
+    const auto* data = JS_GetArrayBuffer(ctx, &size, buffer);
+    const bool valid = data && size && size % sizeof(dest.front()) == 0;
+    if (valid) {
+        dest.resize(size / sizeof(dest.front()));
+        std::memcpy(dest.data(), data, size);
+    }
+    JS_FreeValue(ctx, buffer);
+    return valid;
+}
+
 bool readPlanarMesh(JSContext* ctx, JSValueConst result, CanonicalMesh& output) {
     CanonicalMesh mesh;
-    auto read = [&](u32 index, auto& dest) {
-        const JSValue buffer = JS_GetPropertyUint32(ctx, result, index);
-        if (JS_IsException(buffer)) return false;
-        size_t size = 0;
-        const auto* data = JS_GetArrayBuffer(ctx, &size, buffer);
-        const bool valid = data && size && size % sizeof(dest.front()) == 0;
-        if (valid) {
-            dest.resize(size / sizeof(dest.front()));
-            std::memcpy(dest.data(), data, size);
-        }
-        JS_FreeValue(ctx, buffer);
-        return valid;
-    };
     static_assert(sizeof(Vec3f) == 3 * sizeof(float));
-    if (!read(0, mesh.positions) || !read(1, mesh.indices) || mesh.indices.size() % 3) return false;
+    if (!readArray(ctx, result, 0, mesh.positions) || !readArray(ctx, result, 1, mesh.indices) || mesh.indices.size() % 3) return false;
     for (u32 index : mesh.indices) if (index >= mesh.positions.size()) return false;
     for (auto& p : mesh.positions) p = p * .001f;
     mesh.computeCreaseNormals();
@@ -159,6 +163,84 @@ bool construct(SplineCageData& output, std::string* error, Prepare prepare, Cano
 }
 
 } // namespace
+
+bool buildPwaCadPlan(const SplineCageData& cage, const SplinePatchOptions& options,
+                     RmfRibbonPlan& plan, std::string* error) {
+    auto& kernel = threadKernel();
+    JSContext* ctx = kernel.ctx;
+    if (!ctx || !JS_IsFunction(ctx, kernel.generate)) return false;
+    JS_UpdateStackTop(kernel.runtime);
+    auto failed = [&] {
+        const auto detail = kernel.exception();
+        if (error) *error = detail;
+        return false;
+    };
+    SplineAuthoringBlob blob{};
+    blob.data = cage;
+    std::vector<u8> bytes;
+    if (!encodeSplineBlob(blob, bytes, error)) return false;
+    Arguments args{ctx};
+    if (!args.add(JS_NewString(ctx, "cad-plan")) || !args.buffer(bytes.data(), bytes.size()) ||
+        !args.add(JS_NewFloat64(ctx, options.lodScale))) return failed();
+    JSValue result = JS_Call(ctx, kernel.generate, JS_UNDEFINED, args.count, args.values.data());
+    if (JS_IsException(result)) return failed();
+    std::vector<u32> ranges, pairs, counts;
+    std::vector<Vec3f> boundary;
+    const bool valid = readArray(ctx, result, 0, plan.cageVerts) &&
+        readArray(ctx, result, 1, plan.cageEdges) && readArray(ctx, result, 2, plan.cellDefs) &&
+        readArray(ctx, result, 3, plan.aliasTasks) && readArray(ctx, result, 4, plan.indices) &&
+        readArray(ctx, result, 5, ranges) && readArray(ctx, result, 6, pairs) &&
+        readArray(ctx, result, 7, boundary) && readArray(ctx, result, 8, counts);
+    JS_FreeValue(ctx, result);
+    if (!valid && JS_HasException(ctx)) return failed();
+    if (!valid || plan.cageEdges.size() % 2 || plan.cellDefs.size() % 8 ||
+        plan.aliasTasks.size() % 4 || plan.indices.size() % 3 || ranges.size() % 2 || pairs.size() % 2) return false;
+    plan.lodScale = options.lodScale;
+    plan.mode = SplinePatchMode::Cad;
+    plan.edgeCount = static_cast<u32>(plan.cageEdges.size() / 2);
+    plan.cellCount = static_cast<u32>(plan.cellDefs.size() / 8);
+    if (counts.size() != 1 || !counts[0] || counts[0] > plan.aliasTasks.size() / 4) return false;
+    plan.aliasCount = counts[0];
+    plan.triCount = static_cast<u32>(plan.indices.size() / 3);
+    plan.aliasUvs.resize(plan.aliasCount);
+    plan.aliasEdgeFlags.resize(plan.aliasCount);
+    // The renderer splits shading vertices by cell. Preserve the original
+    // logical vertex index in task.y so every occurrence of a seam shares the
+    // exact same angular knot, including merged sides and flat caps.
+    for (u32 i = 0; i < plan.aliasCount; ++i) {
+        const auto* task = plan.aliasTasks.data() + 4ull * i;
+        const auto cell = task[0] & 0x7fffffffu;
+        if (cell >= plan.cellCount) return false;
+        if (task[1] < boundary.size()) {
+            plan.aliasEdgeFlags[i] = 1;
+            plan.exactBoundaryPosOverrides.emplace_back(i, boundary[task[1]]);
+        }
+        if (plan.cellDefs[8ull * cell] != 6u)
+            plan.aliasUvs[i] = {std::bit_cast<f32>(task[2]), std::bit_cast<f32>(task[3])};
+    }
+    plan.triCellIds.resize(plan.triCount);
+    for (size_t k = 0; k < ranges.size(); k += 2) {
+        if (u64(ranges[k]) + ranges[k+1] > plan.triCount) return false;
+        std::fill_n(plan.triCellIds.begin() + ranges[k], ranges[k+1], static_cast<u32>(k / 2));
+    }
+    auto key = [](u32 a, u32 b) { return u64(std::min(a,b)) << 32u | std::max(a,b); };
+    std::unordered_set<u64> rim;
+    rim.reserve(pairs.size() / 2);
+    for (size_t i = 0; i < pairs.size(); i += 2) rim.insert(key(pairs[i], pairs[i+1]));
+    plan.triEdgeFlags.resize(plan.triCount);
+    for (u32 i = 0; i < plan.triCount; ++i) {
+        u32 v[3];
+        for (u32 j = 0; j < 3; ++j) {
+            const u32 alias = plan.indices[3ull*i+j];
+            if (alias >= plan.aliasCount) return false;
+            v[j] = plan.aliasTasks[4ull*alias+1];
+        }
+        for (u32 j = 0; j < 3; ++j) {
+            if (rim.contains(key(v[(j+1)%3], v[(j+2)%3]))) plan.triEdgeFlags[i] |= static_cast<u8>(1u << j);
+        }
+    }
+    return true;
+}
 
 bool buildPwaProfile(const SplineAuthoringBlob& profile, SplineCageData& output, std::string* error) {
     return construct(output, error, [&](JSContext* ctx, Arguments& args) {

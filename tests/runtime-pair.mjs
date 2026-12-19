@@ -100,6 +100,27 @@ function compare(label, web, desktop) {
   console.log('PASS',label,web.length,'placements, max element delta',max);
 }
 
+// Exercise both ends of a distribution without serializing every matrix over IPC.
+async function largeCloner(call) {
+  await call('scene.new');
+  const count=501*500;
+  const {hash:source}=await call('mesh.create',{vertices:[0,0,0,2,0,0,0,2,0],indices:[0,1,2]});
+  const {hash:id}=await call('scene.create',{type:'cloner',inputs:[source],params:{
+    type:'matrix','count x':501,'count y':1,'count z':500,'spacing x':3,'spacing z':4,
+    'random position y':7,seed:0}});
+  const copies=[];
+  for(const offset of [0,249999,count-4]){
+    const r=await call('diagnostics.replicas',{id,offset,limit:4});
+    assert.equal(r.count,count);
+    assert.equal(r.copies.length,Math.min(4,count-offset));
+    copies.push(...r.copies);
+  }
+  console.log('Grid endpoints',copies[0].matrix.slice(12,15),copies.at(-1).matrix.slice(12,15));
+  assert.ok(Math.abs(copies[0].matrix[12]+751)<1e-6);
+  assert.ok(Math.abs(copies.at(-1).matrix[12]-749)<1e-6);
+  return copies;
+}
+
 async function simulation(call) {
   await call('scene.new');
   const {hash:id}=await call('scene.create',{type:'square'});
@@ -238,6 +259,12 @@ try {
   }
   await compareGeneratorCages(web,native);
   await checkStaleCore(session);
+  if(process.argv.includes('--large-cloner')) {
+    console.log('Checking 250500 placements including the last four');
+    const nativeSamples=await largeCloner(native);
+    const browserSamples=await largeCloner(web);
+    compare('250500-copy grid samples',browserSamples,nativeSamples);
+  }
   assert.equal(sourceId(),id,'Core changed during the comparison');
 } finally {
   try {

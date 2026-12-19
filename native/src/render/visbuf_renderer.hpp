@@ -356,9 +356,7 @@ private:
     gpu::GpuBuffer syncPickReadback_;  // 32 bytes readback for on-press exact pick
     gpu::GpuBuffer colorReadbackBuf_;  // Pooled readback buffer for readbackColorRgbaSync
 
-    // GPU Marquee selection working buffers (128 KB bitset for 1M instances + 64 KB compacted output)
-    static constexpr u32 kMaxMarqueeInstances = 1048576u;
-    static constexpr u32 kMaxMarqueeResults   = 16383u;
+    // Lazily sized from the current instance count and marquee pixel area.
     gpu::GpuBuffer marqueeBitsBuf_;
     gpu::GpuBuffer marqueeOutBuf_;
     gpu::GpuBuffer marqueeReadbackBuf_;

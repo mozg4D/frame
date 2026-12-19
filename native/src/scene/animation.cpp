@@ -977,7 +977,7 @@ bool AnimationSystem::evaluateIntoScene(SceneStore& scene, f64 frame) {
                     ClonerParams next = *cp;
                     if (p == "cloner.radius")            next.radius = std::max(0.0, val);
                     else if (p == "cloner.angle")        next.endAngleDeg = val;
-                    else if (p == "cloner.splineStep")   next.splineStep = std::max(1e-4, val);
+                    else if (p == "cloner.splineStep")   next.splineStep = std::max(kClonerMinStep, val);
                     else                                 next.splineOffset = val;
                     scene.setClonerParams(eid, next, false);
                     anyMutated = true;

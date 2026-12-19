@@ -1,8 +1,12 @@
 #pragma once
 
 #include "core/math.hpp"
+#include <optional>
 
 namespace frame {
+
+// PWA distance fields use millimetres, native fields use metres.
+inline constexpr f64 kClonerMinStep = 1e-9;
 
 enum class ClonerMode : u8 {
     Grid    = 0,
@@ -46,6 +50,10 @@ inline u32 clonerCount(f64 value) {
 inline u32 clonerSeed(f64 value) {
     return std::isfinite(value) && value > 0 ? static_cast<u32>(std::fmod(std::round(value), 4294967296.0)) : 0u;
 }
+
+// Half-open placement interval in PWA millimetres. The nominal sequence
+// can exceed 32 bits before an offset clips it to the actual open path.
+std::optional<std::pair<u64,u64>> clonerPathIndices(f64 length, f64 step, f64 offset, bool closed);
 
 Mat4d placementFrame(Vec3d point, Vec3d direction, bool normalMode = false);
 

@@ -533,7 +533,8 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
     };
 
     auto evalPatch = [&](const SplineCageData& cage, const SplinePatchOptions& opts, CanonicalMesh& outCm) -> bool {
-        if (gpuPatchFn && gpuPatchFn(cage, opts, outCm) && !outCm.indices.empty()) {
+        const auto& evaluate = gpuPatchFn ? gpuPatchFn : hostPatchEvaluator;
+        if (evaluate && evaluate(cage, opts, outCm) && !outCm.indices.empty()) {
             return true;
         }
         return evaluateSplinePatch(cage, opts, outCm);

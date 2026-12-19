@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-nKdBEuErxVHXpkz5DbEyG7FX0Qz+eHBe9wG35QJVZfs=">
-<meta name="frame-version" content="2026 19 dec 19:48">
+<meta name="frame-wasm" content="sha256-ZJUt7hYQlzc58G1bLqn6dzYMZhzSuzzIRewJ1QzYf5w=">
+<meta name="frame-version" content="2026 20 dec 01:02">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -51371,6 +51371,15 @@ const FrameWasmCore=(()=>{
         };
       }finally{ex.frame_wasm_free(p);}
     },
+    clonerPathIndices(length,step,offset,closed){
+      requireReady();
+      const ptr=ex.frame_wasm_alloc(16);
+      if(!ptr)throw Error('Could not allocate Cloner path interval');
+      try{
+        if(!ex.frame_wasm_cloner_path_indices(length,step,offset,+!!closed,ptr))return null;
+        return Array.from(new Float64Array(mem.buffer,ptr,2));
+      }finally{ex.frame_wasm_free(ptr);}
+    },
     clonerPlacements(p,distribution,first,stride){
       requireReady();
       const axes=['x','y','z'],vector=key=>axes.map(a=>p[key+' '+a]??0);
@@ -74158,17 +74167,9 @@ state.pending = false; }
       return frames;
     }
     function frameClonerPathIndices(length,step,offset,closed){
-      const count=Math.max(1,Math.floor(length/step+1e-10)+(closed?0:1));
-      if(!Number.isSafeInteger(count))throw frameReplicaCapacityError('Cloner spline placement indices exceed safe integer precision');
-      if(closed)return [0,count];
-      // The old loop kept i*step+offset in [0,length+1e-9]. Solve the
-      // monotone inequalities using the exact same floating-point expression.
-      const boundary=test=>{
-        let lo=0,hi=count;
-        while(lo<hi){const i=lo+Math.floor((hi-lo)/2);if(test(i*step+offset))hi=i;else lo=i+1;}
-        return lo;
-      };
-      return [boundary(v=>v>=0),boundary(v=>v>length+1e-9)];
+      const range=FrameWasmCore.clonerPathIndices(length,step,offset,closed);
+      if(!range)throw frameReplicaCapacityError('Cloner spline placement indices exceed safe integer precision');
+      return range;
     }
     function frameClonerPathPlan(n,target,p){
       const data=target.splineData||FrameSpline.states.get(target.id)?.data;
@@ -91980,7 +91981,7 @@ return splinePipelinePromise;
       tools.get('scene.export.read').dataOnly=tools.get('scene.export.release').dataOnly=true;
       register('diagnostics.replicas',
         'Inspect shared derived occurrences, triangle counts and placement matrices without geometry readback.',
-        reqObj({ id: str, limit: intRange(undefined, 1000) }, 'id'),
+        reqObj({ id: str, offset: intRange(0, 0xffffffff), limit: intRange(0, 1000) }, 'id'),
         true,
         a => {
           const n = resolve(a.id),
@@ -92015,7 +92016,7 @@ return splinePipelinePromise;
               sceneAllocatedBytes: allocatedBytes,
               batchedDraws: renderer.replicaDraws?.get(viewIndex) || null
             },
-            copies: copies.slice(0, a.limit ?? 64).map(m => {
+            copies: copies.slice(a.offset ?? 0, (a.offset ?? 0) + (a.limit ?? 64)).map(m => {
                 let source = m;
                 while (source.replicaSource) source = source.replicaSource;
                 return {

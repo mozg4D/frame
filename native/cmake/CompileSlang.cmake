@@ -15,6 +15,7 @@ function(frame_add_slang_shader)
             -entry "${ARG_ENTRY}"
             -matrix-layout-column-major
             -I "${CMAKE_CURRENT_SOURCE_DIR}/shaders"
+            -I "${CMAKE_CURRENT_BINARY_DIR}/generated"
             -O3
             -o "${OUT_FILE}"
         DEPENDS "${ARG_SOURCE}" ${ARG_DEPENDS}
@@ -41,6 +42,7 @@ function(frame_add_slang_wgsl_shader)
             -stage "${ARG_STAGE}"
             -entry "${ARG_ENTRY}"
             -I "${CMAKE_CURRENT_SOURCE_DIR}/shaders"
+            -I "${CMAKE_CURRENT_BINARY_DIR}/generated"
             -O3
             -o "${OUT_FILE}"
         DEPENDS "${ARG_SOURCE}" ${ARG_DEPENDS}

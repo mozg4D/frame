@@ -430,6 +430,11 @@ inline float3 aimInPlane(float3 cVec, float3 T, float3 R) {
 // PASS 2: csPrepCells — Cross-Field & Patch Packet Preparation (CELL_STRIDE = 36)
 // =============================================================================
 
+inline bool prepareRevolution(RWStructuredBuffer<float4> cellPackets, uint base, float signFlip,
+                               uint side, float3 a[4], float3 arc[4], float3 b[4], float3 back[4]) {
+#include "frame_revolution.slang"
+}
+
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void csPrepCells(uint3 dtid : SV_DispatchThreadID) {
@@ -506,6 +511,12 @@ void csPrepCells(uint3 dtid : SV_DispatchThreadID) {
         if (wR1.x > 0.5f && wL1.x > 0.5f && abs(wR1.y - wL1.y) < 1e-4f && abs(wR1.z - wL1.z) < 1e-4f) {
             cellPackets[base + 0u] = float4(flipSign, 2.0f, 1.0f, 0.0f);
             cellPackets[base + 1u] = float4(wR1.y, wR1.z, 0.0f, 0.0f);
+            return;
+        }
+        if (prepareRevolution(cellPackets, base, flipSign, 0u, e0, e1, e2, e3)) return;
+        if (prepareRevolution(cellPackets, base, flipSign, 1u, e1, e2, e3, e0)) return;
+        if (d1.w == 1u) {
+            cellPackets[base] = float4(flipSign, 5.0f, 0.0f, 0.0f);
             return;
         }
     }
@@ -730,6 +741,19 @@ inline float3 evalQuadRibbonDir(StructuredBuffer<float4> edgeTables, StructuredB
     return hermiteEval(pts[0], pts[1], dirs[0] * mA, -dirs[1] * mB, s);
 }
 
+// WGSL select has the condition last. These overloads keep both scalar
+// and component-wise selections explicit in the generated Slang code.
+inline uint wgChoose(uint a, uint b, bool c) { return c ? b : a; }
+inline float wgChoose(float a, float b, bool c) { return c ? b : a; }
+inline float2 wgChoose(float2 a, float2 b, bool2 c) {
+    return float2(c.x ? b.x : a.x, c.y ? b.y : a.y);
+}
+#include "frame_grid.slang"
+
+inline float3 evalEdgeExactSrv(StructuredBuffer<float4> edgeTables, uint pack, float sArc) {
+#include "frame_edge_exact.slang"
+}
+
 inline float3 evalQuadPos(StructuredBuffer<float4> edgeTables, StructuredBuffer<uint4> cellDefs,
                           StructuredBuffer<float4> cellPackets, uint ci, uint base, float u, float v) {
     if (v <= 1e-6f || u >= 1.0f - 1e-6f || v >= 1.0f - 1e-6f || u <= 1e-6f) {
@@ -738,7 +762,7 @@ inline float3 evalQuadPos(StructuredBuffer<float4> edgeTables, StructuredBuffer<
         else if (u >= 1.0f - 1e-6f){ side = 1u; sArc = v; }
         else if (v >= 1.0f - 1e-6f){ side = 2u; sArc = 1.0f - u; }
         else                       { side = 3u; sArc = 1.0f - v; }
-        return evalEdgeCanonicalArcSrv(edgeTables, cellEdgeSrv(cellDefs, ci, side), sArc);
+        return evalEdgeExactSrv(edgeTables, cellEdgeSrv(cellDefs, ci, side), sArc);
     }
     float4 hdr = cellPackets[base + 0u];
     uint mode = uint(hdr.y + 0.5f);
@@ -752,6 +776,7 @@ inline float3 evalQuadPos(StructuredBuffer<float4> edgeTables, StructuredBuffer<
              + (bezEval(e1[0], e1[1], e1[2], e1[3], arcToBezSrv(edgeTables, pack1, v))
              - cellPackets[base + 1u].xyz);
     }
+#include "frame_quad.slang"
     if (mode == 2u) {
         uint rb   = uint(hdr.z + 0.5f);
         float w1  = cellPackets[base + 1u].x;
@@ -972,7 +997,7 @@ void csEvalAliases(uint3 dtid : SV_DispatchThreadID) {
 
     uint4 task = aliasTasks[i];
     uint  ci   = task.x & 0x7FFFFFFFu;
-    uint  vid  = task.y;
+    // DX12 stores one GPU vertex per shading alias. task.y is the shared PWA position ID.
     float u    = asfloat(task.z);
     float v    = asfloat(task.w);
     uint4 def0 = cellDefs[ci * 2u];
@@ -986,6 +1011,9 @@ void csEvalAliases(uint3 dtid : SV_DispatchThreadID) {
         norm = cellPackets[base + 0u].xyz;
         pos = evalEdgeCanonicalArcSrv(edgeTables, task.w, u);
     } else {
+        float2 graded = gradePatchGrid(edgeTables, aliasTasks, cellDefs, ci, def0, u, v);
+        u = graded.x;
+        v = graded.y;
         float4 hdr     = cellPackets[base + 0u];
         float flipSign = hdr.x;
         bool needFD    = false;
@@ -1027,6 +1055,9 @@ void csEvalAliases(uint3 dtid : SV_DispatchThreadID) {
                 float3 ds = lerp(dA, dB, sc);
                 float3 dy = B - A;
                 analyticN = (rb == 1u) ? cross(dy, -ds) : cross(ds, dy);
+            } else if (mode >= 3u) {
+                // These packets contain an axis or a grid marker, no RMF cross field.
+                needFD = true;
             } else if (v <= 1e-5f)       { useCross = true; cPack = cellEdgeSrv(cellDefs, ci, 0u); cSb = base + 1u;  cArc = u; }
             else if (u >= 1.0f - 1e-5f)  { useCross = true; cPack = cellEdgeSrv(cellDefs, ci, 1u); cSb = base + 5u;  cArc = v; }
             else if (v >= 1.0f - 1e-5f)  { useCross = true; cPack = cellEdgeSrv(cellDefs, ci, 2u); cSb = base + 9u;  cArc = 1.0f - u; }
@@ -1099,7 +1130,7 @@ void csEvalAliases(uint3 dtid : SV_DispatchThreadID) {
     gv.uv        = meta.xy;
     gv.edgeFlags = asuint(meta.z);
     gv.pad       = 0u;
-    outVerts[vid] = gv;
+    outVerts[i] = gv;
 }
 
 // =============================================================================

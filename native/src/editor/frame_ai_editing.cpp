@@ -887,6 +887,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             EntityCreateDesc d{};
             d.name = nm;
             d.kind = EntityKind::Mesh;
+            d.pivot = polygonBoundsPivot(pNums, 0.001);
             const EntityId id = createSelectedEntityWithUndo(scene, d, "Create Mesh");
             ensureMeshSlot(id, std::move(cm));
             scene.refreshLastCreateUndoSnapshot(id);

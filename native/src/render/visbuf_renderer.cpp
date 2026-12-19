@@ -762,20 +762,6 @@ void VisBufRenderer::createWorkingBuffers() {
     syncPickReadback_ = ctx_->createBuffer(
         sizeof(PickResultCpu), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, L"SyncPickReadback");
 
-    // GPU Marquee selection working buffers (128 KB bitset + 64 KB output + readback)
-    const u32 marqueeWords = (kMaxMarqueeInstances + 31u) / 32u;
-    marqueeBitsBuf_ = ctx_->createBuffer(
-        static_cast<u64>(marqueeWords) * 4ull, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, L"MarqueeBits");
-    ctx_->createBufferUav(marqueeBitsBuf_, marqueeWords, 4, true);
-
-    const u32 marqueeOutCount = kMaxMarqueeResults + 1u;
-    marqueeOutBuf_ = ctx_->createBuffer(
-        static_cast<u64>(marqueeOutCount) * 4ull, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, L"MarqueeOut");
-    ctx_->createBufferUav(marqueeOutBuf_, marqueeOutCount, 4, false);
-
-    marqueeReadbackBuf_ = ctx_->createBuffer(
-        static_cast<u64>(marqueeOutCount) * 4ull, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, L"MarqueeReadback");
-
     // Per-frame readback buffers (48B counters + 32B pickResult = 80B)
     for (u32 i = 0; i < gpu::kFramesInFlight; ++i) {
         readbackBufs_[i] = ctx_->createBuffer(80, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, L"FrameReadback");
@@ -1618,6 +1604,10 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
     refreshSceneActiveFlags(materials);
 
     const bool hasInstances    = (instanceCount > 0u);
+    const auto dispatchInstances = [&] {
+        const u32 groups = instanceCount / 64u + (instanceCount % 64u != 0u);
+        cmd->Dispatch(std::min(groups, 65535u), (groups + 65534u) / 65535u, 1u);
+    };
     const bool isPureWireOrIso = (mode == ShadingMode::Wireframe || mode == ShadingMode::IsoparmsOnly);
     const bool hasCutout       = hasInstances && sceneHasActiveCutout_;
     const bool doTransLayer    = hasInstances && !skipShadingAndBlit && sceneHasActiveTransparent_ &&
@@ -1977,7 +1967,7 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
         cullPush.lodFlags = (enableAutoLod ? 1u : 0u) | 2u | 4u; // skipHiZ | onlyMoving
         cmd->SetPipelineState(psoCullInstances_.Get());
         cmd->SetComputeRoot32BitConstants(0, sizeof(cullPush) / 4, &cullPush, 0);
-        cmd->Dispatch((instanceCount + 63u) / 64u, 1u, 1u);
+        dispatchInstances();
         finishCullAndDrawPass(0u, false, 0u, true);
 
         // Shade ONLY moving pixels into restored colorTex
@@ -2006,7 +1996,7 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
         if (hasInstances) {
             cmd->SetPipelineState(psoCullInstances_.Get());
             cmd->SetComputeRoot32BitConstants(0, sizeof(cullPush) / 4, &cullPush, 0);
-            cmd->Dispatch((instanceCount + 63u) / 64u, 1u, 1u);
+            dispatchInstances();
         }
         finishCullAndDrawPass(0u, true, opaqueFilter, hasInstances);
 
@@ -2087,7 +2077,7 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
                 cullPush.lodFlags  = (enableAutoLod ? 1u : 0u) | 2u | 4u; // skipHiZ | onlyMoving
                 cmd->SetPipelineState(psoCullInstances_.Get());
                 cmd->SetComputeRoot32BitConstants(0, sizeof(cullPush) / 4, &cullPush, 0);
-                cmd->Dispatch((instanceCount + 63u) / 64u, 1u, 1u);
+                dispatchInstances();
                 finishCullAndDrawPass(0u, false, 0u, false);
 
                 auto cbMoving = ctx_->allocFrameUpload(frameIdx, sizeof(GpuFrameConstants), 256);
@@ -2173,7 +2163,7 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
                 cullPush.lodFlags   = (enableAutoLod ? 1u : 0u) | 2u | 16u;
                 cmd->SetPipelineState(psoCullInstances_.Get());
                 cmd->SetComputeRoot32BitConstants(0, sizeof(cullPush) / 4, &cullPush, 0);
-                cmd->Dispatch((instanceCount + 63u) / 64u, 1u, 1u);
+                dispatchInstances();
                 finalizeCullIndirect(0u, false);
 
                 // Transition WBOIT targets -> RENDER_TARGET and depthBuf -> DEPTH_STENCIL_READ
@@ -2607,8 +2597,28 @@ std::vector<EntityId> VisBufRenderer::marqueeSelectSync(ViewportTargets& targets
     const u32 y1 = std::min(maxY, targets.height - 1u);
     if (x0 > x1 || y0 > y1) return results;
 
-    const u32 clampedInst = std::min(instanceCount, kMaxMarqueeInstances);
-    const u32 wordCount   = (clampedInst + 31u) / 32u;
+    // Each pixel contributes at most one hit, and the bitset admits each
+    // instance only once. Utility commands finish synchronously before reuse.
+    const u32 wordCount = 1u + (instanceCount - 1u) / 32u;
+    const u64 pixels = u64(x1 - x0 + 1u) * (y1 - y0 + 1u);
+    const u32 hitCount = static_cast<u32>(std::min<u64>(pixels, instanceCount));
+    if (marqueeBitsBuf_.sizeBytes < u64(wordCount) * 4u) {
+        const u32 words = (wordCount + 1023u) & ~1023u;
+        ctx_->destroyBuffer(marqueeBitsBuf_);
+        marqueeBitsBuf_ = ctx_->createBuffer(u64(words) * 4u, D3D12_HEAP_TYPE_DEFAULT,
+                                               D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, L"MarqueeBits");
+        ctx_->createBufferUav(marqueeBitsBuf_, words, 4, true);
+    }
+    if (marqueeOutBuf_.sizeBytes < (u64(hitCount) + 1u) * 4u) {
+        const u32 words = (hitCount + 1024u) & ~1023u;
+        ctx_->destroyBuffer(marqueeOutBuf_);
+        ctx_->destroyBuffer(marqueeReadbackBuf_);
+        marqueeOutBuf_ = ctx_->createBuffer(u64(words) * 4u, D3D12_HEAP_TYPE_DEFAULT,
+                                              D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, L"MarqueeOut");
+        ctx_->createBufferUav(marqueeOutBuf_, words, 4, false);
+        marqueeReadbackBuf_ = ctx_->createBuffer(u64(words) * 4u, D3D12_HEAP_TYPE_READBACK,
+                                                  D3D12_RESOURCE_FLAG_NONE, L"MarqueeReadback");
+    }
 
     ensureDeferredPso(5u);
     ensureDeferredPso(6u);
@@ -2641,14 +2651,14 @@ std::vector<EntityId> VisBufRenderer::marqueeSelectSync(ViewportTargets& targets
     push.minY           = y0;
     push.maxX           = x1;
     push.maxY           = y1;
-    push.instanceCount  = clampedInst;
-    push.maxOut         = kMaxMarqueeResults;
+    push.instanceCount  = instanceCount;
+    push.maxOut         = hitCount;
     push.wordCount      = wordCount;
 
     // 1. Clear bitset & output counter
     cmd->SetPipelineState(psoMarqueeClear_.Get());
     cmd->SetComputeRoot32BitConstants(0, sizeof(push) / 4, &push, 0);
-    cmd->Dispatch((wordCount + 63u) / 64u, 1u, 1u);
+    cmd->Dispatch(std::min(65535u, (wordCount + 63u) / 64u), 1u, 1u);
 
     D3D12_BUFFER_BARRIER midBar[2]{
         gpu::Dx12Context::makeBufferBarrier(
@@ -2681,13 +2691,13 @@ std::vector<EntityId> VisBufRenderer::marqueeSelectSync(ViewportTargets& targets
         D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_RENDER_TARGET);
     gpu::Dx12Context::emitBarriers(cmd, {&outToCopy, 1}, {&visBack, 1});
 
-    cmd->CopyResource(marqueeReadbackBuf_.resource.Get(), marqueeOutBuf_.resource.Get());
+    cmd->CopyBufferRegion(marqueeReadbackBuf_.resource.Get(), 0, marqueeOutBuf_.resource.Get(), 0, (u64(hitCount) + 1u) * 4u);
 
     ctx_->submitUtilityCommandsSync();
 
     if (marqueeReadbackBuf_.mapped) {
         const auto* words = static_cast<const u32*>(marqueeReadbackBuf_.mapped);
-        const u32 count = std::min(words[0], kMaxMarqueeResults);
+        const u32 count = std::min(words[0], hitCount);
         results.reserve(count);
         for (u32 i = 0; i < count; ++i) {
             results.push_back(EntityId{words[1u + i]});

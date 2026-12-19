@@ -28,7 +28,7 @@ struct RmfRibbonPlan {
     std::vector<u32> cellDefs; // 8 * cellCount u32s
 
     // Pass 3 (csEvalAliases) / csOrganicEval inputs
-    // 4 * aliasCount u32s: (ci | writePosBit, aliasIdx, asuint(u), asuint(v))
+    // 4 * aliasCount u32s, followed by optional angular knot tables: (ci | writePosBit, aliasIdx, asuint(u), asuint(v))
     std::vector<u32>   aliasTasks;
     std::vector<Vec2f> aliasUvs;       // 1 per alias
     std::vector<u32>   aliasEdgeFlags; // 1 per alias (cage boundary hints)

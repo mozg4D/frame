@@ -726,6 +726,9 @@ public:
 
     // Optional GPU SplinePatch evaluator callback (wired to Dx12SplinePatchGenerator in frame_native!)
     using GpuSplinePatchFn = std::function<bool(const SplineCageData&, const SplinePatchOptions&, CanonicalMesh&)>;
+    // Synchronous editor commands may evaluate the scene before the render loop.
+    // Use the same host evaluator for both paths, including after scene.clear().
+    GpuSplinePatchFn hostPatchEvaluator;
     using CloneMeshFn      = std::function<u32(u32 srcMeshIndex)>;
     using AppendMeshFn     = std::function<u32(CanonicalMesh&& mesh)>;
     void setCloneMeshCallback(CloneMeshFn fn) { cloneMeshFn_ = std::move(fn); }
@@ -998,11 +1001,12 @@ public:
                !booleanParams_.empty() || !uniteParams_.empty() || !splinePatchParams_.empty() ||
                !extrudeParams_.empty() || !latheParams_.empty() || !sweepParams_.empty();
     }
-    void collectEvaluatedOccurrences(std::vector<EvaluatedOccurrence>& outOccurrences,
+    // A host may report the actual memory available for growing occurrence buffers.
+    inline static u64 (*availableOccurrenceBytes)() = nullptr;
+    bool collectEvaluatedOccurrences(std::vector<EvaluatedOccurrence>& outOccurrences,
                                      bool includeSuppressedSelectedSources = true) const;
-    void collectGeneratorOccurrencesFor(EntityId genId,
-                                        std::vector<EvaluatedOccurrence>& outOccurrences,
-                                        u32 depth = 0) const;
+    bool collectGeneratorOccurrencesFor(EntityId genId,
+                                        std::vector<EvaluatedOccurrence>& outOccurrences) const;
 
     // Collects active scene Light entities packed relative to current gpuOrigin() (max 16 lights)
     void collectGpuLights(std::vector<GpuSceneLight>& outLights) const;
@@ -1067,12 +1071,18 @@ private:
     void resolveMaterialTextureGuids(MaterialRecord& material) const;
     void captureMaterialTextureGuids(MaterialRecord& material) const;
     std::vector<Guid128> materialTextureLeases(std::span<const MaterialRecord> materials) const;
+    struct GeneratorPath {
+        EntityId id;
+        const GeneratorPath* parent;
+        bool& ok;
+    };
+    void expandGenerator(EntityId genId, std::vector<EvaluatedOccurrence>& out, const GeneratorPath& path) const;
     void collectSubtreeMeshes(EntityId root,
                               const Mat4d& transformPrefix,
                               EntityId ownerOverride,
                               u8 ownerFlagsOverride,
                               std::vector<EvaluatedOccurrence>& out,
-                              u32 depth,
+                              const GeneratorPath* path,
                               bool fromSymmetry = false,
                               bool ignoreRootVisibility = false,
                               bool requireMeshEnabled = false) const;

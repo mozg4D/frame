@@ -1,8 +1,7 @@
 #include "common.slang"
 
 // GPU Marquee Selection directly over the 64-bit Visibility Buffer!
-// Deduplicates surviving instances in hardware via atomic bitset (up to 1,048,576 instances = 128 KB)
-// and compacts unique EntityId::raw handles into outEntities[] (<0.05ms on RTX 3060 even on 500k scenes!).
+// Each surviving instance writes one entity ID to a rectangle-sized result buffer.
 
 struct MarqueePush {
     uint visBufSrv;
@@ -24,8 +23,8 @@ ConstantBuffer<MarqueePush> gPush : register(b0);
 [numthreads(64, 1, 1)]
 void csMarqueeClear(uint3 dtid : SV_DispatchThreadID) {
     RWByteAddressBuffer bits = ResourceDescriptorHeap[gPush.bitsUav];
-    if (dtid.x < gPush.wordCount) {
-        bits.Store(dtid.x * 4u, 0u);
+    for (uint i = dtid.x; i < gPush.wordCount; i += 65535u * 64u) {
+        bits.Store(i * 4u, 0u);
     }
     if (dtid.x == 0u) {
         RWStructuredBuffer<uint> outBuf = ResourceDescriptorHeap[gPush.outEntitiesUav];
