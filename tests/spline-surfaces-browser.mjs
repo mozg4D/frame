@@ -1725,7 +1725,8 @@ export async function proceduralTreesChecks(pool) {
     let _exitCode = 0;
     const process = createScopedProcess(code => { _exitCode = code; });
     const source=await readFile(new URL('../index.html',import.meta.url),'utf8');
-const plants=new Function(extractStatement(source,'const FramePlants=')+'\nreturn FramePlants;')();
+const {loadActualBrowserFrameWasmCore}=await import('./wasm-browser-core.mjs');
+const plants=new Function('globalThis',extractStatement(source,'const FramePlants=')+'\nreturn FramePlants;')({frameWasm:await loadActualBrowserFrameWasmCore()});
 const classify=new Function(extractFunction(source,'polygonCreaseData')+'\nreturn polygonCreaseData;')();
 function* foliageCards(raw){
   for(let i=raw.ranges[0].count*3;i<raw.indices.length;){

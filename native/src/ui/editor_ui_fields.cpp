@@ -1311,10 +1311,10 @@ EditorHostEvent EditorUi::applyLightOrGenField(SceneStore& scene, u32 fieldId, f
             if (const ClonerParams* cp = scene.clonerParams(tgt)) {
                 ClonerParams next = *cp;
                 switch (fieldId) {
-                case kClnCount:      next.radialOrObjectCount = static_cast<u32>(std::clamp(std::lround(newValue), 1l, 1000l)); break;
-                case kClnCountX:     next.countX = static_cast<u32>(std::clamp(std::lround(newValue), 1l, 1000l)); break;
-                case kClnCountY:     next.countY = static_cast<u32>(std::clamp(std::lround(newValue), 1l, 1000l)); break;
-                case kClnCountZ:     next.countZ = static_cast<u32>(std::clamp(std::lround(newValue), 1l, 1000l)); break;
+                case kClnCount:      next.radialOrObjectCount = clonerCount(newValue); break;
+                case kClnCountX:     next.countX = clonerCount(newValue); break;
+                case kClnCountY:     next.countY = clonerCount(newValue); break;
+                case kClnCountZ:     next.countZ = clonerCount(newValue); break;
                 case kClnSpaceX:     next.spacing.x = std::clamp(newValue * invSc, -1e4, 1e4); break;
                 case kClnSpaceY:     next.spacing.y = std::clamp(newValue * invSc, -1e4, 1e4); break;
                 case kClnSpaceZ:     next.spacing.z = std::clamp(newValue * invSc, -1e4, 1e4); break;
@@ -1323,16 +1323,15 @@ EditorHostEvent EditorUi::applyLightOrGenField(SceneStore& scene, u32 fieldId, f
                 case kClnRandPosX:   next.randomPos.x = std::clamp(newValue * invSc, 0.0, 1e5); break;
                 case kClnRandPosY:   next.randomPos.y = std::clamp(newValue * invSc, 0.0, 1e5); break;
                 case kClnRandPosZ:   next.randomPos.z = std::clamp(newValue * invSc, 0.0, 1e5); break;
-                case kClnRandAngX:   next.randomAngleDeg.x = std::clamp(newValue, 0.0, 360.0); break;
-                case kClnRandAngY:   next.randomAngleDeg.y = std::clamp(newValue, 0.0, 360.0); break;
-                case kClnRandAngZ:   next.randomAngleDeg.z = std::clamp(newValue, 0.0, 360.0); break;
+                case kClnRandAngX:   next.randomAngleDeg.x = std::max(0.0, newValue); break;
+                case kClnRandAngY:   next.randomAngleDeg.y = std::max(0.0, newValue); break;
+                case kClnRandAngZ:   next.randomAngleDeg.z = std::max(0.0, newValue); break;
                 case kClnRandSclX:
                     next.randomScale.x = std::clamp(newValue, 0.0, 99.9);
-                    if (next.uniformScale) next.randomScale.y = next.randomScale.z = next.randomScale.x;
                     break;
                 case kClnRandSclY:   next.randomScale.y = std::clamp(newValue, 0.0, 99.9); break;
                 case kClnRandSclZ:   next.randomScale.z = std::clamp(newValue, 0.0, 99.9); break;
-                case kClnSeed:         next.seed = static_cast<u32>(std::clamp(std::lround(newValue), 0l, 999999l)); break;
+                case kClnSeed:         next.seed = clonerSeed(newValue); break;
                 case kClnPoissonRad:   next.poissonRadius = std::clamp(newValue * invSc, 1e-4, 1e4); break;
                 case kClnSplineStep:   next.splineStep = std::clamp(newValue * invSc, 1e-6, 1e5); break;
                 case kClnSplineOffset: next.splineOffset = std::clamp(newValue * invSc, -1e5, 1e5); break;
@@ -1528,8 +1527,8 @@ EditorUi::NumericFieldSpec EditorUi::numericFieldSpec(u32 fid, const SceneStore&
     case kClnCount:
     case kClnCountX:
     case kClnCountY:
-    case kClnCountZ:       spec.isInt = true; spec.minVal = 1.0; spec.maxVal = 1000.0; spec.stepFixed = 1.0; spec.prec = 0; return spec;
-    case kClnSeed:         spec.isInt = true; spec.minVal = 0.0; spec.maxVal = 999999.0; spec.stepFixed = 1.0; spec.prec = 0; return spec;
+    case kClnCountZ:       spec.isInt = true; spec.minVal = 1.0; spec.maxVal = UINT32_MAX; spec.stepFixed = 1.0; spec.prec = 0; return spec;
+    case kClnSeed:         spec.isInt = true; spec.minVal = 0.0; spec.maxVal = UINT32_MAX; spec.stepFixed = 1.0; spec.prec = 0; return spec;
     case kClnSpaceX:
     case kClnSpaceY:
     case kClnSpaceZ:       spec.minVal = -1e4 * us; spec.maxVal = 1e4 * us; spec.prec = 2; return spec;
@@ -1543,7 +1542,7 @@ EditorUi::NumericFieldSpec EditorUi::numericFieldSpec(u32 fid, const SceneStore&
     case kClnRandPosZ:   spec.minVal = 0.0; spec.maxVal = 1e5 * us; spec.prec = 2; return spec;
     case kClnRandAngX:
     case kClnRandAngY:
-    case kClnRandAngZ:   spec.minVal = 0.0; spec.maxVal = 360.0; spec.stepFixed = 1.0; spec.prec = 1; return spec;
+    case kClnRandAngZ:   spec.minVal = 0.0; spec.stepFixed = 1.0; spec.prec = 1; return spec;
     case kClnRandSclX:
     case kClnRandSclY:
     case kClnRandSclZ:   spec.minVal = 0.0; spec.maxVal = 99.9; spec.stepFixed = 1.0; spec.prec = 1; return spec;

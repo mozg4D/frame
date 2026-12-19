@@ -4164,7 +4164,7 @@ int main(int argc, char** argv) {
             }
             const bool inc = editor::CommandBus::getArg<bool>(args, "includeData") ? *editor::CommandBus::getArg<bool>(args, "includeData") : false;
             std::string msg = "{\"bytes\":" + std::to_string(bytes.size());
-            if (inc) msg += ",\"base64\":\"" + hash::encodeBase64Url(bytes) + "\"";
+            if (inc) msg += ",\"base64\":\"" + hash::encodeBase64(bytes) + "\"";
             msg += "}";
             return {true, msg};
         });

@@ -1,6 +1,8 @@
 # Single source inventory for the Windows editor, portable tests and WebAssembly.
 # Keep host file watching, player packaging and Win32 path lookup out of WASM.
 
+include("${CMAKE_CURRENT_LIST_DIR}/../cmake/CoreId.cmake")
+
 set(FRAME_CORE_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/core/job_system.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/io/gzip_codec.cpp"
@@ -25,6 +27,7 @@ set(FRAME_GEOMETRY_SOURCES
 
 set(FRAME_SCENE_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/scene/animation.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/scene/cloner.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/scene/morph_physics.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/scene/scene_store.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/scene/scene_store_helpers.cpp"

@@ -1,4 +1,5 @@
 #include "editor/command_bus.hpp"
+#include "frame_core_id.hpp"
 
 #include "geometry/frame_parametric.hpp"
 #include "geometry/procedural_plants.hpp"
@@ -783,12 +784,12 @@ void registerCoreSceneCommands(CommandBus& bus,
             d.clonerParams.radialOrObjectCount = 5u;
             if (const auto* m = CommandBus::getArg<u32>(args, "mode")) d.clonerParams.mode = static_cast<ClonerMode>(std::min(*m, 3u));
             if (const auto* cx = CommandBus::getArg<u32>(args, "countX")) {
-                d.clonerParams.countX = std::clamp(*cx, 1u, 64u);
+                d.clonerParams.countX = std::max(*cx, 1u);
                 if (d.clonerParams.mode == ClonerMode::Radial || d.clonerParams.mode == ClonerMode::Surface) {
                     d.clonerParams.radialOrObjectCount = d.clonerParams.countX;
                 }
             }
-            if (const auto* cz = CommandBus::getArg<u32>(args, "countZ")) d.clonerParams.countZ = std::clamp(*cz, 1u, 64u);
+            if (const auto* cz = CommandBus::getArg<u32>(args, "countZ")) d.clonerParams.countZ = std::max(*cz, 1u);
             auto beforeSelection = captureSelectionGuids(scene);
             const EntityId clId = scene.createEntity(d);
             HistoryEntry hist{};
@@ -1925,6 +1926,7 @@ void registerCoreSceneCommands(CommandBus& bus,
             }
             std::ostringstream oss;
             oss << "{\"entities\":" << scene.count()
+                << ",\"coreSourceId\":\"" << coreSourceId << "\""
                 << ",\"selected\":" << scene.selectedCount()
                 << ",\"isolated\":" << (scene.isIsolated() ? "true" : "false")
                 << ",\"materials\":" << scene.materials().size()

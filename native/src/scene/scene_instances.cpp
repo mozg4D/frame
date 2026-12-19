@@ -181,58 +181,16 @@ void SceneStore::collectGeneratorOccurrencesFor(EntityId genId,
         const auto kids = childSlotsOf(gSlot);
         if (kids.empty()) return;
 
-        // Canonical PWA 32-bit LCG jump-ahead (`frameReplicaRandomJump` in index.html):
-        // each placement `i` consumes exactly 9 draws of `seed = seed * 1664525u + 1013904223u`.
-        auto replicaRandomJump = [](u64 steps, u32 seed) -> u32 {
-            u32 a = 1664525u, b = 1013904223u, ma = 1u, mb = 0u;
-            for (u64 n = steps; n != 0u; n >>= 1u) {
-                if (n & 1u) {
-                    mb = a * mb + b;
-                    ma = a * ma;
-                }
-                b = a * b + b;
-                a = a * a;
-            }
-            return ma * seed + mb;
-        };
-
-        // Canonical PWA `placementFrame(point, direction, normal)` (index.html:73850)
-        auto placementFrame = [](Vec3d point, Vec3d direction, bool normalMode = false) -> Mat4d {
-            const f64 dl = length(direction);
-            const Vec3d x = (dl > 1e-12) ? (direction * (1.0 / dl)) : Vec3d{1.0, 0.0, 0.0};
-            const Vec3d up = (std::abs(x.y) < 0.95) ? Vec3d{0.0, 1.0, 0.0} : Vec3d{0.0, 0.0, 1.0};
-            const Vec3d cr = cross(x, up);
-            const f64 cl = length(cr);
-            const Vec3d z = (cl > 1e-12) ? (cr * (1.0 / cl)) : Vec3d{0.0, 0.0, 1.0};
-            const Vec3d y = cross(z, x);
-            const Vec3d c0 = normalMode ? y : x;
-            const Vec3d c1 = normalMode ? x : y;
-            const Vec3d c2 = normalMode ? (z * -1.0) : z;
-            Mat4d m = Mat4d::identity();
-            m.m[0] = c0.x; m.m[1] = c0.y; m.m[2]  = c0.z;
-            m.m[4] = c1.x; m.m[5] = c1.y; m.m[6]  = c1.z;
-            m.m[8] = c2.x; m.m[9] = c2.y; m.m[10] = c2.z;
-            m.m[12] = point.x; m.m[13] = point.y; m.m[14] = point.z;
-            return m;
-        };
-
-        const bool hasRandom =
-            (std::abs(cp->randomPos.x) > 1e-9 || std::abs(cp->randomPos.y) > 1e-9 || std::abs(cp->randomPos.z) > 1e-9 ||
-             std::abs(cp->randomAngleDeg.x) > 1e-9 || std::abs(cp->randomAngleDeg.y) > 1e-9 || std::abs(cp->randomAngleDeg.z) > 1e-9 ||
-             std::abs(cp->randomScale.x) > 1e-9 || std::abs(cp->randomScale.y) > 1e-9 || std::abs(cp->randomScale.z) > 1e-9);
-
         // Regular distributions are evaluated directly into the output instead
         // of allocating a 128-byte matrix buffer for every generated copy.
         constexpr u64 kMaxEvalClones = 250000ull;
         std::vector<Mat4d> cloneLocals;
         u32 cloneCount = 0;
-        u32 gridX = 1, gridY = 1, gridZ = 1;
-        f64 radialStart = 0.0, radialSpan = 0.0, radialDenom = 1.0;
         bool surfaceLocals = false;
         if (cp->mode == ClonerMode::Grid) {
-            gridX = std::max(cp->countX, 1u);
-            gridY = std::max(cp->countY, 1u);
-            gridZ = std::max(cp->countZ, 1u);
+            const u32 gridX = std::max(cp->countX, 1u);
+            const u32 gridY = std::max(cp->countY, 1u);
+            const u32 gridZ = std::max(cp->countZ, 1u);
             const u64 prodXY = std::min<u64>(static_cast<u64>(gridX) * static_cast<u64>(gridY), kMaxEvalClones);
             cloneCount = static_cast<u32>(std::min<u64>(prodXY * static_cast<u64>(gridZ), kMaxEvalClones));
         } else if (cp->mode == ClonerMode::Linear) {
@@ -534,14 +492,11 @@ void SceneStore::collectGeneratorOccurrencesFor(EntityId genId,
             }
         } else { // Radial
             cloneCount = static_cast<u32>(std::min<u64>(std::max(cp->effectiveRadialOrObjectCount(), 1u), kMaxEvalClones));
-            radialStart = cp->startAngleDeg * (kPiD / 180.0);
-            radialSpan = cp->endAngleDeg * (kPiD / 180.0) - radialStart;
-            radialDenom = std::max<f64>(1.0, static_cast<f64>(cloneCount));
         }
         if (surfaceLocals) cloneCount = static_cast<u32>(cloneLocals.size());
 
         // Precompute pivot-cancelling world-offset translation for each top-level child family
-        // (index.html:74830..74835: cancels world pivot position while keeping child's authored world rotation & scale!)
+        // Keep the authored world rotation and scale when cancelling the world pivot.
         std::vector<Mat4d> familyPivotCancel(kids.size());
         for (size_t ki = 0; ki < kids.size(); ++ki) {
             const u32 sSlot = kids[ki];
@@ -550,57 +505,9 @@ void SceneStore::collectGeneratorOccurrencesFor(EntityId genId,
             familyPivotCancel[ki] = Mat4d::translation({-pivotWorld.x, -pivotWorld.y, -pivotWorld.z});
         }
 
-        // Apply deterministic 9-draw LCG Random PSR about copy pivots & alternate across top-level child source families
+        ClonerPlacements placements(*cp, cloneCount);
         for (u32 i = 0; i < cloneCount; ++i) {
-            Mat4d localM;
-            if (cp->mode == ClonerMode::Grid) {
-                const u32 x = i % gridX;
-                const u32 y = (i / gridX) % gridY;
-                const u32 z = i / (gridX * gridY);
-                localM = Mat4d::translation({
-                    (static_cast<f64>(x) - 0.5 * static_cast<f64>(gridX - 1u)) * cp->spacing.x,
-                    (static_cast<f64>(y) - 0.5 * static_cast<f64>(gridY - 1u)) * cp->spacing.y,
-                    (static_cast<f64>(z) - 0.5 * static_cast<f64>(gridZ - 1u)) * cp->spacing.z
-                });
-            } else if (cp->mode == ClonerMode::Linear) {
-                localM = Mat4d::translation(cp->spacing * static_cast<f64>(i));
-            } else if (surfaceLocals) {
-                localM = cloneLocals[i];
-            } else {
-                const f64 ang = radialStart + radialSpan * (static_cast<f64>(i) / radialDenom);
-                const f64 s = std::sin(ang), c = std::cos(ang);
-                if (cp->alignToCircle) {
-                    localM = placementFrame({cp->radius * c, 0.0, cp->radius * s}, {-s, 0.0, c}, false);
-                } else {
-                    localM = Mat4d::translation({cp->radius * c, 0.0, cp->radius * s});
-                }
-            }
-            if (hasRandom) {
-                u32 seed = replicaRandomJump(static_cast<u64>(i) * 9ull, cp->seed);
-                auto randSym = [&]() -> f64 {
-                    seed = seed * 1664525u + 1013904223u;
-                    return static_cast<f64>(seed) / 2147483648.0 - 1.0;
-                };
-                const f64 rx = randSym() * cp->randomAngleDeg.x * (kPiD / 180.0);
-                const f64 ry = randSym() * cp->randomAngleDeg.y * (kPiD / 180.0);
-                const f64 rz = randSym() * cp->randomAngleDeg.z * (kPiD / 180.0);
-                Mat4d variation = Mat4d::mulAffine(Mat4d::mulAffine(Mat4d::rotationX(rx), Mat4d::rotationY(ry)), Mat4d::rotationZ(rz));
-                const f64 sx0 = std::max(1e-6, 1.0 + randSym() * cp->randomScale.x * 0.01);
-                const f64 sy0 = std::max(1e-6, 1.0 + randSym() * cp->randomScale.y * 0.01);
-                const f64 sz0 = std::max(1e-6, 1.0 + randSym() * cp->randomScale.z * 0.01);
-                const f64 sx = sx0;
-                const f64 sy = cp->uniformScale ? sx0 : sy0;
-                const f64 sz = cp->uniformScale ? sx0 : sz0;
-                for (int c = 0; c < 3; ++c) {
-                    variation.m[0 + c] *= sx;
-                    variation.m[4 + c] *= sy;
-                    variation.m[8 + c] *= sz;
-                }
-                localM = Mat4d::mulAffine(localM, variation);
-                localM.m[12] += randSym() * cp->randomPos.x;
-                localM.m[13] += randSym() * cp->randomPos.y;
-                localM.m[14] += randSym() * cp->randomPos.z;
-            }
+            const Mat4d localM = placements.next(surfaceLocals ? &cloneLocals[i] : nullptr);
             const size_t famIdx = static_cast<size_t>(i) % kids.size();
             const EntityId src = entityIds_[kids[famIdx]];
             const Mat4d cloneWorld = Mat4d::mulAffine(genWorld, localM);

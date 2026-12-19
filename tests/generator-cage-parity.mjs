@@ -2,6 +2,7 @@
 // triangle counts. A missing surface, control point or cubic handle is a failure.
 import assert from 'node:assert/strict';
 import {resolve} from 'node:path';
+import {pathToFileURL} from 'node:url';
 import {launch, ready} from '../tools/browser.mjs';
 import {connectNativeBridge, option, repoRoot} from './native-test-harness.mjs';
 
@@ -57,31 +58,39 @@ function compareRows(a, b, label) {
   return error;
 }
 
-const desktop = process.argv.includes('--desktop');
-const binary = desktop ? 'Frame.exe' : 'native/build/cpu/frame_core_bridge' + (process.platform === 'win32' ? '.exe' : '');
-const executable = resolve(repoRoot, option('binary', binary));
-const session = await launch({headless:true});
-let api;
-try {
-  await ready(session.page);
-  const adapter = await session.page.evaluate(() => {
-    const a = frameEngine.renderer.device.adapterInfo;
-    return {vendor:a.vendor, description:a.description, fallback:a.isFallbackAdapter};
-  });
-  assert.ok(adapter.vendor && !adapter.fallback && !/swiftshader|llvmpipe|software/i.test(JSON.stringify(adapter)),
-    'A hardware WebGPU device is required');
-  api = await connectNativeBridge({executable, repoRoot, mode:desktop ? 'desktop' : 'cpu-core'});
-  const browser = (name, args) => session.page.evaluate(([n, a]) => frameAI.call(n, a), [name, args]);
+export async function compareGeneratorCages(browser, nativeCall) {
   let maxError = 0;
   for (const spec of cases) {
     const label = JSON.stringify(spec);
-    const [web, native] = await Promise.all([generate(browser, spec), generate((n,a) => api.call(n,a), spec)]);
+    const [web, native] = await Promise.all([generate(browser, spec), generate(nativeCall, spec)]);
     assert.equal(!!native.triangles, !!web.triangles, label + ' surface presence');
     if (spec[0] === 'extrude' && !spec[2]['start fillet']) assert.equal(native.triangles, web.triangles, label);
     maxError = Math.max(maxError, compareRows(web.points, native.points, label), compareRows(web.edges, native.edges, label));
     console.log(label, web.points.length, 'points', web.edges.length, 'spans', web.triangles, native.triangles, 'triangles');
   }
   console.log('PASS', cases.length, 'generator comparisons, maximum error', maxError, 'mm');
-} finally {
-  try { await api?.close(); } finally { await session.close(); }
 }
+
+async function main() {
+  const desktop = process.argv.includes('--desktop');
+  const binary = desktop ? 'Frame.exe' : 'native/build/cpu/frame_core_bridge' + (process.platform === 'win32' ? '.exe' : '');
+  const executable = resolve(repoRoot, option('binary', binary));
+  const session = await launch({headless:true});
+  let api;
+  try {
+    await ready(session.page);
+    const adapter = await session.page.evaluate(() => {
+      const a = frameEngine.renderer.device.adapterInfo;
+      return {vendor:a.vendor, description:a.description, fallback:a.isFallbackAdapter};
+    });
+    assert.ok(adapter.vendor && !adapter.fallback && !/swiftshader|llvmpipe|software/i.test(JSON.stringify(adapter)),
+      'A hardware WebGPU device is required');
+    api = await connectNativeBridge({executable, repoRoot, mode:desktop ? 'desktop' : 'cpu-core'});
+    const browser = (name, args) => session.page.evaluate(([n, a]) => frameAI.call(n, a), [name, args]);
+    await compareGeneratorCages(browser, (n,a) => api.call(n,a));
+  } finally {
+    try { await api?.close(); } finally { await session.close(); }
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await main();

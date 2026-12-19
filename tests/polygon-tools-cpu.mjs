@@ -9,8 +9,8 @@ export async function polygonCutTopologyChecks() {
     const _logs = [], console = createCapturedConsole(_logs);
     let _exitCode = 0;
     const process = createScopedProcess(code => { _exitCode = code; });
-    const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
-const cut=Function(extractFunction(html,'FramePolygonKernel')+';return FramePolygonKernel;')();
+    const {loadActualBrowserFrameWasmCore}=await import('./wasm-browser-core.mjs');
+const {polygonKernel:cut}=await loadActualBrowserFrameWasmCore();
 const vertices=[0,0,0,100,0,0,0,100,0,0,-100,0],indices=[0,1,2,1,0,3];
 const screen=vertices.map((x,i)=>i%3===2?1:x);
 // The shared edge is a UV seam. Each child must interpolate on its own side.

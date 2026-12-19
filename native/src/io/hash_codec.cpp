@@ -2099,10 +2099,10 @@ bool importHashToSceneImpl(const HashDocument& doc,
             else if (ctype == "object") desc.clonerParams.mode = ClonerMode::Surface;
             else if (ctype == "linear") desc.clonerParams.mode = ClonerMode::Linear;
             else                        desc.clonerParams.mode = ClonerMode::Grid;
-            if (auto v = obj.spline->findNumberParam("count"))      desc.clonerParams.radialOrObjectCount = static_cast<u32>(std::clamp(std::lround(*v), 1l, 10000l));
-            if (auto v = obj.spline->findNumberParam("count x"))    desc.clonerParams.countX = static_cast<u32>(std::clamp(std::lround(*v), 1l, 256l));
-            if (auto v = obj.spline->findNumberParam("count y"))    desc.clonerParams.countY = static_cast<u32>(std::clamp(std::lround(*v), 1l, 64l));
-            if (auto v = obj.spline->findNumberParam("count z"))    desc.clonerParams.countZ = static_cast<u32>(std::clamp(std::lround(*v), 1l, 256l));
+            if (auto v = obj.spline->findNumberParam("count"))      desc.clonerParams.radialOrObjectCount = clonerCount(*v);
+            if (auto v = obj.spline->findNumberParam("count x"))    desc.clonerParams.countX = clonerCount(*v);
+            if (auto v = obj.spline->findNumberParam("count y"))    desc.clonerParams.countY = clonerCount(*v);
+            if (auto v = obj.spline->findNumberParam("count z"))    desc.clonerParams.countZ = clonerCount(*v);
             if (auto v = obj.spline->findNumberParam("spacing x"))  desc.clonerParams.spacing.x = (*v) * mmToSceneScale;
             if (auto v = obj.spline->findNumberParam("spacing y"))  desc.clonerParams.spacing.y = (*v) * mmToSceneScale;
             if (auto v = obj.spline->findNumberParam("spacing z"))  desc.clonerParams.spacing.z = (*v) * mmToSceneScale;
@@ -2130,7 +2130,7 @@ bool importHashToSceneImpl(const HashDocument& doc,
             if (auto v = obj.spline->findNumberParam("random scale y"))    desc.clonerParams.randomScale.y = *v;
             if (auto v = obj.spline->findNumberParam("random scale z"))    desc.clonerParams.randomScale.z = *v;
             if (auto v = obj.spline->findBoolParam("uniform scale"))       desc.clonerParams.uniformScale = *v;
-            if (auto v = obj.spline->findNumberParam("seed"))              desc.clonerParams.seed = static_cast<u32>(std::max<i64>(1, std::llround(*v)));
+            if (auto v = obj.spline->findNumberParam("seed"))              desc.clonerParams.seed = clonerSeed(*v);
         } else if (obj.spline.has_value() && obj.spline->type == SplineShapeType::Target) {
             desc.kind = EntityKind::Target;
             if (auto s = obj.spline->findStringParam("object")) {
@@ -5127,8 +5127,9 @@ bool exportSceneToHash(const SceneStore& scene,
     return true;
 }
 
-std::string encodeBase64Url(std::span<const u8> bytes) {
-    static constexpr char kAlpha[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+static std::string encodeBase64Bytes(std::span<const u8> bytes, bool url) {
+    const char* kAlpha = url ? "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+                             : "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     std::string out;
     out.reserve(((bytes.size() + 2u) / 3u) * 4u);
     size_t i = 0;
@@ -5153,7 +5154,16 @@ std::string encodeBase64Url(std::span<const u8> bytes) {
         out.push_back(kAlpha[(v >> 12) & 63u]);
         out.push_back(kAlpha[(v >>  6) & 63u]);
     }
+    if (!url && rem) out.append(3 - rem, '=');
     return out;
+}
+
+std::string encodeBase64(std::span<const u8> bytes) {
+    return encodeBase64Bytes(bytes, false);
+}
+
+std::string encodeBase64Url(std::span<const u8> bytes) {
+    return encodeBase64Bytes(bytes, true);
 }
 
 namespace {

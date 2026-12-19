@@ -393,8 +393,8 @@ static bool applySceneControlPropertyImpl(SceneStore& self,
             const ClonerParams before = *cp;
             ClonerParams n = before;
             if (p == "cloner.radius") n.radius = std::max(0.0, v);
-            else if (p == "cloner.countX") n.countX = static_cast<u32>(std::clamp(std::llround(v), 1ll, 64ll));
-            else n.countZ = static_cast<u32>(std::clamp(std::llround(v), 1ll, 64ll));
+            else if (p == "cloner.countX") n.countX = clonerCount(v);
+            else n.countZ = clonerCount(v);
             self.setClonerParams(target, n, false);
             if (log) {
                 log->metaOps.push_back(HistoryEntityMetaOp::make<ClonerParams>(tGuid, EntityMetaField::ClonerParams, before, n));

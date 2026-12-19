@@ -2,6 +2,7 @@
 #include "geometry/mesh_edit.hpp"
 #include "io/mesh_io.hpp"
 #include "scene/morph_physics.hpp"
+#include "scene/cloner.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1668,6 +1669,58 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_poly_line_cut(
 // =============================================================================
 // 6. Surface Cloner CDF Area Weighting & LCG Triangle Sampling
 // =============================================================================
+
+// A bounded in-place batch. Sampled paths supply one matrix per placement.
+// Regular distributions only write output. Keep the full distribution size
+// independent of batch boundaries and the stride between source families.
+FRAME_WASM_EXPORT uint32_t frame_wasm_cloner_placements(
+    const double* settings, uint32_t total, uint32_t first, uint32_t stride,
+    uint32_t count, double* frames) {
+    setLastError("");
+    if (!count || !stride || uint64_t(first) + uint64_t(count - 1) * stride >= total ||
+        !readableRange(settings, 20, sizeof(double), alignof(double)) || !settings ||
+        !readableRange(frames, count, 16 * sizeof(double), alignof(double)) || !frames) {
+        setLastError("Invalid Cloner placement range");
+        return 0;
+    }
+    // mode, grid[3], spacing[3], radius, angle, position[3], rotation[3],
+    // scale[3], uniform, seed
+    for (unsigned k = 0; k < 20; ++k) {
+        if (!std::isfinite(settings[k]) || ((k < 4 || k >= 18) &&
+            (settings[k] < 0 || settings[k] > UINT32_MAX || settings[k] != std::floor(settings[k])))) {
+            setLastError("Invalid Cloner parameters");
+            return 0;
+        }
+    }
+    if ((settings[0] != 0 && settings[0] != 2 && settings[0] != 3) || settings[18] > 1 ||
+        (settings[0] == 0 && (settings[1] * settings[2] * settings[3] != total))) {
+        setLastError("Invalid Cloner distribution");
+        return 0;
+    }
+    frame::ClonerParams p;
+    p.mode = static_cast<frame::ClonerMode>(settings[0]);
+    p.countX = static_cast<uint32_t>(settings[1]);
+    p.countY = static_cast<uint32_t>(settings[2]);
+    p.countZ = static_cast<uint32_t>(settings[3]);
+    const auto vec = [&](unsigned k) { return frame::Vec3d{settings[k], settings[k+1], settings[k+2]}; };
+    p.spacing = vec(4);
+    p.radius = settings[7];
+    p.endAngleDeg = settings[8];
+    p.randomPos = vec(9);
+    p.randomAngleDeg = vec(12);
+    p.randomScale = vec(15);
+    p.uniformScale = settings[18] != 0;
+    p.seed = static_cast<uint32_t>(settings[19]);
+    frame::ClonerPlacements plan(p, total, first, stride);
+    const bool sampled = p.mode == frame::ClonerMode::Surface;
+    for (uint32_t i = 0; i < count; ++i, frames += 16) {
+        frame::Mat4d sample;
+        if (sampled) std::memcpy(sample.m, frames, sizeof(sample.m));
+        const auto frame = plan.next(sampled ? &sample : nullptr);
+        std::memcpy(frames, frame.m, sizeof(frame.m));
+    }
+    return 1;
+}
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_surface_sample_areas(
     const float* posPtr, uint32_t vertCount,

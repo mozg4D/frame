@@ -102,6 +102,7 @@ endfunction()
 # Target A: Pure Geometry Engine WASM (Boolean, Unite, Retopo, SplinePatch, RMF-Ribbon Plan, CAD, UV, Plants)
 set(GEOM_EXPORTS
     _frame_wasm_abi_version
+    _frame_wasm_core_source_id
     _frame_wasm_alloc
     _frame_wasm_free
     _frame_wasm_last_error_ptr
@@ -181,6 +182,7 @@ set(CORE_IO_EXPORTS
     _frame_wasm_poly_line_cut
     _frame_wasm_surface_sample_areas
     _frame_wasm_surface_sample_points
+    _frame_wasm_cloner_placements
     _frame_wasm_fast_patch_wire_pack
     _frame_wasm_fast_patch_wire_header
     _frame_wasm_fast_patch_wire_free
