@@ -214,7 +214,7 @@ void finalizeImportedMesh(CanonicalMesh&& cm,
 }
 
 template<class Position>
-void collectExportableGeometry(const SceneStore& scene,
+bool collectExportableGeometry(const SceneStore& scene,
                                std::span<const CanonicalMesh> meshes,
                                f64 sceneToMmScale,
                                std::vector<Position>& outPos,
@@ -222,11 +222,12 @@ void collectExportableGeometry(const SceneStore& scene,
     outPos.clear();
     outIdx.clear();
     std::vector<EvaluatedOccurrence> occs;
-    scene.collectEvaluatedOccurrences(occs, false);
+    if (!scene.collectEvaluatedOccurrences(occs, false)) return false;
     for (const auto& occ : occs) {
         if (occ.meshIndex >= meshes.size()) continue;
         const CanonicalMesh& cm = meshes[occ.meshIndex];
         if (cm.positions.empty() || cm.indices.size() < 3) continue;
+        if (cm.positions.size() > UINT32_MAX - outPos.size()) return false;
         const u32 base = static_cast<u32>(outPos.size());
         const bool flip = (occ.world.determinant3x3() < 0.0);
         for (const Vec3f& p : cm.positions) {
@@ -240,6 +241,7 @@ void collectExportableGeometry(const SceneStore& scene,
             outIdx.push_back(base + cm.indices[t + (flip ? 1 : 2)]);
         }
     }
+    return true;
 }
 
 // =============================================================================
@@ -478,7 +480,7 @@ bool exportSceneToPlyBytes(const SceneStore& scene, std::span<const CanonicalMes
     outBytes.clear();
     std::vector<Vec3f> pos;
     std::vector<u32> idx;
-    collectExportableGeometry(scene, meshes, sceneToMmScale, pos, idx);
+    if (!collectExportableGeometry(scene, meshes, sceneToMmScale, pos, idx)) return false;
     if (pos.empty() || idx.size() < 3) return false;
     const size_t tc = idx.size() / 3;
 
@@ -1287,7 +1289,7 @@ bool exportSceneTo3mfBytes(const SceneStore& scene, std::span<const CanonicalMes
                            std::vector<u8>& outBytes, f64 sceneToMmScale) {
     outBytes.clear();
     std::vector<EvaluatedOccurrence> occs;
-    scene.collectEvaluatedOccurrences(occs, false);
+    if (!scene.collectEvaluatedOccurrences(occs, false)) return false;
 
     // Collect distinct parts & material colors for multi-part + multi-material 3MF!
     struct PartOut {
@@ -2056,7 +2058,7 @@ bool exportSceneToSvgBytes(const SceneStore& scene, std::span<const CanonicalMes
 
     // 2. Also project triangle mesh wireframe outlines (XZ projection) when meshes are present!
     std::vector<EvaluatedOccurrence> occs;
-    scene.collectEvaluatedOccurrences(occs, false);
+    if (!scene.collectEvaluatedOccurrences(occs, false)) return false;
     for (const auto& occ : occs) {
         if (occ.meshIndex >= meshes.size()) continue;
         const CanonicalMesh& cm = meshes[occ.meshIndex];
@@ -3090,7 +3092,7 @@ bool exportSceneToVtkBytes(const SceneStore& scene, std::span<const CanonicalMes
     outBytes.clear();
     std::vector<Vec3d> pos;
     std::vector<u32> idx;
-    collectExportableGeometry(scene, meshes, sceneToMmScale, pos, idx);
+    if (!collectExportableGeometry(scene, meshes, sceneToMmScale, pos, idx)) return false;
     if (pos.empty() || idx.size() < 3) return false;
     const size_t tc = idx.size() / 3;
 
@@ -3154,7 +3156,7 @@ bool exportSceneToDxfBytes(const SceneStore& scene, std::span<const CanonicalMes
     // 2. Export triangle meshes as 3DFACE entities in physical mm
     std::vector<Vec3d> pos;
     std::vector<u32> idx;
-    collectExportableGeometry(scene, meshes, sceneToMmScale, pos, idx);
+    if (!collectExportableGeometry(scene, meshes, sceneToMmScale, pos, idx)) return false;
     for(auto& p:pos)p={p.x,-p.z,p.y};
     for (size_t t = 0; t + 2 < idx.size(); t += 3) {
         const Vec3d& a = pos[idx[t + 0]];

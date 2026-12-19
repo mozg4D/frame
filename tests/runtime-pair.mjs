@@ -85,7 +85,20 @@ async function build(call,params,count) {
   return {id:cloner.hash,copies:await inspect(call,cloner.hash,count)};
 }
 
-function compare(label, web, desktop) {
+async function objectCloner(call, shape, settings) {
+  await call('scene.new');
+  const target=shape==='mesh'
+    ? await call('mesh.create',{vertices:[0,0,0,2,0,0,0,2,0],indices:[0,1,2]})
+    : await call('scene.create',{type:shape});
+  const {hash:source}=await call('scene.create',{type:'cube'});
+  const {hash:id}=await call('scene.create',{type:'cloner',inputs:[source],
+    params:{type:'object',object:target.hash,...settings}});
+  const r=await call('diagnostics.replicas',{id,limit:1000});
+  assert.ok(r.count>0 && r.copies.length===r.count);
+  return r.copies;
+}
+
+function compare(label, web, desktop, tolerance=1e-9) {
   assert.equal(web.length,desktop.length);
   let max=0;
   for(let i=0;i<web.length;++i)for(const key of ['matrix','worldMatrix']) {
@@ -93,7 +106,7 @@ function compare(label, web, desktop) {
     assert.equal(a.length,16);assert.equal(b.length,16);
     for(let j=0;j<16;++j) {
       const delta=Math.abs(a[j]-b[j]);
-      assert.ok(delta<1e-9,label+' '+key+' '+i+'['+j+'] '+a[j]+' vs '+b[j]);
+      assert.ok(delta<tolerance,label+' '+key+' '+i+'['+j+'] '+a[j]+' vs '+b[j]);
       max=Math.max(max,delta);
     }
   }
@@ -241,6 +254,16 @@ try {
   }
   assert.ok((await web('diagnostics.frame')).wasm.stats.clonerPlacements>start.wasm.stats.clonerPlacements);
   await playerCheck(session,web,id);
+  for(const [shape,params] of [
+    ['circle',{step:19,offset:-1,align:'tangent'}],
+    ['helix',{step:19,offset:-1,align:'tangent'}],
+    ['square',{step:1,offset:0.1,align:'parallel','random position y':2,seed:134}],
+    ['mesh',{count:15}]
+  ]) {
+    const [a,b]=await Promise.all([objectCloner(web,shape,params),objectCloner(native,shape,params)]);
+    if(shape==='square')assert.ok(a.length>256,'Expected a second WASM batch');
+    compare('object '+shape,a,b,shape==='mesh'?1e-6:1e-9);
+  }
   await Promise.all([edit(web),edit(native)]);
   assert.ok((await web('diagnostics.frame')).wasm.stats.polygonOps>start.wasm.stats.polygonOps);
   console.log('PASS face deletion, undo and redo');

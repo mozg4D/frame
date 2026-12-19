@@ -580,7 +580,7 @@ bool exportSceneToStlBytes(const SceneStore& scene,
                            std::vector<u8>& outBytes,
                            f64 sceneToMmScale) {
     std::vector<EvaluatedOccurrence> occs;
-    scene.collectEvaluatedOccurrences(occs, false);
+    if (!scene.collectEvaluatedOccurrences(occs, false)) return false;
 
     u64 totalTris = 0;
     for (const auto& occ : occs) {
@@ -973,7 +973,7 @@ bool exportSceneToObjText(const SceneStore& scene,
                           const std::string& mtlFileName,
                           f64 sceneToMmScale) {
     std::vector<EvaluatedOccurrence> occs;
-    scene.collectEvaluatedOccurrences(occs, false);
+    if (!scene.collectEvaluatedOccurrences(occs, false)) return false;
     if (occs.empty()) return false;
 
     auto sanitizeObjIdent = [](std::string_view raw, const std::string& fallback) -> std::string {

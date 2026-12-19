@@ -22,6 +22,14 @@ std::optional<std::pair<u64,u64>> clonerPathIndices(f64 length, f64 step, f64 of
     return std::pair{boundary(false), boundary(true)};
 }
 
+Mat4d clonerPathFrame(Vec3d a, Vec3d b, f64 start, f64 end, f64 distance, bool tangent) {
+    // Keep the web endpoint tolerance, including its tiny extrapolation past
+    // the last point on open paths. The sampled polyline is in millimetres.
+    const Vec3d direction = b - a;
+    const Vec3d point = a + direction * ((distance - start) / (end > start ? end - start : 1.0));
+    return tangent ? placementFrame(point, direction) : Mat4d::translation(point);
+}
+
 Mat4d placementFrame(Vec3d point, Vec3d direction, bool normalMode) {
     const f64 dl = length(direction);
     const Vec3d x = (dl > 1e-12) ? (direction * (1.0 / dl)) : Vec3d{1.0, 0.0, 0.0};

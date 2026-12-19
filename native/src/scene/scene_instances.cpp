@@ -1,4 +1,5 @@
 #include "scene_store_internal.hpp"
+#include "geometry/pwa_cage.hpp"
 
 namespace frame {
 
@@ -245,44 +246,33 @@ void SceneStore::expandGenerator(EntityId genId, std::vector<EvaluatedOccurrence
                     const SplineNodeData* tsd = splineData(targetId);
                     if (tsd && !tsd->cage.vertices.empty()) {
                         std::vector<spline_edit::SampledPolyline> pls;
+#ifndef __EMSCRIPTEN__
+                        if (!cad::samplePwaPaths(tsd->cage, pls)) { path.ok = false; return; }
+#else
+                        // Standalone WASM file conversion has no host kernel. The editor supplies
+                        // the PWA samples directly to frame_wasm_cloner_placements.
                         spline_edit::extractOrderedPolylines(tsd->cage, 24u, pls);
-                        const Mat4d toGen = Mat4d::mulAffine(invGenW, worldTransforms_[tSlot]);
-                        const f64 step = std::max(cp->splineStep, kClonerMinStep);
-                        const f64 offset = cp->splineOffset;
-                        for (const auto& pl : pls) {
-                            if (pl.points.size() < 2u) continue;
-                            std::vector<Vec3d> pts;
-                            pts.reserve(pl.points.size());
-                            for (const auto& lp : pl.points) {
+                        for (auto& pl : pls) {
+                            for (auto& p : pl.points) p = p * 1000.0;
+                            if (pl.closed && !pl.points.empty()) pl.points.push_back(pl.points.front());
+                        }
+#endif
+                        Mat4d toGen = Mat4d::mulAffine(invGenW, worldTransforms_[tSlot]);
+                        for (int j = 12; j < 15; ++j) toGen.m[j] *= 1000.0;
+                        const f64 step = std::max(cp->splineStep, kClonerMinStep) * 1000.0;
+                        const f64 offset = cp->splineOffset * 1000.0;
+                        for (auto& pl : pls) {
+                            auto& pts = pl.points;
+                            size_t nPts = 0;
+                            for (const auto& lp : pts) {
                                 const Vec3d gp = toGen.transformPoint(lp);
-                                if (pts.empty() || length(gp - pts.back()) > 1e-10) pts.push_back(gp);
+                                if (!nPts || length(gp - pts[nPts - 1]) > 1e-10) pts[nPts++] = gp;
                             }
-                            if (pts.size() < 2u) continue;
-                            if (pl.closed && length(pts.front() - pts.back()) > 1e-10) pts.push_back(pts.front());
-                            std::vector<f64> cum(pts.size(), 0.0);
-                            for (size_t i = 1; i < pts.size(); ++i) cum[i] = cum[i - 1] + length(pts[i] - pts[i - 1]);
+                            if (nPts < 2u) continue;
+                            std::vector<f64> cum(nPts, 0.0);
+                            for (size_t i = 1; i < nPts; ++i) cum[i] = cum[i - 1] + length(pts[i] - pts[i - 1]);
                             const f64 totalLen = cum.back();
-                            if (!(totalLen > 1e-12)) continue;
-                            auto evalAtDist = [&](f64 d, Vec3d& outPos, Vec3d& outTan) {
-                                size_t lo = 1, hi = pts.size() - 1;
-                                while (lo < hi) {
-                                    const size_t mid = lo + (hi - lo) / 2;
-                                    if (cum[mid] < d) lo = mid + 1;
-                                    else hi = mid;
-                                }
-                                const f64 segL = std::max(cum[lo] - cum[lo - 1], 1e-12);
-                                const f64 frac = std::clamp((d - cum[lo - 1]) / segL, 0.0, 1.0);
-                                outPos = pts[lo - 1] + (pts[lo] - pts[lo - 1]) * frac;
-                                outTan = pts[lo] - pts[lo - 1];
-                            };
-                            auto pushSplineFrame = [&](const Vec3d& p, const Vec3d& dir) {
-                                if (!cp->splineAlignTangent) {
-                                    cloneLocals.push_back(Mat4d::translation(p));
-                                } else {
-                                    cloneLocals.push_back(placementFrame(p, dir, false));
-                                }
-                            };
-                            const auto range = clonerPathIndices(totalLen * 1000.0, step * 1000.0, offset * 1000.0, pl.closed);
+                            const auto range = clonerPathIndices(totalLen, step, offset, pl.closed);
                             if (!range || !fits(cloneLocals.size() + range->second - range->first,
                                                 sizeof(Mat4d) + sizeof(EvaluatedOccurrence))) {
                                 path.ok = false;
@@ -291,9 +281,11 @@ void SceneStore::expandGenerator(EntityId genId, std::vector<EvaluatedOccurrence
                             for (auto si = range->first; si < range->second; ++si) {
                                 f64 d = static_cast<f64>(si) * step + offset;
                                 if (pl.closed) d = std::fmod(std::fmod(d, totalLen) + totalLen, totalLen);
-                                Vec3d p{}, t{};
-                                evalAtDist(d, p, t);
-                                pushSplineFrame(p, t);
+                                const size_t hi = std::min(nPts - 1, static_cast<size_t>(
+                                    std::lower_bound(cum.begin() + 1, cum.end(), d) - cum.begin()));
+                                auto frame = clonerPathFrame(pts[hi-1], pts[hi], cum[hi-1], cum[hi], d, cp->splineAlignTangent);
+                                for (int j = 12; j < 15; ++j) frame.m[j] *= .001;
+                                cloneLocals.push_back(frame);
                             }
                         }
                     }

@@ -12998,6 +12998,14 @@ static void testSharedPwaCore(JobSystem& jobs) {
         const auto prior = occ.size();
         CHECK(!scene.collectGeneratorOccurrencesFor(id, occ) && occ.size() == prior,
               "Overflow leaves prior occurrences untouched");
+        child.parent = EntityId::invalid();
+        const auto other = scene.createEntity(child);
+        scene.evaluateHierarchy(jobs);
+        const std::array meshes{primitives::makeCube()};
+        std::vector<u8> bytes;
+        CHECK(!io::exportSceneToStlBytes(scene, meshes, bytes, 1000.0) && bytes.empty(),
+              "STL refuses to publish only the unrelated mesh after Cloner overflow");
+        CHECK(scene.isAlive(other), "Rejected export leaves the other mesh alive");
         occ.clear();
         cp.mode = ClonerMode::Radial;
         cp.radialOrObjectCount = 250001;

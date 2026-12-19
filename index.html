@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-ZJUt7hYQlzc58G1bLqn6dzYMZhzSuzzIRewJ1QzYf5w=">
-<meta name="frame-version" content="2026 20 dec 01:02">
+<meta name="frame-wasm" content="sha256-q3NmoGSfud5YsQnAViaHhpNNnEcGgxuVOQFDalkRUKU=">
+<meta name="frame-version" content="2026 20 dec 01:10">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -51383,8 +51383,8 @@ const FrameWasmCore=(()=>{
     clonerPlacements(p,distribution,first,stride){
       requireReady();
       const axes=['x','y','z'],vector=key=>axes.map(a=>p[key+' '+a]??0);
-      const {length,at}=distribution,settings=new Float64Array([
-        p.type==='matrix'?0:p.type==='radial'?2:3,...(distribution.grid||[1,1,1]),
+      const {length,at,writePath}=distribution,settings=new Float64Array([
+        p.type==='matrix'?0:p.type==='radial'?2:writePath?4:3,...(writePath?[+(p.align==='tangent'),0,0]:distribution.grid||[1,1,1]),
         ...vector('spacing'),p.radius??0,p.angle??0,...vector('random position'),
         ...vector('random angle'),...vector('random scale'),+!!p['uniform scale'],(p.seed??1)>>>0
       ]);
@@ -51399,9 +51399,12 @@ const FrameWasmCore=(()=>{
           try{
             new Float64Array(mem.buffer,ptr,settings.length).set(settings);
             const base=ptr+settings.byteLength;
-            if(at){
+            if(at||writePath){
               const samples=new Float64Array(mem.buffer,base,count*16);
-              for(let j=0;j<count;j++)samples.set(at(i+j*stride),j*16);
+              for(let j=0;j<count;j++) {
+                if(writePath)writePath(i+j*stride,samples,j*16);
+                else samples.set(at(i+j*stride),j*16);
+              }
             }
             if(!ex.frame_wasm_cloner_placements(ptr,length,i,stride,count,base))throw Error(lastErr());
             rows=new Float64Array(mem.buffer,base,count*16).slice();
@@ -74191,16 +74194,15 @@ state.pending = false; }
         const [first,end]=frameClonerPathIndices(distance,step,offset,seq.closed),count=end-first;
         if(count){rows.push({points,lengths,distance,closed:seq.closed,first,start:length});length+=BigInt(count);}
       }
-      return {length,at(index){
+      return {length,writePath(index,samples,base){
         const i=BigInt(index);
         let a=0,b=rows.length-1;while(a<b){const j=a+Math.ceil((b-a)/2);if(rows[j].start<=i)a=j;else b=j-1;}
         const row=rows[a],{lengths,points}=row;
         let distance=(row.first+Number(i-row.start))*step+offset;
         if(row.closed)distance=((distance%row.distance)+row.distance)%row.distance;
         let lo=1,hi=points.length-1;while(lo<hi){const j=lo+Math.floor((hi-lo)/2);if(lengths[j]<distance)lo=j+1;else hi=j;}
-        const t=(distance-lengths[lo-1])/(lengths[lo]-lengths[lo-1]||1),
-          point=points[lo-1].map((v,k)=>v+(points[lo][k]-v)*t);
-        return p.align==='tangent'?placementFrame(point,FM.sub(points[lo],points[lo-1])):FM.translation(point);
+        samples.set(points[lo-1],base);samples.set(points[lo],base+3);
+        samples[base+6]=lengths[lo-1];samples[base+7]=lengths[lo];samples[base+8]=distance;
       }};
     }
     function clonerDraftFits(hashes,changes){
@@ -74239,7 +74241,7 @@ state.pending = false; }
       }
       const plan=frameClonerPathPlan(n,target,n.params);
       replicaPlacements.set(n.id,{isPath:true,targetHash:target.nativeHash,ownerHash:n.nativeHash,ownerWorld:objectWorld(n.nativeHash).slice(),targetWorld:objectWorld(target.nativeHash).slice()});
-      return {length:frameReplicaPlacementCount(Number(plan.length)),at:plan.at};
+      return {length:frameReplicaPlacementCount(Number(plan.length)),writePath:plan.writePath};
     }
 
     async function ensureIndependentGeometry(mesh) {
