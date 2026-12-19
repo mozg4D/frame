@@ -2247,6 +2247,10 @@ ParamSolidDesc paramSolidFromSplineBlob(const SplineAuthoringBlob& blob, f64 mmT
     ParamSolidDesc d{};
     d.shape     = blob.type;
     d.unitScale = mmToSceneScale;
+    const bool isHardware = (d.shape == SplineShapeType::Nut || d.shape == SplineShapeType::Washer || d.shape == SplineShapeType::Bolt);
+    d.approxAngleDeg = isHardware ? 20.0 : 10.0;
+    if (d.shape == SplineShapeType::Washer) d.hardwareType = "DIN 125";
+    if (d.shape == SplineShapeType::Bolt)   d.hardwareType = "DIN 912";
     auto setMm = [&](f64& field, ExactMmEntry& exact, f64 mm) {
         field = mm * mmToSceneScale;
         exact.record(mm, field);
@@ -2292,6 +2296,7 @@ ParamSplineDesc paramSplineFromSplineBlob(const SplineAuthoringBlob& blob, f64 m
     ParamSplineDesc d{};
     d.shape          = blob.type;
     d.unitScale      = mmToSceneScale;
+    d.approxAngleDeg = 10.0;
     auto setMm = [&](f64& field, ExactMmEntry& exact, f64 mm) {
         field = mm * mmToSceneScale;
         exact.record(mm, field);

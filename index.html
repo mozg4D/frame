@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-mEUTg5s0jFRbfCaRuYjrdHagpPGU/wMRUlbq7wiqPJ0=">
-<meta name="frame-version" content="2026 20 dec 01:48">
+<meta name="frame-wasm" content="sha256-3hlMEuh/uy+GYiZ0STmNV/o7d3XoS2IIiCEPDiTggn4=">
+<meta name="frame-version" content="2026 20 dec 02:35">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -51380,13 +51380,41 @@ const FrameWasmCore=(()=>{
         return Array.from(new Float64Array(mem.buffer,ptr,2));
       }finally{ex.frame_wasm_free(ptr);}
     },
+    createClonerPath(polylines,relative,step,offset,tangent){
+      requireReady();
+      const seqs=polylines||[];
+      let totalPts=0;for(const seq of seqs)totalPts+=seq.points.length;
+      const pts=new Float64Array(totalPts*3),counts=new Uint32Array(seqs.length),closed=new Uint32Array(seqs.length);
+      let at=0;
+      for(let s=0;s<seqs.length;s++){
+        const sp=seqs[s].points;counts[s]=sp.length;closed[s]=seqs[s].closed?1:0;
+        for(let k=0;k<sp.length;k++){pts[at++]=sp[k][0];pts[at++]=sp[k][1];pts[at++]=sp[k][2];}
+      }
+      const pPts=pts.byteLength?allocCopy(pts):0,pCnt=counts.byteLength?allocCopy(counts):0,pCls=closed.byteLength?allocCopy(closed):0;
+      const pRel=allocCopy(Float64Array.from(relative)),pOut=ex.frame_wasm_alloc(8);
+      if((pts.byteLength&&!pPts)||(counts.byteLength&&!pCnt)||(closed.byteLength&&!pCls)||!pRel||!pOut){
+        if(pOut)ex.frame_wasm_free(pOut);if(pRel)ex.frame_wasm_free(pRel);
+        if(pCls)ex.frame_wasm_free(pCls);if(pCnt)ex.frame_wasm_free(pCnt);if(pPts)ex.frame_wasm_free(pPts);
+        throw Error('Could not allocate Cloner spline path storage');
+      }
+      try{
+        const handle=ex.frame_wasm_cloner_path_create(pPts,pts.length,pCnt,pCls,seqs.length,pRel,step,offset,tangent?1:0,pOut);
+        if(!handle)throw Error(lastErr());
+        const length=new Float64Array(mem.buffer,pOut,1)[0];
+        let disposed=false;
+        return {handle,length,dispose(){if(!disposed){disposed=true;ex.frame_wasm_cloner_path_destroy(handle);}}};
+      }finally{
+        ex.frame_wasm_free(pOut);ex.frame_wasm_free(pRel);
+        if(pCls)ex.frame_wasm_free(pCls);if(pCnt)ex.frame_wasm_free(pCnt);if(pPts)ex.frame_wasm_free(pPts);
+      }
+    },
     clonerPlacements(p,distribution,first,stride){
       requireReady();
       const axes=['x','y','z'],vector=key=>axes.map(a=>p[key+' '+a]??0);
-      const {length,at,writePath,surface}=distribution;
+      const {length,at,writePath,surface,pathHandle}=distribution;
       const baseSettings=[
-        p.type==='matrix'?0:p.type==='radial'?2:surface?5:writePath?4:3,
-        ...(writePath?[+(p.align==='tangent'),0,0]:distribution.grid||[1,1,1]),
+        p.type==='matrix'?0:p.type==='radial'?2:pathHandle?6:surface?5:writePath?4:3,
+        ...(pathHandle?[pathHandle,0,0]:writePath?[+(p.align==='tangent'),0,0]:distribution.grid||[1,1,1]),
         ...vector('spacing'),p.radius??0,p.angle??0,...vector('random position'),
         ...vector('random angle'),...vector('random scale'),+!!p['uniform scale'],(p.seed??1)>>>0
       ];
@@ -51403,7 +51431,7 @@ const FrameWasmCore=(()=>{
           try{
             new Float64Array(mem.buffer,ptr,settings.length).set(settings);
             const base=ptr+settings.byteLength;
-            if(at||writePath||surface){
+            if(!pathHandle&&(at||writePath||surface)){
               const samples=new Float64Array(mem.buffer,base,count*16);
               for(let j=0;j<count;j++){
                 if(surface)surface.writeSample(i+j*stride,samples,j*16);
@@ -74197,32 +74225,16 @@ state.pending = false; }
       const data=target.splineData||FrameSpline.states.get(target.id)?.data;
       if(!data)throw Error('Object Cloner requires a spline or surface');
       const relative=FM.mul(FM.inv(objectWorld(n.nativeHash)),objectWorld(target.nativeHash)),
-        step=Number(p.step??100),offset=Number(p.offset??0),rows=[];
+        step=Number(p.step??100),offset=Number(p.offset??0);
       if(!(step>0&&Number.isFinite(step)&&Number.isFinite(offset)))throw frameReplicaCapacityError('Cloner spline Step must be finite and positive and Offset finite');
-      let length=0n;
+      const polylines=[];
       for(const seq of data.sequences){
         const points=[];
-        for(const sid of seq.segments)for(const q of FrameSpline.K().sampleSplineSegment(data,sid)){
-          const point=FM.point(relative,q.position);
-          if(!points.length||Math.hypot(...FM.sub(point,points.at(-1)))>1e-10)points.push(point);
-        }
-        if(points.length<2)continue;
-        const lengths=[0];for(let i=1;i<points.length;i++)lengths.push(lengths.at(-1)+Math.hypot(...FM.sub(points[i],points[i-1])));
-        const distance=lengths.at(-1);
-        if(!(distance>0&&Number.isFinite(distance)))throw frameReplicaCapacityError('Cloner spline placement path length is not finite and positive');
-        const [first,end]=frameClonerPathIndices(distance,step,offset,seq.closed),count=end-first;
-        if(count){rows.push({points,lengths,distance,closed:seq.closed,first,start:length});length+=BigInt(count);}
+        for(const sid of seq.segments)for(const q of FrameSpline.K().sampleSplineSegment(data,sid))points.push(q.position);
+        if(points.length>=2)polylines.push({points,closed:!!seq.closed});
       }
-      return {length,writePath(index,samples,base){
-        const i=BigInt(index);
-        let a=0,b=rows.length-1;while(a<b){const j=a+Math.ceil((b-a)/2);if(rows[j].start<=i)a=j;else b=j-1;}
-        const row=rows[a],{lengths,points}=row;
-        let distance=(row.first+Number(i-row.start))*step+offset;
-        if(row.closed)distance=((distance%row.distance)+row.distance)%row.distance;
-        let lo=1,hi=points.length-1;while(lo<hi){const j=lo+Math.floor((hi-lo)/2);if(lengths[j]<distance)lo=j+1;else hi=j;}
-        samples.set(points[lo-1],base);samples.set(points[lo],base+3);
-        samples[base+6]=lengths[lo-1];samples[base+7]=lengths[lo];samples[base+8]=distance;
-      }};
+      const plan=FrameWasmCore.createClonerPath(polylines,relative,step,offset,p.align==='tangent');
+      return {length:BigInt(plan.length),pathHandle:plan.handle,dispose:plan.dispose};
     }
     function clonerDraftFits(hashes,changes){
       const plan=renderer?.orderedReplicas;
@@ -74250,14 +74262,17 @@ state.pending = false; }
       const target=objectReference(p.object);if(!target||target===n)return null;
       if(scene.meshes.some(m=>m.hashId===target.nativeHash))return frameClonerPlacementCount(p);
       if(!target.splineData&&!FrameSpline.states.get(target.id)?.data)return null;
-      return frameClonerPathPlan(n,target,p).length;
+      const plan=frameClonerPathPlan(n,target,p);
+      try{return plan.length;}finally{plan.dispose?.();}
     }
-    function objectPlacements(n,target,checkCount){
-      const mesh=scene.meshes.find(m=>m.hashId===target.nativeHash);
+    function objectPlacements(n,target,checkCount,resolveTargetMesh){
+      const mesh=resolveTargetMesh?resolveTargetMesh(target):scene.meshes.find(m=>m.hashId===target.nativeHash);
       if(mesh)return surfacePlacements(n,target,mesh,checkCount);
       const plan=frameClonerPathPlan(n,target,n.params);
       replicaPlacements.set(n.id,{isPath:true,targetHash:target.nativeHash,ownerHash:n.nativeHash,ownerWorld:objectWorld(n.nativeHash).slice(),targetWorld:objectWorld(target.nativeHash).slice()});
-      return {length:frameReplicaPlacementCount(Number(plan.length)),writePath:plan.writePath};
+      try{
+        return {length:frameReplicaPlacementCount(Number(plan.length)),pathHandle:plan.pathHandle,dispose:plan.dispose};
+      }catch(error){plan.dispose?.();throw error;}
     }
 
     async function ensureIndependentGeometry(mesh) {
@@ -74399,6 +74414,14 @@ state.pending = false; }
       await FrameSpline.flush();
       await replicaQueue;
       syncReplicas();
+      const checkBroken = q => {
+        if (!q || !q.enabled) return null;
+        if (q.fileError || q.splineError) return q;
+        for (const c of children(q.id)) { const b = checkBroken(c); if (b) return b; }
+        return null;
+      };
+      const broken = (n.fileError || n.splineError) ? n : checkBroken(n);
+      if (broken) throw Error(broken.name + ': ' + (broken.fileError || broken.splineError));
       const { surfaces, curves }= evaluatedGeometry(n), before = snapshot(), created = [],
         sourceNodes = new Map(nodes.map(n => [n.nativeHash, n])), removed = new Set(descendants(n.id));
       try {
@@ -74828,7 +74851,13 @@ state.pending = false; }
         }
         const target=objectReference(p.object);
         if(!target||target===n||sourceDescendant(n.id,target.id))throw Error('Object Cloner requires an independent source');
-        return objectPlacements(n,target,checkCount);
+        return objectPlacements(n,target,checkCount,t=>{
+          if(ownerSet.has(t)){
+            const rows=evaluate(t);
+            return rows.find(m=>!m.curve)||null;
+          }
+          return scene.meshes.find(m=>m.hashId===t.nativeHash)||null;
+        });
       }
       function evaluate(n) {
         if (wanted.has(n.nativeHash)) return wanted.get(n.nativeHash);
@@ -74875,6 +74904,7 @@ state.pending = false; }
         }
       };
         const transforms = n.enabled ? matrix(n, checkCount) : placementArray([]);
+        try {
       let planned=layout,ownerCount=0;
       for(const source of sources){
         const first=firstFor(source),count=first<transforms.length?1+Math.floor((transforms.length-1-first)/step):0;
@@ -74976,6 +75006,7 @@ state.pending = false; }
         }else applyReplicaUpdate(m,source,local,signature,box);
       }
       layout=planned;wanted.set(n.nativeHash,result);seen.delete(n.id);delete n.splineError;return result;
+        } finally { transforms.dispose?.(); }
       }
       function prepareReplicaBox(m,source,lo,hi){
         return {lo:[...lo],hi:[...hi],parts:(m.parts||[]).map((_,j)=>{

@@ -4287,6 +4287,12 @@ int main(int argc, char** argv) {
         }
         const auto baked = scene.bakeGeneratorToEntities(target, true);
         if (baked.empty()) return {false, "Selected entity is not an active generator"};
+        while (assets.meshlets.size() < assets.canonical.size()) {
+            const u32 idx = static_cast<u32>(assets.meshlets.size());
+            assets.spheres.push_back(assets.canonical[idx].sphere);
+            assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
+        }
+        gpuMeshesDirty = true;
         return {true, "Baked " + std::to_string(baked.size()) + " entity(s)", baked[0]};
     };
     cmdBus.registerCommand({"scene.makeEditable", "Bake selected generator or recursively localize external FileInstance (one Undo)",
@@ -4308,9 +4314,24 @@ int main(int argc, char** argv) {
                     const u32 sl = scene.toDense(eid);
                     const std::string hx = scene.guids()[sl].toHex();
                     res.affectedEntity = eid;
-                    res.message = "{\"id\":" + std::to_string(eid.raw) +
-                                  ",\"hash\":\"" + hx + "\",\"guid\":\"" + hx +
-                                  "\",\"type\":\"" + std::string(entityKindBadge(scene.kinds()[sl])) + "\"}";
+                    std::string msg = "{\"id\":" + std::to_string(eid.raw) +
+                                      ",\"hash\":\"" + hx + "\",\"guid\":\"" + hx +
+                                      "\",\"type\":\"" + editor::canonicalObjectType(scene, eid) + "\"";
+                    if (scene.kinds()[sl] == EntityKind::Group) {
+                        const auto kids = scene.childrenOf(eid);
+                        msg += ",\"children\":[";
+                        for (size_t ki = 0; ki < kids.size(); ++ki) {
+                            if (ki > 0) msg += ",";
+                            const u32 ksl = scene.toDense(kids[ki]);
+                            const std::string khx = scene.guids()[ksl].toHex();
+                            msg += "{\"id\":" + std::to_string(kids[ki].raw) +
+                                   ",\"hash\":\"" + khx + "\",\"guid\":\"" + khx +
+                                   "\",\"type\":\"" + editor::canonicalObjectType(scene, kids[ki]) + "\"}";
+                        }
+                        msg += "]";
+                    }
+                    msg += "}";
+                    res.message = std::move(msg);
                 }
             }
             return res;
@@ -5684,6 +5705,8 @@ int main(int argc, char** argv) {
 
     // Optional --ai-pipe interactive newline-delimited JSON-RPC stdin/stdout mode!
     if (aiPipeMode) {
+        std::vector<GpuInstanceData> pipeInstances;
+        std::vector<u32> pipeDirty;
         std::string line;
         while (std::getline(std::cin, line)) {
             if (line.size() >= 3u &&
@@ -5714,6 +5737,11 @@ int main(int argc, char** argv) {
                     gpuMeshesDirty = true;
                     scene.evaluateHierarchy(jobs);
                 }
+            }
+            if (scene.hasActiveGenerators() || !scene.lastEvaluatedOccurrences().empty()) {
+                scene.syncGpuInstances(scene.gpuOrigin(), jobs, pipeInstances, pipeDirty);
+            } else {
+                pipeInstances.clear();
             }
             std::printf("%s\n", resp.c_str());
             std::fflush(stdout);

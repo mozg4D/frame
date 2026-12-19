@@ -610,6 +610,7 @@ void SceneStore::clear() {
     pendingQuadPatchRestores_.clear();
     materialTags_.clear();
     entityErrors_.clear();
+    lastGeneratorErrors_.clear();
     opaqueObjectParams_.clear();
     doc_.reset();
     authorData_.clear();
@@ -2251,6 +2252,7 @@ void SceneStore::destroyEntity(EntityId id) {
     if (!quadPatchTags_.empty())         quadPatchTags_.erase(id.raw);
     if (!materialTags_.empty())          materialTags_.erase(id.raw);
     if (!entityErrors_.empty())          entityErrors_.erase(id.raw);
+    if (!lastGeneratorErrors_.empty())   lastGeneratorErrors_.erase(id.raw);
     if (!opaqueObjectParams_.empty())    opaqueObjectParams_.erase(id.raw);
     if (!lightParams_.empty() && lightParams_.erase(id.raw) > 0) ++lightRevision_;
     if ((!splineData_.empty() && splineData_.erase(id.raw) > 0) ||
@@ -2453,6 +2455,7 @@ void SceneStore::destroyEntitiesBatch(std::span<const EntityId> ids) {
         quadPatchTags_.clear();
         materialTags_.clear();
         entityErrors_.clear();
+        lastGeneratorErrors_.clear();
         opaqueObjectParams_.clear();
         lightParams_.clear();
         splineData_.clear();
@@ -2524,6 +2527,7 @@ void SceneStore::destroyEntitiesBatch(std::span<const EntityId> ids) {
     const bool hasQP     = !quadPatchTags_.empty();
     const bool hasMatTag = !materialTags_.empty();
     const bool hasErr    = !entityErrors_.empty();
+    const bool hasGenErr = !lastGeneratorErrors_.empty();
     const bool hasOpaque = !opaqueObjectParams_.empty();
     const bool hasLight  = !lightParams_.empty();
     const bool hasSpline = !splineData_.empty();
@@ -2555,6 +2559,7 @@ void SceneStore::destroyEntitiesBatch(std::span<const EntityId> ids) {
         if (hasQP)     quadPatchTags_.erase(id.raw);
         if (hasMatTag) materialTags_.erase(id.raw);
         if (hasErr)    entityErrors_.erase(id.raw);
+        if (hasGenErr) lastGeneratorErrors_.erase(id.raw);
         if (hasOpaque) opaqueObjectParams_.erase(id.raw);
         if (hasLight  && lightParams_.erase(id.raw) > 0u) removedLight = true;
         if ((hasSpline && splineData_.erase(id.raw) > 0u) ||

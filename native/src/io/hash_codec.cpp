@@ -2100,6 +2100,9 @@ bool importHashToSceneImpl(const HashDocument& doc,
             else if (ctype == "linear") desc.clonerParams.mode = ClonerMode::Linear;
             else                        desc.clonerParams.mode = ClonerMode::Grid;
             if (auto v = obj.spline->findNumberParam("count"))      desc.clonerParams.radialOrObjectCount = clonerCount(*v);
+            else if (desc.clonerParams.mode == ClonerMode::Radial || desc.clonerParams.mode == ClonerMode::Surface) {
+                desc.clonerParams.radialOrObjectCount = 5u;
+            }
             if (auto v = obj.spline->findNumberParam("count x"))    desc.clonerParams.countX = clonerCount(*v);
             if (auto v = obj.spline->findNumberParam("count y"))    desc.clonerParams.countY = clonerCount(*v);
             if (auto v = obj.spline->findNumberParam("count z"))    desc.clonerParams.countZ = clonerCount(*v);
@@ -4945,7 +4948,27 @@ bool exportSceneToHash(const SceneStore& scene,
         pivotMm.m[12] *= sceneToMmScale;
         pivotMm.m[13] *= sceneToMmScale;
         pivotMm.m[14] *= sceneToMmScale;
-        if (!isIdentityMat4d(pivotMm)) {
+        Mat4d implicitDefaultPivotMm = Mat4d::identity();
+        if (kinds[i] == EntityKind::Mesh && hasMesh && !sourceMesh->positions.empty()) {
+            Aabb3f b;
+            for (const auto& vp : sourceMesh->positions) b.expand(vp);
+            implicitDefaultPivotMm = Mat4d::translation({
+                (f64(b.min.x) + b.max.x) * (0.5 * sceneToMmScale),
+                (f64(b.min.y) + b.max.y) * (0.5 * sceneToMmScale),
+                (f64(b.min.z) + b.max.z) * (0.5 * sceneToMmScale),
+            });
+        } else if (kinds[i] == EntityKind::Extrude && hasMesh && sourceMesh->bounds.min.x <= sourceMesh->bounds.max.x) {
+            implicitDefaultPivotMm = Mat4d::translation({
+                f64(sourceMesh->bounds.min.x) * sceneToMmScale,
+                f64(sourceMesh->bounds.min.y) * sceneToMmScale,
+                f64(sourceMesh->bounds.min.z) * sceneToMmScale,
+            });
+        }
+        bool differsFromImplicit = false;
+        for (int k = 0; k < 16; ++k) {
+            if (std::abs(pivotMm.m[k] - implicitDefaultPivotMm.m[k]) > 1e-9) { differsFromImplicit = true; break; }
+        }
+        if (!isIdentityMat4d(pivotMm) || differsFromImplicit) {
             const auto packed = packFrameMatrix12(pivotMm);
             addF64(address(oid, K::pivot), packed);
         }

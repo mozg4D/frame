@@ -936,6 +936,128 @@ async function main() {
         const swSrc = extractBetween('function surfaceWorker(){', 'function disposeSurfaceSampler(');
         assert(!/10000000/.test(swSrc), 'surfaceWorker must not retain the 10M WASM cutoff');
         assert(!/1664525/.test(swSrc), 'surfaceWorker must not retain a duplicate JS LCG sampler');
+
+        // 6b. Shared C++23 ClonerPathPlan (Mode 6 clonerPlacements)
+        assert.equal(typeof core.createClonerPath, 'function', 'browser FrameWasmCore missing createClonerPath');
+        assert.equal(typeof loader.createClonerPath, 'function', 'frame_wasm_loader missing createClonerPath');
+
+        const refPathTransform = (m, p) => [
+            m[0]*p[0] + m[4]*p[1] + m[8]*p[2]  + m[12],
+            m[1]*p[0] + m[5]*p[1] + m[9]*p[2]  + m[13],
+            m[2]*p[0] + m[6]*p[1] + m[10]*p[2] + m[14],
+        ];
+        const refPathFrame = (a, b, s, e, d, tangent) => {
+            const dx = b[0]-a[0], dy = b[1]-a[1], dz = b[2]-a[2];
+            const t = e > s ? (d - s) / (e - s) : 0;
+            const pt = [a[0]+dx*t, a[1]+dy*t, a[2]+dz*t];
+            if (!tangent) return Float64Array.from([1,0,0,0, 0,1,0,0, 0,0,1,0, pt[0],pt[1],pt[2],1]);
+            const dl = Math.hypot(dx, dy, dz);
+            const x = dl > 1e-12 ? [dx/dl, dy/dl, dz/dl] : [1, 0, 0];
+            const up = Math.abs(x[1]) < 0.95 ? [0, 1, 0] : [0, 0, 1];
+            const cr = [x[1]*up[2]-x[2]*up[1], x[2]*up[0]-x[0]*up[2], x[0]*up[1]-x[1]*up[0]];
+            const cl = Math.hypot(...cr);
+            const z = cl > 1e-12 ? cr.map(v => v/cl) : [0, 0, 1];
+            const y = [z[1]*x[2]-z[2]*x[1], z[2]*x[0]-z[0]*x[2], z[0]*x[1]-z[1]*x[0]];
+            return Float64Array.from([x[0],x[1],x[2],0, y[0],y[1],y[2],0, z[0],z[1],z[2],0, pt[0],pt[1],pt[2],1]);
+        };
+        const refBuildPathPlan = (seqs, rel, step, offset, tangent) => {
+            const rows = [];
+            let total = 0;
+            for (const seq of seqs) {
+                const pts = [];
+                for (const p of seq.points) {
+                    const q = refPathTransform(rel, p);
+                    if (!pts.length || Math.hypot(q[0]-pts.at(-1)[0], q[1]-pts.at(-1)[1], q[2]-pts.at(-1)[2]) > 1e-10) pts.push(q);
+                }
+                if (pts.length < 2) continue;
+                const lens = [0];
+                for (let i = 1; i < pts.length; i++) {
+                    lens.push(lens.at(-1) + Math.hypot(pts[i][0]-pts[i-1][0], pts[i][1]-pts[i-1][1], pts[i][2]-pts[i-1][2]));
+                }
+                const dist = lens.at(-1);
+                if (!(dist > 0 && Number.isFinite(dist))) throw Error('Bad path length');
+                const nom = Math.max(1, Math.floor(dist / step + 1e-10) + (seq.closed ? 0 : 1));
+                let first = 0, end = nom;
+                if (!seq.closed) {
+                    const bound = isEnd => {
+                        let lo = 0, hi = nom;
+                        while (lo < hi) {
+                            const mid = lo + Math.floor((hi - lo) / 2);
+                            const dv = mid * step + offset;
+                            if (isEnd ? dv > dist + 1e-9 : dv >= 0) hi = mid;
+                            else lo = mid + 1;
+                        }
+                        return lo;
+                    };
+                    first = bound(false); end = bound(true);
+                }
+                if (end > first) { rows.push({ pts, lens, dist, closed: seq.closed, first, start: total }); total += end - first; }
+            }
+            return {
+                length: total,
+                at(idx) {
+                    let a = 0, b = rows.length - 1;
+                    while (a < b) { const j = a + Math.ceil((b - a) / 2); if (rows[j].start <= idx) a = j; else b = j - 1; }
+                    const row = rows[a];
+                    let d = (row.first + (idx - row.start)) * step + offset;
+                    if (row.closed) d = ((d % row.dist) + row.dist) % row.dist;
+                    let lo = 1, hi = row.pts.length - 1;
+                    while (lo < hi) { const j = lo + Math.floor((hi - lo) / 2); if (row.lens[j] < d) lo = j + 1; else hi = j; }
+                    return refPathFrame(row.pts[lo - 1], row.pts[lo], row.lens[lo - 1], row.lens[lo], d, tangent);
+                }
+            };
+        };
+
+        const pathSeqs = [
+            { closed: false, points: [[0,0,0],[5e-11,0,0],[60,0,0],[120,40,15],[180,40,-10]] },
+            { closed: true,  points: [[0,0,0],[45,0,0],[45,45,0],[0,45,0],[0,0,0]] },
+        ];
+        const pathRel = Float64Array.from([
+            0.7,0.5,-0.2,0,  -0.4,0.8,0.3,0,  0.3,-0.1,1.1,0,  11.5,-7.25,4.5,1
+        ]);
+        const pathStep = 1.25, pathOffset = -0.75; // >256 placements across open + closed sequences
+        for (const tangent of [false, true]) {
+            const pPlan = core.createClonerPath(pathSeqs, pathRel, pathStep, pathOffset, tangent);
+            const lPlan = loader.createClonerPath(pathSeqs, pathRel, pathStep, pathOffset, tangent);
+            const ref = refBuildPathPlan(pathSeqs, pathRel, pathStep, pathOffset, tangent);
+            try {
+                assert.equal(pPlan.length, ref.length, `ClonerPathPlan length tangent=${tangent}`);
+                assert.equal(lPlan.length, ref.length, `Loader ClonerPathPlan length tangent=${tangent}`);
+                assert.ok(pPlan.length > 260, 'ClonerPathPlan must cross 256-placement WASM batch boundary');
+                const pParams = {
+                    type: 'object', align: tangent ? 'tangent' : 'parallel', seed: 0,
+                    'random position x': 2.5, 'random position y': 1.25, 'random position z': 0.75,
+                    'random angle x': 25, 'random angle y': 40, 'random angle z': 15,
+                    'uniform scale': false,
+                    'random scale x': 18, 'random scale y': 9, 'random scale z': 22,
+                };
+                for (const stride of [1, 2]) for (let first = 0; first < stride; first++) {
+                    const nextC = core.clonerPlacements(pParams, { length: pPlan.length, pathHandle: pPlan.handle }, first, stride);
+                    const nextL = loader.clonerPlacements(pParams, { length: lPlan.length, pathHandle: lPlan.handle }, first, stride);
+                    for (let idx = first; idx < pPlan.length; idx += stride) {
+                        const gotC = nextC();
+                        const gotL = nextL();
+                        const exp = refApplyPsr(ref.at(idx), pParams, idx);
+                        assertCloseArray(gotC, exp, 1e-12, `Mode 6 ClonerPathPlan core tangent=${tangent} s=${stride} i=${idx}`);
+                        assertBitExact(gotC, gotL, `Mode 6 ClonerPathPlan core vs loader tangent=${tangent} s=${stride} i=${idx}`);
+                    }
+                }
+            } finally {
+                pPlan.dispose();
+                lPlan.dispose();
+            }
+        }
+        // Invalid inputs rejected cleanly
+        assert.throws(() => core.createClonerPath(pathSeqs, pathRel, 0, 0, false));
+        assert.throws(() => core.createClonerPath(pathSeqs, pathRel, -1, 0, false));
+        assert.throws(() => core.createClonerPath(pathSeqs, pathRel, 1, Infinity, false));
+        // Zero-length segment sequence with duplicate endpoints after dedup (<2) yields 0 placements cleanly
+        const degenerateTwo = core.createClonerPath([{ closed: false, points: [[0,0,0],[1e-12,0,0]] }], pathRel, 1, 0, false);
+        assert.equal(degenerateTwo.length, 0);
+        degenerateTwo.dispose();
+        // Ensure production frameClonerPathPlan no longer duplicates JS binary search / arc-length table
+        const pathPlanSrc = extractBetween('function frameClonerPathPlan(', 'function clonerDraftFits(');
+        assert(!/while\(lo<hi\)|lengths\.push/.test(pathPlanSrc), 'frameClonerPathPlan must delegate to WASM ClonerPathPlan');
     }
 
     // =========================================================================
@@ -1298,6 +1420,14 @@ async function main() {
             core.polygonKernel({ op: 'closeHole', vertices: box.positions, indices: box.indices.slice(0, 30), edge: '1:2' });
             core.makePlant(refs.jsPlants.settings({ ...refs.jsPlants.fields, type: 'fern' }), true);
             core.plantBarkPixels();
+            const cpPlan = core.createClonerPath(
+                [{ closed: false, points: [[0,0,0],[50,0,0],[50,50,0]] }, { closed: true, points: [[0,0,0],[20,0,0],[20,20,0],[0,20,0]] }],
+                Float64Array.of(1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1), 10, -2, true
+            );
+            try {
+                const next = core.clonerPlacements({ type: 'object', align: 'tangent', seed: 1 }, { length: cpPlan.length, pathHandle: cpPlan.handle }, 0, 1);
+                for (let k = 0; k < cpPlan.length; k++) next();
+            } finally { cpPlan.dispose(); }
         };
         for (let i = 0; i < 5; i++) runAllOnce();
         const memBefore = core.diagnostics().memoryBytes;

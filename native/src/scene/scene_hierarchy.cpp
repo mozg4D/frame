@@ -1782,10 +1782,14 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
         splinePatchParams_.erase(target.raw);
         paramSolidDescs_.erase(target.raw);
         paramSplineDescs_.erase(target.raw);
+        clonerParams_.erase(target.raw);
+        symmetryParams_.erase(target.raw);
         if (snap.hasSpline)      splineData_[target.raw]        = snap.splineData;
         if (snap.hasSplinePatch) splinePatchParams_[target.raw] = snap.splinePatchParams;
         if (snap.hasParamSolid)  paramSolidDescs_[target.raw]   = snap.paramSolidDesc;
         if (snap.hasParamSpline) paramSplineDescs_[target.raw]  = snap.paramSplineDesc;
+        if (snap.hasCloner)      clonerParams_[target.raw]      = snap.clonerParams;
+        if (snap.hasSymmetry)    symmetryParams_[target.raw]    = snap.symmetryParams;
         markDirtySlot(sl);
         markCadDirty();
         ++structureRevision_;
@@ -2144,36 +2148,93 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
     }
 
     std::vector<EvaluatedOccurrence> occs;
-    if (!collectGeneratorOccurrencesFor(genId, occs)) return baked;
+    if (!collectGeneratorOccurrencesFor(genId, occs, true)) return baked;
     if (occs.empty()) return baked;
+    if (availableOccurrenceBytes &&
+        (occs.size() > SIZE_MAX / (sizeof(EntitySnapshot) + 256u) ||
+         occs.size() * (sizeof(EntitySnapshot) + 256u) > availableOccurrenceBytes())) {
+        return baked;
+    }
+
+    // In-place conversion of Cloner / Symmetry into Group (matches PWA bakeCloner, 1 Undo).
+    struct SourceMeta {
+        std::string name;
+        Mat4d pivot = Mat4d::identity();
+        std::vector<MaterialFaceTag> matTags;
+    };
+    std::vector<SourceMeta> srcMeta;
+    srcMeta.reserve(occs.size());
+    for (const auto& occ : occs) {
+        SourceMeta sm{};
+        if (isAlive(occ.sourceId)) {
+            const u32 ss = handles_.toDense(occ.sourceId);
+            sm.name = names_[ss];
+            sm.pivot = localPivots_[ss];
+            if (auto it = materialTags_.find(occ.sourceId.raw); it != materialTags_.end()) {
+                sm.matTags = it->second;
+            }
+        }
+        srcMeta.push_back(std::move(sm));
+    }
+
+    // Collect existing descendants top-down then reverse to bottom-up for deletion.
+    // Undo replays ops in reverse order, recreating parent descendants before children.
+    std::vector<EntityId> oldDescs;
+    std::vector<EntityId> queue = childrenOf(genId);
+    for (size_t qi = 0; qi < queue.size(); ++qi) {
+        const EntityId cid = queue[qi];
+        oldDescs.push_back(cid);
+        for (EntityId gc : childrenOf(cid)) queue.push_back(gc);
+    }
+    std::reverse(oldDescs.begin(), oldDescs.end());
+
+    const EntitySnapshot before = snapshotEntity(genId);
+    const Guid128 targetGuid = guids_[gSlot];
+    const Mat4d genWorld = worldTransforms_[gSlot];
+    const Mat4d invGenW = Mat4d::inverseAffine(genWorld);
 
     HistoryEntry hist{};
     hist.label = "Make Editable";
 
-    // Create a Group container for multiple occurrences, or direct mesh for single occurrence
-    EntityId containerParent = genParent;
-    Mat4d invContainerW = invParentW;
-    if (occs.size() > 1) {
-        EntityCreateDesc gd{};
-        gd.name   = baseName + "_Baked";
-        gd.kind   = EntityKind::Group;
-        gd.parent = genParent;
-        gd.local  = localTransforms_[gSlot];
-        gd.flags  = kEntityVisible | kEntityEnabled;
-        containerParent = createEntity(gd);
-        worldTransforms_[handles_.toDense(containerParent)] = worldTransforms_[gSlot];
-        invContainerW = Mat4d::inverseAffine(worldTransforms_[gSlot]);
-        baked.push_back(containerParent);
-        if (recordUndo) hist.ops.push_back(HistoryEntityCreateOp{snapshotEntity(containerParent)});
+    for (EntityId desc : oldDescs) {
+        if (!isAlive(desc)) continue;
+        if (recordUndo) hist.ops.push_back(HistoryEntityDeleteOp{snapshotEntity(desc)});
+        destroyEntity(desc);
+    }
+
+    EntitySnapshot after = before;
+    after.kind = EntityKind::Group;
+    after.hasCloner = false;
+    after.hasSymmetry = false;
+    after.clonerParams = {};
+    after.symmetryParams = {};
+    after.flags |= kEntityEnabled;
+    after.meshIndex = kInvalidU32;
+    applyConvertedSnapInPlace(genId, after);
+    lastGeneratorErrors_.erase(genId.raw);
+    if (recordUndo) {
+        HistoryCustomOp op{};
+        op.approxBytes = sizeof(EntitySnapshot) * 2u + snapshotHeapBytes(before) + snapshotHeapBytes(after) + 128u;
+        auto restore = [this, targetGuid, applyConvertedSnapInPlace](const EntitySnapshot& snap) {
+            if (const EntityId e = findByGuid(targetGuid); e.isValid()) {
+                applyConvertedSnapInPlace(e, snap);
+                selectSingle(e);
+            }
+        };
+        op.undoFn = [restore, before]() { restore(before); };
+        op.redoFn = [restore, after = std::move(after)]() { restore(after); };
+        hist.ops.push_back(std::move(op));
     }
 
     for (size_t i = 0; i < occs.size(); ++i) {
         const auto& occ = occs[i];
+        const auto& sm = srcMeta[i];
         EntityCreateDesc md{};
-        md.name        = baseName + "_" + std::to_string(i + 1);
+        md.name        = (sm.name.empty() ? std::string("Object") : sm.name) + " " + std::to_string(i + 1);
         md.kind        = EntityKind::Mesh;
-        md.parent      = containerParent;
-        md.local       = Mat4d::mulAffine(invContainerW, occ.world);
+        md.parent      = genId;
+        md.local       = Mat4d::mulAffine(invGenW, occ.world);
+        md.pivot       = sm.pivot;
         md.meshIndex   = cloneMeshIndex(occ.meshIndex);
         md.materialId  = occ.materialId;
         md.localSphere = occ.localSphere;
@@ -2183,18 +2244,13 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
         md.matType     = occ.matType;
         md.flags       = kEntityVisible | kEntityEnabled;
         const EntityId eid = createEntity(md);
-        if (auto it = materialTags_.find(occ.sourceId.raw); it != materialTags_.end() && !it->second.empty()) {
-            materialTags_[eid.raw] = it->second;
-        }
-        if (occs.size() == 1) baked.push_back(eid);
+        if (!sm.matTags.empty()) materialTags_[eid.raw] = sm.matTags;
         if (recordUndo) hist.ops.push_back(HistoryEntityCreateOp{snapshotEntity(eid)});
     }
 
-    // Disable & hide original generator so consumed sources don't double-render (Undo restores both!)
-    disableAndHideGenerator(hist);
-
+    baked.push_back(genId);
     if (recordUndo && !hist.ops.empty()) commitHistory(std::move(hist));
-    if (!baked.empty()) setSelection(baked);
+    setSelection(baked);
     return baked;
 }
 

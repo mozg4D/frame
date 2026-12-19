@@ -266,6 +266,221 @@ async function surfaceClonerPair(web, native) {
   assert.ok((await native('scene.export', { format: 'stl' })).bytes > 84);
 }
 
+async function clonerParityPair(web, native) {
+  const matRotZ = (deg, tx = 0, ty = 0, tz = 0, sx = 1, sy = 1, sz = 1) => {
+    const r = deg * Math.PI / 180, c = Math.cos(r), s = Math.sin(r);
+    return [c*sx, s*sx, 0, 0, -s*sy, c*sy, 0, 0, 0, 0, sz, 0, tx, ty, tz, 1];
+  };
+  const offMeshVerts = [
+    10,5,-4, 20,5,-4, 20,15,-4, 10,15,-4,
+    10,5,2,  20,5,2,  20,15,2,  10,15,2,
+  ];
+  const offMeshIdx = [
+    0,2,1, 0,3,2,  4,5,6, 4,6,7,
+    0,1,5, 0,5,4,  2,3,7, 2,7,6,
+    0,4,7, 0,7,3,  1,2,6, 1,6,5,
+  ];
+
+  // 1. Nested families & visibility/enabled rules
+  const setupNested = async call => {
+    await call('scene.new');
+    const c1 = await call('scene.create', { type: 'cube', params: { 'size x': 4, 'size y': 5, 'size z': 6 } });
+    const gOff = await call('scene.create', { type: 'group' });
+    const cHiddenByDisable = await call('scene.create', { type: 'cube', parent: gOff.hash });
+    const cHiddenDesc = await call('scene.create', { type: 'cube', params: { 'size x': 8, 'size y': 8, 'size z': 8 } });
+    const g = await call('scene.create', { type: 'group', inputs: [] });
+    await call('scene.update', { id: c1.hash, parent: g.hash });
+    await call('scene.update', { id: gOff.hash, parent: g.hash, enabled: false });
+    await call('scene.update', { id: cHiddenDesc.hash, parent: g.hash, visible: false });
+    await call('transform.setLiveBatch', { coordinates: 'local', items: [{ id: g.hash, matrix: matRotZ(25, 12, -5, 3) }] });
+    assert.ok(cHiddenByDisable.hash);
+
+    const meshM = await call('mesh.create', { vertices: offMeshVerts, indices: offMeshIdx });
+    const clonerB = await call('scene.create', {
+      type: 'cloner', inputs: [meshM.hash],
+      params: { type: 'radial', count: 3, radius: 40, angle: 360 }
+    });
+    await call('scene.update', { id: clonerB.hash, visible: false, enabled: true });
+
+    const c2 = await call('scene.create', { type: 'cube', params: { 'size x': 3, 'size y': 7, 'size z': 2 } });
+    await call('transform.setLiveBatch', { coordinates: 'local', items: [{ id: c2.hash, matrix: matRotZ(0, 15, 0, 0) }] });
+    const symS = await call('scene.create', { type: 'symmetry', inputs: [c2.hash], params: { X: true, Y: false, Z: false } });
+    await call('scene.update', { id: symS.hash, visible: false, enabled: true });
+
+    const clonerA = await call('scene.create', {
+      type: 'cloner', inputs: [g.hash, clonerB.hash, symS.hash],
+      params: {
+        type: 'matrix', 'count x': 2, 'count y': 2, 'count z': 1,
+        'spacing x': 120, 'spacing y': 80, 'spacing z': 0,
+        seed: 17, 'uniform scale': false,
+        'random position x': 4, 'random position y': 3, 'random position z': 2,
+        'random angle x': 15, 'random angle y': 25, 'random angle z': 10,
+        'random scale x': 10, 'random scale y': 20, 'random scale z': 15,
+      }
+    });
+    await call('transform.setLiveBatch', { coordinates: 'world', items: [{ id: clonerA.hash, matrix: matRotZ(30, -20, 15, 8) }] });
+    return clonerA.hash;
+  };
+  const [nA, xA] = await Promise.all([setupNested(web), setupNested(native)]);
+  // 4 placements across 3 families (1 leaf in G, 3 in B, 2 in S):
+  // slot 0 -> fam 0 (G: 1 leaf), slot 1 -> fam 1 (B: 3 leaves), slot 2 -> fam 2 (S: 2 leaves), slot 3 -> fam 0 (G: 1 leaf) => 7 occurrences
+  const wnA = await inspect(web, nA, 7);
+  const nnA = await inspect(native, xA, 7);
+  compare('nested cloner families 7', wnA, nnA, 1e-6);
+
+  // 2. Surface target via reflected Instance (created after Cloner) & missing-target safety
+  const setupInstTarget = async call => {
+    await call('scene.new');
+    const cloner = await call('scene.create', { type: 'cloner', params: { type: 'object', count: 12, seed: 5 } });
+    // Empty object target must error, emit 0 occurrences, and reject export
+    const emptyObj = (await call('scene.inspect')).objects.find(o => o.hash === cloner.hash);
+    assert.ok(emptyObj?.buildError, 'Expected buildError for Object Cloner with missing target');
+    const emptyRep = await call('diagnostics.replicas', { id: cloner.hash, limit: 100 });
+    assert.equal(emptyRep.count, 0, 'Expected 0 replicas for missing Object Cloner target');
+    await assert.rejects(() => call('scene.export', { format: 'stl' }));
+
+    const base = await call('mesh.create', { vertices: [0,0,0, 12,0,0, 1,9,2, -5,3,11], indices: [0,1,2, 0,2,3, 0,3,1] });
+    await call('scene.update', { id: base.hash, visible: false });
+    const inst = await call('scene.create', { type: 'instance', params: { object: base.hash } });
+    await call('transform.setLiveBatch', { coordinates: 'world', items: [{ id: inst.hash, matrix: [-1.4,0,0,0, 0,0.8,0,0, 0,0,1.7,0, 10,-6,4,1] }] });
+    const src = await call('scene.create', { type: 'cube', params: { 'size x': 3, 'size y': 3, 'size z': 3 } });
+    await call('scene.update', { id: src.hash, parent: cloner.hash });
+    await call('scene.update', { id: cloner.hash, params: { type: 'object', object: inst.hash, count: 12, seed: 5 } });
+    return cloner.hash;
+  };
+  const [wiT, niT] = await Promise.all([setupInstTarget(web), setupInstTarget(native)]);
+  const wInstSurf = await inspect(web, wiT, 12);
+  const nInstSurf = await inspect(native, niT, 12);
+  compare('object cloner via reflected Instance 12', wInstSurf, nInstSurf, 1e-6);
+
+  // 3. Custom pivots (including authored identity [0,0,0] on off-center mesh) + HASH round-trip both directions
+  const setupPivotAndPath = async call => {
+    await call('scene.new');
+    const offId = await call('mesh.create', { vertices: offMeshVerts, indices: offMeshIdx });
+    // Explicitly move pivot of off-center mesh [10..20,5..15,-4..2] to world [0,0,0] (identity!)
+    await call('scene.select', { ids: [offId.hash] });
+    await call('view.set', { pivot: true });
+    await call('transform.set', { channel: 'position', axis: 0, value: 0, coordinates: 'world' });
+    await call('transform.set', { channel: 'position', axis: 1, value: 0, coordinates: 'world' });
+    await call('transform.set', { channel: 'position', axis: 2, value: 0, coordinates: 'world' });
+    await call('view.set', { pivot: false });
+
+    const offShift = await call('mesh.create', { vertices: offMeshVerts, indices: offMeshIdx });
+    await call('scene.select', { ids: [offShift.hash] });
+    await call('view.set', { pivot: true });
+    await call('transform.set', { channel: 'position', axis: 0, value: 25, coordinates: 'world' });
+    await call('transform.set', { channel: 'position', axis: 1, value: -3, coordinates: 'world' });
+    await call('transform.set', { channel: 'position', axis: 2, value: 7, coordinates: 'world' });
+    await call('view.set', { pivot: false });
+
+    const radCloner = await call('scene.create', {
+      type: 'cloner', inputs: [offId.hash, offShift.hash],
+      params: {
+        type: 'radial', count: 6, radius: 50, angle: 300, seed: 0,
+        'random position x': 2, 'random angle y': 33, 'random scale x': 12
+      }
+    });
+    const helix = await call('scene.create', { type: 'helix' });
+    await call('transform.setLiveBatch', { coordinates: 'world', items: [{ id: helix.hash, matrix: matRotZ(18, 20, -10, 5) }] });
+    const cubeP = await call('scene.create', { type: 'cube', params: { 'size x': 4, 'size y': 4, 'size z': 4 } });
+    const pathCloner = await call('scene.create', {
+      type: 'cloner', inputs: [cubeP.hash],
+      params: { type: 'object', object: helix.hash, step: 19, offset: -5, align: 'tangent', seed: 9, 'random angle z': 17 }
+    });
+    const pr = await call('diagnostics.replicas', { id: pathCloner.hash, limit: 1000 });
+    return { radId: radCloner.hash, pathId: pathCloner.hash, rad: await inspect(call, radCloner.hash, 6), path: pr.copies, pathCount: pr.count };
+  };
+  const [wp, np] = await Promise.all([setupPivotAndPath(web), setupPivotAndPath(native)]);
+  compare('custom pivots radial 6', wp.rad, np.rad, 1e-6);
+  assert.equal(wp.pathCount, np.pathCount);
+  compare('transformed helix path cloner', wp.path, np.path, 1e-6);
+
+  const [wSaved, nSaved] = await Promise.all([
+    web('scene.export', { includeData: true }),
+    native('scene.export', { includeData: true }),
+  ]);
+  for (const [saved, to, src, dir] of [[wSaved, native, wp, 'PWA to EXE'], [nSaved, web, np, 'EXE to PWA']]) {
+    await to('scene.new');
+    await to('scene.open', { name: 'cloner-pivots.hash', base64: saved.base64 });
+    const objs = (await to('scene.inspect')).objects;
+    const rad = objs.find(o => o.hash === src.radId);
+    const pth = objs.find(o => o.hash === src.pathId);
+    assert.ok(rad && pth, dir + ' HASH missing cloners');
+    compare(dir + ' custom pivots HASH', src.rad, await inspect(to, rad.hash, 6), 1e-6);
+    compare(dir + ' helix path HASH', src.path, await inspect(to, pth.hash, src.pathCount), 1e-6);
+  }
+
+  // 4. In-place Make Editable (scene.convert) parity + Undo/Redo
+  const verifyBake = async (call, label) => {
+    await call('scene.new');
+    const off = await call('mesh.create', { vertices: offMeshVerts, indices: offMeshIdx });
+    const cube = await call('scene.create', { type: 'cube', params: { 'size x': 6, 'size y': 6, 'size z': 6 } });
+    const cloner = await call('scene.create', {
+      type: 'cloner', inputs: [off.hash, cube.hash],
+      params: { type: 'radial', count: 6, radius: 45, angle: 360, seed: 3, 'random angle x': 21, 'random position y': 4 }
+    });
+    await call('transform.setLiveBatch', { coordinates: 'world', items: [{ id: cloner.hash, matrix: matRotZ(35, 10, -8, 12) }] });
+    const pre = await inspect(call, cloner.hash, 6);
+    const res = await call('scene.convert', { id: cloner.hash });
+    assert.equal(res.hash, cloner.hash, label + ' convert keeps owner hash');
+    assert.equal(res.type, 'group', label + ' convert turns cloner into group');
+    const afterObjs = (await call('scene.inspect')).objects;
+    const kids = afterObjs.filter(o => o.parent === cloner.hash && o.type === 'mesh');
+    assert.equal(kids.length, 6, label + ' baked group has 6 mesh children');
+    assert.ok(!afterObjs.some(o => o.hash === off.hash || o.hash === cube.hash), label + ' original cloner inputs removed');
+    await call('edit.history', { action: 'undo' });
+    const undone = (await call('scene.inspect')).objects.find(o => o.hash === cloner.hash);
+    assert.equal(undone?.type, 'cloner', label + ' undo restores cloner');
+    const restored = await inspect(call, cloner.hash, 6);
+    compare(label + ' undo replicas', pre, restored, 1e-6);
+    await call('edit.history', { action: 'redo' });
+    const redoneKids = (await call('scene.inspect')).objects.filter(o => o.parent === cloner.hash && o.type === 'mesh');
+    assert.equal(redoneKids.length, 6, label + ' redo restores baked children');
+    return pre;
+  };
+  const [wbPre, nbPre] = await Promise.all([verifyBake(web, 'PWA'), verifyBake(native, 'EXE')]);
+  compare('bake pre-replicas parity', wbPre, nbPre, 1e-6);
+
+  // 5. Resource exhaustion isolation between ClonerGood and ClonerBad
+  const setupIso = async call => {
+    await call('scene.new');
+    const srcG = await call('scene.create', { type: 'cube', params: { 'size x': 4, 'size y': 4, 'size z': 4 } });
+    const good = await call('scene.create', {
+      type: 'cloner', inputs: [srcG.hash],
+      params: { type: 'matrix', 'count x': 2, 'count y': 2, 'count z': 2, 'spacing x': 20, 'spacing y': 20, 'spacing z': 20 }
+    });
+    const tgt = await call('mesh.create', { vertices: [0,0,0, 10,0,0, 0,10,0], indices: [0,1,2] });
+    const srcB = await call('scene.create', { type: 'cube', params: { 'size x': 2, 'size y': 2, 'size z': 2 } });
+    const bad = await call('scene.create', {
+      type: 'cloner', inputs: [srcB.hash],
+      params: { type: 'object', object: tgt.hash, count: 20, seed: 0 }
+    });
+    return { good: good.hash, bad: bad.hash };
+  };
+  const [wi, ni] = await Promise.all([setupIso(web), setupIso(native)]);
+  const wBad20 = await inspect(web, wi.bad, 20);
+  const nBad20 = await inspect(native, ni.bad, 20);
+  await Promise.all([
+    web('scene.update', { id: wi.bad, params: { count: 4294967295 } }),
+    native('scene.update', { id: ni.bad, params: { count: 4294967295 } }),
+  ]);
+  for (const [label, call, ids, bad20] of [['PWA', web, wi, wBad20], ['EXE', native, ni, nBad20]]) {
+    const objs = (await call('scene.inspect')).objects;
+    assert.ok(objs.find(o => o.hash === ids.bad)?.buildError, label + ' ClonerBad reports buildError');
+    assert.ok(!objs.find(o => o.hash === ids.good)?.buildError, label + ' ClonerGood stays healthy');
+    compare(label + ' ClonerBad retained 20', bad20, await inspect(call, ids.bad, 20), 1e-9);
+    await call('scene.update', { id: ids.good, params: { 'count x': 3 } });
+    await inspect(call, ids.good, 12);
+    await assert.rejects(() => call('scene.export', { format: 'stl' }));
+    await assert.rejects(() => call('scene.convert', { id: ids.bad }));
+    assert.equal((await call('scene.inspect')).objects.find(o => o.hash === ids.bad)?.type, 'cloner', label + ' failed convert preserves ClonerBad');
+    await call('scene.update', { id: ids.bad, params: { count: 10 } });
+    assert.equal((await call('scene.inspect')).objects.find(o => o.hash === ids.bad)?.buildError ?? null, null, label + ' ClonerBad clears buildError');
+    compare(label + ' ClonerBad recovered prefix', bad20.slice(0, 10), await inspect(call, ids.bad, 10), 1e-9);
+    assert.ok((await call('scene.export', { format: 'stl' })).bytes > 84, label + ' export recovers');
+  }
+}
+
 async function simulation(call) {
   await call('scene.new');
   const {hash:id}=await call('scene.create',{type:'square'});
@@ -397,6 +612,7 @@ try {
     compare('object '+shape,a,b,shape==='mesh'?1e-6:1e-9);
   }
   await surfaceClonerPair(web,native);
+  await clonerParityPair(web,native);
   await Promise.all([edit(web),edit(native)]);
   assert.ok((await web('diagnostics.frame')).wasm.stats.polygonOps>start.wasm.stats.polygonOps);
   console.log('PASS face deletion, undo and redo');
