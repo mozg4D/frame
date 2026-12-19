@@ -2,6 +2,7 @@
 
 #include "core/math.hpp"
 #include <optional>
+#include <vector>
 
 namespace frame {
 
@@ -72,6 +73,36 @@ Mat4d surfaceSampleToClonerFrame(const Mat4d& targetWorld,
                                  const Mat4d& invClonerWorld,
                                  Vec3d localPos,
                                  Vec3d localUnitN);
+
+Mat4d clonerFamilyPivotCancel(const Mat4d& familyRootWorld, const Mat4d& familyRootPivot);
+
+struct ClonerPathSequence {
+    std::vector<Vec3d> points;
+    std::vector<f64>   lengths;
+    f64                distance = 0.0;
+    bool               closed   = false;
+    u64                first    = 0;
+    u64                start    = 0;
+};
+
+// Shared PWA + Native multi-sequence spline placement plan.
+// Keeps coordinate space in caller units (e.g. mm) and optionally scales
+// output translations by outCoordScale (e.g. 0.001 for native metres).
+class ClonerPathPlan {
+public:
+    bool reset(f64 step, f64 offset, bool tangent, f64 outCoordScale = 1.0, const char** outError = nullptr);
+    bool addPolyline(const f64* xyzPoints, u32 pointCount, const Mat4d& targetToCloner, bool closed, const char** outError = nullptr);
+    u64  totalPlacements() const { return totalPlacements_; }
+    Mat4d sampleFrame(u64 placementIndex) const;
+
+private:
+    std::vector<ClonerPathSequence> rows_;
+    f64  step_            = 0.0;
+    f64  offset_          = 0.0;
+    f64  outCoordScale_   = 1.0;
+    bool tangent_         = false;
+    u64  totalPlacements_ = 0;
+};
 
 // A family takes every stride-th placement. Matrices and distances use the
 // caller's units. Surface and spline hosts supply sampled frames to next().

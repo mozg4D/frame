@@ -1478,14 +1478,24 @@ static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
               "Point light retains world position, intensity, radius and color");
     }
 
-    // Make Editable baking on Radial Cloner -> 1 Group containing 6 concrete meshes + generator disabled + 1 Undo re-enables Cloner!
+    // Make Editable baking on Radial Cloner -> in-place Group containing 6 concrete meshes + 1 Undo restores Cloner!
+    const Guid128 clnChildGuid = genScene.guids()[genScene.toDense(genScene.childrenOf(clnId)[0])];
     const auto baked = genScene.bakeGeneratorToEntities(clnId, true);
-    CHECK(baked.size() == 1u && genScene.childrenOf(baked[0]).size() == 6u &&
-              (genScene.flags()[genScene.toDense(clnId)] & kEntityEnabled) == 0,
-          "Make Editable baked Radial Cloner into Group of 6 concrete meshes and disabled generator");
-    CHECK(genScene.undo() && !genScene.isAlive(baked[0]) &&
+    CHECK(baked.size() == 1u && baked[0] == clnId &&
+              genScene.kinds()[genScene.toDense(clnId)] == EntityKind::Group &&
+              genScene.clonerParams(clnId) == nullptr &&
+              genScene.childrenOf(clnId).size() == 6u &&
               (genScene.flags()[genScene.toDense(clnId)] & kEntityEnabled) != 0,
-          "Undo removed baked Group and re-enabled generator after Make Editable");
+          "Make Editable baked Radial Cloner in-place into Group of 6 concrete meshes");
+    CHECK(genScene.undo() && genScene.kinds()[genScene.toDense(clnId)] == EntityKind::Cloner &&
+              genScene.clonerParams(clnId) != nullptr &&
+              genScene.findByGuid(clnChildGuid).isValid() &&
+              genScene.parentOf(genScene.findByGuid(clnChildGuid)) == clnId &&
+              (genScene.flags()[genScene.toDense(clnId)] & kEntityEnabled) != 0,
+          "Undo restored Cloner generator, params, and source child after Make Editable");
+    CHECK(genScene.redo() && genScene.kinds()[genScene.toDense(clnId)] == EntityKind::Group &&
+              genScene.childrenOf(clnId).size() == 6u,
+          "Redo restored baked Group and 6 meshes after Make Editable");
 }
 
 static void testCorePolygonModelingAndPrimitives() {
@@ -13179,6 +13189,159 @@ static void testSharedPwaCore(JobSystem& jobs) {
         surfScene.setSurfaceClonerMeshes(surfMeshes);
         CHECK(io::exportSceneToStlBytes(surfScene, surfMeshes, stlBytes, 1000.0) && stlBytes.size() > 84u,
               "STL succeeds after Surface Cloner target recovers");
+    }
+    {
+        // Priority 1: ClonerPathPlan multi-sequence open/closed, dedup, striding, invalid step rejection
+        ClonerPathPlan plan;
+        CHECK(!plan.reset(0.0, 0.0, false) && !plan.reset(-5.0, 0.0, false) && !plan.reset(1.0, std::numeric_limits<f64>::infinity(), false),
+              "ClonerPathPlan rejects non-positive step and non-finite offset");
+        CHECK(plan.reset(10.0, -2.0, true, 0.001), "ClonerPathPlan resets cleanly");
+        const f64 openPts[] = {0,0,0, 5e-11,0,0, 40,0,0, 40,30,0};
+        const f64 closedPts[] = {0,0,0, 20,0,0, 20,20,0, 0,20,0, 0,0,0};
+        const Mat4d rel = Mat4d::translation({5.0, -3.0, 2.0});
+        CHECK(plan.addPolyline(openPts, 4u, rel, false) && plan.addPolyline(closedPts, 5u, rel, true),
+              "ClonerPathPlan accepts open+closed polylines with duplicate vertex");
+        CHECK(plan.totalPlacements() == 15u, "ClonerPathPlan counts exact open+closed placements");
+        const Mat4d f0 = plan.sampleFrame(0u);
+        CHECK(std::abs(f0.m[12] - 0.013) < 1e-12 && std::abs(f0.m[13] + 0.003) < 1e-12 && std::abs(f0.m[14] - 0.002) < 1e-12,
+              "ClonerPathPlan applies coordinate scale and relative transform");
+
+        // Nested families (hidden direct child Cloner/Symmetry, disabled descendant pruning, more families than count),
+        // missing Object Cloner target error (NOT Radial fallback), multi-mesh overflow guard, per-owner failure isolation,
+        // HASH round-trip of authored identity pivot on off-center mesh, and in-place Make Editable (1-copy & multi-copy).
+        SceneStore sc;
+        CanonicalMesh offMesh;
+        offMesh.positions = {{0.01f,0.005f,-0.004f},{0.02f,0.005f,-0.004f},{0.02f,0.015f,-0.004f},{0.01f,0.015f,-0.004f},
+                             {0.01f,0.005f, 0.002f},{0.02f,0.005f, 0.002f},{0.02f,0.015f, 0.002f},{0.01f,0.015f, 0.002f}};
+        offMesh.indices = {0,2,1,0,3,2, 4,5,6,4,6,7, 0,1,5,0,5,4, 2,3,7,2,7,6, 0,4,7,0,7,3, 1,2,6,1,6,5};
+        offMesh.recomputeBounds();
+        std::vector<CanonicalMesh> ms{offMesh, primitives::makeCube(0.005f, 0.005f, 0.005f)};
+        sc.setCanonicalMeshesRef(&ms);
+
+        // Missing Object target must fail with error and emit 0 occurrences (never Radial!)
+        EntityCreateDesc missingD{}; missingD.kind = EntityKind::Cloner;
+        missingD.clonerParams.mode = ClonerMode::Surface;
+        missingD.clonerParams.radialOrObjectCount = 5u;
+        const EntityId missingId = sc.createEntity(missingD);
+        EntityCreateDesc mChildD{}; mChildD.kind = EntityKind::Mesh; mChildD.meshIndex = 1u; mChildD.parent = missingId;
+        sc.createEntity(mChildD);
+        sc.evaluateHierarchy(jobs);
+        std::vector<EvaluatedOccurrence> mOccs;
+        std::string mErr;
+        CHECK(!sc.collectGeneratorOccurrencesFor(missingId, mOccs, false, &mErr) && mOccs.empty() && !mErr.empty(),
+              "Object Cloner with empty target fails instead of falling back to Radial");
+        std::vector<u8> stlOut;
+        CHECK(!io::exportSceneToStlBytes(sc, ms, stlOut, 1000.0), "Export rejects missing-target Object Cloner");
+        sc.destroyEntity(missingId);
+
+        // Nested families: disabled sub-group pruned, hidden direct-child Cloner & Symmetry included, families > cloneCount safe
+        EntityCreateDesc clnAD{}; clnAD.kind = EntityKind::Cloner;
+        clnAD.clonerParams.mode = ClonerMode::Grid;
+        clnAD.clonerParams.countX = 2u; clnAD.clonerParams.countY = 1u; clnAD.clonerParams.countZ = 1u;
+        clnAD.clonerParams.spacing = {0.05, 0.0, 0.0};
+        const EntityId clnA = sc.createEntity(clnAD);
+        EntityCreateDesc grpD{}; grpD.kind = EntityKind::Group; grpD.parent = clnA;
+        const EntityId grpG = sc.createEntity(grpD);
+        EntityCreateDesc leaf1D{}; leaf1D.kind = EntityKind::Mesh; leaf1D.meshIndex = 1u; leaf1D.parent = grpG;
+        const EntityId leaf1 = sc.createEntity(leaf1D);
+        EntityCreateDesc grpOffD{}; grpOffD.kind = EntityKind::Group; grpOffD.parent = grpG; grpOffD.flags = kEntityVisible; // disabled!
+        const EntityId grpOff = sc.createEntity(grpOffD);
+        EntityCreateDesc disLeafD{}; disLeafD.kind = EntityKind::Mesh; disLeafD.meshIndex = 1u; disLeafD.parent = grpOff;
+        sc.createEntity(disLeafD);
+        EntityCreateDesc clnBD{}; clnBD.kind = EntityKind::Cloner; clnBD.parent = clnA; clnBD.flags = kEntityEnabled; // hidden direct child!
+        clnBD.clonerParams.mode = ClonerMode::Radial; clnBD.clonerParams.radialOrObjectCount = 3u; clnBD.clonerParams.radius = 0.02;
+        const EntityId clnB = sc.createEntity(clnBD);
+        EntityCreateDesc mBChildD{}; mBChildD.kind = EntityKind::Mesh; mBChildD.meshIndex = 0u; mBChildD.parent = clnB;
+        sc.createEntity(mBChildD);
+        EntityCreateDesc symD{}; symD.kind = EntityKind::Symmetry; symD.parent = clnA; symD.flags = kEntityEnabled; // hidden direct child!
+        symD.symmetryParams.axisX = true;
+        const EntityId symS = sc.createEntity(symD);
+        EntityCreateDesc sChildD{}; sChildD.kind = EntityKind::Mesh; sChildD.meshIndex = 1u; sChildD.parent = symS;
+        sc.createEntity(sChildD);
+        sc.evaluateHierarchy(jobs);
+        mOccs.clear();
+        CHECK(sc.collectGeneratorOccurrencesFor(clnA, mOccs) && mOccs.size() == 4u,
+              "Nested Cloner (count=2, 3 families) emits fam0(1) + hidden fam1(3), prunes disabled sub-group");
+        CHECK(mOccs[0].sourceId == leaf1, "Nested Cloner family 0 emits enabled leaf1 only");
+
+        // Multi-mesh Surface Cloner overflow guard across Area/Poisson
+        EntityCreateDesc tgtGroupD{}; tgtGroupD.kind = EntityKind::Group;
+        const EntityId tgtGrp = sc.createEntity(tgtGroupD);
+        EntityCreateDesc t0D{}; t0D.kind = EntityKind::Mesh; t0D.meshIndex = 0u; t0D.parent = tgtGrp;
+        EntityCreateDesc t1D{}; t1D.kind = EntityKind::Mesh; t1D.meshIndex = 1u; t1D.parent = tgtGrp; t1D.local = Mat4d::translation({0.05, 0, 0});
+        sc.createEntity(t0D); sc.createEntity(t1D);
+        EntityCreateDesc mmD{}; mmD.kind = EntityKind::Cloner; mmD.clonerParams.mode = ClonerMode::Surface;
+        mmD.clonerParams.targetGuid = sc.guids()[sc.toDense(tgtGrp)];
+        mmD.clonerParams.radialOrObjectCount = 20u;
+        const EntityId mmId = sc.createEntity(mmD);
+        EntityCreateDesc mmSrcD{}; mmSrcD.kind = EntityKind::Mesh; mmSrcD.meshIndex = 1u; mmSrcD.parent = mmId;
+        sc.createEntity(mmSrcD);
+        sc.evaluateHierarchy(jobs);
+        std::vector<GpuInstanceData> gInst; std::vector<u32> dSlots;
+        CHECK(sc.syncGpuInstances({0,0,0}, jobs, gInst, dSlots), "Initial multi-mesh Surface Cloner GPU sync ok");
+        for (u8 dist : {u8(0), u8(3)}) {
+            ClonerParams ov = *sc.clonerParams(mmId);
+            ov.surfaceDistribution = dist;
+            ov.radialOrObjectCount = 0xffffffffu;
+            sc.setClonerParams(mmId, ov);
+            mOccs.clear();
+            CHECK(!sc.collectGeneratorOccurrencesFor(mmId, mOccs), "Multi-mesh Surface Cloner overflow rejected cleanly");
+        }
+        // Per-owner failure isolation: clnA remains healthy and updates while mmId is failed/retained
+        ClonerParams cpA3 = *sc.clonerParams(clnA);
+        cpA3.countX = 3u;
+        sc.setClonerParams(clnA, cpA3);
+        sc.syncGpuInstances({0,0,0}, jobs, gInst, dSlots);
+        CHECK(sc.generatorError(mmId) != nullptr && sc.generatorError(clnA) == nullptr,
+              "Per-owner generator error marks failing ClonerBad only");
+        u32 occA = 0u, occMm = 0u;
+        for (const auto& o : sc.lastEvaluatedOccurrences()) {
+            if (o.ownerId == clnA) ++occA;
+            if (o.ownerId == mmId) ++occMm;
+        }
+        CHECK(occA == 6u && occMm == 20u,
+              "Per-owner failure isolation updates ClonerGood (6) while retaining ClonerBad (20)");
+        CHECK(sc.bakeGeneratorToEntities(mmId, true).empty() && sc.kinds()[sc.toDense(mmId)] == EntityKind::Cloner,
+              "Failed overflowing Cloner rejects Make Editable without mutating scene");
+
+        // Restore mmId and test single-copy in-place Make Editable
+        ClonerParams mmOk = *sc.clonerParams(mmId);
+        mmOk.surfaceDistribution = 0u; mmOk.radialOrObjectCount = 1u;
+        sc.setClonerParams(mmId, mmOk);
+        const auto baked1 = sc.bakeGeneratorToEntities(mmId, true);
+        CHECK(baked1.size() == 1u && baked1[0] == mmId && sc.kinds()[sc.toDense(mmId)] == EntityKind::Group &&
+              sc.childrenOf(mmId).size() == 1u,
+              "Single-copy Cloner Make Editable converts in-place to Group with 1 child");
+        CHECK(sc.undo() && sc.kinds()[sc.toDense(mmId)] == EntityKind::Cloner,
+              "Undo restores single-copy Cloner");
+
+        // HASH round-trip preserves authored identity [0,0,0] pivot on off-center mesh
+        SceneStore pivSc;
+        std::vector<CanonicalMesh> pivMs{offMesh};
+        pivSc.setCanonicalMeshesRef(&pivMs);
+        EntityCreateDesc pd{}; pd.name = "OffCenterIdPivot"; pd.kind = EntityKind::Mesh; pd.meshIndex = 0u;
+        pd.pivot = Mat4d::identity();
+        const EntityId pId = pivSc.createEntity(pd);
+        pivSc.evaluateHierarchy(jobs);
+        std::vector<u8> hBytes;
+        CHECK(hash::exportSceneToHash(pivSc, pivMs, hBytes), "Export off-center identity-pivot HASH");
+        hash::HashDocument hDoc{};
+        CHECK(hash::decodeHashBytes(hBytes, hDoc), "Decode off-center identity-pivot HASH");
+        SceneStore pivLoad;
+        std::vector<CanonicalMesh> pivLoadMs;
+        hash::HashImportResult ir{};
+        CHECK(hash::importHashToScene(hDoc, pivLoad, pivLoadMs, jobs, ir), "Import off-center identity-pivot HASH");
+        const EntityId lpId = pivLoad.findByGuid(pivSc.guids()[pivSc.toDense(pId)]);
+        CHECK(lpId.isValid() && std::abs(pivLoad.localPivots()[pivLoad.toDense(lpId)].m[12]) < 1e-9 &&
+              std::abs(pivLoad.localPivots()[pivLoad.toDense(lpId)].m[13]) < 1e-9 &&
+              std::abs(pivLoad.localPivots()[pivLoad.toDense(lpId)].m[14]) < 1e-9,
+              "HASH round-trip preserves authored identity [0,0,0] pivot on off-center mesh");
+
+        SplineAuthoringBlob helixBlob{};
+        helixBlob.type = SplineShapeType::Helix;
+        const auto helixDesc = parametric::paramSplineFromSplineBlob(helixBlob, 0.001);
+        CHECK(helixDesc.approxAngleDeg == 10.0,
+              "Helix SPL1 import defaults omitted angle approximation to Web 10 deg");
     }
     {
         SplineCageData section, path;

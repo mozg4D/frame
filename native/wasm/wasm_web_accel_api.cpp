@@ -110,6 +110,7 @@ std::unordered_map<uint32_t, std::unique_ptr<DeleteSlot>>        gDeletes;
 std::unordered_map<uint32_t, std::unique_ptr<PolyEditSlot>>      gPolyEdits;
 std::unordered_map<uint32_t, std::unique_ptr<FastPatchWireSlot>> gFastPatchWires;
 std::unordered_map<uint32_t, std::unique_ptr<ParsedMeshSlot>>    gParsedMeshes;
+std::unordered_map<uint32_t, std::unique_ptr<frame::ClonerPathPlan>> gClonerPaths;
 
 // =============================================================================
 // Fast Open-Addressed 64-bit Hash Table (zero per-entry heap allocations)
@@ -1680,10 +1681,67 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_cloner_path_indices(
     return 1;
 }
 
+FRAME_WASM_EXPORT uint32_t frame_wasm_cloner_path_create(
+    const double* pointsPtr, uint32_t totalPointFloats,
+    const uint32_t* countsPtr, const uint32_t* closedPtr, uint32_t seqCount,
+    const double* relativeMat16Ptr, double step, double offset, uint32_t tangent,
+    double* outCountPtr) {
+    setLastError("");
+    if (!outCountPtr || !readableRange(outCountPtr, 1u, sizeof(double), alignof(double)) ||
+        !relativeMat16Ptr || !readableRange(relativeMat16Ptr, 16u, sizeof(double), alignof(double)) ||
+        !readableRange(pointsPtr, totalPointFloats, sizeof(double), alignof(double)) ||
+        !readableRange(countsPtr, seqCount, sizeof(uint32_t), alignof(uint32_t)) ||
+        !readableRange(closedPtr, seqCount, sizeof(uint32_t), alignof(uint32_t)) ||
+        (totalPointFloats % 3u) != 0u) {
+        setLastError("Invalid Cloner spline path input range");
+        return 0u;
+    }
+    frame::Mat4d rel{};
+    for (unsigned k = 0; k < 16u; ++k) {
+        if (!std::isfinite(relativeMat16Ptr[k])) {
+            setLastError("Invalid Cloner spline relative matrix");
+            return 0u;
+        }
+        rel.m[k] = relativeMat16Ptr[k];
+    }
+    auto plan = std::make_unique<frame::ClonerPathPlan>();
+    const char* err = nullptr;
+    if (!plan->reset(step, offset, tangent != 0u, 1.0, &err)) {
+        setLastError(err ? err : "Cloner spline Step must be finite and positive and Offset finite");
+        return 0u;
+    }
+    uint64_t floatOffset = 0u;
+    for (uint32_t s = 0u; s < seqCount; ++s) {
+        const uint32_t cnt = countsPtr[s];
+        const uint64_t needed = static_cast<uint64_t>(cnt) * 3u;
+        if (needed > totalPointFloats - floatOffset) {
+            setLastError("Cloner spline polyline point count exceeds input buffer");
+            return 0u;
+        }
+        if (cnt >= 2u && !plan->addPolyline(pointsPtr + floatOffset, cnt, rel, closedPtr[s] != 0u, &err)) {
+            setLastError(err ? err : "Cloner spline placement path is invalid");
+            return 0u;
+        }
+        floatOffset += needed;
+    }
+    if (plan->totalPlacements() > UINT32_MAX) {
+        setLastError("Cloner placements exceed the JavaScript array length");
+        return 0u;
+    }
+    *outCountPtr = static_cast<double>(plan->totalPlacements());
+    const uint32_t id = gNextAccelHandle++;
+    gClonerPaths.emplace(id, std::move(plan));
+    return id;
+}
+
+FRAME_WASM_EXPORT void frame_wasm_cloner_path_destroy(uint32_t handle) {
+    gClonerPaths.erase(handle);
+}
+
 // A bounded in-place batch. Mode 3 supplies full surface frames. Mode 4
 // supplies spline segment endpoints, cumulative lengths and a sample distance.
-// Regular distributions only write output. Keep the full distribution size
-// independent of batch boundaries and the stride between source families.
+// Mode 5 supplies local surface samples + target/cloner matrices. Mode 6 reads
+// directly from a cached ClonerPathPlan handle.
 FRAME_WASM_EXPORT uint32_t frame_wasm_cloner_placements(
     const double* settings, uint32_t total, uint32_t first, uint32_t stride,
     uint32_t count, double* frames) {
@@ -1705,11 +1763,21 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_cloner_placements(
     }
     const bool path = settings[0] == 4;
     const bool surfSample = settings[0] == 5;
-    if ((settings[0] != 0 && settings[0] != 2 && settings[0] != 3 && !path && !surfSample) || settings[18] > 1 ||
+    const bool pathPlanMode = settings[0] == 6;
+    if ((settings[0] != 0 && settings[0] != 2 && settings[0] != 3 && !path && !surfSample && !pathPlanMode) || settings[18] > 1 ||
         (path && settings[1] > 1) ||
         (settings[0] == 0 && (settings[1] * settings[2] * settings[3] != total))) {
         setLastError("Invalid Cloner distribution");
         return 0;
+    }
+    const frame::ClonerPathPlan* cachedPath = nullptr;
+    if (pathPlanMode) {
+        const auto it = gClonerPaths.find(static_cast<uint32_t>(settings[1]));
+        if (it == gClonerPaths.end() || !it->second || it->second->totalPlacements() != total) {
+            setLastError("Invalid Cloner spline path handle");
+            return 0;
+        }
+        cachedPath = it->second.get();
     }
     frame::Mat4d targetWorld{}, invTargetWorld{}, invClonerWorld{};
     if (surfSample) {
@@ -1730,7 +1798,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_cloner_placements(
         invClonerWorld = frame::Mat4d::inverseAffine(clonerWorld);
     }
     frame::ClonerParams p;
-    p.mode = (path || surfSample) ? frame::ClonerMode::Surface : static_cast<frame::ClonerMode>(settings[0]);
+    p.mode = (path || surfSample || pathPlanMode) ? frame::ClonerMode::Surface : static_cast<frame::ClonerMode>(settings[0]);
     p.countX = static_cast<uint32_t>(settings[1]);
     p.countY = static_cast<uint32_t>(settings[2]);
     p.countZ = static_cast<uint32_t>(settings[3]);
@@ -1747,7 +1815,9 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_cloner_placements(
     const bool sampled = p.mode == frame::ClonerMode::Surface;
     for (uint32_t i = 0; i < count; ++i, frames += 16) {
         frame::Mat4d sample;
-        if (surfSample) {
+        if (pathPlanMode) {
+            sample = cachedPath->sampleFrame(static_cast<uint64_t>(first) + static_cast<uint64_t>(i) * stride);
+        } else if (surfSample) {
             sample = frame::surfaceSampleToClonerFrame(
                 targetWorld, invTargetWorld, invClonerWorld,
                 {frames[0], frames[1], frames[2]},

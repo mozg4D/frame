@@ -408,7 +408,10 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 if (extractJsonNumberField(pj, "spacing z", nv)) { cp.spacing.z = nv * kMmToM; changed = true; }
                 if (extractJsonNumberField(pj, "radius", nv))    { cp.radius = nv * kMmToM; changed = true; }
                 if (extractJsonNumberField(pj, "angle", nv))     { cp.endAngleDeg = nv; changed = true; }
-                if (extractJsonStringField(pj, "object", sv))    { cp.targetGuid = resolveGuidRef(sv); changed = true; }
+                if (extractJsonStringField(pj, "object", sv)) {
+                    cp.targetGuid = (sv.empty() || sv == "Drop object") ? Guid128{} : resolveGuidRef(sv);
+                    changed = true;
+                }
                 if (extractJsonNumberField(pj, "seed", nv))      { cp.seed = clonerSeed(nv); changed = true; }
                 if (extractJsonBoolField(pj, "uniform scale", bv)) { cp.uniformScale = bv; changed = true; }
                 if (extractJsonNumberField(pj, "random position x", nv)) { cp.randomPos.x = std::max(0.0, nv * kMmToM); changed = true; }
@@ -1409,6 +1412,15 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                         << ",\"segments\":" << sd->cage.segments.size()
                         << ",\"cells\":" << sd->cage.sourceCells.size() << "}";
                 }
+                std::string buildErr;
+                if (scene.kinds()[i] == EntityKind::Cloner) {
+                    scene.validateGeneratorDiagnostic(eid, &buildErr);
+                } else if (const auto* err = scene.effectiveObjectError(eid)) {
+                    buildErr = *err;
+                }
+                if (!buildErr.empty()) {
+                    oss << ",\"buildError\":" << jsonEscapeStr(buildErr);
+                }
                 oss << "}";
             }
             oss << "],\"entities\":[";
@@ -1777,11 +1789,29 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     const u32 sl = scene.toDense(eid);
                     const std::string hx = scene.guids()[sl].toHex();
                     r.affectedEntity = eid;
-                    r.message = "{\"id\":" + std::to_string(eid.raw) +
-                                ",\"hash\":" + jsonEscapeStr(hx) +
-                                ",\"guid\":" + jsonEscapeStr(hx) +
-                                ",\"name\":" + jsonEscapeStr(scene.names()[sl]) +
-                                ",\"type\":" + jsonEscapeStr(canonicalObjectType(scene, eid)) + "}";
+                    std::ostringstream oss;
+                    oss << "{\"id\":" << eid.raw
+                        << ",\"hash\":" << jsonEscapeStr(hx)
+                        << ",\"guid\":" << jsonEscapeStr(hx)
+                        << ",\"name\":" << jsonEscapeStr(scene.names()[sl])
+                        << ",\"type\":" << jsonEscapeStr(canonicalObjectType(scene, eid));
+                    if (scene.kinds()[sl] == EntityKind::Group) {
+                        const auto kids = scene.childrenOf(eid);
+                        oss << ",\"children\":[";
+                        for (size_t ki = 0; ki < kids.size(); ++ki) {
+                            if (ki > 0) oss << ",";
+                            const u32 ksl = scene.toDense(kids[ki]);
+                            const std::string khx = scene.guids()[ksl].toHex();
+                            oss << "{\"id\":" << kids[ki].raw
+                                << ",\"hash\":" << jsonEscapeStr(khx)
+                                << ",\"guid\":" << jsonEscapeStr(khx)
+                                << ",\"name\":" << jsonEscapeStr(scene.names()[ksl])
+                                << ",\"type\":" << jsonEscapeStr(canonicalObjectType(scene, kids[ki])) << "}";
+                        }
+                        oss << "]";
+                    }
+                    oss << "}";
+                    r.message = oss.str();
                 }
             }
             return r;

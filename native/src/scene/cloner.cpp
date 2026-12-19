@@ -106,6 +106,111 @@ Mat4d surfaceSampleToClonerFrame(const Mat4d& targetWorld,
     return Mat4d::mulAffine(invClonerWorld, surfaceSampleWorldFrame(targetWorld, invTargetWorld, localPos, localUnitN));
 }
 
+Mat4d clonerFamilyPivotCancel(const Mat4d& familyRootWorld, const Mat4d& familyRootPivot) {
+    return Mat4d::translation(familyRootWorld.transformPoint(familyRootPivot.translationVec()) * -1.0);
+}
+
+bool ClonerPathPlan::reset(f64 step, f64 offset, bool tangent, f64 outCoordScale, const char** outError) {
+    rows_.clear();
+    totalPlacements_ = 0;
+    if (!(step > 0.0) || !std::isfinite(step) || !std::isfinite(offset) ||
+        !(outCoordScale > 0.0) || !std::isfinite(outCoordScale)) {
+        if (outError) *outError = "Cloner spline Step must be finite and positive and Offset finite";
+        return false;
+    }
+    step_ = step;
+    offset_ = offset;
+    tangent_ = tangent;
+    outCoordScale_ = outCoordScale;
+    return true;
+}
+
+bool ClonerPathPlan::addPolyline(const f64* xyzPoints, u32 pointCount, const Mat4d& targetToCloner, bool closed, const char** outError) {
+    if (pointCount < 2u) return true;
+    if (!xyzPoints) {
+        if (outError) *outError = "Invalid Cloner spline polyline pointer";
+        return false;
+    }
+    std::vector<Vec3d> pts;
+    pts.reserve(pointCount);
+    for (u32 i = 0; i < pointCount; ++i) {
+        const Vec3d lp{xyzPoints[i * 3u + 0u], xyzPoints[i * 3u + 1u], xyzPoints[i * 3u + 2u]};
+        if (!std::isfinite(lp.x) || !std::isfinite(lp.y) || !std::isfinite(lp.z)) {
+            if (outError) *outError = "Cloner spline placement path contains non-finite coordinates";
+            return false;
+        }
+        const Vec3d gp = targetToCloner.transformPoint(lp);
+        if (!std::isfinite(gp.x) || !std::isfinite(gp.y) || !std::isfinite(gp.z)) {
+            if (outError) *outError = "Cloner spline placement path contains non-finite coordinates";
+            return false;
+        }
+        if (pts.empty() || length(gp - pts.back()) > 1e-10) {
+            pts.push_back(gp);
+        }
+    }
+    if (pts.size() < 2u) return true;
+
+    std::vector<f64> lengths(pts.size(), 0.0);
+    for (size_t i = 1; i < pts.size(); ++i) {
+        lengths[i] = lengths[i - 1] + length(pts[i] - pts[i - 1]);
+    }
+    const f64 distance = lengths.back();
+    if (!(distance > 0.0) || !std::isfinite(distance)) {
+        if (outError) *outError = "Cloner spline placement path length is not finite and positive";
+        return false;
+    }
+    const auto range = clonerPathIndices(distance, step_, offset_, closed);
+    if (!range) {
+        if (outError) *outError = "Cloner spline placement indices exceed safe integer precision";
+        return false;
+    }
+    const u64 count = range->second - range->first;
+    if (count == 0u) return true;
+    constexpr u64 kMaxSafe = 9007199254740991ull;
+    if (count > kMaxSafe - totalPlacements_) {
+        if (outError) *outError = "Cloner spline placement count exceeds safe integer precision";
+        return false;
+    }
+    ClonerPathSequence seq{};
+    seq.points = std::move(pts);
+    seq.lengths = std::move(lengths);
+    seq.distance = distance;
+    seq.closed = closed;
+    seq.first = range->first;
+    seq.start = totalPlacements_;
+    totalPlacements_ += count;
+    rows_.push_back(std::move(seq));
+    return true;
+}
+
+Mat4d ClonerPathPlan::sampleFrame(u64 placementIndex) const {
+    if (rows_.empty() || placementIndex >= totalPlacements_) return Mat4d::identity();
+    size_t a = 0, b = rows_.size() - 1;
+    while (a < b) {
+        const size_t j = a + (b - a + 1) / 2;
+        if (rows_[j].start <= placementIndex) a = j;
+        else b = j - 1;
+    }
+    const auto& row = rows_[a];
+    f64 d = static_cast<f64>(row.first + (placementIndex - row.start)) * step_ + offset_;
+    if (row.closed) {
+        d = std::fmod(std::fmod(d, row.distance) + row.distance, row.distance);
+    }
+    size_t lo = 1, hi = row.points.size() - 1;
+    while (lo < hi) {
+        const size_t j = lo + (hi - lo) / 2;
+        if (row.lengths[j] < d) lo = j + 1;
+        else hi = j;
+    }
+    Mat4d frame = clonerPathFrame(row.points[lo - 1], row.points[lo], row.lengths[lo - 1], row.lengths[lo], d, tangent_);
+    if (outCoordScale_ != 1.0) {
+        frame.m[12] *= outCoordScale_;
+        frame.m[13] *= outCoordScale_;
+        frame.m[14] *= outCoordScale_;
+    }
+    return frame;
+}
+
 ClonerPlacements::ClonerPlacements(const ClonerParams& p, u32 total, u32 first, u32 stride)
     : params_(p), total_(std::max(1u, total)), index_(first), stride_(stride), seed_(p.seed) {
     const auto active = [](Vec3d v) { return v.x != 0 || v.y != 0 || v.z != 0; };

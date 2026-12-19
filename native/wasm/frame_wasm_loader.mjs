@@ -1163,6 +1163,99 @@ export async function loadFrameWasm(wasmSource) {
             }
         },
 
+        createClonerPath(polylines, relativeMat16, step, offset, tangent) {
+            const seqs = polylines || [];
+            let totalPts = 0;
+            for (const seq of seqs) totalPts += seq.points.length;
+            const pts = new Float64Array(totalPts * 3);
+            const counts = new Uint32Array(seqs.length);
+            const closed = new Uint32Array(seqs.length);
+            let at = 0;
+            for (let s = 0; s < seqs.length; s++) {
+                const sp = seqs[s].points;
+                counts[s] = sp.length;
+                closed[s] = seqs[s].closed ? 1 : 0;
+                for (let k = 0; k < sp.length; k++) {
+                    pts[at++] = sp[k][0]; pts[at++] = sp[k][1]; pts[at++] = sp[k][2];
+                }
+            }
+            const pPts = pts.byteLength ? allocBytes(pts) : 0;
+            const pCnt = counts.byteLength ? allocBytes(counts) : 0;
+            const pCls = closed.byteLength ? allocBytes(closed) : 0;
+            const pRel = allocBytes(Float64Array.from(relativeMat16));
+            const pOut = ex.frame_wasm_alloc(8);
+            if ((pts.byteLength && !pPts) || (counts.byteLength && !pCnt) || (closed.byteLength && !pCls) || !pRel || !pOut) {
+                if (pOut) ex.frame_wasm_free(pOut);
+                if (pRel) ex.frame_wasm_free(pRel);
+                if (pCls) ex.frame_wasm_free(pCls);
+                if (pCnt) ex.frame_wasm_free(pCnt);
+                if (pPts) ex.frame_wasm_free(pPts);
+                throw new Error('Could not allocate Cloner spline path storage');
+            }
+            try {
+                const handle = ex.frame_wasm_cloner_path_create(pPts, pts.length, pCnt, pCls, seqs.length, pRel, step, offset, tangent ? 1 : 0, pOut);
+                if (!handle) throw new Error(lastError());
+                const length = new Float64Array(mem.buffer, pOut, 1)[0];
+                let disposed = false;
+                return {
+                    handle,
+                    length,
+                    dispose() {
+                        if (!disposed) {
+                            disposed = true;
+                            ex.frame_wasm_cloner_path_destroy(handle);
+                        }
+                    }
+                };
+            } finally {
+                ex.frame_wasm_free(pOut);
+                ex.frame_wasm_free(pRel);
+                if (pCls) ex.frame_wasm_free(pCls);
+                if (pCnt) ex.frame_wasm_free(pCnt);
+                if (pPts) ex.frame_wasm_free(pPts);
+            }
+        },
+
+        clonerPlacements(p, distribution, first, stride) {
+            const axes = ['x', 'y', 'z'], vector = key => axes.map(a => p[key + ' ' + a] ?? 0);
+            const { length, at, writePath, surface, pathHandle } = distribution;
+            const baseSettings = [
+                p.type === 'matrix' ? 0 : p.type === 'radial' ? 2 : pathHandle ? 6 : surface ? 5 : writePath ? 4 : 3,
+                ...(pathHandle ? [pathHandle, 0, 0] : writePath ? [+(p.align === 'tangent'), 0, 0] : distribution.grid || [1, 1, 1]),
+                ...vector('spacing'), p.radius ?? 0, p.angle ?? 0, ...vector('random position'),
+                ...vector('random angle'), ...vector('random scale'), +!!p['uniform scale'], (p.seed ?? 1) >>> 0
+            ];
+            const settings = surface ? new Float64Array(52) : Float64Array.from(baseSettings);
+            if (surface) { settings.set(baseSettings, 0); settings.set(surface.world, 20); settings.set(surface.distributor, 36); }
+            let i = first, rows, cursor = 0;
+            return () => {
+                if (!rows || cursor === rows.length) {
+                    const count = Math.min(256, Math.ceil((length - i) / stride));
+                    const ptr = ex.frame_wasm_alloc(settings.byteLength + count * 128);
+                    if (!ptr) throw new Error('Could not allocate Cloner placement batch');
+                    try {
+                        new Float64Array(mem.buffer, ptr, settings.length).set(settings);
+                        const base = ptr + settings.byteLength;
+                        if (!pathHandle && (at || writePath || surface)) {
+                            const samples = new Float64Array(mem.buffer, base, count * 16);
+                            for (let j = 0; j < count; j++) {
+                                if (surface) surface.writeSample(i + j * stride, samples, j * 16);
+                                else if (writePath) writePath(i + j * stride, samples, j * 16);
+                                else samples.set(at(i + j * stride), j * 16);
+                            }
+                        }
+                        if (!ex.frame_wasm_cloner_placements(ptr, length, i, stride, count, base)) throw new Error(lastError());
+                        rows = new Float64Array(mem.buffer, base, count * 16).slice();
+                        cursor = 0; i += count * stride;
+                    } finally {
+                        ex.frame_wasm_free(ptr);
+                    }
+                }
+                const offset = cursor; cursor += 16;
+                return rows.subarray(offset, cursor);
+            };
+        },
+
         fastPatchWirePack(indices, cageEdgePairs, cageEdgeRefs) {
             const ix = indices.length ? allocBytes(indices) : 0;
             const cp = cageEdgePairs.length ? allocBytes(cageEdgePairs) : 0;

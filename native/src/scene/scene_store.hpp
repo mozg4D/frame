@@ -691,6 +691,14 @@ public:
         auto it = entityErrors_.find(id.raw);
         return (it != entityErrors_.end() && !it->second.empty()) ? &it->second : nullptr;
     }
+    const std::string* generatorError(EntityId id) const {
+        auto it = lastGeneratorErrors_.find(id.raw);
+        return (it != lastGeneratorErrors_.end() && !it->second.empty()) ? &it->second : nullptr;
+    }
+    const std::string* effectiveObjectError(EntityId id) const {
+        if (const auto* e = entityError(id)) return e;
+        return generatorError(id);
+    }
     void setEntityError(EntityId id, std::string msg) {
         if (msg.empty()) entityErrors_.erase(id.raw);
         else entityErrors_[id.raw] = std::move(msg);
@@ -832,7 +840,14 @@ public:
                            const GpuSplinePatchFn& gpuPatchFn = {}, EntityId onlyEntity = EntityId::invalid());
 
     // Optional mesh span for Surface Cloner sampling
-    void setSurfaceClonerMeshes(std::span<const CanonicalMesh> meshes) { surfaceClonerMeshes_ = meshes; }
+    void setSurfaceClonerMeshes(std::span<const CanonicalMesh> meshes) {
+        surfaceClonerMeshes_ = meshes;
+        surfaceClonerMeshesExplicit_ = !meshes.empty() && (!canonicalMeshesMut_ || meshes.data() != canonicalMeshesMut_->data());
+    }
+    std::span<const CanonicalMesh> activeSurfaceClonerMeshes() const {
+        return surfaceClonerMeshesExplicit_ ? surfaceClonerMeshes_
+             : (canonicalMeshesMut_ ? std::span<const CanonicalMesh>(*canonicalMeshesMut_) : surfaceClonerMeshes_);
+    }
 
     // Hierarchy & Scene Graph Core Operations (all Undo-integrated & cycle-safe!)
     EntityId              parentOf(EntityId id) const;
@@ -1006,7 +1021,11 @@ public:
     bool collectEvaluatedOccurrences(std::vector<EvaluatedOccurrence>& outOccurrences,
                                      bool includeSuppressedSelectedSources = true) const;
     bool collectGeneratorOccurrencesFor(EntityId genId,
-                                        std::vector<EvaluatedOccurrence>& outOccurrences) const;
+                                        std::vector<EvaluatedOccurrence>& outOccurrences,
+                                        bool ignoreRootVisibility = false,
+                                        std::string* outError = nullptr,
+                                        bool* outRecoverable = nullptr) const;
+    bool validateGeneratorDiagnostic(EntityId genId, std::string* outError = nullptr) const;
 
     // Collects active scene Light entities packed relative to current gpuOrigin() (max 16 lights)
     void collectGpuLights(std::vector<GpuSceneLight>& outLights) const;
@@ -1075,8 +1094,16 @@ private:
         EntityId id;
         const GeneratorPath* parent;
         bool& ok;
+        std::string* error = nullptr;
+        bool* recoverable = nullptr;
+        void fail(const std::string& msg, bool isRecoverable = false) const {
+            ok = false;
+            if (error && error->empty()) *error = msg;
+            if (recoverable && isRecoverable) *recoverable = true;
+        }
     };
-    void expandGenerator(EntityId genId, std::vector<EvaluatedOccurrence>& out, const GeneratorPath& path) const;
+    void expandGenerator(EntityId genId, std::vector<EvaluatedOccurrence>& out, const GeneratorPath& path,
+                         bool ignoreRootVisibility = false) const;
     void collectSubtreeMeshes(EntityId root,
                               const Mat4d& transformPrefix,
                               EntityId ownerOverride,
@@ -1085,7 +1112,7 @@ private:
                               const GeneratorPath* path,
                               bool fromSymmetry = false,
                               bool ignoreRootVisibility = false,
-                              bool requireMeshEnabled = false) const;
+                              bool requireEnabled = true) const;
 
     HandlePool<EntityTag> handles_;
 
@@ -1146,6 +1173,7 @@ private:
     std::vector<std::pair<EntityId, std::shared_ptr<CanonicalMesh>>> pendingQuadPatchRestores_;
     std::unordered_map<u32, std::vector<MaterialFaceTag>> materialTags_;
     std::unordered_map<u32, std::string>                  entityErrors_;
+    mutable std::unordered_map<u32, std::string>          lastGeneratorErrors_;
     std::unordered_map<u32, std::vector<u8>>              opaqueObjectParams_;
 
     SceneDocStore                  doc_;
@@ -1162,6 +1190,7 @@ private:
     u64                            documentGeneration_ = 1;
 
     std::span<const CanonicalMesh> surfaceClonerMeshes_{};
+    bool                           surfaceClonerMeshesExplicit_ = false;
     CloneMeshFn                    cloneMeshFn_;
     AnimationSystem animation_;
     u64             cadGeneratorRevision_   = 1;

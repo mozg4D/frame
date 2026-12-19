@@ -739,8 +739,20 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             if (offset < 0 || offset > UINT32_MAX) return {false, "Replica offset is outside the placement range"};
             if (limit < 0 || limit > 1000) return {false, "Replica limit must be in 0..1000"};
             std::vector<EvaluatedOccurrence> allOccs;
-            if (!scene.collectEvaluatedOccurrences(allOccs, true))
-                return {false, "Could not expand the generator graph within available memory and viewport IDs"};
+            const EntityKind gk = scene.kinds()[scene.toDense(id)];
+            std::string genErr;
+            bool recoverable = false;
+            if (gk == EntityKind::Instance || gk == EntityKind::Symmetry || gk == EntityKind::Cloner) {
+                if (!scene.collectGeneratorOccurrencesFor(id, allOccs, false, &genErr, &recoverable)) {
+                    if (recoverable) {
+                        for (const auto& prev : scene.lastEvaluatedOccurrences()) {
+                            if (prev.ownerId == id || scene.isAncestorOf(id, prev.ownerId)) allOccs.push_back(prev);
+                        }
+                    }
+                }
+            } else {
+                scene.collectEvaluatedOccurrences(allOccs, true);
+            }
             const Mat4d inverse = Mat4d::inverseAffine(scene.worldTransforms()[scene.toDense(id)]);
             std::ostringstream oss;
             oss.precision(17);
