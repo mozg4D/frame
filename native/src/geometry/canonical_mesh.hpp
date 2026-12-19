@@ -111,6 +111,19 @@ inline void packMeshUvProjection(bool hasCustom, const Mat4d& localProj, GpuMesh
     d.uvProjNormR2 = {static_cast<f32>(localProj.m[8] * invScale), static_cast<f32>(localProj.m[9] * invScale), static_cast<f32>(localProj.m[10] * invScale), 0.0f};
 }
 
+// Web polygon pivots use Float32 millimetre bounds before any unit conversion
+// or crease aliasing. Accumulate the midpoint in double to preserve it in HASH.
+template<class Coordinates>
+Mat4d polygonBoundsPivot(const Coordinates& xyz, f64 mmToScene) {
+    if (xyz.size() < 3) return Mat4d::identity();
+    Aabb3f bounds;
+    for (size_t i = 0; i + 2 < xyz.size(); i += 3)
+        bounds.expand({static_cast<f32>(xyz[i]), static_cast<f32>(xyz[i+1]), static_cast<f32>(xyz[i+2])});
+    const auto mid = [mmToScene](f32 a, f32 b) { return (f64(a) + b) * (0.5 * mmToScene); };
+    return Mat4d::translation({mid(bounds.min.x, bounds.max.x), mid(bounds.min.y, bounds.max.y),
+                                mid(bounds.min.z, bounds.max.z)});
+}
+
 struct CanonicalMesh {
     std::string        name;
     std::vector<Vec3f> positions;

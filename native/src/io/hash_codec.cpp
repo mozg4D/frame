@@ -2111,7 +2111,7 @@ bool importHashToSceneImpl(const HashDocument& doc,
             if (auto s = obj.spline->findStringParam("object")) {
                 if (auto g = Guid128::fromHex(*s)) desc.clonerParams.targetGuid = *g;
             }
-            if (auto v = obj.spline->findNumberParam("step"))       desc.clonerParams.splineStep = std::max((*v) * mmToSceneScale, 1e-6);
+            if (auto v = obj.spline->findNumberParam("step"))       desc.clonerParams.splineStep = std::max(*v, 1e-6) * mmToSceneScale;
             if (auto v = obj.spline->findNumberParam("offset"))     desc.clonerParams.splineOffset = (*v) * mmToSceneScale;
             if (auto s = obj.spline->findStringParam("align"))      desc.clonerParams.splineAlignTangent = (*s == "tangent");
             if (auto v = obj.spline->findNumberParam("surfaceDistribution")) {
@@ -2173,6 +2173,7 @@ bool importHashToSceneImpl(const HashDocument& doc,
             desc.kind = EntityKind::Group;
         } else {
             desc.kind = EntityKind::Mesh;
+            if (!obj.hasPivot) desc.pivot = polygonBoundsPivot(obj.positions, mmToSceneScale);
             if (meshIdx == kInvalidU32) {
                 CanonicalMesh cm{};
                 cm.name = obj.name;

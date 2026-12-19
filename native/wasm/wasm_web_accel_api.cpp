@@ -1670,6 +1670,16 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_poly_line_cut(
 // 6. Surface Cloner CDF Area Weighting & LCG Triangle Sampling
 // =============================================================================
 
+FRAME_WASM_EXPORT uint32_t frame_wasm_cloner_path_indices(
+    double length, double step, double offset, uint32_t closed, double* out) {
+    if (!out || !readableRange(out, 2, sizeof(double), alignof(double))) return 0;
+    const auto range = frame::clonerPathIndices(length, step, offset, closed != 0);
+    if (!range) return 0;
+    out[0] = static_cast<double>(range->first);
+    out[1] = static_cast<double>(range->second);
+    return 1;
+}
+
 // A bounded in-place batch. Sampled paths supply one matrix per placement.
 // Regular distributions only write output. Keep the full distribution size
 // independent of batch boundaries and the stride between source families.

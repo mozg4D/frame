@@ -1315,14 +1315,14 @@ EditorHostEvent EditorUi::applyLightOrGenField(SceneStore& scene, u32 fieldId, f
                 case kClnCountX:     next.countX = clonerCount(newValue); break;
                 case kClnCountY:     next.countY = clonerCount(newValue); break;
                 case kClnCountZ:     next.countZ = clonerCount(newValue); break;
-                case kClnSpaceX:     next.spacing.x = std::clamp(newValue * invSc, -1e4, 1e4); break;
-                case kClnSpaceY:     next.spacing.y = std::clamp(newValue * invSc, -1e4, 1e4); break;
-                case kClnSpaceZ:     next.spacing.z = std::clamp(newValue * invSc, -1e4, 1e4); break;
-                case kClnRadius:     next.radius = std::clamp(newValue * invSc, 0.0, 1e4); break;
-                case kClnAngle:      next.endAngleDeg = std::clamp(newValue, -3600.0, 3600.0); break;
-                case kClnRandPosX:   next.randomPos.x = std::clamp(newValue * invSc, 0.0, 1e5); break;
-                case kClnRandPosY:   next.randomPos.y = std::clamp(newValue * invSc, 0.0, 1e5); break;
-                case kClnRandPosZ:   next.randomPos.z = std::clamp(newValue * invSc, 0.0, 1e5); break;
+                case kClnSpaceX:     next.spacing.x = newValue * invSc; break;
+                case kClnSpaceY:     next.spacing.y = newValue * invSc; break;
+                case kClnSpaceZ:     next.spacing.z = newValue * invSc; break;
+                case kClnRadius:     next.radius = std::max(0.0, newValue * invSc); break;
+                case kClnAngle:      next.endAngleDeg = newValue; break;
+                case kClnRandPosX:   next.randomPos.x = std::max(0.0, newValue * invSc); break;
+                case kClnRandPosY:   next.randomPos.y = std::max(0.0, newValue * invSc); break;
+                case kClnRandPosZ:   next.randomPos.z = std::max(0.0, newValue * invSc); break;
                 case kClnRandAngX:   next.randomAngleDeg.x = std::max(0.0, newValue); break;
                 case kClnRandAngY:   next.randomAngleDeg.y = std::max(0.0, newValue); break;
                 case kClnRandAngZ:   next.randomAngleDeg.z = std::max(0.0, newValue); break;
@@ -1332,9 +1332,9 @@ EditorHostEvent EditorUi::applyLightOrGenField(SceneStore& scene, u32 fieldId, f
                 case kClnRandSclY:   next.randomScale.y = std::clamp(newValue, 0.0, 99.9); break;
                 case kClnRandSclZ:   next.randomScale.z = std::clamp(newValue, 0.0, 99.9); break;
                 case kClnSeed:         next.seed = clonerSeed(newValue); break;
-                case kClnPoissonRad:   next.poissonRadius = std::clamp(newValue * invSc, 1e-4, 1e4); break;
-                case kClnSplineStep:   next.splineStep = std::clamp(newValue * invSc, 1e-6, 1e5); break;
-                case kClnSplineOffset: next.splineOffset = std::clamp(newValue * invSc, -1e5, 1e5); break;
+                case kClnPoissonRad:   next.poissonRadius = std::max(0.0, newValue * invSc); break;
+                case kClnSplineStep:   next.splineStep = std::max(kClonerMinStep, newValue * invSc); break;
+                case kClnSplineOffset: next.splineOffset = newValue * invSc; break;
                 default: break;
                 }
                 scene.setClonerParams(tgt, next, perItemUndo);

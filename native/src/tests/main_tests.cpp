@@ -396,7 +396,9 @@ static void testDx12Hardware500k(JobSystem& jobs, const std::filesystem::path& s
     std::vector<u32> dirty;
 
     // Render 6 frames (Frame 0 builds initial Hi-Z, Frames 1..5 run full 2-Pass Hi-Z!)
+    f64 frameStartMs = 0;
     for (u32 f = 0; f < 6; ++f) {
+        if (f == 5) frameStartMs = Clock::nowMs();
         cam.orbit(0.015, 0.0);
         const bool fullUp = scene.syncGpuInstances(cam.positionWorld(), jobs, gpuInst, dirty);
         cam.updateMatrices(1280.0f / 720.0f, scene.gpuOrigin());
@@ -410,6 +412,7 @@ static void testDx12Hardware500k(JobSystem& jobs, const std::filesystem::path& s
                                 640, 360, static_cast<f32>(f) * 0.016f);
         dx12.submitFrameCommands(fi);
     }
+    std::printf("  500k final camera frame CPU through submission (including waits): %.3f ms\n", Clock::nowMs() - frameStartMs);
     dx12.waitIdle();
     renderer.readCompletedReadbacks(5 % gpu::kFramesInFlight);
 
@@ -465,6 +468,37 @@ static void testDx12Hardware500k(JobSystem& jobs, const std::filesystem::path& s
             if (curvRgba[i] > 40 || curvRgba[i + 1] > 40 || curvRgba[i + 2] > 40) ++coloredCurv;
         }
         CHECK(coloredCurv > 50000, "ShadingMode::Curvature produced populated curvature visualization");
+    }
+
+    // Put an entire visible grid after one million hidden slots. Both the
+    // bitset address and the hit count exceed the old fixed marquee buffers.
+    {
+        constexpr u32 first = 1u << 20, width = 200, height = 100;
+        gpuInst.assign(first + width * height, GpuInstanceData{});
+        for (u32 k = 0; k < width * height; ++k) {
+            auto& inst = gpuInst[first + k];
+            const Vec3d pos{(k % width - 99.5) * 1.5, (k / width - 49.5) * 1.5, 0};
+            inst.localToGpuOrigin = Float3x4::fromWorldCameraRelative(Mat4d::translation(pos), {});
+            inst.sphereGpuOrigin = {static_cast<f32>(pos.x), static_cast<f32>(pos.y), 0, spheres[0].r};
+            inst.flagsAndMaterial = kEntityVisible | kEntityEnabled;
+            inst.entityRaw = scene.entityIds()[k].raw;
+        }
+        const u32 n = static_cast<u32>(gpuInst.size());
+        cam.setViewKind(ViewKind::Right);
+        cam.setOrthoCenterAndHalfHeight({}, 90);
+        cam.updateMatrices(1280.0f / 720.0f, {});
+        auto* cmd = dx12.beginFrameCommands(1);
+        renderer.syncInstances(cmd, 1, gpuInst, true, {});
+        renderer.renderViewport(cmd, 1, targets, nullptr, cam, {}, n, render::ShadingMode::Solid,
+                                false, 640, 360, 0.25f);
+        dx12.submitFrameCommands(1);
+        dx12.waitIdle();
+        const auto hits = renderer.marqueeSelectSync(targets, 0, 0, 1279, 719, n);
+        std::unordered_set<u32> unique;
+        for (const auto id : hits) unique.insert(id.raw);
+        std::printf("  GPU Marquee beyond slot %u: %zu distinct hits\n", first, unique.size());
+        CHECK(unique.size() == width * height && unique.contains(scene.entityIds()[width*height-1].raw),
+              "All 20000 high-index instances selected in one viewport");
     }
 
     targets.destroy(dx12);
@@ -12935,7 +12969,46 @@ static void testWave4Dx12MultiQueueRetirementAndInPlaceMesh(JobSystem& jobs, con
 }
 #endif
 
-static void testSharedPwaCore() {
+static void testSharedPwaCore(JobSystem& jobs) {
+    {
+        SceneStore scene;
+        EntityCreateDesc owner{};
+        owner.kind = EntityKind::Cloner;
+        auto& cp = owner.clonerParams;
+        cp.countX = 501;
+        cp.countY = 1;
+        cp.countZ = 500;
+        cp.spacing = {.003, 0, .004};
+        const auto id = scene.createEntity(owner);
+        EntityCreateDesc child{};
+        child.kind = EntityKind::Group;
+        child.parent = id;
+        for (u32 i = 0; i < 16; ++i) child.parent = scene.createEntity(child);
+        child.kind = EntityKind::Mesh;
+        child.meshIndex = 0;
+        const auto leaf = scene.createEntity(child);
+        scene.evaluateHierarchy(jobs);
+        std::vector<EvaluatedOccurrence> occ;
+        CHECK(scene.collectGeneratorOccurrencesFor(id, occ) && occ.size() == 250500 &&
+              occ.back().sourceId == leaf && std::abs(occ.back().world.m[12] - .750) < 1e-10 &&
+              std::abs(occ.back().world.m[14] - .998) < 1e-10,
+              "Deep Cloner hierarchy returns the entire grid including the last row");
+        cp.countX = cp.countY = cp.countZ = 0xffffffffu;
+        scene.setClonerParams(id, cp);
+        const auto prior = occ.size();
+        CHECK(!scene.collectGeneratorOccurrencesFor(id, occ) && occ.size() == prior,
+              "Overflow leaves prior occurrences untouched");
+        occ.clear();
+        cp.mode = ClonerMode::Radial;
+        cp.radialOrObjectCount = 250001;
+        scene.setClonerParams(id, cp);
+        CHECK(scene.collectGeneratorOccurrencesFor(id, occ) && occ.size() == 250001 &&
+              std::abs(occ.back().world.m[14] + cp.radius * std::sin(2*kPiD/250001)) < 1e-10,
+              "Radial spacing uses the complete authored count");
+        const auto interval = clonerPathIndices(1.0, .000001, -.1, false);
+        CHECK(interval && interval->first == 100001 && interval->second == 1000001,
+              "Spline range follows millimetre arithmetic below one micron");
+    }
     {
         SplineCageData section, path;
         section.vertices = {{"v1", {}}, {"v2", {.002, 0, 0}}};
@@ -12955,6 +13028,10 @@ static void testSharedPwaCore() {
                   cage.sourceCells.size() == 2 && has(.002, .008) && has(.01, .008), "PWA tangent Sweep miter in either input order");
             std::swap(inputs[0], inputs[1]);
         }
+        RmfRibbonPlan plan;
+        CHECK(cad::buildPwaCadPlan(cage, {}, plan) && plan.triCount == 4 &&
+              plan.triCellIds.size() == plan.triCount && plan.triEdgeFlags.size() == plan.triCount,
+              "Desktop compiles both Sweep cells with the web Fast Patch planner");
         gen.sweep.parallelMovement = true;
         CHECK(cad::buildPwaCage(gen, inputs, cage) && has(.002, .01) && has(.012, .01), "PWA parallel Sweep preserves frame");
         gen.type = SplineShapeType::Lathe;
@@ -13870,7 +13947,7 @@ int main(int argc, char** argv) {
             gFailures += runSurfaceCoverage(jobs);
             gAssertions += surfaceCoverageAssertionCount();
         }},
-        {"SharedPwaCore", "cpu", [&]{ testSharedPwaCore(); }},
+        {"SharedPwaCore", "cpu", [&]{ testSharedPwaCore(jobs); }},
         {"Wave5CoreUndoJobGeometryAndStep", "cpu", [&]{ testWave5CoreUndoJobGeometryAndStep(jobs); }},
 #if defined(FRAME_TEST_CPU_ONLY)
         {"SharedSlangParity", "hardware", {}},

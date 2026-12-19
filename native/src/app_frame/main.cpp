@@ -6,6 +6,11 @@ using namespace frame;
 using namespace frame::app;
 
 int main(int argc, char** argv) {
+    SceneStore::availableOccurrenceBytes = []() -> u64 {
+        MEMORYSTATUSEX stats{};
+        stats.dwLength = sizeof(stats);
+        return GlobalMemoryStatusEx(&stats) ? std::min(stats.ullAvailPageFile, stats.ullAvailPhys) : UINT64_MAX;
+    };
     u32  initialCount    = 500000;
     bool enableDebugGpu  = false;
     bool benchmarkMode   = false;
@@ -409,6 +414,7 @@ int main(int argc, char** argv) {
     ui::EditorUi      editorUi;
 
     SceneStore             scene;
+    scene.hostPatchEvaluator = gpuPatchFn;
     SceneClipboard         clipboard;
     SceneAssets            assets;
     scene.setCanonicalMeshesRef(&assets.canonical);

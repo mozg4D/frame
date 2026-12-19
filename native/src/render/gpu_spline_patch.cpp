@@ -1,4 +1,5 @@
 #include "render/gpu_spline_patch.hpp"
+#include "geometry/pwa_cage.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -189,13 +190,16 @@ bool Dx12SplinePatchGenerator::evaluatePlanOnComputeQueue(const RmfRibbonPlan& p
     const u32 cellDefVec4s   = plan.cellCount * 2u;
     const u32 cellPktVec4s   = plan.cellCount * kRmfCellStride;
     const u32 aliasCount     = plan.aliasCount;
+    // Angular knot lookup words follow the per-alias dispatch records.
+    const u32 taskCount      = static_cast<u32>(plan.aliasTasks.size() / 4);
+    if (taskCount < aliasCount) return false;
 
     ensureBuffer(cageVertsBuf_,   cageVertsCap_,   cageVertCount,  16, D3D12_RESOURCE_FLAG_NONE, true, false, L"RmfCageVerts");
     ensureBuffer(cageEdgesBuf_,   cageEdgesCap_,   cageEdgeVec4s,  16, D3D12_RESOURCE_FLAG_NONE, true, false, L"RmfCageEdges");
     ensureBuffer(edgeTablesBuf_,  edgeTablesCap_,  edgeTableVec4s, 16, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, true, true, L"RmfEdgeTables");
     ensureBuffer(cellDefsBuf_,    cellDefsCap_,    cellDefVec4s,   16, D3D12_RESOURCE_FLAG_NONE, true, false, L"RmfCellDefs");
     ensureBuffer(cellPacketsBuf_, cellPacketsCap_, cellPktVec4s,   16, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, true, true, L"RmfCellPackets");
-    ensureBuffer(aliasTasksBuf_,  aliasTasksCap_,  aliasCount,     16, D3D12_RESOURCE_FLAG_NONE, true, false, L"RmfAliasTasks");
+    ensureBuffer(aliasTasksBuf_,  aliasTasksCap_,  taskCount,     16, D3D12_RESOURCE_FLAG_NONE, true, false, L"RmfAliasTasks");
     ensureBuffer(aliasMetaBuf_,   aliasMetaCap_,   aliasCount,     16, D3D12_RESOURCE_FLAG_NONE, true, false, L"RmfAliasMeta");
     ensureBuffer(outVerticesBuf_, outVerticesCap_, aliasCount,     sizeof(GpuVertex), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, true, true, L"RmfOutVertices");
 
@@ -212,7 +216,7 @@ bool Dx12SplinePatchGenerator::evaluatePlanOnComputeQueue(const RmfRibbonPlan& p
     const u64 bVerts = static_cast<u64>(cageVertCount) * 16ull;
     const u64 bEdges = static_cast<u64>(cageEdgeVec4s) * 16ull;
     const u64 bCells = static_cast<u64>(cellDefVec4s)  * 16ull;
-    const u64 bTasks = static_cast<u64>(aliasCount)    * 16ull;
+    const u64 bTasks = static_cast<u64>(taskCount)    * 16ull;
     const u64 bMeta  = static_cast<u64>(aliasCount)    * 16ull;
 
     const u64 offVerts = 0;
@@ -433,7 +437,14 @@ bool Dx12SplinePatchGenerator::evaluateCageOnGpu(const SplineCageData& cage,
                                                  CanonicalMesh& outMesh,
                                                  f64* outGpuMs) {
     RmfRibbonPlan plan{};
-    if (!buildRmfRibbonPlan(cage, options, plan)) return false;
+    if (options.mode == SplinePatchMode::Cad && !options.patchUV && !cage.sourceCells.empty()) {
+        std::string error;
+        if (!cad::buildPwaCadPlan(cage, options, plan, &error)) {
+            if (!error.empty()) std::fprintf(stderr, "Frame CAD plan: %s\n", error.c_str());
+            return false;
+        }
+        posScale *= 0.001f;
+    } else if (!buildRmfRibbonPlan(cage, options, plan)) return false;
     GpuGeneratedMeshRef ref{};
     if (!evaluatePlanOnComputeQueue(plan, posScale, ref, true)) return false;
     if (outGpuMs) *outGpuMs = static_cast<f64>(ref.lastGpuMs);

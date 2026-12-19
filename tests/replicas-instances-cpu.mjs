@@ -111,11 +111,13 @@ function span(from,to){
 const safe=span('const frameReplicaArrayMax=', 'function surfacePlacements(');
 const pathIndices=extractFunction(text,'frameClonerPathIndices');
 const selection=extractFunction(text,'unionSelectionBounds');
-const {frameClonerPlacementCount,countChecked,layout,pathIndex,union,selectionBytes}=new Function(`
+const {loadActualBrowserFrameWasmCore}=await import('./wasm-browser-core.mjs');
+const core=await loadActualBrowserFrameWasmCore();
+const {frameClonerPlacementCount,countChecked,layout,pathIndex,union,selectionBytes}=new Function('FrameWasmCore',`
  ${safe}${pathIndices}${selection}
  return {frameClonerPlacementCount,countChecked:frameReplicaPlacementCount,layout:frameReplicaLayout,
    pathIndex:frameClonerPathIndices,union:unionSelectionBounds,selectionBytes:frameReplicaSelectionBytes};
-`)();
+`)(core);
 
 const radial=count=>({type:'radial',count});
 const matrix=(x,y,z)=>({type:'matrix','count x':x,'count y':y,'count z':z});
@@ -157,8 +159,6 @@ assert.throws(()=>pathIndex(1,Number.MIN_VALUE,0,false),/safe integer/);
 // The indexed generator must use the exact prior global seeded sequence,
 // including all draws for placements skipped by alternate source families.
 const next=s=>(Math.imul(s,1664525)+1013904223)>>>0;
-const {loadActualBrowserFrameWasmCore}=await import('./wasm-browser-core.mjs');
-const core=await loadActualBrowserFrameWasmCore();
 for(const seed of [1,7,0xfffffffe]){
  const seq=[seed];for(let i=0;i<90000;i++)seq.push(next(seq.at(-1)));
  const p={type:'matrix',seed,'random position x':1,'random position y':1,'random position z':1};

@@ -2144,7 +2144,7 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
     }
 
     std::vector<EvaluatedOccurrence> occs;
-    collectGeneratorOccurrencesFor(genId, occs, 0);
+    if (!collectGeneratorOccurrencesFor(genId, occs)) return baked;
     if (occs.empty()) return baked;
 
     HistoryEntry hist{};

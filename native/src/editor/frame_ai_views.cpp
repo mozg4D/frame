@@ -728,15 +728,19 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
 
     bus.registerCommand(
         {"diagnostics.replicas", "Report generator-expanded occurrences (Instance, Symmetry, Cloner) and mirror determinants",
-         {{"id", ArgType::EntityId, true}, {"limit", ArgType::Int, false}}},
+         {{"id", ArgType::EntityId, true}, {"limit", ArgType::Int, false}, {"offset", ArgType::Int, false}}},
         [&scene](const CommandArgs& args) -> CommandResult {
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
             const auto* requested = CommandBus::getArg<i64>(args, "limit");
             const i64 limit = requested ? *requested : 64;
+            const auto* start = CommandBus::getArg<i64>(args, "offset");
+            const i64 offset = start ? *start : 0;
+            if (offset < 0 || offset > UINT32_MAX) return {false, "Replica offset is outside the placement range"};
             if (limit < 0 || limit > 1000) return {false, "Replica limit must be in 0..1000"};
             std::vector<EvaluatedOccurrence> allOccs;
-            scene.collectEvaluatedOccurrences(allOccs, true);
+            if (!scene.collectEvaluatedOccurrences(allOccs, true))
+                return {false, "Could not expand the generator graph within available memory and viewport IDs"};
             const Mat4d inverse = Mat4d::inverseAffine(scene.worldTransforms()[scene.toDense(id)]);
             std::ostringstream oss;
             oss.precision(17);
@@ -755,8 +759,9 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 ++scopedCount;
                 if (o.world.determinant3x3() < 0.0) ++mirrored;
                 if (o.ownerId != id || o.sourceId == id) continue;
-                if (++copies > limit) continue;
-                if (copies != 1) oss << ',';
+                ++copies;
+                if (copies <= offset || copies > offset + limit) continue;
+                if (copies != offset + 1) oss << ',';
                 oss << "{\"source\":\"" << scene.guids()[scene.toDense(o.sourceId)].toHex() << "\",\"matrix\":";
                 matrix(Mat4d::mulAffine(inverse, o.world));
                 oss << ",\"worldMatrix\":";

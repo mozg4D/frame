@@ -420,7 +420,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 if (extractJsonNumberField(pj, "random scale x", nv)) { cp.randomScale.x = std::clamp(nv, 0.0, 99.9); changed = true; }
                 if (extractJsonNumberField(pj, "random scale y", nv)) { cp.randomScale.y = std::clamp(nv, 0.0, 99.9); changed = true; }
                 if (extractJsonNumberField(pj, "random scale z", nv)) { cp.randomScale.z = std::clamp(nv, 0.0, 99.9); changed = true; }
-                if (extractJsonNumberField(pj, "step", nv))   { cp.splineStep = std::max(1e-6, nv * kMmToM); changed = true; }
+                if (extractJsonNumberField(pj, "step", nv))   { cp.splineStep = std::max(kClonerMinStep, nv * kMmToM); changed = true; }
                 if (extractJsonNumberField(pj, "offset", nv)) { cp.splineOffset = nv * kMmToM; changed = true; }
                 if (extractJsonStringField(pj, "align", sv))  { cp.splineAlignTangent = (toLowerCopy(sv) == "tangent"); changed = true; }
                 if (extractJsonBoolField(pj, "align", bv))    { cp.alignToCircle = bv; changed = true; }

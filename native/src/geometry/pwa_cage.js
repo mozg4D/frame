@@ -12,9 +12,30 @@ function structuredClone(value) {
 }
 // The bridge only transports bare cages. Generator options arrive separately.
 const definitions = {spline: [null, null, {}]}, defaults = () => ({});
+const kernel = FrameSplineKernel(frameCubicNumber);
+const FrameSpline = {K: () => kernel};
+
+// Transfer the exact PWA alias order and triangle ranges to the DX12 host.
+// The host performs all curved interior evaluation on its compute queue.
+function desktopPatchBuffers(data, vertices, edges, virtual, cells, tasks, aliasCount, indices, ranges,
+                             pairs, boundaryCount, edgeVert, divisions, sampleEdge) {
+  const controls = new Float32Array(4 * vertices.length);
+  const handles = new Float32Array(8 * (edges.length + virtual.length));
+  packFastPatchControls(data, vertices, edges.concat(virtual), controls, handles);
+  const boundary = new Float32Array(3 * boundaryCount);
+  for (let i = 0; i < vertices.length; ++i) boundary.set(data.vertices[vertices[i]], 3*i);
+  for (let i = 0; i < edges.length; ++i) {
+    if (divisions[i] === 1) continue;
+    const knots = sampleEdge(edges[i]);
+    for (let j = 1; j < divisions[i]; ++j) boundary.set(knots[j].position, 3*edgeVert(i, false, j));
+  }
+  return [controls.buffer, handles.buffer, Uint32Array.from(cells).buffer, tasks.buffer,
+    Uint32Array.from(indices).buffer, Uint32Array.from(ranges.flat()).buffer, pairs.buffer, boundary.buffer,
+    Uint32Array.of(aliasCount).buffer];
+}
+
 function createPwaCageAdapter() {
   const codec = createFrameSplineCodec(['spline']);
-  const kernel = FrameSplineKernel(frameCubicNumber);
   function scaleCage(data, scale) {
     function scalePoint(p) { for (let i = 0; i < 3; ++i) p[i] *= scale; }
     for (const p of Object.values(data.vertices)) scalePoint(p);
@@ -23,6 +44,11 @@ function createPwaCageAdapter() {
     return data;
   }
   return function construct(type, settings, axisBuffer, buffers) {
+    if (type === 'cad-plan') {
+      const data = scaleCage(codec.decode(new Uint8Array(settings)).data, 1000);
+      const cells = data.sourceCells?.length ? {fills:data.sourceCells} : kernel.buildSplineSurface.resolve(data);
+      return compileFastPatchTopology(data, cells, {mode:'cad', lodScale:axisBuffer});
+    }
     if (!buffers) {
       const profile = kernel.primitive(type, settings);
       return codec.encode({type:'spline', params:{}, data:scaleCage(profile, .001)}).buffer;

@@ -2,6 +2,26 @@
 
 namespace frame {
 
+std::optional<std::pair<u64,u64>> clonerPathIndices(f64 length, f64 step, f64 offset, bool closed) {
+    if (!std::isfinite(length) || !std::isfinite(step) || !std::isfinite(offset) ||
+        length <= 0 || step <= 0) return {};
+    const f64 nominal = std::max(1.0, std::floor(length / step + 1e-10) + (closed ? 0 : 1));
+    if (nominal > 9007199254740991.0) return {};
+    const auto count = static_cast<u64>(nominal);
+    if (closed) return std::pair<u64,u64>{0, count};
+    auto boundary = [&](bool end) {
+        u64 lo = 0, hi = count;
+        while (lo < hi) {
+            const u64 mid = lo + (hi - lo) / 2;
+            const f64 d = static_cast<f64>(mid) * step + offset;
+            if (end ? d > length + 1e-9 : d >= 0.0) hi = mid;
+            else lo = mid + 1;
+        }
+        return lo;
+    };
+    return std::pair{boundary(false), boundary(true)};
+}
+
 Mat4d placementFrame(Vec3d point, Vec3d direction, bool normalMode) {
     const f64 dl = length(direction);
     const Vec3d x = (dl > 1e-12) ? (direction * (1.0 / dl)) : Vec3d{1.0, 0.0, 0.0};

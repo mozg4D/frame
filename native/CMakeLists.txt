@@ -293,14 +293,24 @@ frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/
     ENTRY vsUiQuad PROFILE vs_6_6 OUTPUT_NAME ui_vs DEPENDS ${SLANG_SHARED_DEPS})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/ui_sdf.slang"
     ENTRY psUiQuad PROFILE ps_6_6 OUTPUT_NAME ui_ps DEPENDS ${SLANG_SHARED_DEPS})
+# Compile the same special CAD surface equations as the PWA.
+set(PATCH_SHARED "${CMAKE_CURRENT_BINARY_DIR}/generated/frame_revolution.slang"
+                 "${CMAKE_CURRENT_BINARY_DIR}/generated/frame_quad.slang"
+                 "${CMAKE_CURRENT_BINARY_DIR}/generated/frame_edge_exact.slang"
+                 "${CMAKE_CURRENT_BINARY_DIR}/generated/frame_grid.slang")
+add_custom_command(OUTPUT ${PATCH_SHARED}
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/pack_patch.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../index.html" "${CMAKE_CURRENT_BINARY_DIR}/generated"
+    DEPENDS cmake/pack_patch.py "${CMAKE_CURRENT_SOURCE_DIR}/../index.html"
+    VERBATIM)
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/spline_rmf_ribbon.slang"
-    ENTRY csPrepEdges PROFILE cs_6_6 OUTPUT_NAME rmf_prep_edges DEPENDS ${SLANG_SHARED_DEPS})
+    ENTRY csPrepEdges PROFILE cs_6_6 OUTPUT_NAME rmf_prep_edges DEPENDS ${SLANG_SHARED_DEPS} ${PATCH_SHARED})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/spline_rmf_ribbon.slang"
-    ENTRY csPrepCells PROFILE cs_6_6 OUTPUT_NAME rmf_prep_cells DEPENDS ${SLANG_SHARED_DEPS})
+    ENTRY csPrepCells PROFILE cs_6_6 OUTPUT_NAME rmf_prep_cells DEPENDS ${SLANG_SHARED_DEPS} ${PATCH_SHARED})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/spline_rmf_ribbon.slang"
-    ENTRY csEvalAliases PROFILE cs_6_6 OUTPUT_NAME rmf_eval_aliases DEPENDS ${SLANG_SHARED_DEPS})
+    ENTRY csEvalAliases PROFILE cs_6_6 OUTPUT_NAME rmf_eval_aliases DEPENDS ${SLANG_SHARED_DEPS} ${PATCH_SHARED})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/spline_rmf_ribbon.slang"
-    ENTRY csOrganicEval PROFILE cs_6_6 OUTPUT_NAME rmf_organic_eval DEPENDS ${SLANG_SHARED_DEPS})
+    ENTRY csOrganicEval PROFILE cs_6_6 OUTPUT_NAME rmf_organic_eval DEPENDS ${SLANG_SHARED_DEPS} ${PATCH_SHARED})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/quad_patch_gpu.slang"
     ENTRY csQuadRelax PROFILE cs_6_6 OUTPUT_NAME quad_patch_relax DEPENDS ${SLANG_SHARED_DEPS})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/quad_patch_gpu.slang"

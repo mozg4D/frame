@@ -13,81 +13,113 @@ void SceneStore::collectSubtreeMeshes(EntityId root,
                                       EntityId ownerOverride,
                                       u8 ownerFlagsOverride,
                                       std::vector<EvaluatedOccurrence>& out,
-                                      u32 depth,
+                                      const GeneratorPath* path,
                                       bool fromSymmetry,
                                       bool ignoreRootVisibility,
                                       bool requireMeshEnabled) const {
-    if (depth > 8 || !isAlive(root)) return;
-    const u32 slot = handles_.toDense(root);
-    if (!ignoreRootVisibility && (flags_[slot] & kEntityVisible) == 0 && ownerOverride != root) return;
-
-    const EntityKind k = kinds_[slot];
-    const bool meshEnabledOk = !requireMeshEnabled || ((flags_[slot] & kEntityEnabled) != 0);
-    const bool isRenderableSolid =
-        (((k == EntityKind::Mesh || k == EntityKind::StockAsset) && meshEnabledOk) ||
-         ((k == EntityKind::ParamSolid || k == EntityKind::Plant || k == EntityKind::SplinePatch ||
-           k == EntityKind::Extrude || k == EntityKind::Lathe || k == EntityKind::Sweep ||
-           k == EntityKind::Boolean || k == EntityKind::Unite || k == EntityKind::Spline) &&
-          (flags_[slot] & kEntityEnabled) != 0));
-    if (isRenderableSolid && meshIndices_[slot] != kInvalidU32) {
-        EvaluatedOccurrence occ{};
-        occ.ownerId              = ownerOverride.isValid() ? ownerOverride : root;
-        occ.sourceId             = root;
-        occ.symmetrySourceId     = fromSymmetry ? root : EntityId::invalid();
-        occ.world                = Mat4d::mulAffine(transformPrefix, worldTransforms_[slot]);
-        occ.sourceToOccurrence   = fromSymmetry ? transformPrefix : Mat4d::identity();
-        occ.meshIndex            = meshIndices_[slot];
-        occ.materialId           = effectiveMaterialId(root);
-        occ.localSphere          = localSpheres_[slot];
-        occ.colorRgba8           = colorRgba8_[slot];
-        occ.roughness8           = roughness8_[slot];
-        occ.metallic8            = metallic8_[slot];
-        occ.matType              = matTypes_[slot];
-        const u8 srcSelHover     = fromSymmetry ? static_cast<u8>(flags_[slot] & (kEntitySelected | kEntityHovered)) : 0u;
-        occ.flags                = static_cast<u8>((ownerFlagsOverride & (kEntityVisible | kEntitySelected | kEntityHovered | kEntityEnabled)) | srcSelHover | kEntityVisible);
-        occ.isSymmetryOccurrence = fromSymmetry;
-        out.push_back(occ);
-        if (k == EntityKind::Boolean || k == EntityKind::Unite) return; // Consumes operand children!
-    } else if ((k == EntityKind::Instance || k == EntityKind::Symmetry || k == EntityKind::Cloner) &&
-               (flags_[slot] & kEntityEnabled) != 0) {
-        std::vector<EvaluatedOccurrence> nested;
-        collectGeneratorOccurrencesFor(root, nested, depth + 1);
-        for (auto& no : nested) {
-            no.world = Mat4d::mulAffine(transformPrefix, no.world);
-            if (fromSymmetry) {
-                if (k == EntityKind::Symmetry && no.isSymmetryOccurrence) {
-                    // Nested Symmetry: compose reflection maps and preserve authored leaf source!
-                    no.sourceToOccurrence = Mat4d::mulAffine(transformPrefix, no.sourceToOccurrence);
-                } else {
-                    // Instance or Cloner inside Symmetry: stop at Instance/Cloner owner!
-                    no.isSymmetryOccurrence = true;
-                    no.symmetrySourceId     = root;
-                    no.sourceToOccurrence   = transformPrefix;
-                }
-            } else {
-                no.isSymmetryOccurrence = false;
-                no.symmetrySourceId     = EntityId::invalid();
-                no.sourceToOccurrence   = Mat4d::identity();
-            }
-            if (ownerOverride.isValid()) {
-                no.ownerId = ownerOverride;
-                const u8 symSel = no.isSymmetryOccurrence ? static_cast<u8>(no.flags & (kEntitySelected | kEntityHovered)) : 0u;
-                no.flags   = static_cast<u8>((ownerFlagsOverride & (kEntitySelected | kEntityHovered)) | symSel | kEntityVisible | kEntityEnabled);
-            }
-            out.push_back(no);
+    if (!isAlive(root)) return;
+    // Hierarchy depth is independent of generator dependencies. Walk ordinary
+    // subtrees iteratively in browser order and detect cycles on generator edges.
+    const EntityId start = root;
+    std::vector<EntityId> pending;
+    do {
+        if (!pending.empty()) {
+            root = pending.back();
+            pending.pop_back();
         }
-        return; // Nested generator already consumed its own children
-    }
+        const u32 slot = handles_.toDense(root);
+        if (!(ignoreRootVisibility && root == start) && (flags_[slot] & kEntityVisible) == 0 && ownerOverride != root) continue;
 
-    for (u32 child : childSlotsOf(slot)) {
-        collectSubtreeMeshes(entityIds_[child], transformPrefix, ownerOverride, ownerFlagsOverride, out, depth + 1, fromSymmetry, false, requireMeshEnabled);
-    }
+        const EntityKind k = kinds_[slot];
+        const bool meshEnabledOk = !requireMeshEnabled || ((flags_[slot] & kEntityEnabled) != 0);
+        const bool isRenderableSolid =
+            (((k == EntityKind::Mesh || k == EntityKind::StockAsset) && meshEnabledOk) ||
+             ((k == EntityKind::ParamSolid || k == EntityKind::Plant || k == EntityKind::SplinePatch ||
+               k == EntityKind::Extrude || k == EntityKind::Lathe || k == EntityKind::Sweep ||
+               k == EntityKind::Boolean || k == EntityKind::Unite || k == EntityKind::Spline) &&
+              (flags_[slot] & kEntityEnabled) != 0));
+        if (isRenderableSolid && meshIndices_[slot] != kInvalidU32) {
+            EvaluatedOccurrence occ{};
+            occ.ownerId              = ownerOverride.isValid() ? ownerOverride : root;
+            occ.sourceId             = root;
+            occ.symmetrySourceId     = fromSymmetry ? root : EntityId::invalid();
+            occ.world                = Mat4d::mulAffine(transformPrefix, worldTransforms_[slot]);
+            occ.sourceToOccurrence   = fromSymmetry ? transformPrefix : Mat4d::identity();
+            occ.meshIndex            = meshIndices_[slot];
+            occ.materialId           = effectiveMaterialId(root);
+            occ.localSphere          = localSpheres_[slot];
+            occ.colorRgba8           = colorRgba8_[slot];
+            occ.roughness8           = roughness8_[slot];
+            occ.metallic8            = metallic8_[slot];
+            occ.matType              = matTypes_[slot];
+            const u8 srcSelHover     = fromSymmetry ? static_cast<u8>(flags_[slot] & (kEntitySelected | kEntityHovered)) : 0u;
+            occ.flags                = static_cast<u8>((ownerFlagsOverride & (kEntityVisible | kEntitySelected | kEntityHovered | kEntityEnabled)) | srcSelHover | kEntityVisible);
+            occ.isSymmetryOccurrence = fromSymmetry;
+            out.push_back(occ);
+            if (k == EntityKind::Boolean || k == EntityKind::Unite) continue; // Consumes operand children!
+        } else if ((k == EntityKind::Instance || k == EntityKind::Symmetry || k == EntityKind::Cloner) &&
+                   (flags_[slot] & kEntityEnabled) != 0) {
+            std::vector<EvaluatedOccurrence> nested;
+            if (!path) {
+                if (!collectGeneratorOccurrencesFor(root, nested)) return;
+            } else {
+                for (auto* node = path; node; node = node->parent) {
+                    if (node->id == root) { path->ok = false; return; }
+                }
+                expandGenerator(root, nested, {root, path, path->ok});
+                if (!path->ok) return;
+            }
+            for (auto& no : nested) {
+                no.world = Mat4d::mulAffine(transformPrefix, no.world);
+                if (fromSymmetry) {
+                    if (k == EntityKind::Symmetry && no.isSymmetryOccurrence) {
+                        // Nested Symmetry: compose reflection maps and preserve authored leaf source!
+                        no.sourceToOccurrence = Mat4d::mulAffine(transformPrefix, no.sourceToOccurrence);
+                    } else {
+                        // Instance or Cloner inside Symmetry: stop at Instance/Cloner owner!
+                        no.isSymmetryOccurrence = true;
+                        no.symmetrySourceId     = root;
+                        no.sourceToOccurrence   = transformPrefix;
+                    }
+                } else {
+                    no.isSymmetryOccurrence = false;
+                    no.symmetrySourceId     = EntityId::invalid();
+                    no.sourceToOccurrence   = Mat4d::identity();
+                }
+                if (ownerOverride.isValid()) {
+                    no.ownerId = ownerOverride;
+                    const u8 symSel = no.isSymmetryOccurrence ? static_cast<u8>(no.flags & (kEntitySelected | kEntityHovered)) : 0u;
+                    no.flags   = static_cast<u8>((ownerFlagsOverride & (kEntitySelected | kEntityHovered)) | symSel | kEntityVisible | kEntityEnabled);
+                }
+                out.push_back(no);
+            }
+            continue; // Nested generator already consumed its own children
+        }
+
+        const auto children = childSlotsOf(slot);
+        for (size_t j = children.size(); j > 0; --j) pending.push_back(entityIds_[children[j - 1]]);
+    } while (!pending.empty());
 }
 
-void SceneStore::collectGeneratorOccurrencesFor(EntityId genId,
-                                                std::vector<EvaluatedOccurrence>& outOccurrences,
-                                                u32 depth) const {
-    if (depth > 8 || !isAlive(genId)) return;
+bool SceneStore::collectGeneratorOccurrencesFor(EntityId genId, std::vector<EvaluatedOccurrence>& out) const {
+    const auto before = out.size();
+    bool ok = true;
+#ifdef __cpp_exceptions
+    try {
+#endif
+        expandGenerator(genId, out, {genId, nullptr, ok});
+#ifdef __cpp_exceptions
+    } catch (const std::bad_alloc&) {
+        ok = false;
+    }
+#endif
+    if (!ok) out.resize(before);
+    return ok;
+}
+
+void SceneStore::expandGenerator(EntityId genId, std::vector<EvaluatedOccurrence>& outOccurrences,
+                                 const GeneratorPath& path) const {
+    if (!isAlive(genId)) return;
     const u32 gSlot = handles_.toDense(genId);
     if ((flags_[gSlot] & kEntityVisible) == 0 || (flags_[gSlot] & kEntityEnabled) == 0) return;
 
@@ -126,7 +158,7 @@ void SceneStore::collectGeneratorOccurrencesFor(EntityId genId,
         const size_t beforeCount = outOccurrences.size();
         // Frame contract (AGENTS.md): Referenced root visibility is independent of Instance visibility;
         // hidden descendant groups still prune their subtree.
-        collectSubtreeMeshes(src, prefix, genId, ownerFlags, outOccurrences, depth + 1, false, true);
+        collectSubtreeMeshes(src, prefix, genId, ownerFlags, outOccurrences, &path, false, true);
         // Frame contract: Instance's own material overrides untagged source occurrences
         const u32 ownMat = effectiveMaterialId(genId);
         if (ownMat != kInvalidU32) {
@@ -169,7 +201,7 @@ void SceneStore::collectGeneratorOccurrencesFor(EntityId genId,
                                  ? Mat4d::identity()
                                  : Mat4d::mulAffine(genWorld, Mat4d::mulAffine(symLocals[si], invGenW));
             for (u32 child : kids) {
-                collectSubtreeMeshes(entityIds_[child], mw, genId, ownerFlags, outOccurrences, depth + 1, true);
+                collectSubtreeMeshes(entityIds_[child], mw, genId, ownerFlags, outOccurrences, &path, true);
             }
         }
         return;
@@ -183,7 +215,12 @@ void SceneStore::collectGeneratorOccurrencesFor(EntityId genId,
 
         // Regular distributions are evaluated directly into the output instead
         // of allocating a 128-byte matrix buffer for every generated copy.
-        constexpr u64 kMaxEvalClones = 250000ull;
+        // Match the PWA's 32-bit placement indices. Reject a whole expansion
+        // on overflow or allocation failure instead of publishing a prefix.
+        auto fits = [&](u64 count, size_t bytes) {
+            if (count > UINT32_MAX || count > SIZE_MAX / bytes) return false;
+            return !availableOccurrenceBytes || count * bytes <= availableOccurrenceBytes();
+        };
         std::vector<Mat4d> cloneLocals;
         u32 cloneCount = 0;
         bool surfaceLocals = false;
@@ -191,10 +228,11 @@ void SceneStore::collectGeneratorOccurrencesFor(EntityId genId,
             const u32 gridX = std::max(cp->countX, 1u);
             const u32 gridY = std::max(cp->countY, 1u);
             const u32 gridZ = std::max(cp->countZ, 1u);
-            const u64 prodXY = std::min<u64>(static_cast<u64>(gridX) * static_cast<u64>(gridY), kMaxEvalClones);
-            cloneCount = static_cast<u32>(std::min<u64>(prodXY * static_cast<u64>(gridZ), kMaxEvalClones));
+            const u64 prodXY = u64(gridX) * gridY;
+            if (prodXY > UINT32_MAX / gridZ) { path.ok = false; return; }
+            cloneCount = static_cast<u32>(prodXY * gridZ);
         } else if (cp->mode == ClonerMode::Linear) {
-            cloneCount = static_cast<u32>(std::min<u64>(std::max(cp->countX, 1u), kMaxEvalClones));
+            cloneCount = std::max(cp->countX, 1u);
         } else if (cp->mode == ClonerMode::Surface && cp->targetGuid.isValid()) {
             surfaceLocals = true;
             // Supports Spline/ParamSpline (step/offset/align) AND Mesh/Generator/Group targets!
@@ -209,11 +247,10 @@ void SceneStore::collectGeneratorOccurrencesFor(EntityId genId,
                         std::vector<spline_edit::SampledPolyline> pls;
                         spline_edit::extractOrderedPolylines(tsd->cage, 24u, pls);
                         const Mat4d toGen = Mat4d::mulAffine(invGenW, worldTransforms_[tSlot]);
-                        const f64 step = std::max(cp->splineStep, 1e-6);
+                        const f64 step = std::max(cp->splineStep, kClonerMinStep);
                         const f64 offset = cp->splineOffset;
-                        const size_t maxClones = static_cast<size_t>(kMaxEvalClones);
                         for (const auto& pl : pls) {
-                            if (pl.points.size() < 2u || cloneLocals.size() >= maxClones) continue;
+                            if (pl.points.size() < 2u) continue;
                             std::vector<Vec3d> pts;
                             pts.reserve(pl.points.size());
                             for (const auto& lp : pl.points) {
@@ -245,35 +282,18 @@ void SceneStore::collectGeneratorOccurrencesFor(EntityId genId,
                                     cloneLocals.push_back(placementFrame(p, dir, false));
                                 }
                             };
-                            // Exact PWA `frameClonerPathIndices` (index.html:74108)
-                            const i64 rawCount = std::max<i64>(1, static_cast<i64>(std::floor(totalLen / step + 1e-10)) + (pl.closed ? 0 : 1));
-                            if (pl.closed) {
-                                const size_t cnt = std::min<size_t>(maxClones - cloneLocals.size(), static_cast<size_t>(rawCount));
-                                for (size_t si = 0; si < cnt; ++si) {
-                                    f64 d = std::fmod(static_cast<f64>(si) * step + offset, totalLen);
-                                    if (d < 0.0) d += totalLen;
-                                    Vec3d p{}, t{};
-                                    evalAtDist(d, p, t);
-                                    pushSplineFrame(p, t);
-                                }
-                            } else {
-                                auto findBoundary = [&](auto&& pred) -> i64 {
-                                    i64 lo = 0, hi = rawCount;
-                                    while (lo < hi) {
-                                        const i64 mid = lo + (hi - lo) / 2;
-                                        if (pred(static_cast<f64>(mid) * step + offset)) hi = mid;
-                                        else lo = mid + 1;
-                                    }
-                                    return lo;
-                                };
-                                const i64 firstIdx = findBoundary([](f64 v) { return v >= 0.0; });
-                                const i64 endIdx   = findBoundary([totalLen](f64 v) { return v > totalLen + 1e-9; });
-                                for (i64 si = firstIdx; si < endIdx && cloneLocals.size() < maxClones; ++si) {
-                                    const f64 d = std::clamp(static_cast<f64>(si) * step + offset, 0.0, totalLen);
-                                    Vec3d p{}, t{};
-                                    evalAtDist(d, p, t);
-                                    pushSplineFrame(p, t);
-                                }
+                            const auto range = clonerPathIndices(totalLen * 1000.0, step * 1000.0, offset * 1000.0, pl.closed);
+                            if (!range || !fits(cloneLocals.size() + range->second - range->first,
+                                                sizeof(Mat4d) + sizeof(EvaluatedOccurrence))) {
+                                path.ok = false;
+                                return;
+                            }
+                            for (auto si = range->first; si < range->second; ++si) {
+                                f64 d = static_cast<f64>(si) * step + offset;
+                                if (pl.closed) d = std::fmod(std::fmod(d, totalLen) + totalLen, totalLen);
+                                Vec3d p{}, t{};
+                                evalAtDist(d, p, t);
+                                pushSplineFrame(p, t);
                             }
                         }
                     }
@@ -284,7 +304,7 @@ void SceneStore::collectGeneratorOccurrencesFor(EntityId genId,
                         targetRefs.push_back({meshIndices_[tSlot], worldTransforms_[tSlot], Mat4d::mulAffine(invGenW, worldTransforms_[tSlot])});
                     } else {
                         std::vector<EvaluatedOccurrence> tgtOccs;
-                        collectSubtreeMeshes(targetId, Mat4d::identity(), targetId, flags_[tSlot], tgtOccs, depth + 1, false);
+                        collectSubtreeMeshes(targetId, Mat4d::identity(), targetId, flags_[tSlot], tgtOccs, &path, false);
                         for (const auto& o : tgtOccs) {
                             if (o.meshIndex < surfaceClonerMeshes_.size() && surfaceClonerMeshes_[o.meshIndex].indices.size() >= 3) {
                                 targetRefs.push_back({o.meshIndex, o.world, Mat4d::mulAffine(invGenW, o.world)});
@@ -340,7 +360,12 @@ void SceneStore::collectGeneratorOccurrencesFor(EntityId genId,
                     };
 
                     if (!targetRefs.empty()) {
-                        const u32 maxClones = static_cast<u32>(std::min<u64>(std::max(cp->effectiveRadialOrObjectCount(), 1u), kMaxEvalClones));
+                        const u32 maxClones = std::max(cp->effectiveRadialOrObjectCount(), 1u);
+                        if ((cp->surfaceDistribution == 0 || cp->surfaceDistribution == 3) &&
+                            !fits(maxClones, sizeof(Mat4d) + sizeof(EvaluatedOccurrence) + 6 * sizeof(f64))) {
+                            path.ok = false;
+                            return;
+                        }
                         if (cp->surfaceDistribution == 1u) {
                             // Vertex mode: unique vertices across target meshes
                             std::unordered_set<u64> seenV;
@@ -443,7 +468,7 @@ void SceneStore::collectGeneratorOccurrencesFor(EntityId genId,
                                                         ? (cp->poissonRadius > 1e-5 ? cp->poissonRadius : std::sqrt((0.5 * totalArea) / std::max<f64>(2.0 * maxClones, 1.0)))
                                                         : 0.0;
                                 const f64 minDistSq = minDist * minDist;
-                                const u32 maxTrials = isPoisson ? std::min<u32>(maxClones * 12u, 200000u) : maxClones;
+                                const u64 maxTrials = isPoisson ? u64(maxClones) * 12u : maxClones;
                                 std::vector<Vec3d> acceptedPts;
                                 if (isPoisson) acceptedPts.reserve(maxClones);
                                 cloneLocals.reserve(maxClones);
@@ -452,7 +477,7 @@ void SceneStore::collectGeneratorOccurrencesFor(EntityId genId,
                                     lcgSeed = lcgSeed * 1664525u + 1013904223u;
                                     return static_cast<f64>(lcgSeed) / 4294967296.0;
                                 };
-                                for (u32 trial = 0; trial < maxTrials && cloneLocals.size() < maxClones; ++trial) {
+                                for (u64 trial = 0; trial < maxTrials && cloneLocals.size() < maxClones; ++trial) {
                                     const f64 rArea = nextRand01() * totalArea;
                                     size_t lo = 0u, hi = tris.size() - 1u;
                                     while (lo < hi) {
@@ -491,37 +516,63 @@ void SceneStore::collectGeneratorOccurrencesFor(EntityId genId,
                 }
             }
         } else { // Radial
-            cloneCount = static_cast<u32>(std::min<u64>(std::max(cp->effectiveRadialOrObjectCount(), 1u), kMaxEvalClones));
+            cloneCount = std::max(cp->effectiveRadialOrObjectCount(), 1u);
         }
         if (surfaceLocals) cloneCount = static_cast<u32>(cloneLocals.size());
 
-        // Precompute pivot-cancelling world-offset translation for each top-level child family
-        // Keep the authored world rotation and scale when cancelling the world pivot.
-        std::vector<Mat4d> familyPivotCancel(kids.size());
-        for (size_t ki = 0; ki < kids.size(); ++ki) {
-            const u32 sSlot = kids[ki];
-            const Vec3d pivotLocal = localPivots_[sSlot].translationVec();
-            const Vec3d pivotWorld = worldTransforms_[sSlot].transformPoint(pivotLocal);
-            familyPivotCancel[ki] = Mat4d::translation({-pivotWorld.x, -pivotWorld.y, -pivotWorld.z});
+        if (!cloneCount || !path.ok) return;
+        // Resolve each family once. Empty families consume no placements.
+        // The PWA batches all placements of a leaf before advancing to the next.
+        struct Family { size_t begin, end; };
+        std::vector<Family> families;
+        std::vector<EvaluatedOccurrence> leaves;
+        for (const u32 slot : kids) {
+            if (!(flags_[slot] & kEntityEnabled)) continue;
+            const size_t begin = leaves.size();
+            const Vec3d pivot = worldTransforms_[slot].transformPoint(localPivots_[slot].translationVec());
+            collectSubtreeMeshes(entityIds_[slot], Mat4d::translation(pivot * -1.0), genId, ownerFlags,
+                                 leaves, &path, false, true);
+            if (!path.ok) return;
+            if (leaves.size() != begin) families.push_back({begin, leaves.size()});
+            if (families.size() == cloneCount) break;
         }
-
-        ClonerPlacements placements(*cp, cloneCount);
-        for (u32 i = 0; i < cloneCount; ++i) {
-            const Mat4d localM = placements.next(surfaceLocals ? &cloneLocals[i] : nullptr);
-            const size_t famIdx = static_cast<size_t>(i) % kids.size();
-            const EntityId src = entityIds_[kids[famIdx]];
-            const Mat4d cloneWorld = Mat4d::mulAffine(genWorld, localM);
-            const Mat4d prefix = Mat4d::mulAffine(cloneWorld, familyPivotCancel[famIdx]);
-            collectSubtreeMeshes(src, prefix, genId, ownerFlags, outOccurrences, depth + 1);
+        if (families.empty()) return;
+        const auto stride = static_cast<u32>(families.size());
+        u64 total = outOccurrences.size();
+        for (u32 i = 0; i < stride; ++i) {
+            const u32 n = 1 + (cloneCount - 1 - i) / stride;
+            const auto& family = families[i];
+            if (family.end - family.begin > (UINT32_MAX - total) / n) { path.ok = false; return; }
+            total += (family.end - family.begin) * n;
+        }
+        if (total > outOccurrences.capacity()) {
+            if (total > outOccurrences.max_size() || !fits(total, sizeof(EvaluatedOccurrence) + sizeof(GpuInstanceData))) {
+                path.ok = false;
+                return;
+            }
+            outOccurrences.reserve(static_cast<size_t>(total));
+        }
+        for (u32 first = 0; first < stride; ++first) {
+            const auto& family = families[first];
+            for (size_t j = family.begin; j < family.end; ++j) {
+                auto occ = leaves[j];
+                ClonerPlacements placements(*cp, cloneCount, first, stride);
+                for (u64 i = first; i < cloneCount; i += stride) {
+                    const auto local = placements.next(surfaceLocals ? &cloneLocals[i] : nullptr);
+                    occ.world = Mat4d::mulAffine(genWorld, Mat4d::mulAffine(local, leaves[j].world));
+                    outOccurrences.push_back(occ);
+                }
+            }
         }
     }
 }
 
-void SceneStore::collectEvaluatedOccurrences(std::vector<EvaluatedOccurrence>& outOccurrences,
+bool SceneStore::collectEvaluatedOccurrences(std::vector<EvaluatedOccurrence>& outOccurrences,
                                              bool includeSuppressedSelectedSources) const {
     outOccurrences.clear();
     const u32 n = count();
-    if (n == 0) return;
+    if (n == 0) return true;
+    bool complete = true;
 
     // Identify entities consumed by an active visible Symmetry, Cloner, Boolean, or Unite ancestor
     std::vector<u8> consumed(n, 0);
@@ -569,9 +620,10 @@ void SceneStore::collectEvaluatedOccurrences(std::vector<EvaluatedOccurrence>& o
             outOccurrences.push_back(occ);
         } else if ((k == EntityKind::Instance || k == EntityKind::Symmetry || k == EntityKind::Cloner) &&
                    (flags_[i] & kEntityEnabled) != 0 && !consumed[i]) {
-            collectGeneratorOccurrencesFor(entityIds_[i], outOccurrences, 0);
+            if (!collectGeneratorOccurrencesFor(entityIds_[i], outOccurrences)) complete = false;
         }
     }
+    return complete;
 }
 
 void SceneStore::collectGpuLights(std::vector<GpuSceneLight>& outLights) const {
