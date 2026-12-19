@@ -423,6 +423,8 @@ if(TARGET frame_bundle_gen)
 endif()
 if(TARGET frame_modules_gen)
     add_dependencies(frame_native frame_modules_gen)
+    # Reattach export resources even when only the shell or WASM changed.
+    set_property(TARGET frame_native APPEND PROPERTY LINK_DEPENDS "${FRAME_MODULES_BIN}")
     # Non-incremental link keeps POST_BUILD PE overlay attachment cleanly idempotent without LNK incremental warnings.
     target_link_options(frame_native PRIVATE /INCREMENTAL:NO)
     add_custom_command(TARGET frame_native POST_BUILD

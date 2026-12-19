@@ -245,6 +245,9 @@ bool exportSceneToHash(const SceneStore& scene,
 // Helper: convert Frame material HSL (h:0..360, s:0..100, l:0..100) to RGBA8 color
 u32 frameHslToRgba8(f64 hDeg, f64 sPct, f64 lPct, f64 opacityPct = 0.0);
 
+// API data and embedded binary resources use standard padded Base64.
+std::string encodeBase64(std::span<const u8> bytes);
+
 // Share links use canonical unpadded base64url(gzip(HASH)) under #scene=v1.
 // Import validates the fragment-local version, alphabet/pad bits and gzip header
 // before replacing the scene; limits are 16 MiB packed and 512 MiB decoded.

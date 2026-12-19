@@ -65,7 +65,7 @@ const LANDMARKS = [
   ['loadHashMeshes / saveHash / loadHash', /\basync\s+function\s+loadHashMeshes\s*\(/, 'Streaming binary HASH & multi-format importers'],
   ['installSplineSurface / installFastPatch', /\basync\s+function\s+installSplineSurface\s*\(/, 'GPU CAD RMF-Ribbon & Organic fast-patch builder'],
   ['objectRelativeFrame / spline displays', /\bfunction\s+objectRelativeFrame\s*\(/, 'Lowest-common-ancestor frames & cage strokes'],
-  ['FramePolygonKernel', /\bfunction\s+FramePolygonKernel\s*\(/, 'Mesh Line Cut, Loop, Close Hole, Bridge & weld'],
+  ['runWasmPolygonKernel', /\bfunction\s+runWasmPolygonKernel\s*\(/, 'Mesh Line Cut, Loop, Close Hole, Bridge & weld'],
   ['createFrameCollaboration / initializeFrameAI', /\bfunction\s+createFrameCollaboration\s*\(/, 'Advisory collab & window.frameAI / WebMCP tools'],
 ];
 

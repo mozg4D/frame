@@ -1,0 +1,249 @@
+// Compare the actual shipping hosts. Source identity catches stale builds,
+// while behavioral tests exercise both adapters and the native scene graph.
+import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
+import {spawnSync} from 'node:child_process';
+import {existsSync} from 'node:fs';
+import {mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join, resolve} from 'node:path';
+import {pathToFileURL} from 'node:url';
+import {gunzipSync} from 'node:zlib';
+import {launch, ready} from '../tools/browser.mjs';
+import {connectNativeBridge, option, repoRoot} from './native-test-harness.mjs';
+import {compareGeneratorCages} from './generator-cage-parity.mjs';
+
+const executable = resolve(repoRoot, option('binary','Frame.exe'));
+const digest = bytes => createHash('sha256').update(bytes).digest('base64');
+const html = await readFile(join(repoRoot,'index.html'));
+const wasm = await readFile(join(repoRoot,'wasm/frame-core.wasm'));
+assert.ok(html.includes('<meta name="frame-wasm" content="sha256-'+digest(wasm)+'">'), 'Shell requires a different WASM file');
+
+function sourceId() {
+  const local = join(repoRoot,'native/.toolchain/cmake/bin/cmake.exe');
+  const check = spawnSync(existsSync(local) ? local : 'cmake', ['-P','native/cmake/CoreId.cmake'], {cwd:repoRoot,encoding:'utf8'});
+  assert.equal(check.status,0,check.error?.message||check.stderr);
+  const id = check.stderr.trim();
+  assert.match(id,/^[a-f0-9]{64}$/);
+  return id;
+}
+
+// Read the web-exporter block in the attached FRMP directory. Checking the
+// loose files alone would let a stale standalone HTML exporter pass.
+function checkExporter(exe) {
+  const footer = exe.length-64;
+  const u64 = at => Number(exe.readBigUInt64LE(at));
+  const u32 = at => exe.readUInt32LE(at);
+  assert.equal(exe.toString('ascii',footer,footer+8),'FRMP0001');
+  const base = u64(footer+8), dir = base+u64(footer+24);
+  assert.ok(exe.subarray(0,base).includes(id),'EXE does not contain the current source ID');
+  assert.equal(dir+u64(footer+32),footer);
+  assert.equal(exe.toString('ascii',dir,dir+4),'FRMD');
+  let cursor = dir+24, exporter;
+  for(let i=0; i<u32(dir+12); ++i) {
+    const next = cursor+32+u32(cursor);
+    if(exe.toString('utf8',cursor+32,next)==='web-exporter')
+      exporter = {offset:base+u64(cursor+8), first:u32(cursor+24), count:u32(cursor+28)};
+    cursor=next;
+  }
+  assert.ok(exporter,'EXE has no web-exporter');
+  const expected = new Map([['index.html',html],['wasm/frame-core.wasm',wasm]]);
+  for(let i=0; i<u32(dir+16); ++i) {
+    const next = cursor+40+u32(cursor), name = exe.toString('utf8',cursor+40,next);
+    if(i>=exporter.first && i<exporter.first+exporter.count && expected.has(name)) {
+      const offset=exporter.offset+u64(cursor+8);
+      const data=exe.subarray(offset,offset+u64(cursor+16));
+      assert.ok(expected.get(name).equals(u32(cursor+4)&1 ? gunzipSync(data) : data), 'Stale EXE resource '+name);
+      expected.delete(name);
+    }
+    cursor=next;
+  }
+  assert.equal(expected.size,0,'Missing EXE resources');
+}
+
+const cases = [
+  ['default',27,{}],
+  ['grid',260,{type:'matrix','count x':2,'count y':65,'count z':2,'spacing x':80,'spacing y':0.5,'spacing z':-13,
+    seed:0,'random position y':15,'random angle x':525,'random scale x':12}],
+  ['arc',13,{type:'radial',count:13,angle:137,radius:123,'random angle x':31,'random angle z':22,
+    'uniform scale':false,'random scale x':30,'random scale y':4,'random scale z':18,'random position x':25,seed:129}],
+  ['reverse',7,{type:'radial',count:7,angle:-360,radius:0.25,seed:4294967294,'random position z':0.0000001}]
+];
+
+async function inspect(call,id,count) {
+  const result=await call('diagnostics.replicas',{id,limit:1000});
+  assert.equal(result.count,count);
+  assert.equal(result.copies.length,count);
+  assert.equal((await call('diagnostics.replicas',{id,limit:1})).copies.length,1);
+  return result.copies;
+}
+
+async function build(call,params,count) {
+  await call('scene.new');
+  const cube=await call('scene.create',{type:'cube'});
+  const cloner=await call('scene.create',{type:'cloner',inputs:[cube.hash],params});
+  return {id:cloner.hash,copies:await inspect(call,cloner.hash,count)};
+}
+
+function compare(label, web, desktop) {
+  assert.equal(web.length,desktop.length);
+  let max=0;
+  for(let i=0;i<web.length;++i)for(const key of ['matrix','worldMatrix']) {
+    const a=web[i][key], b=desktop[i][key];
+    assert.equal(a.length,16);assert.equal(b.length,16);
+    for(let j=0;j<16;++j) {
+      const delta=Math.abs(a[j]-b[j]);
+      assert.ok(delta<1e-9,label+' '+key+' '+i+'['+j+'] '+a[j]+' vs '+b[j]);
+      max=Math.max(max,delta);
+    }
+  }
+  console.log('PASS',label,web.length,'placements, max element delta',max);
+}
+
+async function simulation(call) {
+  await call('scene.new');
+  const {hash:id}=await call('scene.create',{type:'square'});
+  await call('scene.convert',{id});
+  await call('physics.configure',{id,enabled:true,defaultMass:2,gravity:[50,-9810,20],damping:.04,substeps:8});
+  await call('physics.step',{id,steps:7});
+  return (await call('spline.inspect',{id})).data.vertices;
+}
+
+async function plant(call,type) {
+  await call('scene.new');
+  const params={type,seed:37,growth:80,'day of year':111};
+  const {hash:id}=await call('scene.create',{type:'tree',params});
+  return call('diagnostics.mesh',{id});
+}
+
+async function edit(call) {
+  await call('scene.new');
+  const {hash:id}=await call('mesh.create',{vertices:[0,0,0,10,0,0,0,10,0,0,0,10],indices:[0,2,1,0,1,3,0,3,2,1,2,3]});
+  await call('mesh.edit',{id,op:'delete',mode:'polygon',faces:[1,3],useSelection:false});
+  for(const [action,expected] of [[null,2],['undo',4],['redo',2]]) {
+    if(action)await call('edit.history',{action});
+    const info=await call('mesh.inspect',{id,topology:true});
+    assert.equal(info.triangleCount??info.triangles,expected);
+  }
+}
+
+async function playerCheck(session,web,id) {
+  const dir=await mkdtemp(join(tmpdir(),'frame-pair-'));
+  const player=await session.context.newPage();
+  try {
+    const output=await web('scene.export',{format:'html',includeData:true});
+    const path=join(dir,'player.html');
+    await writeFile(path,Buffer.from(output.base64,'base64'));
+    const requests=[];
+    await player.route(/^https?:/,route=>{requests.push(route.request().url());return route.abort();});
+    await player.goto(pathToFileURL(path).href);
+    await player.waitForFunction(()=>globalThis.frameHTMLPlayer&&globalThis.frameEngine?.ready!=null);
+    const state=await player.evaluate(async()=>{
+      await frameEngine.ready;
+      return {id:frameWasm.coreSourceId,placements:frameWasm.diagnostics().stats.clonerPlacements};
+    });
+    assert.equal(state.id,id);
+    assert.ok(state.placements>0);
+    assert.deepEqual(requests,[]);
+    console.log('PASS offline HTML Player',state.placements,'placements');
+  } finally {
+    await player.close();
+    await rm(dir,{recursive:true,force:true});
+  }
+}
+
+async function checkStaleCore(session) {
+  // A valid custom section changes the digest without breaking the module.
+  const altered=Buffer.concat([wasm,Buffer.from([0,2,1,120])]);
+  assert.ok(WebAssembly.validate(altered));
+  const context=await session.browser.newContext({serviceWorkers:'block'});
+  try {
+    const page=await context.newPage();
+    let served=false;
+    await page.route('**/wasm/frame-core.wasm',route=>{
+      served=true;
+      return route.fulfill({body:altered,contentType:'application/wasm'});
+    });
+    await page.goto(session.url+'/index.html');
+    await page.waitForFunction(()=>['error','true'].includes(document.querySelector('#frame-engine-canvas').dataset.ready));
+    assert.ok(served);
+    assert.equal(await page.evaluate(()=>document.querySelector('#frame-engine-canvas').dataset.ready),'error');
+    assert.equal(await page.evaluate(()=>frameWasm.isReady()),false);
+    console.log('PASS startup rejects a valid WASM module with a mismatched digest');
+  } finally {await context.close();}
+}
+
+const id=sourceId();
+checkExporter(await readFile(executable));
+if(process.argv.includes('--artifacts-only')) {
+  const {loadActualBrowserFrameWasmCore}=await import('./wasm-browser-core.mjs');
+  const core=await loadActualBrowserFrameWasmCore();
+  assert.equal(core.coreSourceId,id,'WASM was built from different sources');
+  console.log('PASS source and packaged file checks',id,'(no desktop or GPU execution)');
+  process.exit(0);
+}
+const session=await launch({headless:true});
+let api;
+try {
+  await ready(session.page);
+  const adapter=await session.page.evaluate(()=>{
+    const info=frameEngine.renderer.device.adapterInfo;
+    return {vendor:info.vendor,description:info.description,fallback:info.isFallbackAdapter,dpr:devicePixelRatio};
+  });
+  assert.ok(adapter.vendor&&!adapter.fallback&&!/swiftshader|llvmpipe|software/i.test(JSON.stringify(adapter)));
+  api=await connectNativeBridge({executable,mode:'desktop',onDiagnostic:line=>{if(line.includes('[DX12] Adapter:'))console.log(line);}});
+  const web=(name,args={})=>session.page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]);
+  const native=(name,args={})=>api.call(name,args);
+  const start=await web('diagnostics.frame');
+  assert.ok(start.wasm.ready);
+  assert.equal(start.coreSourceId,id,'Stale WASM source identity');
+  assert.equal((await native('diagnostics.frame')).coreSourceId,id,'Stale EXE source identity');
+  console.log('PASS EXE, WASM, sources and embedded exporter',id,adapter);
+  for(const [label,count,params] of cases) {
+    const [a,b]=await Promise.all([build(web,params,count),build(native,params,count)]);
+    compare(label,a.copies,b.copies);
+    if(label==='grid') {
+      for(const [from,to,source,direction] of [[web,native,a,'PWA to EXE'],[native,web,b,'EXE to PWA']]) {
+        const saved=await from('scene.export',{includeData:true});
+        assert.equal(Buffer.from(saved.base64,'base64').toString('base64'),saved.base64,'Expected standard padded Base64');
+        if(from===native) {
+          const chunk=await from('scene.export.read',{id:saved.transfer.id,offset:0,length:131});
+          assert.equal(chunk.base64,Buffer.from(saved.base64,'base64').subarray(0,131).toString('base64'));
+          await from('scene.export.release',{id:saved.transfer.id});
+        }
+        await to('scene.new');
+        await to('scene.open',{name:'pair.hash',base64:saved.base64});
+        const cloner=(await to('scene.inspect')).objects.find(o=>o.type==='cloner');
+        compare(direction+' HASH',source.copies,await inspect(to,cloner.hash,count));
+      }
+    }
+  }
+  assert.ok((await web('diagnostics.frame')).wasm.stats.clonerPlacements>start.wasm.stats.clonerPlacements);
+  await playerCheck(session,web,id);
+  await Promise.all([edit(web),edit(native)]);
+  assert.ok((await web('diagnostics.frame')).wasm.stats.polygonOps>start.wasm.stats.polygonOps);
+  console.log('PASS face deletion, undo and redo');
+  const [a,b]=await Promise.all([simulation(web),simulation(native)]);
+  assert.equal(Object.keys(a).length,4);
+  assert.ok(Object.values(a).some(p=>p[1]<-60));
+  for(const [key,p] of Object.entries(a))assert.ok(p.every((v,i)=>Math.abs(v-b[key][i])<1e-5));
+  assert.ok((await web('diagnostics.frame')).wasm.stats.physicsSteps>start.wasm.stats.physicsSteps);
+  console.log('PASS seven XPBD steps, vertex positions within 0.00001 mm');
+  for(const type of ['oak','pine','grass','daisy']) {
+    const [a,b]=await Promise.all([plant(web,type),plant(native,type)]);
+    assert.ok(a.triangles>0);
+    assert.equal(a.triangles,b.triangles);
+    for(const key of ['min','max'])assert.ok(a.bounds[key].every((v,i)=>Math.abs(v-b.bounds[key][i])<.001));
+    console.log('PASS',type,a.triangles,'triangles, bounds within 0.001 mm, vertex counts',a.vertices,b.vertices);
+  }
+  await compareGeneratorCages(web,native);
+  await checkStaleCore(session);
+  assert.equal(sourceId(),id,'Core changed during the comparison');
+} finally {
+  try {
+    if(api) {
+      const exit=await api.close();
+      assert.ok(exit.code===0&&exit.quitAcknowledged&&!exit.protocolError,JSON.stringify(exit));
+    }
+  } finally {await session.close();}
+}

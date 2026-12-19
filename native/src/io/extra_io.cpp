@@ -243,35 +243,6 @@ void collectExportableGeometry(const SceneStore& scene,
 }
 
 // =============================================================================
-// Base64 encoding for self-contained glTF and HTML resources.
-// =============================================================================
-
-std::string encodeBase64(std::span<const u8> data) {
-    static constexpr char kEnc[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::string out;
-    out.reserve(((data.size() + 2) / 3) * 4);
-    size_t i = 0;
-    while (i + 2 < data.size()) {
-        const u32 n = (static_cast<u32>(data[i]) << 16) | (static_cast<u32>(data[i + 1]) << 8) | data[i + 2];
-        out.push_back(kEnc[(n >> 18) & 63u]);
-        out.push_back(kEnc[(n >> 12) & 63u]);
-        out.push_back(kEnc[(n >> 6)  & 63u]);
-        out.push_back(kEnc[n & 63u]);
-        i += 3;
-    }
-    if (i < data.size()) {
-        const u32 a = data[i];
-        const u32 b = (i + 1 < data.size()) ? data[i + 1] : 0u;
-        const u32 n = (a << 16) | (b << 8);
-        out.push_back(kEnc[(n >> 18) & 63u]);
-        out.push_back(kEnc[(n >> 12) & 63u]);
-        out.push_back((i + 1 < data.size()) ? kEnc[(n >> 6) & 63u] : '=');
-        out.push_back('=');
-    }
-    return out;
-}
-
-// =============================================================================
 // Minimal XML Attribute Extractor (for 3MF & SVG, zero external deps!)
 // =============================================================================
 
@@ -3220,7 +3191,7 @@ bool exportSceneToGltfJsonBytes(const SceneStore& scene, std::span<const Canonic
         const u32 binLen  = readU32LE(glb.data() + binHdr);
         const u32 binType = readU32LE(glb.data() + binHdr + 4);
         if (binType == 0x004E4942u && binHdr + 8 + binLen <= glb.size()) {
-            const std::string b64 = encodeBase64(std::span<const u8>(glb.data() + binHdr + 8, binLen));
+            const std::string b64 = hash::encodeBase64(std::span<const u8>(glb.data() + binHdr + 8, binLen));
             const std::string dataUri = "\"uri\":\"data:application/octet-stream;base64," + b64 + "\",";
             const size_t bPos = jsonStr.find("\"buffers\":[{");
             if (bPos != std::string::npos) {
@@ -3656,7 +3627,7 @@ bool exportSceneToHtmlPlayerBytes(const SceneStore& scene, std::span<const Canon
         for (size_t offset = 0; offset < data.size(); offset += blockBytes) {
             const size_t size = std::min(blockBytes, data.size() - offset);
             out << "<script type=\"application/octet-stream\" data-frame-player-bytes=\"" << i << "\">"
-                << encodeBase64(std::span<const u8>(data.data() + offset, size)) << "</script>\n";
+                << hash::encodeBase64(std::span<const u8>(data.data() + offset, size)) << "</script>\n";
         }
     }
     out << "<script>" << kBootJs << "</script>\n" << cleanHead << source.substr(headEnd);

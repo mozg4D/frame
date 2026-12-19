@@ -1,5 +1,16 @@
 # Web (`index.html`) ↔ Native (`native/`) Sync Log
 
+## December 19, 2026
+
+### Build and check both hosts
+
+- On the provisioned Windows machine run `npm run build:pair`. The command builds speed WASM, updates the shell integrity value, builds the Release editor with static CRT, runs the paired tests and copies the verified candidate to `Frame.exe`. A failed test stops the EXE copy. The workspace may already contain a new shell and WASM at that point. Bump the matching application and service worker versions for each runtime release.
+- Run `npm run test:pair` to compare the checked-in files on WebGPU and DX12. The test launches the real editor through `--ai-pipe` and the PWA in a clean browser, compares Cloner matrices, exchanges HASH files directly, exercises polygon deletion and history, checks XPBD and plant geometry, compares 11 generator cages, loads an exported offline HTML Player and verifies startup rejects a valid WASM module with the wrong digest. The PWA and service worker check the digest of the required WASM module. A failed load stops startup.
+- `npm run test:pair -- --artifacts-only` runs the portable check. It verifies the EXE source marker, the index and WASM bytes embedded in the web exporter, the shell digest and the running WASM source marker. `diagnostics.frame.coreSourceId` identifies the source files listed by `cmake/CoreId.cmake` in both hosts. It covers the C++ core, editor, WASM bindings and build definitions. This identifies a source revision even when a host compiles only some of the files. It does not attest to DXIL/WGSL output, window handling, compiler flags, GPU execution or full behavioral parity.
+- `src/scene/cloner.cpp` computes grid and radial frames and deterministic variation for all distributions. The web adapter reads batches of up to 256 matrices. Sampling and family traversal still belong to each host. Native placement evaluation still has a 250,000-copy ceiling. The desktop and web hosts can split different shading vertices even with matching triangles and bounds.
+- Polygon operations, plant geometry, bark pixels and XPBD steps now use the compiled library in the PWA and HTML Player. Frozen JS oracles live under `tests/reference/`. Desktop polygon editing still has separate adapters and algorithms for some tools. Standard padded Base64 is used for API data on both hosts. Share links keep unpadded Base64URL.
+- Browser authoring, transactions, input, WebGPU dispatch and the spline kernel remain in JavaScript. The desktop still embeds the cage kernel through QuickJS. Native DX12 and WebGPU surface tessellation and rendering remain separate. Use `node tests/generator-cage-parity.mjs --desktop` to compare generated cages and see the triangle counts for each renderer.
+
 ## December 18, 2026
 
 - The Windows editor, portable CPU tests and WebAssembly build use the source lists in `src/core_sources.cmake`. File watching, PE packaging and Win32 path lookup belong to the host. The standalone exporter embeds the same PWA shell and optimized WASM file served by the service worker.

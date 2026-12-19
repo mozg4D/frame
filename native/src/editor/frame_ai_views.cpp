@@ -732,17 +732,38 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
         [&scene](const CommandArgs& args) -> CommandResult {
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
+            const auto* requested = CommandBus::getArg<i64>(args, "limit");
+            const i64 limit = requested ? *requested : 64;
+            if (limit < 0 || limit > 1000) return {false, "Replica limit must be in 0..1000"};
             std::vector<EvaluatedOccurrence> allOccs;
             scene.collectEvaluatedOccurrences(allOccs, true);
-            u32 scopedCount = 0;
-            u32 mirrored = 0;
+            const Mat4d inverse = Mat4d::inverseAffine(scene.worldTransforms()[scene.toDense(id)]);
+            std::ostringstream oss;
+            oss.precision(17);
+            auto matrix = [&](const Mat4d& m) {
+                oss << '[';
+                for (int i = 0; i < 16; ++i) {
+                    if (i) oss << ',';
+                    oss << (i >= 12 && i < 15 ? m.m[i] * 1000.0 : m.m[i]);
+                }
+                oss << ']';
+            };
+            u32 scopedCount = 0, mirrored = 0, copies = 0;
+            oss << "{\"id\":\"" << scene.guids()[scene.toDense(id)].toHex() << "\",\"copies\":[";
             for (const auto& o : allOccs) {
                 if (o.ownerId != id && !scene.isAncestorOf(id, o.ownerId)) continue;
                 ++scopedCount;
                 if (o.world.determinant3x3() < 0.0) ++mirrored;
+                if (o.ownerId != id || o.sourceId == id) continue;
+                if (++copies > limit) continue;
+                if (copies != 1) oss << ',';
+                oss << "{\"source\":\"" << scene.guids()[scene.toDense(o.sourceId)].toHex() << "\",\"matrix\":";
+                matrix(Mat4d::mulAffine(inverse, o.world));
+                oss << ",\"worldMatrix\":";
+                matrix(o.world);
+                oss << '}';
             }
-            std::ostringstream oss;
-            oss << "{\"id\":" << id.raw << ",\"occurrences\":" << scopedCount << ",\"mirrored\":" << mirrored
+            oss << "],\"count\":" << copies << ",\"occurrences\":" << scopedCount << ",\"mirrored\":" << mirrored
                 << ",\"hasActiveGenerators\":" << (scene.hasActiveGenerators() ? "true" : "false") << "}";
             return {true, oss.str(), id};
         });

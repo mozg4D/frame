@@ -104,17 +104,17 @@ export async function clonerCopyCapacityCPUChecks() {
     const _logs = [], console = createCapturedConsole(_logs);
     let _exitCode = 0;
     const process = createScopedProcess(code => { _exitCode = code; });
-    const text=readFileSync(resolve(process.argv[2]||'index.html'),'utf8');
+    const text=readFileSync(resolve(process.argv.slice(2).find(a=>!a.startsWith('--'))||'index.html'),'utf8');
 function span(from,to){
  return extractBetween(text,from,to);
 }
 const safe=span('const frameReplicaArrayMax=', 'function surfacePlacements(');
 const pathIndices=extractFunction(text,'frameClonerPathIndices');
 const selection=extractFunction(text,'unionSelectionBounds');
-const {frameClonerPlacementCount,countChecked,layout,pathIndex,jump,union,selectionBytes}=new Function(`
+const {frameClonerPlacementCount,countChecked,layout,pathIndex,union,selectionBytes}=new Function(`
  ${safe}${pathIndices}${selection}
  return {frameClonerPlacementCount,countChecked:frameReplicaPlacementCount,layout:frameReplicaLayout,
-   pathIndex:frameClonerPathIndices,jump:frameReplicaRandomJump,union:unionSelectionBounds,selectionBytes:frameReplicaSelectionBytes};
+   pathIndex:frameClonerPathIndices,union:unionSelectionBounds,selectionBytes:frameReplicaSelectionBytes};
 `)();
 
 const radial=count=>({type:'radial',count});
@@ -157,16 +157,17 @@ assert.throws(()=>pathIndex(1,Number.MIN_VALUE,0,false),/safe integer/);
 // The indexed generator must use the exact prior global seeded sequence,
 // including all draws for placements skipped by alternate source families.
 const next=s=>(Math.imul(s,1664525)+1013904223)>>>0;
+const {loadActualBrowserFrameWasmCore}=await import('./wasm-browser-core.mjs');
+const core=await loadActualBrowserFrameWasmCore();
 for(const seed of [1,7,0xfffffffe]){
  const seq=[seed];for(let i=0;i<90000;i++)seq.push(next(seq.at(-1)));
- for(const i of [0,1,2,29,114,1024,9999])
-  assert.equal(jump(i*9)(seed),seq[i*9]);
+ const p={type:'matrix',seed,'random position x':1,'random position y':1,'random position z':1};
+ const distribution={length:10000,grid:[10000,1,1]};
  for(const stride of [1,2,5,97])for(let first=0;first<Math.min(stride,4);first++){
-  let value=jump(first*9)(seed);
+  const placement=core.clonerPlacements(p,distribution,first,stride);
   for(let i=first;i<10000;i+=stride){
-   assert.equal(value,seq[9*i]);
-   for(let j=0;j<9;j++)value=next(value);
-   value=jump((stride-1)*9)(value);
+   const m=placement();
+   for(let axis=0;axis<3;axis++)assert.equal(m[12+axis],seq[9*i+7+axis]/2147483648-1);
   }
  }
 }
@@ -187,9 +188,10 @@ export async function clonerCopyRollbackCPUChecks() {
     const _logs = [], console = createCapturedConsole(_logs);
     let _exitCode = 0;
     const process = createScopedProcess(code => { _exitCode = code; });
-    const html=readFileSync(process.argv[2]||'index.html','utf8');
+    const html=readFileSync(process.argv.slice(2).find(a=>!a.startsWith('--'))||'index.html','utf8');
 const scope=extractBetween(html,'const frameReplicaArrayMax=','function surfacePlacements(')+'\n'+extractFunction(html,'syncReplicas');
-const harness=new Function('env',`
+const {loadActualBrowserFrameWasmCore}=await import('./wasm-browser-core.mjs');
+const harness=new Function('env','FrameWasmCore',`
  const {scene,nodes,track,FM}=env, noop=()=>{},renderer={device:{queue:{writeBuffer:noop}}},gpuLeases=new WeakMap(),
   splineDisplays=new Map(),replicaPlacements=new Map(),surfaceSamplers=new Map(),splineLoadBatch=false,selectionScope='objects',objectSelection=[],
   GPUBufferUsage={UNIFORM:1,COPY_DST:2,STORAGE:4,COPY_SRC:8},
@@ -221,7 +223,7 @@ const matrix=(count,spacing=12)=>({type:'matrix','count x':count,'count y':1,'co
 const A=root('A','cloner',null,matrix(2)),B=root('B','cloner',null,matrix(2)),a=root('a','mesh','A'),b=root('b','mesh','B');
 const source=hash=>({hashId:hash,triangleCount:4,count:12,vertexCount:4,normalCount:4,buffers:[],connected:{},boundsMin:[0,0,0],boundsMax:[1,1,1],version:0,indices:{},positions:{},normals:{},renderIndices:{},edgeCounts:[6]});
 const scene={meshes:[source('a'),source('b')]},track={attempts:0,disposed:[],released:[]},
- env={scene,nodes:[A,B,a,b],track,FM,failOwner:null,failAt:Infinity},api=harness(env);
+ env={scene,nodes:[A,B,a,b],track,FM,failOwner:null,failAt:Infinity},api=harness(env,await loadActualBrowserFrameWasmCore());
 const outputs=name=>scene.meshes.filter(m=>m.hashId===name);
 api.syncReplicas();
 const oldA=outputs('A'),oldB=outputs('B'),oldPose=oldA.map(m=>m.replicaMatrix.slice()),oldFace=oldA.map(m=>m.faceBase);
@@ -253,7 +255,7 @@ export async function clonerWarningDomCPUChecks() {
     const _logs = [], console = createCapturedConsole(_logs);
     let _exitCode = 0;
     const process = createScopedProcess(code => { _exitCode = code; });
-    const html=readFileSync(process.argv[2]||'index.html','utf8');
+    const html=readFileSync(process.argv.slice(2).find(a=>!a.startsWith('--'))||'index.html','utf8');
 function part(a,b){
  return extractBetween(html,a,b);
 }

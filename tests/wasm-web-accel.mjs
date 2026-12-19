@@ -1,6 +1,8 @@
 // Comprehensive head-to-head parity, error-contract, memory-stability, and performance
 // benchmark suite for all 9 Web CPU-JS -> C++23 WASM acceleration subsystems in wasm/frame-core.wasm.
 import assert from 'node:assert/strict';
+import {FramePolygonKernel as jsPolygonKernel} from './reference/polygon.mjs';
+import {loadActualBrowserFrameWasmCore} from './wasm-browser-core.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
@@ -112,7 +114,7 @@ function extractJsReferences() {
         .replace(/const bvhWorkerSource[\s\S]*?function buildTLAS/, 'function buildTLAS') + '\nreturn {f32ToF16, decodeRGBE, buildTLAS};')({});
 
     // 3. FrameSplinePhysics JS step (with frameWasm disabled)
-    const physSrc = extractBetween('window.FrameSplinePhysics=(()=>{', '})();') + '})();';
+    const physSrc = fs.readFileSync(new URL('./reference/physics.js', import.meta.url), 'utf8');
     const physSandbox = {
         window: {},
         globalThis: {},
@@ -125,10 +127,6 @@ function extractJsReferences() {
     physSandbox.window = physSandbox;
     vm.runInNewContext(physSrc, physSandbox);
     const jsPhysics = physSandbox.FrameSplinePhysics;
-
-    // 4. FramePolygonKernel
-    const polySrc = extractBetween('function FramePolygonKernel(d){', 'function polygonWorker(args){');
-    const jsPolygonKernel = new Function(polySrc + '\nreturn FramePolygonKernel;')();
 
     // 5. UV functions
     const uvSrc = extractBetween('function uvComputeStats(loops){', 'async function buildUVSnapshot(hash){');
@@ -145,7 +143,7 @@ function extractJsReferences() {
     )();
 
     // 7. FramePlants pure-JS reference (with frameWasm disabled and raw-RGBA OffscreenCanvas stub for bark())
-    const plantsSrc = extractBetween('const FramePlants=(()=>{', 'const frameDefaultCreaseAngle=44');
+    const plantsSrc = fs.readFileSync(new URL('./reference/plants.js', import.meta.url), 'utf8');
     const plantsSandbox = {
         globalThis: {},
         Math, Number, Object, Array, Map, Set, WeakMap, Promise, Error, String,
@@ -180,32 +178,6 @@ function extractJsReferences() {
         jsParseSTL: jsParsers.convertBinarySTL,
         jsPlants: plantsSandbox.__plants,
     };
-}
-
-// Instantiate the actual FrameWasmCore IIFE from index.html inside node:vm
-async function loadActualBrowserFrameWasmCore() {
-    const src = extractBetween('const FrameWasmCore=(()=>{', '// A directional solid field');
-    const ctx = {
-        WebAssembly,
-        TextDecoder,
-        TextEncoder,
-        Uint8Array, Uint16Array, Uint32Array, Int32Array, Float32Array, Float64Array, DataView, ArrayBuffer,
-        BigInt, Date, Error, Math, Number, Object, Array, Map, Set, JSON, Promise,
-        performance,
-        FrameHash: { attachWasm() {} },
-        fetch: async () => ({
-            ok: true,
-            status: 200,
-            headers: { get: () => 'application/wasm' },
-            arrayBuffer: async () => WASM_BYTES.buffer.slice(WASM_BYTES.byteOffset, WASM_BYTES.byteOffset + WASM_BYTES.byteLength),
-            clone() { return this; },
-        }),
-    };
-    ctx.globalThis = ctx;
-    vm.runInNewContext(src + '\nglobalThis.__core = FrameWasmCore;', ctx);
-    const ok = await ctx.__core.ready;
-    assert.equal(ok, true, 'Actual FrameWasmCore failed to initialize');
-    return ctx.__core;
 }
 
 function assertCloseArray(a, b, tol, label) {

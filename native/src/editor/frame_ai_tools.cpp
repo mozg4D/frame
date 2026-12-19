@@ -395,29 +395,29 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     changed = true;
                 }
                 if (extractJsonNumberField(pj, "count", nv)) {
-                    const u32 c = static_cast<u32>(std::clamp(std::lround(nv), 1l, 10000l));
+                    const u32 c = clonerCount(nv);
                     if (cp.mode == ClonerMode::Linear) cp.countX = c;
                     else cp.radialOrObjectCount = c;
                     changed = true;
                 }
-                if (extractJsonNumberField(pj, "count x", nv))   { cp.countX = static_cast<u32>(std::clamp(std::lround(nv), 1l, 1000l)); changed = true; }
-                if (extractJsonNumberField(pj, "count y", nv))   { cp.countY = static_cast<u32>(std::clamp(std::lround(nv), 1l, 1000l)); changed = true; }
-                if (extractJsonNumberField(pj, "count z", nv))   { cp.countZ = static_cast<u32>(std::clamp(std::lround(nv), 1l, 1000l)); changed = true; }
+                if (extractJsonNumberField(pj, "count x", nv))   { cp.countX = clonerCount(nv); changed = true; }
+                if (extractJsonNumberField(pj, "count y", nv))   { cp.countY = clonerCount(nv); changed = true; }
+                if (extractJsonNumberField(pj, "count z", nv))   { cp.countZ = clonerCount(nv); changed = true; }
                 if (extractJsonNumberField(pj, "spacing x", nv)) { cp.spacing.x = nv * kMmToM; changed = true; }
                 if (extractJsonNumberField(pj, "spacing y", nv)) { cp.spacing.y = nv * kMmToM; changed = true; }
                 if (extractJsonNumberField(pj, "spacing z", nv)) { cp.spacing.z = nv * kMmToM; changed = true; }
                 if (extractJsonNumberField(pj, "radius", nv))    { cp.radius = nv * kMmToM; changed = true; }
                 if (extractJsonNumberField(pj, "angle", nv))     { cp.endAngleDeg = nv; changed = true; }
                 if (extractJsonStringField(pj, "object", sv))    { cp.targetGuid = resolveGuidRef(sv); changed = true; }
-                if (extractJsonNumberField(pj, "seed", nv))      { cp.seed = static_cast<u32>(std::max<i64>(0, std::llround(nv))); changed = true; }
+                if (extractJsonNumberField(pj, "seed", nv))      { cp.seed = clonerSeed(nv); changed = true; }
                 if (extractJsonBoolField(pj, "uniform scale", bv)) { cp.uniformScale = bv; changed = true; }
                 if (extractJsonNumberField(pj, "random position x", nv)) { cp.randomPos.x = std::max(0.0, nv * kMmToM); changed = true; }
                 if (extractJsonNumberField(pj, "random position y", nv)) { cp.randomPos.y = std::max(0.0, nv * kMmToM); changed = true; }
                 if (extractJsonNumberField(pj, "random position z", nv)) { cp.randomPos.z = std::max(0.0, nv * kMmToM); changed = true; }
-                if (extractJsonNumberField(pj, "random angle x", nv) || extractJsonNumberField(pj, "random rotation x", nv)) { cp.randomAngleDeg.x = std::clamp(nv, 0.0, 360.0); changed = true; }
-                if (extractJsonNumberField(pj, "random angle y", nv) || extractJsonNumberField(pj, "random rotation y", nv)) { cp.randomAngleDeg.y = std::clamp(nv, 0.0, 360.0); changed = true; }
-                if (extractJsonNumberField(pj, "random angle z", nv) || extractJsonNumberField(pj, "random rotation z", nv)) { cp.randomAngleDeg.z = std::clamp(nv, 0.0, 360.0); changed = true; }
-                if (extractJsonNumberField(pj, "random scale x", nv)) { cp.randomScale.x = std::clamp(nv, 0.0, 99.9); if (cp.uniformScale) cp.randomScale.y = cp.randomScale.z = cp.randomScale.x; changed = true; }
+                if (extractJsonNumberField(pj, "random angle x", nv) || extractJsonNumberField(pj, "random rotation x", nv)) { cp.randomAngleDeg.x = std::max(0.0, nv); changed = true; }
+                if (extractJsonNumberField(pj, "random angle y", nv) || extractJsonNumberField(pj, "random rotation y", nv)) { cp.randomAngleDeg.y = std::max(0.0, nv); changed = true; }
+                if (extractJsonNumberField(pj, "random angle z", nv) || extractJsonNumberField(pj, "random rotation z", nv)) { cp.randomAngleDeg.z = std::max(0.0, nv); changed = true; }
+                if (extractJsonNumberField(pj, "random scale x", nv)) { cp.randomScale.x = std::clamp(nv, 0.0, 99.9); changed = true; }
                 if (extractJsonNumberField(pj, "random scale y", nv)) { cp.randomScale.y = std::clamp(nv, 0.0, 99.9); changed = true; }
                 if (extractJsonNumberField(pj, "random scale z", nv)) { cp.randomScale.z = std::clamp(nv, 0.0, 99.9); changed = true; }
                 if (extractJsonNumberField(pj, "step", nv))   { cp.splineStep = std::max(1e-6, nv * kMmToM); changed = true; }
@@ -2008,7 +2008,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             const bool inc = CommandBus::getArg<bool>(args, "includeData") ? *CommandBus::getArg<bool>(args, "includeData") : false;
             std::ostringstream oss;
             oss << "{\"bytes\":" << bytes.size();
-            if (inc) oss << ",\"base64\":" << jsonEscapeStr(hash::encodeBase64Url(bytes));
+            if (inc) oss << ",\"base64\":" << jsonEscapeStr(hash::encodeBase64(bytes));
             oss << "}";
             return {true, oss.str()};
         });
@@ -2108,7 +2108,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             const std::string digest = sha256Hex(bytes.data(), bytes.size());
             const bool incData = CommandBus::getArg<bool>(args, "includeData") ? *CommandBus::getArg<bool>(args, "includeData") : false;
             std::string b64;
-            if (incData) b64 = hash::encodeBase64Url(bytes);
+            if (incData) b64 = hash::encodeBase64(bytes);
             state->exportHandles[handle] = std::move(bytes);
             std::ostringstream oss;
             oss << "{\"id\":" << jsonEscapeStr(std::to_string(handle))
@@ -2140,7 +2140,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             const size_t len = static_cast<size_t>(lenI);
             const size_t cnt = std::min(len, buf.size() - off);
             const size_t nextOff = off + cnt;
-            const std::string b64 = hash::encodeBase64Url(std::span<const u8>(buf.data() + off, cnt));
+            const std::string b64 = hash::encodeBase64(std::span<const u8>(buf.data() + off, cnt));
             std::ostringstream oss;
             oss << "{\"id\":" << jsonEscapeStr(idS)
                 << ",\"offset\":" << off

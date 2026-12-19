@@ -35,7 +35,5 @@ if errorlevel 1 exit /b 1
 echo [OK] WASM build succeeded (%PROFILE% / -%OPT_LEVEL%): %BDIR%
 
 if /I "%~2"=="--deploy" (
-  if not exist "%ROOT%\..\wasm" mkdir "%ROOT%\..\wasm"
-  copy /Y "%BDIR%\frame_core_io_wasm.wasm" "%ROOT%\..\wasm\frame-core.wasm" >nul || exit /b 1
-  echo [OK] Deployed %ROOT%\..\wasm\frame-core.wasm
+  python "%ROOT%\cmake\deploy_wasm.py" "%BDIR%\frame_core_io_wasm.wasm" || exit /b 1
 )

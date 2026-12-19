@@ -386,7 +386,7 @@ const saveSource = extract('async function frameSaveHTML(', 'async function save
 function exportHarness() {
   const calls = [], requests = [], packed = [], source = 'current-source', scene = new Blob(['native scene']), root = {records: [declaration({resources: ['game/one.bin'], plugins: ['atomic']})]};
   const host = {
-    Blob, URL, sceneFileName: 'original.hash', document: {baseURI: 'https://frame.example/app/index.html'}, frameHTMLSourceIdentity: Promise.resolve('same-build'),
+    Blob, URL, sceneFileName: 'original.hash', document: {baseURI: 'https://frame.example/app/index.html', querySelector: () => ({content:'test-integrity'})}, frameHTMLSourceIdentity: Promise.resolve('same-build'),
     framePlayerAssets: playerAssets,
     fetch: async url => {url = String(url);requests.push(url);return {ok: true, type: 'basic', url, text: async () => url.endsWith('index.html') ? source : 'resource', blob: async () => new Blob(['resource'])};},
     FrameHTMLPackage: {sourceIdentity: async value => value === source ? 'same-build' : 'different-build', build: async data => {packed.push(data);return new Blob(['standalone html'], {type: 'text/html'});}},
@@ -403,6 +403,7 @@ function exportHarness() {
 }
 const exported = exportHarness();const exportedBlob = await exported.save('Exported.html');
 check('HTML export captures the native HASH after readiness and carries plugin/link assets', exported.calls.join(',') === 'files-ready,animation-ready,plugins-ready,hash,files,plugins:atomic' && exported.packed[0].scene === exported.scene && exportedBlob.type === 'text/html' && exported.packed[0].name === 'Exported.hash');
+check('HTML export includes the application core', exported.packed[0].resources.some(resource => resource.path === 'wasm/frame-core.wasm'));
 check('HTML export includes declared dynamic assets and material paths', exported.packed[0].resources.some(resource => resource.path === 'game/one.bin') && exported.packed[0].resources.some(resource => resource.path === 'textures/one.png'));
 const mismatch = exportHarness();mismatch.host.FrameHTMLPackage.sourceIdentity = async () => 'different-build';
 await assert.rejects(mismatch.save, /Frame changed/);check('Source mismatch stops export before scene serialization', mismatch.calls.length === 0);

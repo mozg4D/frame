@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/job_system.hpp"
+#include "scene/cloner.hpp"
 #include "core/math.hpp"
 #include "core/slot_map.hpp"
 #include "core/types.hpp"
@@ -161,39 +162,6 @@ struct SymmetryParams {
     bool weld          = false; // Snap/weld centerline seam vertices on symmetry plane
     f64  weldTolerance = 1e-3;
     bool morphSymmetry = true;
-};
-
-enum class ClonerMode : u8 {
-    Grid    = 0,
-    Linear  = 1,
-    Radial  = 2,
-    Surface = 3, // Surface/Vertex/Edge/Poisson sampling on targetGuid (supports Mesh, Generator & Group targets!)
-};
-
-struct ClonerParams {
-    ClonerMode mode                = ClonerMode::Grid;
-    u32        countX              = 3;
-    u32        countY              = 3;
-    u32        countZ              = 3;
-    Vec3d      spacing{0.1, 0.1, 0.1};   // 100 mm default matching canonical HTML
-    f64        radius              = 0.1;// 100 mm default matching canonical HTML
-    f64        startAngleDeg       = 0.0;
-    f64        endAngleDeg         = 360.0;
-    bool       alignToCircle       = true;
-    Guid128    targetGuid{};             // Surface cloner target object (Mesh, Generator or Group)
-    u8         surfaceDistribution = 0u; // 0=Surface(Area), 1=Vertex, 2=Edge, 3=Poisson blue-noise
-    f64        poissonRadius       = 0.0;// Minimum spacing for Poisson mode (0 = auto from area/count)
-    Vec3d      randomPos{};              // Random position amplitude (scene units)
-    Vec3d      randomAngleDeg{};         // Random Euler rotation amplitude (deg)
-    Vec3d      randomScale{};            // Random scale % amplitude (0..100)
-    bool       uniformScale        = true;
-    u32        seed                = 1;
-    f64        splineStep          = 0.1;  // Spline target step spacing (scene units; 100mm default)
-    f64        splineOffset        = 0.0;  // Spline target start offset (scene units)
-    bool       splineAlignTangent  = false;// Spline target align: false=parallel, true=tangent
-    u32        radialOrObjectCount = 0;    // When >0, Radial/Object count independent of Grid countX (UI/HTML default 5)
-
-    u32 effectiveRadialOrObjectCount() const { return radialOrObjectCount > 0u ? radialOrObjectCount : countX; }
 };
 
 enum class LightKind : u8 {

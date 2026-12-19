@@ -1,11 +1,11 @@
 // Bump with the visible application version for each published runtime release.
-const VERSION='2026 19 dec 01:45',CACHE='frame-native-'+VERSION,ROOT=self.registration.scope;
+const VERSION='2026 19 dec 19:48',CACHE='frame-native-'+VERSION,ROOT=self.registration.scope;
 const SHELL=new URL('index.html',ROOT).href;
 const CORE=["index.html","manifest.webmanifest","wasm/frame-core.wasm","frame-icon.svg","frame-icon-192.png","frame-icon-512.png","frame-icon-maskable-512.png","frame-hash-256.png","frame.ico"];
 const local=path=>{const url=new URL(path,ROOT);if(url.origin!==self.location.origin||!url.href.startsWith(ROOT))throw Error('Invalid offline resource');return url.href;};
 const validShell=html=>html.includes('name="frame-version" content="'+VERSION+'"')&&/<\/html>\s*$/i.test(html);
 const escapeAttr=s=>s.replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
-async function download(url){const response=await fetch(url,{cache:'no-store'});if(!response.ok)throw Error('Offline resource HTTP '+response.status);return response;}
+async function download(url,integrity){const response=await fetch(url,{cache:'no-store',integrity});if(!response.ok)throw Error('Offline resource HTTP '+response.status);return response;}
 async function cacheShell(cache){
   const response=await download(SHELL),html=await response.clone().text();
   if(!validShell(html))throw Error('Frame release mismatch');
@@ -43,8 +43,10 @@ self.addEventListener('install',event=>event.waitUntil((async()=>{
   // Installation is atomic: an offline client retains its previous complete shell.
   const response=await download(SHELL),html=await response.clone().text();
   if(!html.includes('name="frame-version" content="'+VERSION+'"')||!/<\/html>\s*$/i.test(html))throw Error('Frame release mismatch');
+  const integrity=html.match(/<meta name="frame-wasm" content="(sha256-[^"]+)">/)?.[1];
+  if(!integrity)throw Error('Missing Frame core integrity');
   await Promise.all(CORE.filter(path=>path!=='index.html').map(async path=>{
-    const url=local(path);await cache.put(url,await download(url));
+    const url=local(path);await cache.put(url,await download(url,path==='wasm/frame-core.wasm'?integrity:undefined));
   }));
   // Pre-warm the shared plugin icon manifest and tiny SVG icons (non-CORE so offline startup never fails with ERR_FAILED, BUG-C027).
   try{
