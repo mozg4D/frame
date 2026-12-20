@@ -7,7 +7,7 @@
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
 <meta name="frame-wasm" content="sha256-cxLub2gcKRyluLHx/40Fy9M7SCXQRL0yZRAkf4H3msA=">
-<meta name="frame-version" content="2026 20 dec 17:15">
+<meta name="frame-version" content="2026 20 dec 17:20">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -85,15 +85,13 @@ dialog{width:min(460px,calc(100vw - 24px));max-height:calc(100vh - 24px);padding
 .ob-dropline{position:absolute;height:2px;background:#5a8aff;pointer-events:none;z-index:30}.ob-dropvert{position:absolute;width:2px;height:16px;background:#5a8aff;pointer-events:none;z-index:30}.ob-marquee{position:fixed;border:1px solid #6394ff;background:transparent;pointer-events:none;z-index:70}.ob-row.drop-child{background:#2a3a4a}
 .attr-group-header{height:var(--row-height);padding:2px 0;line-height:var(--row-line)}
 #helpDialog{width:min(560px,calc(100vw - 24px));max-height:calc(100vh - 24px);padding:0;border:0;outline:none;border-radius:6px;background:#222;color:#d8d8d8;font:14px/20px ui-monospace,Menlo,Consolas,monospace;overflow:auto}
-#frame-project-notice:not([hidden]){display:flex;position:absolute;z-index:5;bottom:8px;left:8px;max-width:calc(100% - 16px);align-items:center;gap:6px;flex-wrap:wrap;background:#222;color:#eee;border:1px solid #555;border-radius:4px;padding:4px 8px;font:12px/17px ui-monospace,monospace}
-#frame-project-notice button{color:inherit;background:#383838;border:1px solid #666;border-radius:3px;cursor:pointer}
 #helpDialog::backdrop{background:rgba(0,0,0,.38)}
 .help-card{margin:0}.help-body{padding:10px 12px 12px;user-select:text}.help-body>strong{display:block}.help-body p{margin:4px 0 0}.help-body p+strong{margin-top:12px}.help-body kbd{background:#111;border:1px solid #555;border-radius:3px;padding:0 4px}
 
 :root{--text-dim:#a4a4a4;--text-edit:#d6d6d6}body,body *{color:var(--text-dim)!important}button:not(:disabled),input:not(:disabled),textarea,select,.ob-name,.cloner-object-drop,.uval{color:var(--text-edit)!important}.ob-name{color:var(--object-color)!important}.frame-psr-head button,.frame-psr-head button:hover{color:var(--text-dim)!important}button:disabled{opacity:1;color:var(--text-dim)!important}
 input,textarea,select,.attr-cycle{background:transparent!important;border:0!important;outline:0!important;box-shadow:none!important}.cloner-object-drop{background:transparent;border:0;text-align:right;outline:0}.ob-row.dim .ob-name,.ob-row.dim .ob-tags{opacity:1}
 #materialsPanel{background:repeating-conic-gradient(#1d1d1d 0 25%,#171717 0 50%) 0/16px 16px}#matList{width:100%;height:100%;min-height:100%;overflow:auto;scrollbar-width:none}.mat-card input[readonly]{user-select:none;cursor:default}.mat-card:focus{outline:none}.mat-card.sel:focus{outline:1px solid #5a8aff;outline-offset:-1px}
-#shareNotice{position:fixed;z-index:100;pointer-events:none;background:#303030;border:1px solid #555;border-radius:4px;padding:6px 10px;color:var(--text-edit)!important;top:46px;right:16px}#dragInfo{position:fixed;z-index:100;pointer-events:none;width:53px;height:53px;border-radius:50%;opacity:.85}.material-dragging,.material-dragging *{cursor:var(--material-cursor)!important}
+#dragInfo{position:fixed;z-index:100;pointer-events:none;width:53px;height:53px;border-radius:50%;opacity:.85}.material-dragging,.material-dragging *{cursor:var(--material-cursor)!important}
 #menu{width:max-content;min-width:0;flex-direction:column}.obm-item{height:20px;line-height:16px;padding:2px 12px;white-space:nowrap;cursor:pointer;color:var(--text-edit)!important}.obm-item:hover{background:#3a3a3a}.numeric-row{cursor:nesw-resize}.numeric-row .attr-lab,.numeric-row .frame-hsl-label,.numeric-row .me-plab{cursor:inherit}input[data-numeric]{cursor:text!important;user-select:text!important}input[data-numeric].scrub-zone{cursor:nesw-resize!important}input[data-numeric]:disabled{cursor:default!important}.number-dragging,.number-dragging *{cursor:nesw-resize!important}
 #frame-curves{position:relative;flex:0 0 auto;width:100%;background:#202020;outline:none}#frame-curves-divider{height:1px;background:#000;position:relative;cursor:ns-resize;z-index:15}#frame-curves-divider::after{content:'';position:absolute;left:0;right:0;top:-3px;bottom:-3px}#frame-curves-canvas{width:100%;height:calc(100% - 1px);display:block;touch-action:pinch-zoom;outline:none}
 #frame-curves-close{position:absolute;top:1px;right:1px;width:24px;height:24px;padding:0;border:0;border-radius:0;background:transparent;cursor:pointer;z-index:12}#frame-curves-close:hover{background:#393939}#frame-curves-close svg{display:block;width:16px;height:16px;margin:auto}#frame-curves.track-only #frame-curves-close{width:16px;height:16px}
@@ -141,8 +139,12 @@ button.tabbtn.on{background:#101010!important;box-shadow:inset 0 1px #8fb8ff}.ob
 #frame-engine-canvas{touch-action:none;outline:none;cursor:default}
 #frameMaterialSelection[hidden]{display:none!important}#frame-engine-stats{position:absolute;top:8px;left:8px;pointer-events:none;line-height:20px;text-shadow:0 1px 3px #000}
 #frame-engine-stats output{display:none}
-#frame-engine-status,#frame-file-progress,#frame-boolean-progress,#frame-recognition-notice,#frame-import-notice,#frame-instance-notice,#frame-shader-progress,#frame-shader-precompile{position:absolute;top:8px;left:8px;right:8px;margin:0;pointer-events:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;line-height:20px;text-shadow:0 1px 3px #000}
-#frame-shader-precompile{z-index:5}#frame-shader-progress{z-index:6}#frame-import-notice,#frame-instance-notice{z-index:7}
+#frame-engine-status,#frame-file-progress,#frame-boolean-progress,#frame-recognition-notice,#frame-import-notice,#frame-instance-notice,#frame-shader-progress,#frame-shader-precompile,#shareNotice{position:absolute;top:8px;left:8px;right:24px;margin:0;pointer-events:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;line-height:20px;text-shadow:0 1px 3px #000}
+#frame-shader-precompile{z-index:5}#frame-shader-progress{z-index:6}#frame-import-notice,#frame-instance-notice,#shareNotice{z-index:7}
+#frame-project-notice:not([hidden]){display:flex;position:absolute;z-index:7;top:8px;left:8px;right:24px;margin:0;padding:0;border:0;background:transparent;align-items:center;gap:8px;white-space:nowrap;overflow:hidden;line-height:20px;text-shadow:0 1px 3px #000;pointer-events:none}
+#frame-project-notice #frame-project-message{min-width:0;overflow:hidden;text-overflow:ellipsis}
+#frame-project-notice button{flex:none;pointer-events:auto;padding:0;border:0;background:transparent;color:var(--text-edit)!important;text-decoration:underline;text-underline-offset:2px;line-height:20px;text-shadow:0 1px 3px #000;cursor:pointer}
+#frame-project-notice button:hover{color:#fff!important}
 #frame-engine-handles{position:fixed;width:0;height:0;display:block;z-index:35;pointer-events:none}.frame-gizmo{position:fixed;z-index:35;overflow:hidden;touch-action:none;pointer-events:none}.frame-gizmo [data-part]{pointer-events:visiblePainted;cursor:pointer}.frame-gizmo [data-part]:hover{opacity:1}#frame-engine-handles>button{position:absolute;opacity:0;pointer-events:none;width:18px;height:18px}
 @keyframes frame-bounds-flash{from{opacity:1}to{opacity:0}}.frame-bounds-flash{animation:frame-bounds-flash .35s ease-out forwards;pointer-events:none}
 #frame-engine-handles button{width:22px;height:22px;padding:0;border-radius:2px;border:1px solid #aaa;touch-action:none;color:#111!important;cursor:default}
@@ -152,9 +154,9 @@ button.tabbtn.on{background:#101010!important;box-shadow:inset 0 1px #8fb8ff}.ob
 
 
 .view .frame-view-open{position:absolute;right:0;top:0;width:16px;height:16px;padding:0;margin:0;border:0;border-radius:0;display:block;color:#777!important;background:transparent;z-index:40;cursor:pointer}.view .frame-view-open:hover{color:#aaa!important;background:#444;outline:none}.view .frame-view-open:focus-visible{color:#ddd!important;background:#444;outline:1px solid #aaa;outline-offset:-1px}.frame-view-open svg{display:block;width:16px;height:16px}.frame-view-open svg,.frame-view-open svg *{color:inherit!important}
-.view .frame-view-notice{position:absolute;right:0;top:18px;max-width:min(300px,100%);box-sizing:border-box;padding:6px 8px;color:#ddd;background:#292929;font:12px/1.4 Arial,sans-serif;z-index:41;pointer-events:none}.view .frame-view-notice[hidden]{display:none}
+.view .frame-view-notice{position:absolute;top:8px;left:8px;right:24px;margin:0;padding:0;border:0;background:transparent;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;line-height:20px;text-shadow:0 1px 3px #000;z-index:41;pointer-events:none}.view .frame-view-notice[hidden]{display:none}
 .view .frame-surface-probe{position:absolute;z-index:40;pointer-events:none;white-space:nowrap;padding:3px 6px;border-radius:3px;background:#25282bef;color:#eee;font:12px/1.4 Arial,sans-serif;font-variant-numeric:tabular-nums}
-html[data-frame-player] :is(#panel,#frame-curves,#frame-engine-handles,#frame-engine-marquee,#frame-engine-stats,#frame-project-notice,.frame-view-open,.frame-gizmo,.frame-motion,.frame-light-helpers,.frame-plugin-overlay){display:none!important}
+html[data-frame-player] :is(#panel,#frame-curves,#frame-engine-handles,#frame-engine-marquee,#frame-engine-stats,#frame-project-notice,#shareNotice,.frame-view-open,.frame-gizmo,.frame-motion,.frame-light-helpers,.frame-plugin-overlay){display:none!important}
 #frame-player-control{position:fixed;inset:0;z-index:50;padding:20px;overflow:auto;pointer-events:none}
 #frame-player-control>section{width:fit-content;max-width:100%;pointer-events:auto}#frame-player-control>section+section{margin-top:20px}
 #frame-player-control :is(button,input,select,textarea){font:inherit;color:inherit;background:#303030;border:1px solid #555;border-radius:4px;padding:7px 10px}
@@ -171,8 +173,7 @@ html[data-frame-player] :is(#panel,#frame-curves,#frame-engine-handles,#frame-en
 <div id="frame-project-notice" role="status" hidden><span id="frame-project-message"></span>
 <button type="button" id="frame-project-folder" hidden>Choose project folder</button>
 <button type="button" id="frame-project-copy" hidden>Save a copy</button>
-<button type="button" id="frame-project-reload" hidden title="Discard this draft and load the reviewed disk version">Reload from disk</button>
-<button type="button" id="frame-project-dismiss" aria-label="Dismiss file update">×</button></div>
+<button type="button" id="frame-project-reload" hidden title="Discard this draft and load the reviewed disk version">Reload from disk</button></div>
 <canvas id="frame-engine-canvas" class="frame-viewport-canvas" tabindex="0" aria-label="Perspective: drag to orbit, middle drag to pan, right drag or wheel to zoom, Alt drag to select; double click for connected elements"></canvas>
 <div id="frame-engine-stats" aria-label="Scene statistics"><output id="frame-engine-triangles">Triangles: 0</output><output id="frame-engine-memory">GPU memory: —</output></div>
 <p id="frame-engine-status" role="status" hidden></p>
@@ -24091,19 +24092,28 @@ const FrameViewWindows=(()=>{
     button.title = button.ariaLabel = 'Open another ' + frameViewNames[i] + ' view';
     button.dataset.openView = i;
     button.addEventListener('pointerdown', e => e.stopPropagation());
+    let noticeTimer = 0;
     const notice = document.createElement('output');
     notice.className = 'frame-view-notice';
     notice.setAttribute('role', 'status');
     notice.hidden = true;
     button.onclick = e => {
       e.stopPropagation();
+      clearTimeout(noticeTimer);
+      noticeTimer = 0;
+      delete notice.dataset.replicaDrawError;
       notice.hidden = true;
       notice.textContent = '';
       button.disabled = true;
       command(i, 'open', e.isTrusted).catch(error => {
           fileOperationError(error);
+          clearTimeout(noticeTimer);
           notice.textContent = error.message;
           notice.hidden = false;
+          noticeTimer = setTimeout(() => {
+            noticeTimer = 0;
+            if (!Object.hasOwn(notice.dataset, 'replicaDrawError')) notice.hidden = true;
+          }, 4000);
         }).finally(() => {
           button.disabled = false; });
     };
@@ -25265,7 +25275,7 @@ const definitions = {
 const polygonGenerator=type=>type==='boolean'||type==='unite';
 const generatorTypes = ['spline_patch','extrude','lathe','sweep','boolean','unite','symmetry','cloner','instance'];
 let frameViewportNoticeTimer=null;
-function frameViewportNotice(message,autoHideMs=0){
+function frameViewportNotice(message,autoHideMs=2500){
   let notice=$('frame-recognition-notice');
   if(!message){
     clearTimeout(frameViewportNoticeTimer);
@@ -25275,7 +25285,8 @@ function frameViewportNotice(message,autoHideMs=0){
   if(!notice){notice=document.createElement('div');notice.id='frame-recognition-notice';notice.setAttribute('role','status');$('frame-engine-host')?.append(notice);}
   clearTimeout(frameViewportNoticeTimer);
   notice.textContent=message;
-  if(autoHideMs>0)frameViewportNoticeTimer=setTimeout(()=>notice.remove(),autoHideMs);
+  const hideMs=autoHideMs>0?autoHideMs:2500;
+  frameViewportNoticeTimer=setTimeout(()=>notice.remove(),hideMs);
 }
 const tagDefinitions = {
   material:{name:'Material',text:'',fields:{}},
@@ -33723,6 +33734,7 @@ function frameCompareFileIndexes(before, after) {
 const FrameProjectFile = (() => {
   let binding = null, pending = null, lastChange = null, serial = 0, timer = null, checking = false;
   let lastError = '', opening = null, refreshing = false;
+  let noticeTimer = 0, noticeKey = '', noticeDismissedKey = '';
   const waiters = new Set(), history = [];
   const mark = () => window.frameEngine?.fileEditStamp;
   const dirty = () => !!binding && binding.mark !== mark();
@@ -33773,20 +33785,54 @@ const FrameProjectFile = (() => {
       dirty:dirty(),baseVersion:binding?.index.version??null,diskVersion:pending?.index.version??binding?.index.version??null,
       cursor:event?.cursor??serial,latestCursor:serial,error:lastError||null,conflict:page(pending?.event,offset,limit),lastChange:page(event,offset,limit)};
   }
+  function clearNoticeTimer() {
+    if (noticeTimer) { clearTimeout(noticeTimer); noticeTimer = 0; }
+  }
+  function scheduleNoticeHide(key, durationMs) {
+    clearNoticeTimer();
+    noticeTimer = setTimeout(() => {
+      noticeTimer = 0;
+      if (noticeKey !== key) return;
+      const panel = $('frame-project-notice');
+      if (!panel || panel.hidden) return;
+      if (panel.querySelector('button:not([hidden]):hover, button:not([hidden]):focus')) {
+        scheduleNoticeHide(key, 1500);
+        return;
+      }
+      noticeDismissedKey = key;
+      panel.hidden = true;
+    }, durationMs);
+  }
   function paint() {
     const panel = $('frame-project-notice'), message = $('frame-project-message');
     if (!panel) return;
     const folder = !!binding && !!window.frameFiles?.needsProjectFolder;
-    $('frame-project-folder').hidden=!folder;
-    const visible = folder || !!pending || !!lastError || !!lastChange && lastChange.kind==='updated';
-    panel.hidden = !visible;
-    if (!visible) return;
-    const sample = ((pending?.event||lastChange)?.rows || []).filter(r=>r.action!=='record').slice(0,3).map(r=>r.name||r.id);
-    message.textContent = pending?'File changed on disk. Your draft is open.'+(sample.length?' Changed: '+sample.join(', '):''):lastError || (folder?'Choose the project folder for relative file links.':'') ||
-      ('Updated '+lastChange.file+(sample.length?' · '+sample.join(', '):''));
+    const updated = !pending && !lastError && !folder && !!lastChange && lastChange.kind === 'updated';
+    const visible = folder || !!pending || !!lastError || updated;
+    if (!visible) {
+      clearNoticeTimer(); noticeKey = ''; noticeDismissedKey = '';
+      $('frame-project-folder').hidden = true;
+      $('frame-project-reload').hidden = true;
+      $('frame-project-copy').hidden = true;
+      panel.hidden = true;
+      return;
+    }
+    const shortFile = String(lastChange?.file || '').split(/[\\/]/).pop();
+    const [key, text, durationMs] = pending
+      ? ['conflict:' + pending.index.version + ':' + (pending.event?.cursor ?? 0), 'File changed on disk', 6000]
+      : lastError
+        ? ['error:' + lastError + ':' + serial, lastError, 4500]
+        : folder
+          ? ['folder:' + (binding?.handle?.name || '') + ':' + (binding?.index?.version || ''), 'Project folder needed', 6000]
+          : ['updated:' + lastChange.cursor, 'Updated ' + shortFile, 2500];
+    $('frame-project-folder').hidden = !folder;
     $('frame-project-reload').hidden = !pending;
-    $('frame-project-copy').hidden = !pending&&!lastError;
-    $('frame-project-dismiss').hidden = !!pending;
+    $('frame-project-copy').hidden = !pending && !lastError;
+    message.textContent = text;
+    if (key === noticeDismissedKey) { panel.hidden = true; return; }
+    noticeKey = key;
+    panel.hidden = false;
+    scheduleNoticeHide(key, durationMs);
   }
   function publish(kind,file,previousVersion,version,rows=[]) {
     if (lastChange) {
@@ -33802,7 +33848,7 @@ const FrameProjectFile = (() => {
     if (refreshing) return;
     binding=null; pending=null; lastError=''; lastChange=null; history.length=0;
     if (timer) clearInterval(timer);
-    timer=null; ++serial; frameClearInstanceNotice?.(); paint();
+    timer=null; ++serial; clearNoticeTimer(); noticeKey=''; noticeDismissedKey=''; frameClearInstanceNotice?.(); paint();
     for (const done of [...waiters]) done();
   }
   async function load(handle,snapshot) {
@@ -33817,7 +33863,7 @@ const FrameProjectFile = (() => {
   }
   function bind(handle,index,signature,savedMark) {
     sceneFileHandle=handle; frameSetSceneFileName(handle.name);
-    binding={handle,index,signature,mark:savedMark}; pending=null;lastError='';
+    binding={handle,index,signature,mark:savedMark}; pending=null;lastError=''; noticeDismissedKey='';
     timer??=setInterval(()=>void poll(),1500);
   }
   async function open(handle,file) {
@@ -33970,7 +34016,6 @@ const FrameProjectFile = (() => {
   $('frame-project-reload').onclick=()=>{if(pending)void window.frameAI.call('scene.file.reload',{
     baseVersion:binding.index.version,version:pending.index.version}).catch(fileOperationError);};
   $('frame-project-copy').onclick=()=>void saveSceneFile({as:true,format:'hash'});
-  $('frame-project-dismiss').onclick=()=>{$('frame-project-notice').hidden=true;};
   window.addEventListener('focus',poll);
   document.addEventListener('visibilitychange',()=>{if(!document.hidden)void poll();});
   return {open,save,sync,status,changes,reset,wait,refreshFolder(){
@@ -35372,16 +35417,14 @@ $('btnShare').onclick = async() => {
       if (!copied) throw Error('Could not copy scene link');
     }
     let notice = $('shareNotice');
+    const host = $('frame-engine-host') || $('vp') || document.body;
     if (!notice) {
       notice = document.createElement('div');
       notice.id = 'shareNotice';
       notice.setAttribute('role', 'status');
-      document.body.append(notice);
     }
+    if (notice.parentNode !== host) host.append(notice);
     notice.textContent = 'Scene link copied';
-    const r = $('btnShare').getBoundingClientRect();
-    notice.style.top = r.bottom + 2 + 'px';
-    notice.style.right = Math.max(2, innerWidth - r.right) + 'px';
     notice.hidden = false;
     clearTimeout(shareNoticeTimer);
     shareNoticeTimer = setTimeout(() => notice.hidden = true, 1500);
@@ -48806,7 +48849,7 @@ window.frameEngine=(()=>{
     function positionShaderProgress(){
       if(!shaderProgressEl)return;
       const host=$('frame-engine-host');
-      const occupied=!!host?.querySelector('#frame-file-progress,#frame-boolean-progress,#frame-recognition-notice,#frame-import-notice,#frame-instance-notice')||(!status.hidden&&!!status.textContent);
+      const occupied=!!host?.querySelector('#frame-file-progress,#frame-boolean-progress,#frame-recognition-notice,#frame-import-notice,#frame-instance-notice,#frame-project-notice:not([hidden]),#shareNotice:not([hidden])')||!!host?.parentElement?.querySelector('.frame-view-notice:not([hidden])')||(!status.hidden&&!!status.textContent);
       const top=occupied?'28px':'';
       if(shaderProgressEl.style.top!==top)shaderProgressEl.style.top=top;
     }
@@ -48867,7 +48910,8 @@ window.frameEngine=(()=>{
       const pct=st.total?Math.min(100,Math.round(st.completed*100/st.total)):100;
       shaderPrecompileEl.textContent='Shaders '+pct+'%';
       if(!shaderPrecompileEl.isConnected)host.append(shaderPrecompileEl);
-      const occupied = !!host.querySelector('#frame-file-progress,#frame-boolean-progress,#frame-recognition-notice,#frame-import-notice,#frame-instance-notice,#frame-shader-progress') ||
+      const occupied = !!host.querySelector('#frame-file-progress,#frame-boolean-progress,#frame-recognition-notice,#frame-import-notice,#frame-instance-notice,#frame-project-notice:not([hidden]),#shareNotice:not([hidden]),#frame-shader-progress') ||
+        !!host.parentElement?.querySelector('.frame-view-notice:not([hidden])') ||
         (!status.hidden && !!status.textContent);
       shaderPrecompileEl.style.top=occupied?'28px':'';
     }
@@ -58698,15 +58742,16 @@ plainSurfaceWire: plain
     function frameOrderedReplicaError(error){
       const section=frameViewElement(viewIndex),notice=section?.querySelector(".frame-view-notice");
       const quiet=error?.frameReplicaCapacity||error?.name==='GPUOutOfMemoryError'||/out.of.memory|could not allocate/i.test(error?.message||'');
+      const clearTimer=()=>{if(notice&&notice._replicaTimer&&typeof clearTimeout==='function')clearTimeout(notice._replicaTimer);if(notice)notice._replicaTimer=0;};
       if(error){
         if(section)section.dataset.replicaDrawError=error.message;
         canvas.dataset.replicaDrawError=error.message;
-        if(notice&&!quiet){notice.dataset.replicaDrawError="";notice.textContent="Showing previous frame. "+error.message;notice.hidden=false;}
-        else if(notice&&Object.hasOwn(notice.dataset,"replicaDrawError")){delete notice.dataset.replicaDrawError;notice.hidden=true;}
+        if(notice&&!quiet){clearTimer();notice.dataset.replicaDrawError="";notice.textContent="Showing previous frame. "+error.message;notice.hidden=false;if(typeof setTimeout==='function')notice._replicaTimer=setTimeout(()=>{notice._replicaTimer=0;if(Object.hasOwn(notice.dataset,"replicaDrawError")){delete notice.dataset.replicaDrawError;notice.hidden=true;}},4000);}
+        else if(notice&&Object.hasOwn(notice.dataset,"replicaDrawError")){clearTimer();delete notice.dataset.replicaDrawError;notice.hidden=true;}
       }else{
         if(section)delete section.dataset.replicaDrawError;
         delete canvas.dataset.replicaDrawError;
-        if(notice&&Object.hasOwn(notice.dataset,"replicaDrawError")){delete notice.dataset.replicaDrawError;notice.hidden=true;}
+        if(notice&&Object.hasOwn(notice.dataset,"replicaDrawError")){clearTimer();delete notice.dataset.replicaDrawError;notice.hidden=true;}
       }
     }
     function prepareOrderedReplicaFrame(r){

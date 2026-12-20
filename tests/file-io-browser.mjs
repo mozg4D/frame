@@ -449,9 +449,11 @@ try{
   const winningName=(await find(winning,holder.hash)).name, losingName=(await find(losing,holder.hash)).name;
   const beforeCopy=await readFile(assembly);
   await call(losing,'scene.file.sync');
-  const conflict=(await files(losing)).sync;assert.equal(conflict.state,'conflict');assert.ok(conflict.dirty);
+  const conflict=await files(losing);assert.equal(conflict.sync.state,'conflict');assert.ok(conflict.sync.dirty);
   assert.ok(await losing.locator('#frame-project-reload').isVisible());assert.notEqual(winningName,losingName);
-  await assert.rejects(call(losing,'scene.file.reload',{baseVersion:conflict.baseVersion,version:'stale'}),/review/i);
+  const conflictNotice=await losing.evaluate(()=>{const el=document.querySelector('#frame-project-notice'),host=document.querySelector('#frame-engine-host'),r=el.getBoundingClientRect(),hr=host.getBoundingClientRect(),css=getComputedStyle(el);return {left:Math.round(r.left-hr.left),top:Math.round(r.top-hr.top),padding:css.padding,border:css.borderWidth,background:css.backgroundColor,dismiss:!!document.querySelector('#frame-project-dismiss'),closeButtons:[...el.querySelectorAll('button')].filter(b=>/dismiss|close|×/i.test((b.getAttribute('aria-label')||'')+b.textContent)).length};});
+  assert.ok(conflictNotice.left===8&&conflictNotice.top===8&&conflictNotice.padding==='0px'&&conflictNotice.border==='0px'&&conflictNotice.background==='rgba(0, 0, 0, 0)'&&!conflictNotice.dismiss&&conflictNotice.closeButtons===0,JSON.stringify(conflictNotice));
+  await assert.rejects(call(losing,'scene.file.reload',{baseVersion:conflict.sync.baseVersion,version:'stale'}),/review/i);
   assert.equal((await find(losing,holder.hash)).name,losingName);
   await call(losing,'scene.saveAs',{path:draft});assert.deepEqual(await readFile(assembly),beforeCopy);
   await call(losing,'scene.open',{path:draft});assert.equal((await find(losing,holder.hash)).name,losingName);
@@ -526,6 +528,9 @@ try{
   await call(first,'scene.update',{id:holder.hash,name:'Native folder update'});
   await first.locator('#btnSave').click();
   await second.waitForFunction(id=>FrameProjectFile.status().lastChange?.kind==='updated'&&frameEngine.idle&&frameNodeByHash(id)?.name==='Native folder update',holder.hash,{timeout:20000});
+  const updateNotice=await second.evaluate(()=>{const el=document.querySelector('#frame-project-notice'),host=document.querySelector('#frame-engine-host'),r=el.getBoundingClientRect(),hr=host.getBoundingClientRect(),css=getComputedStyle(el);return {hidden:el.hidden,left:Math.round(r.left-hr.left),top:Math.round(r.top-hr.top),padding:css.padding,border:css.borderWidth,background:css.backgroundColor,dismiss:!!document.querySelector('#frame-project-dismiss')};});
+  assert.ok(!updateNotice.hidden&&updateNotice.left===8&&updateNotice.top===8&&updateNotice.padding==='0px'&&updateNotice.border==='0px'&&updateNotice.background==='rgba(0, 0, 0, 0)'&&!updateNotice.dismiss,JSON.stringify(updateNotice));
+  await second.waitForFunction(()=>document.querySelector('#frame-project-notice')?.hidden===true,{},{timeout:4500});
   await call(first,'scene.update',{id:holder.hash,name:'Native saved'});
   await call(second,'scene.update',{id:holder.hash,name:'Native draft'});
   await call(first,'scene.save');

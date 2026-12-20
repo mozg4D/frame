@@ -33,6 +33,22 @@ const {viewportStatusChecks} = (() => {
     check('Completed operations remove the progress line',await page.locator('#frame-file-progress').count()===0);
     const errors=await page.evaluate(()=>{const out=document.querySelector('#frame-engine-status'),r=out.getBoundingClientRect(),css=getComputedStyle(out);return {top:css.top,left:css.left,whiteSpace:css.whiteSpace};});
     check('Other viewport messages share the top status position',errors.top==='8px'&&errors.left==='8px'&&errors.whiteSpace==='nowrap',errors);
+    const dismiss=await page.evaluate(()=>({dismissEl:!!document.querySelector('#frame-project-dismiss'),projectCloseButtons:[...document.querySelectorAll('#frame-project-notice button')].filter(b=>/dismiss|close|×/i.test((b.getAttribute('aria-label')||'')+b.textContent)).length}));
+    check('Project notice has no close or dismiss button',!dismiss.dismissEl&&dismiss.projectCloseButtons===0,dismiss);
+    await page.context().grantPermissions(['clipboard-read','clipboard-write']);
+    await page.locator('#btnShare').click();
+    await page.locator('#shareNotice').waitFor({state:'visible',timeout:2000});
+    const share=await page.evaluate(()=>{const el=document.querySelector('#shareNotice'),host=document.querySelector('#frame-engine-host'),r=el.getBoundingClientRect(),hr=host.getBoundingClientRect(),css=getComputedStyle(el);return {inHost:host.contains(el),left:Math.round(r.left-hr.left),top:Math.round(r.top-hr.top),height:r.height,padding:css.padding,border:css.borderWidth,whiteSpace:css.whiteSpace,background:css.backgroundColor};});
+    check('Share notice is minimal unboxed text at top-left',share.inHost&&share.left===8&&share.top===8&&share.height<=20&&share.padding==='0px'&&share.border==='0px'&&share.whiteSpace==='nowrap'&&share.background==='rgba(0, 0, 0, 0)',share);
+    await page.waitForFunction(()=>{const el=document.querySelector('#shareNotice');return !el||el.hidden;},{},{timeout:2500});
+    check('Share notice hides automatically',true);
+    await page.evaluate(()=>{window.__savedOpen=window.open;window.open=()=>null;});
+    try{await page.locator('[data-open-view="0"]').click();}finally{await page.evaluate(()=>{window.open=window.__savedOpen;delete window.__savedOpen;});}
+    await page.locator('.frame-view-notice').first().waitFor({state:'visible',timeout:2000});
+    const viewNotice=await page.evaluate(()=>{const el=document.querySelector('.frame-view-notice'),view=el.closest('.view'),r=el.getBoundingClientRect(),vr=view.getBoundingClientRect(),css=getComputedStyle(el);return {left:Math.round(r.left-vr.left),top:Math.round(r.top-vr.top),height:r.height,padding:css.padding,border:css.borderWidth,whiteSpace:css.whiteSpace,background:css.backgroundColor};});
+    check('View notice is minimal unboxed text at top-left',viewNotice.left===8&&viewNotice.top===8&&viewNotice.height<=20&&viewNotice.padding==='0px'&&viewNotice.border==='0px'&&viewNotice.whiteSpace==='nowrap'&&viewNotice.background==='rgba(0, 0, 0, 0)',viewNotice);
+    await page.waitForFunction(()=>document.querySelector('.frame-view-notice')?.hidden===true,{},{timeout:5500});
+    check('View notice hides automatically',true);
     return {checks,timings};
   }finally{await page.evaluate(()=>{__statusObserver.disconnect();delete window.__statusObserver;delete window.__statusRows;});}
 }
