@@ -11,6 +11,7 @@ set(FRAME_CORE_SOURCES
 set(FRAME_GEOMETRY_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/geometry/cad_generators.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/geometry/canonical_mesh.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/geometry/fast_patch_topology.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/geometry/frame_parametric.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/geometry/mesh_boolean.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/geometry/mesh_edit.cpp"

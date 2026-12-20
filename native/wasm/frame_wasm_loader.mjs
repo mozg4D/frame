@@ -1290,6 +1290,355 @@ export async function loadFrameWasm(wasmSource) {
             }
         },
 
+        packFastPatchInput(data, fills, opts = {}) {
+            const cageVertIds = opts.cageVertIds || Object.keys(data.vertices);
+            const cageEdgeIds = opts.cageEdgeIds || Object.keys(data.segments);
+            const vertMap = opts.vertMap || new Map(cageVertIds.map((id, i) => [id, i]));
+            const edgeMap = opts.edgeMap || new Map(cageEdgeIds.map((id, i) => [id, i]));
+            const seqs = Array.isArray(data.sequences) ? data.sequences : [];
+            const seqMap = new Map(seqs.map((q, i) => [q.id, i]));
+            const Vcage = cageVertIds.length;
+            const Ecage = cageEdgeIds.length;
+            const fillList = fills || [];
+            const Fcage = fillList.length;
+
+            const mode = opts.mode === 'organic' ? 'organic' : (opts.mode === 'cad' ? 'cad' : ((opts.subdiv ?? 0) > 0 ? 'organic' : 'cad'));
+            const subdiv = Math.max(0, Math.min(256, Math.round(opts.subdiv ?? (mode === 'organic' ? 6 : 0))));
+            const lodScale = opts.lodScale > 0 ? opts.lodScale : 1;
+            const patchUV = opts.patchUV || null;
+            const hasPatchUv = !!patchUV;
+            const hasRingEdges = opts.ringEdges != null;
+            const ringEdges = hasRingEdges ? opts.ringEdges : null;
+            const cacheParameters = !!opts.cacheParameters;
+            const reuse = opts.reuse || null;
+
+            const flags = (mode === 'organic' ? 1 : 0) |
+                (hasPatchUv ? 2 : 0) |
+                (hasRingEdges ? 4 : 0) |
+                (cacheParameters ? 8 : 0) |
+                (reuse ? 16 : 0);
+
+            let totalBytes = 48 + Vcage * 24 + Ecage * 72;
+            const seqSegs = new Array(seqs.length);
+            for (let i = 0; i < seqs.length; i++) {
+                const segIds = seqs[i].segments || [];
+                const mapped = [];
+                for (let j = 0; j < segIds.length; j++) {
+                    const idx = edgeMap.get(segIds[j]);
+                    if (idx !== undefined) mapped.push(idx);
+                }
+                seqSegs[i] = mapped;
+                totalBytes += 8 + mapped.length * 4;
+            }
+            for (let fi = 0; fi < Fcage; fi++) {
+                const loops = fillList[fi].loops || [];
+                totalBytes += 12;
+                for (let li = 0; li < loops.length; li++) {
+                    totalBytes += 4 + loops[li].length * 8;
+                }
+            }
+            let uvEntries = null;
+            if (hasPatchUv) {
+                uvEntries = new Array(Fcage);
+                for (let fi = 0; fi < Fcage; fi++) {
+                    const fill = fillList[fi];
+                    if (fill.edgeKey === undefined) {
+                        fill.edgeKey = [...new Set(fill.loops.flatMap(l => l.map(r => r.edge)))].sort().join('|');
+                    }
+                    const entry = patchUV.byIndex?.[fi] ?? patchUV.byKey?.get(fill.edgeKey) ?? null;
+                    uvEntries[fi] = entry && entry.length ? entry : null;
+                    totalBytes += 4 + (uvEntries[fi] ? uvEntries[fi].length * 16 : 0);
+                }
+            }
+            const ringIndices = [];
+            if (hasRingEdges) {
+                for (const id of ringEdges) {
+                    const idx = edgeMap.get(id);
+                    if (idx !== undefined) ringIndices.push(idx);
+                }
+                totalBytes += ringIndices.length * 4;
+            }
+            let rDirtyE = null, rDirtyC = null, rOldSub = null, rOldOff = null, rOldParams = null, rOldHard = null, rIncS = null, rIncC = null, rOldKnot = 0;
+            if (reuse) {
+                rDirtyE = reuse.jobs?.edges || [];
+                rDirtyC = reuse.jobs?.cells || [];
+                const lod = reuse.lod;
+                rOldSub = lod?.edgeSubdivs || [];
+                rOldOff = lod?.edgeVertOffset || [];
+                rOldKnot = lod?.knotCount || 0;
+                rOldParams = lod?.parameters || [];
+                rOldHard = lod?.patchHardEdges || [];
+                rIncS = lod?.incidence?.starts || [];
+                rIncC = lod?.incidence?.cells || [];
+                totalBytes += 32 + (rDirtyE.length + rDirtyC.length + rOldSub.length + rOldOff.length + rOldHard.length + rIncS.length + rIncC.length) * 4 + rOldParams.length * 8;
+            }
+
+            const buf = new ArrayBuffer(totalBytes);
+            const v = new DataView(buf);
+            let o = 0;
+            v.setUint32(o, 0x31505046, true); o += 4;
+            v.setUint32(o, flags, true); o += 4;
+            v.setUint32(o, subdiv, true); o += 4;
+            v.setUint32(o, Vcage, true); o += 4;
+            v.setUint32(o, Ecage, true); o += 4;
+            v.setUint32(o, seqs.length, true); o += 4;
+            v.setUint32(o, Fcage, true); o += 4;
+            v.setUint32(o, ringIndices.length, true); o += 4;
+            v.setFloat64(o, +(data.approximation?.angle ?? 10) || 10, true); o += 8;
+            v.setFloat64(o, lodScale, true); o += 8;
+
+            for (let i = 0; i < Vcage; i++) {
+                const p = data.vertices[cageVertIds[i]];
+                v.setFloat64(o, p[0], true); v.setFloat64(o + 8, p[1], true); v.setFloat64(o + 16, p[2], true); o += 24;
+            }
+            for (let i = 0; i < Ecage; i++) {
+                const e = data.segments[cageEdgeIds[i]];
+                const ha = e.ha || [0, 0, 0], hb = e.hb || [0, 0, 0];
+                const sq = e.sequence !== undefined ? seqMap.get(e.sequence) : undefined;
+                const hasAng = e.approximation?.angle !== undefined && e.approximation?.angle !== null;
+                v.setUint32(o, vertMap.get(e.a), true); o += 4;
+                v.setUint32(o, vertMap.get(e.b), true); o += 4;
+                v.setUint32(o, sq !== undefined ? sq : 0xffffffff, true); o += 4;
+                v.setUint32(o, hasAng ? 1 : 0, true); o += 4;
+                v.setFloat64(o, hasAng ? +e.approximation.angle || 0 : 0, true); o += 8;
+                v.setFloat64(o, ha[0], true); v.setFloat64(o + 8, ha[1], true); v.setFloat64(o + 16, ha[2], true); o += 24;
+                v.setFloat64(o, hb[0], true); v.setFloat64(o + 8, hb[1], true); v.setFloat64(o + 16, hb[2], true); o += 24;
+            }
+            for (let i = 0; i < seqs.length; i++) {
+                const mapped = seqSegs[i];
+                v.setUint32(o, seqs[i].closed ? 1 : 0, true); o += 4;
+                v.setUint32(o, mapped.length, true); o += 4;
+                for (let j = 0; j < mapped.length; j++) { v.setUint32(o, mapped[j], true); o += 4; }
+            }
+            for (let fi = 0; fi < Fcage; fi++) {
+                const fill = fillList[fi];
+                const gridKind = fill.grid === 'lathe' ? 2 : fill.grid ? 1 : 0;
+                const loops = fill.loops || [];
+                v.setUint32(o, gridKind, true); o += 4;
+                v.setUint32(o, fill.planar ? 1 : 0, true); o += 4;
+                v.setUint32(o, loops.length, true); o += 4;
+                for (let li = 0; li < loops.length; li++) {
+                    const loop = loops[li];
+                    v.setUint32(o, loop.length, true); o += 4;
+                    for (let ri = 0; ri < loop.length; ri++) {
+                        const r = loop[ri];
+                        v.setUint32(o, edgeMap.get(r.edge), true); o += 4;
+                        v.setUint32(o, r.reversed ? 1 : 0, true); o += 4;
+                    }
+                }
+            }
+            if (hasPatchUv) {
+                for (let fi = 0; fi < Fcage; fi++) {
+                    const entry = uvEntries[fi];
+                    const n = entry ? entry.length : 0;
+                    v.setUint32(o, n, true); o += 4;
+                    for (let k = 0; k < n; k++) {
+                        v.setFloat64(o, entry[k][0], true); v.setFloat64(o + 8, entry[k][1], true); o += 16;
+                    }
+                }
+            }
+            if (hasRingEdges) {
+                for (let i = 0; i < ringIndices.length; i++) { v.setUint32(o, ringIndices[i], true); o += 4; }
+            }
+            if (reuse) {
+                v.setUint32(o, rDirtyE.length, true); o += 4;
+                v.setUint32(o, rDirtyC.length, true); o += 4;
+                v.setUint32(o, rOldSub.length, true); o += 4;
+                v.setUint32(o, rOldKnot >>> 0, true); o += 4;
+                v.setUint32(o, rOldParams.length, true); o += 4;
+                v.setUint32(o, rOldHard.length, true); o += 4;
+                v.setUint32(o, rIncS.length, true); o += 4;
+                v.setUint32(o, rIncC.length, true); o += 4;
+                for (let i = 0; i < rDirtyE.length; i++) { v.setUint32(o, rDirtyE[i], true); o += 4; }
+                for (let i = 0; i < rDirtyC.length; i++) { v.setUint32(o, rDirtyC[i], true); o += 4; }
+                for (let i = 0; i < rOldSub.length; i++) { v.setUint32(o, rOldSub[i], true); o += 4; }
+                for (let i = 0; i < rOldOff.length; i++) { v.setUint32(o, rOldOff[i], true); o += 4; }
+                for (let i = 0; i < rOldParams.length; i++) { v.setFloat64(o, rOldParams[i], true); o += 8; }
+                for (let i = 0; i < rOldHard.length; i++) { v.setUint32(o, rOldHard[i], true); o += 4; }
+                for (let i = 0; i < rIncS.length; i++) { v.setUint32(o, rIncS[i], true); o += 4; }
+                for (let i = 0; i < rIncC.length; i++) { v.setUint32(o, rIncC[i], true); o += 4; }
+            }
+            return { bytes: new Uint8Array(buf), cageVertIds, cageEdgeIds, edgeMap, vertMap };
+        },
+
+        compileFastPatchTopology(data, resolvedCells, optsOrN = 0, patchUVArg = null) {
+            const opts = typeof optsOrN === 'object' && optsOrN !== null ? optsOrN : { subdiv: optsOrN, lodScale: 1, patchUV: patchUVArg };
+            const mode = opts.mode === 'organic' ? 'organic' : (opts.mode === 'cad' ? 'cad' : ((opts.subdiv ?? opts.fsubdiv ?? 0) > 0 ? 'organic' : 'cad'));
+            const subdiv = Math.max(0, Math.min(256, Math.round(opts.subdiv ?? opts.fsubdiv ?? (mode === 'organic' ? 6 : 0))));
+            const lodScale = opts.lodScale > 0 ? opts.lodScale : 1;
+            const patchUV = opts.patchUV ?? patchUVArg ?? null;
+            const fills = resolvedCells.fills;
+            const packed = api.packFastPatchInput(data, fills, {
+                mode, subdiv, lodScale, patchUV,
+                ringEdges: opts.ringEdges ?? null,
+                cacheParameters: !!opts.cacheParameters,
+                reuse: opts.reuse || null,
+            });
+            const pIn = allocBytes(packed.bytes);
+            let h = 0;
+            try {
+                h = ex.frame_wasm_fast_patch_compile(pIn, packed.bytes.byteLength);
+                if (!h) throw new Error(lastError());
+                const hp = ex.frame_wasm_fast_patch_plan_header(h);
+                if (!hp) throw new Error('Invalid WASM FastPatch plan header');
+                const view = dv();
+                let o = hp;
+                const u32 = () => { const x = view.getUint32(o, true); o += 4; return x; };
+                const resMode = u32() === 1 ? 'organic' : 'cad';
+                const resSubdiv = u32();
+                const resRawSubdiv = u32();
+                const maxEdgeSubdiv = u32();
+                const resFlags = u32();
+                const vertexCount = u32();
+                const boundaryVertCount = u32();
+                const triangleCount = u32();
+                const aliasCount = u32();
+                const gpuCellCount = u32();
+                const uniqueEdges = u32();
+                const knotCount = u32();
+                const baseEdgeCount = u32();
+                const virtualEdgeCount = u32();
+                const fillCount = u32();
+                const patchHardEdgesLen = u32();
+                const cellDefsLen = u32();
+                const aliasTasksLen = u32();
+                const wireMasksLen = u32();
+                const lineStreamLen = u32();
+                const cageSubEdgeCount = u32();
+                const incStartsLen = u32();
+                const incCellsLen = u32();
+                const jobOffsetsLen = u32();
+                const uvLen = u32();
+                const paramsLen = u32();
+                const virtualEdgeEndpointsPtr = u32();
+                const edgeEndpointsPtr = u32();
+                const edgeSubdivsPtr = u32();
+                const edgeVertOffsetPtr = u32();
+                const patchHardEdgesPtr = u32();
+                const cellDefsPtr = u32();
+                const aliasTasksPtr = u32();
+                const indicesPtr = u32();
+                const renderIndicesPtr = u32();
+                const linesPtr = u32();
+                const wireMasksPtr = u32();
+                const triWireFlagsPtr = u32();
+                const lineStreamPtr = u32();
+                const cageSubEdgesPtr = u32();
+                const faceRangesPtr = u32();
+                const cellRangesPtr = u32();
+                const incStartsPtr = u32();
+                const incCellsPtr = u32();
+                const jobOffsetsPtr = u32();
+                const uvPtr = u32();
+                const paramsPtr = u32();
+                o += 4; // pad
+                const resLodScale = view.getFloat64(o, true); o += 8;
+                const avgPatchSize = view.getFloat64(o, true);
+
+                const sliceU32 = (ptr, len) => (ptr && len) ? new Uint32Array(mem.buffer, ptr, len).slice() : new Uint32Array(0);
+                const sliceF32 = (ptr, len) => (ptr && len) ? new Float32Array(mem.buffer, ptr, len).slice() : new Float32Array(0);
+                const sliceF64 = (ptr, len) => (ptr && len) ? new Float64Array(mem.buffer, ptr, len).slice() : new Float64Array(0);
+
+                const virtRaw = sliceU32(virtualEdgeEndpointsPtr, virtualEdgeCount * 2);
+                const allEdgeIds = virtualEdgeCount ? packed.cageEdgeIds.slice() : packed.cageEdgeIds;
+                if (virtualEdgeCount) {
+                    for (let i = 0; i < virtualEdgeCount; i++) {
+                        allEdgeIds.push([packed.cageVertIds[virtRaw[i * 2]], packed.cageVertIds[virtRaw[i * 2 + 1]]]);
+                    }
+                }
+                const cseRaw = sliceU32(cageSubEdgesPtr, cageSubEdgeCount * 3);
+                const cageSubEdgeRefs = [];
+                for (let i = 0; i < cseRaw.length; i += 3) {
+                    cageSubEdgeRefs.push(cseRaw[i], [packed.cageEdgeIds[cseRaw[i + 1]], cseRaw[i + 2]]);
+                }
+                const frRaw = sliceU32(faceRangesPtr, fillCount * 2);
+                const crRaw = sliceU32(cellRangesPtr, fillCount * 2);
+                const faceRanges = new Array(fillCount);
+                const cellRanges = new Array(fillCount);
+                for (let i = 0; i < fillCount; i++) {
+                    faceRanges[i] = [frRaw[i * 2], frRaw[i * 2 + 1]];
+                    cellRanges[i] = [crRaw[i * 2], crRaw[i * 2 + 1]];
+                }
+                const incidence = (resFlags & 2) ? {
+                    starts: sliceU32(incStartsPtr, incStartsLen),
+                    cells: sliceU32(incCellsPtr, incCellsLen),
+                    offsets: sliceU32(jobOffsetsPtr, jobOffsetsLen),
+                } : null;
+
+                return {
+                    mode: resMode, subdiv: resSubdiv, rawSubdiv: resRawSubdiv, lodScale: resLodScale, maxEdgeSubdiv,
+                    closed: (resFlags & 1) !== 0, vertexCount, boundaryVertCount, triangleCount, aliasCount, gpuCellCount,
+                    uniqueEdges, avgPatchSize,
+                    cageVertIds: packed.cageVertIds, cageEdgeIds: allEdgeIds, edgeMap: packed.edgeMap,
+                    edgeEndpoints: sliceU32(edgeEndpointsPtr, (baseEdgeCount + virtualEdgeCount) * 2),
+                    edgeSubdivs: sliceU32(edgeSubdivsPtr, baseEdgeCount),
+                    edgeVertOffset: sliceU32(edgeVertOffsetPtr, baseEdgeCount),
+                    patchHardEdges: sliceU32(patchHardEdgesPtr, patchHardEdgesLen),
+                    cellDefs: sliceU32(cellDefsPtr, cellDefsLen),
+                    aliasTasks: sliceU32(aliasTasksPtr, aliasTasksLen),
+                    knotCount, incidence,
+                    parameters: (resFlags & 8) ? sliceF64(paramsPtr, paramsLen) : null,
+                    indices: sliceU32(indicesPtr, triangleCount * 3),
+                    renderIndices: sliceU32(renderIndicesPtr, triangleCount * 3),
+                    lines: sliceU32(linesPtr, uniqueEdges * 2),
+                    wireMasks: sliceU32(wireMasksPtr, wireMasksLen),
+                    triWireFlags: sliceU32(triWireFlagsPtr, triangleCount),
+                    cageSubEdgeRefs,
+                    lineStream: sliceU32(lineStreamPtr, lineStreamLen),
+                    faceRanges, cellRanges,
+                    uv: (resFlags & 4) ? sliceF32(uvPtr, uvLen) : null,
+                };
+            } finally {
+                if (h) ex.frame_wasm_fast_patch_plan_free(h);
+                if (pIn) ex.frame_wasm_free(pIn);
+            }
+        },
+
+        fastPatchHardEdges(data, fills, edgeMap, edgeSubdivs, edgeVertOffset, edgeEndpoints, partial = null) {
+            const baseEdgeCount = edgeSubdivs.length;
+            const cageEdgeIds = new Array(baseEdgeCount);
+            for (const [id, idx] of edgeMap) if (idx < baseEdgeCount) cageEdgeIds[idx] = id;
+            const packed = api.packFastPatchInput(data, fills, {
+                mode: 'cad', cageEdgeIds, edgeMap,
+                reuse: partial || null,
+            });
+            const subArr = edgeSubdivs instanceof Uint32Array ? edgeSubdivs : Uint32Array.from(edgeSubdivs);
+            const offArr = edgeVertOffset instanceof Uint32Array ? edgeVertOffset : Uint32Array.from(edgeVertOffset);
+            const epArr = edgeEndpoints instanceof Uint32Array ? edgeEndpoints : Uint32Array.from(edgeEndpoints);
+            const epBase = epArr.length > baseEdgeCount * 2 ? epArr.subarray(0, baseEdgeCount * 2) : epArr;
+            const pIn = allocBytes(packed.bytes);
+            const pSub = baseEdgeCount ? allocBytes(subArr) : 0;
+            const pOff = baseEdgeCount ? allocBytes(offArr) : 0;
+            const pEp = baseEdgeCount ? allocBytes(epBase) : 0;
+            try {
+                const raw = takeBytesHandle(ex.frame_wasm_fast_patch_hard_edges(pIn, packed.bytes.byteLength, pSub, baseEdgeCount, pEp, pOff));
+                return raw.byteLength ? new Uint32Array(raw.buffer, raw.byteOffset, raw.byteLength >>> 2).slice() : new Uint32Array(0);
+            } finally {
+                if (pEp) ex.frame_wasm_free(pEp);
+                if (pOff) ex.frame_wasm_free(pOff);
+                if (pSub) ex.frame_wasm_free(pSub);
+                if (pIn) ex.frame_wasm_free(pIn);
+            }
+        },
+
+        fastPatchSubdivKey(data, fills, hasPatchUv = false) {
+            const packed = api.packFastPatchInput(data, fills || [], {
+                mode: 'cad',
+                patchUV: hasPatchUv ? { byIndex: [], byKey: new Map() } : null,
+            });
+            const pIn = allocBytes(packed.bytes);
+            try {
+                const raw = takeBytesHandle(ex.frame_wasm_fast_patch_subdiv_key(pIn, packed.bytes.byteLength));
+                const edgeCount = packed.cageEdgeIds.length;
+                const fillCount = fills ? fills.length : 0;
+                const edgeSubdivs = edgeCount ? new Uint32Array(raw.buffer, raw.byteOffset, edgeCount).slice() : new Uint32Array(0);
+                const cellCodes = fillCount ? new Uint8Array(raw.buffer, raw.byteOffset + edgeCount * 4, fillCount).slice() : new Uint8Array(0);
+                return { edgeSubdivs, cellCodes };
+            } finally {
+                if (pIn) ex.frame_wasm_free(pIn);
+            }
+        },
+
         uvUnwrapMesh(positions, indices, method, axis = 1, padding = 0.01, scale = 1, subsetFaces = null) {
             const p = allocBytes(positions), ix = allocBytes(indices);
             const sf = subsetFaces ? allocBytes(subsetFaces instanceof Uint32Array ? subsetFaces : Uint32Array.from(subsetFaces)) : 0;

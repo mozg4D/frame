@@ -606,6 +606,108 @@ async function customSplineClonerPair(web, native) {
   console.log('PASS standalone WASM HASH->STL adaptive spline cloner', stlTris, 'triangles, splineSamples delta', afterSamples - beforeSamples);
 }
 
+async function splinePatchPair(web, native) {
+  const before = (await web('diagnostics.frame')).wasm.stats;
+  const cases = [
+    ['curved quad + triangle', {
+      version: 2, approximation: { angle: 10 }, next: 20,
+      vertices: { v0: [0,0,0], v1: [20,0,0], v2: [20,20,6], v3: [0,20,0], v4: [34,10,4] },
+      segments: {
+        s0: { id: 's0', a: 'v0', b: 'v1', ha: [6,0,4], hb: [-6,0,4], sequence: 'q0' },
+        s1: { id: 's1', a: 'v1', b: 'v2', ha: [0,6,3], hb: [0,-6,2], sequence: 'q0' },
+        s2: { id: 's2', a: 'v2', b: 'v3', ha: [-6,0,2], hb: [6,0,4], sequence: 'q0' },
+        s3: { id: 's3', a: 'v3', b: 'v0', ha: [0,-6,1], hb: [0,6,1], sequence: 'q0' },
+        s4: { id: 's4', a: 'v1', b: 'v4', ha: [4,2,3], hb: [-3,-3,2], sequence: 'q1' },
+        s5: { id: 's5', a: 'v4', b: 'v2', ha: [-3,3,2], hb: [4,-2,1], sequence: 'q1' },
+      },
+      sequences: [
+        { id: 'q0', closed: true, first: 'v0', segments: ['s0','s1','s2','s3'] },
+        { id: 'q1', closed: false, first: 'v1', segments: ['s4','s5'] },
+      ],
+      freeHandles: {},
+    }],
+    ['planar cap with hole', {
+      version: 2, approximation: { angle: 10 }, next: 20,
+      vertices: {
+        o0: [-20,-20,0], o1: [20,-20,0], o2: [20,20,0], o3: [-20,20,0],
+        i0: [-8,-8,0], i1: [-8,8,0], i2: [8,8,0], i3: [8,-8,0],
+      },
+      segments: {
+        so0: { id: 'so0', a: 'o0', b: 'o1', ha: [0,0,0], hb: [0,0,0], sequence: 'qo' },
+        so1: { id: 'so1', a: 'o1', b: 'o2', ha: [0,0,0], hb: [0,0,0], sequence: 'qo' },
+        so2: { id: 'so2', a: 'o2', b: 'o3', ha: [0,0,0], hb: [0,0,0], sequence: 'qo' },
+        so3: { id: 'so3', a: 'o3', b: 'o0', ha: [0,0,0], hb: [0,0,0], sequence: 'qo' },
+        si0: { id: 'si0', a: 'i0', b: 'i1', ha: [0,0,0], hb: [0,0,0], sequence: 'qi' },
+        si1: { id: 'si1', a: 'i1', b: 'i2', ha: [0,0,0], hb: [0,0,0], sequence: 'qi' },
+        si2: { id: 'si2', a: 'i2', b: 'i3', ha: [0,0,0], hb: [0,0,0], sequence: 'qi' },
+        si3: { id: 'si3', a: 'i3', b: 'i0', ha: [0,0,0], hb: [0,0,0], sequence: 'qi' },
+      },
+      sequences: [
+        { id: 'qo', closed: true, first: 'o0', segments: ['so0','so1','so2','so3'] },
+        { id: 'qi', closed: true, first: 'i0', segments: ['si0','si1','si2','si3'] },
+      ],
+      freeHandles: {},
+    }],
+    ['graded corner quad', {
+      version: 2, approximation: { angle: 10 }, next: 20,
+      vertices: { v0: [100,0,0], v1: [100,100,0], v2: [149.71893645610234,100,100], v3: [100,0,100] },
+      segments: {
+        s0: { id: 's0', a: 'v0', b: 'v1', ha: [0,0,0], hb: [0,0,0], sequence: 'q0' },
+        s1: { id: 's1', a: 'v1', b: 'v2', ha: [0,0,0], hb: [13.60827634879543,13.60827634879543,-27.21655269759086], soft: true, sequence: 'q1' },
+        s2: { id: 's2', a: 'v2', b: 'v3', ha: [13.60827634879543,-27.21655269759086,13.60827634879543], hb: [0,0,0], soft: true, sequence: 'q2', approximation: { angle: 2 } },
+        s3: { id: 's3', a: 'v3', b: 'v0', ha: [0,0,0], hb: [0,0,0], sequence: 'q3' },
+      },
+      sequences: [
+        { id: 'q0', closed: false, first: 'v0', segments: ['s0'] },
+        { id: 'q1', closed: false, first: 'v1', segments: ['s1'] },
+        { id: 'q2', closed: false, first: 'v2', segments: ['s2'] },
+        { id: 'q3', closed: false, first: 'v3', segments: ['s3'] },
+      ],
+      freeHandles: {},
+    }],
+  ];
+  let maxVertDelta = 0;
+  for (const [label, data] of cases) {
+    await web('scene.new');
+    const p = await web('scene.create', { type: 'spline_patch', params: { 'auto lod': false } });
+    await web('spline.replace', { id: p.hash, data });
+    const wMesh = await web('diagnostics.mesh', { id: p.hash, geometry: true, volumeOrigin: [0,0,0] });
+    assert.ok(wMesh.triangles > 0 && wMesh.finite && wMesh.indicesValid, `PWA ${label} valid mesh`);
+    const saved = await web('scene.export', { includeData: true });
+    await native('scene.new');
+    await native('scene.open', { name: 'spline-patch-pair.hash', base64: saved.base64 });
+    const np = (await native('scene.inspect')).objects.find(o => o.type === 'spline_patch');
+    assert.ok(np, `EXE missing spline_patch for ${label}`);
+    const nMesh = await native('diagnostics.mesh', { id: np.hash, geometry: true, volumeOrigin: [0,0,0] });
+    assert.equal(nMesh.triangles, wMesh.triangles, `${label} triangle count mismatch`);
+    for (const k of ['min', 'max']) {
+      for (let i = 0; i < 3; i++) {
+        assert.ok(Math.abs(wMesh.bounds[k][i] - nMesh.bounds[k][i]) <= 0.001, `${label} bounds ${k}[${i}] delta`);
+      }
+    }
+    const [wf, nf] = await Promise.all([
+      web('scene.export', { format: 'stl', includeData: true }),
+      native('scene.export', { format: 'stl', includeData: true }),
+    ]);
+    if (wf.transfer) await web('scene.export.release', { id: wf.transfer.id });
+    if (nf.transfer) await native('scene.export.release', { id: nf.transfer.id });
+    const wb = Buffer.from(wf.base64, 'base64'), nb = Buffer.from(nf.base64, 'base64');
+    assert.equal(wb.length, 84 + wMesh.triangles * 50, `${label} PWA STL length`);
+    assert.equal(nb.length, 84 + nMesh.triangles * 50, `${label} EXE STL length`);
+    let err = 0;
+    for (let off = 84; off < wb.length; off += 50) {
+      for (let j = off + 12; j < off + 48; j += 4) err = Math.max(err, Math.abs(wb.readFloatLE(j) - nb.readFloatLE(j)));
+    }
+    maxVertDelta = Math.max(maxVertDelta, err);
+    assert.ok(err <= 0.001, `${label} max STL vertex delta ${err} mm > 0.001 mm`);
+    console.log('PASS spline_patch pair', label, wMesh.triangles, 'tris, maxSTLDelta=' + err.toFixed(6) + ' mm');
+  }
+  const after = (await web('diagnostics.frame')).wasm.stats;
+  assert.ok(after.fastPatchPlans > before.fastPatchPlans, `fastPatchPlans did not increase (${before.fastPatchPlans} -> ${after.fastPatchPlans})`);
+  assert.ok(after.fastPatchPacks > before.fastPatchPacks, `fastPatchPacks did not increase (${before.fastPatchPacks} -> ${after.fastPatchPacks})`);
+  console.log('PASS spline_patch WASM stats delta: plans=+' + (after.fastPatchPlans - before.fastPatchPlans) + ', packs=+' + (after.fastPatchPacks - before.fastPatchPacks) + ', maxSTLDelta=' + maxVertDelta.toFixed(6) + ' mm');
+}
+
 async function checkStaleCore(session) {
   // A valid custom section changes the digest without breaking the module.
   const altered=Buffer.concat([wasm,Buffer.from([0,2,1,120])]);
@@ -702,6 +804,7 @@ try {
     console.log('PASS',type,a.triangles,'triangles, bounds within 0.001 mm, vertex counts',a.vertices,b.vertices);
   }
   await compareGeneratorCages(web,native);
+  await splinePatchPair(web,native);
   await customSplineClonerPair(web,native);
   await playerCheck(session,web,id);
   await checkStaleCore(session);

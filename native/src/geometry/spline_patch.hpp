@@ -139,6 +139,7 @@ struct SplinePatchOptions {
     bool                fastSurface = true;
     bool                autoLod     = true;
     const PatchUvTable* patchUV     = nullptr;
+    f64                 coordScale  = 1.0;
 };
 
 // Byte-for-byte compatible with index.html createFrameSplineCodec (SPL1 magic 0x31504c53).

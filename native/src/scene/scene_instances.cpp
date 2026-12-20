@@ -1,5 +1,6 @@
 #include "scene_store_internal.hpp"
 #include "geometry/spline_sampling.hpp"
+#include <cstring>
 
 namespace frame {
 

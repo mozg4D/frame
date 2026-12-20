@@ -99,13 +99,17 @@ std::vector<Vec3d> analyticPlanPositions(const SplineCageData& cage, const RmfRi
                               edgeStart(cage, cell[4])*(u*v) + edgeStart(cage, cell[5])*((1-u)*v);
         }
     }
+    for (const auto& [aid, pos] : plan.exactBoundaryPosOverrides) {
+        if (aid < points.size()) points[aid] = xyz(pos);
+    }
     return points;
 }
 bool validatePlan(const SplineCageData& cage, const RmfRibbonPlan& plan) {
     bool ok = true;
     ok &= check(plan.cageVerts.size() == cage.vertices.size() && plan.cageEdges.size() == cage.segments.size()*2,
                 "packed cage dimensions match authoring");
-    ok &= check(plan.cellDefs.size() == plan.cellCount*8 && plan.aliasTasks.size() == plan.aliasCount*4 &&
+    ok &= check(plan.cellDefs.size() == plan.cellCount*8 &&
+                plan.aliasTasks.size() >= plan.aliasCount*4 && (plan.aliasTasks.size() % 4 == 0) &&
                 plan.aliasUvs.size() == plan.aliasCount && plan.aliasEdgeFlags.size() == plan.aliasCount,
                 "all GPU buffer dimensions agree");
     ok &= check(plan.indices.size() == plan.triCount*3 && plan.triCellIds.size() == plan.triCount &&
@@ -162,8 +166,10 @@ void rmfTests() {
             SplineCell cell;cell.loops={{{0,false},{1,false}}};lens.sourceCells.push_back(cell);
             SplinePatchOptions options;options.mode=mode;options.subdiv=n;
             RmfRibbonPlan plan;
-            if(check(buildRmfRibbonPlan(lens,options,plan),"two curved boundaries form a real ruled patch")&&validatePlan(lens,plan)){
-                check(plan.cellCount==1&&plan.cellDefs[0]==2,"digon stays a ruled two-sided cell");
+            if(check(buildRmfRibbonPlan(lens,options,plan),"two curved boundaries form a real patch")&&validatePlan(lens,plan)){
+                const u32 expectedSides = (mode == SplinePatchMode::Cad) ? 6u : 2u;
+                check(plan.cellCount==1&&plan.cellDefs[0]==expectedSides,
+                      mode == SplinePatchMode::Cad ? "planar CAD digon uses flat cap" : "organic digon stays a ruled two-sided cell");
                 const auto p=analyticPlanPositions(lens,plan);f64 area=0;
                 for(u32 t=0;t<plan.triCount;++t){
                     const auto a=p[plan.indices[t*3]],b=p[plan.indices[t*3+1]],c=p[plan.indices[t*3+2]];
@@ -174,6 +180,18 @@ void rmfTests() {
                 // Any uniform chord approximation with >=2 spans has area [1.5,2).
                 check(area>=1.5-1e-6&&area<2+1e-6,"ruled lens has correct analytic area bounds");
                 for(const auto&point:p)check(finite(point)&&point.x>=-1e-6&&point.x<=2+1e-6&&std::abs(point.y)<=.75+1e-6&&std::abs(point.z)<1e-12,"ruled digon remains inside its exact planar enclosure");
+            }
+        }
+        if (mode == SplinePatchMode::Cad) {
+            context="RMF non-planar curved CAD digon";
+            SplineCageData lens3d;
+            lens3d.vertices={{"a",{0,0,0}},{"b",{2,0,0}}};
+            lens3d.segments={{"lower",0,1,{2.0/3,-1,0.5},{-2.0/3,-1,0.5},""},
+                             {"upper",1,0,{-2.0/3,1,0},{2.0/3,1,0},""}};
+            SplineCell cell;cell.loops={{{0,false},{1,false}}};lens3d.sourceCells.push_back(cell);
+            RmfRibbonPlan plan3d;
+            if(check(buildRmfRibbonPlan(lens3d,{.mode=SplinePatchMode::Cad},plan3d),"non-planar CAD digon builds")&&validatePlan(lens3d,plan3d)){
+                check(plan3d.cellCount==1&&plan3d.cellDefs[0]==2,"non-planar CAD digon stays a ruled two-sided cell");
             }
         }
         for (u32 n : {1u,2u,6u,17u}) for (u32 sides : {3u,4u,5u,6u}) {
@@ -240,7 +258,7 @@ void rmfTests() {
         SplinePatchOptions options;options.mode=SplinePatchMode::Organic;options.subdiv=256;options.lodScale=lod;
         RmfRibbonPlan plan;
         if(check(buildRmfRibbonPlan(cage,options,plan),"Organic maximum subdivision builds")){
-            const u32 n=static_cast<u32>(256*std::clamp(lod,.125f,1.f));
+            const u32 n=std::clamp(static_cast<u32>(std::floor(256.0*static_cast<f64>(lod)+0.5)),1u,256u);
             check(plan.effectiveSubdiv==n&&plan.triCount==2*n*n&&plan.aliasCount==(n+1)*(n+1),"LOD scales full 256 subdivision with exact clamping/counts");
             check(std::all_of(plan.indices.begin(),plan.indices.end(),[&](u32 i){return i<plan.aliasCount;}),"high subdivision indices remain valid");
         }

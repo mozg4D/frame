@@ -1,4 +1,5 @@
 #include "frame_wasm_abi.hpp"
+#include "geometry/fast_patch_topology.hpp"
 #include "geometry/mesh_edit.hpp"
 #include "geometry/spline_sampling.hpp"
 #include "io/mesh_io.hpp"
@@ -88,12 +89,13 @@ struct PolyEditSlot {
 };
 
 struct FastPatchWireSlot {
-    std::vector<uint32_t> lines;
-    std::vector<uint32_t> triWireFlags;
-    std::vector<uint32_t> wireMasks;
-    std::vector<uint32_t> lineStream;
-    std::vector<uint32_t> cageSubEdges;
+    frame::fast_patch::FastPatchWirePackResult packed;
     WasmFastPatchWireHeader header{};
+};
+
+struct FastPatchPlanSlot {
+    frame::fast_patch::FastPatchTopologyResult result;
+    WasmFastPatchPlanHeader header{};
 };
 
 struct ParsedMeshSlot {
@@ -110,6 +112,7 @@ std::unordered_map<uint32_t, std::unique_ptr<TlasSlot>>          gTlas;
 std::unordered_map<uint32_t, std::unique_ptr<DeleteSlot>>        gDeletes;
 std::unordered_map<uint32_t, std::unique_ptr<PolyEditSlot>>      gPolyEdits;
 std::unordered_map<uint32_t, std::unique_ptr<FastPatchWireSlot>> gFastPatchWires;
+std::unordered_map<uint32_t, std::unique_ptr<FastPatchPlanSlot>> gFastPatchPlans;
 std::unordered_map<uint32_t, std::unique_ptr<ParsedMeshSlot>>    gParsedMeshes;
 std::unordered_map<uint32_t, std::unique_ptr<frame::ClonerPathPlan>> gClonerPaths;
 
@@ -1939,88 +1942,20 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_wire_pack(
     }
 
     auto slot = std::make_unique<FastPatchWireSlot>();
-    FlatMapU64ToU64 cageMap(cagePairCount);
-    for (uint32_t i = 0; i < cagePairCount; ++i) {
-        const uint64_t k = packUndirectedEdge(cageEdgePairsPtr[i * 2u], cageEdgePairsPtr[i * 2u + 1u]);
-        const uint64_t ref = (static_cast<uint64_t>(cageEdgeRefsPtr[i * 2u]) << 32) |
-                             static_cast<uint64_t>(cageEdgeRefsPtr[i * 2u + 1u]);
-        cageMap.insert(k, ref, true);
-    }
-
-    // Reserve approximate unique edge count (~1.5x triCount for closed mesh)
-    const size_t estEdges = std::max<size_t>(16u, static_cast<size_t>(triCount) * 2u);
-    FlatMapU64ToU64 edgeMap(estEdges);
-    slot->lines.reserve(estEdges * 2u);
-    slot->triWireFlags.resize(triCount, 0u);
-
-    uint32_t uniqueEdges = 0u;
-    for (uint32_t f = 0; f < triCount; ++f) {
-        const uint32_t a = indicesPtr[f * 3u];
-        const uint32_t b = indicesPtr[f * 3u + 1u];
-        const uint32_t c = indicesPtr[f * 3u + 2u];
-        const uint64_t k0 = packUndirectedEdge(b, c);
-        const uint64_t k1 = packUndirectedEdge(c, a);
-        const uint64_t k2 = packUndirectedEdge(a, b);
-        uint32_t mask = 0u;
-        if (cageMap.find(k0)) mask |= 1u;
-        if (cageMap.find(k1)) mask |= 2u;
-        if (cageMap.find(k2)) mask |= 4u;
-        slot->triWireFlags[f] = mask;
-
-        const uint32_t eu[3] = {b, c, a};
-        const uint32_t ev[3] = {c, a, b};
-        const uint64_t ek[3] = {k0, k1, k2};
-        for (int s = 0; s < 3; ++s) {
-            if (edgeMap.insert(ek[s], uniqueEdges, false)) {
-                const uint32_t u = eu[s], v = ev[s];
-                slot->lines.push_back(u < v ? u : v);
-                slot->lines.push_back(u < v ? v : u);
-                ++uniqueEdges;
-            }
-        }
-    }
-
-    const uint32_t blocks = (uniqueEdges + 31u) / 32u;
-    slot->wireMasks.assign(1u + static_cast<size_t>(triCount) + static_cast<size_t>(blocks) * 2u, 0u);
-    slot->wireMasks[0] = 1u;
-    if (triCount > 0u) {
-        std::memcpy(slot->wireMasks.data() + 1u, slot->triWireFlags.data(), static_cast<size_t>(triCount) * sizeof(uint32_t));
-    }
-
-    std::vector<uint32_t> cageLineIndices;
-    cageLineIndices.reserve(static_cast<size_t>(cagePairCount) * 2u);
-    slot->cageSubEdges.reserve(static_cast<size_t>(cagePairCount) * 3u);
-    for (uint32_t e = 0; e < uniqueEdges; ++e) {
-        const uint64_t k = packUndirectedEdge(slot->lines[e * 2u], slot->lines[e * 2u + 1u]);
-        uint64_t ref = 0u;
-        if (cageMap.find(k, &ref)) {
-            slot->wireMasks[1u + triCount + (e >> 5u)] |= (1u << (e & 31u));
-            cageLineIndices.push_back(e * 2u);
-            cageLineIndices.push_back(e * 2u + 1u);
-            slot->cageSubEdges.push_back(e);
-            slot->cageSubEdges.push_back(static_cast<uint32_t>(ref >> 32));
-            slot->cageSubEdges.push_back(static_cast<uint32_t>(ref & 0xffffffffu));
-        }
-    }
-
-    slot->lineStream.resize(5u + cageLineIndices.size(), 0u);
-    slot->lineStream[0] = static_cast<uint32_t>(cageLineIndices.size());
-    slot->lineStream[1] = 1u;
-    if (!cageLineIndices.empty()) {
-        std::memcpy(slot->lineStream.data() + 5u, cageLineIndices.data(), cageLineIndices.size() * sizeof(uint32_t));
-    }
+    slot->packed = frame::fast_patch::packFastPatchWire(
+        indicesPtr, triCount, cageEdgePairsPtr, cageEdgeRefsPtr, cagePairCount);
 
     WasmFastPatchWireHeader& h = slot->header;
-    h.uniqueEdges = uniqueEdges;
-    h.triCount = triCount;
-    h.wireMasksLen = static_cast<uint32_t>(slot->wireMasks.size());
-    h.lineStreamLen = static_cast<uint32_t>(slot->lineStream.size());
-    h.cageSubEdgeCount = static_cast<uint32_t>(slot->cageSubEdges.size() / 3u);
-    h.linesPtr = slot->lines.empty() ? 0u : ptrToU32(slot->lines.data());
-    h.triWireFlagsPtr = slot->triWireFlags.empty() ? 0u : ptrToU32(slot->triWireFlags.data());
-    h.wireMasksPtr = slot->wireMasks.empty() ? 0u : ptrToU32(slot->wireMasks.data());
-    h.lineStreamPtr = slot->lineStream.empty() ? 0u : ptrToU32(slot->lineStream.data());
-    h.cageSubEdgesPtr = slot->cageSubEdges.empty() ? 0u : ptrToU32(slot->cageSubEdges.data());
+    h.uniqueEdges = slot->packed.uniqueEdges;
+    h.triCount = slot->packed.triCount;
+    h.wireMasksLen = static_cast<uint32_t>(slot->packed.wireMasks.size());
+    h.lineStreamLen = static_cast<uint32_t>(slot->packed.lineStream.size());
+    h.cageSubEdgeCount = static_cast<uint32_t>(slot->packed.cageSubEdges.size() / 3u);
+    h.linesPtr = slot->packed.lines.empty() ? 0u : ptrToU32(slot->packed.lines.data());
+    h.triWireFlagsPtr = slot->packed.triWireFlags.empty() ? 0u : ptrToU32(slot->packed.triWireFlags.data());
+    h.wireMasksPtr = slot->packed.wireMasks.empty() ? 0u : ptrToU32(slot->packed.wireMasks.data());
+    h.lineStreamPtr = slot->packed.lineStream.empty() ? 0u : ptrToU32(slot->packed.lineStream.data());
+    h.cageSubEdgesPtr = slot->packed.cageSubEdges.empty() ? 0u : ptrToU32(slot->packed.cageSubEdges.data());
 
     const uint32_t handle = gNextAccelHandle++;
     gFastPatchWires.emplace(handle, std::move(slot));
@@ -2034,6 +1969,372 @@ FRAME_WASM_EXPORT const WasmFastPatchWireHeader* frame_wasm_fast_patch_wire_head
 
 FRAME_WASM_EXPORT void frame_wasm_fast_patch_wire_free(uint32_t handle) {
     gFastPatchWires.erase(handle);
+}
+
+namespace {
+
+struct FppReader {
+    const uint8_t* ptr = nullptr;
+    size_t len = 0u;
+    size_t pos = 0u;
+
+    bool readBytes(void* dst, size_t n) {
+        if (n > len - pos) return false;
+        if (n > 0u) std::memcpy(dst, ptr + pos, n);
+        pos += n;
+        return true;
+    }
+    bool readU32(uint32_t& out) { return readBytes(&out, sizeof(uint32_t)); }
+    bool readF64(double& out) { return readBytes(&out, sizeof(double)); }
+};
+
+bool parseFastPatchInput(const uint8_t* data, uint32_t len,
+                         frame::fast_patch::FastPatchCageInput& cage,
+                         frame::fast_patch::FastPatchCompileOptions& opts,
+                         frame::fast_patch::FastPatchReuseInput& reuse,
+                         std::string& err) {
+    cage = {};
+    opts = {};
+    reuse = {};
+    if (len < 48u || !readableRange(data, len, 1u, 1u)) {
+        err = "Truncated FastPatch input header";
+        return false;
+    }
+    FppReader r{data, len, 0u};
+    uint32_t magic = 0u, flags = 0u, subdiv = 0u;
+    uint32_t vertCount = 0u, edgeCount = 0u, seqCount = 0u, fillCount = 0u, ringEdgeCount = 0u;
+    double approxAngle = 10.0, lodScale = 1.0;
+    if (!r.readU32(magic) || magic != 0x31505046u ||
+        !r.readU32(flags) || !r.readU32(subdiv) ||
+        !r.readU32(vertCount) || !r.readU32(edgeCount) ||
+        !r.readU32(seqCount) || !r.readU32(fillCount) ||
+        !r.readU32(ringEdgeCount) ||
+        !r.readF64(approxAngle) || !r.readF64(lodScale)) {
+        err = "Invalid FastPatch input header";
+        return false;
+    }
+    if (!std::isfinite(approxAngle) || !std::isfinite(lodScale)) {
+        err = "Non-finite FastPatch input scalars";
+        return false;
+    }
+    constexpr size_t kMaxVerts = 8u * 1024u * 1024u;
+    if (vertCount > kMaxVerts || edgeCount > kMaxVerts || seqCount > kMaxVerts || fillCount > kMaxVerts || ringEdgeCount > kMaxVerts) {
+        err = "FastPatch input counts exceed limits";
+        return false;
+    }
+
+    cage.approxAngle = approxAngle;
+    opts.mode = (flags & 1u) ? frame::fast_patch::FastPatchMode::Organic : frame::fast_patch::FastPatchMode::Cad;
+    opts.subdiv = subdiv;
+    opts.lodScale = lodScale;
+    opts.hasPatchUv = (flags & 2u) != 0u;
+    opts.hasRingEdges = (flags & 4u) != 0u;
+    opts.cacheParameters = (flags & 8u) != 0u;
+    const bool hasReuse = (flags & 16u) != 0u;
+
+    cage.vertices.resize(vertCount);
+    for (uint32_t i = 0; i < vertCount; ++i) {
+        double xyz[3]{};
+        if (!r.readBytes(xyz, sizeof(xyz))) { err = "Truncated FastPatch vertices"; return false; }
+        cage.vertices[i] = {xyz[0], xyz[1], xyz[2]};
+    }
+
+    cage.edges.resize(edgeCount);
+    for (uint32_t i = 0; i < edgeCount; ++i) {
+        auto& e = cage.edges[i];
+        uint32_t seqIdx = 0u, eFlags = 0u;
+        double eAngle = 0.0, ha[3]{}, hb[3]{};
+        if (!r.readU32(e.a) || !r.readU32(e.b) || !r.readU32(seqIdx) || !r.readU32(eFlags) ||
+            !r.readF64(eAngle) || !r.readBytes(ha, sizeof(ha)) || !r.readBytes(hb, sizeof(hb))) {
+            err = "Truncated FastPatch edges";
+            return false;
+        }
+        if (e.a >= vertCount || e.b >= vertCount) { err = "FastPatch edge vertex out of bounds"; return false; }
+        e.sequenceIndex = (seqIdx == 0xffffffffu) ? frame::kInvalidU32 : seqIdx;
+        e.hasApproxAngle = (eFlags & 1u) != 0u;
+        e.approxAngle = eAngle;
+        e.ha = {ha[0], ha[1], ha[2]};
+        e.hb = {hb[0], hb[1], hb[2]};
+    }
+
+    cage.sequences.resize(seqCount);
+    for (uint32_t i = 0; i < seqCount; ++i) {
+        uint32_t closed = 0u, segCnt = 0u;
+        if (!r.readU32(closed) || !r.readU32(segCnt) || segCnt > (r.len - r.pos) / sizeof(uint32_t)) {
+            err = "Truncated FastPatch sequences";
+            return false;
+        }
+        cage.sequences[i].closed = closed != 0u;
+        cage.sequences[i].segments.resize(segCnt);
+        if (segCnt > 0u && !r.readBytes(cage.sequences[i].segments.data(), static_cast<size_t>(segCnt) * sizeof(uint32_t))) {
+            err = "Truncated FastPatch sequence segments";
+            return false;
+        }
+        for (uint32_t s : cage.sequences[i].segments) {
+            if (s >= edgeCount) { err = "FastPatch sequence segment out of bounds"; return false; }
+        }
+    }
+
+    cage.fills.resize(fillCount);
+    for (uint32_t i = 0; i < fillCount; ++i) {
+        uint32_t gridKind = 0u, planar = 0u, loopCount = 0u;
+        if (!r.readU32(gridKind) || !r.readU32(planar) || !r.readU32(loopCount) || loopCount > 1000000u) {
+            err = "Truncated FastPatch fill header";
+            return false;
+        }
+        auto& fill = cage.fills[i];
+        fill.grid = gridKind == 2u ? frame::fast_patch::FastPatchGridKind::Lathe
+                  : gridKind == 1u ? frame::fast_patch::FastPatchGridKind::Other
+                                   : frame::fast_patch::FastPatchGridKind::None;
+        fill.planar = planar != 0u;
+        fill.loops.resize(loopCount);
+        for (uint32_t li = 0; li < loopCount; ++li) {
+            uint32_t refCount = 0u;
+            if (!r.readU32(refCount) || refCount > (r.len - r.pos) / 8u) {
+                err = "Truncated FastPatch loop";
+                return false;
+            }
+            auto& loop = fill.loops[li];
+            loop.resize(refCount);
+            for (uint32_t ri = 0; ri < refCount; ++ri) {
+                uint32_t eIdx = 0u, rev = 0u;
+                if (!r.readU32(eIdx) || !r.readU32(rev) || eIdx >= edgeCount) {
+                    err = "Invalid FastPatch loop edge ref";
+                    return false;
+                }
+                loop[ri] = {eIdx, rev != 0u};
+            }
+        }
+    }
+
+    if (opts.hasPatchUv) {
+        opts.patchUvByIndex.resize(fillCount);
+        for (uint32_t i = 0; i < fillCount; ++i) {
+            uint32_t uvCnt = 0u;
+            if (!r.readU32(uvCnt) || uvCnt > (r.len - r.pos) / 16u) {
+                err = "Truncated FastPatch UV entry";
+                return false;
+            }
+            auto& entry = opts.patchUvByIndex[i];
+            entry.resize(uvCnt);
+            for (uint32_t k = 0; k < uvCnt; ++k) {
+                double uv[2]{};
+                if (!r.readBytes(uv, sizeof(uv))) { err = "Truncated FastPatch UV coords"; return false; }
+                entry[k] = {uv[0], uv[1]};
+            }
+        }
+    }
+
+    if (opts.hasRingEdges) {
+        if (ringEdgeCount > (r.len - r.pos) / sizeof(uint32_t)) {
+            err = "Truncated FastPatch ringEdges";
+            return false;
+        }
+        opts.ringEdges.resize(ringEdgeCount);
+        if (ringEdgeCount > 0u && !r.readBytes(opts.ringEdges.data(), static_cast<size_t>(ringEdgeCount) * sizeof(uint32_t))) {
+            err = "Truncated FastPatch ringEdges";
+            return false;
+        }
+        for (uint32_t eid : opts.ringEdges) {
+            if (eid >= edgeCount) { err = "FastPatch ringEdge index out of bounds"; return false; }
+        }
+    }
+
+    if (hasReuse) {
+        uint32_t dirtyEdgeCnt = 0u, dirtyCellCnt = 0u, oldEdgeCnt = 0u, oldKnotCnt = 0u;
+        uint32_t oldParamCnt = 0u, oldHardCnt = 0u, incStartsCnt = 0u, incCellsCnt = 0u;
+        if (!r.readU32(dirtyEdgeCnt) || !r.readU32(dirtyCellCnt) ||
+            !r.readU32(oldEdgeCnt) || !r.readU32(oldKnotCnt) ||
+            !r.readU32(oldParamCnt) || !r.readU32(oldHardCnt) ||
+            !r.readU32(incStartsCnt) || !r.readU32(incCellsCnt)) {
+            err = "Truncated FastPatch reuse header";
+            return false;
+        }
+        auto readU32Vec = [&](std::vector<uint32_t>& dst, uint32_t cnt) -> bool {
+            if (cnt > (r.len - r.pos) / sizeof(uint32_t)) return false;
+            dst.resize(cnt);
+            return cnt == 0u || r.readBytes(dst.data(), static_cast<size_t>(cnt) * sizeof(uint32_t));
+        };
+        if (!readU32Vec(reuse.dirtyEdges, dirtyEdgeCnt) ||
+            !readU32Vec(reuse.dirtyCells, dirtyCellCnt) ||
+            !readU32Vec(reuse.oldEdgeSubdivs, oldEdgeCnt) ||
+            !readU32Vec(reuse.oldEdgeVertOffset, oldEdgeCnt)) {
+            err = "Truncated FastPatch reuse arrays";
+            return false;
+        }
+        reuse.oldKnotCount = oldKnotCnt;
+        if (oldParamCnt > (r.len - r.pos) / sizeof(double)) {
+            err = "Truncated FastPatch reuse parameters";
+            return false;
+        }
+        reuse.oldParameters.resize(oldParamCnt);
+        if (oldParamCnt > 0u && !r.readBytes(reuse.oldParameters.data(), static_cast<size_t>(oldParamCnt) * sizeof(double))) {
+            err = "Truncated FastPatch reuse parameters";
+            return false;
+        }
+        if (!readU32Vec(reuse.oldHardEdges, oldHardCnt) ||
+            !readU32Vec(reuse.incidenceStarts, incStartsCnt) ||
+            !readU32Vec(reuse.incidenceCells, incCellsCnt)) {
+            err = "Truncated FastPatch reuse hard/incidence arrays";
+            return false;
+        }
+        opts.reuse = &reuse;
+    }
+
+    if (r.pos != r.len) {
+        err = "Unexpected trailing bytes in FastPatch input";
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_compile(const uint8_t* inputPtr, uint32_t inputLen) {
+    setLastError("");
+    frame::fast_patch::FastPatchCageInput cage;
+    frame::fast_patch::FastPatchCompileOptions opts;
+    frame::fast_patch::FastPatchReuseInput reuse;
+    std::string err;
+    if (!parseFastPatchInput(inputPtr, inputLen, cage, opts, reuse, err)) {
+        setLastError(err);
+        return 0u;
+    }
+    opts.rewriteBoundaryKnotTasks = true;
+    opts.computeBoundaryPositions = false;
+    opts.computeWirePack = true;
+    opts.computeHardEdges = true;
+
+    auto slot = std::make_unique<FastPatchPlanSlot>();
+    if (!frame::fast_patch::compileFastPatchTopology(cage, opts, slot->result, &err)) {
+        setLastError(err.empty() ? "FastPatch topology compile failed" : err);
+        return 0u;
+    }
+
+    const auto& res = slot->result;
+    WasmFastPatchPlanHeader& h = slot->header;
+    h.mode = res.mode == frame::fast_patch::FastPatchMode::Organic ? 1u : 0u;
+    h.subdiv = res.subdiv;
+    h.rawSubdiv = res.rawSubdiv;
+    h.maxEdgeSubdiv = res.maxEdgeSubdiv;
+    h.flags = (res.closed ? 1u : 0u) |
+              (res.hasIncidence ? 2u : 0u) |
+              (!res.uv.empty() ? 4u : 0u) |
+              (!res.parameters.empty() ? 8u : 0u);
+    h.vertexCount = res.vertexCount;
+    h.boundaryVertCount = res.boundaryVertCount;
+    h.triangleCount = res.triangleCount;
+    h.aliasCount = res.aliasCount;
+    h.gpuCellCount = res.gpuCellCount;
+    h.uniqueEdges = res.uniqueEdges;
+    h.knotCount = res.knotCount;
+    h.baseEdgeCount = res.baseEdgeCount;
+    h.virtualEdgeCount = static_cast<uint32_t>(res.virtualEdgeEndpoints.size() / 2u);
+    h.fillCount = static_cast<uint32_t>(res.faceRanges.size() / 2u);
+    h.patchHardEdgesLen = static_cast<uint32_t>(res.patchHardEdges.size());
+    h.cellDefsLen = static_cast<uint32_t>(res.cellDefs.size());
+    h.aliasTasksLen = static_cast<uint32_t>(res.aliasTasks.size());
+    h.wireMasksLen = static_cast<uint32_t>(res.wireMasks.size());
+    h.lineStreamLen = static_cast<uint32_t>(res.lineStream.size());
+    h.cageSubEdgeCount = static_cast<uint32_t>(res.cageSubEdges.size() / 3u);
+    h.incStartsLen = static_cast<uint32_t>(res.incidenceStarts.size());
+    h.incCellsLen = static_cast<uint32_t>(res.incidenceCells.size());
+    h.jobOffsetsLen = static_cast<uint32_t>(res.jobOffsets.size());
+    h.uvLen = static_cast<uint32_t>(res.uv.size());
+    h.paramsLen = static_cast<uint32_t>(res.parameters.size());
+    h.virtualEdgeEndpointsPtr = res.virtualEdgeEndpoints.empty() ? 0u : ptrToU32(res.virtualEdgeEndpoints.data());
+    h.edgeEndpointsPtr = res.edgeEndpoints.empty() ? 0u : ptrToU32(res.edgeEndpoints.data());
+    h.edgeSubdivsPtr = res.edgeSubdivs.empty() ? 0u : ptrToU32(res.edgeSubdivs.data());
+    h.edgeVertOffsetPtr = res.edgeVertOffset.empty() ? 0u : ptrToU32(res.edgeVertOffset.data());
+    h.patchHardEdgesPtr = res.patchHardEdges.empty() ? 0u : ptrToU32(res.patchHardEdges.data());
+    h.cellDefsPtr = res.cellDefs.empty() ? 0u : ptrToU32(res.cellDefs.data());
+    h.aliasTasksPtr = res.aliasTasks.empty() ? 0u : ptrToU32(res.aliasTasks.data());
+    h.indicesPtr = res.indices.empty() ? 0u : ptrToU32(res.indices.data());
+    h.renderIndicesPtr = res.renderIndices.empty() ? 0u : ptrToU32(res.renderIndices.data());
+    h.linesPtr = res.lines.empty() ? 0u : ptrToU32(res.lines.data());
+    h.wireMasksPtr = res.wireMasks.empty() ? 0u : ptrToU32(res.wireMasks.data());
+    h.triWireFlagsPtr = res.triWireFlags.empty() ? 0u : ptrToU32(res.triWireFlags.data());
+    h.lineStreamPtr = res.lineStream.empty() ? 0u : ptrToU32(res.lineStream.data());
+    h.cageSubEdgesPtr = res.cageSubEdges.empty() ? 0u : ptrToU32(res.cageSubEdges.data());
+    h.faceRangesPtr = res.faceRanges.empty() ? 0u : ptrToU32(res.faceRanges.data());
+    h.cellRangesPtr = res.cellRanges.empty() ? 0u : ptrToU32(res.cellRanges.data());
+    h.incStartsPtr = res.incidenceStarts.empty() ? 0u : ptrToU32(res.incidenceStarts.data());
+    h.incCellsPtr = res.incidenceCells.empty() ? 0u : ptrToU32(res.incidenceCells.data());
+    h.jobOffsetsPtr = res.jobOffsets.empty() ? 0u : ptrToU32(res.jobOffsets.data());
+    h.uvPtr = res.uv.empty() ? 0u : ptrToU32(res.uv.data());
+    h.paramsPtr = res.parameters.empty() ? 0u : ptrToU32(res.parameters.data());
+    h.pad = 0u;
+    h.lodScale = res.lodScale;
+    h.avgPatchSize = res.avgPatchSize;
+
+    const uint32_t handle = gNextAccelHandle++;
+    gFastPatchPlans.emplace(handle, std::move(slot));
+    return handle;
+}
+
+FRAME_WASM_EXPORT const WasmFastPatchPlanHeader* frame_wasm_fast_patch_plan_header(uint32_t handle) {
+    auto it = gFastPatchPlans.find(handle);
+    return it != gFastPatchPlans.end() ? &it->second->header : nullptr;
+}
+
+FRAME_WASM_EXPORT void frame_wasm_fast_patch_plan_free(uint32_t handle) {
+    gFastPatchPlans.erase(handle);
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_hard_edges(
+    const uint8_t* inputPtr, uint32_t inputLen,
+    const uint32_t* edgeSubdivsPtr, uint32_t edgeCount,
+    const uint32_t* edgeEndpointsPtr,
+    const uint32_t* edgeVertOffsetPtr) {
+    setLastError("");
+    frame::fast_patch::FastPatchCageInput cage;
+    frame::fast_patch::FastPatchCompileOptions opts;
+    frame::fast_patch::FastPatchReuseInput reuse;
+    std::string err;
+    if (!parseFastPatchInput(inputPtr, inputLen, cage, opts, reuse, err)) {
+        setLastError(err);
+        return 0u;
+    }
+    if (edgeCount > 0u &&
+        (!readableRange(edgeSubdivsPtr, edgeCount, sizeof(uint32_t), alignof(uint32_t)) ||
+         !readableRange(edgeEndpointsPtr, static_cast<size_t>(edgeCount) * 2u, sizeof(uint32_t), alignof(uint32_t)) ||
+         !readableRange(edgeVertOffsetPtr, edgeCount, sizeof(uint32_t), alignof(uint32_t)))) {
+        setLastError("Invalid FastPatch hard-edge buffers");
+        return 0u;
+    }
+    std::vector<uint32_t> pairs;
+    if (!frame::fast_patch::computeFastPatchHardEdges(
+            cage, edgeSubdivsPtr, edgeCount, edgeEndpointsPtr, edgeVertOffsetPtr,
+            opts.reuse, pairs, &err)) {
+        setLastError(err.empty() ? "FastPatch hard-edge computation failed" : err);
+        return 0u;
+    }
+    std::vector<uint8_t> out(pairs.size() * sizeof(uint32_t));
+    if (!pairs.empty()) std::memcpy(out.data(), pairs.data(), out.size());
+    return storeBytesResult(std::move(out));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_fast_patch_subdiv_key(const uint8_t* inputPtr, uint32_t inputLen) {
+    setLastError("");
+    frame::fast_patch::FastPatchCageInput cage;
+    frame::fast_patch::FastPatchCompileOptions opts;
+    frame::fast_patch::FastPatchReuseInput reuse;
+    std::string err;
+    if (!parseFastPatchInput(inputPtr, inputLen, cage, opts, reuse, err)) {
+        setLastError(err);
+        return 0u;
+    }
+    frame::fast_patch::FastPatchSubdivKeyData keyData;
+    if (!frame::fast_patch::computeFastPatchSubdivKeyData(cage, opts.hasPatchUv, keyData, &err)) {
+        setLastError(err.empty() ? "FastPatch subdiv key computation failed" : err);
+        return 0u;
+    }
+    const size_t eBytes = keyData.edgeSubdivs.size() * sizeof(uint32_t);
+    const size_t cBytes = keyData.cellCodes.size();
+    std::vector<uint8_t> out(eBytes + cBytes);
+    if (eBytes > 0u) std::memcpy(out.data(), keyData.edgeSubdivs.data(), eBytes);
+    if (cBytes > 0u) std::memcpy(out.data() + eBytes, keyData.cellCodes.data(), cBytes);
+    return storeBytesResult(std::move(out));
 }
 
 // =============================================================================

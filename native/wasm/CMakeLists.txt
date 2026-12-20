@@ -190,6 +190,11 @@ set(CORE_IO_EXPORTS
     _frame_wasm_fast_patch_wire_pack
     _frame_wasm_fast_patch_wire_header
     _frame_wasm_fast_patch_wire_free
+    _frame_wasm_fast_patch_compile
+    _frame_wasm_fast_patch_plan_header
+    _frame_wasm_fast_patch_plan_free
+    _frame_wasm_fast_patch_hard_edges
+    _frame_wasm_fast_patch_subdiv_key
     _frame_wasm_uv_unwrap_mesh
     _frame_wasm_uv_stats
     _frame_wasm_parse_ply

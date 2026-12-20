@@ -1677,5 +1677,5 @@ void csOrganicEval(uint3 dtid : SV_DispatchThreadID) {
     gv.uv        = meta.xy;
     gv.edgeFlags = asuint(meta.z);
     gv.pad       = 0u;
-    outVerts[vid] = gv;
+    outVerts[i] = gv;
 }
