@@ -2,15 +2,22 @@ import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {extractBetween} from './source-extract.mjs';
 
+let cachedCorePromise = null;
+
 // Instantiate the actual FrameWasmCore IIFE from index.html with an isolated global object
-export async function loadActualBrowserFrameWasmCore() {
-    const html = await readFile(new URL('../index.html', import.meta.url), 'utf8');
-    const WASM_BYTES = await readFile(new URL('../wasm/frame-core.wasm', import.meta.url));
-    const src = extractBetween(html, 'const FrameWasmCore=(()=>{', '// A directional solid field');
-    const start = new Function('globalThis','FrameHash','fetch',src + '\nreturn FrameWasmCore;');
-    const core = start({}, {attachWasm() {}}, async () => new Response(WASM_BYTES, {
-        headers: {'Content-Type': 'application/wasm'}
-    }));
-    assert.equal(await core.ready, true, 'Actual FrameWasmCore failed to initialize');
-    return core;
+export function loadActualBrowserFrameWasmCore() {
+    if (!cachedCorePromise) {
+        cachedCorePromise = (async () => {
+            const html = await readFile(new URL('../index.html', import.meta.url), 'utf8');
+            const WASM_BYTES = await readFile(new URL('../wasm/frame-core.wasm', import.meta.url));
+            const src = extractBetween(html, 'const FrameWasmCore=(()=>{', '// A directional solid field');
+            const start = new Function('globalThis','FrameHash','fetch',src + '\nreturn FrameWasmCore;');
+            const core = start({}, {attachWasm() {}}, async () => new Response(WASM_BYTES, {
+                headers: {'Content-Type': 'application/wasm'}
+            }));
+            assert.equal(await core.ready, true, 'Actual FrameWasmCore failed to initialize');
+            return core;
+        })();
+    }
+    return cachedCorePromise;
 }

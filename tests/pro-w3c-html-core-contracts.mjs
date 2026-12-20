@@ -8,6 +8,7 @@ import vm from 'node:vm';
 import {readFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {textureHistoryFixture} from './materials-uv-cpu.mjs';
+import {loadActualBrowserFrameWasmCore} from './wasm-browser-core.mjs';
 import {printSuiteResult} from './test-policy.mjs';
 import {
   extractBetween,
@@ -21,6 +22,7 @@ import {
 } from './source-extract.mjs';
 
 const html = await readFile(new URL('../index.html', import.meta.url), 'utf8');
+const frameWasm = await loadActualBrowserFrameWasmCore();
 const agents = await readFile(new URL('../AGENTS.md', import.meta.url), 'utf8');
 const sha = value => createHash('sha256').update(value).digest('hex');
 const plain = value => JSON.parse(JSON.stringify(value));
@@ -1328,6 +1330,7 @@ function gestureRenderChecks() {
   });
   bug('W3C-G2', 'Two distinct tiny selected vertices must not be classified as a lone hard vertex', () => {
     const f = controlFixture();
+    f.c.frameWasm = frameWasm;
     run(f.c, script('frame-spline-kernel') + '\nthis.kernel=FrameSplineKernel();\n' +
       line('  function componentEdges(') + line('  function editPlan(') + line('  function selectedControls('));
     const k = f.c.kernel, data = k.createSplineData(), q = k.addSplineSequence(data), r = k.addSplineSequence(data);
@@ -1422,6 +1425,7 @@ function gestureRenderChecks() {
       take('  function tangentBase(', '  function connected(') + line('  function finishTransform(') +
       take('    async function completeGizmo(', '    function bindViewGizmo('), {
       handleScale: .5 / .5522847498307936, cellCache: new WeakMap(), transformEdit: null,
+      frameWasm,
       preview() {}, request() {}, refresh() {}, finishTopology() {}, checkpoint() {},
       FrameMorph: {afterEdit() {}, tagOf: () => null}, window: {frameEngine: {}},
       gizmoRAF: 0, pivotKey: null, componentPivot: null, notifyTransformUI() {}, deferHoverMaps() {},

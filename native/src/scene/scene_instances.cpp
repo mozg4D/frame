@@ -1,5 +1,5 @@
 #include "scene_store_internal.hpp"
-#include "geometry/pwa_cage.hpp"
+#include "geometry/spline_sampling.hpp"
 
 namespace frame {
 
@@ -296,20 +296,10 @@ void SceneStore::expandGenerator(EntityId genId, std::vector<EvaluatedOccurrence
                     return;
                 }
                 std::vector<spline_edit::SampledPolyline> pls;
-#ifndef __EMSCRIPTEN__
-                if (!cad::samplePwaPaths(tsd->cage, pls)) {
+                if (!spline_sampling::sampleSplineCagePaths(tsd->cage, 1000.0, pls)) {
                     path.fail("Object Cloner failed to sample spline path");
                     return;
                 }
-#else
-                // Standalone WASM file conversion has no host kernel. The editor supplies
-                // the PWA samples directly to frame_wasm_cloner_placements.
-                spline_edit::extractOrderedPolylines(tsd->cage, 24u, pls);
-                for (auto& pl : pls) {
-                    for (auto& p : pl.points) p = p * 1000.0;
-                    if (pl.closed && !pl.points.empty()) pl.points.push_back(pl.points.front());
-                }
-#endif
                 Mat4d toGen = Mat4d::mulAffine(invGenW, worldTransforms_[tSlot]);
                 for (int j = 12; j < 15; ++j) toGen.m[j] *= 1000.0;
                 const char* err = nullptr;

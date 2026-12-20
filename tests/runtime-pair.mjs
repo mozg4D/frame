@@ -12,6 +12,7 @@ import {gunzipSync} from 'node:zlib';
 import {launch, ready} from '../tools/browser.mjs';
 import {connectNativeBridge, option, repoRoot} from './native-test-harness.mjs';
 import {compareGeneratorCages} from './generator-cage-parity.mjs';
+import {loadFrameWasm, WasmFormat} from '../native/wasm/frame_wasm_loader.mjs';
 
 const executable = resolve(repoRoot, option('binary','Frame.exe'));
 const digest = bytes => createHash('sha256').update(bytes).digest('base64');
@@ -521,16 +522,88 @@ async function playerCheck(session,web,id) {
     await player.waitForFunction(()=>globalThis.frameHTMLPlayer&&globalThis.frameEngine?.ready!=null);
     const state=await player.evaluate(async()=>{
       await frameEngine.ready;
-      return {id:frameWasm.coreSourceId,placements:frameWasm.diagnostics().stats.clonerPlacements};
+      const stats=frameWasm.diagnostics().stats;
+      return {id:frameWasm.coreSourceId,placements:stats.clonerPlacements,splineSamples:stats.splineSamples};
     });
     assert.equal(state.id,id);
     assert.ok(state.placements>0);
+    assert.ok(state.splineSamples>0,'Expected offline HTML Player splineSamples > 0');
     assert.deepEqual(requests,[]);
-    console.log('PASS offline HTML Player',state.placements,'placements');
+    console.log('PASS offline HTML Player',state.placements,'placements,',state.splineSamples,'splineSamples');
   } finally {
     await player.close();
     await rm(dir,{recursive:true,force:true});
   }
+}
+
+async function customSplineClonerPair(web, native) {
+  const beforeSamples = (await web('diagnostics.frame')).wasm.stats.splineSamples;
+  await web('scene.new');
+  const sp = await web('scene.create', { type: 'spline' });
+  const cage = {
+    version: 2,
+    approximation: { angle: 10 },
+    next: 20,
+    vertices: {
+      v0: [0, 0, 0],
+      v1: [30, 10, 0],
+      v2: [60, 0, 10],
+      c0: [80, 0, 0],
+      c1: [110, 0, 5],
+      c2: [110, 28, 0],
+      c3: [80, 24, -4],
+    },
+    segments: {
+      s0: { id: 's0', a: 'v0', b: 'v1', ha: [0, 14, 0], hb: [-1, 3, 0], soft: true, sequence: 'qOpen', approximation: { angle: 2 } },
+      s1: { id: 's1', a: 'v1', b: 'v2', ha: [12, -18, 5], hb: [-10, 15, 2], soft: true, sequence: 'qOpen' },
+      sc0: { id: 'sc0', a: 'c0', b: 'c1', ha: [10, -8, 2], hb: [-10, -6, 0], soft: true, sequence: 'qClosed' },
+      sc1: { id: 'sc1', a: 'c1', b: 'c2', ha: [8, 10, -2], hb: [6, -9, 3], soft: true, sequence: 'qClosed' },
+      sc2: { id: 'sc2', a: 'c2', b: 'c3', ha: [-8, 9, -2], hb: [10, 4, 2], soft: true, sequence: 'qClosed' },
+      sc3: { id: 'sc3', a: 'c3', b: 'c0', ha: [-9, -6, 0], hb: [-4, 12, 3], soft: true, sequence: 'qClosed' },
+    },
+    sequences: [
+      { id: 'qOpen', closed: false, first: 'v0', segments: ['s0', 's1'] },
+      { id: 'qClosed', closed: true, first: 'c0', segments: ['sc0', 'sc1', 'sc2', 'sc3'] },
+    ],
+    freeHandles: {},
+  };
+  await web('spline.replace', { id: sp.hash, data: cage });
+  const src = await web('mesh.create', { vertices: [0,0,0, 2,0,0, 0,2,0], indices: [0,1,2] });
+  const cln = await web('scene.create', {
+    type: 'cloner', inputs: [src.hash],
+    params: { type: 'object', object: sp.hash, step: 15, offset: -3, align: 'tangent' },
+  });
+  const webTangent = await web('diagnostics.replicas', { id: cln.hash, limit: 1000 });
+  assert.ok(webTangent.count > 0 && webTangent.copies.length === webTangent.count);
+  const afterSamples = (await web('diagnostics.frame')).wasm.stats.splineSamples;
+  assert.ok(afterSamples > beforeSamples, `Expected splineSamples to increase (${beforeSamples} -> ${afterSamples})`);
+
+  const saved = await web('scene.export', { includeData: true });
+  const hashBytes = Buffer.from(saved.base64, 'base64');
+  await native('scene.new');
+  await native('scene.open', { name: 'custom-spline-cloner.hash', base64: saved.base64 });
+  const nativeCloner = (await native('scene.inspect')).objects.find(o => o.type === 'cloner');
+  assert.ok(nativeCloner, 'Native scene missing Cloner');
+  const nativeTangent = await native('diagnostics.replicas', { id: nativeCloner.hash, limit: 1000 });
+  compare('custom spline object cloner (tangent)', webTangent.copies, nativeTangent.copies, 1e-9);
+
+  await Promise.all([
+    web('scene.update', { id: cln.hash, params: { align: 'parallel' } }),
+    native('scene.update', { id: nativeCloner.hash, params: { align: 'parallel' } }),
+  ]);
+  const [webParallel, nativeParallel] = await Promise.all([
+    web('diagnostics.replicas', { id: cln.hash, limit: 1000 }),
+    native('diagnostics.replicas', { id: nativeCloner.hash, limit: 1000 }),
+  ]);
+  compare('custom spline object cloner (parallel)', webParallel.copies, nativeParallel.copies, 1e-9);
+
+  // Standalone WASM HASH -> STL must evaluate the Cloner via shared adaptive spline sampling.
+  const loader = await loadFrameWasm(wasm);
+  const stlBytes = loader.convertFormat(WasmFormat.HASH, hashBytes, WasmFormat.STL, 0.001);
+  assert.ok(stlBytes.byteLength >= 84, 'Standalone WASM STL output too small');
+  const stlTris = new DataView(stlBytes.buffer, stlBytes.byteOffset, stlBytes.byteLength).getUint32(80, true);
+  assert.equal(stlTris, webTangent.count, `WASM HASH->STL triangle count ${stlTris} != adaptive Cloner count ${webTangent.count}`);
+  console.log('PASS standalone WASM HASH->STL adaptive spline cloner', stlTris, 'triangles, splineSamples delta', afterSamples - beforeSamples);
 }
 
 async function checkStaleCore(session) {
@@ -600,7 +673,6 @@ try {
     }
   }
   assert.ok((await web('diagnostics.frame')).wasm.stats.clonerPlacements>start.wasm.stats.clonerPlacements);
-  await playerCheck(session,web,id);
   for(const [shape,params] of [
     ['circle',{step:19,offset:-1,align:'tangent'}],
     ['helix',{step:19,offset:-1,align:'tangent'}],
@@ -630,6 +702,8 @@ try {
     console.log('PASS',type,a.triangles,'triangles, bounds within 0.001 mm, vertex counts',a.vertices,b.vertices);
   }
   await compareGeneratorCages(web,native);
+  await customSplineClonerPair(web,native);
+  await playerCheck(session,web,id);
   await checkStaleCore(session);
   if(process.argv.includes('--large-cloner')) {
     console.log('Checking 250500 placements including the last four');

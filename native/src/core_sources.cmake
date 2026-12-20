@@ -22,6 +22,7 @@ set(FRAME_GEOMETRY_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/geometry/rmf_ribbon_plan.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/geometry/spline_edit.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/geometry/spline_patch.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/geometry/spline_sampling.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/geometry/uv_tools.cpp"
 )
 

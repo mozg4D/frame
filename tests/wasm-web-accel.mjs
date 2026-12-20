@@ -2,6 +2,7 @@
 // benchmark suite for all 9 Web CPU-JS -> C++23 WASM acceleration subsystems in wasm/frame-core.wasm.
 import assert from 'node:assert/strict';
 import {FramePolygonKernel as jsPolygonKernel} from './reference/polygon.mjs';
+import * as splineRef from './reference/spline_sampling.mjs';
 import {loadActualBrowserFrameWasmCore} from './wasm-browser-core.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -1390,7 +1391,249 @@ async function main() {
     }
 
     // =========================================================================
-    // 10. Memory Stability (50x repeated calls -> 0 bytes WASM memory growth)
+    // 11. Adaptive Spline Sampling & Organic Edge Density (C++23 WASM vs JS)
+    // =========================================================================
+    {
+        // Source hygiene: superseded JS math must stay removed from index.html.
+        const kernelMatch = HTML.match(/<script id="frame-spline-kernel"[^>]*>([\s\S]*?)<\/script>/);
+        assert.ok(kernelMatch, 'Missing frame-spline-kernel in index.html');
+        const kernelSrc = kernelMatch[1];
+        for (const removed of ['function balanceChordTurns(', 'function splineTurnIntegral(', 'function stationaryParameters(']) {
+            assert.equal(kernelSrc.includes(removed), false, `Superseded JS math still present in frame-spline-kernel: ${removed}`);
+        }
+        const engineMatch = HTML.match(/<script id="frame-native-engine"[^>]*>([\s\S]*?)<\/script>/);
+        assert.ok(engineMatch, 'Missing frame-native-engine in index.html');
+        assert.equal(engineMatch[1].includes('function organicDensity('), false, 'Superseded organicDensity still present in frame-native-engine');
+
+        // splineIsStraight
+        const straightCases = [
+            [[0,0,0], [10,0,0], [0,0,0], [0,0,0]],                         // straight zero handles
+            [[0,0,0], [10,0,0], [3,0,0], [-3,0,0]],                        // collinear monotone
+            [[0,0,0], [10,0,0], [-2,0,0], [0,0,0]],                        // non-monotone reversed ha
+            [[0,0,0], [10,0,0], [12,0,0], [0,0,0]],                        // out-of-range overshooting ha
+            [[0,0,0], [10,0,0], [3,2,0], [-3,2,0]],                        // curved
+            [[5,5,5], [5,5,5], [0,0,0], [0,0,0]],                          // degenerate zero-length
+            [[1,2,3], [4,6,8], [1,4/3,5/3], [-1,-4/3,-5/3]],               // 3D collinear monotone
+            [[1,2,3], [4,6,8], [1,4/3,5/3], [-1,-4/3,-5/3 + 1e-6]],        // tiny 3D bow
+        ];
+        for (const [p0, p3, ha, hb] of straightCases) {
+            const cp = [p0, [p0[0]+ha[0], p0[1]+ha[1], p0[2]+ha[2]], [p3[0]+hb[0], p3[1]+hb[1], p3[2]+hb[2]], p3];
+            const jv = splineRef.isStraightCubic(p0, p3, ha, hb);
+            const cv = core.splineIsStraight(cp);
+            const lv = loader.splineIsStraight(cp);
+            assert.equal(cv, jv, `splineIsStraight core mismatch for ${JSON.stringify(cp)}`);
+            assert.equal(lv, cv, `splineIsStraight loader mismatch for ${JSON.stringify(cp)}`);
+        }
+
+        // splineStationaryParams (389 curves matching splineSampleCacheExactChecks)
+        const statCurves = [[0,1,0,1],[0,1,1,0],[0,2,-1,1],[1,1,1,1],[0,1e-10,2e-10,2e-10]].map(xs => xs.map(x => [x,0,0]));
+        let seed = 7369;
+        const rand = () => ((seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 2 ** 32);
+        for (let i = 0; i < 384; i++) {
+            const pts = Array.from({length: 4}, () => Array.from({length: 3}, () => rand() * 4 - 2));
+            if (i % 2 === 0) for (let k = 0; k < 4; k++) pts[k][i % 3] = k * (i % 4 ? -1 : 1) + (i % 7 ? 0 : 1e12);
+            statCurves.push(pts);
+        }
+        let maxStatErr = 0;
+        for (let i = 0; i < statCurves.length; i++) {
+            const cp = statCurves[i];
+            const jr = splineRef.stationaryParameters(cp);
+            const cr = core.splineStationaryParams(cp);
+            const lr = loader.splineStationaryParams(cp);
+            assert.equal(cr.length, jr.length, `stationaryParams count mismatch at curve ${i}`);
+            assert.deepEqual(lr, cr, `stationaryParams loader vs core mismatch at curve ${i}`);
+            for (let k = 0; k < jr.length; k++) {
+                const err = Math.abs(cr[k] - jr[k]);
+                if (err > maxStatErr) maxStatErr = err;
+                assert.ok(err <= 1e-12, `stationaryParams err ${err} at curve ${i}[${k}]`);
+            }
+        }
+
+        // splineTurnIntegral
+        const kArc = 4 * (Math.SQRT2 - 1) / 3;
+        const turnCurves = [
+            [[0,0,0],[10,0,0],[10,10,0],[0,10,0]],                         // semicircle (> pi/2)
+            [[1,0,0],[1,kArc,0],[kArc,1,0],[0,1,0]],                       // quarter circle (~ pi/2)
+            [[0,0,0],[1,0,0],[2,0,0],[3,0,0]],                             // straight
+            [[0,0,0],[10,3,0],[20,-3,0],[30,0,0]],                         // mild inflection (< pi/2)
+            [[0,0,0],[50,0,0],[-50,2,0],[0,4,0]],                          // loop / tight turn (> pi)
+            [[146.972,-9.03,.904],[149.797,36.63,-2.313],[163.929,107.56,-9.098],[157.84,188.783,-12.784]], // uneven inflection
+        ];
+        let maxTurnErr = 0;
+        for (const cp of turnCurves) {
+            for (const tol of [1e-5, 1e-9]) {
+                const jr = splineRef.splineTurnIntegral(splineRef.cubicTurnRate(cp), 0, 1, tol);
+                const cr = core.splineTurnIntegral(cp, 0, 1, tol);
+                const lr = loader.splineTurnIntegral(cp, 0, 1, tol);
+                const err = Math.abs(cr - jr);
+                if (err > maxTurnErr) maxTurnErr = err;
+                assert.ok(err <= 1e-12, `splineTurnIntegral err ${err} for tol=${tol}`);
+                assert.equal(lr, cr, 'splineTurnIntegral loader vs core must be bit-exact');
+            }
+        }
+
+        // splineAdaptiveBreaks
+        const breakCurves = [
+            { name: 'quarter-arc', cp: [[10,0,0],[10,10*kArc,0],[10*kArc,10,0],[0,10,0]] },
+            { name: 'half-arc', cp: [[0,0,0],[0,40/3,0],[20,40/3,0],[20,0,0]] },
+            { name: 'helix-3d', cp: [[10,0,0],[10,10*kArc,2],[10*kArc,10,4],[0,10,6]] },
+            { name: 'uneven-1', cp: [[146.972,-9.03,.904],[149.797,36.63,-2.313],[163.929,107.56,-9.098],[157.84,188.783,-12.784]] },
+            { name: 'uneven-2', cp: [[243.097,195.086,-14.737],[239.933,237.298,-16.653],[219.646,276.861,-16.114],[219.737,287.809,-16.331]] },
+            { name: 'uneven-3', cp: [[0,0,0],[0,14,0],[29,13,0],[30,10,0]] },
+            { name: 'near-stat-spike', cp: [[0,0,0],[1e-7,0,0],[5,10,0],[10,0,0]] },
+            { name: 'near-stat-prec-lim', cp: [[0,0,0],[1e-17,1e-17,0],[10,10,0],[20,0,0]] },
+            { name: 'tiny-1e-10', cp: [[0,0,0],[0,1e-10,0],[1e-10,1e-10,0],[1e-10,0,0]] },
+            { name: 'large-1e6', cp: [[0,0,0],[0,1e6,0],[1e6,1e6,0],[1e6,0,0]] },
+            { name: 'tight-hairpin', cp: [[0,0,0],[500,1,0],[-500,-1,0.5],[0,0,1]] },
+            { name: 'near-stat-high-turn', cp: [[0,0,0],[1e-7,1e-8,0],[-100,1e-4,0],[1e-6,0,0]] },
+        ];
+        const testAngles = [1, 5, 10, 15, 30, 90];
+        let maxBreakErr = 0, maxChordDegErr = 0, maxBreakCount = 0;
+        const chordTurnDegs = (cp, breaks) => {
+            const pts = breaks.map(b => splineRef.cubicPoint(cp, b.t));
+            const out = [];
+            for (let i = 2; i < pts.length; i++) {
+                const u = [pts[i-1][0]-pts[i-2][0], pts[i-1][1]-pts[i-2][1], pts[i-1][2]-pts[i-2][2]];
+                const v = [pts[i][0]-pts[i-1][0], pts[i][1]-pts[i-1][1], pts[i][2]-pts[i-1][2]];
+                const du = Math.hypot(u[0], u[1], u[2]), dv = Math.hypot(v[0], v[1], v[2]);
+                if (!(du > 0 && dv > 0)) { out.push(0); continue; }
+                const cs = Math.max(-1, Math.min(1, (u[0]*v[0] + u[1]*v[1] + u[2]*v[2]) / (du * dv)));
+                out.push(Math.acos(cs) * 180 / Math.PI);
+            }
+            return out;
+        };
+        const jsStart = performance.now();
+        const jsBreakCache = [];
+        for (const c of breakCurves) {
+            const rel = c.cp.map(p => [p[0] - c.cp[0][0], p[1] - c.cp[0][1], p[2] - c.cp[0][2]]);
+            for (const angle of testAngles) {
+                jsBreakCache.push(splineRef.adaptiveCubicBreaks(rel, angle));
+            }
+        }
+        const jsSplineMs = performance.now() - jsStart;
+
+        const wasmStart = performance.now();
+        let bi = 0;
+        for (const c of breakCurves) {
+            const rel = c.cp.map(p => [p[0] - c.cp[0][0], p[1] - c.cp[0][1], p[2] - c.cp[0][2]]);
+            const tTol = (c.name === 'tight-hairpin' || c.name === 'near-stat-spike' || c.name === 'large-1e6') ? 1e-6 : 1e-11;
+            for (const angle of testAngles) {
+                const jr = jsBreakCache[bi++];
+                const cr = core.splineAdaptiveBreaks(c.cp, angle);
+                const lr = loader.splineAdaptiveBreaks(c.cp, angle);
+                if (cr.length > maxBreakCount) maxBreakCount = cr.length;
+                assert.equal(cr.length, jr.length, `adaptiveBreaks(${c.name}, ${angle}) count ${cr.length} vs ${jr.length}`);
+                assert.deepEqual(lr, cr, `adaptiveBreaks(${c.name}, ${angle}) loader vs core mismatch`);
+                for (let k = 0; k < jr.length; k++) {
+                    assert.deepEqual(Object.keys(cr[k]).sort(), ['precisionLimited', 'stationary', 't']);
+                    assert.equal(cr[k].stationary, jr[k].stationary, `adaptiveBreaks(${c.name}, ${angle})[${k}] stationary`);
+                    assert.equal(cr[k].precisionLimited, jr[k].precisionLimited, `adaptiveBreaks(${c.name}, ${angle})[${k}] precisionLimited`);
+                    const err = Math.abs(cr[k].t - jr[k].t);
+                    if (err > maxBreakErr) maxBreakErr = err;
+                    assert.ok(err <= tTol, `adaptiveBreaks(${c.name}, ${angle})[${k}] err=${err} > ${tTol}`);
+                }
+                if (cr.length >= 3) {
+                    const ja = chordTurnDegs(rel, jr), wa = chordTurnDegs(rel, cr);
+                    for (let k = 0; k < ja.length; k++) {
+                        const degErr = Math.abs(wa[k] - ja[k]);
+                        if (degErr > maxChordDegErr) maxChordDegErr = degErr;
+                        assert.ok(degErr <= 1e-5, `adaptiveBreaks(${c.name}, ${angle}) chord[${k}] degErr=${degErr}`);
+                    }
+                }
+            }
+        }
+        const wasmSplineMs = performance.now() - wasmStart;
+
+        // Translation invariance (allowing IEEE-754 cancellation when shifting decimal coords by 1e4)
+        const shift = [1e4, -2e4, 5e3];
+        const baseCp = breakCurves[3].cp;
+        const shiftedCp = baseCp.map(p => [p[0]+shift[0], p[1]+shift[1], p[2]+shift[2]]);
+        const baseBreaks = core.splineAdaptiveBreaks(baseCp, 5);
+        const shiftedBreaks = core.splineAdaptiveBreaks(shiftedCp, 5);
+        assert.equal(shiftedBreaks.length, baseBreaks.length, 'Translation invariance count');
+        for (let k = 0; k < baseBreaks.length; k++) {
+            assert.equal(shiftedBreaks[k].stationary, baseBreaks[k].stationary, 'Translation invariance stationary');
+            assert.equal(shiftedBreaks[k].precisionLimited, baseBreaks[k].precisionLimited, 'Translation invariance precisionLimited');
+            assert.ok(Math.abs(shiftedBreaks[k].t - baseBreaks[k].t) <= 1e-12, `Translation invariance t[${k}]`);
+        }
+
+        // Invalid input throws
+        assert.throws(() => core.splineAdaptiveBreaks([[NaN,0,0],[1,0,0],[2,0,0],[3,0,0]], 10));
+        assert.throws(() => loader.splineAdaptiveBreaks([[0,0,0],[Infinity,0,0],[2,0,0],[3,0,0]], 10));
+
+        // Organic edge density (single Float64 + batch & single-edge Float32 pack)
+        const orgVerts = new Float32Array([
+            0,0,0,1,   10,0,0,1,   10,12,3,1,   0,15,-2,1,   25,5,1,1,
+        ]);
+        const orgSpecs = [
+            { a: 0, b: 1, ha: [2, 5, 1], hb: [-2, 4, -1] },      // curved
+            { a: 1, b: 2, ha: [0, 0, 0], hb: [-3, -6, 2] },      // zero start handle
+            { a: 2, b: 3, ha: [4, -5, 3], hb: [0, 0, 0] },       // zero end handle
+            { a: 3, b: 4, ha: [0, 0, 0], hb: [0, 0, 0] },        // straight early-out
+            { a: 0, b: 4, ha: [8, 12, -4], hb: [-9, 7, 6] },     // asymmetric 3D
+        ];
+        const edgeCount = orgSpecs.length;
+        const buildOrgEdges = () => {
+            const arr = new Float32Array(edgeCount * (8 + splineRef.FAST_RMF_N));
+            const u32 = new Uint32Array(arr.buffer);
+            for (let i = 0; i < edgeCount; i++) {
+                const s = orgSpecs[i], k = 8 * i;
+                arr[k] = s.ha[0]; arr[k+1] = s.ha[1]; arr[k+2] = s.ha[2]; u32[k+3] = s.a;
+                arr[k+4] = s.hb[0]; arr[k+5] = s.hb[1]; arr[k+6] = s.hb[2]; u32[k+7] = s.b;
+            }
+            return arr;
+        };
+        let maxOrgF64Err = 0;
+        for (const s of orgSpecs) {
+            const dx = orgVerts[4*s.b] - orgVerts[4*s.a], dy = orgVerts[4*s.b+1] - orgVerts[4*s.a+1], dz = orgVerts[4*s.b+2] - orgVerts[4*s.a+2];
+            const jOut = new Float64Array(splineRef.FAST_RMF_N);
+            const cOut = new Float64Array(splineRef.FAST_RMF_N);
+            const lOut = new Float64Array(splineRef.FAST_RMF_N);
+            splineRef.organicDensity(jOut, 0, dx, dy, dz, s.ha[0], s.ha[1], s.ha[2], s.hb[0], s.hb[1], s.hb[2]);
+            core.organicEdgeDensityOne(dx, dy, dz, s.ha[0], s.ha[1], s.ha[2], s.hb[0], s.hb[1], s.hb[2], cOut, 0);
+            loader.organicEdgeDensityOne(dx, dy, dz, s.ha[0], s.ha[1], s.ha[2], s.hb[0], s.hb[1], s.hb[2], lOut, 0);
+            assertBitExact(lOut, cOut, 'organicEdgeDensityOne loader vs core');
+            for (let j = 0; j < splineRef.FAST_RMF_N; j++) {
+                const err = Math.abs(cOut[j] - jOut[j]);
+                if (err > maxOrgF64Err) maxOrgF64Err = err;
+                assert.ok(err <= 1e-12, `organicEdgeDensityOne err=${err}`);
+            }
+        }
+        const jBatch = buildOrgEdges(), cBatch = buildOrgEdges(), lBatch = buildOrgEdges();
+        splineRef.packOrganicDensity(orgVerts, jBatch, edgeCount, 0, edgeCount);
+        core.packOrganicDensity(orgVerts, cBatch, edgeCount, 0, edgeCount);
+        loader.packOrganicDensity(orgVerts, lBatch, edgeCount, 0, edgeCount);
+        assertBitExact(lBatch, cBatch, 'packOrganicDensity batch loader vs core');
+        assertCloseArray(cBatch, jBatch, 1e-6, 'packOrganicDensity batch core vs JS');
+        // Single-edge live-drag path
+        const jOne = buildOrgEdges(), cOne = buildOrgEdges(), lOne = buildOrgEdges();
+        for (let i = 0; i < edgeCount; i++) {
+            splineRef.packOrganicDensity(orgVerts, jOne, edgeCount, i, i + 1);
+            core.packOrganicDensity(orgVerts, cOne, edgeCount, i, i + 1);
+            loader.packOrganicDensity(orgVerts, lOne, edgeCount, i, i + 1);
+        }
+        assertBitExact(lOne, cOne, 'packOrganicDensity single-edge loader vs core');
+        assertCloseArray(cOne, jOne, 1e-6, 'packOrganicDensity single-edge core vs JS');
+        assert.equal(cOne[8 * edgeCount + 3 * splineRef.FAST_RMF_N], 0, 'Straight edge early-out writes 0');
+
+        results.push({
+            name: 'Adaptive Spline + Organic Density',
+            jsMs: jsSplineMs,
+            wasmMs: wasmSplineMs,
+            maxStatErr,
+            maxTurnErr,
+            maxBreakErr,
+            maxChordDegErr,
+            maxBreakCount,
+            maxOrgF64Err,
+        });
+        if (process.argv.includes('--verbose')) {
+            console.log(`Spline parity: maxStatErr=${maxStatErr.toExponential(2)} maxTurnErr=${maxTurnErr.toExponential(2)} maxBreakErr=${maxBreakErr.toExponential(2)} maxChordDegErr=${maxChordDegErr.toExponential(2)} maxBreaks=${maxBreakCount} maxOrgF64Err=${maxOrgF64Err.toExponential(2)}`);
+        }
+    }
+
+    // =========================================================================
+    // 12. Memory Stability (50x repeated calls -> 0 bytes WASM memory growth)
     // =========================================================================
     {
         const box = makeClosedBoxMesh(10);
@@ -1401,6 +1644,11 @@ async function main() {
         const plyBuf = fs.readFileSync(path.join(ROOT, 'tests/scenes/ply/tet.ply'));
         const objBuf = fs.readFileSync(path.join(ROOT, 'tests/scenes/obj-import/box.obj'));
         const vtkBuf = fs.readFileSync(path.join(ROOT, 'tests/scenes/print-formats/vtk/polyEx.vtk'));
+        const memCp = [[146.972,-9.03,.904],[149.797,36.63,-2.313],[163.929,107.56,-9.098],[157.84,188.783,-12.784]];
+        const memOrgV = new Float32Array([0,0,0,1, 10,0,0,1]);
+        const memOrgE = new Float32Array(8 + splineRef.FAST_RMF_N);
+        new Uint32Array(memOrgE.buffer)[7] = 1;
+        memOrgE[0] = 2; memOrgE[1] = 5; memOrgE[4] = -2; memOrgE[5] = 4;
         const runAllOnce = () => {
             core.buildChildPairBLAS(box.positions, [packed], [box.indices], [0], [box.indices.length]);
             core.buildTLAS(Float32Array.of(0, 1), Float32Array.of(0, 1), Float32Array.of(0, 1), Float32Array.of(1, 2), Float32Array.of(1, 2), Float32Array.of(1, 2), 2);
@@ -1428,6 +1676,11 @@ async function main() {
                 const next = core.clonerPlacements({ type: 'object', align: 'tangent', seed: 1 }, { length: cpPlan.length, pathHandle: cpPlan.handle }, 0, 1);
                 for (let k = 0; k < cpPlan.length; k++) next();
             } finally { cpPlan.dispose(); }
+            core.splineAdaptiveBreaks(memCp, 1);
+            core.splineStationaryParams([[0,0,0],[1,0,0],[0,0,0],[1,0,0]]);
+            core.splineTurnIntegral(memCp, 0, 1, 1e-5);
+            core.packOrganicDensity(memOrgV, memOrgE, 1, 0, 1);
+            core.packOrganicDensity(memOrgV, memOrgE, 1, 0, 1);
         };
         for (let i = 0; i < 5; i++) runAllOnce();
         const memBefore = core.diagnostics().memoryBytes;

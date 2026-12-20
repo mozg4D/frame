@@ -198,6 +198,12 @@ set(CORE_IO_EXPORTS
     _frame_wasm_parse_stl
     _frame_wasm_parsed_mesh_header
     _frame_wasm_parsed_mesh_free
+    _frame_wasm_spline_is_straight
+    _frame_wasm_spline_stationary_params
+    _frame_wasm_spline_turn_integral
+    _frame_wasm_spline_adaptive_breaks
+    _frame_wasm_organic_edge_density_one
+    _frame_wasm_organic_edge_density_pack
 )
 add_executable(frame_core_io_wasm
     wasm_geometry_api.cpp

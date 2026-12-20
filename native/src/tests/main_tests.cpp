@@ -23,6 +23,7 @@
 #include "geometry/rmf_ribbon_plan.hpp"
 #include "geometry/spline_edit.hpp"
 #include "geometry/spline_patch.hpp"
+#include "geometry/spline_sampling.hpp"
 #include "geometry/uv_tools.hpp"
 #if !defined(FRAME_TEST_CPU_ONLY)
 #include "gpu/dx12_context.hpp"
@@ -13379,6 +13380,124 @@ static void testSharedPwaCore(JobSystem& jobs) {
         CHECK(cad::buildPwaCage(gen, {&square, 1}, cage, nullptr, &planar) && planar.indices.size() == 36 &&
               std::abs(planar.bounds.min.z + .02) < 1e-7 && cad::computeSignedMeshVolume(planar) > 0,
               "PWA planar Extrude emits outward-facing triangles for negative offsets");
+    }
+    {
+        // Shared C++23 adaptive spline sampling & Organic edge density unit checks + SceneStore Cloner
+        CHECK(spline_sampling::isStraightCubic({0,0,0}, {10,0,0}, {3,0,0}, {-3,0,0}), "Collinear monotone cubic is straight");
+        CHECK(!spline_sampling::isStraightCubic({0,0,0}, {10,0,0}, {-2,0,0}, {0,0,0}), "Reversed handle cubic is not straight");
+        CHECK(!spline_sampling::isStraightCubic({0,0,0}, {10,0,0}, {3,2,0}, {-3,2,0}), "Bowed cubic is not straight");
+        CHECK(!spline_sampling::isStraightCubic({1,1,1}, {1,1,1}, {0,0,0}, {0,0,0}), "Zero-length cubic is not straight");
+
+        std::vector<f64> roots;
+        const Vec3d cuspCp[4] = {{0,0,0}, {1,0,0}, {0,0,0}, {1,0,0}};
+        spline_sampling::stationaryParameters(cuspCp, roots);
+        CHECK(!roots.empty(), "Cusp cubic reports stationary parameters");
+        const Vec3d monoCp[4] = {{0,0,0}, {1,0,0}, {2,0,0}, {3,0,0}};
+        spline_sampling::stationaryParameters(monoCp, roots);
+        CHECK(roots.empty(), "Monotone cubic has no stationary parameters");
+
+        const f64 kArc = 4.0 * (std::sqrt(2.0) - 1.0) / 3.0;
+        const Vec3d qArc[4] = {{1,0,0}, {1,kArc,0}, {kArc,1,0}, {0,1,0}};
+        const f64 arcTurn = spline_sampling::splineTurnIntegral(qArc, 0.0, 1.0, 1e-9);
+        CHECK(std::abs(arcTurn - kPiD * 0.5) < 1e-3, "Quarter-circle cubic turn integral approximates pi/2");
+
+        std::vector<spline_sampling::SampledCubicPoint> sampled;
+        const bool sampledOk = spline_sampling::sampleCubicSegment(
+            {146.972, -9.03, 0.904}, {157.84, 188.783, -12.784},
+            {2.825, 45.66, -3.217}, {6.089, -81.223, 3.686}, 1.0, sampled);
+        CHECK(sampledOk && sampled.size() >= 7u, "Uneven inflection cubic produces >= 7 adaptive samples at 1 deg");
+        if (sampledOk && sampled.size() >= 3u) {
+            f64 minAng = 1e9, maxAng = 0.0;
+            for (size_t i = 2; i < sampled.size(); ++i) {
+                const Vec3d c0 = sampled[i - 1].position - sampled[i - 2].position;
+                const Vec3d c1 = sampled[i].position - sampled[i - 1].position;
+                const f64 cs = std::max(-1.0, std::min(1.0, dot(c0, c1) / (length(c0) * length(c1))));
+                const f64 deg = std::acos(cs) * 180.0 / kPiD;
+                minAng = std::min(minAng, deg);
+                maxAng = std::max(maxAng, deg);
+            }
+            CHECK(maxAng <= 1.0001 && (maxAng - minAng) < 0.001, "Adaptive chord turns stay balanced <= 1.0001 deg");
+        }
+
+        f64 dens[spline_sampling::kOrganicDensitySteps]{};
+        spline_sampling::computeOrganicEdgeDensity(10.0, 0.0, 0.0, 2.0, 5.0, 1.0, -2.0, 4.0, -1.0, dens);
+        bool densMono = dens[0] > 0.0 && std::abs(dens[spline_sampling::kOrganicDensitySteps - 1u] - 1.0) == 0.0;
+        for (u32 i = 1; i < spline_sampling::kOrganicDensitySteps; ++i) {
+            if (dens[i] < dens[i - 1] || dens[i] > 1.0) densMono = false;
+        }
+        CHECK(densMono, "Organic edge density CDF is monotone in (0, 1] ending at 1");
+
+        const f32 oVerts[8] = {0,0,0,1, 10,0,0,1};
+        f32 oEdges[2u * (8u + spline_sampling::kOrganicDensitySteps)]{};
+        oEdges[0] = 2.0f; oEdges[1] = 5.0f;
+        oEdges[4] = -2.0f; oEdges[5] = 4.0f;
+        const u32 idxOne = 1u;
+        std::memcpy(&oEdges[7], &idxOne, sizeof(u32));
+        std::memcpy(&oEdges[8 + 7], &idxOne, sizeof(u32));
+        CHECK(spline_sampling::packOrganicEdgeDensities(oVerts, 2u, oEdges, 2u, 0u, 2u) &&
+              oEdges[16u + spline_sampling::kOrganicDensitySteps - 1u] == 1.0f &&
+              oEdges[16u + spline_sampling::kOrganicDensitySteps] == 0.0f,
+              "packOrganicEdgeDensities writes curved CDF ending at 1 and straight early-out 0");
+
+        // SceneStore Object Cloner targeting custom curved spline in metres with approxAngle = 2.0
+        SceneStore sc;
+        EntityCreateDesc spDesc{};
+        spDesc.kind = EntityKind::Spline;
+        spDesc.name = "CustomInflectionSpline";
+        auto& cage = spDesc.splineData.cage;
+        cage.approxAngle = 10.0;
+        cage.vertices = {
+            {"v0", {0.0, 0.0, 0.0}},
+            {"v1", {0.030, 0.010, 0.0}},
+            {"v2", {0.060, 0.000, 0.010}},
+        };
+        SplineSegment sg0{}; sg0.id = "s0"; sg0.a = 0; sg0.b = 1; sg0.ha = {0.0, 0.014, 0.0}; sg0.hb = {-0.001, 0.003, 0.0}; sg0.sequence = "q0"; sg0.approxAngle = 2.0;
+        SplineSegment sg1{}; sg1.id = "s1"; sg1.a = 1; sg1.b = 2; sg1.ha = {0.012, -0.018, 0.005}; sg1.hb = {-0.010, 0.015, 0.002}; sg1.sequence = "q0";
+        cage.segments = {sg0, sg1};
+        cage.sequences = {{"q0", false, 0u, {0u, 1u}}};
+        const EntityId spId = sc.createEntity(spDesc);
+        const Guid128 spGuid = sc.guids()[sc.toDense(spId)];
+
+        EntityCreateDesc clnDesc{};
+        clnDesc.kind = EntityKind::Cloner;
+        clnDesc.name = "SplineCloner";
+        clnDesc.clonerParams.mode = ClonerMode::Surface;
+        clnDesc.clonerParams.targetGuid = spGuid;
+        clnDesc.clonerParams.splineStep = 0.005;
+        clnDesc.clonerParams.splineOffset = 0.0;
+        clnDesc.clonerParams.splineAlignTangent = true;
+        const EntityId clnId = sc.createEntity(clnDesc);
+
+        EntityCreateDesc srcDesc{};
+        srcDesc.kind = EntityKind::Mesh;
+        srcDesc.name = "CloneTri";
+        srcDesc.parent = clnId;
+        srcDesc.meshIndex = 0u;
+        srcDesc.localSphere = {0.0f, 0.0f, 0.0f, 0.01f};
+        sc.createEntity(srcDesc);
+
+        JobSystem jobs(0);
+        sc.evaluateHierarchy(jobs);
+
+        std::vector<spline_edit::SampledPolyline> refPaths;
+        CHECK(spline_sampling::sampleSplineCagePaths(cage, 1000.0, refPaths) && refPaths.size() == 1u && refPaths[0].points.size() != 48u,
+              "sampleSplineCagePaths produces adaptive samples rather than 24-subdiv fallback");
+        ClonerPathPlan expectedPlan;
+        const char* planErr = nullptr;
+        CHECK(expectedPlan.reset(5.0, 0.0, true, 0.001, &planErr), "Expected ClonerPathPlan resets cleanly");
+        std::vector<f64> flat(refPaths[0].points.size() * 3u);
+        for (size_t i = 0; i < refPaths[0].points.size(); ++i) {
+            flat[3 * i] = refPaths[0].points[i].x;
+            flat[3 * i + 1] = refPaths[0].points[i].y;
+            flat[3 * i + 2] = refPaths[0].points[i].z;
+        }
+        expectedPlan.addPolyline(flat.data(), static_cast<u32>(refPaths[0].points.size()), Mat4d::identity(), false, &planErr);
+        const u64 expectedCount = expectedPlan.totalPlacements();
+        std::vector<EvaluatedOccurrence> occs;
+        sc.collectEvaluatedOccurrences(occs);
+        u64 clonerOccs = 0;
+        for (const auto& o : occs) if (o.ownerId == clnId) ++clonerOccs;
+        CHECK(expectedCount > 0u && clonerOccs == expectedCount, "SceneStore Object Cloner count matches shared adaptive spline sampling");
     }
     {
         SplineCageData cage;
