@@ -193,6 +193,61 @@ struct alignas(8) WasmFastPatchWireHeader {
 };
 static_assert(sizeof(WasmFastPatchWireHeader) == 40);
 
+// Full FastPatch CAD/Organic topology compile result
+struct alignas(8) WasmFastPatchPlanHeader {
+    uint32_t mode;                    // 0 = cad, 1 = organic
+    uint32_t subdiv;
+    uint32_t rawSubdiv;
+    uint32_t maxEdgeSubdiv;
+    uint32_t flags;                   // bit0=closed, bit1=hasIncidence, bit2=hasUv, bit3=hasParams
+    uint32_t vertexCount;
+    uint32_t boundaryVertCount;
+    uint32_t triangleCount;
+    uint32_t aliasCount;
+    uint32_t gpuCellCount;
+    uint32_t uniqueEdges;
+    uint32_t knotCount;
+    uint32_t baseEdgeCount;
+    uint32_t virtualEdgeCount;
+    uint32_t fillCount;
+    uint32_t patchHardEdgesLen;
+    uint32_t cellDefsLen;
+    uint32_t aliasTasksLen;
+    uint32_t wireMasksLen;
+    uint32_t lineStreamLen;
+    uint32_t cageSubEdgeCount;
+    uint32_t incStartsLen;
+    uint32_t incCellsLen;
+    uint32_t jobOffsetsLen;
+    uint32_t uvLen;
+    uint32_t paramsLen;
+    uint32_t virtualEdgeEndpointsPtr; // u32[virtualEdgeCount * 2]
+    uint32_t edgeEndpointsPtr;        // u32[(baseEdgeCount + virtualEdgeCount) * 2]
+    uint32_t edgeSubdivsPtr;          // u32[baseEdgeCount]
+    uint32_t edgeVertOffsetPtr;       // u32[baseEdgeCount]
+    uint32_t patchHardEdgesPtr;       // u32[patchHardEdgesLen]
+    uint32_t cellDefsPtr;             // u32[cellDefsLen]
+    uint32_t aliasTasksPtr;           // u32[aliasTasksLen]
+    uint32_t indicesPtr;              // u32[triangleCount * 3]
+    uint32_t renderIndicesPtr;        // u32[triangleCount * 3]
+    uint32_t linesPtr;                // u32[uniqueEdges * 2]
+    uint32_t wireMasksPtr;            // u32[wireMasksLen]
+    uint32_t triWireFlagsPtr;         // u32[triangleCount]
+    uint32_t lineStreamPtr;           // u32[lineStreamLen]
+    uint32_t cageSubEdgesPtr;         // u32[cageSubEdgeCount * 3]
+    uint32_t faceRangesPtr;           // u32[fillCount * 2]
+    uint32_t cellRangesPtr;           // u32[fillCount * 2]
+    uint32_t incStartsPtr;            // u32[incStartsLen]
+    uint32_t incCellsPtr;             // u32[incCellsLen]
+    uint32_t jobOffsetsPtr;           // u32[jobOffsetsLen]
+    uint32_t uvPtr;                   // f32[uvLen]
+    uint32_t paramsPtr;               // f64[paramsLen]
+    uint32_t pad;
+    double   lodScale;
+    double   avgPatchSize;
+};
+static_assert(sizeof(WasmFastPatchPlanHeader) == 208);
+
 // Zero-copy Web-contract mesh importer result (PLY / VTK / OBJ / STL)
 struct alignas(8) WasmParsedMeshHeader {
     uint32_t vertexCount;

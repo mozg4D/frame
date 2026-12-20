@@ -11,6 +11,7 @@
 #include "geometry/cad_generators.hpp"
 #include "geometry/pwa_cage.hpp"
 #include "geometry/canonical_mesh.hpp"
+#include "geometry/fast_patch_topology.hpp"
 #include "geometry/frame_parametric.hpp"
 #include "geometry/gpu_geometry_generator.hpp"
 #include "geometry/mesh_boolean.hpp"
@@ -1033,7 +1034,7 @@ static void testStage2MaterialsAndGpuRmfSplinePatch(JobSystem& jobs,
               "GPU RMF-Ribbon generated valid VRAM GpuVertex[] buffer");
 
         RmfRibbonPlan plan{};
-        CHECK(buildRmfRibbonPlan(*blob.data, SplinePatchOptions{.subdiv = 6}, plan), "buildRmfRibbonPlan curved cube");
+        CHECK(buildRmfRibbonPlan(*blob.data, SplinePatchOptions{.mode = SplinePatchMode::Organic, .subdiv = 6}, plan), "buildRmfRibbonPlan curved cube");
         CanonicalMesh rbMesh{};
         CHECK(gpuSpline.readbackToCanonicalMesh(plan, rbMesh), "Readback GPU RMF-Ribbon vertices for parity check");
 
@@ -13364,9 +13365,9 @@ static void testSharedPwaCore(JobSystem& jobs) {
             std::swap(inputs[0], inputs[1]);
         }
         RmfRibbonPlan plan;
-        CHECK(cad::buildPwaCadPlan(cage, {}, plan) && plan.triCount == 4 &&
+        CHECK(buildRmfRibbonPlan(cage, SplinePatchOptions{.coordScale = 1000.0}, plan) && plan.triCount == 4 &&
               plan.triCellIds.size() == plan.triCount && plan.triEdgeFlags.size() == plan.triCount,
-              "Desktop compiles both Sweep cells with the web Fast Patch planner");
+              "Desktop compiles both Sweep cells with the shared C++23 FastPatch planner");
         gen.sweep.parallelMovement = true;
         CHECK(cad::buildPwaCage(gen, inputs, cage) && has(.002, .01) && has(.012, .01), "PWA parallel Sweep preserves frame");
         gen.type = SplineShapeType::Lathe;
@@ -13498,6 +13499,130 @@ static void testSharedPwaCore(JobSystem& jobs) {
         u64 clonerOccs = 0;
         for (const auto& o : occs) if (o.ownerId == clnId) ++clonerOccs;
         CHECK(expectedCount > 0u && clonerOccs == expectedCount, "SceneStore Object Cloner count matches shared adaptive spline sampling");
+    }
+    {
+        // Shared C++23 FastPatch topology compiler & hard-edge unit tests
+        using namespace fast_patch;
+        std::string fpErr;
+        // 1. Planar CAD digon -> flat cap (sides==6), non-planar curved CAD digon -> ruled (sides==2)
+        {
+            FastPatchCageInput dig;
+            dig.vertices = {{0,0,0}, {20,0,0}};
+            dig.edges = {{"e0", 0, 1, {6.0,-10.0,0.0}, {-6.0,-10.0,0.0}}, {"e1", 1, 0, {-6.0,10.0,0.0}, {6.0,10.0,0.0}}};
+            dig.fills = {{{{{0,false},{1,false}}}}};
+            FastPatchTopologyResult res;
+            CHECK(compileFastPatchTopology(dig, {}, res, &fpErr) && res.gpuCellCount == 1u && res.cellDefs[0] == 6u,
+                  "FastPatch planar CAD digon uses flat cap");
+            dig.edges[0].ha.z = 5.0; dig.edges[0].hb.z = 5.0;
+            CHECK(compileFastPatchTopology(dig, {}, res, &fpErr) && res.gpuCellCount == 1u && res.cellDefs[0] == 2u,
+                  "FastPatch non-planar curved CAD digon stays ruled 2-sided cell");
+        }
+        // 2. Graded corner quad in all 4 orientations (bit 2 + bits 3/4)
+        for (int rot = 0; rot < 4; ++rot) {
+            FastPatchCageInput gq;
+            gq.approxAngle = 10.0;
+            gq.vertices = {{0,0,0}, {10,0,0}, {10,10,0}, {0,10,0}};
+            auto addE = [&](u32 a, u32 b, bool curved) {
+                Vec3d d = gq.vertices[b] - gq.vertices[a];
+                Vec3d h0 = curved ? Vec3d{d.x * 0.3, d.y * 0.3, 6.0} : d * (1.0 / 3.0);
+                Vec3d h1 = curved ? Vec3d{-d.x * 0.3, -d.y * 0.3, 6.0} : d * (-1.0 / 3.0);
+                gq.edges.push_back({"e" + std::to_string(gq.edges.size()), a, b, h0, h1});
+            };
+            // Two adjacent curved edges sharing corner rot -> opposite single-span edges force graded=1
+            for (int k = 0; k < 4; ++k) addE(k, (k + 1) % 4, k == rot || k == ((rot + 1) % 4));
+            gq.fills = {{{{{0,false},{1,false},{2,false},{3,false}}}}};
+            FastPatchTopologyResult res;
+            CHECK(compileFastPatchTopology(gq, {}, res, &fpErr) && res.gpuCellCount == 1u &&
+                  res.cellDefs[0] == 4u && (res.cellDefs[1] & 4u) != 0u,
+                  "FastPatch graded corner sets bit 2 for all 4 orientations");
+            const u32 want8 = res.edgeSubdivs[1] == 1u ? 8u : 0u;
+            const u32 want16 = res.edgeSubdivs[2] == 1u ? 16u : 0u;
+            CHECK((res.cellDefs[1] & (8u | 16u)) == (want8 | want16),
+                  "FastPatch graded corner sets exact sparse-axis bits 8/16");
+        }
+        // 3. Collinear 6-sided curved cell collapses to 4-sided with 2 virtual edges
+        {
+            FastPatchCageInput c6;
+            c6.vertices = {{0,0,0}, {5,0,0}, {10,0,0}, {10,10,4}, {5,10,4}, {0,10,4}};
+            c6.edges = {
+                {"e0", 0, 1, {0,0,0}, {0,0,0}},
+                {"e1", 1, 2, {0,0,0}, {0,0,0}},
+                {"e2", 2, 3, {0,3,5}, {0,-3,1}},
+                {"e3", 3, 4, {0,0,0}, {0,0,0}},
+                {"e4", 4, 5, {0,0,0}, {0,0,0}},
+                {"e5", 5, 0, {0,-3,1}, {0,3,5}},
+            };
+            c6.fills = {{{{{0,false},{1,false},{2,false},{3,false},{4,false},{5,false}}}}};
+            FastPatchTopologyResult res;
+            CHECK(compileFastPatchTopology(c6, {}, res, &fpErr) && res.gpuCellCount == 1u &&
+                  res.cellDefs[0] == 4u && res.virtualEdgeEndpoints.size() == 4u,
+                  "FastPatch collinear 6-sided cell collapses to 4-sided with 2 virtual edges");
+        }
+        // 4. Flat cap with hole + custom patchUV (byIndex & byKey) + ringEdges + reuse + standalone hard edges
+        {
+            FastPatchCageInput hc;
+            hc.vertices = {{-10,-10,0},{10,-10,0},{10,10,0},{-10,10,0},{-4,-4,0},{-4,4,0},{4,4,0},{4,-4,0}};
+            auto straight = [&](u32 a, u32 b) {
+                hc.edges.push_back({"e" + std::to_string(hc.edges.size()), a, b, {}, {}});
+            };
+            for (u32 k = 0; k < 4; ++k) straight(k, (k + 1) % 4);
+            for (u32 k = 0; k < 4; ++k) straight(4 + k, 4 + ((k + 1) % 4));
+            FastPatchCellInput f;
+            f.loops = {{{0,false},{1,false},{2,false},{3,false}}, {{4,false},{5,false},{6,false},{7,false}}};
+            hc.fills = {f};
+            FastPatchCompileOptions opts;
+            opts.hasPatchUv = true;
+            opts.patchUvByKey.push_back({"e0|e1|e2|e3|e4|e5|e6|e7", {{0,0},{1,0},{1,1},{0,1}}});
+            FastPatchTopologyResult res;
+            CHECK(compileFastPatchTopology(hc, opts, res, &fpErr) && res.gpuCellCount == 1u &&
+                  res.cellDefs[0] == 6u && res.uv.size() == static_cast<size_t>(res.triangleCount) * 6u,
+                  "FastPatch flat cap with hole builds with custom patchUV byKey");
+            // Empty ringEdges (hasRingEdges=true) -> 0 hard edges; non-empty ringEdges -> exact selected edges
+            FastPatchCompileOptions rEmpty; rEmpty.hasRingEdges = true;
+            FastPatchTopologyResult rRes0, rRes1;
+            CHECK(compileFastPatchTopology(hc, rEmpty, rRes0, &fpErr) && rRes0.patchHardEdges.empty(),
+                  "FastPatch empty hasRingEdges emits 0 hard edges");
+            FastPatchCompileOptions rOne; rOne.hasRingEdges = true; rOne.ringEdges = {0u, 2u};
+            CHECK(compileFastPatchTopology(hc, rOne, rRes1, &fpErr) && rRes1.patchHardEdges.size() == 4u,
+                  "FastPatch non-empty ringEdges emits exact edge pairs");
+            // Reuse vs cold bit-exactness + standalone computeFastPatchHardEdges on a curved 2-quad shell
+            FastPatchCageInput q2;
+            q2.vertices = {{0,0,0},{10,0,0},{10,10,0},{0,10,0},{20,0,5},{20,10,5}};
+            q2.edges = {
+                {"e0",0,1,{3,0,2},{-3,0,2}}, {"e1",1,2,{0,3,3},{0,-3,3}},
+                {"e2",2,3,{-3,0,2},{3,0,2}}, {"e3",3,0,{0,-3,1},{0,3,1}},
+                {"e4",1,4,{3,0,-2},{-3,0,-2}}, {"e5",4,5,{0,3,1},{0,-3,1}},
+                {"e6",5,2,{-3,0,-2},{3,0,-2}},
+            };
+            q2.fills = {{{{{0,false},{1,false},{2,false},{3,false}}}}, {{{{4,false},{5,false},{6,false},{1,true}}}}};
+            FastPatchCompileOptions cOpts; cOpts.cacheParameters = true;
+            FastPatchTopologyResult cold, reused;
+            CHECK(compileFastPatchTopology(q2, cOpts, cold, &fpErr), "FastPatch cold 2-quad compile succeeds");
+            std::vector<u32> standaloneHard;
+            CHECK(computeFastPatchHardEdges(q2, cold.edgeSubdivs.data(), cold.baseEdgeCount,
+                                            cold.edgeEndpoints.data(), cold.edgeVertOffset.data(),
+                                            nullptr, standaloneHard, &fpErr) &&
+                  standaloneHard == cold.patchHardEdges,
+                  "FastPatch standalone computeFastPatchHardEdges matches compiled result");
+            FastPatchReuseInput reuseIn;
+            reuseIn.dirtyEdges = {0u, 2u};
+            reuseIn.dirtyCells = {0u};
+            reuseIn.oldEdgeSubdivs = cold.edgeSubdivs;
+            reuseIn.oldEdgeVertOffset = cold.edgeVertOffset;
+            reuseIn.oldKnotCount = cold.knotCount;
+            reuseIn.oldParameters = cold.parameters;
+            reuseIn.oldHardEdges = cold.patchHardEdges;
+            reuseIn.incidenceStarts = cold.incidenceStarts;
+            reuseIn.incidenceCells = cold.incidenceCells;
+            cOpts.reuse = &reuseIn;
+            CHECK(compileFastPatchTopology(q2, cOpts, reused, &fpErr) &&
+                  reused.edgeSubdivs == cold.edgeSubdivs &&
+                  reused.cellDefs == cold.cellDefs &&
+                  reused.aliasTasks == cold.aliasTasks &&
+                  reused.indices == cold.indices &&
+                  reused.patchHardEdges == cold.patchHardEdges,
+                  "FastPatch reuse matches cold build bit-for-bit");
+        }
     }
     {
         SplineCageData cage;

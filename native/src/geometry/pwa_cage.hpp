@@ -1,7 +1,6 @@
 #pragma once
 #include "geometry/cad_generators.hpp"
 #include "geometry/spline_edit.hpp"
-#include "geometry/rmf_ribbon_plan.hpp"
 
 namespace frame::cad {
 
@@ -12,10 +11,6 @@ struct CageGenerator {
     SweepParams sweep{};
     Mat4d latheAxis = Mat4d::identity();
 };
-
-// Return the PWA CAD topology plan using the embedded planner.
-bool buildPwaCadPlan(const SplineCageData& cage, const SplinePatchOptions& options,
-                     RmfRibbonPlan& plan, std::string* error = nullptr);
 
 bool buildPwaProfile(const SplineAuthoringBlob& profile, SplineCageData& output, std::string* error = nullptr);
 

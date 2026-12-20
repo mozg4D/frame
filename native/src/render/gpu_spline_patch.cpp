@@ -1,5 +1,4 @@
 #include "render/gpu_spline_patch.hpp"
-#include "geometry/pwa_cage.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -437,14 +436,14 @@ bool Dx12SplinePatchGenerator::evaluateCageOnGpu(const SplineCageData& cage,
                                                  CanonicalMesh& outMesh,
                                                  f64* outGpuMs) {
     RmfRibbonPlan plan{};
-    if (options.mode == SplinePatchMode::Cad && !options.patchUV && !cage.sourceCells.empty()) {
-        std::string error;
-        if (!cad::buildPwaCadPlan(cage, options, plan, &error)) {
-            if (!error.empty()) std::fprintf(stderr, "Frame CAD plan: %s\n", error.c_str());
-            return false;
-        }
-        posScale *= 0.001f;
-    } else if (!buildRmfRibbonPlan(cage, options, plan)) return false;
+    SplinePatchOptions planOpts = options;
+    planOpts.coordScale = 1000.0;
+    std::string error;
+    if (!buildRmfRibbonPlan(cage, planOpts, plan, &error)) {
+        if (!error.empty()) std::fprintf(stderr, "Frame CAD plan: %s\n", error.c_str());
+        return false;
+    }
+    posScale *= 0.001f;
     GpuGeneratedMeshRef ref{};
     if (!evaluatePlanOnComputeQueue(plan, posScale, ref, true)) return false;
     if (outGpuMs) *outGpuMs = static_cast<f64>(ref.lastGpuMs);

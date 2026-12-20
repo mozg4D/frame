@@ -2,6 +2,9 @@
 // benchmark suite for all 9 Web CPU-JS -> C++23 WASM acceleration subsystems in wasm/frame-core.wasm.
 import assert from 'node:assert/strict';
 import {FramePolygonKernel as jsPolygonKernel} from './reference/polygon.mjs';
+import {createFastPatchTopologyOracle} from './reference/fast_patch_topology.mjs';
+import {H as FrameHash} from './hash-codec-fixture.mjs';
+import {extractScript} from './source-extract.mjs';
 import * as splineRef from './reference/spline_sampling.mjs';
 import {loadActualBrowserFrameWasmCore} from './wasm-browser-core.mjs';
 import fs from 'node:fs';
@@ -1633,6 +1636,249 @@ async function main() {
     }
 
     // =========================================================================
+    // 11b. FastPatch Topology Planning, Hard Edges, SubdivKey & Source Hygiene
+    // =========================================================================
+    {
+        const prevWasm = globalThis.frameWasm;
+        globalThis.frameWasm = core;
+        try {
+            const K = Function('return (' + extractScript(HTML, 'frame-spline-kernel') + ')')()();
+            const fpOracle = createFastPatchTopologyOracle({ K, wasmCore: core });
+            const splTypes = ['spline','square','circle','polyhedron','text','helix','gear','pulley','spline_patch'];
+            const codec = Function('defaults', 'definitions',
+                extractBetween('function frameCellLoops(', '// The cubic kernel') +
+                `;return createFrameSplineCodec(${JSON.stringify(splTypes)});`
+            )(f => ({ ...f }), Object.fromEntries(splTypes.map(t => [t, [t, '', {}]])));
+
+            const assertIncidenceExact = (actual, expected, label) => {
+                assert.equal(!!actual, !!expected, `${label} incidence presence`);
+                if (!expected) return;
+                assertBitExact(actual.starts, expected.starts, `${label} incidence.starts`);
+                assertBitExact(actual.cells, expected.cells, `${label} incidence.cells`);
+                assertBitExact(actual.offsets, expected.offsets, `${label} incidence.offsets`);
+            };
+            const assertFastPatchExact = (actual, expected, label) => {
+                assert.equal(actual.mode, expected.mode, `${label} mode`);
+                assert.equal(actual.subdiv, expected.subdiv, `${label} subdiv`);
+                assert.equal(actual.rawSubdiv, expected.rawSubdiv, `${label} rawSubdiv`);
+                assert.equal(actual.maxEdgeSubdiv, expected.maxEdgeSubdiv, `${label} maxEdgeSubdiv`);
+                assert.equal(actual.closed, expected.closed, `${label} closed`);
+                assert.equal(actual.vertexCount, expected.vertexCount, `${label} vertexCount`);
+                assert.equal(actual.triangleCount, expected.triangleCount, `${label} triangleCount`);
+                assert.equal(actual.aliasCount, expected.aliasCount, `${label} aliasCount`);
+                assert.equal(actual.gpuCellCount, expected.gpuCellCount, `${label} gpuCellCount`);
+                assert.equal(actual.uniqueEdges, expected.uniqueEdges, `${label} uniqueEdges`);
+                assert.equal(actual.knotCount, expected.knotCount, `${label} knotCount`);
+                assert.ok(Math.abs(actual.avgPatchSize - expected.avgPatchSize) <= 1e-12, `${label} avgPatchSize`);
+                assert.deepEqual(actual.cageVertIds, expected.cageVertIds, `${label} cageVertIds`);
+                assert.deepEqual(actual.cageEdgeIds, expected.cageEdgeIds, `${label} cageEdgeIds`);
+                assertBitExact(actual.edgeEndpoints, expected.edgeEndpoints, `${label} edgeEndpoints`);
+                assertBitExact(actual.edgeSubdivs, expected.edgeSubdivs, `${label} edgeSubdivs`);
+                assertBitExact(actual.edgeVertOffset, expected.edgeVertOffset, `${label} edgeVertOffset`);
+                assertBitExact(actual.patchHardEdges, expected.patchHardEdges, `${label} patchHardEdges`);
+                assertBitExact(actual.cellDefs, expected.cellDefs, `${label} cellDefs`);
+                assertBitExact(actual.aliasTasks, expected.aliasTasks, `${label} aliasTasks`);
+                assertBitExact(actual.indices, expected.indices, `${label} indices`);
+                assertBitExact(actual.renderIndices, expected.renderIndices, `${label} renderIndices`);
+                assertBitExact(actual.lines, expected.lines, `${label} lines`);
+                assertBitExact(actual.wireMasks, expected.wireMasks, `${label} wireMasks`);
+                assertBitExact(actual.triWireFlags, expected.triWireFlags, `${label} triWireFlags`);
+                assertBitExact(actual.lineStream, expected.lineStream, `${label} lineStream`);
+                assert.deepEqual(actual.cageSubEdgeRefs, expected.cageSubEdgeRefs, `${label} cageSubEdgeRefs`);
+                assert.deepEqual(actual.faceRanges, expected.faceRanges, `${label} faceRanges`);
+                assert.deepEqual(actual.cellRanges, expected.cellRanges, `${label} cellRanges`);
+                assertIncidenceExact(actual.incidence, expected.incidence, label);
+                assert.equal(!!actual.uv, !!expected.uv, `${label} uv presence`);
+                if (expected.uv) assertCloseArray(actual.uv, expected.uv, 1e-6, `${label} uv`);
+                assert.equal(!!actual.parameters, !!expected.parameters, `${label} parameters presence`);
+                if (expected.parameters) assertBitExact(actual.parameters, expected.parameters, `${label} parameters`);
+            };
+
+            const makeLoopCage = (pts, handles = null, approxAngle = 10) => {
+                const d = K.createSplineData({ angle: approxAngle });
+                const q = K.addSplineSequence(d, true);
+                const vs = pts.map(p => K.addSplineVertex(d, p));
+                for (let i = 0; i < vs.length; i++) {
+                    const [ha, hb] = handles ? handles[i] : [[0,0,0], [0,0,0]];
+                    K.addSplineSegment(d, q, vs[i], vs[(i + 1) % vs.length], ha, hb);
+                }
+                const fills = [{ loops: [d.sequences[0].segments.map(edge => ({ edge, reversed: false }))] }];
+                return { data: d, resolved: { fills } };
+            };
+
+            const fpCases = [];
+            // 2-, 3-, 4-, 5-sided curved cells in both CAD & Organic
+            const digon = makeLoopCage([[0,0,0],[20,0,0]], [[[6,-10,5],[-6,-10,5]], [[-6,10,0],[6,10,0]]]);
+            fpCases.push(['digon-3d-cad', digon, { mode: 'cad' }]);
+            fpCases.push(['digon-3d-org', digon, { mode: 'organic', subdiv: 6 }]);
+            const tri = makeLoopCage([[0,0,0],[12,0,0],[6,10,4]], [[[3,-2,3],[-3,-2,3]], [[-1,4,2],[1,-4,2]], [[-3,-3,1],[3,2,1]]]);
+            fpCases.push(['tri-cad', tri, { mode: 'cad' }]);
+            fpCases.push(['tri-org', tri, { mode: 'organic', subdiv: 5 }]);
+            const quad = makeLoopCage([[0,0,0],[10,0,0],[10,10,3],[0,10,0]], [[[3,0,2],[-3,0,2]], [[0,3,2],[0,-3,1]], [[-3,0,1],[3,0,2]], [[0,-3,0],[0,3,0]]]);
+            fpCases.push(['quad-cad', quad, { mode: 'cad' }]);
+            fpCases.push(['quad-org', quad, { mode: 'organic', subdiv: 6 }]);
+            fpCases.push(['quad-cad-lod05', quad, { mode: 'cad', lodScale: 0.5 }]);
+            fpCases.push(['quad-org-lod025', quad, { mode: 'organic', subdiv: 8, lodScale: 0.25 }]);
+            const pent = makeLoopCage(
+                Array.from({ length: 5 }, (_, k) => [10 * Math.cos(2 * Math.PI * k / 5), 10 * Math.sin(2 * Math.PI * k / 5), k % 2 ? 3 : 0]),
+                Array.from({ length: 5 }, (_, k) => [[0, 0, k % 2 ? 2 : -2], [0, 0, k % 2 ? -2 : 2]])
+            );
+            fpCases.push(['pent-cad', pent, { mode: 'cad' }]);
+            fpCases.push(['pent-org', pent, { mode: 'organic', subdiv: 6 }]);
+            fpCases.push(['pent-org-odd', pent, { mode: 'organic', subdiv: 5 }]);
+            // Graded corner all 4 turns
+            for (let turn = 0; turn < 4; turn++) {
+                const h = 13.60827634879543;
+                const base = [[100,0,0],[100,100,0],[149.71893645610234,100,100],[100,0,100]];
+                const d = K.createSplineData({ angle: 10 });
+                const v = base.map((_, i) => K.addSplineVertex(d, base[(i + turn) % 4]));
+                for (let i = 0; i < 4; i++) {
+                    const k = (i + turn) % 4, q = K.addSplineSequence(d, false);
+                    const id = K.addSplineSegment(d, q, v[i], v[(i + 1) % 4], k === 2 ? [h, -2 * h, h] : [0,0,0], k === 1 ? [h, h, -2 * h] : [0,0,0]);
+                    d.segments[id].soft = k === 1 || k === 2;
+                    d.segments[id].approximation = { angle: k === 2 ? 2 : 10 };
+                }
+                const fills = [{ loops: [Object.keys(d.segments).map(edge => ({ edge, reversed: false }))] }];
+                fpCases.push([`graded-turn-${turn}`, { data: d, resolved: { fills } }, { mode: 'cad' }]);
+            }
+            // Twisted straight quad
+            const twisted = makeLoopCage([[0,0,0],[10,0,0],[10,10,6],[0,10,0]]);
+            fpCases.push(['twisted-quad-cad', twisted, { mode: 'cad' }]);
+            // Collinear 6-sided collapse (virtualEdges)
+            const col6 = makeLoopCage(
+                [[0,0,0],[5,0,0],[10,0,0],[10,10,4],[5,10,4],[0,10,4]],
+                [[[0,0,0],[0,0,0]], [[0,0,0],[0,0,0]], [[0,3,5],[0,-3,1]], [[0,0,0],[0,0,0]], [[0,0,0],[0,0,0]], [[0,-3,1],[0,3,5]]]
+            );
+            fpCases.push(['collinear-6-cad', col6, { mode: 'cad' }]);
+            // Flat caps: octagon, 4-edge circle, concave L, quad with square hole
+            const oct = makeLoopCage(Array.from({ length: 8 }, (_, k) => [10 * Math.cos(2 * Math.PI * k / 8), 10 * Math.sin(2 * Math.PI * k / 8), 0]));
+            fpCases.push(['flat-octagon-cad', oct, { mode: 'cad' }]);
+            const kArc = 4 * (Math.SQRT2 - 1) / 3 * 10;
+            const circ = makeLoopCage(
+                [[10,0,0],[0,10,0],[-10,0,0],[0,-10,0]],
+                [[[0,kArc,0],[kArc,0,0]], [[-kArc,0,0],[0,kArc,0]], [[0,-kArc,0],[-kArc,0,0]], [[kArc,0,0],[0,-kArc,0]]]
+            );
+            fpCases.push(['flat-circle-cad', circ, { mode: 'cad' }]);
+            const lShape = makeLoopCage([[0,0,0],[10,0,0],[10,4,0],[4,4,0],[4,10,0],[0,10,0]]);
+            fpCases.push(['flat-concave-L-cad', lShape, { mode: 'cad' }]);
+            const holeData = K.createSplineData({ angle: 10 });
+            const qOuter = K.addSplineSequence(holeData, true);
+            const ov = [[-10,-10,0],[10,-10,0],[10,10,0],[-10,10,0]].map(p => K.addSplineVertex(holeData, p));
+            for (let i = 0; i < 4; i++) K.addSplineSegment(holeData, qOuter, ov[i], ov[(i + 1) % 4]);
+            const qInner = K.addSplineSequence(holeData, true);
+            const iv = [[-4,-4,0],[-4,4,0],[4,4,0],[4,-4,0]].map(p => K.addSplineVertex(holeData, p));
+            for (let i = 0; i < 4; i++) K.addSplineSegment(holeData, qInner, iv[i], iv[(i + 1) % 4]);
+            const holeCase = {
+                data: holeData,
+                resolved: { fills: [{ loops: [holeData.sequences[0].segments.map(edge => ({ edge, reversed: false })), holeData.sequences[1].segments.map(edge => ({ edge, reversed: false }))] }] }
+            };
+            fpCases.push(['flat-hole-cad', holeCase, { mode: 'cad' }]);
+            fpCases.push(['flat-hole-org', holeCase, { mode: 'organic', subdiv: 4 }]);
+            // Custom patchUV (byIndex and byKey)
+            fpCases.push(['quad-uv-byIndex', quad, { mode: 'cad', patchUV: { byIndex: [[[0.1,0.2],[0.9,0.2],[0.8,0.9],[0.2,0.8]]], byKey: new Map() } }]);
+            const pentEdgeKey = [...new Set(pent.resolved.fills[0].loops.flatMap(l => l.map(r => r.edge)))].sort().join('|');
+            fpCases.push(['pent-uv-byKey', pent, { mode: 'cad', patchUV: { byIndex: [], byKey: new Map([[pentEdgeKey, [[0,0],[1,0],[1,0.5],[0.5,1],[0,0.5]]]]) } }]);
+            // ringEdges empty array truthiness & non-empty
+            fpCases.push(['quad-ring-empty', quad, { mode: 'cad', ringEdges: [] }]);
+            const qSeg0 = Object.keys(quad.data.segments)[0];
+            fpCases.push(['quad-ring-one', quad, { mode: 'cad', ringEdges: [qSeg0] }]);
+
+            for (const [name, fx, opts] of fpCases) {
+                const exp = fpOracle.compileFastPatchTopology(fx.data, fx.resolved, opts);
+                const gotC = core.compileFastPatchTopology(fx.data, fx.resolved, opts);
+                const gotL = loader.compileFastPatchTopology(fx.data, fx.resolved, opts);
+                assertFastPatchExact(gotC, exp, `FastPatch core ${name}`);
+                assertFastPatchExact(gotL, exp, `FastPatch loader ${name}`);
+                if (gotC.uv) assertBitExact(gotL.uv, gotC.uv, `FastPatch loader==core uv ${name}`);
+                const expKey = fpOracle.fastPatchSubdivKey(fx.data, fx.resolved.fills, opts.mode, opts.subdiv || 0, opts.patchUV || null);
+                const { edgeSubdivs, cellCodes } = core.fastPatchSubdivKey(fx.data, fx.resolved.fills, !!opts.patchUV);
+                const gotKey = opts.mode === 'organic' ? `O:${Math.max(0, Math.min(256, Math.round(opts.subdiv || 0)))}`
+                    : `A:${Array.from(edgeSubdivs).join(',')}|${Array.from(cellCodes, c => c === 255 ? 'C' : String(c)).join(',')}`;
+                assert.equal(gotKey, expKey, `fastPatchSubdivKey ${name}`);
+            }
+
+            // Reuse vs cold bit-exactness + standalone hardEdges (cold + partial reuse)
+            {
+                const d2 = K.createSplineData({ angle: 10 });
+                const pts = [[0,0,0],[10,0,0],[10,10,0],[0,10,0],[20,0,5],[20,10,5]];
+                const vs = pts.map(p => K.addSplineVertex(d2, p));
+                const q0 = K.addSplineSequence(d2, false);
+                const e0 = K.addSplineSegment(d2, q0, vs[0], vs[1], [3,0,2], [-3,0,2]);
+                const e1 = K.addSplineSegment(d2, q0, vs[1], vs[2], [0,3,3], [0,-3,3]);
+                const e2 = K.addSplineSegment(d2, q0, vs[2], vs[3], [-3,0,2], [3,0,2]);
+                const e3 = K.addSplineSegment(d2, q0, vs[3], vs[0], [0,-3,1], [0,3,1]);
+                const e4 = K.addSplineSegment(d2, q0, vs[1], vs[4], [3,0,-2], [-3,0,-2]);
+                const e5 = K.addSplineSegment(d2, q0, vs[4], vs[5], [0,3,1], [0,-3,1]);
+                const e6 = K.addSplineSegment(d2, q0, vs[5], vs[2], [-3,0,-2], [3,0,-2]);
+                const res2 = { fills: [
+                    { loops: [[{ edge: e0, reversed: false }, { edge: e1, reversed: false }, { edge: e2, reversed: false }, { edge: e3, reversed: false }]] },
+                    { loops: [[{ edge: e4, reversed: false }, { edge: e5, reversed: false }, { edge: e6, reversed: false }, { edge: e1, reversed: true }]] },
+                ] };
+                const coldExp = fpOracle.compileFastPatchTopology(d2, res2, { mode: 'cad', cacheParameters: true });
+                const coldGot = core.compileFastPatchTopology(d2, res2, { mode: 'cad', cacheParameters: true });
+                assertFastPatchExact(coldGot, coldExp, 'FastPatch 2-quad cold');
+                const reuseArg = { jobs: { edges: [0, 2], cells: [0] }, lod: coldGot };
+                const reuseExp = fpOracle.compileFastPatchTopology(d2, res2, { mode: 'cad', cacheParameters: true, reuse: reuseArg });
+                const reuseGot = core.compileFastPatchTopology(d2, res2, { mode: 'cad', cacheParameters: true, reuse: reuseArg });
+                assertFastPatchExact(reuseGot, reuseExp, 'FastPatch 2-quad reuse');
+                assertFastPatchExact(reuseGot, coldGot, 'FastPatch 2-quad reuse==cold');
+                const heCold = core.fastPatchHardEdges(d2, res2.fills, coldGot.edgeMap, coldGot.edgeSubdivs, coldGot.edgeVertOffset, coldGot.edgeEndpoints, null);
+                const hePart = core.fastPatchHardEdges(d2, res2.fills, coldGot.edgeMap, coldGot.edgeSubdivs, coldGot.edgeVertOffset, coldGot.edgeEndpoints, reuseArg);
+                assertBitExact(heCold, coldExp.patchHardEdges, 'fastPatchHardEdges cold');
+                assertBitExact(hePart, coldExp.patchHardEdges, 'fastPatchHardEdges partial reuse');
+            }
+
+            // Real 2,304-cell fixture: unique-patches.hash (JS oracle vs C++23 WASM)
+            {
+                const uniqueHashBytes = fs.readFileSync(path.join(ROOT, 'tests/scenes/unique-patches.hash'));
+                const uReader = FrameHash.reader(new Blob([uniqueHashBytes]));
+                const uIdx = await uReader.index();
+                let spl1Blob = null;
+                for (const [, rec] of uIdx) {
+                    if (rec.type === 0) {
+                        const val = await uReader.read(rec);
+                        if (val instanceof Uint8Array && val.length > 8) {
+                            const magic = new DataView(val.buffer, val.byteOffset, val.byteLength).getUint32(0, true);
+                            if (magic === 0x31504C53 && (val[4] === 0 || val[4] === 8)) { spl1Blob = val; break; }
+                        }
+                    }
+                }
+                assert.ok(spl1Blob, 'Could not find SPL1 cage in unique-patches.hash');
+                const uData = codec.decode(spl1Blob).data;
+                const uResolved = uData.sourceCells?.length ? { fills: uData.sourceCells } : K.buildSplineSurface.resolve(uData);
+                assert.equal(uResolved.fills.length, 2304, 'unique-patches.hash should contain 2,304 cells');
+                const bFpJs = bench(() => fpOracle.compileFastPatchTopology(uData, uResolved, { mode: 'cad' }), 0, 1);
+                const bFpWasm = bench(() => core.compileFastPatchTopology(uData, uResolved, { mode: 'cad' }), 0, 1);
+                assertFastPatchExact(bFpWasm.res, bFpJs.res, 'unique-patches.hash 2304-cell CAD');
+                results.push({ name: 'FastPatch Topology (2,304 cells)', jsMs: bFpJs.ms, wasmMs: bFpWasm.ms });
+            }
+
+            // Source hygiene: deleted JS helpers and retired QuickJS cad-plan must stay absent
+            for (const sym of [
+                'fastPatchIsCanonical', 'fastPatchEdgeIsStraight', 'fastPatchBezTangent',
+                'fastPatchOrganicEffectiveSubdiv', 'fastPatchCellIsPlanar',
+                'fastPatchCollapseCollinearSides', 'fastPatchUseFlatCap',
+                'fastPatchQuadTwistMin', 'fastPatchClosedOrient', 'fastPatchPentMVC',
+            ]) {
+                assert.ok(!HTML.includes(sym), `Superseded JS helper ${sym} must be removed from index.html`);
+            }
+            for (const rel of [
+                'native/src/geometry/pwa_cage.hpp',
+                'native/src/geometry/pwa_cage.cpp',
+                'native/src/geometry/pwa_cage.js',
+                'native/cmake/pack_cage.py',
+            ]) {
+                const txt = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+                for (const tok of ["'cad-plan'", '"cad-plan"', 'buildPwaCadPlan', 'desktopPatchBuffers']) {
+                    assert.ok(!txt.includes(tok), `Retired token ${tok} must be absent from ${rel}`);
+                }
+            }
+        } finally {
+            globalThis.frameWasm = prevWasm;
+        }
+    }
+
+    // =========================================================================
     // 12. Memory Stability (50x repeated calls -> 0 bytes WASM memory growth)
     // =========================================================================
     {
@@ -1649,6 +1895,23 @@ async function main() {
         const memOrgE = new Float32Array(8 + splineRef.FAST_RMF_N);
         new Uint32Array(memOrgE.buffer)[7] = 1;
         memOrgE[0] = 2; memOrgE[1] = 5; memOrgE[4] = -2; memOrgE[5] = 4;
+        const memFpData = {
+            version: 2, approximation: { angle: 10 }, next: 10,
+            vertices: { v0: [0,0,0], v1: [10,0,0], v2: [10,10,3], v3: [0,10,0] },
+            segments: {
+                s0: { id: 's0', a: 'v0', b: 'v1', ha: [3,0,2], hb: [-3,0,2], sequence: 'q0' },
+                s1: { id: 's1', a: 'v1', b: 'v2', ha: [0,3,2], hb: [0,-3,1], sequence: 'q0' },
+                s2: { id: 's2', a: 'v2', b: 'v3', ha: [-3,0,1], hb: [3,0,2], sequence: 'q0' },
+                s3: { id: 's3', a: 'v3', b: 'v0', ha: [0,-3,0], hb: [0,3,0], sequence: 'q0' },
+            },
+            sequences: [{ id: 'q0', closed: true, first: 'v0', segments: ['s0','s1','s2','s3'] }],
+            freeHandles: {},
+        };
+        const memFpResolved = { fills: [{ loops: [[
+            { edge: 's0', reversed: false }, { edge: 's1', reversed: false },
+            { edge: 's2', reversed: false }, { edge: 's3', reversed: false },
+        ]] }] };
+        const memFpCold = core.compileFastPatchTopology(memFpData, memFpResolved, { mode: 'cad' });
         const runAllOnce = () => {
             core.buildChildPairBLAS(box.positions, [packed], [box.indices], [0], [box.indices.length]);
             core.buildTLAS(Float32Array.of(0, 1), Float32Array.of(0, 1), Float32Array.of(0, 1), Float32Array.of(1, 2), Float32Array.of(1, 2), Float32Array.of(1, 2), 2);
@@ -1680,7 +1943,9 @@ async function main() {
             core.splineStationaryParams([[0,0,0],[1,0,0],[0,0,0],[1,0,0]]);
             core.splineTurnIntegral(memCp, 0, 1, 1e-5);
             core.packOrganicDensity(memOrgV, memOrgE, 1, 0, 1);
-            core.packOrganicDensity(memOrgV, memOrgE, 1, 0, 1);
+            core.compileFastPatchTopology(memFpData, memFpResolved, { mode: 'cad', cacheParameters: true });
+            core.fastPatchHardEdges(memFpData, memFpResolved.fills, memFpCold.edgeMap, memFpCold.edgeSubdivs, memFpCold.edgeVertOffset, memFpCold.edgeEndpoints, null);
+            core.fastPatchSubdivKey(memFpData, memFpResolved.fills, false);
         };
         for (let i = 0; i < 5; i++) runAllOnce();
         const memBefore = core.diagnostics().memoryBytes;
