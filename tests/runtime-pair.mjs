@@ -509,6 +509,227 @@ async function edit(call) {
   }
 }
 
+async function polygonToolsPair(web, native) {
+  const beforeOps = (await web('diagnostics.frame')).wasm.stats.polygonOps;
+  const near = (a, b, tol, label) => assert.ok(Math.abs(a - b) <= tol, `${label}: ${a} vs ${b} (tol=${tol})`);
+
+  const compareMesh = async (label, wId, nId, tol = 1e-4) => {
+    const [wi, ni] = await Promise.all([
+      web('mesh.inspect', { id: wId, topology: true }),
+      native('mesh.inspect', { id: nId, topology: true }),
+    ]);
+    assert.equal(wi.vertexCount, ni.vertexCount, `${label} vertexCount`);
+    assert.equal(wi.triangleCount, ni.triangleCount, `${label} triangleCount`);
+    assert.equal(wi.topology.boundary.length, ni.topology.boundary.length, `${label} boundary edges`);
+    assert.equal(wi.topology.nonmanifold.length, ni.topology.nonmanifold.length, `${label} nonmanifold edges`);
+    near(wi.topology.signedVolume, ni.topology.signedVolume, Math.max(tol, Math.abs(wi.topology.signedVolume) * 1e-4), `${label} signedVolume`);
+    return { wi, ni };
+  };
+
+  // A. addPoint (edge + face) with UV seam + Undo/Redo
+  {
+    const verts = [0,0,0, 100,0,0, 0,100,0, 0,-100,0];
+    const idx = [0,1,2, 1,0,3];
+    const uv = [0,0, 1,0, 0,1, 11,0, 10,0, 10,-1];
+    await Promise.all([web('scene.new'), native('scene.new')]);
+    const [wm, nm] = await Promise.all([
+      web('mesh.create', { vertices: verts, indices: idx }),
+      native('mesh.create', { vertices: verts, indices: idx }),
+    ]);
+    await Promise.all([
+      web('mesh.replace', { id: wm.hash, vertices: verts, indices: idx, uv }),
+      native('mesh.replace', { id: nm.hash, vertices: verts, indices: idx, uv }),
+    ]);
+    const [we, ne] = await Promise.all([
+      web('mesh.edit', { id: wm.hash, op: 'addPoint', edge: '0:1', t: 0.19 }),
+      native('mesh.edit', { id: nm.hash, op: 'addPoint', edge: '0:1', t: 0.19 }),
+    ]);
+    assert.equal(we.createdVertex, 4);
+    assert.equal(ne.createdVertex, 4);
+    const afterEdge = await compareMesh('addPoint edge', wm.hash, nm.hash);
+    for (let k = 0; k < 3; k++) {
+      near(afterEdge.wi.vertices[4].position[k], afterEdge.ni.vertices[4].position[k], 1e-4, `addPoint edge v4[${k}]`);
+    }
+    const [wuv, nuv] = await Promise.all([web('uv.inspect', { id: wm.hash }), native('uv.inspect', { id: nm.hash })]);
+    near(wuv.uvArea, nuv.uvArea, 1e-4, 'addPoint edge UV area');
+
+    const [wf, nf] = await Promise.all([
+      web('mesh.edit', { id: wm.hash, op: 'addPoint', face: 0, barycentric: [0.2, 0.3, 0.5] }),
+      native('mesh.edit', { id: nm.hash, op: 'addPoint', face: 0, barycentric: [0.2, 0.3, 0.5] }),
+    ]);
+    assert.equal(wf.createdVertex, 5);
+    assert.equal(nf.createdVertex, 5);
+    const afterFace = await compareMesh('addPoint face', wm.hash, nm.hash);
+    for (let k = 0; k < 3; k++) {
+      near(afterFace.wi.vertices[5].position[k], afterFace.ni.vertices[5].position[k], 1e-4, `addPoint face v5[${k}]`);
+    }
+    await Promise.all([web('edit.history', { action: 'undo' }), native('edit.history', { action: 'undo' })]);
+    await compareMesh('addPoint undo', wm.hash, nm.hash);
+    await Promise.all([web('edit.history', { action: 'redo' }), native('edit.history', { action: 'redo' })]);
+    await compareMesh('addPoint redo', wm.hash, nm.hash);
+    console.log('PASS polygon pair: addPoint edge/face + UV seam + Undo/Redo');
+  }
+
+  // B. selection.loop + selection.soft + diagnostics.softSelection
+  {
+    const gVerts = [], gIdx = [];
+    for (let z = 0; z <= 2; z++) for (let x = 0; x <= 2; x++) gVerts.push(x * 50, 0, z * 50);
+    for (let z = 0; z < 2; z++) for (let x = 0; x < 2; x++) {
+      const i = z * 3 + x;
+      gIdx.push(i, i + 3, i + 4, i, i + 4, i + 1);
+    }
+    await Promise.all([web('scene.new'), native('scene.new')]);
+    const [wg, ng] = await Promise.all([
+      web('mesh.create', { vertices: gVerts, indices: gIdx }),
+      native('mesh.create', { vertices: gVerts, indices: gIdx }),
+    ]);
+    const [wl, nl] = await Promise.all([
+      web('selection.loop', { id: wg.hash, edge: '3:4' }),
+      native('selection.loop', { id: ng.hash, edge: '3:4' }),
+    ]);
+    assert.deepEqual(wl.vertices, nl.vertices, 'selection.loop vertices');
+    assert.deepEqual(wl.edges, nl.edges, 'selection.loop edges');
+    assert.equal(wl.closed, nl.closed, 'selection.loop closed');
+
+    await assert.rejects(() => web('selection.soft', { enabled: true, radius: 0 }));
+    await assert.rejects(() => native('selection.soft', { enabled: true, radius: 0 }));
+    const mat = [1.5,0,0,0, 0.25,1,0,0, 0,0,1.2,0, 10,-5,20,1];
+    await Promise.all([
+      web('transform.setLiveBatch', { coordinates: 'world', items: [{ id: wg.hash, matrix: mat }] }),
+      native('transform.setLiveBatch', { coordinates: 'world', items: [{ id: ng.hash, matrix: mat }] }),
+      web('selection.soft', { enabled: true, radius: 120 }),
+      native('selection.soft', { enabled: true, radius: 120 }),
+    ]);
+    await Promise.all([
+      web('scene.select', { ids: [wg.hash], mode: 'vertex', components: [0] }),
+      native('scene.select', { ids: [ng.hash], mode: 'vertex', components: [0] }),
+    ]);
+    const reqV = [0,1,2,3,4,5,6,7,8];
+    const [ws, ns] = await Promise.all([
+      web('diagnostics.softSelection', { id: wg.hash, vertices: reqV }),
+      native('diagnostics.softSelection', { id: ng.hash, vertices: reqV }),
+    ]);
+    assert.equal(ws.weights.length, ns.weights.length);
+    for (let i = 0; i < reqV.length; i++) near(ws.weights[i], ns.weights[i], 1e-5, `softSelection[${i}]`);
+    await Promise.all([web('selection.soft', { enabled: false }), native('selection.soft', { enabled: false })]);
+    const [wsOff, nsOff] = await Promise.all([
+      web('diagnostics.softSelection', { id: wg.hash, vertices: reqV }),
+      native('diagnostics.softSelection', { id: ng.hash, vertices: reqV }),
+    ]);
+    assert.ok(wsOff.weights.every(v => v === 0) && nsOff.weights.every(v => v === 0), 'softSelection disabled returns zeros');
+    console.log('PASS polygon pair: selection.loop + sheared softSelection');
+  }
+
+  // C. delete + closeHole + bridge + bidirectional creased-mesh HASH round-trip
+  {
+    const cVerts = [0,0,0, 100,0,0, 100,100,0, 0,100,0, 0,0,100, 100,0,100, 100,100,100, 0,100,100];
+    const cIdx = [
+      0,2,1, 0,3,2,  4,5,6, 4,6,7,
+      0,1,5, 0,5,4,  2,3,7, 2,7,6,
+      1,2,6, 1,6,5,  3,0,4, 3,4,7,
+    ];
+    await Promise.all([web('scene.new'), native('scene.new')]);
+    const [wc, nc] = await Promise.all([
+      web('mesh.create', { vertices: cVerts, indices: cIdx, creaseAngle: 44 }),
+      native('mesh.create', { vertices: cVerts, indices: cIdx, creaseAngle: 44 }),
+    ]);
+    await compareMesh('creased cube logical IDs', wc.hash, nc.hash);
+    assert.equal((await native('mesh.inspect', { id: nc.hash })).vertexCount, 8, 'EXE creased cube exposes 8 logical vertices');
+
+    await Promise.all([
+      web('mesh.edit', { id: wc.hash, op: 'delete', mode: 'polygon', faces: [0, 1], useSelection: false }),
+      native('mesh.edit', { id: nc.hash, op: 'delete', mode: 'polygon', faces: [0, 1], useSelection: false }),
+    ]);
+    await compareMesh('open cube after delete', wc.hash, nc.hash);
+    await Promise.all([
+      web('mesh.edit', { id: wc.hash, op: 'closeHole', useSelection: false }),
+      native('mesh.edit', { id: nc.hash, op: 'closeHole', useSelection: false }),
+    ]);
+    const closed = await compareMesh('closed cube after closeHole', wc.hash, nc.hash);
+    assert.equal(closed.wi.topology.boundary.length, 0);
+
+    // Bidirectional HASH round-trip of the edited creased cube
+    const [wHash, nHash] = await Promise.all([
+      web('scene.export', { includeData: true }),
+      native('scene.export', { includeData: true }),
+    ]);
+    for (const [saved, to, dir] of [[wHash, native, 'PWA->EXE'], [nHash, web, 'EXE->PWA']]) {
+      await to('scene.new');
+      await to('scene.open', { name: 'creased-cube.hash', base64: saved.base64 });
+      const obj = (await to('scene.inspect')).objects.find(o => o.type === 'mesh');
+      assert.ok(obj, dir + ' missing mesh');
+      const info = await to('mesh.inspect', { id: obj.hash, topology: true });
+      assert.equal(info.vertexCount, 8, dir + ' HASH preserves 8 logical vertices');
+      assert.equal(info.triangleCount, 12, dir + ' HASH preserves 12 triangles');
+      assert.equal(info.topology.boundary.length, 0, dir + ' HASH closed cube');
+      near(info.topology.signedVolume, closed.wi.topology.signedVolume, Math.max(1e-2, Math.abs(closed.wi.topology.signedVolume) * 1e-6), dir + ' HASH signedVolume');
+    }
+
+    // Bridge two separated strips (2-edge pair & 4-edge chains)
+    const sVerts = [
+      0,0,0, 50,0,0, 100,0,0, 0,0,50, 50,0,50, 100,0,50,
+      0,0,150, 50,0,150, 100,0,150, 0,0,200, 50,0,200, 100,0,200,
+    ];
+    const sIdx = [
+      0,3,4, 0,4,1,  1,4,5, 1,5,2,
+      6,9,10, 6,10,7,  7,10,11, 7,11,8,
+    ];
+    await Promise.all([web('scene.new'), native('scene.new')]);
+    const [ws, ns] = await Promise.all([
+      web('mesh.create', { vertices: sVerts, indices: sIdx }),
+      native('mesh.create', { vertices: sVerts, indices: sIdx }),
+    ]);
+    await Promise.all([
+      web('mesh.edit', { id: ws.hash, op: 'bridge', edges: ['3:4', '4:5', '6:7', '7:8'], useSelection: false }),
+      native('mesh.edit', { id: ns.hash, op: 'bridge', edges: ['3:4', '4:5', '6:7', '7:8'], useSelection: false }),
+    ]);
+    await compareMesh('bridge chains', ws.hash, ns.hash);
+    console.log('PASS polygon pair: delete + closeHole + bidirectional HASH + bridge chains');
+  }
+
+  // D. lineCut (cut-through & visibleOnly) projected identically on both hosts
+  {
+    const cVerts = [-50,-50,-50, 50,-50,-50, 50,50,-50, -50,50,-50, -50,-50,50, 50,-50,50, 50,50,50, -50,50,50];
+    const cIdx = [
+      0,2,1, 0,3,2,  4,5,6, 4,6,7,
+      0,1,5, 0,5,4,  2,3,7, 2,7,6,
+      1,2,6, 1,6,5,  3,0,4, 3,4,7,
+    ];
+    for (const visibleOnly of [false, true]) {
+      await Promise.all([web('scene.new'), native('scene.new')]);
+      const [wc, nc] = await Promise.all([
+        web('mesh.create', { vertices: cVerts, indices: cIdx }),
+        native('mesh.create', { vertices: cVerts, indices: cIdx }),
+      ]);
+      await Promise.all([
+        web('view.set', { index: 1, single: true, focus: wc.hash }),
+        native('view.set', { index: 1, single: true, focus: nc.hash }),
+      ]);
+      const projectLine = async (call, id) => {
+        const a = await call('view.project', { id, point: [-80, 0, -20] });
+        const b = await call('view.project', { id, point: [80, 0, 20] });
+        return [a.screen, b.screen];
+      };
+      const [wLine, nLine] = await Promise.all([projectLine(web, wc.hash), projectLine(native, nc.hash)]);
+      const [wr, nr] = await Promise.all([
+        web('mesh.edit', { id: wc.hash, op: 'lineCut', line: wLine, visibleOnly, useSelection: false }),
+        native('mesh.edit', { id: nc.hash, op: 'lineCut', line: nLine, visibleOnly, useSelection: false }),
+      ]);
+      assert.equal(wr.changed, true, `PWA lineCut visibleOnly=${visibleOnly} changed`);
+      assert.equal(nr.changed, true, `EXE lineCut visibleOnly=${visibleOnly} changed`);
+      await compareMesh(`lineCut visibleOnly=${visibleOnly}`, wc.hash, nc.hash, 1e-2);
+      await Promise.all([web('edit.history', { action: 'undo' }), native('edit.history', { action: 'undo' })]);
+      await compareMesh(`lineCut undo visibleOnly=${visibleOnly}`, wc.hash, nc.hash);
+    }
+    await Promise.all([web('view.set', { index: 0, single: true }), native('view.set', { index: 0, single: true })]);
+    console.log('PASS polygon pair: lineCut (cut-through & visibleOnly) + Undo');
+  }
+
+  const afterOps = (await web('diagnostics.frame')).wasm.stats.polygonOps;
+  assert.ok(afterOps > beforeOps, `polygonOps did not increase (${beforeOps} -> ${afterOps})`);
+  console.log(`PASS polygonOps WASM stat delta: +${afterOps - beforeOps}`);
+}
+
 async function playerCheck(session,web,id) {
   const dir=await mkdtemp(join(tmpdir(),'frame-pair-'));
   const player=await session.context.newPage();
@@ -875,6 +1096,7 @@ try {
   await Promise.all([edit(web),edit(native)]);
   assert.ok((await web('diagnostics.frame')).wasm.stats.polygonOps>start.wasm.stats.polygonOps);
   console.log('PASS face deletion, undo and redo');
+  await polygonToolsPair(web,native);
   const [a,b]=await Promise.all([simulation(web),simulation(native)]);
   assert.equal(Object.keys(a).length,4);
   assert.ok(Object.values(a).some(p=>p[1]<-60));

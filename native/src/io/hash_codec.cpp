@@ -5097,14 +5097,20 @@ bool exportSceneToHash(const SceneStore& scene,
                 addIds(address(oid, K::tags), tagList);
             }
 
-            const std::vector<Vec3f>* authoringPositions = &cm.positions;
-            if (const auto* morph = scene.morphTag(eids[i]); morph && !morph->isSplineDomain && morph->restPositions.size() == cm.positions.size()) {
-                authoringPositions = &morph->restPositions;
-            }
+            const auto* morph = scene.morphTag(eids[i]);
+            const bool hasPolyMorph = (morph && !morph->isSplineDomain && morph->restPositions.size() == cm.positions.size());
+            const std::vector<Vec3f>* authoringPositions = hasPolyMorph ? &morph->restPositions : &cm.positions;
+            mesh_edit::LogicalMeshTopology exportTopo{};
+            const bool weldForExport = sourceVertexMap.empty() && !hasPolyMorph && [&]() {
+                exportTopo = mesh_edit::LogicalMeshTopology::build(cm);
+                return exportTopo.logicalVertexCount() > 0u && exportTopo.logicalVertexCount() < cm.positions.size();
+            }();
+            const size_t exportVertexCount = weldForExport ? exportTopo.logicalPositions.size() : sourceVertexCount;
+            const std::vector<Vec3f>& exportPositions = weldForExport ? exportTopo.logicalPositions : *authoringPositions;
             RawHashRecord posRec{address(oid, K::positions), RecordType::Float32, 0, {}};
-            posRec.payload.resize(sourceVertexCount * 12);
-            for (size_t v = 0; v < sourceVertexCount; ++v) {
-                const Vec3f& point = (*authoringPositions)[v];
+            posRec.payload.resize(exportVertexCount * 12);
+            for (size_t v = 0; v < exportVertexCount; ++v) {
+                const Vec3f& point = exportPositions[v];
                 const f32 p[3] = {
                     static_cast<f32>(static_cast<f64>(point.x) * sceneToMmScale),
                     static_cast<f32>(static_cast<f64>(point.y) * sceneToMmScale),
@@ -5117,7 +5123,9 @@ bool exportSceneToHash(const SceneStore& scene,
             RawHashRecord idxRec{address(oid, K::indices), RecordType::Uint32, 0, {}};
             idxRec.payload.resize(cm.indices.size() * 4);
             for (size_t corner = 0; corner < cm.indices.size(); ++corner) {
-                const u32 index = sourceVertexMap.empty() ? cm.indices[corner] : sourceVertexMap[cm.indices[corner]];
+                const u32 index = weldForExport
+                                      ? exportTopo.vertToLogical[cm.indices[corner]]
+                                      : (sourceVertexMap.empty() ? cm.indices[corner] : sourceVertexMap[cm.indices[corner]]);
                 std::memcpy(idxRec.payload.data() + corner * sizeof(u32), &index, sizeof(u32));
             }
             recs.push_back(std::move(idxRec));

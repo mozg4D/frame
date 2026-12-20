@@ -799,6 +799,7 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             }
             const u32 mi = scene.meshIndices()[scene.toDense(id)];
             std::vector<f32> outWeights;
+            u32 influenced = 0u;
             if (!arr.a.empty()) {
                 if (!meshes || mi >= meshes->size()) return {false, "Entity has no polygon mesh"};
                 const auto topo = mesh_edit::LogicalMeshTopology::build((*meshes)[mi]);
@@ -812,26 +813,34 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                     }
                     reqVerts.push_back(static_cast<u32>(vi));
                 }
-                std::vector<u32> seeds;
-                if (state->selectionMode == "vertex" && scene.selectedEntity() == id) {
-                    for (const auto& tok : state->selectedComponents) {
-                        char* ep = nullptr;
-                        const long vi = std::strtol(tok.c_str(), &ep, 10);
-                        if (ep && *ep == '\0' && vi >= 0 && static_cast<u32>(vi) < nVerts) {
-                            seeds.push_back(static_cast<u32>(vi));
+                if (!state->softSelEnabled) {
+                    outWeights.assign(reqVerts.size(), 0.0f);
+                } else {
+                    std::vector<u32> seeds;
+                    if (state->selectionMode == "vertex" && scene.selectedEntity() == id) {
+                        for (const auto& tok : state->selectedComponents) {
+                            char* ep = nullptr;
+                            const long vi = std::strtol(tok.c_str(), &ep, 10);
+                            if (ep && *ep == '\0' && vi >= 0 && static_cast<u32>(vi) < nVerts) {
+                                seeds.push_back(static_cast<u32>(vi));
+                            }
                         }
                     }
+                    JobSystem jobs(1);
+                    scene.evaluateHierarchy(jobs);
+                    const f32 radMeters = static_cast<f32>(state->softSelRadius * 0.001);
+                    const Mat4d worldM = scene.worldTransforms()[scene.toDense(id)];
+                    const std::vector<f32> allWeights = mesh_edit::computeSoftSelectionWeights(topo, seeds, radMeters, &worldM);
+                    for (f32 w : allWeights) if (w > 0.0f) ++influenced;
+                    outWeights.reserve(reqVerts.size());
+                    for (u32 vi : reqVerts) outWeights.push_back(vi < allWeights.size() ? allWeights[vi] : 0.0f);
                 }
-                const f32 radMeters = state->softSelEnabled ? static_cast<f32>(state->softSelRadius * 0.001) : 0.0f;
-                const Mat4d worldM = scene.worldTransforms()[scene.toDense(id)];
-                const std::vector<f32> allWeights = mesh_edit::computeSoftSelectionWeights(topo, seeds, radMeters, &worldM);
-                outWeights.reserve(reqVerts.size());
-                for (u32 vi : reqVerts) outWeights.push_back(vi < allWeights.size() ? allWeights[vi] : 0.0f);
             }
             std::ostringstream oss;
             oss.precision(9);
             oss << "{\"id\":" << id.raw
                 << ",\"enabled\":" << (state->softSelEnabled ? "true" : "false")
+                << ",\"influenced\":" << influenced
                 << ",\"radius\":" << state->softSelRadius
                 << ",\"falloff\":" << jsonEscapeStr(state->softSelFalloff)
                 << ",\"weights\":[";

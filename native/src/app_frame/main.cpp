@@ -730,7 +730,8 @@ int main(int argc, char** argv) {
 
     auto commitMeshMutationWithUndo = [&](u32 meshIdx, CanonicalMesh beforeMesh, const std::string& label,
                                           std::optional<mesh_edit::ComponentSelection> beforeSelOpt = std::nullopt,
-                                          std::optional<std::pair<EntityId, MorphTag>> beforeMorphOpt = std::nullopt) {
+                                          std::optional<std::pair<EntityId, MorphTag>> beforeMorphOpt = std::nullopt,
+                                          std::span<const i32> sourceFaces = {}) {
         if (meshIdx >= assets.canonical.size()) return;
         assets.rebuildMesh(meshIdx);
         EntityId ownerEnt = EntityId::invalid();
@@ -765,15 +766,18 @@ int main(int argc, char** argv) {
             }
         }
 
-        // Remap masked MaterialFaceTag::faceIndices when single-vertex Auto-Weld dropped degenerate faces!
+        // Remap masked MaterialFaceTag::faceIndices when single-vertex Auto-Weld or web_poly edits remap faces!
         const std::vector<u32> weldTriRemap = gizmo.takeLastWeldTriRemap();
         bool hasMatTagsSnap = false;
         std::vector<MaterialFaceTag> beforeMatTags, afterMatTags;
-        if (!weldTriRemap.empty() && ownerEnt.isValid() && scene.isAlive(ownerEnt)) {
+        if ((!weldTriRemap.empty() || !sourceFaces.empty()) && ownerEnt.isValid() && scene.isAlive(ownerEnt)) {
             if (const auto* curTags = scene.materialTags(ownerEnt); curTags && !curTags->empty()) {
                 beforeMatTags = *curTags;
                 const u32 newTriCount = static_cast<u32>(assets.canonical[meshIdx].indices.size() / 3u);
-                if (scene.remapEntityMaterialFaceTags(ownerEnt, weldTriRemap, newTriCount)) {
+                const bool remapped = !sourceFaces.empty()
+                                          ? scene.remapEntityMaterialFaceTagsBySourceFaces(ownerEnt, sourceFaces)
+                                          : scene.remapEntityMaterialFaceTags(ownerEnt, weldTriRemap, newTriCount);
+                if (remapped) {
                     hasMatTagsSnap = true;
                     if (const auto* updTags = scene.materialTags(ownerEnt)) afterMatTags = *updTags;
                 }
@@ -1399,11 +1403,12 @@ int main(int argc, char** argv) {
         if (compSel.empty(editMode)) return;
         const mesh_edit::ComponentSelection beforeSel = compSel;
         CanonicalMesh before = assets.canonical[mIdx];
-        const u32 removed = mesh_edit::deleteSelectedComponents(assets.canonical[mIdx], compSel, editMode);
+        std::vector<i32> sourceFaces;
+        const u32 removed = mesh_edit::deleteSelectedComponents(assets.canonical[mIdx], compSel, editMode, &sourceFaces);
         if (removed > 0) {
             gizmo.clearTempComponentPivot();
             gizmo.clearHover();
-            commitMeshMutationWithUndo(mIdx, std::move(before), "Delete Components", beforeSel);
+            commitMeshMutationWithUndo(mIdx, std::move(before), "Delete Components", beforeSel, std::nullopt, sourceFaces);
             statusBanner = "Deleted " + std::to_string(removed) + " tris";
         }
     };
@@ -1946,71 +1951,6 @@ int main(int argc, char** argv) {
         return idx < topo.edgeIncidentTris.size() && topo.edgeIncidentTris[idx].size() == 1u;
     };
 
-    auto buildCutPlaneSegment = [&](EntityId owner,
-                                    const ViewportCamera& cam,
-                                    u32 viewW,
-                                    u32 viewH,
-                                    const MeshLineCutPoint& ptA,
-                                    const MeshLineCutPoint& ptB,
-                                    mesh_edit::CutPlaneSegment& outSeg) -> bool {
-        if (!owner.isValid() || !scene.isAlive(owner)) return false;
-        if (std::hypot(ptB.screenPx.x - ptA.screenPx.x, ptB.screenPx.y - ptA.screenPx.y) < 1.0f) return false;
-        const Mat4d invW = Mat4d::inverseAffine(scene.worldTransforms()[scene.toDense(owner)]);
-        Vec3d roAw{}, rdAw{}, roBw{}, rdBw{};
-        cam.screenToWorldRay(ptA.screenPx.x, ptA.screenPx.y, std::max(viewW, 1u), std::max(viewH, 1u), roAw, rdAw);
-        cam.screenToWorldRay(ptB.screenPx.x, ptB.screenPx.y, std::max(viewW, 1u), std::max(viewH, 1u), roBw, rdBw);
-        const Vec3d roA = invW.transformPoint(roAw);
-        const Vec3d roB = invW.transformPoint(roBw);
-        const Vec3d rdA = normalize(invW.transformVector(rdAw));
-        const Vec3d rdB = normalize(invW.transformVector(rdBw));
-        const Vec3f cf = cam.forward();
-        const Vec3d vd = normalize(invW.transformVector({cf.x, cf.y, cf.z}));
-        outSeg = mesh_edit::CutPlaneSegment{};
-        outSeg.viewDirLocal = {static_cast<f32>(vd.x), static_cast<f32>(vd.y), static_cast<f32>(vd.z)};
-        if (!cam.isOrtho()) {
-            Vec3d pn = cross(rdA, rdB);
-            if (length(pn) < 1e-10) return false;
-            pn = normalize(pn);
-            Vec3d sn = cross(pn, rdA);
-            if (length(sn) < 1e-10) return false;
-            sn = normalize(sn);
-            if (dot(rdB, sn) < 0.0) sn = sn * -1.0;
-            Vec3d en = cross(rdB, pn);
-            if (length(en) < 1e-10) return false;
-            en = normalize(en);
-            if (dot(rdA, en) < 0.0) en = en * -1.0;
-            const Vec3f eyeL{static_cast<f32>(roA.x), static_cast<f32>(roA.y), static_cast<f32>(roA.z)};
-            outSeg.planeOrigin = eyeL;
-            outSeg.planeNormal = {static_cast<f32>(pn.x), static_cast<f32>(pn.y), static_cast<f32>(pn.z)};
-            outSeg.startOrigin = eyeL;
-            outSeg.startNormal = {static_cast<f32>(sn.x), static_cast<f32>(sn.y), static_cast<f32>(sn.z)};
-            outSeg.endOrigin   = eyeL;
-            outSeg.endNormal   = {static_cast<f32>(en.x), static_cast<f32>(en.y), static_cast<f32>(en.z)};
-            outSeg.perspective = true;
-            outSeg.eyeLocal    = eyeL;
-        } else {
-            const Vec3d ab = roB - roA;
-            if (length(ab) < 1e-10) return false;
-            Vec3d pn = cross(ab, vd);
-            if (length(pn) < 1e-10) return false;
-            pn = normalize(pn);
-            const Vec3d abDir = normalize(ab);
-            outSeg.planeOrigin = {static_cast<f32>(roA.x), static_cast<f32>(roA.y), static_cast<f32>(roA.z)};
-            outSeg.planeNormal = {static_cast<f32>(pn.x), static_cast<f32>(pn.y), static_cast<f32>(pn.z)};
-            outSeg.startOrigin = {static_cast<f32>(roA.x), static_cast<f32>(roA.y), static_cast<f32>(roA.z)};
-            outSeg.startNormal = {static_cast<f32>(abDir.x), static_cast<f32>(abDir.y), static_cast<f32>(abDir.z)};
-            outSeg.endOrigin   = {static_cast<f32>(roB.x), static_cast<f32>(roB.y), static_cast<f32>(roB.z)};
-            outSeg.endNormal   = {static_cast<f32>(-abDir.x), static_cast<f32>(-abDir.y), static_cast<f32>(-abDir.z)};
-            outSeg.perspective = false;
-            outSeg.eyeLocal    = {static_cast<f32>(roA.x), static_cast<f32>(roA.y), static_cast<f32>(roA.z)};
-        }
-        outSeg.hasStartPt   = ptA.hasSurface;
-        outSeg.startPtLocal = ptA.localPos;
-        outSeg.hasEndPt     = ptB.hasSurface;
-        outSeg.endPtLocal   = ptB.localPos;
-        return true;
-    };
-
     auto executeMeshLineCutSegment = [&](EntityId owner,
                                          u32 mIdx,
                                          const ViewportCamera& cam,
@@ -2018,12 +1958,28 @@ int main(int argc, char** argv) {
                                          u32 viewH,
                                          const MeshLineCutPoint& ptA,
                                          const MeshLineCutPoint& ptB) -> u32 {
+        if (!owner.isValid() || !scene.isAlive(owner)) return 0u;
+        if (std::hypot(ptB.screenPx.x - ptA.screenPx.x, ptB.screenPx.y - ptA.screenPx.y) < 1.0f) return 0u;
         if (isMorphTopologyLocked(owner)) {
             statusBanner = "Morph active: switch to Modelling mode for topology edits";
             return 0u;
         }
-        mesh_edit::CutPlaneSegment seg{};
-        if (!buildCutPlaneSegment(owner, cam, viewW, viewH, ptA, ptB, seg)) return 0u;
+        mesh_edit::LineCutCameraDesc desc{};
+        desc.worldMatrix     = scene.worldTransforms()[scene.toDense(owner)];
+        desc.camPosWorld     = cam.positionWorld();
+        const Vec3f r = cam.right(), u = cam.up(), f = cam.forward();
+        desc.rightWorld      = {r.x, r.y, r.z};
+        desc.upWorld         = {u.x, u.y, u.z};
+        desc.forwardWorld    = {f.x, f.y, f.z};
+        desc.fovYRad         = static_cast<f64>(cam.fovYRad());
+        desc.orthoHalfHeight = cam.orthoHalfHeight();
+        desc.viewW           = std::max(viewW, 1u);
+        desc.viewH           = std::max(viewH, 1u);
+        desc.ortho           = cam.isOrtho();
+        const Vec2d linePts[2] = {
+            {static_cast<f64>(ptA.screenPx.x), static_cast<f64>(ptA.screenPx.y)},
+            {static_cast<f64>(ptB.screenPx.x), static_cast<f64>(ptB.screenPx.y)}
+        };
         const mesh_edit::ComponentSelection beforeSel = compSel;
         CanonicalMesh before = assets.canonical[mIdx];
         std::span<const u32> allowedFaces{};
@@ -2033,9 +1989,13 @@ int main(int argc, char** argv) {
         } else if (editMode == mesh_edit::EditMode::Edge && !compSel.edges.empty()) {
             allowedEdges = compSel.edges;
         }
-        const u32 added = mesh_edit::meshLineCutPlanes(assets.canonical[mIdx], {&seg, 1}, meshLineCutVisibleOnly, allowedFaces, allowedEdges);
-        if (added > 0) {
-            commitMeshMutationWithUndo(mIdx, std::move(before), "Mesh Line Cut", beforeSel);
+        std::vector<i32> sourceFaces;
+        bool changed = false;
+        const u32 added = mesh_edit::lineCutWithCamera(
+            assets.canonical[mIdx], desc, linePts, meshLineCutVisibleOnly,
+            allowedFaces, allowedEdges, &sourceFaces, nullptr, &changed);
+        if (changed || added > 0) {
+            commitMeshMutationWithUndo(mIdx, std::move(before), "Mesh Line Cut", beforeSel, std::nullopt, sourceFaces);
             statusBanner = "Line Cut (+" + std::to_string(added) + " tris" +
                            (meshLineCutVisibleOnly ? ", visible only)" : ", cut through)");
         } else {
@@ -2272,15 +2232,16 @@ int main(int argc, char** argv) {
         const mesh_edit::ComponentSelection beforeSel = compSel;
         CanonicalMesh before = assets.canonical[mIdx];
         u32 newV = kInvalidU32;
+        std::vector<i32> sourceFaces;
         bool ok = false;
         if (bestEdge >= 0) {
-            ok = mesh_edit::insertVertexOnEdge(assets.canonical[mIdx], lv[bestEdge], lv[(bestEdge + 1) % 3], bestEdgeT, newV);
+            ok = mesh_edit::insertVertexOnEdge(assets.canonical[mIdx], lv[bestEdge], lv[(bestEdge + 1) % 3], bestEdgeT, newV, &sourceFaces);
         } else {
-            ok = mesh_edit::insertVertexOnTriangleOrEdge(assets.canonical[mIdx], canonTri, localHit, false, newV);
+            ok = mesh_edit::insertVertexOnTriangleOrEdge(assets.canonical[mIdx], canonTri, localHit, false, newV, &sourceFaces);
         }
         if (ok) {
             compSel.selectVertex(newV, false, false);
-            commitMeshMutationWithUndo(mIdx, std::move(before), "Insert Vertex", beforeSel);
+            commitMeshMutationWithUndo(mIdx, std::move(before), "Insert Vertex", beforeSel, std::nullopt, sourceFaces);
             statusBanner = "Inserted vertex #" + std::to_string(newV);
         }
         return true;
@@ -2418,12 +2379,29 @@ int main(int argc, char** argv) {
             const mesh_edit::ComponentSelection beforeSel = compSel;
             CanonicalMesh before = assets.canonical[mIdx];
             u32 totalAdded = 0u;
+            std::vector<i32> sourceFaces;
             for (const auto& ek : seedEdges) {
-                totalAdded += mesh_edit::closeBoundaryHole(assets.canonical[mIdx], ek);
+                std::vector<i32> stepSrc;
+                const u32 added = mesh_edit::closeBoundaryHole(assets.canonical[mIdx], ek, &stepSrc);
+                if (added > 0u) {
+                    totalAdded += added;
+                    if (!stepSrc.empty()) {
+                        if (sourceFaces.empty()) {
+                            sourceFaces = std::move(stepSrc);
+                        } else {
+                            std::vector<i32> composed(stepSrc.size(), -1);
+                            for (size_t i = 0; i < stepSrc.size(); ++i) {
+                                const i32 s = stepSrc[i];
+                                if (s >= 0 && static_cast<size_t>(s) < sourceFaces.size()) composed[i] = sourceFaces[static_cast<size_t>(s)];
+                            }
+                            sourceFaces = std::move(composed);
+                        }
+                    }
+                }
             }
             if (totalAdded > 0) {
                 cancelPolygonTools();
-                commitMeshMutationWithUndo(mIdx, std::move(before), "Close Hole", beforeSel);
+                commitMeshMutationWithUndo(mIdx, std::move(before), "Close Hole", beforeSel, std::nullopt, sourceFaces);
                 statusBanner = "Closed hole (+" + std::to_string(totalAdded) + " tris)";
                 return;
             }
@@ -2462,11 +2440,12 @@ int main(int argc, char** argv) {
         if (compSel.edges.size() >= 2) {
             const mesh_edit::ComponentSelection beforeSel = compSel;
             CanonicalMesh before = assets.canonical[mIdx];
-            const u32 added = mesh_edit::bridgeEdgeChains(assets.canonical[mIdx], compSel.edges);
+            std::vector<i32> sourceFaces;
+            const u32 added = mesh_edit::bridgeEdgeChains(assets.canonical[mIdx], compSel.edges, &sourceFaces);
             if (added > 0) {
                 meshBridgeHasPreSel = false;
                 cancelPolygonTools();
-                commitMeshMutationWithUndo(mIdx, std::move(before), "Bridge Edges", beforeSel);
+                commitMeshMutationWithUndo(mIdx, std::move(before), "Bridge Edges", beforeSel, std::nullopt, sourceFaces);
                 statusBanner = "Bridged edges (+" + std::to_string(added) + " tris)";
                 return;
             }
@@ -9806,12 +9785,13 @@ int main(int argc, char** argv) {
                             if (endE.valid && isBoundaryEdgeInTopo(compTopo, endE.edge) && !(endE.edge == meshBridgeEdgeA)) {
                                 const mesh_edit::ComponentSelection beforeSel = compSel;
                                 CanonicalMesh before = assets.canonical[mi];
-                                const u32 added = mesh_edit::bridgeEdges(assets.canonical[mi], meshBridgeEdgeA, endE.edge);
+                                std::vector<i32> sourceFaces;
+                                const u32 added = mesh_edit::bridgeEdges(assets.canonical[mi], meshBridgeEdgeA, endE.edge, &sourceFaces);
                                 if (added > 0) {
                                     meshBridgeHasEdgeA  = false;
                                     meshBridgeHasPreSel = false;
                                     meshBridgeHoverEdges.clear();
-                                    commitMeshMutationWithUndo(mi, std::move(before), "Bridge Edges", beforeSel);
+                                    commitMeshMutationWithUndo(mi, std::move(before), "Bridge Edges", beforeSel, std::nullopt, sourceFaces);
                                     statusBanner = "Bridged 2 edges (+" + std::to_string(added) + " tris)";
                                 } else {
                                     statusBanner = "Bridge failed: overlapping or invalid pair (first edge kept active)";
@@ -10340,12 +10320,13 @@ int main(int argc, char** argv) {
                             } else if (!(bHit.edge == meshBridgeEdgeA)) {
                                 const mesh_edit::ComponentSelection beforeSel = compSel;
                                 CanonicalMesh before = assets.canonical[compMeshIdx];
-                                const u32 added = mesh_edit::bridgeEdges(assets.canonical[compMeshIdx], meshBridgeEdgeA, bHit.edge);
+                                std::vector<i32> sourceFaces;
+                                const u32 added = mesh_edit::bridgeEdges(assets.canonical[compMeshIdx], meshBridgeEdgeA, bHit.edge, &sourceFaces);
                                 if (added > 0) {
                                     meshBridgeHasEdgeA  = false;
                                     meshBridgeHasPreSel = false;
                                     meshBridgeHoverEdges.clear();
-                                    commitMeshMutationWithUndo(compMeshIdx, std::move(before), "Bridge Edges", beforeSel);
+                                    commitMeshMutationWithUndo(compMeshIdx, std::move(before), "Bridge Edges", beforeSel, std::nullopt, sourceFaces);
                                     statusBanner = "Bridged 2 edges (+" + std::to_string(added) + " tris)";
                                 } else {
                                     statusBanner = "Bridge failed: overlapping or invalid pair (first edge kept active)";
@@ -11030,10 +11011,11 @@ int main(int argc, char** argv) {
                                     } else {
                                         const mesh_edit::ComponentSelection beforeSel = compSel;
                                         CanonicalMesh before = assets.canonical[compMeshIdx];
-                                        const u32 added = mesh_edit::closeBoundaryHole(assets.canonical[compMeshIdx], eHit.edge);
+                                        std::vector<i32> sourceFaces;
+                                        const u32 added = mesh_edit::closeBoundaryHole(assets.canonical[compMeshIdx], eHit.edge, &sourceFaces);
                                         if (added > 0) {
                                             meshCloseHoleHoverEdges.clear();
-                                            commitMeshMutationWithUndo(compMeshIdx, std::move(before), "Close Hole", beforeSel);
+                                            commitMeshMutationWithUndo(compMeshIdx, std::move(before), "Close Hole", beforeSel, std::nullopt, sourceFaces);
                                             statusBanner = "Closed hole (+" + std::to_string(added) + " tris)";
                                         } else {
                                             statusBanner = "Cannot close hole on this boundary";
@@ -11568,11 +11550,12 @@ int main(int argc, char** argv) {
                             isBoundaryEdgeInTopo(compTopo, endE.edge) && !(endE.edge == meshBridgeEdgeA)) {
                             const mesh_edit::ComponentSelection beforeSel = compSel;
                             CanonicalMesh before = assets.canonical[dCompMeshIdx];
-                            const u32 added = mesh_edit::bridgeEdges(assets.canonical[dCompMeshIdx], meshBridgeEdgeA, endE.edge);
+                            std::vector<i32> sourceFaces;
+                            const u32 added = mesh_edit::bridgeEdges(assets.canonical[dCompMeshIdx], meshBridgeEdgeA, endE.edge, &sourceFaces);
                             if (added > 0) {
                                 meshBridgeHasEdgeA = false;
                                 meshBridgeHoverEdges.clear();
-                                commitMeshMutationWithUndo(dCompMeshIdx, std::move(before), "Bridge Edges", beforeSel);
+                                commitMeshMutationWithUndo(dCompMeshIdx, std::move(before), "Bridge Edges", beforeSel, std::nullopt, sourceFaces);
                                 statusBanner = "Bridged 2 edges (+" + std::to_string(added) + " tris)";
                             }
                         }
@@ -11718,11 +11701,12 @@ int main(int argc, char** argv) {
                         } else if (!(bHit.edge == meshBridgeEdgeA)) {
                             const mesh_edit::ComponentSelection beforeSel = compSel;
                             CanonicalMesh before = assets.canonical[dCompMeshIdx];
-                            const u32 added = mesh_edit::bridgeEdges(assets.canonical[dCompMeshIdx], meshBridgeEdgeA, bHit.edge);
+                            std::vector<i32> sourceFaces;
+                            const u32 added = mesh_edit::bridgeEdges(assets.canonical[dCompMeshIdx], meshBridgeEdgeA, bHit.edge, &sourceFaces);
                             if (added > 0) {
                                 meshBridgeHasEdgeA = false;
                                 meshBridgeHoverEdges.clear();
-                                commitMeshMutationWithUndo(dCompMeshIdx, std::move(before), "Bridge Edges", beforeSel);
+                                commitMeshMutationWithUndo(dCompMeshIdx, std::move(before), "Bridge Edges", beforeSel, std::nullopt, sourceFaces);
                                 statusBanner = "Bridged 2 edges (+" + std::to_string(added) + " tris)";
                             }
                             dCaptured = true;
@@ -12060,10 +12044,11 @@ int main(int argc, char** argv) {
                             if (eHit.valid && isBoundaryEdgeInTopo(compTopo, eHit.edge) && !isMorphTopologyLocked(dCompOwner)) {
                                 const mesh_edit::ComponentSelection beforeSel = compSel;
                                 CanonicalMesh before = assets.canonical[dCompMeshIdx];
-                                const u32 added = mesh_edit::closeBoundaryHole(assets.canonical[dCompMeshIdx], eHit.edge);
+                                std::vector<i32> sourceFaces;
+                                const u32 added = mesh_edit::closeBoundaryHole(assets.canonical[dCompMeshIdx], eHit.edge, &sourceFaces);
                                 if (added > 0) {
                                     meshCloseHoleHoverEdges.clear();
-                                    commitMeshMutationWithUndo(dCompMeshIdx, std::move(before), "Close Hole", beforeSel);
+                                    commitMeshMutationWithUndo(dCompMeshIdx, std::move(before), "Close Hole", beforeSel, std::nullopt, sourceFaces);
                                     statusBanner = "Closed hole (+" + std::to_string(added) + " tris)";
                                 }
                             }

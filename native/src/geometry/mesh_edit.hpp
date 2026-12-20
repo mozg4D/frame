@@ -173,9 +173,11 @@ u32 autoWeldSingleVertex(CanonicalMesh& mesh,
 
 // Deletes selected faces (or faces incident to selected edges/vertices), compacts orphaned vertices,
 // preserves UVs & per-triangle material masks. Returns number of deleted triangles.
+// When `outSourceFaces` is provided, receives the old-triangle index for each surviving triangle.
 u32 deleteSelectedComponents(CanonicalMesh& mesh,
                              ComponentSelection& sel,
-                             EditMode mode);
+                             EditMode mode,
+                             std::vector<i32>* outSourceFaces = nullptr);
 
 // Extrudes selected faces along average outward normal (or custom `offsetLocal`),
 // building ONLY perimeter side walls (zero interior walls!), inheriting per-face K.faces material masks,
@@ -206,6 +208,33 @@ struct ConnectSource {
 // authored UVs, and remapped per-triangle K.faces material palettes.
 bool connectMeshes(std::span<const ConnectSource> sources, CanonicalMesh& outMesh);
 
+struct CloseHoleRequest {
+    bool                     hasEdge = false;
+    EdgeKey                  edge{};
+    bool                     hasVertex = false;
+    u32                      vertex = kInvalidU32;
+    bool                     interactive = false;
+    std::span<const EdgeKey> selectedEdges{};
+    std::span<const u32>     selectedVertices{};
+    std::span<const u32>     selectedFaces{};
+};
+
+struct LineCutCameraDesc {
+    Mat4d worldMatrix = Mat4d::identity();
+    Vec3d camPosWorld{};
+    Vec3d rightWorld{1.0, 0.0, 0.0};
+    Vec3d upWorld{0.0, 1.0, 0.0};
+    Vec3d forwardWorld{0.0, 0.0, -1.0};
+    f64   fovYRad = 0.7853981633974483;
+    f64   orthoHalfHeight = 1.0;
+    u32   viewW = 1u;
+    u32   viewH = 1u;
+    bool  ortho = false;
+};
+
+// Queries Close Hole / Bridge availability through the shared web_poly kernel.
+bool meshAvailability(const CanonicalMesh& mesh, bool& outCloseHole, bool& outBridge);
+
 // Returns true if the canonical mesh has at least one simple closed boundary loop (matching HTML availability).
 bool hasBoundaryHole(const CanonicalMesh& mesh);
 
@@ -217,17 +246,37 @@ bool findSimpleBoundaryLoop(const CanonicalMesh& mesh,
                             bool validateCap = true);
 
 // =============================================================================
-// Advanced Frame Core Polygon Tools (Close Hole, Bridge, Loop, Island, Soft Selection, Line Cut, Insert, K.faces Paint)
+// Advanced Frame Core Polygon Tools (routed through unified web_poly kernel)
 // =============================================================================
 
-// Walks closed boundary loop containing `boundaryEdge`, caps with exact 2D ear-clipping. Returns added triangles.
-u32 closeBoundaryHole(CanonicalMesh& mesh, EdgeKey boundaryEdge);
+// Closes one or more boundary holes matching FramePolygonKernel semantics. Returns added triangles.
+u32 closeHole(CanonicalMesh& mesh,
+              const CloseHoleRequest& req,
+              std::vector<i32>* outSourceFaces = nullptr,
+              std::string* outError = nullptr);
+
+// Walks closed boundary loop containing `boundaryEdge`, caps via web_poly::closeHole. Returns added triangles.
+u32 closeBoundaryHole(CanonicalMesh& mesh,
+                      EdgeKey boundaryEdge,
+                      std::vector<i32>* outSourceFaces = nullptr);
+
+// Bridges two boundary edges or two equal-length boundary edge chains via web_poly::bridge. Returns added triangles.
+u32 bridge(CanonicalMesh& mesh,
+           std::span<const EdgeKey> edges,
+           bool hasExplicitEdges = true,
+           std::vector<i32>* outSourceFaces = nullptr,
+           std::string* outError = nullptr);
 
 // Connects two boundary edges with a clean non-overlapping quad (2 tris) or adjoining tri, preserving UVs & K.faces. Returns added triangles.
-u32 bridgeEdges(CanonicalMesh& mesh, EdgeKey edgeA, EdgeKey edgeB);
+u32 bridgeEdges(CanonicalMesh& mesh,
+                EdgeKey edgeA,
+                EdgeKey edgeB,
+                std::vector<i32>* outSourceFaces = nullptr);
 
 // Bridges two equal-length boundary edge chains (2 or more selected boundary edges). Returns added triangles.
-u32 bridgeEdgeChains(CanonicalMesh& mesh, std::span<const EdgeKey> selectedEdges);
+u32 bridgeEdgeChains(CanonicalMesh& mesh,
+                     std::span<const EdgeKey> selectedEdges,
+                     std::vector<i32>* outSourceFaces = nullptr);
 
 // Walks continuous edge loop starting from `seedEdge` matching canonical HTML angle/length rules (sorted).
 std::vector<EdgeKey> selectEdgeLoop(const CanonicalMesh& mesh, const LogicalMeshTopology& topo, EdgeKey seedEdge);
@@ -249,46 +298,52 @@ void applySoftLogicalVertexDelta(CanonicalMesh& mesh,
                                  std::span<const Vec3f> beforePositions,
                                  const Mat4d& localDelta);
 
+// Inserts a vertex on logical edge (min(lvLo,lvHi), max(lvLo,lvHi)) at `tFromMin` in (0, 1) via web_poly::addPoint.
+bool addPointOnEdge(CanonicalMesh& mesh,
+                    u32 lvLo,
+                    u32 lvHi,
+                    f64 tFromMin,
+                    u32& outNewLogicalVert,
+                    std::vector<i32>* outSourceFaces = nullptr,
+                    std::string* outError = nullptr);
+
+// Inserts a vertex strictly inside triangle `triIdx` at `barycentric` weights via web_poly::addPoint.
+bool addPointOnFace(CanonicalMesh& mesh,
+                    u32 triIdx,
+                    Vec3d barycentric,
+                    u32& outNewLogicalVert,
+                    std::vector<i32>* outSourceFaces = nullptr,
+                    std::string* outError = nullptr);
+
 // Ctrl+Click vertex insertion: splits closest edge (1->2 on all incident tris) or interior of `triIdx` (1->3).
 bool insertVertexOnTriangleOrEdge(CanonicalMesh& mesh,
                                   u32 triIdx,
                                   Vec3f hitLocal,
                                   bool snapToEdge,
-                                  u32& outNewLogicalVert);
+                                  u32& outNewLogicalVert,
+                                  std::vector<i32>* outSourceFaces = nullptr);
 
 // Splits exact logical edge (lvA, lvB) at parameter t in (0, 1) from lvA toward lvB across all incident triangles (BUG-P037).
 bool insertVertexOnEdge(CanonicalMesh& mesh,
                         u32 lvA,
                         u32 lvB,
                         f32 t,
-                        u32& outNewLogicalVert);
+                        u32& outNewLogicalVert,
+                        std::vector<i32>* outSourceFaces = nullptr);
 
-struct CutPlaneSegment {
-    Vec3f planeOrigin{};
-    Vec3f planeNormal{};
-    Vec3f startOrigin{};
-    Vec3f startNormal{};  // dot(p - startOrigin, startNormal) >= 0 inside segment
-    Vec3f endOrigin{};
-    Vec3f endNormal{};    // dot(p - endOrigin, endNormal) >= 0 inside segment
-    Vec3f viewDirLocal{0.0f, 0.0f, -1.0f};
-    bool  perspective = true;
-    Vec3f eyeLocal{};
-    bool  hasStartPt = false;
-    Vec3f startPtLocal{};
-    bool  hasEndPt   = false;
-    Vec3f endPtLocal{};
-};
+// View-projected Line Cut routed through web_poly::lineCut (with local-space BVH occlusion when `visibleOnly` is true).
+// Returns added triangle count (`afterTris - beforeTris`).
+u32 lineCutWithCamera(CanonicalMesh& mesh,
+                      const LineCutCameraDesc& cam,
+                      std::span<const Vec2d> screenLine,
+                      bool visibleOnly,
+                      std::span<const u32> cutFaces = {},
+                      std::span<const EdgeKey> cutEdges = {},
+                      std::vector<i32>* outSourceFaces = nullptr,
+                      std::string* outError = nullptr,
+                      bool* outChanged = nullptr);
 
-// Cuts mesh with one or more view-projected cutting plane segments, propagating shared edge splits into
-// hidden/unselected neighbors to preserve watertight topology & UVs/K.faces.
-u32 meshLineCutPlanes(CanonicalMesh& mesh,
-                      std::span<const CutPlaneSegment> segments,
-                      bool visibleOnly = false,
-                      std::span<const u32> allowedFaces = {},
-                      std::span<const EdgeKey> allowedEdges = {});
-
-// Multi-segment polyline Mesh Line Cut: splits intersected triangles & propagates shared edge splits cleanly.
-// When `visibleOnly` is true, only camera-facing triangles (`dot(normal, viewDirLocal) < 0`) are cut.
+// Multi-segment polyline Mesh Line Cut: ortho adapter over lineCutWithCamera.
 // Returns number of newly created triangles.
 u32 meshLineCut(CanonicalMesh& mesh,
                 std::span<const Vec3f> localPolyline,
@@ -411,6 +466,18 @@ bool lineCut(const f32* posPtr, u32 vertCount,
              PolyEditOutput& out,
              std::string& outError);
 
+bool findSimpleBoundaryLoopUnvalidated(const f32* posPtr, u32 vertCount,
+                                       const u32* idxPtr, u32 idxCount,
+                                       EdgeKey boundaryEdge,
+                                       std::vector<u32>& outLoop);
+
 } // namespace web_poly
+
+// Detailed edge loop walk returning ordered vertices, edges and closed flag from web_poly::loopOrBoundary.
+bool selectEdgeLoopDetailed(const CanonicalMesh& mesh,
+                            const LogicalMeshTopology& topo,
+                            EdgeKey seedEdge,
+                            web_poly::LoopOrBoundaryOutput& out,
+                            std::string* outError = nullptr);
 
 } // namespace frame::mesh_edit

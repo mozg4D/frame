@@ -10219,19 +10219,31 @@ static void testWave6Cat10To12Parity(JobSystem& jobs,
                     const Aabb3f b = mVis.bounds;
                     const Vec3f ctr = b.center();
                     const Vec3f ext = b.max - b.min;
-                    mesh_edit::CutPlaneSegment seg{};
-                    seg.perspective  = true;
-                    seg.eyeLocal     = ctr + Vec3f{pass == 0 ? 0.0f : ext.x * 0.25f, 0.0f, std::max(ext.z * 4.0f, 1.0f)};
-                    seg.viewDirLocal = {0.0f, 0.0f, -1.0f};
-                    seg.planeOrigin  = ctr + Vec3f{0.0f, pass == 0 ? 0.0f : ext.y * 0.12f, 0.0f};
-                    seg.planeNormal  = normalize(Vec3f{pass == 0 ? 0.15f : -0.2f, 1.0f, 0.0f});
-                    seg.startOrigin  = ctr + Vec3f{-ext.x * 2.0f, 0.0f, 0.0f};
-                    seg.startNormal  = {1.0f, 0.0f, 0.0f};
-                    seg.endOrigin    = ctr + Vec3f{+ext.x * 2.0f, 0.0f, 0.0f};
-                    seg.endNormal    = {-1.0f, 0.0f, 0.0f};
+                    ViewportCamera cutCam(ViewKind::Perspective);
+                    const f64 dist = std::max<f64>(ext.z * 4.0, std::max<f64>(length(ext) * 2.5, 1.0));
+                    cutCam.setTargetAndAngles({ctr.x, ctr.y, ctr.z}, 0.0, 0.0, dist);
+                    cutCam.updateMatrices(1.0f, {});
+                    const Vec3d p0w{ctr.x - ext.x * 1.5, ctr.y + (pass == 0 ? 0.0 : ext.y * 0.12) - ext.x * (pass == 0 ? 0.15 : -0.2), ctr.z};
+                    const Vec3d p1w{ctr.x + ext.x * 1.5, ctr.y + (pass == 0 ? 0.0 : ext.y * 0.12) + ext.x * (pass == 0 ? 0.15 : -0.2), ctr.z};
+                    Vec2f s0{}, s1{};
+                    CHECK(cutCam.projectWorldToScreen(p0w, 1024u, 1024u, s0) && cutCam.projectWorldToScreen(p1w, 1024u, 1024u, s1),
+                          "OP-10.06 line-cut-repro endpoints project into viewport");
+                    mesh_edit::LineCutCameraDesc desc{};
+                    desc.worldMatrix     = Mat4d::identity();
+                    desc.camPosWorld     = cutCam.positionWorld();
+                    const Vec3f rv = cutCam.right(), uv = cutCam.up(), fv = cutCam.forward();
+                    desc.rightWorld      = {rv.x, rv.y, rv.z};
+                    desc.upWorld         = {uv.x, uv.y, uv.z};
+                    desc.forwardWorld    = {fv.x, fv.y, fv.z};
+                    desc.fovYRad         = static_cast<f64>(cutCam.fovYRad());
+                    desc.orthoHalfHeight = cutCam.orthoHalfHeight();
+                    desc.viewW           = 1024u;
+                    desc.viewH           = 1024u;
+                    desc.ortho           = false;
+                    const Vec2d linePts[2] = {{s0.x, s0.y}, {s1.x, s1.y}};
 
-                    const u32 addVis = mesh_edit::meshLineCutPlanes(mVis, {&seg, 1}, true);
-                    const u32 addAll = mesh_edit::meshLineCutPlanes(mAll, {&seg, 1}, false);
+                    const u32 addVis = mesh_edit::lineCutWithCamera(mVis, desc, linePts, true);
+                    const u32 addAll = mesh_edit::lineCutWithCamera(mAll, desc, linePts, false);
                     CHECK(addVis > 0u && addAll >= addVis, "OP-10.06 line-cut-repro stand cut produces new triangles (visibleOnly & cutThrough)");
                     u32 oV = 0u, nmV = 0u, dV = 0u, oA = 0u, nmA = 0u, dA = 0u;
                     checkManifold(mVis, oV, nmV, dV);
@@ -10251,18 +10263,28 @@ static void testWave6Cat10To12Parity(JobSystem& jobs,
         {
             CanonicalMesh cutCubeVis = primitives::makeCube(1.0f, 1.0f, 1.0f);
             CanonicalMesh cutCubeAll = cutCubeVis;
-            mesh_edit::CutPlaneSegment cSeg{};
-            cSeg.perspective  = true;
-            cSeg.eyeLocal     = {0.0f, 0.0f, 4.0f};
-            cSeg.viewDirLocal = {0.0f, 0.0f, -1.0f};
-            cSeg.planeOrigin  = {0.0f, 0.0f, 0.0f};
-            cSeg.planeNormal  = normalize(Vec3f{0.2f, 1.0f, 0.0f});
-            cSeg.startOrigin  = {-2.0f, 0.0f, 0.0f};
-            cSeg.startNormal  = {1.0f, 0.0f, 0.0f};
-            cSeg.endOrigin    = {2.0f, 0.0f, 0.0f};
-            cSeg.endNormal    = {-1.0f, 0.0f, 0.0f};
-            CHECK(mesh_edit::meshLineCutPlanes(cutCubeVis, {&cSeg, 1}, true) > 0u, "OP-10.06 Cube Visible-Only cut splits triangles");
-            CHECK(mesh_edit::meshLineCutPlanes(cutCubeAll, {&cSeg, 1}, false) > 0u, "OP-10.07 Cube Cut-Through cut splits triangles");
+            ViewportCamera cutCam(ViewKind::Perspective);
+            cutCam.setTargetAndAngles({0.0, 0.5, 0.0}, 0.0, 0.0, 4.0);
+            cutCam.updateMatrices(1.0f, {});
+            Vec2f s0{}, s1{};
+            CHECK(cutCam.projectWorldToScreen({-1.5, 0.25, 0.5}, 1024u, 1024u, s0) &&
+                  cutCam.projectWorldToScreen({1.5, 0.75, 0.5}, 1024u, 1024u, s1),
+                  "OP-10.06 Cube endpoints project into viewport");
+            mesh_edit::LineCutCameraDesc desc{};
+            desc.worldMatrix     = Mat4d::identity();
+            desc.camPosWorld     = cutCam.positionWorld();
+            const Vec3f rv = cutCam.right(), uv = cutCam.up(), fv = cutCam.forward();
+            desc.rightWorld      = {rv.x, rv.y, rv.z};
+            desc.upWorld         = {uv.x, uv.y, uv.z};
+            desc.forwardWorld    = {fv.x, fv.y, fv.z};
+            desc.fovYRad         = static_cast<f64>(cutCam.fovYRad());
+            desc.orthoHalfHeight = cutCam.orthoHalfHeight();
+            desc.viewW           = 1024u;
+            desc.viewH           = 1024u;
+            desc.ortho           = false;
+            const Vec2d linePts[2] = {{s0.x, s0.y}, {s1.x, s1.y}};
+            CHECK(mesh_edit::lineCutWithCamera(cutCubeVis, desc, linePts, true) > 0u, "OP-10.06 Cube Visible-Only cut splits triangles");
+            CHECK(mesh_edit::lineCutWithCamera(cutCubeAll, desc, linePts, false) > 0u, "OP-10.07 Cube Cut-Through cut splits triangles");
             u32 o1 = 0u, nm1 = 0u, d1 = 0u, o2 = 0u, nm2 = 0u, d2 = 0u;
             checkManifold(cutCubeVis, o1, nm1, d1);
             checkManifold(cutCubeAll, o2, nm2, d2);
@@ -13718,6 +13740,126 @@ static void testSharedPwaCore(JobSystem& jobs) {
         CHECK(mesh_edit::deleteSelectedComponents(mesh, sel, mesh_edit::EditMode::Edge) == 1 &&
               mesh.indices.empty() && mesh.positions.empty() && mesh.triMaterialIds.empty(),
               "Deleting last edge leaves an empty mesh");
+    }
+    // Milestone 7: Unified web_poly desktop wrappers, logical vertex order, UV seam & material-tag Undo, HASH welding
+    {
+        // 1. Primary logical vertex order survives computeCreaseNormals even when triangle order visits vertices out of sequence.
+        CanonicalMesh tet{};
+        tet.positions = {{0,0,0}, {1,0,0}, {0,1,0}, {0,0,1}};
+        tet.indices   = {0,2,1, 0,1,3, 0,3,2, 1,2,3};
+        tet.creaseAngleDeg = 44.0f;
+        tet.computeCreaseNormals();
+        const auto tetTopo = mesh_edit::LogicalMeshTopology::build(tet);
+        CHECK(tetTopo.logicalVertexCount() == 4u &&
+              tetTopo.logicalPositions[0].x == 0.0f && tetTopo.logicalPositions[0].y == 0.0f && tetTopo.logicalPositions[0].z == 0.0f &&
+              tetTopo.logicalPositions[1].x == 1.0f &&
+              tetTopo.logicalPositions[2].y == 1.0f &&
+              tetTopo.logicalPositions[3].z == 1.0f,
+              "computeCreaseNormals preserves ascending authored logical vertex IDs");
+
+        // 2. HASH export welds crease-split shading aliases back to logical vertices while keeping corner UVs intact.
+        SceneStore hSc;
+        hSc.ensureDefaultMaterial();
+        std::vector<CanonicalMesh> hMs;
+        hMs.push_back(tet);
+        EntityCreateDesc ed{};
+        ed.name = "CreasedTet";
+        ed.kind = EntityKind::Mesh;
+        const EntityId eid = hSc.createEntity(ed);
+        hSc.setMeshIndex(eid, 0u, hMs[0].sphere);
+        std::vector<u8> hBytes;
+        CHECK(hash::exportSceneToHash(hSc, hMs, hBytes, 1000.0, true), "HASH export creased mesh without kImportLayout");
+        hash::HashDocument hDoc{};
+        CHECK(hash::decodeHashBytes(hBytes, hDoc), "HASH decode creased mesh");
+        bool foundTetObj = false;
+        for (const auto& o : hDoc.objects) {
+            if (o.name == "CreasedTet") {
+                foundTetObj = true;
+                CHECK(o.positions.size() == 12u && o.indices.size() == 12u,
+                      "HASH export welds crease shading aliases back to 4 logical vertices");
+            }
+        }
+        CHECK(foundTetObj, "HASH round-trip found CreasedTet");
+
+        // 3. Asymmetric UV-seam addPointOnEdge matches tests/polygon-tools-cpu.mjs (t=0.19 on edge 0:1).
+        for (bool firstReversed : {false, true}) {
+            CanonicalMesh qm{};
+            qm.positions = {{0,0,0}, {100,0,0}, {0,100,0}, {0,-100,0}};
+            qm.indices   = firstReversed ? std::vector<u32>{1,0,3, 0,1,2} : std::vector<u32>{0,1,2, 1,0,3};
+            qm.creaseAngleDeg = 44.0f;
+            const std::vector<Vec2f> cUvs = firstReversed
+                ? std::vector<Vec2f>{{11,0},{10,0},{10,-1},{0,0},{1,0},{0,1}}
+                : std::vector<Vec2f>{{0,0},{1,0},{0,1},{11,0},{10,0},{10,-1}};
+            qm.computeCreaseNormals(cUvs);
+            u32 newLv = kInvalidU32;
+            std::vector<i32> srcFaces;
+            std::string err;
+            CHECK(mesh_edit::addPointOnEdge(qm, 0u, 1u, 0.19, newLv, &srcFaces, &err) && newLv == 4u,
+                  "addPointOnEdge creates logical vertex 4 through web_poly");
+            const auto qTopo = mesh_edit::LogicalMeshTopology::build(qm);
+            CHECK(qTopo.logicalPositions[newLv].x == 19.0f && qTopo.logicalPositions[newLv].y == 0.0f && qTopo.logicalPositions[newLv].z == 0.0f,
+                  "addPointOnEdge places vertex at exact x=19");
+            u32 checkedCorners = 0u;
+            for (size_t f = 0; f < qm.indices.size() / 3u; ++f) {
+                const i32 sf = srcFaces[f];
+                const f32 expectedU = ((firstReversed == (sf != 0)) ? 0.0f : 10.0f) + 0.19f;
+                for (int k = 0; k < 3; ++k) {
+                    const u32 ci = qm.indices[f * 3u + k];
+                    if (qTopo.vertToLogical[ci] == newLv) {
+                        CHECK(std::abs(qm.uvs[ci].x - expectedU) < 1e-5f && std::abs(qm.uvs[ci].y) < 1e-6f,
+                              "addPointOnEdge interpolates UV seam independently per side");
+                        ++checkedCorners;
+                    }
+                }
+            }
+            CHECK(checkedCorners == 4u, "addPointOnEdge touches all 4 split-triangle corners");
+        }
+
+        // 4. MaterialFaceTag remapping + Undo/Redo through frameAI mesh.edit & mesh.inspect logical IDs.
+        SceneStore mSc;
+        mSc.ensureDefaultMaterial();
+        MaterialRecord redMr{};
+        redMr.name = "Red";
+        const u32 redMat = mSc.addMaterial(std::move(redMr));
+        std::vector<CanonicalMesh> mMs;
+        editor::CommandBus mBus;
+        editor::registerCoreSceneCommands(mBus, mSc, nullptr, &mMs);
+        const auto cr = mBus.dispatch("mesh.create", {
+            {"name", std::string("TaggedTet")},
+            {"vertices", std::string("[0,0,0, 100,0,0, 0,100,0, 0,0,100]")},
+            {"indices", std::string("[0,2,1, 0,1,3, 0,3,2, 1,2,3]")},
+            {"creaseAngle", 44.0}
+        });
+        CHECK(cr.ok && cr.affectedEntity.isValid(), "mesh.create TaggedTet succeeds");
+        const EntityId tid = cr.affectedEntity;
+        MaterialFaceTag mtag{};
+        mtag.materialId = redMat;
+        mtag.faceIndices = {0u};
+        mtag.authoredFaceMaskBytes = 1u;
+        mSc.setMaterialTags(tid, {mtag});
+
+        const auto insp = mBus.dispatch("mesh.inspect", {{"id", tid}, {"topology", true}});
+        CHECK(insp.ok && insp.message.find("\"vertexCount\":4") != std::string::npos,
+              "mesh.inspect reports logical vertexCount=4 on creased tetrahedron");
+
+        const auto ap = mBus.dispatch("mesh.edit", {{"id", tid}, {"op", std::string("addPoint")}, {"edge", std::string("0:1")}, {"t", 0.3}});
+        CHECK(ap.ok && ap.message.find("\"createdVertex\":4") != std::string::npos && ap.message.find("\"changed\":true") != std::string::npos,
+              "mesh.edit addPoint returns createdVertex=4 and changed=true");
+        const auto* remappedTags = mSc.materialTags(tid);
+        CHECK(remappedTags && remappedTags->size() == 1u && (*remappedTags)[0].faceIndices.size() == 2u,
+              "mesh.edit addPoint splits MaterialFaceTag face mask from 1 to 2 faces");
+        CHECK(mBus.dispatch("edit.history", {{"action", std::string("undo")}}).ok, "Undo addPoint succeeds");
+        const auto* undoneTags = mSc.materialTags(tid);
+        CHECK(undoneTags && undoneTags->size() == 1u && (*undoneTags)[0].faceIndices == std::vector<u32>{0u},
+              "Undo addPoint restores exact MaterialFaceTag mask");
+        CHECK(mBus.dispatch("edit.history", {{"action", std::string("redo")}}).ok, "Redo addPoint succeeds");
+        const auto* redoneTags = mSc.materialTags(tid);
+        CHECK(redoneTags && redoneTags->size() == 1u && (*redoneTags)[0].faceIndices.size() == 2u,
+              "Redo addPoint restores remapped MaterialFaceTag mask");
+
+        // Reject selection.soft radius=0
+        CHECK(!mBus.dispatch("selection.soft", {{"enabled", true}, {"radius", 0.0}}).ok,
+              "selection.soft rejects zero radius matching PWA");
     }
     {
         std::vector<u8> stl(84 + 2 * 50 + 12, 0);
