@@ -468,32 +468,75 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 return dx * dx + dy * dy + dz * dz;
             };
 
+            auto buildTriAabbs = [](const std::vector<Vec3d>& verts, const std::vector<u32>& idx) {
+                std::vector<f64> boxes;
+                const size_t triCount = idx.size() / 3u;
+                boxes.reserve(triCount * 6u);
+                for (size_t t = 0; t + 2u < idx.size(); t += 3u) {
+                    const Vec3d& a = verts[idx[t]];
+                    const Vec3d& b = verts[idx[t + 1u]];
+                    const Vec3d& c = verts[idx[t + 2u]];
+                    boxes.push_back(std::min({a.x, b.x, c.x}));
+                    boxes.push_back(std::min({a.y, b.y, c.y}));
+                    boxes.push_back(std::min({a.z, b.z, c.z}));
+                    boxes.push_back(std::max({a.x, b.x, c.x}));
+                    boxes.push_back(std::max({a.y, b.y, c.y}));
+                    boxes.push_back(std::max({a.z, b.z, c.z}));
+                }
+                return boxes;
+            };
+            auto pointBoxDistSq = [](Vec3d p, const f64* b) -> f64 {
+                const f64 dx = (p.x < b[0]) ? (b[0] - p.x) : (p.x > b[3] ? p.x - b[3] : 0.0);
+                const f64 dy = (p.y < b[1]) ? (b[1] - p.y) : (p.y > b[4] ? p.y - b[4] : 0.0);
+                const f64 dz = (p.z < b[2]) ? (b[2] - p.z) : (p.z > b[5] ? p.z - b[5] : 0.0);
+                return dx * dx + dy * dy + dz * dz;
+            };
+
             Vec3d aMin{}, aMax{}, bMin{}, bMax{};
             aabbOf(va, aMin, aMax);
             aabbOf(vb, bMin, bMax);
+            const std::vector<f64> triBoxesB = (ib.size() >= 3u) ? buildTriAabbs(vb, ib) : std::vector<f64>{};
+            const std::vector<f64> triBoxesA = (ia.size() >= 3u) ? buildTriAabbs(va, ia) : std::vector<f64>{};
 
             for (const Vec3d& p : va) {
+                if (bestD2 <= 0.0) break;
                 if (pointAabbDistSq(p, bMin, bMax) >= bestD2) continue;
                 if (ib.size() >= 3u) {
-                    for (size_t t = 0; t + 2 < ib.size(); t += 3) {
+                    const size_t triCountB = ib.size() / 3u;
+                    for (size_t ti = 0; ti < triCountB; ++ti) {
+                        if (pointBoxDistSq(p, &triBoxesB[ti * 6u]) >= bestD2) continue;
+                        const size_t t = ti * 3u;
                         Vec3d cp{};
-                        const f64 d2 = pointTriangleDistSq(p, vb[ib[t]], vb[ib[t + 1]], vb[ib[t + 2]], cp);
-                        if (d2 < bestD2) { bestD2 = d2; bestA = p; bestB = cp; }
+                        const f64 d2 = pointTriangleDistSq(p, vb[ib[t]], vb[ib[t + 1u]], vb[ib[t + 2u]], cp);
+                        if (d2 < bestD2) {
+                            bestD2 = d2; bestA = p; bestB = cp;
+                            if (bestD2 <= 0.0) break;
+                        }
                     }
                 } else {
                     for (const Vec3d& q : vb) {
                         const f64 d2 = dot(q - p, q - p);
-                        if (d2 < bestD2) { bestD2 = d2; bestA = p; bestB = q; }
+                        if (d2 < bestD2) {
+                            bestD2 = d2; bestA = p; bestB = q;
+                            if (bestD2 <= 0.0) break;
+                        }
                     }
                 }
             }
-            if (ia.size() >= 3u) {
+            if (ia.size() >= 3u && bestD2 > 0.0) {
+                const size_t triCountA = ia.size() / 3u;
                 for (const Vec3d& q : vb) {
+                    if (bestD2 <= 0.0) break;
                     if (pointAabbDistSq(q, aMin, aMax) >= bestD2) continue;
-                    for (size_t t = 0; t + 2 < ia.size(); t += 3) {
+                    for (size_t ti = 0; ti < triCountA; ++ti) {
+                        if (pointBoxDistSq(q, &triBoxesA[ti * 6u]) >= bestD2) continue;
+                        const size_t t = ti * 3u;
                         Vec3d cp{};
-                        const f64 d2 = pointTriangleDistSq(q, va[ia[t]], va[ia[t + 1]], va[ia[t + 2]], cp);
-                        if (d2 < bestD2) { bestD2 = d2; bestA = cp; bestB = q; }
+                        const f64 d2 = pointTriangleDistSq(q, va[ia[t]], va[ia[t + 1u]], va[ia[t + 2u]], cp);
+                        if (d2 < bestD2) {
+                            bestD2 = d2; bestA = cp; bestB = q;
+                            if (bestD2 <= 0.0) break;
+                        }
                     }
                 }
             }

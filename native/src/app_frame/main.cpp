@@ -4750,6 +4750,14 @@ int main(int argc, char** argv) {
             scene.evaluateHierarchy(jobs);
             return;
         }
+        if (toolName == "scene.inspect" || toolName == "scene.list" || toolName == "scene.find" ||
+            toolName == "animation.sampleTransforms" || toolName == "authorData.get" ||
+            toolName == "authorData.inspect" || toolName == "view.project" || toolName == "view.pick" ||
+            toolName == "programs.status" || toolName == "programs.panel" || toolName == "programs.surfaces" ||
+            toolName == "mesh.inspect" || toolName == "material.list" || toolName == "material.inspect" ||
+            toolName.starts_with("measure.") || toolName.starts_with("diagnostics.")) {
+            return;
+        }
         if (toolName == "scene.new" || toolName == "scene.open") {
             ++sceneDocToken;
         }
@@ -5341,6 +5349,7 @@ int main(int argc, char** argv) {
     auto renderAiOffscreenSync = [&](u32 reqW, u32 reqH, u32 reqSpp, bool preferDxr) -> bool {
         // Ensure all CAD generators, meshes, materials and GPU instance buffers are fresh!
         if (scene.hasCadGenerators()) {
+            if (preferDxr) scene.restoreSplinePatchFullLod();
             std::vector<u32> reb;
             if (scene.evaluateCadGenerators(assets.canonical, reb, gpuPatchFn, quadPatchGpuFn, &jobs)) {
                 while (assets.meshlets.size() < assets.canonical.size()) {
@@ -6088,7 +6097,7 @@ int main(int argc, char** argv) {
             for (u32 s = 0; s < scene.count(); ++s) {
                 if (scene.meshIndices()[s] == mi) {
                     const EntityId eid = scene.entityIds()[s];
-                    scene.setMeshIndex(eid, mi, cm.sphere);
+                    scene.updateLocalSphere(eid, cm.sphere);
                     if (!meshHasCurvTag && scene.curvatureTag(eid) != nullptr) meshHasCurvTag = true;
                 }
             }
@@ -12519,31 +12528,86 @@ int main(int argc, char** argv) {
         if (anyCamNavigating) lastViewportNavSec = nowNavCheckSec;
         const bool navSettledForLod = !anyCamNavigating && (nowNavCheckSec - lastViewportNavSec) >= 0.25;
 
-        // P1-20: Dynamic SplinePatch Auto-LOD driven by the finest requirement across ALL visible main, quad & detached views!
-        if (!benchmarkMode && scene.hasCadGenerators() && !splinePartialDragActive &&
-            !gizmo.isSplineDragging() && !gizmo.isComponentDragging() && navSettledForLod) {
-            std::vector<SceneStore::AutoLodView> lodViews;
-            lodViews.reserve(8u);
-            auto pushPaneView = [&](const ViewportCamera& c, f64 vpH) {
-                lodViews.push_back({c.positionWorld(), c.fovYRad(), std::max(vpH, 1.0), c.isOrtho(), c.orthoHalfHeight() * 2.0});
-            };
+        const EntityId rtCamEnt = (lookThroughCamera && activeCameraEntity.isValid() && scene.isAlive(activeCameraEntity))
+                                      ? activeCameraEntity
+                                      : ((scene.selectedEntity().isValid() && scene.isAlive(scene.selectedEntity()) &&
+                                          scene.kinds()[scene.toDense(scene.selectedEntity())] == EntityKind::Camera)
+                                             ? scene.selectedEntity()
+                                             : activeCameraEntity);
+        const CameraParams* rtCamParams = (rtCamEnt.isValid() && scene.isAlive(rtCamEnt)) ? scene.cameraParams(rtCamEnt) : nullptr;
+        auto resolvePaneUseDxr = [&](render::ShadingMode paneMode, bool isLookThroughPane) -> bool {
+            bool want = render::isRenderShadingMode(paneMode) && pathTracer.isSupported();
+            if (rtCamParams && pathTracer.isSupported()) {
+                if (!rtCamParams->usePathTracer || !rtCamParams->realtime) {
+                    want = false;
+                } else {
+                    if (!want && isLookThroughPane && lookThroughCamera && paneMode == render::ShadingMode::Solid) {
+                        want = true;
+                    }
+                    if (want && !rtCamParams->realtimeDuringNav &&
+                        (mainCamNavigating || gizmo.isDragging() || scene.animation().timeline().playing)) {
+                        want = false;
+                    }
+                }
+            }
+            return want;
+        };
+        bool anyPaneWantsDxr = false;
+        if (pathTracer.isSupported()) {
             if (!mainMin) {
                 if (!quadView) {
-                    pushPaneView(panes[activePaneIdx].cam, panes[activePaneIdx].rectPx.w - panes[activePaneIdx].rectPx.y);
+                    anyPaneWantsDxr = resolvePaneUseDxr(panes[activePaneIdx].shadingMode, true);
                 } else {
-                    for (u32 pi = 0; pi < 4u; ++pi) pushPaneView(panes[pi].cam, panes[pi].rectPx.w - panes[pi].rectPx.y);
+                    for (u32 pi = 0; pi < 4u; ++pi) {
+                        if (resolvePaneUseDxr(panes[pi].shadingMode, pi == activePaneIdx)) { anyPaneWantsDxr = true; break; }
+                    }
                 }
             }
-            for (const auto& dw : detachedWindows) {
-                if (!dw.win || !dw.win->isOpen() || dw.win->isMinimized() || dw.win->width() == 0 || dw.win->height() == 0) continue;
-                const f64 dh = static_cast<f64>(dw.quadView ? std::max(dw.win->height() / 2u, 1u) : dw.win->height());
-                if (!dw.quadView) {
-                    pushPaneView(dw.panes[dw.activePaneIdx].cam, dh);
-                } else {
-                    for (u32 pi = 0; pi < 4u; ++pi) pushPaneView(dw.panes[pi].cam, dh);
+            if (!anyPaneWantsDxr) {
+                for (const auto& dw : detachedWindows) {
+                    if (!dw.win || !dw.win->isOpen() || dw.win->isMinimized() || dw.win->width() == 0 || dw.win->height() == 0) continue;
+                    if (!dw.quadView) {
+                        if (resolvePaneUseDxr(dw.panes[dw.activePaneIdx].shadingMode, false)) { anyPaneWantsDxr = true; break; }
+                    } else {
+                        for (u32 pi = 0; pi < 4u; ++pi) {
+                            if (resolvePaneUseDxr(dw.panes[pi].shadingMode, false)) { anyPaneWantsDxr = true; break; }
+                        }
+                        if (anyPaneWantsDxr) break;
+                    }
                 }
             }
-            if (!lodViews.empty()) scene.updateSplinePatchAutoLodViews(lodViews);
+        }
+
+        // P1-20: Dynamic SplinePatch Auto-LOD driven by the finest requirement across ALL visible main, quad & detached views!
+        // Keep full tessellation locked while DXR realtime render is active so settling never causes BLAS rebuilds or resets.
+        if (!benchmarkMode && scene.hasCadGenerators() && !splinePartialDragActive &&
+            !gizmo.isSplineDragging() && !gizmo.isComponentDragging()) {
+            if (anyPaneWantsDxr) {
+                scene.restoreSplinePatchFullLod();
+            } else if (navSettledForLod) {
+                std::vector<SceneStore::AutoLodView> lodViews;
+                lodViews.reserve(8u);
+                auto pushPaneView = [&](const ViewportCamera& c, f64 vpH) {
+                    lodViews.push_back({c.positionWorld(), c.fovYRad(), std::max(vpH, 1.0), c.isOrtho(), c.orthoHalfHeight() * 2.0});
+                };
+                if (!mainMin) {
+                    if (!quadView) {
+                        pushPaneView(panes[activePaneIdx].cam, panes[activePaneIdx].rectPx.w - panes[activePaneIdx].rectPx.y);
+                    } else {
+                        for (u32 pi = 0; pi < 4u; ++pi) pushPaneView(panes[pi].cam, panes[pi].rectPx.w - panes[pi].rectPx.y);
+                    }
+                }
+                for (const auto& dw : detachedWindows) {
+                    if (!dw.win || !dw.win->isOpen() || dw.win->isMinimized() || dw.win->width() == 0 || dw.win->height() == 0) continue;
+                    const f64 dh = static_cast<f64>(dw.quadView ? std::max(dw.win->height() / 2u, 1u) : dw.win->height());
+                    if (!dw.quadView) {
+                        pushPaneView(dw.panes[dw.activePaneIdx].cam, dh);
+                    } else {
+                        for (u32 pi = 0; pi < 4u; ++pi) pushPaneView(dw.panes[pi].cam, dh);
+                    }
+                }
+                if (!lodViews.empty()) scene.updateSplinePatchAutoLodViews(lodViews);
+            }
         }
         scene.setInteractiveTransformActive(gizmo.isDragging() || splineDirectDragActive);
         if (scene.hasCadGenerators() && !splinePartialDragActive) {
@@ -12639,56 +12703,7 @@ int main(int argc, char** argv) {
             syncAssetGarbage();
         }
         if (gpuMeshesDirty) syncGpuMeshes();
-        const EntityId rtCamEnt = (lookThroughCamera && activeCameraEntity.isValid() && scene.isAlive(activeCameraEntity))
-                                      ? activeCameraEntity
-                                      : ((scene.selectedEntity().isValid() && scene.isAlive(scene.selectedEntity()) &&
-                                          scene.kinds()[scene.toDense(scene.selectedEntity())] == EntityKind::Camera)
-                                             ? scene.selectedEntity()
-                                             : activeCameraEntity);
-        const CameraParams* rtCamParams = (rtCamEnt.isValid() && scene.isAlive(rtCamEnt)) ? scene.cameraParams(rtCamEnt) : nullptr;
-        auto resolvePaneUseDxr = [&](render::ShadingMode paneMode, bool isLookThroughPane) -> bool {
-            bool want = render::isRenderShadingMode(paneMode) && pathTracer.isSupported();
-            if (rtCamParams && pathTracer.isSupported()) {
-                if (!rtCamParams->usePathTracer || !rtCamParams->realtime) {
-                    want = false;
-                } else {
-                    if (!want && isLookThroughPane && lookThroughCamera && paneMode == render::ShadingMode::Solid) {
-                        want = true;
-                    }
-                    if (want && !rtCamParams->realtimeDuringNav &&
-                        (mainCamNavigating || gizmo.isDragging() || scene.animation().timeline().playing)) {
-                        want = false;
-                    }
-                }
-            }
-            return want;
-        };
-        if (dxrBlasDirty && pathTracer.isSupported()) {
-            bool anyPaneWantsDxr = false;
-            if (!mainMin) {
-                if (!quadView) {
-                    anyPaneWantsDxr = resolvePaneUseDxr(panes[activePaneIdx].shadingMode, true);
-                } else {
-                    for (u32 pi = 0; pi < 4u; ++pi) {
-                        if (resolvePaneUseDxr(panes[pi].shadingMode, pi == activePaneIdx)) { anyPaneWantsDxr = true; break; }
-                    }
-                }
-            }
-            if (!anyPaneWantsDxr) {
-                for (const auto& dw : detachedWindows) {
-                    if (!dw.win || !dw.win->isOpen() || dw.win->isMinimized() || dw.win->width() == 0 || dw.win->height() == 0) continue;
-                    if (!dw.quadView) {
-                        if (resolvePaneUseDxr(dw.panes[dw.activePaneIdx].shadingMode, false)) { anyPaneWantsDxr = true; break; }
-                    } else {
-                        for (u32 pi = 0; pi < 4u; ++pi) {
-                            if (resolvePaneUseDxr(dw.panes[pi].shadingMode, false)) { anyPaneWantsDxr = true; break; }
-                        }
-                        if (anyPaneWantsDxr) break;
-                    }
-                }
-            }
-            if (anyPaneWantsDxr) syncDxrBlas();
-        }
+        if (dxrBlasDirty && pathTracer.isSupported() && anyPaneWantsDxr) syncDxrBlas();
         materials.syncFromScene(scene, exePlayerMode ? exePlayerFilesRoot
                                                      : (currentFilePath.empty() ? std::filesystem::path{} : currentFilePath.parent_path()));
         scene.setSurfaceClonerMeshes(assets.canonical);

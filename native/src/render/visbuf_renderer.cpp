@@ -1756,7 +1756,9 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
     cullPush.stageIndex      = 0u;
     cullPush.maxOccluded     = kMaxOccludedList;
     cullPush.maxLargeItems   = kMaxLargeItems;
-    cullPush.lodFlags        = isPureWireOrIso ? (2u | 32u) : (enableAutoLod ? 1u : 0u);
+    const bool disableClosedBackfaceCull = isPureWireOrIso || skipShadingAndBlit;
+    cullPush.lodFlags        = (isPureWireOrIso ? 2u : (enableAutoLod ? 1u : 0u)) |
+                               (disableClosedBackfaceCull ? 32u : 0u);
 
     const D3D12_VIEWPORT vp{0.0f, 0.0f, static_cast<f32>(targets.width), static_cast<f32>(targets.height), 0.0f, 1.0f};
     const D3D12_RECT scissor{0, 0, static_cast<LONG>(targets.width), static_cast<LONG>(targets.height)};
@@ -1867,7 +1869,8 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
             cmd->SetPipelineState(psoVisBufMesh_.Get());
         }
 
-        VisMeshPushConstants meshPush{drawMeshletsBuf_.srvIndex, countersBuf_.srvIndex, passIdx, passFilter | (bindCutout ? 4u : 0u)};
+        const u32 meshFlags = passFilter | (bindCutout ? 4u : 0u) | (skipShadingAndBlit ? 8u : 0u);
+        VisMeshPushConstants meshPush{drawMeshletsBuf_.srvIndex, countersBuf_.srvIndex, passIdx, meshFlags};
         cmd->SetGraphicsRoot32BitConstants(0, sizeof(meshPush) / 4, &meshPush, 0);
         cmd->ExecuteIndirect(cmdSigDispatchMesh_.Get(), 1, indirectArgsBuf_.resource.Get(), passIdx == 0u ? 16u : 64u, nullptr, 0);
         if (profileMark) prof.mark(cmd, frameIdx, passIdx == 0u ? "VisBufPass1" : "VisBufPass2");

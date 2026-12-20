@@ -629,6 +629,7 @@ void SceneStore::clear() {
     lastCadEvalStructRev_    = 0;
     lastCadEvalTransformRev_ = 0;
     pendingAutoLodEntities_.clear();
+    lastCsgEvalCache_.clear();
     depthOrder_.clear();
     levelOffsets_.clear();
     childOffsets_.clear();
@@ -2254,6 +2255,7 @@ void SceneStore::destroyEntity(EntityId id) {
     if (!entityErrors_.empty())          entityErrors_.erase(id.raw);
     if (!lastGeneratorErrors_.empty())   lastGeneratorErrors_.erase(id.raw);
     if (!opaqueObjectParams_.empty())    opaqueObjectParams_.erase(id.raw);
+    if (!lastCsgEvalCache_.empty())      lastCsgEvalCache_.erase(id.raw);
     if (!lightParams_.empty() && lightParams_.erase(id.raw) > 0) ++lightRevision_;
     if ((!splineData_.empty() && splineData_.erase(id.raw) > 0) ||
         (!splinePatchParams_.empty() && splinePatchParams_.erase(id.raw) > 0) ||
@@ -2468,6 +2470,7 @@ void SceneStore::destroyEntitiesBatch(std::span<const EntityId> ids) {
         paramSolidDescs_.clear();
         paramSplineDescs_.clear();
         plantParams_.clear();
+        lastCsgEvalCache_.clear();
 
         selectedList_.clear();
         selectedCount_   = 0u;
@@ -2540,6 +2543,7 @@ void SceneStore::destroyEntitiesBatch(std::span<const EntityId> ids) {
     const bool hasPSol   = !paramSolidDescs_.empty();
     const bool hasPSpl   = !paramSplineDescs_.empty();
     const bool hasPlant  = !plantParams_.empty();
+    const bool hasCsgCache = !lastCsgEvalCache_.empty();
 
     for (u32 i = 0u; i < n; ++i) {
         if (!doomed[i]) continue;
@@ -2561,6 +2565,7 @@ void SceneStore::destroyEntitiesBatch(std::span<const EntityId> ids) {
         if (hasErr)    entityErrors_.erase(id.raw);
         if (hasGenErr) lastGeneratorErrors_.erase(id.raw);
         if (hasOpaque) opaqueObjectParams_.erase(id.raw);
+        if (hasCsgCache) lastCsgEvalCache_.erase(id.raw);
         if (hasLight  && lightParams_.erase(id.raw) > 0u) removedLight = true;
         if ((hasSpline && splineData_.erase(id.raw) > 0u) ||
             (hasSP     && splinePatchParams_.erase(id.raw) > 0u) ||
@@ -2715,7 +2720,7 @@ void SceneStore::setLocalTransform(EntityId id, const Mat4d& local) {
         while (cur != kInvalidU32 && cur < kinds_.size() && guard++ < count()) {
             const EntityKind pk = kinds_[cur];
             if (pk == EntityKind::SplinePatch || pk == EntityKind::Extrude || pk == EntityKind::Lathe ||
-                pk == EntityKind::Sweep || pk == EntityKind::Boolean || pk == EntityKind::Unite) {
+                pk == EntityKind::Sweep) {
                 affectsCad = true;
                 break;
             }
@@ -2782,6 +2787,19 @@ void SceneStore::setMeshIndex(EntityId id, u32 meshIndex, BoundingSphere4f local
     markDirtySlot(slot);
     if (hasActiveGenerators()) fullGpuUploadPending_ = true;
     ++structureRevision_;
+}
+
+void SceneStore::updateLocalSphere(EntityId id, BoundingSphere4f localSphere) {
+    const u32 slot = handles_.toDense(id);
+    if (slot == kInvalidU32) return;
+    const BoundingSphere4f& cur = localSpheres_[slot];
+    if (cur.x == localSphere.x && cur.y == localSphere.y &&
+        cur.z == localSphere.z && cur.r == localSphere.r) {
+        return;
+    }
+    localSpheres_[slot] = localSphere;
+    markDirtySlot(slot);
+    if (hasActiveGenerators()) fullGpuUploadPending_ = true;
 }
 
 void SceneStore::setVisible(EntityId id, bool visible) {

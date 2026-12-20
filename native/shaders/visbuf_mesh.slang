@@ -40,7 +40,7 @@ struct VisPrimPsInFiltered {
 
 groupshared float4 sClipPos[64];
 
-inline bool cullVisTriangle(float4 c0, float4 c1, float4 c2, GpuInstanceData inst, GpuMeshDesc mesh) {
+inline bool cullVisTriangle(float4 c0, float4 c1, float4 c2, GpuInstanceData inst, GpuMeshDesc mesh, bool allowClosedBackfaceCull) {
     if (c0.w <= 0.0f && c1.w <= 0.0f && c2.w <= 0.0f) return true;
     if (c0.w > 0.0f && c1.w > 0.0f && c2.w > 0.0f) {
         float2 p0 = c0.xy / c0.w;
@@ -51,7 +51,7 @@ inline bool cullVisTriangle(float4 c0, float4 c1, float4 c2, GpuInstanceData ins
         float2 mx = max(max(p0, p1), p2);
         if (mx.x < -1.0f || mn.x > 1.0f || mx.y < -1.0f || mn.y > 1.0f) return true;
 
-        if ((mesh.lod1CountAndFlags & kMeshClosedSolidFlag) != 0u) {
+        if (allowClosedBackfaceCull && (mesh.lod1CountAndFlags & kMeshClosedSolidFlag) != 0u) {
             float3 col0 = float3(inst.r0.x, inst.r1.x, inst.r2.x);
             float3 col1 = float3(inst.r0.y, inst.r1.y, inst.r2.y);
             float3 col2 = float3(inst.r0.z, inst.r1.z, inst.r2.z);
@@ -132,7 +132,7 @@ void msMeshletEmit(uint gtid : SV_GroupThreadID,
         uint i2 = (packed >> 16u) & kTriIdxMask;
         outTris[gtid] = uint3(i0, i1, i2);
 
-        bool cull = cullVisTriangle(sClipPos[i0], sClipPos[i1], sClipPos[i2], inst, mesh);
+        bool cull = cullVisTriangle(sClipPos[i0], sClipPos[i1], sClipPos[i2], inst, mesh, (gPush.pad & 8u) == 0u);
 
         VisPrimOutFast po;
         po.visId = uint2(dm.instanceIdx + 1u, (dm.localMeshlet << 8u) | (gtid & 0xFFu));
@@ -241,7 +241,7 @@ void msMeshletEmitFiltered(uint gtid : SV_GroupThreadID,
                 float4 c0 = sClipPos[i0], c1 = sClipPos[i1], c2 = sClipPos[i2];
                 if (c0.w <= 0.0f && c1.w <= 0.0f && c2.w <= 0.0f) cull = true;
             } else {
-                cull = cullVisTriangle(sClipPos[i0], sClipPos[i1], sClipPos[i2], inst, mesh);
+                cull = cullVisTriangle(sClipPos[i0], sClipPos[i1], sClipPos[i2], inst, mesh, (gPush.pad & 8u) == 0u);
             }
         }
 
