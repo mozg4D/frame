@@ -9,6 +9,7 @@
 #include "editor/selection_tools.hpp"
 #include "editor/transform_gizmo.hpp"
 #include "geometry/cad_generators.hpp"
+#include "geometry/cage_resolver.hpp"
 #include "geometry/pwa_cage.hpp"
 #include "geometry/canonical_mesh.hpp"
 #include "geometry/fast_patch_topology.hpp"
@@ -24,6 +25,7 @@
 #include "geometry/rmf_ribbon_plan.hpp"
 #include "geometry/spline_edit.hpp"
 #include "geometry/spline_patch.hpp"
+#include "geometry/spline_primitives.hpp"
 #include "geometry/spline_sampling.hpp"
 #include "geometry/uv_tools.hpp"
 #if !defined(FRAME_TEST_CPU_ONLY)
@@ -13762,6 +13764,167 @@ static void testSharedPwaCore(JobSystem& jobs) {
         CHECK(inspect.ok && inspect.message.find("\"type\":\"atomic:crystal\"") != std::string::npos &&
               inspect.message.find("\"type\":\"sphere\"") != std::string::npos,
               "scene.inspect uses canonical types for plugin and built-in objects");
+    }
+
+    // Milestone 5: Shared C++23 Spline Profile Primitives (no arbitrary caps) & Cage Topology Resolver
+    {
+        spline_primitives::ProfileParams pp{};
+        pp.w = 40.0; pp.h = 24.0; pp.applyAuthoredOriginOffset = true;
+        spline_primitives::BuiltPrimitive sq{};
+        CHECK(spline_primitives::buildProfilePrimitive(spline_primitives::ProfileKind::Square, pp, sq) &&
+              sq.cage.vertices.size() == 4u && std::abs(sq.cage.vertices[0].pos.x) < 1e-12 &&
+              std::abs(sq.cage.vertices[0].pos.y) < 1e-12,
+              "Square primitive builds with authored origin offset");
+
+        pp = {}; pp.diameter = 32.0; pp.approximation = 6.0;
+        spline_primitives::BuiltPrimitive circ{};
+        CHECK(spline_primitives::buildProfilePrimitive(spline_primitives::ProfileKind::Circle, pp, circ) &&
+              circ.cage.vertices.size() == 4u && circ.cage.segments.size() == 4u && circ.cage.approxAngle == 6.0,
+              "Circle primitive preserves approx angle");
+
+        pp = {}; pp.faces = 80.0; pp.diameter = 50.0;
+        spline_primitives::BuiltPrimitive poly80{};
+        CHECK(spline_primitives::buildProfilePrimitive(spline_primitives::ProfileKind::Polyhedron, pp, poly80) &&
+              poly80.cage.vertices.size() == 80u && poly80.cage.segments.size() == 80u,
+              "Polyhedron primitive supports 80 faces without 64-face cap");
+
+        pp = {}; pp.startDiameter = 10.0; pp.endDiameter = 20.0; pp.turns = 150.0; pp.pitch = 1.5;
+        spline_primitives::BuiltPrimitive hx{};
+        CHECK(spline_primitives::buildProfilePrimitive(spline_primitives::ProfileKind::Helix, pp, hx) &&
+              hx.cage.segments.size() == 600u && !hx.cage.sequences[0].closed,
+              "Helix primitive supports 150 turns (600 spans)");
+
+        pp = {}; pp.teeth = 20.0; pp.moduleMm = 2.0; pp.boreDiameter = 8.0;
+        spline_primitives::BuiltPrimitive gear{};
+        CHECK(spline_primitives::buildProfilePrimitive(spline_primitives::ProfileKind::Gear, pp, gear) &&
+              gear.cage.sequences.size() == 2u,
+              "Gear primitive emits outer involute loop and bore loop");
+
+        for (const char* prof : {"GT2", "GT3", "GT5", "H3M", "H5M"}) {
+            pp = {}; pp.pulleyProfile = prof; pp.teeth = 20.0; pp.boreDiameter = 5.0;
+            spline_primitives::BuiltPrimitive pul{};
+            CHECK(spline_primitives::buildProfilePrimitive(spline_primitives::ProfileKind::Pulley, pp, pul) &&
+                  pul.cage.sequences.size() == 2u && !pul.cage.segments.empty(),
+                  "Pulley profile builds cleanly with bore loop");
+        }
+
+        // Cage resolver: closed cube, border cube, concentric holes, open trough, pinched fans, coincident spans, translated rings, reuse
+        auto makeCubeCage = []() {
+            SplineCageData c{};
+            const Vec3d pts[8] = {{0,0,0},{30,0,0},{30,55,0},{0,55,0},{0,0,80},{30,0,80},{30,55,80},{0,55,80}};
+            for (int i = 0; i < 8; ++i) c.vertices.push_back({"v" + std::to_string(i), pts[i]});
+            const u32 edges[12][2] = {{0,1},{1,2},{2,3},{3,0},{4,5},{5,6},{6,7},{7,4},{0,4},{1,5},{2,6},{3,7}};
+            for (int i = 0; i < 12; ++i) {
+                SplineSegment s{}; s.id = "s" + std::to_string(i); s.a = edges[i][0]; s.b = edges[i][1];
+                c.segments.push_back(s);
+                c.sequences.push_back({"q" + std::to_string(i), false, edges[i][0], {static_cast<u32>(i)}});
+            }
+            return c;
+        };
+        const SplineCageData cube = makeCubeCage();
+        cage_resolver::ResolveResult rCube{};
+        CHECK(cage_resolver::resolveCage(cube, {}, rCube) &&
+              rCube.status == cage_resolver::ResolveStatus::ClosedCandidate &&
+              rCube.fills.size() == 6u && rCube.diagnostics.eulerCharacteristic == 2 && !rCube.selectionKey.empty(),
+              "Cage resolver resolves closed cube with 6 fills and Euler=2");
+
+        cage_resolver::ResolveOptions reuseOpts{};
+        reuseOpts.previousSelectionKey = rCube.selectionKey;
+        cage_resolver::ResolveResult rReuse{};
+        CHECK(cage_resolver::resolveCage(cube, reuseOpts, rReuse) && rReuse.reusedPrevious &&
+              rReuse.diagnostics.selectionReused && rReuse.diagnostics.searchNodes == 0u,
+              "Cage resolver reuses matching selectionKey");
+
+        SplineCageData borderCube = cube;
+        for (auto& s : borderCube.segments) {
+            if (borderCube.vertices[s.a].pos.z == 80.0 && borderCube.vertices[s.b].pos.z == 80.0) {
+                s.hasBoundary = true; s.boundary = true;
+            }
+        }
+        cage_resolver::ResolveResult rBorder{};
+        CHECK(cage_resolver::resolveCage(borderCube, {}, rBorder) && rBorder.boundaryEdges.size() == 4u &&
+              rBorder.status == cage_resolver::ResolveStatus::SurfaceOpen,
+              "Cage resolver respects Border edges on cube top");
+
+        // Concentric planar rings (hole)
+        SplineCageData holeCage{};
+        const Vec3d ov[4] = {{-20,-20,0},{20,-20,0},{20,20,0},{-20,20,0}};
+        const Vec3d iv[4] = {{-8,-8,0},{-8,8,0},{8,8,0},{8,-8,0}};
+        for (int i = 0; i < 4; ++i) holeCage.vertices.push_back({"o" + std::to_string(i), ov[i]});
+        for (int i = 0; i < 4; ++i) holeCage.vertices.push_back({"i" + std::to_string(i), iv[i]});
+        for (u32 i = 0; i < 4; ++i) holeCage.segments.push_back({"so" + std::to_string(i), i, (i + 1u) % 4u, {}, {}});
+        for (u32 i = 0; i < 4; ++i) holeCage.segments.push_back({"si" + std::to_string(i), 4u + i, 4u + ((i + 1u) % 4u), {}, {}});
+        holeCage.sequences.push_back({"qo", true, 0u, {0,1,2,3}});
+        holeCage.sequences.push_back({"qi", true, 4u, {4,5,6,7}});
+        cage_resolver::ResolveResult rHole{};
+        CHECK(cage_resolver::resolveCage(holeCage, {}, rHole) && rHole.fills.size() == 1u &&
+              rHole.fills[0].loops.size() == 2u && std::abs(rHole.fills[0].area - (1600.0 - 256.0)) < 1e-9,
+              "Cage resolver nests concentric planar hole with exact area");
+
+        // Coincident duplicate spans
+        SplineCageData dupCube = cube;
+        dupCube.segments.push_back({"s_dup", 0u, 1u, {}, {}});
+        cage_resolver::ResolveResult rDup{};
+        CHECK(cage_resolver::resolveCage(dupCube, reuseOpts, rDup) && !rDup.reusedPrevious &&
+              rDup.diagnostics.coincidentSpans == 1u && rDup.fills.size() == 6u,
+              "Cage resolver detects coincident span and suppresses selection reuse");
+
+        // Pinched cube (weld diagonally opposite corners v6=(30,55,80) -> v0=(0,0,0): 12 unique edges, 6 at v0)
+        SplineCageData pinched{};
+        for (int i = 0; i < 8; ++i) pinched.vertices.push_back(cube.vertices[i]);
+        auto remap = [](u32 v) { return v == 6u ? 0u : v; };
+        u32 pIdx = 0;
+        for (const auto& s : cube.segments) {
+            pinched.segments.push_back({"p" + std::to_string(pIdx++), remap(s.a), remap(s.b), {}, {}});
+        }
+        cage_resolver::ResolveResult rPinch{};
+        CHECK(cage_resolver::resolveCage(pinched, {}, rPinch) && rPinch.diagnostics.pinchedVertices == 1u &&
+              !rPinch.diagnostics.vertexManifold,
+              "Cage resolver recovers pinched fan vertex");
+
+        // Dense >= 1000-sequence translated rings + deformed rejection
+        auto makeRings = [](u32 count, const Vec3d& delta, bool deform) {
+            SplineCageData r{};
+            for (u32 i = 0; i < count; ++i) {
+                const f64 ox = static_cast<f64>(i) * 25.0;
+                const u32 b0 = static_cast<u32>(r.vertices.size());
+                r.vertices.push_back({"b0_" + std::to_string(i), {ox, 0, 0}});
+                r.vertices.push_back({"b1_" + std::to_string(i), {ox + 10, 0, 0}});
+                r.vertices.push_back({"b2_" + std::to_string(i), {ox + 10, 10, 0}});
+                r.vertices.push_back({"b3_" + std::to_string(i), {ox, 10, 0}});
+                const u32 t0 = b0 + 4u;
+                r.vertices.push_back({"t0_" + std::to_string(i), {ox + delta.x, delta.y, delta.z}});
+                r.vertices.push_back({"t1_" + std::to_string(i), {ox + 10 + delta.x, delta.y, delta.z}});
+                r.vertices.push_back({"t2_" + std::to_string(i), {ox + 10 + delta.x, 10 + delta.y, delta.z}});
+                r.vertices.push_back({"t3_" + std::to_string(i), {ox + delta.x, 10 + delta.y, delta.z}});
+                SplineSequence qb{"qb_" + std::to_string(i), true, b0, {}};
+                SplineSequence qt{"qt_" + std::to_string(i), true, t0, {}};
+                for (u32 k = 0; k < 4u; ++k) {
+                    const u32 sb = static_cast<u32>(r.segments.size());
+                    r.segments.push_back({"sb" + std::to_string(sb), b0 + k, b0 + ((k + 1u) % 4u), {}, {}});
+                    qb.segments.push_back(sb);
+                    const u32 st = static_cast<u32>(r.segments.size());
+                    Vec3d ha{};
+                    if (deform && i == 0u && k == 0u) ha = {0.0, 2.0, 0.0};
+                    r.segments.push_back({"st" + std::to_string(st), t0 + k, t0 + ((k + 1u) % 4u), ha, {}});
+                    qt.segments.push_back(st);
+                    const u32 sr = static_cast<u32>(r.segments.size());
+                    r.segments.push_back({"sr" + std::to_string(sr), b0 + k, t0 + k, {}, {}});
+                    r.sequences.push_back({"qr" + std::to_string(sr), false, b0 + k, {sr}});
+                }
+                r.sequences.push_back(std::move(qb));
+                r.sequences.push_back(std::move(qt));
+            }
+            return r;
+        };
+        const SplineCageData ringsPerp = makeRings(180u, {0, 0, 15}, false);
+        const SplineCageData ringsDef  = makeRings(180u, {0, 0, 15}, true);
+        cage_resolver::ResolveResult rRing{};
+        CHECK(cage_resolver::resolveTranslatedRingCells(ringsPerp, rRing) &&
+              rRing.diagnostics.translatedRings && rRing.hasRingHardEdges && rRing.fills.size() == 180u * 6u,
+              "Translated ring fast path resolves 1080-sequence cage");
+        CHECK(!cage_resolver::resolveTranslatedRingCells(ringsDef, rRing),
+              "Translated ring fast path rejects deformed control offset");
     }
 
 }

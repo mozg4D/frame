@@ -609,6 +609,24 @@ async function customSplineClonerPair(web, native) {
 async function splinePatchPair(web, native) {
   const before = (await web('diagnostics.frame')).wasm.stats;
   const cases = [
+    ['pinched cube', (() => {
+      // Weld opposite corners (0,0,0) and (30,55,80): disjoint neighborhoods -> 6 edges at v0, 0 duplicates
+      const vertices = {
+        v0: [0,0,0], v1: [30,0,0], v2: [30,55,0], v3: [0,55,0],
+        v4: [0,0,80], v5: [30,0,80], v7: [0,55,80],
+      };
+      const segments = {}, sequences = [];
+      const unique = [
+        ['s0','v0','v1'],['s1','v1','v2'],['s2','v2','v3'],['s3','v3','v0'],
+        ['s4','v4','v5'],['s5','v5','v0'],['s6','v0','v7'],['s7','v7','v4'],
+        ['s8','v0','v4'],['s9','v1','v5'],['s10','v2','v0'],['s11','v3','v7'],
+      ];
+      for (const [id, a, b] of unique) {
+        segments[id] = { id, a, b, ha: [0,0,0], hb: [0,0,0], sequence: 'q' + id };
+        sequences.push({ id: 'q' + id, closed: false, first: a, segments: [id] });
+      }
+      return { version: 2, approximation: { angle: 10 }, next: 30, vertices, segments, sequences, freeHandles: {} };
+    })()],
     ['curved quad + triangle', {
       version: 2, approximation: { angle: 10 }, next: 20,
       vertices: { v0: [0,0,0], v1: [20,0,0], v2: [20,20,6], v3: [0,20,0], v4: [34,10,4] },
@@ -705,7 +723,74 @@ async function splinePatchPair(web, native) {
   const after = (await web('diagnostics.frame')).wasm.stats;
   assert.ok(after.fastPatchPlans > before.fastPatchPlans, `fastPatchPlans did not increase (${before.fastPatchPlans} -> ${after.fastPatchPlans})`);
   assert.ok(after.fastPatchPacks > before.fastPatchPacks, `fastPatchPacks did not increase (${before.fastPatchPacks} -> ${after.fastPatchPacks})`);
-  console.log('PASS spline_patch WASM stats delta: plans=+' + (after.fastPatchPlans - before.fastPatchPlans) + ', packs=+' + (after.fastPatchPacks - before.fastPatchPacks) + ', maxSTLDelta=' + maxVertDelta.toFixed(6) + ' mm');
+  assert.ok(after.cageResolves > before.cageResolves, `cageResolves did not increase (${before.cageResolves} -> ${after.cageResolves})`);
+  console.log('PASS spline_patch WASM stats delta: plans=+' + (after.fastPatchPlans - before.fastPatchPlans) + ', packs=+' + (after.fastPatchPacks - before.fastPatchPacks) + ', resolves=+' + (after.cageResolves - before.cageResolves) + ', maxSTLDelta=' + maxVertDelta.toFixed(6) + ' mm');
+}
+
+async function splineProfilePair(web, native) {
+  const before = (await web('diagnostics.frame')).wasm.stats;
+  const cases = [
+    ['square', 'square', { 'side 1': 40, 'side 2': 24 }],
+    ['circle', 'circle', { diameter: 32, 'angle approximation': 6 }],
+    ['polyhedron-72', 'polyhedron', { faces: 72, diameter: 50 }],
+    ['helix-conical', 'helix', { 'start diameter': 10, 'end diameter': 30, turns: 3, pitch: 6 }],
+    ['gear-bore', 'gear', { teeth: 20, module: 2, 'bore diameter': 8 }],
+    ['pulley-GT2-bore', 'pulley', { profile: 'GT2', teeth: 20, 'bore diameter': 5 }],
+    ['pulley-H5M-bore', 'pulley', { profile: 'H5M', teeth: 24, 'bore diameter': 10 }],
+  ];
+  const boundsOf = data => {
+    const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
+    for (const p of Object.values(data.vertices)) {
+      for (let k = 0; k < 3; k++) { min[k] = Math.min(min[k], p[k]); max[k] = Math.max(max[k], p[k]); }
+    }
+    return { min, max };
+  };
+  let maxDelta = 0;
+  for (const [label, type, params] of cases) {
+    await web('scene.new'); await native('scene.new');
+    const [wObj, nObj] = await Promise.all([
+      web('scene.create', { type, params }),
+      native('scene.create', { type, params }),
+    ]);
+    const [wData, nData] = await Promise.all([
+      web('spline.inspect', { id: wObj.hash }),
+      native('spline.inspect', { id: nObj.hash }),
+    ]);
+    const wd = wData.data || wData, nd = nData.data || nData;
+    const wb = boundsOf(wd), nb = boundsOf(nd);
+    assert.equal(Object.keys(wd.vertices).length, Object.keys(nd.vertices).length, `${label} vertex count`);
+    assert.equal(Object.keys(wd.segments).length, Object.keys(nd.segments).length, `${label} segment count`);
+    assert.equal(wd.sequences.length, nd.sequences.length, `${label} sequence count`);
+    for (const k of ['min', 'max']) {
+      for (let i = 0; i < 3; i++) {
+        const d = Math.abs(wb[k][i] - nb[k][i]);
+        maxDelta = Math.max(maxDelta, d);
+        assert.ok(d <= 1e-9, `${label} bounds ${k}[${i}] delta=${d} mm`);
+      }
+    }
+    const wPts = Object.values(wd.vertices), nPts = Object.values(nd.vertices);
+    for (let i = 0; i < wPts.length; i++) {
+      for (let k = 0; k < 3; k++) {
+        const d = Math.abs(wPts[i][k] - nPts[i][k]);
+        maxDelta = Math.max(maxDelta, d);
+        assert.ok(d <= 1e-9, `${label} vertex[${i}][${k}] delta=${d} mm`);
+      }
+    }
+    const wSegs = Object.values(wd.segments), nSegs = Object.values(nd.segments);
+    for (let i = 0; i < wSegs.length; i++) {
+      for (const hk of ['ha', 'hb']) {
+        for (let k = 0; k < 3; k++) {
+          const d = Math.abs(wSegs[i][hk][k] - nSegs[i][hk][k]);
+          maxDelta = Math.max(maxDelta, d);
+          assert.ok(d <= 1e-9, `${label} seg[${i}].${hk}[${k}] delta=${d} mm`);
+        }
+      }
+    }
+    console.log('PASS spline primitive pair', label, wPts.length, 'verts,', wSegs.length, 'segs, maxDelta=' + maxDelta.toExponential(2) + ' mm');
+  }
+  const after = (await web('diagnostics.frame')).wasm.stats;
+  assert.ok(after.splinePrimitives > before.splinePrimitives, `splinePrimitives did not increase (${before.splinePrimitives} -> ${after.splinePrimitives})`);
+  console.log('PASS splinePrimitives WASM stat delta: +' + (after.splinePrimitives - before.splinePrimitives));
 }
 
 async function checkStaleCore(session) {
@@ -804,6 +889,7 @@ try {
     console.log('PASS',type,a.triangles,'triangles, bounds within 0.001 mm, vertex counts',a.vertices,b.vertices);
   }
   await compareGeneratorCages(web,native);
+  await splineProfilePair(web,native);
   await splinePatchPair(web,native);
   await customSplineClonerPair(web,native);
   await playerCheck(session,web,id);

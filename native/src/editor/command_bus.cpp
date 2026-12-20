@@ -1394,7 +1394,7 @@ void registerCoreSceneCommands(CommandBus& bus,
                 d.name = "Circle";
             } else if (t == "polyhedron" || t == "ngon") {
                 ps.shape = SplineShapeType::Polyhedron;
-                ps.faces = CommandBus::getArg<u32>(args, "faces") ? std::clamp(*CommandBus::getArg<u32>(args, "faces"), 3u, 64u) : 6u;
+                ps.faces = CommandBus::getArg<u32>(args, "faces") ? std::max(*CommandBus::getArg<u32>(args, "faces"), 3u) : 6u;
                 ps.diameter = std::max(readDouble(args, "diameter", 0.1), 1e-4);
                 d.name = "Polyhedron";
             } else if (t == "text") {
@@ -1411,13 +1411,13 @@ void registerCoreSceneCommands(CommandBus& bus,
                 d.name = "Helix";
             } else if (t == "gear") {
                 ps.shape = SplineShapeType::Gear;
-                ps.teeth        = CommandBus::getArg<u32>(args, "teeth") ? std::clamp(*CommandBus::getArg<u32>(args, "teeth"), 4u, 200u) : 20u;
+                ps.teeth        = CommandBus::getArg<u32>(args, "teeth") ? std::max(*CommandBus::getArg<u32>(args, "teeth"), 4u) : 20u;
                 ps.moduleMm     = std::clamp(readDouble(args, "module", 2.0), 0.05, 100.0);
                 ps.boreDiameter = 0.005;
                 d.name = "Gear";
             } else if (t == "pulley") {
                 ps.shape = SplineShapeType::Pulley;
-                ps.teeth         = CommandBus::getArg<u32>(args, "teeth") ? std::clamp(*CommandBus::getArg<u32>(args, "teeth"), 8u, 200u) : 20u;
+                ps.teeth         = CommandBus::getArg<u32>(args, "teeth") ? std::max(*CommandBus::getArg<u32>(args, "teeth"), 8u) : 20u;
                 ps.pulleyProfile = CommandBus::getArg<std::string>(args, "profile") ? *CommandBus::getArg<std::string>(args, "profile") : "GT2";
                 ps.boreDiameter  = 0.005;
                 d.name = "Pulley";

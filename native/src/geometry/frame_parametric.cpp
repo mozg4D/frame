@@ -1,4 +1,4 @@
-#include "geometry/pwa_cage.hpp"
+#include "geometry/spline_primitives.hpp"
 #include "geometry/frame_parametric.hpp"
 
 #include "geometry/cad_generators.hpp"
@@ -621,134 +621,6 @@ std::vector<u32> decodeUtf8Codepoints(std::string_view s) {
         }
     }
     return out;
-}
-
-// =============================================================================
-// Cubic Bezier Loop Builder (used by exact Involute Gear & Timing Pulley)
-// =============================================================================
-
-struct CubicSpan {
-    Vec3d p0, p1, p2, p3;
-    bool  soft = false;
-};
-
-CubicSpan makeCircularArcSpan(f64 radius, f64 a0, f64 a1) {
-    const f64 da = a1 - a0;
-    const f64 k  = (4.0 / 3.0) * std::tan(da * 0.25) * radius;
-    const f64 c0 = std::cos(a0), s0 = std::sin(a0);
-    const f64 c1 = std::cos(a1), s1 = std::sin(a1);
-    const Vec3d p0{radius * c0, radius * s0, 0.0};
-    const Vec3d p3{radius * c1, radius * s1, 0.0};
-    const Vec3d p1{p0.x - s0 * k, p0.y + c0 * k, 0.0};
-    const Vec3d p2{p3.x + s1 * k, p3.y - c1 * k, 0.0};
-    return {p0, p1, p2, p3, true};
-}
-
-void appendCubicSpansClosedLoop(SplineCageData& cage, const std::vector<CubicSpan>& spans) {
-    if (spans.empty()) return;
-    const u32 baseV  = static_cast<u32>(cage.vertices.size());
-    const u32 baseS  = static_cast<u32>(cage.segments.size());
-    const u32 seqIdx = static_cast<u32>(cage.sequences.size());
-    SplineSequence seq{};
-    seq.id     = "q" + std::to_string(seqIdx);
-    seq.closed = true;
-    seq.first  = baseV;
-
-    const u32 n = static_cast<u32>(spans.size());
-    for (u32 i = 0; i < n; ++i) {
-        cage.vertices.push_back({"v" + std::to_string(baseV + i), spans[i].p0});
-    }
-    for (u32 i = 0; i < n; ++i) {
-        const u32 a = baseV + i;
-        const u32 b = baseV + ((i + 1u) % n);
-        const auto& sp = spans[i];
-        SplineSegment s{};
-        s.id       = "e" + std::to_string(baseS + i);
-        s.a        = a;
-        s.b        = b;
-        s.ha       = sp.p1 - sp.p0;
-        s.hb       = sp.p2 - sp.p3;
-        s.sequence = seq.id;
-        if (sp.soft) { s.hasSoft = true; s.soft = true; }
-        seq.segments.push_back(static_cast<u32>(cage.segments.size()));
-        cage.segments.push_back(std::move(s));
-    }
-    cage.sequences.push_back(std::move(seq));
-    cage.nextId = static_cast<u32>(cage.vertices.size() + cage.segments.size() + 1);
-}
-
-void appendCircularHoleLoop(SplineCageData& cage, f64 boreRadius) {
-    if (boreRadius <= 1e-6) return;
-    // Exact 4-span clockwise cubic Bezier circle (opposite winding for inner bore hole)
-    std::vector<CubicSpan> hole;
-    hole.reserve(4);
-    for (int i = 0; i < 4; ++i) {
-        const f64 a0 = -0.5 * kPiD * static_cast<f64>(i);
-        const f64 a1 = -0.5 * kPiD * static_cast<f64>(i + 1);
-        hole.push_back(makeCircularArcSpan(boreRadius, a0, a1));
-    }
-    appendCubicSpansClosedLoop(cage, hole);
-}
-
-// =============================================================================
-// Exact Timing Pulley Profile Tables (matching index.html Je profiles in mm)
-// =============================================================================
-
-struct PulleyProfileDef {
-    f64 pitch;
-    f64 pld;
-    const Vec2d* pts;
-    size_t count;
-};
-
-constexpr Vec2d kPulleyGT2[] = {
-    {-0.747183,0.0},{-0.648009,0.037218},{-0.598311,0.130528},{-0.578605,0.238423},
-    {-0.547291,0.343077},{-0.504797,0.443762},{-0.451556,0.53975},{-0.358229,0.636924},
-    {-0.2484,0.707276},{-0.127259,0.750044},{0.0,0.76447},{0.127259,0.750044},
-    {0.2484,0.707276},{0.358229,0.636924},{0.451556,0.53975},{0.504649,0.443762},
-    {0.547158,0.343077},{0.578556,0.238423},{0.598311,0.130528},{0.647876,0.037218},
-    {0.747183,0.0}
-};
-constexpr Vec2d kPulleyGT3[] = {
-    {-1.155171,0.0},{-1.065317,0.016448},{-0.989057,0.062001},{-0.93297,0.130969},
-    {-0.90364,0.217664},{-0.863705,0.408181},{-0.800056,0.591388},{-0.713587,0.765004},
-    {-0.60519,0.926747},{-0.469751,1.032548},{-0.320719,1.108119},{-0.162625,1.153462},
-    {0.0,1.168577},{0.162625,1.153462},{0.320719,1.108119},{0.469751,1.032548},
-    {0.60519,0.926747},{0.713587,0.765004},{0.800056,0.591388},{0.863705,0.408181},
-    {0.90364,0.217664},{0.932921,0.130969},{0.988924,0.062001},{1.065168,0.016448},
-    {1.155171,0.0}
-};
-constexpr Vec2d kPulleyGT5[] = {
-    {-1.975908,0.0},{-1.797959,0.03212},{-1.646634,0.121224},{-1.534534,0.256431},
-    {-1.474258,0.426861},{-1.411774,0.712722},{-1.318597,0.989189},{-1.195654,1.25375},
-    {-1.043869,1.503892},{-0.815,1.72},{-0.555,1.87},{-0.28,1.955},{0.0,1.985},
-    {0.28,1.955},{0.555,1.87},{0.815,1.72},{1.043869,1.503892},{1.195654,1.25375},
-    {1.318597,0.989189},{1.411774,0.712722},{1.474258,0.426861},{1.534534,0.256431},
-    {1.646634,0.121224},{1.797959,0.03212},{1.975908,0.0}
-};
-constexpr Vec2d kPulleyH3M[] = {
-    {-1.135062,0.0},{-1.048362,0.015484},{-0.974328,0.058517},{-0.919014,0.123974},
-    {-0.888471,0.206728},{-0.816857,0.579614},{-0.750022,0.792167},{-0.634307,0.975857},
-    {-0.477831,1.123623},{-0.289019,1.228257},{-0.148854,1.270793},{0.0,1.28905},
-    {0.148515,1.270895},{0.288716,1.228406},{0.477831,1.123623},{0.634307,0.975857},
-    {0.750022,0.792167},{0.816857,0.579614},{0.888471,0.206728},{0.919014,0.123974},
-    {0.974328,0.058517},{1.048362,0.015484},{1.135062,0.0}
-};
-constexpr Vec2d kPulleyH5M[] = {
-    {-1.89036,0.0},{-1.741168,0.02669},{-1.61387,0.100806},{-1.518984,0.21342},
-    {-1.467026,0.3556},{-1.427162,0.960967},{-1.310296,1.332296},{-1.108081,1.653042},
-    {-0.834736,1.910872},{-0.504478,2.09345},{-0.259708,2.167271},{0.0,2.198511},
-    {0.259588,2.167387},{0.504527,2.093648},{0.834934,1.911132},{1.108311,1.653291},
-    {1.310455,1.332457},{1.427162,0.960967},{1.467026,0.3556},{1.518984,0.21342},
-    {1.61387,0.100806},{1.741168,0.02669},{1.89036,0.0}
-};
-
-PulleyProfileDef getPulleyProfile(std::string_view name) {
-    if (name == "GT3") return {3.0, 0.381,  kPulleyGT3, std::size(kPulleyGT3)};
-    if (name == "GT5") return {5.0, 0.5715, kPulleyGT5, std::size(kPulleyGT5)};
-    if (name == "H3M") return {3.0, 0.381,  kPulleyH3M, std::size(kPulleyH3M)};
-    if (name == "H5M") return {5.0, 0.5715, kPulleyH5M, std::size(kPulleyH5M)};
-    return {2.0, 0.254, kPulleyGT2, std::size(kPulleyGT2)};
 }
 
 } // namespace
@@ -1875,246 +1747,42 @@ bool generateParamSpline(const ParamSplineDesc& desc, SplineCageData& outCage) {
     outCage.version = 4;
     outCage.approxAngle = std::clamp(desc.approxAngleDeg, 2.0, 60.0);
 
-#ifndef __EMSCRIPTEN__
-    // Text uses the native decoder for the shared embedded font. Other
-    // profiles use the same primitive builder as the PWA spline worker.
-    if (desc.shape != SplineShapeType::Text)
-        return cad::buildPwaProfile(paramSplineToSplineBlob(desc, 1000.0), outCage);
-#endif
+    const f64 scToMm = (desc.unitScale > 1e-12) ? (1.0 / desc.unitScale) : 1000.0;
+    if (desc.shape != SplineShapeType::Text) {
+        spline_primitives::ProfileKind kind{};
+        bool matched = true;
+        switch (desc.shape) {
+        case SplineShapeType::Square:     kind = spline_primitives::ProfileKind::Square;     break;
+        case SplineShapeType::Circle:     kind = spline_primitives::ProfileKind::Circle;     break;
+        case SplineShapeType::Polyhedron: kind = spline_primitives::ProfileKind::Polyhedron; break;
+        case SplineShapeType::Helix:      kind = spline_primitives::ProfileKind::Helix;      break;
+        case SplineShapeType::Gear:       kind = spline_primitives::ProfileKind::Gear;       break;
+        case SplineShapeType::Pulley:     kind = spline_primitives::ProfileKind::Pulley;     break;
+        default: matched = false; break;
+        }
+        if (matched) {
+            spline_primitives::ProfileParams pp{};
+            pp.w = desc.exactSide1.resolve(desc.side1, scToMm);
+            pp.h = desc.exactSide2.resolve(desc.side2, scToMm);
+            pp.diameter = desc.exactDiameter.resolve(desc.diameter, scToMm);
+            pp.faces = static_cast<f64>(desc.faces);
+            pp.startDiameter = desc.exactStartDiameter.resolve(desc.startDiameter, scToMm);
+            pp.endDiameter = desc.exactEndDiameter.resolve(desc.endDiameter, scToMm);
+            pp.turns = desc.turns;
+            pp.pitch = desc.exactPitch.resolve(desc.pitch, scToMm);
+            pp.teeth = static_cast<f64>(desc.teeth);
+            pp.moduleMm = desc.moduleMm;
+            pp.boreDiameter = desc.exactBoreDiameter.resolve(desc.boreDiameter, scToMm);
+            pp.pulleyProfile = desc.pulleyProfile;
+            pp.approximation = desc.approxAngleDeg;
+            pp.applyAuthoredOriginOffset = true;
+            pp.outputScale = desc.unitScale;
+            return spline_primitives::buildProfilePrimitive(kind, pp, outCage);
+        }
+        return false;
+    }
 
     switch (desc.shape) {
-    case SplineShapeType::Square: {
-        // Frame authored origin: Square minimum corner at (0, 0, 0) -> [0..side1] x [0..side2]!
-        const f64 w = std::max(desc.side1, 1e-9);
-        const f64 h = std::max(desc.side2, 1e-9);
-        outCage = spline_edit::makeSquareSpline(w, h, 0.0, 2);
-        const Vec3d shift{0.5 * w, 0.5 * h, 0.0};
-        for (auto& v : outCage.vertices) v.pos = v.pos + shift;
-        return true;
-    }
-
-    case SplineShapeType::Circle:
-        outCage = spline_edit::makeCircleSpline(std::max(desc.diameter * 0.5, 1e-9), 2);
-        return true;
-
-    case SplineShapeType::Polyhedron:
-        outCage = spline_edit::makeNGonSpline(std::max(desc.diameter * 0.5, 1e-9), std::clamp(desc.faces, 3u, 64u), 2);
-        return true;
-
-    case SplineShapeType::Helix: {
-        // Frame authored origin: Helix first point at (0, 0, 0), built in local XY advancing along +Z
-        // (so Persp/Top splineCreationFrame rotates +Z vertical and Front/Right keep authored axes).
-        const f64 r0 = std::max(desc.startDiameter * 0.5, 1e-9);
-        const f64 r1 = std::max(desc.endDiameter * 0.5, 1e-9);
-        const f64 turns = std::clamp(desc.turns, 0.001, 256.0);
-        const f64 pitch = std::max(desc.pitch, 0.0);
-        const f64 totalAng = 2.0 * kPiD * turns;
-        const u32 segCount = std::clamp<u32>(static_cast<u32>(std::ceil(4.0 * turns)), 1u, 512u);
-        const f64 drDa = (r1 - r0) / std::max(totalAng, 1e-9);
-        const f64 dzDa = pitch / (2.0 * kPiD);
-
-        SplineSequence seq{};
-        seq.id = "q0"; seq.closed = false; seq.first = 0;
-        const Vec3d firstPt{r0, 0.0, 0.0};
-        for (u32 i = 0; i <= segCount; ++i) {
-            const f64 u = static_cast<f64>(i) / static_cast<f64>(segCount);
-            const f64 ang = totalAng * u;
-            const f64 r = r0 + (r1 - r0) * u;
-            const Vec3d raw{r * std::cos(ang), r * std::sin(ang), u * pitch * turns};
-            outCage.vertices.push_back({"v" + std::to_string(i), raw - firstPt});
-        }
-        for (u32 i = 0; i < segCount; ++i) {
-            const f64 u0 = static_cast<f64>(i) / static_cast<f64>(segCount);
-            const f64 u1 = static_cast<f64>(i + 1u) / static_cast<f64>(segCount);
-            const f64 a0 = totalAng * u0, a1 = totalAng * u1;
-            const f64 da = a1 - a0;
-            const f64 ra = r0 + (r1 - r0) * u0;
-            const f64 rb = r0 + (r1 - r0) * u1;
-            const f64 m  = (4.0 / 3.0) * std::tan(da * 0.25);
-            const f64 c0 = std::cos(a0), s0 = std::sin(a0);
-            const f64 c1 = std::cos(a1), s1 = std::sin(a1);
-            SplineSegment s{};
-            s.id = "e" + std::to_string(i);
-            s.a = i; s.b = i + 1u;
-            s.ha = {(drDa * c0 - ra * s0) * m,  (drDa * s0 + ra * c0) * m,  dzDa * da / 3.0};
-            s.hb = {-(drDa * c1 - rb * s1) * m, -(drDa * s1 + rb * c1) * m, -dzDa * da / 3.0};
-            s.sequence = seq.id;
-            s.hasSoft = true; s.soft = true;
-            seq.segments.push_back(i);
-            outCage.segments.push_back(std::move(s));
-        }
-        outCage.sequences.push_back(std::move(seq));
-        outCage.nextId = static_cast<u32>(outCage.vertices.size() + outCage.segments.size() + 1);
-        return true;
-    }
-
-    case SplineShapeType::Gear: {
-        // Exact 20° pressure-angle mathematical involute spur gear with cubic Bezier flanks & arcs
-        // (direct port of index.html FrameSpline gear builder!).
-        const u32 z = std::clamp(desc.teeth, 4u, 200u);
-        const f64 m = std::max(desc.moduleMm * desc.unitScale, 1e-6);
-        const f64 alpha = 20.0 * (kPiD / 180.0);
-        const f64 pitchAng = (2.0 * kPiD) / static_cast<f64>(z);
-        const f64 rp = 0.5 * m * static_cast<f64>(z);
-        const f64 rb = rp * std::cos(alpha);
-        const f64 ra = rp + m;
-        const f64 rf = std::max(0.05 * m, rp - 1.25 * m);
-        const f64 rootT = std::sqrt(std::max(0.0, (rf / rb) * (rf / rb) - 1.0));
-        const f64 tipT  = std::sqrt(std::max(0.0, (ra / rb) * (ra / rb) - 1.0));
-        const f64 invA  = std::tan(alpha) - alpha;
-        const f64 halfToothAng = kPiD / (2.0 * static_cast<f64>(z));
-
-        auto rot2 = [](Vec3d p, f64 ang) -> Vec3d {
-            const f64 c = std::cos(ang), s = std::sin(ang);
-            return {p.x * c - p.y * s, p.x * s + p.y * c, 0.0};
-        };
-        auto involutePt = [&](f64 t, f64 side, f64 rot) -> Vec3d {
-            const Vec3d raw{rb * (std::cos(t) + t * std::sin(t)),
-                            rb * (std::sin(t) - t * std::cos(t)), 0.0};
-            const Vec3d s = rot2(raw, -halfToothAng - invA);
-            const Vec3d o = (side < 0.0) ? s : Vec3d{s.x, -s.y, 0.0};
-            return rot2(o, rot);
-        };
-        auto involuteDeriv = [&](f64 t, f64 side, f64 rot) -> Vec3d {
-            const Vec3d v = rot2({rb * t * std::cos(t), rb * t * std::sin(t), 0.0}, -halfToothAng - invA);
-            return rot2((side < 0.0) ? v : Vec3d{v.x, -v.y, 0.0}, rot);
-        };
-        auto evalCubic = [](const CubicSpan& c, f64 u) -> Vec3d {
-            const f64 om = 1.0 - u;
-            return c.p0 * (om * om * om) + c.p1 * (3.0 * om * om * u) +
-                   c.p2 * (3.0 * om * u * u) + c.p3 * (u * u * u);
-        };
-        auto fitFlank = [&](f64 side, f64 rot) -> std::vector<CubicSpan> {
-            std::vector<CubicSpan> curves;
-            auto recurse = [&](auto& self, f64 ta, f64 tb, int depth) -> void {
-                const Vec3d a = involutePt(ta, side, rot);
-                const Vec3d b = involutePt(tb, side, rot);
-                const Vec3d da = involuteDeriv(ta, side, rot);
-                const Vec3d db = involuteDeriv(tb, side, rot);
-                const f64 step = (tb - ta) / 3.0;
-                const CubicSpan cp{a, a + da * step, b - db * step, b, true};
-                f64 maxErr = 0.0;
-                for (f64 u : {0.125, 0.25, 0.5, 0.75, 0.875}) {
-                    maxErr = std::max(maxErr, length(evalCubic(cp, u) - involutePt(ta + (tb - ta) * u, side, rot)));
-                }
-                if (maxErr > m * 0.008 && depth < 8) {
-                    const f64 mid = 0.5 * (ta + tb);
-                    self(self, ta, mid, depth + 1);
-                    self(self, mid, tb, depth + 1);
-                } else {
-                    curves.push_back(cp);
-                }
-            };
-            const f64 pitchT = std::tan(alpha);
-            if (rootT < pitchT && pitchT < tipT) {
-                recurse(recurse, rootT, pitchT, 0);
-                recurse(recurse, pitchT, tipT, 0);
-            } else {
-                recurse(recurse, rootT, tipT, 0);
-            }
-            return curves;
-        };
-
-        std::vector<CubicSpan> spans;
-        spans.reserve(static_cast<size_t>(z) * 8u);
-        for (u32 i = 0; i < z; ++i) {
-            const f64 rot = static_cast<f64>(i) * pitchAng;
-            const Vec3d pRootL = involutePt(rootT, -1.0, rot);
-            const Vec3d pTipL  = involutePt(tipT,  -1.0, rot);
-            const Vec3d pTipR  = involutePt(tipT,  +1.0, rot);
-            const Vec3d pRootR = involutePt(rootT, +1.0, rot);
-            const f64 aRootL = std::atan2(pRootL.y, pRootL.x);
-            const f64 aRootR = std::atan2(pRootR.y, pRootR.x);
-            const Vec3d hL{rf * std::cos(aRootL), rf * std::sin(aRootL), 0.0};
-            const Vec3d hR{rf * std::cos(aRootR), rf * std::sin(aRootR), 0.0};
-
-            if (length(hL - pRootL) > 1e-9) spans.push_back({hL, hL, pRootL, pRootL, false});
-            auto leftFlank = fitFlank(-1.0, rot);
-            spans.insert(spans.end(), leftFlank.begin(), leftFlank.end());
-
-            f64 aTipL = std::atan2(pTipL.y, pTipL.x);
-            f64 aTipR = std::atan2(pTipR.y, pTipR.x);
-            while (aTipR < aTipL) aTipR += 2.0 * kPiD;
-            spans.push_back(makeCircularArcSpan(ra, aTipL, aTipR));
-
-            auto rightFlank = fitFlank(+1.0, rot);
-            for (auto it = rightFlank.rbegin(); it != rightFlank.rend(); ++it) {
-                spans.push_back({it->p3, it->p2, it->p1, it->p0, true});
-            }
-            if (length(pRootR - hR) > 1e-9) spans.push_back({pRootR, pRootR, hR, hR, false});
-
-            const Vec3d nextRootL = involutePt(rootT, -1.0, rot + pitchAng);
-            f64 aNext = std::atan2(nextRootL.y, nextRootL.x);
-            f64 aCur  = std::atan2(hR.y, hR.x);
-            while (aNext < aCur) aNext += 2.0 * kPiD;
-            spans.push_back(makeCircularArcSpan(rf, aCur, aNext));
-        }
-        appendCubicSpansClosedLoop(outCage, spans);
-
-        const f64 boreR = std::min(std::max(0.0, desc.boreDiameter * 0.5), 0.99 * rf);
-        if (boreR > 1e-5) appendCircularHoleLoop(outCage, boreR);
-        return true;
-    }
-
-    case SplineShapeType::Pulley: {
-        // Exact GT2 / GT3 / GT5 / H3M / H5M timing pulley using index.html Je profiles
-        const auto prof = getPulleyProfile(desc.pulleyProfile);
-        const u32 z = std::clamp(desc.teeth, 8u, 200u);
-        const f64 sc = desc.unitScale;
-        const f64 pitchAng = (2.0 * kPiD) / static_cast<f64>(z);
-        const f64 pitchDiam = (static_cast<f64>(z) * prof.pitch) / kPiD;
-        const f64 rOuter = 0.5 * std::max(0.2, pitchDiam - 2.0 * prof.pld);
-        const f64 halfMouth = std::abs(prof.pts[0].x);
-        const f64 uRad = std::sqrt(std::max(rOuter * rOuter - halfMouth * halfMouth, rOuter * rOuter * 1e-4));
-
-        // Map local tooth (x, depth) onto polar tooth position at angle theta, scaled to scene units
-        auto mapPt = [&](Vec2d lp, f64 theta) -> Vec3d {
-            const f64 c = std::cos(theta), s = std::sin(theta);
-            const f64 rad = uRad - lp.y;
-            return {(c * rad - s * lp.x) * sc, (s * rad + c * lp.x) * sc, 0.0};
-        };
-
-        // Compress half-profile into smooth Catmull-Rom-derived cubic spans (symmetric left & right)
-        f64 maxDepth = 0.0;
-        for (size_t k = 0; k < prof.count; ++k) maxDepth = std::max(maxDepth, prof.pts[k].y);
-        // Pick 5 key samples across full symmetric valley (0, 25%, 50% bottom, 75%, 100%)
-        const size_t nP = prof.count;
-        const std::array<size_t, 5> keyIdx = {
-            0,
-            nP / 4,
-            nP / 2,
-            (nP * 3) / 4,
-            nP - 1
-        };
-
-        std::vector<CubicSpan> spans;
-        spans.reserve(static_cast<size_t>(z) * 5u);
-        for (u32 i = 0; i < z; ++i) {
-            const f64 theta = static_cast<f64>(i) * pitchAng;
-            Vec3d kp[5];
-            for (int k = 0; k < 5; ++k) kp[k] = mapPt(prof.pts[keyIdx[k]], theta);
-            for (int k = 0; k < 4; ++k) {
-                const Vec3d pPrev = (k > 0) ? kp[k - 1] : mapPt({prof.pts[0].x - 0.15 * prof.pitch, 0.0}, theta);
-                const Vec3d pNext = (k + 2 < 5) ? kp[k + 2] : mapPt({prof.pts[nP - 1].x + 0.15 * prof.pitch, 0.0}, theta);
-                const Vec3d t0 = (kp[k + 1] - pPrev) * (1.0 / 6.0);
-                const Vec3d t1 = (pNext - kp[k]) * (1.0 / 6.0);
-                spans.push_back({kp[k], kp[k] + t0, kp[k + 1] - t1, kp[k + 1], true});
-            }
-            // Outer circular land arc to next tooth mouth
-            const Vec3d pEnd  = kp[4];
-            const Vec3d pNext = mapPt(prof.pts[0], theta + pitchAng);
-            f64 a0 = std::atan2(pEnd.y, pEnd.x);
-            f64 a1 = std::atan2(pNext.y, pNext.x);
-            while (a1 < a0) a1 += 2.0 * kPiD;
-            spans.push_back(makeCircularArcSpan(rOuter * sc, a0, a1));
-        }
-        appendCubicSpansClosedLoop(outCage, spans);
-
-        const f64 rRoot = std::max(0.01, uRad - maxDepth) * sc;
-        const f64 boreR = std::min(std::max(0.0, desc.boreDiameter * 0.5), 0.99 * rRoot);
-        if (boreR > 1e-5) appendCircularHoleLoop(outCage, boreR);
-        return true;
-    }
 
     case SplineShapeType::Text: {
         // Exact embedded Droid Sans cubic Bezier vector font (591 glyphs: Latin, Cyrillic, Greek, math!)
@@ -2313,7 +1981,7 @@ ParamSplineDesc paramSplineFromSplineBlob(const SplineAuthoringBlob& blob, f64 m
     if (auto v = blob.findNumberParam("side 1"))              setMm(d.side1, d.exactSide1, *v);
     if (auto v = blob.findNumberParam("side 2"))              setMm(d.side2, d.exactSide2, *v);
     if (auto v = blob.findNumberParam("diameter"))            setMm(d.diameter, d.exactDiameter, *v);
-    if (auto v = blob.findNumberParam("faces"))               d.faces = static_cast<u32>(std::clamp(std::lround(*v), 3l, 64l));
+    if (auto v = blob.findNumberParam("faces"))               d.faces = static_cast<u32>(std::max(3l, std::lround(*v)));
     if (auto s = blob.findStringParam("text"))                d.text = *s;
     if (auto v = blob.findNumberParam("text height"))         setMm(d.textHeight, d.exactTextHeight, *v);
     else if (auto v2 = blob.findNumberParam("height"))        setMm(d.textHeight, d.exactTextHeight, *v2);
@@ -2321,11 +1989,11 @@ ParamSplineDesc paramSplineFromSplineBlob(const SplineAuthoringBlob& blob, f64 m
     if (auto v = blob.findNumberParam("end diameter"))        setMm(d.endDiameter, d.exactEndDiameter, *v);
     if (auto v = blob.findNumberParam("pitch"))               setMm(d.pitch, d.exactPitch, *v);
     if (auto v = blob.findNumberParam("turns"))               d.turns = *v;
-    if (auto v = blob.findNumberParam("teeth"))               d.teeth = static_cast<u32>(std::clamp(std::lround(*v), 4l, 200l));
+    if (auto v = blob.findNumberParam("teeth"))               d.teeth = static_cast<u32>(std::max(4l, std::lround(*v)));
     if (auto v = blob.findNumberParam("module"))              d.moduleMm = *v;
     if (auto v = blob.findNumberParam("bore diameter"))       setMm(d.boreDiameter, d.exactBoreDiameter, *v);
     if (auto s = blob.findStringParam("profile"))             d.pulleyProfile = *s;
-    if (auto v = blob.findNumberParam("angle approximation")) d.approxAngleDeg = std::clamp(*v, 3.0, 60.0);
+    if (auto v = blob.findNumberParam("angle approximation")) d.approxAngleDeg = std::clamp(*v, 1.0, 180.0);
     return d;
 }
 
