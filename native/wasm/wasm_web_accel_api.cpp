@@ -1,6 +1,8 @@
 #include "frame_wasm_abi.hpp"
+#include "geometry/cage_resolver.hpp"
 #include "geometry/fast_patch_topology.hpp"
 #include "geometry/mesh_edit.hpp"
+#include "geometry/spline_primitives.hpp"
 #include "geometry/spline_sampling.hpp"
 #include "io/mesh_io.hpp"
 #include "scene/morph_physics.hpp"
@@ -3637,4 +3639,339 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_organic_edge_density_pack(const float* ver
         return 0u;
     }
     return 1u;
+}
+
+// =============================================================================
+// Shared C++23 Spline Profile Primitives ("SPR1") & Cage Resolver ("CGR1"/"CGO1")
+// =============================================================================
+namespace {
+
+struct WireBufWriter {
+    std::vector<uint8_t> data;
+    void u8v(uint8_t v) { data.push_back(v); }
+    void u32v(uint32_t v) {
+        const size_t at = data.size();
+        data.resize(at + 4u);
+        std::memcpy(data.data() + at, &v, 4u);
+    }
+    void i32v(int32_t v) {
+        const size_t at = data.size();
+        data.resize(at + 4u);
+        std::memcpy(data.data() + at, &v, 4u);
+    }
+    void f64v(double v) {
+        const size_t at = data.size();
+        data.resize(at + 8u);
+        std::memcpy(data.data() + at, &v, 8u);
+    }
+    void str(std::string_view s) {
+        u32v(static_cast<uint32_t>(s.size()));
+        if (!s.empty()) {
+            const size_t at = data.size();
+            data.resize(at + s.size());
+            std::memcpy(data.data() + at, s.data(), s.size());
+        }
+    }
+    void tag(const char t[4]) {
+        const size_t at = data.size();
+        data.resize(at + 4u);
+        std::memcpy(data.data() + at, t, 4u);
+    }
+};
+
+struct WireBufReader {
+    const uint8_t* ptr = nullptr;
+    size_t len = 0;
+    size_t pos = 0;
+    bool need(size_t n) const { return n <= len - pos; }
+    bool u8v(uint8_t& v) { if (!need(1u)) return false; v = ptr[pos++]; return true; }
+    bool u32v(uint32_t& v) { if (!need(4u)) return false; std::memcpy(&v, ptr + pos, 4u); pos += 4u; return true; }
+    bool f64v(double& v) { if (!need(8u)) return false; std::memcpy(&v, ptr + pos, 8u); pos += 8u; return true; }
+    bool str(std::string& out) {
+        uint32_t n = 0;
+        if (!u32v(n) || !need(n)) return false;
+        out.assign(reinterpret_cast<const char*>(ptr + pos), n);
+        pos += n;
+        return true;
+    }
+    bool tag(const char t[4]) {
+        if (!need(4u) || std::memcmp(ptr + pos, t, 4u) != 0) return false;
+        pos += 4u;
+        return true;
+    }
+};
+
+bool parseCgr1(const uint8_t* ptr, uint32_t len, frame::SplineCageData& cage, frame::cage_resolver::ResolveOptions& opts, std::string& prevKeyStorage, bool& okPrev) {
+    okPrev = false;
+    WireBufReader r{ptr, len, 0};
+    if (!r.tag("CGR1")) return false;
+    uint32_t approx = 10, flags = 0, vCount = 0, sCount = 0, qCount = 0;
+    if (!r.u32v(approx) || !r.u32v(flags) || !r.u32v(vCount) || !r.u32v(sCount) || !r.u32v(qCount)) return false;
+    if (!r.f64v(opts.tolerance) || !r.u32v(opts.curveSamples) || !r.u32v(opts.maxCycleVisits) ||
+        !r.u32v(opts.maxCandidates) || !r.u32v(opts.maxSearchNodes)) return false;
+    if (flags & 1u) {
+        if (!r.str(prevKeyStorage)) return false;
+        opts.previousSelectionKey = prevKeyStorage;
+        okPrev = true;
+    }
+    cage = frame::SplineCageData{};
+    cage.approxAngle = static_cast<double>(approx);
+    cage.vertices.reserve(vCount);
+    for (uint32_t i = 0; i < vCount; ++i) {
+        frame::SplineVertex v{};
+        if (!r.str(v.id) || !r.f64v(v.pos.x) || !r.f64v(v.pos.y) || !r.f64v(v.pos.z)) return false;
+        cage.vertices.push_back(std::move(v));
+    }
+    cage.segments.reserve(sCount);
+    for (uint32_t i = 0; i < sCount; ++i) {
+        frame::SplineSegment s{};
+        uint8_t sflags = 0;
+        double segApprox = 0.0;
+        if (!r.u32v(s.a) || !r.u32v(s.b) || !r.u8v(sflags) || !r.f64v(segApprox) ||
+            !r.f64v(s.ha.x) || !r.f64v(s.ha.y) || !r.f64v(s.ha.z) ||
+            !r.f64v(s.hb.x) || !r.f64v(s.hb.y) || !r.f64v(s.hb.z)) return false;
+        if (sflags & 1u) { s.hasBoundary = true; s.boundary = true; }
+        if (sflags & 2u) { s.hasSoft = true; s.soft = true; }
+        if (sflags & 4u) s.approxAngle = segApprox;
+        cage.segments.push_back(std::move(s));
+    }
+    cage.sequences.reserve(qCount);
+    for (uint32_t i = 0; i < qCount; ++i) {
+        frame::SplineSequence q{};
+        uint8_t closed = 0;
+        uint32_t segLen = 0;
+        if (!r.u8v(closed) || !r.u32v(q.first) || !r.u32v(segLen)) return false;
+        q.closed = (closed != 0u);
+        q.segments.resize(segLen);
+        for (uint32_t j = 0; j < segLen; ++j) {
+            if (!r.u32v(q.segments[j])) return false;
+        }
+        cage.sequences.push_back(std::move(q));
+    }
+    return true;
+}
+
+void writeResolvedCellList(WireBufWriter& w, const std::vector<frame::cage_resolver::ResolvedCell>& list) {
+    w.u32v(static_cast<uint32_t>(list.size()));
+    for (const auto& c : list) {
+        w.u32v(c.id);
+        uint8_t fl = (c.planar ? 1u : 0u) | (c.hasArea ? 2u : 0u);
+        w.u8v(fl);
+        w.u32v(c.sides);
+        w.f64v(c.hasArea ? c.area : 0.0);
+        w.u32v(static_cast<uint32_t>(c.loops.size()));
+        for (const auto& lp : c.loops) {
+            w.u32v(static_cast<uint32_t>(lp.size()));
+            for (const auto& ref : lp) {
+                w.u32v(ref.edge);
+                w.u8v(ref.reversed ? 1u : 0u);
+            }
+        }
+    }
+}
+
+void writeU32Vec(WireBufWriter& w, const std::vector<uint32_t>& v) {
+    w.u32v(static_cast<uint32_t>(v.size()));
+    for (uint32_t x : v) w.u32v(x);
+}
+
+uint32_t packCgo1(const frame::cage_resolver::ResolveResult& res) {
+    WireBufWriter w;
+    w.tag("CGO1");
+    w.u8v(static_cast<uint8_t>(res.status));
+    w.u8v((res.sourceClosed ? 1u : 0u) |
+          (res.reusedPrevious ? 2u : 0u) |
+          (res.hasRingHardEdges ? 4u : 0u) |
+          (res.diagnostics.translatedRings ? 8u : 0u));
+    w.str(res.selectionKey);
+    writeResolvedCellList(w, res.fills);
+    writeResolvedCellList(w, res.discarded);
+    writeResolvedCellList(w, res.shell);
+    writeU32Vec(w, res.boundaryEdges);
+    writeU32Vec(w, res.unusedEdges);
+    if (res.hasRingHardEdges) writeU32Vec(w, res.ringHardEdges);
+    else w.u32v(0u);
+
+    const auto& d = res.diagnostics;
+    uint32_t present = 0u;
+    if (d.hasReason) present |= (1u << 0);
+    if (d.hasPlanes) present |= (1u << 1);
+    if (d.hasPlanarRegions) present |= (1u << 2);
+    if (d.hasPlanarHoles) present |= (1u << 3);
+    if (d.hasPlanarRule) present |= (1u << 4);
+    if (d.hasCycleVisits) present |= (1u << 5);
+    if (d.hasCycleSearchComplete) present |= (1u << 6);
+    if (d.hasInternalPlanarPartitionsSkipped) present |= (1u << 7);
+    if (d.hasCandidates) present |= (1u << 8);
+    if (d.hasCandidateCapReached) present |= (1u << 9);
+    if (d.hasSearchNodes) present |= (1u << 10);
+    if (d.hasSelectionSearchComplete) present |= (1u << 11);
+    if (d.hasImprovingSolutions) present |= (1u << 12);
+    if (d.hasScore) present |= (1u << 13);
+    if (d.hasAmbiguousSelection) present |= (1u << 14);
+    if (d.hasUnresolvedBoundary) present |= (1u << 15);
+    if (d.hasEulerCharacteristic) present |= (1u << 16);
+    if (d.hasComponents) present |= (1u << 17);
+    if (d.hasPinchedVertices) present |= (1u << 18);
+    if (d.hasVertexManifold) present |= (1u << 19);
+    if (d.hasGenus) present |= (1u << 20);
+    w.u32v(present);
+
+    uint32_t dflags = 0u;
+    if (d.geometricIntersectionCheck) dflags |= (1u << 0);
+    if (d.externalShellValidator) dflags |= (1u << 1);
+    if (d.cycleSearchComplete) dflags |= (1u << 2);
+    if (d.planarCycleShortcut) dflags |= (1u << 3);
+    if (d.candidateCapReached) dflags |= (1u << 4);
+    if (d.selectionSearchComplete) dflags |= (1u << 5);
+    if (d.ambiguousSelection) dflags |= (1u << 6);
+    if (d.forcedSelection) dflags |= (1u << 7);
+    if (d.searchLimited) dflags |= (1u << 8);
+    if (d.partial) dflags |= (1u << 9);
+    if (d.selectionReused) dflags |= (1u << 10);
+    if (d.vertexManifold) dflags |= (1u << 11);
+    if (d.translatedRings) dflags |= (1u << 12);
+    w.u32v(dflags);
+
+    w.str(d.reason);
+    w.u32v(d.maxCandidateSides);
+    w.u32v(d.planes);
+    w.u32v(d.planarRegions);
+    w.u32v(d.planarHoles);
+    w.u32v(d.cycleVisits);
+    w.u32v(d.internalPlanarPartitionsSkipped);
+    w.u32v(d.candidates);
+    w.u32v(d.searchNodes);
+    w.u32v(d.improvingSolutions);
+    w.f64v(d.score);
+    w.u32v(d.ignoredAmbiguousCells);
+    w.u32v(d.independentSearches);
+    writeU32Vec(w, d.unresolvedBoundary);
+    w.i32v(d.eulerCharacteristic);
+    w.u32v(d.components);
+    w.u32v(d.pinchedVertices);
+    w.f64v(d.genus);
+    w.u32v(d.coincidentSpans);
+    return storeBytesResult(std::move(w.data));
+}
+
+} // namespace
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_spline_primitive(uint32_t kind,
+                                                       const double* params11,
+                                                       const char* pulleyProfilePtr,
+                                                       uint32_t pulleyProfileLen,
+                                                       double approxAngle,
+                                                       uint32_t applyOffset) {
+    setLastError("");
+    if (kind < 1u || kind > 6u || !params11 || !readableRange(params11, 11u, sizeof(double), alignof(double))) {
+        setLastError("Invalid spline primitive parameters");
+        return 0u;
+    }
+    if (pulleyProfileLen > 0u && (!pulleyProfilePtr || !readableRange(pulleyProfilePtr, pulleyProfileLen, 1u, 1u))) {
+        setLastError("Invalid pulley profile buffer");
+        return 0u;
+    }
+    frame::spline_primitives::ProfileParams pp{};
+    pp.w = params11[0];
+    pp.h = params11[1];
+    pp.diameter = params11[2];
+    pp.faces = params11[3];
+    pp.startDiameter = params11[4];
+    pp.endDiameter = params11[5];
+    pp.turns = params11[6];
+    pp.pitch = params11[7];
+    pp.teeth = params11[8];
+    pp.moduleMm = params11[9];
+    pp.boreDiameter = params11[10];
+    if (pulleyProfileLen > 0u) pp.pulleyProfile.assign(pulleyProfilePtr, pulleyProfileLen);
+    pp.approximation = approxAngle;
+    pp.applyAuthoredOriginOffset = (applyOffset != 0u);
+    pp.outputScale = 1.0;
+
+    frame::spline_primitives::BuiltPrimitive built;
+    std::string err;
+    if (!frame::spline_primitives::buildProfilePrimitive(
+            static_cast<frame::spline_primitives::ProfileKind>(kind), pp, built, &err)) {
+        setLastError(err.empty() ? "Spline primitive build failed" : err);
+        return 0u;
+    }
+
+    WireBufWriter w;
+    w.tag("SPR1");
+    w.u32v(static_cast<uint32_t>(built.cage.version));
+    w.u32v(static_cast<uint32_t>(built.cage.approxAngle));
+    w.u32v(built.cage.nextId);
+    w.u32v(static_cast<uint32_t>(built.cage.vertices.size()));
+    w.u32v(static_cast<uint32_t>(built.cage.segments.size()));
+    w.u32v(static_cast<uint32_t>(built.cage.sequences.size()));
+    for (size_t i = 0; i < built.cage.vertices.size(); ++i) {
+        w.u32v(built.vertexIdNums[i]);
+        const auto& p = built.cage.vertices[i].pos;
+        w.f64v(p.x); w.f64v(p.y); w.f64v(p.z);
+    }
+    for (size_t i = 0; i < built.cage.segments.size(); ++i) {
+        const auto& s = built.cage.segments[i];
+        w.u32v(built.segmentIdNums[i]);
+        w.u32v(built.vertexIdNums[s.a]);
+        w.u32v(built.vertexIdNums[s.b]);
+        w.u8v((s.hasSoft && s.soft) ? 1u : 0u);
+        w.f64v(s.ha.x); w.f64v(s.ha.y); w.f64v(s.ha.z);
+        w.f64v(s.hb.x); w.f64v(s.hb.y); w.f64v(s.hb.z);
+    }
+    for (size_t i = 0; i < built.cage.sequences.size(); ++i) {
+        const auto& q = built.cage.sequences[i];
+        w.u32v(built.sequenceIdNums[i]);
+        w.u8v(q.closed ? 1u : 0u);
+        w.u32v(q.first == frame::kInvalidU32 ? 0xffffffffu : built.vertexIdNums[q.first]);
+        w.u32v(static_cast<uint32_t>(q.segments.size()));
+        for (uint32_t si : q.segments) w.u32v(built.segmentIdNums[si]);
+    }
+    return storeBytesResult(std::move(w.data));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_cage_resolve(const uint8_t* inPtr, uint32_t inLen) {
+    setLastError("");
+    if (!inPtr || !readableRange(inPtr, inLen, 1u, 1u)) {
+        setLastError("Invalid cage resolve input buffer");
+        return 0u;
+    }
+    frame::SplineCageData cage;
+    frame::cage_resolver::ResolveOptions opts{};
+    std::string prevKey;
+    bool hasPrev = false;
+    if (!parseCgr1(inPtr, inLen, cage, opts, prevKey, hasPrev)) {
+        setLastError("Malformed CGR1 cage payload");
+        return 0u;
+    }
+    frame::cage_resolver::ResolveResult res;
+    std::string err;
+    if (!frame::cage_resolver::resolveCage(cage, opts, res, &err)) {
+        setLastError(err.empty() ? "Cage resolve failed" : err);
+        return 0u;
+    }
+    return packCgo1(res);
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_cage_translated_rings(const uint8_t* inPtr, uint32_t inLen) {
+    setLastError("");
+    if (!inPtr || !readableRange(inPtr, inLen, 1u, 1u)) {
+        setLastError("Invalid translated rings input buffer");
+        return 0u;
+    }
+    frame::SplineCageData cage;
+    frame::cage_resolver::ResolveOptions opts{};
+    std::string prevKey;
+    bool hasPrev = false;
+    if (!parseCgr1(inPtr, inLen, cage, opts, prevKey, hasPrev)) {
+        setLastError("Malformed CGR1 cage payload");
+        return 0u;
+    }
+    frame::cage_resolver::ResolveResult res;
+    if (!frame::cage_resolver::resolveTranslatedRingCells(cage, res)) {
+        WireBufWriter w;
+        w.tag("CGN0");
+        return storeBytesResult(std::move(w.data));
+    }
+    return packCgo1(res);
 }

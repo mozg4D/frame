@@ -209,6 +209,9 @@ set(CORE_IO_EXPORTS
     _frame_wasm_spline_adaptive_breaks
     _frame_wasm_organic_edge_density_one
     _frame_wasm_organic_edge_density_pack
+    _frame_wasm_spline_primitive
+    _frame_wasm_cage_resolve
+    _frame_wasm_cage_translated_rings
 )
 add_executable(frame_core_io_wasm
     wasm_geometry_api.cpp

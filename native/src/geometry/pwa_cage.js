@@ -39,6 +39,14 @@ globalThis.frameWasm = {
   },
   splineTurnIntegral(cp, lo, hi, tol) {
     return nativeSplineTurnIntegral(_packCp(cp), lo, hi, tol);
+  },
+  resolveCage(data, previous) {
+    const reuse = previous?.diagnostics?.coincidentSpans ? null : (previous || null);
+    const res = nativeCageResolve(data, reuse);
+    return res && res._reused && reuse ? { ...reuse, diagnostics: { ...reuse.diagnostics, selectionReused: true, searchNodes: 0 } } : res;
+  },
+  translatedRingCells(data) {
+    return nativeTranslatedRingCells(data);
   }
 };
 const kernel = FrameSplineKernel(frameCubicNumber);
@@ -54,10 +62,6 @@ function createPwaCageAdapter() {
     return data;
   }
   return function construct(type, settings, axisBuffer, buffers) {
-    if (!buffers) {
-      const profile = kernel.primitive(type, settings);
-      return codec.encode({type:'spline', params:{}, data:scaleCage(profile, .001)}).buffer;
-    }
     const [offset, start, end, capA, capB, roundA, roundB, angle, parallel, mesh] = new Float64Array(settings);
     const inputs = buffers.map(buffer => scaleCage(codec.decode(new Uint8Array(buffer)).data, 1000));
     const options = type === 'sweep' ? {movement: parallel ? 'parallel' : 'tangent'}

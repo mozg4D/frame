@@ -10,6 +10,7 @@ set(FRAME_CORE_SOURCES
 
 set(FRAME_GEOMETRY_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/geometry/cad_generators.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/geometry/cage_resolver.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/geometry/canonical_mesh.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/geometry/fast_patch_topology.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/geometry/frame_parametric.cpp"
@@ -23,6 +24,7 @@ set(FRAME_GEOMETRY_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/geometry/rmf_ribbon_plan.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/geometry/spline_edit.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/geometry/spline_patch.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/geometry/spline_primitives.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/geometry/spline_sampling.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/geometry/uv_tools.cpp"
 )

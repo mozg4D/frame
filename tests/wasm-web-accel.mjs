@@ -6,6 +6,8 @@ import {createFastPatchTopologyOracle} from './reference/fast_patch_topology.mjs
 import {H as FrameHash} from './hash-codec-fixture.mjs';
 import {extractScript} from './source-extract.mjs';
 import * as splineRef from './reference/spline_sampling.mjs';
+import {buildReferenceSplinePrimitive} from './reference/spline_primitives.mjs';
+import {createCageResolverOracle} from './reference/cage_resolver.mjs';
 import {loadActualBrowserFrameWasmCore} from './wasm-browser-core.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -1879,6 +1881,388 @@ async function main() {
     }
 
     // =========================================================================
+    // 11c. Subsystem 19: Spline Profile Primitives (SPR1)
+    // =========================================================================
+    {
+        const browserCore = await loadActualBrowserFrameWasmCore();
+        const primCases = [
+            ['square-rect', 'square', { 'side 1': 40, 'side 2': 24, 'angle approximation': 10 }, false],
+            ['square-offset', 'square', { 'side 1': 40, 'side 2': 24, 'angle approximation': 10 }, true],
+            ['square-zero', 'square', { 'side 1': 0, 'side 2': 15 }, false],
+            ['circle-std', 'circle', { diameter: 32, 'angle approximation': 6 }, false],
+            ['circle-subdiv', 'circle', { diameter: 18, subdivs: 12 }, false],
+            ['poly-3', 'polyhedron', { faces: 3, diameter: 20 }, false],
+            ['poly-6', 'polyhedron', { faces: 6, diameter: 30 }, false],
+            ['poly-80', 'polyhedron', { faces: 80, diameter: 50 }, false],
+            ['helix-default', 'helix', { 'start diameter': 20, 'end diameter': 20, turns: 3, pitch: 5 }, false],
+            ['helix-conical', 'helix', { 'start diameter': 10, 'end diameter': 30, turns: 2.5, pitch: 6 }, false],
+            ['helix-150-turns', 'helix', { 'start diameter': 12, 'end diameter': 18, turns: 150, pitch: 1.5 }, false],
+            ['helix-min-turns', 'helix', { 'start diameter': 10, 'end diameter': 10, turns: 0.001, pitch: 5 }, false],
+            ['helix-zero-diam', 'helix', { 'start diameter': 0, 'end diameter': 0, turns: 1, pitch: 4 }, false],
+            ['gear-6', 'gear', { teeth: 6, module: 2, 'bore diameter': 0 }, false],
+            ['gear-20-bore', 'gear', { teeth: 20, module: 2, 'bore diameter': 8 }, false],
+            ['gear-40-m15', 'gear', { teeth: 40, module: 1.5, 'bore diameter': 12 }, false],
+            ['gear-60-m3-clamped-bore', 'gear', { teeth: 60, module: 3, 'bore diameter': 999 }, false],
+            ['pulley-GT2-20', 'pulley', { profile: 'GT2', teeth: 20, 'bore diameter': 5 }, false],
+            ['pulley-GT3-8', 'pulley', { profile: 'GT3', teeth: 8, 'bore diameter': 0 }, false],
+            ['pulley-GT5-24-bore', 'pulley', { profile: 'GT5', teeth: 24, 'bore diameter': 10 }, false],
+            ['pulley-H3M-16-bore', 'pulley', { profile: 'H3M', teeth: 16, 'bore diameter': 6 }, false],
+            ['pulley-H5M-60-bore', 'pulley', { profile: 'H5M', teeth: 60, 'bore diameter': 20 }, false],
+        ];
+        const comparePrim = (actual, expected, label) => {
+            assert.equal(actual.version, expected.version, `${label} version`);
+            assert.deepEqual(actual.approximation, expected.approximation, `${label} approximation`);
+            assert.equal(actual.next, expected.next, `${label} next`);
+            const ek = Object.keys(expected.vertices), ak = Object.keys(actual.vertices);
+            assert.deepEqual(ak, ek, `${label} vertex ids`);
+            let maxDelta = 0;
+            for (const id of ek) {
+                for (let k = 0; k < 3; k++) {
+                    const d = Math.abs(actual.vertices[id][k] - expected.vertices[id][k]);
+                    maxDelta = Math.max(maxDelta, d);
+                    assert.ok(d <= 1e-12, `${label} vertex ${id}[${k}] delta=${d}`);
+                }
+            }
+            const esk = Object.keys(expected.segments), ask = Object.keys(actual.segments);
+            assert.deepEqual(ask, esk, `${label} segment ids`);
+            for (const id of esk) {
+                const es = expected.segments[id], as = actual.segments[id];
+                assert.equal(as.id, es.id, `${label} seg ${id} id`);
+                assert.equal(as.a, es.a, `${label} seg ${id} a`);
+                assert.equal(as.b, es.b, `${label} seg ${id} b`);
+                assert.equal(as.sequence, es.sequence, `${label} seg ${id} sequence`);
+                assert.equal(!!as.soft, !!es.soft, `${label} seg ${id} soft`);
+                for (const hk of ['ha', 'hb']) {
+                    for (let k = 0; k < 3; k++) {
+                        const d = Math.abs(as[hk][k] - es[hk][k]);
+                        maxDelta = Math.max(maxDelta, d);
+                        assert.ok(d <= 1e-12, `${label} seg ${id}.${hk}[${k}] delta=${d}`);
+                    }
+                }
+            }
+            assert.deepEqual(actual.sequences, expected.sequences, `${label} sequences`);
+            assert.deepEqual(actual.freeHandles, {}, `${label} freeHandles`);
+            return maxDelta;
+        };
+        let jsPrimMs = 0, wasmPrimMs = 0, maxPrimDelta = 0;
+        for (const [name, type, params, applyOffset] of primCases) {
+            const t0 = performance.now();
+            const exp = buildReferenceSplinePrimitive(type, params, applyOffset);
+            jsPrimMs += performance.now() - t0;
+            const t1 = performance.now();
+            const gotCore = core.splinePrimitive(type, params, applyOffset);
+            wasmPrimMs += performance.now() - t1;
+            const gotLoader = loader.splinePrimitive(type, params, applyOffset);
+            const gotBrowser = browserCore.splinePrimitive(type, params, applyOffset);
+            maxPrimDelta = Math.max(maxPrimDelta, comparePrim(gotCore, exp, `prim core ${name}`));
+            comparePrim(gotLoader, exp, `prim loader ${name}`);
+            comparePrim(gotBrowser, exp, `prim browser ${name}`);
+        }
+        assert.ok(browserCore.diagnostics().stats.splinePrimitives >= primCases.length, 'browser splinePrimitives stat incremented');
+        results.push({ name: 'Spline Profile Primitives (22)', jsMs: jsPrimMs, wasmMs: wasmPrimMs, maxPrimDelta });
+        if (process.argv.includes('--verbose')) {
+            console.log(`Spline primitives parity: 22 cases, maxDelta=${maxPrimDelta.toExponential(2)}`);
+        }
+    }
+
+    // =========================================================================
+    // 11d. Subsystem 20: Spatial Cage Topology Resolver (CGR1/CGO1/CGN0)
+    // =========================================================================
+    {
+        const browserCore = await loadActualBrowserFrameWasmCore();
+        const cageOracle = createCageResolverOracle({ wasmCore: core });
+        const K = Function('return (' + extractScript(HTML, 'frame-spline-kernel') + ')')()();
+        K.attachWasm(browserCore);
+
+        const makeBoxCage = (sx = 30, sy = 55, sz = 80) => {
+            const d = K.createSplineData({ angle: 10 });
+            const pts = [
+                [0,0,0],[sx,0,0],[sx,sy,0],[0,sy,0],
+                [0,0,sz],[sx,0,sz],[sx,sy,sz],[0,sy,sz],
+            ];
+            const v = pts.map(p => K.addSplineVertex(d, p));
+            const pairs = [[0,1],[1,2],[2,3],[3,0],[4,5],[5,6],[6,7],[7,4],[0,4],[1,5],[2,6],[3,7]];
+            for (const [a, b] of pairs) K.addSplineSegment(d, K.addSplineSequence(d, false), v[a], v[b]);
+            return d;
+        };
+        const makeRingCage = (rings) => {
+            const d = K.createSplineData({ angle: 10 });
+            for (const [pts, reverse] of rings) {
+                const ordered = reverse ? pts.slice().reverse() : pts;
+                const vs = ordered.map(p => K.addSplineVertex(d, p));
+                const q = K.addSplineSequence(d, true);
+                for (let i = 0; i < vs.length; i++) K.addSplineSegment(d, q, vs[i], vs[(i + 1) % vs.length]);
+            }
+            return d;
+        };
+        const makeSq = (r, z = 0) => [[-r,-r,z],[r,-r,z],[r,r,z],[-r,r,z]];
+        const makeTranslatedRings = (ringCount, delta = [0, 0, 20], deform = false) => {
+            const d = K.createSplineData({ angle: 10 });
+            for (let i = 0; i < ringCount; i++) {
+                const ox = i * 30, oy = 0;
+                const bot = [[ox,oy,0],[ox+10,oy,0],[ox+10,oy+10,0],[ox,oy+10,0]].map(p => K.addSplineVertex(d, p));
+                const top = [[ox+delta[0],oy+delta[1],delta[2]],[ox+10+delta[0],oy+delta[1],delta[2]],[ox+10+delta[0],oy+10+delta[1],delta[2]],[ox+delta[0],oy+10+delta[1],delta[2]]].map(p => K.addSplineVertex(d, p));
+                const qb = K.addSplineSequence(d, true), qt = K.addSplineSequence(d, true);
+                for (let k = 0; k < 4; k++) {
+                    const sb = K.addSplineSegment(d, qb, bot[k], bot[(k + 1) % 4]);
+                    const st = K.addSplineSegment(d, qt, top[k], top[(k + 1) % 4]);
+                    if (deform && i === 0 && k === 0) d.segments[st].ha = [0, 2, 0];
+                    void sb;
+                }
+                for (let k = 0; k < 4; k++) K.addSplineSegment(d, K.addSplineSequence(d, false), bot[k], top[k]);
+            }
+            return d;
+        };
+
+        const stripForCompare = (res) => {
+            if (res === null) return null;
+            const out = {
+                sourceClosed: res.sourceClosed,
+                status: res.status,
+                fills: res.fills.map(f => ({ id: f.id, planar: f.planar, sides: f.sides, hasArea: f.area !== null && f.area !== undefined, area: f.area, loops: f.loops })),
+                holes: res.holes,
+                discarded: res.discarded.map(f => ({ id: f.id, planar: f.planar, sides: f.sides, hasArea: f.area !== null && f.area !== undefined, area: f.area, loops: f.loops })),
+                shell: res.shell.map(f => ({ id: f.id, planar: f.planar, sides: f.sides, hasArea: f.area !== null && f.area !== undefined, area: f.area, loops: f.loops })),
+                boundaryEdges: res.boundaryEdges,
+                unusedEdges: res.unusedEdges,
+                ringHardEdges: 'ringHardEdges' in res ? res.ringHardEdges : undefined,
+                diagnostics: { ...res.diagnostics },
+            };
+            return out;
+        };
+        const assertResolveMatch = (actual, expected, label) => {
+            if (expected === null) { assert.equal(actual, null, `${label} expected null`); return; }
+            const a = stripForCompare(actual), e = stripForCompare(expected);
+            assert.equal(a.sourceClosed, e.sourceClosed, `${label} sourceClosed`);
+            assert.equal(a.status, e.status, `${label} status`);
+            assert.equal(a.fills.length, e.fills.length, `${label} fills.length`);
+            assert.equal(a.discarded.length, e.discarded.length, `${label} discarded.length`);
+            assert.equal(a.shell.length, e.shell.length, `${label} shell.length`);
+            assert.deepEqual(a.boundaryEdges, e.boundaryEdges, `${label} boundaryEdges`);
+            assert.deepEqual(a.unusedEdges, e.unusedEdges, `${label} unusedEdges`);
+            assert.deepEqual(a.ringHardEdges, e.ringHardEdges, `${label} ringHardEdges`);
+            const checkCells = (ac, ec, kind) => {
+                for (let i = 0; i < ec.length; i++) {
+                    assert.equal(ac[i].id, ec[i].id, `${label} ${kind}[${i}].id`);
+                    assert.equal(ac[i].planar, ec[i].planar, `${label} ${kind}[${i}].planar`);
+                    assert.equal(ac[i].sides, ec[i].sides, `${label} ${kind}[${i}].sides`);
+                    assert.equal(ac[i].hasArea, ec[i].hasArea, `${label} ${kind}[${i}].hasArea`);
+                    if (ec[i].hasArea) {
+                        assert.ok(Math.abs(ac[i].area - ec[i].area) <= 1e-9 * Math.max(1, Math.abs(ec[i].area)),
+                            `${label} ${kind}[${i}].area ${ac[i].area} vs ${ec[i].area}`);
+                    } else {
+                        assert.equal(ac[i].area, ec[i].area, `${label} ${kind}[${i}].area exact null/undefined`);
+                    }
+                    assert.deepEqual(ac[i].loops, ec[i].loops, `${label} ${kind}[${i}].loops`);
+                }
+            };
+            checkCells(a.fills, e.fills, 'fills');
+            checkCells(a.discarded, e.discarded, 'discarded');
+            checkCells(a.shell, e.shell, 'shell');
+            for (const key of [
+                'reason', 'planes', 'planarRegions', 'planarHoles', 'planarRule',
+                'cycleSearchComplete', 'planarCycleShortcut', 'internalPlanarPartitionsSkipped',
+                'candidateCapReached', 'selectionSearchComplete', 'ambiguousSelection',
+                'forcedSelection', 'searchLimited', 'ignoredAmbiguousCells',
+                'independentSearches', 'partial', 'eulerCharacteristic', 'components',
+                'pinchedVertices', 'vertexManifold', 'coincidentSpans', 'translatedRings',
+                'supportedSides', 'planarSideLimit',
+            ]) {
+                assert.deepEqual(a.diagnostics[key], e.diagnostics[key], `${label} diag.${key}`);
+            }
+            if (e.diagnostics.score === null || e.diagnostics.score === undefined) {
+                assert.equal(a.diagnostics.score, e.diagnostics.score, `${label} diag.score`);
+            } else {
+                assert.ok(Math.abs(a.diagnostics.score - e.diagnostics.score) <= 1e-9 * Math.max(1, Math.abs(e.diagnostics.score)),
+                    `${label} diag.score ${a.diagnostics.score} vs ${e.diagnostics.score}`);
+            }
+            if (e.diagnostics.genus === null || e.diagnostics.genus === undefined) {
+                assert.equal(a.diagnostics.genus, e.diagnostics.genus, `${label} diag.genus`);
+            } else {
+                assert.ok(Math.abs(a.diagnostics.genus - e.diagnostics.genus) <= 1e-12, `${label} diag.genus`);
+            }
+            assert.deepEqual(a.diagnostics.unresolvedBoundary, e.diagnostics.unresolvedBoundary, `${label} diag.unresolvedBoundary`);
+        };
+
+        // 1. Standard cages
+        const closedCube = makeBoxCage(30, 55, 80);
+        const borderCube = structuredClone(closedCube);
+        for (const s of Object.values(borderCube.segments)) if (borderCube.vertices[s.a][2] === 80 && borderCube.vertices[s.b][2] === 80) s.boundary = true;
+        const rings2 = makeRingCage([[makeSq(20), false], [makeSq(10), true]]);
+        const rings3 = makeRingCage([[makeSq(30), false], [makeSq(20), false], [makeSq(10), true]]);
+        const rings4 = makeRingCage([[makeSq(40), true], [makeSq(30), false], [makeSq(20), true], [makeSq(10), false]]);
+        const curved2 = (() => {
+            const d = K.createSplineData({ angle: 10 }), q = K.addSplineSequence(d, true);
+            const v0 = K.addSplineVertex(d, [0,0,0]), v1 = K.addSplineVertex(d, [20,0,0]);
+            K.addSplineSegment(d, q, v0, v1, [6,-10,5], [-6,-10,5]);
+            K.addSplineSegment(d, q, v1, v0, [-6,10,0], [6,10,0]);
+            return d;
+        })();
+        const curved5 = (() => {
+            const d = K.createSplineData({ angle: 10 }), q = K.addSplineSequence(d, true);
+            const vs = Array.from({ length: 5 }, (_, k) => K.addSplineVertex(d, [10 * Math.cos(2*Math.PI*k/5), 10 * Math.sin(2*Math.PI*k/5), k % 2 ? 3 : 0]));
+            for (let k = 0; k < 5; k++) K.addSplineSegment(d, q, vs[k], vs[(k + 1) % 5], [0,0,k%2?2:-2], [0,0,k%2?-2:2]);
+            return d;
+        })();
+        const collinearPart = (() => {
+            const d = makeRingCage([[[[0,0,0],[10,0,0],[20,0,0],[20,10,0],[10,10,0],[0,10,0]], false]]);
+            const vs = Object.keys(d.vertices);
+            K.addSplineSegment(d, K.addSplineSequence(d, false), vs[1], vs[4]);
+            return d;
+        })();
+        const doubleBox = (() => {
+            const d = makeBoxCage(10, 10, 10);
+            const v = [[20,0,0],[20,10,0],[20,0,10],[20,10,10]].map(p => K.addSplineVertex(d, p));
+            const base = Object.keys(d.vertices);
+            for (const [a, b] of [[base[1],v[0]],[base[2],v[1]],[base[5],v[2]],[base[6],v[3]],[v[0],v[1]],[v[1],v[3]],[v[3],v[2]],[v[2],v[0]]]) {
+                K.addSplineSegment(d, K.addSplineSequence(d, false), a, b);
+            }
+            return d;
+        })();
+        const openTrough = (() => {
+            const d = makeBoxCage(10, 10, 10);
+            for (const s of Object.values(d.segments)) {
+                if (d.vertices[s.a][1] === 10 && d.vertices[s.b][1] === 10) s.boundary = true;
+            }
+            return d;
+        })();
+        const pinchedCube = makeBoxCage(30, 55, 80);
+        { const ids = Object.keys(pinchedCube.vertices); K.weldSplineVertices(pinchedCube, ids[0], ids[6]); }
+        const dupCube = makeBoxCage(30, 55, 80);
+        {
+            const s0 = Object.values(dupCube.segments)[0];
+            const sid = K.addSplineSegment(dupCube, K.addSplineSequence(dupCube, false), s0.a, s0.b, s0.ha, s0.hb);
+            const curvedA = K.addSplineSegment(dupCube, K.addSplineSequence(dupCube, false), s0.a, s0.b, [0, 3, 2], [0, 3, 2]);
+            K.addSplineSegment(dupCube, K.addSplineSequence(dupCube, false), s0.a, s0.b, [0, 3, 2], [0, 3, 2]);
+            void sid; void curvedA;
+        }
+        const resolverFeedback = JSON.parse(fs.readFileSync(path.join(ROOT, 'tests/scenes/resolver-feedback.json'), 'utf8')).data;
+        delete resolverFeedback.sourceCells;
+        const corner333 = (() => {
+            const d = K.createSplineData({ angle: 10 });
+            const key = (x, y, z) => `${x},${y},${z}`, map = new Map();
+            const gv = (x, y, z) => { const k = key(x,y,z); if (!map.has(k)) map.set(k, K.addSplineVertex(d, [x*10, y*10, z*10])); return map.get(k); };
+            const addEdge = (a, b) => K.addSplineSegment(d, K.addSplineSequence(d, false), a, b);
+            for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) {
+                addEdge(gv(i,0,j), gv(i+1,0,j)); addEdge(gv(i,0,j), gv(i,0,j+1));
+            }
+            for (let j = 0; j < 3; j++) addEdge(gv(3,0,j), gv(3,0,j+1));
+            for (let i = 0; i < 3; i++) addEdge(gv(i,0,3), gv(i+1,0,3));
+            return d;
+        })();
+
+        const resolveCases = [
+            ['closed-cube', closedCube],
+            ['border-cube', borderCube],
+            ['rings-2-hole', rings2],
+            ['rings-3-nested', rings3],
+            ['rings-4-mixed', rings4],
+            ['curved-2-sided', curved2],
+            ['curved-5-sided', curved5],
+            ['collinear-partition', collinearPart],
+            ['double-box-2x1x1', doubleBox],
+            ['open-trough', openTrough],
+            ['grid-3x3-sheet', corner333],
+            ['pinched-fans', pinchedCube],
+            ['coincident-spans', dupCube],
+            ['resolver-feedback-14', resolverFeedback],
+        ];
+
+        let jsResMs = 0, wasmResMs = 0;
+        for (const [name, cage] of resolveCases) {
+            const t0 = performance.now();
+            const exp = cageOracle.resolve(cage);
+            jsResMs += performance.now() - t0;
+            const t1 = performance.now();
+            const gotCore = core.resolveCage(cage);
+            wasmResMs += performance.now() - t1;
+            const gotLoader = loader.resolveCage(cage);
+            const gotBrowser = browserCore.resolveCage(cage);
+            assertResolveMatch(gotCore, exp, `resolve core ${name}`);
+            assertResolveMatch(gotLoader, exp, `resolve loader ${name}`);
+            assertResolveMatch(gotBrowser, exp, `resolve browser ${name}`);
+        }
+        assert.equal(core.resolveCage(resolverFeedback).fills.length, 14, 'resolver-feedback.json produces 14 cells');
+
+        // Selection-key reuse & coincidentSpans suppression
+        {
+            const first = core.resolveCage(closedCube);
+            assert.ok(first._selectionKey, 'first resolve emits _selectionKey');
+            const reused = core.resolveCage(closedCube, first);
+            assert.equal(reused.diagnostics.selectionReused, true, 'reuse sets selectionReused=true');
+            assert.equal(reused.diagnostics.searchNodes, 0, 'reuse sets searchNodes=0');
+            assert.equal(reused.fills.length, first.fills.length, 'reuse preserves fills');
+            const dupFirst = core.resolveCage(dupCube);
+            assert.ok(dupFirst.diagnostics.coincidentSpans > 0, 'dupCube reports coincidentSpans');
+            const dupSecond = core.resolveCage(dupCube, dupFirst);
+            assert.ok(!dupSecond.diagnostics.selectionReused, 'coincidentSpans suppresses selection reuse');
+        }
+
+        // Dense >= 1000-sequence translatedRingCells: perpendicular, sheared, deformed
+        {
+            const ringPerp = makeTranslatedRings(200, [0, 0, 20], false); // 200 * 6 = 1200 sequences
+            const ringShear = makeTranslatedRings(200, [5, 0, 20], false);
+            const ringDeform = makeTranslatedRings(200, [0, 0, 20], true);
+            assert.ok(ringPerp.sequences.length >= 1000);
+            for (const [label, data] of [['perp', ringPerp], ['sheared', ringShear], ['deformed', ringDeform]]) {
+                const exp = cageOracle.translatedRingCells(data);
+                const gotCore = core.translatedRingCells(data);
+                const gotLoader = loader.translatedRingCells(data);
+                const gotBrowser = browserCore.translatedRingCells(data);
+                assertResolveMatch(gotCore, exp, `translatedRings core ${label}`);
+                assertResolveMatch(gotLoader, exp, `translatedRings loader ${label}`);
+                assertResolveMatch(gotBrowser, exp, `translatedRings browser ${label}`);
+            }
+            assert.ok(Array.isArray(core.translatedRingCells(ringPerp).ringHardEdges), 'perp has ringHardEdges array');
+            const shRes = core.translatedRingCells(ringShear);
+            assert.equal(shRes.ringHardEdges, null, 'sheared ringHardEdges === null');
+            assert.equal(shRes.fills[0].area, undefined, 'sheared wall face area === undefined');
+            assert.equal(core.translatedRingCells(ringDeform), null, 'deformed ring returns null');
+        }
+
+        // Real 2,304-cell unique-patches.hash cage without sourceCells
+        {
+            const splTypes = ['spline','square','circle','polyhedron','text','helix','gear','pulley','spline_patch'];
+            const codec = Function('defaults', 'definitions',
+                extractBetween('function frameCellLoops(', '// The cubic kernel') +
+                `;return createFrameSplineCodec(${JSON.stringify(splTypes)});`
+            )(f => ({ ...f }), Object.fromEntries(splTypes.map(t => [t, [t, '', {}]])));
+            const uniqueHashBytes = fs.readFileSync(path.join(ROOT, 'tests/scenes/unique-patches.hash'));
+            const uReader = FrameHash.reader(new Blob([uniqueHashBytes]));
+            const uIdx = await uReader.index();
+            let spl1Blob = null;
+            for (const [, rec] of uIdx) {
+                if (rec.type === 0) {
+                    const val = await uReader.read(rec);
+                    if (val instanceof Uint8Array && val.length > 8 && new DataView(val.buffer, val.byteOffset, val.byteLength).getUint32(0, true) === 0x31504C53 && (val[4] === 0 || val[4] === 8)) {
+                        spl1Blob = val; break;
+                    }
+                }
+            }
+            assert.ok(spl1Blob, 'unique-patches.hash contains SPL1 cage');
+            const uData = codec.decode(spl1Blob).data;
+            delete uData.sourceCells;
+            const bJs = bench(() => cageOracle.resolve(uData), 0, 1);
+            const bWasm = bench(() => core.resolveCage(uData), 0, 1);
+            assert.equal(bWasm.res.fills.length, 2304, 'unique-patches.hash resolves to 2,304 cells');
+            assertResolveMatch(bWasm.res, bJs.res, 'unique-patches.hash resolve');
+            results.push({ name: 'Cage Resolver (2,304 cells)', jsMs: bJs.ms, wasmMs: bWasm.ms });
+        }
+
+        // Source hygiene for retired spline primitive & cage resolver symbols
+        for (const sym of ['function fitPulleyFlank(', 'function resolvePinchedFans(', 'createFrameCageCells', 'extractCells:']) {
+            assert.ok(!HTML.includes(sym), `Retired symbol ${sym} must not remain in index.html`);
+        }
+        for (const rel of ['native/src/geometry/pwa_cage.hpp', 'native/src/geometry/pwa_cage.cpp', 'native/src/geometry/pwa_cage.js']) {
+            const txt = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+            assert.ok(!txt.includes('buildPwaProfile'), `Retired buildPwaProfile must not remain in ${rel}`);
+        }
+
+        assert.ok(browserCore.diagnostics().stats.cageResolves >= resolveCases.length, 'browser cageResolves stat incremented');
+        results.push({ name: 'Cage Resolver (14 cases + rings)', jsMs: jsResMs, wasmMs: wasmResMs });
+    }
+
+    // =========================================================================
     // 12. Memory Stability (50x repeated calls -> 0 bytes WASM memory growth)
     // =========================================================================
     {
@@ -1912,6 +2296,27 @@ async function main() {
             { edge: 's2', reversed: false }, { edge: 's3', reversed: false },
         ]] }] };
         const memFpCold = core.compileFastPatchTopology(memFpData, memFpResolved, { mode: 'cad' });
+        const memRingData = (() => {
+            const vertices = {}, segments = {}, sequences = [];
+            for (let i = 0; i < 170; i++) {
+                const ox = i * 20;
+                const b = [`b${i}_0`,`b${i}_1`,`b${i}_2`,`b${i}_3`], t = [`t${i}_0`,`t${i}_1`,`t${i}_2`,`t${i}_3`];
+                vertices[b[0]] = [ox,0,0]; vertices[b[1]] = [ox+10,0,0]; vertices[b[2]] = [ox+10,10,0]; vertices[b[3]] = [ox,10,0];
+                vertices[t[0]] = [ox,0,10]; vertices[t[1]] = [ox+10,0,10]; vertices[t[2]] = [ox+10,10,10]; vertices[t[3]] = [ox,10,10];
+                const qb = { id: `qb${i}`, closed: true, first: b[0], segments: [] };
+                const qt = { id: `qt${i}`, closed: true, first: t[0], segments: [] };
+                for (let k = 0; k < 4; k++) {
+                    const sb = `sb${i}_${k}`, st = `st${i}_${k}`, sr = `sr${i}_${k}`, qr = `qr${i}_${k}`;
+                    segments[sb] = { id: sb, a: b[k], b: b[(k+1)%4], ha: [0,0,0], hb: [0,0,0], sequence: qb.id };
+                    segments[st] = { id: st, a: t[k], b: t[(k+1)%4], ha: [0,0,0], hb: [0,0,0], sequence: qt.id };
+                    segments[sr] = { id: sr, a: b[k], b: t[k], ha: [0,0,0], hb: [0,0,0], sequence: qr };
+                    qb.segments.push(sb); qt.segments.push(st);
+                    sequences.push({ id: qr, closed: false, first: b[k], segments: [sr] });
+                }
+                sequences.push(qb, qt);
+            }
+            return { version: 2, approximation: { angle: 10 }, next: 10, vertices, segments, sequences, freeHandles: {} };
+        })();
         const runAllOnce = () => {
             core.buildChildPairBLAS(box.positions, [packed], [box.indices], [0], [box.indices.length]);
             core.buildTLAS(Float32Array.of(0, 1), Float32Array.of(0, 1), Float32Array.of(0, 1), Float32Array.of(1, 2), Float32Array.of(1, 2), Float32Array.of(1, 2), 2);
@@ -1946,6 +2351,10 @@ async function main() {
             core.compileFastPatchTopology(memFpData, memFpResolved, { mode: 'cad', cacheParameters: true });
             core.fastPatchHardEdges(memFpData, memFpResolved.fills, memFpCold.edgeMap, memFpCold.edgeSubdivs, memFpCold.edgeVertOffset, memFpCold.edgeEndpoints, null);
             core.fastPatchSubdivKey(memFpData, memFpResolved.fills, false);
+            core.splinePrimitive('gear', { teeth: 20, module: 2, 'bore diameter': 8 }, false);
+            core.splinePrimitive('pulley', { profile: 'GT2', teeth: 20, 'bore diameter': 5 }, false);
+            core.resolveCage(memFpData);
+            core.translatedRingCells(memRingData);
         };
         for (let i = 0; i < 5; i++) runAllOnce();
         const memBefore = core.diagnostics().memoryBytes;

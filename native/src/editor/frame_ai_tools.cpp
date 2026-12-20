@@ -294,7 +294,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 if (extractJsonNumberField(pj, "side 1", nv))              { ps.side1 = std::max(nv * kMmToM, 1e-6); if (nv * kMmToM >= 1e-6) ps.exactSide1.record(nv, ps.side1); changed = true; }
                 if (extractJsonNumberField(pj, "side 2", nv))              { ps.side2 = std::max(nv * kMmToM, 1e-6); if (nv * kMmToM >= 1e-6) ps.exactSide2.record(nv, ps.side2); changed = true; }
                 if (extractJsonNumberField(pj, "diameter", nv))            { ps.diameter = std::max(nv * kMmToM, 1e-6); if (nv * kMmToM >= 1e-6) ps.exactDiameter.record(nv, ps.diameter); changed = true; }
-                if (extractJsonNumberField(pj, "faces", nv))               { ps.faces = static_cast<u32>(std::clamp(std::lround(nv), 3l, 64l)); changed = true; }
+                if (extractJsonNumberField(pj, "faces", nv))               { ps.faces = static_cast<u32>(std::max(3l, std::lround(nv))); changed = true; }
                 if (extractJsonStringField(pj, "text", sv))                { ps.text = sv; changed = true; }
                 if (extractJsonNumberField(pj, "text height", nv) || extractJsonNumberField(pj, "height", nv)) {
                     ps.textHeight = std::max(nv * kMmToM, 1e-6); if (nv * kMmToM >= 1e-6) ps.exactTextHeight.record(nv, ps.textHeight); changed = true;
@@ -303,7 +303,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 if (extractJsonNumberField(pj, "end diameter", nv))        { ps.endDiameter = std::max(nv * kMmToM, 1e-6); if (nv * kMmToM >= 1e-6) ps.exactEndDiameter.record(nv, ps.endDiameter); changed = true; }
                 if (extractJsonNumberField(pj, "pitch", nv))               { ps.pitch = std::max(nv * kMmToM, 1e-6); if (nv * kMmToM >= 1e-6) ps.exactPitch.record(nv, ps.pitch); changed = true; }
                 if (extractJsonNumberField(pj, "turns", nv))               { ps.turns = std::clamp(nv, 0.1, 256.0); changed = true; }
-                if (extractJsonNumberField(pj, "teeth", nv))               { ps.teeth = static_cast<u32>(std::clamp(std::lround(nv), 4l, 256l)); changed = true; }
+                if (extractJsonNumberField(pj, "teeth", nv))               { ps.teeth = static_cast<u32>(std::max(4l, std::lround(nv))); changed = true; }
                 if (extractJsonNumberField(pj, "module", nv))              { ps.moduleMm = std::clamp(nv, 0.1, 100.0); changed = true; }
                 if (extractJsonNumberField(pj, "bore diameter", nv))       { ps.boreDiameter = std::max(nv * kMmToM, 0.0); if (nv >= 0.0) ps.exactBoreDiameter.record(nv, ps.boreDiameter); changed = true; }
                 if (extractJsonStringField(pj, "profile", sv))             { ps.pulleyProfile = sv; changed = true; }

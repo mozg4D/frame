@@ -1833,7 +1833,378 @@ export async function loadFrameWasm(wasmSource) {
                 ex.frame_wasm_free(pVerts);
             }
         },
+
+        splinePrimitive(type, params = {}, applyOffset = false) {
+            const kindMap = { square: 1, circle: 2, polyhedron: 3, helix: 4, gear: 5, pulley: 6 };
+            const kind = kindMap[type] || 0;
+            if (!kind) throw new Error('Unsupported spline primitive type: ' + type);
+            const p = params || {};
+            const n = (k1, k2) => {
+                const v = k2 !== undefined && p[k1] === undefined ? p[k2] : p[k1];
+                const num = Number(v);
+                return Number.isFinite(num) ? num : 0;
+            };
+            const rawApprox = Number.isFinite(+p.approximation) ? +p.approximation
+                : Number.isFinite(+p['angle approximation']) ? +p['angle approximation']
+                : Number.isFinite(+p.subdivs) ? 360 / Math.max(3, +p.subdivs)
+                : 10;
+            const approx = Math.max(1, Math.min(180, Math.round(rawApprox)));
+            const arr = new Float64Array(11);
+            arr[0] = n('w', 'side 1');
+            arr[1] = n('h', 'side 2');
+            arr[2] = n('diameter');
+            arr[3] = n('faces');
+            arr[4] = n('startDiameter', 'start diameter');
+            arr[5] = n('endDiameter', 'end diameter');
+            arr[6] = n('turns');
+            arr[7] = n('pitch');
+            arr[8] = n('teeth');
+            arr[9] = n('module');
+            arr[10] = n('boreDiameter', 'bore diameter');
+            const profStr = String(p.profile || 'GT2');
+            const profBytes = textEncoder.encode(profStr);
+            const pArr = allocBytes(arr);
+            const pProf = profBytes.length ? allocBytes(profBytes) : 0;
+            let bytes;
+            try {
+                const h = ex.frame_wasm_spline_primitive(kind, pArr, pProf, profBytes.length, approx, applyOffset ? 1 : 0);
+                if (!h) throw new Error(lastError());
+                bytes = takeBytesHandle(h);
+            } finally {
+                if (pProf) ex.frame_wasm_free(pProf);
+                ex.frame_wasm_free(pArr);
+            }
+            return unpackSpr1(bytes);
+        },
+
+        resolveCage(data, previous = null) {
+            const cgr = packCgr1(data, previous);
+            const pIn = allocBytes(cgr);
+            let bytes;
+            try {
+                const h = ex.frame_wasm_cage_resolve(pIn, cgr.byteLength);
+                if (!h) throw new Error(lastError());
+                bytes = takeBytesHandle(h);
+            } finally {
+                ex.frame_wasm_free(pIn);
+            }
+            return unpackCgo1(bytes, data, previous);
+        },
+
+        translatedRingCells(data) {
+            const cgr = packCgr1(data, null);
+            const pIn = allocBytes(cgr);
+            let bytes;
+            try {
+                const h = ex.frame_wasm_cage_translated_rings(pIn, cgr.byteLength);
+                if (!h) throw new Error(lastError());
+                bytes = takeBytesHandle(h);
+            } finally {
+                ex.frame_wasm_free(pIn);
+            }
+            if (bytes.byteLength === 4 && bytes[0] === 0x43 && bytes[1] === 0x47 && bytes[2] === 0x4e && bytes[3] === 0x30) {
+                return null;
+            }
+            return unpackCgo1(bytes, data, null);
+        },
     };
+
+    function unpackSpr1(bytes) {
+        const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        if (bytes.byteLength < 28 || dv.getUint32(0, true) !== 0x31525053) {
+            throw new Error('Invalid SPR1 spline primitive response');
+        }
+        let off = 4;
+        const version = dv.getUint32(off, true); off += 4;
+        const angle = dv.getUint32(off, true); off += 4;
+        const next = dv.getUint32(off, true); off += 4;
+        const vCount = dv.getUint32(off, true); off += 4;
+        const sCount = dv.getUint32(off, true); off += 4;
+        const qCount = dv.getUint32(off, true); off += 4;
+        const vertices = {};
+        for (let i = 0; i < vCount; i++) {
+            const idNum = dv.getUint32(off, true); off += 4;
+            const x = dv.getFloat64(off, true); off += 8;
+            const y = dv.getFloat64(off, true); off += 8;
+            const z = dv.getFloat64(off, true); off += 8;
+            vertices['v' + idNum.toString(36)] = [x, y, z];
+        }
+        const segments = {};
+        const segSeq = new Array(sCount);
+        for (let i = 0; i < sCount; i++) {
+            const idNum = dv.getUint32(off, true); off += 4;
+            const aNum = dv.getUint32(off, true); off += 4;
+            const bNum = dv.getUint32(off, true); off += 4;
+            const fl = bytes[off++];
+            const hax = dv.getFloat64(off, true); off += 8;
+            const hay = dv.getFloat64(off, true); off += 8;
+            const haz = dv.getFloat64(off, true); off += 8;
+            const hbx = dv.getFloat64(off, true); off += 8;
+            const hby = dv.getFloat64(off, true); off += 8;
+            const hbz = dv.getFloat64(off, true); off += 8;
+            const id = 's' + idNum.toString(36);
+            const seg = { id, a: 'v' + aNum.toString(36), b: 'v' + bNum.toString(36), ha: [hax, hay, haz], hb: [hbx, hby, hbz], sequence: '' };
+            if (fl & 1) seg.soft = true;
+            segments[id] = seg;
+            segSeq[i] = seg;
+        }
+        const sequences = new Array(qCount);
+        const segById = segments;
+        for (let i = 0; i < qCount; i++) {
+            const qNum = dv.getUint32(off, true); off += 4;
+            const closed = bytes[off++] !== 0;
+            const firstNum = dv.getUint32(off, true); off += 4;
+            const segLen = dv.getUint32(off, true); off += 4;
+            const qId = 'q' + qNum.toString(36);
+            const segs = new Array(segLen);
+            for (let j = 0; j < segLen; j++) {
+                const sNum = dv.getUint32(off, true); off += 4;
+                const sId = 's' + sNum.toString(36);
+                segs[j] = sId;
+                segById[sId].sequence = qId;
+            }
+            sequences[i] = { id: qId, segments: segs, closed, first: firstNum === 0xffffffff ? null : ('v' + firstNum.toString(36)) };
+        }
+        return { version, approximation: { angle }, next, vertices, segments, sequences, freeHandles: {} };
+    }
+
+    function packCgr1(data, previous) {
+        const vEntries = Object.entries(data?.vertices || {});
+        const sEntries = Object.entries(data?.segments || {});
+        const seqs = Array.isArray(data?.sequences) ? data.sequences : [];
+        const vIdx = new Map();
+        const vIdBytes = new Array(vEntries.length);
+        let size = 4 + 5 * 4 + 8 + 4 * 4;
+        const prevKey = (previous && !previous.diagnostics?.coincidentSpans && typeof previous._selectionKey === 'string') ? previous._selectionKey : '';
+        const prevBytes = prevKey ? textEncoder.encode(prevKey) : null;
+        if (prevBytes) size += 4 + prevBytes.byteLength;
+        for (let i = 0; i < vEntries.length; i++) {
+            vIdx.set(vEntries[i][0], i);
+            const b = textEncoder.encode(vEntries[i][0]);
+            vIdBytes[i] = b;
+            size += 4 + b.byteLength + 24;
+        }
+        const sIdx = new Map();
+        for (let i = 0; i < sEntries.length; i++) {
+            sIdx.set(sEntries[i][0], i);
+            size += 4 + 4 + 1 + 8 + 48;
+        }
+        for (let i = 0; i < seqs.length; i++) {
+            const q = seqs[i];
+            size += 1 + 4 + 4 + (Array.isArray(q?.segments) ? q.segments.length : 0) * 4;
+        }
+        const buf = new Uint8Array(size);
+        const dv = new DataView(buf.buffer);
+        let off = 0;
+        buf[off++] = 0x43; buf[off++] = 0x47; buf[off++] = 0x52; buf[off++] = 0x31; // "CGR1"
+        const approx = Math.max(1, Math.round(+data?.approximation?.angle || 10));
+        dv.setUint32(off, approx, true); off += 4;
+        dv.setUint32(off, prevBytes ? 1 : 0, true); off += 4;
+        dv.setUint32(off, vEntries.length, true); off += 4;
+        dv.setUint32(off, sEntries.length, true); off += 4;
+        dv.setUint32(off, seqs.length, true); off += 4;
+        dv.setFloat64(off, 1e-7, true); off += 8;
+        dv.setUint32(off, 16, true); off += 4;
+        dv.setUint32(off, 0, true); off += 4;
+        dv.setUint32(off, 0, true); off += 4;
+        dv.setUint32(off, 0, true); off += 4;
+        if (prevBytes) {
+            dv.setUint32(off, prevBytes.byteLength, true); off += 4;
+            buf.set(prevBytes, off); off += prevBytes.byteLength;
+        }
+        for (let i = 0; i < vEntries.length; i++) {
+            const b = vIdBytes[i];
+            dv.setUint32(off, b.byteLength, true); off += 4;
+            buf.set(b, off); off += b.byteLength;
+            const p = vEntries[i][1];
+            const ok = Array.isArray(p) && p.length >= 3;
+            dv.setFloat64(off, ok ? Number(p[0]) : NaN, true); off += 8;
+            dv.setFloat64(off, ok ? Number(p[1]) : NaN, true); off += 8;
+            dv.setFloat64(off, ok ? Number(p[2]) : NaN, true); off += 8;
+        }
+        for (let i = 0; i < sEntries.length; i++) {
+            const s = sEntries[i][1] || {};
+            const ai = vIdx.has(s.a) ? vIdx.get(s.a) : 0xffffffff;
+            const bi = vIdx.has(s.b) ? vIdx.get(s.b) : 0xffffffff;
+            dv.setUint32(off, ai, true); off += 4;
+            dv.setUint32(off, bi, true); off += 4;
+            const segApprox = s.approximation?.angle;
+            const hasApprox = Number.isFinite(+segApprox) && +segApprox !== 0;
+            buf[off++] = (s.boundary ? 1 : 0) | (s.soft ? 2 : 0) | (hasApprox ? 4 : 0);
+            dv.setFloat64(off, hasApprox ? +segApprox : 0, true); off += 8;
+            const ha = s.ha || [0, 0, 0], hb = s.hb || [0, 0, 0];
+            const haOk = Array.isArray(ha) && ha.length >= 3;
+            const hbOk = Array.isArray(hb) && hb.length >= 3;
+            dv.setFloat64(off, haOk ? Number(ha[0]) : NaN, true); off += 8;
+            dv.setFloat64(off, haOk ? Number(ha[1]) : NaN, true); off += 8;
+            dv.setFloat64(off, haOk ? Number(ha[2]) : NaN, true); off += 8;
+            dv.setFloat64(off, hbOk ? Number(hb[0]) : NaN, true); off += 8;
+            dv.setFloat64(off, hbOk ? Number(hb[1]) : NaN, true); off += 8;
+            dv.setFloat64(off, hbOk ? Number(hb[2]) : NaN, true); off += 8;
+        }
+        for (let i = 0; i < seqs.length; i++) {
+            const q = seqs[i] || {};
+            buf[off++] = q.closed ? 1 : 0;
+            const fi = q.first !== null && q.first !== undefined && vIdx.has(q.first) ? vIdx.get(q.first) : 0xffffffff;
+            dv.setUint32(off, fi, true); off += 4;
+            const qSegs = Array.isArray(q.segments) ? q.segments : [];
+            dv.setUint32(off, qSegs.length, true); off += 4;
+            for (let j = 0; j < qSegs.length; j++) {
+                dv.setUint32(off, sIdx.has(qSegs[j]) ? sIdx.get(qSegs[j]) : 0xffffffff, true); off += 4;
+            }
+        }
+        return buf;
+    }
+
+    function unpackCgo1(bytes, data, previous) {
+        const segIds = Object.keys(data?.segments || {});
+        const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        if (bytes.byteLength < 10 || dv.getUint32(0, true) !== 0x314f4743) {
+            throw new Error('Invalid CGO1 cage resolve response');
+        }
+        let off = 4;
+        const statusCode = bytes[off++];
+        const flags = bytes[off++];
+        const keyLen = dv.getUint32(off, true); off += 4;
+        const selectionKey = keyLen ? textDecoder.decode(bytes.subarray(off, off + keyLen)) : '';
+        off += keyLen;
+        if (flags & 2) {
+            return { ...previous, diagnostics: { ...previous.diagnostics, selectionReused: true, searchNodes: 0 } };
+        }
+        const readCells = () => {
+            const count = dv.getUint32(off, true); off += 4;
+            const out = new Array(count);
+            for (let i = 0; i < count; i++) {
+                const id = dv.getUint32(off, true); off += 4;
+                const fl = bytes[off++];
+                const sides = dv.getUint32(off, true); off += 4;
+                const area = dv.getFloat64(off, true); off += 8;
+                const lc = dv.getUint32(off, true); off += 4;
+                const loops = new Array(lc);
+                for (let j = 0; j < lc; j++) {
+                    const rc = dv.getUint32(off, true); off += 4;
+                    const lp = new Array(rc);
+                    for (let k = 0; k < rc; k++) {
+                        const eIdx = dv.getUint32(off, true); off += 4;
+                        const rev = bytes[off++] !== 0;
+                        lp[k] = { edge: segIds[eIdx], reversed: rev };
+                    }
+                    loops[j] = lp;
+                }
+                const cell = { id, planar: (fl & 1) !== 0, sides, area: (fl & 2) ? area : ((flags & 8) ? undefined : null), loops };
+                out[i] = cell;
+            }
+            return out;
+        };
+        const readSegList = () => {
+            const count = dv.getUint32(off, true); off += 4;
+            const out = new Array(count);
+            for (let i = 0; i < count; i++) { out[i] = segIds[dv.getUint32(off, true)]; off += 4; }
+            return out;
+        };
+        const fills = readCells();
+        const discarded = readCells();
+        const shell = readCells();
+        const boundaryEdges = readSegList();
+        const unusedEdges = readSegList();
+        const ringHardEdges = readSegList();
+        const present = dv.getUint32(off, true); off += 4;
+        const dflags = dv.getUint32(off, true); off += 4;
+        const rLen = dv.getUint32(off, true); off += 4;
+        const reason = rLen ? textDecoder.decode(bytes.subarray(off, off + rLen)) : ''; off += rLen;
+        const maxCandidateSides = dv.getUint32(off, true); off += 4;
+        const planes = dv.getUint32(off, true); off += 4;
+        const planarRegions = dv.getUint32(off, true); off += 4;
+        const planarHoles = dv.getUint32(off, true); off += 4;
+        const cycleVisits = dv.getUint32(off, true); off += 4;
+        const internalPlanarPartitionsSkipped = dv.getUint32(off, true); off += 4;
+        const candidates = dv.getUint32(off, true); off += 4;
+        const searchNodes = dv.getUint32(off, true); off += 4;
+        const improvingSolutions = dv.getUint32(off, true); off += 4;
+        const score = dv.getFloat64(off, true); off += 8;
+        const ignoredAmbiguousCells = dv.getUint32(off, true); off += 4;
+        const independentSearches = dv.getUint32(off, true); off += 4;
+        const unresolvedBoundary = readSegList();
+        const eulerCharacteristic = dv.getInt32(off, true); off += 4;
+        const components = dv.getUint32(off, true); off += 4;
+        const pinchedVertices = dv.getUint32(off, true); off += 4;
+        const genus = dv.getFloat64(off, true); off += 8;
+        const coincidentSpans = dv.getUint32(off, true); off += 4;
+
+        const diagnostics = (dflags & (1 << 12)) ? {
+            translatedRings: true,
+            components,
+            genus,
+            eulerCharacteristic,
+            vertexManifold: true,
+            cycleSearchComplete: true,
+            selectionSearchComplete: true,
+            candidateCapReached: false,
+            ambiguousSelection: false,
+            unresolvedBoundary: [],
+            pinchedVertices: 0,
+            planarRule: 'even-odd',
+            supportedSides: [2, 3, 4, 5],
+            planarSideLimit: null,
+        } : {
+            geometricIntersectionCheck: (dflags & (1 << 0)) !== 0,
+            externalShellValidator: (dflags & (1 << 1)) !== 0,
+            guarantee: 'combinatorial-only',
+            maxCandidateSides,
+            supportedSides: [2, 3, 4, 5],
+            planarSideLimit: null,
+        };
+        if (!(dflags & (1 << 12))) {
+            if (present & (1 << 0)) diagnostics.reason = reason;
+            if (present & (1 << 1)) diagnostics.planes = planes;
+            if (present & (1 << 2)) diagnostics.planarRegions = planarRegions;
+            if (present & (1 << 3)) diagnostics.planarHoles = planarHoles;
+            if (present & (1 << 4)) diagnostics.planarRule = 'even-odd';
+            if (present & (1 << 5)) diagnostics.cycleVisits = cycleVisits;
+            if (present & (1 << 6)) diagnostics.cycleSearchComplete = (dflags & (1 << 2)) !== 0;
+            if (dflags & (1 << 3)) diagnostics.planarCycleShortcut = true;
+            if (present & (1 << 7)) diagnostics.internalPlanarPartitionsSkipped = internalPlanarPartitionsSkipped;
+            if (present & (1 << 8)) diagnostics.candidates = candidates;
+            if (present & (1 << 9)) diagnostics.candidateCapReached = (dflags & (1 << 4)) !== 0;
+            if (present & (1 << 10)) diagnostics.searchNodes = searchNodes;
+            if (present & (1 << 11)) diagnostics.selectionSearchComplete = (dflags & (1 << 5)) !== 0;
+            if (present & (1 << 12)) diagnostics.improvingSolutions = improvingSolutions;
+            if (present & (1 << 13)) diagnostics.score = score;
+            else if (present & (1 << 11)) diagnostics.score = null;
+            if (present & (1 << 14)) diagnostics.ambiguousSelection = (dflags & (1 << 6)) !== 0;
+            if (dflags & (1 << 7)) diagnostics.forcedSelection = true;
+            if (dflags & (1 << 8)) diagnostics.searchLimited = true;
+            if (ignoredAmbiguousCells) diagnostics.ignoredAmbiguousCells = ignoredAmbiguousCells;
+            if (independentSearches) diagnostics.independentSearches = independentSearches;
+            if (dflags & (1 << 9)) diagnostics.partial = true;
+            if (dflags & (1 << 10)) diagnostics.selectionReused = true;
+            if (present & (1 << 15)) diagnostics.unresolvedBoundary = unresolvedBoundary;
+            if (present & (1 << 16)) diagnostics.eulerCharacteristic = eulerCharacteristic;
+            if (present & (1 << 17)) diagnostics.components = components;
+            if (present & (1 << 18)) diagnostics.pinchedVertices = pinchedVertices;
+            if (present & (1 << 19)) diagnostics.vertexManifold = (dflags & (1 << 11)) !== 0;
+            if (present & (1 << 20)) diagnostics.genus = genus;
+            if (!(present & (1 << 20)) && (present & (1 << 15))) diagnostics.genus = null;
+            if (!(present & (1 << 16)) && (present & (1 << 15))) diagnostics.eulerCharacteristic = null;
+            if (coincidentSpans) diagnostics.coincidentSpans = coincidentSpans;
+        }
+        const status = statusCode === 2 ? 'closed-candidate' : statusCode === 1 ? 'surface-open' : 'unresolved';
+        const result = {
+            sourceClosed: (flags & 1) !== 0,
+            status,
+            fills,
+            holes: [],
+            discarded,
+            shell,
+            boundaryEdges,
+            unusedEdges,
+            diagnostics,
+        };
+        if (selectionKey) result._selectionKey = selectionKey;
+        if (flags & 4) result.ringHardEdges = ringHardEdges;
+        else if (dflags & (1 << 12)) result.ringHardEdges = null;
+        return result;
+    }
 
     let splineRawPtr = 0, splineCpPtr = 0, splineDensPtr = 0, splineTPtr = 0, splineFlagsPtr = 0, splineCap = 0;
     function ensureSplineScratch(minCap) {
