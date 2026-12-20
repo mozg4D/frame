@@ -70,6 +70,7 @@
 #include "ui/scene_control_host.hpp"
 #endif
 #if !defined(FRAME_TEST_CPU_ONLY)
+#include "app_frame/viewport_tools.hpp"
 #include "ui/svg_icon_atlas.hpp"
 #endif
 #if !defined(FRAME_TEST_CPU_ONLY)
@@ -5048,6 +5049,36 @@ static void testQaParityAndRegressions(JobSystem& jobs, const std::filesystem::p
         }
     }
 
+#if !defined(FRAME_TEST_CPU_ONLY)
+    // Frustum-surrounding AABB fallback emits 4 #ffda00 viewport-bounded lines; outside/behind/beyond boxes emit 0 lines.
+    {
+        ViewportCamera persp(ViewKind::Perspective);
+        persp.setTargetAndAngles({0.0, 0.0, 0.0}, 0.0, 0.0, 3.0);
+        const Vec4f pane{10.0f, 20.0f, 410.0f, 220.0f};
+        editor::GizmoDrawList dl{};
+        app::appendProjectedBoundsFlashBox({-200.0, -200.0, -200.0}, {200.0, 200.0, 200.0}, persp, pane, 1.0f, 255u, dl);
+        CHECK(dl.lines.size() == 4u, "Surrounding AABB emits 4 viewport-bounded flash lines");
+        bool allBounded = (dl.lines.size() == 4u);
+        for (const auto& ln : dl.lines) {
+            if (!std::isfinite(ln.p0.x) || !std::isfinite(ln.p0.y) || !std::isfinite(ln.p1.x) || !std::isfinite(ln.p1.y) ||
+                ln.p0.x < pane.x || ln.p0.x > pane.z || ln.p1.x < pane.x || ln.p1.x > pane.z ||
+                ln.p0.y < pane.y || ln.p0.y > pane.w || ln.p1.y < pane.y || ln.p1.y > pane.w ||
+                ln.colorRgba8 != packRgba8(0xFFu, 0xDAu, 0x00u, 255u)) {
+                allBounded = false;
+            }
+        }
+        CHECK(allBounded, "Surrounding AABB flash lines are #ffda00 and strictly within pane rect");
+
+        dl.clear();
+        app::appendProjectedBoundsFlashBox({100.0, 100.0, 100.0}, {120.0, 120.0, 120.0}, persp, pane, 1.0f, 255u, dl);
+        CHECK(dl.lines.empty(), "Outside frustum AABB emits 0 flash lines");
+
+        dl.clear();
+        app::appendProjectedBoundsFlashBox({-1.0, -1.0, 20.0}, {1.0, 1.0, 30.0}, persp, pane, 1.0f, 255u, dl);
+        CHECK(dl.lines.empty(), "Behind-camera AABB emits 0 flash lines");
+    }
+#endif
+
     std::printf("  QA Parity & Regressions completed (see suite verdict)\n");
 }
 
@@ -6070,35 +6101,36 @@ static void testGizmoAndCoordRegressions(JobSystem& jobs) {
         CHECK(maxStepDeg < 25.0, "RotateY sweep across horizon & second monitor has zero 180-deg jump");
     }
 
-    // 3. Perspective quantization step tracks last Orthographic view quantization step
+    // 3. Perspective quantization step scales with camera-to-gizmo distance (independent of Ortho zoom)
     {
         ViewportCamera persp(ViewKind::Perspective);
-        persp.setTargetAndAngles({0.0, 0.0, 0.0}, 0.785, 0.523, 3.0);
+        persp.setTargetAndAngles({0.0, 0.0, 0.0}, 0.0, 0.0, 3.0);
         ViewportCamera top(ViewKind::Top);
         top.setOrthoCenterAndHalfHeight({0.0, 0.0, 0.0}, 1.0);
+        ViewportCamera front(ViewKind::Front);
+        front.setOrthoCenterAndHalfHeight({0.0, 0.0, 0.0}, 10.0);
 
         editor::TransformGizmo gz;
         gz.recordOrthoQuantStep(top, 720, 1.0f);
-        const f64 step1 = gz.quantStepForView(top, 720);
-        CHECK(std::abs(gz.quantStepForView(persp, 720) - step1) < 1e-12,
-              "Perspective quantStep matches last Top ortho minor grid step");
+        const f64 sMid = gz.quantStepForView(persp, 720, Vec3d{0.0, 0.0, 0.0});
+        const f64 sNear = gz.quantStepForView(persp, 720, Vec3d{0.0, 0.0, 2.7});
+        const f64 sFar = gz.quantStepForView(persp, 720, Vec3d{0.0, 0.0, -27.0});
+        CHECK(sMid > 0.0 && sNear < sMid * 0.2 && sFar > sMid * 5.0,
+              "Perspective quantStep scales monotonically with camera-to-gizmo pivot distance");
+        CHECK(std::abs(sNear - sMid * 0.1) < 1e-12 && std::abs(sFar - sMid * 10.0) < 1e-12,
+              "Perspective quantStep scales by exact decade for 10x pivot distance changes");
 
-        // Zoom Top ortho 10x closer -> step drops 10x -> Perspective follows immediately!
-        top.setOrthoCenterAndHalfHeight({0.0, 0.0, 0.0}, 0.1);
+        // Changing Ortho zoom must not change Perspective quantStep!
+        top.setOrthoCenterAndHalfHeight({0.0, 0.0, 0.0}, 0.01);
         gz.recordOrthoQuantStep(top, 720, 1.0f);
-        const f64 step2 = gz.quantStepForView(top, 720);
-        CHECK(step2 < step1 * 0.2, "Zooming ortho 10x reduces minor step");
-        CHECK(std::abs(gz.quantStepForView(persp, 720) - step2) < 1e-12,
-              "Perspective quantStep updates to match zoomed ortho minor step");
-
-        // Zoom Front ortho 100x further out -> Perspective tracks Front ortho!
-        ViewportCamera front(ViewKind::Front);
-        front.setOrthoCenterAndHalfHeight({0.0, 0.0, 0.0}, 10.0);
         gz.recordOrthoQuantStep(front, 720, 1.0f);
-        const f64 step3 = gz.quantStepForView(front, 720);
-        CHECK(step3 > step1 * 5.0, "Zooming Front ortho out enlarges minor step");
-        CHECK(std::abs(gz.quantStepForView(persp, 720) - step3) < 1e-12,
-              "Perspective quantStep tracks latest Front ortho minor step");
+        CHECK(std::abs(gz.quantStepForView(persp, 720, Vec3d{0.0, 0.0, 0.0}) - sMid) < 1e-12,
+              "Perspective quantStep is independent of Top/Front ortho zoom");
+
+        // Moving camera 10x farther from the same pivot scales step up 10x.
+        persp.setTargetAndAngles({0.0, 0.0, 0.0}, 0.0, 0.0, 30.0);
+        CHECK(std::abs(gz.quantStepForView(persp, 720, Vec3d{0.0, 0.0, 0.0}) - sMid * 10.0) < 1e-12,
+              "Perspective quantStep scales with camera distance to gizmo");
     }
 
     // 4. Scale-to-0 on all 3 axes -> return -> single-axis Object scale + Object rotation Size invariance
@@ -8427,7 +8459,7 @@ static void testWave6Cat4To6Parity(JobSystem& jobs,
             sc.undo(); sc.undo(); sc.evaluateHierarchy(jobs);
         }
 
-        // OP-05.08: Q Quantize & S Snap mutual exclusion, Persp inherits last ortho step, Vertex Snap (no self-snap)
+        // OP-05.08: Q Quantize & S Snap mutual exclusion, Persp scales with camera-to-gizmo distance, Vertex Snap (no self-snap)
         {
             gz.setQuantizeEnabled(true);
             CHECK(gz.quantizeEnabled() && !gz.snapEnabled(), "W6.2 OP-05.08 Q enables Quantize and clears Snap");
@@ -8437,10 +8469,10 @@ static void testWave6Cat4To6Parity(JobSystem& jobs,
             CHECK(gz.quantizeEnabled() && !gz.snapEnabled(), "W6.2 OP-05.08 Q mutually excludes Snap again");
 
             gz.recordOrthoQuantStep(topCam, 720u, 1.0f);
-            const f64 orthoStep = gz.quantStepForView(topCam, 720u);
-            const f64 perspStep = gz.quantStepForView(persp, 720u);
-            CHECK(orthoStep > 0.0 && std::abs(perspStep - orthoStep) < 1e-9,
-                  "W6.2 OP-05.08 Perspective quantization inherits exact last Orthographic minor grid step");
+            const f64 perspNear = gz.quantStepForView(persp, 720u, persp.positionWorld() + Vec3d{persp.forward().x, persp.forward().y, persp.forward().z} * 0.5);
+            const f64 perspFar  = gz.quantStepForView(persp, 720u, persp.positionWorld() + Vec3d{persp.forward().x, persp.forward().y, persp.forward().z} * 50.0);
+            CHECK(perspNear > 0.0 && perspFar > perspNear * 50.0,
+                  "W6.2 OP-05.08 Perspective quantization scales with camera-to-gizmo distance");
 
             // Vertex Snap: move GizmoCube near SnapNeighbor's left vertex (x = 1.8) -> snaps cleanly without self-snap!
             gz.setSnapEnabled(true);

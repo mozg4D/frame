@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-cxLub2gcKRyluLHx/40Fy9M7SCXQRL0yZRAkf4H3msA=">
-<meta name="frame-version" content="2026 20 dec 17:20">
+<meta name="frame-wasm" content="sha256-wekQJ9SecAb/me8tg9hKlKlEay83t2TlIQdZD6kuYGA=">
+<meta name="frame-version" content="2026 20 dec 22:00">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -52728,14 +52728,18 @@ window.frameEngine=(()=>{
       if(before[0]===coordinateMode&&before[1]===pivotEditing&&before[2]===quantize&&before[3]===snapping)return;
       measurementCache=null;notifyTransformUI();draw(false);frameDrawCurves();
     }
-    let lastOrthoQuantStep=null;
     function orthoQuantStep(z=zoom,h=canvas.clientHeight){return 10**Math.ceil(Math.log10(120*2/(Math.max(1e-30,z)*scene.scale*Math.max(1,h))))/10;}
-    function quantStepForView(){
-      if(frameViewKind(viewIndex)){const step=orthoQuantStep();lastOrthoQuantStep=step;return step;}
-      if(lastOrthoQuantStep>0&&Number.isFinite(lastOrthoQuantStep))return lastOrthoQuantStep;
-      const orthoCam=viewStates[1]||defaultCamera(1),orthoCanvas=frameViewCanvases.get(1);
-      const h=orthoCanvas?.clientHeight>0?orthoCanvas.clientHeight:canvas.clientHeight;
-      return orthoQuantStep(orthoCam[2],h);
+    function quantStepForView(pivot=null){
+      if(frameViewKind(viewIndex))return orthoQuantStep();
+      let p=pivot?.length===3&&pivot.every(Number.isFinite)?pivot:null;
+      if(!p){
+        if(gizmoSession?.pivot?.every(Number.isFinite))p=gizmoSession.pivot;
+        else{const frame=selectionFrame();p=frame?[frame[12],frame[13],frame[14]]:orbitPivot.map((v,k)=>v/scene.scale+scene.center[k]);}
+      }
+      const r=rotatePoint(p.map((v,k)=>(v-scene.center[k])*scene.scale));
+      const dist=Math.max(Math.hypot(r[0]+orbitOffset[0]+panX,r[1]+orbitOffset[1]+panY,3.2-r[2]-orbitOffset[2]),1e-12);
+      const pixel=(2*dist/cameraFocal())/(Math.max(1,canvas.clientHeight)*scene.scale);
+      return 10**Math.ceil(Math.log10(120*Math.max(1e-30,pixel)))/10;
     }
     function transformTransaction(prepared = null) {
       const plugin = FramePlugins.dispatch('beginTransform');
@@ -53007,7 +53011,6 @@ window.frameEngine=(()=>{
     let orbitPivot=[0,0,0],orbitOffset=[0,0,0],orbitDepth=3.2,orbitGeneration=0;
     function resetView() {
       viewStates.fill(null);
-      lastOrthoQuantStep = null;
       viewIndex = 0;
       activeView = mainActiveView = 0;
       attachViewHost();
@@ -53045,7 +53048,6 @@ window.frameEngine=(()=>{
       viewStates[viewIndex] = captureCamera();
       restoreCamera(viewStates[i] || defaultCamera(i));
       viewIndex = i;
-      if (frameViewKind(i) && scene) lastOrthoQuantStep = orthoQuantStep();
       shadingMode = viewShadings[i];
       canvas.dataset.shadingMode = shadingMode;
       window.dispatchEvent(new CustomEvent('frame-engine-mode', { detail: { elementMode, shadingMode } }));
@@ -53165,7 +53167,6 @@ window.frameEngine=(()=>{
     function orthoGridData(width,height){
       const cssHeight=Math.max(1,canvas.clientHeight),cssWidth=Math.max(1,canvas.clientWidth),pw=2/(zoom*scene.scale*cssHeight);
       const major=10**Math.ceil(Math.log10(120*pw)),minor=major/10,center=rotatePoint(scene.center);
-      if(viewIndex===activeView)lastOrthoQuantStep=minor;
       const u=center[0]-(panX+orbitOffset[0])/scene.scale,v=center[1]-(panY+orbitOffset[1])/scene.scale;
       const halfW=cssWidth*pw/2,halfH=cssHeight*pw/2,clip=clippingPlanes();
       const origin=rotatePoint(scene.center.map(n=>-n*scene.scale)),depth=3.2-origin[2]-orbitOffset[2];
@@ -60148,7 +60149,7 @@ plainSurfaceWire: plain
       blocks.length = Math.ceil(scene.meshes.length / 64);
       let visible = batched.size, membershipChanged = cache.order.length !== scene.meshes.length;
       cache.order.length = scene.meshes.length;
-      const retained=frameNavigation?[]:null;
+      const retained=frameNavigation?[]:null,extraSurfaces=frameNavigation?[]:null;
       for(let start=0,b=0;start<scene.meshes.length;start+=64,b++){
         let block = blocks[b];
         if (!block) block = blocks[b] = { rows: [], segments: [] };
@@ -60214,9 +60215,13 @@ plainSurfaceWire: plain
           if (!segment.rows) {
             const { row }= segment;
             if (row.kind === 2) {
+              if (extraSurfaces && row.mesh?.triangleCount && row.mesh.frameVisible !== false)
+                extraSurfaces.push(row.mesh);
               batched.draw?.(row.mesh);
               continue;
             }
+            if (extraSurfaces && row.kind === 3 && row.mesh?.triangleCount && row.mesh.frameVisible !== false)
+              extraSurfaces.push(row.mesh);
             if (row.kind !== 3 || pluginSurfaceStyle(row.mesh) || !meshVisible(row.mesh))
               continue;
             visible++;
@@ -60228,6 +60233,7 @@ plainSurfaceWire: plain
           if(retained){retained.push(segment);continue;}if(!meshVisible(segment))continue;visible+=segment.rows.length;pass.executeBundles([segment.bundle]);pass.setBindGroup(0,r.bindGroup);cache.executions++;
         }
       }if(retained){
+        frameNavigation.extraSurfaces=extraSurfaces;
         validateNavigationGeometry(r,frameNavigation,retained);
         if(scene.meshes.length>=512&&r.materialState?.group&&!r.navigationAtlas&&!(r.warmedAssemblies??=new WeakSet()).has(scene)){
           r.warmedAssemblies.add(scene);
@@ -62853,7 +62859,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
         return candidates;
       }
       const p=navigationScene;if(target!==scene||!p?.ready||p.scene!==target||p.epoch!==poseEpoch||!p.surfaceTree||elementMode!=='object')return target.meshes||[target];
-      return queryNavigationTree(p.surfaceTree,box=>{
+      const hit=queryNavigationTree(p.surfaceTree,box=>{
         let lo=ray.clip[0],hi=ray.clip[1];for(let k=0;k<3;k++){
           const o=ray.origin[k],d=ray.direction[k],a=(box.min[k]-target.center[k])*target.scale,b=(box.max[k]-target.center[k])*target.scale;
           const pad=1e-5+Math.max(1,Math.abs(a),Math.abs(b))*2**-22;
@@ -62861,6 +62867,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
           else{const t=(a-pad-o)/d,u=(b+pad-o)/d;lo=Math.max(lo,Math.min(t,u));hi=Math.min(hi,Math.max(t,u));if(lo>hi)return false;}
         }return true;
       }).map(entry=>entry.row.mesh);
+      return p.extraSurfaces?.length?hit.concat(p.extraSurfaces):hit;
     }
     function createRayPick(gpu,target,ray,preferredSources=null,excludedHashes=null,surfaceOnly=false){
       const d=gpu.device;let slot=gpu.pickPool.find(s=>!s.busy);
@@ -63248,14 +63255,15 @@ fn occupied(p:vec2i,channel:u32)->bool{
             m.triangleCount);
         selectionBusy = false;
         if (index >= 0 && space.meshes[index].splineGenerated) {
-          const owner = nodes.find(n => n.nativeHash === space.meshes[index].hashId),
+          const hitMesh = space.meshes[index], pickHash = objectPickHash(hitMesh),
+            owner = nodes.find(n => n.nativeHash === pickHash),
             source = FrameSpline.sourceNode(owner) || owner;
           if (['vertex', 'edge'].includes(elementMode) && FrameSpline.isActive(source)) {
             if (elementMode === 'edge' && operation === 'replace')
               FrameSpline.setSelection(source.nativeHash, []);
             return true;
           }
-          await selectObjectHashes([space.meshes[index].hashId], operation);
+          await selectObjectHashes([pickHash], operation, objectPickOccurrence(hitMesh));
           return true;
         }
         return false;
@@ -63422,6 +63430,9 @@ fn occupied(p:vec2i,channel:u32)->bool{
     }
     async function selectObjectAt(x,y,operation='replace',inactiveOnly=false){
       if(frameReplicaViewportStale())return;
+      const startSpace=scene,startView=viewIndex;
+      await selectionQueue;
+      if(scene!==startSpace||viewIndex!==startView||frameReplicaViewportStale())return;
       const cloud=pickCloud(x,y);if(cloud&&!inactiveOnly){objectPickCycle=null;await selectObjectHashes([cloud],operation);return true;}
       if (!scene || selectionBusy || editDrag || editFinishing || undoBusy || button.disabled)
         return;
@@ -65729,6 +65740,12 @@ fn occupied(p:vec2i,channel:u32)->bool{
     }
     async function selectElementNow(clientX, clientY, operation = 'replace') {
       if (frameReplicaViewportStale()) return;
+      const startSpace = scene, startView = viewIndex, startMode = elementMode;
+      await gizmoSession?.completion;
+      await editSerial;
+      await selectionQueue;
+      if (scene !== startSpace || viewIndex !== startView || elementMode !== startMode || frameReplicaViewportStale())
+        return;
       if (await FramePlugins.dispatch('pick', clientX, clientY, operation))
         return;
       FramePlugins.dispatch('clearSelection');
@@ -66862,7 +66879,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
     }
 
     let lastGizmoOperation='move',gizmoSession=null,gizmoSignature='',lastGizmoState=null,pivotKey=null,boundsFlash=0,boundsFlashUntil=0;
-    function flashObjectBounds(){boundsFlash++;boundsFlashUntil=performance.now()+350;}
+    function flashObjectBounds(){boundsFlash++;boundsFlashUntil=Infinity;}
     function projectedBoundsFlash(box,rect,clip,frame=null){
       const ortho=!!frameViewKind(viewIndex),f=ortho?zoom:cameraFocal(),aspect=rect.width/rect.height;
       const corners=Array.from({length:8},(_,mask)=>{const local=box.min.map((v,k)=>(mask>>k)&1?box.max[k]:v),world=frame?FM.point(frame,local):local;
@@ -66872,6 +66889,41 @@ fn occupied(p:vec2i,channel:u32)->bool{
         const p=corners[a],q=corners[b];if(!p.every(Number.isFinite)||!q.every(Number.isFinite))continue;const A=planes(p),B=planes(q);let lo=0,hi=1;
         for(let k=0;k<6;k++){if(A[k]<0&&B[k]<0){hi=-1;break;}if(A[k]<0)lo=Math.max(lo,A[k]/(A[k]-B[k]));else if(B[k]<0)hi=Math.min(hi,A[k]/(A[k]-B[k]));}
         if(lo>hi)continue;const at=t=>screen(p.map((v,k)=>v+(q[k]-v)*t)),u=at(lo),v=at(hi);if(u.every(Number.isFinite)&&v.every(Number.isFinite))path+='M'+u.join(',')+'L'+v.join(',');
+      }
+      if(!path&&!frame&&corners.every(c=>c.every(Number.isFinite))){
+        const cp=corners.map(planes);
+        let rejected=false;
+        for(let k=0;k<6;k++)if(cp.every(v=>v[k]<0)){rejected=true;break;}
+        if(!rejected){
+          let intersects=false;
+          for(const face of [[0,1,3,2],[4,5,7,6],[0,1,5,4],[2,3,7,6],[0,2,6,4],[1,3,7,5]]){
+            let poly=face.map(i=>corners[i]);
+            for(let k=0;k<6&&poly.length;k++){
+              const next=[];
+              for(let i=0;i<poly.length;i++){
+                const a=poly[i],b=poly[(i+1)%poly.length],da=planes(a)[k],db=planes(b)[k];
+                if(da>=0)next.push(a);
+                if((da>=0)!==(db>=0)){const t=da/(da-db);next.push(a.map((v,j)=>v+(b[j]-v)*t));}
+              }
+              poly=next;
+            }
+            if(poly.length>=3){intersects=true;break;}
+          }
+          if(!intersects){
+            const v0=corners[0],e0=corners[1].map((v,j)=>v-v0[j]),e1=corners[2].map((v,j)=>v-v0[j]),e2=corners[4].map((v,j)=>v-v0[j]);
+            const d=[0,0,0.5*(clip[0]+clip[1])].map((v,j)=>v-v0[j]);
+            const det3=(a,b,c)=>a[0]*(b[1]*c[2]-b[2]*c[1])-b[0]*(a[1]*c[2]-a[2]*c[1])+c[0]*(a[1]*b[2]-a[2]*b[1]);
+            const det=det3(e0,e1,e2);
+            if(Math.abs(det)>1e-30){
+              const u=det3(d,e1,e2)/det,v=det3(e0,d,e2)/det,w=det3(e0,e1,d)/det;
+              if(u>=0&&u<=1&&v>=0&&v<=1&&w>=0&&w<=1)intersects=true;
+            }
+          }
+          if(intersects){
+            const x0=1,y0=1,x1=Math.max(1,rect.width-1),y1=Math.max(1,rect.height-1);
+            path='M'+x0+','+y0+'L'+x1+','+y0+'M'+x1+','+y0+'L'+x1+','+y1+'M'+x1+','+y1+'L'+x0+','+y1+'M'+x0+','+y1+'L'+x0+','+y0;
+          }
+        }
       }
       return path;
     }
@@ -67206,7 +67258,35 @@ fn occupied(p:vec2i,channel:u32)->bool{
             rect.top + rect.height * .5 - (r[1] + orbitOffset[1] + panY) * k
           ];
         },at=project(pivot),unit=worldPerPixel(pivot),mode3D=!frameViewKind(i)||coordinateMode==='object';
-        if(!(unit>0)||!at.every(Number.isFinite)){svg.style.display='none';gizmoViewStates.delete(i);continue;}
+        if(!(unit>0)||!at.every(Number.isFinite)){
+          gizmoViewStates.delete(i);
+          const showFlash=selectionScope==='objects'&&boundsFlashUntil>performance.now();
+          const showAux=auxiliaryState()?.kind==='mapping';
+          if(!showFlash&&!showAux){svg.style.display='none';svg.replaceChildren();continue;}
+          const viewBox='0 0 '+rect.width+' '+rect.height,previousFlash=svg.querySelector('.frame-bounds-flash');
+          let d='';
+          if(showFlash){
+            if(!Number.isFinite(boundsFlashUntil))boundsFlashUntil=performance.now()+350;
+            const clip=clippingPlanes(),boundsIndex=objectSelection.length>8?boundsOwnerIndex():null;
+            d=objectSelection.map(h=>projectedBoundsFlash(objectSelectionBounds(h,boundsIndex),rect,clip)).join('');
+          }
+          if(!showAux&&showFlash&&d&&previousFlash?.dataset.flash===String(boundsFlash)&&svg.children.length===1&&svg.children[0]===previousFlash&&previousFlash.getAttribute('d')===d&&svg.getAttribute('viewBox')===viewBox){
+            svg.style.cssText='display:block;left:'+rect.left+'px;top:'+rect.top+'px;width:'+rect.width+'px;height:'+rect.height+'px';
+            continue;
+          }
+          svg.style.cssText='display:block;left:'+rect.left+'px;top:'+rect.top+'px;width:'+rect.width+'px;height:'+rect.height+'px';
+          svg.setAttribute('viewBox',viewBox);
+          svg.replaceChildren();
+          drawAuxiliaryShape(svg,rect);
+          if(showFlash&&d){
+            const path=previousFlash?.dataset.flash===String(boundsFlash)?previousFlash:document.createElementNS(svgNS,'path');
+            path.classList.add('frame-bounds-flash');path.dataset.flash=boundsFlash;
+            path.setAttribute('fill','none');path.setAttribute('stroke','#ffda00');path.setAttribute('stroke-width','1');
+            path.setAttribute('d',d);svg.append(path);
+          }
+          if(!svg.children.length)svg.style.display='none';
+          continue;
+        }
         const eye = cameraRay(rect.left + rect.width / 2, rect.top + rect.height / 2).origin.map(
           (n, j) => n / scene.scale + scene.center[j]
         ), frozen = gizmoSession?.signsPerView?.get(i),
@@ -67251,6 +67331,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
         svg.replaceChildren();
         drawAuxiliaryShape(svg, rect);
         if (selectionScope === 'objects' && performance.now() < boundsFlashUntil) {
+          if (!Number.isFinite(boundsFlashUntil)) boundsFlashUntil = performance.now() + 350;
           const path = previousFlash?.dataset.flash === String(boundsFlash) ?
             previousFlash : document.createElementNS(svgNS, 'path');
           path.classList.add('frame-bounds-flash');
@@ -67436,11 +67517,12 @@ fn occupied(p:vec2i,channel:u32)->bool{
     function constrainMove(g,delta){return g.axes.reduce((out,axis)=>FM.add(out,FM.scale(axis,FM.dot(delta,axis))),[0,0,0]);}
     function gizmoMatrix(g,event){
       const view = captureCamera();
-      let point = null;
+      let point = null, qStep = null;
       if (g.kind !== 'rotate') {
         try {
           restoreCamera(g.camera);
           point = pointerWorld(event, g.pivot, g.normal);
+          if (quantize || snapping) qStep = quantStepForView(g.pivot);
         } finally {
           restoreCamera(view); }
         if (!point && !g.uniform) return g.delta || FM.I();
@@ -67449,7 +67531,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
       if(g.kind==='move'){
         let displacement = constrainMove(g, FM.sub(point, g.hit));
         if (quantize) {
-          const step = quantStepForView();
+          const step = qStep ?? quantStepForView(g.pivot);
           displacement = g.axes.reduce((out, axis) => FM.add(out,
               FM.scale(axis, Math.round(FM.dot(displacement, axis) / step) * step)
             ), [0, 0, 0]);
@@ -67466,7 +67548,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
               candidate = p;
           }
           if (!candidate && (frameViewKind(viewIndex) || !g.screenPlane && g.axes.length > 0)) {
-            const step = frameViewKind(viewIndex) ? quantStepForView() : snapGuideStep(g.pivot),
+            const step = frameViewKind(viewIndex) ? (qStep ?? quantStepForView()) : snapGuideStep(g.pivot),
               p = frameViewKind(viewIndex) ? orthographicGridCandidate(g, target, step) :
               FM.add(g.pivot,
               g.axes.reduce((out, axis) => FM.add(out,
@@ -67512,7 +67594,8 @@ fn occupied(p:vec2i,channel:u32)->bool{
           minimum = g.scaleMinimum ?? Math.min(extent, minimumScaleSize()),
           rate = g.uniform ? 2 : g.scaleRate || 2;
         g.scaleRaw=Math.max(minimum,(g.scaleRaw??extent)+rate*(travel-(g.scaleLast??0)));g.scaleLast=travel;let size=g.scaleRaw;
-        if(quantize)size=extent+Math.round((size-extent)/quantStepForView())*quantStepForView();if(snapping)size=Math.round(size/quantStepForView())*quantStepForView();const k=Math.max(minimum,size)/extent;
+        const step = (quantize || snapping) ? (qStep ?? quantStepForView(g.pivot)) : 0;
+        if(quantize)size=extent+Math.round((size-extent)/step)*step;if(snapping)size=Math.round(size/step)*step;const k=Math.max(minimum,size)/extent;
         g.scaleFactor=k;
         let linear=g.uniform?FM.mul(FM.stretch([1,0,0],k),FM.mul(FM.stretch([0,1,0],k),FM.stretch([0,0,1],k))):FM.stretch(g.axis,k);delta=FM.about(linear,g.pivot);
         delta._stretch=g.uniform?{uniform:true,k,pivot:g.pivot}:{axis:g.axis,k,pivot:g.pivot};
@@ -67802,12 +67885,13 @@ fn occupied(p:vec2i,channel:u32)->bool{
         if (pivotEditing && lastGizmoOperation === 'scale')
           return;
         const sign = ['ArrowRight', 'ArrowUp'].includes(event.key) ? 1 : -1,
-          step = quantStepForView() * (event.shiftKey ? 10 : 1),
+          pivot = Array.from(selectionFrame().slice(12, 15)),
+          step = quantStepForView(pivot) * (event.shiftKey ? 10 : 1),
           direction = FM.unit(inverseView(event.key === 'ArrowLeft' ?
               [-1, 0, 0] : event.key === 'ArrowRight' ? [1, 0, 0] : event.key === 'ArrowUp' ? [0, 1, 0] : [0,
               -1, 0
             ])),
-          pivot = Array.from(selectionFrame().slice(12, 15)), before = snapshotFrames();
+          before = snapshotFrames();
         let delta = FM.translation(FM.scale(direction, step));
         if (lastGizmoOperation === 'rotate')
           delta = FM.about(FM.rotation(FM.unit(inverseView([0, 0, 1])),
@@ -69444,7 +69528,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
     // Accept a new click while the preceding GPU selection or vertex weld is settling.
     let queuedComponentPress=null;
     if(!globalThis.frameHTMLPlayer)canvas.addEventListener('pointerdown',event=>{
-      if(event.button!==0||elementMode==='object'||!(selectionBusy||gizmoSession?.ending||editDrag?.released||editFinishing||drag?.vertexPending&&drag.releaseEvent))return;
+      if(event.button!==0||event.altKey||!(selectionBusy||gizmoSession?.ending||editDrag?.released||editFinishing||drag?.vertexPending&&drag.releaseEvent))return;
       queuedComponentPress={id:event.pointerId,x:event.clientX,y:event.clientY,space:scene,view:viewIndex,mode:elementMode,operation:frameSelectionOperation(event)};
       canvas.setPointerCapture(event.pointerId);event.stopImmediatePropagation();
     },true);
@@ -78131,6 +78215,7 @@ state.pending = false; }
         releaseGPU(oldBuf);
       }
     }
+    function replicaInheritsMesh(rep,mesh){for(let s=rep?.replicaSource;s;s=s.replicaSource)if(s===mesh)return true;return false;}
     function applyFastPatchExactBounds(mesh,mn,mx){
       if(!mn||!mx||mn.some((v,i)=>!Number.isFinite(v)||!Number.isFinite(mx[i])||v>mx[i]))return;
       mesh.localBoundsMin=[mn[0],mn[1],mn[2]];mesh.localBoundsMax=[mx[0],mx[1],mx[2]];
@@ -78140,11 +78225,12 @@ state.pending = false; }
       const world=mesh.frameWorld||objectWorld(mesh.hashId),box=transformedBox(localMeshBox(mesh),world);
       mesh.boundsMin=box.min;mesh.boundsMax=box.max;
       if(mesh.fastPatch){mesh.fastPatch.bounds={min:[mn[0],mn[1],mn[2]],max:[mx[0],mx[1],mx[2]]};mesh.fastPatch.boundsDirty=false;}
-      for(const rep of scene?.meshes||[])if(rep.replicaSource===mesh){
+      for(const rep of scene?.meshes||[])if(replicaInheritsMesh(rep,mesh)){
+        rep.localBoundsMin=[mn[0],mn[1],mn[2]];rep.localBoundsMax=[mx[0],mx[1],mx[2]];
         const rbox=transformedBox(localMeshBox(mesh),rep.frameWorld||objectWorld(rep.hashId));
         rep.boundsMin=rbox.min;rep.boundsMax=rbox.max;
       }
-      if(scene?.meshes?.includes(mesh))updateSceneBounds();
+      if(scene?.meshes?.includes(mesh)){updateSceneBounds();if(navigationScene?.scene===scene)navigationScene.ready=false;if(renderer)retireOrderedReplicas(renderer);}
     }
     async function computeFastPatchNormals(gpu,mesh,lod,current=()=>true,applyBounds=current){
       if(lod.useAnalyticNormals)return true;
@@ -78211,7 +78297,7 @@ state.pending = false; }
             mesh.renderIndices=aliases;mesh.normals=packed;mesh.normalCount=count;mesh.edgeCounts[5]=count;
             if(applyBounds())applyFastPatchExactBounds(mesh,mn,mx);
             meshRenderGroups(gpu,mesh);
-            for(const rep of scene?.meshes||[])if(rep.replicaSource===mesh){
+            for(const rep of scene?.meshes||[])if(replicaInheritsMesh(rep,mesh)){
               rep.renderIndices=aliases;rep.normals=packed;rep.normalCount=count;rep.edgeCounts[5]=count;
               meshRenderGroups(gpu,rep);
             }
@@ -78355,6 +78441,7 @@ state.pending = false; }
     function syncFastPatchLodScene(gpu,triChanged,hasReplicas){
       if(!gpu||!scene)return;
       if(gpu.geometryBundles?.scene===scene)gpu.geometryBundles=null;
+      if(navigationScene?.scene===scene)navigationScene.ready=false;
       retireOrderedReplicas(gpu);
       retireNavigationAtlas(gpu);
       if(gpu.surfaceScene===scene){gpu.surfaceScene=null;gpu.surfaceKey=null;}
@@ -78404,7 +78491,7 @@ state.pending = false; }
         for(const slot of gpu.pickPool||[]){const v=slot.groups.get(mesh);if(v){releaseGPU(v.params);slot.groups.delete(mesh);}}
         if(gpu.vertexSnap?.params?.has(mesh)){releaseGPU(gpu.vertexSnap.params.get(mesh));gpu.vertexSnap.params.delete(mesh);}
         if(!deferSceneSync&&!splineLoadBatch){
-          syncFastPatchLodScene(gpu,prevTri!==lod.triangleCount,scene.meshes.some(r=>r.replicaSource===mesh));
+          syncFastPatchLodScene(gpu,prevTri!==lod.triangleCount,scene.meshes.some(r=>replicaInheritsMesh(r,mesh)));
         }
       }
     }
@@ -80988,7 +81075,7 @@ return splinePipelinePromise;
         normal = FM.unit(inverseView([0, 0, 1])),
         q = pointerWorld({ clientX: x, clientY: y }, p, normal);
       if (q && quantize && (authoring || grid)) {
-        const step = quantStepForView();
+        const step = quantStepForView(q);
         for (let k = 0; k < 3; k++) q[k] = Math.round(q[k] / step) * step;
       }
       return q && FM.point(FM.inv(world), q);
@@ -81478,7 +81565,7 @@ return splinePipelinePromise;
       if (!scene) return point;
       if (!gizmo && !snapping) {
         if (!quantize || !point) return point;
-        const world = FM.point(objectWorld(hash), point), step = quantStepForView();
+        const world = FM.point(objectWorld(hash), point), step = quantStepForView(world);
         return FM.point(FM.inv(objectWorld(hash)), world.map(v => Math.round(v / step) * step));
       }
       let best = null, dist = 10;
@@ -81516,7 +81603,7 @@ return splinePipelinePromise;
       if (!point) return null;
       if (quantize || snapping && frameViewKind(viewIndex)) {
         let world = FM.point(objectWorld(hash), point);
-        const step = quantStepForView();
+        const step = quantStepForView(world);
         if (frameViewKind(viewIndex) && snapping) {
           for (const axis of [inverseView([1, 0, 0]), inverseView([0, 1, 0])])
             world = FM.add(world,

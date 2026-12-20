@@ -469,6 +469,7 @@ add_executable(frame_tests
     src/tests/main_tests.cpp
     src/tests/core_coverage_combinations.cpp
     src/tests/surface_coverage.cpp
+    src/app_frame/viewport_bounds.cpp
 )
 target_compile_options(frame_tests PRIVATE /bigobj)
 target_link_libraries(frame_tests PRIVATE

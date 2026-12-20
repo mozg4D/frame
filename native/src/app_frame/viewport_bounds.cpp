@@ -309,6 +309,7 @@ void appendProjectedBoundsFlashBox(Vec3d lo,
     };
     const u32 col   = packRgba8(0xFFu, 0xDAu, 0x00u, alphaByte); // Exact index.html #ffda00
     const f32 thick = std::max(1.0f, 1.0f * uiScale);
+    const size_t beforeLines = out.lines.size();
 
     for (const auto& e : kEdges) {
         const ClipPt& p = corners[e[0]];
@@ -337,6 +338,96 @@ void appendProjectedBoundsFlashBox(Vec3d lo,
         const Vec2f p1 = toPx(tHi);
         if (std::isfinite(p0.x) && std::isfinite(p0.y) && std::isfinite(p1.x) && std::isfinite(p1.y)) {
             out.lines.push_back({p0, p1, thick, col});
+        }
+    }
+
+    if (out.lines.size() == beforeLines) {
+        bool allFinite = true;
+        f64 cp[8][6]{};
+        for (u32 i = 0u; i < 8u; ++i) {
+            const ClipPt& c = corners[i];
+            if (!std::isfinite(c.x) || !std::isfinite(c.y) || !std::isfinite(c.z) || !std::isfinite(c.w)) {
+                allFinite = false;
+                break;
+            }
+            evalPlanes(c, cp[i]);
+        }
+        bool rejected = !allFinite;
+        for (int k = 0; !rejected && k < 6; ++k) {
+            bool allOut = true;
+            for (u32 i = 0u; i < 8u; ++i) {
+                if (cp[i][k] >= 0.0) { allOut = false; break; }
+            }
+            if (allOut) rejected = true;
+        }
+        if (!rejected) {
+            bool intersects = false;
+            constexpr u32 kFaces[6][4] = {
+                {0,1,3,2},{4,5,7,6},{0,1,5,4},{2,3,7,6},{0,2,6,4},{1,3,7,5}
+            };
+            for (const auto& face : kFaces) {
+                ClipPt poly[16]{};
+                ClipPt next[16]{};
+                int count = 4;
+                for (int i = 0; i < 4; ++i) poly[i] = corners[face[i]];
+                for (int k = 0; k < 6 && count > 0; ++k) {
+                    int nextCount = 0;
+                    for (int i = 0; i < count; ++i) {
+                        const ClipPt& a = poly[i];
+                        const ClipPt& b = poly[(i + 1) % count];
+                        f64 pa[6]{}, pb[6]{};
+                        evalPlanes(a, pa);
+                        evalPlanes(b, pb);
+                        const f64 da = pa[k];
+                        const f64 db = pb[k];
+                        if (da >= 0.0 && nextCount < 16) next[nextCount++] = a;
+                        if ((da >= 0.0) != (db >= 0.0) && nextCount < 16) {
+                            const f64 t = da / (da - db);
+                            next[nextCount++] = {
+                                a.x + (b.x - a.x) * t,
+                                a.y + (b.y - a.y) * t,
+                                a.z + (b.z - a.z) * t,
+                                a.w + (b.w - a.w) * t
+                            };
+                        }
+                    }
+                    count = nextCount;
+                    for (int i = 0; i < count; ++i) poly[i] = next[i];
+                }
+                if (count >= 3) { intersects = true; break; }
+            }
+            if (!intersects) {
+                const ClipPt& v0 = corners[0];
+                const Vec3d e0{corners[1].x - v0.x, corners[1].y - v0.y, corners[1].z - v0.z};
+                const Vec3d e1{corners[2].x - v0.x, corners[2].y - v0.y, corners[2].z - v0.z};
+                const Vec3d e2{corners[4].x - v0.x, corners[4].y - v0.y, corners[4].z - v0.z};
+                const Vec3d d{-v0.x, -v0.y, 0.5 * (nearP + farP) - v0.z};
+                auto det3 = [](Vec3d a, Vec3d b, Vec3d c) {
+                    return a.x * (b.y * c.z - b.z * c.y)
+                         - b.x * (a.y * c.z - a.z * c.y)
+                         + c.x * (a.y * b.z - a.z * b.y);
+                };
+                const f64 det = det3(e0, e1, e2);
+                if (std::abs(det) > 1e-30) {
+                    const f64 uC = det3(d, e1, e2) / det;
+                    const f64 vC = det3(e0, d, e2) / det;
+                    const f64 wC = det3(e0, e1, d) / det;
+                    if (uC >= 0.0 && uC <= 1.0 && vC >= 0.0 && vC <= 1.0 && wC >= 0.0 && wC <= 1.0) {
+                        intersects = true;
+                    }
+                }
+            }
+            if (intersects) {
+                const f32 inset = std::max(1.0f, 1.0f * uiScale);
+                const f32 x0 = paneRectPx.x + inset;
+                const f32 y0 = paneRectPx.y + inset;
+                const f32 x1 = std::max(x0, paneRectPx.z - inset);
+                const f32 y1 = std::max(y0, paneRectPx.w - inset);
+                out.lines.push_back({{x0, y0}, {x1, y0}, thick, col});
+                out.lines.push_back({{x1, y0}, {x1, y1}, thick, col});
+                out.lines.push_back({{x1, y1}, {x0, y1}, thick, col});
+                out.lines.push_back({{x0, y1}, {x0, y0}, thick, col});
+            }
         }
     }
 }

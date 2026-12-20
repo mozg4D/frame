@@ -304,14 +304,16 @@ void TransformGizmo::recordOrthoQuantStep(const ViewportCamera& cam, u32 viewH, 
     }
 }
 
-f64 TransformGizmo::computeQuantStep(const ViewportCamera& cam, u32 viewH) const {
+f64 TransformGizmo::computeQuantStep(const ViewportCamera& cam, u32 viewH, std::optional<Vec3d> pivotWorld) const {
     if (cam.isOrtho()) {
         return computeOrthoGridMinorStep(cam, viewH, dpiScale_);
     }
-    if (hasLastOrthoQuantStep_ && std::isfinite(lastOrthoQuantStep_) && lastOrthoQuantStep_ > 0.0) {
-        return lastOrthoQuantStep_;
-    }
-    return 1.0 / std::max(displayUnitScale_, 1e-9);
+    const Vec3d refPivot = pivotWorld.value_or(dragging_ ? startPivotWorld_ : cam.targetWorld());
+    const f64 dist = std::max(length(refPivot - cam.positionWorld()), 1e-12);
+    const f64 hCss = std::max(static_cast<f64>(std::max(viewH, 1u)) / static_cast<f64>(std::max(dpiScale_, 0.5f)), 1.0);
+    const f64 pixelCss = std::max((2.0 * dist * std::tan(static_cast<f64>(cam.fovYRad()) * 0.5)) / hCss, 1e-30);
+    const f64 major = std::pow(10.0, std::ceil(std::log10(120.0 * pixelCss)));
+    return major * 0.1;
 }
 
 f64 TransformGizmo::computeAdaptiveStep(const ViewportCamera& cam) {
@@ -1069,7 +1071,7 @@ bool TransformGizmo::computeWorldDelta(const ViewportCamera& cam,
     Vec3d rayO{}, rayD{};
     effCam.screenToWorldRay(mouseX, mouseY, effViewW, effViewH, rayO, rayD);
 
-    const f64 qStep = computeQuantStep(effCam, effViewH);
+    const f64 qStep = computeQuantStep(effCam, effViewH, startPivotWorld_);
     const f64 gStep = effCam.isOrtho() ? qStep : computeSnapGuideStep(startPivotWorld_, effCam, effViewH);
     const f32 snapTolPx = 10.0f * std::max(startUiScale_, 0.5f);
 
