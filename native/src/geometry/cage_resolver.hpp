@@ -126,6 +126,18 @@ bool resolveCage(const SplineCageData& cage,
                  ResolveResult& outResult,
                  std::string* outError = nullptr);
 
+// Shared sweep-line even-odd nesting matching index.html nestPlanarRegions().
+struct PlanarNestRegion {
+    u32 component = 0u;
+    std::vector<Vec2d> poly;
+    f64 area = 0.0;
+    i32 parent = -1;
+};
+
+void nestPlanarRegions(std::vector<PlanarNestRegion>& regions,
+                       std::vector<std::vector<u32>>& outChildren,
+                       f64 eps);
+
 // Convenience wrapper returning just the oriented SplineCell list for native callers.
 std::vector<SplineCell> resolveCageCells(const SplineCageData& cage);
 

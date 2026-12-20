@@ -8,7 +8,10 @@ import {extractScript} from './source-extract.mjs';
 import * as splineRef from './reference/spline_sampling.mjs';
 import {buildReferenceSplinePrimitive} from './reference/spline_primitives.mjs';
 import {createCageResolverOracle} from './reference/cage_resolver.mjs';
+import {createSplineOutlineOracle} from './reference/spline_outline.mjs';
+import {createSplineGeneratorsOracle} from './reference/spline_generators.mjs';
 import {loadActualBrowserFrameWasmCore} from './wasm-browser-core.mjs';
+import {createHash} from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
@@ -1869,11 +1872,9 @@ async function main() {
                 'native/src/geometry/pwa_cage.cpp',
                 'native/src/geometry/pwa_cage.js',
                 'native/cmake/pack_cage.py',
+                'native/cmake/PwaCage.cmake',
             ]) {
-                const txt = fs.readFileSync(path.join(ROOT, rel), 'utf8');
-                for (const tok of ["'cad-plan'", '"cad-plan"', 'buildPwaCadPlan', 'desktopPatchBuffers']) {
-                    assert.ok(!txt.includes(tok), `Retired token ${tok} must be absent from ${rel}`);
-                }
+                assert.ok(!fs.existsSync(path.join(ROOT, rel)), `Retired QuickJS file ${rel} must not exist`);
             }
         } finally {
             globalThis.frameWasm = prevWasm;
@@ -2250,16 +2251,227 @@ async function main() {
         }
 
         // Source hygiene for retired spline primitive & cage resolver symbols
-        for (const sym of ['function fitPulleyFlank(', 'function resolvePinchedFans(', 'createFrameCageCells', 'extractCells:']) {
+        for (const sym of ['function fitPulleyFlank(', 'function resolvePinchedFans(', 'createFrameCageCells', 'extractCells:',
+            'const ConstructedSurface=', 'function nestPlanarRegions(', 'function extrusionMesh(', 'function directExtrusions(',
+            'function profileNormal(', 'function sweepFields(', 'function refinePlanarOffsetFixedCubics(']) {
             assert.ok(!HTML.includes(sym), `Retired symbol ${sym} must not remain in index.html`);
         }
-        for (const rel of ['native/src/geometry/pwa_cage.hpp', 'native/src/geometry/pwa_cage.cpp', 'native/src/geometry/pwa_cage.js']) {
+        for (const rel of ['native/src/geometry/pwa_cage.hpp', 'native/src/geometry/pwa_cage.cpp', 'native/src/geometry/pwa_cage.js',
+            'native/cmake/pack_cage.py', 'native/cmake/PwaCage.cmake']) {
+            assert.ok(!fs.existsSync(path.join(ROOT, rel)), `Retired QuickJS file ${rel} must not exist`);
+        }
+        for (const rel of ['native/CMakeLists.txt', 'native/tests/CMakeLists.txt', 'native/cmake/CoreId.cmake']) {
             const txt = fs.readFileSync(path.join(ROOT, rel), 'utf8');
-            assert.ok(!txt.includes('buildPwaProfile'), `Retired buildPwaProfile must not remain in ${rel}`);
+            for (const tok of ['quickjs', 'PwaCage', 'pack_cage', 'pwa_cage']) {
+                assert.ok(!txt.includes(tok), `Retired token ${tok} must not remain in ${rel}`);
+            }
         }
 
         assert.ok(browserCore.diagnostics().stats.cageResolves >= resolveCases.length, 'browser cageResolves stat incremented');
         results.push({ name: 'Cage Resolver (14 cases + rings)', jsMs: jsResMs, wasmMs: wasmResMs });
+    }
+
+    // =========================================================================
+    // 21. Spline Cubic Fit & Planar Outline (exact 20/20 SHA-256 + LRU eviction)
+    // =========================================================================
+    {
+        const browserCore = await loadActualBrowserFrameWasmCore();
+        const outlineOracle = createSplineOutlineOracle();
+        const FitRef = outlineOracle.FrameCubicFit;
+        const OutRef = outlineOracle.FrameOutline;
+        let jsMs = 0, wasmMs = 0;
+
+        // 2D & 3D cubic fit parity <= 1e-12
+        {
+            const arc2 = [[0, 0], [0, 5.522847498307936], [4.477152501692064, 10], [10, 10]];
+            const s2 = FitRef.gauss.map(([u, w]) => {
+                const s = 1 - u;
+                return { p: [0, 1].map(k => s*s*s*arc2[0][k] + 3*s*s*u*arc2[1][k] + 3*s*u*u*arc2[2][k] + u*u*u*arc2[3][k]), t: u, w };
+            });
+            const exp2 = FitRef.fit(arc2[0], arc2[3], [0, 1], [1, 0], s2.map(x => ({ ...x })), { iterations: 6 });
+            const got2 = core.cubicFit(arc2[0], arc2[3], [0, 1], [1, 0], s2.map(x => ({ ...x })), { iterations: 6 });
+            for (let k = 0; k < 4; k++) for (let d = 0; d < 2; d++) {
+                assert.ok(Math.abs(got2.cp[k][d] - exp2.cp[k][d]) <= 1e-12, `2D cubicFit cp[${k}][${d}] delta`);
+            }
+            assert.ok(Math.abs(got2.maxError - exp2.maxError) <= 1e-12, '2D cubicFit maxError');
+
+            const arc3 = [[0, 0, 0], [2, 6, 3], [8, 9, -2], [12, 4, 5]];
+            const s3 = FitRef.gauss.map(([u, w]) => {
+                const s = 1 - u;
+                return { p: [0, 1, 2].map(k => s*s*s*arc3[0][k] + 3*s*s*u*arc3[1][k] + 3*s*u*u*arc3[2][k] + u*u*u*arc3[3][k]), t: u, w };
+            });
+            const exp3 = FitRef.fit(arc3[0], arc3[3], [2, 6, 3].map(v => v / 7), [4, -5, 7].map(v => v / Math.hypot(4, -5, 7)), s3.map(x => ({ ...x })), { iterations: 6, seed: [5, 5] });
+            const got3 = core.cubicFit(arc3[0], arc3[3], [2, 6, 3].map(v => v / 7), [4, -5, 7].map(v => v / Math.hypot(4, -5, 7)), s3.map(x => ({ ...x })), { iterations: 6, seed: [5, 5] });
+            for (let k = 0; k < 4; k++) for (let d = 0; d < 3; d++) {
+                assert.ok(Math.abs(got3.cp[k][d] - exp3.cp[k][d]) <= 1e-12, `3D cubicFit cp[${k}][${d}] delta`);
+            }
+            assert.ok(Math.abs(got3.rmsError - exp3.rmsError) <= 1e-12, '3D cubicFit rmsError');
+        }
+
+        // Edge cases: hole polygon, self-intersecting / figure-8 arrangement, open ribbon, LRU eviction
+        {
+            const sq = (x0, y0, x1, y1, pfx, rev = false) => {
+                const pts = rev
+                    ? [[x0, y0], [x0, y1], [x1, y1], [x1, y0]]
+                    : [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+                return { closed: true, curves: pts.map((a, i) => {
+                    const b = pts[(i + 1) % 4];
+                    return { id: pfx + i, cp: [a, a, b, b], soft: false };
+                }) };
+            };
+            const holePaths = [sq(0, 0, 20, 20, 'o', false), sq(5, 5, 15, 15, 'i', true)];
+            const expH = OutRef.offset(OutRef.prepare(holePaths), -1);
+            const prepH = browserCore.outlinePrepare(holePaths);
+            const gotH = browserCore.outlineOffset(prepH, -1);
+            assert.equal(gotH.loops.length, expH.loops.length, 'hole offset loop count');
+            for (let i = 0; i < expH.loops.length; i++) {
+                assert.ok(Math.abs(gotH.loops[i].area - expH.loops[i].area) <= 1e-9, `hole loop[${i}] area`);
+            }
+            const ribbonPaths = [{ closed: false, curves: [{ id: 'r0', cp: [[0, 0], [5, 0], [10, 4], [20, 4]], soft: true }] }];
+            const expR = OutRef.offset(OutRef.prepare(ribbonPaths), 1.5);
+            const prepR = core.outlinePrepare(ribbonPaths);
+            const gotR = core.outlineOffset(prepR, 1.5);
+            assert.equal(gotR.loops.length, expR.loops.length, 'open ribbon offset loop count');
+            const fig8 = [{ p: [[0, 0], [10, 10], [10, 0], [0, 10]], traces: [0, 1, 2, 3].map(id => ({ id, kind: 'source', t0: 0, t1: 1 })) }];
+            const expA = OutRef.arrangement(fig8, 'evenodd', {});
+            const gotA = core.outlineArrangement(fig8, 'evenodd', {});
+            assert.equal(gotA.length, expA.length, 'figure-8 arrangement loop count');
+            // LRU eviction (> 8 handles) triggers transparent re-prepare
+            const handles = [];
+            for (let i = 0; i < 10; i++) handles.push(core.outlinePrepare([sq(0, 0, 10 + i, 10 + i, 'l')]));
+            const recovered = core.outlineOffset(handles[0], -1);
+            assert.equal(recovered.loops.length, 1, 'evicted outline handle transparently re-prepares');
+            assert.ok(Math.abs(recovered.loops[0].area - 64) <= 1e-9, 'evicted outline offset area exact');
+            for (const h of handles) core.outlineFree(h);
+            core.outlineFree(prepH); core.outlineFree(prepR);
+        }
+
+        // Exact 20/20 SHA-256 verification against tests/outline-reference.json via frame-geometry-kernel
+        {
+            const ref = JSON.parse(fs.readFileSync(path.join(ROOT, 'tests/outline-reference.json'), 'utf8'));
+            const inputs = JSON.parse(fs.readFileSync(path.join(ROOT, 'tests/scenes/outline-inputs.json'), 'utf8')).inputs;
+            const splineKernelFactory = Function('return(' + extractScript(HTML, 'frame-spline-kernel') + ')')();
+            const Kinst = splineKernelFactory(Number);
+            Kinst.attachWasm(browserCore);
+            const Ginst = Function('K', 'return(' + extractScript(HTML, 'frame-geometry-kernel') + ')(K)')(Kinst);
+            const sha256 = (s) => createHash('sha256').update(s).digest('hex');
+            let matched = 0, lastText = null, d = null, ids = null, prepared = null;
+            const beforeOut = browserCore.diagnostics().stats.splineOutlines;
+            for (const entry of ref.entries) {
+                if (lastText !== entry.text) {
+                    lastText = entry.text;
+                    d = inputs[lastText];
+                    assert.ok(d, `Missing outline input fixture ${lastText}`);
+                    ids = Object.keys(d.segments);
+                    prepared = Ginst.prepareOutline(d, ids);
+                }
+                const t0 = performance.now();
+                const res = Ginst.outline(d, ids, { distance: entry.distance, prepared });
+                wasmMs += performance.now() - t0;
+                const hash = sha256(JSON.stringify(res.data));
+                assert.equal(hash, entry.sha256, `Outline SHA-256 mismatch for "${entry.text}" (${entry.distance} mm)`);
+                assert.equal(Object.keys(res.data.vertices).length, entry.vertices, `Outline vertex count for "${entry.text}" (${entry.distance} mm)`);
+                assert.equal(Object.keys(res.data.segments).length, entry.segments, `Outline segment count for "${entry.text}" (${entry.distance} mm)`);
+                matched++;
+            }
+            assert.equal(matched, 20, 'All 20 outline-reference.json hashes matched');
+            assert.ok(browserCore.diagnostics().stats.splineOutlines > beforeOut, 'browserCore splineOutlines stat incremented');
+            if (process.argv.includes('--verbose')) console.log(`Outline 20/20 SHA-256 exact match in ${wasmMs.toFixed(1)} ms`);
+        }
+        results.push({ name: 'CubicFit + Outline (20/20 SHA-256)', jsMs, wasmMs });
+    }
+
+    // =========================================================================
+    // 22. Spline Generators (Extrude/Lathe/Sweep/Direct/Ordered/Reuse/Merge)
+    // =========================================================================
+    {
+        const browserCore = await loadActualBrowserFrameWasmCore();
+        const loader = await loadFrameWasm(WASM_BYTES);
+        const K = Function('return(' + extractScript(HTML, 'frame-spline-kernel') + ')')()(Number);
+        K.attachWasm(core);
+        const genOracle = createSplineGeneratorsOracle({ wasmCore: core });
+        const sq = K.primitive('square', { 'side 1': 20, 'side 2': 10 });
+        const circ = K.primitive('circle', { diameter: 20 });
+        const poly = K.primitive('polyhedron', { diameter: 20, faces: 6 });
+        const helix = K.primitive('helix', { 'start diameter': 20, 'end diameter': 20, turns: 1, pitch: 10 });
+        const ring = K.primitive('circle', { diameter: 10 });
+        const openArc = (() => {
+            const d = K.createSplineData({ angle: 10 });
+            const q = K.addSplineSequence(d, false);
+            const a = K.addSplineVertex(d, [0, 0, 0]), b = K.addSplineVertex(d, [10, 0, 0]), c = K.addSplineVertex(d, [15, 10, 0]);
+            K.addSplineSegment(d, q, a, b, [3, 0, 0], [-3, 0, 0]);
+            K.addSplineSegment(d, q, b, c, [2, 3, 0], [-1, -3, 0]);
+            return d;
+        })();
+        const translatedAxis = [1,0,0,0, 0,1,0,0, 0,0,1,0, 25,0,0,1];
+        const genCases = [
+            ['extrude-contour-neg', 'extrude', [sq], { offset: -20 }, null, false],
+            ['extrude-open-cap', 'extrude', [circ], { offset: 20, 'end cap': false }, null, false],
+            ['extrude-fillet-round', 'extrude', [sq], { offset: 40, 'start fillet': 4, 'start fillet type': 'round', 'end fillet': 3 }, null, false],
+            ['extrude-open-profile', 'extrude', [openArc], { offset: 15 }, null, false],
+            ['extrude-multi-merge', 'extrude', [circ, sq], { offset: 20 }, null, false],
+            ['extrude-direct-single', 'extrude', [sq], { offset: 20 }, null, true],
+            ['extrude-direct-multi', 'extrude', [circ, sq], { offset: 20 }, null, true],
+            ['lathe-90-flat', 'lathe', [sq], { angle: 90 }, null, false],
+            ['lathe-360-circle', 'lathe', [circ], { angle: 360 }, null, false],
+            ['lathe-180-helix-axis', 'lathe', [helix], { angle: 180 }, translatedAxis, false],
+            ['lathe-multi', 'lathe', [circ, ring], { angle: 180 }, null, false],
+            ['sweep-tangent', 'sweep', [circ, helix], { movement: 'tangent' }, null, false],
+            ['sweep-tangent-swap', 'sweep', [helix, circ], { movement: 'tangent' }, null, false],
+            ['sweep-parallel', 'sweep', [sq, helix], { movement: 'parallel' }, null, false],
+            ['sweep-poly-helix', 'sweep', [poly, helix], { movement: 'tangent' }, null, false],
+        ];
+        const compareCages = (got, exp, label) => {
+            const gv = Object.values(got.vertices), ev = Object.values(exp.vertices);
+            assert.equal(gv.length, ev.length, `${label} vertex count`);
+            const gs = Object.values(got.segments), es = Object.values(exp.segments);
+            assert.equal(gs.length, es.length, `${label} segment count`);
+            let maxD = 0;
+            for (let i = 0; i < gv.length; i++) for (let k = 0; k < 3; k++) maxD = Math.max(maxD, Math.abs(gv[i][k] - ev[i][k]));
+            for (let i = 0; i < gs.length; i++) for (const hk of ['ha', 'hb']) for (let k = 0; k < 3; k++) maxD = Math.max(maxD, Math.abs(gs[i][hk][k] - es[i][hk][k]));
+            assert.ok(maxD <= 1e-10, `${label} max cage delta ${maxD} > 1e-10`);
+        };
+        let jsMs = 0, wasmMs = 0;
+        const beforeGen = browserCore.diagnostics().stats.splineGenerators;
+        for (const [label, type, inputs, params, axis, direct] of genCases) {
+            const t0 = performance.now();
+            const exp = genOracle.generate(type, inputs, params, axis, direct);
+            jsMs += performance.now() - t0;
+            const t1 = performance.now();
+            const gotCore = core.generateSplineCage(type, inputs, params, axis, direct);
+            wasmMs += performance.now() - t1;
+            const gotLoader = loader.generateSplineCage(type, inputs, params, axis, direct);
+            const gotBrowser = browserCore.generateSplineCage(type, inputs, params, axis, direct);
+            compareCages(gotCore.data, exp.data, `gen core ${label}`);
+            compareCages(gotLoader.data, exp.data, `gen loader ${label}`);
+            compareCages(gotBrowser.data, exp.data, `gen browser ${label}`);
+            if (direct) {
+                assert.equal(gotCore.surface.indices.length, exp.surface.indices.length, `${label} direct indices len`);
+                assert.equal(gotCore.surface.vertices.length, exp.surface.vertices.length, `${label} direct vertices len`);
+            }
+        }
+        // planarExtrusion / orderedExtrusion / reusePlanarExtrusion + eviction
+        {
+            const pRes = core.planarExtrusion(sq, { offset: 25 });
+            assert.ok(pRes && pRes.profileToken > 0 && pRes.surface.indices.length === 36, 'planarExtrusion square');
+            const reused = core.reusePlanarExtrusion(pRes.profileToken, { offset: -15 });
+            assert.ok(reused && reused.surface.report.profileReused === true && reused.surface.indices.length === 36, 'reusePlanarExtrusion');
+            core.extrusionPlanFree(pRes.profileToken);
+            assert.equal(core.reusePlanarExtrusion(pRes.profileToken, { offset: 10 }), null, 'freed extrusion plan returns null');
+            const oRes = core.orderedExtrusion(sq, { offset: 12 });
+            assert.ok(oRes && oRes.parameters.length > 0 && oRes.surface.indices.length === 36, 'orderedExtrusion square');
+            core.extrusionPlanFree(oRes.profileToken);
+            // Multi-profile LRU reuse must preserve distinct cached plans without aliasing.
+            const lruSq = K.primitive('square', { 'side 1': 100, 'side 2': 100 });
+            const lruCirc = K.primitive('circle', { diameter: 100 });
+            core.generateSplineCage('extrude', [lruSq], { offset: -20 }, null, true);
+            core.generateSplineCage('extrude', [lruCirc], { offset: 20, 'end cap': false }, null, true);
+            const multiReuse = core.generateSplineCage('extrude', [lruCirc, lruSq], { offset: 20 }, null, true);
+            assert.equal(multiReuse.surface.indices.length, 152 * 3, 'multi-profile LRU reuse triangle count');
+            assert.equal(multiReuse.surface.vertices.length, 80 * 3, 'multi-profile LRU reuse vertex count');
+        }
+        assert.ok(browserCore.diagnostics().stats.splineGenerators >= beforeGen + genCases.length, 'browserCore splineGenerators stat incremented');
+        results.push({ name: 'Spline Generators (15 cases)', jsMs, wasmMs });
     }
 
     // =========================================================================
@@ -2317,6 +2529,7 @@ async function main() {
             }
             return { version: 2, approximation: { angle: 10 }, next: 10, vertices, segments, sequences, freeHandles: {} };
         })();
+        const memPlanarSq = core.splinePrimitive('square', { 'side 1': 20, 'side 2': 20 }, false);
         const runAllOnce = () => {
             core.buildChildPairBLAS(box.positions, [packed], [box.indices], [0], [box.indices.length]);
             core.buildTLAS(Float32Array.of(0, 1), Float32Array.of(0, 1), Float32Array.of(0, 1), Float32Array.of(1, 2), Float32Array.of(1, 2), Float32Array.of(1, 2), 2);
@@ -2355,6 +2568,27 @@ async function main() {
             core.splinePrimitive('pulley', { profile: 'GT2', teeth: 20, 'bore diameter': 5 }, false);
             core.resolveCage(memFpData);
             core.translatedRingCells(memRingData);
+            {
+                const a2 = [[0,0],[0,5.5228475],[4.4771525,10],[10,10]];
+                const s2 = [{p:[2,8],t:0.5,w:1}];
+                core.cubicFit(a2[0], a2[3], [0,1], [1,0], s2, { iterations: 4 });
+                const pO = core.outlinePrepare([{ closed: true, curves: [
+                    { id: 'a', cp: [[0,0],[0,0],[10,0],[10,0]], soft: false },
+                    { id: 'b', cp: [[10,0],[10,0],[10,10],[10,10]], soft: false },
+                    { id: 'c', cp: [[10,10],[10,10],[0,10],[0,10]], soft: false },
+                    { id: 'd', cp: [[0,10],[0,10],[0,0],[0,0]], soft: false },
+                ] }]);
+                core.outlineOffset(pO, -1);
+                core.outlineFree(pO);
+                core.outlineArrangement([{ p: [[0,0],[10,0],[10,10],[0,10]], traces: [0,1,2,3].map(id => ({ id, kind: 'source', t0: 0, t1: 1 })) }], 'positive', {});
+                const memEx = core.planarExtrusion(memPlanarSq, { offset: 10 });
+                assert.ok(memEx && memEx.profileToken > 0, 'memory stability planarExtrusion');
+                core.reusePlanarExtrusion(memEx.profileToken, { offset: -5 });
+                core.extrusionPlanFree(memEx.profileToken);
+                core.generateSplineCage('extrude', [memPlanarSq], { offset: 20, 'start fillet': 1, 'start fillet type': 'round' }, null, false);
+                core.generateSplineCage('lathe', [memPlanarSq], { angle: 180 }, null, false);
+                core.generateSplineCage('sweep', [memPlanarSq, memFpData], { movement: 'tangent' }, null, false);
+            }
         };
         for (let i = 0; i < 5; i++) runAllOnce();
         const memBefore = core.diagnostics().memoryBytes;

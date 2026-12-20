@@ -1481,31 +1481,22 @@ bool isOuterLoopFolded(const PlanarCapLoopData& loop) {
     return false;
 }
 
-bool buildPlanarCapTriangulation(const std::vector<PlanarCapLoopData>& loops,
-                                 const FastPatchCageInput& cage,
-                                 const FastPatchCellInput& fill,
-                                 PlanarCapResult& out,
-                                 bool& outTryCurvedFallback) {
-    out = {};
-    outTryCurvedFallback = false;
-    if (loops.empty() || loops[0].positions.size() < 3) {
-        outTryCurvedFallback = (loops.size() == 1 && !fill.loops.empty() && fill.loops[0].size() >= 2 && fill.loops[0].size() <= 5);
+bool triangulatePlanarLoopsCore(const std::vector<std::vector<Vec3d>>& loopPositions,
+                                const std::vector<std::vector<u32>>& loopVerts,
+                                std::vector<u32>& outFlatVerts,
+                                std::vector<Vec3d>& outFlatPos,
+                                std::vector<u32>& outLocalIndices,
+                                std::string* outError) {
+    outFlatVerts.clear();
+    outFlatPos.clear();
+    outLocalIndices.clear();
+    if (loopPositions.empty() || loopPositions.size() != loopVerts.size() || loopPositions[0].size() < 3 ||
+        loopPositions[0].size() != loopVerts[0].size()) {
+        if (outError) *outError = "SurfaceBuilder: planar contour has zero area";
         return false;
     }
 
-    if (loops.size() == 1 && loops[0].verts.size() == 4 && isClassifySurfaceCellFlat(cage, fill)) {
-        out.verts = loops[0].verts;
-        out.positions = loops[0].positions;
-        out.indices = {0u, 1u, 2u, 0u, 2u, 3u};
-        return true;
-    }
-
-    if (loops.size() == 1 && !fill.loops.empty() && fill.loops[0].size() <= 5 && isOuterLoopFolded(loops[0])) {
-        outTryCurvedFallback = (fill.loops[0].size() >= 2);
-        return false;
-    }
-
-    const auto& outerPos = loops[0].positions;
+    const auto& outerPos = loopPositions[0];
     const Vec3d& f0 = outerPos[0];
     Vec3d d{};
     for (size_t i = 0; i < outerPos.size(); ++i) {
@@ -1513,7 +1504,7 @@ bool buildPlanarCapTriangulation(const std::vector<PlanarCapLoopData>& loops,
         d = vadd(d, c);
     }
     if (!(vlen(d) > 0.0) || !vunit(d, d)) {
-        outTryCurvedFallback = (loops.size() == 1 && fill.loops[0].size() >= 2 && fill.loops[0].size() <= 5);
+        if (outError) *outError = "SurfaceBuilder: planar contour has zero area";
         return false;
     }
 
@@ -1528,33 +1519,39 @@ bool buildPlanarCapTriangulation(const std::vector<PlanarCapLoopData>& loops,
 
     f64 vScale = 1e-30;
     size_t totalPts = 0;
-    for (const auto& lp : loops) {
-        totalPts += lp.positions.size();
-        for (const auto& pt : lp.positions) {
+    for (size_t li = 0; li < loopPositions.size(); ++li) {
+        const auto& lp = loopPositions[li];
+        if (lp.size() != loopVerts[li].size()) {
+            if (outError) *outError = "SurfaceBuilder: invalid planar loop mapping";
+            return false;
+        }
+        totalPts += lp.size();
+        for (const auto& pt : lp) {
             vScale = std::max(vScale, vlen(vsub(pt, f0)));
         }
     }
 
-    std::vector<std::vector<Vec2dLocal>> yLoops(loops.size());
+    std::vector<std::vector<Vec2dLocal>> yLoops(loopPositions.size());
     std::vector<Vec2dLocal> xFlat;
     std::vector<u32> wFlat;
     std::vector<Vec3d> pFlat;
     xFlat.reserve(totalPts);
     wFlat.reserve(totalPts);
     pFlat.reserve(totalPts);
-    for (size_t li = 0; li < loops.size(); ++li) {
-        const auto& lp = loops[li];
+    for (size_t li = 0; li < loopPositions.size(); ++li) {
+        const auto& lp = loopPositions[li];
+        const auto& lv = loopVerts[li];
         auto& yl = yLoops[li];
-        yl.reserve(lp.positions.size());
-        for (size_t i = 0; i < lp.positions.size(); ++i) {
+        yl.reserve(lp.size());
+        for (size_t i = 0; i < lp.size(); ++i) {
             const Vec2dLocal pt{
-                (comp(lp.positions[i], mAxis) - comp(f0, mAxis)) / vScale,
-                M * (comp(lp.positions[i], gAxis) - comp(f0, gAxis)) / vScale,
+                (comp(lp[i], mAxis) - comp(f0, mAxis)) / vScale,
+                M * (comp(lp[i], gAxis) - comp(f0, gAxis)) / vScale,
             };
             yl.push_back(pt);
             xFlat.push_back(pt);
-            wFlat.push_back(lp.verts[i]);
-            pFlat.push_back(lp.positions[i]);
+            wFlat.push_back(lv[i]);
+            pFlat.push_back(lp[i]);
         }
     }
 
@@ -1700,7 +1697,7 @@ bool buildPlanarCapTriangulation(const std::vector<PlanarCapLoopData>& loops,
             }
         }
         if (found == E.size()) {
-            outTryCurvedFallback = (loops.size() == 1 && fill.loops[0].size() >= 2 && fill.loops[0].size() <= 5);
+            if (outError) *outError = "SurfaceBuilder: missing planar boundary chord";
             return false;
         }
         const auto sTri = E[found];
@@ -1733,7 +1730,7 @@ bool buildPlanarCapTriangulation(const std::vector<PlanarCapLoopData>& loops,
     for (const auto& tri : E) {
         const f64 s = signedTri(tri[0], tri[1], tri[2]);
         if (!std::isfinite(s) || s == 0.0) {
-            outTryCurvedFallback = (loops.size() == 1 && fill.loops[0].size() >= 2 && fill.loops[0].size() <= 5);
+            if (outError) *outError = "SurfaceBuilder: degenerate planar triangle";
             return false;
         }
         triArea += std::abs(s) * 0.5;
@@ -1776,18 +1773,57 @@ bool buildPlanarCapTriangulation(const std::vector<PlanarCapLoopData>& loops,
         }
     }
     if (!valid) {
-        outTryCurvedFallback = (loops.size() == 1 && fill.loops[0].size() >= 2 && fill.loops[0].size() <= 5);
+        if (outError) *outError = "SurfaceBuilder: invalid or intersecting planar contours";
         return false;
     }
 
-    out.verts = std::move(wFlat);
-    out.positions = std::move(pFlat);
-    out.indices.reserve(E.size() * 3);
+    outFlatVerts = std::move(wFlat);
+    outFlatPos = std::move(pFlat);
+    outLocalIndices.reserve(E.size() * 3);
     for (auto tri : E) {
         if (signedTri(tri[0], tri[1], tri[2]) < 0.0) std::swap(tri[1], tri[2]);
-        out.indices.push_back(tri[0]);
-        out.indices.push_back(tri[1]);
-        out.indices.push_back(tri[2]);
+        outLocalIndices.push_back(tri[0]);
+        outLocalIndices.push_back(tri[1]);
+        outLocalIndices.push_back(tri[2]);
+    }
+    return true;
+}
+
+bool buildPlanarCapTriangulation(const std::vector<PlanarCapLoopData>& loops,
+                                 const FastPatchCageInput& cage,
+                                 const FastPatchCellInput& fill,
+                                 PlanarCapResult& out,
+                                 bool& outTryCurvedFallback) {
+    out = {};
+    outTryCurvedFallback = false;
+    if (loops.empty() || loops[0].positions.size() < 3) {
+        outTryCurvedFallback = (loops.size() == 1 && !fill.loops.empty() && fill.loops[0].size() >= 2 && fill.loops[0].size() <= 5);
+        return false;
+    }
+
+    if (loops.size() == 1 && loops[0].verts.size() == 4 && isClassifySurfaceCellFlat(cage, fill)) {
+        out.verts = loops[0].verts;
+        out.positions = loops[0].positions;
+        out.indices = {0u, 1u, 2u, 0u, 2u, 3u};
+        return true;
+    }
+
+    if (loops.size() == 1 && !fill.loops.empty() && fill.loops[0].size() <= 5 && isOuterLoopFolded(loops[0])) {
+        outTryCurvedFallback = (fill.loops[0].size() >= 2);
+        return false;
+    }
+
+    std::vector<std::vector<Vec3d>> loopPositions;
+    std::vector<std::vector<u32>> loopVerts;
+    loopPositions.reserve(loops.size());
+    loopVerts.reserve(loops.size());
+    for (const auto& lp : loops) {
+        loopPositions.push_back(lp.positions);
+        loopVerts.push_back(lp.verts);
+    }
+    if (!triangulatePlanarLoopsCore(loopPositions, loopVerts, out.verts, out.positions, out.indices, nullptr)) {
+        outTryCurvedFallback = (loops.size() == 1 && !fill.loops.empty() && fill.loops[0].size() >= 2 && fill.loops[0].size() <= 5);
+        return false;
     }
     return true;
 }
@@ -2393,6 +2429,24 @@ bool computeFastPatchSubdivKeyData(const FastPatchCageInput& cage,
         } else {
             outData.cellCodes[i] = 0u;
         }
+    }
+    return true;
+}
+
+bool triangulatePlanarLoops3D(const std::vector<std::vector<Vec3d>>& loopPositions,
+                              const std::vector<std::vector<u32>>& loopVertexIds,
+                              std::vector<u32>& outTriangleIndices,
+                              std::string* outError) {
+    outTriangleIndices.clear();
+    std::vector<u32> flatVerts;
+    std::vector<Vec3d> flatPos;
+    std::vector<u32> localIdx;
+    if (!triangulatePlanarLoopsCore(loopPositions, loopVertexIds, flatVerts, flatPos, localIdx, outError)) {
+        return false;
+    }
+    outTriangleIndices.reserve(localIdx.size());
+    for (u32 idx : localIdx) {
+        outTriangleIndices.push_back(flatVerts[idx]);
     }
     return true;
 }

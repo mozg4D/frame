@@ -66,6 +66,10 @@ bool buildRmfRibbonPlan(const SplineCageData& cage,
     input.fills.reserve(resolvedCells.size());
     for (const auto& cell : resolvedCells) {
         fast_patch::FastPatchCellInput f;
+        f.grid = cell.gridKind == 2u ? fast_patch::FastPatchGridKind::Lathe
+               : cell.gridKind == 1u ? fast_patch::FastPatchGridKind::Other
+                                     : fast_patch::FastPatchGridKind::None;
+        if (cell.hasPlanar) f.planar = cell.planar;
         f.loops.reserve(cell.loops.size());
         for (const auto& loop : cell.loops) {
             std::vector<fast_patch::FastPatchLoopRef> outLoop;

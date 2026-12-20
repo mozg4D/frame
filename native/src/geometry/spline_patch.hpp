@@ -95,6 +95,9 @@ struct SplineCellEdgeRef {
 
 struct SplineCell {
     std::vector<std::vector<SplineCellEdgeRef>> loops; // loops[0] = outer boundary, loops[1..] = holes
+    u8   gridKind = 0; // Transient generator metadata: 0 = None, 1 = Sweep/Other, 2 = Lathe
+    bool hasPlanar = false;
+    bool planar = false;
 };
 
 struct SplineCageData {

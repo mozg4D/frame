@@ -5,7 +5,7 @@ function(frame_core_identity)
     if(NOT CMAKE_SCRIPT_MODE_FILE)
         set(watch CONFIGURE_DEPENDS)
     endif()
-    set(inputs CMakeLists.txt cmake/CoreId.cmake cmake/PwaCage.cmake cmake/pack_cage.py cmake/pack_patch.py
+    set(inputs CMakeLists.txt cmake/CoreId.cmake cmake/pack_patch.py
         cmake/CompileSlang.cmake shaders/spline_rmf_ribbon.slang src/core_sources.cmake wasm/CMakeLists.txt)
     foreach(dir src/core src/scene src/geometry src/io src/editor wasm)
         file(GLOB_RECURSE files RELATIVE "${root}" ${watch}
