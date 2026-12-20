@@ -581,6 +581,7 @@ public:
     void setColor(EntityId id, u32 rgba8);
     void setEntityMaterial(EntityId id, u32 materialId);
     void setMeshIndex(EntityId id, u32 meshIndex, BoundingSphere4f localSphere);
+    void updateLocalSphere(EntityId id, BoundingSphere4f localSphere);
     void setVisible(EntityId id, bool visible);
     void setEnabled(EntityId id, bool enabled);
     void setSelected(EntityId id, bool selected);
@@ -837,6 +838,7 @@ public:
     };
     bool updateSplinePatchAutoLod(Vec3d cameraWorldPos, f64 fovYRad, f64 viewportHeightPx, bool isOrtho = false, f64 orthoHeight = 1.0);
     bool updateSplinePatchAutoLodViews(std::span<const AutoLodView> views);
+    bool restoreSplinePatchFullLod();
     bool stepSplinePhysics(f64 dtSec, std::vector<CanonicalMesh>& meshes, std::vector<u32>& outRebuiltMeshIndices,
                            const GpuSplinePatchFn& gpuPatchFn = {}, EntityId onlyEntity = EntityId::invalid());
 
@@ -1200,6 +1202,23 @@ private:
     u64             lastCadEvalTransformRev_= 0;
     bool            interactiveTransformActive_ = false;
     std::unordered_set<u32> pendingAutoLodEntities_;
+    struct CsgOperandSig {
+        u32   branchIndex = 0u;
+        u32   meshIndex   = kInvalidU32;
+        u32   materialId  = kInvalidU32;
+        Mat4d relWorld    = Mat4d::identity();
+    };
+    struct CsgEvalCacheEntry {
+        u64                        cadGenRev   = 0;
+        u64                        structRev   = 0;
+        u64                        matRev      = 0;
+        u8                         kind        = 0; // 1 = Boolean, 2 = Unite
+        u8                         boolOp      = 0;
+        cad::UniteParams           uniteParams{};
+        bool                       hadMesh     = false;
+        std::vector<CsgOperandSig> operands;
+    };
+    std::unordered_map<u32, CsgEvalCacheEntry> lastCsgEvalCache_;
 
     // Scene material & texture asset library
     std::vector<MaterialRecord>                   materials_;

@@ -357,6 +357,30 @@ bool SceneStore::updateSplinePatchAutoLodViews(std::span<const AutoLodView> view
     return changed;
 }
 
+bool SceneStore::restoreSplinePatchFullLod() {
+    if (splineData_.empty() && splinePatchParams_.empty()) return false;
+    bool changed = false;
+    for (auto& [raw, sd] : splineData_) {
+        if (!sd.isSurfacePatch || !sd.autoLod) continue;
+        if (!isAlive(EntityId{raw})) continue;
+        if (std::abs(sd.runtimeLodScale - 1.0f) > 0.05f) {
+            sd.runtimeLodScale = 1.0f;
+            pendingAutoLodEntities_.insert(raw);
+            changed = true;
+        }
+    }
+    for (auto& [raw, sp] : splinePatchParams_) {
+        if (!sp.autoLod) continue;
+        if (!isAlive(EntityId{raw})) continue;
+        if (std::abs(sp.runtimeLodScale - 1.0f) > 0.05f) {
+            sp.runtimeLodScale = 1.0f;
+            pendingAutoLodEntities_.insert(raw);
+            changed = true;
+        }
+    }
+    return changed;
+}
+
 // FrameSpline.generatorSources accepts direct profiles and instances.
 // Only a patch may expand a group reached through one of those instances.
 void SceneStore::collectSplineCagesInGenSpace(EntityId genId, EntityId childId,
@@ -447,19 +471,25 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
     outRebuiltMeshIndices.clear();
     if (!hasCadGenerators()) return false;
 
-    const bool fullCadDirty =
+    const bool genOrStructDirty =
         (lastCadEvalGenRev_ != cadGeneratorRevision_) ||
-        (lastCadEvalStructRev_ != structureRevision_) ||
-        ((!booleanParams_.empty() || !uniteParams_.empty()) && lastCadEvalTransformRev_ != transformRevision_);
+        (lastCadEvalStructRev_ != structureRevision_);
+    const bool transformOnlyCsgDirty =
+        !genOrStructDirty &&
+        (!booleanParams_.empty() || !uniteParams_.empty()) &&
+        (lastCadEvalTransformRev_ != transformRevision_);
     const bool hasLodDirty = !pendingAutoLodEntities_.empty();
-    if (!fullCadDirty && !hasLodDirty) return false;
+    if (!genOrStructDirty && !transformOnlyCsgDirty && !hasLodDirty) return false;
 
     std::unordered_set<u32> lodOnlyIds = std::move(pendingAutoLodEntities_);
     pendingAutoLodEntities_.clear();
 
-    if (fullCadDirty) {
+    if (genOrStructDirty) {
         lastCadEvalGenRev_       = cadGeneratorRevision_;
         lastCadEvalStructRev_    = structureRevision_;
+        lastCadEvalTransformRev_ = transformRevision_;
+        lastCsgEvalCache_.clear();
+    } else if (transformOnlyCsgDirty) {
         lastCadEvalTransformRev_ = transformRevision_;
     }
 
@@ -609,8 +639,8 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
         }
     };
 
-    // Fast path: Auto-LOD only changed a subset of independent SplinePatch entities (no CAD/Boolean/Plant rebuild!)
-    if (!fullCadDirty) {
+    // Fast path: Auto-LOD only changed a subset of independent SplinePatch entities (no full CAD/Plant rebuild!)
+    if (!genOrStructDirty) {
         for (u32 rawId : lodOnlyIds) {
             const EntityId id{rawId};
             if (!isAlive(id)) continue;
@@ -619,8 +649,13 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                 evaluateSplinePatchEntity(slot, id);
             }
         }
-        return !outRebuiltMeshIndices.empty();
-    }
+        if (!outRebuiltMeshIndices.empty() && transformOnlyCsgDirty) {
+            lastCsgEvalCache_.clear();
+        }
+        if (!transformOnlyCsgDirty) {
+            return !outRebuiltMeshIndices.empty();
+        }
+    } else {
 
     // Pass 0: Parametric Solids (Cube/Cylinder/Tube/Sphere/Capsule/Nut/Washer/Bolt), Parametric Splines, Plants & Morphs!
     for (u32 i = 0; i < n; ++i) {
@@ -933,28 +968,39 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
             assignGeneratedMesh(id, std::move(generated));
         }
     }
+    } // end if (genOrStructDirty)
 
     // Keep Surface Cloner mesh span fresh after Pass 0/1 potential reallocations of `meshes`!
     surfaceClonerMeshes_ = meshes;
 
-    // Helper: collects a child branch (including nested Extrude/Instance/Symmetry/Group/ParamSolid!) as one CanonicalMesh in owner space
-    auto collectChildBranchMesh = [&](EntityId genId, EntityId childId, CanonicalMesh& outBranch, u32& outBaseMat) -> bool {
-        const u32 gSlot = handles_.toDense(genId);
-        const Mat4d invGenW = Mat4d::inverseAffine(worldTransforms_[gSlot]);
-        std::vector<EvaluatedOccurrence> occs;
-        collectSubtreeMeshes(childId, Mat4d::identity(), EntityId::invalid(), kEntityVisible | kEntityEnabled, occs, 0, false, false, true);
-        if (occs.empty()) return false;
-        std::vector<mesh_edit::ConnectSource> srcs;
-        srcs.reserve(occs.size());
-        outBaseMat = occs[0].materialId;
-        for (const auto& o : occs) {
-            if (o.meshIndex < meshes.size() && !meshes[o.meshIndex].indices.empty()) {
-                srcs.push_back({&meshes[o.meshIndex], Mat4d::mulAffine(invGenW, o.world), o.materialId});
+    auto csgCacheMatches = [](const CsgEvalCacheEntry& a, const CsgEvalCacheEntry& b) -> bool {
+        if (a.cadGenRev != b.cadGenRev || a.structRev != b.structRev || a.matRev != b.matRev ||
+            a.kind != b.kind || a.boolOp != b.boolOp || a.hadMesh != b.hadMesh ||
+            a.operands.size() != b.operands.size()) {
+            return false;
+        }
+        if (a.kind == 2u) {
+            if (a.uniteParams.resolution != b.uniteParams.resolution ||
+                a.uniteParams.optimize != b.uniteParams.optimize ||
+                a.uniteParams.fast != b.uniteParams.fast ||
+                std::abs(a.uniteParams.smoothing - b.uniteParams.smoothing) > 1e-12) {
+                return false;
             }
         }
-        if (srcs.empty()) return false;
-        return mesh_edit::connectMeshes(srcs, outBranch);
+        for (size_t oi = 0; oi < a.operands.size(); ++oi) {
+            const auto& oa = a.operands[oi];
+            const auto& ob = b.operands[oi];
+            if (oa.branchIndex != ob.branchIndex || oa.meshIndex != ob.meshIndex || oa.materialId != ob.materialId) {
+                return false;
+            }
+            for (int k = 0; k < 16; ++k) {
+                if (std::abs(oa.relWorld.m[k] - ob.relWorld.m[k]) > 1e-9) return false;
+            }
+        }
+        return true;
     };
+
+    const size_t rebuiltBeforePass2 = outRebuiltMeshIndices.size();
 
     // Pass 2: CSG Boolean (supports nested occurrences!) & Volumetric Unite (SDF Dual Contouring!)
     for (u32 i = 0; i < n; ++i) {
@@ -964,14 +1010,50 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
         if (kinds_[i] == EntityKind::Boolean) {
             const BooleanParams* bp = booleanParams(id);
             if (!bp) continue;
+            const Mat4d invGenW = Mat4d::inverseAffine(worldTransforms_[i]);
+            struct BranchData {
+                std::vector<mesh_edit::ConnectSource> srcs;
+                u32 baseMat = kInvalidU32;
+            };
+            std::vector<BranchData> branches;
+            CsgEvalCacheEntry sig{};
+            sig.cadGenRev = cadGeneratorRevision_;
+            sig.structRev = structureRevision_;
+            sig.matRev    = materialRevision_;
+            sig.kind      = 1u;
+            sig.boolOp    = static_cast<u8>(bp->op);
+            sig.hadMesh   = (meshIndices_[i] != kInvalidU32);
+            for (EntityId child : childrenOf(id)) {
+                std::vector<EvaluatedOccurrence> occs;
+                collectSubtreeMeshes(child, Mat4d::identity(), EntityId::invalid(), kEntityVisible | kEntityEnabled, occs, 0, false, false, true);
+                if (occs.empty()) continue;
+                BranchData bd{};
+                bd.baseMat = occs[0].materialId;
+                bd.srcs.reserve(occs.size());
+                const u32 branchIdx = static_cast<u32>(branches.size());
+                for (const auto& o : occs) {
+                    if (o.meshIndex < meshes.size() && !meshes[o.meshIndex].indices.empty()) {
+                        const Mat4d relW = Mat4d::mulAffine(invGenW, o.world);
+                        bd.srcs.push_back({&meshes[o.meshIndex], relW, o.materialId});
+                        sig.operands.push_back({branchIdx, o.meshIndex, o.materialId, relW});
+                    }
+                }
+                if (!bd.srcs.empty()) branches.push_back(std::move(bd));
+            }
+            if (!genOrStructDirty) {
+                if (auto cit = lastCsgEvalCache_.find(id.raw); cit != lastCsgEvalCache_.end() && csgCacheMatches(cit->second, sig)) {
+                    continue;
+                }
+            }
             std::vector<CanonicalMesh> branchMeshes;
             std::vector<u32> branchMats;
-            for (EntityId child : childrenOf(id)) {
+            branchMeshes.reserve(branches.size());
+            branchMats.reserve(branches.size());
+            for (const auto& bd : branches) {
                 CanonicalMesh bm{};
-                u32 bmat = kInvalidU32;
-                if (collectChildBranchMesh(id, child, bm, bmat)) {
+                if (mesh_edit::connectMeshes(bd.srcs, bm)) {
                     branchMeshes.push_back(std::move(bm));
-                    branchMats.push_back(bmat);
+                    branchMats.push_back(bd.baseMat);
                 }
             }
             if (branchMeshes.size() >= 2) {
@@ -1015,9 +1097,13 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                 clearEntityError(id);
                 clearGeneratedMesh(id);
             }
+            sig.hadMesh = (meshIndices_[i] != kInvalidU32);
+            lastCsgEvalCache_[id.raw] = std::move(sig);
         } else if (kinds_[i] == EntityKind::Unite) {
             const cad::UniteParams* up = uniteParams(id);
             if (!up) continue;
+            cad::UniteParams evalUp = *up;
+            if (interactiveTransformActive_ && !evalUp.fast) evalUp.fast = true; // Live Fast preview during held drag!
             const Mat4d invGenW = Mat4d::inverseAffine(worldTransforms_[i]);
             std::vector<EvaluatedOccurrence> occs;
             for (EntityId child : childrenOf(id)) {
@@ -1025,14 +1111,26 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
             }
             std::vector<cad::UniteOperand> uOps;
             uOps.reserve(occs.size());
+            CsgEvalCacheEntry sig{};
+            sig.cadGenRev   = cadGeneratorRevision_;
+            sig.structRev   = structureRevision_;
+            sig.matRev      = materialRevision_;
+            sig.kind        = 2u;
+            sig.uniteParams = evalUp;
+            sig.hadMesh     = (meshIndices_[i] != kInvalidU32);
             for (const auto& o : occs) {
                 if (o.meshIndex < meshes.size() && !meshes[o.meshIndex].indices.empty()) {
-                    uOps.push_back({&meshes[o.meshIndex], Mat4d::mulAffine(invGenW, o.world), o.materialId});
+                    const Mat4d relW = Mat4d::mulAffine(invGenW, o.world);
+                    uOps.push_back({&meshes[o.meshIndex], relW, o.materialId});
+                    sig.operands.push_back({0u, o.meshIndex, o.materialId, relW});
+                }
+            }
+            if (!genOrStructDirty) {
+                if (auto cit = lastCsgEvalCache_.find(id.raw); cit != lastCsgEvalCache_.end() && csgCacheMatches(cit->second, sig)) {
+                    continue;
                 }
             }
             if (!uOps.empty()) {
-                cad::UniteParams evalUp = *up;
-                if (interactiveTransformActive_ && !evalUp.fast) evalUp.fast = true; // Live Fast preview during held drag!
                 CanonicalMesh cm{};
                 if (cad::computeMeshUnite(uOps, evalUp, cm, jobs)) {
                     clearEntityError(id);
@@ -1044,7 +1142,13 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
             } else {
                 clearGeneratedMesh(id);
             }
+            sig.hadMesh = (meshIndices_[i] != kInvalidU32);
+            lastCsgEvalCache_[id.raw] = std::move(sig);
         }
+    }
+
+    if (!genOrStructDirty && outRebuiltMeshIndices.size() == rebuiltBeforePass2) {
+        return !outRebuiltMeshIndices.empty();
     }
 
     // Pass 3: Live non-destructive CurvatureTag Retopology (supports MULTIPLE CurvatureTags per entity!) + per-face CurvatureMask sync

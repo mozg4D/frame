@@ -142,7 +142,18 @@ void csPtResolveOverlay(uint3 dtid : SV_DispatchThreadID) {
         float depthRevZ = depthBuf.Load(int3(px, 0));
         uint rawVisX = vis.x & 0x7FFFFFFFu;
 
-        if (rawVisX != 0u && (showWire || showIso)) {
+        bool ptNearOccluded = false;
+        if (gRes.ptDepthSrv != kInvalidVisId) {
+            Texture2D<float> ptDepthTex = ResourceDescriptorHeap[gRes.ptDepthSrv];
+            float ptDepth = (gRes.inW == gRes.outW && gRes.inH == gRes.outH)
+                ? ptDepthTex.Load(int3(px, 0))
+                : ptDepthTex.SampleLevel(gSampLinearClamp, uv, 0.0f);
+            if (ptDepth >= 0.9999f && depthRevZ < 0.995f) {
+                ptNearOccluded = true;
+            }
+        }
+
+        if (rawVisX != 0u && !ptNearOccluded && (showWire || showIso)) {
             uint instIdx      = rawVisX - 1u;
             uint localMeshlet = vis.y >> 8u;
             uint localTri     = vis.y & 0xFFu;
@@ -206,7 +217,7 @@ void csPtResolveOverlay(uint3 dtid : SV_DispatchThreadID) {
             }
         }
 
-        if (showGrid) {
+        if (showGrid && !ptNearOccluded) {
             col = blendWorldGrid(col, pixelCenter, depthRevZ, false);
         }
     }

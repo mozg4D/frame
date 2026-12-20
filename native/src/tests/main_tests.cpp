@@ -1236,6 +1236,97 @@ static void testStage3DxrPathTracerAndStreamline(JobSystem& jobs,
             CHECK(pt.status().dlssSRActive, "NVIDIA DLSS-SR evaluated cleanly over DXR Path Tracer");
         }
 
+        // 2d. Inside closed-solid volume during RenderIsoparms: inner wall MUST occlude external object's isoparms & pick!
+        {
+            SceneStore inSc;
+            CanonicalMesh outerBox = primitives::makeCube(2.0f, 2.0f, 2.0f);
+            outerBox.recomputeBounds();
+            CanonicalMesh extGrid = primitives::makePlane(1.4f, 1.4f, 10u, 10u);
+            for (Vec3f& p : extGrid.positions) p = {p.x, p.z, 0.0f}; // XY plane facing camera
+            extGrid.triEdgeFlags.assign(extGrid.indices.size() / 3u, 7u);
+            extGrid.recomputeBounds();
+
+            std::vector<MeshletizedMesh> inMls;
+            inMls.push_back(buildMeshlets(outerBox));
+            inMls.push_back(buildMeshlets(extGrid));
+            CHECK(inMls[0].isClosedSolid, "Enclosing cube detected as closed solid");
+            visBuf.uploadMeshes(inMls);
+            CHECK(pt.syncMeshes(inMls, visBuf), "Synced BLASes for inside-volume occlusion test");
+
+            MaterialRecord grayMat{};
+            grayMat.name = "NeutralWall";
+            grayMat.h = 0.0; grayMat.s = 0.0; grayMat.l = 35.0;
+            grayMat.rough = 75.0; grayMat.metal = 0.0; grayMat.alphaMode = 1u;
+            const u32 grayMatId = inSc.addMaterial(grayMat);
+
+            EntityCreateDesc wallDesc{};
+            wallDesc.name = "EnclosingWall"; wallDesc.kind = EntityKind::Mesh;
+            wallDesc.meshIndex = 0u; wallDesc.localSphere = outerBox.sphere;
+            wallDesc.materialId = grayMatId;
+            wallDesc.local = Mat4d::identity();
+            const EntityId wallId = inSc.createEntity(wallDesc);
+
+            EntityCreateDesc extDesc{};
+            extDesc.name = "ExternalIsoparms"; extDesc.kind = EntityKind::Mesh;
+            extDesc.meshIndex = 1u; extDesc.localSphere = extGrid.sphere;
+            extDesc.materialId = grayMatId;
+            extDesc.local = Mat4d::translation({0.0, 0.0, -2.5});
+            const EntityId extId = inSc.createEntity(extDesc);
+
+            matSys.syncFromScene(inSc, repoRoot);
+            inSc.evaluateHierarchy(jobs);
+
+            ViewportCamera inCam;
+            inCam.setTargetAndAngles({0.0, 0.0, -1.0}, 0.0, 0.0, 1.0); // eye at (0,0,0), looking along -Z
+            inCam.updateMatrices(640.0f / 360.0f, inSc.gpuOrigin());
+            std::vector<GpuInstanceData> inInst;
+            std::vector<u32> inDirty;
+            const bool inFull = inSc.syncGpuInstances(inCam.positionWorld(), jobs, inInst, inDirty);
+
+            render::PathTracerSettings isoCfg{};
+            isoCfg.denoiser      = render::PathTracerDenoiser::Progressive;
+            isoCfg.dlssQuality   = gpu::DlssQuality::Off;
+            isoCfg.sppPerFrame   = 4u;
+            isoCfg.maxBounces    = 2u;
+            isoCfg.showWireframe = false;
+            isoCfg.showIsoparms  = true;
+            isoCfg.showGrid      = false;
+            isoCfg.enableAtrous  = false;
+            isoCfg.envRevision   = matSys.envRevision();
+
+            const u32 fIdx = frameSeq % gpu::kFramesInFlight;
+            auto* cmd = dx12.beginFrameCommands(fIdx);
+            visBuf.syncInstances(cmd, fIdx, inInst, inFull, inDirty, &matSys);
+            visBuf.renderViewport(cmd, fIdx, targets, nullptr, inCam, inSc.gpuOrigin(),
+                                  static_cast<u32>(inInst.size()), render::ShadingMode::RenderIsoparms,
+                                  false, 320u, 180u, 0.0f, false, &matSys, true);
+            CHECK(pt.render(cmd, fIdx, targets, visBuf, inSc, inCam, isoCfg, 0u),
+                  "DXR RenderIsoparms inside closed solid rendered cleanly");
+            dx12.submitFrameCommands(fIdx);
+            dx12.waitIdle();
+            ++frameSeq;
+
+            render::PickResultCpu centerPk{};
+            CHECK(visBuf.pickPixelSync(targets, inCam, static_cast<u32>(inInst.size()), 320u, 180u, centerPk) &&
+                      centerPk.hitValid != 0u && centerPk.entityRaw == wallId.raw && centerPk.entityRaw != extId.raw,
+                  "Center pick inside closed solid during RenderIsoparms hits inner wall, not external object");
+
+            const auto inRgba = visBuf.readbackColorRgbaSync(targets);
+            u32 cyanIsoPx = 0u;
+            for (u32 y = 40u; y < 320u; ++y) {
+                for (u32 x = 120u; x < 520u; ++x) {
+                    const size_t off = (static_cast<size_t>(y) * 640u + x) * 4u;
+                    const int r = inRgba[off + 0];
+                    const int g = inRgba[off + 1];
+                    const int b = inRgba[off + 2];
+                    if (b > r + 20 && g > r + 10) ++cyanIsoPx;
+                }
+            }
+            CHECK(cyanIsoPx == 0u, "Zero external cyan isoparm pixels leak through enclosing closed solid during RenderIsoparms");
+            std::printf("  Inside-volume RenderIsoparms: pickEntity=%u (wall=%u, ext=%u), cyanIsoPx=%u\n",
+                        centerPk.entityRaw, wallId.raw, extId.raw, cyanIsoPx);
+        }
+
         // 3. In-place Async ComputeQueue BLAS Refit (ready for Stage 4 Morph/Neira/SplinePatch!)
         {
             CanonicalMesh dynSphere = primitives::makeSphere(0.75f, 20, 12);
@@ -2278,6 +2369,91 @@ static void testCadBooleanAndRetopology(JobSystem& jobs) {
     std::vector<EvaluatedOccurrence> occs;
     sc.collectEvaluatedOccurrences(occs, false);
     CHECK(occs.size() == 1 && occs[0].ownerId == rBool.affectedEntity, "Enabled Boolean suppresses operand meshes cleanly");
+
+    // 3b. CAD Evaluation Stability Regressions: updateLocalSphere, Auto-LOD no-loop, transform-only CSG isolation & restoreSplinePatchFullLod
+    {
+        SceneStore cSc;
+        std::vector<CanonicalMesh> cMeshes{boxA, boxB};
+
+        EntityCreateDesc spDesc{};
+        spDesc.name = "AutoLodPatch";
+        spDesc.kind = EntityKind::Spline;
+        spDesc.local = Mat4d::translation({4.0, 0.0, 0.0});
+        spDesc.splineData.cage = makeTestCurvedCubeCage(0.6f, 0.25f);
+        spDesc.splineData.isSurfacePatch = true;
+        spDesc.splineData.subdiv = 4u;
+        spDesc.splineData.autoLod = true;
+        const EntityId spId = cSc.createEntity(spDesc);
+
+        EntityCreateDesc unrelDesc{};
+        unrelDesc.name = "UnrelatedBox";
+        unrelDesc.kind = EntityKind::Mesh;
+        unrelDesc.meshIndex = 0u;
+        unrelDesc.localSphere = boxA.sphere;
+        unrelDesc.local = Mat4d::translation({-4.0, 0.0, 0.0});
+        const EntityId unrelId = cSc.createEntity(unrelDesc);
+
+        EntityCreateDesc baDesc{}; baDesc.name = "BoolA"; baDesc.kind = EntityKind::Mesh; baDesc.meshIndex = 0u; baDesc.localSphere = boxA.sphere;
+        EntityCreateDesc bbDesc{}; bbDesc.name = "BoolB"; bbDesc.kind = EntityKind::Mesh; bbDesc.meshIndex = 1u; bbDesc.localSphere = boxB.sphere; bbDesc.local = shiftDiag;
+        const EntityId baId = cSc.createEntity(baDesc);
+        const EntityId bbId = cSc.createEntity(bbDesc);
+        cSc.setSelection(std::array<EntityId, 2>{baId, bbId});
+        editor::CommandBus cBus;
+        editor::registerCoreSceneCommands(cBus, cSc);
+        auto rb = cBus.dispatch("cad.createBoolean", {{"op", 1u}});
+        CHECK(rb.ok, "Regression setup cad.createBoolean succeeds");
+        const EntityId boolId = rb.affectedEntity;
+
+        cSc.evaluateHierarchy(jobs);
+        std::vector<u32> creb;
+        CHECK(cSc.evaluateCadGenerators(cMeshes, creb), "Initial CAD eval builds SplinePatch and Boolean");
+        const u32 boolMeshIdx = cSc.meshIndices()[cSc.toDense(boolId)];
+        const u32 spMeshIdx   = cSc.meshIndices()[cSc.toDense(spId)];
+        CHECK(boolMeshIdx != kInvalidU32 && spMeshIdx != kInvalidU32 && boolMeshIdx != spMeshIdx,
+              "Boolean and SplinePatch received distinct mesh slots");
+
+        // updateLocalSphere MUST update sphere without bumping structureRevision_
+        const u64 structBefore = cSc.structureRevision();
+        BoundingSphere4f tweakedSphere = cMeshes[spMeshIdx].sphere;
+        tweakedSphere.r += 0.01f;
+        cSc.updateLocalSphere(spId, tweakedSphere);
+        CHECK(cSc.structureRevision() == structBefore &&
+                  std::abs(cSc.localSpheres()[cSc.toDense(spId)].r - tweakedSphere.r) < 1e-6f,
+              "updateLocalSphere updates sphere without bumping structureRevision_");
+
+        // Auto-LOD -> evaluateCadGenerators -> updateLocalSphere MUST NOT re-trigger fullCadDirty on next frame!
+        CHECK(cSc.updateSplinePatchAutoLod({4.0, 0.0, 200.0}, 0.8, 360.0),
+              "Far camera lowers SplinePatch Auto-LOD scale");
+        CHECK(cSc.evaluateCadGenerators(cMeshes, creb) && creb.size() == 1u && creb[0] == spMeshIdx,
+              "Auto-LOD fast path rebuilds only the SplinePatch");
+        cSc.updateLocalSphere(spId, cMeshes[spMeshIdx].sphere);
+        CHECK(!cSc.evaluateCadGenerators(cMeshes, creb) && creb.empty(),
+              "Subsequent evaluateCadGenerators after updateLocalSphere is a no-op (no infinite loop)");
+
+        // Moving an unrelated entity MUST NOT rebuild SplinePatch or Boolean!
+        cSc.setLocalTransform(unrelId, Mat4d::translation({-5.0, 1.0, 0.0}));
+        cSc.evaluateHierarchy(jobs);
+        CHECK(!cSc.evaluateCadGenerators(cMeshes, creb) && creb.empty(),
+              "Moving unrelated entity skips both SplinePatch and cached Boolean");
+
+        // Rigidly moving the Boolean parent (children inherit same relative transform) MUST NOT rebuild!
+        cSc.setLocalTransform(boolId, Mat4d::translation({2.0, 3.0, 0.0}));
+        cSc.evaluateHierarchy(jobs);
+        CHECK(!cSc.evaluateCadGenerators(cMeshes, creb) && creb.empty(),
+              "Rigidly moving Boolean parent skips cached Boolean and SplinePatch");
+
+        // Moving one Boolean child MUST rebuild ONLY the Boolean (never the SplinePatch)!
+        cSc.setLocalTransform(bbId, Mat4d::translation({0.25, 0.25, 0.25}));
+        cSc.evaluateHierarchy(jobs);
+        CHECK(cSc.evaluateCadGenerators(cMeshes, creb) && creb.size() == 1u && creb[0] == boolMeshIdx,
+              "Moving Boolean child rebuilds only the Boolean mesh slot");
+
+        // restoreSplinePatchFullLod restores reduced Auto-LOD scale to 1.0 once, then is a no-op
+        CHECK(cSc.restoreSplinePatchFullLod(), "restoreSplinePatchFullLod restores reduced SplinePatch to 1.0");
+        CHECK(cSc.evaluateCadGenerators(cMeshes, creb) && creb.size() == 1u && creb[0] == spMeshIdx,
+              "Full-LOD restore evaluates only the SplinePatch");
+        CHECK(!cSc.restoreSplinePatchFullLod(), "Second restoreSplinePatchFullLod is a no-op");
+    }
 
     // 4. Curvature-Guided QEM Retopology, Isotropic Remesh, Loop Subdivide, Taubin Smooth & Plane Slice
     const CanonicalMesh knot = primitives::makeHeroTorusKnot(2.0f, 96, 16); // 3072 tris
