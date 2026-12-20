@@ -3123,6 +3123,26 @@ bool resolveCage(const SplineCageData& cage,
     return true;
 }
 
+void nestPlanarRegions(std::vector<PlanarNestRegion>& regions,
+                       std::vector<std::vector<u32>>& outChildren,
+                       f64 eps) {
+    std::vector<NestItem> items;
+    items.reserve(regions.size());
+    for (const auto& r : regions) {
+        items.push_back({&r.poly, r.area, r.component, r.parent});
+    }
+    std::vector<std::vector<size_t>> rawChildren;
+    nestPlanarRegions(items, rawChildren, eps);
+    outChildren.assign(regions.size(), {});
+    for (size_t i = 0; i < regions.size(); ++i) {
+        regions[i].parent = items[i].parentRegion;
+        outChildren[i].reserve(rawChildren[i].size());
+        for (size_t c : rawChildren[i]) {
+            outChildren[i].push_back(static_cast<u32>(c));
+        }
+    }
+}
+
 std::vector<SplineCell> resolveCageCells(const SplineCageData& cage) {
     ResolveResult res;
     if (!resolveCage(cage, {}, res, nullptr)) return {};

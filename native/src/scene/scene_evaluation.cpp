@@ -1,5 +1,5 @@
 #include "scene_store_internal.hpp"
-#include "geometry/pwa_cage.hpp"
+#include "geometry/spline_generators.hpp"
 
 namespace frame {
 
@@ -407,7 +407,7 @@ void SceneStore::collectSplineCagesInGenSpace(EntityId genId, EntityId childId,
 bool SceneStore::buildGeneratorCage(EntityId owner, ProfileSurface& out, ProfilePurpose purpose) const {
     if (!isAlive(owner)) return false;
     const u32 slot = handles_.toDense(owner);
-    cad::CageGenerator gen{};
+    spline_generators::CageGenerator gen{};
     if (const auto* ep = extrudeParams(owner)) {
         gen.type = SplineShapeType::Extrude;
         gen.extrude = *ep;
@@ -429,20 +429,14 @@ bool SceneStore::buildGeneratorCage(EntityId owner, ProfileSurface& out, Profile
         if (inputs.size() != before) out.consumed.push_back(child);
         if (gen.type == SplineShapeType::Sweep && inputs.size() == 2) break;
     }
-#ifndef __EMSCRIPTEN__
     if (purpose == ProfilePurpose::MakeEditable && gen.type != SplineShapeType::Sweep && inputs.size() > 1) {
         for (const auto& input : inputs) {
-            if (!cad::buildPwaCage(gen, {&input, 1}, out.sources.emplace_back(), &out.error)) return false;
+            if (!spline_generators::buildGeneratorCageMeters(gen, {&input, 1}, out.sources.emplace_back(), &out.error)) return false;
         }
         return true;
     }
-    return cad::buildPwaCage(gen, inputs, out.cage, &out.error,
-                             purpose == ProfilePurpose::Display ? &out.planar : nullptr);
-#else
-    // Browser workers call FrameSplineKernel directly. The standalone WASM
-    // binary has no JS runtime and exposes file conversion only.
-    return false;
-#endif
+    return spline_generators::buildGeneratorCageMeters(gen, inputs, out.cage, &out.error,
+                                                       purpose == ProfilePurpose::Display ? &out.planar : nullptr);
 }
 
 bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
@@ -908,7 +902,6 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
             evaluateSplinePatchEntity(i, id);
         } else if (k == EntityKind::Extrude || k == EntityKind::Lathe || k == EntityKind::Sweep) {
             CanonicalMesh generated{};
-#ifndef __EMSCRIPTEN__
             ProfileSurface surface;
             if (!buildGeneratorCage(id, surface, ProfilePurpose::Display)) {
                 const auto* ep = extrudeParams(id);
@@ -924,27 +917,6 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                 clearGeneratedMesh(id);
                 continue;
             }
-#else
-            // Standalone WASM file conversion has no JS host.
-            std::vector<SplineCageData> inputs;
-            for (EntityId child : childrenOf(id)) collectSplineCagesInGenSpace(id, child, inputs);
-            std::vector<CanonicalMesh> parts;
-            for (const auto& input : inputs) {
-                CanonicalMesh part{};
-                const bool ok = k == EntityKind::Extrude ? cad::generateExtrude(input, *extrudeParams(id), part)
-                    : k == EntityKind::Lathe ? cad::generateLathe(input, *latheParams(id), part)
-                    : inputs.size() >= 2 && cad::generateSweep(inputs[0], inputs[1], *sweepParams(id), part);
-                if (ok && !part.indices.empty()) parts.push_back(std::move(part));
-                if (k == EntityKind::Sweep) break;
-            }
-            if (parts.size() == 1) generated = std::move(parts[0]);
-            else if (!parts.empty()) {
-                std::vector<mesh_edit::ConnectSource> srcs;
-                for (const auto& p : parts) srcs.push_back({&p, Mat4d::identity(), kInvalidU32});
-                mesh_edit::connectMeshes(srcs, generated);
-            }
-            if (generated.indices.empty()) { clearGeneratedMesh(id); continue; }
-#endif
             auto applyExtrudeDefaultPivot = [&](const CanonicalMesh& m) {
                 if (extrudeDefaultPivotSet_.contains(id.raw)) return;
                 // Only set default minimum-corner pivot if pivot is still un-edited identity!

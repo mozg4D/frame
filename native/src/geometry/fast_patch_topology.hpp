@@ -207,4 +207,12 @@ bool compileFastPatchTopology(const FastPatchCageInput& cage,
                               FastPatchTopologyResult& outResult,
                               std::string* outError = nullptr);
 
+// Shared planar even-odd Earcut triangulation (dominant-axis projection, collinear sample
+// pruning, zero-area ear drop, unmatched chord re-split, and area/manifold validation).
+// Pushes 3 vertex IDs per triangle (from loopVertexIds) into outTriangleIndices.
+bool triangulatePlanarLoops3D(const std::vector<std::vector<Vec3d>>& loopPositions,
+                              const std::vector<std::vector<u32>>& loopVertexIds,
+                              std::vector<u32>& outTriangleIndices,
+                              std::string* outError = nullptr);
+
 } // namespace frame::fast_patch

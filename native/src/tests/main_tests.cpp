@@ -10,7 +10,8 @@
 #include "editor/transform_gizmo.hpp"
 #include "geometry/cad_generators.hpp"
 #include "geometry/cage_resolver.hpp"
-#include "geometry/pwa_cage.hpp"
+#include "geometry/spline_generators.hpp"
+#include "geometry/spline_outline.hpp"
 #include "geometry/canonical_mesh.hpp"
 #include "geometry/fast_patch_topology.hpp"
 #include "geometry/frame_parametric.hpp"
@@ -13353,7 +13354,7 @@ static void testSharedPwaCore(JobSystem& jobs) {
         section.segments = {{"e1", 0, 1}};
         path.vertices = {{"v1", {}}, {"v2", {0, .01, 0}}, {"v3", {.01, .01, 0}}};
         path.segments = {{"e1", 0, 1}, {"e2", 1, 2}};
-        cad::CageGenerator gen{SplineShapeType::Sweep};
+        spline_generators::CageGenerator gen{SplineShapeType::Sweep};
         SplineCageData cage;
         std::array inputs{section, path};
         auto has = [&](f64 x, f64 y) {
@@ -13362,8 +13363,8 @@ static void testSharedPwaCore(JobSystem& jobs) {
             });
         };
         for (int i = 0; i < 2; ++i) {
-            CHECK(cad::buildPwaCage(gen, inputs, cage) && cage.vertices.size() == 6 && cage.segments.size() == 7 &&
-                  cage.sourceCells.size() == 2 && has(.002, .008) && has(.01, .008), "PWA tangent Sweep miter in either input order");
+            CHECK(spline_generators::buildGeneratorCageMeters(gen, inputs, cage) && cage.vertices.size() == 6 && cage.segments.size() == 7 &&
+                  cage.sourceCells.size() == 2 && has(.002, .008) && has(.01, .008), "C++23 tangent Sweep miter in either input order");
             std::swap(inputs[0], inputs[1]);
         }
         RmfRibbonPlan plan;
@@ -13371,18 +13372,55 @@ static void testSharedPwaCore(JobSystem& jobs) {
               plan.triCellIds.size() == plan.triCount && plan.triEdgeFlags.size() == plan.triCount,
               "Desktop compiles both Sweep cells with the shared C++23 FastPatch planner");
         gen.sweep.parallelMovement = true;
-        CHECK(cad::buildPwaCage(gen, inputs, cage) && has(.002, .01) && has(.012, .01), "PWA parallel Sweep preserves frame");
+        CHECK(spline_generators::buildGeneratorCageMeters(gen, inputs, cage) && has(.002, .01) && has(.012, .01), "C++23 parallel Sweep preserves frame");
         gen.type = SplineShapeType::Lathe;
         gen.lathe.angleDeg = 90;
         gen.latheAxis = Mat4d::translation({-.005, 0, 0});
-        CHECK(cad::buildPwaCage(gen, {&path, 1}, cage) && has(-.005, .01), "Lathe uses the translated owner axis in mm");
+        CHECK(spline_generators::buildGeneratorCageMeters(gen, {&path, 1}, cage) && has(-.005, .01), "Lathe uses the translated owner axis in mm");
         gen.type = SplineShapeType::Extrude;
         gen.extrude.depth = -.02;
         const auto square = spline_edit::makeSquareSpline(.02, .01, 0, 2);
         CanonicalMesh planar;
-        CHECK(cad::buildPwaCage(gen, {&square, 1}, cage, nullptr, &planar) && planar.indices.size() == 36 &&
+        CHECK(spline_generators::buildGeneratorCageMeters(gen, {&square, 1}, cage, nullptr, &planar) && planar.indices.size() == 36 &&
               std::abs(planar.bounds.min.z + .02) < 1e-7 && cad::computeSignedMeshVolume(planar) > 0,
-              "PWA planar Extrude emits outward-facing triangles for negative offsets");
+              "C++23 planar Extrude emits outward-facing triangles for negative offsets");
+        // Verify spline_outline 2D/3D cubic fit and offset round-trip.
+        {
+            const std::array<Vec2d, 4> arc2{{ {0,0}, {0,5.5228475}, {4.4771525,10}, {10,10} }};
+            std::vector<spline_outline::CubicFitSample2D> s2;
+            for (const auto& [u, w] : spline_outline::kGauss16) {
+                s2.push_back({spline_outline::evalCubic2D(arc2, u), u, w});
+            }
+            const auto fit2 = spline_outline::fitCubic2D(arc2[0], arc2[3], {0,1}, {1,0}, s2, 6);
+            CHECK(fit2.maxError < 1e-6, "spline_outline fitCubic2D recovers quarter-circle arc");
+            spline_outline::OutlineInputPath sqPath;
+            sqPath.closed = true;
+            sqPath.curves = {
+                {"a", {{ {0,0}, {0,0}, {10,0}, {10,0} }}, false},
+                {"b", {{ {10,0}, {10,0}, {10,10}, {10,10} }}, false},
+                {"c", {{ {10,10}, {10,10}, {0,10}, {0,10} }}, false},
+                {"d", {{ {0,10}, {0,10}, {0,0}, {0,0} }}, false},
+            };
+            spline_outline::PreparedOutline prep;
+            spline_outline::OutlineResult off;
+            CHECK(spline_outline::prepareOutline({sqPath}, -1.0, prep) &&
+                  spline_outline::offsetOutline(prep, -1.0, 4.0, off) &&
+                  off.loops.size() == 1 && off.loops[0].pieces.size() == 4,
+                  "spline_outline offsets a 10x10 square inward by 1 mm");
+        }
+        // Verify rounded fillet Extrude generates valid multi-level cage and resolved cells.
+        {
+            spline_generators::CageGenerator fgen{SplineShapeType::Extrude};
+            fgen.extrude.depth = 0.04;
+            fgen.extrude.startBevelSize = 0.004;
+            fgen.extrude.startBevelRound = true;
+            fgen.extrude.endBevelSize = 0.003;
+            fgen.extrude.endBevelRound = false;
+            SplineCageData fcage;
+            CHECK(spline_generators::buildGeneratorCageMeters(fgen, {&square, 1}, fcage) &&
+                  fcage.vertices.size() >= 16 && !fcage.sourceCells.empty(),
+                  "C++23 fillet Extrude produces multi-level cage and resolved cells");
+        }
     }
     {
         // Shared C++23 adaptive spline sampling & Organic edge density unit checks + SceneStore Cloner

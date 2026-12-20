@@ -212,6 +212,14 @@ set(CORE_IO_EXPORTS
     _frame_wasm_spline_primitive
     _frame_wasm_cage_resolve
     _frame_wasm_cage_translated_rings
+    _frame_wasm_cubic_fit
+    _frame_wasm_outline_prepare
+    _frame_wasm_outline_free
+    _frame_wasm_outline_offset
+    _frame_wasm_outline_arrangement
+    _frame_wasm_spline_generate
+    _frame_wasm_extrusion_reuse
+    _frame_wasm_extrusion_plan_free
 )
 add_executable(frame_core_io_wasm
     wasm_geometry_api.cpp

@@ -127,8 +127,6 @@ add_library(frame_geometry STATIC
 )
 target_include_directories(frame_geometry PUBLIC src)
 target_link_libraries(frame_geometry PUBLIC frame_core meshoptimizer)
-include(cmake/PwaCage.cmake)
-frame_add_cage_kernel(frame_geometry)
 
 add_library(frame_scene STATIC
     ${FRAME_SCENE_SOURCES}
@@ -294,6 +292,7 @@ frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/ui_sdf.slang"
     ENTRY psUiQuad PROFILE ps_6_6 OUTPUT_NAME ui_ps DEPENDS ${SLANG_SHARED_DEPS})
 # Compile the same special CAD surface equations as the PWA.
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
 set(PATCH_SHARED "${CMAKE_CURRENT_BINARY_DIR}/generated/frame_revolution.slang"
                  "${CMAKE_CURRENT_BINARY_DIR}/generated/frame_quad.slang"
                  "${CMAKE_CURRENT_BINARY_DIR}/generated/frame_edge_exact.slang"
@@ -372,7 +371,6 @@ endfunction()
 # Embedded Single-File Runtime Resource Bundle (Shaders + Agility 621 + Stock Assets + Icon)
 # =============================================================================
 
-find_package(Python3 COMPONENTS Interpreter QUIET)
 set(FRAME_BUNDLE_DIR "${CMAKE_CURRENT_BINARY_DIR}/embedded_bundle")
 set(FRAME_BUNDLE_BIN "${FRAME_BUNDLE_DIR}/frame_bundle.bin")
 set(FRAME_BUNDLE_ICO "${FRAME_BUNDLE_DIR}/frame.ico")

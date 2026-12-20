@@ -24,8 +24,7 @@ def sha(path: Path) -> str:
 
 
 def source_identity() -> dict[str, str]:
-    files = [ROOT / "index.html", ROOT / "native/cmake/pack_cage.py", ROOT / "native/cmake/PwaCage.cmake",
-             ROOT / "native/src/geometry/pwa_cage.js", ROOT / "native/CMakeLists.txt", ROOT / "native/tests/CMakeLists.txt", Path(__file__).resolve()]
+    files = [ROOT / "index.html", ROOT / "native/CMakeLists.txt", ROOT / "native/tests/CMakeLists.txt", Path(__file__).resolve()]
     for folder in (ROOT / "native/src", ROOT / "native/tests", ROOT / "native/third_party/meshoptimizer"):
         files += [path for path in folder.rglob("*") if path.is_file() and
                   (path.suffix in (".cpp", ".hpp", ".h", ".c", ".cmake", ".py") or path.name == "CMakeLists.txt")]

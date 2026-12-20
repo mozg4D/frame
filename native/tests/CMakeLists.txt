@@ -24,8 +24,6 @@ add_library(frame_test_core STATIC
     ${FRAME_HOST_IO_SOURCES}
     ${FRAME_EDITOR_SOURCES}
 )
-include("${CMAKE_CURRENT_LIST_DIR}/../cmake/PwaCage.cmake")
-frame_add_cage_kernel(frame_test_core)
 target_include_directories(frame_test_core PUBLIC "${FRAME_TEST_SRC}")
 target_link_libraries(frame_test_core PUBLIC meshoptimizer Threads::Threads)
 target_compile_features(frame_test_core PUBLIC cxx_std_23)
