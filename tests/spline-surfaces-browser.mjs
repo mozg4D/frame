@@ -24,6 +24,8 @@ const {splineTopologyEditChecks, splineTopologyBrowserChecks} = await (async () 
 }
 
 async function splineTopologyEditChecks(){
+  const {loadActualBrowserFrameWasmCore}=await import('./wasm-browser-core.mjs');
+  globalThis.frameWasm=await loadActualBrowserFrameWasmCore();
   const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
   const K=Function('return ('+html.match(/<script id="frame-spline-kernel"[^>]*>([\s\S]*?)<\/script>/)[1]+')')()();
   const checks=[],check=(name,fn)=>{fn();checks.push({name,pass:true});};
@@ -2354,10 +2356,10 @@ try{
  check('Child occurrences retain source material ahead of parent inheritance',bindings.length===4&&bindings.every(m=>m.tags.some(t=>t.materialUID===(m.id===rod.hash?red:black))),bindings);
  await call('material.assign',{id:bolts[0].hash,material:red});const override=await page.evaluate(h=>frameEngine.scene.meshes.find(m=>m.hashId===h).materialTags,bolts[0].hash);check('Explicit Instance material still overrides its source',override.length===1&&override[0].materialUID===red,override);await call('edit.history',{action:'undo'});
  await call('scene.select',{ids:[rod.hash]});await call('view.set',{index:2,focus:rod.hash});await call('diagnostics.frame',{frames:2});
- await page.evaluate(()=>{window.__rodBefore=frameEngine.scene.meshes.filter(m=>!m.replicaSource).map(m=>({m,positions:m.positions,indices:m.indices}));window.__rodBuilds=[];const install=frameEngine.installSplineSurface;frameEngine.installSplineSurface=function(n,...args){__rodBuilds.push(n.nativeHash);return install.call(this,n,...args);};});
+ await page.evaluate(()=>{window.__rodBefore=frameEngine.scene.meshes.filter(m=>!m.replicaSource).map(m=>({m,hashId:m.hashId,positions:m.positions,indices:m.indices,fp:m.fastPatch||null,controlStamp:m.fastPatch?.controlStamp??null,fullPositions:m.fastPatch?.lods?.get(m.fastPatch.fullLod)?.positions??null,fullIndices:m.fastPatch?.lods?.get(m.fastPatch.fullLod)?.indices??null}));window.__rodBuilds=[];const install=frameEngine.installSplineSurface;frameEngine.installSplineSurface=function(n,...args){__rodBuilds.push(n.nativeHash);return install.call(this,n,...args);};});
  const before=(await inspect()).objects.find(o=>o.hash===rod.hash),at=await page.evaluate(()=>frameEngine.gizmoState.handles.find(h=>h.part==='move0').suggested),frames=[];
  await timed('Native rod drag and completed evaluation',async()=>{await page.mouse.move(...at);await page.mouse.down();for(let i=1;i<=8;i++){await page.mouse.move(at[0]+i*6,at[1]);frames.push(await call('diagnostics.frame',{frames:1}));}await page.mouse.up();await page.waitForFunction(()=>!frameEngine.transforming);await inspect();},2500);
- const moved=(await inspect()).objects.find(o=>o.hash===rod.hash),work=await page.evaluate(()=>({builds:__rodBuilds,shared:__rodBefore.every(({m,positions,indices})=>frameEngine.scene.meshes.includes(m)&&m.positions===positions&&m.indices===indices)}));
+ const moved=(await inspect()).objects.find(o=>o.hash===rod.hash),work=await page.evaluate(rodHash=>({builds:__rodBuilds,shared:__rodBefore.every(({m,hashId,positions,indices,fp,controlStamp,fullPositions,fullIndices})=>frameEngine.scene.meshes.includes(m)&&((!fp||hashId===rodHash)?(m.positions===positions&&m.indices===indices):(m.fastPatch===fp&&fp.controlStamp===controlStamp&&fp.lods.get(fp.fullLod)?.positions===fullPositions&&fp.lods.get(fp.fullLod)?.indices===fullIndices&&m.positions===fp.lods.get(fp.activeLod)?.positions&&m.indices===fp.lods.get(fp.activeLod)?.indices)))}),rod.hash);
  check('Rod drag changes only affine placement and reuses surface buffers',Math.abs(moved.worldMatrix[12]-before.worldMatrix[12])>1&&work.shared&&!work.builds.length,{work,before:before.worldMatrix.slice(12,15),after:moved.worldMatrix.slice(12,15)});
  check('Native drag CPU and GPU frames stay bounded',frames.every(s=>s.timestampQueries&&s.frames.every(f=>f.cpuMs<35&&f.gpuMs>0&&f.gpuMs<80)),frames);
  await call('edit.history',{action:'undo'});check('Undo restores rod placement',JSON.stringify((await inspect()).objects.find(o=>o.hash===rod.hash).matrix)===JSON.stringify(before.matrix));

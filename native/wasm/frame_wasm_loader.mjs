@@ -1354,7 +1354,153 @@ export async function loadFrameWasm(wasmSource) {
                 ex.frame_wasm_free(p);
             }
         },
+
+        splineIsStraight(cp) {
+            ensureSplineScratch(512);
+            const wf = f64();
+            for (let i = 0; i < 4; i++) {
+                const p = cp[i];
+                wf[(splineCpPtr >>> 3) + i * 3] = p[0];
+                wf[(splineCpPtr >>> 3) + i * 3 + 1] = p[1];
+                wf[(splineCpPtr >>> 3) + i * 3 + 2] = p[2];
+            }
+            return ex.frame_wasm_spline_is_straight(splineCpPtr) !== 0;
+        },
+
+        splineStationaryParams(cp) {
+            ensureSplineScratch(512);
+            const writeCp = () => {
+                const wf = f64();
+                const base = splineCpPtr >>> 3;
+                for (let i = 0; i < 4; i++) {
+                    const p = cp[i];
+                    wf[base + i * 3] = p[0];
+                    wf[base + i * 3 + 1] = p[1];
+                    wf[base + i * 3 + 2] = p[2];
+                }
+            };
+            writeCp();
+            let count = ex.frame_wasm_spline_stationary_params(splineCpPtr, splineTPtr, splineCap) >>> 0;
+            if (count > splineCap) {
+                ensureSplineScratch(count);
+                writeCp();
+                count = ex.frame_wasm_spline_stationary_params(splineCpPtr, splineTPtr, splineCap) >>> 0;
+            }
+            if (!count) return [];
+            const wf = f64();
+            const tb = splineTPtr >>> 3;
+            return Array.from(wf.subarray(tb, tb + count));
+        },
+
+        splineTurnIntegral(cp, lo = 0, hi = 1, tol = 1e-5) {
+            ensureSplineScratch(512);
+            const wf = f64();
+            const base = splineCpPtr >>> 3;
+            for (let i = 0; i < 4; i++) {
+                const p = cp[i];
+                wf[base + i * 3] = p[0];
+                wf[base + i * 3 + 1] = p[1];
+                wf[base + i * 3 + 2] = p[2];
+            }
+            return ex.frame_wasm_spline_turn_integral(splineCpPtr, lo, hi, tol);
+        },
+
+        splineAdaptiveBreaks(cp, angleDeg) {
+            ensureSplineScratch(512);
+            const writeCp = () => {
+                const wf = f64();
+                const base = splineCpPtr >>> 3;
+                for (let i = 0; i < 4; i++) {
+                    const p = cp[i];
+                    wf[base + i * 3] = p[0];
+                    wf[base + i * 3 + 1] = p[1];
+                    wf[base + i * 3 + 2] = p[2];
+                }
+            };
+            writeCp();
+            let count = ex.frame_wasm_spline_adaptive_breaks(splineCpPtr, angleDeg, splineTPtr, splineFlagsPtr, splineCap) >>> 0;
+            if (!count) throw new Error(lastError() || 'Invalid cubic control points');
+            if (count > splineCap) {
+                ensureSplineScratch(count);
+                writeCp();
+                count = ex.frame_wasm_spline_adaptive_breaks(splineCpPtr, angleDeg, splineTPtr, splineFlagsPtr, splineCap) >>> 0;
+                if (!count) throw new Error(lastError() || 'Invalid cubic control points');
+            }
+            const wf = f64();
+            const wu = u8();
+            const tb = splineTPtr >>> 3;
+            const out = new Array(count);
+            for (let i = 0; i < count; i++) {
+                const fl = wu[splineFlagsPtr + i];
+                out[i] = { t: wf[tb + i], stationary: (fl & 1) !== 0, precisionLimited: (fl & 2) ? (fl & 4) !== 0 : undefined };
+            }
+            return out;
+        },
+
+        organicEdgeDensityOne(dx, dy, dz, ax, ay, az, bx, by, bz, out, offset = 0) {
+            ensureSplineScratch(512);
+            if (!ex.frame_wasm_organic_edge_density_one(dx, dy, dz, ax, ay, az, bx, by, bz, splineDensPtr)) {
+                throw new Error(lastError());
+            }
+            const wf = f64();
+            const db = splineDensPtr >>> 3;
+            for (let i = 0; i < 16; i++) out[offset + i] = wf[db + i];
+        },
+
+        packOrganicDensity(verts, edges, count, start = 0, end = count) {
+            if (start >= end || count <= 0) return;
+            if (end - start === 1) {
+                const ids = new Uint32Array(edges.buffer, edges.byteOffset, edges.length);
+                const k = 8 * start, a = 4 * ids[k + 3], b = 4 * ids[k + 7], offset = 8 * count + start * 16;
+                const dx = verts[b] - verts[a], dy = verts[b + 1] - verts[a + 1], dz = verts[b + 2] - verts[a + 2];
+                const ax = edges[k], ay = edges[k + 1], az = edges[k + 2];
+                const bx = edges[k + 4], by = edges[k + 5], bz = edges[k + 6];
+                if (Math.max(ax * ax + ay * ay + az * az, bx * bx + by * by + bz * bz) <= 1e-12 * (dx * dx + dy * dy + dz * dz)) {
+                    edges[offset] = 0;
+                    return;
+                }
+                ensureSplineScratch(512);
+                if (!ex.frame_wasm_organic_edge_density_one(dx, dy, dz, ax, ay, az, bx, by, bz, splineDensPtr)) {
+                    throw new Error(lastError());
+                }
+                const wf = f64();
+                const db = splineDensPtr >>> 3;
+                for (let j = 0; j < 16; j++) edges[offset + j] = wf[db + j];
+                return;
+            }
+            const vertCount = (verts.length / 4) >>> 0;
+            const pVerts = allocBytes(verts);
+            const pEdges = allocBytes(edges);
+            try {
+                if (!ex.frame_wasm_organic_edge_density_pack(pVerts, vertCount, pEdges, count >>> 0, start >>> 0, end >>> 0)) {
+                    throw new Error(lastError());
+                }
+                const tailStart = 8 * count + start * 16;
+                const tailEnd = 8 * count + end * 16;
+                const eb = pEdges >>> 2;
+                edges.set(f32().subarray(eb + tailStart, eb + tailEnd), tailStart);
+            } finally {
+                ex.frame_wasm_free(pEdges);
+                ex.frame_wasm_free(pVerts);
+            }
+        },
     };
+
+    let splineRawPtr = 0, splineCpPtr = 0, splineDensPtr = 0, splineTPtr = 0, splineFlagsPtr = 0, splineCap = 0;
+    function ensureSplineScratch(minCap) {
+        if (splineRawPtr && minCap <= splineCap) return;
+        const cap = Math.max(512, splineCap * 2, minCap);
+        const total = 12 * 8 + 16 * 8 + cap * 8 + cap + 16;
+        const raw = ex.frame_wasm_alloc(total);
+        if (!raw) throw new Error('WASM OOM');
+        if (splineRawPtr) ex.frame_wasm_free(splineRawPtr);
+        splineRawPtr = raw;
+        splineCpPtr = (raw + 7) & ~7;
+        splineDensPtr = splineCpPtr + 12 * 8;
+        splineTPtr = splineDensPtr + 16 * 8;
+        splineFlagsPtr = splineTPtr + cap * 8;
+        splineCap = cap;
+    }
 
     return api;
 }

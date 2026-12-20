@@ -12,6 +12,35 @@ function structuredClone(value) {
 }
 // The bridge only transports bare cages. Generator options arrive separately.
 const definitions = {spline: [null, null, {}]}, defaults = () => ({});
+const _cpScratch = new Float64Array(12);
+function _packCp(cp) {
+  for (let i = 0; i < 4; ++i) {
+    const p = cp[i];
+    _cpScratch[3 * i] = p[0];
+    _cpScratch[3 * i + 1] = p[1];
+    _cpScratch[3 * i + 2] = p[2];
+  }
+  return _cpScratch.buffer;
+}
+globalThis.frameWasm = {
+  splineAdaptiveBreaks(cp, angle) {
+    const [tBuf, flagBuf] = nativeSplineAdaptiveBreaks(_packCp(cp), angle);
+    const ts = new Float64Array(tBuf);
+    const flags = new Uint8Array(flagBuf);
+    const out = new Array(ts.length);
+    for (let i = 0; i < ts.length; ++i) {
+      const f = flags[i];
+      out[i] = {t: ts[i], stationary: (f & 1) !== 0, precisionLimited: (f & 2) ? (f & 4) !== 0 : undefined};
+    }
+    return out;
+  },
+  splineStationaryParams(cp) {
+    return Array.from(new Float64Array(nativeSplineStationaryParams(_packCp(cp))));
+  },
+  splineTurnIntegral(cp, lo, hi, tol) {
+    return nativeSplineTurnIntegral(_packCp(cp), lo, hi, tol);
+  }
+};
 const kernel = FrameSplineKernel(frameCubicNumber);
 const FrameSpline = {K: () => kernel};
 
@@ -44,14 +73,8 @@ function createPwaCageAdapter() {
     return data;
   }
   return function construct(type, settings, axisBuffer, buffers) {
-    if (type === 'cad-plan' || type === 'cloner-paths') {
+    if (type === 'cad-plan') {
       const data = scaleCage(codec.decode(new Uint8Array(settings)).data, 1000);
-      if (type === 'cloner-paths') return data.sequences.map(seq => {
-        const points = [];
-        for (const id of seq.segments) for (const sample of kernel.sampleSplineSegment(data, id))
-          points.push(...sample.position);
-        return Float64Array.from(points).buffer;
-      });
       const cells = data.sourceCells?.length ? {fills:data.sourceCells} : kernel.buildSplineSurface.resolve(data);
       return compileFastPatchTopology(data, cells, {mode:'cad', lodScale:axisBuffer});
     }

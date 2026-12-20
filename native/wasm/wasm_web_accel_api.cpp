@@ -1,5 +1,6 @@
 #include "frame_wasm_abi.hpp"
 #include "geometry/mesh_edit.hpp"
+#include "geometry/spline_sampling.hpp"
 #include "io/mesh_io.hpp"
 #include "scene/morph_physics.hpp"
 #include "scene/cloner.hpp"
@@ -3213,4 +3214,126 @@ FRAME_WASM_EXPORT const WasmParsedMeshHeader* frame_wasm_parsed_mesh_header(uint
 
 FRAME_WASM_EXPORT void frame_wasm_parsed_mesh_free(uint32_t handle) {
     gParsedMeshes.erase(handle);
+}
+
+// =============================================================================
+// Shared C++23 Adaptive Spline Sampling & Organic Edge Density Exports
+// =============================================================================
+
+static bool loadCp12(const double* cp12, frame::Vec3d out[4]) {
+    if (!cp12 || !readableRange(cp12, 12u, sizeof(double), alignof(double))) return false;
+    for (int i = 0; i < 4; ++i) {
+        out[i] = {cp12[3 * i], cp12[3 * i + 1], cp12[3 * i + 2]};
+        if (!std::isfinite(out[i].x) || !std::isfinite(out[i].y) || !std::isfinite(out[i].z)) return false;
+    }
+    return true;
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_spline_is_straight(const double* cp12) {
+    frame::Vec3d cp[4];
+    if (!loadCp12(cp12, cp)) return 0u;
+    return frame::spline_sampling::isStraightCubicCp(cp) ? 1u : 0u;
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_spline_stationary_params(const double* cp12, double* outT, uint32_t cap) {
+    setLastError("");
+    frame::Vec3d cp[4];
+    if (!loadCp12(cp12, cp)) {
+        setLastError("Invalid cubic control points");
+        return 0u;
+    }
+    std::vector<double> roots;
+    frame::spline_sampling::stationaryParameters(cp, roots);
+    const uint32_t count = static_cast<uint32_t>(std::min<size_t>(roots.size(), UINT32_MAX));
+    const uint32_t writeCount = std::min(count, cap);
+    if (writeCount > 0u) {
+        if (!outT || !readableRange(outT, writeCount, sizeof(double), alignof(double))) {
+            setLastError("Invalid stationary parameter output buffer");
+            return 0u;
+        }
+        std::memcpy(outT, roots.data(), static_cast<size_t>(writeCount) * sizeof(double));
+    }
+    return count;
+}
+
+FRAME_WASM_EXPORT double frame_wasm_spline_turn_integral(const double* cp12, double lo, double hi, double tol) {
+    frame::Vec3d cp[4];
+    if (!loadCp12(cp12, cp) || !std::isfinite(lo) || !std::isfinite(hi) || !std::isfinite(tol) || tol <= 0.0) {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    return frame::spline_sampling::splineTurnIntegral(cp, lo, hi, tol);
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_spline_adaptive_breaks(const double* cp12,
+                                                             double angleDeg,
+                                                             double* outT,
+                                                             uint8_t* outFlags,
+                                                             uint32_t cap) {
+    setLastError("");
+    frame::Vec3d cp[4];
+    if (!loadCp12(cp12, cp)) {
+        setLastError("Invalid cubic control points");
+        return 0u;
+    }
+    std::vector<frame::spline_sampling::AdaptiveBreak> breaks;
+    if (!frame::spline_sampling::adaptiveCubicBreaks(cp, angleDeg, breaks)) {
+        setLastError("Adaptive cubic break calculation failed");
+        return 0u;
+    }
+    const uint32_t count = static_cast<uint32_t>(std::min<size_t>(breaks.size(), UINT32_MAX));
+    const uint32_t writeCount = std::min(count, cap);
+    if (writeCount > 0u) {
+        if (!outT || !outFlags ||
+            !readableRange(outT, writeCount, sizeof(double), alignof(double)) ||
+            !readableRange(outFlags, writeCount, sizeof(uint8_t), 1u)) {
+            setLastError("Invalid adaptive break output buffer");
+            return 0u;
+        }
+        for (uint32_t i = 0; i < writeCount; ++i) {
+            outT[i] = breaks[i].t;
+            outFlags[i] = breaks[i].flags;
+        }
+    }
+    return count;
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_organic_edge_density_one(double dx, double dy, double dz,
+                                                               double ax, double ay, double az,
+                                                               double bx, double by, double bz,
+                                                               double* out16) {
+    if (!out16 || !readableRange(out16, frame::spline_sampling::kOrganicDensitySteps, sizeof(double), alignof(double))) {
+        setLastError("Invalid organic edge density output buffer");
+        return 0u;
+    }
+    frame::spline_sampling::computeOrganicEdgeDensity(dx, dy, dz, ax, ay, az, bx, by, bz, out16);
+    return 1u;
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_organic_edge_density_pack(const float* verts,
+                                                                uint32_t vertCount,
+                                                                float* edges,
+                                                                uint32_t edgeCount,
+                                                                uint32_t start,
+                                                                uint32_t end) {
+    setLastError("");
+    if (start >= end || edgeCount == 0u) return 1u;
+    if (end > edgeCount) {
+        setLastError("Organic edge density range exceeds edge count");
+        return 0u;
+    }
+    const size_t vertsFloats = static_cast<size_t>(vertCount) * 4u;
+    const size_t edgesFloats = static_cast<size_t>(edgeCount) * (8u + frame::spline_sampling::kOrganicDensitySteps);
+    if (!verts || !edges ||
+        vertCount > std::numeric_limits<size_t>::max() / (4u * sizeof(float)) ||
+        edgeCount > std::numeric_limits<size_t>::max() / ((8u + frame::spline_sampling::kOrganicDensitySteps) * sizeof(float)) ||
+        !readableRange(verts, vertsFloats, sizeof(float), alignof(float)) ||
+        !readableRange(edges, edgesFloats, sizeof(float), alignof(float))) {
+        setLastError("Invalid organic edge density buffer");
+        return 0u;
+    }
+    if (!frame::spline_sampling::packOrganicEdgeDensities(verts, vertCount, edges, edgeCount, start, end)) {
+        setLastError("Organic edge density vertex index out of range");
+        return 0u;
+    }
+    return 1u;
 }

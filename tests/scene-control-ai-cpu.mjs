@@ -125,6 +125,8 @@ const {creationSanityCPUChecks} = await (async () => {
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[],timings=[];
  const check=(name,fn)=>{fn();checks.push({name,pass:true});};
  try{
+  const {loadActualBrowserFrameWasmCore}=await import('./wasm-browser-core.mjs');
+  globalThis.frameWasm=await loadActualBrowserFrameWasmCore();
   const kernelSource=extractScript(html,'frame-spline-kernel');
   const K=Function('return ('+kernelSource+')')()();
   // Reference flank handles from the last working catalogue before the text fitter was removed.
@@ -266,6 +268,8 @@ function harness(html){
 }
 
 async function sceneCreateNameCPUChecks(){
+ const {loadActualBrowserFrameWasmCore}=await import('./wasm-browser-core.mjs');
+ globalThis.frameWasm=await loadActualBrowserFrameWasmCore();
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[],timings=[];
  const check=(name,fn)=>{fn();checks.push({name,pass:true});};
  try{

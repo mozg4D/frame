@@ -6,6 +6,7 @@ import {createHash} from "node:crypto";
 import {fileURLToPath} from "node:url";
 import vm from "node:vm";
 import {extractBetween, extractScript, hasCode, extractFunction} from "./source-extract.mjs";
+import {loadActualBrowserFrameWasmCore} from "./wasm-browser-core.mjs";
 import {gunzipSync} from "node:zlib";
 import {packTextFont} from "../tools/pack-text-font.mjs";
 
@@ -58,6 +59,7 @@ function volume(mesh){const p=mesh.positions??mesh.vertices;let sum=0;for(let i=
 function closed(mesh){const edges=new Map();for(let i=0;i<mesh.indices.length;i+=3)for(let k=0;k<3;k++){const a=mesh.indices[i+k],b=mesh.indices[i+(k+1)%3],key=a<b?a+':'+b:b+':'+a;const row=edges.get(key)||[0,0];row[0]++;row[1]+=a<b?1:-1;edges.set(key,row);}assert.ok([...edges.values()].every(([count,sign])=>count===2&&sign===0),'closed, consistently oriented indexed extrusion');}
 function covered(mesh,x,y){const p=mesh.positions??mesh.vertices;for(let i=0;i<mesh.indices.length;i+=3){const pts=Array.from(mesh.indices.subarray(i,i+3),j=>[p[3*j],p[3*j+1]]),cross=(a,b)=>(b[0]-a[0])*(y-a[1])-(b[1]-a[1])*(x-a[0]),signs=pts.map((a,k)=>cross(a,pts[(k+1)%3]));if(signs.every(v=>v>=-1e-10)||signs.every(v=>v<=1e-10))return true;}return false;}
 async function splinePlanarContractChecks({html=null,scope='all',legacyZero=false}={}){
+ globalThis.frameWasm=await loadActualBrowserFrameWasmCore();
  html??=await readFile(new URL('../index.html',import.meta.url),'utf8');
  const checks=[],timings=[],check=(name,fn)=>{fn();checks.push({name,pass:true});},K=loadKernel(html),codec=shapeCodec(html),hash=Function(section(html,'function createFrameHashCodec(){','const FrameHash=createFrameHashCodec();')+';return createFrameHashCodec();')();
  try{
@@ -107,6 +109,7 @@ export async function splineDisplaySamplesCPUChecks() {
     const _logs = [], console = createCapturedConsole(_logs);
     let _exitCode = 0;
     const process = createScopedProcess(code => { _exitCode = code; });
+    globalThis.frameWasm=await loadActualBrowserFrameWasmCore();
     const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
 const kernel=extractScript(html,'frame-spline-kernel');
 const K=Function('return ('+kernel+')')()();
@@ -466,6 +469,7 @@ function makeLongOpenTrough(K, sections = 40) {
 }
 
 async function openCellDetectionChecks() {
+  globalThis.frameWasm = await loadActualBrowserFrameWasmCore();
   const html = await readFile(new URL('../index.html', import.meta.url), 'utf8');
   const K = loadKernel(html);
   const checks = [], timings = [];
@@ -623,13 +627,16 @@ export async function splinePatchSurfaceFormulaChecks() {
     const _logs = [], console = createCapturedConsole(_logs);
     let _exitCode = 0;
     const process = createScopedProcess(code => { _exitCode = code; });
+    const frameWasm = await loadActualBrowserFrameWasmCore();
+    globalThis.frameWasm = frameWasm;
     const html = await readFile(new URL('../index.html', import.meta.url), 'utf8');
 const match = html.match(/<script id="frame-spline-kernel" type="text\/plain">([\s\S]*?)<\/script>/);
 assert.ok(match, 'Missing frame-spline-kernel in index.html');
 
 const sandbox = {
   console, performance, Math, Float64Array, Float32Array, Uint32Array, Int32Array, Uint8Array, Int8Array,
-  Map, Set, WeakMap, WeakSet, Array, Object, Number, String, Boolean, Error, RangeError, Symbol
+  Map, Set, WeakMap, WeakSet, Array, Object, Number, String, Boolean, Error, RangeError, Symbol,
+  frameWasm
 };
 vm.createContext(sandbox);
 vm.runInContext(match[1] + '; globalThis.K = FrameSplineKernel();', sandbox);
@@ -1143,6 +1150,7 @@ const {textPresetChecks} = await (async (H) => {
   async function textPresetChecks(){
  const checks=[],timings=[],check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});if(!pass)throw Error(name+': '+JSON.stringify(detail));};
  try{
+  globalThis.frameWasm=await loadActualBrowserFrameWasmCore();
   const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),reference=JSON.parse(await readFile(new URL('scenes/text-glyph-reference.json',import.meta.url),'utf8')),kernel=html.match(/<script id="frame-spline-kernel" type="text\/plain">([\s\S]*?)<\/script>/)[1],font=H.openSnapshot(new Uint8Array(gunzipSync(Buffer.from(html.match(/<script id="frame-spline-font" type="text\/plain">([^<]+)/)[1],'base64')))),K=Function('return ('+kernel+')')()();K.setFont(font);
   const decoded=K.decodeTextFont(font);check('Compact native spline font retains original provenance and all character splines',font.version===2&&font.sourceSHA256===reference.fontSHA256&&Object.keys(decoded.splines).length===591&&font.numbers instanceof Float64Array&&font.characters instanceof Uint8Array);
   // Exact native control bytes from the independently stored font in commit 1b3689f.

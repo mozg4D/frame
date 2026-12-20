@@ -82,6 +82,8 @@ export async function splineLineCutCPUChecks() {
     const _logs = [], console = createCapturedConsole(_logs);
     let _exitCode = 0;
     const process = createScopedProcess(code => { _exitCode = code; });
+    const {loadActualBrowserFrameWasmCore}=await import('./wasm-browser-core.mjs');
+    globalThis.frameWasm=await loadActualBrowserFrameWasmCore();
     const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),K=Function('return ('+extractScript(html,'frame-spline-kernel')+')')()();
 const cut=Function(extractFunction(html,'frameSplineLineCut')+';return frameSplineLineCut;')();
 const projection={frame:[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1],cx:0,cy:0,pixels:1,ortho:true,near:.01,far:100};

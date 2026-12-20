@@ -1,4 +1,5 @@
 #include "geometry/pwa_cage.hpp"
+#include "geometry/spline_sampling.hpp"
 
 #include <quickjs.h>
 #include <algorithm>
@@ -37,6 +38,89 @@ JSValue decodeUtf8(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
     return result;
 }
 
+bool readCp12(JSContext* ctx, JSValueConst arg, Vec3d cp[4]) {
+    size_t offset = 0, length = 0, size = 0;
+    const u8* bytes = nullptr;
+    JSValue buffer = JS_UNDEFINED;
+    if (JS_IsArrayBuffer(arg)) {
+        bytes = JS_GetArrayBuffer(ctx, &size, arg);
+        length = size;
+    } else {
+        buffer = JS_GetTypedArrayBuffer(ctx, arg, &offset, &length, nullptr);
+        if (JS_IsException(buffer)) return false;
+        bytes = JS_GetArrayBuffer(ctx, &size, buffer);
+    }
+    const bool ok = bytes && offset <= size && length <= size - offset && length == 12u * sizeof(f64);
+    if (ok) {
+        f64 raw[12];
+        std::memcpy(raw, bytes + offset, sizeof(raw));
+        for (i32 k = 0; k < 4; ++k) {
+            cp[k] = {raw[3 * k], raw[3 * k + 1], raw[3 * k + 2]};
+        }
+    }
+    if (!JS_IsUndefined(buffer)) JS_FreeValue(ctx, buffer);
+    if (!ok && !JS_HasException(ctx)) JS_ThrowRangeError(ctx, "Expected 12 Float64 control coordinates");
+    return ok;
+}
+
+JSValue nativeSplineAdaptiveBreaks(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    if (argc != 2) return JS_ThrowTypeError(ctx, "Expected (cpBuf, angle)");
+    Vec3d cp[4];
+    if (!readCp12(ctx, argv[0], cp)) return JS_EXCEPTION;
+    f64 angle = 10.0;
+    if (JS_ToFloat64(ctx, &angle, argv[1]) < 0) return JS_EXCEPTION;
+    std::vector<spline_sampling::AdaptiveBreak> breaks;
+    if (!spline_sampling::adaptiveCubicBreaks(cp, angle, breaks)) {
+        return JS_ThrowRangeError(ctx, "Invalid cubic control points");
+    }
+    std::vector<f64> ts(breaks.size());
+    std::vector<u8> flags(breaks.size());
+    for (size_t i = 0; i < breaks.size(); ++i) {
+        ts[i] = breaks[i].t;
+        flags[i] = breaks[i].flags;
+    }
+    JSValue arr = JS_NewArray(ctx);
+    if (JS_IsException(arr)) return JS_EXCEPTION;
+    JSValue tBuf = JS_NewArrayBufferCopy(ctx, reinterpret_cast<const u8*>(ts.data()), ts.size() * sizeof(f64));
+    if (JS_IsException(tBuf) || JS_SetPropertyUint32(ctx, arr, 0, tBuf) < 0) {
+        JS_FreeValue(ctx, arr);
+        return JS_EXCEPTION;
+    }
+    JSValue fBuf = JS_NewArrayBufferCopy(ctx, flags.data(), flags.size());
+    if (JS_IsException(fBuf) || JS_SetPropertyUint32(ctx, arr, 1, fBuf) < 0) {
+        JS_FreeValue(ctx, arr);
+        return JS_EXCEPTION;
+    }
+    return arr;
+}
+
+JSValue nativeSplineStationaryParams(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    if (argc != 1) return JS_ThrowTypeError(ctx, "Expected (cpBuf)");
+    Vec3d cp[4];
+    if (!readCp12(ctx, argv[0], cp)) return JS_EXCEPTION;
+    std::vector<f64> roots;
+    spline_sampling::stationaryParameters(cp, roots);
+    const u8 dummy = 0;
+    return JS_NewArrayBufferCopy(
+        ctx,
+        roots.empty() ? &dummy : reinterpret_cast<const u8*>(roots.data()),
+        roots.size() * sizeof(f64)
+    );
+}
+
+JSValue nativeSplineTurnIntegral(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    if (argc != 4) return JS_ThrowTypeError(ctx, "Expected (cpBuf, lo, hi, tol)");
+    Vec3d cp[4];
+    if (!readCp12(ctx, argv[0], cp)) return JS_EXCEPTION;
+    f64 lo = 0.0, hi = 1.0, tol = 1e-5;
+    if (JS_ToFloat64(ctx, &lo, argv[1]) < 0 ||
+        JS_ToFloat64(ctx, &hi, argv[2]) < 0 ||
+        JS_ToFloat64(ctx, &tol, argv[3]) < 0) {
+        return JS_EXCEPTION;
+    }
+    return JS_NewFloat64(ctx, spline_sampling::splineTurnIntegral(cp, lo, hi, tol));
+}
+
 struct Kernel {
     JSRuntime* runtime = JS_NewRuntime();
     JSContext* ctx = nullptr;
@@ -51,6 +135,12 @@ struct Kernel {
         const JSValue global = JS_GetGlobalObject(ctx);
         JS_SetPropertyStr(ctx, global, "encodeUtf8", JS_NewCFunction(ctx, encodeUtf8, "encodeUtf8", 1));
         JS_SetPropertyStr(ctx, global, "decodeUtf8", JS_NewCFunction(ctx, decodeUtf8, "decodeUtf8", 1));
+        JS_SetPropertyStr(ctx, global, "nativeSplineAdaptiveBreaks",
+                          JS_NewCFunction(ctx, nativeSplineAdaptiveBreaks, "nativeSplineAdaptiveBreaks", 2));
+        JS_SetPropertyStr(ctx, global, "nativeSplineStationaryParams",
+                          JS_NewCFunction(ctx, nativeSplineStationaryParams, "nativeSplineStationaryParams", 1));
+        JS_SetPropertyStr(ctx, global, "nativeSplineTurnIntegral",
+                          JS_NewCFunction(ctx, nativeSplineTurnIntegral, "nativeSplineTurnIntegral", 4));
         JS_FreeValue(ctx, global);
         generate = JS_Eval(ctx, reinterpret_cast<const char*>(source), sizeof(source) - 1,
                            "frame-spline-kernel.js", JS_EVAL_TYPE_GLOBAL);
@@ -190,18 +280,6 @@ bool readCageResult(const SplineCageData& cage, const char* type, double scale,
 }
 
 } // namespace
-
-bool samplePwaPaths(const SplineCageData& cage, std::vector<spline_edit::SampledPolyline>& paths) {
-    static_assert(sizeof(Vec3d) == 3 * sizeof(double));
-    return readCageResult(cage, "cloner-paths", 1.0, nullptr, [&](JSContext* ctx, JSValueConst result) {
-        paths.resize(cage.sequences.size());
-        for (u32 i = 0; i < paths.size(); ++i) {
-            paths[i].closed = cage.sequences[i].closed;
-            if (!cage.sequences[i].segments.empty() && !readArray(ctx, result, i, paths[i].points)) return false;
-        }
-        return true;
-    });
-}
 
 bool buildPwaCadPlan(const SplineCageData& cage, const SplinePatchOptions& options,
                      RmfRibbonPlan& plan, std::string* error) {

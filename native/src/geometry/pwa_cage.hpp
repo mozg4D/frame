@@ -13,9 +13,7 @@ struct CageGenerator {
     Mat4d latheAxis = Mat4d::identity();
 };
 
-// Return the PWA samples in millimetres, including each closing endpoint.
-bool samplePwaPaths(const SplineCageData& cage, std::vector<spline_edit::SampledPolyline>& paths);
-
+// Return the PWA CAD topology plan using the embedded planner.
 bool buildPwaCadPlan(const SplineCageData& cage, const SplinePatchOptions& options,
                      RmfRibbonPlan& plan, std::string* error = nullptr);
 
