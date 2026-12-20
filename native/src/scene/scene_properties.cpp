@@ -723,6 +723,47 @@ bool SceneStore::remapEntityMaterialFaceTags(EntityId id, std::span<const u32> o
     return changed;
 }
 
+bool SceneStore::remapEntityMaterialFaceTagsBySourceFaces(EntityId id, std::span<const i32> sourceFaces) {
+    auto it = materialTags_.find(id.raw);
+    if (it == materialTags_.end() || it->second.empty()) return false;
+    bool changed = false;
+    const u32 newTriCount   = static_cast<u32>(sourceFaces.size());
+    const u32 maskByteCount = newTriCount == 0u ? 0u : std::max<u32>(1u, (newTriCount + 7u) / 8u);
+    for (auto& tag : it->second) {
+        if (tag.faceIndices.empty()) {
+            if (tag.authoredFaceMaskBytes > 0u && tag.authoredFaceMaskBytes != maskByteCount) {
+                tag.authoredFaceMaskBytes = maskByteCount;
+                changed = true;
+            }
+            continue;
+        }
+        std::vector<u32> oldSorted = tag.faceIndices;
+        std::sort(oldSorted.begin(), oldSorted.end());
+        oldSorted.erase(std::unique(oldSorted.begin(), oldSorted.end()), oldSorted.end());
+        std::vector<u32> remapped;
+        for (u32 f = 0; f < newTriCount; ++f) {
+            const i32 src = sourceFaces[f];
+            if (src >= 0 && std::binary_search(oldSorted.begin(), oldSorted.end(), static_cast<u32>(src))) {
+                remapped.push_back(f);
+            }
+        }
+        if (remapped != tag.faceIndices || (tag.authoredFaceMaskBytes > 0u && tag.authoredFaceMaskBytes != maskByteCount)) {
+            tag.faceIndices = std::move(remapped);
+            if (tag.faceIndices.empty() && tag.cellIndices.empty()) {
+                tag.authoredFaceMaskBytes = maskByteCount;
+            } else if (tag.authoredFaceMaskBytes > 0u) {
+                tag.authoredFaceMaskBytes = maskByteCount;
+            }
+            changed = true;
+        }
+    }
+    if (changed) {
+        fullGpuUploadPending_ = true;
+        ++materialRevision_;
+    }
+    return changed;
+}
+
 void SceneStore::applyMaterialTagsToMesh(EntityId id, CanonicalMesh& mesh) const {
     auto it = materialTags_.find(id.raw);
     if (it == materialTags_.end() || it->second.empty()) return;

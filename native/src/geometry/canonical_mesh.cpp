@@ -386,8 +386,10 @@ void CanonicalMesh::computeCreaseNormals(std::span<const Vec2f> cornerUvs) {
     std::vector<u32>   newEdgeFlags;
     std::vector<u32>   newIdx(cornerCount, 0u);
 
+    std::vector<u32>   aliasFirstOrig;
     newPos.reserve(origVCount + origVCount / 2);
     newNorm.reserve(origVCount + origVCount / 2);
+    aliasFirstOrig.reserve(origVCount + origVCount / 2);
     if (useCornerUvs || keepOrigUvs) newUv.reserve(origVCount + origVCount / 2);
     if (keepEdgeFlg) newEdgeFlags.reserve(origVCount + origVCount / 2);
 
@@ -430,11 +432,62 @@ void CanonicalMesh::computeCreaseNormals(std::span<const Vec2f> cornerUvs) {
                 matchedIdx = static_cast<u32>(newPos.size());
                 newPos.push_back(positions[v]);
                 newNorm.push_back(cornerN);
+                aliasFirstOrig.push_back(v);
                 if (useCornerUvs || keepOrigUvs) newUv.push_back(cornerUv);
                 if (keepEdgeFlg) newEdgeFlags.push_back(cornerEdgeFlg);
                 list.push_back({matchedIdx, cornerUv, cornerEdgeFlg});
+            } else if (v < aliasFirstOrig[matchedIdx]) {
+                aliasFirstOrig[matchedIdx] = v;
             }
             newIdx[ci] = matchedIdx;
+        }
+    }
+
+    // Reorder emitted shading aliases so each original logical vertex's primary
+    // alias appears first in ascending original index order; extra crease/UV
+    // split aliases follow at >= usedLogicalCount.
+    const size_t aliasCount = newPos.size();
+    if (aliasCount > 1u) {
+        std::vector<u8> seenOrig(origVCount, 0u);
+        std::vector<u8> isPrimary(aliasCount, 0u);
+        for (size_t a = 0; a < aliasCount; ++a) {
+            const u32 orig = aliasFirstOrig[a];
+            if (orig < origVCount && !seenOrig[orig]) {
+                seenOrig[orig] = 1u;
+                isPrimary[a]   = 1u;
+            }
+        }
+        std::vector<u32> order(aliasCount);
+        for (size_t a = 0; a < aliasCount; ++a) order[a] = static_cast<u32>(a);
+        std::stable_sort(order.begin(), order.end(), [&](u32 lhs, u32 rhs) {
+            if (isPrimary[lhs] != isPrimary[rhs]) return isPrimary[lhs] > isPrimary[rhs];
+            return aliasFirstOrig[lhs] < aliasFirstOrig[rhs];
+        });
+        bool identity = true;
+        for (size_t a = 0; a < aliasCount; ++a) {
+            if (order[a] != static_cast<u32>(a)) { identity = false; break; }
+        }
+        if (!identity) {
+            std::vector<u32>   invOrder(aliasCount, 0u);
+            std::vector<Vec3f> sortedPos(aliasCount);
+            std::vector<Vec3f> sortedNorm(aliasCount);
+            std::vector<Vec2f> sortedUv((useCornerUvs || keepOrigUvs) ? aliasCount : 0u);
+            std::vector<u32>   sortedEdgeFlags(keepEdgeFlg ? aliasCount : 0u);
+            for (size_t na = 0; na < aliasCount; ++na) {
+                const u32 oa = order[na];
+                invOrder[oa]   = static_cast<u32>(na);
+                sortedPos[na]  = newPos[oa];
+                sortedNorm[na] = newNorm[oa];
+                if (!sortedUv.empty())        sortedUv[na]        = newUv[oa];
+                if (!sortedEdgeFlags.empty()) sortedEdgeFlags[na] = newEdgeFlags[oa];
+            }
+            for (u32& idx : newIdx) {
+                if (idx < aliasCount) idx = invOrder[idx];
+            }
+            newPos  = std::move(sortedPos);
+            newNorm = std::move(sortedNorm);
+            if (!sortedUv.empty())        newUv        = std::move(sortedUv);
+            if (!sortedEdgeFlags.empty()) newEdgeFlags = std::move(sortedEdgeFlags);
         }
     }
 

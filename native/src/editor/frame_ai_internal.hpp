@@ -368,28 +368,52 @@ inline auto makeCommitMeshUndo(SceneStore& scene, std::vector<CanonicalMesh>* me
                                                                                CanonicalMesh before,
                                                                                const std::string& label,
                                                                                std::optional<CompSelSnap> beforeSel = std::nullopt,
-                                                                               std::optional<CompSelSnap> afterSel = std::nullopt) {
+                                                                               std::optional<CompSelSnap> afterSel = std::nullopt,
+                                                                               std::optional<std::vector<MaterialFaceTag>> beforeMatTags = std::nullopt) {
         if (!meshes || mi >= meshes->size()) return;
         CanonicalMesh after = (*meshes)[mi];
+        auto matTagsBytes = [](const std::vector<MaterialFaceTag>& tags) -> u64 {
+            u64 b = static_cast<u64>(tags.capacity()) * sizeof(MaterialFaceTag);
+            for (const auto& t : tags) {
+                b += static_cast<u64>(t.faceIndices.capacity()) * sizeof(u32) +
+                     static_cast<u64>(t.cellIndices.capacity()) * sizeof(u32);
+            }
+            return b;
+        };
+        const bool hasMatTags = beforeMatTags.has_value();
+        std::vector<MaterialFaceTag> bTags, aTags;
+        if (hasMatTags) {
+            bTags = std::move(*beforeMatTags);
+            if (const auto* cur = scene.materialTags(id)) aTags = *cur;
+        }
         HistoryEntry he{};
         he.label = label;
         HistoryCustomOp op{};
-        op.approxBytes = canonicalMeshBytes(before) + canonicalMeshBytes(after) + 256u;
+        op.approxBytes = canonicalMeshBytes(before) + canonicalMeshBytes(after) +
+                         (hasMatTags ? (matTagsBytes(bTags) + matTagsBytes(aTags)) : 0ull) + 256u;
         op.meshLeases.push_back(mi);
         const Guid128 g = scene.isAlive(id) ? scene.guids()[scene.toDense(id)] : Guid128{};
-        op.undoFn = [&scene, meshes, restoreCompSel, mi, g, b = std::move(before), bSel = std::move(beforeSel)]() {
+        op.undoFn = [&scene, meshes, restoreCompSel, mi, g, b = std::move(before), bSel = std::move(beforeSel),
+                     hasMatTags, bt = std::move(bTags)]() {
             if (mi < meshes->size()) {
                 (*meshes)[mi] = b;
                 const EntityId eid = scene.findByGuid(g);
-                if (eid.isValid() && scene.isAlive(eid)) scene.setMeshIndex(eid, mi, (*meshes)[mi].sphere);
+                if (eid.isValid() && scene.isAlive(eid)) {
+                    scene.setMeshIndex(eid, mi, (*meshes)[mi].sphere);
+                    if (hasMatTags) scene.setMaterialTags(eid, bt);
+                }
             }
             if (bSel) restoreCompSel(*bSel);
         };
-        op.redoFn = [&scene, meshes, restoreCompSel, mi, g, a = std::move(after), aSel = std::move(afterSel)]() {
+        op.redoFn = [&scene, meshes, restoreCompSel, mi, g, a = std::move(after), aSel = std::move(afterSel),
+                     hasMatTags, at = std::move(aTags)]() {
             if (mi < meshes->size()) {
                 (*meshes)[mi] = a;
                 const EntityId eid = scene.findByGuid(g);
-                if (eid.isValid() && scene.isAlive(eid)) scene.setMeshIndex(eid, mi, (*meshes)[mi].sphere);
+                if (eid.isValid() && scene.isAlive(eid)) {
+                    scene.setMeshIndex(eid, mi, (*meshes)[mi].sphere);
+                    if (hasMatTags) scene.setMaterialTags(eid, at);
+                }
             }
             if (aSel) restoreCompSel(*aSel);
         };

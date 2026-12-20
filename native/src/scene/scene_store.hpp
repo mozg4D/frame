@@ -674,6 +674,7 @@ public:
     const std::vector<MaterialFaceTag>* materialTags(EntityId id) const;
     void setMaterialTags(EntityId id, std::vector<MaterialFaceTag> tags);
     bool remapEntityMaterialFaceTags(EntityId id, std::span<const u32> oldToNewTriMap, u32 newTriCount);
+    bool remapEntityMaterialFaceTagsBySourceFaces(EntityId id, std::span<const i32> sourceFaces);
     void applyMaterialTagsToMesh(EntityId id, CanonicalMesh& mesh) const;
     u32  effectiveMaterialId(EntityId id) const; // Resolves own unmasked material or inherited ancestor material!
 
