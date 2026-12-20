@@ -268,4 +268,9 @@ bool importShareUrlToScene(std::string_view urlOrHash,
                            f64 mmToSceneScale = 0.001,
                            ViewportCamera* outCamera = nullptr);
 
+#ifndef __EMSCRIPTEN__
+// Configure host fallback asset roots (exeDir, repo root, embedded bundle dir) for stock HASH loading.
+void setFallbackAssetRoots(std::vector<std::filesystem::path> roots);
+#endif
+
 } // namespace frame::hash

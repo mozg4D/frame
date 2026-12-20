@@ -117,6 +117,7 @@ struct GeneratedCellPlan {
 
 struct ExtrusionPlan {
     std::vector<f64> positions; // Flat xyz in mm
+    std::vector<u8>  isCornerVertex; // 1 = authored spline vertex, 0 = interior curve sample
     std::vector<u32> indices;   // Triplet indices into positions/3
     std::vector<u32> walls;     // Edge pairs (a, b) into positions/3
     Vec3d            normal{0.0, 0.0, 1.0};
@@ -130,6 +131,7 @@ struct ExtrusionPlan {
 struct DirectExtrusionSurface {
     std::vector<f32> vertices; // Flat xyz (bottom verts followed by top verts)
     std::vector<u32> indices;
+    std::vector<u8>  triEdgeFlags; // Per-triangle 3-bit cage seam mask (bit0=bc, bit1=ca, bit2=ab)
     Vec3f            boundsMin{};
     Vec3f            boundsMax{};
     u32              cells = 0;

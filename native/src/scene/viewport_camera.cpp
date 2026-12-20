@@ -105,7 +105,7 @@ OrbitDragAnchor ViewportCamera::beginOrbitDrag(Vec3d pivotWorld, bool rememberSu
     anchor.startPitch = pitch_;
     anchor.localX     = dot(v0, r0);
     anchor.localY     = dot(v0, u0);
-    anchor.localZ     = std::clamp(dot(pivotWorld - positionWorld_, f0), 0.05, 1e6);
+    anchor.localZ     = std::clamp(dot(pivotWorld - positionWorld_, f0), 1e-4, 1e6);
     anchor.valid      = true;
     return anchor;
 }
@@ -485,6 +485,30 @@ bool ViewportCamera::fromHashCameraArray(std::span<const f64> vals,
     hasPrev_ = false;
     recomputePose();
     return true;
+}
+
+void ViewportCamera::basisFloat64(Vec3d& outRight, Vec3d& outUp, Vec3d& outForward) const {
+    switch (viewKind_) {
+    case ViewKind::Top:
+        outForward = {0.0, -1.0,  0.0};
+        outRight   = {1.0,  0.0,  0.0};
+        outUp      = {0.0,  0.0,  1.0};
+        break;
+    case ViewKind::Front:
+        outForward = {1.0,  0.0,  0.0};
+        outRight   = {0.0,  0.0,  1.0};
+        outUp      = {0.0,  1.0,  0.0};
+        break;
+    case ViewKind::Right:
+        outForward = {0.0,  0.0, -1.0};
+        outRight   = {1.0,  0.0,  0.0};
+        outUp      = {0.0,  1.0,  0.0};
+        break;
+    case ViewKind::Perspective:
+    default:
+        computePerspBasisFloat64(yaw_, pitch_, roll_, outRight, outUp, outForward);
+        break;
+    }
 }
 
 void ViewportCamera::recomputePose() {

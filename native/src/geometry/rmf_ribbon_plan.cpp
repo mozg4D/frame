@@ -20,14 +20,26 @@ bool buildRmfRibbonPlan(const SplineCageData& cage,
         return false;
     }
 
-    const std::vector<SplineCell> resolvedCells =
-        cage.sourceCells.empty() ? resolveSplineCells(cage) : cage.sourceCells;
+    const f64 scale = options.coordScale > 0.0 ? options.coordScale : 1.0;
+
+    std::vector<SplineCell> resolvedCells;
+    if (!cage.sourceCells.empty()) {
+        resolvedCells = cage.sourceCells;
+    } else if (std::abs(scale - 1.0) > 1e-12) {
+        SplineCageData scaledCage = cage;
+        for (auto& v : scaledCage.vertices) v.pos = v.pos * scale;
+        for (auto& s : scaledCage.segments) {
+            s.ha = s.ha * scale;
+            s.hb = s.hb * scale;
+        }
+        resolvedCells = resolveSplineCells(scaledCage);
+    } else {
+        resolvedCells = resolveSplineCells(cage);
+    }
     if (resolvedCells.empty()) {
         if (outError) *outError = "Spline cage produced no surface cells";
         return false;
     }
-
-    const f64 scale = options.coordScale > 0.0 ? options.coordScale : 1.0;
 
     fast_patch::FastPatchCageInput input;
     input.approxAngle = cage.approxAngle;

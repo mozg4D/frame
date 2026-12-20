@@ -3408,20 +3408,49 @@ bool buildExtrusionSurfaceFromPlan(const ExtrusionPlan& plan,
     const size_t totalIdx = plan.indices.size() * (static_cast<size_t>(startCap) + static_cast<size_t>(endCap))
                           + plan.walls.size() * 3u;
     outSurface.indices.reserve(totalIdx);
-    auto tri = [&](u32 a, u32 b, u32 c) {
+    outSurface.triEdgeFlags.reserve(totalIdx / 3u);
+    auto edgeKey = [](u32 u, u32 v) -> u64 {
+        if (u > v) std::swap(u, v);
+        return (static_cast<u64>(u) << 32u) | static_cast<u64>(v);
+    };
+    std::unordered_set<u64> wallEdges;
+    wallEdges.reserve(plan.walls.size());
+    for (size_t i = 0; i + 1u < plan.walls.size(); i += 2u) {
+        wallEdges.insert(edgeKey(plan.walls[i], plan.walls[i + 1u]));
+    }
+    auto tri = [&](u32 a, u32 b, u32 c, u8 mask) {
         outSurface.indices.push_back(a);
         outSurface.indices.push_back(reverse ? c : b);
         outSurface.indices.push_back(reverse ? b : c);
+        if (reverse) {
+            mask = static_cast<u8>((mask & 1u) | ((mask & 2u) << 1u) | ((mask & 4u) >> 1u));
+        }
+        outSurface.triEdgeFlags.push_back(mask);
     };
     for (size_t i = 0; i < plan.indices.size(); i += 3u) {
         const u32 a = plan.indices[i], b = plan.indices[i + 1u], c = plan.indices[i + 2u];
-        if (startCap) tri(a, c, b);
-        if (endCap) tri(a + static_cast<u32>(count), b + static_cast<u32>(count), c + static_cast<u32>(count));
+        const bool eBC = wallEdges.contains(edgeKey(b, c));
+        const bool eCA = wallEdges.contains(edgeKey(c, a));
+        const bool eAB = wallEdges.contains(edgeKey(a, b));
+        if (startCap) {
+            // Triangle (v0=a, v1=c, v2=b): bit0=(c,b), bit1=(b,a), bit2=(a,c)
+            const u8 mask = static_cast<u8>((eBC ? 1u : 0u) | (eAB ? 2u : 0u) | (eCA ? 4u : 0u));
+            tri(a, c, b, mask);
+        }
+        if (endCap) {
+            // Triangle (v0=a', v1=b', v2=c'): bit0=(b,c), bit1=(c,a), bit2=(a,b)
+            const u8 mask = static_cast<u8>((eBC ? 1u : 0u) | (eCA ? 2u : 0u) | (eAB ? 4u : 0u));
+            tri(a + static_cast<u32>(count), b + static_cast<u32>(count), c + static_cast<u32>(count), mask);
+        }
     }
     for (size_t i = 0; i < plan.walls.size(); i += 2u) {
         const u32 a = plan.walls[i], b = plan.walls[i + 1u];
-        tri(a, b, b + static_cast<u32>(count));
-        tri(a, b + static_cast<u32>(count), a + static_cast<u32>(count));
+        const bool cornerA = (a < plan.isCornerVertex.size()) && (plan.isCornerVertex[a] != 0u);
+        const bool cornerB = (b < plan.isCornerVertex.size()) && (plan.isCornerVertex[b] != 0u);
+        // Tri 1: (v0=a, v1=b, v2=bTop) -> bit0=(b,bTop) vertical at b, bit1=diagonal(0), bit2=(a,b) bottom rim
+        tri(a, b, b + static_cast<u32>(count), static_cast<u8>((cornerB ? 1u : 0u) | 4u));
+        // Tri 2: (v0=a, v1=bTop, v2=aTop) -> bit0=(bTop,aTop) top rim, bit1=(aTop,a) vertical at a, bit2=diagonal(0)
+        tri(a, b + static_cast<u32>(count), a + static_cast<u32>(count), static_cast<u8>(1u | (cornerA ? 2u : 0u)));
     }
     outSurface.boundsMin = bmin;
     outSurface.boundsMax = bmax;
@@ -3519,13 +3548,19 @@ bool buildPlanarExtrusion(const SplineCageData& profile,
 
         ExtrusionPlan plan;
         std::unordered_map<std::string, u32> keyMap;
-        auto pushPt = [&](const std::string& key, Vec3d p) -> u32 {
+        auto pushPt = [&](const std::string& key, Vec3d p, bool isCorner) -> u32 {
             auto it = keyMap.find(key);
-            if (it != keyMap.end()) return it->second;
+            if (it != keyMap.end()) {
+                if (isCorner && it->second < plan.isCornerVertex.size()) {
+                    plan.isCornerVertex[it->second] = 1u;
+                }
+                return it->second;
+            }
             const u32 id = static_cast<u32>(plan.positions.size() / 3u);
             plan.positions.push_back(p.x);
             plan.positions.push_back(p.y);
             plan.positions.push_back(p.z);
+            plan.isCornerVertex.push_back(isCorner ? 1u : 0u);
             keyMap[key] = id;
             return id;
         };
@@ -3536,10 +3571,11 @@ bool buildPlanarExtrusion(const SplineCageData& profile,
             edgeIds[id].reserve(list.size());
             for (size_t i = 0; i < list.size(); ++i) {
                 std::string k;
-                if (i == 0u) k = "v:" + std::to_string(e.a);
-                else if (i + 1u == list.size()) k = "v:" + std::to_string(e.b);
+                bool isCorner = false;
+                if (i == 0u) { k = "v:" + std::to_string(e.a); isCorner = true; }
+                else if (i + 1u == list.size()) { k = "v:" + std::to_string(e.b); isCorner = true; }
                 else k = "s:" + std::to_string(id) + ":" + std::to_string(i);
-                edgeIds[id].push_back(pushPt(k, list[i].position));
+                edgeIds[id].push_back(pushPt(k, list[i].position, isCorner));
             }
         }
 
@@ -3616,7 +3652,7 @@ bool buildPlanarExtrusion(const SplineCageData& profile,
             if (degree[v] == 1u) plan.ends.push_back(v);
         }
         plan.cells = static_cast<u32>(profile.segments.size() + 2u * resolved.fills.size());
-        plan.byteSize = plan.positions.size() * sizeof(f64) + (plan.indices.size() + plan.walls.size()) * sizeof(u32);
+        plan.byteSize = plan.positions.size() * sizeof(f64) + plan.isCornerVertex.size() + (plan.indices.size() + plan.walls.size()) * sizeof(u32);
         out.plan = std::move(plan);
         out.hasNewPlan = true;
         planPtr = &out.plan;
@@ -3685,6 +3721,7 @@ bool buildOrderedExtrusion(const SplineCageData& profile,
                 plan.positions.push_back(p.x);
                 plan.positions.push_back(p.y);
                 plan.positions.push_back(p.z);
+                plan.isCornerVertex.push_back(i == 0u ? 1u : 0u);
                 pos3.push_back(p);
                 const Vec3d rel = p - plane.origin;
                 const f64 x = dot(rel, plane.u);
@@ -3748,7 +3785,7 @@ bool buildOrderedExtrusion(const SplineCageData& profile,
     }
     plan.normal = plane.normal;
     plan.cells = static_cast<u32>(edgeCount + 2u * plan.ranges.size());
-    plan.byteSize = plan.positions.size() * sizeof(f64) + (plan.indices.size() + plan.walls.size()) * sizeof(u32);
+    plan.byteSize = plan.positions.size() * sizeof(f64) + plan.isCornerVertex.size() + (plan.indices.size() + plan.walls.size()) * sizeof(u32);
     out.delta = plan.normal * opts.offset;
     buildExtrusionSurfaceFromPlan(plan, opts.offset, opts.startCap, opts.endCap, false, out.surface);
     out.plan = std::move(plan);
@@ -3852,11 +3889,14 @@ bool generateSplineCage(const GeneratorParams& params,
             }
             out.directSurface.vertices.reserve(totalV);
             out.directSurface.indices.reserve(totalI);
+            out.directSurface.triEdgeFlags.reserve(totalI / 3u);
             for (const auto& p : parts) {
                 const u32 baseV = static_cast<u32>(out.directSurface.vertices.size() / 3u);
                 out.directSurface.vertices.insert(out.directSurface.vertices.end(),
                                                   p.surface.vertices.begin(), p.surface.vertices.end());
                 for (u32 idx : p.surface.indices) out.directSurface.indices.push_back(idx + baseV);
+                out.directSurface.triEdgeFlags.insert(out.directSurface.triEdgeFlags.end(),
+                                                      p.surface.triEdgeFlags.begin(), p.surface.triEdgeFlags.end());
                 out.sources.push_back(p.cage);
             }
             out.hasSources = true;
@@ -4012,6 +4052,9 @@ bool buildGeneratorCageMeters(const CageGenerator& gen,
             };
         }
         mesh.indices = std::move(genOut.directSurface.indices);
+        if (genOut.directSurface.triEdgeFlags.size() == mesh.indices.size() / 3u) {
+            mesh.triEdgeFlags = std::move(genOut.directSurface.triEdgeFlags);
+        }
         for (u32 idx : mesh.indices) {
             if (idx >= mesh.positions.size()) return false;
         }

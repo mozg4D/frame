@@ -185,12 +185,14 @@ u32 appendMeshletsForIndices(MeshletizedMesh& out,
                 bool ca = (ef & 2u) != 0u;
                 bool ab = (ef & 4u) != 0u;
                 if (rot == 1u) {
-                    // (i0,i1,i2) = (b,c,a) => opp i0 is ca, opp i1 is ab, opp i2 is bc
-                    bool nb = ca, nc = ab, na = bc;
+                    // TriKey{v1,v2,v0} == {a,b,c} => (v0,v1,v2) = (c,a,b)
+                    // => opp v0(c) is ab, opp v1(a) is bc, opp v2(b) is ca
+                    bool nb = ab, nc = bc, na = ca;
                     bc = nb; ca = nc; ab = na;
                 } else if (rot == 2u) {
-                    // (i0,i1,i2) = (c,a,b) => opp i0 is ab, opp i1 is bc, opp i2 is ca
-                    bool nb = ab, nc = bc, na = ca;
+                    // TriKey{v2,v0,v1} == {a,b,c} => (v0,v1,v2) = (b,c,a)
+                    // => opp v0(b) is ca, opp v1(c) is ab, opp v2(a) is bc
+                    bool nb = ca, nc = ab, na = bc;
                     bc = nb; ca = nc; ab = na;
                 }
                 extraBits |= kTriHasEdgeMaskBit;

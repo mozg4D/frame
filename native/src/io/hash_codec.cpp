@@ -19,6 +19,19 @@
 
 namespace frame::hash {
 
+#ifndef __EMSCRIPTEN__
+namespace {
+std::vector<std::filesystem::path>& fallbackAssetRootsStorage() {
+    static std::vector<std::filesystem::path> sRoots;
+    return sRoots;
+}
+} // namespace
+
+void setFallbackAssetRoots(std::vector<std::filesystem::path> roots) {
+    fallbackAssetRootsStorage() = std::move(roots);
+}
+#endif
+
 namespace {
 
 constexpr u32 typeWidth(RecordType t) {
@@ -1744,8 +1757,9 @@ bool importHashToSceneImpl(const HashDocument& doc,
         if (!merge && idx < static_cast<size_t>(std::numeric_limits<i32>::max() / 16 - 1)) desc.siblingOrder = static_cast<i32>(idx * 16);
         desc.name        = obj.name;
         desc.guid        = (merge && scene.findByGuid(obj.id).isValid()) ? scene.allocateFreshGuid() : obj.id;
-        desc.local       = local;
-        desc.pivot       = pivot;
+        desc.local            = local;
+        desc.pivot            = pivot;
+        desc.hasExplicitPivot = obj.hasPivot;
         desc.meshIndex   = meshIdx;
         desc.materialId  = baseMatId;
         desc.localSphere = localSphere;
@@ -1820,32 +1834,36 @@ bool importHashToSceneImpl(const HashDocument& doc,
                 parseLibrarySlots(desc.stockAssetParams.librarySlots);
                 std::string relAsset = "models/car.hash";
                 if (ltype == "human") {
-                    std::string gender = "female", pose = "standing";
+                    std::string gender = "male", pose = "standing";
                     if (lp && lp->kind == FrameValue::Kind::Object) {
                         if (const FrameValue* gv = lp->findKey("type"); gv && gv->kind == FrameValue::Kind::String) {
-                            gender = (gv->strVal == "man") ? "male" : "female";
+                            gender = (gv->strVal == "woman" || gv->strVal == "female") ? "female" : "male";
                         }
                         if (const FrameValue* pv = lp->findKey("pose"); pv && pv->kind == FrameValue::Kind::String) {
-                            if (pv->strVal == "sit") pose = "sitting";
-                            else if (pv->strVal == "walk") pose = "walking";
+                            if (pv->strVal == "sit" || pv->strVal == "sitting") pose = "sitting";
+                            else if (pv->strVal == "walk" || pv->strVal == "walking") pose = "walking";
                             else pose = "standing";
                         }
                     }
-                    desc.stockAssetParams.preset = gender;
-                    desc.stockAssetParams.pose   = pose;
+                    desc.stockAssetParams.preset = (gender == "female") ? "woman" : "man";
+                    desc.stockAssetParams.pose   = (pose == "sitting") ? "sit" : (pose == "walking" ? "walk" : "stand");
                     relAsset = "models/human-" + gender + "-1-" + pose + ".hash";
                 } else if (lp && lp->kind == FrameValue::Kind::Object) {
                     if (const FrameValue* cp = lp->findKey("color preset"); cp && cp->kind == FrameValue::Kind::String) {
                         desc.stockAssetParams.preset = cp->strVal;
                     }
                 }
-                // Try loading ALL objects, UVs, and materials from workspace models/ stock asset!
+                // Try loading ALL objects, UVs, and materials from workspace / embedded models/ stock asset!
 #ifndef __EMSCRIPTEN__
-                const std::filesystem::path candidates[] = {
+                std::vector<std::filesystem::path> candidates = {
                     pathFromUtf8(relAsset),
                     std::filesystem::path("..") / pathFromUtf8(relAsset),
-                    std::filesystem::path("c:/Framge_gimini") / pathFromUtf8(relAsset)
+                    std::filesystem::path("../..") / pathFromUtf8(relAsset),
+                    std::filesystem::path("../../..") / pathFromUtf8(relAsset),
                 };
+                for (const auto& root : fallbackAssetRootsStorage()) {
+                    if (!root.empty()) candidates.push_back(root / pathFromUtf8(relAsset));
+                }
                 for (const auto& cand : candidates) {
                     if (std::filesystem::exists(cand)) {
                         HashDocument stockDoc{};

@@ -176,6 +176,10 @@ constexpr u32 kActStockCarPresetCyc    = 969u;
 constexpr u32 kActExtStartRound        = 970u;
 constexpr u32 kActExtEndRound          = 971u;
 constexpr u32 kActParamBoltLenCyc      = 972u;
+constexpr u32 kActParamHwTypeLab       = 973u;
+constexpr u32 kActParamHwSizeLab       = 974u;
+constexpr u32 kActParamBoltLenLab      = 975u;
+constexpr u32 kActStockCarPresetLab    = 976u;
 
 constexpr u32 kActHslBarBase        = 1400u;  // 1400..1402 -> H, S, L bars
 constexpr u32 kActPluginToggleBase  = 1700u;  // 1700..1731 -> toggle discovered plugin enabled

@@ -106,7 +106,7 @@ void csCullInstances(uint3 dtid : SV_DispatchThreadID) {
     // Transparent-only WBOIT cull filter (bit 4 = skip 100% of pure-opaque instances!)
     if ((gPush.lodFlags & 16u) != 0u) {
         GpuMeshDesc mCheck = meshes[inst.meshIndex];
-        bool maybeTrans = (mCheck.matTableCount > 0u);
+        bool maybeTrans = ((inst.flagsAndMaterial & kGpuInstanceOverrideMeshMats) == 0u) && (mCheck.matTableCount > 0u);
         if (!maybeTrans) {
             if ((inst.flagsAndMaterial & kEntityUseMaterialId) != 0u) {
                 uint mid = (inst.flagsAndMaterial >> 8u) & 0xFFFFFFu;

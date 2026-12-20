@@ -9,6 +9,10 @@
 #include <string_view>
 #include <vector>
 
+namespace frame::spline_generators {
+struct GeneratedCellPlan;
+}
+
 namespace frame::parametric {
 
 // =============================================================================
@@ -101,9 +105,17 @@ f64 parseMetricDiameterMm(std::string_view sizeStr, f64 fallbackMm = 6.0);
 // - Nut / Washer / Bolt: hardware mounting plane at Y=0!
 bool generateParamSolid(const ParamSolidDesc& desc, CanonicalMesh& outMesh);
 
-// Generates an exact editable cubic Bezier SplineCageData v4 for any parametric solid
-// (Stage 1 of Make Editable: ParamSolid -> SplinePatch + editable Spline child).
+// Generates an exact editable cubic Bezier SplineCageData for any parametric solid
+// (single unified C++23 source of truth for both Web WASM and Native DX12 FastPatch).
 bool generateParamSolidCage(const ParamSolidDesc& desc, SplineCageData& outCage);
+
+// Low-level unified parametric solid cage builder (returns mm cage when desc.unitScale=1.0
+// and optional pre-resolved cell plan for Capsule Lathe, matching index.html Ze()).
+bool buildParamSolidCageUnified(const ParamSolidDesc& desc,
+                                SplineCageData& outCage,
+                                spline_generators::GeneratedCellPlan* outResolved = nullptr,
+                                bool applyAuthoredOriginOffset = true,
+                                bool populateSourceCells = true);
 
 // Generates an exact cubic Bezier SplineCageData v4 for any parametric spline
 // (Square, Circle, Polyhedron, Text, Helix, Gear, Pulley)

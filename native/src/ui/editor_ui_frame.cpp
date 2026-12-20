@@ -1648,6 +1648,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             BoxStyle lb{};
             lb.dir         = FlexDir::Row;
             lb.align       = Align::Center;
+            lb.flexGrow    = 1.0f;
             lb.heightDip   = 20.0f;
             lb.interactive = true;
             lb.blocksViewportInput = true;
@@ -1707,6 +1708,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             BoxStyle lb{};
             lb.dir         = FlexDir::Row;
             lb.align       = Align::Center;
+            lb.flexGrow    = 1.0f;
             lb.heightDip   = 20.0f;
             lb.interactive = true;
             lb.blocksViewportInput = true;
@@ -1901,19 +1903,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 if (!renaming && dispName.empty()) dispName = "Object_" + std::to_string(slot);
 
                 std::vector<u32> matChipIds;
-                const u32 matSz = static_cast<u32>(scene.materials().size());
-                const u32 baseMatId = matIds[slot];
-                if (baseMatId != kInvalidU32 && baseMatId < matSz) matChipIds.push_back(baseMatId);
-                if (const auto* fts = scene.materialTags(eid)) {
-                    for (const auto& tg : *fts) {
-                        if (tg.materialId < matSz) matChipIds.push_back(tg.materialId);
-                    }
-                } else if (mIdxs[slot] < meshes.size()) {
-                    for (u32 pm : meshes[mIdxs[slot]].materialPalette) {
-                        if (pm < matSz && std::find(matChipIds.begin(), matChipIds.end(), pm) == matChipIds.end()) {
-                            matChipIds.push_back(pm);
-                        }
-                    }
+                for (const auto& mc : scene.collectEntityMaterialChips(eid, meshes)) {
+                    matChipIds.push_back(mc.materialId);
                 }
                 if (matChipIds.size() > 16u) matChipIds.resize(16u);
                 const bool hasUvTag     = (mIdxs[slot] < meshes.size() && meshes[mIdxs[slot]].hasAuthoredUv && !meshes[mIdxs[slot]].uvs.empty());
@@ -2519,14 +2510,21 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                                 const bool sizeMix = isChoiceMixed([&](EntityId e) {
                                     const auto* d = scene.paramSolidDesc(e); return d ? d->hardwareSize : std::string{};
                                 });
+                                auto emitEnumLab = [&](const char* txt, u32 labAct) {
+                                    BoxStyle lb{}; lb.dir = FlexDir::Row; lb.align = Align::Center; lb.flexGrow = 1.0f;
+                                    lb.heightDip = 20.0f; lb.interactive = true; lb.blocksViewportInput = true;
+                                    yoga.beginBox(lb, labAct);
+                                    yoga.addText(txt, FontKind::Mono, 14.0f, palette::kTextDim);
+                                    yoga.endBox();
+                                };
                                 BoxStyle r1{}; r1.dir = FlexDir::Row; r1.align = Align::Center; r1.justify = Justify::SpaceBetween; r1.heightDip = 20.0f;
                                 yoga.beginBox(r1);
-                                yoga.addText("type", FontKind::Mono, 14.0f, palette::kTextDim);
+                                emitEnumLab("type", kActParamHwTypeLab);
                                 yoga.addButton(typeMix ? "multiple" : pd->hardwareType, kActParamHwTypeCyc, false, 14.0f, 5, 1.5f);
                                 yoga.endBox();
                                 BoxStyle r2{}; r2.dir = FlexDir::Row; r2.align = Align::Center; r2.justify = Justify::SpaceBetween; r2.heightDip = 20.0f;
                                 yoga.beginBox(r2);
-                                yoga.addText("size", FontKind::Mono, 14.0f, palette::kTextDim);
+                                emitEnumLab("size", kActParamHwSizeLab);
                                 yoga.addButton(sizeMix ? "multiple" : pd->hardwareSize, kActParamHwSizeCyc, false, 14.0f, 5, 1.5f);
                                 yoga.endBox();
                                 if (pd->shape == SplineShapeType::Bolt) {
@@ -2541,7 +2539,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                                     const std::string lenLbl = lenMix ? "multiple" : (fmtCompact(lenMm, 1) + " mm");
                                     BoxStyle r3{}; r3.dir = FlexDir::Row; r3.align = Align::Center; r3.justify = Justify::SpaceBetween; r3.heightDip = 20.0f;
                                     yoga.beginBox(r3);
-                                    yoga.addText("length", FontKind::Mono, 14.0f, palette::kTextDim);
+                                    emitEnumLab("length", kActParamBoltLenLab);
                                     yoga.addButton(lenLbl, kActParamBoltLenCyc, false, 14.0f, 5, 1.5f);
                                     yoga.endBox();
                                 }
@@ -2947,7 +2945,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                             BoxStyle rr{}; rr.dir = FlexDir::Row; rr.align = Align::Center; rr.justify = Justify::SpaceBetween; rr.heightDip = 20.0f;
                             yoga.beginBox(rr);
                             {
-                                BoxStyle lb{}; lb.dir = FlexDir::Row; lb.align = Align::Center; lb.heightDip = 20.0f;
+                                BoxStyle lb{}; lb.dir = FlexDir::Row; lb.align = Align::Center; lb.flexGrow = 1.0f; lb.heightDip = 20.0f;
                                 lb.interactive = true; lb.blocksViewportInput = true;
                                 yoga.beginBox(lb, kActNumScrubBase + kCamResX);
                                 yoga.addText("resolution", FontKind::Mono, 14.0f, palette::kTextDim);
@@ -3043,7 +3041,13 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                                 const bool cpMix = isChoiceMixed([&](EntityId e) { const auto* p = scene.stockAssetParams(e); return p ? p->preset : std::string{}; });
                                 BoxStyle cr{}; cr.dir = FlexDir::Row; cr.align = Align::Center; cr.justify = Justify::SpaceBetween; cr.heightDip = 20.0f;
                                 yoga.beginBox(cr);
-                                yoga.addText("color preset", FontKind::Mono, 14.0f, palette::kTextDim);
+                                {
+                                    BoxStyle lb{}; lb.dir = FlexDir::Row; lb.align = Align::Center; lb.flexGrow = 1.0f;
+                                    lb.heightDip = 20.0f; lb.interactive = true; lb.blocksViewportInput = true;
+                                    yoga.beginBox(lb, kActStockCarPresetLab);
+                                    yoga.addText("color preset", FontKind::Mono, 14.0f, palette::kTextDim);
+                                    yoga.endBox();
+                                }
                                 yoga.addButton(cpMix ? "multiple" : sap->preset, kActStockCarPresetCyc, false, 14.0f, 5, 1.5f);
                                 yoga.endBox();
                             } else if (sap->kind == "human") {
@@ -3207,7 +3211,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                             r.gap       = 4.0f;
                             yoga.beginBox(r);
 
-                            BoxStyle lb{}; lb.widthDip = 12.0f; lb.heightDip = 16.0f; lb.interactive = true;
+                            BoxStyle lb{}; lb.widthDip = 12.0f; lb.heightDip = 16.0f; lb.interactive = true; lb.blocksViewportInput = true;
                             yoga.beginBox(lb, kActNumScrubBase + hslFids[i]);
                             yoga.addText(kHslLabs[i], FontKind::Mono, 14.0f, hslLabCol);
                             yoga.endBox();
@@ -5599,10 +5603,33 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
     // -------------------------------------------------------------------------
     // 9. Handle Mouse Wheel: Numeric Field Nudge, Doc Scroll, Browser & Panel Scroll
     // -------------------------------------------------------------------------
+    auto resolveWheelEnumAct = [](u32 act) -> u32 {
+        if (act == kActParamHwTypeLab)    return kActParamHwTypeCyc;
+        if (act == kActParamHwSizeLab)    return kActParamHwSizeCyc;
+        if (act == kActParamBoltLenLab)   return kActParamBoltLenCyc;
+        if (act == kActStockCarPresetLab) return kActStockCarPresetCyc;
+        if (act == kActParamHwTypeCyc || act == kActParamHwSizeCyc || act == kActParamBoltLenCyc ||
+            act == kActLightKindCycle || act == kActClnSurfDistCyc || act == kActStockCarPresetCyc ||
+            (act >= kActMorphInterpBase && act < kActMorphInterpBase + kMaxMorphPoseFields)) {
+            return act;
+        }
+        return 0u;
+    };
     if (std::abs(input.wheelDelta) > 1e-4f && !menuOpen_) {
         const u32 hovAct = yoga.hoveredAction();
-        if (!input.ctrlDown && hovAct >= kActNumEditBase && hovAct < kActNumEditBase + kMaxNumericFieldId) {
-            const u32 fid = hovAct - kActNumEditBase;
+        u32 wheelFid = kNumNone;
+        if (!input.ctrlDown) {
+            if (hovAct >= kActNumEditBase && hovAct < kActNumEditBase + kMaxNumericFieldId) {
+                wheelFid = hovAct - kActNumEditBase;
+            } else if (hovAct >= kActNumScrubBase && hovAct < kActNumScrubBase + kMaxNumericFieldId) {
+                wheelFid = hovAct - kActNumScrubBase;
+            } else if (hovAct >= kActHslBarBase && hovAct < kActHslBarBase + 3u) {
+                wheelFid = kMatHue + (hovAct - kActHslBarBase);
+            }
+        }
+        const u32 wheelEnumAct = !input.ctrlDown ? resolveWheelEnumAct(hovAct) : 0u;
+        if (wheelFid != kNumNone) {
+            const u32 fid = wheelFid;
             const auto spec = numericFieldSpec(fid, scene, displayUnitScale(displayUnit_));
             const f64 cur = getCurrentNumericValue(scene, gizmo.coordSpace(), gizmo.pivotEdit(), fid, state, meshes, compSel);
             const f64 mult = input.shiftDown ? 10.0 : (input.altDown ? 0.1 : 1.0);
@@ -5628,15 +5655,13 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 editFieldMixedBlank_ = false;
                 snapshotNumericEditSession(fid, nextVal);
             }
-        } else if (!input.ctrlDown &&
-                   (hovAct == kActParamHwTypeCyc || hovAct == kActParamHwSizeCyc || hovAct == kActParamBoltLenCyc ||
-                    hovAct == kActLightKindCycle || hovAct == kActClnSurfDistCyc || hovAct == kActStockCarPresetCyc)) {
+        } else if (wheelEnumAct != 0u) {
             const EntityId selE = scene.selectedEntity();
             i32 cnt = 0, curI = 0;
-            if (enumCountAndCurrent(hovAct, selE, cnt, curI) && cnt > 1) {
+            if (enumCountAndCurrent(wheelEnumAct, selE, cnt, curI) && cnt > 1) {
                 const i32 dir = (input.wheelDelta > 0.0f) ? 1 : -1;
                 const i32 nxt = std::clamp(curI + dir, 0, cnt - 1);
-                if (nxt != curI) applyEnumIndex(hovAct, selE, nxt, true);
+                if (nxt != curI) applyEnumIndex(wheelEnumAct, selE, nxt, true);
             }
         } else if (input.mouseInside && showCurves_ && insideRect(input.mouseX, input.mouseY, lastCurvesCanvasRect_)) {
             const f64 zoomMul = (input.wheelDelta > 0.0f) ? 0.85 : 1.18;
@@ -5801,14 +5826,11 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             pendingNumScrubField_  = actPressed - kActNumEditBase;
             pendingNumScrubStartX_ = input.mouseX;
             pendingNumScrubStartY_ = input.mouseY;
-        } else if (actPressed == kActLightKindCycle ||
-                   actPressed == kActParamHwSizeCyc || actPressed == kActParamHwTypeCyc || actPressed == kActParamBoltLenCyc ||
-                   actPressed == kActClnSurfDistCyc || actPressed == kActStockCarPresetCyc ||
-                   (actPressed >= kActMorphInterpBase && actPressed < kActMorphInterpBase + kMaxMorphPoseFields)) {
+        } else if (const u32 pressEnumAct = resolveWheelEnumAct(actPressed); pressEnumAct != 0u) {
             const EntityId selE = scene.selectedEntity();
             i32 cnt = 0, startI = 0;
-            if (enumCountAndCurrent(actPressed, selE, cnt, startI) && cnt > 1) {
-                enumScrubAct_          = actPressed;
+            if (enumCountAndCurrent(pressEnumAct, selE, cnt, startI) && cnt > 1) {
+                enumScrubAct_          = pressEnumAct;
                 enumScrubStartX_       = input.mouseX;
                 enumScrubStartY_       = input.mouseY;
                 enumScrubPrevX_        = input.mouseX;
@@ -5819,7 +5841,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 enumScrubMutated_      = false;
                 enumScrubEntity_       = selE;
                 enumScrubBeforeAttr_.clear();
-                if (!(actPressed >= kActMorphInterpBase && actPressed < kActMorphInterpBase + kMaxMorphPoseFields)) {
+                if (!(pressEnumAct >= kActMorphInterpBase && pressEnumAct < kActMorphInterpBase + kMaxMorphPoseFields)) {
                     enumScrubBeforeAttr_ = captureAttrSnaps(scene, selectedSameTypeEntities(scene));
                 }
                 suppressNextEnumClick_ = false;
@@ -6851,9 +6873,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 selectedTagOwner_   = eid;
                 selectedTagChipIdx_ = chipIdx;
                 selectedTagMatId_   = mid;
-                const u32 mi = scene.meshIndices()[sl];
-                const bool hasMaskedFaces = (mi < meshes.size() && !meshes[mi].triMaterialIds.empty() && !meshes[mi].materialPalette.empty()) ||
-                                            (scene.materialTags(eid) && !scene.materialTags(eid)->empty());
+                const auto chips = scene.collectEntityMaterialChips(eid, meshes);
+                const bool hasMaskedFaces = (chipIdx < chips.size() && !chips[chipIdx].isUnmasked);
                 if (hasMaskedFaces) {
                     scene.selectSingle(eid);
                     hostEvent = EditorHostEvent::SelectMaterialMaskPolygons;
@@ -8576,12 +8597,11 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
     // -------------------------------------------------------------------------
     {
         const u32 hovAct = yoga.hoveredAction();
-        auto isNumFieldAct = [](u32 a) -> bool {
+        auto isNumFieldAct = [&](u32 a) -> bool {
             return (a >= kActNumEditBase && a < kActNumEditBase + kMaxNumericFieldId) ||
                    (a >= kActNumScrubBase && a < kActNumScrubBase + kMaxNumericFieldId) ||
                    (a >= kActHslBarBase && a < kActHslBarBase + 3u) ||
-                   a == kActLightKindCycle || a == kActStockCarPresetCyc || a == kActClnSurfDistCyc ||
-                   a == kActParamHwTypeCyc || a == kActParamHwSizeCyc || a == kActParamBoltLenCyc;
+                   resolveWheelEnumAct(a) != 0u;
         };
         if (treeResizing_ || curvesResizing_) {
             desiredCursor_ = gpu::CursorKind::SizeNS;

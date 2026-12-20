@@ -1347,17 +1347,16 @@ void registerCoreSceneCommands(CommandBus& bus,
                 if (t == "nut") {
                     ps.shape = SplineShapeType::Nut;
                     ps.hardwareType = CommandBus::getArg<std::string>(args, "hardwareType") ? *CommandBus::getArg<std::string>(args, "hardwareType") : "regular";
-                    d.name = "Nut";
                 } else if (t == "washer") {
                     ps.shape = SplineShapeType::Washer;
                     ps.hardwareType = CommandBus::getArg<std::string>(args, "hardwareType") ? *CommandBus::getArg<std::string>(args, "hardwareType") : "DIN 125";
-                    d.name = "Washer";
                 } else {
                     ps.shape = SplineShapeType::Bolt;
                     ps.hardwareType = CommandBus::getArg<std::string>(args, "hardwareType") ? *CommandBus::getArg<std::string>(args, "hardwareType") : "DIN 912";
                     ps.boltLength   = std::max(readDouble(args, "boltLength", 0.02), 1e-3);
-                    d.name = "Bolt";
                 }
+                parametric::clampHardwareToCatalogue(ps);
+                d.name = parametric::hardwareAutoName(ps);
             } else {
                 return {false, "Unknown parametric solid type: " + t};
             }

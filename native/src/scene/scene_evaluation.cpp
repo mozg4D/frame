@@ -1,4 +1,5 @@
 #include "scene_store_internal.hpp"
+#include "geometry/cage_resolver.hpp"
 #include "geometry/spline_generators.hpp"
 
 namespace frame {
@@ -561,7 +562,14 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
         if (evaluate && evaluate(cage, opts, outCm) && !outCm.indices.empty()) {
             return true;
         }
-        return evaluateSplinePatch(cage, opts, outCm);
+        // Match HTML/WASM & Dx12SplinePatchGenerator: evaluate planar/cell tolerances in millimetres (1000x scene metres).
+        SplineCageData mmCage = cage;
+        for (auto& v : mmCage.vertices) v.pos = v.pos * 1000.0;
+        for (auto& s : mmCage.segments) { s.ha = s.ha * 1000.0; s.hb = s.hb * 1000.0; }
+        if (!evaluateSplinePatch(mmCage, opts, outCm)) return false;
+        for (auto& p : outCm.positions) p = p * 0.001f;
+        outCm.recomputeBounds();
+        return true;
     };
 
     const u32 n = count();
@@ -604,37 +612,64 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
             for (EntityId child : childrenOf(id)) {
                 collectSplineCagesInGenSpace(id, child, cages);
             }
-            std::vector<CanonicalMesh> parts;
-            for (const auto& cg : cages) {
-                CanonicalMesh part{};
-                if (evalPatch(cg, opts, part) && !part.indices.empty()) parts.push_back(std::move(part));
-            }
-            if (parts.size() == 1) {
-                parts[0].name = names_[i];
-                parts[0].hasAuthoredUv = (opts.patchUV != nullptr);
-                if (sp && sp->hasCustomUvProjection) {
-                    parts[0].uvProjectionMatrix    = sp->uvProjectionMatrix;
-                    parts[0].hasCustomUvProjection = true;
-                }
-                assignGeneratedMesh(id, std::move(parts[0]));
-            } else if (parts.size() > 1) {
-                std::vector<mesh_edit::ConnectSource> srcs;
-                srcs.reserve(parts.size());
-                for (const auto& p : parts) srcs.push_back({&p, Mat4d::identity(), kInvalidU32});
-                CanonicalMesh merged{};
-                if (mesh_edit::connectMeshes(srcs, merged)) {
-                    merged.name = names_[i];
-                    merged.hasAuthoredUv = (opts.patchUV != nullptr);
-                    if (sp && sp->hasCustomUvProjection) {
-                        merged.uvProjectionMatrix    = sp->uvProjectionMatrix;
-                        merged.hasCustomUvProjection = true;
+            if (cages.empty()) {
+                clearGeneratedMesh(id);
+            } else {
+                // Match index.html mergeData(list, patch=true): resolve each independent source cage
+                // in mm, merge cages with c<i>: prefixes, flatten sourceCells with segOffset, and
+                // evaluate once so logical vertex count and triangle order (K::faces masks!) match 1:1.
+                SplineCageData evalCage{};
+                if (cages.size() == 1u) {
+                    evalCage = std::move(cages[0]);
+                } else {
+                    std::vector<SplineCageData> scaledMm = std::move(cages);
+                    for (auto& cg : scaledMm) {
+                        for (auto& v : cg.vertices) v.pos = v.pos * 1000.0;
+                        for (auto& s : cg.segments) { s.ha = s.ha * 1000.0; s.hb = s.hb * 1000.0; }
                     }
-                    assignGeneratedMesh(id, std::move(merged));
+                    evalCage = spline_generators::mergeSplineCages(scaledMm);
+                    u32 segOffset = 0u;
+                    for (const auto& cg : scaledMm) {
+                        if (!cg.sourceCells.empty()) {
+                            for (const auto& sc : cg.sourceCells) {
+                                SplineCell cell = sc;
+                                for (auto& lp : cell.loops) {
+                                    for (auto& ref : lp) ref.edge += segOffset;
+                                }
+                                evalCage.sourceCells.push_back(std::move(cell));
+                            }
+                        } else {
+                            cage_resolver::ResolveResult rr{};
+                            if (cage_resolver::resolveCage(cg, {}, rr, nullptr)) {
+                                for (auto& f : rr.fills) {
+                                    SplineCell cell{};
+                                    cell.loops = std::move(f.loops);
+                                    for (auto& lp : cell.loops) {
+                                        for (auto& ref : lp) ref.edge += segOffset;
+                                    }
+                                    cell.hasPlanar = true;
+                                    cell.planar = f.planar;
+                                    evalCage.sourceCells.push_back(std::move(cell));
+                                }
+                            }
+                        }
+                        segOffset += static_cast<u32>(cg.segments.size());
+                    }
+                    for (auto& v : evalCage.vertices) v.pos = v.pos * 0.001;
+                    for (auto& s : evalCage.segments) { s.ha = s.ha * 0.001; s.hb = s.hb * 0.001; }
+                }
+                CanonicalMesh result{};
+                if (evalPatch(evalCage, opts, result) && !result.indices.empty()) {
+                    result.name = names_[i];
+                    result.hasAuthoredUv = (opts.patchUV != nullptr);
+                    if (sp && sp->hasCustomUvProjection) {
+                        result.uvProjectionMatrix    = sp->uvProjectionMatrix;
+                        result.hasCustomUvProjection = true;
+                    }
+                    assignGeneratedMesh(id, std::move(result));
                 } else {
                     clearGeneratedMesh(id);
                 }
-            } else {
-                clearGeneratedMesh(id);
             }
         }
     };
@@ -664,10 +699,18 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
 
         if (k == EntityKind::ParamSolid && (flags_[i] & kEntityEnabled)) {
             if (const auto* pd = paramSolidDesc(id)) {
+                SplineCageData cage{};
                 CanonicalMesh cm{};
-                if (parametric::generateParamSolid(*pd, cm)) {
+                SplinePatchOptions opts{};
+                opts.mode    = SplinePatchMode::Cad;
+                opts.subdiv  = 0u;
+                opts.autoLod = false;
+                if (parametric::generateParamSolidCage(*pd, cage) && evalPatch(cage, opts, cm)) {
                     cm.name = names_[i];
+                    cm.hasAuthoredUv = false;
                     assignGeneratedMesh(id, std::move(cm));
+                } else {
+                    clearGeneratedMesh(id);
                 }
             }
         } else if (k == EntityKind::ParamSpline) {

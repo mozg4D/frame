@@ -210,6 +210,7 @@ set(CORE_IO_EXPORTS
     _frame_wasm_organic_edge_density_one
     _frame_wasm_organic_edge_density_pack
     _frame_wasm_spline_primitive
+    _frame_wasm_param_solid_cage
     _frame_wasm_cage_resolve
     _frame_wasm_cage_translated_rings
     _frame_wasm_cubic_fit

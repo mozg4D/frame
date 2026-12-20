@@ -518,7 +518,8 @@ EntityId ClickStackPicker::resolveClick(const SceneStore& scene,
                                         f32 mouseY,
                                         EntityId gpuFrontHit,
                                         ActiveSymmetryOccurrence gpuFrontSymOcc,
-                                        ActiveSymmetryOccurrence* outSymOcc) {
+                                        ActiveSymmetryOccurrence* outSymOcc,
+                                        bool allowCycle) {
     if (outSymOcc) *outSymOcc = {};
     auto vecEq = [](const Vec3d& a, const Vec3d& b) {
         return a.x == b.x && a.y == b.y && a.z == b.z;
@@ -570,6 +571,7 @@ EntityId ClickStackPicker::resolveClick(const SceneStore& scene,
     const f32 dx = mouseX - lastX_;
     const f32 dy = mouseY - lastY_;
     const bool sameSpot =
+        allowCycle &&
         hasLastClick_ &&
         cameraSame &&
         sceneSame &&

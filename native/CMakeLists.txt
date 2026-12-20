@@ -378,6 +378,12 @@ set(FRAME_BUNDLE_RC  "${FRAME_BUNDLE_DIR}/frame_bundle.rc")
 set(FRAME_MODULES_BIN "${FRAME_BUNDLE_DIR}/frame_modules.bin")
 set(FRAME_NATIVE_RC_SRC "")
 if(Python3_Interpreter_FOUND)
+    file(GLOB FRAME_STOCK_MODELS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../models/*.hash")
+    file(GLOB FRAME_STOCK_TEXTURES CONFIGURE_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/../textures/*.webp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../textures/*.png"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../textures/*.jpg"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../textures/*.jpeg")
     add_custom_command(
         OUTPUT "${FRAME_BUNDLE_BIN}" "${FRAME_BUNDLE_ICO}" "${FRAME_BUNDLE_RC}"
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/pack_bundle.py"
@@ -387,6 +393,8 @@ if(Python3_Interpreter_FOUND)
             --repo-root "${CMAKE_CURRENT_SOURCE_DIR}/.."
             --out-dir "${FRAME_BUNDLE_DIR}"
         DEPENDS ${ALL_DXIL_SHADERS}
+            ${FRAME_STOCK_MODELS}
+            ${FRAME_STOCK_TEXTURES}
             "${CMAKE_CURRENT_SOURCE_DIR}/cmake/pack_bundle.py"
             "${FRAME_AGILITY_DIR}/bin/x64/D3D12Core.dll"
             "${FRAME_AGILITY_DIR}/bin/x64/D3D12StateObjectCompiler.dll"

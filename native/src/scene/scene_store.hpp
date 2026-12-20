@@ -41,6 +41,11 @@ enum EntityFlags : u8 {
     kEntityCurvatureGaussian = 1u << 7, // Per-entity CurvatureTag GPU shading: Gaussian curvature (signed)
 };
 
+// GPU-only bit 5 in GpuInstanceData::flagsAndMaterial (CPU flags_[slot] uses bit 5 for kEntityEnabled,
+// which packGpuSlot/packOccurrence strip before writing GPU instances).
+// When set, the instance's materialId unconditionally overrides per-triangle mesh material masks.
+static constexpr u8 kGpuInstanceOverrideMeshMats = 1u << 5;
+
 enum class EntityKind : u8 {
     Group       = 0,
     Mesh        = 1,
@@ -244,8 +249,9 @@ struct EvaluatedOccurrence {
     u8               roughness8           = 115;
     u8               metallic8            = 20;
     u8               matType              = 0;
-    u8               flags                = kEntityVisible | kEntityEnabled;
-    bool             isSymmetryOccurrence = false;
+    u8               flags                     = kEntityVisible | kEntityEnabled;
+    bool             isSymmetryOccurrence      = false;
+    bool             overrideMeshMaterialMasks = false;
 };
 
 // Transient clicked Symmetry occurrence (selects authored source, draws gizmo at clicked reflection, conjugates delta back!)
@@ -263,8 +269,9 @@ struct EntityCreateDesc {
     Guid128     guid{}; // Optional explicit 128-bit HASH GUID (auto-generated if invalid/zero)
     EntityKind  kind        = EntityKind::Mesh;
     EntityId    parent      = EntityId::invalid();
-    Mat4d       local       = Mat4d::identity();
-    Mat4d       pivot       = Mat4d::identity();
+    Mat4d       local            = Mat4d::identity();
+    Mat4d       pivot            = Mat4d::identity();
+    bool        hasExplicitPivot = false; // Authored K::pivot present (e.g. identity pivot on Extrude must not be auto-overwritten)
     u32         meshIndex   = kInvalidU32;
     u32         materialId  = kInvalidU32; // Optional index into SceneStore::materials()
     BoundingSphere4f localSphere{0.0f, 0.0f, 0.0f, 1.0f};
@@ -674,6 +681,19 @@ public:
 
     const std::vector<MaterialFaceTag>* materialTags(EntityId id) const;
     void setMaterialTags(EntityId id, std::vector<MaterialFaceTag> tags);
+    struct EntityMaterialChip {
+        u32     materialId        = kInvalidU32;
+        u32     tagIndex          = kInvalidU32; // Index into materialTags(id), or kInvalidU32 for synthetic base/palette chip
+        Guid128 tagUid{};
+        bool    isUnmasked        = true;
+        bool    representsBaseMat = false;
+        bool    isPaletteFallback = false;
+    };
+    static bool isUnmaskedMaterialTag(const MaterialFaceTag& tag) {
+        return tag.faceIndices.empty() && tag.cellIndices.empty() && tag.authoredFaceMaskBytes == 0u;
+    }
+    std::vector<EntityMaterialChip> collectEntityMaterialChips(EntityId id,
+                                                               std::span<const CanonicalMesh> meshes = {}) const;
     bool remapEntityMaterialFaceTags(EntityId id, std::span<const u32> oldToNewTriMap, u32 newTriCount);
     bool remapEntityMaterialFaceTagsBySourceFaces(EntityId id, std::span<const i32> sourceFaces);
     void applyMaterialTagsToMesh(EntityId id, CanonicalMesh& mesh) const;

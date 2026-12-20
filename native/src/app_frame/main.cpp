@@ -407,6 +407,7 @@ int main(int argc, char** argv) {
     render::MaterialSystem materials;
     materials.init(dx12);
     materials.setFallbackAssetDir(embeddedAssetsDir);
+    hash::setFallbackAssetRoots({exeDir, exeDir / ".." / ".." / "..", embeddedAssetsDir});
 
     ui::UiRenderer uiRenderer;
     uiRenderer.init(dx12, shaderDir);
@@ -3146,7 +3147,6 @@ int main(int argc, char** argv) {
             exeDir / rel,
             exeDir / ".." / ".." / ".." / rel,
             embeddedAssetsDir.empty() ? std::filesystem::path{} : (embeddedAssetsDir / rel),
-            std::filesystem::path("c:/Framge_gimini") / rel,
         };
         for (const auto& cand : candidates) {
             if (!cand.empty() && std::filesystem::exists(cand)) return cand;
@@ -3500,7 +3500,7 @@ int main(int argc, char** argv) {
         Vec3d camUp = normalize(Vec3d{w.m[4], w.m[5], w.m[6]});
         if (length(camUp) < 1e-6) camUp = {0.0, 1.0, 0.0};
         auto itDist = cameraPivotDistMap.find(camId.raw);
-        const f64 dist = (itDist != cameraPivotDistMap.end() && itDist->second > 0.05)
+        const f64 dist = (itDist != cameraPivotDistMap.end() && itDist->second > 1e-4)
                              ? itDist->second
                              : std::clamp(length(pos), 0.1, 10000.0);
         const Vec3d tgt = pos + fwd * dist;
@@ -3645,15 +3645,14 @@ int main(int argc, char** argv) {
         if (!camId.isValid() || !scene.isAlive(camId)) return;
         const u32 s = scene.toDense(camId);
         if (scene.kinds()[s] != EntityKind::Camera) return;
-        const Vec3f rF = srcCam.right();
-        const Vec3f uF = srcCam.up();
-        const Vec3f fF = srcCam.forward();
+        Vec3d rD{}, uD{}, fD{};
+        srcCam.basisFloat64(rD, uD, fD);
         const Vec3d pos = srcCam.positionWorld();
         Mat4d camW = Mat4d::identity();
         // Canonical Web Camera axes: col0 = +forward, col1 = +up, col2 = -right (det = +1)
-        camW.m[0] = fF.x;  camW.m[1] = fF.y;  camW.m[2] = fF.z;  camW.m[3] = 0.0;
-        camW.m[4] = uF.x;  camW.m[5] = uF.y;  camW.m[6] = uF.z;  camW.m[7] = 0.0;
-        camW.m[8] = -rF.x; camW.m[9] = -rF.y; camW.m[10] = -rF.z; camW.m[11] = 0.0;
+        camW.m[0] = fD.x;  camW.m[1] = fD.y;  camW.m[2] = fD.z;  camW.m[3] = 0.0;
+        camW.m[4] = uD.x;  camW.m[5] = uD.y;  camW.m[6] = uD.z;  camW.m[7] = 0.0;
+        camW.m[8] = -rD.x; camW.m[9] = -rD.y; camW.m[10] = -rD.z; camW.m[11] = 0.0;
         camW.m[12] = pos.x; camW.m[13] = pos.y; camW.m[14] = pos.z; camW.m[15] = 1.0;
 
         Mat4d newLocal = camW;
@@ -3662,7 +3661,7 @@ int main(int argc, char** argv) {
             newLocal = Mat4d::mulAffine(Mat4d::inverseAffine(scene.worldTransforms()[pSlot]), camW);
         }
         const Mat4d prevLocal = beforeLocalOpt ? *beforeLocalOpt : scene.localTransforms()[s];
-        cameraPivotDistMap[camId.raw] = std::max(srcCam.distance(), 0.05);
+        cameraPivotDistMap[camId.raw] = std::max(srcCam.distance(), 1e-4);
         scene.setLocalTransform(camId, newLocal);
         if (commitUndo) {
             f64 maxDiff = 0.0;
@@ -5857,7 +5856,6 @@ int main(int argc, char** argv) {
             exeDir / "textures",
             exeDir / ".." / ".." / ".." / "textures",
             embeddedAssetsDir.empty() ? std::filesystem::path{} : (embeddedAssetsDir / "textures"),
-            std::filesystem::path("c:/Framge_gimini/textures"),
         };
         for (const auto& tc : texCandidates) {
             if (!tc.empty() && std::filesystem::is_directory(tc)) {
@@ -9143,7 +9141,7 @@ int main(int argc, char** argv) {
                 if (allowSync && pickTargets.visBufValid && renderer.uploadedInstanceCount() > 0u) {
                     if (outPickExecutedOpt) *outPickExecutedOpt = true;
                     if (renderer.pickPixelSync(pickTargets, panes[paneIdx].cam, renderer.uploadedInstanceCount(), cx, cy, outPk)) {
-                        pickCamPos = panes[paneIdx].cam.positionWorld();
+                        pickCamPos = pickTargets.visBufCamPoseValid ? pickTargets.visBufCamPosWorld : panes[paneIdx].cam.positionWorld();
                         validPick  = (outPk.hitValid != 0u);
                     }
                 } else if (renderer.lastPickHasMeta() &&
@@ -9229,7 +9227,7 @@ int main(int argc, char** argv) {
                 if (fromSurf) activeCam.rememberSurfacePoint(anchorW);
                 const Vec3f fwd = activeCam.forward();
                 const f64 projD = dot(anchorW - activeCam.positionWorld(), Vec3d{fwd.x, fwd.y, fwd.z});
-                panSurfaceDepth = (std::isfinite(projD) && projD > 0.05) ? projD : -1.0;
+                panSurfaceDepth = (std::isfinite(projD) && projD > 1e-4) ? projD : -1.0;
             }
             if (in.middleClicked && !exePlayerMode) {
                 if (prePanPoseValid) {
@@ -10551,14 +10549,17 @@ int main(int argc, char** argv) {
                 if (!captured && playerNavAllowed) {
                     // On fresh uncaptured left-press (not chorded with right), lock cursor-anchored orbit pivot & record press origin for Ortho marquee!
                     if (in.leftJustPressed && !in.rightDown) {
-                        mainLeftPressPx = {in.mouseX, in.mouseY};
+                        mainLeftPressPx = {in.pressStartX, in.pressStartY};
+                        f32 pressLx = lx, pressLy = ly;
+                        u32 pressPw = pw, pressPh = ph;
+                        localMouseInPane(activePaneIdx, in.pressStartX, in.pressStartY, pressLx, pressLy, pressPw, pressPh);
                         bool fromSurf = false;
                         render::PickResultCpu pressPk{};
                         Vec3d pressMeshW{};
                         bool pressHasMesh = false;
                         bool pressPickExecuted = false;
                         const Vec3d anchorW = resolveNavAnchor(
-                            activePaneIdx, lx, ly, pw, ph, true, fromSurf, &pressPk, &pressMeshW, &pressHasMesh, &pressPickExecuted);
+                            activePaneIdx, pressLx, pressLy, pressPw, pressPh, true, fromSurf, &pressPk, &pressMeshW, &pressHasMesh, &pressPickExecuted);
                         mainPressPick         = pressPk;
                         mainPressPickValid    = pressPickExecuted;
                         mainPressPickWorld    = pressMeshW;
@@ -10668,6 +10669,7 @@ int main(int argc, char** argv) {
                                                    pw, ph,
                                                    mainRightZoomAnchorValid ? &mainRightZoomAnchor : nullptr,
                                                    false);
+                            mainOrbitAnchor.valid = false;
                             camMovedByDrag = true;
                         }
                     }
@@ -10677,6 +10679,13 @@ int main(int argc, char** argv) {
                         bool wheelFromSurf = false;
                         const Vec3d wheelAnchor = resolveNavAnchor(activePaneIdx, lx, ly, pw, ph, false, wheelFromSurf);
                         activeCam.zoomAtCursor(in.wheelDelta, lx, ly, pw, ph, &wheelAnchor, wheelFromSurf);
+                        if (mainViewportPressOwned && in.leftDown && !activeCam.isOrtho()) {
+                            mainOrbitAnchor  = activeCam.beginOrbitDrag(wheelAnchor, wheelFromSurf);
+                            mainOrbitAccumDx = 0.0;
+                            mainOrbitAccumDy = 0.0;
+                        } else {
+                            mainOrbitAnchor.valid = false;
+                        }
                         camMovedByWheel = true;
                     }
                     gizmo.setDpiScale(uiState.osDpiScale);
@@ -10699,7 +10708,7 @@ int main(int argc, char** argv) {
                             scene.markCameraNavigated(activeCameraEntity);
                             lookThroughNavActive = false;
                         }
-                        if (camMovedByWheel && !lookThroughNavActive) {
+                        if (camMovedByWheel) {
                             syncCameraEntityFromViewport(activeCameraEntity, activeCam, false);
                             scene.markCameraNavigated(activeCameraEntity);
                         }
@@ -10818,6 +10827,11 @@ int main(int argc, char** argv) {
                             pk                 = mainPressPick;
                             hasPickWorld       = mainPressPickHasWorld;
                             pickWorld          = mainPressPickWorld;
+                            pickSurfDepth      = -1.0f;
+                            if (hasPickWorld) {
+                                Vec2f tmpPx{};
+                                if (!activeCam.projectWorldToScreen(pickWorld, pw, ph, tmpPx, &pickSurfDepth)) pickSurfDepth = -1.0f;
+                            }
                             mainPressPickValid = false;
                         } else {
                             hasPickWorld = resolvePanePick(activePaneIdx, lx, ly, pw, ph, true, pk, pickWorld, pickSurfDepth);
@@ -10917,9 +10931,52 @@ int main(int argc, char** argv) {
                                 const u8 spMask = (editMode == mesh_edit::EditMode::Vertex)
                                                       ? (in.ctrlDown ? 0x7u : 0x3u)
                                                       : (editMode == mesh_edit::EditMode::Edge ? 0x5u : 0x0u);
-                                const auto hit = (spMask != 0u)
+                                auto hit = (spMask != 0u)
                                     ? spline_edit::pickSplineControl(sd->cage, splineSel, sw, projFn, lx, ly, 11.0f * uiState.effUiScale, spMask)
                                     : spline_edit::SplinePickHit{};
+                                const EntityId patchSurf = resolveSplinePatchSurfaceOwner(activeSplineId);
+                                const EntityId frontObj  = (hasPickWorld && pk.hitValid != 0u)
+                                                               ? scene.resolvePickedOccurrence(pk.instanceIdx, EntityId{pk.entityRaw})
+                                                               : EntityId::invalid();
+                                const bool frontIsForeign = frontObj.isValid() && scene.isAlive(frontObj) &&
+                                                            frontObj != activeSplineId && (!patchSurf.isValid() || frontObj != patchSurf);
+                                // Reject occluded spline controls behind a closer solid foreign object.
+                                if (hit.kind != spline_edit::SplinePickKind::None && frontIsForeign &&
+                                    isSurfaceSnapShadingMode(panes[activePaneIdx].shadingMode) && pickSurfDepth > 0.0f) {
+                                    Vec3d localHit{};
+                                    bool haveLocal = false;
+                                    if (hit.kind == spline_edit::SplinePickKind::Vertex && hit.index < sd->cage.vertices.size()) {
+                                        localHit = sd->cage.vertices[hit.index].pos;
+                                        haveLocal = true;
+                                    } else if (hit.kind == spline_edit::SplinePickKind::Handle && hit.index < sd->cage.segments.size()) {
+                                        const auto& seg = sd->cage.segments[hit.index];
+                                        const u32 vi = hit.handleIsStart ? seg.a : seg.b;
+                                        if (vi < sd->cage.vertices.size()) {
+                                            localHit = sd->cage.vertices[vi].pos + (hit.handleIsStart ? seg.ha : seg.hb);
+                                            haveLocal = true;
+                                        }
+                                    } else if (hit.kind == spline_edit::SplinePickKind::Segment && hit.index < sd->cage.segments.size()) {
+                                        const auto& seg = sd->cage.segments[hit.index];
+                                        if (seg.a < sd->cage.vertices.size() && seg.b < sd->cage.vertices.size()) {
+                                            const Vec3d p0 = sd->cage.vertices[seg.a].pos;
+                                            const Vec3d p3 = sd->cage.vertices[seg.b].pos;
+                                            const Vec3d p1 = p0 + seg.ha;
+                                            const Vec3d p2 = p3 + seg.hb;
+                                            const f64 t = std::clamp(hit.segmentT, 0.0, 1.0);
+                                            const f64 u = 1.0 - t;
+                                            localHit = p0 * (u * u * u) + p1 * (3.0 * u * u * t) + p2 * (3.0 * u * t * t) + p3 * (t * t * t);
+                                            haveLocal = true;
+                                        }
+                                    }
+                                    if (haveLocal) {
+                                        Vec2f tmpPx{};
+                                        f32 hitDepth = 0.0f;
+                                        if (activeCam.projectWorldToScreen(sw.transformPoint(localHit), pw, ph, tmpPx, &hitDepth) &&
+                                            hitDepth > pickSurfDepth + std::max(1e-3f, pickSurfDepth * 2e-3f)) {
+                                            hit.kind = spline_edit::SplinePickKind::None;
+                                        }
+                                    }
+                                }
                                 if (hit.kind == spline_edit::SplinePickKind::Handle) {
                                     splineSel.selectHandle({hit.index, hit.handleIsStart});
                                     handledSplineClick = true;
@@ -11000,13 +11057,16 @@ int main(int argc, char** argv) {
                                         }
                                     }
                                 } else if (!in.shiftDown && !in.ctrlDown) {
-                                    // AGENTS.md: plain component miss clears component selection & gizmo WITHOUT deselecting the object!
+                                    // Plain component miss clears component selection; if user clicked another visible object,
+                                    // fall through so that front object becomes selected (matching HTML).
                                     splineSel.clear();
                                     selectedPatchCells.clear();
                                     compSel.clear();
                                     gizmo.clearHover();
                                     gizmo.clearTempComponentPivot();
-                                    handledSplineClick = true;
+                                    if (!frontIsForeign) {
+                                        handledSplineClick = true;
+                                    }
                                 }
                             }
                         }
@@ -11072,30 +11132,30 @@ int main(int argc, char** argv) {
                                     else if (editMode == mesh_edit::EditMode::Edge)    compSel.selectEdge(compHit.edge, in.shiftDown, in.ctrlDown);
                                     else if (editMode == mesh_edit::EditMode::Polygon) compSel.selectFace(compHit.triIndex, in.shiftDown, in.ctrlDown);
                                 } else {
-                                    // OP-10.02: clicking a different inactive mesh in component mode switches active mesh!
-                                    EntityId otherMesh = EntityId::invalid();
+                                    // OP-10.02: clicking any different visible object in component mode switches active selection!
+                                    EntityId otherObj = EntityId::invalid();
                                     if (!in.shiftDown && !in.ctrlDown) {
                                         if (hasPickWorld && pk.hitValid != 0u && pk.entityRaw != compOwner.raw) {
                                             const EntityId cand = scene.resolvePickedOccurrence(pk.instanceIdx, EntityId{pk.entityRaw});
-                                            if (cand.isValid() && scene.isAlive(cand) && cand != compOwner &&
-                                                scene.kinds()[scene.toDense(cand)] == EntityKind::Mesh) {
-                                                otherMesh = cand;
+                                            if (cand.isValid() && scene.isAlive(cand) && cand != compOwner) {
+                                                otherObj = cand;
                                             }
                                         } else if (!checkOcc) {
                                             const EntityId cand = pickEdgeOnOrWireMeshEntity(scene, assets, activeCam, pw, ph, uiState.effUiScale, lx, ly, false);
-                                            if (cand.isValid() && scene.isAlive(cand) && cand != compOwner &&
-                                                scene.kinds()[scene.toDense(cand)] == EntityKind::Mesh) {
-                                                otherMesh = cand;
+                                            if (cand.isValid() && scene.isAlive(cand) && cand != compOwner) {
+                                                otherObj = cand;
                                             }
                                         }
                                     }
-                                    if (otherMesh.isValid()) {
-                                        cmdBus.dispatch("scene.selectMany", {{"entities", std::vector<EntityId>{otherMesh}}, {"mode", std::string("replace")}});
+                                    if (otherObj.isValid()) {
+                                        cmdBus.dispatch("scene.selectMany", {{"entities", std::vector<EntityId>{otherObj}}, {"mode", std::string("replace")}});
                                         compSel.clear();
+                                        splineSel.clear();
                                         selectedPatchCells.clear();
                                         compTopoDirty = true;
                                         gizmo.clearHover();
                                         gizmo.clearTempComponentPivot();
+                                        stackPicker.reset();
                                         editorUi.scrollToSelected(scene);
                                     } else if (!in.shiftDown && !in.ctrlDown) {
                                         compSel.clear();
@@ -11140,11 +11200,21 @@ int main(int argc, char** argv) {
                                 resolved       = spEntity;
                                 resolvedSymOcc = {};
                             } else {
+                                auto isEntityTransparentForPick = [&](EntityId eid) -> bool {
+                                    if (!eid.isValid() || !scene.isAlive(eid)) return false;
+                                    const u32 mid = scene.effectiveMaterialId(eid);
+                                    return mid < scene.materials().size() && scene.materials()[mid].opac > 0.5;
+                                };
+                                const render::ShadingMode pm = panes[activePaneIdx].shadingMode;
+                                const bool pureWireOrIso = (pm == render::ShadingMode::Wireframe || pm == render::ShadingMode::IsoparmsOnly);
+                                const EntityId curSingle = (scene.selectedCount() == 1u) ? scene.selectedEntity() : EntityId::invalid();
+                                const bool allowCycle = (editMode == mesh_edit::EditMode::Object) &&
+                                                        (pureWireOrIso || isEntityTransparentForPick(frontHit) || isEntityTransparentForPick(curSingle));
                                 resolved = stackPicker.resolveClick(
-                                    scene, assets.canonical, activeCam, pw, ph, lx, ly, frontHit, clickedSymOcc, &resolvedSymOcc);
+                                    scene, assets.canonical, activeCam, pw, ph, lx, ly, frontHit, clickedSymOcc, &resolvedSymOcc, allowCycle);
                                 // W3.8: Edge-on planar mesh (e.g. Disk/Plane in Front/Right ortho) & wireframe fallback!
-                                if (!resolved.isValid() && panes[activePaneIdx].shadingMode != render::ShadingMode::Off) {
-                                    const bool edgeOnly = isSurfaceSnapShadingMode(panes[activePaneIdx].shadingMode);
+                                if (!resolved.isValid() && pm != render::ShadingMode::Off) {
+                                    const bool edgeOnly = isSurfaceSnapShadingMode(pm);
                                     resolved = pickEdgeOnOrWireMeshEntity(scene, assets, activeCam, pw, ph, uiState.effUiScale, lx, ly, edgeOnly, &resolvedSymOcc);
                                 }
                             }
@@ -11283,7 +11353,8 @@ int main(int argc, char** argv) {
                     const u32 dcx = static_cast<u32>(std::clamp(dlx, 0.0f, static_cast<f32>(dTargets.width - 1u)));
                     const u32 dcy = static_cast<u32>(std::clamp(dly, 0.0f, static_cast<f32>(dTargets.height - 1u)));
                     if (renderer.pickPixelSync(dTargets, dCam, renderer.uploadedInstanceCount(), dcx, dcy, dPk) && dPk.hitValid != 0u) {
-                        meshW   = dCam.positionWorld() + Vec3d{dPk.hitPosCamRel.x, dPk.hitPosCamRel.y, dPk.hitPosCamRel.z};
+                        const Vec3d pickCamPos = dTargets.visBufCamPoseValid ? dTargets.visBufCamPosWorld : dCam.positionWorld();
+                        meshW   = pickCamPos + Vec3d{dPk.hitPosCamRel.x, dPk.hitPosCamRel.y, dPk.hitPosCamRel.z};
                         Vec2f tmpPx{};
                         if (!dCam.projectWorldToScreen(meshW, paneW, paneH, tmpPx, &meshD)) meshD = -1.0f;
                         hasMesh = true;
@@ -11316,7 +11387,7 @@ int main(int argc, char** argv) {
                 if (fromSurf) dCam.rememberSurfacePoint(anchorW);
                 const Vec3f fwd = dCam.forward();
                 const f64 projD = dot(anchorW - dCam.positionWorld(), Vec3d{fwd.x, fwd.y, fwd.z});
-                dw.panSurfaceDepth = (std::isfinite(projD) && projD > 0.05) ? projD : -1.0;
+                dw.panSurfaceDepth = (std::isfinite(projD) && projD > 1e-4) ? projD : -1.0;
             }
             if (din.rightJustPressed) {
                 bool fromSurf = false;
@@ -11949,12 +12020,20 @@ int main(int argc, char** argv) {
                     if (std::abs(zd) > 1e-6) {
                         dCam.zoomAtCursor(zd, dw.rightZoomAnchorPx.x, dw.rightZoomAnchorPx.y, paneW, paneH,
                                           dw.hasRightZoomAnchor ? &dw.rightZoomAnchor : nullptr, false);
+                        dw.orbitAnchor.valid = false;
                     }
                 }
                 if (std::abs(din.wheelDelta) > 1e-4f) {
                     bool wf = false;
                     const Vec3d wa = resolveDetachedNavAnchor(false, wf);
                     dCam.zoomAtCursor(din.wheelDelta, dlx, dly, paneW, paneH, &wa, wf);
+                    if (din.leftDown && !dCam.isOrtho()) {
+                        dw.orbitAnchor  = dCam.beginOrbitDrag(wa, wf);
+                        dw.orbitAccumDx = 0.0;
+                        dw.orbitAccumDy = 0.0;
+                    } else {
+                        dw.orbitAnchor.valid = false;
+                    }
                 }
                 if (dCam.isOrtho() && (din.mouseInside || din.leftDown || din.middleDown || din.rightDown || std::abs(din.wheelDelta) > 1e-4f)) {
                     gizmo.recordOrthoQuantStep(dCam, paneH, dw.win->dpiScale());
@@ -12018,9 +12097,52 @@ int main(int argc, char** argv) {
                             const u8 dSpMask = (editMode == mesh_edit::EditMode::Vertex)
                                                    ? (din.ctrlDown ? 0x7u : 0x3u)
                                                    : (editMode == mesh_edit::EditMode::Edge ? 0x5u : 0x0u);
-                            const auto hit = (dSpMask != 0u)
+                            auto hit = (dSpMask != 0u)
                                 ? spline_edit::pickSplineControl(sd->cage, splineSel, sw, projFn, dlx, dly, 11.0f * dUiScale, dSpMask)
                                 : spline_edit::SplinePickHit{};
+                            render::PickResultCpu dSpPk{};
+                            bool dSpWf = false;
+                            (void)resolveDetachedNavAnchor(true, dSpWf, &dSpPk);
+                            const EntityId dPatchSurf = resolveSplinePatchSurfaceOwner(dActiveSplineId);
+                            const EntityId dFrontObj = (dSpPk.hitValid != 0u)
+                                                           ? scene.resolvePickedOccurrence(dSpPk.instanceIdx, EntityId{dSpPk.entityRaw})
+                                                           : EntityId::invalid();
+                            const bool dFrontForeign = dFrontObj.isValid() && scene.isAlive(dFrontObj) &&
+                                                       dFrontObj != dActiveSplineId && (!dPatchSurf.isValid() || dFrontObj != dPatchSurf);
+                            if (hit.kind != spline_edit::SplinePickKind::None && dFrontForeign && dSnapOcc) {
+                                const auto& dt = dw.panes[dw.activePaneIdx].targets;
+                                const Vec3d dpCam = dt.visBufCamPoseValid ? dt.visBufCamPosWorld : dCam.positionWorld();
+                                const Vec3d dSurfW = dpCam + Vec3d{dSpPk.hitPosCamRel.x, dSpPk.hitPosCamRel.y, dSpPk.hitPosCamRel.z};
+                                Vec2f tmpPx{};
+                                f32 dSurfDepth = -1.0f;
+                                if (dCam.projectWorldToScreen(dSurfW, paneW, paneH, tmpPx, &dSurfDepth) && dSurfDepth > 0.0f) {
+                                    Vec3d localHit{};
+                                    bool haveLocal = false;
+                                    if (hit.kind == spline_edit::SplinePickKind::Vertex && hit.index < sd->cage.vertices.size()) {
+                                        localHit = sd->cage.vertices[hit.index].pos; haveLocal = true;
+                                    } else if (hit.kind == spline_edit::SplinePickKind::Handle && hit.index < sd->cage.segments.size()) {
+                                        const auto& seg = sd->cage.segments[hit.index];
+                                        const u32 vi = hit.handleIsStart ? seg.a : seg.b;
+                                        if (vi < sd->cage.vertices.size()) {
+                                            localHit = sd->cage.vertices[vi].pos + (hit.handleIsStart ? seg.ha : seg.hb); haveLocal = true;
+                                        }
+                                    } else if (hit.kind == spline_edit::SplinePickKind::Segment && hit.index < sd->cage.segments.size()) {
+                                        const auto& seg = sd->cage.segments[hit.index];
+                                        if (seg.a < sd->cage.vertices.size() && seg.b < sd->cage.vertices.size()) {
+                                            const Vec3d p0 = sd->cage.vertices[seg.a].pos, p3 = sd->cage.vertices[seg.b].pos;
+                                            const Vec3d p1 = p0 + seg.ha, p2 = p3 + seg.hb;
+                                            const f64 t = std::clamp(hit.segmentT, 0.0, 1.0), u = 1.0 - t;
+                                            localHit = p0 * (u * u * u) + p1 * (3.0 * u * u * t) + p2 * (3.0 * u * t * t) + p3 * (t * t * t);
+                                            haveLocal = true;
+                                        }
+                                    }
+                                    f32 hitDepth = 0.0f;
+                                    if (haveLocal && dCam.projectWorldToScreen(sw.transformPoint(localHit), paneW, paneH, tmpPx, &hitDepth) &&
+                                        hitDepth > dSurfDepth + std::max(1e-3f, dSurfDepth * 2e-3f)) {
+                                        hit.kind = spline_edit::SplinePickKind::None;
+                                    }
+                                }
+                            }
                             if (hit.kind == spline_edit::SplinePickKind::Handle) {
                                 splineSel.selectHandle({hit.index, hit.handleIsStart});
                                 handledDetachedComp = true;
@@ -12042,7 +12164,9 @@ int main(int argc, char** argv) {
                             } else if (!din.shiftDown && !din.ctrlDown) {
                                 splineSel.clear();
                                 selectedPatchCells.clear();
-                                handledDetachedComp = true;
+                                if (!dFrontForeign) {
+                                    handledDetachedComp = true;
+                                }
                             }
                         }
                     }
@@ -12097,21 +12221,22 @@ int main(int argc, char** argv) {
                                 else if (editMode == mesh_edit::EditMode::Edge)    compSel.selectEdge(dCompHit.edge, din.shiftDown, din.ctrlDown);
                                 else if (editMode == mesh_edit::EditMode::Polygon) compSel.selectFace(dCompHit.triIndex, din.shiftDown, din.ctrlDown);
                             } else {
-                                EntityId otherMesh = EntityId::invalid();
+                                EntityId otherObj = EntityId::invalid();
                                 if (!din.shiftDown && !din.ctrlDown && dPk.hitValid != 0u && dPk.entityRaw != dCompOwner.raw) {
                                     const EntityId cand = scene.resolvePickedOccurrence(dPk.instanceIdx, EntityId{dPk.entityRaw});
-                                    if (cand.isValid() && scene.isAlive(cand) && cand != dCompOwner &&
-                                        scene.kinds()[scene.toDense(cand)] == EntityKind::Mesh) {
-                                        otherMesh = cand;
+                                    if (cand.isValid() && scene.isAlive(cand) && cand != dCompOwner) {
+                                        otherObj = cand;
                                     }
                                 }
-                                if (otherMesh.isValid()) {
-                                    cmdBus.dispatch("scene.selectMany", {{"entities", std::vector<EntityId>{otherMesh}}, {"mode", std::string("replace")}});
+                                if (otherObj.isValid()) {
+                                    cmdBus.dispatch("scene.selectMany", {{"entities", std::vector<EntityId>{otherObj}}, {"mode", std::string("replace")}});
                                     compSel.clear();
+                                    splineSel.clear();
                                     selectedPatchCells.clear();
                                     compTopoDirty = true;
                                     gizmo.clearHover();
                                     gizmo.clearTempComponentPivot();
+                                    dw.stackPicker.reset();
                                     editorUi.scrollToSelected(scene);
                                 } else if (!din.shiftDown && !din.ctrlDown) {
                                     compSel.clear();
@@ -12132,7 +12257,9 @@ int main(int argc, char** argv) {
                         f32 dMeshDepth = 1e30f;
                         if (dPk.hitValid != 0u) {
                             front = scene.resolvePickedOccurrence(dPk.instanceIdx, EntityId{dPk.entityRaw}, &dClickedSymOcc);
-                            const Vec3d dMeshW = dCam.positionWorld() + Vec3d{dPk.hitPosCamRel.x, dPk.hitPosCamRel.y, dPk.hitPosCamRel.z};
+                            const auto& dTargetsPick = dw.panes[dw.activePaneIdx].targets;
+                            const Vec3d dPickCamPos = dTargetsPick.visBufCamPoseValid ? dTargetsPick.visBufCamPosWorld : dCam.positionWorld();
+                            const Vec3d dMeshW = dPickCamPos + Vec3d{dPk.hitPosCamRel.x, dPk.hitPosCamRel.y, dPk.hitPosCamRel.z};
                             Vec2f tmpPx{};
                             f32 md = 0.0f;
                             if (dCam.projectWorldToScreen(dMeshW, paneW, paneH, tmpPx, &md)) dMeshDepth = md;
@@ -12166,10 +12293,20 @@ int main(int argc, char** argv) {
                             resolved = dSpEntity;
                             dResolvedSymOcc = {};
                         } else {
+                            auto isDetTransparentForPick = [&](EntityId eid) -> bool {
+                                if (!eid.isValid() || !scene.isAlive(eid)) return false;
+                                const u32 mid = scene.effectiveMaterialId(eid);
+                                return mid < scene.materials().size() && scene.materials()[mid].opac > 0.5;
+                            };
+                            const render::ShadingMode dpm = dw.panes[dw.activePaneIdx].shadingMode;
+                            const bool dPureWireOrIso = (dpm == render::ShadingMode::Wireframe || dpm == render::ShadingMode::IsoparmsOnly);
+                            const EntityId dCurSingle = (scene.selectedCount() == 1u) ? scene.selectedEntity() : EntityId::invalid();
+                            const bool dAllowCycle = (editMode == mesh_edit::EditMode::Object) &&
+                                                     (dPureWireOrIso || isDetTransparentForPick(front) || isDetTransparentForPick(dCurSingle));
                             resolved = dw.stackPicker.resolveClick(
-                                scene, assets.canonical, dCam, paneW, paneH, dlx, dly, front, dClickedSymOcc, &dResolvedSymOcc);
-                            if (!resolved.isValid() && dw.panes[dw.activePaneIdx].shadingMode != render::ShadingMode::Off) {
-                                const bool dEdgeOnly = isSurfaceSnapShadingMode(dw.panes[dw.activePaneIdx].shadingMode);
+                                scene, assets.canonical, dCam, paneW, paneH, dlx, dly, front, dClickedSymOcc, &dResolvedSymOcc, dAllowCycle);
+                            if (!resolved.isValid() && dpm != render::ShadingMode::Off) {
+                                const bool dEdgeOnly = isSurfaceSnapShadingMode(dpm);
                                 resolved = pickEdgeOnOrWireMeshEntity(scene, assets, dCam, paneW, paneH, dUiScale, dlx, dly, dEdgeOnly, &dResolvedSymOcc);
                             }
                         }

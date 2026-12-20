@@ -106,7 +106,8 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         const std::filesystem::path candidates[] = {
             pathFromUtf8(relAsset),
             std::filesystem::path("..") / pathFromUtf8(relAsset),
-            std::filesystem::path("../..") / pathFromUtf8(relAsset)
+            std::filesystem::path("../..") / pathFromUtf8(relAsset),
+            std::filesystem::path("../../..") / pathFromUtf8(relAsset)
         };
         std::filesystem::path foundPath;
         for (const auto& c : candidates) {
@@ -284,7 +285,19 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 if (extractJsonStringField(pj, "type", sv))                { ps.hardwareType = sv; changed = true; }
                 if (extractJsonStringField(pj, "size", sv))                { ps.hardwareSize = sv; changed = true; }
                 if (changed) {
+                    const bool isHw = (ps.shape == SplineShapeType::Nut ||
+                                       ps.shape == SplineShapeType::Washer ||
+                                       ps.shape == SplineShapeType::Bolt);
+                    const std::string prevAuto = isHw ? parametric::hardwareAutoName(*cur) : std::string{};
+                    if (isHw) parametric::clampHardwareToCatalogue(ps);
                     scene.setParamSolidDesc(id, ps, false);
+                    if (isHw) {
+                        const std::string curName = scene.names()[sl];
+                        if (curName == prevAuto || curName == "Nut" || curName == "Washer" || curName == "Bolt") {
+                            const std::string nextAuto = parametric::hardwareAutoName(ps);
+                            if (!nextAuto.empty() && nextAuto != curName) scene.setName(id, nextAuto);
+                        }
+                    }
                     scene.markCadDirty();
                 }
             }
@@ -1354,20 +1367,15 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     << ",\"pos\":[" << wp.x << "," << wp.y << "," << wp.z << "]"
                     << ",\"tags\":[";
                 bool firstTag = true;
-                const u32 baseMat = scene.materialIds()[i];
-                if (baseMat != kInvalidU32 && baseMat < mats.size()) {
-                    oss << "{\"kind\":\"material\",\"uid\":" << jsonEscapeStr(mats[baseMat].uid.toHex())
-                        << ",\"material\":" << jsonEscapeStr(mats[baseMat].uid.toHex()) << "}";
+                const auto matChips = scene.collectEntityMaterialChips(
+                    eid, meshes ? std::span<const CanonicalMesh>(*meshes) : std::span<const CanonicalMesh>{});
+                for (const auto& mc : matChips) {
+                    if (!firstTag) oss << ",";
                     firstTag = false;
-                }
-                if (const auto* mtags = scene.materialTags(eid)) {
-                    for (const auto& mt : *mtags) {
-                        if (!firstTag) oss << ",";
-                        firstTag = false;
-                        const std::string mUid = (mt.materialId < mats.size()) ? mats[mt.materialId].uid.toHex() : "";
-                        oss << "{\"kind\":\"material\",\"uid\":" << jsonEscapeStr(mt.tagUid.toHex())
-                            << ",\"material\":" << jsonEscapeStr(mUid) << "}";
-                    }
+                    const std::string mUid = (mc.materialId < mats.size()) ? mats[mc.materialId].uid.toHex() : "";
+                    const std::string tUid = mc.tagUid.isValid() ? mc.tagUid.toHex() : mUid;
+                    oss << "{\"kind\":\"material\",\"uid\":" << jsonEscapeStr(tUid)
+                        << ",\"material\":" << jsonEscapeStr(mUid) << "}";
                 }
                 if (const auto* m = scene.morphTag(eid)) {
                     if (!firstTag) oss << ",";

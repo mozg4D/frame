@@ -39,7 +39,8 @@ public:
                           f32 mouseY,
                           EntityId gpuFrontHit,
                           ActiveSymmetryOccurrence gpuFrontSymOcc = {},
-                          ActiveSymmetryOccurrence* outSymOcc = nullptr);
+                          ActiveSymmetryOccurrence* outSymOcc = nullptr,
+                          bool allowCycle = true);
 
     void reset() {
         stack_.clear();

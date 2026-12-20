@@ -1,6 +1,7 @@
 #include "frame_wasm_abi.hpp"
 #include "geometry/cage_resolver.hpp"
 #include "geometry/fast_patch_topology.hpp"
+#include "geometry/frame_parametric.hpp"
 #include "geometry/mesh_edit.hpp"
 #include "geometry/spline_generators.hpp"
 #include "geometry/spline_outline.hpp"
@@ -4753,4 +4754,69 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_extrusion_plan_free(uint32_t token) {
         }
     }
     return 0u;
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_param_solid_cage(uint32_t shapeKind,
+                                                       const double* params10,
+                                                       const char* typePtr,
+                                                       uint32_t typeLen,
+                                                       const char* sizePtr,
+                                                       uint32_t sizeLen,
+                                                       uint32_t applyOffset) {
+    setLastError("");
+    if (shapeKind < 1u || shapeKind > 8u || !params10 ||
+        !readableRange(params10, 10u, sizeof(double), alignof(double))) {
+        setLastError("Invalid parametric solid parameters");
+        return 0u;
+    }
+    if (typeLen > 0u && (!typePtr || !readableRange(typePtr, typeLen, 1u, 1u))) {
+        setLastError("Invalid parametric solid type string");
+        return 0u;
+    }
+    if (sizeLen > 0u && (!sizePtr || !readableRange(sizePtr, sizeLen, 1u, 1u))) {
+        setLastError("Invalid parametric solid size string");
+        return 0u;
+    }
+    frame::parametric::ParamSolidDesc desc{};
+    switch (shapeKind) {
+    case 1u: desc.shape = frame::SplineShapeType::Cube;     break;
+    case 2u: desc.shape = frame::SplineShapeType::Cylinder; break;
+    case 3u: desc.shape = frame::SplineShapeType::Tube;     break;
+    case 4u: desc.shape = frame::SplineShapeType::Sphere;   break;
+    case 5u: desc.shape = frame::SplineShapeType::Capsule;  break;
+    case 6u: desc.shape = frame::SplineShapeType::Nut;      break;
+    case 7u: desc.shape = frame::SplineShapeType::Washer;   break;
+    case 8u: desc.shape = frame::SplineShapeType::Bolt;     break;
+    default: setLastError("Unsupported parametric solid kind"); return 0u;
+    }
+    desc.unitScale      = 1.0;
+    desc.sizeX          = params10[0];
+    desc.sizeY          = params10[1];
+    desc.sizeZ          = params10[2];
+    desc.diameter       = params10[3];
+    desc.outerDiameter  = params10[4];
+    desc.innerDiameter  = params10[5];
+    desc.height         = params10[6];
+    desc.totalHeight    = params10[7];
+    desc.boltLength     = params10[8];
+    desc.approxAngleDeg = params10[9];
+    if (typeLen > 0u) desc.hardwareType.assign(typePtr, typeLen);
+    if (sizeLen > 0u) desc.hardwareSize.assign(sizePtr, sizeLen);
+
+    frame::SplineCageData cage{};
+    frame::spline_generators::GeneratedCellPlan resolved{};
+    if (!frame::parametric::buildParamSolidCageUnified(
+            desc, cage, &resolved, applyOffset != 0u, /*populateSourceCells=*/false)) {
+        setLastError("Parametric solid cage generation failed");
+        return 0u;
+    }
+
+    uint8_t rflags = 1u; // hasCage
+    if (resolved.present) rflags |= 4u; // hasResolved
+    WireBufWriter w;
+    w.tag("SGO1");
+    w.u8v(rflags);
+    writeCage(w, cage);
+    if (resolved.present) writeResolvedPlan(w, resolved);
+    return storeBytesResult(std::move(w.data));
 }

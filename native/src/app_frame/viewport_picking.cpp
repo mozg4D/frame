@@ -173,7 +173,16 @@ MeshComponentHover pickMeshComponentScreen(const SceneStore& scene,
                    topo.vertToLogical[cm.indices[visCanonTri * 3 + 2]] == lv;
         };
 
+        const bool hasForeignSurf = checkOcclusion && !hasSurfacePick && pk.hitValid != 0u && pk.entityRaw != compOwner.raw;
+        f32 foreignDepth = -1.0f;
+        if (hasForeignSurf) {
+            const Vec3f cf = cam.forward();
+            foreignDepth = pk.hitPosCamRel.x * cf.x + pk.hitPosCamRel.y * cf.y + pk.hitPosCamRel.z * cf.z;
+        }
         for (const auto& c : cands) {
+            if (hasForeignSurf && foreignDepth > 0.0f && c.depth > foreignDepth + std::max(1e-3f, foreignDepth * 2e-3f)) {
+                continue;
+            }
             if (checkOcclusion && !isOnVisTri(c.lv)) {
                 if (isLocalPointOccludedByOwnMesh(cm, world, invWorld, cam, c.lp, c.lv, kInvalidU32, &topo)) continue;
             }
@@ -225,7 +234,16 @@ MeshComponentHover pickMeshComponentScreen(const SceneStore& scene,
             const bool hasB = (l0 == e.b || l1 == e.b || l2 == e.b);
             return hasA && hasB;
         };
+        const bool hasForeignSurf = checkOcclusion && !hasSurfacePick && pk.hitValid != 0u && pk.entityRaw != compOwner.raw;
+        f32 foreignDepth = -1.0f;
+        if (hasForeignSurf) {
+            const Vec3f cf = cam.forward();
+            foreignDepth = pk.hitPosCamRel.x * cf.x + pk.hitPosCamRel.y * cf.y + pk.hitPosCamRel.z * cf.z;
+        }
         for (const auto& c : cands) {
+            if (hasForeignSurf && foreignDepth > 0.0f && c.depth > foreignDepth + std::max(1e-3f, foreignDepth * 2e-3f)) {
+                continue;
+            }
             if (checkOcclusion && !isEdgeOnVisTri(c.edge)) {
                 if (isLocalPointOccludedByOwnMesh(cm, world, invWorld, cam, c.lp, c.edge.a, c.edge.b, &topo)) continue;
             }

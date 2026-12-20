@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-ymBU9l0Ftk5dPmTczKsEOHyLn/axvyo0Tfv6x6tF8tY=">
-<meta name="frame-version" content="2026 20 dec 23:55">
+<meta name="frame-wasm" content="sha256-HsyFBWPh5uNmtOMP0OlTrCMOdZisko7cQfaX4rPUXxA=">
+<meta name="frame-version" content="2026 21 dec 02:45">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -4398,50 +4398,6 @@ function he(e, t, n = {}) {
       +e.approximation : Number.isFinite(+e?.subdivs) ? 360 / Math.max(3, +e.subdivs) : 10;
     return l(Math.round(t), 1, 180)
   }
-  function me(e, t, n, r) {
-    e = Math.max(0, +e || 0), t = Math.min(e, Math.max(0, +t || 0));
-    let s = E({ angle: r }), o = .5 * Math.max(0, +n || 0), a = t > Math.max(1e-7, 1e-9 * e),
-      i = (e, t = !1) => {
-      let n = N(s, !0), r = t ? -1 : 1, a = .5522847498307936 * e, i = [];
-      for (let t = 0; t < 4; t++) {
-        let n = r * t * Math.PI / 2
-        ;
-        i.push(F(s, [Math.cos(n) * e, -o, Math.sin(n) * e]))
-      }
-      for (let e = 0; e < 4; e++) {
-        let t = r * e * Math.PI / 2, o = r * (e + 1) * Math.PI / 2,
-          l = [-Math.sin(t) * a * r, 0, Math.cos(t) * a * r],
-          c = [Math.sin(o) * a * r, 0, -Math.cos(o) * a * r],
-          u = O(s, n, i[e], i[(e + 1) % 4], l, c);
-        s.segments[u].soft = !0
-      }
-      return i
-    };
-    const u = i(e), d = a ? i(t, !0) : null;
-    const l = Object.keys(s.vertices), c = new Map;
-    for (const e of l) {
-      const t = s.vertices[e];
-      c.set(e, F(s, [t[0], o, t[2]]))
-    }
-    for (const e of s.sequences.slice()) {
-      const t = N(s, e.closed);
-      for (const n of e.segments) {
-        const e = s.segments[n], r = O(s, t, c.get(e.a), c.get(e.b), e.ha.slice(), e.hb.slice());
-        s.segments[r].soft = !!e.soft
-      }
-    }
-    for (const e of l) {
-      const t = N(s, !1);
-      O(s, t, e, c.get(e), [0, 0, 0], [0, 0, 0])
-    }
-    if (d && e - t > Math.max(1e-7, 1e-9 * e))
-      for (let k = 0; k < 4; k++) {
-      const m = d[(4 - k) % 4];
-      O(s, N(s, !1), u[k], m, [0, 0, 0], [0, 0, 0]),
-      O(s, N(s, !1), c.get(u[k]), c.get(m), [0, 0, 0], [0, 0, 0])
-    }
-    return s
-  }
   const ge = Object.freeze({
       ISO7380: {
         label: "ISO 7380-1",
@@ -4713,14 +4669,6 @@ ge[e.standard]||(e.standard="DIN912");const t=be(e.standard);t.includes(e.size)|
     ),
     e
   }
-  function xe(e, t = 1) {
-    const n = .5 * e * t, r = .115 * e * t
-    ;
-    return Oe([
-        [n, r], [r, r], [r, n], [-r, n], [-r, r], [-n, r], [-n, -r], [-r, -r], [-r, -n], [r, -n], [r, -r],
-        [n, -r]
-      ], !0)
-  }
   const we = Object.freeze({
       M2: { d: 2, s: 4, h: 1.6 },
       "M2.5": { d: 2.5, s: 5, h: 2 },
@@ -4858,92 +4806,6 @@ M6: { id: 6.1,
   od: 11.8, b: 2.5, t: 1.6, h: 3.9 }, M8: { id: 8.1, od: 14.8, b: 3, t: 2, h: 5 },
 M10: { id: 10.2, od: 18.1, b: 3.5, t: 2.2, h: 5.45 }, M12: { id: 12.2, od: 21.1, b: 4, t: 2.5, h: 6.3 },
 M16: { id: 16.2, od: 27.4, b: 5, t: 3.5, h: 8.5 }, M20: { id: 20.2, od: 33.6, b: 6, t: 4, h: 9.6 } }) });
-function Ne(e, t = 4, n = !1) {
-e = Math.max(0, +e || 0),
-    t = Math.max(3, Math.round(t));
-    const r = n ? -1 : 1, s = r * fe / t, o = 4 / 3 * Math.tan(Math.abs(s) / 4) * e, a = [], i = [];
-    for (let n = 0; n < t; n++) {
-      const t = n * s, l = (n + 1) * s;
-      a.push([Math.cos(t) * e, Math.sin(t) * e]),
-      i.push([
-          [-Math.sin(t) * o * r, Math.cos(t) * o * r], [Math.sin(l) * o * r, -Math.cos(l) * o * r]
-        ])
-    }
-    return { points: a, handles: i, soft: !0 }
-  }
-  function Oe(e, t = !1) {
-    return {
-      points: (t ? e.slice().reverse() : e).map(e => [+e[0], +e[1]]), handles: null, soft: !1
-    }
-  }
-  function Pe(e, t = 6) {
-    const n = Math.max(0, +e || 0) / Math.sqrt(3), r = [];
-    for (let e = 0; e < t; e++) {
-      const s = fe * e / t;
-      r.push([Math.cos(s) * n, Math.sin(s) * n])
-    }
-    return Oe(r)
-  }
-  function Te(e, t, n) {
-    const r = N(e, !0), s = t.points.map(t => F(e, [t[0], n, t[1]])), o = s.length;
-    for (let n = 0; n < o; n++) {
-      const a = t.handles?.[n],
-        i = a ? [a[0][0], 0, a[0][1]] : [0, 0, 0],
-        l = a ? [a[1][0], 0, a[1][1]] : [0, 0, 0], c = O(e, r, s[n], s[(n + 1) % o], i, l);
-      t.soft && (e.segments[c].soft = !0)
-    }
-    return s
-  }
-  function Ce(e, t, n) {
-    for (let r = 0; r < Math.min(t.length, n.length); r++)
-      O(e, N(e, !1), t[r], n[r], [0, 0, 0], [0, 0, 0])
-  }
-  function Ve(e, t, n) {
-    O(e, N(e, !1), t, n, [0, 0, 0], [0, 0, 0]) }
-  function De(e, t, n, r) {
-    if (!e.length) return null;
-    const s = E({ angle: r }), o = []
-    ;
-    for (const t of e) o.push(Te(s, t.desc, t.y));
-    for (let t = 0; t + 1 < o.length; t++)
-      Math.abs(e[t + 1].y - e[t].y) > 1e-10 && Ce(s, o[t], o[t + 1]);
-    const a = t || Ne(0, 4, !0), i = n || a;
-    return a.points?.length && Ce(s, Te(s, a, e[0].y), Te(s, i, e.at(-1).y)), s
-  }
-  function Be(e, t, n, r) {
-    const s = Math.max(0, +n || 0), o = Ne(.5 * Math.max(0, +t || 0), 4, !0);
-    return De([{ y: 0, desc: e }, { y: s, desc: e }], o, o, r)
-  }
-  function Re(e, t, n = !1) {
-    const r = .5 * Math.max(0, +e || 0), s = .5 * Math.max(0, +t || 0);
-    if (n) {
-      const e = Math.min(.28 * r, .48 * s)
-      ;
-      return Oe([[r, 0], [r - e, s], [0, s], [-r + e, s], [-r, 0], [-r + e, -s], [0, -s], [r - e, -s]])
-    }
-    return Oe([[r, s], [-r, s], [-r, -s], [r, -s]])
-  }
-  function Le(e, t, n) {
-    if (t) {
-      const t = Re(e.l, e.w, !0), r = Re(.72 * e.l, Math.max(e.d + 1, .88 * e.slot), !0), s =
-        Ne(e.d / 2, 4, !0);
-      return De([{
-y:0,desc:t},{y:e.h1,desc:t},{y:e.h1,desc:r},{y:e.h,desc:r}],s,s,n)}const r=E({angle:n
-  }), s = e.w / 2, o = (e.crown || e.slot - .2) / 2, a = e.bevel || 1.5, i = e.h - e.h1,
-  l = [
-  [-s + a, 0], [s - a, 0], [s, a], [s, i], [o, i], [o, e.h], [-o, e.h], [-o, i], [-s, i], [-s, a]
-],
-  c = [-e.l / 2, e.l / 2].map(e => function(e, t) {
-    const n = N(e, !0), r = t.map(t => F(e, [t[0], t[1], t[2]]))
-      ;
-      for (let t = 0; t < r.length; t++)
-        O(e, n, r[t], r[(t + 1) % r.length], [0, 0, 0], [0, 0, 0]);
-      return r
-    }(r, l.map(([t, n]) => [e, n, t])));
-  Ce(r, ...c);
-  const u = Ne(e.d / 2, 4, !0), h = Te(r, u, 0), f = Te(r, u, e.h);
-  return Ce(r, h, f), r
-}
 function He(e) {
     return "rivet" === e ? Object.keys(ze).sort((a, b) => +a.slice(1) - +b.slice(1)) :
       "rivet_csk" === e ? Object.keys(qe) : "high" === e ?
@@ -4952,302 +4814,13 @@ function He(e) {
       Object.keys(Ee) : "tslide" === e ? Object.keys(Ie) : "tswivel" === e ? Object.keys(je) : Object.keys(
       we
     )
-}function Ue(e){return Object.keys(Fe[e]||Fe.DIN125)}function Ze(e,t){let n,r="cube"===e?10:pe(t);if("cube"===e)n=function(){let e=E({angle:5}),t={}
-      ;
-      for (let n of [-1, 1])
-        for (let r of [-1, 1])
-        for (let s of [-1, 1]) t[`${n},${r},${s}`] = F(e, [500 * n, 500 * r, 500 * s]);
-      let n = new Map,
-        r = (r, s) => {
-        let o = [r, s].sort().join("|");
-        if (n.has(o)) return n.get(o);
-        let a = N(e, !1), i = O(e, a, t[r], t[s]);
-        return n.set(o, i), i
-    },
-      s = [
-      ["-1,-1,-1", "1,-1,-1", "1,1,-1", "-1,1,-1"],
-      ["-1,-1,1", "-1,1,1", "1,1,1", "1,-1,1"],
-      ["-1,-1,-1", "-1,-1,1", "1,-1,1", "1,-1,-1"],
-      ["-1,1,-1", "1,1,-1", "1,1,1", "-1,1,1"],
-      ["-1,-1,-1", "-1,1,-1", "-1,1,1", "-1,-1,1"],
-      ["1,-1,-1", "1,-1,1", "1,1,1", "1,1,-1"]
-    ]
-      ;
-      for (let e of s) for (let t = 0; t < 4; t++) r(e[t], e[(t + 1) % 4]);
-      return e
-    }(),
-    function(e, t, n = t, r = t) {
-      for (let s of Object.values(e.vertices))
-        s[0] *= t, s[1] *= n, s[2] *= r;
-      for (let s of Object.values(e.segments))
-        s.ha[0] *= t, s.ha[1] *= n, s.ha[2] *= r, s.hb[0] *= t,
-      s.hb[1] *= n, s.hb[2] *= r
-    }(n, ...["sizeX", "sizeY", "sizeZ"].map(e => Math.max(0, +(t[e] ?? t.size) || 0) / 1e3));
-    else if ("sphere" === e)
-      n = function(e, t) {
-      let n = E({ angle: t }),
-        r = (t, r) => {
-        let s = N(n, !0), o = .5522847498307936 * e, a = [], i = [];
-        for (let s = 0; s < 4; s++) {
-          let l = s * Math.PI / 2, c = Math.cos(l), u = Math.sin(l);
-          a.push(F(n, [e * (t[0] * c + r[0] * u), e * (t[1] * c + r[1] * u), e * (t[2] * c + r[2] * u)])),
-          i.push([o * (-t[0] * u + r[0] * c), o * (-t[1] * u + r[1] * c), o * (-t[2] * u + r[2] * c)])
-        }
-        for (let e = 0; e < 4; e++) {
-          let t = O(n, s, a[e], a[(e + 1) % 4], i[e], i[(e + 1) % 4].map(e => -e));
-          n.segments[t].soft = !0
-        }
-      };
-      return r([1, 0, 0], [0, 1, 0]),
-      r([1, 0, 0], [0, 0, 1]),
-      r([0, 1, 0], [0, 0, 1]),
-      function(e, t = null) {
-        let n = Object.keys(e.vertices), r = n.flatMap(t => e.vertices[t] || []),
-          s = Math.max(1,
-          function(e, t = 1) {
-            let n = t;
-            for (let t of e) Number.isFinite(+t) && Math.abs(+t) > n && (n = Math.abs(+t));
-            return n
-      }(r)),
-      o = Math.max(1e-8, Number.isFinite(+t) ? +t : 1e-9 * s), a = 1 / o, i = new Map,
-      l = new Map, c = (e, t, n) => `${e}|${t}|${n}`;
-    for (let t of n) {
-      let n = e.vertices[t], r = Math.floor(n[0] * a), s = Math.floor(n[1] * a), u = Math.floor(n[2] * a), h =
-        null
-          ;
-          for (let t = -1; t <= 1 && !h; t++)
-            for (let a = -1; a <= 1 && !h; a++)
-            for (let l = -1; l <= 1 && !h; l++) {
-            let f = i.get(c(r + t, s + a, u + l));
-            if (f) for (let t of f) if (ie(e.vertices[t], n) <= o) {
-              h = t;
-              break }
-          }
-          if (h) l.set(t, h);
-          else {
-            let e = c(r, s, u), n = i.get(e);
-            n || i.set(e, n = []), n.push(t)
-          }
-      }
-      if (!l.size) return K(e), e;
-      let u = e => {
-        let t = l.get(e);
-        for (; t && l.has(t);) t = l.get(t);
-        return t || e
-      };
-      for (let t of Object.values(e.segments)) t.a = u(t.a), t.b = u(t.b);
-      for (let t of e.sequences) t.first && (t.first = u(t.first));
-      for (let [t, n] of l) {
-        let r = u(n)
-;e.freeHandles?.[t]&&!e.freeHandles[r]&&(e.freeHandles[r]=e.freeHandles[t]),e.freeHandles&&delete e.freeHandles[t],delete e.vertices[t]}K(e)}(n),n
-  }(.5 * Math.max(0, +t.diameter || 0), r);
-  else if ("cylinder" === e) n = me(.5 * Math.max(0, +t.diameter || 0), 0, t.height, r);
-  else if ("capsule" === e)
-    n = function(e, t, n, r) {
-    e = Math.max(0, +e || 0), t = Math.max(0, +t || 0), n = Math.max(t, +n || 0);
-    const s = Math.max(0, .5 * (n - t))
-      ;
-      if (s <= Math.max(1e-9, 1e-9 * e)) return me(e, 0, t, r);
-      const o = E({ angle: r }), a = N(o, !1), i = .5 * -t, l = .5 * t, c = .5522847498307936, u =
-        F(o, [0, .5 * -n, 0]), d = F(o, [0, .5 * n, 0]);
-      if (t <= Math.max(1e-9, 1e-9 * e)) {
-        const h = F(o, [e, 0, 0]);
-        let p = O(o, a, u, h, [e * c, 0, 0], [0, -s * c, 0]);
-        return o.segments[p].soft = !0,
-        p = O(o, a, h, d, [0, s * c, 0], [e * c, 0, 0]),
-        o.segments[p].soft = !0,
-        lt(o, { angle: 360 })
-      }
-      const h = F(o, [e, i, 0]), f = F(o, [e, l, 0]);
-      let p = O(o, a, u, h, [e * c, 0, 0], [0, -s * c, 0])
-      ;
-      return o.segments[p].soft = !0,
-      p = O(o, a, h, f, [0, t / 3, 0], [0, -t / 3, 0]),
-      o.segments[p].soft = !0,
-      p = O(o, a, f, d, [0, s * c, 0], [e * c, 0, 0]),
-      o.segments[p].soft = !0,
-      lt(o, { angle: 360 })
-  }(.5 * Math.max(0, +t.diameter || 0), t.cylinderHeight, t.totalHeight, r);
-  else if ("nut" === e)
-    n = function(e, t) {
-    const n = e.kind || "hex", r = e.size || "M6";
-    if ("rivet" === n || "rivet_csk" === n) {
-        const e = "rivet" === n ? ze : qe, s = e[r] || e.M6, o = Ne(s.body / 2, 4),
-          a = Ne(s.head / 2, 4), i = Ne(s.d / 2, 4, !0), l = "rivet_csk" === n,
-          c = l ? s.L : s.L + s.K, u = c - s.K;
-        return De([
-            { y: 0, desc: o },
-            { y: u, desc: o },
-            { y: l ? u + (s.head - s.body) / 2 : u, desc: a },
-            { y: c, desc: a }
-          ], i, i, t)
-      }
-      if ("tslide" === n) return Le(Ie[r] || Ie["8/M6"], !1, t);
-      if ("tswivel" === n) return Le(je[r] || je["8/M6"], !0, t);
-      if ("insert" === n) {
-        const e = Ee[r] || Ee.M6;
-        if (e.body === e.flange) return Be(Ne(e.body / 2, 4), e.d, e.h, t)
-        ;
-        const n = Ne(.5 * e.body, 4), s = Ne(.5 * e.flange, 4), o = Ne(.5 * e.d, 4, !0),
-          a = Math.min(Math.max(.6, .08 * e.h), 1.6), i = Math.max(0, e.h - a);
-        return De([{ y: 0, desc: n }, { y: i, desc: n }, { y: i, desc: s }, { y: e.h, desc: s }], o, o, t)
-      }
-      if ("flange" === n) {
-        const e = ke[r] || ke.M6, n = Pe(e.s), s = Ne(.5 * e.flange, 4), o = Ne(.5 * e.d, 4, !0), a =
-          Math.min(.45 * e.h, e.c);
-        return De([{ y: 0, desc: s }, { y: a, desc: s }, { y: a, desc: n }, { y: e.h, desc: n }], o, o, t)
-      }
-      if ("nyloc" === n) {
-        const e = Se[r] || Se.M6, n = Pe(e.s), s = Ne(.47 * e.s, 4), o = Ne(.5 * e.d, 4, !0), a =
-          Math.min(e.h, Math.max(0, e.m));
-        return De([{ y: 0, desc: n }, { y: a, desc: n }, { y: a, desc: s }, { y: e.h, desc: s }], o, o, t)
-      }
-      const s = "high" === n ? Ae : we, o = s[r] || s[Object.keys(s)[0]]
-      ;
-      return Be(Pe(o.s), o.d, o.h, t)
-    }(t, r);
-    else if ("washer" === e)
-      n = function(e, t) {
-      const n = e.standard || "DIN125", r = Fe[n] || Fe.DIN125, s =
-        r[e.size] || r.M6 || r[Object.keys(r)[0]];
-      if ("DIN6797J" === n)
-        return function(e, t) {
-        const n = E({ angle: t
-      }), r = e.teeth, s = e.od / 2, o = e.id / 2, a = o + .58 * (s - o), i = fe / r, l = .28 * i, c =
-      e.e / 2, u = Ne(s, 4);
-    Ce(n, Te(n, u, c - e.t / 2), Te(n, u, c + e.t / 2));
-    const h = [];
-    for (const t of [0, 1]) {
-      const s = N(n, !0), o = [];
-      for (let s = 0; s < r; s++)
-        for (const r of [-1, 1]) {
-        const u = s * i + r * l
-;o.push(F(n,[a*Math.cos(u),c+(t-.5)*e.t,a*Math.sin(u)]))}for(let e=0;e<r;e++){O(n,s,o[2*e],o[2*e+1],[0,0,0],[0,0,0])
-          ;
-          const t = e * i + l, c = (e + 1) * i - l, u = 4 / 3 * Math.tan((c - t) / 4) * a,
-            h = O(n, s, o[2 * e + 1], o[(2 * e + 2) % (2 * r)], [-Math.sin(t) * u, 0, Math.cos(t) * u],
-            [Math.sin(c) * u, 0, -Math.cos(c) * u]
-          );
-          n.segments[h].soft = !0
-        }
-        h.push(o)
-      }
-      Ce(n, h[0], h[1]);
-      for (let t = 0; t < r; t++) {
-          const r = t * i, s = [Math.cos(r), Math.sin(r)], a = [-Math.sin(r), Math.cos(r)],
-            u = Math.max(1.3 * e.e, 2 * o * Math.sin(l)),
-            f = Math.asin(Math.min(.95, e.e / Math.hypot(u, e.t))) - Math.atan2(e.t, u),
-            d = [];
-          for (const r of [0, 1]) {
-            const i = [];
-            for (const t of [-1, 1]) {
-          const l = t * u / 2, h = (r - .5) * e.t, d = l * Math.cos(f) - h * Math.sin(f), p =
-            c + l * Math.sin(f) + h * Math.cos(f);
-          i.push(F(n, [o * s[0] + d * a[0], p, o * s[1] + d * a[1]]))
-        }
-        d.push(i), Ve(n, i[0], i[1]);
-        for (let e = 0; e < 2; e++) Ve(n, h[r][2 * t + e], i[e])
-      }
-      Ce(n, d[0], d[1])
-    }
-    return n
-  }(s, t)
-      ;
-      if ("DIN127A" === n)
-        return function(e, t) {
-        const n = E({ angle: t }), r = 16 * Math.PI / 180, s = .5 * r, o = fe - .5 * r - s, a = .5 * e.id, i =
-          a + e.b, l = Math.max(0, e.h - e.t), c = l / o, u = [];
-        for (const t of [i, a])
-          for (const r of [0, 1]) {
-          const a = N(n, !1), i = [];
-          for (let a = 0; a <= 4; a++) {
-const c=s+o*a/4,u=l*a/4+r*e.t;i.push(F(n,[Math.cos(c)*t,u,Math.sin(c)*t]))}for(let e=0;e<4;e++){
-          const r = s + o * e / 4, l = s + o * (e + 1) / 4, u = l - r, h = 4 / 3 * Math.tan(u / 4) * t,
-            f = [-Math.sin(r) * h, c * u / 3, Math.cos(r) * h],
-            d = [Math.sin(l) * h, -c * u / 3, -Math.cos(l) * h], p = O(n, a, i[e], i[e + 1], f, d);
-          n.segments[p].soft = !0
-        }
-        u.push(i)
-      }
-      const [h, f, d, p] = u
-        ;
-        for (let e = 0; e <= 4; e++)
-          Ve(n, h[e], f[e]), Ve(n, d[e], p[e]), Ve(n, h[e], d[e]), Ve(n, f[e], p[e]);
-        return n
-      }(s, t);
-      const o = Ne(.5 * s.od, 4), a = Ne(.5 * s.id, 4, !0);
-      return De([{ y: 0, desc: o }, { y: s.t, desc: o }], a, a, t)
-    }(t, r);
-    else if ("bolt" === e)
-      n = function(e, t) {
-      ye(e)
-      ;
-      const n = ge[e.standard], [r, s, o, a, i, l] = n.rows[e.size], c = e.length,
-        u = E({ angle: t }), h = (e, t) => Te(u, Ne(e, 4), t), f = "countersunk" === n.head,
-        d = f ? -o : 0, p = f ? 0 : o;
-      let m;
-      if (n.point) {
-        const e = F(u, [0, -c, 0]);
-        m = h(r / 2, -c + Math.min(.85 * r, .4 * (c - o)))
-        ;
-        for (const t of m) Ve(u, e, t)
-      } else {
-        const e = Math.min(.45 * l, .1 * r), t = h(r / 2 - e, -c);
-        m = h(r / 2, -c + e), Ce(u, t, m)
-      }
-      const g = h(r / 2, d);
-      if (Ce(u, m, g), "hex" === n.head) {
-        const e = Te(u, Pe(a), 0), t = Te(u, Pe(a), o);
-        Ce(u, e, t)
-      } else if ("flange" === n.head) {
-        const e = h(s / 2, 0), t = h(s / 2, i);
-        Ce(u, e, t);
-        const n = Te(u, Pe(a), i), r = Te(u, Pe(a), o);
-        Ce(u, n, r)
-      } else if (f) {
-        const e = Math.max(0, o - (s - r) / (2 * Math.tan((n.angle || 90) * Math.PI / 360))), t =
-          h(s / 2, -e);
-        if (Ce(u, g, t), e > 1e-10) {
-          const e = h(s / 2, 0);
-          Ce(u, t, e) }
-    } else if ("cap" === n.head) {
-      const e = h(s / 2, 0), t = h(s / 2, o);
-      Ce(u, e, t) } else {
-      const e = s / 2,
-        t = "hex" === n.drive ? Math.min(.84 * e, a / Math.sqrt(3) + .04 * r) : Math.min(.86 * e,
-        .52 * a + .03 * r
-      ), i = "pan" === n.head?.48 * o : .1 * o, l = h(e, 0), c = h(e, i), f = h(t, o);
-      Ce(u, l, c)
-        ;
-        for (let n = 0; n < 4; n++) {
-          const r = fe * n / 4, s = N(u, !1),
-            a = O(u, s, c[n], f[n], [0, .5522847498307936 * (o - i), 0],
-            [.5522847498307936 * (e - t) * Math.cos(r), 0, .5522847498307936 * (e - t) * Math.sin(r)]
-          );
-          u.segments[a].soft = !0
-        }
-      }
-      if ("hex" === n.drive) {
-        const e = Pe(a), t = Te(u, e, p), n = Te(u, e, p - i);
-        Ce(u, t, n)
-      } else if ("ph" === n.drive) {
-        const e = Te(u, xe(a), p), t = Te(u, xe(a, .48), p - i);
-        Ce(u, e, t)
-      }
-      return u
-    }(t, r);
-    else if ("tube" === e) {
-      let e = .5 * Math.max(0, +t.d1 || 0)
-      ;
-      n = me(e, Math.min(e, .5 * Math.max(0, +t.d2 || 0)), t.height, r)
-    }
-    if (n) {
-      n.approximation = { angle: r };
-      for (let e of Object.values(n.segments))
-        e.approximation = { angle: r }
-    }
-    return st(n)
-  }
+}
+function Ue(e){return Object.keys(Fe[e]||Fe.DIN125)}
+function Ze(e,t){
+  const r=requireSplineWasm().paramSolidCage(e,t||{},false);
+  if(r.resolved)generatedCellPlans.set(r.data,r.resolved);
+  return r.data;
+}
   function et(e,t){
     if("text"===e){const n=E({angle:pe(t)});cachedText(n,t.text);return n;}
     return requireSplineWasm().splinePrimitive(e,t,false);
@@ -29979,7 +29552,8 @@ function numericAt(e) {
   if (!row || e.target.closest('button,.attr-cycle,.cloner-object-drop') ||
       e.target.closest('[role=button]:not(.frame-attribute-button)'))
     return null;
-  if (row.matches('.me-params') && e.target.closest('.me-plab') && !e.target.nextElementSibling?.matches(
+  const plab = e.target.closest?.('.me-plab');
+  if (row.matches('.me-params') && plab && !plab.nextElementSibling?.matches(
       'input:not([hidden])'
     ))
     return null;
@@ -36167,7 +35741,8 @@ function createFrameSplineCodec(types){
       if(!Object.hasOwn(definitions[type][2],key)&&!(type==='spline_patch'&&key==='angle approximation'))continue;
       const mapped=type==='render'&&key==='renderer'&&['Cached GI','Interactive GI','Interactive PI'].includes(value)?'Path tracer':value;
       const spec=definitions[type][2][key];
-      if(Array.isArray(spec)&&!spec.includes(mapped))continue;
+      const dynamicHardwareSize=['nut','washer','bolt'].includes(type)&&key==='size';
+      if(Array.isArray(spec)&&(dynamicHardwareSize?typeof mapped!=='string':!spec.includes(mapped)))continue;
       params[key]=mapped;
     }
     if(type==='render'&&Object.hasOwn(params,'samples'))FrameParameters.validate(type,{samples:params.samples});
@@ -46431,6 +46006,7 @@ const FrameWasmCore=(()=>{
   }
   function createSplineWasmHelpers(td,te){
     const PRIMITIVE_KINDS={square:1,circle:2,polyhedron:3,helix:4,gear:5,pulley:6};
+    const SOLID_KINDS={cube:1,cylinder:2,tube:3,sphere:4,capsule:5,nut:6,washer:7,bolt:8};
     function unpackSpr1(bytes){
       const dv=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
       if(bytes.byteLength<28||dv.getUint32(0,true)!==0x31525053)throw Error('Invalid SPR1 spline primitive response');
@@ -46869,6 +46445,37 @@ const FrameWasmCore=(()=>{
         }
         return unpackSpr1(bytes);
       },
+      paramSolidCage(ex,mem,err,alloc,takeBytes,type,params,applyOffset){
+        const kind=SOLID_KINDS[type];
+        if(!kind)throw Error('Unsupported parametric solid type: '+type);
+        const p=params||{};
+        const num=(...keys)=>{for(const k of keys)if(p[k]!==undefined&&p[k]!==null){const v=Number(p[k]);if(Number.isFinite(v))return v;}return 0;};
+        const rawApprox=Number.isFinite(+p.approximation)?+p.approximation
+          :(p['angle approximation']!==undefined&&Number.isFinite(+p['angle approximation'])?+p['angle approximation']
+          :(Number.isFinite(+p.subdivs)?360/Math.max(3,+p.subdivs):10));
+        const approx=Math.max(1,Math.min(180,Math.round(rawApprox)));
+        const arr=new Float64Array([
+          num('sizeX','size x','size'),num('sizeY','size y','size'),num('sizeZ','size z','size'),
+          num('diameter'),num('d1','outer diameter'),num('d2','inner diameter'),
+          type==='capsule'?num('cylinderHeight','cylinder height','height'):num('height'),
+          num('totalHeight','total height'),num('length'),approx
+        ]);
+        const typeStr=type==='nut'?String(p.kind||p.type||''):String(p.standard||p.type||'');
+        const sizeStr=String(p.size||'');
+        const typeBytes=te.encode(typeStr),sizeBytes=te.encode(sizeStr);
+        const pArr=alloc(arr),pType=typeBytes.length?alloc(typeBytes):0,pSize=sizeBytes.length?alloc(sizeBytes):0;
+        let bytes;
+        try{
+          const h=ex.frame_wasm_param_solid_cage(kind,pArr,pType,typeBytes.length,pSize,sizeBytes.length,applyOffset?1:0);
+          if(!h)throw Error(err());
+          bytes=takeBytes(h);
+        }finally{
+          if(pSize)ex.frame_wasm_free(pSize);
+          if(pType)ex.frame_wasm_free(pType);
+          ex.frame_wasm_free(pArr);
+        }
+        return unpackSgo1(bytes);
+      },
       resolveCage(ex,mem,err,alloc,takeBytes,data,previous){
         const cgr=packCgr1(data,previous),pIn=alloc(cgr);
         let bytes;
@@ -46989,6 +46596,7 @@ const FrameWasmCore=(()=>{
         }finally{ex.frame_wasm_free(pE);ex.frame_wasm_free(pV);}
       },
       splinePrimitive(type,params,applyOffset=false){wPrimitives++;return sp.splinePrimitive(ex,mem,err,alloc,takeBytes,type,params,applyOffset);},
+      paramSolidCage(type,params,applyOffset=false){wPrimitives++;return sp.paramSolidCage(ex,mem,err,alloc,takeBytes,type,params,applyOffset);},
       resolveCage(data,previous=null){wResolves++;return sp.resolveCage(ex,mem,err,alloc,takeBytes,data,previous);},
       translatedRingCells(data){wResolves++;return sp.translatedRingCells(ex,mem,err,alloc,takeBytes,data);},
       cubicFit(p0,p3,ta,tb,samples,options){wOutlines++;return sp.cubicFit(ex,mem,err,alloc,takeBytes,p0,p3,ta,tb,samples,options);},
@@ -48118,6 +47726,7 @@ const FrameWasmCore=(()=>{
     gzipCompress(bytes){requireReady();const p=allocCopy(bytes);try{return takeBytes(ex.frame_wasm_gzip_compress(p,bytes.byteLength));}finally{ex.frame_wasm_free(p);}},
     gzipDecompress(bytes,maxDecoded=0){requireReady();const p=allocCopy(bytes);try{return takeBytes(ex.frame_wasm_gzip_decompress(p,bytes.byteLength,maxDecoded>>>0));}finally{ex.frame_wasm_free(p);}},
     splinePrimitive(type,params,applyOffset=false){requireReady();stats.splinePrimitives++;return spHelpers.splinePrimitive(ex,mem,lastErr,allocCopy,takeBytes,type,params,applyOffset);},
+    paramSolidCage(type,params,applyOffset=false){requireReady();stats.splinePrimitives++;return spHelpers.paramSolidCage(ex,mem,lastErr,allocCopy,takeBytes,type,params,applyOffset);},
     resolveCage(data,previous=null){requireReady();stats.cageResolves++;return spHelpers.resolveCage(ex,mem,lastErr,allocCopy,takeBytes,data,previous);},
     translatedRingCells(data){requireReady();stats.cageResolves++;return spHelpers.translatedRingCells(ex,mem,lastErr,allocCopy,takeBytes,data);}
   });
@@ -65762,9 +65371,38 @@ fn occupied(p:vec2i,channel:u32)->bool{
         return selectObjectAt(clientX, clientY, operation);
       objectPickCycle = null;
       if (elementMode !== 'object') {
-        const h = elementMode === 'polygon' ? await pickSplineCell(clientX, clientY) ||
+        let h = elementMode === 'polygon' ? await pickSplineCell(clientX, clientY) ||
           hitSpline(clientX, clientY, false, false, false, false) :
           hitSpline(clientX, clientY, false, false), n = h && frameNodeByHash(h.hash);
+        // Reject background spline/cage hits occluded behind a closer opaque solid mesh surface.
+        if (h && n && h.screen?.[2] > 0 && isSurfaceShading(shadingMode) && scene?.meshes.length && !selectionBusy) {
+          const gpu = renderer, space = scene, occPick = createRayPick(gpu, space, cameraRay(clientX, clientY));
+          selectionBusy = true;
+          try {
+            const enc = gpu.device.createCommandEncoder();
+            occPick.encode(enc, true);
+            enc.copyBufferToBuffer(occPick.closest, 0, occPick.read, 0, 16);
+            gpu.device.queue.submit([enc.finish()]);
+            await occPick.read.mapAsync(GPUMapMode.READ);
+            const bytes = occPick.read.getMappedRange(), depth = new Float32Array(bytes)[0], face = new Uint32Array(bytes)[1];
+            occPick.read.unmap();
+            if (scene === space) {
+              const m = space.meshes.find(m => face >= m.faceBase && face < m.faceBase + m.triangleCount);
+              if (m && !materialTransparent(m)) {
+                const surfHash = objectPickHash(m), patchOwnerHash = FrameSpline.patchOwner(n)?.nativeHash;
+                const surfDepth = depth + (frameViewKind(viewIndex) ? clippingPlanes()[0] : 0);
+                if (surfHash !== h.hash && surfHash !== patchOwnerHash &&
+                    surfDepth > 0 && surfDepth < h.screen[2] - Math.max(1e-2, surfDepth * 2e-3)) {
+                  h = null;
+                  n = null;
+                }
+              }
+            }
+          } finally {
+            releaseGPU(occPick);
+            selectionBusy = false;
+          }
+        }
         if (n && FrameSpline.isActive(n) && h.object && ['vertex', 'edge'].includes(elementMode)) {
           if (operation === 'replace') FrameSpline.setSelection(h.hash, []);
           return;
@@ -72362,42 +72000,54 @@ state.pending = false; }
     async function saveSTL(writable=null){
       await FrameMorph.flush();await FrameSpline.flush();await selectionQueue;await editSerial;await replicaQueue;
       assertExportableVisibleScene();
-      const space=scene,meshes=nativeSurfaceOccurrences().filter(m=>m.frameVisible!==false&&m.triangleCount),count=meshes.reduce((n,m)=>n+m.triangleCount,0);
-      if(!count||count>0xffffffff)throw Error('STL needs 1..4294967295 visible triangles');
-      const parts = [],
-        write = async bytes => {
-        if (writable) await writable.write(bytes);
-        else parts.push(bytes);
-      }, header = new Uint8Array(84);
-      header.set(new TextEncoder().encode('Frame binary STL · millimeters'));
-      new DataView(header.buffer).setUint32(80, count, true);
-      await write(header);
-      for(const mesh of meshes){
-        if (scene !== space) throw Error('Scene changed during STL Save');
-        const raw = await readGeometry(mesh),
-          world = mesh.replicaMatrix ? FM.mul(objectWorld(mesh.hashId), mesh.replicaMatrix) :
-          objectWorld(mesh.hashId), flip = FM.determinant(world) < 0;
-        for(let first=0;first<mesh.triangleCount;first+=4096){const length=Math.min(4096,mesh.triangleCount-first),bytes=new Uint8Array(length*50),view=new DataView(bytes.buffer);
-          for (let i = 0; i < length; i++) {
-            const points = [0, flip ? 2 : 1, flip ? 1 : 2].map(
-              k => {
-                const id = raw.indices[(first + i) * 3 + k] * 3, p =
-                  FM.point(world, Array.from(raw.vertices.subarray(id, id + 3)));
-                return [p[0], -p[2], p[1]];
-              }
-            ),
-              normal = FM.unit(FM.cross(FM.sub(points[1], points[0]), FM.sub(points[2], points[0]))),
-              values = [...normal, ...points.flat()];
-            for (let k = 0; k < 12; k++) {
-              if (!Number.isFinite(values[k]) || Math.abs(values[k]) > 3.402823466e38)
-                throw Error('STL coordinate exceeds Float32 range');
-              view.setFloat32(i * 50 + k * 4, values[k], true);
-            }
+      fastPatchFullLodLocks++;
+      try{
+        let promotedFastPatch=false;
+        for(const m of scene?.meshes||[]){
+          if(m.fastPatch&&!m.replicaMatrix){
+            const prevTris=m.triangleCount;
+            await ensureFastPatchFullLOD(m);
+            if(m.triangleCount!==prevTris)promotedFastPatch=true;
           }
-          await write(bytes);
         }
-      }
-      if(writable){await writable.close();return {triangles:count,bytes:84+count*50};}return new Blob(parts,{type:'model/stl'});
+        if(promotedFastPatch)syncReplicas();
+        const space=scene,meshes=nativeSurfaceOccurrences().filter(m=>m.frameVisible!==false&&m.triangleCount),count=meshes.reduce((n,m)=>n+m.triangleCount,0);
+        if(!count||count>0xffffffff)throw Error('STL needs 1..4294967295 visible triangles');
+        const parts = [],
+          write = async bytes => {
+          if (writable) await writable.write(bytes);
+          else parts.push(bytes);
+        }, header = new Uint8Array(84);
+        header.set(new TextEncoder().encode('Frame binary STL · millimeters'));
+        new DataView(header.buffer).setUint32(80, count, true);
+        await write(header);
+        for(const mesh of meshes){
+          if (scene !== space) throw Error('Scene changed during STL Save');
+          const raw = await readGeometry(mesh),
+            world = mesh.replicaMatrix ? FM.mul(objectWorld(mesh.hashId), mesh.replicaMatrix) :
+            objectWorld(mesh.hashId), flip = FM.determinant(world) < 0;
+          for(let first=0;first<mesh.triangleCount;first+=4096){const length=Math.min(4096,mesh.triangleCount-first),bytes=new Uint8Array(length*50),view=new DataView(bytes.buffer);
+            for (let i = 0; i < length; i++) {
+              const points = [0, flip ? 2 : 1, flip ? 1 : 2].map(
+                k => {
+                  const id = raw.indices[(first + i) * 3 + k] * 3, p =
+                    FM.point(world, Array.from(raw.vertices.subarray(id, id + 3)));
+                  return [p[0], -p[2], p[1]];
+                }
+              ),
+                normal = FM.unit(FM.cross(FM.sub(points[1], points[0]), FM.sub(points[2], points[0]))),
+                values = [...normal, ...points.flat()];
+              for (let k = 0; k < 12; k++) {
+                if (!Number.isFinite(values[k]) || Math.abs(values[k]) > 3.402823466e38)
+                  throw Error('STL coordinate exceeds Float32 range');
+                view.setFloat32(i * 50 + k * 4, values[k], true);
+              }
+            }
+            await write(bytes);
+          }
+        }
+        if(writable){await writable.close();return {triangles:count,bytes:84+count*50};}return new Blob(parts,{type:'model/stl'});
+      }finally{fastPatchFullLodLocks=Math.max(0,fastPatchFullLodLocks-1);}
     }
     async function saveGLB(writable=null){
       await FrameMorph.flush();await FrameSpline.flush();await selectionQueue;await editSerial;await replicaQueue;await appearanceQueue;
@@ -81266,8 +80916,9 @@ return splinePipelinePromise;
               else lo = a;
             }
             const parameter = (lo + hi) / 2, q = at(parameter);
-            if (q.distance <= best && q.screen[2] > 0) {
+            if (q.screen[2] > 0 && (q.distance < best - 1e-3 || Math.abs(q.distance - best) <= 1e-3 && q.screen[2] < bestDepth)) {
               best = q.distance;
+              bestDepth = q.screen[2];
               winner = {
                 hash: d.hash, segment, t: parameter, point: q.point, screen: q.screen,
                 object: !editable || elementMode !== 'edge'
