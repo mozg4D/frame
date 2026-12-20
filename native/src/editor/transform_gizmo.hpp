@@ -10,6 +10,7 @@
 #include "scene/viewport_camera.hpp"
 
 #include <array>
+#include <optional>
 #include <span>
 #include <string>
 #include <unordered_set>
@@ -152,7 +153,7 @@ public:
     }
     void toggleQuantize() { setQuantizeEnabled(!quantizeEnabled_); }
     void toggleSnap()     { setSnapEnabled(!snapEnabled_); }
-    f64  quantStepForView(const ViewportCamera& cam, u32 viewH) const { return computeQuantStep(cam, viewH); }
+    f64  quantStepForView(const ViewportCamera& cam, u32 viewH, std::optional<Vec3d> pivotWorld = std::nullopt) const { return computeQuantStep(cam, viewH, pivotWorld); }
 
     bool      isDragging() const { return dragging_; }
     bool      isComponentDragging() const { return dragging_ && componentDrag_; }
@@ -412,7 +413,7 @@ public:
     // Adaptive grid step matching viewport scale (shared by Orthographic quantize & world-grid snapping)
     static f64 computeAdaptiveStep(const ViewportCamera& cam);
     static f64 computeSnapGuideStep(Vec3d pivot, const ViewportCamera& cam, u32 viewH);
-    f64        computeQuantStep(const ViewportCamera& cam, u32 viewH) const;
+    f64        computeQuantStep(const ViewportCamera& cam, u32 viewH, std::optional<Vec3d> pivotWorld = std::nullopt) const;
 
 private:
     struct DragSnapshot {

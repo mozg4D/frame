@@ -6562,7 +6562,7 @@ int main(int argc, char** argv) {
                         }
                     }
                     const f64 maxSize = (bMn.x <= bMx.x) ? std::max({bMx.x - bMn.x, bMx.y - bMn.y, bMx.z - bMn.z, 1.0}) : 1.0;
-                    const f64 qStep = gizmo.quantStepForView(targetCam, std::max(targetViewH, 1u));
+                    const f64 qStep = gizmo.quantStepForView(targetCam, std::max(targetViewH, 1u), pivW);
                     const f64 mult  = kin.keyPressedShift ? 10.0 : 1.0;
                     const f64 step  = qStep * mult;
                     const Vec3d camR{static_cast<f64>(targetCam.right().x),   static_cast<f64>(targetCam.right().y),   static_cast<f64>(targetCam.right().z)};
@@ -9113,10 +9113,12 @@ int main(int argc, char** argv) {
                                        bool allowSync,
                                        render::PickResultCpu& outPk,
                                        Vec3d& outWorld,
-                                       f32& outDepth) -> bool {
+                                       f32& outDepth,
+                                       bool* outPickExecutedOpt = nullptr) -> bool {
                 outPk    = {};
                 outWorld = {};
                 outDepth = -1.0f;
+                if (outPickExecutedOpt) *outPickExecutedOpt = false;
                 const Vec4f pr = panes[paneIdx].rectPx;
                 const u32 rW = static_cast<u32>(std::max(1.0f, pr.z - pr.x));
                 const u32 rH = static_cast<u32>(std::max(1.0f, pr.w - pr.y));
@@ -9130,6 +9132,7 @@ int main(int argc, char** argv) {
                 Vec3d pickCamPos{};
                 bool  validPick = false;
                 if (allowSync && pickTargets.visBufValid && renderer.uploadedInstanceCount() > 0u) {
+                    if (outPickExecutedOpt) *outPickExecutedOpt = true;
                     if (renderer.pickPixelSync(pickTargets, panes[paneIdx].cam, renderer.uploadedInstanceCount(), cx, cy, outPk)) {
                         pickCamPos = panes[paneIdx].cam.positionWorld();
                         validPick  = (outPk.hitValid != 0u);
@@ -9138,6 +9141,7 @@ int main(int argc, char** argv) {
                            renderer.lastPickPaneTag() == paneIdx &&
                            std::abs(static_cast<i32>(cx) - static_cast<i32>(renderer.lastPickCursorX())) <= 4 &&
                            std::abs(static_cast<i32>(cy) - static_cast<i32>(renderer.lastPickCursorY())) <= 4) {
+                    if (outPickExecutedOpt) *outPickExecutedOpt = true;
                     outPk      = renderer.lastPick();
                     pickCamPos = renderer.lastPickCamPosWorld();
                     validPick  = (outPk.hitValid != 0u);
@@ -9158,11 +9162,12 @@ int main(int argc, char** argv) {
                                         bool& outFromSurface,
                                         render::PickResultCpu* outPkOpt = nullptr,
                                         Vec3d* outMeshWorldOpt = nullptr,
-                                        bool* outHasMeshHitOpt = nullptr) -> Vec3d {
+                                        bool* outHasMeshHitOpt = nullptr,
+                                        bool* outPickExecutedOpt = nullptr) -> Vec3d {
                 render::PickResultCpu tmpPk{};
                 Vec3d meshW{};
                 f32   meshD = -1.0f;
-                const bool hasMesh = resolvePanePick(paneIdx, lxP, lyP, pwP, phP, allowSync, tmpPk, meshW, meshD);
+                const bool hasMesh = resolvePanePick(paneIdx, lxP, lyP, pwP, phP, allowSync, tmpPk, meshW, meshD, outPickExecutedOpt);
                 if (outPkOpt) *outPkOpt = tmpPk;
                 if (outMeshWorldOpt) *outMeshWorldOpt = meshW;
                 if (outHasMeshHitOpt) *outHasMeshHitOpt = hasMesh;
@@ -10542,10 +10547,11 @@ int main(int argc, char** argv) {
                         render::PickResultCpu pressPk{};
                         Vec3d pressMeshW{};
                         bool pressHasMesh = false;
+                        bool pressPickExecuted = false;
                         const Vec3d anchorW = resolveNavAnchor(
-                            activePaneIdx, lx, ly, pw, ph, true, fromSurf, &pressPk, &pressMeshW, &pressHasMesh);
+                            activePaneIdx, lx, ly, pw, ph, true, fromSurf, &pressPk, &pressMeshW, &pressHasMesh, &pressPickExecuted);
                         mainPressPick         = pressPk;
-                        mainPressPickValid    = true;
+                        mainPressPickValid    = pressPickExecuted;
                         mainPressPickWorld    = pressMeshW;
                         mainPressPickHasWorld = pressHasMesh;
                         if (!activeCam.isOrtho()) {
@@ -10800,9 +10806,10 @@ int main(int argc, char** argv) {
                     }
                     if (!exePlayerMode && in.leftClicked && mainViewportPressOwned && gizmo.hoveredPart() == editor::GizmoPart::None) {
                         if (mainPressPickValid) {
-                            pk           = mainPressPick;
-                            hasPickWorld = mainPressPickHasWorld;
-                            pickWorld    = mainPressPickWorld;
+                            pk                 = mainPressPick;
+                            hasPickWorld       = mainPressPickHasWorld;
+                            pickWorld          = mainPressPickWorld;
+                            mainPressPickValid = false;
                         } else {
                             hasPickWorld = resolvePanePick(activePaneIdx, lx, ly, pw, ph, true, pk, pickWorld, pickSurfDepth);
                         }
