@@ -2106,6 +2106,7 @@ EntityId SceneStore::createEntity(const EntityCreateDesc& desc) {
         targetParams_[id.raw] = desc.targetParams;
     } else if (resolvedKind == EntityKind::Extrude) {
         extrudeParams_[id.raw] = desc.extrudeParams;
+        if (desc.hasExplicitPivot) extrudeDefaultPivotSet_.insert(id.raw);
         ++cadGeneratorRevision_;
     } else if (resolvedKind == EntityKind::Lathe) {
         latheParams_[id.raw] = desc.latheParams;

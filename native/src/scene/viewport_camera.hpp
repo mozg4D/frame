@@ -118,6 +118,7 @@ public:
 
     Vec3d positionWorld() const { return positionWorld_; }
     Vec3d targetWorld() const { return target_; }
+    void  basisFloat64(Vec3d& outRight, Vec3d& outUp, Vec3d& outForward) const;
     f64   yawRad() const { return yaw_; }
     f64   pitchRad() const { return pitch_; }
     f64   distance() const { return distance_; }

@@ -156,6 +156,7 @@ void ViewportTargets::destroy(gpu::Dx12Context& ctx) {
     width = height = hizW = hizH = hizMips = 0;
     hizValid = false;
     visBufValid = false;
+    visBufCamPoseValid = false;
     bgCacheValid = false;
 }
 
@@ -1193,7 +1194,8 @@ u8 VisBufRenderer::classifyInstanceActiveMask(const GpuInstanceData& inst,
     if ((inst.flagsAndMaterial & kEntityVisible) == 0u || inst.meshIndex == kInvalidU32) return 0u;
     u8 mask = 0u; // bit0=trans, bit1=cutout, bit2=curv
     if ((inst.flagsAndMaterial & (kEntityCurvatureBend | kEntityCurvatureGaussian)) != 0u) mask |= 4u;
-    if (inst.meshIndex < cachedMeshMatKind_.size()) mask |= cachedMeshMatKind_[inst.meshIndex];
+    if ((inst.flagsAndMaterial & kGpuInstanceOverrideMeshMats) == 0u &&
+        inst.meshIndex < cachedMeshMatKind_.size()) mask |= cachedMeshMatKind_[inst.meshIndex];
     if ((inst.flagsAndMaterial & kEntityUseMaterialId) != 0u) {
         if (materials) {
             const u32 mid = (inst.flagsAndMaterial >> 8u) & 0xFFFFFFu;
@@ -2384,7 +2386,12 @@ void VisBufRenderer::renderViewport(ID3D12GraphicsCommandList7* cmd,
         }
     }
 
-    targets.visBufValid = true;
+    targets.visBufValid                = true;
+    targets.visBufCamPosWorld          = camera.positionWorld();
+    targets.visBufViewCameraRel        = camera.viewCameraRel();
+    targets.visBufViewProjCameraRel    = camera.viewProjCameraRel();
+    targets.visBufInvViewProjCameraRel = camera.invViewProjCameraRel();
+    targets.visBufCamPoseValid         = true;
     if (writePickAndStats) {
         if (!countersCopied) {
             cmd->CopyBufferRegion(readbackBufs_[frameIdx].resource.Get(), 0,  countersBuf_.resource.Get(), 0, 48);
@@ -2468,9 +2475,9 @@ bool VisBufRenderer::pickPixelSync(ViewportTargets& targets,
     auto cbAlloc = ctx_->allocUtilityUpload(sizeof(GpuFrameConstants), 256);
     auto* fc = static_cast<GpuFrameConstants*>(cbAlloc.cpu);
     std::memset(fc, 0, sizeof(GpuFrameConstants));
-    fc->viewProjCameraRel    = camera.viewProjCameraRel();
-    fc->invViewProjCameraRel = camera.invViewProjCameraRel();
-    fc->viewCameraRel        = camera.viewCameraRel();
+    fc->viewProjCameraRel    = targets.visBufCamPoseValid ? targets.visBufViewProjCameraRel    : camera.viewProjCameraRel();
+    fc->invViewProjCameraRel = targets.visBufCamPoseValid ? targets.visBufInvViewProjCameraRel : camera.invViewProjCameraRel();
+    fc->viewCameraRel        = targets.visBufCamPoseValid ? targets.visBufViewCameraRel        : camera.viewCameraRel();
     fc->viewportSize         = {
         static_cast<f32>(targets.width),
         static_cast<f32>(targets.height),

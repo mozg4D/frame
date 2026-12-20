@@ -111,23 +111,129 @@ bool SceneStore::setEnabledBatchWithUndo(std::span<const std::pair<EntityId, boo
     return true;
 }
 
+std::vector<SceneStore::EntityMaterialChip> SceneStore::collectEntityMaterialChips(
+    EntityId id, std::span<const CanonicalMesh> meshes) const {
+    std::vector<EntityMaterialChip> out;
+    const u32 slot = handles_.toDense(id);
+    if (slot == kInvalidU32) return out;
+    const u32 matSz   = static_cast<u32>(materials_.size());
+    const u32 baseMat = materialIds_[slot];
+    const bool hasBase = (baseMat != kInvalidU32 && baseMat < matSz);
+
+    // Match hash_codec.cpp exportAuthoredMaterialTags exactly so UI, AI inspect,
+    // tag editing, and HASH round-trip share ONE canonical material-tag model.
+    if (auto it = materialTags_.find(id.raw); it != materialTags_.end()) {
+        const auto& tags = it->second;
+        size_t lastUnmasked = tags.size();
+        for (size_t t = 0; t < tags.size(); ++t) {
+            if (tags[t].materialId < matSz && isUnmaskedMaterialTag(tags[t])) {
+                lastUnmasked = t;
+            }
+        }
+        if (lastUnmasked == tags.size() && hasBase) {
+            EntityMaterialChip baseChip{};
+            baseChip.materialId        = baseMat;
+            baseChip.tagIndex          = kInvalidU32;
+            baseChip.tagUid            = materials_[baseMat].uid;
+            baseChip.isUnmasked        = true;
+            baseChip.representsBaseMat = true;
+            out.push_back(baseChip);
+        }
+        for (size_t t = 0; t < tags.size(); ++t) {
+            const auto& tg = tags[t];
+            if (tg.materialId >= matSz) continue;
+            const bool unmasked = isUnmaskedMaterialTag(tg);
+            if (unmasked && !hasBase) continue; // Explicit base removal hides stale unmasked tags.
+            const bool isBaseSlot = (t == lastUnmasked && hasBase);
+            const u32 matId = isBaseSlot ? baseMat : tg.materialId;
+            EntityMaterialChip chip{};
+            chip.materialId        = matId;
+            chip.tagIndex          = static_cast<u32>(t);
+            chip.tagUid            = tg.tagUid.isValid() ? tg.tagUid : materials_[matId].uid;
+            chip.isUnmasked        = unmasked;
+            chip.representsBaseMat = isBaseSlot;
+            out.push_back(chip);
+        }
+        return out;
+    }
+
+    if (hasBase) {
+        EntityMaterialChip baseChip{};
+        baseChip.materialId        = baseMat;
+        baseChip.tagIndex          = kInvalidU32;
+        baseChip.tagUid            = materials_[baseMat].uid;
+        baseChip.isUnmasked        = true;
+        baseChip.representsBaseMat = true;
+        out.push_back(baseChip);
+    }
+
+    const std::span<const CanonicalMesh> meshSpan =
+        !meshes.empty()
+            ? meshes
+            : (canonicalMeshesMut_ ? std::span<const CanonicalMesh>(*canonicalMeshesMut_)
+                                   : std::span<const CanonicalMesh>{});
+    const u32 mIdx = meshIndices_[slot];
+    if (mIdx < meshSpan.size()) {
+        for (u32 pm : meshSpan[mIdx].materialPalette) {
+            if (pm >= matSz) continue;
+            const bool dup = std::any_of(out.begin(), out.end(), [&](const EntityMaterialChip& c) {
+                return c.materialId == pm;
+            });
+            if (!dup) {
+                EntityMaterialChip chip{};
+                chip.materialId        = pm;
+                chip.tagIndex          = kInvalidU32;
+                chip.tagUid            = materials_[pm].uid;
+                chip.isUnmasked        = false;
+                chip.representsBaseMat = false;
+                chip.isPaletteFallback = true;
+                out.push_back(chip);
+            }
+        }
+    }
+    return out;
+}
+
 bool SceneStore::removeEntityMaterialTagWithUndo(EntityId id, u32 chipIndex) {
     const u32 slot = handles_.toDense(id);
     if (slot == kInvalidU32) return false;
+    const auto chips = collectEntityMaterialChips(id);
+    if (chipIndex >= chips.size()) return false;
+    const EntityMaterialChip chip = chips[chipIndex];
     const u32 baseMat = materialIds_[slot];
-    const bool hasBase = (baseMat != kInvalidU32 && baseMat < materials_.size());
-    if (hasBase && chipIndex == 0u) {
+
+    if (chip.tagIndex == kInvalidU32 && chip.representsBaseMat) {
         auto op = HistoryEntityMetaOp::make<u32>(guids_[slot], EntityMetaField::MaterialId, baseMat, kInvalidU32);
         setEntityMaterial(id, kInvalidU32);
         commitHistory(HistoryEntry{"Remove Material Tag", {std::move(op)}});
         return true;
     }
-    const u32 subIdx = hasBase ? (chipIndex - 1u) : chipIndex;
-    if (auto it = materialTags_.find(id.raw); it != materialTags_.end() && subIdx < it->second.size()) {
+    if (chip.tagIndex != kInvalidU32) {
+        auto it = materialTags_.find(id.raw);
+        if (it == materialTags_.end() || chip.tagIndex >= it->second.size()) return false;
         const Guid128 g = guids_[slot];
         auto beforeTags = it->second;
         auto afterTags  = beforeTags;
-        afterTags.erase(afterTags.begin() + subIdx);
+        afterTags.erase(afterTags.begin() + chip.tagIndex);
+
+        HistoryEntry h{};
+        h.label = "Remove Material Tag";
+        if (chip.representsBaseMat) {
+            u32 nextBase = kInvalidU32;
+            for (size_t t = afterTags.size(); t > 0; --t) {
+                const auto& tg = afterTags[t - 1u];
+                if (tg.materialId < materials_.size() && isUnmaskedMaterialTag(tg)) {
+                    nextBase = tg.materialId;
+                    break;
+                }
+            }
+            if (nextBase != baseMat) {
+                auto mop = HistoryEntityMetaOp::make<u32>(g, EntityMetaField::MaterialId, baseMat, nextBase);
+                setEntityMaterial(id, nextBase);
+                h.ops.push_back(std::move(mop));
+            }
+        }
+
         const u32 mIdx = meshIndices_[slot];
         std::vector<u32> beforePal, afterPal;
         std::vector<u16> beforeTriMats, afterTriMats;
@@ -168,60 +274,52 @@ bool SceneStore::removeEntityMaterialTagWithUndo(EntityId id, u32 chipIndex) {
             ++materialRevision_;
         };
         cop.approxBytes = 256u + vectorHeapBytes(beforeTriMats) + vectorHeapBytes(afterTriMats);
-        commitHistory(HistoryEntry{"Remove Material Tag", {std::move(cop)}});
+        h.ops.push_back(std::move(cop));
+        commitHistory(std::move(h));
         return true;
     }
     const u32 mIdx = meshIndices_[slot];
-    if (canonicalMeshesMut_ && mIdx < canonicalMeshesMut_->size()) {
+    if (chip.isPaletteFallback && canonicalMeshesMut_ && mIdx < canonicalMeshesMut_->size()) {
         auto& cm = (*canonicalMeshesMut_)[mIdx];
-        std::vector<u32> palMats;
-        for (u32 pm : cm.materialPalette) {
-            if (pm < materials_.size() && pm != baseMat &&
-                std::find(palMats.begin(), palMats.end(), pm) == palMats.end()) {
-                palMats.push_back(pm);
+        const u32 targetMat = chip.materialId;
+        auto beforePal     = cm.materialPalette;
+        auto beforeTriMats = cm.triMaterialIds;
+        for (size_t pi = 0; pi < cm.materialPalette.size(); ++pi) {
+            if (cm.materialPalette[pi] == targetMat) {
+                const u16 slotNum = static_cast<u16>(pi + 1u);
+                for (u16& tm : cm.triMaterialIds) {
+                    if (tm == slotNum) tm = 0u;
+                }
+                cm.materialPalette[pi] = 0u;
             }
         }
-        if (subIdx < palMats.size()) {
-            const u32 targetMat = palMats[subIdx];
-            auto beforePal     = cm.materialPalette;
-            auto beforeTriMats = cm.triMaterialIds;
-            for (size_t pi = 0; pi < cm.materialPalette.size(); ++pi) {
-                if (cm.materialPalette[pi] == targetMat) {
-                    const u16 slotNum = static_cast<u16>(pi + 1u);
-                    for (u16& tm : cm.triMaterialIds) {
-                        if (tm == slotNum) tm = 0u;
-                    }
-                    cm.materialPalette[pi] = 0u;
-                }
+        auto afterPal     = cm.materialPalette;
+        auto afterTriMats = cm.triMaterialIds;
+        ++meshPaletteRevision_;
+        ++materialRevision_;
+        fullGpuUploadPending_ = true;
+        HistoryCustomOp cop{};
+        cop.undoFn = [this, mIdx, beforePal, beforeTriMats]() {
+            if (canonicalMeshesMut_ && mIdx < canonicalMeshesMut_->size()) {
+                (*canonicalMeshesMut_)[mIdx].materialPalette = beforePal;
+                (*canonicalMeshesMut_)[mIdx].triMaterialIds  = beforeTriMats;
+                ++meshPaletteRevision_;
             }
-            auto afterPal     = cm.materialPalette;
-            auto afterTriMats = cm.triMaterialIds;
-            ++meshPaletteRevision_;
             ++materialRevision_;
             fullGpuUploadPending_ = true;
-            HistoryCustomOp cop{};
-            cop.undoFn = [this, mIdx, beforePal, beforeTriMats]() {
-                if (canonicalMeshesMut_ && mIdx < canonicalMeshesMut_->size()) {
-                    (*canonicalMeshesMut_)[mIdx].materialPalette = beforePal;
-                    (*canonicalMeshesMut_)[mIdx].triMaterialIds  = beforeTriMats;
-                    ++meshPaletteRevision_;
-                }
-                ++materialRevision_;
-                fullGpuUploadPending_ = true;
-            };
-            cop.redoFn = [this, mIdx, afterPal, afterTriMats]() {
-                if (canonicalMeshesMut_ && mIdx < canonicalMeshesMut_->size()) {
-                    (*canonicalMeshesMut_)[mIdx].materialPalette = afterPal;
-                    (*canonicalMeshesMut_)[mIdx].triMaterialIds  = afterTriMats;
-                    ++meshPaletteRevision_;
-                }
-                ++materialRevision_;
-                fullGpuUploadPending_ = true;
-            };
-            cop.approxBytes = 128u + vectorHeapBytes(beforeTriMats) + vectorHeapBytes(afterTriMats);
-            commitHistory(HistoryEntry{"Remove Material Tag", {std::move(cop)}});
-            return true;
-        }
+        };
+        cop.redoFn = [this, mIdx, afterPal, afterTriMats]() {
+            if (canonicalMeshesMut_ && mIdx < canonicalMeshesMut_->size()) {
+                (*canonicalMeshesMut_)[mIdx].materialPalette = afterPal;
+                (*canonicalMeshesMut_)[mIdx].triMaterialIds  = afterTriMats;
+                ++meshPaletteRevision_;
+            }
+            ++materialRevision_;
+            fullGpuUploadPending_ = true;
+        };
+        cop.approxBytes = 128u + vectorHeapBytes(beforeTriMats) + vectorHeapBytes(afterTriMats);
+        commitHistory(HistoryEntry{"Remove Material Tag", {std::move(cop)}});
+        return true;
     }
     return false;
 }
@@ -229,20 +327,32 @@ bool SceneStore::removeEntityMaterialTagWithUndo(EntityId id, u32 chipIndex) {
 bool SceneStore::replaceEntityMaterialTagWithUndo(EntityId id, u32 chipIndex, u32 newMaterialId) {
     const u32 slot = handles_.toDense(id);
     if (slot == kInvalidU32 || newMaterialId >= materials_.size()) return false;
+    const auto chips = collectEntityMaterialChips(id);
+    if (chipIndex >= chips.size()) return false;
+    const EntityMaterialChip chip = chips[chipIndex];
     const u32 baseMat = materialIds_[slot];
-    const bool hasBase = (baseMat != kInvalidU32 && baseMat < materials_.size());
-    if (hasBase && chipIndex == 0u) {
+
+    if (chip.tagIndex == kInvalidU32 && chip.representsBaseMat) {
         if (baseMat == newMaterialId) return true;
         return setEntityMaterialWithUndo(std::span<const EntityId>(&id, 1u), newMaterialId);
     }
-    const u32 subIdx = hasBase ? (chipIndex - 1u) : chipIndex;
-    auto it = materialTags_.find(id.raw);
-    if (it != materialTags_.end() && subIdx < it->second.size()) {
-        if (it->second[subIdx].materialId == newMaterialId) return true;
+    if (chip.tagIndex != kInvalidU32) {
+        auto it = materialTags_.find(id.raw);
+        if (it == materialTags_.end() || chip.tagIndex >= it->second.size()) return false;
+        if (chip.materialId == newMaterialId && it->second[chip.tagIndex].materialId == newMaterialId) return true;
         const Guid128 g = guids_[slot];
         auto beforeTags = it->second;
         auto afterTags  = beforeTags;
-        afterTags[subIdx].materialId = newMaterialId;
+        afterTags[chip.tagIndex].materialId = newMaterialId;
+
+        HistoryEntry h{};
+        h.label = "Replace Material Tag";
+        if (chip.representsBaseMat && baseMat != newMaterialId) {
+            auto mop = HistoryEntityMetaOp::make<u32>(g, EntityMetaField::MaterialId, baseMat, newMaterialId);
+            setEntityMaterial(id, newMaterialId);
+            h.ops.push_back(std::move(mop));
+        }
+
         const u32 mIdx = meshIndices_[slot];
         std::vector<u32> beforePal, afterPal;
         std::vector<u16> beforeTriMats, afterTriMats;
@@ -283,7 +393,8 @@ bool SceneStore::replaceEntityMaterialTagWithUndo(EntityId id, u32 chipIndex, u3
             ++materialRevision_;
         };
         cop.approxBytes = 256u + vectorHeapBytes(beforeTriMats) + vectorHeapBytes(afterTriMats);
-        commitHistory(HistoryEntry{"Replace Material Tag", {std::move(cop)}});
+        h.ops.push_back(std::move(cop));
+        commitHistory(std::move(h));
         return true;
     }
     return false;
@@ -368,32 +479,10 @@ bool SceneStore::transferMaterialTagWithUndo(EntityId srcId, u32 srcChipIndex, E
     if (!isAlive(srcId) || !isAlive(dstId) || srcId == dstId) return false;
     const u32 srcSlot = handles_.toDense(srcId);
     const u32 dstSlot = handles_.toDense(dstId);
-    const u32 baseMat = materialIds_[srcSlot];
-    const bool hasBase = (baseMat != kInvalidU32 && baseMat < materials_.size());
-
-    u32 matId = kInvalidU32;
-    bool isMaskedTag = false;
-    u32 maskedIdx = 0u;
-    if (hasBase && srcChipIndex == 0u) {
-        matId = baseMat;
-    } else {
-        const u32 subIdx = hasBase ? (srcChipIndex - 1u) : srcChipIndex;
-        if (auto it = materialTags_.find(srcId.raw); it != materialTags_.end() && subIdx < it->second.size()) {
-            matId = it->second[subIdx].materialId;
-            isMaskedTag = true;
-            maskedIdx = subIdx;
-        } else if (canonicalMeshesMut_ && meshIndices_[srcSlot] < canonicalMeshesMut_->size()) {
-            const auto& cm = (*canonicalMeshesMut_)[meshIndices_[srcSlot]];
-            std::vector<u32> palMats;
-            for (u32 pm : cm.materialPalette) {
-                if (pm < materials_.size() && pm != baseMat &&
-                    std::find(palMats.begin(), palMats.end(), pm) == palMats.end()) {
-                    palMats.push_back(pm);
-                }
-            }
-            if (subIdx < palMats.size()) matId = palMats[subIdx];
-        }
-    }
+    const auto srcChips = collectEntityMaterialChips(srcId);
+    if (srcChipIndex >= srcChips.size()) return false;
+    const EntityMaterialChip chip = srcChips[srcChipIndex];
+    const u32 matId = chip.materialId;
     if (matId == kInvalidU32 || matId >= materials_.size()) return false;
 
     // Canonical HTML semantics: dropping a Material tag onto a different owner assigns it unmasked (copy keeps source; move removes source!)
@@ -406,17 +495,33 @@ bool SceneStore::transferMaterialTagWithUndo(EntityId srcId, u32 srcChipIndex, E
         h.ops.push_back(std::move(dstOp));
     }
     if (!copyMode) {
-        if (!isMaskedTag && hasBase && srcChipIndex == 0u) {
-            auto srcOp = HistoryEntityMetaOp::make<u32>(guids_[srcSlot], EntityMetaField::MaterialId, baseMat, kInvalidU32);
+        const u32 srcBaseMat = materialIds_[srcSlot];
+        if (chip.tagIndex == kInvalidU32 && chip.representsBaseMat) {
+            auto srcOp = HistoryEntityMetaOp::make<u32>(guids_[srcSlot], EntityMetaField::MaterialId, srcBaseMat, kInvalidU32);
             setEntityMaterial(srcId, kInvalidU32);
             h.ops.push_back(std::move(srcOp));
-        } else if (isMaskedTag) {
+        } else if (chip.tagIndex != kInvalidU32) {
             auto it = materialTags_.find(srcId.raw);
-            if (it != materialTags_.end() && maskedIdx < it->second.size()) {
+            if (it != materialTags_.end() && chip.tagIndex < it->second.size()) {
                 const Guid128 g = guids_[srcSlot];
                 auto beforeTags = it->second;
                 auto afterTags  = beforeTags;
-                afterTags.erase(afterTags.begin() + maskedIdx);
+                afterTags.erase(afterTags.begin() + chip.tagIndex);
+                if (chip.representsBaseMat) {
+                    u32 nextBase = kInvalidU32;
+                    for (size_t t = afterTags.size(); t > 0; --t) {
+                        const auto& tg = afterTags[t - 1u];
+                        if (tg.materialId < materials_.size() && isUnmaskedMaterialTag(tg)) {
+                            nextBase = tg.materialId;
+                            break;
+                        }
+                    }
+                    if (nextBase != srcBaseMat) {
+                        auto mop = HistoryEntityMetaOp::make<u32>(g, EntityMetaField::MaterialId, srcBaseMat, nextBase);
+                        setEntityMaterial(srcId, nextBase);
+                        h.ops.push_back(std::move(mop));
+                    }
+                }
                 const u32 mIdx = meshIndices_[srcSlot];
                 const bool hasMesh = (canonicalMeshesMut_ && mIdx < canonicalMeshesMut_->size());
                 std::vector<u32> beforePal, afterPal;

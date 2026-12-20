@@ -157,7 +157,8 @@ void csVisBufShade(uint3 dtid : SV_DispatchThreadID) {
     float3 emissive = float3(0.0f, 0.0f, 0.0f);
 
     uint resolvedMatId = kInvalidVisId;
-    if (triMatSlot != 0u && gFrame.bindless3.y != kInvalidVisId && (triMatSlot - 1u) < mesh.matTableCount) {
+    if ((inst.flagsAndMaterial & kGpuInstanceOverrideMeshMats) == 0u &&
+        triMatSlot != 0u && gFrame.bindless3.y != kInvalidVisId && (triMatSlot - 1u) < mesh.matTableCount) {
         StructuredBuffer<uint> meshMatTable = ResourceDescriptorHeap[gFrame.bindless3.y];
         resolvedMatId = meshMatTable[mesh.matTableBase + (triMatSlot - 1u)];
     } else if ((inst.flagsAndMaterial & kEntityUseMaterialId) != 0u) {

@@ -124,6 +124,14 @@ struct ViewportTargets {
     bool visBufValid = false;
     bool colorInitialized = false;
 
+    // Exact camera pose snapshot corresponding to the last rendered visBuf/depthBuf
+    // so synchronous GPU pixel picking never unprojects stale depth with a newer camera pose.
+    Vec3d visBufCamPosWorld{};
+    Mat4f visBufViewCameraRel{};
+    Mat4f visBufViewProjCameraRel{};
+    Mat4f visBufInvViewProjCameraRel{};
+    bool  visBufCamPoseValid = false;
+
     // A placed RTV needs an explicit initialization even if the first
     // shading dispatch will overwrite every pixel through its UAV.
     void initializeColor(ID3D12GraphicsCommandList7* cmd) {

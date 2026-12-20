@@ -20,20 +20,23 @@ struct LineMeshPush {
 ConstantBuffer<LineMeshPush> gLinePush : register(b0);
 
 struct LineVertOut {
-    float4 pos : SV_Position;
+    float4 pos    : SV_Position;
+    float3 posRel : POSREL; // Camera-relative 3D point on line for exact geometric plane certification
 };
 
 struct LinePrimOut {
-    nointerpolation uint colorRgba8 : LINECOL;
-    nointerpolation uint instAndBit : INSTBIT; // low 31 bits = instIdx + 1, bit 31 = isClassified
-    nointerpolation uint triId      : TRIID;   // (localMeshlet << 8) | localTri for exact self-occlusion
-    bool                 cull       : SV_CullPrimitive;
+    nointerpolation uint  colorRgba8 : LINECOL;
+    nointerpolation uint  instAndBit : INSTBIT; // low 31 bits = instIdx + 1, bit 31 = isClassified
+    nointerpolation uint  triId      : TRIID;   // (localMeshlet << 8) | localTri for exact self-occlusion
+    nointerpolation uint2 edgeVerts  : EDGEV;   // mesh-local vertex indices (vLocalA, vLocalB)
+    bool                  cull       : SV_CullPrimitive;
 };
 
 struct LinePrimPsIn {
-    nointerpolation uint colorRgba8 : LINECOL;
-    nointerpolation uint instAndBit : INSTBIT;
-    nointerpolation uint triId      : TRIID;
+    nointerpolation uint  colorRgba8 : LINECOL;
+    nointerpolation uint  instAndBit : INSTBIT;
+    nointerpolation uint  triId      : TRIID;
+    nointerpolation uint2 edgeVerts  : EDGEV;
 };
 
 inline uint packRgba8Unorm(float4 c) {
@@ -67,8 +70,9 @@ inline uint resolvePartLineColor(GpuInstanceData inst, bool solidOverlay) {
     return packRgba8Unorm(float4(tint, 1.0f));
 }
 
-// Keep groupshared footprint strictly 1024 B (sLineClip[64]) for maximum Mesh Shader CTA occupancy!
+// Keep groupshared footprint strictly 1280 B (sLineClip[64] + sLineVLocal[64]) for maximum Mesh Shader CTA occupancy!
 groupshared float4 sLineClip[64];
+groupshared uint   sLineVLocal[64];
 
 // Exact homogeneous clip-frustum & D3D12 16.8 zero-diamond-exit culling:
 // Rejects off-screen edges and sub-pixel edges guaranteed to cross 0 pixel-diamond boundaries (x +- y = k + 0.5).
@@ -170,9 +174,11 @@ void msMeshEdgeLines(uint gtid : SV_GroupThreadID,
         float3 posRel = posGpu - gFrame.cameraOffsetGpuOrigin.xyz;
         float4 clip   = mul(gFrame.viewProjCameraRel, float4(posRel, 1.0f));
         LineVertOut vo;
-        vo.pos = clip;
-        outVerts[gtid]  = vo;
-        sLineClip[gtid] = clip;
+        vo.pos    = clip;
+        vo.posRel = posRel;
+        outVerts[gtid]    = vo;
+        sLineClip[gtid]   = clip;
+        sLineVLocal[gtid] = vLocal;
     }
 
     GroupMemoryBarrierWithGroupSync();
@@ -204,6 +210,9 @@ void msMeshEdgeLines(uint gtid : SV_GroupThreadID,
         float4 c0 = sLineClip[i0];
         float4 c1 = sLineClip[i1];
         float4 c2 = sLineClip[i2];
+        uint   v0L = sLineVLocal[i0];
+        uint   v1L = sLineVLocal[i1];
+        uint   v2L = sLineVLocal[i2];
 
         uint col8     = resolvePartLineColor(inst, classifiedOnly);
         uint instWord = (dm.instanceIdx + 1u) | (hasMask ? 0x80000000u : 0u);
@@ -214,9 +223,9 @@ void msMeshEdgeLines(uint gtid : SV_GroupThreadID,
         outLines[baseP + 1u] = uint2(i1, i2);
         outLines[baseP + 2u] = uint2(i2, i0);
 
-        LinePrimOut p0; p0.colorRgba8 = col8; p0.instAndBit = instWord; p0.triId = triWord; p0.cull = !drawAb || cullLineSegment(c0, c1);
-        LinePrimOut p1; p1.colorRgba8 = col8; p1.instAndBit = instWord; p1.triId = triWord; p1.cull = !drawBc || cullLineSegment(c1, c2);
-        LinePrimOut p2; p2.colorRgba8 = col8; p2.instAndBit = instWord; p2.triId = triWord; p2.cull = !drawCa || cullLineSegment(c2, c0);
+        LinePrimOut p0; p0.colorRgba8 = col8; p0.instAndBit = instWord; p0.triId = triWord; p0.edgeVerts = uint2(v0L, v1L); p0.cull = !drawAb || cullLineSegment(c0, c1);
+        LinePrimOut p1; p1.colorRgba8 = col8; p1.instAndBit = instWord; p1.triId = triWord; p1.edgeVerts = uint2(v1L, v2L); p1.cull = !drawBc || cullLineSegment(c1, c2);
+        LinePrimOut p2; p2.colorRgba8 = col8; p2.instAndBit = instWord; p2.triId = triWord; p2.edgeVerts = uint2(v2L, v0L); p2.cull = !drawCa || cullLineSegment(c2, c0);
 
         outPrims[baseP + 0u] = p0;
         outPrims[baseP + 1u] = p1;
@@ -224,33 +233,157 @@ void msMeshEdgeLines(uint gtid : SV_GroupThreadID,
     }
 }
 
+// Exact port of index.html NATIVE_LINE_VISIBILITY:
+// Checks whether the visBuf triangle at a pixel is incident to the edge (shares both endpoints,
+// or with fan=true shares one endpoint and is coplanar within Float32 scalar-triple-product roundoff).
+inline bool lineIncidentVis(uint2 candVis,
+                            uint lineInst,
+                            uint lineTriId,
+                            GpuMeshDesc lineMesh,
+                            float3 aLocal,
+                            float3 bLocal,
+                            bool fan,
+                            StructuredBuffer<GpuVertex> vertices,
+                            StructuredBuffer<GpuMeshlet> meshlets,
+                            StructuredBuffer<uint> meshletVerts,
+                            StructuredBuffer<uint> meshletTris) {
+    if ((candVis.x & 0x7FFFFFFFu) != lineInst) return false;
+    if (candVis.y == lineTriId) return true;
+    uint mlIdx  = candVis.y >> 8u;
+    uint triIdx = candVis.y & 0xFFu;
+    GpuMeshlet ml = meshlets[lineMesh.meshletBase + mlIdx];
+    uint packed   = meshletTris[lineMesh.meshletTriangleBase + ml.triangleOffset + triIdx];
+    uint i0 = meshletVerts[lineMesh.meshletVertexBase + ml.vertexOffset + (packed & kTriIdxMask)];
+    uint i1 = meshletVerts[lineMesh.meshletVertexBase + ml.vertexOffset + ((packed >> 8u) & kTriIdxMask)];
+    uint i2 = meshletVerts[lineMesh.meshletVertexBase + ml.vertexOffset + ((packed >> 16u) & kTriIdxMask)];
+    float3 x = vertices[lineMesh.vertexBase + i0].pos;
+    float3 y = vertices[lineMesh.vertexBase + i1].pos;
+    float3 z = vertices[lineMesh.vertexBase + i2].pos;
+    bool atA = all(aLocal == x) || all(aLocal == y) || all(aLocal == z);
+    bool atB = all(bLocal == x) || all(bLocal == y) || all(bLocal == z);
+    if (atA && atB) return true;
+    if (!fan || (!atA && !atB)) return false;
+    float3 origin    = atA ? aLocal : bLocal;
+    float3 direction = (atA ? bLocal : aLocal) - origin;
+    float3 u = x - origin;
+    float3 v = y - origin;
+    if (all(u == float3(0.0f, 0.0f, 0.0f))) u = z - origin;
+    else if (all(v == float3(0.0f, 0.0f, 0.0f))) v = z - origin;
+    float3 terms = abs(u.yzx * v.zxy) + abs(u.zxy * v.yzx);
+    float  err   = dot(abs(direction), terms) * (8.0f / 8388608.0f);
+    return abs(dot(direction, cross(u, v))) <= err;
+}
+
+// Exact port of index.html foreignVisible + contactVisible (ZERO Z-bias!):
+// Reconstructs the occluding triangle's geometric plane in camera-relative space directly from visBuf
+// and tests which side of that plane the 3D line fragment lies on relative to the camera.
+inline bool lineForeignVisible(uint2 occVis,
+                               float3 linePosRel,
+                               GpuInstanceData lineInstData,
+                               float3 aLocal,
+                               float3 bLocal,
+                               float lineZ,
+                               int2 px,
+                               StructuredBuffer<GpuInstanceData> instances,
+                               StructuredBuffer<GpuMeshDesc> meshes,
+                               StructuredBuffer<GpuVertex> vertices,
+                               StructuredBuffer<GpuMeshlet> meshlets,
+                               StructuredBuffer<uint> meshletVerts,
+                               StructuredBuffer<uint> meshletTris) {
+    uint occRawInst = occVis.x & 0x7FFFFFFFu;
+    if (occRawInst == 0u) return true;
+    uint occInstIdx = occRawInst - 1u;
+    uint occMlIdx   = occVis.y >> 8u;
+    uint occTriIdx  = occVis.y & 0xFFu;
+    GpuInstanceData occInst = instances[occInstIdx];
+    GpuMeshDesc     occMesh = meshes[occInst.meshIndex];
+    GpuMeshlet      occMl   = meshlets[occMesh.meshletBase + occMlIdx];
+    uint packed = meshletTris[occMesh.meshletTriangleBase + occMl.triangleOffset + occTriIdx];
+    uint i0 = meshletVerts[occMesh.meshletVertexBase + occMl.vertexOffset + (packed & kTriIdxMask)];
+    uint i1 = meshletVerts[occMesh.meshletVertexBase + occMl.vertexOffset + ((packed >> 8u) & kTriIdxMask)];
+    uint i2 = meshletVerts[occMesh.meshletVertexBase + occMl.vertexOffset + ((packed >> 16u) & kTriIdxMask)];
+    float3 t0 = transformPointGpuOrigin(occInst, vertices[occMesh.vertexBase + i0].pos) - gFrame.cameraOffsetGpuOrigin.xyz;
+    float3 t1 = transformPointGpuOrigin(occInst, vertices[occMesh.vertexBase + i1].pos) - gFrame.cameraOffsetGpuOrigin.xyz;
+    float3 t2 = transformPointGpuOrigin(occInst, vertices[occMesh.vertexBase + i2].pos) - gFrame.cameraOffsetGpuOrigin.xyz;
+    float3 rawN  = cross(t1 - t0, t2 - t0);
+    float  nLen2 = dot(rawN, rawN);
+    if (nLen2 <= 1e-30f) {
+        Texture2D<float> depthBuf = ResourceDescriptorHeap[gFrame.bindless2.x];
+        return lineZ > depthBuf.Load(int3(px, 0));
+    }
+    float3 N = rawN * rsqrt(nLen2);
+    float  d = -dot(N, t0);
+    float  side = dot(N, linePosRel) + d;
+    float  err  = (dot(abs(N), abs(linePosRel)) + abs(d)) * (8.0f / 8388608.0f);
+    if (abs(side) > err) {
+        // Perspective camera is at camera-relative (0,0,0) -> plane(eye) = d.
+        // Orthographic camera is at +infinity along -forward = gFrame.viewCameraRel[2].xyz.
+        float camSide = isOrthoCamera() ? dot(N, gFrame.viewCameraRel[2].xyz) : d;
+        return (side * camSide) > 0.0f;
+    }
+    // Coplanar contact: both line endpoints must lie on the visible occluding plane within Float32 roundoff.
+    float3 pARel = transformPointGpuOrigin(lineInstData, aLocal) - gFrame.cameraOffsetGpuOrigin.xyz;
+    float3 pBRel = transformPointGpuOrigin(lineInstData, bLocal) - gFrame.cameraOffsetGpuOrigin.xyz;
+    float da = dot(N, pARel) + d;
+    float db = dot(N, pBRel) + d;
+    float ea = (dot(abs(N), abs(pARel)) + abs(d)) * (8.0f / 8388608.0f);
+    float eb = (dot(abs(N), abs(pBRel)) + abs(d)) * (8.0f / 8388608.0f);
+    return abs(da) <= ea && abs(db) <= eb;
+}
+
 [shader("pixel")]
 float4 psMeshEdgeLines(LineVertOut pin, LinePrimPsIn primIn) : SV_Target0 {
-    // In Solid+Isoparms / Solid+Wire classified overlay mode, certify visibility using EXACT incident-triangle VisBuf
-    // OR strict Reverse-Z geometric depth (so back-side splines behind front faces of the SAME object are cleanly occluded!).
+    // In Solid+Isoparms / Solid+Wire classified overlay mode, certify visibility with exact
+    // incident-triangle + geometric plane-side certification (ZERO Z-bias, parity with index.html!).
     if ((gLinePush.p3 & 2u) != 0u) {
         int2 px = int2(pin.pos.xy);
-        Texture2D<uint2> visBuf   = ResourceDescriptorHeap[gFrame.bindless1.w];
-        Texture2D<float> depthBuf = ResourceDescriptorHeap[gFrame.bindless2.x];
-        uint2 vis = visBuf.Load(int3(px, 0));
-        uint lineInst = primIn.instAndBit & 0x7FFFFFFFu;
-        uint pixInst  = vis.x & 0x7FFFFFFFu;
-        bool sameTri  = (pixInst == lineInst) && (vis.y == primIn.triId);
-        if (!sameTri) {
-            float pixZ = depthBuf.Load(int3(px, 0));
-            // Bound only geometric Float32 roundoff (Reverse-Z: closer fragments have LARGER z!).
-            float tol = max(pixZ * 2.5e-3f, 2e-5f);
-            if (pin.pos.z + tol < pixZ) {
-                // Allow 1px silhouette pixel ONLY when a 4-neighbor belongs to THIS exact triangle and is not deeply occluded
-                bool nearSameTri = false;
-                int2 offsets[4] = {int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1)};
-                [unroll]
-                for (int k = 0; k < 4; ++k) {
-                    uint2 nv = visBuf.Load(int3(px + offsets[k], 0));
-                    if ((nv.x & 0x7FFFFFFFu) == lineInst && nv.y == primIn.triId) nearSameTri = true;
+        Texture2D<uint2> visBuf = ResourceDescriptorHeap[gFrame.bindless1.w];
+        uint2 vis      = visBuf.Load(int3(px, 0));
+        uint  lineInst = primIn.instAndBit & 0x7FFFFFFFu;
+        uint  pixInst  = vis.x & 0x7FFFFFFFu;
+        if (pixInst != 0u && !(pixInst == lineInst && vis.y == primIn.triId)) {
+            StructuredBuffer<GpuInstanceData> instances    = ResourceDescriptorHeap[gFrame.bindless0.x];
+            StructuredBuffer<GpuMeshDesc>     meshes       = ResourceDescriptorHeap[gFrame.bindless0.y];
+            StructuredBuffer<GpuVertex>       vertices     = ResourceDescriptorHeap[gFrame.bindless0.z];
+            StructuredBuffer<GpuMeshlet>      meshlets     = ResourceDescriptorHeap[gFrame.bindless0.w];
+            StructuredBuffer<uint>            meshletVerts = ResourceDescriptorHeap[gFrame.bindless1.x];
+            StructuredBuffer<uint>            meshletTris  = ResourceDescriptorHeap[gFrame.bindless1.y];
+
+            GpuInstanceData lineInstData = instances[lineInst - 1u];
+            GpuMeshDesc     lineMesh     = meshes[lineInstData.meshIndex];
+            float3 aLocal = vertices[lineMesh.vertexBase + primIn.edgeVerts.x].pos;
+            float3 bLocal = vertices[lineMesh.vertexBase + primIn.edgeVerts.y].pos;
+
+            bool sameOwner = (pixInst == lineInst);
+            bool visible   = false;
+            if (sameOwner && lineIncidentVis(vis, lineInst, primIn.triId, lineMesh, aLocal, bLocal, true,
+                                             vertices, meshlets, meshletVerts, meshletTris)) {
+                visible = true;
+            } else if (!sameOwner) {
+                visible = lineForeignVisible(vis, pin.posRel, lineInstData, aLocal, bLocal, pin.pos.z, px,
+                                             instances, meshes, vertices, meshlets, meshletVerts, meshletTris);
+            } else {
+                // Same owner, non-incident face at px: allow 1px silhouette ONLY if a 4-neighbor is strictly
+                // incident to this edge AND the line point is strictly in front of the occluding face at px.
+                bool planeOk = lineForeignVisible(vis, pin.posRel, lineInstData, aLocal, bLocal, pin.pos.z, px,
+                                                  instances, meshes, vertices, meshlets, meshletVerts, meshletTris);
+                if (planeOk) {
+                    int2 vpMax = int2(gFrame.viewportSize.xy);
+                    int2 offsets[4] = {int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1)};
+                    [unroll]
+                    for (int k = 0; k < 4; ++k) {
+                        int2 q = px + offsets[k];
+                        if (q.x >= 0 && q.y >= 0 && q.x < vpMax.x && q.y < vpMax.y) {
+                            uint2 nv = visBuf.Load(int3(q, 0));
+                            if (lineIncidentVis(nv, lineInst, primIn.triId, lineMesh, aLocal, bLocal, false,
+                                                vertices, meshlets, meshletVerts, meshletTris)) {
+                                visible = true;
+                            }
+                        }
+                    }
                 }
-                if (!nearSameTri || pin.pos.z + tol * 3.0f < pixZ) discard;
             }
+            if (!visible) discard;
         }
     }
     return unpackRgba8(primIn.colorRgba8);

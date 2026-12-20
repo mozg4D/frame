@@ -3148,7 +3148,13 @@ std::vector<SplineCell> resolveCageCells(const SplineCageData& cage) {
     if (!resolveCage(cage, {}, res, nullptr)) return {};
     std::vector<SplineCell> out;
     out.reserve(res.fills.size());
-    for (auto& f : res.fills) out.push_back({std::move(f.loops)});
+    for (auto& f : res.fills) {
+        SplineCell cell{};
+        cell.loops = std::move(f.loops);
+        cell.hasPlanar = true;
+        cell.planar = f.planar;
+        out.push_back(std::move(cell));
+    }
     return out;
 }
 

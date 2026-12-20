@@ -771,6 +771,8 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
                 input_.pressStartY     = cy;
                 input_.mouseX          = cx;
                 input_.mouseY          = cy;
+                input_.mouseDeltaX     = 0.0f;
+                input_.mouseDeltaY     = 0.0f;
             } else if (cnt == 2) {
                 // Transition smoothly from 1-finger touch to 2-finger pinch + pan (suppress spurious leftClick)
                 if (input_.leftDown) {
@@ -898,8 +900,10 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
         input_.leftDown        = true;
         input_.leftJustPressed = true;
         if (!otherHeld) {
-            input_.dragged = false;
-            chorded_       = false;
+            input_.dragged     = false;
+            chorded_           = false;
+            input_.mouseDeltaX = 0.0f;
+            input_.mouseDeltaY = 0.0f;
         }
         if (input_.leftDown && input_.rightDown) {
             chorded_       = true;
@@ -958,8 +962,10 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
         input_.rightDown        = true;
         input_.rightJustPressed = true;
         if (!otherHeld) {
-            input_.dragged = false;
-            chorded_       = false;
+            input_.dragged     = false;
+            chorded_           = false;
+            input_.mouseDeltaX = 0.0f;
+            input_.mouseDeltaY = 0.0f;
         }
         if (input_.leftDown && input_.rightDown) {
             chorded_       = true;
@@ -1004,8 +1010,10 @@ LRESULT Win32Window::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
         input_.middleDown        = true;
         input_.middleJustPressed = true;
         if (!otherHeld) {
-            input_.dragged = false;
-            chorded_       = false;
+            input_.dragged     = false;
+            chorded_           = false;
+            input_.mouseDeltaX = 0.0f;
+            input_.mouseDeltaY = 0.0f;
         }
         input_.altDown           = (GetKeyState(VK_MENU) & 0x8000) != 0;
         input_.ctrlDown          = (wp & MK_CONTROL) != 0;

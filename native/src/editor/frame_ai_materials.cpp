@@ -282,7 +282,7 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 if (scene.morphTag(eid)) ++morphCnt;
                 if (scene.physicsTag(eid)) ++physCnt;
                 if (const auto* cts = scene.curvatureTags(eid)) curvCnt += static_cast<u32>(cts->size());
-                if (const auto* mts = scene.materialTags(eid))  matCnt  += static_cast<u32>(mts->size());
+                matCnt += static_cast<u32>(scene.collectEntityMaterialChips(eid).size());
             }
             std::ostringstream oss;
             oss << "{\"kinds\":[\"morph\",\"physics\",\"curvature\",\"material\"],"

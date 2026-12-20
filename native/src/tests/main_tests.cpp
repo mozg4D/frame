@@ -3247,6 +3247,103 @@ static void testFullCoreDx12Sync009OrganicIsoparmsAndGlass(JobSystem& jobs, cons
     std::printf("  SYNC-009 GPU Organic (N=16): 3072 tris in %.3f ms (CAD=%.3f ms) | IsoVsWire diff=%u | GlassPx=%u\n",
                 orgMs, cadMs, diffIsoWire, glassTintPx);
 
+    // Zero Z-bias SolidIsoparms occlusion test (Perspective + Orthographic):
+    // Thin 1.5 mm plate (0.2m x 0.2m x 0.0015m) with an interior isoparm ONLY on the back face (z=-0.00075).
+    // Viewing straight at the front face (+Z) from 2.5 m away must show 0 cyan bleed-through pixels in the interior
+    // while still drawing front perimeter isoparms crisply in both Perspective and Orthographic!
+    {
+        CanonicalMesh plate{};
+        // Front face (+Z = +0.00075): 1.0m x 1.0m x 1.5mm plate (spans ~140px at 2.5m so front rim sits OUTSIDE [130..190, 95..145]!)
+        // Back face (-Z = -0.00075): split horizontally at y=0 (4 tris) with horizontal midline isoparm marked!
+        const f32 hx = 0.50f, hy = 0.50f, hz = 0.00075f;
+        plate.positions = {
+            // Front 0..3
+            {-hx, -hy,  hz}, { hx, -hy,  hz}, { hx,  hy,  hz}, {-hx,  hy,  hz},
+            // Back 4..9 (with midline verts 8, 9 at y=0)
+            {-hx, -hy, -hz}, { hx, -hy, -hz}, { hx,  hy, -hz}, {-hx,  hy, -hz},
+            {-hx,  0.0f, -hz}, { hx,  0.0f, -hz},
+        };
+        auto addTri = [&](u32 a, u32 b, u32 c, u8 ef) {
+            plate.indices.push_back(a); plate.indices.push_back(b); plate.indices.push_back(c);
+            plate.triEdgeFlags.push_back(ef);
+        };
+        // Front face (+Z normal): (0,1,2) bit0=bc(1,2) right, bit2=ab(0,1) bottom; (0,2,3) bit0=bc(2,3) top, bit1=ca(3,0) left
+        addTri(0, 1, 2, static_cast<u8>(1u | 4u));
+        addTri(0, 2, 3, static_cast<u8>(1u | 2u));
+        // Back face (-Z normal): lower half (4,9,5) + (4,8,9), upper half (8,6,9) + (8,7,6)
+        // Mark ALL edges on back face (7u) including horizontal midline (8,9) so ANY bleed-through is immediately visible!
+        addTri(4, 9, 5, 7u);
+        addTri(4, 8, 9, 7u);
+        addTri(8, 6, 9, 7u);
+        addTri(8, 7, 6, 7u);
+        plate.computeCreaseNormals();
+        plate.recomputeBounds();
+        std::vector<MeshletizedMesh> plateMl;
+        plateMl.push_back(buildMeshlets(plate));
+        visBuf.uploadMeshes(plateMl);
+
+        SceneStore pSc;
+        MaterialRecord pMat{};
+        pMat.name = "MatteWhite";
+        pMat.h = 0.0; pMat.s = 0.0; pMat.l = 88.0;
+        pMat.rough = 90.0; pMat.metal = 0.0; pMat.opac = 0.0;
+        const u32 pMatId = pSc.addMaterial(pMat);
+        EntityCreateDesc pd{};
+        pd.name = "ThinPlate"; pd.kind = EntityKind::Mesh; pd.meshIndex = 0;
+        pd.materialId = pMatId; pd.localSphere = plate.sphere;
+        pSc.createEntity(pd);
+        pSc.evaluateHierarchy(jobs);
+        render::MaterialSystem pMatSys;
+        pMatSys.init(ctx);
+        pMatSys.syncFromScene(pSc);
+        CHECK(!pMatSys.isMaterialTransparent(pMatId), "ThinPlate material is strictly opaque");
+
+        auto checkNoBleed = [&](bool ortho, u32 fi) {
+            ViewportCamera pCam;
+            if (ortho) {
+                pCam.setViewKind(ViewKind::Right); // Right looks along -Z straight at +Z front face!
+                pCam.setOrthoCenterAndHalfHeight({0.0, 0.0, 0.0}, 0.70);
+            } else {
+                pCam.setViewKind(ViewKind::Perspective);
+                pCam.setTargetAndAngles({0.0, 0.0, 0.0}, 0.0, 0.0, 2.5);
+            }
+            pCam.updateMatrices(320.0f / 240.0f, pSc.gpuOrigin());
+            std::vector<GpuInstanceData> pInsts;
+            std::vector<u32> pDirty;
+            pSc.syncGpuInstances(pCam.positionWorld(), jobs, pInsts, pDirty);
+            auto* cmd = ctx.beginFrameCommands(fi);
+            visBuf.syncInstances(cmd, fi, pInsts, true, pDirty, &pMatSys);
+            visBuf.renderViewport(cmd, fi, vt, nullptr, pCam, pSc.gpuOrigin(), static_cast<u32>(pInsts.size()),
+                                  render::ShadingMode::SolidIsoparms, false, 160, 120, 0.0f, false, &pMatSys, false, true);
+            ctx.submitFrameCommands(fi);
+            ctx.waitIdle();
+            const auto px = visBuf.readbackColorRgbaSync(vt);
+            u32 interiorCyan = 0u, totalCyan = 0u;
+            for (u32 y = 0; y < 240u; ++y) {
+                for (u32 x = 0; x < 320u; ++x) {
+                    const size_t o = (size_t(y) * 320u + x) * 4u;
+                    const int r = px[o], g = px[o + 1], b = px[o + 2];
+                    const bool isIsoCyan = (b > r + 20 && g > r + 12 && r < 110);
+                    if (isIsoCyan) {
+                        ++totalCyan;
+                        if (x >= 130u && x <= 190u && y >= 95u && y <= 145u) {
+                            if (interiorCyan < 5u) std::printf("    [bleed %s] (%u,%u) rgb=(%d,%d,%d)\n", ortho ? "ortho" : "persp", x, y, r, g, b);
+                            ++interiorCyan;
+                        }
+                    }
+                }
+            }
+            return std::pair<u32, u32>{interiorCyan, totalCyan};
+        };
+        const auto [perspBleed, perspTotal] = checkNoBleed(false, 0u);
+        const auto [orthoBleed, orthoTotal] = checkNoBleed(true, 1u);
+        pMatSys.shutdown();
+        std::printf("  SolidIsoparms ThinPlate (1.5mm @ 2.5m): persp bleed=%u totalCyan=%u | ortho bleed=%u totalCyan=%u\n",
+                    perspBleed, perspTotal, orthoBleed, orthoTotal);
+        CHECK(perspBleed == 0u && perspTotal > 40u, "SolidIsoparms Perspective: zero back-edge bleed through 1.5mm plate while front rim renders");
+        CHECK(orthoBleed == 0u && orthoTotal > 40u, "SolidIsoparms Orthographic: zero back-edge bleed through 1.5mm plate while front rim renders");
+    }
+
     vt.destroy(ctx);
     gpuSp.shutdown();
     matSys.shutdown();
@@ -3732,12 +3829,8 @@ static void testStage310FullCoreParity(JobSystem& jobs) {
         for (const char* nt : {"regular", "flange", "self-locking", "high", "rivet nut", "rivet nut CSK", "T-slot slide"}) {
             parametric::ParamSolidDesc d{}; d.shape = SplineShapeType::Nut; d.hardwareType = nt; d.hardwareSize = "M6"; d.unitScale = 0.001;
             CanonicalMesh cm{};
-            const bool isRivet = (std::string_view(nt).starts_with("rivet"));
-            const bool yOk = isRivet ? (cm.bounds.min.y < 0.0f && cm.bounds.max.y >= -1e-4f) : (std::abs(cm.bounds.min.y) < 1e-4f);
             CHECK(parametric::generateParamSolid(d, cm) && cm.indices.size() >= 36, "DIN Nut family generates cleanly");
-            const bool yOkAfter = isRivet ? (cm.bounds.min.y < 0.0f && cm.bounds.max.y >= -1e-4f) : (std::abs(cm.bounds.min.y) < 1e-4f);
-            (void)yOk;
-            CHECK(yOkAfter, "DIN Nut family respects Y=0 mounting plane");
+            CHECK(std::abs(cm.bounds.min.y) < 1e-4f && cm.bounds.max.y > 0.0f, "DIN Nut family respects Y=0 mounting plane");
         }
         for (const char* wt : {"DIN 125", "DIN 9021", "DIN 6797J", "DIN 127A"}) {
             parametric::ParamSolidDesc d{}; d.shape = SplineShapeType::Washer; d.hardwareType = wt; d.hardwareSize = "M8"; d.unitScale = 0.001;
@@ -4608,6 +4701,46 @@ static void testNavigationHoverAndDeterminism(JobSystem& jobs, const std::filesy
                                renderer.lastCullStats(), dx12.profiler(), "TestGPU", st, emptyDl, emptyDl, false, {});
         CHECK(yoga.hoveredAction() == 0u && !editorUi.wantsMouse(yoga),
               "mouseInside=false immediately clears sidebar icon hover & wantsMouse at identical cursor coordinates");
+
+        // Wheel scrolling over attribute name labels (both numeric scrub label and enum cycle label) mutates field values!
+        const auto nutRes = uiBus.dispatch("param.createSolid", {{"type", std::string("nut")}});
+        CHECK(nutRes.ok && nutRes.affectedEntity.isValid(), "Created Nut for attribute label wheel regression");
+        editorUi.setActiveTab(ui::PanelTab::Attributes);
+        f32 numLabX = -1.0f, numLabY = -1.0f, enumLabX = -1.0f, enumLabY = -1.0f;
+        for (f32 py = 250.0f; py <= 520.0f; py += 6.0f) {
+            gpu::WindowInputState probe{};
+            probe.mouseInside = true;
+            probe.mouseX = static_cast<f32>(kWinW) - 210.0f;
+            probe.mouseY = py;
+            uiRenderer.beginFrame(kWinW, kWinH, 1.0f);
+            editorUi.updateAndEmit(uiRenderer, yoga, probe, kWinW, kWinH, uiScene, uiBus, uiGizmo, materials,
+                                   renderer.lastCullStats(), dx12.profiler(), "TestGPU", st, emptyDl, emptyDl, false, {});
+            const u32 act = yoga.hoveredAction();
+            if (numLabX < 0.0f && act >= 12000u && act < 13000u) { numLabX = probe.mouseX; numLabY = py; }
+            if (enumLabX < 0.0f && act == 974u) { enumLabX = probe.mouseX; enumLabY = py; }
+            if (numLabX >= 0.0f && enumLabX >= 0.0f) break;
+        }
+        CHECK(numLabX >= 0.0f && enumLabX >= 0.0f, "Located numeric and enum attribute labels in Attributes panel");
+        if (numLabX >= 0.0f) {
+            const f64 beforeAngle = uiScene.paramSolidDesc(nutRes.affectedEntity)->approxAngleDeg;
+            gpu::WindowInputState wIn{};
+            wIn.mouseInside = true; wIn.mouseX = numLabX; wIn.mouseY = numLabY; wIn.wheelDelta = 1.0f;
+            uiRenderer.beginFrame(kWinW, kWinH, 1.0f);
+            editorUi.updateAndEmit(uiRenderer, yoga, wIn, kWinW, kWinH, uiScene, uiBus, uiGizmo, materials,
+                                   renderer.lastCullStats(), dx12.profiler(), "TestGPU", st, emptyDl, emptyDl, false, {});
+            const f64 afterAngle = uiScene.paramSolidDesc(nutRes.affectedEntity)->approxAngleDeg;
+            CHECK(afterAngle > beforeAngle, "Wheel scrolling over numeric attribute label increments value");
+        }
+        if (enumLabX >= 0.0f) {
+            const std::string beforeSize = uiScene.paramSolidDesc(nutRes.affectedEntity)->hardwareSize;
+            gpu::WindowInputState wIn{};
+            wIn.mouseInside = true; wIn.mouseX = enumLabX; wIn.mouseY = enumLabY; wIn.wheelDelta = 1.0f;
+            uiRenderer.beginFrame(kWinW, kWinH, 1.0f);
+            editorUi.updateAndEmit(uiRenderer, yoga, wIn, kWinW, kWinH, uiScene, uiBus, uiGizmo, materials,
+                                   renderer.lastCullStats(), dx12.profiler(), "TestGPU", st, emptyDl, emptyDl, false, {});
+            const std::string afterSize = uiScene.paramSolidDesc(nutRes.affectedEntity)->hardwareSize;
+            CHECK(afterSize != beforeSize, "Wheel scrolling over enum attribute label ('size') cycles value");
+        }
     }
 
     // 2b. Static-camera multi-frame Hi-Z determinism (0 differing pixels!) + intact Hero_TorusKnot + pickPixelSync
@@ -14313,6 +14446,257 @@ static void testSharedPwaCore(JobSystem& jobs) {
               "Translated ring fast path resolves 1080-sequence cage");
         CHECK(!cage_resolver::resolveTranslatedRingCells(ringsDef, rRing),
               "Translated ring fast path rejects deformed control offset");
+    }
+
+    // Regression suite: Planar Extrude isoparms, Material Tag deduplication, Instance material precedence,
+    // explicit Extrude identity pivot preservation, and unified ParamSolid cage coverage.
+    {
+        // 1. Planar Extrude populates exact triEdgeFlags (no Earcut or wall quad diagonals; vertical seams at corners only)
+        {
+            parametric::ParamSplineDesc circD{};
+            circD.shape = SplineShapeType::Circle; circD.diameter = 0.04; circD.approxAngleDeg = 10.0; circD.unitScale = 0.001;
+            SplineCageData circCage{};
+            CHECK(parametric::generateParamSpline(circD, circCage), "Circle profile for planar extrude isoparm test");
+            spline_generators::CageGenerator cg{};
+            cg.type = SplineShapeType::Extrude;
+            cg.extrude.depth = 0.02;
+            cg.extrude.capStart = true;
+            cg.extrude.capEnd = true;
+            SplineCageData outCage{};
+            CanonicalMesh planarMesh{};
+            CHECK(spline_generators::buildGeneratorCageMeters(cg, std::span<const SplineCageData>(&circCage, 1u), outCage, nullptr, &planarMesh),
+                  "Planar extrude generates direct mesh");
+            const size_t triCount = planarMesh.indices.size() / 3u;
+            CHECK(planarMesh.triEdgeFlags.size() == triCount && triCount > 12u,
+                  "Planar extrude populates triEdgeFlags matching triangle count");
+            u32 capDiagEdges = 0u, wallDiagEdges = 0u, verticalEdges = 0u, rimEdges = 0u;
+            for (size_t t = 0; t < triCount; ++t) {
+                const u8 ef = planarMesh.triEdgeFlags[t];
+                const u32 idx[3] = {planarMesh.indices[t * 3u], planarMesh.indices[t * 3u + 1u], planarMesh.indices[t * 3u + 2u]};
+                const Vec3f p[3] = {planarMesh.positions[idx[0]], planarMesh.positions[idx[1]], planarMesh.positions[idx[2]]};
+                const bool flatZ = (std::abs(p[0].z - p[1].z) < 1e-5f && std::abs(p[0].z - p[2].z) < 1e-5f);
+                const u32 ePairs[3][2] = {{1u, 2u}, {2u, 0u}, {0u, 1u}};
+                for (u32 k = 0; k < 3u; ++k) {
+                    if ((ef & (1u << k)) == 0u) continue;
+                    const Vec3f a = p[ePairs[k][0]], b = p[ePairs[k][1]];
+                    const f32 dz = std::abs(a.z - b.z);
+                    const f32 dxy = std::hypot(a.x - b.x, a.y - b.y);
+                    if (flatZ) {
+                        const f32 midR = std::hypot(0.5f * (a.x + b.x), 0.5f * (a.y + b.y));
+                        if (midR < 0.018f) ++capDiagEdges;
+                        else ++rimEdges;
+                    } else if (dz > 0.01f && dxy < 1e-4f) {
+                        ++verticalEdges;
+                    } else if (dz > 0.01f && dxy > 1e-4f) {
+                        ++wallDiagEdges;
+                    } else {
+                        ++rimEdges;
+                    }
+                }
+            }
+            CHECK(capDiagEdges == 0u && wallDiagEdges == 0u && rimEdges > 30u && verticalEdges == 8u,
+                  "Planar circle extrude marks rim + 4 corner verticals (2 incident tris each) only (0 cap/wall diagonals)");
+        }
+
+        // 2. Material tag deduplication + undo/redo sync (matches HASH exportAuthoredMaterialTags)
+        {
+            SceneStore sc;
+            sc.ensureDefaultMaterial();
+            MaterialRecord m1{}; m1.name = "Red";  const u32 id1 = sc.addMaterial(m1);
+            MaterialRecord m2{}; m2.name = "Blue"; const u32 id2 = sc.addMaterial(m2);
+            MaterialRecord m3{}; m3.name = "Gold"; const u32 id3 = sc.addMaterial(m3);
+            EntityCreateDesc ed{}; ed.name = "TaggedObj"; ed.kind = EntityKind::Mesh; ed.materialId = id1;
+            const EntityId eid = sc.createEntity(ed);
+            MaterialFaceTag unmasked{}; unmasked.tagUid = sc.allocateFreshGuid(); unmasked.materialId = id1;
+            sc.setMaterialTags(eid, {unmasked});
+            auto chips = sc.collectEntityMaterialChips(eid);
+            CHECK(chips.size() == 1u && chips[0].materialId == id1 && chips[0].representsBaseMat && chips[0].isUnmasked,
+                  "Unmasked authored material tag deduplicates with base materialId (no extra chip)");
+            CHECK(sc.replaceEntityMaterialTagWithUndo(eid, 0u, id2) &&
+                  sc.materialIds()[sc.toDense(eid)] == id2 && sc.collectEntityMaterialChips(eid).size() == 1u &&
+                  sc.collectEntityMaterialChips(eid)[0].materialId == id2,
+                  "Replacing deduplicated unmasked chip syncs both materialIds_ and materialTags_");
+            CHECK(sc.undo() && sc.materialIds()[sc.toDense(eid)] == id1 &&
+                  sc.collectEntityMaterialChips(eid)[0].materialId == id1,
+                  "Undo of unmasked chip replacement restores both stores");
+            MaterialFaceTag masked{}; masked.tagUid = sc.allocateFreshGuid(); masked.materialId = id3; masked.faceIndices = {0u};
+            sc.setMaterialTags(eid, {unmasked, masked});
+            chips = sc.collectEntityMaterialChips(eid);
+            CHECK(chips.size() == 2u && chips[0].materialId == id1 && chips[0].isUnmasked &&
+                  chips[1].materialId == id3 && !chips[1].isUnmasked,
+                  "Unmasked + masked tags produce exact 2 chips without duplicate base");
+            CHECK(sc.removeEntityMaterialTagWithUndo(eid, 0u) &&
+                  sc.materialIds()[sc.toDense(eid)] == kInvalidU32 &&
+                  sc.collectEntityMaterialChips(eid).size() == 1u &&
+                  sc.collectEntityMaterialChips(eid)[0].materialId == id3,
+                  "Removing deduplicated unmasked chip clears base materialId while keeping masked tag");
+            CHECK(sc.undo() && sc.materialIds()[sc.toDense(eid)] == id1 &&
+                  sc.collectEntityMaterialChips(eid).size() == 2u,
+                  "Undo of unmasked chip removal restores base materialId and tag");
+        }
+
+        // 3. Instance material precedence: own -> source -> parent (and GPU override flag clears mesh masks)
+        {
+            SceneStore sc;
+            sc.ensureDefaultMaterial();
+            MaterialRecord mSrc{}; mSrc.name = "Gray";  const u32 idSrc = sc.addMaterial(mSrc);
+            MaterialRecord mOwn{}; mOwn.name = "Black"; const u32 idOwn = sc.addMaterial(mOwn);
+            MaterialRecord mPar{}; mPar.name = "Green"; const u32 idPar = sc.addMaterial(mPar);
+
+            EntityCreateDesc srcD{}; srcD.name = "BeltSrc"; srcD.kind = EntityKind::Mesh; srcD.meshIndex = 0u; srcD.materialId = idSrc;
+            const EntityId srcId = sc.createEntity(srcD);
+            EntityCreateDesc untagSrcD{}; untagSrcD.name = "UntagSrc"; untagSrcD.kind = EntityKind::Mesh; untagSrcD.meshIndex = 0u;
+            const EntityId untagSrcId = sc.createEntity(untagSrcD);
+
+            EntityCreateDesc grpD{}; grpD.name = "ParentGrp"; grpD.kind = EntityKind::Group; grpD.materialId = idPar;
+            const EntityId grpId = sc.createEntity(grpD);
+
+            EntityCreateDesc instOwnD{}; instOwnD.name = "BeltBlack"; instOwnD.kind = EntityKind::Instance;
+            instOwnD.parent = grpId; instOwnD.materialId = idOwn;
+            instOwnD.instanceParams.sourceGuid = sc.guids()[sc.toDense(srcId)];
+            const EntityId instOwn = sc.createEntity(instOwnD);
+
+            EntityCreateDesc instSrcD{}; instSrcD.name = "BeltInheritSrc"; instSrcD.kind = EntityKind::Instance;
+            instSrcD.parent = grpId;
+            instSrcD.instanceParams.sourceGuid = sc.guids()[sc.toDense(srcId)];
+            const EntityId instSrc = sc.createEntity(instSrcD);
+
+            EntityCreateDesc instParD{}; instParD.name = "BeltInheritPar"; instParD.kind = EntityKind::Instance;
+            instParD.parent = grpId;
+            instParD.instanceParams.sourceGuid = sc.guids()[sc.toDense(untagSrcId)];
+            const EntityId instPar = sc.createEntity(instParD);
+
+            sc.evaluateHierarchy(jobs);
+            std::vector<EvaluatedOccurrence> occOwn, occSrc, occPar;
+            CHECK(sc.collectGeneratorOccurrencesFor(instOwn, occOwn) && occOwn.size() == 1u &&
+                  occOwn[0].materialId == idOwn && occOwn[0].overrideMeshMaterialMasks,
+                  "Instance own material unconditionally overrides source material & mesh masks");
+            CHECK(sc.collectGeneratorOccurrencesFor(instSrc, occSrc) && occSrc.size() == 1u &&
+                  occSrc[0].materialId == idSrc && !occSrc[0].overrideMeshMaterialMasks,
+                  "Untagged Instance inherits source material ahead of parent group material");
+            CHECK(sc.collectGeneratorOccurrencesFor(instPar, occPar) && occPar.size() == 1u &&
+                  occPar[0].materialId == idPar && !occPar[0].overrideMeshMaterialMasks,
+                  "Untagged Instance with untagged source falls back to parent group material");
+            std::vector<GpuInstanceData> gInsts; std::vector<u32> gDirty;
+            sc.syncGpuInstances({0, 0, 0}, jobs, gInsts, gDirty);
+            bool foundOwnGpu = false;
+            for (const auto& gi : gInsts) {
+                if (gi.entityRaw == instOwn.raw) {
+                    foundOwnGpu = true;
+                    CHECK((gi.flagsAndMaterial & kGpuInstanceOverrideMeshMats) != 0u &&
+                          ((gi.flagsAndMaterial >> 8u) & 0xFFFFFFu) == idOwn,
+                          "GPU instance packs kGpuInstanceOverrideMeshMats bit 5 and own materialId");
+                }
+            }
+            CHECK(foundOwnGpu, "Found packed GPU instance for overridden Instance");
+        }
+
+        // 4. Explicit authored identity K::pivot on Extrude must not be overwritten by auto-half-depth default
+        {
+            SceneStore sc;
+            std::vector<CanonicalMesh> ms;
+            sc.setCanonicalMeshesRef(&ms);
+            EntityCreateDesc extExplicit{};
+            extExplicit.name = "ExplicitPivotExt"; extExplicit.kind = EntityKind::Extrude;
+            extExplicit.extrudeParams.depth = -0.04; extExplicit.hasExplicitPivot = true;
+            const EntityId idExp = sc.createEntity(extExplicit);
+            EntityCreateDesc prof1{}; prof1.name = "Sq1"; prof1.kind = EntityKind::ParamSpline; prof1.parent = idExp;
+            prof1.paramSplineDesc.shape = SplineShapeType::Square; prof1.paramSplineDesc.side1 = 0.05; prof1.paramSplineDesc.side2 = 0.05;
+            sc.createEntity(prof1);
+
+            EntityCreateDesc extAuto{};
+            extAuto.name = "AutoPivotExt"; extAuto.kind = EntityKind::Extrude;
+            extAuto.extrudeParams.depth = -0.04; extAuto.hasExplicitPivot = false;
+            const EntityId idAuto = sc.createEntity(extAuto);
+            EntityCreateDesc prof2{}; prof2.name = "Sq2"; prof2.kind = EntityKind::ParamSpline; prof2.parent = idAuto;
+            prof2.paramSplineDesc.shape = SplineShapeType::Square; prof2.paramSplineDesc.side1 = 0.05; prof2.paramSplineDesc.side2 = 0.05;
+            sc.createEntity(prof2);
+
+            std::vector<u32> rebuilt;
+            sc.evaluateHierarchy(jobs);
+            CHECK(sc.evaluateCadGenerators(ms, rebuilt, {}, {}, &jobs), "Evaluate Extrude pivot preservation test");
+            const Mat4d pivExp  = sc.localPivots()[sc.toDense(idExp)];
+            const Mat4d pivAuto = sc.localPivots()[sc.toDense(idAuto)];
+            CHECK(std::abs(pivExp.m[12]) < 1e-9 && std::abs(pivExp.m[13]) < 1e-9 && std::abs(pivExp.m[14]) < 1e-9,
+                  "Extrude with authored explicit identity pivot keeps [0,0,0]");
+            CHECK(std::abs(pivAuto.m[14] + 0.04) < 1e-6,
+                  "Fresh Extrude without explicit pivot still receives default bounds.min pivot");
+        }
+
+        // 5. All 8 unified ParamSolid shapes generate valid resolved cages + exact isoparm triEdgeFlags
+        {
+            const std::array<SplineShapeType, 8> shapes = {
+                SplineShapeType::Cube, SplineShapeType::Cylinder, SplineShapeType::Tube, SplineShapeType::Sphere,
+                SplineShapeType::Capsule, SplineShapeType::Nut, SplineShapeType::Washer, SplineShapeType::Bolt,
+            };
+            for (SplineShapeType st : shapes) {
+                parametric::ParamSolidDesc d{};
+                d.shape = st; d.unitScale = 0.001; d.hardwareSize = "M6"; d.boltLength = 0.02;
+                if (st == SplineShapeType::Nut) d.hardwareType = "regular";
+                if (st == SplineShapeType::Washer) d.hardwareType = "DIN 125";
+                if (st == SplineShapeType::Bolt) d.hardwareType = "DIN 912";
+                SplineCageData cage{};
+                CanonicalMesh cm{};
+                CHECK(parametric::generateParamSolidCage(d, cage) && !cage.sourceCells.empty() &&
+                      parametric::generateParamSolid(d, cm) && !cm.indices.empty() &&
+                      cm.triEdgeFlags.size() == cm.indices.size() / 3u,
+                      "Unified ParamSolid generates resolved cage and isoparm triEdgeFlags");
+            }
+        }
+
+        // 6. Hardware T-slot default size ("5/M3"), auto-naming parity, close-zoom orbit zero-jump & non-cycling pick
+        {
+            parametric::ParamSolidDesc tslot{};
+            tslot.shape = SplineShapeType::Nut;
+            tslot.hardwareType = "T-slot slide";
+            tslot.hardwareSize = "M6"; // Invalid for T-slot slide -> must clamp to HTML default "5/M3"
+            parametric::clampHardwareToCatalogue(tslot);
+            CHECK(tslot.hardwareSize == "5/M3", "T-slot slide default size matches HTML ('5/M3')");
+
+            SceneStore hwSc;
+            editor::CommandBus hwBus;
+            editor::registerCoreSceneCommands(hwBus, hwSc);
+            const auto rNut = hwBus.dispatch("param.createSolid", {{"type", std::string("nut")}});
+            const auto rWsh = hwBus.dispatch("param.createSolid", {{"type", std::string("washer")}});
+            const auto rBlt = hwBus.dispatch("param.createSolid", {{"type", std::string("bolt")}});
+            CHECK(rNut.ok && hwSc.names()[hwSc.toDense(rNut.affectedEntity)] == "regular M6" &&
+                  rWsh.ok && hwSc.names()[hwSc.toDense(rWsh.affectedEntity)] == "DIN 125 M6" &&
+                  rBlt.ok && hwSc.names()[hwSc.toDense(rBlt.affectedEntity)] == "DIN 912 M6*20",
+                  "param.createSolid hardware auto-names match HTML defaults");
+
+            // Close zoom (<10 mm) -> beginOrbitDrag -> updateOrbitDrag(0, 0) must produce zero camera jump!
+            ViewportCamera closeCam(ViewKind::Perspective);
+            closeCam.setTargetAndAngles({0.0, 0.0, 0.0}, 0.65, 0.42, 0.008); // 8 mm from target
+            const Vec3d eyeBefore = closeCam.positionWorld();
+            const OrbitDragAnchor anchor = closeCam.beginOrbitDrag({0.0, 0.0, 0.0}, true);
+            closeCam.updateOrbitDrag(anchor, 0.0, 0.0);
+            const Vec3d eyeAfter = closeCam.positionWorld();
+            CHECK(length(eyeAfter - eyeBefore) < 1e-9 && anchor.localZ < 0.01,
+                  "Close-zoom (<10 mm) beginOrbitDrag + updateOrbitDrag(0,0) produces zero camera jump");
+            Vec3d rD{}, uD{}, fD{};
+            closeCam.basisFloat64(rD, uD, fD);
+            CHECK(std::abs(length(rD) - 1.0) < 1e-12 && std::abs(length(uD) - 1.0) < 1e-12 &&
+                  std::abs(length(fD) - 1.0) < 1e-12 && std::abs(dot(rD, fD)) < 1e-12,
+                  "ViewportCamera::basisFloat64 returns orthonormal Float64 camera basis");
+
+            // ClickStackPicker with allowCycle=false (Vertex/Edge/Polygon & opaque mode) never cycles to rear object!
+            SceneStore pkSc;
+            std::vector<CanonicalMesh> pkMeshes;
+            pkMeshes.push_back(primitives::makeCube(1.0f, 1.0f, 1.0f));
+            EntityCreateDesc fDsc{}; fDsc.name = "Front"; fDsc.kind = EntityKind::Mesh; fDsc.meshIndex = 0; fDsc.localSphere = pkMeshes[0].sphere; fDsc.local = Mat4d::translation({0.0, 0.0, 0.0});
+            EntityCreateDesc bDsc{}; bDsc.name = "Back";  bDsc.kind = EntityKind::Mesh; bDsc.meshIndex = 0; bDsc.localSphere = pkMeshes[0].sphere; bDsc.local = Mat4d::translation({0.0, 0.0, -3.0});
+            const EntityId fId = pkSc.createEntity(fDsc);
+            const EntityId bId = pkSc.createEntity(bDsc);
+            pkSc.evaluateHierarchy(jobs);
+            ViewportCamera pkCam(ViewKind::Perspective);
+            pkCam.setTargetAndAngles({0.0, 0.0, 0.0}, 0.0, 0.0, 5.0);
+            editor::ClickStackPicker noCyclePicker;
+            const EntityId c1 = noCyclePicker.resolveClick(pkSc, pkMeshes, pkCam, 1280u, 720u, 640.0f, 360.0f, fId, {}, nullptr, false);
+            pkSc.selectSingle(c1);
+            const EntityId c2 = noCyclePicker.resolveClick(pkSc, pkMeshes, pkCam, 1280u, 720u, 640.0f, 360.0f, fId, {}, nullptr, false);
+            CHECK(c1 == fId && c2 == fId && c2 != bId,
+                  "ClickStackPicker(allowCycle=false) deterministically picks front object without alternating behind");
+        }
     }
 
 }

@@ -1877,6 +1877,57 @@ export async function loadFrameWasm(wasmSource) {
             return unpackSpr1(bytes);
         },
 
+        paramSolidCage(type, params = {}, applyOffset = false) {
+            const kindMap = { cube: 1, cylinder: 2, tube: 3, sphere: 4, capsule: 5, nut: 6, washer: 7, bolt: 8 };
+            const kind = kindMap[type] || 0;
+            if (!kind) throw new Error('Unsupported parametric solid type: ' + type);
+            const p = params || {};
+            const num = (...keys) => {
+                for (const k of keys) {
+                    if (p[k] !== undefined && p[k] !== null) {
+                        const v = Number(p[k]);
+                        if (Number.isFinite(v)) return v;
+                    }
+                }
+                return 0;
+            };
+            const rawApprox = Number.isFinite(+p.approximation) ? +p.approximation
+                : (p['angle approximation'] !== undefined && Number.isFinite(+p['angle approximation']) ? +p['angle approximation']
+                : (Number.isFinite(+p.subdivs) ? 360 / Math.max(3, +p.subdivs) : 10));
+            const approx = Math.max(1, Math.min(180, Math.round(rawApprox)));
+            const arr = new Float64Array([
+                num('sizeX', 'size x', 'size'),
+                num('sizeY', 'size y', 'size'),
+                num('sizeZ', 'size z', 'size'),
+                num('diameter'),
+                num('d1', 'outer diameter'),
+                num('d2', 'inner diameter'),
+                type === 'capsule' ? num('cylinderHeight', 'cylinder height', 'height') : num('height'),
+                num('totalHeight', 'total height'),
+                num('length'),
+                approx,
+            ]);
+            const typeStr = type === 'nut' ? String(p.kind || p.type || '') : String(p.standard || p.type || '');
+            const sizeStr = String(p.size || '');
+            const typeBytes = textEncoder.encode(typeStr);
+            const sizeBytes = textEncoder.encode(sizeStr);
+            const pArr = allocBytes(arr);
+            const pType = typeBytes.length ? allocBytes(typeBytes) : 0;
+            const pSize = sizeBytes.length ? allocBytes(sizeBytes) : 0;
+            let bytes;
+            try {
+                const h = ex.frame_wasm_param_solid_cage(
+                    kind, pArr, pType, typeBytes.length, pSize, sizeBytes.length, applyOffset ? 1 : 0);
+                if (!h) throw new Error(lastError());
+                bytes = takeBytesHandle(h);
+            } finally {
+                if (pSize) ex.frame_wasm_free(pSize);
+                if (pType) ex.frame_wasm_free(pType);
+                ex.frame_wasm_free(pArr);
+            }
+            return unpackSgo1(bytes);
+        },
+
         resolveCage(data, previous = null) {
             const cgr = packCgr1(data, previous);
             const pIn = allocBytes(cgr);

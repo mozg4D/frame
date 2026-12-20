@@ -145,6 +145,31 @@ void SceneStore::expandGenerator(EntityId genId, std::vector<EvaluatedOccurrence
     const Mat4d& genWorld = worldTransforms_[gSlot];
     const u8 ownerFlags   = flags_[gSlot];
 
+    // Frame contract (index.html refreshMaterialOwners):
+    // Replica owner material precedence: own -> source -> inherited ancestor.
+    // An own material tag on Instance/Symmetry/Cloner unconditionally replaces
+    // both the source's base material and per-triangle material face masks.
+    auto applyGeneratorMaterialPrecedence = [&](size_t beginIdx, size_t endIdx, std::vector<EvaluatedOccurrence>& list) {
+        const u32 ownMat = materialIds_[gSlot];
+        if (ownMat != kInvalidU32 && ownMat < materials_.size()) {
+            for (size_t oi = beginIdx; oi < endIdx; ++oi) {
+                list[oi].materialId = ownMat;
+                list[oi].overrideMeshMaterialMasks = true;
+            }
+            return;
+        }
+        const u32 pSlot = parentSlots_[gSlot];
+        const u32 parentMat = (pSlot != kInvalidU32) ? effectiveMaterialId(entityIds_[pSlot]) : kInvalidU32;
+        if (parentMat != kInvalidU32 && parentMat < materials_.size()) {
+            for (size_t oi = beginIdx; oi < endIdx; ++oi) {
+                if (list[oi].materialId != kInvalidU32) continue;
+                const auto* srcTags = materialTags(list[oi].sourceId);
+                const bool srcHasMasked = srcTags && !srcTags->empty();
+                if (!srcHasMasked) list[oi].materialId = parentMat;
+            }
+        }
+    };
+
     if (k == EntityKind::Instance) {
         const auto* ip = instanceParams(genId);
         if (!ip) return;
@@ -177,13 +202,7 @@ void SceneStore::expandGenerator(EntityId genId, std::vector<EvaluatedOccurrence
         // Frame contract (AGENTS.md): Referenced root visibility is independent of Instance visibility;
         // hidden descendant groups still prune their subtree.
         collectSubtreeMeshes(src, prefix, genId, ownerFlags, outOccurrences, &path, false, true);
-        // Frame contract: Instance's own material overrides untagged source occurrences
-        const u32 ownMat = effectiveMaterialId(genId);
-        if (ownMat != kInvalidU32) {
-            for (size_t oi = beforeCount; oi < outOccurrences.size(); ++oi) {
-                if (outOccurrences[oi].materialId == kInvalidU32) outOccurrences[oi].materialId = ownMat;
-            }
-        }
+        applyGeneratorMaterialPrecedence(beforeCount, outOccurrences.size(), outOccurrences);
         return;
     }
 
@@ -212,6 +231,7 @@ void SceneStore::expandGenerator(EntityId genId, std::vector<EvaluatedOccurrence
         if (useZ) expandAxis(2);
 
         const Mat4d invGenW = Mat4d::inverseAffine(genWorld);
+        const size_t beforeSym = outOccurrences.size();
         const auto kids = childSlotsOf(gSlot);
         const size_t startIdx = (sp && !sp->keepOriginal && symLocals.size() > 1) ? 1u : 0u;
         for (size_t si = startIdx; si < symLocals.size(); ++si) {
@@ -223,6 +243,7 @@ void SceneStore::expandGenerator(EntityId genId, std::vector<EvaluatedOccurrence
                 if (!path.ok) return;
             }
         }
+        applyGeneratorMaterialPrecedence(beforeSym, outOccurrences.size(), outOccurrences);
         return;
     }
 
@@ -581,6 +602,7 @@ void SceneStore::expandGenerator(EntityId genId, std::vector<EvaluatedOccurrence
             if (leaves.size() != begin) families.push_back({begin, leaves.size()});
         }
         if (families.empty()) return;
+        applyGeneratorMaterialPrecedence(0u, leaves.size(), leaves);
         const auto stride = static_cast<u32>(families.size());
         const u32 activeFamilies = std::min<u32>(stride, cloneCount);
         u64 total = outOccurrences.size();
@@ -908,6 +930,7 @@ void SceneStore::packGpuSlot(u32 slot, GpuInstanceData& dst) const {
     u8 effFlags = isSlotVisibleEffective(slot)
                       ? flags_[slot]
                       : static_cast<u8>(flags_[slot] & ~kEntityVisible);
+    effFlags = static_cast<u8>(effFlags & ~kEntityEnabled); // Bit 5 is GPU-only kGpuInstanceOverrideMeshMats.
     if (!curvatureTags_.empty()) {
         if (const CurvatureTag* ct = curvatureTag(entityIds_[slot])) {
             effFlags |= (ct->mode == CurvatureMode::Gaussian) ? kEntityCurvatureGaussian : kEntityCurvatureBend;
@@ -945,7 +968,8 @@ void SceneStore::packOccurrence(const EvaluatedOccurrence& occ, GpuInstanceData&
     dst.meshIndex  = occ.meshIndex;
     dst.colorRgba8 = occ.colorRgba8;
 
-    u8 occFlags = occ.flags;
+    u8 occFlags = static_cast<u8>(occ.flags & ~kEntityEnabled);
+    if (occ.overrideMeshMaterialMasks) occFlags |= kGpuInstanceOverrideMeshMats;
     if (!curvatureTags_.empty()) {
         const CurvatureTag* ct = curvatureTag(occ.sourceId);
         if (!ct) ct = curvatureTag(occ.ownerId);
