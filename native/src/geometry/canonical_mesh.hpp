@@ -150,6 +150,9 @@ struct CanonicalMesh {
     // Computes shading normals respecting `creaseAngleDeg` (edges strictly above angle are hard)
     // and optionally splits face-varying corner UVs (`3 * triCount`) into per-vertex `uvs`.
     void computeCreaseNormals(std::span<const Vec2f> cornerUvs = {});
+    // Computes shading normals splitting strictly along the given logical hard edge pairs (flat [a0,b0,...])
+    // instead of a dihedral angle threshold (exact parity with Web PATCH_HARD_WGSL).
+    void computePatchHardNormals(std::span<const u32> hardEdgePairs, std::span<const Vec2f> cornerUvs = {});
 };
 
 struct MeshletizedMesh {

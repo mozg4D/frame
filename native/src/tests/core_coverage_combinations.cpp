@@ -488,8 +488,19 @@ void affineHistoryCombinations(CoverageChecks& c, JobSystem& jobs) {
             const auto meshId = loaded.meshIndices()[loaded.toDense(loadedChild)];
             if (c.expect(meshId < loadedMeshes.size(), label + ": HASH retains geometry")) {
                 const auto& out = loadedMeshes[meshId];
-                c.expect(out.indices == meshes[0].indices && out.positions.size() == meshes[0].positions.size() &&
-                    std::memcmp(out.positions.data(), meshes[0].positions.data(), out.positions.size() * sizeof(Vec3f)) == 0,
+                bool triCornersExact = (out.indices.size() == meshes[0].indices.size() &&
+                                        out.positions.size() == meshes[0].positions.size());
+                if (triCornersExact) {
+                    for (size_t ci = 0; ci < out.indices.size(); ++ci) {
+                        const u32 oi = out.indices[ci], si = meshes[0].indices[ci];
+                        if (oi >= out.positions.size() || si >= meshes[0].positions.size() ||
+                            std::memcmp(&out.positions[oi], &meshes[0].positions[si], sizeof(Vec3f)) != 0) {
+                            triCornersExact = false;
+                            break;
+                        }
+                    }
+                }
+                c.expect(triCornersExact,
                     label + ": HASH preserves canonical Float32 positions and triangle order");
             }
         }

@@ -6,6 +6,7 @@
 #include <bit>
 #include <cmath>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace frame {
@@ -247,7 +248,19 @@ void CanonicalMesh::computeSmoothNormals() {
     for (Vec3f& n : normals) n = normalize(n);
 }
 
-void CanonicalMesh::computeCreaseNormals(std::span<const Vec2f> cornerUvs) {
+namespace {
+
+void computeShadingNormalsImpl(CanonicalMesh& mesh,
+                               std::span<const Vec2f> cornerUvs,
+                               bool useHardEdgePairs,
+                               std::span<const u32> hardEdgePairs) {
+    auto& positions       = mesh.positions;
+    auto& normals         = mesh.normals;
+    auto& uvs             = mesh.uvs;
+    auto& indices         = mesh.indices;
+    auto& vertexEdgeFlags = mesh.vertexEdgeFlags;
+    const f32 creaseAngleDeg = mesh.creaseAngleDeg;
+
     const size_t origVCount = positions.size();
     const size_t triCount   = indices.size() / 3;
     if (origVCount == 0 || triCount == 0) {
@@ -296,6 +309,22 @@ void CanonicalMesh::computeCreaseNormals(std::span<const Vec2f> cornerUvs) {
             const ExactPosKey key{normBits(p.x), normBits(p.y), normBits(p.z)};
             auto [it, inserted] = coordMap.emplace(key, static_cast<u32>(coordMap.size()));
             coords[v] = it->second;
+        }
+    }
+
+    std::unordered_set<u64> hardEdgeSet;
+    if (useHardEdgePairs && hardEdgePairs.size() >= 2u) {
+        hardEdgeSet.reserve(hardEdgePairs.size());
+        for (size_t i = 0; i + 1u < hardEdgePairs.size(); i += 2u) {
+            const u32 va = hardEdgePairs[i];
+            const u32 vb = hardEdgePairs[i + 1u];
+            if (va >= origVCount || vb >= origVCount) continue;
+            const u32 ca = coords[va];
+            const u32 cb = coords[vb];
+            if (ca == cb) continue;
+            const u32 lo = std::min(ca, cb);
+            const u32 hi = std::max(ca, cb);
+            hardEdgeSet.insert((static_cast<u64>(lo) << 32u) | static_cast<u64>(hi));
         }
     }
 
@@ -355,7 +384,11 @@ void CanonicalMesh::computeCreaseNormals(std::span<const Vec2f> cornerUvs) {
             const u32 head = (it != edgeHeads.end()) ? it->second : kInvalidU32;
             for (u32 e = head; e != kInvalidU32; e = nextEdge[e]) {
                 const size_t other = e / 3u;
-                if (dot(faceUnitND[f], faceUnitND[other]) < cosThreshD) continue;
+                if (useHardEdgePairs) {
+                    if (hardEdgeSet.contains(eKey)) continue;
+                } else {
+                    if (dot(faceUnitND[f], faceUnitND[other]) < cosThreshD) continue;
+                }
                 const u32 end = static_cast<u32>(other * 3u + ((e % 3u + 1u) % 3u));
                 if (coords[indices[e]] == ca) {
                     ufJoin(ci, e);
@@ -499,10 +532,20 @@ void CanonicalMesh::computeCreaseNormals(std::span<const Vec2f> cornerUvs) {
     normals   = std::move(newNorm);
     if (useCornerUvs || keepOrigUvs) {
         uvs = std::move(newUv);
-        if (useCornerUvs) hasAuthoredUv = true;
+        if (useCornerUvs) mesh.hasAuthoredUv = true;
     }
     if (keepEdgeFlg) vertexEdgeFlags = std::move(newEdgeFlags);
     indices = std::move(newIdx);
+}
+
+} // namespace
+
+void CanonicalMesh::computeCreaseNormals(std::span<const Vec2f> cornerUvs) {
+    computeShadingNormalsImpl(*this, cornerUvs, false, {});
+}
+
+void CanonicalMesh::computePatchHardNormals(std::span<const u32> hardEdgePairs, std::span<const Vec2f> cornerUvs) {
+    computeShadingNormalsImpl(*this, cornerUvs, true, hardEdgePairs);
 }
 
 void computeCanonicalMeshTopoHashes(const CanonicalMesh& mesh, u64& outIndicesHash, u64& outTriMetaHash) {

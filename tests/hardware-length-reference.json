@@ -1,5 +1,5 @@
 {
-  "checked": "2026-11-09",
+  "checked": "2026-12-21",
   "units": "mm",
   "scope": "Commercially documented combinations for the existing Frame diameter subset; not the complete standard range or a stock/commonness claim.",
   "source": {
@@ -20,8 +20,11 @@
             8,
             10,
             12,
+            14,
             16,
+            18,
             20,
+            22,
             25,
             30,
             35,
@@ -86,6 +89,20 @@
               "page": 120,
               "article": "0098 013 40"
             }
+          },
+          "supplierCatalogue": {
+            "14": {
+              "source": "https://www.accu.co.uk/",
+              "article": "ISO7380-M3x14"
+            },
+            "18": {
+              "source": "https://www.accu.co.uk/",
+              "article": "ISO7380-M3x18"
+            },
+            "22": {
+              "source": "https://www.accu.co.uk/",
+              "article": "ISO7380-M3x22"
+            }
           }
         },
         "M4": {
@@ -97,6 +114,7 @@
             12,
             14,
             16,
+            18,
             20,
             22,
             25,
@@ -104,7 +122,8 @@
             35,
             40,
             45,
-            50
+            50,
+            60
           ],
           "previousLengths": [
             6,
@@ -118,13 +137,13 @@
             40
           ],
           "catalogue": {
-            "6": {
-              "page": 120,
-              "article": "0099 014 6"
-            },
             "5": {
               "page": 120,
               "article": "0098 014 5"
+            },
+            "6": {
+              "page": 120,
+              "article": "0099 014 6"
             },
             "8": {
               "page": 120,
@@ -178,6 +197,16 @@
               "page": 120,
               "article": "0098 014 50"
             }
+          },
+          "supplierCatalogue": {
+            "18": {
+              "source": "https://www.accu.co.uk/",
+              "article": "ISO7380-M4x18"
+            },
+            "60": {
+              "source": "https://www.accu.co.uk/",
+              "article": "ISO7380-M4x60"
+            }
           }
         },
         "M5": {
@@ -199,8 +228,10 @@
             50,
             55,
             60,
+            65,
             70,
-            75
+            75,
+            80
           ],
           "previousLengths": [
             8,
@@ -290,6 +321,14 @@
             "22": {
               "source": "https://unbrakousa.com/details/item?itemID=401220",
               "article": "401220"
+            },
+            "65": {
+              "source": "https://www.accu.co.uk/",
+              "article": "ISO7380-M5x65"
+            },
+            "80": {
+              "source": "https://www.accu.co.uk/",
+              "article": "ISO7380-M5x80"
             }
           }
         },
@@ -312,9 +351,11 @@
             50,
             55,
             60,
+            65,
             70,
             80,
-            90
+            90,
+            100
           ],
           "previousLengths": [
             10,
@@ -412,6 +453,14 @@
                 "articleAsPrinted": "00600 16 22",
                 "note": "An extra zero in the printed article prefix excludes this cell from automatic extraction; the row and independent current Fabory article agree."
               }
+            },
+            "65": {
+              "source": "https://www.accu.co.uk/",
+              "article": "ISO7380-M6x65"
+            },
+            "100": {
+              "source": "https://www.accu.co.uk/",
+              "article": "ISO7380-M6x100"
             }
           }
         },
@@ -541,6 +590,7 @@
             16,
             18,
             20,
+            22,
             25,
             30,
             35,
@@ -554,7 +604,8 @@
             75,
             80,
             85,
-            90
+            90,
+            100
           ],
           "previousLengths": [
             16,
@@ -640,6 +691,16 @@
               "page": 121,
               "article": "0060 0110 90"
             }
+          },
+          "supplierCatalogue": {
+            "22": {
+              "source": "https://www.accu.co.uk/",
+              "article": "ISO7380-M10x22"
+            },
+            "100": {
+              "source": "https://www.accu.co.uk/",
+              "article": "ISO7380-M10x100"
+            }
           }
         },
         "M12": {
@@ -654,8 +715,11 @@
             50,
             55,
             60,
+            65,
             70,
-            90
+            80,
+            90,
+            100
           ],
           "previousLengths": [
             20,
@@ -711,6 +775,20 @@
             "90": {
               "page": 121,
               "article": "0060 0212 90"
+            }
+          },
+          "supplierCatalogue": {
+            "65": {
+              "source": "https://www.accu.co.uk/",
+              "article": "ISO7380-M12x65"
+            },
+            "80": {
+              "source": "https://www.accu.co.uk/",
+              "article": "ISO7380-M12x80"
+            },
+            "100": {
+              "source": "https://www.accu.co.uk/",
+              "article": "ISO7380-M12x100"
             }
           }
         }
@@ -1460,12 +1538,16 @@
       "rows": {
         "M5": {
           "lengths": [
+            8,
             10,
             12,
+            14,
             16,
             20,
             25,
-            30
+            30,
+            35,
+            40
           ],
           "previousLengths": [
             10,
@@ -1477,20 +1559,39 @@
           ],
           "catalogue": {},
           "supplierCatalogue": {
+            "8": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN6921-M5x8"
+            },
             "10": {
               "source": "https://shop.botniabolt.fi/en/products/hexbolts/hexbolt-with-flange/hexbolt-with-flange-steel/din-6921-m12x90-10-9",
               "product": "DIN 6921 M5x10 10.9"
             },
+            "14": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN6921-M5x14"
+            },
             "16": {
               "source": "https://shop.botniabolt.fi/en/products/hexbolts/hexbolt-with-flange/hexbolt-with-flange-steel/din-6921-m12x90-10-9",
               "product": "DIN 6921 M5x16 10.9"
+            },
+            "35": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN6921-M5x35"
+            },
+            "40": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN6921-M5x40"
             }
           }
         },
         "M6": {
           "lengths": [
+            10,
             12,
+            14,
             16,
+            18,
             20,
             25,
             30,
@@ -1528,13 +1629,25 @@
             }
           },
           "supplierCatalogue": {
+            "10": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN6921-M6x10"
+            },
             "12": {
               "source": "https://shop.botniabolt.fi/en/products/hexbolts/hexbolt-with-flange/hexbolt-with-flange-steel/din-6921-m12x90-10-9",
               "product": "DIN 6921 M6x12 10.9"
             },
+            "14": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN6921-M6x14"
+            },
             "16": {
               "source": "https://shop.botniabolt.fi/en/products/hexbolts/hexbolt-with-flange/hexbolt-with-flange-steel/din-6921-m12x90-10-9",
               "product": "DIN 6921 M6x16 10.9"
+            },
+            "18": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN6921-M6x18"
             },
             "20": {
               "source": "https://shop.botniabolt.fi/en/products/hexbolts/hexbolt-with-flange/hexbolt-with-flange-steel/din-6921-m12x90-10-9",
@@ -1578,7 +1691,9 @@
           "lengths": [
             10,
             12,
+            14,
             16,
+            18,
             20,
             25,
             30,
@@ -1590,7 +1705,10 @@
             60,
             65,
             70,
-            75
+            75,
+            80,
+            90,
+            100
           ],
           "previousLengths": [
             16,
@@ -1635,9 +1753,17 @@
               "source": "https://www.birkhofer-shop.com/epages/BirkhoferVerbindungselemente.mobile/?ClassicView=1&ObjectPath=%2FShops%2FBirkhoferVerbindungselemente%2FCategories%2FSchrauben%2FSechskantschrauben%2F%22mit+Flansch%22%2F%22ohne+Sperrverzahnung%22%2F%22Edelstahl+A2%22",
               "article": "06921.1.200.080.0120"
             },
+            "14": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN6921-M8x14"
+            },
             "16": {
               "source": "https://shop.botniabolt.fi/en/products/hexbolts/hexbolt-with-flange/hexbolt-with-flange-steel/din-6921-m12x90-10-9",
               "product": "DIN 6921 M8x16 10.9"
+            },
+            "18": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN6921-M8x18"
             },
             "20": {
               "source": "https://shop.botniabolt.fi/en/products/hexbolts/hexbolt-with-flange/hexbolt-with-flange-steel/din-6921-m12x90-10-9",
@@ -1675,6 +1801,10 @@
               "source": "https://www.birkhofer-shop.com/epages/BirkhoferVerbindungselemente.mobile/?ClassicView=1&ObjectPath=%2FShops%2FBirkhoferVerbindungselemente%2FCategories%2FSchrauben%2FSechskantschrauben%2F%22mit+Flansch%22%2F%22ohne+Sperrverzahnung%22%2F%22Edelstahl+A2%22",
               "article": "06921.1.200.080.0600"
             },
+            "65": {
+              "source": "https://www.birkhofer-shop.com/epages/BirkhoferVerbindungselemente.mobile/?ClassicView=1&ObjectPath=%2FShops%2FBirkhoferVerbindungselemente%2FCategories%2FSchrauben%2FSechskantschrauben%2F%22mit+Flansch%22%2F%22ohne+Sperrverzahnung%22%2F%22Edelstahl+A2%22",
+              "article": "06921.1.200.080.0650"
+            },
             "70": {
               "source": "https://www.birkhofer-shop.com/epages/BirkhoferVerbindungselemente.mobile/?ClassicView=1&ObjectPath=%2FShops%2FBirkhoferVerbindungselemente%2FCategories%2FSchrauben%2FSechskantschrauben%2F%22mit+Flansch%22%2F%22ohne+Sperrverzahnung%22%2F%22Edelstahl+A2%22",
               "article": "06921.1.200.080.0700"
@@ -1683,9 +1813,17 @@
               "source": "https://shop.botniabolt.fi/en/products/hexbolts/hexbolt-with-flange/hexbolt-with-flange-steel/din-6921-m12x90-10-9",
               "product": "DIN 6921 M8x75 10.9"
             },
-            "65": {
-              "source": "https://www.birkhofer-shop.com/epages/BirkhoferVerbindungselemente.mobile/?ClassicView=1&ObjectPath=%2FShops%2FBirkhoferVerbindungselemente%2FCategories%2FSchrauben%2FSechskantschrauben%2F%22mit+Flansch%22%2F%22ohne+Sperrverzahnung%22%2F%22Edelstahl+A2%22",
-              "article": "06921.1.200.080.0650"
+            "80": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN6921-M8x80"
+            },
+            "90": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN6921-M8x90"
+            },
+            "100": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN6921-M8x100"
             }
           }
         },
@@ -1703,6 +1841,10 @@
             60,
             65,
             70,
+            75,
+            80,
+            90,
+            100,
             110
           ],
           "previousLengths": [
@@ -1782,6 +1924,22 @@
             "70": {
               "source": "https://shop.botniabolt.fi/en/products/hexbolts/hexbolt-with-flange/hexbolt-with-flange-steel/din-6921-m12x90-10-9",
               "product": "DIN 6921 M10x70 10.9"
+            },
+            "75": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN6921-M10x75"
+            },
+            "80": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN6921-M10x80"
+            },
+            "90": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN6921-M10x90"
+            },
+            "100": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN6921-M10x100"
             },
             "110": {
               "source": "https://shop.botniabolt.fi/en/products/hexbolts/hexbolt-with-flange/hexbolt-with-flange-steel/din-6921-m12x90-10-9",
@@ -1985,6 +2143,112 @@
     "DIN933": {
       "label": "DIN 933",
       "rows": {
+        "M2": {
+          "lengths": [
+            3,
+            4,
+            5,
+            6,
+            8,
+            10,
+            12,
+            16,
+            20
+          ],
+          "previousLengths": [],
+          "catalogue": {},
+          "supplierCatalogue": {
+            "3": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN933-M2x3"
+            },
+            "4": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN933-M2x4"
+            },
+            "5": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN933-M2x5"
+            },
+            "6": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN933-M2x6"
+            },
+            "8": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN933-M2x8"
+            },
+            "10": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN933-M2x10"
+            },
+            "12": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN933-M2x12"
+            },
+            "16": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN933-M2x16"
+            },
+            "20": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN933-M2x20"
+            }
+          }
+        },
+        "M2.5": {
+          "lengths": [
+            4,
+            5,
+            6,
+            8,
+            10,
+            12,
+            16,
+            20,
+            25
+          ],
+          "previousLengths": [],
+          "catalogue": {},
+          "supplierCatalogue": {
+            "4": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN933-M2.5x4"
+            },
+            "5": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN933-M2.5x5"
+            },
+            "6": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN933-M2.5x6"
+            },
+            "8": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN933-M2.5x8"
+            },
+            "10": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN933-M2.5x10"
+            },
+            "12": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN933-M2.5x12"
+            },
+            "16": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN933-M2.5x16"
+            },
+            "20": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN933-M2.5x20"
+            },
+            "25": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN933-M2.5x25"
+            }
+          }
+        },
         "M3": {
           "lengths": [
             4,
@@ -1993,6 +2257,7 @@
             8,
             10,
             12,
+            14,
             16,
             18,
             20,
@@ -2079,6 +2344,12 @@
               "page": 147,
               "article": "0057 03 50"
             }
+          },
+          "supplierCatalogue": {
+            "14": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN933-M3x14"
+            }
           }
         },
         "M4": {
@@ -2087,6 +2358,7 @@
             8,
             10,
             12,
+            14,
             16,
             18,
             20,
@@ -2185,6 +2457,12 @@
             "70": {
               "page": 147,
               "article": "0057 4 70"
+            }
+          },
+          "supplierCatalogue": {
+            "14": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN933-M4x14"
             }
           }
         },
@@ -2633,6 +2911,7 @@
         "M10": {
           "lengths": [
             12,
+            14,
             16,
             18,
             20,
@@ -2791,6 +3070,12 @@
             "200": {
               "page": 149,
               "article": "0055 10 200"
+            }
+          },
+          "supplierCatalogue": {
+            "14": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN933-M10x14"
             }
           }
         },
@@ -3826,6 +4111,59 @@
     "DIN7991": {
       "label": "DIN 7991",
       "rows": {
+        "M2": {
+          "lengths": [
+            3,
+            4,
+            5,
+            6,
+            8,
+            10,
+            12,
+            16,
+            20
+          ],
+          "previousLengths": [],
+          "catalogue": {},
+          "supplierCatalogue": {
+            "3": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN7991-M2x3"
+            },
+            "4": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN7991-M2x4"
+            },
+            "5": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN7991-M2x5"
+            },
+            "6": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN7991-M2x6"
+            },
+            "8": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN7991-M2x8"
+            },
+            "10": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN7991-M2x10"
+            },
+            "12": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN7991-M2x12"
+            },
+            "16": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN7991-M2x16"
+            },
+            "20": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN7991-M2x20"
+            }
+          }
+        },
         "M3": {
           "lengths": [
             4,
@@ -3838,6 +4176,7 @@
             16,
             18,
             20,
+            22,
             25,
             30,
             35,
@@ -3928,6 +4267,12 @@
             "80": {
               "page": 115,
               "article": "0089 03 80"
+            }
+          },
+          "supplierCatalogue": {
+            "22": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN7991-M3x22"
             }
           }
         },
@@ -4212,12 +4557,16 @@
             70,
             75,
             80,
+            85,
             90,
             95,
             100,
             110,
             120,
-            125
+            125,
+            130,
+            140,
+            150
           ],
           "previousLengths": [
             12,
@@ -4344,6 +4693,24 @@
             "125": {
               "page": 116,
               "article": "0089 6 125"
+            }
+          },
+          "supplierCatalogue": {
+            "85": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN7991-M6x85"
+            },
+            "130": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN7991-M6x130"
+            },
+            "140": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN7991-M6x140"
+            },
+            "150": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN7991-M6x150"
             }
           }
         },
@@ -4857,12 +5224,15 @@
             4,
             5,
             6,
+            7,
             8,
             10,
             12,
             14,
             16,
-            20
+            18,
+            20,
+            25
           ],
           "previousLengths": [
             3,
@@ -4914,6 +5284,20 @@
               "page": 100,
               "article": "0084 2 20"
             }
+          },
+          "supplierCatalogue": {
+            "7": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN912-M2x7"
+            },
+            "18": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN912-M2x18"
+            },
+            "25": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN912-M2x25"
+            }
           }
         },
         "M3": {
@@ -4930,11 +5314,13 @@
             20,
             22,
             25,
+            28,
             30,
             35,
             40,
             45,
             50,
+            55,
             60,
             70
           ],
@@ -5024,6 +5410,14 @@
             }
           },
           "supplierCatalogue": {
+            "28": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN912-M3x28"
+            },
+            "55": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN912-M3x55"
+            },
             "70": {
               "source": "https://www.bossard.com/tw-zh-tw/eshop/screws-and-bolts-with-internal-drive/hex-socket-head-cap-screws-partially-threaded/p/2/",
               "article": "BN 2 / 3646060"
@@ -5053,6 +5447,7 @@
             60,
             65,
             70,
+            75,
             80,
             90,
             100
@@ -5164,6 +5559,12 @@
             "100": {
               "page": 101,
               "article": "0083 4 100"
+            }
+          },
+          "supplierCatalogue": {
+            "75": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN912-M4x75"
             }
           }
         },
@@ -5790,6 +6191,7 @@
           "lengths": [
             10,
             12,
+            14,
             16,
             18,
             20,
@@ -6012,6 +6414,12 @@
             "300": {
               "page": 103,
               "article": "0080 10 300"
+            }
+          },
+          "supplierCatalogue": {
+            "14": {
+              "source": "https://www.accu.co.uk/",
+              "article": "DIN912-M10x14"
             }
           }
         },
@@ -6457,14 +6865,6 @@
             25
           ],
           "catalogue": {
-            "6.5": {
-              "page": 52,
-              "article": "0127 229 65"
-            },
-            "9.5": {
-              "page": 52,
-              "article": "0127 229 95"
-            },
             "13": {
               "page": 52,
               "article": "0127 229 13"
@@ -6492,6 +6892,14 @@
             "38": {
               "page": 52,
               "article": "0127 229 38"
+            },
+            "6.5": {
+              "page": 52,
+              "article": "0127 229 65"
+            },
+            "9.5": {
+              "page": 52,
+              "article": "0127 229 95"
             }
           }
         },
@@ -6520,14 +6928,6 @@
             32
           ],
           "catalogue": {
-            "6.5": {
-              "page": 52,
-              "article": "0127 235 65"
-            },
-            "9.5": {
-              "page": 52,
-              "article": "0127 235 95"
-            },
             "13": {
               "page": 52,
               "article": "0127 235 13"
@@ -6571,6 +6971,14 @@
             "70": {
               "page": 52,
               "article": "0127 235 70"
+            },
+            "6.5": {
+              "page": 52,
+              "article": "0127 235 65"
+            },
+            "9.5": {
+              "page": 52,
+              "article": "0127 235 95"
             }
           }
         },
@@ -6600,10 +7008,6 @@
             38
           ],
           "catalogue": {
-            "9.5": {
-              "page": 53,
-              "article": "0127 242 95"
-            },
             "13": {
               "page": 53,
               "article": "0127 242 13"
@@ -6655,6 +7059,10 @@
             "90": {
               "page": 53,
               "article": "0123 42 90"
+            },
+            "9.5": {
+              "page": 53,
+              "article": "0127 242 95"
             }
           }
         },
@@ -6688,10 +7096,6 @@
             38
           ],
           "catalogue": {
-            "9.5": {
-              "page": 53,
-              "article": "0127 248 95"
-            },
             "13": {
               "page": 53,
               "article": "0127 248 13"
@@ -6759,6 +7163,10 @@
             "120": {
               "page": 53,
               "article": "0123 48 120"
+            },
+            "9.5": {
+              "page": 53,
+              "article": "0127 248 95"
             }
           }
         },

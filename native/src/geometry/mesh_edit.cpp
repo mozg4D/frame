@@ -306,7 +306,7 @@ u32 autoWeldSingleVertex(CanonicalMesh& mesh,
     std::vector<f32> packedPos;
     std::vector<u32> packedIdx(static_cast<size_t>(oldTriCount) * 3u, 0u);
     std::vector<f32> packedUv;
-    const bool hasUv = mesh.hasAuthoredUv && mesh.uvs.size() == mesh.positions.size() && oldTriCount > 0u;
+    const bool hasUv = !mesh.uvs.empty() && mesh.uvs.size() == mesh.positions.size() && oldTriCount > 0u;
     if (hasUv) {
         packedUv.resize(static_cast<size_t>(oldTriCount) * 6u);
         for (size_t c = 0; c < mesh.indices.size(); ++c) {
@@ -487,7 +487,7 @@ u32 autoWeldSingleVertex(CanonicalMesh& mesh,
     mesh.indices = out.indices;
 
     std::vector<Vec2f> cornerUvs;
-    if (hadAuthoredUv && out.uv.size() == static_cast<size_t>(out.triCount) * 6u) {
+    if (hasUv && out.uv.size() == static_cast<size_t>(out.triCount) * 6u) {
         cornerUvs.resize(static_cast<size_t>(out.triCount) * 3u);
         for (size_t c = 0; c < cornerUvs.size(); ++c) {
             cornerUvs[c] = {out.uv[c * 2u], out.uv[c * 2u + 1u]};

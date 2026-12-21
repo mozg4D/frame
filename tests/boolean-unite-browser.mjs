@@ -204,7 +204,7 @@ const {booleanIsoparmsChecks} = await (async () => {
  };
  const pixels=async(hash,label)=>{
   await call('scene.select',{ids:[]});await page.mouse.move(5,5);await call('view.set',{index:2,single:true,mode:'object',shading:'solid-isoparms',focus:hash});await call('diagnostics.frame',{frames:2});
-  const observed=await page.evaluate(()=>{const r=frameEngine.renderer,rect=frameEngine.pluginView().rect;return {screens:[[40,65,20],[100,65,20],[70,30,20],[70,100,20]].map(p=>frameEngine.pluginProject(p)),rect:{width:rect.width,height:rect.height},backing:{width:r.width,height:r.height}};}),points=physicalPixelNeighborhoods(observed.screens,observed.rect,observed.backing),{colors}=await call('diagnostics.pixels',{points}),visible=Array.from({length:4},(_,i)=>colors.slice(i*9,i*9+9).some(c=>[46,90,106].every((v,k)=>Math.abs(c[k]-v)<=2)));
+  const observed=await page.evaluate(hash=>{const r=frameEngine.renderer,rect=frameEngine.pluginView().rect,m=frameEngine.scene.meshes.find(m=>m.hashId===hash),w=m?.frameWords?.[19]||0,tint=w?[w&255,(w>>8)&255,(w>>16)&255]:[46,90,106];return {tint,screens:[[40,65,20],[100,65,20],[70,30,20],[70,100,20]].map(p=>frameEngine.pluginProject(p)),rect:{width:rect.width,height:rect.height},backing:{width:r.width,height:r.height}};},hash),points=physicalPixelNeighborhoods(observed.screens,observed.rect,observed.backing),{colors}=await call('diagnostics.pixels',{points}),visible=Array.from({length:4},(_,i)=>colors.slice(i*9,i*9+9).some(c=>observed.tint.every((v,k)=>Math.abs(c[k]-v)<=2)));
   check(label+' draws all four cyan outline strokes',visible.every(Boolean),visible);
  };
  try{

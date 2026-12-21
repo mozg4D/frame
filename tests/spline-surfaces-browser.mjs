@@ -2053,7 +2053,7 @@ const {hardwareCatalogueChecks} = await (async () => {
       }
       return rows;
     },reference));
-    check('Every documented diameter and all 1204 offered lengths are audited',audited.length===55&&audited.reduce((sum,row)=>sum+row.count,0)===1204,audited);
+    check('Every documented diameter and all 1276 offered lengths are audited',audited.length===58&&audited.reduce((sum,row)=>sum+row.count,0)===1276,audited);
     const example=await call('scene.catalogue',{type:'bolt',params:{type:'DIN 912',size:'M6',length:60}});
     check('DIN 912 M6 x 60 has independent nominal dimensions',example.length===60&&example.dimensions.head===10&&example.dimensions.h===6&&example.dimensions.drive===5&&example.dimensions.pitch===1,example);
     await call('render.stop');await call('scene.new');

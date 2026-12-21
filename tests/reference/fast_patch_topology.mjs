@@ -464,7 +464,7 @@ export function createFastPatchTopologyOracle({ K, wasmCore = null, fastPatchJob
           return u&&v?dot(u,v):null;
         });
         if(joins.every(d=>d!=null&&d< -0.99999999))continue;
-        if(grid==='lathe'&&joins.every(d=>d!=null&&Math.abs(d)<0.9998)&&Math.abs(joins[0]-joins[1])<1e-7){
+        if(grid==='lathe'&&joins.every(d=>d!=null&&d>-0.9999998)&&Math.abs(joins[0]-joins[1])<1e-7){
           for(let j=0;j<n;j++){
             const u=edgeVert(eid,false,j),v=edgeVert(eid,false,j+1);
             if(u!==v)pairs.push(u<v?[u,v]:[v,u]);
@@ -513,7 +513,8 @@ export function createFastPatchTopologyOracle({ K, wasmCore = null, fastPatchJob
         const fill=fills[owner.fi],loop=fill.loops[owner.li];
         if(isPlanarCell(owner.fi)){
           const N=getPlaneNormal(owner.fi);
-          return N?(sArc=>{const {T}=rmfAt(arcToT(sArc));return unit(cross(N,T));}):null;
+          const flipSign=owner.rev!==canonFlip;
+          return N?(sArc=>{const {T}=rmfAt(arcToT(sArc));const v=unit(cross(N,T));return v&&flipSign?[-v[0],-v[1],-v[2]]:v;}):null;
         }
         const groups=getCollapsed(owner.fi),sides=groups.length;
         let gIdx=groups.findIndex(g=>g.refs.some(r=>r.edge===segId));
@@ -563,7 +564,7 @@ export function createFastPatchTopologyOracle({ K, wasmCore = null, fastPatchJob
           for(const p of [0.25,0.5,0.75]){
             const sEdge=startArc+(endArc-startArc)*p,sCanon=canonFlip?1-sEdge:sEdge;
             const vA=fn0(sCanon),vB=fn1(sCanon);
-            if(!vA||!vB||Math.hypot(...cross(vA,vB))>0.015){hard=true;break;}
+            if(!vA||!vB||dot(vA,vB)>=0||Math.hypot(...cross(vA,vB))>5e-4){hard=true;break;}
           }
         }
         if(hard){

@@ -4521,6 +4521,10 @@ void writeDirectSurface(WireBufWriter& w, const frame::spline_generators::Direct
     writeRawBytes(w, s.vertices.data(), s.vertices.size() * sizeof(float));
     w.u32v(static_cast<uint32_t>(s.indices.size()));
     writeRawBytes(w, s.indices.data(), s.indices.size() * sizeof(uint32_t));
+    w.u32v(static_cast<uint32_t>(s.patchHardEdges.size()));
+    if (!s.patchHardEdges.empty()) {
+        writeRawBytes(w, s.patchHardEdges.data(), s.patchHardEdges.size() * sizeof(uint32_t));
+    }
 }
 
 uint32_t insertExtrusionPlanLru(frame::spline_generators::ExtrusionPlan&& plan, std::string profileKey) {

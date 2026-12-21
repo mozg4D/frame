@@ -142,10 +142,10 @@ const {surfaceWirePanBrowserChecks} = (() => {
 async function surfaceWirePanBrowserChecks(page){
  const checks=[],frames=[],call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]);
  const check=(name,pass,detail)=>{checks.push({name,pass:!!pass,detail});assert.ok(pass,name+': '+JSON.stringify(detail));console.log('PASS '+name);};
- const samples=async()=>{
-  const observed=await page.evaluate(()=>{const r=frameEngine.renderer,rect=frameEngine.pluginView().rect;return {screens:[-45,-15,0,15,45].map(y=>frameEngine.pluginProject([0,y,0])),rect:{width:rect.width,height:rect.height},backing:{width:r.width,height:r.height}};}),points=physicalPixelNeighborhoods(observed.screens,observed.rect,observed.backing);
+ const samples=async(hash)=>{
+  const observed=await page.evaluate(hash=>{const r=frameEngine.renderer,rect=frameEngine.pluginView().rect,m=frameEngine.scene.meshes.find(m=>m.hashId===hash),w=m?.frameWords?.[19]||0,tint=w?[w&255,(w>>8)&255,(w>>16)&255]:[46,90,106];return {tint,screens:[-45,-15,0,15,45].map(y=>frameEngine.pluginProject([0,y,0])),rect:{width:rect.width,height:rect.height},backing:{width:r.width,height:r.height}};},hash),points=physicalPixelNeighborhoods(observed.screens,observed.rect,observed.backing);
   const {colors}=await call('diagnostics.pixels',{points});
-  return Array.from({length:5},(_,i)=>colors.slice(i*9,i*9+9).some(c=>[46,90,106].every((v,k)=>Math.abs(c[k]-v)<=2)));
+  return Array.from({length:5},(_,i)=>colors.slice(i*9,i*9+9).some(c=>observed.tint.every((v,k)=>Math.abs(c[k]-v)<=2)));
  };
  try{
   for(const storage of ['auto','texture']){
@@ -161,10 +161,10 @@ async function surfaceWirePanBrowserChecks(page){
    for(const shading of ['solid-isoparms','solid-wire'])for(const distance of [400,600,400])for(const pan of [0,200,-200,0]){
     await call('view.set',{index:0,single:true,shading,camera:[0,0,1,pan,pan*.25,0,0,0,0,0,-distance,distance]});
     await page.waitForFunction(()=>!!frameEngine.renderer.nativeSurfaceLines&&!!frameEngine.renderer.plainWireSurfaces?.get('false:false')?.pipeline);
-    await call('diagnostics.frame',{frames:2});const visible=await samples(),label=storage+' '+shading+' distance '+distance+' pan '+pan;
+    await call('diagnostics.frame',{frames:2});const visible=await samples(mesh.hash),label=storage+' '+shading+' distance '+distance+' pan '+pan;
     check(label+' hides covered edge and retains exposed stroke',visible[0]&&visible[4]&&visible.slice(1,4).every(v=>!v),visible);
    }
-   await call('scene.update',{id:cover.hash,visible:false});await call('diagnostics.frame',{frames:2});check(storage+' removing cover exposes the rear edge',(await samples()).every(Boolean));
+   await call('scene.update',{id:cover.hash,visible:false});await call('diagnostics.frame',{frames:2});check(storage+' removing cover exposes the rear edge',(await samples(mesh.hash)).every(Boolean));
    const timing=await call('diagnostics.frame',{frames:6});frames.push({storage,...timing});check(storage+' native frame timing',timing.timestampQueries&&timing.frames.every(f=>f.cpuMs<50&&f.gpuMs<50),timing.frames);
   }
   return {pass:true,checks,frames};
@@ -223,11 +223,12 @@ async function surfaceWireStabilityBrowserChecks(page){
     const vertices=[0,0,0,1,0,0,1,1,0,0,1,0,0,0,1,1,0,1,1,1,1,0,1,1].map((v,i)=>min[i%3]+v*size[i%3]);
     return call('mesh.create',{storage,vertices,indices:[0,2,1,0,3,2,4,5,6,4,6,7,0,1,5,0,5,4,3,7,6,3,6,2,0,4,7,0,7,3,1,2,6,1,6,5]});
    };
-   await box([1679,212,0],[21,1230,70]);await box([1700,315,33],[21,1024,606]);await call('scene.select',{ids:[]});
+   await box([1679,212,0],[21,1230,70]);const rightBox=await box([1700,315,33],[21,1024,606]);await call('scene.select',{ids:[]});
+   const seamColor=async()=>{if(storage!=='generated')return [0,0,0];return page.evaluate(hash=>{const m=frameEngine.scene.meshes.find(m=>m.hashId===hash),w=m?.frameWords?.[19]||0;return w?[w&255,(w>>8)&255,(w>>16)&255]:[46,90,106];},rightBox.hash);};
    const original=[5.57460183660255,.15559877559829843,58.80904697185207,290.7148767844235,1178.8838821661027,1701.8684935608999,1232.0110831198144,33.0000010726283,1779.1305318693046,1249.8008891464247,-46.010674731029,111.69526338473868];
    for(const phase of [0,.25,.5]){
     const moved=original.slice();moved[3]+=phase;await call('view.set',{index:0,single:true,shading:storage==='generated'?'solid-isoparms':'solid-wire',camera:moved});await warm();
-    const mask=await capture(storage==='generated'?[46,90,106]:[0,0,0]),ends=await projectMaskPoints(page,mask,[[1700,315,33],[1700,1339,33]]),set=new Set(mask.pixels),missing=[];let rows=0;
+    const mask=await capture(await seamColor()),ends=await projectMaskPoints(page,mask,[[1700,315,33],[1700,1339,33]]),set=new Set(mask.pixels),missing=[];let rows=0;
     for(let y=20;y<mask.height-20;y++){
      const [a,b]=ends;if(y<Math.min(a[1],b[1])+2||y>Math.max(a[1],b[1])-2)continue;const x=Math.floor(a[0]+(b[0]-a[0])*(y+.5-a[1])/(b[1]-a[1]));if(x<2||x>=mask.width-2)continue;
      rows++;if(![-1,0,1].some(dx=>set.has(y*mask.width+x+dx)))missing.push(y);
@@ -236,7 +237,7 @@ async function surfaceWireStabilityBrowserChecks(page){
    }
    // A separate front plane must still hide the same seam.
    await call('mesh.create',{vertices:[1700.5,500,-100,1700.5,1400,-100,1700.5,1400,100,1700.5,500,100],indices:[0,2,1,0,3,2]});await call('scene.select',{ids:[]});await warm();
-   const hidden=await hits(await capture(storage==='generated'?[46,90,106]:[0,0,0]),[1220,1230,1240].map(y=>[1700,y,33]));check(storage+' independent cover hides the contact seam',hidden.every(v=>!v),hidden);
+   const hidden=await hits(await capture(await seamColor()),[1220,1230,1240].map(y=>[1700,y,33]));check(storage+' independent cover hides the contact seam',hidden.every(v=>!v),hidden);
   }
   // A long cylinder leaves both triangles incident to its front generator without
   // raster samples. An isolated quad cannot reproduce this: background exposes it.

@@ -2816,7 +2816,6 @@ void SceneStore::setVisible(EntityId id, bool visible) {
     if (visible) flags_[slot] |= kEntityVisible;
     else flags_[slot] &= static_cast<u8>(~kEntityVisible);
     markDirtySlot(slot);
-    if (kinds_[slot] == EntityKind::Light) ++lightRevision_;
     if (hasActiveGenerators()) fullGpuUploadPending_ = true;
     ++visibilityRevision_;
 }

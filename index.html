@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-HS1yHRolJ0V6JUyLr5tRfWl/oBwCUArYm7JXUXMzgXI=">
-<meta name="frame-version" content="2026 21 dec 21:40">
+<meta name="frame-wasm" content="sha256-XaFKUANHDVxChDkKdz6HIFtf4MXN1CctKWwcbNoWSiE=">
+<meta name="frame-version" content="2026 21 dec 22:55">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -3922,7 +3922,7 @@ fn getTriUVs(uvOff: u32, origFace: u32) -> array<vec2f, 3> {
     vec2f(bitcast<f32>(uvFaceProj[at + 4u]), bitcast<f32>(uvFaceProj[at + 5u]))
   );
 }
-// BEGIN GENERATED SLANG WGSL (pathtracer-viewport-triplanar | slang=b8834ccc2b97f863 | wgsl=0a0b2e7b4349acf7)
+// BEGIN GENERATED SLANG WGSL (pathtracer-viewport-triplanar | slang=2a7d469ad6486134 | wgsl=0a0b2e7b4349acf7)
 fn frameCubeWeights_0( n_0 : vec3<f32>) -> vec3<f32>
 {
     var a_1 : vec3<f32> = abs(normalize(n_0));
@@ -6018,6 +6018,7 @@ fn refitLevel(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups
       this.lastGpuMs = 0;
       this.lastFullFrameGpuMs = 0;
       this.msPerMPix = 0;
+      this.warmDispatches = 0;
       this.lastBvhMs = 0;
       this.building = null;
       this.errors = [];
@@ -7395,9 +7396,9 @@ fn refitLevel(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups
       const wasInteractive = vs.wasInteractive;
       const targetsWillResize = !vs.targets || vs.targetW !== outWidth || vs.targetH !== outHeight;
       const presentedIsStale = !vs.hasImage || targetsWillResize || vs.lastPresentedCamSig !== camSig || vs.lastPresentedSceneRev !== this.scenePoseRev;
-      const estStaticMs = this.msPerMPix > 0 ? this.msPerMPix * mpix : (mpix > 0.6 ? mpix * 22 : 0);
-      // Never re-present a stale previous camera/scene position while slicing: render one fast bootstrap frame of the NEW pose first!
-      const bootstrap = allowSlice && !interactive && presentedIsStale && estStaticMs >= 16;
+      const estStaticMs = this.msPerMPix > 0 ? this.msPerMPix * mpix : 0;
+      // Only bootstrap a lower-res first frame if steady-state 1-spp truly exceeds 40 ms (avoids half-res/2-bounce flash on desktop GPUs).
+      const bootstrap = allowSlice && !interactive && presentedIsStale && estStaticMs >= 40;
       const minScale = outWidth * outHeight >= 3500000 ? 0.25 : 0.35;
       if (interactive) {
         if (!wasInteractive) {
@@ -7638,8 +7639,11 @@ fn refitLevel(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups
               if (timing.done && timing.resolvedPackets >= timing.timedPackets) {
                 const fullMs = timing.totalMs * (timing.totalPackets / Math.max(1, timing.timedPackets));
                 this.lastFullFrameGpuMs = fullMs;
-                const est = fullMs / (timing.mpix * timing.sppDiv);
-                this.msPerMPix = this.msPerMPix > 0 ? this.msPerMPix * 0.65 + est * 0.35 : est;
+                this.warmDispatches++;
+                if (this.warmDispatches > 1) {
+                  const est = fullMs / (timing.mpix * timing.sppDiv);
+                  this.msPerMPix = this.msPerMPix > 0 ? this.msPerMPix * 0.65 + est * 0.35 : est;
+                }
               }
             }
           }).catch(() => { timer.busy = false; });
@@ -7701,13 +7705,19 @@ fn refitLevel(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups
               if (timing.resolvedPackets >= timing.timedPackets) {
                 const fullMs = timing.totalMs * (timing.totalPackets / Math.max(1, timing.timedPackets));
                 this.lastFullFrameGpuMs = fullMs;
-                const est = fullMs / (timing.mpix * timing.sppDiv);
-                this.msPerMPix = this.msPerMPix > 0 ? this.msPerMPix * 0.65 + est * 0.35 : est;
+                this.warmDispatches++;
+                if (this.warmDispatches > 1) {
+                  const est = fullMs / (timing.mpix * timing.sppDiv);
+                  this.msPerMPix = this.msPerMPix > 0 ? this.msPerMPix * 0.65 + est * 0.35 : est;
+                }
               }
             } else {
               if (!wasFast) this.lastFullFrameGpuMs = ms;
-              const est = wasFast ? (ms / tracedMpix) * 1.85 : (ms / (mpix * sppDiv));
-              this.msPerMPix = this.msPerMPix > 0 ? this.msPerMPix * 0.65 + est * 0.35 : est;
+              this.warmDispatches++;
+              if (this.warmDispatches > 1) {
+                const est = wasFast ? (ms / tracedMpix) * 1.85 : (ms / (mpix * sppDiv));
+                this.msPerMPix = this.msPerMPix > 0 ? this.msPerMPix * 0.65 + est * 0.35 : est;
+              }
             }
           }
         }).catch(() => { timer.busy = false; });
@@ -17099,10 +17109,11 @@ function frameTrimUIUndo() {
 let frameUITransaction=0,frameBatchDepth=0;const frameHistoryPins=new Set();
 function checkpoint(before) {
   if (frameBatchDepth) return;
+  const visibilityOnly = !!arguments[1]?.visibilityOnly;
   const old = FrameHash.openSnapshot(before),
     aliases = frameChangedMaterials.size ? frameShareBoundMaterials(frameChangedMaterials) : undefined;
   frameChangedMaterials.clear();
-  const removedCards = framePruneRemovedMaterials(old);
+  const removedCards = visibilityOnly ? null : framePruneRemovedMaterials(old);
   // A type or object-count change already proves that the transaction changed
   // the document. Only the pre-edit snapshot enters the undo stack.
   if (old.nodes.length===nodes.length && old.nodes.every((n,i)=>n.type===nodes[i].type) &&
@@ -17141,10 +17152,12 @@ function checkpoint(before) {
   redoStack = [];
   frameUIRedoSequence = [];
   frameTrimUIUndo();
-  frameSyncMaterials();
-  window.FrameSpline?.request();
-  window.frameEngine?.requestLibrary();
-  window.frameEngine?.draw(false);
+  if (!visibilityOnly) {
+    frameSyncMaterials();
+    window.FrameSpline?.request();
+    window.frameEngine?.requestLibrary();
+    window.frameEngine?.draw(false);
+  }
   return aliases;
 }
 function commit(action, refresh = true) {
@@ -18745,7 +18758,29 @@ function renderAttributes(){
         renderAttributes(); }
     );
   }
-  for(const field of all('.cloner-object-drop',content))field.onkeydown=e=>{if(['Delete','Backspace'].includes(e.key)){e.preventDefault();e.stopPropagation();frameSetObjectReference(field);}};
+  for (const field of all('.cloner-object-drop', content)) {
+    field.onkeydown = e => {
+      if (['Delete', 'Backspace'].includes(e.key)) {
+        e.preventDefault();
+        e.stopPropagation();
+        frameSetObjectReference(field);
+      }
+    };
+    field.ondblclick = e => {
+      const owner = node(field.dataset.owner);
+      const ref = owner && objectReference(owner.params?.[field.dataset.field], owner);
+      if (!ref || ref.browserHidden) return;
+      e.preventDefault();
+      e.stopPropagation();
+      let unfolded = false;
+      for (let p = node(ref.parent); p; p = node(p.parent)) {
+        if (p.folded) { p.folded = false; unfolded = true; }
+      }
+      if (unfolded) renderTree();
+      selectRow(ref.id);
+      scrollToFocus();
+    };
+  }
   for(const [id,kind] of [['frameRenderToggle','view'],['frameRenderImage','image'],['frameRenderVideo','video']]){
     const button=$(id);if(!button)continue;
     button.onclick=()=>{
@@ -19449,7 +19484,7 @@ $('obScroll').onpointerdown=e=>{
     return;
   }
   if(e.button!==0)return;treeGesture?.box?.remove();closeMenu();
-  if(['visible','enabled'].includes(action)&&n){e.preventDefault();treeGesture={kind:'paint',action,value:!n[action],before:snapshot(),seen:new Set()};paintTreeControl(n.id);return;}
+  if(['visible','enabled'].includes(action)&&n){e.preventDefault();treeGesture={kind:'paint',action,value:!n[action],before:action==='enabled'?snapshot():null,prevValues:new Map(),seen:new Set()};paintTreeControl(n.id);return;}
   const kind=e.altKey?'marquee':action==='fold'?'fold':tag?'tag':e.target.closest('.ob-name')?'node':'marquee';
   treeGesture = {
     kind,
@@ -19468,6 +19503,25 @@ $('obScroll').onpointerdown=e=>{
     original: e
   };
 };
+function patchTreeRowControl(n, action) {
+  const row = $('row-' + n.id);
+  if (!row) return;
+  if (action === 'visible') {
+    const btn = row.querySelector('.ob-show');
+    if (btn) {
+      btn.title = (n.visible ? 'Hide ' : 'Show ') + n.name;
+      btn.setAttribute('aria-pressed', String(n.visible));
+      btn.innerHTML = icons[n.visible ? 'ICO_TREE_SHOW' : 'ICO_TREE_HIDE'];
+    }
+  } else if (action === 'enabled') {
+    const btn = row.querySelector('.ob-enable');
+    if (btn) {
+      btn.title = (n.enabled ? 'Disable ' : 'Enable ') + n.name;
+      btn.setAttribute('aria-pressed', String(n.enabled));
+      btn.innerHTML = icons[n.enabled ? 'ICO_TREE_ENABLE' : 'ICO_TREE_DISABLE'];
+    }
+  }
+}
 function paintTreeControl(id) {
   const g = treeGesture, n = node(id);
   if (!n || g.seen.has(id)) return;
@@ -19477,12 +19531,20 @@ function paintTreeControl(id) {
     return;
   g.seen.add(id);
   if (g.action === 'enabled' && n.type === 'render' && g.value)
-    for (const camera of nodes.filter(n => n.type === 'render'))
-    camera.enabled = false;
+    for (const camera of nodes.filter(q => q.type === 'render')) {
+      if (!g.prevValues.has(camera)) g.prevValues.set(camera, camera.enabled);
+      camera.enabled = false;
+      patchTreeRowControl(camera, 'enabled');
+    }
+  if (!g.prevValues.has(n)) g.prevValues.set(n, n[g.action]);
   n[g.action] = g.action === 'visible' ? FrameFields.validate('visible', g.value) : g.value;
-  renderTree();
-  frameSyncEngineVisibility();
-  window.frameEngine?.updateSplineVisibility();
+  patchTreeRowControl(n, g.action);
+  if (g.action === 'visible') {
+    frameSyncEngineVisibilityFast([n]);
+  } else {
+    frameSyncEngineVisibility();
+    window.frameEngine?.updateSplineVisibility();
+  }
 }
 FrameViewWindows.onDocument('pointermove',e=>{
   const g=treeGesture;if(!g)return;
@@ -19527,7 +19589,20 @@ FrameViewWindows.onDocument('pointermove',e=>{
 FrameViewWindows.onDocument('pointerup',e=>{
   const g=treeGesture;if(!g)return;treeGesture=null;$('obScroll').style.cursor='';endTreeCursor();
   if(g.kind==='context'){if(g.id&&Math.hypot(e.clientX-g.x,e.clientY-g.y)<6)objectMenu(e.clientX,e.clientY,g.id,g.tag,g.action);return;}
-  if(g.kind==='paint'){checkpoint(g.before);renderTree();renderAttributes();frameSyncEngineVisibility();return;}if(g.kind==='pan')return;
+  if(g.kind==='paint'){
+    if(g.action==='visible'){
+      if(g.prevValues?.size){
+        const nextValues=new Map();
+        for(const [item,prev] of g.prevValues){nextValues.set(item,item.visible);item.visible=prev;}
+        const before=snapshot();
+        for(const [item,next] of nextValues)item.visible=next;
+        checkpoint(before,{visibilityOnly:true});
+      }
+    }else{
+      checkpoint(g.before);renderTree();renderAttributes();frameSyncEngineVisibility();
+    }
+    return;
+  }if(g.kind==='pan')return;
   g.box?.remove();hideTreeDrop();
   if (g.moved) {
     finishTreeMarquee(g);
@@ -23983,26 +24058,7 @@ function frameSelectEngineObjects(flash=true){return frameReadHierarchy(()=>{
     }
   );
 });}
-function frameSyncEngineVisibility(){
-  if(window.frameEngine?.restoringSplines)return;
-  if (!window.frameEngine) return;
-  const meshIndices = new Map(), canonicalIndices = new Map();
-  for (const [i, m] of(window.frameEngine.scene?.meshes || []).entries()) {
-    if (!meshIndices.has(m.hashId)) meshIndices.set(m.hashId, i);
-    if (!m.replicaMatrix && !canonicalIndices.has(m.hashId))
-      canonicalIndices.set(m.hashId, i);
-  }
-  const camera = nodes.find(n => n.type === 'render' && n.enabled);
-  if (camera)
-    for (const n of nodes) if (n.type === 'render' && n !== camera)
-    n.enabled = false;
-  for (const n of nodes)
-    if (window.FrameSpline?.supported.has(n.type) && n.engineIndex !== undefined &&
-      window.frameEngine.scene?.meshes[n.engineIndex]?.hashId !== n.nativeHash) {
-    const i = meshIndices.get(n.nativeHash) ?? -1;
-    if (i < 0) delete n.engineIndex;
-    else n.engineIndex = i;
-  }
+function frameComputeEffectiveVisibility() {
   const visSelf = new Map(), visAnc = new Map(),
     nodeAllowed = (n, child) => !!n && n.visible && (n.enabled ||
       FramePlugins.owner(n)?.viewport?.enabledAffectsVisibility === false ||
@@ -24046,6 +24102,72 @@ function frameSyncEngineVisibility(){
       visSelf.set(n, ok);
       return ok;
     };
+  return visible;
+}
+function frameSyncEngineVisibilityFast(toggledNodes = []) {
+  if (window.frameEngine?.restoringSplines) return;
+  if (!window.frameEngine?.syncVisibilityFast) {
+    frameSyncEngineVisibility();
+    window.frameEngine?.updateSplineVisibility();
+    return;
+  }
+  const visible = frameComputeEffectiveVisibility();
+  const affectedIds = new Set();
+  for (const t of toggledNodes) {
+    if (!t) continue;
+    affectedIds.add(t.id);
+    for (let p = node(t.parent); p; p = node(p.parent)) affectedIds.add(p.id);
+    for (const did of descendants(t.id)) affectedIds.add(did);
+  }
+  let needsReplicas = false, pluginSync = false, hasLight = false;
+  for (const id of affectedIds) {
+    const q = node(id);
+    if (!q) continue;
+    if (q.type === 'infinite') hasLight = true;
+    if (FramePlugins.owner(q)) pluginSync = true;
+    if (['instance', 'cloner', 'symmetry'].includes(q.type)) needsReplicas = true;
+  }
+  if (!needsReplicas) {
+    for (const q of nodes) {
+      if ((q.type === 'instance' || q.type === 'cloner') && q.params?.object) {
+        const ref = objectReference(q.params.object, q);
+        if (ref && affectedIds.has(ref.id)) { needsReplicas = true; break; }
+      }
+    }
+  }
+  const entries = [];
+  for (const n of nodes) {
+    if (!n.nativeHash) continue;
+    entries.push({
+      hash: n.nativeHash,
+      index: n.engineIndex,
+      flags: (n.visible ? 1 : 0) | (n.enabled ? 2 : 0) | (n.folded ? 4 : 0),
+      effectiveVisible: visible(n) && frameSoloContains(n)
+    });
+  }
+  window.frameEngine.syncVisibilityFast(entries, { needsReplicas, pluginSync, hasLight });
+}
+function frameSyncEngineVisibility(){
+  if(window.frameEngine?.restoringSplines)return;
+  if (!window.frameEngine) return;
+  const meshIndices = new Map(), canonicalIndices = new Map();
+  for (const [i, m] of(window.frameEngine.scene?.meshes || []).entries()) {
+    if (!meshIndices.has(m.hashId)) meshIndices.set(m.hashId, i);
+    if (!m.replicaMatrix && !canonicalIndices.has(m.hashId))
+      canonicalIndices.set(m.hashId, i);
+  }
+  const camera = nodes.find(n => n.type === 'render' && n.enabled);
+  if (camera)
+    for (const n of nodes) if (n.type === 'render' && n !== camera)
+    n.enabled = false;
+  for (const n of nodes)
+    if (window.FrameSpline?.supported.has(n.type) && n.engineIndex !== undefined &&
+      window.frameEngine.scene?.meshes[n.engineIndex]?.hashId !== n.nativeHash) {
+    const i = meshIndices.get(n.nativeHash) ?? -1;
+    if (i < 0) delete n.engineIndex;
+    else n.engineIndex = i;
+  }
+  const visible = frameComputeEffectiveVisibility();
   const eligible = nodes.filter(n => n.emptyMesh || FramePlugins.owner(n) ||
       n.type === 'group' || n.type === 'infinite' || n.engineIndex !== undefined ||
       window.FrameSpline?.supported.has(n.type) || [
@@ -36322,7 +36444,8 @@ const FrameWasmCore=(()=>{
       if(rf&8){
         const vc=r32(),tc=r32(),cells=r32(),isrc=r32(),reused=bytes[ref.o++]!==0,bmin=[rf32(),rf32(),rf32()],bmax=[rf32(),rf32(),rf32()];
         const vf=r32(),vCopy=bytes.slice(ref.o,ref.o+vf*4);ref.o+=vf*4;const ic=r32(),iCopy=bytes.slice(ref.o,ref.o+ic*4);ref.o+=ic*4;
-        out.direct=true;out.surface={vertices:new Float32Array(vCopy.buffer),indices:new Uint32Array(iCopy.buffer),boundsMin:bmin,boundsMax:bmax,nativeExact:true,tasks:new Uint8Array(0),packets:new Float32Array(0),
+        const hc=r32(),hCopy=bytes.slice(ref.o,ref.o+hc*4);ref.o+=hc*4;
+        out.direct=true;out.surface={vertices:new Float32Array(vCopy.buffer),indices:new Uint32Array(iCopy.buffer),patchHardEdges:new Uint32Array(hCopy.buffer),boundsMin:bmin,boundsMax:bmax,nativeExact:true,tasks:new Uint8Array(0),packets:new Float32Array(0),
           report:{backend:'planar-extrude',cells,gpuCells:0,cpuCells:0,vertices:vc,triangles:tc,profileReused:reused,buildMs:0,diagnostics:{generatedFamily:'extrude',directPlanar:true,independentSources:isrc,cycleSearchComplete:true,candidateCapReached:false}}};
       }
       if(rf&16)out.delta=[r64(),r64(),r64()];
@@ -37702,7 +37825,7 @@ const FrameWasmCore=(()=>{
     compiledModule:()=>compiled,
     workerRuntimeSource:()=>createWorkerWasmRuntime.toString(),
     splineWorkerRuntimeSource:()=>createWorkerWasmRuntime.toString()+';'+createSplineWasmHelpers.toString()+';'+createWorkerSplineBridge.toString(),
-    booleanWorkerRuntimeSource:()=>createWorkerWasmRuntime.toString(),
+    booleanWorkerRuntimeSource:()=>createWorkerWasmRuntime.toString()+';'+createWasmAffineTransform.toString(),
     polygonWorkerRuntimeSource:()=>createWorkerWasmRuntime.toString()+';'+runWasmPolygonKernel.toString(),
     recordWorkerStat(kind,count=1){
       if(kind==='init')stats.workerInstantiations+=count;
@@ -41992,6 +42115,7 @@ window.frameEngine=(()=>{
       mesh.frameOrigin=[origin[0],origin[1],origin[2]];
       f.set(m);f[12]=m[12]-origin[0];f[13]=m[13]-origin[1];f[14]=m[14]-origin[2];
       for(let j=0;j<3;j++)for(let i=0;i<3;i++)f[16+j*4+i]=v[i*4+j]*sign;
+      u[19]=typeof packedSurfaceIsoColor==='function'?packedSurfaceIsoColor(mesh):0xff6a5a2e;
       u[28]=(mesh.posed?1:0)|2;u[29]=mesh.splineGenerated?1:0;u[31]=mesh.splineHighlightActive?1:0;
       if(mesh.objectFrame)mesh.gpu.device.queue.writeBuffer(mesh.objectFrame,0,u);
     }
@@ -44770,6 +44894,7 @@ window.frameEngine=(()=>{
         c.height = v.height = height;
       }
       const color=v.context.getCurrentTexture();
+      if(!viewHidesHelpers(i)&&!r.renderOverlayState){ensureRenderOverlay(r);drivePathTracerView(i,r,color.createView(),r.format,width,height,{allowSlice:true,passiveOnly:false,prepareOnly:true});return;}
       if(drivePathTracerView(i,r,color.createView(),r.format,width,height,{allowSlice:true,passiveOnly:false})){
         if(!viewHidesHelpers(i))compositePassiveRenderOverlay(i,r,v,c,color,width,height);
         v.scene=scene;v.key='';c.dataset.frames=String((+c.dataset.frames||0)+1);
@@ -44802,7 +44927,7 @@ window.frameEngine=(()=>{
       });
     }
     function drivePathTracerView(i,r,targetView,targetFormat,width,height,opts={}){
-      const {allowSlice=false,passiveOnly=false}=opts;
+      const {allowSlice=false,passiveOnly=false,prepareOnly=false}=opts;
       const cam=cameraConfig();
       if(!pathTracerWantsDisplay(i,cam))return false;
       const pt=ensurePathTracer(r);
@@ -44813,6 +44938,15 @@ window.frameEngine=(()=>{
       const envMode=cfg.envMode,envAssetId=cfg.envAssetId;
       const fastMatKey=state.signature+'|'+appearanceRevision+'|'+viewportLightingSignature()+'|'+envMode+'|'+envAssetId;
       const fastPoseKey=geometryPoseEpoch+'|'+scene.topologyRevision+'|'+visibilityEpoch+'|'+scene.meshes.length;
+      const canPresentCached=atlas=>{
+        if(prepareOnly)return false;
+        const vi=pt.viewInfo(i);
+        if(!vi.hasImage||!pt.pipelines||!pt.envTex||pt.scene!==scene||vi.outW!==width||vi.outH!==height)return false;
+        const camera=viewCameraFrame(i);
+        const camSig=pathTracerCamSig(camera,width,height,envMode);
+        if(vi.lastPresentedCamSig!==camSig||vi.lastPresentedSceneRev!==pt.scenePoseRev)return false;
+        return pt.presentCached(targetView,targetFormat,atlas,width,height,i);
+      };
 
       // Ultra-fast O(moved) path when ONLY camera or non-emissive object transforms changed (skips scanning 5,000+ stationary trees!)
       const fastReady=pt.pipelines&&pt.scene===scene&&pt.matKey===fastMatKey&&pt.lastAtlas===state.atlas&&pt.envTex&&
@@ -44851,6 +44985,7 @@ window.frameEngine=(()=>{
       };
 
       if(fastReady){
+        if(prepareOnly)return false;
         if(pt.tlasKey!==fastPoseKey&&pt.emissiveCount===0&&pt.instanceMeshes.length>0){
           // Update ONLY the moving meshes in place (0.1 ms even for 5,000 trees!)
           const occs=pt._cachedOccurrences;
@@ -44880,8 +45015,7 @@ window.frameEngine=(()=>{
       }
 
       if(pathTracerSyncPromise){
-        const vi=pt.viewInfo(i);
-        return vi.hasImage&&pt.pipelines&&pt.envTex?pt.presentCached(targetView,targetFormat,materialLibraryGPU(r).atlas,width,height,i):false;
+        return canPresentCached(materialLibraryGPU(r).atlas);
       }
 
       const snapshot=buildPathTracerSnapshot(r,cam);
@@ -44902,10 +45036,10 @@ window.frameEngine=(()=>{
           });
           updateRenderProgressUI();
         }
-        const vi=pt.viewInfo(i);
-        return vi.hasImage&&pt.pipelines&&pt.envTex?pt.presentCached(targetView,targetFormat,snapshot.materialAtlas,width,height,i):false;
+        return canPresentCached(snapshot.materialAtlas);
       }
 
+      if(prepareOnly)return false;
       return submitPtView(snapshot.materialAtlas,snapshot.envMode,snapshot.lights.length>0,false);
     }
 
@@ -47045,7 +47179,7 @@ fn materialVertexFrame(v:u32,frame:ObjectFrame,triangleBase:u32,instance:u32)->M
  var id=v;if(materialGroups||materialWire||materialUV){id=renderAliases[v];}let old=surfaceVertexFrame(id,frame);let record=packedNormals[id];let raw=loadPositionRaw(record.x);var bary=vec3f(0);if(materialWire){let role=v%3u;bary=vec3f(select(0.,1.,role==0u),select(0.,1.,role==1u),select(0.,1.,role==2u));}var material=materialTags[0];if(materialGroups){material=faceMaterial(v/3u+faceBase.y);}let localNormal=mat3x3f(projection.nx.xyz,projection.ny.xyz,projection.nz.xyz)*decodeOct(unpack2x16snorm(record.y));let local=(projection.inverse*vec4f(raw,1)).xyz;var uv=vec2f(0);if(materialUV){uv=importedUVs[v+faceBase.y*3u];}var edges=0u;if(materialWire){edges=surfaceWireEdges(v);}return MaterialOutput(old.position,old.normal,old.viewPosition,old.selected,bary,local,localNormal,material,uv,edges,select(0u,triangleBase+v/3u,materialWire),instance);
 }
 @vertex fn materialVS(@builtin(vertex_index) v:u32)->MaterialOutput{return materialVertexFrame(v,objectFrame,faceBase.x,0u);}
-// BEGIN GENERATED SLANG WGSL (viewport-material-triplanar | slang=64f5097375490cd7 | wgsl=214f90e4a672a333)
+// BEGIN GENERATED SLANG WGSL (viewport-material-triplanar | slang=eb501b945ee8c4bf | wgsl=214f90e4a672a333)
 fn frameCubeWeights_0( n_0 : vec3<f32>) -> vec3<f32>
 {
     var a_1 : vec3<f32> = abs(normalize(n_0));
@@ -48291,13 +48425,52 @@ fn boxMip(pos:vec2f,cutout:bool)->vec4f{
       const color=[base+spread*rgb[0],base+spread*rgb[1],base+spread*rgb[2],1];
       lineColors.set(mesh,{key,material,color});return color;
     }
-    function meshWireColor(mesh){
-      const uid=mesh.materialTags?.findLast(t=>!t.mask)?.materialUID;
-      return unshadedLineColor(mesh,uid&&appearanceValue(uid,'parameters'));
+    function brightenSelectedLineColor(c){
+      const l=.2126*c[0]+.7152*c[1]+.0722*c[2];
+      return [
+        Math.min(1,Math.max(0,l+.28+(c[0]-l)*2.4)),
+        Math.min(1,Math.max(0,l+.28+(c[1]-l)*2.4)),
+        Math.min(1,Math.max(0,l+.28+(c[2]-l)*2.4)),
+        c[3]??1
+      ];
     }
-    function packedWireColor(mesh){
-      const [r,g,b]=meshWireColor(mesh);
-      return (0x7f000000|(Math.round(b*255)<<16)|(Math.round(g*255)<<8)|Math.round(r*255))>>>0;
+    function meshWireColor(mesh,selected=false){
+      const uid=mesh.materialTags?.findLast(t=>!t.mask)?.materialUID;
+      const base=unshadedLineColor(mesh,uid&&appearanceValue(uid,'parameters'));
+      return selected?brightenSelectedLineColor(base):base;
+    }
+    function packedRGBA8(c,alphaByte=0xff){
+      return ((alphaByte<<24)|(Math.round(c[2]*255)<<16)|(Math.round(c[1]*255)<<8)|Math.round(c[0]*255))>>>0;
+    }
+    function packedWireColor(mesh,selected=false){
+      return packedRGBA8(meshWireColor(mesh,selected),selected?0xbf:0x7f);
+    }
+    function isMeshObjectSelected(mesh,selectedSet=null){
+      if(globalThis.frameHTMLPlayer||elementMode!=='object'||!mesh?.hashId)return false;
+      return selectedSet?selectedSet.has(mesh.hashId):objectSelection.includes(mesh.hashId);
+    }
+    function packedSurfaceIsoColor(mesh,selectedSet=null){
+      if(!globalThis.frameHTMLPlayer&&elementMode!=='object')return packedRGBA8([.18095,.3542,.4158,1],0xff);
+      return packedRGBA8(meshWireColor(mesh,isMeshObjectSelected(mesh,selectedSet)),0xff);
+    }
+    let surfaceLineColorState=null;
+    function syncSurfaceLineColors(){
+      if(!renderer||!scene)return;
+      const selKey=!globalThis.frameHTMLPlayer&&elementMode==='object'?objectSelection.join(','):'';
+      const last=surfaceLineColorState;
+      if(last&&last.scene===scene&&last.count===scene.meshes.length&&last.appearance===appearanceRevision&&last.mode===elementMode&&last.selKey===selKey)return;
+      const selectedSet=selKey?new Set(objectSelection):null,atlas=renderer.navigationAtlas;
+      for(const mesh of scene.meshes){
+        if(!mesh.frameWords)continue;
+        const word=packedSurfaceIsoColor(mesh,selectedSet);
+        if(mesh.frameWords[19]!==word){
+          mesh.frameWords[19]=word;
+          if(mesh.objectFrame)renderer.device.queue.writeBuffer(mesh.objectFrame,76,mesh.frameWords.subarray(19,20));
+          const entry=atlas?.scene===scene?atlas.packed.get(mesh):null;
+          if(entry)renderer.device.queue.writeBuffer(atlas.draws,entry.id*304+76,mesh.frameWords.subarray(19,20));
+        }
+      }
+      surfaceLineColorState={scene,count:scene.meshes.length,appearance:appearanceRevision,mode:elementMode,selKey};
     }
     function wireRasterRow(r,mesh,part,flags,color){
       if(!mesh.objectFrame)poseUniform(r,mesh);
@@ -48330,10 +48503,13 @@ fn boxMip(pos:vec2f,cutout:bool)->vec4f{
           {binding:1,resource:{buffer:colors}},{binding:2,resource:{buffer:offsets,size:4}}]});
         plan.wire={offsets,colors,group};
       }
-      if(plan.wire.appearance!==appearanceRevision){
-        const colors=new Uint32Array(plan.instances);
-        for(const run of plan.runs)if(run.source)for(let i=run.from;i<run.to;i++)colors[run.start+i-run.from]=packedWireColor(plan.meshes[i]);
-        d.queue.writeBuffer(plan.wire.colors,0,colors);plan.wire.appearance=appearanceRevision;
+      const selKey=!globalThis.frameHTMLPlayer&&elementMode==='object'?objectSelection.join(','):'';
+      if(plan.wire.appearance!==appearanceRevision||plan.wire.selKey!==selKey){
+        const colors=new Uint32Array(plan.instances),selectedSet=selKey?new Set(objectSelection):null;
+        for(const run of plan.runs)if(run.source)for(let i=run.from;i<run.to;i++){
+          const m=plan.meshes[i];colors[run.start+i-run.from]=packedWireColor(m,isMeshObjectSelected(m,selectedSet));
+        }
+        d.queue.writeBuffer(plan.wire.colors,0,colors);plan.wire.appearance=appearanceRevision;plan.wire.selKey=selKey;
       }
       return plan.wire.group;
     }
@@ -48367,13 +48543,14 @@ fn boxMip(pos:vec2f,cutout:bool)->vec4f{
       const pass=encoder.beginComputePass(),limit=r.device.limits.maxComputeWorkgroupsPerDimension;
       let visible=0,calls=0,instances=0;
       const markCage=shadingMode==='isoparms'&&elementMode!=='object';
+      const selectedSet=!globalThis.frameHTMLPlayer&&elementMode==='object'&&objectSelection.length?new Set(objectSelection):null;
       function dispatch(row,instances=1){
         const groups=Math.ceil(row.edges/128),nx=Math.min(groups,limit);
         if(nx){pass.setBindGroup(1,row.group);pass.dispatchWorkgroups(nx,Math.ceil(groups/nx),instances);}
       }
       function drawMesh(mesh){
         if((include&&!include(mesh))||!meshVisible(mesh)||(shadingMode==='isoparms'&&mesh.splineGenerated&&replicaDisplay(mesh)&&!replicaDisplay(mesh).booleanSeamOnly))return;
-        visible++;const flags=(mesh.paged?1:0)|(markCage?2:0)|(mesh.splineHighlightActive?4:0),color=packedWireColor(mesh);
+        visible++;const flags=(mesh.paged?1:0)|(markCage?2:0)|(mesh.splineHighlightActive?4:0),color=packedWireColor(mesh,isMeshObjectSelected(mesh,selectedSet));
         for(const part of mesh.parts||[mesh])if(!mesh.paged||meshVisible(part))dispatch(wireRasterRow(r,mesh,part,flags,color));
       }
       const plan=!include&&elementMode==='object'&&scene.meshes.length>=256?orderedReplicaPlan(r):null;
@@ -48462,7 +48639,7 @@ fn project(v:u32,instance:u32)->vec4f{return projectFrame(v,frameAt(instance));}
 ${NATIVE_LINE_VARYINGS}
 ${NATIVE_STROKE_ORDER}
 ${splineWireHighlightWGSL("splineEdges")}
-fn lineVertex(v:u32,instance:u32)->Line{let edge=v/2u;let pair=lines[edge];let ab=select(pair,pair.yx,reverseStroke(point(pair.x),point(pair.y)));let marked=splineEdges[0]!=0u&&((splineEdges[1u+draw[0].w+(edge>>5u)]>>(edge&31u))&1u)!=0u;let frame=frameAt(instance);var out:Line;out.edge=ab;out.base=select(draw[1].x,frame.flags.z,nativeInstances);out.instance=instance;out.world=(frame.matrix*vec4f(point(select(ab.x,ab.y,(v&1u)!=0u)),1)).xyz-select(c.centerScale.xyz,vec3f(0),(frame.flags.x&2u)!=0u);out.color=vec3f(.18095,.3542,.4158);if(marked&&select(draw[1].w,frame.flags.w,nativeInstances)!=0u){var state=splineLineHighlight(edge,draw[0].w,draw[0].x);if(state==4u){state=splineHighlight(point(ab.x),point(ab.y));}out.color=splineHighlightColor(state);}if(!marked){out.position=vec4f(2,2,2,1);return out;}out.position=project(select(ab.x,ab.y,(v&1u)!=0u),instance);return out;}
+fn lineVertex(v:u32,instance:u32)->Line{let edge=v/2u;let pair=lines[edge];let ab=select(pair,pair.yx,reverseStroke(point(pair.x),point(pair.y)));let marked=splineEdges[0]!=0u&&((splineEdges[1u+draw[0].w+(edge>>5u)]>>(edge&31u))&1u)!=0u;let frame=frameAt(instance);var out:Line;out.edge=ab;out.base=select(draw[1].x,frame.flags.z,nativeInstances);out.instance=instance;out.world=(frame.matrix*vec4f(point(select(ab.x,ab.y,(v&1u)!=0u)),1)).xyz-select(c.centerScale.xyz,vec3f(0),(frame.flags.x&2u)!=0u);let packedCol=bitcast<u32>(frame.nx.w);out.color=select(vec3f(.18095,.3542,.4158),unpack4x8unorm(packedCol).rgb,packedCol!=0u);if(marked&&select(draw[1].w,frame.flags.w,nativeInstances)!=0u){var state=splineLineHighlight(edge,draw[0].w,draw[0].x);if(state==4u){state=splineHighlight(point(ab.x),point(ab.y));}if(state!=0u){out.color=splineHighlightColor(state);}}if(!marked){out.position=vec4f(2,2,2,1);return out;}out.position=project(select(ab.x,ab.y,(v&1u)!=0u),instance);return out;}
 @vertex fn vs(@builtin(vertex_index) v:u32,@builtin(instance_index) instance:u32)->Line{return lineVertex(v,instance);}
 fn linePoint(v:u32,instance:u32)->vec3f{return point(v);}
 fn lineLogical(corner:u32,instance:u32)->u32{return normals[aliases[corner]].x;}
@@ -49352,7 +49529,8 @@ plainSurfaceWire: plain
           }
           if (batch.list?.length !== chunk.length || batch.originRev !== floatingOriginRebases ||
               chunk.some((mesh, i) => batch.list[i] !== mesh || batch.worlds[i] !== mesh.frameWorld ||
-                batch.faceBases[i] !== mesh.faceBase || batch.highlights[i] !== !!mesh.splineHighlightActive)) {
+                batch.faceBases[i] !== mesh.faceBase || batch.highlights[i] !== !!mesh.splineHighlightActive ||
+                batch.colors?.[i] !== (mesh.frameWords ? mesh.frameWords[19] : 0))) {
             const origin=scene?.center||[0,0,0],ox=origin[0],oy=origin[1],oz=origin[2];
             const values = new Float32Array(chunk.length * 32), words = new Uint32Array(values.buffer);
             for (let i = 0; i < chunk.length; i++) {
@@ -49364,6 +49542,7 @@ plainSurfaceWire: plain
               values[at + 14] = m[14] - oz;
               for (let j = 0; j < 3; j++)
                 for (let k = 0; k < 3; k++) values[at + 16 + j * 4 + k] = inverse[k * 4 + j] * sign;
+              words[at + 19] = mesh.frameWords ? mesh.frameWords[19] : (typeof packedSurfaceIsoColor === 'function' ? packedSurfaceIsoColor(mesh) : 0xff6a5a2e);
               words[at + 28] = 3;
               words[at + 29] = mesh.splineGenerated ? 1 : 0;
               words[at + 30] = mesh.faceBase + 1;
@@ -49374,6 +49553,7 @@ plainSurfaceWire: plain
             batch.worlds = chunk.map(mesh => mesh.frameWorld);
             batch.faceBases = chunk.map(mesh => mesh.faceBase);
             batch.highlights = chunk.map(mesh => !!mesh.splineHighlightActive);
+            batch.colors = chunk.map(mesh => mesh.frameWords ? mesh.frameWords[19] : 0);
             batch.originRev = floatingOriginRebases;
           }
           chunks.push({ batch, count: chunk.length });
@@ -50614,7 +50794,8 @@ plainSurfaceWire: plain
       @vertex fn visibleVS(@builtin(vertex_index) v:u32)->Line{
         let row=visibleLines[v>>1u];let d=navDraws[row.x];let first=d.line.x+2u*row.y;let pair=vec2u(navHeap[first],navHeap[first+1u]);let ab=select(pair,pair.yx,reverseStroke(navPosition(pair.x,d),navPosition(pair.y,d)));
         let vertex=select(ab.x,ab.y,(v&1u)!=0u);let world=(d.frame.matrix*vec4f(navPosition(vertex,d),1)).xyz-select(c.centerScale.xyz,vec3f(0),(d.frame.flags.x&2u)!=0u);
-        return Line(project(vertex,row.x),ab,vec3f(.18095,.3542,.4158),world,d.info.y,row.x);
+        let packedCol=bitcast<u32>(d.frame.nx.w);let col=select(vec3f(.18095,.3542,.4158),unpack4x8unorm(packedCol).rgb,packedCol!=0u);
+        return Line(project(vertex,row.x),ab,col,world,d.info.y,row.x);
       }
       ${NATIVE_LINE_VISIBILITY}
       @fragment fn visibleFS(input:Line)->@location(0) vec4f{if(!lineVisible(input)){discard;}return vec4f(input.color,1);}
@@ -51301,7 +51482,7 @@ plainSurfaceWire: plain
         const [composite]=await Promise.all([compositeJob,...jobs]);
         if(renderer!==r||r.dead)return null;
         r.renderOverlayState={composite,wirePipelines,groups:new WeakMap()};
-        if(viewShadings.some(isRenderShading))draw(true,true);
+        if(viewShadings.some(isRenderShading)||activePathTracerViews().length)draw(true,true);
         return r.renderOverlayState;
       })().catch(error=>{r.renderOverlayInit=null;editError(error);});
       return background?r.renderOverlayInit:null;
@@ -51770,7 +51951,8 @@ plainSurfaceWire: plain
           fn surfaceCageColor(base:vec3f,bary:vec3f,flags:u32,reciprocalW:f32,corner:u32)->vec3f{
             let coverage=surfaceWireCoverage(bary,flags,reciprocalW,params.modes.y==3.);let screen=bary*reciprocalW;let distance=abs(screen)/max(sqrt(dpdx(screen)*dpdx(screen)+dpdy(screen)*dpdy(screen)),vec3f(1e-20));
             var selected=0.;var hovered=0.;if(objectFrame.flags.w!=0u&&coverage.y>0.){for(var i=0u;i<3u;i++){if((flags&(1u<<i))!=0u){let a=loadPositionRaw(packedNormals[renderAliases[corner+(i+1u)%3u]].x);let b=loadPositionRaw(packedNormals[renderAliases[corner+(i+2u)%3u]].x);let state=splineHighlight(a,b);let weight=1.-smoothstep(params.frame.z,params.frame.z+.5,distance[i]);if((state&1u)!=0u){selected=max(selected,weight);}if((state&2u)!=0u){hovered=max(hovered,weight);}}}}
-            return base*(1.-coverage.y)+vec3f(.18095,.3542,.4158)*max(0.,coverage.y-max(selected,hovered))+vec3f(.396,.929,.525)*max(0.,selected-hovered)+vec3f(.541,1,.671)*hovered;
+            let packedCol=bitcast<u32>(objectFrame.nx.w);let cageCol=select(vec3f(.18095,.3542,.4158),unpack4x8unorm(packedCol).rgb,packedCol!=0u);
+            return base*(1.-coverage.y)+cageCol*max(0.,coverage.y-max(selected,hovered))+vec3f(.396,.929,.525)*max(0.,selected-hovered)+vec3f(.541,1,.671)*hovered;
           }
           // Derivatives describe the covered polygon without refetching its corners.
           fn fragmentSurfacePlane(position:vec3f)->vec4f{
@@ -51778,7 +51960,7 @@ plainSurfaceWire: plain
             return vec4f(n,-dot(n,vec3f(position.xy-params.viewport.zw,position.z)));
           }
           const wireLuma=vec3f(.2126,.7152,.0722);
-// BEGIN GENERATED SLANG WGSL (viewport-wire-stroke | slang=6c4e495fa985adf8 | wgsl=d1e813a2fa4f6c1e)
+// BEGIN GENERATED SLANG WGSL (viewport-wire-stroke | slang=021c52a5e02f3839 | wgsl=d1e813a2fa4f6c1e)
 fn frameModulateWireStroke_0( col_0 : vec3<f32>,  distPx_0 : vec3<f32>,  frequency_0 : f32,  lightWire_0 : bool,  luma_0 : f32) -> vec3<f32>
 {
     var coverage_0 : f32 = saturate(2.5f - 2.0f * min(distPx_0.x, min(distPx_0.y, distPx_0.z)));
@@ -52767,6 +52949,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
       if(splineLoadBatch)return;
       const cpuStart=performance.now();flushReplicaPublication();flushTransform();
       if (!frameNavigation?.ready) syncSplineHighlights();
+      syncSurfaceLineColors();
       if (!frameNavigation || frameNavigation.camera)
         syncCameraView();
       if (syncFloatingOriginSector()) frameNavigation = null;
@@ -52831,6 +53014,8 @@ fn occupied(p:vec2i,channel:u32)->bool{
       if(width!==r.width||height!==r.height){canvas.width=r.width=width;canvas.height=r.height=height;makeRenderCache(r,width,height);sceneFrameDirty=true;}
       if(pathTracerWantsDisplay(viewIndex)){
         const ptWithOverlays=!viewHidesHelpers(viewIndex);
+        if(ptWithOverlays&&!r.renderOverlayState)ensureRenderOverlay(r);
+        const overlayPipelineReady=!ptWithOverlays||!!r.renderOverlayState;
         const cam=cameraConfig(),cfg=pathTracerSettings(cam),pt=ensurePathTracer(r),state=materialLibraryGPU(r);
         const interactive=isViewInteractiveMotion(viewIndex);
         const surfaceKey = elementMode !== 'object' || r.surfaceRequested ||
@@ -52875,7 +53060,9 @@ fn occupied(p:vec2i,channel:u32)->bool{
         const ptNeedStep=!ptConverged||!r.ptCachedReady||r.ptCachedView!==viewIndex||r.ptCachedOverlay!==ptWithOverlays;
 
         let ptReady=false,ptWroteColor=false;
-        if(ptNeedStep){
+        if(!overlayPipelineReady){
+          drivePathTracerView(viewIndex,r,r.cachedColor.createView(),r.format,width,height,{allowSlice:true,prepareOnly:true});
+        }else if(ptNeedStep){
           ptReady=drivePathTracerView(viewIndex,r,r.cachedColor.createView(),r.format,width,height,{allowSlice:true});
           ptWroteColor=ptReady;
         }else if(overlayDirty){
@@ -52964,7 +53151,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
               renderPolygonVertices(r,encoder,r.renderOverlay,r.depth,r.triangleIds);
               renderBoxSelection(r,encoder,r.renderOverlay,r.depth,r.triangleIds);
             }
-            if(ptWroteColor&&r.renderOverlayState)compositeRenderOverlay(r,encoder,r.cachedColor.createView(),r.renderOverlay);
+            if(ptWroteColor&&r.renderOverlayState&&r.renderOverlayScene===scene&&r.renderOverlayKey===overlayKey)compositeRenderOverlay(r,encoder,r.cachedColor.createView(),r.renderOverlay);
             if((!splineSelection||r.featureRequested)&&(elementMode==='vertex'||elementMode==='edge')&&(hoverIdle||r.featureRequested)&&(r.featureMode!==elementMode||r.featureScene!==scene)){
               const uniforms=cameraUniform(width,height);uniforms[35]=1;r.surfaceUniformFlag=1;device.queue.writeBuffer(r.uniform,0,uniforms);
               renderFeatureMap(r,encoder);r.featureKey=featureKey;featurePass=true;
@@ -60834,10 +61021,10 @@ fn occupied(p:vec2i,channel:u32)->bool{
     function nativeRecord(id,type,value){return {id,type,value};}
     function nativePut(map, id, field, type, value) {
       if (map === scene?.records && (field || id === FrameHash.K.all)) {
-        if (['matrix', 'pivot', 'projection'].includes(field) && poseRecordCache?.records === map) {
+        if (['matrix', 'pivot', 'projection', 'flags'].includes(field) && poseRecordCache?.records === map) {
           const byHash = poseRecordCache.byHash ??= new Map(poseRecordCache.objects.map(o => [o.hash, o])), o =
             byHash.get(id);
-          if (o) o[field] = value;
+          if (o) o[field] = field === 'flags' ? (value?.[0] ?? 3) : value;
         } else poseRecordCache = null;
       }
       const key = field ? FrameHash.address(id, field) : id;
@@ -62452,6 +62639,62 @@ state.pending = false; }
       ].join('|') : '';
       if(camSigNow!==lastCameraStateSig){lastCameraStateSig=camSigNow;if(!activePathTracerViews(camNow).length)pathTracerCancelRefine();renderStatus();draw(false);}
       else if(viewportLightingSignature()!==lightBefore)draw(false);
+    }
+    function syncVisibilityFast(entries, opts = {}) {
+      if (!scene || nativeIOBusy && !splineLoadFinalizing) return;
+      if (opts.pluginSync) FramePlugins.dispatch('sync');
+      let changed = false;
+      const byHash = new Map();
+      for (const e of entries) {
+        byHash.set(e.hash, e);
+        if (scene.records) {
+          const key = FrameHash.address(e.hash, 'flags');
+          const cur = scene.records.get(key)?.value?.[0];
+          if (cur !== e.flags) nativePut(scene.records, e.hash, 'flags', FrameHash.T.uint8, new Uint8Array([e.flags]));
+        }
+      }
+      for (const mesh of scene.meshes) {
+        if (mesh.replicaMatrix) continue;
+        const entry = byHash.get(mesh.hashId);
+        if (!entry) continue;
+        const nextVis = !!entry.effectiveVisible && !mesh.frameSourceConsumed;
+        if (mesh.frameVisible !== nextVis) {
+          mesh.frameVisible = nextVis;
+          changed = true;
+        }
+      }
+      for (const d of splineDisplays.values()) {
+        const n = frameNodeByHash(d.hash);
+        let vis = !!n, generated = false, p = n;
+        while (p) {
+          vis &&= p.visible && (p.enabled || p !== n && (FrameSpline.generators.has(p.type) ||
+                ['cloner', 'symmetry'].includes(p.type)) || p === n && p.type === 'spline_patch');
+          if (p !== n && p.type !== 'spline_patch' && FrameSpline.consumesInput(p, n) &&
+              (FrameSpline.generators.has(p.type) || ['cloner', 'symmetry'].includes(p.type) &&
+                !p.splineError) && p.enabled && !p.splineError && !FrameSpline.states.get(p.id)?.empty &&
+              (!polygonGenerator(p.type) || FrameSpline.states.get(p.id)?.signature))
+            generated = true;
+          p = node(p.parent);
+        }
+        const nextVis = vis && frameSoloContains(n);
+        if (d.visible !== nextVis || d.consumed !== generated) {
+          d.visible = nextVis;
+          d.consumed = generated;
+          changed = true;
+        }
+      }
+      if (opts.needsReplicas) {
+        if (syncReplicas()) changed = true;
+      }
+      if (changed || opts.hasLight || opts.pluginSync) {
+        if (selectionScope === 'objects' && objectSelection.length)
+          selectionBox = objectBoundsUnion();
+        visibilityEpoch++;
+        geometryPoseEpoch++;
+        deferHoverMaps();
+        sceneFrameDirty = true;
+        draw(true);
+      }
     }
     function nativeCamera(){
       viewStates[viewIndex]=captureCamera();const values=[...(viewStates[0]||defaultCamera(0))],eye=inverseView([-values[3]-values[8],-values[4]-values[9],3.2-values[10]],values[0],values[1],0);
@@ -67221,7 +67464,8 @@ return splinePipelinePromise;
           @vertex fn vs(@builtin(vertex_index) v:u32,@builtin(instance_index) i:u32)->Line{
             var pair:vec2u;if(i==0u){pair=edges[v/2u];}else{pair=patchEdges[v/2u]|vec2u(PATCH_BIT);}
             let ab=select(pair,pair.yx,reverseStroke(linePoint(pair.x,i),linePoint(pair.y,i)));let vertex=select(ab.x,ab.y,(v&1u)!=0u);
-            return Line(project(vertex,i),ab,vec3f(.18095,.3542,.4158),(frame.matrix*vec4f(linePoint(vertex,i),1)).xyz-select(c.centerScale.xyz,vec3f(0),(frame.flags.x&2u)!=0u),draw[1].x,i);
+            let packedCol=bitcast<u32>(frame.nx.w);let col=select(vec3f(.18095,.3542,.4158),unpack4x8unorm(packedCol).rgb,packedCol!=0u);
+            return Line(project(vertex,i),ab,col,(frame.matrix*vec4f(linePoint(vertex,i),1)).xyz-select(c.centerScale.xyz,vec3f(0),(frame.flags.x&2u)!=0u),draw[1].x,i);
           }
           ${NATIVE_LINE_VISIBILITY}
           @fragment fn fs(input:Line)->@location(0) vec4f{if(!lineVisible(input)){discard;}return vec4f(input.color,1);}
@@ -68338,7 +68582,7 @@ return splinePipelinePromise;
     }
     function encodeSplineDisplays(pass,retain=false){
       const wire=shadingMode==='wireframe'||shadingMode==='isoparms',solidCages=!wire||shadingMode==='wireframe'&&!!renderer.wireRaster?.targets?.get(viewIndex)?.pixels;
-      const ortho=!!frameViewKind(viewIndex),tintParts=ortho&&wire&&elementMode==='object',pipelines=splinePipelines[ortho?1:0],surfaces=new Map();
+      const ortho=!!frameViewKind(viewIndex),tintParts=elementMode==='object',pipelines=splinePipelines[ortho?1:0],surfaces=new Map();
       if(splineDisplays.size)for(const m of scene.meshes)if(!m.replicaMatrix&&m.frameVisible!==false)surfaces.set(m.hashId,m);
       const selectedHashes=splineDisplays.size?new Set(objectSelection):null;
       for(const d of splineDisplays.values()){
@@ -68358,7 +68602,7 @@ return splinePipelinePromise;
         const drawCage=!partial&&(!solidCages||!covered);
         const highlights=!drawCage&&isSurfaceNoLines(shadingMode)&&selected&&editable&&['edge','polygon'].includes(elementMode)&&d.lineHighlightRuns?.length;
         if(!drawCage&&!partial?.runs.length&&!separateTint&&!showControls&&!highlights||FrameSpline.sourceNode(owner))continue;
-        const matrix=objectWorld(d.hash);writeSplineDisplayFrame(d.uniform,matrix,tintParts&&surface&&!(solidCages&&source)?meshWireColor(surface):splineCageColor);
+        const matrix=objectWorld(d.hash);const baseCol=tintParts&&surface&&!(solidCages&&source)&&typeof meshWireColor==='function'?meshWireColor(surface,selected):(tintParts&&selected&&typeof brightenSelectedLineColor==='function'?brightenSelectedLineColor(splineCageColor):splineCageColor);writeSplineDisplayFrame(d.uniform,matrix,baseCol);
         if(showControls)writeSplineDisplayFrame(d.handleUniform,matrix,splineTangentColor);
         const group=(pipeline,buffer,looseLines=false)=>{
           const key=(looseLines?6:0)+(ortho?3:0)+pipelines.indexOf(pipeline),cache=d.groups[key]??=new Map();
@@ -68412,7 +68656,9 @@ return splinePipelinePromise;
             meshAllocator(renderer, m)('replica unfilled spans', 80,
             GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
           )) : m.curveUniform;
-        writeSplineDisplayFrame(uniform,matrix,tintParts&&!looseLines&&!m.curve?meshWireColor(m):splineCageColor);
+        const selCopy=!globalThis.frameHTMLPlayer&&!!selectedHashes?.has(m.hashId);
+        const copyCol=tintParts&&!looseLines&&!m.curve&&typeof meshWireColor==='function'?meshWireColor(m,selCopy):(tintParts&&selCopy&&typeof brightenSelectedLineColor==='function'?brightenSelectedLineColor(splineCageColor):splineCageColor);
+        writeSplineDisplayFrame(uniform,matrix,copyCol);
         const key=(separate?2:0)+(ortho?1:0);let cache=m.curveGroups[key];
         if(cache?.lines!==d.lines){
           const group = renderer.device.createBindGroup({
@@ -75272,6 +75518,7 @@ return splinePipelinePromise;
       saveGLB,
       loadHash,
       syncObjects: syncNativeObjects,
+      syncVisibilityFast,
       pluginHistoryRecords: () => [...metaUndo, ...metaRedo].flatMap(
         action => [...action.before?.objects || [], ...action.after?.objects || []].flatMap(
           o => Object.values(o.authoring?.recordValues || {})
@@ -75498,7 +75745,7 @@ return splinePipelinePromise;
     });
   addEventListener('load',()=>{
     void frameEngine.ready.then(()=>{
-      const warm=()=>FramePlugins.warmIcons().catch(()=>{});
+      const warm=()=>{if(navigator.onLine!==false)FramePlugins.warmIcons().catch(()=>{});};
       if(window.requestIdleCallback)window.requestIdleCallback(warm);else setTimeout(warm,0);
     });
   },{once:true});

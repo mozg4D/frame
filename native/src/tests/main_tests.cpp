@@ -95,6 +95,8 @@
 #include "tests/core_coverage_combinations.hpp"
 #include "tests/surface_coverage.hpp"
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <functional>
@@ -16881,6 +16883,146 @@ static void testWave5CoreUndoJobGeometryAndStep(JobSystem& jobs) {
             }
             CHECK(allConsistentNormal && std::abs(signedAreaY - 0.0073) < 1e-6,
                   "W5.4 Concave 2-hole PLANE triangulated with 100% positive normals and exact net area (zero overlapping fallback tris)");
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // W5.5: Circular Sweep no-360°, Extrude tangent-collinearity smoothing,
+    //       Instance measure.gap parity & strict hardware bolt catalogue
+    // -------------------------------------------------------------------------
+    {
+        // 1. Circular Sweep along 90-deg bent path stays strictly bounded (never revolves 360°)
+        {
+            const SplineCageData circ = spline_edit::makeCircleSpline(0.005, 0); // XY circle r=5mm
+            constexpr f64 kKappa = 0.5522847498307936;
+            const f64 R = 0.050;
+            for (const f64 sgn : {+1.0, -1.0}) {
+                SplineCageData bend{};
+                bend.vertices = {
+                    {"v0", {0.0, 0.0, 0.0}},
+                    {"v1", {sgn * R, 0.0, R}}
+                };
+                bend.segments = {
+                    {"s0", 0u, 1u, {0.0, 0.0, R * kKappa}, {-sgn * R * kKappa, 0.0, 0.0}}
+                };
+                SplineCageData swCage{};
+                spline_generators::CageGenerator gd{SplineShapeType::Sweep};
+                const std::array<SplineCageData, 2> ins{circ, bend};
+                const bool ok = spline_generators::buildGeneratorCageMeters(gd, ins, swCage);
+                f64 minX = 1e9, maxX = -1e9, minZ = 1e9, maxZ = -1e9;
+                for (const auto& v : swCage.vertices) {
+                    minX = std::min(minX, v.pos.x); maxX = std::max(maxX, v.pos.x);
+                    minZ = std::min(minZ, v.pos.z); maxZ = std::max(maxZ, v.pos.z);
+                }
+                const bool bounded = ok && !swCage.vertices.empty() && swCage.vertices.size() < 400u &&
+                                     (sgn > 0.0 ? (minX > -0.012 && maxX < R + 0.012) : (maxX < 0.012 && minX > -R - 0.012)) &&
+                                     minZ > -0.012 && maxZ < R + 0.012;
+                CHECK(bounded, "W5.5 Circular Sweep along 90-deg bend stays bounded without 360-deg revolution");
+            }
+        }
+
+        // 2. Extrude perimeter smoothing follows tangent collinearity (30-deg 12-gon kink = hard; smooth circle = smooth)
+        {
+            // Regular 12-gon: interior exterior turn is 30 deg (< 44 deg polygon crease default!), MUST stay hard!
+            SplineCageData dodec{};
+            constexpr u32 kN = 12u;
+            for (u32 i = 0; i < kN; ++i) {
+                const f64 a = 2.0 * 3.14159265358979323846 * static_cast<f64>(i) / static_cast<f64>(kN);
+                dodec.vertices.push_back({"v" + std::to_string(i), {0.02 * std::cos(a), 0.02 * std::sin(a), 0.0}});
+            }
+            for (u32 i = 0; i < kN; ++i) {
+                const u32 j = (i + 1u) % kN;
+                const Vec3d d = dodec.vertices[j].pos - dodec.vertices[i].pos;
+                dodec.segments.push_back({"s" + std::to_string(i), i, j, d * (1.0 / 3.0), d * (-1.0 / 3.0)});
+            }
+            spline_generators::CageGenerator ed{SplineShapeType::Extrude};
+            ed.extrude.depth = 0.02;
+            SplineCageData extCage{};
+            CanonicalMesh extMesh{};
+            const bool ok = spline_generators::buildGeneratorCageMeters(ed, std::span<const SplineCageData>(&dodec, 1u), extCage, nullptr, &extMesh);
+            // Count split side-wall normal aliases at mid-wall vertices: 12 corners x 2 faces/corner = distinct normals across every 30-deg kink!
+            u32 splitCornerCount = 0u;
+            for (u32 i = 0; i < kN; ++i) {
+                const Vec3d p = dodec.vertices[i].pos;
+                std::vector<Vec3f> sideNormals;
+                for (size_t vi = 0; vi < extMesh.positions.size(); ++vi) {
+                    const Vec3f q = extMesh.positions[vi];
+                    if (std::abs(q.x - static_cast<f32>(p.x)) < 1e-4f && std::abs(q.y - static_cast<f32>(p.y)) < 1e-4f &&
+                        std::abs(extMesh.normals[vi].z) < 0.25f) {
+                        bool dup = false;
+                        for (const auto& sn : sideNormals) if (dot(sn, extMesh.normals[vi]) > 0.99f) { dup = true; break; }
+                        if (!dup) sideNormals.push_back(extMesh.normals[vi]);
+                    }
+                }
+                if (sideNormals.size() >= 2u) ++splitCornerCount;
+            }
+            CHECK(ok && splitCornerCount == kN,
+                  "W5.5 Extrude splits shading normals at all 12 corners of a 30-deg kinked polygon (collinearity, not 44-deg angle)");
+
+            // Smooth circle in XY plane: collinear tangents at all 4 vertices -> side-wall seam must stay smooth (1 normal per perimeter vertex)!
+            const SplineCageData circ = spline_edit::makeCircleSpline(0.02, 2);
+            SplineCageData circOut{};
+            CanonicalMesh circMesh{};
+            const bool cok = spline_generators::buildGeneratorCageMeters(ed, std::span<const SplineCageData>(&circ, 1u), circOut, nullptr, &circMesh);
+            u32 smoothSeamCount = 0u;
+            for (u32 i = 0; i < 4u; ++i) {
+                const Vec3d p = circ.vertices[i].pos;
+                std::vector<Vec3f> sideNormals;
+                for (size_t vi = 0; vi < circMesh.positions.size(); ++vi) {
+                    const Vec3f q = circMesh.positions[vi];
+                    if (std::abs(q.x - static_cast<f32>(p.x)) < 1e-4f && std::abs(q.y - static_cast<f32>(p.y)) < 1e-4f &&
+                        std::abs(circMesh.normals[vi].z) < 0.25f) {
+                        bool dup = false;
+                        for (const auto& sn : sideNormals) if (dot(sn, circMesh.normals[vi]) > 0.99f) { dup = true; break; }
+                        if (!dup) sideNormals.push_back(circMesh.normals[vi]);
+                    }
+                }
+                if (sideNormals.size() == 1u) ++smoothSeamCount;
+            }
+            CHECK(cok && smoothSeamCount == 4u,
+                  "W5.5 Extrude keeps smooth collinear circle perimeter seamlessly shaded across all 4 seams");
+        }
+
+        // 3. Native measure.gap includes Instance occurrences + browser-compatible fields & strict bolt catalogue
+        {
+            SceneStore sc;
+            std::vector<CanonicalMesh> ms;
+            SceneClipboard clip;
+            editor::PluginHost pluginHost;
+            editor::CommandBus bus;
+            sc.setCanonicalMeshesRef(&ms);
+            editor::registerCoreSceneCommands(bus, sc, &clip, &ms, &pluginHost);
+
+            CanonicalMesh cube = primitives::makeCube(1.0f, 1.0f, 1.0f);
+            ms.push_back(cube);
+            EntityCreateDesc dSrc{}; dSrc.name = "SrcCube"; dSrc.kind = EntityKind::Mesh; dSrc.meshIndex = 0u; dSrc.localSphere = cube.sphere;
+            const EntityId srcId = sc.createEntity(dSrc);
+            EntityCreateDesc dInst{}; dInst.name = "InstCube"; dInst.kind = EntityKind::Instance;
+            dInst.local = Mat4d::translation({3.0, 0.0, 0.0});
+            const EntityId instId = sc.createEntity(dInst);
+            InstanceParams ip{}; ip.sourceGuid = sc.guids()[sc.toDense(srcId)];
+            sc.setInstanceParams(instId, ip, false);
+            sc.evaluateHierarchy(jobs);
+
+            const auto gRes = bus.dispatch("measure.gap", {{"from", srcId}, {"to", instId}, {"direction", Vec3d{1.0, 0.0, 0.0}}});
+            CHECK(gRes.ok &&
+                  gRes.message.find("\"signedGapMeters\":2") != std::string::npos &&
+                  gRes.message.find("\"from\":{") != std::string::npos &&
+                  gRes.message.find("\"to\":{") != std::string::npos &&
+                  gRes.message.find("\"reverseGap\":") != std::string::npos &&
+                  gRes.message.find("\"projectionOverlap\":") != std::string::npos &&
+                  gRes.message.find("\"units\":\"mm\"") != std::string::npos,
+                  "W5.5 Native measure.gap evaluates Instance occurrences and emits browser-compatible fields");
+
+            // Bolt catalogue newly audited sizes/lengths + strict length rejection (no silent clamping)
+            const auto okBolt1 = bus.dispatch("scene.create", {{"type", std::string("bolt")}, {"params", std::string("{\"type\":\"DIN 7991\",\"size\":\"M2\",\"length\":10}")}});
+            const auto okBolt2 = bus.dispatch("scene.create", {{"type", std::string("bolt")}, {"params", std::string("{\"type\":\"DIN 933\",\"size\":\"M2.5\",\"length\":12}")}});
+            const auto okBolt3 = bus.dispatch("scene.create", {{"type", std::string("bolt")}, {"params", std::string("{\"type\":\"ISO 7380-1\",\"size\":\"M3\",\"length\":14}")}});
+            const auto okBolt4 = bus.dispatch("scene.create", {{"type", std::string("bolt")}, {"params", std::string("{\"type\":\"DIN 7991\",\"size\":\"M6\",\"length\":150}")}});
+            const auto okBolt5 = bus.dispatch("scene.create", {{"type", std::string("bolt")}, {"params", std::string("{\"type\":\"DIN 912\",\"size\":\"M2\",\"length\":7}")}});
+            const auto badBolt = bus.dispatch("scene.create", {{"type", std::string("bolt")}, {"params", std::string("{\"type\":\"DIN 912\",\"size\":\"M3\",\"length\":13}")}});
+            CHECK(okBolt1.ok && okBolt2.ok && okBolt3.ok && okBolt4.ok && okBolt5.ok && !badBolt.ok,
+                  "W5.5 Bolt catalogue supports newly audited sizes/lengths and rejects unlisted bolt lengths instead of clamping");
         }
     }
 }

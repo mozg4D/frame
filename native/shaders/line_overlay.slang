@@ -48,11 +48,8 @@ inline uint packRgba8Unorm(float4 c) {
 }
 
 inline uint resolvePartLineColor(GpuInstanceData inst, bool solidOverlay) {
-    if (solidOverlay) {
-        // Exact index.html surfaceCageColor steel-cyan over Solid surface (shared/frame_viewport_math.slang)
-        return packRgba8Unorm(float4(kFrameSurfaceCageColor, 1.0f));
-    }
-    // Exact index.html `unshadedLineColor` (delegated to shared/frame_viewport_math.slang)
+    // Exact index.html `unshadedLineColor` (delegated to shared/frame_viewport_math.slang),
+    // used in both Perspective and Orthographic views; selected objects highlight brighter.
     float3 baseSrgb = float3(0.5f, 0.5f, 0.5f);
     if ((inst.flagsAndMaterial & kEntityUseMaterialId) != 0u && gFrame.bindless3.x != kInvalidVisId) {
         uint mid = (inst.flagsAndMaterial >> 8u) & 0xFFFFFFu;
@@ -63,7 +60,11 @@ inline uint resolvePartLineColor(GpuInstanceData inst, bool solidOverlay) {
     } else {
         baseSrgb = unpackRgba8(inst.colorRgba8).rgb;
     }
-    return packRgba8Unorm(float4(frameUnshadedLineTint(baseSrgb, inst.entityRaw), 1.0f));
+    float3 tint = frameUnshadedLineTint(baseSrgb, inst.entityRaw);
+    if ((inst.flagsAndMaterial & kEntitySelected) != 0u) {
+        tint = frameSelectedLineTint(tint);
+    }
+    return packRgba8Unorm(float4(tint, 1.0f));
 }
 
 // Keep groupshared footprint strictly 1280 B (sLineClip[64] + sLineVLocal[64]) for maximum Mesh Shader CTA occupancy!

@@ -2871,7 +2871,7 @@ bool resolveTranslatedRingCells(const SplineCageData& cage, ResolveResult& outRe
         return false;
     }
 
-    const bool hasHardEdges = std::abs(dot(plane.normal, unitVec3(delta))) > (1.0 - 1e-12);
+    const bool hasHardEdges = std::abs(dot(plane.normal, unitVec3(delta))) > 1.0 - 1e-12;
     std::vector<u32> hardEdges;
     struct RingRec {
         std::vector<Vec2d> poly;
@@ -2923,7 +2923,7 @@ bool resolveTranslatedRingCells(const SplineCageData& cage, ResolveResult& outRe
                 const Vec3d& pp3 = cage.vertices[prev.b].pos;
                 const Vec3d before = unitVec3(cubicEndTangent({pp0, pp0 + prev.ha, pp3 + prev.hb, pp3}, 1.0));
                 const Vec3d after = unitVec3(cubicEndTangent({p0, p0 + e.ha, p3 + e.hb, p3}, 0.0));
-                if (hypot3(cross(before, after)) > 0.015) hardEdges.push_back(railA);
+                if (dot(before, after) <= 0.0 || hypot3(cross(before, after)) > 1e-4) hardEdges.push_back(railA);
             }
 
             const bool flat = hypot3(cross(chord, e.ha)) <= 1e-10 * chLen &&

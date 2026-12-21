@@ -2505,8 +2505,8 @@ async function main() {
             boltSizes += Object.keys(t.rows).length;
             for (const lens of Object.values(t.lengths)) boltLengths += lens.length;
         }
-        assert.equal(boltSizes, 68, '68 DIN/ISO bolt sizes');
-        assert.equal(boltLengths, 1337, '1337 DIN/ISO bolt lengths');
+        assert.equal(boltSizes, 71, '71 DIN/ISO bolt sizes');
+        assert.equal(boltLengths, 1422, '1422 DIN/ISO bolt lengths');
         assert.equal(core.hardwareAutoName('bolt', { type: 'DIN 912', size: 'M6', length: 20 }), 'DIN 912 M6*20');
         assert.equal(loader.hardwareAutoName('bolt', { type: 'DIN 912', size: 'M6', length: 20 }), 'DIN 912 M6*20');
         assert.equal(core.hardwareAutoName('nut', { type: 'T-slot slide', size: '5/M3' }), 'T-slot slide 5/M3');

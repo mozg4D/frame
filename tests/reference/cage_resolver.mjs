@@ -1720,7 +1720,7 @@ function translatedRingCells(data){
        hardEdges.push(e.id,t.id);
        const prev=data.segments[q.segments[(bottom.length+q.segments.length-1)%q.segments.length]];
        const before=w(n.SurfacePatch.tangentVector(P(data,prev),1)),after=w(n.SurfacePatch.tangentVector(cp,0));
-       if(x(y(before,after))>.015)hardEdges.push(a.id);
+       if(v(before,after)<=0||x(y(before,after))>1e-4)hardEdges.push(a.id);
      }
      if(A(cp[0],cp[3])<=1e-9)return null;
      const flat=[e.ha,e.hb].every(h=>x(y(chord,h))<=1e-10*x(chord));

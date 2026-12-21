@@ -1,7 +1,8 @@
 // Bump with the visible application version for each published runtime release.
-const VERSION='2026 21 dec 21:40',CACHE='frame-native-'+VERSION,ROOT=self.registration.scope;
+const VERSION='2026 21 dec 22:55',CACHE='frame-native-'+VERSION,ROOT=self.registration.scope;
 const SHELL=new URL('index.html',ROOT).href;
-const CORE=["index.html","manifest.webmanifest","wasm/frame-core.wasm","frame-icon.svg","frame-icon-192.png","frame-icon-512.png","frame-icon-maskable-512.png","frame-hash-256.png","frame.ico"];
+const CORE=["index.html","manifest.webmanifest","wasm/frame-core.wasm","frame-icon.svg"];
+const EXTRA_ICONS=["frame-icon-192.png","frame-icon-512.png","frame-icon-maskable-512.png","frame-hash-256.png","frame.ico"];
 const local=path=>{const url=new URL(path,ROOT);if(url.origin!==self.location.origin||!url.href.startsWith(ROOT))throw Error('Invalid offline resource');return url.href;};
 const validShell=html=>html.includes('name="frame-version" content="'+VERSION+'"')&&/<\/html>\s*$/i.test(html);
 const escapeAttr=s=>s.replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
@@ -48,16 +49,6 @@ self.addEventListener('install',event=>event.waitUntil((async()=>{
   await Promise.all(CORE.filter(path=>path!=='index.html').map(async path=>{
     const url=local(path);await cache.put(url,await download(url,path==='wasm/frame-core.wasm'?integrity:undefined));
   }));
-  // Pre-warm the shared plugin icon manifest and tiny SVG icons (non-CORE so offline startup never fails with ERR_FAILED, BUG-C027).
-  try{
-    const iconsUrl=local('plugins/icons.json'),iconsRes=await download(iconsUrl);
-    const rows=await iconsRes.clone().json();
-    await cache.put(iconsUrl,iconsRes);
-    if(Array.isArray(rows))await Promise.all(rows.map(async row=>{
-      if(!row||typeof row.icon!=='string'||!row.icon.endsWith('.svg'))return;
-      const u=local('plugins/'+row.icon);await cache.put(u,await download(u));
-    }));
-  }catch{}
   await cache.put(SHELL,response);await self.skipWaiting();
 })()));
 self.addEventListener('activate',event=>event.waitUntil((async()=>{
@@ -75,7 +66,7 @@ self.addEventListener('fetch',event=>{
   if(request.mode==='navigate'&&launch&&['viewport','documentation','control','uvedit'].includes(popup)){event.respondWith(popupDocument(popup));return;}
   if(request.mode==='navigate'&&launch){event.respondWith((async()=>{const cache=await caches.open(CACHE);return readCachedShell(cache);})());return;}
   // Models and scenes remain ordinary files; only application resources and visited textures cache.
-  const resource=CORE.some(p=>url.href===local(p))||['plugins/','models/','textures/','wasm/'].some(p=>url.href.startsWith(local(p)));
+  const resource=CORE.some(p=>url.href===local(p))||EXTRA_ICONS.some(p=>url.href===local(p))||['plugins/','models/','textures/','wasm/'].some(p=>url.href.startsWith(local(p)));
   if(!resource)return;
   event.respondWith((async()=>{const cache=await caches.open(CACHE),cached=await cache.match(request);if(cached)return cached;const response=await download(request);try{await cache.put(request,response.clone());}catch{}return response;})());
 });

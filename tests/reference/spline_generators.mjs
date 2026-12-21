@@ -6314,7 +6314,8 @@ return l
     const strips=axis.chains.map(chain=>sweepChain(axis,chain,joint));
     const displaced=other.controls.map(p=>M(p,joint));
     let reach=0;
-    for(const strip of strips){
+    for(let si=0;si<strips.length;si++){
+      const strip=strips[si],closed=!!axis.chains[si].closed;
       const {frames,first}=strip;
       const makeColumns=(f,cols)=>basis.map(p=>{
         const out=cols[0].clone().multiplyScalar(v(p,first.n.toArray()))
@@ -6328,8 +6329,18 @@ return l
       for(let j=0;j<strip.edges.length;j++){
         const f=frames[j],h=frames[(j+1)%frames.length],dir=h.p.clone().sub(f.p),len=dir.length();
         if(len<=1e-10)continue;
-        const slope=f.columns.map((col,k)=>v(M(h.columns[k],col),dir.toArray())/(len*len));
-        for(const p of displaced)reach=Math.max(reach,-v(slope,p));
+        const d0=M(h.columns[0],f.columns[0]),d1=M(h.columns[1],f.columns[1]),d2=M(h.columns[2],f.columns[2]);
+        const dirA=dir.toArray(),turnRate=closed?x(M(h.t.toArray(),f.t.toArray()))/len:0;
+        for(const p of displaced){
+          const deltaRot=[d0[0]*p[0]+d1[0]*p[1]+d2[0]*p[2],d0[1]*p[0]+d1[1]*p[1]+d2[1]*p[2],d0[2]*p[0]+d1[2]*p[1]+d2[2]*p[2]];
+          if(closed){
+            reach=Math.max(reach,Math.max(x(deltaRot)/len,turnRate*x(p)));
+          }else{
+            const along=v(deltaRot,dirA)/(len*len);
+            const perp=x([deltaRot[0]-dirA[0]*along,deltaRot[1]-dirA[1]*along,deltaRot[2]-dirA[2]*along])/len;
+            reach=Math.max(reach,Math.max(-along,perp));
+          }
+        }
       }
     }
     // Leave at least a quarter of the forward span for its two end

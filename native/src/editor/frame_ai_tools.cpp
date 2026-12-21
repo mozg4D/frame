@@ -536,12 +536,125 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
     // =========================================================================
     // 2. Scene, File & Host (canonical Web schemas!)
     // =========================================================================
+    auto validateHardwareParamsJson = [](SplineShapeType shape,
+                                         std::string curType,
+                                         std::string curSize,
+                                         const std::string& pJson,
+                                         std::string& outErr) -> bool {
+        if (shape != SplineShapeType::Nut && shape != SplineShapeType::Washer && shape != SplineShapeType::Bolt) {
+            return true;
+        }
+        SimpleJson pobj{};
+        if (!parseSimpleJson(pJson, pobj) || pobj.k != SimpleJson::K::Obj) return true;
+        const auto types = parametric::hardwareTypesForShape(shape);
+        if (const SimpleJson* tv = pobj.find("type")) {
+            if (tv->k != SimpleJson::K::Str) { outErr = "Invalid parameter type"; return false; }
+            if (std::find(types.begin(), types.end(), tv->s) == types.end()) {
+                outErr = "Type is not listed in this hardware catalogue";
+                return false;
+            }
+            curType = tv->s;
+        } else if (curType.empty() && !types.empty()) {
+            curType = (shape == SplineShapeType::Bolt) ? "DIN 912" : types.front();
+        }
+        const auto sizes = parametric::hardwareSizesForType(shape, curType);
+        if (const SimpleJson* sv = pobj.find("size")) {
+            if (sv->k != SimpleJson::K::Str) { outErr = "Invalid parameter size"; return false; }
+            if (std::find(sizes.begin(), sizes.end(), sv->s) == sizes.end()) {
+                outErr = "Size is not listed in this hardware catalogue";
+                return false;
+            }
+            curSize = sv->s;
+        } else if (curSize.empty() || std::find(sizes.begin(), sizes.end(), curSize) == sizes.end()) {
+            curSize = (std::find(sizes.begin(), sizes.end(), "M6") != sizes.end()) ? "M6" : (sizes.empty() ? std::string{} : sizes.front());
+        }
+        if (shape == SplineShapeType::Bolt) {
+            if (const SimpleJson* lv = pobj.find("length")) {
+                if (lv->k != SimpleJson::K::Num || !std::isfinite(lv->n)) {
+                    outErr = "Invalid parameter length";
+                    return false;
+                }
+                const auto lens = parametric::boltLengthsMmForTypeSize(curType, curSize);
+                bool listed = false;
+                for (f64 l : lens) {
+                    if (std::abs(l - lv->n) <= 1e-6) { listed = true; break; }
+                }
+                if (!listed) {
+                    outErr = "Length is not listed in this hardware catalogue";
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
+
     bus.registerCommand(
         {"scene.catalogue", "List creatable primitives, splines, CAD generators, DIN hardware, plants, lights, cameras and stock assets",
          {{"type", ArgType::String, true}, {"params", ArgType::Any, false}}},
-        [](const CommandArgs& args) -> CommandResult {
+        [validateHardwareParamsJson](const CommandArgs& args) -> CommandResult {
             const std::string t = toLowerCopy(*CommandBus::getArg<std::string>(args, "type"));
             if (t.empty()) return {false, "type must not be empty"};
+            if (t == "nut" || t == "washer" || t == "bolt") {
+                const SplineShapeType shape = (t == "nut") ? SplineShapeType::Nut
+                                            : (t == "washer") ? SplineShapeType::Washer
+                                                              : SplineShapeType::Bolt;
+                const std::string* pArg = CommandBus::getArg<std::string>(args, "params");
+                const std::string pView = pArg ? *pArg : std::string{};
+                const auto types = parametric::hardwareTypesForShape(shape);
+                std::string curType = (shape == SplineShapeType::Bolt) ? "DIN 912" : types.front();
+                std::string curSize = "M6";
+                f64 curLen = 20.0;
+                if (!pView.empty()) {
+                    std::string err;
+                    if (!validateHardwareParamsJson(shape, curType, curSize, pView, err)) return {false, err};
+                    std::string sv;
+                    f64 nv = 0.0;
+                    if (extractJsonStringField(pView, "type", sv)) curType = sv;
+                    if (extractJsonStringField(pView, "size", sv)) curSize = sv;
+                    if (shape == SplineShapeType::Bolt && extractJsonNumberField(pView, "length", nv)) curLen = nv;
+                }
+                const auto sizes = parametric::hardwareSizesForType(shape, curType);
+                if (std::find(sizes.begin(), sizes.end(), curSize) == sizes.end() && !sizes.empty()) {
+                    curSize = (std::find(sizes.begin(), sizes.end(), "M6") != sizes.end()) ? "M6" : sizes.front();
+                }
+                std::vector<f64> lengths;
+                if (shape == SplineShapeType::Bolt) {
+                    lengths = parametric::boltLengthsMmForTypeSize(curType, curSize);
+                    if (!lengths.empty()) {
+                        f64 best = lengths.front(), bestD = std::abs(best - curLen);
+                        for (f64 l : lengths) {
+                            const f64 d = std::abs(l - curLen);
+                            if (d < bestD) { bestD = d; best = l; }
+                        }
+                        curLen = best;
+                    }
+                }
+                std::ostringstream os;
+                os.precision(12);
+                os << "{\"type\":" << jsonEscapeStr(t)
+                   << ",\"params\":{\"type\":" << jsonEscapeStr(curType) << ",\"size\":" << jsonEscapeStr(curSize);
+                if (shape == SplineShapeType::Bolt) os << ",\"length\":" << curLen;
+                os << "},\"size\":" << jsonEscapeStr(curSize) << ",\"sizes\":[";
+                for (size_t i = 0; i < sizes.size(); ++i) { if (i) os << ","; os << jsonEscapeStr(sizes[i]); }
+                os << "]";
+                if (shape == SplineShapeType::Bolt) {
+                    os << ",\"length\":" << curLen << ",\"lengths\":[";
+                    for (size_t i = 0; i < lengths.size(); ++i) { if (i) os << ","; os << lengths[i]; }
+                    os << "]";
+                }
+                os << ",\"choices\":{\"type\":[";
+                for (size_t i = 0; i < types.size(); ++i) { if (i) os << ","; os << jsonEscapeStr(types[i]); }
+                os << "],\"size\":[";
+                for (size_t i = 0; i < sizes.size(); ++i) { if (i) os << ","; os << jsonEscapeStr(sizes[i]); }
+                os << "]";
+                if (shape == SplineShapeType::Bolt) {
+                    os << ",\"length\":[";
+                    for (size_t i = 0; i < lengths.size(); ++i) { if (i) os << ","; os << lengths[i]; }
+                    os << "]";
+                }
+                os << "}}";
+                return {true, os.str()};
+            }
             return {true,
                 "{\"type\":" + jsonEscapeStr(t) +
                 ",\"solids\":[\"cube\",\"cylinder\",\"tube\",\"sphere\",\"capsule\",\"cone\",\"torus\",\"plane\",\"beveledBox\"],"
@@ -1082,13 +1195,19 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         {"scene.create", "Create any Frame scene object by canonical type name in ONE Undo transaction",
          {{"type", ArgType::String, true}, {"name", ArgType::String, false}, {"parent", ArgType::EntityId, false},
           {"inputs", ArgType::EntityList, false}, {"params", ArgType::Any, false}}},
-        [&bus, &scene, meshes, state, applyCanonicalParamsJson](const CommandArgs& args) -> CommandResult {
+        [&bus, &scene, meshes, state, applyCanonicalParamsJson, validateHardwareParamsJson](const CommandArgs& args) -> CommandResult {
             const std::string t = toLowerCopy(*CommandBus::getArg<std::string>(args, "type"));
             const std::string* paramsJson = CommandBus::getArg<std::string>(args, "params");
             const std::string pView = paramsJson ? *paramsJson : std::string{};
             if (!pView.empty()) {
                 std::string pErr;
                 if (!validateCanonicalParamsKeys(t, pView, pErr)) return {false, pErr};
+                if (t == "nut" || t == "washer" || t == "bolt") {
+                    const SplineShapeType shape = (t == "nut") ? SplineShapeType::Nut
+                                                : (t == "washer") ? SplineShapeType::Washer
+                                                                  : SplineShapeType::Bolt;
+                    if (!validateHardwareParamsJson(shape, "", "", pView, pErr)) return {false, pErr};
+                }
             }
             const auto* parentArg = CommandBus::getArg<EntityId>(args, "parent");
             if (parentArg && parentArg->isValid() && !scene.isAlive(*parentArg)) {
@@ -1329,7 +1448,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         {"scene.update", "Update entity name, parent, visible, enabled, or params (1 Undo)",
          {{"id", ArgType::EntityId, true}, {"name", ArgType::String, false}, {"parent", ArgType::EntityId, false},
           {"visible", ArgType::Bool, false}, {"enabled", ArgType::Bool, false}, {"params", ArgType::Any, false}}},
-        [&scene, meshes, applyCanonicalParamsJson](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, applyCanonicalParamsJson, validateHardwareParamsJson](const CommandArgs& args) -> CommandResult {
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
             const u32 sl = scene.toDense(id);
@@ -1481,6 +1600,14 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 if (kind == EntityKind::Extrude || kind == EntityKind::Lathe || kind == EntityKind::Sweep) {
                     std::string error;
                     if (!validateCanonicalParamsKeys(canonicalObjectType(scene, id), *pj, error)) return {false, error};
+                }
+                if (kind == EntityKind::ParamSolid) {
+                    if (const auto* cur = scene.paramSolidDesc(id)) {
+                        std::string error;
+                        if (!validateHardwareParamsJson(cur->shape, cur->hardwareType, cur->hardwareSize, *pj, error)) {
+                            return {false, error};
+                        }
+                    }
                 }
                 if (kind == EntityKind::Boolean) {
                     const SimpleJson* opV = pobj.find("op");
@@ -1791,22 +1918,44 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             }
             oss << "],\"lights\":[";
             bool firstLight = true;
+            std::ostringstream lightingSources;
+            auto isLightEnabled = [&](u32 slot) {
+                u32 cur = slot;
+                u32 guard = 0;
+                while (cur < scene.count() && guard++ < 256u) {
+                    if ((scene.flags()[cur] & kEntityEnabled) == 0u) return false;
+                    const u32 p = scene.parentSlots()[cur];
+                    if (p == kInvalidU32 || p >= scene.count()) break;
+                    cur = p;
+                }
+                return true;
+            };
             for (u32 i = 0; i < scene.count(); ++i) {
                 const EntityId eid = scene.entityIds()[i];
                 if (const auto* lp = scene.lightParams(eid)) {
-                    if (!firstLight) oss << ",";
+                    if (!firstLight) {
+                        oss << ",";
+                        lightingSources << ",";
+                    }
                     firstLight = false;
                     const Mat4d& wm = scene.worldTransforms()[i];
                     const Vec3d dir = normalize(wm.transformVector({1.0, 0.0, 0.0}));
+                    const f64 energy = isLightEnabled(i) ? lp->intensity : 0.0;
                     oss << "{\"hash\":" << jsonEscapeStr(scene.guids()[i].toHex())
                         << ",\"name\":" << jsonEscapeStr(scene.names()[i])
                         << ",\"color\":[" << lp->color.x << "," << lp->color.y << "," << lp->color.z << "]"
                         << ",\"direction\":[" << dir.x << "," << dir.y << "," << dir.z << "]"
                         << ",\"intensity\":" << lp->intensity << "}";
+                    lightingSources << "{\"hash\":" << jsonEscapeStr(scene.guids()[i].toHex())
+                                    << ",\"energy\":" << energy
+                                    << ",\"color\":[" << lp->color.x << "," << lp->color.y << "," << lp->color.z << "]"
+                                    << ",\"direction\":[" << dir.x << "," << dir.y << "," << dir.z << "]}";
                 }
             }
             const std::string effScope = (liveMode == "object") ? std::string("objects") : state->selectionScope;
-            oss << "],\"selection\":{\"scope\":" << jsonEscapeStr(effScope)
+            oss << "],\"lighting\":{\"revision\":" << scene.lightRevision()
+                << ",\"ambient\":[0.035,0.26],\"sources\":[" << lightingSources.str() << "]}"
+                << ",\"selection\":{\"scope\":" << jsonEscapeStr(effScope)
                 << ",\"mode\":" << jsonEscapeStr(liveMode)
                 << ",\"objects\":[";
             const auto selEnts = scene.selectedEntities();

@@ -417,27 +417,58 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             JobSystem jobs(1);
             scene.evaluateHierarchy(jobs);
 
-            auto gatherWorld = [&](EntityId rootId, std::vector<Vec3d>& outVerts, std::vector<u32>& outIdx) {
-                auto appendNode = [&](auto& self, EntityId nid, u32 depth) -> void {
+            std::vector<EvaluatedOccurrence> allOccs;
+            scene.collectEvaluatedOccurrences(allOccs, false);
+
+            auto gatherWorld = [&](EntityId rootId, std::vector<Vec3d>& outVerts, std::vector<u32>& outIdx, bool& conservative) {
+                conservative = false;
+                auto appendMesh = [&](u32 mi, const Mat4d& w) {
+                    if (!meshes || mi >= meshes->size() || (*meshes)[mi].positions.empty()) return;
+                    const auto& cm = (*meshes)[mi];
+                    const u32 base = static_cast<u32>(outVerts.size());
+                    outVerts.reserve(outVerts.size() + cm.positions.size());
+                    for (const Vec3f& p : cm.positions) {
+                        outVerts.push_back(w.transformPoint({p.x, p.y, p.z}));
+                    }
+                    outIdx.reserve(outIdx.size() + cm.indices.size());
+                    for (u32 idx : cm.indices) outIdx.push_back(base + idx);
+                };
+
+                bool foundOcc = false;
+                for (const auto& occ : allOccs) {
+                    if (occ.ownerId == rootId || scene.isAncestorOf(rootId, occ.ownerId)) {
+                        appendMesh(occ.meshIndex, occ.world);
+                        foundOcc = true;
+                    }
+                }
+
+                // Handle direct Instance/Symmetry/Cloner queries even if hidden/nested, and pure splines.
+                auto appendFallback = [&](auto& self, EntityId nid, u32 depth) -> void {
                     if (depth > 32u || !nid.isValid() || !scene.isAlive(nid)) return;
                     const u32 sl = scene.toDense(nid);
-                    const Mat4d& w = scene.worldTransforms()[sl];
-                    const u32 mi = scene.meshIndices()[sl];
-                    if (meshes && mi < meshes->size() && !(*meshes)[mi].positions.empty()) {
-                        const auto& cm = (*meshes)[mi];
-                        const u32 base = static_cast<u32>(outVerts.size());
-                        outVerts.reserve(outVerts.size() + cm.positions.size());
-                        for (const Vec3f& p : cm.positions) {
-                            outVerts.push_back(w.transformPoint({p.x, p.y, p.z}));
+                    const EntityKind k = scene.kinds()[sl];
+                    if (k == EntityKind::Instance || k == EntityKind::Symmetry || k == EntityKind::Cloner) {
+                        if (!foundOcc && (scene.flags()[sl] & kEntityEnabled) != 0u) {
+                            std::vector<EvaluatedOccurrence> genOccs;
+                            if (scene.collectGeneratorOccurrencesFor(nid, genOccs, false)) {
+                                for (const auto& occ : genOccs) {
+                                    appendMesh(occ.meshIndex, occ.world);
+                                }
+                            }
                         }
-                        outIdx.reserve(outIdx.size() + cm.indices.size());
-                        for (u32 idx : cm.indices) outIdx.push_back(base + idx);
-                    } else if (const auto* sd = scene.splineData(nid); sd && !sd->cage.vertices.empty()) {
+                        return;
+                    }
+                    const u32 mi = scene.meshIndices()[sl];
+                    const Mat4d& w = scene.worldTransforms()[sl];
+                    if (!foundOcc && meshes && mi < meshes->size() && !(*meshes)[mi].positions.empty()) {
+                        appendMesh(mi, w);
+                    } else if (const auto* sd = scene.splineData(nid); sd && !sd->cage.vertices.empty() &&
+                               (!meshes || mi >= meshes->size() || (*meshes)[mi].positions.empty())) {
                         outVerts.reserve(outVerts.size() + sd->cage.vertices.size());
                         for (const auto& v : sd->cage.vertices) outVerts.push_back(w.transformPoint(v.pos));
+                        conservative = true;
                     }
-                    const EntityKind k = scene.kinds()[sl];
-                    if (k == EntityKind::Group || (mi >= (meshes ? meshes->size() : 0u) && k != EntityKind::Boolean && k != EntityKind::Unite)) {
+                    if (k == EntityKind::Group || (!foundOcc && mi >= (meshes ? meshes->size() : 0u) && k != EntityKind::Boolean && k != EntityKind::Unite)) {
                         for (EntityId child : scene.childrenOf(nid)) {
                             if (scene.isAlive(child) && (scene.flags()[scene.toDense(child)] & kEntityVisible) != 0u) {
                                 self(self, child, depth + 1u);
@@ -445,16 +476,20 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                         }
                     }
                 };
-                appendNode(appendNode, rootId, 0u);
+                if (!foundOcc) {
+                    appendFallback(appendFallback, rootId, 0u);
+                }
                 if (outVerts.empty() && rootId.isValid() && scene.isAlive(rootId)) {
                     outVerts.push_back(scene.worldTransforms()[scene.toDense(rootId)].translationVec());
+                    conservative = true;
                 }
             };
 
             std::vector<Vec3d> va, vb;
             std::vector<u32> ia, ib;
-            gatherWorld(ea, va, ia);
-            gatherWorld(eb, vb, ib);
+            bool consA = false, consB = false;
+            gatherWorld(ea, va, ia, consA);
+            gatherWorld(eb, vb, ib, consB);
 
             f64 minA = 1e30, maxA = -1e30, minB = 1e30, maxB = -1e30;
             for (const Vec3d& p : va) { const f64 d = dot(p, axisDir); minA = std::min(minA, d); maxA = std::max(maxA, d); }
@@ -555,10 +590,26 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             const f64 dist = std::sqrt(std::max(0.0, bestD2));
             // Canonical signed directional gap (from -> to along direction): min(to) - max(from) in mm & m!
             const f64 signedGap = minB - maxA;
+            const f64 reverseGap = minA - maxB;
+            const f64 projOverlap = std::max(0.0, std::min(maxA, maxB) - std::max(minA, minB));
             const bool overlap  = (minB < maxA && minA < maxB);
+            const std::string hashA = scene.guids()[scene.toDense(ea)].toHex();
+            const std::string hashB = scene.guids()[scene.toDense(eb)].toHex();
 
             std::ostringstream oss;
+            oss.precision(12);
             oss << "{\"gap\":" << (signedGap * 1000.0)
+                << ",\"reverseGap\":" << (reverseGap * 1000.0)
+                << ",\"projectionOverlap\":" << (projOverlap * 1000.0)
+                << ",\"units\":\"mm\""
+                << ",\"from\":{\"id\":" << jsonEscapeStr(hashA)
+                << ",\"min\":" << (minA * 1000.0)
+                << ",\"max\":" << (maxA * 1000.0)
+                << ",\"conservative\":" << (consA ? "true" : "false") << "}"
+                << ",\"to\":{\"id\":" << jsonEscapeStr(hashB)
+                << ",\"min\":" << (minB * 1000.0)
+                << ",\"max\":" << (maxB * 1000.0)
+                << ",\"conservative\":" << (consB ? "true" : "false") << "}"
                 << ",\"signedGapMm\":" << (signedGap * 1000.0)
                 << ",\"signedGapMeters\":" << signedGap
                 << ",\"distanceMeters\":" << dist
