@@ -3374,6 +3374,348 @@ export async function loadFrameWasm(wasmSource) {
             return unpackSvlo(bytes);
         },
 
+        clearanceClosest(setA, setB, opts = {}) {
+            const encSet = (list) => (list || []).map((m) => {
+                const idB = textEncoder.encode(String(m?.id ?? ''));
+                const occB = textEncoder.encode(String(m?.occurrenceId ?? m?.id ?? ''));
+                const pos = m?.positions instanceof Float32Array ? m.positions : Float32Array.from(m?.positions || []);
+                const idx = m?.indices instanceof Uint32Array ? m.indices : Uint32Array.from(m?.indices || []);
+                const wm = m?.worldMatrix && m.worldMatrix.length === 16 ? m.worldMatrix : [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1];
+                const vc = Math.floor(pos.length / 3);
+                const ic = idx.length;
+                return { idB, occB, pos, idx, wm, cs: Number.isFinite(+m?.coordScale) ? +m.coordScale : 1, vc, ic, sz: 8 + idB.byteLength + occB.byteLength + 8 + 128 + 8 + vc * 12 + ic * 4 };
+            });
+            const aL = encSet(setA), bL = encSet(setB);
+            const exIds = (opts.excludedIds || []).map((s) => textEncoder.encode(String(s)));
+            const exPairs = (opts.excludedPairs || []).map((s) => textEncoder.encode(String(s)));
+            let sz = 4 + 24 + 16;
+            for (const m of aL) sz += m.sz;
+            for (const m of bL) sz += m.sz;
+            for (const b of exIds) sz += 4 + b.byteLength;
+            for (const b of exPairs) sz += 4 + b.byteLength;
+            const buf = new Uint8Array(sz);
+            const d = new DataView(buf.buffer);
+            let o = 0;
+            const wS = (b) => { d.setUint32(o, b.byteLength, true); o += 4; buf.set(b, o); o += b.byteLength; };
+            const w3 = (v) => { d.setFloat64(o, +v[0] || 0, true); o += 8; d.setFloat64(o, +v[1] || 0, true); o += 8; d.setFloat64(o, +v[2] || 0, true); o += 8; };
+            const wSet = (list) => {
+                d.setUint32(o, list.length >>> 0, true); o += 4;
+                for (const m of list) {
+                    wS(m.idB); wS(m.occB); d.setFloat64(o, m.cs, true); o += 8;
+                    for (let k = 0; k < 16; k++) { d.setFloat64(o, +m.wm[k] || 0, true); o += 8; }
+                    d.setUint32(o, m.vc >>> 0, true); o += 4;
+                    if (m.vc) { buf.set(new Uint8Array(m.pos.buffer, m.pos.byteOffset, m.vc * 12), o); o += m.vc * 12; }
+                    d.setUint32(o, m.ic >>> 0, true); o += 4;
+                    if (m.ic) { buf.set(new Uint8Array(m.idx.buffer, m.idx.byteOffset, m.ic * 4), o); o += m.ic * 4; }
+                }
+            };
+            buf[o++] = 0x43; buf[o++] = 0x4c; buf[o++] = 0x43; buf[o++] = 0x31;
+            w3(opts.shiftA || [0, 0, 0]);
+            wSet(aL); wSet(bL);
+            d.setUint32(o, exIds.length >>> 0, true); o += 4; for (const b of exIds) wS(b);
+            d.setUint32(o, exPairs.length >>> 0, true); o += 4; for (const b of exPairs) wS(b);
+            const pIn = allocBytes(buf);
+            let bytes;
+            try {
+                const h = ex.frame_wasm_clearance_closest(pIn, buf.byteLength >>> 0);
+                if (!h) throw new Error(lastError());
+                bytes = takeBytesHandle(h);
+            } finally {
+                ex.frame_wasm_free(pIn);
+            }
+            const d2 = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+            if (bytes.byteLength < 13 || d2.getUint32(0, true) !== 0x4f434c43) throw new Error('Invalid CLCO response');
+            const ref = { o: 4 };
+            const r32 = () => { const v = d2.getUint32(ref.o, true); ref.o += 4; return v; };
+            const r64 = () => { const v = d2.getFloat64(ref.o, true); ref.o += 8; return v; };
+            const rStr = () => { const n = r32(); const s = n ? textDecoder.decode(bytes.subarray(ref.o, ref.o + n)) : ''; ref.o += n; return s; };
+            const fl = bytes[ref.o++];
+            const distance = r64();
+            const pointA = [r64(), r64(), r64()];
+            const pointB = [r64(), r64(), r64()];
+            return {
+                valid: (fl & 1) !== 0, intersecting: (fl & 2) !== 0, distance, pointA, pointB,
+                idA: rStr(), idB: rStr(), occurrenceA: rStr(), occurrenceB: rStr(),
+                triA: r32(), triB: r32(), pairsChecked: r32(), excludedPairs: r32(),
+            };
+        },
+
+        clearanceSwept(movingSet, staticSet, opts = {}) {
+            const encSet = (list) => (list || []).map((m) => {
+                const idB = textEncoder.encode(String(m?.id ?? ''));
+                const occB = textEncoder.encode(String(m?.occurrenceId ?? m?.id ?? ''));
+                const pos = m?.positions instanceof Float32Array ? m.positions : Float32Array.from(m?.positions || []);
+                const idx = m?.indices instanceof Uint32Array ? m.indices : Uint32Array.from(m?.indices || []);
+                const wm = m?.worldMatrix && m.worldMatrix.length === 16 ? m.worldMatrix : [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1];
+                const vc = Math.floor(pos.length / 3);
+                const ic = idx.length;
+                return { idB, occB, pos, idx, wm, cs: Number.isFinite(+m?.coordScale) ? +m.coordScale : 1, vc, ic, sz: 8 + idB.byteLength + occB.byteLength + 8 + 128 + 8 + vc * 12 + ic * 4 };
+            });
+            const aL = encSet(movingSet), bL = encSet(staticSet);
+            const exIds = (opts.excludedIds || []).map((s) => textEncoder.encode(String(s)));
+            const exPairs = (opts.excludedPairs || []).map((s) => textEncoder.encode(String(s)));
+            let sz = 4 + 24 + 32 + 16;
+            for (const m of aL) sz += m.sz;
+            for (const m of bL) sz += m.sz;
+            for (const b of exIds) sz += 4 + b.byteLength;
+            for (const b of exPairs) sz += 4 + b.byteLength;
+            const buf = new Uint8Array(sz);
+            const d = new DataView(buf.buffer);
+            let o = 0;
+            const wS = (b) => { d.setUint32(o, b.byteLength, true); o += 4; buf.set(b, o); o += b.byteLength; };
+            const w3 = (v) => { d.setFloat64(o, +v[0] || 0, true); o += 8; d.setFloat64(o, +v[1] || 0, true); o += 8; d.setFloat64(o, +v[2] || 0, true); o += 8; };
+            const wSet = (list) => {
+                d.setUint32(o, list.length >>> 0, true); o += 4;
+                for (const m of list) {
+                    wS(m.idB); wS(m.occB); d.setFloat64(o, m.cs, true); o += 8;
+                    for (let k = 0; k < 16; k++) { d.setFloat64(o, +m.wm[k] || 0, true); o += 8; }
+                    d.setUint32(o, m.vc >>> 0, true); o += 4;
+                    if (m.vc) { buf.set(new Uint8Array(m.pos.buffer, m.pos.byteOffset, m.vc * 12), o); o += m.vc * 12; }
+                    d.setUint32(o, m.ic >>> 0, true); o += 4;
+                    if (m.ic) { buf.set(new Uint8Array(m.idx.buffer, m.idx.byteOffset, m.ic * 4), o); o += m.ic * 4; }
+                }
+            };
+            buf[o++] = 0x43; buf[o++] = 0x4c; buf[o++] = 0x53; buf[o++] = 0x31;
+            w3(opts.direction || [1, 0, 0]);
+            d.setFloat64(o, Number.isFinite(+opts.travelMin) ? +opts.travelMin : 0, true); o += 8;
+            d.setFloat64(o, Number.isFinite(+opts.travelMax) ? +opts.travelMax : 0, true); o += 8;
+            d.setFloat64(o, Number.isFinite(+opts.clearanceMargin) ? +opts.clearanceMargin : 0, true); o += 8;
+            d.setFloat64(o, Number.isFinite(+opts.tolerance) ? +opts.tolerance : 1e-4, true); o += 8;
+            wSet(aL); wSet(bL);
+            d.setUint32(o, exIds.length >>> 0, true); o += 4; for (const b of exIds) wS(b);
+            d.setUint32(o, exPairs.length >>> 0, true); o += 4; for (const b of exPairs) wS(b);
+            const pIn = allocBytes(buf);
+            let bytes;
+            try {
+                const h = ex.frame_wasm_clearance_swept(pIn, buf.byteLength >>> 0);
+                if (!h) throw new Error(lastError());
+                bytes = takeBytesHandle(h);
+            } finally {
+                ex.frame_wasm_free(pIn);
+            }
+            const d2 = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+            if (bytes.byteLength < 13 || d2.getUint32(0, true) !== 0x4f534c43) throw new Error('Invalid CLSO response');
+            const ref = { o: 4 };
+            const r32 = () => { const v = d2.getUint32(ref.o, true); ref.o += 4; return v; };
+            const r64 = () => { const v = d2.getFloat64(ref.o, true); ref.o += 8; return v; };
+            const rStr = () => { const n = r32(); const s = n ? textDecoder.decode(bytes.subarray(ref.o, ref.o + n)) : ''; ref.o += n; return s; };
+            const rCt = () => {
+                const f = bytes[ref.o++];
+                return {
+                    hit: (f & 1) !== 0, intersecting: (f & 2) !== 0,
+                    travel: r64(), distance: r64(),
+                    pointA: [r64(), r64(), r64()], pointB: [r64(), r64(), r64()],
+                    fromId: rStr(), toId: rStr(), fromOccurrence: rStr(), toOccurrence: rStr(),
+                };
+            };
+            const fl = bytes[ref.o++];
+            return {
+                valid: (fl & 1) !== 0, clear: (fl & 2) !== 0,
+                pairsChecked: r32(), excludedPairs: r32(),
+                travelMin: r64(), travelMax: r64(), clearanceMargin: r64(),
+                firstContact: rCt(), minClearance: rCt(),
+            };
+        },
+
+        beltRoute(input = {}, buildMode = 0) {
+            const hasS = Array.isArray(input.startAttachment) && input.startAttachment.length >= 3;
+            const hasE = Array.isArray(input.endAttachment) && input.endAttachment.length >= 3;
+            const rollers = (input.rollers || []).map((rl) => ({
+                idB: textEncoder.encode(String(rl?.id ?? '')),
+                center: rl?.center || [0, 0, 0],
+                axis: rl?.axis || [0, 1, 0],
+                pitchRadius: +rl?.pitchRadius || 10,
+                side: rl?.side === 'back' ? 1 : 0,
+                wrapSign: Math.trunc(+rl?.wrapSign || 0),
+                twistAfterDeg: +rl?.twistAfterDeg || (+rl?.twistDeg || 0),
+            }));
+            let sz = 6 + (hasS ? 24 : 0) + (hasE ? 24 : 0) + 40 + 4;
+            for (const rl of rollers) sz += 4 + rl.idB.byteLength + 24 + 24 + 8 + 1 + 4 + 8;
+            const buf = new Uint8Array(sz);
+            const d = new DataView(buf.buffer);
+            let o = 0;
+            const wS = (b) => { d.setUint32(o, b.byteLength, true); o += 4; buf.set(b, o); o += b.byteLength; };
+            const w3 = (v) => { d.setFloat64(o, +v[0] || 0, true); o += 8; d.setFloat64(o, +v[1] || 0, true); o += 8; d.setFloat64(o, +v[2] || 0, true); o += 8; };
+            buf[o++] = 0x42; buf[o++] = 0x4c; buf[o++] = 0x54; buf[o++] = 0x31;
+            buf[o++] = (input.closed ? 1 : 0) | (hasS ? 2 : 0) | (hasE ? 4 : 0);
+            buf[o++] = buildMode & 255;
+            if (hasS) w3(input.startAttachment);
+            if (hasE) w3(input.endAttachment);
+            const sec = input.section || {};
+            d.setFloat64(o, Number.isFinite(+sec.width) ? +sec.width : 15, true); o += 8;
+            d.setFloat64(o, Number.isFinite(+sec.backingOffset) ? +sec.backingOffset : 1.38, true); o += 8;
+            d.setFloat64(o, Number.isFinite(+sec.tipOffset) ? +sec.tipOffset : 2.42, true); o += 8;
+            d.setFloat64(o, Number.isFinite(+input.initialTwistDeg) ? +input.initialTwistDeg : 0, true); o += 8;
+            d.setFloat64(o, Number.isFinite(+input.approxAngleDeg) ? +input.approxAngleDeg : 5, true); o += 8;
+            d.setUint32(o, rollers.length >>> 0, true); o += 4;
+            for (const rl of rollers) {
+                wS(rl.idB); w3(rl.center); w3(rl.axis);
+                d.setFloat64(o, rl.pitchRadius, true); o += 8;
+                buf[o++] = rl.side;
+                d.setInt32(o, rl.wrapSign | 0, true); o += 4;
+                d.setFloat64(o, rl.twistAfterDeg, true); o += 8;
+            }
+            const pIn = allocBytes(buf);
+            let bytes;
+            try {
+                const h = ex.frame_wasm_belt_route(pIn, buf.byteLength >>> 0);
+                if (!h) throw new Error(lastError());
+                bytes = takeBytesHandle(h);
+            } finally {
+                ex.frame_wasm_free(pIn);
+            }
+            const d2 = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+            if (bytes.byteLength < 13 || d2.getUint32(0, true) !== 0x4f544c42) throw new Error('Invalid BLTO response');
+            const ref = { o: 4 };
+            const r32 = () => { const v = d2.getUint32(ref.o, true); ref.o += 4; return v; };
+            const ri32 = () => { const v = d2.getInt32(ref.o, true); ref.o += 4; return v; };
+            const r64 = () => { const v = d2.getFloat64(ref.o, true); ref.o += 8; return v; };
+            const rStr = () => { const n = r32(); const s = n ? textDecoder.decode(bytes.subarray(ref.o, ref.o + n)) : ''; ref.o += n; return s; };
+            const fl = bytes[ref.o++];
+            const error = rStr();
+            const out = {
+                ok: (fl & 1) !== 0, closed: (fl & 2) !== 0, error,
+                pitchLengthMm: r64(), totalWrapDeg: r64(), totalArcMm: r64(), totalSpanMm: r64(),
+                section: { width: r64(), backingOffset: r64(), tipOffset: r64() },
+                rollers: [], spans: [], cage: null,
+            };
+            const rc = r32();
+            for (let i = 0; i < rc; i++) {
+                out.rollers.push({
+                    id: rStr(), center: [r64(), r64(), r64()], axis: [r64(), r64(), r64()],
+                    pitchRadius: r64(), side: bytes[ref.o++] === 1 ? 'back' : 'tooth', wrapSign: ri32(),
+                    entryPoint: [r64(), r64(), r64()], exitPoint: [r64(), r64(), r64()],
+                    entryRadial: [r64(), r64(), r64()], exitRadial: [r64(), r64(), r64()],
+                    wrapAngleDeg: r64(), arcLengthMm: r64(),
+                });
+            }
+            const sc = r32();
+            for (let i = 0; i < sc; i++) {
+                out.spans.push({
+                    fromId: rStr(), toId: rStr(),
+                    startPoint: [r64(), r64(), r64()], endPoint: [r64(), r64(), r64()],
+                    direction: [r64(), r64(), r64()], lengthMm: r64(), twistDeg: r64(),
+                    crossed: bytes[ref.o++] !== 0,
+                    startToothDir: [r64(), r64(), r64()], endToothDir: [r64(), r64(), r64()],
+                    startWidthDir: [r64(), r64(), r64()], endWidthDir: [r64(), r64(), r64()],
+                });
+            }
+            if (fl & 4) {
+                const c = readCageRecord(bytes, d2, ref);
+                const cc = r32();
+                if (cc > 0) {
+                    const fills = new Array(cc);
+                    for (let i = 0; i < cc; i++) {
+                        const gk = bytes[ref.o++], pf = bytes[ref.o++], lc = r32(), loops = new Array(lc);
+                        for (let j = 0; j < lc; j++) {
+                            const ec = r32(), lp = new Array(ec);
+                            for (let k = 0; k < ec; k++) {
+                                const ei = r32();
+                                lp[k] = { edge: c.sIds[ei], reversed: bytes[ref.o++] !== 0 };
+                            }
+                            loops[j] = lp;
+                        }
+                        fills[i] = { id: i + 1, planar: (pf & 2) !== 0, sides: loops[0] ? loops[0].length : 0, loops, grid: gk === 2 ? 'lathe' : gk === 1 ? 'sweep' : undefined };
+                    }
+                    c.cage.sourceCells = fills;
+                }
+                out.cage = c.cage;
+            }
+            return out;
+        },
+
+        stockAudit(sheet = {}) {
+            const sIdB = textEncoder.encode(String(sheet.id ?? ''));
+            const sNameB = textEncoder.encode(String(sheet.name ?? ''));
+            const prepRec = (data) => {
+                const r = encodeCageRecord(data || {});
+                r.version = data?.version || 4;
+                r.nextId = data?.next || data?.nextId || 1;
+                r.approxAngle = data?.approximation?.angle;
+                return r;
+            };
+            const sRec = prepRec(sheet.sheetCage);
+            const sWm = sheet.worldMatrix && sheet.worldMatrix.length === 16 ? sheet.worldMatrix : [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1];
+            const contours = (sheet.contours || []).map((c) => {
+                const idB = textEncoder.encode(String(c.id ?? ''));
+                const nameB = textEncoder.encode(String(c.name ?? ''));
+                const cids = (c.consumerIds || []).map((s) => textEncoder.encode(String(s)));
+                const rec = prepRec(c.cage);
+                const wm = c.worldMatrix && c.worldMatrix.length === 16 ? c.worldMatrix : [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1];
+                let csz = 8 + idB.byteLength + nameB.byteLength + 8 + 8 + 128 + rec.size;
+                for (const b of cids) csz += 4 + b.byteLength;
+                return { idB, nameB, cids, rec, wm, cs: Number.isFinite(+c.coordScale) ? +c.coordScale : 1, cc: (c.consumerCount ?? cids.length) >>> 0, csz };
+            });
+            let sz = 4 + 8 + sIdB.byteLength + sNameB.byteLength + 1 + 24 + 128 + sRec.size + 4;
+            for (const c of contours) sz += c.csz;
+            const buf = new Uint8Array(sz);
+            const d = new DataView(buf.buffer);
+            let o = 0;
+            const wS = (b) => { d.setUint32(o, b.byteLength, true); o += 4; buf.set(b, o); o += b.byteLength; };
+            buf[o++] = 0x53; buf[o++] = 0x54; buf[o++] = 0x4b; buf[o++] = 0x31;
+            wS(sIdB); wS(sNameB); buf[o++] = sheet.checkSheetEdge ? 1 : 0;
+            d.setFloat64(o, Number.isFinite(+sheet.coordScale) ? +sheet.coordScale : 1, true); o += 8;
+            d.setFloat64(o, Number.isFinite(+sheet.cutterAllowanceMm) ? +sheet.cutterAllowanceMm : 0, true); o += 8;
+            d.setFloat64(o, Number.isFinite(+sheet.edgeAllowanceMm) ? +sheet.edgeAllowanceMm : 0, true); o += 8;
+            for (let k = 0; k < 16; k++) { d.setFloat64(o, +sWm[k] || 0, true); o += 8; }
+            o = writeCageRecord(buf, d, o, sRec);
+            d.setUint32(o, contours.length >>> 0, true); o += 4;
+            for (const c of contours) {
+                wS(c.idB); wS(c.nameB); d.setFloat64(o, c.cs, true); o += 8;
+                d.setUint32(o, c.cc, true); o += 4;
+                d.setUint32(o, c.cids.length >>> 0, true); o += 4;
+                for (const b of c.cids) wS(b);
+                for (let k = 0; k < 16; k++) { d.setFloat64(o, +c.wm[k] || 0, true); o += 8; }
+                o = writeCageRecord(buf, d, o, c.rec);
+            }
+            const pIn = allocBytes(buf);
+            let bytes;
+            try {
+                const h = ex.frame_wasm_stock_audit(pIn, buf.byteLength >>> 0);
+                if (!h) throw new Error(lastError());
+                bytes = takeBytesHandle(h);
+            } finally {
+                ex.frame_wasm_free(pIn);
+            }
+            const d2 = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+            if (bytes.byteLength < 13 || d2.getUint32(0, true) !== 0x4f4b5453) throw new Error('Invalid STKO response');
+            const ref = { o: 4 };
+            const r32 = () => { const v = d2.getUint32(ref.o, true); ref.o += 4; return v; };
+            const r64 = () => { const v = d2.getFloat64(ref.o, true); ref.o += 8; return v; };
+            const rStr = () => { const n = r32(); const s = n ? textDecoder.decode(bytes.subarray(ref.o, ref.o + n)) : ''; ref.o += n; return s; };
+            const ok = bytes[ref.o++] !== 0;
+            const error = rStr(), id = rStr(), name = rStr();
+            const out = {
+                ok, error, id, name,
+                sheetAreaMm2: r64(), sheetWidthMm: r64(), sheetHeightMm: r64(),
+                installedAreaMm2: r64(), spareAreaMm2: r64(), totalUsedAreaMm2: r64(), wasteAreaMm2: r64(),
+                installedYieldPct: r64(), spareYieldPct: r64(), totalYieldPct: r64(),
+                installedCount: r32(), spareCount: r32(),
+                cutterAllowanceMm: r64(), edgeAllowanceMm: r64(), minContourGapMm: r64(),
+                contours: [], clearanceViolations: [],
+            };
+            const cc = r32();
+            for (let i = 0; i < cc; i++) {
+                const cid = rStr(), cname = rStr(), areaMm2 = r64(), perimeterMm = r64(), widthMm = r64(), heightMm = r64();
+                const minGapToPeerMm = r64(), minGapToEdgeMm = r64(), fl = bytes[ref.o++], consumerCount = r32(), cn = r32();
+                const consumerIds = [];
+                for (let j = 0; j < cn; j++) consumerIds.push(rStr());
+                out.contours.push({
+                    id: cid, name: cname, areaMm2, perimeterMm, widthMm, heightMm, minGapToPeerMm, minGapToEdgeMm,
+                    consumed: (fl & 1) !== 0, spare: (fl & 2) !== 0, outOfBounds: (fl & 4) !== 0, consumerCount, consumerIds,
+                });
+            }
+            const vc = r32();
+            for (let i = 0; i < vc; i++) {
+                out.clearanceViolations.push({
+                    kind: rStr(), idA: rStr(), nameA: rStr(), idB: rStr(), nameB: rStr(),
+                    gapMm: r64(), requiredMm: r64(), overlapping: bytes[ref.o++] !== 0,
+                    pointA: [r64(), r64(), r64()], pointB: [r64(), r64(), r64()],
+                });
+            }
+            return out;
+        },
+
         morphAnchor(p, center, preferred = []) {
             return morphHelpers.morphAnchor(ex, allocBytes, takeBytesHandle, p, center, preferred);
         },

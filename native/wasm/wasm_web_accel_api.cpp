@@ -1,5 +1,7 @@
 #include "frame_wasm_abi.hpp"
+#include "geometry/belt_routing.hpp"
 #include "geometry/cage_resolver.hpp"
+#include "geometry/clearance_kernel.hpp"
 #include "geometry/fast_patch_topology.hpp"
 #include "geometry/frame_parametric.hpp"
 #include "geometry/mesh_edit.hpp"
@@ -13,6 +15,7 @@
 #include "geometry/spline_outline_cage.hpp"
 #include "geometry/spline_primitives.hpp"
 #include "geometry/spline_sampling.hpp"
+#include "geometry/stock_audit.hpp"
 #include "geometry/surface_builder.hpp"
 #include "geometry/surface_recognition.hpp"
 #include "io/mesh_io.hpp"
@@ -30,6 +33,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #ifdef __EMSCRIPTEN__
@@ -3955,6 +3959,8 @@ struct WireBufReader {
     bool need(size_t n) const { return n <= len - pos; }
     bool u8v(uint8_t& v) { if (!need(1u)) return false; v = ptr[pos++]; return true; }
     bool u32v(uint32_t& v) { if (!need(4u)) return false; std::memcpy(&v, ptr + pos, 4u); pos += 4u; return true; }
+    bool i32v(int32_t& v) { if (!need(4u)) return false; std::memcpy(&v, ptr + pos, 4u); pos += 4u; return true; }
+    bool f32v(float& v) { if (!need(4u)) return false; std::memcpy(&v, ptr + pos, 4u); pos += 4u; return true; }
     bool f64v(double& v) { if (!need(8u)) return false; std::memcpy(&v, ptr + pos, 8u); pos += 8u; return true; }
     bool str(std::string& out) {
         uint32_t n = 0;
@@ -7179,5 +7185,357 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_validate(const uint8_t* inPtr, uint
     w.u32v(res.segments);
     w.u32v(res.sequences);
     w.u32v(res.approximationPoints);
+    return storeBytesResult(std::move(w.data));
+}
+
+// =============================================================================
+// Shared Clearance (Closest Points & Swept Travel), Belt Routing, Stock Audit
+// =============================================================================
+
+namespace {
+
+bool readClearanceMeshSet(WireBufReader& r, std::vector<frame::clearance::ClearanceMesh>& out) {
+    uint32_t count = 0u;
+    if (!r.u32v(count) || count > 200000u) return false;
+    out.clear();
+    out.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        std::string id, occId;
+        frame::Mat4d world = frame::Mat4d::identity();
+        double coordScale = 1.0;
+        uint32_t vCount = 0u, iCount = 0u;
+        if (!r.str(id) || !r.str(occId) || !r.f64v(coordScale)) return false;
+        for (int k = 0; k < 16; ++k) if (!r.f64v(world.m[k])) return false;
+        if (!r.u32v(vCount) || vCount > 20000000u) return false;
+        const size_t posBytes = static_cast<size_t>(vCount) * 3u * sizeof(float);
+        if (!r.need(posBytes)) return false;
+        std::vector<float> pos(static_cast<size_t>(vCount) * 3u);
+        if (posBytes > 0u) std::memcpy(pos.data(), r.ptr + r.pos, posBytes);
+        r.pos += posBytes;
+
+        if (!r.u32v(iCount) || iCount > 60000000u) return false;
+        const size_t idxBytes = static_cast<size_t>(iCount) * sizeof(uint32_t);
+        if (!r.need(idxBytes)) return false;
+        std::vector<uint32_t> idx(iCount);
+        if (idxBytes > 0u) std::memcpy(idx.data(), r.ptr + r.pos, idxBytes);
+        r.pos += idxBytes;
+
+        out.push_back(frame::clearance::buildClearanceMesh(
+            std::move(id), std::move(occId), pos.data(), vCount, idx.data(), iCount, world, coordScale));
+    }
+    return true;
+}
+
+bool readStringSet(WireBufReader& r, std::unordered_set<std::string>& out) {
+    uint32_t n = 0u;
+    if (!r.u32v(n) || n > 1000000u) return false;
+    out.clear();
+    out.reserve(n);
+    for (uint32_t i = 0; i < n; ++i) {
+        std::string s;
+        if (!r.str(s)) return false;
+        out.insert(std::move(s));
+    }
+    return true;
+}
+
+void writeVec3d(WireBufWriter& w, const frame::Vec3d& v) {
+    w.f64v(v.x); w.f64v(v.y); w.f64v(v.z);
+}
+
+bool readVec3d(WireBufReader& r, frame::Vec3d& v) {
+    return r.f64v(v.x) && r.f64v(v.y) && r.f64v(v.z);
+}
+
+void writeSweptContact(WireBufWriter& w, const frame::clearance::SweptContact& c) {
+    w.u8v((c.hit ? 1u : 0u) | (c.intersecting ? 2u : 0u));
+    w.f64v(c.travel);
+    w.f64v(c.distance);
+    writeVec3d(w, c.pointA);
+    writeVec3d(w, c.pointB);
+    w.str(c.fromId);
+    w.str(c.toId);
+    w.str(c.fromOccurrence);
+    w.str(c.toOccurrence);
+}
+
+void writeCageCellsOnly(WireBufWriter& w, const frame::SplineCageData& c) {
+    w.u32v(static_cast<uint32_t>(c.sourceCells.size()));
+    for (const auto& cell : c.sourceCells) {
+        w.u8v(cell.gridKind);
+        w.u8v((cell.hasPlanar ? 1u : 0u) | (cell.planar ? 2u : 0u));
+        w.u32v(static_cast<uint32_t>(cell.loops.size()));
+        for (const auto& lp : cell.loops) {
+            w.u32v(static_cast<uint32_t>(lp.size()));
+            for (const auto& ref : lp) {
+                w.u32v(ref.edge);
+                w.u8v(ref.reversed ? 1u : 0u);
+            }
+        }
+    }
+}
+
+} // namespace
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_clearance_closest(const uint8_t* inPtr, uint32_t inLen) {
+    setLastError("");
+    if (!inPtr || !readableRange(inPtr, inLen, 1u, 1u)) {
+        setLastError("Invalid clearanceClosest input");
+        return 0u;
+    }
+    WireBufReader r{inPtr, inLen, 0u};
+    if (!r.tag("CLC1")) { setLastError("Malformed CLC1 header"); return 0u; }
+    frame::Vec3d shiftA{};
+    std::vector<frame::clearance::ClearanceMesh> setA, setB;
+    std::unordered_set<std::string> excludedIds, excludedPairs;
+    if (!readVec3d(r, shiftA) ||
+        !readClearanceMeshSet(r, setA) ||
+        !readClearanceMeshSet(r, setB) ||
+        !readStringSet(r, excludedIds) ||
+        !readStringSet(r, excludedPairs)) {
+        setLastError("Malformed CLC1 payload");
+        return 0u;
+    }
+    uint32_t checked = 0u, excluded = 0u;
+    const auto res = frame::clearance::computeClosestPoints(
+        setA, setB, shiftA, &excludedIds, &excludedPairs, &checked, &excluded);
+
+    WireBufWriter w;
+    w.tag("CLCO");
+    w.u8v((res.valid ? 1u : 0u) | (res.intersecting ? 2u : 0u));
+    w.f64v(res.distance);
+    writeVec3d(w, res.pointA);
+    writeVec3d(w, res.pointB);
+    w.str(res.idA);
+    w.str(res.idB);
+    w.str(res.occurrenceA);
+    w.str(res.occurrenceB);
+    w.u32v(res.triA);
+    w.u32v(res.triB);
+    w.u32v(checked);
+    w.u32v(excluded);
+    return storeBytesResult(std::move(w.data));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_clearance_swept(const uint8_t* inPtr, uint32_t inLen) {
+    setLastError("");
+    if (!inPtr || !readableRange(inPtr, inLen, 1u, 1u)) {
+        setLastError("Invalid clearanceSwept input");
+        return 0u;
+    }
+    WireBufReader r{inPtr, inLen, 0u};
+    if (!r.tag("CLS1")) { setLastError("Malformed CLS1 header"); return 0u; }
+    frame::clearance::SweptClearanceOptions opts{};
+    std::vector<frame::clearance::ClearanceMesh> movingSet, staticSet;
+    if (!readVec3d(r, opts.direction) ||
+        !r.f64v(opts.travelMin) || !r.f64v(opts.travelMax) ||
+        !r.f64v(opts.clearanceMargin) || !r.f64v(opts.tolerance) ||
+        !readClearanceMeshSet(r, movingSet) ||
+        !readClearanceMeshSet(r, staticSet) ||
+        !readStringSet(r, opts.excludedIds) ||
+        !readStringSet(r, opts.excludedPairs)) {
+        setLastError("Malformed CLS1 payload");
+        return 0u;
+    }
+    const auto res = frame::clearance::computeSweptClearance(movingSet, staticSet, opts);
+
+    WireBufWriter w;
+    w.tag("CLSO");
+    w.u8v((res.valid ? 1u : 0u) | (res.clear ? 2u : 0u));
+    w.u32v(res.pairsChecked);
+    w.u32v(res.excludedPairs);
+    w.f64v(res.travelMin);
+    w.f64v(res.travelMax);
+    w.f64v(res.clearanceMargin);
+    writeSweptContact(w, res.firstContact);
+    writeSweptContact(w, res.minClearance);
+    return storeBytesResult(std::move(w.data));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_belt_route(const uint8_t* inPtr, uint32_t inLen) {
+    setLastError("");
+    if (!inPtr || !readableRange(inPtr, inLen, 1u, 1u)) {
+        setLastError("Invalid beltRoute input");
+        return 0u;
+    }
+    WireBufReader r{inPtr, inLen, 0u};
+    if (!r.tag("BLT1")) { setLastError("Malformed BLT1 header"); return 0u; }
+    uint8_t flags = 0u, buildMode = 0u;
+    frame::belt_routing::BeltRouteInput inp{};
+    if (!r.u8v(flags) || !r.u8v(buildMode)) { setLastError("Malformed BLT1 flags"); return 0u; }
+    inp.closed             = (flags & 1u) != 0u;
+    inp.hasStartAttachment = (flags & 2u) != 0u;
+    inp.hasEndAttachment   = (flags & 4u) != 0u;
+    if (inp.hasStartAttachment && !readVec3d(r, inp.startAttachment)) { setLastError("Malformed BLT1 start"); return 0u; }
+    if (inp.hasEndAttachment && !readVec3d(r, inp.endAttachment)) { setLastError("Malformed BLT1 end"); return 0u; }
+    if (!r.f64v(inp.section.width) || !r.f64v(inp.section.backingOffset) || !r.f64v(inp.section.tipOffset) ||
+        !r.f64v(inp.initialTwistDeg) || !r.f64v(inp.approxAngleDeg)) {
+        setLastError("Malformed BLT1 section");
+        return 0u;
+    }
+    uint32_t rCount = 0u;
+    if (!r.u32v(rCount) || rCount > 10000u) { setLastError("Malformed BLT1 roller count"); return 0u; }
+    inp.rollers.resize(rCount);
+    for (uint32_t i = 0; i < rCount; ++i) {
+        auto& rl = inp.rollers[i];
+        uint8_t side = 0u;
+        int32_t ws = 0;
+        if (!r.str(rl.id) || !readVec3d(r, rl.center) || !readVec3d(r, rl.axis) ||
+            !r.f64v(rl.pitchRadius) || !r.u8v(side) || !r.i32v(ws) || !r.f64v(rl.twistAfterDeg)) {
+            setLastError("Malformed BLT1 roller");
+            return 0u;
+        }
+        rl.side = (side == 1u) ? frame::belt_routing::BeltSide::Back : frame::belt_routing::BeltSide::Tooth;
+        rl.wrapSign = ws;
+    }
+
+    const auto res = frame::belt_routing::solveBeltRoute(inp);
+    frame::SplineCageData cage{};
+    bool hasCage = false;
+    if (res.ok && buildMode == 1u) {
+        hasCage = frame::belt_routing::buildBeltPitchSplineCage(res, inp.approxAngleDeg, cage);
+    } else if (res.ok && buildMode == 2u) {
+        hasCage = frame::belt_routing::buildBeltSurfaceCage(res, inp.approxAngleDeg, cage);
+    }
+
+    WireBufWriter w;
+    w.tag("BLTO");
+    w.u8v((res.ok ? 1u : 0u) | (res.closed ? 2u : 0u) | (hasCage ? 4u : 0u));
+    w.str(res.error);
+    w.f64v(res.pitchLengthMm);
+    w.f64v(res.totalWrapDeg);
+    w.f64v(res.totalArcMm);
+    w.f64v(res.totalSpanMm);
+    w.f64v(res.section.width);
+    w.f64v(res.section.backingOffset);
+    w.f64v(res.section.tipOffset);
+
+    w.u32v(static_cast<uint32_t>(res.rollers.size()));
+    for (const auto& rl : res.rollers) {
+        w.str(rl.id);
+        writeVec3d(w, rl.center);
+        writeVec3d(w, rl.axis);
+        w.f64v(rl.pitchRadius);
+        w.u8v(rl.side == frame::belt_routing::BeltSide::Back ? 1u : 0u);
+        w.i32v(rl.wrapSign);
+        writeVec3d(w, rl.entryPoint);
+        writeVec3d(w, rl.exitPoint);
+        writeVec3d(w, rl.entryRadial);
+        writeVec3d(w, rl.exitRadial);
+        w.f64v(rl.wrapAngleDeg);
+        w.f64v(rl.arcLengthMm);
+    }
+
+    w.u32v(static_cast<uint32_t>(res.spans.size()));
+    for (const auto& sp : res.spans) {
+        w.str(sp.fromId);
+        w.str(sp.toId);
+        writeVec3d(w, sp.startPoint);
+        writeVec3d(w, sp.endPoint);
+        writeVec3d(w, sp.direction);
+        w.f64v(sp.lengthMm);
+        w.f64v(sp.twistDeg);
+        w.u8v(sp.crossed ? 1u : 0u);
+        writeVec3d(w, sp.startToothDir);
+        writeVec3d(w, sp.endToothDir);
+        writeVec3d(w, sp.startWidthDir);
+        writeVec3d(w, sp.endWidthDir);
+    }
+
+    if (hasCage) {
+        writeCage(w, cage);
+        writeCageCellsOnly(w, cage);
+    }
+    return storeBytesResult(std::move(w.data));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_stock_audit(const uint8_t* inPtr, uint32_t inLen) {
+    setLastError("");
+    if (!inPtr || !readableRange(inPtr, inLen, 1u, 1u)) {
+        setLastError("Invalid stockAudit input");
+        return 0u;
+    }
+    WireBufReader r{inPtr, inLen, 0u};
+    if (!r.tag("STK1")) { setLastError("Malformed STK1 header"); return 0u; }
+    frame::stock_audit::StockSheetInput inp{};
+    uint8_t flags = 0u;
+    if (!r.str(inp.id) || !r.str(inp.name) || !r.u8v(flags) ||
+        !r.f64v(inp.coordScale) || !r.f64v(inp.cutterAllowanceMm) || !r.f64v(inp.edgeAllowanceMm)) {
+        setLastError("Malformed STK1 sheet header");
+        return 0u;
+    }
+    inp.checkSheetEdge = (flags & 1u) != 0u;
+    for (int k = 0; k < 16; ++k) if (!r.f64v(inp.worldMatrix.m[k])) { setLastError("Malformed STK1 matrix"); return 0u; }
+    if (!readCage(r, inp.sheetCage)) { setLastError("Malformed STK1 sheet cage"); return 0u; }
+
+    uint32_t cCount = 0u;
+    if (!r.u32v(cCount) || cCount > 100000u) { setLastError("Malformed STK1 contour count"); return 0u; }
+    inp.contours.resize(cCount);
+    for (uint32_t i = 0; i < cCount; ++i) {
+        auto& ci = inp.contours[i];
+        uint32_t cidCount = 0u;
+        if (!r.str(ci.id) || !r.str(ci.name) || !r.f64v(ci.coordScale) || !r.u32v(ci.consumerCount) || !r.u32v(cidCount)) {
+            setLastError("Malformed STK1 contour header");
+            return 0u;
+        }
+        ci.consumerIds.resize(cidCount);
+        for (uint32_t j = 0; j < cidCount; ++j) if (!r.str(ci.consumerIds[j])) return 0u;
+        for (int k = 0; k < 16; ++k) if (!r.f64v(ci.worldMatrix.m[k])) return 0u;
+        if (!readCage(r, ci.cage)) { setLastError("Malformed STK1 contour cage"); return 0u; }
+    }
+
+    const auto rep = frame::stock_audit::auditStockSheet(inp);
+
+    WireBufWriter w;
+    w.tag("STKO");
+    w.u8v(rep.ok ? 1u : 0u);
+    w.str(rep.error);
+    w.str(rep.id);
+    w.str(rep.name);
+    w.f64v(rep.sheetAreaMm2);
+    w.f64v(rep.sheetWidthMm);
+    w.f64v(rep.sheetHeightMm);
+    w.f64v(rep.installedAreaMm2);
+    w.f64v(rep.spareAreaMm2);
+    w.f64v(rep.totalUsedAreaMm2);
+    w.f64v(rep.wasteAreaMm2);
+    w.f64v(rep.installedYieldPct);
+    w.f64v(rep.spareYieldPct);
+    w.f64v(rep.totalYieldPct);
+    w.u32v(rep.installedCount);
+    w.u32v(rep.spareCount);
+    w.f64v(rep.cutterAllowanceMm);
+    w.f64v(rep.edgeAllowanceMm);
+    w.f64v(rep.minContourGapMm);
+
+    w.u32v(static_cast<uint32_t>(rep.contours.size()));
+    for (const auto& c : rep.contours) {
+        w.str(c.id);
+        w.str(c.name);
+        w.f64v(c.areaMm2);
+        w.f64v(c.perimeterMm);
+        w.f64v(c.widthMm);
+        w.f64v(c.heightMm);
+        w.f64v(c.minGapToPeerMm);
+        w.f64v(c.minGapToEdgeMm);
+        w.u8v((c.consumed ? 1u : 0u) | (c.spare ? 2u : 0u) | (c.outOfBounds ? 4u : 0u));
+        w.u32v(c.consumerCount);
+        w.u32v(static_cast<uint32_t>(c.consumerIds.size()));
+        for (const auto& cid : c.consumerIds) w.str(cid);
+    }
+
+    w.u32v(static_cast<uint32_t>(rep.clearanceViolations.size()));
+    for (const auto& v : rep.clearanceViolations) {
+        w.str(v.kind);
+        w.str(v.idA);
+        w.str(v.nameA);
+        w.str(v.idB);
+        w.str(v.nameB);
+        w.f64v(v.gapMm);
+        w.f64v(v.requiredMm);
+        w.u8v(v.overlapping ? 1u : 0u);
+        writeVec3d(w, v.pointA);
+        writeVec3d(w, v.pointB);
+    }
     return storeBytesResult(std::move(w.data));
 }

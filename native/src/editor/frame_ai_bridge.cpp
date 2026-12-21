@@ -348,7 +348,7 @@ bool isReadOnlyToolName(std::string_view name) {
            name == "plugins.describe" || name == "authorData.list" || name == "authorData.get" ||
            name == "authorData.inspect" || name == "programs.describe" || name == "programs.status" ||
            name == "programs.job" || name == "fields.list" || name == "fields.read" ||
-           name == "instance.files" || name == "collab.describe" || name == "collab.events" ||
+           name == "instance.files" || name == "stock.audit" || name == "collab.describe" || name == "collab.events" ||
            name == "collab.session.inspect" || name == "collab.request.status" || name == "collab.claim.list";
 }
 
@@ -969,7 +969,7 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
             << ",\"docRev\":" << scene.documentation().revision()
             << ",\"doc\":" << jsonEscape(scene.documentation().text())
             << ",\"entities\":[";
-        const u32 lim = std::min<u32>(scene.count(), 1024u);
+        const u32 lim = scene.count();
         for (u32 i = 0; i < lim; ++i) {
             if (i > 0) oss << ",";
             const Vec3d wp = scene.worldTransforms()[i].translationVec();
@@ -980,24 +980,39 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
                 << ",\"visible\":" << ((scene.flags()[i] & kEntityVisible) ? "true" : "false")
                 << ",\"enabled\":" << ((scene.flags()[i] & kEntityEnabled) ? "true" : "false")
                 << ",\"selected\":" << ((scene.flags()[i] & kEntitySelected) ? "true" : "false")
-                << ",\"pos\":[" << wp.x << "," << wp.y << "," << wp.z << "]}";
+                << ",\"pos\":[" << (wp.x * 1000.0) << "," << (wp.y * 1000.0) << "," << (wp.z * 1000.0) << "]}";
         }
         oss << "]}";
         return oss.str();
     }
 
-    auto executeValidatedBatch = [&](const JsonVal& listArr, bool stopOnError) -> std::string {
-        // Preflight direct schemas and reference dependencies before admission.
-        // Result-dependent/handler failures retain completed commands and their
-        // individual Undo entries, as documented; this is not an atomic batch.
+    auto executeValidatedBatch = [&](const JsonVal& listArr, bool stopOnError, bool atomic) -> std::string {
+        if (atomic && !stopOnError) {
+            return "{\"ok\":false,\"message\":\"atomic:true cannot be combined with continueOnError:true\",\"results\":[]}";
+        }
         std::unordered_map<std::string, size_t> aliases;
         for (size_t i = 0; i < listArr.aVal.size(); ++i) {
             std::string err;
             if (!preflightBatchCall(listArr.aVal[i], i, bus, scene, aliases, err)) {
                 return "{\"ok\":false,\"message\":" + jsonEscape(err) + ",\"results\":[]}";
             }
+            if (atomic) {
+                const JsonVal* tn = listArr.aVal[i].find("tool");
+                if (!tn) tn = listArr.aVal[i].find("name");
+                if (tn && tn->kind == JsonVal::Kind::String) {
+                    const std::string& nm = tn->sVal;
+                    if (nm == "scene.new" || nm == "scene.open" || nm == "edit.history" ||
+                        nm == "history.undo" || nm == "history.redo" || nm == "history.clear") {
+                        return "{\"ok\":false,\"message\":" + jsonEscape("Command is not allowed inside an atomic batch: " + nm) + ",\"results\":[]}";
+                    }
+                }
+            }
         }
+        SceneStore::AtomicBatchToken atomicTok{};
+        if (atomic) atomicTok = scene.beginAtomicBatch();
+
         bool allOk = true;
+        int failedIndex = -1;
         std::vector<CommandResult> prevResults;
         prevResults.reserve(listArr.aVal.size());
         JobSystem batchJobs(1);
@@ -1008,12 +1023,34 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
             const auto& c = listArr.aVal[i];
             CommandResult r = invokeToolFromJson(c, bus, scene, &prevResults, &aliases);
             scene.evaluateHierarchy(batchJobs);
-            if (!r.ok) allOk = false;
+            if (!r.ok) {
+                allOk = false;
+                if (failedIndex < 0) failedIndex = static_cast<int>(i);
+            }
             oss << serializeResult(r, scene);
             prevResults.push_back(std::move(r));
-            if (!prevResults.back().ok && stopOnError) break;
+            if (!prevResults.back().ok && (atomic || stopOnError)) break;
         }
-        oss << "],\"ok\":" << (allOk ? "true" : "false") << "}";
+        u32 completedCount = 0u;
+        for (const auto& r : prevResults) if (r.ok) ++completedCount;
+        bool rolledBack = false;
+        if (atomic) {
+            if (!allOk) {
+                scene.rollbackAtomicBatch(atomicTok);
+                scene.evaluateHierarchy(batchJobs);
+                rolledBack = true;
+                completedCount = 0u;
+            } else {
+                scene.commitAtomicBatch(atomicTok, "Atomic Batch");
+            }
+        }
+        oss << "],\"ok\":" << (allOk ? "true" : "false")
+            << ",\"completed\":" << completedCount;
+        if (atomic) {
+            oss << ",\"atomic\":true,\"rolledBack\":" << (rolledBack ? "true" : "false");
+            if (failedIndex >= 0) oss << ",\"failedIndex\":" << failedIndex;
+        }
+        oss << "}";
         return oss.str();
     };
 
@@ -1026,7 +1063,7 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
                 return "{\"ok\":false,\"message\":\"Missing required parameter 'commands' for tool 'api.batch'\"}";
             }
             for (const auto& [k, _] : aV->oVal) {
-                if (k != "commands" && k != "continueOnError") {
+                if (k != "commands" && k != "continueOnError" && k != "atomic") {
                     return "{\"ok\":false,\"message\":" + jsonEscape("Unknown parameter '" + k + "' for tool 'api.batch'") + "}";
                 }
             }
@@ -1038,8 +1075,13 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
             if (contV && contV->kind != JsonVal::Kind::Bool) {
                 return "{\"ok\":false,\"message\":\"Parameter 'continueOnError' must be boolean\"}";
             }
+            const JsonVal* atomV = aV->find("atomic");
+            if (atomV && atomV->kind != JsonVal::Kind::Bool) {
+                return "{\"ok\":false,\"message\":\"Parameter 'atomic' must be boolean\"}";
+            }
             const bool stopOnError = (!contV || !contV->bVal);
-            return executeValidatedBatch(*cmdsV, stopOnError);
+            const bool atomic = (atomV && atomV->bVal);
+            return executeValidatedBatch(*cmdsV, stopOnError, atomic);
         }
         return serializeResult(invokeToolFromJson(root, bus, scene, nullptr), scene);
     }
@@ -1053,14 +1095,18 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
         bool stopOnError = true;
         const JsonVal* contV = root.find("continueOnError");
         const JsonVal* stopV = root.find("stopOnError");
-        if ((contV && contV->kind != JsonVal::Kind::Bool) || (stopV && stopV->kind != JsonVal::Kind::Bool))
-            return "{\"ok\":false,\"message\":\"Batch continuation flags must be boolean\",\"results\":[]}";
+        const JsonVal* atomV = root.find("atomic");
+        if ((contV && contV->kind != JsonVal::Kind::Bool) ||
+            (stopV && stopV->kind != JsonVal::Kind::Bool) ||
+            (atomV && atomV->kind != JsonVal::Kind::Bool))
+            return "{\"ok\":false,\"message\":\"Batch flags must be boolean\",\"results\":[]}";
         if (contV) {
             stopOnError = !contV->bVal;
         } else if (stopV) {
             stopOnError = stopV->bVal;
         }
-        return executeValidatedBatch(*callsV, stopOnError);
+        const bool atomic = (atomV && atomV->bVal);
+        return executeValidatedBatch(*callsV, stopOnError, atomic);
     }
 
     return "{\"ok\":false,\"message\":" + jsonEscape("Unsupported op: " + op) + "}";

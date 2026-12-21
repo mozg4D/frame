@@ -2697,6 +2697,22 @@ bool importHashToSceneImpl(const HashDocument& doc,
                     }
                 }
             }
+            if (const FrameValue* nsVal = obj.parameters->findKey("namedSurfaces"); nsVal && nsVal->kind == FrameValue::Kind::Object) {
+                std::vector<NamedSurfaceDef> defs;
+                for (const auto& [sName, sObj] : nsVal->objectVal) {
+                    if (sName.empty() || sObj.kind != FrameValue::Kind::Object) continue;
+                    NamedSurfaceDef def{};
+                    def.name = sName;
+                    if (const FrameValue* cArr = sObj.findKey("cells"); cArr && cArr->kind == FrameValue::Kind::Array) {
+                        for (const auto& c : cArr->arrayVal) def.cellIndices.push_back(static_cast<u32>(std::max<i64>(0, std::llround(c.asNumber(0.0)))));
+                    }
+                    if (const FrameValue* kArr = sObj.findKey("cellKeys"); kArr && kArr->kind == FrameValue::Kind::Array) {
+                        for (const auto& k : kArr->arrayVal) if (k.kind == FrameValue::Kind::String) def.cellKeys.push_back(k.strVal);
+                    }
+                    defs.push_back(std::move(def));
+                }
+                if (!defs.empty()) scene.setNamedSurfaces(eid, std::move(defs));
+            }
             if (const FrameValue* cmVal = obj.parameters->findKey("cellMasks"); cmVal && cmVal->kind == FrameValue::Kind::Array) {
                 std::vector<MaterialFaceTag> mTags;
                 if (const auto* existing = scene.materialTags(eid)) mTags = *existing;
@@ -2704,8 +2720,7 @@ bool importHashToSceneImpl(const HashDocument& doc,
                 for (const auto& entry : cmVal->arrayVal) {
                     if (entry.kind != FrameValue::Kind::Object) continue;
                     const FrameValue* mHex = entry.findKey("material");
-                    const FrameValue* cells = entry.findKey("cells");
-                    if (!mHex || mHex->kind != FrameValue::Kind::String || !cells || cells->kind != FrameValue::Kind::Array) continue;
+                    if (!mHex || mHex->kind != FrameValue::Kind::String) continue;
                     auto mg = Guid128::fromHex(mHex->strVal);
                     if (!mg) continue;
                     auto mit = matIdByGuid.find(*mg);
@@ -2721,8 +2736,19 @@ bool importHashToSceneImpl(const HashDocument& doc,
                     MaterialFaceTag tag{};
                     tag.tagUid = explicitTagUid;
                     tag.materialId = mit->second;
-                    for (const auto& c : cells->arrayVal) tag.cellIndices.push_back(static_cast<u32>(std::max<i64>(0, std::llround(c.asNumber(0.0)))));
-                    if (!tag.cellIndices.empty()) {
+                    if (const FrameValue* cells = entry.findKey("cells"); cells && cells->kind == FrameValue::Kind::Array) {
+                        for (const auto& c : cells->arrayVal) tag.cellIndices.push_back(static_cast<u32>(std::max<i64>(0, std::llround(c.asNumber(0.0)))));
+                    }
+                    if (const FrameValue* cks = entry.findKey("cellKeys"); cks && cks->kind == FrameValue::Kind::Array) {
+                        for (const auto& k : cks->arrayVal) if (k.kind == FrameValue::Kind::String) tag.cellKeys.push_back(k.strVal);
+                    }
+                    if (const FrameValue* sv = entry.findKey("surface"); sv && sv->kind == FrameValue::Kind::String) {
+                        tag.surfaceName = sv->strVal;
+                    }
+                    if (const FrameValue* svs = entry.findKey("surfaces"); svs && svs->kind == FrameValue::Kind::Array) {
+                        for (const auto& s : svs->arrayVal) if (s.kind == FrameValue::Kind::String) tag.surfaceNames.push_back(s.strVal);
+                    }
+                    if (!tag.cellIndices.empty() || !tag.cellKeys.empty() || !tag.surfaceName.empty() || !tag.surfaceNames.empty()) {
                         size_t matchedIdx = mTags.size();
                         if (explicitTagUid.isValid()) {
                             for (size_t ti = 0; ti < mTags.size(); ++ti) {
@@ -2740,7 +2766,10 @@ bool importHashToSceneImpl(const HashDocument& doc,
                             }
                         }
                         if (matchedIdx < mTags.size()) {
-                            mTags[matchedIdx].cellIndices = std::move(tag.cellIndices);
+                            mTags[matchedIdx].cellIndices  = std::move(tag.cellIndices);
+                            mTags[matchedIdx].cellKeys     = std::move(tag.cellKeys);
+                            mTags[matchedIdx].surfaceName  = std::move(tag.surfaceName);
+                            mTags[matchedIdx].surfaceNames = std::move(tag.surfaceNames);
                             if (cellOnly) {
                                 mTags[matchedIdx].faceIndices.clear();
                                 mTags[matchedIdx].authoredFaceMaskBytes = 0u;
@@ -4442,17 +4471,49 @@ bool exportSceneToHash(const SceneStore& scene,
                 }
                 objParams.objectVal.push_back({"patchUV", std::move(puv)});
             }
+            if (const auto* nSurfs = scene.namedSurfaces(eids[i]); nSurfs && !nSurfs->empty()) {
+                FrameValue nsObj{}; nsObj.kind = FrameValue::Kind::Object;
+                for (const auto& def : *nSurfs) {
+                    FrameValue so{}; so.kind = FrameValue::Kind::Object;
+                    if (!def.cellIndices.empty()) {
+                        FrameValue cArr{}; cArr.kind = FrameValue::Kind::Array;
+                        for (u32 ci : def.cellIndices) cArr.arrayVal.push_back(makeDbl(static_cast<f64>(ci)));
+                        so.objectVal.push_back({"cells", std::move(cArr)});
+                    }
+                    if (!def.cellKeys.empty()) {
+                        FrameValue kArr{}; kArr.kind = FrameValue::Kind::Array;
+                        for (const auto& k : def.cellKeys) kArr.arrayVal.push_back(makeStr(k));
+                        so.objectVal.push_back({"cellKeys", std::move(kArr)});
+                    }
+                    nsObj.objectVal.push_back({def.name, std::move(so)});
+                }
+                objParams.objectVal.push_back({"namedSurfaces", std::move(nsObj)});
+            }
             if (const auto* mTags = scene.materialTags(eids[i]); mTags && !mTags->empty()) {
                 FrameValue cmArr{}; cmArr.kind = FrameValue::Kind::Array;
                 for (const auto& mt : *mTags) {
-                    if (mt.cellIndices.empty() || mt.materialId >= sceneMats.size()) continue;
+                    const bool hasPersist = !mt.cellIndices.empty() || !mt.cellKeys.empty() || !mt.surfaceName.empty() || !mt.surfaceNames.empty();
+                    if (!hasPersist || mt.materialId >= sceneMats.size()) continue;
                     FrameValue entry{}; entry.kind = FrameValue::Kind::Object;
                     entry.objectVal.push_back({"material", makeStr(sceneMats[mt.materialId].uid.toHex())});
                     if (mt.tagUid.isValid()) entry.objectVal.push_back({"tagUid", makeStr(mt.tagUid.toHex())});
                     if (mt.faceIndices.empty() && mt.authoredFaceMaskBytes == 0u) entry.objectVal.push_back({"cellOnly", makeBool(true)});
-                    FrameValue cArr{}; cArr.kind = FrameValue::Kind::Array;
-                    for (u32 ci : mt.cellIndices) cArr.arrayVal.push_back(makeDbl(static_cast<f64>(ci)));
-                    entry.objectVal.push_back({"cells", std::move(cArr)});
+                    if (!mt.surfaceName.empty()) entry.objectVal.push_back({"surface", makeStr(mt.surfaceName)});
+                    if (!mt.surfaceNames.empty()) {
+                        FrameValue sArr{}; sArr.kind = FrameValue::Kind::Array;
+                        for (const auto& sn : mt.surfaceNames) sArr.arrayVal.push_back(makeStr(sn));
+                        entry.objectVal.push_back({"surfaces", std::move(sArr)});
+                    }
+                    if (!mt.cellIndices.empty()) {
+                        FrameValue cArr{}; cArr.kind = FrameValue::Kind::Array;
+                        for (u32 ci : mt.cellIndices) cArr.arrayVal.push_back(makeDbl(static_cast<f64>(ci)));
+                        entry.objectVal.push_back({"cells", std::move(cArr)});
+                    }
+                    if (!mt.cellKeys.empty()) {
+                        FrameValue kArr{}; kArr.kind = FrameValue::Kind::Array;
+                        for (const auto& ck : mt.cellKeys) kArr.arrayVal.push_back(makeStr(ck));
+                        entry.objectVal.push_back({"cellKeys", std::move(kArr)});
+                    }
                     cmArr.arrayVal.push_back(std::move(entry));
                 }
                 if (!cmArr.arrayVal.empty()) objParams.objectVal.push_back({"cellMasks", std::move(cmArr)});
@@ -5189,7 +5250,7 @@ bool exportSceneToHash(const SceneStore& scene,
             size_t lastUnmasked = tags->size();
             for (size_t t = 0; t < tags->size(); ++t) {
                 const auto& tag = (*tags)[t];
-                if (tag.materialId < sceneMats.size() && tag.faceIndices.empty() && tag.cellIndices.empty() && tag.authoredFaceMaskBytes == 0u) lastUnmasked = t;
+                if (tag.materialId < sceneMats.size() && SceneStore::isUnmaskedMaterialTag(tag)) lastUnmasked = t;
             }
             if (lastUnmasked == tags->size() && base.isValid()) {
                 const Guid128 uid = makeUniqueTagUid(oid, base, 0x5441474D41544552ull, 0xA5A55A5Au);
@@ -5199,7 +5260,7 @@ bool exportSceneToHash(const SceneStore& scene,
             for (size_t t = 0; t < tags->size(); ++t) {
                 const auto& tag = (*tags)[t];
                 if (tag.materialId >= sceneMats.size()) continue;
-                const bool unmasked = tag.faceIndices.empty() && tag.cellIndices.empty() && tag.authoredFaceMaskBytes == 0u;
+                const bool unmasked = SceneStore::isUnmaskedMaterialTag(tag);
                 if (unmasked && !base.isValid()) continue; // An explicit material removal must remain removed.
                 const Guid128 material = t == lastUnmasked && base.isValid() ? base : sceneMats[tag.materialId].uid;
                 const Guid128 uid = tag.tagUid.isValid() && usedTagUids.insert(tag.tagUid).second
@@ -5207,8 +5268,11 @@ bool exportSceneToHash(const SceneStore& scene,
                 tagList.push_back(uid);
                 addIds(address(uid, K::material), std::span<const Guid128>(&material, 1));
                 std::vector<u32> faces = tag.faceIndices;
-                if (faces.empty() && !tag.cellIndices.empty() && sourceMesh && sourceMesh->triCellIds.size() == sourceMesh->indices.size() / 3u) {
-                    const std::unordered_set<u32> cells(tag.cellIndices.begin(), tag.cellIndices.end());
+                const bool hasPersistent = !tag.cellIndices.empty() || !tag.cellKeys.empty() || !tag.surfaceName.empty() || !tag.surfaceNames.empty();
+                if (faces.empty() && hasPersistent && sourceMesh && sourceMesh->triCellIds.size() == sourceMesh->indices.size() / 3u) {
+                    std::vector<u32> resolvedCells;
+                    scene.resolveMaterialTagCells(eids[i], tag, resolvedCells);
+                    const std::unordered_set<u32> cells(resolvedCells.begin(), resolvedCells.end());
                     for (u32 f = 0; f < sourceMesh->triCellIds.size(); ++f) if (cells.contains(sourceMesh->triCellIds[f])) faces.push_back(f);
                 }
                 if (!faces.empty() || tag.authoredFaceMaskBytes != 0u) {

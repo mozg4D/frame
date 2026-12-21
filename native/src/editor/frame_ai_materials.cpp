@@ -23,9 +23,10 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
         });
 
     bus.registerCommand(
-        {"material.assign", "Assign a material to an entity (or face/cell mask) with Undo",
+        {"material.assign", "Assign a material to an entity, explicit triangle faces, persistent patch cells (index or edge-key), named surfaces, or current selection (1 Undo)",
          {{"id", ArgType::EntityId, true}, {"material", ArgType::String, true},
-          {"selection", ArgType::Bool, false}, {"faces", ArgType::Any, false}}},
+          {"selection", ArgType::Bool, false}, {"faces", ArgType::Any, false},
+          {"cells", ArgType::Any, false}, {"surface", ArgType::String, false}, {"surfaces", ArgType::Any, false}}},
         [&scene, meshes, state, parseStrictJsonIntArray](const CommandArgs& args) -> CommandResult {
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
@@ -35,9 +36,16 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 return {false, "Material not found"};
             }
             const bool useSel = CommandBus::getArg<bool>(args, "selection") ? *CommandBus::getArg<bool>(args, "selection") : false;
-            const std::string* facesStr = CommandBus::getArg<std::string>(args, "faces");
-            const bool hasFacesArg = (facesStr != nullptr);
-            if (!useSel && !hasFacesArg) {
+            const std::string* facesStr    = CommandBus::getArg<std::string>(args, "faces");
+            const std::string* cellsStr    = CommandBus::getArg<std::string>(args, "cells");
+            const std::string* surfaceStr  = CommandBus::getArg<std::string>(args, "surface");
+            const std::string* surfacesStr = CommandBus::getArg<std::string>(args, "surfaces");
+            const bool hasFaces    = (facesStr != nullptr);
+            const bool hasCells    = (cellsStr != nullptr);
+            const bool hasSurfaces = ((surfaceStr && !surfaceStr->empty()) || surfacesStr != nullptr);
+            const int modeCount = (useSel ? 1 : 0) + (hasFaces ? 1 : 0) + (hasCells ? 1 : 0) + (hasSurfaces ? 1 : 0);
+            if (modeCount > 1) return {false, "Choose at most one of selection, faces, cells, or surface/surfaces"};
+            if (modeCount == 0) {
                 scene.setEntityMaterialWithUndo(std::span<const EntityId>(&id, 1), matId);
                 return {true, "Assigned material", id};
             }
@@ -45,10 +53,15 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
             const u32 slot = scene.toDense(id);
             const u32 mi = scene.meshIndices()[slot];
             const size_t triCount = (meshes && mi < meshes->size()) ? ((*meshes)[mi].indices.size() / 3u) : 0u;
+            const std::vector<std::string> entityCellKeys = scene.patchCellKeysForEntity(id);
 
             std::vector<u32> maskFaces;
             std::vector<u32> maskCells;
-            if (hasFacesArg) {
+            std::vector<std::string> maskCellKeys;
+            std::string surfSingle;
+            std::vector<std::string> surfList;
+
+            if (hasFaces) {
                 std::string_view sv = *facesStr;
                 while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) sv.remove_prefix(1);
                 while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) sv.remove_suffix(1);
@@ -59,22 +72,71 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 }
                 std::unordered_set<u32> seen;
                 for (i64 fi : rawFaces) {
-                    if (fi < 0 || static_cast<size_t>(fi) >= triCount) {
-                        return {false, "Face index out of range"};
-                    }
+                    if (fi < 0 || static_cast<size_t>(fi) >= triCount) return {false, "Face index out of range"};
                     const u32 ufi = static_cast<u32>(fi);
                     if (seen.insert(ufi).second) maskFaces.push_back(ufi);
                 }
                 std::sort(maskFaces.begin(), maskFaces.end());
+            } else if (hasCells) {
+                MiniJson cj{};
+                if (!parseMiniJsonValue(*cellsStr, cj) || cj.kind != MiniJson::Kind::Array || cj.arr.empty()) {
+                    return {false, "cells must be a non-empty array of cell indices or canonical cell keys"};
+                }
+                std::unordered_map<std::string, u32> keyMap;
+                for (u32 k = 0; k < static_cast<u32>(entityCellKeys.size()); ++k) {
+                    if (!entityCellKeys[k].empty()) keyMap.emplace(entityCellKeys[k], k);
+                }
+                std::unordered_set<u32> seen;
+                for (const auto& el : cj.arr) {
+                    if (el.kind == MiniJson::Kind::Number && std::isfinite(el.nVal) && std::trunc(el.nVal) == el.nVal) {
+                        const i64 ci = static_cast<i64>(el.nVal);
+                        if (ci < 0 || static_cast<size_t>(ci) >= entityCellKeys.size()) return {false, "Patch cell index out of range"};
+                        const u32 uci = static_cast<u32>(ci);
+                        if (seen.insert(uci).second) {
+                            maskCells.push_back(uci);
+                            if (!entityCellKeys[uci].empty()) maskCellKeys.push_back(entityCellKeys[uci]);
+                        }
+                    } else if (el.kind == MiniJson::Kind::String && !el.sVal.empty()) {
+                        auto kit = keyMap.find(el.sVal);
+                        if (kit == keyMap.end()) return {false, "Unknown patch cell key: " + el.sVal};
+                        if (seen.insert(kit->second).second) {
+                            maskCells.push_back(kit->second);
+                            maskCellKeys.push_back(el.sVal);
+                        }
+                    } else {
+                        return {false, "cells elements must be integer cell indices or edge-key strings"};
+                    }
+                }
+                std::sort(maskCells.begin(), maskCells.end());
+            } else if (hasSurfaces) {
+                const auto* defs = scene.namedSurfaces(id);
+                auto hasDef = [&](const std::string& name) -> bool {
+                    if (!defs) return false;
+                    for (const auto& d : *defs) if (d.name == name) return true;
+                    return false;
+                };
+                if (surfaceStr && !surfaceStr->empty()) {
+                    if (!hasDef(*surfaceStr)) return {false, "Named surface not found: " + *surfaceStr};
+                    surfSingle = *surfaceStr;
+                }
+                if (surfacesStr) {
+                    MiniJson sj{};
+                    if (!parseMiniJsonValue(*surfacesStr, sj) || sj.kind != MiniJson::Kind::Array || sj.arr.empty()) {
+                        return {false, "surfaces must be a non-empty array of named surface strings"};
+                    }
+                    for (const auto& el : sj.arr) {
+                        if (el.kind != MiniJson::Kind::String || el.sVal.empty()) return {false, "surfaces elements must be non-empty strings"};
+                        if (!hasDef(el.sVal)) return {false, "Named surface not found: " + el.sVal};
+                        if (std::find(surfList.begin(), surfList.end(), el.sVal) == surfList.end()) surfList.push_back(el.sVal);
+                    }
+                    if (surfList.size() == 1u && surfSingle.empty()) {
+                        surfSingle = surfList[0];
+                        surfList.clear();
+                    }
+                }
             } else {
                 if (scene.selectedEntity() != id || state->selectedComponents.empty()) {
                     return {false, "No selected faces or cells on target entity"};
-                }
-                const SplineNodeData* sd = scene.splineData(id);
-                if (!sd && scene.kinds()[slot] == EntityKind::SplinePatch) {
-                    for (EntityId ch : scene.childrenOf(id)) {
-                        if (const auto* chSd = scene.splineData(ch); chSd && !chSd->cage.sourceCells.empty()) { sd = chSd; break; }
-                    }
                 }
                 bool anyCell = false, anyFace = false;
                 std::unordered_set<u32> seen;
@@ -84,11 +146,14 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                         const std::string numStr = ck.substr(5);
                         char* ep = nullptr;
                         const long ci = std::strtol(numStr.c_str(), &ep, 10);
-                        const size_t cellLimit = sd ? sd->cage.sourceCells.size() : 0u;
-                        if (numStr.empty() || !ep || *ep != '\0' || ci < 0 || static_cast<size_t>(ci) >= cellLimit) {
+                        if (numStr.empty() || !ep || *ep != '\0' || ci < 0 || static_cast<size_t>(ci) >= entityCellKeys.size()) {
                             return {false, "Selected cell index out of range"};
                         }
-                        if (seen.insert(static_cast<u32>(ci)).second) maskCells.push_back(static_cast<u32>(ci));
+                        const u32 uci = static_cast<u32>(ci);
+                        if (seen.insert(uci).second) {
+                            maskCells.push_back(uci);
+                            if (!entityCellKeys[uci].empty()) maskCellKeys.push_back(entityCellKeys[uci]);
+                        }
                     } else {
                         anyFace = true;
                         char* ep = nullptr;
@@ -111,10 +176,7 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
             const u32 baseMat = scene.materialIds()[slot];
             bool hasUnmasked = false;
             for (const auto& t : afterTags) {
-                if (t.faceIndices.empty() && t.cellIndices.empty() && t.authoredFaceMaskBytes == 0u) {
-                    hasUnmasked = true;
-                    break;
-                }
+                if (SceneStore::isUnmaskedMaterialTag(t)) { hasUnmasked = true; break; }
             }
             if (!hasUnmasked && baseMat != kInvalidU32 && baseMat < scene.materials().size()) {
                 MaterialFaceTag baseTag{};
@@ -123,10 +185,13 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 afterTags.insert(afterTags.begin(), std::move(baseTag));
             }
             MaterialFaceTag newTag{};
-            newTag.tagUid      = scene.allocateFreshGuid();
-            newTag.materialId  = matId;
-            newTag.faceIndices = std::move(maskFaces);
-            newTag.cellIndices = std::move(maskCells);
+            newTag.tagUid       = scene.allocateFreshGuid();
+            newTag.materialId   = matId;
+            newTag.faceIndices  = std::move(maskFaces);
+            newTag.cellIndices  = std::move(maskCells);
+            newTag.cellKeys     = std::move(maskCellKeys);
+            newTag.surfaceName  = std::move(surfSingle);
+            newTag.surfaceNames = std::move(surfList);
             if (!newTag.faceIndices.empty() && triCount > 0u) {
                 newTag.authoredFaceMaskBytes = static_cast<u32>((triCount + 7u) / 8u);
             }
@@ -148,11 +213,256 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
 
             applyTags(afterTags);
             HistoryCustomOp op{};
-            op.approxBytes = sizeof(MaterialFaceTag) * (beforeTags.size() + afterTags.size()) + 256u;
+            op.approxBytes = sizeof(MaterialFaceTag) * (beforeTags.size() + afterTags.size()) + 512u;
             op.undoFn = [applyTags, b = std::move(beforeTags)]() { applyTags(b); };
             op.redoFn = [applyTags, a = std::move(afterTags)]() { applyTags(a); };
             scene.commitHistory(HistoryEntry{"Assign Material Mask", {std::move(op)}});
             return {true, "Assigned masked material", id};
+        });
+
+    bus.registerCommand(
+        {"material.surfaces", "List, define, delete, or validate persistent named patch surfaces (stored by canonical cell edge-key signatures across tessellation rebuilds and HASH save/open)",
+         {{"id", ArgType::EntityId, true}, {"action", ArgType::String, false},
+          {"name", ArgType::String, false}, {"cells", ArgType::Any, false}, {"selection", ArgType::Bool, false}}},
+        [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
+            const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
+            if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
+            const std::string action = CommandBus::getArg<std::string>(args, "action") ? *CommandBus::getArg<std::string>(args, "action") : "list";
+            if (action != "list" && action != "set" && action != "delete" && action != "validate") {
+                return {false, "action must be list, set, delete or validate"};
+            }
+            const u32 sl = scene.toDense(id);
+            const std::string hashHex = scene.guids()[sl].toHex();
+            const std::vector<std::string> cellKeys = scene.patchCellKeysForEntity(id);
+            const u32 mi = scene.meshIndices()[sl];
+            const CanonicalMesh* cm = (meshes && mi < meshes->size()) ? &(*meshes)[mi] : nullptr;
+
+            auto emitList = [&]() -> std::string {
+                std::ostringstream oss;
+                oss << "{\"id\":" << jsonEscapeStr(hashHex)
+                    << ",\"cellCount\":" << cellKeys.size()
+                    << ",\"cells\":[";
+                for (size_t ci = 0; ci < cellKeys.size(); ++ci) {
+                    if (ci > 0u) oss << ",";
+                    u32 triFirst = 0u, triCnt = 0u;
+                    if (cm && !cm->triCellIds.empty()) {
+                        bool started = false;
+                        for (u32 ti = 0; ti < static_cast<u32>(cm->triCellIds.size()); ++ti) {
+                            if (cm->triCellIds[ti] == static_cast<u32>(ci)) {
+                                if (!started) { triFirst = ti; started = true; }
+                                ++triCnt;
+                            }
+                        }
+                    }
+                    oss << "{\"index\":" << ci << ",\"key\":" << jsonEscapeStr(cellKeys[ci])
+                        << ",\"triStart\":" << triFirst << ",\"triCount\":" << triCnt << "}";
+                }
+                oss << "],\"surfaces\":[";
+                if (const auto* defs = scene.namedSurfaces(id)) {
+                    std::unordered_set<std::string> keySet(cellKeys.begin(), cellKeys.end());
+                    auto stripPrefix = [](const std::string& rk) -> std::string {
+                        std::string stripped;
+                        size_t pos = 0;
+                        while (pos <= rk.size()) {
+                            size_t comma = rk.find(',', pos);
+                            std::string_view tok = (comma == std::string::npos) ? std::string_view(rk).substr(pos)
+                                                                                : std::string_view(rk).substr(pos, comma - pos);
+                            if (size_t bar = tok.find('|'); bar != std::string_view::npos) tok = tok.substr(bar + 1u);
+                            if (!stripped.empty()) stripped.push_back(',');
+                            stripped.append(tok);
+                            if (comma == std::string::npos) break;
+                            pos = comma + 1u;
+                        }
+                        return stripped;
+                    };
+                    for (size_t si = 0; si < defs->size(); ++si) {
+                        if (si > 0u) oss << ",";
+                        const auto& d = (*defs)[si];
+                        std::vector<std::string> unres;
+                        u32 resCount = 0u;
+                        if (!d.cellKeys.empty() && !cellKeys.empty()) {
+                            for (const auto& k : d.cellKeys) {
+                                if (keySet.contains(k) || keySet.contains(stripPrefix(k))) ++resCount;
+                                else unres.push_back(k);
+                            }
+                        } else {
+                            for (u32 ci : d.cellIndices) {
+                                if (ci < cellKeys.size()) ++resCount;
+                            }
+                        }
+                        oss << "{\"name\":" << jsonEscapeStr(d.name) << ",\"cells\":[";
+                        for (size_t k = 0; k < d.cellIndices.size(); ++k) { if (k > 0u) oss << ","; oss << d.cellIndices[k]; }
+                        oss << "],\"cellKeys\":[";
+                        for (size_t k = 0; k < d.cellKeys.size(); ++k) { if (k > 0u) oss << ","; oss << jsonEscapeStr(d.cellKeys[k]); }
+                        oss << "],\"resolvedCount\":" << resCount << ",\"unresolvedKeys\":[";
+                        for (size_t k = 0; k < unres.size(); ++k) { if (k > 0u) oss << ","; oss << jsonEscapeStr(unres[k]); }
+                        oss << "],\"valid\":" << (unres.empty() ? "true" : "false") << "}";
+                    }
+                }
+                oss << "]}";
+                return oss.str();
+            };
+
+            if (action == "list") return {true, emitList()};
+
+            if (action == "validate") {
+                const auto warns = scene.validateMaterials(meshes, id);
+                std::ostringstream oss;
+                oss << "{\"ok\":" << (warns.empty() ? "true" : "false")
+                    << ",\"valid\":" << (warns.empty() ? "true" : "false")
+                    << ",\"id\":" << jsonEscapeStr(hashHex)
+                    << ",\"warningCount\":" << warns.size() << ",\"warnings\":[";
+                for (size_t i = 0; i < warns.size(); ++i) {
+                    if (i > 0u) oss << ",";
+                    const auto& w = warns[i];
+                    oss << "{\"id\":" << jsonEscapeStr(w.entityHash)
+                        << ",\"name\":" << jsonEscapeStr(w.entityName)
+                        << ",\"kind\":" << jsonEscapeStr(w.kind)
+                        << ",\"tagUid\":" << jsonEscapeStr(w.tagUid)
+                        << ",\"surface\":" << jsonEscapeStr(w.surface)
+                        << ",\"message\":" << jsonEscapeStr(w.message) << "}";
+                }
+                oss << "]}";
+                return {true, oss.str()};
+            }
+
+            const std::string* nameP = CommandBus::getArg<std::string>(args, "name");
+            if (!nameP || nameP->empty()) return {false, "name is required for action '" + action + "'"};
+
+            std::vector<NamedSurfaceDef> before;
+            if (const auto* cur = scene.namedSurfaces(id)) before = *cur;
+            std::vector<NamedSurfaceDef> after = before;
+
+            if (action == "delete") {
+                const size_t prevSz = after.size();
+                std::erase_if(after, [&](const NamedSurfaceDef& d) { return d.name == *nameP; });
+                if (after.size() == prevSz) return {false, "Named surface not found: " + *nameP};
+            } else {
+                // action == "set"
+                NamedSurfaceDef def{};
+                def.name = *nameP;
+                const bool useSel = CommandBus::getArg<bool>(args, "selection") ? *CommandBus::getArg<bool>(args, "selection") : false;
+                const std::string* cellsStr = CommandBus::getArg<std::string>(args, "cells");
+                std::unordered_map<std::string, u32> keyMap;
+                for (u32 k = 0; k < static_cast<u32>(cellKeys.size()); ++k) {
+                    if (!cellKeys[k].empty()) keyMap.emplace(cellKeys[k], k);
+                }
+                std::unordered_set<u32> seen;
+                if (cellsStr) {
+                    MiniJson cj{};
+                    if (!parseMiniJsonValue(*cellsStr, cj) || cj.kind != MiniJson::Kind::Array || cj.arr.empty()) {
+                        return {false, "cells must be a non-empty array of cell indices or cell keys"};
+                    }
+                    for (const auto& el : cj.arr) {
+                        if (el.kind == MiniJson::Kind::Number && std::isfinite(el.nVal) && std::trunc(el.nVal) == el.nVal) {
+                            const i64 ci = static_cast<i64>(el.nVal);
+                            if (ci < 0 || static_cast<size_t>(ci) >= cellKeys.size()) return {false, "Cell index out of range"};
+                            const u32 uci = static_cast<u32>(ci);
+                            if (seen.insert(uci).second) {
+                                def.cellIndices.push_back(uci);
+                                if (!cellKeys[uci].empty()) def.cellKeys.push_back(cellKeys[uci]);
+                            }
+                        } else if (el.kind == MiniJson::Kind::String && !el.sVal.empty()) {
+                            auto it = keyMap.find(el.sVal);
+                            if (it == keyMap.end()) return {false, "Unknown cell key: " + el.sVal};
+                            if (seen.insert(it->second).second) {
+                                def.cellIndices.push_back(it->second);
+                                def.cellKeys.push_back(el.sVal);
+                            }
+                        } else {
+                            return {false, "cells elements must be integer indices or edge-key strings"};
+                        }
+                    }
+                } else if (useSel) {
+                    if (scene.selectedEntity() != id || state->selectedComponents.empty()) return {false, "No selected cells on target entity"};
+                    for (const auto& ck : state->selectedComponents) {
+                        if (ck.rfind("cell:", 0) != 0) continue;
+                        const long ci = std::strtol(ck.c_str() + 5, nullptr, 10);
+                        if (ci >= 0 && static_cast<size_t>(ci) < cellKeys.size()) {
+                            const u32 uci = static_cast<u32>(ci);
+                            if (seen.insert(uci).second) {
+                                def.cellIndices.push_back(uci);
+                                if (!cellKeys[uci].empty()) def.cellKeys.push_back(cellKeys[uci]);
+                            }
+                        }
+                    }
+                    if (def.cellIndices.empty()) return {false, "No valid patch cells selected"};
+                } else {
+                    return {false, "Specify cells or selection:true when defining a named surface"};
+                }
+                std::sort(def.cellIndices.begin(), def.cellIndices.end());
+                bool replaced = false;
+                for (auto& existing : after) {
+                    if (existing.name == def.name) { existing = std::move(def); replaced = true; break; }
+                }
+                if (!replaced) after.push_back(std::move(def));
+            }
+
+            const Guid128 ownerGuid = scene.guids()[sl];
+            auto applySurfs = [&scene, meshes, ownerGuid](const std::vector<NamedSurfaceDef>& s) {
+                const EntityId eid = scene.findByGuid(ownerGuid);
+                if (!eid.isValid() || !scene.isAlive(eid)) return;
+                scene.setNamedSurfaces(eid, s);
+                const u32 slot = scene.toDense(eid);
+                const u32 mIdx = scene.meshIndices()[slot];
+                if (meshes && mIdx < meshes->size()) {
+                    (*meshes)[mIdx].triMaterialIds.clear();
+                    (*meshes)[mIdx].materialPalette.clear();
+                    scene.applyMaterialTagsToMesh(eid, (*meshes)[mIdx]);
+                }
+            };
+            applySurfs(after);
+            HistoryCustomOp op{};
+            op.approxBytes = 256u * (before.size() + after.size() + 1u);
+            op.undoFn = [applySurfs, b = std::move(before)]() { applySurfs(b); };
+            op.redoFn = [applySurfs, a = std::move(after)]() { applySurfs(a); };
+            scene.commitHistory(HistoryEntry{"Edit Named Surfaces", {std::move(op)}});
+            return {true, emitList()};
+        });
+
+    bus.registerCommand(
+        {"diagnostics.materials", "Validate all material tags, named patch surfaces, and face masks across the scene or a single object before saving",
+         {{"id", ArgType::EntityId, false}}},
+        [&scene, meshes](const CommandArgs& args) -> CommandResult {
+            EntityId filter = EntityId::invalid();
+            if (const auto* idp = CommandBus::getArg<EntityId>(args, "id"); idp && idp->isValid()) {
+                if (!scene.isAlive(*idp)) return {false, "Entity not alive"};
+                filter = *idp;
+            }
+            const auto warns = scene.validateMaterials(meshes, filter);
+            u32 checkedObjects = 0u, checkedTags = 0u, checkedSurfaces = 0u;
+            for (u32 i = 0; i < scene.count(); ++i) {
+                const EntityId eid = scene.entityIds()[i];
+                if (filter.isValid() && eid != filter) continue;
+                ++checkedObjects;
+                if (const auto* tags = scene.materialTags(eid)) checkedTags += static_cast<u32>(tags->size());
+                if (const auto* ns = scene.namedSurfaces(eid)) checkedSurfaces += static_cast<u32>(ns->size());
+            }
+            std::ostringstream oss;
+            oss << "{\"ok\":" << (warns.empty() ? "true" : "false")
+                << ",\"valid\":" << (warns.empty() ? "true" : "false")
+                << ",\"checkedObjects\":" << checkedObjects
+                << ",\"checkedTags\":" << checkedTags
+                << ",\"checkedSurfaces\":" << checkedSurfaces
+                << ",\"warningCount\":" << warns.size()
+                << ",\"warnings\":[";
+            for (size_t i = 0; i < warns.size(); ++i) {
+                if (i > 0u) oss << ",";
+                const auto& w = warns[i];
+                oss << "{\"id\":" << jsonEscapeStr(w.entityHash)
+                    << ",\"name\":" << jsonEscapeStr(w.entityName)
+                    << ",\"kind\":" << jsonEscapeStr(w.kind)
+                    << ",\"tagUid\":" << jsonEscapeStr(w.tagUid)
+                    << ",\"surface\":" << jsonEscapeStr(w.surface)
+                    << ",\"message\":" << jsonEscapeStr(w.message)
+                    << ",\"missingKeys\":[";
+                for (size_t k = 0; k < w.missingKeys.size(); ++k) { if (k > 0u) oss << ","; oss << jsonEscapeStr(w.missingKeys[k]); }
+                oss << "],\"outOfRangeCells\":[";
+                for (size_t k = 0; k < w.outOfRangeCells.size(); ++k) { if (k > 0u) oss << ","; oss << w.outOfRangeCells[k]; }
+                oss << "]}";
+            }
+            oss << "]}";
+            return {true, oss.str()};
         });
 
     bus.registerCommand(

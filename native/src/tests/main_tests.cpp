@@ -10,8 +10,11 @@
 #include "editor/plugin_host.hpp"
 #include "editor/selection_tools.hpp"
 #include "editor/transform_gizmo.hpp"
+#include "geometry/belt_routing.hpp"
 #include "geometry/boolean_kernel.hpp"
 #include "geometry/cad_generators.hpp"
+#include "geometry/clearance_kernel.hpp"
+#include "geometry/stock_audit.hpp"
 #include "geometry/unite_kernel.hpp"
 #include "geometry/cage_resolver.hpp"
 #include "geometry/spline_generators.hpp"
@@ -17170,6 +17173,299 @@ static void testWave5Dx12AssetGcAndDeadBlasPruning(JobSystem& jobs,
 }
 #endif
 
+static void testAxisTravelBeltStockAndSurfaces(JobSystem& jobs) {
+    // 1. clearance_kernel: exact 3D triangle-triangle (surface-to-surface < vertex-to-vertex) + swept travel with excludePairs
+    {
+        // Two skew crossed strips separated by 4.5 mm along Y; endpoints are > 50 mm apart!
+        clearance::ClearanceMesh stripA{};
+        stripA.id = "stripA";
+        stripA.occurrenceId = "stripA#0";
+        stripA.vertices = {{-100.0, 0.0, -5.0}, {100.0, 0.0, -5.0}, {100.0, 0.0, 5.0}, {-100.0, 0.0, 5.0}};
+        stripA.indices = {0u, 1u, 2u, 0u, 2u, 3u};
+
+        clearance::ClearanceMesh stripB{};
+        stripB.id = "stripB";
+        stripB.occurrenceId = "stripB#0";
+        stripB.vertices = {{-5.0, 4.5, -100.0}, {5.0, 4.5, -100.0}, {5.0, 4.5, 100.0}, {-5.0, 4.5, 100.0}};
+        stripB.indices = {0u, 1u, 2u, 0u, 2u, 3u};
+
+        const auto c = clearance::computeClosestPoints({stripA}, {stripB});
+        CHECK(c.valid && !c.intersecting && std::abs(c.distance - 4.5) < 1e-5,
+              "clearance_kernel exact skew surface-to-surface distance is 4.5 mm (far smaller than vertex-to-vertex)");
+
+        // Swept travel: boxA (0..10 in X) sweeps along +X against blocker at X=35..45 and excluded blocker at X=15..25
+        auto makeBoxMesh = [](std::string id, f64 x0, f64 x1, f64 y0, f64 y1, f64 z0, f64 z1) {
+            clearance::ClearanceMesh m{};
+            m.id = id;
+            m.occurrenceId = id + "#0";
+            m.vertices = {
+                {x0,y0,z0}, {x1,y0,z0}, {x1,y1,z0}, {x0,y1,z0},
+                {x0,y0,z1}, {x1,y0,z1}, {x1,y1,z1}, {x0,y1,z1}
+            };
+            m.indices = {
+                0,2,1, 0,3,2, 4,5,6, 4,6,7,
+                0,1,5, 0,5,4, 2,3,7, 2,7,6,
+                0,4,7, 0,7,3, 1,2,6, 1,6,5
+            };
+            return m;
+        };
+        const auto mover = makeBoxMesh("mover", 0.0f, 10.0f, 0.0f, 10.0f, 0.0f, 10.0f);
+        const auto ignored = makeBoxMesh("ignored", 15.0f, 25.0f, 0.0f, 10.0f, 0.0f, 10.0f);
+        const auto realStop = makeBoxMesh("stop", 35.0f, 45.0f, 0.0f, 10.0f, 0.0f, 10.0f);
+        clearance::SweptClearanceOptions swOpts{};
+        swOpts.direction = {1.0, 0.0, 0.0};
+        swOpts.travelMin = 0.0;
+        swOpts.travelMax = 100.0;
+        swOpts.clearanceMargin = 2.0;
+        swOpts.tolerance = 1e-4;
+        swOpts.excludedPairs = {"mover|ignored"};
+        const auto sw = clearance::computeSweptClearance({mover}, {ignored, realStop}, swOpts);
+        CHECK(sw.valid && !sw.clear && sw.pairsChecked == 1u && sw.excludedPairs == 1u &&
+              sw.firstContact.hit && sw.firstContact.toId == "stop" &&
+              std::abs(sw.firstContact.travel - 23.0) < 1e-2,
+              "clearance_kernel swept travel ignores excludedPair and reports exact first contact at travel=23 mm (margin=2 mm)");
+    }
+
+    // 2. belt_routing: CoreXY 4-corner pitch length invariance + raised vs straight return + spline & surface cage
+    {
+        auto makeCoreXy = [](f64 cx, f64 cz, f64 raisedY) {
+            belt_routing::BeltRouteInput inp{};
+            inp.closed = false;
+            inp.hasStartAttachment = true;
+            inp.hasEndAttachment = true;
+            inp.startAttachment = {cx - 20.0, 0.0, cz - 10.0};
+            inp.endAttachment   = {cx + 20.0, 0.0, cz - 10.0};
+            inp.rollers = {
+                {"GantryL",  {0.0,   0.0,     cz},    {0.0, 1.0, 0.0}, 10.0, belt_routing::BeltSide::Tooth, 1, 0.0},
+                {"MotorA",   {0.0,   0.0,     0.0},   {0.0, 1.0, 0.0}, 10.0, belt_routing::BeltSide::Tooth, 1, 0.0},
+                {"CornerBR", {400.0, raisedY, 0.0},   {0.0, 1.0, 0.0}, 10.0, belt_routing::BeltSide::Tooth, 1, 0.0},
+                {"CornerFR", {400.0, 0.0,     400.0}, {0.0, 1.0, 0.0}, 10.0, belt_routing::BeltSide::Tooth, 1, 0.0},
+                {"GantryR",  {400.0, 0.0,     cz},    {0.0, 1.0, 0.0}, 10.0, belt_routing::BeltSide::Tooth, 1, 0.0}
+            };
+            return inp;
+        };
+        const std::array<std::pair<f64, f64>, 4> corners = {{{80.0, 100.0}, {320.0, 100.0}, {320.0, 300.0}, {80.0, 300.0}}};
+        f64 minL = 1e30, maxL = -1e30;
+        for (const auto& [cx, cz] : corners) {
+            const auto r = belt_routing::solveBeltRoute(makeCoreXy(cx, cz, 0.0));
+            CHECK(r.ok && r.pitchLengthMm > 1000.0, "belt_routing solves CoreXY corner");
+            minL = std::min(minL, r.pitchLengthMm);
+            maxL = std::max(maxL, r.pitchLengthMm);
+        }
+        CHECK((maxL - minL) < 1e-6, "belt_routing CoreXY 4-corner pitch length is invariant (< 1e-6 mm)");
+
+        const auto straight = belt_routing::solveBeltRoute(makeCoreXy(200.0, 200.0, 0.0));
+        const auto raised   = belt_routing::solveBeltRoute(makeCoreXy(200.0, 200.0, 50.0));
+        CHECK(raised.ok && raised.pitchLengthMm > straight.pitchLengthMm + 3.0,
+              "belt_routing 3D raised return computes strictly longer pitch length than planar return");
+
+        SplineCageData pitchCage{}, surfCage{};
+        CHECK(belt_routing::buildBeltPitchSplineCage(straight, 1000.0, pitchCage) && !pitchCage.segments.empty(),
+              "belt_routing builds pitch spline cage");
+        CHECK(belt_routing::buildBeltSurfaceCage(straight, 1000.0, surfCage) && surfCage.vertices.size() >= 8u && !surfCage.segments.empty(),
+              "belt_routing builds 3D belt surface cage");
+    }
+
+    // 3. stock_audit: installed vs spare yield separation + cutter allowance violation + nested hole contour
+    {
+        auto makeRectCage = [](f64 x0, f64 z0, f64 x1, f64 z1) {
+            SplineCageData c{};
+            c.vertices = {
+                {"v0", {x0, 0.0, z0}},
+                {"v1", {x1, 0.0, z0}},
+                {"v2", {x1, 0.0, z1}},
+                {"v3", {x0, 0.0, z1}}
+            };
+            c.segments = {
+                {"e0", 0u, 1u, {0,0,0}, {0,0,0}},
+                {"e1", 1u, 2u, {0,0,0}, {0,0,0}},
+                {"e2", 2u, 3u, {0,0,0}, {0,0,0}},
+                {"e3", 3u, 0u, {0,0,0}, {0,0,0}}
+            };
+            c.sequences = {{"seq0", true, 0u, {0u, 1u, 2u, 3u}}};
+            return c;
+        };
+        stock_audit::StockSheetInput s{};
+        s.id = "sheet1";
+        s.name = "Sheet 1";
+        s.sheetCage = makeRectCage(0.0, 0.0, 1000.0, 1000.0);
+        s.coordScale = 1.0;
+        s.cutterAllowanceMm = 3.175;
+
+        stock_audit::StockContourInput cInstalled{};
+        cInstalled.id = "c1"; cInstalled.name = "Installed";
+        cInstalled.cage = makeRectCage(10.0, 10.0, 510.0, 510.0); // 250,000 mm^2 = 25%
+        cInstalled.coordScale = 1.0;
+        cInstalled.consumerCount = 1u;
+        cInstalled.consumerIds = {"extrude1"};
+
+        stock_audit::StockContourInput cSpare{};
+        cSpare.id = "c2"; cSpare.name = "SpareTooClose";
+        cSpare.cage = makeRectCage(512.0, 10.0, 712.0, 510.0); // 100,000 mm^2 = 10%, gap = 2.0 mm < 3.175 mm!
+        cSpare.coordScale = 1.0;
+        cSpare.consumerCount = 0u;
+
+        s.contours = {cInstalled, cSpare};
+        const auto rep = stock_audit::auditStockSheet(s);
+        CHECK(rep.ok && std::abs(rep.sheetAreaMm2 - 1000000.0) < 1.0 &&
+              std::abs(rep.installedYieldPct - 25.0) < 0.05 &&
+              std::abs(rep.spareYieldPct - 10.0) < 0.05 &&
+              std::abs(rep.totalYieldPct - 35.0) < 0.05 &&
+              rep.installedCount == 1u && rep.spareCount == 1u &&
+              !rep.clearanceViolations.empty() &&
+              std::abs(rep.clearanceViolations[0].gapMm - 2.0) < 0.05,
+              "stock_audit separates installed (25%) vs spare (10%) yield and flags 2.0 mm < 3.175 mm cutter violation");
+    }
+
+    // 4. Atomic api.batch (1-Undo / 1-Redo / rollback + Redo preservation) & 5. Persistent named patch surfaces + strictMaterials
+    {
+        SceneStore sc;
+        std::vector<CanonicalMesh> meshes;
+        editor::CommandBus bus;
+        editor::registerCoreSceneCommands(bus, sc, nullptr, &meshes);
+
+        // Create two cubes
+        const auto r1 = bus.dispatch("scene.create", {{"type", std::string("cube")}, {"name", std::string("BatchA")}});
+        const auto r2 = bus.dispatch("scene.create", {{"type", std::string("cube")}, {"name", std::string("BatchB")}});
+        CHECK(r1.ok && r2.ok, "Atomic batch test cubes created");
+        const EntityId eA = r1.affectedEntity, eB = r2.affectedEntity;
+        const std::string hA = sc.guids()[sc.toDense(eA)].toHex();
+        const std::string hB = sc.guids()[sc.toDense(eB)].toHex();
+
+        // Atomic batch moves both A and B
+        const std::string batchReq =
+            "{\"op\":\"call\",\"tool\":\"api.batch\",\"args\":{\"atomic\":true,\"commands\":["
+            "{\"name\":\"transform.apply\",\"args\":{\"ids\":[\"" + hA + "\"],\"position\":[100,0,0]}},"
+            "{\"name\":\"transform.apply\",\"args\":{\"ids\":[\"" + hB + "\"],\"position\":[200,0,0]}}"
+            "]}}";
+        const std::string batchResp = editor::executeFrameAiJson(batchReq, bus, sc);
+        CHECK(batchResp.find("\"ok\":true") != std::string::npos && batchResp.find("\"atomic\":true") != std::string::npos,
+              "Atomic api.batch succeeded");
+        sc.evaluateHierarchy(jobs);
+        const f64 xAfterA = sc.worldTransforms()[sc.toDense(eA)].m[12] * 1000.0;
+        const f64 xAfterB = sc.worldTransforms()[sc.toDense(eB)].m[12] * 1000.0;
+        CHECK(std::abs(xAfterA) > 10.0 && std::abs(xAfterB) > 10.0 && std::abs(xAfterB - xAfterA - 100.0) < 1e-2,
+              "Atomic api.batch moved both cubes");
+
+        // 1 Undo restores both
+        CHECK(sc.undo(), "Single Undo after atomic api.batch");
+        sc.evaluateHierarchy(jobs);
+        CHECK(std::abs(sc.worldTransforms()[sc.toDense(eA)].m[12]) < 1e-6 &&
+              std::abs(sc.worldTransforms()[sc.toDense(eB)].m[12]) < 1e-6,
+              "Single Undo reverted both BatchA and BatchB");
+
+        // 1 Redo restores both
+        CHECK(sc.redo(), "Single Redo after atomic api.batch");
+        sc.evaluateHierarchy(jobs);
+        CHECK(std::abs(sc.worldTransforms()[sc.toDense(eA)].m[12] * 1000.0 - xAfterA) < 1e-3 &&
+              std::abs(sc.worldTransforms()[sc.toDense(eB)].m[12] * 1000.0 - xAfterB) < 1e-3,
+              "Single Redo restored both BatchA and BatchB");
+
+        // Rollback on failure & preserve preexisting Redo stack!
+        CHECK(sc.undo(), "Step back so Redo stack is non-empty");
+        CHECK(sc.redoDepth() > 0u, "Redo stack non-empty before failing atomic batch");
+        const std::string failBatchReq =
+            "{\"op\":\"call\",\"tool\":\"api.batch\",\"args\":{\"atomic\":true,\"commands\":["
+            "{\"name\":\"transform.apply\",\"args\":{\"ids\":[\"" + hA + "\"],\"position\":[300,0,0]}},"
+            "{\"name\":\"transform.apply\",\"args\":{\"ids\":[\"00000000000000000000000000000000\"],\"position\":[0,0,0]}}"
+            "]}}";
+        const std::string failBatchResp = editor::executeFrameAiJson(failBatchReq, bus, sc);
+        CHECK(failBatchResp.find("\"ok\":false") != std::string::npos && failBatchResp.find("\"rolledBack\":true") != std::string::npos,
+              "Failing atomic api.batch reports ok:false and rolledBack:true");
+        sc.evaluateHierarchy(jobs);
+        CHECK(std::abs(sc.worldTransforms()[sc.toDense(eA)].m[12]) < 1e-6 && sc.redoDepth() > 0u,
+              "Failed atomic api.batch rolled back BatchA and preserved preexisting Redo stack");
+
+        // 5. Persistent named patch surface across tessellation rebuild + HASH save -> reopen + strictMaterials
+        EntityCreateDesc patchDesc{};
+        patchDesc.name = "SurfacePatch";
+        patchDesc.kind = EntityKind::SplinePatch;
+        const EntityId patchId = sc.createEntity(patchDesc);
+        SplineNodeData snd{};
+        snd.isSurfacePatch = true;
+        snd.cage.vertices = {
+            {"v0", {0.0, 0.0, 0.0}}, {"v1", {0.1, 0.0, 0.0}},
+            {"v2", {0.1, 0.1, 0.0}}, {"v3", {0.0, 0.1, 0.0}},
+            {"v4", {0.2, 0.0, 0.0}}, {"v5", {0.2, 0.1, 0.0}}
+        };
+        snd.cage.segments = {
+            {"s0", 0u, 1u, {0,0,0}, {0,0,0}}, {"s1", 1u, 2u, {0,0,0}, {0,0,0}},
+            {"s2", 2u, 3u, {0,0,0}, {0,0,0}}, {"s3", 3u, 0u, {0,0,0}, {0,0,0}},
+            {"s4", 1u, 4u, {0,0,0}, {0,0,0}}, {"s5", 4u, 5u, {0,0,0}, {0,0,0}},
+            {"s6", 5u, 2u, {0,0,0}, {0,0,0}}
+        };
+        sc.setSplineData(patchId, std::move(snd), false);
+        SplinePatchParams spp{};
+        spp.mode = SplinePatchMode::Organic;
+        spp.subdiv = 4u;
+        sc.setSplinePatchParams(patchId, spp, false);
+        std::vector<u32> reb;
+        sc.evaluateCadGenerators(meshes, reb, nullptr, nullptr, &jobs);
+        CHECK(sc.patchCellKeysForEntity(patchId).size() == 2u, "2-cell spline patch resolved");
+
+        const auto matRes = bus.dispatch("material.create", {{"name", std::string("AccentRed")}});
+        CHECK(matRes.ok && !sc.materials().empty(), "Created AccentRed material");
+        const std::string matHex = sc.materials().back().uid.toHex();
+        const std::string pHex = sc.guids()[sc.toDense(patchId)].toHex();
+
+        const auto surfSet = bus.dispatch("material.surfaces", {
+            {"id", patchId}, {"action", std::string("set")}, {"name", std::string("front_panel")},
+            {"cells", std::string("[0]")}
+        });
+        CHECK(surfSet.ok, "material.surfaces set front_panel succeeded");
+
+        const auto assignRes = bus.dispatch("material.assign", {
+            {"id", patchId}, {"material", matHex}, {"surface", std::string("front_panel")}
+        });
+        CHECK(assignRes.ok, "material.assign by named surface succeeded");
+
+        // Rebuild patch with higher subdivision (changes triangle count completely!)
+        spp.subdiv = 8u;
+        sc.setSplinePatchParams(patchId, spp, false);
+        reb.clear();
+        sc.evaluateCadGenerators(meshes, reb, nullptr, nullptr, &jobs);
+        const u32 pMi = sc.meshIndices()[sc.toDense(patchId)];
+        CHECK(pMi < meshes.size() && !meshes[pMi].triMaterialIds.empty(),
+              "Named surface material survived patch subdivision rebuild");
+
+        const auto diagClean = bus.dispatch("diagnostics.materials", {{"id", patchId}});
+        CHECK(diagClean.ok && diagClean.message.find("\"valid\":true") != std::string::npos,
+              "diagnostics.materials reports valid:true after patch rebuild");
+
+        // Export HASH with strictMaterials:true and reopen into fresh SceneStore
+        const auto expOk = bus.dispatch("scene.export", {{"strictMaterials", true}, {"includeData", false}});
+        CHECK(expOk.ok, "scene.export with strictMaterials:true succeeds when surfaces are valid");
+        std::vector<u8> hashBytes;
+        CHECK(hash::exportSceneToHash(sc, meshes, hashBytes, 1000.0, true), "HASH export succeeded");
+
+        SceneStore sc2;
+        std::vector<CanonicalMesh> meshes2;
+        hash::HashDocument doc2{};
+        hash::HashImportResult impRes{};
+        CHECK(hash::decodeHashBytes(hashBytes, doc2) && hash::importHashToScene(doc2, sc2, meshes2, jobs, impRes), "HASH import succeeded");
+        std::vector<u32> reb2;
+        sc2.evaluateCadGenerators(meshes2, reb2, nullptr, nullptr, &jobs);
+        const EntityId patchId2 = sc2.findByGuid(sc.guids()[sc.toDense(patchId)]);
+        CHECK(patchId2.isValid() && sc2.namedSurfaces(patchId2) && !sc2.namedSurfaces(patchId2)->empty() &&
+              sc2.namedSurfaces(patchId2)->at(0).name == "front_panel" &&
+              sc2.validateMaterials(&meshes2, patchId2).empty(),
+              "Persistent named surface and material tag survive HASH save/reopen with 0 warnings");
+
+        // Deleting referenced named surface triggers warning & strictMaterials rejection
+        const auto delSurf = bus.dispatch("material.surfaces", {
+            {"id", patchId}, {"action", std::string("delete")}, {"name", std::string("front_panel")}
+        });
+        CHECK(delSurf.ok, "Deleted front_panel surface");
+        const auto diagWarn = bus.dispatch("diagnostics.materials", {{"id", patchId}});
+        CHECK(diagWarn.ok && diagWarn.message.find("\"valid\":false") != std::string::npos &&
+              diagWarn.message.find("missing-surface") != std::string::npos,
+              "diagnostics.materials reports missing-surface warning");
+        const auto expReject = bus.dispatch("scene.export", {{"strictMaterials", true}});
+        CHECK(!expReject.ok && expReject.message.find("MATERIAL_UNRESOLVED") != std::string::npos,
+              "scene.export with strictMaterials:true rejects unresolved surface");
+    }
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
 #if defined(FRAME_TEST_CPU_ONLY)
@@ -17254,6 +17550,7 @@ int main(int argc, char** argv) {
             gAssertions += surfaceCoverageAssertionCount();
         }},
         {"SharedPwaCore", "cpu", [&]{ testSharedPwaCore(jobs); }},
+        {"AxisTravelBeltStockAndSurfaces", "cpu", [&]{ testAxisTravelBeltStockAndSurfaces(jobs); }},
         {"Wave5CoreUndoJobGeometryAndStep", "cpu", [&]{ testWave5CoreUndoJobGeometryAndStep(jobs); }},
 #if defined(FRAME_TEST_CPU_ONLY)
         {"SharedSlangParity", "hardware", {}},

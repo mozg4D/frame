@@ -340,6 +340,10 @@ set(CORE_IO_EXPORTS
     _frame_wasm_anim_sample_batch
     _frame_wasm_author_validate_text
     _frame_wasm_author_validate_cas
+    _frame_wasm_clearance_closest
+    _frame_wasm_clearance_swept
+    _frame_wasm_belt_route
+    _frame_wasm_stock_audit
 )
 add_executable(frame_core_io_wasm
     wasm_geometry_api.cpp

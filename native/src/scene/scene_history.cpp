@@ -86,6 +86,58 @@ void SceneStore::coalesceUndoEntriesSince(u32 startDepth, std::string label) {
     if (!combined.ops.empty()) commitHistory(std::move(combined));
 }
 
+SceneStore::AtomicBatchToken SceneStore::beginAtomicBatch() {
+    AtomicBatchToken tok{};
+    tok.startDepth = static_cast<u32>(undoStack_.size());
+    tok.savedRedo  = std::move(redoStack_);
+    redoStack_.clear();
+    tok.active     = true;
+    return tok;
+}
+
+void SceneStore::commitAtomicBatch(AtomicBatchToken& token, std::string label) {
+    if (!token.active) return;
+    token.active = false;
+    if (undoStack_.size() > static_cast<size_t>(token.startDepth)) {
+        // Release texture leases held by the superseded Redo stack.
+        for (const auto& e : token.savedRedo) {
+            historyBytes_ -= std::min(historyBytes_, e.approxBytes());
+            historyTransformActions_ -= e.isTransformOnly() ? 1u : 0u;
+            adjustHistoryTextureLeases(e, false);
+        }
+        if (!token.savedRedo.empty()) ++historyEvictionRevision_;
+        token.savedRedo.clear();
+        coalesceUndoEntriesSince(token.startDepth, std::move(label));
+        refreshHistoryTextureBytes();
+        enforceHistoryBudget();
+    } else {
+        // No undoable mutations occurred: preserve preexisting Redo stack untouched.
+        redoStack_ = std::move(token.savedRedo);
+        token.savedRedo.clear();
+    }
+}
+
+void SceneStore::rollbackAtomicBatch(AtomicBatchToken& token) {
+    if (!token.active) return;
+    token.active = false;
+    suppressHistoryReplayNotice_ = true;
+    while (undoStack_.size() > static_cast<size_t>(token.startDepth)) {
+        if (!undo()) break;
+    }
+    suppressHistoryReplayNotice_ = false;
+    // Discard temporary entries rolled onto redoStack_ by the rollback undos.
+    for (const auto& e : redoStack_) {
+        historyBytes_ -= std::min(historyBytes_, e.approxBytes());
+        historyTransformActions_ -= e.isTransformOnly() ? 1u : 0u;
+        adjustHistoryTextureLeases(e, false);
+    }
+    redoStack_.clear();
+    redoStack_ = std::move(token.savedRedo);
+    token.savedRedo.clear();
+    refreshHistoryTextureBytes();
+    enforceHistoryBudget();
+}
+
 void SceneStore::enforceHistoryBudget() {
     // Include unused stack capacity and both branches. Prefer releasing empty
     // slots before discarding another chronological action.
@@ -474,6 +526,10 @@ bool SceneStore::undo() {
     redoStack_.push_back(std::move(entry));
     refreshHistoryTextureBytes();
     enforceHistoryBudget();
+    if (!suppressHistoryReplayNotice_) {
+        lastHistoryReplayAction_ = "undo";
+        ++historyReplayRevision_;
+    }
     return true;
 }
 
@@ -535,6 +591,10 @@ bool SceneStore::redo() {
     undoStack_.push_back(std::move(entry));
     refreshHistoryTextureBytes();
     enforceHistoryBudget();
+    if (!suppressHistoryReplayNotice_) {
+        lastHistoryReplayAction_ = "redo";
+        ++historyReplayRevision_;
+    }
     return true;
 }
 

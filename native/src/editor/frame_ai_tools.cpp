@@ -53,7 +53,7 @@ std::string formatCanonicalEntityJson(const SceneStore& scene,
         << ",\"enabled\":" << ((scene.flags()[sl] & kEntityEnabled) ? "true" : "false")
         << ",\"selected\":" << ((scene.flags()[sl] & kEntitySelected) ? "true" : "false")
         << ",\"editable\":" << (editable ? "true" : "false")
-        << ",\"pos\":[" << cleanZero(wp.x) << "," << cleanZero(wp.y) << "," << cleanZero(wp.z) << "]";
+        << ",\"pos\":[" << cleanZero(wp.x * 1000.0) << "," << cleanZero(wp.y * 1000.0) << "," << cleanZero(wp.z * 1000.0) << "]";
 
     // Direct generator sources (hashes of direct input children)
     oss << ",\"sources\":[";
@@ -519,14 +519,16 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         });
 
     bus.registerCommand(
-        {"api.batch", "Execute a batch of Frame AI tool calls sequentially with canonical preflight validation",
-         {{"commands", ArgType::Any, true}, {"continueOnError", ArgType::Bool, false}}},
+        {"api.batch", "Execute a batch of Frame AI tool calls sequentially with canonical preflight validation (pass atomic:true for a single-Undo transaction with rollback on failure)",
+         {{"commands", ArgType::Any, true}, {"continueOnError", ArgType::Bool, false}, {"atomic", ArgType::Bool, false}}},
         [&bus, &scene](const CommandArgs& args) -> CommandResult {
             const auto* commands = CommandBus::getArg<std::string>(args, "commands");
             if (!commands) return {false, "Batch commands must be an array"};
             const auto* keepGoing = CommandBus::getArg<bool>(args, "continueOnError");
+            const auto* atomicP   = CommandBus::getArg<bool>(args, "atomic");
             const std::string response = executeFrameAiJson("{\"op\":\"batch\",\"commands\":" + *commands +
-                ",\"continueOnError\":" + (keepGoing && *keepGoing ? "true" : "false") + "}", bus, scene);
+                ",\"continueOnError\":" + (keepGoing && *keepGoing ? "true" : "false") +
+                ",\"atomic\":" + (atomicP && *atomicP ? "true" : "false") + "}", bus, scene);
             MiniJson result{};
             if (!parseMiniJsonValue(response, result)) return {false, "Invalid batch response"};
             const auto* ok = result.get("ok");
@@ -1969,7 +1971,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 oss << jsonEscapeStr(state->selectedComponents[i]);
             }
             oss << "]},\"objects\":[";
-            const u32 lim = std::min<u32>(scene.count(), 512u);
+            const u32 lim = scene.count();
             for (u32 i = 0; i < lim; ++i) {
                 if (i > 0) oss << ",";
                 const EntityId eid = scene.entityIds()[i];
@@ -2578,10 +2580,34 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         return {true, "Saved " + p + " (" + std::to_string(bytes.size()) + " B)"};
     };
 
+    auto checkStrictMaterialsBeforeSave = [&scene, meshes](const CommandArgs& args, std::vector<MaterialDiagnosticWarning>& outWarns) -> bool {
+        outWarns = scene.validateMaterials(meshes);
+        const bool strict = CommandBus::getArg<bool>(args, "strictMaterials") && *CommandBus::getArg<bool>(args, "strictMaterials");
+        return !(strict && !outWarns.empty());
+    };
+    auto formatMaterialWarningsField = [](const std::vector<MaterialDiagnosticWarning>& warns) -> std::string {
+        std::ostringstream os;
+        os << ",\"materialWarnings\":[";
+        for (size_t i = 0; i < warns.size(); ++i) {
+            if (i > 0u) os << ",";
+            os << "{\"id\":" << jsonEscapeStr(warns[i].entityHash)
+               << ",\"name\":" << jsonEscapeStr(warns[i].entityName)
+               << ",\"kind\":" << jsonEscapeStr(warns[i].kind)
+               << ",\"surface\":" << jsonEscapeStr(warns[i].surface)
+               << ",\"message\":" << jsonEscapeStr(warns[i].message) << "}";
+        }
+        os << "]";
+        return os.str();
+    };
+
     bus.registerCommand(
-        {"scene.save", "Save scene to current file path (or provided path)",
-         {{"path", ArgType::String, false}}},
-        [state, doSaveHash](const CommandArgs& args) -> CommandResult {
+        {"scene.save", "Save scene to current file path (or provided path). Set strictMaterials:true to reject unresolved material surfaces/masks before saving.",
+         {{"path", ArgType::String, false}, {"strictMaterials", ArgType::Bool, false}}},
+        [state, doSaveHash, checkStrictMaterialsBeforeSave](const CommandArgs& args) -> CommandResult {
+            std::vector<MaterialDiagnosticWarning> warns;
+            if (!checkStrictMaterialsBeforeSave(args, warns)) {
+                return {false, "MATERIAL_UNRESOLVED: " + std::to_string(warns.size()) + " unresolved material warning(s) — " + warns[0].message};
+            }
             const std::string p = CommandBus::getArg<std::string>(args, "path") ? *CommandBus::getArg<std::string>(args, "path") : state->currentFilePath;
             return doSaveHash(p);
         });
@@ -2589,8 +2615,13 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
     bus.registerCommand(
         {"scene.saveAs", "Save scene to a new binary .hash file path or return encoded payload",
          {{"path", ArgType::String, false}, {"name", ArgType::String, false}, {"ids", ArgType::EntityList, false},
-          {"includeData", ArgType::Bool, false}, {"download", ArgType::Bool, false}, {"createOnly", ArgType::Bool, false}}},
-        [&scene, meshes, doSaveHash](const CommandArgs& args) -> CommandResult {
+          {"includeData", ArgType::Bool, false}, {"download", ArgType::Bool, false}, {"createOnly", ArgType::Bool, false},
+          {"strictMaterials", ArgType::Bool, false}}},
+        [&scene, meshes, doSaveHash, checkStrictMaterialsBeforeSave, formatMaterialWarningsField](const CommandArgs& args) -> CommandResult {
+            std::vector<MaterialDiagnosticWarning> warns;
+            if (!checkStrictMaterialsBeforeSave(args, warns)) {
+                return {false, "MATERIAL_UNRESOLVED: " + std::to_string(warns.size()) + " unresolved material warning(s) — " + warns[0].message};
+            }
             if (const auto* p = CommandBus::getArg<std::string>(args, "path"); p && !p->empty()) {
                 return doSaveHash(*p);
             }
@@ -2601,15 +2632,20 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             std::ostringstream oss;
             oss << "{\"bytes\":" << bytes.size();
             if (inc) oss << ",\"base64\":" << jsonEscapeStr(hash::encodeBase64(bytes));
-            oss << "}";
+            oss << formatMaterialWarningsField(warns) << "}";
             return {true, oss.str()};
         });
 
     bus.registerCommand(
         {"scene.export", "Export scene to format (hash/stl/obj/glb/gltf/ply/vtk/3mf/step/svg/dxf/html/exe), returning transfer handle/data",
          {{"includeData", ArgType::Bool, false}, {"format", ArgType::String, false}, {"ids", ArgType::EntityList, false},
-          {"name", ArgType::String, false}, {"transfer", ArgType::Bool, false}, {"download", ArgType::Bool, false}}},
-        [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
+          {"name", ArgType::String, false}, {"transfer", ArgType::Bool, false}, {"download", ArgType::Bool, false},
+          {"strictMaterials", ArgType::Bool, false}}},
+        [&scene, meshes, state, checkStrictMaterialsBeforeSave](const CommandArgs& args) -> CommandResult {
+            std::vector<MaterialDiagnosticWarning> warns;
+            if (!checkStrictMaterialsBeforeSave(args, warns)) {
+                return {false, "MATERIAL_UNRESOLVED: " + std::to_string(warns.size()) + " unresolved material warning(s) — " + warns[0].message};
+            }
             std::string fmt = CommandBus::getArg<std::string>(args, "format") ? toLowerCopy(*CommandBus::getArg<std::string>(args, "format")) : "hash";
             if (!fmt.empty() && fmt[0] == '.') fmt.erase(0, 1);
             if (fmt.empty()) fmt = "hash";

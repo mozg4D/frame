@@ -490,6 +490,9 @@ EntitySnapshot SceneStore::snapshotEntity(EntityId id) const {
     if (auto it = materialTags_.find(id.raw); it != materialTags_.end()) {
         snap.materialTags = it->second;
     }
+    if (auto it = namedSurfaces_.find(id.raw); it != namedSurfaces_.end()) {
+        snap.namedSurfaces = it->second;
+    }
     if (auto it = morphTags_.find(id.raw); it != morphTags_.end()) {
         snap.hasMorphTag = true; snap.morphTag = it->second;
     }
@@ -548,6 +551,7 @@ EntityId SceneStore::restoreEntitySnapshot(const EntitySnapshot& snap) {
     const EntityId restored = createEntity(d);
     if (restored.isValid()) {
         if (!snap.materialTags.empty()) materialTags_[restored.raw] = snap.materialTags;
+        if (!snap.namedSurfaces.empty()) namedSurfaces_[restored.raw] = snap.namedSurfaces;
         if (snap.hasMorphTag)           morphTags_[restored.raw] = snap.morphTag;
         if (snap.hasPhysicsTag)         physicsTags_[restored.raw] = snap.physicsTag;
         if (!snap.curvatureTags.empty()) curvatureTags_[restored.raw] = snap.curvatureTags;

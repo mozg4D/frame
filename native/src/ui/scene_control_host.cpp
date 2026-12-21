@@ -23,6 +23,7 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <unordered_set>
 
 namespace frame::ui {
 
@@ -497,11 +498,11 @@ function nativeCall(tool, args = {}) {
   });
 }
 
-function nativeBatch(calls, { stopOnError = true } = {}) {
+function nativeBatch(calls, { stopOnError = true, atomic = false } = {}) {
   const id = 'ai_' + (++reqSerial);
   return new Promise((resolve, reject) => {
     pendingNative.set(id, { resolve, reject, kind: 'batch' });
-    post({ type: 'aiBatch', id, calls: calls || [], stopOnError: !!stopOnError });
+    post({ type: 'aiBatch', id, calls: calls || [], stopOnError: !!stopOnError, atomic: !!atomic });
   });
 }
 
@@ -1412,10 +1413,34 @@ const runtime = (() => {
       const listFn = () => { assertLive(i); return host.listTools(i.key); };
       const batchFn = (calls, opts) => { assertLive(i); return host.batch ? host.batch(i.key, calls, opts) : nativeBatch(calls, opts); };
       const apiObj = Object.freeze({ call: callFn, listTools: listFn, batch: batchFn });
+      const subscribeFn = (filterOrFn, maybeFn) => {
+        assertLive(i);
+        const fn = typeof filterOrFn === 'function' ? filterOrFn : maybeFn;
+        const filter = typeof filterOrFn === 'function' ? {} : (filterOrFn && typeof filterOrFn === 'object' ? filterOrFn : {});
+        if (typeof fn !== 'function') throw fail('INVALID_SUBSCRIPTION', 'subscribe expects a callback function');
+        const entry = { filter, fn };
+        i.subscriptions.add(entry);
+        const off = () => i.subscriptions.delete(entry);
+        cleanup(i, off);
+        return off;
+      };
+      const addHook = (bucket, fn) => {
+        assertLive(i);
+        if (typeof fn !== 'function') throw fail('INVALID_HOOK', 'lifecycle hook expects a function');
+        bucket.add(fn);
+        const off = () => bucket.delete(fn);
+        cleanup(i, off);
+        return off;
+      };
+      const lifecycle = Object.freeze({
+        onHistory: fn => addHook(i.lifecycle.onHistory, fn),
+        onBeforeSave: fn => addHook(i.lifecycle.onBeforeSave, fn),
+        onFrame: fn => addHook(i.lifecycle.onFrame, fn)
+      });
       const ctx = {
         owner: plan.owner, id: plan.id, name: plan.name, context: plan.context,
         params: structuredClone(plan.params || {}), bindings: structuredClone(plan.bindings || {}),
-        signal: i.controller.signal, cleanup: fn => cleanup(i, fn), resources,
+        signal: i.controller.signal, cleanup: fn => cleanup(i, fn), resources, subscribe: subscribeFn, lifecycle,
         import: alias => { assertLive(i); if (!Object.hasOwn(plan.imports || {}, alias)) throw fail('UNKNOWN_IMPORT', 'Unknown internal source alias: ' + alias); return moduleFor(plan.imports[alias]); },
         call: callFn, listTools: listFn, frame: apiObj, api: apiObj
       };
@@ -1436,7 +1461,7 @@ const runtime = (() => {
       return Object.freeze(ctx);
     }
     async function start(key, plan) {
-      const i = { key, live: true, cleanups: new Set(), controller: new AbortController(), namespace: null, hooks: null };
+      const i = { key, live: true, cleanups: new Set(), subscriptions: new Set(), lifecycle: { onHistory: new Set(), onBeforeSave: new Set(), onFrame: new Set() }, controller: new AbortController(), namespace: null, hooks: null };
       active.set(key, i);
       try {
         const ns = await moduleFor(plan.source);
@@ -1446,6 +1471,9 @@ const runtime = (() => {
         if (hooks !== null && hooks !== undefined && (typeof hooks !== 'object' || Array.isArray(hooks))) throw fail('INVALID_ACTIVATION', 'activate(ctx) must return an object or nothing');
         i.hooks = hooks || {};
         if (typeof i.hooks.dispose === 'function') cleanup(i, () => i.hooks.dispose());
+        if (typeof i.hooks.onHistory === 'function') i.lifecycle.onHistory.add(i.hooks.onHistory);
+        if (typeof i.hooks.onBeforeSave === 'function') i.lifecycle.onBeforeSave.add(i.hooks.onBeforeSave);
+        if (typeof i.hooks.onFrame === 'function') i.lifecycle.onFrame.add(i.hooks.onFrame);
         assertLive(i);
         return { exports: [...new Set([...Object.keys(ns).filter(k => k !== 'activate' && typeof ns[k] === 'function'), ...Object.keys(i.hooks.exports || {}).filter(k => typeof i.hooks.exports[k] === 'function')])].slice(0, 256) };
       } catch (e) { stop(key); throw e; }
@@ -1453,9 +1481,71 @@ const runtime = (() => {
     function stop(key) {
       const i = active.get(key);
       if (!i) return;
-      i.live = false; active.delete(key); i.controller.abort();
+      i.live = false; active.delete(key);
+      i.subscriptions.clear(); i.lifecycle.onHistory.clear(); i.lifecycle.onBeforeSave.clear(); i.lifecycle.onFrame.clear();
+      i.controller.abort();
       for (const fn of i.cleanups) { i.cleanups.delete(fn); cleanOne(i, fn); }
       i.hooks = null; i.namespace = null;
+    }
+    function matchesSubscription(filter, ev) {
+      if (!filter || typeof filter !== 'object') return true;
+      if (Array.isArray(filter.events) && filter.events.length && !filter.events.includes(ev.type)) return false;
+      if (filter.objects && filter.objects !== 'all') {
+        const wanted = Array.isArray(filter.objects) ? filter.objects : [filter.objects];
+        const ids = Array.isArray(ev.objects) ? ev.objects : [];
+        if (!ids.some(id => wanted.includes(id))) return false;
+      }
+      if (filter.fields && filter.fields !== 'all') {
+        const wanted = Array.isArray(filter.fields) ? filter.fields : [filter.fields];
+        const fs = Array.isArray(ev.fields) ? ev.fields : [];
+        if (!fs.some(f => wanted.includes(f?.name) || wanted.includes(f?.owner + ':' + f?.name))) return false;
+      }
+      return true;
+    }
+    async function dispatchEvent(key, payload) {
+      const targets = key ? [active.get(key)].filter(Boolean) : [...active.values()];
+      for (const i of targets) {
+        if (!i.live) continue;
+        const ev = structuredClone(payload);
+        for (const sub of [...i.subscriptions]) {
+          if (!i.live) break;
+          if (!matchesSubscription(sub.filter, ev)) continue;
+          try { await Promise.resolve(sub.fn(ev)); } catch (e) { host.diagnostic(i.key, 'subscription', summarize(e)); }
+        }
+        if (ev.type === 'history' && i.lifecycle.onHistory.size) {
+          for (const fn of [...i.lifecycle.onHistory]) {
+            if (!i.live) break;
+            try { await Promise.resolve(fn({ action: ev.history || ev.reason || 'undo', objects: ev.objects, poses: ev.poses, frame: ev.frame, playing: ev.playing, revision: ev.revision })); }
+            catch (e) { host.diagnostic(i.key, 'onHistory', summarize(e)); }
+          }
+        }
+        if (ev.type === 'frame' && i.lifecycle.onFrame.size) {
+          for (const fn of [...i.lifecycle.onFrame]) {
+            if (!i.live) break;
+            try { await Promise.resolve(fn({ frame: ev.frame, playing: ev.playing, objects: ev.objects, poses: ev.poses, revision: ev.revision })); }
+            catch (e) { host.diagnostic(i.key, 'onFrame', summarize(e)); }
+          }
+        }
+      }
+      return { delivered: targets.length };
+    }
+    async function runBeforeSave(key, detail) {
+      const targets = key ? [active.get(key)].filter(Boolean) : [...active.values()];
+      let ran = 0;
+      for (const i of targets) {
+        if (!i.live || !i.lifecycle.onBeforeSave.size) continue;
+        for (const fn of [...i.lifecycle.onBeforeSave]) {
+          if (!i.live) break;
+          ran++;
+          try {
+            await Promise.race([
+              Promise.resolve(fn(structuredClone(detail || {}))),
+              new Promise((_, rej) => setTimeout(() => rej(fail('BEFORE_SAVE_TIMEOUT', 'onBeforeSave hook exceeded 5000ms budget')), 5000))
+            ]);
+          } catch (e) { host.diagnostic(i.key, 'onBeforeSave', summarize(e)); }
+        }
+      }
+      return { ran };
     }
     async function invoke(key, method, args) {
       const i = active.get(key);
@@ -1467,7 +1557,7 @@ const runtime = (() => {
       assertLive(i);
       return val;
     }
-    return { start, stop, invoke, stats: () => ({ modules: modules.size, activations: active.size }) };
+    return { start, stop, invoke, dispatchEvent, runBeforeSave, stats: () => ({ modules: modules.size, activations: active.size }) };
   }
   const main = createRealm({
     guard: key => { const i = [...instances.values()].find(v => v.realmKey === key); if (!i) throw makeErr('STALE_INSTANCE', 'Activation stopped'); guard(i, false); },
@@ -1504,6 +1594,8 @@ const runtime = (() => {
           if (m.operation === 'start') { alive.add(m.key); try { value = await realm.start(m.key, m.plan); } catch (e) { alive.delete(m.key); throw e; } }
           else if (m.operation === 'stop') { alive.delete(m.key); realm.stop(m.key); value = { stopped: true }; }
           else if (m.operation === 'invoke') value = await realm.invoke(m.key, m.method, m.args);
+          else if (m.operation === 'event') value = await realm.dispatchEvent(m.key || null, m.payload);
+          else if (m.operation === 'beforeSave') value = await realm.runBeforeSave(m.key || null, m.detail);
           else throw Object.assign(new Error('Unknown Worker operation'), { code: 'INVALID_OPERATION' });
           postMessage({ type: 'result', id: m.id, value });
         } catch (e) { postMessage({ type: 'result', id: m.id, error: prob(e) }); }
@@ -1667,7 +1759,40 @@ R"FRAME_SC_4(    const w = workers.get(context), affected = [];
       main: main.stats()
     };
   }
-  return Object.freeze({ start, stop, restart, invoke, poll, terminateContext, reconcile, status });
+  async function dispatchEvent(payload) {
+    const runningList = [...instances.values()].filter(i => i.live && i.state === 'running');
+    if (!runningList.length) return { delivered: 0 };
+    const tasks = [];
+    if (runningList.some(i => i.context === 'main')) {
+      tasks.push(main.dispatchEvent(null, payload).catch(e => console.error('Scene event error', e)));
+    }
+    const workerContexts = new Set(runningList.filter(i => i.context !== 'main').map(i => i.context));
+    for (const ctx of workerContexts) {
+      const w = workers.get(ctx);
+      if (w?.live) tasks.push(wReq(w, { operation: 'event', payload }).catch(e => console.error('Worker scene event error', e)));
+    }
+    await Promise.allSettled(tasks);
+    return { delivered: runningList.length };
+  }
+  async function runBeforeSave(detail) {
+    const runningList = [...instances.values()].filter(i => i.live && i.state === 'running');
+    if (!runningList.length) return { ran: 0 };
+    let ran = 0;
+    if (runningList.some(i => i.context === 'main')) {
+      const r = await main.runBeforeSave(null, detail).catch(e => { console.error('onBeforeSave error', e); return { ran: 0 }; });
+      ran += r?.ran || 0;
+    }
+    const workerContexts = new Set(runningList.filter(i => i.context !== 'main').map(i => i.context));
+    for (const ctx of workerContexts) {
+      const w = workers.get(ctx);
+      if (w?.live) {
+        const r = await wReq(w, { operation: 'beforeSave', detail }).catch(e => { console.error('Worker onBeforeSave error', e); return { ran: 0 }; });
+        ran += r?.ran || 0;
+      }
+    }
+    return { ran };
+  }
+  return Object.freeze({ start, stop, restart, invoke, poll, terminateContext, reconcile, status, dispatchEvent, runBeforeSave });
 })();
 window.framePrograms = runtime;
 
@@ -1732,6 +1857,11 @@ window.chrome?.webview?.addEventListener('message', ev => {
     return;
   }
 
+  if (msg.type === 'sceneEvent') {
+    if (msg.event) void runtime.dispatchEvent(msg.event);
+    return;
+  }
+
   if (msg.type === 'programCommand') {
     const { id, op, args = {} } = msg;
     Promise.resolve().then(async () => {
@@ -1742,6 +1872,7 @@ window.chrome?.webview?.addEventListener('message', ev => {
       if (op === 'invoke') return runtime.invoke(args);
       if (op === 'job') return runtime.poll(args);
       if (op === 'terminateContext') return runtime.terminateContext(args);
+      if (op === 'beforeSave') return await runtime.runBeforeSave(args);
       if (op === 'panel') {
         const patch = {};
         for (const k of ['mode','anchor','x','y','right','bottom','width','height','minWidth','minHeight','maxWidth','maxHeight','zIndex','visible','title','resizable','background']) {
@@ -3238,6 +3369,87 @@ void SceneControlHost::syncDocument(editor::CommandBus& bus,
     }
 }
 
+void SceneControlHost::notifySceneEvent(const SceneStore& scene,
+                                        const std::string& type,
+                                        const std::string& reason,
+                                        const std::string& historyAction,
+                                        const std::vector<std::string>& changedHashes) {
+    if (!isCompiledWithWebView2() || !shellReady_.load(std::memory_order_acquire)) return;
+
+    static std::atomic<u64> sEventRev{0ull};
+    const u64 rev = sEventRev.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
+
+    std::unordered_set<std::string> filterSet(changedHashes.begin(), changedHashes.end());
+    const bool useFilter = !filterSet.empty();
+
+    std::ostringstream oss;
+    oss << "{\"type\":\"sceneEvent\",\"event\":{\"type\":" << jsonEsc(type)
+        << ",\"reason\":" << jsonEsc(reason.empty() ? type : reason)
+        << ",\"revision\":" << rev
+        << ",\"frame\":" << scene.animation().timeline().currentFrame
+        << ",\"playing\":" << (scene.animation().timeline().playing ? "true" : "false")
+        << ",\"history\":" << (historyAction.empty() ? "null" : jsonEsc(historyAction))
+        << ",\"objects\":[";
+
+    std::vector<u32> includedSlots;
+    const u32 n = scene.count();
+    includedSlots.reserve(useFilter ? filterSet.size() : n);
+    bool firstObj = true;
+    for (u32 i = 0; i < n; ++i) {
+        const std::string hex = scene.guids()[i].toHex();
+        if (useFilter && !filterSet.count(hex)) continue;
+        if (!firstObj) oss << ",";
+        firstObj = false;
+        oss << jsonEsc(hex);
+        includedSlots.push_back(i);
+    }
+
+    auto emitMat12Mm = [&](const Mat4d& m) {
+        oss << "[" << m.m[0] << "," << m.m[1] << "," << m.m[2] << ","
+            << m.m[4] << "," << m.m[5] << "," << m.m[6] << ","
+            << m.m[8] << "," << m.m[9] << "," << m.m[10] << ","
+            << (m.m[12] * 1000.0) << "," << (m.m[13] * 1000.0) << "," << (m.m[14] * 1000.0) << "]";
+    };
+    auto emitMat16Mm = [&](const Mat4d& m) {
+        oss << "[" << m.m[0] << "," << m.m[1] << "," << m.m[2] << ",0,"
+            << m.m[4] << "," << m.m[5] << "," << m.m[6] << ",0,"
+            << m.m[8] << "," << m.m[9] << "," << m.m[10] << ",0,"
+            << (m.m[12] * 1000.0) << "," << (m.m[13] * 1000.0) << "," << (m.m[14] * 1000.0) << ",1]";
+    };
+
+    oss << "],\"poses\":{";
+    for (size_t k = 0; k < includedSlots.size(); ++k) {
+        if (k > 0u) oss << ",";
+        const u32 i = includedSlots[k];
+        const Mat4d world = scene.computeLiveWorldTransform(i);
+        const Vec3d wp = world.translationVec();
+        oss << jsonEsc(scene.guids()[i].toHex()) << ":{\"pos\":["
+            << (wp.x * 1000.0) << "," << (wp.y * 1000.0) << "," << (wp.z * 1000.0) << "],\"matrix\":";
+        emitMat12Mm(scene.localTransforms()[i]);
+        oss << ",\"pivot\":";
+        emitMat12Mm(scene.localPivots()[i]);
+        oss << ",\"worldMatrix\":";
+        emitMat16Mm(world);
+        oss << "}";
+    }
+    oss << "},\"fields\":[]}}";
+    enqueueToWeb(oss.str());
+}
+
+bool SceneControlHost::runBeforeSave(editor::CommandBus& bus,
+                                     SceneStore& scene,
+                                     const std::string& format,
+                                     u32 timeoutMs,
+                                     const std::function<void(const std::string& toolName)>& onToolExecuted) {
+    if (!isCompiledWithWebView2() || !isStarted() || !shellReady_.load(std::memory_order_acquire)) return true;
+    std::ostringstream args;
+    args << "{\"format\":" << jsonEsc(format.empty() ? "hash" : format)
+         << ",\"frame\":" << scene.animation().timeline().currentFrame
+         << ",\"playing\":" << (scene.animation().timeline().playing ? "true" : "false") << "}";
+    std::string outJson;
+    return callRuntimeCommand("beforeSave", args.str(), bus, scene, outJson, timeoutMs, onToolExecuted);
+}
+
 bool SceneControlHost::pump(editor::CommandBus& bus,
                             SceneStore& scene,
                             const std::function<void(const std::string& toolName)>& onToolExecuted) {
@@ -3311,7 +3523,10 @@ bool SceneControlHost::pump(editor::CommandBus& bus,
             if (parseSimpleJson(req.payloadJson, j)) {
                 const std::string callsRaw = j.get("calls") ? j.get("calls")->rawSlice : "[]";
                 const bool stopOnErr = !(j.get("stopOnError") && j.get("stopOnError")->kind == SimpleJson::Kind::Bool && !j.get("stopOnError")->bVal);
-                bridgeReq = "{\"op\":\"batch\",\"calls\":" + callsRaw + ",\"stopOnError\":" + (stopOnErr ? "true" : "false") + "}";
+                const bool atomic = (j.get("atomic") && j.get("atomic")->kind == SimpleJson::Kind::Bool && j.get("atomic")->bVal);
+                bridgeReq = "{\"op\":\"batch\",\"calls\":" + callsRaw +
+                            ",\"stopOnError\":" + (stopOnErr ? "true" : "false") +
+                            ",\"atomic\":" + (atomic ? "true" : "false") + "}";
             } else {
                 bridgeReq = "{\"op\":\"batch\",\"calls\":[]}";
             }

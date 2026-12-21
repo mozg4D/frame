@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-XaFKUANHDVxChDkKdz6HIFtf4MXN1CctKWwcbNoWSiE=">
-<meta name="frame-version" content="2026 21 dec 22:55">
+<meta name="frame-wasm" content="sha256-cpQKzPEFdIDJteOrAvhPmNJyItjoXywWn3+vlLeA1tU=">
+<meta name="frame-version" content="2026 22 dec 01:15">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -9479,6 +9479,7 @@ function frameEvaluateAnimation(frame, loopWrap = false) {
     FrameSplinePhysics.onTimelineFrame(frame, loopWrap);
   window.frameEngine?.animationFinish();
   FramePlugins.dispatch('animation', frame);
+  globalThis.frameProgramNotifyFrame?.(frame, !!playing);
   syncHUD();
   if (activeTab === 'tabMaterialMgr') syncMaterial();
   if (!numericSession) {
@@ -14477,15 +14478,23 @@ const FrameFields=(()=>{
       FrameParameters.validate(plan.n.type, plan.params);
     }
   }
-  if ([...plans.values()].some(p => Object.entries(p.metadata).some(([k, v]) => p.n[k] !== v) ||
-        Object.entries(p.params).some(([k, v]) => p.n.params[k] !== v)))
+  const wrote = [...plans.values()].some(p => Object.entries(p.metadata).some(([k, v]) => p.n[k] !== v) ||
+        Object.entries(p.params).some(([k, v]) => p.n.params[k] !== v));
+  if (wrote)
     commit(() => {
       for (const p of plans.values()) {
         Object.assign(p.n, p.metadata);
         if (Object.keys(p.params).length) Object.assign(p.n.params, p.params);
       }
     });
-  return writes.map(w => read(w.owner, w.field, index));
+  const out = writes.map(w => read(w.owner, w.field, index));
+  if (wrote) globalThis.frameProgramNotifyChange?.({
+    type: 'fields',
+    reason: 'fields.write',
+    objects: [...new Set(writes.map(w => w.owner).filter(o => o && o !== 'scene'))],
+    fields: out.map(f => ({ owner: f.owner, name: f.field, revision: f.revision, value: f.value }))
+  });
+  return out;
  }
  return Object.freeze({specs,limits,validate,descriptor,read,list,readBatch,write});
 })();
@@ -16267,8 +16276,32 @@ function createSceneProgramRuntime(services) {
         dom(node){assert(i);cleanup(i,()=>node.remove());return node;},
         objectURL(blob){assert(i);const url=URL.createObjectURL(blob);cleanup(i,()=>URL.revokeObjectURL(url));return url;}
       };
+      const subscribeFn = (filterOrFn, maybeFn) => {
+        assert(i);
+        const fn = typeof filterOrFn === 'function' ? filterOrFn : maybeFn;
+        const filter = typeof filterOrFn === 'function' ? {} : (filterOrFn && typeof filterOrFn === 'object' ? filterOrFn : {});
+        if (typeof fn !== 'function') throw fail('INVALID_SUBSCRIPTION', 'subscribe expects a callback function');
+        const entry = { filter, fn };
+        i.subscriptions.add(entry);
+        const off = () => i.subscriptions.delete(entry);
+        cleanup(i, off);
+        return off;
+      };
+      const addHook = (bucket, fn) => {
+        assert(i);
+        if (typeof fn !== 'function') throw fail('INVALID_HOOK', 'lifecycle hook expects a function');
+        bucket.add(fn);
+        const off = () => bucket.delete(fn);
+        cleanup(i, off);
+        return off;
+      };
+      const lifecycle = Object.freeze({
+        onHistory: fn => addHook(i.lifecycle.onHistory, fn),
+        onBeforeSave: fn => addHook(i.lifecycle.onBeforeSave, fn),
+        onFrame: fn => addHook(i.lifecycle.onFrame, fn)
+      });
       const ctx={owner:plan.owner,id:plan.id,name:plan.name,context:plan.context,params:structuredClone(plan.params||{}),bindings:structuredClone(plan.bindings||{}),signal:i.controller.signal,
-        cleanup:fn=>cleanup(i,fn),resources,
+        cleanup:fn=>cleanup(i,fn),resources,subscribe:subscribeFn,lifecycle,
         import:alias=>{assert(i);if(!Object.hasOwn(plan.imports||{},alias))throw fail('UNKNOWN_IMPORT','Unknown internal source alias: '+alias);return moduleFor(plan.imports[alias]);},
         call:(name,args={})=>{assert(i);return host.call(i.key,name,args);},
         listTools:()=>{assert(i);return host.listTools(i.key);},
@@ -16292,13 +16325,16 @@ function createSceneProgramRuntime(services) {
     }
     async function start(key,plan){
       pendingWork++;
-      const i={key,live:true,cleanups:new Set(),controller:new AbortController(),namespace:null,hooks:null};active.set(key,i);
+      const i={key,live:true,cleanups:new Set(),subscriptions:new Set(),lifecycle:{onHistory:new Set(),onBeforeSave:new Set(),onFrame:new Set()},controller:new AbortController(),namespace:null,hooks:null};active.set(key,i);
       try{
         const namespace=await moduleFor(plan.source);assert(i);i.namespace=namespace;
         const hooks=typeof namespace.activate==='function'?await namespace.activate(contextFor(i,plan)):null;
         if(hooks!==null&&hooks!==undefined&&(typeof hooks!=='object'||Array.isArray(hooks)))throw fail('INVALID_ACTIVATION','activate(ctx) must return an object or nothing');
         i.hooks=hooks||{};
         if(typeof i.hooks.dispose==='function')cleanup(i,()=>i.hooks.dispose());
+        if(typeof i.hooks.onHistory==='function')i.lifecycle.onHistory.add(i.hooks.onHistory);
+        if(typeof i.hooks.onBeforeSave==='function')i.lifecycle.onBeforeSave.add(i.hooks.onBeforeSave);
+        if(typeof i.hooks.onFrame==='function')i.lifecycle.onFrame.add(i.hooks.onFrame);
         assert(i);
         return {
           exports: [
@@ -16310,7 +16346,67 @@ function createSceneProgramRuntime(services) {
         };
       }catch(e){stop(key);throw e;}finally{pendingWork--;}
     }
-    function stop(key){const i=active.get(key);if(!i)return;i.live=false;active.delete(key);i.controller.abort();for(const fn of i.cleanups){i.cleanups.delete(fn);cleanOne(i,fn);}i.hooks=null;i.namespace=null;}
+    function stop(key){const i=active.get(key);if(!i)return;i.live=false;active.delete(key);i.subscriptions.clear();i.lifecycle.onHistory.clear();i.lifecycle.onBeforeSave.clear();i.lifecycle.onFrame.clear();i.controller.abort();for(const fn of i.cleanups){i.cleanups.delete(fn);cleanOne(i,fn);}i.hooks=null;i.namespace=null;}
+    function matchesSubscription(filter, ev){
+      if(!filter||typeof filter!=='object')return true;
+      if(Array.isArray(filter.events)&&filter.events.length&&!filter.events.includes(ev.type))return false;
+      if(filter.objects&&filter.objects!=='all'){
+        const wanted=Array.isArray(filter.objects)?filter.objects:[filter.objects];
+        const ids=Array.isArray(ev.objects)?ev.objects:[];
+        if(!ids.some(id=>wanted.includes(id)))return false;
+      }
+      if(filter.fields&&filter.fields!=='all'){
+        const wanted=Array.isArray(filter.fields)?filter.fields:[filter.fields];
+        const fs=Array.isArray(ev.fields)?ev.fields:[];
+        if(!fs.some(f=>wanted.includes(f?.name)||wanted.includes(f?.owner+':'+f?.name)))return false;
+      }
+      return true;
+    }
+    async function dispatchEvent(key, payload){
+      const targets=key?[active.get(key)].filter(Boolean):[...active.values()];
+      for(const i of targets){
+        if(!i.live)continue;
+        const ev=structuredClone(payload);
+        for(const sub of [...i.subscriptions]){
+          if(!i.live)break;
+          if(!matchesSubscription(sub.filter,ev))continue;
+          try{await Promise.resolve(sub.fn(ev));}catch(e){host.diagnostic(i.key,'subscription',summarize(e));}
+        }
+        if(ev.type==='history'&&i.lifecycle.onHistory.size){
+          for(const fn of [...i.lifecycle.onHistory]){
+            if(!i.live)break;
+            try{await Promise.resolve(fn({action:ev.history||ev.reason||'undo',objects:ev.objects,poses:ev.poses,frame:ev.frame,playing:ev.playing,revision:ev.revision}));}
+            catch(e){host.diagnostic(i.key,'onHistory',summarize(e));}
+          }
+        }
+        if(ev.type==='frame'&&i.lifecycle.onFrame.size){
+          for(const fn of [...i.lifecycle.onFrame]){
+            if(!i.live)break;
+            try{await Promise.resolve(fn({frame:ev.frame,playing:ev.playing,objects:ev.objects,poses:ev.poses,revision:ev.revision}));}
+            catch(e){host.diagnostic(i.key,'onFrame',summarize(e));}
+          }
+        }
+      }
+      return {delivered:targets.length};
+    }
+    async function runBeforeSave(key, detail){
+      const targets=key?[active.get(key)].filter(Boolean):[...active.values()];
+      let ran=0;
+      for(const i of targets){
+        if(!i.live||!i.lifecycle.onBeforeSave.size)continue;
+        for(const fn of [...i.lifecycle.onBeforeSave]){
+          if(!i.live)break;
+          ran++;
+          try{
+            await Promise.race([
+              Promise.resolve(fn(structuredClone(detail||{}))),
+              new Promise((_,rej)=>setTimeout(()=>rej(fail('BEFORE_SAVE_TIMEOUT','onBeforeSave hook exceeded 5000ms budget')),5000))
+            ]);
+          }catch(e){host.diagnostic(i.key,'onBeforeSave',summarize(e));}
+        }
+      }
+      return {ran};
+    }
     async function invoke(key,method,args,message=false){
 
       const i=active.get(key);if(!i)throw fail('NOT_RUNNING','Scene program is not active');assert(i);
@@ -16320,7 +16416,7 @@ function createSceneProgramRuntime(services) {
       return transfers.get(result)||{value:result,transfer:[]};}finally{pendingWork--;}
     }
     function clearModules(){modules.clear();moduleBytes=0;}
-    return {start,stop,invoke,clearModules,stats:()=>({modules:modules.size,moduleBytes,pendingWork,activations:active.size,resources:[...active.values()].reduce((n,i)=>n+i.cleanups.size,0)})};
+    return {start,stop,invoke,dispatchEvent,runBeforeSave,clearModules,stats:()=>({modules:modules.size,moduleBytes,pendingWork,activations:active.size,resources:[...active.values()].reduce((n,i)=>n+i.cleanups.size,0)})};
   }
   const main=createRealm({
     guard:key=>{const i=[...instances.values()].find(value=>value.realmKey===key);if(!i)throw error('STALE_INSTANCE','Activation no longer exists');guard(i,false);},
@@ -16359,6 +16455,8 @@ function createSceneProgramRuntime(services) {
           else if(m.operation==='stop'){alive.delete(m.key);realm.stop(m.key);output={value:{stopped:true},transfer:[]};}
           else if(m.operation==='invoke')output=await realm.invoke(m.key,m.method,m.args,false);
           else if(m.operation==='message')output=await realm.invoke(m.key,null,m.data,true);
+          else if(m.operation==='event')output={value:await realm.dispatchEvent(m.key||null,m.payload),transfer:[]};
+          else if(m.operation==='beforeSave')output={value:await realm.runBeforeSave(m.key||null,m.detail),transfer:[]};
           else throw Object.assign(new Error('Unknown Worker operation'),{code:'INVALID_OPERATION'});
           postMessage({type:'result',id:m.id,value:output.value},output.transfer);
         }catch(e){try{postMessage({type:'result',id:m.id,error:problem(e)});}catch(_) {}}
@@ -16677,7 +16775,41 @@ function createSceneProgramRuntime(services) {
     }
     notify({ type: 'disposed' });
   }
-  return Object.freeze({start,stop,restart,invoke,status,poll,reconcile,dispose,terminateContext,invokeDirect:target=>direct(target,false),postMessage:target=>direct(target,true)});
+  async function dispatchEvent(payload){
+    if(disposed)return {delivered:0};
+    const runningList=[...instances.values()].filter(i=>i.live&&i.state==='running');
+    if(!runningList.length)return {delivered:0};
+    const tasks=[];
+    const mainActive=runningList.some(i=>i.context==='main');
+    if(mainActive)tasks.push(main.dispatchEvent(null,payload).catch(e=>notify({type:'diagnostic',phase:'event',error:problem(e)})));
+    const workerContexts=new Set(runningList.filter(i=>i.context!=='main').map(i=>i.context));
+    for(const ctx of workerContexts){
+      const w=workers.get(ctx);
+      if(w?.live)tasks.push(request(w,{operation:'event',payload}).catch(e=>notify({type:'diagnostic',phase:'event',context:ctx,error:problem(e)})));
+    }
+    await Promise.allSettled(tasks);
+    return {delivered:runningList.length};
+  }
+  async function runBeforeSave(detail){
+    if(disposed)return {ran:0};
+    const runningList=[...instances.values()].filter(i=>i.live&&i.state==='running');
+    if(!runningList.length)return {ran:0};
+    let ran=0;
+    if(runningList.some(i=>i.context==='main')){
+      const r=await main.runBeforeSave(null,detail).catch(e=>{notify({type:'diagnostic',phase:'onBeforeSave',error:problem(e)});return {ran:0};});
+      ran+=r?.ran||0;
+    }
+    const workerContexts=new Set(runningList.filter(i=>i.context!=='main').map(i=>i.context));
+    for(const ctx of workerContexts){
+      const w=workers.get(ctx);
+      if(w?.live){
+        const r=await request(w,{operation:'beforeSave',detail}).catch(e=>{notify({type:'diagnostic',phase:'onBeforeSave',context:ctx,error:problem(e)});return {ran:0};});
+        ran+=r?.ran||0;
+      }
+    }
+    return {ran};
+  }
+  return Object.freeze({start,stop,restart,invoke,status,poll,reconcile,dispose,terminateContext,dispatchEvent,runBeforeSave,invokeDirect:target=>direct(target,false),postMessage:target=>direct(target,true)});
 }
 
 function createSceneProgramPlans(services){
@@ -16878,10 +17010,50 @@ const FrameScenePrograms=(()=>{
      multipleWindows: true,
      fullscreen: true,
      customAttributes: false,
-     fieldSubscriptions: false,
-     frameLifecycle: false,
+     fieldSubscriptions: true,
+     frameLifecycle: true,
      testCopies: false
    });
+ let eventSeq = 0, beforeSaveActive = false;
+ function buildEventPayload({ type = 'transform', reason = null, history = null, objects = null, fields = null, frame = timelineFrame, isPlaying = !!playing } = {}) {
+   const snap = window.frameEngine?.poseSnapshot?.(objects) || { objects: [], poses: {} };
+   return {
+     type,
+     reason: reason || type,
+     revision: ++eventSeq,
+     frame,
+     playing: isPlaying,
+     history,
+     objects: Array.isArray(objects) && objects.length ? objects : snap.objects,
+     poses: snap.poses,
+     fields: Array.isArray(fields) ? fields : []
+   };
+ }
+ function notifyChange(detail = {}) {
+   if (!runtime || !installed) return Promise.resolve({ delivered: 0 });
+   return runtime.dispatchEvent(buildEventPayload(detail));
+ }
+ function notifyFrame(frame, isPlaying) {
+   if (!runtime || !installed) return;
+   runtime.dispatchEvent(buildEventPayload({ type: 'frame', reason: 'frame', frame, isPlaying }));
+ }
+ async function runBeforeSave(detail = {}) {
+   if (!runtime || !installed || beforeSaveActive) return { ran: 0 };
+   beforeSaveActive = true;
+   try {
+     return await runtime.runBeforeSave({
+       format: detail.format || 'hash',
+       path: detail.path || null,
+       frame: timelineFrame,
+       playing: !!playing
+     });
+   } finally {
+     beforeSaveActive = false;
+   }
+ }
+ window.frameProgramNotifyHistory = (action, objects = null) => notifyChange({ type: 'history', reason: action, history: action, objects });
+ window.frameProgramNotifyChange = detail => notifyChange(detail);
+ window.frameProgramNotifyFrame = (frame, isPlaying) => notifyFrame(frame, isPlaying);
  function changed(reason) {
    plans.invalidate({ document: reason === 'document' });
    if (reason === 'document') {
@@ -16909,6 +17081,9 @@ const FrameScenePrograms=(()=>{
  return Object.freeze({
      capabilities,
      changed,
+     notifyChange,
+     notifyFrame,
+     runBeforeSave,
      exportPlans: () => createSceneProgramPlans({
          getDocument: () => ({ ready: FrameAuthorData.ready }), owners: () => FrameAuthorData.owners(),
          root: () => FrameAuthorData.root()
@@ -16993,6 +17168,16 @@ const FrameScenePrograms=(()=>{
        portableApi: 'Use ctx.api.call / ctx.call + ctx.control.register + transform.setLiveBatch for 60+ FPS portable panels that run identically in Browser and Frame.exe.',
        window: globalThis.frameHTMLPlayer ? 'In-page Player interface + optional overlays/windows' :
          'Same-origin popups and viewport overlays; configurable via AI API'
+     },
+     subscriptions: {
+       subscribe: 'ctx.subscribe(filter, handler) -> unsubscribe (auto-cleaned on stop). Filter: { objects?: string[]|"all", fields?: string[]|"all", events?: ("transform"|"objects"|"fields"|"history"|"frame")[] }.',
+       payload: '{ type, reason, revision, frame, playing, history: "undo"|"redo"|null, objects: string[], poses: Record<string, { pos, matrix, pivot, worldMatrix }>, fields: Array<{ owner, name, revision, value }> }'
+     },
+     lifecycle: {
+       hooks: 'ctx.lifecycle.{onHistory, onBeforeSave, onFrame}(fn) or return { onHistory, onBeforeSave, onFrame } from activate(ctx).',
+       onHistory: 'Invoked after Undo/Redo replay with { action: "undo"|"redo", objects, poses, frame, playing, revision }.',
+       onBeforeSave: 'Awaited sequentially before HASH/export serialization (5000ms budget per hook) so controllers can flush dependent geometry before bytes are written.',
+       onFrame: 'Invoked when timeline frame changes with { frame, playing, objects, poses, revision }.'
      },
      scope: 'Arbitrary JavaScript with native main-tab DOM/core access and optional named Workers. No sandbox or tool allowlist; lifecycle helpers are optional. Native browser rules apply.'
    };
@@ -17253,6 +17438,10 @@ function frameSnapshotContent(value) {
   return frameValueKey(data);
 }
 let frameUIUndoSequence=[],frameUIRedoSequence=[];
+const frameAtomicGroups=new Map();
+window.frameAtomicGroups=frameAtomicGroups;
+window.frameHistoryGroup=seq=>seq?frameAtomicGroups.get(seq)||0:0;
+window.frameSwapUIRedo=next=>{const saved={stack:redoStack,seq:frameUIRedoSequence};redoStack=next?next.stack:[];frameUIRedoSequence=next?next.seq:[];return saved;};
 const frameTextureRemovalHistory=new WeakMap();
 window.frameClearUIRedo=()=>{redoStack=[];frameUIRedoSequence=[];};
 window.frameHistorySequence=back=>(back?frameUIUndoSequence:frameUIRedoSequence).at(-1)||0;
@@ -20760,7 +20949,18 @@ function frameAuthoring(n) {
     animation.push(structuredClone(row));
   const creaseAngle = framePolygonCreaseType(n.type) ?
     (tracks?.get('param:' + frameCreaseAngleKey)?.base ?? framePolygonCreaseAngle(n)) : undefined;
+  const hasNamedSurfaces = !!(n.namedSurfaces && Object.keys(n.namedSurfaces).length);
+  const cellMasks = n.tags.filter(t => t.kind === 'material' && (t.surface || t.surfaces?.length || t.cellKeys?.length || t.cells?.length)).map(t => ({
+    material: t.materialUID || materials[t.material || 0]?.uid || '',
+    ...t.uid ? { tagUid: t.uid }: {},
+    ...!t.mask ? { cellOnly: true }: {},
+    ...t.surface ? { surface: t.surface }: {},
+    ...t.surfaces?.length ? { surfaces: [...t.surfaces] }: {},
+    ...t.cells?.length ? { cells: [...t.cells] }: {},
+    ...t.cellKeys?.length ? { cellKeys: [...t.cellKeys] }: {}
+  })).filter(c => c.material);
   return n.authorData || tags.length || animation.length || uvPatchTag ||
+    hasNamedSurfaces || cellMasks.length ||
     n.physics || creaseAngle !== undefined && creaseAngle !== frameDefaultCreaseAngle ||
     n.emptyMesh || n.validFillet || n.pluginRecords || n.browserHidden ||
     n.fileMount || n.fileSource || n.instanceCloud || ignored?.plugin ||
@@ -20775,6 +20975,8 @@ function frameAuthoring(n) {
     ...n.fileMount ? { fileMount: n.fileMount }: {},
     ...n.fileSource ? { fileSource: n.fileSource }: {},
     ...n.instanceCloud ? { instanceCloud: structuredClone(n.instanceCloud) }: {},
+    ...hasNamedSurfaces ? { namedSurfaces: structuredClone(n.namedSurfaces) }: {},
+    ...cellMasks.length ? { cellMasks }: {},
     ...uvPatchTag ? {
       patchUV: {
         version: 1,
@@ -20819,9 +21021,32 @@ function frameRestoreAuthoring(n, a) {
   if (a?.authorData) n.authorData = FrameAuthorData.envelope(a.authorData);
   delete n.ignoredAuthoring;
   delete n.physics;
+  delete n.namedSurfaces;
   if (n.type === 'mesh')
     n.params[frameCreaseAngleKey] = a?.creaseAngle ?? frameDefaultCreaseAngle;
   if (!a) return;
+  if (a.namedSurfaces && typeof a.namedSurfaces === 'object') n.namedSurfaces = structuredClone(a.namedSurfaces);
+  if (Array.isArray(a.cellMasks) && a.cellMasks.length) {
+    const slots = frameUIMaterialSlots(), paired = new Set();
+    for (const cm of a.cellMasks) {
+      if (!cm || typeof cm.material !== 'string') continue;
+      let target = null;
+      if (cm.tagUid) target = n.tags.find((t, ti) => !paired.has(ti) && t.kind === 'material' && t.uid === cm.tagUid && t.materialUID === cm.material);
+      if (!target) target = n.tags.find((t, ti) => !paired.has(ti) && t.kind === 'material' && t.materialUID === cm.material && t.mask);
+      if (!target && cm.cellOnly) {
+        target = { kind: 'material', uid: cm.tagUid || FrameHash.newId(), material: slots.get(cm.material) ?? 0, materialUID: cm.material, mask: null, params: {} };
+        n.tags.push(target);
+      } else if (!target) {
+        target = { kind: 'material', uid: cm.tagUid || FrameHash.newId(), material: slots.get(cm.material) ?? 0, materialUID: cm.material, mask: null, params: {} };
+        n.tags.push(target);
+      }
+      paired.add(n.tags.indexOf(target));
+      if (cm.surface) target.surface = cm.surface;
+      if (Array.isArray(cm.surfaces) && cm.surfaces.length) target.surfaces = [...cm.surfaces];
+      if (Array.isArray(cm.cells) && cm.cells.length) target.cells = [...cm.cells];
+      if (Array.isArray(cm.cellKeys) && cm.cellKeys.length) target.cellKeys = [...cm.cellKeys];
+    }
+  }
   const ignored = { tags: [], animation: [] };
   if (a.emptyMesh) {
     n.type = 'mesh';
@@ -20969,6 +21194,37 @@ function frameValidateAuthoring(value) {
   if (a.emptyMesh !== undefined && a.emptyMesh !== true)
     throw Error('Invalid empty mesh metadata');
   if (a.patchUV !== undefined) frameValidatePatchUV(a.patchUV);
+  if (a.namedSurfaces !== undefined) {
+    if (!a.namedSurfaces || typeof a.namedSurfaces !== 'object' || Array.isArray(a.namedSurfaces))
+      throw Error('Invalid namedSurfaces metadata');
+    const entries = Object.entries(a.namedSurfaces);
+    if (entries.length > 10000) throw Error('Too many namedSurfaces');
+    for (const [sName, def] of entries) {
+      if (!sName || sName.length > 256 || !def || typeof def !== 'object' || Array.isArray(def))
+        throw Error('Invalid named surface entry');
+      if (def.cells !== undefined && (!Array.isArray(def.cells) || def.cells.length > 100000 ||
+          def.cells.some(c => !Number.isInteger(c) || c < 0)))
+        throw Error('Invalid named surface cells');
+      if (def.cellKeys !== undefined && (!Array.isArray(def.cellKeys) || def.cellKeys.length > 100000 ||
+          def.cellKeys.some(k => typeof k !== 'string' || k.length > 262144)))
+        throw Error('Invalid named surface cellKeys');
+    }
+  }
+  if (a.cellMasks !== undefined) {
+    if (!Array.isArray(a.cellMasks) || a.cellMasks.length > 10000)
+      throw Error('Invalid cellMasks metadata');
+    for (const cm of a.cellMasks) {
+      if (!cm || typeof cm !== 'object' || Array.isArray(cm) ||
+          typeof cm.material !== 'string' || !/^[0-9a-f]{32}$/.test(cm.material) ||
+          cm.tagUid !== undefined && (typeof cm.tagUid !== 'string' || !/^[0-9a-f]{32}$/.test(cm.tagUid)) ||
+          cm.cellOnly !== undefined && typeof cm.cellOnly !== 'boolean' ||
+          cm.surface !== undefined && (typeof cm.surface !== 'string' || !cm.surface || cm.surface.length > 256) ||
+          cm.surfaces !== undefined && (!Array.isArray(cm.surfaces) || cm.surfaces.some(s => typeof s !== 'string' || !s || s.length > 256)) ||
+          cm.cells !== undefined && (!Array.isArray(cm.cells) || cm.cells.some(c => !Number.isInteger(c) || c < 0)) ||
+          cm.cellKeys !== undefined && (!Array.isArray(cm.cellKeys) || cm.cellKeys.some(k => typeof k !== 'string' || k.length > 262144)))
+        throw Error('Invalid cellMasks entry');
+    }
+  }
   if (a.physics !== undefined) frameValidatePhysics(a.physics);
   if (a.fillet) {
     if (!a.fillet || typeof a.fillet !== 'object' || Array.isArray(a.fillet))
@@ -21143,13 +21399,25 @@ function frameValidateAuthoring(value) {
 function frameUIMaterialSlots(){const slots=new Map();materials.forEach((m,i)=>{if(!slots.has(m.uid))slots.set(m.uid,i);});return slots;}
 function frameUITags(tags,slots){return (tags||[]).map(t=>t.kind==='material'?{...t,material:slots.get(t.materialUID)??0,params:{}}:{...t,params:{...t.params}});}
 function frameMaterialOwner(n,selection=true){return selection&&n?.type==='spline'&&FrameSpline.selection(n.nativeHash).size?FrameSpline.patchOwner(n)||n:n;}
-function frameSetMaterialTag(n,index,mask=null,target=null){
+function frameHasPersistentCellMeta(t){return !!(t&&(t.surface||t.surfaces?.length||t.cellKeys?.length||t.cells?.length));}
+function frameSetMaterialTag(n,index,mask=null,target=null,cellMeta=null){
   frameEditingMaterialTag=null;
-  target??=!mask?n.tags.findLast(t=>t.kind==='material'&&!t.mask):null;
+  const hasCellMeta=frameHasPersistentCellMeta(cellMeta);
+  target??=(!mask&&!hasCellMeta)?n.tags.findLast(t=>t.kind==='material'&&!t.mask&&!frameHasPersistentCellMeta(t)):null;
   if(target?.kind==='material')target.material=index;else{target={kind:'material',uid:crypto.randomUUID().replaceAll('-',''),material:index,mask,params:{}};n.tags.push(target);}
+  if(mask!==undefined&&mask!==null)target.mask=mask;
+  if(hasCellMeta){
+    if(cellMeta.surface)target.surface=cellMeta.surface;else delete target.surface;
+    if(cellMeta.surfaces?.length)target.surfaces=[...cellMeta.surfaces];else delete target.surfaces;
+    if(cellMeta.cells?.length)target.cells=[...cellMeta.cells];else delete target.cells;
+    if(cellMeta.cellKeys?.length)target.cellKeys=[...cellMeta.cellKeys];else delete target.cellKeys;
+  }else if(!target.mask&&!frameHasPersistentCellMeta(target)){
+    delete target.surface;delete target.surfaces;delete target.cells;delete target.cellKeys;
+  }
   target.materialUID=materials[index].uid;frameChangedMaterials.add(target.materialUID);
   const compact=n.librarySlots?.find(slot=>slot.uid===target.uid);if(compact)compact.materialUID=target.materialUID;
-  if(!target.mask)n.tags=n.tags.filter(t=>t.kind!=='material'||t.mask||t===target);return target;
+  const isMasked=!!(target.mask||frameHasPersistentCellMeta(target));
+  if(!isMasked)n.tags=n.tags.filter(t=>t.kind!=='material'||t.mask||frameHasPersistentCellMeta(t)||t===target);return target;
 }
 async function frameAssignMaterial(owner,index,fromEditor=false,targetIndex=null){
   const picked=node(owner),n=frameMaterialOwner(picked,targetIndex===null),material=materials[index];if(!n?.nativeHash||!material)return;
@@ -23965,7 +24233,7 @@ FrameViewWindows.onWindow('frame-engine-mode',e=>{
 });
 FrameViewWindows.onWindow('frame-engine-scene',e=>{
   FrameAuthorData.invalidateDocument(false);
-  FrameMorph.closePose(false);nodes=[];selected.clear();selectedTag=null;selectedTags.clear();focusId=anchorId=null;undoStack=[];redoStack=[];frameUIUndoSequence=[];frameUIRedoSequence=[];
+  FrameMorph.closePose(false);nodes=[];selected.clear();selectedTag=null;selectedTags.clear();focusId=anchorId=null;undoStack=[];redoStack=[];frameUIUndoSequence=[];frameUIRedoSequence=[];if(typeof frameAtomicGroups!=='undefined')frameAtomicGroups.clear();
   frameChannels.clear();
   frameChannelSelection = [];
   frameCurves.context = [];
@@ -37127,6 +37395,161 @@ const FrameWasmCore=(()=>{
         const ref={o:4},r32=()=>{const v=d2.getUint32(ref.o,true);ref.o+=4;return v;},rStr=()=>{const n=r32(),s=n?td.decode(bytes.subarray(ref.o,ref.o+n)):'';ref.o+=n;return s;};
         const rSL=()=>{const n=r32(),a=new Array(n);for(let i=0;i<n;i++)a[i]=rStr();return a;};
         return {ok:bytes[ref.o++]!==0,errors:rSL(),warnings:rSL(),vertices:r32(),segments:r32(),sequences:r32(),approximationPoints:r32()};
+      },
+      clearanceClosest(ex,mem,err,alloc,takeBytes,setA,setB,opts={}){
+        const encSet=list=>(list||[]).map(m=>{
+          const idB=te.encode(String(m?.id??'')),occB=te.encode(String(m?.occurrenceId??m?.id??''));
+          const pos=m?.positions instanceof Float32Array?m.positions:Float32Array.from(m?.positions||[]);
+          const idx=m?.indices instanceof Uint32Array?m.indices:Uint32Array.from(m?.indices||[]);
+          const wm=m?.worldMatrix&&m.worldMatrix.length===16?m.worldMatrix:[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1];
+          const vc=Math.floor(pos.length/3),ic=idx.length;
+          return {idB,occB,pos,idx,wm,cs:Number.isFinite(+m?.coordScale)?+m.coordScale:1,vc,ic,sz:8+idB.byteLength+occB.byteLength+8+128+8+vc*12+ic*4};
+        });
+        const aL=encSet(setA),bL=encSet(setB);
+        const exIds=(opts.excludedIds||[]).map(s=>te.encode(String(s)));
+        const exPairs=(opts.excludedPairs||[]).map(s=>te.encode(String(s)));
+        let sz=4+24+4+4+4+4;
+        for(const m of aL)sz+=m.sz;for(const m of bL)sz+=m.sz;
+        for(const b of exIds)sz+=4+b.byteLength;for(const b of exPairs)sz+=4+b.byteLength;
+        const buf=new Uint8Array(sz),d=new DataView(buf.buffer);let o=0;
+        const wS=b=>{d.setUint32(o,b.byteLength,true);o+=4;buf.set(b,o);o+=b.byteLength;};
+        const w3=v=>{d.setFloat64(o,+v[0]||0,true);o+=8;d.setFloat64(o,+v[1]||0,true);o+=8;d.setFloat64(o,+v[2]||0,true);o+=8;};
+        const wSet=list=>{d.setUint32(o,list.length>>>0,true);o+=4;for(const m of list){wS(m.idB);wS(m.occB);d.setFloat64(o,m.cs,true);o+=8;for(let k=0;k<16;k++){d.setFloat64(o,+m.wm[k]||0,true);o+=8;}d.setUint32(o,m.vc>>>0,true);o+=4;if(m.vc){const pb=new Uint8Array(m.pos.buffer,m.pos.byteOffset,m.vc*12);buf.set(pb,o);o+=m.vc*12;}d.setUint32(o,m.ic>>>0,true);o+=4;if(m.ic){const ib=new Uint8Array(m.idx.buffer,m.idx.byteOffset,m.ic*4);buf.set(ib,o);o+=m.ic*4;}}};
+        buf[o++]=0x43;buf[o++]=0x4c;buf[o++]=0x43;buf[o++]=0x31;
+        w3(opts.shiftA||[0,0,0]);wSet(aL);wSet(bL);
+        d.setUint32(o,exIds.length>>>0,true);o+=4;for(const b of exIds)wS(b);
+        d.setUint32(o,exPairs.length>>>0,true);o+=4;for(const b of exPairs)wS(b);
+        const pIn=alloc(buf);let bytes;
+        try{const h=ex.frame_wasm_clearance_closest(pIn,buf.byteLength>>>0);if(!h)throw Error(err());bytes=takeBytes(h);}finally{ex.frame_wasm_free(pIn);}
+        const d2=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);if(bytes.byteLength<13||d2.getUint32(0,true)!==0x4f434c43)throw Error('Invalid CLCO response');
+        const ref={o:4},r32=()=>{const v=d2.getUint32(ref.o,true);ref.o+=4;return v;},r64=()=>{const v=d2.getFloat64(ref.o,true);ref.o+=8;return v;};
+        const rStr=()=>{const n=r32(),s=n?td.decode(bytes.subarray(ref.o,ref.o+n)):'';ref.o+=n;return s;};
+        const fl=bytes[ref.o++],distance=r64(),pointA=[r64(),r64(),r64()],pointB=[r64(),r64(),r64()];
+        return {valid:(fl&1)!==0,intersecting:(fl&2)!==0,distance,pointA,pointB,idA:rStr(),idB:rStr(),occurrenceA:rStr(),occurrenceB:rStr(),triA:r32(),triB:r32(),pairsChecked:r32(),excludedPairs:r32()};
+      },
+      clearanceSwept(ex,mem,err,alloc,takeBytes,movingSet,staticSet,opts={}){
+        const encSet=list=>(list||[]).map(m=>{
+          const idB=te.encode(String(m?.id??'')),occB=te.encode(String(m?.occurrenceId??m?.id??''));
+          const pos=m?.positions instanceof Float32Array?m.positions:Float32Array.from(m?.positions||[]);
+          const idx=m?.indices instanceof Uint32Array?m.indices:Uint32Array.from(m?.indices||[]);
+          const wm=m?.worldMatrix&&m.worldMatrix.length===16?m.worldMatrix:[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1];
+          const vc=Math.floor(pos.length/3),ic=idx.length;
+          return {idB,occB,pos,idx,wm,cs:Number.isFinite(+m?.coordScale)?+m.coordScale:1,vc,ic,sz:8+idB.byteLength+occB.byteLength+8+128+8+vc*12+ic*4};
+        });
+        const aL=encSet(movingSet),bL=encSet(staticSet);
+        const exIds=(opts.excludedIds||[]).map(s=>te.encode(String(s)));
+        const exPairs=(opts.excludedPairs||[]).map(s=>te.encode(String(s)));
+        let sz=4+24+32+4+4+4+4;
+        for(const m of aL)sz+=m.sz;for(const m of bL)sz+=m.sz;
+        for(const b of exIds)sz+=4+b.byteLength;for(const b of exPairs)sz+=4+b.byteLength;
+        const buf=new Uint8Array(sz),d=new DataView(buf.buffer);let o=0;
+        const wS=b=>{d.setUint32(o,b.byteLength,true);o+=4;buf.set(b,o);o+=b.byteLength;};
+        const w3=v=>{d.setFloat64(o,+v[0]||0,true);o+=8;d.setFloat64(o,+v[1]||0,true);o+=8;d.setFloat64(o,+v[2]||0,true);o+=8;};
+        const wSet=list=>{d.setUint32(o,list.length>>>0,true);o+=4;for(const m of list){wS(m.idB);wS(m.occB);d.setFloat64(o,m.cs,true);o+=8;for(let k=0;k<16;k++){d.setFloat64(o,+m.wm[k]||0,true);o+=8;}d.setUint32(o,m.vc>>>0,true);o+=4;if(m.vc){const pb=new Uint8Array(m.pos.buffer,m.pos.byteOffset,m.vc*12);buf.set(pb,o);o+=m.vc*12;}d.setUint32(o,m.ic>>>0,true);o+=4;if(m.ic){const ib=new Uint8Array(m.idx.buffer,m.idx.byteOffset,m.ic*4);buf.set(ib,o);o+=m.ic*4;}}};
+        buf[o++]=0x43;buf[o++]=0x4c;buf[o++]=0x53;buf[o++]=0x31;
+        w3(opts.direction||[1,0,0]);
+        d.setFloat64(o,Number.isFinite(+opts.travelMin)?+opts.travelMin:0,true);o+=8;
+        d.setFloat64(o,Number.isFinite(+opts.travelMax)?+opts.travelMax:0,true);o+=8;
+        d.setFloat64(o,Number.isFinite(+opts.clearanceMargin)?+opts.clearanceMargin:0,true);o+=8;
+        d.setFloat64(o,Number.isFinite(+opts.tolerance)?+opts.tolerance:1e-4,true);o+=8;
+        wSet(aL);wSet(bL);
+        d.setUint32(o,exIds.length>>>0,true);o+=4;for(const b of exIds)wS(b);
+        d.setUint32(o,exPairs.length>>>0,true);o+=4;for(const b of exPairs)wS(b);
+        const pIn=alloc(buf);let bytes;
+        try{const h=ex.frame_wasm_clearance_swept(pIn,buf.byteLength>>>0);if(!h)throw Error(err());bytes=takeBytes(h);}finally{ex.frame_wasm_free(pIn);}
+        const d2=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);if(bytes.byteLength<13||d2.getUint32(0,true)!==0x4f534c43)throw Error('Invalid CLSO response');
+        const ref={o:4},r32=()=>{const v=d2.getUint32(ref.o,true);ref.o+=4;return v;},r64=()=>{const v=d2.getFloat64(ref.o,true);ref.o+=8;return v;};
+        const rStr=()=>{const n=r32(),s=n?td.decode(bytes.subarray(ref.o,ref.o+n)):'';ref.o+=n;return s;};
+        const rCt=()=>{const f=bytes[ref.o++];const travel=r64(),distance=r64(),pointA=[r64(),r64(),r64()],pointB=[r64(),r64(),r64()];return {hit:(f&1)!==0,intersecting:(f&2)!==0,travel,distance,pointA,pointB,fromId:rStr(),toId:rStr(),fromOccurrence:rStr(),toOccurrence:rStr()};};
+        const fl=bytes[ref.o++],pairsChecked=r32(),excludedPairs=r32(),travelMin=r64(),travelMax=r64(),clearanceMargin=r64();
+        return {valid:(fl&1)!==0,clear:(fl&2)!==0,pairsChecked,excludedPairs,travelMin,travelMax,clearanceMargin,firstContact:rCt(),minClearance:rCt()};
+      },
+      beltRoute(ex,mem,err,alloc,takeBytes,input={},buildMode=0){
+        const hasS=Array.isArray(input.startAttachment)&&input.startAttachment.length>=3;
+        const hasE=Array.isArray(input.endAttachment)&&input.endAttachment.length>=3;
+        const rollers=(input.rollers||[]).map(rl=>({idB:te.encode(String(rl?.id??'')),center:rl?.center||[0,0,0],axis:rl?.axis||[0,1,0],pitchRadius:+rl?.pitchRadius||10,side:rl?.side==='back'?1:0,wrapSign:Math.trunc(+rl?.wrapSign||0),twistAfterDeg:+rl?.twistAfterDeg||(+rl?.twistDeg||0)}));
+        let sz=6+(hasS?24:0)+(hasE?24:0)+40+4;
+        for(const rl of rollers)sz+=4+rl.idB.byteLength+24+24+8+1+4+8;
+        const buf=new Uint8Array(sz),d=new DataView(buf.buffer);let o=0;
+        const wS=b=>{d.setUint32(o,b.byteLength,true);o+=4;buf.set(b,o);o+=b.byteLength;};
+        const w3=v=>{d.setFloat64(o,+v[0]||0,true);o+=8;d.setFloat64(o,+v[1]||0,true);o+=8;d.setFloat64(o,+v[2]||0,true);o+=8;};
+        buf[o++]=0x42;buf[o++]=0x4c;buf[o++]=0x54;buf[o++]=0x31;
+        buf[o++]=(input.closed?1:0)|(hasS?2:0)|(hasE?4:0);
+        buf[o++]=buildMode&255;
+        if(hasS)w3(input.startAttachment);if(hasE)w3(input.endAttachment);
+        const sec=input.section||{};
+        d.setFloat64(o,Number.isFinite(+sec.width)?+sec.width:15,true);o+=8;
+        d.setFloat64(o,Number.isFinite(+sec.backingOffset)?+sec.backingOffset:1.38,true);o+=8;
+        d.setFloat64(o,Number.isFinite(+sec.tipOffset)?+sec.tipOffset:2.42,true);o+=8;
+        d.setFloat64(o,Number.isFinite(+input.initialTwistDeg)?+input.initialTwistDeg:0,true);o+=8;
+        d.setFloat64(o,Number.isFinite(+input.approxAngleDeg)?+input.approxAngleDeg:5,true);o+=8;
+        d.setUint32(o,rollers.length>>>0,true);o+=4;
+        for(const rl of rollers){wS(rl.idB);w3(rl.center);w3(rl.axis);d.setFloat64(o,rl.pitchRadius,true);o+=8;buf[o++]=rl.side;d.setInt32(o,rl.wrapSign|0,true);o+=4;d.setFloat64(o,rl.twistAfterDeg,true);o+=8;}
+        const pIn=alloc(buf);let bytes;
+        try{const h=ex.frame_wasm_belt_route(pIn,buf.byteLength>>>0);if(!h)throw Error(err());bytes=takeBytes(h);}finally{ex.frame_wasm_free(pIn);}
+        const d2=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);if(bytes.byteLength<13||d2.getUint32(0,true)!==0x4f544c42)throw Error('Invalid BLTO response');
+        const ref={o:4},r32=()=>{const v=d2.getUint32(ref.o,true);ref.o+=4;return v;},ri32=()=>{const v=d2.getInt32(ref.o,true);ref.o+=4;return v;},r64=()=>{const v=d2.getFloat64(ref.o,true);ref.o+=8;return v;};
+        const rStr=()=>{const n=r32(),s=n?td.decode(bytes.subarray(ref.o,ref.o+n)):'';ref.o+=n;return s;};
+        const fl=bytes[ref.o++],error=rStr();
+        const out={ok:(fl&1)!==0,closed:(fl&2)!==0,error,pitchLengthMm:r64(),totalWrapDeg:r64(),totalArcMm:r64(),totalSpanMm:r64(),section:{width:r64(),backingOffset:r64(),tipOffset:r64()},rollers:[],spans:[],cage:null};
+        const rc=r32();for(let i=0;i<rc;i++)out.rollers.push({id:rStr(),center:[r64(),r64(),r64()],axis:[r64(),r64(),r64()],pitchRadius:r64(),side:bytes[ref.o++]===1?'back':'tooth',wrapSign:ri32(),entryPoint:[r64(),r64(),r64()],exitPoint:[r64(),r64(),r64()],entryRadial:[r64(),r64(),r64()],exitRadial:[r64(),r64(),r64()],wrapAngleDeg:r64(),arcLengthMm:r64()});
+        const sc=r32();for(let i=0;i<sc;i++)out.spans.push({fromId:rStr(),toId:rStr(),startPoint:[r64(),r64(),r64()],endPoint:[r64(),r64(),r64()],direction:[r64(),r64(),r64()],lengthMm:r64(),twistDeg:r64(),crossed:bytes[ref.o++]!==0,startToothDir:[r64(),r64(),r64()],endToothDir:[r64(),r64(),r64()],startWidthDir:[r64(),r64(),r64()],endWidthDir:[r64(),r64(),r64()]});
+        if(fl&4){
+          const c=rdCage(bytes,d2,ref);
+          const cc=r32();
+          if(cc>0){
+            const fills=new Array(cc);
+            for(let i=0;i<cc;i++){
+              const gk=bytes[ref.o++],pf=bytes[ref.o++],lc=r32(),loops=new Array(lc);
+              for(let j=0;j<lc;j++){const ec=r32(),lp=new Array(ec);for(let k=0;k<ec;k++){const ei=r32();lp[k]={edge:c.sIds[ei],reversed:bytes[ref.o++]!==0};}loops[j]=lp;}
+              fills[i]={id:i+1,planar:(pf&2)!==0,sides:loops[0]?loops[0].length:0,loops,grid:gk===2?'lathe':gk===1?'sweep':undefined};
+            }
+            c.cage.sourceCells=fills;
+          }
+          out.cage=c.cage;
+        }
+        return out;
+      },
+      stockAudit(ex,mem,err,alloc,takeBytes,sheet={}){
+        const sIdB=te.encode(String(sheet.id??'')),sNameB=te.encode(String(sheet.name??''));
+        const sRec=encCage(sheet.sheetCage||{});
+        const sWm=sheet.worldMatrix&&sheet.worldMatrix.length===16?sheet.worldMatrix:[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1];
+        const contours=(sheet.contours||[]).map(c=>{
+          const idB=te.encode(String(c.id??'')),nameB=te.encode(String(c.name??''));
+          const cids=(c.consumerIds||[]).map(s=>te.encode(String(s)));
+          const rec=encCage(c.cage||{});
+          const wm=c.worldMatrix&&c.worldMatrix.length===16?c.worldMatrix:[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1];
+          let csz=8+idB.byteLength+nameB.byteLength+8+8+128+rec.size;for(const b of cids)csz+=4+b.byteLength;
+          return {idB,nameB,cids,rec,wm,cs:Number.isFinite(+c.coordScale)?+c.coordScale:1,cc:(c.consumerCount??cids.length)>>>0,csz};
+        });
+        let sz=4+8+sIdB.byteLength+sNameB.byteLength+1+24+128+sRec.size+4;
+        for(const c of contours)sz+=c.csz;
+        const buf=new Uint8Array(sz),d=new DataView(buf.buffer);let o=0;
+        const wS=b=>{d.setUint32(o,b.byteLength,true);o+=4;buf.set(b,o);o+=b.byteLength;};
+        buf[o++]=0x53;buf[o++]=0x54;buf[o++]=0x4b;buf[o++]=0x31;
+        wS(sIdB);wS(sNameB);buf[o++]=sheet.checkSheetEdge?1:0;
+        d.setFloat64(o,Number.isFinite(+sheet.coordScale)?+sheet.coordScale:1,true);o+=8;
+        d.setFloat64(o,Number.isFinite(+sheet.cutterAllowanceMm)?+sheet.cutterAllowanceMm:0,true);o+=8;
+        d.setFloat64(o,Number.isFinite(+sheet.edgeAllowanceMm)?+sheet.edgeAllowanceMm:0,true);o+=8;
+        for(let k=0;k<16;k++){d.setFloat64(o,+sWm[k]||0,true);o+=8;}
+        o=wrCage(buf,d,o,sRec);
+        d.setUint32(o,contours.length>>>0,true);o+=4;
+        for(const c of contours){
+          wS(c.idB);wS(c.nameB);d.setFloat64(o,c.cs,true);o+=8;d.setUint32(o,c.cc,true);o+=4;d.setUint32(o,c.cids.length>>>0,true);o+=4;
+          for(const b of c.cids)wS(b);
+          for(let k=0;k<16;k++){d.setFloat64(o,+c.wm[k]||0,true);o+=8;}
+          o=wrCage(buf,d,o,c.rec);
+        }
+        const pIn=alloc(buf);let bytes;
+        try{const h=ex.frame_wasm_stock_audit(pIn,buf.byteLength>>>0);if(!h)throw Error(err());bytes=takeBytes(h);}finally{ex.frame_wasm_free(pIn);}
+        const d2=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);if(bytes.byteLength<13||d2.getUint32(0,true)!==0x4f4b5453)throw Error('Invalid STKO response');
+        const ref={o:4},r32=()=>{const v=d2.getUint32(ref.o,true);ref.o+=4;return v;},r64=()=>{const v=d2.getFloat64(ref.o,true);ref.o+=8;return v;};
+        const rStr=()=>{const n=r32(),s=n?td.decode(bytes.subarray(ref.o,ref.o+n)):'';ref.o+=n;return s;};
+        const ok=bytes[ref.o++]!==0,error=rStr(),id=rStr(),name=rStr();
+        const out={ok,error,id,name,sheetAreaMm2:r64(),sheetWidthMm:r64(),sheetHeightMm:r64(),installedAreaMm2:r64(),spareAreaMm2:r64(),totalUsedAreaMm2:r64(),wasteAreaMm2:r64(),installedYieldPct:r64(),spareYieldPct:r64(),totalYieldPct:r64(),installedCount:r32(),spareCount:r32(),cutterAllowanceMm:r64(),edgeAllowanceMm:r64(),minContourGapMm:r64(),contours:[],clearanceViolations:[]};
+        const cc=r32();for(let i=0;i<cc;i++){const cid=rStr(),cname=rStr(),areaMm2=r64(),perimeterMm=r64(),widthMm=r64(),heightMm=r64(),minGapToPeerMm=r64(),minGapToEdgeMm=r64(),fl=bytes[ref.o++],consumerCount=r32(),cn=r32(),consumerIds=[];for(let j=0;j<cn;j++)consumerIds.push(rStr());out.contours.push({id:cid,name:cname,areaMm2,perimeterMm,widthMm,heightMm,minGapToPeerMm,minGapToEdgeMm,consumed:(fl&1)!==0,spare:(fl&2)!==0,outOfBounds:(fl&4)!==0,consumerCount,consumerIds});}
+        const vc=r32();for(let i=0;i<vc;i++)out.clearanceViolations.push({kind:rStr(),idA:rStr(),nameA:rStr(),idB:rStr(),nameB:rStr(),gapMm:r64(),requiredMm:r64(),overlapping:bytes[ref.o++]!==0,pointA:[r64(),r64(),r64()],pointB:[r64(),r64(),r64()]});
+        return out;
       }
     };
   }
@@ -37948,6 +38371,10 @@ const FrameWasmCore=(()=>{
     splineSetSegmentsAsSequence(data,segments){requireReady();stats.splineAuthorOps++;return spHelpers.splineSetSegmentsAsSequence(ex,mem,lastErr,allocCopy,takeBytes,data,segments);},
     splineResolveTopology(data){requireReady();stats.splineAuthorOps++;return spHelpers.splineResolveTopology(ex,mem,lastErr,allocCopy,takeBytes,data);},
     splineValidate(data){requireReady();stats.splineAuthorOps++;return spHelpers.splineValidate(ex,mem,lastErr,allocCopy,takeBytes,data);},
+    clearanceClosest(setA,setB,opts={}){requireReady();stats.geometryOps++;return spHelpers.clearanceClosest(ex,mem,lastErr,allocCopy,takeBytes,setA,setB,opts);},
+    clearanceSwept(movingSet,staticSet,opts={}){requireReady();stats.geometryOps++;return spHelpers.clearanceSwept(ex,mem,lastErr,allocCopy,takeBytes,movingSet,staticSet,opts);},
+    beltRoute(input={},buildMode=0){requireReady();stats.geometryOps++;return spHelpers.beltRoute(ex,mem,lastErr,allocCopy,takeBytes,input,buildMode);},
+    stockAudit(sheet={}){requireReady();stats.geometryOps++;return spHelpers.stockAudit(ex,mem,lastErr,allocCopy,takeBytes,sheet);},
     polygonKernel(d){requireReady();stats.polygonOps++;return runWasmPolygonKernel({ex,mem,err:lastErr,alloc:allocCopy,takeBytes},d);},
     diagnostics:()=>({
       ready:!!ex,abiVersion:ex?ex.frame_wasm_abi_version():0,modulePath:MODULE_PATH,profile:'speed-O3-simd128',
@@ -43183,6 +43610,7 @@ window.frameEngine=(()=>{
     function notifyTransformUI(scope=null,hud=false){coordinateCache=null;
       const repeated=hud&&previousTransformNotice?.epoch===poseEpoch&&previousTransformNotice.scene===scene;if(repeated)scope=previousTransformNotice.scope;
       previousTransformNotice={scope,epoch:poseEpoch,scene};FramePlugins.dispatch('frames');window.dispatchEvent(new CustomEvent('frame-engine-transform',{detail:{scope,hud,repeated}}));
+      if(!repeated&&typeof editDrag!=='undefined'&&!editDrag&&typeof gizmoSession!=='undefined'&&!gizmoSession&&globalThis.frameProgramNotifyChange){const sc=scope?.owners?[...scope.owners]:(scope&&typeof scope[Symbol.iterator]==='function'?[...scope]:null);globalThis.frameProgramNotifyChange({type:'transform',reason:hud?'hud':'transform',objects:sc});}
     }
     function transformPoseScope(before,roots){
       if(!before.hashes||scene.meshes.length<256)return null;flushReplicaPublication();
@@ -55139,6 +55567,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
         ));
       appearanceSignature = '';
       syncMaterials();
+      if(!runtime)globalThis.frameProgramNotifyChange?.({type:'objects',reason:'objects'});
     }
     async function restoreStructure(objects, selection, preserveCameras = false, runtime = false) {
       FrameAuthorData.reset(runtime);
@@ -56083,160 +56512,194 @@ fn occupied(p:vec2i,channel:u32)->bool{
     async function undoEdit(){
       if (editDrag || gizmoSession || editFinishing || undoBusy || button.disabled)
         return;
-      coreNumeric = null;
-      const geometry = undoGPU || undoRAM.at(-1), metadata = metaUndo.at(-1), ui =
-        window.frameHistorySequence?.(true) || 0;
-      if (!ui && !metadata && !geometry) return;
-      FrameAuthorData.reset();
-      if (ui > Math.max(geometry?.sequence || 0, metadata?.sequence || 0)) {
-        undoBusy = true;
-        try {
-          await frameUndoUI(true); } finally {
-          undoBusy = false;
-          window.frameProgramRefresh?.('history-ready');
-        }
-        return;
-      }
-      if (metadata && (!geometry || metadata.sequence > (geometry.sequence || 0))) {
-        if (metadata.copy)
-          FrameAuthorData.preflightObjects(metadata.before, poseObjects());
-        metaUndo.pop();
-        if (metadata.copy) {
-          const gpu = renderer, epoch = gpu.historyEpoch || 0;
+      const topUndoSeq = () => {
+        const g = undoGPU || undoRAM.at(-1), m = metaUndo.at(-1), u = window.frameHistorySequence?.(true) || 0;
+        return Math.max(u, m?.sequence || 0, g?.sequence || 0);
+      };
+      const stepUndo = async () => {
+        coreNumeric = null;
+        const geometry = undoGPU || undoRAM.at(-1), metadata = metaUndo.at(-1), ui =
+          window.frameHistorySequence?.(true) || 0;
+        if (!ui && !metadata && !geometry) return false;
+        FrameAuthorData.reset();
+        if (ui > Math.max(geometry?.sequence || 0, metadata?.sequence || 0)) {
           undoBusy = true;
           try {
-            const pending = prepareObjectCopyArchive(metadata);
-            if (pending) await pending;
-            await undoObjectCopy(metadata);
-          } catch (error) {
-            if (renderer === gpu && (gpu.historyEpoch || 0) === epoch)
-              metaUndo.push(metadata);
-            else releaseMetadataAction(metadata);
-            throw error;
-          } finally {
-            appearanceRestorePin = null;
+            await frameUndoUI(true); } finally {
             undoBusy = false;
             window.frameProgramRefresh?.('history-ready');
           }
-        } else restoreFrames(metadata.before, true, metadata.after);
-        metaRedo.push(metadata);
-        return;
-      }
-      if(!geometry)return;undoBusy=true;const action={frames:snapshotFrames(),sequence:geometry.sequence};let redo,target;
-      try {
-        if (reportUndo([action], [geometry, action]) === false)
-          throw Error('Undo frame metadata exceeds its RAM budget.');
-        if (archiveTask) await archiveTask;
-        target = undoGPU || undoRAM.at(-1);
-        redo = await snapshotForRedo(target);
-        appearanceRestorePin = redo;
-        await archiveRedoRecord(redo, target);
-        await undoGeometryEdit(true);
-        if (target.frameBefore) restoreFrames(target.frameBefore, true, true);
-        action.geometry = redo;
-        metaRedo.push(action);
-        redo = null;
-        notifyTransformUI();
-      } catch (error) {
-        if (redo) {
-          if (redo.ram && redo.gpu === renderer && (redo.historyEpoch || 0) === (renderer.historyEpoch || 0))
-            undoBytes -= redo.bytes;
-          discardRecord(redo);
+          return true;
         }
-        editError(error);
-      } finally {
-        if (!metaRedo.includes(action) && action.metadataBytes)
-          releaseMetadataAction(action);
-        if (target?.metadataBytes) releaseMetadataAction(target);
-        appearanceRestorePin = null;
-        undoBusy = false;
-        window.frameProgramRefresh?.('history-ready');
-        reportUndo();
-        touchActivity();
-      }
+        if (metadata && (!geometry || metadata.sequence > (geometry.sequence || 0))) {
+          if (metadata.copy)
+            FrameAuthorData.preflightObjects(metadata.before, poseObjects());
+          metaUndo.pop();
+          if (metadata.copy) {
+            const gpu = renderer, epoch = gpu.historyEpoch || 0;
+            undoBusy = true;
+            try {
+              const pending = prepareObjectCopyArchive(metadata);
+              if (pending) await pending;
+              await undoObjectCopy(metadata);
+            } catch (error) {
+              if (renderer === gpu && (gpu.historyEpoch || 0) === epoch)
+                metaUndo.push(metadata);
+              else releaseMetadataAction(metadata);
+              throw error;
+            } finally {
+              appearanceRestorePin = null;
+              undoBusy = false;
+              window.frameProgramRefresh?.('history-ready');
+            }
+          } else restoreFrames(metadata.before, true, metadata.after);
+          metaRedo.push(metadata);
+          return true;
+        }
+        if(!geometry)return false;undoBusy=true;const action={frames:snapshotFrames(),sequence:geometry.sequence};let redo,target;
+        try {
+          if (reportUndo([action], [geometry, action]) === false)
+            throw Error('Undo frame metadata exceeds its RAM budget.');
+          if (archiveTask) await archiveTask;
+          target = undoGPU || undoRAM.at(-1);
+          redo = await snapshotForRedo(target);
+          appearanceRestorePin = redo;
+          await archiveRedoRecord(redo, target);
+          await undoGeometryEdit(true);
+          if (target.frameBefore) restoreFrames(target.frameBefore, true, true);
+          action.geometry = redo;
+          metaRedo.push(action);
+          redo = null;
+          notifyTransformUI();
+        } catch (error) {
+          if (redo) {
+            if (redo.ram && redo.gpu === renderer && (redo.historyEpoch || 0) === (renderer.historyEpoch || 0))
+              undoBytes -= redo.bytes;
+            discardRecord(redo);
+          }
+          editError(error);
+        } finally {
+          if (!metaRedo.includes(action) && action.metadataBytes)
+            releaseMetadataAction(action);
+          if (target?.metadataBytes) releaseMetadataAction(target);
+          appearanceRestorePin = null;
+          undoBusy = false;
+          window.frameProgramRefresh?.('history-ready');
+          reportUndo();
+          touchActivity();
+        }
+        return true;
+      };
+      const firstSeq = topUndoSeq();
+      if (!firstSeq) return;
+      const group = window.frameHistoryGroup?.(firstSeq) || 0;
+      let didAny = false;
+      do {
+        if (!(await stepUndo())) break;
+        didAny = true;
+      } while (group && (window.frameHistoryGroup?.(topUndoSeq()) || 0) === group);
+      if (didAny && !globalThis.__frameSuppressHistoryEvent) globalThis.frameProgramNotifyHistory?.('undo');
     }
     async function redoEdit(){
       if (editDrag || gizmoSession || editFinishing || undoBusy || button.disabled)
         return;
-      coreNumeric = null;
-      const next = metaRedo.at(-1), ui = window.frameHistorySequence?.(false) || 0;
-      if (!ui && !next) return;
-      FrameAuthorData.reset();
-      if (ui && (!next || ui < (next.sequence || 0))) {
-        undoBusy = true;
-        try {
-          await frameUndoUI(false); } finally {
-          undoBusy = false;
-          window.frameProgramRefresh?.('history-ready');
-        }
-        return;
-      }
-      if (next?.copy)
-        FrameAuthorData.preflightObjects(next.after, poseObjects());
-      const action = metaRedo.pop();
-      if (!action) return;
-      if (!action.geometry) {
-        if (action.copy) {
-          const gpu = renderer, epoch = gpu.historyEpoch || 0;
+      const topRedoSeq = () => {
+        const next = metaRedo.at(-1), ui = window.frameHistorySequence?.(false) || 0;
+        if (!ui && !next) return 0;
+        if (ui && (!next || ui < (next.sequence || 0))) return ui;
+        return next?.sequence || 0;
+      };
+      const stepRedo = async () => {
+        coreNumeric = null;
+        const next = metaRedo.at(-1), ui = window.frameHistorySequence?.(false) || 0;
+        if (!ui && !next) return false;
+        FrameAuthorData.reset();
+        if (ui && (!next || ui < (next.sequence || 0))) {
           undoBusy = true;
           try {
-            await redoObjectCopy(action); } catch (error) {
-            if (renderer === gpu && (gpu.historyEpoch || 0) === epoch)
-              metaRedo.push(action);
-            else releaseMetadataAction(action);
-            throw error;
-          } finally {
-            appearanceRestorePin = null;
+            await frameUndoUI(false); } finally {
             undoBusy = false;
             window.frameProgramRefresh?.('history-ready');
           }
-        } else restoreFrames(action.after, true, action.before);
-        metaUndo.push(action);
-        return;
-      }
-      const record=action.geometry;undoBusy=true;let previous,restoring=false;
-      try {
-        previous = await snapshotForRedo(record);
-        appearanceRestorePin = previous;
-        previous.sequence = action.sequence || ++transformSequence;
-        previous.frameBefore = snapshotFrames();
-        if (reportUndo([previous], [record, previous]) === false)
-          throw Error('Redo frame metadata exceeds its RAM budget.');
-        if (undoGPU) {
-          await archiveUndo(false);
-          if (undoGPU) discardRecord(undoGPU);
+          return true;
         }
-        restoring = true;
-        if (record.topology) await restoreTopologyRecord(record);
-        else restoreRecord(record);
-        await restoreGeometryMorphs(record);
-        restoreFrames(action.frames, true, true);
-        previous.frameAfter = snapshotFrames();
-        undoGPU = previous;
-        previous = null;
-        reportUndo();
-        for (const state of record.states || [record])
-          await readBounds(state.mesh);
-        syncReplicas();
-        await refreshSelectionBounds();
-        notifyTransformUI();
-        await draw();
-      } finally {
-        appearanceRestorePin = null;
-        undoBusy = false;
-        window.frameProgramRefresh?.('history-ready');
-        const live = !record.gpu || record.gpu === renderer && (record.historyEpoch || 0) === (renderer.historyEpoch ||
-            0);
-        if (!restoring && live) metaRedo.push(action);
-        else {
-          if (record.ram && live) undoBytes -= record.bytes;
-          discardRecord(record);
-          if (action.metadataBytes) releaseMetadataAction(action);
+        if (next?.copy)
+          FrameAuthorData.preflightObjects(next.after, poseObjects());
+        const action = metaRedo.pop();
+        if (!action) return false;
+        if (!action.geometry) {
+          if (action.copy) {
+            const gpu = renderer, epoch = gpu.historyEpoch || 0;
+            undoBusy = true;
+            try {
+              await redoObjectCopy(action); } catch (error) {
+              if (renderer === gpu && (gpu.historyEpoch || 0) === epoch)
+                metaRedo.push(action);
+              else releaseMetadataAction(action);
+              throw error;
+            } finally {
+              appearanceRestorePin = null;
+              undoBusy = false;
+              window.frameProgramRefresh?.('history-ready');
+            }
+          } else restoreFrames(action.after, true, action.before);
+          metaUndo.push(action);
+          return true;
         }
-        if (previous) discardRecord(previous);
-        reportUndo();
-        touchActivity();
-      }
+        const record=action.geometry;undoBusy=true;let previous,restoring=false;
+        try {
+          previous = await snapshotForRedo(record);
+          appearanceRestorePin = previous;
+          previous.sequence = action.sequence || ++transformSequence;
+          previous.frameBefore = snapshotFrames();
+          if (reportUndo([previous], [record, previous]) === false)
+            throw Error('Redo frame metadata exceeds its RAM budget.');
+          if (undoGPU) {
+            await archiveUndo(false);
+            if (undoGPU) discardRecord(undoGPU);
+          }
+          restoring = true;
+          if (record.topology) await restoreTopologyRecord(record);
+          else restoreRecord(record);
+          await restoreGeometryMorphs(record);
+          restoreFrames(action.frames, true, true);
+          previous.frameAfter = snapshotFrames();
+          undoGPU = previous;
+          previous = null;
+          reportUndo();
+          for (const state of record.states || [record])
+            await readBounds(state.mesh);
+          syncReplicas();
+          await refreshSelectionBounds();
+          notifyTransformUI();
+          await draw();
+        } finally {
+          appearanceRestorePin = null;
+          undoBusy = false;
+          window.frameProgramRefresh?.('history-ready');
+          const live = !record.gpu || record.gpu === renderer && (record.historyEpoch || 0) === (renderer.historyEpoch ||
+              0);
+          if (!restoring && live) metaRedo.push(action);
+          else {
+            if (record.ram && live) undoBytes -= record.bytes;
+            discardRecord(record);
+            if (action.metadataBytes) releaseMetadataAction(action);
+          }
+          if (previous) discardRecord(previous);
+          reportUndo();
+          touchActivity();
+        }
+        return true;
+      };
+      const firstSeq = topRedoSeq();
+      if (!firstSeq) return;
+      const group = window.frameHistoryGroup?.(firstSeq) || 0;
+      let didAny = false;
+      do {
+        if (!(await stepRedo())) break;
+        didAny = true;
+      } while (group && (window.frameHistoryGroup?.(topRedoSeq()) || 0) === group);
+      if (didAny && !globalThis.__frameSuppressHistoryEvent) globalThis.frameProgramNotifyHistory?.('redo');
     }
 
     function reportUndo() {
@@ -63676,6 +64139,7 @@ state.pending = false; }
       return blob;
     }
     async function saveHash(writable = null) {
+      if (typeof FrameScenePrograms !== 'undefined') await FrameScenePrograms.runBeforeSave?.({ format: 'hash' });
       await FramePlugins.flush({ author: true });
       await FrameMorph.flush();
       await animationSerial;
@@ -65789,15 +66253,91 @@ state.pending = false; }
         return [first,count,range?.[0]??0xffffffff,same!==undefined&&range?.[1]===count?count-1:0];
       }).sort((a,b)=>a[0]-b[0]);
     }
+    function canonicalPatchCellKey(edges){
+      return Array.isArray(edges)?[...new Set(edges)].sort().join(','):'';
+    }
+    function stripPatchCellKeyPrefix(key){
+      return String(key||'').split(',').map(tok=>{const i=tok.indexOf('|');return i>=0?tok.slice(i+1):tok;}).join(',');
+    }
+    function resolvePatchTagCells(n,layout,tag){
+      const keys=layout?.edges?layout.edges.map(canonicalPatchCellKey):[];
+      const exactMap=new Map(),strippedMap=new Map();
+      for(let i=0;i<keys.length;i++){
+        if(!keys[i])continue;
+        if(!exactMap.has(keys[i]))exactMap.set(keys[i],i);
+        const sk=stripPatchCellKeyPrefix(keys[i]);
+        if(sk&&!strippedMap.has(sk))strippedMap.set(sk,i);
+      }
+      const resolved=new Set(),missingSurfaces=[],missingKeys=[],outOfRangeCells=[];
+      const resolveKeyList=(reqKeys,reqCells)=>{
+        if(reqKeys?.length&&keys.length){
+          for(const rk of reqKeys){
+            if(exactMap.has(rk))resolved.add(exactMap.get(rk));
+            else{
+              const sk=stripPatchCellKeyPrefix(rk);
+              if(strippedMap.has(sk))resolved.add(strippedMap.get(sk));
+              else missingKeys.push(rk);
+            }
+          }
+        }else if(reqCells?.length){
+          for(const ci of reqCells){
+            if(!keys.length||ci>=0&&ci<keys.length)resolved.add(ci);
+            else outOfRangeCells.push(ci);
+          }
+        }
+      };
+      const surfNames=[];
+      if(tag.surface)surfNames.push(tag.surface);
+      for(const sn of tag.surfaces||[])if(sn&&!surfNames.includes(sn))surfNames.push(sn);
+      if(surfNames.length){
+        const map=n.namedSurfaces||{};
+        for(const sn of surfNames){
+          const def=Object.hasOwn(map,sn)?map[sn]:null;
+          if(!def)missingSurfaces.push(sn);
+          else resolveKeyList(def.cellKeys,def.cells);
+        }
+      }
+      if(tag.cellKeys?.length||tag.cells?.length)resolveKeyList(tag.cellKeys,tag.cells);
+      return {cellIndices:[...resolved].sort((a,b)=>a-b),missingSurfaces,missingKeys,outOfRangeCells};
+    }
+    function buildSplineCellMask(mesh,layout,cellIndices){
+      const triCount=mesh.triangleCount||0;
+      const words=new Uint32Array(Math.max(1,Math.ceil(triCount/32)));
+      for(const ci of cellIndices){
+        const range=layout.ranges[ci];
+        if(!range)continue;
+        const [first,count]=range,end=Math.min(triCount,first+count);
+        for(let f=first;f<end;){
+          const w=f>>5,next=Math.min(end,(w+1)*32),lo=f&31,cnt=next-f;
+          words[w]|=(cnt===32?0xffffffff:((1<<cnt)-1))<<lo;
+          f=next;
+        }
+      }
+      const buffer=makeGPUBuffer(renderer.device,{
+        label:'persistent patch surface mask',
+        size:Math.max(16,words.byteLength),
+        usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC|GPUBufferUsage.COPY_DST
+      });
+      renderer.device.queue.writeBuffer(buffer,0,words);
+      const mask=setPolygonRecord(FrameHash.newId(),buffer,Math.ceil(triCount/8));
+      splineMaskLayouts.set(polygonSet(mask),layout);
+      return mask;
+    }
     async function prepareSplineMaterials(n,old,next){
       next.splineMaterialLayout=null;
-      if(!n.tags.some(t=>t.kind==='material'&&t.mask))return;
+      if(!n.tags.some(t=>t.kind==='material'&&(t.mask||frameHasPersistentCellMeta(t))))return;
       const to=splineMaterialLayout(n,next);if(!to)return;
       const previous=splineMaterialLayout(n,old),source=FrameSpline.sourceNode(n)||n;
+      const persistentTags=[];
       // Undo can restore a mask which already addresses the incoming surface.
       // Its triangle indices belong to its own published layout, even while the edited mesh is on screen.
       const pending=new Map();
       for(const tag of n.tags){
+        if(tag.kind!=='material')continue;
+        if(frameHasPersistentCellMeta(tag)){
+          persistentTags.push({tag,resolved:resolvePatchTagCells(n,to,tag).cellIndices});
+          continue;
+        }
         const set=tag.mask&&polygonSet(tag.mask);if(!set)continue;
         const from=splineMaskLayouts.get(set)||previous||to;
         if(!splineMaskLayouts.has(set))splineMaskLayouts.set(set,from);
@@ -65809,8 +66349,10 @@ state.pending = false; }
         }
         pending.get(from)?.push({tag,set});
       }
-      if(![...pending.values()].some(Boolean))return;
-      const d=renderer.device,p=await computePipeline(renderer,'remap spline material cells',`
+      const hasShaderWork=[...pending.values()].some(Boolean);
+      if(!hasShaderWork&&!persistentTags.length)return;
+      const d=renderer.device;
+      const p=hasShaderWork?await computePipeline(renderer,'remap spline material cells',`
         @group(0) @binding(0) var<storage,read> ranges:array<vec4u>;
         @group(0) @binding(1) var<storage,read> old:array<u32>;
         @group(0) @binding(2) var<storage,read_write> out:array<u32>;
@@ -65829,8 +66371,13 @@ state.pending = false; }
             }
           }
           out[word]=bits;
-        }`);
+        }`):null;
       return ()=>{
+        for(const {tag,resolved} of persistentTags){
+          if(!n.tags.includes(tag))continue;
+          tag.mask=buildSplineCellMask(next,to,resolved);
+        }
+        if(!hasShaderWork)return;
         const scratch=[],replacements=[],words=Math.ceil(next.triangleCount/32);
         try{
           const config=makeGPUBuffer(d,{size:16,usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});scratch.push(config);
@@ -66896,7 +67443,7 @@ state.pending = false; }
           const ok=await computeFastPatchNormals(gpu,mesh,nextLod,valid,()=>false);
           if(!ok||!valid())return;
           let publishMaterials=null;
-          if(ownerNode?.tags?.some(t=>t.kind==='material'&&t.mask)){
+          if(ownerNode?.tags?.some(t=>t.kind==='material'&&(t.mask||frameHasPersistentCellMeta(t)))){
             const proxyNext={...mesh,triangleCount:nextLod.triangleCount,splineFaceRanges:nextLod.faceRanges,splineCells:nextLod.cellRanges,splineMaterialLayout:null};
             publishMaterials=await prepareSplineMaterials(ownerNode,mesh,proxyNext);
             if(!valid())return;
@@ -71315,16 +71862,23 @@ return splinePipelinePromise;
         }
         return value;
       }
+      let atomicGroupCounter = 0;
       register('api.batch',
-        'Run commands consecutively in one FIFO admission. Optional as names and {$ref:"name.hash"} arguments reference earlier results. Stops on error by default; completed commands retain their normal Undo entries. This is not an atomic transaction.',
-        reqObj({ commands: nonEmpty(batchCommand, 1000), continueOnError: bool }, 'commands'),
+        'Run commands consecutively in one FIFO admission. Optional as names and {$ref:"name.hash"} arguments reference earlier results. Default (atomic:false) stops on error and retains completed Undo entries; pass atomic:true for a single-Undo transaction with automatic rollback on failure.',
+        reqObj({ commands: nonEmpty(batchCommand, 1000), continueOnError: bool, atomic: bool }, 'commands'),
         false,
         async(a, _, context) => {
+        const atomic = !!a.atomic;
+        if (atomic && a.continueOnError)
+          fail('INVALID_ARGUMENT', 'atomic:true cannot be combined with continueOnError:true');
         const names = new Set();
+        const forbiddenAtomic = new Set(['scene.new', 'scene.open', 'edit.history', 'history.undo', 'history.redo', 'history.clear']);
         for (const command of a.commands) {
           const tool = tools.get(command.name);
           if (!tool || command.name === 'api.batch' || tool.coordination)
             fail('INVALID_ARGUMENT', 'Unknown, nested or coordination batch command: ' + command.name);
+          if (atomic && forbiddenAtomic.has(command.name))
+            fail('INVALID_ARGUMENT', 'Command is not allowed inside an atomic batch: ' + command.name);
           if (command.as) {
             if (!/^[A-Za-z][A-Za-z0-9_]*$/.test(command.as) || names.has(command.as))
               fail('INVALID_ARGUMENT', 'Invalid or duplicate batch result name');
@@ -71334,7 +71888,27 @@ return splinePipelinePromise;
               Object.values(v).some(hasRef));
           if (!hasRef(command.args)) validate(tool.inputSchema, command.args || {});
         }
+        const preSeq = atomic && typeof transformSequence !== 'undefined' ? transformSequence : 0;
+        let savedUIRedo = null, savedMetaRedo = null;
+        if (atomic) {
+          savedUIRedo = globalThis.frameSwapUIRedo?.(null) || null;
+          if (typeof metaRedo !== 'undefined') {
+            savedMetaRedo = metaRedo;
+            metaRedo = [];
+          }
+        }
+        const releaseSavedMeta = list => {
+          for (const action of list || []) {
+            releaseMetadataAction(action);
+            if (action.geometry) {
+              const r = action.geometry;
+              if (r.ram) undoBytes -= r.bytes;
+              discardRecord(r);
+            }
+          }
+        };
         const results = [], named = new Map();
+        let failed = false, failedIndex = -1;
         for (let index = 0; index < a.commands.length; index++) {
           context.sessionGuard?.();
           const command = a.commands[index];
@@ -71348,6 +71922,8 @@ return splinePipelinePromise;
             named.set(String(index), value);
             if (command.as) named.set(command.as, value);
           } catch (error) {
+            failed = true;
+            failedIndex = index;
             results.push({
                 index,
                 name: command.name,
@@ -71357,8 +71933,38 @@ return splinePipelinePromise;
                   ...error.completed ? { completed: true, receipt: error.receipt }: {}
                 }
               });
-            if (!a.continueOnError) break;
+            if (atomic || !a.continueOnError) break;
           }
+        }
+        if (atomic) {
+          const endSeq = typeof transformSequence !== 'undefined' ? transformSequence : preSeq;
+          if (failed) {
+            if (endSeq > preSeq) {
+              const gid = ++atomicGroupCounter;
+              for (let s = preSeq + 1; s <= endSeq; s++) globalThis.frameAtomicGroups?.set(s, gid);
+              globalThis.__frameSuppressHistoryEvent = true;
+              try {
+                await undoEdit();
+                releaseRedo();
+              } finally {
+                globalThis.__frameSuppressHistoryEvent = false;
+                for (let s = preSeq + 1; s <= endSeq; s++) globalThis.frameAtomicGroups?.delete(s);
+              }
+            }
+            if (savedUIRedo) globalThis.frameSwapUIRedo?.(savedUIRedo);
+            if (typeof metaRedo !== 'undefined') metaRedo = savedMetaRedo || [];
+            await settle();
+            return { ok: false, atomic: true, rolledBack: true, completed: 0, failedIndex, results };
+          }
+          if (endSeq > preSeq) {
+            const gid = ++atomicGroupCounter;
+            for (let s = preSeq + 1; s <= endSeq; s++) globalThis.frameAtomicGroups?.set(s, gid);
+            releaseSavedMeta(savedMetaRedo);
+          } else {
+            if (savedUIRedo) globalThis.frameSwapUIRedo?.(savedUIRedo);
+            if (typeof metaRedo !== 'undefined') metaRedo = savedMetaRedo || [];
+          }
+          return { ok: true, atomic: true, rolledBack: false, completed: results.length, results };
         }
         return { ok: results.every(r => r.ok), completed: results.filter(r => r.ok).length, results };
       });
@@ -72975,21 +73581,155 @@ return splinePipelinePromise;
           assets: frameMapFields.map(k => materials[activeMaterial][k] || null)
         };
       });
+      function frameDiagnoseMaterials(filterNode=null){
+        const warnings=[];
+        let checkedObjects=0,checkedTags=0,checkedSurfaces=0;
+        const matUidSet=new Set(materials.map(m=>m.uid));
+        for(const n of nodes){
+          if(filterNode&&n!==filterNode)continue;
+          checkedObjects++;
+          const mesh=meshOf(n),layout=mesh?splineMaterialLayout(n,mesh):null;
+          const cellKeys=layout?.edges?layout.edges.map(canonicalPatchCellKey):[];
+          const exactSet=new Set(cellKeys.filter(Boolean)),strippedSet=new Set(cellKeys.filter(Boolean).map(stripPatchCellKeyPrefix));
+          const nSurfs=n.namedSurfaces&&typeof n.namedSurfaces==='object'?Object.entries(n.namedSurfaces):[];
+          checkedSurfaces+=nSurfs.length;
+          for(const [sName,def] of nSurfs){
+            const missingKeys=[],outOfRangeCells=[];
+            if(def?.cellKeys?.length&&cellKeys.length){
+              for(const k of def.cellKeys){
+                if(!exactSet.has(k)&&!strippedSet.has(stripPatchCellKeyPrefix(k)))missingKeys.push(k);
+              }
+            }else if(def?.cells?.length&&cellKeys.length){
+              for(const ci of def.cells)if(ci<0||ci>=cellKeys.length)outOfRangeCells.push(ci);
+            }
+            if(missingKeys.length||outOfRangeCells.length){
+              warnings.push({
+                id:n.nativeHash,name:n.name,kind:missingKeys.length?'missing-cell-key':'out-of-range-cell',
+                tagUid:'',surface:sName,message:`Named surface '${sName}' has unresolved patch cells`,
+                missingKeys,outOfRangeCells
+              });
+            }
+          }
+          for(const tag of n.tags.filter(t=>t.kind==='material')){
+            checkedTags++;
+            const tUid=tag.uid||'';
+            if(!matUidSet.has(tag.materialUID)){
+              warnings.push({
+                id:n.nativeHash,name:n.name,kind:'missing-material',tagUid:tUid,surface:'',
+                message:'Material tag references missing material slot',missingKeys:[],outOfRangeCells:[]
+              });
+              continue;
+            }
+            if(frameHasPersistentCellMeta(tag)){
+              const res=resolvePatchTagCells(n,layout,tag);
+              for(const ms of res.missingSurfaces){
+                warnings.push({
+                  id:n.nativeHash,name:n.name,kind:'missing-surface',tagUid:tUid,surface:ms,
+                  message:`Material tag references undefined named surface '${ms}'`,missingKeys:[],outOfRangeCells:[]
+                });
+              }
+              if(res.missingKeys.length){
+                warnings.push({
+                  id:n.nativeHash,name:n.name,kind:'missing-cell-key',tagUid:tUid,surface:tag.surface||'',
+                  message:'Material tag references patch cell keys missing after rebuild',
+                  missingKeys:res.missingKeys,outOfRangeCells:[]
+                });
+              }
+              if(res.outOfRangeCells.length){
+                warnings.push({
+                  id:n.nativeHash,name:n.name,kind:'out-of-range-cell',tagUid:tUid,surface:tag.surface||'',
+                  message:'Material tag references patch cell indices out of range',
+                  missingKeys:[],outOfRangeCells:res.outOfRangeCells
+                });
+              }
+            }else if(tag.mask&&mesh){
+              const set=polygonSet(tag.mask),expectedBytes=Math.ceil((mesh.triangleCount||0)/8);
+              const actualBytes=set?.byteLength??(set?.count?set.count*4:0);
+              if(set&&expectedBytes>0&&actualBytes!==expectedBytes){
+                warnings.push({
+                  id:n.nativeHash,name:n.name,kind:'stale-face-mask',tagUid:tUid,surface:'',
+                  message:`Triangle material mask size (${actualBytes} B) does not match current mesh (${expectedBytes} B / ${mesh.triangleCount} tris)`,
+                  missingKeys:[],outOfRangeCells:[]
+                });
+              }
+            }
+          }
+        }
+        return {
+          ok:warnings.length===0,valid:warnings.length===0,
+          checkedObjects,checkedTags,checkedSurfaces,
+          warningCount:warnings.length,warnings
+        };
+      }
+      function resolvePatchCellsArg(n,layout,cellsArg){
+        if(!layout?.edges?.length)fail('UNSUPPORTED','Target object has no Spline Patch cells');
+        const keys=layout.edges.map(canonicalPatchCellKey);
+        const exactMap=new Map(),strippedMap=new Map();
+        for(let i=0;i<keys.length;i++){
+          if(!keys[i])continue;
+          if(!exactMap.has(keys[i]))exactMap.set(keys[i],i);
+          const sk=stripPatchCellKeyPrefix(keys[i]);
+          if(sk&&!strippedMap.has(sk))strippedMap.set(sk,i);
+        }
+        const indices=[],keyList=[],seen=new Set();
+        for(const el of cellsArg){
+          let ci=-1;
+          if(Number.isInteger(el)){
+            if(el<0||el>=keys.length)fail('INVALID_ARGUMENT','Cell index out of range');
+            ci=el;
+          }else if(typeof el==='string'&&el.length){
+            if(exactMap.has(el))ci=exactMap.get(el);
+            else if(strippedMap.has(stripPatchCellKeyPrefix(el)))ci=strippedMap.get(stripPatchCellKeyPrefix(el));
+            else fail('NOT_FOUND','Unknown cell key: '+el);
+          }else{
+            fail('INVALID_ARGUMENT','cells elements must be integer indices or edge-key strings');
+          }
+          if(!seen.has(ci)){seen.add(ci);indices.push(ci);if(keys[ci])keyList.push(keys[ci]);}
+        }
+        indices.sort((a,b)=>a-b);
+        return {cells:indices,cellKeys:keyList};
+      }
       register('material.assign',
-        'Assign a material to an owner, explicit triangle IDs, or the current polygon/Spline Patch cell selection.',
-        reqObj({ id: str, material: str, selection: bool, faces: nonEmpty(integer, 500000) }, 'id', 'material'),
+        'Assign a material to an owner, persistent named patch surface(s), explicit patch cells/keys, explicit triangle IDs, or the current polygon/Spline Patch cell selection.',
+        reqObj({
+          id: str, material: str, selection: bool,
+          faces: nonEmpty(integer, 500000),
+          cells: nonEmpty({ anyOf: [integer, str] }, 100000),
+          surface: str, surfaces: nonEmpty(str, 1000)
+        }, 'id', 'material'),
         false,
         async a => {
           const picked = resolve(a.id),
             n = frameMaterialOwner(picked, !!a.selection),
             index = materials.findIndex(m => m.uid === a.material);
-          if (a.selection && a.faces)
-            fail('INVALID_ARGUMENT', 'Choose selection or explicit faces');
+          const selectorCount = (a.selection ? 1 : 0) + (a.faces ? 1 : 0) + (a.cells ? 1 : 0) + (a.surface || a.surfaces ? 1 : 0);
+          if (selectorCount > 1)
+            fail('INVALID_ARGUMENT', 'Choose at most one of selection, faces, cells, or surface/surfaces');
           if (index < 0) fail('NOT_FOUND', 'Material UID not found');
           if (!meshOf(n) && n.type !== 'group' && !FrameSpline.generators.has(n.type) &&
               !FramePlugins.owner(n))
             fail('UNSUPPORTED', 'A mesh, native generator, group or plugin material owner is required');
-          if (a.faces) {
+          if (a.surface || a.surfaces) {
+            const surfNames = [...new Set([...(a.surface ? [a.surface] : []), ...(a.surfaces || [])])];
+            if (!surfNames.length) fail('INVALID_ARGUMENT', 'Provide at least one named surface');
+            const nSurfs = n.namedSurfaces || {};
+            for (const sn of surfNames) {
+              if (!Object.hasOwn(nSurfs, sn)) fail('NOT_FOUND', 'Named surface not found: ' + sn);
+            }
+            const mesh = meshOf(n), layout = mesh ? splineMaterialLayout(n, mesh) : null;
+            const cellMeta = a.surfaces?.length ? { surfaces: surfNames } : { surface: surfNames[0] };
+            let mask = null;
+            if (mesh && layout) {
+              const res = resolvePatchTagCells(n, layout, cellMeta);
+              mask = buildSplineCellMask(mesh, layout, res.cellIndices);
+            }
+            commit(() => frameSetMaterialTag(n, index, mask, null, cellMeta));
+          } else if (a.cells) {
+            const mesh = meshOf(n), layout = mesh ? splineMaterialLayout(n, mesh) : null;
+            const { cells, cellKeys } = resolvePatchCellsArg(n, layout, a.cells);
+            const mask = buildSplineCellMask(mesh, layout, cells);
+            commit(() => frameSetMaterialTag(n, index, mask, null, { cells, cellKeys }));
+          } else if (a.faces) {
             const mesh = meshOf(n);
             if (!mesh || a.faces.some(f => f >= mesh.triangleCount))
               fail('INVALID_ARGUMENT', 'Faces must address the current mesh');
@@ -73009,7 +73749,17 @@ return splinePipelinePromise;
             const mask = await capturePolygonSelection(n.nativeHash);
             if (!mask)
               fail('INVALID_ARGUMENT', 'Select polygons or Spline Patch cells first');
-            commit(() => frameSetMaterialTag(n, index, mask));
+            const mesh = meshOf(n), layout = mesh ? splineMaterialLayout(n, mesh) : null;
+            let cellMeta = null;
+            if (mesh?.splineCellSources && layout) {
+              const selCells = mesh.splineCellSources.flatMap((c, i) =>
+                c?.editable && FrameSpline.selection(c.hash).has('cell:' + c.cell) ? [i] : []);
+              if (selCells.length) {
+                const cellKeys = selCells.map(ci => canonicalPatchCellKey(layout.edges[ci])).filter(Boolean);
+                cellMeta = { cells: selCells, cellKeys };
+              }
+            }
+            commit(() => frameSetMaterialTag(n, index, mask, null, cellMeta));
           } else {
             await choose([n]);
             setViewerMode('element', 'object');
@@ -73018,6 +73768,102 @@ return splinePipelinePromise;
           await settle();
           globalThis.FrameUVWindow?.refresh(n.nativeHash);
           return describe(n);
+        }
+      );
+      const patchCellSelectorSchema={anyOf:[integer,str]};
+      register('material.surfaces',
+        'List, define, delete, or validate persistent named patch surfaces (stored by canonical cell edge-key signatures across tessellation rebuilds and HASH save/open).',
+        reqObj({
+          id: str,
+          action: choice('list', 'set', 'delete', 'validate'),
+          name: str,
+          cells: nonEmpty(patchCellSelectorSchema, 100000),
+          selection: bool
+        }, 'id'),
+        false,
+        async a => {
+          const n = resolve(a.id), action = a.action || 'list';
+          const mesh = meshOf(n), layout = mesh ? splineMaterialLayout(n, mesh) : null;
+          const cellKeys = layout?.edges ? layout.edges.map(canonicalPatchCellKey) : [];
+          const emitList = () => {
+            const exactSet = new Set(cellKeys.filter(Boolean)),
+              strippedSet = new Set(cellKeys.filter(Boolean).map(stripPatchCellKeyPrefix));
+            const cells = cellKeys.map((key, index) => {
+              const r = layout?.ranges?.[index];
+              return { index, key, triStart: r ? r[0] : 0, triCount: r ? r[1] : 0 };
+            });
+            const surfaces = Object.entries(n.namedSurfaces || {}).map(([name, def]) => {
+              const unresolvedKeys = [];
+              let resolvedCount = 0;
+              if (def?.cellKeys?.length && cellKeys.length) {
+                for (const k of def.cellKeys) {
+                  if (exactSet.has(k) || strippedSet.has(stripPatchCellKeyPrefix(k))) resolvedCount++;
+                  else unresolvedKeys.push(k);
+                }
+              } else {
+                for (const ci of def?.cells || []) if (ci >= 0 && ci < cellKeys.length) resolvedCount++;
+              }
+              return {
+                name,
+                cells: [...(def?.cells || [])],
+                cellKeys: [...(def?.cellKeys || [])],
+                resolvedCount,
+                unresolvedKeys,
+                valid: unresolvedKeys.length === 0
+              };
+            });
+            return { id: n.nativeHash, cellCount: cellKeys.length, cells, surfaces };
+          };
+          if (action === 'list') return emitList();
+          if (action === 'validate') {
+            const diag = frameDiagnoseMaterials(n);
+            return { ok: diag.ok, valid: diag.valid, id: n.nativeHash, warningCount: diag.warningCount, warnings: diag.warnings };
+          }
+          if (!a.name) fail('INVALID_ARGUMENT', `name is required for action '${action}'`);
+          if (action === 'delete') {
+            if (!n.namedSurfaces || !Object.hasOwn(n.namedSurfaces, a.name))
+              fail('NOT_FOUND', 'Named surface not found: ' + a.name);
+            commit(() => {
+              delete n.namedSurfaces[a.name];
+              if (!Object.keys(n.namedSurfaces).length) delete n.namedSurfaces;
+            });
+          } else {
+            let sel = null;
+            if (a.cells) {
+              sel = resolvePatchCellsArg(n, layout, a.cells);
+            } else if (a.selection) {
+              if (!mesh?.splineCellSources || !layout) fail('UNSUPPORTED', 'Target object has no editable Spline Patch cells');
+              const indices = mesh.splineCellSources.flatMap((c, i) =>
+                c?.editable && FrameSpline.selection(c.hash).has('cell:' + c.cell) ? [i] : []);
+              if (!indices.length) fail('INVALID_ARGUMENT', 'No valid patch cells selected');
+              sel = { cells: indices, cellKeys: indices.map(ci => cellKeys[ci]).filter(Boolean) };
+            } else {
+              fail('INVALID_ARGUMENT', 'Specify cells or selection:true when defining a named surface');
+            }
+            commit(() => {
+              n.namedSurfaces ??= {};
+              n.namedSurfaces[a.name] = { cells: sel.cells, cellKeys: sel.cellKeys };
+              if (mesh && layout) {
+                for (const tag of n.tags) {
+                  if (tag.kind === 'material' && (tag.surface === a.name || tag.surfaces?.includes(a.name))) {
+                    const res = resolvePatchTagCells(n, layout, tag);
+                    tag.mask = buildSplineCellMask(mesh, layout, res.cellIndices);
+                  }
+                }
+              }
+            });
+          }
+          await settle();
+          return emitList();
+        }
+      );
+      register('diagnostics.materials',
+        'Validate all material tags, named patch surfaces, and face masks across the scene or a single object before saving.',
+        obj({ id: str }),
+        true,
+        async a => {
+          const target = a.id ? resolve(a.id) : null;
+          return frameDiagnoseMaterials(target);
         }
       );
       register('material.remove',
@@ -74167,57 +75013,487 @@ return splinePipelinePromise;
         syncPoseWorld();notifyTransformUI();draw(false);
         return {updated:planned.length,coordinates:coords};
       });
+      const idOrIds = { anyOf: [str, nonEmpty(str, 10000)] };
+      const pairSpec = { anyOf: [str, { ...array(str, 2), minItems: 2 }] };
+      const sweepSpec = reqObj({
+        min: num, max: num, clearance: numRange(0, 1e9), tolerance: numRange(1e-6, 10),
+        exclude: array(str, 10000), excludePairs: array(pairSpec, 10000)
+      }, 'min', 'max');
       register('measure.gap',
-        'Measure signed separation of two parts projected along a world direction. Positive gap separates their projection intervals; negative gap is projection overlap, NOT a collision/distance certificate. Mesh extrema use bounded GPU reductions; curves/plugin helpers use conservative bounds. Does not change selection.',
-        reqObj({ from: str, to: str, direction: vector }, 'from', 'to', 'direction'),
+        'Measure directional signed projection gap, exact 3D surface-to-surface closest points (including Instance/Symmetry/Cloner copies), and optional swept travel clearance along a direction. Uses shared C++23/WASM BVH exact triangle-triangle and 1-Lipschitz swept solver. Does not change selection.',
+        reqObj({
+          from: idOrIds, to: idOrIds, direction: vector,
+          mode: choice('all', 'projection', 'closest', 'swept'),
+          sweep: sweepSpec, exclude: array(str, 10000), excludePairs: array(pairSpec, 10000)
+        }, 'from', 'to'),
         true,
         async a => {
-        const from = resolve(a.from), to = resolve(a.to), length = Math.hypot(...a.direction);
-        if (!(length > 0 && Number.isFinite(length)))
-          fail('INVALID_ARGUMENT', 'Direction must be nonzero and finite');
-        if (from === to) fail('INVALID_ARGUMENT', 'Choose two different parts');
-        const x = a.direction.map(v => v / length),
-          y = FM.unit(FM.cross(Math.abs(x[1]) < .9 ? [0, 1, 0] : [1, 0, 0], x)),
-          z = FM.cross(x, y), basis = FM.I();
-        basis.set(x, 0);
-        basis.set(y, 4);
-        basis.set(z, 8);
-        const inverse = FM.inv(basis);
-        async function interval(n) {
-          const ids = new Set(objectDescendants(n.nativeHash)),
-            meshes = scene.meshes.filter(m => ids.has(m.hashId) && m.frameVisible !== false),
-            boxes = [],
-            measured = await measureFrameBounds(meshes, inverse, false);
+        const resolveSet = v => (Array.isArray(v) ? v : [v]).map(resolve);
+        const fromNodes = resolveSet(a.from), toNodes = resolveSet(a.to);
+        if (fromNodes.length === 1 && toNodes.length === 1 && fromNodes[0] === toNodes[0])
+          fail('INVALID_ARGUMENT', 'Choose two different parts');
+        const wantSweep = !!a.sweep || a.mode === 'swept';
+        let mode = a.mode || (a.direction ? 'all' : 'closest');
+        if (wantSweep && !a.sweep) fail('INVALID_ARGUMENT', 'sweep object with min and max is required for mode:"swept"');
+        const hasDir = Array.isArray(a.direction);
+        if ((mode === 'projection' || wantSweep) && !hasDir)
+          fail('INVALID_ARGUMENT', 'direction is required for projection or swept clearance');
+        let x = [1, 0, 0], inverse = null;
+        if (hasDir) {
+          const len = Math.hypot(...a.direction);
+          if (!(len > 0 && Number.isFinite(len)))
+            fail('INVALID_ARGUMENT', 'Direction must be nonzero and finite');
+          x = a.direction.map(v => v / len);
+          const y = FM.unit(FM.cross(Math.abs(x[1]) < .9 ? [0, 1, 0] : [1, 0, 0], x)),
+            z = FM.cross(x, y), basis = FM.I();
+          basis.set(x, 0); basis.set(y, 4); basis.set(z, 8);
+          inverse = FM.inv(basis);
+        }
+        const collectDescHashes = list => {
+          const ids = new Set();
+          for (const n of list) for (const h of objectDescendants(n.nativeHash)) ids.add(h);
+          return ids;
+        };
+        const fromIds = collectDescHashes(fromNodes), toIds = collectDescHashes(toNodes);
+        const collectMeshesForRoots = list => {
+          const seen = new Set(), out = [];
+          for (const root of list) {
+            const subIds = new Set(objectDescendants(root.nativeHash));
+            const vis = scene.meshes.filter(m => subIds.has(m.hashId) && m.frameVisible !== false);
+            const chosen = vis.length ? vis : scene.meshes.filter(m => subIds.has(m.hashId));
+            for (const m of chosen) if (!seen.has(m)) { seen.add(m); out.push(m); }
+          }
+          return out;
+        };
+        const fromMeshes = collectMeshesForRoots(fromNodes);
+        const toMeshes = collectMeshesForRoots(toNodes);
+
+        async function interval(nodeList, ids, meshes) {
+          const boxes = [], measured = hasDir ? await measureFrameBounds(meshes, inverse, false) : null;
           if (measured) boxes.push(measured);
           let conservative = false;
           for (const hash of ids) {
             const d = splineDisplays.get(hash);
             if (d && !meshes.some(m => m.hashId === hash)) {
-              boxes.push(transformedBox({ min: d.min, max: d.max }, FM.mul(inverse, objectWorld(hash))));
+              if (hasDir) boxes.push(transformedBox({ min: d.min, max: d.max }, FM.mul(inverse, objectWorld(hash))));
               conservative = true;
             }
             const b = pluginBounds(hash) || cloudBounds(hash);
             if (b) {
-              boxes.push(transformedBox(b, inverse));
+              if (hasDir) boxes.push(transformedBox(b, inverse));
               conservative = true;
             }
           }
-          const b = unionSelectionBounds(boxes);
-          if (!b)
-            fail('NO_GEOMETRY', 'Part has no measurable geometry: ' + n.nativeHash);
-          return { id: n.nativeHash, min: b.min[0], max: b.max[0], conservative };
+          const b = hasDir ? unionSelectionBounds(boxes) : null;
+          if (hasDir && !b)
+            fail('NO_GEOMETRY', 'Part has no measurable geometry: ' + nodeList[0].nativeHash);
+          return {
+            id: nodeList[0].nativeHash,
+            ids: nodeList.map(n => n.nativeHash),
+            ...(b ? { min: b.min[0], max: b.max[0] } : {}),
+            conservative
+          };
         }
-        const first = await interval(from), second = await interval(to);
+
+        const first = await interval(fromNodes, fromIds, fromMeshes);
+        const second = await interval(toNodes, toIds, toMeshes);
+
+        const resolveOptHash = tok => { try { return resolve(tok).nativeHash; } catch { return String(tok); } };
+        const excludedIds = new Set();
+        const excludedPairs = new Set();
+        for (const s of [...(a.exclude || []), ...(a.sweep?.exclude || [])]) excludedIds.add(resolveOptHash(s));
+        for (const p of [...(a.excludePairs || []), ...(a.sweep?.excludePairs || [])]) {
+          if (Array.isArray(p) && p.length === 2) excludedPairs.add(resolveOptHash(p[0]) + '|' + resolveOptHash(p[1]));
+          else if (typeof p === 'string') excludedPairs.add(p);
+        }
+
+        let closest = null, sweepRes = null, vertsA = 0, vertsB = 0;
+        if (mode !== 'projection' || wantSweep) {
+          await FrameWasmCore.ready;
+          const readCache = new Map();
+          const packMeshes = async (list) => {
+            const packed = [];
+            let occIdx = 0;
+            for (const m of list) {
+              let src = m;
+              while (src.replicaSource) src = src.replicaSource;
+              if (src.fastPatch) await ensureFastPatchFullLOD(src);
+              const vCount = src.vertexCount || 0, tCount = src.triangleCount || 0;
+              if (!vCount || !tCount || !src.positions || !src.indices) continue;
+              let geo = readCache.get(src.positions);
+              if (!geo) {
+                const posBytes = await nativeReadGPU(renderer, src.positions, vCount * 3);
+                const idxBytes = await nativeReadGPU(renderer, src.indices, tCount * 3);
+                geo = {
+                  positions: new Float32Array(posBytes.buffer, posBytes.byteOffset, vCount * 3),
+                  indices: new Uint32Array(idxBytes.buffer, idxBytes.byteOffset, tCount * 3)
+                };
+                readCache.set(src.positions, geo);
+              }
+              const ownerMat = m.hashId ? objectWorld(m.hashId) : FM.I();
+              const wm = Array.from(m.replicaMatrix ? FM.mul(ownerMat, m.replicaMatrix) : ownerMat);
+              packed.push({
+                id: m.hashId,
+                occurrenceId: m.hashId + '#' + (occIdx++),
+                positions: geo.positions,
+                indices: geo.indices,
+                worldMatrix: wm,
+                coordScale: 1
+              });
+            }
+            return packed;
+          };
+          fastPatchFullLodLocks++;
+          try {
+            const setA = await packMeshes(fromMeshes);
+            const setB = await packMeshes(toMeshes);
+            vertsA = setA.reduce((s, m) => s + (m.positions.length / 3), 0);
+            vertsB = setB.reduce((s, m) => s + (m.positions.length / 3), 0);
+            if (mode !== 'projection' && setA.length && setB.length) {
+              const c = FrameWasmCore.clearanceClosest(setA, setB, {
+                excludedIds: [...excludedIds],
+                excludedPairs: [...excludedPairs]
+              });
+              if (c.valid) {
+                closest = {
+                  distance: c.distance,
+                  intersecting: c.intersecting,
+                  pointA: c.pointA,
+                  pointB: c.pointB,
+                  fromId: c.idA,
+                  toId: c.idB,
+                  occurrenceA: c.occurrenceA,
+                  occurrenceB: c.occurrenceB,
+                  pairsChecked: c.pairsChecked,
+                  excludedPairs: c.excludedPairs
+                };
+              }
+            }
+            if (wantSweep) {
+              const sw = FrameWasmCore.clearanceSwept(setA, setB, {
+                direction: x,
+                travelMin: a.sweep.min,
+                travelMax: a.sweep.max,
+                clearanceMargin: a.sweep.clearance ?? 0,
+                tolerance: a.sweep.tolerance ?? 1e-4,
+                excludedIds: [...excludedIds],
+                excludedPairs: [...excludedPairs]
+              });
+              sweepRes = {
+                valid: sw.valid,
+                clear: sw.clear,
+                travelMin: sw.travelMin,
+                travelMax: sw.travelMax,
+                clearanceMargin: sw.clearanceMargin,
+                pairsChecked: sw.pairsChecked,
+                excludedPairs: sw.excludedPairs,
+                firstContact: sw.firstContact?.hit ? sw.firstContact : null,
+                minClearance: sw.minClearance?.hit ? sw.minClearance : null
+              };
+            }
+          } finally {
+            fastPatchFullLodLocks--;
+          }
+        }
+
+        const out = { units: 'mm', from: first, to: second };
+        if (hasDir) {
+          const gap = second.min - first.max;
+          const reverseGap = first.min - second.max;
+          const projectionOverlap = Math.max(0, Math.min(first.max, second.max) - Math.max(first.min, second.min));
+          out.direction = x;
+          out.gap = gap;
+          out.reverseGap = reverseGap;
+          out.projectionOverlap = projectionOverlap;
+          out.signedGapMm = gap;
+          out.signedGapMeters = gap * 0.001;
+          out.overlap = second.min < first.max && first.min < second.max;
+          out.intervalA = [first.min, first.max];
+          out.intervalB = [second.min, second.max];
+        }
+        if (closest) {
+          out.distance = closest.distance;
+          out.distanceMm = closest.distance;
+          out.distanceMeters = closest.distance * 0.001;
+          out.closest = closest;
+          out.a = closest.pointA.map(v => v * 0.001);
+          out.b = closest.pointB.map(v => v * 0.001);
+        }
+        if (sweepRes) out.sweep = sweepRes;
+        out.verticesA = vertsA;
+        out.verticesB = vertsB;
+        return out;
+      });
+      const beltRollerSpec = obj({
+        id: str, center: vector, axis: vector, pitchRadius: numRange(1e-6, 1e9),
+        side: choice('tooth', 'back'), wrapSign: intRange(-1, 1),
+        twistDeg: num, twistAfterDeg: num
+      });
+      const beltSectionSpec = obj({
+        width: numRange(0.01, 1e6), backingOffset: numRange(0, 1e6), tipOffset: numRange(0, 1e6)
+      });
+      const beltCreateSpec = obj({
+        mode: choice('none', 'spline', 'surface'), name: str, parent: str, material: str
+      });
+      register('belt.route',
+        'Solve exact belt pitch-line routing (external/internal common tangents, 3D span twists, pulley wrap angles, invariant pitch length) using the shared C++23/WASM kernel, and optionally create a pitch-line spline or 3D belt surface in 1 Undo.',
+        reqObj({
+          rollers: array(beltRollerSpec, 256), closed: bool,
+          startAttachment: vector, endAttachment: vector,
+          section: beltSectionSpec, initialTwistDeg: num, approxAngleDeg: numRange(0.5, 45),
+          create: beltCreateSpec
+        }, 'rollers'),
+        false,
+        async a => {
+        await FrameWasmCore.ready;
+        const resolvedRollers = (a.rollers || []).map(rl => {
+          let n = null;
+          if (rl.id) { try { n = resolve(rl.id); } catch { n = null; } }
+          let center = rl.center ? rl.center.slice(0, 3) : null;
+          let axis = rl.axis ? rl.axis.slice(0, 3) : null;
+          let pitchRadius = rl.pitchRadius;
+          if (n && n.nativeHash) {
+            const wm = objectWorld(n.nativeHash);
+            if (!center) center = [wm[12], wm[13], wm[14]];
+            if (!axis) {
+              const ax = [wm[4], wm[5], wm[6]];
+              const al = Math.hypot(ax[0], ax[1], ax[2]);
+              axis = al > 1e-12 ? [ax[0] / al, ax[1] / al, ax[2] / al] : [0, 1, 0];
+            }
+            if (!(pitchRadius > 0)) {
+              const b = nodeBounds(n.nativeHash);
+              if (b) {
+                const dx = (b.max[0] - b.min[0]) * 0.5, dz = (b.max[2] - b.min[2]) * 0.5;
+                pitchRadius = Math.max(dx, dz, 1);
+              }
+            }
+          }
+          if (!center) fail('INVALID_ARGUMENT', 'Each roller requires either a valid scene id or explicit center');
+          return {
+            id: n?.nativeHash || rl.id || '',
+            center,
+            axis: axis || [0, 1, 0],
+            pitchRadius: pitchRadius ?? 10,
+            side: rl.side || 'tooth',
+            wrapSign: rl.wrapSign ?? 0,
+            twistAfterDeg: rl.twistAfterDeg ?? rl.twistDeg ?? 0
+          };
+        });
+        const mode = a.create?.mode || 'none';
+        const buildMode = mode === 'spline' ? 1 : (mode === 'surface' ? 2 : 0);
+        const res = FrameWasmCore.beltRoute({
+          rollers: resolvedRollers,
+          closed: !!a.closed,
+          startAttachment: a.startAttachment,
+          endAttachment: a.endAttachment,
+          section: a.section || {},
+          initialTwistDeg: a.initialTwistDeg ?? 0,
+          approxAngleDeg: a.approxAngleDeg ?? 5
+        }, buildMode);
+        if (!res.ok) fail('INVALID_ARGUMENT', res.error || 'Belt route solve failed');
+        let created = null;
+        if (mode !== 'none' && res.cage) {
+          const parent = a.create?.parent ? resolve(a.create.parent) : null;
+          const objName = a.create?.name || (mode === 'spline' ? 'Belt Pitch' : 'Belt Surface');
+          let createdNode = null;
+          commit(() => {
+            if (mode === 'spline') {
+              createdNode = create('spline', parent?.id || null, objName);
+              createdNode.splineData = res.cage;
+              initializeSplineCreation(createdNode);
+            } else {
+              const patch = create('spline_patch', parent?.id || null, objName);
+              initializeSplineCreation(patch);
+              const cageNode = create('spline', patch.id, objName + ' Cage');
+              cageNode.splineData = res.cage;
+              initializeSplineCreation(cageNode);
+              createdNode = patch;
+            }
+            if (a.create?.material) {
+              const matIdx = materials.findIndex(m => m.uid === a.create.material || m.name === a.create.material);
+              if (matIdx >= 0) createdNode.tags.push({ uid: frameTagUID(), kind: 'material', material: matIdx });
+            }
+          });
+          await settle();
+          if (createdNode) created = { hash: createdNode.nativeHash, name: createdNode.name, type: createdNode.type };
+        }
         return {
-          direction: x,
-          from: first,
-          to: second,
-          gap: second.min - first.max,
-          reverseGap: first.min - second.max,
-          projectionOverlap: Math.max(0,
-            Math.min(first.max, second.max) - Math.max(first.min, second.min)
-          ),
-          units: 'mm'
+          ok: true,
+          units: 'mm',
+          closed: res.closed,
+          pitchLengthMm: res.pitchLengthMm,
+          totalWrapDeg: res.totalWrapDeg,
+          totalArcMm: res.totalArcMm,
+          totalSpanMm: res.totalSpanMm,
+          section: res.section,
+          rollers: res.rollers.map(rl => ({
+            id: rl.id, center: rl.center, axis: rl.axis, pitchRadius: rl.pitchRadius,
+            side: rl.side, wrapSign: rl.wrapSign, entryPoint: rl.entryPoint, exitPoint: rl.exitPoint,
+            wrapAngleDeg: rl.wrapAngleDeg, arcLengthMm: rl.arcLengthMm
+          })),
+          spans: res.spans.map(sp => ({
+            fromId: sp.fromId, toId: sp.toId, startPoint: sp.startPoint, endPoint: sp.endPoint,
+            direction: sp.direction, lengthMm: sp.lengthMm, twistDeg: sp.twistDeg, crossed: sp.crossed
+          })),
+          created
+        };
+      });
+      register('stock.audit',
+        'Audit stock sheet cut layouts using the shared C++23/WASM kernel: separate consumed (installed) part area from unconsumed spares and flag contour gaps below cutterAllowance.',
+        obj({
+          sheets: idOrIds, cutterAllowance: numRange(0, 1e6),
+          edgeAllowance: numRange(0, 1e6), checkSheetEdge: bool
+        }),
+        true,
+        async a => {
+        await FrameWasmCore.ready;
+        const cutterAllow = a.cutterAllowance ?? 0;
+        const edgeAllow = a.edgeAllowance ?? 0;
+        const checkEdge = !!a.checkSheetEdge;
+        const splineTypes = new Set(['spline', 'square', 'circle', 'polyhedron', 'text', 'helix', 'gear', 'pulley']);
+        const genTypes = new Set(['extrude', 'lathe', 'sweep', 'spline_patch']);
+        const isSplineNode = n => !!(n && splineTypes.has(n.type));
+        const isEffectivelyEnabled = n => {
+          for (let cur = n, g = 0; cur && g < 128; cur = node(cur.parent), g++) {
+            if (cur.enabled === false) return false;
+          }
+          return true;
+        };
+        const byHash = new Map(nodes.filter(n => n.nativeHash).map(n => [n.nativeHash, n]));
+        const childrenOf = id => nodes.filter(n => n.parent === id);
+        const cageOf = n => {
+          if (n.splineData && Object.keys(n.splineData.vertices || {}).length) return n.splineData;
+          const st = FrameSpline.states.get(n.id);
+          if (st?.data && Object.keys(st.data.vertices || {}).length) return st.data;
+          try {
+            const prim = FrameWasmCore.splinePrimitive(n.type, n.params || {}, false);
+            if (prim?.vertices && Object.keys(prim.vertices).length) return prim;
+            if (prim?.data && Object.keys(prim.data.vertices || {}).length) return prim.data;
+          } catch {}
+          return null;
+        };
+
+        // Reverse consumer map: contourHash -> Set of assembled consumer hashes
+        const consumerMap = new Map();
+        const addConsumer = (targetHash, consumerHash) => {
+          if (!targetHash || !consumerHash) return;
+          let set = consumerMap.get(targetHash);
+          if (!set) { set = new Set(); consumerMap.set(targetHash, set); }
+          set.add(consumerHash);
+        };
+        for (const n of nodes) {
+          if (!isEffectivelyEnabled(n)) continue;
+          if (n.type === 'instance' && n.params?.object && n.params.object !== 'Drop object') {
+            let target = byHash.get(n.params.object) || nodes.find(x => x.id === n.params.object || x.name === n.params.object);
+            for (let hop = 0; hop < 16 && target && target.type === 'instance' && target.params?.object; hop++) {
+              target = byHash.get(target.params.object) || null;
+            }
+            if (target?.nativeHash) {
+              const p = node(n.parent);
+              const consumer = (p && genTypes.has(p.type)) ? p : n;
+              addConsumer(target.nativeHash, consumer.nativeHash);
+            }
+          } else if (genTypes.has(n.type)) {
+            for (const ch of childrenOf(n.id)) {
+              if (isSplineNode(ch) && ch.nativeHash) addConsumer(ch.nativeHash, n.nativeHash);
+            }
+          }
+        }
+
+        const sheetNodes = [], seen = new Set();
+        const addSheet = (n, depth = 0) => {
+          if (!n || depth > 16) return;
+          if (n.type === 'group') {
+            for (const ch of childrenOf(n.id)) addSheet(ch, depth + 1);
+            return;
+          }
+          if (isSplineNode(n) && !seen.has(n.id)) { seen.add(n.id); sheetNodes.push(n); }
+        };
+        if (a.sheets !== undefined) {
+          const list = Array.isArray(a.sheets) ? a.sheets : [a.sheets];
+          for (const tok of list) addSheet(resolve(tok));
+        } else {
+          for (const n of nodes) {
+            if (!isSplineNode(n)) continue;
+            if (childrenOf(n.id).some(isSplineNode) && !seen.has(n.id)) { seen.add(n.id); sheetNodes.push(n); }
+          }
+        }
+
+        const reports = [];
+        let sumSheetArea = 0, sumInstalled = 0, sumSpare = 0, sumInstalledCnt = 0, sumSpareCnt = 0, sumViolations = 0;
+        for (const sh of sheetNodes) {
+          const sheetCage = cageOf(sh);
+          if (!sheetCage) continue;
+          const contours = [];
+          for (const ch of childrenOf(sh.id)) {
+            if (!isSplineNode(ch)) continue;
+            const cCage = cageOf(ch);
+            if (!cCage) continue;
+            const cids = [...(consumerMap.get(ch.nativeHash) || [])];
+            contours.push({
+              id: ch.nativeHash,
+              name: ch.name,
+              cage: cCage,
+              worldMatrix: Array.from(objectWorld(ch.nativeHash)),
+              coordScale: 1,
+              consumerCount: cids.length,
+              consumerIds: cids
+            });
+          }
+          const rep = FrameWasmCore.stockAudit({
+            id: sh.nativeHash,
+            name: sh.name,
+            sheetCage,
+            worldMatrix: Array.from(objectWorld(sh.nativeHash)),
+            coordScale: 1,
+            cutterAllowanceMm: cutterAllow,
+            edgeAllowanceMm: edgeAllow,
+            checkSheetEdge: checkEdge,
+            contours
+          });
+          if (!rep.ok) continue;
+          sumSheetArea += rep.sheetAreaMm2;
+          sumInstalled += rep.installedAreaMm2;
+          sumSpare += rep.spareAreaMm2;
+          sumInstalledCnt += rep.installedCount;
+          sumSpareCnt += rep.spareCount;
+          sumViolations += rep.clearanceViolations.length;
+          reports.push(rep);
+        }
+
+        const sumUsed = sumInstalled + sumSpare;
+        const sumWaste = Math.max(0, sumSheetArea - sumUsed);
+        const spares = [], clearanceViolations = [];
+        for (const r of reports) {
+          for (const c of r.contours) {
+            if (c.spare) spares.push({ sheetId: r.id, sheetName: r.name, id: c.id, name: c.name, areaMm2: c.areaMm2, widthMm: c.widthMm, heightMm: c.heightMm });
+          }
+          for (const v of r.clearanceViolations) {
+            clearanceViolations.push({ sheetId: r.id, sheetName: r.name, ...v });
+          }
+        }
+        return {
+          ok: true,
+          units: 'mm',
+          cutterAllowanceMm: cutterAllow,
+          edgeAllowanceMm: edgeAllow,
+          summary: {
+            sheetCount: reports.length,
+            sheetAreaMm2: sumSheetArea,
+            installedAreaMm2: sumInstalled,
+            spareAreaMm2: sumSpare,
+            totalUsedAreaMm2: sumUsed,
+            wasteAreaMm2: sumWaste,
+            installedYieldPct: sumSheetArea > 0 ? (sumInstalled / sumSheetArea) * 100 : 0,
+            spareYieldPct: sumSheetArea > 0 ? (sumSpare / sumSheetArea) * 100 : 0,
+            totalYieldPct: sumSheetArea > 0 ? (sumUsed / sumSheetArea) * 100 : 0,
+            installedCount: sumInstalledCnt,
+            spareCount: sumSpareCnt,
+            violationCount: sumViolations
+          },
+          sheets: reports,
+          spares,
+          clearanceViolations
         };
       });
       register('edit.history',
@@ -74506,7 +75782,18 @@ return splinePipelinePromise;
           return frameFileInfo();
         }
       );
-      register('scene.save','Save HASH to the current file, or bind an authorized local path. Streams without the inline data limit.',obj({path:str}),false,a=>frameSaveBoundFile(a.path));
+      register('scene.save',
+        'Save HASH to the current file, or bind an authorized local path. Streams without the inline data limit. Set strictMaterials:true to reject saving when material diagnostics report unresolved surfaces or stale masks.',
+        obj({ path: str, strictMaterials: bool }),
+        false,
+        async a => {
+          const matDiag = typeof frameDiagnoseMaterials === 'function' ? frameDiagnoseMaterials(null) : { warningCount: 0, warnings: [] };
+          if (a.strictMaterials && matDiag.warningCount > 0)
+            fail('INVALID_STATE', `Pre-save material check failed with ${matDiag.warningCount} warning(s): ${matDiag.warnings[0].message}`);
+          const info = await frameSaveBoundFile(a.path);
+          return a.strictMaterials || matDiag.warnings.length ? { ...info, materialWarnings: matDiag.warnings } : info;
+        }
+      );
       const exportTransfers=new Map(),exportIds=nonEmpty(str,10000);
       async function exportPartHash(ids){
         await FramePlugins.flush({author:true});await FrameMorph.flush();frameSyncEngineVisibility();await FrameSpline.flush();
@@ -74671,6 +75958,11 @@ return splinePipelinePromise;
         if (a.transfer && exportTransfers.size >= 8)
           fail('LIMIT', 'Release an export transfer before creating another');
         if (a.ids) refs(a.ids);
+        const matDiag = typeof frameDiagnoseMaterials === 'function' ? frameDiagnoseMaterials(null) : { warningCount: 0, warnings: [] };
+        if (a.strictMaterials && matDiag.warningCount > 0)
+          fail('INVALID_STATE', `Pre-save material check failed with ${matDiag.warningCount} warning(s): ${matDiag.warnings[0].message}`);
+        if ((format !== 'hash' || a.ids) && typeof FrameScenePrograms !== 'undefined')
+          await FrameScenePrograms.runBeforeSave?.({ format, name });
         const blob = await (a.ids ? exportPartHash(a.ids) :
             format === 'vtk' ? saveVTK() : format === '3mf' ?
             save3MF() : format === 'ply' ? savePLY() :
@@ -74678,7 +75970,7 @@ return splinePipelinePromise;
         check();
         const bytes=a.includeData?new Uint8Array(await blob.arrayBuffer()):null,
           sha256=bytes?Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)),v=>v.toString(16).padStart(2,'0')).join(''):await frameExportBlobDigest(blob,check),
-          result={name,format,bytes:blob.size,sha256};
+          result={name,format,bytes:blob.size,sha256,...(a.strictMaterials||matDiag.warnings.length?{materialWarnings:matDiag.warnings}:{})};
         check();
         if(bytes)result.base64=encodeBase64(bytes);
         if(a.transfer||a.download){
@@ -74697,16 +75989,20 @@ return splinePipelinePromise;
         return result;
       }
       register('scene.saveAs',
-        'Save HASH to an authorized local path and bind it. Set createOnly to require a new file. Omit path to hand a named HASH file to the AI as a chunk-readable Blob transfer. ids exports a part with descendants/dependencies; download optionally requests a browser download. No picker or 16 MiB limit.',
+        'Save HASH to an authorized local path and bind it. Set createOnly to require a new file. Set strictMaterials:true to reject saving on material warnings. Omit path to hand a named HASH file to the AI as a chunk-readable Blob transfer. ids exports a part with descendants/dependencies; download optionally requests a browser download. No picker or 16 MiB limit.',
         obj({
-            path: str, name: str, ids: exportIds, includeData: bool, download: bool, createOnly: bool
+            path: str, name: str, ids: exportIds, includeData: bool, download: bool, createOnly: bool, strictMaterials: bool
           }),
         false,
-        (a, _, context) => {
+        async (a, _, context) => {
           if (a.path !== undefined) {
-            if (Object.keys(a).some(k => !['path', 'createOnly'].includes(k)))
-              fail('INVALID_ARGUMENT', 'Provide path and optional createOnly for a bound Save As');
-            return frameSaveBoundFile(a.path, undefined, { createOnly: a.createOnly });
+            if (Object.keys(a).some(k => !['path', 'createOnly', 'strictMaterials'].includes(k)))
+              fail('INVALID_ARGUMENT', 'Provide path and optional createOnly/strictMaterials for a bound Save As');
+            const matDiag = typeof frameDiagnoseMaterials === 'function' ? frameDiagnoseMaterials(null) : { warningCount: 0, warnings: [] };
+            if (a.strictMaterials && matDiag.warningCount > 0)
+              fail('INVALID_STATE', `Pre-save material check failed with ${matDiag.warningCount} warning(s): ${matDiag.warnings[0].message}`);
+            const info = await frameSaveBoundFile(a.path, undefined, { createOnly: a.createOnly });
+            return a.strictMaterials || matDiag.warnings.length ? { ...info, materialWarnings: matDiag.warnings } : info;
           }
           if (a.createOnly !== undefined)
             fail('INVALID_ARGUMENT', 'createOnly requires an authorized path');
@@ -74717,7 +76013,7 @@ return splinePipelinePromise;
         'Serialize HASH (default), a self-contained HTML Player with Scene Control and bundled dependencies, or visible evaluated STL/PLY/VTK/3MF/GLB. HTML export preserves the current HASH file binding. ids exports only HASH parts, descendants and declared dependencies in world placement. includeData returns uncapped base64; transfer returns a Blob URL and chunk reader for large files. Release transfers after saving.',
         obj({
             includeData: bool, format: choice('hash', 'stl', 'glb', 'ply', 'vtk', '3mf', 'html'),
-            ids: exportIds, name: str, transfer: bool, download: bool
+            ids: exportIds, name: str, transfer: bool, download: bool, strictMaterials: bool
           }),
         true,
         exportAsset
@@ -75475,6 +76771,25 @@ return splinePipelinePromise;
             pivot: o.pivot && Array.from(o.pivot),
             projection: o.projection && Array.from(o.projection)
           })),
+      poseSnapshot: hashes => {
+        const list = poseObjects();
+        const wanted = Array.isArray(hashes) && hashes.length ? new Set(hashes) : null;
+        const objects = [], poses = {};
+        for (const o of list) {
+          if (wanted && !wanted.has(o.hash)) continue;
+          const world = objectWorld(o.hash);
+          const matrix = o.matrix ? Array.from(o.matrix) : Array.from(FM.pack(FM.I()));
+          const pivot = o.pivot ? Array.from(o.pivot) : Array.from(FM.pack(FM.I()));
+          objects.push(o.hash);
+          poses[o.hash] = {
+            pos: [world[12], world[13], world[14]],
+            matrix,
+            pivot,
+            worldMatrix: Array.from(world)
+          };
+        }
+        return { objects, poses };
+      },
       restoreUIFrames: (values, pivot) => {
         componentPivot = pivot ? Float64Array.from(pivot) : null;
         if (!values || !scene) return;

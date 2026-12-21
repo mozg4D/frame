@@ -1661,7 +1661,7 @@ try{
  const waitState=async(owner,key,state)=>{await page.waitForFunction(([o,i,s])=>framePrograms.status({owner:o,id:i})?.state===s,[owner,key,state],{timeout:7000});return status(owner,key);};
  const finish=async receipt=>timed(receipt.operation+' job',7000,async()=>{check('Receipt is immediate and names bounded job',receipt.state==='queued'&&receipt.jobId.length<=64,receipt);await page.waitForFunction(id=>!['queued','running'].includes(framePrograms.poll({jobId:id}).state),receipt.jobId,{timeout:7000});const result=await call('programs.job',{jobId:receipt.jobId});check(receipt.operation+' job completed',result.state==='completed',result);return result.result;});
  const invoke=async(owner,method,args=[],key=D)=>finish(await call('programs.invoke',{...target(owner,key),method,args}));
- const desc=await call('programs.describe');check('Capabilities disclose implemented and absent stages',desc.capabilities.arbitraryJavaScript&&desc.capabilities.mainDOM&&desc.capabilities.jobExecution&&desc.capabilities.panel&&!desc.capabilities.sandboxed&&!desc.capabilities.frameLifecycle&&!desc.capabilities.testCopies,desc.capabilities);
+ const desc=await call('programs.describe');check('Capabilities disclose implemented and absent stages',desc.capabilities.arbitraryJavaScript&&desc.capabilities.mainDOM&&desc.capabilities.jobExecution&&desc.capabilities.panel&&desc.capabilities.fieldSubscriptions&&desc.capabilities.frameLifecycle&&!desc.capabilities.sandboxed&&!desc.capabilities.testCopies,desc.capabilities);
  check('Blank runtime has no workers or activations',(await call('programs.status')).instances.length===0&&(await call('programs.status')).contexts.length===0);
  const cube=await call('scene.create',{type:'cube',name:'Program Cube'}),C=cube.hash;
  const code=`let moduleIdentity=crypto.randomUUID();
@@ -1698,6 +1698,91 @@ try{
  const copy=await call('scene.duplicate',{ids:[C]}),C2=copy.objects.find(o=>o.hash!==C).hash,copyData=await get(C2),copied=copyData.data.records.find(r=>r.kind==='opaque');await waitState(C2,copied.id,'running');check('Duplicate remaps typed source/binding references to copied owner',copied.refs[0].owner===C2&&copied.refs[2].owner===C2);check('Duplicate activation is independent',(await invoke(C2,'info',[],copied.id)).owner===C2);await invoke(C2,'write',[222],copied.id);check('Duplicate field write does not retarget original',(await call('fields.read',{owner:C,field:'param:size x'})).value===123&&(await call('fields.read',{owner:C2,field:'param:size x'})).value===222);
  const late=await call('programs.invoke',{...target(C),method:'late',args:[]});await call('scene.new');await page.waitForTimeout(180);const cancelled=await call('programs.job',{jobId:late.jobId});check('Old document invocation cannot publish into replacement',cancelled.state==='cancelled'||cancelled.state==='error',cancelled);check('Replacement is empty and cleans every managed context/DOM',(await call('scene.inspect')).objects.length===0&&(await call('programs.status')).contexts.length===0&&await page.locator('[data-scene-program]').count()===0);
  const stale=await page.evaluate(async()=>{try{await __retiredProgramContext.call('scene.create',{type:'cube'});return null;}catch(e){return e.code;}});check('Captured obsolete ctx rejects native mutations',stale==='STALE_INSTANCE',stale);
+ // Atomic api.batch, ctx.subscribe / ctx.lifecycle, measure.gap 3D/swept, belt.route, stock.audit, persistent patch surfaces & strictMaterials
+ {
+  const b1=await call('scene.create',{type:'cube',name:'AtomA'}),b2=await call('scene.create',{type:'cube',name:'AtomB'});
+  await call('transform.apply',{ids:[b2.hash],position:[200,0,0]});
+  const initIns=await call('scene.inspect'),b1InitX=initIns.objects.find(o=>o.hash===b1.hash).worldMatrix[12],b2InitX=initIns.objects.find(o=>o.hash===b2.hash).worldMatrix[12];
+  // Lifecycle & field subscription test via live scene program
+  const lifeCode=`export async function activate(ctx){
+   const events={subs:0,history:[],beforeSave:0};
+   ctx.subscribe({types:['transform','fields']},e=>{events.subs++;});
+   ctx.lifecycle.onHistory(e=>{events.history.push(e.action||e.history||'?');});
+   ctx.lifecycle.onBeforeSave(()=>{events.beforeSave++;});
+   return {exports:{getEvents:()=>events}};
+  }`;
+  await replace(b1.hash,[source(S,lifeCode,'Lifecycle'),descriptor(D,b1.hash,S,{start:'ready'})]);
+  await waitState(b1.hash,D,'running');
+  const ab=await call('api.batch',{atomic:true,commands:[
+   {name:'transform.apply',args:{ids:[b1.hash],position:[50,0,0]}},
+   {name:'transform.apply',args:{ids:[b2.hash],position:[250,0,0]}}
+  ]});
+  check('Atomic api.batch commits multiple transforms in one step',ab.ok&&ab.atomic&&!ab.rolledBack&&ab.completed===2,ab);
+  await call('edit.history',{action:'undo'});
+  const afterU=await call('scene.inspect'),pA=afterU.objects.find(o=>o.hash===b1.hash),pB=afterU.objects.find(o=>o.hash===b2.hash);
+  check('Single Undo reverts entire atomic batch',Math.abs(pA.worldMatrix[12]-b1InitX)<1e-3&&Math.abs(pB.worldMatrix[12]-b2InitX)<1e-3,{pA:pA.worldMatrix[12],pB:pB.worldMatrix[12],b1InitX,b2InitX});
+  await call('edit.history',{action:'redo'});
+  const failAb=await call('api.batch',{atomic:true,commands:[
+   {name:'transform.apply',args:{ids:[b1.hash],position:[999,0,0]}},
+   {name:'transform.apply',args:{ids:['00000000000000000000000000000000'],position:[0,0,0]}}
+  ]});
+  check('Failing atomic batch rolls back cleanly',!failAb.ok&&failAb.atomic&&failAb.rolledBack,failAb);
+  await call('scene.export',{includeData:false});
+  const ev=await invoke(b1.hash,'getEvents');
+  check('ctx.subscribe and ctx.lifecycle fire on transform, history, and beforeSave',ev.subs>0&&ev.history.includes('undo')&&ev.history.includes('redo')&&ev.beforeSave>=1,ev);
+
+  // measure.gap 3D closest + swept
+  const mg=await call('measure.gap',{from:b1.hash,to:b2.hash,direction:[1,0,0],mode:'all',sweep:{min:0,max:300,clearance:5}});
+  check('measure.gap computes exact 3D closest and swept first contact',mg.closest&&Math.abs(mg.closest.distance-100)<1e-2&&mg.sweep&&!mg.sweep.clear&&Math.abs(mg.sweep.firstContact.travel-95)<0.1,{closest:mg.closest,sweep:mg.sweep});
+
+  // belt.route pitch-line routing + spline creation
+  const belt=await call('belt.route',{
+   closed:false,startAttachment:[60,0,90],endAttachment:[100,0,90],
+   rollers:[
+    {id:'GL',center:[0,0,100],axis:[0,1,0],pitchRadius:10,wrapSign:1},
+    {id:'MA',center:[0,0,0],axis:[0,1,0],pitchRadius:10,wrapSign:1},
+    {id:'BR',center:[400,0,0],axis:[0,1,0],pitchRadius:10,wrapSign:1},
+    {id:'FR',center:[400,0,400],axis:[0,1,0],pitchRadius:10,wrapSign:1},
+    {id:'GR',center:[400,0,100],axis:[0,1,0],pitchRadius:10,wrapSign:1}
+   ],create:{mode:'spline',name:'TestBelt'}
+  });
+  check('belt.route solves pitch length and creates spline',belt.ok&&belt.pitchLengthMm>1700&&belt.created?.type==='spline',belt);
+
+  // stock.audit installed vs spare + clearance violation
+  const sheet=await call('scene.create',{type:'square',name:'AuditSheet',params:{'side 1':1000,'side 2':1000}});
+  const c1=await call('scene.create',{type:'square',name:'PartA',parent:sheet.hash,params:{'side 1':400,'side 2':400}});
+  const c2=await call('scene.create',{type:'square',name:'SpareB',parent:sheet.hash,params:{'side 1':200,'side 2':400}});
+  await call('transform.setLiveBatch',{coordinates:'local',items:[
+   {id:c1.hash,matrix:[1,0,0,0, 0,1,0,0, 0,0,1,0, 10,10,0,1]},
+   {id:c2.hash,matrix:[1,0,0,0, 0,1,0,0, 0,0,1,0, 412,10,0,1]}
+  ]});
+  const ext=await call('scene.create',{type:'extrude',name:'InstalledExt'});
+  await call('scene.create',{type:'instance',name:'InstA',parent:ext.hash,params:{object:c1.hash}});
+  const st=await call('stock.audit',{sheets:sheet.hash,cutterAllowance:3.175});
+  check('stock.audit separates installed vs spare yield and flags cutter gap violation',st.ok&&st.summary.installedCount===1&&st.summary.spareCount===1&&Math.abs(st.summary.installedYieldPct-16)<0.1&&Math.abs(st.summary.spareYieldPct-8)<0.1&&st.summary.violationCount>=1,st.summary);
+
+  // Persistent named patch surface + strictMaterials save gate
+  await call('scene.new');
+  const spCube=await call('scene.create',{type:'cube',name:'PatchHost'});
+  await call('scene.convert',{id:spCube.hash});
+  const patch=(await call('scene.inspect')).objects.find(o=>o.type==='spline_patch');
+  const pm=await call('material.create',{name:'SurfaceMat'});
+  await call('material.surfaces',{id:patch.hash,action:'set',name:'top_cap',cells:[0]});
+  await call('material.assign',{id:patch.hash,material:pm.uid,surface:'top_cap'});
+  await timed('patch rebuild',10000,()=>page.evaluate(([id])=>frameAI.call('scene.update',{id,params:{mode:'organic',subdivision:8}}),[patch.hash]));
+  const md=await call('diagnostics.materials',{id:patch.hash});
+  check('Persistent named surface survives patch rebuild with 0 warnings',md.valid&&md.warningCount===0,md);
+  const expClean=await call('scene.export',{includeData:true,strictMaterials:true});
+  check('strictMaterials export succeeds when valid',expClean.materialWarnings.length===0);
+  await call('material.surfaces',{id:patch.hash,action:'delete',name:'top_cap'});
+  const mdBad=await call('diagnostics.materials',{id:patch.hash});
+  const strictFail=await page.evaluate(async()=>{try{await frameAI.call('scene.export',{strictMaterials:true});return false;}catch{return true;}});
+  check('Missing surface triggers warning and strictMaterials rejection',!mdBad.valid&&strictFail,{mdBad,strictFail});
+  await call('scene.open',{name:'surface-rt.hash',base64:expClean.base64});
+  const rtSurfs=await call('material.surfaces',{id:patch.hash,action:'list'});
+  check('Named surface survives HASH reopen cleanly',rtSurfs.surfaces.some(s=>s.name==='top_cap'&&s.valid),rtSurfs);
+  await call('scene.new');
+ }
  await call('diagnostics.frame',{frames:3});report.gpu=await page.evaluate(async()=>{await __programGPU.device.queue.onSubmittedWorkDone();return {validation:(await __programGPU.device.popErrorScope())?.message||null,uncaptured:__programGPU.errors,lost:__programGPU.lost,replaced:__programGPU.device!==frameEngine.renderer.device};});check('No WebGPU validation/loss/replacement',!report.gpu.validation&&!report.gpu.uncaptured.length&&!report.gpu.lost&&!report.gpu.replaced,report.gpu);check('No page/console errors',!report.errors.length&&!report.consoleErrors.length,{errors:report.errors,consoleErrors:report.consoleErrors});report.pass=true;
 }catch(error){report.error=error.stack||String(error);}finally{try{await session?.close();report.cleanup={ownedBrowserAndServerClosed:true};}catch(error){report.pass=false;report.cleanup={error:error.message};}report.sourcesAfter=await hashes();if(JSON.stringify(report.sources)!==JSON.stringify(report.sourcesAfter)){report.pass=false;report.sourceDrift=true;}report.finished=new Date().toISOString();await mkdir(new URL('./results/',import.meta.url),{recursive:true});await writeFile(new URL('./results/scene-program-browser'+(offline?'-offline':'')+'.json',import.meta.url),JSON.stringify(report,null,2)+'\n');console.log(JSON.stringify({pass:report.pass,checks:report.checks.length,error:report.error,hardware:report.hardware,gpu:report.gpu,cleanup:report.cleanup}));process.exitCode=report.pass?0:1;}
     return finalizeCapturedScript("sceneProgramBrowser", _logs, _exitCode);
