@@ -1,5 +1,7 @@
 #include "viewport_tools.hpp"
 #include "mcp_bridge_client.hpp"
+#include "../mcp_hub/mcp_json.hpp"
+#include "../mcp_hub/mcp_legacy_filter.hpp"
 
 FRAME_EXPORT_DX12_AGILITY_SDK()
 
@@ -7221,8 +7223,32 @@ int main(int argc, char** argv) {
             const std::string curName = currentFilePath.empty() ? std::string("Untitled") : pathToUtf8(currentFilePath.filename());
             mcpBridge.updateState(curName, curFile, GetForegroundWindow() == mainWin.hwnd());
             mcpBridge.pollMainThread([&](std::string_view payloadJson, bool& outOk, std::string& outErr) -> std::string {
+                frame::mcp::Json reqObj;
+                const bool hasReqJson = frame::mcp::parseJson(payloadJson, reqObj) && reqObj.isObject();
+                const std::string reqOp = hasReqJson ? reqObj.getString("op") : std::string{};
+                const std::string reqTool = hasReqJson ? reqObj.getString("tool") : std::string{};
+
+                // Reject legacy GUI/CommandBus duplicates so Native and PWA expose the exact same canonical frameAI API
+                if (reqOp == "call" && frame::mcp::isLegacyNativeTool(reqTool)) {
+                    outOk = false;
+                    outErr = "Legacy native command '" + reqTool + "' is disabled in MCP; use frame_tools_search for the canonical frameAI tool.";
+                    return {};
+                }
+                if (reqOp == "batch") {
+                    if (const auto* calls = reqObj.get("calls"); calls && calls->isArray()) {
+                        for (const auto& c : calls->arr) {
+                            const std::string cn = !c.getString("tool").empty() ? c.getString("tool") : c.getString("name");
+                            if (frame::mcp::isLegacyNativeTool(cn)) {
+                                outOk = false;
+                                outErr = "Legacy native command '" + cn + "' is disabled in MCP; use frame_tools_search for the canonical frameAI tool.";
+                                return {};
+                            }
+                        }
+                    }
+                }
+
                 // Special case: view.screenshot returns PNG base64 directly for MCP ImageContent
-                if (payloadJson.find("\"view.screenshot\"") != std::string_view::npos) {
+                if (reqOp == "call" && reqTool == "view.screenshot") {
                     dx12.waitIdle();
                     auto rgba = renderer.readbackColorRgbaSync(mainTargets);
                     const auto tmpPng = gpu::getFrameAppCacheRoot() / (L"mcp_shot_" + std::to_wstring(GetCurrentProcessId()) + L".png");
@@ -7244,6 +7270,25 @@ int main(int argc, char** argv) {
                 }
 
                 const std::string resp = editor::executeFrameAiJson(payloadJson, cmdBus, scene);
+                if (reqOp == "listTools") {
+                    frame::mcp::Json parsed;
+                    if (frame::mcp::parseJson(resp, parsed) && parsed.isObject()) {
+                        if (auto* toolsArr = parsed.get("tools"); toolsArr && toolsArr->isArray()) {
+                            frame::mcp::Json canonical = frame::mcp::Json::makeArray();
+                            for (auto& item : toolsArr->arr) {
+                                if (!frame::mcp::isLegacyNativeTool(item.getString("name"))) {
+                                    canonical.arr.push_back(std::move(item));
+                                }
+                            }
+                            parsed.set("tools", std::move(canonical));
+                            outOk = true;
+                            return frame::mcp::dumpJson(parsed);
+                        }
+                    }
+                    outOk = true;
+                    return resp;
+                }
+
                 scene.setSurfaceClonerMeshes(assets.canonical);
                 scene.evaluateHierarchy(jobs);
                 if (scene.hasCadGenerators()) {

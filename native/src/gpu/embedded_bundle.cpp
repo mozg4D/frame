@@ -228,10 +228,16 @@ bool extractEntryIfNeeded(const std::string& key, const BundleEntry& ent, const 
         if (!f.good()) return false;
     }
     if (!MoveFileExW(tmpPath.c_str(), dstPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-        // Another concurrent instance may already have extracted & locked the DLL — verify target size
-        std::filesystem::remove(tmpPath, ec);
-        const auto existingSz = std::filesystem::file_size(dstPath, ec);
-        return (!ec && existingSz == static_cast<uintmax_t>(ent.rawSize));
+        // On Windows a running EXE cannot be overwritten in-place, but it CAN be renamed aside.
+        std::filesystem::path oldPath = dstPath;
+        oldPath += L".old";
+        MoveFileExW(dstPath.c_str(), oldPath.c_str(), MOVEFILE_REPLACE_EXISTING);
+        if (!MoveFileExW(tmpPath.c_str(), dstPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            // Another concurrent instance may already have extracted & locked the DLL — verify target size
+            std::filesystem::remove(tmpPath, ec);
+            const auto existingSz = std::filesystem::file_size(dstPath, ec);
+            return (!ec && existingSz == static_cast<uintmax_t>(ent.rawSize));
+        }
     }
     return true;
 }
