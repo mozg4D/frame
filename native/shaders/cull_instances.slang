@@ -2,16 +2,17 @@
 
 // Zero-AS 2-Pass GPU-Driven Instance + Packed Compute Meshlet Culling!
 //
-// counters layout (48 bytes, zeroed at frame start):
+// counters layout (96 bytes = 48B active page [0..44] + 48B frame totals [48..92]):
 //   [ 0] pass1DrawMeshlets      [ 4] pass1VisInstances   [ 8] occludedCount       [12] pass1LargeItems
 //   [16] pass2DrawMeshlets      [20] pass2VisInstances   [24] pass2LargeItems     [28] pass1CandMeshlets
-//   [32] pass2CandMeshlets      [36..44] reserved
+//   [32] pass2CandMeshlets      [36] drawMeshletOverflow [40] largeItemOverflow   [44] occludedOverflow
+//   [48..92] multi-page accumulated totals of [0..44] (updated by csFinalizeIndirect stageIndex == 2)
 //
 // indirectArgs layout (80 bytes = 5 x 16B slots):
-//   [ 0..11] Pass 1 Dispatch(pass1LargeItems, 1, 1)       -> csCullLargeMeshlets(pass=0)
+//   [ 0..11] Pass 1 Dispatch(dimX, dimY, 1)               -> csCullLargeMeshlets(pass=0)
 //   [16..27] Pass 1 DispatchMesh(dimX, dimY, 1)           -> Direct MS+PS (pass=0)
-//   [32..43] Pass 2 Dispatch(ceil(occludedCount/64),1,1)  -> csCullInstances(pass=1)
-//   [48..59] Pass 2 Dispatch(pass2LargeItems, 1, 1)       -> csCullLargeMeshlets(pass=1)
+//   [32..43] Pass 2 Dispatch(dimX, dimY, 1)               -> csCullInstances(pass=1)
+//   [48..59] Pass 2 Dispatch(dimX, dimY, 1)               -> csCullLargeMeshlets(pass=1)
 //   [64..75] Pass 2 DispatchMesh(dimX, dimY, 1)           -> Direct MS+PS (pass=1)
 
 struct CullPush {
@@ -23,10 +24,14 @@ struct CullPush {
     uint occludedListSrv;   // StructuredBuffer<uint>
     uint indirectArgsUav;   // RWByteAddressBuffer
     uint passIndex;         // 0 = Pass 1, 1 = Pass 2
-    uint stageIndex;        // csFinalizeStage: 0 = after InstanceCull, 1 = after LargeMeshletCull
+    uint stageIndex;        // csFinalizeIndirect: 0 = after InstanceCull, 1 = after LargeMeshletCull, 2 = accumulate page counters
     uint maxOccluded;
     uint maxLargeItems;
-    uint lodFlags;          // bit 0 = enableAutoLod (Solid viewport <10px silhouette proxy)
+    uint lodFlags;          // bit0=autoLod, bit1=skipHiZ, bit2=onlyMoving, bit3=onlyStationary, bit4=onlyTrans, bit5=noBackfaceCull, bit6=useCurrentFrameHiZ
+    uint instStart;         // Pass 0 start instance index (page base)
+    uint instEnd;           // Pass 0 exclusive end instance index (page limit)
+    uint mlSliceStart;      // Optional LOD0 meshlet offset for giant single-instance slicing
+    uint mlSliceLimit;      // Optional LOD0 meshlet count cap (0xFFFFFFFF = unsliced)
 };
 ConstantBuffer<CullPush> gPush : register(b0);
 
@@ -82,14 +87,16 @@ inline bool isMeshletVisible(GpuInstanceData inst,
 void csCullInstances(uint3 dtid : SV_DispatchThreadID) {
     RWByteAddressBuffer counters = ResourceDescriptorHeap[gPush.countersUav];
 
-    uint instIdx = dtid.x + dtid.y * (65535u * 64u);
+    uint tid = dtid.x + dtid.y * (65535u * 64u);
+    uint instIdx = 0u;
     if (gPush.passIndex == 0u) {
-        if (instIdx >= gFrame.counts.x) return;
+        instIdx = gPush.instStart + tid;
+        if (instIdx >= gPush.instEnd || instIdx >= gFrame.counts.x) return;
     } else {
         uint occCount = min(counters.Load(8), gPush.maxOccluded);
-        if (instIdx >= occCount) return;
+        if (tid >= occCount) return;
         StructuredBuffer<uint> occList = ResourceDescriptorHeap[gPush.occludedListSrv];
-        instIdx = occList[instIdx];
+        instIdx = occList[tid];
     }
 
     StructuredBuffer<GpuInstanceData> instances = ResourceDescriptorHeap[gFrame.bindless0.x];
@@ -129,8 +136,9 @@ void csCullInstances(uint3 dtid : SV_DispatchThreadID) {
 
     // 2. Hi-Z occlusion cull (skipped when lodFlags bit 1 = skipHiZ, e.g. transparent composite pass)
     bool skipHiZ = (gPush.lodFlags & 2u) != 0u;
+    bool useCurrHiZ = (gPush.lodFlags & 64u) != 0u;
     if (!skipHiZ) {
-        if (gPush.passIndex == 0u) {
+        if (gPush.passIndex == 0u && !useCurrHiZ) {
             float3 prevCenterCamRel = inst.sphereGpuOrigin.xyz - gFrame.prevCameraOffsetGpuOrigin.xyz;
             float  prevNear         = max(gFrame.prevViewProjCameraRel[2][3], 1e-5f);
             if (isOccludedByHiZ(prevCenterCamRel, radius, gFrame.prevViewCameraRel, gFrame.prevViewProjCameraRel, gFrame.projParams.z, gFrame.projParams.w, prevNear)) {
@@ -141,7 +149,8 @@ void csCullInstances(uint3 dtid : SV_DispatchThreadID) {
                     occOut[slot] = instIdx;
                     return;
                 }
-                // If the retest queue is full, draw conservatively on this pass.
+                // Record occluded-queue saturation while drawing conservatively on this pass.
+                counters.InterlockedAdd(44, 1u);
             }
         } else {
             if (isOccludedByHiZ(centerCamRel, radius, gFrame.viewCameraRel, gFrame.viewProjCameraRel, gFrame.projParams.x, gFrame.projParams.y, gFrame.cameraOffsetGpuOrigin.w)) {
@@ -153,17 +162,25 @@ void csCullInstances(uint3 dtid : SV_DispatchThreadID) {
     GpuMeshDesc mesh = meshes[inst.meshIndex];
     if (mesh.meshletCount == 0u) return;
 
-    // 3. Select LOD0 (exact) or source-owned compact silhouette LOD1 (only in Solid Perspective viewport below 10px diameter!)
+    // 3. Select LOD0 (exact), giant-instance LOD0 slice, or source-owned compact silhouette LOD1
     uint mlStart = 0u;
     uint mlCount = mesh.meshletCount;
-    uint lod1Count = mesh.lod1CountAndFlags & 0xFFFFu;
-    if (!isOrthoCamera() && (gPush.lodFlags & 1u) != 0u && gFrame.counts.z == 0u && lod1Count > 0u) {
-        float3 viewPos = mul((float3x3)gFrame.viewCameraRel, centerCamRel);
-        float  zDist   = max(-viewPos.z, gFrame.cameraOffsetGpuOrigin.w);
-        float  pxDiam  = (radius * gFrame.projParams.y * gFrame.viewportSize.y) / zDist;
-        if (pxDiam < 10.0f) {
-            mlStart = mesh.lod1MeshletOffset;
-            mlCount = lod1Count;
+    if (gPush.mlSliceLimit != 0xFFFFFFFFu) {
+        mlStart = gPush.mlSliceStart;
+        mlCount = (gPush.mlSliceStart < mesh.meshletCount)
+            ? min(mesh.meshletCount - gPush.mlSliceStart, gPush.mlSliceLimit)
+            : 0u;
+        if (mlCount == 0u) return;
+    } else {
+        uint lod1Count = mesh.lod1CountAndFlags & 0xFFFFu;
+        if (!isOrthoCamera() && (gPush.lodFlags & 1u) != 0u && gFrame.counts.z == 0u && lod1Count > 0u) {
+            float3 viewPos = mul((float3x3)gFrame.viewCameraRel, centerCamRel);
+            float  zDist   = max(-viewPos.z, gFrame.cameraOffsetGpuOrigin.w);
+            float  pxDiam  = (radius * gFrame.projParams.y * gFrame.viewportSize.y) / zDist;
+            if (pxDiam < 10.0f) {
+                mlStart = mesh.lod1MeshletOffset;
+                mlCount = lod1Count;
+            }
         }
     }
 
@@ -216,14 +233,19 @@ void csCullInstances(uint3 dtid : SV_DispatchThreadID) {
         uint maxDraw = gFrame.counts.y;
 
         RWStructuredBuffer<DrawMeshlet> drawOut = ResourceDescriptorHeap[gPush.drawMeshletsUav];
+        uint droppedDraw = 0u;
         for (uint k = 0u; k < survCount; ++k) {
             uint dst = dstBase + k;
-            if (dst >= maxDraw) break;
+            if (dst >= maxDraw) {
+                droppedDraw += (survCount - k);
+                break;
+            }
             DrawMeshlet dm;
             dm.instanceIdx  = instIdx;
             dm.localMeshlet = survivingIds[k];
             drawOut[dst] = dm;
         }
+        if (droppedDraw > 0u) counters.InterlockedAdd(36, droppedDraw);
     } else {
         uint numChunks   = (mlCount + 63u) / 64u;
         uint largeCntOff = (gPush.passIndex == 0u) ? 12u : 24u;
@@ -236,9 +258,13 @@ void csCullInstances(uint3 dtid : SV_DispatchThreadID) {
         uint dstBase = WaveReadLaneFirst(waveBase) + waveOff;
 
         RWStructuredBuffer<LargeMeshItem> largeOut = ResourceDescriptorHeap[gPush.largeItemsUav];
+        uint droppedLarge = 0u;
         for (uint k = 0u; k < numChunks; ++k) {
             uint dst = dstBase + k;
-            if (dst >= gPush.maxLargeItems) break;
+            if (dst >= gPush.maxLargeItems) {
+                droppedLarge += (numChunks - k);
+                break;
+            }
             uint off = k * 64u;
             LargeMeshItem item;
             item.instanceIdx = instIdx;
@@ -247,6 +273,7 @@ void csCullInstances(uint3 dtid : SV_DispatchThreadID) {
             item.pad         = 0u;
             largeOut[dst] = item;
         }
+        if (droppedLarge > 0u) counters.InterlockedAdd(40, droppedLarge);
     }
 }
 
@@ -282,9 +309,11 @@ void csCullLargeMeshlets(uint gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
 
         GpuMeshlet ml = meshlets[mesh.meshletBase + localMl];
         bool skipHiZ = (gPush.lodFlags & 2u) != 0u;
+        bool useCurrHiZ = (gPush.lodFlags & 64u) != 0u;
         // Never drop large-mesh meshlets in Pass 1 via prev-Hi-Z without a Pass 2 retest list (prevents 1-frame popping on hero meshes!).
-        bool testMlHiZ = (gPush.passIndex != 0u) && !skipHiZ;
-        visible = isMeshletVisible(inst, ml, c0, c1, c2, sx, sy, sz, maxScale, uniformPos, closedSolid, gPush.passIndex, testMlHiZ);
+        bool testMlHiZ = ((gPush.passIndex != 0u) || useCurrHiZ) && !skipHiZ;
+        uint hiZPass   = useCurrHiZ ? 1u : gPush.passIndex;
+        visible = isMeshletVisible(inst, ml, c0, c1, c2, sx, sy, sz, maxScale, uniformPos, closedSolid, hiZPass, testMlHiZ);
     }
 
     uint drawCntOff = (gPush.passIndex == 0u) ? 0u : 16u;
@@ -306,6 +335,8 @@ void csCullLargeMeshlets(uint gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
             dm.instanceIdx  = item.instanceIdx;
             dm.localMeshlet = localMl;
             drawOut[dst] = dm;
+        } else {
+            counters.InterlockedAdd(36, 1u);
         }
     }
 }
@@ -316,17 +347,27 @@ void csFinalizeIndirect() {
     RWByteAddressBuffer counters = ResourceDescriptorHeap[gPush.countersUav];
     RWByteAddressBuffer indirect = ResourceDescriptorHeap[gPush.indirectArgsUav];
 
+    if (gPush.stageIndex == 2u) {
+        // Stage 2: accumulate completed page counters [0..44] into frame totals [48..92]
+        [unroll]
+        for (uint w = 0u; w < 12u; ++w) {
+            uint off = w * 4u;
+            counters.Store(48u + off, counters.Load(48u + off) + counters.Load(off));
+        }
+        return;
+    }
+
     if (gPush.stageIndex == 0u) {
         // Stage 0: prepare Dispatch args for csCullLargeMeshlets (and Pass 2 csCullInstances when passIndex==0)
         uint largeCntOff = (gPush.passIndex == 0u) ? 12u : 24u;
         uint largeCnt    = min(counters.Load(largeCntOff), gPush.maxLargeItems);
         uint argOff      = (gPush.passIndex == 0u) ? 0u : 48u;
-        indirect.Store3(argOff, uint3(min(largeCnt, 65535u), (largeCnt + 65534u) / 65535u, 1u));
+        indirect.Store3(argOff, uint3(min(largeCnt, 65535u), (largeCnt + 65534u) / 65535u, largeCnt > 0u ? 1u : 0u));
 
         if (gPush.passIndex == 0u) {
             uint occCount  = min(counters.Load(8), gPush.maxOccluded);
             uint occGroups = (occCount + 63u) / 64u;
-            indirect.Store3(32, uint3(occGroups, occGroups > 0u ? 1u : 0u, occGroups > 0u ? 1u : 0u));
+            indirect.Store3(32, uint3(min(occGroups, 65535u), (occGroups + 65534u) / 65535u, occGroups > 0u ? 1u : 0u));
         }
     } else {
         // Stage 1: prepare Direct DispatchMesh args (dimX <= 1024, dimY <= 65535 -> up to 67M meshlets!)

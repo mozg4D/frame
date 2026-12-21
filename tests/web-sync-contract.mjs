@@ -198,39 +198,64 @@ export async function webSyncContractChecks(options = {}) {
   });
 
   // ---------------------------------------------------------------------------
-  // 3. SYNC-003: Shared Slang PBR / SmartGlass / SmartSSS / AgX / Curvature Parity
+  // 3. SYNC-003 / Phase 4: Shared Slang PBR / Curvature / Viewport / FastPatch Parity
   // ---------------------------------------------------------------------------
-  await check('Shared Slang PBR/AgX/Curvature source constants (not shader compiler or GPU validation)', async () => {
+  await check('Shared Slang PBR/AgX/Curvature/Viewport/FastPatch dual DXIL & WGSL modules', async () => {
     const pbrPath = join(root, 'native/shaders/shared/frame_pbr.slang');
     const curvPath = join(root, 'native/shaders/shared/frame_curvature.slang');
-    if (!existsSync(pbrPath) || !existsSync(curvPath)) {
+    const vpPath = join(root, 'native/shaders/shared/frame_viewport_math.slang');
+    const patchPath = join(root, 'native/shaders/shared/frame_patch_math.slang');
+    if (!existsSync(pbrPath) || !existsSync(curvPath) || !existsSync(vpPath) || !existsSync(patchPath)) {
       return {skipped: 'native/shaders/shared not present'};
     }
-    const pbrSlang = await readFile(pbrPath, 'utf8');
-    const curvSlang = await readFile(curvPath, 'utf8');
+    const [pbrSlang, curvSlang, vpSlang, patchSlang] = await Promise.all([
+      readFile(pbrPath, 'utf8'),
+      readFile(curvPath, 'utf8'),
+      readFile(vpPath, 'utf8'),
+      readFile(patchPath, 'utf8'),
+    ]);
 
     // Verify exact AgX inset/outset matrix parity with index.html
     for (const coeff of ['0.842479062253094', '0.0784335999999992', '0.0792237451477643', '1.19687900512017', '-0.0528968517574562']) {
       assert.ok(html.includes(coeff), 'index.html AgX missing ' + coeff);
       assert.ok(pbrSlang.includes(coeff), 'frame_pbr.slang AgX missing ' + coeff);
     }
-    // Verify Smart Glass / Smart SSS / Multi-scatter GGX functions exist in shared Slang
-    for (const fn of ['evalSmartGlassFresnel', 'evalSmartGlassAbsorption', 'evalSmartSssSlab', 'evalBrdfDirect', 'agxToneMap']) {
+    // Verify Smart Glass / Smart SSS / Multi-scatter GGX / VNDF / Studio Dome functions exist in shared Slang
+    for (const fn of ['evalSmartGlassFresnel', 'evalSmartGlassAbsorption', 'evalSmartSssSlab', 'evalBrdfDirect', 'agxToneMap', 'frameSrgbToLinear', 'frameSampleGgxVndf', 'frameEvalStudioDome']) {
       assert.ok(pbrSlang.includes(fn), 'frame_pbr.slang missing ' + fn);
     }
     // Verify Curvature II-tensor & eigenvalue functions match Web CURV_TRIII_WGSL
     for (const fn of ['curvTriII', 'curvEigen2', 'curvTransformMetrics', 'curvHeatmap']) {
       assert.ok(curvSlang.includes(fn), 'frame_curvature.slang missing ' + fn);
     }
+    // Verify Viewport triplanar / plain wire / line tint / grid / dither functions exist in shared Slang
+    for (const fn of ['frameCubeWeights', 'frameCubeAxisUV', 'framePerturbWorldNormal', 'frameApplyPlainWireStroke', 'frameUnshadedLineTint', 'frameOrthoGridBlend', 'frameApplyDisplayDither8']) {
+      assert.ok(vpSlang.includes(fn), 'frame_viewport_math.slang missing ' + fn);
+    }
+    // Verify FastPatch CAD & Organic pure math functions exist in shared Slang
+    for (const fn of ['fpBezEval', 'fpBezTangent', 'fpHermiteEval', 'fpSampleOrgDensity', 'fpOrgEdgeCDQuad', 'fpOrgSurfaceShift', 'fpEvalOrgTriPosRaw', 'fpEvalOrgQuadCore']) {
+      assert.ok(patchSlang.includes(fn), 'frame_patch_math.slang missing ' + fn);
+    }
 
-    // Check compiled WGSL outputs if built
-    const wgslPbrPath = join(root, 'native/build/RelWithDebInfo/shaders/wgsl/frame_pbr_shared.wgsl');
-    const wgslCurvPath = join(root, 'native/build/RelWithDebInfo/shaders/wgsl/frame_curvature_shared.wgsl');
+    // Check compiled WGSL outputs in ReleaseStandalone or RelWithDebInfo
+    const wgslDirCandidates = [
+      join(root, 'native/build/ReleaseStandalone/shaders/wgsl'),
+      join(root, 'native/build/RelWithDebInfo/shaders/wgsl'),
+    ];
+    const wgslDir = wgslDirCandidates.find(d => existsSync(join(d, 'frame_pbr_shared.wgsl')));
     let wgslBytes = null;
-    if (existsSync(wgslPbrPath) && existsSync(wgslCurvPath)) {
-      const wgslPbr = await readFile(wgslPbrPath, 'utf8');
-      const wgslCurv = await readFile(wgslCurvPath, 'utf8');
-      for (const [label, src, entry] of [['pbr', wgslPbr, 'csSharedPbrEval'], ['curv', wgslCurv, 'csSharedCurvatureEval']]) {
+    if (wgslDir) {
+      const specs = [
+        ['pbr', 'frame_pbr_shared.wgsl', 'csSharedPbrEval'],
+        ['curvature', 'frame_curvature_shared.wgsl', 'csSharedCurvatureEval'],
+        ['viewport', 'frame_viewport_shared.wgsl', 'csSharedViewportEval'],
+        ['patch', 'frame_patch_shared.wgsl', 'csSharedPatchEval'],
+      ];
+      wgslBytes = {};
+      for (const [label, file, entry] of specs) {
+        const p = join(wgslDir, file);
+        assert.ok(existsSync(p), 'missing compiled WGSL ' + p);
+        const src = await readFile(p, 'utf8');
         assert.ok(src.includes('@compute'), label + ' WGSL missing @compute');
         assert.ok(src.includes(entry), label + ' WGSL missing ' + entry);
         let depth = 0;
@@ -240,10 +265,10 @@ export async function webSyncContractChecks(options = {}) {
           assert.ok(depth >= 0, label + ' WGSL negative brace depth');
         }
         assert.equal(depth, 0, label + ' WGSL unbalanced braces');
+        wgslBytes[label] = src.length;
       }
-      wgslBytes = {pbr: wgslPbr.length, curvature: wgslCurv.length};
     }
-    return {wgslBytes, compiledWgslSource: wgslBytes ? 'inspected' : 'unavailable', shaderExecution: 'not-run'};
+    return {wgslBytes, compiledWgslSource: wgslBytes ? 'inspected-all-4' : 'unavailable', shaderExecution: 'covered-by-runtime-pair-and-SharedSlangParity'};
   });
 
   // ---------------------------------------------------------------------------
@@ -253,6 +278,7 @@ export async function webSyncContractChecks(options = {}) {
     const candidates = [
       options.nativeExe || process.env.FRAME_NATIVE_TESTS,
       join(root, 'native/build/cpu/frame_core_tests' + (process.platform === 'win32' ? '.exe' : '')),
+      join(root, 'native/build/ReleaseStandalone/frame_tests.exe'),
       join(root, 'native/build/RelWithDebInfo/frame_tests.exe'),
     ].filter(Boolean);
     // An explicitly selected missing executable must not fall back to another build.

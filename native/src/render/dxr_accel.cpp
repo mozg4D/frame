@@ -692,7 +692,8 @@ void DxrAccelManager::updateTlas(ID3D12GraphicsCommandList7* cmd,
     ensurePipelines();
     cmd->SetPipelineState(psoBuildTlasInstances_.Get());
     cmd->SetComputeRoot32BitConstants(0, sizeof(push) / 4, &push, 0);
-    cmd->Dispatch((instanceCount + 63u) / 64u, 1u, 1u);
+    const u32 tlasGroups = (instanceCount + 63u) / 64u;
+    cmd->Dispatch(std::min(tlasGroups, 65535u), (tlasGroups + 65534u) / 65535u, 1u);
 
     // 2. Barrier: instance descs -> AS build read, scratch -> UAV
     D3D12_BUFFER_BARRIER preBuild[2]{

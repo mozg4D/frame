@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-e82VWimRM0DdF+NKE6J8OVhHVJ72LmtTut71+MMehLw=">
-<meta name="frame-version" content="2026 21 dec 17:02">
+<meta name="frame-wasm" content="sha256-4JdwLhDlZ7GZqC9HsxuYJaP+y11zi+HNgeFWAbIPRyc=">
+<meta name="frame-version" content="2026 21 dec 17:45">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -45939,59 +45939,70 @@ plainSurfaceWire: plain
           first
         );
         if (!state) continue;
+        const maxPerBuffer = Math.max(1, Math.floor(Math.min(
+          r.device.limits.maxBufferSize, r.device.limits.maxStorageBufferBindingSize
+        ) / 128));
         source.replicaBatches ??= new Map();
-        const batchKey = viewIndex + ':' + key + ':' + slot;
+        const baseKey = viewIndex + ':' + key + ':' + slot;
         let keys = live.get(source);
         if (!keys) live.set(source, keys = new Set());
-        keys.add(batchKey);
-        let batch = source.replicaBatches.get(batchKey);
-        if(batch&&(batch.capacity<list.length||batch.pipelineState!==state)){retire(source,batchKey,batch);batch=null;}
-        if (!batch) {
-          const capacity = 2 ** Math.ceil(Math.log2(list.length)),
-            buffer = meshAllocator(r, source)('instanced affine frames', capacity * 128,
-            GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
-          );
-          batch = {
-            capacity,
-            buffer,
-            viewIndex,
-            slot,
-            pipelineState: state,
-            group: r.device.createBindGroup({ layout: state.instances,
-                entries: [{ binding: 0, resource: { buffer } }]
-              })
-          };
-          source.replicaBatches.set(batchKey, batch);
-        }
-        if (batch.list?.length !== list.length || batch.originRev !== floatingOriginRebases ||
-            list.some((mesh, i) => batch.list[i] !== mesh || batch.worlds[i] !== mesh.frameWorld ||
-              batch.faceBases[i] !== mesh.faceBase || batch.highlights[i] !== !!mesh.splineHighlightActive)) {
-          const origin=scene?.center||[0,0,0],ox=origin[0],oy=origin[1],oz=origin[2];
-          const values = new Float32Array(list.length * 32), words = new Uint32Array(values.buffer);
-          for (let i = 0; i < list.length; i++) {
-            const mesh = list[i], m = mesh.frameWorld, inverse = mesh.frameInverse, sign =
-              Math.sign(FM.determinant(m)), at = i * 32;
-            values.set(m, at);
-            values[at + 12] = m[12] - ox;
-            values[at + 13] = m[13] - oy;
-            values[at + 14] = m[14] - oz;
-            for (let j = 0; j < 3; j++)
-              for (let k = 0; k < 3; k++) values[at + 16 + j * 4 + k] = inverse[k * 4 + j] * sign;
-            words[at + 28] = 3;
-            words[at + 29] = mesh.splineGenerated ? 1 : 0;
-            words[at + 30] = mesh.faceBase + 1;
-            words[at + 31] = mesh.splineHighlightActive ? 1 : 0;
+        const chunks = [];
+        for (let offset = 0, page = 0; offset < list.length; offset += maxPerBuffer, page++) {
+          const chunk = list.length <= maxPerBuffer ? list : list.slice(offset, offset + maxPerBuffer);
+          const batchKey = page === 0 && list.length <= maxPerBuffer ? baseKey : (baseKey + ':' + page);
+          keys.add(batchKey);
+          let batch = source.replicaBatches.get(batchKey);
+          if(batch&&(batch.capacity<chunk.length||batch.pipelineState!==state)){retire(source,batchKey,batch);batch=null;}
+          if (!batch) {
+            const capacity = Math.min(maxPerBuffer, 2 ** Math.ceil(Math.log2(chunk.length))),
+              buffer = meshAllocator(r, source)('instanced affine frames', capacity * 128,
+              GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+            );
+            batch = {
+              capacity,
+              buffer,
+              viewIndex,
+              slot,
+              pipelineState: state,
+              group: r.device.createBindGroup({ layout: state.instances,
+                  entries: [{ binding: 0, resource: { buffer } }]
+                })
+            };
+            source.replicaBatches.set(batchKey, batch);
           }
-          r.device.queue.writeBuffer(batch.buffer, 0, values);
-          batch.list = list.slice();
-          batch.worlds = list.map(mesh => mesh.frameWorld);
-          batch.faceBases = list.map(mesh => mesh.faceBase);
-          batch.highlights = list.map(mesh => !!mesh.splineHighlightActive);
-          batch.originRev = floatingOriginRebases;
+          if (batch.list?.length !== chunk.length || batch.originRev !== floatingOriginRebases ||
+              chunk.some((mesh, i) => batch.list[i] !== mesh || batch.worlds[i] !== mesh.frameWorld ||
+                batch.faceBases[i] !== mesh.faceBase || batch.highlights[i] !== !!mesh.splineHighlightActive)) {
+            const origin=scene?.center||[0,0,0],ox=origin[0],oy=origin[1],oz=origin[2];
+            const values = new Float32Array(chunk.length * 32), words = new Uint32Array(values.buffer);
+            for (let i = 0; i < chunk.length; i++) {
+              const mesh = chunk[i], m = mesh.frameWorld, inverse = mesh.frameInverse, sign =
+                Math.sign(FM.determinant(m)), at = i * 32;
+              values.set(m, at);
+              values[at + 12] = m[12] - ox;
+              values[at + 13] = m[13] - oy;
+              values[at + 14] = m[14] - oz;
+              for (let j = 0; j < 3; j++)
+                for (let k = 0; k < 3; k++) values[at + 16 + j * 4 + k] = inverse[k * 4 + j] * sign;
+              words[at + 28] = 3;
+              words[at + 29] = mesh.splineGenerated ? 1 : 0;
+              words[at + 30] = mesh.faceBase + 1;
+              words[at + 31] = mesh.splineHighlightActive ? 1 : 0;
+            }
+            r.device.queue.writeBuffer(batch.buffer, 0, values);
+            batch.list = chunk.slice();
+            batch.worlds = chunk.map(mesh => mesh.frameWorld);
+            batch.faceBases = chunk.map(mesh => mesh.faceBase);
+            batch.highlights = chunk.map(mesh => !!mesh.splineHighlightActive);
+            batch.originRev = floatingOriginRebases;
+          }
+          chunks.push({ batch, count: chunk.length });
         }
         firsts.set(first,()=>{
-          issueReplicaSurface(pass,first,material,state,batch.group,list.length);
-          statistics.calls++;batch.surfaceFrame=frameCount;
+          for(const {batch,count} of chunks){
+            issueReplicaSurface(pass,first,material,state,batch.group,count);
+            statistics.calls++;batch.surfaceFrame=frameCount;
+          }
         });
         for(const mesh of list)drawn.add(mesh);
       }

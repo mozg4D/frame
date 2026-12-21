@@ -81,39 +81,17 @@ inline float2 ptBlueR2(uint2 px, uint sampleNum, uint dim) {
     return frac(float2(ign0, ign1) + n * float2(0.7548776662f, 0.5698402910f));
 }
 
-// --- Orthonormal Basis (Duff et al. 2017) ---
+// --- Orthonormal Basis & Cosine/GGX VNDF Sampling (delegated to shared/frame_pbr.slang) ---
 inline void buildOrthonormalBasis(float3 n, out float3 t, out float3 b) {
-    float s = (n.z >= 0.0f) ? 1.0f : -1.0f;
-    float a = -1.0f / (s + n.z);
-    float c = n.x * n.y * a;
-    t = float3(1.0f + s * n.x * n.x * a, s * c, -s * n.x);
-    b = float3(c, s + n.y * n.y * a, -n.y);
+    frameBuildOrthonormalBasis(n, t, b);
 }
 
 inline float3 sampleCosineHemisphere(float3 N, float u1, float u2, out float pdf) {
-    float r   = sqrt(saturate(u1));
-    float phi = 2.0f * FRAME_PI * u2;
-    float x   = r * cos(phi);
-    float y   = r * sin(phi);
-    float z   = sqrt(max(0.0f, 1.0f - u1));
-    float3 T, B;
-    buildOrthonormalBasis(N, T, B);
-    pdf = max(z * FRAME_INV_PI, 1e-6f);
-    return normalize(T * x + B * y + N * z);
+    return frameSampleCosineHemisphere(N, u1, u2, pdf);
 }
 
-// --- Dupuy & Benyoub (2023) Spherical-Cap GGX VNDF Microfacet Normal Sampling ---
 inline float3 sampleGgxVndf(float3 N, float3 V, float alpha, float u1, float u2) {
-    float3 T, B;
-    buildOrthonormalBasis(N, T, B);
-    float3 Ve = float3(dot(V, T), dot(V, B), max(dot(V, N), 1e-4f));
-    float3 Vh = normalize(float3(alpha * Ve.x, alpha * Ve.y, Ve.z));
-    float  phi      = 2.0f * FRAME_PI * u1;
-    float  z        = mad(1.0f - u2, 1.0f + Vh.z, -Vh.z);
-    float  sinTheta = sqrt(saturate(1.0f - z * z));
-    float3 Nh       = float3(sinTheta * cos(phi), sinTheta * sin(phi), z) + Vh;
-    float3 Ne       = normalize(float3(alpha * Nh.x, alpha * Nh.y, max(1e-6f, Nh.z)));
-    return normalize(T * Ne.x + B * Ne.y + N * Ne.z);
+    return frameSampleGgxVndf(N, V, alpha, u1, u2);
 }
 
 // --- NVIDIA DLSS-RR Specular Albedo Guide (Ray Tracing Gems, Ch. 32) ---
@@ -141,38 +119,11 @@ inline float3 evalStudioEnv(float3 dir, bool isPrimaryRay) {
     }
     if (envWord < 0xFFFFFFFEu) {
         Texture2D<float4> envTex = ResourceDescriptorHeap[envWord & 0x7FFFFFFFu];
-        float2 uv = float2(atan2(d.z, d.x) * (0.5f / FRAME_PI) + 0.5f,
-                           acos(clamp(d.y, -1.0f, 1.0f)) * FRAME_INV_PI);
+        float2 uv = frameDirToEquirect(d);
         float3 hdr = envTex.SampleLevel(gSampLinearWrap, uv, 0.0f).rgb;
         return max(hdr, float3(0.0f, 0.0f, 0.0f));
     }
-    // Same linear sky/ground and four soft panels as FramePathTracer's environment.
-    float3 baseDome = d.y >= 0.0f
-        ? lerp(float3(0.30f, 0.31f, 0.32f), float3(0.22f, 0.27f, 0.35f), pow(d.y, 0.6f))
-        : lerp(float3(0.24f, 0.24f, 0.25f), float3(0.055f, 0.058f, 0.064f), pow(-d.y, 0.55f));
-    if (gFrame.bindless4.y == 0u) {
-        const float3 dirs[4] = {
-            normalize(float3(-1.0f, 0.85f, 0.2f)),
-            normalize(float3(0.75f, 0.65f, -0.45f)),
-            normalize(float3(0.2f, 0.72f, 0.95f)),
-            normalize(float3(-0.4f, 0.35f, -0.85f))
-        };
-        const float3 colors[4] = {
-            float3(1.05f, 1.01f, 0.95f), float3(0.92f, 0.97f, 1.06f),
-            float3(1.0f, 1.0f, 1.03f), float3(0.96f, 0.98f, 1.02f)
-        };
-        const float sharp[4] = {32.0f, 14.0f, 18.0f, 10.0f};
-        const float energy[4] = {0.95f, 0.55f, 0.62f, 0.32f};
-        [unroll]
-        for (uint panel = 0u; panel < 4u; ++panel) {
-            float cosine = dot(d, dirs[panel]);
-            if (cosine > 0.0f) {
-                float q = max(0.0f, sharp[panel] * (1.0f - cosine));
-                baseDome += colors[panel] * (exp(-q * q * 0.45f) * energy[panel]);
-            }
-        }
-    }
-    return baseDome;
+    return frameEvalStudioDome(d, gFrame.bindless4.y == 0u);
 }
 
 // --- Frame Cubic Triplanar Level-0/MIP Sampling (reuses cubeWeights/cubeAxisUV/srgbToLinear/mapChannel from visbuf_lighting.slang) ---

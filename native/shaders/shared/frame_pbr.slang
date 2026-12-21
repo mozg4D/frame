@@ -58,6 +58,97 @@ inline float3 frameLinearToSRGB(float3 c) {
     );
 }
 
+inline float3 frameSrgbToLinear(float3 c) {
+    float3 s = max(c, float3(0.0f, 0.0f, 0.0f));
+    float3 lo = s * (1.0f / 12.92f);
+    float3 hi = pow((s + 0.055f) * (1.0f / 1.055f), float3(2.4f, 2.4f, 2.4f));
+    return float3(
+        s.x <= 0.04045f ? lo.x : hi.x,
+        s.y <= 0.04045f ? lo.y : hi.y,
+        s.z <= 0.04045f ? lo.z : hi.z
+    );
+}
+
+// --- Equirectangular Direction Mapping (matches index.html dirToEquirect / equirectToDir) ---
+inline float2 frameDirToEquirect(float3 d) {
+    float u = frac(atan2(d.z, d.x) * (0.5f * FRAME_INV_PI) + 0.5f);
+    float v = acos(clamp(d.y, -1.0f, 1.0f)) * FRAME_INV_PI;
+    return float2(u, v);
+}
+
+inline float3 frameEquirectToDir(float2 uv) {
+    float phi = (uv.x - 0.5f) * (2.0f * FRAME_PI);
+    float theta = uv.y * FRAME_PI;
+    float st = sin(theta);
+    return float3(cos(phi) * st, cos(theta), sin(phi) * st);
+}
+
+// --- Orthonormal Basis (Duff et al. 2017) & GGX VNDF / Cosine-Hemisphere Sampling ---
+inline void frameBuildOrthonormalBasis(float3 n, out float3 t, out float3 b) {
+    float s = (n.z >= 0.0f) ? 1.0f : -1.0f;
+    float a = -1.0f / (s + n.z);
+    float c = n.x * n.y * a;
+    t = float3(1.0f + s * n.x * n.x * a, s * c, -s * n.x);
+    b = float3(c, s + n.y * n.y * a, -n.y);
+}
+
+inline float3 frameSampleCosineHemisphere(float3 N, float u1, float u2, out float pdf) {
+    float r = sqrt(saturate(u1));
+    float phi = 2.0f * FRAME_PI * u2;
+    float x = r * cos(phi);
+    float y = r * sin(phi);
+    float z = sqrt(max(0.0f, 1.0f - u1));
+    float3 T, B;
+    frameBuildOrthonormalBasis(N, T, B);
+    pdf = max(z * FRAME_INV_PI, 1e-6f);
+    return normalize(T * x + B * y + N * z);
+}
+
+// Dupuy & Benyoub (2023) Spherical-Cap GGX VNDF microfacet normal sampling
+inline float3 frameSampleGgxVndf(float3 N, float3 V, float alpha, float u1, float u2) {
+    float3 T, B;
+    frameBuildOrthonormalBasis(N, T, B);
+    float3 Ve = float3(dot(V, T), dot(V, B), max(dot(V, N), 1e-4f));
+    float3 Vh = normalize(float3(alpha * Ve.x, alpha * Ve.y, Ve.z));
+    float phi = 2.0f * FRAME_PI * u1;
+    float z = (1.0f - u2) * (1.0f + Vh.z) - Vh.z;
+    float sinTheta = sqrt(saturate(1.0f - z * z));
+    float3 Nh = float3(sinTheta * cos(phi), sinTheta * sin(phi), z) + Vh;
+    float3 Ne = normalize(float3(alpha * Nh.x, alpha * Nh.y, max(1e-6f, Nh.z)));
+    return normalize(T * Ne.x + B * Ne.y + N * Ne.z);
+}
+
+// Frame's linear studio sky/ground gradient and four soft light panels (matches FramePathTracer)
+inline float3 frameEvalStudioDome(float3 dir, bool includeDefaultPanels) {
+    float3 d = normalize(dir);
+    float3 baseDome = d.y >= 0.0f
+        ? lerp(float3(0.30f, 0.31f, 0.32f), float3(0.22f, 0.27f, 0.35f), pow(d.y, 0.6f))
+        : lerp(float3(0.24f, 0.24f, 0.25f), float3(0.055f, 0.058f, 0.064f), pow(-d.y, 0.55f));
+    if (includeDefaultPanels) {
+        const float3 dirs[4] = {
+            normalize(float3(-1.0f, 0.85f, 0.2f)),
+            normalize(float3(0.75f, 0.65f, -0.45f)),
+            normalize(float3(0.2f, 0.72f, 0.95f)),
+            normalize(float3(-0.4f, 0.35f, -0.85f))
+        };
+        const float3 colors[4] = {
+            float3(1.05f, 1.01f, 0.95f), float3(0.92f, 0.97f, 1.06f),
+            float3(1.0f, 1.0f, 1.03f), float3(0.96f, 0.98f, 1.02f)
+        };
+        const float sharp[4] = {32.0f, 14.0f, 18.0f, 10.0f};
+        const float energy[4] = {0.95f, 0.55f, 0.62f, 0.32f};
+        [unroll]
+        for (uint panel = 0u; panel < 4u; ++panel) {
+            float cosine = dot(d, dirs[panel]);
+            if (cosine > 0.0f) {
+                float q = max(0.0f, sharp[panel] * (1.0f - cosine));
+                baseDome += colors[panel] * (exp(-q * q * 0.45f) * energy[panel]);
+            }
+        }
+    }
+    return baseDome;
+}
+
 // --- GGX Microfacet BRDF + Multi-Scattering Energy Compensation ---
 inline float3 fresnelSchlick(float cosT, float3 f0) {
     float m  = saturate(1.0f - cosT);

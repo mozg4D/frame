@@ -3,42 +3,13 @@
 #include "common.slang"
 
 // Shared Frame VisBuf & WBOIT triplanar/authored texture sampling & studio/HDRI PBR IBL helpers.
+// Pure math delegated to shared/frame_pbr.slang and shared/frame_viewport_math.slang.
 
-inline float3 cubeWeights(float3 n) {
-    float3 a = abs(normalize(n));
-    float m = max(a.x, max(a.y, a.z));
-    float3 w = smoothstep(float3(m - 0.025f, m - 0.025f, m - 0.025f), float3(m, m, m), a);
-    return w / max(w.x + w.y + w.z, 1e-6f);
-}
-
-inline float2 cubeAxisUV(float3 p, float3 n, uint axis) {
-    if (axis == 0u) return float2(n.x < 0.0f ? p.z : -p.z, -p.y) + 0.5f;
-    if (axis == 1u) return float2(p.x, n.y < 0.0f ? -p.z : p.z) + 0.5f;
-    return float2(n.z < 0.0f ? -p.x : p.x, -p.y) + 0.5f;
-}
-
-inline float2 cubeAxisUVDeriv(float3 dp, float3 n, uint axis) {
-    if (axis == 0u) return float2(n.x < 0.0f ? dp.z : -dp.z, -dp.y);
-    if (axis == 1u) return float2(dp.x, n.y < 0.0f ? -dp.z : dp.z);
-    return float2(n.z < 0.0f ? -dp.x : dp.x, -dp.y);
-}
-
-inline float3 srgbToLinear(float3 c) {
-    c = max(c, float3(0.0f, 0.0f, 0.0f));
-    float3 lo = c / 12.92f;
-    float3 hi = pow((c + 0.055f) / 1.055f, float3(2.4f, 2.4f, 2.4f));
-    return float3(c.x <= 0.04045f ? lo.x : hi.x,
-                  c.y <= 0.04045f ? lo.y : hi.y,
-                  c.z <= 0.04045f ? lo.z : hi.z);
-}
-
-inline float mapChannel(float4 s, uint ch) {
-    if (ch == 0u) return s.r;
-    if (ch == 1u) return s.g;
-    if (ch == 2u) return s.b;
-    if (ch == 3u) return s.a;
-    return dot(s.rgb, float3(0.299f, 0.587f, 0.114f)) * s.a;
-}
+inline float3 cubeWeights(float3 n) { return frameCubeWeights(n); }
+inline float2 cubeAxisUV(float3 p, float3 n, uint axis) { return frameCubeAxisUV(p, n, axis); }
+inline float2 cubeAxisUVDeriv(float3 dp, float3 n, uint axis) { return frameCubeAxisUVDeriv(dp, n, axis); }
+inline float3 srgbToLinear(float3 c) { return frameSrgbToLinear(c); }
+inline float  mapChannel(float4 s, uint ch) { return frameMapChannel(s, ch); }
 
 inline float4 sampleBindlessRaw(uint srvIdx, bool hasUv, float2 uv, float2 uvDdx, float2 uvDdy,
                                 float3 localP, float3 localPDdx, float3 localPDdy, float3 localN) {
@@ -68,16 +39,7 @@ inline float4 sampleBindlessColor(uint srvIdx, bool hasUv, float2 uv, float2 uvD
 }
 
 inline float3 perturbWorldNormal(float3 N, float3 pDdx, float3 pDdy, float2 uvDdx, float2 uvDdy, float3 q, float strength) {
-    float det = uvDdx.x * uvDdy.y - uvDdx.y * uvDdy.x;
-    if (abs(det) < 1e-12f) return N;
-    float invDet = rcp(det);
-    float3 t = (pDdx * uvDdy.y - pDdy * uvDdx.y) * invDet;
-    float3 b = (pDdy * uvDdx.x - pDdx * uvDdy.x) * invDet;
-    float3 tang = t - N * dot(N, t);
-    if (dot(tang, tang) < 1e-20f) return N;
-    float3 T = normalize(tang);
-    float3 B = cross(N, T) * (dot(cross(N, T), b) > 0.0f ? 1.0f : -1.0f);
-    return normalize(T * (q.x * strength) + B * (q.y * strength) + N * max(0.05f, q.z));
+    return framePerturbWorldNormal(N, pDdx, pDdy, uvDdx, uvDdy, q, strength);
 }
 
 inline float3 sampleBindlessNormal(uint srvIdx, float3 worldN, bool hasUv,

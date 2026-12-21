@@ -793,28 +793,412 @@ static void testHashCodecAndRealFiles(JobSystem& jobs, const std::filesystem::pa
 
 #if !defined(FRAME_TEST_CPU_ONLY)
 static void testSharedSlangParity(const std::filesystem::path& shaderDir) {
-    std::printf("[Test] SYNC-003 Shared Slang -> DXIL & WGSL Build Outputs ...\n");
-    const std::filesystem::path pbrDxil  = shaderDir / "shared_pbr_eval.dxil";
-    const std::filesystem::path curvDxil = shaderDir / "shared_curv_eval.dxil";
-    const std::filesystem::path pbrWgsl  = shaderDir / "wgsl" / "frame_pbr_shared.wgsl";
-    const std::filesystem::path curvWgsl = shaderDir / "wgsl" / "frame_curvature_shared.wgsl";
-
-    CHECK(std::filesystem::exists(pbrDxil) && std::filesystem::file_size(pbrDxil) > 256, "shared_pbr_eval.dxil compiled");
-    CHECK(std::filesystem::exists(curvDxil) && std::filesystem::file_size(curvDxil) > 256, "shared_curv_eval.dxil compiled");
-    CHECK(std::filesystem::exists(pbrWgsl) && std::filesystem::file_size(pbrWgsl) > 512, "wgsl/frame_pbr_shared.wgsl compiled");
-    CHECK(std::filesystem::exists(curvWgsl) && std::filesystem::file_size(curvWgsl) > 512, "wgsl/frame_curvature_shared.wgsl compiled");
-
+    std::printf("[Test] Phase 4 Shared Slang -> DXIL & WGSL Build + Live Hardware DX12 Execution ...\n");
+    const std::pair<const char*, const char*> pairs[4] = {
+        {"shared_pbr_eval.dxil",      "frame_pbr_shared.wgsl"},
+        {"shared_curv_eval.dxil",     "frame_curvature_shared.wgsl"},
+        {"shared_viewport_eval.dxil", "frame_viewport_shared.wgsl"},
+        {"shared_patch_eval.dxil",    "frame_patch_shared.wgsl"},
+    };
+    const char* wgslEntries[4] = {
+        "csSharedPbrEval", "csSharedCurvatureEval", "csSharedViewportEval", "csSharedPatchEval"
+    };
     auto readText = [](const std::filesystem::path& p) {
         std::ifstream f(p);
         return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     };
-    const std::string pbrText  = readText(pbrWgsl);
-    const std::string curvText = readText(curvWgsl);
-    CHECK(pbrText.find("@compute") != std::string::npos && pbrText.find("csSharedPbrEval") != std::string::npos,
-          "frame_pbr_shared.wgsl contains @compute csSharedPbrEval");
-    CHECK(curvText.find("@compute") != std::string::npos && curvText.find("csSharedCurvatureEval") != std::string::npos,
-          "frame_curvature_shared.wgsl contains @compute csSharedCurvatureEval");
-    std::printf("  Slang dual outputs: PBR WGSL=%zu B, Curvature WGSL=%zu B\n", pbrText.size(), curvText.size());
+    size_t wgslSizes[4]{};
+    for (int i = 0; i < 4; ++i) {
+        const auto dxilP = shaderDir / pairs[i].first;
+        const auto wgslP = shaderDir / "wgsl" / pairs[i].second;
+        CHECK(std::filesystem::exists(dxilP) && std::filesystem::file_size(dxilP) > 256, pairs[i].first);
+        CHECK(std::filesystem::exists(wgslP) && std::filesystem::file_size(wgslP) > 512, pairs[i].second);
+        const std::string text = readText(wgslP);
+        wgslSizes[i] = text.size();
+        CHECK(text.find("@compute") != std::string::npos && text.find(wgslEntries[i]) != std::string::npos,
+              wgslEntries[i]);
+    }
+    std::printf("  Slang dual outputs: PBR=%zu B, Curv=%zu B, Viewport=%zu B, Patch=%zu B\n",
+                wgslSizes[0], wgslSizes[1], wgslSizes[2], wgslSizes[3]);
+
+    // Execute all 4 Slang-compiled DXIL kernels on real DX12 hardware and emit deterministic floats
+    // for cross-host WebGPU WGSL parity comparison!
+    gpu::Dx12Context dx12;
+    gpu::Dx12InitOptions dxOpts{};
+    dxOpts.enableDebugLayer = true;
+    dxOpts.enableGpuValidation = false;
+    if (!dx12.init(dxOpts)) {
+        reportUnavailable("SharedSlangParity DX12 execution requires hardware DX12");
+        return;
+    }
+
+    D3D12_DESCRIPTOR_RANGE1 srvRange{};
+    srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    srvRange.NumDescriptors = 1;
+    srvRange.BaseShaderRegister = 0;
+    srvRange.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE;
+
+    D3D12_DESCRIPTOR_RANGE1 uavRange{};
+    uavRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+    uavRange.NumDescriptors = 1;
+    uavRange.BaseShaderRegister = 0;
+    uavRange.Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
+
+    D3D12_ROOT_PARAMETER1 rootParams[2]{};
+    rootParams[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    rootParams[0].DescriptorTable = {1, &srvRange};
+    rootParams[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    rootParams[1].DescriptorTable = {1, &uavRange};
+
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC rsDesc{};
+    rsDesc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+    rsDesc.Desc_1_1.NumParameters = 2;
+    rsDesc.Desc_1_1.pParameters = rootParams;
+
+    gpu::ComPtr<ID3DBlob> sigBlob, errBlob;
+    DX_CHECK(D3D12SerializeVersionedRootSignature(&rsDesc, &sigBlob, &errBlob));
+    gpu::ComPtr<ID3D12RootSignature> testRs;
+    DX_CHECK(dx12.device()->CreateRootSignature(0, sigBlob->GetBufferPointer(), sigBlob->GetBufferSize(), IID_PPV_ARGS(&testRs)));
+
+    auto runSharedKernel = [&](const char* dxilName, const std::vector<f32>& items4,
+                               u32 inFloatsPerItem, u32 outFloatsPerItem) -> std::vector<f32> {
+        const auto bytes = gpu::Dx12Context::loadShaderBinary(shaderDir / dxilName);
+        D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc{};
+        psoDesc.pRootSignature = testRs.Get();
+        psoDesc.CS = {bytes.data(), bytes.size()};
+        gpu::ComPtr<ID3D12PipelineState> pso;
+        DX_CHECK(dx12.device()->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&pso)));
+
+        constexpr u32 kLanes = 64u;
+        const u32 inStride  = inFloatsPerItem * sizeof(f32);
+        const u32 outStride = outFloatsPerItem * sizeof(f32);
+        std::vector<f32> in64(static_cast<size_t>(kLanes) * inFloatsPerItem, 0.0f);
+        for (u32 lane = 0; lane < kLanes; ++lane) {
+            std::memcpy(in64.data() + static_cast<size_t>(lane) * inFloatsPerItem,
+                        items4.data() + static_cast<size_t>(lane & 3u) * inFloatsPerItem, inStride);
+        }
+
+        auto inBuf  = dx12.createBuffer(static_cast<u64>(kLanes) * inStride,  D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_NONE, L"SharedIn");
+        auto outBuf = dx12.createBuffer(static_cast<u64>(kLanes) * outStride, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, L"SharedOut");
+        auto upBuf  = dx12.createBuffer(static_cast<u64>(kLanes) * inStride,  D3D12_HEAP_TYPE_UPLOAD,  D3D12_RESOURCE_FLAG_NONE, L"SharedUp");
+        auto rbBuf  = dx12.createBuffer(static_cast<u64>(4u) * outStride,     D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, L"SharedRb");
+        std::memcpy(upBuf.mapped, in64.data(), static_cast<size_t>(kLanes) * inStride);
+        dx12.createBufferSrv(inBuf,  kLanes, inStride,  false);
+        dx12.createBufferUav(outBuf, kLanes, outStride, false);
+
+        auto* cmd = dx12.beginUtilityCommands();
+        cmd->CopyBufferRegion(inBuf.resource.Get(), 0, upBuf.resource.Get(), 0, static_cast<u64>(kLanes) * inStride);
+        D3D12_BUFFER_BARRIER pre[2]{
+            gpu::Dx12Context::makeBufferBarrier(inBuf.resource.Get(),  D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_SHADER_RESOURCE),
+            gpu::Dx12Context::makeBufferBarrier(outBuf.resource.Get(), D3D12_BARRIER_SYNC_ALL,  D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_COMMON,    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
+        };
+        gpu::Dx12Context::emitBarriers(cmd, pre, {});
+
+        ID3D12DescriptorHeap* heaps[] = {dx12.bindlessHeap().heap()};
+        cmd->SetDescriptorHeaps(1, heaps);
+        cmd->SetComputeRootSignature(testRs.Get());
+        cmd->SetPipelineState(pso.Get());
+        cmd->SetComputeRootDescriptorTable(0, dx12.bindlessHeap().gpu(inBuf.srvIndex));
+        cmd->SetComputeRootDescriptorTable(1, dx12.bindlessHeap().gpu(outBuf.uavIndex));
+        cmd->Dispatch(1u, 1u, 1u);
+
+        auto post = gpu::Dx12Context::makeBufferBarrier(
+            outBuf.resource.Get(), D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COPY,
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_COPY_SOURCE);
+        gpu::Dx12Context::emitBarriers(cmd, {&post, 1}, {});
+        cmd->CopyBufferRegion(rbBuf.resource.Get(), 0, outBuf.resource.Get(), 0, static_cast<u64>(4u) * outStride);
+        dx12.submitUtilityCommandsSync();
+
+        std::vector<f32> out4(static_cast<size_t>(4u) * outFloatsPerItem);
+        std::memcpy(out4.data(), rbBuf.mapped, static_cast<size_t>(4u) * outStride);
+
+        dx12.destroyBuffer(inBuf);
+        dx12.destroyBuffer(outBuf);
+        dx12.destroyBuffer(upBuf);
+        dx12.destroyBuffer(rbBuf);
+        return out4;
+    };
+
+    // Deterministic 4-item inputs matching tests/runtime-pair.mjs WebGPU harness bit-for-bit!
+    const std::vector<f32> pbrIn = {
+        0.8f,0.15f,0.1f,0.45f,   0.0f,1.5f,0.0f,0.0f,   0.2f,0.9f,0.3f,1.0f,    0.1f,0.6f,0.8f,5.0f,   -0.5f,0.8f,0.3f,2.0f,
+        0.95f,0.72f,0.25f,0.18f, 1.0f,1.5f,0.0f,0.0f,  -0.3f,0.85f,0.4f,1.0f,   0.4f,0.5f,0.7f,1.0f,    0.6f,0.7f,-0.3f,1.0f,
+        0.85f,0.96f,0.92f,0.05f, 0.0f,1.52f,0.92f,0.0f, 0.0f,0.5f,0.86f,1.0f,   0.2f,0.3f,0.9f,12.0f,  -0.4f,0.9f,0.2f,3.0f,
+        0.25f,0.68f,0.18f,0.6f,  0.0f,1.45f,0.0f,0.85f, 0.0f,1.0f,0.0f,0.0f,    0.0f,0.8f,0.6f,1.5f,    0.2f,-0.7f,-0.5f,4.0f,
+    };
+    const std::vector<f32> curvIn = {
+        0.0f,0.0f,0.0f,0.0f, 1.0f,0.0f,0.0f,0.0f, 0.0f,0.0f,1.0f,0.0f,
+        0.0f,1.0f,0.0f,0.0f, 0.35f,0.93f,0.0f,0.0f, 0.0f,0.93f,0.35f,0.0f,
+        1.0f,0.0f,0.0f,0.0f, 0.0f,1.0f,0.0f,0.0f, 0.0f,0.0f,1.0f,0.0f,
+
+        0.0f,0.0f,0.0f,0.0f, 1.0f,0.2f,0.0f,0.0f, 0.1f,0.0f,1.0f,0.0f,
+        -0.2f,0.98f,0.0f,0.0f, 0.4f,0.91f,0.0f,0.0f, -0.2f,0.98f,0.0f,0.0f,
+        2.0f,0.0f,0.0f,0.0f, 0.0f,0.5f,0.0f,0.0f, 0.0f,0.0f,1.0f,0.0f,
+
+        0.0f,0.0f,0.0f,0.0f, 2.0f,0.0f,0.0f,0.0f, 0.0f,0.0f,2.0f,0.0f,
+        0.0f,1.0f,0.0f,0.0f, 0.0f,1.0f,0.0f,0.0f, 0.0f,1.0f,0.0f,0.0f,
+        1.0f,0.0f,0.0f,0.0f, 0.0f,1.0f,0.0f,0.0f, 0.0f,0.0f,1.0f,0.0f,
+
+        -0.5f,0.1f,0.2f,0.0f, 0.8f,-0.1f,0.3f,0.0f, 0.1f,0.4f,1.2f,0.0f,
+        0.1f,0.95f,-0.25f,0.0f, 0.45f,0.88f,0.15f,0.0f, -0.25f,0.92f,0.3f,0.0f,
+        -1.5f,0.2f,0.0f,0.0f, 0.0f,1.1f,0.3f,0.0f, 0.1f,0.0f,0.8f,0.0f,
+    };
+    const std::vector<f32> viewportIn = {
+        1.2f,-0.7f,0.4f,0.0f,  0.96f,0.2f,-0.15f,11.0f,  0.85f,0.18f,0.12f,37.0f,  0.2f,4.0f,5.0f,91.0f,   0.04f,0.03f,0.02f,0.005f,  0.34f,-0.82f,0.005f,1.0f,  0.15f,-0.2f,0.96f,0.75f,
+       -0.4f,2.1f,1.5f,1.0f,   0.1f,-0.98f,0.12f,42.0f,  0.04f,0.04f,0.05f,128.0f, 0.45f,2.5f,3.0f,64.0f,  0.12f,0.08f,0.05f,0.02f,   1.05f,0.45f,0.02f,2.0f,   -0.25f,0.3f,0.92f,0.5f,
+        0.7f,0.3f,-1.8f,2.0f, -0.1f,0.15f,0.98f,77.0f,   0.52f,0.52f,0.51f,211.0f, 3.0f,0.15f,4.0f,15.0f,  0.02f,0.02f,0.01f,0.002f,  0.001f,0.55f,0.002f,3.0f,  0.0f,0.0f,1.0f,1.0f,
+        0.5f,0.5f,0.5f,1.0f,   0.577f,0.577f,0.577f,5.0f,0.2f,0.55f,0.88f,512.0f,  0.8f,0.9f,1.2f,300.0f,  0.06f,0.05f,0.04f,0.01f,   0.1f,0.1f,0.015f,1.0f,     0.35f,-0.15f,0.92f,0.9f,
+    };
+    std::vector<f32> patchIn;
+    auto pushPatchCase = [&](f32 twistZ, f32 bulgeY, f32 u, f32 v, f32 rev, f32 slerpT, bool curvedDensity) {
+        const f32 pts[12][4] = {
+            {0.0f,0.0f,0.0f,0.0f},   {33.0f,bulgeY,0.0f,0.0f},   {67.0f,bulgeY,0.0f,0.0f},
+            {100.0f,0.0f,twistZ,0.0f},{100.0f,bulgeY,33.0f+twistZ,0.0f},{100.0f,bulgeY,67.0f,0.0f},
+            {100.0f,0.0f,100.0f,0.0f},{67.0f,-bulgeY*0.5f,100.0f,0.0f},{33.0f,-bulgeY*0.5f,100.0f,0.0f},
+            {0.0f,0.0f,100.0f,0.0f}, {0.0f,bulgeY*0.6f,67.0f,0.0f},{0.0f,bulgeY*0.6f,33.0f,0.0f},
+        };
+        for (int k = 0; k < 12; ++k) patchIn.insert(patchIn.end(), pts[k], pts[k] + 4);
+        for (int j = 1; j <= 16; ++j) {
+            const f32 frac = static_cast<f32>(j) / 16.0f;
+            patchIn.push_back(curvedDensity ? (j == 16 ? 1.0f : std::pow(frac, 1.55f)) : 0.0f);
+        }
+        patchIn.push_back(u); patchIn.push_back(v); patchIn.push_back(rev); patchIn.push_back(slerpT);
+    };
+    pushPatchCase(25.0f, 18.0f, 0.35f, 0.65f, 0.0f, 0.40f, true);
+    pushPatchCase(25.0f, 18.0f, 0.72f, 0.28f, 1.0f, 0.75f, true);
+    pushPatchCase(0.0f,  0.0f,  0.50f, 0.50f, 0.0f, 0.50f, false);
+    pushPatchCase(-15.0f, 24.0f, 0.18f, 0.82f, 0.0f, 0.25f, true);
+
+    const auto pbrOut      = runSharedKernel("shared_pbr_eval.dxil",      pbrIn,      20u, 16u);
+    const auto curvOut     = runSharedKernel("shared_curv_eval.dxil",     curvIn,     36u,  8u);
+    const auto viewportOut = runSharedKernel("shared_viewport_eval.dxil", viewportIn, 28u, 16u);
+    const auto patchOut    = runSharedKernel("shared_patch_eval.dxil",    patchIn,    68u, 16u);
+
+    auto allFinite = [](const std::vector<f32>& v) {
+        for (f32 x : v) if (!std::isfinite(x)) return false;
+        return !v.empty();
+    };
+    CHECK(allFinite(pbrOut),      "DX12 shared_pbr_eval.dxil outputs finite");
+    CHECK(allFinite(curvOut),     "DX12 shared_curv_eval.dxil outputs finite");
+    CHECK(allFinite(viewportOut), "DX12 shared_viewport_eval.dxil outputs finite");
+    CHECK(allFinite(patchOut),    "DX12 shared_patch_eval.dxil outputs finite");
+    // Analytical sanity checks on DX12 GPU outputs
+    CHECK(pbrOut[0] > pbrOut[1] && pbrOut[0] > 0.05f, "DX12 PBR matte red albedo > green");
+    CHECK(pbrOut[3 * 16 + 7] > 0.4f,                  "DX12 Smart SSS thin leaf weight > 0.4");
+    CHECK(curvOut[2] > 0.2f && std::abs(curvOut[2 * 8 + 2]) < 1e-4f, "DX12 Curvature curved > 0.2 and flat == 0");
+    CHECK(viewportOut[0] > 0.99f && viewportOut[16 + 1] > 0.99f,     "DX12 Triplanar dominant axis weight");
+    CHECK(std::abs(patchOut[2 * 16 + 0] - 50.0f) < 1e-3f && std::abs(patchOut[2 * 16 + 2] - 50.0f) < 1e-3f,
+          "DX12 FastPatch planar quad midpoint == (50, 0, 50)");
+    CHECK(std::abs(patchOut[3]) > 1e-4f, "DX12 FastPatch twisted quad orgSurfaceShift non-zero");
+
+    // Emit compact deterministic JSON for live DXIL <-> WebGPU WGSL parity comparison in runtime-pair.mjs
+    auto printArr = [](const char* key, const std::vector<f32>& v, bool comma) {
+        std::printf("\"%s\":[", key);
+        for (size_t k = 0; k < v.size(); ++k) {
+            if (k > 0) std::printf(",");
+            std::printf("%.8g", static_cast<double>(v[k]));
+        }
+        std::printf("]%s", comma ? "," : "");
+    };
+    std::printf("[SHARED_SLANG_DXIL_JSON] {");
+    printArr("pbr", pbrOut, true);
+    printArr("curv", curvOut, true);
+    printArr("viewport", viewportOut, true);
+    printArr("patch", patchOut, false);
+    std::printf("}\n");
+
+    testRs.Reset();
+    dx12.shutdown();
+}
+
+static void testPhase4WorklistPaging(JobSystem& jobs, const std::filesystem::path& shaderDir) {
+    std::printf("[Test] Phase 4 Guaranteed-Fit Paged Worklists & Single-Instance Meshlet Slicing (DX12 Hardware) ...\n");
+    gpu::Dx12Context dx12;
+    gpu::Dx12InitOptions dxOpts{};
+    dxOpts.enableDebugLayer = true;
+    dxOpts.enableGpuValidation = false;
+    if (!dx12.init(dxOpts)) {
+        reportUnavailable("Phase4WorklistPaging requires hardware DX12");
+        return;
+    }
+
+    render::VisBufRenderer renderer;
+    CHECK(renderer.init(dx12, shaderDir, false), "Phase4WorklistPaging VisBufRenderer init");
+
+    // Build 4 distinct mesh archetypes exercising ALL culling paths:
+    //   0: Small closed box (<= 8 meshlets -> inline small-meshlet path)
+    //   1: Curved Organic SplinePatch (subdiv 6 -> >8 meshlets + classified cage edges -> LargeMeshItem + SolidIsoparms!)
+    //   2: Transparent glass sphere (WBOIT multi-page + glass picking!)
+    //   3: Giant hero curved patch (subdiv 22 -> >160 meshlets -> triggers single-instance meshlet slicing when cap=64!)
+    std::vector<CanonicalMesh> canonical(4);
+    canonical[0] = primitives::makeBeveledBox(0.35f, 0.35f, 0.35f, 0.03f);
+    {
+        SplineCageData cage = makeTestCurvedCubeCage(0.45f, 0.16f);
+        SplinePatchOptions opts{};
+        opts.mode   = SplinePatchMode::Organic;
+        opts.subdiv = 8u;
+        CHECK(evaluateSplinePatch(cage, opts, canonical[1]), "Build Organic curved cube patch");
+        canonical[1].recomputeBounds();
+    }
+    canonical[2] = primitives::makeSphere(0.28f, 20u, 12u);
+    {
+        SplineCageData cage = makeTestCurvedCubeCage(0.75f, 0.24f);
+        SplinePatchOptions opts{};
+        opts.mode   = SplinePatchMode::Organic;
+        opts.subdiv = 26u;
+        CHECK(evaluateSplinePatch(cage, opts, canonical[3]), "Build giant hero Organic patch (>100 meshlets)");
+        canonical[3].recomputeBounds();
+    }
+
+    std::vector<MeshletizedMesh> meshlets(4);
+    for (size_t i = 0; i < 4; ++i) meshlets[i] = buildMeshlets(canonical[i]);
+    std::printf("  Meshlet counts: smallBox=%zu, orgPatch=%zu, glassSphere=%zu, giantHero=%zu\n",
+                meshlets[0].meshlets.size(), meshlets[1].meshlets.size(),
+                meshlets[2].meshlets.size(), meshlets[3].meshlets.size());
+    CHECK(meshlets[0].meshlets.size() <= 8u,  "Small box uses inline <=8 meshlet tier");
+    CHECK(meshlets[1].meshlets.size() > 8u,   "Org patch uses LargeMeshItem tier");
+    CHECK(meshlets[3].meshlets.size() > 100u, "Giant hero exceeds forced 64-meshlet page cap (tests single-instance slicing)");
+    renderer.uploadMeshes(meshlets);
+
+    SceneStore scene;
+    MaterialRecord glassMat{};
+    glassMat.name  = "PagedGlass";
+    glassMat.h     = 200.0;
+    glassMat.s     = 65.0;
+    glassMat.l     = 80.0;
+    glassMat.rough = 8.0;
+    glassMat.metal = 0.0;
+    glassMat.opac  = 75.0; // Frame opacity = transparency % (75% transparent glass)
+    glassMat.ior   = 1.5;
+    const u32 glassMatId = scene.addMaterial(glassMat);
+
+    // Populate 100 small boxes, 4 org patches, 12 glass spheres, and 1 giant hero at center
+    for (int z = -2; z <= 2; ++z) {
+        for (int x = -4; x <= 4; ++x) {
+            EntityCreateDesc d{};
+            d.name = "Box_" + std::to_string(x) + "_" + std::to_string(z);
+            d.local = Mat4d::translation({x * 0.55, -0.65 + ((x + z) & 1) * 0.22, z * 0.55});
+            d.meshIndex = 0;
+            d.localSphere = canonical[0].sphere;
+            d.colorRgba8 = 0xFF000000u | (static_cast<u32>((x + 5) * 22) << 0u) | (static_cast<u32>((z + 3) * 40) << 8u) | (160u << 16u);
+            scene.createEntity(d);
+        }
+    }
+    for (int i = 0; i < 4; ++i) {
+        EntityCreateDesc d{};
+        d.name = "OrgPatch_" + std::to_string(i);
+        d.local = Mat4d::translation({(i - 1.5) * 1.1, 0.45, -0.8});
+        d.meshIndex = 1;
+        d.localSphere = canonical[1].sphere;
+        d.colorRgba8 = 0xFFD0A070u;
+        scene.createEntity(d);
+    }
+    for (int i = 0; i < 12; ++i) {
+        EntityCreateDesc d{};
+        d.name = "Glass_" + std::to_string(i);
+        d.local = Mat4d::translation({((i % 4) - 1.5) * 0.9, 0.2 + (i / 4) * 0.55, 0.9 + (i / 4) * 0.35});
+        d.meshIndex = 2;
+        d.localSphere = canonical[2].sphere;
+        d.materialId = glassMatId;
+        scene.createEntity(d);
+    }
+    EntityId heroId{};
+    {
+        EntityCreateDesc d{};
+        d.name = "GiantHero";
+        d.local = Mat4d::translation({0.0, 0.0, 0.0});
+        d.meshIndex = 3;
+        d.localSphere = canonical[3].sphere;
+        d.colorRgba8 = 0xFF6088E0u;
+        heroId = scene.createEntity(d);
+    }
+    scene.evaluateHierarchy(jobs);
+
+    render::MaterialSystem materials;
+    materials.init(dx12);
+    materials.syncFromScene(scene, {});
+
+    std::vector<GpuInstanceData> gpuInsts;
+    std::vector<u32> dirtySlots;
+    scene.syncGpuInstances({0.0, 0.0, 0.0}, jobs, gpuInsts, dirtySlots);
+
+    ViewportCamera cam;
+    cam.setTargetAndAngles({0.0, 0.0, 0.0}, 0.52, 0.36, 4.6);
+    cam.updateMatrices(1.0f, scene.gpuOrigin());
+
+    render::ViewportTargets targetsA, targetsB;
+    targetsA.resize(dx12, 512, 512);
+    targetsB.resize(dx12, 512, 512);
+
+    auto renderOnce = [&](render::ViewportTargets& tgt, render::ShadingMode mode, bool enableHiZ,
+                          u32 maxDraw, u32 maxLarge, u32 maxOcc, int frames,
+                          render::CullStats& outStats, render::PickResultCpu& outPick) -> std::vector<u8> {
+        renderer.setWorklistLimitsForTest(maxDraw, maxLarge, maxOcc);
+        tgt.hizValid = false;
+        for (int f = 0; f < frames; ++f) {
+            cam.updateMatrices(1.0f, scene.gpuOrigin());
+            auto* cmd = dx12.beginFrameCommands(0u);
+            renderer.syncInstances(cmd, 0u, gpuInsts, f == 0, dirtySlots, &materials);
+            renderer.renderViewport(cmd, 0u, tgt, nullptr, cam, scene.gpuOrigin(),
+                                    static_cast<u32>(gpuInsts.size()), mode, enableHiZ,
+                                    256u, 256u, 0.0f, false, &materials, false, true);
+            dx12.submitFrameCommands(0u);
+            dx12.waitIdle();
+            renderer.readCompletedReadbacks(0u);
+        }
+        outStats = renderer.lastCullStats();
+        renderer.pickPixelSync(tgt, cam, static_cast<u32>(gpuInsts.size()), 256u, 256u, outPick);
+        return renderer.readbackColorRgbaSync(tgt);
+    };
+
+    struct ModeCase { const char* name; render::ShadingMode mode; bool hiZ; int frames; int maxTol; };
+    const ModeCase cases[] = {
+        {"Solid (NoHiZ + WBOIT)",       render::ShadingMode::Solid,         false, 1, 1},
+        {"Solid (2-Pass Hi-Z + WBOIT)", render::ShadingMode::Solid,         true,  2, 1},
+        {"SolidIsoparms (Classified)",  render::ShadingMode::SolidIsoparms, true,  2, 1},
+        {"SolidWire",                   render::ShadingMode::SolidWire,     false, 1, 1},
+        {"PureWireframe",               render::ShadingMode::Wireframe,     false, 1, 0},
+        {"PureIsoparms",                render::ShadingMode::IsoparmsOnly,  false, 1, 0},
+    };
+
+    for (const auto& tc : cases) {
+        render::CullStats stSingle{}, stPaged{};
+        render::PickResultCpu pkSingle{}, pkPaged{};
+        const auto imgSingle = renderOnce(targetsA, tc.mode, tc.hiZ, 0u, 0u, 0u, tc.frames, stSingle, pkSingle);
+        const auto imgPaged  = renderOnce(targetsB, tc.mode, tc.hiZ, 64u, 2u, 16u, tc.frames, stPaged, pkPaged);
+
+        CHECK(stSingle.worklistPages == 1u, (std::string(tc.name) + " single-page == 1").c_str());
+        CHECK(stPaged.worklistPages >= 7u,  (std::string(tc.name) + " forced multi-page >= 7").c_str());
+        CHECK(stPaged.drawMeshletOverflow == 0u && stPaged.largeItemOverflow == 0u && stPaged.occludedOverflow == 0u,
+              (std::string(tc.name) + " paged zero worklist overflows").c_str());
+
+        int maxDiff = 0;
+        u32 diffPx  = 0;
+        for (size_t i = 0; i + 3 < imgSingle.size(); i += 4) {
+            const int d = std::max({
+                std::abs(static_cast<int>(imgSingle[i + 0]) - static_cast<int>(imgPaged[i + 0])),
+                std::abs(static_cast<int>(imgSingle[i + 1]) - static_cast<int>(imgPaged[i + 1])),
+                std::abs(static_cast<int>(imgSingle[i + 2]) - static_cast<int>(imgPaged[i + 2])),
+                std::abs(static_cast<int>(imgSingle[i + 3]) - static_cast<int>(imgPaged[i + 3])),
+            });
+            if (d > maxDiff) maxDiff = d;
+            if (d > tc.maxTol) ++diffPx;
+        }
+        std::printf("  %-28s singlePages=%u pagedPages=%u maxChannelDiff=%d diffPx=%u pickMatch=%d\n",
+                    tc.name, stSingle.worklistPages, stPaged.worklistPages, maxDiff, diffPx,
+                    pkSingle.entityRaw == pkPaged.entityRaw ? 1 : 0);
+        CHECK(maxDiff <= tc.maxTol && diffPx == 0u, (std::string(tc.name) + " single vs paged pixel parity").c_str());
+        CHECK(pkSingle.hitValid == pkPaged.hitValid && pkSingle.entityRaw == pkPaged.entityRaw,
+              (std::string(tc.name) + " single vs paged GPU pick parity").c_str());
+    }
+    (void)heroId;
+
+    renderer.setWorklistLimitsForTest(0u, 0u, 0u);
+    targetsA.destroy(dx12);
+    targetsB.destroy(dx12);
+    materials.shutdown();
+    renderer.shutdown();
+    dx12.shutdown();
 }
 #endif
 
@@ -16131,6 +16515,7 @@ int main(int argc, char** argv) {
         {"Wave5CoreUndoJobGeometryAndStep", "cpu", [&]{ testWave5CoreUndoJobGeometryAndStep(jobs); }},
 #if defined(FRAME_TEST_CPU_ONLY)
         {"SharedSlangParity", "hardware", {}},
+        {"Phase4WorklistPaging", "hardware", {}},
         {"FullCoreDx12Sync009OrganicIsoparmsAndGlass", "hardware", {}},
         {"CadStage36Dx12HardwareRender", "hardware", {}},
         {"CoreDx12OrthoWireLightsAndPng", "hardware", {}},
@@ -16141,6 +16526,7 @@ int main(int argc, char** argv) {
         {"Wave5Dx12AssetGcAndDeadBlasPruning", "hardware", {}},
 #else
         {"SharedSlangParity", "hardware", [&]{ testSharedSlangParity(shaderDir); }},
+        {"Phase4WorklistPaging", "hardware", [&]{ testPhase4WorklistPaging(jobs, shaderDir); }},
         {"FullCoreDx12Sync009OrganicIsoparmsAndGlass", "hardware", [&]{ testFullCoreDx12Sync009OrganicIsoparmsAndGlass(jobs, shaderDir); }},
         {"CadStage36Dx12HardwareRender", "hardware", [&]{ testCadStage36Dx12HardwareRender(jobs, shaderDir); }},
         {"CoreDx12OrthoWireLightsAndPng", "hardware", [&]{ testCoreDx12OrthoWireLightsAndPng(jobs, shaderDir); }},

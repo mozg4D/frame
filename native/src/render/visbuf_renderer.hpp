@@ -64,14 +64,18 @@ struct PickResultCpu {
 static_assert(sizeof(PickResultCpu) == 32);
 
 struct CullStats {
-    u32 totalInstances     = 0;
-    u32 pass1Instances     = 0;
-    u32 pass2Instances     = 0;
-    u32 occludedRetested   = 0;
-    u32 totalVisMeshlets   = 0; // Surviving meshlets actually emitted to Direct MS+PS!
-    u32 totalCandMeshlets  = 0; // Pre-normal-cone candidate meshlets of visible instances
-    u32 pass1DrawMeshlets  = 0;
-    u32 pass2DrawMeshlets  = 0;
+    u32 totalInstances      = 0;
+    u32 pass1Instances      = 0;
+    u32 pass2Instances      = 0;
+    u32 occludedRetested    = 0;
+    u32 totalVisMeshlets    = 0; // Surviving meshlets actually emitted to Direct MS+PS!
+    u32 totalCandMeshlets   = 0; // Pre-normal-cone candidate meshlets of visible instances
+    u32 pass1DrawMeshlets   = 0;
+    u32 pass2DrawMeshlets   = 0;
+    u32 drawMeshletOverflow = 0; // Non-zero only if a draw worklist overflowed (must remain 0 with paging)
+    u32 largeItemOverflow   = 0; // Non-zero only if large-item queue overflowed (must remain 0 with paging)
+    u32 occludedOverflow    = 0; // Non-zero only if occluded retest queue overflowed (must remain 0 with paging)
+    u32 worklistPages       = 1; // Number of guaranteed-fit worklist pages dispatched in the frame
 };
 
 struct WorldLineVertex {
@@ -120,8 +124,9 @@ struct ViewportTargets {
     gpu::GpuTexture bgCacheVis;
     bool            bgCacheValid = false;
 
-    bool hizValid    = false;
-    bool visBufValid = false;
+    bool hizValid       = false;
+    bool hizInitialized = false;
+    bool visBufValid    = false;
     bool colorInitialized = false;
 
     // Exact camera pose snapshot corresponding to the last rendered visBuf/depthBuf
@@ -257,6 +262,14 @@ public:
     u32                  uploadedInstanceCount() const { return uploadedInstanceCount_; }
     u32                  activeLightCount() const { return activeLightCount_; }
 
+    // Overrides per-page worklist capacities (0 restores full hardware caps) for deterministic multi-page parity testing.
+    void setWorklistLimitsForTest(u32 maxDrawMeshlets, u32 maxLargeItems, u32 maxOccluded) {
+        testMaxDrawMeshlets_ = maxDrawMeshlets;
+        testMaxLargeItems_   = maxLargeItems;
+        testMaxOccluded_     = maxOccluded;
+        worklistPagesDirty_  = true;
+    }
+
     // Instant synchronous 1-thread GPU pick on an already-rendered viewport's VisBuf+Depth
     // (invoked ONLY on discrete mouse-press when async hover pick is stale or in detached/inactive panes!)
     bool pickPixelSync(ViewportTargets& targets,
@@ -357,12 +370,36 @@ private:
     gpu::GpuBuffer drawMeshletsBuf_;
     gpu::GpuBuffer largeItemsBuf_;
     gpu::GpuBuffer occludedListBuf_;
-    gpu::GpuBuffer countersBuf_;      // 48 bytes
+    gpu::GpuBuffer countersBuf_;      // 96 bytes (48B active page + 48B frame totals)
     gpu::GpuBuffer indirectArgsBuf_;  // 80 bytes
-    gpu::GpuBuffer zero48Buf_;        // 48 bytes static zeros for fast Clear
+    gpu::GpuBuffer zero48Buf_;        // 96 bytes static zeros for fast Clear
     gpu::GpuBuffer pickResultBuf_;     // 32 bytes GPU UAV
     gpu::GpuBuffer syncPickReadback_;  // 32 bytes readback for on-press exact pick
     gpu::GpuBuffer colorReadbackBuf_;  // Pooled readback buffer for readbackColorRgbaSync
+
+    // Guaranteed-fit worklist pages (1 page = zero-overhead fast path; >1 pages eliminates silent worklist drops)
+    struct WorklistPage {
+        u32 instStart    = 0;
+        u32 instEnd      = 0;
+        u32 mlSliceStart = 0;
+        u32 mlSliceLimit = 0xFFFFFFFFu;
+    };
+    std::vector<WorklistPage> worklistPages_;
+    bool                      worklistPagesDirty_       = true;
+    u32                       cachedPagesInstanceCount_ = 0;
+    u32                       testMaxDrawMeshlets_      = 0;
+    u32                       testMaxLargeItems_        = 0;
+    u32                       testMaxOccluded_          = 0;
+    void                      ensureWorklistPages(u32 instanceCount);
+    u32                       effectiveMaxDrawMeshlets() const {
+        return testMaxDrawMeshlets_ ? std::clamp(testMaxDrawMeshlets_, 64u, kMaxDrawMeshlets) : kMaxDrawMeshlets;
+    }
+    u32                       effectiveMaxLargeItems() const {
+        return testMaxLargeItems_ ? std::clamp(testMaxLargeItems_, 1u, kMaxLargeItems) : kMaxLargeItems;
+    }
+    u32                       effectiveMaxOccluded() const {
+        return testMaxOccluded_ ? std::clamp(testMaxOccluded_, 1u, kMaxOccludedList) : kMaxOccludedList;
+    }
 
     // Lazily sized from the current instance count and marquee pixel area.
     gpu::GpuBuffer marqueeBitsBuf_;
@@ -379,6 +416,7 @@ private:
     };
     std::array<gpu::GpuBuffer, gpu::kFramesInFlight> readbackBufs_{};
     std::array<bool, gpu::kFramesInFlight>           readbackWritten_{false, false};
+    std::array<u32, gpu::kFramesInFlight>            readbackPageCount_{1u, 1u};
     std::array<PickReadbackMeta, gpu::kFramesInFlight> readbackMeta_{};
     PickReadbackMeta                                   lastPickMeta_{};
 

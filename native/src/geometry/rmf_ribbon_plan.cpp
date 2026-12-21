@@ -1,5 +1,6 @@
 #include "geometry/rmf_ribbon_plan.hpp"
 #include "geometry/fast_patch_topology.hpp"
+#include "geometry/spline_sampling.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -146,7 +147,10 @@ bool buildRmfRibbonPlan(const SplineCageData& cage,
         outPlan.cageVerts[i] = {static_cast<f32>(p.x), static_cast<f32>(p.y), static_cast<f32>(p.z), 0.0f};
     }
 
-    outPlan.cageEdges.resize(static_cast<size_t>(totalEdgeCount) * 2u);
+    const bool isOrganic = (options.mode == SplinePatchMode::Organic);
+    // Organic mode appends 16 cumulative length+tangent-turn density floats (4 Vec4f) per edge
+    // right after the 2*totalEdgeCount handle records, matching index.html packOrganicDensity 1:1.
+    outPlan.cageEdges.assign(static_cast<size_t>(totalEdgeCount) * (isOrganic ? 6u : 2u), {0.0f, 0.0f, 0.0f, 0.0f});
     for (u32 i = 0; i < result.baseEdgeCount; ++i) {
         const auto& e = input.edges[i];
         outPlan.cageEdges[static_cast<size_t>(i) * 2u] = {
@@ -161,6 +165,18 @@ bool buildRmfRibbonPlan(const SplineCageData& cage,
         const size_t base = (static_cast<size_t>(result.baseEdgeCount) + i) * 2u;
         outPlan.cageEdges[base] = {0.0f, 0.0f, 0.0f, std::bit_cast<f32>(va)};
         outPlan.cageEdges[base + 1u] = {0.0f, 0.0f, 0.0f, std::bit_cast<f32>(vb)};
+    }
+    if (isOrganic && totalEdgeCount > 0u && !outPlan.cageVerts.empty()) {
+        if (!spline_sampling::packOrganicEdgeDensities(&outPlan.cageVerts[0].x,
+                                                       static_cast<u32>(outPlan.cageVerts.size()),
+                                                       &outPlan.cageEdges[0].x,
+                                                       totalEdgeCount,
+                                                       0u,
+                                                       totalEdgeCount)) {
+            if (outError) *outError = "Failed to pack Organic edge density tables";
+            outPlan = RmfRibbonPlan{};
+            return false;
+        }
     }
 
     outPlan.cellDefs = std::move(result.cellDefs);

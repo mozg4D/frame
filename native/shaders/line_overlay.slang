@@ -47,25 +47,12 @@ inline uint packRgba8Unorm(float4 c) {
     return (r & 0xFFu) | ((g & 0xFFu) << 8u) | ((b & 0xFFu) << 16u) | ((a & 0xFFu) << 24u);
 }
 
-inline float3 hslHueToRgb(float hueDeg) {
-    float h = frac(hueDeg / 360.0f) * 6.0f;
-    float x = 1.0f - abs(fmod(h, 2.0f) - 1.0f);
-    if (h < 1.0f) return float3(1.0f, x, 0.0f);
-    if (h < 2.0f) return float3(x, 1.0f, 0.0f);
-    if (h < 3.0f) return float3(0.0f, 1.0f, x);
-    if (h < 4.0f) return float3(0.0f, x, 1.0f);
-    if (h < 5.0f) return float3(x, 0.0f, 1.0f);
-    return float3(1.0f, 0.0f, x);
-}
-
 inline uint resolvePartLineColor(GpuInstanceData inst, bool solidOverlay) {
     if (solidOverlay) {
-        // Exact index.html surfaceCageColor steel-cyan over Solid surface
-        return packRgba8Unorm(float4(0.18095f, 0.3542f, 0.4158f, 1.0f));
+        // Exact index.html surfaceCageColor steel-cyan over Solid surface (shared/frame_viewport_math.slang)
+        return packRgba8Unorm(float4(kFrameSurfaceCageColor, 1.0f));
     }
-    // Exact index.html `unshadedLineColor`:
-    //   frameOrthoMajorGrid = 0.28 * (20 / 29), spread = 0.14,
-    //   base = frameOrthoMajorGrid + 0.09 - spread * luma(hsl2rgb(hue, 1, 0.5))
+    // Exact index.html `unshadedLineColor` (delegated to shared/frame_viewport_math.slang)
     float3 baseSrgb = float3(0.5f, 0.5f, 0.5f);
     if ((inst.flagsAndMaterial & kEntityUseMaterialId) != 0u && gFrame.bindless3.x != kInvalidVisId) {
         uint mid = (inst.flagsAndMaterial >> 8u) & 0xFFFFFFu;
@@ -76,25 +63,7 @@ inline uint resolvePartLineColor(GpuInstanceData inst, bool solidOverlay) {
     } else {
         baseSrgb = unpackRgba8(inst.colorRgba8).rgb;
     }
-    float cMax = max(baseSrgb.r, max(baseSrgb.g, baseSrgb.b));
-    float cMin = min(baseSrgb.r, min(baseSrgb.g, baseSrgb.b));
-    float delta = cMax - cMin;
-    float hue = 0.0f;
-    if (delta > 0.04f) {
-        if (cMax == baseSrgb.r)      hue = 60.0f * fmod((baseSrgb.g - baseSrgb.b) / delta + 6.0f, 6.0f);
-        else if (cMax == baseSrgb.g) hue = 60.0f * ((baseSrgb.b - baseSrgb.r) / delta + 2.0f);
-        else                         hue = 60.0f * ((baseSrgb.r - baseSrgb.g) / delta + 4.0f);
-    } else {
-        uint seed = (inst.entityRaw + 1u) * 2654435761u;
-        seed = (seed ^ (seed >> 16u)) * 0x85ebca6bu;
-        hue = float((seed ^ (seed >> 13u)) % 360u);
-    }
-    float3 rgb = hslHueToRgb(hue);
-    const float kTargetLuma = 0.28f * (20.0f / 29.0f) + 0.09f;
-    const float kSpread = 0.14f;
-    float base = kTargetLuma - kSpread * dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));
-    float3 tint = saturate(float3(base, base, base) + rgb * kSpread);
-    return packRgba8Unorm(float4(tint, 1.0f));
+    return packRgba8Unorm(float4(frameUnshadedLineTint(baseSrgb, inst.entityRaw), 1.0f));
 }
 
 // Keep groupshared footprint strictly 1280 B (sLineClip[64] + sLineVLocal[64]) for maximum Mesh Shader CTA occupancy!

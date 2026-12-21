@@ -245,7 +245,10 @@ set(SLANG_COMMON "${CMAKE_CURRENT_SOURCE_DIR}/shaders/common.slang")
 set(SLANG_VIS_LIGHT "${CMAKE_CURRENT_SOURCE_DIR}/shaders/visbuf_lighting.slang")
 set(SLANG_SHARED_PBR "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/frame_pbr.slang")
 set(SLANG_SHARED_CURV "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/frame_curvature.slang")
-set(SLANG_SHARED_DEPS "${SLANG_COMMON}" "${SLANG_VIS_LIGHT}" "${SLANG_SHARED_PBR}" "${SLANG_SHARED_CURV}")
+set(SLANG_SHARED_VIEWPORT "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/frame_viewport_math.slang")
+set(SLANG_SHARED_PATCH "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/frame_patch_math.slang")
+set(SLANG_SHARED_MODULES "${SLANG_SHARED_PBR}" "${SLANG_SHARED_CURV}" "${SLANG_SHARED_VIEWPORT}" "${SLANG_SHARED_PATCH}")
+set(SLANG_SHARED_DEPS "${SLANG_COMMON}" "${SLANG_VIS_LIGHT}" ${SLANG_SHARED_MODULES})
 
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cull_instances.slang"
     ENTRY csCullInstances PROFILE cs_6_6 OUTPUT_NAME cull_instances DEPENDS ${SLANG_SHARED_DEPS})
@@ -325,15 +328,23 @@ frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/dxr_resolve.slang"
     ENTRY csPtResolveOverlay PROFILE cs_6_6 OUTPUT_NAME dxr_resolve DEPENDS ${SLANG_SHARED_DEPS})
 
-# Dual-target Shared Slang -> DXIL + WebGPU WGSL exports (BRDF / Smart Glass / Smart SSS / AgX / Curvature)
+# Dual-target Shared Slang -> DXIL + WebGPU WGSL exports (BRDF / Smart Glass / Smart SSS / AgX / Curvature / Viewport / FastPatch)
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/wgsl_exports.slang"
-    ENTRY csSharedPbrEval PROFILE cs_6_6 OUTPUT_NAME shared_pbr_eval DEPENDS "${SLANG_SHARED_PBR}" "${SLANG_SHARED_CURV}")
+    ENTRY csSharedPbrEval PROFILE cs_6_6 OUTPUT_NAME shared_pbr_eval DEPENDS ${SLANG_SHARED_MODULES})
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/wgsl_exports.slang"
-    ENTRY csSharedCurvatureEval PROFILE cs_6_6 OUTPUT_NAME shared_curv_eval DEPENDS "${SLANG_SHARED_PBR}" "${SLANG_SHARED_CURV}")
+    ENTRY csSharedCurvatureEval PROFILE cs_6_6 OUTPUT_NAME shared_curv_eval DEPENDS ${SLANG_SHARED_MODULES})
+frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/wgsl_exports.slang"
+    ENTRY csSharedViewportEval PROFILE cs_6_6 OUTPUT_NAME shared_viewport_eval DEPENDS ${SLANG_SHARED_MODULES})
+frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/wgsl_exports.slang"
+    ENTRY csSharedPatchEval PROFILE cs_6_6 OUTPUT_NAME shared_patch_eval DEPENDS ${SLANG_SHARED_MODULES})
 frame_add_slang_wgsl_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/wgsl_exports.slang"
-    ENTRY csSharedPbrEval STAGE compute OUTPUT_NAME frame_pbr_shared DEPENDS "${SLANG_SHARED_PBR}" "${SLANG_SHARED_CURV}")
+    ENTRY csSharedPbrEval STAGE compute OUTPUT_NAME frame_pbr_shared DEPENDS ${SLANG_SHARED_MODULES})
 frame_add_slang_wgsl_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/wgsl_exports.slang"
-    ENTRY csSharedCurvatureEval STAGE compute OUTPUT_NAME frame_curvature_shared DEPENDS "${SLANG_SHARED_PBR}" "${SLANG_SHARED_CURV}")
+    ENTRY csSharedCurvatureEval STAGE compute OUTPUT_NAME frame_curvature_shared DEPENDS ${SLANG_SHARED_MODULES})
+frame_add_slang_wgsl_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/wgsl_exports.slang"
+    ENTRY csSharedViewportEval STAGE compute OUTPUT_NAME frame_viewport_shared DEPENDS ${SLANG_SHARED_MODULES})
+frame_add_slang_wgsl_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/wgsl_exports.slang"
+    ENTRY csSharedPatchEval STAGE compute OUTPUT_NAME frame_patch_shared DEPENDS ${SLANG_SHARED_MODULES})
 
 get_property(ALL_DXIL_SHADERS TARGET frame_shaders PROPERTY FRAME_COMPILED_SHADERS)
 get_property(ALL_WGSL_SHADERS TARGET frame_shaders PROPERTY FRAME_COMPILED_WGSL)

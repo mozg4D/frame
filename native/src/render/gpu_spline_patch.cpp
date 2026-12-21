@@ -277,6 +277,13 @@ bool Dx12SplinePatchGenerator::evaluatePlanOnComputeQueue(const RmfRibbonPlan& p
     push.aliasCount     = aliasCount;
     push.posScale       = posScale;
 
+    auto dispatch2D = [&](u32 groups) {
+        if (groups == 0u) return;
+        const u32 gx = std::min(groups, 65535u);
+        const u32 gy = (groups + 65534u) / 65535u;
+        computeCmd_->Dispatch(gx, gy, 1u);
+    };
+
     if (plan.mode == SplinePatchMode::Organic) {
         compileDeferredPso(3u);
         // SYNC-009 Single-Pass Organic SplinePatch dispatch (Ferguson/Farin/Charrot-Gregory, zero edgeTables/cellPackets!)
@@ -288,7 +295,7 @@ bool Dx12SplinePatchGenerator::evaluatePlanOnComputeQueue(const RmfRibbonPlan& p
 
         computeCmd_->SetPipelineState(psoOrganicEval_.Get());
         computeCmd_->SetComputeRoot32BitConstants(0, sizeof(push) / 4, &push, 0);
-        computeCmd_->Dispatch((aliasCount + 127u) / 128u, 1u, 1u);
+        dispatch2D((aliasCount + 127u) / 128u);
     } else {
         // Pass 1: csPrepEdges (16-step Bishop/RMF frames + arc lengths)
         compileDeferredPso(0u);
@@ -296,7 +303,7 @@ bool Dx12SplinePatchGenerator::evaluatePlanOnComputeQueue(const RmfRibbonPlan& p
         compileDeferredPso(2u);
         computeCmd_->SetPipelineState(psoPrepEdges_.Get());
         computeCmd_->SetComputeRoot32BitConstants(0, sizeof(push) / 4, &push, 0);
-        computeCmd_->Dispatch((plan.edgeCount + 63u) / 64u, 1u, 1u);
+        dispatch2D((plan.edgeCount + 63u) / 64u);
 
         D3D12_BUFFER_BARRIER preP2[2]{
             gpu::Dx12Context::makeBufferBarrier(edgeTablesBuf_.resource.Get(),  D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE),
@@ -308,7 +315,7 @@ bool Dx12SplinePatchGenerator::evaluatePlanOnComputeQueue(const RmfRibbonPlan& p
         push.edgeTablesBuf = edgeTablesBuf_.srvIndex;
         computeCmd_->SetPipelineState(psoPrepCells_.Get());
         computeCmd_->SetComputeRoot32BitConstants(0, sizeof(push) / 4, &push, 0);
-        computeCmd_->Dispatch((plan.cellCount + 63u) / 64u, 1u, 1u);
+        dispatch2D((plan.cellCount + 63u) / 64u);
 
         D3D12_BUFFER_BARRIER preP3[2]{
             gpu::Dx12Context::makeBufferBarrier(cellPacketsBuf_.resource.Get(), D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE),
@@ -320,7 +327,7 @@ bool Dx12SplinePatchGenerator::evaluatePlanOnComputeQueue(const RmfRibbonPlan& p
         push.cellPacketsBuf = cellPacketsBuf_.srvIndex;
         computeCmd_->SetPipelineState(psoEvalAliases_.Get());
         computeCmd_->SetComputeRoot32BitConstants(0, sizeof(push) / 4, &push, 0);
-        computeCmd_->Dispatch((aliasCount + 127u) / 128u, 1u, 1u);
+        dispatch2D((aliasCount + 127u) / 128u);
     }
 
     if (copyToReadback) {

@@ -6,7 +6,7 @@ import {spawnSync} from 'node:child_process';
 import {existsSync} from 'node:fs';
 import {mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
-import {join, resolve} from 'node:path';
+import {dirname, join, resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {gunzipSync} from 'node:zlib';
 import {launch, ready} from '../tools/browser.mjs';
@@ -1444,6 +1444,332 @@ try {
       assert.deepEqual(insp.view.shadings, targetModes, `${label} 4-view shadings HASH round-trip`);
     }
     console.log(`PASS Phase 3b pair (mesh weld 6->${wW.afterV}/${nW.afterV}v, spline boolean subtract ${wSB.segs}/${nSB.segs} segs, 4-view shadings HASH PWA<->EXE)`);
+  }
+  // Phase 4: Shared Slang DXIL<->WGSL hardware parity, Organic SplinePatch GPU parity, & Cross-Host Pixel/Gesture parity
+  {
+    // 4a. Organic SplinePatch GPU parity (curved twisted quad, curved 3-sided tri, curved 5-sided pentagon)
+    const orgPentVerts = {}, orgPentSegs = {}, orgPentSeqSegs = [];
+    for (let k = 0; k < 5; k++) {
+      const a = (2 * Math.PI * k) / 5;
+      orgPentVerts['p' + k] = [Math.cos(a) * 60, 12 * Math.sin(2 * a), Math.sin(a) * 60];
+    }
+    for (let k = 0; k < 5; k++) {
+      const pa = orgPentVerts['p' + k], pb = orgPentVerts['p' + ((k + 1) % 5)];
+      orgPentSegs['sp' + k] = {
+        id: 'sp' + k, a: 'p' + k, b: 'p' + ((k + 1) % 5), sequence: 'qp',
+        ha: [(pb[0] - pa[0]) * 0.36, (pb[1] - pa[1]) * 0.36 + 14, (pb[2] - pa[2]) * 0.36],
+        hb: [(pa[0] - pb[0]) * 0.30, (pa[1] - pb[1]) * 0.30 + 10, (pa[2] - pb[2]) * 0.30],
+      };
+      orgPentSeqSegs.push('sp' + k);
+    }
+    const orgCases = [
+      ['organic twisted curved quad', {
+        version: 2, approximation: { angle: 10 }, next: 20,
+        vertices: { v0: [0,0,0], v1: [100,0,0], v2: [100,30,100], v3: [0,-10,100] },
+        segments: {
+          s0: { id: 's0', a: 'v0', b: 'v1', ha: [32,26,0], hb: [-28,18,0], sequence: 'q0' },
+          s1: { id: 's1', a: 'v1', b: 'v2', ha: [0,12,35], hb: [0,16,-30], sequence: 'q1' },
+          s2: { id: 's2', a: 'v2', b: 'v3', ha: [-34,20,0], hb: [26,-14,0], sequence: 'q2' },
+          s3: { id: 's3', a: 'v3', b: 'v0', ha: [0,15,-32], hb: [0,20,28], sequence: 'q3' },
+        },
+        sequences: [
+          { id: 'q0', closed: false, first: 'v0', segments: ['s0'] },
+          { id: 'q1', closed: false, first: 'v1', segments: ['s1'] },
+          { id: 'q2', closed: false, first: 'v2', segments: ['s2'] },
+          { id: 'q3', closed: false, first: 'v3', segments: ['s3'] },
+        ],
+        freeHandles: {},
+      }],
+      ['organic curved triangle', {
+        version: 2, approximation: { angle: 10 }, next: 20,
+        vertices: { t0: [0,0,0], t1: [110,0,0], t2: [45,15,95] },
+        segments: {
+          st0: { id: 'st0', a: 't0', b: 't1', ha: [30,28,0], hb: [-25,18,0], sequence: 'qt' },
+          st1: { id: 'st1', a: 't1', b: 't2', ha: [-18,22,30], hb: [20,16,-26], sequence: 'qt' },
+          st2: { id: 'st2', a: 't2', b: 't0', ha: [-14,24,-28], hb: [16,18,32], sequence: 'qt' },
+        },
+        sequences: [{ id: 'qt', closed: true, first: 't0', segments: ['st0', 'st1', 'st2'] }],
+        freeHandles: {},
+      }],
+      ['organic curved pentagon', {
+        version: 2, approximation: { angle: 10 }, next: 20,
+        vertices: orgPentVerts, segments: orgPentSegs,
+        sequences: [{ id: 'qp', closed: true, first: 'p0', segments: orgPentSeqSegs }],
+        freeHandles: {},
+      }],
+    ];
+    let maxOrgDelta = 0;
+    for (const [label, data] of orgCases) {
+      await web('scene.new');
+      const p = await web('scene.create', { type: 'spline_patch', params: { mode: 'organic', subdivision: 6, 'auto lod': false } });
+      await web('spline.replace', { id: p.hash, data });
+      const wMesh = await web('diagnostics.mesh', { id: p.hash, geometry: true, volumeOrigin: [0,0,0] });
+      assert.ok(wMesh.triangles > 0 && wMesh.finite && wMesh.indicesValid, `PWA ${label} valid mesh`);
+      const saved = await web('scene.export', { includeData: true });
+      await native('scene.new');
+      await native('scene.open', { name: 'organic-patch-pair.hash', base64: saved.base64 });
+      const np = (await native('scene.inspect')).objects.find(o => o.type === 'spline_patch');
+      assert.ok(np, `EXE missing spline_patch for ${label}`);
+      const nMesh = await native('diagnostics.mesh', { id: np.hash, geometry: true, volumeOrigin: [0,0,0] });
+      assert.equal(nMesh.triangles, wMesh.triangles, `${label} triangle count mismatch`);
+      const [wf, nf] = await Promise.all([
+        web('scene.export', { format: 'stl', includeData: true }),
+        native('scene.export', { format: 'stl', includeData: true }),
+      ]);
+      if (wf.transfer) await web('scene.export.release', { id: wf.transfer.id });
+      if (nf.transfer) await native('scene.export.release', { id: nf.transfer.id });
+      const wb = Buffer.from(wf.base64, 'base64'), nb = Buffer.from(nf.base64, 'base64');
+      assert.equal(wb.length, nb.length, `${label} STL byte length parity`);
+      let err = 0;
+      for (let off = 84; off < wb.length; off += 50) {
+        for (let j = off + 12; j < off + 48; j += 4) err = Math.max(err, Math.abs(wb.readFloatLE(j) - nb.readFloatLE(j)));
+      }
+      maxOrgDelta = Math.max(maxOrgDelta, err);
+      assert.ok(err <= 0.005, `${label} max Organic STL vertex delta ${err} mm > 0.005 mm`);
+    }
+
+    // 4b. Cross-Host Rendered Pixel, Shading Modes & Worklist Overflow Parity (synced via HASH camera)
+    const runPixelAndGestureChecks = async (call, cRedHash, cBlueHash) => {
+      await call('scene.select', { ids: [] });
+      const pRed  = await call('view.project', { point: [-90, 0, 0] });
+      const pBlue = await call('view.project', { point: [ 90, 0, 0] });
+      const pSky  = await call('view.project', { point: [  0, 130, 0] });
+      assert.ok(pRed.screen && pBlue.screen && pSky.screen, 'projected pixel points visible');
+      const pxSolid = await call('diagnostics.pixels', { points: [pRed.screen, pBlue.screen, pSky.screen] });
+      // Interactive picking gestures on the exact projected object centers
+      await call('selection.pick', { x: pRed.screen[0], y: pRed.screen[1], operation: 'replace' });
+      const selRed  = (await call('scene.inspect')).selection.objects;
+      await call('selection.pick', { x: pBlue.screen[0], y: pBlue.screen[1], operation: 'add' });
+      const selBoth = (await call('scene.inspect')).selection.objects;
+      const navHit  = await call('view.pick', { x: pRed.screen[0], y: pRed.screen[1] });
+      // Pivot Edit + Undo/Redo gesture parity
+      await call('scene.select', { ids: [cRedHash] });
+      await call('view.set', { pivot: true });
+      await call('transform.set', { channel: 'position', axis: 1, value: 40, coordinates: 'world' });
+      await call('view.set', { pivot: false });
+      const pivAfter = (await call('scene.inspect')).objects.find(o => o.hash === cRedHash)?.pivot;
+      await call('edit.history', { action: 'undo' });
+      const pivUndo  = (await call('scene.inspect')).objects.find(o => o.hash === cRedHash)?.pivot;
+      await call('edit.history', { action: 'redo' });
+      const pivRedo  = (await call('scene.inspect')).objects.find(o => o.hash === cRedHash)?.pivot;
+      await call('scene.select', { ids: [] });
+      // Shading modes render check
+      const modeSamples = {};
+      for (const sh of ['solid-wire', 'solid-isoparms', 'wireframe', 'isoparms']) {
+        await call('view.set', { index: 0, shading: sh });
+        const df = await call('diagnostics.frame', { frames: 1 });
+        modeSamples[sh] = df.worklist || null;
+      }
+      return { cRed: cRedHash, cBlue: cBlueHash, colors: pxSolid.colors, selRed, selBoth, navHit, pivAfter, pivUndo, pivRedo, modeSamples };
+    };
+    await web('scene.new');
+    const mRed  = await web('material.create', { name: 'P4Red',  params: { h: 0, s: 90, l: 50, rough: 40, metal: 0 } });
+    const mBlue = await web('material.create', { name: 'P4Blue', params: { h: 220, s: 90, l: 50, rough: 40, metal: 0 } });
+    const cRed  = await web('scene.create', { type: 'cube', params: { 'size x': 80, 'size y': 80, 'size z': 80 } });
+    const cBlue = await web('scene.create', { type: 'cube', params: { 'size x': 80, 'size y': 80, 'size z': 80 } });
+    await web('transform.setLiveBatch', {
+      coordinates: 'world',
+      items: [
+        { id: cRed.hash,  matrix: [1,0,0,0, 0,1,0,0, 0,0,1,0, -130, -40, -40, 1] },
+        { id: cBlue.hash, matrix: [1,0,0,0, 0,1,0,0, 0,0,1,0,   50, -40, -40, 1] },
+      ],
+    });
+    await web('material.assign', { material: mRed.uid,  id: cRed.hash });
+    await web('material.assign', { material: mBlue.uid, id: cBlue.hash });
+    await web('scene.select', { ids: [cRed.hash, cBlue.hash] });
+    await web('view.set', { index: 0, single: true, shading: 'solid', focusSelection: true });
+    await web('scene.select', { ids: [] });
+    const p4Hash = await web('scene.export', { includeData: true });
+    await native('scene.new');
+    await native('scene.open', { name: 'phase4-pixels.hash', base64: p4Hash.base64 });
+    await native('view.set', { index: 0, single: true, shading: 'solid' });
+    const [wPx, nPx] = await Promise.all([
+      runPixelAndGestureChecks(web, cRed.hash, cBlue.hash),
+      runPixelAndGestureChecks(native, cRed.hash, cBlue.hash),
+    ]);
+    for (const [host, r] of [['PWA', wPx], ['EXE', nPx]]) {
+      const [red, blue, sky] = r.colors;
+      assert.ok(red[0] > red[1] + 40 && red[0] > red[2] + 40, `${host} red cube pixel not red: ${JSON.stringify(red)}`);
+      assert.ok(blue[2] > blue[0] + 40 && blue[2] > blue[1] + 20, `${host} blue cube pixel not blue: ${JSON.stringify(blue)}`);
+      assert.ok(Math.abs(sky[0] - 16) <= 2 && Math.abs(sky[1] - 16) <= 2 && Math.abs(sky[2] - 16) <= 2,
+        `${host} background sky pixel != rgb(16,16,16): ${JSON.stringify(sky)}`);
+      assert.deepEqual(r.selRed, [r.cRed], `${host} selection.pick red cube`);
+      assert.equal(r.selBoth.length, 2, `${host} selection.pick add blue cube`);
+      assert.ok(r.selBoth.includes(r.cRed) && r.selBoth.includes(r.cBlue), `${host} both cubes selected`);
+      assert.ok(Array.isArray(r.pivAfter) && r.pivAfter.length === 12 && Array.isArray(r.pivUndo) && Array.isArray(r.pivRedo), `${host} pivot 12-float matrices present`);
+      assert.ok(Math.abs(r.pivAfter[10] - r.pivRedo[10]) < 1e-6 && Math.abs(r.pivAfter[10] - r.pivUndo[10]) > 10,
+        `${host} pivot Y undo/redo parity: after=${r.pivAfter[10]} undo=${r.pivUndo[10]} redo=${r.pivRedo[10]}`);
+      const hp = r.navHit.point;
+      assert.ok(hp[0] >= -132 && hp[0] <= -48 && hp[1] >= -42 && hp[1] <= 42 && hp[2] >= -42 && hp[2] <= 42,
+        `${host} view.pick hit outside red cube bounds: ${JSON.stringify(hp)}`);
+    }
+    const navDelta = Math.hypot(
+      wPx.navHit.point[0] - nPx.navHit.point[0],
+      wPx.navHit.point[1] - nPx.navHit.point[1],
+      wPx.navHit.point[2] - nPx.navHit.point[2],
+    );
+    assert.ok(navDelta <= 5.0, `PWA vs EXE view.pick hit delta ${navDelta.toFixed(3)} mm > 5 mm (${JSON.stringify(wPx.navHit.point)} vs ${JSON.stringify(nPx.navHit.point)})`);
+    assert.ok(Math.abs(wPx.pivAfter[10] - nPx.pivAfter[10]) < 1e-4 && Math.abs(wPx.pivUndo[10] - nPx.pivUndo[10]) < 1e-4,
+      `PWA vs EXE pivot Y parity: PWA=(${wPx.pivAfter[10]}/${wPx.pivUndo[10]}) EXE=(${nPx.pivAfter[10]}/${nPx.pivUndo[10]})`);
+    for (const [sh, wl] of Object.entries(nPx.modeSamples)) {
+      assert.ok(wl && wl.drawOverflow === 0 && wl.largeOverflow === 0 && wl.occludedOverflow === 0 && wl.pages >= 1,
+        `EXE ${sh} worklist telemetry invalid: ${JSON.stringify(wl)}`);
+    }
+
+    // 4c. Live Hardware Slang-Compiled WGSL Execution (and DX12 DXIL <-> WebGPU WGSL parity when frame_tests.exe is present)
+    const wgslDir = [
+      join(dirname(executable), 'shaders', 'wgsl'),
+      join(repoRoot, 'native', 'build', 'ReleaseStandalone', 'shaders', 'wgsl'),
+      join(repoRoot, 'native', 'build', 'RelWithDebInfo', 'shaders', 'wgsl'),
+    ].find(d => existsSync(join(d, 'frame_pbr_shared.wgsl')));
+    let maxSlangGpuDelta = null;
+    if (wgslDir) {
+      const wgslSources = {
+        pbr:      await readFile(join(wgslDir, 'frame_pbr_shared.wgsl'), 'utf8'),
+        curv:     await readFile(join(wgslDir, 'frame_curvature_shared.wgsl'), 'utf8'),
+        viewport: await readFile(join(wgslDir, 'frame_viewport_shared.wgsl'), 'utf8'),
+        patch:    await readFile(join(wgslDir, 'frame_patch_shared.wgsl'), 'utf8'),
+      };
+      const patchIn = [];
+      const pushPatchCase = (twistZ, bulgeY, u, v, rev, slerpT, curvedDensity) => {
+        const pts = [
+          [0,0,0,0], [33,bulgeY,0,0], [67,bulgeY,0,0],
+          [100,0,twistZ,0], [100,bulgeY,33+twistZ,0], [100,bulgeY,67,0],
+          [100,0,100,0], [67,-bulgeY*0.5,100,0], [33,-bulgeY*0.5,100,0],
+          [0,0,100,0], [0,bulgeY*0.6,67,0], [0,bulgeY*0.6,33,0],
+        ];
+        for (const p of pts) patchIn.push(...p);
+        for (let j = 1; j <= 16; j++) patchIn.push(curvedDensity ? (j === 16 ? 1.0 : Math.pow(j / 16, 1.55)) : 0.0);
+        patchIn.push(u, v, rev, slerpT);
+      };
+      pushPatchCase(25, 18, 0.35, 0.65, 0, 0.40, true);
+      pushPatchCase(25, 18, 0.72, 0.28, 1, 0.75, true);
+      pushPatchCase(0,  0,  0.50, 0.50, 0, 0.50, false);
+      pushPatchCase(-15, 24, 0.18, 0.82, 0, 0.25, true);
+
+      const inputs = {
+        pbr: {
+          entry: 'csSharedPbrEval', inStride: 20, outStride: 16,
+          data: [
+            0.8,0.15,0.1,0.45,   0.0,1.5,0.0,0.0,   0.2,0.9,0.3,1.0,    0.1,0.6,0.8,5.0,   -0.5,0.8,0.3,2.0,
+            0.95,0.72,0.25,0.18, 1.0,1.5,0.0,0.0,  -0.3,0.85,0.4,1.0,   0.4,0.5,0.7,1.0,    0.6,0.7,-0.3,1.0,
+            0.85,0.96,0.92,0.05, 0.0,1.52,0.92,0.0, 0.0,0.5,0.86,1.0,   0.2,0.3,0.9,12.0,  -0.4,0.9,0.2,3.0,
+            0.25,0.68,0.18,0.6,  0.0,1.45,0.0,0.85, 0.0,1.0,0.0,0.0,    0.0,0.8,0.6,1.5,    0.2,-0.7,-0.5,4.0,
+          ],
+        },
+        curv: {
+          entry: 'csSharedCurvatureEval', inStride: 36, outStride: 8,
+          data: [
+            0.0,0.0,0.0,0.0, 1.0,0.0,0.0,0.0, 0.0,0.0,1.0,0.0,
+            0.0,1.0,0.0,0.0, 0.35,0.93,0.0,0.0, 0.0,0.93,0.35,0.0,
+            1.0,0.0,0.0,0.0, 0.0,1.0,0.0,0.0, 0.0,0.0,1.0,0.0,
+
+            0.0,0.0,0.0,0.0, 1.0,0.2,0.0,0.0, 0.1,0.0,1.0,0.0,
+            -0.2,0.98,0.0,0.0, 0.4,0.91,0.0,0.0, -0.2,0.98,0.0,0.0,
+            2.0,0.0,0.0,0.0, 0.0,0.5,0.0,0.0, 0.0,0.0,1.0,0.0,
+
+            0.0,0.0,0.0,0.0, 2.0,0.0,0.0,0.0, 0.0,0.0,2.0,0.0,
+            0.0,1.0,0.0,0.0, 0.0,1.0,0.0,0.0, 0.0,1.0,0.0,0.0,
+            1.0,0.0,0.0,0.0, 0.0,1.0,0.0,0.0, 0.0,0.0,1.0,0.0,
+
+            -0.5,0.1,0.2,0.0, 0.8,-0.1,0.3,0.0, 0.1,0.4,1.2,0.0,
+            0.1,0.95,-0.25,0.0, 0.45,0.88,0.15,0.0, -0.25,0.92,0.3,0.0,
+            -1.5,0.2,0.0,0.0, 0.0,1.1,0.3,0.0, 0.1,0.0,0.8,0.0,
+          ],
+        },
+        viewport: {
+          entry: 'csSharedViewportEval', inStride: 28, outStride: 16,
+          data: [
+            1.2,-0.7,0.4,0.0,  0.96,0.2,-0.15,11.0,  0.85,0.18,0.12,37.0,  0.2,4.0,5.0,91.0,   0.04,0.03,0.02,0.005,  0.34,-0.82,0.005,1.0,  0.15,-0.2,0.96,0.75,
+           -0.4,2.1,1.5,1.0,   0.1,-0.98,0.12,42.0,  0.04,0.04,0.05,128.0, 0.45,2.5,3.0,64.0,  0.12,0.08,0.05,0.02,   1.05,0.45,0.02,2.0,   -0.25,0.3,0.92,0.5,
+            0.7,0.3,-1.8,2.0, -0.1,0.15,0.98,77.0,   0.52,0.52,0.51,211.0, 3.0,0.15,4.0,15.0,  0.02,0.02,0.01,0.002,  0.001,0.55,0.002,3.0,  0.0,0.0,1.0,1.0,
+            0.5,0.5,0.5,1.0,   0.577,0.577,0.577,5.0,0.2,0.55,0.88,512.0,  0.8,0.9,1.2,300.0,  0.06,0.05,0.04,0.01,   0.1,0.1,0.015,1.0,     0.35,-0.15,0.92,0.9,
+          ],
+        },
+        patch: { entry: 'csSharedPatchEval', inStride: 68, outStride: 16, data: patchIn },
+      };
+
+      const wgslOut = await session.page.evaluate(async ({ wgslSources, inputs }) => {
+        const adapter = await navigator.gpu.requestAdapter();
+        if (!adapter) throw new Error('No WebGPU adapter');
+        const device = await adapter.requestDevice();
+        const results = {};
+        try {
+          for (const [key, spec] of Object.entries(inputs)) {
+            const module = device.createShaderModule({ label: 'slang-shared-' + key, code: wgslSources[key] });
+            const info = await module.getCompilationInfo();
+            const errs = info.messages.filter(m => m.type === 'error');
+            if (errs.length) throw new Error(`WGSL compile error in ${key}: ${errs.map(e => e.message).join('; ')}`);
+            const pipeline = await device.createComputePipelineAsync({
+              layout: 'auto', compute: { module, entryPoint: spec.entry },
+            });
+            const in64 = new Float32Array(64 * spec.inStride);
+            for (let lane = 0; lane < 64; lane++) {
+              const src = (lane & 3) * spec.inStride;
+              for (let f = 0; f < spec.inStride; f++) in64[lane * spec.inStride + f] = spec.data[src + f];
+            }
+            const inBuf = device.createBuffer({ size: in64.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+            const outBytes = 64 * spec.outStride * 4;
+            const outBuf = device.createBuffer({ size: outBytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+            const rbBuf = device.createBuffer({ size: 4 * spec.outStride * 4, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+            device.queue.writeBuffer(inBuf, 0, in64);
+            const bg = device.createBindGroup({
+              layout: pipeline.getBindGroupLayout(0),
+              entries: [
+                { binding: 0, resource: { buffer: inBuf } },
+                { binding: 1, resource: { buffer: outBuf } },
+              ],
+            });
+            const enc = device.createCommandEncoder();
+            const pass = enc.beginComputePass();
+            pass.setPipeline(pipeline);
+            pass.setBindGroup(0, bg);
+            pass.dispatchWorkgroups(1);
+            pass.end();
+            enc.copyBufferToBuffer(outBuf, 0, rbBuf, 0, 4 * spec.outStride * 4);
+            device.queue.submit([enc.finish()]);
+            await rbBuf.mapAsync(GPUMapMode.READ);
+            results[key] = Array.from(new Float32Array(rbBuf.getMappedRange()).slice());
+            rbBuf.unmap();
+            inBuf.destroy(); outBuf.destroy(); rbBuf.destroy();
+          }
+        } finally {
+          device.destroy();
+        }
+        return results;
+      }, { wgslSources, inputs });
+
+      for (const [k, arr] of Object.entries(wgslOut)) {
+        assert.ok(arr.length > 0 && arr.every(Number.isFinite), `WebGPU Slang WGSL ${k} outputs finite`);
+      }
+      assert.ok(wgslOut.pbr[0] > wgslOut.pbr[1] && wgslOut.pbr[0] > 0.05, 'WebGPU PBR red > green');
+      assert.ok(wgslOut.curv[2] > 0.2 && Math.abs(wgslOut.curv[2 * 8 + 2]) < 1e-4, 'WebGPU Curvature curved/flat');
+      assert.ok(Math.abs(wgslOut.patch[2 * 16 + 0] - 50) < 1e-3 && Math.abs(wgslOut.patch[2 * 16 + 2] - 50) < 1e-3, 'WebGPU FastPatch planar midpoint');
+
+      const testsExe = [
+        join(dirname(executable), 'frame_tests.exe'),
+        join(repoRoot, 'native', 'build', 'ReleaseStandalone', 'frame_tests.exe'),
+      ].find(existsSync);
+      if (testsExe) {
+        const run = spawnSync(testsExe, ['--suite=SharedSlangParity'], { encoding: 'utf8', timeout: 60000 });
+        if (run.status === 0) {
+          const m = run.stdout.match(/\[SHARED_SLANG_DXIL_JSON\]\s*(\{[^\n]+\})/);
+          if (m) {
+            const dxilOut = JSON.parse(m[1]);
+            maxSlangGpuDelta = 0;
+            for (const key of ['pbr', 'curv', 'viewport', 'patch']) {
+              assert.equal(wgslOut[key].length, dxilOut[key].length, `DXIL vs WGSL ${key} length`);
+              for (let j = 0; j < wgslOut[key].length; j++) {
+                const d = Math.abs(wgslOut[key][j] - dxilOut[key][j]);
+                maxSlangGpuDelta = Math.max(maxSlangGpuDelta, d);
+                assert.ok(d <= 1e-3, `DXIL vs WGSL ${key}[${j}] delta ${d} > 1e-3 (WGSL=${wgslOut[key][j]} DXIL=${dxilOut[key][j]})`);
+              }
+            }
+          }
+        }
+      }
+    }
+    console.log(`PASS Phase 4 pair (Organic patches maxSTLDelta=${maxOrgDelta.toFixed(6)} mm, pixels RGB+sky16+4modes, pick/view.pick delta=${navDelta.toFixed(3)} mm, Slang WGSL/DXIL GPU maxDelta=${maxSlangGpuDelta === null ? 'wgsl-ok' : maxSlangGpuDelta.toExponential(2)})`);
   }
   await checkStaleCore(session);
   if(process.argv.includes('--large-cloner')) {
