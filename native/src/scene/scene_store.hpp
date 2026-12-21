@@ -100,6 +100,7 @@ struct SplineNodeData {
     u32             subdiv          = 6;     // 1..256 (Organic mode)
     bool            autoLod         = true;
     f32             runtimeLodScale = 1.0f;  // Driven by computeAutoLodSubdiv from camera distance
+    f64             approxAngleDeg  = 10.0;  // Authoring approximation angle (degrees)
 };
 
 struct SplinePatchParams {
@@ -156,6 +157,23 @@ struct BooleanParams {
     cad::BooleanOp op = cad::BooleanOp::Subtract;
 };
 
+struct ResolvedSplineSummary {
+    u32 vertices = 0;
+    u32 segments = 0;
+    u32 cells    = 0;
+};
+
+struct BooleanEvalReport {
+    bool                             evaluated      = false;
+    bool                             trusted        = false;
+    bool                             empty          = false;
+    bool                             planar         = false;
+    bool                             disjoint       = false;
+    std::string                      backend;
+    u32                              readbackBytes  = 0;
+    std::vector<std::pair<u32, u32>> materialCounts; // (globalMatId, triangleCount)
+};
+
 struct InstanceParams {
     Guid128     sourceGuid{};
     std::string externalFile; // Mutually exclusive with sourceGuid when external file link
@@ -180,7 +198,7 @@ enum class LightKind : u8 {
 
 struct LightParams {
     LightKind kind         = LightKind::Directional;
-    Vec3f     color{1.0f, 0.97f, 0.93f};
+    Vec3f     color{1.0f, 1.0f, 1.0f};
     f32       intensity    = 1.0f;  // 100% matching canonical HTML
     f32       radius       = 30.0f; // 30° angular size matching canonical HTML
     bool      showHelper   = true;  // Dual Light visibility: independent 3D helper vs kEntityEnabled illumination
@@ -736,11 +754,29 @@ public:
 
     // Canonical 9-mode HASH shading persistence (0..5 legacy + 6=render, 7=render-wire, 8=render-isoparms)
     u8   savedShadingMode() const { return savedShadingMode_; }
-    void setSavedShadingMode(u8 m) { savedShadingMode_ = (m <= 8u) ? m : 2u; }
+    void setSavedShadingMode(u8 m) {
+        savedShadingMode_ = (m <= 8u) ? m : 2u;
+        savedViewShadings_[savedActiveViewIndex_] = savedShadingMode_;
+    }
+    u8   savedViewShading(u8 idx) const { return savedViewShadings_[idx <= 3u ? idx : 0u]; }
+    void setSavedViewShading(u8 idx, u8 m) {
+        const u8 i = (idx <= 3u) ? idx : 0u;
+        const u8 v = (m <= 8u) ? m : (i == 0u ? 2u : 4u);
+        savedViewShadings_[i] = v;
+        if (i == savedActiveViewIndex_) savedShadingMode_ = v;
+    }
     u8   savedActiveViewIndex() const { return savedActiveViewIndex_; }
     void setSavedActiveViewIndex(u8 idx) { savedActiveViewIndex_ = (idx <= 3u) ? idx : 0u; }
     bool savedSingleView() const { return savedSingleView_; }
     void setSavedSingleView(bool s) { savedSingleView_ = s; }
+    const ResolvedSplineSummary* resolvedSplineSummary(EntityId id) const {
+        auto it = resolvedSplineSummaries_.find(id.raw);
+        return it != resolvedSplineSummaries_.end() ? &it->second : nullptr;
+    }
+    const BooleanEvalReport* booleanEvalReport(EntityId id) const {
+        auto it = booleanEvalReports_.find(id.raw);
+        return it != booleanEvalReports_.end() ? &it->second : nullptr;
+    }
     u8   savedDisplayUnit() const { return savedDisplayUnit_; }
     void setSavedDisplayUnit(u8 u) { savedDisplayUnit_ = (u <= 6u) ? u : 2u; }
     u8   savedRescaleUnit() const { return savedRescaleUnit_; }
@@ -902,6 +938,10 @@ public:
                                             const Vec3d* cameraEyeWorld = nullptr,
                                             std::span<const CanonicalMesh> meshes = {});
     std::vector<EntityId> bakeGeneratorToEntities(EntityId genId, bool recordUndo = true);
+    bool                  convertMeshEntityToSplinePatchInPlace(EntityId meshId,
+                                                                SplineCageData&& cage,
+                                                                std::vector<CanonicalMesh>& meshes,
+                                                                bool recordUndo = true);
 
     EntitySnapshot snapshotEntity(EntityId id) const;
     EntityId       restoreEntitySnapshot(const EntitySnapshot& snap);
@@ -1109,6 +1149,7 @@ private:
     void markDirtySlot(u32 denseSlot);
     void packGpuSlot(u32 denseSlot, GpuInstanceData& dst) const;
     void packOccurrence(const EvaluatedOccurrence& occ, GpuInstanceData& dst) const;
+    void applyConvertedSnapInPlace(EntityId target, const EntitySnapshot& snap);
     void applyHistoryOp(const HistoryOp& op, bool isUndo);
     void enforceHistoryBudget();
     void prepareHistoryTextureLeases(HistoryEntry& entry) const;
@@ -1201,6 +1242,8 @@ private:
     std::unordered_map<u32, std::vector<MaterialFaceTag>> materialTags_;
     std::unordered_map<u32, std::string>                  entityErrors_;
     mutable std::unordered_map<u32, std::string>          lastGeneratorErrors_;
+    std::unordered_map<u32, ResolvedSplineSummary>        resolvedSplineSummaries_;
+    std::unordered_map<u32, BooleanEvalReport>            booleanEvalReports_;
     std::unordered_map<u32, std::vector<u8>>              opaqueObjectParams_;
 
     SceneDocStore                  doc_;
@@ -1209,6 +1252,7 @@ private:
     SceneControlProgramStore       programs_;
     std::vector<UnknownHashRecord> unknownHashRecords_;
     u8                             savedShadingMode_ = 2u; // Solid+Isoparms
+    std::array<u8, 4>              savedViewShadings_{2u, 4u, 4u, 4u};
     u8                             savedActiveViewIndex_ = 0u;
     bool                           savedSingleView_ = true;
     u8                             savedDisplayUnit_ = 2u; // Millimeters

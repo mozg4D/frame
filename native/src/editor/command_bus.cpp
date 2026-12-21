@@ -837,6 +837,7 @@ void registerCoreSceneCommands(CommandBus& bus,
                 d.local = sunMat;
             }
             d.lightParams.kind      = isPoint ? LightKind::Point : LightKind::Directional;
+            d.lightParams.color     = kelvinToLinearRgb(d.lightParams.temperatureK);
             d.lightParams.intensity = static_cast<f32>(std::clamp(readDouble(args, "intensity", isPoint ? 28.0 : 1.0), 0.0, 1000.0));
             d.lightParams.radius    = isPoint ? 0.45f : 30.0f;
             const EntityId lid = createSelectedEntityWithUndo(scene, d, "Create Light");
@@ -1199,15 +1200,16 @@ void registerCoreSceneCommands(CommandBus& bus,
                 if (!scene.isAlive(r)) continue;
                 const u32 s = scene.toDense(r);
                 const EntityKind rk = scene.kinds()[s];
-                const bool isSolidCapable =
+                const bool isBooleanOperand =
                     scene.meshIndices()[s] != kInvalidU32 ||
                     rk == EntityKind::Group || rk == EntityKind::ParamSolid || rk == EntityKind::SplinePatch ||
+                    rk == EntityKind::Spline || rk == EntityKind::ParamSpline ||
                     rk == EntityKind::Extrude || rk == EntityKind::Lathe || rk == EntityKind::Sweep ||
                     rk == EntityKind::Boolean || rk == EntityKind::Unite ||
                     rk == EntityKind::Instance || rk == EntityKind::Symmetry || rk == EntityKind::Cloner;
-                if (isSolidCapable) solids.push_back(r);
+                if (isBooleanOperand) solids.push_back(r);
             }
-            if (solids.size() < 2) return {false, "Select 2 solid meshes for Boolean"};
+            if (solids.size() < 2) return {false, "Select 2 solid meshes or planar splines for Boolean"};
 
             const u32 opVal = CommandBus::getArg<u32>(args, "op") ? std::min(*CommandBus::getArg<u32>(args, "op"), 2u) : 1u;
             EntityCreateDesc d{};

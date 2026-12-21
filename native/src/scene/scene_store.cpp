@@ -611,6 +611,8 @@ void SceneStore::clear() {
     materialTags_.clear();
     entityErrors_.clear();
     lastGeneratorErrors_.clear();
+    resolvedSplineSummaries_.clear();
+    booleanEvalReports_.clear();
     opaqueObjectParams_.clear();
     doc_.reset();
     authorData_.clear();
@@ -618,6 +620,7 @@ void SceneStore::clear() {
     programs_.clear();
     unknownHashRecords_.clear();
     savedShadingMode_ = 2u; // Solid+Isoparms default
+    savedViewShadings_ = {2u, 4u, 4u, 4u};
     savedDisplayUnit_ = 2u; // Millimeters default
     savedActiveViewIndex_ = 0u;
     savedSingleView_ = true;
@@ -2255,6 +2258,8 @@ void SceneStore::destroyEntity(EntityId id) {
     if (!materialTags_.empty())          materialTags_.erase(id.raw);
     if (!entityErrors_.empty())          entityErrors_.erase(id.raw);
     if (!lastGeneratorErrors_.empty())   lastGeneratorErrors_.erase(id.raw);
+    if (!resolvedSplineSummaries_.empty()) resolvedSplineSummaries_.erase(id.raw);
+    if (!booleanEvalReports_.empty())    booleanEvalReports_.erase(id.raw);
     if (!opaqueObjectParams_.empty())    opaqueObjectParams_.erase(id.raw);
     if (!lastCsgEvalCache_.empty())      lastCsgEvalCache_.erase(id.raw);
     if (!lightParams_.empty() && lightParams_.erase(id.raw) > 0) ++lightRevision_;

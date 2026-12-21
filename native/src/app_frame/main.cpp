@@ -454,10 +454,17 @@ int main(int argc, char** argv) {
     panes[1].cam.setViewKind(ViewKind::Top);
     panes[2].cam.setViewKind(ViewKind::Right);
     panes[3].cam.setViewKind(ViewKind::Front);
+    panes[0].shadingMode = render::ShadingMode::SolidIsoparms;
+    panes[1].shadingMode = render::ShadingMode::IsoparmsOnly;
+    panes[2].shadingMode = render::ShadingMode::IsoparmsOnly;
+    panes[3].shadingMode = render::ShadingMode::IsoparmsOnly;
 
     bool quadView       = initialQuad;
     u32  activePaneIdx  = 0;
     u32  hoveredPaneIdx = 0;
+
+    // Component Modeling Mode state (Object / Vertex / Edge / Polygon) + Interactive Spline Editing
+    mesh_edit::EditMode            editMode        = mesh_edit::EditMode::Object;
 
     editor::HostViewportAccessor hostViewport{
         [&](ViewportCamera& outCam, u32& outW, u32& outH) -> bool {
@@ -480,6 +487,18 @@ int main(int argc, char** argv) {
         },
         [&](bool& outOpen, std::string& outMode, std::vector<u32>& outAxes, u32& outChannels, u32& outSamples, u32& outTriangles) -> bool {
             return editorUi.getCurvesStateForApi(scene, outOpen, outMode, outAxes, outChannels, outSamples, outTriangles);
+        },
+        [&]() -> std::string {
+            if (editMode == mesh_edit::EditMode::Vertex)  return "vertex";
+            if (editMode == mesh_edit::EditMode::Edge)    return "edge";
+            if (editMode == mesh_edit::EditMode::Polygon) return "polygon";
+            return "object";
+        },
+        [&](const std::string& m) {
+            if (m == "vertex")       editMode = mesh_edit::EditMode::Vertex;
+            else if (m == "edge")    editMode = mesh_edit::EditMode::Edge;
+            else if (m == "polygon") editMode = mesh_edit::EditMode::Polygon;
+            else                     editMode = mesh_edit::EditMode::Object;
         }
     };
     editor::registerCoreSceneCommands(cmdBus, scene, &clipboard, &assets.canonical, &pluginHost, std::move(hostViewport));
@@ -489,8 +508,6 @@ int main(int argc, char** argv) {
     f64                panSurfaceDepth = -1.0;
     u64                lastCompPivotSelSig = 0;
 
-    // Component Modeling Mode state (Object / Vertex / Edge / Polygon) + Interactive Spline Editing
-    mesh_edit::EditMode            editMode        = mesh_edit::EditMode::Object;
     mesh_edit::ComponentSelection  compSel{};
     mesh_edit::LogicalMeshTopology compTopo{};
     u32                            compTopoMeshIdx = kInvalidU32;
@@ -909,6 +926,18 @@ int main(int argc, char** argv) {
         panes[1].cam.setOrthoCenterAndHalfHeight({0.0, 0.0, 0.0}, 1.0);
         panes[2].cam.setOrthoCenterAndHalfHeight({0.0, 0.0, 0.0}, 1.0);
         panes[3].cam.setOrthoCenterAndHalfHeight({0.0, 0.0, 0.0}, 1.0);
+        panes[0].shadingMode = render::ShadingMode::SolidIsoparms;
+        panes[1].shadingMode = render::ShadingMode::IsoparmsOnly;
+        panes[2].shadingMode = render::ShadingMode::IsoparmsOnly;
+        panes[3].shadingMode = render::ShadingMode::IsoparmsOnly;
+        activePaneIdx = 0u;
+        quadView      = false;
+        scene.setSavedActiveViewIndex(0u);
+        scene.setSavedSingleView(true);
+        scene.setSavedViewShading(0u, 2u);
+        scene.setSavedViewShading(1u, 4u);
+        scene.setSavedViewShading(2u, 4u);
+        scene.setSavedViewShading(3u, 4u);
         gizmo.resetOrthoQuantStep();
         statusBanner = "New empty scene";
     };
@@ -1100,8 +1129,11 @@ int main(int argc, char** argv) {
                         default: return render::ShadingMode::SolidIsoparms;
                         }
                     };
-                    const render::ShadingMode loadedMode = mapSavedShade(scene.savedShadingMode());
-                    for (auto& p : panes) p.shadingMode = loadedMode;
+                    for (u32 pi = 0; pi < 4u; ++pi) {
+                        panes[pi].shadingMode = mapSavedShade(scene.savedViewShading(static_cast<u8>(pi)));
+                    }
+                    activePaneIdx = std::min<u32>(scene.savedActiveViewIndex(), 3u);
+                    quadView      = !scene.savedSingleView();
                 }
                 statusBanner = "Opened " + fileUtf8 + " (" + std::to_string(imp.importedMaterials) + " mats, " +
                                std::to_string(imp.importedFaceMasks) + " masks)";
@@ -1165,7 +1197,18 @@ int main(int argc, char** argv) {
             compTopoDirty = true;
             editMode = mesh_edit::EditMode::Object;
             scene.evaluateHierarchy(jobs);
-            frameAllPanes(scene, panes);
+            {
+                // Match index.html STL/mesh import framing floor (100 mm cube half-diagonal = 0.0866 m)
+                // so small models (e.g. 10 mm tetra.stl) are not enlarged to fill the view.
+                Aabb3f box{};
+                if (computeSelectionOrSceneBounds(scene, box)) {
+                    const Vec3f c = box.center();
+                    const f64 r = std::max<f64>(static_cast<f64>(box.radius()) * 1.45, 0.1256);
+                    for (auto& p : panes) p.cam.frameBounds({c.x, c.y, c.z}, r);
+                } else {
+                    frameAllPanes(scene, panes);
+                }
+            }
             statusBanner = "Opened " + fileUtf8 + " (" + std::to_string(res.importedEntities) + " objs, " +
                            std::to_string(res.importedMaterials) + " mats)";
         }
@@ -1185,6 +1228,11 @@ int main(int argc, char** argv) {
         std::string err;
         if (ext == ".hash" || ext.empty()) {
             scene.setSavedDisplayUnit(static_cast<u8>(editorUi.displayUnit()));
+            for (u8 pi = 0u; pi < 4u; ++pi) {
+                scene.setSavedViewShading(pi, static_cast<u8>(panes[pi].shadingMode));
+            }
+            scene.setSavedActiveViewIndex(static_cast<u8>(activePaneIdx));
+            scene.setSavedSingleView(!quadView);
             std::vector<u8> bytes;
             if (!hash::exportSceneToHash(scene, assets.canonical, bytes, 1000.0, true, &panes[0].cam)) {
                 statusBanner = "Save failed: HASH encode error";
@@ -4095,7 +4143,41 @@ int main(int argc, char** argv) {
                     }
                     materials.clearTextures();
                     installSceneMeshes(hashMeshes);
+                    scene.ensureDefaultMaterial();
+                    if (scene.hasCadGenerators()) {
+                        if (gpuPatchFn) scene.markSplinePatchesDirtyForGpu();
+                        std::vector<u32> reb;
+                        if (scene.evaluateCadGenerators(assets.canonical, reb, gpuPatchFn, quadPatchGpuFn, &jobs)) {
+                            while (assets.meshlets.size() < assets.canonical.size()) {
+                                const u32 idx = static_cast<u32>(assets.meshlets.size());
+                                assets.spheres.push_back(assets.canonical[idx].sphere);
+                                assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
+                            }
+                            for (u32 mi : reb) {
+                                if (mi < assets.meshlets.size()) assets.rebuildMesh(mi);
+                            }
+                        }
+                    }
                     syncGpuMeshes();
+                    auto mapShadeOpen = [](u8 s) -> render::ShadingMode {
+                        switch (s) {
+                        case 0u: return render::ShadingMode::Solid;
+                        case 1u: return render::ShadingMode::SolidWire;
+                        case 2u: return render::ShadingMode::SolidIsoparms;
+                        case 3u: return render::ShadingMode::Wireframe;
+                        case 4u: return render::ShadingMode::IsoparmsOnly;
+                        case 5u: return render::ShadingMode::Off;
+                        case 6u: return render::ShadingMode::Render;
+                        case 7u: return render::ShadingMode::RenderWire;
+                        case 8u: return render::ShadingMode::RenderIsoparms;
+                        default: return render::ShadingMode::SolidIsoparms;
+                        }
+                    };
+                    for (u32 pi = 0; pi < 4u; ++pi) {
+                        panes[pi].shadingMode = mapShadeOpen(scene.savedViewShading(static_cast<u8>(pi)));
+                    }
+                    activePaneIdx = std::min<u32>(scene.savedActiveViewIndex(), 3u);
+                    quadView      = !scene.savedSingleView();
                     currentFilePath.clear();
                     recordRootFileStamp({});
                     editorUi.resetForNewScene();
@@ -4132,7 +4214,41 @@ int main(int argc, char** argv) {
                 lastSyncedEnvModeStr.clear();
                 lastSyncedEnvPath.clear();
                 installSceneMeshes(hashMeshes);
+                scene.ensureDefaultMaterial();
+                if (scene.hasCadGenerators()) {
+                    if (gpuPatchFn) scene.markSplinePatchesDirtyForGpu();
+                    std::vector<u32> reb;
+                    if (scene.evaluateCadGenerators(assets.canonical, reb, gpuPatchFn, quadPatchGpuFn, &jobs)) {
+                        while (assets.meshlets.size() < assets.canonical.size()) {
+                            const u32 idx = static_cast<u32>(assets.meshlets.size());
+                            assets.spheres.push_back(assets.canonical[idx].sphere);
+                            assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
+                        }
+                        for (u32 mi : reb) {
+                            if (mi < assets.meshlets.size()) assets.rebuildMesh(mi);
+                        }
+                    }
+                }
                 syncGpuMeshes();
+                auto mapShadeShare = [](u8 s) -> render::ShadingMode {
+                    switch (s) {
+                    case 0u: return render::ShadingMode::Solid;
+                    case 1u: return render::ShadingMode::SolidWire;
+                    case 2u: return render::ShadingMode::SolidIsoparms;
+                    case 3u: return render::ShadingMode::Wireframe;
+                    case 4u: return render::ShadingMode::IsoparmsOnly;
+                    case 5u: return render::ShadingMode::Off;
+                    case 6u: return render::ShadingMode::Render;
+                    case 7u: return render::ShadingMode::RenderWire;
+                    case 8u: return render::ShadingMode::RenderIsoparms;
+                    default: return render::ShadingMode::SolidIsoparms;
+                    }
+                };
+                for (u32 pi = 0; pi < 4u; ++pi) {
+                    panes[pi].shadingMode = mapShadeShare(scene.savedViewShading(static_cast<u8>(pi)));
+                }
+                activePaneIdx = std::min<u32>(scene.savedActiveViewIndex(), 3u);
+                quadView      = !scene.savedSingleView();
                 currentFilePath.clear();
                 recordRootFileStamp({});
                 editorUi.resetForNewScene();
@@ -4309,30 +4425,27 @@ int main(int argc, char** argv) {
             const EntityId target = *editor::CommandBus::getArg<EntityId>(args, "id");
             auto res = performMakeEditableTarget(target);
             if (res.ok) {
+                scene.evaluateHierarchy(jobs);
+                if (scene.hasCadGenerators()) {
+                    std::vector<u32> reb;
+                    if (scene.evaluateCadGenerators(assets.canonical, reb, gpuPatchFn, quadPatchGpuFn, &jobs)) {
+                        while (assets.meshlets.size() < assets.canonical.size()) {
+                            const u32 idx = static_cast<u32>(assets.meshlets.size());
+                            assets.spheres.push_back(assets.canonical[idx].sphere);
+                            assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
+                        }
+                        for (u32 mi : reb) {
+                            if (mi < assets.meshlets.size()) assets.rebuildMesh(mi);
+                        }
+                        gpuMeshesDirty = true;
+                        scene.evaluateHierarchy(jobs);
+                    }
+                }
                 const EntityId eid = (res.affectedEntity.isValid() && scene.isAlive(res.affectedEntity)) ? res.affectedEntity
                                    : (scene.isAlive(target) ? target : EntityId::invalid());
                 if (eid.isValid() && scene.isAlive(eid)) {
-                    const u32 sl = scene.toDense(eid);
-                    const std::string hx = scene.guids()[sl].toHex();
                     res.affectedEntity = eid;
-                    std::string msg = "{\"id\":" + std::to_string(eid.raw) +
-                                      ",\"hash\":\"" + hx + "\",\"guid\":\"" + hx +
-                                      "\",\"type\":\"" + editor::canonicalObjectType(scene, eid) + "\"";
-                    if (scene.kinds()[sl] == EntityKind::Group) {
-                        const auto kids = scene.childrenOf(eid);
-                        msg += ",\"children\":[";
-                        for (size_t ki = 0; ki < kids.size(); ++ki) {
-                            if (ki > 0) msg += ",";
-                            const u32 ksl = scene.toDense(kids[ki]);
-                            const std::string khx = scene.guids()[ksl].toHex();
-                            msg += "{\"id\":" + std::to_string(kids[ki].raw) +
-                                   ",\"hash\":\"" + khx + "\",\"guid\":\"" + khx +
-                                   "\",\"type\":\"" + editor::canonicalObjectType(scene, kids[ki]) + "\"}";
-                        }
-                        msg += "]";
-                    }
-                    msg += "}";
-                    res.message = std::move(msg);
+                    res.message = editor::formatCanonicalEntityJson(scene, &assets.canonical, eid, true, nullptr);
                 }
             }
             return res;
@@ -4529,14 +4642,16 @@ int main(int argc, char** argv) {
         return panes[activePaneIdx].shadingMode;
     };
     auto setActiveViewportShading = [&](render::ShadingMode m) {
+        const u8 code = shadingModeToSavedCode(m);
         if (auto* dw = findDetachedWindow(activeViewportWindowId)) {
             dw->panes[dw->activePaneIdx].shadingMode = m;
             dw->shadingMode = m;
+            scene.setSavedShadingMode(code);
         } else {
             activeViewportWindowId = 0u;
             panes[activePaneIdx].shadingMode = m;
+            scene.setSavedViewShading(static_cast<u8>(activePaneIdx), code);
         }
-        scene.setSavedShadingMode(shadingModeToSavedCode(m));
     };
 
     cmdBus.registerCommand({"view.set", "Configure active viewport, single/quad, camera, shading, selection mode, or framing",
@@ -4622,7 +4737,52 @@ int main(int argc, char** argv) {
                     if (std::isfinite(v)) nums.push_back(v);
                     p = np;
                 }
-                if (!nums.empty()) targetCam.fromHashCameraArray(nums, 0.001);
+                if (!nums.empty()) {
+                    bool appliedAngleOnlyOrbit = false;
+                    if (nums.size() == 12u || nums.size() == 23u || nums.size() == 27u) {
+                        const Vec3d pivot{nums[5] * 0.001, nums[6] * 0.001, nums[7] * 0.001};
+                        const Vec3d eye{nums[8] * 0.001, nums[9] * 0.001, nums[10] * 0.001};
+                        const f64 dist = length(eye - pivot);
+                        const f64 curScale = std::max<f64>(1.0, length(targetCam.positionWorld()) + length(targetCam.targetWorld()));
+                        const bool samePivotAndEye = (dist > 1e-6) &&
+                            length(pivot - targetCam.targetWorld()) <= curScale * 1e-4 &&
+                            length(eye - targetCam.positionWorld()) <= curScale * 1e-4;
+                        if (samePivotAndEye) {
+                            // Caller read view.camera and mutated yaw/pitch directly (e.g. camera[0] += 0.1)
+                            // without recomputing eye[8..10]; honor the updated angles directly like applyNativeCamera.
+                            targetCam.setTargetAndAngles(pivot, nums[0] + kPiD, nums[1], dist);
+                            appliedAngleOnlyOrbit = true;
+                        }
+                    }
+                    if (!appliedAngleOnlyOrbit) {
+                        targetCam.fromHashCameraArray(nums, 0.001);
+                    }
+                    if (nums.size() == 23u || nums.size() == 27u) {
+                        if (nums[14] > 1e-6) {
+                            const f64 hh = std::clamp(nums[14] * 0.001, 1e-4, 5e5);
+                            for (u32 pi = 1u; pi < 4u; ++pi) {
+                                panes[pi].cam.setOrthoCenterAndHalfHeight(panes[pi].cam.targetWorld(), hh);
+                            }
+                        }
+                        if (!editor::CommandBus::getArg<i64>(args, "index") && !activeDw) {
+                            activePaneIdx = static_cast<u32>(std::clamp<i64>(std::llround(nums[21]), 0, 3));
+                            scene.setSavedActiveViewIndex(static_cast<u8>(activePaneIdx));
+                        }
+                        if (!editor::CommandBus::getArg<bool>(args, "single") && !activeDw) {
+                            const bool sng = (nums[22] > 0.5);
+                            quadView = !sng;
+                            scene.setSavedSingleView(sng);
+                        }
+                    }
+                    if (nums.size() == 27u && !parsedShadingCode && !activeDw) {
+                        for (u8 vi = 0u; vi < 4u; ++vi) {
+                            const u8 sc = static_cast<u8>(std::clamp<i64>(std::llround(nums[23u + vi]), 0, 8));
+                            panes[vi].shadingMode = savedCodeToShadingMode(sc);
+                            scene.setSavedViewShading(vi, sc);
+                        }
+                        scene.setSavedShadingMode(scene.savedViewShading(static_cast<u8>(activePaneIdx)));
+                    }
+                }
             }
             if (const auto* crd = editor::CommandBus::getArg<std::string>(args, "coordinates"); crd && !crd->empty()) {
                 std::string lc = *crd;
@@ -4698,7 +4858,8 @@ int main(int argc, char** argv) {
             const u8 activeShadeCode = shadingModeToSavedCode(activeViewportShadingRef());
             const u32 reportedIdx = activeDw ? static_cast<u32>(4u + (activeDw - detachedWindows.data())) : activePaneIdx;
             const bool reportedSingle = activeDw ? !activeDw->quadView : !quadView;
-            const auto camArr = targetCam.toWebHashCameraArray(1000.0, activeShadeCode, static_cast<u8>(activeDw ? activeDw->activePaneIdx : activePaneIdx), reportedSingle);
+            auto camArr = targetCam.toWebHashCameraArray(1000.0, scene.savedViewShading(0u), static_cast<u8>(activeDw ? activeDw->activePaneIdx : activePaneIdx), reportedSingle);
+            for (u8 vi = 0; vi < 4u; ++vi) camArr[23u + vi] = static_cast<f64>(scene.savedViewShading(vi));
             static const char* kShadingNames[9] = {"solid", "solid-wire", "solid-isoparms", "wireframe", "isoparms", "off", "render", "render-wire", "render-isoparms"};
             const char* shName = kShadingNames[activeShadeCode < 9u ? activeShadeCode : 2u];
             const char* modeName = (editMode == mesh_edit::EditMode::Vertex) ? "vertex"
@@ -5332,11 +5493,13 @@ int main(int argc, char** argv) {
 
     // Real synchronous DXR / VisBuf offscreen rendering for render.start / render.export / render.pixels / render.inspect (BUG-D002).
     bool            aiRenderRunning = false;
+    bool            aiRenderVisible = false;
     u32             aiRenderSamples = 1u;
     u32             aiLastRenderW   = 0u;
     u32             aiLastRenderH   = 0u;
     std::vector<u8> aiLastRenderRgba;
     bool            aiLastRenderDxr = false;
+    u64             aiDiagFrameSeq  = 1u;
 
     auto base64EncodeBytes = [](std::span<const u8> in) -> std::string {
         static constexpr char kTbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -5471,23 +5634,27 @@ int main(int argc, char** argv) {
         [&](const editor::CommandArgs&) -> editor::CommandResult {
             aiRenderRunning = true;
             const bool ok = renderAiOffscreenSync(0u, 0u, 0u, true);
+            aiRenderVisible = ok;
             char buf[256];
             std::snprintf(buf, sizeof(buf),
-                "{\"running\":true,\"ready\":%s,\"samples\":%u,\"width\":%u,\"height\":%u,\"dxr\":%s}",
-                ok ? "true" : "false", aiRenderSamples, aiLastRenderW, aiLastRenderH, aiLastRenderDxr ? "true" : "false");
+                "{\"running\":true,\"ready\":%s,\"visible\":%s,\"samples\":%u,\"width\":%u,\"height\":%u,\"dxr\":%s}",
+                ok ? "true" : "false", aiRenderVisible ? "true" : "false", aiRenderSamples, aiLastRenderW, aiLastRenderH, aiLastRenderDxr ? "true" : "false");
             return {true, buf};
         });
     cmdBus.registerCommand({"render.stop", "Stop Camera rendering or export", {}},
         [&](const editor::CommandArgs&) -> editor::CommandResult {
             aiRenderRunning = false;
-            return {true, "{\"running\":false}"};
+            aiRenderVisible = false;
+            return {true, "{\"running\":false,\"visible\":false}"};
         });
     cmdBus.registerCommand({"render.inspect", "Inspect Camera viewport preview and export status", {}},
         [&](const editor::CommandArgs&) -> editor::CommandResult {
-            char buf[256];
+            const bool hasImg = !aiLastRenderRgba.empty() && aiLastRenderW > 0u && aiLastRenderH > 0u;
+            char buf[320];
             std::snprintf(buf, sizeof(buf),
-                "{\"running\":%s,\"samples\":%u,\"width\":%u,\"height\":%u,\"renderer\":\"%s\",\"shadingMode\":%u}",
-                aiRenderRunning ? "true" : "false", aiRenderSamples, aiLastRenderW, aiLastRenderH,
+                "{\"running\":%s,\"visible\":%s,\"hasImage\":%s,\"sharedDevice\":true,\"samples\":%u,\"width\":%u,\"height\":%u,\"renderer\":\"%s\",\"shadingMode\":%u}",
+                aiRenderRunning ? "true" : "false", aiRenderVisible ? "true" : "false", hasImg ? "true" : "false",
+                aiRenderSamples, aiLastRenderW, aiLastRenderH,
                 aiLastRenderDxr ? "Path tracer" : "Viewport", static_cast<u32>(scene.savedShadingMode()));
             return {true, buf};
         });
@@ -5508,6 +5675,7 @@ int main(int argc, char** argv) {
             if (!renderAiOffscreenSync(reqW, reqH, 0u, true)) {
                 return {false, "Render readback failed"};
             }
+            aiRenderVisible = true;
             std::error_code ec;
             const auto tmpPng = std::filesystem::temp_directory_path(ec) /
                                 ("frame_native_render_" + std::to_string(GetCurrentProcessId()) + ".png");
@@ -5566,12 +5734,13 @@ int main(int argc, char** argv) {
                     p = rb + 1;
                 }
             }
-            std::ostringstream oss;
+            std::ostringstream oss, colsOss;
             oss << "{\"sampled\":true,\"width\":" << aiLastRenderW << ",\"height\":" << aiLastRenderH << ",\"pixels\":[";
+            colsOss << "[";
             f64 lumaSum = 0.0;
             u32 lumaCnt = 0;
             for (size_t i = 0; i < pts.size(); ++i) {
-                if (i > 0) oss << ",";
+                if (i > 0) { oss << ","; colsOss << ","; }
                 f64 sx = pts[i].first, sy = pts[i].second;
                 u32 px = 0, py = 0;
                 if (aiLastRenderW > 0 && aiLastRenderH > 0) {
@@ -5599,17 +5768,157 @@ int main(int argc, char** argv) {
                 lumaSum += luma; ++lumaCnt;
                 if (linear) {
                     oss << "{\"x\":" << px << ",\"y\":" << py << ",\"rgba\":[" << r << "," << g << "," << b << "," << a << "]}";
+                    colsOss << "[" << r << "," << g << "," << b << "," << a << "]";
                 } else {
-                    oss << "{\"x\":" << px << ",\"y\":" << py << ",\"rgba\":["
-                        << static_cast<u32>(std::llround(r * 255.0)) << ","
-                        << static_cast<u32>(std::llround(g * 255.0)) << ","
-                        << static_cast<u32>(std::llround(b * 255.0)) << ","
-                        << static_cast<u32>(std::llround(a * 255.0)) << "]}";
+                    const u32 r8 = static_cast<u32>(std::llround(r * 255.0));
+                    const u32 g8 = static_cast<u32>(std::llround(g * 255.0));
+                    const u32 b8 = static_cast<u32>(std::llround(b * 255.0));
+                    const u32 a8 = static_cast<u32>(std::llround(a * 255.0));
+                    oss << "{\"x\":" << px << ",\"y\":" << py << ",\"rgba\":[" << r8 << "," << g8 << "," << b8 << "," << a8 << "]}";
+                    colsOss << "[" << r8 << "," << g8 << "," << b8 << "," << a8 << "]";
                 }
             }
+            colsOss << "]";
             const f64 meanLuma = lumaCnt > 0 ? (lumaSum / static_cast<f64>(lumaCnt)) : 0.0;
-            oss << "],\"meanLuma\":" << meanLuma << "}";
+            oss << "],\"colors\":" << colsOss.str() << ",\"meanLuma\":" << meanLuma << "}";
             return {true, oss.str()};
+        });
+
+    auto renderActiveViewportForDiagnostics = [&](render::ViewportTargets& dstTargets, u32& outW, u32& outH, f64* outCpuMs = nullptr, f64* outGpuMs = nullptr) -> bool {
+        if (scene.hasCadGenerators()) {
+            std::vector<u32> reb;
+            if (scene.evaluateCadGenerators(assets.canonical, reb, gpuPatchFn, quadPatchGpuFn, &jobs)) {
+                while (assets.meshlets.size() < assets.canonical.size()) {
+                    const u32 idx = static_cast<u32>(assets.meshlets.size());
+                    assets.spheres.push_back(assets.canonical[idx].sphere);
+                    assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
+                }
+                for (u32 mi : reb) {
+                    if (mi < assets.meshlets.size()) assets.rebuildMesh(mi);
+                }
+                gpuMeshesDirty = true;
+            }
+        }
+        while (assets.meshlets.size() < assets.canonical.size()) {
+            const u32 idx = static_cast<u32>(assets.meshlets.size());
+            assets.spheres.push_back(assets.canonical[idx].sphere);
+            assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
+            gpuMeshesDirty = true;
+        }
+        scene.evaluateHierarchy(jobs);
+        syncGpuMeshes();
+        materials.syncFromScene(scene, exePlayerMode ? exePlayerFilesRoot
+                                                     : (currentFilePath.empty() ? std::filesystem::path{} : currentFilePath.parent_path()));
+        scene.setSurfaceClonerMeshes(assets.canonical);
+
+        outW = std::max(mainWin.width(), 1u);
+        outH = std::max(mainWin.height(), 1u);
+        ViewportCamera cam = panes[activePaneIdx].cam;
+        const render::ShadingMode shadeMode = panes[activePaneIdx].shadingMode;
+        const Vec3d rebaseFocus = cam.isOrtho() ? cam.targetWorld() : cam.positionWorld();
+        std::vector<GpuInstanceData> tmpInst;
+        std::vector<u32> tmpDirty;
+        std::vector<GpuSceneLight> tmpLights;
+        scene.syncGpuInstances(rebaseFocus, jobs, tmpInst, tmpDirty);
+        scene.collectGpuLights(tmpLights);
+        cam.updateMatrices(static_cast<f32>(outW) / static_cast<f32>(outH), scene.gpuOrigin());
+
+        dx12.waitIdle();
+        if (dstTargets.width != outW || dstTargets.height != outH) {
+            dstTargets.resize(dx12, outW, outH);
+        }
+        const f64 t0 = Clock::nowMs();
+        auto* rcmd = dx12.beginFrameCommands(0u);
+        renderer.syncInstances(rcmd, 0u, tmpInst, true, tmpDirty, &materials);
+        renderer.syncLights(rcmd, 0u, tmpLights);
+        renderer.renderViewport(rcmd, 0u, dstTargets, nullptr, cam, scene.gpuOrigin(),
+                                static_cast<u32>(tmpInst.size()), shadeMode,
+                                false, outW / 2u, outH / 2u, static_cast<f32>(Clock::nowSeconds()),
+                                false, &materials, false, false);
+        dx12.submitFrameCommands(0u);
+        dx12.waitIdle();
+        const f64 cpuMs = Clock::nowMs() - t0;
+        if (outCpuMs) *outCpuMs = cpuMs;
+        if (outGpuMs) *outGpuMs = dx12.profiler().totalGpuMs();
+        return true;
+    };
+
+    cmdBus.registerCommand({"diagnostics.pixels", "Read exact DX12 viewport framebuffer RGBA colors at CSS screen coordinates",
+        {{"points", editor::ArgType::Any, true}, {"presentation", editor::ArgType::Bool, false}}},
+        [&](const editor::CommandArgs& args) -> editor::CommandResult {
+            std::vector<std::pair<f64, f64>> pts;
+            if (const auto* raw = editor::CommandBus::getArg<std::string>(args, "points")) {
+                size_t p = 0;
+                while (p < raw->size() && pts.size() < 64u) {
+                    const size_t lb = raw->find('[', p);
+                    if (lb == std::string::npos) break;
+                    if (lb + 1 < raw->size() && (*raw)[lb + 1] == '[') { p = lb + 1; continue; }
+                    const size_t rb = raw->find(']', lb + 1);
+                    if (rb == std::string::npos) break;
+                    const std::string inner = raw->substr(lb + 1, rb - lb - 1);
+                    const size_t comma = inner.find(',');
+                    if (comma != std::string::npos) {
+                        char* e1 = nullptr; char* e2 = nullptr;
+                        const f64 x = std::strtod(inner.c_str(), &e1);
+                        const f64 y = std::strtod(inner.c_str() + comma + 1, &e2);
+                        if (e1 != inner.c_str() && e2 != inner.c_str() + comma + 1 && std::isfinite(x) && std::isfinite(y)) {
+                            pts.emplace_back(x, y);
+                        }
+                    }
+                    p = rb + 1;
+                }
+            }
+            render::ViewportTargets diagTargets;
+            u32 rw = 0u, rh = 0u;
+            renderActiveViewportForDiagnostics(diagTargets, rw, rh);
+            const std::vector<u8> rgba = renderer.readbackColorRgbaSync(diagTargets);
+            diagTargets.destroy(dx12);
+
+            std::ostringstream oss, colsOss;
+            oss << "{\"available\":true,\"width\":" << rw << ",\"height\":" << rh << ",\"pixels\":[";
+            colsOss << "[";
+            u32 nonBg = 0u;
+            for (size_t i = 0; i < pts.size(); ++i) {
+                if (i > 0) { oss << ","; colsOss << ","; }
+                const u32 px = (rw > 0u) ? std::min(rw - 1u, static_cast<u32>(std::max(0.0, std::floor(pts[i].first)))) : 0u;
+                const u32 py = (rh > 0u) ? std::min(rh - 1u, static_cast<u32>(std::max(0.0, std::floor(pts[i].second)))) : 0u;
+                const size_t off = (static_cast<size_t>(py) * rw + px) * 4u;
+                u32 r8 = 0, g8 = 0, b8 = 0, a8 = 255;
+                if (off + 3u < rgba.size()) {
+                    r8 = rgba[off + 0]; g8 = rgba[off + 1]; b8 = rgba[off + 2]; a8 = rgba[off + 3];
+                }
+                if (std::abs(static_cast<int>(r8) - 24) > 3 || std::abs(static_cast<int>(g8) - 24) > 3 || std::abs(static_cast<int>(b8) - 24) > 3) {
+                    ++nonBg;
+                }
+                oss << "{\"x\":" << px << ",\"y\":" << py << ",\"rgba\":[" << r8 << "," << g8 << "," << b8 << "," << a8 << "]}";
+                colsOss << "[" << r8 << "," << g8 << "," << b8 << "," << a8 << "]";
+            }
+            colsOss << "]";
+            oss << "],\"colors\":" << colsOss.str() << ",\"nonBackgroundPixels\":" << nonBg << "}";
+            return {true, oss.str()};
+        });
+
+    cmdBus.registerCommand({"diagnostics.frame", "Render N live DX12 frames and report distinct per-frame CPU/GPU timings and scene stats",
+        {{"frames", editor::ArgType::Int, false}}},
+        [&](const editor::CommandArgs& args) -> editor::CommandResult {
+            const auto* nFramesP = editor::CommandBus::getArg<i64>(args, "frames");
+            const i64 nFrames = nFramesP ? std::clamp<i64>(*nFramesP, 1, 64) : 1;
+            render::ViewportTargets diagTargets;
+            u32 rw = 0u, rh = 0u;
+            std::ostringstream framesOss;
+            framesOss << "[";
+            for (i64 fi = 0; fi < nFrames; ++fi) {
+                if (fi > 0) framesOss << ",";
+                f64 cpuMs = 0.0, gpuMs = 0.0;
+                renderActiveViewportForDiagnostics(diagTargets, rw, rh, &cpuMs, &gpuMs);
+                framesOss << "{\"id\":" << (aiDiagFrameSeq++) << ",\"cpuMs\":" << cpuMs << ",\"gpuMs\":" << gpuMs << "}";
+            }
+            framesOss << "]";
+            diagTargets.destroy(dx12);
+            auto base = cmdBus.dispatch("diagnostics.scene", {});
+            if (!base.ok || base.message.empty() || base.message.back() != '}') return base;
+            base.message = base.message.substr(0, base.message.size() - 1u) + ",\"frames\":" + framesOss.str() + "}";
+            return base;
         });
 
     // Initial scene boot BEFORE --ai-pipe / --ai-script so CLI automation sees --open / --merge / EXE Player documents!
@@ -5863,7 +6172,7 @@ int main(int argc, char** argv) {
     else if (initialWireOnly) uiState.shadingMode = render::ShadingMode::Wireframe;
     else if (initialSolid)    uiState.shadingMode = render::ShadingMode::Solid;
     else                      uiState.shadingMode = panes[0].shadingMode;
-    if (hasCliShadeBoot || (openFilePath.empty() && !exePlayerMode)) {
+    if (hasCliShadeBoot) {
         for (auto& p : panes) p.shadingMode = uiState.shadingMode;
     }
     uiState.enableHiZ     = true;

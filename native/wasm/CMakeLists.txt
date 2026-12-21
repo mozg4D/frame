@@ -220,6 +220,12 @@ set(CORE_IO_EXPORTS
     _frame_wasm_poly_close_hole
     _frame_wasm_poly_bridge
     _frame_wasm_poly_line_cut
+    _frame_wasm_poly_extrude_faces
+    _frame_wasm_poly_extrude_edges
+    _frame_wasm_poly_duplicate_faces
+    _frame_wasm_poly_auto_weld
+    _frame_wasm_poly_connect
+    _frame_wasm_poly_crease_normals
     _frame_wasm_surface_sample_areas
     _frame_wasm_surface_sample_points
     _frame_wasm_surface_sample_points_range

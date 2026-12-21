@@ -319,6 +319,39 @@ const char* argTypeName(ArgType t) {
     }
 }
 
+const char* jsonSchemaTypeName(ArgType t) {
+    switch (t) {
+    case ArgType::Bool:           return "boolean";
+    case ArgType::Int:
+    case ArgType::UInt32:         return "integer";
+    case ArgType::Double:         return "number";
+    case ArgType::String:
+    case ArgType::EntityId:       return "string";
+    case ArgType::Vec3d:
+    case ArgType::Mat4d:
+    case ArgType::EntityList:     return "array";
+    case ArgType::Material:       return "object";
+    default:                      return nullptr;
+    }
+}
+
+bool isReadOnlyToolName(std::string_view name) {
+    if (name.starts_with("diagnostics.") || name.starts_with("measure.")) return true;
+    return name == "app.describe" || name == "scene.catalogue" || name == "scene.inspect" ||
+           name == "scene.file" || name == "scene.file.changes" || name == "scene.file.wait" ||
+           name == "scene.export.read" || name == "scene.share" || name == "mesh.inspect" ||
+           name == "spline.inspect" || name == "material.list" || name == "material.inspect" ||
+           name == "uv.inspect" || name == "animation.inspect" || name == "animation.sampleTransforms" ||
+           name == "view.pick" || name == "view.project" || name == "view.windows" ||
+           name == "render.inspect" || name == "render.pixels" || name == "docs.get" ||
+           name == "docs.inspect" || name == "docs.search" || name == "plugins.list" ||
+           name == "plugins.describe" || name == "authorData.list" || name == "authorData.get" ||
+           name == "authorData.inspect" || name == "programs.describe" || name == "programs.status" ||
+           name == "programs.job" || name == "fields.list" || name == "fields.read" ||
+           name == "instance.files" || name == "collab.describe" || name == "collab.events" ||
+           name == "collab.session.inspect" || name == "collab.request.status" || name == "collab.claim.list";
+}
+
 bool coerceJsonToArg(const JsonVal& jv, ArgType expected, const SceneStore& scene, CommandArg& out) {
     auto resolveEntity = [&](const JsonVal& v, EntityId& outId) -> bool {
         if (v.kind == JsonVal::Kind::Null) {
@@ -862,14 +895,34 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
 
     if (op == "listTools") {
         std::ostringstream oss;
-        oss << "{\"ok\":true,\"tools\":[";
+        oss << "{\"ok\":true,\"version\":\"1.3.0\",\"tools\":[";
         const auto list = bus.schemas();
         for (size_t i = 0; i < list.size(); ++i) {
             if (i > 0) oss << ",";
             const CommandSchema* s = list[i];
             oss << "{\"name\":" << jsonEscape(s->name)
                 << ",\"description\":" << jsonEscape(s->description)
-                << ",\"params\":[";
+                << ",\"annotations\":{\"readOnlyHint\":" << (isReadOnlyToolName(s->name) ? "true" : "false") << "}"
+                << ",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{";
+            bool firstReq = true;
+            std::ostringstream reqOss;
+            for (size_t pi = 0; pi < s->params.size(); ++pi) {
+                if (pi > 0) oss << ",";
+                const auto& p = s->params[pi];
+                oss << jsonEscape(p.name) << ":{";
+                if (const char* jst = jsonSchemaTypeName(p.type)) {
+                    oss << "\"type\":" << jsonEscape(jst);
+                }
+                oss << "}";
+                if (p.required) {
+                    if (!firstReq) reqOss << ",";
+                    firstReq = false;
+                    reqOss << jsonEscape(p.name);
+                }
+            }
+            oss << "}";
+            if (!firstReq) oss << ",\"required\":[" << reqOss.str() << "]";
+            oss << "},\"params\":[";
             for (size_t pi = 0; pi < s->params.size(); ++pi) {
                 if (pi > 0) oss << ",";
                 const auto& p = s->params[pi];

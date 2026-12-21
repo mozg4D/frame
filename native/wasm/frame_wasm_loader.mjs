@@ -978,6 +978,7 @@ export async function loadFrameWasm(wasmSource) {
                 }
                 return out;
             };
+            if (d.op === 'connect') return api.connectMeshes(d.parts);
             const posF32 = d.vertices instanceof Float32Array ? d.vertices : Float32Array.from(d.vertices);
             const idxU32 = d.indices instanceof Uint32Array ? d.indices : Uint32Array.from(d.indices);
             const uvF32 = d.uv ? (d.uv instanceof Float32Array ? d.uv : Float32Array.from(d.uv)) : null;
@@ -1155,12 +1156,162 @@ export async function loadFrameWasm(wasmSource) {
                         cf?.length ? allocTemp(cf) : 0, cf ? cf.length : 0,
                         ce?.length ? allocTemp(ce) : 0, ce ? (ce.length >>> 1) : 0));
                 }
+                if (d.op === 'extrudeFaces') {
+                    const fArr = Uint32Array.from((d.faces || []).filter(x => Number.isInteger(x) && x >= 0));
+                    const hasOff = Array.isArray(d.offset) && d.offset.length === 3 ? 1 : 0;
+                    const pOff = hasOff ? allocTemp(Float64Array.from(d.offset)) : 0;
+                    return takePolyEdit(ex.frame_wasm_poly_extrude_faces(
+                        pPos, vCount, pIdx, idxU32.length >>> 0, pUv, uvF32 ? uvF32.length >>> 0 : 0,
+                        fArr.length ? allocTemp(fArr) : 0, fArr.length >>> 0,
+                        d.distance ?? 0.25, hasOff, pOff));
+                }
+                if (d.op === 'extrudeEdges') {
+                    const eArr = d.edges?.length ? packEdges(d.edges) : new Uint32Array(0);
+                    const pOff = d.offset ? allocTemp(Float64Array.from(d.offset)) : 0;
+                    const pFH = ex.frame_wasm_alloc(4);
+                    extraAllocs.push(pFH);
+                    dv().setUint32(pFH, 0, true);
+                    const res = takePolyEdit(ex.frame_wasm_poly_extrude_edges(
+                        pPos, vCount, pIdx, idxU32.length >>> 0, pUv, uvF32 ? uvF32.length >>> 0 : 0,
+                        eArr.length ? allocTemp(eArr) : 0, (eArr.length >>> 1), pOff, pFH));
+                    const fh = dv().getUint32(pFH, true);
+                    if (fh) {
+                        const rawF = takeBytesHandle(fh);
+                        const u = new Uint32Array(rawF.buffer, rawF.byteOffset, rawF.byteLength >>> 2);
+                        const fmt = (a, b) => a < b ? a + ':' + b : b + ':' + a;
+                        res.frontierEdges = [];
+                        for (let i = 0; i + 1 < u.length; i += 2) res.frontierEdges.push(fmt(u[i], u[i + 1]));
+                    } else {
+                        res.frontierEdges = [];
+                    }
+                    return res;
+                }
+                if (d.op === 'duplicateFaces') {
+                    const fArr = Uint32Array.from((d.faces || []).filter(x => Number.isInteger(x) && x >= 0));
+                    const res = takePolyEdit(ex.frame_wasm_poly_duplicate_faces(
+                        pPos, vCount, pIdx, idxU32.length >>> 0, pUv, uvF32 ? uvF32.length >>> 0 : 0,
+                        fArr.length ? allocTemp(fArr) : 0, fArr.length >>> 0));
+                    const added = Math.max(0, res.triangleCount - triCount);
+                    res.newFaces = Array.from({ length: added }, (_, i) => triCount + i);
+                    return res;
+                }
+                if (d.op === 'autoWeld') {
+                    const mv = (d.movedVertex ?? d.vertex ?? 0) >>> 0;
+                    const tol = d.tolerance ?? -1.0;
+                    const h = ex.frame_wasm_poly_auto_weld(
+                        pPos, vCount, pIdx, idxU32.length >>> 0, pUv, uvF32 ? uvF32.length >>> 0 : 0,
+                        mv, tol);
+                    if (!h) throw new Error(lastError());
+                    const hp = ex.frame_wasm_poly_edit_header(h);
+                    const unchanged = hp ? ((dv().getUint32(hp + 8, true) & 1) !== 0) : false;
+                    const res = takePolyEdit(h);
+                    res.unchanged = unchanged;
+                    res.weldedVertex = res.createdVertex ?? -1;
+                    return res;
+                }
+                if (d.op === 'creaseNormals') {
+                    const angle = d.angle ?? (d.creaseCos !== undefined ? Math.acos(Math.max(-1, Math.min(1, d.creaseCos))) * 180 / Math.PI : 44);
+                    const raw = takeBytesHandle(ex.frame_wasm_poly_crease_normals(
+                        pPos, vCount, pIdx, idxU32.length >>> 0, angle));
+                    const v = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+                    const ov = v.getUint32(0, true), ot = v.getUint32(4, true);
+                    const pOff = raw.byteOffset + 8, nOff = pOff + ov * 12, iOff = nOff + ov * 12;
+                    return {
+                        vertexCount: ov,
+                        triangleCount: ot,
+                        positions: new Float32Array(raw.buffer, pOff, ov * 3).slice(),
+                        normals: new Float32Array(raw.buffer, nOff, ov * 3).slice(),
+                        indices: new Uint32Array(raw.buffer, iOff, ot * 3).slice(),
+                        creaseCos: Math.cos(angle * Math.PI / 180)
+                    };
+                }
                 throw new Error('Unknown polygon operation');
             } finally {
                 for (const ptr of extraAllocs) ex.frame_wasm_free(ptr);
                 if (pUv) ex.frame_wasm_free(pUv);
                 ex.frame_wasm_free(pIdx);
                 ex.frame_wasm_free(pPos);
+            }
+        },
+
+        connectMeshes(parts) {
+            if (!Array.isArray(parts) || !parts.length) throw new Error('No meshes to connect');
+            const allocs = [];
+            const allocTemp = (arr) => { const ptr = allocBytes(arr); allocs.push(ptr); return ptr; };
+            const desc = new Uint32Array(parts.length * 14);
+            let anyUv = false;
+            try {
+                for (let i = 0; i < parts.length; ++i) {
+                    const p = parts[i], o = i * 14;
+                    const pos = p.vertices instanceof Float32Array ? p.vertices : Float32Array.from(p.vertices || []);
+                    const idx = p.indices instanceof Uint32Array ? p.indices : Uint32Array.from(p.indices || []);
+                    const uv = p.uv ? (p.uv instanceof Float32Array ? p.uv : Float32Array.from(p.uv)) : null;
+                    if (uv && uv.length) anyUv = true;
+                    const mat = p.matIds ? (p.matIds instanceof Uint32Array ? p.matIds : Uint32Array.from(p.matIds)) : null;
+                    const ef = p.edgeFlags ? (p.edgeFlags instanceof Uint8Array ? p.edgeFlags : Uint8Array.from(p.edgeFlags)) : null;
+                    const ci = p.cellIds ? (p.cellIds instanceof Uint32Array ? p.cellIds : Uint32Array.from(p.cellIds)) : null;
+                    const mx = p.matrix ? (p.matrix instanceof Float64Array ? p.matrix : Float64Array.from(p.matrix)) : null;
+                    desc[o + 0] = pos.length ? allocTemp(pos) : 0;
+                    desc[o + 1] = (pos.length / 3) >>> 0;
+                    desc[o + 2] = idx.length ? allocTemp(idx) : 0;
+                    desc[o + 3] = idx.length >>> 0;
+                    desc[o + 4] = uv?.length ? allocTemp(uv) : 0;
+                    desc[o + 5] = uv ? uv.length >>> 0 : 0;
+                    desc[o + 6] = mat?.length ? allocTemp(mat) : 0;
+                    desc[o + 7] = mat ? mat.length >>> 0 : 0;
+                    desc[o + 8] = (p.baseMaterialId ?? 0xffffffff) >>> 0;
+                    desc[o + 9] = ef?.length ? allocTemp(ef) : 0;
+                    desc[o + 10] = ef ? ef.length >>> 0 : 0;
+                    desc[o + 11] = ci?.length ? allocTemp(ci) : 0;
+                    desc[o + 12] = ci ? ci.length >>> 0 : 0;
+                    desc[o + 13] = mx?.length === 16 ? allocTemp(mx) : 0;
+                }
+                const pDesc = allocTemp(desc);
+                const pMetaH = ex.frame_wasm_alloc(4);
+                allocs.push(pMetaH);
+                dv().setUint32(pMetaH, 0, true);
+                const h = ex.frame_wasm_poly_connect(pDesc, parts.length >>> 0, pMetaH);
+                if (!h) throw new Error(lastError());
+                let out;
+                try {
+                    const hp = ex.frame_wasm_poly_edit_header(h);
+                    const view = dv();
+                    const vc = view.getUint32(hp + 0, true), tc = view.getUint32(hp + 4, true);
+                    const vp = view.getUint32(hp + 16, true), ip = view.getUint32(hp + 20, true);
+                    const up = view.getUint32(hp + 24, true), sp = view.getUint32(hp + 28, true);
+                    out = {
+                        vertices: vp && vc ? new Float32Array(mem.buffer, vp, vc * 3).slice() : new Float32Array(0),
+                        indices: ip && tc ? new Uint32Array(mem.buffer, ip, tc * 3).slice() : new Uint32Array(0),
+                        uv: anyUv ? (up && tc ? new Float32Array(mem.buffer, up, tc * 6).slice() : new Float32Array(0)) : null,
+                        sourceFaces: sp && tc ? new Int32Array(mem.buffer, sp, tc).slice() : new Int32Array(tc),
+                        vertexCount: vc,
+                        triangleCount: tc,
+                        nativeExact: true,
+                    };
+                } finally {
+                    ex.frame_wasm_poly_edit_free(h);
+                }
+                const mh = dv().getUint32(pMetaH, true);
+                if (mh) {
+                    const raw = takeBytesHandle(mh);
+                    const mv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+                    const fl = mv.getUint32(0, true), palN = mv.getUint32(4, true), tmN = mv.getUint32(8, true), teN = mv.getUint32(12, true), tcN = mv.getUint32(16, true);
+                    let off = raw.byteOffset + 20;
+                    out.hasAnyUv = (fl & 1) !== 0;
+                    out.hasMultiMat = (fl & 2) !== 0;
+                    out.hasAnyEdgeFlags = (fl & 4) !== 0;
+                    out.hasAnyCellIds = (fl & 8) !== 0;
+                    out.materialPalette = palN ? new Uint32Array(raw.buffer, off, palN).slice() : new Uint32Array(0);
+                    off += palN * 4;
+                    out.triMaterialIds = tmN ? new Uint16Array(raw.buffer, off, tmN).slice() : new Uint16Array(0);
+                    off += ((tmN * 2 + 3) & ~3);
+                    out.triEdgeFlags = teN ? new Uint8Array(raw.buffer, off, teN).slice() : new Uint8Array(0);
+                    off += ((teN + 3) & ~3);
+                    out.triCellIds = tcN ? new Uint32Array(raw.buffer, off, tcN).slice() : new Uint32Array(0);
+                }
+                return out;
+            } finally {
+                for (const ptr of allocs) ex.frame_wasm_free(ptr);
             }
         },
 

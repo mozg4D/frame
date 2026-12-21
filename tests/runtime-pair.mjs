@@ -1391,6 +1391,60 @@ try {
     assert.ok(a3a2.splineAuthorOps > b3a2.splineAuthorOps, `splineAuthorOps did not increment (${b3a2.splineAuthorOps} -> ${a3a2.splineAuthorOps})`);
     console.log(`PASS Phase 3a-2 pair (soft handle ${wSe.handleLen.toFixed(2)}/${nSe.handleLen.toFixed(2)}, delete dissolve 4->${wSe.verts}/${nSe.verts}v) + WASM stats (splineAuthorOps +${a3a2.splineAuthorOps - b3a2.splineAuthorOps})`);
   }
+  // Phase 3b: Paired WebGPU PWA vs DX12 EXE Auto-Weld, 2D Spline Boolean, In-place ToSplinePatch Undo, & 4-View Shading HASH
+  {
+    // 1. Single-vertex Move auto-weld + Undo/Redo parity
+    const runMeshWeld = async (call) => {
+      await call('scene.new');
+      const m = await call('mesh.create', {
+        vertices: [-50,-50,0, 0,-50,0, -50,0,0, 50,0,0, 100,0,0, 50,50,0],
+        indices: [0,1,2, 3,4,5],
+      });
+      const before = await call('diagnostics.mesh', { id: m.hash, geometry: true });
+      await call('scene.select', { ids: [m.hash], mode: 'vertex', components: [2] });
+      await call('transform.set', { channel: 'position', axis: 0, value: 50, coordinates: 'world' });
+      const after = await call('diagnostics.mesh', { id: m.hash, geometry: true });
+      await call('edit.history', { action: 'undo' });
+      const undone = await call('diagnostics.mesh', { id: m.hash, geometry: true });
+      return { beforeV: before.vertices, afterV: after.vertices, undoneExact: undone.positionsSHA256 === before.positionsSHA256 && undone.indicesSHA256 === before.indicesSHA256 };
+    };
+    const [wW, nW] = await Promise.all([runMeshWeld(web), runMeshWeld(native)]);
+    assert.equal(wW.afterV, 5, 'PWA single-vertex weld -> 5 vertices');
+    assert.equal(nW.afterV, 5, 'EXE single-vertex weld -> 5 vertices');
+    assert.ok(wW.undoneExact && nW.undoneExact, 'weld Undo restores exact arrays on both hosts');
+
+    // 2. 2D Planar Spline Boolean (union/subtract/intersect) + To Editable parity
+    const runSplineBool = async (call) => {
+      await call('scene.new');
+      const a = await call('scene.create', { type: 'circle' });
+      const b = await call('scene.create', { type: 'circle' });
+      await call('scene.select', { ids: [b.hash] });
+      await call('transform.set', { channel: 'position', axis: 0, value: 50, coordinates: 'world' });
+      const sb = await call('scene.create', { type: 'boolean', inputs: [a.hash, b.hash], params: { op: 'subtract' } });
+      const segs = sb.spline?.segments ?? 0;
+      const ed = await call('scene.convert', { id: sb.hash });
+      return { segs, edType: ed.type, edSegs: ed.spline?.segments ?? 0 };
+    };
+    const [wSB, nSB] = await Promise.all([runSplineBool(web), runSplineBool(native)]);
+    assert.ok(wSB.segs > 2 && nSB.segs > 2, `Spline Boolean segments: PWA=${wSB.segs} EXE=${nSB.segs}`);
+    assert.equal(wSB.edType, 'spline', 'PWA spline Boolean converts to spline');
+    assert.equal(nSB.edType, 'spline', 'EXE spline Boolean converts to spline');
+    assert.equal(wSB.edSegs, wSB.segs, 'PWA spline Boolean convert preserves segments');
+    assert.equal(nSB.edSegs, nSB.segs, 'EXE spline Boolean convert preserves segments');
+
+    // 3. 4-view independent shadings HASH cross-host round-trip (PWA -> EXE and EXE -> PWA)
+    const targetModes = ['wireframe', 'solid', 'solid-wire', 'isoparms'];
+    for (const [src, dst, label] of [[web, native, 'PWA->EXE'], [native, web, 'EXE->PWA']]) {
+      await src('scene.new');
+      for (let vi = 0; vi < 4; vi++) await src('view.set', { index: vi, shading: targetModes[vi] });
+      const saved = await src('scene.export', { includeData: true });
+      await dst('scene.new');
+      await dst('scene.open', { name: 'views-3b.hash', base64: saved.base64 });
+      const insp = await dst('scene.inspect');
+      assert.deepEqual(insp.view.shadings, targetModes, `${label} 4-view shadings HASH round-trip`);
+    }
+    console.log(`PASS Phase 3b pair (mesh weld 6->${wW.afterV}/${nW.afterV}v, spline boolean subtract ${wSB.segs}/${nSB.segs} segs, 4-view shadings HASH PWA<->EXE)`);
+  }
   await checkStaleCore(session);
   if(process.argv.includes('--large-cloner')) {
     console.log('Checking 250500 placements including the last four');

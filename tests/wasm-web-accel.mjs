@@ -2911,6 +2911,91 @@ async function main() {
             results.push({ name: 'Phase 3a-2 Spline/Surface/Acc', jsMs: wasmMs3a2, wasmMs: wasmMs3a2 });
         }
 
+        // =========================================================================
+        // 28. Phase 3b: Unified Polygon Ops (extrudeFaces/Edges, duplicateFaces, autoWeld, connect, creaseNormals)
+        // =========================================================================
+        {
+            const t0 = performance.now();
+            const quadV = new Float32Array([0,0,0, 10,0,0, 10,10,0, 0,10,0]);
+            const quadI = new Uint32Array([0,1,2, 0,2,3]);
+            const quadUv = new Float32Array([0,0, 1,0, 1,1, 0,0, 1,1, 0,1]);
+
+            // 1. extrudeFaces (perimeter-only walls: 2 cap tris + 4 perimeter edges * 2 = 10 tris, 0 interior walls!)
+            const ef = core.polygonKernel({ op: 'extrudeFaces', vertices: quadV, indices: quadI, uv: quadUv, faces: [0, 1], offset: [0, 0, 5] });
+            assert.ok(ef && ef.nativeExact, 'extrudeFaces nativeExact');
+            assert.equal(ef.indices.length / 3, 10, 'extrudeFaces builds 2 caps + 8 perimeter wall tris (no interior wall)');
+            assert.equal(ef.uv.length, ef.indices.length * 2, 'extrudeFaces preserves per-corner UV count');
+
+            // 2. extrudeEdges (1 edge -> +2 tris, 1 frontier edge)
+            const ee = core.polygonKernel({ op: 'extrudeEdges', vertices: quadV, indices: quadI, uv: quadUv, edges: ['0:1'], offset: [0, -5, 0] });
+            assert.ok(ee && ee.nativeExact, 'extrudeEdges nativeExact');
+            assert.equal(ee.indices.length / 3, 4, 'extrudeEdges adds 2 triangles');
+            assert.equal(ee.frontierEdges.length, 1, 'extrudeEdges returns 1 frontier edge');
+
+            // 3. duplicateFaces (copy face 0 -> 3 tris total, 1 copied cap face)
+            const df = core.polygonKernel({ op: 'duplicateFaces', vertices: quadV, indices: quadI, uv: quadUv, faces: [0] });
+            assert.ok(df && df.nativeExact, 'duplicateFaces nativeExact');
+            assert.equal(df.indices.length / 3, 3, 'duplicateFaces adds 1 copied triangle');
+            assert.equal(df.newFaces.length, 1, 'duplicateFaces reports 1 new face');
+
+            // 4. autoWeld (bowtie: move vertex 2 to coincide with vertex 3 -> welds 6 verts -> 5 verts)
+            const weldV = new Float32Array([-50,-50,0, 0,-50,0, 50,0,0, 50,0,0, 100,0,0, 50,50,0]);
+            const weldI = new Uint32Array([0,1,2, 3,4,5]);
+            const aw = core.polygonKernel({ op: 'autoWeld', vertices: weldV, indices: weldI, vertex: 2, tolerance: 0.1 });
+            assert.ok(aw && !aw.unchanged, 'autoWeld changed');
+            assert.equal(aw.vertices.length / 3, 5, 'autoWeld reduces logical vertex count 6->5');
+            assert.equal(aw.indices.length / 3, 2, 'autoWeld retains 2 non-degenerate triangles');
+
+            // 5. connectMeshes (reflected det<0 matrix swaps winding & triEdgeFlags bit1<->bit2!)
+            const partA = {
+                vertices: new Float32Array([0,0,0, 10,0,0, 0,10,0]),
+                indices: new Uint32Array([0,1,2]),
+                uv: new Float32Array([0,0, 1,0, 0,1]),
+                edgeFlags: new Uint8Array([0x2]), // bit1 set
+                baseMaterialId: 1,
+                matrix: [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1],
+            };
+            const partB = {
+                vertices: new Float32Array([0,0,0, 10,0,0, 0,10,0]),
+                indices: new Uint32Array([0,1,2]),
+                uv: new Float32Array([0,0, 1,0, 0,1]),
+                edgeFlags: new Uint8Array([0x2]), // bit1 -> must swap to bit2 (0x4) under reflection!
+                baseMaterialId: 2,
+                matrix: [-1,0,0,0, 0,1,0,0, 0,0,1,0, 20,0,0,1], // det = -1 reflection!
+            };
+            const cm = core.polygonKernel({ op: 'connect', parts: [partA, partB] });
+            assert.ok(cm && cm.nativeExact, 'connect succeeded');
+            assert.equal(cm.indices.length / 3, 2, 'connect merges 2 triangles');
+            assert.equal(cm.triEdgeFlags[0], 0x2, 'connect keeps unreflected triEdgeFlags bit1');
+            assert.equal(cm.triEdgeFlags[1], 0x4, 'connect swaps reflected triEdgeFlags bit1<->bit2');
+            assert.equal(cm.materialPalette.length, 2, 'connect builds 2-entry material palette');
+            // Reflected triangle winding check: normal should still point +Z
+            const b0 = cm.indices[3] * 3, b1 = cm.indices[4] * 3, b2 = cm.indices[5] * 3;
+            const e1x = cm.vertices[b1] - cm.vertices[b0], e1y = cm.vertices[b1 + 1] - cm.vertices[b0 + 1];
+            const e2x = cm.vertices[b2] - cm.vertices[b0], e2y = cm.vertices[b2 + 1] - cm.vertices[b0 + 1];
+            assert.ok(e1x * e2y - e1y * e2x > 0, 'connect flips reflected triangle winding to preserve outward +Z normal');
+
+            // 6. creaseNormals strictly > 44 deg hard
+            for (const deg of [43.9, 44.1]) {
+                const rad = deg * Math.PI / 180;
+                const cn = core.polygonKernel({
+                    op: 'creaseNormals',
+                    vertices: new Float32Array([0,-30,0, 0,30,0, -60,0,0, 60*Math.cos(rad),0,60*Math.sin(rad)]),
+                    indices: new Uint32Array([0,1,2, 1,0,3]),
+                    angle: 44,
+                });
+                assert.equal(cn.positions.length / 3, deg > 44 ? 6 : 4, `creaseNormals split at ${deg} deg`);
+                assert.equal(cn.normals.length, cn.positions.length, `creaseNormals normal length at ${deg} deg`);
+            }
+
+            // Browser loader wrapper parity check
+            const browserCore = await loadActualBrowserFrameWasmCore();
+            const bCn = browserCore.polygonKernel({ op: 'extrudeFaces', vertices: quadV, indices: quadI, faces: [0, 1], offset: [0, 0, 5] });
+            assert.equal(bCn.indices.length / 3, 10, 'browserCore.polygonKernel extrudeFaces parity');
+            const wasmMs3b = performance.now() - t0;
+            results.push({ name: 'Phase 3b Unified Polygon Ops', jsMs: wasmMs3b, wasmMs: wasmMs3b });
+        }
+
         const memImg8 = new Uint8Array(8 * 8 * 4).fill(200);
         const memCubeCage = core.paramSolidCage('cube', { 'size x': 20, 'size y': 20, 'size z': 20 }, false).data;
         const memCubeRes = core.resolveCage(memCubeCage);
@@ -3026,6 +3111,12 @@ async function main() {
                 core.splineSetSegmentsAsSequence(memPlanarSq, Object.keys(memPlanarSq.segments));
                 core.splineResolveTopology(memPlanarSq);
                 core.splineValidate(memPlanarSq);
+                core.polygonKernel({ op: 'extrudeFaces', vertices: box.positions, indices: box.indices, faces: [0, 1], offset: [0, 0, 2] });
+                core.polygonKernel({ op: 'extrudeEdges', vertices: box.positions, indices: box.indices, edges: ['0:1'], offset: [0, 2, 0] });
+                core.polygonKernel({ op: 'duplicateFaces', vertices: box.positions, indices: box.indices, faces: [0], offset: [0, 0, 2] });
+                core.polygonKernel({ op: 'autoWeld', vertices: new Float32Array([0,0,0, 10,0,0, 10,0,0, 10,10,0]), indices: new Uint32Array([0,1,3, 2,3,1]), vertex: 2, tolerance: 0.1, movedAliases: [2] });
+                core.polygonKernel({ op: 'connect', parts: [{ vertices: box.positions, indices: box.indices, matrix: [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1] }] });
+                core.polygonKernel({ op: 'creaseNormals', vertices: box.positions, indices: box.indices, angle: 44 });
             }
         };
         for (let i = 0; i < 5; i++) runAllOnce();

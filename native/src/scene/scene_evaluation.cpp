@@ -1,6 +1,9 @@
 #include "scene_store_internal.hpp"
+#include "geometry/boolean_kernel.hpp"
 #include "geometry/cage_resolver.hpp"
 #include "geometry/spline_generators.hpp"
+#include "geometry/spline_outline_cage.hpp"
+#include "geometry/spline_sampling.hpp"
 
 #include <span>
 
@@ -434,6 +437,32 @@ void SceneStore::collectSplineCagesInGenSpace(EntityId genId, EntityId childId,
 bool SceneStore::buildGeneratorCage(EntityId owner, ProfileSurface& out, ProfilePurpose purpose) const {
     if (!isAlive(owner)) return false;
     const u32 slot = handles_.toDense(owner);
+    if (kinds_[slot] == EntityKind::SplinePatch) {
+        std::vector<SplineCageData> cages;
+        if (const SplineNodeData* ownSd = splineData(owner); ownSd && !ownSd->cage.vertices.empty()) {
+            cages.push_back(ownSd->cage);
+        }
+        for (EntityId child : childrenOf(owner)) {
+            const size_t before = cages.size();
+            collectSplineCagesInGenSpace(owner, child, cages);
+            if (cages.size() != before) out.consumed.push_back(child);
+        }
+        if (cages.empty()) return false;
+        out.cage = (cages.size() == 1u) ? std::move(cages[0]) : spline_generators::mergeSplineCages(cages);
+        return !out.cage.vertices.empty();
+    }
+    if (kinds_[slot] == EntityKind::ParamSolid) {
+        if (const auto* pd = paramSolidDesc(owner)) {
+            return parametric::generateParamSolidCage(*pd, out.cage);
+        }
+        return false;
+    }
+    if (kinds_[slot] == EntityKind::ParamSpline) {
+        if (const auto* ps = paramSplineDesc(owner)) {
+            return parametric::generateParamSpline(*ps, out.cage);
+        }
+        return false;
+    }
     spline_generators::CageGenerator gen{};
     if (const auto* ep = extrudeParams(owner)) {
         gen.type = SplineShapeType::Extrude;
@@ -574,6 +603,17 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
         return true;
     };
 
+    auto countDistinctCells = [](const CanonicalMesh& m, const SplineCageData& cg) -> u32 {
+        if (!m.triCellIds.empty()) {
+            std::unordered_set<u32> seen;
+            for (u32 cid : m.triCellIds) {
+                if (cid != kInvalidU32) seen.insert(cid);
+            }
+            if (!seen.empty()) return static_cast<u32>(seen.size());
+        }
+        return static_cast<u32>(cg.sourceCells.size());
+    };
+
     const u32 n = count();
 
     auto evaluateSplinePatchEntity = [&](u32 i, EntityId id) {
@@ -588,6 +628,11 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                 opts.autoLod  = sd->autoLod;
                 opts.lodScale = sd->autoLod ? sd->runtimeLodScale : 1.0f;
                 if (evalPatch(sd->cage, opts, cm)) {
+                    resolvedSplineSummaries_[id.raw] = {
+                        static_cast<u32>(sd->cage.vertices.size()),
+                        static_cast<u32>(sd->cage.segments.size()),
+                        countDistinctCells(cm, sd->cage)
+                    };
                     cm.name = names_[i];
                     cm.hasAuthoredUv = false;
                     assignGeneratedMesh(id, std::move(cm));
@@ -615,6 +660,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                 collectSplineCagesInGenSpace(id, child, cages);
             }
             if (cages.empty()) {
+                resolvedSplineSummaries_.erase(id.raw);
                 clearGeneratedMesh(id);
             } else {
                 // Match index.html mergeData(list, patch=true): resolve each independent source cage
@@ -662,6 +708,11 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                 }
                 CanonicalMesh result{};
                 if (evalPatch(evalCage, opts, result) && !result.indices.empty()) {
+                    resolvedSplineSummaries_[id.raw] = {
+                        static_cast<u32>(evalCage.vertices.size()),
+                        static_cast<u32>(evalCage.segments.size()),
+                        countDistinctCells(result, evalCage)
+                    };
                     result.name = names_[i];
                     result.hasAuthoredUv = (opts.patchUV != nullptr);
                     if (sp && sp->hasCustomUvProjection) {
@@ -670,6 +721,11 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                     }
                     assignGeneratedMesh(id, std::move(result));
                 } else {
+                    resolvedSplineSummaries_[id.raw] = {
+                        static_cast<u32>(evalCage.vertices.size()),
+                        static_cast<u32>(evalCage.segments.size()),
+                        static_cast<u32>(evalCage.sourceCells.size())
+                    };
                     clearGeneratedMesh(id);
                 }
             }
@@ -708,10 +764,16 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                 opts.subdiv  = 0u;
                 opts.autoLod = false;
                 if (parametric::generateParamSolidCage(*pd, cage) && evalPatch(cage, opts, cm)) {
+                    resolvedSplineSummaries_[id.raw] = {
+                        static_cast<u32>(cage.vertices.size()),
+                        static_cast<u32>(cage.segments.size()),
+                        countDistinctCells(cm, cage)
+                    };
                     cm.name = names_[i];
                     cm.hasAuthoredUv = false;
                     assignGeneratedMesh(id, std::move(cm));
                 } else {
+                    resolvedSplineSummaries_.erase(id.raw);
                     clearGeneratedMesh(id);
                 }
             }
@@ -720,6 +782,11 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                 SplineNodeData& sd = splineData_[id.raw];
                 if (parametric::generateParamSpline(*ps, sd.cage)) {
                     localSpheres_[i] = spline_edit::computeCageSphere(sd.cage);
+                    resolvedSplineSummaries_[id.raw] = {
+                        static_cast<u32>(sd.cage.vertices.size()),
+                        static_cast<u32>(sd.cage.segments.size()),
+                        static_cast<u32>(sd.cage.sourceCells.size())
+                    };
                 }
             }
         } else if (k == EntityKind::Plant && (flags_[i] & kEntityEnabled)) {
@@ -1047,9 +1114,21 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
 
     const size_t rebuiltBeforePass2 = outRebuiltMeshIndices.size();
 
-    // Pass 2: CSG Boolean (supports nested occurrences!) & Volumetric Unite (SDF Dual Contouring!)
+    // Pass 2: CSG Boolean (bottom-up depth order for nested Booleans + 2D Planar Spline Boolean!) & Volumetric Unite
+    std::vector<u32> pass2Order;
+    pass2Order.reserve(n);
     for (u32 i = 0; i < n; ++i) {
         if ((flags_[i] & kEntityEnabled) == 0) continue;
+        if (kinds_[i] == EntityKind::Boolean || kinds_[i] == EntityKind::Unite) pass2Order.push_back(i);
+    }
+    if (pass2Order.size() > 1u) {
+        if (depthOrderDirty_) rebuildDepthOrder();
+        std::stable_sort(pass2Order.begin(), pass2Order.end(), [&](u32 a, u32 b) {
+            return depths_[a] > depths_[b]; // Deepest nested generators evaluate first!
+        });
+    }
+
+    for (u32 i : pass2Order) {
         const EntityId id = entityIds_[i];
 
         if (kinds_[i] == EntityKind::Boolean) {
@@ -1059,8 +1138,11 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
             struct BranchData {
                 std::vector<mesh_edit::ConnectSource> srcs;
                 u32 baseMat = kInvalidU32;
+                bool isCleanEmpty = false;
             };
             std::vector<BranchData> branches;
+            std::vector<SplineCageData> splineBranches;
+            bool anySolidOperand = false;
             CsgEvalCacheEntry sig{};
             sig.cadGenRev = cadGeneratorRevision_;
             sig.structRev = structureRevision_;
@@ -1069,28 +1151,247 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
             sig.boolOp    = static_cast<u8>(bp->op);
             sig.hadMesh   = (meshIndices_[i] != kInvalidU32);
             for (EntityId child : childrenOf(id)) {
-                std::vector<EvaluatedOccurrence> occs;
-                collectSubtreeMeshes(child, Mat4d::identity(), EntityId::invalid(), kEntityVisible | kEntityEnabled, occs, 0, false, false, true);
-                if (occs.empty()) continue;
-                BranchData bd{};
-                bd.baseMat = occs[0].materialId;
-                bd.srcs.reserve(occs.size());
-                const u32 branchIdx = static_cast<u32>(branches.size());
-                for (const auto& o : occs) {
-                    if (o.meshIndex < meshes.size() && !meshes[o.meshIndex].indices.empty()) {
-                        const Mat4d relW = Mat4d::mulAffine(invGenW, o.world);
-                        bd.srcs.push_back({&meshes[o.meshIndex], relW, o.materialId});
-                        sig.operands.push_back({branchIdx, o.meshIndex, o.materialId, relW});
+                if (!isAlive(child)) continue;
+                const u32 cSlot = handles_.toDense(child);
+                if ((flags_[cSlot] & kEntityEnabled) == 0) continue;
+
+                // Cleanly-empty nested Boolean branch (no mesh, no error): preserve as an empty solid branch!
+                if (kinds_[cSlot] == EntityKind::Boolean) {
+                    if (const auto* cbr = booleanEvalReport(child); cbr && cbr->evaluated && cbr->empty && !cbr->planar) {
+                        BranchData bd{};
+                        bd.isCleanEmpty = true;
+                        branches.push_back(std::move(bd));
+                        anySolidOperand = true;
+                        continue;
                     }
                 }
-                if (!bd.srcs.empty()) branches.push_back(std::move(bd));
+
+                std::vector<EvaluatedOccurrence> occs;
+                collectSubtreeMeshes(child, Mat4d::identity(), EntityId::invalid(), kEntityVisible | kEntityEnabled, occs, 0, false, false, true);
+                if (!occs.empty()) {
+                    BranchData bd{};
+                    bd.baseMat = occs[0].materialId;
+                    bd.srcs.reserve(occs.size());
+                    const u32 branchIdx = static_cast<u32>(branches.size());
+                    for (const auto& o : occs) {
+                        if (o.meshIndex < meshes.size() && !meshes[o.meshIndex].indices.empty()) {
+                            const Mat4d relW = Mat4d::mulAffine(invGenW, o.world);
+                            bd.srcs.push_back({&meshes[o.meshIndex], relW, o.materialId});
+                            sig.operands.push_back({branchIdx, o.meshIndex, o.materialId, relW});
+                        }
+                    }
+                    if (!bd.srcs.empty()) {
+                        branches.push_back(std::move(bd));
+                        anySolidOperand = true;
+                    }
+                } else {
+                    std::vector<SplineCageData> childCages;
+                    collectSplineCagesInGenSpace(id, child, childCages);
+                    if (!childCages.empty()) {
+                        SplineCageData merged = (childCages.size() == 1u)
+                            ? std::move(childCages[0])
+                            : spline_generators::mergeSplineCages(childCages);
+                        splineBranches.push_back(std::move(merged));
+                    }
+                }
             }
-            if (!genOrStructDirty) {
+            if (!genOrStructDirty && splineBranches.empty()) {
                 if (auto cit = lastCsgEvalCache_.find(id.raw); cit != lastCsgEvalCache_.end() && csgCacheMatches(cit->second, sig)) {
                     continue;
                 }
             }
-            if (branches.size() >= 2) {
+            if (!anySolidOperand && splineBranches.size() >= 2u) {
+                // 2D Planar Spline Boolean via shared C++23 boolean_kernel::evaluatePlanarBoolean!
+                clearGeneratedMesh(id);
+                std::vector<SplineCageData> mmCages;
+                mmCages.reserve(splineBranches.size());
+                f64 minApprox = 10.0;
+                for (const auto& sc : splineBranches) {
+                    SplineCageData mc = sc;
+                    for (auto& v : mc.vertices) v.pos = v.pos * 1000.0;
+                    if (mc.approxAngle > 0.0) minApprox = std::min(minApprox, mc.approxAngle);
+                    for (auto& s : mc.segments) {
+                        s.ha = s.ha * 1000.0; s.hb = s.hb * 1000.0;
+                        if (s.approxAngle && *s.approxAngle > 0.0) minApprox = std::min(minApprox, *s.approxAngle);
+                    }
+                    mmCages.push_back(std::move(mc));
+                }
+                auto runPlanarPair = [&](const SplineCageData& cgA, const SplineCageData& cgB, cad::BooleanOp opKind, SplineCageData& outMm, std::string& errOut) -> bool {
+                    std::vector<std::string> idsA, idsB;
+                    idsA.reserve(cgA.segments.size());
+                    for (size_t si = 0; si < cgA.segments.size(); ++si) idsA.push_back(cgA.segments[si].id.empty() ? ("e" + std::to_string(si)) : cgA.segments[si].id);
+                    idsB.reserve(cgB.segments.size());
+                    for (size_t si = 0; si < cgB.segments.size(); ++si) idsB.push_back(cgB.segments[si].id.empty() ? ("e" + std::to_string(si)) : cgB.segments[si].id);
+                    const auto anA = cgA.segments.empty() ? spline_outline_cage::OutlineAnalysis{true, "", {}, false, {}} : spline_outline_cage::analyzeSplineOutline(cgA, idsA);
+                    const auto anB = cgB.segments.empty() ? spline_outline_cage::OutlineAnalysis{true, "", {}, false, {}} : spline_outline_cage::analyzeSplineOutline(cgB, idsB);
+                    if (!anA.ok || !anB.ok) { errOut = "Spline Boolean needs closed coplanar contours"; return false; }
+                    for (const auto& ch : anA.chains) if (!ch.closed) { errOut = "Spline Boolean needs closed coplanar contours"; return false; }
+                    for (const auto& ch : anB.chains) if (!ch.closed) { errOut = "Spline Boolean needs closed coplanar contours"; return false; }
+
+                    spline_outline_cage::OutlinePlane plane{};
+                    if (anA.hasPlane) plane = anA.plane;
+                    else if (anB.hasPlane) plane = anB.plane;
+                    else { plane.origin = {0, 0, 0}; plane.normal = {0, 1, 0}; plane.u = {1, 0, 0}; plane.v = {0, 0, -1}; }
+                    f64 extent = 1.0;
+                    for (const auto& vt : cgA.vertices) extent = std::max(extent, length(vt.pos - plane.origin));
+                    if (anB.hasPlane && std::abs(dot(plane.normal, anB.plane.normal)) < 1.0 - 1e-7) {
+                        errOut = "Spline Boolean operands must lie in one plane";
+                        return false;
+                    }
+                    for (const auto& vt : cgB.vertices) {
+                        if (std::abs(dot(vt.pos - plane.origin, plane.normal)) > extent * 1e-7) {
+                            errOut = "Spline Boolean operands must lie in one plane";
+                            return false;
+                        }
+                    }
+
+                    auto proj = [&](const Vec3d& p) -> std::array<f64, 2> {
+                        const Vec3d d = p - plane.origin;
+                        return {dot(d, plane.u), dot(d, plane.v)};
+                    };
+                    std::vector<std::vector<std::array<f64, 2>>> contoursA, contoursB;
+                    cad::boolean_kernel::PlanarCurveSource csrc{};
+                    auto addSide = [&](const SplineCageData& cg, const spline_outline_cage::OutlineAnalysis& an, int side, u32 pathBase,
+                                       std::vector<std::vector<std::array<f64, 2>>>& outContours) {
+                        std::unordered_map<std::string, size_t> segMap;
+                        for (size_t si = 0; si < cg.segments.size(); ++si) {
+                            segMap[cg.segments[si].id.empty() ? ("e" + std::to_string(si)) : cg.segments[si].id] = si;
+                        }
+                        for (size_t ci = 0; ci < an.chains.size(); ++ci) {
+                            const auto& chain = an.chains[ci];
+                            const u32 pathId = pathBase + static_cast<u32>(ci);
+                            std::vector<std::array<f64, 2>> pts;
+                            std::vector<cad::boolean_kernel::PlanarEdgeSpan> spans;
+                            u32 piece = 0u;
+                            for (const auto& ce : chain.edges) {
+                                auto it = segMap.find(ce.id);
+                                if (it == segMap.end()) continue;
+                                const auto& seg = cg.segments[it->second];
+                                if (seg.a >= cg.vertices.size() || seg.b >= cg.vertices.size()) continue;
+                                const Vec3d p0 = cg.vertices[seg.a].pos;
+                                const Vec3d p3 = cg.vertices[seg.b].pos;
+                                const Vec3d p1 = p0 + seg.ha;
+                                const Vec3d p2 = p3 + seg.hb;
+                                std::array<Vec3d, 4> cp3 = {p0, p1, p2, p3};
+                                if (ce.reversed) std::reverse(cp3.begin(), cp3.end());
+                                const u32 curveIdx = static_cast<u32>(csrc.curves.size());
+                                cad::boolean_kernel::PlanarCurve pc{};
+                                for (int k = 0; k < 4; ++k) pc.cp[static_cast<size_t>(k)] = proj(cp3[static_cast<size_t>(k)]);
+                                pc.path = pathId;
+                                pc.piece = piece++;
+                                pc.angle = (seg.approxAngle && *seg.approxAngle > 0.0) ? *seg.approxAngle
+                                         : (cg.approxAngle > 0.0 ? cg.approxAngle : 10.0);
+                                pc.soft = seg.soft;
+                                csrc.curves.push_back(pc);
+
+                                std::vector<spline_sampling::SampledCubicPoint> samples;
+                                spline_sampling::sampleCubicSegment(p0, p3, seg.ha, seg.hb, pc.angle, samples);
+                                if (ce.reversed) {
+                                    std::reverse(samples.begin(), samples.end());
+                                    for (auto& sp : samples) sp.t = 1.0 - sp.t;
+                                }
+                                for (size_t j = 0; j + 1u < samples.size(); ++j) {
+                                    pts.push_back(proj(samples[j].position));
+                                    spans.push_back({curveIdx, samples[j].t, samples[j + 1u].t});
+                                }
+                            }
+                            if (pts.size() >= 3u) {
+                                outContours.push_back(std::move(pts));
+                                csrc.edges[static_cast<size_t>(side)].push_back(std::move(spans));
+                            }
+                        }
+                    };
+                    addSide(cgA, anA, 0, 0u, contoursA);
+                    addSide(cgB, anB, 1, static_cast<u32>(anA.chains.size()), contoursB);
+                    const auto bkOp = (opKind == cad::BooleanOp::Union) ? cad::boolean_kernel::Op::Union
+                                    : (opKind == cad::BooleanOp::Intersect ? cad::boolean_kernel::Op::Intersection : cad::boolean_kernel::Op::Difference);
+                    const auto pres = cad::boolean_kernel::evaluatePlanarBoolean(contoursA, contoursB, bkOp, &csrc);
+                    if (!pres.ok) { errOut = pres.error.empty() ? "Planar Boolean failed" : pres.error; return false; }
+
+                    outMm = SplineCageData{};
+                    outMm.approxAngle = minApprox;
+                    auto lift = [&](const std::array<f64, 2>& q) -> Vec3d {
+                        return plane.origin + plane.u * q[0] + plane.v * q[1];
+                    };
+                    u32 nextV = 1u, nextS = 1u, nextQ = 1u;
+                    for (const auto& contour : pres.curveContours) {
+                        if (contour.empty()) continue;
+                        SplineSequence seq{};
+                        seq.id = "q" + std::to_string(nextQ++);
+                        seq.closed = true;
+                        const u32 vBase = static_cast<u32>(outMm.vertices.size());
+                        seq.first = vBase;
+                        const size_t m = contour.size();
+                        for (size_t k = 0; k < m; ++k) {
+                            SplineVertex sv{};
+                            sv.id = "v" + std::to_string(nextV++);
+                            sv.pos = lift(contour[k].cp[0]);
+                            outMm.vertices.push_back(std::move(sv));
+                        }
+                        for (size_t k = 0; k < m; ++k) {
+                            const Vec3d c0 = lift(contour[k].cp[0]);
+                            const Vec3d c1 = lift(contour[k].cp[1]);
+                            const Vec3d c2 = lift(contour[k].cp[2]);
+                            const Vec3d c3 = lift(contour[k].cp[3]);
+                            SplineSegment sg{};
+                            sg.id = "e" + std::to_string(nextS++);
+                            sg.a = vBase + static_cast<u32>(k);
+                            sg.b = vBase + static_cast<u32>((k + 1u) % m);
+                            sg.ha = c1 - c0;
+                            sg.hb = c2 - c3;
+                            sg.sequence = seq.id;
+                            sg.hasSoft = true;
+                            sg.soft = contour[k].soft;
+                            sg.approxAngle = (contour[k].angle > 0.0) ? contour[k].angle : minApprox;
+                            seq.segments.push_back(static_cast<u32>(outMm.segments.size()));
+                            outMm.segments.push_back(std::move(sg));
+                        }
+                        outMm.sequences.push_back(std::move(seq));
+                    }
+                    return true;
+                };
+
+                SplineCageData accMm{};
+                std::string pErr;
+                bool pOk = runPlanarPair(mmCages[0], mmCages[1], bp->op, accMm, pErr);
+                for (size_t bi = 2u; pOk && bi < mmCages.size(); ++bi) {
+                    SplineCageData nextMm{};
+                    pOk = runPlanarPair(accMm, mmCages[bi], bp->op, nextMm, pErr);
+                    if (pOk) accMm = std::move(nextMm);
+                }
+                BooleanEvalReport rep{};
+                rep.evaluated = true;
+                rep.planar    = true;
+                rep.backend   = "planar-boundary-r6";
+                if (pOk) {
+                    clearEntityError(id);
+                    for (auto& v : accMm.vertices) v.pos = v.pos * 0.001;
+                    for (auto& s : accMm.segments) { s.ha = s.ha * 0.001; s.hb = s.hb * 0.001; }
+                    SplineNodeData sd{};
+                    sd.cage = std::move(accMm);
+                    sd.approxAngleDeg = minApprox;
+                    localSpheres_[i] = spline_edit::computeCageSphere(sd.cage);
+                    resolvedSplineSummaries_[id.raw] = {
+                        static_cast<u32>(sd.cage.vertices.size()),
+                        static_cast<u32>(sd.cage.segments.size()),
+                        static_cast<u32>(sd.cage.sourceCells.size())
+                    };
+                    rep.trusted = true;
+                    rep.empty   = sd.cage.segments.empty();
+                    splineData_[id.raw] = std::move(sd);
+                } else {
+                    setEntityError(id, pErr.empty() ? "Planar Boolean failed" : pErr);
+                    splineData_.erase(id.raw);
+                    resolvedSplineSummaries_.erase(id.raw);
+                    rep.trusted = false;
+                    rep.empty   = true;
+                }
+                booleanEvalReports_[id.raw] = std::move(rep);
+                markDirtySlot(i);
+                fullGpuUploadPending_ = true;
+            } else if (branches.size() >= 2) {
+                splineData_.erase(id.raw);
+                resolvedSplineSummaries_.erase(id.raw);
                 auto makeParts = [](const BranchData& bd) {
                     std::vector<cad::BooleanPart> parts;
                     parts.reserve(bd.srcs.size());
@@ -1101,32 +1402,86 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                 };
                 CanonicalMesh acc{};
                 u32 accMat = branches[0].baseMat;
-                const auto parts0 = makeParts(branches[0]);
-                const auto parts1 = makeParts(branches[1]);
-                bool ok = cad::computeMeshBooleanParts(parts0, parts1, bp->op, acc, jobs);
+                bool ok = true;
+                bool allDisjoint = true;
+                auto combineBranch = [&](bool accEmpty, const BranchData& rhs) -> bool {
+                    if (accEmpty && rhs.isCleanEmpty) {
+                        acc = CanonicalMesh{};
+                        return true;
+                    }
+                    if (accEmpty) {
+                        if (bp->op != cad::BooleanOp::Union) {
+                            acc = CanonicalMesh{};
+                            return true;
+                        }
+                        if (!mesh_edit::connectMeshes(rhs.srcs, acc)) return false;
+                        accMat = rhs.baseMat;
+                        return true;
+                    }
+                    if (rhs.isCleanEmpty) {
+                        if (bp->op == cad::BooleanOp::Intersect) {
+                            acc = CanonicalMesh{};
+                        }
+                        return true;
+                    }
+                    const cad::BooleanPart accPart{&acc, Mat4d::identity(), accMat};
+                    const auto partsNext = makeParts(rhs);
+                    CanonicalMesh next{};
+                    cad::BooleanEvalMeta meta{};
+                    if (!cad::computeMeshBooleanParts(std::span<const cad::BooleanPart>(&accPart, 1), partsNext, bp->op, next, jobs, &meta)) {
+                        return false;
+                    }
+                    allDisjoint = allDisjoint && meta.disjointBounds;
+                    acc = std::move(next);
+                    return true;
+                };
+
+                if (branches[0].isCleanEmpty || branches[1].isCleanEmpty) {
+                    if (!branches[0].isCleanEmpty) {
+                        ok = mesh_edit::connectMeshes(branches[0].srcs, acc);
+                    }
+                    if (ok) ok = combineBranch(branches[0].isCleanEmpty, branches[1]);
+                } else {
+                    const auto parts0 = makeParts(branches[0]);
+                    const auto parts1 = makeParts(branches[1]);
+                    cad::BooleanEvalMeta meta{};
+                    ok = cad::computeMeshBooleanParts(parts0, parts1, bp->op, acc, jobs, &meta);
+                    allDisjoint = meta.disjointBounds;
+                }
                 if (ok && branches.size() > 2) {
                     for (size_t biIdx = 2; biIdx < branches.size(); ++biIdx) {
-                        if (acc.indices.empty()) {
-                            if (bp->op != cad::BooleanOp::Union) break;
-                            if (!mesh_edit::connectMeshes(branches[biIdx].srcs, acc)) {
-                                ok = false;
-                                break;
-                            }
-                            accMat = branches[biIdx].baseMat;
-                            continue;
-                        }
-                        const cad::BooleanPart accPart{&acc, Mat4d::identity(), accMat};
-                        const auto partsNext = makeParts(branches[biIdx]);
-                        CanonicalMesh next{};
-                        if (cad::computeMeshBooleanParts(std::span<const cad::BooleanPart>(&accPart, 1), partsNext, bp->op, next, jobs)) {
-                            acc = std::move(next);
-                        } else {
+                        if (!combineBranch(acc.indices.empty(), branches[biIdx])) {
                             ok = false;
                             break;
                         }
                     }
                 }
+
+                BooleanEvalReport rep{};
+                rep.evaluated = true;
+                rep.trusted   = ok;
+                rep.empty     = ok && acc.indices.empty();
+                rep.disjoint  = ok && allDisjoint;
+                rep.backend   = (ok && allDisjoint) ? "webgpu-disjoint" : "frame-wasm-r6";
+                rep.readbackBytes = 0u;
                 if (ok && !acc.indices.empty()) {
+                    const size_t tc = acc.indices.size() / 3u;
+                    std::unordered_map<u32, u32> matTriCounts;
+                    std::vector<u32> matOrder;
+                    for (size_t t = 0; t < tc; ++t) {
+                        u32 gid = 0u;
+                        if (t < acc.triMaterialIds.size() && acc.triMaterialIds[t] > 0u) {
+                            const size_t pi = static_cast<size_t>(acc.triMaterialIds[t] - 1u);
+                            if (pi < acc.materialPalette.size()) gid = acc.materialPalette[pi];
+                        } else if (accMat != kInvalidU32) {
+                            gid = accMat;
+                        }
+                        auto [it, ins] = matTriCounts.emplace(gid, 0u);
+                        if (ins) matOrder.push_back(gid);
+                        ++it->second;
+                    }
+                    for (u32 gid : matOrder) rep.materialCounts.push_back({gid, matTriCounts[gid]});
+
                     clearEntityError(id);
                     acc.name = names_[i];
                     assignGeneratedMesh(id, std::move(acc));
@@ -1135,7 +1490,11 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                     else clearEntityError(id);
                     clearGeneratedMesh(id);
                 }
+                booleanEvalReports_[id.raw] = std::move(rep);
             } else {
+                splineData_.erase(id.raw);
+                resolvedSplineSummaries_.erase(id.raw);
+                booleanEvalReports_.erase(id.raw);
                 clearEntityError(id);
                 clearGeneratedMesh(id);
             }

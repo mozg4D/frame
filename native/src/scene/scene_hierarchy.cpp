@@ -1756,45 +1756,49 @@ bool SceneStore::autoPivotSelected(bool recordUndo,
     return true;
 }
 
+void SceneStore::applyConvertedSnapInPlace(EntityId target, const EntitySnapshot& snap) {
+    if (!isAlive(target)) return;
+    const u32 sl = handles_.toDense(target);
+    if (sl == kInvalidU32) return;
+    kinds_[sl]        = snap.kind;
+    meshIndices_[sl]  = snap.meshIndex;
+    localSpheres_[sl] = snap.localSphere;
+    flags_[sl]        = static_cast<u8>((snap.flags & ~kEntityHovered) | (flags_[sl] & kEntitySelected));
+    extrudeParams_.erase(target.raw);
+    latheParams_.erase(target.raw);
+    sweepParams_.erase(target.raw);
+    if (snap.hasExtrude) extrudeParams_[target.raw] = snap.extrudeParams;
+    if (snap.hasLathe)   latheParams_[target.raw] = snap.latheParams;
+    if (snap.hasSweep)   sweepParams_[target.raw] = snap.sweepParams;
+    splineData_.erase(target.raw);
+    splinePatchParams_.erase(target.raw);
+    paramSolidDescs_.erase(target.raw);
+    paramSplineDescs_.erase(target.raw);
+    clonerParams_.erase(target.raw);
+    symmetryParams_.erase(target.raw);
+    booleanParams_.erase(target.raw);
+    booleanEvalReports_.erase(target.raw);
+    resolvedSplineSummaries_.erase(target.raw);
+    if (snap.hasSpline)      splineData_[target.raw]        = snap.splineData;
+    if (snap.hasSplinePatch) splinePatchParams_[target.raw] = snap.splinePatchParams;
+    if (snap.hasParamSolid)  paramSolidDescs_[target.raw]   = snap.paramSolidDesc;
+    if (snap.hasParamSpline) paramSplineDescs_[target.raw]  = snap.paramSplineDesc;
+    if (snap.hasCloner)      clonerParams_[target.raw]      = snap.clonerParams;
+    if (snap.hasSymmetry)    symmetryParams_[target.raw]    = snap.symmetryParams;
+    if (snap.hasBoolean)     booleanParams_[target.raw]     = snap.booleanParams;
+    if (!snap.materialTags.empty()) materialTags_[target.raw] = snap.materialTags;
+    else materialTags_.erase(target.raw);
+    markDirtySlot(sl);
+    markCadDirty();
+    ++structureRevision_;
+    fullGpuUploadPending_ = true;
+}
+
 std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool recordUndo) {
     std::vector<EntityId> baked;
     if (!isAlive(genId)) return baked;
     const u32 gSlot = handles_.toDense(genId);
     const EntityKind k = kinds_[gSlot];
-
-    // Helper: overwrite an existing entity's kind & parametric/spline state in-place without
-    // changing its GUID, dense slot, parent link, or non-consumed children.
-    auto applyConvertedSnapInPlace = [this](EntityId target, const EntitySnapshot& snap) {
-        if (!isAlive(target)) return;
-        const u32 sl = handles_.toDense(target);
-        if (sl == kInvalidU32) return;
-        kinds_[sl]        = snap.kind;
-        meshIndices_[sl]  = snap.meshIndex;
-        localSpheres_[sl] = snap.localSphere;
-        flags_[sl]        = static_cast<u8>((snap.flags & ~kEntityHovered) | (flags_[sl] & kEntitySelected));
-        extrudeParams_.erase(target.raw);
-        latheParams_.erase(target.raw);
-        sweepParams_.erase(target.raw);
-        if (snap.hasExtrude) extrudeParams_[target.raw] = snap.extrudeParams;
-        if (snap.hasLathe)   latheParams_[target.raw] = snap.latheParams;
-        if (snap.hasSweep)   sweepParams_[target.raw] = snap.sweepParams;
-        splineData_.erase(target.raw);
-        splinePatchParams_.erase(target.raw);
-        paramSolidDescs_.erase(target.raw);
-        paramSplineDescs_.erase(target.raw);
-        clonerParams_.erase(target.raw);
-        symmetryParams_.erase(target.raw);
-        if (snap.hasSpline)      splineData_[target.raw]        = snap.splineData;
-        if (snap.hasSplinePatch) splinePatchParams_[target.raw] = snap.splinePatchParams;
-        if (snap.hasParamSolid)  paramSolidDescs_[target.raw]   = snap.paramSolidDesc;
-        if (snap.hasParamSpline) paramSplineDescs_[target.raw]  = snap.paramSplineDesc;
-        if (snap.hasCloner)      clonerParams_[target.raw]      = snap.clonerParams;
-        if (snap.hasSymmetry)    symmetryParams_[target.raw]    = snap.symmetryParams;
-        markDirtySlot(sl);
-        markCadDirty();
-        ++structureRevision_;
-        fullGpuUploadPending_ = true;
-    };
 
     // 1. Parametric Spline -> IN-PLACE editable Spline (matches HTML FrameSpline.toEditable, 1 Undo!)
     if (k == EntityKind::ParamSpline) {
@@ -1830,14 +1834,14 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
                 op.approxBytes = sizeof(EntitySnapshot) * 2u + snapshotHeapBytes(beforeSnap) + snapshotHeapBytes(afterSnap) + 128u;
                 if (beforeSnap.meshIndex != kInvalidU32) op.meshLeases.push_back(beforeSnap.meshIndex);
                 if (afterSnap.meshIndex != kInvalidU32)  op.meshLeases.push_back(afterSnap.meshIndex);
-                op.undoFn = [this, targetGuid, beforeSnap, applyConvertedSnapInPlace]() {
+                op.undoFn = [this, targetGuid, beforeSnap]() {
                     const EntityId e = findByGuid(targetGuid);
                     if (e.isValid()) {
                         applyConvertedSnapInPlace(e, beforeSnap);
                         selectSingle(e);
                     }
                 };
-                op.redoFn = [this, targetGuid, afterSnap, applyConvertedSnapInPlace]() {
+                op.redoFn = [this, targetGuid, afterSnap]() {
                     const EntityId e = findByGuid(targetGuid);
                     if (e.isValid()) {
                         applyConvertedSnapInPlace(e, afterSnap);
@@ -1910,7 +1914,7 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
             HistoryCustomOp op{};
             op.approxBytes = sizeof(EntitySnapshot) * 2u + snapshotHeapBytes(before) + snapshotHeapBytes(after) + 128u;
             if (before.meshIndex != kInvalidU32) op.meshLeases.push_back(before.meshIndex);
-            auto restore = [this, targetGuid, applyConvertedSnapInPlace](const EntitySnapshot& snap) {
+            auto restore = [this, targetGuid](const EntitySnapshot& snap) {
                 if (const EntityId e = findByGuid(targetGuid); e.isValid()) {
                     applyConvertedSnapInPlace(e, snap);
                     selectSingle(e);
@@ -1921,12 +1925,19 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
             hist.ops.push_back(std::move(op));
         }
         if (toPatch) {
+            const f64 solidApproxDeg = (k == EntityKind::ParamSolid && before.hasParamSolid)
+                ? before.paramSolidDesc.approxAngleDeg : 10.0;
             if (surface.sources.empty()) surface.sources.push_back(std::move(surface.cage));
             for (auto& cage : surface.sources) {
                 EntityCreateDesc child{};
                 child.kind = EntityKind::Spline;
                 child.name = "Spline";
                 child.parent = genId;
+                child.splineData.approxAngleDeg = solidApproxDeg;
+                if (k == EntityKind::ParamSolid) {
+                    cage.approxAngle = solidApproxDeg;
+                    for (auto& seg : cage.segments) seg.approxAngle = solidApproxDeg;
+                }
                 child.localSphere = spline_edit::computeCageSphere(cage);
                 child.splineData.cage = std::move(cage);
                 const auto id = createEntity(child);
@@ -1939,6 +1950,97 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
         baked.push_back(genId);
         setSelection(baked);
         return baked;
+    }
+
+    // 2. Boolean -> IN-PLACE editable Mesh (3D) or editable Spline (2D planar) in 1 Undo!
+    // Matches PWA FrameSpline.toEditable: keeps owner GUID, removes consumed operand children,
+    // and materializes per-material face masks for multi-material 3D Boolean results.
+    if (k == EntityKind::Boolean) {
+        const SplineNodeData* boolSpline = splineData(genId);
+        const bool isPlanarSplineBool = (meshIndices_[gSlot] == kInvalidU32 && boolSpline && !boolSpline->cage.segments.empty());
+        const bool isSolidMeshBool    = (meshIndices_[gSlot] != kInvalidU32);
+        if (isPlanarSplineBool || isSolidMeshBool) {
+            const EntitySnapshot before = snapshotEntity(genId);
+            const Guid128 targetGuid = guids_[gSlot];
+            std::vector<EntityId> oldDescs;
+            std::vector<EntityId> queue = childrenOf(genId);
+            for (size_t qi = 0; qi < queue.size(); ++qi) {
+                const EntityId cid = queue[qi];
+                oldDescs.push_back(cid);
+                for (EntityId gc : childrenOf(cid)) queue.push_back(gc);
+            }
+            std::reverse(oldDescs.begin(), oldDescs.end());
+
+            HistoryEntry hist{};
+            hist.label = "Make Editable";
+            for (EntityId desc : oldDescs) {
+                if (!isAlive(desc)) continue;
+                if (recordUndo) hist.ops.push_back(HistoryEntityDeleteOp{snapshotEntity(desc)});
+                destroyEntity(desc);
+            }
+
+            EntitySnapshot after = before;
+            after.hasBoolean = false;
+            after.booleanParams = {};
+            if (isPlanarSplineBool) {
+                after.kind = EntityKind::Spline;
+                after.hasSpline = true;
+                after.splineData = *boolSpline;
+                after.meshIndex = kInvalidU32;
+            } else {
+                after.kind = EntityKind::Mesh;
+                after.hasSpline = false;
+                after.splineData = {};
+                after.meshIndex = cloneMeshIndex(meshIndices_[gSlot]);
+                // Materialize per-material face tags from Boolean mesh palette & triMaterialIds
+                if (canonicalMeshesMut_ && after.meshIndex < canonicalMeshesMut_->size()) {
+                    const CanonicalMesh& bm = (*canonicalMeshesMut_)[after.meshIndex];
+                    const size_t tc = bm.indices.size() / 3u;
+                    if (!bm.materialPalette.empty() && bm.triMaterialIds.size() == tc) {
+                        std::vector<std::vector<u32>> slotFaces(bm.materialPalette.size() + 1u);
+                        for (size_t t = 0; t < tc; ++t) {
+                            const u16 s = bm.triMaterialIds[t];
+                            if (s < slotFaces.size()) slotFaces[s].push_back(static_cast<u32>(t));
+                        }
+                        std::vector<MaterialFaceTag> bakedTags;
+                        const u32 maskBytes = std::max<u32>(1u, static_cast<u32>((tc + 7u) / 8u));
+                        for (size_t pi = 0; pi < bm.materialPalette.size(); ++pi) {
+                            const auto& fl = slotFaces[pi + 1u];
+                            if (fl.empty()) continue;
+                            MaterialFaceTag tag{};
+                            tag.tagUid = allocateFreshGuid();
+                            tag.materialId = bm.materialPalette[pi];
+                            tag.faceIndices = fl;
+                            tag.authoredFaceMaskBytes = maskBytes;
+                            bakedTags.push_back(std::move(tag));
+                        }
+                        if (!bakedTags.empty()) {
+                            after.materialTags = std::move(bakedTags);
+                        }
+                    }
+                }
+            }
+            applyConvertedSnapInPlace(genId, after);
+            if (recordUndo) {
+                HistoryCustomOp op{};
+                op.approxBytes = sizeof(EntitySnapshot) * 2u + snapshotHeapBytes(before) + snapshotHeapBytes(after) + 128u;
+                if (before.meshIndex != kInvalidU32) op.meshLeases.push_back(before.meshIndex);
+                if (after.meshIndex != kInvalidU32)  op.meshLeases.push_back(after.meshIndex);
+                auto restore = [this, targetGuid](const EntitySnapshot& snap) {
+                    if (const EntityId e = findByGuid(targetGuid); e.isValid()) {
+                        applyConvertedSnapInPlace(e, snap);
+                        selectSingle(e);
+                    }
+                };
+                op.undoFn = [restore, before]() { restore(before); };
+                op.redoFn = [restore, after = std::move(after)]() { restore(after); };
+                hist.ops.push_back(std::move(op));
+                commitHistory(std::move(hist));
+            }
+            baked.push_back(genId);
+            setSelection(baked);
+            return baked;
+        }
     }
 
     // Helper to disable + hide baked generator in one Undo so consumed child sources never double-render!
@@ -2215,7 +2317,7 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
     if (recordUndo) {
         HistoryCustomOp op{};
         op.approxBytes = sizeof(EntitySnapshot) * 2u + snapshotHeapBytes(before) + snapshotHeapBytes(after) + 128u;
-        auto restore = [this, targetGuid, applyConvertedSnapInPlace](const EntitySnapshot& snap) {
+        auto restore = [this, targetGuid](const EntitySnapshot& snap) {
             if (const EntityId e = findByGuid(targetGuid); e.isValid()) {
                 applyConvertedSnapInPlace(e, snap);
                 selectSingle(e);
@@ -2252,6 +2354,85 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
     if (recordUndo && !hist.ops.empty()) commitHistory(std::move(hist));
     setSelection(baked);
     return baked;
+}
+
+bool SceneStore::convertMeshEntityToSplinePatchInPlace(EntityId meshId,
+                                                       SplineCageData&& cage,
+                                                       std::vector<CanonicalMesh>& meshes,
+                                                       bool recordUndo) {
+    const u32 slot = handles_.toDense(meshId);
+    if (slot == kInvalidU32 || kinds_[slot] != EntityKind::Mesh) return false;
+    const u32 mi = meshIndices_[slot];
+    if (mi >= meshes.size()) return false;
+
+    const EntitySnapshot beforeSnap = snapshotEntity(meshId);
+    const CanonicalMesh beforeMesh  = meshes[mi];
+    const Guid128 ownerGuid         = guids_[slot];
+
+    EntityCreateDesc childDesc{};
+    childDesc.name                      = names_[slot] + " Spline";
+    childDesc.kind                      = EntityKind::Spline;
+    childDesc.parent                    = meshId;
+    childDesc.local                     = Mat4d::identity();
+    childDesc.pivot                     = Mat4d::identity();
+    childDesc.flags                     = kEntityVisible | kEntityEnabled;
+    childDesc.splineData.cage           = std::move(cage);
+    childDesc.splineData.isSurfacePatch = false;
+    childDesc.splineData.approxAngleDeg = 10.0;
+    childDesc.localSphere               = spline_edit::computeCageSphere(childDesc.splineData.cage);
+    const EntityId childId              = createEntity(childDesc);
+    const EntitySnapshot childSnap      = snapshotEntity(childId);
+    const Guid128 childGuid             = childSnap.guid;
+
+    EntitySnapshot afterSnap = beforeSnap;
+    afterSnap.kind              = EntityKind::SplinePatch;
+    afterSnap.meshIndex         = mi;
+    afterSnap.hasSpline         = false;
+    afterSnap.splineData        = SplineNodeData{};
+    afterSnap.hasSplinePatch    = true;
+    afterSnap.splinePatchParams = SplinePatchParams{};
+    applyConvertedSnapInPlace(meshId, afterSnap);
+
+    markCadDirty();
+    std::vector<u32> reb;
+    evaluateCadGenerators(meshes, reb);
+    selectSingle(meshId);
+
+    if (recordUndo) {
+        const CanonicalMesh afterMesh = (mi < meshes.size()) ? meshes[mi] : CanonicalMesh{};
+        HistoryEntry he{};
+        he.label = "To Spline Patch";
+        HistoryCustomOp op{};
+        op.approxBytes = sizeof(EntitySnapshot) * 3u +
+                         canonicalMeshHeapBytes(beforeMesh) + canonicalMeshHeapBytes(afterMesh) + 1024u;
+        op.meshLeases.push_back(mi);
+        op.undoFn = [this, &meshes, ownerGuid, childGuid, mi, beforeSnap, beforeMesh]() {
+            if (EntityId ch = findByGuid(childGuid); ch.isValid() && isAlive(ch)) {
+                destroyEntity(ch);
+            }
+            if (mi < meshes.size()) meshes[mi] = beforeMesh;
+            if (EntityId eid = findByGuid(ownerGuid); eid.isValid() && isAlive(eid)) {
+                applyConvertedSnapInPlace(eid, beforeSnap);
+                if (mi < meshes.size()) setMeshIndex(eid, mi, meshes[mi].sphere);
+                selectSingle(eid);
+            }
+        };
+        op.redoFn = [this, &meshes, ownerGuid, childSnap, mi, afterSnap, afterMesh]() {
+            if (!findByGuid(childSnap.guid).isValid()) {
+                restoreEntitySnapshot(childSnap);
+            }
+            if (mi < meshes.size()) meshes[mi] = afterMesh;
+            if (EntityId eid = findByGuid(ownerGuid); eid.isValid() && isAlive(eid)) {
+                applyConvertedSnapInPlace(eid, afterSnap);
+                if (mi < meshes.size()) setMeshIndex(eid, mi, meshes[mi].sphere);
+                markCadDirty();
+                selectSingle(eid);
+            }
+        };
+        he.ops.push_back(std::move(op));
+        commitHistory(std::move(he));
+    }
+    return true;
 }
 
 } // namespace frame

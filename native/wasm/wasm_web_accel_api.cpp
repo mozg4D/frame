@@ -1682,6 +1682,266 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_poly_line_cut(
     return storePolyEditResult(std::move(editOut));
 }
 
+FRAME_WASM_EXPORT uint32_t frame_wasm_poly_extrude_faces(
+    const float* posPtr, uint32_t vertCount,
+    const uint32_t* idxPtr, uint32_t idxCount,
+    const float* uvPtr, uint32_t uvFloatCount,
+    const uint32_t* facesPtr, uint32_t faceCount,
+    double distance, uint32_t hasCustomOffset, const double* customOffset3Ptr) {
+    setLastError("");
+    const uint32_t triCount = idxCount / 3u;
+    const bool hasUv = uvPtr != nullptr && uvFloatCount >= static_cast<size_t>(triCount) * 6u;
+    if (!readableRange(posPtr, static_cast<size_t>(vertCount) * 3u, sizeof(float), alignof(float)) ||
+        !readableRange(idxPtr, idxCount, sizeof(uint32_t), alignof(uint32_t)) ||
+        (hasUv && !readableRange(uvPtr, static_cast<size_t>(triCount) * 6u, sizeof(float), alignof(float))) ||
+        (faceCount > 0u && !readableRange(facesPtr, faceCount, sizeof(uint32_t), alignof(uint32_t))) ||
+        (hasCustomOffset && !readableRange(customOffset3Ptr, 3u, sizeof(double), alignof(double)))) {
+        setLastError("Invalid polygon extrudeFaces buffers");
+        return 0u;
+    }
+    frame::mesh_edit::web_poly::PolyEditOutput editOut;
+    std::string err;
+    if (!frame::mesh_edit::web_poly::extrudeFaces(
+            posPtr, vertCount, idxPtr, idxCount, hasUv ? uvPtr : nullptr, uvFloatCount,
+            facesPtr, faceCount, distance, hasCustomOffset ? customOffset3Ptr : nullptr,
+            editOut, err)) {
+        setLastError(std::move(err));
+        return 0u;
+    }
+    return storePolyEditResult(std::move(editOut));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_poly_extrude_edges(
+    const float* posPtr, uint32_t vertCount,
+    const uint32_t* idxPtr, uint32_t idxCount,
+    const float* uvPtr, uint32_t uvFloatCount,
+    const uint32_t* edgesPtr, uint32_t edgePairCount,
+    const double* offset3Ptr,
+    uint32_t* outFrontierBytesHandle) {
+    setLastError("");
+    if (outFrontierBytesHandle) {
+        if (!readableRange(outFrontierBytesHandle, 1u, sizeof(uint32_t), alignof(uint32_t))) {
+            setLastError("Invalid extrudeEdges output handle pointer");
+            return 0u;
+        }
+        *outFrontierBytesHandle = 0u;
+    }
+    const uint32_t triCount = idxCount / 3u;
+    const bool hasUv = uvPtr != nullptr && uvFloatCount >= static_cast<size_t>(triCount) * 6u;
+    if (!readableRange(posPtr, static_cast<size_t>(vertCount) * 3u, sizeof(float), alignof(float)) ||
+        !readableRange(idxPtr, idxCount, sizeof(uint32_t), alignof(uint32_t)) ||
+        (hasUv && !readableRange(uvPtr, static_cast<size_t>(triCount) * 6u, sizeof(float), alignof(float))) ||
+        (edgePairCount > 0u && !readableRange(edgesPtr, static_cast<size_t>(edgePairCount) * 2u, sizeof(uint32_t), alignof(uint32_t))) ||
+        (offset3Ptr && !readableRange(offset3Ptr, 3u, sizeof(double), alignof(double)))) {
+        setLastError("Invalid polygon extrudeEdges buffers");
+        return 0u;
+    }
+    frame::mesh_edit::web_poly::PolyEditOutput editOut;
+    std::vector<uint32_t> frontier;
+    std::string err;
+    if (!frame::mesh_edit::web_poly::extrudeEdges(
+            posPtr, vertCount, idxPtr, idxCount, hasUv ? uvPtr : nullptr, uvFloatCount,
+            edgesPtr, edgePairCount, offset3Ptr, editOut, &frontier, err)) {
+        setLastError(std::move(err));
+        return 0u;
+    }
+    if (outFrontierBytesHandle && !frontier.empty()) {
+        std::vector<uint8_t> bytes(frontier.size() * sizeof(uint32_t));
+        std::memcpy(bytes.data(), frontier.data(), bytes.size());
+        *outFrontierBytesHandle = storeBytesResult(std::move(bytes));
+    }
+    return storePolyEditResult(std::move(editOut));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_poly_duplicate_faces(
+    const float* posPtr, uint32_t vertCount,
+    const uint32_t* idxPtr, uint32_t idxCount,
+    const float* uvPtr, uint32_t uvFloatCount,
+    const uint32_t* facesPtr, uint32_t faceCount) {
+    setLastError("");
+    const uint32_t triCount = idxCount / 3u;
+    const bool hasUv = uvPtr != nullptr && uvFloatCount >= static_cast<size_t>(triCount) * 6u;
+    if (!readableRange(posPtr, static_cast<size_t>(vertCount) * 3u, sizeof(float), alignof(float)) ||
+        !readableRange(idxPtr, idxCount, sizeof(uint32_t), alignof(uint32_t)) ||
+        (hasUv && !readableRange(uvPtr, static_cast<size_t>(triCount) * 6u, sizeof(float), alignof(float))) ||
+        (faceCount > 0u && !readableRange(facesPtr, faceCount, sizeof(uint32_t), alignof(uint32_t)))) {
+        setLastError("Invalid polygon duplicateFaces buffers");
+        return 0u;
+    }
+    frame::mesh_edit::web_poly::PolyEditOutput editOut;
+    std::string err;
+    if (!frame::mesh_edit::web_poly::duplicateFaces(
+            posPtr, vertCount, idxPtr, idxCount, hasUv ? uvPtr : nullptr, uvFloatCount,
+            facesPtr, faceCount, editOut, nullptr, err)) {
+        setLastError(std::move(err));
+        return 0u;
+    }
+    return storePolyEditResult(std::move(editOut));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_poly_auto_weld(
+    const float* posPtr, uint32_t vertCount,
+    const uint32_t* idxPtr, uint32_t idxCount,
+    const float* uvPtr, uint32_t uvFloatCount,
+    uint32_t movedVertex, double weldToleranceLocal) {
+    setLastError("");
+    const uint32_t triCount = idxCount / 3u;
+    const bool hasUv = uvPtr != nullptr && uvFloatCount >= static_cast<size_t>(triCount) * 6u;
+    if (!readableRange(posPtr, static_cast<size_t>(vertCount) * 3u, sizeof(float), alignof(float)) ||
+        !readableRange(idxPtr, idxCount, sizeof(uint32_t), alignof(uint32_t)) ||
+        (hasUv && !readableRange(uvPtr, static_cast<size_t>(triCount) * 6u, sizeof(float), alignof(float)))) {
+        setLastError("Invalid polygon autoWeld buffers");
+        return 0u;
+    }
+    frame::mesh_edit::web_poly::PolyEditOutput editOut;
+    std::string err;
+    if (!frame::mesh_edit::web_poly::autoWeldSingleVertex(
+            posPtr, vertCount, idxPtr, idxCount, hasUv ? uvPtr : nullptr, uvFloatCount,
+            movedVertex, weldToleranceLocal, editOut, err)) {
+        setLastError(std::move(err));
+        return 0u;
+    }
+    return storePolyEditResult(std::move(editOut));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_poly_connect(
+    const uint32_t* partDescsU32, uint32_t partCount,
+    uint32_t* outMetaBytesHandle) {
+    setLastError("");
+    if (outMetaBytesHandle) {
+        if (!readableRange(outMetaBytesHandle, 1u, sizeof(uint32_t), alignof(uint32_t))) {
+            setLastError("Invalid connect output handle pointer");
+            return 0u;
+        }
+        *outMetaBytesHandle = 0u;
+    }
+    // Each part descriptor is 14 uint32 words (56 bytes):
+    // [0] posPtr, [1] vertCount, [2] idxPtr, [3] idxCount,
+    // [4] uvPtr, [5] uvFloatCount, [6] matIdsPtr, [7] matIdCount, [8] baseMaterialId,
+    // [9] edgeFlagsPtr, [10] edgeFlagCount, [11] cellIdsPtr, [12] cellIdCount, [13] relMatrixPtr
+    if (partCount == 0u || !readableRange(partDescsU32, static_cast<size_t>(partCount) * 14u, sizeof(uint32_t), alignof(uint32_t))) {
+        setLastError("Invalid polygon connect descriptors");
+        return 0u;
+    }
+    std::vector<frame::mesh_edit::web_poly::ConnectPartInput> parts;
+    parts.reserve(partCount);
+    for (uint32_t i = 0; i < partCount; ++i) {
+        const uint32_t* d = partDescsU32 + static_cast<size_t>(i) * 14u;
+        const auto* posPtr = reinterpret_cast<const float*>(static_cast<uintptr_t>(d[0]));
+        const uint32_t vc  = d[1];
+        const auto* idxPtr = reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(d[2]));
+        const uint32_t ic  = d[3];
+        const auto* uvPtr  = reinterpret_cast<const float*>(static_cast<uintptr_t>(d[4]));
+        const uint32_t uvc = d[5];
+        const auto* matPtr = reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(d[6]));
+        const uint32_t mc  = d[7];
+        const uint32_t baseMat = d[8];
+        const auto* efPtr  = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(d[9]));
+        const uint32_t efc = d[10];
+        const auto* ciPtr  = reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(d[11]));
+        const uint32_t cic = d[12];
+        const auto* mxPtr  = reinterpret_cast<const double*>(static_cast<uintptr_t>(d[13]));
+        if ((vc > 0u && !readableRange(posPtr, static_cast<size_t>(vc) * 3u, sizeof(float), alignof(float))) ||
+            (ic > 0u && !readableRange(idxPtr, ic, sizeof(uint32_t), alignof(uint32_t))) ||
+            (uvPtr && uvc > 0u && !readableRange(uvPtr, uvc, sizeof(float), alignof(float))) ||
+            (matPtr && mc > 0u && !readableRange(matPtr, mc, sizeof(uint32_t), alignof(uint32_t))) ||
+            (efPtr && efc > 0u && !readableRange(efPtr, efc, sizeof(uint8_t), alignof(uint8_t))) ||
+            (ciPtr && cic > 0u && !readableRange(ciPtr, cic, sizeof(uint32_t), alignof(uint32_t))) ||
+            (mxPtr && !readableRange(mxPtr, 16u, sizeof(double), alignof(double)))) {
+            setLastError("Invalid polygon connect part buffer");
+            return 0u;
+        }
+        frame::mesh_edit::web_poly::ConnectPartInput pi{};
+        pi.posPtr = posPtr;
+        pi.vertCount = vc;
+        pi.idxPtr = idxPtr;
+        pi.idxCount = ic;
+        pi.uvPtr = uvPtr;
+        pi.uvFloatCount = uvc;
+        pi.matIdsPtr = matPtr;
+        pi.matIdCount = mc;
+        pi.baseMaterialId = baseMat;
+        pi.edgeFlagsPtr = efPtr;
+        pi.edgeFlagCount = efc;
+        pi.cellIdsPtr = ciPtr;
+        pi.cellIdCount = cic;
+        pi.relMatrix16 = mxPtr;
+        parts.push_back(pi);
+    }
+    frame::mesh_edit::web_poly::ConnectOutput conn{};
+    std::string err;
+    if (!frame::mesh_edit::web_poly::connectMeshes(parts, conn, err)) {
+        setLastError(std::move(err));
+        return 0u;
+    }
+    if (outMetaBytesHandle) {
+        // Pack metadata: [flags, paletteLen, triMatLen, triEdgeLen, triCellLen] + arrays
+        const uint32_t flags = (conn.hasAnyUv ? 1u : 0u) | (conn.hasMultiMat ? 2u : 0u) |
+                               (conn.hasAnyEdgeFlags ? 4u : 0u) | (conn.hasAnyCellIds ? 8u : 0u);
+        const uint32_t palN  = static_cast<uint32_t>(conn.materialPalette.size());
+        const uint32_t tmN   = static_cast<uint32_t>(conn.triMaterialIds.size());
+        const uint32_t teN   = static_cast<uint32_t>(conn.triEdgeFlags.size());
+        const uint32_t tcN   = static_cast<uint32_t>(conn.triCellIds.size());
+        const size_t tmBytes = static_cast<size_t>(tmN) * sizeof(uint16_t);
+        const size_t tmPad   = (4u - (tmBytes & 3u)) & 3u;
+        const size_t tePad   = (4u - (static_cast<size_t>(teN) & 3u)) & 3u;
+        const size_t totalBytes = 20u + static_cast<size_t>(palN) * 4u + tmBytes + tmPad +
+                                  static_cast<size_t>(teN) + tePad + static_cast<size_t>(tcN) * 4u;
+        std::vector<uint8_t> meta(totalBytes, 0u);
+        uint32_t hdr[5] = {flags, palN, tmN, teN, tcN};
+        size_t off = 0u;
+        std::memcpy(meta.data() + off, hdr, sizeof(hdr)); off += sizeof(hdr);
+        if (palN) { std::memcpy(meta.data() + off, conn.materialPalette.data(), static_cast<size_t>(palN) * 4u); off += static_cast<size_t>(palN) * 4u; }
+        if (tmN)  { std::memcpy(meta.data() + off, conn.triMaterialIds.data(), tmBytes); off += tmBytes + tmPad; }
+        if (teN)  { std::memcpy(meta.data() + off, conn.triEdgeFlags.data(), teN); off += static_cast<size_t>(teN) + tePad; }
+        if (tcN)  { std::memcpy(meta.data() + off, conn.triCellIds.data(), static_cast<size_t>(tcN) * 4u); }
+        *outMetaBytesHandle = storeBytesResult(std::move(meta));
+    }
+    return storePolyEditResult(std::move(conn.mesh));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_poly_crease_normals(
+    const float* posPtr, uint32_t vertCount,
+    const uint32_t* idxPtr, uint32_t idxCount,
+    double creaseAngleDeg) {
+    setLastError("");
+    const uint32_t triCount = idxCount / 3u;
+    if (!readableRange(posPtr, static_cast<size_t>(vertCount) * 3u, sizeof(float), alignof(float)) ||
+        !readableRange(idxPtr, idxCount, sizeof(uint32_t), alignof(uint32_t))) {
+        setLastError("Invalid crease normals input buffers");
+        return 0u;
+    }
+    frame::CanonicalMesh mesh{};
+    mesh.positions.resize(vertCount);
+    for (uint32_t i = 0; i < vertCount; ++i) {
+        mesh.positions[i] = {posPtr[static_cast<size_t>(i) * 3u], posPtr[static_cast<size_t>(i) * 3u + 1u], posPtr[static_cast<size_t>(i) * 3u + 2u]};
+    }
+    mesh.indices.assign(idxPtr, idxPtr + static_cast<size_t>(triCount) * 3u);
+    mesh.creaseAngleDeg = static_cast<float>(std::clamp(std::isfinite(creaseAngleDeg) ? creaseAngleDeg : 44.0, 0.0, 180.0));
+    mesh.computeCreaseNormals({});
+    // Pack: [outVertCount, outTriCount] + positions (f32*3*V) + normals (f32*3*V) + indices (u32*3*T)
+    const uint32_t outV = static_cast<uint32_t>(mesh.positions.size());
+    const uint32_t outT = static_cast<uint32_t>(mesh.indices.size() / 3u);
+    const size_t totalBytes = 8u + static_cast<size_t>(outV) * 24u + static_cast<size_t>(outT) * 12u;
+    std::vector<uint8_t> out(totalBytes, 0u);
+    uint32_t hdr[2] = {outV, outT};
+    size_t off = 0u;
+    std::memcpy(out.data() + off, hdr, 8u); off += 8u;
+    for (uint32_t i = 0; i < outV; ++i) {
+        const float p[3] = {mesh.positions[i].x, mesh.positions[i].y, mesh.positions[i].z};
+        std::memcpy(out.data() + off, p, 12u); off += 12u;
+    }
+    for (uint32_t i = 0; i < outV; ++i) {
+        const auto n = (i < mesh.normals.size()) ? mesh.normals[i] : frame::Vec3f{0.0f, 1.0f, 0.0f};
+        const float nv[3] = {n.x, n.y, n.z};
+        std::memcpy(out.data() + off, nv, 12u); off += 12u;
+    }
+    if (outT > 0u) {
+        std::memcpy(out.data() + off, mesh.indices.data(), static_cast<size_t>(outT) * 12u);
+    }
+    return storeBytesResult(std::move(out));
+}
+
 // =============================================================================
 // 6. Surface Cloner CDF Area Weighting & LCG Triangle Sampling
 // =============================================================================

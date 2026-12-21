@@ -118,6 +118,13 @@ std::string canonicalShadingName(u8 mode);
 
 bool parseCanonicalShadingMode(std::string_view raw, u8& outCode, std::string& outName);
 
+u32 countCanonicalLogicalVertices(const CanonicalMesh& cm);
+u32 extractCanonicalLogicalMesh(const CanonicalMesh& cm,
+                                std::vector<f32>& outPosMm,
+                                std::vector<u32>& outIndices,
+                                bool& outAllFinite,
+                                bool& outIndicesValid);
+
 bool extractTopLevelJsonKeys(std::string_view json, std::vector<std::string>& outKeys);
 
 bool validateCanonicalParamsKeys(std::string_view typeName, std::string_view pj, std::string& outErr);
@@ -138,6 +145,28 @@ bool resolveMaterialToken(const SceneStore& scene, const std::string& token, u32
 
 // Exact point-to-triangle squared distance (Ericson, Real-Time Collision Detection)
 f64 pointTriangleDistSq(Vec3d p, Vec3d a, Vec3d b, Vec3d c, Vec3d& outClosest);
+
+struct ScreenPickResult {
+    bool     hit        = false;
+    bool     isSpline   = false;
+    EntityId ownerId    = EntityId::invalid();
+    EntityId sourceId   = EntityId::invalid();
+    u32      meshIndex  = kInvalidU32;
+    u32      triIndex   = kInvalidU32;
+    u32      splineVert = kInvalidU32;
+    u32      splineSeg  = kInvalidU32;
+    Vec3d    worldPos{};
+    Vec3d    localPos{};
+};
+
+struct FrameAiSessionState;
+
+ScreenPickResult pickSceneAtScreenPx(SceneStore& scene,
+                                     const std::vector<CanonicalMesh>* meshes,
+                                     const FrameAiSessionState& state,
+                                     f64 xCss,
+                                     f64 yCss,
+                                     bool includeSplines = true);
 
 struct CollabRequestRecord {
     std::string signature;
@@ -204,7 +233,9 @@ struct FrameAiSessionState {
     f64                                      softSelRadius    = 100.0;
     std::string                              softSelFalloff   = "smooth";
     std::string                              selectionMode    = "object";
+    std::string                              selectionScope   = "objects";
     std::vector<std::string>                 selectedComponents;
+    std::unordered_map<std::string, std::string> meshStorageHints;
     bool                                     curvesVisible    = false;
     std::string                              curvesMode       = "time";
     std::vector<u32>                         curvesAxes;
@@ -257,6 +288,23 @@ struct CompSelSnap {
     std::vector<std::string> components;
 };
 
+inline std::string getLiveSelectionMode(const std::shared_ptr<FrameAiSessionState>& state) {
+    if (state && state->viewport.getEditMode) return state->viewport.getEditMode();
+    return state ? state->selectionMode : std::string("object");
+}
+
+inline void setLiveSelectionMode(const std::shared_ptr<FrameAiSessionState>& state, const std::string& mode) {
+    if (!state) return;
+    state->selectionMode = mode;
+    if (state->viewport.setEditMode) state->viewport.setEditMode(mode);
+}
+
+inline const std::string* lookupMeshStorageHint(const FrameAiSessionState* state, const std::string& guidHex) {
+    if (!state) return nullptr;
+    auto it = state->meshStorageHints.find(guidHex);
+    return it != state->meshStorageHints.end() ? &it->second : nullptr;
+}
+
 inline auto makeResolveEditableSpline(SceneStore& scene) {
     return [&scene](EntityId id) -> std::pair<EntityId, const SplineNodeData*> {
         if (!id.isValid() || !scene.isAlive(id)) return {EntityId::invalid(), nullptr};
@@ -264,11 +312,24 @@ inline auto makeResolveEditableSpline(SceneStore& scene) {
         if (own && !own->cage.vertices.empty()) return {id, own};
         const u32 sl = scene.toDense(id);
         if (scene.kinds()[sl] == EntityKind::SplinePatch) {
+            EntityId singleChild = EntityId::invalid();
+            const SplineNodeData* singleSd = nullptr;
+            u32 splineSrcCount = 0u;
             for (EntityId ch : scene.childrenOf(id)) {
-                if (const SplineNodeData* csd = scene.splineData(ch); csd && !csd->cage.vertices.empty()) {
-                    return {ch, csd};
+                if (!scene.isAlive(ch)) continue;
+                const EntityKind ck = scene.kinds()[scene.toDense(ch)];
+                if (ck == EntityKind::Spline || ck == EntityKind::ParamSpline || ck == EntityKind::Instance) {
+                    ++splineSrcCount;
+                    if (const SplineNodeData* csd = scene.splineData(ch); csd && !csd->cage.vertices.empty()) {
+                        singleChild = ch;
+                        singleSd = csd;
+                    }
                 }
             }
+            if (splineSrcCount == 1u && singleSd != nullptr) {
+                return {singleChild, singleSd};
+            }
+            return {EntityId::invalid(), nullptr};
         }
         return own ? std::pair<EntityId, const SplineNodeData*>{id, own}
                    : std::pair<EntityId, const SplineNodeData*>{EntityId::invalid(), nullptr};
@@ -334,7 +395,7 @@ inline auto makeCaptureCompSel(SceneStore& scene, const std::shared_ptr<FrameAiS
         for (EntityId eid : scene.selectedEntities()) {
             if (eid.isValid() && scene.isAlive(eid)) s.owners.push_back(scene.guids()[scene.toDense(eid)]);
         }
-        s.mode = state->selectionMode;
+        s.mode = getLiveSelectionMode(state);
         s.components = state->selectedComponents;
         return s;
     };
@@ -349,8 +410,9 @@ inline auto makeRestoreCompSel(SceneStore& scene, const std::shared_ptr<FrameAiS
             if (eid.isValid() && scene.isAlive(eid)) ids.push_back(eid);
         }
         scene.setSelection(ids);
-        state->selectionMode = s.mode;
+        setLiveSelectionMode(state, s.mode);
         state->selectedComponents = s.components;
+        state->selectionScope = (s.mode != "object" && !s.components.empty()) ? "components" : "objects";
     };
 }
 

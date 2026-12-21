@@ -471,6 +471,72 @@ bool findSimpleBoundaryLoopUnvalidated(const f32* posPtr, u32 vertCount,
                                        EdgeKey boundaryEdge,
                                        std::vector<u32>& outLoop);
 
+bool extrudeFaces(const f32* posPtr, u32 vertCount,
+                  const u32* idxPtr, u32 idxCount,
+                  const f32* uvPtr, u32 uvFloatCount,
+                  const u32* facesPtr, u32 faceCount,
+                  f64 distance, const f64* customOffset3Ptr,
+                  PolyEditOutput& out,
+                  std::string& outError);
+
+bool extrudeEdges(const f32* posPtr, u32 vertCount,
+                  const u32* idxPtr, u32 idxCount,
+                  const f32* uvPtr, u32 uvFloatCount,
+                  const u32* edgesPtr, u32 edgePairCount,
+                  const f64* offset3Ptr,
+                  PolyEditOutput& out,
+                  std::vector<u32>* outFrontierEdges,
+                  std::string& outError);
+
+bool duplicateFaces(const f32* posPtr, u32 vertCount,
+                    const u32* idxPtr, u32 idxCount,
+                    const f32* uvPtr, u32 uvFloatCount,
+                    const u32* facesPtr, u32 faceCount,
+                    PolyEditOutput& out,
+                    std::vector<u32>* outNewFaces,
+                    std::string& outError);
+
+bool autoWeldSingleVertex(const f32* posPtr, u32 vertCount,
+                          const u32* idxPtr, u32 idxCount,
+                          const f32* uvPtr, u32 uvFloatCount,
+                          u32 movedVertex,
+                          f64 weldToleranceLocal,
+                          PolyEditOutput& out,
+                          std::string& outError);
+
+struct ConnectPartInput {
+    const f32* posPtr         = nullptr;
+    u32        vertCount      = 0;
+    const u32* idxPtr         = nullptr;
+    u32        idxCount       = 0;
+    const f32* uvPtr          = nullptr; // Optional triCount * 6 corner UVs
+    u32        uvFloatCount   = 0;
+    const u32* matIdsPtr      = nullptr; // Optional triCount global material IDs (kInvalidU32 = baseMaterialId)
+    u32        matIdCount     = 0;
+    u32        baseMaterialId = kInvalidU32;
+    const u8*  edgeFlagsPtr   = nullptr; // Optional triCount
+    u32        edgeFlagCount  = 0;
+    const u32* cellIdsPtr     = nullptr; // Optional triCount
+    u32        cellIdCount    = 0;
+    const f64* relMatrix16    = nullptr; // Optional col-major 4x4 affine matrix
+};
+
+struct ConnectOutput {
+    PolyEditOutput   mesh{};
+    std::vector<u32> materialPalette;
+    std::vector<u16> triMaterialIds;
+    std::vector<u8>  triEdgeFlags;
+    std::vector<u32> triCellIds;
+    bool             hasAnyUv        = false;
+    bool             hasMultiMat     = false;
+    bool             hasAnyEdgeFlags = false;
+    bool             hasAnyCellIds   = false;
+};
+
+bool connectMeshes(std::span<const ConnectPartInput> parts,
+                   ConnectOutput& out,
+                   std::string& outError);
+
 } // namespace web_poly
 
 // Detailed edge loop walk returning ordered vertices, edges and closed flag from web_poly::loopOrBoundary.
