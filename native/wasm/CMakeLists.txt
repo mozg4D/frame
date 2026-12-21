@@ -326,6 +326,9 @@ set(CORE_IO_EXPORTS
     _frame_wasm_morph_inverse
     _frame_wasm_morph_pose_tracks
     _frame_wasm_morph_bake_skeleton
+    _frame_wasm_decode_svg
+    _frame_wasm_decode_3mf
+    _frame_wasm_parse_dxf
 )
 add_executable(frame_core_io_wasm
     wasm_geometry_api.cpp
@@ -333,8 +336,9 @@ add_executable(frame_core_io_wasm
     wasm_web_accel_api.cpp
     wasm_boolean_api.cpp
     wasm_morph_api.cpp
+    wasm_file_io_api.cpp
 )
-set_source_files_properties(wasm_web_accel_api.cpp wasm_boolean_api.cpp wasm_morph_api.cpp PROPERTIES COMPILE_OPTIONS "-O3")
+set_source_files_properties(wasm_web_accel_api.cpp wasm_boolean_api.cpp wasm_morph_api.cpp wasm_file_io_api.cpp PROPERTIES COMPILE_OPTIONS "-O3")
 target_include_directories(frame_core_io_wasm PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(frame_core_io_wasm PRIVATE frame_io)
 frame_configure_standalone_wasm(frame_core_io_wasm "${CORE_IO_EXPORTS}")

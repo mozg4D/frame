@@ -56,6 +56,7 @@
 #include "io/mesh_io.hpp"
 #include "io/player_overlay.hpp"
 #include "io/step_io.hpp"
+#include "io/web_io.hpp"
 #if !defined(FRAME_TEST_CPU_ONLY)
 #include "render/dxr_accel.hpp"
 #endif
@@ -4513,8 +4514,12 @@ static void testStage310FullCoreParity(JobSystem& jobs) {
                 "0\nSPLINE\n10\n0\n20\n0\n30\n0\n10\n20\n20\n40\n30\n0\n10\n60\n20\n0\n30\n0\n"
                 "0\nENDSEC\n0\nEOF\n";
             SceneStore sDxf; std::vector<CanonicalMesh> mDxf; io::MeshImportResult rDxf{};
-            CHECK(io::importDxfBytes({reinterpret_cast<const u8*>(advDxf.data()), advDxf.size()}, "AdvDxf", sDxf, mDxf, jobs, rDxf) &&
-                  sDxf.count() >= 1 && sDxf.splineData(rDxf.rootEntities[0])->cage.segments.size() >= 8,
+            const bool dxfOk = io::importDxfBytes({reinterpret_cast<const u8*>(advDxf.data()), advDxf.size()}, "AdvDxf", sDxf, mDxf, jobs, rDxf);
+            size_t dxfSegs = 0;
+            for (u32 i = 0; i < sDxf.count(); ++i) {
+                if (const auto* sd = sDxf.splineData(sDxf.entityIds()[i])) dxfSegs += sd->cage.segments.size();
+            }
+            CHECK(dxfOk && sDxf.count() >= 2 && dxfSegs >= 8,
                   "Enhanced DXF import handles LWPOLYLINE BULGE, ELLIPSE & SPLINE");
         }
 
@@ -15932,6 +15937,72 @@ static void testSharedPwaCore(JobSystem& jobs) {
             }
             CHECK(foundHb && std::abs(hbDelta.x - 33.0) < 1e-8 && std::abs(hbDelta.y - 33.0) < 1e-8 && std::abs(hbDelta.z) < 1e-8,
                   "Phase 5a bakeSkeletonPoses spline polar handle rotates [0,-33,8] -> [+33,0,8]");
+        }
+
+        // Phase 5b-1: Unified C++23 SVG, 3MF & DXF web_io codecs
+        {
+            // 1. SVG strict namespace, rounded rect, group hierarchy & XXE rejection
+            const std::string svgXml =
+                "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100mm\" height=\"50mm\" viewBox=\"0 0 100 50\">"
+                "<g id=\"FrameGroup\"><rect id=\"Box\" x=\"0\" y=\"0\" width=\"40\" height=\"20\" rx=\"5\"/></g></svg>";
+            io::ParsedSvgScene svgRes{};
+            std::string svgErr;
+            CHECK(io::decodeSvgWeb({reinterpret_cast<const u8*>(svgXml.data()), svgXml.size()}, "box.svg", svgRes, &svgErr),
+                  "Phase 5b-1 decodeSvgWeb parses valid SVG");
+            CHECK(svgRes.objects.size() == 3u && svgRes.objects[1].name == "FrameGroup" &&
+                  svgRes.objects[2].isSpline && svgRes.objects[2].cage.segments.size() == 8u,
+                  "Phase 5b-1 decodeSvgWeb preserves Group hierarchy and 8-segment rounded rect");
+
+            const std::string xxeSvg = "<!DOCTYPE svg [<!ENTITY x \"bad\">]><svg xmlns=\"http://www.w3.org/2000/svg\"/>";
+            io::ParsedSvgScene badSvg{};
+            CHECK(!io::decodeSvgWeb({reinterpret_cast<const u8*>(xxeSvg.data()), xxeSvg.size()}, "bad.svg", badSvg, &svgErr),
+                  "Phase 5b-1 decodeSvgWeb rejects DTD entity declarations");
+
+            // 2. 3MF export -> decode3mfWeb round-trip & bad CRC rejection
+            SceneStore s3; std::vector<CanonicalMesh> m3;
+            s3.ensureDefaultMaterial();
+            m3.push_back(primitives::makeCube(0.02f, 0.03f, 0.04f));
+            EntityCreateDesc d3{}; d3.name = "Cube3mf"; d3.kind = EntityKind::Mesh; d3.meshIndex = 0; d3.localSphere = m3[0].sphere;
+            s3.createEntity(d3);
+            s3.evaluateHierarchy(jobs);
+            std::vector<u8> mfBytes;
+            CHECK(io::exportSceneTo3mfBytes(s3, m3, mfBytes, 1000.0), "Phase 5b-1 3MF export succeeds");
+            io::Parsed3mfScene mfRes{};
+            std::string mfErr;
+            CHECK(io::decode3mfWeb(mfBytes, mfRes, &mfErr) && mfRes.meshes.size() == 1u &&
+                  mfRes.meshes[0].indices.size() == m3[0].indices.size(),
+                  "Phase 5b-1 decode3mfWeb round-trips cube triangles");
+            std::vector<u8> badMf = mfBytes;
+            if (badMf.size() > 64u) badMf[badMf.size() / 2u] ^= 0xFFu;
+            io::Parsed3mfScene badMfRes{};
+            CHECK(!io::decode3mfWeb(badMf, badMfRes, &mfErr), "Phase 5b-1 decode3mfWeb rejects corrupted ZIP/CRC");
+
+            // 3. DXF ANSI_1251 Cyrillic + \U+03A9 layer name, $INSUNITS=1 inch scaling & importDxfBytes hierarchy
+            // "Контур" in Windows-1251 = \xCA\xEE\xED\xF2\xF3\xF0; "\U+03A9" -> UTF-8 \xCE\xA9
+            const std::string dxfCp =
+                "0\nSECTION\n2\nHEADER\n9\n$DWGCODEPAGE\n3\nANSI_1251\n9\n$INSUNITS\n70\n1\n0\nENDSEC\n"
+                "0\nSECTION\n2\nENTITIES\n"
+                "0\nLINE\n8\n\xCA\xEE\xED\xF2\xF3\xF0_\\U+03A9\n10\n0\n20\n0\n30\n0\n11\n1\n21\n0\n31\n0\n"
+                "0\nENDSEC\n0\nEOF\n";
+            const std::string expectedUtf8Layer = "\xD0\x9A\xD0\xBE\xD0\xBD\xD1\x82\xD1\x83\xD1\x80_\xCE\xA9";
+            io::ParsedDxfScene dxfRes{};
+            std::string dxfErr;
+            CHECK(io::parseDxfWeb({reinterpret_cast<const u8*>(dxfCp.data()), dxfCp.size()}, dxfRes, &dxfErr),
+                  "Phase 5b-1 parseDxfWeb parses ANSI_1251 + \\U+03A9 + inch DXF");
+            CHECK(dxfRes.items.size() == 1u && dxfRes.items[0].name == expectedUtf8Layer &&
+                  !dxfRes.items[0].paths.empty() && !dxfRes.items[0].paths[0].curves.empty() &&
+                  std::abs(dxfRes.items[0].paths[0].curves[0][3].x - 25.4) < 1e-9,
+                  "Phase 5b-1 parseDxfWeb decodes Cyrillic+Omega layer name and 1 in = 25.4 mm");
+
+            SceneStore sDxfUni; std::vector<CanonicalMesh> mDxfUni; io::MeshImportResult rDxfUni{};
+            CHECK(io::importDxfBytes({reinterpret_cast<const u8*>(dxfCp.data()), dxfCp.size()}, "unicode-R2000", sDxfUni, mDxfUni, jobs, rDxfUni),
+                  "Phase 5b-1 importDxfBytes imports single-layer Cyrillic DXF");
+            bool foundUtf8Layer = false;
+            for (u32 i = 0; i < sDxfUni.count(); ++i) {
+                if (sDxfUni.names()[i] == expectedUtf8Layer) foundUtf8Layer = true;
+            }
+            CHECK(sDxfUni.count() == 2u && foundUtf8Layer,
+                  "Phase 5b-1 importDxfBytes preserves root Group + exact UTF-8 layer name matching PWA");
         }
     }
 

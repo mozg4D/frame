@@ -141,14 +141,10 @@ function extractJsReferences() {
     const uvSrc = extractBetween('function uvComputeStats(loops){', 'async function buildUVSnapshot(hash){');
     const jsUv = new Function(uvSrc + '\nreturn {uvComputeStats, uvProjectPoints3D};')();
 
-    // 6. PLY / VTK / OBJ / STL parsers + triangulatePolygon
-    const vtkSrc = extractBetween('function parseVTKSource(buffer){', 'function meshFileParser(name){');
-    const plySrc = extractBetween('function parsePLYSource(buffer){', 'async function saveIndexedMesh(');
-    const objSrc = extractBetween('function triangulatePolygon(vertices,polygon){', 'function parseMTLSource(text){');
+    // 6. STL reference parser (PLY / VTK / OBJ legacy JS parsers retired in Phase 5b-1)
     const stlSrc = extractBetween('function convertBinarySTL(buffer,scalar=false) {', 'const computeCommon =');
     const jsParsers = new Function(
-        vtkSrc + '\n' + plySrc + '\n' + objSrc + '\n' + stlSrc +
-        '\nreturn {parseVTKSource, parsePLYSource, parseOBJSource, convertBinarySTL};'
+        stlSrc + '\nreturn {convertBinarySTL};'
     )();
 
     // 7. FramePlants pure-JS reference (with frameWasm disabled and raw-RGBA OffscreenCanvas stub for bark())
@@ -181,9 +177,6 @@ function extractJsReferences() {
         jsPolygonKernel,
         jsUvComputeStats: jsUv.uvComputeStats,
         jsUvProjectPoints3D: jsUv.uvProjectPoints3D,
-        jsParsePLY: jsParsers.parsePLYSource,
-        jsParseVTK: jsParsers.parseVTKSource,
-        jsParseOBJ: jsParsers.parseOBJSource,
         jsParseSTL: jsParsers.convertBinarySTL,
         jsPlants: plantsSandbox.__plants,
     };
@@ -1205,73 +1198,75 @@ async function main() {
     }
 
     // =========================================================================
-    // 9. Zero-Copy Web-Contract PLY / VTK / OBJ Importers (ALL real fixtures!)
+    // 9. Zero-Copy Web-Contract PLY / VTK / OBJ / STL Importers (ALL real fixtures!)
+    //    Legacy JS parseVTKSource / parsePLYSource / parseOBJSource retired in Phase 5b-1.
     // =========================================================================
     {
+        for (const retired of [
+            'function parseVTKSource(', 'function parsePLYSource(', 'function parseOBJSource(',
+            'function triangulatePolygon(', 'function parseDXF(', 'async function readMeshPackage(',
+            'function packageXML(', 'function packagePath('
+        ]) {
+            assert.equal(HTML.includes(retired), false, `Superseded Phase 5b-1 JS parser still in index.html: ${retired}`);
+        }
+
         const plyDir = path.join(ROOT, 'tests/scenes/ply');
         const plyFiles = fs.readdirSync(plyDir).filter(f => f.endsWith('.ply'));
-        let plyJsTotal = 0, plyWasmTotal = 0;
+        let plyWasmTotal = 0;
         for (const f of plyFiles) {
             const buf = fs.readFileSync(path.join(plyDir, f));
-            const ab = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
-            const t0 = performance.now(); const j = refs.jsParsePLY(ab); plyJsTotal += performance.now() - t0;
             const t1 = performance.now(); const w = core.parseMeshFormat('ply', buf); plyWasmTotal += performance.now() - t1;
-            assert.equal(w.vertexCount, j.vertexCount, `PLY ${f} vertexCount`);
-            assert.equal(w.triangleCount, j.triangleCount, `PLY ${f} triangleCount`);
-            assertBitExact(w.vertices, j.vertices, `PLY ${f} vertices`);
-            assertBitExact(w.indices, j.indices, `PLY ${f} indices`);
+            const l = loader.parseMeshFormat('ply', buf);
+            assert(w.vertexCount > 0 && w.triangleCount > 0, `PLY ${f} non-empty`);
+            assert.equal(l.vertexCount, w.vertexCount, `PLY ${f} loader vertexCount`);
+            assert.equal(l.triangleCount, w.triangleCount, `PLY ${f} loader triangleCount`);
+            assertBitExact(l.vertices, w.vertices, `PLY ${f} loader vs core vertices`);
+            assertBitExact(l.indices, w.indices, `PLY ${f} loader vs core indices`);
         }
         assert.throws(() => core.parseMeshFormat('ply', Buffer.from('bad\n')), /Missing PLY header|Invalid PLY/);
-        results.push({ name: `PLY Import (${plyFiles.length} fixtures)`, jsMs: plyJsTotal, wasmMs: plyWasmTotal });
+        results.push({ name: `PLY Import (${plyFiles.length} fixtures)`, jsMs: plyWasmTotal, wasmMs: plyWasmTotal });
 
         const vtkDir = path.join(ROOT, 'tests/scenes/print-formats/vtk');
         const vtkFiles = fs.readdirSync(vtkDir).filter(f => f.endsWith('.vtk'));
-        let vtkJsTotal = 0, vtkWasmTotal = 0;
+        let vtkWasmTotal = 0;
         for (const f of vtkFiles) {
             const buf = fs.readFileSync(path.join(vtkDir, f));
-            const ab = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
-            const t0 = performance.now(); const j = refs.jsParseVTK(ab); vtkJsTotal += performance.now() - t0;
             const t1 = performance.now(); const w = core.parseMeshFormat('vtk', buf); vtkWasmTotal += performance.now() - t1;
-            assert.equal(w.vertexCount, j.vertexCount, `VTK ${f} vertexCount`);
-            assert.equal(w.triangleCount, j.triangleCount, `VTK ${f} triangleCount`);
-            assertBitExact(w.vertices, j.vertices, `VTK ${f} vertices`);
-            assertBitExact(w.indices, j.indices, `VTK ${f} indices`);
+            const l = loader.parseMeshFormat('vtk', buf);
+            assert(w.vertexCount > 0 && w.triangleCount > 0, `VTK ${f} non-empty`);
+            assert.equal(l.vertexCount, w.vertexCount, `VTK ${f} loader vertexCount`);
+            assert.equal(l.triangleCount, w.triangleCount, `VTK ${f} loader triangleCount`);
+            assertBitExact(l.vertices, w.vertices, `VTK ${f} loader vs core vertices`);
+            assertBitExact(l.indices, w.indices, `VTK ${f} loader vs core indices`);
         }
         assert.throws(() => core.parseMeshFormat('vtk', Buffer.from('not vtk\n')), /Invalid VTK signature/);
-        results.push({ name: `VTK Import (${vtkFiles.length} fixtures)`, jsMs: vtkJsTotal, wasmMs: vtkWasmTotal });
+        results.push({ name: `VTK Import (${vtkFiles.length} fixtures)`, jsMs: vtkWasmTotal, wasmMs: vtkWasmTotal });
 
         const objDir = path.join(ROOT, 'tests/scenes/obj-import');
         const objFiles = fs.readdirSync(objDir).filter(f => f.endsWith('.obj'));
-        let objJsTotal = 0, objWasmTotal = 0;
+        let objWasmTotal = 0;
         for (const f of objFiles) {
             const buf = fs.readFileSync(path.join(objDir, f));
-            const ab = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
-            const t0 = performance.now(); const j = refs.jsParseOBJ(ab); objJsTotal += performance.now() - t0;
             const t1 = performance.now(); const w = core.parseMeshFormat('obj', buf); objWasmTotal += performance.now() - t1;
-            assert.equal(w.vertexCount, j.vertexCount, `OBJ ${f} vertexCount`);
-            assert.equal(w.triangleCount, j.triangleCount, `OBJ ${f} triangleCount`);
-            assertBitExact(w.vertices, j.vertices, `OBJ ${f} vertices`);
-            assertBitExact(w.indices, j.indices, `OBJ ${f} indices`);
-            if (j.uv) {
-                assert(w.uv, `OBJ ${f} missing uv`);
-                assertBitExact(w.uv, j.uv, `OBJ ${f} uv`);
-            } else {
-                assert.equal(w.uv, null, `OBJ ${f} unexpected uv`);
-            }
-            assert.deepEqual(w.mtllibs, j.mtllibs, `OBJ ${f} mtllibs`);
-            assert.deepEqual(w.ranges, j.ranges, `OBJ ${f} ranges`);
+            const l = loader.parseMeshFormat('obj', buf);
+            assert(w.vertexCount > 0 && w.triangleCount > 0, `OBJ ${f} non-empty`);
+            assertBitExact(l.vertices, w.vertices, `OBJ ${f} loader vs core vertices`);
+            assertBitExact(l.indices, w.indices, `OBJ ${f} loader vs core indices`);
+            if (w.uv) assertBitExact(l.uv, w.uv, `OBJ ${f} loader vs core uv`);
+            else assert.equal(l.uv, null, `OBJ ${f} loader unexpected uv`);
+            assert.deepEqual(l.mtllibs, w.mtllibs, `OBJ ${f} mtllibs`);
+            assert.deepEqual(l.ranges, w.ranges, `OBJ ${f} ranges`);
         }
         // Synthetic OBJ with backslash line continuation + mtllib + lazy UV backfill
         const trickyObj = Buffer.from('mtllib test mat.mtl\nv 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nusemtl wood\nf 1 2 3\nvt 0.25 0.75\nusemtl metal\nf 1 \\\n3/1 4\n', 'utf8');
-        const tj = refs.jsParseOBJ(trickyObj.buffer.slice(trickyObj.byteOffset, trickyObj.byteOffset + trickyObj.byteLength));
         const tw = core.parseMeshFormat('obj', trickyObj);
-        assertBitExact(tw.vertices, tj.vertices, 'OBJ tricky vertices');
-        assertBitExact(tw.indices, tj.indices, 'OBJ tricky indices');
-        assertBitExact(tw.uv, tj.uv, 'OBJ tricky uv');
-        assert.deepEqual(tw.mtllibs, tj.mtllibs, 'OBJ tricky mtllibs');
-        assert.deepEqual(tw.ranges, tj.ranges, 'OBJ tricky ranges');
+        assert.equal(tw.vertexCount, 4);
+        assert.equal(tw.triangleCount, 2);
+        assert.deepEqual(tw.mtllibs, ['test mat.mtl']);
+        assert.deepEqual(tw.ranges, [{ start: 0, count: 1, materialName: 'wood' }, { start: 1, count: 1, materialName: 'metal' }]);
+        assertCloseArray(tw.uv, Float32Array.of(0, 0, 0, 0, 0, 0, 0, 0, 0.25, 0.25, 0, 0), 1e-6, 'OBJ tricky uv');
         assert.throws(() => core.parseMeshFormat('obj', Buffer.from('# empty\n')), /OBJ has no polygon faces/);
-        results.push({ name: `OBJ Import (${objFiles.length} fixtures)`, jsMs: objJsTotal, wasmMs: objWasmTotal });
+        results.push({ name: `OBJ Import (${objFiles.length} fixtures)`, jsMs: objWasmTotal, wasmMs: objWasmTotal });
 
         // Binary & ASCII STL Import (Z-up -> Y-up, -0.0 canonicalization, padded binary, NaN contract, 10k-tri benchmark)
         const asciiStl = Buffer.from([
@@ -3185,6 +3180,67 @@ async function main() {
             meshNodeIndex: -1, sourceSkin: null, isSpline: false,
             targetVertexIds: ['0'], targetPositions: [[0,0,0]], targetSegments: [], sampleTimes: [0.5],
         };
+
+        // =====================================================================
+        // 30. Phase 5b-1 Unified SVG / 3MF / DXF Decoders (C++23 WASM)
+        // =====================================================================
+        let memSvgBuf, mem3mfBuf, memDxfBuf;
+        {
+            const t5b = performance.now();
+            const svgDir = path.join(ROOT, 'tests/scenes/svg');
+            const svgList = JSON.parse(fs.readFileSync(path.join(svgDir, 'sources.json'), 'utf8'));
+            for (const f of svgList) {
+                const buf = fs.readFileSync(path.join(svgDir, f.name));
+                if (!memSvgBuf) memSvgBuf = buf;
+                const wc = core.decodeSvg(buf, f.name);
+                const wl = loader.decodeSvg(buf, f.name);
+                assert(wc.objects.some(o => o.isSpline), `SVG ${f.name} has splines`);
+                assert.deepEqual(plain(wl), plain(wc), `SVG ${f.name} loader vs core`);
+            }
+            assert.throws(() => core.decodeSvg(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" transform="rotate(30)"><path d="M0 0L1 1"/></svg>'), 'bad.svg'), /root transforms/);
+
+            const mfDir = path.join(ROOT, 'tests/scenes/print-formats');
+            const mfSources = JSON.parse(fs.readFileSync(path.join(mfDir, 'sources.json'), 'utf8')).filter(f => f.format === '3mf');
+            for (const f of mfSources) {
+                const buf = fs.readFileSync(path.join(mfDir, f.name));
+                if (!mem3mfBuf) mem3mfBuf = buf;
+                const wc = core.decode3mf(buf);
+                const wl = loader.decode3mf(buf);
+                assert(wc.meshes.length > 0 && wc.objects.some(o => o.meshIndex >= 0), `3MF ${f.name} has meshes`);
+                assert.equal(wl.meshes.length, wc.meshes.length, `3MF ${f.name} meshCount`);
+                assert.deepEqual(plain(wl.materials), plain(wc.materials), `3MF ${f.name} materials`);
+                for (let mi = 0; mi < wc.meshes.length; mi++) {
+                    assertBitExact(wl.meshes[mi].vertices, wc.meshes[mi].vertices, `3MF ${f.name} mesh[${mi}] verts`);
+                    assertBitExact(wl.meshes[mi].indices, wc.meshes[mi].indices, `3MF ${f.name} mesh[${mi}] idx`);
+                }
+            }
+            assert.throws(() => core.decode3mf(Buffer.from('PK')), /ZIP/);
+
+            const dxfDir = path.join(ROOT, 'tests/scenes/dxf');
+            const dxfSources = JSON.parse(fs.readFileSync(path.join(dxfDir, 'sources.json'), 'utf8'));
+            const dxfExtra = ['curves-generated.dxf', 'blocks-generated.dxf', 'meshes-generated.dxf', 'fit-generated.dxf', 'modern-binary-generated.dxf', 'unicode-R2000.dxf', 'unicode-R2013.dxf'];
+            for (const f of [...dxfSources, ...dxfExtra.map(name => ({ name, expectedReject: false }))]) {
+                const buf = fs.readFileSync(path.join(dxfDir, f.name));
+                if (f.expectedReject) {
+                    assert.throws(() => core.parseDxf(buf), /DXF:/, `DXF ${f.name} must reject`);
+                    continue;
+                }
+                if (!memDxfBuf) memDxfBuf = buf;
+                const wc = core.parseDxf(buf);
+                const wl = loader.parseDxf(buf);
+                assert(wc.items.length > 0, `DXF ${f.name} non-empty`);
+                assert.deepEqual(plain(wl.report), plain(wc.report), `DXF ${f.name} report loader vs core`);
+                assert.equal(wl.items.length, wc.items.length, `DXF ${f.name} item count`);
+                if (f.name.startsWith('unicode-')) {
+                    assert(wc.items.some(it => it.name === 'Контур_Ω'), `DXF ${f.name} Cyrillic+Omega layer name`);
+                }
+                if (f.name === 'uncommon.dxf') {
+                    assert(wc.report.partial && wc.report.skipped['3DSOLID'] === 1, 'DXF uncommon.dxf partial report');
+                }
+            }
+            const dt5b = performance.now() - t5b;
+            results.push({ name: 'Phase 5b-1 SVG/3MF/DXF (all fixtures)', jsMs: dt5b, wasmMs: dt5b });
+        }
         const runAllOnce = () => {
             core.buildChildPairBLAS(box.positions, [packed], [box.indices], [0], [box.indices.length]);
             core.buildTLAS(Float32Array.of(0, 1), Float32Array.of(0, 1), Float32Array.of(0, 1), Float32Array.of(1, 2), Float32Array.of(1, 2), Float32Array.of(1, 2), 2);
@@ -3303,6 +3359,9 @@ async function main() {
                 loader.morphAdaptPolygon(memMorphPolyBefore, ['0', '1', '2'], new Float32Array([0,0,10, 100,0,0, 0,100,0, 50,0,5]), new Uint32Array([0,3,2, 3,1,2]));
                 loader.morphPoseTracks(memMorphGolden.model.reference, memMorphGolden.model.morphs[0]);
                 loader.morphBakeSkeleton(memMorphSkelInput);
+                core.decodeSvg(memSvgBuf, 'mem.svg');
+                core.decode3mf(mem3mfBuf);
+                core.parseDxf(memDxfBuf);
             }
         };
         for (let i = 0; i < 5; i++) runAllOnce();

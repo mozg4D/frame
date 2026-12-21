@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-g5JFLZZA6i6QqMFD/1rZdN4OCuYBPtn3VPCy4C6S2Ew=">
-<meta name="frame-version" content="2026 21 dec 18:55">
+<meta name="frame-wasm" content="sha256-qBLljxKsoI736MTma7TDTolG1Atd/zhgdmgbN33NBXA=">
+<meta name="frame-version" content="2026 21 dec 19:45">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -35129,7 +35129,100 @@ const FrameWasmCore=(()=>{
     morphEvaluate(model,values=null){requireReady();stats.morphOps++;return morphHelpers.morphEvaluate(ex,allocCopy,takeBytes,model,values);},
     morphInverse(model,targets,options={}){requireReady();stats.morphOps++;return morphHelpers.morphInverse(ex,allocCopy,takeBytes,model,targets,options);},
     morphPoseTracks(reference,channel){requireReady();stats.morphOps++;return morphHelpers.morphPoseTracks(ex,allocCopy,takeBytes,reference,channel);},
-    morphBakeSkeleton(input){requireReady();stats.morphOps++;return morphHelpers.morphBakeSkeleton(ex,allocCopy,takeBytes,input);}
+    morphBakeSkeleton(input){requireReady();stats.morphOps++;return morphHelpers.morphBakeSkeleton(ex,allocCopy,takeBytes,input);},
+    unpackSvgo(bytes){
+      const d=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+      if(bytes.byteLength<8||d.getUint32(0,true)!==0x4f475653)throw Error('Invalid SVGO response');
+      let o=4;
+      const rU8=()=>bytes[o++],rU32=()=>{const v=d.getUint32(o,true);o+=4;return v;},rI32=()=>{const v=d.getInt32(o,true);o+=4;return v;},rF64=()=>{const v=d.getFloat64(o,true);o+=8;return v;},rStr=()=>{const n=rU32(),s=n?td.decode(bytes.subarray(o,o+n)):'';o+=n;return s;};
+      const oc=rU32(),objects=new Array(oc);
+      for(let i=0;i<oc;i++){
+        const parentIndex=rI32(),isSpline=rU8()!==0,name=rStr(),matrix=new Float64Array(12);
+        for(let k=0;k<12;k++)matrix[k]=rF64();
+        let data=null;
+        if(isSpline){
+          const next=rU32(),angle=Math.max(1,Math.round(rF64()||10)),vc=rU32(),vIds=new Array(vc),vertices={};
+          for(let j=0;j<vc;j++){const id=rStr();vIds[j]=id;vertices[id]=[rF64(),rF64(),rF64()];}
+          const sc=rU32(),sIds=new Array(sc),segments={};
+          for(let j=0;j<sc;j++){const id=rStr(),a=vIds[rU32()],b=vIds[rU32()],ha=[rF64(),rF64(),rF64()],hb=[rF64(),rF64(),rF64()],sequence=rStr();sIds[j]=id;segments[id]={id,a,b,ha,hb,sequence};}
+          const qc=rU32(),sequences=new Array(qc);
+          for(let j=0;j<qc;j++){const id=rStr(),closed=rU8()!==0,fi=rU32(),sn=rU32(),segs=new Array(sn);for(let k=0;k<sn;k++)segs[k]=sIds[rU32()];sequences[j]={id,segments:segs,closed,first:fi===0xffffffff?null:vIds[fi]};}
+          data={version:2,approximation:{angle},next,vertices,segments,sequences,freeHandles:{}};
+        }
+        objects[i]={parentIndex,isSpline,name,matrix,data};
+      }
+      return {objects};
+    },
+    unpack3mfo(bytes){
+      const d=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+      if(bytes.byteLength<8||d.getUint32(0,true)!==0x4f464d33)throw Error('Invalid 3MFO response');
+      let o=4;
+      const rU8=()=>bytes[o++],rU32=()=>{const v=d.getUint32(o,true);o+=4;return v;},rI32=()=>{const v=d.getInt32(o,true);o+=4;return v;},rF64=()=>{const v=d.getFloat64(o,true);o+=8;return v;},rStr=()=>{const n=rU32(),s=n?td.decode(bytes.subarray(o,o+n)):'';o+=n;return s;},a4=()=>{o=(o+3)&~3;};
+      const mc=rU32(),materials=new Array(mc);
+      for(let i=0;i<mc;i++)materials[i]={name:rStr(),h:rF64(),s:rF64(),l:rF64(),rough:rF64(),metal:rF64(),opac:rF64(),alphaMode:rU8()};
+      const msc=rU32(),meshes=new Array(msc);
+      for(let i=0;i<msc;i++){
+        const vc=rU32(),tc=rU32();a4();
+        const pb=vc*12,vertices=vc?(((bytes.byteOffset+o)&3)===0?new Float32Array(bytes.buffer,bytes.byteOffset+o,vc*3).slice():new Float32Array(bytes.slice(o,o+pb).buffer)):new Float32Array(0);o+=pb;
+        const ib=tc*12,indices=tc?(((bytes.byteOffset+o)&3)===0?new Uint32Array(bytes.buffer,bytes.byteOffset+o,tc*3).slice():new Uint32Array(bytes.slice(o,o+ib).buffer)):new Uint32Array(0);o+=ib;
+        const rc=rU32(),ranges=new Array(rc);
+        for(let j=0;j<rc;j++){const start=rU32(),count=rU32(),mat=rI32();ranges[j]={start,count,material:mat<0?undefined:mat};}
+        meshes[i]={vertices,indices,ranges,nativeExact:true,vertexCount:vc,triangleCount:tc};
+      }
+      const oc=rU32(),objects=new Array(oc);
+      for(let i=0;i<oc;i++){const parentIndex=rI32(),name=rStr(),matrix=new Float64Array(12);for(let k=0;k<12;k++)matrix[k]=rF64();objects[i]={parentIndex,name,matrix,meshIndex:rI32()};}
+      return {materials,meshes,objects};
+    },
+    unpackDxfo(bytes){
+      const d=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+      if(bytes.byteLength<8||d.getUint32(0,true)!==0x4f465844)throw Error('Invalid DXFO response');
+      let o=4;
+      const rU8=()=>bytes[o++],rU32=()=>{const v=d.getUint32(o,true);o+=4;return v;},rI32=()=>{const v=d.getInt32(o,true);o+=4;return v;},rF64=()=>{const v=d.getFloat64(o,true);o+=8;return v;},rStr=()=>{const n=rU32(),s=n?td.decode(bytes.subarray(o,o+n)):'';o+=n;return s;},a4=()=>{o=(o+3)&~3;},a8=()=>{o=(o+7)&~7;};
+      const version=rStr()||null,encoding=rStr()||null,hasUnits=rU8()!==0,uVal=rI32(),scale=rF64(),entities=rF64(),expanded=rF64(),curves=rF64(),triangles=rF64(),partial=rU8()!==0;
+      const skipped={},sc=rU32();for(let i=0;i<sc;i++)skipped[rStr()]=rF64();
+      const features={},fc=rU32();for(let i=0;i<fc;i++)features[rStr()]=rF64();
+      const report={format:'DXF',version,encoding,units:hasUnits?uVal:null,scale,entities,expanded,curves,triangles,skipped,features,partial};
+      const ic=rU32(),items=new Array(ic);
+      for(let i=0;i<ic;i++){
+        const name=rStr(),visible=rU8()!==0,isMesh=rU8()!==0;
+        if(isMesh){
+          const vc=rU32(),tc=rU32();a4();
+          const pb=vc*12,vertices=vc?(((bytes.byteOffset+o)&3)===0?new Float32Array(bytes.buffer,bytes.byteOffset+o,vc*3).slice():new Float32Array(bytes.slice(o,o+pb).buffer)):new Float32Array(0);o+=pb;
+          const ib=tc*12,indices=tc?(((bytes.byteOffset+o)&3)===0?new Uint32Array(bytes.buffer,bytes.byteOffset+o,tc*3).slice():new Uint32Array(bytes.slice(o,o+ib).buffer)):new Uint32Array(0);o+=ib;
+          items[i]={name,visible,raw:{vertices,indices,vertexCount:vc,triangleCount:tc,nativeExact:true,ranges:[]}};
+        }else{
+          const pc=rU32(),paths=new Array(pc);
+          for(let j=0;j<pc;j++){
+            const closed=rU8()!==0,cc=rU32();a8();
+            const f64=((bytes.byteOffset+o)&7)===0?new Float64Array(bytes.buffer,bytes.byteOffset+o,cc*12):new Float64Array(bytes.slice(o,o+cc*96).buffer);o+=cc*96;
+            const cArr=new Array(cc);
+            for(let k=0;k<cc;k++){const b=k*12;cArr[k]=[[f64[b],f64[b+1],f64[b+2]],[f64[b+3],f64[b+4],f64[b+5]],[f64[b+6],f64[b+7],f64[b+8]],[f64[b+9],f64[b+10],f64[b+11]]];}
+            paths[j]={closed,curves:cArr};
+          }
+          items[i]={name,visible,paths};
+        }
+      }
+      return {items,report};
+    },
+    decodeSvg(bytes,fileName='scene.svg'){
+      requireReady();stats.ioOps++;
+      const u8=bytes instanceof Uint8Array?bytes:new Uint8Array(bytes),nb=te.encode(String(fileName??'scene.svg'));
+      const p=u8.byteLength?allocCopy(u8):0,pn=nb.byteLength?allocCopy(nb):0;
+      try{return api.unpackSvgo(takeBytes(ex.frame_wasm_decode_svg(p,u8.byteLength>>>0,pn,nb.byteLength>>>0)));}
+      finally{if(pn)ex.frame_wasm_free(pn);if(p)ex.frame_wasm_free(p);}
+    },
+    decode3mf(bytes){
+      requireReady();stats.ioOps++;
+      const u8=bytes instanceof Uint8Array?bytes:new Uint8Array(bytes),p=u8.byteLength?allocCopy(u8):0;
+      try{return api.unpack3mfo(takeBytes(ex.frame_wasm_decode_3mf(p,u8.byteLength>>>0)));}
+      finally{if(p)ex.frame_wasm_free(p);}
+    },
+    parseDxf(bytes){
+      requireReady();stats.ioOps++;
+      const u8=bytes instanceof Uint8Array?bytes:new Uint8Array(bytes),p=u8.byteLength?allocCopy(u8):0;
+      try{return api.unpackDxfo(takeBytes(ex.frame_wasm_parse_dxf(p,u8.byteLength>>>0)));}
+      finally{if(p)ex.frame_wasm_free(p);}
+    }
   });
   globalThis.frameWasm=api;
   warmup().catch(()=>{}); // start() awaits the same promise and reports initialization errors.
@@ -56858,22 +56951,27 @@ fn occupied(p:vec2i,channel:u32)->bool{
       runImport(file.name, () => file.arrayBuffer());
     });
 
-    async function parseInWorker(parser,buffer){
-      const wasmKind=parser===convertBinarySTL?'stl':parser===parsePLYSource?'ply':parser===parseVTKSource?'vtk':parser===parseOBJSource?'obj':null;
-      const wasmMod=wasmKind?FrameWasmCore?.compiledModule?.():null;
-      if(wasmMod){
+    async function parseInWorker(parser,buffer,extra=null){
+      const wasmKind=typeof parser==='string'?parser:parser===convertBinarySTL?'stl':null;
+      if(wasmKind){
+        if(!FrameWasmCore.isReady())await FrameWasmCore.ready;
+        const wasmMod=FrameWasmCore.compiledModule();
+        if(!wasmMod)throw Error('Frame WASM core unavailable for '+wasmKind.toUpperCase());
         const url=parseInWorker._wasmUrl??=URL.createObjectURL(new Blob([
           FrameWasmCore.workerRuntimeSource(),
-          ';onmessage=e=>{try{const {buffer:buf,module:mod,kind}=e.data;const rt=createWorkerWasmRuntime(mod);if(!rt)throw Error("WASM_UNAVAILABLE");const u8=new Uint8Array(buf),p=rt.alloc(u8);let h=0;try{if(kind==="ply")h=rt.ex.frame_wasm_parse_ply(p,u8.byteLength>>>0);else if(kind==="vtk")h=rt.ex.frame_wasm_parse_vtk(p,u8.byteLength>>>0);else if(kind==="stl")h=rt.ex.frame_wasm_parse_stl(p,u8.byteLength>>>0);else h=rt.ex.frame_wasm_parse_obj(p,u8.byteLength>>>0);if(!h)throw Error(rt.err());const hp=rt.ex.frame_wasm_parsed_mesh_header(h);if(!hp)throw Error("Invalid WASM parsed mesh header");const d=new DataView(rt.mem.buffer);const vc=d.getUint32(hp,true),tc=d.getUint32(hp+4,true),vp=d.getUint32(hp+8,true),ip=d.getUint32(hp+12,true),up=d.getUint32(hp+16,true),mp=d.getUint32(hp+20,true),ml=d.getUint32(hp+24,true);const vertices=vp&&vc?new Float32Array(rt.mem.buffer,vp,vc*3).slice():new Float32Array(0);const indices=ip&&tc?new Uint32Array(rt.mem.buffer,ip,tc*3).slice():new Uint32Array(0);const res={vertices,indices,vertexCount:vc,triangleCount:tc,nativeExact:true};const tr=[vertices.buffer,indices.buffer];if(kind==="stl")res.backend="wasm-core";else if(kind==="obj"){const uv=up&&tc?new Float32Array(rt.mem.buffer,up,tc*6).slice():null;res.uv=uv;if(uv)tr.push(uv.buffer);const meta=mp&&ml?JSON.parse(rt.td.decode(new Uint8Array(rt.mem.buffer,mp,ml))):{mtllibs:[],ranges:[]};res.mtllibs=meta.mtllibs||[];res.ranges=meta.ranges||[];}postMessage({result:res,wasmUsed:true},tr);}finally{if(h)rt.ex.frame_wasm_parsed_mesh_free(h);rt.ex.frame_wasm_free(p);}}catch(error){postMessage({error:error.message});}};'
+          ';onmessage=e=>{try{const {buffer:buf,module:mod,kind,extra}=e.data;const rt=createWorkerWasmRuntime(mod);if(!rt)throw Error("WASM_UNAVAILABLE");const u8=new Uint8Array(buf),p=u8.byteLength?rt.alloc(u8):0;let h=0,pn=0;try{if(kind==="dxf"||kind==="3mf"||kind==="svg"){if(kind==="dxf")h=rt.ex.frame_wasm_parse_dxf(p,u8.byteLength>>>0);else if(kind==="3mf")h=rt.ex.frame_wasm_decode_3mf(p,u8.byteLength>>>0);else{const nb=rt.te.encode(String(extra??"scene.svg"));pn=nb.byteLength?rt.alloc(nb):0;h=rt.ex.frame_wasm_decode_svg(p,u8.byteLength>>>0,pn,nb.byteLength>>>0);}if(!h)throw Error(rt.err());const len=rt.ex.frame_wasm_bytes_len(h),ptr=rt.ex.frame_wasm_bytes_ptr(h);const rawBytes=ptr&&len?new Uint8Array(rt.mem.buffer,ptr,len).slice():new Uint8Array(0);rt.ex.frame_wasm_bytes_free(h);h=0;postMessage({rawBytes,wasmUsed:true},[rawBytes.buffer]);}else{if(kind==="ply")h=rt.ex.frame_wasm_parse_ply(p,u8.byteLength>>>0);else if(kind==="vtk")h=rt.ex.frame_wasm_parse_vtk(p,u8.byteLength>>>0);else if(kind==="stl")h=rt.ex.frame_wasm_parse_stl(p,u8.byteLength>>>0);else h=rt.ex.frame_wasm_parse_obj(p,u8.byteLength>>>0);if(!h)throw Error(rt.err());const hp=rt.ex.frame_wasm_parsed_mesh_header(h);if(!hp)throw Error("Invalid WASM parsed mesh header");const d=new DataView(rt.mem.buffer);const vc=d.getUint32(hp,true),tc=d.getUint32(hp+4,true),vp=d.getUint32(hp+8,true),ip=d.getUint32(hp+12,true),up=d.getUint32(hp+16,true),mp=d.getUint32(hp+20,true),ml=d.getUint32(hp+24,true);const vertices=vp&&vc?new Float32Array(rt.mem.buffer,vp,vc*3).slice():new Float32Array(0);const indices=ip&&tc?new Uint32Array(rt.mem.buffer,ip,tc*3).slice():new Uint32Array(0);const res={vertices,indices,vertexCount:vc,triangleCount:tc,nativeExact:true};const tr=[vertices.buffer,indices.buffer];if(kind==="stl")res.backend="wasm-core";else if(kind==="obj"){const uv=up&&tc?new Float32Array(rt.mem.buffer,up,tc*6).slice():null;res.uv=uv;if(uv)tr.push(uv.buffer);const meta=mp&&ml?JSON.parse(rt.td.decode(new Uint8Array(rt.mem.buffer,mp,ml))):{mtllibs:[],ranges:[]};res.mtllibs=meta.mtllibs||[];res.ranges=meta.ranges||[];}postMessage({result:res,wasmUsed:true},tr);}}finally{if(h){if(kind==="dxf"||kind==="3mf"||kind==="svg")rt.ex.frame_wasm_bytes_free(h);else rt.ex.frame_wasm_parsed_mesh_free(h);}if(pn)rt.ex.frame_wasm_free(pn);if(p)rt.ex.frame_wasm_free(p);}}catch(error){postMessage({error:error.message});}};'
         ],{type:'text/javascript'}));
         const worker=new Worker(url);
         try{
           const msg=await new Promise((resolve,reject)=>{
             worker.onmessage=e=>e.data.error?reject(Error(e.data.error)):resolve(e.data);
             worker.onerror=e=>reject(Error(e.message));
-            worker.postMessage({buffer,module:wasmMod,kind:wasmKind},[buffer]);
+            worker.postMessage({buffer,module:wasmMod,kind:wasmKind,extra},[buffer]);
           });
           if(msg.wasmUsed)FrameWasmCore.recordWorkerStat('parse');
+          if(wasmKind==='dxf')return FrameWasmCore.unpackDxfo(msg.rawBytes);
+          if(wasmKind==='3mf')return FrameWasmCore.unpack3mfo(msg.rawBytes);
+          if(wasmKind==='svg')return FrameWasmCore.unpackSvgo(msg.rawBytes);
           return msg.result;
         }finally{worker.terminate();}
       }
@@ -56885,8 +56983,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
             stepMode ? FrameWasmCore.splineWorkerRuntimeSource() + ';' +
               document.getElementById('frame-spline-kernel').textContent +
               ';' + frameCellLoops.toString() + ';' : '',
-            triangulatePolygon.toString(),
-            ';const parse=' + parser.toString() + ';onmessage=e=>{if(e.data?.op==="init-wasm"){globalThis.frameWasm=createWorkerSplineBridge(createWorkerWasmRuntime(e.data.module));return;}try{const r=parse(e.data),buffers=new Set();function collect(x){if(ArrayBuffer.isView(x))buffers.add(x.buffer);else if(x instanceof ArrayBuffer)buffers.add(x);else if(x&&typeof x==="object")for(const v of Object.values(x))collect(v);}collect(r);postMessage(r,[...buffers]);}catch(error){postMessage({error:error.message});}}'
+            'const parse=' + parser.toString() + ';onmessage=e=>{if(e.data?.op==="init-wasm"){globalThis.frameWasm=createWorkerSplineBridge(createWorkerWasmRuntime(e.data.module));return;}try{const r=parse(e.data),buffers=new Set();function collect(x){if(ArrayBuffer.isView(x))buffers.add(x.buffer);else if(x instanceof ArrayBuffer)buffers.add(x);else if(x&&typeof x==="object")for(const v of Object.values(x))collect(v);}collect(r);postMessage(r,[...buffers]);}catch(error){postMessage({error:error.message});}}'
           ], { type: 'text/javascript' })), worker = new Worker(url);
       URL.revokeObjectURL(url);
       try {
@@ -60594,131 +60691,6 @@ state.pending = false; }
           return crc >>> 0;
         };
       })();
-    function packagePath(path,base=''){
-      if (typeof path !== 'string' || /[?#\0]/.test(path) || /^[a-z][a-z\d+.-]*:/i.test(path))
-        throw Error('Invalid package path');
-      const parts = (path.startsWith('/') ? '' : base) + decodeURIComponent(path).replaceAll('\\', '/'), out = [];
-      for (const p of parts.split('/'))
-        if (p && p !== '.') {
-        if (p === '..') {
-          if (!out.length) throw Error('Package path escapes root');
-          out.pop();
-        } else out.push(p);
-      }
-      return out.join('/');
-    }
-    async function readMeshPackage(file){
-      const tail = new Uint8Array(await file.slice(Math.max(0, file.size - 65557)).arrayBuffer()),
-        v = new DataView(tail.buffer);
-      let end = tail.length - 22;
-      for (; end >= 0; end--)
-        if (v.getUint32(end, true) === 0x06054b50 && end + 22 + v.getUint16(end + 20, true) === tail.length)
-        break;
-      if (end < 0 || v.getUint16(end + 4, true) || v.getUint16(end + 6, true) ||
-          v.getUint16(end + 8, true) !== v.getUint16(end + 10, true))
-        throw Error('Invalid ZIP directory');
-      let count = v.getUint16(end + 10, true), size = v.getUint32(end + 12, true),
-        start = v.getUint32(end + 16, true), directoryEnd = file.size - tail.length + end;
-      const uint64=(d,at)=>{const n=Number(d.getBigUint64(at,true));if(!Number.isSafeInteger(n))throw Error('ZIP64 integer exceeds precision');return n;};
-      if (count === 65535 || size === 0xffffffff || start === 0xffffffff) {
-        if (end < 20 || v.getUint32(end - 20, true) !== 0x07064b50 ||
-            v.getUint32(end - 16, true) || v.getUint32(end - 4, true) !== 1)
-          throw Error('Invalid ZIP64 locator');
-        directoryEnd = uint64(v, end - 12);
-        const z = new DataView(await file.slice(directoryEnd, directoryEnd + 56).arrayBuffer());
-        if (z.byteLength !== 56 || z.getUint32(0, true) !== 0x06064b50 ||
-            uint64(z, 4) < 44 || z.getUint32(16, true) || z.getUint32(20, true) ||
-            uint64(z, 24) !== uint64(z, 32))
-          throw Error('Invalid ZIP64 directory');
-        count = uint64(z, 32);
-        size = uint64(z, 40);
-        start = uint64(z, 48);
-      }
-      if(count>100000||size>64*1024*1024||start+size>directoryEnd)throw Error('Unsupported ZIP directory size');
-      const bytes=new Uint8Array(await file.slice(start,start+size).arrayBuffer()),d=new DataView(bytes.buffer),decoder=new TextDecoder('utf-8',{fatal:true}),entries=new Map();let at=0,total=0;
-      for (let i = 0; i < count; i++) {
-        if (at + 46 > bytes.length || d.getUint32(at, true) !== 0x02014b50)
-          throw Error('Invalid ZIP entry');
-        const flags = d.getUint16(at + 8, true), method = d.getUint16(at + 10, true),
-          crc = d.getUint32(at + 16, true), n = d.getUint16(at + 28, true),
-          extra = d.getUint16(at + 30, true), comment = d.getUint16(at + 32, true);
-        let packed = d.getUint32(at + 20, true), length = d.getUint32(at + 24, true), offset =
-          d.getUint32(at + 42, true);
-        if (at + 46 + n + extra + comment > bytes.length)
-          throw Error('Truncated ZIP directory entry');
-        if ([packed, length, offset].includes(0xffffffff)) {
-          let found = false;
-          for (let p = at + 46 + n; p < at + 46 + n + extra;) {
-            if (p + 4 > at + 46 + n + extra) throw Error('Invalid ZIP extra field');
-            const id = d.getUint16(p, true), size = d.getUint16(p + 2, true), limit = p + 4 + size;
-            if (limit > at + 46 + n + extra) throw Error('Invalid ZIP extra extent');
-            if (id === 1) {
-              let q = p + 4;
-              const next = () => {
-                if (q + 8 > limit) throw Error('Truncated ZIP64 entry');
-                const n = uint64(d, q);
-                q += 8;
-                return n;
-              };
-              if (length === 0xffffffff) length = next();
-              if (packed === 0xffffffff) packed = next();
-              if (offset === 0xffffffff) offset = next();
-              found = true;
-              break;
-            }
-            p = limit;
-          }
-          if (!found) throw Error('Missing ZIP64 entry');
-        }
-        if (flags & 1 || ![0, 8].includes(method) || length > 256 * 1024 * 1024 ||
-            offset + 30 + packed > start || d.getUint16(at + 34, true))
-          throw Error('Unsupported or truncated ZIP entry');
-        const path = packagePath(decoder.decode(bytes.subarray(at + 46, at + 46 + n))), key =
-          path.toLowerCase();
-        if (entries.has(key)) throw Error('Duplicate ZIP part');
-        entries.set(key, { path, flags, method, crc, packed, length, offset });
-        at += 46 + n + extra + comment;
-      }
-      if(at!==bytes.length)throw Error('Invalid ZIP directory extent');
-      return {
-        has: path => entries.has(packagePath(path).toLowerCase()),
-        read: async path => {
-          const e = entries.get(packagePath(path).toLowerCase());
-          if (!e) throw Error('Missing package part: ' + path);
-          total += e.length;
-          if (total > 512 * 1024 * 1024) throw Error('Package decoded data limit');
-          const header = new DataView(await file.slice(e.offset, e.offset + 30).arrayBuffer());
-          if (header.getUint32(0, true) !== 0x04034b50 || header.getUint16(8, true) !== e.method ||
-              header.getUint16(6, true) !== e.flags)
-            throw Error('Invalid ZIP local header');
-          const nameSize = header.getUint16(26, true), first =
-            e.offset + 30 + nameSize + header.getUint16(28, true);
-          if (first + e.packed > start || packagePath(decoder.decode(
-                await file.slice(e.offset + 30, e.offset + 30 + nameSize).arrayBuffer()
-              )).toLowerCase() !== e.path.toLowerCase())
-            throw Error('Invalid ZIP local part');
-          let stream = file.slice(first, first + e.packed).stream();
-          if (e.method === 8)
-            stream = stream.pipeThrough(new DecompressionStream('deflate-raw'));
-          const reader = stream.getReader(), out = new Uint8Array(e.length);
-          let used = 0;
-          try {
-            for (;;) {
-              const { value, done }= await reader.read();
-              if (done) break;
-              if (used + value.length > out.length)
-                throw Error('Invalid ZIP decoded length');
-              out.set(value, used);
-              used += value.length;
-            }
-          } finally {
-            await reader.cancel(); }
-          if (used !== out.length || (zipCRC32(out) ^ 0xffffffff) >>> 0 !== e.crc)
-            throw Error('ZIP CRC or length mismatch');
-          return out;
-        }
-      };
-    }
     async function writeMeshPackage(entries,writable=null){
       const parts = [], directory = [], encoder = new TextEncoder();
       let offset = 0;
@@ -60796,15 +60768,6 @@ state.pending = false; }
         return { bytes: offset };
       }
       return new Blob(parts, { type: 'model/3mf' });
-    }
-    function packageXML(bytes) {
-      const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-      if (/<!DOCTYPE|<!ENTITY/i.test(text))
-        throw Error('Unsupported XML declaration');
-      const doc = new DOMParser().parseFromString(text, 'application/xml');
-      if (doc.getElementsByTagName('parsererror').length)
-        throw Error('Invalid package XML');
-      return doc.documentElement;
     }
     async function decodeSTEP(file){
       const {parts}=await parseInWorker(parseSTEP,await file.arrayBuffer());
@@ -61625,691 +61588,14 @@ state.pending = false; }
       return {parts};
     }
     // DXF tags and geometry live only in this short-lived parser worker.
-    function parseDXF(buffer){
-      const bad = s => {
-        throw Error('DXF: ' + s); }, bytes = new Uint8Array(buffer),
-        report = {
-        format: 'DXF', version: null, encoding: null, units: null, scale: 1, entities: 0, expanded: 0,
-        curves: 0, triangles: 0, skipped: {}, features: {}, partial: false
-      };
-      if(bytes.length>256*1024*1024)bad('file exceeds 256 MiB');
-      const type = c => c >= 310 && c <= 319 || c === 1004 ?
-        'binary' : c >= 10 && c <= 59 || c >= 110 && c <= 149 || c >= 210 &&
-        c <= 239 || c >= 460 && c <= 469 || c >= 1010 && c <= 1059 ?
-        'double' : c >= 60 && c <= 79 || c >= 170 && c <= 179 || c >= 270 &&
-        c <= 289 || c >= 370 && c <= 389 || c >= 400 && c <= 409 || c >= 1060 &&
-        c <= 1070 ? 'short' : c >= 90 && c <= 99 || c >= 420 && c <= 429 ||
-        c >= 440 && c <= 459 || c === 1071 ? 'int' :
-        c >= 160 && c <= 169 ? 'long' : c >= 290 && c <= 299 ? 'bool' : 'string';
-      const binary=new TextDecoder().decode(bytes.subarray(0,22))==='AutoCAD Binary DXF\r\n\x1a\0';
-      let tags=[],encoding='windows-1252',rawText='';
-      if(binary){
-        const view=new DataView(buffer),wide=bytes[23]===0;let at=22;
-        const need=n=>{if(at+n>bytes.length)bad('truncated binary tag at '+at);},string=()=>{const start=at;while(at<bytes.length&&bytes[at])at++;need(1);const value=bytes.subarray(start,at++);return value;};
-        while (at < bytes.length) {
-          need(wide ? 2 : 1);
-          let code = wide ? view.getUint16(at, true) : bytes[at];
-          at += wide ? 2 : 1;
-          if (!wide && code === 255) {
-            need(2);
-            code = view.getUint16(at, true);
-            at += 2;
-          }
-          if (code > 1071) bad('invalid binary group code');
-          const t = type(code);
-          let value;
-          if (t === 'string') value = string();
-          else if (t === 'binary') {
-            need(1);
-            const n = bytes[at++];
-            need(n);
-            value = bytes.subarray(at, at + n);
-            at += n;
-          } else {
-            const n = { double: 8, short: 2, int: 4, long: 8, bool: 1 }[t];
-            need(n);
-            value = t === 'double' ? view.getFloat64(at, true) :
-              t === 'short' ? view.getInt16(at, true) :
-              t === 'int' ? view.getInt32(at, true) :
-              t === 'long' ? Number(view.getBigInt64(at, true)) : bytes[at];
-            at += n;
-            if (!Number.isFinite(value)) bad('nonfinite numeric tag');
-          }
-          tags.push([code, value]);
-          if (tags.length > 8000000) bad('tag limit');
-          if (code === 0 && value instanceof Uint8Array && new TextDecoder().decode(value) === 'EOF')
-            break;
-        }
-        // Header strings are ASCII even in legacy codepages.
-        const ascii = new TextDecoder();
-        for (let i = 0; i < tags.length - 1; i++)
-          if (tags[i][0] === 9) {
-          const key = ascii.decode(tags[i][1]);
-          if (key === '$ACADVER') report.version = ascii.decode(tags[i + 1][1]);
-          if (key === '$DWGCODEPAGE') encoding = ascii.decode(tags[i + 1][1]);
-        }
-      }else{
-        const latin = new TextDecoder('windows-1252').decode(bytes);
-        report.version = /\$ACADVER\s*\r?\n\s*1\s*\r?\n([^\r\n]+)/i.exec(latin)?.[1].trim() || 'AC1009';
-        encoding = /\$DWGCODEPAGE\s*\r?\n\s*3\s*\r?\n([^\r\n]+)/i.exec(latin)?.[1].trim() || encoding;
-        if(bytes[0]===0xff&&bytes[1]===0xfe)encoding='utf-16le';else if(bytes[0]===0xfe&&bytes[1]===0xff)encoding='utf-16be';
-      }
-      const codepage = {
-        'DOS932': 'shift_jis',
-        'DOS936': 'gbk',
-        'DOS949': 'euc-kr',
-        'DOS950': 'big5',
-        'ANSI_932': 'shift_jis',
-        'ANSI_936': 'gbk',
-        'ANSI_949': 'euc-kr',
-        'ANSI_950': 'big5',
-        'ANSI_874': 'windows-874',
-        'DOS437': 'DOS437'
-      };
-      encoding = codepage[encoding.toUpperCase()] || encoding.replace(/^ANSI_/i, 'windows-');
-      if (report.version >= 'AC1021' && !/^utf-16/.test(encoding) || bytes[0] === 0xef &&
-          bytes[1] === 0xbb && bytes[2] === 0xbf)
-        encoding = 'utf-8';
-      const dos = {
-        "DOS437": "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■ ",
-        "DOS850": "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜø£Ø×ƒáíóúñÑªº¿®¬½¼¡«»░▒▓│┤ÁÂÀ©╣║╗╝¢¥┐└┴┬├─┼ãÃ╚╔╩╦╠═╬¤ðÐÊËÈıÍÎÏ┘┌█▄¦Ì▀ÓßÔÒõÕµþÞÚÛÙýÝ¯´­±‗¾¶§÷¸°¨·¹³²■ ",
-        "DOS852": "ÇüéâäůćçłëŐőîŹÄĆÉĹĺôöĽľŚśÖÜŤťŁ×čáíóúĄąŽžĘę¬źČş«»░▒▓│┤ÁÂĚŞ╣║╗╝Żż┐└┴┬├─┼Ăă╚╔╩╦╠═╬¤đĐĎËďŇÍÎě┘┌█▄ŢŮ▀ÓßÔŃńňŠšŔÚŕŰýÝţ´­˝˛ˇ˘§÷¸°¨˙űŘř■ ",
-        "DOS855": "ђЂѓЃёЁєЄѕЅіІїЇјЈљЉњЊћЋќЌўЎџЏюЮъЪаАбБцЦдДеЕфФгГ«»░▒▓│┤хХиИ╣║╗╝йЙ┐└┴┬├─┼кК╚╔╩╦╠═╬¤лЛмМнНоОп┘┌█▄Пя▀ЯрРсСтТуУжЖвВьЬ№­ыЫзЗшШэЭщЩчЧ§■ ",
-        "DOS857": "ÇüéâäàåçêëèïîıÄÅÉæÆôöòûùİÖÜø£ØŞşáíóúñÑĞğ¿®¬½¼¡«»░▒▓│┤ÁÂÀ©╣║╗╝¢¥┐└┴┬├─┼ãÃ╚╔╩╦╠═╬¤ºªÊËÈ�ÍÎÏ┘┌█▄¦Ì▀ÓßÔÒõÕµ�×ÚÛÙìÿ¯´­±�¾¶§÷¸°¨·¹³²■ ",
-        "DOS860": "ÇüéâãàÁçêÊèÍÔìÃÂÉÀÈôõòÚùÌÕÜ¢£Ù₧ÓáíóúñÑªº¿Ò¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■ ",
-        "DOS861": "ÇüéâäàåçêëèÐðÞÄÅÉæÆôöþûÝýÖÜø£Ø₧ƒáíóúÁÍÓÚ¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■ ",
-        "DOS863": "ÇüéâÂà¶çêëèïî‗À§ÉÈÊôËÏûù¤ÔÜ¢£ÙÛƒ¦´óú¨¸³¯Î⌐¬½¼¾«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■ ",
-        "DOS865": "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜø£Ø₧ƒáíóúñÑªº¿⌐¬½¼¡«¤░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■ ",
-        "DOS866": "АБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдежзийклмноп░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀рстуфхцчшщъыьэюяЁёЄєЇїЎў°∙·√№¤■ ",
-        "DOS869": "������Ά�·¬¦‘’Έ―ΉΊΪΌ��ΎΫ©Ώ²³ά£έήίϊΐόύΑΒΓΔΕΖΗ½ΘΙ«»░▒▓│┤ΚΛΜΝ╣║╗╝ΞΟ┐└┴┬├─┼ΠΡ╚╔╩╦╠═╬ΣΤΥΦΧΨΩαβγ┘┌█▄δε▀ζηθικλμνξοπρσςτ΄­±υφχ§ψ΅°¨ωϋΰώ■ "
-      };
-      let decoder;
-      if (dos[encoding.toUpperCase()]) {
-        const table = dos[encoding.toUpperCase()];
-        decoder = {
-          decode: b => Array.from(b, x => x < 128 ? String.fromCharCode(x) : table[x - 128]).join('')
-        };
-      } else
-        try {
-        decoder = new TextDecoder(encoding); } catch {
-        report.features.unknownCodepage = 1;
-        encoding = 'windows-1252';
-        decoder = new TextDecoder(encoding);
-      }
-      report.encoding = (binary ? 'binary/' : '') + encoding;
-      const decode=s=>s.replace(/\\U\+([0-9a-f]{4})/gi,(_,h)=>String.fromCharCode(parseInt(h,16)));
-      if(binary)tags=tags.map(([c,v])=>[c,v instanceof Uint8Array&&type(c)==='string'?decode(decoder.decode(v)):v]);
-      else{
-        try{rawText=decoder.decode(bytes);}catch{bad('invalid '+encoding+' text');}const lines=rawText.replace(/^\uFEFF/,'').split(/\r\n|\n|\r/);let at=0;
-        while (at < lines.length) {
-          const codeText = lines[at++].trim();
-          if (!codeText) continue;
-          if (!/^\d+$/.test(codeText)) bad('invalid group code at line ' + at);
-          const code = Number(codeText);
-          if (code > 1071 || at >= lines.length) bad('truncated tag');
-          const s = lines[at++], t = type(code);
-          let v = s.trim();
-          if (t !== 'string' && t !== 'binary') {
-            if (!v || !/^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eEdD][+-]?\d+)?$/.test(v))
-              bad('invalid numeric tag');
-            v = Number(v.replace(/[dD]/, 'e'));
-            if (!Number.isFinite(v) || t !== 'double' && !Number.isInteger(v))
-              bad('invalid numeric value');
-          } else v = decode(v);
-          tags.push([code, v]);
-          if (tags.length > 8000000) bad('tag limit');
-          if (code === 0 && v === 'EOF') break;
-        }
-      }
-      // Strip application reactors/XDATA before interpreting repeated geometry codes.
-      const clean = a => {
-        const out = [];
-        let depth = 0;
-        for (const q of a) {
-          if (q[0] >= 1000) continue;
-          if (q[0] === 102) {
-            if (String(q[1]).startsWith('{')) depth++;
-            else if (q[1] === '}') depth = Math.max(0, depth - 1);
-            continue;
-          }
-          if (!depth) out.push(q);
-        }
-        return out;
-      };
-      const one = (a, c, d = 0) => a.find(q => q[0] === c)?.[1] ?? d,
-        all = (a, c) => a.filter(q => q[0] === c).map(q => q[1]),
-        pt = (a, c = 10, d = [0, 0, 0]) => [one(a, c, d[0]), one(a, c + 10, d[1]), one(a, c + 20, d[2])],
-        points = (a, c = 10) => {
-        const xs = all(a, c), ys = all(a, c + 10), zs = all(a, c + 20);
-        if (xs.length !== ys.length || zs.length && zs.length !== xs.length)
-          bad('incomplete point array');
-        return xs.map((x, i) => [x, ys[i], zs[i] || 0]);
-      };
-      const sections=new Map();let section=null,current=[],eof=false;
-      for (let i = 0; i < tags.length; i++) {
-        const [c, v] = tags[i];
-        if (c === 999) continue;
-        if (c === 0 && v === 'EOF') {
-          if (section) bad('unclosed section');
-          eof = true;
-          break;
-        }
-        if (c === 0 && v === 'SECTION') {
-          if (section || tags[i + 1]?.[0] !== 2) bad('invalid section');
-          section = String(tags[++i][1]).toUpperCase();
-          current = [];
-        } else if (c === 0 && v === 'ENDSEC') {
-          if (!section) bad('unexpected ENDSEC');
-          if (sections.has(section)) bad('duplicate section');
-          sections.set(section, current);
-          section = null;
-        } else if (section) current.push([c, v]);
-        else bad('tag outside section');
-      }
-      if(section||!sections.has('ENTITIES')||!eof&&tags.at(-1)?.[1]!=='ENDSEC')bad('missing ENTITIES or section terminator');if(!eof)report.features.missingEOF=1;
-      const header = sections.get('HEADER') || [];
-      for (let i = 0; i < header.length; i++)
-        if (header[i][0] === 9) {
-        if (header[i][1] === '$ACADVER') report.version = header[i + 1]?.[1];
-        if (header[i][1] === '$INSUNITS') report.units = header[i + 1]?.[1];
-      }
-      const scales = [
-        1, 25.4, 304.8, 1609344, 1, 10, 1000, 1000000, 0.0000254, 0.0254, 914.4, 1e-7, 1e-6, .001, 100,
-        10000, 100000, 1e12, 1.495978707e14, 9.4607304725808e18, 3.085677581491367e19, 1200000 / 3937,
-        100000 / 3937, 3600000 / 3937, 6336000000 / 3937
-      ];
-      if(report.units!==null&&(!Number.isInteger(report.units)||!scales[report.units]))bad('unknown drawing units');report.scale=scales[report.units??0];
-      const records = a => {
-        const out = [];
-        let r = null;
-        for (const q of a) {
-          if (q[0] === 0) {
-            r = { type: String(q[1]).toUpperCase(), a: [] };
-            out.push(r);
-          } else if (r) r.a.push(q);
-        }
-        for (const r of out) r.a = clean(r.a);
-        return out;
-      }, layers = new Map(), blocks = new Map();
-      for(const r of records(sections.get('TABLES')||[]))if(r.type==='LAYER')layers.set(String(one(r.a,2,'0')).toUpperCase(),{name:one(r.a,2,'0'),visible:one(r.a,62,7)>=0&&!(one(r.a,70)&1)});
-      let block = null;
-      for (const r of records(sections.get('BLOCKS') || [])) {
-        if (r.type === 'BLOCK') {
-          const name = String(one(r.a, 2, one(r.a, 3, '')));
-          if (!name || blocks.has(name.toUpperCase()))
-            bad('invalid block name');
-          block = { base: pt(r.a), records: [], xref: !!(one(r.a, 70) & 12) };
-          blocks.set(name.toUpperCase(), block);
-        } else if (r.type === 'ENDBLK') block = null;
-        else if (block) block.records.push(r);
-      }
-      if (block) bad('unclosed block');
-      const add = (a, b) => a.map((x, i) => x + b[i]), sub = (a, b) => a.map((x, i) => x - b[i]),
-        mul = (a, s) => a.map(x => x * s),
-        dot = (a, b) => a.reduce((s, x, i) => s + x * b[i], 0),
-        cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]],
-        norm = a => Math.hypot(...a),
-        unit = a => {
-        const n = norm(a);
-        if (!n) bad('zero extrusion direction');
-        return mul(a, 1 / n);
-      },
-        mix = (a, b, t) => add(mul(a, 1 - t), mul(b, t)),
-        I = [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0],
-        transform = (m, p) => [0, 1, 2].map(i => m[i] * p[0] + m[i + 3] * p[1] + m[i + 6] * p[2] + m[i + 9]),
-        matrix = (a, b) => {
-        const out = [];
-        for (let j = 0; j < 3; j++)
-          out.push(...[0, 1, 2].map(i => a[i] * b[j * 3] + a[i + 3] * b[j * 3 + 1] + a[i + 6] * b[j * 3 + 2]));
-        return [...out, ...transform(a, b.slice(9))];
-      };
-      const ocs = a => {
-        const z = unit(pt(a, 210, [0, 0, 1])),
-          x = unit(cross(Math.abs(z[0]) < 1 / 64 && Math.abs(z[1]) < 1 / 64 ? [0, 1, 0] : [0, 0, 1], z)),
-          y = cross(z, x);
-        return [...x, ...y, ...z, 0, 0, 0];
-      },
-        axis = p => {
-        const q = [p[0] * report.scale, p[2] * report.scale, -p[1] * report.scale];
-        if (!q.every(x => Number.isFinite(x) && Math.abs(x) <= 3.402823466e38))
-          bad('coordinate exceeds Float32 range');
-        return q;
-      };
-      const buckets=new Map(),skip=type=>{report.skipped[type]=(report.skipped[type]||0)+1;},feature=type=>{report.features[type]=(report.features[type]||0)+1;};let segmentCount=0,triangleCount=0;
-      function bucket(layer, visible) {
-        const name = String(layer), key = frameValueKey([name, visible]);
-        if (!buckets.has(key)) {
-          if (buckets.size >= 10000) bad('layer limit');
-          buckets.set(key, { name, visible, paths: [], vertices: [], indices: [], weld: new Map() });
-        }
-        return buckets.get(key);
-      }
-      const line=(a,b)=>[a,mix(a,b,1/3),mix(a,b,2/3),b];
-      function arc(center, u, v, start, delta) {
-        const n = Math.max(1, Math.ceil(Math.abs(delta) / (Math.PI / 4))), out = [],
-          p = t => add(center, add(mul(u, Math.cos(t)), mul(v, Math.sin(t)))),
-          d = t => add(mul(u, -Math.sin(t)), mul(v, Math.cos(t)));
-        if (n > 10000) bad('arc limit');
-        for (let i = 0; i < n; i++) {
-          const a = start + delta * i / n, b = start + delta * (i + 1) / n, k = 4 / 3 * Math.tan((b - a) / 4);
-          out.push([p(a), add(p(a), mul(d(a), k)), sub(p(b), mul(d(b), k)), p(b)]);
-        }
-        return out;
-      }
-      function polyline(p, bulges, closed) {
-        const out = [];
-        for (let i = 0, n = closed ? p.length : p.length - 1; i < n; i++) {
-          const a = p[i], b = p[(i + 1) % p.length], bulge = bulges[i] || 0;
-          if (norm(sub(a, b)) < 1e-14) continue;
-          if (!bulge) {
-            out.push(line(a, b));
-            continue;
-          }
-          const dx = b[0] - a[0], dy = b[1] - a[1], chord = Math.hypot(dx, dy);
-          if (!chord) bad('invalid bulge');
-          const center = [
-            (a[0] + b[0]) / 2 - dy * (1 - bulge * bulge) / (4 * bulge),
-            (a[1] + b[1]) / 2 + dx * (1 - bulge * bulge) / (4 * bulge),
-            a[2]
-          ],
-            radius = Math.hypot(a[0] - center[0], a[1] - center[1]);
-          const curves = arc(center, [radius, 0, 0], [0, radius, 0],
-            Math.atan2(a[1] - center[1], a[0] - center[0]),
-            4 * Math.atan(bulge)
-          );
-          curves[0][0] = a;
-          curves.at(-1)[3] = b;
-          out.push(...curves);
-        }
-        return out;
-      }
-      function path(target,curves,m,closed=false){
-        if(!curves.length)return;if(segmentCount+curves.length>1000000)bad('curve segment limit');segmentCount+=curves.length;
-        const result=curves.map(c=>c.map(p=>axis(transform(m,p)))),same=(a,b)=>norm(sub(a,b))<=Math.max(1e-6,norm(a)*1e-12),runs=[];let run=[];
-        for(const c of result){if(run.length&&!same(c[0],run.at(-1)[3])){runs.push(run);run=[];}if(run.length)c[0]=run.at(-1)[3];run.push(c);}if(run.length)runs.push(run);
-        if(runs.length>1)feature('disconnectedCurveSequences');
-        for (const curves of runs) {
-          const join = same(curves[0][0], curves.at(-1)[3]);
-          if (join && closed) curves.at(-1)[3] = curves[0][0];
-          target.paths.push({ curves, closed: closed && join });
-          if (closed && !join) feature('openBoundaryPreserved');
-          report.curves += curves.length;
-        }
-      }
-      function face(target,p,m){
-        while(p.length>2&&norm(sub(p.at(-1),p[0]))<1e-12)p.pop();p=p.filter((v,i)=>!i||norm(sub(v,p[i-1]))>1e-12);if(p.length<3)return;if(p.length>10000)bad('polygon size limit');
-        const vertices=p.flatMap(v=>axis(transform(m,v)).map(Math.fround)),ix=triangulatePolygon(vertices,p.map((_,v)=>({v}))),ids=[];triangleCount+=ix.length/3;if(triangleCount>5000000)bad('triangle limit');
-        // A CAD face soup must still be one editable surface. Exact canonical
-        // positions share logical vertices; no proximity tolerance moves geometry.
-        for (let i = 0; i < vertices.length; i += 3) {
-          const key = vertices[i] + ',' + vertices[i + 1] + ',' + vertices[i + 2];
-          let id = target.weld.get(key);
-          if (id === undefined) {
-            id = target.vertices.length / 3;
-            target.weld.set(key, id);
-            target.vertices.push(vertices[i], vertices[i + 1], vertices[i + 2]);
-          }
-          ids.push(id);
-        }
-        for(const i of ix)target.indices.push(ids[i]);report.triangles+=ix.length/3;
-      }
-      function spline(a,m=I){
-        const p = points(a), knots = all(a, 40), weights = all(a, 41), degree = one(a, 71, 3), closed =
-          !!(one(a, 70) & 1);
-        if (!p.length) {
-          const fit = points(a, 11);
-          if (fit.length < 2) bad('spline without controls or fit points');
-          feature('fitPointSplineInterpolation');
-          return { curves: natural(fit, a), closed: false };
-        }
-        if (!Number.isInteger(degree) || degree < 1 || degree > 25 ||
-            p.length <= degree || knots.length !== p.length + degree + 1 ||
-            weights.length && weights.length !== p.length || knots.some((v, i) => i && v < knots[i - 1]) ||
-            weights.some(v => v <= 0))
-          bad('invalid NURBS definition');
-        const end = knots[p.length], start = knots[degree];
-        if (!(end > start)) bad('empty spline domain');
-        const evalAt = (t, span) => {
-          const q = [];
-          for (let j = 0; j <= degree; j++) {
-            const k = span - degree + j, w = weights[k] ?? 1;
-            q.push([...mul(p[k], w), w]);
-          }
-          for (let r = 1; r <= degree; r++)
-            for (let j = degree; j >= r; j--) {
-            const k = span - degree + j, den = knots[k + degree - r + 1] - knots[k], alpha =
-              den ? (t - knots[k]) / den : 0;
-            q[j] = q[j].map((v, i) => q[j - 1][i] * (1 - alpha) + v * alpha);
-          }
-          if (!q[degree][3]) bad('zero rational denominator');
-          return q[degree].slice(0, 3).map(v => v / q[degree][3]);
-        };
-        const out = [],
-          extent = p.map(v => axis(transform(m, v))).reduce((b, v) =>
-            b.map((x, i) => [Math.min(x[0], v[i]), Math.max(x[1], v[i])]),
-          [[Infinity, -Infinity], [Infinity, -Infinity], [Infinity, -Infinity]]
-        ),
-          tolerance = Math.max(1e-5, Math.hypot(...extent.map(x => x[1] - x[0])) * 1e-7);
-        const fit = (a, b, span, depth = 0) => {
-          const p0 = evalAt(a, span), p3 = evalAt(b, span), s1 = evalAt(a + (b - a) / 3, span),
-            s2 = evalAt(a + 2 * (b - a) / 3, span),
-            A = sub(sub(mul(s1, 27), mul(p0, 8)), p3),
-            B = sub(sub(mul(s2, 27), p0), mul(p3, 8)),
-            c = [p0, mul(sub(mul(A, 2), B), 1 / 18), mul(sub(mul(B, 2), A), 1 / 18), p3];
-          let error = 0;
-          for (let i = 1; i < 8; i++) {
-            const t = i / 8, u = 1 - t, approx = c[0].map((v, k) =>
-                u * u * u * v + 3 * u * u * t * c[1][k] + 3 * u * t * t * c[2][k] + t * t * t * c[3][k]);
-            error = Math.max(error,
-              norm(sub(axis(transform(m, approx)), axis(transform(m, evalAt(a + (b - a) * t, span)))))
-            );
-          }
-          if (error > tolerance) {
-            if (depth >= 20 || out.length > 100000)
-              bad('NURBS approximation limit');
-            fit(a, (a + b) / 2, span, depth + 1);
-            fit((a + b) / 2, b, span, depth + 1);
-          } else out.push(c);
-        };
-        for(let span=degree;span<p.length;span++)if(knots[span+1]>knots[span])fit(knots[span],knots[span+1],span);return {curves:out,closed};
-      }
-      function natural(p, a) {
-        const n = p.length,
-          h = p.slice(1).map((v, i) => Math.max(1e-12, norm(sub(v, p[i])))), lo = new Float64Array(n),
-          diag = new Float64Array(n), hi = new Float64Array(n), rhs = p.map(() => [0, 0, 0]);
-        diag[0] = diag[n - 1] = 1;
-        const begin = a.some(q => q[0] === 12), end = a.some(q => q[0] === 13);
-        for (let i = 1; i < n - 1; i++) {
-          lo[i] = h[i - 1];
-          diag[i] = 2 * (h[i - 1] + h[i]);
-          hi[i] = h[i];
-          rhs[i] = mul(sub(mul(sub(p[i + 1], p[i]), 1 / h[i]), mul(sub(p[i], p[i - 1]), 1 / h[i - 1])), 6);
-        }
-        if (begin) {
-          diag[0] = 2 * h[0];
-          hi[0] = h[0];
-          rhs[0] = mul(sub(mul(sub(p[1], p[0]), 1 / h[0]), unit(pt(a, 12))), 6);
-        }
-        if (end) {
-          lo[n - 1] = h[n - 2];
-          diag[n - 1] = 2 * h[n - 2];
-          rhs[n - 1] = mul(sub(unit(pt(a, 13)), mul(sub(p[n - 1], p[n - 2]), 1 / h[n - 2])), 6);
-        }
-        for (let i = 1; i < n; i++) {
-          const q = lo[i] / diag[i - 1];
-          diag[i] -= q * hi[i - 1];
-          rhs[i] = sub(rhs[i], mul(rhs[i - 1], q));
-        }
-        const second = p.map(() => [0, 0, 0]);
-        for (let i = n - 1; i >= 0; i--)
-          second[i] = mul(sub(rhs[i], i + 1 < n ? mul(second[i + 1], hi[i]) : [0, 0, 0]), 1 / diag[i]);
-        return h.map((v, i) => {
-            const delta = mul(sub(p[i + 1], p[i]), 1 / v),
-              d0 = sub(delta, mul(add(mul(second[i], 2), second[i + 1]), v / 6)),
-              d1 = add(delta, mul(add(second[i], mul(second[i + 1], 2)), v / 6));
-            return [p[i], add(p[i], mul(d0, v / 3)), sub(p[i + 1], mul(d1, v / 3)), p[i + 1]];
-          });
-      }
-      function hatch(a, target, m) {
-        let at = a.findIndex(q => q[0] === 91);
-        if (at < 0) bad('HATCH without boundary');
-        const count = a[at++][1], elevation = one(a, 30), map = matrix(m, ocs(a));
-        if (count < 0 || count > 100000) bad('HATCH loop limit');
-        const take = c => {
-          if (a[at]?.[0] !== c) bad('invalid HATCH boundary ' + c);
-          return a[at++][1];
-        },
-          edgePoint = c => {
-          const p = [take(c), take(c + 10), elevation];
-          return p;
-        };
-        for (let loop = 0; loop < count; loop++) {
-          const flags = take(92);
-          let curves = [], closed = true;
-          if (flags & 2) {
-            take(72);
-            closed = !!take(73);
-            const n = take(93), p = [], bulges = [];
-            if (n < 0 || n > 1000000) bad('HATCH vertex limit');
-            for (let i = 0; i < n; i++) {
-              p.push(edgePoint(10));
-              bulges.push(a[at]?.[0] === 42 ? take(42) : 0);
-            }
-            curves = polyline(p, bulges, closed);
-          } else {
-            const n = take(93);
-            if (n < 0 || n > 1000000) bad('HATCH edge limit');
-            for (let i = 0; i < n; i++) {
-              const kind = take(72);
-              if (kind === 1) curves.push(line(edgePoint(10), edgePoint(11)));
-              else if (kind === 2 || kind === 3) {
-                const center = edgePoint(10),
-                  u = kind === 2 ? [take(40), 0, 0] : edgePoint(11).map((v, k) => k === 2 ? 0 : v),
-                  ratio = kind === 2 ? 1 : take(40), v = [-u[1] * ratio, u[0] * ratio, 0],
-                  start = take(50) * Math.PI / 180, end = take(51) * Math.PI / 180,
-                  ccw = take(73);
-                let delta = ((end - start) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI) || 2 * Math.PI;
-                const toParam = x => kind === 3 ? Math.atan2(Math.sin(x) / ratio, Math.cos(x)) : x,
-                  from = toParam(ccw ? start : 2 * Math.PI - end), to =
-                  toParam(ccw ? end : 2 * Math.PI - start);
-                delta = ((to - from) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI) || 2 * Math.PI;
-                const c = arc(center, u, v, from, delta);
-                if (!ccw) {
-                  c.reverse();
-                  for (const q of c) q.reverse();
-                }
-                curves.push(...c);
-              } else if (kind === 4) {
-                const degree = take(94);
-                take(73);
-                take(74);
-                const nk = take(95), np = take(96), s = [[71, degree]];
-                if (nk < 0 || np < 0 || nk + np > 1000000)
-                  bad('HATCH spline limit');
-                for (let j = 0; j < nk; j++) s.push([40, take(40)]);
-                for (let j = 0; j < np; j++) {
-                  s.push([10, take(10)], [20, take(20)], [30, elevation]);
-                  if (a[at]?.[0] === 42) s.push([41, take(42)]);
-                }
-                if (a[at]?.[0] === 97) {
-                  const nf = take(97);
-                  for (let j = 0; j < nf; j++) edgePoint(11);
-                  for (const c of [12, 13]) if (a[at]?.[0] === c) edgePoint(c);
-                }
-                curves.push(...spline(s, map).curves);
-              } else bad('unknown HATCH edge');
-            }
-          }
-          if(a[at]?.[0]===97){const refs=take(97);for(let i=0;i<refs;i++)take(330);}path(target,curves,map,closed);
-        }feature('hatchBoundariesOnly');
-      }
-      function visit(list,m=I,inherited='0',visible=true,trail=new Set()){
-        for (let i = 0; i < list.length; i++) {
-          const r = list[i], a = r.a, t = r.type;
-          if (++report.expanded > 2000000) bad('expanded entity limit');
-          if (one(a, 67) || a.some(q => q[0] === 410 && q[1] !== 'Model')) {
-            skip('PAPERSPACE');
-            continue;
-          }
-          let layer = one(a, 8, '0');
-          if (String(layer) === '0') layer = inherited;
-          const layerInfo = layers.get(String(layer).toUpperCase()),
-            shown = visible && one(a, 60) !== 1 && (layerInfo?.visible ?? true),
-            target = bucket(layerInfo?.name || layer, shown);
-          let polyVertices=null;
-          if(t==='POLYLINE'){polyVertices=[];while(list[i+1]?.type==='VERTEX')polyVertices.push(list[++i]);if(list[i+1]?.type!=='SEQEND'){skip('POLYLINE_UNTERMINATED');continue;}i++;}
-          try{
-          if(t==='INSERT'||t==='DIMENSION'){
-            const name = String(one(a, 2, '')).toUpperCase(), block = blocks.get(name);
-            if (!block || block.xref) {
-              skip(t + (block?.xref ? '_XREF' : '_MISSING_BLOCK'));
-              continue;
-            }
-            if (trail.has(name) || trail.size >= 64)
-              bad('cyclic/deep block reference');
-            const next = new Set(trail).add(name);
-            let local = I;
-            if (t === 'INSERT') {
-              const angle = one(a, 50) * Math.PI / 180, c = Math.cos(angle), s = Math.sin(angle),
-                sx = one(a, 41, 1), sy = one(a, 42, 1), sz = one(a, 43, 1), cols = one(a, 70, 1),
-                rows = one(a, 71, 1);
-              if (!sx || !sy || !sz || cols < 1 || rows < 1 || !Number.isInteger(cols) ||
-                  !Number.isInteger(rows) || cols * rows > 100000)
-                bad('invalid INSERT array/scale');
-              const rotation = [c, s, 0, -s, c, 0, 0, 0, 1, 0, 0, 0], scale = [sx, 0, 0, 0, sy, 0, 0, 0, sz,
-                0, 0, 0
-              ], insert = pt(a);
-              for (let row = 0; row < rows; row++)
-                for (let col = 0; col < cols; col++) {
-                const placement = add(insert,
-                  transform(rotation, [col * one(a, 44), row * one(a, 45), 0])
-                ), basis = matrix(rotation, scale);
-                basis.splice(9, 3, ...sub(placement, transform(basis, block.base)));
-                local = matrix(m, matrix(ocs(a), basis));
-                visit(block.records, local, layer, shown, next);
-              }
-            } else visit(block.records, m, layer, shown, next);
-            continue;
-          }
-          if(t==='LINE')path(target,[line(pt(a),pt(a,11))],m);
-          else if (t === 'CIRCLE' || t === 'ARC') {
-            const radius = one(a, 40);
-            if (radius <= 0) {
-              skip(t + '_NONPOSITIVE_RADIUS');
-              continue;
-            }
-            const start = t === 'CIRCLE' ? 0 : one(a, 50) * Math.PI / 180,
-              end = t === 'CIRCLE' ? 2 * Math.PI : one(a, 51) * Math.PI / 180,
-              delta = ((end - start) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI) || 2 * Math.PI;
-            path(target, arc(pt(a), [radius, 0, 0], [0, radius, 0], start, delta), matrix(m, ocs(a)),
-              t === 'CIRCLE'
-            );
-          }
-          else if (t === 'ELLIPSE') {
-            const center = pt(a), u = pt(a, 11),
-              v = mul(unit(cross(unit(pt(a, 210, [0, 0, 1])), u)), norm(u) * one(a, 40, 1)),
-              start = one(a, 41), end = one(a, 42, 2 * Math.PI),
-              delta = ((end - start) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI) || 2 * Math.PI;
-            path(target, arc(center, u, v, start, delta), m, Math.abs(delta - 2 * Math.PI) < 1e-10);
-          }
-          else if (t === 'LWPOLYLINE') {
-            const p = points(a).map(v => [v[0], v[1], one(a, 38)]), bulges = [];
-            let index = -1;
-            for (const [c, v] of a)
-              if (c === 10) {
-              index++;
-              bulges[index] = 0;
-            } else if (c === 42) bulges[index] = v;
-            if (a.some(q => q[0] === 90) && one(a, 90) !== p.length)
-              bad('LWPOLYLINE vertex count');
-            path(target, polyline(p, bulges, !!(one(a, 70) & 1)), matrix(m, ocs(a)), !!(one(a, 70) & 1));
-            if (a.some(q => [40, 41, 43].includes(q[0]) && q[1]))
-              feature('polylineWidthsAsCenterlines');
-          }
-          else if(t==='POLYLINE'){
-            const v=polyVertices,flags=one(a,70);
-            if (flags & 64) {
-              const p = v.filter(r => !(one(r.a, 70) & 128) || !!(one(r.a, 70) & 64)).map(r => pt(r.a));
-              for (const r of v.filter(r => (one(r.a, 70) & 128) && !(one(r.a, 70) & 64))) {
-                const ix = [71, 72, 73, 74].map(c => Math.abs(one(r.a, c)) - 1).filter(k => k !== -1);
-                if (ix.some(k => k < 0 || k >= p.length))
-                  bad('invalid polyface index');
-                face(target, ix.map(k => p[k]), m);
-              }
-            }
-            else if (flags & 16) {
-              const rows = one(a, 71), cols = one(a, 72), p = v.map(r => pt(r.a));
-              if (rows * cols !== p.length || rows < 2 || cols < 2)
-                bad('invalid polygon mesh');
-              for (let x = 0; x < rows - ((flags & 1) ? 0 : 1); x++)
-                for (let y = 0; y < cols - ((flags & 32) ? 0 : 1); y++)
-                face(target,
-                [
-                  p[x * cols + y], p[((x + 1) % rows) * cols + y], p[((x + 1) % rows) * cols + (y + 1) % cols],
-                  p[x * cols + (y + 1) % cols]
-                ],
-                m
-              );
-            }
-            else {
-              let source = v;
-              if (flags & 6) {
-                const samples = v.filter(r => one(r.a, 70) & (flags & 4 ? 8 : 1));
-                if (samples.length > 1) {
-                  source = samples;
-                  feature('legacyCurveFitSamples');
-                } else feature('legacyCurveFitAsControlPolygon');
-              }
-              const p = source.map(r => pt(r.a));
-              if (!(flags & 8)) for (const q of p) q[2] = one(a, 30);
-              path(target, polyline(p, source.map(r => one(r.a, 42)), !!(flags & 1)),
-                flags & 8 ? m : matrix(m, ocs(a)),
-                !!(flags & 1)
-              );
-              if (a.some(q => [40, 41].includes(q[0]) && q[1]) || v.some(
-                  r => r.a.some(q => [40, 41].includes(q[0]) && q[1])
-                ))
-                feature('polylineWidthsAsCenterlines');
-            }
-          }
-          else if(t==='SPLINE'){const s=spline(a,m);path(target,s.curves,m,s.closed);}
-          else if(['3DFACE','SOLID','TRACE'].includes(t)){const p=[pt(a),pt(a,11),pt(a,12),pt(a,13,pt(a,12))];if(t!=='3DFACE')[p[2],p[3]]=[p[3],p[2]];face(target,p,t==='3DFACE'?m:matrix(m,ocs(a)));}
-          else if (t === 'MESH') {
-            const p = points(a), start = a.findIndex(q => q[0] === 93),
-              end = a.findIndex((q, i) => i > start && q[0] === 94),
-              items = a.slice(start + 1, end < 0 ? a.length : end).filter(q => q[0] === 90).map(q => q[1]);
-            if (start < 0 || one(a, 92) !== p.length || a[start][1] !== items.length)
-              bad('invalid MESH counts');
-            for (let j = 0; j < items.length;) {
-              const n = items[j++];
-              if (n < 3 || n > 10000 || j + n > items.length)
-                bad('invalid MESH face');
-              const ix = items.slice(j, j + n);
-              j += n;
-              if (ix.some(k => k < 0 || k >= p.length))
-                bad('invalid MESH vertex reference');
-              face(target, ix.map(k => p[k]), m);
-            }
-            if (one(a, 91)) feature('meshControlSurface');
-          }
-          else if(t==='HATCH')hatch(a,target,m);
-          else if(t==='LEADER'){const p=points(a);path(target,polyline(p,[],false),m);feature('leaderWithoutArrowhead');}
-          else skip(t);
-          if(one(a,39))feature('thicknessAsBaseGeometry');
-          }catch(error){if(/cyclic\/deep block reference|limit/.test(error.message))throw error;skip(t+'_INVALID');}
-        }
-      }
-      const entities=records(sections.get('ENTITIES'));report.entities=entities.length;visit(entities);const items=[];
-      for (const b of buckets.values()) {
-        if (b.paths.length)
-          items.push({ name: b.name, visible: b.visible, paths: b.paths });
-        if (b.indices.length)
-          items.push({
-            name: b.name,
-            visible: b.visible,
-            raw: {
-              vertices: new Float32Array(b.vertices),
-              indices: new Uint32Array(b.indices),
-              vertexCount: b.vertices.length / 3,
-              triangleCount: b.indices.length / 3,
-              nativeExact: true,
-              ranges: []
-            }
-          });
-      }
-      if (!items.length) bad('no supported curves or polygon surfaces');
-      report.partial = Object.keys(report.skipped).some(t => !['SEQEND', 'PAPERSPACE'].includes(t)) ||
-        Object.keys(report.features).length > 0;
-      return { items, report };
-    }
     let lastImportReport=null;
     async function decodeDXF(file){
       if (file.size > 256 * 1024 * 1024) throw Error('DXF: file exceeds 256 MiB');
-      const parsed = await parseInWorker(parseDXF, await file.arrayBuffer()),
+      const parsed = await parseInWorker('dxf', await file.arrayBuffer()),
         K = FrameSpline.K(), root = FrameHash.newId(),
         objects = [
-        { hash: root, name: file.name.replace(/\.dxf$/i, ''), type: 0, flags: 3, parent: null }
-      ];
+          { hash: root, name: file.name.replace(/\.dxf$/i, ''), type: 0, flags: 3, parent: null }
+        ];
       for (const item of parsed.items) {
         const o = {
           hash: FrameHash.newId(), name: item.name, parent: root, flags: item.visible ? 3 : 2,
@@ -62324,547 +61610,54 @@ state.pending = false; }
             for (let i = 0; i < path.curves.length; i++) {
               const c = path.curves[i];
               if (last === null) first = last = K.addSplineVertex(data, c[0]);
-              const end = path.closed && i === path.curves.length - 1 ? first : K.addSplineVertex(data,
-                c[3]
-              );
-              K.addSplineSegment(data, seq, last, end, c[1].map((v, k) => v - c[0][k]),
-                c[2].map((v, k) => v - c[3][k])
-              );
+              const end = path.closed && i === path.curves.length - 1 ? first : K.addSplineVertex(data, c[3]);
+              K.addSplineSegment(data, seq, last, end, c[1].map((v, k) => v - c[0][k]), c[2].map((v, k) => v - c[3][k]));
               last = end;
             }
           }
-          if (!K.validateSpline(data).ok)
-            throw Error('DXF: invalid native spline cage');
+          if (!K.validateSpline(data).ok) throw Error('DXF: invalid native spline cage');
           o.spline = { type: 'spline', params: { 'angle approximation': 5 }, data };
           FrameSpline.encodeShape(o.spline);
         }
         objects.push(o);
       }
-      return {objects,materials:[],images:[],importReport:{...parsed.report,name:file.name}};
+      return { objects, materials: [], images: [], importReport: { ...parsed.report, name: file.name } };
     }
-
     async function decodeSVG(file){
       if (file.size > 64 * 1024 * 1024) throw Error('SVG exceeds 64 MiB');
-      let text = await file.text();
-      text = text.replace(/<!DOCTYPE\s+svg\s+(?:PUBLIC\s+"[^"]*"\s+"[^"]*"|SYSTEM\s+"[^"]*")\s*>/i, '');
-      const root = packageXML(new TextEncoder().encode(text)), ns = 'http://www.w3.org/2000/svg';
-      if (root.localName !== 'svg' || root.namespaceURI !== ns)
-        throw Error('Expected SVG');
-      if (root.hasAttribute('transform'))
-        throw Error('SVG root transforms need baking');
-      const K=FrameSpline.K(),objects=[],identity=[1,0,0,1,0,0],units={px:25.4/96,mm:1,cm:10,in:25.4,pt:25.4/72,pc:25.4/6,q:.25},token=/[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?/y,ids=new Map();let segments=0;
-      for(const e of [root,...root.getElementsByTagName('*')])if(e.hasAttribute('id')){const key=e.getAttribute('id');if(!ids.has(key))ids.set(key,e);}
-      const scanner = source => {
-        let at = 0;
-        const skip = () => {
-          while (at < source.length && /[\s,]/.test(source[at]))
-            at++;
+      const parsed = await parseInWorker('svg', await file.arrayBuffer(), file.name);
+      const hashes = parsed.objects.map(() => FrameHash.newId());
+      const objects = parsed.objects.map((o, i) => {
+        const rec = {
+          hash: hashes[i],
+          name: o.name,
+          parent: o.parentIndex >= 0 ? hashes[o.parentIndex] : null,
+          type: 0,
+          flags: 3
         };
-        return {
-          next() {
-            skip();
-            return source[at];
-          },
-          command() {
-            skip();
-            return source[at++];
-          },
-          number() {
-            skip();
-            token.lastIndex = at;
-            const m = token.exec(source);
-            if (!m || !Number.isFinite(Number(m[0])))
-              throw Error('Invalid SVG number');
-            at += m[0].length;
-            return Number(m[0]);
-          },
-          flag() {
-            skip();
-            const c = source[at++];
-            if (c !== '0' && c !== '1') throw Error('Invalid SVG arc flag');
-            return Number(c);
-          }
-        };
-      };
-      const numbers = source => {
-        const s = scanner(source), out = [];
-        while (s.next() !== undefined) out.push(s.number());
-        return out;
-      },
-        mul = (a, b) => [
-        a[0] * b[0] + a[2] * b[1], a[1] * b[0] + a[3] * b[1], a[0] * b[2] + a[2] * b[3],
-        a[1] * b[2] + a[3] * b[3], a[0] * b[4] + a[2] * b[5] + a[4], a[1] * b[4] + a[3] * b[5] + a[5]
-      ],
-        point = (m, p) => [m[0] * p[0] + m[2] * p[1] + m[4], -(m[1] * p[0] + m[3] * p[1] + m[5]), 0];
-      const transform = source => {
-        let m = identity, last = 0;
-        for (const match of source.matchAll(/([a-zA-Z]+)\s*\(([^)]*)\)/g)) {
-          if (source.slice(last, match.index).replace(/[\s,]/g, ''))
-            throw Error('Invalid SVG transform');
-          last = match.index + match[0].length;
-          const a = numbers(match[2]), name = match[1];
-          let q;
-        if (name === 'matrix' && a.length === 6) q = a;
-        else if (name === 'translate' && [1, 2].includes(a.length))
-          q = [1, 0, 0, 1, a[0], a[1] || 0];
-        else if (name === 'scale' && [1, 2].includes(a.length))
-          q = [a[0], 0, 0, a[1] ?? a[0], 0, 0];
-        else if (name === 'rotate' && [1, 3].includes(a.length)) {
-          const c = Math.cos(a[0] * Math.PI / 180), s = Math.sin(a[0] * Math.PI / 180);
-          q = [c, s, -s, c, 0, 0];
-          if (a.length === 3) q = mul(mul([1, 0, 0, 1, a[1], a[2]], q),
-            [1, 0, 0, 1, -a[1], -a[2]]
-          );
-        } else if (['skewX', 'skewY'].includes(name) && a.length === 1)
-          q = name === 'skewX' ? [1, 0, Math.tan(a[0] * Math.PI / 180), 1, 0, 0] :
-          [1, Math.tan(a[0] * Math.PI / 180), 0, 1, 0, 0];
-        else throw Error('Unsupported SVG transform');
-        m = mul(m, q);
-      }if(source.slice(last).replace(/[\s,]/g,'')||!m.every(Number.isFinite))throw Error('Invalid SVG transform');return m;};
-      const physical = (s, fallback) => {
-        if (s === null) return fallback;
-        const m = /^\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)\s*(px|mm|cm|in|pt|pc|q)?\s*$/i.exec(s);
-        if (!m || !Number.isFinite(+m[1]) || +m[1] <= 0)
-          throw Error('Unsupported SVG viewport length');
-        return +m[1] * units[(m[2] || 'px').toLowerCase()];
-      },
-        vb = root.hasAttribute('viewBox') ? numbers(root.getAttribute('viewBox')) : null;
-      if (vb && (vb.length !== 4 || vb[2] <= 0 || vb[3] <= 0))
-        throw Error('Invalid SVG viewBox');
-      const width = physical(root.getAttribute('width'), (vb?.[2] || 300) * units.px),
-        height = physical(root.getAttribute('height'), (vb?.[3] || 150) * units.px),
-        viewport = vb ? [vb[2], vb[3]] : [width / units.px, height / units.px],
-        aspect = (root.getAttribute('preserveAspectRatio') || 'xMidYMid meet').trim().split(/\s+/);
-      let mapping = [units.px, 0, 0, units.px, 0, 0];
-      if (vb) {
-        let sx = width / vb[2], sy = height / vb[3], x = 0, y = 0;
-        if (aspect[0] !== 'none') {
-          const match = /^x(Min|Mid|Max)Y(Min|Mid|Max)$/.exec(aspect[0]);
-          if (!match || aspect[1] && aspect[1] !== 'meet')
-            throw Error('Unsupported SVG aspect ratio');
-          sx = sy = Math.min(sx, sy);
-          x = (width - vb[2] * sx) * ({ Min: 0, Mid: .5, Max: 1 }[match[1]]);
-          y = (height - vb[3] * sy) * ({ Min: 0, Mid: .5, Max: 1 }[match[2]]);
-        }
-        mapping = [sx, 0, 0, sy, x - vb[0] * sx, y - vb[1] * sy];
-      }
-      const length = (e, name, axis = 0, fallback = 0) => {
-        const s = e.getAttribute(name);
-        if (s === null) return fallback;
-        const m = /^\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)\s*(%|px|mm|cm|in|pt|pc|q)?\s*$/i.exec(s);
-        if (!m || !Number.isFinite(+m[1]))
-          throw Error('Unsupported SVG shape length');
-        const unit = m[2]?.toLowerCase();
-        return +m[1] * (unit === '%' ? (axis === 2 ? Math.hypot(...viewport) / Math.SQRT2 : viewport[axis]) / 100 :
-            unit ? units[unit] / units.px : 1);
-      };
-      function pathData(source,matrix){const d=K.createSplineData({angle:10}),s=scanner(source);let q=null,current=[0,0],start=[0,0],first=null,last=null,command=null,previous='',control=null,quadratic=null;
-        const same = (a, b) => a[0] === b[0] && a[1] === b[1],
-          lerp = (a, b, t) => a.map((v, i) => v + (b[i] - v) * t),
-          move = p => {
-          if (q && !q.segments.length) {
-            d.sequences.splice(d.sequences.indexOf(q), 1);
-            delete d.vertices[first];
-          }
-          const id = K.addSplineSequence(d);
-          q = d.sequences.find(q => q.id === id);
-          current = start = p;
-          const world = point(matrix, p);
-          if (!world.every(v => Number.isFinite(v) && Math.abs(v) <= 3.402823466e38))
-            throw Error('SVG coordinate exceeds Float32 range');
-          first = last = K.addSplineVertex(d, world);
-        },
-          emit = (end, c1 = lerp(current, end, 1 / 3), c2 = lerp(current, end, 2 / 3), depth = 0) => {
-          if (!q || q.closed) move(current);
-          if (same(current, end)) {
-            if (same(c1, current) && same(c2, current)) return;
-            if (depth >= 4) throw Error('Unsupported collapsed SVG loop');
-            const a = lerp(current, c1, .5), b = lerp(c1, c2, .5), c = lerp(c2, end, .5),
-              ab = lerp(a, b, .5), bc = lerp(b, c, .5), middle = lerp(ab, bc, .5);
-            emit(middle, a, ab, depth + 1);
-            emit(end, bc, c, depth + 1);
-            return;
-          }
-          if (++segments > 1000000) throw Error('SVG segment limit');
-          const a = d.vertices[last], p = point(matrix, end),
-            b = same(end, start) ? first : K.addSplineVertex(d, p), ca = point(matrix, c1),
-            cb = point(matrix, c2);
-          if (![...p, ...ca, ...cb].every(v => Number.isFinite(v) && Math.abs(v) <= 3.402823466e38))
-            throw Error('Nonfinite SVG geometry');
-          K.addSplineSegment(d, q.id, last, b, ca.map((v, i) => v - a[i]), cb.map((v, i) => v - p[i]));
-          last = b;
-          current = end;
-      },
-        arc = (rx, ry, angle, large, sweep, end) => {
-        rx = Math.abs(rx);
-        ry = Math.abs(ry);
-        if (same(current, end)) return;
-        if (!rx || !ry) {
-          emit(end);
-          return;
-        }
-        const phi = angle * Math.PI / 180, c = Math.cos(phi), s = Math.sin(phi),
-          dx = (current[0] - end[0]) / 2, dy = (current[1] - end[1]) / 2, x = c * dx + s * dy,
-          y = -s * dx + c * dy, scale = x * x / (rx * rx) + y * y / (ry * ry);
-        if (scale > 1) {
-          rx *= Math.sqrt(scale);
-          ry *= Math.sqrt(scale);
-        }
-        const factor = (large === sweep ? -1 : 1) * Math.sqrt(
-          Math.max(0, (rx * rx * ry * ry - rx * rx * y * y - ry * ry * x * x) / (rx * rx * y * y +
-                ry * ry * x * x))
-        ), cx = factor * rx * y / ry, cy = -factor * ry * x / rx,
-          center = [c * cx - s * cy + (current[0] + end[0]) / 2, s * cx + c * cy + (current[1] + end[1]) / 2],
-          u = [(x - cx) / rx, (y - cy) / ry], v = [(-x - cx) / rx, (-y - cy) / ry],
-          theta = Math.atan2(u[1], u[0]);
-        let delta = Math.atan2(u[0] * v[1] - u[1] * v[0], u[0] * v[0] + u[1] * v[1]);
-        if (!sweep && delta > 0) delta -= 2 * Math.PI;
-        if (sweep && delta < 0) delta += 2 * Math.PI;
-        const count = Math.ceil(Math.abs(delta) / (Math.PI / 2));
-        if (!count || count > 4 || ![...center, theta, delta].every(Number.isFinite))
-          throw Error('Invalid SVG arc geometry');
-        const step = delta / count,
-          position = t => [
-          center[0] + c * rx * Math.cos(t) - s * ry * Math.sin(t),
-          center[1] + s * rx * Math.cos(t) + c * ry * Math.sin(t)
-        ],
-          tangent = t => [
-          -c * rx * Math.sin(t) - s * ry * Math.cos(t), -s * rx * Math.sin(t) + c * ry * Math.cos(t)
-        ];
-        for (let i = 0; i < count; i++) {
-          const a = theta + i * step, b = a + step, k = 4 / 3 * Math.tan(step / 4),
-            p = position(a), target = i === count - 1 ? end : position(b), ta = tangent(a),
-            tb = tangent(b);
-          emit(target, p.map((v, j) => v + k * ta[j]), position(b).map((v, j) => v - k * tb[j]));
-        }
-      };
-        while (s.next() !== undefined) {
-          if (/[a-zA-Z]/.test(s.next())) command = s.command();
-          else if (!command) throw Error('SVG path needs a command');
-          const op = command.toUpperCase(), relative = command !== op, base = current.slice(),
-            pair = () => {
-            const p = [s.number(), s.number()];
-            return relative ? p.map((v, i) => v + base[i]) : p;
-          };
-          if (!q && op !== 'M') throw Error('SVG path must begin with Move');
-          if (op === 'M') {
-            move(pair());
-            command = relative ? 'l' : 'L';
-          } else if (op === 'L') emit(pair());
-          else if (op === 'H') emit([s.number() + (relative ? base[0] : 0), base[1]]);
-          else if (op === 'V') emit([base[0], s.number() + (relative ? base[1] : 0)]);
-          else if (op === 'C') {
-            const a = pair(), b = pair(), end = pair();
-            emit(end, a, b);
-            control = b;
-          } else if (op === 'S') {
-            const a = ['C', 'S'].includes(previous) ? base.map((v, i) => 2 * v - control[i]) : base, b =
-              pair(), end = pair();
-            emit(end, a, b);
-            control = b;
-          } else if (op === 'Q' || op === 'T') {
-            const a = op === 'Q' ? pair() : ['Q', 'T'].includes(previous) ? base.map(
-              (v, i) => 2 * v - quadratic[i]
-            ) : base, end = pair();
-            emit(end, lerp(base, a, 2 / 3), lerp(end, a, 2 / 3));
-            quadratic = a;
-          } else if (op === 'A') {
-            const rx = s.number(), ry = s.number(), angle = s.number(), large = s.flag(), sweep = s.flag(), end =
-              pair();
-            arc(rx, ry, angle, large, sweep, end);
-          } else if (op === 'Z') {
-            if (!same(current, start)) emit(start);
-            q.closed = true;
-            current = start;
-            last = first;
-            command = null;
-          } else throw Error('Unsupported SVG path command');
-          previous = op;
-        }
-        if(q&&!q.segments.length){d.sequences.splice(d.sequences.indexOf(q),1);delete d.vertices[first];}return d;
-      }
-      const rootHash=FrameHash.newId();objects.push({hash:rootHash,name:file.name.replace(/\.svg$/i,''),parent:null,type:0,flags:3,matrix:Float64Array.from([1,0,0,0,0,1,0,-1,0,0,0,0])});
-      function visit(e, parent, matrix, trail) {
-        if (e.namespaceURI !== ns) return;
-        if (trail.has(e) || trail.size >= 64 || objects.length >= 100000)
-          return;
-        const style = e.getAttribute('style') || '';
-        if (e.getAttribute('display') === 'none' || e.getAttribute('visibility') === 'hidden' ||
-            /(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)/i.test(style))
-          return;
-        const kind = e.localName;
-        if ([
-            'defs', 'title', 'desc', 'metadata', 'linearGradient', 'radialGradient', 'pattern', 'clipPath',
-            'mask', 'script', 'style', 'filter', 'text', 'image', 'foreignObject', 'symbol'
-          ].includes(kind) || kind === 'svg' && e !== root)
-          return;
-        for (const name of ['clip-path', 'mask', 'filter'])
-          if (e.hasAttribute(name) && e.getAttribute(name) !== 'none' ||
-            new RegExp('(?:^|;)\\s*' + name + '\\s*:', 'i').test(style))
-          return;
-        if (/(?:^|;)\s*transform\s*:/i.test(style)) return;
-        let m;
-        try {
-          m = mul(matrix, transform(e.getAttribute('transform') || ''));
-        } catch {
-          return; }
-        const next = new Set(trail).add(e),
-          name = e.getAttribute('id') || e.getAttributeNS('http://www.inkscape.org/namespaces/inkscape',
-          'label'
-        ) || kind;
-        if (kind === 'use') {
-          try {
-            const ref = e.getAttribute('href') || e.getAttributeNS('http://www.w3.org/1999/xlink', 'href');
-            if (!ref?.startsWith('#') || !ids.has(ref.slice(1)))
-              return;
-            visit(ids.get(ref.slice(1)), parent,
-              mul(m, [1, 0, 0, 1, length(e, 'x'), length(e, 'y', 1)]),
-              next
-            );
-          } catch {}
-          return;
-        }
-        if (kind === 'svg' || kind === 'g' || kind === 'a') {
-          const hash = e === root ? parent : FrameHash.newId();
-          if (e !== root) objects.push({ hash, name, parent, type: 0, flags: 3 });
-          for (const child of e.children) visit(child, hash, m, next);
-          return;
-        }
-        try{
-          let source;
-          if (kind === 'path') source = e.getAttribute('d') || '';
-          else if (kind === 'line')
-            source = 'M' + length(e, 'x1') + ' ' + length(e, 'y1', 1) + 'L' + length(e, 'x2') +
-            ' ' + length(e, 'y2', 1);
-          else if (kind === 'polyline' || kind === 'polygon') {
-            const p = numbers(e.getAttribute('points') || '');
-            if (p.length % 2 || p.length < 4) return;
-            source = 'M' + p.slice(0, 2).join(' ') + 'L' + p.slice(2).join(' ') + (kind === 'polygon' ? 'Z' : '');
-          } else if (kind === 'circle' || kind === 'ellipse') {
-            const cx = length(e, 'cx'), cy = length(e, 'cy', 1),
-              rx = length(e, kind === 'circle' ? 'r' : 'rx', kind === 'circle' ? 2 : 0),
-              ry = kind === 'circle' ? rx : length(e, 'ry', 1);
-            if (rx <= 0 || ry <= 0) return;
-            source = 'M' + (cx + rx) + ' ' + cy + 'A' + rx + ' ' + ry + ' 0 1 1 ' +
-              (cx - rx) + ' ' + cy + 'A' + rx + ' ' + ry + ' 0 1 1 ' + (cx + rx) + ' ' + cy + 'Z';
-          } else if (kind === 'rect') {
-            const x = length(e, 'x'), y = length(e, 'y', 1), w = length(e, 'width'),
-              h = length(e, 'height', 1),
-              rx = length(e, 'rx', 0, e.hasAttribute('ry') ? length(e, 'ry', 1) : 0),
-              ry = length(e, 'ry', 1, rx);
-            if (w <= 0 || h <= 0 || rx < 0 || ry < 0) return;
-            const a = Math.min(rx, w / 2), b = Math.min(ry, h / 2);
-            source = a && b ? 'M' + (x + a) + ' ' + y + 'H' + (x + w - a) + 'A' + a +
-              ' ' + b + ' 0 0 1 ' + (x + w) + ' ' + (y + b) + 'V' + (y + h - b) + 'A' +
-              a + ' ' + b + ' 0 0 1 ' + (x + w - a) + ' ' + (y + h) + 'H' + (x + a) +
-              'A' + a + ' ' + b + ' 0 0 1 ' + x + ' ' + (y + h - b) + 'V' + (y + b) +
-              'A' + a + ' ' + b + ' 0 0 1 ' + (x + a) + ' ' + y + 'Z' :
-              'M' + x + ' ' + y + 'h' + w + 'v' + h + 'h' + (-w) + 'Z';
-          } else return;
-          const data = pathData(source, m);
-          if (!Object.keys(data.segments).length) return;
-          const spline = { type: 'spline', params: { 'angle approximation': 10 }, data };
+        if (i === 0) rec.matrix = o.matrix;
+        if (o.isSpline) {
+          const spline = { type: 'spline', params: { 'angle approximation': o.data.approximation.angle }, data: o.data };
           FrameSpline.encodeShape(spline);
-          const valid = K.validateSpline(data);
-          if (!valid.ok) return;
-          objects.push({ hash: FrameHash.newId(), name, parent, type: 0, flags: 3, spline });
-        }catch{}
-      }
-      visit(root, rootHash, mapping, new Set());
-      if (!objects.some(o => o.spline))
-        throw Error('SVG has no vector contours');
-      const used = new Set(objects.filter(o => o.spline).map(o => o.hash));
-      for (let i = objects.length - 1; i >= 0; i--)
-        if (used.has(objects[i].hash) && objects[i].parent)
-        used.add(objects[i].parent);
-      return { objects: objects.filter(o => used.has(o.hash)), materials: [], images: [] };
+          rec.spline = spline;
+        }
+        return rec;
+      });
+      return { objects, materials: [], images: [] };
     }
     async function decode3MF(file){
-      const zip = await readMeshPackage(file),
-        core = 'http://schemas.microsoft.com/3dmanufacturing/core/2015/02',
-        production = 'http://schemas.microsoft.com/3dmanufacturing/production/2015/06',
-        colorNS = 'http://schemas.microsoft.com/3dmanufacturing/material/2015/02',
-        rels = packageXML(await zip.read('_rels/.rels')),
-        targets = Array.from(rels.children).filter(e => e.getAttribute('Type') === 'http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel');
-      if (targets.length !== 1 || targets[0].getAttribute('TargetMode') === 'External')
-        throw Error('3MF needs one internal root model');
-      const objects=[],materials=[],models=new Map(),loading=new Set(),scale={micron:.001,millimeter:1,centimeter:10,inch:25.4,foot:304.8,meter:1000},axis=Float64Array.from([1,0,0,0,0,0,-1,0,0,1,0,0,0,0,0,1]);
-      const children = (e, name, ns = core) => Array.from(e?.children || []).filter(
-        e => e.namespaceURI === ns && e.localName === name
-      ),
-        one = (e, name) => {
-        const a = children(e, name);
-        if (a.length !== 1) throw Error('Invalid 3MF ' + name);
-        return a[0];
-      },
-        number = (e, name) => {
-        const text = e.getAttribute(name), v = Number(text);
-        if (text === null || !text.trim() || !Number.isFinite(v))
-          throw Error('Invalid 3MF ' + name);
-        return v;
-      },
-        id = (e, name) => {
-        const n = number(e, name);
-        if (!Number.isSafeInteger(n) || n < 0 || n > 0x7fffffff)
-          throw Error('Invalid 3MF index');
-        return n;
-      };
-      const transform = (e, units) => {
-        const text = e.getAttribute('transform'), m = FM.I();
-        if (text !== null) {
-          const a = text.trim().split(/\s+/).map(Number);
-          if (a.length !== 12 || !a.every(Number.isFinite))
-            throw Error('Invalid 3MF transform');
-          for (let i = 0; i < 12; i++) m[Math.floor(i / 3) * 4 + i % 3] = a[i];
-        }
-        for (let i = 12; i < 15; i++) m[i] *= units;
-        if (Math.abs(FM.determinant(m)) < 1e-18)
-          throw Error('Singular 3MF transform');
-        return FM.mul(FM.mul(axis, m), FM.inv(axis));
-      };
-      const color = (name, hex) => {
-        if (!/^#[\da-f]{6}(?:[\da-f]{2})?$/i.test(hex || ''))
-          throw Error('Invalid 3MF color');
-        const rgb = [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16) / 255),
-          hi = Math.max(...rgb), lo = Math.min(...rgb), delta = hi - lo, l = (hi + lo) / 2;
-        let h = 0;
-        if (delta)
-          h = (hi === rgb[0] ? (rgb[1] - rgb[2]) / delta + (rgb[1] < rgb[2] ? 6 : 0) :
-            hi === rgb[1] ? (rgb[2] - rgb[0]) / delta + 2 : (rgb[0] - rgb[1]) / delta + 4) * 60;
-        const alpha = hex.length === 9 ? parseInt(hex.slice(7), 16) / 255 : 1, index = materials.length;
-        materials.push({
-            name, h, s: delta ? delta / (1 - Math.abs(2 * l - 1)) * 100 : 0, l: l * 100, rough: 80,
-            metal: 0, opac: (1 - alpha) * 100, alphaMode: alpha < 1 ? 3 : 1
-          });
-        return index;
-      };
-      async function model(path) {
-        if (models.has(path)) return models.get(path);
-        if (loading.has(path)) throw Error('Cyclic 3MF parts');
-        loading.add(path);
-        const root = packageXML(await zip.read(path));
-        if (root.localName !== 'model' || root.namespaceURI !== core)
-          throw Error('Invalid 3MF model namespace');
-        for (const prefix of(root.getAttribute('requiredextensions') || '').split(/\s+/).filter(Boolean))
-          if (![core, production, colorNS].includes(root.lookupNamespaceURI(prefix)))
-          throw Error('Unsupported required 3MF extension: ' + prefix);
-        const units=scale[root.getAttribute('unit')||'millimeter'];if(!units)throw Error('Unsupported 3MF unit');const resources=one(root,'resources'),defs=new Map(),groups=new Map(),allIds=new Set();
-        for (const e of resources.children) {
-          if (!e.hasAttribute('id')) continue;
-          const key = id(e, 'id');
-          if (!key || allIds.has(key)) throw Error('Duplicate 3MF resource');
-          allIds.add(key);
-          if (e.namespaceURI === core && e.localName === 'object')
-            defs.set(key, e);
-          if (e.namespaceURI === core && e.localName === 'basematerials' ||
-              e.namespaceURI === colorNS && e.localName === 'colorgroup') {
-            const entries = children(e, e.localName === 'basematerials' ? 'base' : 'color', e.namespaceURI);
-            if (entries.length)
-              try {
-              groups.set(key,
-                entries.map((b, i) => color(b.getAttribute('name') || 'Color ' + (i + 1),
-                    b.getAttribute(e.localName === 'basematerials' ? 'displaycolor' : 'color')
-                  ))
-              );
-            } catch {}
-          }
-        }
-        const data={root,units,defs,groups,raw:new Map(),path};models.set(path,data);loading.delete(path);return data;
-      }
-      function geometry(data, key) {
-        if (data.raw.has(key)) return data.raw.get(key);
-        const e = data.defs.get(key), mesh = one(e, 'mesh'),
-          points = children(one(mesh, 'vertices'), 'vertex'),
-          faces = children(one(mesh, 'triangles'), 'triangle');
-        if (!points.length || !faces.length || points.length > 100000000 || faces.length > 100000000)
-          throw Error('Invalid 3MF mesh size');
-        const vertices = new Float32Array(points.length * 3), validPoint = new Uint8Array(points.length),
-          indices = [], ranges = [];
-        for (let i = 0; i < points.length; i++) {
-          try {
-            const x = number(points[i], 'x') * data.units, y = number(points[i], 'z') * data.units,
-              z = -number(points[i], 'y') * data.units;
-            if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) {
-              vertices[i * 3] = x;
-              vertices[i * 3 + 1] = y;
-              vertices[i * 3 + 2] = z;
-              validPoint[i] = 1;
-            }
-          } catch {}
-        }
-        for (let i = 0; i < faces.length; i++) {
-          const f = faces[i];
-          let v0, v1, v2;
-          try {
-            v0 = id(f, 'v1');
-            v1 = id(f, 'v2');
-            v2 = id(f, 'v3');
-          } catch {
-            continue; }
-          if (v0 >= points.length || v1 >= points.length || v2 >= points.length ||
-              !validPoint[v0] || !validPoint[v1] || !validPoint[v2] || v0 === v1 || v1 === v2 || v2 === v0)
-            continue;
-          const faceIdx = indices.length / 3;
-          indices.push(v0, v1, v2);
-          let material;
-          try {
-            const pid = f.hasAttribute('pid') ? id(f, 'pid') : e.hasAttribute('pid') ? id(e, 'pid') : null,
-              pindex = f.hasAttribute('p1') ? id(f, 'p1') : e.hasAttribute('pindex') ? id(e, 'pindex') : 0;
-            if (pid !== null) material = data.groups.get(pid)?.[pindex];
-          } catch {}
-          const previous = ranges.at(-1);
-          if (previous && previous.material === material)
-            previous.count++;
-          else ranges.push({ start: faceIdx, count: 1, material });
-        }
-        if(!indices.length)throw Error('3MF mesh has no valid triangles');
-        const raw={vertices,indices:Uint32Array.from(indices),ranges,nativeExact:true,vertexCount:points.length,triangleCount:indices.length/3};data.raw.set(key,raw);return raw;
-      }
-      async function visit(data, key, parent, matrix, trail, override) {
-        const token = data.path + '#' + key, e = data.defs.get(key);
-        if (!e || trail.has(token) || trail.size > 64 || objects.length >= 100000)
-          throw Error('Invalid 3MF component reference');
-        const next = new Set(trail).add(token), meshes = children(e, 'mesh'), components =
-          children(e, 'components');
-        if (meshes.length + components.length !== 1)
-          throw Error('3MF object needs mesh or components');
-        const hash = FrameHash.newId(),
-          o = {
-          hash,
-          name: override || e.getAttribute('name') || 'Object ' + key,
-          parent,
-          matrix: FM.pack(matrix),
-          flags: 3,
-          type: meshes.length ? 1 : 0,
-          raw: meshes.length ? geometry(data, key) : null
-        };
-        objects.push(o);
-        if (components.length) {
-          const items = children(components[0], 'component');
-          if (!items.length) throw Error('Empty 3MF component group');
-          for (const c of items) {
-            const target = c.getAttributeNS(production, 'path'),
-              child = target ? await model(packagePath(target,
-                data.path.slice(0, data.path.lastIndexOf('/') + 1)
-              )) : data;
-            await visit(child, id(c, 'objectid'), hash, transform(c, data.units), next);
-          }
-        }
-      }
-      const root = await model(packagePath(targets[0].getAttribute('Target'))), build =
-        one(root.root, 'build');
-      let lastError = null;
-      for (const item of children(build, 'item')) {
-        try {
-          await visit(root, id(item, 'objectid'), null, transform(item, root.units), new Set(),
-            item.getAttribute('partnumber')
-          );
-        } catch (error) {
-          lastError = error; }
-      }
-      if (!objects.some(o => o.raw))
-        throw lastError || Error('3MF build has no meshes');
-      return { objects, materials, images: [] };
+      const parsed = await parseInWorker('3mf', await file.arrayBuffer());
+      const hashes = parsed.objects.map(() => FrameHash.newId());
+      const objects = parsed.objects.map((o, i) => ({
+        hash: hashes[i],
+        name: o.name,
+        parent: o.parentIndex >= 0 ? hashes[o.parentIndex] : null,
+        matrix: o.matrix,
+        flags: 3,
+        type: o.meshIndex >= 0 ? 1 : 0,
+        raw: o.meshIndex >= 0 ? parsed.meshes[o.meshIndex] : null
+      }));
+      return { objects, materials: parsed.materials, images: [] };
     }
     async function save3MF(writable=null){
       await FrameMorph.flush();await FrameSpline.flush();await selectionQueue;await editSerial;await replicaQueue;await appearanceQueue;assertExportableVisibleScene();nativeIOStart('Saving 3MF…');try{
@@ -62975,314 +61768,7 @@ state.pending = false; }
       }catch(error){await writable?.abort?.().catch(()=>{});throw error;}finally{nativeIOEnd();}
     }
 
-    // Native legacy VTK POLYDATA: surface cells only; scientific attribute arrays are not retained.
-    function parseVTKSource(buffer){
-      const bytes=new Uint8Array(buffer),view=new DataView(buffer),decoder=new TextDecoder();let at=0;
-      const line = () => {
-        if (at >= bytes.length) throw Error('Truncated VTK');
-        let end = bytes.indexOf(10, at);
-        if (end < 0) end = bytes.length;
-        const s = decoder.decode(bytes.subarray(at, end)).trim();
-        at = Math.min(end + 1, bytes.length);
-        return s;
-      },
-        nonempty = () => {
-        let s;
-        do {
-          s = line(); } while (!s);
-        return s;
-      };
-      const signature = /^# vtk DataFile Version (\d+(?:\.\d+)?)$/i.exec(line());
-      if (!signature) throw Error('Invalid VTK signature');
-      line();
-      const encoding = line(), binary = encoding === 'BINARY';
-      if (!binary && encoding !== 'ASCII')
-        throw Error('Invalid VTK encoding');
-      if (nonempty() !== 'DATASET POLYDATA')
-        throw Error('VTK requires POLYDATA');
-      const types = {
-        float: [4, 'getFloat32'],
-        double: [8, 'getFloat64'],
-        int: [4, 'getInt32'],
-        unsigned_int: [4, 'getUint32'],
-        short: [2, 'getInt16'],
-        unsigned_short: [2, 'getUint16'],
-        char: [1, 'getInt8'],
-        unsigned_char: [1, 'getUint8'],
-        vtktypeint64: [8, 'getBigInt64'],
-        vtktypeuint64: [8, 'getBigUint64'],
-        vtktypeint32: [4, 'getInt32']
-      };
-      const count=x=>{const n=Number(x);if(!/^\d+$/.test(String(x))||!Number.isSafeInteger(n)||n>100000000||n>bytes.length)throw Error('Invalid VTK count');return n;};
-      const scalar = type => {
-        const spec = types[type];
-        if (!spec) throw Error('Unsupported VTK scalar type');
-        let value;
-        if (binary) {
-          if (at + spec[0] > bytes.length) throw Error('Truncated VTK array');
-          value = Number(view[spec[1]](at, false));
-          at += spec[0];
-        } else {
-          while (at < bytes.length && bytes[at] <= 32) at++;
-          const start = at;
-          while (at < bytes.length && bytes[at] > 32) at++;
-          if (start === at) throw Error('Truncated VTK array');
-          value = Number(decoder.decode(bytes.subarray(start, at)));
-        }
-        if (!Number.isFinite(value) || !['float', 'double'].includes(type) &&
-            !Number.isSafeInteger(value))
-          throw Error('Invalid VTK scalar');
-        return value;
-      };
-      let vertices=null;const indices=[];
-      while(at<bytes.length){const text=line();if(!text)continue;const p=text.split(/\s+/),kind=p[0];if(kind==='POINT_DATA'||kind==='CELL_DATA')break;
-        if (kind === 'POINTS') {
-          const n = count(p[1]);
-          if (vertices || !n || !types[p[2]] || n * 3 * (binary ? types[p[2]][0] : 1) > bytes.length - at)
-            throw Error('Invalid VTK points');
-          vertices = new Float32Array(n * 3);
-          for (let i = 0; i < vertices.length; i++)
-            vertices[i] = scalar(p[2]);
-          if (!vertices.every(Number.isFinite))
-            throw Error('VTK coordinate exceeds Float32 range');
-        }
-        else if(['POLYGONS','TRIANGLE_STRIPS','LINES','VERTICES'].includes(kind)){
-          if(!vertices)throw Error('VTK cells precede points');const n=count(p[1]),size=count(p[2]),surface=kind==='POLYGONS'||kind==='TRIANGLE_STRIPS';
-          const emit = ids => {
-            if (ids.some(i => !Number.isInteger(i) || i < 0 || i >= vertices.length / 3))
-              return;
-            if (!surface) return;
-            if (ids.length < 3 || ids.length > 1000000) return;
-            if (kind === 'POLYGONS') {
-              if (ids.length === 3) {
-                if (ids[0] !== ids[1] && ids[1] !== ids[2] && ids[0] !== ids[2])
-                  indices.push(ids[0], ids[1], ids[2]);
-              } else {
-                try {
-                  for (const i of triangulatePolygon(vertices, ids.map(v => ({ v }))))
-                    indices.push(ids[i]);
-                } catch {
-                  for (let j = 1; j + 1 < ids.length; j++) {
-                    const a = ids[0], b = ids[j], c = ids[j + 1];
-                    if (a !== b && b !== c && a !== c) indices.push(a, b, c);
-                  }
-                }
-              }
-            } else
-              for (let j = 2; j < ids.length; j++) {
-              const a = ids[j - 2 + (j % 2)], b = ids[j - 1 - (j % 2)], c = ids[j];
-              if (a !== b && b !== c && a !== c) indices.push(a, b, c);
-            }
-          };
-          if (Number(signature[1]) >= 5) {
-            const h = nonempty().split(/\s+/);
-            if (h[0] !== 'OFFSETS' || !types[h[1]] || !n)
-              throw Error('Invalid VTK offsets');
-            const offsets = new Uint32Array(n);
-            for (let i = 0; i < n; i++) {
-              const v = scalar(h[1]);
-              if (!Number.isSafeInteger(v) || v < 0 || v > size || i && v < offsets[i - 1])
-                throw Error('Invalid VTK offset');
-              offsets[i] = v;
-            }
-            if (offsets[0] !== 0 || offsets[n - 1] !== size)
-              throw Error('Invalid VTK offsets extent');
-            const c = nonempty().split(/\s+/);
-            if (c[0] !== 'CONNECTIVITY' || !types[c[1]])
-              throw Error('Invalid VTK connectivity');
-            for (let i = 1; i < n; i++) {
-              const length = offsets[i] - offsets[i - 1];
-              if (length > 1000000) throw Error('VTK cell too large');
-              const ids = [];
-              for (let j = 0; j < length; j++) ids.push(scalar(c[1]));
-              emit(ids);
-            }
-          }
-          else {
-            let consumed = 0;
-            for (let i = 0; i < n; i++) {
-              const length = scalar('int');
-              if (!Number.isInteger(length) || length < 0 || length > 1000000 || consumed + length +
-                  1 > size)
-                throw Error('Invalid VTK cell size');
-              const ids = [];
-              for (let j = 0; j < length; j++) ids.push(scalar('int'));
-              consumed += length + 1;
-              emit(ids);
-            }
-            if (consumed !== size) throw Error('Invalid VTK cell extent');
-          }
-      } else if (kind === 'FIELD') {
-        const n = count(p[2]);
-        for (let i = 0; i < n; i++) {
-          const h = nonempty().split(/\s+/), length = count(h[1]) * count(h[2]);
-          if (length > bytes.length - at) throw Error('Invalid VTK field');
-          for (let j = 0; j < length; j++) scalar(h[3]);
-        }
-      }
-        else if(kind==='METADATA'){while(line()){} }
-        else if(vertices&&indices.length)break;
-        else throw Error('Unsupported VTK geometry directive: '+kind);
-      }
-      if(!vertices||!indices.length)throw Error('VTK has no surface cells');return {vertices,indices:new Uint32Array(indices),vertexCount:vertices.length/3,triangleCount:indices.length/3,nativeExact:true};
-    }
-    function meshFileParser(name){return /\.obj$/i.test(name)?parseOBJSource:/\.ply$/i.test(name)?parsePLYSource:/\.vtk$/i.test(name)?parseVTKSource:convertBinarySTL;}
-    // Native PLY: schema-driven ASCII and both binary byte orders. Unknown properties are consumed.
-    function parsePLYSource(buffer){
-      const bytes=new Uint8Array(buffer),decoder=new TextDecoder();let offset=0,lines=[];
-      for (;;) {
-        const end = bytes.indexOf(10, offset);
-        if (end < 0 || end > 1048576) throw Error('Missing PLY header');
-        const line = decoder.decode(bytes.subarray(offset, end)).replace(/\r$/, '');
-        lines.push(line);
-        offset = end + 1;
-        if (line === 'end_header') break;
-      }
-      if (lines[0] !== 'ply') throw Error('Invalid PLY signature');
-      const elements = [],
-        types = {
-        char: [1, 'getInt8'],
-        int8: [1, 'getInt8'],
-        uchar: [1, 'getUint8'],
-        uint8: [1, 'getUint8'],
-        short: [2, 'getInt16'],
-        int16: [2, 'getInt16'],
-        ushort: [2, 'getUint16'],
-        uint16: [2, 'getUint16'],
-        int: [4, 'getInt32'],
-        int32: [4, 'getInt32'],
-        uint: [4, 'getUint32'],
-        uint32: [4, 'getUint32'],
-        float: [4, 'getFloat32'],
-        float32: [4, 'getFloat32'],
-        double: [8, 'getFloat64'],
-        float64: [8, 'getFloat64']
-      };
-      let format, element;
-      for (const line of lines.slice(1, -1)) {
-        const p = line.trim().split(/\s+/);
-        if (p[0] === 'comment' || p[0] === 'obj_info' || !p[0])
-          continue;
-        if (p[0] === 'format') {
-          if (format || p[2] !== '1.0' || !['ascii', 'binary_little_endian', 'binary_big_endian'].includes(
-              p[1]
-            ))
-            throw Error('Unsupported PLY format');
-          format = p[1];
-        } else if (p[0] === 'element') {
-          const count = Number(p[2]);
-          if (!Number.isSafeInteger(count) || count < 0 || count > 100000000 ||
-              elements.some(e => e.name === p[1]))
-            throw Error('Invalid PLY element count');
-          element = { name: p[1], count, props: [] };
-          elements.push(element);
-        } else if (p[0] === 'property') {
-          if (!element) throw Error('PLY property has no element');
-          const list = p[1] === 'list', type = list ? p[3] : p[1], count = list ? p[2] : null, name =
-            list ? p[4] : p[2];
-          if (!types[type] || list && (!types[count] || /float|double/.test(count)) ||
-              !name || element.props.some(p => p.name === name))
-            throw Error('Invalid PLY property');
-          element.props.push({ type, count, name });
-        }
-      }
-      const ve = elements.find(e => e.name === 'vertex'), fe = elements.find(e => e.name === 'face');
-      if (!format || !ve || !fe || !fe.count || fe.props.filter(
-          p => ['vertex_indices', 'vertex_index'].includes(p.name)
-        ).length !== 1 || !['x', 'y', 'z'].every(k => ve.props.some(p => p.name === k && !p.count)) ||
-          !fe.props.some(p => ['vertex_indices', 'vertex_index'].includes(p.name) && p.count))
-        throw Error('PLY needs vertices and polygon faces');
-      const minimum=elements.reduce((sum,e)=>sum+e.count*e.props.reduce((n,p)=>n+(format==='ascii'?1:types[p.count||p.type][0]),0),0);if(minimum>bytes.length-offset)throw Error('Truncated PLY elements');
-      const vertices = new Float32Array(ve.count * 3), starts = new Uint32Array(fe.count + 1),
-        view = new DataView(buffer), ascii = format === 'ascii', little = format === 'binary_little_endian';
-      let token = offset, faceCount = 0, used = 0, faceData = new Uint32Array(fe.count * 3);
-      const append = v => {
-        if (used === faceData.length) {
-          const next = new Uint32Array(Math.max(16, faceData.length * 2));
-          next.set(faceData);
-          faceData = next;
-        }
-        faceData[used++] = v;
-      };
-      const read = type => {
-        let value;
-        if (ascii) {
-          while (token < bytes.length && bytes[token] <= 32)
-            token++;
-          const start = token;
-          while (token < bytes.length && bytes[token] > 32)
-            token++;
-          if (start === token) throw Error('Truncated PLY');
-          value = Number(decoder.decode(bytes.subarray(start, token)));
-        } else {
-          const [size, get] = types[type];
-          if (offset + size > bytes.length) throw Error('Truncated PLY');
-          value = view[get](offset, little);
-          offset += size;
-        }
-        if (!Number.isFinite(value) || !/float|double/.test(type) && (!Number.isInteger(value) ||
-              value < (/Uint/.test(types[type][1]) ? 0 : -(2 ** (types[type][0] * 8 - 1))) ||
-              value > (/Uint/.test(types[type][1]) ? 2 ** (types[type][0] * 8) - 1 : 2 ** (types[type][0] * 8 - 1) - 1)))
-          throw Error('Invalid PLY scalar');
-        return value;
-      };
-      for (const e of elements)
-        for (let i = 0; i < e.count; i++)
-        for (const prop of e.props) {
-        if (prop.count) {
-          const n = read(prop.count);
-          if (!Number.isInteger(n) || n < 0 || n > 1000000)
-            throw Error('Invalid PLY list length');
-          const face = e.name === 'face' && ['vertex_indices', 'vertex_index'].includes(prop.name), startUsed =
-            used;
-          let valid = n >= 3;
-          for (let j = 0; j < n; j++) {
-            const v = read(prop.type);
-            if (face) {
-              if (!Number.isInteger(v) || v < 0 || v >= ve.count)
-                valid = false;
-              else if (valid) append(v);
-            }
-          }
-          if (face) {
-            if (valid) {
-              starts[faceCount] = startUsed;
-              starts[++faceCount] = used;
-            } else used = startUsed;
-          }
-        } else {
-          const value = read(prop.type);
-          if (e.name === 'vertex' && ['x', 'y', 'z'].includes(prop.name))
-            vertices[i * 3 + ['x', 'y', 'z'].indexOf(prop.name)] = value;
-        }
-      }
-      if (!vertices.every(Number.isFinite))
-        throw Error('PLY coordinate exceeds Float32 range');
-      const outIndices = [];
-      for (let f = 0; f < faceCount; f++) {
-        const ids = faceData.subarray(starts[f], starts[f + 1]);
-        if (ids.length === 3) {
-          if (ids[0] !== ids[1] && ids[1] !== ids[2] && ids[0] !== ids[2])
-            outIndices.push(ids[0], ids[1], ids[2]);
-        } else {
-          const polygon = Array.from(ids, v => ({ v }));
-          try {
-            for (const i of triangulatePolygon(vertices, polygon))
-              outIndices.push(ids[i]);
-          } catch {
-            for (let j = 1; j + 1 < ids.length; j++) {
-              const a = ids[0], b = ids[j], c = ids[j + 1];
-              if (a !== b && b !== c && a !== c) outIndices.push(a, b, c);
-            }
-          }
-        }
-      }
-      if (!outIndices.length) throw Error('PLY has no valid polygon faces');
-      const indices = Uint32Array.from(outIndices);
-      return {
-        vertices, indices, vertexCount: ve.count, triangleCount: indices.length / 3, nativeExact: true
-      };
-    }
+    function meshFileParser(name){return /\.obj$/i.test(name)?'obj':/\.ply$/i.test(name)?'ply':/\.vtk$/i.test(name)?'vtk':'stl';}
     async function saveIndexedMesh(format,writable=null){
       const vtk=format==='vtk';
       await FrameMorph.flush();await FrameSpline.flush();await selectionQueue;await editSerial;await replicaQueue;assertExportableVisibleScene();nativeIOStart('Saving '+format.toUpperCase()+'…');try{
@@ -63353,128 +61839,6 @@ state.pending = false; }
     const savePLY=writable=>saveIndexedMesh('ply',writable),saveVTK=writable=>saveIndexedMesh('vtk',writable);
 
     // BEGIN native-obj
-    // OBJ supplies corner UVs; its parser is created only when an OBJ is opened.
-    function triangulatePolygon(vertices,polygon){
-        if(polygon.length===3)return [0,1,2];
-        // A nonplanar exporter polygon can overlap in its dominant projection.
-        // Try the other projections before rejecting its boundary.
-        const normal = [0, 0, 0];
-        for (let i = 0; i < polygon.length; i++) {
-          const a = vertices.slice(polygon[i].v * 3, polygon[i].v * 3 + 3),
-            b = vertices.slice(polygon[(i + 1) % polygon.length].v * 3,
-            polygon[(i + 1) % polygon.length].v * 3 + 3
-          );
-          for (let k = 0; k < 3; k++)
-            normal[k] += (a[(k + 1) % 3] - b[(k + 1) % 3]) * (a[(k + 2) % 3] + b[(k + 2) % 3]);
-        }
-        let triangles = null;
-        for (const drop of [0, 1, 2].sort((a, b) => Math.abs(normal[b]) - Math.abs(normal[a]))) {
-          const axes = [0, 1, 2].filter(i => i !== drop),
-            xy = polygon.map(p => axes.map(a => vertices[p.v * 3 + a])),
-            cross = (a, b, c) => (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]),
-            orientation = Math.sign(xy.reduce((sum, p, i) =>
-                sum + p[0] * xy[(i + 1) % xy.length][1] - p[1] * xy[(i + 1) % xy.length][0], 0)),
-            remaining = polygon.map((_, i) => i), out = [];
-          if (!orientation) continue;
-          while (remaining.length > 3) {
-            let clipped = false;
-            for (let i = 0; i < remaining.length; i++) {
-              const a = remaining[(i + remaining.length - 1) % remaining.length],
-                b = remaining[i], c = remaining[(i + 1) % remaining.length];
-              if (cross(xy[a], xy[b], xy[c]) * orientation <= 1e-14)
-                continue;
-              if (remaining.some(j => j !== a && j !== b && j !== c &&
-                    !([a, b, c].some(k => xy[k][0] === xy[j][0] && xy[k][1] === xy[j][1])) &&
-                    cross(xy[a], xy[b], xy[j]) * orientation >= 0 && cross(xy[b], xy[c], xy[j]) * orientation >= 0 &&
-                    cross(xy[c], xy[a], xy[j]) * orientation >= 0))
-                continue;
-              out.push(a, b, c);
-              remaining.splice(i, 1);
-              clipped = true;
-              break;
-            }
-            if (!clipped) break;
-          }
-          if(remaining.length===3){out.push(...remaining);triangles=out;break;}}
-        if(!triangles)throw Error('Invalid or self-intersecting polygon');return triangles;
-    }
-    function parseOBJSource(buffer){
-      const source=new TextDecoder().decode(buffer).replace(/\\\r?\n/g,' '),positions=[],texcoords=[],faces=[],uvs=[],map=new Map(),vertices=[],mtllibs=[],ranges=[];let withUV=null,activeMtl=null;
-      const index=(value,length)=>{const n=Number(value),i=n<0?length+n:n-1;if(!Number.isInteger(n)||!n||i<0||i>=length)return -1;return i;};
-      for (const raw of source.split(/\r?\n/)) {
-        const line = raw.split('#')[0].trim();
-        if (!line) continue;
-        const parts = line.split(/\s+/), kind = parts.shift();
-        if (kind === 'mtllib') {
-          const name = line.slice(6).trim();
-          if (name) mtllibs.push(name);
-        } else if (kind === 'usemtl') {
-          activeMtl = line.slice(6).trim() || null; } else if (kind === 'v') {
-          const p = parts.slice(0, 3).map(Number);
-          positions.push(p.length === 3 && p.every(Number.isFinite) ? p : null);
-        } else if (kind === 'vt') {
-          const uv = parts.slice(0, 2).map(Number);
-          texcoords.push(uv.length === 2 && uv.every(Number.isFinite) ? [uv[0], 1 - uv[1]] : null);
-        } else if (kind === 'f') {
-        if(parts.length<3)continue;
-        const parsed=[];let ok=true;
-        for (const part of parts) {
-          const fields = part.split('/'), p = index(fields[0], positions.length);
-          if (p < 0 || !positions[p]) {
-            ok = false;
-            break;
-          }
-          const ti = fields[1] ? index(fields[1], texcoords.length) : -1;
-          parsed.push({ p, uv: ti >= 0 && texcoords[ti] ? texcoords[ti] : null });
-        }
-        if(!ok)continue;
-        const polygon = parsed.map(({ p, uv }) => {
-            if (uv && !withUV) {
-              withUV = true;
-              for (let i = 0; i < faces.length * 2; i++) uvs.push(0);
-            }
-            let v = map.get(p);
-            if (v === undefined) {
-              v = vertices.length / 3;
-              map.set(p, v);
-              vertices.push(...positions[p]);
-            }
-            return { v, uv };
-          });
-        let triangles;
-        try {
-          triangles = triangulatePolygon(vertices, polygon);
-        } catch {
-          triangles = [];
-          for (let k = 1; k + 1 < polygon.length; k++)
-            if (polygon[0].v !== polygon[k].v && polygon[k].v !== polygon[k + 1].v &&
-              polygon[0].v !== polygon[k + 1].v)
-            triangles.push(0, k, k + 1);
-        }
-        const triStart=faces.length/3;
-        for(const i of triangles){faces.push(polygon[i].v);if(withUV)uvs.push(...(polygon[i].uv||[0,0]));}
-        const added=faces.length/3-triStart;
-        if (added > 0 && activeMtl) {
-          const prev = ranges.at(-1);
-          if (prev && prev.materialName === activeMtl && prev.start + prev.count === triStart)
-            prev.count += added;
-          else
-            ranges.push({ start: triStart, count: added, materialName: activeMtl });
-        }
-    }
-  }
-  if (!faces.length) throw Error('OBJ has no polygon faces');
-  return {
-    vertices: new Float32Array(vertices),
-    indices: new Uint32Array(faces),
-    uv: withUV ? new Float32Array(uvs) : null,
-    vertexCount: vertices.length / 3,
-    triangleCount: faces.length / 3,
-    nativeExact: true,
-    mtllibs,
-    ranges
-  };
-    }
     function parseMTLSource(text){
       const out=new Map();let cur=null;
       const finish = () => {
@@ -63514,7 +61878,7 @@ state.pending = false; }
       finish();return out;
     }
     async function decodeOBJ(file,{files=[],baseURL=null,readResource=null}={}){
-      const raw=await parseInWorker(parseOBJSource,await file.arrayBuffer()),mtlMap=new Map(),materials=[];
+      const raw=await parseInWorker('obj',await file.arrayBuffer()),mtlMap=new Map(),materials=[];
       const readMTL=async uri=>{
         if(readResource)return readResource(uri);
         const path=decodeURIComponent(uri).replaceAll('\\','/'),match=files.find(f=>(f.webkitRelativePath||f.name)===path)||files.find(f=>f.name===path.split('/').pop());
