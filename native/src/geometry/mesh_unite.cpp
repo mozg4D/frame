@@ -104,11 +104,7 @@ inline u32 proximityRay(u32 sample, bool right) {
     return static_cast<u32>(roundEvenF((1.0f - dist) * 4094.0f));
 }
 
-struct LevelRange {
-    u32 first = 0u;
-    u32 count = 0u;
-    u32 level = 0u;
-};
+using LevelRange = UniteLevelRange;
 
 void rasterizeVolume(unite_kernel::Volume* volume,
                      const std::vector<f32>& triangles,
@@ -690,7 +686,97 @@ void smoothVolumeCPU(unite_kernel::Volume* volume, const int dims[3], f64 radius
             }
         }
     }
-    unite_kernel::finish_filter(volume);
+    if (step <= 1) {
+        unite_kernel::finish_filter(volume);
+        return;
+    }
+
+    // Coarse-to-fine detail restoration (exact port of frame_unite_restore.slang).
+    int workingDims[3] = {};
+    unite_kernel::volume_begin_restore(volume, workingDims);
+    const int32_t* basePacked   = unite_kernel::volume_restore_base_packed(volume);
+    const int32_t* smoothPacked = unite_kernel::volume_restore_smooth_packed(volume);
+    const u32 cxMax = static_cast<u32>(workingDims[0]);
+    const u32 cyMax = static_cast<u32>(workingDims[1]);
+    const u32 czMax = static_cast<u32>(workingDims[2]);
+    const f32 invStep = 1.0f / static_cast<f32>(step);
+    constexpr int kRestoreWidth = 128;
+
+    auto readPackedAt = [&](const int32_t* buf, i32 x, i32 y, i32 z) -> f32 {
+        if (x < 0 || y < 0 || z < 0 ||
+            static_cast<u32>(x) >= cxMax || static_cast<u32>(y) >= cyMax || static_cast<u32>(z) >= czMax) {
+            return -4095.0f;
+        }
+        const u32 ux = static_cast<u32>(x), uy = static_cast<u32>(y), uz = static_cast<u32>(z);
+        const u32 tx = static_cast<u32>(buf[0]), ty = static_cast<u32>(buf[1]);
+        const u32 nTiles = static_cast<u32>(buf[3]);
+        const u32 bx = ux >> 3u, by = uy >> 3u, bz = uz >> 3u;
+        const int32_t m = buf[4u + bx + tx * (by + ty * bz)];
+        if (m == -1) return -4095.0f;
+        if (m == -2) return 4095.0f;
+        const u32 off = (ux & 7u) | ((uy & 7u) << 3u) | ((uz & 7u) << 6u);
+        const u32 word = static_cast<u32>(buf[4u + nTiles + (static_cast<u32>(m) << 8u) + (off >> 1u)]) >> ((off & 1u) * 16u);
+        return static_cast<f32>(static_cast<int16_t>(word & 0xFFFFu));
+    };
+    auto sampleCoarse = [&](const int32_t* buf, f32 px, f32 py, f32 pz) -> f32 {
+        const f32 fx0 = std::floor(px), fy0 = std::floor(py), fz0 = std::floor(pz);
+        const i32 a = static_cast<i32>(fx0), b = static_cast<i32>(fy0), c = static_cast<i32>(fz0);
+        const f32 fx = px - fx0, fy = py - fy0, fz = pz - fz0;
+        f32 v = 0.0f;
+        for (i32 k = 0; k < 2; ++k) {
+            const f32 wz = (k != 0) ? fz : (1.0f - fz);
+            for (i32 j = 0; j < 2; ++j) {
+                const f32 wy = (j != 0) ? fy : (1.0f - fy);
+                v += wz * wy * ((1.0f - fx) * readPackedAt(buf, a, b + j, c + k) +
+                                fx * readPackedAt(buf, a + 1, b + j, c + k));
+            }
+        }
+        return v;
+    };
+
+    std::vector<int16_t> rawTile, restOut;
+    for (int tz = 0; tz < dims[2]; tz += kRestoreWidth) {
+        for (int ty = 0; ty < dims[1]; ty += kRestoreWidth) {
+            for (int tx = 0; tx < dims[0]; tx += kRestoreWidth) {
+                const int sz[3] = {
+                    std::min(kRestoreWidth, 8 * ((dims[0] - tx + 7) / 8)),
+                    std::min(kRestoreWidth, 8 * ((dims[1] - ty + 7) / 8)),
+                    std::min(kRestoreWidth, 8 * ((dims[2] - tz + 7) / 8)),
+                };
+                const size_t total = static_cast<size_t>(sz[0]) * static_cast<size_t>(sz[1]) * static_cast<size_t>(sz[2]);
+                rawTile.resize(total);
+                if (!unite_kernel::volume_restore_tile(volume, tx, ty, tz, sz[0], sz[1], sz[2], rawTile.data())) {
+                    continue;
+                }
+                restOut.resize(total);
+                const size_t rRow = static_cast<size_t>(sz[0]);
+                const size_t rPlane = rRow * static_cast<size_t>(sz[1]);
+                runParallel(jobs, static_cast<u32>(sz[2]), 4u, [&](u32 zb, u32 ze) {
+                    for (u32 lz = zb; lz < ze; ++lz) {
+                        const f32 pz = static_cast<f32>(tz + static_cast<int>(lz)) * invStep;
+                        for (int ly = 0; ly < sz[1]; ++ly) {
+                            const f32 py = static_cast<f32>(ty + ly) * invStep;
+                            const size_t row = static_cast<size_t>(lz) * rPlane + static_cast<size_t>(ly) * rRow;
+                            for (int lx = 0; lx < sz[0]; ++lx) {
+                                const size_t idx = row + static_cast<size_t>(lx);
+                                const f32 px = static_cast<f32>(tx + lx) * invStep;
+                                f32 v = sampleCoarse(smoothPacked, px, py, pz);
+                                const f32 low = sampleCoarse(basePacked, px, py, pz);
+                                const f32 fine = static_cast<f32>(rawTile[idx]);
+                                const f32 retain = std::clamp((std::fabs(low) / 4095.0f - 0.55f) / 0.4f, 0.0f, 1.0f);
+                                if (low * fine < 0.0f || std::fabs(fine) < 4095.0f) {
+                                    v += retain * (fine - low);
+                                }
+                                restOut[idx] = static_cast<int16_t>(std::clamp(roundEvenF(v), -4095.0f, 4095.0f));
+                            }
+                        }
+                    }
+                });
+                unite_kernel::accept_filter_tile(volume, tx, ty, tz, sz[0], sz[1], sz[2], restOut.data());
+            }
+        }
+    }
+    unite_kernel::volume_finish_restore(volume);
 }
 
 // =============================================================================
@@ -1035,7 +1121,8 @@ void relaxMeshCPU(std::vector<f32>& positions,
 bool computeMeshUnite(std::span<const UniteOperand> operands,
                       const UniteParams& params,
                       CanonicalMesh& outMesh,
-                      JobSystem* jobs) {
+                      JobSystem* jobs,
+                      UniteGpuBackend* gpu) {
     outMesh = CanonicalMesh{};
     outMesh.name = "Unite";
     if (operands.empty() || !std::isfinite(params.smoothing)) return false;
@@ -1137,7 +1224,21 @@ bool computeMeshUnite(std::span<const UniteOperand> operands,
     // 3. Directional solid rasterization into sparse unite_kernel::Volume + HermiteStore.
     unite_kernel::Volume* volume = unite_kernel::begin_volume(dims[0], dims[1], dims[2]);
     if (!volume) return false;
-    rasterizeVolume(volume, triangles, ranges, origin, inv, dims, fp, jobs);
+    bool hermiteOverflow = false;
+    bool rasterDoneOnGpu = false;
+    if (gpu) {
+        rasterDoneOnGpu = gpu->rasterizeVolume(volume, triangles, ranges, origin, inv, dims, fp, hermiteOverflow);
+    }
+    if (!rasterDoneOnGpu) {
+        // Reinitialize clean volume if GPU hook failed partially before returning false.
+        if (gpu) {
+            unite_kernel::end_volume(volume);
+            volume = unite_kernel::begin_volume(dims[0], dims[1], dims[2]);
+            if (!volume) return false;
+            hermiteOverflow = false;
+        }
+        rasterizeVolume(volume, triangles, ranges, origin, inv, dims, fp, jobs);
+    }
     std::vector<f32>().swap(triangles);
 
     // 4. Surface extraction: Hermite MDC + QR-QEF (smoothing == 0) or filtered adaptive contouring.
@@ -1145,18 +1246,21 @@ bool computeMeshUnite(std::span<const UniteOperand> operands,
     if (!surface) { unite_kernel::end_volume(volume); return false; }
 
     bool extracted = false;
-    if (smoothingMm == 0.0) {
+    if (smoothingMm == 0.0 && !hermiteOverflow) {
         const u32 qefCount = unite_kernel::prepare_hermite(volume, origin[0], origin[1], origin[2], pitch);
         if (qefCount > 0u) {
             const f32* qefData = unite_kernel::hermite_qef_data(volume);
             const u32* qefMeta = unite_kernel::hermite_qef_meta(volume);
             std::vector<f32> solved(static_cast<size_t>(qefCount) * 8u);
-            runParallel(jobs, qefCount, 256u, [&](u32 vb, u32 ve) {
-                unite_kernel::solve_qef_batch(qefData + static_cast<size_t>(vb) * 16u,
-                                              qefMeta + static_cast<size_t>(vb) * 4u,
-                                              ve - vb,
-                                              solved.data() + static_cast<size_t>(vb) * 8u);
-            });
+            const bool qefGpuOk = gpu && gpu->solveQefBatch(qefData, qefMeta, qefCount, solved.data());
+            if (!qefGpuOk) {
+                runParallel(jobs, qefCount, 256u, [&](u32 vb, u32 ve) {
+                    unite_kernel::solve_qef_batch(qefData + static_cast<size_t>(vb) * 16u,
+                                                  qefMeta + static_cast<size_t>(vb) * 4u,
+                                                  ve - vb,
+                                                  solved.data() + static_cast<size_t>(vb) * 8u);
+                });
+            }
             u32 metrics[18] = {};
             if (unite_kernel::finish_hermite(volume, surface, solved.data(),
                                              origin[0], origin[1], origin[2], pitch,
@@ -1172,7 +1276,10 @@ bool computeMeshUnite(std::span<const UniteOperand> operands,
         if (!surface) { unite_kernel::end_volume(volume); return false; }
 
         if (smoothingMm > 0.0) {
-            smoothVolumeCPU(volume, dims, smoothingMm / cellSize, jobs);
+            const bool smoothGpuOk = gpu && gpu->smoothVolume(volume, dims, smoothingMm / cellSize);
+            if (!smoothGpuOk) {
+                smoothVolumeCPU(volume, dims, smoothingMm / cellSize, jobs);
+            }
         }
         if (unite_kernel::contour_volume(surface, volume, origin[0], origin[1], origin[2], pitch, optimize) != 0) {
             unite_kernel::end_surface(surface);
@@ -1203,25 +1310,37 @@ bool computeMeshUnite(std::span<const UniteOperand> operands,
         const u32 freeVerts = unite_kernel::prepare_relax(
             volume, vertsMm.data(), nv, idxs.data(), ni, nullptr, smoothingMm, cellSize);
         if (freeVerts > 0u) {
-            RelaxField rf{};
-            rf.buf = unite_kernel::relax_packed_field(volume);
-            rf.nx = static_cast<u32>(dims[0]);
-            rf.ny = static_cast<u32>(dims[1]);
-            rf.nz = static_cast<u32>(dims[2]);
-            rf.ox = origin[0];
-            rf.oy = origin[1];
-            rf.oz = origin[2];
-            rf.invPitch = static_cast<f32>(1.0 / cellSize);
-            rf.pitch = static_cast<f32>(cellSize);
-            const u32 relaxIters = smoothingMm > 0.0 ? 3u : 2u;
-            const f32 epsMm = static_cast<f32>(std::max(1.0e-3, cellSize * (0.14 + 0.2 * (static_cast<f64>(optimize) / 100.0))));
-            const f32 projTolMm = static_cast<f32>(std::max(1.0e-5, cellSize * 0.01));
-            const f32 maxStepMm = static_cast<f32>(std::max(cellSize * 0.5, smoothingMm > 0.0 ? smoothingMm * 0.2 : cellSize * 0.5));
-            relaxMeshCPU(vertsMm, idxs,
-                         unite_kernel::relax_vertex_class(volume),
-                         unite_kernel::relax_vertex_locks(volume),
-                         rf, relaxIters, 0.33f, epsMm, 4u, projTolMm,
-                         0.05f, 0.5f, 6u, maxStepMm, jobs);
+            const int32_t* packedField = unite_kernel::relax_packed_field(volume);
+            const u32 packedFieldLen = unite_kernel::relax_packed_field_len(volume);
+            const uint8_t* vClass = unite_kernel::relax_vertex_class(volume);
+            const uint8_t* vLocks = unite_kernel::relax_vertex_locks(volume);
+            UniteRelaxOptions ro{};
+            ro.iterations = smoothingMm > 0.0 ? 3u : 2u;
+            ro.damping = 0.33f;
+            ro.epsilonMm = static_cast<f32>(std::max(1.0e-3, cellSize * (0.14 + 0.2 * (static_cast<f64>(optimize) / 100.0))));
+            ro.projIters = 4u;
+            ro.projTolMm = static_cast<f32>(std::max(1.0e-5, cellSize * 0.01));
+            ro.minAreaRatio = 0.05f;
+            ro.normalAgreement = 0.5f;
+            ro.maxBacktracks = 6u;
+            ro.maxStepMm = static_cast<f32>(std::max(cellSize * 0.5, smoothingMm > 0.0 ? smoothingMm * 0.2 : cellSize * 0.5));
+            const bool relaxGpuOk = gpu && gpu->relaxMesh(
+                vertsMm, idxs, vClass, vLocks, packedField, packedFieldLen, dims, origin, static_cast<f32>(cellSize), ro);
+            if (!relaxGpuOk) {
+                RelaxField rf{};
+                rf.buf = packedField;
+                rf.nx = static_cast<u32>(dims[0]);
+                rf.ny = static_cast<u32>(dims[1]);
+                rf.nz = static_cast<u32>(dims[2]);
+                rf.ox = origin[0];
+                rf.oy = origin[1];
+                rf.oz = origin[2];
+                rf.invPitch = static_cast<f32>(1.0 / cellSize);
+                rf.pitch = static_cast<f32>(cellSize);
+                relaxMeshCPU(vertsMm, idxs, vClass, vLocks, rf, ro.iterations, ro.damping,
+                             ro.epsilonMm, ro.projIters, ro.projTolMm, ro.minAreaRatio,
+                             ro.normalAgreement, ro.maxBacktracks, ro.maxStepMm, jobs);
+            }
         }
     }
     unite_kernel::end_volume(volume);

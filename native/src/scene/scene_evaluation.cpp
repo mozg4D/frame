@@ -1483,7 +1483,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
             }
             if (!uOps.empty()) {
                 CanonicalMesh cm{};
-                if (cad::computeMeshUnite(uOps, evalUp, cm, jobs)) {
+                if (cad::computeMeshUnite(uOps, evalUp, cm, jobs, hostUniteEvaluator)) {
                     clearEntityError(id);
                     if (!cm.indices.empty()) {
                         cm.name = names_[i];

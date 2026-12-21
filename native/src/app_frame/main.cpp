@@ -289,6 +289,9 @@ int main(int argc, char** argv) {
     render::Dx12QuadPatchSolver quadPatchSolver;
     const bool quadPatchGpuReady = quadPatchSolver.init(dx12, shaderDir, deferSecondaryPsos);
 
+    render::Dx12UniteEvaluator gpuUniteEval;
+    const bool gpuUniteReady = gpuUniteEval.init(dx12, shaderDir, deferSecondaryPsos);
+
     // Idle background DX12 PSO precompiler (runs only while user is idle, pauses on interaction, reports 0..100%)
     struct IdleShaderPrecompiler {
         std::vector<std::function<void()>> tasks;
@@ -392,6 +395,11 @@ int main(int argc, char** argv) {
                 psoTasks.push_back([&quadPatchSolver, i]() { quadPatchSolver.compileDeferredPso(i); });
             }
         }
+        if (gpuUniteReady) {
+            for (u32 i = 0u; i < render::Dx12UniteEvaluator::kDeferredPsoCount; ++i) {
+                psoTasks.push_back([&gpuUniteEval, i]() { gpuUniteEval.compileDeferredPso(i); });
+            }
+        }
         shaderPrecompiler.start(std::move(psoTasks));
     }
     cad::QuadPatchGpuSolveFn quadPatchGpuFn;
@@ -416,6 +424,7 @@ int main(int argc, char** argv) {
 
     SceneStore             scene;
     scene.hostPatchEvaluator = gpuPatchFn;
+    scene.hostUniteEvaluator = gpuUniteReady ? &gpuUniteEval : nullptr;
     SceneClipboard         clipboard;
     SceneAssets            assets;
     scene.setCanonicalMeshesRef(&assets.canonical);
@@ -6077,6 +6086,7 @@ int main(int argc, char** argv) {
         mainWin.setGeometryCallback(nullptr);
         sceneControlHost.shutdown();
         dx12.waitIdle();
+        gpuUniteEval.shutdown();
         quadPatchSolver.shutdown();
         gpuSplineGen.shutdown();
         pathTracer.shutdown();
@@ -6134,6 +6144,7 @@ int main(int argc, char** argv) {
         }
         if (aiExitAfterRun) {
             dx12.waitIdle();
+            gpuUniteEval.shutdown();
             quadPatchSolver.shutdown();
             gpuSplineGen.shutdown();
             pathTracer.shutdown();
@@ -13842,6 +13853,7 @@ int main(int argc, char** argv) {
         if (tw.win) tw.win->destroy();
     }
     detachedToolWindows.clear();
+    gpuUniteEval.shutdown();
     quadPatchSolver.shutdown();
     gpuSplineGen.shutdown();
     pathTracer.shutdown();

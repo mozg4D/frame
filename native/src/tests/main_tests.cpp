@@ -68,6 +68,7 @@
 #if !defined(FRAME_TEST_CPU_ONLY)
 #include "render/gpu_quad_patch.hpp"
 #include "render/gpu_spline_patch.hpp"
+#include "render/gpu_unite.hpp"
 #endif
 #if !defined(FRAME_TEST_CPU_ONLY)
 #include "render/material_system.hpp"
@@ -1011,6 +1012,197 @@ static void testSharedSlangParity(const std::filesystem::path& shaderDir) {
     std::printf("}\n");
 
     testRs.Reset();
+    dx12.shutdown();
+}
+
+static void testDx12UniteParity(JobSystem& jobs, const std::filesystem::path& shaderDir) {
+    std::printf("[Test] Phase 5d DX12 Compute Unite GPU vs CPU Parity & 512 Benchmark ...\n");
+    gpu::Dx12Context dx12;
+    gpu::Dx12InitOptions dxOpts{};
+    dxOpts.enableDebugLayer    = true;
+    dxOpts.enableGpuValidation = false;
+    if (!dx12.init(dxOpts)) {
+        reportUnavailable("Dx12UniteParity requires hardware DX12");
+        return;
+    }
+
+    render::Dx12UniteEvaluator gpuUnite;
+    CHECK(gpuUnite.init(dx12, shaderDir, false), "Dx12UniteEvaluator init & compile all 17 DXIL shaders");
+
+    auto signedVolume = [](const CanonicalMesh& m) -> f64 {
+        f64 vol6 = 0.0;
+        for (size_t i = 0; i + 2 < m.indices.size(); i += 3) {
+            const Vec3f& a = m.positions[m.indices[i]];
+            const Vec3f& b = m.positions[m.indices[i + 1]];
+            const Vec3f& c = m.positions[m.indices[i + 2]];
+            vol6 += static_cast<f64>(a.x) * (static_cast<f64>(b.y) * c.z - static_cast<f64>(b.z) * c.y) +
+                    static_cast<f64>(a.y) * (static_cast<f64>(b.z) * c.x - static_cast<f64>(b.x) * c.z) +
+                    static_cast<f64>(a.z) * (static_cast<f64>(b.x) * c.y - static_cast<f64>(b.y) * c.x);
+        }
+        return vol6 / 6.0;
+    };
+    auto maxBoundsDelta = [](const CanonicalMesh& a, const CanonicalMesh& b) -> f64 {
+        return std::max({
+            std::abs(static_cast<f64>(a.bounds.min.x) - b.bounds.min.x),
+            std::abs(static_cast<f64>(a.bounds.min.y) - b.bounds.min.y),
+            std::abs(static_cast<f64>(a.bounds.min.z) - b.bounds.min.z),
+            std::abs(static_cast<f64>(a.bounds.max.x) - b.bounds.max.x),
+            std::abs(static_cast<f64>(a.bounds.max.y) - b.bounds.max.y),
+            std::abs(static_cast<f64>(a.bounds.max.z) - b.bounds.max.z),
+        });
+    };
+
+    // Case 1: Overlapping cubes union (Hermite MDC + GPU QEF, smoothing=0, fast=true)
+    {
+        CanonicalMesh boxA = primitives::makeCube(0.10f, 0.10f, 0.10f);
+        CanonicalMesh boxB = primitives::makeCube(0.10f, 0.10f, 0.10f);
+        cad::UniteOperand ops[2] = {
+            {&boxA, Mat4d::identity(), kInvalidU32},
+            {&boxB, Mat4d::translation({0.05, 0.0, 0.0}), kInvalidU32},
+        };
+        cad::UniteParams up{};
+        up.resolution = 64u;
+        up.smoothing  = 0.0;
+        up.optimize   = 0u;
+        up.fast       = true;
+        CanonicalMesh cpuM{}, gpuM{};
+        CHECK(cad::computeMeshUnite(ops, up, cpuM, &jobs, nullptr),    "Case 1 CPU Unite cubes");
+        CHECK(cad::computeMeshUnite(ops, up, gpuM, &jobs, &gpuUnite),  "Case 1 DX12 GPU Unite cubes");
+        CHECK(gpuM.indices.size() >= 300u,                             "Case 1 GPU mesh non-empty");
+        CHECK(gpuM.indices.size() == cpuM.indices.size(),              "Case 1 GPU vs CPU exact triangle count match");
+        const f64 vCpu = signedVolume(cpuM), vGpu = signedVolume(gpuM);
+        CHECK(std::abs(vGpu - vCpu) / std::max(1e-9, std::abs(vCpu)) < 1e-4, "Case 1 GPU vs CPU volume parity <1e-4");
+        CHECK(maxBoundsDelta(cpuM, gpuM) < 1e-5,                       "Case 1 GPU vs CPU bounds parity <0.01mm");
+    }
+
+    // Case 2: 3-level nested cavity + island + Quality SDF relaxation (fast=false)
+    {
+        auto makeBoxAt = [](Vec3d lo, Vec3d hi) -> CanonicalMesh {
+            CanonicalMesh m = primitives::makeCube(
+                static_cast<f32>(hi.x - lo.x),
+                static_cast<f32>(hi.y - lo.y),
+                static_cast<f32>(hi.z - lo.z));
+            const Vec3f shift{
+                static_cast<f32>(0.5 * (lo.x + hi.x)),
+                static_cast<f32>(0.5 * (lo.y + hi.y)),
+                static_cast<f32>(0.5 * (lo.z + hi.z)),
+            };
+            for (auto& p : m.positions) p = p + shift;
+            m.recomputeBounds();
+            return m;
+        };
+        CanonicalMesh a   = makeBoxAt({0.000, 0.000, 0.000}, {0.010, 0.010, 0.010});
+        CanonicalMesh b   = makeBoxAt({0.006, 0.0008, 0.0005}, {0.015, 0.009, 0.0094});
+        CanonicalMesh cav = makeBoxAt({0.007, 0.002, 0.002}, {0.009, 0.008, 0.008});
+        CanonicalMesh isl = makeBoxAt({0.0075, 0.004, 0.004}, {0.0085, 0.006, 0.006});
+        cad::UniteOperand ops[4] = {
+            {&a,   Mat4d::identity(), kInvalidU32},
+            {&b,   Mat4d::identity(), kInvalidU32},
+            {&cav, Mat4d::identity(), kInvalidU32},
+            {&isl, Mat4d::identity(), kInvalidU32},
+        };
+        cad::UniteParams up{};
+        up.resolution = 64u;
+        up.smoothing  = 0.0;
+        up.optimize   = 75u;
+        up.fast       = false;
+        CanonicalMesh cpuM{}, gpuM{};
+        CHECK(cad::computeMeshUnite(ops, up, cpuM, &jobs, nullptr),   "Case 2 CPU Unite 3-level cavity + relax");
+        CHECK(cad::computeMeshUnite(ops, up, gpuM, &jobs, &gpuUnite), "Case 2 DX12 GPU Unite 3-level cavity + relax");
+        const f64 vCpu = signedVolume(cpuM), vGpu = signedVolume(gpuM);
+        CHECK(gpuM.indices.size() >= 300u,                            "Case 2 GPU cavity mesh non-empty");
+        CHECK(std::abs(vGpu - vCpu) / std::max(1e-12, std::abs(vCpu)) < 1e-3, "Case 2 GPU vs CPU cavity volume parity <1e-3");
+        CHECK(maxBoundsDelta(cpuM, gpuM) < 2e-5,                      "Case 2 GPU vs CPU cavity bounds parity <0.02mm");
+    }
+
+    // Case 3: Smoothed fillet with step=2 coarse-to-fine restore + Quality SDF relax (exercises ALL 17 DXIL shaders!)
+    {
+        CanonicalMesh sA = primitives::makeSphere(0.05f, 32, 16);
+        CanonicalMesh sB = primitives::makeSphere(0.05f, 32, 16);
+        cad::UniteOperand ops[2] = {
+            {&sA, Mat4d::identity(), kInvalidU32},
+            {&sB, Mat4d::translation({0.055, 0.0, 0.0}), kInvalidU32},
+        };
+        cad::UniteParams up{};
+        up.resolution = 96u;
+        up.smoothing  = 0.022; // 22 mm -> radius/cellSize ~13.6 > 8 -> step=2 -> exercises filter + restore + relax!
+        up.optimize   = 25u;
+        up.fast       = false;
+        CanonicalMesh cpuM{}, gpuM{};
+        CHECK(cad::computeMeshUnite(ops, up, cpuM, &jobs, nullptr),   "Case 3 CPU Unite smooth+restore+relax");
+        CHECK(cad::computeMeshUnite(ops, up, gpuM, &jobs, &gpuUnite), "Case 3 DX12 GPU Unite smooth+restore+relax");
+        const f64 vCpu = signedVolume(cpuM), vGpu = signedVolume(gpuM);
+        CHECK(gpuM.indices.size() >= 1500u,                           "Case 3 GPU smooth+restore mesh non-empty");
+        CHECK(std::abs(vGpu - vCpu) / std::max(1e-9, std::abs(vCpu)) < 1e-3, "Case 3 GPU vs CPU smooth+restore volume parity <1e-3");
+        CHECK(maxBoundsDelta(cpuM, gpuM) < 5e-5,                      "Case 3 GPU vs CPU smooth+restore bounds parity <0.05mm");
+    }
+
+    // Case 4: Resolution 512 benchmark (sharp + smoothed fillet, DX12 Compute GPU vs CPU fallback)
+    {
+        CanonicalMesh bA = primitives::makeBeveledBox(0.10f, 0.10f, 0.10f, 0.012f);
+        CanonicalMesh bB = primitives::makeSphere(0.065f, 48, 24);
+        cad::UniteOperand ops[2] = {
+            {&bA, Mat4d::identity(), kInvalidU32},
+            {&bB, Mat4d::translation({0.045, 0.015, 0.01}), kInvalidU32},
+        };
+        cad::UniteParams up{};
+        up.resolution = 512u;
+        up.smoothing  = 0.0;
+        up.optimize   = 0u;
+        up.fast       = true;
+
+        CanonicalMesh gpuM{}, cpuM{};
+        const u64 dispatchesBefore = gpuUnite.lastDispatchCount();
+        const f64 tGpu0 = Clock::nowMs();
+        const bool gpuOk = cad::computeMeshUnite(ops, up, gpuM, &jobs, &gpuUnite);
+        const f64 gpuMs = Clock::nowMs() - tGpu0;
+        const u64 gpuDispatches = gpuUnite.lastDispatchCount() - dispatchesBefore;
+
+        const f64 tCpu0 = Clock::nowMs();
+        const bool cpuOk = cad::computeMeshUnite(ops, up, cpuM, &jobs, nullptr);
+        const f64 cpuMs = Clock::nowMs() - tCpu0;
+
+        CHECK(gpuOk && cpuOk,                                         "Case 4 res=512 GPU & CPU Unite succeeded");
+        CHECK(gpuDispatches > 0u,                                     "Case 4 res=512 executed DX12 compute dispatches");
+        CHECK(gpuM.indices.size() > 10000u,                           "Case 4 res=512 GPU mesh rich geometry");
+        const f64 vCpu = signedVolume(cpuM), vGpu = signedVolume(gpuM);
+        const f64 relVol = std::abs(vGpu - vCpu) / std::max(1e-9, std::abs(vCpu));
+        const f64 bDelta = maxBoundsDelta(cpuM, gpuM);
+        CHECK(relVol < 1e-4,                                          "Case 4 res=512 GPU vs CPU volume parity <1e-4");
+        CHECK(bDelta < 2e-5,                                          "Case 4 res=512 GPU vs CPU bounds parity <0.02mm");
+        std::printf("[DX12_UNITE_BENCH] res=512 sharp gpuMs=%.2f cpuMs=%.2f speedup=%.2fx trisGpu=%zu trisCpu=%zu relVol=%.2e boundsDeltaMm=%.4f dispatches=%llu\n",
+                    gpuMs, cpuMs, cpuMs / std::max(0.01, gpuMs),
+                    gpuM.indices.size() / 3u, cpuM.indices.size() / 3u,
+                    relVol, bDelta * 1000.0, static_cast<unsigned long long>(gpuDispatches));
+
+        // Smoothed 256 fillet benchmark (highlights Eikonal + slit-protected blur + restore on DX12 Compute vs CPU)
+        cad::UniteParams upSm{};
+        upSm.resolution = 256u;
+        upSm.smoothing  = 0.008; // 8 mm fillet -> ~13 cells -> step=2 filter + restore!
+        upSm.optimize   = 25u;
+        upSm.fast       = false;
+        CanonicalMesh gpuSm{}, cpuSm{};
+        const u64 dSm0 = gpuUnite.lastDispatchCount();
+        const f64 tSmG0 = Clock::nowMs();
+        const bool smGpuOk = cad::computeMeshUnite(ops, upSm, gpuSm, &jobs, &gpuUnite);
+        const f64 smGpuMs = Clock::nowMs() - tSmG0;
+        const u64 smDispatches = gpuUnite.lastDispatchCount() - dSm0;
+
+        const f64 tSmC0 = Clock::nowMs();
+        const bool smCpuOk = cad::computeMeshUnite(ops, upSm, cpuSm, &jobs, nullptr);
+        const f64 smCpuMs = Clock::nowMs() - tSmC0;
+
+        CHECK(smGpuOk && smCpuOk,                                     "Case 4b res=256 smooth+restore+relax GPU & CPU succeeded");
+        const f64 vSmCpu = signedVolume(cpuSm), vSmGpu = signedVolume(gpuSm);
+        const f64 relSmVol = std::abs(vSmGpu - vSmCpu) / std::max(1e-9, std::abs(vSmCpu));
+        CHECK(relSmVol < 1e-3,                                        "Case 4b res=256 smooth+restore+relax volume parity <1e-3");
+        std::printf("[DX12_UNITE_BENCH] res=256 smooth+restore+relax gpuMs=%.2f cpuMs=%.2f speedup=%.2fx trisGpu=%zu trisCpu=%zu relVol=%.2e dispatches=%llu\n",
+                    smGpuMs, smCpuMs, smCpuMs / std::max(0.01, smGpuMs),
+                    gpuSm.indices.size() / 3u, cpuSm.indices.size() / 3u,
+                    relSmVol, static_cast<unsigned long long>(smDispatches));
+    }
+
+    gpuUnite.shutdown();
     dx12.shutdown();
 }
 
@@ -16923,6 +17115,7 @@ int main(int argc, char** argv) {
         {"Wave5CoreUndoJobGeometryAndStep", "cpu", [&]{ testWave5CoreUndoJobGeometryAndStep(jobs); }},
 #if defined(FRAME_TEST_CPU_ONLY)
         {"SharedSlangParity", "hardware", {}},
+        {"Dx12UniteParity", "hardware", {}},
         {"Phase4WorklistPaging", "hardware", {}},
         {"FullCoreDx12Sync009OrganicIsoparmsAndGlass", "hardware", {}},
         {"CadStage36Dx12HardwareRender", "hardware", {}},
@@ -16934,6 +17127,7 @@ int main(int argc, char** argv) {
         {"Wave5Dx12AssetGcAndDeadBlasPruning", "hardware", {}},
 #else
         {"SharedSlangParity", "hardware", [&]{ testSharedSlangParity(shaderDir); }},
+        {"Dx12UniteParity", "hardware", [&]{ testDx12UniteParity(jobs, shaderDir); }},
         {"Phase4WorklistPaging", "hardware", [&]{ testPhase4WorklistPaging(jobs, shaderDir); }},
         {"FullCoreDx12Sync009OrganicIsoparmsAndGlass", "hardware", [&]{ testFullCoreDx12Sync009OrganicIsoparmsAndGlass(jobs, shaderDir); }},
         {"CadStage36Dx12HardwareRender", "hardware", [&]{ testCadStage36Dx12HardwareRender(jobs, shaderDir); }},

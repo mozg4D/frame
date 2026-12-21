@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// Single source of truth generator & drift verifier for Slang -> WebGPU WGSL shared math blocks in index.html.
-// Compiles native/shaders/shared/wgsl_sync_exports.slang (including frame_{pbr,viewport_math,patch_math}.slang)
-// via Slang -> WGSL and injects the pure helper blocks into marked regions of index.html.
+// Single source of truth generator & drift verifier for Slang -> WebGPU WGSL blocks in index.html.
+// Compiles both shared math helper blocks (wgsl_sync_exports.slang) and full multi-entry Unite
+// compute shader modules (native/shaders/shared/frame_unite_*.slang) via Slang -> WGSL.
 // Usage:
 //   node tools/sync-slang-wgsl.mjs --write   # Recompile via slangc and update index.html blocks
 //   node tools/sync-slang-wgsl.mjs --check   # Verify zero drift (source + body hashes always; live slangc when present)
@@ -311,17 +311,135 @@ const TARGETS = [
       ].join('\n');
     },
   },
+  {
+    id: 'unite-raster',
+    kind: 'module',
+    scriptId: 'frame-unite-wgsl',
+    slangFile: 'shared/frame_unite_raster.slang',
+    entries: ['small', 'large', 'scan', 'pack'],
+    sources: ['shared/frame_unite_raster.slang'],
+  },
+  {
+    id: 'unite-filter',
+    kind: 'module',
+    scriptId: 'frame-unite-filter',
+    slangFile: 'shared/frame_unite_filter.slang',
+    entries: ['seed', 'extend', 'blurX', 'blurY', 'blurZ'],
+    sources: ['shared/frame_unite_filter.slang'],
+  },
+  {
+    id: 'unite-restore',
+    kind: 'module',
+    scriptId: 'frame-unite-restore-wgsl',
+    slangFile: 'shared/frame_unite_restore.slang',
+    entries: ['restore'],
+    sources: ['shared/frame_unite_restore.slang'],
+  },
+  {
+    id: 'unite-qef',
+    kind: 'module',
+    scriptId: 'frame-unite-qef-wgsl',
+    slangFile: 'shared/frame_unite_qef.slang',
+    entries: ['solveQef'],
+    sources: ['shared/frame_unite_qef.slang'],
+  },
+  {
+    id: 'unite-relax',
+    kind: 'module',
+    scriptId: 'frame-unite-relax-wgsl',
+    slangFile: 'shared/frame_unite_relax.slang',
+    entries: ['relaxInit', 'relaxPrepare', 'relaxPropose', 'relaxProject', 'relaxValidateVerts', 'relaxValidateTris'],
+    sources: ['shared/frame_unite_relax.slang'],
+  },
 ];
 
 function computeTargetSourceHash(target) {
-  const parts = [target.id, target.entry, target.wrap.toString()];
+  const parts = target.kind === 'module'
+    ? [target.id, 'module', target.scriptId, target.slangFile, target.entries.join(',')]
+    : [target.id, target.entry, target.wrap.toString()];
   for (const rel of target.sources) {
     parts.push(rel, readFileSync(join(SHADERS_DIR, rel), 'utf8').replace(/\r\n/g, '\n'));
   }
   return sha16(parts.join('\n---FRAME-SLANG-SYNC---\n'));
 }
 
+function compileModuleTargetWgsl(slangc, target) {
+  const args = [join(SHADERS_DIR, target.slangFile), '-target', 'wgsl', '-I', SHADERS_DIR];
+  for (const e of target.entries) args.push('-entry', e, '-stage', 'compute');
+  const raw = execFileSync(slangc, args, { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+
+  const allDecls = splitTopLevelDecls(raw);
+  const kept = [];
+  const seenStructs = new Map();
+  const seenVars = new Map();
+  const seenBindings = new Map();
+  const seenFns = new Map();
+  const foundEntries = new Set();
+
+  for (const d of allDecls) {
+    const compact = compactWgslDecl(d.text);
+    if (d.kind === 'struct') {
+      if (seenStructs.has(d.name)) {
+        if (seenStructs.get(d.name) !== compact) {
+          throw new Error(`Conflicting duplicate struct ${d.name} in ${target.id}`);
+        }
+        continue;
+      }
+      seenStructs.set(d.name, compact);
+      kept.push(compact);
+    } else if (d.kind === 'var') {
+      const bindM = compact.match(/@binding\((\d+)\)\s*@group\((\d+)\)/);
+      if (bindM) {
+        const bKey = `${bindM[2]}:${bindM[1]}`;
+        if (seenBindings.has(bKey) && seenBindings.get(bKey) !== d.name) {
+          throw new Error(`Binding collision on group ${bindM[2]} binding ${bindM[1]} in ${target.id}: ${seenBindings.get(bKey)} vs ${d.name}`);
+        }
+        seenBindings.set(bKey, d.name);
+      }
+      if (seenVars.has(d.name)) {
+        if (seenVars.get(d.name) !== compact) {
+          throw new Error(`Conflicting duplicate var ${d.name} in ${target.id}`);
+        }
+        continue;
+      }
+      seenVars.set(d.name, compact);
+      kept.push(compact);
+    } else if (d.kind === 'fn') {
+      if (d.isCompute) {
+        if (foundEntries.has(d.name)) {
+          throw new Error(`Duplicate @compute entry point ${d.name} in ${target.id}`);
+        }
+        foundEntries.add(d.name);
+        kept.push(compact);
+      } else {
+        const sig = fnTypeSig(compact);
+        if (seenFns.has(d.name)) {
+          if (seenFns.get(d.name) !== sig) {
+            throw new Error(`Conflicting helper signature for ${d.name} in ${target.id}: ${sig} vs ${seenFns.get(d.name)}`);
+          }
+          continue;
+        }
+        seenFns.set(d.name, sig);
+        kept.push(compact);
+      }
+    } else {
+      kept.push(compact);
+    }
+  }
+
+  for (const e of target.entries) {
+    if (!foundEntries.has(e)) {
+      throw new Error(`Missing expected @compute entry point "${e}" in ${target.id}`);
+    }
+  }
+
+  const body = kept.join('\n\n').trim();
+  checkWgslHygiene(body, target.id);
+  return { body, emittedFnSigs: new Map() };
+}
+
 function compileTargetWgsl(slangc, target, priorFnSigs) {
+  if (target.kind === 'module') return compileModuleTargetWgsl(slangc, target);
   const raw = execFileSync(slangc, [
     EXPORTS_SLANG,
     '-target', 'wgsl',
@@ -359,6 +477,9 @@ function checkWgslHygiene(body, label) {
   if (body.includes('`') || body.includes('${')) {
     throw new Error(`Generated WGSL for ${label} contains JS template literal syntax`);
   }
+  if (/<\/script/i.test(body)) {
+    throw new Error(`Generated WGSL for ${label} contains closing script tag`);
+  }
   let depth = 0;
   for (const ch of body) {
     if (ch === '{') depth++;
@@ -368,11 +489,32 @@ function checkWgslHygiene(body, label) {
   if (depth !== 0) throw new Error(`Generated WGSL for ${label} has unbalanced braces (${depth})`);
 }
 
-function extractMarkedBlock(src, id) {
+function extractMarkedBlock(src, target, { allowBootstrap = false } = {}) {
+  const id = typeof target === 'string' ? target : target.id;
   const beginRe = new RegExp(`// BEGIN GENERATED SLANG WGSL \\(${id}(?: \\| slang=([0-9a-f]{16}) \\| wgsl=([0-9a-f]{16}))?\\)`);
   const endMarker = `// END GENERATED SLANG WGSL (${id})`;
   const m = beginRe.exec(src);
-  if (!m) throw new Error(`Missing BEGIN marker for Slang WGSL block "${id}" in index.html`);
+  if (!m) {
+    if (allowBootstrap && target && typeof target === 'object' && target.scriptId) {
+      const openTag = `<script id="${target.scriptId}" type="text/plain">`;
+      const oi = src.indexOf(openTag);
+      if (oi < 0) throw new Error(`Missing <script id="${target.scriptId}"> in index.html`);
+      const afterOpen = src.indexOf('\n', oi);
+      const innerStart = afterOpen >= 0 ? afterOpen + 1 : oi + openTag.length;
+      const closeIdx = src.indexOf('</script>', innerStart);
+      if (closeIdx < 0) throw new Error(`Missing closing </script> for "${target.scriptId}" in index.html`);
+      let innerEnd = closeIdx;
+      while (innerEnd > innerStart && (src[innerEnd - 1] === '\n' || src[innerEnd - 1] === '\r')) innerEnd--;
+      return {
+        start: innerStart,
+        end: innerEnd,
+        slangHash: null,
+        wgslHash: null,
+        body: src.slice(innerStart, innerEnd).replace(/\r\n/g, '\n').trim(),
+      };
+    }
+    throw new Error(`Missing BEGIN marker for Slang WGSL block "${id}" in index.html`);
+  }
   const bi = m.index;
   const lineEnd = src.indexOf('\n', bi);
   const bodyStart = lineEnd >= 0 ? lineEnd + 1 : bi + m[0].length;
@@ -409,7 +551,7 @@ export function syncSlangWgsl({ write = false, requireCompiler = false } = {}) {
 
   for (const target of TARGETS) {
     const slangHash = computeTargetSourceHash(target);
-    const existing = extractMarkedBlock(nextHtml, target.id);
+    const existing = extractMarkedBlock(nextHtml, target, { allowBootstrap: write });
     checkWgslHygiene(existing.body, target.id);
 
     if (slangc) {

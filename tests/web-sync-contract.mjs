@@ -222,10 +222,13 @@ export async function webSyncContractChecks(options = {}) {
       const f32Prefix = String(Math.fround(Number(coeff))).slice(0, 8);
       assert.ok(html.includes(f32Prefix), 'index.html AgX WGSL missing f32 coeff ' + f32Prefix);
     }
-    // Verify zero drift between native/shaders/shared/*.slang and all 7 synced WGSL blocks in index.html
+    // Verify zero drift between native/shaders/shared/*.slang and all 12 synced WGSL blocks in index.html
     const slangSync = syncSlangWgsl({write: false});
     assert.equal(slangSync.ok, true, 'Slang -> WGSL sync drifted: ' + JSON.stringify(slangSync));
-    assert.equal(slangSync.blockCount, 7, 'Expected all 7 Slang -> WGSL synced blocks in index.html');
+    assert.equal(slangSync.blockCount, 12, 'Expected all 12 Slang -> WGSL synced blocks in index.html');
+    for (const uniteFile of ['frame_unite_raster.slang', 'frame_unite_filter.slang', 'frame_unite_restore.slang', 'frame_unite_qef.slang', 'frame_unite_relax.slang']) {
+      assert.ok(existsSync(join(root, 'native/shaders/shared', uniteFile)), 'Missing shared Unite Slang shader ' + uniteFile);
+    }
     // Verify Smart Glass / Smart SSS / Multi-scatter GGX / VNDF / Studio Dome functions exist in shared Slang
     for (const fn of ['evalSmartGlassFresnel', 'evalSmartGlassAbsorption', 'evalSmartSssSlab', 'evalBrdfDirect', 'agxToneMap', 'frameSrgbToLinear', 'frameSampleGgxVndf', 'frameEvalStudioDome']) {
       assert.ok(pbrSlang.includes(fn), 'frame_pbr.slang missing ' + fn);

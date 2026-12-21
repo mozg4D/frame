@@ -36,6 +36,7 @@
 #include "render/dxr_pathtracer.hpp"
 #include "render/gpu_quad_patch.hpp"
 #include "render/gpu_spline_patch.hpp"
+#include "render/gpu_unite.hpp"
 #include "render/material_system.hpp"
 #include "render/mp4_video_writer.hpp"
 #include "render/visbuf_renderer.hpp"

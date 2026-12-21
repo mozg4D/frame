@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-rDfrU8yygmeusdju1xKyZfa6nrYlsUKzMfGOnwTr81o=">
-<meta name="frame-version" content="2026 21 dec 20:50">
+<meta name="frame-wasm" content="sha256-HS1yHRolJ0V6JUyLr5tRfWl/oBwCUArYm7JXUXMzgXI=">
+<meta name="frame-version" content="2026 21 dec 21:40">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -29975,748 +29975,3463 @@ self.onmessage = async({data}) => {
 };
 </script>
 <script id="frame-unite-wgsl" type="text/plain">
-struct Params {
-    dims: vec4<u32>,       // X, Y, Z, triangle count
-    origin: vec4<f32>,     // world origin and inverse cell size
-    mode: vec4<u32>,       // ray axis | (layers<<2) | (depth<<17), fixed-point scale, biased slab start, nesting level
+// BEGIN GENERATED SLANG WGSL (unite-raster | slang=2798bab1cd67514b | wgsl=2477a4b24a44d8a8)
+struct UniteRasterParams_std140_0
+{
+    @align(16) dims_0 : vec4<u32>,
+    @align(16) origin_0 : vec4<f32>,
+    @align(16) mode_0 : vec4<u32>,
 };
-struct Event { winding: atomic<i32>, sample: atomic<u32>, normal: atomic<u32> };
-struct Tasks { groupsX: atomic<u32>, groupsY: u32, groupsZ: u32, count: atomic<u32>, next: atomic<u32>, ids: array<u32> };
-@group(0) @binding(0) var<storage,read> triangles: array<f32>;
-@group(0) @binding(1) var<storage,read_write> events: array<Event>;
-@group(0) @binding(2) var<storage,read_write> state: array<u32>;
-@group(0) @binding(3) var<storage,read_write> tasks: Tasks;
-@group(0) @binding(4) var<storage,read_write> packed: array<u32>;
-@group(0) @binding(5) var<uniform> p: Params;
-@group(0) @binding(6) var<storage,read_write> hermiteOut: array<u32>;
-@group(0) @binding(7) var<storage,read_write> hermiteHead: array<atomic<u32>>;
-struct RayRange { total: atomic<i32>, firstFromEnd: atomic<u32>, lastPlusOne: atomic<u32> };
-@group(0) @binding(8) var<storage,read_write> rayRanges: array<RayRange>;
 
-struct Proj {
-    a: vec2<i32>, b: vec2<i32>, c: vec2<i32>,
-    depth: vec3<f32>, area: i32, delta: i32, normal: u32, oct24: u32,
-    lower: vec2<i32>, upper: vec2<i32>
+@binding(5) @group(0) var<uniform> gP_0 : UniteRasterParams_std140_0;
+
+@binding(0) @group(0) var<storage, read> gTriangles_0 : array<f32>;
+
+@binding(3) @group(0) var<storage, read_write> gTasks_0 : array<atomic<u32>>;
+
+struct UniteRayRange_std430_0
+{
+    @align(4) total_0 : atomic<i32>,
+    @align(4) firstFromEnd_0 : atomic<u32>,
+    @align(4) lastPlusOne_0 : atomic<u32>,
 };
-fn encodeOct24(n:vec3<f32>)->u32 {
-    let l1=abs(n.x)+abs(n.y)+abs(n.z);
-    if(l1<=1e-30){return 0u;}
-    var v=n/l1;
-    if(v.z<0.){
-        let sx=select(-1.,1.,v.x>=0.);let sy=select(-1.,1.,v.y>=0.);
-        v=vec3<f32>((1.-abs(v.y))*sx,(1.-abs(v.x))*sy,v.z);
+
+@binding(8) @group(0) var<storage, read_write> gRayRanges_0 : array<UniteRayRange_std430_0>;
+
+struct UniteEvent_std430_0
+{
+    @align(4) winding_0 : atomic<i32>,
+    @align(4) sample_0 : atomic<u32>,
+    @align(4) normal_0 : atomic<u32>,
+};
+
+@binding(1) @group(0) var<storage, read_write> gEvents_0 : array<UniteEvent_std430_0>;
+
+fn uniteLinear_0( g_0 : vec3<u32>) -> u32
+{
+    return g_0.x + g_0.y * u32(4194240);
+}
+
+fn uniteLoadPoint_0( i_0 : u32) -> vec3<f32>
+{
+    return (vec3<f32>(gTriangles_0[i_0], gTriangles_0[i_0 + u32(1)], gTriangles_0[i_0 + u32(2)]) - gP_0.origin_0.xyz) * vec3<f32>(gP_0.origin_0.w);
+}
+
+fn uniteVecAxis_0( v_0 : vec3<f32>,  axis_0 : u32) -> f32
+{
+    var _S1 : f32;
+    if(axis_0 == u32(0))
+    {
+        _S1 = v_0.x;
     }
-    let ux=u32(clamp(round((v.x*.5+.5)*4095.),0.,4095.));
-    let uy=u32(clamp(round((v.y*.5+.5)*4095.),0.,4095.));
-    return ux|(uy<<12u);
-}
-fn point(i:u32) -> vec3<f32> {
-    return (vec3<f32>(triangles[i],triangles[i+1u],triangles[i+2u])-p.origin.xyz)*p.origin.w;
-}
-fn turn(a:vec2<i32>,b:vec2<i32>,q:vec2<i32>) -> i32 {
-    let d=b-a; let t=q-a; return d.x*t.y-d.y*t.x;
-}
-fn project(i:u32) -> Proj {
-    let axis=p.mode.x&3u; let u=(axis+1u)%3u; let v=(axis+2u)%3u;
-    let a=point(9u*i); let b=point(9u*i+3u); let c=point(9u*i+6u);
-    let n=cross(b-a,c-a);
-    let fp=f32(p.mode.y);
-    var t: Proj;
-    t.a=vec2<i32>(round(vec2<f32>(a[u],a[v])*fp));
-    t.b=vec2<i32>(round(vec2<f32>(b[u],b[v])*fp));
-    t.c=vec2<i32>(round(vec2<f32>(c[u],c[v])*fp));
-    let zShift=(i32(p.mode.z)-6)*i32(p.mode.y);
-    let shift=vec2<i32>(select(0,zShift,u==2u),select(0,zShift,v==2u));
-    t.a-=shift;t.b-=shift;t.c-=shift;
-    t.depth=vec3<f32>(a[axis],b[axis],c[axis]);
-    t.area=turn(t.a,t.b,t.c); t.delta=select(1,-1,t.area>0);
-    if(t.area<0){let tmp=t.b;t.b=t.c;t.c=tmp;t.depth=t.depth.xzy;t.area=-t.area;}
-    let nLen=length(n);
-    t.normal=u32(round(clamp(abs(n[axis])/max(nLen,1e-30),0.,1.)*255.));
-    let outN=select(n,-n,(p.mode.w&1u)!=0u);
-    t.oct24=select(0u,encodeOct24(outN/nLen),nLen>1e-30);
-    let sc=i32(p.mode.y);
-    let hi=max(t.a,max(t.b,t.c));
-    t.lower=max(vec2<i32>(0),(min(t.a,min(t.b,t.c))+sc-1)/sc);
-    t.upper=min(vec2<i32>(i32(p.dims[u])-1,i32(p.dims[v])-1),select((hi-sc+1)/sc,hi/sc,hi>=vec2<i32>(0)));
-    return t;
-}
-fn covers(w:i32,a:vec2<i32>,b:vec2<i32>)->bool {
-    return w>0 || (w==0 && (b.y>a.y || (b.y==a.y && b.x<a.x)));
-}
-fn stride(axis:u32)->u32 {
-    return select(select(p.dims.x,p.dims.x*p.dims.y,axis==2u),1u,axis==0u);
-}
-fn deposit(t:Proj,uv:vec2<i32>){
-    let q=uv*i32(p.mode.y);
-    let w0=turn(t.b,t.c,q);let w1=turn(t.c,t.a,q);let w2=turn(t.a,t.b,q);
-    if(!(covers(w0,t.b,t.c)&&covers(w1,t.c,t.a)&&covers(w2,t.a,t.b))){return;}
-    let hit=dot(vec3<f32>(f32(w0),f32(w1),f32(w2))/f32(t.area),t.depth);
-    let axis=p.mode.x&3u;let u=(axis+1u)%3u;let v=(axis+2u)%3u;
-    let globalEnd=i32(ceil(hit));
-    let localEnd=globalEnd-select(0,i32(p.mode.z)-6,axis==2u);
-    let end=clamp(localEnd,0,i32(p.dims[axis])-1);
-    let id=u32(uv.x)*stride(u)+u32(uv.y)*stride(v)+u32(end)*stride(axis);
-    let frac=clamp(hit-f32(globalEnd-1),0.,1.);
-    let col=u32(uv.x)+p.dims[u]*u32(uv.y);
-    atomicAdd(&rayRanges[col].total,t.delta);
-    atomicMax(&rayRanges[col].firstFromEnd,p.dims[axis]-u32(end));
-    atomicMax(&rayRanges[col].lastPlusOne,u32(end)+1u);
-    atomicAdd(&events[id].winding,t.delta);
-    // Highest normal weight gives the least grazing hit. The second key makes ties deterministic.
-    if(end==localEnd){
-        atomicMax(&events[id].sample,(t.normal<<24u)|((1u+u32(round(frac*65534.)))<<8u));
-        atomicMax(&events[id].normal,(max(t.normal,1u)<<24u)|t.oct24);
+    else
+    {
+        if(axis_0 == u32(1))
+        {
+            _S1 = v_0.y;
+        }
+        else
+        {
+            _S1 = v_0.z;
+        }
     }
+    return _S1;
 }
-fn linear(g:vec3<u32>)->u32{return g.x+g.y*4194240u;}
-@compute @workgroup_size(64)
-fn small(@builtin(global_invocation_id) g:vec3<u32>){
-    let i=linear(g);if(i>=p.dims.w){return;}let t=project(i);
-    if(t.area==0 || any(t.upper<t.lower)){return;}
-    let size=t.upper-t.lower+1;
-    if(size.x*size.y>196){let slot=atomicAdd(&tasks.count,1u);tasks.ids[slot]=i;if(slot<256u){atomicMax(&tasks.groupsX,slot+1u);}return;}
-    for(var y=t.lower.y;y<=t.upper.y;y+=1){for(var x=t.lower.x;x<=t.upper.x;x+=1){deposit(t,vec2<i32>(x,y));}}
+
+fn uniteTurn_0( a_0 : vec2<i32>,  b_0 : vec2<i32>,  q_0 : vec2<i32>) -> i32
+{
+    var d_0 : vec2<i32> = b_0 - a_0;
+    var t_0 : vec2<i32> = q_0 - a_0;
+    return d_0.x * t_0.y - d_0.y * t_0.x;
 }
-var<workgroup> next_task:u32;
-@compute @workgroup_size(64)
-fn large(@builtin(local_invocation_index) lane:u32){
-    loop {
-        if(lane==0u){let next=atomicAdd(&tasks.next,1u);next_task=select(0xffffffffu,next,next<atomicLoad(&tasks.count));}
-        let j=workgroupUniformLoad(&next_task);
-        if(j==0xffffffffu){break;}
-        let t=project(tasks.ids[j]);let offset=vec2<i32>(i32(lane%8u),i32(lane/8u));
-        for(var y=t.lower.y+offset.y;y<=t.upper.y;y+=8){for(var x=t.lower.x+offset.x;x<=t.upper.x;x+=8){deposit(t,vec2<i32>(x,y));}}
+
+fn uniteEncodeOct24_0( n_0 : vec3<f32>) -> u32
+{
+    var l1_0 : f32 = abs(n_0.x) + abs(n_0.y) + abs(n_0.z);
+    if((l1_0 <= 1.00000000317107685e-30f))
+    {
+        return u32(0);
+    }
+    var v_1 : vec3<f32> = n_0 / vec3<f32>(l1_0);
+    var _S2 : f32 = v_1.z;
+    var v_2 : vec3<f32>;
+    if((_S2 < 0.0f))
+    {
+        var _S3 : f32 = v_1.x;
+        var sx_0 : f32;
+        if((_S3 >= 0.0f))
+        {
+            sx_0 = 1.0f;
+        }
+        else
+        {
+            sx_0 = -1.0f;
+        }
+        var _S4 : f32 = v_1.y;
+        var sy_0 : f32;
+        if((_S4 >= 0.0f))
+        {
+            sy_0 = 1.0f;
+        }
+        else
+        {
+            sy_0 = -1.0f;
+        }
+        v_2 = vec3<f32>((1.0f - abs(_S4)) * sx_0, (1.0f - abs(_S3)) * sy_0, _S2);
+    }
+    else
+    {
+        v_2 = v_1;
+    }
+    return (u32(clamp(round((v_2.x * 0.5f + 0.5f) * 4095.0f), 0.0f, 4095.0f)) | (((u32(clamp(round((v_2.y * 0.5f + 0.5f) * 4095.0f), 0.0f, 4095.0f)) << (u32(12))))));
+}
+
+fn uniteDimAxis_0( axis_1 : u32) -> u32
+{
+    var _S5 : u32;
+    if(axis_1 == u32(0))
+    {
+        _S5 = gP_0.dims_0.x;
+    }
+    else
+    {
+        if(axis_1 == u32(1))
+        {
+            _S5 = gP_0.dims_0.y;
+        }
+        else
+        {
+            _S5 = gP_0.dims_0.z;
+        }
+    }
+    return _S5;
+}
+
+struct UniteProj_0
+{
+     a_1 : vec2<i32>,
+     b_1 : vec2<i32>,
+     c_0 : vec2<i32>,
+     depth_0 : vec3<f32>,
+     area_0 : i32,
+     delta_0 : i32,
+     normal_1 : u32,
+     oct24_0 : u32,
+     lower_0 : vec2<i32>,
+     upper_0 : vec2<i32>,
+};
+
+fn uniteProject_0( i_1 : u32) -> UniteProj_0
+{
+    var axis_2 : u32 = ((gP_0.mode_0.x) & (u32(3)));
+    var u_0 : u32 = (axis_2 + u32(1)) % u32(3);
+    var v_3 : u32 = (axis_2 + u32(2)) % u32(3);
+    var _S6 : u32 = u32(9) * i_1;
+    var a_2 : vec3<f32> = uniteLoadPoint_0(_S6);
+    var b_2 : vec3<f32> = uniteLoadPoint_0(_S6 + u32(3));
+    var c_1 : vec3<f32> = uniteLoadPoint_0(_S6 + u32(6));
+    var n_1 : vec3<f32> = cross(b_2 - a_2, c_1 - a_2);
+    var t_1 : UniteProj_0;
+    var _S7 : vec2<f32> = vec2<f32>(f32(gP_0.mode_0.y));
+    t_1.a_1 = vec2<i32>(round(vec2<f32>(uniteVecAxis_0(a_2, u_0), uniteVecAxis_0(a_2, v_3)) * _S7));
+    t_1.b_1 = vec2<i32>(round(vec2<f32>(uniteVecAxis_0(b_2, u_0), uniteVecAxis_0(b_2, v_3)) * _S7));
+    t_1.c_0 = vec2<i32>(round(vec2<f32>(uniteVecAxis_0(c_1, u_0), uniteVecAxis_0(c_1, v_3)) * _S7));
+    var zShift_0 : i32 = (i32(gP_0.mode_0.z) - i32(6)) * i32(gP_0.mode_0.y);
+    var _S8 : i32;
+    if(u_0 == u32(2))
+    {
+        _S8 = zShift_0;
+    }
+    else
+    {
+        _S8 = i32(0);
+    }
+    var _S9 : i32;
+    if(v_3 == u32(2))
+    {
+        _S9 = zShift_0;
+    }
+    else
+    {
+        _S9 = i32(0);
+    }
+    var shift_0 : vec2<i32> = vec2<i32>(_S8, _S9);
+    var _S10 : vec2<i32> = t_1.a_1 - shift_0;
+    t_1.a_1 = _S10;
+    var _S11 : vec2<i32> = t_1.b_1 - shift_0;
+    t_1.b_1 = _S11;
+    var _S12 : vec2<i32> = t_1.c_0 - shift_0;
+    t_1.c_0 = _S12;
+    t_1.depth_0 = vec3<f32>(uniteVecAxis_0(a_2, axis_2), uniteVecAxis_0(b_2, axis_2), uniteVecAxis_0(c_1, axis_2));
+    var _S13 : i32 = uniteTurn_0(_S10, _S11, _S12);
+    t_1.area_0 = _S13;
+    if((_S13 > i32(0)))
+    {
+        _S8 = i32(-1);
+    }
+    else
+    {
+        _S8 = i32(1);
+    }
+    t_1.delta_0 = _S8;
+    if(((t_1.area_0) < i32(0)))
+    {
+        var tmp_0 : vec2<i32> = t_1.b_1;
+        t_1.b_1 = t_1.c_0;
+        t_1.c_0 = tmp_0;
+        t_1.depth_0 = vec3<f32>(t_1.depth_0.x, t_1.depth_0.z, t_1.depth_0.y);
+        t_1.area_0 = - t_1.area_0;
+    }
+    var nLen_0 : f32 = length(n_1);
+    t_1.normal_1 = u32(round(clamp(abs(uniteVecAxis_0(n_1, axis_2)) / max(nLen_0, 1.00000000317107685e-30f), 0.0f, 1.0f) * 255.0f));
+    var outN_0 : vec3<f32>;
+    if((((gP_0.mode_0.w) & (u32(1)))) != u32(0))
+    {
+        outN_0 = - n_1;
+    }
+    else
+    {
+        outN_0 = n_1;
+    }
+    var _S14 : u32;
+    if((nLen_0 > 1.00000000317107685e-30f))
+    {
+        _S14 = uniteEncodeOct24_0(outN_0 / vec3<f32>(nLen_0));
+    }
+    else
+    {
+        _S14 = u32(0);
+    }
+    t_1.oct24_0 = _S14;
+    var sc_0 : i32 = i32(gP_0.mode_0.y);
+    var _S15 : vec2<i32> = max(t_1.a_1, max(t_1.b_1, t_1.c_0));
+    const _S16 : vec2<i32> = vec2<i32>(i32(0), i32(0));
+    var _S17 : vec2<i32> = vec2<i32>(sc_0);
+    var _S18 : vec2<i32> = (min(t_1.a_1, min(t_1.b_1, t_1.c_0)) + _S17 - vec2<i32>(i32(1))) / _S17;
+    t_1.lower_0 = max(_S16, _S18);
+    var _S19 : i32 = _S15.x;
+    if((_S19 >= i32(0)))
+    {
+        var _S20 : i32 = _S19 / sc_0;
+        _S8 = _S20;
+    }
+    else
+    {
+        var _S21 : i32 = (_S19 - sc_0 + i32(1)) / sc_0;
+        _S8 = _S21;
+    }
+    var _S22 : i32 = _S15.y;
+    if((_S22 >= i32(0)))
+    {
+        var _S23 : i32 = _S22 / sc_0;
+        _S9 = _S23;
+    }
+    else
+    {
+        var _S24 : i32 = (_S22 - sc_0 + i32(1)) / sc_0;
+        _S9 = _S24;
+    }
+    t_1.upper_0 = min(vec2<i32>(i32(uniteDimAxis_0(u_0)) - i32(1), i32(uniteDimAxis_0(v_3)) - i32(1)), vec2<i32>(_S8, _S9));
+    return t_1;
+}
+
+fn uniteCovers_0( w_0 : i32,  a_3 : vec2<i32>,  b_3 : vec2<i32>) -> bool
+{
+    var _S25 : bool;
+    if((w_0 > i32(0)))
+    {
+        _S25 = true;
+    }
+    else
+    {
+        if(w_0 == i32(0))
+        {
+            var _S26 : i32 = b_3.y;
+            var _S27 : i32 = a_3.y;
+            if((_S26 > _S27))
+            {
+                _S25 = true;
+            }
+            else
+            {
+                if(_S26 == _S27)
+                {
+                    _S25 = ((b_3.x) < (a_3.x));
+                }
+                else
+                {
+                    _S25 = false;
+                }
+            }
+        }
+        else
+        {
+            _S25 = false;
+        }
+    }
+    return _S25;
+}
+
+fn uniteStride_0( axis_3 : u32) -> u32
+{
+    var _S28 : u32;
+    if(axis_3 == u32(0))
+    {
+        _S28 = u32(1);
+    }
+    else
+    {
+        if(axis_3 == u32(2))
+        {
+            _S28 = gP_0.dims_0.x * gP_0.dims_0.y;
+        }
+        else
+        {
+            _S28 = gP_0.dims_0.x;
+        }
+    }
+    return _S28;
+}
+
+fn uniteDeposit_0( t_2 : UniteProj_0,  uv_0 : vec2<i32>)
+{
+    var q_1 : vec2<i32> = uv_0 * vec2<i32>(i32(gP_0.mode_0.y));
+    var w0_0 : i32 = uniteTurn_0(t_2.b_1, t_2.c_0, q_1);
+    var w1_0 : i32 = uniteTurn_0(t_2.c_0, t_2.a_1, q_1);
+    var w2_0 : i32 = uniteTurn_0(t_2.a_1, t_2.b_1, q_1);
+    var _S29 : bool;
+    if(uniteCovers_0(w0_0, t_2.b_1, t_2.c_0))
+    {
+        _S29 = uniteCovers_0(w1_0, t_2.c_0, t_2.a_1);
+    }
+    else
+    {
+        _S29 = false;
+    }
+    if(_S29)
+    {
+        _S29 = uniteCovers_0(w2_0, t_2.a_1, t_2.b_1);
+    }
+    else
+    {
+        _S29 = false;
+    }
+    if(!_S29)
+    {
+        return;
+    }
+    var hit_0 : f32 = dot(vec3<f32>(f32(w0_0), f32(w1_0), f32(w2_0)) / vec3<f32>(f32(t_2.area_0)), t_2.depth_0);
+    var axis_4 : u32 = ((gP_0.mode_0.x) & (u32(3)));
+    var u_1 : u32 = (axis_4 + u32(1)) % u32(3);
+    var v_4 : u32 = (axis_4 + u32(2)) % u32(3);
+    var globalEnd_0 : i32 = i32(ceil(hit_0));
+    var _S30 : i32;
+    if(axis_4 == u32(2))
+    {
+        _S30 = i32(gP_0.mode_0.z) - i32(6);
+    }
+    else
+    {
+        _S30 = i32(0);
+    }
+    var localEnd_0 : i32 = globalEnd_0 - _S30;
+    var _S31 : u32 = uniteDimAxis_0(axis_4);
+    var end_0 : i32 = clamp(localEnd_0, i32(0), i32(_S31) - i32(1));
+    var _S32 : u32 = u32(uv_0.x);
+    var _S33 : u32 = u32(uv_0.y);
+    var _S34 : u32 = u32(end_0);
+    var id_0 : u32 = _S32 * uniteStride_0(u_1) + _S33 * uniteStride_0(v_4) + _S34 * uniteStride_0(axis_4);
+    var frac_0 : f32 = clamp(hit_0 - f32(globalEnd_0 - i32(1)), 0.0f, 1.0f);
+    var col_0 : u32 = _S32 + uniteDimAxis_0(u_1) * _S33;
+    var _S35 : i32 = atomicAdd(&(gRayRanges_0[col_0].total_0), t_2.delta_0);
+    var _S36 : u32 = atomicMax(&(gRayRanges_0[col_0].firstFromEnd_0), _S31 - _S34);
+    var _S37 : u32 = atomicMax(&(gRayRanges_0[col_0].lastPlusOne_0), _S34 + u32(1));
+    var _S38 : i32 = atomicAdd(&(gEvents_0[id_0].winding_0), t_2.delta_0);
+    if(end_0 == localEnd_0)
+    {
+        var _S39 : u32 = atomicMax(&(gEvents_0[id_0].sample_0), ((((t_2.normal_1) << (u32(24)))) | ((((u32(1) + u32(round(frac_0 * 65534.0f))) << (u32(8)))))));
+        var _S40 : u32 = atomicMax(&(gEvents_0[id_0].normal_0), ((((max(t_2.normal_1, u32(1))) << (u32(24)))) | ((t_2.oct24_0))));
+    }
+    return;
+}
+
+@compute
+@workgroup_size(64, 1, 1)
+fn small(@builtin(global_invocation_id) g_1 : vec3<u32>)
+{
+    var i_2 : u32 = uniteLinear_0(g_1);
+    if((i_2 >= (gP_0.dims_0.w)))
+    {
+        return;
+    }
+    var t_3 : UniteProj_0 = uniteProject_0(i_2);
+    var _S41 : bool;
+    if((t_3.area_0) == i32(0))
+    {
+        _S41 = true;
+    }
+    else
+    {
+        _S41 = ((t_3.upper_0.x) < (t_3.lower_0.x));
+    }
+    if(_S41)
+    {
+        _S41 = true;
+    }
+    else
+    {
+        _S41 = ((t_3.upper_0.y) < (t_3.lower_0.y));
+    }
+    if(_S41)
+    {
+        return;
+    }
+    var size_0 : vec2<i32> = t_3.upper_0 - t_3.lower_0 + vec2<i32>(i32(1), i32(1));
+    if(((size_0.x * size_0.y) > i32(196)))
+    {
+        var slot_0 : u32 = atomicAdd(&(gTasks_0[i32(3)]), u32(1));
+        atomicStore(&(gTasks_0[u32(5) + slot_0]), i_2);
+        if((slot_0 < u32(256)))
+        {
+            var _S42 : u32 = atomicMax(&(gTasks_0[i32(0)]), slot_0 + u32(1));
+        }
+        return;
+    }
+    var y_0 : i32 = t_3.lower_0.y;
+    loop
+    {
+        if((y_0 <= (t_3.upper_0.y)))
+        {
+        }
+        else
+        {
+            break;
+        }
+        var x_0 : i32 = t_3.lower_0.x;
+        loop
+        {
+            if((x_0 <= (t_3.upper_0.x)))
+            {
+            }
+            else
+            {
+                break;
+            }
+            uniteDeposit_0(t_3, vec2<i32>(x_0, y_0));
+            x_0 = x_0 + i32(1);
+        }
+        y_0 = y_0 + i32(1);
+    }
+    return;
+}
+
+var<workgroup> sNextTask_0 : u32;
+
+@compute
+@workgroup_size(64, 1, 1)
+fn large(@builtin(local_invocation_index) lane_0 : u32)
+{
+    loop
+    {
+        if(lane_0 == u32(0))
+        {
+            var next_0 : u32 = atomicAdd(&(gTasks_0[i32(4)]), u32(1));
+            var cnt_0 : u32 = atomicLoad(&(gTasks_0[i32(3)]));
+            var _S41 : u32;
+            if((next_0 < cnt_0))
+            {
+                _S41 = next_0;
+            }
+            else
+            {
+                _S41 = u32(4294967295);
+            }
+            sNextTask_0 = _S41;
+        }
+        var j_0 : u32 = (workgroupUniformLoad(&(sNextTask_0)));
+        if(j_0 == u32(4294967295))
+        {
+            break;
+        }
+        var _S42 : u32 = atomicLoad(&(gTasks_0[u32(5) + j_0]));
+        var t_3 : UniteProj_0 = uniteProject_0(_S42);
+        var _S43 : i32 = i32(lane_0 % u32(8));
+        var y_0 : i32 = t_3.lower_0.y + i32(lane_0 / u32(8));
+        loop
+        {
+            if((y_0 <= (t_3.upper_0.y)))
+            {
+            }
+            else
+            {
+                break;
+            }
+            var x_0 : i32 = t_3.lower_0.x + _S43;
+            loop
+            {
+                if((x_0 <= (t_3.upper_0.x)))
+                {
+                }
+                else
+                {
+                    break;
+                }
+                uniteDeposit_0(t_3, vec2<i32>(x_0, y_0));
+                x_0 = x_0 + i32(8);
+            }
+            y_0 = y_0 + i32(8);
+        }
         workgroupBarrier();
     }
+    return;
 }
-fn votes(w:i32,total:i32)->u32 {return u32(w!=0)+u32(w-total!=0);}
-fn proximity(sample:u32,right:bool)->u32 {
-    if(sample==0u){return 0u;}
-    let f=f32(((sample>>8u)&65535u)-1u)/65534.;
-    let dist=select(f,1.-f,right)*f32(sample>>24u)/255.;
-    return u32(round((1.-dist)*4094.));
+
+@binding(7) @group(0) var<storage, read_write> gHermiteHead_0 : array<atomic<u32>>;
+
+@binding(6) @group(0) var<storage, read_write> gHermiteOut_0 : array<u32>;
+
+@binding(2) @group(0) var<storage, read_write> gState_0 : array<u32>;
+
+fn uniteVotes_0( w_0 : i32,  total_1 : i32) -> u32
+{
+    return select(u32(0), u32(1), w_0 != i32(0)) + select(u32(0), u32(1), (w_0 - total_1) != i32(0));
 }
-@compute @workgroup_size(64)
-fn scan(@builtin(global_invocation_id) g:vec3<u32>){
-    let axis=p.mode.x&3u;let u=(axis+1u)%3u;let v=(axis+2u)%3u;
-    let slabLayers=(p.mode.x>>2u)&32767u;let slabDepth=p.mode.x>>17u;
-    let zBase=i32(p.mode.z)-6;
-    let col=linear(g);if(col>=p.dims[u]*p.dims[v]){return;}
-    let cu=select(col%p.dims[u],col/p.dims[v],axis==1u);
-    let cv=select(col/p.dims[u],col%p.dims[v],axis==1u);
-    let ray=cu+cv*p.dims[u];
-    let last=atomicLoad(&rayRanges[ray].lastPlusOne);
-    if(last==0u){return;}
-    let base=cu*stride(u)+cv*stride(v);
-    let step=stride(axis);let n=p.dims[axis];
-    let total=atomicLoad(&rayRanges[ray].total);
-    // Closed rays contribute only between their crossings and the left proximity sample.
-    // Open rays keep both directional winding votes outside the crossing interval.
-    let first=n-atomicLoad(&rayRanges[ray].firstFromEnd);
-    let start=select(0u,max(first,1u)-1u,total==0i);
-    let stop=select(n,last,total==0i);
-    var w=0i;
-    var cur=atomicLoad(&events[base+start*step].winding);
-    for(var j=start;j<stop;j++){
-        let id=base+j*step;let old=w;w+=cur;
-        let score=votes(w,total);var near=0u;
-        if(votes(old,total)!=score){
-            let samp=atomicLoad(&events[id].sample);
-            near=proximity(samp,true);
-            let norm=atomicLoad(&events[id].normal);
-            if(j>=1u&&samp!=0u&&norm!=0u){
-                let zLocal=select(select(cv,cu,axis==1u),j-1u,axis==2u);
-                let owned=(zLocal>=2u)&&((axis!=2u&&zLocal<2u+slabLayers)||(axis==2u&&zLocal<2u+slabDepth));
-                if(owned){
-                    let gx=select(select(cu,cv,axis==1u),j-1u,axis==0u);
-                    let gy=select(select(j-1u,cv,axis==2u),cu,axis==0u);
-                    let gz=u32(zBase+i32(zLocal));
-                    let slot=atomicAdd(&hermiteHead[0],1u);
-                    if(slot<atomicLoad(&hermiteHead[1])){
-                        let o=slot*3u;
-                        hermiteOut[o]=gx|(gy<<15u)|(axis<<30u);
-                        hermiteOut[o+1u]=((samp>>8u)&65535u)|(gz<<16u);
-                        hermiteOut[o+2u]=norm;
+
+fn uniteProximity_0( sample_1 : u32,  right_0 : bool) -> u32
+{
+    if(sample_1 == u32(0))
+    {
+        return u32(0);
+    }
+    var f_0 : f32 = f32(((((sample_1 >> (u32(8)))) & (u32(65535)))) - u32(1)) / 65534.0f;
+    var _S3 : f32;
+    if(right_0)
+    {
+        _S3 = 1.0f - f_0;
+    }
+    else
+    {
+        _S3 = f_0;
+    }
+    return u32(round((1.0f - _S3 * f32((sample_1 >> (u32(24)))) / 255.0f) * 4094.0f));
+}
+
+@compute
+@workgroup_size(64, 1, 1)
+fn scan(@builtin(global_invocation_id) g_1 : vec3<u32>)
+{
+    var axis_2 : u32 = ((gP_0.mode_0.x) & (u32(3)));
+    var u_0 : u32 = (axis_2 + u32(1)) % u32(3);
+    var v_0 : u32 = (axis_2 + u32(2)) % u32(3);
+    var _S4 : u32 = ((((gP_0.mode_0.x) >> (u32(2)))) & (u32(32767)));
+    var _S5 : u32 = ((gP_0.mode_0.x) >> (u32(17)));
+    var _S6 : i32 = i32(gP_0.mode_0.z) - i32(6);
+    var du_0 : u32 = uniteDimAxis_0(u_0);
+    var dv_0 : u32 = uniteDimAxis_0(v_0);
+    var col_0 : u32 = uniteLinear_0(g_1);
+    if((col_0 >= (du_0 * dv_0)))
+    {
+        return;
+    }
+    var _S7 : bool = axis_2 == u32(1);
+    var cu_0 : u32;
+    if(_S7)
+    {
+        var _S8 : u32 = col_0 / dv_0;
+        cu_0 = _S8;
+    }
+    else
+    {
+        var _S9 : u32 = col_0 % du_0;
+        cu_0 = _S9;
+    }
+    var cv_0 : u32;
+    if(_S7)
+    {
+        var _S10 : u32 = col_0 % dv_0;
+        cv_0 = _S10;
+    }
+    else
+    {
+        var _S11 : u32 = col_0 / du_0;
+        cv_0 = _S11;
+    }
+    var ray_0 : u32 = cu_0 + cv_0 * du_0;
+    var last_0 : u32 = atomicLoad(&(gRayRanges_0[ray_0].lastPlusOne_0));
+    if(last_0 == u32(0))
+    {
+        return;
+    }
+    var base_0 : u32 = cu_0 * uniteStride_0(u_0) + cv_0 * uniteStride_0(v_0);
+    var step_0 : u32 = uniteStride_0(axis_2);
+    var n_0 : u32 = uniteDimAxis_0(axis_2);
+    var total_2 : i32 = atomicLoad(&(gRayRanges_0[ray_0].total_0));
+    var _S12 : u32 = atomicLoad(&(gRayRanges_0[ray_0].firstFromEnd_0));
+    var first_0 : u32 = n_0 - _S12;
+    var _S13 : bool = total_2 == i32(0);
+    var start_0 : u32;
+    if(_S13)
+    {
+        start_0 = max(first_0, u32(1)) - u32(1);
+    }
+    else
+    {
+        start_0 = u32(0);
+    }
+    var _S14 : u32;
+    if(_S13)
+    {
+        _S14 = last_0;
+    }
+    else
+    {
+        _S14 = n_0;
+    }
+    var _S15 : i32 = atomicLoad(&(gEvents_0[base_0 + start_0 * step_0].winding_0));
+    var cur_0 : i32 = _S15;
+    var j_0 : u32 = start_0;
+    var w_1 : i32 = i32(0);
+    loop
+    {
+        if((j_0 < _S14))
+        {
+        }
+        else
+        {
+            break;
+        }
+        var id_0 : u32 = base_0 + j_0 * step_0;
+        var w_2 : i32 = w_1 + cur_0;
+        var score_0 : u32 = uniteVotes_0(w_2, total_2);
+        var near_0 : u32;
+        var near_1 : u32;
+        if((uniteVotes_0(w_1, total_2)) != score_0)
+        {
+            var samp_0 : u32 = atomicLoad(&(gEvents_0[id_0].sample_0));
+            var _S16 : u32 = uniteProximity_0(samp_0, true);
+            var norm_0 : u32 = atomicLoad(&(gEvents_0[id_0].normal_0));
+            var _S17 : bool;
+            if((j_0 >= u32(1)))
+            {
+                _S17 = samp_0 != u32(0);
+            }
+            else
+            {
+                _S17 = false;
+            }
+            var _S18 : bool;
+            if(_S17)
+            {
+                _S18 = norm_0 != u32(0);
+            }
+            else
+            {
+                _S18 = false;
+            }
+            if(_S18)
+            {
+                var _S19 : bool = axis_2 == u32(2);
+                if(_S19)
+                {
+                    near_0 = j_0 - u32(1);
+                }
+                else
+                {
+                    if(_S7)
+                    {
+                        start_0 = cu_0;
+                    }
+                    else
+                    {
+                        start_0 = cv_0;
+                    }
+                    near_0 = start_0;
+                }
+                var owned_0 : bool;
+                if((near_0 >= u32(2)))
+                {
+                    if(axis_2 != u32(2))
+                    {
+                        owned_0 = (near_0 < (u32(2) + _S4));
+                    }
+                    else
+                    {
+                        owned_0 = false;
+                    }
+                    var _S20 : bool;
+                    if(owned_0)
+                    {
+                        _S20 = true;
+                    }
+                    else
+                    {
+                        if(_S19)
+                        {
+                            _S20 = (near_0 < (u32(2) + _S5));
+                        }
+                        else
+                        {
+                            _S20 = false;
+                        }
+                    }
+                    owned_0 = _S20;
+                }
+                else
+                {
+                    owned_0 = false;
+                }
+                if(owned_0)
+                {
+                    var _S21 : bool = axis_2 == u32(0);
+                    if(_S21)
+                    {
+                        near_1 = j_0 - u32(1);
+                    }
+                    else
+                    {
+                        if(_S7)
+                        {
+                            start_0 = cv_0;
+                        }
+                        else
+                        {
+                            start_0 = cu_0;
+                        }
+                        near_1 = start_0;
+                    }
+                    var gy_0 : u32;
+                    if(_S21)
+                    {
+                        gy_0 = cu_0;
+                    }
+                    else
+                    {
+                        if(_S19)
+                        {
+                            start_0 = cv_0;
+                        }
+                        else
+                        {
+                            start_0 = j_0 - u32(1);
+                        }
+                        gy_0 = start_0;
+                    }
+                    var gz_0 : u32 = u32(_S6 + i32(near_0));
+                    var slot_0 : u32 = atomicAdd(&(gHermiteHead_0[i32(0)]), u32(1));
+                    var _S22 : u32 = atomicLoad(&(gHermiteHead_0[i32(1)]));
+                    if((slot_0 < _S22))
+                    {
+                        var o_0 : u32 = slot_0 * u32(3);
+                        gHermiteOut_0[o_0] = (((near_1 | (((gy_0 << (u32(15))))))) | (((axis_2 << (u32(30))))));
+                        gHermiteOut_0[o_0 + u32(1)] = (((((samp_0 >> (u32(8)))) & (u32(65535)))) | (((gz_0 << (u32(16))))));
+                        gHermiteOut_0[o_0 + u32(2)] = norm_0;
                     }
                 }
             }
+            near_0 = _S16;
         }
-        if(j+1u<n){
-            cur=atomicLoad(&events[id+step].winding);
-            if(votes(w+cur,total)!=score){near=max(near,proximity(atomicLoad(&events[id+step].sample),false));}
+        else
+        {
+            near_0 = u32(0);
         }
-        let prev=state[id];
-        state[id]=((prev&0xffff0000u)+(score<<16u))|max(prev&65535u,near);
+        var _S23 : u32 = j_0 + u32(1);
+        if((_S23 < n_0))
+        {
+            var _S24 : u32 = id_0 + step_0;
+            var cur_1 : i32 = atomicLoad(&(gEvents_0[_S24].winding_0));
+            if((uniteVotes_0(w_2 + cur_1, total_2)) != score_0)
+            {
+                var _S25 : u32 = atomicLoad(&(gEvents_0[_S24].sample_0));
+                near_1 = max(near_0, uniteProximity_0(_S25, false));
+            }
+            else
+            {
+                near_1 = near_0;
+            }
+            cur_0 = cur_1;
+        }
+        else
+        {
+            near_1 = near_0;
+        }
+        gState_0[id_0] = ((((gState_0[id_0] & (u32(4294901760)))) + ((score_0 << (u32(16))))) | ((max((gState_0[id_0] & (u32(65535))), near_1))));
+        j_0 = _S23;
+        w_1 = w_2;
     }
+    return;
 }
-fn field(i:u32,n:u32)->u32{
-    if(i>=n){return 0u;}
-    let val=state[i];let magnitude=4095i-i32(val&65535u);
-    return u32(select(-magnitude,magnitude,(val>>16u)>=4u))&65535u;
-}
-fn signed16(value:u32)->i32{return bitcast<i32>(value<<16u)>>16u;}
-fn combine(old:u32,value:u32)->u32{
-    let a=signed16(old);let b=signed16(value);
-    return u32(select(max(a,b),min(a,-b),(p.mode.w&1u)!=0u))&65535u;
-}
-@compute @workgroup_size(64)
-fn pack(@builtin(global_invocation_id) g:vec3<u32>){
-    let j=2u*linear(g);let n=p.dims.x*p.dims.y*p.dims.z;
-    if(j<n){
-        var a=field(j,n);var b=field(j+1u,n);
-        if(p.mode.w!=0u){let old=packed[j/2u];a=combine(old,a);b=combine(old>>16u,b);}
-        packed[j/2u]=a|(b<<16u);
+
+@binding(4) @group(0) var<storage, read_write> gPacked_0 : array<u32>;
+
+fn uniteFieldVal_0( i_0 : u32,  n_0 : u32) -> u32
+{
+    if((i_0 >= n_0))
+    {
+        return u32(0);
     }
+    var magnitude_0 : i32 = i32(4095) - i32((gState_0[i_0] & (u32(65535))));
+    var s_0 : i32;
+    if((((gState_0[i_0] >> (u32(16)))) >= u32(4)))
+    {
+        s_0 = magnitude_0;
+    }
+    else
+    {
+        s_0 = - magnitude_0;
+    }
+    return (u32(s_0) & (u32(65535)));
 }
+
+fn uniteSigned16_0( value_0 : u32) -> i32
+{
+    return ((bitcast<i32>(((value_0 << (u32(16)))))) >> (u32(16)));
+}
+
+fn uniteCombine_0( old_0 : u32,  value_1 : u32) -> u32
+{
+    var a_0 : i32 = uniteSigned16_0(old_0);
+    var b_0 : i32 = uniteSigned16_0(value_1);
+    var c_0 : i32;
+    if((((gP_0.mode_0.w) & (u32(1)))) != u32(0))
+    {
+        c_0 = min(a_0, - b_0);
+    }
+    else
+    {
+        c_0 = max(a_0, b_0);
+    }
+    return (u32(c_0) & (u32(65535)));
+}
+
+@compute
+@workgroup_size(64, 1, 1)
+fn pack(@builtin(global_invocation_id) g_1 : vec3<u32>)
+{
+    var j_0 : u32 = u32(2) * uniteLinear_0(g_1);
+    var n_1 : u32 = gP_0.dims_0.x * gP_0.dims_0.y * gP_0.dims_0.z;
+    if((j_0 < n_1))
+    {
+        var a_1 : u32 = uniteFieldVal_0(j_0, n_1);
+        var b_1 : u32 = uniteFieldVal_0(j_0 + u32(1), n_1);
+        var a_2 : u32;
+        var b_2 : u32;
+        if((gP_0.mode_0.w) != u32(0))
+        {
+            var _S1 : u32 = uniteCombine_0((gPacked_0[j_0 / u32(2)] >> (u32(16))), b_1);
+            a_2 = uniteCombine_0(gPacked_0[j_0 / u32(2)], a_1);
+            b_2 = _S1;
+        }
+        else
+        {
+            a_2 = a_1;
+            b_2 = b_1;
+        }
+        gPacked_0[j_0 / u32(2)] = (a_2 | (((b_2 << (u32(16))))));
+    }
+    return;
+}
+// END GENERATED SLANG WGSL (unite-raster)
 </script>
 <script id="frame-unite-filter" type="text/plain">
-// Reinitialize metric distances at the final material/void boundary in a padded tile.
-struct Settings { dims:vec4<u32>, output:vec4<u32>, weights:array<vec4<f32>,5>, support:vec4<f32> }
-@group(0) @binding(0) var<storage,read> source:array<u32>;
-@group(0) @binding(1) var<storage,read_write> a:array<f32>;
-@group(0) @binding(2) var<storage,read_write> b:array<f32>;
-@group(0) @binding(3) var<storage,read_write> c:array<f32>;
-@group(0) @binding(4) var<storage,read_write> result:array<u32>;
-@group(0) @binding(5) var<uniform> p:Settings;
-fn raw(i:u32)->i32{let q=source[i/2u]>>((i&1u)*16u);return bitcast<i32>(q<<16u)>>16u;}
-fn linear(g:vec3<u32>)->u32{return g.x+4194240u*g.y;}
-fn stride(d:u32)->u32{return select(select(1u,p.dims.x,d==1u),p.dims.x*p.dims.y,d==2u);}
-fn coordinates(q:u32)->vec3<u32>{return vec3<u32>(q%p.dims.x,q/p.dims.x%p.dims.y,q/(p.dims.x*p.dims.y));}
-fn signValue(v:f32,inside:bool)->f32{return select(-v,v,inside);}
-@compute @workgroup_size(64)
-fn seed(@builtin(global_invocation_id) g:vec3<u32>){
-    let q=linear(g);if(q>=p.dims.w){return;}
-    let s=raw(q);let xyz=coordinates(q);var value=p.support.y;
-    if(all(xyz>vec3<u32>(0))&&all(xyz+1u<p.dims.xyz)){
-        var reciprocal=0.;var cut=false;
-        for(var d=0u;d<3u;d++){
-            let step=stride(d);let u=raw(q-step);let v=raw(q+step);
-            if((u>0)!=(s>0)||(v>0)!=(s>0)){
-                cut=true;let far=max(select(0,abs(u),(u>0)!=(s>0)),select(0,abs(v),(v>0)!=(s>0)));
-                let inv=1.+f32(far)/f32(max(abs(s),1));reciprocal+=inv*inv;
-            }
-        }
-        if(cut){value=select(f32(abs(s))/4095.,inverseSqrt(max(reciprocal,1.)),p.support.z>1.);}
+// BEGIN GENERATED SLANG WGSL (unite-filter | slang=311deaca8baa41e6 | wgsl=ef680ee7dfe88900)
+struct UniteFilterSettings_std140_0
+{
+    @align(16) dims_0 : vec4<u32>,
+    @align(16) output_0 : vec4<u32>,
+    @align(16) weights_0 : array<vec4<f32>, i32(5)>,
+    @align(16) support_0 : vec4<f32>,
+};
+
+@binding(5) @group(0) var<uniform> gP_0 : UniteFilterSettings_std140_0;
+
+@binding(0) @group(0) var<storage, read> gSource_0 : array<u32>;
+
+@binding(1) @group(0) var<storage, read_write> gA_0 : array<f32>;
+
+fn filterLinear_0( g_0 : vec3<u32>) -> u32
+{
+    return g_0.x + u32(4194240) * g_0.y;
+}
+
+fn filterRaw_0( i_0 : u32) -> i32
+{
+    return ((bitcast<i32>(((((gSource_0[i_0 / u32(2)] >> ((((i_0 & (u32(1)))) * u32(16))))) << (u32(16)))))) >> (u32(16)));
+}
+
+fn filterCoords_0( q_0 : u32) -> vec3<u32>
+{
+    var _S1 : u32 = q_0 % gP_0.dims_0.x;
+    var _S2 : u32 = q_0 / gP_0.dims_0.x;
+    var _S3 : u32 = _S2 % gP_0.dims_0.y;
+    var _S4 : u32 = q_0 / (gP_0.dims_0.x * gP_0.dims_0.y);
+    return vec3<u32>(_S1, _S3, _S4);
+}
+
+fn filterStride_0( d_0 : u32) -> u32
+{
+    var _S5 : u32;
+    if(d_0 == u32(2))
+    {
+        _S5 = gP_0.dims_0.x * gP_0.dims_0.y;
     }
-    a[q]=signValue(value,s>0);
+    else
+    {
+        if(d_0 == u32(1))
+        {
+            _S5 = gP_0.dims_0.x;
+        }
+        else
+        {
+            _S5 = u32(1);
+        }
+    }
+    return _S5;
 }
-fn eikonal(values:vec3<f32>)->f32{
-    let l=min(values.x,min(values.y,values.z));let h=max(values.x,max(values.y,values.z));
-    let m=values.x+values.y+values.z-l-h;let lm=m-l;
-    if(lm>=1.){return l+1.;}
-    let v=.5*(l+m+sqrt(max(0.,2.-lm*lm)));if(v<=h){return v;}
-    let mh=m-h;let hl=h-l;return (l+m+h+sqrt(max(0.,3.-lm*lm-mh*mh-hl*hl)))/3.;
+
+fn filterSignValue_0( v_0 : f32,  inside_0 : bool) -> f32
+{
+    var _S6 : f32;
+    if(inside_0)
+    {
+        _S6 = v_0;
+    }
+    else
+    {
+        _S6 = - v_0;
+    }
+    return _S6;
 }
-@compute @workgroup_size(64)
-fn extend(@builtin(global_invocation_id) g:vec3<u32>){
-    let q=linear(g);if(q>=p.dims.w){return;}let original=a[q];let d=abs(original);let xyz=coordinates(q);
-    if(d<=1.||any(xyz==vec3<u32>(0))||any(xyz+1u>=p.dims.xyz)){b[q]=original;return;}
-    let y=p.dims.x;let z=y*p.dims.y;
-    let n=min(abs(vec3<f32>(a[q-1u],a[q-y],a[q-z])),abs(vec3<f32>(a[q+1u],a[q+y],a[q+z])));
-    if(min(n.x,min(n.y,n.z))+.55>=d){b[q]=original;return;}
-    b[q]=signValue(min(d,eikonal(n)),original>0.);
-}
-fn weight(i:u32)->f32{return p.weights[i/4u][i%4u];}
-@compute @workgroup_size(64)
-fn blurX(@builtin(global_invocation_id) g:vec3<u32>){
-    let q=linear(g);if(q>=p.dims.w){return;}
-    let r=u32(p.support.w);let x=q%p.dims.x;if(x<r||x+r>=p.dims.x){return;}
-    var v=weight(0)*a[q];for(var k=1u;k<=r;k++){v+=weight(k)*(a[q-k]+a[q+k]);}b[q]=v;
-}
-@compute @workgroup_size(64)
-fn blurY(@builtin(global_invocation_id) g:vec3<u32>){
-    let q=linear(g);if(q>=p.dims.w){return;}let r=u32(p.support.w);let y=q/p.dims.x%p.dims.y;
-    if(y<r||y+r>=p.dims.y){return;}
-    var v=weight(0)*b[q];for(var k=1u;k<=r;k++){let d=k*p.dims.x;v+=weight(k)*(b[q-d]+b[q+d]);}c[q]=v;
-}
-fn grad(q:u32)->vec3<f32>{let y=p.dims.x;let z=y*p.dims.y;return vec3<f32>(a[q+1u]-a[q-1u],a[q+y]-a[q-y],a[q+z]-a[q-z]);}
-fn filtered(i:u32)->u32{
-    let xyz=vec3<u32>(i%p.output.x,i/p.output.x%p.output.y,i/(p.output.x*p.output.y))+p.output.w;
-    let q=xyz.x+p.dims.x*(xyz.y+p.dims.y*xyz.z);let z=p.dims.x*p.dims.y;let r=u32(p.support.w);
-    var v=weight(0)*c[q];for(var k=1u;k<=r;k++){v+=weight(k)*(c[q-k*z]+c[q+k*z]);}
-    let o=a[q];
-    if(abs(v-o)>.001&&abs(o)<f32(r)+1.){
-        // Limit the filter on both sides of a nearby thin sheet or slit. The
-        // two sign changes must face each other in the completed union.
-        var protect=0.;
-        let reach=i32(ceil(2.*p.support.x))+2;
-        for(var d=0u;d<3u;d++){
-            let t=i32(stride(d));var previous=-1e6;var firstNormal=vec3<f32>(0.);
-            var f=raw(u32(i32(q)-reach*t));
-            for(var j=1-reach;j<=reach;j++){
-                let k=u32(i32(q)+j*t);let g=raw(k);
-                if((f>0)!=(g>0)){
-                    let u=f32(abs(f))/f32(max(1,abs(g)+abs(f)));
-                    let cut=f32(j-1)+u;let thickness=cut-previous;
-                    if(thickness<2.*p.support.x+1.&&previous<=1.75&&cut>=-1.75){
-                        let lastNormal=grad(u32(i32(k)+t));
-                        let cosine=dot(firstNormal,lastNormal)*inverseSqrt(max(1e-12,dot(firstNormal,firstNormal)*dot(lastNormal,lastNormal)));
-                        let near=max(0.,max(previous,-cut));
-                        let strength=(1.-smoothstep(.65,1.75,near))*(1.-smoothstep(p.support.x,2.*p.support.x+1.,thickness));
-                        protect=max(protect,strength*smoothstep(.88,.97,-cosine));
-                    }
-                    firstNormal=grad(u32(i32(k)-2*t));previous=cut;
+
+@compute
+@workgroup_size(64, 1, 1)
+fn seed(@builtin(global_invocation_id) g_1 : vec3<u32>)
+{
+    var q_1 : u32 = filterLinear_0(g_1);
+    if((q_1 >= (gP_0.dims_0.w)))
+    {
+        return;
+    }
+    var s_0 : i32 = filterRaw_0(q_1);
+    var xyz_0 : vec3<u32> = filterCoords_0(q_1);
+    var _S7 : f32 = gP_0.support_0.y;
+    var _S8 : u32 = xyz_0.x;
+    var cut_0 : bool;
+    if((_S8 > u32(0)))
+    {
+        cut_0 = ((xyz_0.y) > u32(0));
+    }
+    else
+    {
+        cut_0 = false;
+    }
+    if(cut_0)
+    {
+        cut_0 = ((xyz_0.z) > u32(0));
+    }
+    else
+    {
+        cut_0 = false;
+    }
+    if(cut_0)
+    {
+        cut_0 = ((_S8 + u32(1)) < (gP_0.dims_0.x));
+    }
+    else
+    {
+        cut_0 = false;
+    }
+    if(cut_0)
+    {
+        cut_0 = ((xyz_0.y + u32(1)) < (gP_0.dims_0.y));
+    }
+    else
+    {
+        cut_0 = false;
+    }
+    if(cut_0)
+    {
+        cut_0 = ((xyz_0.z + u32(1)) < (gP_0.dims_0.z));
+    }
+    else
+    {
+        cut_0 = false;
+    }
+    var value_0 : f32;
+    if(cut_0)
+    {
+        cut_0 = false;
+        var d_1 : u32 = u32(0);
+        var reciprocal_0 : f32 = 0.0f;
+        loop
+        {
+            if((d_1 < u32(3)))
+            {
+            }
+            else
+            {
+                break;
+            }
+            var step_0 : u32 = filterStride_0(d_1);
+            var u_0 : i32 = filterRaw_0(q_1 - step_0);
+            var v_1 : i32 = filterRaw_0(q_1 + step_0);
+            var _S9 : bool = (s_0 > i32(0));
+            var _S10 : bool = (u_0 > i32(0)) != _S9;
+            var _S11 : bool;
+            if(_S10)
+            {
+                _S11 = true;
+            }
+            else
+            {
+                _S11 = (v_1 > i32(0)) != _S9;
+            }
+            if(_S11)
+            {
+                var _S12 : i32;
+                if(_S10)
+                {
+                    _S12 = abs(u_0);
                 }
-                f=g;
+                else
+                {
+                    _S12 = i32(0);
+                }
+                var _S13 : i32;
+                if((v_1 > i32(0)) != _S9)
+                {
+                    _S13 = abs(v_1);
+                }
+                else
+                {
+                    _S13 = i32(0);
+                }
+                var inv_0 : f32 = 1.0f + f32(max(_S12, _S13)) / f32(max(abs(s_0), i32(1)));
+                var reciprocal_1 : f32 = reciprocal_0 + inv_0 * inv_0;
+                cut_0 = true;
+                reciprocal_0 = reciprocal_1;
+            }
+            d_1 = d_1 + u32(1);
+        }
+        if(cut_0)
+        {
+            if(((gP_0.support_0.z) > 1.0f))
+            {
+                reciprocal_0 = inverseSqrt(max(reciprocal_0, 1.0f));
+            }
+            else
+            {
+                reciprocal_0 = f32(abs(s_0)) / 4095.0f;
+            }
+            value_0 = reciprocal_0;
+        }
+        else
+        {
+            value_0 = _S7;
+        }
+    }
+    else
+    {
+        value_0 = _S7;
+    }
+    gA_0[q_1] = filterSignValue_0(value_0, (s_0 > i32(0)));
+    return;
+}
+
+@binding(2) @group(0) var<storage, read_write> gB_0 : array<f32>;
+
+fn filterEikonal_0( values_0 : vec3<f32>) -> f32
+{
+    var _S5 : f32 = values_0.x;
+    var _S6 : f32 = values_0.y;
+    var _S7 : f32 = values_0.z;
+    var _S8 : f32 = min(_S5, min(_S6, _S7));
+    var _S9 : f32 = max(_S5, max(_S6, _S7));
+    var m_0 : f32 = _S5 + _S6 + _S7 - _S8 - _S9;
+    var lm_0 : f32 = m_0 - _S8;
+    if((lm_0 >= 1.0f))
+    {
+        return _S8 + 1.0f;
+    }
+    var _S10 : f32 = _S8 + m_0;
+    var _S11 : f32 = lm_0 * lm_0;
+    var v_0 : f32 = 0.5f * (_S10 + sqrt(max(0.0f, 2.0f - _S11)));
+    if((v_0 <= _S9))
+    {
+        return v_0;
+    }
+    var mh_0 : f32 = m_0 - _S9;
+    var hl_0 : f32 = _S9 - _S8;
+    return (_S10 + _S9 + sqrt(max(0.0f, 3.0f - _S11 - mh_0 * mh_0 - hl_0 * hl_0))) / 3.0f;
+}
+
+@compute
+@workgroup_size(64, 1, 1)
+fn extend(@builtin(global_invocation_id) g_1 : vec3<u32>)
+{
+    var q_1 : u32 = filterLinear_0(g_1);
+    if((q_1 >= (gP_0.dims_0.w)))
+    {
+        return;
+    }
+    var original_0 : f32 = gA_0[q_1];
+    var d_0 : f32 = abs(gA_0[q_1]);
+    var xyz_0 : vec3<u32> = filterCoords_0(q_1);
+    var _S13 : bool;
+    if((d_0 <= 1.0f))
+    {
+        _S13 = true;
+    }
+    else
+    {
+        _S13 = (xyz_0.x) == u32(0);
+    }
+    if(_S13)
+    {
+        _S13 = true;
+    }
+    else
+    {
+        _S13 = (xyz_0.y) == u32(0);
+    }
+    if(_S13)
+    {
+        _S13 = true;
+    }
+    else
+    {
+        _S13 = (xyz_0.z) == u32(0);
+    }
+    if(_S13)
+    {
+        _S13 = true;
+    }
+    else
+    {
+        _S13 = ((xyz_0.x + u32(1)) >= (gP_0.dims_0.x));
+    }
+    if(_S13)
+    {
+        _S13 = true;
+    }
+    else
+    {
+        _S13 = ((xyz_0.y + u32(1)) >= (gP_0.dims_0.y));
+    }
+    if(_S13)
+    {
+        _S13 = true;
+    }
+    else
+    {
+        _S13 = ((xyz_0.z + u32(1)) >= (gP_0.dims_0.z));
+    }
+    if(_S13)
+    {
+        gB_0[q_1] = original_0;
+        return;
+    }
+    var y_0 : u32 = gP_0.dims_0.x;
+    var z_0 : u32 = y_0 * gP_0.dims_0.y;
+    var _S14 : vec3<f32> = min(abs(vec3<f32>(gA_0[q_1 - u32(1)], gA_0[q_1 - y_0], gA_0[q_1 - z_0])), abs(vec3<f32>(gA_0[q_1 + u32(1)], gA_0[q_1 + y_0], gA_0[q_1 + z_0])));
+    if(((min(_S14.x, min(_S14.y, _S14.z)) + 0.55000001192092896f) >= d_0))
+    {
+        gB_0[q_1] = original_0;
+        return;
+    }
+    gB_0[q_1] = filterSignValue_0(min(d_0, filterEikonal_0(_S14)), (original_0 > 0.0f));
+    return;
+}
+
+fn filterWeight_0( i_0 : u32) -> f32
+{
+    var w4_0 : vec4<f32> = gP_0.weights_0[i_0 / u32(4)];
+    var lane_0 : u32 = (i_0 & (u32(3)));
+    var _S1 : f32;
+    if(lane_0 == u32(0))
+    {
+        _S1 = w4_0.x;
+    }
+    else
+    {
+        if(lane_0 == u32(1))
+        {
+            _S1 = w4_0.y;
+        }
+        else
+        {
+            if(lane_0 == u32(2))
+            {
+                _S1 = w4_0.z;
+            }
+            else
+            {
+                _S1 = w4_0.w;
             }
         }
-        v=mix(v,o,protect);
     }
-    return u32(i32(round(clamp(v,-1.,1.)*4095.)))&65535u;
+    return _S1;
 }
-@compute @workgroup_size(64)
-fn blurZ(@builtin(global_invocation_id) g:vec3<u32>){
-    let i=2u*linear(g);if(i>=p.output.x*p.output.y*p.output.z){return;}result[i/2u]=filtered(i)|(filtered(i+1u)<<16u);
+
+@compute
+@workgroup_size(64, 1, 1)
+fn blurX(@builtin(global_invocation_id) g_1 : vec3<u32>)
+{
+    var q_0 : u32 = filterLinear_0(g_1);
+    if((q_0 >= (gP_0.dims_0.w)))
+    {
+        return;
+    }
+    var r_0 : u32 = u32(gP_0.support_0.w);
+    var x_0 : u32 = q_0 % gP_0.dims_0.x;
+    var _S2 : bool;
+    if((x_0 < r_0))
+    {
+        _S2 = true;
+    }
+    else
+    {
+        _S2 = ((x_0 + r_0) >= (gP_0.dims_0.x));
+    }
+    if(_S2)
+    {
+        return;
+    }
+    var _S3 : f32 = filterWeight_0(u32(0)) * gA_0[q_0];
+    var k_0 : u32 = u32(1);
+    var v_0 : f32 = _S3;
+    loop
+    {
+        if((k_0 <= r_0))
+        {
+        }
+        else
+        {
+            break;
+        }
+        var v_1 : f32 = v_0 + filterWeight_0(k_0) * (gA_0[q_0 - k_0] + gA_0[q_0 + k_0]);
+        k_0 = k_0 + u32(1);
+        v_0 = v_1;
+    }
+    gB_0[q_0] = v_0;
+    return;
 }
+
+@binding(3) @group(0) var<storage, read_write> gC_0 : array<f32>;
+
+@compute
+@workgroup_size(64, 1, 1)
+fn blurY(@builtin(global_invocation_id) g_1 : vec3<u32>)
+{
+    var q_0 : u32 = filterLinear_0(g_1);
+    if((q_0 >= (gP_0.dims_0.w)))
+    {
+        return;
+    }
+    var r_0 : u32 = u32(gP_0.support_0.w);
+    var _S2 : u32 = q_0 / gP_0.dims_0.x;
+    var y_0 : u32 = _S2 % gP_0.dims_0.y;
+    var _S3 : bool;
+    if((y_0 < r_0))
+    {
+        _S3 = true;
+    }
+    else
+    {
+        _S3 = ((y_0 + r_0) >= (gP_0.dims_0.y));
+    }
+    if(_S3)
+    {
+        return;
+    }
+    var _S4 : f32 = filterWeight_0(u32(0)) * gB_0[q_0];
+    var k_0 : u32 = u32(1);
+    var v_0 : f32 = _S4;
+    loop
+    {
+        if((k_0 <= r_0))
+        {
+        }
+        else
+        {
+            break;
+        }
+        var d_0 : u32 = k_0 * gP_0.dims_0.x;
+        var v_1 : f32 = v_0 + filterWeight_0(k_0) * (gB_0[q_0 - d_0] + gB_0[q_0 + d_0]);
+        k_0 = k_0 + u32(1);
+        v_0 = v_1;
+    }
+    gC_0[q_0] = v_0;
+    return;
+}
+
+@binding(4) @group(0) var<storage, read_write> gResult_0 : array<u32>;
+
+fn filterGrad_0( q_0 : u32) -> vec3<f32>
+{
+    var y_0 : u32 = gP_0.dims_0.x;
+    var z_0 : u32 = y_0 * gP_0.dims_0.y;
+    return vec3<f32>(gA_0[q_0 + u32(1)] - gA_0[q_0 - u32(1)], gA_0[q_0 + y_0] - gA_0[q_0 - y_0], gA_0[q_0 + z_0] - gA_0[q_0 - z_0]);
+}
+
+fn filterSampleOut_0( i_2 : u32) -> u32
+{
+    var _S3 : u32 = i_2 % gP_0.output_0.x;
+    var _S4 : u32 = i_2 / gP_0.output_0.x;
+    var _S5 : u32 = _S4 % gP_0.output_0.y;
+    var _S6 : u32 = i_2 / (gP_0.output_0.x * gP_0.output_0.y);
+    var xyz_0 : vec3<u32> = vec3<u32>(_S3, _S5, _S6) + vec3<u32>(gP_0.output_0.w);
+    var q_1 : u32 = xyz_0.x + gP_0.dims_0.x * (xyz_0.y + gP_0.dims_0.y * xyz_0.z);
+    var _S7 : u32 = gP_0.dims_0.x * gP_0.dims_0.y;
+    var r_0 : u32 = u32(gP_0.support_0.w);
+    var _S8 : f32 = filterWeight_0(u32(0)) * gC_0[q_1];
+    var k_0 : u32 = u32(1);
+    var v_0 : f32 = _S8;
+    loop
+    {
+        if((k_0 <= r_0))
+        {
+        }
+        else
+        {
+            break;
+        }
+        var _S9 : u32 = k_0 * _S7;
+        var v_1 : f32 = v_0 + filterWeight_0(k_0) * (gC_0[q_1 - _S9] + gC_0[q_1 + _S9]);
+        k_0 = k_0 + u32(1);
+        v_0 = v_1;
+    }
+    var o_0 : f32 = gA_0[q_1];
+    var _S10 : bool;
+    if(((abs(v_0 - gA_0[q_1])) > 0.0010000000474974513f))
+    {
+        _S10 = ((abs(o_0)) < (f32(r_0) + 1.0f));
+    }
+    else
+    {
+        _S10 = false;
+    }
+    if(_S10)
+    {
+        var _S11 : i32 = i32(ceil(2.0f * gP_0.support_0.x)) + i32(2);
+        var protect_0 : f32 = 0.0f;
+        var d_1 : u32 = u32(0);
+        loop
+        {
+            if((d_1 < u32(3)))
+            {
+            }
+            else
+            {
+                break;
+            }
+            var t_0 : i32 = i32(filterStride_0(d_1));
+            const _S12 : vec3<f32> = vec3<f32>(0.0f, 0.0f, 0.0f);
+            var _S13 : i32 = i32(q_1);
+            var _S14 : i32 = i32(1) - _S11;
+            var f_0 : i32 = filterRaw_0(u32(_S13 - _S11 * t_0));
+            var previous_0 : f32 = -1.0e+06f;
+            var firstNormal_0 : vec3<f32> = _S12;
+            var protect_1 : f32 = protect_0;
+            var j_0 : i32 = _S14;
+            loop
+            {
+                if((j_0 <= _S11))
+                {
+                }
+                else
+                {
+                    break;
+                }
+                var k_1 : u32 = u32(_S13 + j_0 * t_0);
+                var gVal_0 : i32 = filterRaw_0(k_1);
+                if((f_0 > i32(0)) != (gVal_0 > i32(0)))
+                {
+                    var _S15 : i32 = abs(f_0);
+                    var cut_0 : f32 = f32(j_0 - i32(1)) + f32(_S15) / f32(max(i32(1), abs(gVal_0) + _S15));
+                    var thickness_0 : f32 = cut_0 - previous_0;
+                    if((thickness_0 < (2.0f * gP_0.support_0.x + 1.0f)))
+                    {
+                        _S10 = (previous_0 <= 1.75f);
+                    }
+                    else
+                    {
+                        _S10 = false;
+                    }
+                    var _S16 : bool;
+                    if(_S10)
+                    {
+                        _S16 = (cut_0 >= -1.75f);
+                    }
+                    else
+                    {
+                        _S16 = false;
+                    }
+                    var protect_2 : f32;
+                    if(_S16)
+                    {
+                        var lastNormal_0 : vec3<f32> = filterGrad_0(u32(i32(k_1) + t_0));
+                        protect_2 = max(protect_1, (1.0f - smoothstep(0.64999997615814209f, 1.75f, max(0.0f, max(previous_0, - cut_0)))) * (1.0f - smoothstep(gP_0.support_0.x, 2.0f * gP_0.support_0.x + 1.0f, thickness_0)) * smoothstep(0.87999999523162842f, 0.97000002861022949f, - (dot(firstNormal_0, lastNormal_0) * inverseSqrt(max(9.999999960041972e-13f, dot(firstNormal_0, firstNormal_0) * dot(lastNormal_0, lastNormal_0))))));
+                    }
+                    else
+                    {
+                        protect_2 = protect_1;
+                    }
+                    var _S17 : vec3<f32> = filterGrad_0(u32(i32(k_1) - i32(2) * t_0));
+                    previous_0 = cut_0;
+                    firstNormal_0 = _S17;
+                    protect_1 = protect_2;
+                }
+                var j_1 : i32 = j_0 + i32(1);
+                f_0 = gVal_0;
+                j_0 = j_1;
+            }
+            var d_2 : u32 = d_1 + u32(1);
+            protect_0 = protect_1;
+            d_1 = d_2;
+        }
+        v_0 = mix(v_0, o_0, protect_0);
+    }
+    return (u32(i32(round(clamp(v_0, -1.0f, 1.0f) * 4095.0f))) & (u32(65535)));
+}
+
+@compute
+@workgroup_size(64, 1, 1)
+fn blurZ(@builtin(global_invocation_id) g_1 : vec3<u32>)
+{
+    var i_3 : u32 = u32(2) * filterLinear_0(g_1);
+    if((i_3 >= (gP_0.output_0.x * gP_0.output_0.y * gP_0.output_0.z)))
+    {
+        return;
+    }
+    var _S18 : u32 = i_3 / u32(2);
+    var _S19 : u32 = filterSampleOut_0(i_3);
+    var _S20 : u32 = filterSampleOut_0(i_3 + u32(1));
+    gResult_0[_S18] = (_S19 | (((_S20 << (u32(16))))));
+    return;
+}
+// END GENERATED SLANG WGSL (unite-filter)
 
 </script>
 <script id="frame-unite-restore-wgsl" type="text/plain">
-struct RestoreParams { tileOrigin: vec4<u32>, tileSize: vec4<u32>, coarseDims: vec4<u32>, invStep: vec4<f32> };
-@group(0) @binding(0) var<storage,read> rawTile: array<u32>;
-@group(0) @binding(1) var<storage,read> basePacked: array<i32>;
-@group(0) @binding(2) var<storage,read> smoothPacked: array<i32>;
-@group(0) @binding(3) var<storage,read_write> outTile: array<u32>;
-@group(0) @binding(4) var<uniform> rp: RestoreParams;
+// BEGIN GENERATED SLANG WGSL (unite-restore | slang=54d168f815da1b14 | wgsl=829662c0ed7f8928)
+struct UniteRestoreParams_std140_0
+{
+    @align(16) tileOrigin_0 : vec4<u32>,
+    @align(16) tileSize_0 : vec4<u32>,
+    @align(16) coarseDims_0 : vec4<u32>,
+    @align(16) invStep_0 : vec4<f32>,
+};
 
-fn unpackTileI16(i:u32)->f32{
-    let w=rawTile[i>>1u]>>((i&1u)*16u);
-    return f32(bitcast<i32>(w<<16u)>>16u);
-}
-fn readPackedAt(isSmooth:bool,x:i32,y:i32,z:i32)->f32{
-    if(x<0||y<0||z<0||u32(x)>=rp.coarseDims.x||u32(y)>=rp.coarseDims.y||u32(z)>=rp.coarseDims.z){return -4095.;}
-    let tx=u32(select(basePacked[0],smoothPacked[0],isSmooth));
-    let ty=u32(select(basePacked[1],smoothPacked[1],isSmooth));
-    let nTiles=u32(select(basePacked[3],smoothPacked[3],isSmooth));
-    let bx=u32(x)>>3u;let by=u32(y)>>3u;let bz=u32(z)>>3u;
-    let k=4u+bx+tx*(by+ty*bz);
-    let m=select(basePacked[k],smoothPacked[k],isSmooth);
-    if(m==-1){return -4095.;}
-    if(m==-2){return 4095.;}
-    let off=(u32(x)&7u)|((u32(y)&7u)<<3u)|((u32(z)&7u)<<6u);
-    let idx=4u+nTiles+(u32(m)<<8u)+(off>>1u);
-    let rawWord=u32(select(basePacked[idx],smoothPacked[idx],isSmooth));
-    let s=rawWord>>((off&1u)*16u);
-    return f32(bitcast<i32>(s<<16u)>>16u);
-}
-fn sampleCoarse(isSmooth:bool,px:f32,py:f32,pz:f32)->f32{
-    let fx0=floor(px);let fy0=floor(py);let fz0=floor(pz);
-    let a=i32(fx0);let b=i32(fy0);let c=i32(fz0);
-    let fx=px-fx0;let fy=py-fy0;let fz=pz-fz0;
-    var v=0.;
-    for(var k=0i;k<2i;k++){
-        let wz=select(1.-fz,fz,k!=0);
-        for(var j=0i;j<2i;j++){
-            let wy=select(1.-fy,fy,j!=0);
-            v+=wz*wy*((1.-fx)*readPackedAt(isSmooth,a,b+j,c+k)+fx*readPackedAt(isSmooth,a+1i,b+j,c+k));
-        }
+@binding(4) @group(0) var<uniform> gRp_0 : UniteRestoreParams_std140_0;
+
+@binding(3) @group(0) var<storage, read_write> gOutTile_0 : array<u32>;
+
+@binding(2) @group(0) var<storage, read> gSmoothPacked_0 : array<i32>;
+
+@binding(1) @group(0) var<storage, read> gBasePacked_0 : array<i32>;
+
+@binding(0) @group(0) var<storage, read> gRawTile_0 : array<u32>;
+
+fn restoreReadPackedAt_0( isSmooth_0 : bool,  x_0 : i32,  y_0 : i32,  z_0 : i32) -> f32
+{
+    var _S1 : bool;
+    if((x_0 < i32(0)))
+    {
+        _S1 = true;
     }
-    return v;
+    else
+    {
+        _S1 = (y_0 < i32(0));
+    }
+    if(_S1)
+    {
+        _S1 = true;
+    }
+    else
+    {
+        _S1 = (z_0 < i32(0));
+    }
+    if(_S1)
+    {
+        _S1 = true;
+    }
+    else
+    {
+        _S1 = (u32(x_0) >= (gRp_0.coarseDims_0.x));
+    }
+    if(_S1)
+    {
+        _S1 = true;
+    }
+    else
+    {
+        _S1 = (u32(y_0) >= (gRp_0.coarseDims_0.y));
+    }
+    if(_S1)
+    {
+        _S1 = true;
+    }
+    else
+    {
+        _S1 = (u32(z_0) >= (gRp_0.coarseDims_0.z));
+    }
+    if(_S1)
+    {
+        return -4095.0f;
+    }
+    var m_0 : i32;
+    if(isSmooth_0)
+    {
+        m_0 = gSmoothPacked_0[i32(0)];
+    }
+    else
+    {
+        m_0 = gBasePacked_0[i32(0)];
+    }
+    var tx_0 : u32 = u32(m_0);
+    if(isSmooth_0)
+    {
+        m_0 = gSmoothPacked_0[i32(1)];
+    }
+    else
+    {
+        m_0 = gBasePacked_0[i32(1)];
+    }
+    var ty_0 : u32 = u32(m_0);
+    if(isSmooth_0)
+    {
+        m_0 = gSmoothPacked_0[i32(3)];
+    }
+    else
+    {
+        m_0 = gBasePacked_0[i32(3)];
+    }
+    var nTiles_0 : u32 = u32(m_0);
+    var _S2 : u32 = u32(x_0);
+    var _S3 : u32 = u32(y_0);
+    var _S4 : u32 = u32(z_0);
+    var k_0 : u32 = u32(4) + ((_S2 >> (u32(3)))) + tx_0 * (((_S3 >> (u32(3)))) + ty_0 * ((_S4 >> (u32(3)))));
+    if(isSmooth_0)
+    {
+        m_0 = gSmoothPacked_0[k_0];
+    }
+    else
+    {
+        m_0 = gBasePacked_0[k_0];
+    }
+    if(m_0 == i32(-1))
+    {
+        return -4095.0f;
+    }
+    if(m_0 == i32(-2))
+    {
+        return 4095.0f;
+    }
+    var off_0 : u32 = (((((_S2 & (u32(7)))) | (((((_S3 & (u32(7)))) << (u32(3))))))) | (((((_S4 & (u32(7)))) << (u32(6))))));
+    var idx_0 : u32 = u32(4) + nTiles_0 + ((u32(m_0) << (u32(8)))) + ((off_0 >> (u32(1))));
+    if(isSmooth_0)
+    {
+        m_0 = gSmoothPacked_0[idx_0];
+    }
+    else
+    {
+        m_0 = gBasePacked_0[idx_0];
+    }
+    return f32(((bitcast<i32>(((((u32(m_0) >> ((((off_0 & (u32(1)))) * u32(16))))) << (u32(16)))))) >> (u32(16))));
 }
-fn evalRestore(idx:u32)->u32{
-    if(idx>=rp.tileSize.w){return 0u;}
-    let plane=rp.tileSize.x*rp.tileSize.y;
-    let lx=idx%rp.tileSize.x;let ly=(idx/rp.tileSize.x)%rp.tileSize.y;let lz=idx/plane;
-    let gx=rp.tileOrigin.x+lx;let gy=rp.tileOrigin.y+ly;let gz=rp.tileOrigin.z+lz;
-    let px=f32(gx)*rp.invStep.x;let py=f32(gy)*rp.invStep.x;let pz=f32(gz)*rp.invStep.x;
-    var v=sampleCoarse(true,px,py,pz);
-    let low=sampleCoarse(false,px,py,pz);
-    let fine=unpackTileI16(idx);
-    let retain=clamp((abs(low)/4095.-0.55)/0.4,0.,1.);
-    if(low*fine<0.||abs(fine)<4095.){v+=retain*(fine-low);}
-    return u32(i32(clamp(round(v),-4095.,4095.)))&65535u;
+
+fn restoreSampleCoarse_0( isSmooth_1 : bool,  px_0 : f32,  py_0 : f32,  pz_0 : f32) -> f32
+{
+    var fx0_0 : f32 = floor(px_0);
+    var fy0_0 : f32 = floor(py_0);
+    var fz0_0 : f32 = floor(pz_0);
+    var _S5 : i32 = i32(fx0_0);
+    var _S6 : i32 = i32(fy0_0);
+    var _S7 : i32 = i32(fz0_0);
+    var _S8 : f32 = px_0 - fx0_0;
+    var _S9 : f32 = py_0 - fy0_0;
+    var _S10 : f32 = pz_0 - fz0_0;
+    var k_1 : i32 = i32(0);
+    var v_0 : f32 = 0.0f;
+    loop
+    {
+        if((k_1 < i32(2)))
+        {
+        }
+        else
+        {
+            break;
+        }
+        var _S11 : f32;
+        if(k_1 != i32(0))
+        {
+            _S11 = _S10;
+        }
+        else
+        {
+            _S11 = 1.0f - _S10;
+        }
+        var j_0 : i32 = i32(0);
+        loop
+        {
+            if((j_0 < i32(2)))
+            {
+            }
+            else
+            {
+                break;
+            }
+            var wy_0 : f32;
+            if(j_0 != i32(0))
+            {
+                wy_0 = _S9;
+            }
+            else
+            {
+                wy_0 = 1.0f - _S9;
+            }
+            var _S12 : i32 = _S6 + j_0;
+            var _S13 : i32 = _S7 + k_1;
+            var v_1 : f32 = v_0 + _S11 * wy_0 * ((1.0f - _S8) * restoreReadPackedAt_0(isSmooth_1, _S5, _S12, _S13) + _S8 * restoreReadPackedAt_0(isSmooth_1, _S5 + i32(1), _S12, _S13));
+            j_0 = j_0 + i32(1);
+            v_0 = v_1;
+        }
+        k_1 = k_1 + i32(1);
+    }
+    return v_0;
 }
-@compute @workgroup_size(64)
-fn restore(@builtin(global_invocation_id) g:vec3<u32>){
-    let i=g.x+g.y*4194240u;let idx=2u*i;
-    if(idx>=rp.tileSize.w){return;}
-    outTile[i]=evalRestore(idx)|(evalRestore(idx+1u)<<16u);
+
+fn restoreUnpackTileI16_0( i_0 : u32) -> f32
+{
+    return f32(((bitcast<i32>(((((gRawTile_0[(i_0 >> (u32(1)))] >> ((((i_0 & (u32(1)))) * u32(16))))) << (u32(16)))))) >> (u32(16))));
 }
+
+fn restoreEval_0( idx_1 : u32) -> u32
+{
+    if((idx_1 >= (gRp_0.tileSize_0.w)))
+    {
+        return u32(0);
+    }
+    var plane_0 : u32 = gRp_0.tileSize_0.x * gRp_0.tileSize_0.y;
+    var lx_0 : u32 = idx_1 % gRp_0.tileSize_0.x;
+    var _S14 : u32 = idx_1 / gRp_0.tileSize_0.x;
+    var ly_0 : u32 = _S14 % gRp_0.tileSize_0.y;
+    var lz_0 : u32 = idx_1 / plane_0;
+    var px_1 : f32 = f32(gRp_0.tileOrigin_0.x + lx_0) * gRp_0.invStep_0.x;
+    var py_1 : f32 = f32(gRp_0.tileOrigin_0.y + ly_0) * gRp_0.invStep_0.x;
+    var pz_1 : f32 = f32(gRp_0.tileOrigin_0.z + lz_0) * gRp_0.invStep_0.x;
+    var v_2 : f32 = restoreSampleCoarse_0(true, px_1, py_1, pz_1);
+    var low_0 : f32 = restoreSampleCoarse_0(false, px_1, py_1, pz_1);
+    var fine_0 : f32 = restoreUnpackTileI16_0(idx_1);
+    var retain_0 : f32 = clamp((abs(low_0) / 4095.0f - 0.55000001192092896f) / 0.40000000596046448f, 0.0f, 1.0f);
+    var _S15 : bool;
+    if(((low_0 * fine_0) < 0.0f))
+    {
+        _S15 = true;
+    }
+    else
+    {
+        _S15 = ((abs(fine_0)) < 4095.0f);
+    }
+    var v_3 : f32;
+    if(_S15)
+    {
+        v_3 = v_2 + retain_0 * (fine_0 - low_0);
+    }
+    else
+    {
+        v_3 = v_2;
+    }
+    return (u32(i32(clamp(round(v_3), -4095.0f, 4095.0f))) & (u32(65535)));
+}
+
+@compute
+@workgroup_size(64, 1, 1)
+fn restore(@builtin(global_invocation_id) g_0 : vec3<u32>)
+{
+    var i_1 : u32 = g_0.x + g_0.y * u32(4194240);
+    var idx_2 : u32 = u32(2) * i_1;
+    if((idx_2 >= (gRp_0.tileSize_0.w)))
+    {
+        return;
+    }
+    var _S16 : u32 = restoreEval_0(idx_2);
+    var _S17 : u32 = restoreEval_0(idx_2 + u32(1));
+    gOutTile_0[i_1] = (_S16 | (((_S17 << (u32(16))))));
+    return;
+}
+// END GENERATED SLANG WGSL (unite-restore)
 
 </script>
 <script id="frame-unite-qef-wgsl" type="text/plain">
-struct QefParams { count: u32, _p0: u32, _p1: u32, _p2: u32 };
-@group(0) @binding(0) var<storage,read> qefData: array<f32>;
-@group(0) @binding(1) var<storage,read> qefMeta: array<u32>;
-@group(0) @binding(2) var<storage,read_write> qefOut: array<f32>;
-@group(0) @binding(3) var<uniform> qp: QefParams;
+// BEGIN GENERATED SLANG WGSL (unite-qef | slang=86a99919692d2c03 | wgsl=cddbc687b1f6d45d)
+struct UniteQefParams_std140_0
+{
+    @align(16) count_0 : u32,
+    @align(4) _p0_0 : u32,
+    @align(8) _p1_0 : u32,
+    @align(4) _p2_0 : u32,
+};
 
-struct FreeSol { delta: vec3<f32>, sigma: vec3<f32>, rank: u32 };
+@binding(3) @group(0) var<uniform> gQp_0 : UniteQefParams_std140_0;
 
-fn isFiniteF(x:f32)->bool{return (bitcast<u32>(x)&0x7f800000u)!=0x7f800000u;}
-fn hypot2(a:f32,b:f32)->f32{
-    let s=max(abs(a),abs(b));if(s==0.){return 0.;}
-    let x=a/s;let y=b/s;return s*sqrt(x*x+y*y);
+@binding(1) @group(0) var<storage, read> gQefMeta_0 : array<u32>;
+
+@binding(2) @group(0) var<storage, read_write> gQefOut_0 : array<f32>;
+
+@binding(0) @group(0) var<storage, read> gQefData_0 : array<f32>;
+
+fn qefColDot_0( a_0 : array<f32, i32(9)>,  p_0 : u32,  q_0 : u32) -> f32
+{
+    return a_0[p_0] * a_0[q_0] + a_0[u32(3) + p_0] * a_0[u32(3) + q_0] + a_0[u32(6) + p_0] * a_0[u32(6) + q_0];
 }
-fn hypot3(a:f32,b:f32,c:f32)->f32{
-    let s=max(abs(a),max(abs(b),abs(c)));if(s==0.){return 0.;}
-    let x=a/s;let y=b/s;let z=c/s;return s*sqrt(x*x+y*y+z*z);
+
+fn qefHypot2_0( a_1 : f32,  b_0 : f32) -> f32
+{
+    var _S1 : f32 = max(abs(a_1), abs(b_0));
+    if(_S1 == 0.0f)
+    {
+        return 0.0f;
+    }
+    var x_0 : f32 = a_1 / _S1;
+    var y_0 : f32 = b_0 / _S1;
+    return _S1 * sqrt(x_0 * x_0 + y_0 * y_0);
 }
-fn colDot(a:array<f32,9>,p:u32,q:u32)->f32{
-    return a[p]*a[q]+a[3u+p]*a[3u+q]+a[6u+p]*a[6u+q];
+
+fn qefHypot3_0( a_2 : f32,  b_1 : f32,  c_0 : f32) -> f32
+{
+    var _S2 : f32 = max(abs(a_2), max(abs(b_1), abs(c_0)));
+    if(_S2 == 0.0f)
+    {
+        return 0.0f;
+    }
+    var x_1 : f32 = a_2 / _S2;
+    var y_1 : f32 = b_1 / _S2;
+    var z_0 : f32 = c_0 / _S2;
+    return _S2 * sqrt(x_1 * x_1 + y_1 * y_1 + z_0 * z_0);
 }
-fn solveFree(aIn:array<f32,9>,rhs:vec3<f32>,relCutoff:f32)->FreeSol{
-    var A=aIn;
-    var V=array<f32,9>(1.,0.,0., 0.,1.,0., 0.,0.,1.);
-    for(var sweep=0u;sweep<16u;sweep++){
-        var changed=false;
-        for(var p=0u;p<2u;p++){
-            for(var q=p+1u;q<3u;q++){
-                let alpha=colDot(A,p,p);let beta=colDot(A,q,q);
-                if(alpha==0.||beta==0.){continue;}
-                let gamma=colDot(A,p,q);
-                let limit=2e-7*sqrt(alpha)*sqrt(beta);
-                if(abs(gamma)<=limit){continue;}
-                let delta=(beta-alpha)*.5;
-                let denom=abs(delta)+hypot2(delta,gamma);
-                let mag=abs(gamma)/denom;
-                let tangent=select(select(-mag,mag,(delta>0.)==(gamma>0.)),1.,delta==0.);
-                let c=1./sqrt(1.+tangent*tangent);let s=c*tangent;
-                for(var row=0u;row<3u;row++){
-                    let ap=row*3u+p;let aq=row*3u+q;
-                    let ax=A[ap];let ay=A[aq];
-                    A[ap]=c*ax-s*ay;A[aq]=s*ax+c*ay;
-                    let vx=V[ap];let vy=V[aq];
-                    V[ap]=c*vx-s*vy;V[aq]=s*vx+c*vy;
+
+struct UniteFreeSol_0
+{
+     delta_0 : vec3<f32>,
+     sigma_0 : vec3<f32>,
+     rank_0 : u32,
+};
+
+fn qefSolveFree_0( aIn_0 : array<f32, i32(9)>,  rhs_0 : vec3<f32>,  relCutoff_0 : f32) -> UniteFreeSol_0
+{
+    var col_0 : u32;
+    var rank_1 : u32;
+    var changed_0 : bool;
+    var sCol_0 : f32;
+    var A_0 : array<f32, i32(9)>;
+    var i_0 : u32 = u32(0);
+    loop
+    {
+        if((i_0 < u32(9)))
+        {
+        }
+        else
+        {
+            break;
+        }
+        A_0[i_0] = aIn_0[i_0];
+        i_0 = i_0 + u32(1);
+    }
+    var V_0 : array<f32, i32(9)>;
+    V_0[i32(0)] = 1.0f;
+    V_0[i32(1)] = 0.0f;
+    V_0[i32(2)] = 0.0f;
+    V_0[i32(3)] = 0.0f;
+    V_0[i32(4)] = 1.0f;
+    V_0[i32(5)] = 0.0f;
+    V_0[i32(6)] = 0.0f;
+    V_0[i32(7)] = 0.0f;
+    V_0[i32(8)] = 1.0f;
+    var sweep_0 : u32 = u32(0);
+    loop
+    {
+        if((sweep_0 < u32(16)))
+        {
+        }
+        else
+        {
+            break;
+        }
+        changed_0 = false;
+        col_0 = u32(0);
+        loop
+        {
+            if((col_0 < u32(2)))
+            {
+            }
+            else
+            {
+                break;
+            }
+            var _S3 : u32 = col_0 + u32(1);
+            var changed_1 : bool = changed_0;
+            rank_1 = _S3;
+            loop
+            {
+                if((rank_1 < u32(3)))
+                {
                 }
-                changed=true;
+                else
+                {
+                    break;
+                }
+                var alpha_0 : f32 = qefColDot_0(A_0, col_0, col_0);
+                var beta_0 : f32 = qefColDot_0(A_0, rank_1, rank_1);
+                var _S4 : bool;
+                if(alpha_0 == 0.0f)
+                {
+                    _S4 = true;
+                }
+                else
+                {
+                    _S4 = beta_0 == 0.0f;
+                }
+                if(_S4)
+                {
+                    rank_1 = rank_1 + u32(1);
+                    continue;
+                }
+                var gamma_0 : f32 = qefColDot_0(A_0, col_0, rank_1);
+                var _S5 : f32 = abs(gamma_0);
+                if((_S5 <= (2.00000002337219485e-07f * sqrt(alpha_0) * sqrt(beta_0))))
+                {
+                    rank_1 = rank_1 + u32(1);
+                    continue;
+                }
+                var delta_1 : f32 = (beta_0 - alpha_0) * 0.5f;
+                var mag_0 : f32 = _S5 / (abs(delta_1) + qefHypot2_0(delta_1, gamma_0));
+                if(delta_1 == 0.0f)
+                {
+                    sCol_0 = 1.0f;
+                }
+                else
+                {
+                    if((delta_1 > 0.0f) == (gamma_0 > 0.0f))
+                    {
+                        sCol_0 = mag_0;
+                    }
+                    else
+                    {
+                        sCol_0 = - mag_0;
+                    }
+                }
+                var c_1 : f32 = 1.0f / sqrt(1.0f + sCol_0 * sCol_0);
+                var _S6 : f32 = c_1 * sCol_0;
+                var row_0 : u32 = u32(0);
+                loop
+                {
+                    if((row_0 < u32(3)))
+                    {
+                    }
+                    else
+                    {
+                        break;
+                    }
+                    var _S7 : u32 = row_0 * u32(3);
+                    var ap_0 : u32 = _S7 + col_0;
+                    var aq_0 : u32 = _S7 + rank_1;
+                    var ax_0 : f32 = A_0[ap_0];
+                    var ay_0 : f32 = A_0[aq_0];
+                    A_0[ap_0] = c_1 * A_0[ap_0] - _S6 * A_0[aq_0];
+                    A_0[aq_0] = _S6 * ax_0 + c_1 * ay_0;
+                    var vx_0 : f32 = V_0[ap_0];
+                    var vy_0 : f32 = V_0[aq_0];
+                    V_0[ap_0] = c_1 * V_0[ap_0] - _S6 * V_0[aq_0];
+                    V_0[aq_0] = _S6 * vx_0 + c_1 * vy_0;
+                    row_0 = row_0 + u32(1);
+                }
+                changed_1 = true;
+                rank_1 = rank_1 + u32(1);
+            }
+            changed_0 = changed_1;
+            col_0 = _S3;
+        }
+        if(!changed_0)
+        {
+            break;
+        }
+        sweep_0 = sweep_0 + u32(1);
+    }
+    var s0_0 : f32 = qefHypot3_0(A_0[i32(0)], A_0[i32(3)], A_0[i32(6)]);
+    var s1_0 : f32 = qefHypot3_0(A_0[i32(1)], A_0[i32(4)], A_0[i32(7)]);
+    var s2_0 : f32 = qefHypot3_0(A_0[i32(2)], A_0[i32(5)], A_0[i32(8)]);
+    var _S8 : f32 = max(s0_0, max(s1_0, s2_0));
+    const _S9 : vec3<f32> = vec3<f32>(0.0f, 0.0f, 0.0f);
+    var d_0 : vec3<f32>;
+    if((_S8 > 0.0f))
+    {
+        var _S10 : f32 = relCutoff_0 * _S8;
+        col_0 = u32(0);
+        rank_1 = u32(0);
+        d_0 = _S9;
+        loop
+        {
+            if((col_0 < u32(3)))
+            {
+            }
+            else
+            {
+                break;
+            }
+            if(col_0 == u32(0))
+            {
+                sCol_0 = s0_0;
+            }
+            else
+            {
+                if(col_0 == u32(1))
+                {
+                    sCol_0 = s1_0;
+                }
+                else
+                {
+                    sCol_0 = s2_0;
+                }
+            }
+            if(sCol_0 == 0.0f)
+            {
+                changed_0 = true;
+            }
+            else
+            {
+                changed_0 = (sCol_0 < _S10);
+            }
+            if(changed_0)
+            {
+                col_0 = col_0 + u32(1);
+                continue;
+            }
+            var _S11 : u32 = u32(3) + col_0;
+            var _S12 : u32 = u32(6) + col_0;
+            var d_1 : vec3<f32> = d_0 + vec3<f32>(V_0[col_0], V_0[_S11], V_0[_S12]) * vec3<f32>(((A_0[col_0] / sCol_0 * rhs_0.x + A_0[_S11] / sCol_0 * rhs_0.y + A_0[_S12] / sCol_0 * rhs_0.z) / sCol_0));
+            rank_1 = rank_1 + u32(1);
+            d_0 = d_1;
+            col_0 = col_0 + u32(1);
+        }
+    }
+    else
+    {
+        d_0 = _S9;
+        rank_1 = u32(0);
+    }
+    var sol_0 : UniteFreeSol_0;
+    sol_0.delta_0 = d_0;
+    sol_0.sigma_0 = vec3<f32>(s0_0, s1_0, s2_0);
+    sol_0.rank_0 = rank_1;
+    return sol_0;
+}
+
+fn qefIsFiniteF_0( x_2 : f32) -> bool
+{
+    return (((bitcast<u32>((x_2))) & (u32(2139095040)))) != u32(2139095040);
+}
+
+@compute
+@workgroup_size(64, 1, 1)
+fn solveQef(@builtin(global_invocation_id) g_0 : vec3<u32>)
+{
+    var id_0 : u32 = g_0.x + g_0.y * u32(4194240);
+    if((id_0 >= (gQp_0.count_0)))
+    {
+        return;
+    }
+    var mb_0 : u32 = u32(4) * id_0;
+    var count_1 : u32 = gQefMeta_0[mb_0];
+    var ob_0 : u32 = u32(8) * id_0;
+    var i_1 : u32;
+    if(count_1 == u32(0))
+    {
+        i_1 = u32(0);
+        loop
+        {
+            if((i_1 < u32(8)))
+            {
+            }
+            else
+            {
+                break;
+            }
+            gQefOut_0[ob_0 + i_1] = 0.0f;
+            i_1 = i_1 + u32(1);
+        }
+        return;
+    }
+    var halfSize_0 : f32 = (bitcast<f32>((gQefMeta_0[mb_0 + u32(1)])));
+    var _S13 : f32 = (bitcast<f32>((gQefMeta_0[mb_0 + u32(2)])));
+    var db_0 : u32 = u32(16) * id_0;
+    var _S14 : f32 = gQefData_0[db_0];
+    var _S15 : f32 = gQefData_0[db_0 + u32(1)];
+    var _S16 : f32 = gQefData_0[db_0 + u32(2)];
+    var r0_0 : vec3<f32> = vec3<f32>(_S14, _S15, _S16);
+    var _S17 : f32 = gQefData_0[db_0 + u32(4)];
+    var _S18 : f32 = gQefData_0[db_0 + u32(5)];
+    var r1_0 : vec3<f32> = vec3<f32>(0.0f, _S17, _S18);
+    var _S19 : f32 = gQefData_0[db_0 + u32(7)];
+    var r2_0 : vec3<f32> = vec3<f32>(0.0f, 0.0f, _S19);
+    var _S20 : f32 = gQefData_0[db_0 + u32(3)];
+    var _S21 : f32 = gQefData_0[db_0 + u32(6)];
+    var _S22 : f32 = gQefData_0[db_0 + u32(8)];
+    var baseB_0 : vec3<f32> = vec3<f32>(_S20, _S21, _S22);
+    var _S23 : f32 = gQefData_0[db_0 + u32(9)];
+    var _S24 : f32 = gQefData_0[db_0 + u32(10)];
+    var _S25 : f32 = gQefData_0[db_0 + u32(11)];
+    var _S26 : f32 = gQefData_0[db_0 + u32(12)];
+    var _S27 : vec3<f32> = vec3<f32>(_S24, _S25, _S26);
+    var evalNoise_0 : f32 = 9.5367431640625e-07f * max(max(abs(_S20), abs(_S21)), max(abs(_S22), max((abs(_S14) + abs(_S15) + abs(_S16)) * halfSize_0, max((abs(_S17) + abs(_S18)) * halfSize_0, abs(_S19) * halfSize_0))));
+    var _S28 : f32 = evalNoise_0 * evalNoise_0;
+    const _S29 : vec3<f32> = vec3<f32>(0.0f, 0.0f, 0.0f);
+    var hasBest_0 : bool = false;
+    var bestError_0 : f32 = 0.0f;
+    var bestDist_0 : f32 = 0.0f;
+    var bestPos_0 : vec3<f32> = _S29;
+    var sigmaMax_0 : f32 = 0.0f;
+    var sigmaMin_0 : f32 = 0.0f;
+    i_1 = u32(0);
+    var act_0 : u32 = u32(0);
+    loop
+    {
+        if((act_0 < u32(27)))
+        {
+        }
+        else
+        {
+            break;
+        }
+        var sx_0 : u32 = act_0 % u32(3);
+        var sy_0 : u32 = act_0 / u32(3) % u32(3);
+        var sz_0 : u32 = act_0 / u32(9);
+        var cand_0 : vec3<f32>;
+        var _S30 : bool = sx_0 == u32(0);
+        var _S31 : f32;
+        if(_S30)
+        {
+            _S31 = _S24;
+        }
+        else
+        {
+            if(sx_0 == u32(1))
+            {
+                _S31 = - halfSize_0;
+            }
+            else
+            {
+                _S31 = halfSize_0;
             }
         }
-        if(!changed){break;}
-    }
-    let s0=hypot3(A[0],A[3],A[6]);
-    let s1=hypot3(A[1],A[4],A[7]);
-    let s2=hypot3(A[2],A[5],A[8]);
-    let sigmaMax=max(s0,max(s1,s2));
-    var d=vec3<f32>(0.);var rank=0u;
-    if(sigmaMax>0.){
-        let cutoff=relCutoff*sigmaMax;
-        for(var col=0u;col<3u;col++){
-            let sCol=select(select(s2,s1,col==1u),s0,col==0u);
-            if(sCol==0.||sCol<cutoff){continue;}
-            rank+=1u;
-            let proj=(A[col]/sCol)*rhs.x+(A[3u+col]/sCol)*rhs.y+(A[6u+col]/sCol)*rhs.z;
-            let coef=proj/sCol;
-            d+=vec3<f32>(V[col],V[3u+col],V[6u+col])*coef;
+        var _S32 : bool = sy_0 == u32(0);
+        var _S33 : f32;
+        if(_S32)
+        {
+            _S33 = _S25;
         }
+        else
+        {
+            if(sy_0 == u32(1))
+            {
+                _S33 = - halfSize_0;
+            }
+            else
+            {
+                _S33 = halfSize_0;
+            }
+        }
+        var _S34 : bool = sz_0 == u32(0);
+        var _S35 : f32;
+        if(_S34)
+        {
+            _S35 = _S26;
+        }
+        else
+        {
+            if(sz_0 == u32(1))
+            {
+                _S35 = - halfSize_0;
+            }
+            else
+            {
+                _S35 = halfSize_0;
+            }
+        }
+        cand_0 = vec3<f32>(_S31, _S33, _S35);
+        var _S36 : f32;
+        if(_S30)
+        {
+            _S36 = _S14;
+        }
+        else
+        {
+            _S36 = 0.0f;
+        }
+        var _S37 : f32;
+        if(_S32)
+        {
+            _S37 = _S15;
+        }
+        else
+        {
+            _S37 = 0.0f;
+        }
+        var _S38 : f32;
+        if(_S34)
+        {
+            _S38 = _S16;
+        }
+        else
+        {
+            _S38 = 0.0f;
+        }
+        var _S39 : f32;
+        if(_S32)
+        {
+            _S39 = _S17;
+        }
+        else
+        {
+            _S39 = 0.0f;
+        }
+        var _S40 : f32;
+        if(_S34)
+        {
+            _S40 = _S18;
+        }
+        else
+        {
+            _S40 = 0.0f;
+        }
+        var _S41 : f32;
+        if(_S34)
+        {
+            _S41 = _S19;
+        }
+        else
+        {
+            _S41 = 0.0f;
+        }
+        var A_1 : array<f32, i32(9)> = array<f32, i32(9)>( _S36, _S37, _S38, 0.0f, _S39, _S40, 0.0f, 0.0f, _S41 );
+        var fs_0 : UniteFreeSol_0 = qefSolveFree_0(A_1, baseB_0 - vec3<f32>(dot(r0_0, cand_0), dot(r1_0, cand_0), dot(r2_0, cand_0)), _S13);
+        var _S42 : bool = act_0 == u32(0);
+        var sigmaMax_1 : f32;
+        var sigmaMin_1 : f32;
+        var rank_2 : u32;
+        if(_S42)
+        {
+            var _S43 : f32 = fs_0.sigma_0.x;
+            var _S44 : f32 = fs_0.sigma_0.y;
+            var _S45 : f32 = fs_0.sigma_0.z;
+            var _S46 : f32 = min(_S43, min(_S44, _S45));
+            sigmaMax_1 = max(_S43, max(_S44, _S45));
+            sigmaMin_1 = _S46;
+            rank_2 = fs_0.rank_0;
+        }
+        else
+        {
+            sigmaMax_1 = sigmaMax_0;
+            sigmaMin_1 = sigmaMin_0;
+            rank_2 = i_1;
+        }
+        if(_S30)
+        {
+            cand_0[i32(0)] = cand_0[i32(0)] + fs_0.delta_0.x;
+        }
+        if(_S32)
+        {
+            cand_0[i32(1)] = cand_0[i32(1)] + fs_0.delta_0.y;
+        }
+        if(_S34)
+        {
+            cand_0[i32(2)] = cand_0[i32(2)] + fs_0.delta_0.z;
+        }
+        var _S47 : bool;
+        if(!qefIsFiniteF_0(cand_0.x))
+        {
+            _S47 = true;
+        }
+        else
+        {
+            _S47 = !qefIsFiniteF_0(cand_0.y);
+        }
+        var _S48 : bool;
+        if(_S47)
+        {
+            _S48 = true;
+        }
+        else
+        {
+            _S48 = !qefIsFiniteF_0(cand_0.z);
+        }
+        var _S49 : bool;
+        if(_S48)
+        {
+            _S49 = true;
+        }
+        else
+        {
+            _S49 = ((abs(cand_0.x)) > halfSize_0);
+        }
+        var _S50 : bool;
+        if(_S49)
+        {
+            _S50 = true;
+        }
+        else
+        {
+            _S50 = ((abs(cand_0.y)) > halfSize_0);
+        }
+        var _S51 : bool;
+        if(_S50)
+        {
+            _S51 = true;
+        }
+        else
+        {
+            _S51 = ((abs(cand_0.z)) > halfSize_0);
+        }
+        if(_S51)
+        {
+            var act_1 : u32 = act_0 + u32(1);
+            sigmaMax_0 = sigmaMax_1;
+            sigmaMin_0 = sigmaMin_1;
+            i_1 = rank_2;
+            act_0 = act_1;
+            continue;
+        }
+        var e0_0 : f32 = dot(r0_0, cand_0) - _S20;
+        var e1_0 : f32 = dot(r1_0, cand_0) - _S21;
+        var e2_0 : f32 = dot(r2_0, cand_0) - _S22;
+        var err_0 : f32 = e0_0 * e0_0 + e1_0 * e1_0 + e2_0 * e2_0 + _S23 * _S23;
+        if(!qefIsFiniteF_0(err_0))
+        {
+            var act_1 : u32 = act_0 + u32(1);
+            sigmaMax_0 = sigmaMax_1;
+            sigmaMin_0 = sigmaMin_1;
+            i_1 = rank_2;
+            act_0 = act_1;
+            continue;
+        }
+        var d_2 : vec3<f32> = cand_0 - _S27;
+        var dist_0 : f32 = dot(d_2, d_2);
+        var take_0 : bool = !hasBest_0;
+        var take_1 : bool;
+        if(!take_0)
+        {
+            var tie_0 : f32 = _S28 + 9.5367431640625e-07f * max(err_0, bestError_0);
+            if((err_0 < (bestError_0 - tie_0)))
+            {
+                take_1 = true;
+            }
+            else
+            {
+                if(((abs(err_0 - bestError_0)) <= tie_0))
+                {
+                    take_1 = (dist_0 < bestDist_0);
+                }
+                else
+                {
+                    take_1 = false;
+                }
+            }
+        }
+        else
+        {
+            take_1 = take_0;
+        }
+        var hasBest_1 : bool;
+        var bestError_1 : f32;
+        var bestDist_1 : f32;
+        var bestPos_1 : vec3<f32>;
+        if(take_1)
+        {
+            hasBest_1 = true;
+            bestError_1 = err_0;
+            bestDist_1 = dist_0;
+            bestPos_1 = cand_0;
+        }
+        else
+        {
+            hasBest_1 = hasBest_0;
+            bestError_1 = bestError_0;
+            bestDist_1 = bestDist_0;
+            bestPos_1 = bestPos_0;
+        }
+        var _S52 : bool;
+        if(_S42)
+        {
+            _S52 = hasBest_1;
+        }
+        else
+        {
+            _S52 = false;
+        }
+        if(_S52)
+        {
+            bestPos_0 = bestPos_1;
+            bestError_0 = bestError_1;
+            sigmaMax_0 = sigmaMax_1;
+            sigmaMin_0 = sigmaMin_1;
+            i_1 = rank_2;
+            break;
+        }
+        hasBest_0 = hasBest_1;
+        bestError_0 = bestError_1;
+        bestDist_0 = bestDist_1;
+        bestPos_0 = bestPos_1;
+        var act_1 : u32 = act_0 + u32(1);
+        sigmaMax_0 = sigmaMax_1;
+        sigmaMin_0 = sigmaMin_1;
+        i_1 = rank_2;
+        act_0 = act_1;
     }
-    return FreeSol(d,vec3<f32>(s0,s1,s2),rank);
+    gQefOut_0[ob_0] = bestPos_0.x;
+    gQefOut_0[ob_0 + u32(1)] = bestPos_0.y;
+    gQefOut_0[ob_0 + u32(2)] = bestPos_0.z;
+    gQefOut_0[ob_0 + u32(3)] = bestError_0;
+    gQefOut_0[ob_0 + u32(4)] = sqrt(bestError_0 / f32(count_1));
+    gQefOut_0[ob_0 + u32(5)] = sigmaMax_0;
+    gQefOut_0[ob_0 + u32(6)] = sigmaMin_0;
+    gQefOut_0[ob_0 + u32(7)] = f32(i_1);
+    return;
 }
-@compute @workgroup_size(64)
-fn solveQef(@builtin(global_invocation_id) g:vec3<u32>){
-    let id=g.x+g.y*4194240u;if(id>=qp.count){return;}
-    let mb=4u*id;let count=qefMeta[mb];let ob=8u*id;
-    if(count==0u){for(var i=0u;i<8u;i++){qefOut[ob+i]=0.;}return;}
-    let halfSize=bitcast<f32>(qefMeta[mb+1u]);
-    let relCutoff=bitcast<f32>(qefMeta[mb+2u]);
-    let db=16u*id;
-    let r0=vec3<f32>(qefData[db],qefData[db+1u],qefData[db+2u]);
-    let r1=vec3<f32>(0.,qefData[db+4u],qefData[db+5u]);
-    let r2=vec3<f32>(0.,0.,qefData[db+7u]);
-    let baseB=vec3<f32>(qefData[db+3u],qefData[db+6u],qefData[db+8u]);
-    let r33=qefData[db+9u];
-    let mean=vec3<f32>(qefData[db+10u],qefData[db+11u],qefData[db+12u]);
-    let s0=(abs(r0.x)+abs(r0.y)+abs(r0.z))*halfSize;
-    let s1=(abs(r1.y)+abs(r1.z))*halfSize;
-    let s2=abs(r2.z)*halfSize;
-    let scale=max(max(abs(baseB.x),abs(baseB.y)),max(abs(baseB.z),max(s0,max(s1,s2))));
-    let eightEps=9.5367431640625e-7;
-    let evalNoise=eightEps*scale;
-    let absTie=evalNoise*evalNoise;
-    var hasBest=false;var bestError=0.;var bestDist=0.;var bestPos=vec3<f32>(0.);
-    var rank=0u;var sigmaMax=0.;var sigmaMin=0.;
-    for(var act=0u;act<27u;act++){
-        let sx=act%3u;let sy=(act/3u)%3u;let sz=act/9u;
-        var cand=vec3<f32>(
-            select(select(halfSize,-halfSize,sx==1u),mean.x,sx==0u),
-            select(select(halfSize,-halfSize,sy==1u),mean.y,sy==0u),
-            select(select(halfSize,-halfSize,sz==1u),mean.z,sz==0u)
-        );
-        var A=array<f32,9>(
-            select(0.,r0.x,sx==0u),select(0.,r0.y,sy==0u),select(0.,r0.z,sz==0u),
-            0.,select(0.,r1.y,sy==0u),select(0.,r1.z,sz==0u),
-            0.,0.,select(0.,r2.z,sz==0u)
-        );
-        let rhs=baseB-vec3<f32>(dot(r0,cand),dot(r1,cand),dot(r2,cand));
-        let fs=solveFree(A,rhs,relCutoff);
-        if(act==0u){
-            rank=fs.rank;
-            sigmaMax=max(fs.sigma.x,max(fs.sigma.y,fs.sigma.z));
-            sigmaMin=min(fs.sigma.x,min(fs.sigma.y,fs.sigma.z));
-        }
-        if(sx==0u){cand.x+=fs.delta.x;}
-        if(sy==0u){cand.y+=fs.delta.y;}
-        if(sz==0u){cand.z+=fs.delta.z;}
-        if(!isFiniteF(cand.x)||!isFiniteF(cand.y)||!isFiniteF(cand.z)
-            ||abs(cand.x)>halfSize||abs(cand.y)>halfSize||abs(cand.z)>halfSize){continue;}
-        let e0=dot(r0,cand)-baseB.x;let e1=dot(r1,cand)-baseB.y;let e2=dot(r2,cand)-baseB.z;
-        let err=e0*e0+e1*e1+e2*e2+r33*r33;
-        if(!isFiniteF(err)){continue;}
-        let d=cand-mean;let dist=dot(d,d);
-        var take=!hasBest;
-        if(!take){
-            let tie=absTie+eightEps*max(err,bestError);
-            take=err<bestError-tie||(abs(err-bestError)<=tie&&dist<bestDist);
-        }
-        if(take){hasBest=true;bestError=err;bestDist=dist;bestPos=cand;}
-        if(act==0u&&hasBest){break;}
-    }
-    qefOut[ob]=bestPos.x;qefOut[ob+1u]=bestPos.y;qefOut[ob+2u]=bestPos.z;
-    qefOut[ob+3u]=bestError;qefOut[ob+4u]=sqrt(bestError/f32(count));
-    qefOut[ob+5u]=sigmaMax;qefOut[ob+6u]=sigmaMin;qefOut[ob+7u]=f32(rank);
-}
+// END GENERATED SLANG WGSL (unite-qef)
 </script>
 <script id="frame-unite-relax-wgsl" type="text/plain">
-struct RelaxParams {
-    counts: vec4<u32>,     // x: vertexCount, y: triangleCount, z: fieldMode, w: curveMode
-    dims: vec4<u32>,       // x: nx, y: ny, z: nz, w: validateCurveBypass
-    origin: vec4<f32>,     // xyz: grid origin (or sphere/plane/circle center), w: invPitch
-    fieldInfo: vec4<f32>,  // x: pitch, y: arg0 (radius/halfThick), z: arg1 (curveRadius), w: arg2
-    relaxA: vec4<f32>,     // x: damping, y: normalAgreement, z: curvatureWeight, w: epsilonMm
-    relaxB: vec4<f32>,     // x: projectionTolMm, y: minAreaRatio, z: maxStepMm, w: scale
-    relaxC: vec4<u32>,     // x: projIters, y: retainFailed, z: iteration, w: attempt
+// BEGIN GENERATED SLANG WGSL (unite-relax | slang=323d687bac70317b | wgsl=e347282baaad69b9)
+struct UniteRelaxParams_std140_0
+{
+    @align(16) counts_0 : vec4<u32>,
+    @align(16) dims_0 : vec4<u32>,
+    @align(16) origin_0 : vec4<f32>,
+    @align(16) fieldInfo_0 : vec4<f32>,
+    @align(16) relaxA_0 : vec4<f32>,
+    @align(16) relaxB_0 : vec4<f32>,
+    @align(16) relaxC_0 : vec4<u32>,
 };
-@group(0) @binding(0) var<storage,read_write> posA: array<f32>;
-@group(0) @binding(1) var<storage,read_write> posB: array<f32>;
-@group(0) @binding(2) var<storage,read_write> proposal: array<f32>;
-@group(0) @binding(3) var<storage,read_write> refNormals: array<vec4<f32>>;
-@group(0) @binding(4) var<storage,read_write> normals: array<vec4<f32>>;
-@group(0) @binding(5) var<storage,read_write> vertexState: array<atomic<u32>>;
-@group(0) @binding(6) var<storage,read> adjBuf: array<u32>;
-@group(0) @binding(7) var<storage,read> indices: array<u32>;
-@group(0) @binding(8) var<storage,read> fieldBuf: array<i32>;
-@group(0) @binding(9) var<storage,read_write> statusBuf: array<atomic<u32>>;
-@group(0) @binding(10) var<uniform> p: RelaxParams;
 
-fn isFiniteF(x:f32)->bool{return (bitcast<u32>(x)&0x7f800000u)!=0x7f800000u;}
-fn isFinite3(v:vec3<f32>)->bool{return isFiniteF(v.x)&&isFiniteF(v.y)&&isFiniteF(v.z);}
-fn loadPosA(v:u32)->vec3<f32>{let k=3u*v;return vec3<f32>(posA[k],posA[k+1u],posA[k+2u]);}
-fn loadPosB(v:u32)->vec3<f32>{let k=3u*v;return vec3<f32>(posB[k],posB[k+1u],posB[k+2u]);}
-fn storePosB(v:u32,q:vec3<f32>){let k=3u*v;posB[k]=q.x;posB[k+1u]=q.y;posB[k+2u]=q.z;}
-fn linear(g:vec3<u32>)->u32{return g.x+g.y*4194240u;}
+@binding(10) @group(0) var<uniform> gP_0 : UniteRelaxParams_std140_0;
 
-fn readGridSample(x:u32,y:u32,z:u32)->f32{
-    let bx=x>>3u;let by=y>>3u;let bz=z>>3u;
-    let tx=u32(fieldBuf[0]);let ty=u32(fieldBuf[1]);
-    let m=fieldBuf[4u+bx+tx*(by+ty*bz)];
-    if(m<0){return select(-4095.,4095.,m==-2);}
-    let lx=x&7u;let ly=y&7u;let lz=z&7u;
-    let lid=lx+((ly+(lz<<3u))<<3u);
-    let word=bitcast<u32>(fieldBuf[4u+u32(fieldBuf[3])+(u32(m)<<8u)+(lid>>1u)])>>((lid&1u)*16u);
-    return f32(bitcast<i32>(word<<16u)>>16u);
+@binding(0) @group(0) var<storage, read_write> gPosA_0 : array<f32>;
+
+@binding(8) @group(0) var<storage, read> gFieldBuf_0 : array<i32>;
+
+@binding(3) @group(0) var<storage, read_write> gRefNormals_0 : array<vec4<f32>>;
+
+fn relaxLinear_0( g_0 : vec3<u32>) -> u32
+{
+    return g_0.x + g_0.y * u32(4194240);
 }
 
-fn sampleField(pos:vec3<f32>)->vec4<f32>{
-    if(!isFinite3(pos)){return vec4<f32>(0.,0.,0.,1e38);}
-    let g=(pos-p.origin.xyz)*p.origin.w;
-    let maxG=vec3<f32>(p.dims.xyz-vec3<u32>(1u));
-    if(any(g<vec3<f32>(0.))||any(g>maxG)){return vec4<f32>(0.,0.,0.,1e38);}
-    let ix=min(u32(floor(g.x)),p.dims.x-2u);
-    let iy=min(u32(floor(g.y)),p.dims.y-2u);
-    let iz=min(u32(floor(g.z)),p.dims.z-2u);
-    let tx=g.x-f32(ix);let ty=g.y-f32(iy);let tz=g.z-f32(iz);
-    let c000=readGridSample(ix,iy,iz);let c100=readGridSample(ix+1u,iy,iz);
-    let c010=readGridSample(ix,iy+1u,iz);let c110=readGridSample(ix+1u,iy+1u,iz);
-    let c001=readGridSample(ix,iy,iz+1u);let c101=readGridSample(ix+1u,iy,iz+1u);
-    let c011=readGridSample(ix,iy+1u,iz+1u);let c111=readGridSample(ix+1u,iy+1u,iz+1u);
-    let fx0=1.-tx;let fy0=1.-ty;let fz0=1.-tz;
-    let c00=mix(c000,c100,tx);let c01=mix(c001,c101,tx);
-    let c10=mix(c010,c110,tx);let c11=mix(c011,c111,tx);
-    let c0=mix(c00,c10,ty);let c1=mix(c01,c11,ty);
-    let phi=mix(c0,c1,tz)*(-p.fieldInfo.x/4095.);
-    let inv= -1./4095.;
-    let gx=((c100-c000)*fy0*fz0+(c110-c010)*ty*fz0+(c101-c001)*fy0*tz+(c111-c011)*ty*tz)*inv;
-    let gy=((c010-c000)*fx0*fz0+(c110-c100)*tx*fz0+(c011-c001)*fx0*tz+(c111-c101)*tx*tz)*inv;
-    let gz=((c001-c000)*fx0*fy0+(c101-c100)*tx*fy0+(c011-c010)*fx0*ty+(c111-c110)*tx*ty)*inv;
-    return vec4<f32>(gx,gy,gz,phi);
+fn relaxLoadPosA_0( v_0 : u32) -> vec3<f32>
+{
+    var k_0 : u32 = u32(3) * v_0;
+    return vec3<f32>(gPosA_0[k_0], gPosA_0[k_0 + u32(1)], gPosA_0[k_0 + u32(2)]);
 }
 
-@compute @workgroup_size(64)
-fn relaxInit(@builtin(global_invocation_id) g:vec3<u32>){
-    let v=linear(g);if(v>=p.counts.x){return;}
-    let fg=sampleField(loadPosA(v));
-    let m=length(fg.xyz);
-    let n=select(vec3<f32>(0.),fg.xyz/m,m>0.&&isFiniteF(m));
-    let cap=refNormals[v].w;
-    refNormals[v]=vec4<f32>(n,cap);
+fn relaxIsFiniteF_0( x_0 : f32) -> bool
+{
+    return (((bitcast<u32>((x_0))) & (u32(2139095040)))) != u32(2139095040);
 }
 
-@compute @workgroup_size(64)
-fn relaxPrepare(@builtin(global_invocation_id) g:vec3<u32>){
-    let v=linear(g);if(v>=p.counts.x){return;}
-    let pos=loadPosA(v);
-    let fg=sampleField(pos);let mag=length(fg.xyz);
-    let curN=select(vec3<f32>(0.),fg.xyz/mag,mag>0.&&isFiniteF(mag));
-    let beg=adjBuf[v];let end=adjBuf[v+1u];
-    var minEdge=1e38;
-    for(var e=beg;e<end;e++){
-        let q=loadPosA(adjBuf[e]);
-        minEdge=min(minEdge,length(q-pos));
-    }
-    var limit=.35*minEdge;
-    limit=min(limit,p.relaxB.z);
-    limit=min(limit,refNormals[v].w);
-    if(!(limit>0.)||!isFiniteF(limit)){limit=0.;}
-    normals[v]=vec4<f32>(curN,limit);
-    let st=atomicLoad(&vertexState[v]);let cls=st&3u;
-    var frozen=false;
-    if(cls==0u){frozen=true;atomicAdd(&statusBuf[2],1u);}
-    else if(cls==1u){frozen=true;atomicAdd(&statusBuf[3],1u);}
-    else if(!(limit>0.)||!(mag>0.)||!isFiniteF(mag)||dot(refNormals[v].xyz,curN)<=p.relaxA.y){
-        frozen=true;atomicAdd(&statusBuf[4],1u);
-    }
-    atomicStore(&vertexState[v],(st&0xffu)|(select(0u,1u,frozen)<<8u));
-}
-
-@compute @workgroup_size(64)
-fn relaxPropose(@builtin(global_invocation_id) g:vec3<u32>){
-    let v=linear(g);if(v>=p.counts.x){return;}
-    let pos=loadPosA(v);
-    let p3=3u*v;proposal[p3]=pos.x;proposal[p3+1u]=pos.y;proposal[p3+2u]=pos.z;
-    let st=atomicLoad(&vertexState[v]);
-    if(((st>>8u)&1u)!=0u){return;}
-    let cls=st&3u;let deg=(st>>4u)&15u;
-    let nw=normals[v];let n=nw.xyz;let limit=nw.w;
-    var d=vec3<f32>(0.);var totalW=0.;
-    if(cls==1u&&deg==2u){
-        let cb=p.counts.x+1u+2u*v;
-        for(var e=0u;e<2u;e++){
-            let q=adjBuf[cb+e];
-            if(q<p.counts.x){d+=loadPosA(q)-pos;}
-        }
-        totalW=2.;
-    }else{
-        let beg=adjBuf[v];let end=adjBuf[v+1u];
-        for(var e=beg;e<end;e++){
-            let q=adjBuf[e];
-            let cosVal=clamp(dot(n,normals[q].xyz),-1.,1.);
-            let w=1.+p.relaxA.z*(1.-cosVal);
-            d+=(loadPosA(q)-pos)*w;totalW+=w;
-        }
-    }
-    if(!(totalW>0.)){return;}
-    d/=totalW;
-    if(cls==2u){d-=dot(d,n)*n;}
-    d*=p.relaxA.x;
-    let step=length(d);
-    if(step>limit){d*=limit/step;}
-    let outP=pos+d;
-    proposal[p3]=outP.x;proposal[p3+1u]=outP.y;proposal[p3+2u]=outP.z;
-}
-
-fn withinDistTol(pos:vec3<f32>)->bool{
-    let fg=sampleField(pos);
-    if(!isFiniteF(fg.w)||abs(fg.w)>=1e37){return false;}
-    let mag=length(fg.xyz);
-    if(!(mag>0.)||!isFiniteF(mag)){return false;}
-    let dist=abs(fg.w)/mag;
-    return isFiniteF(dist)&&dist<=p.relaxA.w;
-}
-fn sampleDistEst(pos:vec3<f32>)->f32{
-    let fg=sampleField(pos);
-    if(!isFiniteF(fg.w)||abs(fg.w)>=1e37){return 1e38;}
-    let mag=length(fg.xyz);
-    if(!(mag>0.)||!isFiniteF(mag)){return 1e38;}
-    return abs(fg.w)/mag;
-}
-
-@compute @workgroup_size(64)
-fn relaxProject(@builtin(global_invocation_id) g:vec3<u32>){
-    let v=linear(g);if(v>=p.counts.x){return;}
-    let oldPos=loadPosA(v);
-    let st=atomicLoad(&vertexState[v]);
-    if(((st>>8u)&1u)!=0u){storePosB(v,oldPos);return;}
-    let p3=3u*v;
-    let prop=vec3<f32>(proposal[p3],proposal[p3+1u],proposal[p3+2u]);
-    var cand=oldPos+p.relaxB.w*(prop-oldPos);
-    let cls=st&3u;let maxTravel=normals[v].w;
-    var ok=false;
+fn relaxIsFinite3_0( v_1 : vec3<f32>) -> bool
+{
+    var _S1 : bool;
+    if(relaxIsFiniteF_0(v_1.x))
     {
-        let refN=refNormals[v].xyz;
-        let maxIters=p.relaxC.x;
-        for(var it=0u;it<=maxIters;it++){
-            let fg=sampleField(cand);
-            let mag2=dot(fg.xyz,fg.xyz);
-            if(!isFiniteF(fg.w)||abs(fg.w)>=1e37||!isFiniteF(mag2)||mag2<=1e-20){ok=false;break;}
-            let mag=sqrt(mag2);
-            if(dot(refN,fg.xyz)/mag<=p.relaxA.y){ok=false;break;}
-            if(abs(fg.w)/mag<=p.relaxB.x){ok=true;break;}
-            if(it==maxIters){ok=p.relaxC.y!=0u&&abs(fg.w)/mag<=p.relaxA.w;break;}
-            cand-=(fg.w/mag2)*fg.xyz;
-            if(length(cand-oldPos)>maxTravel){ok=false;break;}
-        }
-        if(ok&&p.relaxC.y!=0u&&!(length(cand-oldPos)<=maxTravel&&withinDistTol(cand))){ok=false;}
+        _S1 = relaxIsFiniteF_0(v_1.y);
     }
-    if(ok){storePosB(v,cand);}
-    else if(p.relaxC.y!=0u){storePosB(v,oldPos);atomicAdd(&statusBuf[1],1u);}
-    else{storePosB(v,oldPos);atomicOr(&statusBuf[0],1u);}
+    else
+    {
+        _S1 = false;
+    }
+    if(_S1)
+    {
+        _S1 = relaxIsFiniteF_0(v_1.z);
+    }
+    else
+    {
+        _S1 = false;
+    }
+    return _S1;
 }
 
-fn recordMetric(slot:u32,val:f32){
-    let bits=select(0x7f800000u,bitcast<u32>(max(val,0.)),isFiniteF(val)&&val>=0.);
-    atomicMax(&statusBuf[slot],bits);
+fn relaxReadGridSample_0( x_1 : u32,  y_0 : u32,  z_0 : u32) -> f32
+{
+    var m_0 : i32 = gFieldBuf_0[u32(4) + ((x_1 >> (u32(3)))) + u32(gFieldBuf_0[i32(0)]) * (((y_0 >> (u32(3)))) + u32(gFieldBuf_0[i32(1)]) * ((z_0 >> (u32(3)))))];
+    if((m_0 < i32(0)))
+    {
+        var _S2 : f32;
+        if(m_0 == i32(-2))
+        {
+            _S2 = 4095.0f;
+        }
+        else
+        {
+            _S2 = -4095.0f;
+        }
+        return _S2;
+    }
+    var lid_0 : u32 = ((x_1 & (u32(7)))) + (((((y_0 & (u32(7)))) + ((((z_0 & (u32(7)))) << (u32(3))))) << (u32(3))));
+    return f32(((bitcast<i32>((((((bitcast<u32>((gFieldBuf_0[u32(4) + u32(gFieldBuf_0[i32(3)]) + ((u32(m_0) << (u32(8)))) + ((lid_0 >> (u32(1))))]))) >> ((((lid_0 & (u32(1)))) * u32(16))))) << (u32(16)))))) >> (u32(16))));
 }
-fn checkDistSample(pos:vec3<f32>)->bool{
-    let fg=sampleField(pos);
-    if(!isFiniteF(fg.w)||abs(fg.w)>=1e37){atomicMax(&statusBuf[5],0x7f800000u);atomicMax(&statusBuf[6],0x7f800000u);return false;}
-    recordMetric(5u,abs(fg.w));
-    let mag=length(fg.xyz);
-    if(!(mag>0.)||!isFiniteF(mag)){atomicMax(&statusBuf[6],0x7f800000u);return false;}
-    let dist=abs(fg.w)/mag;
-    if(!(dist>=0.)||!isFiniteF(dist)){atomicMax(&statusBuf[6],0x7f800000u);return false;}
-    recordMetric(6u,dist);
-    return dist<=p.relaxA.w;
+
+fn relaxSampleField_0( pos_0 : vec3<f32>) -> vec4<f32>
+{
+    if(!relaxIsFinite3_0(pos_0))
+    {
+        return vec4<f32>(0.0f, 0.0f, 0.0f, 9.99999968028569247e+37f);
+    }
+    var g_1 : vec3<f32> = (pos_0 - gP_0.origin_0.xyz) * vec3<f32>(gP_0.origin_0.w);
+    var _S3 : vec3<f32> = vec3<f32>(gP_0.dims_0.xyz - vec3<u32>(u32(1), u32(1), u32(1)));
+    var _S4 : f32 = g_1.x;
+    var _S5 : bool;
+    if((_S4 < 0.0f))
+    {
+        _S5 = true;
+    }
+    else
+    {
+        _S5 = ((g_1.y) < 0.0f);
+    }
+    if(_S5)
+    {
+        _S5 = true;
+    }
+    else
+    {
+        _S5 = ((g_1.z) < 0.0f);
+    }
+    if(_S5)
+    {
+        _S5 = true;
+    }
+    else
+    {
+        _S5 = (_S4 > (_S3.x));
+    }
+    if(_S5)
+    {
+        _S5 = true;
+    }
+    else
+    {
+        _S5 = ((g_1.y) > (_S3.y));
+    }
+    if(_S5)
+    {
+        _S5 = true;
+    }
+    else
+    {
+        _S5 = ((g_1.z) > (_S3.z));
+    }
+    if(_S5)
+    {
+        return vec4<f32>(0.0f, 0.0f, 0.0f, 9.99999968028569247e+37f);
+    }
+    var _S6 : u32 = min(u32(floor(_S4)), gP_0.dims_0.x - u32(2));
+    var _S7 : f32 = g_1.y;
+    var _S8 : u32 = min(u32(floor(_S7)), gP_0.dims_0.y - u32(2));
+    var _S9 : f32 = g_1.z;
+    var _S10 : u32 = min(u32(floor(_S9)), gP_0.dims_0.z - u32(2));
+    var tx_0 : f32 = _S4 - f32(_S6);
+    var ty_0 : f32 = _S7 - f32(_S8);
+    var tz_0 : f32 = _S9 - f32(_S10);
+    var c000_0 : f32 = relaxReadGridSample_0(_S6, _S8, _S10);
+    var _S11 : u32 = _S6 + u32(1);
+    var c100_0 : f32 = relaxReadGridSample_0(_S11, _S8, _S10);
+    var _S12 : u32 = _S8 + u32(1);
+    var c010_0 : f32 = relaxReadGridSample_0(_S6, _S12, _S10);
+    var c110_0 : f32 = relaxReadGridSample_0(_S11, _S12, _S10);
+    var _S13 : u32 = _S10 + u32(1);
+    var c001_0 : f32 = relaxReadGridSample_0(_S6, _S8, _S13);
+    var c101_0 : f32 = relaxReadGridSample_0(_S11, _S8, _S13);
+    var c011_0 : f32 = relaxReadGridSample_0(_S6, _S12, _S13);
+    var c111_0 : f32 = relaxReadGridSample_0(_S11, _S12, _S13);
+    var fx0_0 : f32 = 1.0f - tx_0;
+    var fy0_0 : f32 = 1.0f - ty_0;
+    var fz0_0 : f32 = 1.0f - tz_0;
+    return vec4<f32>(((c100_0 - c000_0) * fy0_0 * fz0_0 + (c110_0 - c010_0) * ty_0 * fz0_0 + (c101_0 - c001_0) * fy0_0 * tz_0 + (c111_0 - c011_0) * ty_0 * tz_0) * -0.00024420025874860585f, ((c010_0 - c000_0) * fx0_0 * fz0_0 + (c110_0 - c100_0) * tx_0 * fz0_0 + (c011_0 - c001_0) * fx0_0 * tz_0 + (c111_0 - c101_0) * tx_0 * tz_0) * -0.00024420025874860585f, ((c001_0 - c000_0) * fx0_0 * fy0_0 + (c101_0 - c100_0) * tx_0 * fy0_0 + (c011_0 - c010_0) * fx0_0 * ty_0 + (c111_0 - c110_0) * tx_0 * ty_0) * -0.00024420025874860585f, mix(mix(mix(c000_0, c100_0, tx_0), mix(c010_0, c110_0, tx_0), ty_0), mix(mix(c001_0, c101_0, tx_0), mix(c011_0, c111_0, tx_0), ty_0), tz_0) * (- gP_0.fieldInfo_0.x / 4095.0f));
 }
-fn checkTriSample(oldPos:vec3<f32>,newPos:vec3<f32>)->bool{
-    if(p.relaxC.y==0u){return checkDistSample(newPos);}
-    let dist=sampleDistEst(newPos);
-    if(!(dist>=0.)||!isFiniteF(dist)||dist>=1e37){recordMetric(6u,dist);return false;}
-    if(dist<=p.relaxA.w){recordMetric(6u,dist);return true;}
-    let oldDist=sampleDistEst(oldPos);
-    if(isFiniteF(oldDist)&&oldDist<1e37&&dist<=max(p.relaxA.w,oldDist*1.02+0.01*p.fieldInfo.x)){recordMetric(6u,dist);return true;}
-    recordMetric(6u,dist);
+
+@compute
+@workgroup_size(64, 1, 1)
+fn relaxInit(@builtin(global_invocation_id) g_2 : vec3<u32>)
+{
+    var v_2 : u32 = relaxLinear_0(g_2);
+    if((v_2 >= (gP_0.counts_0.x)))
+    {
+        return;
+    }
+    var _S14 : vec3<f32> = relaxSampleField_0(relaxLoadPosA_0(v_2)).xyz;
+    var m_1 : f32 = length(_S14);
+    var _S15 : bool;
+    if((m_1 > 0.0f))
+    {
+        _S15 = relaxIsFiniteF_0(m_1);
+    }
+    else
+    {
+        _S15 = false;
+    }
+    var n_0 : vec3<f32>;
+    if(_S15)
+    {
+        n_0 = _S14 / vec3<f32>(m_1);
+    }
+    else
+    {
+        n_0 = vec3<f32>(0.0f, 0.0f, 0.0f);
+    }
+    gRefNormals_0[v_2] = vec4<f32>(n_0, gRefNormals_0[v_2].w);
+    return;
+}
+
+@binding(6) @group(0) var<storage, read> gAdjBuf_0 : array<u32>;
+
+@binding(4) @group(0) var<storage, read_write> gNormals_0 : array<vec4<f32>>;
+
+@binding(5) @group(0) var<storage, read_write> gVertexState_0 : array<atomic<u32>>;
+
+@binding(9) @group(0) var<storage, read_write> gStatusBuf_0 : array<atomic<u32>>;
+
+@compute
+@workgroup_size(64, 1, 1)
+fn relaxPrepare(@builtin(global_invocation_id) g_2 : vec3<u32>)
+{
+    var v_2 : u32 = relaxLinear_0(g_2);
+    if((v_2 >= (gP_0.counts_0.x)))
+    {
+        return;
+    }
+    var pos_1 : vec3<f32> = relaxLoadPosA_0(v_2);
+    var _S14 : vec3<f32> = relaxSampleField_0(pos_1).xyz;
+    var mag_0 : f32 = length(_S14);
+    var _S15 : bool = (mag_0 > 0.0f);
+    var frozen_0 : bool;
+    if(_S15)
+    {
+        frozen_0 = relaxIsFiniteF_0(mag_0);
+    }
+    else
+    {
+        frozen_0 = false;
+    }
+    var curN_0 : vec3<f32>;
+    if(frozen_0)
+    {
+        curN_0 = _S14 / vec3<f32>(mag_0);
+    }
+    else
+    {
+        curN_0 = vec3<f32>(0.0f, 0.0f, 0.0f);
+    }
+    var beg_0 : u32 = gAdjBuf_0[v_2];
+    var _S16 : u32 = gAdjBuf_0[v_2 + u32(1)];
+    var minEdge_0 : f32 = 9.99999968028569247e+37f;
+    var e_0 : u32 = beg_0;
+    loop
+    {
+        if((e_0 < _S16))
+        {
+        }
+        else
+        {
+            break;
+        }
+        var _S17 : f32 = min(minEdge_0, length(relaxLoadPosA_0(gAdjBuf_0[e_0]) - pos_1));
+        var e_1 : u32 = e_0 + u32(1);
+        minEdge_0 = _S17;
+        e_0 = e_1;
+    }
+    var _S18 : f32 = min(min(0.34999999403953552f * minEdge_0, gP_0.relaxB_0.z), gRefNormals_0[v_2].w);
+    if(!(_S18 > 0.0f))
+    {
+        frozen_0 = true;
+    }
+    else
+    {
+        frozen_0 = !relaxIsFiniteF_0(_S18);
+    }
+    var limit_0 : f32;
+    if(frozen_0)
+    {
+        limit_0 = 0.0f;
+    }
+    else
+    {
+        limit_0 = _S18;
+    }
+    gNormals_0[v_2] = vec4<f32>(curN_0, limit_0);
+    var st_0 : u32 = atomicLoad(&(gVertexState_0[v_2]));
+    var cls_0 : u32 = (st_0 & (u32(3)));
+    if(cls_0 == u32(0))
+    {
+        var _S19 : u32 = atomicAdd(&(gStatusBuf_0[i32(2)]), u32(1));
+        frozen_0 = true;
+    }
+    else
+    {
+        if(cls_0 == u32(1))
+        {
+            var _S20 : u32 = atomicAdd(&(gStatusBuf_0[i32(3)]), u32(1));
+            frozen_0 = true;
+        }
+        else
+        {
+            if(!(limit_0 > 0.0f))
+            {
+                frozen_0 = true;
+            }
+            else
+            {
+                frozen_0 = !_S15;
+            }
+            if(frozen_0)
+            {
+                frozen_0 = true;
+            }
+            else
+            {
+                frozen_0 = !relaxIsFiniteF_0(mag_0);
+            }
+            if(frozen_0)
+            {
+                frozen_0 = true;
+            }
+            else
+            {
+                frozen_0 = ((dot(gRefNormals_0[v_2].xyz, curN_0)) <= (gP_0.relaxA_0.y));
+            }
+            if(frozen_0)
+            {
+                var _S21 : u32 = atomicAdd(&(gStatusBuf_0[i32(4)]), u32(1));
+            }
+        }
+    }
+    var _S22 : u32 = (st_0 & (u32(255)));
+    if(frozen_0)
+    {
+        e_0 = u32(1);
+    }
+    else
+    {
+        e_0 = u32(0);
+    }
+    atomicStore(&(gVertexState_0[v_2]), (_S22 | (((e_0 << (u32(8)))))));
+    return;
+}
+
+@binding(2) @group(0) var<storage, read_write> gProposal_0 : array<f32>;
+
+@compute
+@workgroup_size(64, 1, 1)
+fn relaxPropose(@builtin(global_invocation_id) g_1 : vec3<u32>)
+{
+    var v_1 : u32 = relaxLinear_0(g_1);
+    if((v_1 >= (gP_0.counts_0.x)))
+    {
+        return;
+    }
+    var pos_0 : vec3<f32> = relaxLoadPosA_0(v_1);
+    var p3_0 : u32 = u32(3) * v_1;
+    gProposal_0[p3_0] = pos_0.x;
+    var _S1 : u32 = p3_0 + u32(1);
+    gProposal_0[_S1] = pos_0.y;
+    var _S2 : u32 = p3_0 + u32(2);
+    gProposal_0[_S2] = pos_0.z;
+    var st_0 : u32 = atomicLoad(&(gVertexState_0[v_1]));
+    if(((((st_0 >> (u32(8)))) & (u32(1)))) != u32(0))
+    {
+        return;
+    }
+    var cls_0 : u32 = (st_0 & (u32(3)));
+    var deg_0 : u32 = (((st_0 >> (u32(4)))) & (u32(15)));
+    var n_0 : vec3<f32> = gNormals_0[v_1].xyz;
+    var limit_0 : f32 = gNormals_0[v_1].w;
+    const _S3 : vec3<f32> = vec3<f32>(0.0f, 0.0f, 0.0f);
+    var _S4 : bool;
+    if(cls_0 == u32(1))
+    {
+        _S4 = deg_0 == u32(2);
+    }
+    else
+    {
+        _S4 = false;
+    }
+    var e_0 : u32;
+    var d_0 : vec3<f32>;
+    var totalW_0 : f32;
+    if(_S4)
+    {
+        var _S5 : u32 = gP_0.counts_0.x + u32(1) + u32(2) * v_1;
+        e_0 = u32(0);
+        d_0 = _S3;
+        loop
+        {
+            if((e_0 < u32(2)))
+            {
+            }
+            else
+            {
+                break;
+            }
+            var q_0 : u32 = gAdjBuf_0[_S5 + e_0];
+            if((q_0 < (gP_0.counts_0.x)))
+            {
+                d_0 = d_0 + (relaxLoadPosA_0(q_0) - pos_0);
+            }
+            e_0 = e_0 + u32(1);
+        }
+        totalW_0 = 2.0f;
+    }
+    else
+    {
+        var _S6 : u32 = gAdjBuf_0[v_1 + u32(1)];
+        e_0 = gAdjBuf_0[v_1];
+        d_0 = _S3;
+        totalW_0 = 0.0f;
+        loop
+        {
+            if((e_0 < _S6))
+            {
+            }
+            else
+            {
+                break;
+            }
+            var q_1 : u32 = gAdjBuf_0[e_0];
+            var w_0 : f32 = 1.0f + gP_0.relaxA_0.z * (1.0f - clamp(dot(n_0, gNormals_0[q_1].xyz), -1.0f, 1.0f));
+            var d_1 : vec3<f32> = d_0 + (relaxLoadPosA_0(q_1) - pos_0) * vec3<f32>(w_0);
+            var totalW_1 : f32 = totalW_0 + w_0;
+            e_0 = e_0 + u32(1);
+            d_0 = d_1;
+            totalW_0 = totalW_1;
+        }
+    }
+    if(!(totalW_0 > 0.0f))
+    {
+        return;
+    }
+    var d_2 : vec3<f32> = d_0 / vec3<f32>(totalW_0);
+    if(cls_0 == u32(2))
+    {
+        d_0 = d_2 - vec3<f32>(dot(d_2, n_0)) * n_0;
+    }
+    else
+    {
+        d_0 = d_2;
+    }
+    var d_3 : vec3<f32> = d_0 * vec3<f32>(gP_0.relaxA_0.x);
+    var step_0 : f32 = length(d_3);
+    if((step_0 > limit_0))
+    {
+        d_0 = d_3 * vec3<f32>((limit_0 / step_0));
+    }
+    else
+    {
+        d_0 = d_3;
+    }
+    var outP_0 : vec3<f32> = pos_0 + d_0;
+    gProposal_0[p3_0] = outP_0.x;
+    gProposal_0[_S1] = outP_0.y;
+    gProposal_0[_S2] = outP_0.z;
+    return;
+}
+
+@binding(1) @group(0) var<storage, read_write> gPosB_0 : array<f32>;
+
+fn relaxStorePosB_0( v_1 : u32,  q_0 : vec3<f32>)
+{
+    var k_1 : u32 = u32(3) * v_1;
+    gPosB_0[k_1] = q_0.x;
+    gPosB_0[k_1 + u32(1)] = q_0.y;
+    gPosB_0[k_1 + u32(2)] = q_0.z;
+    return;
+}
+
+fn relaxWithinDistTol_0( pos_1 : vec3<f32>) -> bool
+{
+    var fg_0 : vec4<f32> = relaxSampleField_0(pos_1);
+    var _S14 : f32 = fg_0.w;
+    var _S15 : bool;
+    if(!relaxIsFiniteF_0(_S14))
+    {
+        _S15 = true;
+    }
+    else
+    {
+        _S15 = ((abs(_S14)) >= 9.99999993381581251e+36f);
+    }
+    if(_S15)
+    {
+        return false;
+    }
+    var mag_0 : f32 = length(fg_0.xyz);
+    if(!(mag_0 > 0.0f))
+    {
+        _S15 = true;
+    }
+    else
+    {
+        _S15 = !relaxIsFiniteF_0(mag_0);
+    }
+    if(_S15)
+    {
+        return false;
+    }
+    var dist_0 : f32 = abs(_S14) / mag_0;
+    if(relaxIsFiniteF_0(dist_0))
+    {
+        _S15 = (dist_0 <= (gP_0.relaxA_0.w));
+    }
+    else
+    {
+        _S15 = false;
+    }
+    return _S15;
+}
+
+@compute
+@workgroup_size(64, 1, 1)
+fn relaxProject(@builtin(global_invocation_id) g_2 : vec3<u32>)
+{
+    var ok_0 : bool;
+    var _S16 : bool;
+    var v_3 : u32 = relaxLinear_0(g_2);
+    if((v_3 >= (gP_0.counts_0.x)))
+    {
+        return;
+    }
+    var oldPos_0 : vec3<f32> = relaxLoadPosA_0(v_3);
+    var st_0 : u32 = atomicLoad(&(gVertexState_0[v_3]));
+    if(((((st_0 >> (u32(8)))) & (u32(1)))) != u32(0))
+    {
+        relaxStorePosB_0(v_3, oldPos_0);
+        return;
+    }
+    var p3_0 : u32 = u32(3) * v_3;
+    var _S17 : vec3<f32> = oldPos_0 + vec3<f32>(gP_0.relaxB_0.w) * (vec3<f32>(gProposal_0[p3_0], gProposal_0[p3_0 + u32(1)], gProposal_0[p3_0 + u32(2)]) - oldPos_0);
+    var maxTravel_0 : f32 = gNormals_0[v_3].w;
+    var _S18 : vec3<f32> = gRefNormals_0[v_3].xyz;
+    var _S19 : u32 = gP_0.relaxC_0.x;
+    var it_0 : u32 = u32(0);
+    var cand_0 : vec3<f32> = _S17;
+    loop
+    {
+        if((it_0 <= _S19))
+        {
+        }
+        else
+        {
+            ok_0 = false;
+            break;
+        }
+        var fg_1 : vec4<f32> = relaxSampleField_0(cand_0);
+        var _S20 : vec3<f32> = fg_1.xyz;
+        var mag2_0 : f32 = dot(_S20, _S20);
+        var _S21 : f32 = fg_1.w;
+        if(!relaxIsFiniteF_0(_S21))
+        {
+            ok_0 = true;
+        }
+        else
+        {
+            ok_0 = ((abs(_S21)) >= 9.99999993381581251e+36f);
+        }
+        if(ok_0)
+        {
+            _S16 = true;
+        }
+        else
+        {
+            _S16 = !relaxIsFiniteF_0(mag2_0);
+        }
+        var _S22 : bool;
+        if(_S16)
+        {
+            _S22 = true;
+        }
+        else
+        {
+            _S22 = (mag2_0 <= 9.99999968265522539e-21f);
+        }
+        if(_S22)
+        {
+            ok_0 = false;
+            break;
+        }
+        var mag_1 : f32 = sqrt(mag2_0);
+        if(((dot(_S18, _S20) / mag_1) <= (gP_0.relaxA_0.y)))
+        {
+            ok_0 = false;
+            break;
+        }
+        var _S23 : f32 = abs(_S21);
+        if(((_S23 / mag_1) <= (gP_0.relaxB_0.x)))
+        {
+            ok_0 = true;
+            break;
+        }
+        if(it_0 == _S19)
+        {
+            if((gP_0.relaxC_0.y) != u32(0))
+            {
+                ok_0 = ((_S23 / mag_1) <= (gP_0.relaxA_0.w));
+            }
+            else
+            {
+                ok_0 = false;
+            }
+            break;
+        }
+        var cand_1 : vec3<f32> = cand_0 - vec3<f32>((_S21 / mag2_0)) * _S20;
+        if(((length(cand_1 - oldPos_0)) > maxTravel_0))
+        {
+            ok_0 = false;
+            cand_0 = cand_1;
+            break;
+        }
+        it_0 = it_0 + u32(1);
+        cand_0 = cand_1;
+    }
+    if(ok_0)
+    {
+        _S16 = (gP_0.relaxC_0.y) != u32(0);
+    }
+    else
+    {
+        _S16 = false;
+    }
+    if(_S16)
+    {
+        if(((length(cand_0 - oldPos_0)) <= maxTravel_0))
+        {
+            _S16 = relaxWithinDistTol_0(cand_0);
+        }
+        else
+        {
+            _S16 = false;
+        }
+        _S16 = !_S16;
+    }
+    else
+    {
+        _S16 = false;
+    }
+    if(_S16)
+    {
+        ok_0 = false;
+    }
+    else
+    {
+    }
+    if(ok_0)
+    {
+        relaxStorePosB_0(v_3, cand_0);
+    }
+    else
+    {
+        if((gP_0.relaxC_0.y) != u32(0))
+        {
+            relaxStorePosB_0(v_3, oldPos_0);
+            var _S24 : u32 = atomicAdd(&(gStatusBuf_0[i32(1)]), u32(1));
+        }
+        else
+        {
+            relaxStorePosB_0(v_3, oldPos_0);
+            var _S25 : u32 = atomicOr(&(gStatusBuf_0[i32(0)]), u32(1));
+        }
+    }
+    return;
+}
+
+fn relaxLoadPosB_0( v_0 : u32) -> vec3<f32>
+{
+    var k_0 : u32 = u32(3) * v_0;
+    return vec3<f32>(gPosB_0[k_0], gPosB_0[k_0 + u32(1)], gPosB_0[k_0 + u32(2)]);
+}
+
+fn relaxRecordMetric_0( slot_0 : u32,  val_0 : f32)
+{
+    var _S2 : bool;
+    if(relaxIsFiniteF_0(val_0))
+    {
+        _S2 = (val_0 >= 0.0f);
+    }
+    else
+    {
+        _S2 = false;
+    }
+    var bits_0 : u32;
+    if(_S2)
+    {
+        bits_0 = (bitcast<u32>((max(val_0, 0.0f))));
+    }
+    else
+    {
+        bits_0 = u32(2139095040);
+    }
+    var _S3 : u32 = atomicMax(&(gStatusBuf_0[slot_0]), bits_0);
+    return;
+}
+
+fn relaxCheckDistSample_0( pos_1 : vec3<f32>) -> bool
+{
+    var fg_0 : vec4<f32> = relaxSampleField_0(pos_1);
+    var _S16 : f32 = fg_0.w;
+    var _S17 : bool;
+    if(!relaxIsFiniteF_0(_S16))
+    {
+        _S17 = true;
+    }
+    else
+    {
+        _S17 = ((abs(_S16)) >= 9.99999993381581251e+36f);
+    }
+    if(_S17)
+    {
+        var _S18 : u32 = atomicMax(&(gStatusBuf_0[i32(5)]), u32(2139095040));
+        var _S19 : u32 = atomicMax(&(gStatusBuf_0[i32(6)]), u32(2139095040));
+        return false;
+    }
+    var _S20 : f32 = abs(_S16);
+    relaxRecordMetric_0(u32(5), _S20);
+    var mag_0 : f32 = length(fg_0.xyz);
+    if(!(mag_0 > 0.0f))
+    {
+        _S17 = true;
+    }
+    else
+    {
+        _S17 = !relaxIsFiniteF_0(mag_0);
+    }
+    if(_S17)
+    {
+        var _S21 : u32 = atomicMax(&(gStatusBuf_0[i32(6)]), u32(2139095040));
+        return false;
+    }
+    var dist_0 : f32 = _S20 / mag_0;
+    if(!(dist_0 >= 0.0f))
+    {
+        _S17 = true;
+    }
+    else
+    {
+        _S17 = !relaxIsFiniteF_0(dist_0);
+    }
+    if(_S17)
+    {
+        var _S22 : u32 = atomicMax(&(gStatusBuf_0[i32(6)]), u32(2139095040));
+        return false;
+    }
+    relaxRecordMetric_0(u32(6), dist_0);
+    return (dist_0 <= (gP_0.relaxA_0.w));
+}
+
+@compute
+@workgroup_size(64, 1, 1)
+fn relaxValidateVerts(@builtin(global_invocation_id) g_2 : vec3<u32>)
+{
+    var v_3 : u32 = relaxLinear_0(g_2);
+    if((v_3 >= (gP_0.counts_0.x)))
+    {
+        return;
+    }
+    var cand_0 : vec3<f32> = relaxLoadPosB_0(v_3);
+    var inp_0 : vec3<f32> = relaxLoadPosA_0(v_3);
+    if(!relaxIsFinite3_0(cand_0))
+    {
+        var _S23 : u32 = atomicOr(&(gStatusBuf_0[i32(0)]), u32(1));
+        return;
+    }
+    var disp_0 : f32 = length(cand_0 - inp_0);
+    relaxRecordMetric_0(u32(7), disp_0);
+    var st_0 : u32 = atomicLoad(&(gVertexState_0[v_3]));
+    var frozen_0 : u32 = (((st_0 >> (u32(8)))) & (u32(1)));
+    var badV_0 : bool;
+    if(!relaxIsFiniteF_0(disp_0))
+    {
+        badV_0 = true;
+    }
+    else
+    {
+        badV_0 = (disp_0 > (gNormals_0[v_3].w));
+    }
+    if(badV_0)
+    {
+        badV_0 = true;
+    }
+    else
+    {
+        if(frozen_0 != u32(0))
+        {
+            badV_0 = disp_0 != 0.0f;
+        }
+        else
+        {
+            badV_0 = false;
+        }
+    }
+    if(badV_0)
+    {
+        var _S24 : u32 = atomicOr(&(gStatusBuf_0[i32(0)]), u32(2));
+    }
+    var _S25 : bool = (disp_0 > 0.0f);
+    if(_S25)
+    {
+        var _S26 : vec3<f32> = relaxSampleField_0(cand_0).xyz;
+        var mag_1 : f32 = length(_S26);
+        if((mag_1 > 0.0f))
+        {
+            badV_0 = relaxIsFiniteF_0(mag_1);
+        }
+        else
+        {
+            badV_0 = false;
+        }
+        var agree_0 : f32;
+        if(badV_0)
+        {
+            agree_0 = dot(gRefNormals_0[v_3].xyz, _S26) / mag_1;
+        }
+        else
+        {
+            agree_0 = -1.0f;
+        }
+        var _S27 : bool = !(agree_0 > (gP_0.relaxA_0.y));
+        if(_S27)
+        {
+            var _S28 : u32 = atomicOr(&(gStatusBuf_0[i32(0)]), u32(4));
+        }
+        badV_0 = _S27;
+    }
+    else
+    {
+        badV_0 = false;
+    }
+    var _S29 : bool;
+    if(_S25)
+    {
+        _S29 = true;
+    }
+    else
+    {
+        _S29 = (gP_0.relaxC_0.y) == u32(0);
+    }
+    if(_S29)
+    {
+        var _S30 : bool = relaxCheckDistSample_0(cand_0);
+        if(!_S30)
+        {
+            var _S31 : u32 = atomicOr(&(gStatusBuf_0[i32(0)]), u32(16));
+            badV_0 = true;
+        }
+        else
+        {
+        }
+    }
+    else
+    {
+    }
+    if(badV_0)
+    {
+        badV_0 = (gP_0.relaxC_0.y) != u32(0);
+    }
+    else
+    {
+        badV_0 = false;
+    }
+    if(badV_0)
+    {
+        badV_0 = ((gP_0.relaxB_0.w) <= 0.25f);
+    }
+    else
+    {
+        badV_0 = false;
+    }
+    if(badV_0)
+    {
+        var _S32 : u32 = atomicOr(&(gVertexState_0[v_3]), u32(256));
+    }
+    return;
+}
+
+@binding(7) @group(0) var<storage, read> gIndices_0 : array<u32>;
+
+fn relaxSampleDistEst_0( pos_2 : vec3<f32>) -> f32
+{
+    var fg_1 : vec4<f32> = relaxSampleField_0(pos_2);
+    var _S23 : f32 = fg_1.w;
+    var _S24 : bool;
+    if(!relaxIsFiniteF_0(_S23))
+    {
+        _S24 = true;
+    }
+    else
+    {
+        _S24 = ((abs(_S23)) >= 9.99999993381581251e+36f);
+    }
+    if(_S24)
+    {
+        return 9.99999968028569247e+37f;
+    }
+    var mag_1 : f32 = length(fg_1.xyz);
+    if(!(mag_1 > 0.0f))
+    {
+        _S24 = true;
+    }
+    else
+    {
+        _S24 = !relaxIsFiniteF_0(mag_1);
+    }
+    if(_S24)
+    {
+        return 9.99999968028569247e+37f;
+    }
+    return abs(_S23) / mag_1;
+}
+
+fn relaxCheckTriSample_0( oldPos_0 : vec3<f32>,  newPos_0 : vec3<f32>) -> bool
+{
+    if((gP_0.relaxC_0.y) == u32(0))
+    {
+        var _S25 : bool = relaxCheckDistSample_0(newPos_0);
+        return _S25;
+    }
+    var dist_1 : f32 = relaxSampleDistEst_0(newPos_0);
+    var _S26 : bool;
+    if(!(dist_1 >= 0.0f))
+    {
+        _S26 = true;
+    }
+    else
+    {
+        _S26 = !relaxIsFiniteF_0(dist_1);
+    }
+    if(_S26)
+    {
+        _S26 = true;
+    }
+    else
+    {
+        _S26 = (dist_1 >= 9.99999993381581251e+36f);
+    }
+    if(_S26)
+    {
+        relaxRecordMetric_0(u32(6), dist_1);
+        return false;
+    }
+    if((dist_1 <= (gP_0.relaxA_0.w)))
+    {
+        relaxRecordMetric_0(u32(6), dist_1);
+        return true;
+    }
+    var oldDist_0 : f32 = relaxSampleDistEst_0(oldPos_0);
+    if(relaxIsFiniteF_0(oldDist_0))
+    {
+        _S26 = (oldDist_0 < 9.99999993381581251e+36f);
+    }
+    else
+    {
+        _S26 = false;
+    }
+    if(_S26)
+    {
+        _S26 = (dist_1 <= (max(gP_0.relaxA_0.w, oldDist_0 * 1.0199999809265137f + 0.0099999997764825821f * gP_0.fieldInfo_0.x)));
+    }
+    else
+    {
+        _S26 = false;
+    }
+    if(_S26)
+    {
+        relaxRecordMetric_0(u32(6), dist_1);
+        return true;
+    }
+    relaxRecordMetric_0(u32(6), dist_1);
     return false;
 }
 
-@compute @workgroup_size(64)
-fn relaxValidateVerts(@builtin(global_invocation_id) g:vec3<u32>){
-    let v=linear(g);if(v>=p.counts.x){return;}
-    let cand=loadPosB(v);let inp=loadPosA(v);
-    if(!isFinite3(cand)){atomicOr(&statusBuf[0],1u);return;}
-    let disp=length(cand-inp);
-    recordMetric(7u,disp);
-    let st=atomicLoad(&vertexState[v]);let frozen=(st>>8u)&1u;let cls=st&3u;
-    if(!isFiniteF(disp)||disp>normals[v].w||(frozen!=0u&&disp!=0.)){atomicOr(&statusBuf[0],2u);}
-    var badV=false;
-    if(disp>0.){
-        let fg=sampleField(cand);let mag=length(fg.xyz);
-        let agree=select(-1.,dot(refNormals[v].xyz,fg.xyz)/mag,mag>0.&&isFiniteF(mag));
-        if(!(agree>p.relaxA.y)){atomicOr(&statusBuf[0],4u);badV=true;}
+@compute
+@workgroup_size(64, 1, 1)
+fn relaxValidateTris(@builtin(global_invocation_id) g_2 : vec3<u32>)
+{
+    var t_0 : u32 = relaxLinear_0(g_2);
+    if((t_0 >= (gP_0.counts_0.y)))
+    {
+        return;
     }
-    if(disp>0.||p.relaxC.y==0u){if(!checkDistSample(cand)){atomicOr(&statusBuf[0],16u);badV=true;}}
-    if(badV&&p.relaxC.y!=0u&&p.relaxB.w<=0.25){atomicOr(&vertexState[v],256u);}
+    var _S27 : u32 = u32(3) * t_0;
+    var ia_0 : u32 = gIndices_0[_S27];
+    var ib_0 : u32 = gIndices_0[_S27 + u32(1)];
+    var ic_0 : u32 = gIndices_0[_S27 + u32(2)];
+    var oa_0 : vec3<f32> = relaxLoadPosA_0(ia_0);
+    var ob_0 : vec3<f32> = relaxLoadPosA_0(ib_0);
+    var oc_0 : vec3<f32> = relaxLoadPosA_0(ic_0);
+    var ca_0 : vec3<f32> = relaxLoadPosB_0(ia_0);
+    var cb_0 : vec3<f32> = relaxLoadPosB_0(ib_0);
+    var cc_0 : vec3<f32> = relaxLoadPosB_0(ic_0);
+    var badTri_0 : bool;
+    if((gP_0.relaxC_0.y) != u32(0))
+    {
+        badTri_0 = (ca_0.x) == (oa_0.x);
+    }
+    else
+    {
+        badTri_0 = false;
+    }
+    if(badTri_0)
+    {
+        badTri_0 = (ca_0.y) == (oa_0.y);
+    }
+    else
+    {
+        badTri_0 = false;
+    }
+    if(badTri_0)
+    {
+        badTri_0 = (ca_0.z) == (oa_0.z);
+    }
+    else
+    {
+        badTri_0 = false;
+    }
+    if(badTri_0)
+    {
+        badTri_0 = (cb_0.x) == (ob_0.x);
+    }
+    else
+    {
+        badTri_0 = false;
+    }
+    if(badTri_0)
+    {
+        badTri_0 = (cb_0.y) == (ob_0.y);
+    }
+    else
+    {
+        badTri_0 = false;
+    }
+    if(badTri_0)
+    {
+        badTri_0 = (cb_0.z) == (ob_0.z);
+    }
+    else
+    {
+        badTri_0 = false;
+    }
+    if(badTri_0)
+    {
+        badTri_0 = (cc_0.x) == (oc_0.x);
+    }
+    else
+    {
+        badTri_0 = false;
+    }
+    if(badTri_0)
+    {
+        badTri_0 = (cc_0.y) == (oc_0.y);
+    }
+    else
+    {
+        badTri_0 = false;
+    }
+    if(badTri_0)
+    {
+        badTri_0 = (cc_0.z) == (oc_0.z);
+    }
+    else
+    {
+        badTri_0 = false;
+    }
+    if(badTri_0)
+    {
+        return;
+    }
+    var n_0 : vec3<f32> = cross(ob_0 - oa_0, oc_0 - oa_0);
+    var m_1 : vec3<f32> = cross(cb_0 - ca_0, cc_0 - ca_0);
+    var oldA2_0 : f32 = dot(n_0, n_0);
+    var newA2_0 : f32 = dot(m_1, m_1);
+    var minA2_0 : f32 = oldA2_0 * gP_0.relaxB_0.y * gP_0.relaxB_0.y;
+    if(!(oldA2_0 > 0.0f))
+    {
+        badTri_0 = true;
+    }
+    else
+    {
+        badTri_0 = !(newA2_0 > minA2_0);
+    }
+    if(badTri_0)
+    {
+        badTri_0 = true;
+    }
+    else
+    {
+        badTri_0 = !((dot(n_0, m_1)) > 0.0f);
+    }
+    if(badTri_0)
+    {
+        var _S28 : u32 = atomicOr(&(gStatusBuf_0[i32(0)]), u32(8));
+        if((gP_0.relaxC_0.y) != u32(0))
+        {
+            badTri_0 = ((gP_0.relaxB_0.w) <= 0.25f);
+        }
+        else
+        {
+            badTri_0 = false;
+        }
+    }
+    else
+    {
+        badTri_0 = false;
+    }
+    var _S29 : vec3<f32> = oa_0 + ob_0;
+    var _S30 : vec3<f32> = vec3<f32>(0.5f);
+    var _S31 : vec3<f32> = ca_0 + cb_0;
+    var _S32 : bool = relaxCheckTriSample_0(_S29 * _S30, _S31 * _S30);
+    var _S33 : bool = !_S32;
+    var _S34 : bool = relaxCheckTriSample_0((ob_0 + oc_0) * _S30, (cb_0 + cc_0) * _S30);
+    var badDist_0 : bool;
+    if(!_S34)
+    {
+        badDist_0 = true;
+    }
+    else
+    {
+        badDist_0 = _S33;
+    }
+    var _S35 : bool = relaxCheckTriSample_0((oc_0 + oa_0) * _S30, (cc_0 + ca_0) * _S30);
+    if(!_S35)
+    {
+        badDist_0 = true;
+    }
+    var _S36 : vec3<f32> = vec3<f32>(3.0f);
+    var _S37 : bool = relaxCheckTriSample_0((_S29 + oc_0) / _S36, (_S31 + cc_0) / _S36);
+    if(!_S37)
+    {
+        badDist_0 = true;
+    }
+    if(badDist_0)
+    {
+        var _S38 : u32 = atomicOr(&(gStatusBuf_0[i32(0)]), u32(16));
+        if((gP_0.relaxC_0.y) != u32(0))
+        {
+            badTri_0 = true;
+        }
+    }
+    if(badTri_0)
+    {
+        var _S39 : u32 = atomicOr(&(gVertexState_0[ia_0]), u32(256));
+        var _S40 : u32 = atomicOr(&(gVertexState_0[ib_0]), u32(256));
+        var _S41 : u32 = atomicOr(&(gVertexState_0[ic_0]), u32(256));
+    }
+    return;
 }
-
-@compute @workgroup_size(64)
-fn relaxValidateTris(@builtin(global_invocation_id) g:vec3<u32>){
-    let t=linear(g);if(t>=p.counts.y){return;}
-    let ia=indices[3u*t];let ib=indices[3u*t+1u];let ic=indices[3u*t+2u];
-    let oa=loadPosA(ia);let ob=loadPosA(ib);let oc=loadPosA(ic);
-    let ca=loadPosB(ia);let cb=loadPosB(ib);let cc=loadPosB(ic);
-    if(p.relaxC.y!=0u&&all(ca==oa)&&all(cb==ob)&&all(cc==oc)){return;}
-    let n=cross(ob-oa,oc-oa);let m=cross(cb-ca,cc-ca);
-    let oldA2=dot(n,n);let newA2=dot(m,m);
-    let minA2=oldA2*p.relaxB.y*p.relaxB.y;
-    var badTri=false;
-    if(!(oldA2>0.)||!(newA2>minA2)||!(dot(n,m)>0.)){atomicOr(&statusBuf[0],8u);if(p.relaxC.y!=0u&&p.relaxB.w<=0.25){badTri=true;}}
-    var badDist=false;
-    if(!checkTriSample((oa+ob)*.5,(ca+cb)*.5)){badDist=true;}
-    if(!checkTriSample((ob+oc)*.5,(cb+cc)*.5)){badDist=true;}
-    if(!checkTriSample((oc+oa)*.5,(cc+ca)*.5)){badDist=true;}
-    if(!checkTriSample((oa+ob+oc)/3.,(ca+cb+cc)/3.)){badDist=true;}
-    if(badDist){atomicOr(&statusBuf[0],16u);if(p.relaxC.y!=0u){badTri=true;}}
-    if(badTri){atomicOr(&vertexState[ia],256u);atomicOr(&vertexState[ib],256u);atomicOr(&vertexState[ic],256u);}
-}
+// END GENERATED SLANG WGSL (unite-relax)
 </script>
 <script id="frame-fast-patch-wgsl" type="text/plain">
 // === COMMON ===

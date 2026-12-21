@@ -798,7 +798,8 @@ public:
     using GpuSplinePatchFn = std::function<bool(const SplineCageData&, const SplinePatchOptions&, CanonicalMesh&)>;
     // Synchronous editor commands may evaluate the scene before the render loop.
     // Use the same host evaluator for both paths, including after scene.clear().
-    GpuSplinePatchFn hostPatchEvaluator;
+    GpuSplinePatchFn      hostPatchEvaluator;
+    cad::UniteGpuBackend* hostUniteEvaluator = nullptr;
     using CloneMeshFn      = std::function<u32(u32 srcMeshIndex)>;
     using AppendMeshFn     = std::function<u32(CanonicalMesh&& mesh)>;
     void setCloneMeshCallback(CloneMeshFn fn) { cloneMeshFn_ = std::move(fn); }
