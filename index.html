@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-4JdwLhDlZ7GZqC9HsxuYJaP+y11zi+HNgeFWAbIPRyc=">
-<meta name="frame-version" content="2026 21 dec 17:45">
+<meta name="frame-wasm" content="sha256-g5JFLZZA6i6QqMFD/1rZdN4OCuYBPtn3VPCy4C6S2Ew=">
+<meta name="frame-version" content="2026 21 dec 18:55">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -25252,40 +25252,7 @@ const FrameMorphMath = (() => {
 
 
   function anchor(p, center, preferred = []) {
-    const ids = [...new Set([...preferred, ...Object.keys(p)])]
-      .filter((id) => p[id])
-      .sort((a, b) => norm(sub(p[a], center)) - norm(sub(p[b], center)));
-    if (!ids.length) throw Error("Morph needs control points");
-    const a = ids[0],
-      b = ids.find((i) => norm(sub(p[i], p[a])) > 1e-8) || a,
-      c =
-        ids.find((i) => norm(cross(sub(p[b], p[a]), sub(p[i], p[a]))) > 1e-8) ||
-        b,
-      d = ids.find(
-        (i) =>
-          Math.abs(
-            dot(sub(p[i], p[a]), cross(sub(p[b], p[a]), sub(p[c], p[a]))),
-          ) > 1e-8,
-      );
-    const basis = [a, b, c, ...(d ? [d] : [])],
-      v = basis.slice(1).map((i) => sub(p[i], p[a])),
-      rhs = sub(center, p[a]);
-    const coeff = solve(
-      v.map((x) => v.map((y) => dot(x, y))),
-      v.map((x) => dot(x, rhs)),
-    );
-    if (coeff)
-      return {
-        ids: basis,
-        w: [1 - coeff.reduce((s, x) => s + x, 0), ...coeff],
-      };
-    const len = norm(sub(p[b], p[a]));
-    if (len > 1e-8) {
-      const k = dot(rhs, sub(p[b], p[a])) / (len * len);
-      const residual = sub(rhs, mul(sub(p[b], p[a]), k));
-      return { ids: [a, b], w: [1 - k, k], offset: mul(residual, 1 / len) };
-    }
-    return { ids: [a], w: [1], offset: rhs };
+    return globalThis.frameWasm.morphAnchor(p, center, preferred);
   }
   function anchorPoint(a, p) {
     let out = [0, 0, 0];
@@ -25303,24 +25270,7 @@ const FrameMorphMath = (() => {
     return out;
   }
   function frame(p, center, excluded = [], allIds = null) {
-    const ids =
-        allIds ||
-        Object.keys(p).filter(
-          (id) => !id.startsWith("h:") && !id.startsWith("f:"),
-        ),
-      excludedSet = excluded instanceof Set ? excluded : new Set(excluded),
-      outside = ids.filter((id) => !excludedSet.has(id)),
-      pool = outside.length >= 3 ? outside : ids;
-    const sorted = pool
-        .slice()
-        .sort((a, b) => norm(sub(p[a], center)) - norm(sub(p[b], center))),
-      a = sorted[0],
-      b = sorted.find((id) => norm(sub(p[id], p[a])) > 1e-7) || a,
-      c =
-        sorted.find(
-          (id) => norm(cross(sub(p[b], p[a]), sub(p[id], p[a]))) > 1e-7,
-        ) || b;
-    return { anchor: anchor(p, center), axes: [a, b, c] };
+    return globalThis.frameWasm.morphFrame(p, center, excluded, allIds);
   }
   function basis(f, p) {
     const [a, b, c] = f.axes.map((id) => p[id]);
@@ -25340,471 +25290,26 @@ const FrameMorphMath = (() => {
   const toLocal = (v, b) => [dot(v, b.x), dot(v, b.y), dot(v, b.z)],
     toWorld = (v, b) =>
       add(add(mul(b.x, v[0]), mul(b.y, v[1])), mul(b.z, v[2]));
-  function region(p, ids, transform, allIds = null) {
-    ids = [...new Set(ids)].filter((id) => p[id]);
-    if (!ids.length) throw Error("Empty Morph selection");
-    const center = transform.center || p[ids[0]],
-      f = frame(p, center, ids, allIds),
-      b = basis(f, p),
-      axis = toLocal(transform.axis || [0, 0, 1], b);
-    return {
-      ids,
-      frame: f,
-      ...(transform.referenceFrame ? { referenceFrame: true } : {}),
-      r: quat(axis, transform.angle || 0),
-      t: mul(toLocal(transform.position || [0, 0, 0], b), 1 / b.length),
-      s: (transform.scale || [1, 1, 1]).slice(),
-    };
-  }
-  function interpolate(m, q) {
-    const exact = m.keys.find((k) => Math.abs(k.q - q) < 1e-12);
-    if (exact) return exact.regions;
-    const keys = m.keys.slice().sort((a, b) => a.q - b.q);
-    if (!keys.length) return [];
-    let a = keys[0],
-      b = keys.at(-1);
-    for (let i = 0; i < keys.length - 1; i++)
-      if (q >= keys[i].q && q <= keys[i + 1].q) {
-        a = keys[i];
-        b = keys[i + 1];
-        break;
-      }
-    if (q <= keys[0].q) a = b = keys[0];
-    if (q >= keys.at(-1).q) a = b = keys.at(-1);
-    let t = a === b ? 0 : (q - a.q) / (b.q - a.q);
-    if (m.interpolation === "Spline") {
-      const u = t,
-        span = b.q - a.q,
-        sa = a.slopeOut ?? 1,
-        sb = b.slopeIn ?? 1;
-      t =
-        -2 * u * u * u +
-        3 * u * u +
-        (u * u * u - 2 * u * u + u) * sa +
-        (u * u * u - u * u) * sb;
-    }
-    const map = new Map();
-
-
-    for (const [side, key] of [
-      ["a", a],
-      ["b", b],
-    ]) {
-      const counts = new Map();
-      for (const r of key.regions || []) {
-        const support = r._key || r.ids.join("|"),
-          occurrence = counts.get(support) || 0;
-        counts.set(support, occurrence + 1);
-        const k = frameValueKey([support, occurrence]);
-        if (!map.has(k)) map.set(k, {});
-        map.get(k)[side] = r;
-      }
-    }
-    return [...map.values()].map((pair) => {
-      const x = pair.a || ident(),
-        y = pair.b || ident(),
-        source = pair.a || pair.b;
-      return {
-        ...source,
-        r: slerp(x.r, y.r, t),
-        t: mix(x.t, y.t, t),
-        s: mix(x.s, y.s, t),
-        linear: m.interpolation === "Linear" ? { a: x, b: y, t } : null,
-      };
-    });
-  }
-  function applyRegion(out, ref, r) {
-    const b = basis(r.frame, r.referenceFrame ? ref : out),
-      ox = b.o[0], oy = b.o[1], oz = b.o[2],
-      bx = b.x, by = b.y, bz = b.z,
-      worldOp = (op) => {
-        const c0 = toWorld(rotate([op.s[0], 0, 0], op.r), b),
-          c1 = toWorld(rotate([0, op.s[1], 0], op.r), b),
-          c2 = toWorld(rotate([0, 0, op.s[2]], op.r), b),
-          tr = toWorld(mul(op.t, b.length), b);
-        return {
-          m: [
-            c0[0] * bx[0] + c1[0] * by[0] + c2[0] * bz[0], c0[0] * bx[1] + c1[0] * by[1] + c2[0] * bz[1], c0[0] * bx[2] + c1[0] * by[2] + c2[0] * bz[2],
-            c0[1] * bx[0] + c1[1] * by[0] + c2[1] * bz[0], c0[1] * bx[1] + c1[1] * by[1] + c2[1] * bz[1], c0[1] * bx[2] + c1[1] * by[2] + c2[1] * bz[2],
-            c0[2] * bx[0] + c1[2] * by[0] + c2[2] * bz[0], c0[2] * bx[1] + c1[2] * by[1] + c2[2] * bz[1], c0[2] * bx[2] + c1[2] * by[2] + c2[2] * bz[2],
-          ],
-          t: [ox + tr[0], oy + tr[1], oz + tr[2]],
-        };
-      };
-    let m, t;
-    if (r.linear) {
-      const a = worldOp(r.linear.a), c = worldOp(r.linear.b), u = r.linear.t, v = 1 - u;
-      m = a.m.map((x, i) => x * v + c.m[i] * u);
-      t = [a.t[0] * v + c.t[0] * u, a.t[1] * v + c.t[1] * u, a.t[2] * v + c.t[2] * u];
-    } else ({ m, t } = worldOp(r));
-    const [m0, m1, m2, m3, m4, m5, m6, m7, m8] = m, [tx, ty, tz] = t;
-    for (const id of r.ids) {
-      const q = out[id];
-      if (!q) continue;
-      const dx = q[0] - ox, dy = q[1] - oy, dz = q[2] - oz;
-      out[id] = [tx + m0 * dx + m1 * dy + m2 * dz, ty + m3 * dx + m4 * dy + m5 * dz, tz + m6 * dx + m7 * dy + m8 * dz];
-    }
+  function region(p, ids, transform = {}, allIds = null) {
+    return globalThis.frameWasm.morphRegion(p, ids, transform, allIds);
   }
   function evaluate(tag, values = null) {
-    let p = referencePoints.get(tag.reference);
-    if (!p) {
-      p = points(tag.reference);
-      referencePoints.set(tag.reference, p);
-    }
-    const out = tag._points
-      ? Object.fromEntries(tag._points.map((id) => [id, p[id]]))
-      : { ...p };
-    for (let i = 0; i < tag.morphs.length; i++) {
-      const m = tag.morphs[i],
-        q = values ? values[i] : m.value;
-      if (m.nativeCurves && typeof frameMorphEvaluateNative === "function")
-        frameMorphEvaluateNative(tag, m, q, out, p);
-      else if (m.directDeltas && m.deltas?.length) {
-        if (Math.abs(q) > 1e-12) {
-          for (let j = 0; j < m.deltas.length; j++) {
-            const row = m.deltas[j], id = row[0], d = row[1], cur = out[id];
-            if (cur) out[id] = [cur[0] + d[0] * q, cur[1] + d[1] * q, cur[2] + d[2] * q];
-          }
-        }
-      }
-      else for (const r of interpolate(m, q)) applyRegion(out, p, r);
-    }
-    return out;
+    return globalThis.frameWasm.morphEvaluate(tag, values);
   }
   function fit(p, target, ids) {
-    const mean = (pts) =>
-        mul(
-          pts.reduce((s, x) => add(s, x), [0, 0, 0]),
-          1 / pts.length,
-        ),
-      a = mean(ids.map((i) => p[i])),
-      b = mean(ids.map((i) => target[i])),
-      S = Array.from({ length: 3 }, () => [0, 0, 0]);
-    for (const id of ids) {
-      const x = sub(p[id], a),
-        y = sub(target[id], b);
-      for (let i = 0; i < 3; i++)
-        for (let j = 0; j < 3; j++) S[i][j] += x[i] * y[j];
-    }
-    const [[xx, xy, xz], [yx, yy, yz], [zx, zy, zz]] = S,
-      N = [
-        [xx + yy + zz, yz - zy, zx - xz, xy - yx],
-        [yz - zy, xx - yy - zz, xy + yx, zx + xz],
-        [zx - xz, xy + yx, -xx + yy - zz, yz + zy],
-        [xy - yx, zx + xz, yz + zy, -xx - yy + zz],
-      ],
-      V = Array.from({ length: 4 }, (_, i) =>
-        Array.from({ length: 4 }, (_, j) => +(i === j)),
-      );
-    for (let k = 0; k < 48; k++) {
-      let u = 0,
-        v = 1;
-      for (let i = 0; i < 4; i++)
-        for (let j = i + 1; j < 4; j++)
-          if (Math.abs(N[i][j]) > Math.abs(N[u][v])) {
-            u = i;
-            v = j;
-          }
-      if (Math.abs(N[u][v]) < 1e-12) break;
-      const t = 0.5 * Math.atan2(2 * N[u][v], N[v][v] - N[u][u]),
-        c = Math.cos(t),
-        s = Math.sin(t);
-      for (let i = 0; i < 4; i++) {
-        const x = N[i][u],
-          y = N[i][v];
-        N[i][u] = c * x - s * y;
-        N[i][v] = s * x + c * y;
-        const va = V[i][u],
-          vb = V[i][v];
-        V[i][u] = c * va - s * vb;
-        V[i][v] = s * va + c * vb;
-      }
-      for (let i = 0; i < 4; i++) {
-        const x = N[u][i],
-          y = N[v][i];
-        N[u][i] = c * x - s * y;
-        N[v][i] = s * x + c * y;
-      }
-    }
-    let k = 0;
-    for (let i = 1; i < 4; i++) if (N[i][i] > N[k][k]) k = i;
-    const q = [V[1][k], V[2][k], V[3][k], V[0][k]];
-    let error = 0;
-    for (const id of ids) {
-      const d = norm(sub(add(b, rotate(sub(p[id], a), q)), target[id]));
-      if (d > error) error = d;
-    }
-    return { center: a, rotation: q, translation: sub(b, a), error };
+    return globalThis.frameWasm.morphFit(p, target, ids);
   }
-  function capture(tag, target, q, m) {
-    const ref = points(tag.reference),
-      allIds = Object.keys(ref).filter((id) => !id.startsWith("h:") && !id.startsWith("f:"));
-    let maxNorm = 1e-7;
-    for (const pt of Object.values(ref)) {
-      const d = norm(pt);
-      if (d > maxNorm) maxNorm = d;
-    }
-    const eps = maxNorm * 1e-7,
-      moved = Object.keys(ref).filter(
-        (id) => target[id] && norm(sub(ref[id], target[id])) > eps,
-      ),
-      a = adjacency(tag.reference),
-      todo = new Set(moved),
-      regions = [];
-    while (todo.size) {
-      const first = todo.values().next().value,
-        ids = [first];
-      todo.delete(first);
-      for (let i = 0; i < ids.length; i++)
-        for (const next of a.get(ids[i]) || [])
-          if (todo.delete(next)) ids.push(next);
-      const f = fit(ref, target, ids);
-      if (f.error < eps * 5) {
-        const r = region(ref, ids, {
-            center: f.center,
-            position: f.translation,
-          }, allIds),
-          b = basis(r.frame, ref),
-          axis = toLocal(f.rotation.slice(0, 3), b);
-        r.r = [...axis, f.rotation[3]];
-        regions.push(r);
-      } else {
-        for (const id of ids) {
-          const r = region(ref, [id], {
-            center: ref[id],
-            position: sub(target[id], ref[id]),
-          }, allIds);
-          r.referenceFrame = true;
-          regions.push(r);
-        }
-      }
-    }
-    return { q, regions };
+  function capture(tag, target, q) {
+    return globalThis.frameWasm.morphCapture(tag.reference, target, q);
   }
   function adapt(tag, next) {
+    const adaptedKeys = globalThis.frameWasm.morphAdapt(tag, next);
     tag.morphs = clone(tag.morphs);
-    const old = points(tag.reference),
-      fresh = points(next),
-      adj = adjacency(next),
-      newIds = Object.keys(fresh).filter((id) => !old[id]);
-    if (!Object.keys(fresh).length) {
-      for (const m of tag.morphs) for (const k of m.keys) k.regions = [];
-      tag.reference = clone(next);
-      return;
-    }
-    for (const m of tag.morphs)
-      for (const k of m.keys)
-        for (const r of k.regions || []) {
-          const original = new Set(r.ids);
-          for (const id of newIds) {
-            const visited = new Set([id]),
-              queue = [id],
-              ns = [];
-            for (let i = 0; i < queue.length && i < 32; i++)
-              for (const n of adj.get(queue[i]) || [])
-                if (!visited.has(n)) {
-                  visited.add(n);
-                  if (old[n]) ns.push(n);
-                  else queue.push(n);
-                }
-            if (ns.length && ns.every((i) => original.has(i))) r.ids.push(id);
-          }
-          r.ids = r.ids.filter((id) => fresh[id]);
-          if (
-            r.frame.axes.some((id) => !fresh[id]) ||
-            r.frame.anchor.ids.some((id) => !fresh[id])
-          ) {
-            const bOld = basis(r.frame, old),
-              center = anchorPoint(r.frame.anchor, old);
-            r.frame = frame(fresh, center, r.ids);
-            const bNew = basis(r.frame, fresh);
-            r.r = [...toLocal(toWorld(r.r.slice(0, 3), bOld), bNew), r.r[3]];
-            r.t = mul(toLocal(toWorld(mul(r.t, bOld.length), bOld), bNew), 1 / bNew.length);
-          }
-        }
-    for (const m of tag.morphs)
-      for (const k of m.keys) k.regions = k.regions.filter((r) => r.ids.length);
+    for (let i = 0; i < tag.morphs.length; i++) tag.morphs[i].keys = adaptedKeys[i] || [];
     tag.reference = clone(next);
   }
-
-
-  function inverseSubset(tag, targets) {
-    const needed = new Set(targets.map((t) => t.id)),
-      reach = reachable(tag.reference, [...needed]),
-      morphs = new Array(tag.morphs.length),
-      indices = [];
-    for (let i = tag.morphs.length - 1; i >= 0; i--) {
-      const m = tag.morphs[i],
-        regions = m.keys.flatMap((k) => k.regions || []);
-      for (const g of m.transformGroups || [])
-        if (g.ids.some((id) => needed.has(id)))
-          for (const id of [...g.frame.axes, ...g.frame.anchor.ids])
-            needed.add(id);
-      if (m.nativeCurves) {
-        if (regions.some((r) => r.ids.some((id) => needed.has(id))))
-          indices.push(i);
-        morphs[i] = { ...m, _nativeSource: m._nativeSource || m };
-        continue;
-      }
-      let grew = true;
-      while (grew) {
-        grew = false;
-        for (const r of regions)
-          if (r.ids.some((id) => needed.has(id))) {
-            for (const id of [...r.frame.axes, ...r.frame.anchor.ids])
-              if (!needed.has(id)) {
-                needed.add(id);
-                grew = true;
-              }
-          }
-      }
-      const keys = m.keys.map((k) => ({
-        ...k,
-        regions: (k.regions || [])
-          .filter((r) => r.ids.some((id) => needed.has(id)))
-          .map((r) => ({
-            ...r,
-            _key: r.ids.join("|"),
-            ids: r.ids.filter((id) => needed.has(id)),
-          })),
-      }));
-      if (
-        keys.some((k) =>
-          k.regions.some((r) => r.ids.some((id) => reach.has(id))),
-        )
-      )
-        indices.push(i);
-      morphs[i] = { ...m, keys };
-    }
-    return {
-      tag: { ...tag, morphs, _points: [...needed] },
-      indices: indices.reverse(),
-    };
-  }
   function inverse(tag, targets, options = {}) {
-    const subset = inverseSubset(tag, targets),
-      indices = subset.indices,
-      initial = tag.morphs.map((m) => m.value),
-      values = initial.slice(),
-      evaluate = (q) => {
-        const p = evaluatePoints(q);
-        return targets.flatMap((t) =>
-          mul(sub(p[t.id] || t.position, t.position), t.weight ?? 1),
-        );
-      },
-      evaluatePoints = (q) => FrameMorphMath.evaluate(subset.tag, q);
-    if (!indices.length)
-      return {
-        values,
-        iterations: 0,
-        error: Math.hypot(...evaluate(values)),
-        converged: false,
-        active: 0,
-      };
-    let residual = evaluate(values),
-      cost = dot(residual, residual),
-      iterations = 0;
-    const tolerance = options.tolerance ?? 0.05,
-      damping = options.damping ?? 1e-5;
-    for (
-      ;
-      iterations < (options.iterations ?? 32) && Math.sqrt(cost) > tolerance;
-      iterations++
-    ) {
-      const columns = indices.map((i) => {
-          const qs = values.slice(),
-            step = 1e-4 * Math.max(1, tag.morphs[i].max - tag.morphs[i].min);
-          qs[i] += step;
-          return mul(sub(evaluate(qs), residual), 1 / step);
-        }),
-        lambda = Math.max(
-          damping,
-          Math.max(...columns.map((c) => dot(c, c))) * 0.0001,
-        ),
-        A = columns.map((a, i) =>
-          columns.map((b, j) => dot(a, b) + (i === j ? lambda : 0)),
-        ),
-        rhs = columns.map(
-          (c, k) =>
-            -dot(c, residual) -
-            damping * (values[indices[k]] - initial[indices[k]]),
-        ),
-        step = solve(A, rhs);
-      if (!step) break;
-      const stepScale = Math.min(
-        1,
-        0.25 / Math.max(1e-9, ...step.map((v,j)=>Math.abs(v)/Math.max(1e-9,tag.morphs[indices[j]].max-tag.morphs[indices[j]].min))),
-      );
-      let accepted = false;
-      for (let alpha = 1; alpha >= 1 / 128; alpha /= 2) {
-        const next = values.slice();
-        indices.forEach(
-          (i, j) =>
-            (next[i] = Math.max(
-              tag.morphs[i].min,
-              Math.min(
-                tag.morphs[i].max,
-                next[i] + alpha * step[j] * stepScale,
-              ),
-            )),
-        );
-        const r = evaluate(next),
-          c = dot(r, r);
-        if (c < cost - 1e-12) {
-          values.splice(0, values.length, ...next);
-          residual = r;
-          cost = c;
-          accepted = true;
-          break;
-        }
-      }
-      if (!accepted) break;
-    }
-    return {
-      values,
-      iterations,
-      error: Math.sqrt(cost),
-      converged: Math.sqrt(cost) <= tolerance,
-      active: indices.length,
-    };
-  }
-  const localInverse = inverse;
-  function robustInverse(tag, targets, options = {}) {
-    const first = localInverse(tag, targets, options),
-      tolerance = options.tolerance ?? 0.05;
-    if (
-      first.error <= tolerance ||
-      first.active === 0 ||
-      options.restart === false
-    )
-      return first;
-
-
-    const original = tag.morphs.map((m) => m.value),
-      active = inverseSubset(tag, targets)
-        .indices.map((i) => ({ m: tag.morphs[i], i }))
-        .reverse()
-        .slice(0, 4);
-    let best = first;
-    for (const { m, i } of active)
-      for (const sign of [1, -1]) {
-        const seeded = { ...tag, morphs: tag.morphs.map((x) => ({ ...x, ...(x.nativeCurves?{_nativeSource:x._nativeSource||x}:{}) })) };
-        seeded.morphs[i].value = Math.max(
-          m.min,
-          Math.min(m.max, original[i] + sign * (m.max - m.min) * 0.1),
-        );
-        const result = localInverse(seeded, targets, options),
-          distance = (r) =>
-            r.values.reduce((s, q, j) => s + (q - original[j]) ** 2, 0);
-        if (
-          result.error < best.error - 1e-6 ||
-          (result.error <= tolerance &&
-            best.error <= tolerance &&
-            distance(result) < distance(best))
-        )
-          best = result;
-      }
-    return { ...best, restarts: active.length * 2 };
+    return globalThis.frameWasm.morphInverse(tag, targets, options);
   }
   return {
     add,
@@ -25834,7 +25339,7 @@ const FrameMorphMath = (() => {
     evaluate,
     capture,
     adapt,
-    inverse: robustInverse,
+    inverse,
     fit,
   };
 })();
@@ -25865,42 +25370,7 @@ function frameMorphFieldPut(data, path, value) {
 function frameMorphPoseTracks(tag, m) {
   const cached = frameMorphCurveCache.get(m);
   if (cached?.keys === m.keys && cached.meta === m.curveMeta && cached.reference === tag.reference) return cached.tracks;
-  const tracks = new Map(), poses = new Map(), span = m.max - m.min;
-  const fields = frameMorphDataFields(tag.reference);
-  for (const key of m.keys) poses.set(Math.round((key.q - m.min) / span * 100), frameMorphDataFields(frameMorphPoseData(tag, m, key.q)));
-  for (const [path, base] of fields) {
-    const t = { kind: 'vector3', dimensions: 3, base: base.slice(), min: null, max: null, keys: new Map() };
-    const metadata = m.curveMeta?.[path], metaMap = metadata ? new Map(metadata) : null;
-    for (const f of metaMap ? metaMap.keys() : poses.keys()) {
-      let values = poses.get(f);
-      if (!values) { values = frameMorphDataFields(frameMorphPoseData(tag, m, m.min + f / 100 * span)); poses.set(f, values); }
-      const meta = metaMap?.get(f);
-      t.keys.set(f, { v: (values.get(path) || base).slice(), axes: [0, 1, 2], interp: 'soft', modes: ['soft', 'soft', 'soft'], auto: [false, false, false], ...structuredClone(meta || {}) });
-    }
-
-
-
-
-    const frames = [...t.keys.keys()].sort((a,b)=>a-b);
-    for (let i=0;i<frames.length;i++) {
-      const f=frames[i], k=t.keys.get(f), a=frames[i-1], b=frames[i+1];
-      const slope=base.map((_,axis)=>a!==undefined&&b!==undefined?(t.keys.get(b).v[axis]-t.keys.get(a).v[axis])/(b-a):0);
-      const tin=(f-(a??f))/3, tout=((b??f)-f)/3;
-      k.tin??=[tin,tin,tin]; k.tout??=[tout,tout,tout];
-      k.hin??=slope.map(v=>-v*tin); k.hout??=slope.map(v=>v*tout);
-    }
-    tracks.set(path, t);
-  }
-  const animated=new Set([...tracks].filter(([,t])=>t.keys.size).map(([path])=>path)),affected=new Set();
-  for(const id of Object.keys(tag.reference.vertices))if(animated.has('point:'+id))affected.add(id);
-  for (const [id, s] of Object.entries(tag.reference.segments || {}))
-    for (const side of ['ha', 'hb'])
-    if (animated.has('handle:' + id + ':' + side) || animated.has('point:' + s[side === 'ha' ? 'a' : 'b']))
-    affected.add('h:' + id + ':' + side);
-  for (const [id, free] of Object.entries(tag.reference.freeHandles || {}))
-    for (const side of ['in', 'out'])
-    if (free[side] && (animated.has('handle:free:' + id + ':' + side) || animated.has('point:' + id)))
-    affected.add('f:' + id + ':' + side);
+  const { tracks, affected } = globalThis.frameWasm.morphPoseTracks(tag.reference, m);
   frameMorphCurveCache.set(m, { keys: m.keys, meta: m.curveMeta, reference: tag.reference, tracks, affected });
   return tracks;
 }
@@ -25908,40 +25378,6 @@ function frameMorphSamplePose(tag, tracks, f) {
   const data = structuredClone(tag.reference);
   for (const [path, t] of tracks) frameMorphFieldPut(data, path, frameSampleRaw(t, f) ?? t.base);
   return data;
-}
-function frameMorphEvaluateNative(tag, m, q, out, reference) {
-  const tracks=frameMorphPoseTracks(tag,m._nativeSource||m),f=(q-m.min)/(m.max-m.min)*100,cache=new Map();
-  const field=(path)=>{if(cache.has(path))return cache.get(path);const t=tracks.get(path),v=t&&(frameSampleRaw(t,f)??t.base);cache.set(path,v);return v;};
-  const pointCache=new Map(),point=(id)=>{
-    if(pointCache.has(id))return pointCache.get(id);
-    let p;
-    if(id.startsWith('h:')){
-      const end=id.lastIndexOf(':'),sid=id.slice(2,end),side=id.slice(end+1),s=tag.reference.segments[sid];
-      p=s&&FrameMorphMath.add(field('point:'+s[side==='ha'?'a':'b']),field('handle:'+sid+':'+side));
-    }else if(id.startsWith('f:')){
-      const end=id.lastIndexOf(':'),vid=id.slice(2,end),side=id.slice(end+1);
-      p=FrameMorphMath.add(field('point:'+vid),field('handle:free:'+vid+':'+side));
-    }else p=field('point:'+id);
-    pointCache.set(id,p);return p;
-  };
-  const transformed=new Set();
-
-
-  for(const group of m.transformGroups||[]){
-    if(!group.ids.some(id=>out[id]))continue;
-    const ids=[...group.frame.axes,...group.frame.anchor.ids],posed=Object.fromEntries(ids.map(id=>[id,point(id)]));
-    const a=FrameMorphMath.basis(group.frame,reference),b=FrameMorphMath.basis(group.frame,posed);
-    const warp=p=>FrameMorphMath.add(b.o,FrameMorphMath.toWorld(FrameMorphMath.toLocal(FrameMorphMath.sub(p,a.o),a),b));
-    for(const id of group.ids)if(out[id]&&reference[id]){
-      const p=point(id);if(!p)continue;
-      out[id]=FrameMorphMath.add(warp(out[id]),FrameMorphMath.sub(p,warp(reference[id])));transformed.add(id);
-    }
-  }
-  for(const id of frameMorphCurveCache.get(m._nativeSource||m).affected){
-    if(!out[id])continue;
-    if(!reference[id]||transformed.has(id))continue;
-    const p=point(id);if(p)out[id]=out[id].map((v,a)=>v+p[a]-reference[id][a]);
-  }
 }
 
 const FrameMorph=(()=>{
@@ -26689,38 +26125,19 @@ const FrameMorph=(()=>{
   async function adaptPolygon(n, before, raw) {
     const t = tagOf(n);
     if (!t || !before) return;
-    const old = before.model.reference, positions = raw.vertices, indices = raw.indices,
-      ids = [], vertices = {}, segments = {}, coordinates = new Map(), used = new Set();
-    for (const [id, p] of Object.entries(old.vertices)) {
-      const key = p.map(v => Number(v.toPrecision(12))).join(',');
-      if (!coordinates.has(key)) coordinates.set(key, id);
-    }
-    for (let i = 0; i < positions.length / 3; i++) {
-      const point = Array.from(positions.subarray(i * 3, i * 3 + 3)), key =
-        point.map(v => Number(v.toPrecision(12))).join(',');
-      let id = before.ids.length === positions.length / 3 ? before.ids[i] : coordinates.get(key);
-      if (!id) {
-        id = 'p' + i;
-        while (used.has(id) || old.vertices[id]) id += 'n';
+    const res = globalThis.frameWasm.morphAdaptPolygon(before.model, before.ids, raw.vertices, raw.indices);
+    t.poses = before.model.morphs.map((p, i) => {
+      const a = res.morphs[i];
+      if (a?.directDeltas) {
+        return { id: p.id, name: p.name, min: p.min, max: p.max, interpolation: 'Linear', nativeCurves: false, deltas: a.deltas };
       }
-      used.add(id);
-      ids.push(id);
-      vertices[id] = point;
-    }
-    for (let i = 0; i < indices.length; i += 3)
-      for (let k = 0; k < 3; k++) {
-      const a = ids[indices[i + k]], b = ids[indices[i + (k + 1) % 3]], key = [a, b].sort().join(':');
-      if (a !== b && !segments[key])
-        segments[key] = { id: key, a, b, ha: [0, 0, 0], hb: [0, 0, 0] };
-    }
-    M.adapt(before.model, { vertices, segments, freeHandles: {} });
-    t.poses = before.model.morphs.map(p => {
-        const out = { ...p, deltas: [] };
-        delete out._nativeSource;
-        delete out.value;
-        return out;
-      });
-    t.vertexIds = ids;
+      const out = { ...p, keys: a?.keys || [], deltas: [] };
+      delete out._nativeSource;
+      delete out.value;
+      delete out.directDeltas;
+      return out;
+    });
+    t.vertexIds = res.vertexIds;
     if (!frameUITransaction) FrameAuthorData.changed();
     for (const p of t.poses) frameMorphCurveCache.delete(p);
     applied.delete(t);
@@ -32959,7 +32376,8 @@ const FrameWasmCore=(()=>{
     splineAuthorOps: 0,
     normalMapOps: 0,
     uniteOps: 0,
-    booleanOps: 0
+    booleanOps: 0,
+    morphOps: 0
   };
   let compiled=null,instance=null,ex=null,mem=null,compileMs=0,loadError=null,readyPromise=null;
   let physRawPtr=0,physPtr=0,physCap=0,viewBuf=null,memF64=null,memF32=null,memI32=null,memU32=null,memDV=null;
@@ -34660,7 +34078,177 @@ const FrameWasmCore=(()=>{
     }
   }
   function warmup(){readyPromise??=init();return readyPromise;}
+  function createMorphWasmHelpers(td,te){
+    function Writer(cap=4096){
+      let buf=new Uint8Array(cap),d=new DataView(buf.buffer),o=0;
+      const grow=n=>{if(o+n<=buf.byteLength)return;let nc=buf.byteLength*2;while(nc<o+n)nc*=2;const nb=new Uint8Array(nc);nb.set(buf.subarray(0,o));buf=nb;d=new DataView(buf.buffer);};
+      return {
+        tag(s){grow(4);for(let i=0;i<4;i++)buf[o++]=s.charCodeAt(i);},
+        u8(v){grow(1);buf[o++]=v&0xff;},
+        u16(v){grow(2);d.setUint16(o,v&0xffff,true);o+=2;},
+        u32(v){grow(4);d.setUint32(o,v>>>0,true);o+=4;},
+        i32(v){grow(4);d.setInt32(o,v|0,true);o+=4;},
+        f32(v){grow(4);d.setFloat32(o,+v,true);o+=4;},
+        f64(v){grow(8);d.setFloat64(o,+v,true);o+=8;},
+        v3(p){grow(24);d.setFloat64(o,+(p?.[0]??0),true);d.setFloat64(o+8,+(p?.[1]??0),true);d.setFloat64(o+16,+(p?.[2]??0),true);o+=24;},
+        str(s){const b=te.encode(String(s??''));grow(4+b.byteLength);d.setUint32(o,b.byteLength>>>0,true);o+=4;if(b.byteLength){buf.set(b,o);o+=b.byteLength;}},
+        strList(arr){const list=arr?(Array.isArray(arr)?arr:[...arr]):[];this.u32(list.length);for(let i=0;i<list.length;i++)this.str(list[i]);},
+        finish(){return buf.subarray(0,o);}
+      };
+    }
+    function Reader(bytes){
+      const d=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);let o=0;
+      return {
+        expectTag(s){if(o+4>bytes.byteLength)throw Error('Truncated morph WASM response');for(let i=0;i<4;i++)if(bytes[o+i]!==s.charCodeAt(i))throw Error('Invalid morph WASM tag');o+=4;},
+        u8(){return bytes[o++];},
+        u32(){const v=d.getUint32(o,true);o+=4;return v;},
+        i32(){const v=d.getInt32(o,true);o+=4;return v;},
+        f64(){const v=d.getFloat64(o,true);o+=8;return v;},
+        v3(){const x=d.getFloat64(o,true),y=d.getFloat64(o+8,true),z=d.getFloat64(o+16,true);o+=24;return [x,y,z];},
+        str(){const n=this.u32();const s=n?td.decode(bytes.subarray(o,o+n)):'';o+=n;return s;},
+        strList(){const n=this.u32(),a=new Array(n);for(let i=0;i<n;i++)a[i]=this.str();return a;}
+      };
+    }
+    function wPointMap(w,p){const e=[];if(p)for(const [id,pt]of Object.entries(p))if(pt&&pt.length>=3)e.push([id,pt]);w.u32(e.length);for(const [id,pt]of e){w.str(id);w.v3(pt);}}
+    function rPointMap(r){const n=r.u32(),out={};for(let i=0;i<n;i++){const id=r.str();out[id]=r.v3();}return out;}
+    function wRef(w,ref){
+      const vs=Object.entries(ref?.vertices||{});w.u32(vs.length);for(const [id,p]of vs){w.str(id);w.v3(p);}
+      const ss=Object.entries(ref?.segments||{});w.u32(ss.length);for(const [id,s]of ss){w.str(id);w.str(s?.a??'');w.str(s?.b??'');w.v3(s?.ha||[0,0,0]);w.v3(s?.hb||[0,0,0]);}
+      const fs=Object.entries(ref?.freeHandles||{});w.u32(fs.length);for(const [vid,fh]of fs){w.str(vid);const fl=(fh?.in?1:0)|(fh?.out?2:0);w.u8(fl);if(fl&1)w.v3(fh.in);if(fl&2)w.v3(fh.out);}
+    }
+    function rRef(r){
+      const vertices={},vc=r.u32();for(let i=0;i<vc;i++){const id=r.str();vertices[id]=r.v3();}
+      const segments={},sc=r.u32();for(let i=0;i<sc;i++){const id=r.str(),a=r.str(),b=r.str(),ha=r.v3(),hb=r.v3();segments[id]={id,a,b,ha,hb};}
+      const freeHandles={},fc=r.u32();for(let i=0;i<fc;i++){const vid=r.str(),fl=r.u8(),fh={};if(fl&1)fh.in=r.v3();if(fl&2)fh.out=r.v3();freeHandles[vid]=fh;}
+      return {vertices,segments,freeHandles};
+    }
+    function wAnchor(w,a){const ids=a?.ids||[],ws=a?.w||[];w.u32(ids.length);for(let i=0;i<ids.length;i++)w.str(ids[i]);for(let i=0;i<ids.length;i++)w.f64(ws[i]??0);const h=!!a?.offset;w.u8(h?1:0);if(h)w.v3(a.offset);}
+    function rAnchor(r){const n=r.u32(),ids=new Array(n),w=new Array(n);for(let i=0;i<n;i++)ids[i]=r.str();for(let i=0;i<n;i++)w[i]=r.f64();return r.u8()?{ids,w,offset:r.v3()}:{ids,w};}
+    function wFrame(w,f){wAnchor(w,f?.anchor);const ax=f?.axes||['','',''];w.str(ax[0]??'');w.str(ax[1]??'');w.str(ax[2]??'');}
+    function rFrame(r){return {anchor:rAnchor(r),axes:[r.str(),r.str(),r.str()]};}
+    function wRegion(w,rg){w.strList(rg?.ids||[]);w.str(rg?._key||'');wFrame(w,rg?.frame);w.u8(rg?.referenceFrame?1:0);const rot=rg?.r||[0,0,0,1];w.f64(rot[0]??0);w.f64(rot[1]??0);w.f64(rot[2]??0);w.f64(rot[3]??1);w.v3(rg?.t||[0,0,0]);w.v3(rg?.s||[1,1,1]);}
+    function rRegion(r){const ids=r.strList();r.str();const frame=rFrame(r),rf=r.u8()!==0,rot=[r.f64(),r.f64(),r.f64(),r.f64()],t=r.v3(),s=r.v3();return rf?{ids,frame,referenceFrame:true,r:rot,t,s}:{ids,frame,r:rot,t,s};}
+    function wKey(w,k){w.f64(k?.q??0);const hi=k?.slopeIn!==undefined&&Number.isFinite(+k.slopeIn),ho=k?.slopeOut!==undefined&&Number.isFinite(+k.slopeOut);w.u8((hi?1:0)|(ho?2:0));if(hi)w.f64(k.slopeIn);if(ho)w.f64(k.slopeOut);const rs=k?.regions||[];w.u32(rs.length);for(const rg of rs)wRegion(w,rg);}
+    function rKey(r){const q=r.f64(),fl=r.u8(),out={q};if(fl&1)out.slopeIn=r.f64();if(fl&2)out.slopeOut=r.f64();const rc=r.u32();out.regions=new Array(rc);for(let i=0;i<rc;i++)out.regions[i]=rRegion(r);return out;}
+    function wOpt3(w,arr){let m=0;const v=[0,0,0];for(let a=0;a<3;a++){const x=arr[a];if(x!==null&&x!==undefined&&Number.isFinite(+x)){m|=(1<<a);v[a]=+x;}}w.u8(m);w.f64(v[0]);w.f64(v[1]);w.f64(v[2]);}
+    function wCurveKeyMeta(w,f,fd){
+      w.i32(Math.round(f));
+      const hAx=Array.isArray(fd?.axes),hI=fd?.interp!==undefined,iS=fd?.interp!=='hard',hM=Array.isArray(fd?.modes),hAu=Array.isArray(fd?.auto);
+      const hTi=Array.isArray(fd?.tin),hTo=Array.isArray(fd?.tout),hHi=Array.isArray(fd?.hin),hHo=Array.isArray(fd?.hout);
+      const fl=(hAx?1:0)|(hI?2:0)|(iS?4:0)|(hM?8:0)|(fd?.modes?.[0]!=='hard'?16:0)|(fd?.modes?.[1]!=='hard'?32:0)|(fd?.modes?.[2]!=='hard'?64:0)|
+        (hAu?128:0)|(fd?.auto?.[0]?256:0)|(fd?.auto?.[1]?512:0)|(fd?.auto?.[2]?1024:0)|(hTi?2048:0)|(hTo?4096:0)|(hHi?8192:0)|(hHo?16384:0);
+      w.u16(fl);
+      if(hAx){w.u8(fd.axes.length);for(const ax of fd.axes)w.u8(ax&0xff);}
+      if(hTi)wOpt3(w,fd.tin);if(hTo)wOpt3(w,fd.tout);if(hHi)wOpt3(w,fd.hin);if(hHo)wOpt3(w,fd.hout);
+    }
+    function wChannel(w,m){
+      const ns=m?._nativeSource,curveMeta=m?.curveMeta??ns?.curveMeta,tgs=(m?.transformGroups??ns?.transformGroups)||[];
+      const keys=m?.keys?.length?m.keys:(m?.nativeCurves&&ns?.keys?ns.keys:(m?.keys||[]));
+      w.str(m?.id||'');w.str(m?.name||'');w.f64(m?.min??0);w.f64(m?.max??1);w.f64(m?.value??0);
+      w.u8(m?.interpolation==='Linear'?0:m?.interpolation==='Spline'?2:1);
+      w.u8((m?.nativeCurves?1:0)|(m?.directDeltas?2:0));
+      const ds=m?.deltas||[];w.u32(ds.length);for(const row of ds){w.str(row[0]);w.v3(row[1]);}
+      w.u32(keys.length);for(const k of keys)wKey(w,k);
+      const cm=Object.entries(curveMeta||{});w.u32(cm.length);
+      for(const [path,rows]of cm){w.str(path);const arr=Array.isArray(rows)?rows:[];w.u32(arr.length);for(const row of arr)wCurveKeyMeta(w,row[0],row[1]||{});}
+      w.u32(tgs.length);for(const g of tgs){w.strList(g.ids||[]);wFrame(w,g.frame);}
+    }
+    function wModel(w,tag){wRef(w,tag?.reference);const ms=tag?.morphs||[];w.u32(ms.length);for(const m of ms)wChannel(w,m);const hs=Array.isArray(tag?._points);w.u8(hs?1:0);if(hs)w.strList(tag._points);}
+    function callBytes(ex,alloc,takeBytes,fn,payload){const p=alloc(payload);try{return takeBytes(fn(p,payload.byteLength>>>0));}finally{ex.frame_wasm_free(p);}}
+    const ID16=[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1];
+    return {
+      morphAnchor(ex,alloc,takeBytes,p,center,preferred=[]){const w=Writer();w.tag('MRAN');wPointMap(w,p);w.v3(center);w.strList(preferred);const r=Reader(callBytes(ex,alloc,takeBytes,ex.frame_wasm_morph_anchor,w.finish()));r.expectTag('MRAO');return rAnchor(r);},
+      morphFrame(ex,alloc,takeBytes,p,center,excluded=[],allIds=null){const w=Writer();w.tag('MRFR');wPointMap(w,p);w.v3(center);w.strList(excluded);w.u8(allIds?1:0);if(allIds)w.strList(allIds);const r=Reader(callBytes(ex,alloc,takeBytes,ex.frame_wasm_morph_frame,w.finish()));r.expectTag('MRFO');return rFrame(r);},
+      morphRegion(ex,alloc,takeBytes,p,ids,tr={},allIds=null){const w=Writer();w.tag('MRRG');wPointMap(w,p);w.strList(ids);w.u8((tr?.center?1:0)|(tr?.referenceFrame?2:0));w.v3(tr?.center||[0,0,0]);w.v3(tr?.axis||[0,0,1]);w.f64(tr?.angle??0);w.v3(tr?.position||[0,0,0]);w.v3(tr?.scale||[1,1,1]);w.u8(allIds?1:0);if(allIds)w.strList(allIds);const r=Reader(callBytes(ex,alloc,takeBytes,ex.frame_wasm_morph_region,w.finish()));r.expectTag('MRRO');return rRegion(r);},
+      morphFit(ex,alloc,takeBytes,p,target,ids){const w=Writer();w.tag('MRFT');wPointMap(w,p);wPointMap(w,target);w.strList(ids);const r=Reader(callBytes(ex,alloc,takeBytes,ex.frame_wasm_morph_fit,w.finish()));r.expectTag('MRF1');return {center:r.v3(),rotation:[r.f64(),r.f64(),r.f64(),r.f64()],translation:r.v3(),error:r.f64()};},
+      morphCapture(ex,alloc,takeBytes,ref,target,q){const w=Writer();w.tag('MRCP');wRef(w,ref);wPointMap(w,target);w.f64(q);const r=Reader(callBytes(ex,alloc,takeBytes,ex.frame_wasm_morph_capture,w.finish()));r.expectTag('MRCO');return rKey(r);},
+      morphAdapt(ex,alloc,takeBytes,model,next){const w=Writer();w.tag('MRAD');wModel(w,model);wRef(w,next);const r=Reader(callBytes(ex,alloc,takeBytes,ex.frame_wasm_morph_adapt,w.finish()));r.expectTag('MRDO');const mc=r.u32(),out=new Array(mc);for(let i=0;i<mc;i++){const kc=r.u32(),ks=new Array(kc);for(let j=0;j<kc;j++)ks[j]=rKey(r);out[i]=ks;}return out;},
+      morphAdaptPolygon(ex,alloc,takeBytes,beforeModel,beforeIds,positions,indices){
+        const w=Writer();w.tag('MRAP');wModel(w,beforeModel);w.strList(beforeIds||[]);
+        const payload=w.finish(),posArr=positions instanceof Float32Array?positions:Float32Array.from(positions||[]),idxArr=indices instanceof Uint32Array?indices:Uint32Array.from(indices||[]);
+        const pIn=alloc(payload),pPos=posArr.byteLength?alloc(posArr):0,pIdx=idxArr.byteLength?alloc(idxArr):0;
+        let bytes;
+        try{bytes=takeBytes(ex.frame_wasm_morph_adapt_polygon(pIn,payload.byteLength>>>0,pPos,(posArr.length/3)>>>0,pIdx,idxArr.length>>>0));}
+        finally{ex.frame_wasm_free(pIn);if(pPos)ex.frame_wasm_free(pPos);if(pIdx)ex.frame_wasm_free(pIdx);}
+        const r=Reader(bytes);r.expectTag('MRPO');
+        const vertexIds=r.strList(),nextReference=rRef(r),mc=r.u32(),morphs=new Array(mc);
+        for(let i=0;i<mc;i++){
+          const directDeltas=r.u8()!==0,dc=r.u32(),deltas=new Array(dc);
+          for(let j=0;j<dc;j++)deltas[j]=[r.str(),r.v3()];
+          const kc=r.u32(),keys=new Array(kc);
+          for(let j=0;j<kc;j++)keys[j]=rKey(r);
+          morphs[i]={directDeltas,deltas,keys};
+        }
+        return {vertexIds,nextReference,morphs};
+      },
+      morphEvaluate(ex,alloc,takeBytes,model,values=null){const w=Writer();w.tag('MREV');wModel(w,model);const hv=values!==null&&values!==undefined;w.u8(hv?1:0);if(hv){w.u32(values.length);for(let i=0;i<values.length;i++)w.f64(values[i]);}const r=Reader(callBytes(ex,alloc,takeBytes,ex.frame_wasm_morph_evaluate,w.finish()));r.expectTag('MREO');return rPointMap(r);},
+      morphInverse(ex,alloc,takeBytes,model,targets,options={}){
+        const w=Writer();w.tag('MRIN');wModel(w,model);const ts=targets||[];w.u32(ts.length);
+        for(const t of ts){w.str(t.id);w.v3(t.position);w.f64(t.weight??1);}
+        w.f64(options.tolerance??0.05);w.f64(options.damping??1e-5);w.u32((options.iterations??32)>>>0);w.u8(options.restart===false?0:1);
+        const r=Reader(callBytes(ex,alloc,takeBytes,ex.frame_wasm_morph_inverse,w.finish()));r.expectTag('MRIO');
+        const vc=r.u32(),values=new Array(vc);for(let i=0;i<vc;i++)values[i]=r.f64();
+        const iterations=r.u32(),error=r.f64(),converged=r.u8()!==0,active=r.u32(),hr=r.u8()!==0,restarts=r.u32();
+        return hr?{values,iterations,error,converged,active,restarts}:{values,iterations,error,converged,active};
+      },
+      morphPoseTracks(ex,alloc,takeBytes,ref,ch){
+        const w=Writer();w.tag('MRPT');wRef(w,ref);wChannel(w,ch);
+        const r=Reader(callBytes(ex,alloc,takeBytes,ex.frame_wasm_morph_pose_tracks,w.finish()));r.expectTag('MRTO');
+        const tc=r.u32(),tracks=new Map(),rdOpt3=()=>{const m=r.u8(),a=r.f64(),b=r.f64(),c=r.f64();return [(m&1)?a:null,(m&2)?b:null,(m&4)?c:null];};
+        for(let i=0;i<tc;i++){
+          const path=r.str(),base=r.v3(),kc=r.u32(),keys=new Map();
+          for(let j=0;j<kc;j++){
+            const frame=r.i32(),v=r.v3(),ac=r.u8(),axes=new Array(ac);for(let a=0;a<ac;a++)axes[a]=r.u8();
+            const fl=r.u8(),tin=rdOpt3(),tout=rdOpt3(),hin=rdOpt3(),hout=rdOpt3();
+            keys.set(frame,{v,axes,interp:(fl&1)?'soft':'hard',modes:[(fl&2)?'soft':'hard',(fl&4)?'soft':'hard',(fl&8)?'soft':'hard'],auto:[!!(fl&16),!!(fl&32),!!(fl&64)],tin,tout,hin,hout});
+          }
+          tracks.set(path,{kind:'vector3',dimensions:3,base,min:null,max:null,keys});
+        }
+        return {tracks,affected:new Set(r.strList())};
+      },
+      morphBakeSkeleton(ex,alloc,takeBytes,input){
+        const w=Writer(8192);w.tag('MRSK');w.f64(input?.units??1000);
+        const nodes=input?.nodes||[];w.u32(nodes.length);
+        for(const nd of nodes){
+          w.i32(nd?.parent??-1);const hm=!!(nd?.matrix&&nd.matrix.length===16);w.u8(hm?1:0);
+          w.v3(nd?.t||[0,0,0]);const rot=nd?.r||[0,0,0,1];w.f64(rot[0]??0);w.f64(rot[1]??0);w.f64(rot[2]??0);w.f64(rot[3]??1);w.v3(nd?.s||[1,1,1]);
+          if(hm)for(let k=0;k<16;k++)w.f64(nd.matrix[k]);
+        }
+        const skin=input?.skin||{},joints=skin.joints||[],ibms=skin.inverseBindMatrices||[];
+        w.u32(joints.length);for(let i=0;i<joints.length;i++)w.i32(joints[i]);
+        w.u32(ibms.length);for(let i=0;i<ibms.length;i++){const m=ibms[i]||ID16;for(let k=0;k<16;k++)w.f64(m[k]);}
+        const anim=input?.animation||null;w.u8(anim?1:0);
+        if(anim){
+          const sps=anim.samplers||[];w.u32(sps.length);
+          for(const sp of sps){
+            if(!sp){w.u8(0);w.u32(3);w.u32(0);w.u32(0);continue;}
+            w.u8(sp.interpolation==='STEP'?1:sp.interpolation==='CUBICSPLINE'?2:0);w.u32((sp.comps??3)>>>0);
+            const ts=sp.times||[],vs=sp.values||[];
+            w.u32(ts.length);for(let j=0;j<ts.length;j++)w.f64(ts[j]);
+            w.u32(vs.length);for(let j=0;j<vs.length;j++)w.f64(vs[j]);
+          }
+          const chs=(anim.channels||[]).filter(c=>c&&(c.path==='translation'||c.path==='rotation'||c.path==='scale'));
+          w.u32(chs.length);for(const ch of chs){w.i32(ch.node??-1);w.i32(ch.sampler??-1);w.u8(ch.path==='rotation'?1:ch.path==='scale'?2:0);}
+        }
+        w.i32(input?.meshNodeIndex??-1);
+        const ss=input?.sourceSkin,svc=ss?.positions?Math.floor(ss.positions.length/3):0;
+        w.u8(svc>0?1:0);
+        if(svc>0){w.u32(svc);for(let i=0;i<svc*3;i++)w.f32(ss.positions[i]);for(let i=0;i<svc*4;i++)w.u16(ss.joints[i]??0);for(let i=0;i<svc*4;i++)w.f32(ss.weights[i]??0);}
+        w.u8(input?.isSpline?1:0);
+        const tIds=input?.targetVertexIds||[],tPts=input?.targetPositions||[],tvc=Math.min(tIds.length,tPts.length);
+        w.u32(tvc);for(let i=0;i<tvc;i++){w.str(tIds[i]);w.v3(tPts[i]);}
+        const tSegs=input?.targetSegments||[];w.u32(tSegs.length);
+        for(const sg of tSegs){w.str(sg.id);w.u32(sg.aIdx>>>0);w.u32(sg.bIdx>>>0);w.v3(sg.ha||[0,0,0]);w.v3(sg.hb||[0,0,0]);}
+        const st=input?.sampleTimes||[];w.u32(st.length);for(let i=0;i<st.length;i++)w.f64(st[i]);
+        const r=Reader(callBytes(ex,alloc,takeBytes,ex.frame_wasm_morph_bake_skeleton,w.finish()));r.expectTag('MRSO');
+        const pc=r.u32(),poses=new Array(pc);
+        for(let i=0;i<pc;i++){const dc=r.u32(),ds=new Array(dc);for(let j=0;j<dc;j++)ds[j]=[r.str(),r.v3()];poses[i]=ds;}
+        return poses;
+      }
+    };
+  }
   const spHelpers=createSplineWasmHelpers(td,te);
+  const morphHelpers=createMorphWasmHelpers(td,te);
   let mainAffine=null;
   const api=Object.freeze({
     MODULE_PATH,
@@ -35530,7 +35118,18 @@ const FrameWasmCore=(()=>{
     splineOutlineFree(h){requireReady();return spHelpers.splineOutlineFree(ex,h);},
     splineOutlineApply(data,segmentIds,options={}){requireReady();stats.splineOutlines++;return spHelpers.splineOutlineApply(ex,mem,lastErr,allocCopy,takeBytes,data,segmentIds,options);},
     surfaceDistribute(positions,indices,count,seed){requireReady();stats.surfaceOps++;return spHelpers.surfaceDistribute(ex,mem,lastErr,allocCopy,takeBytes,positions,indices,count,seed);},
-    surfaceRecognize(positions,indices,options={}){requireReady();stats.surfaceRecognitions++;return spHelpers.surfaceRecognize(ex,mem,lastErr,allocCopy,takeBytes,positions,indices,options);}
+    surfaceRecognize(positions,indices,options={}){requireReady();stats.surfaceRecognitions++;return spHelpers.surfaceRecognize(ex,mem,lastErr,allocCopy,takeBytes,positions,indices,options);},
+    morphAnchor(p,center,preferred=[]){requireReady();stats.morphOps++;return morphHelpers.morphAnchor(ex,allocCopy,takeBytes,p,center,preferred);},
+    morphFrame(p,center,excluded=[],allIds=null){requireReady();stats.morphOps++;return morphHelpers.morphFrame(ex,allocCopy,takeBytes,p,center,excluded,allIds);},
+    morphRegion(p,ids,transform={},allIds=null){requireReady();stats.morphOps++;return morphHelpers.morphRegion(ex,allocCopy,takeBytes,p,ids,transform,allIds);},
+    morphFit(p,target,ids){requireReady();stats.morphOps++;return morphHelpers.morphFit(ex,allocCopy,takeBytes,p,target,ids);},
+    morphCapture(reference,target,q){requireReady();stats.morphOps++;return morphHelpers.morphCapture(ex,allocCopy,takeBytes,reference,target,q);},
+    morphAdapt(model,next){requireReady();stats.morphOps++;return morphHelpers.morphAdapt(ex,allocCopy,takeBytes,model,next);},
+    morphAdaptPolygon(beforeModel,beforeIds,positions,indices){requireReady();stats.morphOps++;return morphHelpers.morphAdaptPolygon(ex,allocCopy,takeBytes,beforeModel,beforeIds,positions,indices);},
+    morphEvaluate(model,values=null){requireReady();stats.morphOps++;return morphHelpers.morphEvaluate(ex,allocCopy,takeBytes,model,values);},
+    morphInverse(model,targets,options={}){requireReady();stats.morphOps++;return morphHelpers.morphInverse(ex,allocCopy,takeBytes,model,targets,options);},
+    morphPoseTracks(reference,channel){requireReady();stats.morphOps++;return morphHelpers.morphPoseTracks(ex,allocCopy,takeBytes,reference,channel);},
+    morphBakeSkeleton(input){requireReady();stats.morphOps++;return morphHelpers.morphBakeSkeleton(ex,allocCopy,takeBytes,input);}
   });
   globalThis.frameWasm=api;
   warmup().catch(()=>{}); // start() awaits the same promise and reports initialization errors.
@@ -71509,159 +71108,7 @@ return splinePipelinePromise;
         checkpoint(before);frameSyncEngineVisibility();await settle();return {object:describe(n),tag:copy(t),...result?{result}:{}};
       });
 
-      // Skeletal animation evaluator & Morph Tag re-baker (glTF/GLB & spline/polygon targets)
-      function polarRotation3x3(m){
-        // Higham Newton-Schulz polar decomposition for upper-left 3x3 of column-major mat4
-        let r00=m[0],r10=m[1],r20=m[2],r01=m[4],r11=m[5],r21=m[6],r02=m[8],r12=m[9],r22=m[10];
-        let det=r00*(r11*r22-r12*r21)-r01*(r10*r22-r12*r20)+r02*(r10*r21-r11*r20);
-        if(!Number.isFinite(det)||Math.abs(det)<1e-10)return [1,0,0,0,1,0,0,0,1];
-        if(det<0){r00=-r00;r10=-r10;r20=-r20;r01=-r01;r11=-r11;r21=-r21;r02=-r02;r12=-r12;r22=-r22;}
-        for(let it=0;it<6;it++){
-          const c00=r11*r22-r12*r21,c01=r12*r20-r10*r22,c02=r10*r21-r11*r20;
-          const c10=r02*r21-r01*r22,c11=r00*r22-r02*r20,c12=r01*r20-r00*r21;
-          const c20=r01*r12-r02*r11,c21=r02*r10-r00*r12,c22=r00*r11-r01*r10;
-          const d=r00*c00+r01*c01+r02*c02;
-          if(!Number.isFinite(d)||Math.abs(d)<1e-12)break;
-          const inv=0.5/d;
-          // R_next = 0.5 * (R + inv(R)^T) -> inv(R)^T has entries cofactor(R) / det(R)
-          r00=0.5*r00+c00*inv;r01=0.5*r01+c01*inv;r02=0.5*r02+c02*inv;
-          r10=0.5*r10+c10*inv;r11=0.5*r11+c11*inv;r12=0.5*r12+c12*inv;
-          r20=0.5*r20+c20*inv;r21=0.5*r21+c21*inv;r22=0.5*r22+c22*inv;
-        }
-        return [r00,r10,r20,r01,r11,r21,r02,r12,r22]; // column-major 3x3
-      }
-      function quatSlerp(a,b,t){
-        let ax=a[0],ay=a[1],az=a[2],aw=a[3],bx=b[0],by=b[1],bz=b[2],bw=b[3];
-        let cos=ax*bx+ay*by+az*bz+aw*bw;
-        if(cos<0){cos=-cos;bx=-bx;by=-by;bz=-bz;bw=-bw;}
-        let s0,s1;
-        if(1-cos>1e-5){const th=Math.acos(Math.min(1,cos)),sn=Math.sin(th);s0=Math.sin((1-t)*th)/sn;s1=Math.sin(t*th)/sn;}
-        else{s0=1-t;s1=t;}
-        const rx=ax*s0+bx*s1,ry=ay*s0+by*s1,rz=az*s0+bz*s1,rw=aw*s0+bw*s1,l=Math.hypot(rx,ry,rz,rw)||1;
-        return [rx/l,ry/l,rz/l,rw/l];
-      }
-      function sampleGLTFSampler(sp,time,isQuat){
-        const times=sp.times,vals=sp.values,c=sp.comps,n=times.length;
-        if(!n)return isQuat?[0,0,0,1]:new Array(c).fill(0);
-        const stride=sp.interpolation==='CUBICSPLINE'?c*3:c,valOff=sp.interpolation==='CUBICSPLINE'?c:0;
-        const readAt=i=>Array.from(vals.subarray(i*stride+valOff,i*stride+valOff+c));
-        const norm=v=>{if(!isQuat)return v;const l=Math.hypot(...v)||1;return v.map(x=>x/l);};
-        if(time<=times[0]||n===1)return norm(readAt(0));
-        if(time>=times[n-1])return norm(readAt(n-1));
-        let lo=0,hi=n-1;
-        while(hi-lo>1){const m=(lo+hi)>>1;if(times[m]<=time)lo=m;else hi=m;}
-        if(sp.interpolation==='STEP')return norm(readAt(lo));
-        const dt=Math.max(1e-12,times[hi]-times[lo]),t=(time-times[lo])/dt;
-        if(sp.interpolation==='CUBICSPLINE'){
-          const t2=t*t,t3=t2*t,h00=2*t3-3*t2+1,h10=t3-2*t2+t,h01=-2*t3+3*t2,h11=t3-t2;
-          const out=new Array(c);
-          for(let k=0;k<c;k++){
-            const v0=vals[lo*stride+c+k],b0=vals[lo*stride+2*c+k]*dt;
-            const a1=vals[hi*stride+k]*dt,v1=vals[hi*stride+c+k];
-            out[k]=h00*v0+h10*b0+h01*v1+h11*a1;
-          }
-          return norm(out);
-        }
-        const a=readAt(lo),b=readAt(hi);
-        return isQuat?quatSlerp(a,b,t):a.map((x,k)=>x+(b[k]-x)*t);
-      }
-      function evaluateGLTFSkeleton(skel,animIndex,skinIndex,meshNodeIndex,timeSec){
-        const anim=skel.animations[animIndex],skin=skel.skins[skinIndex],units=skel.units||1000;
-        const nCount=skel.nodes.length;
-        const T=skel.nodes.map(nd=>nd.t.slice()),R=skel.nodes.map(nd=>nd.r.slice()),S=skel.nodes.map(nd=>nd.s.slice()),useMat=skel.nodes.map(nd=>!!nd.matrix);
-        if(anim&&timeSec!==null){
-          for(const ch of anim.channels){
-            if(ch.node<0||ch.node>=nCount)continue;
-            const sp=anim.samplers[ch.sampler];if(!sp)continue;
-            useMat[ch.node]=false;
-            if(ch.path==='translation'){const v=sampleGLTFSampler(sp,timeSec,false);T[ch.node]=[v[0]*units,v[1]*units,v[2]*units];}
-            else if(ch.path==='rotation'){R[ch.node]=sampleGLTFSampler(sp,timeSec,true);}
-            else if(ch.path==='scale'){S[ch.node]=sampleGLTFSampler(sp,timeSec,false);}
-          }
-        }
-        const local=new Array(nCount),world=new Array(nCount),done=new Uint8Array(nCount);
-        for(let i=0;i<nCount;i++){
-          if(useMat[i]&&skel.nodes[i].matrix){local[i]=skel.nodes[i].matrix.slice();continue;}
-          const m=FM.I(),[qx,qy,qz,qw]=R[i],ql=Math.hypot(qx,qy,qz,qw)||1,x=qx/ql,y=qy/ql,z=qz/ql,w=qw/ql,s=S[i],t=T[i];
-          m.set([1-2*(y*y+z*z),2*(x*y+z*w),2*(x*z-y*w)],0);
-          m.set([2*(x*y-z*w),1-2*(x*x+z*z),2*(y*z+x*w)],4);
-          m.set([2*(x*z+y*w),2*(y*z-x*w),1-2*(x*x+y*y)],8);
-          for(let j=0;j<3;j++)for(let k=0;k<3;k++)m[j*4+k]*=s[j];
-          m.set(t,12);local[i]=m;
-        }
-        const computeWorld=i=>{
-          if(done[i])return world[i];done[i]=1;
-          const p=skel.nodes[i].parent;
-          world[i]=p>=0&&p<nCount?FM.mul(computeWorld(p),local[i]):local[i];
-          return world[i];
-        };
-        for(let i=0;i<nCount;i++)computeWorld(i);
-        let invMesh=FM.I();
-        if(meshNodeIndex!=null&&meshNodeIndex>=0&&meshNodeIndex<nCount){
-          const wm=world[meshNodeIndex];
-          if(wm.every(Number.isFinite)&&Math.abs(FM.determinant(wm))>1e-18)invMesh=FM.inv(wm);
-        }
-        const jointMats=skin.joints.map((ni,j)=>{
-          const jw=ni>=0&&ni<nCount?world[ni]:FM.I();
-          const ibm=skin.inverseBindMatrices[j]||FM.I();
-          const jm=FM.mul(invMesh,FM.mul(jw,ibm));
-          return jm.every(Number.isFinite)?jm:FM.I();
-        });
-        return {world,jointMats};
-      }
-      function computeTargetSkinWeights(points3D,skel,skinIndex,sourceRaw){
-        // Transfer weights from glTF skinned mesh (IDW k=4) or compute smooth bone-segment distance weights
-        const count=points3D.length,joints=new Uint16Array(count*4),weights=new Float32Array(count*4);
-        if(sourceRaw?.skinning&&sourceRaw.vertexCount>0){
-          const sv=sourceRaw.vertices,sj=sourceRaw.skinning.joints,sw=sourceRaw.skinning.weights,svc=sourceRaw.vertexCount;
-          for(let i=0;i<count;i++){
-            const px=points3D[i][0],py=points3D[i][1],pz=points3D[i][2];
-            // Exact match fast path or nearest vertex transfer
-            let bestIdx=0,bestD=Infinity;
-            for(let j=0;j<svc;j++){
-              const dx=sv[j*3]-px,dy=sv[j*3+1]-py,dz=sv[j*3+2]-pz,d=dx*dx+dy*dy+dz*dz;
-              if(d<bestD){bestD=d;bestIdx=j;if(d<1e-8)break;}
-            }
-            for(let k=0;k<4;k++){joints[i*4+k]=sj[bestIdx*4+k];weights[i*4+k]=sw[bestIdx*4+k];}
-          }
-          return {joints,weights};
-        }
-        // Fallback: distance-weighted bone skinning from rest joint hierarchy
-        const rest=evaluateGLTFSkeleton(skel,0,skinIndex,null,null);
-        const skin=skel.skins[skinIndex],jCount=skin.joints.length;
-        const jPos=skin.joints.map(ni=>[rest.world[ni][12],rest.world[ni][13],rest.world[ni][14]]);
-        const jParent=skin.joints.map(ni=>skin.joints.indexOf(skel.nodes[ni]?.parent));
-        for(let i=0;i<count;i++){
-          const p=points3D[i],scores=[];
-          for(let j=0;j<jCount;j++){
-            const a=jPos[j],pi=jParent[j];
-            let d2;
-            if(pi>=0){
-              const b=jPos[pi],abx=a[0]-b[0],aby=a[1]-b[1],abz=a[2]-b[2],ab2=abx*abx+aby*aby+abz*abz;
-              const t=ab2>1e-12?Math.max(0,Math.min(1,((p[0]-b[0])*abx+(p[1]-b[1])*aby+(p[2]-b[2])*abz)/ab2)):0;
-              const qx=b[0]+abx*t-p[0],qy=b[1]+aby*t-p[1],qz=b[2]+abz*t-p[2];
-              d2=qx*qx+qy*qy+qz*qz;
-            }else{
-              const dx=a[0]-p[0],dy=a[1]-p[1],dz=a[2]-p[2];d2=dx*dx+dy*dy+dz*dz;
-            }
-            scores.push([j,1/(d2+1e-3)]);
-          }
-          scores.sort((a,b)=>b[1]-a[1]);
-          const top=scores.slice(0,4),sum=top.reduce((s,r)=>s+r[1],0)||1;
-          for(let k=0;k<top.length;k++){joints[i*4+k]=top[k][0];weights[i*4+k]=top[k][1]/sum;}
-        }
-        return {joints,weights};
-      }
-      function blendJointMatrix(jointMats,joints,weights,vi){
-        const out=new Float64Array(16),b=vi*4;
-        for(let k=0;k<4;k++){
-          const w=weights[b+k];if(w<=1e-12)continue;
-          const jm=jointMats[joints[b+k]]||FM.I();
-          for(let m=0;m<16;m++)out[m]+=jm[m]*w;
-        }
-        return out;
-      }
-
+      // Skeletal animation evaluator & Morph Tag re-baker delegated to shared C++23 WASM frame::morph_math::bakeSkeletonPoses.
       const encodeBase64=bytes=>{const parts=[];for(let i=0;i<bytes.length;i+=16384)parts.push(String.fromCharCode(...bytes.subarray(i,i+16384)));return btoa(parts.join(''));};
       function sceneBase64Bytes(value){
         try{
@@ -71749,53 +71196,32 @@ return splinePipelinePromise;
           const pose={id:FrameHash.newId(),name:pname,min:0,max:1,interpolation:'Linear',nativeCurves:false,deltas};
           t.poses.push(pose);t.params[pose.name]=0;bakedPoses.push(pose);
         };
-        if(t.domain==='spline'){
-          const vIds=Object.keys(ref.vertices),vPts=vIds.map(id=>ref.vertices[id]);
-          const sw=computeTargetSkinWeights(vPts,skel,skinIdx,skMesh?.raw);
-          const segEntries=Object.entries(ref.segments);
-          const vIdxMap=new Map(vIds.map((id,i)=>[id,i]));
-          for(let si=0;si<sampleTimes.length;si++){
-            const {jointMats}=evaluateGLTFSkeleton(skel,animIdx,skinIdx,meshNodeIndex,sampleTimes[si]);
-            const newPos=new Array(vIds.length),rotMats=new Array(vIds.length),deltas=[];
-            for(let i=0;i<vIds.length;i++){
-              const bm=blendJointMatrix(jointMats,sw.joints,sw.weights,i),p=vPts[i];
-              const np=[bm[0]*p[0]+bm[4]*p[1]+bm[8]*p[2]+bm[12],bm[1]*p[0]+bm[5]*p[1]+bm[9]*p[2]+bm[13],bm[2]*p[0]+bm[6]*p[1]+bm[10]*p[2]+bm[14]];
-              newPos[i]=np;rotMats[i]=polarRotation3x3(bm);
-              const dx=np[0]-p[0],dy=np[1]-p[1],dz=np[2]-p[2];
-              if(dx*dx+dy*dy+dz*dz>1e-12)deltas.push(['v:'+vIds[i],[dx,dy,dz]]);
-            }
-            for(const [sid,e]of segEntries){
-              const ai=vIdxMap.get(e.a),bi=vIdxMap.get(e.b);if(ai===undefined||bi===undefined)continue;
-              const pa0=vPts[ai],pb0=vPts[bi],pa1=newPos[ai],pb1=newPos[bi];
-              const l0=Math.hypot(pb0[0]-pa0[0],pb0[1]-pa0[1],pb0[2]-pa0[2]);
-              const l1=Math.hypot(pb1[0]-pa1[0],pb1[1]-pa1[1],pb1[2]-pa1[2]);
-              const scaleRatio=l0>1e-8?l1/l0:1;
-              for(const [side,vi,R]of [['ha',ai,rotMats[ai]],['hb',bi,rotMats[bi]]]){
-                const h=e[side];if(!h||h[0]*h[0]+h[1]*h[1]+h[2]*h[2]<=1e-16)continue;
-                const nh=[(R[0]*h[0]+R[3]*h[1]+R[6]*h[2])*scaleRatio,(R[1]*h[0]+R[4]*h[1]+R[7]*h[2])*scaleRatio,(R[2]*h[0]+R[5]*h[1]+R[8]*h[2])*scaleRatio];
-                const dh=[nh[0]-h[0],nh[1]-h[1],nh[2]-h[2]];
-                if(dh[0]*dh[0]+dh[1]*dh[1]+dh[2]*dh[2]>1e-12)deltas.push([side+':'+sid,dh]);
-              }
-            }
-            pushPose(deltas,si);
-          }
-        }else{
-          const vIds=t.vertexIds||Object.keys(ref.vertices),vPts=vIds.map(id=>ref.vertices[id]);
-          const directSkin=skMesh?.raw?.skinning&&skMesh.raw.vertexCount===vIds.length?skMesh.raw.skinning:null;
-          const sw=directSkin||computeTargetSkinWeights(vPts,skel,skinIdx,skMesh?.raw);
-          for(let si=0;si<sampleTimes.length;si++){
-            const {jointMats}=evaluateGLTFSkeleton(skel,animIdx,skinIdx,meshNodeIndex,sampleTimes[si]);
-            const deltas=[];
-            for(let i=0;i<vIds.length;i++){
-              const bm=blendJointMatrix(jointMats,sw.joints,sw.weights,i),p=vPts[i];
-              const dx=bm[0]*p[0]+bm[4]*p[1]+bm[8]*p[2]+bm[12]-p[0];
-              const dy=bm[1]*p[0]+bm[5]*p[1]+bm[9]*p[2]+bm[13]-p[1];
-              const dz=bm[2]*p[0]+bm[6]*p[1]+bm[10]*p[2]+bm[14]-p[2];
-              if(dx*dx+dy*dy+dz*dz>1e-12)deltas.push([vIds[i],[dx,dy,dz]]);
-            }
-            pushPose(deltas,si);
-          }
-        }
+        const isSpline=t.domain==='spline';
+        const vIds=isSpline?Object.keys(ref.vertices):(t.vertexIds||Object.keys(ref.vertices));
+        const vPts=vIds.map(id=>ref.vertices[id]);
+        const vIdxMap=isSpline?new Map(vIds.map((id,i)=>[id,i])):null;
+        const targetSegments=isSpline?Object.entries(ref.segments).flatMap(([sid,e])=>{
+          const ai=vIdxMap.get(e.a),bi=vIdxMap.get(e.b);
+          return ai!==undefined&&bi!==undefined?[{id:sid,aIdx:ai,bIdx:bi,ha:e.ha||[0,0,0],hb:e.hb||[0,0,0]}]:[];
+        }):[];
+        const bakedDeltas=globalThis.frameWasm.morphBakeSkeleton({
+          units:skel.units||1000,
+          nodes:skel.nodes,
+          skin:skel.skins[skinIdx],
+          animation:anim,
+          meshNodeIndex:meshNodeIndex??-1,
+          sourceSkin:skMesh?.raw?.skinning&&skMesh.raw.vertexCount>0?{
+            positions:skMesh.raw.vertices,
+            joints:skMesh.raw.skinning.joints,
+            weights:skMesh.raw.skinning.weights
+          }:null,
+          isSpline,
+          targetVertexIds:vIds,
+          targetPositions:vPts,
+          targetSegments,
+          sampleTimes
+        });
+        for(let si=0;si<bakedDeltas.length;si++)pushPose(bakedDeltas[si],si);
         t.params.mode='Solve';t.active=bakedPoses[0]?.id||t.active;
         FrameMorph.invalidateCache(t);
         const keyFrames=[];

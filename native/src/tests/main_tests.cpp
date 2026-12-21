@@ -15748,6 +15748,191 @@ static void testSharedPwaCore(JobSystem& jobs) {
             CHECK(sBool.ok && sBoolData && sBoolData->cage.segments.size() > 2u,
                   "2D Planar Spline Boolean subtract produces cubic boundary segments");
         }
+
+        // Phase 5a: Unified C++23 frame::morph_math (r248 Arc/Spline/IK, nativeCurves + curveMeta + HASH mm<->m, adapt, skeleton polar bake)
+        {
+            using namespace morph_math;
+            // 1. r248 2-joint finger (distal Arc + root Spline) forward & IK parity
+            MorphModel r248{};
+            r248.reference.vertices = {
+                {"a", {0.0, 0.0, 0.0}}, {"b", {20.0, 0.0, 0.0}}, {"c", {20.0, 10.0, 0.0}},
+                {"d", {40.0, 0.0, 0.0}}, {"e", {40.0, 10.0, 0.0}},
+            };
+            r248.reference.segments = {
+                {"ab", "a", "b", {0,0,0}, {0,0,0}},
+                {"bc", "b", "c", {0,0,0}, {0,0,0}},
+                {"bd", "b", "d", {0,0,0}, {0,0,0}},
+                {"ce", "c", "e", {0,0,0}, {0,0,0}},
+                {"de", "d", "e", {0,0,0}, {0,0,0}},
+            };
+            const PointMap refPts = extractPoints(r248.reference);
+            const std::vector<std::string> distalIds{"d", "e", "h:bd:hb", "h:ce:hb", "h:de:ha", "h:de:hb"};
+            std::vector<std::string> allPtIds;
+            for (const auto& id : refPts.ids) allPtIds.push_back(id);
+
+            auto makeRotRegion = [&](const std::vector<std::string>& ids, Vec3d center, f64 deg) {
+                MorphRegion rg{};
+                RegionTransformInput tr{};
+                tr.hasCenter = true; tr.center = center; tr.axis = {0.0, 0.0, 1.0}; tr.angleDeg = deg;
+                std::string err;
+                CHECK(buildRegion(refPts, ids, tr, {}, rg, &err), "Phase 5a buildRegion succeeded");
+                return rg;
+            };
+
+            MorphChannel distal{};
+            distal.id = "distal"; distal.minVal = -1.0; distal.maxVal = 1.0; distal.interpolation = InterpKind::Arc;
+            distal.keys = {
+                {-1.0, false, 1.0, false, 1.0, {makeRotRegion(distalIds, {20.0, 0.0, 0.0}, -65.0)}},
+                { 0.0, false, 1.0, false, 1.0, {}},
+                { 1.0, false, 1.0, false, 1.0, {makeRotRegion(distalIds, {20.0, 0.0, 0.0},  65.0)}},
+            };
+            MorphChannel rootCh{};
+            rootCh.id = "root"; rootCh.minVal = -1.0; rootCh.maxVal = 1.0; rootCh.interpolation = InterpKind::Spline;
+            rootCh.keys = {
+                {-1.0, false, 1.0, true, 1.0, {makeRotRegion(allPtIds, {0.0, 0.0, 0.0}, -45.0)}},
+                { 0.0, true,  0.6, true, 1.4, {}},
+                { 1.0, true,  0.5, false, 1.0, {makeRotRegion(allPtIds, {0.0, 0.0, 0.0},  45.0)}},
+            };
+            r248.morphs = {distal, rootCh};
+
+            const f64 q11[2] = {1.0, 1.0};
+            const PointMap eval11 = evaluateModel(r248, q11);
+            const Vec3d* d11 = eval11.find("d");
+            const Vec3d* e11 = eval11.find("e");
+            CHECK(d11 && e11 &&
+                  std::abs(d11->x - 7.301732757217575) < 1e-10 &&
+                  std::abs(d11->y - 32.935988039449114) < 1e-10 &&
+                  std::abs(e11->x - (-2.095193450641517)) < 1e-10 &&
+                  std::abs(e11->y - 29.515786606192428) < 1e-10,
+                  "Phase 5a r248 [1,1] forward Arc+Spline matches golden within 1e-10");
+
+            const InverseTarget ikTargets[2] = {
+                {"d", {27.57473495187447, 27.543950867172377, 0.0}, 1.0},
+                {"e", {19.097214940304852, 32.84787907685213, 0.0}, 1.0},
+            };
+            InverseOptions ikOpts{};
+            ikOpts.tolerance = 1e-6;
+            const InverseResult ik = solveInverse(r248, ikTargets, ikOpts);
+            CHECK(ik.converged && ik.values.size() == 2u &&
+                  std::abs(ik.values[0] - 0.40000007249805564) < 1e-9 &&
+                  std::abs(ik.values[1] - 0.5999999367286692) < 1e-9,
+                  "Phase 5a r248 bounded IK matches golden within 1e-9");
+
+            // 2. nativeCurves + curveMeta custom tangent (hout[1]=0.08 m = 80 mm) + HASH mm<->m round-trip
+            SceneStore mSc;
+            std::vector<CanonicalMesh> mMs;
+            mSc.setCanonicalMeshesRef(&mMs);
+            mSc.ensureDefaultMaterial();
+            CanonicalMesh triM{};
+            triM.positions = {{0.0f, 0.0f, 0.01f}, {0.1f, 0.0f, 0.0f}, {0.0f, 0.1f, 0.0f}};
+            triM.normals   = {{0.0f, 0.0f, 1.0f},  {0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 1.0f}};
+            triM.indices   = {0u, 1u, 2u};
+            triM.recomputeBounds();
+            mMs.push_back(triM);
+            EntityCreateDesc med{};
+            med.name = "MorphTri"; med.kind = EntityKind::Mesh; med.meshIndex = 0u; med.localSphere = triM.sphere;
+            const EntityId me = mSc.createEntity(med);
+            MorphTag& mt = mSc.ensureMorphTag(me);
+            mt.capturePolygonRest(mMs[0]);
+            mt.mode = MorphMode::Solve;
+            MorphPose mp{};
+            mp.id = "traj_pose";
+            mp.name = "Trajectory";
+            mp.minWeight = 0.0; mp.maxWeight = 100.0; mp.weight = 50.0;
+            mp.interp = MorphInterp::Spline;
+            mp.nativeCurves = true;
+            mp.hasKeysField = true;
+            const std::string v0Id = mt.polygonVertexIds.empty() ? std::string("0") : mt.polygonVertexIds[0];
+            {
+                const ReferenceData rd = mt.buildReferenceData();
+                PointMap target100 = extractPoints(rd);
+                target100.set(v0Id, {0.0, 0.1, 0.01});
+                MorphKey k100{};
+                CHECK(capturePoseKey(rd, target100, 100.0, k100), "Phase 5a capturePoseKey");
+                mp.keys = {{0.0, false, 1.0, false, 1.0, {}}, std::move(k100)};
+            }
+            MorphCurveMetaEntry cme{};
+            cme.path = "point:" + v0Id;
+            MorphCurveKeyMeta km0{};
+            km0.frame = 0; km0.hasAxes = true; km0.axes = {0u, 1u, 2u};
+            km0.hasInterp = true; km0.interpSoft = false;
+            km0.hasModes = true; km0.modesSoft = {false, true, false};
+            km0.hasAuto = true; km0.autoFlags = {false, false, false};
+            km0.hasTout = true; km0.toutMask = 7u; km0.tout = {100.0/3.0, 100.0/3.0, 100.0/3.0};
+            km0.hasHout = true; km0.houtMask = 7u; km0.hout = {0.0, 0.08, 0.0}; // 80 mm in meters
+            MorphCurveKeyMeta km100{};
+            km100.frame = 100; km100.hasAxes = true; km100.axes = {0u, 1u, 2u};
+            km100.hasInterp = true; km100.interpSoft = false;
+            km100.hasModes = true; km100.modesSoft = {false, true, false};
+            km100.hasAuto = true; km100.autoFlags = {false, false, false};
+            km100.hasTin = true; km100.tinMask = 7u; km100.tin = {100.0/3.0, 100.0/3.0, 100.0/3.0};
+            km100.hasHin = true; km100.hinMask = 7u; km100.hin = {0.0, 0.0, 0.0};
+            cme.keys = {km0, km100};
+            mp.curveMeta = {cme};
+            mt.poses.push_back(std::move(mp));
+
+            std::vector<u8> hashBlob;
+            std::string hErr;
+            CHECK(hash::exportSceneToHash(mSc, mMs, hashBlob) && !hashBlob.empty(), "Phase 5a HASH encode nativeCurves Morph");
+            hash::HashDocument hDoc{};
+            CHECK(hash::decodeHashBytes(hashBlob, hDoc, &hErr), "Phase 5a HASH decode bytes");
+            SceneStore mSc2;
+            std::vector<CanonicalMesh> mMs2;
+            mSc2.setCanonicalMeshesRef(&mMs2);
+            hash::HashImportResult hRes{};
+            CHECK(hash::importHashToScene(hDoc, mSc2, mMs2, jobs, hRes) && mSc2.count() == 1u, "Phase 5a HASH import nativeCurves Morph");
+            const EntityId me2 = mSc2.entityIds()[0];
+            auto* mt2 = mSc2.morphTag(me2);
+            CHECK(mt2 && mt2->poses.size() == 1u && mt2->poses[0].nativeCurves &&
+                  !mt2->poses[0].curveMeta.empty() &&
+                  std::abs(mt2->poses[0].curveMeta[0].keys[0].hout[1] - 0.08) < 1e-12,
+                  "Phase 5a HASH round-trip preserves curveMeta hout meter<->mm scaling");
+            const u32 mi2 = mSc2.meshIndices()[mSc2.toDense(me2)];
+            CHECK(mi2 < mMs2.size() && mt2->evaluatePolygon(mMs2[mi2]) &&
+                  mMs2[mi2].positions.size() == 3u && std::abs(mMs2[mi2].positions[0].y - 0.08f) < 1e-5f,
+                  "Phase 5a nativeCurves evaluated midpoint equals 0.08 m (80 mm) after HASH reload");
+
+            // 3. bakeSkeletonPoses spline polar handle rotation
+            SkeletonBakeInput sbi{};
+            sbi.units = 1000.0;
+            sbi.nodes = {
+                {-1, {0,0,0}, {0,0,0,1}, {1,1,1}, false, {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1}},
+                { 0, {0,0,0}, {0,0,0,1}, {1,1,1}, false, {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1}},
+            };
+            sbi.skin.joints = {0, 1};
+            sbi.skin.inverseBindMatrices = {
+                {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1},
+                {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1},
+            };
+            sbi.hasAnimation = true;
+            SkeletonSampler sp{};
+            sp.interpolation = GltfSamplerInterp::Linear;
+            sp.comps = 4u;
+            sp.times = {0.0, 1.0};
+            const f64 s2 = std::sqrt(0.5);
+            sp.values = {0.0, 0.0, 0.0, 1.0, 0.0, 0.0, s2, s2};
+            sbi.animation.samplers = {sp};
+            sbi.animation.channels = {{1, 0, GltfChannelPath::Rotation}};
+            sbi.hasSourceSkin = true;
+            sbi.sourceSkin.positions = {0.0f, 0.0f, 0.0f, 100.0f, 0.0f, 0.0f};
+            sbi.sourceSkin.joints = {0u, 0u, 0u, 0u, 1u, 0u, 0u, 0u};
+            sbi.sourceSkin.weights = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f};
+            sbi.isSpline = true;
+            sbi.targetVertexIds = {"v0", "v1"};
+            sbi.targetPositions = {{0.0, 0.0, 0.0}, {100.0, 0.0, 0.0}};
+            sbi.targetSegments = {{"s5", 0u, 1u, {0.0, 0.0, 0.0}, {0.0, -33.0, 8.0}}};
+            sbi.sampleTimes = {1.0};
+            const SkeletonBakeResult sbr = bakeSkeletonPoses(sbi);
+            bool foundHb = false;
+            Vec3d hbDelta{};
+            if (sbr.poses.size() == 1u) {
+                for (const auto& [k, d] : sbr.poses[0].deltas) {
+                    if (k == "hb:s5") { foundHb = true; hbDelta = d; }
+                }
+            }
+            CHECK(foundHb && std::abs(hbDelta.x - 33.0) < 1e-8 && std::abs(hbDelta.y - 33.0) < 1e-8 && std::abs(hbDelta.z) < 1e-8,
+                  "Phase 5a bakeSkeletonPoses spline polar handle rotates [0,-33,8] -> [+33,0,8]");
+        }
     }
 
 }
@@ -15862,7 +16047,10 @@ static void testWave5CoreUndoJobGeometryAndStep(JobSystem& jobs) {
         MorphPose mp{};
         mp.name = "Smile";
         mp.deltas.assign(2048u, {0u, {0.1f, 0.0f, 0.0f}});
-        mp.rawKeysValue.assign(1024u, 7u);
+        morph_math::MorphCurveMetaEntry cme{};
+        cme.path = "point:v0";
+        cme.keys.resize(16u);
+        mp.curveMeta.push_back(std::move(cme));
         mt.poses.push_back(std::move(mp));
         mt.editSession.origWeights.assign(64u, 1.0);
 

@@ -3373,6 +3373,40 @@ export async function loadFrameWasm(wasmSource) {
             }
             return unpackSvlo(bytes);
         },
+
+        morphAnchor(p, center, preferred = []) {
+            return morphHelpers.morphAnchor(ex, allocBytes, takeBytesHandle, p, center, preferred);
+        },
+        morphFrame(p, center, excluded = [], allIds = null) {
+            return morphHelpers.morphFrame(ex, allocBytes, takeBytesHandle, p, center, excluded, allIds);
+        },
+        morphRegion(p, ids, transform = {}, allIds = null) {
+            return morphHelpers.morphRegion(ex, allocBytes, takeBytesHandle, p, ids, transform, allIds);
+        },
+        morphFit(p, target, ids) {
+            return morphHelpers.morphFit(ex, allocBytes, takeBytesHandle, p, target, ids);
+        },
+        morphCapture(reference, target, q) {
+            return morphHelpers.morphCapture(ex, allocBytes, takeBytesHandle, reference, target, q);
+        },
+        morphAdapt(model, next) {
+            return morphHelpers.morphAdapt(ex, allocBytes, takeBytesHandle, model, next);
+        },
+        morphAdaptPolygon(beforeModel, beforeIds, positions, indices) {
+            return morphHelpers.morphAdaptPolygon(ex, allocBytes, takeBytesHandle, beforeModel, beforeIds, positions, indices);
+        },
+        morphEvaluate(model, values = null) {
+            return morphHelpers.morphEvaluate(ex, allocBytes, takeBytesHandle, model, values);
+        },
+        morphInverse(model, targets, options = {}) {
+            return morphHelpers.morphInverse(ex, allocBytes, takeBytesHandle, model, targets, options);
+        },
+        morphPoseTracks(reference, channel) {
+            return morphHelpers.morphPoseTracks(ex, allocBytes, takeBytesHandle, reference, channel);
+        },
+        morphBakeSkeleton(input) {
+            return morphHelpers.morphBakeSkeleton(ex, allocBytes, takeBytesHandle, input);
+        },
     };
 
     function unpackSpr1(bytes) {
@@ -5849,6 +5883,504 @@ export async function loadFrameWasm(wasmSource) {
         splineFlagsPtr = splineTPtr + cap * 8;
         splineCap = cap;
     }
+
+    function createMorphHelpers(td, te) {
+        function Writer(cap = 4096) {
+            let buf = new Uint8Array(cap), d = new DataView(buf.buffer), o = 0;
+            const grow = (n) => {
+                if (o + n <= buf.byteLength) return;
+                let nc = buf.byteLength * 2;
+                while (nc < o + n) nc *= 2;
+                const nb = new Uint8Array(nc);
+                nb.set(buf.subarray(0, o));
+                buf = nb;
+                d = new DataView(buf.buffer);
+            };
+            return {
+                tag(s) { grow(4); for (let i = 0; i < 4; i++) buf[o++] = s.charCodeAt(i); },
+                u8(v) { grow(1); buf[o++] = v & 0xff; },
+                u16(v) { grow(2); d.setUint16(o, v & 0xffff, true); o += 2; },
+                u32(v) { grow(4); d.setUint32(o, v >>> 0, true); o += 4; },
+                i32(v) { grow(4); d.setInt32(o, v | 0, true); o += 4; },
+                f32(v) { grow(4); d.setFloat32(o, +v, true); o += 4; },
+                f64(v) { grow(8); d.setFloat64(o, +v, true); o += 8; },
+                v3(p) {
+                    grow(24);
+                    d.setFloat64(o, +(p?.[0] ?? 0), true);
+                    d.setFloat64(o + 8, +(p?.[1] ?? 0), true);
+                    d.setFloat64(o + 16, +(p?.[2] ?? 0), true);
+                    o += 24;
+                },
+                str(s) {
+                    const b = te.encode(String(s ?? ''));
+                    grow(4 + b.byteLength);
+                    d.setUint32(o, b.byteLength >>> 0, true); o += 4;
+                    if (b.byteLength) { buf.set(b, o); o += b.byteLength; }
+                },
+                strList(arr) {
+                    const list = arr ? (Array.isArray(arr) ? arr : [...arr]) : [];
+                    this.u32(list.length);
+                    for (let i = 0; i < list.length; i++) this.str(list[i]);
+                },
+                finish() { return buf.subarray(0, o); },
+            };
+        }
+        function Reader(bytes) {
+            const d = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+            let o = 0;
+            return {
+                expectTag(s) {
+                    if (o + 4 > bytes.byteLength) throw new Error('Truncated morph WASM response');
+                    for (let i = 0; i < 4; i++) if (bytes[o + i] !== s.charCodeAt(i)) throw new Error('Invalid morph WASM tag');
+                    o += 4;
+                },
+                u8() { return bytes[o++]; },
+                u32() { const v = d.getUint32(o, true); o += 4; return v; },
+                i32() { const v = d.getInt32(o, true); o += 4; return v; },
+                f64() { const v = d.getFloat64(o, true); o += 8; return v; },
+                v3() {
+                    const x = d.getFloat64(o, true), y = d.getFloat64(o + 8, true), z = d.getFloat64(o + 16, true);
+                    o += 24;
+                    return [x, y, z];
+                },
+                str() {
+                    const n = this.u32();
+                    const s = n ? td.decode(bytes.subarray(o, o + n)) : '';
+                    o += n;
+                    return s;
+                },
+                strList() {
+                    const n = this.u32(), a = new Array(n);
+                    for (let i = 0; i < n; i++) a[i] = this.str();
+                    return a;
+                },
+            };
+        }
+        function wPointMap(w, p) {
+            const entries = [];
+            if (p) for (const [id, pt] of Object.entries(p)) if (pt && pt.length >= 3) entries.push([id, pt]);
+            w.u32(entries.length);
+            for (const [id, pt] of entries) { w.str(id); w.v3(pt); }
+        }
+        function rPointMap(r) {
+            const n = r.u32(), out = {};
+            for (let i = 0; i < n; i++) { const id = r.str(); out[id] = r.v3(); }
+            return out;
+        }
+        function wRef(w, ref) {
+            const verts = Object.entries(ref?.vertices || {});
+            w.u32(verts.length);
+            for (const [id, p] of verts) { w.str(id); w.v3(p); }
+            const segs = Object.entries(ref?.segments || {});
+            w.u32(segs.length);
+            for (const [id, s] of segs) {
+                w.str(id); w.str(s?.a ?? ''); w.str(s?.b ?? '');
+                w.v3(s?.ha || [0, 0, 0]); w.v3(s?.hb || [0, 0, 0]);
+            }
+            const fhs = Object.entries(ref?.freeHandles || {});
+            w.u32(fhs.length);
+            for (const [vid, fh] of fhs) {
+                w.str(vid);
+                const fl = (fh?.in ? 1 : 0) | (fh?.out ? 2 : 0);
+                w.u8(fl);
+                if (fl & 1) w.v3(fh.in);
+                if (fl & 2) w.v3(fh.out);
+            }
+        }
+        function rRef(r) {
+            const vertices = {}, vc = r.u32();
+            for (let i = 0; i < vc; i++) { const id = r.str(); vertices[id] = r.v3(); }
+            const segments = {}, sc = r.u32();
+            for (let i = 0; i < sc; i++) {
+                const id = r.str(), a = r.str(), b = r.str(), ha = r.v3(), hb = r.v3();
+                segments[id] = { id, a, b, ha, hb };
+            }
+            const freeHandles = {}, fc = r.u32();
+            for (let i = 0; i < fc; i++) {
+                const vid = r.str(), fl = r.u8(), fh = {};
+                if (fl & 1) fh.in = r.v3();
+                if (fl & 2) fh.out = r.v3();
+                freeHandles[vid] = fh;
+            }
+            return { vertices, segments, freeHandles };
+        }
+        function wAnchor(w, a) {
+            const ids = a?.ids || [], ws = a?.w || [];
+            w.u32(ids.length);
+            for (let i = 0; i < ids.length; i++) w.str(ids[i]);
+            for (let i = 0; i < ids.length; i++) w.f64(ws[i] ?? 0);
+            const hasOff = !!a?.offset;
+            w.u8(hasOff ? 1 : 0);
+            if (hasOff) w.v3(a.offset);
+        }
+        function rAnchor(r) {
+            const n = r.u32(), ids = new Array(n), w = new Array(n);
+            for (let i = 0; i < n; i++) ids[i] = r.str();
+            for (let i = 0; i < n; i++) w[i] = r.f64();
+            const hasOff = r.u8() !== 0;
+            return hasOff ? { ids, w, offset: r.v3() } : { ids, w };
+        }
+        function wFrame(w, f) {
+            wAnchor(w, f?.anchor);
+            const ax = f?.axes || ['', '', ''];
+            w.str(ax[0] ?? ''); w.str(ax[1] ?? ''); w.str(ax[2] ?? '');
+        }
+        function rFrame(r) {
+            return { anchor: rAnchor(r), axes: [r.str(), r.str(), r.str()] };
+        }
+        function wRegion(w, rg) {
+            w.strList(rg?.ids || []);
+            w.str(rg?._key || '');
+            wFrame(w, rg?.frame);
+            w.u8(rg?.referenceFrame ? 1 : 0);
+            const rot = rg?.r || [0, 0, 0, 1];
+            w.f64(rot[0] ?? 0); w.f64(rot[1] ?? 0); w.f64(rot[2] ?? 0); w.f64(rot[3] ?? 1);
+            w.v3(rg?.t || [0, 0, 0]);
+            w.v3(rg?.s || [1, 1, 1]);
+        }
+        function rRegion(r) {
+            const ids = r.strList();
+            r.str(); // supportKey
+            const frame = rFrame(r);
+            const refFrame = r.u8() !== 0;
+            const rot = [r.f64(), r.f64(), r.f64(), r.f64()];
+            const t = r.v3(), s = r.v3();
+            return refFrame ? { ids, frame, referenceFrame: true, r: rot, t, s } : { ids, frame, r: rot, t, s };
+        }
+        function wKey(w, k) {
+            w.f64(k?.q ?? 0);
+            const hasIn = k?.slopeIn !== undefined && Number.isFinite(+k.slopeIn);
+            const hasOut = k?.slopeOut !== undefined && Number.isFinite(+k.slopeOut);
+            w.u8((hasIn ? 1 : 0) | (hasOut ? 2 : 0));
+            if (hasIn) w.f64(k.slopeIn);
+            if (hasOut) w.f64(k.slopeOut);
+            const regs = k?.regions || [];
+            w.u32(regs.length);
+            for (const rg of regs) wRegion(w, rg);
+        }
+        function rKey(r) {
+            const q = r.f64(), fl = r.u8(), out = { q };
+            if (fl & 1) out.slopeIn = r.f64();
+            if (fl & 2) out.slopeOut = r.f64();
+            const rc = r.u32();
+            out.regions = new Array(rc);
+            for (let i = 0; i < rc; i++) out.regions[i] = rRegion(r);
+            return out;
+        }
+        function wOpt3(w, arr) {
+            let mask = 0;
+            const v = [0, 0, 0];
+            for (let a = 0; a < 3; a++) {
+                const x = arr[a];
+                if (x !== null && x !== undefined && Number.isFinite(+x)) { mask |= (1 << a); v[a] = +x; }
+            }
+            w.u8(mask);
+            w.f64(v[0]); w.f64(v[1]); w.f64(v[2]);
+        }
+        function wCurveKeyMeta(w, f, fields) {
+            w.i32(Math.round(f));
+            const hasAxes = Array.isArray(fields?.axes);
+            const hasInterp = fields?.interp !== undefined;
+            const interpSoft = fields?.interp !== 'hard';
+            const hasModes = Array.isArray(fields?.modes);
+            const m0 = fields?.modes?.[0] !== 'hard', m1 = fields?.modes?.[1] !== 'hard', m2 = fields?.modes?.[2] !== 'hard';
+            const hasAuto = Array.isArray(fields?.auto);
+            const a0 = !!fields?.auto?.[0], a1 = !!fields?.auto?.[1], a2 = !!fields?.auto?.[2];
+            const hasTin = Array.isArray(fields?.tin), hasTout = Array.isArray(fields?.tout);
+            const hasHin = Array.isArray(fields?.hin), hasHout = Array.isArray(fields?.hout);
+            const fl = (hasAxes ? 1 : 0) | (hasInterp ? 2 : 0) | (interpSoft ? 4 : 0) |
+                (hasModes ? 8 : 0) | (m0 ? 16 : 0) | (m1 ? 32 : 0) | (m2 ? 64 : 0) |
+                (hasAuto ? 128 : 0) | (a0 ? 256 : 0) | (a1 ? 512 : 0) | (a2 ? 1024 : 0) |
+                (hasTin ? 2048 : 0) | (hasTout ? 4096 : 0) | (hasHin ? 8192 : 0) | (hasHout ? 16384 : 0);
+            w.u16(fl);
+            if (hasAxes) { w.u8(fields.axes.length); for (const ax of fields.axes) w.u8(ax & 0xff); }
+            if (hasTin) wOpt3(w, fields.tin);
+            if (hasTout) wOpt3(w, fields.tout);
+            if (hasHin) wOpt3(w, fields.hin);
+            if (hasHout) wOpt3(w, fields.hout);
+        }
+        function wChannel(w, m) {
+            const ns = m?._nativeSource;
+            const curveMeta = m?.curveMeta ?? ns?.curveMeta;
+            const transformGroups = m?.transformGroups ?? ns?.transformGroups;
+            const keys = (m?.keys?.length ? m.keys : (m?.nativeCurves && ns?.keys ? ns.keys : (m?.keys || [])));
+            w.str(m?.id || ''); w.str(m?.name || '');
+            w.f64(m?.min ?? 0); w.f64(m?.max ?? 1); w.f64(m?.value ?? 0);
+            w.u8(m?.interpolation === 'Linear' ? 0 : m?.interpolation === 'Spline' ? 2 : 1);
+            w.u8((m?.nativeCurves ? 1 : 0) | (m?.directDeltas ? 2 : 0));
+            const deltas = m?.deltas || [];
+            w.u32(deltas.length);
+            for (const row of deltas) { w.str(row[0]); w.v3(row[1]); }
+            w.u32(keys.length);
+            for (const k of keys) wKey(w, k);
+            const cm = Object.entries(curveMeta || {});
+            w.u32(cm.length);
+            for (const [path, rows] of cm) {
+                w.str(path);
+                const arr = Array.isArray(rows) ? rows : [];
+                w.u32(arr.length);
+                for (const row of arr) wCurveKeyMeta(w, row[0], row[1] || {});
+            }
+            const tgs = transformGroups || [];
+            w.u32(tgs.length);
+            for (const g of tgs) { w.strList(g.ids || []); wFrame(w, g.frame); }
+        }
+        function wModel(w, tag) {
+            wRef(w, tag?.reference);
+            const ms = tag?.morphs || [];
+            w.u32(ms.length);
+            for (const m of ms) wChannel(w, m);
+            const hasSub = Array.isArray(tag?._points);
+            w.u8(hasSub ? 1 : 0);
+            if (hasSub) w.strList(tag._points);
+        }
+        function callBytes(ex, alloc, takeBytes, fn, payload) {
+            const p = alloc(payload);
+            try { return takeBytes(fn(p, payload.byteLength >>> 0)); }
+            finally { ex.frame_wasm_free(p); }
+        }
+        const ID16 = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+        return {
+            morphAnchor(ex, alloc, takeBytes, p, center, preferred = []) {
+                const w = Writer();
+                w.tag('MRAN'); wPointMap(w, p); w.v3(center); w.strList(preferred);
+                const r = Reader(callBytes(ex, alloc, takeBytes, ex.frame_wasm_morph_anchor, w.finish()));
+                r.expectTag('MRAO');
+                return rAnchor(r);
+            },
+            morphFrame(ex, alloc, takeBytes, p, center, excluded = [], allIds = null) {
+                const w = Writer();
+                w.tag('MRFR'); wPointMap(w, p); w.v3(center); w.strList(excluded);
+                w.u8(allIds ? 1 : 0); if (allIds) w.strList(allIds);
+                const r = Reader(callBytes(ex, alloc, takeBytes, ex.frame_wasm_morph_frame, w.finish()));
+                r.expectTag('MRFO');
+                return rFrame(r);
+            },
+            morphRegion(ex, alloc, takeBytes, p, ids, transform = {}, allIds = null) {
+                const w = Writer();
+                w.tag('MRRG'); wPointMap(w, p); w.strList(ids);
+                w.u8((transform?.center ? 1 : 0) | (transform?.referenceFrame ? 2 : 0));
+                w.v3(transform?.center || [0, 0, 0]);
+                w.v3(transform?.axis || [0, 0, 1]);
+                w.f64(transform?.angle ?? 0);
+                w.v3(transform?.position || [0, 0, 0]);
+                w.v3(transform?.scale || [1, 1, 1]);
+                w.u8(allIds ? 1 : 0); if (allIds) w.strList(allIds);
+                const r = Reader(callBytes(ex, alloc, takeBytes, ex.frame_wasm_morph_region, w.finish()));
+                r.expectTag('MRRO');
+                return rRegion(r);
+            },
+            morphFit(ex, alloc, takeBytes, p, target, ids) {
+                const w = Writer();
+                w.tag('MRFT'); wPointMap(w, p); wPointMap(w, target); w.strList(ids);
+                const r = Reader(callBytes(ex, alloc, takeBytes, ex.frame_wasm_morph_fit, w.finish()));
+                r.expectTag('MRF1');
+                const center = r.v3();
+                const rotation = [r.f64(), r.f64(), r.f64(), r.f64()];
+                const translation = r.v3();
+                const error = r.f64();
+                return { center, rotation, translation, error };
+            },
+            morphCapture(ex, alloc, takeBytes, reference, target, q) {
+                const w = Writer();
+                w.tag('MRCP'); wRef(w, reference); wPointMap(w, target); w.f64(q);
+                const r = Reader(callBytes(ex, alloc, takeBytes, ex.frame_wasm_morph_capture, w.finish()));
+                r.expectTag('MRCO');
+                return rKey(r);
+            },
+            morphAdapt(ex, alloc, takeBytes, model, next) {
+                const w = Writer();
+                w.tag('MRAD'); wModel(w, model); wRef(w, next);
+                const r = Reader(callBytes(ex, alloc, takeBytes, ex.frame_wasm_morph_adapt, w.finish()));
+                r.expectTag('MRDO');
+                const mc = r.u32(), out = new Array(mc);
+                for (let i = 0; i < mc; i++) {
+                    const kc = r.u32(), ks = new Array(kc);
+                    for (let j = 0; j < kc; j++) ks[j] = rKey(r);
+                    out[i] = ks;
+                }
+                return out;
+            },
+            morphAdaptPolygon(ex, alloc, takeBytes, beforeModel, beforeIds, positions, indices) {
+                const w = Writer();
+                w.tag('MRAP'); wModel(w, beforeModel); w.strList(beforeIds || []);
+                const payload = w.finish();
+                const posArr = positions instanceof Float32Array ? positions : Float32Array.from(positions || []);
+                const idxArr = indices instanceof Uint32Array ? indices : Uint32Array.from(indices || []);
+                const pIn = alloc(payload);
+                const pPos = posArr.byteLength ? alloc(posArr) : 0;
+                const pIdx = idxArr.byteLength ? alloc(idxArr) : 0;
+                let bytes;
+                try {
+                    bytes = takeBytes(ex.frame_wasm_morph_adapt_polygon(
+                        pIn, payload.byteLength >>> 0,
+                        pPos, (posArr.length / 3) >>> 0,
+                        pIdx, idxArr.length >>> 0
+                    ));
+                } finally {
+                    ex.frame_wasm_free(pIn);
+                    if (pPos) ex.frame_wasm_free(pPos);
+                    if (pIdx) ex.frame_wasm_free(pIdx);
+                }
+                const r = Reader(bytes);
+                r.expectTag('MRPO');
+                const vertexIds = r.strList();
+                const nextReference = rRef(r);
+                const mc = r.u32(), morphs = new Array(mc);
+                for (let i = 0; i < mc; i++) {
+                    const directDeltas = r.u8() !== 0;
+                    const dc = r.u32(), deltas = new Array(dc);
+                    for (let j = 0; j < dc; j++) deltas[j] = [r.str(), r.v3()];
+                    const kc = r.u32(), keys = new Array(kc);
+                    for (let j = 0; j < kc; j++) keys[j] = rKey(r);
+                    morphs[i] = { directDeltas, deltas, keys };
+                }
+                return { vertexIds, nextReference, morphs };
+            },
+            morphEvaluate(ex, alloc, takeBytes, model, values = null) {
+                const w = Writer();
+                w.tag('MREV'); wModel(w, model);
+                const hasV = values !== null && values !== undefined;
+                w.u8(hasV ? 1 : 0);
+                if (hasV) { w.u32(values.length); for (let i = 0; i < values.length; i++) w.f64(values[i]); }
+                const r = Reader(callBytes(ex, alloc, takeBytes, ex.frame_wasm_morph_evaluate, w.finish()));
+                r.expectTag('MREO');
+                return rPointMap(r);
+            },
+            morphInverse(ex, alloc, takeBytes, model, targets, options = {}) {
+                const w = Writer();
+                w.tag('MRIN'); wModel(w, model);
+                const ts = targets || [];
+                w.u32(ts.length);
+                for (const t of ts) { w.str(t.id); w.v3(t.position); w.f64(t.weight ?? 1); }
+                w.f64(options.tolerance ?? 0.05);
+                w.f64(options.damping ?? 1e-5);
+                w.u32((options.iterations ?? 32) >>> 0);
+                w.u8(options.restart === false ? 0 : 1);
+                const r = Reader(callBytes(ex, alloc, takeBytes, ex.frame_wasm_morph_inverse, w.finish()));
+                r.expectTag('MRIO');
+                const vc = r.u32(), values = new Array(vc);
+                for (let i = 0; i < vc; i++) values[i] = r.f64();
+                const iterations = r.u32(), error = r.f64(), converged = r.u8() !== 0, active = r.u32();
+                const hasRestarts = r.u8() !== 0, restarts = r.u32();
+                const out = { values, iterations, error, converged, active };
+                if (hasRestarts) out.restarts = restarts;
+                return out;
+            },
+            morphPoseTracks(ex, alloc, takeBytes, reference, channel) {
+                const w = Writer();
+                w.tag('MRPT'); wRef(w, reference); wChannel(w, channel);
+                const r = Reader(callBytes(ex, alloc, takeBytes, ex.frame_wasm_morph_pose_tracks, w.finish()));
+                r.expectTag('MRTO');
+                const tc = r.u32(), tracks = new Map();
+                const rdOpt3 = () => {
+                    const m = r.u8(), a = r.f64(), b = r.f64(), c = r.f64();
+                    return [(m & 1) ? a : null, (m & 2) ? b : null, (m & 4) ? c : null];
+                };
+                for (let i = 0; i < tc; i++) {
+                    const path = r.str(), base = r.v3(), kc = r.u32(), keys = new Map();
+                    for (let j = 0; j < kc; j++) {
+                        const frame = r.i32(), v = r.v3(), ac = r.u8(), axes = new Array(ac);
+                        for (let a = 0; a < ac; a++) axes[a] = r.u8();
+                        const fl = r.u8();
+                        const tin = rdOpt3(), tout = rdOpt3(), hin = rdOpt3(), hout = rdOpt3();
+                        keys.set(frame, {
+                            v, axes,
+                            interp: (fl & 1) ? 'soft' : 'hard',
+                            modes: [(fl & 2) ? 'soft' : 'hard', (fl & 4) ? 'soft' : 'hard', (fl & 8) ? 'soft' : 'hard'],
+                            auto: [!!(fl & 16), !!(fl & 32), !!(fl & 64)],
+                            tin, tout, hin, hout,
+                        });
+                    }
+                    tracks.set(path, { kind: 'vector3', dimensions: 3, base, min: null, max: null, keys });
+                }
+                const affected = new Set(r.strList());
+                return { tracks, affected };
+            },
+            morphBakeSkeleton(ex, alloc, takeBytes, input) {
+                const w = Writer(8192);
+                w.tag('MRSK');
+                w.f64(input?.units ?? 1000);
+                const nodes = input?.nodes || [];
+                w.u32(nodes.length);
+                for (const nd of nodes) {
+                    w.i32(nd?.parent ?? -1);
+                    const hasMat = !!(nd?.matrix && nd.matrix.length === 16);
+                    w.u8(hasMat ? 1 : 0);
+                    w.v3(nd?.t || [0, 0, 0]);
+                    const r = nd?.r || [0, 0, 0, 1];
+                    w.f64(r[0] ?? 0); w.f64(r[1] ?? 0); w.f64(r[2] ?? 0); w.f64(r[3] ?? 1);
+                    w.v3(nd?.s || [1, 1, 1]);
+                    if (hasMat) for (let k = 0; k < 16; k++) w.f64(nd.matrix[k]);
+                }
+                const skin = input?.skin || {};
+                const joints = skin.joints || [], ibms = skin.inverseBindMatrices || [];
+                w.u32(joints.length);
+                for (let i = 0; i < joints.length; i++) w.i32(joints[i]);
+                w.u32(ibms.length);
+                for (let i = 0; i < ibms.length; i++) {
+                    const m = ibms[i] || ID16;
+                    for (let k = 0; k < 16; k++) w.f64(m[k]);
+                }
+                const anim = input?.animation || null;
+                w.u8(anim ? 1 : 0);
+                if (anim) {
+                    const sps = anim.samplers || [];
+                    w.u32(sps.length);
+                    for (const sp of sps) {
+                        if (!sp) { w.u8(0); w.u32(3); w.u32(0); w.u32(0); continue; }
+                        w.u8(sp.interpolation === 'STEP' ? 1 : sp.interpolation === 'CUBICSPLINE' ? 2 : 0);
+                        w.u32((sp.comps ?? 3) >>> 0);
+                        const ts = sp.times || [], vs = sp.values || [];
+                        w.u32(ts.length); for (let j = 0; j < ts.length; j++) w.f64(ts[j]);
+                        w.u32(vs.length); for (let j = 0; j < vs.length; j++) w.f64(vs[j]);
+                    }
+                    const chs = (anim.channels || []).filter(c => c && (c.path === 'translation' || c.path === 'rotation' || c.path === 'scale'));
+                    w.u32(chs.length);
+                    for (const ch of chs) {
+                        w.i32(ch.node ?? -1);
+                        w.i32(ch.sampler ?? -1);
+                        w.u8(ch.path === 'rotation' ? 1 : ch.path === 'scale' ? 2 : 0);
+                    }
+                }
+                w.i32(input?.meshNodeIndex ?? -1);
+                const ss = input?.sourceSkin;
+                const svc = ss?.positions ? Math.floor(ss.positions.length / 3) : 0;
+                w.u8(svc > 0 ? 1 : 0);
+                if (svc > 0) {
+                    w.u32(svc);
+                    for (let i = 0; i < svc * 3; i++) w.f32(ss.positions[i]);
+                    for (let i = 0; i < svc * 4; i++) w.u16(ss.joints[i] ?? 0);
+                    for (let i = 0; i < svc * 4; i++) w.f32(ss.weights[i] ?? 0);
+                }
+                w.u8(input?.isSpline ? 1 : 0);
+                const tIds = input?.targetVertexIds || [], tPts = input?.targetPositions || [];
+                const tvc = Math.min(tIds.length, tPts.length);
+                w.u32(tvc);
+                for (let i = 0; i < tvc; i++) { w.str(tIds[i]); w.v3(tPts[i]); }
+                const tSegs = input?.targetSegments || [];
+                w.u32(tSegs.length);
+                for (const sg of tSegs) {
+                    w.str(sg.id); w.u32(sg.aIdx >>> 0); w.u32(sg.bIdx >>> 0);
+                    w.v3(sg.ha || [0, 0, 0]); w.v3(sg.hb || [0, 0, 0]);
+                }
+                const st = input?.sampleTimes || [];
+                w.u32(st.length);
+                for (let i = 0; i < st.length; i++) w.f64(st[i]);
+                const r = Reader(callBytes(ex, alloc, takeBytes, ex.frame_wasm_morph_bake_skeleton, w.finish()));
+                r.expectTag('MRSO');
+                const pc = r.u32(), poses = new Array(pc);
+                for (let i = 0; i < pc; i++) {
+                    const dc = r.u32(), ds = new Array(dc);
+                    for (let j = 0; j < dc; j++) ds[j] = [r.str(), r.v3()];
+                    poses[i] = ds;
+                }
+                return poses;
+            },
+        };
+    }
+
+    const morphHelpers = createMorphHelpers(textDecoder, textEncoder);
 
     return api;
 }

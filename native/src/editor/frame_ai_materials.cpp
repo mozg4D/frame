@@ -483,24 +483,60 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
     // 6. Morph & Physics (exact Web canonical schemas)
     // =========================================================================
     bus.registerCommand(
-        {"morph.edit", "Inspect or edit MorphTag poses, mode, weights, interpolation, or reference",
+        {"morph.edit", "Inspect or edit MorphTag poses, mode, weights, interpolation, regions, solve, or reference",
          {{"id", ArgType::EntityId, true}, {"action", ArgType::String, true}, {"name", ArgType::String, false},
           {"pose", ArgType::String, false}, {"mode", ArgType::String, false}, {"values", ArgType::Any, false},
           {"deltas", ArgType::Any, false}, {"regions", ArgType::Any, false}, {"frame", ArgType::Int, false},
           {"min", ArgType::Double, false}, {"max", ArgType::Double, false}, {"interpolation", ArgType::String, false},
           {"nativeCurves", ArgType::Bool, false}, {"groups", ArgType::Any, false}, {"reference", ArgType::Bool, false}}},
-        [&scene, meshes, readDouble](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state, readDouble](const CommandArgs& args) -> CommandResult {
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
             const std::string act = toLowerCopy(*CommandBus::getArg<std::string>(args, "action"));
+
+            auto formatTagJson = [](const MorphTag& mt) -> std::string {
+                std::ostringstream oss;
+                oss.precision(15);
+                const char* modeStr = (mt.mode == MorphMode::Solve) ? "Solve" : (mt.mode == MorphMode::Edit ? "Edit" : "Modelling");
+                oss << "{\"uid\":" << jsonEscapeStr(mt.uid)
+                    << ",\"kind\":\"morph\""
+                    << ",\"domain\":" << jsonEscapeStr(mt.isSplineDomain ? "spline" : "polygon")
+                    << ",\"active\":" << (mt.activePoseId.empty() ? "null" : jsonEscapeStr(mt.activePoseId))
+                    << ",\"params\":{\"mode\":" << jsonEscapeStr(modeStr);
+                for (const auto& p : mt.poses) {
+                    oss << "," << jsonEscapeStr(p.name) << ":" << p.weight;
+                }
+                oss << "},\"poses\":[";
+                for (size_t i = 0; i < mt.poses.size(); ++i) {
+                    const auto& p = mt.poses[i];
+                    if (i > 0u) oss << ",";
+                    const char* interpStr = (p.interp == MorphInterp::Arc) ? "Arc" : (p.interp == MorphInterp::Spline ? "Spline" : "Linear");
+                    oss << "{\"id\":" << jsonEscapeStr(p.id)
+                        << ",\"name\":" << jsonEscapeStr(p.name)
+                        << ",\"weight\":" << p.weight
+                        << ",\"min\":" << p.minWeight
+                        << ",\"max\":" << p.maxWeight
+                        << ",\"interpolation\":" << jsonEscapeStr(interpStr)
+                        << ",\"nativeCurves\":" << (p.nativeCurves ? "true" : "false")
+                        << ",\"keyCount\":" << p.keys.size()
+                        << ",\"deltaCount\":" << (p.deltas.size() + p.handleDeltas.size())
+                        << ",\"groupCount\":" << p.transformGroups.size()
+                        << "}";
+                }
+                oss << "]}";
+                return oss.str();
+            };
+
             if (act == "inspect") {
                 const auto* mt = scene.morphTag(id);
                 if (!mt) return {true, "{\"present\":false,\"poses\":[]}", id};
                 std::ostringstream oss;
+                oss.precision(15);
                 oss << "{\"present\":true,\"enabled\":" << (mt->enabled ? "true" : "false")
                     << ",\"domain\":" << jsonEscapeStr(mt->isSplineDomain ? "spline" : "polygon")
                     << ",\"mode\":" << jsonEscapeStr(mt->mode == MorphMode::Solve ? "Solve" : (mt->mode == MorphMode::Edit ? "Edit" : "Modelling"))
                     << ",\"hasReference\":" << ((!mt->restCage.vertices.empty() || !mt->restPositions.empty()) ? "true" : "false")
+                    << ",\"tag\":" << formatTagJson(*mt)
                     << ",\"poses\":[";
                 for (size_t i = 0; i < mt->poses.size(); ++i) {
                     if (i > 0) oss << ",";
@@ -518,6 +554,7 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 u32                           meshIdx = kInvalidU32;
                 std::optional<CanonicalMesh>  mesh;
                 std::optional<SplineNodeData> spline;
+                EntityId                      splineOwner = EntityId::invalid();
             };
             auto captureMorphSnap = [&]() -> MorphSnap {
                 MorphSnap s{};
@@ -525,7 +562,9 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 if (const auto* cur = scene.morphTag(id)) s.tag = *cur;
                 s.meshIdx = scene.meshIndices()[scene.toDense(id)];
                 if (meshes && s.meshIdx < meshes->size()) s.mesh = (*meshes)[s.meshIdx];
-                if (const auto* sd = scene.splineData(id)) s.spline = *sd;
+                const EntityId spSrc = scene.resolveSplineSource(id);
+                s.splineOwner = spSrc.isValid() ? spSrc : id;
+                if (const auto* sd = scene.splineData(s.splineOwner)) s.spline = *sd;
                 return s;
             };
             auto restoreMorphSnap = [&scene, meshes](const MorphSnap& s) {
@@ -537,7 +576,9 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                     (*meshes)[s.meshIdx] = *s.mesh;
                     scene.setMeshIndex(eid, s.meshIdx, (*meshes)[s.meshIdx].sphere);
                 }
-                if (s.spline) scene.setSplineData(eid, *s.spline, false);
+                if (s.spline && s.splineOwner.isValid() && scene.isAlive(s.splineOwner)) {
+                    scene.setSplineData(s.splineOwner, *s.spline, false);
+                }
                 scene.markCadDirty();
             };
             auto commitMorphUndo = [&](const MorphSnap& before, const std::string& label) {
@@ -551,16 +592,24 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 he.ops.push_back(std::move(op));
                 scene.commitHistory(std::move(he));
             };
+            auto evalNow = [&]() {
+                scene.markCadDirty();
+                if (meshes) {
+                    std::vector<u32> reb;
+                    scene.evaluateCadGenerators(*meshes, reb);
+                }
+            };
 
             const MorphSnap beforeSnap = captureMorphSnap();
 
-            if (act == "addtag" || act == "create" || (act == "add" && !scene.morphTag(id))) {
+            if (act == "addtag" || act == "create") {
                 const EntityKind ek = scene.kinds()[scene.toDense(id)];
                 const EntityId splineSrc = scene.resolveSplineSource(id);
                 if (!splineSrc.isValid() && ek != EntityKind::Mesh && ek != EntityKind::Spline && ek != EntityKind::SplinePatch) {
                     return {false, "Morph tag requires a polygon Mesh, Spline, or SplinePatch"};
                 }
                 auto& mt = scene.ensureMorphTag(id);
+                if (mt.uid.empty()) mt.uid = scene.allocateFreshGuid().toHex();
                 if (splineSrc.isValid()) {
                     if (const auto* sd = scene.splineData(splineSrc)) mt.captureSplineRest(sd->cage);
                 } else {
@@ -568,24 +617,131 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                     if (meshes && mi < meshes->size()) mt.capturePolygonRest((*meshes)[mi]);
                 }
                 commitMorphUndo(beforeSnap, "Attach Morph Tag");
-                return {true, "Attached MorphTag", id};
+                return {true, "{\"tag\":" + formatTagJson(mt) + "}", id};
             }
+
             auto* mt = scene.morphTag(id);
             if (!mt) return {false, "Entity has no MorphTag"};
+
             auto resolvePoseIdx = [&](const std::string* tok) -> u32 {
-                if (!tok || tok->empty()) return 0u;
-                for (u32 i = 0; i < mt->poses.size(); ++i) {
-                    if (mt->poses[i].id == *tok || mt->poses[i].name == *tok) return i;
+                if (tok && !tok->empty()) {
+                    for (u32 i = 0; i < mt->poses.size(); ++i) {
+                        if (mt->poses[i].id == *tok || mt->poses[i].name == *tok) return i;
+                    }
+                    char* end = nullptr;
+                    const long v = std::strtol(tok->c_str(), &end, 10);
+                    if (end && *end == '\0' && v >= 0 && static_cast<size_t>(v) < mt->poses.size()) return static_cast<u32>(v);
+                    return kInvalidU32;
                 }
-                char* end = nullptr;
-                const long v = std::strtol(tok->c_str(), &end, 10);
-                if (end && *end == '\0' && v >= 0 && static_cast<size_t>(v) < mt->poses.size()) return static_cast<u32>(v);
-                return kInvalidU32;
+                if (!mt->activePoseId.empty()) {
+                    for (u32 i = 0; i < mt->poses.size(); ++i) {
+                        if (mt->poses[i].id == mt->activePoseId) return i;
+                    }
+                }
+                return (mt->activePoseIndex < mt->poses.size()) ? mt->activePoseIndex : (mt->poses.empty() ? kInvalidU32 : 0u);
             };
             const std::string* poseTok = CommandBus::getArg<std::string>(args, "pose");
-            if (act == "capturepose" || act == "addpose" || act == "newpose" || act == "add" || act == "capture") {
-                const std::string nm = CommandBus::getArg<std::string>(args, "name") ? *CommandBus::getArg<std::string>(args, "name") : ("Pose " + std::to_string(mt->poses.size() + 1));
+
+            if (act == "add" || act == "newpose") {
+                const f64 mn = readDouble(args, "min", 0.0);
+                const f64 mx = readDouble(args, "max", 1.0);
+                if (!std::isfinite(mn) || !std::isfinite(mx) || mx <= mn) {
+                    return {false, "Invalid Morph limits"};
+                }
+                const std::string nm = CommandBus::getArg<std::string>(args, "name")
+                                           ? *CommandBus::getArg<std::string>(args, "name")
+                                           : ("Morph " + std::to_string(mt->poses.size() + 1u));
+                for (const auto& ex : mt->poses) {
+                    if (ex.name == nm) return {false, "Morph name already exists"};
+                }
+                MorphInterp interp = MorphInterp::Arc;
+                if (const auto* is = CommandBus::getArg<std::string>(args, "interpolation"); is && !is->empty()) {
+                    const std::string lo = toLowerCopy(*is);
+                    if (lo == "linear") interp = MorphInterp::Linear;
+                    else if (lo == "spline") interp = MorphInterp::Spline;
+                    else if (lo == "arc") interp = MorphInterp::Arc;
+                    else return {false, "Unknown Morph interpolation: " + *is};
+                }
+                MorphPose p{};
+                p.id = scene.allocateFreshGuid().toHex();
+                p.name = nm;
+                p.minWeight = mn;
+                p.maxWeight = mx;
+                p.interp = interp;
+                if (const auto* nc = CommandBus::getArg<bool>(args, "nativeCurves")) p.nativeCurves = *nc;
+                p.hasKeysField = true;
+                MorphKeyFrame k0{};
+                k0.q = 0.0;
+                p.keys.push_back(std::move(k0));
+                mt->poses.push_back(std::move(p));
+                mt->activePoseIndex = static_cast<u32>(mt->poses.size() - 1u);
+                mt->activePoseId = mt->poses.back().id;
+                ++mt->evalRevision;
+                commitMorphUndo(beforeSnap, "Add Morph Pose");
+                return {true, "{\"tag\":" + formatTagJson(*mt) + "}", id};
+            }
+
+            if (act == "capturepose" || act == "addpose" || act == "capture") {
                 const EntityId splineSrc = scene.resolveSplineSource(id);
+                if (act == "capture" && !mt->poses.empty()) {
+                    const u32 idx = resolvePoseIdx(poseTok);
+                    if (idx >= mt->poses.size()) return {false, "Pose not found"};
+                    auto& pose = mt->poses[idx];
+                    const morph_math::ReferenceData ref = mt->buildReferenceData();
+                    morph_math::PointMap target = morph_math::extractPoints(ref);
+                    if (mt->isSplineDomain && splineSrc.isValid()) {
+                        if (const auto* sd = scene.splineData(splineSrc)) {
+                            MorphTag tmpTag = *mt;
+                            tmpTag.restCage = sd->cage;
+                            target = morph_math::extractPoints(tmpTag.buildReferenceData());
+                        }
+                    } else {
+                        const u32 mi = scene.meshIndices()[scene.toDense(id)];
+                        if (meshes && mi < meshes->size()) {
+                            const auto& cm = (*meshes)[mi];
+                            if (!mt->polygonLogicalAliases.empty()) {
+                                for (size_t li = 0; li < mt->polygonLogicalAliases.size() && li < ref.vertices.size(); ++li) {
+                                    for (u32 alias : mt->polygonLogicalAliases[li]) {
+                                        if (alias < cm.positions.size()) {
+                                            const Vec3f& pt = cm.positions[alias];
+                                            target.set(ref.vertices[li].first, {pt.x, pt.y, pt.z});
+                                            break;
+                                        }
+                                    }
+                                }
+                            } else {
+                                for (size_t vi = 0; vi < cm.positions.size() && vi < ref.vertices.size(); ++vi) {
+                                    const Vec3f& pt = cm.positions[vi];
+                                    target.set(ref.vertices[vi].first, {pt.x, pt.y, pt.z});
+                                }
+                            }
+                        }
+                    }
+                    const f64 q = pose.maxWeight;
+                    morph_math::MorphKey captured{};
+                    std::string err;
+                    if (!morph_math::capturePoseKey(ref, target, q, captured, &err)) {
+                        return {false, err.empty() ? "Morph capture failed" : err};
+                    }
+                    if (pose.keys.empty()) {
+                        MorphKeyFrame k0{};
+                        k0.q = pose.minWeight;
+                        pose.keys.push_back(std::move(k0));
+                    }
+                    pose.keys.erase(
+                        std::remove_if(pose.keys.begin(), pose.keys.end(),
+                                       [q](const MorphKeyFrame& k) { return std::abs(k.q - q) <= 1e-9; }),
+                        pose.keys.end());
+                    pose.keys.push_back(std::move(captured));
+                    std::sort(pose.keys.begin(), pose.keys.end(), [](const MorphKeyFrame& a, const MorphKeyFrame& b) { return a.q < b.q; });
+                    pose.hasKeysField = true;
+                    pose.deltas.clear();
+                    pose.handleDeltas.clear();
+                    ++mt->evalRevision;
+                    commitMorphUndo(beforeSnap, "Capture Morph Pose");
+                    return {true, "{\"tag\":" + formatTagJson(*mt) + "}", id};
+                }
+                const std::string nm = CommandBus::getArg<std::string>(args, "name") ? *CommandBus::getArg<std::string>(args, "name") : ("Pose " + std::to_string(mt->poses.size() + 1));
                 if (mt->isSplineDomain && splineSrc.isValid()) {
                     if (const auto* sd = scene.splineData(splineSrc)) mt->addPoseFromSpline(sd->cage, nm);
                 } else {
@@ -593,9 +749,12 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                     if (meshes && mi < meshes->size()) mt->addPoseFromPolygon((*meshes)[mi], nm);
                     else if (const auto* sd = scene.splineData(id)) mt->addPoseFromSpline(sd->cage, nm);
                 }
+                mt->activePoseIndex = static_cast<u32>(mt->poses.size() - 1u);
+                mt->activePoseId = mt->poses.back().id;
                 commitMorphUndo(beforeSnap, "Add Morph Pose");
-                return {true, "Captured pose " + nm, id};
+                return {true, "{\"tag\":" + formatTagJson(*mt) + "}", id};
             }
+
             if (act == "setmode" || act == "mode") {
                 const auto* modeArg = CommandBus::getArg<std::string>(args, "mode");
                 if (!modeArg || modeArg->empty()) return {false, "mode is required (Solve|Edit|Modelling)"};
@@ -603,7 +762,6 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 const MorphMode prevMode = mt->mode;
                 if (m == "solve" || m == "edit" || m == "modelling" || m == "modeling") {
                     if (prevMode == MorphMode::Modelling && m != "modelling" && m != "modeling") {
-                        // Leaving Modelling mode adapts reference rest geometry cleanly
                         const EntityId splineSrc = scene.resolveSplineSource(id);
                         if (mt->isSplineDomain && splineSrc.isValid()) {
                             if (const auto* sd = scene.splineData(splineSrc)) mt->adaptSplineReference(sd->cage);
@@ -621,10 +779,105 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 } else {
                     return {false, "Unknown Morph mode: " + *modeArg + " (expected Solve|Edit|Modelling)"};
                 }
-                scene.markCadDirty();
+                evalNow();
                 commitMorphUndo(beforeSnap, "Set Morph Mode");
-                return {true, "Updated Morph mode", id};
+                return {true, "{\"tag\":" + formatTagJson(*mt) + "}", id};
             }
+
+            if (act == "solve") {
+                if (mt->mode != MorphMode::Solve || mt->poses.empty()) {
+                    return {true, "{\"tag\":" + formatTagJson(*mt) + "}", id};
+                }
+                const morph_math::MorphModel model = mt->buildMathModel(-1, 1.0);
+                const morph_math::PointMap restPts = morph_math::extractPoints(model.reference);
+                morph_math::PointMap observed = restPts;
+                const EntityId splineSrc = scene.resolveSplineSource(id);
+                if (mt->isSplineDomain && splineSrc.isValid()) {
+                    if (const auto* sd = scene.splineData(splineSrc)) {
+                        MorphTag tmpTag = *mt;
+                        tmpTag.restCage = sd->cage;
+                        observed = morph_math::extractPoints(tmpTag.buildReferenceData());
+                    }
+                } else {
+                    const u32 mi = scene.meshIndices()[scene.toDense(id)];
+                    if (meshes && mi < meshes->size()) {
+                        const auto& cm = (*meshes)[mi];
+                        if (!mt->polygonLogicalAliases.empty()) {
+                            for (size_t li = 0; li < mt->polygonLogicalAliases.size() && li < model.reference.vertices.size(); ++li) {
+                                for (u32 alias : mt->polygonLogicalAliases[li]) {
+                                    if (alias < cm.positions.size()) {
+                                        const Vec3f& pt = cm.positions[alias];
+                                        observed.set(model.reference.vertices[li].first, {pt.x, pt.y, pt.z});
+                                        break;
+                                    }
+                                }
+                            }
+                        } else {
+                            for (size_t vi = 0; vi < cm.positions.size() && vi < model.reference.vertices.size(); ++vi) {
+                                const Vec3f& pt = cm.positions[vi];
+                                observed.set(model.reference.vertices[vi].first, {pt.x, pt.y, pt.z});
+                            }
+                        }
+                    }
+                }
+                std::vector<morph_math::InverseTarget> targets;
+                std::unordered_set<std::string> seen;
+                if (state && !state->selectedComponents.empty()) {
+                    for (const auto& c : state->selectedComponents) {
+                        std::string k = morph_math::mathKeyFromRaw(c);
+                        if (!mt->isSplineDomain && !mt->polygonVertexIds.empty()) {
+                            char* ep = nullptr;
+                            const long iv = std::strtol(k.c_str(), &ep, 10);
+                            if (ep && *ep == '\0' && iv >= 0 && static_cast<size_t>(iv) < mt->polygonVertexIds.size()) {
+                                k = mt->polygonVertexIds[static_cast<size_t>(iv)];
+                            }
+                        }
+                        if (const Vec3d* obs = observed.find(k); obs && restPts.contains(k) && seen.insert(k).second) {
+                            targets.push_back({k, *obs, 1.0});
+                        }
+                    }
+                }
+                if (targets.empty()) {
+                    for (size_t i = 0; i < restPts.size(); ++i) {
+                        const Vec3d* obs = observed.find(restPts.ids[i]);
+                        if (obs && length(*obs - restPts.pts[i]) > 1e-9 && seen.insert(restPts.ids[i]).second) {
+                            targets.push_back({restPts.ids[i], *obs, 1.0});
+                        }
+                    }
+                }
+                if (targets.empty()) {
+                    return {true, "{\"tag\":" + formatTagJson(*mt) + "}", id};
+                }
+                morph_math::InverseOptions opts{};
+                opts.tolerance  = 1e-9; // 1e-6 mm in meters
+                opts.damping    = 1e-5;
+                opts.iterations = 32u;
+                opts.restart    = true;
+                const auto res = morph_math::solveInverse(model, targets, opts);
+                for (size_t pi = 0; pi < mt->poses.size() && pi < res.values.size(); ++pi) {
+                    const f64 mn = mt->poses[pi].minWeight;
+                    const f64 mx = mt->poses[pi].maxWeight;
+                    const f64 span = (mx > mn) ? (mx - mn) : 1.0;
+                    mt->poses[pi].weight = ((res.values[pi] - mn) / span) * 100.0;
+                }
+                ++mt->evalRevision;
+                evalNow();
+                commitMorphUndo(beforeSnap, "Solve Morph");
+                std::ostringstream oss;
+                oss.precision(15);
+                oss << "{\"tag\":" << formatTagJson(*mt)
+                    << ",\"result\":{\"values\":[";
+                for (size_t i = 0; i < res.values.size(); ++i) {
+                    if (i > 0u) oss << ",";
+                    oss << res.values[i];
+                }
+                oss << "],\"iterations\":" << res.iterations
+                    << ",\"error\":" << (res.error * 1000.0)
+                    << ",\"converged\":" << (res.converged ? "true" : "false")
+                    << ",\"active\":" << res.active << "}}";
+                return {true, oss.str(), id};
+            }
+
             const u32 idx = resolvePoseIdx(poseTok);
             if (act == "renamepose" || act == "rename") {
                 const auto* nm = CommandBus::getArg<std::string>(args, "name");
@@ -637,7 +890,7 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
             if (act == "remove" && (!poseTok || poseTok->empty())) {
                 if (mt->editSession.active) scene.exitMorphEditSession(id);
                 scene.removeMorphTag(id);
-                scene.markCadDirty();
+                evalNow();
                 commitMorphUndo(beforeSnap, "Remove Morph Tag");
                 return {true, "Removed MorphTag", id};
             }
@@ -646,26 +899,215 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 const std::string removedName = mt->poses[idx].name;
                 scene.animation().removeMorphPoseTracks(scene.guids()[scene.toDense(id)], mt->uid, removedName, idx);
                 mt->removePose(idx);
-                scene.markCadDirty();
+                evalNow();
                 commitMorphUndo(beforeSnap, "Delete Morph Pose");
                 return {true, "Deleted pose", id};
             }
-            if (act == "options") {
-                if (idx >= mt->poses.size()) return {false, "Pose not found"};
-                if (args.contains("min")) mt->poses[idx].minWeight = readDouble(args, "min", mt->poses[idx].minWeight);
-                if (args.contains("max")) mt->poses[idx].maxWeight = readDouble(args, "max", mt->poses[idx].maxWeight);
-                if (const auto* nc = CommandBus::getArg<bool>(args, "nativeCurves")) mt->poses[idx].nativeCurves = *nc;
-                if (const auto* interpArg = CommandBus::getArg<std::string>(args, "interpolation"); interpArg && !interpArg->empty()) {
-                    const std::string s = toLowerCopy(*interpArg);
-                    if (s == "arc") mt->poses[idx].interp = MorphInterp::Arc;
-                    else if (s == "spline") mt->poses[idx].interp = MorphInterp::Spline;
-                    else if (s == "linear") mt->poses[idx].interp = MorphInterp::Linear;
+
+            if (act == "set" || act == "key" || act == "options" || act == "setweight" || act == "weights" || act == "values") {
+                const bool hasPoseEdit = args.contains("regions") || args.contains("deltas") || args.contains("groups") ||
+                                         args.contains("interpolation") || args.contains("nativeCurves") ||
+                                         args.contains("min") || args.contains("max") || act == "key" || act == "options";
+                if (hasPoseEdit && idx >= mt->poses.size()) return {false, "Add or select a Morph first"};
+                if (args.contains("regions") && args.contains("deltas")) return {false, "Choose region keys or sparse deltas"};
+
+                if (idx < mt->poses.size()) {
+                    mt->activePoseIndex = idx;
+                    mt->activePoseId = mt->poses[idx].id;
                 }
-                scene.markCadDirty();
-                commitMorphUndo(beforeSnap, "Morph Pose Options");
-                return {true, "Updated Morph pose options", id};
-            }
-            if (act == "setweight" || act == "weights" || act == "values" || act == "set") {
+                if (mt->editSession.active) scene.exitMorphEditSession(id);
+
+                if (const auto* dStr = CommandBus::getArg<std::string>(args, "deltas"); dStr && !dStr->empty()) {
+                    SimpleJson arr{};
+                    if (!parseSimpleJson(*dStr, arr) || arr.k != SimpleJson::K::Arr) {
+                        return {false, "Invalid sparse delta array"};
+                    }
+                    auto& p = mt->poses[idx];
+                    MorphInterp nextInterp = p.interp;
+                    if (const auto* is = CommandBus::getArg<std::string>(args, "interpolation"); is && !is->empty()) {
+                        const std::string lo = toLowerCopy(*is);
+                        if (lo == "linear") nextInterp = MorphInterp::Linear;
+                        else if (lo == "arc") nextInterp = MorphInterp::Arc;
+                        else if (lo == "spline") nextInterp = MorphInterp::Spline;
+                        else return {false, "Unknown Morph interpolation: " + *is};
+                    }
+                    p.keys.clear();
+                    p.hasKeysField = false;
+                    p.curveMeta.clear();
+                    p.nativeCurves = false;
+                    p.deltas.clear();
+                    p.handleDeltas.clear();
+                    const morph_math::ReferenceData ref = mt->buildReferenceData();
+                    std::unordered_map<std::string, u32> vIdxMap;
+                    for (u32 i = 0; i < ref.vertices.size(); ++i) vIdxMap.emplace(ref.vertices[i].first, i);
+                    for (const auto& row : arr.a) {
+                        if (row.k != SimpleJson::K::Arr || row.a.size() != 2u || row.a[0].k != SimpleJson::K::Str ||
+                            row.a[1].k != SimpleJson::K::Arr || row.a[1].a.size() != 3u) {
+                            return {false, "Invalid sparse delta"};
+                        }
+                        const std::string& keyStr = row.a[0].s;
+                        const Vec3f dv{
+                            static_cast<f32>(row.a[1].a[0].n * 0.001),
+                            static_cast<f32>(row.a[1].a[1].n * 0.001),
+                            static_cast<f32>(row.a[1].a[2].n * 0.001),
+                        };
+                        if (keyStr.rfind("ha:", 0) == 0 || keyStr.rfind("hb:", 0) == 0 ||
+                            keyStr.rfind("fi:", 0) == 0 || keyStr.rfind("fo:", 0) == 0) {
+                            p.handleDeltas.emplace_back(keyStr, dv);
+                        } else {
+                            std::string mk = morph_math::mathKeyFromRaw(keyStr);
+                            auto vit = vIdxMap.find(mk);
+                            if (vit == vIdxMap.end()) return {false, "Unknown Morph delta control: " + keyStr};
+                            if (!mt->isSplineDomain && !mt->polygonLogicalAliases.empty() && vit->second < mt->polygonLogicalAliases.size()) {
+                                for (u32 alias : mt->polygonLogicalAliases[vit->second]) p.deltas.emplace_back(alias, dv);
+                            } else {
+                                p.deltas.emplace_back(vit->second, dv);
+                            }
+                        }
+                    }
+                    p.interp = nextInterp;
+                    if (nextInterp != MorphInterp::Linear) {
+                        // Exact PWA parity: non-Linear sparse deltas are captured into region keys!
+                        const morph_math::MorphModel tmpM = mt->buildMathModel(static_cast<i32>(idx), 1.0);
+                        if (!tmpM.morphs.empty()) {
+                            p.keys = tmpM.morphs[0].keys;
+                            p.hasKeysField = true;
+                            p.deltas.clear();
+                            p.handleDeltas.clear();
+                        }
+                    }
+                }
+
+                if (const auto* rStr = CommandBus::getArg<std::string>(args, "regions"); rStr && !rStr->empty()) {
+                    SimpleJson arr{};
+                    if (!parseSimpleJson(*rStr, arr) || arr.k != SimpleJson::K::Arr) {
+                        return {false, "Invalid Morph regions"};
+                    }
+                    auto& p = mt->poses[idx];
+                    const morph_math::ReferenceData ref = mt->buildReferenceData();
+                    const morph_math::PointMap pts = morph_math::extractPoints(ref);
+                    const f64 framePct = static_cast<f64>(CommandBus::getArg<i64>(args, "frame") ? *CommandBus::getArg<i64>(args, "frame") : 100);
+                    const f64 q = p.minWeight + (framePct / 100.0) * (p.maxWeight - p.minWeight);
+                    MorphKeyFrame kf{};
+                    kf.q = q;
+                    for (const auto& rj : arr.a) {
+                        if (rj.k != SimpleJson::K::Obj) return {false, "Invalid Morph region"};
+                        const auto* ctrls = rj.find("controls");
+                        const auto* cen = rj.find("center");
+                        const auto* ax = rj.find("axis");
+                        const auto* ang = rj.find("angle");
+                        if (!ctrls || ctrls->k != SimpleJson::K::Arr || ctrls->a.empty() ||
+                            !cen || cen->k != SimpleJson::K::Arr || cen->a.size() != 3u ||
+                            !ax || ax->k != SimpleJson::K::Arr || ax->a.size() != 3u ||
+                            !ang || ang->k != SimpleJson::K::Num || !std::isfinite(ang->n) || std::abs(ang->n) > 180.0) {
+                            return {false, "Invalid Morph region"};
+                        }
+                        const Vec3d axisV{ax->a[0].n, ax->a[1].n, ax->a[2].n};
+                        if (length(axisV) < 1e-12) return {false, "Invalid Morph region"};
+                        std::vector<std::string> ids;
+                        ids.reserve(ctrls->a.size());
+                        std::unordered_set<std::string> seen;
+                        for (const auto& cv : ctrls->a) {
+                            if (cv.k != SimpleJson::K::Str) return {false, "Invalid Morph region"};
+                            const std::string mk = morph_math::mathKeyFromRaw(cv.s);
+                            if (!pts.contains(mk) || !seen.insert(mk).second) return {false, "Unknown or duplicate Morph region control"};
+                            ids.push_back(mk);
+                        }
+                        morph_math::RegionTransformInput tr{};
+                        tr.hasCenter = true;
+                        tr.center = {cen->a[0].n * 0.001, cen->a[1].n * 0.001, cen->a[2].n * 0.001};
+                        tr.axis = axisV;
+                        tr.angleDeg = ang->n;
+                        if (const auto* pos = rj.find("position"); pos && pos->k == SimpleJson::K::Arr && pos->a.size() == 3u) {
+                            tr.position = {pos->a[0].n * 0.001, pos->a[1].n * 0.001, pos->a[2].n * 0.001};
+                        }
+                        if (const auto* scl = rj.find("scale"); scl && scl->k == SimpleJson::K::Arr && scl->a.size() == 3u) {
+                            if (scl->a[0].n <= 0.0 || scl->a[1].n <= 0.0 || scl->a[2].n <= 0.0) return {false, "Invalid Morph region"};
+                            tr.scale = {scl->a[0].n, scl->a[1].n, scl->a[2].n};
+                        }
+                        if (const auto* rf = rj.find("referenceFrame"); rf && rf->k == SimpleJson::K::Bool) {
+                            tr.referenceFrame = rf->b;
+                        }
+                        MorphRegionOp reg{};
+                        std::string err;
+                        if (!morph_math::buildRegion(pts, ids, tr, {}, reg, &err)) {
+                            return {false, err.empty() ? "Failed to build Morph region" : err};
+                        }
+                        kf.regions.push_back(std::move(reg));
+                    }
+                    p.keys.erase(
+                        std::remove_if(p.keys.begin(), p.keys.end(),
+                                       [q](const MorphKeyFrame& k) { return std::abs(k.q - q) <= 1e-9; }),
+                        p.keys.end());
+                    p.keys.push_back(std::move(kf));
+                    std::sort(p.keys.begin(), p.keys.end(), [](const MorphKeyFrame& a, const MorphKeyFrame& b) { return a.q < b.q; });
+                    p.hasKeysField = true;
+                    p.deltas.clear();
+                    p.handleDeltas.clear();
+                }
+
+                if (const auto* gStr = CommandBus::getArg<std::string>(args, "groups"); gStr && !gStr->empty()) {
+                    SimpleJson arr{};
+                    if (!parseSimpleJson(*gStr, arr) || arr.k != SimpleJson::K::Arr) {
+                        return {false, "Invalid Morph transform groups"};
+                    }
+                    auto& p = mt->poses[idx];
+                    const morph_math::ReferenceData ref = mt->buildReferenceData();
+                    const morph_math::PointMap pts = morph_math::extractPoints(ref);
+                    std::vector<MorphTransformGroup> builtGroups;
+                    for (const auto& gj : arr.a) {
+                        if (gj.k != SimpleJson::K::Obj) return {false, "Invalid Morph transform group"};
+                        const auto* ctrls = gj.find("controls");
+                        const auto* axes = gj.find("axes");
+                        if (!ctrls || ctrls->k != SimpleJson::K::Arr || ctrls->a.empty() ||
+                            !axes || axes->k != SimpleJson::K::Arr || axes->a.size() != 3u) {
+                            return {false, "Invalid Morph transform group"};
+                        }
+                        MorphTransformGroup grp{};
+                        for (const auto& cv : ctrls->a) {
+                            if (cv.k != SimpleJson::K::Str) return {false, "Invalid Morph transform group"};
+                            const std::string mk = morph_math::mathKeyFromRaw(cv.s);
+                            if (!pts.contains(mk)) return {false, "Invalid Morph transform group"};
+                            grp.ids.push_back(mk);
+                        }
+                        Vec3d axPts[3]{};
+                        for (size_t a = 0; a < 3u; ++a) {
+                            if (axes->a[a].k != SimpleJson::K::Str) return {false, "Invalid Morph transform group"};
+                            const std::string mk = morph_math::mathKeyFromRaw(axes->a[a].s);
+                            const Vec3d* ap = pts.find(mk);
+                            if (!ap) return {false, "Invalid Morph transform group"};
+                            grp.frame.axes[a] = mk;
+                            axPts[a] = *ap;
+                        }
+                        if (length(cross(axPts[1] - axPts[0], axPts[2] - axPts[0])) < 1e-11) {
+                            return {false, "Morph transform axes must not be collinear"};
+                        }
+                        Vec3d cen = axPts[0];
+                        if (const auto* cv = gj.find("center"); cv && cv->k == SimpleJson::K::Arr && cv->a.size() == 3u) {
+                            cen = {cv->a[0].n * 0.001, cv->a[1].n * 0.001, cv->a[2].n * 0.001};
+                        }
+                        std::string err;
+                        if (!morph_math::computeAnchor(pts, cen, {}, grp.frame.anchor, &err)) {
+                            return {false, err.empty() ? "Invalid Morph transform group" : err};
+                        }
+                        builtGroups.push_back(std::move(grp));
+                    }
+                    p.transformGroups = std::move(builtGroups);
+                }
+
+                if (idx < mt->poses.size()) {
+                    if (args.contains("min")) mt->poses[idx].minWeight = readDouble(args, "min", mt->poses[idx].minWeight);
+                    if (args.contains("max")) mt->poses[idx].maxWeight = readDouble(args, "max", mt->poses[idx].maxWeight);
+                    if (const auto* nc = CommandBus::getArg<bool>(args, "nativeCurves")) mt->poses[idx].nativeCurves = *nc;
+                    if (const auto* interpArg = CommandBus::getArg<std::string>(args, "interpolation"); interpArg && !interpArg->empty()) {
+                        const std::string s = toLowerCopy(*interpArg);
+                        if (s == "arc") mt->poses[idx].interp = MorphInterp::Arc;
+                        else if (s == "spline") mt->poses[idx].interp = MorphInterp::Spline;
+                        else if (s == "linear") mt->poses[idx].interp = MorphInterp::Linear;
+                        else return {false, "Unknown Morph interpolation: " + *interpArg};
+                    }
+                }
+
                 if (const auto* vals = CommandBus::getArg<std::string>(args, "values"); vals && !vals->empty()) {
                     SimpleJson obj{};
                     if (!parseSimpleJson(*vals, obj) || obj.k != SimpleJson::K::Obj) {
@@ -685,31 +1127,24 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                         updates.emplace_back(foundIdx, pv.n);
                     }
                     for (const auto& [pi, w] : updates) mt->setPoseWeight(pi, w);
-                    scene.markCadDirty();
-                    if (meshes) {
-                        std::vector<u32> reb;
-                        scene.evaluateCadGenerators(*meshes, reb);
-                    }
-                    commitMorphUndo(beforeSnap, "Set Morph Weights");
-                    return {true, "Updated pose weights", id};
+                } else if ((act == "setweight" || act == "weights" || act == "values") && idx < mt->poses.size()) {
+                    mt->setPoseWeight(idx, readDouble(args, "max", mt->poses[idx].weight));
                 }
-                if (idx >= mt->poses.size()) return {false, "Pose not found"};
-                mt->setPoseWeight(idx, readDouble(args, "max", mt->poses[idx].weight));
-                scene.markCadDirty();
-                if (meshes) {
-                    std::vector<u32> reb;
-                    scene.evaluateCadGenerators(*meshes, reb);
-                }
-                commitMorphUndo(beforeSnap, "Set Morph Weight");
-                return {true, "Updated pose weight", id};
+
+                mt->mode = MorphMode::Solve;
+                ++mt->evalRevision;
+                evalNow();
+                commitMorphUndo(beforeSnap, "Edit Morph");
+                return {true, "{\"tag\":" + formatTagJson(*mt) + "}", id};
             }
+
             if (act == "setinterp" || act == "interpolation") {
                 const auto* interpArg = CommandBus::getArg<std::string>(args, "interpolation");
                 const std::string s = interpArg ? toLowerCopy(*interpArg) : "linear";
                 if (s != "linear" && s != "arc" && s != "spline") return {false, "Unknown Morph interpolation: " + s};
                 const MorphInterp mi = (s == "arc") ? MorphInterp::Arc : (s == "spline" ? MorphInterp::Spline : MorphInterp::Linear);
                 if (idx >= mt->poses.size() || !mt->setPoseInterp(idx, mi)) return {false, "Pose not found"};
-                scene.markCadDirty();
+                evalNow();
                 commitMorphUndo(beforeSnap, "Set Morph Interpolation");
                 return {true, "Updated Morph interp", id};
             }
@@ -794,22 +1229,58 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                     if (splineSrc.isValid()) {
                         if (const auto* sd = scene.splineData(splineSrc)) {
                             dstTag.captureSplineRest(sd->cage);
-                            // Nearest-vertex transfer of baked skeletal pose displacements onto spline cage controls
+                            // Nearest-vertex transfer + local rigid polar handle rotation onto spline cage controls
+                            const size_t srcCount = srcTag.restPositions.size();
                             for (const auto& sp : srcTag.poses) {
                                 SplineCageData posedCage = sd->cage;
+                                std::vector<Vec3d> srcDeltas(srcCount, Vec3d{0.0, 0.0, 0.0});
+                                for (const auto& [di, dd] : sp.deltas) {
+                                    if (di < srcCount) srcDeltas[di] = Vec3d{dd.x, dd.y, dd.z};
+                                }
+                                std::vector<std::array<f64, 4>> vertQuats(posedCage.vertices.size(), {0.0, 0.0, 0.0, 1.0});
                                 for (size_t vi = 0; vi < posedCage.vertices.size(); ++vi) {
                                     const Vec3d vp = posedCage.vertices[vi].pos;
-                                    f64 bestD2 = 1e30; Vec3f bestDelta{};
-                                    for (size_t rvi = 0; rvi < srcTag.restPositions.size(); ++rvi) {
+                                    // Find up to 8 nearest source rest vertices for position transfer & local rigid fit
+                                    std::vector<std::pair<f64, size_t>> nearest;
+                                    nearest.reserve(srcCount);
+                                    for (size_t rvi = 0; rvi < srcCount; ++rvi) {
                                         const Vec3d rp{srcTag.restPositions[rvi].x, srcTag.restPositions[rvi].y, srcTag.restPositions[rvi].z};
-                                        const f64 d2 = dot(vp - rp, vp - rp);
-                                        if (d2 < bestD2) {
-                                            bestD2 = d2;
-                                            bestDelta = {};
-                                            for (const auto& [di, dd] : sp.deltas) if (di == rvi) { bestDelta = dd; break; }
+                                        nearest.emplace_back(dot(vp - rp, vp - rp), rvi);
+                                    }
+                                    const size_t kNear = std::min<size_t>(nearest.size(), 8u);
+                                    if (kNear > 0u) {
+                                        std::nth_element(nearest.begin(), nearest.begin() + static_cast<std::ptrdiff_t>(kNear - 1u), nearest.end(),
+                                            [](const auto& a, const auto& b) { return a.first < b.first; });
+                                        std::sort(nearest.begin(), nearest.begin() + static_cast<std::ptrdiff_t>(kNear),
+                                            [](const auto& a, const auto& b) { return a.first < b.first; });
+                                        posedCage.vertices[vi].pos = posedCage.vertices[vi].pos + srcDeltas[nearest[0].second];
+                                        if (kNear >= 3u) {
+                                            morph_math::PointMap restPm, posedPm;
+                                            std::vector<std::string> fitIds;
+                                            fitIds.reserve(kNear);
+                                            for (size_t k = 0; k < kNear; ++k) {
+                                                const size_t rvi = nearest[k].second;
+                                                const Vec3d rp{srcTag.restPositions[rvi].x, srcTag.restPositions[rvi].y, srcTag.restPositions[rvi].z};
+                                                const std::string key = "k" + std::to_string(k);
+                                                restPm.set(key, rp);
+                                                posedPm.set(key, rp + srcDeltas[rvi]);
+                                                fitIds.push_back(key);
+                                            }
+                                            vertQuats[vi] = morph_math::fitRigid(restPm, posedPm, fitIds).rotation;
                                         }
                                     }
-                                    posedCage.vertices[vi].pos = posedCage.vertices[vi].pos + Vec3d{bestDelta.x, bestDelta.y, bestDelta.z};
+                                }
+                                for (size_t si = 0; si < posedCage.segments.size(); ++si) {
+                                    auto& seg = posedCage.segments[si];
+                                    if (seg.a < vertQuats.size()) seg.ha = morph_math::rotateByQuat(seg.ha, vertQuats[seg.a]);
+                                    if (seg.b < vertQuats.size()) seg.hb = morph_math::rotateByQuat(seg.hb, vertQuats[seg.b]);
+                                }
+                                for (size_t fi = 0; fi < posedCage.freeHandles.size(); ++fi) {
+                                    auto& fh = posedCage.freeHandles[fi];
+                                    if (fh.vertex < vertQuats.size()) {
+                                        if (dot(fh.in,  fh.in)  > 1e-18) fh.in  = morph_math::rotateByQuat(fh.in,  vertQuats[fh.vertex]);
+                                        if (dot(fh.out, fh.out) > 1e-18) fh.out = morph_math::rotateByQuat(fh.out, vertQuats[fh.vertex]);
+                                    }
                                 }
                                 dstTag.addPoseFromSpline(posedCage, sp.name, MorphInterp::Linear);
                             }

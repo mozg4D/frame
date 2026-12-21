@@ -130,6 +130,21 @@ bool evaluatePolygonMorphPreservingVertices(SceneStore& scene, EntityId id, Morp
                 for (u32 a = offsets[vertex]; a < offsets[vertex + 1u]; ++a) pose.deltas.emplace_back(aliases[a], delta);
             }
         }
+        if (!morph.polygonLogicalAliases.empty()) {
+            std::vector<u32> meshToLogical(beforeCount, kInvalidU32);
+            for (u32 li = 0; li < morph.polygonLogicalAliases.size(); ++li) {
+                for (u32 a : morph.polygonLogicalAliases[li]) {
+                    if (a < beforeCount) meshToLogical[a] = li;
+                }
+            }
+            for (size_t alias = beforeCount; alias < afterVertexToBefore.size(); ++alias) {
+                const u32 orig = afterVertexToBefore[alias];
+                if (orig < beforeCount && meshToLogical[orig] < morph.polygonLogicalAliases.size()) {
+                    morph.polygonLogicalAliases[meshToLogical[orig]].push_back(static_cast<u32>(alias));
+                }
+            }
+        }
+        morph.restIndices = mesh.indices;
         hash::extendImportedMeshAliases(scene, id, beforeCount, beforeIndices, mesh, afterVertexToBefore);
     }
     mesh.recomputeBounds();
@@ -206,14 +221,31 @@ u64 fieldHeapBytes(const FrameFieldEntry& field) {
 
 u64 morphHeapBytes(const MorphTag& morph) {
     u64 bytes = stringHeapBytes(morph.uid) + stringHeapBytes(morph.activePoseId) +
-                vectorHeapBytes(morph.restPositions) + splineCageHeapBytes(morph.restCage) +
+                vectorHeapBytes(morph.restPositions) + vectorHeapBytes(morph.restIndices) +
+                splineCageHeapBytes(morph.restCage) +
                 vectorHeapBytes(morph.poses) + vectorHeapBytes(morph.editSession.origWeights);
+    for (const auto& vid : morph.polygonVertexIds) bytes += stringHeapBytes(vid);
+    for (const auto& al : morph.polygonLogicalAliases) bytes += vectorHeapBytes(al);
     for (const auto& pose : morph.poses) {
         bytes += stringHeapBytes(pose.id) + stringHeapBytes(pose.name) +
                  vectorHeapBytes(pose.deltas) + vectorHeapBytes(pose.handleDeltas) +
-                 vectorHeapBytes(pose.rawKeysValue) + vectorHeapBytes(pose.rawCurveMetaValue) +
-                 vectorHeapBytes(pose.rawTransformGroupsValue);
+                 vectorHeapBytes(pose.keys) + vectorHeapBytes(pose.curveMeta) +
+                 vectorHeapBytes(pose.transformGroups);
         for (const auto& [hKey, _] : pose.handleDeltas) bytes += stringHeapBytes(hKey);
+        for (const auto& kf : pose.keys) {
+            bytes += vectorHeapBytes(kf.regions);
+            for (const auto& r : kf.regions) {
+                bytes += vectorHeapBytes(r.ids) + stringHeapBytes(r.supportKey) +
+                         vectorHeapBytes(r.frame.anchor.ids) + vectorHeapBytes(r.frame.anchor.w);
+                for (const auto& id : r.ids) bytes += stringHeapBytes(id);
+            }
+        }
+        for (const auto& cm : pose.curveMeta) {
+            bytes += stringHeapBytes(cm.path) + vectorHeapBytes(cm.keys);
+        }
+        for (const auto& tg : pose.transformGroups) {
+            bytes += vectorHeapBytes(tg.ids) + vectorHeapBytes(tg.frame.anchor.ids) + vectorHeapBytes(tg.frame.anchor.w);
+        }
     }
     return bytes;
 }

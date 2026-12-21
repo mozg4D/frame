@@ -2996,6 +2996,169 @@ async function main() {
             results.push({ name: 'Phase 3b Unified Polygon Ops', jsMs: wasmMs3b, wasmMs: wasmMs3b });
         }
 
+        // =========================================================================
+        // 29. Phase 5a Unified FrameMorph (C++23 WASM vs r248 Golden & Source Hygiene)
+        // =========================================================================
+        {
+            // Source hygiene: superseded JS morph math must stay removed from index.html.
+            for (const sym of [
+                'function robustInverse(', 'function inverseSubset(', 'function applyRegion(',
+                'function frameMorphEvaluateNative(', 'function polarRotation3x3(',
+                'function evaluateGLTFSkeleton(', 'function computeTargetSkinWeights(',
+            ]) {
+                assert.equal(HTML.includes(sym), false, `Superseded Morph JS helper ${sym} still present in index.html`);
+            }
+
+            const browserCore = await loadActualBrowserFrameWasmCore();
+            const morphStatsBefore = browserCore.diagnostics().stats.morphOps;
+            const golden = JSON.parse(fs.readFileSync(path.join(ROOT, 'tests/scenes/morph-r248-reference.json'), 'utf8'));
+
+            const tEval0 = performance.now();
+            let maxEvalErr = 0;
+            for (const sample of golden.samples) {
+                const gotL = loader.morphEvaluate(golden.model, sample.values);
+                const gotB = browserCore.morphEvaluate(golden.model, sample.values);
+                assert.deepEqual(gotL, gotB, 'morphEvaluate loader vs browserCore bit-exact');
+                for (const [id, pt] of Object.entries(sample.points)) {
+                    assert.ok(gotL[id], `morphEvaluate missing point ${id}`);
+                    for (let a = 0; a < 3; a++) {
+                        const err = Math.abs(gotL[id][a] - pt[a]);
+                        if (err > maxEvalErr) maxEvalErr = err;
+                        assert.ok(err < 1e-10, `r248 morphEvaluate ${id}[${a}] err=${err}`);
+                    }
+                }
+            }
+            const invL = loader.morphInverse(golden.model, golden.targets, { tolerance: 1e-6 });
+            const invB = browserCore.morphInverse(golden.model, golden.targets, { tolerance: 1e-6 });
+            assert.deepEqual(invL, invB, 'morphInverse loader vs browserCore bit-exact');
+            assert.equal(invL.converged, true, 'r248 morphInverse converged');
+            assert.equal(invL.iterations, golden.inverse.iterations, 'r248 morphInverse iterations exact');
+            let maxInvErr = 0;
+            for (let i = 0; i < golden.inverse.values.length; i++) {
+                const err = Math.abs(invL.values[i] - golden.inverse.values[i]);
+                if (err > maxInvErr) maxInvErr = err;
+                assert.ok(err < 1e-9, `r248 morphInverse val[${i}] err=${err}`);
+            }
+
+            // Primitives: anchor, frame, region, fit, capture, adapt, adaptPolygon
+            const refPts = { a: [0,0,0], b: [20,0,0], c: [20,10,0], d: [40,0,0], e: [40,10,0] };
+            const an = loader.morphAnchor(refPts, [20, 0, 0], ['b']);
+            assert.ok(an.ids.includes('b') && an.ids.length >= 3, 'morphAnchor valid basis');
+            const fr = loader.morphFrame(refPts, [20, 0, 0], ['d', 'e']);
+            assert.equal(fr.axes.length, 3, 'morphFrame 3 axes');
+            const rg = loader.morphRegion(refPts, ['d', 'e'], { center: [20, 0, 0], axis: [0, 0, 1], angle: 65 });
+            assert.deepEqual(rg.ids, ['d', 'e'], 'morphRegion ids');
+            const rotTarget = { ...refPts, d: [20, 20, 0], e: [10, 20, 0] };
+            const fitted = loader.morphFit(refPts, rotTarget, ['d', 'e']);
+            assert.ok(fitted.error < 1e-10, `morphFit rigid error=${fitted.error}`);
+            const capKey = loader.morphCapture(golden.model.reference, {
+                ...loader.morphEvaluate(golden.model, [0, 0]),
+                d: [20, 20, 0], e: [10, 20, 0],
+            }, 1);
+            assert.equal(capKey.q, 1, 'morphCapture q=1');
+            assert.ok(capKey.regions.length > 0, 'morphCapture created regions');
+
+            // nativeCurves + curveMeta (r248 cubic midpoint = 80.0) + transformGroups + morphPoseTracks
+            const trajRef = {
+                vertices: { v0: [0, 0, 10], v1: [100, 0, 0], v2: [0, 100, 0] },
+                segments: {
+                    s0: { id: 's0', a: 'v0', b: 'v1', ha: [0,0,0], hb: [0,0,0] },
+                    s1: { id: 's1', a: 'v1', b: 'v2', ha: [0,0,0], hb: [0,0,0] },
+                    s2: { id: 's2', a: 'v2', b: 'v0', ha: [0,0,0], hb: [0,0,0] },
+                },
+                freeHandles: {},
+            };
+            const trajCap100 = loader.morphCapture(trajRef, {
+                v0: [0, 100, 10], v1: [100, 0, 0], v2: [0, 100, 0],
+                'h:s0:ha': [0, 100, 10], 'h:s0:hb': [100, 0, 0],
+                'h:s1:ha': [100, 0, 0], 'h:s1:hb': [0, 100, 0],
+                'h:s2:ha': [0, 100, 0], 'h:s2:hb': [0, 100, 10],
+            }, 100);
+            const trajChannel = {
+                id: 'traj', name: 'Trajectory', min: 0, max: 100, value: 50,
+                interpolation: 'Spline', nativeCurves: true,
+                keys: [{ q: 0, regions: [] }, trajCap100],
+                curveMeta: {
+                    'point:v0': [
+                        [0, { axes: [0,1,2], interp: 'hard', modes: ['hard','soft','hard'], auto: [false,false,false], tout: [100/3, 100/3, 100/3], hout: [0, 80, 0] }],
+                        [100, { axes: [0,1,2], interp: 'hard', modes: ['hard','soft','hard'], auto: [false,false,false], tin: [100/3, 100/3, 100/3], hin: [0, 0, 0] }],
+                    ],
+                },
+            };
+            const ptTracks = loader.morphPoseTracks(trajRef, trajChannel);
+            assert.ok(ptTracks.tracks.get('point:v0')?.keys.size === 2 && ptTracks.affected.has('v0'), 'morphPoseTracks v0');
+            const trajOut = loader.morphEvaluate({ reference: trajRef, morphs: [trajChannel] }, [50]);
+            assert.ok(Math.abs(trajOut.v0[1] - 80) < 1e-8 && Math.abs(trajOut.v0[0]) < 1e-8 && Math.abs(trajOut.v0[2] - 10) < 1e-8,
+                `nativeCurves cubic midpoint expected [0,80,10], got ${JSON.stringify(trajOut.v0)}`);
+
+            // adaptPolygon: split edge 0:1 and confirm surviving + new vertex IDs and preserved keys/deltas
+            const polyBefore = {
+                reference: { vertices: { '0': [0,0,10], '1': [100,0,0], '2': [0,100,0] }, segments: {}, freeHandles: {} },
+                morphs: [
+                    { id: 'r1', name: 'R1', min: 0, max: 1, value: 0, interpolation: 'Arc', keys: [{ q: 0, regions: [] }, { q: 1, regions: [loader.morphRegion({ '0': [0,0,10], '1': [100,0,0], '2': [0,100,0] }, ['0'], { center: [0,0,10], position: [0,50,0] })] }] },
+                    { id: 'd1', name: 'D1', min: 0, max: 1, value: 0, interpolation: 'Linear', directDeltas: true, deltas: [['0', [0, 20, 0]]] },
+                ],
+            };
+            const ap = loader.morphAdaptPolygon(
+                polyBefore, ['0', '1', '2'],
+                new Float32Array([0,0,10, 100,0,0, 0,100,0, 50,0,5]),
+                new Uint32Array([0,3,2, 3,1,2]),
+            );
+            assert.equal(ap.vertexIds.length, 4, 'morphAdaptPolygon 4 vertexIds');
+            assert.equal(ap.vertexIds[0], '0', 'morphAdaptPolygon preserved v0 id');
+            assert.equal(ap.morphs[0].keys[1].regions.length, 1, 'morphAdaptPolygon kept region key');
+            assert.equal(ap.morphs[1].directDeltas, true, 'morphAdaptPolygon kept directDeltas flag');
+            assert.equal(ap.morphs[1].deltas.length, 1, 'morphAdaptPolygon kept surviving direct delta');
+
+            // morphBakeSkeleton: 90 deg Z joint rotation on curved spline verifies 3x3 polar handle rotation
+            const q90z = [0, 0, Math.SQRT1_2, Math.SQRT1_2];
+            const skBaked = loader.morphBakeSkeleton({
+                units: 1000,
+                nodes: [
+                    { parent: -1, t: [0,0,0], r: [0,0,0,1], s: [1,1,1] },
+                    { parent: 0, t: [0,0,0], r: [0,0,0,1], s: [1,1,1] },
+                ],
+                skin: {
+                    joints: [0, 1],
+                    inverseBindMatrices: [
+                        [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1],
+                        [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1],
+                    ],
+                },
+                animation: {
+                    samplers: [{ interpolation: 'LINEAR', comps: 4, times: [0, 1], values: [0,0,0,1, ...q90z] }],
+                    channels: [{ node: 1, sampler: 0, path: 'rotation' }],
+                },
+                meshNodeIndex: -1,
+                sourceSkin: {
+                    positions: new Float32Array([0,0,0, 100,0,0]),
+                    joints: new Uint16Array([0,0,0,0, 1,0,0,0]),
+                    weights: new Float32Array([1,0,0,0, 1,0,0,0]),
+                },
+                isSpline: true,
+                targetVertexIds: ['v0', 'v1'],
+                targetPositions: [[0,0,0], [100,0,0]],
+                targetSegments: [{ id: 's5', aIdx: 0, bIdx: 1, ha: [0,0,0], hb: [0, -33, 8] }],
+                sampleTimes: [1],
+            });
+            assert.equal(skBaked.length, 1, 'morphBakeSkeleton 1 pose');
+            const skMap = new Map(skBaked[0]);
+            const v1d = skMap.get('v:v1');
+            const hbd = skMap.get('hb:s5');
+            assert.ok(v1d && Math.abs(v1d[0] - (-100)) < 1e-8 && Math.abs(v1d[1] - 100) < 1e-8 && Math.abs(v1d[2]) < 1e-8,
+                `morphBakeSkeleton v1 delta expected [-100,100,0], got ${JSON.stringify(v1d)}`);
+            // Original hb = [0, -33, 8]; rotated +90 deg around Z -> [+33, 0, 8]; delta = [+33, +33, 0]
+            assert.ok(hbd && Math.abs(hbd[0] - 33) < 1e-8 && Math.abs(hbd[1] - 33) < 1e-8 && Math.abs(hbd[2]) < 1e-8,
+                `morphBakeSkeleton polar hb delta expected [33,33,0], got ${JSON.stringify(hbd)}`);
+
+            assert.ok(browserCore.diagnostics().stats.morphOps > morphStatsBefore, 'browserCore morphOps stat incremented');
+            const wasmMs5a = performance.now() - tEval0;
+            results.push({ name: 'Phase 5a Unified FrameMorph', jsMs: wasmMs5a, wasmMs: wasmMs5a, maxEvalErr, maxInvErr });
+            if (process.argv.includes('--verbose')) {
+                console.log(`Phase 5a Morph parity: maxEvalErr=${maxEvalErr.toExponential(2)} maxInvErr=${maxInvErr.toExponential(2)} polarHb=[${hbd.map(x => x.toFixed(4)).join(',')}]`);
+            }
+        }
+
         const memImg8 = new Uint8Array(8 * 8 * 4).fill(200);
         const memCubeCage = core.paramSolidCage('cube', { 'size x': 20, 'size y': 20, 'size z': 20 }, false).data;
         const memCubeRes = core.resolveCage(memCubeCage);
@@ -3008,6 +3171,20 @@ async function main() {
         ];
         const memSqIds = Object.keys(memPlanarSq.segments);
         const memProj = { frame: [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1], cx: 0, cy: 0, pixels: 1, ortho: true, near: 0.01, far: 100 };
+        const memMorphGolden = JSON.parse(fs.readFileSync(path.join(ROOT, 'tests/scenes/morph-r248-reference.json'), 'utf8'));
+        const memMorphZero = loader.morphEvaluate(memMorphGolden.model, [0, 0]);
+        const memMorphPolyBefore = {
+            reference: { vertices: { '0': [0,0,10], '1': [100,0,0], '2': [0,100,0] }, segments: {}, freeHandles: {} },
+            morphs: [{ id: 'd1', name: 'D1', min: 0, max: 1, value: 0, interpolation: 'Linear', directDeltas: true, deltas: [['0', [0, 20, 0]]] }],
+        };
+        const memMorphSkelInput = {
+            units: 1000,
+            nodes: [{ parent: -1, t: [0,0,0], r: [0,0,0,1], s: [1,1,1] }],
+            skin: { joints: [0], inverseBindMatrices: [[1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]] },
+            animation: { samplers: [{ interpolation: 'LINEAR', comps: 3, times: [0, 1], values: [0,0,0, 0,0.01,0] }], channels: [{ node: 0, sampler: 0, path: 'translation' }] },
+            meshNodeIndex: -1, sourceSkin: null, isSpline: false,
+            targetVertexIds: ['0'], targetPositions: [[0,0,0]], targetSegments: [], sampleTimes: [0.5],
+        };
         const runAllOnce = () => {
             core.buildChildPairBLAS(box.positions, [packed], [box.indices], [0], [box.indices.length]);
             core.buildTLAS(Float32Array.of(0, 1), Float32Array.of(0, 1), Float32Array.of(0, 1), Float32Array.of(1, 2), Float32Array.of(1, 2), Float32Array.of(1, 2), 2);
@@ -3117,6 +3294,15 @@ async function main() {
                 core.polygonKernel({ op: 'autoWeld', vertices: new Float32Array([0,0,0, 10,0,0, 10,0,0, 10,10,0]), indices: new Uint32Array([0,1,3, 2,3,1]), vertex: 2, tolerance: 0.1, movedAliases: [2] });
                 core.polygonKernel({ op: 'connect', parts: [{ vertices: box.positions, indices: box.indices, matrix: [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1] }] });
                 core.polygonKernel({ op: 'creaseNormals', vertices: box.positions, indices: box.indices, angle: 44 });
+            }
+            {
+                loader.morphEvaluate(memMorphGolden.model, [0.4, 0.6]);
+                loader.morphInverse(memMorphGolden.model, memMorphGolden.targets, { tolerance: 1e-6 });
+                loader.morphCapture(memMorphGolden.model.reference, memMorphZero, 1);
+                loader.morphAdapt(memMorphGolden.model, memMorphGolden.model.reference);
+                loader.morphAdaptPolygon(memMorphPolyBefore, ['0', '1', '2'], new Float32Array([0,0,10, 100,0,0, 0,100,0, 50,0,5]), new Uint32Array([0,3,2, 3,1,2]));
+                loader.morphPoseTracks(memMorphGolden.model.reference, memMorphGolden.model.morphs[0]);
+                loader.morphBakeSkeleton(memMorphSkelInput);
             }
         };
         for (let i = 0; i < 5; i++) runAllOnce();
