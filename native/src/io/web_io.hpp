@@ -135,4 +135,220 @@ bool parseDxfWeb(std::span<const u8> bytes,
                  ParsedDxfScene& out,
                  std::string* outError = nullptr);
 
+// -----------------------------------------------------------------------------
+// 4. STEP ISO 10303-21 Part-21 B-Rep Decoder (via shared surface_builder)
+// -----------------------------------------------------------------------------
+
+struct StepDecodeOptions {
+    bool rejectAssemblies = true; // PWA contract: reject MAPPED_ITEM / non-identity ITEM_DEFINED_TRANSFORMATION
+};
+
+struct StepPart {
+    std::string      name;
+    std::vector<f32> vertices; // vertexCount * 3 (Frame Y-up mm)
+    std::vector<u32> indices;  // triangleCount * 3
+};
+
+struct ParsedStepScene {
+    std::vector<StepPart> parts;
+};
+
+bool parseStepWeb(std::span<const u8> bytes,
+                  ParsedStepScene& out,
+                  std::string* outError = nullptr,
+                  const StepDecodeOptions& options = {});
+
+// -----------------------------------------------------------------------------
+// 5. glTF 2.0 / GLB Decoder (All 13 Extensions, Welding, Skinning, Skeleton)
+// -----------------------------------------------------------------------------
+
+struct GltfExternalResource {
+    std::string     uri;
+    std::vector<u8> bytes;
+    bool            missing = false;
+};
+
+struct GltfDecodeOptions {
+    f64  units             = 1000.0; // PWA mm = 1000.0; Frame.exe meters = 1.0
+    bool allowSkeletonOnly = false;
+    bool strictExtensions  = false;  // If true, fail on unsupported extensionsRequired
+    bool strictValidation  = false;  // If true, fail on malformed buffers/nodes/indices (desktop GLB strict tests)
+};
+
+struct GltfWebTexTransform {
+    bool hasOffset   = false;
+    f64  offset[2]   = {0.0, 0.0};
+    bool hasScale    = false;
+    f64  scale[2]    = {1.0, 1.0};
+    bool hasRotation = false;
+    f64  rotation    = 0.0;
+    bool hasTexCoord = false;
+    i32  texCoord    = 0;
+};
+
+struct GltfWebMaterial {
+    std::string         name;
+    f64                 h               = 0.0;   // 0..360
+    f64                 s               = 0.0;   // 0..100
+    f64                 l               = 100.0; // 0..100
+    f64                 rough           = 100.0; // 0..100
+    f64                 metal           = 100.0; // 0..100
+    f64                 emm             = 0.0;   // 0..100
+    f64                 opac            = 0.0;   // 0..100
+    f64                 bump            = 100.0; // 0..500
+    f64                 aoStrength      = 100.0; // 0..100
+    u8                  alphaMode       = 1;     // 1=OPAQUE, 2=MASK, 3=BLEND
+    f64                 alphaCutoff     = 50.0;  // 0..100
+    f64                 ior             = 1.5;
+    f64                 transmission    = 0.0;   // 0..100
+    i32                 normalImage     = -1;
+    i32                 aoImage         = -1;
+    i32                 image           = -1;
+    i32                 emissionImage   = -1;
+    bool                hasEmissionFactor = false;
+    std::array<f64, 3>  emissionFactor  = {0.0, 0.0, 0.0};
+    i32                 metalRoughImage = -1;
+    i32                 texcoord        = 0;
+    bool                hasTransform    = false;
+    GltfWebTexTransform transform{};
+};
+
+struct GltfWebImage {
+    bool            valid = false;
+    std::string     name;
+    std::vector<u8> bytes;
+};
+
+struct GltfWebMaterialRange {
+    u32 start    = 0;
+    u32 count    = 0;
+    i32 material = -1;
+};
+
+struct GltfWebMorphTarget {
+    std::vector<std::pair<u32, Vec3f>> deltas; // (welded vertex index, delta in scaled units)
+};
+
+struct GltfWebMesh {
+    std::string                       name;
+    std::vector<f32>                  positions;   // vertexCount * 3
+    std::vector<u32>                  indices;     // triangleCount * 3
+    bool                              hasUV        = false;
+    std::vector<f32>                  uv;          // triangleCount * 6 (per-corner u,v)
+    bool                              hasSkin      = false;
+    std::vector<u16>                  skinJoints;  // vertexCount * 4
+    std::vector<f32>                  skinWeights; // vertexCount * 4
+    std::vector<GltfWebMaterialRange> ranges;
+    std::vector<GltfWebMorphTarget>   morphTargets; // From primitive[0].targets[].POSITION (for desktop MorphTag)
+};
+
+struct GltfWebObject {
+    i32                 parentIndex = -1;
+    std::string         name;
+    std::array<f64, 12> matrix      = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0};
+    i32                 meshIndex   = -1; // Index into ParsedGltfScene::meshes, or -1 for Group
+    i32                 gltfNodeIndex = -1;
+};
+
+struct GltfSkelNode {
+    i32                 index     = 0;
+    std::string         name;
+    i32                 parent    = -1;
+    std::vector<i32>    children;
+    bool                hasMatrix = false;
+    std::array<f64, 16> matrix    = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+    std::array<f64, 3>  t         = {0, 0, 0};
+    std::array<f64, 4>  r         = {0, 0, 0, 1};
+    std::array<f64, 3>  s         = {1, 1, 1};
+    i32                 skin      = -1;
+    i32                 mesh      = -1;
+};
+
+struct GltfSkelSkin {
+    i32                              index    = 0;
+    std::string                      name;
+    i32                              skeleton = -1;
+    std::vector<i32>                 joints;
+    std::vector<std::array<f64, 16>> inverseBindMatrices;
+};
+
+struct GltfSkelSampler {
+    bool             valid         = false;
+    std::vector<f64> times;
+    std::vector<f64> values;
+    u32              comps         = 1;
+    std::string      interpolation = "LINEAR";
+};
+
+struct GltfSkelChannel {
+    i32         node    = -1;
+    std::string path;
+    i32         sampler = -1;
+};
+
+struct GltfSkelAnimation {
+    i32                          index    = 0;
+    std::string                  name;
+    f64                          duration = 0.0;
+    std::vector<GltfSkelChannel> channels;
+    std::vector<GltfSkelSampler> samplers;
+};
+
+struct GltfSkinnedMeshRef {
+    i32         nodeIndex = -1;
+    i32         meshIndex = -1; // Index into ParsedGltfScene::meshes
+    i32         gltfMeshIndex = -1;
+    i32         skinIndex = -1;
+    std::string name;
+};
+
+struct GltfWebSkeletonData {
+    std::vector<GltfSkelNode>      nodes;
+    std::vector<GltfSkelSkin>      skins;
+    std::vector<GltfSkelAnimation> animations;
+    std::vector<GltfSkinnedMeshRef> skinnedMeshes;
+    f64                            units = 1000.0;
+};
+
+struct GltfSkippedPrimitive {
+    i32         mesh      = 0;
+    i32         primitive = 0;
+    std::string reason;
+};
+
+struct GltfSkippedNode {
+    i32         node   = 0;
+    std::string reason;
+};
+
+struct GltfImportReport {
+    std::vector<std::string>          missingBuffers;
+    std::vector<std::string>          missingImages;
+    std::vector<std::string>          skippedImages;
+    std::vector<GltfSkippedPrimitive> skippedPrimitives;
+    std::vector<i32>                  skippedMeshes;
+    std::vector<GltfSkippedNode>      skippedNodes;
+    std::vector<std::string>          unsupportedExtensions;
+    std::vector<std::string>          ignoredFeatures;
+};
+
+struct ParsedGltfScene {
+    std::vector<GltfWebMaterial> materials;
+    std::vector<GltfWebImage>    images;
+    std::vector<GltfWebMesh>     meshes;
+    std::vector<GltfWebObject>   objects;
+    bool                         hasSkeletonData = false;
+    GltfWebSkeletonData          skeletonData{};
+    GltfImportReport             report{};
+};
+
+bool extractGltfExternalUris(std::span<const u8> primaryBytes,
+                             std::vector<std::string>& outUris);
+
+bool decodeGltfWeb(std::span<const u8> primaryBytes,
+                   std::span<const GltfExternalResource> externalResources,
+                   ParsedGltfScene& out,
+                   std::string* outError = nullptr,
+                   const GltfDecodeOptions& options = {});
+
 } // namespace frame::io

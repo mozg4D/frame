@@ -283,4 +283,292 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_parse_dxf(const uint8_t* dataPtr,
     return storeBytesResult(std::move(w.buf));
 }
 
+// =============================================================================
+// 4. STEP Decoder: returns "STPO" binary wire response
+// =============================================================================
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_parse_step(const uint8_t* dataPtr,
+                                                 uint32_t byteLen) {
+    setLastError("");
+    if (!readableRange(dataPtr, byteLen, 1u)) {
+        setLastError("Invalid STEP input buffer");
+        return 0u;
+    }
+    io::ParsedStepScene parsed{};
+    std::string err;
+    io::StepDecodeOptions opts{};
+    opts.rejectAssemblies = true;
+    if (!io::parseStepWeb(std::span<const u8>(dataPtr, byteLen), parsed, &err, opts)) {
+        setLastError(err.empty() ? "STEP: parse failed" : err);
+        return 0u;
+    }
+
+    WireWriter w;
+    w.buf.reserve(512u + parsed.parts.size() * 256u);
+    w.writeTag("STPO");
+    w.writeU32(static_cast<uint32_t>(parsed.parts.size()));
+    for (const auto& p : parsed.parts) {
+        w.writeStr(p.name);
+        const uint32_t vc = static_cast<uint32_t>(p.vertices.size() / 3u);
+        const uint32_t tc = static_cast<uint32_t>(p.indices.size() / 3u);
+        w.writeU32(vc);
+        w.writeU32(tc);
+        w.align4();
+        w.writeRaw(p.vertices.data(), static_cast<size_t>(vc) * 12u);
+        w.writeRaw(p.indices.data(), static_cast<size_t>(tc) * 12u);
+    }
+    return storeBytesResult(std::move(w.buf));
+}
+
+// =============================================================================
+// 5. glTF 2.0 / GLB Decoder: returns "GLTO" binary wire response
+// =============================================================================
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_decode_gltf(const uint8_t* dataPtr,
+                                                  uint32_t byteLen,
+                                                  const uint8_t* extPtr,
+                                                  uint32_t extLen,
+                                                  double units,
+                                                  uint32_t allowSkeletonOnly) {
+    setLastError("");
+    if (!readableRange(dataPtr, byteLen, 1u) || !readableRange(extPtr, extLen, 1u)) {
+        setLastError("Invalid glTF input buffer");
+        return 0u;
+    }
+
+    std::vector<io::GltfExternalResource> externals;
+    if (extPtr && extLen >= 8u) {
+        if (std::memcmp(extPtr, "GLTE", 4) != 0) {
+            setLastError("Invalid GLTE external resource packet");
+            return 0u;
+        }
+        size_t o = 4u;
+        auto rdU32 = [&](uint32_t& out) -> bool {
+            if (o + 4u > extLen) return false;
+            std::memcpy(&out, extPtr + o, 4u);
+            o += 4u;
+            return true;
+        };
+        uint32_t count = 0;
+        if (!rdU32(count)) { setLastError("Truncated GLTE header"); return 0u; }
+        externals.reserve(count);
+        for (uint32_t i = 0; i < count; ++i) {
+            if (o >= extLen) { setLastError("Truncated GLTE entry"); return 0u; }
+            const uint8_t missing = extPtr[o++];
+            uint32_t uLen = 0, dLen = 0;
+            if (!rdU32(uLen) || uLen > extLen - o) { setLastError("Truncated GLTE URI"); return 0u; }
+            std::string uri(reinterpret_cast<const char*>(extPtr + o), uLen);
+            o += uLen;
+            if (!rdU32(dLen) || dLen > extLen - o) { setLastError("Truncated GLTE payload"); return 0u; }
+            io::GltfExternalResource res{};
+            res.uri = std::move(uri);
+            res.missing = (missing != 0u);
+            if (!res.missing && dLen > 0u) {
+                res.bytes.assign(extPtr + o, extPtr + o + dLen);
+            }
+            o += dLen;
+            externals.push_back(std::move(res));
+        }
+    }
+
+    io::ParsedGltfScene parsed{};
+    std::string err;
+    io::GltfDecodeOptions opts{};
+    opts.units = (units > 0.0) ? units : 1000.0;
+    opts.allowSkeletonOnly = (allowSkeletonOnly != 0u);
+    opts.strictExtensions = false;
+    opts.strictValidation = false;
+    if (!io::decodeGltfWeb(std::span<const u8>(dataPtr, byteLen), externals, parsed, &err, opts)) {
+        setLastError(err.empty() ? "glTF decode failed" : err);
+        return 0u;
+    }
+
+    WireWriter w;
+    w.buf.reserve(1024u + parsed.meshes.size() * 256u + parsed.images.size() * 256u);
+    w.writeTag("GLTO");
+
+    // 1. Images
+    w.writeU32(static_cast<uint32_t>(parsed.images.size()));
+    for (const auto& img : parsed.images) {
+        w.writeU8(img.valid ? 1u : 0u);
+        if (img.valid) {
+            w.writeU32(static_cast<uint32_t>(img.bytes.size()));
+            w.writeRaw(img.bytes.data(), img.bytes.size());
+        }
+    }
+
+    // 2. Materials
+    w.writeU32(static_cast<uint32_t>(parsed.materials.size()));
+    for (const auto& m : parsed.materials) {
+        w.writeStr(m.name);
+        w.writeF64(m.h);
+        w.writeF64(m.s);
+        w.writeF64(m.l);
+        w.writeF64(m.rough);
+        w.writeF64(m.metal);
+        w.writeF64(m.emm);
+        w.writeF64(m.opac);
+        w.writeF64(m.bump);
+        w.writeF64(m.aoStrength);
+        w.writeF64(m.alphaCutoff);
+        w.writeU8(m.alphaMode);
+        w.writeI32(m.normalImage);
+        w.writeI32(m.aoImage);
+        w.writeI32(m.image);
+        w.writeI32(m.emissionImage);
+        w.writeI32(m.metalRoughImage);
+        w.writeI32(m.texcoord);
+        w.writeU8(m.hasEmissionFactor ? 1u : 0u);
+        if (m.hasEmissionFactor) {
+            w.writeF64(m.emissionFactor[0]);
+            w.writeF64(m.emissionFactor[1]);
+            w.writeF64(m.emissionFactor[2]);
+        }
+        w.writeU8(m.hasTransform ? 1u : 0u);
+        if (m.hasTransform) {
+            uint8_t tf = 0;
+            if (m.transform.hasOffset) tf |= 1u;
+            if (m.transform.hasScale) tf |= 2u;
+            if (m.transform.hasRotation) tf |= 4u;
+            if (m.transform.hasTexCoord) tf |= 8u;
+            w.writeU8(tf);
+            w.writeF64(m.transform.offset[0]);
+            w.writeF64(m.transform.offset[1]);
+            w.writeF64(m.transform.scale[0]);
+            w.writeF64(m.transform.scale[1]);
+            w.writeF64(m.transform.rotation);
+            w.writeI32(m.transform.texCoord);
+        }
+    }
+
+    // 3. Meshes
+    w.writeU32(static_cast<uint32_t>(parsed.meshes.size()));
+    for (const auto& m : parsed.meshes) {
+        const uint32_t vc = static_cast<uint32_t>(m.positions.size() / 3u);
+        const uint32_t tc = static_cast<uint32_t>(m.indices.size() / 3u);
+        w.writeU32(vc);
+        w.writeU32(tc);
+        w.writeU8(m.hasUV ? 1u : 0u);
+        w.writeU8(m.hasSkin ? 1u : 0u);
+        w.align4();
+        w.writeRaw(m.positions.data(), static_cast<size_t>(vc) * 12u);
+        w.writeRaw(m.indices.data(), static_cast<size_t>(tc) * 12u);
+        if (m.hasUV) w.writeRaw(m.uv.data(), static_cast<size_t>(tc) * 24u);
+        if (m.hasSkin) {
+            w.writeRaw(m.skinJoints.data(), static_cast<size_t>(vc) * 8u);
+            w.writeRaw(m.skinWeights.data(), static_cast<size_t>(vc) * 16u);
+        }
+        w.writeU32(static_cast<uint32_t>(m.ranges.size()));
+        for (const auto& r : m.ranges) {
+            w.writeU32(r.start);
+            w.writeU32(r.count);
+            w.writeI32(r.material);
+        }
+    }
+
+    // 4. Objects
+    w.writeU32(static_cast<uint32_t>(parsed.objects.size()));
+    for (const auto& o : parsed.objects) {
+        w.writeI32(o.parentIndex);
+        w.writeI32(o.meshIndex);
+        w.writeStr(o.name);
+        for (int k = 0; k < 12; ++k) w.writeF64(o.matrix[static_cast<size_t>(k)]);
+    }
+
+    // 5. SkeletonData
+    w.writeU8(parsed.hasSkeletonData ? 1u : 0u);
+    if (parsed.hasSkeletonData) {
+        const auto& sd = parsed.skeletonData;
+        w.writeF64(sd.units);
+        w.writeU32(static_cast<uint32_t>(sd.nodes.size()));
+        for (const auto& n : sd.nodes) {
+            w.writeI32(n.index);
+            w.writeI32(n.parent);
+            w.writeI32(n.skin);
+            w.writeI32(n.mesh);
+            w.writeStr(n.name);
+            w.writeU32(static_cast<uint32_t>(n.children.size()));
+            for (i32 c : n.children) w.writeI32(c);
+            w.writeU8(n.hasMatrix ? 1u : 0u);
+            if (n.hasMatrix) for (int k = 0; k < 16; ++k) w.writeF64(n.matrix[static_cast<size_t>(k)]);
+            for (int k = 0; k < 3; ++k) w.writeF64(n.t[static_cast<size_t>(k)]);
+            for (int k = 0; k < 4; ++k) w.writeF64(n.r[static_cast<size_t>(k)]);
+            for (int k = 0; k < 3; ++k) w.writeF64(n.s[static_cast<size_t>(k)]);
+        }
+        w.writeU32(static_cast<uint32_t>(sd.skins.size()));
+        for (const auto& sk : sd.skins) {
+            w.writeI32(sk.index);
+            w.writeI32(sk.skeleton);
+            w.writeStr(sk.name);
+            w.writeU32(static_cast<uint32_t>(sk.joints.size()));
+            for (i32 j : sk.joints) w.writeI32(j);
+            w.writeU32(static_cast<uint32_t>(sk.inverseBindMatrices.size()));
+            for (const auto& m : sk.inverseBindMatrices) {
+                for (int k = 0; k < 16; ++k) w.writeF64(m[static_cast<size_t>(k)]);
+            }
+        }
+        w.writeU32(static_cast<uint32_t>(sd.animations.size()));
+        for (const auto& anim : sd.animations) {
+            w.writeI32(anim.index);
+            w.writeStr(anim.name);
+            w.writeF64(anim.duration);
+            w.writeU32(static_cast<uint32_t>(anim.samplers.size()));
+            for (const auto& sp : anim.samplers) {
+                w.writeU8(sp.valid ? 1u : 0u);
+                if (sp.valid) {
+                    w.writeU32(sp.comps);
+                    w.writeStr(sp.interpolation);
+                    w.writeU32(static_cast<uint32_t>(sp.times.size()));
+                    w.align8();
+                    w.writeRaw(sp.times.data(), sp.times.size() * 8u);
+                    w.writeU32(static_cast<uint32_t>(sp.values.size()));
+                    w.align8();
+                    w.writeRaw(sp.values.data(), sp.values.size() * 8u);
+                }
+            }
+            w.writeU32(static_cast<uint32_t>(anim.channels.size()));
+            for (const auto& ch : anim.channels) {
+                w.writeI32(ch.node);
+                w.writeI32(ch.sampler);
+                w.writeStr(ch.path);
+            }
+        }
+        w.writeU32(static_cast<uint32_t>(sd.skinnedMeshes.size()));
+        for (const auto& sm : sd.skinnedMeshes) {
+            w.writeI32(sm.nodeIndex);
+            w.writeI32(sm.meshIndex);
+            w.writeI32(sm.gltfMeshIndex);
+            w.writeI32(sm.skinIndex);
+            w.writeStr(sm.name);
+        }
+    }
+
+    // 6. ImportReport
+    auto writeStrVec = [&](const std::vector<std::string>& v) {
+        w.writeU32(static_cast<uint32_t>(v.size()));
+        for (const auto& s : v) w.writeStr(s);
+    };
+    const auto& r = parsed.report;
+    writeStrVec(r.missingBuffers);
+    writeStrVec(r.missingImages);
+    writeStrVec(r.skippedImages);
+    w.writeU32(static_cast<uint32_t>(r.skippedPrimitives.size()));
+    for (const auto& sp : r.skippedPrimitives) {
+        w.writeI32(sp.mesh);
+        w.writeI32(sp.primitive);
+        w.writeStr(sp.reason);
+    }
+    w.writeU32(static_cast<uint32_t>(r.skippedMeshes.size()));
+    for (i32 mi : r.skippedMeshes) w.writeI32(mi);
+    w.writeU32(static_cast<uint32_t>(r.skippedNodes.size()));
+    for (const auto& sn : r.skippedNodes) {
+        w.writeI32(sn.node);
+        w.writeStr(sn.reason);
+    }
+    writeStrVec(r.unsupportedExtensions);
+    writeStrVec(r.ignoredFeatures);
+
+    return storeBytesResult(std::move(w.buf));
+}
+
 } // namespace frame::wasm_abi
