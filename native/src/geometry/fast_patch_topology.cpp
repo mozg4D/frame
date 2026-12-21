@@ -173,24 +173,6 @@ inline bool isCanonical(const Vec3d& p0, const Vec3d& p3) {
     return p0.z <= p3.z;
 }
 
-inline bool edgeIsStraight(const Vec3d& p0, const Vec3d& p3, const Vec3d& ha, const Vec3d& hb) {
-    const f64 dx = p3.x - p0.x;
-    const f64 dy = p3.y - p0.y;
-    const f64 dz = p3.z - p0.z;
-    const f64 ch2 = dx * dx + dy * dy + dz * dz;
-    const f64 ch = std::sqrt(ch2);
-    if (ch <= 1e-12) return true;
-    const f64 haL = vlen(ha);
-    const f64 hbL = vlen(hb);
-    if (haL <= 1e-6 * ch && hbL <= 1e-6 * ch) return true;
-    const f64 aP = (ha.x * dx + ha.y * dy + ha.z * dz) / ch2;
-    const f64 bP = (hb.x * dx + hb.y * dy + hb.z * dz) / ch2;
-    if (aP < -1e-5 || aP > 1.0 + 1e-5 || bP > 1e-5 || bP < -1.0 - 1e-5) return false;
-    const f64 aPerp = vhypot(ha.x - aP * dx, ha.y - aP * dy, ha.z - aP * dz);
-    const f64 bPerp = vhypot(hb.x - bP * dx, hb.y - bP * dy, hb.z - bP * dz);
-    return aPerp <= 1e-5 * ch && bPerp <= 1e-5 * ch;
-}
-
 inline Vec3d bezEval(const Vec3d& p0, const Vec3d& p1, const Vec3d& p2, const Vec3d& p3, f64 t) {
     if (t <= 0.0) return p0;
     if (t >= 1.0) return p3;
@@ -266,6 +248,8 @@ inline void edgeControlPoints(const FastPatchCageInput& cage, u32 eid, bool rev,
     }
 }
 
+} // temporary namespace close for public edge samplers
+
 void cadEdgeKnots(const FastPatchCageInput& cage, u32 eid, u32 count, std::vector<f64>& outT) {
     outT.clear();
     const FastPatchEdgeInput& e = cage.edges[eid];
@@ -307,13 +291,6 @@ void cadEdgeKnots(const FastPatchCageInput& cage, u32 eid, u32 count, std::vecto
     }
     outT.push_back(breaks[last].t);
 }
-
-struct EdgeArcSample {
-    f64 t = 0.0;
-    f64 bezierT = 0.0;
-    Vec3d position{};
-    Vec3d exactTangent{};
-};
 
 void cadEdgeSamples(const FastPatchCageInput& cage, u32 eid, u32 count, std::vector<EdgeArcSample>& out) {
     out.clear();
@@ -374,6 +351,8 @@ void organicEdgeSamples(const Vec3d& p0, const Vec3d& p3, const Vec3d& ha, const
         out.push_back({s, tBez, bezEval(p0, p1, p2, p3, tBez), bezDeriv(p0, p1, p2, p3, tBez)});
     }
 }
+
+namespace {
 
 bool cellIsPlanar(const FastPatchCageInput& cage, const FastPatchCellInput& fill) {
     std::vector<Vec3d> pts;
@@ -1486,10 +1465,14 @@ bool triangulatePlanarLoopsCore(const std::vector<std::vector<Vec3d>>& loopPosit
                                 std::vector<u32>& outFlatVerts,
                                 std::vector<Vec3d>& outFlatPos,
                                 std::vector<u32>& outLocalIndices,
-                                std::string* outError) {
+                                std::string* outError,
+                                PlanarTriangulationStats* outStats = nullptr,
+                                std::vector<Vec2d>* outFlatUv = nullptr) {
     outFlatVerts.clear();
     outFlatPos.clear();
     outLocalIndices.clear();
+    if (outStats) *outStats = {};
+    if (outFlatUv) outFlatUv->clear();
     if (loopPositions.empty() || loopPositions.size() != loopVerts.size() || loopPositions[0].size() < 3 ||
         loopPositions[0].size() != loopVerts[0].size()) {
         if (outError) *outError = "SurfaceBuilder: planar contour has zero area";
@@ -1618,6 +1601,17 @@ bool triangulatePlanarLoopsCore(const std::vector<std::vector<Vec3d>>& loopPosit
         });
         if (std::abs(signedTri(i0, i1, i2)) > 1e-12 * l) {
             E.push_back({i0, i1, i2});
+        }
+    }
+
+    std::vector<u8> usedBeforeSplits(xFlat.size(), 0u);
+    u32 usedBeforeSplitsCount = 0u;
+    for (const auto& tri : E) {
+        for (u32 idx : tri) {
+            if (idx < usedBeforeSplits.size() && !usedBeforeSplits[idx]) {
+                usedBeforeSplits[idx] = 1u;
+                ++usedBeforeSplitsCount;
+            }
         }
     }
 
@@ -1785,6 +1779,20 @@ bool triangulatePlanarLoopsCore(const std::vector<std::vector<Vec3d>>& loopPosit
         outLocalIndices.push_back(tri[0]);
         outLocalIndices.push_back(tri[1]);
         outLocalIndices.push_back(tri[2]);
+    }
+    if (outStats) {
+        outStats->preservedCollinearSamples = static_cast<u32>(xFlat.size() - usedBeforeSplitsCount);
+        u32 splitCount = 0u;
+        for (const auto& chain : splits) {
+            if (chain.size() >= 2u) splitCount += static_cast<u32>(chain.size() - 2u);
+        }
+        outStats->boundaryChordSplits = splitCount;
+    }
+    if (outFlatUv) {
+        outFlatUv->reserve(xFlat.size());
+        for (const auto& pt : xFlat) {
+            outFlatUv->push_back({pt.x * vScale, pt.y * vScale});
+        }
     }
     return true;
 }
@@ -2433,15 +2441,24 @@ bool computeFastPatchSubdivKeyData(const FastPatchCageInput& cage,
     return true;
 }
 
+std::vector<u32> earcut2D(const std::vector<f64>& coords, const std::vector<u32>& holeIndices) {
+    EarcutSolver solver;
+    return solver.triangulate(coords, holeIndices);
+}
+
 bool triangulatePlanarLoops3D(const std::vector<std::vector<Vec3d>>& loopPositions,
                               const std::vector<std::vector<u32>>& loopVertexIds,
                               std::vector<u32>& outTriangleIndices,
-                              std::string* outError) {
+                              std::string* outError,
+                              PlanarTriangulationStats* outStats,
+                              std::vector<Vec2d>* outFlatUv) {
     outTriangleIndices.clear();
+    if (outStats) *outStats = {};
+    if (outFlatUv) outFlatUv->clear();
     std::vector<u32> flatVerts;
     std::vector<Vec3d> flatPos;
     std::vector<u32> localIdx;
-    if (!triangulatePlanarLoopsCore(loopPositions, loopVertexIds, flatVerts, flatPos, localIdx, outError)) {
+    if (!triangulatePlanarLoopsCore(loopPositions, loopVertexIds, flatVerts, flatPos, localIdx, outError, outStats, outFlatUv)) {
         return false;
     }
     outTriangleIndices.reserve(localIdx.size());

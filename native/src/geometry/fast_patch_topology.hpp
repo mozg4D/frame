@@ -207,12 +207,33 @@ bool compileFastPatchTopology(const FastPatchCageInput& cage,
                               FastPatchTopologyResult& outResult,
                               std::string* outError = nullptr);
 
+struct PlanarTriangulationStats {
+    u32 preservedCollinearSamples = 0u;
+    u32 boundaryChordSplits = 0u;
+};
+
+struct EdgeArcSample {
+    f64 t = 0.0;
+    f64 bezierT = 0.0;
+    Vec3d position{};
+    Vec3d exactTangent{};
+};
+
+// Direct 2D Earcut triangulation over interleaved [x0, y0, x1, y1, ...] coordinates.
+std::vector<u32> earcut2D(const std::vector<f64>& coords, const std::vector<u32>& holeIndices);
+
 // Shared planar even-odd Earcut triangulation (dominant-axis projection, collinear sample
 // pruning, zero-area ear drop, unmatched chord re-split, and area/manifold validation).
 // Pushes 3 vertex IDs per triangle (from loopVertexIds) into outTriangleIndices.
 bool triangulatePlanarLoops3D(const std::vector<std::vector<Vec3d>>& loopPositions,
                               const std::vector<std::vector<u32>>& loopVertexIds,
                               std::vector<u32>& outTriangleIndices,
-                              std::string* outError = nullptr);
+                              std::string* outError = nullptr,
+                              PlanarTriangulationStats* outStats = nullptr,
+                              std::vector<Vec2d>* outFlatUv = nullptr);
+
+void cadEdgeKnots(const FastPatchCageInput& cage, u32 eid, u32 count, std::vector<f64>& outT);
+void cadEdgeSamples(const FastPatchCageInput& cage, u32 eid, u32 count, std::vector<EdgeArcSample>& out);
+void organicEdgeSamples(const Vec3d& p0, const Vec3d& p3, const Vec3d& ha, const Vec3d& hb, u32 n, std::vector<EdgeArcSample>& out);
 
 } // namespace frame::fast_patch
