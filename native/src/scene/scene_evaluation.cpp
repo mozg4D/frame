@@ -1176,12 +1176,17 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                 CanonicalMesh cm{};
                 if (cad::computeMeshUnite(uOps, evalUp, cm, jobs)) {
                     clearEntityError(id);
-                    cm.name = names_[i];
-                    assignGeneratedMesh(id, std::move(cm));
+                    if (!cm.indices.empty()) {
+                        cm.name = names_[i];
+                        assignGeneratedMesh(id, std::move(cm));
+                    } else {
+                        clearGeneratedMesh(id);
+                    }
                 } else {
                     clearGeneratedMesh(id);
                 }
             } else {
+                clearEntityError(id);
                 clearGeneratedMesh(id);
             }
             sig.hadMesh = (meshIndices_[i] != kInvalidU32);

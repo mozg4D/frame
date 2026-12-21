@@ -86,6 +86,121 @@ struct Grid {
         return false;
     }
 
+    bool differentBox(int x, int y, int z, int w, int h, int d, int reach) const {
+        const int bx0 = std::max(0, (x - reach) >> 3);
+        const int by0 = std::max(0, (y - reach) >> 3);
+        const int bz0 = std::max(0, (z - reach) >> 3);
+        const int bx1 = std::min(tiles[0] - 1, (x + w - 1 + reach) >> 3);
+        const int by1 = std::min(tiles[1] - 1, (y + h - 1 + reach) >> 3);
+        const int bz1 = std::min(tiles[2] - 1, (z + d - 1 + reach) >> 3);
+        const int sx = std::min(tiles[0] - 1, std::max(0, x >> 3));
+        const int sy = std::min(tiles[1] - 1, std::max(0, y >> 3));
+        const int sz = std::min(tiles[2] - 1, std::max(0, z >> 3));
+        const int start = map[block(sx, sy, sz)];
+        if (start >= 32768) return true;
+        if (start > 0 && (x < reach || y < reach || z < reach ||
+                          x + w + reach >= size[0] || y + h + reach >= size[1] || z + d + reach >= size[2])) {
+            return true;
+        }
+        for (int c = bz0; c <= bz1; ++c)
+            for (int b = by0; b <= by1; ++b)
+                for (int a = bx0; a <= bx1; ++a)
+                    if (map[block(a, b, c)] != start) return true;
+        return false;
+    }
+
+    void fillTileUniform(int px, int py, int pz, int sx, int sy, int sz, int val) {
+        const int xEnd = std::min(size[0], px + sx);
+        const int yEnd = std::min(size[1], py + sy);
+        const int zEnd = std::min(size[2], pz + sz);
+        if (xEnd <= px || yEnd <= py || zEnd <= pz) return;
+        for (int bz = pz >> 3; bz < tiles[2] && bz <= ((zEnd - 1) >> 3); ++bz)
+            for (int by = py >> 3; by < tiles[1] && by <= ((yEnd - 1) >> 3); ++by)
+                for (int bx = px >> 3; bx < tiles[0] && bx <= ((xEnd - 1) >> 3); ++bx)
+                    map[block(bx, by, bz)] = val;
+    }
+
+    void extractTile(int px, int py, int pz, int sx, int sy, int sz, int16_t* dst) const {
+        const size_t total = static_cast<size_t>(sx) * static_cast<size_t>(sy) * static_cast<size_t>(sz);
+        std::fill_n(dst, total, static_cast<int16_t>(-full));
+        const size_t pRow = static_cast<size_t>(sx);
+        const size_t pPlane = pRow * static_cast<size_t>(sy);
+        const int xEnd = std::min(size[0], px + sx);
+        const int yEnd = std::min(size[1], py + sy);
+        const int zEnd = std::min(size[2], pz + sz);
+        if (xEnd <= px || yEnd <= py || zEnd <= pz) return;
+        for (int bz = pz >> 3; bz < tiles[2] && bz <= ((zEnd - 1) >> 3); ++bz) {
+            const int z0 = std::max(pz, bz * 8), z1 = std::min(zEnd, (bz + 1) * 8);
+            for (int by = py >> 3; by < tiles[1] && by <= ((yEnd - 1) >> 3); ++by) {
+                const int y0 = std::max(py, by * 8), y1 = std::min(yEnd, (by + 1) * 8);
+                for (int bx = px >> 3; bx < tiles[0] && bx <= ((xEnd - 1) >> 3); ++bx) {
+                    const int x0 = std::max(px, bx * 8), x1 = std::min(xEnd, (bx + 1) * 8);
+                    const int m = map[block(bx, by, bz)];
+                    if (m < 32768) {
+                        if (m == -full) continue;
+                        for (int z = z0; z < z1; ++z) {
+                            const size_t zb = static_cast<size_t>(z - pz) * pPlane;
+                            for (int y = y0; y < y1; ++y) {
+                                std::fill_n(dst + zb + static_cast<size_t>(y - py) * pRow + static_cast<size_t>(x0 - px),
+                                            static_cast<size_t>(x1 - x0), static_cast<int16_t>(m));
+                            }
+                        }
+                    } else {
+                        const auto& br = *bricks[static_cast<size_t>(m - 32768)];
+                        for (int z = z0; z < z1; ++z) {
+                            const size_t zb = static_cast<size_t>(z - pz) * pPlane;
+                            const int lz = (z & 7) << 6;
+                            for (int y = y0; y < y1; ++y) {
+                                int16_t* row = dst + zb + static_cast<size_t>(y - py) * pRow;
+                                const int ly = lz | ((y & 7) << 3);
+                                for (int x = x0; x < x1; ++x) row[static_cast<size_t>(x - px)] = br[static_cast<size_t>(ly | (x & 7))];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    void packForGPU(std::vector<int32_t>& out) const {
+        const size_t tileCount = static_cast<size_t>(tiles[0]) * static_cast<size_t>(tiles[1]) * static_cast<size_t>(tiles[2]);
+        size_t brickCount = 0;
+        for (size_t k = 0; k < tileCount; ++k) {
+            const int m = map[k];
+            if (m >= 32768 || (m != -full && m != full)) ++brickCount;
+        }
+        out.resize(4 + tileCount + brickCount * 256);
+        out[0] = tiles[0]; out[1] = tiles[1]; out[2] = tiles[2];
+        out[3] = static_cast<int32_t>(tileCount);
+        int32_t nextBrick = 0;
+        const size_t dataBase = 4 + tileCount;
+        for (size_t k = 0; k < tileCount; ++k) {
+            const int m = map[k];
+            if (m == -full) {
+                out[4 + k] = -1;
+            } else if (m == full) {
+                out[4 + k] = -2;
+            } else if (m >= 32768) {
+                const int32_t id = nextBrick++;
+                out[4 + k] = id;
+                const auto& src = *bricks[static_cast<size_t>(m - 32768)];
+                const size_t dst = dataBase + (static_cast<size_t>(id) << 8);
+                for (size_t i = 0; i < 512; i += 2) {
+                    const uint32_t lo = static_cast<uint16_t>(src[i]);
+                    const uint32_t hi = static_cast<uint16_t>(src[i + 1]);
+                    out[dst + (i >> 1)] = static_cast<int32_t>(lo | (hi << 16));
+                }
+            } else {
+                const int32_t id = nextBrick++;
+                out[4 + k] = id;
+                const uint32_t u = static_cast<uint16_t>(static_cast<int16_t>(m));
+                const int32_t word = static_cast<int32_t>(u | (u << 16));
+                const size_t dst = dataBase + (static_cast<size_t>(id) << 8);
+                std::fill_n(out.data() + dst, 256, word);
+            }
+        }
+    }
+
     size_t bytes() const { return map.size() * sizeof(int) + bricks.size() * (sizeof(Brick) + sizeof(void*)); }
 };
 
@@ -156,14 +271,18 @@ struct Volume {
     unite_field::Grid raw;
     std::unique_ptr<unite_field::Grid> filtered;
     std::unique_ptr<unite_field::Grid> coarse, working;
+    std::unique_ptr<unite_field::Grid> restoreBase, restoreSmooth;
     int step = 1;
+    int restoreStep = 1;
+    std::unique_ptr<unite_mdc::HermiteState> hermite;
     const unite_field::Grid& base() const { return coarse ? *coarse : raw; }
-    Volume(int x, int y, int z) : raw(x, y, z) {}
+    Volume(int x, int y, int z);
+    ~Volume();
     const unite_field::Grid& field() const { return filtered ? *filtered : raw; }
 };
 
-Volume* begin_volume(int x, int y, int z) { return new Volume(x, y, z); }
-void end_volume(Volume* v) { delete v; }
+Volume* begin_volume(int x, int y, int z);
+void end_volume(Volume* v);
 
 void volume_slab(Volume* v, const int16_t* field, int first, int layers) {
     auto& g = v->raw;

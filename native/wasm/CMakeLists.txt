@@ -155,6 +155,26 @@ set(GEOM_EXPORTS
     _frame_wasm_unite_volume_bytes
     _frame_wasm_unite_contour_volume
     _frame_wasm_unite_refine_contour
+    _frame_wasm_unite_volume_ingest_hermite
+    _frame_wasm_unite_volume_clear_hermite
+    _frame_wasm_unite_volume_hermite_overflow
+    _frame_wasm_unite_prepare_hermite
+    _frame_wasm_unite_hermite_qef_data
+    _frame_wasm_unite_hermite_qef_meta
+    _frame_wasm_unite_solve_qef_batch
+    _frame_wasm_unite_finish_hermite
+    _frame_wasm_unite_volume_begin_restore
+    _frame_wasm_unite_volume_restore_base_packed
+    _frame_wasm_unite_volume_restore_base_len
+    _frame_wasm_unite_volume_restore_smooth_packed
+    _frame_wasm_unite_volume_restore_smooth_len
+    _frame_wasm_unite_volume_restore_tile
+    _frame_wasm_unite_volume_finish_restore
+    _frame_wasm_unite_prepare_relax
+    _frame_wasm_unite_relax_vertex_class
+    _frame_wasm_unite_relax_vertex_locks
+    _frame_wasm_unite_relax_packed_field
+    _frame_wasm_unite_relax_packed_field_len
 )
 add_executable(frame_geometry_wasm
     wasm_geometry_api.cpp

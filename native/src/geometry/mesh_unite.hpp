@@ -11,10 +11,10 @@
 namespace frame::cad {
 
 struct UniteParams {
-    u32  resolution = 64;    // Cells along longest bounding dimension (8..256 interactive, matches web Unite)
-    f64  smoothing  = 0.0;   // Physical smooth-union / filter support radius (scene units)
-    u32  optimize   = 0;     // 0..100% post-contour QEM optimization
-    bool fast       = true;  // Fast Surface-Nets vs QEF sharp-feature Dual Contouring
+    u32  resolution = 512;   // Cells along longest bounding dimension (8..2048, matches PWA Unite)
+    f64  smoothing  = 0.0;   // Physical filter radius (scene meters; mm = smoothing * 1000)
+    u32  optimize   = 0;     // 0..100% adaptive contour & region/QEM optimization
+    bool fast       = true;  // Fast preview vs Quality refinement + SDF relaxation
 };
 
 struct UniteOperand {
