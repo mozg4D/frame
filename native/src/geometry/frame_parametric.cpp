@@ -3,7 +3,6 @@
 
 #include "geometry/cad_generators.hpp"
 #include "geometry/cage_resolver.hpp"
-#include "geometry/frame_font_data.hpp"
 #include "geometry/spline_edit.hpp"
 #include "geometry/spline_generators.hpp"
 
@@ -594,131 +593,6 @@ void normalizeBoltParamsMm(std::string_view& boltLabel, std::string& sizeStr, f6
             lenMm = best;
         }
     }
-}
-
-// =============================================================================
-// Exact Embedded Droid Sans Cubic Bezier Font Decoder (591 Unicode glyphs!)
-// Matches index.html #frame-spline-font byte-for-byte.
-// =============================================================================
-
-struct FontContourVertex {
-    Vec3d point{};
-    Vec3d ha{};
-    Vec3d hb{};
-    bool  soft = false;
-};
-
-struct FontGlyph {
-    f64 advance = 0.0;
-    std::vector<u32> contourIndices;
-};
-
-struct EmbeddedFontCache {
-    std::vector<std::vector<FontContourVertex>> contours;
-    std::unordered_map<u32, FontGlyph>          glyphs;
-
-    EmbeddedFontCache() {
-        auto readUint = [](const u8* bytes, size_t len, size_t& at) -> u32 {
-            u32 value = 0;
-            u32 shift = 0;
-            for (int k = 0; k < 5 && at < len; ++k) {
-                const u8 b = bytes[at++];
-                value |= static_cast<u32>(b & 0x7Fu) << shift;
-                if ((b & 0x80u) == 0u) break;
-                shift += 7u;
-            }
-            return value;
-        };
-        auto readNum = [&](const u8* bytes, size_t len, size_t& at) -> f64 {
-            const u32 idx = readUint(bytes, len, at);
-            return idx < embedded_font::kNumberCount ? static_cast<f64>(embedded_font::kNumbers[idx]) : 0.0;
-        };
-
-        // 1. Decode all 744 exact cubic Bezier contours
-        contours.resize(embedded_font::kContourCount);
-        size_t atC = 0;
-        const size_t cLen = sizeof(embedded_font::kContours);
-        for (u32 i = 0; i < embedded_font::kContourCount && atC < cLen; ++i) {
-            const u32 count = readUint(embedded_font::kContours, cLen, atC);
-            auto& ctr = contours[i];
-            ctr.resize(count);
-            for (u32 j = 0; j < count && atC < cLen; ++j) {
-                const f64 px = readNum(embedded_font::kContours, cLen, atC);
-                const f64 py = readNum(embedded_font::kContours, cLen, atC);
-                const u32 fl = readUint(embedded_font::kContours, cLen, atC);
-                ctr[j].point = {px, py, 0.0};
-                ctr[j].soft  = (fl & 1u) != 0u;
-                if (fl & 2u) {
-                    const f64 hax = readNum(embedded_font::kContours, cLen, atC);
-                    const f64 hay = readNum(embedded_font::kContours, cLen, atC);
-                    ctr[j].ha = {hax, hay, 0.0};
-                }
-                if (fl & 4u) {
-                    const f64 hbx = readNum(embedded_font::kContours, cLen, atC);
-                    const f64 hby = readNum(embedded_font::kContours, cLen, atC);
-                    ctr[j].hb = {hbx, hby, 0.0};
-                }
-            }
-        }
-
-        // 2. Decode all 591 Unicode characters
-        glyphs.reserve(embedded_font::kCharacterCount * 2u);
-        size_t atCh = 0;
-        const size_t chLen = sizeof(embedded_font::kCharacters);
-        for (u32 i = 0; i < embedded_font::kCharacterCount && atCh < chLen; ++i) {
-            const u32 cp      = readUint(embedded_font::kCharacters, chLen, atCh);
-            const f64 advance = readNum(embedded_font::kCharacters, chLen, atCh);
-            const u32 pCount  = readUint(embedded_font::kCharacters, chLen, atCh);
-            FontGlyph g{};
-            g.advance = advance;
-            g.contourIndices.reserve(pCount);
-            for (u32 k = 0; k < pCount && atCh < chLen; ++k) {
-                const u32 ci = readUint(embedded_font::kCharacters, chLen, atCh);
-                if (ci < contours.size()) g.contourIndices.push_back(ci);
-            }
-            glyphs.emplace(cp, std::move(g));
-        }
-    }
-};
-
-const EmbeddedFontCache& embeddedFont() {
-    static const EmbeddedFontCache kFont{};
-    return kFont;
-}
-
-// Decodes UTF-8 string into Unicode codepoints (Latin, Cyrillic, Greek, symbols)
-std::vector<u32> decodeUtf8Codepoints(std::string_view s) {
-    std::vector<u32> out;
-    out.reserve(s.size());
-    size_t i = 0;
-    while (i < s.size()) {
-        const u8 b0 = static_cast<u8>(s[i]);
-        if (b0 < 0x80u) {
-            out.push_back(b0);
-            ++i;
-        } else if ((b0 & 0xE0u) == 0xC0u && i + 1 < s.size()) {
-            const u32 cp = ((b0 & 0x1Fu) << 6) | (static_cast<u8>(s[i + 1]) & 0x3Fu);
-            out.push_back(cp);
-            i += 2;
-        } else if ((b0 & 0xF0u) == 0xE0u && i + 2 < s.size()) {
-            const u32 cp = ((b0 & 0x0Fu) << 12) |
-                           ((static_cast<u8>(s[i + 1]) & 0x3Fu) << 6) |
-                           (static_cast<u8>(s[i + 2]) & 0x3Fu);
-            out.push_back(cp);
-            i += 3;
-        } else if ((b0 & 0xF8u) == 0xF0u && i + 3 < s.size()) {
-            const u32 cp = ((b0 & 0x07u) << 18) |
-                           ((static_cast<u8>(s[i + 1]) & 0x3Fu) << 12) |
-                           ((static_cast<u8>(s[i + 2]) & 0x3Fu) << 6) |
-                           (static_cast<u8>(s[i + 3]) & 0x3Fu);
-            out.push_back(cp);
-            i += 4;
-        } else {
-            out.push_back(static_cast<u32>('?'));
-            ++i;
-        }
-    }
-    return out;
 }
 
 } // namespace
@@ -1357,167 +1231,39 @@ bool generateParamSpline(const ParamSplineDesc& desc, SplineCageData& outCage) {
     outCage.approxAngle = std::clamp(desc.approxAngleDeg, 2.0, 60.0);
 
     const f64 scToMm = (desc.unitScale > 1e-12) ? (1.0 / desc.unitScale) : 1000.0;
-    if (desc.shape != SplineShapeType::Text) {
-        spline_primitives::ProfileKind kind{};
-        bool matched = true;
-        switch (desc.shape) {
-        case SplineShapeType::Square:     kind = spline_primitives::ProfileKind::Square;     break;
-        case SplineShapeType::Circle:     kind = spline_primitives::ProfileKind::Circle;     break;
-        case SplineShapeType::Polyhedron: kind = spline_primitives::ProfileKind::Polyhedron; break;
-        case SplineShapeType::Helix:      kind = spline_primitives::ProfileKind::Helix;      break;
-        case SplineShapeType::Gear:       kind = spline_primitives::ProfileKind::Gear;       break;
-        case SplineShapeType::Pulley:     kind = spline_primitives::ProfileKind::Pulley;     break;
-        default: matched = false; break;
-        }
-        if (matched) {
-            spline_primitives::ProfileParams pp{};
-            pp.w = desc.exactSide1.resolve(desc.side1, scToMm);
-            pp.h = desc.exactSide2.resolve(desc.side2, scToMm);
-            pp.diameter = desc.exactDiameter.resolve(desc.diameter, scToMm);
-            pp.faces = static_cast<f64>(desc.faces);
-            pp.startDiameter = desc.exactStartDiameter.resolve(desc.startDiameter, scToMm);
-            pp.endDiameter = desc.exactEndDiameter.resolve(desc.endDiameter, scToMm);
-            pp.turns = desc.turns;
-            pp.pitch = desc.exactPitch.resolve(desc.pitch, scToMm);
-            pp.teeth = static_cast<f64>(desc.teeth);
-            pp.moduleMm = desc.moduleMm;
-            pp.boreDiameter = desc.exactBoreDiameter.resolve(desc.boreDiameter, scToMm);
-            pp.pulleyProfile = desc.pulleyProfile;
-            pp.approximation = desc.approxAngleDeg;
-            pp.applyAuthoredOriginOffset = true;
-            pp.outputScale = desc.unitScale;
-            return spline_primitives::buildProfilePrimitive(kind, pp, outCage);
-        }
-        return false;
-    }
-
+    spline_primitives::ProfileKind kind{};
+    bool matched = true;
     switch (desc.shape) {
-
-    case SplineShapeType::Text: {
-        // Exact embedded Droid Sans cubic Bezier vector font (591 glyphs: Latin, Cyrillic, Greek, math!)
-        // Frame authored origin: first-line left baseline at (0, 0, 0)!
-        const auto& font = embeddedFont();
-        const std::string& rawTxt = desc.text.empty() ? std::string("Text") : desc.text;
-        const std::vector<u32> cps = decodeUtf8Codepoints(rawTxt);
-        const f64 scale = std::max(desc.textHeight, 1e-4) / 100.0; // Native font cap height = 100 mm
-        const f64 lineH = embedded_font::kLineHeight;
-        const f64 baseY = -embedded_font::kBaseline; // Shifts glyph baseline from -49.3 to Y = 0!
-
-        auto findGlyph = [&](u32 cp) -> const FontGlyph* {
-            if (auto it = font.glyphs.find(cp); it != font.glyphs.end()) return &it->second;
-            if (auto it = font.glyphs.find(static_cast<u32>('?')); it != font.glyphs.end()) return &it->second;
-            return nullptr;
-        };
-
-        f64 x = 0.0;
-        f64 y = baseY;
-        for (u32 cp : cps) {
-            if (cp == '\r') continue;
-            if (cp == '\n') {
-                x = 0.0;
-                y -= lineH;
-                continue;
-            }
-            const FontGlyph* g = findGlyph(cp);
-            if (!g) continue;
-            const f64 dx = x + 0.5 * g->advance;
-            for (u32 ci : g->contourIndices) {
-                const auto& ctr = font.contours[ci];
-                if (ctr.size() < 2) continue;
-                const u32 baseV  = static_cast<u32>(outCage.vertices.size());
-                const u32 baseS  = static_cast<u32>(outCage.segments.size());
-                const u32 seqIdx = static_cast<u32>(outCage.sequences.size());
-                SplineSequence seq{};
-                seq.id     = "q" + std::to_string(seqIdx);
-                seq.closed = true;
-                seq.first  = baseV;
-                for (size_t k = 0; k < ctr.size(); ++k) {
-                    const Vec3d p{(ctr[k].point.x + dx) * scale,
-                                  (ctr[k].point.y + y) * scale,
-                                  ctr[k].point.z * scale};
-                    outCage.vertices.push_back({"v" + std::to_string(baseV + k), p});
-                }
-                for (size_t k = 0; k < ctr.size(); ++k) {
-                    const u32 a = baseV + static_cast<u32>(k);
-                    const u32 b = baseV + static_cast<u32>((k + 1) % ctr.size());
-                    SplineSegment s{};
-                    s.id       = "e" + std::to_string(baseS + k);
-                    s.a        = a;
-                    s.b        = b;
-                    s.ha       = ctr[k].ha * scale;
-                    s.hb       = ctr[k].hb * scale;
-                    s.sequence = seq.id;
-                    if (ctr[k].soft) { s.hasSoft = true; s.soft = true; }
-                    seq.segments.push_back(static_cast<u32>(outCage.segments.size()));
-                    outCage.segments.push_back(std::move(s));
-                }
-                outCage.sequences.push_back(std::move(seq));
-            }
-            x += g->advance;
-        }
-        outCage.nextId = static_cast<u32>(outCage.vertices.size() + outCage.segments.size() + 1);
-        if (outCage.vertices.empty()) {
-            const f64 h = std::max(desc.textHeight, 1e-4);
-            outCage = spline_edit::makeSquareSpline(h * 0.5, h, 0.0, 2);
-            for (auto& v : outCage.vertices) v.pos = v.pos + Vec3d{h * 0.25, h * 0.5, 0.0};
-        } else {
-            // Shift Text spline so its exact cubic bounding-box bottom-left corner is at (0, 0, 0) -> text lies in X+ Y+ (world X+ Z+)!
-            f64 minX = 1e30, minY = 1e30;
-            for (const auto& s : outCage.segments) {
-                const Vec3d p0 = outCage.vertices[s.a].pos;
-                const Vec3d p3 = outCage.vertices[s.b].pos;
-                const Vec3d p1 = p0 + s.ha;
-                const Vec3d p2 = p3 + s.hb;
-                auto evalAxis = [&](int axis, f64 t) -> f64 {
-                    const f64 u = 1.0 - t;
-                    const f64 a = axis == 0 ? p0.x : p0.y;
-                    const f64 b = axis == 0 ? p1.x : p1.y;
-                    const f64 c = axis == 0 ? p2.x : p2.y;
-                    const f64 e = axis == 0 ? p3.x : p3.y;
-                    return u * u * u * a + 3.0 * u * u * t * b + 3.0 * u * t * t * c + t * t * t * e;
-                };
-                for (int axis = 0; axis < 2; ++axis) {
-                    const f64 a = axis == 0 ? p0.x : p0.y;
-                    const f64 b = axis == 0 ? p1.x : p1.y;
-                    const f64 c = axis == 0 ? p2.x : p2.y;
-                    const f64 e = axis == 0 ? p3.x : p3.y;
-                    const f64 A = -a + 3.0 * b - 3.0 * c + e;
-                    const f64 B = 2.0 * (a - 2.0 * b + c);
-                    const f64 C = b - a;
-                    f64 ts[4] = {0.0, 1.0, -1.0, -1.0};
-                    int nt = 2;
-                    if (std::abs(A) < 1e-15) {
-                        if (std::abs(B) > 1e-15) ts[nt++] = -C / B;
-                    } else {
-                        const f64 D = B * B - 4.0 * A * C;
-                        if (D >= 0.0) {
-                            const f64 sq = std::sqrt(D);
-                            ts[nt++] = (-B - sq) / (2.0 * A);
-                            ts[nt++] = (-B + sq) / (2.0 * A);
-                        }
-                    }
-                    for (int k = 0; k < nt; ++k) {
-                        if (ts[k] >= 0.0 && ts[k] <= 1.0) {
-                            const f64 val = evalAxis(axis, ts[k]);
-                            if (axis == 0) minX = std::min(minX, val);
-                            else           minY = std::min(minY, val);
-                        }
-                    }
-                }
-            }
-            if (minX < 1e29 && minY < 1e29) {
-                for (auto& v : outCage.vertices) {
-                    v.pos.x -= minX;
-                    v.pos.y -= minY;
-                }
-            }
-        }
-        return true;
+    case SplineShapeType::Square:     kind = spline_primitives::ProfileKind::Square;     break;
+    case SplineShapeType::Circle:     kind = spline_primitives::ProfileKind::Circle;     break;
+    case SplineShapeType::Polyhedron: kind = spline_primitives::ProfileKind::Polyhedron; break;
+    case SplineShapeType::Helix:      kind = spline_primitives::ProfileKind::Helix;      break;
+    case SplineShapeType::Gear:       kind = spline_primitives::ProfileKind::Gear;       break;
+    case SplineShapeType::Pulley:     kind = spline_primitives::ProfileKind::Pulley;     break;
+    case SplineShapeType::Text:       kind = spline_primitives::ProfileKind::Text;       break;
+    default: matched = false; break;
     }
+    if (!matched) return false;
 
-    default:
-        return false;
-    }
+    spline_primitives::ProfileParams pp{};
+    pp.w = desc.exactSide1.resolve(desc.side1, scToMm);
+    pp.h = desc.exactSide2.resolve(desc.side2, scToMm);
+    pp.diameter = desc.exactDiameter.resolve(desc.diameter, scToMm);
+    pp.faces = static_cast<f64>(desc.faces);
+    pp.startDiameter = desc.exactStartDiameter.resolve(desc.startDiameter, scToMm);
+    pp.endDiameter = desc.exactEndDiameter.resolve(desc.endDiameter, scToMm);
+    pp.turns = desc.turns;
+    pp.pitch = desc.exactPitch.resolve(desc.pitch, scToMm);
+    pp.teeth = static_cast<f64>(desc.teeth);
+    pp.moduleMm = desc.moduleMm;
+    pp.boreDiameter = desc.exactBoreDiameter.resolve(desc.boreDiameter, scToMm);
+    pp.pulleyProfile = desc.pulleyProfile;
+    pp.text = desc.text.empty() ? std::string("Text") : desc.text;
+    pp.textHeight = std::max(desc.exactTextHeight.resolve(desc.textHeight, scToMm), 1e-4);
+    pp.approximation = desc.approxAngleDeg;
+    pp.applyAuthoredOriginOffset = true;
+    pp.outputScale = desc.unitScale;
+    return spline_primitives::buildProfilePrimitive(kind, pp, outCage);
 }
 
 ParamSolidDesc paramSolidFromSplineBlob(const SplineAuthoringBlob& blob, f64 mmToSceneScale) {
@@ -1882,6 +1628,204 @@ std::string hardwareAutoName(const ParamSolidDesc& desc) {
         return desc.hardwareType + " " + desc.hardwareSize + "*" + buf;
     }
     return {};
+}
+
+std::span<const CarPaintPreset> carPaintPresets() {
+    static constexpr CarPaintPreset kPresets[] = {
+        {"red",      10.0f,  33.0f, 44.0f},
+        {"gold",     52.0f, 100.0f, 37.0f},
+        {"blue",    217.0f,  40.0f, 42.0f},
+        {"silver",    0.0f,   0.0f, 50.0f},
+        {"graphite",  0.0f,   0.0f, 25.0f},
+        {"green",    82.0f, 100.0f, 22.0f},
+        {"white",     0.0f,   0.0f, 91.0f},
+        {"violet",  250.0f,  50.0f, 40.0f},
+        {"beige",    40.0f,  30.0f, 60.0f},
+        {"black",     0.0f,   0.0f,  8.0f},
+    };
+    return kPresets;
+}
+
+std::string hardwareCatalogueJson() {
+    std::string out;
+    out.reserve(16384u);
+    auto num = [&](f64 v) {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%.12g", v);
+        out += buf;
+    };
+    auto str = [&](std::string_view s) {
+        out += '"';
+        out += s;
+        out += '"';
+    };
+
+    out += "{\"boltLabels\":{";
+    struct BoltFamilyMeta {
+        const char* code;
+        const char* label;
+        const char* head;
+        const char* drive;
+        f64 angle;
+        bool point;
+        std::span<const DinBoltRow> rows;
+    };
+    const BoltFamilyMeta kBoltFamilies[] = {
+        {"ISO7380", "ISO 7380-1",   "button",      "hex",      0.0,  false, kIsoBolt7380},
+        {"DIN7985", "DIN 7985 H",   "pan",         "ph",       0.0,  false, kDinBolt7985},
+        {"DIN6921", "DIN 6921",     "flange",      "external", 0.0,  false, kDinBolt6921},
+        {"DIN933",  "DIN 933",      "hex",         "external", 0.0,  false, kDinBolt933},
+        {"DIN965",  "DIN 965 H",    "countersunk", "ph",       0.0,  false, kDinBolt965},
+        {"DIN7991", "DIN 7991",     "countersunk", "hex",      0.0,  false, kDinBolt7991},
+        {"DIN912",  "DIN 912",      "cap",         "hex",      0.0,  false, kDinBolt912},
+        {"DIN7982", "DIN 7982 C-H", "countersunk", "ph",       80.0, true,  kDinBolt7982},
+    };
+    for (size_t i = 0; i < std::size(kBoltFamilies); ++i) {
+        if (i) out += ',';
+        str(kBoltFamilies[i].code); out += ':'; str(kBoltFamilies[i].label);
+    }
+
+    out += "},\"bolts\":{";
+    for (size_t i = 0; i < std::size(kBoltFamilies); ++i) {
+        const auto& bf = kBoltFamilies[i];
+        if (i) out += ',';
+        str(bf.code); out += ":{\"label\":"; str(bf.label);
+        out += ",\"head\":"; str(bf.head);
+        out += ",\"drive\":"; str(bf.drive);
+        if (bf.angle > 0.0) { out += ",\"angle\":"; num(bf.angle); }
+        if (bf.point) { out += ",\"point\":true"; }
+        out += ",\"rows\":{";
+        for (size_t r = 0; r < bf.rows.size(); ++r) {
+            if (r) out += ',';
+            const auto& row = bf.rows[r];
+            str(row.key); out += ":[";
+            num(row.d); out += ','; num(row.head); out += ','; num(row.h); out += ',';
+            num(row.drive); out += ','; num(row.depth); out += ','; num(row.pitch);
+            out += ']';
+        }
+        out += "},\"lengths\":{";
+        for (size_t r = 0; r < bf.rows.size(); ++r) {
+            if (r) out += ',';
+            const auto& row = bf.rows[r];
+            str(row.key); out += ":[";
+            const auto lens = boltLengthsMmForTypeSize(bf.label, row.key);
+            for (size_t li = 0; li < lens.size(); ++li) {
+                if (li) out += ',';
+                num(lens[li]);
+            }
+            out += ']';
+        }
+        out += "}}";
+    }
+
+    out += "},\"nuts\":{";
+    out += "\"hex\":{";
+    for (size_t i = 0; i < std::size(kDinNutRegular); ++i) {
+        if (i) out += ',';
+        const auto& r = kDinNutRegular[i];
+        str(r.key); out += ":{\"d\":"; num(r.d); out += ",\"s\":"; num(r.s); out += ",\"h\":"; num(r.h); out += '}';
+    }
+    out += "},\"nyloc\":{";
+    for (size_t i = 0; i < std::size(kDinNutSelfLock); ++i) {
+        if (i) out += ',';
+        const auto& r = kDinNutSelfLock[i];
+        str(r.key); out += ":{\"d\":"; num(r.d); out += ",\"s\":"; num(r.s); out += ",\"h\":"; num(r.h); out += ",\"m\":"; num(r.m); out += '}';
+    }
+    out += "},\"high\":{";
+    for (size_t i = 0; i < std::size(kDinNutHigh); ++i) {
+        if (i) out += ',';
+        const auto& r = kDinNutHigh[i];
+        str(r.key); out += ":{\"d\":"; num(r.d); out += ",\"s\":"; num(r.s); out += ",\"h\":"; num(r.h); out += '}';
+    }
+    out += "},\"flange\":{";
+    for (size_t i = 0; i < std::size(kDinNutFlange); ++i) {
+        if (i) out += ',';
+        const auto& r = kDinNutFlange[i];
+        str(r.key); out += ":{\"d\":"; num(r.d); out += ",\"s\":"; num(r.s); out += ",\"h\":"; num(r.h);
+        out += ",\"flange\":"; num(r.flange); out += ",\"c\":"; num(r.c); out += '}';
+    }
+    out += "},\"rivet\":{";
+    for (size_t i = 0; i < std::size(kDinRivetNut); ++i) {
+        if (i) out += ',';
+        const auto& r = kDinRivetNut[i];
+        str(r.key); out += ":{\"d\":"; num(r.d); out += ",\"body\":"; num(r.body); out += ",\"L\":"; num(r.L);
+        out += ",\"head\":"; num(r.head); out += ",\"K\":"; num(r.K); out += ",\"hole\":"; num(r.hole); out += '}';
+    }
+    out += "},\"rivet_csk\":{";
+    for (size_t i = 0; i < std::size(kDinRivetNutCsk); ++i) {
+        if (i) out += ',';
+        const auto& r = kDinRivetNutCsk[i];
+        str(r.key); out += ":{\"d\":"; num(r.d); out += ",\"body\":"; num(r.body); out += ",\"L\":"; num(r.L);
+        out += ",\"head\":"; num(r.head); out += ",\"K\":"; num(r.K); out += ",\"hole\":"; num(r.hole); out += '}';
+    }
+    out += "},\"insert\":{";
+    for (size_t i = 0; i < std::size(kDinInsertNut); ++i) {
+        if (i) out += ',';
+        const auto& r = kDinInsertNut[i];
+        str(r.key); out += ":{\"d\":"; num(r.d); out += ",\"body\":"; num(r.body);
+        out += ",\"flange\":"; num(r.flange); out += ",\"h\":"; num(r.h); out += '}';
+    }
+    out += "},\"tslide\":{";
+    for (size_t i = 0; i < std::size(kDinTSlot); ++i) {
+        if (i) out += ',';
+        const auto& r = kDinTSlot[i];
+        str(r.key); out += ":{\"slot\":"; num(r.slot); out += ",\"d\":"; num(r.d); out += ",\"w\":"; num(r.w);
+        out += ",\"l\":"; num(r.l); out += ",\"h\":"; num(r.h); out += ",\"h1\":"; num(r.h1);
+        out += ",\"crown\":"; num(r.crown); out += ",\"bevel\":"; num(r.bevel); out += '}';
+    }
+    out += "},\"tswivel\":{";
+    for (size_t i = 0; i < std::size(kDinTSwivel); ++i) {
+        if (i) out += ',';
+        const auto& r = kDinTSwivel[i];
+        str(r.key); out += ":{\"slot\":"; num(r.slot); out += ",\"d\":"; num(r.d); out += ",\"w\":"; num(r.w);
+        out += ",\"l\":"; num(r.l); out += ",\"h\":"; num(r.h); out += ",\"h1\":"; num(r.h1); out += '}';
+    }
+
+    out += "}},\"washers\":{";
+    out += "\"DIN125\":{";
+    for (size_t i = 0; i < std::size(kDinWasher125); ++i) {
+        if (i) out += ',';
+        const auto& r = kDinWasher125[i];
+        str(r.key); out += ":{\"id\":"; num(r.id); out += ",\"od\":"; num(r.od); out += ",\"t\":"; num(r.t); out += '}';
+    }
+    out += "},\"DIN9021\":{";
+    for (size_t i = 0; i < std::size(kDinWasher9021); ++i) {
+        if (i) out += ',';
+        const auto& r = kDinWasher9021[i];
+        str(r.key); out += ":{\"id\":"; num(r.id); out += ",\"od\":"; num(r.od); out += ",\"t\":"; num(r.t); out += '}';
+    }
+    out += "},\"DIN6797J\":{";
+    for (size_t i = 0; i < std::size(kDinWasher6797J); ++i) {
+        if (i) out += ',';
+        const auto& r = kDinWasher6797J[i];
+        str(r.key); out += ":{\"id\":"; num(r.id); out += ",\"od\":"; num(r.od); out += ",\"t\":"; num(r.t);
+        out += ",\"e\":"; num(r.e); out += ",\"teeth\":"; num(static_cast<f64>(r.teeth)); out += '}';
+    }
+    out += "},\"DIN127A\":{";
+    for (size_t i = 0; i < std::size(kDinWasher127A); ++i) {
+        if (i) out += ',';
+        const auto& r = kDinWasher127A[i];
+        str(r.key); out += ":{\"id\":"; num(r.id); out += ",\"od\":"; num(r.od); out += ",\"b\":"; num(r.b);
+        out += ",\"t\":"; num(r.t); out += ",\"h\":"; num(r.h); out += '}';
+    }
+
+    out += "}},\"nutTypes\":[";
+    const auto nTypes = hardwareTypesForShape(SplineShapeType::Nut);
+    for (size_t i = 0; i < nTypes.size(); ++i) { if (i) out += ','; str(nTypes[i]); }
+    out += "],\"washerTypes\":[";
+    const auto wTypes = hardwareTypesForShape(SplineShapeType::Washer);
+    for (size_t i = 0; i < wTypes.size(); ++i) { if (i) out += ','; str(wTypes[i]); }
+
+    out += "],\"carPaintPresets\":{";
+    const auto carPresets = carPaintPresets();
+    for (size_t i = 0; i < carPresets.size(); ++i) {
+        if (i) out += ',';
+        str(carPresets[i].name); out += ":[";
+        num(carPresets[i].h); out += ','; num(carPresets[i].s); out += ','; num(carPresets[i].l);
+        out += ']';
+    }
+    out += "}}";
+    return out;
 }
 
 } // namespace frame::parametric

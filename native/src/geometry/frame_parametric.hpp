@@ -5,6 +5,8 @@
 #include "geometry/canonical_mesh.hpp"
 #include "geometry/spline_patch.hpp"
 
+#include <array>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -138,5 +140,15 @@ std::vector<std::string> hardwareSizesForType(SplineShapeType shape, std::string
 std::vector<f64>         boltLengthsMmForTypeSize(std::string_view type, std::string_view size);
 void                     clampHardwareToCatalogue(ParamSolidDesc& desc);
 std::string              hardwareAutoName(const ParamSolidDesc& desc);
+
+// Authoritative Car Paint Presets (single C++23 source of truth for both Native and Web WASM)
+struct CarPaintPreset {
+    const char* name;
+    f32 h, s, l;
+};
+std::span<const CarPaintPreset> carPaintPresets();
+
+// Serializes the complete authoritative DIN/ISO hardware catalogue + Car paint presets as UTF-8 JSON.
+std::string hardwareCatalogueJson();
 
 } // namespace frame::parametric

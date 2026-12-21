@@ -32,6 +32,10 @@
 #define FRAME_WASM_EXPORT extern "C"
 #endif
 
+#ifdef __wasm_simd128__
+#include <wasm_simd128.h>
+#endif
+
 namespace frame::wasm_abi {
 
 namespace {
@@ -3867,12 +3871,12 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_primitive(uint32_t kind,
                                                        double approxAngle,
                                                        uint32_t applyOffset) {
     setLastError("");
-    if (kind < 1u || kind > 6u || !params11 || !readableRange(params11, 11u, sizeof(double), alignof(double))) {
+    if (kind < 1u || kind > 7u || !params11 || !readableRange(params11, 11u, sizeof(double), alignof(double))) {
         setLastError("Invalid spline primitive parameters");
         return 0u;
     }
     if (pulleyProfileLen > 0u && (!pulleyProfilePtr || !readableRange(pulleyProfilePtr, pulleyProfileLen, 1u, 1u))) {
-        setLastError("Invalid pulley profile buffer");
+        setLastError("Invalid spline primitive text/profile buffer");
         return 0u;
     }
     frame::spline_primitives::ProfileParams pp{};
@@ -3887,7 +3891,13 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_spline_primitive(uint32_t kind,
     pp.teeth = params11[8];
     pp.moduleMm = params11[9];
     pp.boreDiameter = params11[10];
-    if (pulleyProfileLen > 0u) pp.pulleyProfile.assign(pulleyProfilePtr, pulleyProfileLen);
+    if (kind == 7u) {
+        if (pulleyProfileLen > 0u) pp.text.assign(pulleyProfilePtr, pulleyProfileLen);
+        else pp.text.clear();
+        pp.textHeight = (std::isfinite(params11[0]) && params11[0] > 0.0) ? params11[0] : 100.0;
+    } else if (pulleyProfileLen > 0u) {
+        pp.pulleyProfile.assign(pulleyProfilePtr, pulleyProfileLen);
+    }
     pp.approximation = approxAngle;
     pp.applyAuthoredOriginOffset = (applyOffset != 0u);
     pp.outputScale = 1.0;
@@ -4819,4 +4829,124 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_param_solid_cage(uint32_t shapeKind,
     writeCage(w, cage);
     if (resolved.present) writeResolvedPlan(w, resolved);
     return storeBytesResult(std::move(w.data));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_spline_font_control_bytes() {
+    setLastError("");
+    auto bytes = frame::spline_primitives::serializeEmbeddedFontControlBytes();
+    return storeBytesResult(std::move(bytes));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_hardware_catalog_json() {
+    setLastError("");
+    const std::string json = frame::parametric::hardwareCatalogueJson();
+    std::vector<uint8_t> bytes(json.begin(), json.end());
+    return storeBytesResult(std::move(bytes));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_hardware_auto_name(uint32_t shapeKind,
+                                                         const char* typePtr,
+                                                         uint32_t typeLen,
+                                                         const char* sizePtr,
+                                                         uint32_t sizeLen,
+                                                         double boltLengthMm) {
+    setLastError("");
+    if (typeLen > 0u && (!typePtr || !readableRange(typePtr, typeLen, 1u, 1u))) {
+        setLastError("Invalid hardware type buffer");
+        return 0u;
+    }
+    if (sizeLen > 0u && (!sizePtr || !readableRange(sizePtr, sizeLen, 1u, 1u))) {
+        setLastError("Invalid hardware size buffer");
+        return 0u;
+    }
+    frame::parametric::ParamSolidDesc desc{};
+    switch (shapeKind) {
+    case 6u: desc.shape = frame::SplineShapeType::Nut;    break;
+    case 7u: desc.shape = frame::SplineShapeType::Washer; break;
+    case 8u: desc.shape = frame::SplineShapeType::Bolt;   break;
+    default: setLastError("Unsupported hardware auto-name shape kind"); return 0u;
+    }
+    desc.unitScale = 1.0;
+    if (typeLen > 0u) desc.hardwareType.assign(typePtr, typeLen);
+    if (sizeLen > 0u) desc.hardwareSize.assign(sizePtr, sizeLen);
+    desc.boltLength = boltLengthMm;
+    desc.exactBoltLength.record(boltLengthMm, boltLengthMm);
+    const std::string name = frame::parametric::hardwareAutoName(desc);
+    std::vector<uint8_t> bytes(name.begin(), name.end());
+    return storeBytesResult(std::move(bytes));
+}
+
+// Replaces standalone tools/stl-simd.c affine kernel inside frame-core.wasm (WASM SIMD128 f64x2).
+FRAME_WASM_EXPORT uint32_t frame_wasm_affine_transform(const float* src,
+                                                       void* dst,
+                                                       uint32_t vertices,
+                                                       const double* matrix16,
+                                                       uint32_t doubles) {
+    setLastError("");
+    if (vertices == 0u) return 1u;
+    const size_t coordCount = static_cast<size_t>(vertices) * 3u;
+    if (!src || !dst || !matrix16 ||
+        !readableRange(src, coordCount, sizeof(float), alignof(float)) ||
+        !readableRange(matrix16, 16u, sizeof(double), alignof(double))) {
+        setLastError("Invalid affine transform input pointers");
+        return 0u;
+    }
+    if (doubles) {
+        if (!readableRange(dst, coordCount, sizeof(double), alignof(double))) {
+            setLastError("Invalid affine transform Float64 destination");
+            return 0u;
+        }
+    } else {
+        if (!readableRange(dst, coordCount, sizeof(float), alignof(float))) {
+            setLastError("Invalid affine transform Float32 destination");
+            return 0u;
+        }
+    }
+    float* fOut = static_cast<float*>(dst);
+    double* dOut = static_cast<double*>(dst);
+#ifdef __wasm_simd128__
+    const v128_t a = wasm_v128_load(matrix16);
+    const v128_t b = wasm_v128_load(matrix16 + 4);
+    const v128_t c = wasm_v128_load(matrix16 + 8);
+    const v128_t t = wasm_v128_load(matrix16 + 12);
+    for (uint32_t i = 0; i < vertices; ++i) {
+        const double x = static_cast<double>(src[i * 3u]);
+        const double y = static_cast<double>(src[i * 3u + 1u]);
+        const double z = static_cast<double>(src[i * 3u + 2u]);
+        const v128_t xy = wasm_f64x2_add(
+            wasm_f64x2_add(
+                wasm_f64x2_add(wasm_f64x2_mul(a, wasm_f64x2_splat(x)),
+                               wasm_f64x2_mul(b, wasm_f64x2_splat(y))),
+                wasm_f64x2_mul(c, wasm_f64x2_splat(z))),
+            t);
+        const double zz = matrix16[2] * x + matrix16[6] * y + matrix16[10] * z + matrix16[14];
+        if (doubles) {
+            wasm_v128_store(dOut + i * 3u, xy);
+            dOut[i * 3u + 2u] = zz;
+        } else {
+            fOut[i * 3u]      = static_cast<float>(wasm_f64x2_extract_lane(xy, 0));
+            fOut[i * 3u + 1u] = static_cast<float>(wasm_f64x2_extract_lane(xy, 1));
+            fOut[i * 3u + 2u] = static_cast<float>(zz);
+        }
+    }
+#else
+    for (uint32_t i = 0; i < vertices; ++i) {
+        const double x = static_cast<double>(src[i * 3u]);
+        const double y = static_cast<double>(src[i * 3u + 1u]);
+        const double z = static_cast<double>(src[i * 3u + 2u]);
+        const double ox = matrix16[0] * x + matrix16[4] * y + matrix16[8]  * z + matrix16[12];
+        const double oy = matrix16[1] * x + matrix16[5] * y + matrix16[9]  * z + matrix16[13];
+        const double oz = matrix16[2] * x + matrix16[6] * y + matrix16[10] * z + matrix16[14];
+        if (doubles) {
+            dOut[i * 3u]      = ox;
+            dOut[i * 3u + 1u] = oy;
+            dOut[i * 3u + 2u] = oz;
+        } else {
+            fOut[i * 3u]      = static_cast<float>(ox);
+            fOut[i * 3u + 1u] = static_cast<float>(oy);
+            fOut[i * 3u + 2u] = static_cast<float>(oz);
+        }
+    }
+#endif
+    return 1u;
 }

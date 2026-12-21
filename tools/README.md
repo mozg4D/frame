@@ -161,7 +161,7 @@ Material/camera updates:
 
 ## Embedded Text spline conversion
 
-`node tools/convert-text-font.mjs <older-index.html>` reproduces the native font asset from an earlier Frame index containing the original Droid Sans outline data. The converter runs that version's original fitting kernel for all 591 characters, retains layout arithmetic order, source SHA-256 and original font attribution, and writes only the compressed spline presets into the current index.html. Original outline definitions and their parser are absent from the current runtime. `npm run test:text-presets` checks every curve against the immutable original reference and a completed large-Text latency budget.
+The 591-character Droid Sans cubic Bezier font is embedded once in `native/src/geometry/frame_font_data.hpp` and served to both Native DX12 and Web PWA through `frame-core.wasm` (`frame_wasm_spline_primitive` kind=7 and `frame_wasm_spline_font_control_bytes`). `npm run test:text-presets` checks every curve and the canonical Float64 control-byte SHA-256 against the immutable original reference (`tests/scenes/text-glyph-reference.json`) and a completed large-Text latency budget.
 
 `mesh.create` stores explicit Float32 coordinates and triangle indices without a distance weld. It intentionally preserves raw winding/duplicate geometry so diagnostics and preparation operate on the requested input. Distinct representable nearby vertices remain distinct.
 

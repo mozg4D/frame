@@ -205,11 +205,11 @@ void EditorUi::cancelActiveInteractions(SceneStore& scene,
                         scene.setLightParams(enumScrubEntity_, next, false);
                     }
                 } else if (enumScrubAct_ == kActStockCarPresetCyc) {
-                    static constexpr const char* kCarPresets[10] = {
-                        "red", "gold", "blue", "silver", "graphite",
-                        "green", "white", "violet", "beige", "black"
-                    };
-                    scene.applyStockCarColorPreset(enumScrubEntity_, kCarPresets[std::clamp(enumScrubStartIdx_, 0, 9)], false);
+                    const auto presets = parametric::carPaintPresets();
+                    if (!presets.empty()) {
+                        const size_t clamped = static_cast<size_t>(std::clamp(enumScrubStartIdx_, 0, static_cast<i32>(presets.size()) - 1));
+                        scene.applyStockCarColorPreset(enumScrubEntity_, presets[clamped].name, false);
+                    }
                 } else if (enumScrubAct_ == kActClnSurfDistCyc) {
                     if (const auto* cp = scene.clonerParams(enumScrubEntity_)) {
                         ClonerParams next = *cp;

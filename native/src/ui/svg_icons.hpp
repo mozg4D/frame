@@ -9,6 +9,7 @@ namespace frame::ui {
 
 // Exact Frame palette from index.html frameObjectPalette (lines 16840)
 namespace palette {
+// BEGIN GENERATED UI PALETTE (tools/sync-ui-icons.mjs)
 inline constexpr u32 kGroup        = packRgba8(0xAE, 0xB0, 0xB4, 255); // #aeb0b4
 inline constexpr u32 kAsset        = packRgba8(0xA4, 0xB3, 0xA0, 255); // #a4b3a0
 inline constexpr u32 kCamera       = packRgba8(0xA8, 0xB3, 0xC1, 255); // #a8b3c1
@@ -21,6 +22,7 @@ inline constexpr u32 kPatch        = packRgba8(0x83, 0xC4, 0xAD, 255); // #83c4a
 inline constexpr u32 kPrimitive    = packRgba8(0xB3, 0xA3, 0xCE, 255); // #b3a3ce
 inline constexpr u32 kMesh         = packRgba8(0xC7, 0xC7, 0xC7, 255); // #c7c7c7
 inline constexpr u32 kDistribution = packRgba8(0xA3, 0xAF, 0xB9, 255); // #a3afb9
+// END GENERATED UI PALETTE
 inline constexpr u32 kErrorRed     = packRgba8(0xFF, 0x55, 0x55, 255); // #ff5555
 
 // Exact Frame dark theme colors from index.html CSS
@@ -77,8 +79,9 @@ inline constexpr std::array<const char*, 32> kBuiltinTextureFiles = {{
     "tex-31.b84a8751fadab866847d.webp", "tex-32.725f23f3c52726b32d01.webp",
 }};
 
+// BEGIN GENERATED UI ICONS (tools/sync-ui-icons.mjs)
 enum class IconId : u16 {
-    // Filebar (32x32)
+    // Filebar
     NewFile = 0,
     Open,
     Save,
@@ -88,7 +91,7 @@ enum class IconId : u16 {
     BrowserFolded,
     BrowserUnfolded,
 
-    // Tabstrip (32x32)
+    // Tabstrip
     TabAttributes,
     TabObjects,
     TabMaterialMgr,
@@ -99,7 +102,7 @@ enum class IconId : u16 {
     TabAddMaterial,
     TabDeleteUnused,
 
-    // Modelbar (32x32)
+    // Modelbar
     Instance,
     Boolean,
     Unite,
@@ -110,7 +113,7 @@ enum class IconId : u16 {
     Light,
     Solo,
 
-    // Modelbar2 (32x32)
+    // Modelbar2
     ModeVertex,
     ModeEdge,
     ModeFace,
@@ -120,7 +123,7 @@ enum class IconId : u16 {
     Sweep,
     SplinePatch,
 
-    // Toolbar (32x32)
+    // Toolbar
     ShadingSolid,
     ShadingRender,
     ShadingWire,
@@ -148,8 +151,8 @@ enum class IconId : u16 {
     TreeDisable,
 
     // Material Editor Texture Slots
-    TexLoad,      // 27x22
-    TexLoadSmall, // 18x16
+    TexLoad,
+    TexLoadSmall,
 
     // Objects Library (32x32)
     ObjSquare,
@@ -173,11 +176,11 @@ enum class IconId : u16 {
     PolygonObject,
 
     // Shaders & Viewport Chrome
-    CurvatureShader, // 32x32
-    QuadPatchShader, // 32x32
-    ViewOpen,        // 16x16
+    CurvatureShader,
+    QuadPatchShader,
+    ViewOpen,
 
-    // 16 FramePlants Presets (24x24)
+    // 16 FramePlants Presets (24x24, #a4b3a0 asset accent)
     PlantSpruce,
     PlantPine,
     PlantOak,
@@ -209,9 +212,9 @@ enum class IconId : u16 {
     PluginOptics,
 
     // UI Slot & Curves Utility SVGs
-    TexClearLarge, // 20x20
-    TexClearSmall, // 14x12
-    CurvesClose,   // 16x16
+    TexClearLarge,
+    TexClearSmall,
+    CurvesClose,
 
     Count
 };
@@ -223,7 +226,7 @@ struct SvgIconSpec {
     const char* svgXml;
 };
 
-// Exact canonical SVG definitions lifted verbatim from index.html (with explicit colors resolved)
+// Generated from tools/ui-icons.json (single source shared with index.html).
 inline const SvgIconSpec& getSvgIconSpec(IconId id) {
     static const std::array<SvgIconSpec, static_cast<size_t>(IconId::Count)> kSpecs = {{
         // Filebar
@@ -473,5 +476,6 @@ inline const SvgIconSpec& getSvgIconSpec(IconId id) {
     const size_t idx = static_cast<size_t>(id);
     return kSpecs[idx < kSpecs.size() ? idx : 0];
 }
+// END GENERATED UI ICONS
 
 } // namespace frame::ui

@@ -15,6 +15,7 @@ enum class ProfileKind : u8 {
     Helix      = 4,
     Gear       = 5,
     Pulley     = 6,
+    Text       = 7,
 };
 
 struct ProfileParams {
@@ -30,6 +31,8 @@ struct ProfileParams {
     f64 moduleMm      = 2.0;  // Gear module (mm)
     f64 boreDiameter  = 0.0;  // Gear / Pulley bore diameter (mm)
     std::string pulleyProfile = "GT2"; // GT2, GT3, GT5, H3M, H5M
+    std::string text          = "Text"; // UTF-8 Text string (multiline \n supported)
+    f64 textHeight            = 100.0;  // Text cap height in mm (native embedded font cap height = 100 mm)
     f64 approximation = 10.0; // Angle approximation in degrees (clamped to integer [1, 180])
     bool applyAuthoredOriginOffset = false; // Shift Square by [+0.5*max(0,w), +0.5*max(0,h), 0] before scaling
     f64 outputScale   = 1.0;  // 1.0 for mm (PWA), desc.unitScale (0.001) for scene metres
@@ -41,6 +44,17 @@ struct BuiltPrimitive {
     std::vector<u32> segmentIdNums;
     std::vector<u32> sequenceIdNums;
 };
+
+struct EmbeddedFontInfo {
+    u32 characterCount = 0;
+    u32 contourCount   = 0;
+    u32 numberCount    = 0;
+    f64 lineHeight     = 0.0;
+    f64 baseline       = 0.0;
+};
+
+EmbeddedFontInfo embeddedFontInfo();
+std::vector<u8>  serializeEmbeddedFontControlBytes();
 
 bool buildProfilePrimitive(ProfileKind kind,
                            const ProfileParams& params,

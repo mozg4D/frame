@@ -95,84 +95,12 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         if (ps == "walk" || ps == "walking") return "walk";
         return "stand";
     };
-    auto loadStockCombinedMesh = [&](const StockAssetParams& sap, CanonicalMesh& outCombined, std::string& outErr) -> bool {
-        std::string relAsset = "models/car.hash";
-        if (sap.kind == "human") {
-            const std::string genderFile = (normalizeHumanPreset(sap.preset) == "woman") ? "female" : "male";
-            const std::string poseNorm   = normalizeHumanPose(sap.pose);
-            const std::string poseFile   = (poseNorm == "sit") ? "sitting" : (poseNorm == "walk" ? "walking" : "standing");
-            relAsset = "models/human-" + genderFile + "-1-" + poseFile + ".hash";
-        }
-        const std::filesystem::path candidates[] = {
-            pathFromUtf8(relAsset),
-            std::filesystem::path("..") / pathFromUtf8(relAsset),
-            std::filesystem::path("../..") / pathFromUtf8(relAsset),
-            std::filesystem::path("../../..") / pathFromUtf8(relAsset)
-        };
-        std::filesystem::path foundPath;
-        for (const auto& c : candidates) {
-            std::error_code ec;
-            if (std::filesystem::exists(c, ec)) { foundPath = c; break; }
-        }
-        if (foundPath.empty()) {
-            outErr = "Stock asset file not found: " + relAsset;
-            return false;
-        }
-        hash::HashDocument stockDoc{};
-        if (!hash::loadHashFile(foundPath, stockDoc, &outErr) || stockDoc.objects.empty()) {
-            if (outErr.empty()) outErr = "Failed to load stock asset: " + relAsset;
-            return false;
-        }
-        SceneStore tmpScene;
-        std::vector<CanonicalMesh> tmpMeshes;
-        JobSystem jobs(2);
-        hash::HashImportResult ir{};
-        if (!hash::importHashToScene(stockDoc, tmpScene, tmpMeshes, jobs, ir, 0.001, nullptr)) {
-            outErr = "Failed to import stock asset: " + relAsset;
-            return false;
-        }
-        tmpScene.evaluateHierarchy(jobs);
-
-        std::vector<u32> matRemap(tmpScene.materials().size(), kInvalidU32);
-        for (size_t mi = 0; mi < tmpScene.materials().size(); ++mi) {
-            const auto& sm = tmpScene.materials()[mi];
-            const u32 existing = scene.findMaterialByGuid(sm.uid);
-            if (existing != kInvalidU32) matRemap[mi] = existing;
-            else                         matRemap[mi] = scene.addMaterial(sm);
-        }
-        for (auto& tm : tmpMeshes) {
-            for (u32& p : tm.materialPalette) {
-                if (p < matRemap.size() && matRemap[p] != kInvalidU32) p = matRemap[p];
-            }
-        }
-
-        std::vector<EvaluatedOccurrence> occs;
-        tmpScene.collectEvaluatedOccurrences(occs, false);
-        std::vector<mesh_edit::ConnectSource> srcs;
-        srcs.reserve(occs.size());
-        for (const auto& o : occs) {
-            if (o.meshIndex < tmpMeshes.size() && !tmpMeshes[o.meshIndex].indices.empty()) {
-                u32 dstMat = kInvalidU32;
-                if (o.materialId < matRemap.size()) dstMat = matRemap[o.materialId];
-                srcs.push_back({&tmpMeshes[o.meshIndex], o.world, dstMat});
-            }
-        }
-        if (srcs.empty() || !mesh_edit::connectMeshes(srcs, outCombined) || outCombined.indices.empty()) {
-            outErr = "Stock asset contained no geometry: " + relAsset;
-            return false;
-        }
-        if (std::abs(sap.creaseAngleDeg - 44.0f) > 1e-4f) {
-            outCombined.creaseAngleDeg = sap.creaseAngleDeg;
-            mesh_edit::recomputeCreaseNormalsPreservingUvs(outCombined);
-        }
-        return true;
-    };
 
     bus.registerCommand(
         {"stock.create", "Create a stock Car or Human asset loaded from models/",
          {{"type", ArgType::String, false}, {"kind", ArgType::String, false}, {"name", ArgType::String, false},
           {"preset", ArgType::String, false}, {"pose", ArgType::String, false}}},
-        [&scene, meshes, normalizeHumanPreset, normalizeHumanPose, loadStockCombinedMesh](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, normalizeHumanPreset, normalizeHumanPose](const CommandArgs& args) -> CommandResult {
             std::string rawKind;
             if (const auto* t = CommandBus::getArg<std::string>(args, "type"); t && !t->empty()) rawKind = *t;
             else if (const auto* k = CommandBus::getArg<std::string>(args, "kind"); k && !k->empty()) rawKind = *k;
@@ -196,33 +124,53 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                                  : "blue";
             }
 
-            CanonicalMesh combined{};
+            hash::LoadedStockAsset loaded{};
             std::string err;
-            if (!loadStockCombinedMesh(sap, combined, err)) {
+            if (!hash::loadStockAssetCombinedMesh(sap, scene, loaded, &err, 0.001)) {
                 return {false, err};
             }
             const std::string displayName =
                 (CommandBus::getArg<std::string>(args, "name") && !CommandBus::getArg<std::string>(args, "name")->empty())
                     ? *CommandBus::getArg<std::string>(args, "name")
                     : (kind == "human" ? "Human" : "Car");
-            combined.name = displayName;
+            loaded.mesh.name       = displayName;
+            sap.librarySlots       = std::move(loaded.librarySlots);
+            sap.hasAuthoredCarPaint = loaded.hasAuthoredCarPaint;
+            sap.authoredPaintHsl    = loaded.authoredPaintHsl;
+            sap.hasAuthoredCarSeams = loaded.hasAuthoredCarSeams;
+            sap.authoredSeamsHsl    = loaded.authoredSeamsHsl;
+            const std::string desiredPreset = sap.preset;
 
             EntityCreateDesc d{};
             d.name             = displayName;
             d.kind             = EntityKind::StockAsset;
             d.stockAssetParams = std::move(sap);
-            d.localSphere      = combined.sphere;
+            d.localSphere      = loaded.mesh.sphere;
+            d.materialId       = loaded.baseMaterialId;
             d.flags            = kEntityVisible | kEntityEnabled;
             if (meshes) {
                 d.meshIndex = static_cast<u32>(meshes->size());
-                meshes->push_back(std::move(combined));
+                meshes->push_back(std::move(loaded.mesh));
             }
-            const EntityId id = createSelectedEntityWithUndo(scene, d, "Create " + displayName);
+            const EntityId id = scene.createEntity(d);
+            if (!loaded.materialTags.empty()) {
+                scene.setMaterialTags(id, std::move(loaded.materialTags));
+            }
+            if (kind == "car" && desiredPreset != "blue") {
+                scene.applyStockCarColorPreset(id, desiredPreset, false);
+            }
+            scene.selectSingle(id);
+            {
+                HistoryEntry he{};
+                he.label = "Create " + displayName;
+                he.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(id)});
+                scene.commitHistory(std::move(he));
+            }
             return {true, "Created stock " + kind + " (" + displayName + ")", id};
         });
 
     // Shared Web-canonical parameter applier (mm -> scene meters * 0.001, matching index.html definitions)
-    auto applyCanonicalParamsJson = [&scene, meshes, normalizeHumanPreset, normalizeHumanPose, loadStockCombinedMesh](EntityId id, const std::string& pj) -> bool {
+    auto applyCanonicalParamsJson = [&scene, meshes, normalizeHumanPreset, normalizeHumanPose](EntityId id, const std::string& pj) -> bool {
         if (pj.empty() || !id.isValid() || !scene.isAlive(id)) return false;
         const u32 sl = scene.toDense(id);
         const EntityKind kind = scene.kinds()[sl];
@@ -565,24 +513,34 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                         if (npo != sap.pose) { sap.pose = npo; reloadHuman = true; changed = true; }
                     }
                     if (reloadHuman) {
-                        scene.setStockAssetParams(id, sap, false);
+                        sap.librarySlots.clear();
                         if (meshes) {
-                            CanonicalMesh reloaded{};
+                            hash::LoadedStockAsset loaded{};
                             std::string loadErr;
-                            if (loadStockCombinedMesh(sap, reloaded, loadErr)) {
+                            if (hash::loadStockAssetCombinedMesh(sap, scene, loaded, &loadErr, 0.001)) {
                                 const u32 sSlot = scene.toDense(id);
-                                reloaded.name = scene.names()[sSlot];
+                                loaded.mesh.name = scene.names()[sSlot];
+                                sap.librarySlots = std::move(loaded.librarySlots);
+                                scene.setStockAssetParams(id, sap, false);
+                                if (loaded.baseMaterialId != kInvalidU32) {
+                                    scene.setEntityMaterial(id, loaded.baseMaterialId);
+                                }
+                                scene.setMaterialTags(id, std::move(loaded.materialTags));
                                 const u32 mIdx = scene.meshIndices()[sSlot];
                                 if (mIdx < meshes->size()) {
-                                    (*meshes)[mIdx] = std::move(reloaded);
+                                    (*meshes)[mIdx] = std::move(loaded.mesh);
                                     scene.setMeshIndex(id, mIdx, (*meshes)[mIdx].sphere);
                                 } else {
                                     const u32 newMi = static_cast<u32>(meshes->size());
-                                    const BoundingSphere4f sph = reloaded.sphere;
-                                    meshes->push_back(std::move(reloaded));
+                                    const BoundingSphere4f sph = loaded.mesh.sphere;
+                                    meshes->push_back(std::move(loaded.mesh));
                                     scene.setMeshIndex(id, newMi, sph);
                                 }
+                            } else {
+                                scene.setStockAssetParams(id, sap, false);
                             }
+                        } else {
+                            scene.setStockAssetParams(id, sap, false);
                         }
                     }
                 } else if (sap.kind == "car") {
@@ -926,6 +884,8 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 std::optional<plants::PlantParams>         plant;
                 std::optional<StockAssetParams>            stockAsset;
                 std::optional<CanonicalMesh>               stockMesh;
+                std::optional<std::vector<MaterialFaceTag>> stockMaterialTags;
+                std::optional<u32>                         stockMaterialId;
                 std::vector<std::pair<u32, f32>>           meshCreases;
             };
             auto captureParams = [&](EntityId eid) -> ParamStateBag {
@@ -945,7 +905,12 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 if (const auto* p = scene.cameraParams(eid))      b.camera      = *p;
                 if (const auto* p = scene.lightParams(eid))       b.light       = *p;
                 if (const auto* p = scene.plantParams(eid))       b.plant       = *p;
-                if (const auto* p = scene.stockAssetParams(eid))  b.stockAsset  = *p;
+                if (const auto* p = scene.stockAssetParams(eid)) {
+                    b.stockAsset = *p;
+                    b.stockMaterialId = scene.materialIds()[scene.toDense(eid)];
+                    if (const auto* mt = scene.materialTags(eid)) b.stockMaterialTags = *mt;
+                    else b.stockMaterialTags = std::vector<MaterialFaceTag>{};
+                }
                 if (meshes) {
                     const u32 slot = scene.toDense(eid);
                     const u32 mIdx = scene.meshIndices()[slot];
@@ -980,7 +945,12 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 if (b.camera)      { scene.setCameraParams(eid, *b.camera, false); }
                 if (b.light)       { scene.setLightParams(eid, *b.light, false); }
                 if (b.plant)       { scene.setPlantParams(eid, *b.plant, false); needCad = true; }
-                if (b.stockAsset)  { scene.setStockAssetParams(eid, *b.stockAsset, false); }
+                if (b.stockMaterialTags) { scene.setMaterialTags(eid, *b.stockMaterialTags); }
+                if (b.stockMaterialId)   { scene.setEntityMaterial(eid, *b.stockMaterialId); }
+                if (b.stockAsset) {
+                    scene.setStockAssetParams(eid, *b.stockAsset, false);
+                    if (b.stockAsset->kind == "car") scene.applyStockCarColorPreset(eid, b.stockAsset->preset, false);
+                }
                 if (b.stockMesh && meshes) {
                     const u32 mIdx = scene.meshIndices()[scene.toDense(eid)];
                     if (mIdx < meshes->size()) {

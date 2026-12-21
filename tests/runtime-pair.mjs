@@ -954,6 +954,7 @@ async function splineProfilePair(web, native) {
     ['square', 'square', { 'side 1': 40, 'side 2': 24 }],
     ['circle', 'circle', { diameter: 32, 'angle approximation': 6 }],
     ['polyhedron-72', 'polyhedron', { faces: 72, diameter: 50 }],
+    ['text-multiline', 'text', { text: 'Frame\nТекст 42' }],
     ['helix-conical', 'helix', { 'start diameter': 10, 'end diameter': 30, turns: 3, pitch: 6 }],
     ['gear-bore', 'gear', { teeth: 20, module: 2, 'bore diameter': 8 }],
     ['pulley-GT2-bore', 'pulley', { profile: 'GT2', teeth: 20, 'bore diameter': 5 }],

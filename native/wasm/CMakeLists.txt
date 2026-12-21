@@ -210,6 +210,10 @@ set(CORE_IO_EXPORTS
     _frame_wasm_organic_edge_density_one
     _frame_wasm_organic_edge_density_pack
     _frame_wasm_spline_primitive
+    _frame_wasm_spline_font_control_bytes
+    _frame_wasm_hardware_catalog_json
+    _frame_wasm_hardware_auto_name
+    _frame_wasm_affine_transform
     _frame_wasm_param_solid_cage
     _frame_wasm_cage_resolve
     _frame_wasm_cage_translated_rings
