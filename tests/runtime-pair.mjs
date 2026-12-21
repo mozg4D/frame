@@ -1282,6 +1282,27 @@ try {
         `Unite smooth bounds.${k}: ${JSON.stringify(wSm.bounds[k])} vs ${JSON.stringify(nSm.bounds[k])}`);
     }
 
+    const runUniteRestore = async (call) => {
+      await call('scene.new');
+      const a = await call('scene.create', { type: 'sphere' });
+      const b = await call('scene.create', { type: 'sphere' });
+      await call('transform.apply', { ids: [b.hash], position: [55, 0, 0] });
+      // radius/cellSize > 8 forces step=2 so frame_unite_filter + frame_unite_restore + frame_unite_relax all execute on GPU
+      const u = await call('scene.create', { type: 'unite', inputs: [a.hash, b.hash], params: { resolution: 96, smoothing: 22, optimize: 25, fast: false } });
+      assert.ok(!u.buildError, `Unite restore buildError: ${u.buildError}`);
+      return await call('diagnostics.mesh', { id: u.hash, geometry: true });
+    };
+    const [wRest, nRest] = await Promise.all([runUniteRestore(web), runUniteRestore(native)]);
+    assert.ok(wRest.triangles > 500 && nRest.triangles > 500, `Unite restore non-empty (${wRest.triangles}, ${nRest.triangles})`);
+    assert.ok(Math.abs(wRest.triangles - nRest.triangles) / Math.max(1, wRest.triangles) < 0.01,
+      `Unite restore triangle parity: ${wRest.triangles} vs ${nRest.triangles}`);
+    assert.ok(Math.abs(wRest.signedVolume - nRest.signedVolume) / Math.max(1e-6, Math.abs(wRest.signedVolume)) < 1e-3,
+      `Unite restore volume parity: ${wRest.signedVolume} vs ${nRest.signedVolume}`);
+    for (const k of ['min', 'max']) {
+      assert.ok(wRest.bounds[k].every((v, i) => Math.abs(v - nRest.bounds[k][i]) < 0.05),
+        `Unite restore bounds.${k}: ${JSON.stringify(wRest.bounds[k])} vs ${JSON.stringify(nRest.bounds[k])}`);
+    }
+
     const runUniteDust = async (call) => {
       await call('scene.new');
       const a = await call('mesh.create', makeBox([0, 0, 0], [0.4, 0.4, 0.4]));
@@ -1297,7 +1318,7 @@ try {
     const afterStats = (await web('diagnostics.frame')).wasm.stats;
     assert.ok(afterStats.booleanOps > beforeStats.booleanOps, `booleanOps did not increment (${beforeStats.booleanOps} -> ${afterStats.booleanOps})`);
     assert.ok(afterStats.uniteOps > beforeStats.uniteOps, `uniteOps did not increment (${beforeStats.uniteOps} -> ${afterStats.uniteOps})`);
-    console.log(`PASS Unite pair (cubes ${wUnite.triangles}/${nUnite.triangles}, cavity ${wCav.triangles}/${nCav.triangles}, smooth ${wSm.triangles}/${nSm.triangles}, dust 0/0) + WASM stats (booleanOps +${afterStats.booleanOps - beforeStats.booleanOps}, uniteOps +${afterStats.uniteOps - beforeStats.uniteOps})`);
+    console.log(`PASS Unite pair (cubes ${wUnite.triangles}/${nUnite.triangles}, cavity ${wCav.triangles}/${nCav.triangles}, smooth ${wSm.triangles}/${nSm.triangles}, restore ${wRest.triangles}/${nRest.triangles}, dust 0/0) + WASM stats (booleanOps +${afterStats.booleanOps - beforeStats.booleanOps}, uniteOps +${afterStats.uniteOps - beforeStats.uniteOps})`);
   }
   // Phase 3a: Paired WebGPU PWA vs DX12 EXE Bevel, Outline & Surface Recognition parity + WASM stats
   {

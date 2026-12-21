@@ -3383,10 +3383,20 @@ async function main() {
         // =========================================================================
         {
             const t5c = performance.now();
-            // Source hygiene: handwritten JS numeric parser removed, 7 Slang WGSL blocks present
+            // Source hygiene: handwritten JS numeric parser removed, 12 Slang WGSL blocks present (7 math + 5 Unite compute)
             assert.equal(HTML.includes('const NUMERIC_FUNCTIONS='), false, 'Superseded JS NUMERIC_FUNCTIONS still present in index.html');
             const slangBlocks = HTML.match(/\/\/ BEGIN GENERATED SLANG WGSL \(/g) || [];
-            assert.equal(slangBlocks.length, 7, `Expected 7 generated Slang WGSL blocks in index.html, got ${slangBlocks.length}`);
+            assert.equal(slangBlocks.length, 12, `Expected 12 generated Slang WGSL blocks in index.html, got ${slangBlocks.length}`);
+            for (const [sid, bid] of [
+                ['frame-unite-wgsl', 'unite-raster'],
+                ['frame-unite-filter', 'unite-filter'],
+                ['frame-unite-restore-wgsl', 'unite-restore'],
+                ['frame-unite-qef-wgsl', 'unite-qef'],
+                ['frame-unite-relax-wgsl', 'unite-relax'],
+            ]) {
+                assert.ok(extractScript(HTML, sid).includes(`BEGIN GENERATED SLANG WGSL (${bid}`),
+                    `${sid} must be generated from native/shaders/shared/${bid.replace('-', '_')}.slang`);
+            }
 
             const browserCore = await loadActualBrowserFrameWasmCore();
             const statsBefore5c = browserCore.diagnostics().stats.pureAnimOps;

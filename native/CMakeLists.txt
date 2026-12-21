@@ -183,6 +183,7 @@ add_library(frame_render STATIC
     src/render/dxr_pathtracer.cpp
     src/render/gpu_quad_patch.cpp
     src/render/gpu_spline_patch.cpp
+    src/render/gpu_unite.cpp
     src/render/material_system.cpp
     src/render/mp4_video_writer.cpp
     src/render/visbuf_renderer.cpp
@@ -247,7 +248,14 @@ set(SLANG_SHARED_PBR "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/frame_pbr.slang
 set(SLANG_SHARED_CURV "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/frame_curvature.slang")
 set(SLANG_SHARED_VIEWPORT "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/frame_viewport_math.slang")
 set(SLANG_SHARED_PATCH "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/frame_patch_math.slang")
-set(SLANG_SHARED_MODULES "${SLANG_SHARED_PBR}" "${SLANG_SHARED_CURV}" "${SLANG_SHARED_VIEWPORT}" "${SLANG_SHARED_PATCH}")
+set(SLANG_SHARED_UNITE_RASTER  "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/frame_unite_raster.slang")
+set(SLANG_SHARED_UNITE_FILTER  "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/frame_unite_filter.slang")
+set(SLANG_SHARED_UNITE_RESTORE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/frame_unite_restore.slang")
+set(SLANG_SHARED_UNITE_QEF     "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/frame_unite_qef.slang")
+set(SLANG_SHARED_UNITE_RELAX   "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/frame_unite_relax.slang")
+set(SLANG_SHARED_MODULES "${SLANG_SHARED_PBR}" "${SLANG_SHARED_CURV}" "${SLANG_SHARED_VIEWPORT}" "${SLANG_SHARED_PATCH}"
+    "${SLANG_SHARED_UNITE_RASTER}" "${SLANG_SHARED_UNITE_FILTER}" "${SLANG_SHARED_UNITE_RESTORE}"
+    "${SLANG_SHARED_UNITE_QEF}" "${SLANG_SHARED_UNITE_RELAX}")
 set(SLANG_SHARED_DEPS "${SLANG_COMMON}" "${SLANG_VIS_LIGHT}" ${SLANG_SHARED_MODULES})
 
 frame_add_slang_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cull_instances.slang"
@@ -345,6 +353,42 @@ frame_add_slang_wgsl_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_
     ENTRY csSharedViewportEval STAGE compute OUTPUT_NAME frame_viewport_shared DEPENDS ${SLANG_SHARED_MODULES})
 frame_add_slang_wgsl_shader(TARGET frame_shaders SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shared/wgsl_exports.slang"
     ENTRY csSharedPatchEval STAGE compute OUTPUT_NAME frame_patch_shared DEPENDS ${SLANG_SHARED_MODULES})
+
+# Phase 5d: Single-source Slang GPU Compute Unite shaders (compiled to DXIL cs_6_6 for Frame.exe & WGSL for PWA)
+frame_add_slang_shader(TARGET frame_shaders SOURCE "${SLANG_SHARED_UNITE_RASTER}"
+    ENTRY small PROFILE cs_6_6 OUTPUT_NAME unite_small DEPENDS "${SLANG_SHARED_UNITE_RASTER}")
+frame_add_slang_shader(TARGET frame_shaders SOURCE "${SLANG_SHARED_UNITE_RASTER}"
+    ENTRY large PROFILE cs_6_6 OUTPUT_NAME unite_large DEPENDS "${SLANG_SHARED_UNITE_RASTER}")
+frame_add_slang_shader(TARGET frame_shaders SOURCE "${SLANG_SHARED_UNITE_RASTER}"
+    ENTRY scan PROFILE cs_6_6 OUTPUT_NAME unite_scan DEPENDS "${SLANG_SHARED_UNITE_RASTER}")
+frame_add_slang_shader(TARGET frame_shaders SOURCE "${SLANG_SHARED_UNITE_RASTER}"
+    ENTRY pack PROFILE cs_6_6 OUTPUT_NAME unite_pack DEPENDS "${SLANG_SHARED_UNITE_RASTER}")
+frame_add_slang_shader(TARGET frame_shaders SOURCE "${SLANG_SHARED_UNITE_FILTER}"
+    ENTRY seed PROFILE cs_6_6 OUTPUT_NAME unite_seed DEPENDS "${SLANG_SHARED_UNITE_FILTER}")
+frame_add_slang_shader(TARGET frame_shaders SOURCE "${SLANG_SHARED_UNITE_FILTER}"
+    ENTRY extend PROFILE cs_6_6 OUTPUT_NAME unite_extend DEPENDS "${SLANG_SHARED_UNITE_FILTER}")
+frame_add_slang_shader(TARGET frame_shaders SOURCE "${SLANG_SHARED_UNITE_FILTER}"
+    ENTRY blurX PROFILE cs_6_6 OUTPUT_NAME unite_blur_x DEPENDS "${SLANG_SHARED_UNITE_FILTER}")
+frame_add_slang_shader(TARGET frame_shaders SOURCE "${SLANG_SHARED_UNITE_FILTER}"
+    ENTRY blurY PROFILE cs_6_6 OUTPUT_NAME unite_blur_y DEPENDS "${SLANG_SHARED_UNITE_FILTER}")
+frame_add_slang_shader(TARGET frame_shaders SOURCE "${SLANG_SHARED_UNITE_FILTER}"
+    ENTRY blurZ PROFILE cs_6_6 OUTPUT_NAME unite_blur_z DEPENDS "${SLANG_SHARED_UNITE_FILTER}")
+frame_add_slang_shader(TARGET frame_shaders SOURCE "${SLANG_SHARED_UNITE_RESTORE}"
+    ENTRY restore PROFILE cs_6_6 OUTPUT_NAME unite_restore DEPENDS "${SLANG_SHARED_UNITE_RESTORE}")
+frame_add_slang_shader(TARGET frame_shaders SOURCE "${SLANG_SHARED_UNITE_QEF}"
+    ENTRY solveQef PROFILE cs_6_6 OUTPUT_NAME unite_solve_qef DEPENDS "${SLANG_SHARED_UNITE_QEF}")
+frame_add_slang_shader(TARGET frame_shaders SOURCE "${SLANG_SHARED_UNITE_RELAX}"
+    ENTRY relaxInit PROFILE cs_6_6 OUTPUT_NAME unite_relax_init DEPENDS "${SLANG_SHARED_UNITE_RELAX}")
+frame_add_slang_shader(TARGET frame_shaders SOURCE "${SLANG_SHARED_UNITE_RELAX}"
+    ENTRY relaxPrepare PROFILE cs_6_6 OUTPUT_NAME unite_relax_prepare DEPENDS "${SLANG_SHARED_UNITE_RELAX}")
+frame_add_slang_shader(TARGET frame_shaders SOURCE "${SLANG_SHARED_UNITE_RELAX}"
+    ENTRY relaxPropose PROFILE cs_6_6 OUTPUT_NAME unite_relax_propose DEPENDS "${SLANG_SHARED_UNITE_RELAX}")
+frame_add_slang_shader(TARGET frame_shaders SOURCE "${SLANG_SHARED_UNITE_RELAX}"
+    ENTRY relaxProject PROFILE cs_6_6 OUTPUT_NAME unite_relax_project DEPENDS "${SLANG_SHARED_UNITE_RELAX}")
+frame_add_slang_shader(TARGET frame_shaders SOURCE "${SLANG_SHARED_UNITE_RELAX}"
+    ENTRY relaxValidateVerts PROFILE cs_6_6 OUTPUT_NAME unite_relax_val_verts DEPENDS "${SLANG_SHARED_UNITE_RELAX}")
+frame_add_slang_shader(TARGET frame_shaders SOURCE "${SLANG_SHARED_UNITE_RELAX}"
+    ENTRY relaxValidateTris PROFILE cs_6_6 OUTPUT_NAME unite_relax_val_tris DEPENDS "${SLANG_SHARED_UNITE_RELAX}")
 
 get_property(ALL_DXIL_SHADERS TARGET frame_shaders PROPERTY FRAME_COMPILED_SHADERS)
 get_property(ALL_WGSL_SHADERS TARGET frame_shaders PROPERTY FRAME_COMPILED_WGSL)
