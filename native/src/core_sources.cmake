@@ -10,12 +10,14 @@ set(FRAME_CORE_SOURCES
 )
 
 set(FRAME_GEOMETRY_SOURCES
+    "${CMAKE_CURRENT_LIST_DIR}/geometry/belt_routing.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/geometry/boolean_csg.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/geometry/boolean_kernel.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/geometry/boolean_planar.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/geometry/cad_generators.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/geometry/cage_resolver.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/geometry/canonical_mesh.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/geometry/clearance_kernel.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/geometry/fast_patch_topology.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/geometry/frame_parametric.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/geometry/mesh_boolean.cpp"
@@ -38,6 +40,7 @@ set(FRAME_GEOMETRY_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/geometry/spline_patch.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/geometry/spline_primitives.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/geometry/spline_sampling.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/geometry/stock_audit.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/geometry/surface_builder.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/geometry/surface_recognition.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/geometry/unite_kernel.cpp"

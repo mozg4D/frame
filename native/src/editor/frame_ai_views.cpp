@@ -1,4 +1,7 @@
 #include "frame_ai_internal.hpp"
+#include "geometry/belt_routing.hpp"
+#include "geometry/clearance_kernel.hpp"
+#include "geometry/stock_audit.hpp"
 
 namespace frame::editor::ai_detail {
 
@@ -401,18 +404,177 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
     // 10. Exact Measure & Diagnostics (ALL 9 canonical tools — exact Web schemas, zero stride cap!)
     // =========================================================================
     bus.registerCommand(
-        {"measure.gap", "Measure signed separation of two parts projected along a world direction (NO vertex stride cap!)",
-         {{"from", ArgType::EntityId, true}, {"to", ArgType::EntityId, true}, {"direction", ArgType::Vec3d, true}}},
+        {"measure.gap", "Measure directional signed projection gap, exact 3D surface-to-surface closest points, and optional swept travel clearance (including Instance/Symmetry/Cloner occurrences)",
+         {{"from", ArgType::Any, true}, {"to", ArgType::Any, true}, {"direction", ArgType::Any, false},
+          {"mode", ArgType::String, false}, {"sweep", ArgType::Any, false},
+          {"exclude", ArgType::Any, false}, {"excludePairs", ArgType::Any, false}}},
         [&scene, meshes](const CommandArgs& args) -> CommandResult {
-            const EntityId ea = *CommandBus::getArg<EntityId>(args, "from");
-            const EntityId eb = *CommandBus::getArg<EntityId>(args, "to");
-            if (!ea.isValid() || !scene.isAlive(ea) || !eb.isValid() || !scene.isAlive(eb)) {
-                return {false, "Both entities must be alive"};
+            auto resolveEntityToken = [&](std::string_view tok) -> EntityId {
+                if (tok.empty()) return EntityId::invalid();
+                if (tok.size() == 32u) {
+                    if (const auto g = Guid128::fromHex(tok); g && g->isValid()) {
+                        const EntityId e = scene.findByGuid(*g);
+                        if (e.isValid() && scene.isAlive(e)) return e;
+                    }
+                }
+                u64 raw = 0;
+                bool allDigits = !tok.empty();
+                for (char c : tok) if (c < '0' || c > '9') { allDigits = false; break; }
+                if (allDigits) {
+                    raw = static_cast<u64>(std::strtoull(std::string(tok).c_str(), nullptr, 10));
+                    EntityId e{static_cast<u32>(raw)};
+                    if (e.isValid() && scene.isAlive(e)) return e;
+                }
+                for (u32 i = 0; i < scene.count(); ++i) {
+                    if (scene.names()[i] == tok) return scene.entityIds()[i];
+                }
+                return EntityId::invalid();
+            };
+
+            auto parseEntitySetArg = [&](const char* key, std::vector<EntityId>& out, std::string& err) -> bool {
+                out.clear();
+                auto it = args.find(key);
+                if (it == args.end()) { err = std::string("Missing required parameter '") + key + "'"; return false; }
+                if (const auto* eid = std::get_if<EntityId>(&it->second)) {
+                    if (!eid->isValid() || !scene.isAlive(*eid)) { err = std::string("Entity in '") + key + "' is not alive"; return false; }
+                    out.push_back(*eid);
+                    return true;
+                }
+                if (const auto* list = std::get_if<std::vector<EntityId>>(&it->second)) {
+                    for (EntityId e : *list) {
+                        if (!e.isValid() || !scene.isAlive(e)) { err = std::string("Entity in '") + key + "' is not alive"; return false; }
+                        out.push_back(e);
+                    }
+                    if (out.empty()) { err = std::string("'") + key + "' must not be empty"; return false; }
+                    return true;
+                }
+                if (const auto* s = std::get_if<std::string>(&it->second)) {
+                    MiniJson j{};
+                    if (!s->empty() && (*s)[0] == '[' && parseMiniJsonValue(*s, j) && j.kind == MiniJson::Kind::Array) {
+                        for (const auto& el : j.arr) {
+                            if (el.kind != MiniJson::Kind::String) { err = std::string("'") + key + "' array elements must be entity ID strings"; return false; }
+                            const EntityId e = resolveEntityToken(el.sVal);
+                            if (!e.isValid()) { err = "Unknown entity in '" + std::string(key) + "': " + el.sVal; return false; }
+                            out.push_back(e);
+                        }
+                        if (out.empty()) { err = std::string("'") + key + "' must not be empty"; return false; }
+                        return true;
+                    }
+                    const EntityId e = resolveEntityToken(*s);
+                    if (!e.isValid()) { err = "Unknown entity in '" + std::string(key) + "': " + *s; return false; }
+                    out.push_back(e);
+                    return true;
+                }
+                err = std::string("Invalid '") + key + "' argument";
+                return false;
+            };
+
+            std::vector<EntityId> fromIds, toIds;
+            std::string parseErr;
+            if (!parseEntitySetArg("from", fromIds, parseErr) || !parseEntitySetArg("to", toIds, parseErr)) {
+                return {false, parseErr};
             }
-            const Vec3d rawDir = *CommandBus::getArg<Vec3d>(args, "direction");
-            const f64 dirLen = length(rawDir);
-            if (!std::isfinite(dirLen) || dirLen < 1e-12) return {false, "direction must be non-zero and finite"};
-            const Vec3d axisDir = rawDir * (1.0 / dirLen);
+            if (fromIds.size() == 1u && toIds.size() == 1u && fromIds[0] == toIds[0]) {
+                return {false, "Choose two different parts"};
+            }
+
+            std::string mode = "all";
+            if (const auto* mp = CommandBus::getArg<std::string>(args, "mode"); mp && !mp->empty()) {
+                mode = *mp;
+                if (mode != "all" && mode != "projection" && mode != "closest" && mode != "swept") {
+                    return {false, "mode must be all, projection, closest or swept"};
+                }
+            }
+
+            bool hasDir = false;
+            Vec3d axisDir{1.0, 0.0, 0.0};
+            if (auto it = args.find("direction"); it != args.end() && !std::holds_alternative<std::monostate>(it->second)) {
+                Vec3d rawDir{};
+                if (const auto* vd = std::get_if<Vec3d>(&it->second)) {
+                    rawDir = *vd;
+                    hasDir = true;
+                } else if (const auto* s = std::get_if<std::string>(&it->second)) {
+                    MiniJson j{};
+                    if (parseMiniJsonValue(*s, j) && j.kind == MiniJson::Kind::Array && j.arr.size() == 3u &&
+                        j.arr[0].kind == MiniJson::Kind::Number && j.arr[1].kind == MiniJson::Kind::Number && j.arr[2].kind == MiniJson::Kind::Number) {
+                        rawDir = {j.arr[0].nVal, j.arr[1].nVal, j.arr[2].nVal};
+                        hasDir = true;
+                    } else {
+                        return {false, "direction must be a 3-number vector"};
+                    }
+                } else {
+                    return {false, "direction must be a 3-number vector"};
+                }
+                const f64 dirLen = length(rawDir);
+                if (!std::isfinite(dirLen) || dirLen < 1e-12) return {false, "direction must be non-zero and finite"};
+                axisDir = rawDir * (1.0 / dirLen);
+            }
+
+            bool wantSweep = (mode == "swept");
+            clearance::SweptClearanceOptions sweepOpts{};
+            sweepOpts.direction = axisDir;
+            std::unordered_set<std::string> excludedIds;
+            std::unordered_set<std::string> excludedPairs;
+
+            auto ingestExcludes = [&](const MiniJson* exJ, const MiniJson* epJ) {
+                if (exJ && exJ->kind == MiniJson::Kind::Array) {
+                    for (const auto& el : exJ->arr) {
+                        if (el.kind != MiniJson::Kind::String) continue;
+                        const EntityId e = resolveEntityToken(el.sVal);
+                        excludedIds.insert(e.isValid() ? scene.guids()[scene.toDense(e)].toHex() : el.sVal);
+                    }
+                }
+                if (epJ && epJ->kind == MiniJson::Kind::Array) {
+                    for (const auto& el : epJ->arr) {
+                        if (el.kind == MiniJson::Kind::Array && el.arr.size() == 2u &&
+                            el.arr[0].kind == MiniJson::Kind::String && el.arr[1].kind == MiniJson::Kind::String) {
+                            const EntityId ea = resolveEntityToken(el.arr[0].sVal);
+                            const EntityId eb = resolveEntityToken(el.arr[1].sVal);
+                            const std::string sa = ea.isValid() ? scene.guids()[scene.toDense(ea)].toHex() : el.arr[0].sVal;
+                            const std::string sb = eb.isValid() ? scene.guids()[scene.toDense(eb)].toHex() : el.arr[1].sVal;
+                            excludedPairs.insert(sa + "|" + sb);
+                        } else if (el.kind == MiniJson::Kind::String) {
+                            excludedPairs.insert(el.sVal);
+                        }
+                    }
+                }
+            };
+
+            if (const auto* s = CommandBus::getArg<std::string>(args, "exclude")) {
+                MiniJson j{};
+                if (parseMiniJsonValue(*s, j)) ingestExcludes(&j, nullptr);
+            }
+            if (const auto* s = CommandBus::getArg<std::string>(args, "excludePairs")) {
+                MiniJson j{};
+                if (parseMiniJsonValue(*s, j)) ingestExcludes(nullptr, &j);
+            }
+            if (const auto* s = CommandBus::getArg<std::string>(args, "sweep")) {
+                MiniJson j{};
+                if (!parseMiniJsonValue(*s, j) || j.kind != MiniJson::Kind::Object) {
+                    return {false, "sweep must be an object with min and max"};
+                }
+                wantSweep = true;
+                const auto* mn = j.get("min");
+                const auto* mx = j.get("max");
+                if (!mn || mn->kind != MiniJson::Kind::Number || !mx || mx->kind != MiniJson::Kind::Number ||
+                    !std::isfinite(mn->nVal) || !std::isfinite(mx->nVal)) {
+                    return {false, "sweep.min and sweep.max must be finite numbers (mm)"};
+                }
+                sweepOpts.travelMin = mn->nVal;
+                sweepOpts.travelMax = mx->nVal;
+                if (const auto* cl = j.get("clearance"); cl && cl->kind == MiniJson::Kind::Number && std::isfinite(cl->nVal)) {
+                    sweepOpts.clearanceMargin = std::max(0.0, cl->nVal);
+                }
+                if (const auto* tl = j.get("tolerance"); tl && tl->kind == MiniJson::Kind::Number && std::isfinite(tl->nVal)) {
+                    sweepOpts.tolerance = std::clamp(tl->nVal, 1e-6, 1.0);
+                }
+                ingestExcludes(j.get("exclude"), j.get("excludePairs"));
+            }
+
+            if ((mode == "projection" || wantSweep) && !hasDir) {
+                return {false, "direction is required for projection or swept clearance"};
+            }
+            if (!hasDir && mode == "all") mode = "closest";
 
             JobSystem jobs(1);
             scene.evaluateHierarchy(jobs);
@@ -420,207 +582,776 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             std::vector<EvaluatedOccurrence> allOccs;
             scene.collectEvaluatedOccurrences(allOccs, false);
 
-            auto gatherWorld = [&](EntityId rootId, std::vector<Vec3d>& outVerts, std::vector<u32>& outIdx, bool& conservative) {
+            auto gatherSet = [&](const std::vector<EntityId>& roots,
+                                 std::vector<clearance::ClearanceMesh>& outMeshes,
+                                 std::vector<Vec3d>& outPtsMeters,
+                                 bool& conservative) {
                 conservative = false;
-                auto appendMesh = [&](u32 mi, const Mat4d& w) {
-                    if (!meshes || mi >= meshes->size() || (*meshes)[mi].positions.empty()) return;
-                    const auto& cm = (*meshes)[mi];
-                    const u32 base = static_cast<u32>(outVerts.size());
-                    outVerts.reserve(outVerts.size() + cm.positions.size());
-                    for (const Vec3f& p : cm.positions) {
-                        outVerts.push_back(w.transformPoint({p.x, p.y, p.z}));
-                    }
-                    outIdx.reserve(outIdx.size() + cm.indices.size());
-                    for (u32 idx : cm.indices) outIdx.push_back(base + idx);
-                };
+                u32 occCounter = 0u;
+                std::unordered_set<u32> seenRoots;
+                for (EntityId rootId : roots) {
+                    if (!seenRoots.insert(rootId.raw).second) continue;
+                    auto appendMesh = [&](EntityId ownerEnt, u32 mi, const Mat4d& w) {
+                        if (!meshes || mi >= meshes->size() || (*meshes)[mi].positions.empty()) return;
+                        const auto& cm = (*meshes)[mi];
+                        const std::string hex = scene.isAlive(ownerEnt) ? scene.guids()[scene.toDense(ownerEnt)].toHex() : "";
+                        const std::string occId = hex + "#" + std::to_string(occCounter++);
+                        outPtsMeters.reserve(outPtsMeters.size() + cm.positions.size());
+                        for (const Vec3f& p : cm.positions) {
+                            outPtsMeters.push_back(w.transformPoint({p.x, p.y, p.z}));
+                        }
+                        if (cm.indices.size() >= 3u) {
+                            outMeshes.push_back(clearance::buildClearanceMesh(
+                                hex, occId,
+                                reinterpret_cast<const f32*>(cm.positions.data()),
+                                static_cast<u32>(cm.positions.size()),
+                                cm.indices.data(),
+                                static_cast<u32>(cm.indices.size()),
+                                w, 1000.0));
+                        }
+                    };
 
-                bool foundOcc = false;
-                for (const auto& occ : allOccs) {
-                    if (occ.ownerId == rootId || scene.isAncestorOf(rootId, occ.ownerId)) {
-                        appendMesh(occ.meshIndex, occ.world);
-                        foundOcc = true;
+                    bool foundOcc = false;
+                    for (const auto& occ : allOccs) {
+                        if (occ.ownerId == rootId || scene.isAncestorOf(rootId, occ.ownerId)) {
+                            appendMesh(occ.ownerId, occ.meshIndex, occ.world);
+                            foundOcc = true;
+                        }
                     }
-                }
 
-                // Handle direct Instance/Symmetry/Cloner queries even if hidden/nested, and pure splines.
-                auto appendFallback = [&](auto& self, EntityId nid, u32 depth) -> void {
-                    if (depth > 32u || !nid.isValid() || !scene.isAlive(nid)) return;
-                    const u32 sl = scene.toDense(nid);
-                    const EntityKind k = scene.kinds()[sl];
-                    if (k == EntityKind::Instance || k == EntityKind::Symmetry || k == EntityKind::Cloner) {
-                        if (!foundOcc && (scene.flags()[sl] & kEntityEnabled) != 0u) {
-                            std::vector<EvaluatedOccurrence> genOccs;
-                            if (scene.collectGeneratorOccurrencesFor(nid, genOccs, false)) {
-                                for (const auto& occ : genOccs) {
-                                    appendMesh(occ.meshIndex, occ.world);
+                    auto appendFallback = [&](auto& self, EntityId nid, u32 depth) -> void {
+                        if (depth > 32u || !nid.isValid() || !scene.isAlive(nid)) return;
+                        const u32 sl = scene.toDense(nid);
+                        const EntityKind k = scene.kinds()[sl];
+                        if (k == EntityKind::Instance || k == EntityKind::Symmetry || k == EntityKind::Cloner) {
+                            if (!foundOcc && (scene.flags()[sl] & kEntityEnabled) != 0u) {
+                                std::vector<EvaluatedOccurrence> genOccs;
+                                if (scene.collectGeneratorOccurrencesFor(nid, genOccs, false)) {
+                                    for (const auto& occ : genOccs) {
+                                        appendMesh(occ.ownerId.isValid() ? occ.ownerId : nid, occ.meshIndex, occ.world);
+                                    }
+                                }
+                            }
+                            return;
+                        }
+                        const u32 mi = scene.meshIndices()[sl];
+                        const Mat4d& w = scene.worldTransforms()[sl];
+                        if (!foundOcc && meshes && mi < meshes->size() && !(*meshes)[mi].positions.empty()) {
+                            appendMesh(nid, mi, w);
+                        } else if (const auto* sd = scene.splineData(nid); sd && !sd->cage.vertices.empty() &&
+                                   (!meshes || mi >= meshes->size() || (*meshes)[mi].positions.empty())) {
+                            outPtsMeters.reserve(outPtsMeters.size() + sd->cage.vertices.size());
+                            for (const auto& v : sd->cage.vertices) outPtsMeters.push_back(w.transformPoint(v.pos));
+                            conservative = true;
+                        }
+                        if (k == EntityKind::Group || (!foundOcc && mi >= (meshes ? meshes->size() : 0u) && k != EntityKind::Boolean && k != EntityKind::Unite)) {
+                            for (EntityId child : scene.childrenOf(nid)) {
+                                if (scene.isAlive(child) && (scene.flags()[scene.toDense(child)] & kEntityVisible) != 0u) {
+                                    self(self, child, depth + 1u);
                                 }
                             }
                         }
-                        return;
-                    }
-                    const u32 mi = scene.meshIndices()[sl];
-                    const Mat4d& w = scene.worldTransforms()[sl];
-                    if (!foundOcc && meshes && mi < meshes->size() && !(*meshes)[mi].positions.empty()) {
-                        appendMesh(mi, w);
-                    } else if (const auto* sd = scene.splineData(nid); sd && !sd->cage.vertices.empty() &&
-                               (!meshes || mi >= meshes->size() || (*meshes)[mi].positions.empty())) {
-                        outVerts.reserve(outVerts.size() + sd->cage.vertices.size());
-                        for (const auto& v : sd->cage.vertices) outVerts.push_back(w.transformPoint(v.pos));
+                    };
+                    if (!foundOcc) appendFallback(appendFallback, rootId, 0u);
+                    if (outPtsMeters.empty() && rootId.isValid() && scene.isAlive(rootId)) {
+                        outPtsMeters.push_back(scene.worldTransforms()[scene.toDense(rootId)].translationVec());
                         conservative = true;
                     }
-                    if (k == EntityKind::Group || (!foundOcc && mi >= (meshes ? meshes->size() : 0u) && k != EntityKind::Boolean && k != EntityKind::Unite)) {
-                        for (EntityId child : scene.childrenOf(nid)) {
-                            if (scene.isAlive(child) && (scene.flags()[scene.toDense(child)] & kEntityVisible) != 0u) {
-                                self(self, child, depth + 1u);
-                            }
-                        }
-                    }
-                };
-                if (!foundOcc) {
-                    appendFallback(appendFallback, rootId, 0u);
-                }
-                if (outVerts.empty() && rootId.isValid() && scene.isAlive(rootId)) {
-                    outVerts.push_back(scene.worldTransforms()[scene.toDense(rootId)].translationVec());
-                    conservative = true;
                 }
             };
 
-            std::vector<Vec3d> va, vb;
-            std::vector<u32> ia, ib;
+            std::vector<clearance::ClearanceMesh> meshesA, meshesB;
+            std::vector<Vec3d> ptsA, ptsB;
             bool consA = false, consB = false;
-            gatherWorld(ea, va, ia, consA);
-            gatherWorld(eb, vb, ib, consB);
+            gatherSet(fromIds, meshesA, ptsA, consA);
+            gatherSet(toIds, meshesB, ptsB, consB);
 
             f64 minA = 1e30, maxA = -1e30, minB = 1e30, maxB = -1e30;
-            for (const Vec3d& p : va) { const f64 d = dot(p, axisDir); minA = std::min(minA, d); maxA = std::max(maxA, d); }
-            for (const Vec3d& p : vb) { const f64 d = dot(p, axisDir); minB = std::min(minB, d); maxB = std::max(maxB, d); }
-
-            // Exact minimum Euclidean surface distance across ALL vertices & triangles (with exact AABB pruning!)
-            f64 bestD2 = std::numeric_limits<f64>::max();
-            Vec3d bestA = va[0], bestB = vb[0];
-
-            auto aabbOf = [](const std::vector<Vec3d>& pts, Vec3d& bmin, Vec3d& bmax) {
-                bmin = { 1e30,  1e30,  1e30};
-                bmax = {-1e30, -1e30, -1e30};
-                for (const Vec3d& p : pts) {
-                    bmin = {std::min(bmin.x, p.x), std::min(bmin.y, p.y), std::min(bmin.z, p.z)};
-                    bmax = {std::max(bmax.x, p.x), std::max(bmax.y, p.y), std::max(bmax.z, p.z)};
-                }
-            };
-            auto pointAabbDistSq = [](Vec3d p, Vec3d bmin, Vec3d bmax) -> f64 {
-                const f64 dx = (p.x < bmin.x) ? (bmin.x - p.x) : (p.x > bmax.x ? p.x - bmax.x : 0.0);
-                const f64 dy = (p.y < bmin.y) ? (bmin.y - p.y) : (p.y > bmax.y ? p.y - bmax.y : 0.0);
-                const f64 dz = (p.z < bmin.z) ? (bmin.z - p.z) : (p.z > bmax.z ? p.z - bmax.z : 0.0);
-                return dx * dx + dy * dy + dz * dz;
-            };
-
-            auto buildTriAabbs = [](const std::vector<Vec3d>& verts, const std::vector<u32>& idx) {
-                std::vector<f64> boxes;
-                const size_t triCount = idx.size() / 3u;
-                boxes.reserve(triCount * 6u);
-                for (size_t t = 0; t + 2u < idx.size(); t += 3u) {
-                    const Vec3d& a = verts[idx[t]];
-                    const Vec3d& b = verts[idx[t + 1u]];
-                    const Vec3d& c = verts[idx[t + 2u]];
-                    boxes.push_back(std::min({a.x, b.x, c.x}));
-                    boxes.push_back(std::min({a.y, b.y, c.y}));
-                    boxes.push_back(std::min({a.z, b.z, c.z}));
-                    boxes.push_back(std::max({a.x, b.x, c.x}));
-                    boxes.push_back(std::max({a.y, b.y, c.y}));
-                    boxes.push_back(std::max({a.z, b.z, c.z}));
-                }
-                return boxes;
-            };
-            auto pointBoxDistSq = [](Vec3d p, const f64* b) -> f64 {
-                const f64 dx = (p.x < b[0]) ? (b[0] - p.x) : (p.x > b[3] ? p.x - b[3] : 0.0);
-                const f64 dy = (p.y < b[1]) ? (b[1] - p.y) : (p.y > b[4] ? p.y - b[4] : 0.0);
-                const f64 dz = (p.z < b[2]) ? (b[2] - p.z) : (p.z > b[5] ? p.z - b[5] : 0.0);
-                return dx * dx + dy * dy + dz * dz;
-            };
-
-            Vec3d aMin{}, aMax{}, bMin{}, bMax{};
-            aabbOf(va, aMin, aMax);
-            aabbOf(vb, bMin, bMax);
-            const std::vector<f64> triBoxesB = (ib.size() >= 3u) ? buildTriAabbs(vb, ib) : std::vector<f64>{};
-            const std::vector<f64> triBoxesA = (ia.size() >= 3u) ? buildTriAabbs(va, ia) : std::vector<f64>{};
-
-            for (const Vec3d& p : va) {
-                if (bestD2 <= 0.0) break;
-                if (pointAabbDistSq(p, bMin, bMax) >= bestD2) continue;
-                if (ib.size() >= 3u) {
-                    const size_t triCountB = ib.size() / 3u;
-                    for (size_t ti = 0; ti < triCountB; ++ti) {
-                        if (pointBoxDistSq(p, &triBoxesB[ti * 6u]) >= bestD2) continue;
-                        const size_t t = ti * 3u;
-                        Vec3d cp{};
-                        const f64 d2 = pointTriangleDistSq(p, vb[ib[t]], vb[ib[t + 1u]], vb[ib[t + 2u]], cp);
-                        if (d2 < bestD2) {
-                            bestD2 = d2; bestA = p; bestB = cp;
-                            if (bestD2 <= 0.0) break;
-                        }
-                    }
-                } else {
-                    for (const Vec3d& q : vb) {
-                        const f64 d2 = dot(q - p, q - p);
-                        if (d2 < bestD2) {
-                            bestD2 = d2; bestA = p; bestB = q;
-                            if (bestD2 <= 0.0) break;
-                        }
-                    }
-                }
+            if (hasDir) {
+                for (const Vec3d& p : ptsA) { const f64 d = dot(p, axisDir); minA = std::min(minA, d); maxA = std::max(maxA, d); }
+                for (const Vec3d& p : ptsB) { const f64 d = dot(p, axisDir); minB = std::min(minB, d); maxB = std::max(maxB, d); }
             }
-            if (ia.size() >= 3u && bestD2 > 0.0) {
-                const size_t triCountA = ia.size() / 3u;
-                for (const Vec3d& q : vb) {
-                    if (bestD2 <= 0.0) break;
-                    if (pointAabbDistSq(q, aMin, aMax) >= bestD2) continue;
-                    for (size_t ti = 0; ti < triCountA; ++ti) {
-                        if (pointBoxDistSq(q, &triBoxesA[ti * 6u]) >= bestD2) continue;
-                        const size_t t = ti * 3u;
-                        Vec3d cp{};
-                        const f64 d2 = pointTriangleDistSq(q, va[ia[t]], va[ia[t + 1u]], va[ia[t + 2u]], cp);
-                        if (d2 < bestD2) {
-                            bestD2 = d2; bestA = cp; bestB = q;
-                            if (bestD2 <= 0.0) break;
+
+            clearance::ClosestPointsResult closest{};
+            u32 closestChecked = 0u, closestExcluded = 0u;
+            if (mode != "projection") {
+                if (!meshesA.empty() && !meshesB.empty()) {
+                    closest = clearance::computeClosestPoints(
+                        meshesA, meshesB, {0.0, 0.0, 0.0},
+                        excludedIds.empty() ? nullptr : &excludedIds,
+                        excludedPairs.empty() ? nullptr : &excludedPairs,
+                        &closestChecked, &closestExcluded);
+                }
+                if (!closest.valid && !ptsA.empty() && !ptsB.empty()) {
+                    f64 bestD2 = std::numeric_limits<f64>::max();
+                    Vec3d ba = ptsA[0] * 1000.0, bb = ptsB[0] * 1000.0;
+                    for (const Vec3d& pa : ptsA) {
+                        for (const Vec3d& pb : ptsB) {
+                            const Vec3d d = (pb - pa) * 1000.0;
+                            const f64 d2 = dot(d, d);
+                            if (d2 < bestD2) { bestD2 = d2; ba = pa * 1000.0; bb = pb * 1000.0; }
                         }
                     }
+                    closest.valid = true;
+                    closest.distance = std::sqrt(std::max(0.0, bestD2));
+                    closest.intersecting = (closest.distance <= 1e-9);
+                    closest.pointA = ba;
+                    closest.pointB = bb;
+                    closest.idA = scene.guids()[scene.toDense(fromIds[0])].toHex();
+                    closest.idB = scene.guids()[scene.toDense(toIds[0])].toHex();
                 }
             }
 
-            const f64 dist = std::sqrt(std::max(0.0, bestD2));
-            // Canonical signed directional gap (from -> to along direction): min(to) - max(from) in mm & m!
-            const f64 signedGap = minB - maxA;
-            const f64 reverseGap = minA - maxB;
-            const f64 projOverlap = std::max(0.0, std::min(maxA, maxB) - std::max(minA, minB));
-            const bool overlap  = (minB < maxA && minA < maxB);
-            const std::string hashA = scene.guids()[scene.toDense(ea)].toHex();
-            const std::string hashB = scene.guids()[scene.toDense(eb)].toHex();
+            clearance::SweptClearanceResult swept{};
+            if (wantSweep) {
+                sweepOpts.direction = axisDir;
+                sweepOpts.excludedIds = excludedIds;
+                sweepOpts.excludedPairs = excludedPairs;
+                swept = clearance::computeSweptClearance(meshesA, meshesB, sweepOpts);
+            }
+
+            const std::string hashA = scene.guids()[scene.toDense(fromIds[0])].toHex();
+            const std::string hashB = scene.guids()[scene.toDense(toIds[0])].toHex();
+
+            auto emitIdArray = [&](std::ostringstream& os, const std::vector<EntityId>& list) {
+                os << "[";
+                for (size_t i = 0; i < list.size(); ++i) {
+                    if (i > 0u) os << ",";
+                    os << jsonEscapeStr(scene.guids()[scene.toDense(list[i])].toHex());
+                }
+                os << "]";
+            };
+            auto emitContact = [&](std::ostringstream& os, const clearance::SweptContact& c) {
+                if (!c.hit) { os << "null"; return; }
+                os << "{\"hit\":true,\"intersecting\":" << (c.intersecting ? "true" : "false")
+                   << ",\"travel\":" << c.travel
+                   << ",\"distance\":" << c.distance
+                   << ",\"pointA\":[" << c.pointA.x << "," << c.pointA.y << "," << c.pointA.z << "]"
+                   << ",\"pointB\":[" << c.pointB.x << "," << c.pointB.y << "," << c.pointB.z << "]"
+                   << ",\"fromId\":" << jsonEscapeStr(c.fromId)
+                   << ",\"toId\":" << jsonEscapeStr(c.toId)
+                   << ",\"fromOccurrence\":" << jsonEscapeStr(c.fromOccurrence)
+                   << ",\"toOccurrence\":" << jsonEscapeStr(c.toOccurrence) << "}";
+            };
 
             std::ostringstream oss;
             oss.precision(12);
-            oss << "{\"gap\":" << (signedGap * 1000.0)
-                << ",\"reverseGap\":" << (reverseGap * 1000.0)
-                << ",\"projectionOverlap\":" << (projOverlap * 1000.0)
-                << ",\"units\":\"mm\""
-                << ",\"from\":{\"id\":" << jsonEscapeStr(hashA)
-                << ",\"min\":" << (minA * 1000.0)
-                << ",\"max\":" << (maxA * 1000.0)
-                << ",\"conservative\":" << (consA ? "true" : "false") << "}"
-                << ",\"to\":{\"id\":" << jsonEscapeStr(hashB)
-                << ",\"min\":" << (minB * 1000.0)
-                << ",\"max\":" << (maxB * 1000.0)
-                << ",\"conservative\":" << (consB ? "true" : "false") << "}"
-                << ",\"signedGapMm\":" << (signedGap * 1000.0)
-                << ",\"signedGapMeters\":" << signedGap
-                << ",\"distanceMeters\":" << dist
-                << ",\"distanceMm\":" << (dist * 1000.0)
-                << ",\"overlap\":" << (overlap ? "true" : "false")
-                << ",\"direction\":[" << axisDir.x << "," << axisDir.y << "," << axisDir.z << "]"
-                << ",\"intervalA\":[" << (minA * 1000.0) << "," << (maxA * 1000.0) << "]"
-                << ",\"intervalB\":[" << (minB * 1000.0) << "," << (maxB * 1000.0) << "]"
-                << ",\"verticesA\":" << va.size() << ",\"verticesB\":" << vb.size()
-                << ",\"a\":[" << bestA.x << "," << bestA.y << "," << bestA.z << "]"
-                << ",\"b\":[" << bestB.x << "," << bestB.y << "," << bestB.z << "]}";
+            oss << "{\"units\":\"mm\"";
+            if (hasDir) {
+                const f64 signedGap = minB - maxA;
+                const f64 reverseGap = minA - maxB;
+                const f64 projOverlap = std::max(0.0, std::min(maxA, maxB) - std::max(minA, minB));
+                const bool overlap = (minB < maxA && minA < maxB);
+                oss << ",\"direction\":[" << axisDir.x << "," << axisDir.y << "," << axisDir.z << "]"
+                    << ",\"from\":{\"id\":" << jsonEscapeStr(hashA) << ",\"ids\":";
+                emitIdArray(oss, fromIds);
+                oss << ",\"min\":" << (minA * 1000.0) << ",\"max\":" << (maxA * 1000.0)
+                    << ",\"conservative\":" << (consA ? "true" : "false") << "}"
+                    << ",\"to\":{\"id\":" << jsonEscapeStr(hashB) << ",\"ids\":";
+                emitIdArray(oss, toIds);
+                oss << ",\"min\":" << (minB * 1000.0) << ",\"max\":" << (maxB * 1000.0)
+                    << ",\"conservative\":" << (consB ? "true" : "false") << "}"
+                    << ",\"gap\":" << (signedGap * 1000.0)
+                    << ",\"reverseGap\":" << (reverseGap * 1000.0)
+                    << ",\"projectionOverlap\":" << (projOverlap * 1000.0)
+                    << ",\"signedGapMm\":" << (signedGap * 1000.0)
+                    << ",\"signedGapMeters\":" << signedGap
+                    << ",\"overlap\":" << (overlap ? "true" : "false")
+                    << ",\"intervalA\":[" << (minA * 1000.0) << "," << (maxA * 1000.0) << "]"
+                    << ",\"intervalB\":[" << (minB * 1000.0) << "," << (maxB * 1000.0) << "]";
+            } else {
+                oss << ",\"from\":{\"id\":" << jsonEscapeStr(hashA) << ",\"ids\":";
+                emitIdArray(oss, fromIds);
+                oss << ",\"conservative\":" << (consA ? "true" : "false") << "}"
+                    << ",\"to\":{\"id\":" << jsonEscapeStr(hashB) << ",\"ids\":";
+                emitIdArray(oss, toIds);
+                oss << ",\"conservative\":" << (consB ? "true" : "false") << "}";
+            }
+
+            if (closest.valid) {
+                oss << ",\"distance\":" << closest.distance
+                    << ",\"distanceMm\":" << closest.distance
+                    << ",\"distanceMeters\":" << (closest.distance * 0.001)
+                    << ",\"closest\":{\"distance\":" << closest.distance
+                    << ",\"intersecting\":" << (closest.intersecting ? "true" : "false")
+                    << ",\"pointA\":[" << closest.pointA.x << "," << closest.pointA.y << "," << closest.pointA.z << "]"
+                    << ",\"pointB\":[" << closest.pointB.x << "," << closest.pointB.y << "," << closest.pointB.z << "]"
+                    << ",\"fromId\":" << jsonEscapeStr(closest.idA)
+                    << ",\"toId\":" << jsonEscapeStr(closest.idB)
+                    << ",\"occurrenceA\":" << jsonEscapeStr(closest.occurrenceA)
+                    << ",\"occurrenceB\":" << jsonEscapeStr(closest.occurrenceB)
+                    << ",\"pairsChecked\":" << closestChecked
+                    << ",\"excludedPairs\":" << closestExcluded << "}"
+                    << ",\"a\":[" << (closest.pointA.x * 0.001) << "," << (closest.pointA.y * 0.001) << "," << (closest.pointA.z * 0.001) << "]"
+                    << ",\"b\":[" << (closest.pointB.x * 0.001) << "," << (closest.pointB.y * 0.001) << "," << (closest.pointB.z * 0.001) << "]";
+            }
+            if (wantSweep) {
+                oss << ",\"sweep\":{\"valid\":" << (swept.valid ? "true" : "false")
+                    << ",\"clear\":" << (swept.clear ? "true" : "false")
+                    << ",\"travelMin\":" << swept.travelMin
+                    << ",\"travelMax\":" << swept.travelMax
+                    << ",\"clearanceMargin\":" << swept.clearanceMargin
+                    << ",\"pairsChecked\":" << swept.pairsChecked
+                    << ",\"excludedPairs\":" << swept.excludedPairs
+                    << ",\"firstContact\":";
+                emitContact(oss, swept.firstContact);
+                oss << ",\"minClearance\":";
+                emitContact(oss, swept.minClearance);
+                oss << "}";
+            }
+            oss << ",\"verticesA\":" << ptsA.size() << ",\"verticesB\":" << ptsB.size() << "}";
+            return {true, oss.str()};
+        });
+
+    bus.registerCommand(
+        {"belt.route", "Solve exact belt pitch-line routing (external/internal tangents, 3D twists, pulley wraps, open/closed pitch length) and optionally create a pitch spline or 3D belt surface",
+         {{"rollers", ArgType::Any, true}, {"closed", ArgType::Bool, false},
+          {"startAttachment", ArgType::Any, false}, {"endAttachment", ArgType::Any, false},
+          {"section", ArgType::Any, false}, {"initialTwistDeg", ArgType::Double, false},
+          {"approxAngleDeg", ArgType::Double, false}, {"create", ArgType::Any, false}}},
+        [&scene, meshes](const CommandArgs& args) -> CommandResult {
+            const auto* rollersJsonStr = CommandBus::getArg<std::string>(args, "rollers");
+            if (!rollersJsonStr) return {false, "Missing required array 'rollers'"};
+            MiniJson rollersJ{};
+            if (!parseMiniJsonValue(*rollersJsonStr, rollersJ) || rollersJ.kind != MiniJson::Kind::Array) {
+                return {false, "'rollers' must be an array of roller objects"};
+            }
+
+            JobSystem jobs(1);
+            scene.evaluateHierarchy(jobs);
+
+            auto resolveEntityTok = [&](std::string_view tok) -> EntityId {
+                if (tok.empty()) return EntityId::invalid();
+                if (tok.size() == 32u) {
+                    if (auto g = Guid128::fromHex(tok); g && g->isValid()) {
+                        const EntityId e = scene.findByGuid(*g);
+                        if (e.isValid() && scene.isAlive(e)) return e;
+                    }
+                }
+                for (u32 i = 0; i < scene.count(); ++i) {
+                    if (scene.names()[i] == tok) return scene.entityIds()[i];
+                }
+                return EntityId::invalid();
+            };
+
+            auto parseVec3 = [](const MiniJson* j, Vec3d& out) -> bool {
+                if (!j || j->kind != MiniJson::Kind::Array || j->arr.size() != 3u) return false;
+                for (int k = 0; k < 3; ++k) {
+                    if (j->arr[k].kind != MiniJson::Kind::Number || !std::isfinite(j->arr[k].nVal)) return false;
+                }
+                out = {j->arr[0].nVal, j->arr[1].nVal, j->arr[2].nVal};
+                return true;
+            };
+
+            belt_routing::BeltRouteInput inp{};
+            if (const auto* cl = CommandBus::getArg<bool>(args, "closed")) inp.closed = *cl;
+            if (const auto* tw = CommandBus::getArg<f64>(args, "initialTwistDeg"); tw && std::isfinite(*tw)) inp.initialTwistDeg = *tw;
+            if (const auto* aa = CommandBus::getArg<f64>(args, "approxAngleDeg"); aa && std::isfinite(*aa) && *aa > 0.0) inp.approxAngleDeg = *aa;
+
+            if (const auto* s = CommandBus::getArg<std::string>(args, "startAttachment")) {
+                MiniJson j{};
+                if (!parseMiniJsonValue(*s, j) || !parseVec3(&j, inp.startAttachment)) return {false, "startAttachment must be a 3-number vector (mm)"};
+                inp.hasStartAttachment = true;
+            }
+            if (const auto* s = CommandBus::getArg<std::string>(args, "endAttachment")) {
+                MiniJson j{};
+                if (!parseMiniJsonValue(*s, j) || !parseVec3(&j, inp.endAttachment)) return {false, "endAttachment must be a 3-number vector (mm)"};
+                inp.hasEndAttachment = true;
+            }
+            if (const auto* s = CommandBus::getArg<std::string>(args, "section")) {
+                MiniJson j{};
+                if (!parseMiniJsonValue(*s, j) || j.kind != MiniJson::Kind::Object) return {false, "section must be an object"};
+                if (const auto* w = j.get("width"); w && w->kind == MiniJson::Kind::Number && std::isfinite(w->nVal)) inp.section.width = w->nVal;
+                if (const auto* b = j.get("backingOffset"); b && b->kind == MiniJson::Kind::Number && std::isfinite(b->nVal)) inp.section.backingOffset = b->nVal;
+                if (const auto* t = j.get("tipOffset"); t && t->kind == MiniJson::Kind::Number && std::isfinite(t->nVal)) inp.section.tipOffset = t->nVal;
+            }
+
+            inp.rollers.reserve(rollersJ.arr.size());
+            for (size_t i = 0; i < rollersJ.arr.size(); ++i) {
+                const MiniJson& rj = rollersJ.arr[i];
+                if (rj.kind != MiniJson::Kind::Object) return {false, "Each roller must be an object"};
+                belt_routing::BeltRollerInput rl{};
+                EntityId ent = EntityId::invalid();
+                if (const auto* idJ = rj.get("id"); idJ && idJ->kind == MiniJson::Kind::String && !idJ->sVal.empty()) {
+                    rl.id = idJ->sVal;
+                    ent = resolveEntityTok(idJ->sVal);
+                }
+                if (ent.isValid() && scene.isAlive(ent)) {
+                    const u32 sl = scene.toDense(ent);
+                    const Mat4d& wm = scene.worldTransforms()[sl];
+                    rl.id = scene.guids()[sl].toHex();
+                    rl.center = wm.translationVec() * 1000.0;
+                    rl.axis = normalize(wm.transformVector({0.0, 1.0, 0.0}));
+                    if (meshes && scene.meshIndices()[sl] < meshes->size()) {
+                        const auto& cm = (*meshes)[scene.meshIndices()[sl]];
+                        if (!cm.positions.empty()) {
+                            f64 maxR = 0.0;
+                            for (const auto& p : cm.positions) {
+                                const Vec3d dp = wm.transformPoint({p.x, p.y, p.z}) * 1000.0 - rl.center;
+                                const Vec3d rad = dp - rl.axis * dot(dp, rl.axis);
+                                maxR = std::max(maxR, length(rad));
+                            }
+                            if (maxR > 0.1) rl.pitchRadius = maxR;
+                        }
+                    }
+                }
+                if (const auto* cJ = rj.get("center")) {
+                    if (!parseVec3(cJ, rl.center)) return {false, "roller.center must be a 3-number vector (mm)"};
+                } else if (!ent.isValid()) {
+                    return {false, "Each roller requires either a valid scene 'id' or explicit 'center'"};
+                }
+                if (const auto* aJ = rj.get("axis")) {
+                    if (!parseVec3(aJ, rl.axis)) return {false, "roller.axis must be a 3-number vector"};
+                }
+                if (const auto* pr = rj.get("pitchRadius"); pr && pr->kind == MiniJson::Kind::Number && std::isfinite(pr->nVal)) {
+                    rl.pitchRadius = pr->nVal;
+                }
+                if (const auto* sd = rj.get("side"); sd && sd->kind == MiniJson::Kind::String) {
+                    if (sd->sVal == "back") rl.side = belt_routing::BeltSide::Back;
+                    else if (sd->sVal == "tooth") rl.side = belt_routing::BeltSide::Tooth;
+                    else return {false, "roller.side must be 'tooth' or 'back'"};
+                }
+                if (const auto* ws = rj.get("wrapSign"); ws && ws->kind == MiniJson::Kind::Number && std::isfinite(ws->nVal)) {
+                    rl.wrapSign = static_cast<i32>(std::llround(ws->nVal));
+                }
+                if (const auto* tw = rj.get("twistAfterDeg"); tw && tw->kind == MiniJson::Kind::Number && std::isfinite(tw->nVal)) {
+                    rl.twistAfterDeg = tw->nVal;
+                } else if (const auto* tw2 = rj.get("twistDeg"); tw2 && tw2->kind == MiniJson::Kind::Number && std::isfinite(tw2->nVal)) {
+                    rl.twistAfterDeg = tw2->nVal;
+                }
+                inp.rollers.push_back(std::move(rl));
+            }
+
+            const auto res = belt_routing::solveBeltRoute(inp);
+            if (!res.ok) return {false, res.error.empty() ? "Belt route solve failed" : res.error};
+
+            std::string createdHash, createdName, createdType;
+            if (const auto* cs = CommandBus::getArg<std::string>(args, "create")) {
+                MiniJson cj{};
+                if (!parseMiniJsonValue(*cs, cj) || cj.kind != MiniJson::Kind::Object) return {false, "create must be an object"};
+                std::string mode = "none";
+                if (const auto* mJ = cj.get("mode"); mJ && mJ->kind == MiniJson::Kind::String) mode = mJ->sVal;
+                if (mode != "none" && mode != "spline" && mode != "surface") {
+                    return {false, "create.mode must be none, spline or surface"};
+                }
+                if (mode != "none") {
+                    SplineCageData cage{};
+                    const bool built = (mode == "spline")
+                        ? belt_routing::buildBeltPitchSplineCage(res, inp.approxAngleDeg, cage)
+                        : belt_routing::buildBeltSurfaceCage(res, inp.approxAngleDeg, cage);
+                    if (!built) return {false, "Failed to construct belt geometry cage"};
+                    // Native SceneStore coordinates are metres (mm * 0.001)
+                    for (auto& v : cage.vertices) v.pos = v.pos * 0.001;
+                    for (auto& s : cage.segments) { s.ha = s.ha * 0.001; s.hb = s.hb * 0.001; }
+
+                    EntityId parentId = EntityId::invalid();
+                    if (const auto* pJ = cj.get("parent"); pJ && pJ->kind == MiniJson::Kind::String && !pJ->sVal.empty()) {
+                        parentId = resolveEntityTok(pJ->sVal);
+                        if (!parentId.isValid()) return {false, "Unknown create.parent entity: " + pJ->sVal};
+                    }
+                    std::string objName = (mode == "spline") ? "Belt Pitch" : "Belt Surface";
+                    if (const auto* nJ = cj.get("name"); nJ && nJ->kind == MiniJson::Kind::String && !nJ->sVal.empty()) objName = nJ->sVal;
+
+                    EntityCreateDesc desc{};
+                    desc.name = objName;
+                    desc.parent = parentId;
+                    desc.kind = (mode == "spline") ? EntityKind::Spline : EntityKind::SplinePatch;
+                    const EntityId created = scene.createEntityWithUndo(desc, "Belt Route");
+                    if (created.isValid()) {
+                        SplineNodeData snd{};
+                        snd.cage = std::move(cage);
+                        snd.isSurfacePatch = (mode == "surface");
+                        scene.setSplineData(created, std::move(snd), false);
+                        if (mode == "surface") {
+                            SplinePatchParams sp{};
+                            sp.mode = SplinePatchMode::Cad;
+                            sp.subdiv = 6u;
+                            scene.setSplinePatchParams(created, sp, false);
+                            if (meshes) {
+                                std::vector<u32> reb;
+                                scene.evaluateCadGenerators(*meshes, reb, scene.hostPatchEvaluator, nullptr, &jobs);
+                            }
+                        }
+                        scene.refreshLastCreateUndoSnapshot(created);
+                        scene.evaluateHierarchy(jobs);
+                        createdHash = scene.guids()[scene.toDense(created)].toHex();
+                        createdName = objName;
+                        createdType = (mode == "spline") ? "spline" : "spline_patch";
+                    }
+                }
+            }
+
+            auto emitV3 = [](std::ostringstream& os, const Vec3d& v) {
+                os << "[" << v.x << "," << v.y << "," << v.z << "]";
+            };
+            std::ostringstream oss;
+            oss.precision(12);
+            oss << "{\"ok\":true,\"units\":\"mm\""
+                << ",\"closed\":" << (res.closed ? "true" : "false")
+                << ",\"pitchLengthMm\":" << res.pitchLengthMm
+                << ",\"totalWrapDeg\":" << res.totalWrapDeg
+                << ",\"totalArcMm\":" << res.totalArcMm
+                << ",\"totalSpanMm\":" << res.totalSpanMm
+                << ",\"section\":{\"width\":" << res.section.width
+                << ",\"backingOffset\":" << res.section.backingOffset
+                << ",\"tipOffset\":" << res.section.tipOffset << "},\"rollers\":[";
+            for (size_t i = 0; i < res.rollers.size(); ++i) {
+                if (i > 0u) oss << ",";
+                const auto& rl = res.rollers[i];
+                oss << "{\"id\":" << jsonEscapeStr(rl.id) << ",\"center\":"; emitV3(oss, rl.center);
+                oss << ",\"axis\":"; emitV3(oss, rl.axis);
+                oss << ",\"pitchRadius\":" << rl.pitchRadius
+                    << ",\"side\":" << (rl.side == belt_routing::BeltSide::Back ? "\"back\"" : "\"tooth\"")
+                    << ",\"wrapSign\":" << rl.wrapSign
+                    << ",\"entryPoint\":"; emitV3(oss, rl.entryPoint);
+                oss << ",\"exitPoint\":"; emitV3(oss, rl.exitPoint);
+                oss << ",\"wrapAngleDeg\":" << rl.wrapAngleDeg
+                    << ",\"arcLengthMm\":" << rl.arcLengthMm << "}";
+            }
+            oss << "],\"spans\":[";
+            for (size_t i = 0; i < res.spans.size(); ++i) {
+                if (i > 0u) oss << ",";
+                const auto& sp = res.spans[i];
+                oss << "{\"fromId\":" << jsonEscapeStr(sp.fromId)
+                    << ",\"toId\":" << jsonEscapeStr(sp.toId)
+                    << ",\"startPoint\":"; emitV3(oss, sp.startPoint);
+                oss << ",\"endPoint\":"; emitV3(oss, sp.endPoint);
+                oss << ",\"direction\":"; emitV3(oss, sp.direction);
+                oss << ",\"lengthMm\":" << sp.lengthMm
+                    << ",\"twistDeg\":" << sp.twistDeg
+                    << ",\"crossed\":" << (sp.crossed ? "true" : "false") << "}";
+            }
+            oss << "],\"created\":";
+            if (!createdHash.empty()) {
+                oss << "{\"hash\":" << jsonEscapeStr(createdHash)
+                    << ",\"name\":" << jsonEscapeStr(createdName)
+                    << ",\"type\":" << jsonEscapeStr(createdType) << "}";
+            } else {
+                oss << "null";
+            }
+            oss << "}";
+            return {true, oss.str()};
+        });
+
+    bus.registerCommand(
+        {"stock.audit", "Audit stock sheet cut layouts: separate consumed (installed) part area from unconsumed spares and flag contour gaps below cutterAllowance",
+         {{"sheets", ArgType::Any, false}, {"cutterAllowance", ArgType::Double, false},
+          {"edgeAllowance", ArgType::Double, false}, {"checkSheetEdge", ArgType::Bool, false}}},
+        [&scene](const CommandArgs& args) -> CommandResult {
+            JobSystem jobs(1);
+            scene.evaluateHierarchy(jobs);
+
+            const f64 cutterAllow = CommandBus::getArg<f64>(args, "cutterAllowance")
+                ? std::max(0.0, *CommandBus::getArg<f64>(args, "cutterAllowance")) : 0.0;
+            const f64 edgeAllow = CommandBus::getArg<f64>(args, "edgeAllowance")
+                ? std::max(0.0, *CommandBus::getArg<f64>(args, "edgeAllowance")) : 0.0;
+            const bool checkEdge = CommandBus::getArg<bool>(args, "checkSheetEdge")
+                ? *CommandBus::getArg<bool>(args, "checkSheetEdge") : false;
+
+            auto isSplineEntity = [&](EntityId e) -> bool {
+                if (!e.isValid() || !scene.isAlive(e)) return false;
+                const EntityKind k = scene.kinds()[scene.toDense(e)];
+                return k == EntityKind::Spline || k == EntityKind::ParamSpline;
+            };
+            auto isGeneratorKind = [](EntityKind k) -> bool {
+                return k == EntityKind::Extrude || k == EntityKind::Lathe || k == EntityKind::Sweep || k == EntityKind::SplinePatch;
+            };
+            auto resolveCageMm = [&](EntityId e, SplineCageData& outCage, f64& outScale) -> bool {
+                if (const auto* sd = scene.splineData(e); sd && !sd->cage.vertices.empty() && !sd->cage.segments.empty()) {
+                    outCage = sd->cage;
+                    outScale = 1000.0;
+                    return true;
+                }
+                if (const auto* ps = scene.paramSplineDesc(e)) {
+                    SplineCageData tmp{};
+                    parametric::generateParamSpline(*ps, tmp);
+                    if (!tmp.vertices.empty() && !tmp.segments.empty()) {
+                        outCage = std::move(tmp);
+                        outScale = 1000.0;
+                        return true;
+                    }
+                }
+                return false;
+            };
+            auto isEffectivelyEnabled = [&](EntityId e) -> bool {
+                EntityId cur = e;
+                for (u32 g = 0; g < 128u && cur.isValid() && scene.isAlive(cur); ++g) {
+                    const u32 sl = scene.toDense(cur);
+                    if ((scene.flags()[sl] & kEntityEnabled) == 0u) return false;
+                    cur = scene.parentOf(cur);
+                }
+                return true;
+            };
+
+            // Build reverse consumer map: contourGuid -> list of assembled consumer GUID hex strings
+            std::unordered_map<Guid128, std::vector<std::string>, Guid128Hash> consumerMap;
+            auto recordConsumer = [&](Guid128 targetGuid, const std::string& consumerHex) {
+                auto& list = consumerMap[targetGuid];
+                if (std::find(list.begin(), list.end(), consumerHex) == list.end()) list.push_back(consumerHex);
+            };
+            for (u32 i = 0; i < scene.count(); ++i) {
+                const EntityId eid = scene.entityIds()[i];
+                if (!isEffectivelyEnabled(eid)) continue;
+                const EntityKind k = scene.kinds()[i];
+                if (k == EntityKind::Instance) {
+                    if (const auto* ip = scene.instanceParams(eid); ip && ip->sourceGuid.isValid()) {
+                        // Chase Instance -> Instance chains
+                        Guid128 target = ip->sourceGuid;
+                        for (u32 hop = 0; hop < 16u; ++hop) {
+                            const EntityId te = scene.findByGuid(target);
+                            if (!te.isValid() || !scene.isAlive(te)) break;
+                            if (scene.kinds()[scene.toDense(te)] != EntityKind::Instance) break;
+                            const auto* nip = scene.instanceParams(te);
+                            if (!nip || !nip->sourceGuid.isValid()) break;
+                            target = nip->sourceGuid;
+                        }
+                        const EntityId parent = scene.parentOf(eid);
+                        EntityId consumer = eid;
+                        if (parent.isValid() && scene.isAlive(parent) && isGeneratorKind(scene.kinds()[scene.toDense(parent)])) {
+                            consumer = parent;
+                        }
+                        recordConsumer(target, scene.guids()[scene.toDense(consumer)].toHex());
+                    }
+                } else if (isGeneratorKind(k)) {
+                    for (EntityId ch : scene.childrenOf(eid)) {
+                        if (isSplineEntity(ch)) {
+                            recordConsumer(scene.guids()[scene.toDense(ch)].toHex().empty() ? Guid128{} : scene.guids()[scene.toDense(ch)],
+                                           scene.guids()[i].toHex());
+                        }
+                    }
+                }
+            }
+
+            // Resolve requested sheet entities (expanding Group containers into child sheet splines)
+            std::vector<EntityId> sheetEntities;
+            std::unordered_set<u32> seenSheets;
+            auto addSheetCandidate = [&](auto& self, EntityId e, u32 depth) -> void {
+                if (depth > 16u || !e.isValid() || !scene.isAlive(e)) return;
+                const u32 sl = scene.toDense(e);
+                const EntityKind k = scene.kinds()[sl];
+                if (k == EntityKind::Group) {
+                    for (EntityId ch : scene.childrenOf(e)) self(self, ch, depth + 1u);
+                    return;
+                }
+                if (isSplineEntity(e)) {
+                    if (seenSheets.insert(e.raw).second) sheetEntities.push_back(e);
+                }
+            };
+
+            auto resolveEntityTok = [&](std::string_view tok) -> EntityId {
+                if (tok.empty()) return EntityId::invalid();
+                if (tok.size() == 32u) {
+                    if (auto g = Guid128::fromHex(tok); g && g->isValid()) {
+                        const EntityId e = scene.findByGuid(*g);
+                        if (e.isValid() && scene.isAlive(e)) return e;
+                    }
+                }
+                for (u32 i = 0; i < scene.count(); ++i) {
+                    if (scene.names()[i] == tok) return scene.entityIds()[i];
+                }
+                return EntityId::invalid();
+            };
+
+            if (auto it = args.find("sheets"); it != args.end() && !std::holds_alternative<std::monostate>(it->second)) {
+                if (const auto* eid = std::get_if<EntityId>(&it->second)) {
+                    addSheetCandidate(addSheetCandidate, *eid, 0u);
+                } else if (const auto* list = std::get_if<std::vector<EntityId>>(&it->second)) {
+                    for (EntityId e : *list) addSheetCandidate(addSheetCandidate, e, 0u);
+                } else if (const auto* s = std::get_if<std::string>(&it->second)) {
+                    MiniJson j{};
+                    if (!s->empty() && (*s)[0] == '[' && parseMiniJsonValue(*s, j) && j.kind == MiniJson::Kind::Array) {
+                        for (const auto& el : j.arr) {
+                            if (el.kind != MiniJson::Kind::String) return {false, "sheets elements must be strings"};
+                            const EntityId e = resolveEntityTok(el.sVal);
+                            if (!e.isValid()) return {false, "Unknown stock sheet entity: " + el.sVal};
+                            addSheetCandidate(addSheetCandidate, e, 0u);
+                        }
+                    } else {
+                        const EntityId e = resolveEntityTok(*s);
+                        if (!e.isValid()) return {false, "Unknown stock sheet entity: " + *s};
+                        addSheetCandidate(addSheetCandidate, e, 0u);
+                    }
+                }
+            } else {
+                // Auto-discover all stock sheets: any spline with >= 1 direct child spline
+                for (u32 i = 0; i < scene.count(); ++i) {
+                    const EntityId e = scene.entityIds()[i];
+                    if (!isSplineEntity(e)) continue;
+                    bool hasSplineChild = false;
+                    for (EntityId ch : scene.childrenOf(e)) {
+                        if (isSplineEntity(ch)) { hasSplineChild = true; break; }
+                    }
+                    if (hasSplineChild && seenSheets.insert(e.raw).second) sheetEntities.push_back(e);
+                }
+            }
+
+            std::vector<stock_audit::StockSheetReport> reports;
+            reports.reserve(sheetEntities.size());
+            f64 sumSheetArea = 0.0, sumInstalled = 0.0, sumSpare = 0.0;
+            u32 sumInstalledCnt = 0u, sumSpareCnt = 0u, sumViolations = 0u;
+
+            for (EntityId sheetId : sheetEntities) {
+                const u32 ssl = scene.toDense(sheetId);
+                stock_audit::StockSheetInput sinp{};
+                sinp.id = scene.guids()[ssl].toHex();
+                sinp.name = scene.names()[ssl];
+                sinp.cutterAllowanceMm = cutterAllow;
+                sinp.edgeAllowanceMm = edgeAllow;
+                sinp.checkSheetEdge = checkEdge;
+                sinp.worldMatrix = scene.worldTransforms()[ssl];
+                // Convert Mat4d translation to mm (coordScale = 1000.0 scales local cage vertices; scale worldMatrix translation to mm!)
+                sinp.worldMatrix.m[12] *= 1000.0;
+                sinp.worldMatrix.m[13] *= 1000.0;
+                sinp.worldMatrix.m[14] *= 1000.0;
+                if (!resolveCageMm(sheetId, sinp.sheetCage, sinp.coordScale)) continue;
+
+                for (EntityId ch : scene.childrenOf(sheetId)) {
+                    if (!isSplineEntity(ch)) continue;
+                    const u32 csl = scene.toDense(ch);
+                    stock_audit::StockContourInput cinp{};
+                    cinp.id = scene.guids()[csl].toHex();
+                    cinp.name = scene.names()[csl];
+                    cinp.worldMatrix = scene.worldTransforms()[csl];
+                    cinp.worldMatrix.m[12] *= 1000.0;
+                    cinp.worldMatrix.m[13] *= 1000.0;
+                    cinp.worldMatrix.m[14] *= 1000.0;
+                    if (!resolveCageMm(ch, cinp.cage, cinp.coordScale)) continue;
+                    if (auto cit = consumerMap.find(scene.guids()[csl]); cit != consumerMap.end()) {
+                        cinp.consumerIds = cit->second;
+                        cinp.consumerCount = static_cast<u32>(cit->second.size());
+                    }
+                    sinp.contours.push_back(std::move(cinp));
+                }
+
+                auto rep = stock_audit::auditStockSheet(sinp);
+                if (!rep.ok) continue;
+                sumSheetArea += rep.sheetAreaMm2;
+                sumInstalled += rep.installedAreaMm2;
+                sumSpare += rep.spareAreaMm2;
+                sumInstalledCnt += rep.installedCount;
+                sumSpareCnt += rep.spareCount;
+                sumViolations += static_cast<u32>(rep.clearanceViolations.size());
+                reports.push_back(std::move(rep));
+            }
+
+            const f64 sumUsed = sumInstalled + sumSpare;
+            const f64 sumWaste = std::max(0.0, sumSheetArea - sumUsed);
+            const f64 instPct = sumSheetArea > 0.0 ? (sumInstalled / sumSheetArea) * 100.0 : 0.0;
+            const f64 sparePct = sumSheetArea > 0.0 ? (sumSpare / sumSheetArea) * 100.0 : 0.0;
+            const f64 totalPct = sumSheetArea > 0.0 ? (sumUsed / sumSheetArea) * 100.0 : 0.0;
+
+            auto emitV3 = [](std::ostringstream& os, const Vec3d& v) {
+                os << "[" << v.x << "," << v.y << "," << v.z << "]";
+            };
+            std::ostringstream oss;
+            oss.precision(12);
+            oss << "{\"ok\":true,\"units\":\"mm\",\"cutterAllowanceMm\":" << cutterAllow
+                << ",\"edgeAllowanceMm\":" << edgeAllow
+                << ",\"summary\":{\"sheetCount\":" << reports.size()
+                << ",\"sheetAreaMm2\":" << sumSheetArea
+                << ",\"installedAreaMm2\":" << sumInstalled
+                << ",\"spareAreaMm2\":" << sumSpare
+                << ",\"totalUsedAreaMm2\":" << sumUsed
+                << ",\"wasteAreaMm2\":" << sumWaste
+                << ",\"installedYieldPct\":" << instPct
+                << ",\"spareYieldPct\":" << sparePct
+                << ",\"totalYieldPct\":" << totalPct
+                << ",\"installedCount\":" << sumInstalledCnt
+                << ",\"spareCount\":" << sumSpareCnt
+                << ",\"violationCount\":" << sumViolations << "},\"sheets\":[";
+
+            for (size_t si = 0; si < reports.size(); ++si) {
+                if (si > 0u) oss << ",";
+                const auto& r = reports[si];
+                oss << "{\"id\":" << jsonEscapeStr(r.id)
+                    << ",\"name\":" << jsonEscapeStr(r.name)
+                    << ",\"sheetAreaMm2\":" << r.sheetAreaMm2
+                    << ",\"sheetWidthMm\":" << r.sheetWidthMm
+                    << ",\"sheetHeightMm\":" << r.sheetHeightMm
+                    << ",\"installedAreaMm2\":" << r.installedAreaMm2
+                    << ",\"spareAreaMm2\":" << r.spareAreaMm2
+                    << ",\"totalUsedAreaMm2\":" << r.totalUsedAreaMm2
+                    << ",\"wasteAreaMm2\":" << r.wasteAreaMm2
+                    << ",\"installedYieldPct\":" << r.installedYieldPct
+                    << ",\"spareYieldPct\":" << r.spareYieldPct
+                    << ",\"totalYieldPct\":" << r.totalYieldPct
+                    << ",\"installedCount\":" << r.installedCount
+                    << ",\"spareCount\":" << r.spareCount
+                    << ",\"minContourGapMm\":" << r.minContourGapMm
+                    << ",\"contours\":[";
+                for (size_t ci = 0; ci < r.contours.size(); ++ci) {
+                    if (ci > 0u) oss << ",";
+                    const auto& c = r.contours[ci];
+                    oss << "{\"id\":" << jsonEscapeStr(c.id)
+                        << ",\"name\":" << jsonEscapeStr(c.name)
+                        << ",\"areaMm2\":" << c.areaMm2
+                        << ",\"perimeterMm\":" << c.perimeterMm
+                        << ",\"widthMm\":" << c.widthMm
+                        << ",\"heightMm\":" << c.heightMm
+                        << ",\"minGapToPeerMm\":" << c.minGapToPeerMm
+                        << ",\"minGapToEdgeMm\":" << c.minGapToEdgeMm
+                        << ",\"consumed\":" << (c.consumed ? "true" : "false")
+                        << ",\"spare\":" << (c.spare ? "true" : "false")
+                        << ",\"outOfBounds\":" << (c.outOfBounds ? "true" : "false")
+                        << ",\"consumerCount\":" << c.consumerCount
+                        << ",\"consumerIds\":[";
+                    for (size_t k = 0; k < c.consumerIds.size(); ++k) {
+                        if (k > 0u) oss << ",";
+                        oss << jsonEscapeStr(c.consumerIds[k]);
+                    }
+                    oss << "]}";
+                }
+                oss << "],\"clearanceViolations\":[";
+                for (size_t vi = 0; vi < r.clearanceViolations.size(); ++vi) {
+                    if (vi > 0u) oss << ",";
+                    const auto& v = r.clearanceViolations[vi];
+                    oss << "{\"kind\":" << jsonEscapeStr(v.kind)
+                        << ",\"idA\":" << jsonEscapeStr(v.idA) << ",\"nameA\":" << jsonEscapeStr(v.nameA)
+                        << ",\"idB\":" << jsonEscapeStr(v.idB) << ",\"nameB\":" << jsonEscapeStr(v.nameB)
+                        << ",\"gapMm\":" << v.gapMm << ",\"requiredMm\":" << v.requiredMm
+                        << ",\"overlapping\":" << (v.overlapping ? "true" : "false")
+                        << ",\"pointA\":"; emitV3(oss, v.pointA);
+                    oss << ",\"pointB\":"; emitV3(oss, v.pointB);
+                    oss << "}";
+                }
+                oss << "]}";
+            }
+
+            oss << "],\"spares\":[";
+            bool firstSpare = true;
+            for (const auto& r : reports) {
+                for (const auto& c : r.contours) {
+                    if (!c.spare) continue;
+                    if (!firstSpare) oss << ",";
+                    firstSpare = false;
+                    oss << "{\"sheetId\":" << jsonEscapeStr(r.id)
+                        << ",\"sheetName\":" << jsonEscapeStr(r.name)
+                        << ",\"id\":" << jsonEscapeStr(c.id)
+                        << ",\"name\":" << jsonEscapeStr(c.name)
+                        << ",\"areaMm2\":" << c.areaMm2
+                        << ",\"widthMm\":" << c.widthMm
+                        << ",\"heightMm\":" << c.heightMm << "}";
+                }
+            }
+            oss << "],\"clearanceViolations\":[";
+            bool firstViol = true;
+            for (const auto& r : reports) {
+                for (const auto& v : r.clearanceViolations) {
+                    if (!firstViol) oss << ",";
+                    firstViol = false;
+                    oss << "{\"sheetId\":" << jsonEscapeStr(r.id)
+                        << ",\"sheetName\":" << jsonEscapeStr(r.name)
+                        << ",\"kind\":" << jsonEscapeStr(v.kind)
+                        << ",\"idA\":" << jsonEscapeStr(v.idA) << ",\"nameA\":" << jsonEscapeStr(v.nameA)
+                        << ",\"idB\":" << jsonEscapeStr(v.idB) << ",\"nameB\":" << jsonEscapeStr(v.nameB)
+                        << ",\"gapMm\":" << v.gapMm << ",\"requiredMm\":" << v.requiredMm
+                        << ",\"overlapping\":" << (v.overlapping ? "true" : "false")
+                        << ",\"pointA\":"; emitV3(oss, v.pointA);
+                    oss << ",\"pointB\":"; emitV3(oss, v.pointB);
+                    oss << "}";
+                }
+            }
+            oss << "]}";
             return {true, oss.str()};
         });
 

@@ -1230,7 +1230,10 @@ int main(int argc, char** argv) {
     render::ViewportTargets mainTargets;
     mainTargets.resize(dx12, mainWin.width(), mainWin.height());
 
+    std::function<void(const std::string& format)> beforeSaveLifecycleHook;
+
     auto exportSceneFile = [&](const std::filesystem::path& path) -> bool {
+        if (beforeSaveLifecycleHook) beforeSaveLifecycleHook(lowerExtension(path));
         scene.documentation().sealUndoBarrier();
         const std::string ext = lowerExtension(path);
         const std::string fileUtf8 = pathToUtf8(path.filename());
@@ -4274,8 +4277,13 @@ int main(int argc, char** argv) {
             return {loadSceneFile(pathFromUtf8(u), true), statusBanner};
         });
     cmdBus.registerCommand({"scene.save", "Save current scene to active .hash file (or specified path)",
-        {{"path", editor::ArgType::String, false}}},
+        {{"path", editor::ArgType::String, false}, {"strictMaterials", editor::ArgType::Bool, false}}},
         [&](const editor::CommandArgs& args) -> editor::CommandResult {
+            const auto warns = scene.validateMaterials(&assets.canonical);
+            const bool strict = editor::CommandBus::getArg<bool>(args, "strictMaterials") && *editor::CommandBus::getArg<bool>(args, "strictMaterials");
+            if (strict && !warns.empty()) {
+                return {false, "MATERIAL_UNRESOLVED: " + std::to_string(warns.size()) + " unresolved material warning(s) — " + warns[0].message};
+            }
             const std::filesystem::path target = editor::CommandBus::getArg<std::string>(args, "path")
                                                      ? pathFromUtf8(*editor::CommandBus::getArg<std::string>(args, "path"))
                                                      : currentFilePath;
@@ -4285,11 +4293,18 @@ int main(int argc, char** argv) {
     cmdBus.registerCommand({"scene.saveAs", "Save current scene to a new binary .hash path or return encoded payload",
         {{"path", editor::ArgType::String, false}, {"name", editor::ArgType::String, false},
          {"ids", editor::ArgType::EntityList, false}, {"includeData", editor::ArgType::Bool, false},
-         {"download", editor::ArgType::Bool, false}, {"createOnly", editor::ArgType::Bool, false}}},
+         {"download", editor::ArgType::Bool, false}, {"createOnly", editor::ArgType::Bool, false},
+         {"strictMaterials", editor::ArgType::Bool, false}}},
         [&](const editor::CommandArgs& args) -> editor::CommandResult {
+            const auto warns = scene.validateMaterials(&assets.canonical);
+            const bool strict = editor::CommandBus::getArg<bool>(args, "strictMaterials") && *editor::CommandBus::getArg<bool>(args, "strictMaterials");
+            if (strict && !warns.empty()) {
+                return {false, "MATERIAL_UNRESOLVED: " + std::to_string(warns.size()) + " unresolved material warning(s) — " + warns[0].message};
+            }
             if (const auto* p = editor::CommandBus::getArg<std::string>(args, "path"); p && !p->empty()) {
                 return {exportSceneFile(pathFromUtf8(*p)), statusBanner};
             }
+            if (beforeSaveLifecycleHook) beforeSaveLifecycleHook(".hash");
             std::vector<u8> bytes;
             if (!hash::exportSceneToHash(scene, assets.canonical, bytes, 1000.0, true, &panes[0].cam)) {
                 return {false, "HASH export failed"};
@@ -4297,7 +4312,12 @@ int main(int argc, char** argv) {
             const bool inc = editor::CommandBus::getArg<bool>(args, "includeData") ? *editor::CommandBus::getArg<bool>(args, "includeData") : false;
             std::string msg = "{\"bytes\":" + std::to_string(bytes.size());
             if (inc) msg += ",\"base64\":\"" + hash::encodeBase64(bytes) + "\"";
-            msg += "}";
+            msg += ",\"materialWarnings\":[";
+            for (size_t i = 0; i < warns.size(); ++i) {
+                if (i > 0u) msg += ",";
+                msg += "{\"id\":\"" + warns[i].entityHash + "\",\"kind\":\"" + warns[i].kind + "\",\"surface\":\"" + warns[i].surface + "\"}";
+            }
+            msg += "]}";
             return {true, msg};
         });
     auto performMakeEditableTarget = [&](EntityId target) -> editor::CommandResult {
@@ -4936,6 +4956,10 @@ int main(int argc, char** argv) {
     u64 lastScStructRev  = 0ull;
     u64 lastScProgRev    = 0ull;
     u64 lastScDocToken   = 0ull;
+    u64 lastScTransformRev = scene.transformRevision();
+    u64 lastScFieldsRev    = scene.fields().revision();
+    u64 lastScHistoryRev   = scene.historyReplayRevision();
+    f64 lastScTimelineFrame = scene.animation().timeline().currentFrame;
 
     auto onScToolExecuted = [&](const std::string& toolName) {
         if (toolName == "transform.setLiveBatch") {
@@ -5014,6 +5038,40 @@ int main(int argc, char** argv) {
         lastScStructRev = sRev;
         lastScProgRev   = pRev;
         lastScDocToken  = effectiveDocToken;
+    };
+
+    beforeSaveLifecycleHook = [&](const std::string& ext) {
+        if (!sceneControlHost.isStarted()) return;
+        const std::string fmt = (!ext.empty() && ext[0] == '.') ? ext.substr(1) : (ext.empty() ? "hash" : ext);
+        sceneControlHost.runBeforeSave(cmdBus, scene, fmt, 5000u, onScToolExecuted);
+    };
+
+    auto notifySceneControlLifecycleEvents = [&]() {
+        if (!sceneControlHost.isStarted() || !sceneControlHost.isRuntimeReady()) return;
+        const u64 hRev = scene.historyReplayRevision();
+        const u64 tRev = scene.transformRevision();
+        const u64 fRev = scene.fields().revision();
+        const f64 curFrame = scene.animation().timeline().currentFrame;
+        if (hRev != lastScHistoryRev) {
+            lastScHistoryRev = hRev;
+            lastScTransformRev = tRev;
+            lastScFieldsRev = fRev;
+            lastScTimelineFrame = curFrame;
+            sceneControlHost.notifySceneEvent(scene, "history", scene.lastHistoryReplayAction(), scene.lastHistoryReplayAction());
+            return;
+        }
+        if (fRev != lastScFieldsRev) {
+            lastScFieldsRev = fRev;
+            sceneControlHost.notifySceneEvent(scene, "fields", "fields.write");
+        }
+        if (tRev != lastScTransformRev && !gizmo.isDragging()) {
+            lastScTransformRev = tRev;
+            sceneControlHost.notifySceneEvent(scene, "transform", "transform");
+        }
+        if (std::abs(curFrame - lastScTimelineFrame) > 1e-9) {
+            lastScTimelineFrame = curFrame;
+            sceneControlHost.notifySceneEvent(scene, "frame", "frame");
+        }
     };
 
     auto isToolWindowOpen = [&](ui::StandaloneToolKind kind) -> bool {
@@ -5145,6 +5203,12 @@ int main(int argc, char** argv) {
         cmdBus.registerCommand({"programs.describe", "Describe Scene Control execution and native WebView2 host capabilities", {}},
             [&](const editor::CommandArgs&) -> editor::CommandResult {
                 return {true, "{\"format\":\"frame.scene-control\",\"version\":1,"
+                              "\"capabilities\":{\"version\":1,\"contexts\":[\"main\",\"named-worker\"],"
+                              "\"arbitraryJavaScript\":true,\"sandboxed\":false,\"mainDOM\":true,\"coreAccess\":true,"
+                              "\"managedResources\":true,\"jobExecution\":true,\"structuredCloneMessaging\":true,"
+                              "\"panel\":true,\"surfaces\":true,\"surfaceModes\":[\"auto\",\"overlay\",\"window\"],"
+                              "\"multipleOverlays\":true,\"multipleWindows\":true,\"fullscreen\":true,"
+                              "\"customAttributes\":false,\"fieldSubscriptions\":true,\"frameLifecycle\":true,\"testCopies\":false},"
                               "\"player\":{\"active\":" + std::string(exePlayerMode ? "true" : "false") +
                               ",\"inlineMode\":" + std::string(exePlayerMode ? "true" : "false") +
                               ",\"export\":\"io.export / scene.export (.exe, .html)\"},"
@@ -5156,6 +5220,8 @@ int main(int argc, char** argv) {
                               ",\"panels\":" + std::to_string(sceneControlHost.mountedPanelCount()) +
                               ",\"register\":\"ctx.control.register(mount, {id, mode: \\\"auto\\\"|\\\"overlay\\\"|\\\"window\\\", anchor, x, y, right, bottom, width, height, zIndex, visible, title, resizable, background, defaultNavigation})\"},"
                               "\"surfaces\":{\"available\":true,\"modes\":[\"auto\",\"overlay\",\"window\"],\"multipleOverlays\":true,\"multipleWindows\":true,\"fullscreen\":true,\"command\":\"programs.surfaces\"},"
+                              "\"subscriptions\":{\"subscribe\":\"ctx.subscribe(filter, handler) -> unsubscribe\",\"payload\":\"{ type, reason, revision, frame, playing, history, objects, poses, fields }\"},"
+                              "\"lifecycle\":{\"hooks\":\"ctx.lifecycle.{onHistory, onBeforeSave, onFrame}(fn) or activate return hooks\"},"
                               "\"sourceExecution\":true}"};
             });
 
@@ -7242,6 +7308,7 @@ int main(int argc, char** argv) {
             sceneControlHost.pump(cmdBus, scene, onScToolExecuted);
         }
         syncSceneControlIfNeeded(false);
+        notifySceneControlLifecycleEvents();
 
         const auto& in = mainWin.input();
         const f64 nowActivitySec = Clock::nowSeconds();

@@ -145,12 +145,32 @@ struct StockAssetParams {
     std::array<f32, 3> authoredSeamsHsl{217.0f, 40.0f, 10.0f};
 };
 
+struct NamedSurfaceDef {
+    std::string              name;
+    std::vector<u32>         cellIndices;
+    std::vector<std::string> cellKeys; // Canonical sorted boundary edge-ID signatures (survives tessellation/reopen!)
+};
+
 struct MaterialFaceTag {
-    Guid128          tagUid{};
-    u32              materialId = kInvalidU32;
-    std::vector<u32> faceIndices; // Empty = unmasked whole-object material tag (or cellIndices on SplinePatch)
-    std::vector<u32> cellIndices; // Optional SplinePatch source cell indices (survives subdivision rebuilds!)
+    Guid128                  tagUid{};
+    u32                      materialId = kInvalidU32;
+    std::vector<u32>         faceIndices; // Empty = unmasked whole-object material tag (or cellIndices/cellKeys/surface)
+    std::vector<u32>         cellIndices; // Optional SplinePatch source cell indices (survives subdivision rebuilds!)
+    std::vector<std::string> cellKeys;    // Optional canonical patch cell edge-key signatures (survives rebuilds & reopen!)
+    std::string              surfaceName; // Optional single named surface reference
+    std::vector<std::string> surfaceNames;// Optional multi-surface references
     u32 authoredFaceMaskBytes = 0; // A serialized all-zero mask is distinct from an unmasked whole-object tag.
+};
+
+struct MaterialDiagnosticWarning {
+    std::string              entityHash;
+    std::string              entityName;
+    std::string              kind; // "missing-material" | "missing-surface" | "missing-cell-key" | "out-of-range-cell" | "stale-face-mask"
+    std::string              tagUid;
+    std::string              surface;
+    std::string              message;
+    std::vector<std::string> missingKeys;
+    std::vector<u32>         outOfRangeCells;
 };
 
 struct BooleanParams {
@@ -380,6 +400,7 @@ struct EntitySnapshot {
     plants::PlantParams        plantParams{};
     StockAssetParams           stockAssetParams{};
     std::vector<MaterialFaceTag> materialTags;
+    std::vector<NamedSurfaceDef> namedSurfaces;
     MorphTag                     morphTag{};
     SplinePhysicsTag             physicsTag{};
     std::vector<CurvatureTag>    curvatureTags;
@@ -703,6 +724,17 @@ public:
 
     const std::vector<MaterialFaceTag>* materialTags(EntityId id) const;
     void setMaterialTags(EntityId id, std::vector<MaterialFaceTag> tags);
+    const std::vector<NamedSurfaceDef>* namedSurfaces(EntityId id) const;
+    void setNamedSurfaces(EntityId id, std::vector<NamedSurfaceDef> surfaces);
+    std::vector<std::string> patchCellKeysForEntity(EntityId id) const;
+    void resolveMaterialTagCells(EntityId id,
+                                 const MaterialFaceTag& tag,
+                                 std::vector<u32>& outCells,
+                                 std::vector<std::string>* outMissingSurfaces = nullptr,
+                                 std::vector<std::string>* outMissingKeys = nullptr,
+                                 std::vector<u32>* outOutOfRange = nullptr) const;
+    std::vector<MaterialDiagnosticWarning> validateMaterials(const std::vector<CanonicalMesh>* meshes,
+                                                             EntityId filterEntity = EntityId::invalid()) const;
     struct EntityMaterialChip {
         u32     materialId        = kInvalidU32;
         u32     tagIndex          = kInvalidU32; // Index into materialTags(id), or kInvalidU32 for synthetic base/palette chip
@@ -712,7 +744,8 @@ public:
         bool    isPaletteFallback = false;
     };
     static bool isUnmaskedMaterialTag(const MaterialFaceTag& tag) {
-        return tag.faceIndices.empty() && tag.cellIndices.empty() && tag.authoredFaceMaskBytes == 0u;
+        return tag.faceIndices.empty() && tag.cellIndices.empty() && tag.cellKeys.empty() &&
+               tag.surfaceName.empty() && tag.surfaceNames.empty() && tag.authoredFaceMaskBytes == 0u;
     }
     std::vector<EntityMaterialChip> collectEntityMaterialChips(EntityId id,
                                                                std::span<const CanonicalMesh> meshes = {}) const;
@@ -1015,12 +1048,22 @@ public:
     u64  historyEvictionRevision() const { return historyEvictionRevision_; }
 
     // Unified Chronological Undo/Redo (256 MiB RAM cap)
+    struct AtomicBatchToken {
+        u32                       startDepth = 0u;
+        std::vector<HistoryEntry> savedRedo;
+        bool                      active     = false;
+    };
     void commitTransformDelta(TransformDeltaEntry&& entry);
     void commitHistory(HistoryEntry&& entry);
     void coalesceUndoEntriesSince(u32 startDepth, std::string label);
+    AtomicBatchToken beginAtomicBatch();
+    void commitAtomicBatch(AtomicBatchToken& token, std::string label = "Atomic Batch");
+    void rollbackAtomicBatch(AtomicBatchToken& token);
     bool undo();
     bool redo();
     void clearHistory();
+    u64  historyReplayRevision() const { return historyReplayRevision_; }
+    const std::string& lastHistoryReplayAction() const { return lastHistoryReplayAction_; }
     u32  undoDepth() const { return static_cast<u32>(undoStack_.size()); }
     u32  redoDepth() const { return static_cast<u32>(redoStack_.size()); }
     u64  historyBytes() const {
@@ -1241,6 +1284,7 @@ private:
     std::unordered_map<u32, QuadPatchTag>                 quadPatchTags_;
     std::vector<std::pair<EntityId, std::shared_ptr<CanonicalMesh>>> pendingQuadPatchRestores_;
     std::unordered_map<u32, std::vector<MaterialFaceTag>> materialTags_;
+    std::unordered_map<u32, std::vector<NamedSurfaceDef>> namedSurfaces_;
     std::unordered_map<u32, std::string>                  entityErrors_;
     mutable std::unordered_map<u32, std::string>          lastGeneratorErrors_;
     std::unordered_map<u32, ResolvedSplineSummary>        resolvedSplineSummaries_;
@@ -1359,6 +1403,9 @@ private:
     u64 historyTextureBytes_ = 0;
     u32 historyTransformActions_ = 0;
     u64 historyEvictionRevision_ = 1;
+    u64 historyReplayRevision_   = 0;
+    std::string lastHistoryReplayAction_;
+    bool suppressHistoryReplayNotice_ = false;
     bool historyReplay_ = false;
     static constexpr u64 kMaxHistoryBytes = 256ull * 1024ull * 1024ull;
     static constexpr u32 kMaxHistoryTransformActions = 100u;

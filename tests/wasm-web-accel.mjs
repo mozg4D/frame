@@ -3498,6 +3498,66 @@ async function main() {
             const dt5c = performance.now() - t5c;
             results.push({ name: 'Phase 5c Core Anim/Expr/Target/Auth', jsMs: dt5c, wasmMs: dt5c });
         }
+
+        // --- Subsystem 33: Clearance 3D/Swept, Belt Pitch-Line Routing & Stock Cut-Layout Audit ---
+        const memClearA = [{
+            id: 'stripA', occurrenceId: 'stripA#0',
+            positions: Float32Array.of(-100,0,-5, 100,0,-5, 100,0,5, -100,0,5),
+            indices: Uint32Array.of(0,1,2, 0,2,3),
+            worldMatrix: [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1], coordScale: 1
+        }];
+        const memClearB = [{
+            id: 'stripB', occurrenceId: 'stripB#0',
+            positions: Float32Array.of(-5,4.5,-100, 5,4.5,-100, 5,4.5,100, -5,4.5,100),
+            indices: Uint32Array.of(0,1,2, 0,2,3),
+            worldMatrix: [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1], coordScale: 1
+        }];
+        const memBeltInput = {
+            closed: false,
+            startAttachment: [60, 0, 90],
+            endAttachment: [100, 0, 90],
+            rollers: [
+                { id: 'GL', center: [0, 0, 100], axis: [0, 1, 0], pitchRadius: 10, side: 'tooth', wrapSign: 1 },
+                { id: 'MA', center: [0, 0, 0],   axis: [0, 1, 0], pitchRadius: 10, side: 'tooth', wrapSign: 1 },
+                { id: 'BR', center: [400, 0, 0], axis: [0, 1, 0], pitchRadius: 10, side: 'tooth', wrapSign: 1 },
+                { id: 'FR', center: [400, 0, 400], axis: [0, 1, 0], pitchRadius: 10, side: 'tooth', wrapSign: 1 },
+                { id: 'GR', center: [400, 0, 100], axis: [0, 1, 0], pitchRadius: 10, side: 'tooth', wrapSign: 1 }
+            ]
+        };
+        const mkStockRect = (x0, z0, x1, z1) => ({
+            vertices: { v0: [x0, 0, z0], v1: [x1, 0, z0], v2: [x1, 0, z1], v3: [x0, 0, z1] },
+            segments: {
+                e0: { a: 'v0', b: 'v1', ha: [0,0,0], hb: [0,0,0], soft: false },
+                e1: { a: 'v1', b: 'v2', ha: [0,0,0], hb: [0,0,0], soft: false },
+                e2: { a: 'v2', b: 'v3', ha: [0,0,0], hb: [0,0,0], soft: false },
+                e3: { a: 'v3', b: 'v0', ha: [0,0,0], hb: [0,0,0], soft: false }
+            },
+            sequences: [{ first: 'v0', segments: ['e0', 'e1', 'e2', 'e3'], closed: true }]
+        });
+        const memStockInput = {
+            id: 'sh1', name: 'Sheet1',
+            sheetCage: mkStockRect(0, 0, 1000, 1000),
+            worldMatrix: [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1],
+            coordScale: 1, cutterAllowanceMm: 3.175,
+            contours: [
+                { id: 'c1', name: 'Installed', cage: mkStockRect(10, 10, 510, 510), worldMatrix: [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1], coordScale: 1, consumerIds: ['ext1'] },
+                { id: 'c2', name: 'Spare',     cage: mkStockRect(512, 10, 712, 510), worldMatrix: [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1], coordScale: 1, consumerIds: [] }
+            ]
+        };
+        {
+            const t33 = performance.now();
+            const c = core.clearanceClosest(memClearA, memClearB);
+            assert.ok(c.valid && !c.intersecting && Math.abs(c.distance - 4.5) < 1e-5, `clearanceClosest=${c.distance}`);
+            const sw = core.clearanceSwept(memClearA, memClearB, { direction: [0, 1, 0], travelMin: 0, travelMax: 10, clearanceMargin: 1.0 });
+            assert.ok(sw.valid && !sw.clear && sw.firstContact?.hit && Math.abs(sw.firstContact.travel - 3.5) < 1e-2, `clearanceSwept=${JSON.stringify(sw)}`);
+            const br1 = core.beltRoute(memBeltInput, 1);
+            const br2 = core.beltRoute({ ...memBeltInput, startAttachment: [300, 0, 290], endAttachment: [340, 0, 290], rollers: memBeltInput.rollers.map((r, i) => (i === 0 || i === 4) ? { ...r, center: [r.center[0], 0, 300] } : r) }, 2);
+            assert.ok(br1.ok && br2.ok && Math.abs(br1.pitchLengthMm - br2.pitchLengthMm) < 1e-6 && br1.cage && br2.cage, 'beltRoute 4-corner invariance + cages');
+            const st = core.stockAudit(memStockInput);
+            assert.ok(st.ok && Math.abs(st.installedYieldPct - 25) < 0.05 && Math.abs(st.spareYieldPct - 10) < 0.05 && st.clearanceViolations.length === 1, `stockAudit=${JSON.stringify(st)}`);
+            const dt33 = performance.now() - t33;
+            results.push({ name: 'Clearance / Belt / Stock Kernels', jsMs: dt33, wasmMs: dt33 });
+        }
         const runAllOnce = () => {
             core.buildChildPairBLAS(box.positions, [packed], [box.indices], [0], [box.indices.length]);
             core.buildTLAS(Float32Array.of(0, 1), Float32Array.of(0, 1), Float32Array.of(0, 1), Float32Array.of(1, 2), Float32Array.of(1, 2), Float32Array.of(1, 2), 2);
@@ -3632,6 +3692,10 @@ async function main() {
                 core.authorValidateText('owner', 'scene');
                 core.authorValidateCasEnvelope(1, 1, 2, 2, 4, 8);
                 core.authorValidateCasRecordStep(false, false, false, 2, 3);
+                core.clearanceClosest(memClearA, memClearB);
+                core.clearanceSwept(memClearA, memClearB, { direction: [0, 1, 0], travelMin: 0, travelMax: 10, clearanceMargin: 1.0 });
+                core.beltRoute(memBeltInput, 1);
+                core.stockAudit(memStockInput);
             }
         };
         for (let i = 0; i < 5; i++) runAllOnce();

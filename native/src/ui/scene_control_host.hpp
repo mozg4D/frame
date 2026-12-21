@@ -106,6 +106,22 @@ public:
                       u64 documentToken,
                       bool documentChanged);
 
+    // Delivers a documented Scene Control event carrying changed object IDs and final mm poses
+    // to active ctx.subscribe / ctx.lifecycle.{onHistory, onFrame} listeners in WebView2.
+    void notifySceneEvent(const SceneStore& scene,
+                          const std::string& type,
+                          const std::string& reason,
+                          const std::string& historyAction = "",
+                          const std::vector<std::string>& changedHashes = {});
+
+    // Synchronously awaits all active ctx.lifecycle.onBeforeSave hooks (pumping AI commands)
+    // before HASH/export serialization writes bytes to disk.
+    bool runBeforeSave(editor::CommandBus& bus,
+                       SceneStore& scene,
+                       const std::string& format = "hash",
+                       u32 timeoutMs = 5000u,
+                       const std::function<void(const std::string& toolName)>& onToolExecuted = nullptr);
+
     // Drains queued WebView2 postMessage AI requests on the main thread via executeFrameAiJson.
     // Returns true if any command mutated scene state (caller should sync GPU transforms/meshes).
     bool pump(editor::CommandBus& bus,

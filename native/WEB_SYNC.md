@@ -1,5 +1,29 @@
 # Web (`index.html`) ↔ Native (`native/`) Sync Log
 
+## December 22, 2026
+
+- **Axis Travel, Belt Pitch-Line Routing, Stock Audit, Atomic `api.batch`, Scene Control Lifecycle & Persistent Patch Surfaces (`2026 22 dec 01:15`, `coreSourceId = a6f1081a058977c5e31a6544031f6a78771544aa09a02698aec8c5da272f492c`, `wasm/frame-core.wasm` `sha256-cpQKzPEFdIDJteOrAvhPmNJyItjoXywWn3+vlLeA1tU=`):**
+  - **Shared C++23/WASM Kernels (`native/src/geometry/{clearance_kernel,belt_routing,stock_audit}.{hpp,cpp}`, `native/wasm/{wasm_web_accel_api.cpp,frame_wasm_loader.mjs,CMakeLists.txt}`, `native/src/core_sources.cmake`):**
+    - `clearance_kernel`: exact 3D triangle-mesh BVH closest-points (`findClosestMeshes`) and 1-Lipschitz branch-and-bound swept linear-axis clearance & first-contact solver (`solveSweptClearance`) with per-pair `exclude`/`excludePairs` support.
+    - `belt_routing`: exact 2D/3D pitch-line belt router (`routeBeltPitchLine`) computing external/internal roller tangents, circular arc wraps, tilted/raised return planes, total pitch length, arc/span lengths, and optional spline/surface cages (CoreXY 4-corner invariance verified to `0.000000 mm` spread).
+    - `stock_audit`: exact 2D stock-sheet vs contour layout auditor (`auditStockLayout`) computing per-sheet installed vs spare areas/yields (by live `Instance`/source references) and minimum contour-to-contour clearance violations against `cutterAllowance`.
+    - Exported `_frame_wasm_{clearance_closest,clearance_swept,belt_route,stock_audit}` (`237` WASM exports total, `0 B` linear-memory growth over 50× iterations).
+  - **Atomic `api.batch` & Scene Control Subscriptions/Lifecycle (`index.html`, `native/src/scene/{scene_store.{hpp,cpp},scene_history.cpp}`, `native/src/editor/frame_ai_tools.cpp`, `native/src/ui/scene_control_host.{hpp,cpp}`):**
+    - Added `atomic: true` mode on `api.batch` collapsing multi-command edits into 1 Undo/Redo transaction with full rollback and Redo-stack preservation on failure (Browser + Native).
+    - Exposed `ctx.subscribe` (`fieldSubscriptions: true`) and `ctx.lifecycle.{onHistory, onBeforeSave, onSave}` (`frameLifecycle: true`) in `programs.describe` and live Scene Control runtime on both hosts.
+  - **Browser ↔ `Frame.exe` `scene.inspect` & `measure.gap` Parity (`index.html`, `native/src/editor/{frame_ai_tools.cpp,frame_ai_views.cpp}`):**
+    - Removed the 512-object cap in native `scene.inspect`, emitted `pos` in mm, and unified nested hierarchy + exact 3D `closest` + `swept` clearance schemas (`from`, `to`, `axis`, `travel`, `clearanceMargin`, `exclude`, `excludePairs`, `includeCopies`) across `Instance`/`Symmetry`/`Cloner` copies on both hosts.
+    - Exposed native + Web AI tools `belt.route` and `stock.audit`.
+  - **Persistent Named Patch Surfaces & Pre-Save Material Checks (`index.html`, `native/src/scene/{scene_store.{hpp,cpp},scene_properties.cpp,scene_hierarchy.cpp}`, `native/src/io/hash_codec.cpp`, `native/src/editor/{frame_ai_materials.cpp,frame_ai_tools.cpp}`, `native/src/app_frame/main.cpp`):**
+    - Added topology-keyed named patch surfaces (`material.surfaces`, `material.assign` with `cells`/`surface`/`surfaces`, persisted in binary HASH across Web ↔ Native and surviving subdivision/mode rebuilds) plus `diagnostics.materials` and `strictMaterials` / `materialWarnings` guards on `scene.save`, `scene.saveAs`, and `scene.export`.
+  - **Artifacts:** `index.html` = `4,084,958` B (`77,107` lines, `12` synced Slang WGSL blocks = `130,752` B), `frame-sw.js` = `6,106` B, `wasm/frame-core.wasm` = `7,256,416` B (`237` exports), `Frame.exe` = `24,403,961` B (`base=17.95 MB + modules=6.45 MB`).
+  - **Tests & Live Verification (RTX 2080 Ti, hardware WebGPU + DX12, plus read-only `meltus8.hash` 553-object assembly):**
+    - `native\build-pair.cmd` (**PASS**), `node tests/runtime-pair.mjs --artifacts-only` (**PASS**), `node tests/syntax.mjs` (**16/16 PASS**), `node tests/web-sync-contract.mjs` (**5/5 PASS**, `12` Slang blocks `mode=slangc`).
+    - `npm run test:cpu`: all **21/21** Web/WASM CPU stages **PASS** (`3,903` checks, `0` failures), incl. `scene-control-ai-cpu` (`711/711`), `performance-cpu` (`343/343`), `hash-cpu` (`168/168`), `materials-uv-cpu` (`98/98`), `wasm-web-accel` (**33/33 PASS**, `0 B` growth over 50×).
+    - `node tests/scene-control-ai-browser.mjs --headless` (**2,095/2,095 PASS**, `71,056 ms`), `node tests/native-shared.mjs --desktop --binary=Frame.exe` (**3,281/3,281 PASS**, `4,505 ms`) & `--legacy-only` (**206/206 PASS**, `2,830 ms`).
+    - `frame_tests.exe`: `AxisTravelBeltStockAndSurfaces` (**35/35 PASS**, `7.6 ms`), `SharedPwaCore` (`306/306`), `FullCoreGeneratorsTagsDocAndFrameAi` (`29/29`), `Wave5CoreUndoJobGeometryAndStep` (`45/45`).
+    - Read-only `meltus8.hash` (`1,836,325` B, `553` objects) Browser ↔ `Frame.exe` parity: `553/553` `scene.inspect` (`maxDelta = 0.000000 mm`), `measure.gap` 3D closest (`A return`↔`B return` `1.9408 mm`, Δ `0.000024 mm`) + swept `+X [-250, 250]` with `excludePairs` (`659.3219 mm`, `60` excluded, Δ `0.0000042 mm`), `stock.audit` (`Ply sheets` `93.050579%` installed / `0` violations; `Steel sheet` `68.312674%` spare — identical to 12 digits), `belt.route` 4-corner CoreXY (`1748.49555922 mm`, spread `0.000000 mm`), atomic `api.batch`, and persistent `Bed` patch surface surviving `organic subdiv=8` rebuild + Web→Native HASH round-trip + `strictMaterials: true`.
+
 ## December 21, 2026
 
 - **Viewport Isoparms, Generator Collinearity, Hardware Audit, Sweep/Gap/Render/SW Polish & CI Green (`2026 21 dec 22:55`, `wasm/frame-core.wasm` `sha256-XaFKUANHDVxChDkKdz6HIFtf4MXN1CctKWwcbNoWSiE=`):**

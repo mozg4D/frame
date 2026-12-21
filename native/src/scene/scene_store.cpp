@@ -609,6 +609,7 @@ void SceneStore::clear() {
     quadPatchTags_.clear();
     pendingQuadPatchRestores_.clear();
     materialTags_.clear();
+    namedSurfaces_.clear();
     entityErrors_.clear();
     lastGeneratorErrors_.clear();
     resolvedSplineSummaries_.clear();
@@ -2462,6 +2463,7 @@ void SceneStore::destroyEntitiesBatch(std::span<const EntityId> ids) {
         curvatureTags_.clear();
         quadPatchTags_.clear();
         materialTags_.clear();
+    namedSurfaces_.clear();
         entityErrors_.clear();
         lastGeneratorErrors_.clear();
         opaqueObjectParams_.clear();
