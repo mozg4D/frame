@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-FE2qY2oN+nqKmZLT+4M4oHtHGjNQRZTqEkzFVKfvLVY=">
-<meta name="frame-version" content="2026 21 dec 04:28">
+<meta name="frame-wasm" content="sha256-gTtAW4XVeD8kJE3BYOXelbR+nn4qv2eFebnGOKQ4Bg8=">
+<meta name="frame-version" content="2026 21 dec 05:40">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -36832,1458 +36832,307 @@ activateTab('tabObjects');render();renderViews();renderMaterials();syncMaterial(
 <!-- END BINARY PAYLOAD -->
 <script id="frame-unite-worker" type="text/plain">
 'use strict';
-let api, surface, optimization;
-const F32=Math.fround;
-const qadd=(a,b)=>F32(F32(a)+F32(b)),qsub=(a,b)=>F32(F32(a)-F32(b)),qmul=(a,b)=>F32(F32(a)*F32(b)),qdiv=(a,b)=>F32(F32(a)/F32(b)),qsqrt=a=>F32(Math.sqrt(F32(a)));
-const QEF_STRIDE=16,QEF_ROW_START=new Uint8Array([0,4,7,9]),QEF_ORTHO_TOL=F32(2e-7),QEF_EIGHT_EPS=F32(8*2**-23);
-function qhypot2(a,b){const s=Math.max(Math.abs(a),Math.abs(b));if(s===0)return F32(0);const x=qdiv(a,s),y=qdiv(b,s);return qmul(s,qsqrt(qadd(qmul(x,x),qmul(y,y))));}
-function qhypot3(a,b,c){const s=Math.max(Math.abs(a),Math.abs(b),Math.abs(c));if(s===0)return F32(0);const x=qdiv(a,s),y=qdiv(b,s),z=qdiv(c,s);return qmul(s,qsqrt(qadd(qadd(qmul(x,x),qmul(y,y)),qmul(z,z))));}
-function qefReset(data,counts,id,cx=0,cy=0,cz=0){
-  const b=id*QEF_STRIDE;data.fill(0,b,b+QEF_STRIDE);data[b+13]=F32(cx);data[b+14]=F32(cy);data[b+15]=F32(cz);counts[id]=0;
-}
-function qefAppendRow(data,base,work){
-  for(let k=0;k<4;k++){
-    const below=work[k];if(below===0)continue;
-    const idx=base+QEF_ROW_START[k],diag=data[idx],rad=qhypot2(diag,below),c=qdiv(diag,rad),s=qdiv(below,rad);
-    data[idx]=rad;work[k]=0;
-    for(let j=k+1;j<4;j++){const e=idx+j-k,top=data[e],bot=work[j];data[e]=qadd(qmul(c,top),qmul(s,bot));work[j]=qsub(qmul(c,bot),qmul(s,top));}
-  }
-}
-function qefAddPlane(data,counts,id,px,py,pz,nx,ny,nz,work){
-  px=F32(px);py=F32(py);pz=F32(pz);nx=F32(nx);ny=F32(ny);nz=F32(nz);
-  if(!Number.isFinite(px)||!Number.isFinite(py)||!Number.isFinite(pz)||!Number.isFinite(nx)||!Number.isFinite(ny)||!Number.isFinite(nz)||(nx===0&&ny===0&&nz===0))return false;
-  const b=id*QEF_STRIDE,x=qsub(px,data[b+13]),y=qsub(py,data[b+14]),z=qsub(pz,data[b+15]),cnt=counts[id]+1;
-  if(cnt===1){data[b+10]=x;data[b+11]=y;data[b+12]=z;}
-  else{data[b+10]=qadd(data[b+10],qdiv(qsub(x,data[b+10]),cnt));data[b+11]=qadd(data[b+11],qdiv(qsub(y,data[b+11]),cnt));data[b+12]=qadd(data[b+12],qdiv(qsub(z,data[b+12]),cnt));}
-  counts[id]=cnt;work[0]=nx;work[1]=ny;work[2]=nz;work[3]=qadd(qadd(qmul(nx,x),qmul(ny,y)),qmul(nz,z));
-  qefAppendRow(data,b,work);return true;
-}
-function qefMerge(dstData,dstCounts,dstId,srcData,srcCounts,srcId,work){
-  const sCnt=srcCounts[srcId];if(sCnt===0)return;
-  const dCnt=dstCounts[dstId],total=dCnt+sCnt;if(total>0xffffffff)return;
-  const dst=dstId*QEF_STRIDE,src=srcId*QEF_STRIDE;
-  const dx=qsub(srcData[src+13],dstData[dst+13]),dy=qsub(srcData[src+14],dstData[dst+14]),dz=qsub(srcData[src+15],dstData[dst+15]);
-  const mx=qadd(srcData[src+10],dx),my=qadd(srcData[src+11],dy),mz=qadd(srcData[src+12],dz);
-  if(dCnt===0){dstData[dst+10]=mx;dstData[dst+11]=my;dstData[dst+12]=mz;}
-  else {
-    const w = qdiv(sCnt, total);
-    dstData[dst + 10] = qadd(dstData[dst + 10], qmul(w, qsub(mx, dstData[dst + 10])));
-    dstData[dst + 11] = qadd(dstData[dst + 11], qmul(w, qsub(my, dstData[dst + 11])));
-    dstData[dst + 12] = qadd(dstData[dst + 12], qmul(w, qsub(mz, dstData[dst + 12])));
-  }
-  dstCounts[dstId]=total;
-  for(let r=0;r<4;r++){
-    work[0]=0;work[1]=0;work[2]=0;work[3]=0;
-    const rb=src+QEF_ROW_START[r];
-    for(let c=r;c<4;c++)work[c]=srcData[rb+c-r];
-    if(r<3)work[3]=qadd(work[3],qadd(qadd(qmul(work[0],dx),qmul(work[1],dy)),qmul(work[2],dz)));
-    qefAppendRow(dstData,dst,work);
-  }
-}
-function qefEvaluate(data,id,x,y,z){
-  const b=id*QEF_STRIDE;
-  const e0=qsub(qadd(qadd(qmul(data[b],x),qmul(data[b+1],y)),qmul(data[b+2],z)),data[b+3]);
-  const e1=qsub(qadd(qmul(data[b+4],y),qmul(data[b+5],z)),data[b+6]);
-  const e2=qsub(qmul(data[b+7],z),data[b+8]);
-  return qadd(qadd(qmul(e0,e0),qmul(e1,e1)),qadd(qmul(e2,e2),qmul(data[b+9],data[b+9])));
-}
-function qefSolveBoundedCPU(data,counts,id,halfSize,out,work,relCutoff=1e-5){
-  halfSize=F32(halfSize);relCutoff=F32(relCutoff);const count=counts[id];
-  if(count===0){out.fill(0,0,8);return 0;}
-  const A=4,V=13,RHS=22,SIGMA=25,CAND=28,DELTA=31,BEST=34,MEAN=37,BASE_R=40,BASE_B=49,base=id*QEF_STRIDE;
-  const cdot=(p,q)=>qadd(qadd(qmul(work[A+p],work[A+q]),qmul(work[A+3+p],work[A+3+q])),qmul(work[A+6+p],work[A+6+q]));
-  work[BASE_R]=data[base];work[BASE_R+1]=data[base+1];work[BASE_R+2]=data[base+2];
-  work[BASE_R+3]=0;work[BASE_R+4]=data[base+4];work[BASE_R+5]=data[base+5];
-  work[BASE_R+6]=0;work[BASE_R+7]=0;work[BASE_R+8]=data[base+7];
-  work[BASE_B]=data[base+3];work[BASE_B+1]=data[base+6];work[BASE_B+2]=data[base+8];
-  work[MEAN]=data[base+10];work[MEAN+1]=data[base+11];work[MEAN+2]=data[base+12];
-  let scale=F32(0);
-  for(let r=0;r<3;r++){const k=BASE_R+r*3,rs=qadd(qadd(Math.abs(work[k]),Math.abs(work[k+1])),Math.abs(work[k+2]));scale=Math.max(scale,Math.abs(work[BASE_B+r]),qmul(rs,halfSize));}
-  const noise=qmul(QEF_EIGHT_EPS,scale),absTie=qmul(noise,noise);
-  let bestErr=Infinity,bestDist=Infinity,rank=0,sigmaMax=F32(0),sigmaMin=F32(0);
-  for(let active=0;active<27;active++){
-    const sx=active%3,sy=Math.floor(active/3)%3,sz=Math.floor(active/9);
-    work[CAND]=sx===0?work[MEAN]:sx===1?F32(-halfSize):halfSize;
-    work[CAND+1]=sy===0?work[MEAN+1]:sy===1?F32(-halfSize):halfSize;
-    work[CAND+2]=sz===0?work[MEAN+2]:sz===1?F32(-halfSize):halfSize;
-    for(let r=0;r<3;r++){
-      const k=BASE_R+r*3,a=A+r*3;
-      work[a]=sx===0?work[k]:0;work[a+1]=sy===0?work[k+1]:0;work[a+2]=sz===0?work[k+2]:0;
-      work[RHS+r]=qsub(work[BASE_B+r],qadd(qadd(qmul(work[k],work[CAND]),qmul(work[k+1],work[CAND+1])),qmul(work[k+2],work[CAND+2])));
-    }
-    work.fill(0,V,V+9);work[V]=1;work[V+4]=1;work[V+8]=1;
-    for(let sweep=0;sweep<16;sweep++){
-      let changed=false;
-      for(let p=0;p<2;p++)for(let q=p+1;q<3;q++){
-        const al=cdot(p,p),be=cdot(q,q);if(al===0||be===0)continue;
-        const ga=cdot(p,q),lim=qmul(QEF_ORTHO_TOL,qmul(qsqrt(al),qsqrt(be)));if(Math.abs(ga)<=lim)continue;
-        const de=qmul(qsub(be,al),F32(0.5)),den=qadd(Math.abs(de),qhypot2(de,ga)),mag=qdiv(Math.abs(ga),den);
-        const tan=de===0?F32(1):((de>0)===(ga>0)?mag:F32(-mag)),c=qdiv(1,qsqrt(qadd(1,qmul(tan,tan)))),s=qmul(c,tan);
-        for(let r=0;r<3;r++){
-          const ap=A+r*3+p,aq=A+r*3+q,ax=work[ap],ay=work[aq];work[ap]=qsub(qmul(c,ax),qmul(s,ay));work[aq]=qadd(qmul(s,ax),qmul(c,ay));
-          const vp=V+r*3+p,vq=V+r*3+q,vx=work[vp],vy=work[vq];work[vp]=qsub(qmul(c,vx),qmul(s,vy));work[vq]=qadd(qmul(s,vx),qmul(c,vy));
-        }
-        changed=true;
-      }
-      if(!changed)break;
-    }
-    let sMax=F32(0);
-    for(let col=0;col<3;col++){const s=qhypot3(work[A+col],work[A+3+col],work[A+6+col]);work[SIGMA+col]=s;sMax=Math.max(sMax,s);}
-    work[DELTA]=0;work[DELTA+1]=0;work[DELTA+2]=0;
-    let fRank=0;
-    if(sMax>0){
-      const cut=qmul(relCutoff,sMax);
-      for(let col=0;col<3;col++){
-        const s=work[SIGMA+col];if(s===0||s<cut)continue;
-        fRank++;
-        const proj=qadd(qadd(qmul(qdiv(work[A+col],s),work[RHS]),qmul(qdiv(work[A+3+col],s),work[RHS+1])),qmul(qdiv(work[A+6+col],s),work[RHS+2]));
-        const coef=qdiv(proj,s);
-        for(let r=0;r<3;r++)work[DELTA+r]=qadd(work[DELTA+r],qmul(work[V+r*3+col],coef));
-      }
-    }
-    if(active===0){rank=fRank;sigmaMax=Math.max(work[SIGMA],work[SIGMA+1],work[SIGMA+2]);sigmaMin=Math.min(work[SIGMA],work[SIGMA+1],work[SIGMA+2]);}
-    if(sx===0)work[CAND]=qadd(work[CAND],work[DELTA]);
-    if(sy===0)work[CAND+1]=qadd(work[CAND+1],work[DELTA+1]);
-    if(sz===0)work[CAND+2]=qadd(work[CAND+2],work[DELTA+2]);
-    const x=work[CAND],y=work[CAND+1],z=work[CAND+2];
-    if(!Number.isFinite(x)||!Number.isFinite(y)||!Number.isFinite(z)||Math.abs(x)>halfSize||Math.abs(y)>halfSize||Math.abs(z)>halfSize)continue;
-    const err=qefEvaluate(data,id,x,y,z),dx=qsub(x,work[MEAN]),dy=qsub(y,work[MEAN+1]),dz=qsub(z,work[MEAN+2]);
-    const dist=qadd(qadd(qmul(dx,dx),qmul(dy,dy)),qmul(dz,dz));
-    let take=bestErr===Infinity;
-    if(!take){const tie=qadd(absTie,qmul(QEF_EIGHT_EPS,Math.max(err,bestErr)));take=err<qsub(bestErr,tie)||(Math.abs(qsub(err,bestErr))<=tie&&dist<bestDist);}
-    if(take){bestErr=err;bestDist=dist;work[BEST]=x;work[BEST+1]=y;work[BEST+2]=z;}
-    if(active===0&&bestErr<Infinity)break;
-  }
-  if(!Number.isFinite(bestErr)){out.fill(0,0,8);return -1;}
-  out[0]=work[BEST];out[1]=work[BEST+1];out[2]=work[BEST+2];out[3]=bestErr;out[4]=qsqrt(qdiv(bestErr,count));out[5]=sigmaMax;out[6]=sigmaMin;out[7]=rank;
-  return rank;
-}
-
-class SparseField {
-  constructor(nx,ny,nz){
-    this.size=[nx,ny,nz];this.tiles=[(nx+7)>>3,(ny+7)>>3,(nz+7)>>3];
-    this.map=new Int32Array(this.tiles[0]*this.tiles[1]*this.tiles[2]).fill(-4095);
-    this.bricks=[];
-  }
-  block(bx,by,bz){return bx+this.tiles[0]*(by+this.tiles[1]*bz);}
-  get(x,y,z){
-    if(x<0||y<0||z<0||x>=this.size[0]||y>=this.size[1]||z>=this.size[2])return -4095;
-    const m=this.map[this.block(x>>3,y>>3,z>>3)];
-    return m<32768?m:this.bricks[m-32768][(x&7)|((y&7)<<3)|((z&7)<<6)];
-  }
-  writable(k){
-    let m=this.map[k];
-    if(m<32768){const b=new Int16Array(512).fill(m);m=32768+this.bricks.length;this.bricks.push(b);this.map[k]=m;}
-    return this.bricks[m-32768];
-  }
-  put(k,data){
-    const v=data[0];
-    for(let i=1;i<512;i++)if(data[i]!==v){this.writable(k).set(data);return;}
-    this.map[k]=v;
-  }
-  writeBox(pos,size,pRow,pPlane,baseOffset,field){
-    const [px,py,pz]=pos,[sx,sy,sz]=size,[nx,ny,nz]=this.size,[tx,ty,tz]=this.tiles;
-    const xEnd=Math.min(nx,px+sx),yEnd=Math.min(ny,py+sy),zEnd=Math.min(nz,pz+sz);
-    for(let bz=pz>>3;bz<tz&&bz<=((zEnd-1)>>3);bz++){
-      const z0=Math.max(pz,bz*8),z1=Math.min(zEnd,(bz+1)*8);
-      for(let by=py>>3;by<ty&&by<=((yEnd-1)>>3);by++){
-        const y0=Math.max(py,by*8),y1=Math.min(yEnd,(by+1)*8);
-        for(let bx=px>>3;bx<tx&&bx<=((xEnd-1)>>3);bx++){
-          const x0=Math.max(px,bx*8),x1=Math.min(xEnd,(bx+1)*8),k=this.block(bx,by,bz),cur=this.map[k];
-          let diff=cur>=32768;
-          const freshBrick=(x0&7)===0&&(y0&7)===0&&(z0&7)===0;
-          const ref=cur<32768?(freshBrick?field[baseOffset+(z0-pz)*pPlane+(y0-py)*pRow+(x0-px)]:cur):0;
-          if(!diff){
-            outer:for(let z=z0;z<z1;z++){
-              const zb=baseOffset+(z-pz)*pPlane-px;
-              for(let y=y0;y<y1;y++){const row=zb+(y-py)*pRow;for(let x=x0;x<x1;x++)if(field[row+x]!==ref){diff=true;break outer;}}
-            }
-            if(!diff){this.map[k]=ref;continue;}
-          }
-          const b=this.writable(k);
-          for(let z=z0;z<z1;z++){
-            const zb=baseOffset+(z-pz)*pPlane-px,lz=(z&7)<<6;
-            for(let y=y0;y<y1;y++){const row=zb+(y-py)*pRow,ly=lz|((y&7)<<3);for(let x=x0;x<x1;x++)b[ly|(x&7)]=field[row+x];}
-          }
-        }
-      }
-    }
-  }
-  writeSlab(field,first,layers){this.writeBox([0,0,first],[this.size[0],this.size[1],layers],this.size[0],this.size[0]*this.size[1],0,field);}
-  writeTile(pos,size,tileField){this.writeBox(pos,size,size[0],size[0]*size[1],0,tileField);}
-  writeTileCropped(pos,size,pad,paddedField){
-    const pRow=size[0]+2*pad,pPlane=pRow*(size[1]+2*pad);
-    this.writeBox(pos,size,pRow,pPlane,pad*(pPlane+pRow+1),paddedField);
-  }
-  fillTileUniform(pos,size,val){
-    const [px,py,pz]=pos,[sx,sy,sz]=size,[nx,ny,nz]=this.size,[tx,ty,tz]=this.tiles;
-    const xEnd=Math.min(nx,px+sx),yEnd=Math.min(ny,py+sy),zEnd=Math.min(nz,pz+sz);
-    for(let bz=pz>>3;bz<tz&&bz<=((zEnd-1)>>3);bz++)for(let by=py>>3;by<ty&&by<=((yEnd-1)>>3);by++)for(let bx=px>>3;bx<tx&&bx<=((xEnd-1)>>3);bx++){
-      this.map[this.block(bx,by,bz)]=val;
-    }
-  }
-  extractTile(pos,size){
-    const [px,py,pz]=pos,[sx,sy,sz]=size,[nx,ny,nz]=this.size,[tx,ty,tz]=this.tiles;
-    const out=new Int16Array(sx*sy*sz).fill(-4095),pRow=sx,pPlane=sx*sy;
-    const xEnd=Math.min(nx,px+sx),yEnd=Math.min(ny,py+sy),zEnd=Math.min(nz,pz+sz);
-    for(let bz=pz>>3;bz<tz&&bz<=((zEnd-1)>>3);bz++){
-      const z0=Math.max(pz,bz*8),z1=Math.min(zEnd,(bz+1)*8);
-      for(let by=py>>3;by<ty&&by<=((yEnd-1)>>3);by++){
-        const y0=Math.max(py,by*8),y1=Math.min(yEnd,(by+1)*8);
-        for(let bx=px>>3;bx<tx&&bx<=((xEnd-1)>>3);bx++){
-          const x0=Math.max(px,bx*8),x1=Math.min(xEnd,(bx+1)*8),m=this.map[this.block(bx,by,bz)];
-          if(m<32768){
-            if(m===-4095)continue;
-            for(let z=z0;z<z1;z++){const zb=(z-pz)*pPlane-px;for(let y=y0;y<y1;y++)out.fill(m,zb+(y-py)*pRow+x0,zb+(y-py)*pRow+x1);}
-          }else{
-            const br=this.bricks[m-32768];
-            for(let z=z0;z<z1;z++){const zb=(z-pz)*pPlane-px,lz=(z&7)<<6;for(let y=y0;y<y1;y++){const row=zb+(y-py)*pRow,ly=lz|((y&7)<<3);for(let x=x0;x<x1;x++)out[row+x]=br[ly|(x&7)];}}
-          }
-        }
-      }
-    }
-    return out;
-  }
-  differentBox(x,y,z,w,h,d,reach){
-    const [nx,ny,nz]=this.size,[tx,ty,tz]=this.tiles;
-    const bx0=Math.max(0,(x-reach)>>3),by0=Math.max(0,(y-reach)>>3),bz0=Math.max(0,(z-reach)>>3);
-    const bx1=Math.min(tx-1,(x+w-1+reach)>>3),by1=Math.min(ty-1,(y+h-1+reach)>>3),bz1=Math.min(tz-1,(z+d-1+reach)>>3);
-    const start=this.map[this.block(Math.min(tx-1,Math.max(0,x>>3)),Math.min(ty-1,Math.max(0,y>>3)),Math.min(tz-1,Math.max(0,z>>3)))];
-    if(start>=32768)return true;
-    if(start>0&&(x<reach||y<reach||z<reach||x+w+reach>=nx||y+h+reach>=ny||z+d+reach>=nz))return true;
-    for(let c=bz0;c<=bz1;c++)for(let b=by0;b<=by1;b++)for(let a=bx0;a<=bx1;a++)if(this.map[this.block(a,b,c)]!==start)return true;
-    return false;
-  }
-  different(x,y,z,width,reach){return this.differentBox(x,y,z,width,width,width,reach);}
-  sample(x,y,z){
-    const a=Math.floor(x),b=Math.floor(y),c=Math.floor(z),fx=x-a,fy=y-b,fz=z-c;
-    let v=0;
-    for(let k=0;k<2;k++)for(let j=0;j<2;j++)v+=(k?fz:1-fz)*(j?fy:1-fy)*((1-fx)*this.get(a,b+j,c+k)+fx*this.get(a+1,b+j,c+k));
-    return v;
-  }
-  packForGPU(){
-    const [tx,ty,tz]=this.tiles,tileCount=tx*ty*tz,extraIndices=[];
-    let brickCount=0;
-    for(let k=0;k<tileCount;k++){
-      const m=this.map[k];
-      if(m>=32768)brickCount++;
-      else if(m!==-4095&&m!==4095){extraIndices.push(k);brickCount++;}
-    }
-    const out=new Int32Array(4+tileCount+brickCount*256);
-    out[0]=tx;out[1]=ty;out[2]=tz;out[3]=tileCount;
-    let nextBrick=0,dataBase=4+tileCount;
-    for(let k=0;k<tileCount;k++){
-      const m=this.map[k];
-      if(m===-4095)out[4+k]=-1;
-      else if(m===4095)out[4+k]=-2;
-      else if(m>=32768){
-        const id=nextBrick++;out[4+k]=id;
-        const src=this.bricks[m-32768],dst=dataBase+(id<<8);
-        for(let i=0;i<512;i+=2)out[dst+(i>>1)]=(src[i]&65535)|(src[i+1]<<16);
-      }else{
-        const id=nextBrick++;out[4+k]=id;
-        const word=(m&65535)|(m<<16),dst=dataBase+(id<<8);
-        out.fill(word,dst,dst+256);
-      }
-    }
-    return out;
-  }
-}
-function buildLocalRestoredSparse(raw,base,smoothed,step,vertices,indices,locks,origin,pitch){
-  const [nx,ny,nz]=raw.size,[tx,ty,tz]=raw.tiles,mark=new Uint8Array(tx*ty*tz);
-  const invP=1/pitch;
-  const markPt=(px,py,pz)=>{
-    const bx=Math.max(0,Math.min(tx-1,Math.floor((px-origin[0])*invP)>>3));
-    const by=Math.max(0,Math.min(ty-1,Math.floor((py-origin[1])*invP)>>3));
-    const bz=Math.max(0,Math.min(tz-1,Math.floor((pz-origin[2])*invP)>>3));
-    for(let dz=-1;dz<=1;dz++)for(let dy=-1;dy<=1;dy++)for(let dx=-1;dx<=1;dx++){
-      const x=bx+dx,y=by+dy,z=bz+dz;
-      if(x>=0&&x<tx&&y>=0&&y<ty&&z>=0&&z<tz)mark[raw.block(x,y,z)]=1;
-    }
-  };
-  if(indices?.length){
-    for(let f=0;f<indices.length;f+=3){
-      const ia=indices[f],ib=indices[f+1],ic=indices[f+2];
-      if(locks&&locks[ia]&&locks[ib]&&locks[ic])continue;
-      const ax=vertices[3*ia],ay=vertices[3*ia+1],az=vertices[3*ia+2];
-      const bx=vertices[3*ib],by=vertices[3*ib+1],bz=vertices[3*ib+2];
-      const cx=vertices[3*ic],cy=vertices[3*ic+1],cz=vertices[3*ic+2];
-      markPt(ax,ay,az);markPt(bx,by,bz);markPt(cx,cy,cz);
-      markPt((ax+bx)*0.5,(ay+by)*0.5,(az+bz)*0.5);
-      markPt((bx+cx)*0.5,(by+cy)*0.5,(bz+cz)*0.5);
-      markPt((cx+ax)*0.5,(cy+ay)*0.5,(cz+az)*0.5);
-      markPt((ax+bx+cx)/3,(ay+by+cy)/3,(az+bz+cz)/3);
-    }
-  }else{
-    for(let i=0;i<vertices.length;i+=3)markPt(vertices[i],vertices[i+1],vertices[i+2]);
-  }
-  const out=new SparseField(nx,ny,nz),inv=1/step,data=new Int16Array(512);
-  for(let bz=0;bz<tz;bz++)for(let by=0;by<ty;by++)for(let bx=0;bx<tx;bx++){
-    const k=out.block(bx,by,bz);if(!mark[k])continue;
-    const x=bx*8,y=by*8,z=bz*8;
-    for(let c=0;c<8;c++)for(let b=0;b<8;b++)for(let a=0;a<8;a++){
-      const X=x+a,Y=y+b,Z=z+c,px=X*inv,py=Y*inv,pz=Z*inv;
-      let v=smoothed.sample(px,py,pz);const low=base.sample(px,py,pz),fine=raw.get(X,Y,Z);
-      const retain=Math.max(0,Math.min(1,(Math.abs(low)/4095-0.55)/0.4));
-      if(low*fine<0||Math.abs(fine)<4095)v+=retain*(fine-low);
-      data[a|((b|(c<<3))<<3)]=Math.max(-4095,Math.min(4095,Math.round(v)));
-    }
-    out.put(k,data);
-  }
-  return out;
-}
-
-class HermiteStore {
-  constructor(nx,ny,nz){
-    this.dims=[nx,ny,nz];this.cap=65536;this.mask=this.cap-1;this.size=0;
-    this.keys=new Float64Array(this.cap).fill(-1);
-    this.tVals=new Float32Array(this.cap);this.nWords=new Uint32Array(this.cap);
-  }
-  static key(axis,x,y,z){return axis*8589934592+x+2048*(y+2048*z);}
-  static hash(k){
-    const lo=k>>>0,hi=Math.floor(k/4294967296)>>>0;
-    let h=Math.imul(lo^0x9e3779b1,0x85ebca6b)^Math.imul(hi+1,0xc2b2ae35);
-    h=Math.imul(h^(h>>>15),0x27d4eb2d);return (h^(h>>>15))>>>0;
-  }
-  rehash(){
-    const oCap=this.cap,oKeys=this.keys,oT=this.tVals,oN=this.nWords;
-    this.cap*=2;this.mask=this.cap-1;
-    this.keys=new Float64Array(this.cap).fill(-1);
-    this.tVals=new Float32Array(this.cap);this.nWords=new Uint32Array(this.cap);
-    for(let i=0;i<oCap;i++)if(oKeys[i]>=0){
-      const k=oKeys[i];let slot=HermiteStore.hash(k)&this.mask;
-      while(this.keys[slot]>=0)slot=(slot+1)&this.mask;
-      this.keys[slot]=k;this.tVals[slot]=oT[i];this.nWords[slot]=oN[i];
-    }
-  }
-  put(axis,x,y,z,frac,normWord){
-    if((this.size+1)*10>=this.cap*6)this.rehash();
-    const k=HermiteStore.key(axis,x,y,z);
-    let slot=HermiteStore.hash(k)&this.mask;
-    while(this.keys[slot]>=0&&this.keys[slot]!==k)slot=(slot+1)&this.mask;
-    if(this.keys[slot]<0){this.keys[slot]=k;this.size++;this.tVals[slot]=frac;this.nWords[slot]=normWord;}
-    else if((normWord>>>24)>=(this.nWords[slot]>>>24)){this.tVals[slot]=frac;this.nWords[slot]=normWord;}
-  }
-  ingestSlab(u32){
-    for(let i=0;i<u32.length;i+=3){
-      const w0=u32[i],w1=u32[i+1],w2=u32[i+2];
-      const gx=w0&0x7fff,gy=(w0>>>15)&0x7fff,axis=w0>>>30;
-      const frac=((w1&0xffff)-1)/65534,gz=w1>>>16;
-      this.put(axis,gx,gy,gz,Math.max(0,Math.min(1,frac)),w2);
-    }
-  }
-  getSlot(axis,x,y,z){
-    const k=HermiteStore.key(axis,x,y,z);
-    let slot=HermiteStore.hash(k)&this.mask;
-    while(this.keys[slot]>=0){if(this.keys[slot]===k)return slot;slot=(slot+1)&this.mask;}
-    return -1;
-  }
-}
-function decodeOct24(code){
-  const ux=code&4095,uy=(code>>>12)&4095;
-  let x=ux/4095*2-1,y=uy/4095*2-1;
-  const z=1-Math.abs(x)-Math.abs(y);
-  if(z<0){const nx=(1-Math.abs(y))*(x>=0?1:-1),ny=(1-Math.abs(x))*(y>=0?1:-1);x=nx;y=ny;}
-  const inv=1/Math.hypot(x,y,z);
-  return [F32(x*inv),F32(y*inv),F32(z*inv)];
-}
-function lookupHermiteEdge(store,field,axis,x,y,z,sA,sB){
-  const slot=store?store.getSlot(axis,x,y,z):-1;
-  if(slot>=0){
-    const t=store.tVals[slot],n=decodeOct24(store.nWords[slot]&0xffffff);
-    const dir=sA>0?1:-1;
-    if(Number.isFinite(t)&&t>=0&&t<=1&&Number.isFinite(n[0]+n[1]+n[2])&&n[axis]*dir>=-0.25){
-      return {t,n,direct:true};
-    }
-  }
-  const t=Math.abs(sA)/(Math.abs(sA)+Math.abs(sB));
-  const gx=x+(axis===0?t:0),gy=y+(axis===1?t:0),gz=z+(axis===2?t:0);
-  const dx=field.sample(gx-0.5,gy,gz)-field.sample(gx+0.5,gy,gz);
-  const dy=field.sample(gx,gy-0.5,gz)-field.sample(gx,gy+0.5,gz);
-  const dz=field.sample(gx,gy,gz-0.5)-field.sample(gx,gy,gz+0.5);
-  const len=Math.hypot(dx,dy,dz);
-  if(len>1e-12)return {t,n:[F32(dx/len),F32(dy/len),F32(dz/len)],direct:false};
-  const n=[0,0,0];n[axis]=sA>0?1:-1;
-  return {t,n,direct:false};
-}
-
-const EDGE_CORNERS=new Uint8Array([0,1,2,3,4,5,6,7,0,2,1,3,4,6,5,7,0,4,1,5,2,6,3,7]);
-const FACE_EDGES=new Uint8Array([0,5,1,4,2,7,3,6,0,9,2,8,1,11,3,10,4,10,6,8,5,11,7,9]);
-const FACE_CORNERS=new Uint8Array([0,1,3,2,4,5,7,6,0,1,5,4,2,3,7,6,0,2,6,4,1,3,7,5]);
-const EDGE_AXIS=new Uint8Array([0,0,0,0,1,1,1,1,2,2,2,2]);
-const EDGE_START=new Uint8Array([0,2,4,6,0,1,4,5,0,1,2,3]);
-
-function packEdgeKey(u,v){return u<v?u*4294967296+v:v*4294967296+u;}
-
-class CellIndexMap {
-  constructor(expected){
-    let c=1024;while(c<expected*2)c*=2;
-    this.mask=c-1;this.keys=new Float64Array(c).fill(-1);this.vals=new Int32Array(c).fill(-1);this.count=0;
-  }
-  static encode(x,y,z){return x+2048*(y+2048*z);}
-  static hash(k){const lo=k>>>0,hi=Math.floor(k/4294967296)>>>0;let h=Math.imul(lo+1,0x9e3779b1)^Math.imul(hi+1,0x85ebca6b);h=Math.imul(h^(h>>>16),0x7feb352d);return (h^(h>>>15))>>>0;}
-  set(x,y,z,val){
-    if((this.count+1)*10>=this.keys.length*7)this.grow();
-    const k=CellIndexMap.encode(x,y,z);let slot=CellIndexMap.hash(k)&this.mask;
-    while(this.keys[slot]>=0&&this.keys[slot]!==k)slot=(slot+1)&this.mask;
-    if(this.keys[slot]<0)this.count++;
-    this.keys[slot]=k;this.vals[slot]=val;
-  }
-  get(x,y,z){
-    const k=CellIndexMap.encode(x,y,z);let slot=CellIndexMap.hash(k)&this.mask;
-    while(this.keys[slot]>=0){if(this.keys[slot]===k)return this.vals[slot];slot=(slot+1)&this.mask;}
-    return -1;
-  }
-  grow(){
-    const oK=this.keys,oV=this.vals,nCap=oK.length*2;
-    this.mask=nCap-1;this.keys=new Float64Array(nCap).fill(-1);this.vals=new Int32Array(nCap).fill(-1);
-    for(let i=0;i<oK.length;i++)if(oK[i]>=0){let s=CellIndexMap.hash(oK[i])&this.mask;while(this.keys[s]>=0)s=(s+1)&this.mask;this.keys[s]=oK[i];this.vals[s]=oV[i];}
-  }
-}
-
-let rawSparse=null,filteredSparse=null,hermiteStore=null,filterWorking=null,coarseBase=null,filterStep=1,hermiteOverflowFlag=false,hermitePending=null;
-
-function prepareHermite({optimize,fast}){
-  if(!rawSparse||hermiteOverflowFlag)return {status:'FALLBACK'};
-  if(fastMesh?.hermite&&fastMesh.optimize===optimize){
-    if(fast)return {status:'READY',reused:true,result:{vertices:fastMesh.vertices.slice(),indices:fastMesh.indices.slice(),details:{...fastMesh.details,reusedField:true,reusedTessellation:true}}};
-    hermitePending={reusedFromFast:true,optimize,fast};
-    return {status:'READY',reused:false,qefCount:0,qefData:new Float32Array(0),qefMeta:new Uint32Array(0)};
-  }
-  const [nx,ny,nz]=rawSparse.size,[tx,ty,tz]=rawSparse.tiles;
-  const cxList=[],cyList=[],czList=[];
-  const activeMap=new CellIndexMap(Math.min(262144,rawSparse.bricks.length*64+4096));
-  for(let bz=0;bz<tz;bz++)for(let by=0;by<ty;by++)for(let bx=0;bx<tx;bx++){
-    if(!rawSparse.different(bx*8,by*8,bz*8,8,1))continue;
-    const z0=bz*8,z1=Math.min(nz-1,z0+8),y0=by*8,y1=Math.min(ny-1,y0+8),x0=bx*8,x1=Math.min(nx-1,x0+8);
-    for(let z=z0;z<z1;z++)for(let y=y0;y<y1;y++)for(let x=x0;x<x1;x++){
-      let inside=0;
-      for(let c=0;c<8;c++)if(rawSparse.get(x+(c&1),y+((c>>1)&1),z+(c>>2))>0)inside++;
-      if(inside>0&&inside<8){
-        const ai=cxList.length;if(ai>1500000)return {status:'FALLBACK'};
-        activeMap.set(x,y,z,ai);cxList.push(x);cyList.push(y);czList.push(z);
-      }
-    }
-  }
-  const activeCells=cxList.length;
-  if(!activeCells)return {status:'FALLBACK'};
-  let capV=Math.max(256,activeCells*2);
-  let qefData=new Float32Array(capV*QEF_STRIDE),qefCounts=new Uint32Array(capV),qefMeta=new Uint32Array(capV*4);
-  let compClass=new Uint8Array(capV),compCell=new Uint32Array(capV),compNorms=new Float32Array(capV*3);
-  const growV=()=>{
-    const nCap=capV*2;
-    const nd=new Float32Array(nCap*QEF_STRIDE);nd.set(qefData);qefData=nd;
-    const nc=new Uint32Array(nCap);nc.set(qefCounts);qefCounts=nc;
-    const nm=new Uint32Array(nCap*4);nm.set(qefMeta);qefMeta=nm;
-    const nk=new Uint8Array(nCap);nk.set(compClass);compClass=nk;
-    const ni=new Uint32Array(nCap);ni.set(compCell);compCell=ni;
-    const nn=new Float32Array(nCap*3);nn.set(compNorms);compNorms=nn;
-    capV=nCap;
-  };
-  const edgeVertices=new Int32Array(activeCells*12).fill(-1);
-  const neighbors=new Int8Array(24),degree=new Uint8Array(12),visited=new Uint8Array(12),queue=new Uint8Array(12);
-  const edgeActive=new Uint8Array(12),edgeDirect=new Uint8Array(12),edgePoints=new Float32Array(36),edgeNormals=new Float32Array(36),clusterNormals=new Float32Array(36);
-  const corners=new Int32Array(8),localSigns=new Uint8Array(8),work=new Float32Array(64),metaU=new Uint32Array(1),metaF=new Float32Array(metaU.buffer);
-  const half=F32(pitch*0.5),cosFeature=F32(Math.cos(44*Math.PI/180));
-  metaF[0]=half;const halfBits=metaU[0];
-  metaF[0]=F32(1e-5);const cutTight=metaU[0];
-  metaF[0]=F32(0.1);const cutSmooth=metaU[0];
-  let vertexCount=0,ambiguousFaces=0,directHits=0,fallbackHits=0,hermiteEdges=0;
-  const connect=(a,b)=>{neighbors[2*a+degree[a]++]=b;neighbors[2*b+degree[b]++]=a;};
-  const gridFaceKey=(x,y,z,face)=>HermiteStore.key(face<2?2:(face<4?1:0),face===5?x+1:x,face===3?y+1:y,face===1?z+1:z);
-  const flipFaces=new Set();
-  {
-    const ambigCells=[],compId=new Int8Array(12);
-    for(let ai=0;ai<activeCells;ai++){
-      const x=cxList[ai],y=cyList[ai],z=czList[ai];
-      for(let c=0;c<8;c++)localSigns[c]=rawSparse.get(x+(c&1),y+((c>>1)&1),z+(c>>2))>0?1:0;
-      for(let face=0;face<6;face++){
-        const fc=4*face,s0=localSigns[FACE_CORNERS[fc]],s1=localSigns[FACE_CORNERS[fc+1]],s2=localSigns[FACE_CORNERS[fc+2]],s3=localSigns[FACE_CORNERS[fc+3]];
-        if(s0!==s1&&s1!==s2&&s2!==s3){ambigCells.push(ai);break;}
-      }
-    }
-    const inspectPinches=(ai)=>{
-      if(ai<0)return [];
-      const x=cxList[ai],y=cyList[ai],z=czList[ai];
-      for(let c=0;c<8;c++){const v=rawSparse.get(x+(c&1),y+((c>>1)&1),z+(c>>2));corners[c]=v;localSigns[c]=v>0?1:0;}
-      degree.fill(0);neighbors.fill(-1);edgeActive.fill(0);compId.fill(-1);
-      for(let e=0;e<12;e++){if(localSigns[EDGE_CORNERS[2*e]]!==localSigns[EDGE_CORNERS[2*e+1]])edgeActive[e]=1;}
-      const ambF=[];
-      for(let face=0;face<6;face++){
-        let count=0,first=-1,second=-1;const fc=4*face;
-        for(let k=0;k<4;k++){const e=FACE_EDGES[fc+k];if(edgeActive[e]){if(count===0)first=e;else second=e;count++;}}
-        if(count===2)connect(first,second);
-        else if(count===4){
-          ambF.push(face);
-          let sum=0;for(let k=0;k<4;k++)sum+=corners[FACE_CORNERS[fc+k]];
-          let same=(sum>0)===(localSigns[FACE_CORNERS[fc]]!==0);
-          if(flipFaces.has(gridFaceKey(x,y,z,face)))same=!same;
-          const e0=FACE_EDGES[fc],e1=FACE_EDGES[fc+1],e2=FACE_EDGES[fc+2],e3=FACE_EDGES[fc+3];
-          if(same){connect(e0,e1);connect(e2,e3);}else{connect(e3,e0);connect(e1,e2);}
-        }
-      }
-      let cid=0;
-      for(let seed=0;seed<12;seed++)if(edgeActive[seed]&&compId[seed]<0){
-        let h=0,t=1;queue[0]=seed;compId[seed]=cid;
-        while(h<t){
-          const e=queue[h++];if(degree[e]!==2)return null;
-          for(let k=0;k<2;k++){const nb=neighbors[2*e+k];if(compId[nb]<0){compId[nb]=cid;queue[t++]=nb;}}
-        }
-        cid++;
-      }
-      const pinched=[];
-      for(const f of ambF){const fc=4*f;if(compId[FACE_EDGES[fc]]===compId[FACE_EDGES[fc+2]])pinched.push(f);}
-      return pinched;
-    };
-    const nbOff=[[0,0,-1],[0,0,1],[0,-1,0],[0,1,0],[-1,0,0],[1,0,0]];
-    for(const ai of ambigCells){
-      const pinches=inspectPinches(ai);if(!pinches||!pinches.length)continue;
-      const x=cxList[ai],y=cyList[ai],z=czList[ai];
-      for(const f of pinches){
-        const fk=gridFaceKey(x,y,z,f),nb=activeMap.get(x+nbOff[f][0],y+nbOff[f][1],z+nbOff[f][2]);
-        const before=inspectPinches(ai)?.length+(nb>=0?(inspectPinches(nb)?.length||0):0);
-        if(flipFaces.has(fk))flipFaces.delete(fk);else flipFaces.add(fk);
-        const pSelf=inspectPinches(ai),pNb=nb>=0?inspectPinches(nb):[];
-        if(!pSelf||!pNb||(pSelf.length+pNb.length)>=before){
-          if(flipFaces.has(fk))flipFaces.delete(fk);else flipFaces.add(fk);
-        }
-      }
-    }
-  }
-  for(let ai=0;ai<activeCells;ai++){
-    const x=cxList[ai],y=cyList[ai],z=czList[ai];
-    const cx=F32(origin[0]+(x+0.5)*pitch),cy=F32(origin[1]+(y+0.5)*pitch),cz=F32(origin[2]+(z+0.5)*pitch);
-    for(let c=0;c<8;c++){const v=rawSparse.get(x+(c&1),y+((c>>1)&1),z+(c>>2));corners[c]=v;localSigns[c]=v>0?1:0;}
-    degree.fill(0);visited.fill(0);neighbors.fill(-1);edgeActive.fill(0);
-    for(let e=0;e<12;e++){
-      const a=EDGE_CORNERS[2*e],b=EDGE_CORNERS[2*e+1];if(localSigns[a]===localSigns[b])continue;
-      const axis=EDGE_AXIS[e],st=EDGE_START[e],ex=x+(st&1),ey=y+((st>>1)&1),ez=z+(st>>2);
-      const hit=lookupHermiteEdge(hermiteStore,rawSparse,axis,ex,ey,ez,corners[a],corners[b]);
-      edgeActive[e]=1;edgeDirect[e]=hit.direct?1:0;hermiteEdges++;if(hit.direct)directHits++;else fallbackHits++;
-      edgePoints[3*e]=F32(origin[0]+(ex+(axis===0?hit.t:0))*pitch);
-      edgePoints[3*e+1]=F32(origin[1]+(ey+(axis===1?hit.t:0))*pitch);
-      edgePoints[3*e+2]=F32(origin[2]+(ez+(axis===2?hit.t:0))*pitch);
-      edgeNormals[3*e]=hit.n[0];edgeNormals[3*e+1]=hit.n[1];edgeNormals[3*e+2]=hit.n[2];
-    }
-    for(let face=0;face<6;face++){
-      let count=0,first=-1,second=-1;const fc=4*face;
-      for(let k=0;k<4;k++){const e=FACE_EDGES[fc+k];if(edgeActive[e]){if(count===0)first=e;else second=e;count++;}}
-      if(count===2)connect(first,second);
-      else if(count===4){
-        ambiguousFaces++;
-        let sum=0;for(let k=0;k<4;k++)sum+=corners[FACE_CORNERS[fc+k]];
-        let same=(sum>0)===(localSigns[FACE_CORNERS[fc]]!==0);
-        if(flipFaces.has(gridFaceKey(x,y,z,face)))same=!same;
-        const e0=FACE_EDGES[fc],e1=FACE_EDGES[fc+1],e2=FACE_EDGES[fc+2],e3=FACE_EDGES[fc+3];
-        if(same){connect(e0,e1);connect(e2,e3);}else{connect(e3,e0);connect(e1,e2);}
-      }
-    }
-    for(let seed=0;seed<12;seed++)if(edgeActive[seed]&&!visited[seed]){
-      if(vertexCount>=capV)growV();
-      let head=0,tail=1,clusters=0,snx=0,sny=0,snz=0,hasFb=false;
-      queue[0]=seed;visited[seed]=1;qefReset(qefData,qefCounts,vertexCount,cx,cy,cz);
-      while(head<tail){
-        const e=queue[head++];
-        if(degree[e]!==2)return {status:'FALLBACK'};
-        if(!edgeDirect[e])hasFb=true;
-        const nx0=edgeNormals[3*e],ny0=edgeNormals[3*e+1],nz0=edgeNormals[3*e+2];
-        qefAddPlane(qefData,qefCounts,vertexCount,edgePoints[3*e],edgePoints[3*e+1],edgePoints[3*e+2],nx0,ny0,nz0,work);
-        snx+=nx0;sny+=ny0;snz+=nz0;
-        let match=false;
-        for(let k=0;k<clusters;k++)if(F32(F32(nx0*clusterNormals[3*k])+F32(ny0*clusterNormals[3*k+1])+F32(nz0*clusterNormals[3*k+2]))>=cosFeature){match=true;break;}
-        if(!match&&clusters<12){clusterNormals[3*clusters]=nx0;clusterNormals[3*clusters+1]=ny0;clusterNormals[3*clusters+2]=nz0;clusters++;}
-        edgeVertices[12*ai+e]=vertexCount;
-        for(let k=0;k<2;k++){const nb=neighbors[2*e+k];if(!visited[nb]){visited[nb]=1;queue[tail++]=nb;}}
-      }
-      const cls=clusters>=3?0:clusters===2?1:2;
-      compClass[vertexCount]=cls;compCell[vertexCount]=ai;
-      const nLen=Math.hypot(snx,sny,snz)||1;
-      compNorms[3*vertexCount]=snx/nLen;compNorms[3*vertexCount+1]=sny/nLen;compNorms[3*vertexCount+2]=snz/nLen;
-      const mb=4*vertexCount;
-      qefMeta[mb]=qefCounts[vertexCount];qefMeta[mb+1]=halfBits;qefMeta[mb+2]=(clusters>=2&&!hasFb)?cutTight:cutSmooth;qefMeta[mb+3]=cls;
-      vertexCount++;
-    }
-  }
-  const sendData=qefData.slice(0,vertexCount*QEF_STRIDE),sendMeta=qefMeta.slice(0,vertexCount*4);
-  hermitePending = {
-    cxList,
-    cyList,
-    czList,
-    activeMap,
-    activeCells,
-    edgeVertices,
-    qefData: sendData,
-    qefCounts: qefCounts.slice(0, vertexCount),
-    compClass: compClass.slice(0, vertexCount),
-    compCell: compCell.slice(0, vertexCount),
-    compNorms: compNorms.slice(0, vertexCount * 3),
-    vertexCount,
-    ambiguousFaces,
-    hermiteEdges,
-    directHits,
-    fallbackHits,
-    optimize,
-    fast
-  };
-  return {status:'READY',reused:false,qefCount:vertexCount,qefData:sendData.slice(),qefMeta:sendMeta};
-}
-
-function collectLeafEdges(pending){
-  const {cxList,cyList,czList,activeMap,activeCells,edgeVertices}=pending;
-  const quads=new Int32Array(activeCells*12*4),edgeNormals=new Float32Array(activeCells*12*3);
-  let qCount=0;
-  const get=(x,y,z,e)=>{const ai=activeMap.get(x,y,z);return ai<0?-1:edgeVertices[12*ai+e];};
-  for(let ai=0;ai<activeCells;ai++){
-    const x=cxList[ai],y=cyList[ai],z=czList[ai];
-    for(const axis of [0,1,2]){
-      const dx=axis===0?1:0,dy=axis===1?1:0,dz=axis===2?1:0;
-      const sA=rawSparse.get(x,y,z)>0,sB=rawSparse.get(x+dx,y+dy,z+dz)>0;
-      if(sA===sB)continue;
-      let i0,i1,i2,i3;
-      if(axis===0){i0=get(x,y-1,z-1,3);i1=get(x,y,z-1,2);i2=get(x,y,z,0);i3=get(x,y-1,z,1);}
-      else if(axis===1){i0=get(x-1,y,z-1,7);i1=get(x-1,y,z,5);i2=get(x,y,z,4);i3=get(x,y,z-1,6);}
-      else{i0=get(x-1,y-1,z,11);i1=get(x,y-1,z,10);i2=get(x,y,z,8);i3=get(x-1,y,z,9);}
-      if(i0<0||i1<0||i2<0||i3<0)return null;
-      if(!sA){const t=i1;i1=i3;i3=t;}
-      const qb=qCount*4;quads[qb]=i0;quads[qb+1]=i1;quads[qb+2]=i2;quads[qb+3]=i3;
-      const hit=lookupHermiteEdge(hermiteStore,rawSparse,axis,x,y,z,sA?1:-1,sB?1:-1);
-      edgeNormals.set(hit.n,qCount*3);qCount++;
-    }
-  }
-  return {quads:quads.subarray(0,qCount*4),edgeNormals:edgeNormals.subarray(0,qCount*3),qCount};
-}
-
-function clusterOctreeMDC(pending,solved,optimize,allowOctree=true){
-  const {cxList,cyList,czList,compClass,compCell,compNorms,qefData,qefCounts,vertexCount}=pending;
-  const leaf=collectLeafEdges(pending);if(!leaf)return null;
-  const {quads,edgeNormals,qCount}=leaf;
-  const positions=new Float32Array(vertexCount*3);
-  for(let v=0;v<vertexCount;v++){
-    const px=qefData[v*QEF_STRIDE+13],py=qefData[v*QEF_STRIDE+14],pz=qefData[v*QEF_STRIDE+15];
-    positions[3*v]=px+solved[8*v];positions[3*v+1]=py+solved[8*v+1];positions[3*v+2]=pz+solved[8*v+2];
-  }
-  const rep=Int32Array.from({length:vertexCount},(_,i)=>i);
-  const findRep=x=>{while(rep[x]!==x){rep[x]=rep[rep[x]];x=rep[x];}return x;};
-  const members=Array.from({length:vertexCount},(_,i)=>[i]);
-  const classes=new Uint8Array(compClass),curQefData=new Float32Array(qefData),curQefCounts=new Uint32Array(qefCounts);
-  const curNorms=new Float32Array(compNorms),curPos=new Float32Array(positions);
-  let merges=0,maxLevelUsed=0;
-  if(allowOctree){
-    const cosLim=optimize>0?Math.cos((4+10*(optimize/100))*Math.PI/180):Math.cos(1.5*Math.PI/180);
-    const rmsTol=optimize>0?pitch*Math.max(0.008,0.001+0.02*(optimize/100)):pitch*0.008;
-    const vQuadsOffsets=new Uint32Array(vertexCount+1);
-    for(let q=0;q<qCount;q++)for(let k=0;k<4;k++)vQuadsOffsets[quads[4*q+k]+1]++;
-    for(let v=0;v<vertexCount;v++)vQuadsOffsets[v+1]+=vQuadsOffsets[v];
-    const vQuads=new Uint32Array(vQuadsOffsets[vertexCount]),qCursor=new Uint32Array(vQuadsOffsets);
-    for(let q=0;q<qCount;q++)for(let k=0;k<4;k++)vQuads[qCursor[quads[4*q+k]]++]=q;
-    const work=new Float32Array(64),sol=new Float32Array(8),scratchQef=new Float32Array(QEF_STRIDE),scratchCount=new Uint32Array(1);
-    const inGroup=new Uint8Array(vertexCount);
-    for(let level=1;level<=3;level++){
-      const blocks=new Map(),halfParent=F32(pitch*0.5*(1<<level));
-      for(let v=0;v<vertexCount;v++)if(rep[v]===v&&classes[v]===2){
-        const ai=compCell[v],key=CellIndexMap.encode(cxList[ai]>>level,cyList[ai]>>level,czList[ai]>>level);
-        let list=blocks.get(key);if(!list){list=[];blocks.set(key,list);}list.push(v);
-      }
-      let levelMerges=0;
-      for(const [bKey,verts] of blocks){
-        if(verts.length<2)continue;
-        for(const v of verts)inGroup[v]=1;
-        // Partition into connected components inside the block using current quads.
-        const visited=new Set();
-        for(const seed of verts){
-          if(visited.has(seed))continue;
-          const group=[seed];visited.add(seed);
-          for(let h=0;h<group.length;h++){
-            const v=group[h];
-            for(const m of members[v])for(let i=vQuadsOffsets[m];i<vQuadsOffsets[m+1];i++){
-              const q=vQuads[i];
-              for(let k=0;k<4;k++){
-                const w=findRep(quads[4*q+k]);
-                if(inGroup[w]&&!visited.has(w)){visited.add(w);group.push(w);}
-              }
-            }
-          }
-          if(group.length<2)continue;
-          let anX=0,anY=0,anZ=0;
-          for(const v of group){anX+=curNorms[3*v];anY+=curNorms[3*v+1];anZ+=curNorms[3*v+2];}
-          const anLen=Math.hypot(anX,anY,anZ);if(anLen<1e-8)continue;
-          anX/=anLen;anY/=anLen;anZ/=anLen;
-          if(group.some(v=>curNorms[3*v]*anX+curNorms[3*v+1]*anY+curNorms[3*v+2]*anZ<cosLim))continue;
-          // Verify boundary link of star(G) is one single simple cycle (chi === 1 disk collapse).
-          const gSet=new Set(group),outerEdges=new Map();
-          const incQ=new Set();
-          for(const v of group)for(const m of members[v])for(let i=vQuadsOffsets[m];i<vQuadsOffsets[m+1];i++)incQ.add(vQuads[i]);
-          let validDisk=true;
-          for(const q of incQ){
-            const r=[findRep(quads[4*q]),findRep(quads[4*q+1]),findRep(quads[4*q+2]),findRep(quads[4*q+3])];
-            const ring=[];for(let k=0;k<4;k++)if(r[k]!==r[(k+1)&3])ring.push(r[k]);
-            if(ring.length>1&&ring[0]===ring[ring.length-1])ring.pop();
-            if(ring.length<3)continue;
-            for(let k=0;k<ring.length;k++){
-              const a=ring[k],b=ring[(k+1)%ring.length];
-              if(!gSet.has(a)&&!gSet.has(b)){
-                outerEdges.set(a,(outerEdges.get(a)||0)+1);
-                outerEdges.set(b,(outerEdges.get(b)||0)+1);
-              }
-            }
-          }
-          if(outerEdges.size<3)continue;
-          for(const deg of outerEdges.values())if(deg!==2){validDisk=false;break;}
-          if(!validDisk)continue;
-          // Trace outer boundary cycle count === 1.
-          const adjB=new Map();
-          for(const q of incQ){
-            const r=[findRep(quads[4*q]),findRep(quads[4*q+1]),findRep(quads[4*q+2]),findRep(quads[4*q+3])];
-            const ring=[];for(let k=0;k<4;k++)if(r[k]!==r[(k+1)&3])ring.push(r[k]);
-            if(ring.length>1&&ring[0]===ring[ring.length-1])ring.pop();
-            if(ring.length<3)continue;
-            for(let k=0;k<ring.length;k++){
-              const a=ring[k],b=ring[(k+1)%ring.length];
-              if(!gSet.has(a)&&!gSet.has(b)){
-                if(!adjB.has(a))adjB.set(a,[]);if(!adjB.has(b))adjB.set(b,[]);
-                adjB.get(a).push(b);adjB.get(b).push(a);
-              }
-            }
-          }
-          const firstB=adjB.keys().next().value,seenB=new Set([firstB]),stkB=[firstB];
-          while(stkB.length)for(const w of adjB.get(stkB.pop()))if(!seenB.has(w)){seenB.add(w);stkB.push(w);}
-          if(seenB.size!==adjB.size)continue;
-          // Merge QEFs centered at block midpoint.
-          const ai0=compCell[group[0]],step=1<<level;
-          const bx=(cxList[ai0]>>level)*step,by=(cyList[ai0]>>level)*step,bz=(czList[ai0]>>level)*step;
-          const mcx=F32(origin[0]+(bx+step*0.5)*pitch),mcy=F32(origin[1]+(by+step*0.5)*pitch),mcz=F32(origin[2]+(bz+step*0.5)*pitch);
-          qefReset(scratchQef,scratchCount,0,mcx,mcy,mcz);
-          for(const v of group)qefMerge(scratchQef,scratchCount,0,curQefData,curQefCounts,v,work);
-          const rk=qefSolveBoundedCPU(scratchQef,scratchCount,0,halfParent,sol,work,F32(0.1));
-          if(rk<0||!(sol[4]<=rmsTol))continue;
-          const mx=F32(mcx+sol[0]),my=F32(mcy+sol[1]),mz=F32(mcz+sol[2]);
-          let gx0=1e30,gx1=-1e30,gy0=1e30,gy1=-1e30,gz0=1e30,gz1=-1e30;
-          for(const v of group){const vx=curPos[3*v],vy=curPos[3*v+1],vz=curPos[3*v+2];if(vx<gx0)gx0=vx;if(vx>gx1)gx1=vx;if(vy<gy0)gy0=vy;if(vy>gy1)gy1=vy;if(vz<gz0)gz0=vz;if(vz>gz1)gz1=vz;}
-          const padB=0.05*pitch;
-          if(mx<gx0-padB||mx>gx1+padB||my<gy0-padB||my>gy1+padB||mz<gz0-padB||mz>gz1+padB)continue;
-          if(group.some(v=>Math.abs((curPos[3*v]-mx)*anX+(curPos[3*v+1]-my)*anY+(curPos[3*v+2]-mz)*anZ)>rmsTol))continue;
-          let flipQ=false;
-          const ptOf=u=>u<0?[mx,my,mz]:[curPos[3*u],curPos[3*u+1],curPos[3*u+2]];
-          const triDot = (pa, pb, pc, nx, ny, nz) => ((pb[1] - pa[1]) * (pc[2] - pa[2]) - (pb[2] - pa[2]) * (pc[1] - pa[1])) * nx +
-            ((pb[2] - pa[2]) * (pc[0] - pa[0]) - (pb[0] - pa[0]) * (pc[2] - pa[2])) * ny +
-            ((pb[0] - pa[0]) * (pc[1] - pa[1]) - (pb[1] - pa[1]) * (pc[0] - pa[0])) * nz;
-          const minA=1e-6*pitch*pitch;
-          for(const q of incQ){
-            const r=[findRep(quads[4*q]),findRep(quads[4*q+1]),findRep(quads[4*q+2]),findRep(quads[4*q+3])].map(u=>gSet.has(u)?-1:u);
-            const rng=[];for(let k=0;k<4;k++)if(r[k]!==r[(k+1)&3])rng.push(r[k]);
-            if(rng.length>1&&rng[0]===rng[rng.length-1])rng.pop();
-            if(rng.length<3)continue;
-            const nx=edgeNormals[3*q],ny=edgeNormals[3*q+1],nz=edgeNormals[3*q+2];
-            if(rng.length===3){
-              if(!(triDot(ptOf(rng[0]),ptOf(rng[1]),ptOf(rng[2]),nx,ny,nz)>minA)){flipQ=true;break;}
-            }else if(rng.length===4){
-              const p0=ptOf(rng[0]),p1=ptOf(rng[1]),p2=ptOf(rng[2]),p3=ptOf(rng[3]);
-              const ok02=triDot(p0,p1,p2,nx,ny,nz)>minA&&triDot(p0,p2,p3,nx,ny,nz)>minA;
-              const ok13=triDot(p0,p1,p3,nx,ny,nz)>minA&&triDot(p1,p2,p3,nx,ny,nz)>minA;
-              if(!ok02&&!ok13){flipQ=true;break;}
-            }
-          }
-          if(flipQ)continue;
-          const keepId=group[0];
-          curPos[3*keepId]=mx;curPos[3*keepId+1]=my;curPos[3*keepId+2]=mz;
-          curNorms[3*keepId]=anX;curNorms[3*keepId+1]=anY;curNorms[3*keepId+2]=anZ;
-          curQefData.set(scratchQef,keepId*QEF_STRIDE);curQefCounts[keepId]=scratchCount[0];
-          for(const v of group)if(v!==keepId){
-            rep[v]=keepId;
-            const mv=members[v];
-            for(let mi=0;mi<mv.length;mi++)members[keepId].push(mv[mi]);
-            members[v]=null;
-          }
-          levelMerges++;merges++;maxLevelUsed=level;
-        }
-        for(const v of verts)inGroup[v]=0;
-      }
-      if(!levelMerges)break;
-    }
-    for(let i=0;i<vertexCount;i++)rep[i]=findRep(i);
-  }
-  const remap=new Int32Array(vertexCount).fill(-1),outPos=[],outCls=[];
-  const getV=v=>{const r=rep[v];if(remap[r]<0){remap[r]=outPos.length/3;outPos.push(curPos[3*r],curPos[3*r+1],curPos[3*r+2]);outCls.push(classes[r]);}return remap[r];};
-  const rKind=new Uint8Array(qCount),rVerts=new Uint32Array(qCount*4);
-  let rCount=0;
-  const ring=[];
-  for(let q=0;q<qCount;q++){
-    const r0=rep[quads[4*q]],r1=rep[quads[4*q+1]],r2=rep[quads[4*q+2]],r3=rep[quads[4*q+3]];
-    ring.length=0;
-    for(const r of [r0,r1,r2,r3])if(!ring.length||ring[ring.length-1]!==r)ring.push(r);
-    if(ring.length>1&&ring[0]===ring[ring.length-1])ring.pop();
-    if(ring.length===3){
-      rKind[q]=3;const b=q*4;rVerts[b]=getV(ring[0]);rVerts[b+1]=getV(ring[1]);rVerts[b+2]=getV(ring[2]);rCount++;
-    }else if(ring.length===4){
-      rKind[q]=4;const b=q*4;rVerts[b]=getV(ring[0]);rVerts[b+1]=getV(ring[1]);rVerts[b+2]=getV(ring[2]);rVerts[b+3]=getV(ring[3]);rCount++;
-    }
-  }
-  let eCap=1024;while(eCap<qCount*8)eCap*=2;
-  const eMask=eCap-1,eKeys=new Float64Array(eCap).fill(-1);
-  const edgeHas=(u,v)=>{const k=packEdgeKey(u,v);let s=CellIndexMap.hash(k)&eMask;while(eKeys[s]>=0){if(eKeys[s]===k)return true;s=(s+1)&eMask;}return false;};
-  const edgeAdd=(u,v)=>{const k=packEdgeKey(u,v);let s=CellIndexMap.hash(k)&eMask;while(eKeys[s]>=0&&eKeys[s]!==k)s=(s+1)&eMask;eKeys[s]=k;};
-  for(let q=0;q<qCount;q++){
-    const k=rKind[q];if(!k)continue;
-    const b=q*4;
-    for(let j=0;j<k;j++)edgeAdd(rVerts[b+j],rVerts[b+((j+1)%k)]);
-  }
-  const indices=[];
-  const crossDot=(a,b,c,nx,ny,nz)=>{
-    const ax=outPos[3*a],ay=outPos[3*a+1],az=outPos[3*a+2];
-    const ux=outPos[3*b]-ax,uy=outPos[3*b+1]-ay,uz=outPos[3*b+2]-az;
-    const vx=outPos[3*c]-ax,vy=outPos[3*c+1]-ay,vz=outPos[3*c+2]-az;
-    return (uy*vz-uz*vy)*nx+(uz*vx-ux*vz)*ny+(ux*vy-uy*vx)*nz;
-  };
-  const area2=(a,b,c)=>{
-    const ax=outPos[3*a],ay=outPos[3*a+1],az=outPos[3*a+2];
-    const ux=outPos[3*b]-ax,uy=outPos[3*b+1]-ay,uz=outPos[3*b+2]-az;
-    const vx=outPos[3*c]-ax,vy=outPos[3*c+1]-ay,vz=outPos[3*c+2]-az;
-    const cx=uy*vz-uz*vy,cy=uz*vx-ux*vz,cz=ux*vy-uy*vx;return cx*cx+cy*cy+cz*cz;
-  };
-  for(let q=0;q<qCount;q++){
-    const k=rKind[q];if(!k)continue;
-    const b=q*4,va=rVerts[b],vb=rVerts[b+1],vc=rVerts[b+2];
-    if(k===3){indices.push(va,vb,vc);continue;}
-    const vd=rVerts[b+3];
-    if(va===vc||vb===vd)continue;
-    const has02=edgeHas(va,vc),has13=edgeHas(vb,vd);
-    if(has02&&has13){
-      const vm=outPos.length/3;
-      outPos.push(F32((outPos[3 * va] + outPos[3 * vb] + outPos[3 * vc] + outPos[3 * vd]) * 0.25),
-        F32((outPos[3 * va + 1] + outPos[3 * vb + 1] + outPos[3 * vc + 1] + outPos[3 * vd + 1]) * 0.25),
-        F32((outPos[3 * va + 2] + outPos[3 * vb + 2] + outPos[3 * vc + 2] + outPos[3 * vd + 2]) * 0.25)
-      );
-      outCls.push(2);
-      indices.push(va,vb,vm,vb,vc,vm,vc,vd,vm,vd,va,vm);
-      continue;
-    }
-    let use02;
-    if(has02)use02=false;
-    else if(has13)use02=true;
-    else{
-      const nx=edgeNormals[3*q],ny=edgeNormals[3*q+1],nz=edgeNormals[3*q+2];
-      const s02=Math.min(crossDot(va,vb,vc,nx,ny,nz),crossDot(va,vc,vd,nx,ny,nz));
-      const s13=Math.min(crossDot(va,vb,vd,nx,ny,nz),crossDot(vb,vc,vd,nx,ny,nz));
-      const a02=Math.min(area2(va,vb,vc),area2(va,vc,vd)),a13=Math.min(area2(va,vb,vd),area2(vb,vc,vd));
-      use02=(!(a02>0)&&(a13>0))?false:((!(a13>0)&&(a02>0))?true:(s02>=s13));
-    }
-    if(use02){edgeAdd(va,vc);indices.push(va,vb,vc,va,vc,vd);}
-    else{edgeAdd(vb,vd);indices.push(va,vb,vd,vb,vc,vd);}
-  }
-  return {positions:new Float32Array(outPos),indices:new Uint32Array(indices),vertexClass:new Uint8Array(outCls),merges,maxLevelUsed};
-}
-
-function validateManifoldFast(positions,indices,allowDegenerate=false){
-  const nv=positions.length/3,nt=indices.length/3;
-  if(!nt||nv<4)return {valid:false,reason:'empty'};
-  for(let i=0;i<positions.length;i++)if(!Number.isFinite(positions[i]))return {valid:false,reason:'nonfinite'};
-  let cap=1024;while(cap<nt*6)cap*=2;
-  const mask=cap-1,keys=new Float64Array(cap).fill(-1),counts=new Uint8Array(cap),orients=new Int8Array(cap),firstC=new Uint32Array(cap);
-  const mate=new Uint32Array(nt*3),nextC=c=>c%3===2?c-2:c+1;
-  let rx=positions[0],ry=positions[1],rz=positions[2],sixVol=0,degenerateTriangles=0;
-  for(let f=0;f<nt;f++){
-    const a=indices[3*f],b=indices[3*f+1],c=indices[3*f+2];
-    if(a>=nv||b>=nv||c>=nv||a===b||b===c||c===a)return {valid:false,reason:'degenerate-index'};
-    const p=3*a,q=3*b,r=3*c;
-    const ux=positions[q]-positions[p],uy=positions[q+1]-positions[p+1],uz=positions[q+2]-positions[p+2];
-    const vx=positions[r]-positions[p],vy=positions[r+1]-positions[p+1],vz=positions[r+2]-positions[p+2];
-    const nx=uy*vz-uz*vy,ny=uz*vx-ux*vz,nz=ux*vy-uy*vx;
-    if(!(nx*nx+ny*ny+nz*nz>0))degenerateTriangles++;
-    sixVol+=(positions[p]-rx)*nx+(positions[p+1]-ry)*ny+(positions[p+2]-rz)*nz;
-    const vs=[a,b,c];
-    for(let j=0;j<3;j++){
-      const corner=3*f+j,u=vs[j],v=vs[(j+1)%3],k=packEdgeKey(u,v);
-      let h=CellIndexMap.hash(k)&mask;
-      while(keys[h]>=0&&keys[h]!==k)h=(h+1)&mask;
-      if(keys[h]<0){keys[h]=k;firstC[h]=corner;}
-      else if(counts[h]===1){const p0=firstC[h];mate[p0]=corner+1;mate[corner]=p0+1;}
-      counts[h]++;orients[h]+=(u<v?1:-1);
-    }
-  }
-  let boundaryEdges=0,nonManifoldEdges=0,inconsistentWindingEdges=0,badVertexLinks=0;
-  for(let i=0;i<cap;i++)if(keys[i]>=0){
-    if(counts[i]===1)boundaryEdges++;
-    else if(counts[i]!==2)nonManifoldEdges++;
-    else if(orients[i]!==0)inconsistentWindingEdges++;
-  }
-  if(!boundaryEdges&&!nonManifoldEdges&&!inconsistentWindingEdges){
-    const seen=new Uint8Array(nt*3),fan=new Uint8Array(nv);
-    for(let i=0;i<nt*3;i++)if(!seen[i]){
-      const v=indices[i];if(fan[v]){badVertexLinks++;break;}fan[v]=1;
-      let c=i;do{seen[c]=1;c=nextC(mate[c]-1);}while(!seen[c]);
-    }
-  }
-  if((!allowDegenerate&&degenerateTriangles)||boundaryEdges||nonManifoldEdges||inconsistentWindingEdges||badVertexLinks||!(sixVol>0))
-    return {valid:false,degenerateTriangles,boundaryEdges,nonManifoldEdges,inconsistentWindingEdges,badVertexLinks,signedVolume:sixVol/6};
-  return {valid:true,watertight:true,degenerateTriangles,boundaryEdges:0,nonManifoldEdges:0,inconsistentWindingEdges:0,badVertexLinks:0,signedVolume:sixVol/6};
-}
-
-function repairTinyEdgesFast(mesh,tol,maxCollapses=4000,degenTol=0){
-  const p=mesh.positions,nt=mesh.indices.length/3,nv=p.length/3;
-  const shortA=[],shortB=[],shortD=[],seenShort=new Set();
-  const pushEdge=(u,v,d)=>{
-    const lo=Math.min(u,v),hi=Math.max(u,v),k=packEdgeKey(lo,hi);
-    if(!seenShort.has(k)){seenShort.add(k);shortA.push(lo);shortB.push(hi);shortD.push(d);}
-  };
-  for(let f=0;f<nt;f++){
-    const ia=mesh.indices[3*f],ib=mesh.indices[3*f+1],ic=mesh.indices[3*f+2];
-    let triDegen=false;
-    if(degenTol>tol){
-      const ax=p[3*ia],ay=p[3*ia+1],az=p[3*ia+2];
-      const ux=p[3*ib]-ax,uy=p[3*ib+1]-ay,uz=p[3*ib+2]-az;
-      const vx=p[3*ic]-ax,vy=p[3*ic+1]-ay,vz=p[3*ic+2]-az;
-      const nx=uy*vz-uz*vy,ny=uz*vx-ux*vz,nz=ux*vy-uy*vx;
-      triDegen=!(nx*nx+ny*ny+nz*nz>0);
-    }
-    const lim=triDegen?degenTol:tol;
-    const vs=[ia,ib,ic];
-    for(let j=0;j<3;j++){
-      const u=vs[j],v=vs[(j+1)%3];
-      const d=Math.hypot(p[3*u]-p[3*v],p[3*u+1]-p[3*v+1],p[3*u+2]-p[3*v+2]);
-      if(d<=lim)pushEdge(u,v,d);
-    }
-  }
-  if(!shortA.length)return {positions:p,indices:mesh.indices,vertexClass:mesh.vertexClass||new Uint8Array(nv).fill(2),collapsed:0};
-  const order=Int32Array.from({length:shortA.length},(_,i)=>i).sort((i,j)=>shortD[i]-shortD[j]);
-  const indices=new Uint32Array(mesh.indices),classes=mesh.vertexClass?new Uint8Array(mesh.vertexClass):new Uint8Array(nv).fill(2);
-  const alive=new Uint8Array(nt).fill(1),rep=Int32Array.from({length:nv},(_,i)=>i);
-  const vFaces=Array.from({length:nv},()=>[]);
-  for(let f=0;f<nt;f++){vFaces[indices[3*f]].push(f);vFaces[indices[3*f+1]].push(f);vFaces[indices[3*f+2]].push(f);}
-  const findRep=x=>{while(rep[x]!==x){rep[x]=rep[rep[x]];x=rep[x];}return x;};
-  const triNormal=(idxA,idxB,idxC)=>{
-    const ax=p[3*idxA],ay=p[3*idxA+1],az=p[3*idxA+2];
-    const ux=p[3*idxB]-ax,uy=p[3*idxB+1]-ay,uz=p[3*idxB+2]-az;
-    const vx=p[3*idxC]-ax,vy=p[3*idxC+1]-ay,vz=p[3*idxC+2]-az;
-    return [uy*vz-uz*vy,uz*vx-ux*vz,ux*vy-uy*vx];
-  };
-  let collapsed=0;
-  for(let oi=0;oi<order.length&&collapsed<maxCollapses;oi++){
-    const idx=order[oi];
-    let a=findRep(shortA[idx]),b=findRep(shortB[idx]);
-    if(a===b)continue;
-    if(classes[b]<classes[a]){const t=a;a=b;b=t;}
-    const d=Math.hypot(p[3*a]-p[3*b],p[3*a+1]-p[3*b+1],p[3*a+2]-p[3*b+2]);
-    if(d>tol&&!(degenTol>tol&&d<=degenTol))continue;
-    const fA=vFaces[a],fB=vFaces[b],opp=[],nbrA=new Set(),nbrB=new Set(),linksA=new Set();
-    let shared=0,badFace=false,sharedDegen=false;
-    for(let i=0;i<fA.length;i++){
-      const f=fA[i];if(!alive[f])continue;
-      const x=indices[3*f],y=indices[3*f+1],z=indices[3*f+2];
-      const o=[x,y,z].filter(v=>v!==a);if(o.length!==2){badFace=true;break;}
-      nbrA.add(o[0]);nbrA.add(o[1]);linksA.add(packEdgeKey(o[0],o[1]));
-      if(o[0]===b||o[1]===b){
-        shared++;opp.push(o[0]===b?o[1]:o[0]);
-        const nf=triNormal(x,y,z);if(!(nf[0]*nf[0]+nf[1]*nf[1]+nf[2]*nf[2]>0))sharedDegen=true;
-      }
-    }
-    if(badFace||shared!==2||opp[0]===opp[1])continue;
-    if(!(d<=tol||(sharedDegen&&d<=degenTol)))continue;
-    let badLink=false;
-    for(let i=0;i<fB.length;i++){
-      const f=fB[i];if(!alive[f])continue;
-      const x=indices[3*f],y=indices[3*f+1],z=indices[3*f+2];
-      const o=[x,y,z].filter(v=>v!==b);if(o.length!==2){badLink=true;break;}
-      nbrB.add(o[0]);nbrB.add(o[1]);
-      if(linksA.has(packEdgeKey(o[0],o[1]))){badLink=true;break;}
-    }
-    if(badLink)continue;
-    let commonCnt=0;
-    for(const v of nbrA)if(v!==b&&nbrB.has(v))commonCnt++;
-    if(commonCnt!==2||!nbrB.has(opp[0])||!nbrB.has(opp[1]))continue;
-    const canCollapse=(dst,src)=>{
-      if(!sharedDegen&&classes[src]===0&&d>1e-5)return false;
-      const faces=vFaces[src];
-      for(let i=0;i<faces.length;i++){
-        const f=faces[i];if(!alive[f])continue;
-        const oa=indices[3*f],ob=indices[3*f+1],oc=indices[3*f+2];
-        const x=oa===src?dst:oa,y=ob===src?dst:ob,z=oc===src?dst:oc;
-        if(x===y||y===z||z===x)continue;
-        const n0=triNormal(oa,ob,oc),n1=triNormal(x,y,z);
-        const l0=n0[0]*n0[0]+n0[1]*n0[1]+n0[2]*n0[2],l1=n1[0]*n1[0]+n1[1]*n1[1]+n1[2]*n1[2];
-        if(l0===0&&l1===0)continue;
-        if(l0===0)return false;
-        if(n0[0]*n1[0]+n0[1]*n1[1]+n0[2]*n1[2]<=0)return false;
-      }
-      return true;
-    };
-    let dst=a,src=b;
-    if(!canCollapse(dst,src)){
-      if(sharedDegen&&canCollapse(b,a)){dst=b;src=a;}
-      else continue;
-    }
-    const fDst=vFaces[dst],fSrc=vFaces[src];
-    for(let i=0;i<fSrc.length;i++){
-      const f=fSrc[i];if(!alive[f])continue;
-      for(let k=0;k<3;k++)if(indices[3*f+k]===src)indices[3*f+k]=dst;
-      const x=indices[3*f],y=indices[3*f+1],z=indices[3*f+2];
-      if(x===y||y===z||z===x)alive[f]=0;else fDst.push(f);
-    }
-    fSrc.length=0;rep[src]=dst;classes[dst]=Math.min(classes[dst],classes[src]);collapsed++;
-  }
-  if(!collapsed)return {positions:p,indices:mesh.indices,vertexClass:mesh.vertexClass||new Uint8Array(nv).fill(2),collapsed:0};
-  const live=new Uint32Array(nt*3);let lCnt=0;
-  for(let f=0;f<nt;f++)if(alive[f]){live[lCnt++]=indices[3*f];live[lCnt++]=indices[3*f+1];live[lCnt++]=indices[3*f+2];}
-  const cand=live.subarray(0,lCnt);
-  if(!validateManifoldFast(p,cand,true).valid)return {positions:p,indices:mesh.indices,vertexClass:mesh.vertexClass||new Uint8Array(nv).fill(2),collapsed:0};
-  const map=new Int32Array(nv).fill(-1);let c=0;
-  for(let i=0;i<lCnt;i++)if(map[cand[i]]<0)map[cand[i]]=c++;
-  const outP=new Float32Array(c*3),outC=new Uint8Array(c),outI=new Uint32Array(lCnt);
-  for(let o=0;o<nv;o++)if(map[o]>=0){const v=map[o];outP.set(p.subarray(3*o,3*o+3),3*v);outC[v]=classes[o];}
-  for(let i=0;i<lCnt;i++)outI[i]=map[cand[i]];
-  return {positions:outP,indices:outI,vertexClass:outC,collapsed};
-}
-
-function repairDegenerateTrisFast(positions,indices){
-  const nt=indices.length/3;let fixed=0;
-  const nextC=c=>c%3===2?c-2:c+1,prevC=c=>c%3===0?c+2:c-1;
-  const triN=(a,b,c)=>{
-    const ax=positions[3*a],ay=positions[3*a+1],az=positions[3*a+2];
-    const ux=positions[3*b]-ax,uy=positions[3*b+1]-ay,uz=positions[3*b+2]-az;
-    const vx=positions[3*c]-ax,vy=positions[3*c+1]-ay,vz=positions[3*c+2]-az;
-    return [uy*vz-uz*vy,uz*vx-ux*vz,ux*vy-uy*vx];
-  };
-  for(let pass=0;pass<4;pass++){
-    let degen=0;
-    for(let f=0;f<nt;f++){
-      const n=triN(indices[3*f],indices[3*f+1],indices[3*f+2]);
-      if(!(n[0]*n[0]+n[1]*n[1]+n[2]*n[2]>0)){degen++;break;}
-    }
-    if(!degen)break;
-    let cap=1024;while(cap<nt*6)cap*=2;
-    const mask=cap-1,keys=new Float64Array(cap).fill(-1),cA=new Int32Array(cap).fill(-1),cB=new Int32Array(cap).fill(-1);
-    const hasEdge=k=>{let s=CellIndexMap.hash(k)&mask;while(keys[s]>=0){if(keys[s]===k)return s;s=(s+1)&mask;}return -1;};
-    for(let f=0;f<nt;f++)for(let j=0;j<3;j++){
-      const u=indices[3*f+j],v=indices[3*f+(j+1)%3],k=packEdgeKey(u,v);
-      let s=CellIndexMap.hash(k)&mask;while(keys[s]>=0&&keys[s]!==k)s=(s+1)&mask;
-      if(keys[s]<0){keys[s]=k;cA[s]=3*f+j;}else if(cB[s]<0)cB[s]=3*f+j;
-    }
-    const lockedF=new Uint8Array(nt);
-    let flippedPass=0;
-    for(let f=0;f<nt;f++){
-      if(lockedF[f])continue;
-      const a=indices[3*f],b=indices[3*f+1],c=indices[3*f+2],nF=triN(a,b,c);
-      if(nF[0]*nF[0]+nF[1]*nF[1]+nF[2]*nF[2]>0)continue;
-      let bestJ=-1,bestL2=-1;
-      for(let j=0;j<3;j++){
-        const u=indices[3*f+j],v=indices[3*f+(j+1)%3];
-        const l2=(positions[3*u]-positions[3*v])**2+(positions[3*u+1]-positions[3*v+1])**2+(positions[3*u+2]-positions[3*v+2])**2;
-        if(l2>bestL2){bestL2=l2;bestJ=j;}
-      }
-      if(bestJ<0)continue;
-      const corner=3*f+bestJ,u=indices[corner],v=indices[nextC(corner)],w=indices[prevC(corner)];
-      const slot=hasEdge(packEdgeKey(u,v));
-      if(slot<0||cB[slot]<0)continue;
-      const mate=cA[slot]===corner?cB[slot]:cA[slot],g=Math.floor(mate/3);
-      if(g===f||lockedF[g])continue;
-      const mu=indices[mate],mv=indices[nextC(mate)],d=indices[prevC(mate)];
-      if(mu!==v||mv!==u||d===w||hasEdge(packEdgeKey(w,d))>=0)continue;
-      const nG=triN(indices[3*g],indices[3*g+1],indices[3*g+2]),lg2=nG[0]*nG[0]+nG[1]*nG[1]+nG[2]*nG[2];
-      const n0=triN(u,d,w),n1=triN(d,v,w),l0=n0[0]*n0[0]+n0[1]*n0[1]+n0[2]*n0[2],l1=n1[0]*n1[0]+n1[1]*n1[1]+n1[2]*n1[2];
-      if(!(l0>0&&l1>0))continue;
-      if(lg2>0?(n0[0]*nG[0]+n0[1]*nG[1]+n0[2]*nG[2]<=0||n1[0]*nG[0]+n1[1]*nG[1]+n1[2]*nG[2]<=0):(n0[0]*n1[0]+n0[1]*n1[1]+n0[2]*n1[2]<=0))continue;
-      indices[3*f]=u;indices[3*f+1]=d;indices[3*f+2]=w;
-      indices[3*g]=d;indices[3*g+1]=v;indices[3*g+2]=w;
-      lockedF[f]=1;lockedF[g]=1;flippedPass++;fixed++;
-    }
-    if(!flippedPass)break;
-  }
-  return fixed;
-}
-
-function finishHermite({solved,optimize,fast,qefBytes=0}){
-  if(!hermitePending)return {fallback:true};
-  const pending=hermitePending;hermitePending=null;
-  if(pending.reusedFromFast){
-    const reuseRes=mesh({smoothing:0,optimize,fast});
-    if(reuseRes)reuseRes.details.extraction='hermite-mdc-gpu-qef';
-    return reuseRes||{fallback:true};
-  }
-  const runExtract=(opt,allowOctree=true)=>{
-    const mdc=clusterOctreeMDC(pending,solved,opt,allowOctree);
-    if(!mdc)return null;
-    const tinyTol=Math.max(1e-5,pitch*1e-4),degenTol=Math.max(tinyTol,pitch*0.25);
-    const maxCol=Math.max(4000,Math.floor((mdc.indices.length/3)*0.05));
-    let repaired=repairTinyEdgesFast(mdc,tinyTol,maxCol,degenTol);
-    repairDegenerateTrisFast(repaired.positions,repaired.indices);
-    if(validateManifoldFast(repaired.positions,repaired.indices).degenerateTriangles>0){
-      const mid=repairTinyEdgesFast(repaired,tinyTol,maxCol,degenTol);
-      if(mid.collapsed){repaired=mid;repairDegenerateTrisFast(repaired.positions,repaired.indices);}
-    }
-    const preCheck=validateManifoldFast(repaired.positions,repaired.indices);
-    if(!preCheck.valid)return null;
-    surface=api.begin_surface();
-    try{
-      api.resize_surface(surface,repaired.positions.length/3,repaired.indices.length);
-      new Float32Array(api.memory.buffer,api.surface_vertices(surface),repaired.positions.length).set(repaired.positions);
-      new Uint32Array(api.memory.buffer,api.surface_indices(surface),repaired.indices.length).set(repaired.indices);
-      const qStart=performance.now();
-      let collapsed=0,planarVerticesRemoved=0,stripVerticesRemoved=0;
-      const runOpt=fast?opt:Math.max(opt,3);
-      if(runOpt>0){
-        const counts=allocate(8);
-        try{
-          collapsed=api.refine_contour(surface,volume,...(origin||[0,0,0]),pitch,runOpt,counts);
-          [planarVerticesRemoved,stripVerticesRemoved]=new Uint32Array(api.memory.buffer,counts,2);
-        }finally{api.free(counts);}
-      }
-      const refineMs=performance.now()-qStart;
-      let result=finishSurface(pitch);
-      let postCheck=validateManifoldFast(result.vertices,result.indices);
-      if(!postCheck.valid&&postCheck.degenerateTriangles>0&&!postCheck.boundaryEdges&&!postCheck.nonManifoldEdges&&!postCheck.inconsistentWindingEdges&&!postCheck.badVertexLinks&&postCheck.signedVolume>0){
-        repairDegenerateTrisFast(result.vertices,result.indices);
-        const postExtra=repairTinyEdgesFast({positions:result.vertices,indices:result.indices},tinyTol,maxCol,degenTol);
-        if(postExtra.collapsed){
-          repairDegenerateTrisFast(postExtra.positions,postExtra.indices);
-          result={...result,vertices:postExtra.positions,indices:postExtra.indices};
-        }
-        postCheck=validateManifoldFast(result.vertices,result.indices);
-      }
-      if(!postCheck.valid)return null;
-      Object.assign(result.details,{
-        extraction:'hermite-mdc-gpu-qef',
-        reusedField:lastRadius===0,reusedTessellation:false,refineMs,
-        globalCollapses:fast?0:collapsed,planarVerticesRemoved,stripVerticesRemoved,
-        perimeterPatches:result.details.perimeterPatches||0,
-        interiorCrossingsSkipped:Math.max(result.details.interiorCrossingsSkipped||0,planarVerticesRemoved),
-        adaptivePatches:(result.details.adaptivePatches||0)+mdc.merges,
-        hermiteEdges:pending.hermiteEdges,hermiteDirectHits:pending.directHits,hermiteFallbacks:pending.fallbackHits,
-        mdc:{activeCells:pending.activeCells,ambiguousFaces:pending.ambiguousFaces,octreeMerges:mdc.merges,maxOctreeLevel:mdc.maxLevelUsed,tinyEdgesCollapsed:repaired.collapsed,snappedPlanarVertices:0},
-        topology:postCheck,qefBytes,
-        fieldBytes:volume?api.volume_bytes(volume):0
-      });
-      return result;
-    }finally{if(surface){api.end_surface(surface);surface=0;}}
-  };
-  let out=runExtract(optimize,true);
-  if(!out&&optimize>0)out=runExtract(0,true);
-  if(!out)out=runExtract(0,false);
-  if(!out)return {fallback:true};
-  if(fast&&out.vertices.byteLength+out.indices.byteLength<=48*1024*1024){
-    fastMesh={hermite:true,smoothing:0,optimize,vertices:out.vertices.slice(),indices:out.indices.slice(),details:out.details};
-  }
-  lastRadius=0;
-  return out;
-}
-
-function exportRelaxInput({vertices,indices,vertexClass,smoothing,pitch:p}){
-  const nv=vertices.length/3,nt=indices.length/3;
-  const fn=new Float64Array(nt*3),avg=new Float64Array(nv*3),edgeMax=new Float32Array(nv);
-  for(let f=0;f<nt;f++){
-    const a=indices[3*f],b=indices[3*f+1],c=indices[3*f+2];
-    const pa=3*a,pb=3*b,pc=3*c;
-    const ux=vertices[pb]-vertices[pa],uy=vertices[pb+1]-vertices[pa+1],uz=vertices[pb+2]-vertices[pa+2];
-    const vx=vertices[pc]-vertices[pa],vy=vertices[pc+1]-vertices[pa+1],vz=vertices[pc+2]-vertices[pa+2];
-    const nx=uy*vz-uz*vy,ny=uz*vx-ux*vz,nz=ux*vy-uy*vx,l=Math.hypot(nx,ny,nz);
-    if(l>1e-18){
-      const rx=nx/l,ry=ny/l,rz=nz/l;fn[3*f]=rx;fn[3*f+1]=ry;fn[3*f+2]=rz;
-      avg[pa]+=nx;avg[pa+1]+=ny;avg[pa+2]+=nz;avg[pb]+=nx;avg[pb+1]+=ny;avg[pb+2]+=nz;avg[pc]+=nx;avg[pc+1]+=ny;avg[pc+2]+=nz;
-    }
-    const d0=Math.hypot(ux,uy,uz),d1=Math.hypot(vertices[pc]-vertices[pb],vertices[pc+1]-vertices[pb+1],vertices[pc+2]-vertices[pb+2]),d2=Math.hypot(vx,vy,vz);
-    const m=Math.max(d0,d1,d2);
-    if(m>edgeMax[a])edgeMax[a]=m;if(m>edgeMax[b])edgeMax[b]=m;if(m>edgeMax[c])edgeMax[c]=m;
-  }
-  const minDot=new Float64Array(nv).fill(1);
-  for(let v=0;v<nv;v++){const l=Math.hypot(avg[3*v],avg[3*v+1],avg[3*v+2]);if(l>1e-18){avg[3*v]/=l;avg[3*v+1]/=l;avg[3*v+2]/=l;}}
-  for(let f=0;f<nt;f++){
-    const nx=fn[3*f],ny=fn[3*f+1],nz=fn[3*f+2];
-    for(let k=0;k<3;k++){const v=indices[3*f+k],d=nx*avg[3*v]+ny*avg[3*v+1]+nz*avg[3*v+2];if(d<minDot[v])minDot[v]=d;}
-  }
-  const outCls=new Uint8Array(nv),locks=new Uint8Array(nv);
-  const flatDot=smoothing>0?0.99999:0.9999;
-  const maxRelaxEdge=smoothing>0?Math.max(6*p,smoothing*1.25):4*p;
-  let freeVertices=0;
-  for(let v=0;v<nv;v++){
-    const c=vertexClass?vertexClass[v]:2;
-    if(c===0||minDot[v]<0.72){outCls[v]=c===1?1:0;locks[v]=1;}
-    else if(minDot[v]>flatDot||edgeMax[v]>maxRelaxEdge){outCls[v]=2;locks[v]=1;}
-    else{outCls[v]=2;locks[v]=0;freeVertices++;}
-  }
-  if(!freeVertices)return {freeVertices:0};
-  let field=rawSparse;
-  if(smoothing>0){
-    if(filteredSparse)field=filteredSparse;
-    else if(filterStep>1&&filterWorking&&coarseBase&&rawSparse)field=buildLocalRestoredSparse(rawSparse,coarseBase,filterWorking,filterStep,vertices,indices,locks,origin,p);
-  }
-  if(!field)return null;
-  return {packedField:field.packForGPU(),dims:field.size,origin,pitch:p,vertexClass:outCls,vertexLocks:locks,freeVertices};
-}
-
+let api, surface = 0, volume = 0, grid, origin, pitch, lastRadius = -1, fastMesh = null, hermiteReusedFast = false;
 function allocate(bytes){
-  const ptr=api.malloc(Math.max(4,bytes));
+  const ptr = api.malloc(Math.max(4, bytes));
   if(!ptr)throw Error('Unite worker memory exhausted');
   return ptr;
 }
-function prepare(parts,resolution){
-  const inputFaces=parts.reduce((sum,p)=>sum+p.indices.length/3,0);
-  let soup=0,levels=0,stats=0,pitchPtr=0;
+function prepare(parts, resolution){
+  const inputFaces = parts.reduce((sum, p) => sum + p.indices.length / 3, 0);
+  let soup = 0, levels = 0, stats = 0, pitchPtr = 0;
   try{
-    soup=allocate(inputFaces*36);levels=allocate(inputFaces*4);stats=allocate(52);pitchPtr=allocate(8);
-    const data=new Float32Array(api.memory.buffer,soup,inputFaces*9);
-    let out=0;
-    for(const {positions,indices,matrix:m} of parts){
-      const flipped=m[0]*(m[5]*m[10]-m[6]*m[9])-m[4]*(m[1]*m[10]-m[2]*m[9])+m[8]*(m[1]*m[6]-m[2]*m[5])<0;
-      const transformed=new Float32Array(positions.length);
-      for(let i=0;i<positions.length;i+=3){
-        const x=positions[i],y=positions[i+1],z=positions[i+2];
-        for(let k=0;k<3;k++)transformed[i+k]=m[k]*x+m[k+4]*y+m[k+8]*z+m[k+12];
+    soup = allocate(inputFaces * 36); levels = allocate(inputFaces * 4); stats = allocate(52); pitchPtr = allocate(8);
+    const data = new Float32Array(api.memory.buffer, soup, inputFaces * 9);
+    let out = 0;
+    for(const {positions, indices, matrix: m} of parts){
+      const flipped = m[0]*(m[5]*m[10]-m[6]*m[9]) - m[4]*(m[1]*m[10]-m[2]*m[9]) + m[8]*(m[1]*m[6]-m[2]*m[5]) < 0;
+      const transformed = new Float32Array(positions.length);
+      for(let i = 0; i < positions.length; i += 3){
+        const x = positions[i], y = positions[i+1], z = positions[i+2];
+        for(let k = 0; k < 3; k++) transformed[i+k] = m[k]*x + m[k+4]*y + m[k+8]*z + m[k+12];
       }
-      for(let i=0;i<indices.length;i+=3)for(let k=0;k<3;k++){
-        const j=3*indices[i+(flipped&&k?3-k:k)];
-        data[out++]=transformed[j];data[out++]=transformed[j+1];data[out++]=transformed[j+2];
+      for(let i = 0; i < indices.length; i += 3) for(let k = 0; k < 3; k++){
+        const j = 3 * indices[i + (flipped && k ? 3 - k : k)];
+        data[out++] = transformed[j]; data[out++] = transformed[j+1]; data[out++] = transformed[j+2];
       }
     }
-    new Uint32Array(api.memory.buffer,stats,13).fill(0);
-    const status=api.prepare(soup,inputFaces,levels,stats,resolution,pitchPtr);
-    if(status)throw Error(status===-3?'Ambiguous shell nesting':'Invalid polygon coordinates');
-    const counts=new Uint32Array(api.memory.buffer,stats,13),n=counts[0],cellSize=new Float64Array(api.memory.buffer,pitchPtr,1)[0];
-    const coordinates=new Float32Array(api.memory.buffer,soup,n*9),depth=new Uint32Array(api.memory.buffer,levels,n);
-    const limits=[],lo=[Infinity,Infinity,Infinity],hi=[-Infinity,-Infinity,-Infinity];
-    for(let i=0;i<n;i++)limits[depth[i]]=(limits[depth[i]]||0)+1;
-    let triangles;const ranges=[];let first=0;
-    for(let level=0;level<limits.length;level++){ranges.push({first,count:limits[level]||0,level});first+=limits[level]||0;}
-    if(limits.length<=1)triangles=coordinates.slice();
+    new Uint32Array(api.memory.buffer, stats, 13).fill(0);
+    const status = api.prepare(soup, inputFaces, levels, stats, resolution, pitchPtr);
+    if(status)throw Error(status === -3 ? 'Ambiguous shell nesting' : 'Invalid polygon coordinates');
+    const counts = new Uint32Array(api.memory.buffer, stats, 13), n = counts[0], cellSize = new Float64Array(api.memory.buffer, pitchPtr, 1)[0];
+    const coordinates = new Float32Array(api.memory.buffer, soup, n * 9), depth = new Uint32Array(api.memory.buffer, levels, n);
+    const limits = [], lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+    for(let i = 0; i < n; i++) limits[depth[i]] = (limits[depth[i]] || 0) + 1;
+    let triangles; const ranges = []; let first = 0;
+    for(let level = 0; level < limits.length; level++){ ranges.push({first, count: limits[level] || 0, level}); first += limits[level] || 0; }
+    if(limits.length <= 1) triangles = coordinates.slice();
     else{
-      triangles=new Float32Array(n*9);const offsets=ranges.map(r=>r.first*9);
-      for(let i=0;i<n;i++){triangles.set(coordinates.subarray(i*9,i*9+9),offsets[depth[i]]);offsets[depth[i]]+=9;}
+      triangles = new Float32Array(n * 9); const offsets = ranges.map(r => r.first * 9);
+      for(let i = 0; i < n; i++){ triangles.set(coordinates.subarray(i*9, i*9+9), offsets[depth[i]]); offsets[depth[i]] += 9; }
     }
-    for(let i=0;i<coordinates.length;i+=3)for(let k=0;k<3;k++){
-      lo[k]=Math.min(lo[k],coordinates[i+k]);hi[k]=Math.max(hi[k],coordinates[i+k]);
+    for(let i = 0; i < coordinates.length; i += 3) for(let k = 0; k < 3; k++){
+      lo[k] = Math.min(lo[k], coordinates[i+k]); hi[k] = Math.max(hi[k], coordinates[i+k]);
     }
-    const report={inputTriangles:inputFaces,rasterTriangles:n,duplicateTriangles:counts[1],degenerateInputs:counts[2],
-      boundaryEdges:counts[3],nonmanifoldEdges:counts[4],orientationConflicts:counts[5],shellPatches:counts[6],
-      closedPatches:counts[7],cavityPatches:counts[8],nestingLevels:limits.length,droppedInputSolids:counts[11],droppedInputTriangles:counts[12]};
-    return {triangles,ranges,lo,hi,cellSize,report};
-  }finally{if(pitchPtr)api.free(pitchPtr);if(stats)api.free(stats);if(levels)api.free(levels);if(soup)api.free(soup);}
+    const report = {inputTriangles: inputFaces, rasterTriangles: n, duplicateTriangles: counts[1], degenerateInputs: counts[2],
+      boundaryEdges: counts[3], nonmanifoldEdges: counts[4], orientationConflicts: counts[5], shellPatches: counts[6],
+      closedPatches: counts[7], cavityPatches: counts[8], nestingLevels: limits.length, droppedInputSolids: counts[11], droppedInputTriangles: counts[12]};
+    return {triangles, ranges, lo, hi, cellSize, report};
+  }finally{ if(pitchPtr)api.free(pitchPtr); if(stats)api.free(stats); if(levels)api.free(levels); if(soup)api.free(soup); }
 }
 function finishSurface(cellSize){
-  const started=performance.now(),ptr=allocate(60);
+  const started = performance.now(), ptr = allocate(60);
   try{
-    api.finish_surface(surface,cellSize,ptr+16);api.surface_counts(surface,ptr);api.perimeter_counts(surface,ptr+40);
-    const [
-      points, count, ordinaryCells, ambiguousCells, rawTriangles, droppedOutputSolids, adaptivePatches,
+    api.finish_surface(surface, cellSize, ptr + 16); api.surface_counts(surface, ptr); api.perimeter_counts(surface, ptr + 40);
+    const [points, count, ordinaryCells, ambiguousCells, rawTriangles, droppedOutputSolids, adaptivePatches,
       fittedCells, omittedCrossings, fallbackTiles, perimeterPatches, perimeterHoles, perimeterCells,
-      interiorCrossingsSkipped, perimeterRimSkipped
-    ] = new Uint32Array(api.memory.buffer, ptr, 15);
-    const vertices=new Float32Array(api.memory.buffer,api.surface_vertices(surface),points*3).slice();
-    const indices=new Uint32Array(api.memory.buffer,api.surface_indices(surface),count).slice();
-    return {
-      vertices,
-      indices,
-      details: {
-        ordinaryCells,
-        ambiguousCells,
-        rawTriangles,
-        droppedOutputSolids,
-        adaptivePatches,
-        fittedCells,
-        omittedCrossings,
-        fallbackTiles,
-        perimeterPatches,
-        perimeterHoles,
-        perimeterCells,
-        interiorCrossingsSkipped,
-        perimeterRimSkipped,
-      workerHeapBytes:api.memory.buffer.byteLength,finishMs:performance.now()-started}};
-  }finally{api.free(ptr);api.end_surface(surface);surface=0;}
+      interiorCrossingsSkipped, perimeterRimSkipped] = new Uint32Array(api.memory.buffer, ptr, 15);
+    const vertices = new Float32Array(api.memory.buffer, api.surface_vertices(surface), points * 3).slice();
+    const indices = new Uint32Array(api.memory.buffer, api.surface_indices(surface), count).slice();
+    return {vertices, indices, details: {ordinaryCells, ambiguousCells, rawTriangles, droppedOutputSolids, adaptivePatches,
+      fittedCells, omittedCrossings, fallbackTiles, perimeterPatches, perimeterHoles, perimeterCells,
+      interiorCrossingsSkipped, perimeterRimSkipped, workerHeapBytes: api.memory.buffer.byteLength, finishMs: performance.now() - started}};
+  }finally{ api.free(ptr); api.end_surface(surface); surface = 0; }
 }
-let volume=0, grid, origin, pitch, lastRadius=-1, fastMesh;
-function mesh(settings){
-  const {smoothing,optimize,fast}=settings;
-  optimization=optimize;
-  const reuse=fastMesh?.smoothing===smoothing&&fastMesh.optimize===optimize;
-  if(!reuse)fastMesh=null;
-  if(reuse&&fast)return {vertices:fastMesh.vertices.slice(),indices:fastMesh.indices.slice(),details:{...fastMesh.details,reusedField:true,reusedTessellation:true}};
-  surface=api.begin_surface();
-  function upload(vertices,indices){
-    api.resize_surface(surface,vertices.length/3,indices.length);
-    new Float32Array(api.memory.buffer,api.surface_vertices(surface),vertices.length).set(vertices);
-    new Uint32Array(api.memory.buffer,api.surface_indices(surface),indices.length).set(indices);
+function prepareHermite({optimize, fast}){
+  if(!volume || api.volume_hermite_overflow(volume))return {status:'FALLBACK'};
+  if(fastMesh?.hermite && fastMesh.optimize === optimize){
+    if(fast)return {status:'READY', reused:true, result:{vertices:fastMesh.vertices.slice(), indices:fastMesh.indices.slice(), details:{...fastMesh.details, reusedField:true, reusedTessellation:true}}};
+    hermiteReusedFast = true;
+    return {status:'READY', reused:false, qefCount:0, qefData:new Float32Array(0), qefMeta:new Uint32Array(0)};
   }
-  try{
-    if(reuse)upload(fastMesh.vertices,fastMesh.indices);
-    else if(volume){
-      if(api.contour_volume(surface,volume,...origin,pitch,optimize))throw Error('Unite surface exceeds polygon coordinate precision');
-    }else return null;
-    const qualityStart=performance.now();let collapsed=0,planarVerticesRemoved=0,stripVerticesRemoved=0;
-    if(!fast){
-      const counts=allocate(8);
-      try{
-        collapsed=api.refine_contour(surface,volume,...(origin||[0,0,0]),pitch,optimize,counts);
-        [planarVerticesRemoved,stripVerticesRemoved]=new Uint32Array(api.memory.buffer,counts,2);
-      }finally{api.free(counts);}
-    }
-    const refineMs=performance.now()-qualityStart;
-    const result=finishSurface(pitch);
-    if(reuse){
-      for (const k of [
-          'ordinaryCells', 'ambiguousCells', 'rawTriangles', 'droppedOutputSolids', 'adaptivePatches',
-          'fittedCells', 'omittedCrossings', 'fallbackTiles', 'perimeterPatches', 'perimeterHoles',
-          'perimeterCells', 'interiorCrossingsSkipped', 'perimeterRimSkipped'
-        ])
-        result.details[k] = fastMesh.details[k];
-    }
-    Object.assign(result.details,
-      {
-        reusedField: lastRadius === smoothing,
-        reusedTessellation: reuse,
-        refineMs,
-        globalCollapses: collapsed,
-        planarVerticesRemoved,
-        stripVerticesRemoved,
-        fieldBytes: volume ? api.volume_bytes(volume) : 0
-      }
-    );
-    if(fast&&result.vertices.byteLength+result.indices.byteLength<=48*1024*1024){
-      fastMesh={smoothing,optimize,vertices:result.vertices.slice(),indices:result.indices.slice(),details:result.details};
-    }
-    lastRadius=smoothing;return result;
-  }finally{if(surface){api.end_surface(surface);surface=0;}}
+  hermiteReusedFast = false;
+  const qefCount = api.prepare_hermite(volume, ...origin, pitch);
+  if(!qefCount)return {status:'FALLBACK'};
+  const qefData = new Float32Array(api.memory.buffer, api.hermite_qef_data(volume), qefCount * 16).slice();
+  const qefMeta = new Uint32Array(api.memory.buffer, api.hermite_qef_meta(volume), qefCount * 4).slice();
+  return {status:'READY', reused:false, qefCount, qefData, qefMeta};
 }
-self.onmessage=async({data})=>{
+function finishHermite({solved, optimize, fast, qefBytes = 0}){
+  if(hermiteReusedFast){
+    hermiteReusedFast = false;
+    const reuseRes = mesh({smoothing: 0, optimize, fast});
+    if(reuseRes)reuseRes.details.extraction = 'hermite-mdc-gpu-qef';
+    return reuseRes || {fallback: true};
+  }
+  if(!volume || !solved)return {fallback: true};
+  const started = performance.now();
+  let solvedPtr = 0, metricsPtr = 0, countsPtr = 0;
+  surface = api.begin_surface();
   try{
-    if(data.operation==='prepare'){
-      let memRef=null;
-      const wasi={
-        fd_close(){return 0;},
-        fd_write(_f,_i,_l,nw){if(memRef&&nw)new DataView(memRef.buffer).setUint32(nw,0,true);return 0;},
-        fd_seek(){return 0;},
-        fd_read(){return 0;},
-        environ_sizes_get(cp,bp){if(memRef){const d=new DataView(memRef.buffer);d.setUint32(cp,0,true);d.setUint32(bp,0,true);}return 0;},
-        environ_get(){return 0;},
-        proc_exit(c){throw Error('Unite worker WASM exit '+c);},
-        clock_time_get(_i,_p,op){if(memRef)new DataView(memRef.buffer).setBigUint64(op,BigInt(Date.now())*1000000n,true);return 0;}
-      };
-      const instance=await WebAssembly.instantiate(data.module,{env:{emscripten_notify_memory_growth(){}},wasi_snapshot_preview1:wasi});
-      const ex=instance.exports;memRef=ex.memory;ex._initialize?.();
-      api={
-        memory:ex.memory,malloc:ex.frame_wasm_alloc,free:ex.frame_wasm_free,
-        prepare:ex.frame_wasm_unite_prepare,
-        begin_surface:ex.frame_wasm_unite_begin_surface,end_surface:ex.frame_wasm_unite_end_surface,
-        surface_counts:ex.frame_wasm_unite_surface_counts,perimeter_counts:ex.frame_wasm_unite_perimeter_counts,
-        surface_vertices:ex.frame_wasm_unite_surface_vertices,surface_indices:ex.frame_wasm_unite_surface_indices,
-        resize_surface:ex.frame_wasm_unite_resize_surface,finish_surface:ex.frame_wasm_unite_finish_surface,
-        contour_slab:ex.frame_wasm_unite_contour_slab,
-        begin_volume:ex.frame_wasm_unite_begin_volume,end_volume:ex.frame_wasm_unite_end_volume,
-        volume_slab:ex.frame_wasm_unite_volume_slab,
-        begin_filter:ex.frame_wasm_unite_begin_filter,filter_tile:ex.frame_wasm_unite_filter_tile,
-        accept_filter_tile:ex.frame_wasm_unite_accept_filter_tile,finish_filter:ex.frame_wasm_unite_finish_filter,
-        volume_bytes:ex.frame_wasm_unite_volume_bytes,contour_volume:ex.frame_wasm_unite_contour_volume,
-        refine_contour:ex.frame_wasm_unite_refine_contour
-      };
-      const value=prepare(data.parts,data.resolution);pitch=value.cellSize;
-      const raster=value.triangles;
-      value.triangles=raster;
-      postMessage({value},[raster.buffer]);
-    }else if(data.operation==='begin'){
-      grid=data.dims;origin=data.origin;pitch=data.pitch;
-      if(volume){api.end_volume(volume);volume=0;}
-      volume=api.begin_volume(...grid);
-      rawSparse=new SparseField(...grid);filteredSparse=null;hermiteStore=new HermiteStore(...grid);
-      filterWorking=null;coarseBase=null;filterStep=1;hermiteOverflowFlag=false;hermitePending=null;fastMesh=null;lastRadius=-1;
-      postMessage({value:true});
-    }else if(data.operation==='slab'){
-      const ptr=allocate(data.field.byteLength);
-      try{
-        new Int16Array(api.memory.buffer,ptr,data.field.length).set(data.field);
-        api.volume_slab(volume,ptr,data.first,data.layers);
-      }finally{api.free(ptr);}
-      rawSparse?.writeSlab(data.field,data.first,data.layers);
-      if(data.hermiteOverflow)hermiteOverflowFlag=true;
-      if(data.hermite?.length&&!hermiteOverflowFlag)hermiteStore?.ingestSlab(data.hermite);
-      postMessage({value:true});
-    }else if(data.operation==='filter'){
-      filterStep=api.begin_filter(volume,data.radius);
-      if(data.radius>0&&rawSparse){
-        if(filterStep===1){filteredSparse=new SparseField(...grid);filterWorking=null;coarseBase=null;}
-        else{
-          filteredSparse=null;
-          const wd=[Math.ceil(grid[0]/filterStep),Math.ceil(grid[1]/filterStep),Math.ceil(grid[2]/filterStep)];
-          filterWorking=new SparseField(...wd);coarseBase=new SparseField(...wd);
-        }
-      }else{filteredSparse=null;filterWorking=null;coarseBase=null;}
-      postMessage({value:filterStep});
-    }else if(data.operation==='tile'||data.operation==='accept'){
-      const {pos,size,pad=0}=data,length=size.reduce((a,b)=>a*(b+2*pad),1),ptr=allocate(2*length);
-      try{
-        if(data.operation==='tile'){
-          const active=api.filter_tile(volume,...pos,...size,pad,ptr),value=active?new Int16Array(api.memory.buffer,ptr,length).slice():null;
-          if(filterStep>1&&coarseBase){
-            if(value)coarseBase.writeTileCropped(pos,size,pad,value);
-            else if(rawSparse&&filterWorking){
-              const uVal=rawSparse.get(pos[0]*filterStep,pos[1]*filterStep,pos[2]*filterStep);
-              coarseBase.fillTileUniform(pos,size,uVal);filterWorking.fillTileUniform(pos,size,uVal);
-            }
-          }
-          postMessage({value},value?[value.buffer]:[]);
-        }else{
-          new Int16Array(api.memory.buffer,ptr,length).set(data.field);api.accept_filter_tile(volume,...pos,...size,ptr);
-          (filterStep===1?filteredSparse:filterWorking)?.writeTile(pos,size,data.field);
-          postMessage({value:true});
-        }
-      }finally{api.free(ptr);}
-    }else if(data.operation==='filterDone'){
-      api.finish_filter(volume);
-      if(filterStep===1&&rawSparse&&filteredSparse){
-        const [tx,ty,tz]=filteredSparse.tiles;
-        for(let bz=0;bz<tz;bz++)for(let by=0;by<ty;by++)for(let bx=0;bx<tx;bx++){
-          const k=filteredSparse.block(bx,by,bz);
-          if(filteredSparse.map[k]===-4095&&!rawSparse.different(bx*8,by*8,bz*8,8,1))filteredSparse.map[k]=rawSparse.get(bx*8,by*8,bz*8);
-        }
-      }
-      postMessage({value:true});
-    }else if(data.operation==='beginRestore'){
-      api.begin_filter(volume,0.5);
-      const basePacked=coarseBase.packForGPU(),smoothPacked=filterWorking.packForGPU();
-      postMessage({value:{basePacked,smoothPacked,workingDims:filterWorking.size}},[basePacked.buffer,smoothPacked.buffer]);
-    }else if(data.operation==='restoreTile'){
-      const {pos,size}=data,[x,y,z]=pos,[w,h,d]=size,s=filterStep;
-      const rawVar=rawSparse.differentBox(x,y,z,w,h,d,1);
-      const cx0=Math.floor(x/s),cy0=Math.floor(y/s),cz0=Math.floor(z/s);
-      const cw=Math.ceil(w/s)+2,ch=Math.ceil(h/s)+2,cd=Math.ceil(d/s)+2;
-      const smVar=filterWorking.differentBox(cx0,cy0,cz0,cw,ch,cd,1)||coarseBase.differentBox(cx0,cy0,cz0,cw,ch,cd,1);
-      let handled=false;
-      if(!rawVar&&!smVar){
-        const ux=Math.min(filterWorking.size[0]-1,cx0),uy=Math.min(filterWorking.size[1]-1,cy0),uz=Math.min(filterWorking.size[2]-1,cz0);
-        const uVal=filterWorking.get(ux,uy,uz),bVal=coarseBase.get(ux,uy,uz),rVal=rawSparse.get(x,y,z);
-        if(uVal===rVal||(bVal===rVal)){
-          if(uVal===-4095){handled=true;}
-          else if(uVal===4095){
-            const ptr=allocate(w*h*d*2);
-            try{new Int16Array(api.memory.buffer,ptr,w*h*d).fill(uVal);api.accept_filter_tile(volume,x,y,z,w,h,d,ptr);}
-            finally{api.free(ptr);}
-            handled=true;
-          }
-        }
-      }
-      if(handled){postMessage({value:null});}
-      else{const tile=rawSparse.extractTile(pos,size);postMessage({value:tile},[tile.buffer]);}
-    }else if(data.operation==='acceptRestore'){
-      const {pos,size,field}=data,ptr=allocate(field.byteLength);
-      try{new Int16Array(api.memory.buffer,ptr,field.length).set(field);api.accept_filter_tile(volume,...pos,...size,ptr);}
-      finally{api.free(ptr);}
-      postMessage({value:true});
-    }else if(data.operation==='finishRestore'){
-      api.finish_filter(volume);
-      postMessage({value:true});
-    }else if(data.operation==='prepareHermite'){
-      const value=prepareHermite(data);
-      const transfers=[];
-      if(value.status==='READY'&&!value.reused&&value.qefData?.buffer)transfers.push(value.qefData.buffer,value.qefMeta.buffer);
-      postMessage({value},transfers);
-    }else if(data.operation==='finishHermite'){
-      const value=finishHermite(data);
-      const transfers=value&&!value.fallback?[value.vertices.buffer,value.indices.buffer]:[];
-      postMessage({value},transfers);
-    }else if(data.operation==='exportRelaxInput'){
-      const value=exportRelaxInput(data);
-      const transfers=value?.packedField?[value.packedField.buffer,value.vertexClass.buffer,value.vertexLocks.buffer]:[];
-      postMessage({value},transfers);
-    }else if(data.operation==='mesh'){
-      const value=mesh(data);postMessage({value},value?[value.vertices.buffer,value.indices.buffer]:[]);
+    solvedPtr = allocate(solved.byteLength);
+    metricsPtr = allocate(72);
+    countsPtr = allocate(36);
+    new Float32Array(api.memory.buffer, solvedPtr, solved.length).set(solved);
+    new Uint32Array(api.memory.buffer, metricsPtr, 18).fill(0);
+    const err = api.finish_hermite(volume, surface, solvedPtr, ...origin, pitch, optimize, fast ? 1 : 0, metricsPtr);
+    if(err)return {fallback: true};
+    api.surface_counts(surface, countsPtr); api.perimeter_counts(surface, countsPtr + 16);
+    const m = new Uint32Array(api.memory.buffer, metricsPtr, 18).slice();
+    const c = new Uint32Array(api.memory.buffer, countsPtr, 9).slice();
+    const vertices = new Float32Array(api.memory.buffer, api.surface_vertices(surface), c[0] * 3).slice();
+    const indices = new Uint32Array(api.memory.buffer, api.surface_indices(surface), c[1]).slice();
+    const elapsed = performance.now() - started;
+    const result = {vertices, indices, details: {
+      ordinaryCells: c[2], ambiguousCells: c[3], rawTriangles: m[11], droppedOutputSolids: m[12],
+      adaptivePatches: m[13] + m[5], fittedCells: m[14], omittedCrossings: m[15], fallbackTiles: m[16],
+      perimeterPatches: c[4] || 0, perimeterHoles: c[5] || 0, perimeterCells: c[6] || 0,
+      interiorCrossingsSkipped: Math.max(c[7] || 0, m[9]), perimeterRimSkipped: c[8] || 0,
+      workerHeapBytes: api.memory.buffer.byteLength, finishMs: elapsed, extraction: 'hermite-mdc-gpu-qef',
+      reusedField: lastRadius === 0, reusedTessellation: false, refineMs: elapsed,
+      globalCollapses: m[8], planarVerticesRemoved: m[9], stripVerticesRemoved: m[10],
+      hermiteEdges: m[2], hermiteDirectHits: m[3], hermiteFallbacks: m[4],
+      mdc: {activeCells: m[0], ambiguousFaces: m[1], octreeMerges: m[5], maxOctreeLevel: m[6], tinyEdgesCollapsed: m[7], snappedPlanarVertices: 0},
+      topology: {valid: !!m[17], watertight: !!m[17], degenerateTriangles: 0, boundaryEdges: 0, nonManifoldEdges: 0, inconsistentWindingEdges: 0, badVertexLinks: 0},
+      qefBytes, fieldBytes: volume ? api.volume_bytes(volume) : 0
+    }};
+    if(fast && result.vertices.byteLength + result.indices.byteLength <= 48 * 1024 * 1024){
+      fastMesh = {hermite: true, smoothing: 0, optimize, vertices: result.vertices.slice(), indices: result.indices.slice(), details: result.details};
     }
-  }catch(error){postMessage({error:error.message||String(error)});}
+    lastRadius = 0;
+    return result;
+  }finally{
+    if(countsPtr)api.free(countsPtr); if(metricsPtr)api.free(metricsPtr); if(solvedPtr)api.free(solvedPtr);
+    if(surface){ api.end_surface(surface); surface = 0; }
+  }
+}
+function exportRelaxInput({vertices, indices, vertexClass, smoothing, pitch: p}){
+  if(!volume || !vertices?.length || !indices?.length)return null;
+  const nv = vertices.length / 3;
+  let vPtr = 0, iPtr = 0, cPtr = 0;
+  try{
+    vPtr = allocate(vertices.byteLength); iPtr = allocate(indices.byteLength);
+    new Float32Array(api.memory.buffer, vPtr, vertices.length).set(vertices);
+    new Uint32Array(api.memory.buffer, iPtr, indices.length).set(indices);
+    if(vertexClass){ cPtr = allocate(vertexClass.byteLength); new Uint8Array(api.memory.buffer, cPtr, vertexClass.length).set(vertexClass); }
+    const freeVertices = api.prepare_relax(volume, vPtr, nv, iPtr, indices.length, cPtr, smoothing, p);
+    if(!freeVertices)return {freeVertices: 0};
+    const packedLen = api.relax_packed_field_len(volume);
+    const packedField = new Int32Array(api.memory.buffer, api.relax_packed_field(volume), packedLen).slice();
+    const outCls = new Uint8Array(api.memory.buffer, api.relax_vertex_class(volume), nv).slice();
+    const locks = new Uint8Array(api.memory.buffer, api.relax_vertex_locks(volume), nv).slice();
+    return {packedField, dims: grid, origin, pitch: p, vertexClass: outCls, vertexLocks: locks, freeVertices};
+  }finally{ if(cPtr)api.free(cPtr); if(iPtr)api.free(iPtr); if(vPtr)api.free(vPtr); }
+}
+function mesh(settings){
+  const {smoothing, optimize, fast} = settings;
+  const reuse = fastMesh?.smoothing === smoothing && fastMesh.optimize === optimize;
+  if(!reuse)fastMesh = null;
+  if(reuse && fast)return {vertices: fastMesh.vertices.slice(), indices: fastMesh.indices.slice(), details: {...fastMesh.details, reusedField: true, reusedTessellation: true}};
+  surface = api.begin_surface();
+  try{
+    if(reuse){
+      api.resize_surface(surface, fastMesh.vertices.length / 3, fastMesh.indices.length);
+      new Float32Array(api.memory.buffer, api.surface_vertices(surface), fastMesh.vertices.length).set(fastMesh.vertices);
+      new Uint32Array(api.memory.buffer, api.surface_indices(surface), fastMesh.indices.length).set(fastMesh.indices);
+    }else if(volume){
+      if(api.contour_volume(surface, volume, ...origin, pitch, optimize))throw Error('Unite surface exceeds polygon coordinate precision');
+    }else return null;
+    const qualityStart = performance.now(); let collapsed = 0, planarVerticesRemoved = 0, stripVerticesRemoved = 0;
+    if(!fast){
+      const counts = allocate(8);
+      try{
+        collapsed = api.refine_contour(surface, volume, ...(origin || [0,0,0]), pitch, optimize, counts);
+        [planarVerticesRemoved, stripVerticesRemoved] = new Uint32Array(api.memory.buffer, counts, 2);
+      }finally{ api.free(counts); }
+    }
+    const refineMs = performance.now() - qualityStart;
+    const result = finishSurface(pitch);
+    if(reuse){
+      for(const k of ['ordinaryCells','ambiguousCells','rawTriangles','droppedOutputSolids','adaptivePatches',
+        'fittedCells','omittedCrossings','fallbackTiles','perimeterPatches','perimeterHoles',
+        'perimeterCells','interiorCrossingsSkipped','perimeterRimSkipped']) result.details[k] = fastMesh.details[k];
+    }
+    Object.assign(result.details, {reusedField: lastRadius === smoothing, reusedTessellation: reuse, refineMs,
+      globalCollapses: collapsed, planarVerticesRemoved, stripVerticesRemoved, fieldBytes: volume ? api.volume_bytes(volume) : 0});
+    if(fast && result.vertices.byteLength + result.indices.byteLength <= 48 * 1024 * 1024){
+      fastMesh = {smoothing, optimize, vertices: result.vertices.slice(), indices: result.indices.slice(), details: result.details};
+    }
+    lastRadius = smoothing; return result;
+  }finally{ if(surface){ api.end_surface(surface); surface = 0; } }
+}
+self.onmessage = async({data}) => {
+  try{
+    if(data.operation === 'prepare'){
+      let memRef = null;
+      const wasi = {
+        fd_close(){ return 0; },
+        fd_write(_f,_i,_l,nw){ if(memRef && nw) new DataView(memRef.buffer).setUint32(nw, 0, true); return 0; },
+        fd_seek(){ return 0; }, fd_read(){ return 0; },
+        environ_sizes_get(cp,bp){ if(memRef){ const d = new DataView(memRef.buffer); d.setUint32(cp,0,true); d.setUint32(bp,0,true); } return 0; },
+        environ_get(){ return 0; },
+        proc_exit(c){ throw Error('Unite worker WASM exit ' + c); },
+        clock_time_get(_i,_p,op){ if(memRef) new DataView(memRef.buffer).setBigUint64(op, BigInt(Math.round(performance.now() * 1e6)), true); return 0; }
+      };
+      const instance = await WebAssembly.instantiate(data.module, {env: {emscripten_notify_memory_growth(){}}, wasi_snapshot_preview1: wasi});
+      const ex = instance.exports; memRef = ex.memory; ex._initialize?.();
+      api = {
+        memory: ex.memory, malloc: ex.frame_wasm_alloc, free: ex.frame_wasm_free,
+        prepare: ex.frame_wasm_unite_prepare,
+        begin_surface: ex.frame_wasm_unite_begin_surface, end_surface: ex.frame_wasm_unite_end_surface,
+        surface_counts: ex.frame_wasm_unite_surface_counts, perimeter_counts: ex.frame_wasm_unite_perimeter_counts,
+        surface_vertices: ex.frame_wasm_unite_surface_vertices, surface_indices: ex.frame_wasm_unite_surface_indices,
+        resize_surface: ex.frame_wasm_unite_resize_surface, finish_surface: ex.frame_wasm_unite_finish_surface,
+        contour_slab: ex.frame_wasm_unite_contour_slab,
+        begin_volume: ex.frame_wasm_unite_begin_volume, end_volume: ex.frame_wasm_unite_end_volume,
+        volume_slab: ex.frame_wasm_unite_volume_slab,
+        begin_filter: ex.frame_wasm_unite_begin_filter, filter_tile: ex.frame_wasm_unite_filter_tile,
+        accept_filter_tile: ex.frame_wasm_unite_accept_filter_tile, finish_filter: ex.frame_wasm_unite_finish_filter,
+        volume_bytes: ex.frame_wasm_unite_volume_bytes, contour_volume: ex.frame_wasm_unite_contour_volume,
+        refine_contour: ex.frame_wasm_unite_refine_contour,
+        volume_ingest_hermite: ex.frame_wasm_unite_volume_ingest_hermite,
+        volume_hermite_overflow: ex.frame_wasm_unite_volume_hermite_overflow,
+        prepare_hermite: ex.frame_wasm_unite_prepare_hermite,
+        hermite_qef_data: ex.frame_wasm_unite_hermite_qef_data, hermite_qef_meta: ex.frame_wasm_unite_hermite_qef_meta,
+        finish_hermite: ex.frame_wasm_unite_finish_hermite,
+        volume_begin_restore: ex.frame_wasm_unite_volume_begin_restore,
+        volume_restore_base_packed: ex.frame_wasm_unite_volume_restore_base_packed, volume_restore_base_len: ex.frame_wasm_unite_volume_restore_base_len,
+        volume_restore_smooth_packed: ex.frame_wasm_unite_volume_restore_smooth_packed, volume_restore_smooth_len: ex.frame_wasm_unite_volume_restore_smooth_len,
+        volume_restore_tile: ex.frame_wasm_unite_volume_restore_tile, volume_finish_restore: ex.frame_wasm_unite_volume_finish_restore,
+        prepare_relax: ex.frame_wasm_unite_prepare_relax, relax_vertex_class: ex.frame_wasm_unite_relax_vertex_class,
+        relax_vertex_locks: ex.frame_wasm_unite_relax_vertex_locks, relax_packed_field: ex.frame_wasm_unite_relax_packed_field,
+        relax_packed_field_len: ex.frame_wasm_unite_relax_packed_field_len
+      };
+      const value = prepare(data.parts, data.resolution); pitch = value.cellSize;
+      postMessage({value}, [value.triangles.buffer]);
+    }else if(data.operation === 'begin'){
+      grid = data.dims; origin = data.origin; pitch = data.pitch;
+      if(volume){ api.end_volume(volume); volume = 0; }
+      volume = api.begin_volume(...grid);
+      fastMesh = null; lastRadius = -1; hermiteReusedFast = false;
+      postMessage({value: true});
+    }else if(data.operation === 'slab'){
+      const ptr = allocate(data.field.byteLength);
+      try{
+        new Int16Array(api.memory.buffer, ptr, data.field.length).set(data.field);
+        api.volume_slab(volume, ptr, data.first, data.layers);
+      }finally{ api.free(ptr); }
+      let hPtr = 0;
+      try{
+        const hLen = data.hermite?.length || 0;
+        if(hLen){ hPtr = allocate(data.hermite.byteLength); new Uint32Array(api.memory.buffer, hPtr, hLen).set(data.hermite); }
+        if(hLen || data.hermiteOverflow) api.volume_ingest_hermite(volume, hPtr, hLen, data.hermiteOverflow ? 1 : 0);
+      }finally{ if(hPtr) api.free(hPtr); }
+      postMessage({value: true});
+    }else if(data.operation === 'filter'){
+      postMessage({value: api.begin_filter(volume, data.radius)});
+    }else if(data.operation === 'tile' || data.operation === 'accept'){
+      const {pos, size, pad = 0} = data, length = size.reduce((a, b) => a * (b + 2 * pad), 1), ptr = allocate(2 * length);
+      try{
+        if(data.operation === 'tile'){
+          const active = api.filter_tile(volume, ...pos, ...size, pad, ptr);
+          const value = active ? new Int16Array(api.memory.buffer, ptr, length).slice() : null;
+          postMessage({value}, value ? [value.buffer] : []);
+        }else{
+          new Int16Array(api.memory.buffer, ptr, length).set(data.field);
+          api.accept_filter_tile(volume, ...pos, ...size, ptr);
+          postMessage({value: true});
+        }
+      }finally{ api.free(ptr); }
+    }else if(data.operation === 'filterDone'){
+      api.finish_filter(volume); postMessage({value: true});
+    }else if(data.operation === 'beginRestore'){
+      const dPtr = allocate(12);
+      try{
+        api.volume_begin_restore(volume, dPtr);
+        const workingDims = Array.from(new Int32Array(api.memory.buffer, dPtr, 3));
+        const basePacked = new Int32Array(api.memory.buffer, api.volume_restore_base_packed(volume), api.volume_restore_base_len(volume)).slice();
+        const smoothPacked = new Int32Array(api.memory.buffer, api.volume_restore_smooth_packed(volume), api.volume_restore_smooth_len(volume)).slice();
+        postMessage({value: {basePacked, smoothPacked, workingDims}}, [basePacked.buffer, smoothPacked.buffer]);
+      }finally{ api.free(dPtr); }
+    }else if(data.operation === 'restoreTile'){
+      const {pos, size} = data, total = size[0] * size[1] * size[2], ptr = allocate(total * 2);
+      try{
+        const active = api.volume_restore_tile(volume, ...pos, ...size, ptr);
+        const tile = active ? new Int16Array(api.memory.buffer, ptr, total).slice() : null;
+        postMessage({value: tile}, tile ? [tile.buffer] : []);
+      }finally{ api.free(ptr); }
+    }else if(data.operation === 'acceptRestore'){
+      const {pos, size, field} = data, ptr = allocate(field.byteLength);
+      try{
+        new Int16Array(api.memory.buffer, ptr, field.length).set(field);
+        api.accept_filter_tile(volume, ...pos, ...size, ptr);
+      }finally{ api.free(ptr); }
+      postMessage({value: true});
+    }else if(data.operation === 'finishRestore'){
+      api.volume_finish_restore(volume); postMessage({value: true});
+    }else if(data.operation === 'prepareHermite'){
+      const value = prepareHermite(data), transfers = [];
+      if(value.status === 'READY' && !value.reused && value.qefData?.buffer) transfers.push(value.qefData.buffer, value.qefMeta.buffer);
+      postMessage({value}, transfers);
+    }else if(data.operation === 'finishHermite'){
+      const value = finishHermite(data);
+      const transfers = value && !value.fallback ? [value.vertices.buffer, value.indices.buffer] : [];
+      postMessage({value}, transfers);
+    }else if(data.operation === 'exportRelaxInput'){
+      const value = exportRelaxInput(data);
+      const transfers = value?.packedField ? [value.packedField.buffer, value.vertexClass.buffer, value.vertexLocks.buffer] : [];
+      postMessage({value}, transfers);
+    }else if(data.operation === 'mesh'){
+      const value = mesh(data); postMessage({value}, value ? [value.vertices.buffer, value.indices.buffer] : []);
+    }
+  }catch(error){ postMessage({error: error.message || String(error)}); }
 };
-
 </script>
 <script id="frame-unite-wgsl" type="text/plain">
 struct Params {

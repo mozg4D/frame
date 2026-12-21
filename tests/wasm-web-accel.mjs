@@ -2484,6 +2484,9 @@ async function main() {
         assert.ok(!HTML.includes('function FrameAffineSIMD'), 'index.html must not contain standalone FrameAffineSIMD');
         assert.ok(!HTML.includes('id="frame-unite-wasm"'), 'index.html must not embed frame-unite-wasm');
         assert.equal((HTML.match(/AGFzbQE/g) || []).length, 0, 'index.html must contain zero embedded WASM blobs');
+        const uniteWorkerSrc = extractScript(HTML, 'frame-unite-worker');
+        assert.ok(!uniteWorkerSrc.includes('class SparseField') && !uniteWorkerSrc.includes('class HermiteStore') && !uniteWorkerSrc.includes('function clusterOctreeMDC'),
+            'frame-unite-worker must delegate SparseField/HermiteStore/MDC to WASM');
         assert.ok(!extractScript(HTML, 'frame-spline-kernel').includes('const ge ='), 'frame-spline-kernel must not duplicate DIN/ISO catalogue tables');
 
         const fontBytes = core.splineFontControlBytes();
@@ -2763,8 +2766,11 @@ async function main() {
                 loader.booleanRun(1, { positions: box.positions, indices: box.indices }, { positions: shiftedBox, indices: box.indices });
                 loader.booleanPlanar([[[0,0],[10,0],[10,10],[0,10]]], [[[5,0],[15,0],[15,10],[5,10]]], 1, null);
                 const uk = loader.uniteKernel();
-                uk.begin_surface(8, 8, 8, 1.0, 0, 0, 0);
-                uk.end_surface();
+                const us = uk.begin_surface();
+                uk.end_surface(us);
+                const uv = uk.begin_volume(8, 8, 8);
+                uk.volume_ingest_hermite(uv, 0, 0, 0);
+                uk.end_volume(uv);
             }
         };
         for (let i = 0; i < 5; i++) runAllOnce();

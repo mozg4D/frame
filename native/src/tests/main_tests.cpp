@@ -14823,6 +14823,75 @@ static void testSharedPwaCore(JobSystem& jobs) {
               "unite_kernel::finish_surface drops sub-cell solid speck");
         frame::unite_kernel::end_surface(uSurf);
 
+        // 1b. Phase 2b Native Unite 1:1 parity with shared frame::unite_kernel
+        {
+            auto makeBoxM = [](Vec3f lo, Vec3f hi) -> CanonicalMesh {
+                CanonicalMesh m{};
+                m.positions = {
+                    {lo.x, lo.y, lo.z}, {hi.x, lo.y, lo.z}, {hi.x, hi.y, lo.z}, {lo.x, hi.y, lo.z},
+                    {lo.x, lo.y, hi.z}, {hi.x, lo.y, hi.z}, {hi.x, hi.y, hi.z}, {lo.x, hi.y, hi.z},
+                };
+                m.indices = {
+                    2, 1, 0, 3, 2, 0,  4, 5, 6, 4, 6, 7,
+                    0, 1, 5, 0, 5, 4,  1, 2, 6, 1, 6, 5,
+                    2, 3, 7, 2, 7, 6,  3, 0, 4, 3, 4, 7,
+                };
+                m.recomputeBounds();
+                return m;
+            };
+            // Exact PWA-matching 744-tri cubes (100 mm cubes offset by 50 mm, res=32, s=0, fast=true)
+            const CanonicalMesh cA = makeBoxM({0.0f, 0.0f, 0.0f}, {0.1f, 0.1f, 0.1f});
+            const cad::UniteOperand cubeOps[2] = {
+                {&cA, Mat4d::identity(), 0u},
+                {&cA, Mat4d::translation({0.05, 0.0, 0.0}), 0u},
+            };
+            cad::UniteParams upCubes{};
+            upCubes.resolution = 32u; upCubes.smoothing = 0.0; upCubes.optimize = 0u; upCubes.fast = true;
+            CanonicalMesh outCubes{};
+            CHECK(cad::computeMeshUnite(cubeOps, upCubes, outCubes, &jobs) &&
+                  outCubes.indices.size() == 744u * 3u &&
+                  std::abs(cad::computeSignedMeshVolume(outCubes) - 0.0015) < 1e-5,
+                  "Phase 2b Unite cubes exact 744-tri PWA parity & volume");
+
+            // 3-level nested solid + cavity + island (analytic volume 1296.9 mm^3 = 1.2969e-6 m^3)
+            const CanonicalMesh mA   = makeBoxM({0.0f, 0.0f, 0.0f}, {0.010f, 0.010f, 0.010f});
+            const CanonicalMesh mB   = makeBoxM({0.006f, 0.0008f, 0.0005f}, {0.015f, 0.009f, 0.0094f});
+            const CanonicalMesh mCav = makeBoxM({0.007f, 0.002f, 0.002f}, {0.009f, 0.008f, 0.008f});
+            const CanonicalMesh mIsl = makeBoxM({0.0075f, 0.004f, 0.004f}, {0.0085f, 0.006f, 0.006f});
+            const cad::UniteOperand cavOps[4] = {
+                {&mA, Mat4d::identity(), 0u}, {&mB, Mat4d::identity(), 0u},
+                {&mCav, Mat4d::identity(), 0u}, {&mIsl, Mat4d::identity(), 0u},
+            };
+            cad::UniteParams upCav{};
+            upCav.resolution = 64u; upCav.smoothing = 0.0; upCav.optimize = 75u; upCav.fast = false;
+            CanonicalMesh outCav{};
+            const f64 analyticMm3 = 1000.0 + 5.0 * 8.2 * 8.9 - 2.0 * 6.0 * 6.0 + 1.0 * 2.0 * 2.0;
+            const bool cavOk = cad::computeMeshUnite(cavOps, upCav, outCav, &jobs);
+            const f64 cavMm3 = cavOk ? cad::computeSignedMeshVolume(outCav) * 1e9 : 0.0;
+            CHECK(cavOk && !outCav.indices.empty() && std::abs(cavMm3 / analyticMm3 - 1.0) < 0.01,
+                  "Phase 2b Unite 3-level cavity+island preserves exact alternating volume");
+
+            // Sub-cell debris dropped cleanly to 0 triangles without error
+            const CanonicalMesh dustA = makeBoxM({0.0f, 0.0f, 0.0f}, {0.0004f, 0.0004f, 0.0004f});
+            const CanonicalMesh dustB = makeBoxM({0.016f, 0.0f, 0.0f}, {0.0164f, 0.0004f, 0.0004f});
+            const cad::UniteOperand dustOps[2] = {
+                {&dustA, Mat4d::identity(), 0u}, {&dustB, Mat4d::identity(), 0u},
+            };
+            cad::UniteParams upDust{};
+            upDust.resolution = 8u; upDust.smoothing = 0.0; upDust.optimize = 0u; upDust.fast = true;
+            CanonicalMesh outDust{};
+            CHECK(cad::computeMeshUnite(dustOps, upDust, outDust, &jobs) && outDust.indices.empty(),
+                  "Phase 2b Unite drops sub-cell solid debris to empty valid mesh");
+
+            // Coarse-step (step > 1) smoothing + detail restoration + Quality SDF relaxation
+            cad::UniteParams upCoarse{};
+            upCoarse.resolution = 64u; upCoarse.smoothing = 0.025; upCoarse.optimize = 50u; upCoarse.fast = false;
+            CanonicalMesh outCoarse{};
+            CHECK(cad::computeMeshUnite(cubeOps, upCoarse, outCoarse, &jobs) &&
+                  outCoarse.indices.size() >= 300u && cad::computeSignedMeshVolume(outCoarse) > 0.001,
+                  "Phase 2b Unite coarse-step (step>1) smoothing + Quality SDF relaxation succeeds");
+        }
+
         // 2. CSG Boolean kernel: open-mesh inherited defects, unbounded materials, triangulatePSLGCore, displayEdges, 2D planar Boolean
         const CanonicalMesh cubeA = primitives::makeCube(10.0f, 10.0f, 10.0f);
         const CanonicalMesh cubeB = primitives::makeCube(10.0f, 10.0f, 10.0f);

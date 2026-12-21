@@ -12,10 +12,15 @@
 #include <memory>
 #include <numeric>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 namespace frame::unite_kernel {
+
+namespace unite_mdc {
+struct HermiteState;
+}
 
 namespace {
 
@@ -676,5 +681,11 @@ int contour_slab(Surface* s, const int16_t* field, int nx, int ny, int nz, int f
 
 #include "geometry/unite_field.hpp"
 #include "geometry/unite_quality.hpp"
+#include "geometry/unite_mdc.hpp"
+
+Volume::Volume(int x, int y, int z) : raw(x, y, z) {}
+Volume::~Volume() = default;
+Volume* begin_volume(int x, int y, int z) { return new Volume(x, y, z); }
+void end_volume(Volume* v) { delete v; }
 
 } // namespace frame::unite_kernel

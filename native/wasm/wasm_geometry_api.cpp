@@ -918,3 +918,92 @@ FRAME_WASM_EXPORT unsigned frame_wasm_unite_refine_contour(
     double ox, double oy, double oz, double pitch, unsigned percent, uint32_t* regionCounts) {
     return unite_kernel::refine_contour(s, volume, ox, oy, oz, pitch, percent, regionCounts);
 }
+
+FRAME_WASM_EXPORT void frame_wasm_unite_volume_ingest_hermite(
+    unite_kernel::Volume* v, const uint32_t* words, uint32_t wordCount, int overflow) {
+    unite_kernel::volume_ingest_hermite(v, words, wordCount, overflow);
+}
+
+FRAME_WASM_EXPORT void frame_wasm_unite_volume_clear_hermite(unite_kernel::Volume* v) {
+    unite_kernel::volume_clear_hermite(v);
+}
+
+FRAME_WASM_EXPORT int frame_wasm_unite_volume_hermite_overflow(const unite_kernel::Volume* v) {
+    return unite_kernel::volume_hermite_overflow(v);
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_unite_prepare_hermite(
+    unite_kernel::Volume* v, double ox, double oy, double oz, double pitch) {
+    return unite_kernel::prepare_hermite(v, ox, oy, oz, pitch);
+}
+
+FRAME_WASM_EXPORT const float* frame_wasm_unite_hermite_qef_data(const unite_kernel::Volume* v) {
+    return unite_kernel::hermite_qef_data(v);
+}
+
+FRAME_WASM_EXPORT const uint32_t* frame_wasm_unite_hermite_qef_meta(const unite_kernel::Volume* v) {
+    return unite_kernel::hermite_qef_meta(v);
+}
+
+FRAME_WASM_EXPORT void frame_wasm_unite_solve_qef_batch(
+    const float* qefData, const uint32_t* qefMeta, uint32_t count, float* outSolved) {
+    unite_kernel::solve_qef_batch(qefData, qefMeta, count, outSolved);
+}
+
+FRAME_WASM_EXPORT int frame_wasm_unite_finish_hermite(
+    unite_kernel::Volume* v, unite_kernel::Surface* s, const float* solved,
+    double ox, double oy, double oz, double pitch,
+    unsigned optimize, int fast, uint32_t* outMetrics) {
+    return unite_kernel::finish_hermite(v, s, solved, ox, oy, oz, pitch, optimize, fast, outMetrics);
+}
+
+FRAME_WASM_EXPORT int frame_wasm_unite_volume_begin_restore(unite_kernel::Volume* v, int* outWorkingDims) {
+    return unite_kernel::volume_begin_restore(v, outWorkingDims);
+}
+
+FRAME_WASM_EXPORT const int32_t* frame_wasm_unite_volume_restore_base_packed(const unite_kernel::Volume* v) {
+    return unite_kernel::volume_restore_base_packed(v);
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_unite_volume_restore_base_len(const unite_kernel::Volume* v) {
+    return unite_kernel::volume_restore_base_len(v);
+}
+
+FRAME_WASM_EXPORT const int32_t* frame_wasm_unite_volume_restore_smooth_packed(const unite_kernel::Volume* v) {
+    return unite_kernel::volume_restore_smooth_packed(v);
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_unite_volume_restore_smooth_len(const unite_kernel::Volume* v) {
+    return unite_kernel::volume_restore_smooth_len(v);
+}
+
+FRAME_WASM_EXPORT int frame_wasm_unite_volume_restore_tile(
+    unite_kernel::Volume* v, int x, int y, int z, int w, int h, int d, int16_t* dst) {
+    return unite_kernel::volume_restore_tile(v, x, y, z, w, h, d, dst);
+}
+
+FRAME_WASM_EXPORT void frame_wasm_unite_volume_finish_restore(unite_kernel::Volume* v) {
+    unite_kernel::volume_finish_restore(v);
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_unite_prepare_relax(
+    unite_kernel::Volume* v, const float* vertices, uint32_t nv, const uint32_t* indices, uint32_t ni,
+    const uint8_t* vertexClass, double smoothing, double pitch) {
+    return unite_kernel::prepare_relax(v, vertices, nv, indices, ni, vertexClass, smoothing, pitch);
+}
+
+FRAME_WASM_EXPORT const uint8_t* frame_wasm_unite_relax_vertex_class(const unite_kernel::Volume* v) {
+    return unite_kernel::relax_vertex_class(v);
+}
+
+FRAME_WASM_EXPORT const uint8_t* frame_wasm_unite_relax_vertex_locks(const unite_kernel::Volume* v) {
+    return unite_kernel::relax_vertex_locks(v);
+}
+
+FRAME_WASM_EXPORT const int32_t* frame_wasm_unite_relax_packed_field(const unite_kernel::Volume* v) {
+    return unite_kernel::relax_packed_field(v);
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_unite_relax_packed_field_len(const unite_kernel::Volume* v) {
+    return unite_kernel::relax_packed_field_len(v);
+}

@@ -1,995 +1,1036 @@
 #include "geometry/mesh_unite.hpp"
 
-#include "geometry/retopology.hpp"
+#include "geometry/unite_kernel.hpp"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <bit>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <limits>
-#include <unordered_map>
+#include <numeric>
+#include <vector>
 
 namespace frame::cad {
 
 namespace {
 
-// Validate the geometric topology, including exact coincident shading aliases.
-// A fitted dual vertex can otherwise collapse two different sheets (or land on
-// its neighbour), even when all grid-edge quads were emitted successfully.
-bool closedSurface(const CanonicalMesh& mesh, bool allowContact = false) {
-    struct PointKey {
-        std::array<u32, 3> bits;
-        bool operator==(const PointKey&) const = default;
-    };
-    struct PointHash {
-        size_t operator()(const PointKey& key) const noexcept {
-            return (static_cast<size_t>(key.bits[0]) * 73856093u) ^
-                   (static_cast<size_t>(key.bits[1]) * 19349663u) ^
-                   (static_cast<size_t>(key.bits[2]) * 83492791u);
-        }
-    };
-    std::unordered_map<PointKey, u32, PointHash> points;
-    std::vector<u32> logical(mesh.positions.size());
-    for (size_t i = 0; i < mesh.positions.size(); ++i) {
-        const auto p = mesh.positions[i];
-        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) return false;
-        const PointKey key{{std::bit_cast<u32>(p.x == 0 ? 0.0f : p.x),
-                            std::bit_cast<u32>(p.y == 0 ? 0.0f : p.y),
-                            std::bit_cast<u32>(p.z == 0 ? 0.0f : p.z)}};
-        logical[i] = points.try_emplace(key, static_cast<u32>(points.size())).first->second;
-    }
-    struct Incidence { u32 count = 0; i32 balance = 0; };
-    std::unordered_map<u64, Incidence> edges;
-    std::vector<std::vector<std::pair<u32, u32>>> links(points.size());
-    if (mesh.indices.empty() || mesh.indices.size() % 3 != 0) return false;
-    for (size_t i = 0; i < mesh.indices.size(); i += 3) {
-        const u32 ia = mesh.indices[i], ib = mesh.indices[i + 1], ic = mesh.indices[i + 2];
-        if (ia >= logical.size() || ib >= logical.size() || ic >= logical.size()) return false;
-        const u32 v[3]{logical[ia], logical[ib], logical[ic]};
-        if (v[0] == v[1] || v[1] == v[2] || v[2] == v[0]) return false;
-        const auto pa = mesh.positions[ia], pb = mesh.positions[ib], pc = mesh.positions[ic];
-        const Vec3d a{pa.x, pa.y, pa.z}, b{pb.x, pb.y, pb.z}, c{pc.x, pc.y, pc.z};
-        const auto n = cross(b - a, c - a);
-        if (dot(n, n) == 0.0) return false;
-        for (u32 j = 0; j < 3; ++j) {
-            const u32 from = v[j], to = v[(j + 1) % 3];
-            auto& e = edges[(static_cast<u64>(std::min(from, to)) << 32) | std::max(from, to)];
-            ++e.count;
-            e.balance += from < to ? 1 : -1;
-            if (!allowContact) links[from].emplace_back(to, v[(j + 2) % 3]);
-        }
-    }
-    for (const auto& [key, e] : edges) {
-        (void)key;
-        if (e.balance != 0 || e.count < 2 || (!allowContact && e.count != 2)) return false;
-    }
-    if (allowContact) return true;
-    for (const auto& link : links) {
-        if (link.empty()) continue;
-        std::unordered_map<u32, std::vector<u32>> graph;
-        for (const auto& [a, b] : link) { graph[a].push_back(b); graph[b].push_back(a); }
-        for (const auto& [vertex, adjacent] : graph) {
-            (void)vertex;
-            if (adjacent.size() != 2) return false;
-        }
-        const u32 start = graph.begin()->first;
-        u32 previous = kInvalidU32, current = start;
-        size_t visited = 0;
-        do {
-            const auto& adjacent = graph.at(current);
-            const u32 next = adjacent[0] == previous ? adjacent[1] : adjacent[0];
-            previous = current;
-            current = next;
-            if (++visited > graph.size()) return false;
-        } while (current != start);
-        if (visited != graph.size()) return false;
-    }
-    return true;
-}
+constexpr f64 kMetersToMm = 1000.0;
+constexpr f64 kMmToMeters = 0.001;
+constexpr f64 kOriginJitter[3] = {2.37109375, 2.5234375, 2.69921875};
 
-// A conforming Freudenthal subdivision supplies a manifold sampled fallback
-// when a cell contains several contour sheets or its QEF fit collapses them.
-// Every shared lattice edge (including face diagonals) has one crossing vertex;
-// neighbouring tetrahedra therefore use exactly the same boundary triangulation.
-bool contourTetrahedra(const std::vector<f32>& field, u32 nx, u32 ny, u32 nz,
-                      Vec3f origin, Vec3f cellSize, Vec3d worldCenter, f64 worldScale,
-                      CanonicalMesh& mesh) {
-    mesh.positions.clear();
-    mesh.indices.clear();
-    static constexpr u32 corners[8][3] = {
-        {0,0,0},{1,0,0},{0,1,0},{1,1,0},
-        {0,0,1},{1,0,1},{0,1,1},{1,1,1}
-    };
-    static constexpr u32 tetrahedra[6][4] = {
-        {0,1,3,7},{0,3,2,7},{0,2,6,7},
-        {0,6,4,7},{0,4,5,7},{0,5,1,7}
-    };
-    auto gridIndex = [nx, ny](u32 x, u32 y, u32 z) {
-        return (z * ny + y) * nx + x;
-    };
-    auto gridPosition = [nx, ny, origin, cellSize, worldCenter, worldScale](u32 index) {
-        const Vec3d local{static_cast<f64>(origin.x) + (index % nx) * static_cast<f64>(cellSize.x),
-                          static_cast<f64>(origin.y) + ((index / nx) % ny) * static_cast<f64>(cellSize.y),
-                          static_cast<f64>(origin.z) + (index / (nx * ny)) * static_cast<f64>(cellSize.z)};
-        return worldCenter + local * worldScale;
-    };
-    std::unordered_map<u64, u32> crossings;
-    auto vertex = [&](u32 a, u32 b) {
-        if (b < a) std::swap(a, b);
-        const u64 key = (static_cast<u64>(a) << 32) | b;
-        if (const auto it = crossings.find(key); it != crossings.end()) return it->second;
-        const f64 va = field[a], vb = field[b];
-        const Vec3d pa = gridPosition(a), pb = gridPosition(b);
-        // Keep crossings representably inside their world-space edges so
-        // Float32 publication never merges distinct contour vertices onto a
-        // shared lattice corner after translating by worldCenter.
-        auto interiorMargin = [](f64 lo, f64 hi) {
-            if (lo == hi) return 0.0;
-            const f32 fa = static_cast<f32>(lo), fb = static_cast<f32>(hi);
-            const f64 da = std::abs(static_cast<f64>(std::nextafter(fa, fb)) - lo);
-            const f64 db = std::abs(static_cast<f64>(std::nextafter(fb, fa)) - hi);
-            return 2.0 * std::max(da, db) / std::abs(hi - lo);
-        };
-        const f64 margin = std::min(0.25, std::max({interiorMargin(pa.x, pb.x),
-                                                  interiorMargin(pa.y, pb.y),
-                                                  interiorMargin(pa.z, pb.z)}));
-        const f64 t = std::clamp(va / (va - vb), margin, 1.0 - margin);
-        const u32 result = static_cast<u32>(mesh.positions.size());
-        mesh.positions.push_back((pa + (pb - pa) * t).toFloat());
-        crossings.emplace(key, result);
-        return result;
-    };
-    auto emitTriangle = [&](u32 a, u32 b, u32 c, Vec3d outward) {
-        const auto pa = mesh.positions[a], pb = mesh.positions[b], pc = mesh.positions[c];
-        const Vec3d da{pa.x, pa.y, pa.z}, db{pb.x, pb.y, pb.z}, dc{pc.x, pc.y, pc.z};
-        if (dot(cross(db - da, dc - da), outward) < 0.0) std::swap(b, c);
-        mesh.indices.insert(mesh.indices.end(), {a, b, c});
-    };
-    for (u32 z = 0; z + 1 < nz; ++z) {
-        for (u32 y = 0; y + 1 < ny; ++y) {
-            for (u32 x = 0; x + 1 < nx; ++x) {
-                u32 ids[8], mask = 0;
-                for (u32 c = 0; c < 8; ++c) {
-                    ids[c] = gridIndex(x + corners[c][0], y + corners[c][1], z + corners[c][2]);
-                    if (field[ids[c]] < 0.0f) mask |= 1u << c;
-                }
-                if (mask == 0 || mask == 255) continue;
-                for (const auto& tetra : tetrahedra) {
-                    u32 inside[4], outside[4], ni = 0, no = 0;
-                    Vec3d innerCenter{}, outerCenter{};
-                    for (u32 c : tetra) {
-                        if (mask & (1u << c)) { inside[ni++] = ids[c]; innerCenter = innerCenter + gridPosition(ids[c]); }
-                        else { outside[no++] = ids[c]; outerCenter = outerCenter + gridPosition(ids[c]); }
-                    }
-                    if (ni == 0 || no == 0) continue;
-                    const Vec3d outward = outerCenter * (1.0 / no) - innerCenter * (1.0 / ni);
-                    if (ni == 1) {
-                        const u32 a = vertex(inside[0], outside[0]), b = vertex(inside[0], outside[1]);
-                        const u32 c = vertex(inside[0], outside[2]);
-                        emitTriangle(a, b, c, outward);
-                    } else if (no == 1) {
-                        const u32 a = vertex(outside[0], inside[0]), b = vertex(outside[0], inside[1]);
-                        const u32 c = vertex(outside[0], inside[2]);
-                        emitTriangle(a, b, c, outward);
-                    } else {
-                        const u32 a = vertex(inside[0], outside[0]), b = vertex(inside[0], outside[1]);
-                        const u32 c = vertex(inside[1], outside[1]), d = vertex(inside[1], outside[0]);
-                        const auto pa = mesh.positions[a], pb = mesh.positions[b];
-                        const auto pc = mesh.positions[c], pd = mesh.positions[d];
-                        const Vec3d da{pa.x, pa.y, pa.z}, db{pb.x, pb.y, pb.z};
-                        const Vec3d dc{pc.x, pc.y, pc.z}, dd{pd.x, pd.y, pd.z};
-                        const Vec3d quadN = cross(db - da, dc - da) + cross(dc - da, dd - da);
-                        if (dot(quadN, outward) < 0.0) {
-                            mesh.indices.insert(mesh.indices.end(), {a, c, b, a, d, c});
-                        } else {
-                            mesh.indices.insert(mesh.indices.end(), {a, b, c, a, c, d});
-                        }
-                    }
-                }
-            }
-        }
-    }
-    return closedSurface(mesh);
-}
-
-struct UniteTri {
-    Vec3f a, b, c;
-    Vec3f n; // unit face normal
-    Aabb3f box;
-    Vec3f centroid;
-};
-
-struct SimpleBvhNode {
-    Aabb3f box;
-    u32    leftOrStart = 0;
-    u32    rightOrCnt  = 0; // high bit 0x80000000 = leaf
-    bool isLeaf() const { return (rightOrCnt & 0x80000000u) != 0u; }
-    u32  count() const { return rightOrCnt & 0x7FFFFFFFu; }
-};
-
-struct OperandSdf {
-    std::vector<UniteTri>      tris;
-    std::vector<u32>           triOrder;
-    std::vector<SimpleBvhNode> nodes;
-    Aabb3f                     bounds;
-
-    u32 buildNode(u32 start, u32 end) {
-        const u32 idx = static_cast<u32>(nodes.size());
-        nodes.push_back({});
-        Aabb3f b{}, cb{};
-        for (u32 i = start; i < end; ++i) {
-            const auto& t = tris[triOrder[i]];
-            b.expand(t.box.min);
-            b.expand(t.box.max);
-            cb.expand(t.centroid);
-        }
-        nodes[idx].box = b;
-        const u32 cnt = end - start;
-        if (cnt <= 4) {
-            nodes[idx].leftOrStart = start;
-            nodes[idx].rightOrCnt  = 0x80000000u | cnt;
-            return idx;
-        }
-        const Vec3f ext = cb.max - cb.min;
-        int axis = 0;
-        if (ext.y > ext.x && ext.y >= ext.z) axis = 1;
-        else if (ext.z > ext.x && ext.z >= ext.y) axis = 2;
-        const u32 mid = start + cnt / 2u;
-        auto getAxis = [axis](const Vec3f& v) { return axis == 0 ? v.x : (axis == 1 ? v.y : v.z); };
-        std::nth_element(triOrder.begin() + start, triOrder.begin() + mid, triOrder.begin() + end,
-                         [&](u32 ia, u32 ib) { return getAxis(tris[ia].centroid) < getAxis(tris[ib].centroid); });
-        const u32 left  = buildNode(start, mid);
-        const u32 right = buildNode(mid, end);
-        nodes[idx].leftOrStart = left;
-        nodes[idx].rightOrCnt  = right;
-        return idx;
-    }
-
-    void build() {
-        triOrder.resize(tris.size());
-        for (u32 i = 0; i < tris.size(); ++i) triOrder[i] = i;
-        nodes.clear();
-        if (!tris.empty()) {
-            buildNode(0, static_cast<u32>(tris.size()));
-            bounds = nodes[0].box;
-        }
-    }
-
-    static f32 distSqPointAabb(const Vec3f& p, const Aabb3f& b) {
-        f32 d2 = 0.0f;
-        if (p.x < b.min.x) d2 += (b.min.x - p.x) * (b.min.x - p.x);
-        else if (p.x > b.max.x) d2 += (p.x - b.max.x) * (p.x - b.max.x);
-        if (p.y < b.min.y) d2 += (b.min.y - p.y) * (b.min.y - p.y);
-        else if (p.y > b.max.y) d2 += (p.y - b.max.y) * (p.y - b.max.y);
-        if (p.z < b.min.z) d2 += (b.min.z - p.z) * (b.min.z - p.z);
-        else if (p.z > b.max.z) d2 += (p.z - b.max.z) * (p.z - b.max.z);
-        return d2;
-    }
-
-    static Vec3f closestPointOnTri(const Vec3f& p, const Vec3f& a, const Vec3f& b, const Vec3f& c) {
-        const Vec3f ab = b - a, ac = c - a, ap = p - a;
-        const f32 d1 = dot(ab, ap), d2 = dot(ac, ap);
-        if (d1 <= 0.0f && d2 <= 0.0f) return a;
-        const Vec3f bp = p - b;
-        const f32 d3 = dot(ab, bp), d4 = dot(ac, bp);
-        if (d3 >= 0.0f && d4 <= d3) return b;
-        const f32 vc = d1 * d4 - d3 * d2;
-        if (vc <= 0.0f && d1 >= 0.0f && d3 <= 0.0f) return a + ab * (d1 / std::max(d1 - d3, 1e-12f));
-        const Vec3f cp = p - c;
-        const f32 d5 = dot(ab, cp), d6 = dot(ac, cp);
-        if (d6 >= 0.0f && d5 <= d6) return c;
-        const f32 vb = d5 * d2 - d1 * d6;
-        if (vb <= 0.0f && d2 >= 0.0f && d6 <= 0.0f) return a + ac * (d2 / std::max(d2 - d6, 1e-12f));
-        const f32 va = d3 * d6 - d5 * d4;
-        if (va <= 0.0f && (d4 - d3) >= 0.0f && (d5 - d6) >= 0.0f) {
-            return b + (c - b) * ((d4 - d3) / std::max((d4 - d3) + (d5 - d6), 1e-12f));
-        }
-        const f32 denom = 1.0f / std::max(va + vb + vc, 1e-12f);
-        return a + ab * (vb * denom) + ac * (vc * denom);
-    }
-
-    // Exact signed distance using BVH closest point + solid-angle winding number parity!
-    f32 evalSdf(const Vec3f& p, Vec3f* outGrad = nullptr) const {
-        if (nodes.empty()) return 1e6f;
-        f32 bestD2 = std::numeric_limits<f32>::max();
-        Vec3f bestCp = p;
-        Vec3f bestN{0, 1, 0};
-
-        u32 stack[64];
-        u32 sp = 0;
-        stack[sp++] = 0;
-        while (sp > 0) {
-            const auto& nd = nodes[stack[--sp]];
-            if (distSqPointAabb(p, nd.box) >= bestD2) continue;
-            if (nd.isLeaf()) {
-                const u32 cnt = nd.count();
-                for (u32 i = 0; i < cnt; ++i) {
-                    const auto& t = tris[triOrder[nd.leftOrStart + i]];
-                    const Vec3f cp = closestPointOnTri(p, t.a, t.b, t.c);
-                    const Vec3f diff = p - cp;
-                    const f32 d2 = dot(diff, diff);
-                    if (d2 < bestD2) {
-                        bestD2 = d2;
-                        bestCp = cp;
-                        bestN  = t.n;
-                    }
-                }
-            } else {
-                const u32 l = nd.leftOrStart, r = nd.rightOrCnt;
-                const f32 dl = distSqPointAabb(p, nodes[l].box);
-                const f32 dr = distSqPointAabb(p, nodes[r].box);
-                if (dl < dr) {
-                    if (dr < bestD2 && sp < 64) stack[sp++] = r;
-                    if (dl < bestD2 && sp < 64) stack[sp++] = l;
-                } else {
-                    if (dl < bestD2 && sp < 64) stack[sp++] = l;
-                    if (dr < bestD2 && sp < 64) stack[sp++] = r;
-                }
-            }
-        }
-
-        // Robust inside/outside classification: 3-axis BVH ray parity vote, with exact Van Oosterom–Strackee
-        // solid-angle Generalized Winding Number fallback when rays disagree (open / non-watertight meshes!).
-        bool inside = false;
-        if (p.x >= bounds.min.x && p.x <= bounds.max.x &&
-            p.y >= bounds.min.y && p.y <= bounds.max.y &&
-            p.z >= bounds.min.z && p.z <= bounds.max.z) {
-            auto countRayHits = [&](const Vec3f& dir) -> u32 {
-                u32 hits = 0;
-                const Vec3f invD{1.0f / dir.x, 1.0f / dir.y, 1.0f / dir.z};
-                u32 rsp = 0;
-                stack[rsp++] = 0;
-                while (rsp > 0) {
-                    const auto& nd = nodes[stack[--rsp]];
-                    const Vec3f t0 = {(nd.box.min.x - p.x) * invD.x, (nd.box.min.y - p.y) * invD.y, (nd.box.min.z - p.z) * invD.z};
-                    const Vec3f t1 = {(nd.box.max.x - p.x) * invD.x, (nd.box.max.y - p.y) * invD.y, (nd.box.max.z - p.z) * invD.z};
-                    const f32 tmin = std::max({std::min(t0.x, t1.x), std::min(t0.y, t1.y), std::min(t0.z, t1.z)});
-                    const f32 tmax = std::min({std::max(t0.x, t1.x), std::max(t0.y, t1.y), std::max(t0.z, t1.z)});
-                    if (tmax < 0.0f || tmin > tmax) continue;
-
-                    if (nd.isLeaf()) {
-                        const u32 cnt = nd.count();
-                        for (u32 i = 0; i < cnt; ++i) {
-                            const auto& tr = tris[triOrder[nd.leftOrStart + i]];
-                            const Vec3f e1 = tr.b - tr.a, e2 = tr.c - tr.a;
-                            const Vec3f h = cross(dir, e2);
-                            const f32 det = dot(e1, h);
-                            if (std::abs(det) < 1e-10f) continue;
-                            const f32 invDet = 1.0f / det;
-                            const Vec3f s = p - tr.a;
-                            const f32 u = dot(s, h) * invDet;
-                            if (u < 0.0f || u > 1.0f) continue;
-                            const Vec3f q = cross(s, e1);
-                            const f32 v = dot(dir, q) * invDet;
-                            if (v < 0.0f || u + v > 1.0f) continue;
-                            const f32 tHit = dot(e2, q) * invDet;
-                            if (tHit > 1e-7f) ++hits;
-                        }
-                    } else {
-                        if (rsp + 2 <= 64) {
-                            stack[rsp++] = nd.leftOrStart;
-                            stack[rsp++] = nd.rightOrCnt;
-                        }
-                    }
-                }
-                return hits;
-            };
-            static const Vec3f kDirs[3] = {
-                normalize(Vec3f{1.0f, 0.0001731f, 0.0002317f}),
-                normalize(Vec3f{0.0002113f, 1.0f, 0.0001579f}),
-                normalize(Vec3f{0.0001937f, 0.0002631f, 1.0f}),
-            };
-            const u32 h0 = countRayHits(kDirs[0]) & 1u;
-            const u32 h1 = countRayHits(kDirs[1]) & 1u;
-            if (h0 == h1) {
-                inside = (h0 != 0u);
-            } else {
-                // Disagreement (open shell or grazing edge): compute exact Generalized Winding Number!
-                if (tris.size() <= 4096) {
-                    f64 omega = 0.0;
-                    for (const auto& tr : tris) {
-                        const Vec3d va{tr.a.x - p.x, tr.a.y - p.y, tr.a.z - p.z};
-                        const Vec3d vb{tr.b.x - p.x, tr.b.y - p.y, tr.b.z - p.z};
-                        const Vec3d vc{tr.c.x - p.x, tr.c.y - p.y, tr.c.z - p.z};
-                        const f64 la = length(va), lb = length(vb), lc = length(vc);
-                        if (la < 1e-10 || lb < 1e-10 || lc < 1e-10) continue;
-                        const f64 num = dot(va, cross(vb, vc));
-                        const f64 den = la * lb * lc + dot(va, vb) * lc + dot(vb, vc) * la + dot(vc, va) * lb;
-                        omega += 2.0 * std::atan2(num, den);
-                    }
-                    const f64 wn = omega / (4.0 * kPiD);
-                    inside = (std::abs(wn) > 0.5);
-                } else {
-                    const u32 h2 = countRayHits(kDirs[2]) & 1u;
-                    inside = ((h0 + h1 + h2) >= 2u);
-                }
-            }
-        }
-
-        const f32 dist = std::sqrt(bestD2);
-        if (outGrad) {
-            const Vec3f diff = p - bestCp;
-            const f32 dl = length(diff);
-            *outGrad = (dl > 1e-6f) ? (diff * ((inside ? -1.0f : 1.0f) / dl)) : bestN;
-        }
-        return inside ? -dist : dist;
-    }
-};
-
-// Polynomial smooth minimum (C1 smooth union for Unite smoothing > 0)
-inline f32 smoothMin(f32 a, f32 b, f32 k) {
-    if (k <= 1e-6f) return std::min(a, b);
-    const f32 h = std::max(k - std::abs(a - b), 0.0f) / k;
-    return std::min(a, b) - h * h * k * 0.25f;
-}
-
-inline f32 smoothMax(f32 a, f32 b, f32 k) {
-    return -smoothMin(-a, -b, k);
-}
-
-// Compute connected shell components inside an operand's triangle soup (so a single mesh with an enclosed
-// inner shell OR two separate operands both participate in alternating solid/cavity nesting!).
-std::vector<OperandSdf> splitOperandIntoShells(const std::vector<UniteTri>& tris) {
-    std::vector<OperandSdf> out;
-    if (tris.empty()) return out;
-
-    struct QKey {
-        i64 x, y, z;
-        bool operator==(const QKey&) const = default;
-    };
-    struct QKeyHash {
-        size_t operator()(const QKey& k) const noexcept {
-            u64 h = static_cast<u64>(k.x) * 73856093ull ^ static_cast<u64>(k.y) * 19349663ull ^ static_cast<u64>(k.z) * 83492791ull;
-            h ^= h >> 33; h *= 0xff51afd7ed558ccdull; h ^= h >> 33;
-            return static_cast<size_t>(h);
-        }
-    };
-    auto qpt = [](const Vec3f& p) -> QKey {
-        return {static_cast<i64>(std::llround(static_cast<f64>(p.x) * 1e5)),
-                static_cast<i64>(std::llround(static_cast<f64>(p.y) * 1e5)),
-                static_cast<i64>(std::llround(static_cast<f64>(p.z) * 1e5))};
-    };
-
-    const u32 tc = static_cast<u32>(tris.size());
-    std::unordered_map<QKey, u32, QKeyHash> vMap;
-    vMap.reserve(tc * 2u);
-    std::vector<std::array<u32, 3>> triV(tc);
-    auto getV = [&](const Vec3f& p) -> u32 {
-        const QKey k = qpt(p);
-        auto it = vMap.find(k);
-        if (it != vMap.end()) return it->second;
-        const u32 id = static_cast<u32>(vMap.size());
-        vMap.emplace(k, id);
-        return id;
-    };
-    for (u32 t = 0; t < tc; ++t) {
-        triV[t] = {getV(tris[t].a), getV(tris[t].b), getV(tris[t].c)};
-    }
-    const u32 vc = static_cast<u32>(vMap.size());
-    std::vector<u32> parent(vc);
-    for (u32 i = 0; i < vc; ++i) parent[i] = i;
-    auto findRoot = [&](u32 x) {
-        while (parent[x] != x) { parent[x] = parent[parent[x]]; x = parent[x]; }
-        return x;
-    };
-    auto uniteV = [&](u32 a, u32 b) {
-        a = findRoot(a); b = findRoot(b);
-        if (a != b) parent[b] = a;
-    };
-    for (u32 t = 0; t < tc; ++t) {
-        uniteV(triV[t][0], triV[t][1]);
-        uniteV(triV[t][1], triV[t][2]);
-    }
-    std::unordered_map<u32, u32> compIdx;
-    for (u32 t = 0; t < tc; ++t) {
-        const u32 r = findRoot(triV[t][0]);
-        auto [it, ins] = compIdx.emplace(r, static_cast<u32>(out.size()));
-        if (ins) out.emplace_back();
-        out[it->second].tris.push_back(tris[t]);
-    }
-    for (auto& s : out) s.build();
-    return out;
-}
-
-// Determine strictly-enclosed shell nesting depth (AGENTS.md: strictly enclosed disjoint boundaries alternate solid & cavity).
-std::vector<u32> computeShellNestingLevels(const std::vector<OperandSdf>& shells) {
-    const size_t n = shells.size();
-    std::vector<u32> levels(n, 0u);
-    if (n <= 1) return levels;
-
-    auto boxesIntersectStrict = [](const Aabb3f& inner, const Aabb3f& outer) -> bool {
-        const f32 eps = 1e-6f;
-        return inner.min.x > outer.min.x + eps && inner.max.x < outer.max.x - eps &&
-               inner.min.y > outer.min.y + eps && inner.max.y < outer.max.y - eps &&
-               inner.min.z > outer.min.z + eps && inner.max.z < outer.max.z - eps;
-    };
-    for (size_t i = 0; i < n; ++i) {
-        if (shells[i].tris.empty()) continue;
-        // Sample representative points on shell i (first vertex + box center + a few vertices)
-        const Vec3f sampleA = shells[i].tris[0].a;
-        const Vec3f sampleB = shells[i].tris[shells[i].tris.size() / 2].centroid;
-        u32 depth = 0u;
-        for (size_t j = 0; j < n; ++j) {
-            if (i == j || shells[j].tris.empty()) continue;
-            if (!boxesIntersectStrict(shells[i].bounds, shells[j].bounds)) continue;
-            // Verify shell i is genuinely strictly inside shell j (negative SDF at sample points & no boundary overlap)
-            if (shells[j].evalSdf(sampleA) < -1e-6f && shells[j].evalSdf(sampleB) < -1e-6f) {
-                ++depth;
-            }
-        }
-        levels[i] = depth;
-    }
-    return levels;
-}
-} // namespace
-
-static bool computeMeshUniteNormalized(std::span<const UniteOperand> operands,
-                      const UniteParams& params,
-                      Vec3d worldCenter,
-                      f64 worldScale,
-                      CanonicalMesh& outMesh,
-                      JobSystem* jobs) {
-    outMesh = CanonicalMesh{};
-    outMesh.name = "Unite";
-    if (operands.empty()) return false;
-
-    std::vector<OperandSdf> sdfs;
-    Aabb3f totalBox{};
-    for (const auto& op : operands) {
-        if (!op.mesh || op.mesh->indices.size() < 3) continue;
-        std::vector<UniteTri> opTris;
-        const bool flipWinding = (op.relativeTransform.determinant3x3() < 0.0);
-        const size_t tc = op.mesh->indices.size() / 3;
-        opTris.reserve(tc);
-        for (size_t t = 0; t < tc; ++t) {
-            const u32 i0 = op.mesh->indices[t * 3 + 0];
-            const u32 i1 = op.mesh->indices[t * 3 + (flipWinding ? 2 : 1)];
-            const u32 i2 = op.mesh->indices[t * 3 + (flipWinding ? 1 : 2)];
-            const Vec3d pa = op.relativeTransform.transformPoint({op.mesh->positions[i0].x, op.mesh->positions[i0].y, op.mesh->positions[i0].z});
-            const Vec3d pb = op.relativeTransform.transformPoint({op.mesh->positions[i1].x, op.mesh->positions[i1].y, op.mesh->positions[i1].z});
-            const Vec3d pc = op.relativeTransform.transformPoint({op.mesh->positions[i2].x, op.mesh->positions[i2].y, op.mesh->positions[i2].z});
-            UniteTri tr{};
-            tr.a = {static_cast<f32>(pa.x), static_cast<f32>(pa.y), static_cast<f32>(pa.z)};
-            tr.b = {static_cast<f32>(pb.x), static_cast<f32>(pb.y), static_cast<f32>(pb.z)};
-            tr.c = {static_cast<f32>(pc.x), static_cast<f32>(pc.y), static_cast<f32>(pc.z)};
-            const Vec3f cr = cross(tr.b - tr.a, tr.c - tr.a);
-            const f32 cl = length(cr);
-            if (cl < 1e-10f) continue;
-            tr.n = cr * (1.0f / cl);
-            tr.box.expand(tr.a); tr.box.expand(tr.b); tr.box.expand(tr.c);
-            tr.centroid = (tr.a + tr.b + tr.c) * (1.0f / 3.0f);
-            totalBox.expand(tr.box.min);
-            totalBox.expand(tr.box.max);
-            opTris.push_back(tr);
-        }
-        auto shells = splitOperandIntoShells(opTris);
-        for (auto& sh : shells) {
-            if (!sh.tris.empty()) sdfs.push_back(std::move(sh));
-        }
-    }
-    if (sdfs.empty()) return false;
-
-    // Classify strictly-enclosed disjoint shells into alternating solid (even) / cavity (odd) nesting levels (BUG-C004)!
-    const std::vector<u32> shellLevels = computeShellNestingLevels(sdfs);
-    u32 maxShellLevel = 0u;
-    for (u32 lv : shellLevels) maxShellLevel = std::max(maxShellLevel, lv);
-
-    const f32 smoothR = static_cast<f32>(std::max(params.smoothing, 0.0));
-
-    // Grid sizing: ALWAYS cover complete operand bounds + full smoothing support at BOTH ends.
-    // Refine individual thin axes so sub-cell plates/walls stay resolved without blowing up memory!
-    u32 targetMaxCells = std::clamp<u32>(params.resolution, 8u, 512u);
-    const Vec3f rawExt = totalBox.max - totalBox.min;
-    const f32 longest = std::max({rawExt.x, rawExt.y, rawExt.z, 1e-4f});
-
-    // Precompute per-shell AABBs & minimum positive thickness per axis across all operands
-    std::vector<Aabb3f> opBoxes(sdfs.size());
-    Vec3f minAxisThick{longest, longest, longest};
-    for (size_t k = 0; k < sdfs.size(); ++k) {
-        if (!sdfs[k].nodes.empty()) {
-            opBoxes[k] = sdfs[k].nodes[0].box;
-            const Vec3f ext = opBoxes[k].max - opBoxes[k].min;
-            if (ext.x > 1e-6f) minAxisThick.x = std::min(minAxisThick.x, ext.x);
-            if (ext.y > 1e-6f) minAxisThick.y = std::min(minAxisThick.y, ext.y);
-            if (ext.z > 1e-6f) minAxisThick.z = std::min(minAxisThick.z, ext.z);
-        }
-    }
-
-    auto computeGridDims = [&](u32 maxCells, Vec3f& outCellSz, Vec3f& outOrigin, u32& outNx, u32& outNy, u32& outNz) {
-        const f32 baseCell = longest / static_cast<f32>(maxCells);
-        auto axisCell = [&](f32 thick, f32 ext) -> f32 {
-            f32 c = baseCell;
-            if (thick > 1e-6f && c > thick * 0.45f) {
-                c = std::max(thick * 0.35f, ext / 128.0f);
-            }
-            return std::max(c, 1e-6f);
-        };
-        outCellSz = {axisCell(minAxisThick.x, rawExt.x),
-                     axisCell(minAxisThick.y, rawExt.y),
-                     axisCell(minAxisThick.z, rawExt.z)};
-        const Vec3f pad{
-            std::max(outCellSz.x * 3.0f, smoothR * 2.0f + outCellSz.x * 3.0f),
-            std::max(outCellSz.y * 3.0f, smoothR * 2.0f + outCellSz.y * 3.0f),
-            std::max(outCellSz.z * 3.0f, smoothR * 2.0f + outCellSz.z * 3.0f)
-        };
-        outOrigin = totalBox.min - pad;
-        const Vec3f span = (totalBox.max + pad) - outOrigin;
-        outNx = std::max<u32>(4u, static_cast<u32>(std::ceil(span.x / outCellSz.x)) + 1u);
-        outNy = std::max<u32>(4u, static_cast<u32>(std::ceil(span.y / outCellSz.y)) + 1u);
-        outNz = std::max<u32>(4u, static_cast<u32>(std::ceil(span.z / outCellSz.z)) + 1u);
-    };
-
-    Vec3f cellSz{}, origin{};
-    u32 nx = 4, ny = 4, nz = 4;
-    computeGridDims(targetMaxCells, cellSz, origin, nx, ny, nz);
-    while (static_cast<u64>(nx) * ny * nz > 24000000ull && targetMaxCells > 24u) {
-        targetMaxCells = (targetMaxCells * 3u) / 4u;
-        computeGridDims(targetMaxCells, cellSz, origin, nx, ny, nz);
-    }
-    const f32 maxCellSize = std::max({cellSz.x, cellSz.y, cellSz.z});
-    const size_t totalPts = static_cast<size_t>(nx) * ny * nz;
-
-    auto idx3 = [nx, ny](u32 x, u32 y, u32 z) -> size_t {
-        return (static_cast<size_t>(z) * ny + y) * nx + x;
-    };
-
-    const f32 narrowBand = smoothR * 2.5f + maxCellSize * 3.0f;
-    auto boxExteriorDist = [](Vec3f p, const Aabb3f& b) -> f32 {
-        const f32 dx = std::max({b.min.x - p.x, 0.0f, p.x - b.max.x});
-        const f32 dy = std::max({b.min.y - p.y, 0.0f, p.y - b.max.y});
-        const f32 dz = std::max({b.min.z - p.z, 0.0f, p.z - b.max.z});
-        return std::sqrt(dx * dx + dy * dy + dz * dz);
-    };
-
-    // Combined multi-level SDF evaluator (even nesting levels = solid union, odd levels = cavity subtraction!)
-    auto evalCombinedSdf = [&](const Vec3f& p, Vec3f* outGrad) -> f32 {
-        f32 d = 1e6f;
-        Vec3f bestGrad{0, 1, 0};
-        for (u32 lv = 0; lv <= maxShellLevel; ++lv) {
-            f32 lvD = 1e6f;
-            Vec3f lvGrad{0, 1, 0};
-            bool anyAtLv = false;
-            for (size_t k = 0; k < sdfs.size(); ++k) {
-                if (shellLevels[k] != lv) continue;
-                const f32 bd = boxExteriorDist(p, opBoxes[k]);
-                Vec3f g{};
-                const f32 dk = (!outGrad && bd > narrowBand) ? bd : sdfs[k].evalSdf(p, outGrad ? &g : nullptr);
-                if (!anyAtLv) {
-                    lvD = dk; lvGrad = g; anyAtLv = true;
-                } else {
-                    if (dk < lvD) lvGrad = g;
-                    lvD = smoothMin(lvD, dk, smoothR);
-                }
-            }
-            if (!anyAtLv) continue;
-            if (lv == 0u) {
-                d = lvD; bestGrad = lvGrad;
-            } else if ((lv & 1u) == 1u) {
-                // Cavity: subtract inner shell -> max(d, -lvD)
-                if (-lvD > d) bestGrad = lvGrad * -1.0f;
-                d = smoothMax(d, -lvD, smoothR);
-            } else {
-                // Solid island inside cavity
-                if (lvD < d) bestGrad = lvGrad;
-                d = smoothMin(d, lvD, smoothR);
-            }
-        }
-        if (outGrad) *outGrad = bestGrad;
-        return d;
-    };
-
-    // Sample combined signed distance field on grid in parallel across CPU cores!
-    std::vector<f32> field(totalPts, 1e6f);
-    auto sampleZSlice = [&](u32 z) {
-        const f32 pz = origin.z + static_cast<f32>(z) * cellSz.z;
-        for (u32 y = 0; y < ny; ++y) {
-            const f32 py = origin.y + static_cast<f32>(y) * cellSz.y;
-            for (u32 x = 0; x < nx; ++x) {
-                const Vec3f p{origin.x + static_cast<f32>(x) * cellSz.x, py, pz};
-                f32 minBoxD = 1e30f;
-                for (size_t k = 0; k < opBoxes.size(); ++k) {
-                    minBoxD = std::min(minBoxD, boxExteriorDist(p, opBoxes[k]));
-                }
-                if (minBoxD > narrowBand) {
-                    field[idx3(x, y, z)] = minBoxD;
-                    continue;
-                }
-                field[idx3(x, y, z)] = evalCombinedSdf(p, nullptr);
-            }
-        }
-    };
-
-    JobSystem& jobPool = jobs ? *jobs : JobSystem::shared();
-    if (totalPts >= 8192u && nz > 1u && jobPool.threadCount() > 1u) {
-        jobPool.parallelFor(nz, 1u, [&](u32 zb, u32 ze) {
-            for (u32 z = zb; z < ze; ++z) sampleZSlice(z);
-        });
+template <typename Fn>
+void runParallel(JobSystem* jobs, u32 count, u32 grain, Fn&& fn) {
+    if (count == 0u) return;
+    JobSystem& pool = jobs ? *jobs : JobSystem::shared();
+    if (count >= grain * 2u && pool.threadCount() > 1u) {
+        pool.parallelFor(count, grain, std::forward<Fn>(fn));
     } else {
-        for (u32 z = 0; z < nz; ++z) sampleZSlice(z);
+        fn(0u, count);
     }
+}
 
-    // Optional narrow-band 3D smoothing filter when smoothing > maxCellSize * 0.5
-    if (smoothR > maxCellSize * 0.5f) {
-        const u32 passes = std::clamp<u32>(static_cast<u32>(std::lround(smoothR / maxCellSize)), 1u, 4u);
-        std::vector<f32> tmp(field.size());
-        for (u32 pass = 0; pass < passes; ++pass) {
-            tmp = field;
-            for (u32 z = 1; z + 1 < nz; ++z) {
-                for (u32 y = 1; y + 1 < ny; ++y) {
-                    for (u32 x = 1; x + 1 < nx; ++x) {
-                        const size_t id = idx3(x, y, z);
-                        if (std::abs(field[id]) > smoothR * 2.5f + maxCellSize * 2.0f) continue;
-                        const f32 avg = (field[idx3(x - 1, y, z)] + field[idx3(x + 1, y, z)] +
-                                         field[idx3(x, y - 1, z)] + field[idx3(x, y + 1, z)] +
-                                         field[idx3(x, y, z - 1)] + field[idx3(x, y, z + 1)] +
-                                         field[id] * 2.0f) * 0.125f;
-                        tmp[id] = avg;
-                    }
-                }
-            }
-            field.swap(tmp);
-        }
+// Round-to-nearest-even matching WGSL round().
+inline f32 roundEvenF(f32 x) {
+    return std::nearbyintf(x);
+}
+
+inline f32 smoothstepF(f32 edge0, f32 edge1, f32 x) {
+    const f32 t = std::clamp((x - edge0) / (edge1 - edge0), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+inline u32 encodeOct24(f32 nx, f32 ny, f32 nz) {
+    const f32 l1 = std::fabs(nx) + std::fabs(ny) + std::fabs(nz);
+    if (l1 <= 1.0e-30f) return 0u;
+    f32 vx = nx / l1, vy = ny / l1, vz = nz / l1;
+    if (vz < 0.0f) {
+        const f32 sx = vx >= 0.0f ? 1.0f : -1.0f;
+        const f32 sy = vy >= 0.0f ? 1.0f : -1.0f;
+        const f32 tvx = (1.0f - std::fabs(vy)) * sx;
+        const f32 tvy = (1.0f - std::fabs(vx)) * sy;
+        vx = tvx;
+        vy = tvy;
     }
+    const u32 ux = static_cast<u32>(std::clamp(roundEvenF((vx * 0.5f + 0.5f) * 4095.0f), 0.0f, 4095.0f));
+    const u32 uy = static_cast<u32>(std::clamp(roundEvenF((vy * 0.5f + 0.5f) * 4095.0f), 0.0f, 4095.0f));
+    return ux | (uy << 12u);
+}
 
-    // Surface Nets / Dual Contouring vertex placement per sign-changing cell
-    const u32 cxN = nx - 1u, cyN = ny - 1u, czN = nz - 1u;
-    auto cellIdx = [cxN, cyN](u32 x, u32 y, u32 z) -> size_t {
-        return (static_cast<size_t>(z) * cyN + y) * cxN + x;
-    };
-    std::vector<u32> cellVert(static_cast<size_t>(cxN) * cyN * czN, kInvalidU32);
+// =============================================================================
+// Stage 2: Exact port of frame-unite-wgsl (small/large/scan/pack) with L2 tiles
+// =============================================================================
 
-    static constexpr u32 kCubeEdges[12][2] = {
-        {0,1},{2,3},{4,5},{6,7},
-        {0,2},{1,3},{4,6},{5,7},
-        {0,4},{1,5},{2,6},{3,7}
-    };
-    static constexpr u32 kCornerOff[8][3] = {
-        {0,0,0},{1,0,0},{0,1,0},{1,1,0},
-        {0,0,1},{1,0,1},{0,1,1},{1,1,1}
-    };
+struct RasterEvent {
+    i32 winding = 0;
+    u32 sample  = 0u;
+    u32 normal  = 0u;
+};
 
-    for (u32 z = 0; z < czN; ++z) {
-        for (u32 y = 0; y < cyN; ++y) {
-            for (u32 x = 0; x < cxN; ++x) {
-                f32 val[8];
-                u32 mask = 0;
-                for (u32 c = 0; c < 8; ++c) {
-                    val[c] = field[idx3(x + kCornerOff[c][0], y + kCornerOff[c][1], z + kCornerOff[c][2])];
-                    if (val[c] < 0.0f) mask |= (1u << c);
-                }
-                if (mask == 0u || mask == 255u) continue;
+struct RayRange {
+    i32 total        = 0;
+    u32 firstFromEnd = 0u;
+    u32 lastPlusOne  = 0u;
+};
 
-                // Average exact zero-crossing points on sign-changing edges
-                Vec3f acc{0, 0, 0};
-                u32 crossings = 0;
-                for (u32 e = 0; e < 12; ++e) {
-                    const u32 c0 = kCubeEdges[e][0], c1 = kCubeEdges[e][1];
-                    const bool s0 = (val[c0] < 0.0f), s1 = (val[c1] < 0.0f);
-                    if (s0 == s1) continue;
-                    const f32 denom = val[c1] - val[c0];
-                    const f32 t = std::abs(denom) > 1e-12f ? std::clamp(-val[c0] / denom, 0.0f, 1.0f) : 0.5f;
-                    const Vec3f p0{origin.x + static_cast<f32>(x + kCornerOff[c0][0]) * cellSz.x,
-                                   origin.y + static_cast<f32>(y + kCornerOff[c0][1]) * cellSz.y,
-                                   origin.z + static_cast<f32>(z + kCornerOff[c0][2]) * cellSz.z};
-                    const Vec3f p1{origin.x + static_cast<f32>(x + kCornerOff[c1][0]) * cellSz.x,
-                                   origin.y + static_cast<f32>(y + kCornerOff[c1][1]) * cellSz.y,
-                                   origin.z + static_cast<f32>(z + kCornerOff[c1][2]) * cellSz.z};
-                    acc = acc + (p0 * (1.0f - t) + p1 * t);
-                    ++crossings;
-                }
-                if (crossings == 0) continue;
-                Vec3f vp = acc * (1.0f / static_cast<f32>(crossings));
+struct ProjTri {
+    i32 ax, ay, bx, by, cx, cy;
+    f32 dz0, dz1, dz2;
+    i64 area;
+    i32 delta;
+    u32 normalW;
+    u32 oct24;
+    i32 loX, loY, hiX, hiY;
+};
 
-                // True 3x3 Hermite QEF Dual Contouring when !fast (preserves sharp CAD corners & edges!)
-                if (!params.fast) {
-                    const Vec3f cMin{origin.x + static_cast<f32>(x) * cellSz.x,
-                                     origin.y + static_cast<f32>(y) * cellSz.y,
-                                     origin.z + static_cast<f32>(z) * cellSz.z};
-                    const Vec3f cMax = cMin + cellSz;
+inline i64 turn2D(i32 ax, i32 ay, i32 bx, i32 by, i32 qx, i32 qy) {
+    return static_cast<i64>(bx - ax) * static_cast<i64>(qy - ay) -
+           static_cast<i64>(by - ay) * static_cast<i64>(qx - ax);
+}
 
-                    // Accumulate A^T A (symmetric 3x3) and A^T b from Hermite (p_k, n_k) at every edge crossing
-                    f64 ata[6] = {0, 0, 0, 0, 0, 0}; // xx, xy, xz, yy, yz, zz
-                    f64 atb[3] = {0, 0, 0};
-                    for (u32 e = 0; e < 12; ++e) {
-                        const u32 c0 = kCubeEdges[e][0], c1 = kCubeEdges[e][1];
-                        if ((val[c0] < 0.0f) == (val[c1] < 0.0f)) continue;
-                        const f32 denom = val[c1] - val[c0];
-                        const f32 t = std::abs(denom) > 1e-12f ? std::clamp(-val[c0] / denom, 0.0f, 1.0f) : 0.5f;
-                        const Vec3f p0{origin.x + static_cast<f32>(x + kCornerOff[c0][0]) * cellSz.x,
-                                       origin.y + static_cast<f32>(y + kCornerOff[c0][1]) * cellSz.y,
-                                       origin.z + static_cast<f32>(z + kCornerOff[c0][2]) * cellSz.z};
-                        const Vec3f p1{origin.x + static_cast<f32>(x + kCornerOff[c1][0]) * cellSz.x,
-                                       origin.y + static_cast<f32>(y + kCornerOff[c1][1]) * cellSz.y,
-                                       origin.z + static_cast<f32>(z + kCornerOff[c1][2]) * cellSz.z};
-                        const Vec3f pk = p0 * (1.0f - t) + p1 * t;
+inline bool covers2D(i64 w, i32 ax, i32 ay, i32 bx, i32 by) {
+    return w > 0 || (w == 0 && (by > ay || (by == ay && bx < ax)));
+}
 
-                        // Evaluate exact analytical SDF gradient (or central difference when smooth-blended)
-                        Vec3f nk{0, 1, 0};
-                        if (smoothR <= 1e-5f) {
-                            evalCombinedSdf(pk, &nk);
-                        } else {
-                            const f32 ex = cellSz.x * 0.25f;
-                            const f32 ey = cellSz.y * 0.25f;
-                            const f32 ez = cellSz.z * 0.25f;
-                            nk = {(evalCombinedSdf(pk + Vec3f{ex,0,0}, nullptr) - evalCombinedSdf(pk - Vec3f{ex,0,0}, nullptr)) / ex,
-                                  (evalCombinedSdf(pk + Vec3f{0,ey,0}, nullptr) - evalCombinedSdf(pk - Vec3f{0,ey,0}, nullptr)) / ey,
-                                  (evalCombinedSdf(pk + Vec3f{0,0,ez}, nullptr) - evalCombinedSdf(pk - Vec3f{0,0,ez}, nullptr)) / ez};
-                        }
-                        const f32 nl = length(nk);
-                        if (nl < 1e-6f) continue;
-                        nk = nk * (1.0f / nl);
+inline u32 votesRay(i32 w, i32 total) {
+    return static_cast<u32>(w != 0) + static_cast<u32>(w - total != 0);
+}
 
-                        // Shift coordinates relative to mass point `vp` for optimal conditioning!
-                        const f64 rx = static_cast<f64>(pk.x - vp.x);
-                        const f64 ry = static_cast<f64>(pk.y - vp.y);
-                        const f64 rz = static_cast<f64>(pk.z - vp.z);
-                        const f64 nx_ = nk.x, ny_ = nk.y, nz_ = nk.z;
-                        const f64 dPlane = nx_ * rx + ny_ * ry + nz_ * rz;
-                        ata[0] += nx_ * nx_; ata[1] += nx_ * ny_; ata[2] += nx_ * nz_;
-                        ata[3] += ny_ * ny_; ata[4] += ny_ * nz_; ata[5] += nz_ * nz_;
-                        atb[0] += nx_ * dPlane; atb[1] += ny_ * dPlane; atb[2] += nz_ * dPlane;
-                    }
+inline u32 proximityRay(u32 sample, bool right) {
+    if (sample == 0u) return 0u;
+    const f32 f = static_cast<f32>(((sample >> 8u) & 65535u) - 1u) / 65534.0f;
+    const f32 dist = (right ? (1.0f - f) : f) * static_cast<f32>(sample >> 24u) / 255.0f;
+    return static_cast<u32>(roundEvenF((1.0f - dist) * 4094.0f));
+}
 
-                    // Solve symmetric 3x3 QEF via Jacobi eigendecomposition + truncated SVD pseudoinverse
-                    // (naturally preserves 1D planes, 2D sharp edges, AND 3D sharp corners without blowing up!)
-                    f64 M[3][3] = {
-                        {ata[0], ata[1], ata[2]},
-                        {ata[1], ata[3], ata[4]},
-                        {ata[2], ata[4], ata[5]}
+struct LevelRange {
+    u32 first = 0u;
+    u32 count = 0u;
+    u32 level = 0u;
+};
+
+void rasterizeVolume(unite_kernel::Volume* volume,
+                     const std::vector<f32>& triangles,
+                     const std::vector<LevelRange>& ranges,
+                     const f32 origin[3],
+                     f32 inv,
+                     const int dims[3],
+                     int fp,
+                     JobSystem* jobs) {
+    const u32 nx = static_cast<u32>(dims[0]);
+    const u32 ny = static_cast<u32>(dims[1]);
+    const u32 nz = static_cast<u32>(dims[2]);
+    const u32 plane = nx * ny;
+    constexpr u32 kHalo = 2u;
+    constexpr u32 kExtra = 2u * kHalo + 1u;
+
+    // Choose bounded Z-slab depth matching PWA's multi-slab layout.
+    const u64 slabBudgetCells = (108ull * 1024ull * 1024ull) / 12ull;
+    const u32 budgetDepth = static_cast<u32>(std::max<i64>(
+        1, static_cast<i64>(slabBudgetCells / std::max<u64>(plane, 1ull)) - static_cast<i64>(kExtra)));
+    const u32 maxDepth = std::min<u32>(
+        nz > 1u ? (nz - 1u) : 1u,
+        budgetDepth >= 8u ? (8u * (budgetDepth / 8u)) : budgetDepth);
+
+    const size_t maxCap = static_cast<size_t>(plane) * static_cast<size_t>(maxDepth + kExtra);
+    std::vector<u32> state(maxCap);
+    std::vector<int16_t> packed(maxCap);
+    std::vector<ProjTri> proj;
+
+    constexpr int kTile = 8;
+
+    for (u32 first = 0u; first + 1u < nz; first += maxDepth) {
+        const u32 depth = std::min<u32>(maxDepth, (nz - 1u) - first);
+        const u32 localZ = depth + kExtra;
+        const u32 layers = (first + depth == nz - 1u) ? (depth + 1u) : depth;
+        const size_t nCells = static_cast<size_t>(plane) * static_cast<size_t>(localZ);
+        const i32 zBase = static_cast<i32>(first) - static_cast<i32>(kHalo);
+        const u32 slabDims[3] = {nx, ny, localZ};
+        const u32 axisStrides[3] = {1u, nx, plane};
+
+        for (const auto& range : ranges) {
+            if (range.count == 0u) continue;
+            std::fill_n(state.data(), nCells, 0u);
+
+            for (u32 axis = 0u; axis < 3u; ++axis) {
+                const u32 u = (axis + 1u) % 3u;
+                const u32 v = (axis + 2u) % 3u;
+                const u32 du = slabDims[u];
+                const u32 dv = slabDims[v];
+                const u32 da = slabDims[axis];
+                const u32 sU = axisStrides[u];
+                const u32 sV = axisStrides[v];
+                const u32 sA = axisStrides[axis];
+                const f32 fpF = static_cast<f32>(fp);
+                const i32 zShift = zBase * fp;
+                const i32 shiftU = (u == 2u) ? zShift : 0;
+                const i32 shiftV = (v == 2u) ? zShift : 0;
+                const bool oddLevel = (range.level & 1u) != 0u;
+
+                proj.clear();
+                proj.reserve(range.count);
+                for (u32 ti = 0u; ti < range.count; ++ti) {
+                    const size_t base = static_cast<size_t>(range.first + ti) * 9u;
+                    const f32 a[3] = {
+                        (triangles[base + 0u] - origin[0]) * inv,
+                        (triangles[base + 1u] - origin[1]) * inv,
+                        (triangles[base + 2u] - origin[2]) * inv,
                     };
-                    f64 V[3][3] = {{1,0,0},{0,1,0},{0,0,1}};
-                    for (int sweep = 0; sweep < 8; ++sweep) {
-                        for (int pIdx = 0; pIdx < 3; ++pIdx) {
-                            for (int qIdx = pIdx + 1; qIdx < 3; ++qIdx) {
-                                const f64 mpq = M[pIdx][qIdx];
-                                if (std::abs(mpq) < 1e-12) continue;
-                                const f64 tau = (M[qIdx][qIdx] - M[pIdx][pIdx]) / (2.0 * mpq);
-                                const f64 tRot = (tau >= 0.0) ? (1.0 / (tau + std::sqrt(1.0 + tau * tau)))
-                                                              : (-1.0 / (-tau + std::sqrt(1.0 + tau * tau)));
-                                const f64 cRot = 1.0 / std::sqrt(1.0 + tRot * tRot);
-                                const f64 sRot = tRot * cRot;
-                                for (int k = 0; k < 3; ++k) {
-                                    if (k != pIdx && k != qIdx) {
-                                        const f64 mkp = M[k][pIdx], mkq = M[k][qIdx];
-                                        M[k][pIdx] = M[pIdx][k] = cRot * mkp - sRot * mkq;
-                                        M[k][qIdx] = M[qIdx][k] = sRot * mkp + cRot * mkq;
+                    const f32 b[3] = {
+                        (triangles[base + 3u] - origin[0]) * inv,
+                        (triangles[base + 4u] - origin[1]) * inv,
+                        (triangles[base + 5u] - origin[2]) * inv,
+                    };
+                    const f32 c[3] = {
+                        (triangles[base + 6u] - origin[0]) * inv,
+                        (triangles[base + 7u] - origin[1]) * inv,
+                        (triangles[base + 8u] - origin[2]) * inv,
+                    };
+                    const f32 abx = b[0] - a[0], aby = b[1] - a[1], abz = b[2] - a[2];
+                    const f32 acx = c[0] - a[0], acy = c[1] - a[1], acz = c[2] - a[2];
+                    const f32 n[3] = {
+                        aby * acz - abz * acy,
+                        abz * acx - abx * acz,
+                        abx * acy - aby * acx,
+                    };
+
+                    ProjTri t{};
+                    t.ax = static_cast<i32>(roundEvenF(a[u] * fpF)) - shiftU;
+                    t.ay = static_cast<i32>(roundEvenF(a[v] * fpF)) - shiftV;
+                    t.bx = static_cast<i32>(roundEvenF(b[u] * fpF)) - shiftU;
+                    t.by = static_cast<i32>(roundEvenF(b[v] * fpF)) - shiftV;
+                    t.cx = static_cast<i32>(roundEvenF(c[u] * fpF)) - shiftU;
+                    t.cy = static_cast<i32>(roundEvenF(c[v] * fpF)) - shiftV;
+                    t.dz0 = a[axis];
+                    t.dz1 = b[axis];
+                    t.dz2 = c[axis];
+                    t.area = turn2D(t.ax, t.ay, t.bx, t.by, t.cx, t.cy);
+                    if (t.area == 0) continue;
+                    t.delta = t.area > 0 ? -1 : 1;
+                    if (t.area < 0) {
+                        std::swap(t.bx, t.cx);
+                        std::swap(t.by, t.cy);
+                        std::swap(t.dz1, t.dz2);
+                        t.area = -t.area;
+                    }
+                    const i32 minX = std::min({t.ax, t.bx, t.cx});
+                    const i32 minY = std::min({t.ay, t.by, t.cy});
+                    const i32 maxX = std::max({t.ax, t.bx, t.cx});
+                    const i32 maxY = std::max({t.ay, t.by, t.cy});
+                    t.loX = std::max<i32>(0, (minX + fp - 1) / fp);
+                    t.loY = std::max<i32>(0, (minY + fp - 1) / fp);
+                    t.hiX = std::min<i32>(static_cast<i32>(du) - 1, maxX >= 0 ? (maxX / fp) : ((maxX - fp + 1) / fp));
+                    t.hiY = std::min<i32>(static_cast<i32>(dv) - 1, maxY >= 0 ? (maxY / fp) : ((maxY - fp + 1) / fp));
+                    if (t.hiX < t.loX || t.hiY < t.loY) continue;
+
+                    const f32 nLen = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+                    t.normalW = static_cast<u32>(roundEvenF(
+                        std::clamp(std::fabs(n[axis]) / std::max(nLen, 1.0e-30f), 0.0f, 1.0f) * 255.0f));
+                    if (nLen > 1.0e-30f) {
+                        const f32 sgn = oddLevel ? -1.0f : 1.0f;
+                        t.oct24 = encodeOct24((sgn * n[0]) / nLen, (sgn * n[1]) / nLen, (sgn * n[2]) / nLen);
+                    } else {
+                        t.oct24 = 0u;
+                    }
+                    proj.push_back(t);
+                }
+
+                if (proj.empty()) continue;
+
+                // Bin projected triangles into 8x8 tiles in (u, v) so every thread runs
+                // lock-free in L2 cache and empty tiles are skipped in O(1).
+                const u32 ntu = (du + kTile - 1u) / kTile;
+                const u32 ntv = (dv + kTile - 1u) / kTile;
+                const u32 nTiles = ntu * ntv;
+                std::vector<u32> tileOffsets(static_cast<size_t>(nTiles) + 1u, 0u);
+                for (const auto& t : proj) {
+                    const u32 tx0 = static_cast<u32>(t.loX) / kTile;
+                    const u32 tx1 = static_cast<u32>(t.hiX) / kTile;
+                    const u32 ty0 = static_cast<u32>(t.loY) / kTile;
+                    const u32 ty1 = static_cast<u32>(t.hiY) / kTile;
+                    for (u32 ty = ty0; ty <= ty1; ++ty) {
+                        const u32 rowOff = ty * ntu;
+                        for (u32 tx = tx0; tx <= tx1; ++tx) ++tileOffsets[rowOff + tx + 1u];
+                    }
+                }
+                for (u32 i = 0u; i < nTiles; ++i) tileOffsets[i + 1u] += tileOffsets[i];
+                std::vector<u32> tileTris(tileOffsets[nTiles]);
+                std::vector<u32> tileCursor = tileOffsets;
+                for (u32 pi = 0u; pi < static_cast<u32>(proj.size()); ++pi) {
+                    const auto& t = proj[pi];
+                    const u32 tx0 = static_cast<u32>(t.loX) / kTile;
+                    const u32 tx1 = static_cast<u32>(t.hiX) / kTile;
+                    const u32 ty0 = static_cast<u32>(t.loY) / kTile;
+                    const u32 ty1 = static_cast<u32>(t.hiY) / kTile;
+                    for (u32 ty = ty0; ty <= ty1; ++ty) {
+                        const u32 rowOff = ty * ntu;
+                        for (u32 tx = tx0; tx <= tx1; ++tx) tileTris[tileCursor[rowOff + tx]++] = pi;
+                    }
+                }
+
+                std::vector<u32> activeTiles;
+                activeTiles.reserve(nTiles);
+                for (u32 tileId = 0u; tileId < nTiles; ++tileId) {
+                    if (tileOffsets[tileId + 1u] > tileOffsets[tileId]) activeTiles.push_back(tileId);
+                }
+
+                std::vector<std::vector<u32>> tileHermite(activeTiles.size());
+                runParallel(jobs, static_cast<u32>(activeTiles.size()), 4u, [&](u32 bIdx, u32 eIdx) {
+                    std::vector<RasterEvent> localEvents;
+                    std::vector<RayRange> localRanges;
+                    for (u32 ati = bIdx; ati < eIdx; ++ati) {
+                        const u32 tileId = activeTiles[ati];
+                        const u32 tx = tileId % ntu;
+                        const u32 ty = tileId / ntu;
+                        const i32 u0 = static_cast<i32>(tx * kTile);
+                        const i32 v0 = static_cast<i32>(ty * kTile);
+                        const i32 u1 = std::min<i32>(static_cast<i32>(du), u0 + kTile);
+                        const i32 v1 = std::min<i32>(static_cast<i32>(dv), v0 + kTile);
+                        const u32 tw = static_cast<u32>(u1 - u0);
+                        const u32 th = static_cast<u32>(v1 - v0);
+                        const u32 nRays = tw * th;
+
+                        localRanges.assign(nRays, RayRange{});
+                        localEvents.assign(static_cast<size_t>(nRays) * da, RasterEvent{});
+
+                        const u32 tBeg = tileOffsets[tileId];
+                        const u32 tEnd = tileOffsets[tileId + 1u];
+                        for (u32 ti = tBeg; ti < tEnd; ++ti) {
+                            const ProjTri& t = proj[tileTris[ti]];
+                            const i32 rx0 = std::max(t.loX, u0);
+                            const i32 rx1 = std::min(t.hiX, u1 - 1);
+                            const i32 ry0 = std::max(t.loY, v0);
+                            const i32 ry1 = std::min(t.hiY, v1 - 1);
+                            const f32 areaF = static_cast<f32>(t.area);
+                            const u32 normPacked = (std::max(t.normalW, 1u) << 24u) | t.oct24;
+                            for (i32 y = ry0; y <= ry1; ++y) {
+                                const i32 qy = y * fp;
+                                const u32 lv = static_cast<u32>(y - v0);
+                                for (i32 x = rx0; x <= rx1; ++x) {
+                                    const i32 qx = x * fp;
+                                    const i64 w0 = turn2D(t.bx, t.by, t.cx, t.cy, qx, qy);
+                                    if (!covers2D(w0, t.bx, t.by, t.cx, t.cy)) continue;
+                                    const i64 w1 = turn2D(t.cx, t.cy, t.ax, t.ay, qx, qy);
+                                    if (!covers2D(w1, t.cx, t.cy, t.ax, t.ay)) continue;
+                                    const i64 w2 = turn2D(t.ax, t.ay, t.bx, t.by, qx, qy);
+                                    if (!covers2D(w2, t.ax, t.ay, t.bx, t.by)) continue;
+
+                                    const f32 hit = (static_cast<f32>(w0) / areaF) * t.dz0 +
+                                                    (static_cast<f32>(w1) / areaF) * t.dz1 +
+                                                    (static_cast<f32>(w2) / areaF) * t.dz2;
+                                    const i32 globalEnd = static_cast<i32>(std::ceil(hit));
+                                    const i32 localEnd = globalEnd - ((axis == 2u) ? zBase : 0);
+                                    const i32 end = std::clamp<i32>(localEnd, 0, static_cast<i32>(da) - 1);
+                                    const f32 frac = std::clamp(hit - static_cast<f32>(globalEnd - 1), 0.0f, 1.0f);
+
+                                    const u32 lu = static_cast<u32>(x - u0);
+                                    const u32 rayIdx = lu + tw * lv;
+                                    RayRange& rr = localRanges[rayIdx];
+                                    rr.total += t.delta;
+                                    rr.firstFromEnd = std::max(rr.firstFromEnd, da - static_cast<u32>(end));
+                                    rr.lastPlusOne = std::max(rr.lastPlusOne, static_cast<u32>(end) + 1u);
+
+                                    RasterEvent& ev = localEvents[static_cast<size_t>(rayIdx) * da + static_cast<u32>(end)];
+                                    ev.winding += t.delta;
+                                    if (end == localEnd) {
+                                        const u32 sWord = (t.normalW << 24u) |
+                                            ((1u + static_cast<u32>(roundEvenF(frac * 65534.0f))) << 8u);
+                                        if (sWord > ev.sample) ev.sample = sWord;
+                                        if (normPacked > ev.normal) ev.normal = normPacked;
                                     }
-                                    const f64 vkp = V[k][pIdx], vkq = V[k][qIdx];
-                                    V[k][pIdx] = cRot * vkp - sRot * vkq;
-                                    V[k][qIdx] = sRot * vkp + cRot * vkq;
                                 }
-                                const f64 mpp = M[pIdx][pIdx], mqq = M[qIdx][qIdx];
-                                M[pIdx][pIdx] = cRot * cRot * mpp - 2.0 * sRot * cRot * mpq + sRot * sRot * mqq;
-                                M[qIdx][qIdx] = sRot * sRot * mpp + 2.0 * sRot * cRot * mpq + cRot * cRot * mqq;
-                                M[pIdx][qIdx] = M[qIdx][pIdx] = 0.0;
+                            }
+                        }
+
+                        // Scan rays in this tile and emit owned Hermite crossings + update disjoint state[] entries.
+                        auto& hOut = tileHermite[ati];
+                        for (u32 lv = 0u; lv < th; ++lv) {
+                            const u32 cv = static_cast<u32>(v0) + lv;
+                            for (u32 lu = 0u; lu < tw; ++lu) {
+                                const u32 rayIdx = lu + tw * lv;
+                                const RayRange& rr = localRanges[rayIdx];
+                                if (rr.lastPlusOne == 0u) continue;
+                                const u32 cu = static_cast<u32>(u0) + lu;
+                                const u32 stateBase = cu * sU + cv * sV;
+                                const RasterEvent* evRay = localEvents.data() + static_cast<size_t>(rayIdx) * da;
+
+                                const i32 total = rr.total;
+                                const u32 firstIdx = da - rr.firstFromEnd;
+                                const u32 start = (total == 0) ? (std::max(firstIdx, 1u) - 1u) : 0u;
+                                const u32 stop = (total == 0) ? rr.lastPlusOne : da;
+                                i32 w = 0;
+                                i32 cur = evRay[start].winding;
+                                for (u32 j = start; j < stop; ++j) {
+                                    const i32 old = w;
+                                    w += cur;
+                                    const u32 score = votesRay(w, total);
+                                    u32 nearV = 0u;
+                                    if (votesRay(old, total) != score) {
+                                        const u32 samp = evRay[j].sample;
+                                        nearV = proximityRay(samp, true);
+                                        const u32 norm = evRay[j].normal;
+                                        if (j >= 1u && samp != 0u && norm != 0u) {
+                                            const u32 zLocal = (axis == 2u) ? (j - 1u) : ((axis == 1u) ? cu : cv);
+                                            const bool owned = (zLocal >= kHalo) &&
+                                                ((axis != 2u && zLocal < kHalo + layers) ||
+                                                 (axis == 2u && zLocal < kHalo + depth));
+                                            if (owned) {
+                                                const u32 gx = (axis == 0u) ? (j - 1u) : ((axis == 1u) ? cv : cu);
+                                                const u32 gy = (axis == 0u) ? cu : ((axis == 2u) ? cv : (j - 1u));
+                                                const u32 gz = static_cast<u32>(zBase + static_cast<i32>(zLocal));
+                                                hOut.push_back(gx | (gy << 15u) | (axis << 30u));
+                                                hOut.push_back(((samp >> 8u) & 65535u) | (gz << 16u));
+                                                hOut.push_back(norm);
+                                            }
+                                        }
+                                    }
+                                    if (j + 1u < da) {
+                                        cur = evRay[j + 1u].winding;
+                                        if (votesRay(w + cur, total) != score) {
+                                            nearV = std::max(nearV, proximityRay(evRay[j + 1u].sample, false));
+                                        }
+                                    }
+                                    const size_t sid = static_cast<size_t>(stateBase) + static_cast<size_t>(j) * sA;
+                                    const u32 prev = state[sid];
+                                    state[sid] = ((prev & 0xFFFF0000u) + (score << 16u)) | std::max(prev & 65535u, nearV);
+                                }
                             }
                         }
                     }
-                    const f64 maxEig = std::max({std::abs(M[0][0]), std::abs(M[1][1]), std::abs(M[2][2]), 1e-12});
-                    const f64 svThresh = maxEig * 0.04;
-                    f64 dx[3] = {0, 0, 0};
-                    for (int k = 0; k < 3; ++k) {
-                        if (M[k][k] > svThresh) {
-                            const f64 proj = V[0][k] * atb[0] + V[1][k] * atb[1] + V[2][k] * atb[2];
-                            const f64 scale = proj / (M[k][k] + 1e-6);
-                            dx[0] += V[0][k] * scale;
-                            dx[1] += V[1][k] * scale;
-                            dx[2] += V[2][k] * scale;
+                });
+
+                for (const auto& hVec : tileHermite) {
+                    if (!hVec.empty()) {
+                        unite_kernel::volume_ingest_hermite(volume, hVec.data(), static_cast<u32>(hVec.size()), 0);
+                    }
+                }
+            }
+
+            // Pack state into int16_t signed field and combine nesting levels.
+            const bool combinePrev = range.level != 0u;
+            const bool isCavity = (range.level & 1u) != 0u;
+            runParallel(jobs, localZ, 4u, [&](u32 zb, u32 ze) {
+                for (u32 z = zb; z < ze; ++z) {
+                    const size_t rowStart = static_cast<size_t>(z) * plane;
+                    const size_t rowEnd = rowStart + plane;
+                    for (size_t i = rowStart; i < rowEnd; ++i) {
+                        const u32 st = state[i];
+                        const i32 mag = 4095 - static_cast<i32>(st & 65535u);
+                        const i32 val = ((st >> 16u) >= 4u) ? mag : -mag;
+                        if (combinePrev) {
+                            const i32 old = static_cast<i32>(packed[i]);
+                            packed[i] = static_cast<int16_t>(isCavity ? std::min(old, -val) : std::max(old, val));
+                        } else {
+                            packed[i] = static_cast<int16_t>(val);
                         }
                     }
-                    Vec3f solved{vp.x + static_cast<f32>(dx[0]),
-                                 vp.y + static_cast<f32>(dx[1]),
-                                 vp.z + static_cast<f32>(dx[2])};
-                    if (std::isfinite(solved.x) && std::isfinite(solved.y) && std::isfinite(solved.z)) {
-                        vp.x = std::clamp(solved.x, cMin.x, cMax.x);
-                        vp.y = std::clamp(solved.y, cMin.y, cMax.y);
-                        vp.z = std::clamp(solved.z, cMin.z, cMax.z);
-                    }
+                }
+            });
+        }
+
+        unite_kernel::volume_slab(volume, packed.data() + static_cast<size_t>(kHalo) * plane,
+                                  static_cast<int>(first), static_cast<int>(layers));
+    }
+}
+
+// =============================================================================
+// Stage 3: Exact port of frame-unite-filter (Eikonal + slit-protected blur)
+// =============================================================================
+
+inline f32 eikonal3(f32 vx, f32 vy, f32 vz) {
+    const f32 l = std::min({vx, vy, vz});
+    const f32 h = std::max({vx, vy, vz});
+    const f32 m = vx + vy + vz - l - h;
+    const f32 lm = m - l;
+    if (lm >= 1.0f) return l + 1.0f;
+    const f32 v = 0.5f * (l + m + std::sqrt(std::max(0.0f, 2.0f - lm * lm)));
+    if (v <= h) return v;
+    const f32 mh = m - h;
+    const f32 hl = h - l;
+    return (l + m + h + std::sqrt(std::max(0.0f, 3.0f - lm * lm - mh * mh - hl * hl))) / 3.0f;
+}
+
+void smoothVolumeCPU(unite_kernel::Volume* volume, const int dims[3], f64 radiusCells, JobSystem* jobs) {
+    const int step = unite_kernel::begin_filter(volume, radiusCells);
+    if (radiusCells <= 0.0) return;
+
+    const int working[3] = {
+        (dims[0] + step - 1) / step,
+        (dims[1] + step - 1) / step,
+        (dims[2] + step - 1) / step,
+    };
+    const f64 support = std::min(8.0, radiusCells / static_cast<f64>(step));
+    const int r = static_cast<int>(std::ceil(support));
+    const int iterations = static_cast<int>(std::ceil(std::sqrt(3.0) * static_cast<f64>(r + 2))) + 1;
+    const int pad = std::max(r + iterations + 2, static_cast<int>(std::ceil(2.0 * support)) + 4);
+    constexpr int kWidth = 96;
+
+    // Compact parabolic kernel integrated against linear sample basis (exact match to FrameUnite).
+    std::vector<f64> wAcc(static_cast<size_t>(r) + 2u, 0.0);
+    f64 wSum = 0.0;
+    for (int j = 0; j < 48; ++j) {
+        const f64 t = static_cast<f64>(2 * j + 1) / 48.0 - 1.0;
+        const f64 at = std::abs(t * support);
+        const int a = static_cast<int>(std::floor(at));
+        const f64 d = at - static_cast<f64>(a);
+        const f64 w = 1.0 - t * t;
+        wSum += w;
+        wAcc[static_cast<size_t>(a)] += w * (1.0 - d);
+        if (d != 0.0) wAcc[static_cast<size_t>(a + 1)] += w * d;
+    }
+    std::vector<f32> weights(static_cast<size_t>(r) + 1u, 0.0f);
+    for (int k = 0; k <= r; ++k) {
+        weights[static_cast<size_t>(k)] = static_cast<f32>(wAcc[static_cast<size_t>(k)] / (wSum * (k ? 2.0 : 1.0)));
+    }
+    const f32 supportF = static_cast<f32>(support);
+    const f32 farVal = static_cast<f32>(r + 2);
+    const f32 stepF = static_cast<f32>(step);
+    const i32 reach = static_cast<i32>(std::ceil(2.0 * static_cast<f64>(supportF))) + 2;
+
+    std::vector<int16_t> tileSrc;
+    std::vector<f32> bufA, bufB, bufC;
+    std::vector<int16_t> tileOut;
+
+    for (int tz = 0; tz < working[2]; tz += kWidth) {
+        for (int ty = 0; ty < working[1]; ty += kWidth) {
+            for (int tx = 0; tx < working[0]; tx += kWidth) {
+                const int sz[3] = {
+                    std::min(kWidth, 8 * ((working[0] - tx + 7) / 8)),
+                    std::min(kWidth, 8 * ((working[1] - ty + 7) / 8)),
+                    std::min(kWidth, 8 * ((working[2] - tz + 7) / 8)),
+                };
+                const int sh[3] = {sz[0] + 2 * pad, sz[1] + 2 * pad, sz[2] + 2 * pad};
+                const size_t nPad = static_cast<size_t>(sh[0]) * static_cast<size_t>(sh[1]) * static_cast<size_t>(sh[2]);
+                const size_t nOut = static_cast<size_t>(sz[0]) * static_cast<size_t>(sz[1]) * static_cast<size_t>(sz[2]);
+                tileSrc.resize(nPad);
+                if (!unite_kernel::filter_tile(volume, tx, ty, tz, sz[0], sz[1], sz[2], pad, tileSrc.data())) {
+                    continue;
                 }
 
-                const u32 vid = static_cast<u32>(outMesh.positions.size());
-                outMesh.positions.push_back(vp);
-                cellVert[cellIdx(x, y, z)] = vid;
+                bufA.resize(nPad);
+                bufB.resize(nPad);
+                bufC.resize(nPad);
+                tileOut.resize(nOut);
+
+                const size_t sx = static_cast<size_t>(sh[0]);
+                const size_t sy = static_cast<size_t>(sh[1]);
+                const size_t szP = static_cast<size_t>(sh[2]);
+                const size_t sPlane = sx * sy;
+                const size_t strides[3] = {1u, sx, sPlane};
+
+                // 1. Seed signed distance at boundary crossings.
+                runParallel(jobs, static_cast<u32>(szP), 4u, [&](u32 zb, u32 ze) {
+                    for (u32 z = zb; z < ze; ++z) {
+                        for (size_t y = 0; y < sy; ++y) {
+                            const size_t row = static_cast<size_t>(z) * sPlane + y * sx;
+                            for (size_t x = 0; x < sx; ++x) {
+                                const size_t q = row + x;
+                                const i32 s = static_cast<i32>(tileSrc[q]);
+                                f32 value = farVal;
+                                if (x > 0 && x + 1 < sx && y > 0 && y + 1 < sy && z > 0 && z + 1 < szP) {
+                                    f32 reciprocal = 0.0f;
+                                    bool cut = false;
+                                    for (int d = 0; d < 3; ++d) {
+                                        const size_t st = strides[d];
+                                        const i32 uVal = static_cast<i32>(tileSrc[q - st]);
+                                        const i32 vVal = static_cast<i32>(tileSrc[q + st]);
+                                        if ((uVal > 0) != (s > 0) || (vVal > 0) != (s > 0)) {
+                                            cut = true;
+                                            const i32 farV = std::max(
+                                                (uVal > 0) != (s > 0) ? std::abs(uVal) : 0,
+                                                (vVal > 0) != (s > 0) ? std::abs(vVal) : 0);
+                                            const f32 invS = 1.0f + static_cast<f32>(farV) / static_cast<f32>(std::max(std::abs(s), 1));
+                                            reciprocal += invS * invS;
+                                        }
+                                    }
+                                    if (cut) {
+                                        value = (stepF > 1.0f)
+                                            ? (1.0f / std::sqrt(std::max(reciprocal, 1.0f)))
+                                            : (static_cast<f32>(std::abs(s)) / 4095.0f);
+                                    }
+                                }
+                                bufA[q] = (s > 0) ? value : -value;
+                            }
+                        }
+                    }
+                });
+
+                // 2. Iterative Eikonal extension.
+                f32* cur = bufA.data();
+                f32* nxt = bufB.data();
+                for (int it = 0; it < iterations; ++it) {
+                    runParallel(jobs, static_cast<u32>(szP), 4u, [&](u32 zb, u32 ze) {
+                        for (u32 z = zb; z < ze; ++z) {
+                            const bool zEdge = (z == 0u || z + 1u >= szP);
+                            for (size_t y = 0; y < sy; ++y) {
+                                const bool yEdge = zEdge || (y == 0 || y + 1 >= sy);
+                                const size_t row = static_cast<size_t>(z) * sPlane + y * sx;
+                                for (size_t x = 0; x < sx; ++x) {
+                                    const size_t q = row + x;
+                                    const f32 orig = cur[q];
+                                    const f32 d = std::fabs(orig);
+                                    if (d <= 1.0f || yEdge || x == 0 || x + 1 >= sx) {
+                                        nxt[q] = orig;
+                                        continue;
+                                    }
+                                    const f32 nxMin = std::min(std::fabs(cur[q - 1]), std::fabs(cur[q + 1]));
+                                    const f32 nyMin = std::min(std::fabs(cur[q - sx]), std::fabs(cur[q + sx]));
+                                    const f32 nzMin = std::min(std::fabs(cur[q - sPlane]), std::fabs(cur[q + sPlane]));
+                                    if (std::min({nxMin, nyMin, nzMin}) + 0.55f >= d) {
+                                        nxt[q] = orig;
+                                        continue;
+                                    }
+                                    const f32 e = std::min(d, eikonal3(nxMin, nyMin, nzMin));
+                                    nxt[q] = (orig > 0.0f) ? e : -e;
+                                }
+                            }
+                        }
+                    });
+                    std::swap(cur, nxt);
+                }
+
+                // 3. Separable parabolic blur X -> nxt, Y -> bufC, Z + slit protection -> tileOut.
+                const f32* dist = cur;
+                f32* bxBuf = nxt;
+                runParallel(jobs, static_cast<u32>(szP), 4u, [&](u32 zb, u32 ze) {
+                    for (u32 z = zb; z < ze; ++z) {
+                        for (size_t y = 0; y < sy; ++y) {
+                            const size_t row = static_cast<size_t>(z) * sPlane + y * sx;
+                            for (int x = r; x + r < sh[0]; ++x) {
+                                const size_t q = row + static_cast<size_t>(x);
+                                f32 v = weights[0] * dist[q];
+                                for (int k = 1; k <= r; ++k) v += weights[static_cast<size_t>(k)] * (dist[q - k] + dist[q + k]);
+                                bxBuf[q] = v;
+                            }
+                        }
+                    }
+                });
+
+                runParallel(jobs, static_cast<u32>(szP), 4u, [&](u32 zb, u32 ze) {
+                    for (u32 z = zb; z < ze; ++z) {
+                        for (int y = r; y + r < sh[1]; ++y) {
+                            const size_t row = static_cast<size_t>(z) * sPlane + static_cast<size_t>(y) * sx;
+                            for (size_t x = 0; x < sx; ++x) {
+                                const size_t q = row + x;
+                                f32 v = weights[0] * bxBuf[q];
+                                for (int k = 1; k <= r; ++k) {
+                                    const size_t d = static_cast<size_t>(k) * sx;
+                                    v += weights[static_cast<size_t>(k)] * (bxBuf[q - d] + bxBuf[q + d]);
+                                }
+                                bufC[q] = v;
+                            }
+                        }
+                    }
+                });
+
+                auto gradAt = [&](size_t q) -> std::array<f32, 3> {
+                    return {dist[q + 1] - dist[q - 1], dist[q + sx] - dist[q - sx], dist[q + sPlane] - dist[q - sPlane]};
+                };
+
+                runParallel(jobs, static_cast<u32>(sz[2]), 4u, [&](u32 zb, u32 ze) {
+                    const size_t oRow = static_cast<size_t>(sz[0]);
+                    const size_t oPlane = oRow * static_cast<size_t>(sz[1]);
+                    for (u32 oz = zb; oz < ze; ++oz) {
+                        const size_t gz = static_cast<size_t>(oz) + static_cast<size_t>(pad);
+                        for (int oy = 0; oy < sz[1]; ++oy) {
+                            const size_t gy = static_cast<size_t>(oy + pad);
+                            const size_t outRow = static_cast<size_t>(oz) * oPlane + static_cast<size_t>(oy) * oRow;
+                            const size_t padRow = gz * sPlane + gy * sx + static_cast<size_t>(pad);
+                            for (int ox = 0; ox < sz[0]; ++ox) {
+                                const size_t q = padRow + static_cast<size_t>(ox);
+                                f32 v = weights[0] * bufC[q];
+                                for (int k = 1; k <= r; ++k) {
+                                    const size_t d = static_cast<size_t>(k) * sPlane;
+                                    v += weights[static_cast<size_t>(k)] * (bufC[q - d] + bufC[q + d]);
+                                }
+                                const f32 o = dist[q];
+                                if (std::fabs(v - o) > 0.001f && std::fabs(o) < static_cast<f32>(r) + 1.0f) {
+                                    f32 protect = 0.0f;
+                                    for (int d = 0; d < 3; ++d) {
+                                        const ptrdiff_t t = static_cast<ptrdiff_t>(strides[d]);
+                                        f32 previous = -1.0e6f;
+                                        std::array<f32, 3> firstNormal = {0.0f, 0.0f, 0.0f};
+                                        i32 fVal = static_cast<i32>(tileSrc[static_cast<size_t>(static_cast<ptrdiff_t>(q) - reach * t)]);
+                                        for (i32 j = 1 - reach; j <= reach; ++j) {
+                                            const ptrdiff_t kp = static_cast<ptrdiff_t>(q) + j * t;
+                                            const i32 gVal = static_cast<i32>(tileSrc[static_cast<size_t>(kp)]);
+                                            if ((fVal > 0) != (gVal > 0)) {
+                                                const f32 uFrac = static_cast<f32>(std::abs(fVal)) /
+                                                    static_cast<f32>(std::max(1, std::abs(gVal) + std::abs(fVal)));
+                                                const f32 cut = static_cast<f32>(j - 1) + uFrac;
+                                                const f32 thickness = cut - previous;
+                                                if (thickness < 2.0f * supportF + 1.0f && previous <= 1.75f && cut >= -1.75f) {
+                                                    const auto lastNormal = gradAt(static_cast<size_t>(kp + t));
+                                                    const f32 fn2 = firstNormal[0] * firstNormal[0] + firstNormal[1] * firstNormal[1] + firstNormal[2] * firstNormal[2];
+                                                    const f32 ln2 = lastNormal[0] * lastNormal[0] + lastNormal[1] * lastNormal[1] + lastNormal[2] * lastNormal[2];
+                                                    const f32 cosine = (firstNormal[0] * lastNormal[0] + firstNormal[1] * lastNormal[1] + firstNormal[2] * lastNormal[2]) /
+                                                        std::sqrt(std::max(1.0e-12f, fn2 * ln2));
+                                                    const f32 nearD = std::max(0.0f, std::max(previous, -cut));
+                                                    const f32 strength = (1.0f - smoothstepF(0.65f, 1.75f, nearD)) *
+                                                        (1.0f - smoothstepF(supportF, 2.0f * supportF + 1.0f, thickness));
+                                                    protect = std::max(protect, strength * smoothstepF(0.88f, 0.97f, -cosine));
+                                                }
+                                                firstNormal = gradAt(static_cast<size_t>(kp - 2 * t));
+                                                previous = cut;
+                                            }
+                                            fVal = gVal;
+                                        }
+                                    }
+                                    v = v + (o - v) * protect;
+                                }
+                                tileOut[outRow + static_cast<size_t>(ox)] =
+                                    static_cast<int16_t>(roundEvenF(std::clamp(v, -1.0f, 1.0f) * 4095.0f));
+                            }
+                        }
+                    }
+                });
+
+                unite_kernel::accept_filter_tile(volume, tx, ty, tz, sz[0], sz[1], sz[2], tileOut.data());
             }
         }
     }
+    unite_kernel::finish_filter(volume);
+}
 
-    if (outMesh.positions.empty()) return false;
+// =============================================================================
+// Stage 5: Exact port of frame-unite-relax-wgsl + FrameUnite.relaxMeshGPU
+// =============================================================================
 
-    auto emitQuad = [&](u32 a, u32 b, u32 c, u32 d, bool flip) {
-        if (a == kInvalidU32 || b == kInvalidU32 || c == kInvalidU32 || d == kInvalidU32) return;
-        if (flip) {
-            outMesh.indices.push_back(a); outMesh.indices.push_back(c); outMesh.indices.push_back(b);
-            outMesh.indices.push_back(a); outMesh.indices.push_back(d); outMesh.indices.push_back(c);
-        } else {
-            outMesh.indices.push_back(a); outMesh.indices.push_back(b); outMesh.indices.push_back(c);
-            outMesh.indices.push_back(a); outMesh.indices.push_back(c); outMesh.indices.push_back(d);
+struct RelaxField {
+    const int32_t* buf = nullptr;
+    u32 nx = 0, ny = 0, nz = 0;
+    f32 ox = 0.0f, oy = 0.0f, oz = 0.0f;
+    f32 invPitch = 1.0f, pitch = 1.0f;
+
+    inline f32 readSample(u32 x, u32 y, u32 z) const {
+        const u32 bx = x >> 3u, by = y >> 3u, bz = z >> 3u;
+        const u32 tx = static_cast<u32>(buf[0]), ty = static_cast<u32>(buf[1]);
+        const int32_t m = buf[4u + bx + tx * (by + ty * bz)];
+        if (m < 0) return (m == -2) ? 4095.0f : -4095.0f;
+        const u32 lx = x & 7u, ly = y & 7u, lz = z & 7u;
+        const u32 lid = lx + ((ly + (lz << 3u)) << 3u);
+        const u32 word = static_cast<u32>(buf[4u + static_cast<u32>(buf[3]) + (static_cast<u32>(m) << 8u) + (lid >> 1u)]) >> ((lid & 1u) * 16u);
+        return static_cast<f32>(static_cast<int16_t>(word & 0xFFFFu));
+    }
+
+    inline std::array<f32, 4> sample(Vec3f pos) const {
+        if (!std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z)) {
+            return {0.0f, 0.0f, 0.0f, 1.0e38f};
         }
+        const f32 gx = (pos.x - ox) * invPitch;
+        const f32 gy = (pos.y - oy) * invPitch;
+        const f32 gz = (pos.z - oz) * invPitch;
+        if (gx < 0.0f || gy < 0.0f || gz < 0.0f ||
+            gx > static_cast<f32>(nx - 1u) || gy > static_cast<f32>(ny - 1u) || gz > static_cast<f32>(nz - 1u)) {
+            return {0.0f, 0.0f, 0.0f, 1.0e38f};
+        }
+        const u32 ix = std::min(static_cast<u32>(std::floor(gx)), nx - 2u);
+        const u32 iy = std::min(static_cast<u32>(std::floor(gy)), ny - 2u);
+        const u32 iz = std::min(static_cast<u32>(std::floor(gz)), nz - 2u);
+        const f32 tx = gx - static_cast<f32>(ix);
+        const f32 ty = gy - static_cast<f32>(iy);
+        const f32 tz = gz - static_cast<f32>(iz);
+        const f32 c000 = readSample(ix, iy, iz),         c100 = readSample(ix + 1u, iy, iz);
+        const f32 c010 = readSample(ix, iy + 1u, iz),    c110 = readSample(ix + 1u, iy + 1u, iz);
+        const f32 c001 = readSample(ix, iy, iz + 1u),    c101 = readSample(ix + 1u, iy, iz + 1u);
+        const f32 c011 = readSample(ix, iy + 1u, iz + 1u), c111 = readSample(ix + 1u, iy + 1u, iz + 1u);
+        const f32 fx0 = 1.0f - tx, fy0 = 1.0f - ty, fz0 = 1.0f - tz;
+        const f32 c00 = c000 + (c100 - c000) * tx;
+        const f32 c01 = c001 + (c101 - c001) * tx;
+        const f32 c10 = c010 + (c110 - c010) * tx;
+        const f32 c11 = c011 + (c111 - c011) * tx;
+        const f32 c0  = c00 + (c10 - c00) * ty;
+        const f32 c1  = c01 + (c11 - c01) * ty;
+        const f32 phi = (c0 + (c1 - c0) * tz) * (-pitch / 4095.0f);
+        const f32 inv = -1.0f / 4095.0f;
+        const f32 dfx = ((c100 - c000) * fy0 * fz0 + (c110 - c010) * ty * fz0 + (c101 - c001) * fy0 * tz + (c111 - c011) * ty * tz) * inv;
+        const f32 dfy = ((c010 - c000) * fx0 * fz0 + (c110 - c100) * tx * fz0 + (c011 - c001) * fx0 * tz + (c111 - c101) * tx * tz) * inv;
+        const f32 dfz = ((c001 - c000) * fx0 * fy0 + (c101 - c100) * tx * fy0 + (c011 - c010) * fx0 * ty + (c111 - c110) * tx * ty) * inv;
+        return {dfx, dfy, dfz, phi};
+    }
+
+    inline f32 sampleDistEst(Vec3f pos) const {
+        const auto fg = sample(pos);
+        if (!std::isfinite(fg[3]) || std::fabs(fg[3]) >= 1.0e37f) return 1.0e38f;
+        const f32 mag = std::sqrt(fg[0] * fg[0] + fg[1] * fg[1] + fg[2] * fg[2]);
+        if (!(mag > 0.0f) || !std::isfinite(mag)) return 1.0e38f;
+        return std::fabs(fg[3]) / mag;
+    }
+};
+
+void relaxMeshCPU(std::vector<f32>& positions,
+                  const std::vector<u32>& indices,
+                  const uint8_t* vertexClass,
+                  const uint8_t* vertexLocks,
+                  const RelaxField& field,
+                  u32 iterations,
+                  f32 damping,
+                  f32 epsilonMm,
+                  u32 projIters,
+                  f32 projTolMm,
+                  f32 minAreaRatio,
+                  f32 normalAgreement,
+                  u32 maxBacktracks,
+                  f32 maxStepMm,
+                  JobSystem* jobs) {
+    const u32 nv = static_cast<u32>(positions.size() / 3);
+    const u32 nt = static_cast<u32>(indices.size() / 3);
+    if (nv == 0u || nt == 0u || iterations == 0u) return;
+
+    // Build CSR vertex adjacency matching FrameUnite.buildAdjacencyCSR.
+    std::vector<u32> rawOffsets(static_cast<size_t>(nv) + 1u, 0u);
+    for (u32 idx : indices) rawOffsets[static_cast<size_t>(idx) + 1u] += 2u;
+    for (u32 v = 0u; v < nv; ++v) rawOffsets[v + 1u] += rawOffsets[v];
+    std::vector<u32> rawNeighbors(rawOffsets[nv]);
+    std::vector<u32> cursor = rawOffsets;
+    for (u32 f = 0u; f < nt; ++f) {
+        const u32 tri[3] = {indices[3u * f], indices[3u * f + 1u], indices[3u * f + 2u]};
+        for (u32 k = 0u; k < 3u; ++k) {
+            const u32 v = tri[k];
+            rawNeighbors[cursor[v]++] = tri[(k + 1u) % 3u];
+            rawNeighbors[cursor[v]++] = tri[(k + 2u) % 3u];
+        }
+    }
+    std::vector<u32> adjOffsets(static_cast<size_t>(nv) + 1u, 0u);
+    std::vector<u32> adjNeighbors;
+    adjNeighbors.reserve(rawNeighbors.size());
+    for (u32 v = 0u; v < nv; ++v) {
+        adjOffsets[v] = static_cast<u32>(adjNeighbors.size());
+        const u32 beg = rawOffsets[v], end = rawOffsets[v + 1u];
+        std::sort(rawNeighbors.begin() + beg, rawNeighbors.begin() + end);
+        u32 prev = kInvalidU32;
+        for (u32 i = beg; i < end; ++i) {
+            const u32 val = rawNeighbors[i];
+            if (val != v && val != prev) { adjNeighbors.push_back(val); prev = val; }
+        }
+    }
+    adjOffsets[nv] = static_cast<u32>(adjNeighbors.size());
+
+    std::vector<std::atomic<u32>> vertexState(nv);
+    for (u32 v = 0u; v < nv; ++v) {
+        u32 cls = vertexClass ? static_cast<u32>(vertexClass[v]) : 2u;
+        if (vertexLocks && vertexLocks[v]) cls = 0u;
+        vertexState[v].store(cls & 3u, std::memory_order_relaxed);
+    }
+
+    std::vector<f32> posBuf[2] = {positions, positions};
+    std::vector<f32> proposal(positions.size());
+    std::vector<Vec3f> refNormals(nv);
+    std::vector<Vec3f> normals(nv);
+    std::vector<f32> limits(nv, 0.0f);
+
+    auto loadV = [](const std::vector<f32>& b, u32 v) -> Vec3f {
+        const size_t k = static_cast<size_t>(v) * 3u;
+        return {b[k], b[k + 1u], b[k + 2u]};
+    };
+    auto storeV = [](std::vector<f32>& b, u32 v, Vec3f q) {
+        const size_t k = static_cast<size_t>(v) * 3u;
+        b[k] = q.x; b[k + 1u] = q.y; b[k + 2u] = q.z;
     };
 
-    // Emit dual quads across every interior sign-changing grid edge
-    for (u32 z = 1; z < czN; ++z) {
-        for (u32 y = 1; y < cyN; ++y) {
-            for (u32 x = 0; x < cxN; ++x) {
-                const bool s0 = field[idx3(x, y, z)] < 0.0f;
-                const bool s1 = field[idx3(x + 1, y, z)] < 0.0f;
-                if (s0 != s1) {
-                    emitQuad(cellVert[cellIdx(x, y - 1, z - 1)],
-                             cellVert[cellIdx(x, y,     z - 1)],
-                             cellVert[cellIdx(x, y,     z    )],
-                             cellVert[cellIdx(x, y - 1, z    )],
-                             !s0);
+    // relaxInit
+    runParallel(jobs, nv, 256u, [&](u32 vb, u32 ve) {
+        for (u32 v = vb; v < ve; ++v) {
+            const auto fg = field.sample(loadV(posBuf[0], v));
+            const f32 m = std::sqrt(fg[0] * fg[0] + fg[1] * fg[1] + fg[2] * fg[2]);
+            refNormals[v] = (m > 0.0f && std::isfinite(m)) ? Vec3f{fg[0] / m, fg[1] / m, fg[2] / m} : Vec3f{0.0f, 0.0f, 0.0f};
+        }
+    });
+
+    u32 ping = 0u;
+    u32 acceptedIterations = 0u;
+    u32 lastFail = 0u;
+    constexpr f32 kCurvatureWeight = 0.5f;
+
+    for (u32 it = 0u; it < iterations; ++it) {
+        const auto& posA = posBuf[ping];
+        // relaxPrepare
+        runParallel(jobs, nv, 256u, [&](u32 vb, u32 ve) {
+            for (u32 v = vb; v < ve; ++v) {
+                const Vec3f pos = loadV(posA, v);
+                const auto fg = field.sample(pos);
+                const f32 mag = std::sqrt(fg[0] * fg[0] + fg[1] * fg[1] + fg[2] * fg[2]);
+                const Vec3f curN = (mag > 0.0f && std::isfinite(mag)) ? Vec3f{fg[0] / mag, fg[1] / mag, fg[2] / mag} : Vec3f{0.0f, 0.0f, 0.0f};
+                f32 minEdge = 1.0e38f;
+                for (u32 e = adjOffsets[v]; e < adjOffsets[v + 1u]; ++e) {
+                    const Vec3f q = loadV(posA, adjNeighbors[e]);
+                    minEdge = std::min(minEdge, length(q - pos));
                 }
+                f32 limit = std::min(0.35f * minEdge, maxStepMm);
+                if (!(limit > 0.0f) || !std::isfinite(limit)) limit = 0.0f;
+                normals[v] = curN;
+                limits[v] = limit;
+                const u32 st = vertexState[v].load(std::memory_order_relaxed);
+                const u32 cls = st & 3u;
+                bool frozen = (cls == 0u || cls == 1u || !(limit > 0.0f) || !(mag > 0.0f) ||
+                               !std::isfinite(mag) || dot(refNormals[v], curN) <= normalAgreement);
+                vertexState[v].store((st & 0xFFu) | (frozen ? 256u : 0u), std::memory_order_relaxed);
             }
-        }
-    }
-    for (u32 z = 1; z < czN; ++z) {
-        for (u32 y = 0; y < cyN; ++y) {
-            for (u32 x = 1; x < cxN; ++x) {
-                const bool s0 = field[idx3(x, y, z)] < 0.0f;
-                const bool s1 = field[idx3(x, y + 1, z)] < 0.0f;
-                if (s0 != s1) {
-                    emitQuad(cellVert[cellIdx(x - 1, y, z - 1)],
-                             cellVert[cellIdx(x - 1, y, z    )],
-                             cellVert[cellIdx(x,     y, z    )],
-                             cellVert[cellIdx(x,     y, z - 1)],
-                             !s0);
+        });
+
+        // relaxPropose
+        runParallel(jobs, nv, 256u, [&](u32 vb, u32 ve) {
+            for (u32 v = vb; v < ve; ++v) {
+                const Vec3f pos = loadV(posA, v);
+                storeV(proposal, v, pos);
+                const u32 st = vertexState[v].load(std::memory_order_relaxed);
+                if (((st >> 8u) & 1u) != 0u) continue;
+                const u32 cls = st & 3u;
+                const Vec3f n = normals[v];
+                const f32 limit = limits[v];
+                Vec3f d{0.0f, 0.0f, 0.0f};
+                f32 totalW = 0.0f;
+                for (u32 e = adjOffsets[v]; e < adjOffsets[v + 1u]; ++e) {
+                    const u32 q = adjNeighbors[e];
+                    const f32 cosVal = std::clamp(dot(n, normals[q]), -1.0f, 1.0f);
+                    const f32 w = 1.0f + kCurvatureWeight * (1.0f - cosVal);
+                    d = d + (loadV(posA, q) - pos) * w;
+                    totalW += w;
                 }
+                if (!(totalW > 0.0f)) continue;
+                d = d * (1.0f / totalW);
+                if (cls == 2u) d = d - n * dot(d, n);
+                d = d * damping;
+                const f32 step = length(d);
+                if (step > limit) d = d * (limit / step);
+                storeV(proposal, v, pos + d);
             }
-        }
-    }
-    for (u32 z = 0; z < czN; ++z) {
-        for (u32 y = 1; y < cyN; ++y) {
-            for (u32 x = 1; x < cxN; ++x) {
-                const bool s0 = field[idx3(x, y, z)] < 0.0f;
-                const bool s1 = field[idx3(x, y, z + 1)] < 0.0f;
-                if (s0 != s1) {
-                    emitQuad(cellVert[cellIdx(x - 1, y - 1, z)],
-                             cellVert[cellIdx(x,     y - 1, z)],
-                             cellVert[cellIdx(x,     y,     z)],
-                             cellVert[cellIdx(x - 1, y,     z)],
-                             !s0);
+        });
+
+        auto& posB = posBuf[1u - ping];
+        f32 scale = 1.0f;
+        bool accepted = false;
+        for (u32 att = 0u; att < maxBacktracks; ++att) {
+            std::atomic<u32> failFlags{0u};
+
+            // relaxProject (retainFailedProposals = true)
+            runParallel(jobs, nv, 256u, [&](u32 vb, u32 ve) {
+                for (u32 v = vb; v < ve; ++v) {
+                    const Vec3f oldPos = loadV(posA, v);
+                    const u32 st = vertexState[v].load(std::memory_order_relaxed);
+                    if (((st >> 8u) & 1u) != 0u) { storeV(posB, v, oldPos); continue; }
+                    const Vec3f prop = loadV(proposal, v);
+                    Vec3f cand = oldPos + (prop - oldPos) * scale;
+                    const f32 maxTravel = limits[v];
+                    const Vec3f refN = refNormals[v];
+                    bool ok = false;
+                    for (u32 pi = 0u; pi <= projIters; ++pi) {
+                        const auto fg = field.sample(cand);
+                        const f32 mag2 = fg[0] * fg[0] + fg[1] * fg[1] + fg[2] * fg[2];
+                        if (!std::isfinite(fg[3]) || std::fabs(fg[3]) >= 1.0e37f || !std::isfinite(mag2) || mag2 <= 1.0e-20f) {
+                            ok = false; break;
+                        }
+                        const f32 mag = std::sqrt(mag2);
+                        if ((refN.x * fg[0] + refN.y * fg[1] + refN.z * fg[2]) / mag <= normalAgreement) {
+                            ok = false; break;
+                        }
+                        if (std::fabs(fg[3]) / mag <= projTolMm) { ok = true; break; }
+                        if (pi == projIters) { ok = (std::fabs(fg[3]) / mag <= epsilonMm); break; }
+                        const f32 stepF = fg[3] / mag2;
+                        cand = {cand.x - stepF * fg[0], cand.y - stepF * fg[1], cand.z - stepF * fg[2]};
+                        if (length(cand - oldPos) > maxTravel) { ok = false; break; }
+                    }
+                    if (ok) {
+                        const f32 dEst = field.sampleDistEst(cand);
+                        if (!(length(cand - oldPos) <= maxTravel && std::isfinite(dEst) && dEst <= epsilonMm)) ok = false;
+                    }
+                    storeV(posB, v, ok ? cand : oldPos);
                 }
+            });
+
+            // relaxValidateVerts
+            runParallel(jobs, nv, 256u, [&](u32 vb, u32 ve) {
+                u32 localFail = 0u;
+                for (u32 v = vb; v < ve; ++v) {
+                    const Vec3f cand = loadV(posB, v);
+                    const Vec3f inp = loadV(posA, v);
+                    if (!std::isfinite(cand.x) || !std::isfinite(cand.y) || !std::isfinite(cand.z)) {
+                        localFail |= 1u; continue;
+                    }
+                    const f32 disp = length(cand - inp);
+                    const u32 st = vertexState[v].load(std::memory_order_relaxed);
+                    const u32 frozen = (st >> 8u) & 1u;
+                    if (!std::isfinite(disp) || disp > limits[v] || (frozen != 0u && disp != 0.0f)) localFail |= 2u;
+                    bool badV = false;
+                    if (disp > 0.0f) {
+                        const auto fg = field.sample(cand);
+                        const f32 mag = std::sqrt(fg[0] * fg[0] + fg[1] * fg[1] + fg[2] * fg[2]);
+                        const f32 agree = (mag > 0.0f && std::isfinite(mag))
+                            ? ((refNormals[v].x * fg[0] + refNormals[v].y * fg[1] + refNormals[v].z * fg[2]) / mag)
+                            : -1.0f;
+                        if (!(agree > normalAgreement)) { localFail |= 4u; badV = true; }
+                        const f32 dist = field.sampleDistEst(cand);
+                        if (!(dist >= 0.0f) || !std::isfinite(dist) || dist > epsilonMm) { localFail |= 16u; badV = true; }
+                    }
+                    if (badV && scale <= 0.25f) vertexState[v].fetch_or(256u, std::memory_order_relaxed);
+                }
+                if (localFail) failFlags.fetch_or(localFail, std::memory_order_relaxed);
+            });
+
+            // relaxValidateTris
+            runParallel(jobs, nt, 256u, [&](u32 tb, u32 te) {
+                u32 localFail = 0u;
+                auto checkTriSample = [&](Vec3f oldP, Vec3f newP) -> bool {
+                    const f32 dist = field.sampleDistEst(newP);
+                    if (!(dist >= 0.0f) || !std::isfinite(dist) || dist >= 1.0e37f) return false;
+                    if (dist <= epsilonMm) return true;
+                    const f32 oldDist = field.sampleDistEst(oldP);
+                    return std::isfinite(oldDist) && oldDist < 1.0e37f &&
+                           dist <= std::max(epsilonMm, oldDist * 1.02f + 0.01f * field.pitch);
+                };
+                for (u32 t = tb; t < te; ++t) {
+                    const u32 ia = indices[3u * t], ib = indices[3u * t + 1u], ic = indices[3u * t + 2u];
+                    const Vec3f oa = loadV(posA, ia), ob = loadV(posA, ib), oc = loadV(posA, ic);
+                    const Vec3f ca = loadV(posB, ia), cb = loadV(posB, ib), cc = loadV(posB, ic);
+                    if (ca.x == oa.x && ca.y == oa.y && ca.z == oa.z &&
+                        cb.x == ob.x && cb.y == ob.y && cb.z == ob.z &&
+                        cc.x == oc.x && cc.y == oc.y && cc.z == oc.z) continue;
+                    const Vec3f n = cross(ob - oa, oc - oa);
+                    const Vec3f m = cross(cb - ca, cc - ca);
+                    const f32 oldA2 = dot(n, n), newA2 = dot(m, m);
+                    const f32 minA2 = oldA2 * minAreaRatio * minAreaRatio;
+                    bool badTri = false;
+                    if (!(oldA2 > 0.0f) || !(newA2 > minA2) || !(dot(n, m) > 0.0f)) {
+                        localFail |= 8u;
+                        if (scale <= 0.25f) badTri = true;
+                    }
+                    bool badDist = false;
+                    if (!checkTriSample((oa + ob) * 0.5f, (ca + cb) * 0.5f)) badDist = true;
+                    if (!checkTriSample((ob + oc) * 0.5f, (cb + cc) * 0.5f)) badDist = true;
+                    if (!checkTriSample((oc + oa) * 0.5f, (cc + ca) * 0.5f)) badDist = true;
+                    if (!checkTriSample((oa + ob + oc) * (1.0f / 3.0f), (ca + cb + cc) * (1.0f / 3.0f))) badDist = true;
+                    if (badDist) { localFail |= 16u; badTri = true; }
+                    if (badTri) {
+                        vertexState[ia].fetch_or(256u, std::memory_order_relaxed);
+                        vertexState[ib].fetch_or(256u, std::memory_order_relaxed);
+                        vertexState[ic].fetch_or(256u, std::memory_order_relaxed);
+                    }
+                }
+                if (localFail) failFlags.fetch_or(localFail, std::memory_order_relaxed);
+            });
+
+            lastFail = failFlags.load(std::memory_order_relaxed);
+            if (lastFail == 0u) {
+                accepted = true;
+                ping = 1u - ping;
+                ++acceptedIterations;
+                break;
             }
+            scale *= 0.5f;
+        }
+        if (!accepted) {
+            // Re-validate retained state (posBuf[ping] vs itself -> 0 failFlags).
+            lastFail = 0u;
         }
     }
 
-    bool worldFinite = true;
-    for (auto& p : outMesh.positions) {
-        p = (worldCenter + Vec3d{p.x, p.y, p.z} * worldScale).toFloat();
-        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
-            worldFinite = false;
-            break;
-        }
+    if (acceptedIterations > 0u && lastFail == 0u) {
+        positions = std::move(posBuf[ping]);
     }
-    if ((!worldFinite || !closedSurface(outMesh)) &&
-        !contourTetrahedra(field, nx, ny, nz, origin, cellSz, worldCenter, worldScale, outMesh)) return false;
-    for (const auto& p : outMesh.positions) {
-        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) return false;
-    }
-
-    outMesh.creaseAngleDeg = 44.0f;
-    outMesh.computeCreaseNormals();
-    outMesh.recomputeBounds();
-
-    // Optional QEM optimization when optimize > 0 (0..100%)
-    if (params.optimize > 0) {
-        const f32 frac = std::clamp(1.0f - static_cast<f32>(params.optimize) * 0.0085f, 0.15f, 0.98f);
-        RetopoParams rp{};
-        rp.targetRatio       = frac;
-        rp.curvatureWeight   = 2.0f;
-        rp.preserveHardEdges = true;
-        rp.preserveBoundary  = true;
-        CanonicalMesh simplified{};
-        if (retopologizeQem(outMesh, rp, simplified) && closedSurface(simplified)) {
-            outMesh = std::move(simplified);
-            outMesh.name = "Unite";
-        }
-    }
-
-    return !outMesh.indices.empty();
 }
+
+} // namespace
 
 bool computeMeshUnite(std::span<const UniteOperand> operands,
                       const UniteParams& params,
@@ -997,45 +1038,209 @@ bool computeMeshUnite(std::span<const UniteOperand> operands,
                       JobSystem* jobs) {
     outMesh = CanonicalMesh{};
     outMesh.name = "Unite";
-    // Evaluate the field in a translated, unit-extent frame. Distance, area,
-    // ray and lattice thresholds must have the same meaning for a millimetre
-    // part and a kilometre part; authored placement remains Float64 until here.
-    Vec3d minimum{std::numeric_limits<f64>::infinity(), std::numeric_limits<f64>::infinity(), std::numeric_limits<f64>::infinity()};
-    Vec3d maximum{-minimum.x, -minimum.y, -minimum.z};
-    bool any = false;
+    if (operands.empty() || !std::isfinite(params.smoothing)) return false;
+
+    const u32 resolution = std::clamp<u32>(params.resolution, 8u, 2048u);
+    const u32 optimize   = std::min<u32>(params.optimize, 100u);
+    const f64 smoothingMm = std::max(0.0, params.smoothing * kMetersToMm);
+    if (!std::isfinite(smoothingMm)) return false;
+
+    // 1. Collect & transform operand triangles into canonical millimeters (matching PWA 1:1).
+    u64 totalInputTris = 0u;
     for (const auto& op : operands) {
         if (!op.mesh || op.mesh->indices.size() < 3) continue;
         if (op.mesh->indices.size() % 3 != 0) return false;
-        for (u32 index : op.mesh->indices) {
-            if (index >= op.mesh->positions.size()) return false;
-            const auto v = op.mesh->positions[index];
-            const Vec3d p = op.relativeTransform.transformPoint({v.x, v.y, v.z});
-            if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) return false;
-            minimum = {std::min(minimum.x, p.x), std::min(minimum.y, p.y), std::min(minimum.z, p.z)};
-            maximum = {std::max(maximum.x, p.x), std::max(maximum.y, p.y), std::max(maximum.z, p.z)};
-            any = true;
+        totalInputTris += op.mesh->indices.size() / 3;
+    }
+    if (totalInputTris == 0u || totalInputTris > std::numeric_limits<u32>::max()) return false;
+
+    const u32 inputFaces = static_cast<u32>(totalInputTris);
+    std::vector<unite_kernel::V> soup(static_cast<size_t>(inputFaces) * 3u);
+    size_t outCursor = 0u;
+    for (const auto& op : operands) {
+        if (!op.mesh || op.mesh->indices.size() < 3) continue;
+        const auto& pos = op.mesh->positions;
+        const auto& idx = op.mesh->indices;
+        const bool flipped = op.relativeTransform.determinant3x3() < 0.0;
+        std::vector<unite_kernel::V> transformed(pos.size());
+        for (size_t i = 0; i < pos.size(); ++i) {
+            const Vec3d p = op.relativeTransform.transformPoint({pos[i].x, pos[i].y, pos[i].z});
+            const f32 mx = static_cast<f32>(p.x * kMetersToMm);
+            const f32 my = static_cast<f32>(p.y * kMetersToMm);
+            const f32 mz = static_cast<f32>(p.z * kMetersToMm);
+            if (!std::isfinite(mx) || !std::isfinite(my) || !std::isfinite(mz)) return false;
+            transformed[i] = {mx, my, mz};
+        }
+        for (size_t i = 0; i < idx.size(); i += 3) {
+            const u32 i0 = idx[i], i1 = idx[i + 1], i2 = idx[i + 2];
+            if (i0 >= pos.size() || i1 >= pos.size() || i2 >= pos.size()) return false;
+            soup[outCursor++] = transformed[i0];
+            soup[outCursor++] = transformed[flipped ? i2 : i1];
+            soup[outCursor++] = transformed[flipped ? i1 : i2];
         }
     }
-    if (!any || !std::isfinite(params.smoothing)) return false;
-    const Vec3d extent = maximum - minimum;
-    const f64 scale = std::max({extent.x, extent.y, extent.z});
-    if (!(scale > 0) || !std::isfinite(scale) || !std::isfinite(1.0 / scale)) return false;
-    const Vec3d center = minimum + extent * 0.5;
-    const Mat4d normalization = Mat4d::mul(Mat4d::scale({1.0 / scale, 1.0 / scale, 1.0 / scale}),
-                                         Mat4d::translation(-center));
-    std::vector<UniteOperand> normalized;
-    normalized.reserve(operands.size());
-    for (const auto& op : operands) {
-        normalized.push_back({op.mesh, Mat4d::mul(normalization, op.relativeTransform), op.baseMaterialId});
+
+    // 2. Shared C++23 unite_kernel::prepare (shell orientation, nesting levels, sub-cell debris drop).
+    std::vector<u32> levels(inputFaces, 0u);
+    u32 prepStats[13] = {};
+    f64 cellSize = 0.0;
+    const int prepStatus = unite_kernel::prepare(soup.data(), inputFaces, levels.data(), prepStats, resolution, &cellSize);
+    if (prepStatus != 0) return false;
+    const u32 retained = prepStats[0];
+    if (retained == 0u) return true; // All sub-cell debris cleanly dropped -> empty valid output.
+    if (!(cellSize > 0.0) || !std::isfinite(cellSize)) return false;
+
+    u32 maxLevel = 0u;
+    for (u32 i = 0u; i < retained; ++i) maxLevel = std::max(maxLevel, levels[i]);
+    std::vector<u32> levelCounts(static_cast<size_t>(maxLevel) + 1u, 0u);
+    for (u32 i = 0u; i < retained; ++i) ++levelCounts[levels[i]];
+
+    std::vector<LevelRange> ranges(static_cast<size_t>(maxLevel) + 1u);
+    u32 firstTri = 0u;
+    for (u32 lv = 0u; lv <= maxLevel; ++lv) {
+        ranges[lv] = {firstTri, levelCounts[lv], lv};
+        firstTri += levelCounts[lv];
     }
-    UniteParams localParams = params;
-    localParams.smoothing /= scale;
-    if (!std::isfinite(localParams.smoothing) || localParams.smoothing > std::numeric_limits<f32>::max()) return false;
-    if (!computeMeshUniteNormalized(normalized, localParams, center, scale, outMesh, jobs)) {
-        outMesh = CanonicalMesh{};
-        outMesh.name = "Unite";
-        return false;
+
+    std::vector<f32> triangles(static_cast<size_t>(retained) * 9u);
+    std::vector<size_t> writeOff(static_cast<size_t>(maxLevel) + 1u);
+    for (u32 lv = 0u; lv <= maxLevel; ++lv) writeOff[lv] = static_cast<size_t>(ranges[lv].first) * 9u;
+    f64 lo[3] = {std::numeric_limits<f64>::infinity(), std::numeric_limits<f64>::infinity(), std::numeric_limits<f64>::infinity()};
+    f64 hi[3] = {-lo[0], -lo[1], -lo[2]};
+    for (u32 i = 0u; i < retained; ++i) {
+        size_t& dst = writeOff[levels[i]];
+        for (int k = 0; k < 3; ++k) {
+            const auto& v = soup[static_cast<size_t>(i) * 3u + static_cast<size_t>(k)];
+            triangles[dst++] = v.x; triangles[dst++] = v.y; triangles[dst++] = v.z;
+            lo[0] = std::min(lo[0], static_cast<f64>(v.x)); hi[0] = std::max(hi[0], static_cast<f64>(v.x));
+            lo[1] = std::min(lo[1], static_cast<f64>(v.y)); hi[1] = std::max(hi[1], static_cast<f64>(v.y));
+            lo[2] = std::min(lo[2], static_cast<f64>(v.z)); hi[2] = std::max(hi[2], static_cast<f64>(v.z));
+        }
     }
+    std::vector<unite_kernel::V>().swap(soup);
+    std::vector<u32>().swap(levels);
+
+    const f32 inv = static_cast<f32>(1.0 / cellSize);
+    const f64 pitch = 1.0 / static_cast<f64>(inv);
+    if (!std::isfinite(inv) || !(inv > 0.0f)) return false;
+
+    f32 origin[3];
+    int dims[3];
+    for (int i = 0; i < 3; ++i) {
+        origin[i] = static_cast<f32>(lo[i] - cellSize * kOriginJitter[i]);
+        dims[i] = static_cast<int>(std::ceil((hi[i] - static_cast<f64>(origin[i])) * static_cast<f64>(inv))) + 4;
+        if (dims[i] < 4 || dims[i] > static_cast<int>(resolution) + 12) return false;
+    }
+    const int maxDim = std::max({dims[0], dims[1], dims[2]});
+    const int fp = 1 << static_cast<int>(std::floor(std::log2(30000.0 / static_cast<f64>(maxDim))));
+
+    // 3. Directional solid rasterization into sparse unite_kernel::Volume + HermiteStore.
+    unite_kernel::Volume* volume = unite_kernel::begin_volume(dims[0], dims[1], dims[2]);
+    if (!volume) return false;
+    rasterizeVolume(volume, triangles, ranges, origin, inv, dims, fp, jobs);
+    std::vector<f32>().swap(triangles);
+
+    // 4. Surface extraction: Hermite MDC + QR-QEF (smoothing == 0) or filtered adaptive contouring.
+    unite_kernel::Surface* surface = unite_kernel::begin_surface();
+    if (!surface) { unite_kernel::end_volume(volume); return false; }
+
+    bool extracted = false;
+    if (smoothingMm == 0.0) {
+        const u32 qefCount = unite_kernel::prepare_hermite(volume, origin[0], origin[1], origin[2], pitch);
+        if (qefCount > 0u) {
+            const f32* qefData = unite_kernel::hermite_qef_data(volume);
+            const u32* qefMeta = unite_kernel::hermite_qef_meta(volume);
+            std::vector<f32> solved(static_cast<size_t>(qefCount) * 8u);
+            runParallel(jobs, qefCount, 256u, [&](u32 vb, u32 ve) {
+                unite_kernel::solve_qef_batch(qefData + static_cast<size_t>(vb) * 16u,
+                                              qefMeta + static_cast<size_t>(vb) * 4u,
+                                              ve - vb,
+                                              solved.data() + static_cast<size_t>(vb) * 8u);
+            });
+            u32 metrics[18] = {};
+            if (unite_kernel::finish_hermite(volume, surface, solved.data(),
+                                             origin[0], origin[1], origin[2], pitch,
+                                             optimize, params.fast ? 1 : 0, metrics) == 0) {
+                extracted = true;
+            }
+        }
+    }
+
+    if (!extracted) {
+        unite_kernel::end_surface(surface);
+        surface = unite_kernel::begin_surface();
+        if (!surface) { unite_kernel::end_volume(volume); return false; }
+
+        if (smoothingMm > 0.0) {
+            smoothVolumeCPU(volume, dims, smoothingMm / cellSize, jobs);
+        }
+        if (unite_kernel::contour_volume(surface, volume, origin[0], origin[1], origin[2], pitch, optimize) != 0) {
+            unite_kernel::end_surface(surface);
+            unite_kernel::end_volume(volume);
+            return false;
+        }
+        if (!params.fast) {
+            u32 regionCounts[2] = {};
+            unite_kernel::refine_contour(surface, volume, origin[0], origin[1], origin[2], pitch, optimize, regionCounts);
+        }
+        u32 finishStats[6] = {};
+        unite_kernel::finish_surface(surface, pitch, finishStats);
+    }
+
+    u32 surfCounts[4] = {};
+    unite_kernel::surface_counts(surface, surfCounts);
+    const u32 nv = surfCounts[0];
+    const u32 ni = surfCounts[1];
+    std::vector<f32> vertsMm(static_cast<size_t>(nv) * 3u);
+    std::vector<u32> idxs(ni);
+    if (nv > 0u) std::memcpy(vertsMm.data(), unite_kernel::surface_vertices(surface), vertsMm.size() * sizeof(f32));
+    if (ni > 0u) std::memcpy(idxs.data(), unite_kernel::surface_indices(surface), idxs.size() * sizeof(u32));
+    unite_kernel::end_surface(surface);
+    surface = nullptr;
+
+    // 5. Quality SDF relaxation (!fast) matching FrameUnite.relaxMeshGPU.
+    if (!params.fast && nv >= 4u && nv <= 400000u && ni >= 12u) {
+        const u32 freeVerts = unite_kernel::prepare_relax(
+            volume, vertsMm.data(), nv, idxs.data(), ni, nullptr, smoothingMm, cellSize);
+        if (freeVerts > 0u) {
+            RelaxField rf{};
+            rf.buf = unite_kernel::relax_packed_field(volume);
+            rf.nx = static_cast<u32>(dims[0]);
+            rf.ny = static_cast<u32>(dims[1]);
+            rf.nz = static_cast<u32>(dims[2]);
+            rf.ox = origin[0];
+            rf.oy = origin[1];
+            rf.oz = origin[2];
+            rf.invPitch = static_cast<f32>(1.0 / cellSize);
+            rf.pitch = static_cast<f32>(cellSize);
+            const u32 relaxIters = smoothingMm > 0.0 ? 3u : 2u;
+            const f32 epsMm = static_cast<f32>(std::max(1.0e-3, cellSize * (0.14 + 0.2 * (static_cast<f64>(optimize) / 100.0))));
+            const f32 projTolMm = static_cast<f32>(std::max(1.0e-5, cellSize * 0.01));
+            const f32 maxStepMm = static_cast<f32>(std::max(cellSize * 0.5, smoothingMm > 0.0 ? smoothingMm * 0.2 : cellSize * 0.5));
+            relaxMeshCPU(vertsMm, idxs,
+                         unite_kernel::relax_vertex_class(volume),
+                         unite_kernel::relax_vertex_locks(volume),
+                         rf, relaxIters, 0.33f, epsMm, 4u, projTolMm,
+                         0.05f, 0.5f, 6u, maxStepMm, jobs);
+        }
+    }
+    unite_kernel::end_volume(volume);
+    volume = nullptr;
+
+    if (nv == 0u || ni == 0u) return true;
+
+    // 6. Convert output millimeters -> Native meters & build CanonicalMesh.
+    outMesh.positions.resize(nv);
+    for (u32 i = 0u; i < nv; ++i) {
+        outMesh.positions[i] = {
+            static_cast<f32>(static_cast<f64>(vertsMm[3u * i])      * kMmToMeters),
+            static_cast<f32>(static_cast<f64>(vertsMm[3u * i + 1u]) * kMmToMeters),
+            static_cast<f32>(static_cast<f64>(vertsMm[3u * i + 2u]) * kMmToMeters),
+        };
+    }
+    outMesh.indices = std::move(idxs);
+    outMesh.creaseAngleDeg = 44.0f;
+    outMesh.computeCreaseNormals();
     outMesh.recomputeBounds();
     return true;
 }

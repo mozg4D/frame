@@ -50,4 +50,31 @@ int contour_volume(Surface* s, const Volume* v, double ox, double oy, double oz,
 unsigned refine_contour(Surface* s, const Volume* volume, double ox, double oy, double oz,
                         double pitch, unsigned percent, U* regionCounts);
 
+void volume_ingest_hermite(Volume* v, const U* words, U wordCount, int overflow);
+void volume_clear_hermite(Volume* v);
+int volume_hermite_overflow(const Volume* v);
+
+U prepare_hermite(Volume* v, double ox, double oy, double oz, double pitch);
+const float* hermite_qef_data(const Volume* v);
+const U* hermite_qef_meta(const Volume* v);
+void solve_qef_batch(const float* qefData, const U* qefMeta, U count, float* outSolved);
+int finish_hermite(Volume* v, Surface* s, const float* solved,
+                   double ox, double oy, double oz, double pitch,
+                   unsigned optimize, int fast, U* outMetrics);
+
+int volume_begin_restore(Volume* v, int* outWorkingDims);
+const int32_t* volume_restore_base_packed(const Volume* v);
+U volume_restore_base_len(const Volume* v);
+const int32_t* volume_restore_smooth_packed(const Volume* v);
+U volume_restore_smooth_len(const Volume* v);
+int volume_restore_tile(Volume* v, int x, int y, int z, int w, int h, int d, int16_t* dst);
+void volume_finish_restore(Volume* v);
+
+U prepare_relax(Volume* v, const float* vertices, U nv, const U* indices, U ni,
+                const uint8_t* vertexClass, double smoothing, double pitch);
+const uint8_t* relax_vertex_class(const Volume* v);
+const uint8_t* relax_vertex_locks(const Volume* v);
+const int32_t* relax_packed_field(const Volume* v);
+U relax_packed_field_len(const Volume* v);
+
 } // namespace frame::unite_kernel

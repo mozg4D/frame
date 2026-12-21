@@ -1224,14 +1224,80 @@ try {
     };
     const [wUnite, nUnite] = await Promise.all([runUnite(web), runUnite(native)]);
     assert.ok(wUnite.triangles > 100 && nUnite.triangles > 100, `Unite non-empty (${wUnite.triangles}, ${nUnite.triangles})`);
+    assert.equal(wUnite.triangles, nUnite.triangles, `Unite cubes triangle count parity (${wUnite.triangles} vs ${nUnite.triangles})`);
     for (const k of ['min', 'max']) {
-      assert.ok(wUnite.bounds[k].every((v, i) => Math.abs(v - nUnite.bounds[k][i]) < 1.5),
+      assert.ok(wUnite.bounds[k].every((v, i) => Math.abs(v - nUnite.bounds[k][i]) < 0.01),
         `Unite bounds.${k} delta: ${JSON.stringify(wUnite.bounds[k])} vs ${JSON.stringify(nUnite.bounds[k])}`);
     }
+    assert.ok(Math.abs(wUnite.signedVolume - nUnite.signedVolume) / Math.max(1e-6, Math.abs(wUnite.signedVolume)) < 1e-4,
+      `Unite cubes signedVolume parity: ${wUnite.signedVolume} vs ${nUnite.signedVolume}`);
+
+    // Phase 2b: Nested 3-level cavity+island, smoothed Quality SDF relax, and sub-cell debris parity
+    const makeBox = (lo, hi) => {
+      const [x, y, z] = lo, [X, Y, Z] = hi;
+      return {
+        vertices: [x, y, z, X, y, z, X, Y, z, x, Y, z, x, y, Z, X, y, Z, X, Y, Z, x, Y, Z],
+        indices: [2, 1, 0, 3, 2, 0, 4, 5, 6, 4, 6, 7, 0, 1, 5, 0, 5, 4, 1, 2, 6, 1, 6, 5, 2, 3, 7, 2, 7, 6, 3, 0, 4, 3, 4, 7]
+      };
+    };
+    const runUniteCavity = async (call) => {
+      await call('scene.new');
+      const a = await call('mesh.create', makeBox([0, 0, 0], [10, 10, 10]));
+      const b = await call('mesh.create', makeBox([6, 0.8, 0.5], [15, 9, 9.4]));
+      const cav = await call('mesh.create', makeBox([7, 2, 2], [9, 8, 8]));
+      const isl = await call('mesh.create', makeBox([7.5, 4, 4], [8.5, 6, 6]));
+      const u = await call('scene.create', { type: 'unite', inputs: [a.hash, b.hash, cav.hash, isl.hash], params: { resolution: 64, smoothing: 0, optimize: 75, fast: false } });
+      assert.ok(!u.buildError, `Unite cavity buildError: ${u.buildError}`);
+      return await call('diagnostics.mesh', { id: u.hash, geometry: true });
+    };
+    const [wCav, nCav] = await Promise.all([runUniteCavity(web), runUniteCavity(native)]);
+    const analyticCavVol = 1000 + 5 * 8.2 * 8.9 - 2 * 6 * 6 + 1 * 2 * 2;
+    assert.ok(wCav.triangles > 100 && nCav.triangles > 100, `Unite cavity non-empty (${wCav.triangles}, ${nCav.triangles})`);
+    assert.ok(Math.abs(wCav.signedVolume / analyticCavVol - 1) < 0.01 && Math.abs(nCav.signedVolume / analyticCavVol - 1) < 0.01,
+      `Unite cavity analytic volume: PWA=${wCav.signedVolume} EXE=${nCav.signedVolume} expected=${analyticCavVol}`);
+    assert.ok(Math.abs(wCav.signedVolume - nCav.signedVolume) / analyticCavVol < 1e-3,
+      `Unite cavity volume parity: ${wCav.signedVolume} vs ${nCav.signedVolume}`);
+    for (const k of ['min', 'max']) {
+      assert.ok(wCav.bounds[k].every((v, i) => Math.abs(v - nCav.bounds[k][i]) < 0.01),
+        `Unite cavity bounds.${k}: ${JSON.stringify(wCav.bounds[k])} vs ${JSON.stringify(nCav.bounds[k])}`);
+    }
+
+    const runUniteSmooth = async (call) => {
+      await call('scene.new');
+      const a = await call('scene.create', { type: 'sphere' });
+      const b = await call('scene.create', { type: 'sphere' });
+      await call('transform.apply', { ids: [b.hash], position: [55, 0, 0] });
+      const u = await call('scene.create', { type: 'unite', inputs: [a.hash, b.hash], params: { resolution: 48, smoothing: 8, optimize: 25, fast: false } });
+      assert.ok(!u.buildError, `Unite smooth buildError: ${u.buildError}`);
+      return await call('diagnostics.mesh', { id: u.hash, geometry: true });
+    };
+    const [wSm, nSm] = await Promise.all([runUniteSmooth(web), runUniteSmooth(native)]);
+    assert.ok(wSm.triangles > 500 && nSm.triangles > 500, `Unite smooth non-empty (${wSm.triangles}, ${nSm.triangles})`);
+    assert.ok(Math.abs(wSm.triangles - nSm.triangles) / Math.max(1, wSm.triangles) < 0.01,
+      `Unite smooth triangle parity: ${wSm.triangles} vs ${nSm.triangles}`);
+    assert.ok(Math.abs(wSm.signedVolume - nSm.signedVolume) / Math.max(1e-6, Math.abs(wSm.signedVolume)) < 1e-3,
+      `Unite smooth volume parity: ${wSm.signedVolume} vs ${nSm.signedVolume}`);
+    for (const k of ['min', 'max']) {
+      assert.ok(wSm.bounds[k].every((v, i) => Math.abs(v - nSm.bounds[k][i]) < 0.05),
+        `Unite smooth bounds.${k}: ${JSON.stringify(wSm.bounds[k])} vs ${JSON.stringify(nSm.bounds[k])}`);
+    }
+
+    const runUniteDust = async (call) => {
+      await call('scene.new');
+      const a = await call('mesh.create', makeBox([0, 0, 0], [0.4, 0.4, 0.4]));
+      const b = await call('mesh.create', makeBox([16, 0, 0], [16.4, 0.4, 0.4]));
+      const u = await call('scene.create', { type: 'unite', inputs: [a.hash, b.hash], params: { resolution: 8, smoothing: 0, optimize: 0, fast: true } });
+      assert.ok(!u.buildError, `Unite dust buildError: ${u.buildError}`);
+      return u.mesh?.triangles ?? 0;
+    };
+    const [wDust, nDust] = await Promise.all([runUniteDust(web), runUniteDust(native)]);
+    assert.equal(wDust, 0, `PWA Unite dust dropped (${wDust})`);
+    assert.equal(nDust, 0, `EXE Unite dust dropped (${nDust})`);
+
     const afterStats = (await web('diagnostics.frame')).wasm.stats;
     assert.ok(afterStats.booleanOps > beforeStats.booleanOps, `booleanOps did not increment (${beforeStats.booleanOps} -> ${afterStats.booleanOps})`);
     assert.ok(afterStats.uniteOps > beforeStats.uniteOps, `uniteOps did not increment (${beforeStats.uniteOps} -> ${afterStats.uniteOps})`);
-    console.log(`PASS Unite pair (${wUnite.triangles} PWA tris / ${nUnite.triangles} EXE tris) + WASM stats (booleanOps +${afterStats.booleanOps - beforeStats.booleanOps}, uniteOps +${afterStats.uniteOps - beforeStats.uniteOps})`);
+    console.log(`PASS Unite pair (cubes ${wUnite.triangles}/${nUnite.triangles}, cavity ${wCav.triangles}/${nCav.triangles}, smooth ${wSm.triangles}/${nSm.triangles}, dust 0/0) + WASM stats (booleanOps +${afterStats.booleanOps - beforeStats.booleanOps}, uniteOps +${afterStats.uniteOps - beforeStats.uniteOps})`);
   }
   await checkStaleCore(session);
   if(process.argv.includes('--large-cloner')) {
