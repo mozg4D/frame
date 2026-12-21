@@ -3407,7 +3407,237 @@ export async function loadFrameWasm(wasmSource) {
         morphBakeSkeleton(input) {
             return morphHelpers.morphBakeSkeleton(ex, allocBytes, takeBytesHandle, input);
         },
+        decodeSvg(bytes, fileName = 'scene.svg') {
+            const u8Arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+            const nameArr = textEncoder.encode(String(fileName ?? 'scene.svg'));
+            const pData = u8Arr.byteLength ? allocBytes(u8Arr) : 0;
+            const pName = nameArr.byteLength ? allocBytes(nameArr) : 0;
+            try {
+                return unpackSvgo(takeBytesHandle(ex.frame_wasm_decode_svg(pData, u8Arr.byteLength >>> 0, pName, nameArr.byteLength >>> 0)));
+            } finally {
+                if (pName) ex.frame_wasm_free(pName);
+                if (pData) ex.frame_wasm_free(pData);
+            }
+        },
+        decode3mf(bytes) {
+            const u8Arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+            const pData = u8Arr.byteLength ? allocBytes(u8Arr) : 0;
+            try {
+                return unpack3mfo(takeBytesHandle(ex.frame_wasm_decode_3mf(pData, u8Arr.byteLength >>> 0)));
+            } finally {
+                if (pData) ex.frame_wasm_free(pData);
+            }
+        },
+        parseDxf(bytes) {
+            const u8Arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+            const pData = u8Arr.byteLength ? allocBytes(u8Arr) : 0;
+            try {
+                return unpackDxfo(takeBytesHandle(ex.frame_wasm_parse_dxf(pData, u8Arr.byteLength >>> 0)));
+            } finally {
+                if (pData) ex.frame_wasm_free(pData);
+            }
+        },
     };
+
+    function unpackSvgo(bytes) {
+        const d = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        if (bytes.byteLength < 8 || d.getUint32(0, true) !== 0x4f475653) throw new Error('Invalid SVGO response');
+        let o = 4;
+        const rU8 = () => bytes[o++];
+        const rU32 = () => { const v = d.getUint32(o, true); o += 4; return v; };
+        const rI32 = () => { const v = d.getInt32(o, true); o += 4; return v; };
+        const rF64 = () => { const v = d.getFloat64(o, true); o += 8; return v; };
+        const rStr = () => { const n = rU32(); const s = n ? textDecoder.decode(bytes.subarray(o, o + n)) : ''; o += n; return s; };
+        const objCount = rU32();
+        const objects = new Array(objCount);
+        for (let i = 0; i < objCount; i++) {
+            const parentIndex = rI32();
+            const isSpline = rU8() !== 0;
+            const name = rStr();
+            const matrix = new Float64Array(12);
+            for (let k = 0; k < 12; k++) matrix[k] = rF64();
+            let data = null;
+            if (isSpline) {
+                const next = rU32();
+                const angle = Math.max(1, Math.round(rF64() || 10));
+                const vc = rU32();
+                const vIds = new Array(vc);
+                const vertices = {};
+                for (let j = 0; j < vc; j++) {
+                    const id = rStr();
+                    vIds[j] = id;
+                    vertices[id] = [rF64(), rF64(), rF64()];
+                }
+                const sc = rU32();
+                const sIds = new Array(sc);
+                const segments = {};
+                for (let j = 0; j < sc; j++) {
+                    const id = rStr();
+                    const a = vIds[rU32()], b = vIds[rU32()];
+                    const ha = [rF64(), rF64(), rF64()], hb = [rF64(), rF64(), rF64()];
+                    const sequence = rStr();
+                    sIds[j] = id;
+                    segments[id] = { id, a, b, ha, hb, sequence };
+                }
+                const qc = rU32();
+                const sequences = new Array(qc);
+                for (let j = 0; j < qc; j++) {
+                    const id = rStr();
+                    const closed = rU8() !== 0;
+                    const firstIdx = rU32();
+                    const sn = rU32();
+                    const segs = new Array(sn);
+                    for (let k = 0; k < sn; k++) segs[k] = sIds[rU32()];
+                    sequences[j] = { id, segments: segs, closed, first: firstIdx === 0xffffffff ? null : vIds[firstIdx] };
+                }
+                data = { version: 2, approximation: { angle }, next, vertices, segments, sequences, freeHandles: {} };
+            }
+            objects[i] = { parentIndex, isSpline, name, matrix, data };
+        }
+        return { objects };
+    }
+
+    function unpack3mfo(bytes) {
+        const d = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        if (bytes.byteLength < 8 || d.getUint32(0, true) !== 0x4f464d33) throw new Error('Invalid 3MFO response');
+        let o = 4;
+        const rU8 = () => bytes[o++];
+        const rU32 = () => { const v = d.getUint32(o, true); o += 4; return v; };
+        const rI32 = () => { const v = d.getInt32(o, true); o += 4; return v; };
+        const rF64 = () => { const v = d.getFloat64(o, true); o += 8; return v; };
+        const rStr = () => { const n = rU32(); const s = n ? textDecoder.decode(bytes.subarray(o, o + n)) : ''; o += n; return s; };
+        const align4 = () => { o = (o + 3) & ~3; };
+        const matCount = rU32();
+        const materials = new Array(matCount);
+        for (let i = 0; i < matCount; i++) {
+            materials[i] = {
+                name: rStr(),
+                h: rF64(), s: rF64(), l: rF64(),
+                rough: rF64(), metal: rF64(), opac: rF64(),
+                alphaMode: rU8(),
+            };
+        }
+        const meshCount = rU32();
+        const meshes = new Array(meshCount);
+        for (let i = 0; i < meshCount; i++) {
+            const vc = rU32(), tc = rU32();
+            align4();
+            const posBytes = vc * 12;
+            const vertices = vc
+                ? (((bytes.byteOffset + o) & 3) === 0
+                    ? new Float32Array(bytes.buffer, bytes.byteOffset + o, vc * 3).slice()
+                    : new Float32Array(bytes.slice(o, o + posBytes).buffer))
+                : new Float32Array(0);
+            o += posBytes;
+            const idxBytes = tc * 12;
+            const indices = tc
+                ? (((bytes.byteOffset + o) & 3) === 0
+                    ? new Uint32Array(bytes.buffer, bytes.byteOffset + o, tc * 3).slice()
+                    : new Uint32Array(bytes.slice(o, o + idxBytes).buffer))
+                : new Uint32Array(0);
+            o += idxBytes;
+            const rc = rU32();
+            const ranges = new Array(rc);
+            for (let j = 0; j < rc; j++) {
+                const start = rU32(), count = rU32(), mat = rI32();
+                ranges[j] = { start, count, material: mat < 0 ? undefined : mat };
+            }
+            meshes[i] = { vertices, indices, ranges, nativeExact: true, vertexCount: vc, triangleCount: tc };
+        }
+        const objCount = rU32();
+        const objects = new Array(objCount);
+        for (let i = 0; i < objCount; i++) {
+            const parentIndex = rI32();
+            const name = rStr();
+            const matrix = new Float64Array(12);
+            for (let k = 0; k < 12; k++) matrix[k] = rF64();
+            const meshIndex = rI32();
+            objects[i] = { parentIndex, name, matrix, meshIndex };
+        }
+        return { materials, meshes, objects };
+    }
+
+    function unpackDxfo(bytes) {
+        const d = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        if (bytes.byteLength < 8 || d.getUint32(0, true) !== 0x4f465844) throw new Error('Invalid DXFO response');
+        let o = 4;
+        const rU8 = () => bytes[o++];
+        const rU32 = () => { const v = d.getUint32(o, true); o += 4; return v; };
+        const rI32 = () => { const v = d.getInt32(o, true); o += 4; return v; };
+        const rF64 = () => { const v = d.getFloat64(o, true); o += 8; return v; };
+        const rStr = () => { const n = rU32(); const s = n ? textDecoder.decode(bytes.subarray(o, o + n)) : ''; o += n; return s; };
+        const align4 = () => { o = (o + 3) & ~3; };
+        const align8 = () => { o = (o + 7) & ~7; };
+        const version = rStr() || null;
+        const encoding = rStr() || null;
+        const hasUnits = rU8() !== 0;
+        const unitsVal = rI32();
+        const scale = rF64();
+        const entities = rF64(), expanded = rF64(), curves = rF64(), triangles = rF64();
+        const partial = rU8() !== 0;
+        const skipped = {}, sc = rU32();
+        for (let i = 0; i < sc; i++) skipped[rStr()] = rF64();
+        const features = {}, fc = rU32();
+        for (let i = 0; i < fc; i++) features[rStr()] = rF64();
+        const report = {
+            format: 'DXF', version, encoding, units: hasUnits ? unitsVal : null,
+            scale, entities, expanded, curves, triangles, skipped, features, partial,
+        };
+        const itemCount = rU32();
+        const items = new Array(itemCount);
+        for (let i = 0; i < itemCount; i++) {
+            const name = rStr();
+            const visible = rU8() !== 0;
+            const isMesh = rU8() !== 0;
+            if (isMesh) {
+                const vc = rU32(), tc = rU32();
+                align4();
+                const posBytes = vc * 12;
+                const vertices = vc
+                    ? (((bytes.byteOffset + o) & 3) === 0
+                        ? new Float32Array(bytes.buffer, bytes.byteOffset + o, vc * 3).slice()
+                        : new Float32Array(bytes.slice(o, o + posBytes).buffer))
+                    : new Float32Array(0);
+                o += posBytes;
+                const idxBytes = tc * 12;
+                const indices = tc
+                    ? (((bytes.byteOffset + o) & 3) === 0
+                        ? new Uint32Array(bytes.buffer, bytes.byteOffset + o, tc * 3).slice()
+                        : new Uint32Array(bytes.slice(o, o + idxBytes).buffer))
+                    : new Uint32Array(0);
+                o += idxBytes;
+                items[i] = {
+                    name, visible,
+                    raw: { vertices, indices, vertexCount: vc, triangleCount: tc, nativeExact: true, ranges: [] },
+                };
+            } else {
+                const pc = rU32();
+                const paths = new Array(pc);
+                for (let j = 0; j < pc; j++) {
+                    const closed = rU8() !== 0;
+                    const cc = rU32();
+                    align8();
+                    const cArr = new Array(cc);
+                    const f64 = ((bytes.byteOffset + o) & 7) === 0
+                        ? new Float64Array(bytes.buffer, bytes.byteOffset + o, cc * 12)
+                        : new Float64Array(bytes.slice(o, o + cc * 96).buffer);
+                    o += cc * 96;
+                    for (let k = 0; k < cc; k++) {
+                        const b = k * 12;
+                        cArr[k] = [
+                            [f64[b], f64[b + 1], f64[b + 2]],
+                            [f64[b + 3], f64[b + 4], f64[b + 5]],
+                            [f64[b + 6], f64[b + 7], f64[b + 8]],
+                            [f64[b + 9], f64[b + 10], f64[b + 11]],
+                        ];
+                    }
+                    paths[j] = { closed, curves: cArr };
+                }
+                items[i] = { name, visible, paths };
+            }
+        }
+        return { items, report };
+    }
 
     function unpackSpr1(bytes) {
         const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);

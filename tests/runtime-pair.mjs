@@ -1912,6 +1912,77 @@ try {
     assert.ok(a5a.morphOps > b5a.morphOps, `morphOps did not increment (${b5a.morphOps} -> ${a5a.morphOps})`);
     console.log(`PASS Phase 5a pair (Arc+Spline finger + nativeCurves midpoint 80.0 mm + EXE<->PWA HASH + topology addPoint, maxDelta=${maxMorphDelta.toFixed(6)} mm, morphOps=+${a5a.morphOps - b5a.morphOps})`);
   }
+  // Phase 5b-1: Paired WebGPU PWA vs DX12 EXE Unified File I/O parity (SVG, 3MF, DXF)
+  {
+    const b5b = (await web('diagnostics.frame')).wasm.stats;
+    let maxIoDelta = 0;
+    const compareBounds = (label, a, b, tol = 1e-4) => {
+      for (const k of ['min', 'max']) {
+        for (let i = 0; i < 3; i++) {
+          const d = Math.abs(a[k][i] - b[k][i]);
+          const limit = Math.max(tol, Math.max(Math.abs(a[k][i]), Math.abs(b[k][i])) * 2e-7);
+          maxIoDelta = Math.max(maxIoDelta, d);
+          assert.ok(d <= limit, `${label} bounds.${k}[${i}] delta ${d} > ${limit} (PWA=${a[k][i]} EXE=${b[k][i]})`);
+        }
+      }
+    };
+
+    // 1. SVG (tests/scenes/svg/octagon.svg)
+    const svgB64 = (await readFile(join(repoRoot, 'tests/scenes/svg/octagon.svg'))).toString('base64');
+    await Promise.all([
+      web('scene.open', { name: 'octagon.svg', base64: svgB64 }),
+      native('scene.open', { name: 'octagon.svg', base64: svgB64 }),
+    ]);
+    const [wSvg, nSvg] = await Promise.all([web('scene.inspect'), native('scene.inspect')]);
+    const wSvgSp = wSvg.objects.find(o => o.type === 'spline'), nSvgSp = nSvg.objects.find(o => o.type === 'spline');
+    assert.ok(wSvgSp && nSvgSp, 'Phase 5b-1 SVG imported spline in both runtimes');
+    const [wSvgCage, nSvgCage] = await Promise.all([
+      web('spline.inspect', { id: wSvgSp.hash }),
+      native('spline.inspect', { id: nSvgSp.hash }),
+    ]);
+    const wSegs = Object.keys(wSvgCage.data.segments).length;
+    const nSegs = Object.keys((nSvgCage.data || nSvgCage).segments).length;
+    assert.equal(wSegs, nSegs, `Phase 5b-1 SVG segment count (${wSegs} vs ${nSegs})`);
+    compareBounds('Phase 5b-1 SVG octagon', wSvgSp.bounds, nSvgSp.bounds, 1e-4);
+
+    // 2. 3MF (tests/scenes/print-formats/3mf/box.3mf)
+    const mfB64 = (await readFile(join(repoRoot, 'tests/scenes/print-formats/3mf/box.3mf'))).toString('base64');
+    await Promise.all([
+      web('scene.open', { name: 'box.3mf', base64: mfB64 }),
+      native('scene.open', { name: 'box.3mf', base64: mfB64 }),
+    ]);
+    const [w3mf, n3mf] = await Promise.all([web('scene.inspect'), native('scene.inspect')]);
+    const w3mfM = w3mf.objects.filter(o => o.mesh), n3mfM = n3mf.objects.filter(o => o.mesh);
+    assert.equal(w3mfM.length, n3mfM.length, 'Phase 5b-1 3MF mesh count');
+    assert.equal(w3mfM[0].mesh.triangles, n3mfM[0].mesh.triangles, 'Phase 5b-1 3MF triangle count');
+    assert.equal(w3mfM[0].mesh.vertices, n3mfM[0].mesh.vertices, 'Phase 5b-1 3MF vertex count');
+    compareBounds('Phase 5b-1 3MF box', w3mfM[0].bounds, n3mfM[0].bounds, 1e-4);
+
+    // 3. DXF Cyrillic + Unicode escape (tests/scenes/dxf/unicode-R2000.dxf) & 3DFACE mesh (tests/scenes/dxf/3dface.dxf)
+    const dxfUniB64 = (await readFile(join(repoRoot, 'tests/scenes/dxf/unicode-R2000.dxf'))).toString('base64');
+    await Promise.all([
+      web('scene.open', { name: 'unicode-R2000.dxf', base64: dxfUniB64 }),
+      native('scene.open', { name: 'unicode-R2000.dxf', base64: dxfUniB64 }),
+    ]);
+    const [wDxfU, nDxfU] = await Promise.all([web('scene.inspect'), native('scene.inspect')]);
+    assert.ok(wDxfU.objects.some(o => o.name === 'Контур_Ω'), 'Phase 5b-1 PWA DXF Cyrillic+Omega layer name');
+    assert.ok(nDxfU.objects.some(o => o.name === 'Контур_Ω'), 'Phase 5b-1 EXE DXF Cyrillic+Omega layer name');
+
+    const dxfFaceB64 = (await readFile(join(repoRoot, 'tests/scenes/dxf/3dface.dxf'))).toString('base64');
+    await Promise.all([
+      web('scene.open', { name: '3dface.dxf', base64: dxfFaceB64 }),
+      native('scene.open', { name: '3dface.dxf', base64: dxfFaceB64 }),
+    ]);
+    const [wDxfF, nDxfF] = await Promise.all([web('scene.inspect'), native('scene.inspect')]);
+    const wDxfM = wDxfF.objects.filter(o => o.mesh), nDxfM = nDxfF.objects.filter(o => o.mesh);
+    assert.equal(wDxfM.length, nDxfM.length, 'Phase 5b-1 DXF 3DFACE mesh count');
+    assert.equal(wDxfM[0].mesh.triangles, nDxfM[0].mesh.triangles, 'Phase 5b-1 DXF 3DFACE triangle count');
+    compareBounds('Phase 5b-1 DXF 3DFACE', wDxfM[0].bounds, nDxfM[0].bounds, 1e-4);
+
+    const a5b = (await web('diagnostics.frame')).wasm.stats;
+    assert.ok(a5b.meshParses >= b5b.meshParses + 4, `Phase 5b-1 meshParses did not increment (${b5b.meshParses} -> ${a5b.meshParses})`);
+    console.log(`PASS Phase 5b-1 pair (SVG octagon + 3MF box + DXF unicode-R2000 & 3dface, maxDelta=${maxIoDelta.toFixed(6)} mm, meshParses=+${a5b.meshParses - b5b.meshParses})`);
+  }
   await checkStaleCore(session);
   if(process.argv.includes('--large-cloner')) {
     console.log('Checking 250500 placements including the last four');
