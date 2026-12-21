@@ -289,6 +289,26 @@ set(CORE_IO_EXPORTS
     _frame_wasm_spline_outline_apply
     _frame_wasm_surface_distribute
     _frame_wasm_surface_recognize
+    _frame_wasm_earcut_2d
+    _frame_wasm_surface_patch_create
+    _frame_wasm_surface_patch_free
+    _frame_wasm_surface_patch_eval
+    _frame_wasm_surface_patch_diff
+    _frame_wasm_surface_patch_transverse
+    _frame_wasm_surface_patch_enclosure
+    _frame_wasm_surface_builder_cell
+    _frame_wasm_spline_classify_cell
+    _frame_wasm_spline_triangulate_planar
+    _frame_wasm_spline_orient_surface
+    _frame_wasm_spline_build_cell
+    _frame_wasm_spline_build_surface
+    _frame_wasm_source_accuracy
+    _frame_wasm_spline_delete_elements
+    _frame_wasm_spline_weld_vertices
+    _frame_wasm_spline_set_soft
+    _frame_wasm_spline_set_sequence
+    _frame_wasm_spline_resolve_topology
+    _frame_wasm_spline_validate
 )
 add_executable(frame_core_io_wasm
     wasm_geometry_api.cpp

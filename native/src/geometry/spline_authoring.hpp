@@ -1,0 +1,168 @@
+#pragma once
+
+#include "core/math.hpp"
+#include "core/types.hpp"
+#include "geometry/spline_patch.hpp"
+
+#include <array>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace frame::spline_authoring {
+
+// Exact base-36 ID generator matching index.html `j(e, t) = t + (e.next++).toString(36)`.
+std::string nextBase36Id(u32& nextId, char prefix);
+
+// Exact de Casteljau inverse for two adjacent cubics (orders 1..3, 128*eps*scale tolerance).
+bool unsplitCubic(const std::array<Vec3d, 4>& left,
+                  const std::array<Vec3d, 4>& right,
+                  std::array<Vec3d, 4>& out);
+
+struct DeleteElementsInput {
+    std::vector<std::string> vertices;
+    std::vector<std::string> segments;
+    bool dissolveDegree2 = true;
+};
+
+struct DeleteElementsResult {
+    std::vector<std::string> vertices;
+    std::vector<std::string> segments;
+};
+
+DeleteElementsResult deleteSplineElements(SplineCageData& cage, const DeleteElementsInput& input);
+
+// Welds `sourceId` onto `targetId` (preserving stationary target position, splitting curved
+// self-lobes at t=0.5, merging identical/straight duplicate spans, migrating freeHandles,
+// repairing sequences & cleaning orphans). Returns `targetId`.
+std::string weldSplineVertices(SplineCageData& cage,
+                               const std::string& targetId,
+                               const std::string& sourceId,
+                               bool hasMotionFrames = false);
+
+struct SoftAnchor {
+    std::string segmentId;
+    bool isStart = true; // true = "a", false = "b"
+};
+
+// Sets incident segments soft/hard and solves coplanar tangent-plane PCA + evenly-spaced star handles.
+// Returns true if any handle or soft flag was modified.
+bool setSplineSoft(SplineCageData& cage,
+                   const std::vector<std::string>& vertexIds,
+                   bool soft = true,
+                   const SoftAnchor* anchor = nullptr);
+
+struct SetSequenceResult {
+    bool ok = false;
+    std::string reason;
+    std::string sequence;
+    std::vector<std::string> segments;
+    bool closed = false;
+};
+
+SetSequenceResult setSegmentsAsSequence(SplineCageData& cage,
+                                        const std::vector<std::string>& segmentIds);
+
+struct TopologyPlane {
+    Vec3d origin{};
+    Vec3d normal{};
+    Vec3d u{};
+    Vec3d v{};
+    f64 maxError = 0.0;
+    f64 tolerance = 0.0;
+    bool planar = false;
+};
+
+struct TopologyEdgeRef {
+    std::string id;
+    std::string from;
+    std::string to;
+    bool reversed = false;
+};
+
+struct TopologyComponent {
+    std::vector<std::string> vertices;
+    std::vector<std::string> edges;
+};
+
+struct TopologyContour {
+    std::string id;
+    std::vector<std::string> vertices;
+    std::vector<TopologyEdgeRef> edges;
+    bool hasPlane = false;
+    TopologyPlane plane{};
+    bool planar = false;
+};
+
+struct TopologyPatchCell {
+    std::string id;
+    std::vector<std::string> vertices;
+    std::vector<TopologyEdgeRef> edges;
+    std::vector<std::vector<TopologyEdgeRef>> loops;
+    bool planar = false;
+    bool hasPlane = false;
+    TopologyPlane plane{};
+};
+
+struct SplineTopologyResult {
+    std::vector<TopologyComponent> components;
+    std::vector<TopologyContour> contours;
+    std::vector<TopologyPatchCell> patchCells;
+    std::vector<std::string> warnings;
+};
+
+SplineTopologyResult resolveSplineTopology(const SplineCageData& cage);
+
+struct RawValidationVertex {
+    std::string id;
+    bool validFinite = true;
+    Vec3d pos{};
+};
+
+struct RawValidationFreeHandle {
+    std::string vertexId;
+    bool valid = true;
+};
+
+struct RawValidationSegment {
+    std::string id;
+    std::string a;
+    std::string b;
+    bool validHandles = true;
+    Vec3d ha{};
+    Vec3d hb{};
+    bool soft = false;
+    bool hasApproxAngle = false;
+    f64 approxAngle = 0.0;
+};
+
+struct RawValidationSequence {
+    std::string id;
+    bool closed = false;
+    bool hasFirst = false;
+    std::string first;
+    std::vector<std::string> segments;
+};
+
+struct RawValidationCage {
+    f64 approxAngle = 10.0;
+    std::vector<RawValidationVertex> vertices;
+    std::vector<RawValidationFreeHandle> freeHandles;
+    std::vector<RawValidationSegment> segments;
+    std::vector<RawValidationSequence> sequences;
+};
+
+struct SplineValidationResult {
+    bool ok = false;
+    std::vector<std::string> errors;
+    std::vector<std::string> warnings;
+    u32 vertices = 0u;
+    u32 segments = 0u;
+    u32 sequences = 0u;
+    u32 approximationPoints = 0u;
+};
+
+SplineValidationResult validateSplineRaw(const RawValidationCage& raw);
+SplineValidationResult validateSpline(const SplineCageData& cage);
+
+} // namespace frame::spline_authoring

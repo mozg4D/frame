@@ -1361,6 +1361,36 @@ try {
     assert.ok(a3a.surfaceRecognitions > b3a.surfaceRecognitions, `surfaceRecognitions did not increment (${b3a.surfaceRecognitions} -> ${a3a.surfaceRecognitions})`);
     console.log(`PASS Phase 3a pair (bevel 5/5 v, outline ${Object.keys(wOl.segments).length}/${Object.keys(nOl.segments).length} segs, recognize cube 8v/12s vol ${Math.round(Math.abs(wRec.mesh.signedVolume))}/${Math.round(Math.abs(nRec.mesh.signedVolume))}) + WASM stats (bevels +${a3a.splineBevels - b3a.splineBevels}, outlines +${a3a.splineOutlines - b3a.splineOutlines}, recognitions +${a3a.surfaceRecognitions - b3a.surfaceRecognitions})`);
   }
+  // Phase 3a-2: Paired WebGPU PWA vs DX12 EXE Spline Authoring (Soft/Delete dissolve) & SplinePatch surface parity + WASM stats
+  {
+    const b3a2 = (await web('diagnostics.frame')).wasm.stats;
+    const runSplineEdit = async (call) => {
+      await call('scene.new');
+      const sq = await call('scene.create', { type: 'square', params: { 'side 1': 40, 'side 2': 40 } });
+      const ed = await call('scene.convert', { id: sq.hash });
+      const sp0 = await call('spline.inspect', { id: ed.hash });
+      const vIds = Object.keys((sp0.data || sp0).vertices);
+      await call('spline.tangents', { id: ed.hash, vertices: vIds, action: 'soft' });
+      const spSoft = await call('spline.inspect', { id: ed.hash });
+      const firstSeg = Object.values((spSoft.data || spSoft).segments)[0];
+      const handleLen = Math.hypot(...firstSeg.ha);
+      await call('spline.delete', { id: ed.hash, vertices: [vIds[0]] });
+      const spDel = await call('spline.inspect', { id: ed.hash });
+      const d = spDel.data || spDel;
+      return { handleLen, verts: Object.keys(d.vertices).length, segs: Object.keys(d.segments).length };
+    };
+    const [wSe, nSe] = await Promise.all([runSplineEdit(web), runSplineEdit(native)]);
+    assert.ok(wSe.handleLen > 1 && nSe.handleLen > 1, `spline.tangents soft handles: PWA=${wSe.handleLen} EXE=${nSe.handleLen}`);
+    assert.ok(Math.abs(wSe.handleLen - nSe.handleLen) < 1e-4, `spline.tangents handle length parity: ${wSe.handleLen} vs ${nSe.handleLen}`);
+    assert.equal(wSe.verts, 3, 'PWA spline.delete dissolves degree-2 vertex to 3 verts');
+    assert.equal(nSe.verts, 3, 'EXE spline.delete dissolves degree-2 vertex to 3 verts');
+    assert.equal(wSe.segs, 3, 'PWA spline.delete leaves 3 segments');
+    assert.equal(nSe.segs, 3, 'EXE spline.delete leaves 3 segments');
+
+    const a3a2 = (await web('diagnostics.frame')).wasm.stats;
+    assert.ok(a3a2.splineAuthorOps > b3a2.splineAuthorOps, `splineAuthorOps did not increment (${b3a2.splineAuthorOps} -> ${a3a2.splineAuthorOps})`);
+    console.log(`PASS Phase 3a-2 pair (soft handle ${wSe.handleLen.toFixed(2)}/${nSe.handleLen.toFixed(2)}, delete dissolve 4->${wSe.verts}/${nSe.verts}v) + WASM stats (splineAuthorOps +${a3a2.splineAuthorOps - b3a2.splineAuthorOps})`);
+  }
   await checkStaleCore(session);
   if(process.argv.includes('--large-cloner')) {
     console.log('Checking 250500 placements including the last four');

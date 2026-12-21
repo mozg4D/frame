@@ -2805,6 +2805,423 @@ export async function loadFrameWasm(wasmSource) {
                 if (pPos) ex.frame_wasm_free(pPos);
             }
         },
+
+        // --- Phase 3a-2: Earcut, SurfacePatch, SurfaceBuilder, SplineSurface, SourceAccuracy & SplineAuthoring ---
+        earcut2D(coords, holeIndices = null) {
+            const cArr = coords instanceof Float64Array ? coords : Float64Array.from(coords || []);
+            const hArr = holeIndices && holeIndices.length
+                ? (holeIndices instanceof Uint32Array ? holeIndices : Uint32Array.from(holeIndices))
+                : null;
+            const pC = cArr.length ? allocBytes(cArr) : 0;
+            const pH = hArr && hArr.length ? allocBytes(hArr) : 0;
+            try {
+                const raw = takeBytesHandle(ex.frame_wasm_earcut_2d(pC, cArr.length >>> 0, pH, hArr ? hArr.length >>> 0 : 0));
+                return raw.byteLength ? new Uint32Array(raw.buffer, raw.byteOffset, raw.byteLength >>> 2).slice() : new Uint32Array(0);
+            } finally {
+                if (pH) ex.frame_wasm_free(pH);
+                if (pC) ex.frame_wasm_free(pC);
+            }
+        },
+
+        surfacePatchCreateRaw(spi1Bytes) {
+            const pIn = allocBytes(spi1Bytes);
+            let bytes;
+            try {
+                const h = ex.frame_wasm_surface_patch_create(pIn, spi1Bytes.byteLength >>> 0);
+                if (!h) throw new Error(lastError());
+                bytes = takeBytesHandle(h);
+            } finally {
+                ex.frame_wasm_free(pIn);
+            }
+            return unpackSpo1(bytes, spi1Bytes);
+        },
+
+        surfacePatchCreate(edges, options = {}) {
+            const spi1 = packSpi1(edges, options);
+            return api.surfacePatchCreateRaw(spi1);
+        },
+
+        surfacePatchFree(handleOrPatch) {
+            const h = typeof handleOrPatch === 'number' ? handleOrPatch : (handleOrPatch?._handle || handleOrPatch?.handle || 0);
+            return h ? ex.frame_wasm_surface_patch_free(h >>> 0) !== 0 : false;
+        },
+
+        surfacePatchEval(handle, u, v, out = null, offset = 0) {
+            ensureSplineScratch(512);
+            if (!ex.frame_wasm_surface_patch_eval(handle >>> 0, +u, +v, splineCpPtr)) {
+                const msg = lastError();
+                const e = new Error(msg);
+                e.code = msg;
+                throw e;
+            }
+            const f = new Float64Array(mem.buffer, splineCpPtr, 3);
+            if (out) { out[offset] = f[0]; out[offset + 1] = f[1]; out[offset + 2] = f[2]; return out; }
+            return [f[0], f[1], f[2]];
+        },
+
+        surfacePatchDiff(handle, u, v) {
+            ensureSplineScratch(512);
+            if (!ex.frame_wasm_surface_patch_diff(handle >>> 0, +u, +v, splineCpPtr)) {
+                const msg = lastError();
+                const e = new Error(msg);
+                e.code = msg;
+                throw e;
+            }
+            const f = new Float64Array(mem.buffer, splineCpPtr, 9);
+            return {
+                p: [f[0], f[1], f[2]],
+                du: [f[3], f[4], f[5]],
+                dv: [f[6], f[7], f[8]],
+            };
+        },
+
+        surfacePatchTransverse(handle, sideIdx, nativeT, out = null, offset = 0) {
+            ensureSplineScratch(512);
+            if (!ex.frame_wasm_surface_patch_transverse(handle >>> 0, sideIdx >>> 0, +nativeT, splineCpPtr)) {
+                const msg = lastError();
+                const e = new Error(msg);
+                e.code = msg;
+                throw e;
+            }
+            const f = new Float64Array(mem.buffer, splineCpPtr, 3);
+            if (out) { out[offset] = f[0]; out[offset + 1] = f[1]; out[offset + 2] = f[2]; return out; }
+            return [f[0], f[1], f[2]];
+        },
+
+        surfacePatchEnclosure(handle) {
+            ensureSplineScratch(512);
+            const rc = ex.frame_wasm_surface_patch_enclosure(handle >>> 0, splineCpPtr);
+            if (rc === 2) return null;
+            if (!rc) {
+                const msg = lastError();
+                const e = new Error(msg);
+                e.code = msg;
+                throw e;
+            }
+            const f = new Float64Array(mem.buffer, splineCpPtr, 6);
+            return { min: [f[0], f[1], f[2]], max: [f[3], f[4], f[5]] };
+        },
+
+        surfaceBuilderCell(cell, opts = {}) {
+            const buf = packSbc1(cell, opts);
+            const pIn = allocBytes(buf);
+            let bytes;
+            try {
+                const h = ex.frame_wasm_surface_builder_cell(pIn, buf.byteLength >>> 0);
+                if (!h) throw new Error(lastError());
+                bytes = takeBytesHandle(h);
+            } finally {
+                ex.frame_wasm_free(pIn);
+            }
+            return unpackSbco(bytes, cell.edges, !!(cell.preview || opts.preview));
+        },
+
+        classifySurfaceCell(edges, planar) {
+            const buf = new Uint8Array(5 + 4 * 4 * 24);
+            const d = new DataView(buf.buffer);
+            let o = 0;
+            buf[o++] = 0x53; buf[o++] = 0x43; buf[o++] = 0x43; buf[o++] = 0x31; // "SCC1"
+            buf[o++] = planar ? 1 : 0;
+            for (let i = 0; i < 4; i++) {
+                for (let k = 0; k < 4; k++) {
+                    const p = edges[i][k];
+                    d.setFloat64(o, +p[0], true); o += 8;
+                    d.setFloat64(o, +p[1], true); o += 8;
+                    d.setFloat64(o, +p[2], true); o += 8;
+                }
+            }
+            const pIn = allocBytes(buf);
+            let bytes;
+            try {
+                const h = ex.frame_wasm_spline_classify_cell(pIn, buf.byteLength >>> 0);
+                if (!h) throw new Error(lastError());
+                bytes = takeBytesHandle(h);
+            } finally {
+                ex.frame_wasm_free(pIn);
+            }
+            if (bytes.byteLength === 4 && bytes[0] === 0x53 && bytes[1] === 0x43 && bytes[2] === 0x43 && bytes[3] === 0x30) {
+                return null;
+            }
+            const rd = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+            if (bytes.byteLength < 7 || rd.getUint32(0, true) !== 0x4f434353) throw new Error('Invalid SCCO response');
+            const mode = bytes[4];
+            const base = bytes[5];
+            const fl = bytes[6];
+            const out = { edges, mode, base };
+            if (fl & 1) out.w = [rd.getFloat64(7, true), rd.getFloat64(15, true), rd.getFloat64(23, true), rd.getFloat64(31, true)];
+            if (fl & 2) out.flat = true;
+            return out;
+        },
+
+        triangulatePlanar(loops, fillSides, outIndices = null, outUv = null) {
+            let totalPts = 0;
+            for (const lp of loops) totalPts += lp.samples.length;
+            const buf = new Uint8Array(9 + loops.length * 4 + totalPts * 28);
+            const d = new DataView(buf.buffer);
+            let o = 0;
+            buf[o++] = 0x53; buf[o++] = 0x54; buf[o++] = 0x50; buf[o++] = 0x31; // "STP1"
+            buf[o++] = outUv ? 1 : 0;
+            d.setUint32(o, loops.length >>> 0, true); o += 4;
+            for (const lp of loops) {
+                const len = lp.samples.length;
+                d.setUint32(o, len >>> 0, true); o += 4;
+                for (let j = 0; j < len; j++) {
+                    const p = lp.samples[j].p;
+                    d.setFloat64(o, +p[0], true); o += 8;
+                    d.setFloat64(o, +p[1], true); o += 8;
+                    d.setFloat64(o, +p[2], true); o += 8;
+                    d.setUint32(o, lp.keys[j] >>> 0, true); o += 4;
+                }
+            }
+            const pIn = allocBytes(buf);
+            let bytes;
+            try {
+                const h = ex.frame_wasm_spline_triangulate_planar(pIn, buf.byteLength >>> 0);
+                if (!h) throw new Error(lastError());
+                bytes = takeBytesHandle(h);
+            } finally {
+                ex.frame_wasm_free(pIn);
+            }
+            const rd = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+            if (bytes.byteLength < 20 || rd.getUint32(0, true) !== 0x4f505453) throw new Error('Invalid STPO response');
+            let ro = 4;
+            const triIdxCount = rd.getUint32(ro, true); ro += 4;
+            const tris = triIdxCount ? new Uint32Array(bytes.slice(ro, ro + triIdxCount * 4).buffer) : new Uint32Array(0);
+            ro += triIdxCount * 4;
+            const preservedCollinearSamples = rd.getUint32(ro, true); ro += 4;
+            const boundaryChordSplits = rd.getUint32(ro, true); ro += 4;
+            const uvCount = rd.getUint32(ro, true); ro += 4;
+            if (outIndices) {
+                for (let i = 0; i < tris.length; i++) outIndices.push(tris[i]);
+            }
+            if (outUv && uvCount) {
+                const flatIds = new Uint32Array(bytes.slice(ro, ro + uvCount * 4).buffer);
+                ro += uvCount * 4;
+                const flatUv = new Float64Array(bytes.slice(ro, ro + uvCount * 16).buffer);
+                for (let i = 0; i < uvCount; i++) {
+                    const wid = flatIds[i];
+                    outUv[2 * wid] = flatUv[2 * i];
+                    outUv[2 * wid + 1] = flatUv[2 * i + 1];
+                }
+            }
+            return {
+                builder: 'frame-planar',
+                algorithm: 'planar-even-odd',
+                sides: fillSides,
+                loops: loops.length,
+                holes: loops.length - 1,
+                boundary: totalPts,
+                interior: 0,
+                triangles: triIdxCount / 3,
+                preservedCollinearSamples,
+                boundaryChordSplits,
+                indices: tris,
+            };
+        },
+
+        orientSurface(positions, indices, closed, flips = null, faceGroups = null) {
+            const isF32 = positions instanceof Float32Array;
+            const posArr = isF32 ? positions : (positions instanceof Float64Array ? positions : Float64Array.from(positions || []));
+            const idxArr = indices instanceof Uint32Array ? indices : Uint32Array.from(indices || []);
+            const vertCount = (posArr.length / 3) >>> 0;
+            const triCount = (idxArr.length / 3) >>> 0;
+            const flArr = flips ? (flips instanceof Uint8Array ? flips : Uint8Array.from(flips)) : null;
+            const grArr = faceGroups ? (faceGroups instanceof Int32Array ? faceGroups : Int32Array.from(faceGroups)) : null;
+            ensureSplineScratch(512);
+            const pPos = allocBytes(posArr);
+            const pIdx = allocBytes(idxArr);
+            const pFlips = flArr ? allocBytes(flArr) : 0;
+            const pGr = grArr ? allocBytes(grArr) : 0;
+            try {
+                if (!ex.frame_wasm_spline_orient_surface(
+                    pPos, vertCount, isF32 ? 0 : 1,
+                    pIdx, triCount, closed ? 1 : 0,
+                    pFlips, pGr, grArr ? 1 : 0, splineCpPtr
+                )) {
+                    throw new Error(lastError());
+                }
+                const outIdx = new Uint32Array(mem.buffer, pIdx, idxArr.length);
+                if (indices instanceof Uint32Array) {
+                    indices.set(outIdx);
+                } else {
+                    for (let i = 0; i < outIdx.length; i++) indices[i] = outIdx[i];
+                }
+                if (flips && pFlips) {
+                    const outFl = new Uint8Array(mem.buffer, pFlips, triCount);
+                    if (flips instanceof Uint8Array) flips.set(outFl);
+                    else for (let i = 0; i < triCount; i++) flips[i] = outFl[i];
+                }
+                const rep = new Float64Array(mem.buffer, splineCpPtr, 6);
+                return {
+                    boundaryEdges: rep[0],
+                    nonManifoldEdges: rep[1],
+                    windingErrors: rep[2],
+                    degenerate: rep[3],
+                    volume: rep[4],
+                    components: rep[5],
+                };
+            } finally {
+                if (pGr) ex.frame_wasm_free(pGr);
+                if (pFlips) ex.frame_wasm_free(pFlips);
+                ex.frame_wasm_free(pIdx);
+                ex.frame_wasm_free(pPos);
+            }
+        },
+
+        buildSplineCell(data, fill, angle = 10, sampleSegment = null, preview = false, creaseEdges = null) {
+            const packed = packSbl1(data, fill, angle, sampleSegment, preview, creaseEdges);
+            const pIn = allocBytes(packed.buf);
+            let bytes;
+            try {
+                const h = ex.frame_wasm_spline_build_cell(pIn, packed.buf.byteLength >>> 0);
+                if (!h) throw new Error(lastError());
+                bytes = takeBytesHandle(h);
+            } finally {
+                ex.frame_wasm_free(pIn);
+            }
+            return unpackSblo(bytes, packed.sIdNames);
+        },
+
+        buildSplineSurface(data, opts = {}) {
+            const t0 = performance.now();
+            const packed = packSbf1(data, opts);
+            const pIn = allocBytes(packed.buf);
+            let bytes;
+            try {
+                const h = ex.frame_wasm_spline_build_surface(pIn, packed.buf.byteLength >>> 0);
+                if (!h) throw new Error(lastError());
+                bytes = takeBytesHandle(h);
+            } finally {
+                ex.frame_wasm_free(pIn);
+            }
+            return unpackSbfo(bytes, data, opts.cells || null, performance.now() - t0);
+        },
+
+        sourceAccuracyWorker(state) {
+            const fills = state?.cells?.fills || [];
+            if (fills.length > 4096 || Object.keys(state?.data?.segments || {}).length * 12 > 65536) {
+                return { version: 1, reference: 'cubic-surface-complex', surfaceCertified: false, surfaceError: null, tessellationError: null, numericError: null, solidEnvelopeCertified: false, reason: 'SOURCE_ACCURACY_WORK_LIMIT' };
+            }
+            const buf = packSac1Worker(state);
+            const pIn = allocBytes(buf);
+            let bytes;
+            try {
+                const h = ex.frame_wasm_source_accuracy(pIn, buf.byteLength >>> 0);
+                if (!h) throw new Error(lastError());
+                bytes = takeBytesHandle(h);
+            } finally {
+                ex.frame_wasm_free(pIn);
+            }
+            return unpackSaco(bytes, (i, proof) => {
+                const cell = state.parts?.[i]?.cell;
+                if (cell && !cell.planarAccuracy) cell.planarAccuracy = proof;
+            });
+        },
+
+        sourceAccuracyFastPatch(data, resolvedCells, edgeMap, edgeSubdivs, mode = 'cad', localBounds = null, planarProofCache = null, cellSigs = null) {
+            const fills = resolvedCells?.fills || [];
+            if (!fills.length || fills.length > 4096 || Object.keys(data?.segments || {}).length * 12 > 65536) {
+                return { version: 1, reference: 'cubic-surface-complex', surfaceCertified: false, surfaceError: null, tessellationError: null, numericError: null, solidEnvelopeCertified: false, reason: fills.length ? 'SOURCE_ACCURACY_WORK_LIMIT' : 'SOURCE_EMPTY' };
+            }
+            const buf = packSac1FastPatch(data, fills, edgeMap, edgeSubdivs, mode, localBounds, planarProofCache, cellSigs);
+            const pIn = allocBytes(buf);
+            let bytes;
+            try {
+                const h = ex.frame_wasm_source_accuracy(pIn, buf.byteLength >>> 0);
+                if (!h) throw new Error(lastError());
+                bytes = takeBytesHandle(h);
+            } finally {
+                ex.frame_wasm_free(pIn);
+            }
+            return unpackSaco(bytes, (i, proof) => {
+                const sig = cellSigs?.[i];
+                if (sig && planarProofCache) planarProofCache.set(sig, proof);
+            });
+        },
+
+        splineDeleteElements(data, opts = {}) {
+            const buf = packSdl1(data, opts);
+            const pIn = allocBytes(buf);
+            let bytes;
+            try {
+                const h = ex.frame_wasm_spline_delete_elements(pIn, buf.byteLength >>> 0);
+                if (!h) throw new Error(lastError());
+                bytes = takeBytesHandle(h);
+            } finally {
+                ex.frame_wasm_free(pIn);
+            }
+            return unpackSdlo(bytes);
+        },
+
+        splineWeldVertices(data, target, source) {
+            const buf = packSwl1(data, target, source);
+            const pIn = allocBytes(buf);
+            let bytes;
+            try {
+                const h = ex.frame_wasm_spline_weld_vertices(pIn, buf.byteLength >>> 0);
+                if (!h) throw new Error(lastError());
+                bytes = takeBytesHandle(h);
+            } finally {
+                ex.frame_wasm_free(pIn);
+            }
+            return unpackSwlo(bytes);
+        },
+
+        splineSetSoft(data, vertices, soft = true, anchor = null) {
+            const buf = packSsf1(data, vertices, soft, anchor);
+            const pIn = allocBytes(buf);
+            let bytes;
+            try {
+                const h = ex.frame_wasm_spline_set_soft(pIn, buf.byteLength >>> 0);
+                if (!h) throw new Error(lastError());
+                bytes = takeBytesHandle(h);
+            } finally {
+                ex.frame_wasm_free(pIn);
+            }
+            return unpackSsfo(bytes);
+        },
+
+        splineSetSegmentsAsSequence(data, segments) {
+            const buf = packSsq1(data, segments);
+            const pIn = allocBytes(buf);
+            let bytes;
+            try {
+                const h = ex.frame_wasm_spline_set_sequence(pIn, buf.byteLength >>> 0);
+                if (!h) throw new Error(lastError());
+                bytes = takeBytesHandle(h);
+            } finally {
+                ex.frame_wasm_free(pIn);
+            }
+            return unpackSsqo(bytes);
+        },
+
+        splineResolveTopology(data) {
+            const buf = packSto1(data);
+            const pIn = allocBytes(buf);
+            let bytes;
+            try {
+                const h = ex.frame_wasm_spline_resolve_topology(pIn, buf.byteLength >>> 0);
+                if (!h) throw new Error(lastError());
+                bytes = takeBytesHandle(h);
+            } finally {
+                ex.frame_wasm_free(pIn);
+            }
+            return unpackStoo(bytes);
+        },
+
+        splineValidate(data) {
+            const buf = packSvl1(data);
+            const pIn = allocBytes(buf);
+            let bytes;
+            try {
+                const h = ex.frame_wasm_spline_validate(pIn, buf.byteLength >>> 0);
+                if (!h) throw new Error(lastError());
+                bytes = takeBytesHandle(h);
+            } finally {
+                ex.frame_wasm_free(pIn);
+            }
+            return unpackSvlo(bytes);
+        },
     };
 
     function unpackSpr1(bytes) {
@@ -4198,6 +4615,1072 @@ export async function loadFrameWasm(wasmSource) {
         report.milliseconds = rd64();
         out.report = report;
         return out;
+    }
+
+    // --- Phase 3a-2 Wire Encoders / Decoders ---
+    function cubicEdgeByteSize(e) {
+        const pc = Array.isArray(e?.pieces) ? e.pieces.length : 0;
+        const kc = pc > 0 && Array.isArray(e?.knots) ? e.knots.length : 0;
+        return 4 * 24 + 4 + (pc > 0 ? pc * 4 * 24 + 4 + kc * 8 : 0);
+    }
+
+    function writeCubicEdge(d, o, e) {
+        for (let k = 0; k < 4; k++) {
+            const p = e[k];
+            d.setFloat64(o, +p[0], true); o += 8;
+            d.setFloat64(o, +p[1], true); o += 8;
+            d.setFloat64(o, +p[2], true); o += 8;
+        }
+        const pc = Array.isArray(e?.pieces) ? e.pieces.length : 0;
+        d.setUint32(o, pc >>> 0, true); o += 4;
+        if (pc > 0) {
+            for (let i = 0; i < pc; i++) {
+                const piece = e.pieces[i];
+                for (let k = 0; k < 4; k++) {
+                    d.setFloat64(o, +piece[k][0], true); o += 8;
+                    d.setFloat64(o, +piece[k][1], true); o += 8;
+                    d.setFloat64(o, +piece[k][2], true); o += 8;
+                }
+            }
+            const knots = Array.isArray(e.knots) ? e.knots : [];
+            d.setUint32(o, knots.length >>> 0, true); o += 4;
+            for (let i = 0; i < knots.length; i++) { d.setFloat64(o, +knots[i], true); o += 8; }
+        }
+        return o;
+    }
+
+    function packSpi1(edges, options = {}) {
+        const arcMaps = Array.isArray(options?.arcMaps) ? options.arcMaps : null;
+        const flags = (options?.interactive ? 1 : 0) | (arcMaps ? 2 : 0);
+        let size = 4 + 1 + 4;
+        for (const e of edges) size += cubicEdgeByteSize(e);
+        if (arcMaps) {
+            size += 4;
+            for (const am of arcMaps) size += 4 + (am ? am.length * 16 : 0);
+        }
+        const buf = new Uint8Array(size);
+        const d = new DataView(buf.buffer);
+        let o = 0;
+        buf[o++] = 0x53; buf[o++] = 0x50; buf[o++] = 0x49; buf[o++] = 0x31; // "SPI1"
+        buf[o++] = flags;
+        d.setUint32(o, edges.length >>> 0, true); o += 4;
+        for (const e of edges) o = writeCubicEdge(d, o, e);
+        if (arcMaps) {
+            d.setUint32(o, arcMaps.length >>> 0, true); o += 4;
+            for (const am of arcMaps) {
+                const len = am ? am.length : 0;
+                d.setUint32(o, len >>> 0, true); o += 4;
+                for (let j = 0; j < len; j++) {
+                    d.setFloat64(o, +am[j].t, true); o += 8;
+                    d.setFloat64(o, +am[j].bezierT, true); o += 8;
+                }
+            }
+        }
+        return buf;
+    }
+
+    function unpackSpo1(bytes, spi1Bytes) {
+        const d = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        if (bytes.byteLength < 14 || d.getUint32(0, true) !== 0x314f5053) throw new Error('Invalid SPO1 response');
+        let o = 4;
+        const rd32 = () => { const v = d.getUint32(o, true); o += 4; return v; };
+        const rd64 = () => { const v = d.getFloat64(o, true); o += 8; return v; };
+        const handle = rd32();
+        const n = rd32();
+        const rfl = bytes[o++];
+        const quadRuledBase = bytes[o++];
+        const quadTranslation = (rfl & 1) !== 0;
+        const quadRuled = (rfl & 2) ? { base: quadRuledBase, w: [rd64(), rd64(), rd64(), rd64()] } : null;
+        const domain = new Array(n);
+        for (let i = 0; i < n; i++) domain[i] = [rd64(), rd64()];
+        const edges = new Array(n);
+        for (let i = 0; i < n; i++) {
+            const e = [[rd64(), rd64(), rd64()], [rd64(), rd64(), rd64()], [rd64(), rd64(), rd64()], [rd64(), rd64(), rd64()]];
+            const pc = rd32();
+            if (pc > 0) {
+                const pieces = new Array(pc);
+                for (let pi = 0; pi < pc; pi++) {
+                    pieces[pi] = [[rd64(), rd64(), rd64()], [rd64(), rd64(), rd64()], [rd64(), rd64(), rd64()], [rd64(), rd64(), rd64()]];
+                }
+                const kc = rd32();
+                const knots = new Array(kc);
+                for (let ki = 0; ki < kc; ki++) knots[ki] = rd64();
+                e.pieces = pieces;
+                e.knots = knots;
+            }
+            edges[i] = e;
+        }
+        return { _handle: handle, _spi1: spi1Bytes, handle, n, quadTranslation, quadRuled, domain, edges };
+    }
+
+    function packSbc1(cell, opts = {}) {
+        const edges = cell.edges;
+        const samples = cell.samples;
+        const hasSamples = Array.isArray(samples) && samples.length === edges.length;
+        const fastPaths = cell.fastPaths !== false && opts.fastPaths !== false;
+        const preview = !!(cell.preview || opts.preview);
+        const angleMax = Math.round(cell.angleMax ?? opts.angleMax ?? 8) | 0;
+        const probes = Math.round(cell.probes ?? opts.probes ?? 64) | 0;
+        const maxVertices = (cell.maxVertices ?? opts.maxVertices ?? 250000) >>> 0;
+        const axisStr = cell.axis ?? opts.axis ?? 'auto';
+        const axis = axisStr === 'u' ? 1 : axisStr === 'v' ? 2 : 0;
+        const encSamples = hasSamples ? samples.map((side) => side.map((s) => {
+            const tan = s.exactTangent || s.tangent;
+            const hasTan = Array.isArray(tan) && tan.length >= 3;
+            const kKind = (s.key === null || s.key === undefined) ? 0 : (typeof s.key === 'number' ? 2 : 1);
+            const kBytes = kKind ? textEncoder.encode(String(s.key)) : null;
+            return {
+                sfl: (hasTan ? 1 : 0) | (kKind << 1) | (s.stationary ? 8 : 0) | (s.precisionLimited ? 16 : 0),
+                t: Number.isFinite(s.bezierT) ? +s.bezierT : (Number.isFinite(s.t) ? +s.t : 0),
+                p: s.position || s.p,
+                tan: hasTan ? tan : null,
+                kBytes,
+            };
+        })) : null;
+        let size = 4 + 1 + 4 + 4 + 4 + 1 + 4;
+        for (const e of edges) size += cubicEdgeByteSize(e);
+        if (encSamples) {
+            size += 4;
+            for (const side of encSamples) {
+                size += 4;
+                for (const s of side) {
+                    size += 1 + 8 + 24 + (s.tan ? 24 : 0) + (s.kBytes ? 4 + s.kBytes.byteLength : 0);
+                }
+            }
+        }
+        const buf = new Uint8Array(size);
+        const d = new DataView(buf.buffer);
+        let o = 0;
+        buf[o++] = 0x53; buf[o++] = 0x42; buf[o++] = 0x43; buf[o++] = 0x31; // "SBC1"
+        buf[o++] = (hasSamples ? 1 : 0) | (fastPaths ? 2 : 0) | (preview ? 4 : 0);
+        d.setInt32(o, angleMax, true); o += 4;
+        d.setInt32(o, probes, true); o += 4;
+        d.setUint32(o, maxVertices, true); o += 4;
+        buf[o++] = axis;
+        d.setUint32(o, edges.length >>> 0, true); o += 4;
+        for (const e of edges) o = writeCubicEdge(d, o, e);
+        if (encSamples) {
+            d.setUint32(o, encSamples.length >>> 0, true); o += 4;
+            for (const side of encSamples) {
+                d.setUint32(o, side.length >>> 0, true); o += 4;
+                for (const s of side) {
+                    buf[o++] = s.sfl;
+                    d.setFloat64(o, s.t, true); o += 8;
+                    d.setFloat64(o, +s.p[0], true); o += 8;
+                    d.setFloat64(o, +s.p[1], true); o += 8;
+                    d.setFloat64(o, +s.p[2], true); o += 8;
+                    if (s.tan) {
+                        d.setFloat64(o, +s.tan[0], true); o += 8;
+                        d.setFloat64(o, +s.tan[1], true); o += 8;
+                        d.setFloat64(o, +s.tan[2], true); o += 8;
+                    }
+                    if (s.kBytes) {
+                        d.setUint32(o, s.kBytes.byteLength, true); o += 4;
+                        buf.set(s.kBytes, o); o += s.kBytes.byteLength;
+                    }
+                }
+            }
+        }
+        return buf;
+    }
+
+    function unpackSbco(bytes, inputEdges, preview) {
+        const d = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        if (bytes.byteLength < 34 || d.getUint32(0, true) !== 0x4f434253) throw new Error('Invalid SBCO response');
+        let o = 4;
+        const rd32 = () => { const v = d.getUint32(o, true); o += 4; return v; };
+        const rdI32 = () => { const v = d.getInt32(o, true); o += 4; return v; };
+        const rd64 = () => { const v = d.getFloat64(o, true); o += 8; return v; };
+        const rdStr = () => { const n = rd32(); const s = n ? textDecoder.decode(bytes.subarray(o, o + n)) : ''; o += n; return s; };
+        const rdKey = () => {
+            const k = bytes[o++];
+            if (!k) return null;
+            const s = rdStr();
+            return k === 2 ? Number(s) : s;
+        };
+        const patchHandle = rd32();
+        const n = rd32();
+        const boundaryCount = rd32();
+        const vertCount = rd32();
+        const triCount = rd32();
+        const angleMax = rdI32();
+        const probeBudget = rdI32();
+        const rfl = bytes[o++];
+        const quadRuledBase = bytes[o++];
+        const flat = (rfl & 1) !== 0;
+        const limited = (rfl & 2) !== 0;
+        const quadTranslation = (rfl & 4) !== 0;
+        const quadRuled = (rfl & 8) ? { base: quadRuledBase, w: [rd64(), rd64(), rd64(), rd64()] } : null;
+        const area = rd64();
+        const algorithm = rdStr();
+        const method = rdStr();
+        const parameterization = rdStr();
+        const domain = new Array(n);
+        for (let i = 0; i < n; i++) domain[i] = [rd64(), rd64()];
+        const patchDomain = new Array(n);
+        for (let i = 0; i < n; i++) patchDomain[i] = [rd64(), rd64()];
+        const posLen = vertCount * 3;
+        const positions = posLen ? new Float64Array(bytes.slice(o, o + posLen * 8).buffer) : new Float64Array(0);
+        o += posLen * 8;
+        const uvLen = vertCount * 2;
+        const uv = uvLen ? new Float64Array(bytes.slice(o, o + uvLen * 8).buffer) : new Float64Array(0);
+        o += uvLen * 8;
+        const idxLen = triCount * 3;
+        const indices = idxLen ? new Uint32Array(bytes.slice(o, o + idxLen * 4).buffer) : new Uint32Array(0);
+        o += idxLen * 4;
+        const boundaryKeys = new Array(boundaryCount);
+        for (let i = 0; i < boundaryCount; i++) boundaryKeys[i] = rdKey();
+        const sideIndices = new Array(n);
+        const preparedSides = new Array(n);
+        for (let k = 0; k < n; k++) {
+            const sLen = rd32();
+            sideIndices[k] = sLen ? new Uint32Array(bytes.slice(o, o + sLen * 4).buffer) : new Uint32Array(0);
+            o += sLen * 4;
+            const pLen = rd32();
+            const ps = new Array(pLen);
+            for (let j = 0; j < pLen; j++) {
+                ps[j] = {
+                    t: rd64(),
+                    bezierT: rd64(),
+                    p: [rd64(), rd64(), rd64()],
+                    exactTangent: [rd64(), rd64(), rd64()],
+                    s: rd64(),
+                    key: rdKey(),
+                };
+            }
+            preparedSides[k] = ps;
+        }
+        return {
+            patchHandle, n, boundaryCount, vertexCount: vertCount, triangleCount: triCount,
+            angleMax, probeBudget, flat, limited, quadTranslation, quadRuled, area,
+            algorithm, method, parameterization, domain, patchDomain,
+            positions, uv, indices, boundaryKeys, sideIndices, preparedSides,
+            inputEdges, preview,
+        };
+    }
+
+    function readSplineCellReport(bytes, d, ref) {
+        const rd32 = () => { const v = d.getUint32(ref.o, true); ref.o += 4; return v; };
+        const rdI32 = () => { const v = d.getInt32(ref.o, true); ref.o += 4; return v; };
+        const rdStr = () => { const n = rd32(); const s = n ? textDecoder.decode(bytes.subarray(ref.o, ref.o + n)) : ''; ref.o += n; return s; };
+        const builder = rdStr();
+        const version = rdStr();
+        const algorithm = rdStr();
+        const method = rdStr();
+        const parameterization = rdStr();
+        const qualityStage = rdStr();
+        const sides = rd32();
+        const loops = rd32();
+        const holes = rd32();
+        const boundary = rd32();
+        const interior = rd32();
+        const triangles = rd32();
+        const preservedCollinearSamples = rd32();
+        const boundaryChordSplits = rd32();
+        const angleMax = rdI32();
+        const probeBudget = rdI32();
+        const probes = rd32();
+        const fl = bytes[ref.o++];
+        if (builder === 'frame-planar') {
+            return { builder, algorithm, sides, loops, holes, boundary, interior, triangles, preservedCollinearSamples, boundaryChordSplits };
+        }
+        const limited = (fl & 2) !== 0;
+        const underresolved = (fl & 4) !== 0;
+        const qualityGuaranteed = (fl & 8) !== 0;
+        return {
+            builder, version, algorithm, sides, loops, boundary, interior, triangles,
+            angleMax, probeBudget, probes, parameterization,
+            boundaryPrecisionLimited: (fl & 1) !== 0,
+            limited, underresolved, qualityGuaranteed, qualityStage,
+            plan: { algorithm, method, angleMax, probeBudget, limited, underresolved, qualityGuaranteed },
+        };
+    }
+
+    function collectEdgeSamplesForLoops(loops, sIdx, sampleSegment) {
+        if (typeof sampleSegment !== 'function') return null;
+        const seen = new Set();
+        const entries = [];
+        let size = 4;
+        for (const lp of loops) {
+            for (const r of lp) {
+                const eid = String(r.edge);
+                if (seen.has(eid) || !sIdx.has(eid)) continue;
+                seen.add(eid);
+                const raw = sampleSegment(eid);
+                if (!Array.isArray(raw) || raw.length < 2) continue;
+                const list = raw.map((q, idx) => ({
+                    t: Number.isFinite(q.bezierT ?? q.t) ? +(q.bezierT ?? q.t) : idx / (raw.length - 1),
+                    p: q.position || q.p,
+                    tan: q.exactTangent || q.tangent || [0, 0, 0],
+                    index: idx >>> 0,
+                    fl: (q.stationary ? 1 : 0) | (q.precisionLimited ? 2 : 0),
+                }));
+                entries.push([sIdx.get(eid), list]);
+                size += 8 + list.length * (8 + 24 + 24 + 4 + 1);
+            }
+        }
+        return entries.length ? { entries, size } : null;
+    }
+
+    function writeEdgeSamplesMap(buf, d, o, map) {
+        d.setUint32(o, map.entries.length >>> 0, true); o += 4;
+        for (const [segIdx, list] of map.entries) {
+            d.setUint32(o, segIdx >>> 0, true); o += 4;
+            d.setUint32(o, list.length >>> 0, true); o += 4;
+            for (const q of list) {
+                d.setFloat64(o, q.t, true); o += 8;
+                d.setFloat64(o, +q.p[0], true); o += 8;
+                d.setFloat64(o, +q.p[1], true); o += 8;
+                d.setFloat64(o, +q.p[2], true); o += 8;
+                d.setFloat64(o, +q.tan[0], true); o += 8;
+                d.setFloat64(o, +q.tan[1], true); o += 8;
+                d.setFloat64(o, +q.tan[2], true); o += 8;
+                d.setUint32(o, q.index, true); o += 4;
+                buf[o++] = q.fl;
+            }
+        }
+        return o;
+    }
+
+    function packSbl1(data, fill, angle, sampleSegment, preview, creaseEdges) {
+        const rec = encodeCageRecord(data);
+        rec.version = data?.version || 4;
+        rec.nextId = data?.next || data?.nextId || 1;
+        rec.approxAngle = data?.approximation?.angle;
+        const loops = fill?.loops || [];
+        const samplesMap = collectEdgeSamplesForLoops(loops, rec.sIdx, sampleSegment);
+        const creaseIdx = [];
+        if (creaseEdges && creaseEdges.size) {
+            for (const key of creaseEdges.keys()) {
+                const k = String(key);
+                if (rec.sIdx.has(k)) creaseIdx.push(rec.sIdx.get(k));
+            }
+        }
+        const flags = (preview ? 1 : 0) | (fill?.planar ? 2 : 0) | (samplesMap ? 4 : 0) | (creaseIdx.length ? 8 : 0);
+        let size = 4 + 4 + 1 + 4 + rec.size + 4;
+        for (const lp of loops) size += 4 + lp.length * 5;
+        if (samplesMap) size += samplesMap.size;
+        if (creaseIdx.length) size += 4 + creaseIdx.length * 4;
+        const buf = new Uint8Array(size);
+        const d = new DataView(buf.buffer);
+        let o = 0;
+        buf[o++] = 0x53; buf[o++] = 0x42; buf[o++] = 0x4c; buf[o++] = 0x31; // "SBL1"
+        d.setInt32(o, Math.round(+angle || 10) | 0, true); o += 4;
+        buf[o++] = flags;
+        d.setUint32(o, (fill?.sides || 0) >>> 0, true); o += 4;
+        o = writeCageRecord(buf, d, o, rec);
+        d.setUint32(o, loops.length >>> 0, true); o += 4;
+        for (const lp of loops) {
+            d.setUint32(o, lp.length >>> 0, true); o += 4;
+            for (const r of lp) {
+                const ei = rec.sIdx.has(String(r.edge)) ? rec.sIdx.get(String(r.edge)) : 0xffffffff;
+                d.setUint32(o, ei, true); o += 4;
+                buf[o++] = r.reversed ? 1 : 0;
+            }
+        }
+        if (samplesMap) o = writeEdgeSamplesMap(buf, d, o, samplesMap);
+        if (creaseIdx.length) {
+            d.setUint32(o, creaseIdx.length >>> 0, true); o += 4;
+            for (const ei of creaseIdx) { d.setUint32(o, ei >>> 0, true); o += 4; }
+        }
+        return { buf, sIdNames: rec.sEntries.map(([id]) => id) };
+    }
+
+    function unpackSblo(bytes, sIdNames) {
+        const d = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        if (bytes.byteLength < 12 || d.getUint32(0, true) !== 0x4f4c4253) throw new Error('Invalid SBLO response');
+        const ref = { o: 4 };
+        const rd32 = () => { const v = d.getUint32(ref.o, true); ref.o += 4; return v; };
+        const rd64 = () => { const v = d.getFloat64(ref.o, true); ref.o += 8; return v; };
+        const rdStr = () => { const n = rd32(); const s = n ? textDecoder.decode(bytes.subarray(ref.o, ref.o + n)) : ''; ref.o += n; return s; };
+        const vCount = rd32();
+        const positions = vCount ? new Float64Array(bytes.slice(ref.o, ref.o + vCount * 24).buffer) : new Float64Array(0);
+        ref.o += vCount * 24;
+        const iCount = rd32();
+        const indices = iCount ? new Uint32Array(bytes.slice(ref.o, ref.o + iCount * 4).buffer) : new Uint32Array(0);
+        ref.o += iCount * 4;
+        const bCount = rd32();
+        const boundary = new Array(bCount);
+        for (let i = 0; i < bCount; i++) boundary[i] = [rdStr(), rd32()];
+        const ctCount = rd32();
+        const crossTangents = {};
+        for (let i = 0; i < ctCount; i++) {
+            const ei = rd32();
+            const len = rd32();
+            const vals = len ? new Float64Array(bytes.slice(ref.o, ref.o + len * 8).buffer) : new Float64Array(0);
+            ref.o += len * 8;
+            crossTangents[sIdNames[ei]] = vals;
+        }
+        const fl = bytes[ref.o++];
+        let enclosure = null;
+        if (fl & 1) enclosure = { min: [rd64(), rd64(), rd64()], max: [rd64(), rd64(), rd64()] };
+        const report = readSplineCellReport(bytes, d, ref);
+        return { positions, indices, boundary, crossTangents, report, enclosure };
+    }
+
+    function packSbf1(data, opts = {}) {
+        const rec = encodeCageRecord(data);
+        rec.version = data?.version || 4;
+        rec.nextId = data?.next || data?.nextId || 1;
+        rec.approxAngle = data?.approximation?.angle;
+        const angle = Math.max(1, Math.min(180, Math.round(+opts.angle || +data?.approximation?.angle || 10)));
+        const pre = opts.cells || null;
+        const hasPre = !!pre;
+        const allLoops = [];
+        if (hasPre && Array.isArray(pre.fills)) {
+            for (const f of pre.fills) for (const lp of (f.loops || [])) allLoops.push(lp);
+        } else if (typeof opts.sampleSegment === 'function') {
+            allLoops.push(rec.sEntries.map(([id]) => ({ edge: id })));
+        }
+        const samplesMap = collectEdgeSamplesForLoops(allLoops, rec.sIdx, opts.sampleSegment);
+        let size = 4 + 4 + 1 + rec.size;
+        if (hasPre) {
+            size += 1 + 4;
+            for (const f of (pre.fills || [])) {
+                size += 4 + 1 + 4 + 4;
+                for (const lp of (f.loops || [])) size += 4 + lp.length * 5;
+            }
+        }
+        if (samplesMap) size += samplesMap.size;
+        const buf = new Uint8Array(size);
+        const d = new DataView(buf.buffer);
+        let o = 0;
+        buf[o++] = 0x53; buf[o++] = 0x42; buf[o++] = 0x46; buf[o++] = 0x31; // "SBF1"
+        d.setInt32(o, angle | 0, true); o += 4;
+        buf[o++] = (hasPre ? 1 : 0) | (samplesMap ? 2 : 0);
+        o = writeCageRecord(buf, d, o, rec);
+        if (hasPre) {
+            const st = pre.status === 'closed-candidate' ? 2 : pre.status === 'surface-open' ? 1 : 0;
+            buf[o++] = st;
+            const fills = pre.fills || [];
+            d.setUint32(o, fills.length >>> 0, true); o += 4;
+            for (const f of fills) {
+                d.setUint32(o, (Number(f.id) || 0) >>> 0, true); o += 4;
+                buf[o++] = f.planar ? 1 : 0;
+                d.setUint32(o, (f.sides || 0) >>> 0, true); o += 4;
+                const lps = f.loops || [];
+                d.setUint32(o, lps.length >>> 0, true); o += 4;
+                for (const lp of lps) {
+                    d.setUint32(o, lp.length >>> 0, true); o += 4;
+                    for (const r of lp) {
+                        const ei = rec.sIdx.has(String(r.edge)) ? rec.sIdx.get(String(r.edge)) : 0xffffffff;
+                        d.setUint32(o, ei, true); o += 4;
+                        buf[o++] = r.reversed ? 1 : 0;
+                    }
+                }
+            }
+        }
+        if (samplesMap) o = writeEdgeSamplesMap(buf, d, o, samplesMap);
+        return { buf };
+    }
+
+    function unpackSbfo(bytes, data, preCells, buildMs) {
+        const d = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        if (bytes.byteLength < 12 || d.getUint32(0, true) !== 0x4f464253) throw new Error('Invalid SBFO response');
+        const ref = { o: 4 };
+        const rd32 = () => { const v = d.getUint32(ref.o, true); ref.o += 4; return v; };
+        const rd64 = () => { const v = d.getFloat64(ref.o, true); ref.o += 8; return v; };
+        const posLen = rd32();
+        const positions = posLen ? new Float32Array(bytes.slice(ref.o, ref.o + posLen * 4).buffer) : new Float32Array(0);
+        ref.o += posLen * 4;
+        const idxLen = rd32();
+        const indices = idxLen ? new Uint32Array(bytes.slice(ref.o, ref.o + idxLen * 4).buffer) : new Uint32Array(0);
+        ref.o += idxLen * 4;
+        const meshValidation = {
+            boundaryEdges: rd32(),
+            nonManifoldEdges: rd32(),
+            windingErrors: rd32(),
+            degenerate: rd32(),
+            volume: rd64(),
+            components: rd32(),
+        };
+        const boundarySamples = rd32();
+        const interiorVertices = rd32();
+        const triangles = rd32();
+        const loops = rd32();
+        const frCount = rd32();
+        const fillReports = new Array(frCount);
+        for (let i = 0; i < frCount; i++) fillReports[i] = readSplineCellReport(bytes, d, ref);
+        const hasCgo = bytes[ref.o++] !== 0;
+        const s = hasCgo ? unpackCgo1(bytes.subarray(ref.o), data, null) : preCells;
+        return {
+            positions,
+            indices,
+            cells: s.fills,
+            uv: [],
+            report: {
+                builder: 'surface-builder-345-r5',
+                meshValidation,
+                adapter: 'spline-cage',
+                status: s.status,
+                closed: s.status === 'closed-candidate',
+                patchCells: s.fills.length,
+                boundarySamples,
+                interiorVertices,
+                triangles,
+                loops,
+                fillReports,
+                topologyDiagnostics: s.diagnostics,
+                buildMilliseconds: buildMs,
+            },
+        };
+    }
+
+    function cachedProofByteSize(p) {
+        if (!p) return 1;
+        if (p.unknown) return 1 + 4 + textEncoder.encode(String(p.unknown)).byteLength;
+        return 1 + 8 + 8 + 1;
+    }
+
+    function writeCachedProof(buf, d, o, p) {
+        if (!p) { buf[o++] = 0; return o; }
+        if (p.unknown) {
+            buf[o++] = 1;
+            const b = textEncoder.encode(String(p.unknown));
+            d.setUint32(o, b.byteLength, true); o += 4;
+            buf.set(b, o); o += b.byteLength;
+            return o;
+        }
+        buf[o++] = 2;
+        d.setFloat64(o, +p.shape, true); o += 8;
+        d.setFloat64(o, +p.numeric, true); o += 8;
+        buf[o++] = p.matched ? 1 : 0;
+        return o;
+    }
+
+    function readCachedProof(bytes, d, ref) {
+        const st = bytes[ref.o++];
+        if (st === 0) return null;
+        if (st === 1) {
+            const n = d.getUint32(ref.o, true); ref.o += 4;
+            const s = n ? textDecoder.decode(bytes.subarray(ref.o, ref.o + n)) : '';
+            ref.o += n;
+            return { unknown: s };
+        }
+        const shape = d.getFloat64(ref.o, true); ref.o += 8;
+        const numeric = d.getFloat64(ref.o, true); ref.o += 8;
+        const matched = bytes[ref.o++] !== 0;
+        return { shape, numeric, matched };
+    }
+
+    function fillsWireSize(fills) {
+        let size = 4;
+        for (const f of fills) {
+            size += 4 + 1 + 4 + 4;
+            for (const lp of (f.loops || [])) size += 4 + lp.length * 5;
+        }
+        return size;
+    }
+
+    function writeFillsWire(buf, d, o, fills, sIdx) {
+        d.setUint32(o, fills.length >>> 0, true); o += 4;
+        for (const f of fills) {
+            d.setUint32(o, (Number(f.id) || 0) >>> 0, true); o += 4;
+            buf[o++] = f.planar ? 1 : 0;
+            d.setUint32(o, (f.sides || 0) >>> 0, true); o += 4;
+            const lps = f.loops || [];
+            d.setUint32(o, lps.length >>> 0, true); o += 4;
+            for (const lp of lps) {
+                d.setUint32(o, lp.length >>> 0, true); o += 4;
+                for (const r of lp) {
+                    const ei = sIdx.has(String(r.edge)) ? sIdx.get(String(r.edge)) : 0xffffffff;
+                    d.setUint32(o, ei, true); o += 4;
+                    buf[o++] = r.reversed ? 1 : 0;
+                }
+            }
+        }
+        return o;
+    }
+
+    function packSac1Worker(state) {
+        const data = state.data;
+        const fills = state.cells.fills;
+        const rec = encodeCageRecord(data);
+        rec.version = data?.version || 4;
+        rec.nextId = data?.next || data?.nextId || 1;
+        rec.approxAngle = data?.approximation?.angle;
+        const epLists = rec.sEntries.map(([id]) => state.params?.get(id) || []);
+        let size = 4 + 1 + rec.size + fillsWireSize(fills);
+        for (const ep of epLists) size += 4 + ep.length * 8;
+        const cellMeta = new Array(fills.length);
+        for (let i = 0; i < fills.length; i++) {
+            const q = state.quads?.[i] || null;
+            const cell = state.parts?.[i]?.cell || null;
+            size += 1;
+            if (q) size += 3 + (q.w ? 32 : 0) + 4 * 4 * 24;
+            size += 1;
+            let bEnc = null;
+            let needGeom = false;
+            if (cell) {
+                const hasEnc = !!(cell.enclosure?.min && cell.enclosure?.max);
+                const hasNatEnc = !!(cell.nativeEnclosure?.min && cell.nativeEnclosure?.max);
+                const hasCached = !!cell.planarAccuracy;
+                needGeom = !q && fills[i].planar && cell.planar && !hasCached && !!cell.positions && !!cell.indices;
+                size += 1 + (hasEnc ? 48 : 0) + (hasNatEnc ? 48 : 0) + (hasCached ? cachedProofByteSize(cell.planarAccuracy) : 0);
+                size += 12; // vc, ic, bc
+                if (needGeom) {
+                    size += cell.positions.length * 8 + cell.indices.length * 4;
+                    bEnc = (cell.boundary || []).map(([k, id]) => [textEncoder.encode(String(k)), id >>> 0]);
+                    for (const [kb] of bEnc) size += 4 + kb.byteLength + 4;
+                }
+                cellMeta[i] = { q, cell, hasEnc, hasNatEnc, hasCached, needGeom, bEnc };
+            } else {
+                cellMeta[i] = { q, cell: null };
+            }
+        }
+        const buf = new Uint8Array(size);
+        const d = new DataView(buf.buffer);
+        let o = 0;
+        buf[o++] = 0x53; buf[o++] = 0x41; buf[o++] = 0x43; buf[o++] = 0x31; // "SAC1"
+        buf[o++] = 0; // Worker mode
+        o = writeCageRecord(buf, d, o, rec);
+        o = writeFillsWire(buf, d, o, fills, rec.sIdx);
+        for (const ep of epLists) {
+            d.setUint32(o, ep.length >>> 0, true); o += 4;
+            for (let j = 0; j < ep.length; j++) { d.setFloat64(o, +ep[j], true); o += 8; }
+        }
+        for (let i = 0; i < fills.length; i++) {
+            const m = cellMeta[i];
+            if (m.q) {
+                const q = m.q;
+                buf[o++] = 1;
+                buf[o++] = q.mode & 0xff;
+                buf[o++] = q.base & 0xff;
+                buf[o++] = (q.w ? 1 : 0) | (q.flat ? 2 : 0);
+                if (q.w) for (let k = 0; k < 4; k++) { d.setFloat64(o, +q.w[k], true); o += 8; }
+                for (let e = 0; e < 4; e++) for (let k = 0; k < 4; k++) {
+                    const p = q.edges[e][k];
+                    d.setFloat64(o, +p[0], true); o += 8;
+                    d.setFloat64(o, +p[1], true); o += 8;
+                    d.setFloat64(o, +p[2], true); o += 8;
+                }
+            } else {
+                buf[o++] = 0;
+            }
+            if (m.cell) {
+                const c = m.cell;
+                buf[o++] = 1;
+                buf[o++] = (c.planar ? 1 : 0) | (m.hasEnc ? 2 : 0) | (m.hasNatEnc ? 4 : 0) | (m.hasCached ? 8 : 0);
+                if (m.hasEnc) {
+                    for (let k = 0; k < 3; k++) { d.setFloat64(o, +c.enclosure.min[k], true); o += 8; }
+                    for (let k = 0; k < 3; k++) { d.setFloat64(o, +c.enclosure.max[k], true); o += 8; }
+                }
+                if (m.hasNatEnc) {
+                    for (let k = 0; k < 3; k++) { d.setFloat64(o, +c.nativeEnclosure.min[k], true); o += 8; }
+                    for (let k = 0; k < 3; k++) { d.setFloat64(o, +c.nativeEnclosure.max[k], true); o += 8; }
+                }
+                if (m.hasCached) o = writeCachedProof(buf, d, o, c.planarAccuracy);
+                if (m.needGeom) {
+                    const vc = (c.positions.length / 3) >>> 0;
+                    d.setUint32(o, vc, true); o += 4;
+                    for (let k = 0; k < c.positions.length; k++) { d.setFloat64(o, +c.positions[k], true); o += 8; }
+                    d.setUint32(o, c.indices.length >>> 0, true); o += 4;
+                    for (let k = 0; k < c.indices.length; k++) { d.setUint32(o, c.indices[k] >>> 0, true); o += 4; }
+                    d.setUint32(o, m.bEnc.length >>> 0, true); o += 4;
+                    for (const [kb, id] of m.bEnc) {
+                        d.setUint32(o, kb.byteLength, true); o += 4;
+                        buf.set(kb, o); o += kb.byteLength;
+                        d.setUint32(o, id, true); o += 4;
+                    }
+                } else {
+                    d.setUint32(o, 0, true); o += 4;
+                    d.setUint32(o, 0, true); o += 4;
+                    d.setUint32(o, 0, true); o += 4;
+                }
+            } else {
+                buf[o++] = 0;
+            }
+        }
+        return buf;
+    }
+
+    function packSac1FastPatch(data, fills, edgeMap, edgeSubdivs, mode, localBounds, planarProofCache, cellSigs) {
+        const rec = encodeCageRecord(data);
+        rec.version = data?.version || 4;
+        rec.nextId = data?.next || data?.nextId || 1;
+        rec.approxAngle = data?.approximation?.angle;
+        const hasBounds = !!(localBounds?.min && localBounds?.max);
+        const hasCache = !!(planarProofCache && cellSigs);
+        const fpFlags = (mode === 'organic' ? 1 : 0) | (hasBounds ? 2 : 0) | (hasCache ? 4 : 0);
+        const cached = hasCache ? fills.map((_, i) => {
+            const sig = cellSigs[i];
+            return sig && planarProofCache.has(sig) ? planarProofCache.get(sig) : null;
+        }) : null;
+        let size = 4 + 1 + rec.size + fillsWireSize(fills) + 1 + 4 + rec.sEntries.length * 4 + (hasBounds ? 48 : 0);
+        if (cached) for (const cp of cached) size += cachedProofByteSize(cp);
+        const buf = new Uint8Array(size);
+        const d = new DataView(buf.buffer);
+        let o = 0;
+        buf[o++] = 0x53; buf[o++] = 0x41; buf[o++] = 0x43; buf[o++] = 0x31; // "SAC1"
+        buf[o++] = 1; // FastPatch mode
+        o = writeCageRecord(buf, d, o, rec);
+        o = writeFillsWire(buf, d, o, fills, rec.sIdx);
+        buf[o++] = fpFlags;
+        d.setUint32(o, rec.sEntries.length >>> 0, true); o += 4;
+        for (let i = 0; i < rec.sEntries.length; i++) {
+            const eid = edgeMap?.get(rec.sEntries[i][0]);
+            const sub = (eid !== undefined && edgeSubdivs) ? Math.max(1, edgeSubdivs[eid] >>> 0) : 1;
+            d.setUint32(o, sub >>> 0, true); o += 4;
+        }
+        if (hasBounds) {
+            for (let k = 0; k < 3; k++) { d.setFloat64(o, +localBounds.min[k], true); o += 8; }
+            for (let k = 0; k < 3; k++) { d.setFloat64(o, +localBounds.max[k], true); o += 8; }
+        }
+        if (cached) {
+            for (const cp of cached) o = writeCachedProof(buf, d, o, cp);
+        }
+        return buf;
+    }
+
+    function unpackSaco(bytes, onPlanarProof) {
+        const d = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        if (bytes.byteLength < 34 || d.getUint32(0, true) !== 0x4f434153) throw new Error('Invalid SACO response');
+        const ref = { o: 4 };
+        const rd32 = () => { const v = d.getUint32(ref.o, true); ref.o += 4; return v; };
+        const rd64 = () => { const v = d.getFloat64(ref.o, true); ref.o += 8; return v; };
+        const rdStr = () => { const n = rd32(); const s = n ? textDecoder.decode(bytes.subarray(ref.o, ref.o + n)) : ''; ref.o += n; return s; };
+        const rfl = bytes[ref.o++];
+        const surfaceCertified = (rfl & 1) !== 0;
+        const hasErrors = (rfl & 2) !== 0;
+        const solidEnvelopeCertified = (rfl & 4) !== 0;
+        const closedParameterization = (rfl & 8) !== 0;
+        const boundaryMatched = (rfl & 16) !== 0;
+        const hasEnclosingDomain = (rfl & 32) !== 0;
+        const hasEnclosingError = (rfl & 64) !== 0;
+        const surfaceError = rd64();
+        const tessellationError = rd64();
+        const numericError = rd64();
+        const parameterComponents = rd32();
+        const solidBand = rdStr();
+        const reason = rdStr();
+        const enclosingDomain = hasEnclosingDomain
+            ? { min: [rd64(), rd64(), rd64()], max: [rd64(), rd64(), rd64()] }
+            : null;
+        const enclosingError = hasEnclosingError ? rd64() : null;
+        const crCount = rd32();
+        const coarseReasons = new Array(crCount);
+        for (let i = 0; i < crCount; i++) coarseReasons[i] = rdStr();
+        const cpCount = rd32();
+        for (let i = 0; i < cpCount; i++) {
+            const p = readCachedProof(bytes, d, ref);
+            if (p && onPlanarProof) onPlanarProof(i, p);
+        }
+        if (!surfaceCertified) {
+            return {
+                version: 1,
+                reference: 'cubic-surface-complex',
+                surfaceCertified: false,
+                surfaceError: null,
+                tessellationError: null,
+                numericError: null,
+                solidEnvelopeCertified: false,
+                reason: reason || 'SOURCE_ACCURACY_NUMERIC',
+            };
+        }
+        return {
+            version: 1,
+            reference: 'cubic-surface-complex',
+            surfaceCertified: true,
+            surfaceError: hasErrors ? surfaceError : null,
+            tessellationError: hasErrors ? tessellationError : null,
+            numericError: hasErrors ? numericError : null,
+            solidEnvelopeCertified,
+            closedParameterization,
+            parameterComponents,
+            boundaryMatched,
+            solidBand,
+            enclosingDomain,
+            enclosingError,
+            coarseReasons,
+            reason: reason || null,
+        };
+    }
+
+    function packSdl1(data, opts = {}) {
+        const rec = encodeCageRecord(data);
+        rec.version = data?.version || 4;
+        rec.nextId = data?.next || data?.nextId || 1;
+        rec.approxAngle = data?.approximation?.angle;
+        const vB = (opts.vertices || []).map((s) => textEncoder.encode(String(s)));
+        const sB = (opts.segments || []).map((s) => textEncoder.encode(String(s)));
+        let size = 4 + 1 + rec.size + 4 + 4;
+        for (const b of vB) size += 4 + b.byteLength;
+        for (const b of sB) size += 4 + b.byteLength;
+        const buf = new Uint8Array(size);
+        const d = new DataView(buf.buffer);
+        let o = 0;
+        buf[o++] = 0x53; buf[o++] = 0x44; buf[o++] = 0x4c; buf[o++] = 0x31; // "SDL1"
+        buf[o++] = opts.dissolveDegree2 === false ? 0 : 1;
+        o = writeCageRecord(buf, d, o, rec);
+        d.setUint32(o, vB.length >>> 0, true); o += 4;
+        for (const b of vB) { d.setUint32(o, b.byteLength, true); o += 4; buf.set(b, o); o += b.byteLength; }
+        d.setUint32(o, sB.length >>> 0, true); o += 4;
+        for (const b of sB) { d.setUint32(o, b.byteLength, true); o += 4; buf.set(b, o); o += b.byteLength; }
+        return buf;
+    }
+
+    function unpackSdlo(bytes) {
+        const d = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        if (bytes.byteLength < 8 || d.getUint32(0, true) !== 0x4f4c4453) throw new Error('Invalid SDLO response');
+        const ref = { o: 4 };
+        const rd32 = () => { const v = d.getUint32(ref.o, true); ref.o += 4; return v; };
+        const rdStr = () => { const n = rd32(); const s = n ? textDecoder.decode(bytes.subarray(ref.o, ref.o + n)) : ''; ref.o += n; return s; };
+        const c = readCageRecord(bytes, d, ref);
+        const vc = rd32(); const vertices = new Array(vc);
+        for (let i = 0; i < vc; i++) vertices[i] = rdStr();
+        const sc = rd32(); const segments = new Array(sc);
+        for (let i = 0; i < sc; i++) segments[i] = rdStr();
+        return { data: c.cage, vertices, segments };
+    }
+
+    function packSwl1(data, target, source) {
+        const rec = encodeCageRecord(data);
+        rec.version = data?.version || 4;
+        rec.nextId = data?.next || data?.nextId || 1;
+        rec.approxAngle = data?.approximation?.angle;
+        const cells = encodeCageCellsInfo(data, rec.sIdx);
+        const tB = textEncoder.encode(String(target ?? ''));
+        const sB = textEncoder.encode(String(source ?? ''));
+        const buf = new Uint8Array(4 + 1 + 4 + tB.byteLength + 4 + sB.byteLength + rec.size + cells.size);
+        const d = new DataView(buf.buffer);
+        let o = 0;
+        buf[o++] = 0x53; buf[o++] = 0x57; buf[o++] = 0x4c; buf[o++] = 0x31; // "SWL1"
+        buf[o++] = data?.motionFrames ? 1 : 0;
+        d.setUint32(o, tB.byteLength, true); o += 4; buf.set(tB, o); o += tB.byteLength;
+        d.setUint32(o, sB.byteLength, true); o += 4; buf.set(sB, o); o += sB.byteLength;
+        o = writeCageRecord(buf, d, o, rec);
+        o = writeCageCellsInfo(buf, d, o, cells);
+        return buf;
+    }
+
+    function unpackSwlo(bytes) {
+        const d = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        if (bytes.byteLength < 8 || d.getUint32(0, true) !== 0x4f4c5753) throw new Error('Invalid SWLO response');
+        const ref = { o: 4 };
+        const rd32 = () => { const v = d.getUint32(ref.o, true); ref.o += 4; return v; };
+        const rdStr = () => { const n = rd32(); const s = n ? textDecoder.decode(bytes.subarray(ref.o, ref.o + n)) : ''; ref.o += n; return s; };
+        const target = rdStr();
+        const c = readCageRecord(bytes, d, ref);
+        readCageCellsInfo(bytes, d, ref, c.cage, c.sIds);
+        return { target, data: c.cage };
+    }
+
+    function packSsf1(data, vertices, soft, anchor) {
+        const rec = encodeCageRecord(data);
+        rec.version = data?.version || 4;
+        rec.nextId = data?.next || data?.nextId || 1;
+        rec.approxAngle = data?.approximation?.angle;
+        const hasAnchor = !!(anchor && anchor.segment != null);
+        const aB = hasAnchor ? textEncoder.encode(String(anchor.segment)) : null;
+        const vB = (vertices || []).map((s) => textEncoder.encode(String(s)));
+        let size = 4 + 1 + (hasAnchor ? 4 + aB.byteLength + 1 : 0) + 4 + rec.size;
+        for (const b of vB) size += 4 + b.byteLength;
+        const buf = new Uint8Array(size);
+        const d = new DataView(buf.buffer);
+        let o = 0;
+        buf[o++] = 0x53; buf[o++] = 0x53; buf[o++] = 0x46; buf[o++] = 0x31; // "SSF1"
+        buf[o++] = (soft ? 1 : 0) | (hasAnchor ? 2 : 0);
+        if (hasAnchor) {
+            d.setUint32(o, aB.byteLength, true); o += 4; buf.set(aB, o); o += aB.byteLength;
+            buf[o++] = anchor.side === 'b' ? 1 : 0;
+        }
+        d.setUint32(o, vB.length >>> 0, true); o += 4;
+        for (const b of vB) { d.setUint32(o, b.byteLength, true); o += 4; buf.set(b, o); o += b.byteLength; }
+        o = writeCageRecord(buf, d, o, rec);
+        return buf;
+    }
+
+    function unpackSsfo(bytes) {
+        const d = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        if (bytes.byteLength < 8 || d.getUint32(0, true) !== 0x4f465353) throw new Error('Invalid SSFO response');
+        return readCageRecord(bytes, d, { o: 4 }).cage;
+    }
+
+    function packSsq1(data, segments) {
+        const rec = encodeCageRecord(data);
+        rec.version = data?.version || 4;
+        rec.nextId = data?.next || data?.nextId || 1;
+        rec.approxAngle = data?.approximation?.angle;
+        const sB = (segments || []).map((s) => textEncoder.encode(String(s)));
+        let size = 4 + 4 + rec.size;
+        for (const b of sB) size += 4 + b.byteLength;
+        const buf = new Uint8Array(size);
+        const d = new DataView(buf.buffer);
+        let o = 0;
+        buf[o++] = 0x53; buf[o++] = 0x53; buf[o++] = 0x51; buf[o++] = 0x31; // "SSQ1"
+        d.setUint32(o, sB.length >>> 0, true); o += 4;
+        for (const b of sB) { d.setUint32(o, b.byteLength, true); o += 4; buf.set(b, o); o += b.byteLength; }
+        o = writeCageRecord(buf, d, o, rec);
+        return buf;
+    }
+
+    function unpackSsqo(bytes) {
+        const d = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        if (bytes.byteLength < 6 || d.getUint32(0, true) !== 0x4f515353) throw new Error('Invalid SSQO response');
+        const ref = { o: 4 };
+        const rd32 = () => { const v = d.getUint32(ref.o, true); ref.o += 4; return v; };
+        const rdStr = () => { const n = rd32(); const s = n ? textDecoder.decode(bytes.subarray(ref.o, ref.o + n)) : ''; ref.o += n; return s; };
+        const fl = bytes[ref.o++];
+        const ok = (fl & 1) !== 0;
+        const closed = (fl & 2) !== 0;
+        const reason = rdStr();
+        const sequence = rdStr();
+        const sc = rd32();
+        const segments = new Array(sc);
+        for (let i = 0; i < sc; i++) segments[i] = rdStr();
+        if (!ok) return { ok: false, reason };
+        const c = readCageRecord(bytes, d, ref);
+        return { ok: true, sequence, segments, closed, data: c.cage };
+    }
+
+    function packSto1(data) {
+        const rec = encodeCageRecord(data);
+        rec.version = data?.version || 4;
+        rec.nextId = data?.next || data?.nextId || 1;
+        rec.approxAngle = data?.approximation?.angle;
+        const buf = new Uint8Array(4 + rec.size);
+        const d = new DataView(buf.buffer);
+        buf[0] = 0x53; buf[1] = 0x54; buf[2] = 0x4f; buf[3] = 0x31; // "STO1"
+        writeCageRecord(buf, d, 4, rec);
+        return buf;
+    }
+
+    function unpackStoo(bytes) {
+        const d = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        if (bytes.byteLength < 8 || d.getUint32(0, true) !== 0x4f4f5453) throw new Error('Invalid STOO response');
+        const ref = { o: 4 };
+        const rd32 = () => { const v = d.getUint32(ref.o, true); ref.o += 4; return v; };
+        const rd64 = () => { const v = d.getFloat64(ref.o, true); ref.o += 8; return v; };
+        const rdStr = () => { const n = rd32(); const s = n ? textDecoder.decode(bytes.subarray(ref.o, ref.o + n)) : ''; ref.o += n; return s; };
+        const rdStrList = () => { const n = rd32(); const a = new Array(n); for (let i = 0; i < n; i++) a[i] = rdStr(); return a; };
+        const rdEdge = () => ({ id: rdStr(), from: rdStr(), to: rdStr(), reversed: bytes[ref.o++] !== 0 });
+        const rdPlane = () => ({
+            origin: [rd64(), rd64(), rd64()],
+            normal: [rd64(), rd64(), rd64()],
+            u: [rd64(), rd64(), rd64()],
+            v: [rd64(), rd64(), rd64()],
+            maxError: rd64(),
+            tolerance: rd64(),
+            planar: bytes[ref.o++] !== 0,
+        });
+        const compCount = rd32();
+        const components = new Array(compCount);
+        for (let i = 0; i < compCount; i++) components[i] = { vertices: rdStrList(), edges: rdStrList() };
+        const contCount = rd32();
+        const contours = new Array(contCount);
+        for (let i = 0; i < contCount; i++) {
+            const id = rdStr();
+            const vertices = rdStrList();
+            const ec = rd32(); const edges = new Array(ec);
+            for (let j = 0; j < ec; j++) edges[j] = rdEdge();
+            const fl = bytes[ref.o++];
+            const plane = (fl & 2) ? rdPlane() : null;
+            contours[i] = { id, vertices, edges, sides: edges.map((e) => [e]), plane, planar: (fl & 1) !== 0 };
+        }
+        const pcCount = rd32();
+        const patchCells = new Array(pcCount);
+        for (let i = 0; i < pcCount; i++) {
+            const id = rdStr();
+            const vertices = rdStrList();
+            const ec = rd32(); const edges = new Array(ec);
+            for (let j = 0; j < ec; j++) edges[j] = rdEdge();
+            const lc = rd32(); const loops = new Array(lc);
+            for (let j = 0; j < lc; j++) {
+                const rc = rd32(); const lp = new Array(rc);
+                for (let k = 0; k < rc; k++) lp[k] = rdEdge();
+                loops[j] = lp;
+            }
+            const fl = bytes[ref.o++];
+            const plane = (fl & 2) ? rdPlane() : null;
+            patchCells[i] = { id, vertices, edges, sides: edges.map((e) => [e]), loops, planar: (fl & 1) !== 0, plane };
+        }
+        const warnings = rdStrList();
+        return { components, contours, planarContours: contours.filter((c) => c.planar), patchCells, warnings };
+    }
+
+    function packSvl1(data) {
+        const isV3 = (p) => Array.isArray(p) && p.length >= 3 && Number.isFinite(p[0]) && Number.isFinite(p[1]) && Number.isFinite(p[2]);
+        const vE = Object.entries(data?.vertices || {});
+        const fhE = Object.entries(data?.freeHandles || {});
+        const sE = Object.entries(data?.segments || {});
+        const seqs = Array.isArray(data?.sequences) ? data.sequences : [];
+        const vRecs = vE.map(([id, p]) => {
+            const ok = isV3(p);
+            return { id: textEncoder.encode(String(id)), ok, p: ok ? p : [0, 0, 0] };
+        });
+        const fhRecs = fhE.map(([vid, fh]) => ({
+            id: textEncoder.encode(String(vid)),
+            ok: !!(fh && isV3(fh.in) && isV3(fh.out)),
+        }));
+        const sRecs = sE.map(([id, s]) => {
+            const okH = !!(s && isV3(s.ha) && isV3(s.hb));
+            const ang = s?.approximation?.angle;
+            const hasA = Number.isFinite(+ang) && +ang !== 0;
+            return {
+                id: textEncoder.encode(String(id)),
+                a: textEncoder.encode(String(s?.a ?? '')),
+                b: textEncoder.encode(String(s?.b ?? '')),
+                fl: (okH ? 1 : 0) | (s?.soft ? 2 : 0) | (hasA ? 4 : 0),
+                ha: okH ? s.ha : [0, 0, 0],
+                hb: okH ? s.hb : [0, 0, 0],
+                ang: hasA ? +ang : 0,
+            };
+        });
+        const qRecs = seqs.map((q) => ({
+            id: textEncoder.encode(String(q?.id ?? '')),
+            fl: (q?.closed ? 1 : 0) | (q?.first !== null && q?.first !== undefined ? 2 : 0),
+            first: textEncoder.encode(q?.first !== null && q?.first !== undefined ? String(q.first) : ''),
+            segs: (Array.isArray(q?.segments) ? q.segments : []).map((s) => textEncoder.encode(String(s ?? ''))),
+        }));
+        let size = 4 + 8 + 4 + 4 + 4 + 4;
+        for (const v of vRecs) size += 4 + v.id.byteLength + 1 + 24;
+        for (const f of fhRecs) size += 4 + f.id.byteLength + 1;
+        for (const s of sRecs) size += 12 + s.id.byteLength + s.a.byteLength + s.b.byteLength + 1 + 48 + ((s.fl & 4) ? 8 : 0);
+        for (const q of qRecs) {
+            size += 4 + q.id.byteLength + 1 + 4 + q.first.byteLength + 4;
+            for (const sb of q.segs) size += 4 + sb.byteLength;
+        }
+        const buf = new Uint8Array(size);
+        const d = new DataView(buf.buffer);
+        let o = 0;
+        const wS = (b) => { d.setUint32(o, b.byteLength, true); o += 4; buf.set(b, o); o += b.byteLength; };
+        const w3 = (p) => { d.setFloat64(o, +p[0], true); o += 8; d.setFloat64(o, +p[1], true); o += 8; d.setFloat64(o, +p[2], true); o += 8; };
+        buf[o++] = 0x53; buf[o++] = 0x56; buf[o++] = 0x4c; buf[o++] = 0x31; // "SVL1"
+        const aa = data?.approximation?.angle;
+        d.setFloat64(o, Number.isFinite(+aa) && +aa !== 0 ? +aa : 10, true); o += 8;
+        d.setUint32(o, vRecs.length >>> 0, true); o += 4;
+        for (const v of vRecs) { wS(v.id); buf[o++] = v.ok ? 1 : 0; w3(v.p); }
+        d.setUint32(o, fhRecs.length >>> 0, true); o += 4;
+        for (const f of fhRecs) { wS(f.id); buf[o++] = f.ok ? 1 : 0; }
+        d.setUint32(o, sRecs.length >>> 0, true); o += 4;
+        for (const s of sRecs) {
+            wS(s.id); wS(s.a); wS(s.b); buf[o++] = s.fl; w3(s.ha); w3(s.hb);
+            if (s.fl & 4) { d.setFloat64(o, s.ang, true); o += 8; }
+        }
+        d.setUint32(o, qRecs.length >>> 0, true); o += 4;
+        for (const q of qRecs) {
+            wS(q.id); buf[o++] = q.fl; wS(q.first);
+            d.setUint32(o, q.segs.length >>> 0, true); o += 4;
+            for (const sb of q.segs) wS(sb);
+        }
+        return buf;
+    }
+
+    function unpackSvlo(bytes) {
+        const d = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        if (bytes.byteLength < 25 || d.getUint32(0, true) !== 0x4f4c5653) throw new Error('Invalid SVLO response');
+        const ref = { o: 4 };
+        const rd32 = () => { const v = d.getUint32(ref.o, true); ref.o += 4; return v; };
+        const rdStr = () => { const n = rd32(); const s = n ? textDecoder.decode(bytes.subarray(ref.o, ref.o + n)) : ''; ref.o += n; return s; };
+        const rdStrList = () => { const n = rd32(); const a = new Array(n); for (let i = 0; i < n; i++) a[i] = rdStr(); return a; };
+        const ok = bytes[ref.o++] !== 0;
+        const errors = rdStrList();
+        const warnings = rdStrList();
+        const vertices = rd32();
+        const segments = rd32();
+        const sequences = rd32();
+        const approximationPoints = rd32();
+        return { ok, errors, warnings, vertices, segments, sequences, approximationPoints };
     }
 
     let splineRawPtr = 0, splineCpPtr = 0, splineDensPtr = 0, splineTPtr = 0, splineFlagsPtr = 0, splineCap = 0;

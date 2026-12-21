@@ -28,12 +28,15 @@
 #include "geometry/retopology.hpp"
 #include "geometry/rmf_ribbon_plan.hpp"
 #include "geometry/spline_bevel.hpp"
+#include "geometry/spline_authoring.hpp"
 #include "geometry/spline_edit.hpp"
 #include "geometry/spline_line_cut.hpp"
 #include "geometry/spline_outline_cage.hpp"
 #include "geometry/spline_patch.hpp"
 #include "geometry/spline_primitives.hpp"
 #include "geometry/spline_sampling.hpp"
+#include "geometry/source_accuracy.hpp"
+#include "geometry/surface_builder.hpp"
 #include "geometry/surface_recognition.hpp"
 #include "geometry/uv_tools.hpp"
 #if !defined(FRAME_TEST_CPU_ONLY)
@@ -15155,6 +15158,121 @@ static void testSharedPwaCore(JobSystem& jobs) {
                       recSph.data.vertices.size() == 6u && recSph.data.segments.size() == 12u,
                       "surface_recognition recognizes icosphere as exact 6v/12s spherical cage");
             }
+        }
+    }
+
+    // Phase 3a-2: Unified Earcut 2D, SurfacePatch/SurfaceBuilder, BuildSplineSurface, SourceAccuracy & SplineAuthoring
+    {
+        // 1. Earcut 2D square with square hole
+        {
+            const std::vector<f64> coords = {
+                0,0, 20,0, 20,20, 0,20,
+                5,5, 5,15, 15,15, 15,5
+            };
+            const std::vector<u32> holes = {4u};
+            const auto tris = fast_patch::earcut2D(coords, holes);
+            CHECK(tris.size() == 8u * 3u, "earcut2D triangulates square with hole into 8 triangles");
+        }
+
+        // 2. SurfacePatch (2/3/4/5-sided), SurfaceBuilder::buildSurfaceCell & buildSplineSurfaceFull
+        {
+            // 3-sided sphere octant
+            const f64 R = 50.0, k = R * 0.5522847498307936;
+            const std::vector<surface_builder::CubicEdge> octEdges = {
+                {{{Vec3d{R,0,0}, Vec3d{R,k,0}, Vec3d{k,R,0}, Vec3d{0,R,0}}}},
+                {{{Vec3d{0,R,0}, Vec3d{0,R,k}, Vec3d{0,k,R}, Vec3d{0,0,R}}}},
+                {{{Vec3d{0,0,R}, Vec3d{k,0,R}, Vec3d{R,0,k}, Vec3d{R,0,0}}}},
+            };
+            surface_builder::SurfacePatch octPatch{};
+            CHECK(surface_builder::SurfacePatch::make(octEdges, {}, octPatch) && octPatch.n == 3u,
+                  "SurfacePatch::make succeeds for 3-sided sphere octant");
+            const Vec3d mid = octPatch.evaluate(1.0 / 3.0, 1.0 / 3.0);
+            CHECK(std::abs(length(mid) - R) < 0.25, "SurfacePatch 3-sided sphere octant mid lies on sphere R=50");
+            Vec3d lo{}, hi{};
+            CHECK(octPatch.enclosure(lo, hi) && lo.x <= 0.0 && hi.x >= R,
+                  "SurfacePatch::enclosure brackets 3-sided sphere octant");
+
+            surface_builder::SurfaceCellBuildInput bIn{};
+            bIn.edges = octEdges; bIn.angleMax = 8; bIn.probes = 64;
+            surface_builder::SurfaceCellBuildOutput bOut{};
+            CHECK(surface_builder::buildSurfaceCell(bIn, bOut) && bOut.indices.size() >= 12u * 3u && bOut.boundaryCount >= 9u,
+                  "buildSurfaceCell builds manifold 3-sided sphere octant");
+
+            // Full sphere cage -> buildSplineSurfaceFull & sourceAccuracy (FastPatch mode)
+            parametric::ParamSolidDesc sd{}; sd.shape = SplineShapeType::Sphere; sd.diameter = 100.0; sd.unitScale = 1.0;
+            SplineCageData sphCage{};
+            CHECK(parametric::buildParamSolidCageUnified(sd, sphCage, nullptr, false, false), "Sphere cage for Phase 3a-2");
+            surface_builder::BuiltSplineSurface builtSph{};
+            CHECK(surface_builder::buildSplineSurfaceFull(sphCage, 10, nullptr, nullptr, builtSph) &&
+                  builtSph.meshValidation.boundaryEdges == 0u && builtSph.meshValidation.nonManifoldEdges == 0u &&
+                  builtSph.meshValidation.windingErrors == 0u && builtSph.meshValidation.volume > 4.0e5,
+                  "buildSplineSurfaceFull produces watertight oriented sphere surface");
+
+            // Exact SourceAccuracy on closed cube cage (FastPatch mode)
+            parametric::ParamSolidDesc cd{}; cd.shape = SplineShapeType::Cube; cd.sizeX = 40.0; cd.sizeY = 40.0; cd.sizeZ = 40.0; cd.unitScale = 1.0;
+            SplineCageData cubeCage{};
+            CHECK(parametric::buildParamSolidCageUnified(cd, cubeCage, nullptr, false, false), "Cube cage for sourceAccuracy");
+            cage_resolver::ResolveResult cubeRes{};
+            CHECK(cage_resolver::resolveCage(cubeCage, {}, cubeRes) && cubeRes.fills.size() == 6u, "Cube cage resolves 6 fills");
+            source_accuracy::SourceAccuracyInput accIn{};
+            accIn.mode = source_accuracy::AccuracyMode::FastPatch;
+            accIn.cage = &cubeCage;
+            accIn.fills = &cubeRes.fills;
+            accIn.edgeSubdivs.assign(cubeCage.segments.size(), 1u);
+            const auto accRes = source_accuracy::computeSourceAccuracy(accIn);
+            CHECK(accRes.surfaceCertified && accRes.solidEnvelopeCertified && accRes.closedParameterization &&
+                  accRes.boundaryMatched && accRes.tessellationError == 0.0 && accRes.solidBand == "matched-parameterization",
+                  "source_accuracy::computeSourceAccuracy certifies exact closed cube envelope");
+        }
+
+        // 3. Canonical spline_authoring: delete (with degree-2 unsplit), weld (curved lobe), setSoft, setSequence, resolveTopology, validate
+        {
+            spline_primitives::ProfileParams pp{}; pp.w = 40.0; pp.h = 40.0;
+            SplineCageData sq{};
+            spline_primitives::buildProfilePrimitive(spline_primitives::ProfileKind::Square, pp, sq);
+            const auto valOk = spline_authoring::validateSpline(sq);
+            CHECK(valOk.ok && valOk.errors.empty() && valOk.vertices == 4u && valOk.segments == 4u,
+                  "spline_authoring::validateSpline accepts valid square");
+
+            const auto topo = spline_authoring::resolveSplineTopology(sq);
+            CHECK(topo.components.size() == 1u && topo.contours.size() == 1u && topo.contours[0].planar,
+                  "spline_authoring::resolveSplineTopology finds 1 planar contour on square");
+
+            // SetSoft on square corners makes handles non-zero & tangent-continuous
+            std::vector<std::string> allV;
+            for (const auto& v : sq.vertices) allV.push_back(v.id);
+            CHECK(spline_authoring::setSplineSoft(sq, allV, true, nullptr) &&
+                  length(sq.segments[0].ha) > 1.0 && sq.segments[0].soft,
+                  "spline_authoring::setSplineSoft computes smooth star tangents");
+
+            // Degree-2 vertex delete dissolves corner cleanly into 3-edge loop
+            const std::string vDel = sq.vertices[0].id;
+            const auto delRes = spline_authoring::deleteSplineElements(sq, {{vDel}, {}, true});
+            CHECK(delRes.vertices.size() == 1u && sq.vertices.size() == 3u && sq.segments.size() == 3u &&
+                  spline_authoring::validateSpline(sq).ok,
+                  "spline_authoring::deleteSplineElements dissolves degree-2 vertex cleanly");
+
+            // Weld curved lobe splits at t=0.5 instead of creating self-loop
+            SplineCageData lobe{};
+            lobe.nextId = 10u;
+            lobe.vertices = {{"v0", {0,0,0}}, {"v1", {20,0,0}}};
+            lobe.segments = {{"s0", 0u, 1u, {10,15,0}, {-10,15,0}, "q0"}};
+            lobe.sequences = {{"q0", false, 0u, {0u}}};
+            const std::string wRet = spline_authoring::weldSplineVertices(lobe, "v0", "v1", false);
+            CHECK(wRet == "v0" && lobe.vertices.size() == 2u && lobe.segments.size() == 2u &&
+                  spline_authoring::validateSpline(lobe).ok,
+                  "spline_authoring::weldSplineVertices splits curved lobe instead of collapsing to self-loop");
+
+            // setSegmentsAsSequence merges 2 sequential segments
+            SplineCageData chain{};
+            chain.nextId = 20u;
+            chain.vertices = {{"v0", {0,0,0}}, {"v1", {10,0,0}}, {"v2", {20,0,0}}};
+            chain.segments = {{"s0", 0u, 1u, {}, {}, "q0"}, {"s1", 1u, 2u, {}, {}, "q1"}};
+            chain.sequences = {{"q0", false, 0u, {0u}}, {"q1", false, 1u, {1u}}};
+            const auto seqRes = spline_authoring::setSegmentsAsSequence(chain, {"s0", "s1"});
+            CHECK(seqRes.ok && !seqRes.closed && seqRes.segments.size() == 2u && chain.sequences.size() == 1u &&
+                  spline_authoring::validateSpline(chain).ok,
+                  "spline_authoring::setSegmentsAsSequence joins 2 segments into 1 valid sequence");
         }
     }
 

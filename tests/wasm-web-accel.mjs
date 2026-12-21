@@ -2763,8 +2763,164 @@ async function main() {
             results.push({ name: 'Phase 3a Geometry+Map Kernels', jsMs: wasmMs3a, wasmMs: wasmMs3a });
         }
 
+        // =========================================================================
+        // 23. Phase 3a-2: Earcut, SurfacePatch/Builder, SplineSurface, SourceAccuracy & SplineAuthoring
+        // =========================================================================
+        {
+            const t0 = performance.now();
+            const browserCore = await loadActualBrowserFrameWasmCore();
+            const kSrc = HTML.match(/<script id="frame-spline-kernel" type="text\/plain">([\s\S]*?)<\/script>/)[1];
+            const wSrc = HTML.match(/<script id="frame-spline-worker" type="text\/plain">([\s\S]*?)<\/script>/)[1];
+            assert.ok(Buffer.byteLength(kSrc, 'utf8') <= 44 * 1024, `frame-spline-kernel must stay thin (<=44 KB), got ${Buffer.byteLength(kSrc, 'utf8')} B`);
+            assert.ok(Buffer.byteLength(wSrc, 'utf8') <= 52 * 1024, `frame-spline-worker must stay thin (<=52 KB), got ${Buffer.byteLength(wSrc, 'utf8')} B`);
+            for (const sym of [
+                'function optimizeInteriorFlips(', 'function pairRails(', 'function earClipFlat(',
+                'function unsplitCubic(', 'function patchCellTangents(', 'function straightMonotone(',
+            ]) {
+                assert.ok(!HTML.includes(sym), `Retired Phase 3a-2 symbol ${sym} must not remain in index.html`);
+            }
+
+            // 1. Earcut 2D (square with hole)
+            const ecTris = core.earcut2D([0,0, 20,0, 20,20, 0,20, 5,5, 5,15, 15,15, 15,5], [4]);
+            assert.equal(ecTris.length, 24, 'earcut2D square-with-hole emits 8 triangles');
+            assert.deepEqual(Array.from(loader.earcut2D([0,0, 20,0, 20,20, 0,20, 5,5, 5,15, 15,15, 15,5], [4])), Array.from(ecTris), 'earcut2D loader parity');
+
+            // 2. SurfacePatch create/eval/diff/transverse/enclosure + LRU eviction (>64 handles)
+            const R = 50, kR = R * 0.5522847498307936;
+            const octEdges = [
+                [[R,0,0], [R,kR,0], [kR,R,0], [0,R,0]],
+                [[0,R,0], [0,R,kR], [0,kR,R], [0,0,R]],
+                [[0,0,R], [kR,0,R], [R,0,kR], [R,0,0]],
+            ];
+            const sp0 = core.surfacePatchCreate(octEdges, {});
+            assert.equal(sp0.n, 3, 'surfacePatchCreate 3-sided');
+            const midPt = core.surfacePatchEval(sp0.handle, 1/3, 1/3);
+            assert.ok(Math.abs(Math.hypot(...midPt) - R) < 0.25, `3-sided sphere octant mid radius=${Math.hypot(...midPt)}`);
+            const diffMid = core.surfacePatchDiff(sp0.handle, 1/3, 1/3);
+            assert.ok(Math.hypot(...diffMid.du) > 1 && Math.hypot(...diffMid.dv) > 1, 'surfacePatchDiff returns non-zero du/dv');
+            const tv = core.surfacePatchTransverse(sp0.handle, 0, 0.5);
+            assert.ok(Math.abs(Math.hypot(...tv) - 1) < 1e-6, 'surfacePatchTransverse returns unit vector');
+            const enc = core.surfacePatchEnclosure(sp0.handle);
+            assert.ok(enc && enc.min[0] <= 0 && enc.max[0] >= R, 'surfacePatchEnclosure brackets octant');
+            // Trigger 64-entry LRU eviction and verify explicit SURFACE_PATCH_HANDLE_EVICTED + transparent recreate
+            const spHandles = [sp0];
+            for (let i = 0; i < 68; i++) spHandles.push(core.surfacePatchCreate(octEdges, {}));
+            let evictedCode = null;
+            try { core.surfacePatchEval(sp0.handle, 0.25, 0.25); } catch (e) { evictedCode = e.code; }
+            assert.equal(evictedCode, 'SURFACE_PATCH_HANDLE_EVICTED', 'evicted SurfacePatch handle throws SURFACE_PATCH_HANDLE_EVICTED');
+            const spRec = core.surfacePatchCreateRaw(sp0._spi1);
+            const recPt = core.surfacePatchEval(spRec.handle, 1/3, 1/3);
+            assert.deepEqual(recPt, midPt, 'recreated SurfacePatch matches bit-for-bit');
+            core.surfacePatchFree(spRec.handle);
+            for (const h of spHandles) core.surfacePatchFree(h.handle);
+
+            // 3. SurfaceBuilder.buildCell + buildSplineSurface + orientSurface + classifySurfaceCell
+            const sbOut = core.surfaceBuilderCell({ edges: octEdges, angleMax: 8, probes: 64 }, {});
+            assert.ok(sbOut.triangleCount >= 12 && sbOut.boundaryCount >= 9, 'surfaceBuilderCell builds 3-sided octant');
+            core.surfacePatchFree(sbOut.patchHandle);
+
+            const sphCage = core.paramSolidCage('sphere', { diameter: 100 }, false).data;
+            const builtSph = core.buildSplineSurface(sphCage, { angle: 10 });
+            assert.equal(builtSph.report.meshValidation.boundaryEdges, 0, 'buildSplineSurface sphere watertight');
+            assert.equal(builtSph.report.meshValidation.nonManifoldEdges, 0, 'buildSplineSurface sphere manifold');
+            assert.ok(builtSph.report.meshValidation.volume > 4e5, `buildSplineSurface sphere volume=${builtSph.report.meshValidation.volume}`);
+            const cubeCage3a2 = core.paramSolidCage('cube', { 'size x': 40, 'size y': 40, 'size z': 40 }, false).data;
+            const cubeRes3a2 = core.resolveCage(cubeCage3a2);
+            const f0 = cubeRes3a2.fills[0];
+            const f0Edges = f0.loops[0].map(r => {
+                const s = cubeCage3a2.segments[r.edge], a = cubeCage3a2.vertices[s.a], b = cubeCage3a2.vertices[s.b];
+                const cp = [a, [a[0]+s.ha[0], a[1]+s.ha[1], a[2]+s.ha[2]], [b[0]+s.hb[0], b[1]+s.hb[1], b[2]+s.hb[2]], b];
+                return r.reversed ? cp.slice().reverse() : cp;
+            });
+            const cl0 = core.classifySurfaceCell(f0Edges, true);
+            assert.ok(cl0 && cl0.flat === true && cl0.mode === 1, 'classifySurfaceCell identifies flat quad');
+
+            // orientSurface flips inside-out cube in place
+            const revIdx = Uint32Array.from(box.indices);
+            for (let i = 0; i < revIdx.length; i += 3) { const tmp = revIdx[i + 1]; revIdx[i + 1] = revIdx[i + 2]; revIdx[i + 2] = tmp; }
+            const flips = new Uint8Array(revIdx.length / 3);
+            const oriRep = core.orientSurface(box.positions, revIdx, true, flips);
+            assert.ok(oriRep.volume > 0 && flips.every(v => v === 1), 'orientSurface flips inside-out closed box to positive volume');
+
+            // 4. SourceAccuracy (FastPatch mode) + cached planar proof
+            const edgeMap3a2 = new Map(Object.keys(cubeCage3a2.segments).map((id, i) => [id, i]));
+            const edgeSub3a2 = new Uint32Array(edgeMap3a2.size).fill(1);
+            const acc3a2 = core.sourceAccuracyFastPatch(cubeCage3a2, cubeRes3a2, edgeMap3a2, edgeSub3a2, 'cad', null, new Map(), null);
+            assert.equal(acc3a2.surfaceCertified, true, 'sourceAccuracyFastPatch certifies cube');
+            assert.equal(acc3a2.solidEnvelopeCertified, true, 'sourceAccuracyFastPatch certifies closed cube envelope');
+            assert.equal(acc3a2.tessellationError, 0, 'sourceAccuracyFastPatch flat cube tessellationError===0');
+            assert.equal(acc3a2.solidBand, 'matched-parameterization', 'sourceAccuracyFastPatch cube solidBand');
+
+            // 5. Canonical SplineAuthoring ops + validate malformed cage
+            const sq3a2 = core.splinePrimitive('square', { 'side 1': 40, 'side 2': 40 }, false);
+            assert.equal(core.splineValidate(sq3a2).ok, true, 'splineValidate accepts valid square');
+            const badSq = structuredClone(sq3a2);
+            badSq.vertices[Object.keys(badSq.vertices)[0]] = [NaN, 0, 0];
+            const badVal = core.splineValidate(badSq);
+            assert.equal(badVal.ok, false, 'splineValidate rejects NaN vertex');
+            assert.ok(badVal.errors.some(e => e.includes('is not finite')), 'splineValidate reports exact non-finite vertex message');
+
+            const topo3a2 = core.splineResolveTopology(sq3a2);
+            assert.equal(topo3a2.contours.length, 1, 'splineResolveTopology finds 1 square contour');
+            assert.equal(topo3a2.planarContours.length, 1, 'splineResolveTopology finds 1 planar contour');
+
+            const softSq = core.splineSetSoft(sq3a2, Object.keys(sq3a2.vertices), true, null);
+            assert.ok(Math.hypot(...Object.values(softSq.segments)[0].ha) > 1, 'splineSetSoft sets smooth handles');
+
+            const delOut = core.splineDeleteElements(softSq, { vertices: [Object.keys(softSq.vertices)[0]], segments: [] });
+            assert.equal(Object.keys(delOut.data.vertices).length, 3, 'splineDeleteElements dissolves degree-2 vertex (4 -> 3)');
+            assert.equal(core.splineValidate(delOut.data).ok, true, 'splineDeleteElements output is valid');
+
+            const lobeCage = {
+                version: 2, approximation: { angle: 10 }, next: 10,
+                vertices: { v0: [0,0,0], v1: [20,0,0] },
+                segments: { s0: { id: 's0', a: 'v0', b: 'v1', ha: [10,15,0], hb: [-10,15,0], sequence: 'q0' } },
+                sequences: [{ id: 'q0', segments: ['s0'], closed: false, first: 'v0' }],
+                freeHandles: {},
+            };
+            const weldOut = core.splineWeldVertices(lobeCage, 'v0', 'v1');
+            assert.equal(weldOut.target, 'v0', 'splineWeldVertices returns target');
+            assert.equal(Object.keys(weldOut.data.segments).length, 2, 'splineWeldVertices splits curved lobe into 2 spans');
+            assert.equal(core.splineValidate(weldOut.data).ok, true, 'splineWeldVertices output is valid');
+
+            const chainCage = {
+                version: 2, approximation: { angle: 10 }, next: 20,
+                vertices: { v0: [0,0,0], v1: [10,0,0], v2: [20,0,0] },
+                segments: {
+                    s0: { id: 's0', a: 'v0', b: 'v1', ha: [0,0,0], hb: [0,0,0], sequence: 'q0' },
+                    s1: { id: 's1', a: 'v1', b: 'v2', ha: [0,0,0], hb: [0,0,0], sequence: 'q1' },
+                },
+                sequences: [
+                    { id: 'q0', segments: ['s0'], closed: false, first: 'v0' },
+                    { id: 'q1', segments: ['s1'], closed: false, first: 'v1' },
+                ],
+                freeHandles: {},
+            };
+            const seqOut = core.splineSetSegmentsAsSequence(chainCage, ['s0', 's1']);
+            assert.equal(seqOut.ok, true, 'splineSetSegmentsAsSequence joins sequential segments');
+            assert.equal(seqOut.data.sequences.length, 1, 'splineSetSegmentsAsSequence merges into 1 sequence');
+
+            // Verify browserCore stats incremented
+            browserCore.earcut2D([0,0, 10,0, 10,10, 0,10]);
+            browserCore.sourceAccuracyFastPatch(cubeCage3a2, cubeRes3a2, edgeMap3a2, edgeSub3a2, 'cad', null, null, null);
+            browserCore.splineValidate(sq3a2);
+            const bStats = browserCore.diagnostics().stats;
+            assert.ok(bStats.surfaceBuilds > 0 && bStats.sourceAccuracies > 0 && bStats.splineAuthorOps > 0,
+                'browserCore Phase 3a-2 stats incremented');
+            const wasmMs3a2 = performance.now() - t0;
+            results.push({ name: 'Phase 3a-2 Spline/Surface/Acc', jsMs: wasmMs3a2, wasmMs: wasmMs3a2 });
+        }
+
         const memImg8 = new Uint8Array(8 * 8 * 4).fill(200);
         const memCubeCage = core.paramSolidCage('cube', { 'size x': 20, 'size y': 20, 'size z': 20 }, false).data;
+        const memCubeRes = core.resolveCage(memCubeCage);
+        const memCubeEdgeMap = new Map(Object.keys(memCubeCage.segments).map((id, i) => [id, i]));
+        const memCubeSubdivs = new Uint32Array(memCubeEdgeMap.size).fill(1);
+        const memOctEdges = [
+            [[50,0,0], [50,27.6142375,0], [27.6142375,50,0], [0,50,0]],
+            [[0,50,0], [0,50,27.6142375], [0,27.6142375,50], [0,0,50]],
+            [[0,0,50], [27.6142375,0,50], [50,0,27.6142375], [50,0,0]],
+        ];
         const memSqIds = Object.keys(memPlanarSq.segments);
         const memProj = { frame: [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1], cx: 0, cy: 0, pixels: 1, ortho: true, near: 0.01, far: 100 };
         const runAllOnce = () => {
@@ -2850,6 +3006,26 @@ async function main() {
                 core.splineOutlineFree(ocP);
                 core.surfaceDistribute(box.positions, box.indices, 12, 7);
                 core.surfaceRecognize(box.positions, box.indices, {});
+            }
+            {
+                core.earcut2D([0,0, 20,0, 20,20, 0,20, 5,5, 5,15, 15,15, 15,5], [4]);
+                const mp = core.surfacePatchCreate(memOctEdges, {});
+                core.surfacePatchEval(mp.handle, 0.3, 0.3);
+                core.surfacePatchDiff(mp.handle, 0.3, 0.3);
+                core.surfacePatchTransverse(mp.handle, 0, 0.5);
+                core.surfacePatchEnclosure(mp.handle);
+                core.surfacePatchFree(mp.handle);
+                const mb = core.surfaceBuilderCell({ edges: memOctEdges, angleMax: 10, probes: 64 }, {});
+                core.surfacePatchFree(mb.patchHandle);
+                core.buildSplineCell(memCubeCage, memCubeRes.fills[0], 10);
+                core.buildSplineSurface(memCubeCage, { angle: 10 });
+                core.sourceAccuracyFastPatch(memCubeCage, memCubeRes, memCubeEdgeMap, memCubeSubdivs, 'cad', null, null, null);
+                core.splineDeleteElements(memPlanarSq, { vertices: [Object.keys(memPlanarSq.vertices)[0]], segments: [] });
+                core.splineWeldVertices(memPlanarSq, Object.keys(memPlanarSq.vertices)[0], Object.keys(memPlanarSq.vertices)[1]);
+                core.splineSetSoft(memPlanarSq, Object.keys(memPlanarSq.vertices), true, null);
+                core.splineSetSegmentsAsSequence(memPlanarSq, Object.keys(memPlanarSq.segments));
+                core.splineResolveTopology(memPlanarSq);
+                core.splineValidate(memPlanarSq);
             }
         };
         for (let i = 0; i < 5; i++) runAllOnce();
