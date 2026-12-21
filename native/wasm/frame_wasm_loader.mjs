@@ -1835,7 +1835,7 @@ export async function loadFrameWasm(wasmSource) {
         },
 
         splinePrimitive(type, params = {}, applyOffset = false) {
-            const kindMap = { square: 1, circle: 2, polyhedron: 3, helix: 4, gear: 5, pulley: 6 };
+            const kindMap = { square: 1, circle: 2, polyhedron: 3, helix: 4, gear: 5, pulley: 6, text: 7 };
             const kind = kindMap[type] || 0;
             if (!kind) throw new Error('Unsupported spline primitive type: ' + type);
             const p = params || {};
@@ -1850,7 +1850,7 @@ export async function loadFrameWasm(wasmSource) {
                 : 10;
             const approx = Math.max(1, Math.min(180, Math.round(rawApprox)));
             const arr = new Float64Array(11);
-            arr[0] = n('w', 'side 1');
+            arr[0] = type === 'text' ? n('textHeight', 'text height') : n('w', 'side 1');
             arr[1] = n('h', 'side 2');
             arr[2] = n('diameter');
             arr[3] = n('faces');
@@ -1861,7 +1861,7 @@ export async function loadFrameWasm(wasmSource) {
             arr[8] = n('teeth');
             arr[9] = n('module');
             arr[10] = n('boreDiameter', 'bore diameter');
-            const profStr = String(p.profile || 'GT2');
+            const profStr = type === 'text' ? String(p.text ?? 'Text') : String(p.profile || 'GT2');
             const profBytes = textEncoder.encode(profStr);
             const pArr = allocBytes(arr);
             const pProf = profBytes.length ? allocBytes(profBytes) : 0;
@@ -1875,6 +1875,69 @@ export async function loadFrameWasm(wasmSource) {
                 ex.frame_wasm_free(pArr);
             }
             return unpackSpr1(bytes);
+        },
+
+        splineFontControlBytes() {
+            const h = ex.frame_wasm_spline_font_control_bytes();
+            if (!h) throw new Error(lastError());
+            return takeBytesHandle(h);
+        },
+
+        hardwareCatalogue() {
+            const h = ex.frame_wasm_hardware_catalog_json();
+            if (!h) throw new Error(lastError());
+            const bytes = takeBytesHandle(h);
+            return JSON.parse(textDecoder.decode(bytes));
+        },
+
+        hardwareAutoName(type, params = {}) {
+            const kindMap = { nut: 6, washer: 7, bolt: 8 };
+            const kind = kindMap[type] || 0;
+            if (!kind) return null;
+            const typeBytes = textEncoder.encode(String(params.type || ''));
+            const sizeBytes = textEncoder.encode(String(params.size || ''));
+            const pType = typeBytes.length ? allocBytes(typeBytes) : 0;
+            const pSize = sizeBytes.length ? allocBytes(sizeBytes) : 0;
+            try {
+                const h = ex.frame_wasm_hardware_auto_name(kind, pType, typeBytes.length, pSize, sizeBytes.length, Number(params.length) || 0);
+                if (!h) throw new Error(lastError());
+                return textDecoder.decode(takeBytesHandle(h));
+            } finally {
+                if (pSize) ex.frame_wasm_free(pSize);
+                if (pType) ex.frame_wasm_free(pType);
+            }
+        },
+
+        affineTransform(positions, matrix, doubles = true, destination = null, destinationOffset = 0) {
+            const chunk = 98304;
+            const pMat = allocBytes(Float64Array.from(matrix));
+            const pIn = ex.frame_wasm_alloc(chunk * 4);
+            const pOut = ex.frame_wasm_alloc(chunk * (doubles ? 8 : 4));
+            if (!pIn || !pOut) {
+                if (pOut) ex.frame_wasm_free(pOut);
+                if (pIn) ex.frame_wasm_free(pIn);
+                ex.frame_wasm_free(pMat);
+                throw new Error('WASM OOM');
+            }
+            const result = destination || (doubles ? new Float64Array(positions.length) : new Float32Array(positions.length));
+            try {
+                for (let at = 0; at < positions.length; at += chunk) {
+                    const count = Math.min(chunk, positions.length - at);
+                    new Float32Array(mem.buffer, pIn, count).set(positions.subarray(at, at + count));
+                    if (!ex.frame_wasm_affine_transform(pIn, pOut, (count / 3) >>> 0, pMat, doubles ? 1 : 0)) {
+                        throw new Error(lastError());
+                    }
+                    result.set(
+                        doubles ? new Float64Array(mem.buffer, pOut, count) : new Float32Array(mem.buffer, pOut, count),
+                        destinationOffset + at
+                    );
+                }
+            } finally {
+                ex.frame_wasm_free(pOut);
+                ex.frame_wasm_free(pIn);
+                ex.frame_wasm_free(pMat);
+            }
+            return result;
         },
 
         paramSolidCage(type, params = {}, applyOffset = false) {

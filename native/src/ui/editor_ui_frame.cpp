@@ -422,13 +422,10 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         if (act == kActStockCarPresetCyc) {
             const auto* sap = scene.stockAssetParams(ent);
             if (!sap || sap->kind != "car") return false;
-            static constexpr const char* kCarPresets[10] = {
-                "red", "gold", "blue", "silver", "graphite",
-                "green", "white", "violet", "beige", "black"
-            };
-            outCount = 10;
-            for (i32 i = 0; i < 10; ++i) {
-                if (sap->preset == kCarPresets[i]) { outIdx = i; break; }
+            const auto presets = parametric::carPaintPresets();
+            outCount = static_cast<i32>(presets.size());
+            for (i32 i = 0; i < outCount; ++i) {
+                if (sap->preset == presets[static_cast<size_t>(i)].name) { outIdx = i; break; }
             }
             return true;
         }
@@ -522,11 +519,11 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     scene.setParamSolidDesc(tgt, next, perItemUndo);
                 }
             } else if (act == kActStockCarPresetCyc) {
-                static constexpr const char* kCarPresets[10] = {
-                    "red", "gold", "blue", "silver", "graphite",
-                    "green", "white", "violet", "beige", "black"
-                };
-                scene.applyStockCarColorPreset(tgt, kCarPresets[std::clamp(idx, 0, 9)], perItemUndo);
+                const auto presets = parametric::carPaintPresets();
+                if (!presets.empty()) {
+                    const size_t clamped = static_cast<size_t>(std::clamp(idx, 0, static_cast<i32>(presets.size()) - 1));
+                    scene.applyStockCarColorPreset(tgt, presets[clamped].name, perItemUndo);
+                }
             }
         }
         if (useSnapUndo) {
@@ -8201,15 +8198,13 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     if (suppressNextEnumClick_) {
                         suppressNextEnumClick_ = false;
                     } else if (const auto* sap = scene.stockAssetParams(sel); sap && sap->kind == "car") {
-                        static constexpr const char* kCarPresets[10] = {
-                            "red", "gold", "blue", "silver", "graphite",
-                            "green", "white", "violet", "beige", "black"
-                        };
+                        const auto presets = parametric::carPaintPresets();
+                        const i32 count = static_cast<i32>(presets.size());
                         i32 idx = 0;
-                        for (i32 i = 0; i < 10; ++i) {
-                            if (sap->preset == kCarPresets[i]) { idx = (i + 1) % 10; break; }
+                        for (i32 i = 0; i < count; ++i) {
+                            if (sap->preset == presets[static_cast<size_t>(i)].name) { idx = (i + 1) % count; break; }
                         }
-                        applyEnumIndex(kActStockCarPresetCyc, sel, idx, true);
+                        if (count > 0) applyEnumIndex(kActStockCarPresetCyc, sel, idx, true);
                     }
                 } else if (actClicked >= kActStockCarPresetBase && actClicked < kActStockCarPresetBase + 10u) {
                     applyEnumIndex(kActStockCarPresetCyc, sel, static_cast<i32>(actClicked - kActStockCarPresetBase), true);

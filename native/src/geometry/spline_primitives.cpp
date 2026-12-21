@@ -1,15 +1,18 @@
 #include "geometry/spline_primitives.hpp"
 
 #include "core/math.hpp"
+#include "geometry/frame_font_data.hpp"
 #include "geometry/spline_sampling.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstring>
 #include <limits>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace frame::spline_primitives {
@@ -337,7 +340,194 @@ PulleySpec lookupPulley(std::string_view name) {
     return {2.0, 0.254, kGt2Pts, std::size(kGt2Pts)};
 }
 
+struct FontContourVertex {
+    Vec3d point{};
+    Vec3d ha{};
+    Vec3d hb{};
+    bool  soft = false;
+};
+
+struct FontGlyph {
+    u32 codepoint = 0;
+    f64 advance = 0.0;
+    std::vector<u32> contourIndices;
+};
+
+struct EmbeddedFontCache {
+    std::vector<std::vector<FontContourVertex>> contours;
+    std::vector<u32>                            codepointOrder;
+    std::unordered_map<u32, FontGlyph>          glyphs;
+
+    EmbeddedFontCache() {
+        namespace ef = frame::parametric::embedded_font;
+        auto readUint = [](const u8* bytes, size_t len, size_t& at) -> u32 {
+            u32 value = 0;
+            u32 shift = 0;
+            for (int k = 0; k < 5 && at < len; ++k) {
+                const u8 b = bytes[at++];
+                value |= static_cast<u32>(b & 0x7Fu) << shift;
+                if ((b & 0x80u) == 0u) break;
+                shift += 7u;
+            }
+            return value;
+        };
+        auto readNum = [&](const u8* bytes, size_t len, size_t& at) -> f64 {
+            const u32 idx = readUint(bytes, len, at);
+            return idx < ef::kNumberCount ? static_cast<f64>(ef::kNumbers[idx]) : 0.0;
+        };
+
+        contours.resize(ef::kContourCount);
+        size_t atC = 0;
+        const size_t cLen = sizeof(ef::kContours);
+        for (u32 i = 0; i < ef::kContourCount && atC < cLen; ++i) {
+            const u32 count = readUint(ef::kContours, cLen, atC);
+            auto& ctr = contours[i];
+            ctr.resize(count);
+            for (u32 j = 0; j < count && atC < cLen; ++j) {
+                const f64 px = readNum(ef::kContours, cLen, atC);
+                const f64 py = readNum(ef::kContours, cLen, atC);
+                const u32 fl = readUint(ef::kContours, cLen, atC);
+                ctr[j].point = {px, py, 0.0};
+                ctr[j].soft  = (fl & 1u) != 0u;
+                if (fl & 2u) {
+                    const f64 hax = readNum(ef::kContours, cLen, atC);
+                    const f64 hay = readNum(ef::kContours, cLen, atC);
+                    ctr[j].ha = {hax, hay, 0.0};
+                }
+                if (fl & 4u) {
+                    const f64 hbx = readNum(ef::kContours, cLen, atC);
+                    const f64 hby = readNum(ef::kContours, cLen, atC);
+                    ctr[j].hb = {hbx, hby, 0.0};
+                }
+            }
+        }
+
+        glyphs.reserve(ef::kCharacterCount * 2u);
+        codepointOrder.reserve(ef::kCharacterCount);
+        size_t atCh = 0;
+        const size_t chLen = sizeof(ef::kCharacters);
+        for (u32 i = 0; i < ef::kCharacterCount && atCh < chLen; ++i) {
+            const u32 cp      = readUint(ef::kCharacters, chLen, atCh);
+            const f64 advance = readNum(ef::kCharacters, chLen, atCh);
+            const u32 pCount  = readUint(ef::kCharacters, chLen, atCh);
+            FontGlyph g{};
+            g.codepoint = cp;
+            g.advance   = advance;
+            g.contourIndices.reserve(pCount);
+            for (u32 k = 0; k < pCount && atCh < chLen; ++k) {
+                const u32 ci = readUint(ef::kCharacters, chLen, atCh);
+                if (ci < contours.size()) g.contourIndices.push_back(ci);
+            }
+            codepointOrder.push_back(cp);
+            glyphs.emplace(cp, std::move(g));
+        }
+    }
+};
+
+const EmbeddedFontCache& embeddedFont() {
+    static const EmbeddedFontCache kFont{};
+    return kFont;
+}
+
+std::vector<u32> decodeUtf8Codepoints(std::string_view s) {
+    std::vector<u32> out;
+    out.reserve(s.size());
+    size_t i = 0;
+    while (i < s.size()) {
+        const u8 b0 = static_cast<u8>(s[i]);
+        if (b0 < 0x80u) {
+            out.push_back(b0);
+            ++i;
+        } else if ((b0 & 0xE0u) == 0xC0u && i + 1 < s.size()) {
+            const u32 cp = ((b0 & 0x1Fu) << 6) | (static_cast<u8>(s[i + 1]) & 0x3Fu);
+            out.push_back(cp);
+            i += 2;
+        } else if ((b0 & 0xF0u) == 0xE0u && i + 2 < s.size()) {
+            const u32 cp = ((b0 & 0x0Fu) << 12) |
+                           ((static_cast<u8>(s[i + 1]) & 0x3Fu) << 6) |
+                           (static_cast<u8>(s[i + 2]) & 0x3Fu);
+            out.push_back(cp);
+            i += 3;
+        } else if ((b0 & 0xF8u) == 0xF0u && i + 3 < s.size()) {
+            const u32 cp = ((b0 & 0x07u) << 18) |
+                           ((static_cast<u8>(s[i + 1]) & 0x3Fu) << 12) |
+                           ((static_cast<u8>(s[i + 2]) & 0x3Fu) << 6) |
+                           (static_cast<u8>(s[i + 3]) & 0x3Fu);
+            out.push_back(cp);
+            i += 4;
+        } else {
+            out.push_back(static_cast<u32>('?'));
+            ++i;
+        }
+    }
+    return out;
+}
+
 } // namespace
+
+EmbeddedFontInfo embeddedFontInfo() {
+    namespace ef = frame::parametric::embedded_font;
+    return EmbeddedFontInfo{
+        ef::kCharacterCount,
+        ef::kContourCount,
+        ef::kNumberCount,
+        ef::kLineHeight,
+        ef::kBaseline,
+    };
+}
+
+std::vector<u8> serializeEmbeddedFontControlBytes() {
+    const auto& font = embeddedFont();
+    std::vector<u8> out;
+    out.reserve(400000u);
+    auto appendLeU32 = [&](u32 v) {
+        u8 b[4];
+        std::memcpy(b, &v, 4);
+        out.insert(out.end(), b, b + 4);
+    };
+    auto appendLeF64 = [&](f64 v) {
+        u8 b[8];
+        std::memcpy(b, &v, 8);
+        out.insert(out.end(), b, b + 8);
+    };
+    // Exact canonical JS object iteration order: integer-indexed properties (none) then insertion order (codepointOrder)
+    // Wait: JS Object.entries(splines) orders array-index keys ("0".."9") numerically first, then remaining in insertion order!
+    std::vector<u32> orderedCps;
+    orderedCps.reserve(font.codepointOrder.size());
+    std::vector<u32> digitCps;
+    std::vector<u32> otherCps;
+    for (u32 cp : font.codepointOrder) {
+        if (cp >= static_cast<u32>('0') && cp <= static_cast<u32>('9')) digitCps.push_back(cp);
+        else otherCps.push_back(cp);
+    }
+    std::sort(digitCps.begin(), digitCps.end());
+    orderedCps.insert(orderedCps.end(), digitCps.begin(), digitCps.end());
+    orderedCps.insert(orderedCps.end(), otherCps.begin(), otherCps.end());
+
+    for (u32 cp : orderedCps) {
+        const auto& g = font.glyphs.at(cp);
+        appendLeU32(cp);
+        appendLeF64(g.advance);
+        appendLeU32(static_cast<u32>(g.contourIndices.size()));
+        for (u32 ci : g.contourIndices) {
+            const auto& ctr = font.contours[ci];
+            appendLeU32(static_cast<u32>(ctr.size()));
+            for (const auto& edge : ctr) {
+                appendLeF64(edge.point.x);
+                appendLeF64(edge.point.y);
+                appendLeF64(edge.point.z);
+                appendLeF64(edge.ha.x);
+                appendLeF64(edge.ha.y);
+                appendLeF64(edge.ha.z);
+                appendLeF64(edge.hb.x);
+                appendLeF64(edge.hb.y);
+                appendLeF64(edge.hb.z);
+                out.push_back(edge.soft ? 1u : 0u);
+            }
+        }
+    }
+    return out;
+}
 
 bool buildProfilePrimitive(ProfileKind kind,
                            const ProfileParams& params,
@@ -655,6 +845,126 @@ bool buildProfilePrimitive(ProfileKind kind,
         for (const auto& pt : sym) maxDepth = std::max(maxDepth, pt.y);
         const f64 rootR = std::max(0.01, uRad - maxDepth);
         addBoreLoop(cb, std::min(std::max(0.0, numOrZero(params.boreDiameter)), 1.98 * rootR));
+        break;
+    }
+
+    case ProfileKind::Text: {
+        // Exact unified Droid Sans cubic Bezier spline layout (matches index.html cachedText 1:1).
+        namespace ef = frame::parametric::embedded_font;
+        const auto& font = embeddedFont();
+        auto findGlyph = [&](u32 cp) -> const FontGlyph* {
+            if (auto it = font.glyphs.find(cp); it != font.glyphs.end()) return &it->second;
+            if (auto it = font.glyphs.find(static_cast<u32>('?')); it != font.glyphs.end()) return &it->second;
+            return nullptr;
+        };
+
+        // Split UTF-8 text on '\n' exactly like JS String.split('\n')
+        std::vector<std::string_view> lines;
+        {
+            std::string_view sv(params.text);
+            size_t start = 0;
+            while (true) {
+                const size_t nl = sv.find('\n', start);
+                if (nl == std::string_view::npos) {
+                    lines.push_back(sv.substr(start));
+                    break;
+                }
+                lines.push_back(sv.substr(start, nl - start));
+                start = nl + 1u;
+            }
+        }
+
+        const f64 lineHeight = ef::kLineHeight;
+        for (size_t lineIdx = 0; lineIdx < lines.size(); ++lineIdx) {
+            const std::vector<u32> cps = decodeUtf8Codepoints(lines[lineIdx]);
+            f64 width = 0.0;
+            for (u32 cp : cps) {
+                if (const FontGlyph* g = findGlyph(cp)) width += g->advance;
+            }
+            f64 x = -width * 0.5;
+            const f64 y = (0.5 * static_cast<f64>(lines.size() - 1u) - static_cast<f64>(lineIdx)) * lineHeight;
+            for (u32 cp : cps) {
+                const FontGlyph* g = findGlyph(cp);
+                if (!g) continue;
+                const f64 advance = g->advance;
+                const f64 dx = x + advance * 0.5;
+                for (u32 ci : g->contourIndices) {
+                    const auto& ctr = font.contours[ci];
+                    if (ctr.empty()) continue;
+                    const u32 seq = cb.addSeq(true);
+                    std::vector<u32> ids(ctr.size(), kInvalidU32);
+                    for (size_t i = 0; i < ctr.size(); ++i) {
+                        const size_t nxt = (i + 1u) % ctr.size();
+                        if (ids[i] == kInvalidU32) {
+                            const Vec3d& p = ctr[i].point;
+                            ids[i] = cb.addVertex({p.x + dx, p.y + y, p.z});
+                        }
+                        if (ids[nxt] == kInvalidU32) {
+                            const Vec3d& p = ctr[nxt].point;
+                            ids[nxt] = cb.addVertex({p.x + dx, p.y + y, p.z});
+                        }
+                        cb.addSegment(seq, ids[i], ids[nxt], ctr[i].ha, ctr[i].hb, ctr[i].soft);
+                    }
+                }
+                x += advance;
+            }
+        }
+
+        // Shift Text spline so its exact cubic bounding-box bottom-left corner is at (0, 0).
+        f64 minX = std::numeric_limits<f64>::infinity();
+        f64 minY = std::numeric_limits<f64>::infinity();
+        for (const auto& s : cb.out.cage.segments) {
+            const Vec3d p0 = cb.out.cage.vertices[s.a].pos;
+            const Vec3d p3 = cb.out.cage.vertices[s.b].pos;
+            const Vec3d p1 = p0 + s.ha;
+            const Vec3d p2 = p3 + s.hb;
+            for (int k = 0; k < 2; ++k) {
+                const f64 a = (k == 0) ? p0.x : p0.y;
+                const f64 b = (k == 0) ? p1.x : p1.y;
+                const f64 c = (k == 0) ? p2.x : p2.y;
+                const f64 e = (k == 0) ? p3.x : p3.y;
+                const f64 A = -a + 3.0 * b - 3.0 * c + e;
+                const f64 B = 2.0 * (a - 2.0 * b + c);
+                const f64 C = b - a;
+                f64 ts[4] = {0.0, 1.0, -1.0, -1.0};
+                int nt = 2;
+                if (std::abs(A) < 1e-15) {
+                    if (std::abs(B) > 1e-15) ts[nt++] = -C / B;
+                } else {
+                    const f64 D = B * B - 4.0 * A * C;
+                    if (D >= 0.0) {
+                        const f64 sq = std::sqrt(D);
+                        ts[nt++] = (-B - sq) / (2.0 * A);
+                        ts[nt++] = (-B + sq) / (2.0 * A);
+                    }
+                }
+                for (int ti = 0; ti < nt; ++ti) {
+                    const f64 t = ts[ti];
+                    if (t >= 0.0 && t <= 1.0) {
+                        const f64 u = 1.0 - t;
+                        const f64 val = u * u * u * a + 3.0 * u * u * t * b + 3.0 * u * t * t * c + t * t * t * e;
+                        if (k == 0) minX = std::min(minX, val);
+                        else        minY = std::min(minY, val);
+                    }
+                }
+            }
+        }
+        if (std::isfinite(minX) && std::isfinite(minY)) {
+            for (auto& v : cb.out.cage.vertices) {
+                v.pos.x = cleanZero(v.pos.x - minX);
+                v.pos.y = cleanZero(v.pos.y - minY);
+            }
+        }
+        if (std::isfinite(params.textHeight) && params.textHeight > 0.0 && params.textHeight != 100.0) {
+            const f64 ts = params.textHeight / 100.0;
+            for (auto& v : cb.out.cage.vertices) {
+                v.pos = {cleanZero(v.pos.x * ts), cleanZero(v.pos.y * ts), cleanZero(v.pos.z * ts)};
+            }
+            for (auto& s : cb.out.cage.segments) {
+                s.ha = {cleanZero(s.ha.x * ts), cleanZero(s.ha.y * ts), cleanZero(s.ha.z * ts)};
+                s.hb = {cleanZero(s.hb.x * ts), cleanZero(s.hb.y * ts), cleanZero(s.hb.z * ts)};
+            }
+        }
         break;
     }
 

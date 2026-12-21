@@ -14697,6 +14697,106 @@ static void testSharedPwaCore(JobSystem& jobs) {
             CHECK(c1 == fId && c2 == fId && c2 != bId,
                   "ClickStackPicker(allowCycle=false) deterministically picks front object without alternating behind");
         }
+
+        // 7. Phase 1 single-codebase: unified Text spline primitive, DIN/ISO JSON catalogue, Car paint presets & single-node StockAsset
+        {
+            const auto fontInfo = spline_primitives::embeddedFontInfo();
+            CHECK(fontInfo.characterCount == 591u && fontInfo.lineHeight > 0.0, "Embedded spline font exposes 591 glyphs");
+            const std::vector<u8> ctrlBytes = spline_primitives::serializeEmbeddedFontControlBytes();
+            CHECK(ctrlBytes.size() > 100000u,
+                  "serializeEmbeddedFontControlBytes serializes all embedded glyph control points");
+
+            spline_primitives::ProfileParams tp{};
+            tp.text       = "Frame\n\xD0\xA2\xD0\xB5\xD0\xBA\xD1\x81\xD1\x82 42";
+            tp.textHeight = 28.0;
+            SplineCageData txtCage{};
+            CHECK(spline_primitives::buildProfilePrimitive(spline_primitives::ProfileKind::Text, tp, txtCage) &&
+                  txtCage.vertices.size() > 100u && txtCage.sequences.size() > 10u,
+                  "Unified spline_primitives::buildProfilePrimitive(Text) builds multiline Cyrillic+Latin cage");
+
+            const auto presets = parametric::carPaintPresets();
+            CHECK(presets.size() == 10u && std::string_view(presets[0].name) == "red" && std::string_view(presets[2].name) == "blue",
+                  "parametric::carPaintPresets exposes canonical 10-entry table");
+            const std::string catJson = parametric::hardwareCatalogueJson();
+            CHECK(catJson.find("\"DIN 912\"") != std::string::npos &&
+                  catJson.find("\"T-slot slide\"") != std::string::npos &&
+                  catJson.find("\"carPaintPresets\"") != std::string::npos,
+                  "parametric::hardwareCatalogueJson serializes DIN/ISO hardware & car presets");
+
+            // Single-node StockAsset Car & Human + Paint/Seams preset switching + Undo/Redo
+            SceneStore stSc;
+            std::vector<CanonicalMesh> stMeshes;
+            stSc.ensureDefaultMaterial();
+            StockAssetParams carSap{};
+            carSap.kind = "car";
+            carSap.preset = "blue";
+            hash::LoadedStockAsset loadedCar{};
+            std::string stockErr;
+            if (hash::loadStockAssetCombinedMesh(carSap, stSc, loadedCar, &stockErr, 0.001)) {
+                CHECK(!loadedCar.mesh.indices.empty() && !loadedCar.materialTags.empty() && !loadedCar.librarySlots.empty() &&
+                      loadedCar.hasAuthoredCarPaint && loadedCar.hasAuthoredCarSeams,
+                      "loadStockAssetCombinedMesh loads single-node Car with tags, slots, and authored Paint+Seams finish");
+                carSap.librarySlots        = loadedCar.librarySlots;
+                carSap.hasAuthoredCarPaint = loadedCar.hasAuthoredCarPaint;
+                carSap.authoredPaintHsl    = loadedCar.authoredPaintHsl;
+                carSap.hasAuthoredCarSeams = loadedCar.hasAuthoredCarSeams;
+                carSap.authoredSeamsHsl    = loadedCar.authoredSeamsHsl;
+
+                const u32 carMi = static_cast<u32>(stMeshes.size());
+                stMeshes.push_back(std::move(loadedCar.mesh));
+                stSc.setCanonicalMeshesRef(&stMeshes);
+
+                EntityCreateDesc cd{};
+                cd.name             = "Car";
+                cd.kind             = EntityKind::StockAsset;
+                cd.meshIndex        = carMi;
+                cd.localSphere      = stMeshes[carMi].sphere;
+                cd.materialId       = loadedCar.baseMaterialId;
+                cd.stockAssetParams = carSap;
+                const EntityId carId = stSc.createEntity(cd);
+                stSc.setMaterialTags(carId, loadedCar.materialTags);
+                CHECK(stSc.count() == 1u && stSc.childrenOf(carId).empty(),
+                      "Single-node StockAsset Car has 0 wrapper child entities");
+
+                u32 paintMid = kInvalidU32, seamsMid = kInvalidU32;
+                for (const auto& tag : *stSc.materialTags(carId)) {
+                    if (tag.materialId >= stSc.materials().size()) continue;
+                    std::string nm = stSc.materials()[tag.materialId].name;
+                    for (char& c : nm) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                    if (nm == "seams") seamsMid = tag.materialId;
+                    else if (nm.find("paint") != std::string::npos) paintMid = tag.materialId;
+                }
+                CHECK(paintMid != kInvalidU32 && seamsMid != kInvalidU32,
+                      "Single-node StockAsset Car exposes both Paint and Seams material tags");
+                if (paintMid != kInvalidU32 && seamsMid != kInvalidU32) {
+                    const f64 origPaintL = stSc.materials()[paintMid].l;
+                    const f64 origSeamsL = stSc.materials()[seamsMid].l;
+                    CHECK(stSc.applyStockCarColorPreset(carId, "red", true),
+                          "applyStockCarColorPreset(red) succeeds on single-node StockAsset Car");
+                    const f64 expectedSeamsL = 44.0 * (origSeamsL / std::max(origPaintL, 1e-4));
+                    CHECK(std::abs(stSc.materials()[paintMid].h - 10.0) < 1e-3 &&
+                          std::abs(stSc.materials()[paintMid].s - 33.0) < 1e-3 &&
+                          std::abs(stSc.materials()[paintMid].l - 44.0) < 1e-3 &&
+                          std::abs(stSc.materials()[seamsMid].h - 10.0) < 1e-3 &&
+                          std::abs(stSc.materials()[seamsMid].s - 33.0) < 1e-3 &&
+                          std::abs(stSc.materials()[seamsMid].l - expectedSeamsL) < 1e-2,
+                          "Car paint preset updates BOTH Paint and Seams with proportional luminance");
+
+                    CHECK(stSc.applyStockCarColorPreset(carId, "blue", true),
+                          "applyStockCarColorPreset(blue) restores authored finish");
+                    CHECK(std::abs(stSc.materials()[paintMid].l - origPaintL) < 1e-3 &&
+                          std::abs(stSc.materials()[seamsMid].l - origSeamsL) < 1e-3,
+                          "Car preset 'blue' restores exact authored Paint and Seams HSL");
+
+                    CHECK(stSc.undo() && std::abs(stSc.materials()[paintMid].h - 10.0) < 1e-3 &&
+                          std::abs(stSc.materials()[seamsMid].h - 10.0) < 1e-3,
+                          "1 Undo restores both Car Paint and Seams to red");
+                    CHECK(stSc.redo() && std::abs(stSc.materials()[paintMid].l - origPaintL) < 1e-3 &&
+                          std::abs(stSc.materials()[seamsMid].l - origSeamsL) < 1e-3,
+                          "1 Redo reapplies both Car Paint and Seams to authored blue");
+                }
+            }
+        }
     }
 
 }

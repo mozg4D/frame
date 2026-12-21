@@ -1255,91 +1255,175 @@ void SceneStore::setStockAssetParams(EntityId id, const StockAssetParams& p, boo
 
 bool SceneStore::applyStockCarColorPreset(EntityId id, const std::string& presetName, bool recordUndo) {
     if (!isAlive(id)) return false;
-    struct CarPresetHsl { const char* name; f32 h, s, l; };
-    // Exact index.html carPaintPresets table!
-    static constexpr CarPresetHsl kPresets[] = {
-        {"red",      10.0f,  33.0f, 44.0f},
-        {"gold",     52.0f, 100.0f, 37.0f},
-        {"blue",    217.0f,  40.0f, 42.0f},
-        {"silver",    0.0f,   0.0f, 50.0f},
-        {"graphite",  0.0f,   0.0f, 25.0f},
-        {"green",    82.0f, 100.0f, 22.0f},
-        {"white",     0.0f,   0.0f, 91.0f},
-        {"violet",  250.0f,  50.0f, 40.0f},
-        {"beige",    40.0f,  30.0f, 60.0f},
-        {"black",     0.0f,   0.0f,  8.0f},
-    };
-    const CarPresetHsl* found = nullptr;
-    for (const auto& pr : kPresets) {
+    const auto presets = parametric::carPaintPresets();
+    const parametric::CarPaintPreset* found = nullptr;
+    for (const auto& pr : presets) {
         if (presetName == pr.name) { found = &pr; break; }
     }
     if (!found) return false;
 
-    // Find paint material used by subtree (name containing "paint"/"body"/"car", else first opaque non-default material)
-    u32 paintMatId = kInvalidU32;
+    // Locate BOTH body Paint and Seams materials across single-node materialTags, librarySlots,
+    // mesh materialPalette, and legacy child-hierarchy subtrees (matching index.html rememberCarFinish).
+    u32 paintMatId    = kInvalidU32;
+    u32 seamsMatId    = kInvalidU32;
     u32 fallbackMatId = kInvalidU32;
-    const auto sub = subtreeOf(id);
-    for (EntityId eid : sub) {
-        const u32 mid = effectiveMaterialId(eid);
-        if (mid == kInvalidU32 || mid >= materials_.size()) continue;
+    auto considerMat = [&](u32 mid) {
+        if (mid == kInvalidU32 || mid >= materials_.size()) return;
         std::string lower = materials_[mid].name;
         for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (lower == "seams") {
+            if (seamsMatId == kInvalidU32) seamsMatId = mid;
+            return;
+        }
         if (lower.find("paint") != std::string::npos || lower.find("body") != std::string::npos ||
             lower.find("lacquer") != std::string::npos || lower.find("coat") != std::string::npos) {
-            paintMatId = mid;
-            break;
+            if (paintMatId == kInvalidU32) paintMatId = mid;
+            return;
         }
         if (fallbackMatId == kInvalidU32 && materials_[mid].opac < 10.0 && mid > 0) {
             fallbackMatId = mid;
         }
+    };
+
+    if (const auto* tags = materialTags(id)) {
+        for (const auto& tag : *tags) considerMat(tag.materialId);
+    }
+    StockAssetParams sp = stockAssetParams_.contains(id.raw) ? stockAssetParams_[id.raw] : StockAssetParams{};
+    for (const auto& sl : sp.librarySlots) {
+        if (auto mug = Guid128::fromHex(sl.materialUid)) {
+            if (auto it = materialGuidMap_.find(*mug); it != materialGuidMap_.end()) {
+                considerMat(it->second);
+            }
+        }
+    }
+    const u32 slot = handles_.toDense(id);
+    if (canonicalMeshesMut_ && meshIndices_[slot] < canonicalMeshesMut_->size()) {
+        for (u32 mid : (*canonicalMeshesMut_)[meshIndices_[slot]].materialPalette) considerMat(mid);
+    }
+    for (EntityId eid : subtreeOf(id)) {
+        considerMat(effectiveMaterialId(eid));
+        if (const auto* subTags = materialTags(eid)) {
+            for (const auto& tag : *subTags) considerMat(tag.materialId);
+        }
     }
     if (paintMatId == kInvalidU32) paintMatId = fallbackMatId;
 
-    StockAssetParams sp = stockAssetParams_.contains(id.raw) ? stockAssetParams_[id.raw] : StockAssetParams{};
     const StockAssetParams beforeSp = sp;
+    if (!sp.hasAuthoredCarPaint && paintMatId != kInvalidU32 && paintMatId < materials_.size()) {
+        if (sp.preset.empty() || sp.preset == "blue") {
+            sp.authoredPaintHsl = {
+                static_cast<f32>(materials_[paintMatId].h),
+                static_cast<f32>(materials_[paintMatId].s),
+                static_cast<f32>(materials_[paintMatId].l),
+            };
+        }
+        sp.hasAuthoredCarPaint = true;
+    }
+    if (!sp.hasAuthoredCarSeams && seamsMatId != kInvalidU32 && seamsMatId < materials_.size()) {
+        if (sp.preset.empty() || sp.preset == "blue") {
+            sp.authoredSeamsHsl = {
+                static_cast<f32>(materials_[seamsMatId].h),
+                static_cast<f32>(materials_[seamsMatId].s),
+                static_cast<f32>(materials_[seamsMatId].l),
+            };
+        }
+        sp.hasAuthoredCarSeams = true;
+    }
     sp.kind   = "car";
     sp.preset = presetName;
     stockAssetParams_[id.raw] = sp;
 
+    struct MatChange {
+        Guid128        uid{};
+        u32            fallbackIdx = kInvalidU32;
+        MaterialRecord before{};
+        MaterialRecord after{};
+    };
+    std::vector<MatChange> changes;
+    const bool isBlue = (presetName == "blue");
     if (paintMatId != kInvalidU32 && paintMatId < materials_.size()) {
-        const MaterialRecord beforeMat = materials_[paintMatId];
-        const Guid128 paintUid = beforeMat.uid;
-        MaterialRecord afterMat = beforeMat;
-        afterMat.h = found->h;
-        afterMat.s = found->s;
-        afterMat.l = found->l;
+        MatChange mc{};
+        mc.fallbackIdx = paintMatId;
+        mc.before      = materials_[paintMatId];
+        mc.uid         = mc.before.uid;
+        mc.after       = mc.before;
+        if (isBlue && sp.hasAuthoredCarPaint) {
+            mc.after.h = sp.authoredPaintHsl[0];
+            mc.after.s = sp.authoredPaintHsl[1];
+            mc.after.l = sp.authoredPaintHsl[2];
+        } else {
+            mc.after.h = found->h;
+            mc.after.s = found->s;
+            mc.after.l = found->l;
+        }
+        changes.push_back(std::move(mc));
+    }
+    if (seamsMatId != kInvalidU32 && seamsMatId < materials_.size() && seamsMatId != paintMatId) {
+        MatChange mc{};
+        mc.fallbackIdx = seamsMatId;
+        mc.before      = materials_[seamsMatId];
+        mc.uid         = mc.before.uid;
+        mc.after       = mc.before;
+        if (isBlue && sp.hasAuthoredCarSeams) {
+            mc.after.h = sp.authoredSeamsHsl[0];
+            mc.after.s = sp.authoredSeamsHsl[1];
+            mc.after.l = sp.authoredSeamsHsl[2];
+        } else {
+            const f32 bodyL = std::max(sp.authoredPaintHsl[2], 1e-4f);
+            const f32 shade = sp.authoredSeamsHsl[2] / bodyL;
+            mc.after.h = found->h;
+            mc.after.s = found->s;
+            mc.after.l = std::clamp(found->l * shade, 0.0f, 100.0f);
+        }
+        changes.push_back(std::move(mc));
+    }
+
+    if (!changes.empty()) {
         if (recordUndo) {
-            const Guid128 g = guids_[handles_.toDense(id)];
-            materials_[paintMatId] = afterMat;
+            const Guid128 g = guids_[slot];
+            std::vector<MaterialRecord> leaseSrc;
+            leaseSrc.reserve(changes.size());
+            u64 approxBytes = sizeof(StockAssetParams) * 2u + stockAssetHeapBytes(beforeSp) + stockAssetHeapBytes(sp) + 64u;
+            for (const auto& mc : changes) {
+                materials_[mc.fallbackIdx] = mc.after;
+                leaseSrc.push_back(mc.before);
+                approxBytes += sizeof(MaterialRecord) * 2u + stringHeapBytes(mc.before.name) + stringHeapBytes(mc.after.name);
+            }
             ++materialRevision_;
             fullGpuUploadPending_ = true;
             HistoryCustomOp cop{};
-            cop.textureLeases = materialTextureLeases(std::span<const MaterialRecord>(&beforeMat, 1u));
-            cop.undoFn = [this, g, beforeSp, paintUid, paintMatId, beforeMat]() {
+            cop.textureLeases = materialTextureLeases(leaseSrc);
+            cop.undoFn = [this, g, beforeSp, changes]() {
                 if (EntityId eid = findByGuid(g); eid.isValid()) stockAssetParams_[eid.raw] = beforeSp;
-                u32 idx = kInvalidU32;
-                if (auto it = materialGuidMap_.find(paintUid); it != materialGuidMap_.end()) idx = it->second;
-                else if (paintMatId < materials_.size()) idx = paintMatId;
-                if (idx < materials_.size()) { materials_[idx] = beforeMat; ++materialRevision_; fullGpuUploadPending_ = true; }
+                for (const auto& mc : changes) {
+                    u32 idx = kInvalidU32;
+                    if (auto it = materialGuidMap_.find(mc.uid); it != materialGuidMap_.end()) idx = it->second;
+                    else if (mc.fallbackIdx < materials_.size()) idx = mc.fallbackIdx;
+                    if (idx < materials_.size()) materials_[idx] = mc.before;
+                }
+                ++materialRevision_;
+                fullGpuUploadPending_ = true;
             };
-            cop.redoFn = [this, g, sp, paintUid, paintMatId, afterMat]() {
+            cop.redoFn = [this, g, sp, changes]() {
                 if (EntityId eid = findByGuid(g); eid.isValid()) stockAssetParams_[eid.raw] = sp;
-                u32 idx = kInvalidU32;
-                if (auto it = materialGuidMap_.find(paintUid); it != materialGuidMap_.end()) idx = it->second;
-                else if (paintMatId < materials_.size()) idx = paintMatId;
-                if (idx < materials_.size()) { materials_[idx] = afterMat; ++materialRevision_; fullGpuUploadPending_ = true; }
+                for (const auto& mc : changes) {
+                    u32 idx = kInvalidU32;
+                    if (auto it = materialGuidMap_.find(mc.uid); it != materialGuidMap_.end()) idx = it->second;
+                    else if (mc.fallbackIdx < materials_.size()) idx = mc.fallbackIdx;
+                    if (idx < materials_.size()) materials_[idx] = mc.after;
+                }
+                ++materialRevision_;
+                fullGpuUploadPending_ = true;
             };
-            cop.approxBytes = sizeof(MaterialRecord) * 2u + sizeof(StockAssetParams) * 2u +
-                              stockAssetHeapBytes(beforeSp) + stockAssetHeapBytes(sp) +
-                              stringHeapBytes(beforeMat.name) + stringHeapBytes(afterMat.name) + 64u;
+            cop.approxBytes = approxBytes;
             commitHistory(HistoryEntry{"Car Paint Preset", {std::move(cop)}});
         } else {
-            updateMaterial(paintMatId, afterMat);
+            for (const auto& mc : changes) updateMaterial(mc.fallbackIdx, mc.after);
         }
         return true;
     }
     if (recordUndo && beforeSp.preset != sp.preset) {
-        const Guid128 g = guids_[handles_.toDense(id)];
+        const Guid128 g = guids_[slot];
         HistoryCustomOp cop{};
         cop.undoFn = [this, g, beforeSp]() {
             if (EntityId eid = findByGuid(g); eid.isValid()) stockAssetParams_[eid.raw] = beforeSp;

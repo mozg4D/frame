@@ -3130,28 +3130,14 @@ int main(int argc, char** argv) {
         }
     };
 
-    auto resolveStockRelPath = [](const StockAssetParams& sap) -> std::string {
-        if (sap.kind == "human") {
-            const bool isWoman = (sap.preset == "woman" || sap.preset == "female");
-            const std::string sex  = isWoman ? "female" : "male";
-            const std::string pose = (sap.pose == "sit" || sap.pose == "sitting") ? "sitting"
-                                   : ((sap.pose == "walk" || sap.pose == "walking") ? "walking" : "standing");
-            return "models/human-" + sex + "-1-" + pose + ".hash";
+    auto stockExtraSearchRoots = [&]() -> std::vector<std::filesystem::path> {
+        std::vector<std::filesystem::path> roots;
+        if (!exeDir.empty()) {
+            roots.push_back(exeDir);
+            roots.push_back(exeDir / ".." / ".." / "..");
         }
-        return "models/car.hash";
-    };
-
-    auto findStockFile = [&](const std::string& rel) -> std::filesystem::path {
-        const std::filesystem::path candidates[] = {
-            std::filesystem::path(rel),
-            exeDir / rel,
-            exeDir / ".." / ".." / ".." / rel,
-            embeddedAssetsDir.empty() ? std::filesystem::path{} : (embeddedAssetsDir / rel),
-        };
-        for (const auto& cand : candidates) {
-            if (!cand.empty() && std::filesystem::exists(cand)) return cand;
-        }
-        return {};
+        if (!embeddedAssetsDir.empty()) roots.push_back(embeddedAssetsDir);
+        return roots;
     };
 
     auto spawnStockAsset = [&](const std::string& kind, const std::string& optPreset = "", const std::string& optPose = "", const std::string& optName = "") {
@@ -3166,62 +3152,79 @@ int main(int argc, char** argv) {
             sap.preset = optPreset.empty() ? "blue" : optPreset;
             sap.pose   = "stand";
         }
-        const std::string rel = resolveStockRelPath(sap);
-        const auto cand = findStockFile(rel);
-        if (cand.empty()) { statusBanner = "Stock asset not found: " + rel; return; }
-
-        // P1-12: Stage stock HASH import without intermediate Undo, then commit ONE unified HistoryEntry!
-        std::unordered_set<u32> beforeIds;
-        for (u32 i = 0; i < scene.count(); ++i) beforeIds.insert(scene.entityIds()[i].raw);
-        if (!loadSceneFile(cand, true, false)) return;
-
-        // Wrap newly imported root(s) under a single EntityKind::StockAsset parent so Car color & Human pose stay live!
-        std::vector<EntityId> newRoots;
-        for (u32 i = 0; i < scene.count(); ++i) {
-            const EntityId eid = scene.entityIds()[i];
-            if (!beforeIds.contains(eid.raw) && !scene.parentOf(eid).isValid()) {
-                newRoots.push_back(eid);
-            }
+        const auto extraRoots = stockExtraSearchRoots();
+        hash::LoadedStockAsset loaded{};
+        std::string err;
+        if (!hash::loadStockAssetCombinedMesh(sap, scene, loaded, &err, 0.001, &extraRoots)) {
+            statusBanner = err.empty() ? ("Stock asset not found: " + hash::resolveStockAssetRelPath(sap)) : err;
+            return;
         }
+
+        const std::string displayName = !optName.empty() ? optName : ((sap.kind == "human") ? "Human" : "Car");
+        loaded.mesh.name        = displayName;
+        sap.librarySlots        = std::move(loaded.librarySlots);
+        sap.hasAuthoredCarPaint = loaded.hasAuthoredCarPaint;
+        sap.authoredPaintHsl    = loaded.authoredPaintHsl;
+        sap.hasAuthoredCarSeams = loaded.hasAuthoredCarSeams;
+        sap.authoredSeamsHsl    = loaded.authoredSeamsHsl;
+        const std::string desiredPreset = sap.preset;
+
+        const u32 mIdx = assets.addMesh(std::move(loaded.mesh));
+        gpuMeshesDirty = true;
+
         EntityCreateDesc sd{};
-        sd.name             = !optName.empty() ? optName : ((sap.kind == "human") ? "Human" : "Car");
+        sd.name             = displayName;
         sd.kind             = EntityKind::StockAsset;
-        sd.stockAssetParams = sap;
+        sd.meshIndex        = mIdx;
+        sd.localSphere      = assets.canonical[mIdx].sphere;
+        sd.materialId       = loaded.baseMaterialId;
+        sd.stockAssetParams = std::move(sap);
+        sd.flags            = kEntityVisible | kEntityEnabled;
         const EntityId rootId = scene.createEntity(sd);
-        for (EntityId nr : newRoots) {
-            scene.reparentEntity(nr, rootId, true, false);
+        if (!loaded.materialTags.empty()) {
+            scene.setMaterialTags(rootId, std::move(loaded.materialTags));
         }
-        if (sap.kind == "car" && sap.preset != "blue") {
-            scene.applyStockCarColorPreset(rootId, sap.preset, false);
+        if (kind != "human" && desiredPreset != "blue") {
+            scene.applyStockCarColorPreset(rootId, desiredPreset, false);
         }
         scene.evaluateHierarchy(jobs);
         scene.selectSingle(rootId);
         {
             HistoryEntry he{};
-            he.label = "Add Stock " + sd.name;
-            const auto tree = scene.subtreeOf(rootId);
-            for (EntityId eid : tree) {
-                if (scene.isAlive(eid)) {
-                    he.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(eid)});
-                }
-            }
-            if (!he.ops.empty()) scene.commitHistory(std::move(he));
+            he.label = "Add Stock " + displayName;
+            he.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(rootId)});
+            scene.commitHistory(std::move(he));
         }
-        statusBanner = "Added Stock " + sd.name;
+        statusBanner = "Added Stock " + displayName;
         editorUi.scrollToSelected(scene);
     };
 
     auto reloadStockAsset = [&](EntityId stockId) {
         const auto* sap = scene.stockAssetParams(stockId);
         if (!sap) return;
-        const StockAssetParams paramsCopy = *sap;
+        StockAssetParams paramsCopy = *sap;
         StockAssetParams beforeParams = paramsCopy;
         const bool hasBeforeParams = editorUi.consumePendingStockBefore(beforeParams);
-        const std::string rel = resolveStockRelPath(paramsCopy);
-        const auto cand = findStockFile(rel);
-        if (cand.empty()) { statusBanner = "Stock asset not found: " + rel; return; }
+        paramsCopy.librarySlots.clear();
 
-        // Remove old child hierarchy under stockId while preserving stockId's world transform & pivot!
+        const auto extraRoots = stockExtraSearchRoots();
+        hash::LoadedStockAsset loaded{};
+        std::string err;
+        if (!hash::loadStockAssetCombinedMesh(paramsCopy, scene, loaded, &err, 0.001, &extraRoots)) {
+            statusBanner = err.empty() ? ("Stock asset not found: " + hash::resolveStockAssetRelPath(paramsCopy)) : err;
+            return;
+        }
+
+        const u32 slot = scene.toDense(stockId);
+        const Guid128 sg = scene.guids()[slot];
+        const u32 beforeMeshIdx = scene.meshIndices()[slot];
+        const bool hadBeforeMesh = (beforeMeshIdx < assets.canonical.size());
+        const CanonicalMesh beforeMeshCopy = hadBeforeMesh ? assets.canonical[beforeMeshIdx] : CanonicalMesh{};
+        const BoundingSphere4f beforeSphere = scene.localSpheres()[slot];
+        const u32 beforeMatId = scene.materialIds()[slot];
+        const std::vector<MaterialFaceTag> beforeTags = scene.materialTags(stockId) ? *scene.materialTags(stockId) : std::vector<MaterialFaceTag>{};
+
+        // Migrate any legacy child hierarchy under stockId cleanly into the single-node StockAsset!
         std::vector<EntitySnapshot> oldSnaps;
         const auto oldChildren = scene.childrenOf(stockId);
         for (EntityId ch : oldChildren) {
@@ -3231,55 +3234,75 @@ int main(int argc, char** argv) {
             }
             for (auto it = sub.rbegin(); it != sub.rend(); ++it) scene.destroyEntity(*it);
         }
-        std::unordered_set<u32> beforeIds;
-        for (u32 i = 0; i < scene.count(); ++i) beforeIds.insert(scene.entityIds()[i].raw);
-        if (!loadSceneFile(cand, true, false)) return;
 
-        for (u32 i = 0; i < scene.count(); ++i) {
-            const EntityId eid = scene.entityIds()[i];
-            if (!beforeIds.contains(eid.raw) && !scene.parentOf(eid).isValid()) {
-                scene.reparentEntity(eid, stockId, false, false);
-            }
+        loaded.mesh.name               = scene.names()[slot];
+        paramsCopy.librarySlots        = std::move(loaded.librarySlots);
+        paramsCopy.hasAuthoredCarPaint = loaded.hasAuthoredCarPaint;
+        paramsCopy.authoredPaintHsl    = loaded.authoredPaintHsl;
+        paramsCopy.hasAuthoredCarSeams = loaded.hasAuthoredCarSeams;
+        paramsCopy.authoredSeamsHsl    = loaded.authoredSeamsHsl;
+
+        u32 targetMeshIdx = beforeMeshIdx;
+        if (hadBeforeMesh) {
+            assets.canonical[targetMeshIdx] = std::move(loaded.mesh);
+            assets.rebuildMesh(targetMeshIdx);
+        } else {
+            targetMeshIdx = assets.addMesh(std::move(loaded.mesh));
         }
-        if (std::abs(paramsCopy.creaseAngleDeg - 44.0f) > 1e-4f) {
-            for (EntityId subId : scene.subtreeOf(stockId)) {
-                if (!scene.isAlive(subId)) continue;
-                const u32 smi = scene.meshIndices()[scene.toDense(subId)];
-                if (smi < assets.canonical.size()) {
-                    assets.canonical[smi].creaseAngleDeg = paramsCopy.creaseAngleDeg;
-                    mesh_edit::recomputeCreaseNormalsPreservingUvs(assets.canonical[smi]);
-                    assets.rebuildMesh(smi);
-                    gpuMeshesDirty = true;
-                }
-            }
-        }
+        gpuMeshesDirty = true;
+
+        const CanonicalMesh afterMeshCopy = assets.canonical[targetMeshIdx];
+        const BoundingSphere4f afterSphere = afterMeshCopy.sphere;
+        const u32 afterMatId = loaded.baseMaterialId;
+        const std::vector<MaterialFaceTag> afterTags = std::move(loaded.materialTags);
+
+        scene.setMeshIndex(stockId, targetMeshIdx, afterSphere);
+        if (afterMatId != kInvalidU32) scene.setEntityMaterial(stockId, afterMatId);
+        scene.setMaterialTags(stockId, afterTags);
+        scene.setStockAssetParams(stockId, paramsCopy, false);
         scene.evaluateHierarchy(jobs);
         scene.selectSingle(stockId);
         {
             HistoryEntry he{};
             he.label = "Update Stock " + paramsCopy.kind;
-            if (hasBeforeParams) {
-                const Guid128 sg = scene.guids()[scene.toDense(stockId)];
-                HistoryCustomOp pop{}; pop.approxBytes = 256u;
-                pop.undoFn = [&scene, sg, beforeParams]() {
-                    if (EntityId e = scene.findByGuid(sg); e.isValid()) scene.setStockAssetParams(e, beforeParams, false);
-                };
-                pop.redoFn = [&scene, sg, paramsCopy]() {
-                    if (EntityId e = scene.findByGuid(sg); e.isValid()) scene.setStockAssetParams(e, paramsCopy, false);
-                };
-                he.ops.push_back(std::move(pop));
-            }
+            HistoryCustomOp cop{};
+            cop.approxBytes = sizeof(StockAssetParams) * 2u +
+                              beforeMeshCopy.positions.size() * sizeof(Vec3f) +
+                              afterMeshCopy.positions.size() * sizeof(Vec3f) + 512u;
+            const StockAssetParams undoParams = hasBeforeParams ? beforeParams : paramsCopy;
+            cop.undoFn = [&scene, &assets, &gpuMeshesDirty, sg, undoParams, hadBeforeMesh, beforeMeshIdx, beforeMeshCopy, beforeSphere, beforeMatId, beforeTags]() {
+                if (EntityId e = scene.findByGuid(sg); e.isValid()) {
+                    if (hadBeforeMesh && beforeMeshIdx < assets.canonical.size()) {
+                        assets.canonical[beforeMeshIdx] = beforeMeshCopy;
+                        assets.rebuildMesh(beforeMeshIdx);
+                        gpuMeshesDirty = true;
+                        scene.setMeshIndex(e, beforeMeshIdx, beforeSphere);
+                    } else {
+                        scene.setMeshIndex(e, kInvalidU32, beforeSphere);
+                    }
+                    scene.setEntityMaterial(e, beforeMatId);
+                    scene.setMaterialTags(e, beforeTags);
+                    scene.setStockAssetParams(e, undoParams, false);
+                }
+            };
+            cop.redoFn = [&scene, &assets, &gpuMeshesDirty, sg, paramsCopy, targetMeshIdx, afterMeshCopy, afterSphere, afterMatId, afterTags]() {
+                if (EntityId e = scene.findByGuid(sg); e.isValid()) {
+                    if (targetMeshIdx < assets.canonical.size()) {
+                        assets.canonical[targetMeshIdx] = afterMeshCopy;
+                        assets.rebuildMesh(targetMeshIdx);
+                        gpuMeshesDirty = true;
+                        scene.setMeshIndex(e, targetMeshIdx, afterSphere);
+                    }
+                    if (afterMatId != kInvalidU32) scene.setEntityMaterial(e, afterMatId);
+                    scene.setMaterialTags(e, afterTags);
+                    scene.setStockAssetParams(e, paramsCopy, false);
+                }
+            };
+            he.ops.push_back(std::move(cop));
             for (auto it = oldSnaps.rbegin(); it != oldSnaps.rend(); ++it) {
                 he.ops.push_back(HistoryEntityDeleteOp{*it, {}});
             }
-            const auto newChildren = scene.childrenOf(stockId);
-            for (EntityId ch : newChildren) {
-                const auto sub = scene.subtreeOf(ch);
-                for (EntityId eid : sub) {
-                    if (scene.isAlive(eid)) he.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(eid)});
-                }
-            }
-            if (!he.ops.empty()) scene.commitHistory(std::move(he));
+            scene.commitHistory(std::move(he));
         }
         statusBanner = "Updated " + paramsCopy.kind + " (" + paramsCopy.preset + " / " + paramsCopy.pose + ")";
     };

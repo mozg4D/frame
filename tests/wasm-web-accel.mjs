@@ -2475,9 +2475,79 @@ async function main() {
     }
 
     // =========================================================================
+    // 11b. Phase 1 Single-Codebase: Text Font, DIN/ISO Catalogue & SIMD128 Affine
+    // =========================================================================
+    {
+        assert.ok(!HTML.includes('id="frame-spline-font"'), 'index.html must not embed frame-spline-font');
+        assert.ok(!HTML.includes('function decodeTextFont'), 'index.html must not contain legacy decodeTextFont');
+        assert.ok(!HTML.includes('function cachedText'), 'index.html must not contain legacy cachedText');
+        assert.ok(!HTML.includes('function FrameAffineSIMD'), 'index.html must not contain standalone FrameAffineSIMD');
+        assert.equal((HTML.match(/AGFzbQE/g) || []).length, 1, 'index.html must contain only 1 embedded WASM blob (frame-unite-wasm)');
+        assert.ok(!extractScript(HTML, 'frame-spline-kernel').includes('const ge ='), 'frame-spline-kernel must not duplicate DIN/ISO catalogue tables');
+
+        const fontBytes = core.splineFontControlBytes();
+        const loaderFontBytes = loader.splineFontControlBytes();
+        assertBitExact(fontBytes, loaderFontBytes, 'splineFontControlBytes loader vs core');
+        const fontSha = createHash('sha256').update(fontBytes).digest('hex');
+        assert.equal(fontSha, '98b4b25d0d3123b1675477661270bfbade1c48dbf17f023424ab6bc58d0ed0be', 'WASM splineFontControlBytes SHA-256');
+        const txtCore = core.splinePrimitive('text', { text: 'Frame\nТекст 42', height: 28 }, false);
+        const txtLoad = loader.splinePrimitive('text', { text: 'Frame\nТекст 42', height: 28 }, false);
+        assert.deepEqual(txtCore, txtLoad, 'splinePrimitive(text) loader vs core');
+        assert.ok(Object.keys(txtCore.vertices).length > 100 && txtCore.sequences.length > 10, 'multiline text produces vertices & contours');
+
+        const cat = core.hardwareCatalogue();
+        assert.deepEqual(cat, loader.hardwareCatalogue(), 'hardwareCatalogue loader vs core');
+        assert.equal(Object.keys(cat.carPaintPresets).length, 10, '10 carPaintPresets from C++');
+        assert.equal(Object.keys(cat.boltLabels).length, 8, '8 DIN/ISO bolt types');
+        assert.equal(cat.nutTypes.length, 7, '7 DIN/ISO nut types');
+        assert.equal(cat.washerTypes.length, 4, '4 DIN/ISO washer types');
+        let boltSizes = 0, boltLengths = 0;
+        for (const t of Object.values(cat.bolts)) {
+            boltSizes += Object.keys(t.rows).length;
+            for (const lens of Object.values(t.lengths)) boltLengths += lens.length;
+        }
+        assert.equal(boltSizes, 68, '68 DIN/ISO bolt sizes');
+        assert.equal(boltLengths, 1337, '1337 DIN/ISO bolt lengths');
+        assert.equal(core.hardwareAutoName('bolt', { type: 'DIN 912', size: 'M6', length: 20 }), 'DIN 912 M6*20');
+        assert.equal(loader.hardwareAutoName('bolt', { type: 'DIN 912', size: 'M6', length: 20 }), 'DIN 912 M6*20');
+        assert.equal(core.hardwareAutoName('nut', { type: 'T-slot slide', size: '5/M3' }), 'T-slot slide 5/M3');
+        assert.equal(core.hardwareAutoName('washer', { type: 'DIN 125', size: 'M6' }), 'DIN 125 M6');
+
+        const N = 50000;
+        const src = new Float32Array(N * 3);
+        for (let i = 0; i < N * 3; i++) src[i] = Math.sin(i * 0.137) * 500 - 12.5;
+        const mat = Float64Array.of(0.8660254, -0.5, 0.125, 0, 0.5, 0.8660254, -0.25, 0, -0.1, 0.2, 0.97, 0, 12.5, -45.25, 108.75, 1);
+        const jsAffine = (out, s, m, count, dstOff = 0) => {
+            const m0 = m[0], m1 = m[1], m2 = m[2], m4 = m[4], m5 = m[5], m6 = m[6], m8 = m[8], m9 = m[9], m10 = m[10], m12 = m[12], m13 = m[13], m14 = m[14];
+            for (let i = 0; i < count; i++) {
+                const k = i * 3, d = dstOff + k, x = s[k], y = s[k + 1], z = s[k + 2];
+                out[d] = m0 * x + m4 * y + m8 * z + m12;
+                out[d + 1] = m1 * x + m5 * y + m9 * z + m13;
+                out[d + 2] = m2 * x + m6 * y + m10 * z + m14;
+            }
+            return out;
+        };
+        const dstJs64 = new Float64Array(N * 3), dstW64 = new Float64Array(N * 3), dstL64 = new Float64Array(N * 3);
+        const bAffJs = bench(() => jsAffine(dstJs64, src, mat, N));
+        const bAffWasm = bench(() => core.affineTransform(src, mat, true, dstW64, 0));
+        loader.affineTransform(src, mat, true, dstL64, 0);
+        assertBitExact(dstW64, dstJs64, 'SIMD128 affineTransform Float64 vs scalar JS');
+        assertBitExact(dstL64, dstJs64, 'SIMD128 affineTransform loader vs scalar JS');
+        const dstJs32 = new Float32Array(30 + 6), dstW32 = new Float32Array(30 + 6);
+        dstJs32.fill(-7); dstW32.fill(-7);
+        jsAffine(dstJs32, src.subarray(0, 30), mat, 10, 6);
+        core.affineTransform(src.subarray(0, 30), mat, false, dstW32, 6);
+        assertBitExact(dstW32, dstJs32, 'SIMD128 affineTransform Float32 + destinationOffset');
+        results.push({ name: 'SIMD128 Affine Transform (50k v)', jsMs: bAffJs.ms, wasmMs: bAffWasm.ms });
+    }
+
+    // =========================================================================
     // 12. Memory Stability (50x repeated calls -> 0 bytes WASM memory growth)
     // =========================================================================
     {
+        const memAffIn = Float32Array.of(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12);
+        const memAffOut = new Float64Array(12);
+        const memAffMat = Float64Array.of(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 5, -3, 2, 1);
         const box = makeClosedBoxMesh(10);
         const packed = new Uint32Array(16);
         for (let i = 0; i < 8; i++) { packed[i * 2] = i; packed[i * 2 + 1] = i; }
@@ -2566,6 +2636,9 @@ async function main() {
             core.fastPatchSubdivKey(memFpData, memFpResolved.fills, false);
             core.splinePrimitive('gear', { teeth: 20, module: 2, 'bore diameter': 8 }, false);
             core.splinePrimitive('pulley', { profile: 'GT2', teeth: 20, 'bore diameter': 5 }, false);
+            core.splinePrimitive('text', { text: 'Frame\n42', height: 24 }, false);
+            core.hardwareAutoName('bolt', { type: 'DIN 912', size: 'M6', length: 20 });
+            core.affineTransform(memAffIn, memAffMat, true, memAffOut, 0);
             core.resolveCage(memFpData);
             core.translatedRingCells(memRingData);
             {

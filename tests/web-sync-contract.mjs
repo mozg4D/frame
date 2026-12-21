@@ -12,6 +12,7 @@ import vm from 'node:vm';
 import {createHash} from 'node:crypto';
 import {H} from './hash-codec-fixture.mjs';
 import {extractBetween,hasCode} from './source-extract.mjs';
+import {syncUiIcons} from '../tools/sync-ui-icons.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const f32 = Math.fround;
@@ -340,6 +341,18 @@ export async function webSyncContractChecks(options = {}) {
     } finally {
       await rm(dir, {recursive: true, force: true});
     }
+  });
+
+  // ---------------------------------------------------------------------------
+  // 5. Single-source UI SVG icons & Phase 1 WASM core hygiene
+  // ---------------------------------------------------------------------------
+  await check('Single-source UI SVG icons (tools/ui-icons.json <-> index.html <-> svg_icons.hpp <-> plugins/)', () => {
+    const res = syncUiIcons({write: false});
+    assert.equal(res.ok, true, 'UI icon sync drifted: ' + JSON.stringify(res));
+    assert.ok(!html.includes('id="frame-spline-font"'), 'Redundant embedded font blob must stay removed');
+    assert.ok(!html.includes('function FrameAffineSIMD('), 'Redundant stl-simd FrameAffineSIMD must stay removed');
+    assert.equal((html.match(/AGFzbQE/g) || []).length, 1, 'Only frame-unite-wasm base64 blob may remain');
+    return res;
   });
 
   return {pass: checks.every(c => c.pass), status: checks.some(c => c.status === 'failed') ? 'failed' : checks.some(c => c.status === 'blocked') ? 'blocked' : 'passed',

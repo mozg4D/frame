@@ -138,6 +138,10 @@ struct StockAssetParams {
     std::string pose   = "stand"; // human pose ("stand"/"sit"/"walk")
     f32         creaseAngleDeg = 44.0f; // Live Crease Angle preserved across StockAsset reloads
     std::vector<plants::PlantLibrarySlot> librarySlots; // Preserved Web library.slots
+    bool               hasAuthoredCarPaint = false;
+    std::array<f32, 3> authoredPaintHsl{217.0f, 40.0f, 42.0f};
+    bool               hasAuthoredCarSeams = false;
+    std::array<f32, 3> authoredSeamsHsl{217.0f, 40.0f, 10.0f};
 };
 
 struct MaterialFaceTag {

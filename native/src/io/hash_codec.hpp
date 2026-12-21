@@ -271,6 +271,27 @@ bool importShareUrlToScene(std::string_view urlOrHash,
 #ifndef __EMSCRIPTEN__
 // Configure host fallback asset roots (exeDir, repo root, embedded bundle dir) for stock HASH loading.
 void setFallbackAssetRoots(std::vector<std::filesystem::path> roots);
+
+// Authoritative single-node StockAsset (Car / Human) loader shared by UI, frameAI, and HASH import.
+std::string resolveStockAssetRelPath(const StockAssetParams& sap);
+
+struct LoadedStockAsset {
+    CanonicalMesh                         mesh;
+    u32                                   baseMaterialId = kInvalidU32;
+    std::vector<MaterialFaceTag>          materialTags;
+    std::vector<plants::PlantLibrarySlot> librarySlots;
+    bool                                  hasAuthoredCarPaint = false;
+    std::array<f32, 3>                    authoredPaintHsl{217.0f, 40.0f, 42.0f};
+    bool                                  hasAuthoredCarSeams = false;
+    std::array<f32, 3>                    authoredSeamsHsl{217.0f, 40.0f, 10.0f};
+};
+
+bool loadStockAssetCombinedMesh(const StockAssetParams& sap,
+                                SceneStore& targetScene,
+                                LoadedStockAsset& outAsset,
+                                std::string* outError = nullptr,
+                                f64 mmToSceneScale = 0.001,
+                                const std::vector<std::filesystem::path>* extraSearchRoots = nullptr);
 #endif
 
 } // namespace frame::hash

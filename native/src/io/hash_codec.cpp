@@ -1765,6 +1765,7 @@ bool importHashToSceneImpl(const HashDocument& doc,
         desc.localSphere = localSphere;
         desc.flags       = static_cast<u8>(((obj.flags & 1u) ? kEntityVisible : 0u) | ((obj.flags & 2u) ? kEntityEnabled : 0u));
 
+        std::vector<MaterialFaceTag> loadedStockTags;
         // Detect stock library objects (`parameters.library`: car / human / tree)
         const FrameValue* libVal = (obj.parameters && obj.parameters->kind == FrameValue::Kind::Object)
                                        ? obj.parameters->findKey("library")
@@ -1832,7 +1833,11 @@ bool importHashToSceneImpl(const HashDocument& doc,
                 desc.kind = EntityKind::StockAsset;
                 desc.stockAssetParams.kind = ltype;
                 parseLibrarySlots(desc.stockAssetParams.librarySlots);
-                std::string relAsset = "models/car.hash";
+                if (obj.parameters) {
+                    if (const FrameValue* ca = obj.parameters->findKey("creaseAngle")) {
+                        desc.stockAssetParams.creaseAngleDeg = static_cast<f32>(std::clamp(ca->asNumber(44.0), 0.0, 180.0));
+                    }
+                }
                 if (ltype == "human") {
                     std::string gender = "male", pose = "standing";
                     if (lp && lp->kind == FrameValue::Kind::Object) {
@@ -1847,122 +1852,38 @@ bool importHashToSceneImpl(const HashDocument& doc,
                     }
                     desc.stockAssetParams.preset = (gender == "female") ? "woman" : "man";
                     desc.stockAssetParams.pose   = (pose == "sitting") ? "sit" : (pose == "walking" ? "walk" : "stand");
-                    relAsset = "models/human-" + gender + "-1-" + pose + ".hash";
                 } else if (lp && lp->kind == FrameValue::Kind::Object) {
                     if (const FrameValue* cp = lp->findKey("color preset"); cp && cp->kind == FrameValue::Kind::String) {
                         desc.stockAssetParams.preset = cp->strVal;
                     }
                 }
-                // Try loading ALL objects, UVs, and materials from workspace / embedded models/ stock asset!
 #ifndef __EMSCRIPTEN__
-                std::vector<std::filesystem::path> candidates = {
-                    pathFromUtf8(relAsset),
-                    std::filesystem::path("..") / pathFromUtf8(relAsset),
-                    std::filesystem::path("../..") / pathFromUtf8(relAsset),
-                    std::filesystem::path("../../..") / pathFromUtf8(relAsset),
-                };
-                for (const auto& root : fallbackAssetRootsStorage()) {
-                    if (!root.empty()) candidates.push_back(root / pathFromUtf8(relAsset));
-                }
-                for (const auto& cand : candidates) {
-                    if (std::filesystem::exists(cand)) {
-                        HashDocument stockDoc{};
-                        if (loadHashFile(cand, stockDoc) && !stockDoc.objects.empty()) {
-                            // Import stock asset materials (deduplicated against scene) so multi-part car/human retain every slot!
-                            std::unordered_map<Guid128, u32, Guid128Hash> stockMatByGuid;
-                            for (const auto& sm : stockDoc.materials) {
-                                auto existingIt = matIdByGuid.find(sm.uid);
-                                if (existingIt != matIdByGuid.end()) {
-                                    stockMatByGuid[sm.uid] = existingIt->second;
-                                } else {
-                                    MaterialRecord mr{};
-                                    mr.uid  = sm.uid;
-                                    mr.name = sm.name.empty() ? "StockMat" : sm.name;
-                                    mr.applyParamsArray(sm.params);
-                                    const u32 mid = scene.addMaterial(std::move(mr));
-                                    matIdByGuid[sm.uid] = mid;
-                                    stockMatByGuid[sm.uid] = mid;
-                                }
-                            }
-                            // Apply any authored library.slots overrides onto stock material UIDs
-                            if (const FrameValue* slotsV = libVal->findKey("slots"); slotsV && slotsV->kind == FrameValue::Kind::Array) {
-                                for (const auto& sv : slotsV->arrayVal) {
-                                    if (sv.kind != FrameValue::Kind::Object) continue;
-                                    const FrameValue* uv = sv.findKey("uid");
-                                    const FrameValue* mv = sv.findKey("materialUID");
-                                    if (!uv || uv->kind != FrameValue::Kind::String || !mv || mv->kind != FrameValue::Kind::String) continue;
-                                    auto tug = Guid128::fromHex(uv->strVal);
-                                    auto mug = Guid128::fromHex(mv->strVal);
-                                    if (tug && mug) {
-                                        auto mit = matIdByGuid.find(*mug);
-                                        if (mit != matIdByGuid.end()) stockMatByGuid[*tug] = mit->second;
-                                    }
-                                }
-                            }
-                            // Load ALL mesh objects (no early break!) preserving transforms, UVs, and K::faces masks!
-                            std::vector<CanonicalMesh> partMeshes;
-                            std::vector<mesh_edit::ConnectSource> connectSrcs;
-                            partMeshes.reserve(stockDoc.objects.size());
-                            for (const auto& so : stockDoc.objects) {
-                                if (so.positions.empty() || so.indices.empty()) continue;
-                                CanonicalMesh pcm{};
-                                pcm.name = so.name.empty() ? ltype : so.name;
-                                const size_t vc = so.positions.size() / 3;
-                                pcm.positions.resize(vc);
-                                for (size_t v = 0; v < vc; ++v) {
-                                    pcm.positions[v] = {
-                                        static_cast<f32>(so.positions[v * 3 + 0] * mmToSceneScale),
-                                        static_cast<f32>(so.positions[v * 3 + 1] * mmToSceneScale),
-                                        static_cast<f32>(so.positions[v * 3 + 2] * mmToSceneScale)
-                                    };
-                                }
-                                pcm.indices = so.indices;
-                                std::vector<Vec2f> cornerUvs;
-                                const size_t tc = pcm.indices.size() / 3;
-                                if (so.uv.size() == tc * 6 && tc > 0) {
-                                    cornerUvs.resize(tc * 3);
-                                    for (size_t c = 0; c < tc * 3; ++c) cornerUvs[c] = {so.uv[c * 2 + 0], so.uv[c * 2 + 1]};
-                                }
-                                u32 partBaseMat = kInvalidU32;
-                                if (!so.materialTags.empty()) {
-                                    std::vector<HashMaterialTag> remappedTags = so.materialTags;
-                                    for (auto& rt : remappedTags) {
-                                        if (auto ov = stockMatByGuid.find(rt.tagUid); ov != stockMatByGuid.end()) {
-                                            if (ov->second < scene.materials().size()) rt.materialUid = scene.materials()[ov->second].uid;
-                                        }
-                                    }
-                                    applyMaterialMasksToMesh(pcm, remappedTags, partBaseMat);
-                                }
-                                pcm.computeCreaseNormals(cornerUvs);
-                                pcm.recomputeBounds();
-                                Mat4d smat = so.matrix;
-                                smat.m[12] *= mmToSceneScale; smat.m[13] *= mmToSceneScale; smat.m[14] *= mmToSceneScale;
-                                partMeshes.push_back(std::move(pcm));
-                                connectSrcs.push_back({nullptr, smat, partBaseMat});
-                            }
-                            for (size_t pi = 0; pi < partMeshes.size(); ++pi) connectSrcs[pi].mesh = &partMeshes[pi];
-                            CanonicalMesh combined{};
-                            if (partMeshes.size() == 1) {
-                                combined = std::move(partMeshes[0]);
-                                if (baseMatId == kInvalidU32 && connectSrcs[0].baseMaterialId != kInvalidU32) {
-                                    baseMatId = connectSrcs[0].baseMaterialId;
-                                }
-                            } else if (partMeshes.size() > 1 && mesh_edit::connectMeshes(connectSrcs, combined)) {
-                                combined.name = obj.name.empty() ? ltype : obj.name;
-                            }
-                            if (!combined.indices.empty()) {
-                                desc.localSphere = combined.sphere;
-                                desc.meshIndex   = static_cast<u32>(outMeshes.size());
-                                meshIdx          = desc.meshIndex;
-                                outMeshes.push_back(std::move(combined));
-                                ++outResult.importedMeshes;
-                            }
+                if (meshIdx == kInvalidU32) {
+                    LoadedStockAsset loadedStock{};
+                    if (loadStockAssetCombinedMesh(desc.stockAssetParams, scene, loadedStock, nullptr, mmToSceneScale)) {
+                        for (u32 mi = 0; mi < scene.materials().size(); ++mi) {
+                            matIdByGuid[scene.materials()[mi].uid] = mi;
                         }
-                        break;
+                        if (baseMatId == kInvalidU32 && loadedStock.baseMaterialId != kInvalidU32) {
+                            baseMatId       = loadedStock.baseMaterialId;
+                            desc.materialId = baseMatId;
+                        }
+                        if (desc.stockAssetParams.librarySlots.empty()) {
+                            desc.stockAssetParams.librarySlots = std::move(loadedStock.librarySlots);
+                        }
+                        desc.stockAssetParams.hasAuthoredCarPaint = loadedStock.hasAuthoredCarPaint;
+                        desc.stockAssetParams.authoredPaintHsl    = loadedStock.authoredPaintHsl;
+                        desc.stockAssetParams.hasAuthoredCarSeams = loadedStock.hasAuthoredCarSeams;
+                        desc.stockAssetParams.authoredSeamsHsl    = loadedStock.authoredSeamsHsl;
+                        loadedStockTags = std::move(loadedStock.materialTags);
+                        if (!obj.name.empty()) loadedStock.mesh.name = obj.name;
+                        desc.localSphere = loadedStock.mesh.sphere;
+                        desc.meshIndex   = static_cast<u32>(outMeshes.size());
+                        meshIdx          = desc.meshIndex;
+                        outMeshes.push_back(std::move(loadedStock.mesh));
+                        ++outResult.importedMeshes;
                     }
                 }
-#else
-                (void)relAsset;
 #endif
             }
         } else if (obj.type == 2u) {
@@ -2257,6 +2178,8 @@ bool importHashToSceneImpl(const HashDocument& doc,
                 tags.push_back(std::move(tag));
             }
             scene.setMaterialTags(eid, std::move(tags));
+        } else if (!loadedStockTags.empty()) {
+            scene.setMaterialTags(eid, std::move(loadedStockTags));
         }
 
         // Restore per-object binary FrameValue authoring tags (Morph, Curvature, Physics, AuthorData)
@@ -5340,5 +5263,252 @@ bool importShareUrlToScene(std::string_view urlOrHash,
     if (!decodeHashBytes(hashPayload, doc)) return false;
     return importHashToScene(doc, scene, outMeshes, jobs, outResult, mmToSceneScale, outCamera);
 }
+
+#ifndef __EMSCRIPTEN__
+std::string resolveStockAssetRelPath(const StockAssetParams& sap) {
+    if (sap.kind == "human") {
+        std::string pLower = sap.preset;
+        for (char& c : pLower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        std::string poseLower = sap.pose;
+        for (char& c : poseLower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        const std::string sex = (pLower == "woman" || pLower == "female") ? "female" : "male";
+        const std::string pose = (poseLower == "sit" || poseLower == "sitting") ? "sitting"
+                               : ((poseLower == "walk" || poseLower == "walking") ? "walking" : "standing");
+        return "models/human-" + sex + "-1-" + pose + ".hash";
+    }
+    return "models/car.hash";
+}
+
+bool loadStockAssetCombinedMesh(const StockAssetParams& sap,
+                                SceneStore& targetScene,
+                                LoadedStockAsset& outAsset,
+                                std::string* outError,
+                                f64 mmToSceneScale,
+                                const std::vector<std::filesystem::path>* extraSearchRoots) {
+    outAsset = LoadedStockAsset{};
+    const std::string relAsset = resolveStockAssetRelPath(sap);
+    const std::filesystem::path relPath = pathFromUtf8(relAsset);
+
+    std::vector<std::filesystem::path> candidates = {
+        relPath,
+        std::filesystem::path("..") / relPath,
+        std::filesystem::path("../..") / relPath,
+        std::filesystem::path("../../..") / relPath,
+    };
+    if (extraSearchRoots) {
+        for (const auto& root : *extraSearchRoots) {
+            if (!root.empty()) candidates.push_back(root / relPath);
+        }
+    }
+    for (const auto& root : fallbackAssetRootsStorage()) {
+        if (!root.empty()) candidates.push_back(root / relPath);
+    }
+
+    std::filesystem::path foundPath;
+    for (const auto& cand : candidates) {
+        std::error_code ec;
+        if (!cand.empty() && std::filesystem::exists(cand, ec)) {
+            foundPath = cand;
+            break;
+        }
+    }
+    if (foundPath.empty()) {
+        if (outError) *outError = "Stock asset file not found: " + relAsset;
+        return false;
+    }
+
+    HashDocument stockDoc{};
+    if (!loadHashFile(foundPath, stockDoc, outError) || stockDoc.objects.empty()) {
+        if (outError && outError->empty()) *outError = "Failed to load stock asset: " + relAsset;
+        return false;
+    }
+
+    SceneStore tmpScene;
+    std::vector<CanonicalMesh> tmpMeshes;
+    JobSystem tmpJobs(2);
+    HashImportResult ir{};
+    if (!importHashToScene(stockDoc, tmpScene, tmpMeshes, tmpJobs, ir, mmToSceneScale, nullptr)) {
+        if (outError) *outError = "Failed to import stock asset: " + relAsset;
+        return false;
+    }
+    tmpScene.evaluateHierarchy(tmpJobs);
+
+    // Capture unmodified authored Car Paint & Seams HSL directly from the bundled stock HASH.
+    if (sap.kind == "car") {
+        u32 authoredPaintIdx = kInvalidU32;
+        u32 authoredSeamsIdx = kInvalidU32;
+        for (u32 mi = 0; mi < tmpScene.materials().size(); ++mi) {
+            std::string lower = tmpScene.materials()[mi].name;
+            for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (authoredSeamsIdx == kInvalidU32 && lower == "seams") {
+                authoredSeamsIdx = mi;
+            } else if (authoredPaintIdx == kInvalidU32 &&
+                       (lower.find("paint") != std::string::npos || lower.find("body") != std::string::npos ||
+                        lower.find("lacquer") != std::string::npos || lower.find("coat") != std::string::npos)) {
+                authoredPaintIdx = mi;
+            }
+        }
+        if (authoredPaintIdx != kInvalidU32) {
+            const auto& pm = tmpScene.materials()[authoredPaintIdx];
+            outAsset.hasAuthoredCarPaint = true;
+            outAsset.authoredPaintHsl    = {static_cast<f32>(pm.h), static_cast<f32>(pm.s), static_cast<f32>(pm.l)};
+        }
+        if (authoredSeamsIdx != kInvalidU32) {
+            const auto& sm = tmpScene.materials()[authoredSeamsIdx];
+            outAsset.hasAuthoredCarSeams = true;
+            outAsset.authoredSeamsHsl    = {static_cast<f32>(sm.h), static_cast<f32>(sm.s), static_cast<f32>(sm.l)};
+        }
+    }
+
+    std::vector<u32> matRemap(tmpScene.materials().size(), kInvalidU32);
+    for (size_t mi = 0; mi < tmpScene.materials().size(); ++mi) {
+        const auto& sm = tmpScene.materials()[mi];
+        u32 dst = targetScene.findMaterialByGuid(sm.uid);
+        if (dst == kInvalidU32) dst = targetScene.addMaterial(sm);
+        matRemap[mi] = dst;
+    }
+
+    std::unordered_map<Guid128, u32, Guid128Hash> slotOverrideByTagUid;
+    for (const auto& sl : sap.librarySlots) {
+        auto tug = Guid128::fromHex(sl.uid);
+        auto mug = Guid128::fromHex(sl.materialUid);
+        if (tug && mug) {
+            const u32 mid = targetScene.findMaterialByGuid(*mug);
+            if (mid != kInvalidU32) slotOverrideByTagUid[*tug] = mid;
+        }
+    }
+
+    std::vector<EvaluatedOccurrence> occs;
+    tmpScene.collectEvaluatedOccurrences(occs, false);
+    auto isIdentityMat = [](const Mat4d& m) -> bool {
+        const Mat4d I = Mat4d::identity();
+        for (int i = 0; i < 16; ++i) {
+            if (std::abs(m.m[i] - I.m[i]) > 1e-9) return false;
+        }
+        return true;
+    };
+    auto synthesizeTagsFromMesh = [&](const CanonicalMesh& cm, u32 baseMat) {
+        outAsset.materialTags.clear();
+        if (baseMat != kInvalidU32 && baseMat < targetScene.materials().size()) {
+            MaterialFaceTag baseTag{};
+            baseTag.tagUid     = targetScene.allocateFreshGuid();
+            baseTag.materialId = baseMat;
+            outAsset.materialTags.push_back(std::move(baseTag));
+        }
+        const size_t triCount = cm.indices.size() / 3u;
+        if (triCount > 0u && cm.triMaterialIds.size() == triCount && !cm.materialPalette.empty()) {
+            const u32 maskBytes = static_cast<u32>((triCount + 7u) / 8u);
+            for (size_t s = 0; s < cm.materialPalette.size(); ++s) {
+                const u32 mid = cm.materialPalette[s];
+                if (mid == kInvalidU32 || mid >= targetScene.materials().size()) continue;
+                MaterialFaceTag tag{};
+                tag.tagUid                = targetScene.allocateFreshGuid();
+                tag.materialId            = mid;
+                tag.authoredFaceMaskBytes = maskBytes;
+                const u16 slotId          = static_cast<u16>(s + 1u);
+                for (size_t f = 0; f < triCount; ++f) {
+                    if (cm.triMaterialIds[f] == slotId) tag.faceIndices.push_back(static_cast<u32>(f));
+                }
+                if (!tag.faceIndices.empty()) outAsset.materialTags.push_back(std::move(tag));
+            }
+        }
+    };
+
+    if (occs.size() == 1u && occs[0].meshIndex < tmpMeshes.size() &&
+        !tmpMeshes[occs[0].meshIndex].indices.empty() && isIdentityMat(occs[0].world)) {
+        outAsset.mesh = std::move(tmpMeshes[occs[0].meshIndex]);
+        for (u32& p : outAsset.mesh.materialPalette) {
+            if (p < matRemap.size() && matRemap[p] != kInvalidU32) p = matRemap[p];
+        }
+        if (occs[0].materialId < matRemap.size()) {
+            outAsset.baseMaterialId = matRemap[occs[0].materialId];
+        }
+        if (const auto* srcTags = tmpScene.materialTags(occs[0].sourceId); srcTags && !srcTags->empty()) {
+            outAsset.materialTags.reserve(srcTags->size());
+            bool anyOverridden = false;
+            for (const auto& st : *srcTags) {
+                MaterialFaceTag tag = st;
+                if (tag.materialId < matRemap.size() && matRemap[tag.materialId] != kInvalidU32) {
+                    tag.materialId = matRemap[tag.materialId];
+                }
+                if (auto ov = slotOverrideByTagUid.find(tag.tagUid); ov != slotOverrideByTagUid.end()) {
+                    if (tag.materialId != ov->second) anyOverridden = true;
+                    tag.materialId = ov->second;
+                }
+                if (tag.faceIndices.empty() && tag.cellIndices.empty() && tag.authoredFaceMaskBytes == 0u) {
+                    outAsset.baseMaterialId = tag.materialId;
+                }
+                outAsset.materialTags.push_back(std::move(tag));
+            }
+            if (anyOverridden) {
+                const size_t triCount = outAsset.mesh.indices.size() / 3u;
+                outAsset.mesh.triMaterialIds.assign(triCount, 0u);
+                outAsset.mesh.materialPalette.clear();
+                std::unordered_map<u32, u16> matToLocalSlot;
+                for (const auto& tag : outAsset.materialTags) {
+                    if (tag.faceIndices.empty()) continue;
+                    u16 localSlot = 0u;
+                    if (auto it = matToLocalSlot.find(tag.materialId); it != matToLocalSlot.end()) {
+                        localSlot = it->second;
+                    } else if (outAsset.mesh.materialPalette.size() < 254u) {
+                        outAsset.mesh.materialPalette.push_back(tag.materialId);
+                        localSlot = static_cast<u16>(outAsset.mesh.materialPalette.size());
+                        matToLocalSlot.emplace(tag.materialId, localSlot);
+                    }
+                    if (localSlot == 0u) continue;
+                    for (u32 f : tag.faceIndices) {
+                        if (f < triCount) outAsset.mesh.triMaterialIds[f] = localSlot;
+                    }
+                }
+            }
+        } else {
+            synthesizeTagsFromMesh(outAsset.mesh, outAsset.baseMaterialId);
+        }
+    } else {
+        for (auto& tm : tmpMeshes) {
+            for (u32& p : tm.materialPalette) {
+                if (p < matRemap.size() && matRemap[p] != kInvalidU32) p = matRemap[p];
+            }
+        }
+        std::vector<mesh_edit::ConnectSource> srcs;
+        srcs.reserve(occs.size());
+        for (const auto& o : occs) {
+            if (o.meshIndex < tmpMeshes.size() && !tmpMeshes[o.meshIndex].indices.empty()) {
+                u32 dstMat = kInvalidU32;
+                if (o.materialId < matRemap.size()) dstMat = matRemap[o.materialId];
+                if (outAsset.baseMaterialId == kInvalidU32 && dstMat != kInvalidU32) outAsset.baseMaterialId = dstMat;
+                srcs.push_back({&tmpMeshes[o.meshIndex], o.world, dstMat});
+            }
+        }
+        if (srcs.empty() || !mesh_edit::connectMeshes(srcs, outAsset.mesh) || outAsset.mesh.indices.empty()) {
+            if (outError) *outError = "Stock asset contained no geometry: " + relAsset;
+            return false;
+        }
+        synthesizeTagsFromMesh(outAsset.mesh, outAsset.baseMaterialId);
+    }
+
+    if (!sap.librarySlots.empty()) {
+        outAsset.librarySlots = sap.librarySlots;
+    } else {
+        outAsset.librarySlots.reserve(outAsset.materialTags.size());
+        for (u32 si = 0; si < outAsset.materialTags.size(); ++si) {
+            const auto& tag = outAsset.materialTags[si];
+            if (tag.materialId >= targetScene.materials().size()) continue;
+            plants::PlantLibrarySlot sl{};
+            sl.uid         = tag.tagUid.isValid() ? tag.tagUid.toHex() : targetScene.allocateFreshGuid().toHex();
+            sl.materialUid = targetScene.materials()[tag.materialId].uid.toHex();
+            sl.index       = si;
+            outAsset.librarySlots.push_back(std::move(sl));
+        }
+    }
+
+    if (std::abs(outAsset.mesh.creaseAngleDeg - sap.creaseAngleDeg) > 1e-4f) {
+        outAsset.mesh.creaseAngleDeg = sap.creaseAngleDeg;
+        mesh_edit::recomputeCreaseNormalsPreservingUvs(outAsset.mesh);
+    }
+    outAsset.mesh.recomputeBounds();
+    return !outAsset.mesh.indices.empty();
+}
+#endif
 
 } // namespace frame::hash

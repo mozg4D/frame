@@ -972,8 +972,23 @@ bool extractJsonStringField(std::string_view json, std::string_view key, std::st
     ++p;
     outVal.clear();
     while (p < json.size() && json[p] != '"') {
-        if (json[p] == '\\' && p + 1 < json.size()) { ++p; outVal.push_back(json[p++]); }
-        else outVal.push_back(json[p++]);
+        if (json[p] == '\\' && p + 1 < json.size()) {
+            ++p;
+            const char esc = json[p++];
+            switch (esc) {
+                case 'n':  outVal.push_back('\n'); break;
+                case 'r':  outVal.push_back('\r'); break;
+                case 't':  outVal.push_back('\t'); break;
+                case 'b':  outVal.push_back('\b'); break;
+                case 'f':  outVal.push_back('\f'); break;
+                case '"':  outVal.push_back('"');  break;
+                case '\\': outVal.push_back('\\'); break;
+                case '/':  outVal.push_back('/');  break;
+                default:   outVal.push_back(esc);  break;
+            }
+        } else {
+            outVal.push_back(json[p++]);
+        }
     }
     return true;
 }
