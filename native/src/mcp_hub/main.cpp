@@ -7,6 +7,7 @@
 
 #include "ws_hub.hpp"
 #include "mcp_json.hpp"
+#include "mcp_legacy_filter.hpp"
 #include "mcp_register.hpp"
 
 #include <fcntl.h>
@@ -357,14 +358,29 @@ std::string handleMcpRequest(FrameHubServer& hub, std::string_view rawJson) {
         if (toolName == "frame_tools_search") {
             payload.set("op", Json::makeString("listTools"));
         } else if (toolName == "frame_call") {
+            const std::string subTool = cleanArgs.getString("tool");
+            if (isLegacyNativeTool(subTool)) {
+                return dumpJson(makeRpcOk(id, makeToolTextResult(
+                    "Legacy native command '" + subTool + "' is disabled in MCP; use frame_tools_search to find the canonical frameAI tool.", true)));
+            }
             payload.set("op", Json::makeString("call"));
-            payload.set("tool", Json::makeString(cleanArgs.getString("tool")));
+            payload.set("tool", Json::makeString(subTool));
             if (const Json* sub = cleanArgs.get("args"); sub && sub->isObject()) payload.set("args", *sub);
             else payload.set("args", Json::makeObject());
         } else if (toolName == "frame_batch") {
             payload.set("op", Json::makeString("batch"));
-            if (const Json* c = cleanArgs.get("calls"); c && c->isArray()) payload.set("calls", *c);
-            else payload.set("calls", Json::makeArray());
+            if (const Json* c = cleanArgs.get("calls"); c && c->isArray()) {
+                for (const auto& entry : c->arr) {
+                    const std::string cn = !entry.getString("tool").empty() ? entry.getString("tool") : entry.getString("name");
+                    if (isLegacyNativeTool(cn)) {
+                        return dumpJson(makeRpcOk(id, makeToolTextResult(
+                            "Legacy native command '" + cn + "' is disabled in MCP; use frame_tools_search to find the canonical frameAI tool.", true)));
+                    }
+                }
+                payload.set("calls", *c);
+            } else {
+                payload.set("calls", Json::makeArray());
+            }
             payload.set("stopOnError", Json::makeBool(cleanArgs.getBool("stopOnError", true)));
         } else {
             // Convert underscore MCP tool name -> canonical dot frameAI tool name
@@ -389,7 +405,9 @@ std::string handleMcpRequest(FrameHubServer& hub, std::string_view rawJson) {
                 if (!q.empty()) {
                     Json filtered = Json::makeArray();
                     for (const auto& item : toolsArrPtr->arr) {
-                        const std::string nm = net::toLowerAscii(item.getString("name"));
+                        const std::string rawName = item.getString("name");
+                        if (isLegacyNativeTool(rawName)) continue;
+                        const std::string nm = net::toLowerAscii(rawName);
                         const std::string ds = net::toLowerAscii(item.getString("description"));
                         if (nm.find(q) != std::string::npos || ds.find(q) != std::string::npos) {
                             filtered.arr.push_back(item);
@@ -399,8 +417,10 @@ std::string handleMcpRequest(FrameHubServer& hub, std::string_view rawJson) {
                 } else {
                     Json compact = Json::makeArray();
                     for (const auto& item : toolsArrPtr->arr) {
+                        const std::string rawName = item.getString("name");
+                        if (isLegacyNativeTool(rawName)) continue;
                         Json c = Json::makeObject();
-                        c.set("name", Json::makeString(item.getString("name")));
+                        c.set("name", Json::makeString(rawName));
                         c.set("description", Json::makeString(item.getString("description")));
                         compact.arr.push_back(std::move(c));
                     }
