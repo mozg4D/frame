@@ -351,7 +351,8 @@ export async function webSyncContractChecks(options = {}) {
     assert.equal(res.ok, true, 'UI icon sync drifted: ' + JSON.stringify(res));
     assert.ok(!html.includes('id="frame-spline-font"'), 'Redundant embedded font blob must stay removed');
     assert.ok(!html.includes('function FrameAffineSIMD('), 'Redundant stl-simd FrameAffineSIMD must stay removed');
-    assert.equal((html.match(/AGFzbQE/g) || []).length, 1, 'Only frame-unite-wasm base64 blob may remain');
+    assert.ok(!html.includes('id="frame-unite-wasm"'), 'Legacy embedded frame-unite-wasm blob must stay removed');
+    assert.equal((html.match(/AGFzbQE/g) || []).length, 0, 'index.html must contain zero embedded base64 WASM blobs');
     return res;
   });
 

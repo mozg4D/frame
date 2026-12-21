@@ -284,6 +284,34 @@ export async function loadFrameWasm(wasmSource) {
             }
         },
 
+        uniteKernel() {
+            return {
+                memory: mem,
+                malloc: ex.frame_wasm_alloc,
+                free: ex.frame_wasm_free,
+                prepare: ex.frame_wasm_unite_prepare,
+                begin_surface: ex.frame_wasm_unite_begin_surface,
+                end_surface: ex.frame_wasm_unite_end_surface,
+                surface_counts: ex.frame_wasm_unite_surface_counts,
+                perimeter_counts: ex.frame_wasm_unite_perimeter_counts,
+                surface_vertices: ex.frame_wasm_unite_surface_vertices,
+                surface_indices: ex.frame_wasm_unite_surface_indices,
+                resize_surface: ex.frame_wasm_unite_resize_surface,
+                finish_surface: ex.frame_wasm_unite_finish_surface,
+                contour_slab: ex.frame_wasm_unite_contour_slab,
+                begin_volume: ex.frame_wasm_unite_begin_volume,
+                end_volume: ex.frame_wasm_unite_end_volume,
+                volume_slab: ex.frame_wasm_unite_volume_slab,
+                begin_filter: ex.frame_wasm_unite_begin_filter,
+                filter_tile: ex.frame_wasm_unite_filter_tile,
+                accept_filter_tile: ex.frame_wasm_unite_accept_filter_tile,
+                finish_filter: ex.frame_wasm_unite_finish_filter,
+                volume_bytes: ex.frame_wasm_unite_volume_bytes,
+                contour_volume: ex.frame_wasm_unite_contour_volume,
+                refine_contour: ex.frame_wasm_unite_refine_contour,
+            };
+        },
+
         retopoQem(mesh, opts = {}) {
             const p = allocBytes(mesh.positions);
             const i = allocBytes(mesh.indices);
@@ -2140,6 +2168,462 @@ export async function loadFrameWasm(wasmSource) {
 
         extrusionPlanFree(token) {
             return token ? ex.frame_wasm_extrusion_plan_free(token >>> 0) !== 0 : false;
+        },
+
+        booleanPrepareOperand(parts) {
+            const list = Array.isArray(parts) ? parts : [parts];
+            const allocs = [];
+            const descBuf = new ArrayBuffer(Math.max(1, list.length) * 28);
+            const dvDesc = new DataView(descBuf);
+            try {
+                for (let i = 0; i < list.length; i++) {
+                    const p = list[i];
+                    const pos = p.positions instanceof Float32Array ? p.positions : Float32Array.from(p.positions || []);
+                    const idx = p.indices instanceof Uint32Array ? p.indices : Uint32Array.from(p.indices || []);
+                    const mat = p.faceMaterials ? (p.faceMaterials instanceof Uint32Array ? p.faceMaterials : Uint32Array.from(p.faceMaterials)) : null;
+                    const mx = p.matrix ? (p.matrix instanceof Float64Array ? p.matrix : Float64Array.from(p.matrix)) : null;
+                    const pPos = pos.length ? allocBytes(pos) : 0; if (pPos) allocs.push(pPos);
+                    const pIdx = idx.length ? allocBytes(idx) : 0; if (pIdx) allocs.push(pIdx);
+                    const pMat = mat && mat.length ? allocBytes(mat) : 0; if (pMat) allocs.push(pMat);
+                    const pMx = mx && mx.length === 16 ? allocBytes(mx) : 0; if (pMx) allocs.push(pMx);
+                    const o = i * 28;
+                    dvDesc.setUint32(o + 0, pPos, true);
+                    dvDesc.setUint32(o + 4, (pos.length / 3) >>> 0, true);
+                    dvDesc.setUint32(o + 8, pIdx, true);
+                    dvDesc.setUint32(o + 12, idx.length >>> 0, true);
+                    dvDesc.setUint32(o + 16, pMat, true);
+                    dvDesc.setUint32(o + 20, pMx, true);
+                    dvDesc.setUint32(o + 24, pMx ? 1 : 0, true);
+                }
+                const pDesc = list.length ? allocBytes(new Uint8Array(descBuf)) : 0;
+                if (pDesc) allocs.push(pDesc);
+                const h = ex.frame_wasm_boolean_prepare_operand(pDesc, list.length >>> 0);
+                return h ? takeBytesHandle(h) : null;
+            } finally {
+                for (let i = allocs.length - 1; i >= 0; i--) ex.frame_wasm_free(allocs[i]);
+            }
+        },
+
+        booleanRun(op, partsA, partsB, opts = {}) {
+            const listA = Array.isArray(partsA) ? partsA : [partsA];
+            const listB = Array.isArray(partsB) ? partsB : [partsB];
+            const allocs = [];
+            const packParts = (list) => {
+                if (!list.length) return 0;
+                const buf = new ArrayBuffer(list.length * 28);
+                const d = new DataView(buf);
+                for (let i = 0; i < list.length; i++) {
+                    const p = list[i];
+                    const pos = p.positions instanceof Float32Array ? p.positions : Float32Array.from(p.positions || []);
+                    const idx = p.indices instanceof Uint32Array ? p.indices : Uint32Array.from(p.indices || []);
+                    const mat = p.faceMaterials ? (p.faceMaterials instanceof Uint32Array ? p.faceMaterials : Uint32Array.from(p.faceMaterials)) : null;
+                    const mx = p.matrix ? (p.matrix instanceof Float64Array ? p.matrix : Float64Array.from(p.matrix)) : null;
+                    const pPos = pos.length ? allocBytes(pos) : 0; if (pPos) allocs.push(pPos);
+                    const pIdx = idx.length ? allocBytes(idx) : 0; if (pIdx) allocs.push(pIdx);
+                    const pMat = mat && mat.length ? allocBytes(mat) : 0; if (pMat) allocs.push(pMat);
+                    const pMx = mx && mx.length === 16 ? allocBytes(mx) : 0; if (pMx) allocs.push(pMx);
+                    const o = i * 28;
+                    d.setUint32(o + 0, pPos, true);
+                    d.setUint32(o + 4, (pos.length / 3) >>> 0, true);
+                    d.setUint32(o + 8, pIdx, true);
+                    d.setUint32(o + 12, idx.length >>> 0, true);
+                    d.setUint32(o + 16, pMat, true);
+                    d.setUint32(o + 20, pMx, true);
+                    d.setUint32(o + 24, pMx ? 1 : 0, true);
+                }
+                const ptr = allocBytes(new Uint8Array(buf));
+                allocs.push(ptr);
+                return ptr;
+            };
+            let sess = 0, resH = 0;
+            try {
+                const pA = packParts(listA);
+                const pB = packParts(listB);
+                const preA = opts.prepreparedA || null;
+                const preB = opts.prepreparedB || null;
+                const pPreA = preA && preA.byteLength ? allocBytes(preA) : 0; if (pPreA) allocs.push(pPreA);
+                const pPreB = preB && preB.byteLength ? allocBytes(preB) : 0; if (pPreB) allocs.push(pPreB);
+                const wantFilter = typeof opts.filter === 'function' ? 1 : 0;
+                sess = ex.frame_wasm_boolean_begin(
+                    op >>> 0, pA, listA.length >>> 0, pB, listB.length >>> 0,
+                    pPreA, preA ? preA.byteLength >>> 0 : 0,
+                    pPreB, preB ? preB.byteLength >>> 0 : 0,
+                    opts.remotePreparedUsed ? 1 : 0, wantFilter
+                );
+                if (!sess) throw new Error(lastError());
+                let masks = null, filterMs = 0;
+                if (wantFilter) {
+                    const shp = ex.frame_wasm_boolean_session_header(sess);
+                    const sd = dv();
+                    if (sd.getUint32(shp, true) !== 0) {
+                        const bap = sd.getUint32(shp + 4, true), bal = sd.getUint32(shp + 8, true);
+                        const bbp = sd.getUint32(shp + 12, true), bbl = sd.getUint32(shp + 16, true);
+                        const boxesA = bap && bal ? new Uint32Array(mem.buffer, bap, bal).slice() : new Uint32Array(0);
+                        const boxesB = bbp && bbl ? new Uint32Array(mem.buffer, bbp, bbl).slice() : new Uint32Array(0);
+                        const t0 = performance.now();
+                        masks = opts.filter([boxesA, boxesB]);
+                        filterMs = performance.now() - t0;
+                    }
+                }
+                const mA = masks && masks[0] ? masks[0] : null;
+                const mB = masks && masks[1] ? masks[1] : null;
+                const pMA = mA && mA.length ? allocBytes(mA) : 0; if (pMA) allocs.push(pMA);
+                const pMB = mB && mB.length ? allocBytes(mB) : 0; if (pMB) allocs.push(pMB);
+                const cp = opts.cagePoints ? (opts.cagePoints instanceof Float32Array ? opts.cagePoints : Float32Array.from(opts.cagePoints)) : null;
+                const cl = opts.cageLines ? (opts.cageLines instanceof Uint32Array ? opts.cageLines : Uint32Array.from(opts.cageLines)) : null;
+                const pCP = cp && cp.length ? allocBytes(cp) : 0; if (pCP) allocs.push(pCP);
+                const pCL = cl && cl.length ? allocBytes(cl) : 0; if (pCL) allocs.push(pCL);
+                const sToFinish = sess;
+                sess = 0; // finish always consumes session
+                resH = ex.frame_wasm_boolean_finish(
+                    sToFinish,
+                    pMA, mA ? mA.length >>> 0 : 0,
+                    pMB, mB ? mB.length >>> 0 : 0,
+                    mA && mB ? (mA.byteLength + mB.byteLength) >>> 0 : 0,
+                    filterMs,
+                    pCP, cp ? cp.length >>> 0 : 0,
+                    pCL, cl ? cl.length >>> 0 : 0
+                );
+                if (!resH) throw new Error(lastError());
+                const rhp = ex.frame_wasm_boolean_result_header(resH);
+                const rd = dv();
+                const rc = rd.getInt32(rhp + 0, true);
+                const vc = rd.getUint32(rhp + 4, true);
+                const ic = rd.getUint32(rhp + 8, true);
+                const svc = rd.getUint32(rhp + 12, true);
+                const sic = rd.getUint32(rhp + 16, true);
+                const dec = rd.getUint32(rhp + 20, true);
+                const posPtr = rd.getUint32(rhp + 24, true);
+                const idxPtr = rd.getUint32(rhp + 28, true);
+                const matPtr = rd.getUint32(rhp + 32, true);
+                const srcPtr = rd.getUint32(rhp + 36, true);
+                const seamPosPtr = rd.getUint32(rhp + 40, true);
+                const seamIdxPtr = rd.getUint32(rhp + 44, true);
+                const dispPtr = rd.getUint32(rhp + 48, true);
+                const repPtr = rd.getUint32(rhp + 52, true);
+                const repLen = rd.getUint32(rhp + 56, true);
+                return {
+                    rc,
+                    positions: posPtr && vc ? new Float32Array(mem.buffer, posPtr, vc * 3).slice() : new Float32Array(0),
+                    indices: idxPtr && ic ? new Uint32Array(mem.buffer, idxPtr, ic).slice() : new Uint32Array(0),
+                    faceMaterials: matPtr && ic ? new Uint32Array(mem.buffer, matPtr, ic / 3).slice() : new Uint32Array(0),
+                    triangleSources: srcPtr && ic ? new Int32Array(mem.buffer, srcPtr, ic / 3).slice() : new Int32Array(0),
+                    seamPositions: seamPosPtr && svc ? new Float32Array(mem.buffer, seamPosPtr, svc * 3).slice() : new Float32Array(0),
+                    seamIndices: seamIdxPtr && sic ? new Uint32Array(mem.buffer, seamIdxPtr, sic).slice() : new Uint32Array(0),
+                    displayEdges: dispPtr && dec ? new Uint32Array(mem.buffer, dispPtr, dec).slice() : new Uint32Array(0),
+                    report: repPtr && repLen ? JSON.parse(textDecoder.decode(new Uint8Array(mem.buffer, repPtr, repLen))) : {},
+                };
+            } finally {
+                if (resH) ex.frame_wasm_boolean_result_free(resH);
+                if (sess) ex.frame_wasm_boolean_session_free(sess);
+                for (let i = allocs.length - 1; i >= 0; i--) ex.frame_wasm_free(allocs[i]);
+            }
+        },
+
+        booleanPlanar(contoursA, contoursB, op, curveSource = null) {
+            const cA = contoursA || [], cB = contoursB || [];
+            let size = 16;
+            for (const loops of [cA, cB]) for (const l of loops) size += 4 + l.length * 16;
+            if (curveSource) {
+                size += 4 + (curveSource.curves?.length || 0) * (64 + 12 + 8);
+                for (let side = 0; side < 2; side++) {
+                    const loops = curveSource.edges?.[side] || [];
+                    size += 4;
+                    for (const l of loops) size += 4 + l.length * 20;
+                }
+            }
+            const buf = new ArrayBuffer(size);
+            const d = new DataView(buf);
+            let o = 0;
+            d.setUint32(o, op >>> 0, true); o += 4;
+            d.setUint32(o, curveSource ? 1 : 0, true); o += 4;
+            d.setUint32(o, cA.length >>> 0, true); o += 4;
+            d.setUint32(o, cB.length >>> 0, true); o += 4;
+            for (const loops of [cA, cB]) {
+                for (const l of loops) {
+                    d.setUint32(o, l.length >>> 0, true); o += 4;
+                    for (const p of l) {
+                        d.setFloat64(o, p[0], true); o += 8;
+                        d.setFloat64(o, p[1], true); o += 8;
+                    }
+                }
+            }
+            if (curveSource) {
+                const cs = curveSource.curves || [];
+                d.setUint32(o, cs.length >>> 0, true); o += 4;
+                for (let i = 0; i < cs.length; i++) {
+                    const c = cs[i];
+                    for (let k = 0; k < 4; k++) {
+                        d.setFloat64(o, c.cp[k][0], true); o += 8;
+                        d.setFloat64(o, c.cp[k][1], true); o += 8;
+                    }
+                    d.setUint32(o, (c.path ?? i) >>> 0, true); o += 4;
+                    d.setUint32(o, (c.piece ?? 0) >>> 0, true); o += 4;
+                    d.setUint32(o, c.soft ? 1 : 0, true); o += 4;
+                    d.setFloat64(o, c.angle ?? 10, true); o += 8;
+                }
+                for (let side = 0; side < 2; side++) {
+                    const loops = curveSource.edges?.[side] || [];
+                    d.setUint32(o, loops.length >>> 0, true); o += 4;
+                    for (const l of loops) {
+                        d.setUint32(o, l.length >>> 0, true); o += 4;
+                        for (const sp of l) {
+                            d.setUint32(o, sp.curve >>> 0, true); o += 4;
+                            d.setFloat64(o, sp.t0, true); o += 8;
+                            d.setFloat64(o, sp.t1, true); o += 8;
+                        }
+                    }
+                }
+            }
+            const pIn = allocBytes(new Uint8Array(buf));
+            let raw;
+            try {
+                raw = takeBytesHandle(ex.frame_wasm_boolean_planar(pIn, buf.byteLength >>> 0));
+            } finally {
+                ex.frame_wasm_free(pIn);
+            }
+            const rv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+            let ro = 0;
+            const outContoursCount = rv.getUint32(ro, true); ro += 4;
+            const outHasCurves = rv.getUint32(ro, true) !== 0; ro += 4;
+            const outCurveContoursCount = rv.getUint32(ro, true); ro += 4;
+            const coincidentPairs = rv.getUint32(ro, true); ro += 4;
+            const addedSamples = rv.getUint32(ro, true); ro += 4;
+            const inputEdges = rv.getUint32(ro, true); ro += 4;
+            const pairTests = rv.getUint32(ro, true); ro += 4;
+            const intersections = rv.getUint32(ro, true); ro += 4;
+            const testedSegments = rv.getUint32(ro, true); ro += 4;
+            const outputEdges = rv.getUint32(ro, true); ro += 4;
+            const outputContours = rv.getUint32(ro, true); ro += 4;
+            const editableSegments = rv.getUint32(ro, true); ro += 4;
+            const refinedJunctions = rv.getUint32(ro, true); ro += 4;
+            ro += 4; // align 8
+            const alignMs = rv.getFloat64(ro, true); ro += 8;
+            const tolerance = rv.getFloat64(ro, true); ro += 8;
+            const wallMs = rv.getFloat64(ro, true); ro += 8;
+            const maxJunctionResidual = rv.getFloat64(ro, true); ro += 8;
+            const contours = [];
+            for (let i = 0; i < outContoursCount; i++) {
+                const len = rv.getUint32(ro, true); ro += 4;
+                const loop = new Array(len);
+                for (let j = 0; j < len; j++) {
+                    const x = rv.getFloat64(ro, true); ro += 8;
+                    const y = rv.getFloat64(ro, true); ro += 8;
+                    loop[j] = [x, y];
+                }
+                contours.push(loop);
+            }
+            const out = {
+                contours,
+                report: {
+                    backend: 'planar-boundary-r6',
+                    planar: true,
+                    empty: !contours.length,
+                    trusted: true,
+                    curveAlignment: outHasCurves ? { coincidentPairs, addedSamples, milliseconds: alignMs } : null,
+                    inputEdges, pairTests, intersections, testedSegments, outputEdges, outputContours,
+                    tolerance, wallMilliseconds: wallMs,
+                },
+            };
+            if (outHasCurves) {
+                const curveContours = [];
+                for (let i = 0; i < outCurveContoursCount; i++) {
+                    const len = rv.getUint32(ro, true); ro += 4;
+                    const loop = new Array(len);
+                    for (let j = 0; j < len; j++) {
+                        const cp = new Array(4);
+                        for (let k = 0; k < 4; k++) {
+                            const x = rv.getFloat64(ro, true); ro += 8;
+                            const y = rv.getFloat64(ro, true); ro += 8;
+                            cp[k] = [x, y];
+                        }
+                        const curve = rv.getUint32(ro, true); ro += 4;
+                        const soft = rv.getUint32(ro, true) !== 0; ro += 4;
+                        const t0 = rv.getFloat64(ro, true); ro += 8;
+                        const t1 = rv.getFloat64(ro, true); ro += 8;
+                        const angle = rv.getFloat64(ro, true); ro += 8;
+                        loop[j] = { cp, curve, t0, t1, angle, soft };
+                    }
+                    curveContours.push(loop);
+                }
+                out.curveContours = curveContours;
+                out.curveReport = {
+                    method: 'source-cubic-spans',
+                    editableSegments, refinedJunctions, maxJunctionResidual,
+                };
+            }
+            return out;
+        },
+
+        booleanFloatCheck(positions, indices, expectsClosed = true) {
+            const p = positions instanceof Float32Array ? positions : Float32Array.from(positions);
+            const ix = indices instanceof Uint32Array ? indices : Uint32Array.from(indices);
+            const pPos = p.length ? allocBytes(p) : 0;
+            const pIdx = ix.length ? allocBytes(ix) : 0;
+            try {
+                const raw = takeBytesHandle(ex.frame_wasm_boolean_float_check(pPos, p.length >>> 0, pIdx, ix.length >>> 0, expectsClosed ? 1 : 0));
+                const v = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+                if (!v.getUint32(0, true)) return null;
+                const repLen = v.getUint32(20, true);
+                const repeatCorners = repLen ? new Uint32Array(raw.buffer, raw.byteOffset + 24, repLen).slice() : new Uint32Array(0);
+                return {
+                    boundaryEdges: v.getUint32(4, true),
+                    nonManifoldEdges: v.getUint32(8, true),
+                    fastPath: v.getUint32(12, true) !== 0,
+                    topologyValid: v.getUint32(16, true) !== 0,
+                    repeatCorners,
+                };
+            } finally {
+                if (pIdx) ex.frame_wasm_free(pIdx);
+                if (pPos) ex.frame_wasm_free(pPos);
+            }
+        },
+
+        booleanDisplayEdges(positions, indices, cagePoints = null, cageLines = null, seamPositions = null, seamIndices = null, repeatCorners = null) {
+            const p = positions instanceof Float32Array ? positions : Float32Array.from(positions || []);
+            const ix = indices instanceof Uint32Array ? indices : Uint32Array.from(indices || []);
+            const cp = cagePoints ? (cagePoints instanceof Float32Array ? cagePoints : Float32Array.from(cagePoints)) : new Float32Array(0);
+            const cl = cageLines ? (cageLines instanceof Uint32Array ? cageLines : Uint32Array.from(cageLines)) : new Uint32Array(0);
+            const sp = seamPositions ? (seamPositions instanceof Float32Array ? seamPositions : Float32Array.from(seamPositions)) : new Float32Array(0);
+            const si = seamIndices ? (seamIndices instanceof Uint32Array ? seamIndices : Uint32Array.from(seamIndices)) : new Uint32Array(0);
+            const rc = repeatCorners ? (repeatCorners instanceof Uint32Array ? repeatCorners : Uint32Array.from(repeatCorners)) : new Uint32Array(0);
+            const allocs = [];
+            const a = (arr) => { const ptr = arr.length ? allocBytes(arr) : 0; if (ptr) allocs.push(ptr); return ptr; };
+            try {
+                const raw = takeBytesHandle(ex.frame_wasm_boolean_display_edges(
+                    a(p), p.length >>> 0, a(ix), ix.length >>> 0,
+                    a(cp), cp.length >>> 0, a(cl), cl.length >>> 0,
+                    a(sp), sp.length >>> 0, a(si), si.length >>> 0,
+                    a(rc), rc.length >>> 0
+                ));
+                return raw.byteLength ? new Uint32Array(raw.buffer, raw.byteOffset, raw.byteLength >>> 2).slice() : new Uint32Array(0);
+            } finally {
+                for (let i = allocs.length - 1; i >= 0; i--) ex.frame_wasm_free(allocs[i]);
+            }
+        },
+
+        booleanTriangulatePslg(points, outer, segs) {
+            const xy = new Float64Array(points.length * 2);
+            for (let i = 0; i < points.length; i++) {
+                xy[i * 2] = Array.isArray(points[i]) ? points[i][0] : points[i].x;
+                xy[i * 2 + 1] = Array.isArray(points[i]) ? points[i][1] : points[i].y;
+            }
+            const oArr = Uint32Array.from(outer);
+            const sArr = new Uint32Array(segs.length * 2);
+            for (let i = 0; i < segs.length; i++) { sArr[i * 2] = segs[i][0]; sArr[i * 2 + 1] = segs[i][1]; }
+            const pXY = xy.length ? allocBytes(xy) : 0;
+            const pO = oArr.length ? allocBytes(oArr) : 0;
+            const pS = sArr.length ? allocBytes(sArr) : 0;
+            try {
+                const raw = takeBytesHandle(ex.frame_wasm_boolean_triangulate_pslg(pXY, points.length >>> 0, pO, oArr.length >>> 0, pS, segs.length >>> 0));
+                const v = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+                const ok = v.getUint32(0, true) !== 0;
+                const tc = v.getUint32(4, true);
+                const tris = [];
+                for (let i = 0; i < tc; i++) {
+                    const base = 8 + i * 12;
+                    tris.push([v.getUint32(base, true), v.getUint32(base + 4, true), v.getUint32(base + 8, true)]);
+                }
+                return { ok, tris };
+            } finally {
+                if (pS) ex.frame_wasm_free(pS);
+                if (pO) ex.frame_wasm_free(pO);
+                if (pXY) ex.frame_wasm_free(pXY);
+            }
+        },
+
+        booleanRayVoteBatch(posF64, triV, rays) {
+            const p = posF64 instanceof Float64Array ? posF64 : Float64Array.from(posF64);
+            const ix = triV instanceof Uint32Array ? triV : Uint32Array.from(triV);
+            const r = new Float64Array(rays.length * 6);
+            for (let i = 0; i < rays.length; i++) r.set(rays[i], i * 6);
+            const pP = p.length ? allocBytes(p) : 0;
+            const pI = ix.length ? allocBytes(ix) : 0;
+            const pR = r.length ? allocBytes(r) : 0;
+            try {
+                const raw = takeBytesHandle(ex.frame_wasm_boolean_ray_vote_batch(pP, (p.length / 3) >>> 0, pI, ix.length >>> 0, pR, rays.length >>> 0));
+                const v = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+                const nodeCount = v.getUint32(0, true);
+                const triCount = v.getUint32(4, true);
+                const rayCount = v.getUint32(8, true);
+                const leafCount = v.getUint32(12, true);
+                const votes = new Int32Array(raw.buffer, raw.byteOffset + 16, rayCount).slice();
+                const leaves = [];
+                let lo = 16 + rayCount * 4;
+                for (let i = 0; i < leafCount; i++) {
+                    leaves.push({ start: v.getUint32(lo, true), end: v.getUint32(lo + 4, true) });
+                    lo += 8;
+                }
+                return { nodeCount, triCount, votes, leaves };
+            } finally {
+                if (pR) ex.frame_wasm_free(pR);
+                if (pI) ex.frame_wasm_free(pI);
+                if (pP) ex.frame_wasm_free(pP);
+            }
+        },
+
+        booleanRayLeavesCheck(posF64, triV, rays) {
+            const p = posF64 instanceof Float64Array ? posF64 : Float64Array.from(posF64);
+            const ix = triV instanceof Uint32Array ? triV : Uint32Array.from(triV);
+            const r = new Float64Array(rays.length * 6);
+            for (let i = 0; i < rays.length; i++) r.set(rays[i], i * 6);
+            const pP = p.length ? allocBytes(p) : 0;
+            const pI = ix.length ? allocBytes(ix) : 0;
+            const pR = r.length ? allocBytes(r) : 0;
+            try {
+                const raw = takeBytesHandle(ex.frame_wasm_boolean_ray_leaves_check(pP, (p.length / 3) >>> 0, pI, ix.length >>> 0, pR, rays.length >>> 0));
+                const v = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+                let o = 0;
+                const initialNodes = v.getUint32(o, true); o += 4;
+                const rayCount = v.getUint32(o, true); o += 4;
+                const results = [];
+                for (let i = 0; i < rayCount; i++) {
+                    const afterNodes = v.getUint32(o, true); o += 4;
+                    const leafCount = v.getUint32(o, true); o += 4;
+                    const leaves = [];
+                    for (let j = 0; j < leafCount; j++) {
+                        leaves.push({ start: v.getUint32(o, true), end: v.getUint32(o + 4, true) });
+                        o += 8;
+                    }
+                    results.push({ afterNodes, leaves });
+                }
+                return { initialNodes, results };
+            } finally {
+                if (pR) ex.frame_wasm_free(pR);
+                if (pI) ex.frame_wasm_free(pI);
+                if (pP) ex.frame_wasm_free(pP);
+            }
+        },
+
+        booleanTopoCheck(positions, indices, offset = 0, queries = []) {
+            const p = positions instanceof Float32Array ? positions : Float32Array.from(positions);
+            const ix = indices instanceof Uint32Array ? indices : Uint32Array.from(indices);
+            const q = new Uint32Array(queries.length * 3);
+            for (let i = 0; i < queries.length; i++) { q[i * 3] = queries[i][0]; q[i * 3 + 1] = queries[i][1]; q[i * 3 + 2] = queries[i][2]; }
+            const pP = p.length ? allocBytes(p) : 0;
+            const pI = ix.length ? allocBytes(ix) : 0;
+            const pQ = q.length ? allocBytes(q) : 0;
+            try {
+                const raw = takeBytesHandle(ex.frame_wasm_boolean_topo_check(pP, (p.length / 3) >>> 0, pI, ix.length >>> 0, offset >>> 0, pQ, queries.length >>> 0));
+                const v = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+                let o = 0;
+                const faceCount = v.getUint32(o, true); o += 4;
+                const edgeCount = v.getUint32(o, true); o += 4;
+                const windingRepairs = v.getUint32(o, true); o += 4;
+                const nonManifoldEdges = v.getUint32(o, true); o += 4;
+                const triVLen = v.getUint32(o, true); o += 4;
+                const adjLen = v.getUint32(o, true); o += 4;
+                const qCount = v.getUint32(o, true); o += 4;
+                const triV = triVLen ? new Uint32Array(raw.buffer, raw.byteOffset + o, triVLen).slice() : new Uint32Array(0); o += triVLen * 4;
+                const triE = triVLen ? new Uint32Array(raw.buffer, raw.byteOffset + o, triVLen).slice() : new Uint32Array(0); o += triVLen * 4;
+                const adj = adjLen ? new Int32Array(raw.buffer, raw.byteOffset + o, adjLen).slice() : new Int32Array(0); o += adjLen * 4;
+                const answers = qCount ? new Int32Array(raw.buffer, raw.byteOffset + o, qCount).slice() : new Int32Array(0);
+                return { faceCount, edgeCount, stats: { windingRepairs, nonManifoldEdges }, triV, triE, adj, answers };
+            } finally {
+                if (pQ) ex.frame_wasm_free(pQ);
+                if (pI) ex.frame_wasm_free(pI);
+                if (pP) ex.frame_wasm_free(pP);
+            }
         },
     };
 

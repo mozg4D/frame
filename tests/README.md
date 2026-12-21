@@ -32,7 +32,7 @@ npm run test:atomic        # Atomic plugin physics & WebGPU suite
 - Doc, UV, and popup helper CPU tests extract embedded code from `index.html` via `tests/documentation-source.mjs`.
 - Downloaded geometry corpora (`tests/scenes/ply/`, `obj-import/`, `print-formats/`, `svg/`, `step/`, `dxf/`) use `-text` in `.gitattributes` to preserve exact bytes and upstream license notices; refresh scripts are `tests/scenes/fetch-corpora.mjs` and `tests/step-reference.py`.
 - Deterministic scene generators live in `tests/scenes/` (`generate-unique.mjs`, `generate-release.mjs --hands|--stress`, `generate-material-gallery.mjs`, `generate-engineering-zoo.mjs`). Heavy local fixtures stay git-ignored and are never modified in place (`current-release-fixture.mjs` writes temporary copies under `tests/results/`).
-- Shared C++23 WASM core rebuilds via `native\build-wasm.cmd` (or paired `npm run build:pair`); legacy Unite kernel rebuilds via `node tools/build-unite.mjs`.
+- Shared C++23 WASM core (including Unite and Boolean kernels) rebuilds via `native\build-wasm.cmd` (or paired `npm run build:pair`).
 
 ## Extending Tests
 

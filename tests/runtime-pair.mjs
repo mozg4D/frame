@@ -1043,8 +1043,7 @@ if(process.argv.includes('--artifacts-only')) {
   const core=await loadActualBrowserFrameWasmCore();
   assert.equal(core.coreSourceId,id,'WASM was built from different sources');
   console.log('PASS source and packaged file checks',id,'(no desktop or GPU execution)');
-  process.exit(0);
-}
+} else {
 const session=await launch({headless:true});
 let api;
 try {
@@ -1188,6 +1187,52 @@ try {
   await splinePatchPair(web,native);
   await customSplineClonerPair(web,native);
   await playerCheck(session,web,id);
+  // Phase 2: Paired WebGPU PWA vs DX12 EXE CSG Boolean & Unite parity + WASM worker stats
+  {
+    const beforeStats = (await web('diagnostics.frame')).wasm.stats;
+    for (const [label, op, posB] of [
+      ['Boolean subtract offset', 'subtract', [40, 30, 20]],
+      ['Boolean union coplanar', 'union', [50, 0, 0]],
+      ['Boolean intersect offset', 'intersect', [40, 30, 20]],
+    ]) {
+      const runBool = async (call) => {
+        await call('scene.new');
+        const a = await call('scene.create', { type: 'cube' });
+        const b = await call('scene.create', { type: 'cube' });
+        await call('transform.apply', { ids: [b.hash], position: posB });
+        const boolObj = await call('scene.create', { type: 'boolean', inputs: [a.hash, b.hash], params: { op } });
+        assert.ok(!boolObj.buildError, `${label} buildError: ${boolObj.buildError}`);
+        return await call('diagnostics.mesh', { id: boolObj.hash, geometry: true });
+      };
+      const [wMesh, nMesh] = await Promise.all([runBool(web), runBool(native)]);
+      assert.ok(wMesh.triangles > 0 && nMesh.triangles > 0, `${label} non-empty`);
+      assert.equal(wMesh.triangles, nMesh.triangles, `${label} triangle count parity (${wMesh.triangles} vs ${nMesh.triangles})`);
+      for (const k of ['min', 'max']) {
+        assert.ok(wMesh.bounds[k].every((v, i) => Math.abs(v - nMesh.bounds[k][i]) < 0.01),
+          `${label} bounds.${k} delta: ${JSON.stringify(wMesh.bounds[k])} vs ${JSON.stringify(nMesh.bounds[k])}`);
+      }
+      console.log(`PASS ${label} (${wMesh.triangles} tris, bounds matched <0.01 mm)`);
+    }
+    const runUnite = async (call) => {
+      await call('scene.new');
+      const a = await call('scene.create', { type: 'cube' });
+      const b = await call('scene.create', { type: 'cube' });
+      await call('transform.apply', { ids: [b.hash], position: [50, 0, 0] });
+      const u = await call('scene.create', { type: 'unite', inputs: [a.hash, b.hash], params: { resolution: 32, smoothing: 0, optimize: 0, fast: true } });
+      assert.ok(!u.buildError, `Unite buildError: ${u.buildError}`);
+      return await call('diagnostics.mesh', { id: u.hash, geometry: true });
+    };
+    const [wUnite, nUnite] = await Promise.all([runUnite(web), runUnite(native)]);
+    assert.ok(wUnite.triangles > 100 && nUnite.triangles > 100, `Unite non-empty (${wUnite.triangles}, ${nUnite.triangles})`);
+    for (const k of ['min', 'max']) {
+      assert.ok(wUnite.bounds[k].every((v, i) => Math.abs(v - nUnite.bounds[k][i]) < 1.5),
+        `Unite bounds.${k} delta: ${JSON.stringify(wUnite.bounds[k])} vs ${JSON.stringify(nUnite.bounds[k])}`);
+    }
+    const afterStats = (await web('diagnostics.frame')).wasm.stats;
+    assert.ok(afterStats.booleanOps > beforeStats.booleanOps, `booleanOps did not increment (${beforeStats.booleanOps} -> ${afterStats.booleanOps})`);
+    assert.ok(afterStats.uniteOps > beforeStats.uniteOps, `uniteOps did not increment (${beforeStats.uniteOps} -> ${afterStats.uniteOps})`);
+    console.log(`PASS Unite pair (${wUnite.triangles} PWA tris / ${nUnite.triangles} EXE tris) + WASM stats (booleanOps +${afterStats.booleanOps - beforeStats.booleanOps}, uniteOps +${afterStats.uniteOps - beforeStats.uniteOps})`);
+  }
   await checkStaleCore(session);
   if(process.argv.includes('--large-cloner')) {
     console.log('Checking 250500 placements including the last four');
@@ -1203,4 +1248,5 @@ try {
       assert.ok(exit.code===0&&exit.quitAcknowledged&&!exit.protocolError,JSON.stringify(exit));
     }
   } finally {await session.close();}
+}
 }

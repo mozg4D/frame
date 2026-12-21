@@ -5,6 +5,8 @@
 #include "core/types.hpp"
 #include "geometry/canonical_mesh.hpp"
 
+#include <span>
+
 namespace frame::cad {
 
 enum class BooleanOp : u8 {
@@ -34,10 +36,25 @@ struct BooleanInput {
     BooleanOp            op       = BooleanOp::Subtract;
 };
 
+struct BooleanPart {
+    const CanonicalMesh* mesh    = nullptr;
+    Mat4d                xform   = Mat4d::identity();
+    u32                  baseMat = kInvalidU32;
+};
+
 // Polygon CSG Boolean (BVH triangle intersections + finite-segment constrained triangulation,
 // winding classification and coplanar tie-breaking). Preserves UVs, cage edges and K.faces;
 // incomplete triangulation or newly introduced exact Float32 edge defects reject publication.
 bool computeMeshBoolean(const BooleanInput& input, CanonicalMesh& outMesh, JobSystem* jobs = nullptr);
+
+// Multi-part Polygon CSG Boolean: passes each operand's parts directly to the shared
+// boolean_kernel so overlapping parts within an operand branch are resolved via exact Union
+// before the A op B evaluation (1:1 parity with PWA evaluateBoolean).
+bool computeMeshBooleanParts(std::span<const BooleanPart> partsA,
+                             std::span<const BooleanPart> partsB,
+                             BooleanOp op,
+                             CanonicalMesh& outMesh,
+                             JobSystem* jobs = nullptr);
 
 // Computes signed volume of a closed triangle mesh (positive for outward CCW winding).
 f64 computeSignedMeshVolume(const CanonicalMesh& mesh);

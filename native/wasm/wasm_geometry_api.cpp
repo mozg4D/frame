@@ -13,6 +13,7 @@
 #include "geometry/retopology.hpp"
 #include "geometry/rmf_ribbon_plan.hpp"
 #include "geometry/spline_patch.hpp"
+#include "geometry/unite_kernel.hpp"
 #include "geometry/uv_tools.hpp"
 
 #include <cstdlib>
@@ -820,4 +821,100 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_quad_patch_topo(
     writeRaw(flSizes.data(), flSizes.size() * 4u, bFaceSizes);
     writeRaw(flRefs.data(),  flRefs.size() * 4u,  bFaceRefs);
     return storeBytesResult(std::move(out));
+}
+
+// =============================================================================
+// Shared Unite Kernel ABI (replaces legacy embedded frame-unite-wasm)
+// =============================================================================
+
+FRAME_WASM_EXPORT int frame_wasm_unite_prepare(
+    unite_kernel::V* soup, uint32_t n, uint32_t* levels, uint32_t* stats,
+    uint32_t resolution, double* cellSize) {
+    return unite_kernel::prepare(soup, n, levels, stats, resolution, cellSize);
+}
+
+FRAME_WASM_EXPORT unite_kernel::Surface* frame_wasm_unite_begin_surface() {
+    return unite_kernel::begin_surface();
+}
+
+FRAME_WASM_EXPORT void frame_wasm_unite_end_surface(unite_kernel::Surface* s) {
+    unite_kernel::end_surface(s);
+}
+
+FRAME_WASM_EXPORT void frame_wasm_unite_surface_counts(const unite_kernel::Surface* s, uint32_t* stats) {
+    unite_kernel::surface_counts(s, stats);
+}
+
+FRAME_WASM_EXPORT void frame_wasm_unite_perimeter_counts(const unite_kernel::Surface* s, uint32_t* p) {
+    unite_kernel::perimeter_counts(s, p);
+}
+
+FRAME_WASM_EXPORT unite_kernel::V* frame_wasm_unite_surface_vertices(unite_kernel::Surface* s) {
+    return unite_kernel::surface_vertices_mut(s);
+}
+
+FRAME_WASM_EXPORT uint32_t* frame_wasm_unite_surface_indices(unite_kernel::Surface* s) {
+    return unite_kernel::surface_indices_mut(s);
+}
+
+FRAME_WASM_EXPORT void frame_wasm_unite_resize_surface(unite_kernel::Surface* s, uint32_t points, uint32_t indices) {
+    unite_kernel::resize_surface(s, points, indices);
+}
+
+FRAME_WASM_EXPORT void frame_wasm_unite_finish_surface(unite_kernel::Surface* s, double pitch, uint32_t* stats) {
+    unite_kernel::finish_surface(s, pitch, stats);
+}
+
+FRAME_WASM_EXPORT int frame_wasm_unite_contour_slab(
+    unite_kernel::Surface* s, const int16_t* field, int nx, int ny, int nz, int firstZ,
+    double ox, double oy, double oz, double pitch, unsigned optimize,
+    const double* xs, const double* ys, const double* zs) {
+    return unite_kernel::contour_slab(s, field, nx, ny, nz, firstZ, ox, oy, oz, pitch, optimize, xs, ys, zs);
+}
+
+FRAME_WASM_EXPORT unite_kernel::Volume* frame_wasm_unite_begin_volume(int x, int y, int z) {
+    return unite_kernel::begin_volume(x, y, z);
+}
+
+FRAME_WASM_EXPORT void frame_wasm_unite_end_volume(unite_kernel::Volume* v) {
+    unite_kernel::end_volume(v);
+}
+
+FRAME_WASM_EXPORT void frame_wasm_unite_volume_slab(
+    unite_kernel::Volume* v, const int16_t* field, int first, int layers) {
+    unite_kernel::volume_slab(v, field, first, layers);
+}
+
+FRAME_WASM_EXPORT int frame_wasm_unite_begin_filter(unite_kernel::Volume* v, double radius) {
+    return unite_kernel::begin_filter(v, radius);
+}
+
+FRAME_WASM_EXPORT int frame_wasm_unite_filter_tile(
+    unite_kernel::Volume* v, int x, int y, int z, int w, int h, int d, int pad, int16_t* dst) {
+    return unite_kernel::filter_tile(v, x, y, z, w, h, d, pad, dst);
+}
+
+FRAME_WASM_EXPORT void frame_wasm_unite_accept_filter_tile(
+    unite_kernel::Volume* v, int x, int y, int z, int w, int h, int d, const int16_t* src) {
+    unite_kernel::accept_filter_tile(v, x, y, z, w, h, d, src);
+}
+
+FRAME_WASM_EXPORT void frame_wasm_unite_finish_filter(unite_kernel::Volume* v) {
+    unite_kernel::finish_filter(v);
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_unite_volume_bytes(const unite_kernel::Volume* v) {
+    return static_cast<uint32_t>(unite_kernel::volume_bytes(v));
+}
+
+FRAME_WASM_EXPORT int frame_wasm_unite_contour_volume(
+    unite_kernel::Surface* s, const unite_kernel::Volume* v,
+    double ox, double oy, double oz, double pitch, unsigned optimization) {
+    return unite_kernel::contour_volume(s, v, ox, oy, oz, pitch, optimization);
+}
+
+FRAME_WASM_EXPORT unsigned frame_wasm_unite_refine_contour(
+    unite_kernel::Surface* s, const unite_kernel::Volume* volume,
+    double ox, double oy, double oz, double pitch, unsigned percent, uint32_t* regionCounts) {
+    return unite_kernel::refine_contour(s, volume, ox, oy, oz, pitch, percent, regionCounts);
 }

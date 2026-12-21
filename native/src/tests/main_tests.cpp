@@ -8,7 +8,9 @@
 #include "editor/plugin_host.hpp"
 #include "editor/selection_tools.hpp"
 #include "editor/transform_gizmo.hpp"
+#include "geometry/boolean_kernel.hpp"
 #include "geometry/cad_generators.hpp"
+#include "geometry/unite_kernel.hpp"
 #include "geometry/cage_resolver.hpp"
 #include "geometry/spline_generators.hpp"
 #include "geometry/spline_outline.hpp"
@@ -14796,6 +14798,119 @@ static void testSharedPwaCore(JobSystem& jobs) {
                           "1 Redo reapplies both Car Paint and Seams to authored blue");
                 }
             }
+        }
+    }
+
+    // Phase 2 Single-Codebase: Shared C++23 Unite Kernel & CSG/Planar Boolean Kernel
+    {
+        // 1. Unite kernel surface speck cleanup (<1 cell solid cluster dropped)
+        auto* uSurf = frame::unite_kernel::begin_surface();
+        CHECK(uSurf != nullptr, "unite_kernel::begin_surface succeeds");
+        frame::unite_kernel::resize_surface(uSurf, 4u, 12u);
+        auto* uVerts = frame::unite_kernel::surface_vertices_mut(uSurf);
+        auto* uIdxs = frame::unite_kernel::surface_indices_mut(uSurf);
+        uVerts[0] = {0.0f, 0.0f, 0.0f};
+        uVerts[1] = {0.5f, 0.0f, 0.0f};
+        uVerts[2] = {0.0f, 0.5f, 0.0f};
+        uVerts[3] = {0.0f, 0.0f, 0.5f};
+        const u32 tetIdx[12] = {0, 2, 1,  0, 1, 3,  0, 3, 2,  1, 2, 3};
+        std::memcpy(uIdxs, tetIdx, sizeof(tetIdx));
+        u32 uFinishStats[6]{};
+        frame::unite_kernel::finish_surface(uSurf, 2.0, uFinishStats);
+        u32 uCnts[4]{};
+        frame::unite_kernel::surface_counts(uSurf, uCnts);
+        CHECK(uFinishStats[1] == 1u && uCnts[1] == 0u,
+              "unite_kernel::finish_surface drops sub-cell solid speck");
+        frame::unite_kernel::end_surface(uSurf);
+
+        // 2. CSG Boolean kernel: open-mesh inherited defects, unbounded materials, triangulatePSLGCore, displayEdges, 2D planar Boolean
+        const CanonicalMesh cubeA = primitives::makeCube(10.0f, 10.0f, 10.0f);
+        const CanonicalMesh cubeB = primitives::makeCube(10.0f, 10.0f, 10.0f);
+        std::vector<f32> posA(cubeA.positions.size() * 3), posB(cubeB.positions.size() * 3);
+        for (size_t i = 0; i < cubeA.positions.size(); ++i) {
+            posA[i * 3 + 0] = cubeA.positions[i].x;
+            posA[i * 3 + 1] = cubeA.positions[i].y;
+            posA[i * 3 + 2] = cubeA.positions[i].z;
+            posB[i * 3 + 0] = cubeB.positions[i].x + 4.0f;
+            posB[i * 3 + 1] = cubeB.positions[i].y + 3.0f;
+            posB[i * 3 + 2] = cubeB.positions[i].z + 2.0f;
+        }
+        // Open box (drop top face -> 10 tris) vs closed cube -> inherited defects valid, 0 new defects
+        {
+            cad::boolean_kernel::RawPart pOpenA{};
+            pOpenA.positions = posA.data();
+            pOpenA.vertexCount = static_cast<u32>(cubeA.positions.size());
+            pOpenA.indices = cubeA.indices.data();
+            pOpenA.indexCount = static_cast<u32>(cubeA.indices.size() - 6u);
+            cad::boolean_kernel::RawPart pB{};
+            pB.positions = posB.data();
+            pB.vertexCount = static_cast<u32>(cubeB.positions.size());
+            pB.indices = cubeB.indices.data();
+            pB.indexCount = static_cast<u32>(cubeB.indices.size());
+            const auto openRes = cad::boolean_kernel::evaluateBoolean3D(
+                cad::boolean_kernel::Op::Difference,
+                std::span<const cad::boolean_kernel::RawPart>(&pOpenA, 1),
+                std::span<const cad::boolean_kernel::RawPart>(&pB, 1),
+                {}, {}, &jobs);
+            CHECK(openRes.ok && openRes.report.trusted && openRes.report.newDefectCount == 0u && openRes.report.inheritedDefects > 0u,
+                  "boolean_kernel handles open-mesh subtract via inherited defect tracking");
+        }
+        // Coplanar cubes with distinct >255 material IDs
+        {
+            std::vector<f32> posBCop(cubeB.positions.size() * 3);
+            for (size_t i = 0; i < cubeB.positions.size(); ++i) {
+                posBCop[i * 3 + 0] = cubeB.positions[i].x + 5.0f;
+                posBCop[i * 3 + 1] = cubeB.positions[i].y;
+                posBCop[i * 3 + 2] = cubeB.positions[i].z;
+            }
+            std::vector<u32> matA(cubeA.indices.size() / 3, 501u);
+            std::vector<u32> matB(cubeB.indices.size() / 3, 902u);
+            cad::boolean_kernel::RawPart pA{posA.data(), static_cast<u32>(cubeA.positions.size()), cubeA.indices.data(), static_cast<u32>(cubeA.indices.size()), matA.data()};
+            cad::boolean_kernel::RawPart pB{posBCop.data(), static_cast<u32>(cubeB.positions.size()), cubeB.indices.data(), static_cast<u32>(cubeB.indices.size()), matB.data()};
+            const auto copRes = cad::boolean_kernel::evaluateBoolean3D(
+                cad::boolean_kernel::Op::Union,
+                std::span<const cad::boolean_kernel::RawPart>(&pA, 1),
+                std::span<const cad::boolean_kernel::RawPart>(&pB, 1),
+                {}, {}, &jobs);
+            bool has501 = false, has902 = false;
+            for (u32 m : copRes.faceMaterials) { if (m == 501u) has501 = true; if (m == 902u) has902 = true; }
+            CHECK(copRes.ok && copRes.report.trusted && copRes.report.watertight && copRes.report.coplanarPairs > 0u && has501 && has902,
+                  "boolean_kernel preserves coplanar material boundaries > 255");
+        }
+        // triangulatePSLGCore exact triangle order & crossing rejection
+        {
+            const f64 pts[] = {0,0, 4,0, 4,3, 0,3, 2,0, 0.8,1.6, 3.2,0.7, 2.9,2.4, 1,2.6};
+            const u32 outer[] = {0, 4, 1, 2, 3};
+            const u32 segs[] = {5,2, 5,6, 5,7, 5,4, 6,1};
+            const auto tr = cad::boolean_kernel::triangulatePSLGCore(pts, outer, segs);
+            const std::array<u32, 3> expFirst{0u, 4u, 5u};
+            const std::array<u32, 3> expLast{2u, 8u, 5u};
+            CHECK(tr.ok && tr.tris.size() == 11u && tr.tris[0] == expFirst && tr.tris[10] == expLast,
+                  "boolean_kernel::triangulatePSLGCore matches exact flip order");
+            const f64 sqPts[] = {0,0, 4,0, 4,3, 0,3};
+            const u32 sqOut[] = {0,1,2,3};
+            const u32 crossSegs[] = {0,2, 1,3};
+            CHECK(!cad::boolean_kernel::triangulatePSLGCore(sqPts, sqOut, crossSegs).ok,
+                  "boolean_kernel::triangulatePSLGCore rejects crossing constraints");
+        }
+        // booleanDisplayEdges scale invariance at 1 and 1e-8
+        for (const f32 sc : {1.0f, 1e-8f}) {
+            const std::array<f32, 18> p = {0,0,0, 2*sc,0,0, 4*sc,0,0, 0,2*sc,0, 2*sc,2*sc,0, 4*sc,2*sc,0};
+            const std::array<u32, 12> ix = {0,1,4, 0,4,3, 1,2,5, 1,5,4};
+            const std::array<f32, 6> guides = {0,0,0, 4*sc,0,0};
+            const std::array<u32, 2> gl = {0, 2};
+            const std::array<f32, 6> seam = {2*sc,0,0, 2*sc,2*sc,0};
+            const std::array<u32, 2> si = {0, 1};
+            const auto edges = cad::boolean_kernel::booleanDisplayEdges(p, ix, guides, gl, seam, si);
+            CHECK(edges.size() == 6u, "boolean_kernel::booleanDisplayEdges retains 3 split/seam edges at scale");
+        }
+        // 2D Planar Boolean
+        {
+            const std::vector<std::vector<std::array<f64, 2>>> sqA = {{{0,0},{10,0},{10,10},{0,10}}};
+            const std::vector<std::vector<std::array<f64, 2>>> sqB = {{{5,0},{15,0},{15,10},{5,10}}};
+            const auto pSub = cad::boolean_kernel::evaluatePlanarBoolean(sqA, sqB, cad::boolean_kernel::Op::Difference);
+            CHECK(pSub.ok && pSub.contours.size() == 1u && pSub.contours[0].size() == 4u,
+                  "boolean_kernel::evaluatePlanarBoolean produces exact 2D Difference contour");
         }
     }
 
