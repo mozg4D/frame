@@ -7,6 +7,8 @@ function(frame_core_identity)
     endif()
     set(inputs CMakeLists.txt cmake/CoreId.cmake cmake/pack_patch.py
         cmake/CompileSlang.cmake shaders/spline_rmf_ribbon.slang src/core_sources.cmake wasm/CMakeLists.txt)
+    file(GLOB shared_slang RELATIVE "${root}" ${watch} "${root}/shaders/shared/*.slang")
+    list(APPEND inputs ${shared_slang})
     foreach(dir src/core src/scene src/geometry src/io src/editor wasm)
         file(GLOB_RECURSE files RELATIVE "${root}" ${watch}
             "${root}/${dir}/*.cpp" "${root}/${dir}/*.hpp" "${root}/${dir}/*.h" "${root}/${dir}/*.js")

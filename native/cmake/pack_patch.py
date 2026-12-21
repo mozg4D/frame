@@ -40,9 +40,14 @@ emit("frame_edge_exact.slang", body("evalEdgeExact"))
 quad = body("evalQuadPos")
 emit("frame_quad.slang", quad[quad.index("  if (mode == 3u"):quad.index("  if (mode == 2u")])
 
-# Use the same inverse arc lookup and triangular/quad grading as evalAliases.
+# Use the same inverse arc lookup and triangular/quad grading as evalAliases and organicEval.
 evaluation = body("evalAliases")
 grading = evaluation[evaluation.index("    if ((def0.y & 2u)"):evaluation.index("    pos = evalCellPos")]
+org_grid_tri = (
+    body("gridTriangle")
+    .replace("gridStart(", "orgGridStartSrv(cageVerts, cageEdges, ")
+    .replace("edgeFraction(", "orgBezierTSrv(cageEdges, edgeCount, ")
+)
 emit("frame_grid.slang", f"""
 inline float3 gridStartSrv(StructuredBuffer<float4> edgeTables, uint pack) {{
 {body("gridStart")}
@@ -54,6 +59,10 @@ inline float edgeFractionSrv(StructuredBuffer<float4> edgeTables, StructuredBuff
 inline float2 gridTriangleSrv(StructuredBuffer<float4> edgeTables, StructuredBuffer<uint4> aliasTasks,
                               uint3 edges, float u, float v) {{
 {body("gridTriangle")}
+}}
+inline float2 orgGridTriangleSrv(StructuredBuffer<float4> cageVerts, StructuredBuffer<float4> cageEdges,
+                                 uint edgeCount, uint3 edges, float u, float v) {{
+{org_grid_tri}
 }}
 inline float2 gradePatchGrid(StructuredBuffer<float4> edgeTables, StructuredBuffer<uint4> aliasTasks,
                             StructuredBuffer<uint4> cellDefs, uint ci, uint4 def0, float u, float v) {{

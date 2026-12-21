@@ -184,7 +184,7 @@ inline QpBvhHit qpQueryBvh(StructuredBuffer<GpuBvhNode> nodes,
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void csQuadRelax(uint3 dtid : SV_DispatchThreadID) {
-    uint q = dtid.x;
+    uint q = dtid.x + dtid.y * (65535u * 64u);
     uint QV = gQpPush.count;
     if (q >= QV) return;
 
@@ -286,7 +286,7 @@ void csQuadRelax(uint3 dtid : SV_DispatchThreadID) {
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void csQuadBezierFit(uint3 dtid : SV_DispatchThreadID) {
-    uint si = dtid.x;
+    uint si = dtid.x + dtid.y * (65535u * 64u);
     if (si >= gQpPush.count) return;
 
     StructuredBuffer<GpuBvhNode> bvhNodes   = ResourceDescriptorHeap[gQpPush.bvhNodesSrv];
@@ -400,7 +400,7 @@ void csQuadBezierFit(uint3 dtid : SV_DispatchThreadID) {
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void csQuadG1Align(uint3 dtid : SV_DispatchThreadID) {
-    uint vi = dtid.x;
+    uint vi = dtid.x + dtid.y * (65535u * 64u);
     if (vi >= gQpPush.count) return;
 
     StructuredBuffer<GpuQuadVertHard> vertHard     = ResourceDescriptorHeap[gQpPush.vertHardSrv];

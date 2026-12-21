@@ -5834,9 +5834,10 @@ int main(int argc, char** argv) {
         renderer.renderViewport(rcmd, 0u, dstTargets, nullptr, cam, scene.gpuOrigin(),
                                 static_cast<u32>(tmpInst.size()), shadeMode,
                                 false, outW / 2u, outH / 2u, static_cast<f32>(Clock::nowSeconds()),
-                                false, &materials, false, false);
+                                false, &materials, false, true);
         dx12.submitFrameCommands(0u);
         dx12.waitIdle();
+        renderer.readCompletedReadbacks(0u);
         const f64 cpuMs = Clock::nowMs() - t0;
         if (outCpuMs) *outCpuMs = cpuMs;
         if (outGpuMs) *outGpuMs = dx12.profiler().totalGpuMs();
@@ -5887,7 +5888,7 @@ int main(int argc, char** argv) {
                 if (off + 3u < rgba.size()) {
                     r8 = rgba[off + 0]; g8 = rgba[off + 1]; b8 = rgba[off + 2]; a8 = rgba[off + 3];
                 }
-                if (std::abs(static_cast<int>(r8) - 24) > 3 || std::abs(static_cast<int>(g8) - 24) > 3 || std::abs(static_cast<int>(b8) - 24) > 3) {
+                if (std::abs(static_cast<int>(r8) - 16) > 3 || std::abs(static_cast<int>(g8) - 16) > 3 || std::abs(static_cast<int>(b8) - 16) > 3) {
                     ++nonBg;
                 }
                 oss << "{\"x\":" << px << ",\"y\":" << py << ",\"rgba\":[" << r8 << "," << g8 << "," << b8 << "," << a8 << "]}";
@@ -5915,9 +5916,17 @@ int main(int argc, char** argv) {
             }
             framesOss << "]";
             diagTargets.destroy(dx12);
+            const auto& cs = renderer.lastCullStats();
             auto base = cmdBus.dispatch("diagnostics.scene", {});
             if (!base.ok || base.message.empty() || base.message.back() != '}') return base;
-            base.message = base.message.substr(0, base.message.size() - 1u) + ",\"frames\":" + framesOss.str() + "}";
+            std::ostringstream wlOss;
+            wlOss << ",\"worklist\":{\"pages\":" << cs.worklistPages
+                  << ",\"visMeshlets\":" << cs.totalVisMeshlets
+                  << ",\"drawOverflow\":" << cs.drawMeshletOverflow
+                  << ",\"largeOverflow\":" << cs.largeItemOverflow
+                  << ",\"occludedOverflow\":" << cs.occludedOverflow
+                  << "},\"frames\":" << framesOss.str() << "}";
+            base.message = base.message.substr(0, base.message.size() - 1u) + wlOss.str();
             return base;
         });
 

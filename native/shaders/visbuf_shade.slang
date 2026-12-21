@@ -55,7 +55,7 @@ void csVisBufShade(uint3 dtid : SV_DispatchThreadID) {
 
     float2 pixelCenter = float2(px) + 0.5f;
     float2 uv = pixelCenter * gFrame.viewportSize.zw;
-    float3 bg = float3(16.0f / 255.0f, 16.0f / 255.0f, 16.0f / 255.0f);
+    float3 bg = float3(kFrameViewportBgSrgb, kFrameViewportBgSrgb, kFrameViewportBgSrgb);
 
     uint mode               = gFrame.counts.z;
     bool transCompositePass = (gFrame.bindless3.w & kFrameFlagTransComposite) != 0u;

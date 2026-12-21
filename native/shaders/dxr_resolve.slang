@@ -213,7 +213,7 @@ void csPtResolveOverlay(uint3 dtid : SV_DispatchThreadID) {
                 col = applyPlainWireStroke(col, albSample, distPx, span);
             }
             if (cageCov > 0.0f) {
-                col = lerp(col, float3(0.18095f, 0.3542f, 0.4158f), cageCov);
+                col = lerp(col, kFrameSurfaceCageColor, cageCov);
             }
         }
 

@@ -302,6 +302,10 @@ bool Dx12QuadPatchSolver::solve(u64 bvhCacheKey,
     if (!psoRelax_ || !psoBezierFit_ || !psoG1Align_) return false;
     u32 curIdx = 0u;
     const u32 relaxGroups = (qv + 63u) / 64u;
+    auto dispatch2D = [&](u32 groups) {
+        if (groups == 0u) return;
+        computeCmd_->Dispatch(std::min(groups, 65535u), (groups + 65534u) / 65535u, 1u);
+    };
     computeCmd_->SetPipelineState(psoRelax_.Get());
     for (u32 it = 0u; it < topo.relaxIters; ++it) {
         const u32 nxtIdx = 1u - curIdx;
@@ -322,7 +326,7 @@ bool Dx12QuadPatchSolver::solve(u64 bvhCacheKey,
         push.flags        = topo.ultraCoarseSmooth ? 1u : 0u;
 
         computeCmd_->SetComputeRoot32BitConstants(0, 16, &push, 0);
-        computeCmd_->Dispatch(relaxGroups, 1, 1);
+        dispatch2D(relaxGroups);
 
         D3D12_BUFFER_BARRIER swapBar[4]{
             gpu::Dx12Context::makeBufferBarrier(posBuf_[nxtIdx].resource.Get(),
@@ -356,7 +360,7 @@ bool Dx12QuadPatchSolver::solve(u64 bvhCacheKey,
 
         computeCmd_->SetPipelineState(psoBezierFit_.Get());
         computeCmd_->SetComputeRoot32BitConstants(0, 16, &push, 0);
-        computeCmd_->Dispatch((numSegs + 63u) / 64u, 1, 1);
+        dispatch2D((numSegs + 63u) / 64u);
 
         D3D12_BUFFER_BARRIER hBar[1]{
             gpu::Dx12Context::makeBufferBarrier(handlesBuf_[0].resource.Get(),
@@ -379,7 +383,7 @@ bool Dx12QuadPatchSolver::solve(u64 bvhCacheKey,
 
         computeCmd_->SetPipelineState(psoG1Align_.Get());
         computeCmd_->SetComputeRoot32BitConstants(0, 16, &push, 0);
-        computeCmd_->Dispatch(relaxGroups, 1, 1);
+        dispatch2D(relaxGroups);
     }
 
     // Copy solved positions & aligned handles -> readback staging

@@ -19,7 +19,7 @@ struct TlasBuildPush {
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void csBuildTlasInstances(uint3 dtid : SV_DispatchThreadID) {
-    uint idx = dtid.x;
+    uint idx = dtid.x + dtid.y * (65535u * 64u);
     if (idx >= gPush.instanceCount) return;
 
     StructuredBuffer<GpuInstanceData> instances = ResourceDescriptorHeap[gPush.instancesSrv];
