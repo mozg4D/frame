@@ -213,7 +213,21 @@ void csPtResolveOverlay(uint3 dtid : SV_DispatchThreadID) {
                 col = applyPlainWireStroke(col, albSample, distPx, span);
             }
             if (cageCov > 0.0f) {
-                col = lerp(col, kFrameSurfaceCageColor, cageCov);
+                float3 baseSrgb = float3(0.5f, 0.5f, 0.5f);
+                if ((inst.flagsAndMaterial & kEntityUseMaterialId) != 0u && gFrame.bindless3.x != kInvalidVisId) {
+                    uint mid = (inst.flagsAndMaterial >> 8u) & 0xFFFFFFu;
+                    if (mid < gFrame.bindless3.z) {
+                        StructuredBuffer<GpuMaterial> mats = ResourceDescriptorHeap[gFrame.bindless3.x];
+                        baseSrgb = pow(saturate(mats[mid].baseColorAndEmissive.rgb), float3(1.0f / 2.2f, 1.0f / 2.2f, 1.0f / 2.2f));
+                    }
+                } else {
+                    baseSrgb = unpackRgba8(inst.colorRgba8).rgb;
+                }
+                float3 isoCol = frameUnshadedLineTint(baseSrgb, inst.entityRaw);
+                if ((inst.flagsAndMaterial & kEntitySelected) != 0u) {
+                    isoCol = frameSelectedLineTint(isoCol);
+                }
+                col = lerp(col, isoCol, cageCov);
             }
         }
 

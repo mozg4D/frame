@@ -6937,6 +6937,29 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             const u32 fid = actDbl - kActNumEditBase;
             if (editFieldId_ != kNumNone && editFieldId_ != fid) commitActiveNumericField(false);
             beginNumericEdit(fid, true);
+        } else if (actDbl == kActInstancePick || actDbl == kActClnPickTarget || actDbl == kActTargetPick) {
+            const EntityId sel = scene.selectedEntity();
+            if (sel.isValid() && scene.isAlive(sel)) {
+                Guid128 refGuid{};
+                if (actDbl == kActInstancePick) {
+                    if (const auto* ip = scene.instanceParams(sel); ip && ip->externalFile.empty()) refGuid = ip->sourceGuid;
+                } else if (actDbl == kActClnPickTarget) {
+                    if (const auto* cp = scene.clonerParams(sel)) refGuid = cp->targetGuid;
+                } else if (actDbl == kActTargetPick) {
+                    if (const auto* tp = scene.targetParams(sel)) refGuid = tp->targetGuid;
+                }
+                const EntityId target = refGuid.isValid() ? scene.findByGuid(refGuid) : EntityId::invalid();
+                if (target.isValid() && scene.isAlive(target)) {
+                    for (EntityId p = scene.parentOf(target); p.isValid() && scene.isAlive(p); p = scene.parentOf(p)) {
+                        if (collapsedEntityRaw_.erase(p.raw) > 0u) treeDirty_ = true;
+                    }
+                    scene.selectSingle(target);
+                    scrollToSelected(scene);
+                    selectionArea_ = SelectionArea::Objects;
+                    activeTab_ = PanelTab::Attributes;
+                    refDropFocused_ = false;
+                }
+            }
         }
     } else if (input.leftDoubleClicked && activeTab_ == PanelTab::Materials &&
                insideRect(input.mouseX, input.mouseY, lastPanelsRect_) && actDbl == 0 && !menuOpen_) {

@@ -4864,10 +4864,14 @@ export async function loadFrameWasm(wasmSource) {
             const idxCount = rd32();
             const iCopy = bytes.slice(ref.o, ref.o + idxCount * 4);
             ref.o += idxCount * 4;
+            const hardCount = rd32();
+            const hCopy = bytes.slice(ref.o, ref.o + hardCount * 4);
+            ref.o += hardCount * 4;
             out.direct = true;
             out.surface = {
                 vertices: new Float32Array(vCopy.buffer),
                 indices: new Uint32Array(iCopy.buffer),
+                patchHardEdges: new Uint32Array(hCopy.buffer),
                 boundsMin,
                 boundsMax,
                 nativeExact: true,

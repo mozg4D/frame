@@ -106,7 +106,8 @@ std::vector<Vec3d> analyticPlanPositions(const SplineCageData& cage, const RmfRi
 }
 bool validatePlan(const SplineCageData& cage, const RmfRibbonPlan& plan) {
     bool ok = true;
-    ok &= check(plan.cageVerts.size() == cage.vertices.size() && plan.cageEdges.size() == cage.segments.size()*2,
+    const size_t expectedCageEdges = cage.segments.size() * (plan.mode == SplinePatchMode::Organic ? 6u : 2u);
+    ok &= check(plan.cageVerts.size() == cage.vertices.size() && plan.cageEdges.size() == expectedCageEdges,
                 "packed cage dimensions match authoring");
     ok &= check(plan.cellDefs.size() == plan.cellCount*8 &&
                 plan.aliasTasks.size() >= plan.aliasCount*4 && (plan.aliasTasks.size() % 4 == 0) &&

@@ -2168,7 +2168,7 @@ bool computeFastPatchHardEdges(const FastPatchCageInput& cage,
             }
             if (grid == FastPatchGridKind::Lathe &&
                 valid[0] && valid[1] &&
-                std::abs(joins[0]) < 0.9998 && std::abs(joins[1]) < 0.9998 &&
+                (joins[0] > -0.9999998 || joins[1] > -0.9999998) &&
                 std::abs(joins[0] - joins[1]) < 1e-7) {
                 for (u32 j = 0; j < n; ++j) {
                     const u32 u = edgeVert(segId, false, j);
@@ -2255,6 +2255,7 @@ bool computeFastPatchHardEdges(const FastPatchCageInput& cage,
             enum class Kind : u8 { None, Planar, QuadTrans, RmfAngle };
             Kind kind = Kind::None;
             Vec3d vec{};
+            bool flipSign = false;
             f64 ang0 = 0.0;
             f64 dAng = 0.0;
         };
@@ -2262,7 +2263,8 @@ bool computeFastPatchHardEdges(const FastPatchCageInput& cage,
             if (fn.kind == TransverseFn::Kind::Planar) {
                 Vec3d T{}, U{}, W{};
                 rmfAt(arcToT(sArc), T, U, W);
-                return vunit(vcross(fn.vec, T), outV);
+                const Vec3d tLoop = fn.flipSign ? Vec3d{-T.x, -T.y, -T.z} : T;
+                return vunit(vcross(fn.vec, tLoop), outV);
             }
             if (fn.kind == TransverseFn::Kind::QuadTrans) {
                 Vec3d T{}, U{}, W{};
@@ -2289,6 +2291,7 @@ bool computeFastPatchHardEdges(const FastPatchCageInput& cage,
                 if (getPlaneNormal(owner.fi, N)) {
                     fn.kind = TransverseFn::Kind::Planar;
                     fn.vec = N;
+                    fn.flipSign = (owner.rev != canonFlip);
                 }
                 return fn;
             }
@@ -2385,7 +2388,8 @@ bool computeFastPatchHardEdges(const FastPatchCageInput& cage,
                     Vec3d vA{}, vB{};
                     if (!evalTransverse(fn0, sCanon, vA) ||
                         !evalTransverse(fn1, sCanon, vB) ||
-                        vlen(vcross(vA, vB)) > 0.015) {
+                        vdot(vA, vB) >= 0.0 ||
+                        vlen(vcross(vA, vB)) > 5e-4) {
                         hard = true;
                         break;
                     }

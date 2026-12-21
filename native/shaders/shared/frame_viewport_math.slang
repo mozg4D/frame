@@ -124,6 +124,11 @@ inline float3 frameUnshadedLineTint(float3 baseSrgb, uint entitySeed) {
     return saturate(float3(base, base, base) + rgb * kSpread);
 }
 
+inline float3 frameSelectedLineTint(float3 c) {
+    float l = dot(c, float3(0.2126f, 0.7152f, 0.0722f));
+    return saturate(float3(l + 0.28f, l + 0.28f, l + 0.28f) + (c - float3(l, l, l)) * 2.4f);
+}
+
 // --- Analytic Orthographic CAD World Grid + Positive 1m RGB Axes (matches index.html orthoGridData) ---
 inline float frameOrthoGridMajorStep(float pxWorldCss) {
     float majorExp = ceil(log(max(120.0f * pxWorldCss, 1e-9f)) * 0.4342944819032518f);

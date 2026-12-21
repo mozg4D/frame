@@ -2626,12 +2626,20 @@ SweepField buildSweepFields(const SweepAxis& axis, const SweepAxis& other, Vec3d
                 const Vec3d dir = h.p - f.p;
                 const f64 len = len3(dir);
                 if (len <= 1e-10) continue;
-                const Vec3d slope{
-                    dot(h.columns[0] - f.columns[0], dir) / (len * len),
-                    dot(h.columns[1] - f.columns[1], dir) / (len * len),
-                    dot(h.columns[2] - f.columns[2], dir) / (len * len),
-                };
-                for (const auto& p : displaced) reach = std::max(reach, -dot(slope, p));
+                const Vec3d d0 = h.columns[0] - f.columns[0];
+                const Vec3d d1 = h.columns[1] - f.columns[1];
+                const Vec3d d2 = h.columns[2] - f.columns[2];
+                const f64 turnRate = chain.closed ? (len3(h.t - f.t) / len) : 0.0;
+                for (const auto& p : displaced) {
+                    const Vec3d deltaRot = d0 * p.x + d1 * p.y + d2 * p.z;
+                    if (chain.closed) {
+                        reach = std::max(reach, std::max(len3(deltaRot) / len, turnRate * len3(p)));
+                    } else {
+                        const f64 along = dot(deltaRot, dir) / (len * len);
+                        const f64 perp = len3(deltaRot - dir * along) / len;
+                        reach = std::max(reach, std::max(-along, perp));
+                    }
+                }
             }
         }
         field.strips.push_back(std::move(strip));
@@ -3377,6 +3385,40 @@ bool classifySurfaceCell(const SplineCageData& cage,
     return false;
 }
 
+namespace {
+
+std::vector<u8> computeHardProfileVerts(const SplineCageData& profile) {
+    const size_t nv = profile.vertices.size();
+    std::vector<std::vector<u32>> inc(nv);
+    for (u32 si = 0; si < static_cast<u32>(profile.segments.size()); ++si) {
+        const auto& s = profile.segments[si];
+        if (s.a < nv) inc[s.a].push_back(si);
+        if (s.b < nv && s.b != s.a) inc[s.b].push_back(si);
+    }
+    std::vector<u8> hard(nv, 0u);
+    for (u32 v = 0; v < static_cast<u32>(nv); ++v) {
+        if (inc[v].size() != 2u) {
+            hard[v] = (inc[v].size() > 2u) ? 1u : 0u;
+            continue;
+        }
+        const u32 s0 = inc[v][0], s1 = inc[v][1];
+        const auto cp0 = segmentCp(profile, s0);
+        const auto cp1 = segmentCp(profile, s1);
+        const Vec3d tIn = (profile.segments[s0].b == v)
+            ? unit3(surfacePatchTangentVector(cp0, 1.0))
+            : (unit3(surfacePatchTangentVector(cp0, 0.0)) * -1.0);
+        const Vec3d tOut = (profile.segments[s1].a == v)
+            ? unit3(surfacePatchTangentVector(cp1, 0.0))
+            : (unit3(surfacePatchTangentVector(cp1, 1.0)) * -1.0);
+        const bool smooth = lenSq3(tIn) > 0.5 && lenSq3(tOut) > 0.5 &&
+                            dot(tIn, tOut) > 0.0 && len3(cross(tIn, tOut)) <= 1e-4;
+        hard[v] = smooth ? 0u : 1u;
+    }
+    return hard;
+}
+
+} // namespace
+
 bool buildExtrusionSurfaceFromPlan(const ExtrusionPlan& plan,
                                    f64 offset,
                                    bool startCap,
@@ -3451,6 +3493,31 @@ bool buildExtrusionSurfaceFromPlan(const ExtrusionPlan& plan,
         tri(a, b, b + static_cast<u32>(count), static_cast<u8>((cornerB ? 1u : 0u) | 4u));
         // Tri 2: (v0=a, v1=bTop, v2=aTop) -> bit0=(bTop,aTop) top rim, bit1=(aTop,a) vertical at a, bit2=diagonal(0)
         tri(a, b + static_cast<u32>(count), a + static_cast<u32>(count), static_cast<u8>(1u | (cornerA ? 2u : 0u)));
+    }
+    // Emit exact tangent-collinearity hard edge pairs: cap rims (cap-to-wall) + kinked vertical rails.
+    std::vector<std::pair<u32, u32>> hardPairs;
+    hardPairs.reserve(plan.walls.size() * 2u);
+    auto pushHard = [&](u32 u, u32 v) {
+        if (u != v) hardPairs.push_back(u < v ? std::pair{u, v} : std::pair{v, u});
+    };
+    const u32 countU32 = static_cast<u32>(count);
+    for (size_t i = 0; i < plan.walls.size(); i += 2u) {
+        const u32 a = plan.walls[i], b = plan.walls[i + 1u];
+        if (startCap) pushHard(a, b);
+        if (endCap) pushHard(a + countU32, b + countU32);
+        if (a < plan.isHardCornerVertex.size() && plan.isHardCornerVertex[a] != 0u) {
+            pushHard(a, a + countU32);
+        }
+        if (b < plan.isHardCornerVertex.size() && plan.isHardCornerVertex[b] != 0u) {
+            pushHard(b, b + countU32);
+        }
+    }
+    std::sort(hardPairs.begin(), hardPairs.end());
+    hardPairs.erase(std::unique(hardPairs.begin(), hardPairs.end()), hardPairs.end());
+    outSurface.patchHardEdges.reserve(hardPairs.size() * 2u);
+    for (const auto& [u, v] : hardPairs) {
+        outSurface.patchHardEdges.push_back(u);
+        outSurface.patchHardEdges.push_back(v);
     }
     outSurface.boundsMin = bmin;
     outSurface.boundsMax = bmax;
@@ -3546,13 +3613,17 @@ bool buildPlanarExtrusion(const SplineCageData& profile,
             }
         }
 
+        const std::vector<u8> hardProfileVert = computeHardProfileVerts(profile);
         ExtrusionPlan plan;
         std::unordered_map<std::string, u32> keyMap;
-        auto pushPt = [&](const std::string& key, Vec3d p, bool isCorner) -> u32 {
+        auto pushPt = [&](const std::string& key, Vec3d p, bool isCorner, bool isHardCorner) -> u32 {
             auto it = keyMap.find(key);
             if (it != keyMap.end()) {
                 if (isCorner && it->second < plan.isCornerVertex.size()) {
                     plan.isCornerVertex[it->second] = 1u;
+                }
+                if (isHardCorner && it->second < plan.isHardCornerVertex.size()) {
+                    plan.isHardCornerVertex[it->second] = 1u;
                 }
                 return it->second;
             }
@@ -3561,6 +3632,7 @@ bool buildPlanarExtrusion(const SplineCageData& profile,
             plan.positions.push_back(p.y);
             plan.positions.push_back(p.z);
             plan.isCornerVertex.push_back(isCorner ? 1u : 0u);
+            plan.isHardCornerVertex.push_back(isHardCorner ? 1u : 0u);
             keyMap[key] = id;
             return id;
         };
@@ -3572,10 +3644,19 @@ bool buildPlanarExtrusion(const SplineCageData& profile,
             for (size_t i = 0; i < list.size(); ++i) {
                 std::string k;
                 bool isCorner = false;
-                if (i == 0u) { k = "v:" + std::to_string(e.a); isCorner = true; }
-                else if (i + 1u == list.size()) { k = "v:" + std::to_string(e.b); isCorner = true; }
-                else k = "s:" + std::to_string(id) + ":" + std::to_string(i);
-                edgeIds[id].push_back(pushPt(k, list[i].position, isCorner));
+                bool isHardCorner = false;
+                if (i == 0u) {
+                    k = "v:" + std::to_string(e.a);
+                    isCorner = true;
+                    isHardCorner = (e.a < hardProfileVert.size()) && (hardProfileVert[e.a] != 0u);
+                } else if (i + 1u == list.size()) {
+                    k = "v:" + std::to_string(e.b);
+                    isCorner = true;
+                    isHardCorner = (e.b < hardProfileVert.size()) && (hardProfileVert[e.b] != 0u);
+                } else {
+                    k = "s:" + std::to_string(id) + ":" + std::to_string(i);
+                }
+                edgeIds[id].push_back(pushPt(k, list[i].position, isCorner, isHardCorner));
             }
         }
 
@@ -3700,6 +3781,7 @@ bool buildOrderedExtrusion(const SplineCageData& profile,
     for (const auto& p : points) scale = std::max({scale, std::abs(p.x), std::abs(p.y), std::abs(p.z)});
     if (plane.maxError > 128.0 * kEps * scale) return false;
 
+    const std::vector<u8> hardProfileVert = computeHardProfileVerts(profile);
     std::vector<cage_resolver::PlanarNestRegion> regions;
     std::vector<std::vector<u32>> regionKeys;
     std::vector<std::vector<Vec3d>> regionPos3;
@@ -3710,6 +3792,7 @@ bool buildOrderedExtrusion(const SplineCageData& profile,
         std::vector<u32> keys;
         std::vector<Vec2d> poly;
         for (u32 sid : q.segments) {
+            const auto& seg = profile.segments[sid];
             const auto list = sampleSeg(profile, sid);
             if (list.size() < 2u) return false;
             for (size_t i = 0; i + 1u < list.size(); ++i) {
@@ -3722,6 +3805,8 @@ bool buildOrderedExtrusion(const SplineCageData& profile,
                 plan.positions.push_back(p.y);
                 plan.positions.push_back(p.z);
                 plan.isCornerVertex.push_back(i == 0u ? 1u : 0u);
+                const bool isHardCorner = (i == 0u) && (seg.a < hardProfileVert.size()) && (hardProfileVert[seg.a] != 0u);
+                plan.isHardCornerVertex.push_back(isHardCorner ? 1u : 0u);
                 pos3.push_back(p);
                 const Vec3d rel = p - plane.origin;
                 const f64 x = dot(rel, plane.u);
@@ -3890,6 +3975,7 @@ bool generateSplineCage(const GeneratorParams& params,
             out.directSurface.vertices.reserve(totalV);
             out.directSurface.indices.reserve(totalI);
             out.directSurface.triEdgeFlags.reserve(totalI / 3u);
+            std::vector<std::pair<u32, u32>> mergedHard;
             for (const auto& p : parts) {
                 const u32 baseV = static_cast<u32>(out.directSurface.vertices.size() / 3u);
                 out.directSurface.vertices.insert(out.directSurface.vertices.end(),
@@ -3897,7 +3983,19 @@ bool generateSplineCage(const GeneratorParams& params,
                 for (u32 idx : p.surface.indices) out.directSurface.indices.push_back(idx + baseV);
                 out.directSurface.triEdgeFlags.insert(out.directSurface.triEdgeFlags.end(),
                                                       p.surface.triEdgeFlags.begin(), p.surface.triEdgeFlags.end());
+                for (size_t hi = 0; hi + 1u < p.surface.patchHardEdges.size(); hi += 2u) {
+                    const u32 a = p.surface.patchHardEdges[hi] + baseV;
+                    const u32 b = p.surface.patchHardEdges[hi + 1u] + baseV;
+                    mergedHard.push_back(a < b ? std::pair{a, b} : std::pair{b, a});
+                }
                 out.sources.push_back(p.cage);
+            }
+            std::sort(mergedHard.begin(), mergedHard.end());
+            mergedHard.erase(std::unique(mergedHard.begin(), mergedHard.end()), mergedHard.end());
+            out.directSurface.patchHardEdges.reserve(mergedHard.size() * 2u);
+            for (const auto& [a, b] : mergedHard) {
+                out.directSurface.patchHardEdges.push_back(a);
+                out.directSurface.patchHardEdges.push_back(b);
             }
             out.hasSources = true;
             out.directSurface.boundsMin = bmin;
@@ -4058,7 +4156,7 @@ bool buildGeneratorCageMeters(const CageGenerator& gen,
         for (u32 idx : mesh.indices) {
             if (idx >= mesh.positions.size()) return false;
         }
-        mesh.computeCreaseNormals();
+        mesh.computePatchHardNormals(genOut.directSurface.patchHardEdges);
         mesh.recomputeBounds();
         *outPlanarMeters = std::move(mesh);
         return true;
