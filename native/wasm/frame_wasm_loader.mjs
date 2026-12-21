@@ -3463,6 +3463,103 @@ export async function loadFrameWasm(wasmSource) {
                 if (pData) ex.frame_wasm_free(pData);
             }
         },
+
+        // --- Phase 5c-2: Single-Source Pure Math, Target Orientation, Animation & AuthorData ---
+        evalExpression(source) {
+            const raw = String(source);
+            if (raw.length > 4096) return null;
+            ensurePureAnimScratch(raw.length * 3 + 8, 0, 0);
+            const u8 = new Uint8Array(mem.buffer, paTextPtr, paTextCap);
+            const { written } = textEncoder.encodeInto(raw, u8);
+            const ok = ex.frame_wasm_eval_expr(paTextPtr, written >>> 0, paOutValPtr);
+            if (!ok) return null;
+            return new Float64Array(mem.buffer, paOutValPtr, 1)[0];
+        },
+
+        orientTargetWorldFrame(world16, pivot16 = null, goal3 = null, isCamera = false) {
+            ensurePureAnimScratch(0, 0, 0);
+            const f64 = new Float64Array(mem.buffer);
+            f64.set(world16, paWorldPtr >>> 3);
+            if (pivot16) f64.set(pivot16, paPivotPtr >>> 3);
+            const ok = ex.frame_wasm_target_orient(
+                paWorldPtr,
+                pivot16 ? paPivotPtr : 0,
+                goal3 ? 1 : 0,
+                goal3 ? +goal3[0] : 0,
+                goal3 ? +goal3[1] : 0,
+                goal3 ? +goal3[2] : 0,
+                isCamera ? 1 : 0,
+                paOutMatPtr
+            );
+            if (!ok) throw new Error('orientTargetWorldFrame failed');
+            return new Float64Array(mem.buffer, paOutMatPtr, 16).slice();
+        },
+
+        animAutoSlope(fPrev, vPrev, fCur, vCur, fNext, vNext) {
+            return ex.frame_wasm_anim_auto_slope(+fPrev, +vPrev, +fCur, +vCur, +fNext, +vNext);
+        },
+
+        animBezierTime(x0, x1, x2, x3, targetF) {
+            return ex.frame_wasm_anim_bezier_time(+x0, +x1, +x2, +x3, +targetF);
+        },
+
+        animEvalCubic(y0, y1, y2, y3, u) {
+            return ex.frame_wasm_anim_eval_cubic(+y0, +y1, +y2, +y3, +u);
+        },
+
+        animSegmentControl(keys, segIdx) {
+            const count = keys ? keys.length : 0;
+            if (count < 2 || segIdx < 0 || segIdx + 1 >= count) return null;
+            ensurePureAnimScratch(0, count, 0);
+            packPlainAxisKeys(paKeysPtr, keys);
+            if (!ex.frame_wasm_anim_segment_control(paKeysPtr, count >>> 0, segIdx >>> 0, paCtrlPtr)) return null;
+            const f64 = new Float64Array(mem.buffer, paCtrlPtr, 8);
+            return [f64[0], f64[1], f64[2], f64[3], f64[4], f64[5], f64[6], f64[7]];
+        },
+
+        animSampleBatch(keys, kind = 0, minVal = -Infinity, maxVal = Infinity, baseVal = 0, frames = []) {
+            const kCount = keys ? keys.length : 0;
+            const fCount = frames ? frames.length : 0;
+            ensurePureAnimScratch(0, kCount, fCount);
+            if (kCount) packPlainAxisKeys(paKeysPtr, keys);
+            const f64 = new Float64Array(mem.buffer);
+            const fOff = paFramesPtr >>> 3;
+            for (let i = 0; i < fCount; i++) f64[fOff + i] = +frames[i];
+            const kCode = typeof kind === 'number' ? kind : (kind === 'integer' ? 1 : kind === 'discrete' ? 2 : 0);
+            if (!ex.frame_wasm_anim_sample_batch(
+                kCount ? paKeysPtr : 0, kCount >>> 0, kCode >>> 0,
+                minVal === null || minVal === undefined ? -Infinity : +minVal,
+                maxVal === null || maxVal === undefined ? Infinity : +maxVal,
+                +baseVal,
+                fCount ? paFramesPtr : 0, fCount >>> 0,
+                fCount ? paValuesPtr : 0
+            )) {
+                throw new Error('animSampleBatch failed');
+            }
+            return fCount ? new Float64Array(mem.buffer, paValuesPtr, fCount).slice() : new Float64Array(0);
+        },
+
+        authorValidateText(kind, text) {
+            if (typeof text !== 'string') return false;
+            const kindMap = { forbidden: 0, hex32: 1, recordId: 2, recordIdStrict: 3, owner: 4, field: 5, name: 6 };
+            const kCode = typeof kind === 'number' ? kind : (kindMap[kind] ?? -1);
+            if (kCode < 0) return false;
+            ensurePureAnimScratch(text.length * 3 + 8, 0, 0);
+            const u8 = new Uint8Array(mem.buffer, paTextPtr, paTextCap);
+            const { written } = textEncoder.encodeInto(text, u8);
+            return ex.frame_wasm_author_validate_text(kCode >>> 0, paTextPtr, written >>> 0) === 1;
+        },
+
+        authorValidateCasEnvelope(curEpoch, expEpoch, curEnvRev, expEnvRev, activeCount, retiredCount) {
+            return ex.frame_wasm_author_validate_cas(
+                0, +curEpoch, +expEpoch, +curEnvRev, +expEnvRev, activeCount >>> 0, retiredCount >>> 0
+            ) >>> 0;
+        },
+
+        authorValidateCasRecordStep(isNew, isRetired, sameContent, prevRev, nextRev) {
+            const flags = (isNew ? 1 : 0) | (isRetired ? 2 : 0) | (sameContent ? 4 : 0);
+            return ex.frame_wasm_author_validate_cas(1, +prevRev, +nextRev, 0, 0, flags >>> 0, 0) >>> 0;
+        },
     };
 
     function unpackSvgo(bytes) {
@@ -6334,6 +6431,62 @@ export async function loadFrameWasm(wasmSource) {
         splineTPtr = splineDensPtr + 16 * 8;
         splineFlagsPtr = splineTPtr + cap * 8;
         splineCap = cap;
+    }
+
+    let paRawPtr = 0, paOutValPtr = 0, paWorldPtr = 0, paPivotPtr = 0, paOutMatPtr = 0, paCtrlPtr = 0;
+    let paTextPtr = 0, paKeysPtr = 0, paFramesPtr = 0, paValuesPtr = 0;
+    let paTextCap = 0, paKeyCap = 0, paFrameCap = 0;
+    function ensurePureAnimScratch(minText, minKeys, minFrames) {
+        if (paRawPtr && minText <= paTextCap && minKeys <= paKeyCap && minFrames <= paFrameCap) return;
+        const tCap = ((Math.max(16384, paTextCap * 2, minText) + 7) & ~7);
+        const kCap = Math.max(64, paKeyCap * 2, minKeys);
+        const fCap = Math.max(256, paFrameCap * 2, minFrames);
+        const total = 456 + tCap + kCap * 64 + fCap * 16 + 16;
+        const raw = ex.frame_wasm_alloc(total);
+        if (!raw) throw new Error('WASM OOM');
+        if (paRawPtr) ex.frame_wasm_free(paRawPtr);
+        paRawPtr = raw;
+        paOutValPtr = (raw + 7) & ~7;
+        paWorldPtr = paOutValPtr + 8;
+        paPivotPtr = paWorldPtr + 128;
+        paOutMatPtr = paPivotPtr + 128;
+        paCtrlPtr = paOutMatPtr + 128;
+        paTextPtr = paCtrlPtr + 64;
+        paKeysPtr = paTextPtr + tCap;
+        paFramesPtr = paKeysPtr + kCap * 64;
+        paValuesPtr = paFramesPtr + fCap * 8;
+        paTextCap = tCap;
+        paKeyCap = kCap;
+        paFrameCap = fCap;
+    }
+    function packPlainAxisKeys(ptr, keys) {
+        const f64 = new Float64Array(mem.buffer);
+        const u8 = new Uint8Array(mem.buffer);
+        for (let i = 0; i < keys.length; i++) {
+            const k = keys[i];
+            const b = ptr + i * 64;
+            const d = b >>> 3;
+            const hasTout = k.tout !== null && k.tout !== undefined;
+            const hasHout = k.hout !== null && k.hout !== undefined;
+            const hasTin = k.tin !== null && k.tin !== undefined;
+            const hasHin = k.hin !== null && k.hin !== undefined;
+            f64[d + 0] = +k.frame;
+            f64[d + 1] = +k.value;
+            f64[d + 2] = hasTout ? +k.tout : 0;
+            f64[d + 3] = hasHout ? +k.hout : 0;
+            f64[d + 4] = hasTin ? +k.tin : 0;
+            f64[d + 5] = hasHin ? +k.hin : 0;
+            const m = typeof k.mode === 'number' ? k.mode : (k.mode === 'soft' ? 1 : k.mode === 'step' ? 2 : 0);
+            u8[b + 48] = m;
+            u8[b + 49] = k.auto ? 1 : 0;
+            u8[b + 50] = hasTout ? 1 : 0;
+            u8[b + 51] = hasHout ? 1 : 0;
+            u8[b + 52] = hasTin ? 1 : 0;
+            u8[b + 53] = hasHin ? 1 : 0;
+            u8[b + 54] = 0;
+            u8[b + 55] = 0;
+            f64[d + 7] = 0;
+        }
     }
 
     function createMorphHelpers(td, te) {

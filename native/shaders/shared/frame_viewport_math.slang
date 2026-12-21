@@ -41,7 +41,7 @@ inline float frameMapChannel(float4 s, uint ch) {
 inline float3 framePerturbWorldNormal(float3 N, float3 pDdx, float3 pDdy,
                                       float2 uvDdx, float2 uvDdy,
                                       float3 q, float strength) {
-    float det = uvDdx.x * uvDdy.y - uvDdx.y * uvDdx.x;
+    float det = uvDdx.x * uvDdy.y - uvDdx.y * uvDdy.x;
     if (abs(det) < 1e-12f) return N;
     float invDet = 1.0f / det;
     float3 t = (pDdx * uvDdy.y - pDdy * uvDdx.y) * invDet;
@@ -66,19 +66,23 @@ inline float3 frameApplyDisplayDither8(float3 col, uint2 px) {
 }
 
 // --- Albedo-Adaptive Plain Polygon Wireframe Modulation (matches index.html polygonWireLayer) ---
-inline float3 frameApplyPlainWireStroke(float3 col, float3 unlitAlbedo, float3 distPx, float3 span) {
+inline float3 frameModulateWireStroke(float3 col, float3 distPx, float frequency, bool lightWire, float luma) {
     float coverage = saturate(2.5f - 2.0f * min(distPx.x, min(distPx.y, distPx.z)));
     if (coverage <= 0.0f) return col;
-    float frequency = max(span.x, max(span.y, span.z));
-    float strength  = coverage * (1.0f - 0.55f * saturate(1.5f * frequency - 0.5f));
-    const float3 kWireLuma = float3(0.2126f, 0.7152f, 0.0722f);
-    bool   lightWire = dot(unlitAlbedo, kWireLuma) < 0.09f;
-    float3 display   = saturate(col);
-    float  luma      = dot(display, kWireLuma);
-    float  ink       = lightWire ? 1.0f : 0.0f;
-    float  amount    = (0.073f + 0.035f * luma) / max(abs(ink - luma), 0.2f);
-    float3 stroke    = lerp(display, float3(ink, ink, ink), amount);
+    float strength = coverage * (1.0f - 0.55f * saturate(1.5f * frequency - 0.5f));
+    float3 display = saturate(col);
+    float  ink     = lightWire ? 1.0f : 0.0f;
+    float  amount  = (0.073f + 0.035f * luma) / max(abs(ink - luma), 0.2f);
+    float3 stroke  = lerp(display, float3(ink, ink, ink), amount);
     return lerp(col, stroke, strength);
+}
+
+inline float3 frameApplyPlainWireStroke(float3 col, float3 unlitAlbedo, float3 distPx, float3 span) {
+    const float3 kWireLuma = float3(0.2126f, 0.7152f, 0.0722f);
+    float frequency = max(span.x, max(span.y, span.z));
+    bool  lightWire = dot(unlitAlbedo, kWireLuma) < 0.09f;
+    float luma      = dot(saturate(col), kWireLuma);
+    return frameModulateWireStroke(col, distPx, frequency, lightWire, luma);
 }
 
 // --- Unshaded Line Part Tint (matches index.html unshadedLineColor) ---

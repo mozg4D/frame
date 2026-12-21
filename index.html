@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-mKSurRwIICLUmykJToqdi5CBwPgLmWBpNg6pVRbiTsg=">
-<meta name="frame-version" content="2026 21 dec 20:15">
+<meta name="frame-wasm" content="sha256-rDfrU8yygmeusdju1xKyZfa6nrYlsUKzMfGOnwTr81o=">
+<meta name="frame-version" content="2026 21 dec 20:50">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -3922,20 +3922,154 @@ fn getTriUVs(uvOff: u32, origFace: u32) -> array<vec2f, 3> {
     vec2f(bitcast<f32>(uvFaceProj[at + 4u]), bitcast<f32>(uvFaceProj[at + 5u]))
   );
 }
-fn cubeWeights(n: vec3f) -> vec3f {
-  let a = abs(normalize(n));
-  let m = max(a.x, max(a.y, a.z));
-  let w = smoothstep(vec3f(m - 0.025), vec3f(m), a);
-  return w / max(1e-6, w.x + w.y + w.z);
+// BEGIN GENERATED SLANG WGSL (pathtracer-viewport-triplanar | slang=b8834ccc2b97f863 | wgsl=0a0b2e7b4349acf7)
+fn frameCubeWeights_0( n_0 : vec3<f32>) -> vec3<f32>
+{
+    var a_1 : vec3<f32> = abs(normalize(n_0));
+    var _S1 : f32 = max(a_1.x, max(a_1.y, a_1.z));
+    var _S2 : f32 = _S1 - 0.02500000037252903f;
+    var w_0 : vec3<f32> = smoothstep(vec3<f32>(_S2, _S2, _S2), vec3<f32>(_S1, _S1, _S1), a_1);
+    return w_0 / vec3<f32>(max(w_0.x + w_0.y + w_0.z, 9.99999997475242708e-07f));
 }
-fn cubeAxisDelta(p: vec3f, n: vec3f, axis: u32) -> vec2f {
-  if (axis == 0u) { return vec2f(select(-p.z, p.z, n.x < 0.0), -p.y); }
-  if (axis == 1u) { return vec2f(p.x, select(p.z, -p.z, n.y < 0.0)); }
-  return vec2f(select(p.x, -p.x, n.z < 0.0), -p.y);
+
+fn frameCubeAxisUV_0( p_0 : vec3<f32>,  n_1 : vec3<f32>,  axis_0 : u32) -> vec2<f32>
+{
+    var _S3 : f32;
+    if(axis_0 == u32(0))
+    {
+        if(((n_1.x) < 0.0f))
+        {
+            _S3 = p_0.z;
+        }
+        else
+        {
+            _S3 = - p_0.z;
+        }
+        return vec2<f32>(_S3, - p_0.y) + vec2<f32>(0.5f);
+    }
+    if(axis_0 == u32(1))
+    {
+        var _S4 : f32 = p_0.x;
+        if(((n_1.y) < 0.0f))
+        {
+            _S3 = - p_0.z;
+        }
+        else
+        {
+            _S3 = p_0.z;
+        }
+        return vec2<f32>(_S4, _S3) + vec2<f32>(0.5f);
+    }
+    if(((n_1.z) < 0.0f))
+    {
+        _S3 = - p_0.x;
+    }
+    else
+    {
+        _S3 = p_0.x;
+    }
+    return vec2<f32>(_S3, - p_0.y) + vec2<f32>(0.5f);
 }
-fn cubeAxisUV(p: vec3f, n: vec3f, axis: u32) -> vec2f {
-  return cubeAxisDelta(p, n, axis) + 0.5;
+
+fn frameCubeAxisUVDeriv_0( dp_0 : vec3<f32>,  n_2 : vec3<f32>,  axis_1 : u32) -> vec2<f32>
+{
+    var _S5 : f32;
+    if(axis_1 == u32(0))
+    {
+        if(((n_2.x) < 0.0f))
+        {
+            _S5 = dp_0.z;
+        }
+        else
+        {
+            _S5 = - dp_0.z;
+        }
+        return vec2<f32>(_S5, - dp_0.y);
+    }
+    if(axis_1 == u32(1))
+    {
+        var _S6 : f32 = dp_0.x;
+        if(((n_2.y) < 0.0f))
+        {
+            _S5 = - dp_0.z;
+        }
+        else
+        {
+            _S5 = dp_0.z;
+        }
+        return vec2<f32>(_S6, _S5);
+    }
+    if(((n_2.z) < 0.0f))
+    {
+        _S5 = - dp_0.x;
+    }
+    else
+    {
+        _S5 = dp_0.x;
+    }
+    return vec2<f32>(_S5, - dp_0.y);
 }
+
+fn frameMapChannel_0( s_0 : vec4<f32>,  ch_0 : u32) -> f32
+{
+    if(ch_0 == u32(0))
+    {
+        return s_0.x;
+    }
+    if(ch_0 == u32(1))
+    {
+        return s_0.y;
+    }
+    if(ch_0 == u32(2))
+    {
+        return s_0.z;
+    }
+    if(ch_0 == u32(3))
+    {
+        return s_0.w;
+    }
+    return dot(s_0.xyz, vec3<f32>(0.29899999499320984f, 0.58700001239776611f, 0.11400000005960464f)) * s_0.w;
+}
+
+fn framePerturbWorldNormal_0( N_0 : vec3<f32>,  pDdx_0 : vec3<f32>,  pDdy_0 : vec3<f32>,  uvDdx_0 : vec2<f32>,  uvDdy_0 : vec2<f32>,  q_0 : vec3<f32>,  strength_0 : f32) -> vec3<f32>
+{
+    var _S7 : f32 = uvDdx_0.x;
+    var _S8 : f32 = uvDdy_0.y;
+    var _S9 : f32 = uvDdx_0.y;
+    var _S10 : f32 = uvDdy_0.x;
+    var det_0 : f32 = _S7 * _S8 - _S9 * _S10;
+    if(((abs(det_0)) < 9.999999960041972e-13f))
+    {
+        return N_0;
+    }
+    var _S11 : vec3<f32> = vec3<f32>((1.0f / det_0));
+    var t_0 : vec3<f32> = (pDdx_0 * vec3<f32>(_S8) - pDdy_0 * vec3<f32>(_S9)) * _S11;
+    var b_1 : vec3<f32> = (pDdy_0 * vec3<f32>(_S7) - pDdx_0 * vec3<f32>(_S10)) * _S11;
+    var tang_0 : vec3<f32> = t_0 - N_0 * vec3<f32>(dot(N_0, t_0));
+    if(((dot(tang_0, tang_0)) < 9.99999968265522539e-21f))
+    {
+        return N_0;
+    }
+    var T_0 : vec3<f32> = normalize(tang_0);
+    var crossNT_0 : vec3<f32> = cross(N_0, T_0);
+    var _S12 : f32;
+    if(((dot(crossNT_0, b_1)) > 0.0f))
+    {
+        _S12 = 1.0f;
+    }
+    else
+    {
+        _S12 = -1.0f;
+    }
+    return normalize(T_0 * vec3<f32>((q_0.x * strength_0)) + crossNT_0 * vec3<f32>(_S12) * vec3<f32>((q_0.y * strength_0)) + N_0 * vec3<f32>(max(0.05000000074505806f, q_0.z)));
+}
+
+fn cubeWeights(n: vec3f) -> vec3f { return frameCubeWeights_0(n); }
+fn cubeAxisDelta(p: vec3f, n: vec3f, axis: u32) -> vec2f { return frameCubeAxisUVDeriv_0(p, n, axis); }
+fn cubeAxisUV(p: vec3f, n: vec3f, axis: u32) -> vec2f { return frameCubeAxisUV_0(p, n, axis); }
+fn mapChannel(s: vec4f, ch: f32) -> f32 { return frameMapChannel_0(s, u32(ch)); }
+fn perturbHitNormal(n: vec3f, e1: vec3f, e2: vec3f, uv1: vec2f, uv2: vec2f, q: vec3f, strength: f32) -> vec3f { return framePerturbWorldNormal_0(n, e1, e2, uv1, uv2, q, strength); }
+// END GENERATED SLANG WGSL (pathtracer-viewport-triplanar)
 fn projectMapping(projOff: u32, p4: vec4f) -> vec3f {
   let r0 = vec4f(bitcast<f32>(uvFaceProj[projOff]), bitcast<f32>(uvFaceProj[projOff+1u]), bitcast<f32>(uvFaceProj[projOff+2u]), bitcast<f32>(uvFaceProj[projOff+3u]));
   let r1 = vec4f(bitcast<f32>(uvFaceProj[projOff+4u]), bitcast<f32>(uvFaceProj[projOff+5u]), bitcast<f32>(uvFaceProj[projOff+6u]), bitcast<f32>(uvFaceProj[projOff+7u]));
@@ -3949,10 +4083,6 @@ fn projNormal(projOff: u32, n: vec3f) -> vec3f {
   let out = vec3f(dot(r0, n), dot(r1, n), dot(r2, n));
   let l = length(out);
   return select(vec3f(0.0, 1.0, 0.0), out / l, l > 1e-20);
-}
-fn mapChannel(s: vec4f, ch: f32) -> f32 {
-  if (ch < 4.0) { return s[u32(ch)]; }
-  return dot(s.rgb, vec3f(0.299, 0.587, 0.114)) * s.a;
 }
 fn samplePTAtlasRaw(uv: vec2f, codeF: f32) -> vec4f {
   let code = u32(codeF);
@@ -4311,18 +4441,168 @@ fn traceShadowTransmittance(rayO: vec3f, rayD: vec3f, tMax: f32, rng: ptr<functi
   return trans;
 }
 
-// --- Environment Evaluation & 2D CDF Importance Sampling ---
-fn dirToEquirect(d: vec3f) -> vec2f {
-  let u = fract(atan2(d.z, d.x) * (0.5 * INV_PI) + 0.5);
-  let v = acos(clamp(d.y, -1.0, 1.0)) * INV_PI;
-  return vec2f(u, v);
+// --- Environment Evaluation & 2D CDF Importance Sampling + Shared Slang PBR/GGX/SmartGlass/SmartSSS ---
+// BEGIN GENERATED SLANG WGSL (pathtracer-pbr-brdf | slang=999709fed2664a7d | wgsl=521f110d5a87f6b4)
+fn frameDirToEquirect_0( d_1 : vec3<f32>) -> vec2<f32>
+{
+    return vec2<f32>(fract(atan2(d_1.z, d_1.x) * 0.15915493667125702f + 0.5f), acos(clamp(d_1.y, -1.0f, 1.0f)) * 0.31830987334251404f);
 }
-fn equirectToDir(uv: vec2f) -> vec3f {
-  let phi = (uv.x - 0.5) * TWO_PI;
-  let theta = uv.y * PI;
-  let st = sin(theta);
-  return vec3f(cos(phi) * st, cos(theta), sin(phi) * st);
+
+fn frameEquirectToDir_0( uv_0 : vec2<f32>) -> vec3<f32>
+{
+    var phi_0 : f32 = (uv_0.x - 0.5f) * 6.2831854820251465f;
+    var theta_0 : f32 = uv_0.y * 3.1415927410125732f;
+    var st_0 : f32 = sin(theta_0);
+    return vec3<f32>(cos(phi_0) * st_0, cos(theta_0), sin(phi_0) * st_0);
 }
+
+fn fresnelSchlick_0( cosT_0 : f32,  f0_0 : vec3<f32>) -> vec3<f32>
+{
+    var m_0 : f32 = saturate(1.0f - cosT_0);
+    var m2_0 : f32 = m_0 * m_0;
+    return f0_0 + (vec3<f32>(1.0f, 1.0f, 1.0f) - f0_0) * vec3<f32>((m2_0 * m2_0 * m_0));
+}
+
+fn fresnelDielectric_0( cosI_in_0 : f32,  etaI_0 : f32,  etaT_0 : f32) -> f32
+{
+    var cosI_0 : f32 = saturate(cosI_in_0);
+    var ratio_0 : f32 = etaI_0 / max(etaT_0, 9.9999997473787516e-06f);
+    var sinT2_0 : f32 = ratio_0 * ratio_0 * max(0.0f, 1.0f - cosI_0 * cosI_0);
+    if((sinT2_0 >= 1.0f))
+    {
+        return 1.0f;
+    }
+    var cosT_1 : f32 = sqrt(1.0f - sinT2_0);
+    var _S1 : f32 = etaI_0 * cosI_0;
+    var _S2 : f32 = etaT_0 * cosT_1;
+    var rs_0 : f32 = (_S1 - _S2) / max(9.99999997475242708e-07f, _S1 + _S2);
+    var _S3 : f32 = etaT_0 * cosI_0;
+    var _S4 : f32 = etaI_0 * cosT_1;
+    var rp_0 : f32 = (_S3 - _S4) / max(9.99999997475242708e-07f, _S3 + _S4);
+    return 0.5f * (rs_0 * rs_0 + rp_0 * rp_0);
+}
+
+fn ggxD_0( nh_0 : f32,  a2_0 : f32) -> f32
+{
+    var _S5 : f32 = nh_0 * nh_0;
+    var d_2 : f32 = _S5 * a2_0 + max(0.0f, 1.0f - _S5);
+    return a2_0 / max(1.00000001954148138e-24f, 3.1415927410125732f * d_2 * d_2);
+}
+
+fn ggxLambda_0( cosT_2 : f32,  a2_1 : f32) -> f32
+{
+    var _S6 : f32 = max(9.99999997475242708e-07f, cosT_2 * cosT_2);
+    return 0.5f * (sqrt(1.0f + a2_1 * (1.0f - _S6) / _S6) - 1.0f);
+}
+
+fn ggxG1_0( cosT_3 : f32,  a2_2 : f32) -> f32
+{
+    return 1.0f / (1.0f + ggxLambda_0(cosT_3, a2_2));
+}
+
+fn ggxG2_0( nv_0 : f32,  nl_0 : f32,  a2_3 : f32) -> f32
+{
+    return 1.0f / (1.0f + ggxLambda_0(nv_0, a2_3) + ggxLambda_0(nl_0, a2_3));
+}
+
+fn ggxMultiScatterScale_0( f0_1 : vec3<f32>,  rough_0 : f32,  nv_1 : f32) -> vec3<f32>
+{
+    var ess_0 : f32 = 1.0f - 0.34999999403953552f * rough_0 * (1.0f - 0.5f * nv_1);
+    return vec3<f32>(1.0f, 1.0f, 1.0f) + f0_1 * vec3<f32>(((1.0f - ess_0) / max(0.20000000298023224f, ess_0)));
+}
+
+fn evalSmartGlassFresnel_0( cosT_4 : f32,  ior_0 : f32,  frontFace_0 : bool,  isClosed_0 : bool) -> f32
+{
+    var isThinGlass_0 : bool = !isClosed_0;
+    var _S7 : bool;
+    if(frontFace_0)
+    {
+        _S7 = true;
+    }
+    else
+    {
+        _S7 = isThinGlass_0;
+    }
+    var etaI_1 : f32;
+    if(_S7)
+    {
+        etaI_1 = 1.0f;
+    }
+    else
+    {
+        etaI_1 = ior_0;
+    }
+    if(frontFace_0)
+    {
+        _S7 = true;
+    }
+    else
+    {
+        _S7 = isThinGlass_0;
+    }
+    var etaT_1 : f32;
+    if(_S7)
+    {
+        etaT_1 = ior_0;
+    }
+    else
+    {
+        etaT_1 = 1.0f;
+    }
+    var fDiel_0 : f32 = fresnelDielectric_0(cosT_4, etaI_1, etaT_1);
+    if(isThinGlass_0)
+    {
+        etaI_1 = 2.0f * fDiel_0 / max(9.9999997473787516e-05f, 1.0f + fDiel_0);
+    }
+    else
+    {
+        etaI_1 = fDiel_0;
+    }
+    return etaI_1;
+}
+
+struct SmartSssResult_0
+{
+     thinWeight_0 : f32,
+     thinTint_0 : vec3<f32>,
+};
+
+fn evalSmartSssSlab_0( baseColor_0 : vec3<f32>,  sss_0 : f32,  metal_0 : f32,  wallDistMm_0 : f32,  sssRadiusMm_0 : f32,  isThinOrOpen_0 : bool) -> SmartSssResult_0
+{
+    var r_0 : SmartSssResult_0;
+    var effSss_0 : f32 = saturate(sss_0) * (1.0f - saturate(metal_0));
+    if((effSss_0 <= 0.0f))
+    {
+        r_0.thinWeight_0 = 0.0f;
+        r_0.thinTint_0 = vec3<f32>(0.0f, 0.0f, 0.0f);
+        return r_0;
+    }
+    if(isThinOrOpen_0)
+    {
+        r_0.thinWeight_0 = 0.5f * effSss_0;
+        r_0.thinTint_0 = baseColor_0;
+        return r_0;
+    }
+    var tau_0 : f32 = max(0.0f, wallDistMm_0) / max(0.05000000074505806f, sssRadiusMm_0);
+    var absorb_0 : vec3<f32> = exp(- (vec3<f32>(1.0f, 1.0f, 1.0f) - baseColor_0 * vec3<f32>(0.85000002384185791f)) * vec3<f32>((tau_0 * 0.80000001192092896f)));
+    r_0.thinWeight_0 = 0.5f * effSss_0 * exp(- tau_0 * 0.64999997615814209f);
+    r_0.thinTint_0 = baseColor_0 * absorb_0;
+    return r_0;
+}
+
+fn dirToEquirect(d: vec3f) -> vec2f { return frameDirToEquirect_0(d); }
+fn equirectToDir(uv: vec2f) -> vec3f { return frameEquirectToDir_0(uv); }
+fn fresnelSchlick(cosT: f32, f0: vec3f) -> vec3f { return fresnelSchlick_0(cosT, f0); }
+fn fresnelDielectric(cosI_in: f32, etaI: f32, etaT: f32) -> f32 { return fresnelDielectric_0(cosI_in, etaI, etaT); }
+fn ggxD(nh: f32, a2: f32) -> f32 { return ggxD_0(nh, a2); }
+fn ggxLambda(cosT: f32, a2: f32) -> f32 { return ggxLambda_0(cosT, a2); }
+fn ggxG1(cosT: f32, a2: f32) -> f32 { return ggxG1_0(cosT, a2); }
+fn ggxG2(nv: f32, nl: f32, a2: f32) -> f32 { return ggxG2_0(nv, nl, a2); }
+fn ggxMultiScatterScale(f0: vec3f, rough: f32, nv: f32) -> vec3f { return ggxMultiScatterScale_0(f0, rough, nv); }
+fn evalSmartGlassFresnel(cosT: f32, ior: f32, frontFace: bool, isClosed: bool) -> f32 { return evalSmartGlassFresnel_0(cosT, ior, frontFace, isClosed); }
+struct SmartSssSlab { thinWeight: f32, thinTint: vec3f };
+fn evalSmartSssSlab(baseColor: vec3f, sss: f32, metal: f32, wallDistMm: f32, sssRadiusMm: f32, isThinOrOpen: bool) -> SmartSssSlab { let r = evalSmartSssSlab_0(baseColor, sss, metal, wallDistMm, sssRadiusMm, isThinOrOpen); return SmartSssSlab(r.thinWeight_0, r.thinTint_0); }
+// END GENERATED SLANG WGSL (pathtracer-pbr-brdf)
 fn evalEnvironment(dir: vec3f, includeAnalytic: bool) -> vec3f {
   var rad = vec3f(0.0);
   let flags = params.counts.w;
@@ -4388,35 +4668,7 @@ fn sampleEnvironment(u: vec2f, outDir: ptr<function, vec3f>, outPdf: ptr<functio
   return rad;
 }
 
-// --- GGX Microfacet BRDF + Multi-Scattering Energy Compensation + Dupuy-Benyoub VNDF ---
-fn fresnelSchlick(cosT: f32, f0: vec3f) -> vec3f {
-  let m = clamp(1.0 - cosT, 0.0, 1.0);
-  let m2 = m * m;
-  return f0 + (vec3f(1.0) - f0) * (m2 * m2 * m);
-}
-fn fresnelDielectric(cosI_in: f32, etaI: f32, etaT: f32) -> f32 {
-  let cosI = clamp(cosI_in, 0.0, 1.0);
-  let sinT2 = (etaI / etaT) * (etaI / etaT) * max(0.0, 1.0 - cosI * cosI);
-  if (sinT2 >= 1.0) { return 1.0; }
-  let cosT = sqrt(1.0 - sinT2);
-  let rs = (etaI * cosI - etaT * cosT) / max(1e-6, etaI * cosI + etaT * cosT);
-  let rp = (etaT * cosI - etaI * cosT) / max(1e-6, etaT * cosI + etaI * cosT);
-  return 0.5 * (rs * rs + rp * rp);
-}
-fn ggxD(nh: f32, a2: f32) -> f32 {
-  let d = nh * nh * a2 + max(0.0, 1.0 - nh * nh);
-  return a2 / max(1e-24, PI * d * d);
-}
-fn ggxLambda(cosT: f32, a2: f32) -> f32 {
-  let c2 = max(1e-6, cosT * cosT);
-  return 0.5 * (sqrt(1.0 + a2 * (1.0 - c2) / c2) - 1.0);
-}
-fn ggxG1(cosT: f32, a2: f32) -> f32 {
-  return 1.0 / (1.0 + ggxLambda(cosT, a2));
-}
-fn ggxG2(nv: f32, nl: f32, a2: f32) -> f32 {
-  return 1.0 / (1.0 + ggxLambda(nv, a2) + ggxLambda(nl, a2));
-}
+// --- Dupuy-Benyoub VNDF & Cosine Hemisphere Local Sampling (BRDF math synced from shared/frame_pbr.slang above) ---
 // Dupuy & Benyoub 2023 Spherical Cap GGX VNDF sampling (local space, +Z normal)
 fn sampleGGXVNDF(ve: vec3f, alpha: f32, u: vec2f) -> vec3f {
   let v = normalize(vec3f(alpha * ve.x, alpha * ve.y, ve.z));
@@ -4453,18 +4705,6 @@ struct SurfaceMat {
   sssExitPos: vec3f,
   sssExitNg: vec3f,
 };
-
-fn perturbHitNormal(n: vec3f, e1: vec3f, e2: vec3f, uv1: vec2f, uv2: vec2f, q: vec3f, strength: f32) -> vec3f {
-  let det = uv1.x * uv2.y - uv1.y * uv2.x;
-  if (abs(det) <= 1e-12) { return n; }
-  let tRaw = (e1 * uv2.y - e2 * uv1.y) / det;
-  let bRaw = (e2 * uv1.x - e1 * uv2.x) / det;
-  let ortho = tRaw - n * dot(n, tRaw);
-  if (dot(ortho, ortho) <= 1e-20) { return n; }
-  let t = normalize(ortho);
-  let b = cross(n, t) * select(-1.0, 1.0, dot(cross(n, t), bRaw) > 0.0);
-  return normalize(t * (q.x * strength) + b * (q.y * strength) + n * max(0.05, q.z));
-}
 
 fn evalSurface(hit: HitInfo, rayD: vec3f, outWorldPos: ptr<function, vec3f>, outPrevPos: ptr<function, vec3f>, outStableId: ptr<function, u32>) -> SurfaceMat {
   let ib = hit.instIdx * 11u;
@@ -4618,8 +4858,9 @@ fn resolveSmartSSS(m: ptr<function, SurfaceMat>, instIdx: u32, worldPos: vec3f, 
   if (sss <= 0.0) { return; }
   // Cutout foliage cards (MAT_MASK) and open/single-sided sheets (!isClosed) resolve immediately with zero extra rays!
   if (((*m).flags & MAT_MASK) != 0u || !(*m).isClosed) {
-    (*m).sssThin = 0.5 * sss;
-    (*m).sssThinTint = (*m).base;
+    let slab = evalSmartSssSlab((*m).base, (*m).sss, (*m).metal, 0.0, (*m).sssRadius, true);
+    (*m).sssThin = slab.thinWeight;
+    (*m).sssThinTint = slab.thinTint;
     (*m).sssExitPos = worldPos;
     (*m).sssExitNg = -(*m).ng;
     return;
@@ -4639,11 +4880,9 @@ fn resolveSmartSSS(m: ptr<function, SurfaceMat>, instIdx: u32, worldPos: vec3f, 
     let e2 = triGeom[tg + 2u].xyz;
     let exitNg = instWorldNormal(ib, cross(e1, e2), reflected);
     if (dot(exitNg, probeD) > 0.0) {
-      let tau = backHit.t / mfp;
-      let slabPass = exp(-tau * 0.65);
-      let absorb = exp(-(vec3f(1.0) - (*m).base * 0.85) * (tau * 0.8));
-      (*m).sssThin = 0.5 * sss * slabPass;
-      (*m).sssThinTint = (*m).base * absorb;
+      let slab = evalSmartSssSlab((*m).base, (*m).sss, (*m).metal, backHit.t, mfp, false);
+      (*m).sssThin = slab.thinWeight;
+      (*m).sssThinTint = slab.thinTint;
       (*m).sssExitPos = instWorldPoint(ib, v0f.xyz + e1 * backHit.u + e2 * backHit.v);
       (*m).sssExitNg = exitNg;
     }
@@ -4651,9 +4890,7 @@ fn resolveSmartSSS(m: ptr<function, SurfaceMat>, instIdx: u32, worldPos: vec3f, 
 }
 
 fn glassDielectricF(m: SurfaceMat, cosT: f32) -> f32 {
-  let thin = !m.isClosed;
-  let fd = fresnelDielectric(cosT, select(m.ior, 1.0, m.frontFace || thin), select(1.0, m.ior, m.frontFace || thin));
-  return select(fd, (2.0 * fd) / max(1e-4, 1.0 + fd), thin);
+  return evalSmartGlassFresnel(cosT, m.ior, m.frontFace, m.isClosed);
 }
 fn surfaceFresnel(m: SurfaceMat, cosT: f32, f0: vec3f) -> vec3f {
   if (m.transmission <= 0.0) { return fresnelSchlick(cosT, f0); }
@@ -4713,8 +4950,7 @@ fn evalBSDF(m: SurfaceMat, V: vec3f, L: vec3f, outPdf: ptr<function, f32>) -> ve
   let G1v = ggxG1(nv, a2);
 
   // Multi-scattering GGX energy compensation (keeps rough brushed metals lustrous!)
-  let ess = 1.0 - 0.35 * m.rough * (1.0 - 0.5 * nv);
-  let multiScale = vec3f(1.0) + f0 * ((1.0 - ess) / max(0.2, ess));
+  let multiScale = ggxMultiScatterScale(f0, m.rough, nv);
   let spec = (F * (D * G2 / max(1e-6, 4.0 * nv * nl))) * multiScale;
 
   let frontDiffScale = select(1.0 - m.sss * (1.0 - m.metal), 1.0 - m.sssThin, m.sssThin > 0.0);
@@ -5499,46 +5735,65 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   return vec4f(f32((i << 1u) & 2u) * 2.0 - 1.0, 1.0 - f32(i & 2u) * 2.0, 0.0, 1.0);
 }
 
-// Troy Sobotka AgX Filmic Tone Mapping with clean highlight roll-off & hue preservation
-fn agxDefaultContrast(x: vec3f) -> vec3f {
-  let x2 = x * x;
-  let x4 = x2 * x2;
-  return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;
+// Troy Sobotka AgX Filmic Tone Mapping & linearToSRGB (synced from shared/frame_pbr.slang)
+// BEGIN GENERATED SLANG WGSL (pathtracer-tonemap | slang=95febbd19e9456e8 | wgsl=3e1588c138b45dae)
+fn agxDefaultContrast_0( x_0 : vec3<f32>) -> vec3<f32>
+{
+    var x2_0 : vec3<f32> = x_0 * x_0;
+    var x4_0 : vec3<f32> = x2_0 * x2_0;
+    return vec3<f32>(15.5f) * x4_0 * x2_0 - vec3<f32>(40.139999389648438f) * x4_0 * x_0 + vec3<f32>(31.959999084472656f) * x4_0 - vec3<f32>(6.8680000305175781f) * x2_0 * x_0 + vec3<f32>(0.42980000376701355f) * x2_0 + vec3<f32>(0.11909999698400497f) * x_0 - vec3<f32>(0.0023199999704957008f);
 }
-fn agxTonemap(color: vec3f) -> vec3f {
-  let c = max(color, vec3f(0.0));
-  // Inset matrix (Rec.709 -> AgX working space)
-  let inset = mat3x3f(
-    0.842479062253094,  0.0423282422610123, 0.0423756549057051,
-    0.0784335999999992, 0.878468636469772,  0.0784336,
-    0.0792237451477643, 0.0791661274605434, 0.879142973793104
-  );
-  // Outset matrix (AgX working space -> Rec.709)
-  let outset = mat3x3f(
-     1.19687900512017,   -0.0528968517574562, -0.0529716355144438,
-    -0.0980208811401368,  1.15190312990417,   -0.0980434501171241,
-    -0.0990297440797205, -0.0989611768448433,  1.15107367264116
-  );
-  let minEv = -12.47393;
-  let maxEv = 4.026069;
-  var v = inset * c;
-  v = max(v, vec3f(1e-10));
-  v = log2(v);
-  v = clamp((v - minEv) / (maxEv - minEv), vec3f(0.0), vec3f(1.0));
-  v = agxDefaultContrast(v);
-  v = outset * v;
-  v = clamp(v, vec3f(0.0), vec3f(1.0));
-  // Subtle Punchy look (rich highlights & readable dark anodized metals)
-  let luma = luminance(v);
-  v = pow(v, vec3f(1.02));
-  v = clamp(mix(vec3f(luma), v, 1.07), vec3f(0.0), vec3f(1.0));
-  return v;
+
+fn frameLuminance_0( c_1 : vec3<f32>) -> f32
+{
+    return dot(c_1, vec3<f32>(0.2125999927520752f, 0.71520000696182251f, 0.072200000286102295f));
 }
-fn linearToSRGB(c: vec3f) -> vec3f {
-  let lo = c * 12.92;
-  let hi = 1.055 * pow(max(c, vec3f(0.0031308)), vec3f(1.0 / 2.4)) - 0.055;
-  return select(hi, lo, c <= vec3f(0.0031308));
+
+fn agxToneMap_0( color_0 : vec3<f32>) -> vec3<f32>
+{
+    var v_0 : vec3<f32> = saturate((((agxDefaultContrast_0(saturate((log2(max((((max(color_0, vec3<f32>(0.0f, 0.0f, 0.0f))) * (mat3x3<f32>(0.84247905015945435f, 0.078433603048324585f, 0.079223744571208954f, 0.042328242212533951f, 0.87846863269805908f, 0.079166129231452942f, 0.042375653982162476f, 0.078433603048324585f, 0.87914299964904785f)))), vec3<f32>(1.00000001335143196e-10f, 1.00000001335143196e-10f, 1.00000001335143196e-10f))) - vec3<f32>(-12.473930358886719f)) / vec3<f32>(16.5f)))) * (mat3x3<f32>(1.1968790292739868f, -0.098020881414413452f, -0.099029742181301117f, -0.052896853536367416f, 1.1519031524658203f, -0.098961174488067627f, -0.052971635013818741f, -0.098043449223041534f, 1.151073694229126f)))));
+    var luma_0 : f32 = frameLuminance_0(v_0);
+    return saturate(mix(vec3<f32>(luma_0, luma_0, luma_0), pow(v_0, vec3<f32>(1.0199999809265137f, 1.0199999809265137f, 1.0199999809265137f)), vec3<f32>(1.0700000524520874f)));
 }
+
+fn frameLinearToSRGB_0( c_2 : vec3<f32>) -> vec3<f32>
+{
+    var lo_0 : vec3<f32> = c_2 * vec3<f32>(12.920000076293945f);
+    var hi_0 : vec3<f32> = vec3<f32>(1.0549999475479126f) * pow(max(c_2, vec3<f32>(0.0031308000907301903f, 0.0031308000907301903f, 0.0031308000907301903f)), vec3<f32>(0.4166666567325592f, 0.4166666567325592f, 0.4166666567325592f)) - vec3<f32>(0.054999999701976776f);
+    var _S1 : f32;
+    if(((c_2.x) <= 0.0031308000907301903f))
+    {
+        _S1 = lo_0.x;
+    }
+    else
+    {
+        _S1 = hi_0.x;
+    }
+    var _S2 : f32;
+    if(((c_2.y) <= 0.0031308000907301903f))
+    {
+        _S2 = lo_0.y;
+    }
+    else
+    {
+        _S2 = hi_0.y;
+    }
+    var _S3 : f32;
+    if(((c_2.z) <= 0.0031308000907301903f))
+    {
+        _S3 = lo_0.z;
+    }
+    else
+    {
+        _S3 = hi_0.z;
+    }
+    return vec3<f32>(_S1, _S2, _S3);
+}
+
+fn agxDefaultContrast(x: vec3f) -> vec3f { return agxDefaultContrast_0(x); }
+fn agxTonemap(color: vec3f) -> vec3f { return agxToneMap_0(color); }
+fn linearToSRGB(c: vec3f) -> vec3f { return frameLinearToSRGB_0(c); }
+// END GENERATED SLANG WGSL (pathtracer-tonemap)
 
 fn sampleAccumBilinear(uv: vec2f, dims: vec2i) -> vec3f {
   let p = uv * vec2f(f32(dims.x), f32(dims.y)) - 0.5;
@@ -8910,60 +9165,9 @@ function renderBaseMatToCanvas(ctx, w, h, m) {
   ctx.globalCompositeOperation = "source-over", ctx.globalAlpha = 1, ctx.filter = "none", ctx.restore();
 }
 const NUMERIC_CONSTANTS=Object.freeze({pi:Math.PI,e:Math.E,tau:Math.PI*2,phi:(1+Math.sqrt(5))/2});
-const NUMERIC_FUNCTIONS=Object.freeze({
-  abs:a=>Math.abs(a),sqrt:a=>Math.sqrt(a),cbrt:a=>Math.cbrt(a),
-  sin:a=>Math.sin(a),cos:a=>Math.cos(a),tan:a=>Math.tan(a),
-  asin:a=>Math.asin(a),acos:a=>Math.acos(a),atan:a=>Math.atan(a),atan2:(a,b)=>Math.atan2(a,b),
-  sinh:a=>Math.sinh(a),cosh:a=>Math.cosh(a),tanh:a=>Math.tanh(a),
-  exp:a=>Math.exp(a),ln:a=>Math.log(a),log:a=>Math.log(a),log10:a=>Math.log10(a),log2:a=>Math.log2(a),
-  floor:a=>Math.floor(a),ceil:a=>Math.ceil(a),round:a=>Math.round(a),trunc:a=>Math.trunc(a),sign:a=>Math.sign(a),
-  min:(...a)=>Math.min(...a),max:(...a)=>Math.max(...a),pow:(a,b)=>Math.pow(a,b),hypot:(...a)=>Math.hypot(...a),
-  rad:a=>a*Math.PI/180,deg:a=>a*180/Math.PI,clamp:(x,a,b)=>Math.max(a,Math.min(b,x))
-});
+// Single-source finite numeric expression parser in wasm/frame-core.wasm (native/src/core/pure_math.cpp).
 function numericExpressionValue(source){
-  const raw=String(source);if(raw.length>4096)return null;
-  let text = raw.normalize('NFKC').replace(/[−–—]/g, '-').replace(/[٠-٩۰-۹]/g,
-    c => String(c.charCodeAt(0) - (c <= '٩' ? 0x660 : 0x6f0))
-  ).trim();
-  if (text.startsWith('=')) text = text.slice(1).trim();
-  if (/^[-+]?\d+(?:,\d+)?(?:[eE][-+]?\d+)?$/.test(text))
-    text = text.replace(',', '.');
-  if(!text||text.length>4096)return null;
-  try{
-    const tokens=[];let i=0;
-    while(i<text.length){
-      const c=text[i];if(/\s/.test(c)){i++;continue;}
-      const rest=text.slice(i),number=rest.match(/^(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?/);
-      if(number){tokens.push({t:'n',v:Number(number[0])});i+=number[0].length;continue;}
-      const ident=rest.match(/^(?:[A-Za-z_][A-Za-z0-9_]*|π)/);
-      if(ident){tokens.push({t:'id',v:ident[0].toLowerCase()==='π'?'pi':ident[0].toLowerCase()});i+=ident[0].length;continue;}
-      if(rest.startsWith('**')){tokens.push({t:'op',v:'**'});i+=2;continue;}
-      if('+-*/%^(),'.includes(c)){tokens.push({t:'op',v:c});i++;continue;}
-      return null;
-    }
-    tokens.push({t:'eof',v:''});let p=0,depth=0;
-    const peek=v=>tokens[p].v===v,take=v=>peek(v)?(p++,true):false;
-    function primary(){
-      if(++depth>128)throw Error('expression nesting');
-      let r,t=tokens[p];
-      if(t.t==='n'){p++;r=t.v;}
-      else if(t.t==='id'){
-        p++;const name=t.v;
-        if(take('(')){
-          const fn=NUMERIC_FUNCTIONS[name];if(!fn)throw Error('unknown function');
-          const args=[];if(!take(')')){do{args.push(add());}while(take(','));if(!take(')'))throw Error('missing )');}
-          r=fn(...args);
-        }else{if(!(name in NUMERIC_CONSTANTS))throw Error('unknown constant');r=NUMERIC_CONSTANTS[name];}
-      }else if(take('(')){r=add();if(!take(')'))throw Error('missing )');}
-      else throw Error('expected value');
-      depth--;return r;
-    }
-    function power(){let a=primary();if(peek('^')||peek('**')){p++;a=Math.pow(a,unary());}return a;}
-    function unary(){if(take('+'))return unary();if(take('-'))return-unary();return power();}
-    function mul(){let a=unary();for(;;){if(take('*'))a*=unary();else if(take('/'))a/=unary();else if(take('%'))a%=unary();else return a;}}
-    function add(){let a=mul();for(;;){if(take('+'))a+=mul();else if(take('-'))a-=mul();else return a;}}
-    const value=add();if(tokens[p].t!=='eof'||!Number.isFinite(value))return null;return value;
-  }catch{return null;}
+  return globalThis.frameWasm.evalExpression(source);
 }
 // Derived quantities supply their own scale; authored scalars have no zero cutoff.
 function numericRoundoffTolerance(values){return Number.EPSILON*16*values.reduce((scale,v)=>Number.isFinite(v)?Math.max(scale,Math.abs(v)):scale,0);}
@@ -9632,10 +9836,8 @@ const CURVE_GIZMO = {
 };
 function frameAutoSlope(t,frames,i,axis){
   if(i<=0||i>=frames.length-1)return 0;
-  const a=frames[i-1],f=frames[i],b=frames[i+1],v=frameKeyNumbers(t,t.keys.get(f))[axis],left=(v-frameKeyNumbers(t,t.keys.get(a))[axis])/(f-a),right=(frameKeyNumbers(t,t.keys.get(b))[axis]-v)/(b-f);
-  if(!Number.isFinite(left)||!Number.isFinite(right)||left*right<=0)return 0;
-  const w1=2*(b-f)+(f-a),w2=(b-f)+2*(f-a);
-  return (w1+w2)/(w1/left+w2/right);
+  const a=frames[i-1],f=frames[i],b=frames[i+1];
+  return globalThis.frameWasm.animAutoSlope(a,frameKeyNumbers(t,t.keys.get(a))[axis],f,frameKeyNumbers(t,t.keys.get(f))[axis],b,frameKeyNumbers(t,t.keys.get(b))[axis]);
 }
 function frameSetAuto(t,k,axis,value){if(!Array.isArray(k.auto))k.auto=Array(frameCurveDimensions(t)).fill(false);k.auto[axis]=!!value;}
 
@@ -9666,46 +9868,25 @@ function frameBaseNumbers(t){
   const first=t.keys.values().next().value;return first?frameKeyNumbers(t,first):Array.from({length:frameCurveDimensions(t)},()=>0);
 }
 function frameSampleRaw(t, f) {
-  const values = Array.from({ length: frameCurveDimensions(t) },
-    (_, a) => frameSampleCurveComponent(t, f, a)
-  );
-  return values.length > 1 ? values : Math.max(t.min ?? -Infinity,
-    Math.min(t.max ?? Infinity, t.kind === 'integer' ? Math.round(values[0]) : values[0])
-  );
+  const dims = frameCurveDimensions(t);
+  if (dims === 1) {
+    const frames = frameSortedFrames(t, 0);
+    const base = frameBaseNumbers(t)[0] ?? 0;
+    return globalThis.frameWasm.animSampleTrackAxis(t, frames, 0, f, t.kind, t.min ?? -Infinity, t.max ?? Infinity, base);
+  }
+  return Array.from({ length: dims }, (_, a) => frameSampleCurveComponent(t, f, a));
 }
 
 function frameSampleCurveComponent(t,frame,axis){
-  const frames=frameSortedFrames(t,axis);if(!frames.length)return frameBaseNumbers(t)[axis]??0;
-  if(frame<=frames[0])return frameKeyNumbers(t,t.keys.get(frames[0]))[axis];if(frame>=frames.at(-1))return frameKeyNumbers(t,t.keys.get(frames.at(-1)))[axis];
-  let lo=0,hi=frames.length-1;while(hi-lo>1){const m=(lo+hi)>>1;if(frames[m]<=frame)lo=m;else hi=m;}
-  if(t.kind==='discrete')return frameKeyNumbers(t,t.keys.get(frames[lo]))[axis];
-  const p=frameSegmentControl(t,frames,lo,axis),u=frameBezierTime(p[0],p[2],p[4],p[6],frame);return frameBezierNumber(p[1],p[3],p[5],p[7],u);
+  const frames=frameSortedFrames(t,axis);
+  if(!frames.length)return frameBaseNumbers(t)[axis]??0;
+  return globalThis.frameWasm.animSampleTrackAxis(t,frames,axis,frame,t.kind==='discrete'?'discrete':'number',-Infinity,Infinity,0);
 }
 function frameSegmentControl(t,frames,i,axis){
-  const fa=frames[i],fb=frames[i+1],a=t.keys.get(fa),b=t.keys.get(fb),va=frameKeyNumbers(t,a)[axis],vb=frameKeyNumbers(t,b)[axis],span=fb-fa,aa=!!a.auto?.[axis],ab=!!b.auto?.[axis];
-  let da=frameKeyMode(a,axis)==='hard'?0:aa?span/3:Math.max(0,frameHandleTime(a,'tout',axis)??span/3),db=frameKeyMode(b,axis)==='hard'?0:ab?span/3:Math.max(0,frameHandleTime(b,'tin',axis)??span/3);
-  let ha = frameKeyMode(a, axis) === 'hard' ? 0 :
-    aa ? frameAutoSlope(t, frames, i, axis) * da :
-    a.hout?.[axis] ?? frameKeySlope(t, frames, i, axis) * da,
-    hb = frameKeyMode(b, axis) === 'hard' ? 0 :
-    ab ? -frameAutoSlope(t, frames, i + 1, axis) * db :
-    b.hin?.[axis] ?? -frameKeySlope(t, frames, i + 1, axis) * db;
-  if(da+db>span){const scale=span/(da+db);da*=scale;db*=scale;ha*=scale;hb*=scale;}
-  return [fa,va,fa+da,va+ha,fb-db,vb+hb,fb,vb];
+  return globalThis.frameWasm.animSegmentControlTrack(t,frames,i,axis);
 }
 function frameBezierTime(a,b,c,d,f){
-  if(f<=a)return 0;if(f>=d)return 1;let lo=0,hi=1,u=(f-a)/(d-a);
-  for (let i = 0; i < 48; i++) {
-    const x = frameBezierNumber(a, b, c, d, u);
-    if (Math.abs(x - f) <= 1e-11 * Math.max(1, Math.abs(d - a)))
-      return u;
-    if (x < f) lo = u;
-    else hi = u;
-    const v = 1 - u, slope = 3 * (v * v * (b - a) + 2 * v * u * (c - b) + u * u * (d - c)), next =
-      slope > 1e-18 ? u + (f - x) / slope : NaN;
-    u = next > lo && next < hi ? next : (lo + hi) / 2;
-  }
-  return u;
+  return globalThis.frameWasm.animBezierTime(a,b,c,d,f);
 }
 function frameAxisHandle(t,f,axis,side){
   const frames=frameSortedFrames(t,axis),i=frames.indexOf(f),j=side==='in'?i-1:i,k=t.keys.get(f),value=frameKeyNumbers(t,k)[axis];
@@ -9792,7 +9973,7 @@ function frameKeySlope(t,frames,i,axis){
   const a=Math.max(0,i-1),b=Math.min(frames.length-1,i+1);if(a===b)return 0;
   return (frameKeyNumbers(t,t.keys.get(frames[b]))[axis]-frameKeyNumbers(t,t.keys.get(frames[a]))[axis])/(frames[b]-frames[a]);
 }
-function frameCubicNumber(a,b,c,d,t){const s=1-t;return s*s*s*a+3*s*s*t*b+3*s*t*t*c+t*t*t*d;}
+function frameCubicNumber(a,b,c,d,t){return globalThis.frameWasm.animEvalCubic(a,b,c,d,t);}
 function frameBezierNumber(a,b,c,d,u){return frameCubicNumber(a,b,c,d,u);}
 
 
@@ -13621,9 +13802,9 @@ const FramePluginTags=(()=>{
 
 // Author data remains inspectable without execution. Explicit program descriptors opt into managed execution below.
 const FrameAuthorData=(()=>{
- const limits=Object.freeze({bytes:4194304,string:1048576,records:512,refs:256,depth:24,items:100000}),hash=/^[a-f0-9]{32}$/,bad=new Set(['__proto__','prototype','constructor']);
+ const limits=Object.freeze({bytes:4194304,string:1048576,records:512,refs:256,depth:24,items:100000});
  const error=(message,code='INVALID_ARGUMENT')=>{throw Object.assign(Error(message),{code});};
- const id=v=>typeof v==='string'&&hash.test(v),owner=v=>v==='scene'||id(v),rev=v=>Number.isSafeInteger(v)&&v>=0&&v<Number.MAX_SAFE_INTEGER;
+ const id=v=>typeof v==='string'&&globalThis.frameWasm.authorValidateText(1,v),owner=v=>typeof v==='string'&&globalThis.frameWasm.authorValidateText(4,v),rev=v=>Number.isSafeInteger(v)&&v>=0&&v<Number.MAX_SAFE_INTEGER;
  function json(input) {
    let items = 0, bytes = 0;
    const seen = new Set();
@@ -13651,7 +13832,7 @@ const FrameAuthorData=(()=>{
      const descriptors = Object.getOwnPropertyDescriptors(v), out = array ? [] : {};
      for (const key of Reflect.ownKeys(descriptors).sort((a, b) => String(a).localeCompare(String(b)))) {
        if (array && key === 'length') continue;
-       if (typeof key !== 'string' || bad.has(key) || !key.isWellFormed() ||
+       if (typeof key !== 'string' || globalThis.frameWasm.authorValidateText(0, key) || !key.isWellFormed() ||
            key.length > 256 || array && (!/^(0|[1-9][0-9]*)$/.test(key) || Number(key) >= v.length))
          error('Invalid author data key');
        const d = descriptors[key];
@@ -13874,15 +14055,16 @@ const FrameAuthorData=(()=>{
      envelope(next);
    }
    const old = new Map(previous.records.map(r => [r.id, r]));
+   const envSt = globalThis.frameWasm.authorValidateCasEnvelope(0, 0, previous.revision, expected.revision, next.records.length, retired.length);
+   if (envSt === 2) error('Author data changed; read current revision', 'CONFLICT');
+   if (envSt === 6) error('Invalid author data envelope');
+   if (envSt === 7) error('Invalid retired author IDs');
    for (const r of next.records) {
      const before = old.get(r.id);
-     if (!before) {
-       if (r.revision !== 0) error('New record revision must be zero');
-     } else {
-       const same = frameValueKey({ ...before, revision: 0 }) === frameValueKey({ ...r, revision: 0 });
-       if (r.revision !== before.revision + (same ? 0 : 1))
-         error('Record revision must advance exactly once', 'CONFLICT');
-     }
+     const same = !!before && frameValueKey({ ...before, revision: 0 }) === frameValueKey({ ...r, revision: 0 });
+     const st = globalThis.frameWasm.authorValidateCasRecordStep(!before, false, same, before ? before.revision : 0, r.revision);
+     if (st === 4) error('New record revision must be zero');
+     if (st !== 0) error('Record revision must advance exactly once', 'CONFLICT');
    }
   if (frameValueKey(next.records) === frameValueKey(previous.records))
     return get(value);
@@ -14232,8 +14414,8 @@ const FrameFields=(()=>{
      FrameAuthorData.error('Invalid field batch');
    for (const r of reads)
      if (!r || Object.keys(r).some(k => !['owner', 'field'].includes(k)) ||
-       typeof r.owner !== 'string' || !/^[a-f0-9]{32}$/.test(r.owner) ||
-       typeof r.field !== 'string' || !r.field.length || r.field.length > 128 || !r.field.isWellFormed())
+       typeof r.owner !== 'string' || !globalThis.frameWasm.authorValidateText(1, r.owner) ||
+       typeof r.field !== 'string' || !r.field.isWellFormed() || !globalThis.frameWasm.authorValidateText(5, r.field))
      FrameAuthorData.error('Invalid field batch item');
    const observation = context();
    if (epoch !== undefined && epoch !== observation.epoch)
@@ -30543,55 +30725,126 @@ const EDGE_STRIDE: u32 = 21u;
 const CELL_STRIDE: u32 = 36u;
 const PI_F: f32 = 3.14159265359;
 
-fn safeUnit(v: vec3f) -> vec3f {
-  let l2 = dot(v, v);
-  return select(vec3f(0.0), v * inverseSqrt(l2), l2 > 1e-24);
+// BEGIN GENERATED SLANG WGSL (fast-patch-common | slang=1bb8a299568f0248 | wgsl=8a0e19e6b0e51cda)
+fn fpSafeUnit_0( v_0 : vec3<f32>) -> vec3<f32>
+{
+    var l_0 : f32 = length(v_0);
+    var _S1 : vec3<f32>;
+    if((l_0 > 9.999999960041972e-13f))
+    {
+        _S1 = v_0 / vec3<f32>(l_0);
+    }
+    else
+    {
+        _S1 = vec3<f32>(0.0f, 0.0f, 0.0f);
+    }
+    return _S1;
 }
-fn safeNorm(v: vec3f) -> vec3f {
-  let l2 = dot(v, v);
-  return select(vec3f(0.0, 1.0, 0.0), v * inverseSqrt(l2), l2 > 1e-24);
+
+fn fpSafeNorm_0( v_1 : vec3<f32>) -> vec3<f32>
+{
+    var l_1 : f32 = length(v_1);
+    var _S2 : vec3<f32>;
+    if((l_1 > 9.999999960041972e-13f))
+    {
+        _S2 = v_1 / vec3<f32>(l_1);
+    }
+    else
+    {
+        _S2 = vec3<f32>(0.0f, 1.0f, 0.0f);
+    }
+    return _S2;
 }
+
+fn fpS5_0( t_0 : f32) -> f32
+{
+    var c_0 : f32 = clamp(t_0, 0.0f, 1.0f);
+    return c_0 * c_0 * c_0 * (c_0 * (c_0 * 6.0f - 15.0f) + 10.0f);
+}
+
+fn fpBezEval_0( p0_1 : vec3<f32>,  p1_1 : vec3<f32>,  p2_1 : vec3<f32>,  p3_1 : vec3<f32>,  t_1 : f32) -> vec3<f32>
+{
+    if((t_1 <= 0.0f))
+    {
+        return p0_1;
+    }
+    if((t_1 >= 1.0f))
+    {
+        return p3_1;
+    }
+    var s_0 : f32 = 1.0f - t_1;
+    var _S3 : f32 = 3.0f * s_0;
+    return p0_1 + (p1_1 - p0_1) * vec3<f32>((_S3 * s_0 * t_1)) + (p2_1 - p0_1) * vec3<f32>((_S3 * t_1 * t_1)) + (p3_1 - p0_1) * vec3<f32>((t_1 * t_1 * t_1));
+}
+
+fn fpBezDeriv_0( p0_2 : vec3<f32>,  p1_2 : vec3<f32>,  p2_2 : vec3<f32>,  p3_2 : vec3<f32>,  t_2 : f32) -> vec3<f32>
+{
+    var s_1 : f32 = 1.0f - t_2;
+    return (p1_2 - p0_2) * vec3<f32>((3.0f * s_1 * s_1)) + (p2_2 - p1_2) * vec3<f32>((6.0f * s_1 * t_2)) + (p3_2 - p2_2) * vec3<f32>((3.0f * t_2 * t_2));
+}
+
+fn fpBezTangent_0( p0_3 : vec3<f32>,  p1_3 : vec3<f32>,  p2_3 : vec3<f32>,  p3_3 : vec3<f32>,  t_3 : f32) -> vec3<f32>
+{
+    var d_0 : vec3<f32> = fpBezDeriv_0(p0_3, p1_3, p2_3, p3_3, t_3);
+    var _S4 : vec3<f32> = p3_3 - p0_3;
+    var _S5 : f32 = 9.99999997475242708e-07f * max(9.999999960041972e-13f, length(_S4));
+    if(((length(d_0)) > _S5))
+    {
+        return fpSafeUnit_0(d_0);
+    }
+    if((t_3 <= 0.5f))
+    {
+        var d1_1 : vec3<f32> = p2_3 - p0_3;
+        if(((length(d1_1)) > _S5))
+        {
+            return fpSafeUnit_0(d1_1);
+        }
+        return fpSafeUnit_0(_S4);
+    }
+    var d2_1 : vec3<f32> = p3_3 - p1_3;
+    if(((length(d2_1)) > _S5))
+    {
+        return fpSafeUnit_0(d2_1);
+    }
+    return fpSafeUnit_0(_S4);
+}
+
+fn fpIdealSpeed_0( chord_0 : vec3<f32>,  dir_0 : vec3<f32>) -> f32
+{
+    var L_0 : f32 = length(chord_0);
+    if((L_0 < 9.999999960041972e-13f))
+    {
+        return 0.0f;
+    }
+    return 2.0f * L_0 / (1.0f + clamp(dot(dir_0, chord_0) / L_0, 0.0f, 1.0f));
+}
+
+fn fpHermiteEval_0( A_0 : vec3<f32>,  B_0 : vec3<f32>,  dA_0 : vec3<f32>,  dB_0 : vec3<f32>,  s_2 : f32) -> vec3<f32>
+{
+    if((s_2 <= 0.0f))
+    {
+        return A_0;
+    }
+    if((s_2 >= 1.0f))
+    {
+        return B_0;
+    }
+    var s2_0 : f32 = s_2 * s_2;
+    var s3_0 : f32 = s2_0 * s_2;
+    return A_0 + (B_0 - A_0) * vec3<f32>((3.0f * s2_0 - 2.0f * s3_0)) + dA_0 * vec3<f32>((s3_0 - 2.0f * s2_0 + s_2)) + dB_0 * vec3<f32>((s3_0 - s2_0));
+}
+
+fn safeUnit(v: vec3f) -> vec3f { return fpSafeUnit_0(v); }
+fn safeNorm(v: vec3f) -> vec3f { return fpSafeNorm_0(v); }
+fn s5(t: f32) -> f32 { return fpS5_0(t); }
+fn bezEval(p0: vec3f, p1: vec3f, p2: vec3f, p3: vec3f, t: f32) -> vec3f { return fpBezEval_0(p0, p1, p2, p3, t); }
+fn bezDeriv(p0: vec3f, p1: vec3f, p2: vec3f, p3: vec3f, t: f32) -> vec3f { return fpBezDeriv_0(p0, p1, p2, p3, t); }
+fn bezTangent(p0: vec3f, p1: vec3f, p2: vec3f, p3: vec3f, t: f32) -> vec3f { return fpBezTangent_0(p0, p1, p2, p3, t); }
+fn hermiteEval(A: vec3f, B: vec3f, dA: vec3f, dB: vec3f, s: f32) -> vec3f { return fpHermiteEval_0(A, B, dA, dB, s); }
+fn idealSpeed(chord: vec3f, dir: vec3f) -> f32 { return fpIdealSpeed_0(chord, dir); }
+// END GENERATED SLANG WGSL (fast-patch-common)
 fn perpVec(v: vec3f, axis: vec3f) -> vec3f {
   return v - axis * dot(v, axis);
-}
-fn s5(t: f32) -> f32 {
-  let x = clamp(t, 0.0, 1.0);
-  return x * x * x * (x * (x * 6.0 - 15.0) + 10.0);
-}
-fn bezEval(p0: vec3f, p1: vec3f, p2: vec3f, p3: vec3f, t: f32) -> vec3f {
-  if (t <= 0.0) { return p0; }
-  if (t >= 1.0) { return p3; }
-  let s = 1.0 - t;
-  return p0 + (p1 - p0) * (3.0 * s * s * t) + (p2 - p0) * (3.0 * s * t * t) + (p3 - p0) * (t * t * t);
-}
-fn bezDeriv(p0: vec3f, p1: vec3f, p2: vec3f, p3: vec3f, t: f32) -> vec3f {
-  let s = 1.0 - t;
-  return (p1 - p0) * (3.0 * s * s) + (p2 - p1) * (6.0 * s * t) + (p3 - p2) * (3.0 * t * t);
-}
-fn bezTangent(p0: vec3f, p1: vec3f, p2: vec3f, p3: vec3f, t: f32) -> vec3f {
-  let d = bezDeriv(p0, p1, p2, p3, t);
-  let ch = max(1e-12, length(p3 - p0));
-  if (length(d) > 1e-6 * ch) { return safeUnit(d); }
-  if (t <= 0.5) {
-    let d1 = p2 - p0;
-    if (length(d1) > 1e-6 * ch) { return safeUnit(d1); }
-    return safeUnit(p3 - p0);
-  }
-  let d2 = p3 - p1;
-  if (length(d2) > 1e-6 * ch) { return safeUnit(d2); }
-  return safeUnit(p3 - p0);
-}
-fn hermiteEval(A: vec3f, B: vec3f, dA: vec3f, dB: vec3f, s: f32) -> vec3f {
-  if (s <= 0.0) { return A; }
-  if (s >= 1.0) { return B; }
-  let s2 = s * s; let s3 = s2 * s;
-  return A + (B - A) * (3.0 * s2 - 2.0 * s3) + dA * (s3 - 2.0 * s2 + s) + dB * (s3 - s2);
-}
-fn idealSpeed(chord: vec3f, dir: vec3f) -> f32 {
-  let L = length(chord);
-  if (L < 1e-12) { return 0.0; }
-  let dp = clamp(dot(dir, chord) / L, 0.0, 1.0);
-  return (2.0 * L) / (1.0 + dp);
 }
 fn slerpDir(a: vec3f, b: vec3f, t: f32, fallbackMid: vec3f) -> vec3f {
   let dp = clamp(dot(a, b), -1.0, 1.0);
@@ -31707,21 +31960,708 @@ fn orgCellEdge(ci: u32, k: u32) -> u32 {
   return d1.z;
 }
 
+// BEGIN GENERATED SLANG WGSL (fast-patch-organic | slang=9a5bcff2353f911d | wgsl=4a451a860aaef28a)
+struct FpCubic_0
+{
+     p0_1 : vec3<f32>,
+     p1_1 : vec3<f32>,
+     p2_1 : vec3<f32>,
+     p3_1 : vec3<f32>,
+};
+
+fn FpCubic_x24init_0( p0_2 : vec3<f32>,  p1_2 : vec3<f32>,  p2_2 : vec3<f32>,  p3_2 : vec3<f32>) -> FpCubic_0
+{
+    var _S1 : FpCubic_0;
+    _S1.p0_1 = p0_2;
+    _S1.p1_1 = p1_2;
+    _S1.p2_1 = p2_2;
+    _S1.p3_1 = p3_2;
+    return _S1;
+}
+
+fn fpOrgShiftEdge_0( c_0 : FpCubic_0,  refP_0 : vec3<f32>) -> FpCubic_0
+{
+    var r_0 : FpCubic_0;
+    r_0.p0_1 = c_0.p0_1 - refP_0;
+    r_0.p1_1 = c_0.p1_1 - refP_0;
+    r_0.p2_1 = c_0.p2_1 - refP_0;
+    r_0.p3_1 = c_0.p3_1 - refP_0;
+    return r_0;
+}
+
+fn fpDensityAt_0( d0_1 : vec4<f32>,  d1_1 : vec4<f32>,  d2_1 : vec4<f32>,  d3_1 : vec4<f32>,  idx_0 : u32) -> f32
+{
+    var grp_0 : u32 = (idx_0 >> (u32(2)));
+    var c_1 : u32 = (idx_0 & (u32(3)));
+    var v_0 : vec4<f32>;
+    if(grp_0 == u32(0))
+    {
+        v_0 = d0_1;
+    }
+    else
+    {
+        if(grp_0 == u32(1))
+        {
+            v_0 = d1_1;
+        }
+        else
+        {
+            if(grp_0 == u32(2))
+            {
+                v_0 = d2_1;
+            }
+            else
+            {
+                v_0 = d3_1;
+            }
+        }
+    }
+    var _S2 : f32;
+    if(c_1 == u32(0))
+    {
+        _S2 = v_0.x;
+    }
+    else
+    {
+        if(c_1 == u32(1))
+        {
+            _S2 = v_0.y;
+        }
+        else
+        {
+            if(c_1 == u32(2))
+            {
+                _S2 = v_0.z;
+            }
+            else
+            {
+                _S2 = v_0.w;
+            }
+        }
+    }
+    return _S2;
+}
+
+fn fpSampleOrgDensity_0( d0_2 : vec4<f32>,  d1_2 : vec4<f32>,  d2_2 : vec4<f32>,  d3_2 : vec4<f32>,  fraction_0 : f32,  reversed_0 : bool) -> f32
+{
+    var _S3 : bool;
+    if((fraction_0 <= 0.0f))
+    {
+        _S3 = true;
+    }
+    else
+    {
+        _S3 = (fraction_0 >= 1.0f);
+    }
+    if(_S3)
+    {
+        return clamp(fraction_0, 0.0f, 1.0f);
+    }
+    if((d0_2.x) == 0.0f)
+    {
+        return fraction_0;
+    }
+    var s_0 : f32;
+    if(reversed_0)
+    {
+        s_0 = 1.0f - fraction_0;
+    }
+    else
+    {
+        s_0 = fraction_0;
+    }
+    var lo_0 : u32 = u32(0);
+    var hi_0 : u32 = u32(16);
+    var a_0 : f32 = 0.0f;
+    var b_0 : f32 = 1.0f;
+    var j_0 : u32 = u32(0);
+    loop
+    {
+        if((j_0 < u32(4)))
+        {
+        }
+        else
+        {
+            break;
+        }
+        var m_0 : u32 = ((lo_0 + hi_0) >> (u32(1)));
+        var q_0 : f32 = fpDensityAt_0(d0_2, d1_2, d2_2, d3_2, m_0 - u32(1));
+        if((q_0 <= s_0))
+        {
+            lo_0 = m_0;
+            a_0 = q_0;
+        }
+        else
+        {
+            hi_0 = m_0;
+            b_0 = q_0;
+        }
+        j_0 = j_0 + u32(1);
+    }
+    var t_0 : f32 = (f32(lo_0) + (s_0 - a_0) / max(9.999999960041972e-13f, b_0 - a_0)) * 0.0625f;
+    if(reversed_0)
+    {
+        s_0 = 1.0f - t_0;
+    }
+    else
+    {
+        s_0 = t_0;
+    }
+    return s_0;
+}
+
+fn fpOrgLoadB0_0( cPrev_0 : FpCubic_0,  cCur_0 : FpCubic_0) -> vec3<f32>
+{
+    var raw_0 : vec3<f32> = cPrev_0.p2_1 - cCur_0.p0_1;
+    var ch_0 : vec3<f32> = cPrev_0.p0_1 - cCur_0.p0_1;
+    var _S5 : vec3<f32>;
+    if(((length(raw_0)) > (9.99999997475242708e-07f * max(9.999999960041972e-13f, length(ch_0)))))
+    {
+        _S5 = raw_0;
+    }
+    else
+    {
+        _S5 = ch_0 * vec3<f32>(0.3333333432674408f);
+    }
+    return _S5;
+}
+
+fn fpOrgLoadB3_0( cCur_1 : FpCubic_0,  cNext_0 : FpCubic_0) -> vec3<f32>
+{
+    var raw_1 : vec3<f32> = cNext_0.p1_1 - cCur_1.p3_1;
+    var ch_1 : vec3<f32> = cNext_0.p3_1 - cCur_1.p3_1;
+    var _S6 : vec3<f32>;
+    if(((length(raw_1)) > (9.99999997475242708e-07f * max(9.999999960041972e-13f, length(ch_1)))))
+    {
+        _S6 = raw_1;
+    }
+    else
+    {
+        _S6 = ch_1 * vec3<f32>(0.3333333432674408f);
+    }
+    return _S6;
+}
+
+struct FpOrgEdgeCD_0
+{
+     d0_3 : vec3<f32>,
+     d1_3 : vec3<f32>,
+};
+
+fn fpOrgEdgeCDQuad_0( cPrev_1 : FpCubic_0,  cCur_2 : FpCubic_0,  cNext_1 : FpCubic_0,  cOpp_0 : FpCubic_0) -> FpOrgEdgeCD_0
+{
+    var _S8 : vec3<f32> = cCur_2.p3_1 - cCur_2.p0_1;
+    var _S9 : f32 = max(9.999999960041972e-13f, length(_S8));
+    var a0_0 : vec3<f32> = cCur_2.p1_1 - cCur_2.p0_1;
+    var a1_0 : vec3<f32> = cCur_2.p2_1 - cCur_2.p1_1;
+    var a3_0 : vec3<f32> = cCur_2.p3_1 - cCur_2.p2_1;
+    var _S10 : vec3<f32> = cCur_2.p2_1 - cCur_2.p0_1;
+    var _S11 : f32 = 9.99999997475242708e-07f * _S9;
+    var t0Fallback_0 : vec3<f32>;
+    if(((length(_S10)) > _S11))
+    {
+        t0Fallback_0 = _S10;
+    }
+    else
+    {
+        t0Fallback_0 = _S8;
+    }
+    var _S12 : vec3<f32> = cCur_2.p3_1 - cCur_2.p1_1;
+    var t3Fallback_0 : vec3<f32>;
+    if(((length(_S12)) > _S11))
+    {
+        t3Fallback_0 = _S12;
+    }
+    else
+    {
+        t3Fallback_0 = _S8;
+    }
+    var _S13 : f32 = length(a0_0);
+    if((_S13 > _S11))
+    {
+        t0Fallback_0 = a0_0;
+    }
+    var T0_0 : vec3<f32> = fpSafeUnit_0(t0Fallback_0);
+    var _S14 : f32 = length(a3_0);
+    if((_S14 > _S11))
+    {
+        t0Fallback_0 = a3_0;
+    }
+    else
+    {
+        t0Fallback_0 = t3Fallback_0;
+    }
+    var T3_0 : vec3<f32> = fpSafeUnit_0(t0Fallback_0);
+    var b0_0 : vec3<f32> = fpOrgLoadB0_0(cPrev_1, cCur_2);
+    var b3_0 : vec3<f32> = fpOrgLoadB3_0(cCur_2, cNext_1);
+    var _S15 : f32 = dot(b0_0, T0_0);
+    var _S16 : vec3<f32> = T0_0 * vec3<f32>(_S15);
+    var g0Raw_0 : vec3<f32> = b0_0 - _S16;
+    var h0_0 : f32 = length(g0Raw_0);
+    var _S17 : f32 = max(1.0f, _S9);
+    var _S18 : f32 = 1.00000001168609742e-07f * _S17;
+    var _S19 : bool = (h0_0 > _S18);
+    var g0_0 : vec3<f32>;
+    if(_S19)
+    {
+        g0_0 = g0Raw_0 / vec3<f32>(max(h0_0, 9.99999968265522539e-21f));
+    }
+    else
+    {
+        g0_0 = vec3<f32>(0.0f, 0.0f, 0.0f);
+    }
+    var _S20 : f32 = dot(b3_0, T3_0);
+    var _S21 : vec3<f32> = T3_0 * vec3<f32>(_S20);
+    var g3Raw_0 : vec3<f32> = b3_0 - _S21;
+    var h3_0 : f32 = length(g3Raw_0);
+    var _S22 : bool = (h3_0 > _S18);
+    var g3_0 : vec3<f32>;
+    if(_S22)
+    {
+        g3_0 = g3Raw_0 / vec3<f32>(max(h3_0, 9.99999968265522539e-21f));
+    }
+    else
+    {
+        g3_0 = vec3<f32>(0.0f, 0.0f, 0.0f);
+    }
+    var _S23 : f32 = 9.99999997475242708e-07f * _S17;
+    var hasA0_0 : bool = (_S13 > _S23);
+    var hasA3_0 : bool = (_S14 > _S23);
+    var k0_0 : f32;
+    if(hasA0_0)
+    {
+        k0_0 = _S15 / max(_S13, 9.99999968265522539e-21f);
+    }
+    else
+    {
+        k0_0 = 0.0f;
+    }
+    var k3_0 : f32;
+    if(hasA3_0)
+    {
+        k3_0 = _S20 / max(_S14, 9.99999968265522539e-21f);
+    }
+    else
+    {
+        k3_0 = 0.0f;
+    }
+    var res0_0 : vec3<f32>;
+    if(hasA0_0)
+    {
+        res0_0 = vec3<f32>(0.0f, 0.0f, 0.0f);
+    }
+    else
+    {
+        res0_0 = _S16;
+    }
+    var res3_0 : vec3<f32>;
+    if(hasA3_0)
+    {
+        res3_0 = vec3<f32>(0.0f, 0.0f, 0.0f);
+    }
+    else
+    {
+        res3_0 = _S21;
+    }
+    var hLin_0 : f32 = 0.5f * (h0_0 + h3_0);
+    var _S24 : bool;
+    if(_S19)
+    {
+        _S24 = _S22;
+    }
+    else
+    {
+        _S24 = false;
+    }
+    var hm_0 : f32;
+    if(_S24)
+    {
+        var ch0_0 : vec3<f32> = cOpp_0.p3_1 - cCur_2.p0_1;
+        var ch1_0 : vec3<f32> = cOpp_0.p0_1 - cCur_2.p3_1;
+        var chM_0 : vec3<f32> = fpBezEval_0(cOpp_0.p0_1, cOpp_0.p1_1, cOpp_0.p2_1, cOpp_0.p3_1, 0.5f) - fpBezEval_0(cCur_2.p0_1, cCur_2.p1_1, cCur_2.p2_1, cCur_2.p3_1, 0.5f);
+        var gMid_0 : vec3<f32> = fpSafeUnit_0(g0_0 + g3_0);
+        if(((length(gMid_0)) > 0.5f))
+        {
+            var id0_0 : f32 = fpIdealSpeed_0(ch0_0, fpSafeUnit_0(b0_0)) * 0.3333333432674408f;
+            var id1_0 : f32 = fpIdealSpeed_0(ch1_0, fpSafeUnit_0(b3_0)) * 0.3333333432674408f;
+            var idM_0 : f32 = fpIdealSpeed_0(chM_0, gMid_0) * 0.3333333432674408f;
+            if((id0_0 > 9.99999997475242708e-07f))
+            {
+                hm_0 = clamp(length(b0_0) / max(id0_0, 9.999999960041972e-13f), 0.10000000149011612f, 2.5f);
+            }
+            else
+            {
+                hm_0 = 1.0f;
+            }
+            var tau1_0 : f32;
+            if((id1_0 > 9.99999997475242708e-07f))
+            {
+                tau1_0 = clamp(length(b3_0) / max(id1_0, 9.999999960041972e-13f), 0.10000000149011612f, 2.5f);
+            }
+            else
+            {
+                tau1_0 = 1.0f;
+            }
+            hm_0 = clamp(2.0f * (0.5f * (hm_0 + tau1_0) * idM_0) - hLin_0, 0.25f * hLin_0, 3.0f * max(h0_0, h3_0));
+        }
+        else
+        {
+            hm_0 = hLin_0;
+        }
+    }
+    else
+    {
+        hm_0 = hLin_0;
+    }
+    var outCd_0 : FpOrgEdgeCD_0;
+    var _S25 : vec3<f32> = vec3<f32>((2.0f * hm_0));
+    var _S26 : vec3<f32> = vec3<f32>(2.0f);
+    var _S27 : vec3<f32> = vec3<f32>(0.3333333432674408f);
+    outCd_0.d0_3 = (a1_0 * vec3<f32>((2.0f * k0_0)) + a0_0 * vec3<f32>(k3_0) + g0_0 * _S25 + g3_0 * vec3<f32>(h0_0) + res0_0 * _S26 + res3_0) * _S27;
+    outCd_0.d1_3 = (a3_0 * vec3<f32>(k0_0) + a1_0 * vec3<f32>((2.0f * k3_0)) + g0_0 * vec3<f32>(h3_0) + g3_0 * _S25 + res0_0 + res3_0 * _S26) * _S27;
+    return outCd_0;
+}
+
+fn fpOrgSectionNormal_0( a_1 : FpCubic_0,  b_1 : FpCubic_0,  t_3 : f32) -> vec3<f32>
+{
+    return fpSafeNorm_0(cross(fpBezDeriv_0(a_1.p0_1, a_1.p1_1, a_1.p2_1, a_1.p3_1, t_3) + fpBezDeriv_0(b_1.p3_1, b_1.p2_1, b_1.p1_1, b_1.p0_1, t_3), fpBezEval_0(b_1.p3_1, b_1.p2_1, b_1.p1_1, b_1.p0_1, t_3) - fpBezEval_0(a_1.p0_1, a_1.p1_1, a_1.p2_1, a_1.p3_1, t_3)));
+}
+
+fn fpOrgSurfaceShift_0( a_2 : FpCubic_0,  b_2 : FpCubic_0,  t_4 : f32) -> f32
+{
+    var n1_0 : vec3<f32> = fpOrgSectionNormal_0(a_2, b_2, 0.25f);
+    var n2_0 : vec3<f32> = fpOrgSectionNormal_0(a_2, b_2, 0.5f);
+    var n3_0 : vec3<f32> = fpOrgSectionNormal_0(a_2, b_2, 0.75f);
+    var turns_0 : vec4<f32> = vec4<f32>(length(fpOrgSectionNormal_0(a_2, b_2, 0.0f) - n1_0), length(n1_0 - n2_0), length(n2_0 - n3_0), length(n3_0 - fpOrgSectionNormal_0(a_2, b_2, 1.0f)));
+    return t_4 * (1.0f - t_4) * (dot(turns_0, vec4<f32>(-1.0f, -0.5f, 0.5f, 1.0f)) + dot(turns_0, vec4<f32>(1.0f, -1.0f, -1.0f, 1.0f)) * (2.0f * t_4 - 1.0f)) / (0.5f + dot(turns_0, vec4<f32>(1.0f, 1.0f, 1.0f, 1.0f)));
+}
+
+struct FpOrgQuadCore_0
+{
+     pos_0 : vec3<f32>,
+     du_0 : vec3<f32>,
+     dv_0 : vec3<f32>,
+};
+
+fn fpEvalOrgQuadCore_0( c0_0 : FpCubic_0,  c1_0 : FpCubic_0,  c2_0 : FpCubic_0,  c3_0 : FpCubic_0,  uIn_0 : f32,  vIn_0 : f32) -> FpOrgQuadCore_0
+{
+    var cd0_0 : FpOrgEdgeCD_0 = fpOrgEdgeCDQuad_0(c3_0, c0_0, c1_0, c2_0);
+    var cd1_0 : FpOrgEdgeCD_0 = fpOrgEdgeCDQuad_0(c0_0, c1_0, c2_0, c3_0);
+    var cd2_0 : FpOrgEdgeCD_0 = fpOrgEdgeCDQuad_0(c1_0, c2_0, c3_0, c0_0);
+    var cd3_0 : FpOrgEdgeCD_0 = fpOrgEdgeCDQuad_0(c2_0, c3_0, c0_0, c1_0);
+    var f11v_0 : vec3<f32> = c0_0.p1_1 + cd0_0.d0_3;
+    var f21v_0 : vec3<f32> = c0_0.p2_1 + cd0_0.d1_3;
+    var f21u_0 : vec3<f32> = c1_0.p1_1 + cd1_0.d0_3;
+    var f22u_0 : vec3<f32> = c1_0.p2_1 + cd1_0.d1_3;
+    var f22v_0 : vec3<f32> = c2_0.p1_1 + cd2_0.d0_3;
+    var f12v_0 : vec3<f32> = c2_0.p2_1 + cd2_0.d1_3;
+    var f12u_0 : vec3<f32> = c3_0.p1_1 + cd3_0.d0_3;
+    var f11u_0 : vec3<f32> = c3_0.p2_1 + cd3_0.d1_3;
+    var u_0 : f32 = clamp(uIn_0, 0.0f, 1.0f);
+    var v_3 : f32 = clamp(vIn_0, 0.0f, 1.0f);
+    var _S31 : f32 = 1.0f - u_0;
+    var _S32 : f32 = 1.0f - v_3;
+    var u_1 : f32;
+    var v_4 : f32;
+    if(((min(min(u_0, _S31), min(v_3, _S32))) > 9.99999997475242708e-07f))
+    {
+        var v_5 : f32 = v_3 + 1.5f * u_0 * _S31 * fpOrgSurfaceShift_0(c1_0, c3_0, v_3);
+        u_1 = u_0 + 1.5f * v_3 * _S32 * fpOrgSurfaceShift_0(c0_0, c2_0, u_0);
+        v_4 = v_5;
+    }
+    else
+    {
+        u_1 = u_0;
+        v_4 = v_3;
+    }
+    var um_0 : f32 = 1.0f - u_1;
+    var vm_0 : f32 = 1.0f - v_4;
+    var _S33 : f32 = 3.0f * um_0;
+    var _S34 : f32 = 3.0f * vm_0;
+    var dbu0_0 : f32 = -3.0f * um_0 * um_0;
+    var _S35 : f32 = 3.0f * u_1;
+    var dbu1_0 : f32 = _S33 * (1.0f - _S35);
+    var dbu2_0 : f32 = _S35 * (2.0f - _S35);
+    var dbu3_0 : f32 = _S35 * u_1;
+    var dbv0_0 : f32 = -3.0f * vm_0 * vm_0;
+    var _S36 : f32 = 3.0f * v_4;
+    var dbv1_0 : f32 = _S34 * (1.0f - _S36);
+    var dbv2_0 : f32 = _S36 * (2.0f - _S36);
+    var dbv3_0 : f32 = _S36 * v_4;
+    var _S37 : f32 = max(u_1 + v_4, 9.999999960041972e-13f);
+    var _S38 : f32 = max(um_0 + v_4, 9.999999960041972e-13f);
+    var _S39 : f32 = max(um_0 + vm_0, 9.999999960041972e-13f);
+    var _S40 : f32 = max(u_1 + vm_0, 9.999999960041972e-13f);
+    var q11_0 : vec3<f32> = (f11v_0 * vec3<f32>(u_1) + f11u_0 * vec3<f32>(v_4)) / vec3<f32>(_S37);
+    var _S41 : vec3<f32> = vec3<f32>(um_0);
+    var q21_0 : vec3<f32> = (f21v_0 * _S41 + f21u_0 * vec3<f32>(v_4)) / vec3<f32>(_S38);
+    var _S42 : vec3<f32> = vec3<f32>(vm_0);
+    var q22_0 : vec3<f32> = (f22v_0 * _S41 + f22u_0 * _S42) / vec3<f32>(_S39);
+    var q12_0 : vec3<f32> = (f12v_0 * vec3<f32>(u_1) + f12u_0 * _S42) / vec3<f32>(_S40);
+    var _S43 : vec3<f32> = vec3<f32>((um_0 * um_0 * um_0));
+    var _S44 : vec3<f32> = vec3<f32>((_S33 * um_0 * u_1));
+    var _S45 : vec3<f32> = vec3<f32>((_S33 * u_1 * u_1));
+    var _S46 : vec3<f32> = vec3<f32>((u_1 * u_1 * u_1));
+    var row0_0 : vec3<f32> = c0_0.p0_1 * _S43 + c0_0.p1_1 * _S44 + c0_0.p2_1 * _S45 + c1_0.p0_1 * _S46;
+    var row1_0 : vec3<f32> = c3_0.p2_1 * _S43 + q11_0 * _S44 + q21_0 * _S45 + c1_0.p1_1 * _S46;
+    var row2_0 : vec3<f32> = c3_0.p1_1 * _S43 + q12_0 * _S44 + q22_0 * _S45 + c1_0.p2_1 * _S46;
+    var row3_0 : vec3<f32> = c3_0.p0_1 * _S43 + c2_0.p2_1 * _S44 + c2_0.p1_1 * _S45 + c2_0.p0_1 * _S46;
+    var res_0 : FpOrgQuadCore_0;
+    var _S47 : vec3<f32> = vec3<f32>((vm_0 * vm_0 * vm_0));
+    var _S48 : vec3<f32> = vec3<f32>((_S34 * vm_0 * v_4));
+    var _S49 : vec3<f32> = vec3<f32>((_S34 * v_4 * v_4));
+    var _S50 : vec3<f32> = vec3<f32>((v_4 * v_4 * v_4));
+    res_0.pos_0 = row0_0 * _S47 + row1_0 * _S48 + row2_0 * _S49 + row3_0 * _S50;
+    if((v_4 <= 9.99999997475242708e-07f))
+    {
+        res_0.du_0 = fpBezTangent_0(c0_0.p0_1, c0_0.p1_1, c0_0.p2_1, c1_0.p0_1, u_1);
+        res_0.dv_0 = fpBezEval_0(fpOrgLoadB0_0(c3_0, c0_0), cd0_0.d0_3, cd0_0.d1_3, fpOrgLoadB3_0(c0_0, c1_0), u_1) * vec3<f32>(3.0f);
+    }
+    else
+    {
+        if((v_4 >= 0.99999898672103882f))
+        {
+            res_0.du_0 = fpBezTangent_0(c3_0.p0_1, c2_0.p2_1, c2_0.p1_1, c2_0.p0_1, u_1);
+            res_0.dv_0 = fpBezEval_0(fpOrgLoadB3_0(c2_0, c3_0), cd2_0.d1_3, cd2_0.d0_3, fpOrgLoadB0_0(c1_0, c2_0), u_1) * vec3<f32>(-3.0f);
+        }
+        else
+        {
+            if((u_1 <= 9.99999997475242708e-07f))
+            {
+                res_0.dv_0 = fpBezTangent_0(c0_0.p0_1, c3_0.p2_1, c3_0.p1_1, c3_0.p0_1, v_4);
+                res_0.du_0 = fpBezEval_0(fpOrgLoadB3_0(c3_0, c0_0), cd3_0.d1_3, cd3_0.d0_3, fpOrgLoadB0_0(c2_0, c3_0), v_4) * vec3<f32>(3.0f);
+            }
+            else
+            {
+                if((u_1 >= 0.99999898672103882f))
+                {
+                    res_0.dv_0 = fpBezTangent_0(c1_0.p0_1, c1_0.p1_1, c1_0.p2_1, c2_0.p0_1, v_4);
+                    res_0.du_0 = fpBezEval_0(fpOrgLoadB0_0(c0_0, c1_0), cd1_0.d0_3, cd1_0.d1_3, fpOrgLoadB3_0(c1_0, c2_0), v_4) * vec3<f32>(-3.0f);
+                }
+                else
+                {
+                    var _S51 : f32 = _S37 * _S37;
+                    var dq11v_0 : vec3<f32> = (f11u_0 - f11v_0) * vec3<f32>((u_1 / _S51));
+                    var _S52 : vec3<f32> = f21u_0 - f21v_0;
+                    var _S53 : f32 = _S38 * _S38;
+                    var dq21v_0 : vec3<f32> = _S52 * vec3<f32>((um_0 / _S53));
+                    var _S54 : f32 = _S39 * _S39;
+                    var dq22v_0 : vec3<f32> = (f22v_0 - f22u_0) * vec3<f32>((um_0 / _S54));
+                    var _S55 : vec3<f32> = f12v_0 - f12u_0;
+                    var _S56 : f32 = _S40 * _S40;
+                    var dq12v_0 : vec3<f32> = _S55 * vec3<f32>((u_1 / _S56));
+                    var _S57 : vec3<f32> = vec3<f32>(dbu0_0);
+                    var _S58 : vec3<f32> = vec3<f32>(dbu1_0);
+                    var _S59 : vec3<f32> = vec3<f32>(dbu2_0);
+                    var _S60 : vec3<f32> = vec3<f32>(dbu3_0);
+                    res_0.du_0 = (c0_0.p0_1 * _S57 + c0_0.p1_1 * _S58 + c0_0.p2_1 * _S59 + c1_0.p0_1 * _S60) * _S47 + (c3_0.p2_1 * _S57 + q11_0 * _S58 + q21_0 * _S59 + c1_0.p1_1 * _S60 + (f11v_0 - f11u_0) * vec3<f32>((v_4 / _S51)) * _S44 + _S52 * vec3<f32>((v_4 / _S53)) * _S45) * _S48 + (c3_0.p1_1 * _S57 + q12_0 * _S58 + q22_0 * _S59 + c1_0.p2_1 * _S60 + _S55 * vec3<f32>((vm_0 / _S56)) * _S44 + (f22u_0 - f22v_0) * vec3<f32>((vm_0 / _S54)) * _S45) * _S49 + (c3_0.p0_1 * _S57 + c2_0.p2_1 * _S58 + c2_0.p1_1 * _S59 + c2_0.p0_1 * _S60) * _S50;
+                    res_0.dv_0 = row0_0 * vec3<f32>(dbv0_0) + row1_0 * vec3<f32>(dbv1_0) + row2_0 * vec3<f32>(dbv2_0) + row3_0 * vec3<f32>(dbv3_0) + (dq11v_0 * _S44 + dq21v_0 * _S45) * _S48 + (dq12v_0 * _S44 + dq22v_0 * _S45) * _S49;
+                }
+            }
+        }
+    }
+    return res_0;
+}
+
+fn fpOrgEdgeCD_0( cPrev_2 : FpCubic_0,  cCur_3 : FpCubic_0,  cNext_2 : FpCubic_0) -> FpOrgEdgeCD_0
+{
+    var _S61 : vec3<f32> = cCur_3.p3_1 - cCur_3.p0_1;
+    var _S62 : f32 = max(9.999999960041972e-13f, length(_S61));
+    var a0_1 : vec3<f32> = cCur_3.p1_1 - cCur_3.p0_1;
+    var a1_1 : vec3<f32> = cCur_3.p2_1 - cCur_3.p1_1;
+    var a3_1 : vec3<f32> = cCur_3.p3_1 - cCur_3.p2_1;
+    var _S63 : vec3<f32> = cCur_3.p2_1 - cCur_3.p0_1;
+    var _S64 : f32 = 9.99999997475242708e-07f * _S62;
+    var t0Fallback_1 : vec3<f32>;
+    if(((length(_S63)) > _S64))
+    {
+        t0Fallback_1 = _S63;
+    }
+    else
+    {
+        t0Fallback_1 = _S61;
+    }
+    var _S65 : vec3<f32> = cCur_3.p3_1 - cCur_3.p1_1;
+    var t3Fallback_1 : vec3<f32>;
+    if(((length(_S65)) > _S64))
+    {
+        t3Fallback_1 = _S65;
+    }
+    else
+    {
+        t3Fallback_1 = _S61;
+    }
+    var _S66 : f32 = length(a0_1);
+    if((_S66 > _S64))
+    {
+        t0Fallback_1 = a0_1;
+    }
+    var T0_1 : vec3<f32> = fpSafeUnit_0(t0Fallback_1);
+    var _S67 : f32 = length(a3_1);
+    if((_S67 > _S64))
+    {
+        t0Fallback_1 = a3_1;
+    }
+    else
+    {
+        t0Fallback_1 = t3Fallback_1;
+    }
+    var T3_1 : vec3<f32> = fpSafeUnit_0(t0Fallback_1);
+    var b0_1 : vec3<f32> = fpOrgLoadB0_0(cPrev_2, cCur_3);
+    var b3_1 : vec3<f32> = fpOrgLoadB3_0(cCur_3, cNext_2);
+    var _S68 : f32 = dot(b0_1, T0_1);
+    var _S69 : vec3<f32> = T0_1 * vec3<f32>(_S68);
+    var g0Raw_1 : vec3<f32> = b0_1 - _S69;
+    var h0_1 : f32 = length(g0Raw_1);
+    var _S70 : f32 = max(1.0f, _S62);
+    var _S71 : f32 = 1.00000001168609742e-07f * _S70;
+    var g0_1 : vec3<f32>;
+    if((h0_1 > _S71))
+    {
+        g0_1 = g0Raw_1 / vec3<f32>(max(h0_1, 9.99999968265522539e-21f));
+    }
+    else
+    {
+        g0_1 = vec3<f32>(0.0f, 0.0f, 0.0f);
+    }
+    var _S72 : f32 = dot(b3_1, T3_1);
+    var _S73 : vec3<f32> = T3_1 * vec3<f32>(_S72);
+    var g3Raw_1 : vec3<f32> = b3_1 - _S73;
+    var h3_1 : f32 = length(g3Raw_1);
+    var g3_1 : vec3<f32>;
+    if((h3_1 > _S71))
+    {
+        g3_1 = g3Raw_1 / vec3<f32>(max(h3_1, 9.99999968265522539e-21f));
+    }
+    else
+    {
+        g3_1 = vec3<f32>(0.0f, 0.0f, 0.0f);
+    }
+    var _S74 : f32 = 9.99999997475242708e-07f * _S70;
+    var hasA0_1 : bool = (_S66 > _S74);
+    var hasA3_1 : bool = (_S67 > _S74);
+    var k0_1 : f32;
+    if(hasA0_1)
+    {
+        k0_1 = _S68 / max(_S66, 9.99999968265522539e-21f);
+    }
+    else
+    {
+        k0_1 = 0.0f;
+    }
+    var k3_1 : f32;
+    if(hasA3_1)
+    {
+        k3_1 = _S72 / max(_S67, 9.99999968265522539e-21f);
+    }
+    else
+    {
+        k3_1 = 0.0f;
+    }
+    var res0_1 : vec3<f32>;
+    if(hasA0_1)
+    {
+        res0_1 = vec3<f32>(0.0f, 0.0f, 0.0f);
+    }
+    else
+    {
+        res0_1 = _S69;
+    }
+    var res3_1 : vec3<f32>;
+    if(hasA3_1)
+    {
+        res3_1 = vec3<f32>(0.0f, 0.0f, 0.0f);
+    }
+    else
+    {
+        res3_1 = _S73;
+    }
+    var outCd_1 : FpOrgEdgeCD_0;
+    var _S75 : vec3<f32> = vec3<f32>(h0_1);
+    var _S76 : vec3<f32> = g3_1 * _S75;
+    var _S77 : vec3<f32> = vec3<f32>(h3_1);
+    var _S78 : vec3<f32> = g0_1 * _S77;
+    var _S79 : vec3<f32> = vec3<f32>(2.0f);
+    var _S80 : vec3<f32> = vec3<f32>(0.3333333432674408f);
+    outCd_1.d0_3 = (a1_1 * vec3<f32>((2.0f * k0_1)) + a0_1 * vec3<f32>(k3_1) + g0_1 * _S75 + _S76 + _S78 + res0_1 * _S79 + res3_1) * _S80;
+    outCd_1.d1_3 = (a3_1 * vec3<f32>(k0_1) + a1_1 * vec3<f32>((2.0f * k3_1)) + _S76 + _S78 + g3_1 * _S77 + res0_1 + res3_1 * _S79) * _S80;
+    return outCd_1;
+}
+
+fn fpEvalOrgTriPosRaw_0( c0_1 : FpCubic_0,  c1_1 : FpCubic_0,  c2_1 : FpCubic_0,  cd0_1 : FpOrgEdgeCD_0,  cd1_1 : FpOrgEdgeCD_0,  cd2_1 : FpOrgEdgeCD_0,  w1_0 : f32,  w2_0 : f32) -> vec3<f32>
+{
+    var _S81 : f32 = max(0.0f, 1.0f - w1_0 - w2_0);
+    var _S82 : vec3<f32> = vec3<f32>(3.0f);
+    var _S83 : vec3<f32> = vec3<f32>(0.5f);
+    var c0a_0 : vec3<f32> = ((c0_1.p1_1 + cd0_1.d0_3) * _S82 - c2_1.p2_1) * _S83;
+    var c0b_0 : vec3<f32> = ((c0_1.p2_1 + cd0_1.d1_3) * _S82 - c1_1.p1_1) * _S83;
+    var c1a_0 : vec3<f32> = ((c1_1.p1_1 + cd1_1.d0_3) * _S82 - c0_1.p2_1) * _S83;
+    var c1b_0 : vec3<f32> = ((c1_1.p2_1 + cd1_1.d1_3) * _S82 - c2_1.p1_1) * _S83;
+    var c2a_0 : vec3<f32> = ((c2_1.p1_1 + cd2_1.d0_3) * _S82 - c1_1.p2_1) * _S83;
+    var c2b_0 : vec3<f32> = ((c2_1.p2_1 + cd2_1.d1_3) * _S82 - c0_1.p1_1) * _S83;
+    var _S84 : vec3<f32> = vec3<f32>(_S81);
+    var _S85 : vec3<f32> = vec3<f32>(w1_0);
+    var C0_0 : vec3<f32> = (c0a_0 * _S84 + c0b_0 * _S85) / vec3<f32>(max(_S81 + w1_0, 9.999999960041972e-13f));
+    var _S86 : vec3<f32> = vec3<f32>(w2_0);
+    var C1_0 : vec3<f32> = (c1a_0 * _S85 + c1b_0 * _S86) / vec3<f32>(max(w1_0 + w2_0, 9.999999960041972e-13f));
+    var C2_0 : vec3<f32> = (c2a_0 * _S86 + c2b_0 * _S84) / vec3<f32>(max(w2_0 + _S81, 9.999999960041972e-13f));
+    var _S87 : f32 = _S81 * w1_0;
+    var W0_0 : f32 = _S87 * _S87;
+    var _S88 : f32 = w1_0 * w2_0;
+    var W1_0 : f32 = _S88 * _S88;
+    var _S89 : f32 = w2_0 * _S81;
+    var W2_0 : f32 = _S89 * _S89;
+    var Wsum_0 : f32 = W0_0 + W1_0 + W2_0;
+    var C_0 : vec3<f32>;
+    if((Wsum_0 > 1.00000001954148138e-24f))
+    {
+        C_0 = (C0_0 * vec3<f32>(W0_0) + C1_0 * vec3<f32>(W1_0) + C2_0 * vec3<f32>(W2_0)) / vec3<f32>(max(Wsum_0, 1.00000001954148138e-24f));
+    }
+    else
+    {
+        C_0 = (c0a_0 + c0b_0 + c1a_0 + c1b_0 + c2a_0 + c2b_0) * vec3<f32>(0.1666666716337204f);
+    }
+    var w02_0 : f32 = _S81 * _S81;
+    var w12_0 : f32 = w1_0 * w1_0;
+    var w22_0 : f32 = w2_0 * w2_0;
+    return c0_1.p0_1 * vec3<f32>((w02_0 * _S81)) + c1_1.p0_1 * vec3<f32>((w12_0 * w1_0)) + c2_1.p0_1 * vec3<f32>((w22_0 * w2_0)) + (c0_1.p1_1 * vec3<f32>((w02_0 * w1_0)) + c0_1.p2_1 * vec3<f32>((_S81 * w12_0)) + c1_1.p1_1 * vec3<f32>((w12_0 * w2_0)) + c1_1.p2_1 * vec3<f32>((w1_0 * w22_0)) + c2_1.p1_1 * vec3<f32>((w22_0 * _S81)) + c2_1.p2_1 * vec3<f32>((w2_0 * w02_0))) * _S82 + C_0 * vec3<f32>((6.0f * _S81 * w1_0 * w2_0));
+}
+
+fn fpLagrange5_0( p0_6 : vec3<f32>,  p1_6 : vec3<f32>,  p2_6 : vec3<f32>,  p3_6 : vec3<f32>,  p4_0 : vec3<f32>,  t_6 : f32) -> vec3<f32>
+{
+    var u_2 : f32 = clamp(t_6, 0.0f, 1.0f) * 4.0f;
+    var u1_0 : f32 = u_2 - 1.0f;
+    var u2_0 : f32 = u_2 - 2.0f;
+    var u3_0 : f32 = u_2 - 3.0f;
+    var u4_0 : f32 = u_2 - 4.0f;
+    var _S90 : f32 = u_2 * u1_0;
+    var _S91 : f32 = _S90 * u2_0;
+    return p0_6 * vec3<f32>((u1_0 * u2_0 * u3_0 * u4_0 * 0.041666667908430099f)) + p1_6 * vec3<f32>((u_2 * u2_0 * u3_0 * u4_0 * -0.1666666716337204f)) + p2_6 * vec3<f32>((_S90 * u3_0 * u4_0 * 0.25f)) + p3_6 * vec3<f32>((_S91 * u4_0 * -0.1666666716337204f)) + p4_0 * vec3<f32>((_S91 * u3_0 * 0.041666667908430099f));
+}
+
+struct OrgEdgeCD { d0: vec3f, d1: vec3f };
+struct OrgQuadCore { pos: vec3f, du: vec3f, dv: vec3f };
+fn toFpCubic(c: array<vec3f, 4>) -> FpCubic_0 { return FpCubic_0(c[0], c[1], c[2], c[3]); }
+fn fromFpCubic(c: FpCubic_0) -> array<vec3f, 4> { return array<vec3f, 4>(c.p0_1, c.p1_1, c.p2_1, c.p3_1); }
+fn toFpEdgeCD(cd: OrgEdgeCD) -> FpOrgEdgeCD_0 { return FpOrgEdgeCD_0(cd.d0, cd.d1); }
+fn fromFpEdgeCD(cd: FpOrgEdgeCD_0) -> OrgEdgeCD { return OrgEdgeCD(cd.d0_3, cd.d1_3); }
+fn orgSampleDensity(d0: vec4f, d1: vec4f, d2: vec4f, d3: vec4f, fraction: f32, reversed: bool) -> f32 { return fpSampleOrgDensity_0(d0, d1, d2, d3, fraction, reversed); }
+fn orgShiftEdge(c: array<vec3f, 4>, refP: vec3f) -> array<vec3f, 4> { return fromFpCubic(fpOrgShiftEdge_0(toFpCubic(c), refP)); }
+fn orgLoadB0(cPrev: array<vec3f, 4>, cCur: array<vec3f, 4>) -> vec3f { return fpOrgLoadB0_0(toFpCubic(cPrev), toFpCubic(cCur)); }
+fn orgLoadB3(cCur: array<vec3f, 4>, cNext: array<vec3f, 4>) -> vec3f { return fpOrgLoadB3_0(toFpCubic(cCur), toFpCubic(cNext)); }
+fn orgEdgeCDQuad(cPrev: array<vec3f, 4>, cCur: array<vec3f, 4>, cNext: array<vec3f, 4>, cOpp: array<vec3f, 4>) -> OrgEdgeCD { return fromFpEdgeCD(fpOrgEdgeCDQuad_0(toFpCubic(cPrev), toFpCubic(cCur), toFpCubic(cNext), toFpCubic(cOpp))); }
+fn orgEdgeCD(cPrev: array<vec3f, 4>, cCur: array<vec3f, 4>, cNext: array<vec3f, 4>) -> OrgEdgeCD { return fromFpEdgeCD(fpOrgEdgeCD_0(toFpCubic(cPrev), toFpCubic(cCur), toFpCubic(cNext))); }
+fn orgLagrange5(p0: vec3f, p1: vec3f, p2: vec3f, p3: vec3f, p4: vec3f, t: f32) -> vec3f { return fpLagrange5_0(p0, p1, p2, p3, p4, t); }
+fn orgSectionNormal(a: array<vec3f, 4>, b: array<vec3f, 4>, t: f32) -> vec3f { return fpOrgSectionNormal_0(toFpCubic(a), toFpCubic(b), t); }
+fn orgSurfaceShift(a: array<vec3f, 4>, b: array<vec3f, 4>, t: f32) -> f32 { return fpOrgSurfaceShift_0(toFpCubic(a), toFpCubic(b), t); }
+fn evalOrgTriPosRaw(c0: array<vec3f, 4>, c1: array<vec3f, 4>, c2: array<vec3f, 4>, cd0: OrgEdgeCD, cd1: OrgEdgeCD, cd2: OrgEdgeCD, w1: f32, w2: f32) -> vec3f { return fpEvalOrgTriPosRaw_0(toFpCubic(c0), toFpCubic(c1), toFpCubic(c2), toFpEdgeCD(cd0), toFpEdgeCD(cd1), toFpEdgeCD(cd2), w1, w2); }
+fn evalOrgQuadCore(c0: array<vec3f, 4>, c1: array<vec3f, 4>, c2: array<vec3f, 4>, c3: array<vec3f, 4>, uIn: f32, vIn: f32) -> OrgQuadCore { let r = fpEvalOrgQuadCore_0(toFpCubic(c0), toFpCubic(c1), toFpCubic(c2), toFpCubic(c3), uIn, vIn); return OrgQuadCore(r.pos_0, r.du_0, r.dv_0); }
+// END GENERATED SLANG WGSL (fast-patch-organic)
+
 fn orgBezierT(pack: u32, fraction: f32) -> f32 {
-  if (fraction <= 0.0 || fraction >= 1.0) { return clamp(fraction,0.0,1.0); }
+  if (fraction <= 0.0 || fraction >= 1.0) { return clamp(fraction, 0.0, 1.0); }
   let base = orgParams.edgeCount * 2u + (pack >> 1u) * 4u;
-  if (cageEdges[base].x == 0.0) { return fraction; }
-  let reversed = (pack & 1u) != 0u;
-  let s = select(fraction, 1.0 - fraction, reversed);
-  var lo = 0u; var hi = 16u;
-  var a = 0.0; var b = 1.0;
-  for (var j = 0u; j < 4u; j++) {
-    let m = (lo + hi) >> 1u;
-    let q = cageEdges[base + ((m - 1u) >> 2u)][(m - 1u) & 3u];
-    if (q <= s) { lo = m; a = q; } else { hi = m; b = q; }
-  }
-  let t = (f32(lo) + (s - a) / max(1e-12, b - a)) / 16.0;
-  return select(t, 1.0 - t, reversed);
+  return orgSampleDensity(cageEdges[base], cageEdges[base + 1u], cageEdges[base + 2u], cageEdges[base + 3u], fraction, (pack & 1u) != 0u);
 }
 
 fn gridStart(pack: u32) -> vec3f {
@@ -31738,154 +32678,6 @@ fn evalOrgEdgeExact(pack: u32, s: f32) -> vec3f {
 }
 
 struct OrgSample { pos: vec3f, norm: vec3f };
-struct OrgEdgeCD { d0: vec3f, d1: vec3f };
-
-fn orgShiftEdge(c: array<vec3f, 4>, refP: vec3f) -> array<vec3f, 4> {
-  return array<vec3f, 4>(c[0] - refP, c[1] - refP, c[2] - refP, c[3] - refP);
-}
-
-fn orgLoadB0(cPrev: array<vec3f, 4>, cCur: array<vec3f, 4>) -> vec3f {
-  let p0 = cCur[0];
-  let raw = cPrev[2] - p0;
-  let ch = cPrev[0] - p0;
-  return select(ch * (1.0 / 3.0), raw, length(raw) > 1e-6 * max(1e-12, length(ch)));
-}
-
-fn orgLoadB3(cCur: array<vec3f, 4>, cNext: array<vec3f, 4>) -> vec3f {
-  let p3 = cCur[3];
-  let raw = cNext[1] - p3;
-  let ch = cNext[3] - p3;
-  return select(ch * (1.0 / 3.0), raw, length(raw) > 1e-6 * max(1e-12, length(ch)));
-}
-
-fn orgEdgeCDQuad(cPrev: array<vec3f, 4>, cCur: array<vec3f, 4>, cNext: array<vec3f, 4>, cOpp: array<vec3f, 4>) -> OrgEdgeCD {
-  let p0 = cCur[0];
-  let p1 = cCur[1];
-  let p2 = cCur[2];
-  let p3 = cCur[3];
-  let ch = max(1e-12, length(p3 - p0));
-  let a0 = p1 - p0;
-  let a1 = p2 - p1;
-  let a3 = p3 - p2;
-  let t0Fallback = select(p3 - p0, p2 - p0, length(p2 - p0) > 1e-6 * ch);
-  let t3Fallback = select(p3 - p0, p3 - p1, length(p3 - p1) > 1e-6 * ch);
-  let T0 = safeUnit(select(t0Fallback, a0, length(a0) > 1e-6 * ch));
-  let T3 = safeUnit(select(t3Fallback, a3, length(a3) > 1e-6 * ch));
-
-  let b0 = orgLoadB0(cPrev, cCur);
-  let b3 = orgLoadB3(cCur, cNext);
-
-  let g0Raw = b0 - T0 * dot(b0, T0);
-  let h0 = length(g0Raw);
-  let g0 = select(vec3f(0.0), g0Raw / max(h0, 1e-20), h0 > 1e-7 * max(1.0, ch));
-  let g3Raw = b3 - T3 * dot(b3, T3);
-  let h3 = length(g3Raw);
-  let g3 = select(vec3f(0.0), g3Raw / max(h3, 1e-20), h3 > 1e-7 * max(1.0, ch));
-
-  let a0Len = length(a0);
-  let a3Len = length(a3);
-  let hasA0 = a0Len > 1e-6 * max(1.0, ch);
-  let hasA3 = a3Len > 1e-6 * max(1.0, ch);
-  let k0 = select(0.0, dot(b0, T0) / max(a0Len, 1e-20), hasA0);
-  let k3 = select(0.0, dot(b3, T3) / max(a3Len, 1e-20), hasA3);
-  let res0 = select(T0 * dot(b0, T0), vec3f(0.0), hasA0);
-  let res3 = select(T3 * dot(b3, T3), vec3f(0.0), hasA3);
-
-  let hLin = 0.5 * (h0 + h3);
-  var hm = hLin;
-  if (h0 > 1e-7 * max(1.0, ch) && h3 > 1e-7 * max(1.0, ch)) {
-    let ch0 = cOpp[3] - p0;
-    let ch1 = cOpp[0] - p3;
-    let chM = bezEval(cOpp[0], cOpp[1], cOpp[2], cOpp[3], 0.5) - bezEval(p0, p1, p2, p3, 0.5);
-    let gMid = safeUnit(g0 + g3);
-    if (length(gMid) > 0.5) {
-      let id0 = idealSpeed(ch0, safeUnit(b0)) * (1.0 / 3.0);
-      let id1 = idealSpeed(ch1, safeUnit(b3)) * (1.0 / 3.0);
-      let idM = idealSpeed(chM, gMid) * (1.0 / 3.0);
-      let tau0 = select(1.0, clamp(length(b0) / max(id0, 1e-12), 0.1, 2.5), id0 > 1e-6);
-      let tau1 = select(1.0, clamp(length(b3) / max(id1, 1e-12), 0.1, 2.5), id1 > 1e-6);
-      let hTarget = 0.5 * (tau0 + tau1) * idM;
-      hm = clamp(2.0 * hTarget - hLin, 0.25 * hLin, 3.0 * max(h0, h3));
-    }
-  }
-
-  return OrgEdgeCD(
-    (a1 * (2.0 * k0) + a0 * k3 + g0 * (2.0 * hm) + g3 * h0 + res0 * 2.0 + res3) * (1.0 / 3.0),
-    (a3 * k0 + a1 * (2.0 * k3) + g0 * h3 + g3 * (2.0 * hm) + res0 + res3 * 2.0) * (1.0 / 3.0)
-  );
-}
-
-fn orgEdgeCD(cPrev: array<vec3f, 4>, cCur: array<vec3f, 4>, cNext: array<vec3f, 4>) -> OrgEdgeCD {
-  let p0 = cCur[0];
-  let p1 = cCur[1];
-  let p2 = cCur[2];
-  let p3 = cCur[3];
-  let ch = max(1e-12, length(p3 - p0));
-  let a0 = p1 - p0;
-  let a1 = p2 - p1;
-  let a3 = p3 - p2;
-  let t0Fallback = select(p3 - p0, p2 - p0, length(p2 - p0) > 1e-6 * ch);
-  let t3Fallback = select(p3 - p0, p3 - p1, length(p3 - p1) > 1e-6 * ch);
-  let T0 = safeUnit(select(t0Fallback, a0, length(a0) > 1e-6 * ch));
-  let T3 = safeUnit(select(t3Fallback, a3, length(a3) > 1e-6 * ch));
-
-  let b0 = orgLoadB0(cPrev, cCur);
-  let b3 = orgLoadB3(cCur, cNext);
-
-  let g0Raw = b0 - T0 * dot(b0, T0);
-  let h0 = length(g0Raw);
-  let g0 = select(vec3f(0.0), g0Raw / max(h0, 1e-20), h0 > 1e-7 * max(1.0, ch));
-  let g3Raw = b3 - T3 * dot(b3, T3);
-  let h3 = length(g3Raw);
-  let g3 = select(vec3f(0.0), g3Raw / max(h3, 1e-20), h3 > 1e-7 * max(1.0, ch));
-
-  let a0Len = length(a0);
-  let a3Len = length(a3);
-  let hasA0 = a0Len > 1e-6 * max(1.0, ch);
-  let hasA3 = a3Len > 1e-6 * max(1.0, ch);
-  let k0 = select(0.0, dot(b0, T0) / max(a0Len, 1e-20), hasA0);
-  let k3 = select(0.0, dot(b3, T3) / max(a3Len, 1e-20), hasA3);
-  let res0 = select(T0 * dot(b0, T0), vec3f(0.0), hasA0);
-  let res3 = select(T3 * dot(b3, T3), vec3f(0.0), hasA3);
-
-  return OrgEdgeCD(
-    (a1 * (2.0 * k0) + a0 * k3 + g0 * h0 + g3 * h0 + g0 * h3 + res0 * 2.0 + res3) * (1.0 / 3.0),
-    (a3 * k0 + a1 * (2.0 * k3) + g3 * h0 + g0 * h3 + g3 * h3 + res0 + res3 * 2.0) * (1.0 / 3.0)
-  );
-}
-
-fn orgLagrange5(p0: vec3f, p1: vec3f, p2: vec3f, p3: vec3f, p4: vec3f, t: f32) -> vec3f {
-  let u = clamp(t, 0.0, 1.0) * 4.0;
-  let u0 = u; let u1 = u - 1.0; let u2 = u - 2.0; let u3 = u - 3.0; let u4 = u - 4.0;
-  let L0 = (u1 * u2 * u3 * u4) * (1.0 / 24.0);
-  let L1 = (u0 * u2 * u3 * u4) * (-1.0 / 6.0);
-  let L2 = (u0 * u1 * u3 * u4) * (1.0 / 4.0);
-  let L3 = (u0 * u1 * u2 * u4) * (-1.0 / 6.0);
-  let L4 = (u0 * u1 * u2 * u3) * (1.0 / 24.0);
-  return p0 * L0 + p1 * L1 + p2 * L2 + p3 * L3 + p4 * L4;
-}
-
-// Estimate normal rotation along the middle of the surface, including
-// twist on patches with four straight sides. A bounded, monotone warp
-// vanishes on the rim, where only the shared spline determines the knots.
-fn orgSectionNormal(a: array<vec3f,4>, b: array<vec3f,4>, t: f32) -> vec3f {
-  let tangent = bezDeriv(a[0],a[1],a[2],a[3],t) + bezDeriv(b[3],b[2],b[1],b[0],t);
-  let span = bezEval(b[3],b[2],b[1],b[0],t) - bezEval(a[0],a[1],a[2],a[3],t);
-  return safeNorm(cross(tangent,span));
-}
-fn orgSurfaceShift(a: array<vec3f,4>, b: array<vec3f,4>, t: f32) -> f32 {
-  let n0 = orgSectionNormal(a,b,0.0);
-  let n1 = orgSectionNormal(a,b,0.25);
-  let n2 = orgSectionNormal(a,b,0.5);
-  let n3 = orgSectionNormal(a,b,0.75);
-  let n4 = orgSectionNormal(a,b,1.0);
-  let turns = vec4f(length(n0-n1),length(n1-n2),length(n2-n3),length(n3-n4));
-  let sum = dot(turns,vec4f(1.0));
-  let bias = dot(turns,vec4f(-1.0,-0.5,0.5,1.0));
-  let ends = dot(turns,vec4f(1.0,-1.0,-1.0,1.0));
-  return t*(1.0-t)*(bias+ends*(2.0*t-1.0))/(0.5+sum);
-}
-
 // Chiyokura-Kimura G1 Gregory quad with exact analytic cross-boundary seam derivatives
 struct OrgQuadRaw { pos: vec3f, n: vec3f, s: f32 };
 fn evalOrgQuadRaw(ci: u32, uIn: f32, vIn: f32) -> OrgQuadRaw {
@@ -31898,93 +32690,15 @@ fn evalOrgQuadRaw(ci: u32, uIn: f32, vIn: f32) -> OrgQuadRaw {
   let c1 = orgShiftEdge(raw1, refP);
   let c2 = orgShiftEdge(raw2, refP);
   let c3 = orgShiftEdge(raw3, refP);
-
-  let cd0 = orgEdgeCDQuad(c3, c0, c1, c2);
-  let cd1 = orgEdgeCDQuad(c0, c1, c2, c3);
-  let cd2 = orgEdgeCDQuad(c1, c2, c3, c0);
-  let cd3 = orgEdgeCDQuad(c2, c3, c0, c1);
-
-  let p00 = c0[0]; let p10 = c0[1]; let p20 = c0[2];
-  let p30 = c1[0]; let p31 = c1[1]; let p32 = c1[2];
-  let p33 = c2[0]; let p23 = c2[1]; let p13 = c2[2];
-  let p03 = c3[0]; let p02 = c3[1]; let p01 = c3[2];
-
-  let d10 = cd0.d0; let d20 = cd0.d1;
-  let d11 = cd1.d0; let d21 = cd1.d1;
-  let d12 = cd2.d0; let d22 = cd2.d1;
-  let d13 = cd3.d0; let d23 = cd3.d1;
-
-  let f11v = p10 + d10; let f21v = p20 + d20;
-  let f21u = p31 + d11; let f22u = p32 + d21;
-  let f22v = p23 + d12; let f12v = p13 + d22;
-  let f12u = p02 + d13; let f11u = p01 + d23;
-
-  var u = clamp(uIn, 0.0, 1.0);
-  var v = clamp(vIn, 0.0, 1.0);
-  if (min(min(u,1.0-u),min(v,1.0-v)) > 1e-6) {
-    let shiftU = 1.5*v*(1.0-v)*orgSurfaceShift(c0,c2,u);
-    let shiftV = 1.5*u*(1.0-u)*orgSurfaceShift(c1,c3,v);
-    u += shiftU; v += shiftV;
-  }
-  let um = 1.0 - u; let vm = 1.0 - v;
-  let bu0 = um * um * um; let bu1 = 3.0 * um * um * u; let bu2 = 3.0 * um * u * u; let bu3 = u * u * u;
-  let bv0 = vm * vm * vm; let bv1 = 3.0 * vm * vm * v; let bv2 = 3.0 * vm * v * v; let bv3 = v * v * v;
-  let dbu0 = -3.0 * um * um; let dbu1 = 3.0 * um * (1.0 - 3.0 * u); let dbu2 = 3.0 * u * (2.0 - 3.0 * u); let dbu3 = 3.0 * u * u;
-  let dbv0 = -3.0 * vm * vm; let dbv1 = 3.0 * vm * (1.0 - 3.0 * v); let dbv2 = 3.0 * v * (2.0 - 3.0 * v); let dbv3 = 3.0 * v * v;
-
-  let s00 = max(u + v, 1e-12);
-  let s10 = max(um + v, 1e-12);
-  let s11 = max(um + vm, 1e-12);
-  let s01 = max(u + vm, 1e-12);
-
-  let q11 = (f11v * u + f11u * v) / s00;
-  let q21 = (f21v * um + f21u * v) / s10;
-  let q22 = (f22v * um + f22u * vm) / s11;
-  let q12 = (f12v * u + f12u * vm) / s01;
-
-  let row0 = p00 * bu0 + p10 * bu1 + p20 * bu2 + p30 * bu3;
-  let row1 = p01 * bu0 + q11 * bu1 + q21 * bu2 + p31 * bu3;
-  let row2 = p02 * bu0 + q12 * bu1 + q22 * bu2 + p32 * bu3;
-  let row3 = p03 * bu0 + p13 * bu1 + p23 * bu2 + p33 * bu3;
-  var pos = refP + row0 * bv0 + row1 * bv1 + row2 * bv2 + row3 * bv3;
-
-  var du = vec3f(0.0);
-  var dv = vec3f(0.0);
-  if (v <= 1e-6) {
-    du = bezTangent(p00, p10, p20, p30, u);
-    dv = bezEval(orgLoadB0(c3, c0), d10, d20, orgLoadB3(c0, c1), u) * 3.0;
-  } else if (v >= 1.0 - 1e-6) {
-    du = bezTangent(p03, p13, p23, p33, u);
-    dv = bezEval(orgLoadB3(c2, c3), d22, d12, orgLoadB0(c1, c2), u) * -3.0;
-  } else if (u <= 1e-6) {
-    dv = bezTangent(p00, p01, p02, p03, v);
-    du = bezEval(orgLoadB3(c3, c0), d23, d13, orgLoadB0(c2, c3), v) * 3.0;
-  } else if (u >= 1.0 - 1e-6) {
-    dv = bezTangent(p30, p31, p32, p33, v);
-    du = bezEval(orgLoadB0(c0, c1), d11, d21, orgLoadB3(c1, c2), v) * -3.0;
-  } else {
-    let dq11u = (f11v - f11u) * (v / (s00 * s00));
-    let dq11v = (f11u - f11v) * (u / (s00 * s00));
-    let dq21u = (f21u - f21v) * (v / (s10 * s10));
-    let dq21v = (f21u - f21v) * (um / (s10 * s10));
-    let dq22u = (f22u - f22v) * (vm / (s11 * s11));
-    let dq22v = (f22v - f22u) * (um / (s11 * s11));
-    let dq12u = (f12v - f12u) * (vm / (s01 * s01));
-    let dq12v = (f12v - f12u) * (u / (s01 * s01));
-
-    let drow0u = p00 * dbu0 + p10 * dbu1 + p20 * dbu2 + p30 * dbu3;
-    let drow1u = p01 * dbu0 + q11 * dbu1 + q21 * dbu2 + p31 * dbu3 + dq11u * bu1 + dq21u * bu2;
-    let drow2u = p02 * dbu0 + q12 * dbu1 + q22 * dbu2 + p32 * dbu3 + dq12u * bu1 + dq22u * bu2;
-    let drow3u = p03 * dbu0 + p13 * dbu1 + p23 * dbu2 + p33 * dbu3;
-    du = drow0u * bv0 + drow1u * bv1 + drow2u * bv2 + drow3u * bv3;
-    dv = row0 * dbv0 + row1 * dbv1 + row2 * dbv2 + row3 * dbv3
-       + (dq11v * bu1 + dq21v * bu2) * bv1 + (dq12v * bu1 + dq22v * bu2) * bv2;
-  }
+  let core = evalOrgQuadCore(c0, c1, c2, c3, uIn, vIn);
+  let u = clamp(uIn, 0.0, 1.0);
+  let v = clamp(vIn, 0.0, 1.0);
+  var pos = refP + core.pos;
   if (v <= 1e-6) { pos = evalOrgEdgeExact(orgCellEdge(ci, 0u), u); }
   else if (u >= 1.0 - 1e-6) { pos = evalOrgEdgeExact(orgCellEdge(ci, 1u), v); }
   else if (v >= 1.0 - 1e-6) { pos = evalOrgEdgeExact(orgCellEdge(ci, 2u), 1.0 - u); }
   else if (u <= 1e-6) { pos = evalOrgEdgeExact(orgCellEdge(ci, 3u), 1.0 - v); }
-  return OrgQuadRaw(pos, cross(du, dv), length(du) * length(dv));
+  return OrgQuadRaw(pos, cross(core.du, core.dv), length(core.du) * length(core.dv));
 }
 
 fn evalOrgQuad(ci: u32, uIn: f32, vIn: f32) -> OrgSample {
@@ -32000,38 +32714,6 @@ fn evalOrgQuad(ci: u32, uIn: f32, vIn: f32) -> OrgSample {
     if (length(n) <= 0.02 * q.s) { n = evalOrgQuadRaw(ci, mix(u, 0.5, 0.1), mix(v, 0.5, 0.1)).n; }
   }
   return OrgSample(r.pos, safeNorm(n));
-}
-
-// Chiyokura-Kimura G1 triangular Gregory patch
-fn evalOrgTriPosRaw(c0: array<vec3f, 4>, c1: array<vec3f, 4>, c2: array<vec3f, 4>,
-                    cd0: OrgEdgeCD, cd1: OrgEdgeCD, cd2: OrgEdgeCD, w1: f32, w2: f32) -> vec3f {
-  let w0 = max(0.0, 1.0 - w1 - w2);
-  let p300 = c0[0]; let p210 = c0[1]; let p120 = c0[2];
-  let p030 = c1[0]; let p021 = c1[1]; let p012 = c1[2];
-  let p003 = c2[0]; let p102 = c2[1]; let p201 = c2[2];
-
-  let c0a = ((p210 + cd0.d0) * 3.0 - p201) * 0.5;
-  let c0b = ((p120 + cd0.d1) * 3.0 - p021) * 0.5;
-  let c1a = ((p021 + cd1.d0) * 3.0 - p120) * 0.5;
-  let c1b = ((p012 + cd1.d1) * 3.0 - p102) * 0.5;
-  let c2a = ((p102 + cd2.d0) * 3.0 - p012) * 0.5;
-  let c2b = ((p201 + cd2.d1) * 3.0 - p210) * 0.5;
-
-  let C0 = (c0a * w0 + c0b * w1) / max(w0 + w1, 1e-12);
-  let C1 = (c1a * w1 + c1b * w2) / max(w1 + w2, 1e-12);
-  let C2 = (c2a * w2 + c2b * w0) / max(w2 + w0, 1e-12);
-  let W0 = (w0 * w1) * (w0 * w1);
-  let W1 = (w1 * w2) * (w1 * w2);
-  let W2 = (w2 * w0) * (w2 * w0);
-  let Wsum = W0 + W1 + W2;
-  let C = select((c0a + c0b + c1a + c1b + c2a + c2b) * (1.0 / 6.0),
-                 (C0 * W0 + C1 * W1 + C2 * W2) / max(Wsum, 1e-24), Wsum > 1e-24);
-
-  let w02 = w0 * w0; let w12 = w1 * w1; let w22 = w2 * w2;
-  return p300 * (w02 * w0) + p030 * (w12 * w1) + p003 * (w22 * w2)
-       + (p210 * (w02 * w1) + p120 * (w0 * w12) + p021 * (w12 * w2)
-        + p012 * (w1 * w22) + p102 * (w22 * w0) + p201 * (w2 * w02)) * 3.0
-       + C * (6.0 * w0 * w1 * w2);
 }
 
 fn evalOrgTri(ci: u32, w1In: f32, w2In: f32) -> OrgSample {
@@ -32377,11 +33059,56 @@ const FrameWasmCore=(()=>{
     normalMapOps: 0,
     uniteOps: 0,
     booleanOps: 0,
-    morphOps: 0
+    morphOps: 0,
+    pureAnimOps: 0
   };
   let compiled=null,instance=null,ex=null,mem=null,compileMs=0,loadError=null,readyPromise=null;
-  let physRawPtr=0,physPtr=0,physCap=0,viewBuf=null,memF64=null,memF32=null,memI32=null,memU32=null,memDV=null;
+  let physRawPtr=0,physPtr=0,physCap=0,viewBuf=null,memU8=null,memF64=null,memF32=null,memI32=null,memU32=null,memDV=null;
   let spRawPtr=0,spCpPtr=0,spDensPtr=0,spTPtr=0,spFlagsPtr=0,spCap=0;
+  let paRawPtr=0,paOutValPtr=0,paWorldPtr=0,paPivotPtr=0,paOutMatPtr=0,paCtrlPtr=0,paTextPtr=0,paKeysPtr=0,paFramesPtr=0,paValuesPtr=0,paTextCap=0,paKeyCap=0,paFrameCap=0;
+  function ensurePureAnimScratch(minText,minKeys,minFrames){
+    if(paRawPtr&&minText<=paTextCap&&minKeys<=paKeyCap&&minFrames<=paFrameCap){syncMemViews();return;}
+    const tCap=((Math.max(16384,paTextCap*2,minText)+7)&~7),kCap=Math.max(64,paKeyCap*2,minKeys),fCap=Math.max(256,paFrameCap*2,minFrames);
+    const total=456+tCap+kCap*64+fCap*16+16;
+    const raw=ex.frame_wasm_alloc(total);
+    if(!raw)throw Error('Frame WASM OOM');
+    if(paRawPtr)ex.frame_wasm_free(paRawPtr);
+    paRawPtr=raw;paOutValPtr=(raw+7)&~7;paWorldPtr=paOutValPtr+8;paPivotPtr=paWorldPtr+128;paOutMatPtr=paPivotPtr+128;paCtrlPtr=paOutMatPtr+128;
+    paTextPtr=paCtrlPtr+64;paKeysPtr=paTextPtr+tCap;paFramesPtr=paKeysPtr+kCap*64;paValuesPtr=paFramesPtr+fCap*8;
+    paTextCap=tCap;paKeyCap=kCap;paFrameCap=fCap;
+    syncMemViews();
+  }
+  function packTrackAxisWindow(ptr,t,frames,start,end,axis){
+    for(let i=start,o=0;i<=end;i++,o++){
+      const f=frames[i],k=t.keys.get(f),v=k?(Array.isArray(k.v)?k.v[axis]:k.v):0;
+      const soft=(k?.modes?.[axis]??k?.interp)==='soft';
+      const toutRaw=Array.isArray(k?.tout)?k.tout[axis]:k?.tout,tinRaw=Array.isArray(k?.tin)?k.tin[axis]:k?.tin;
+      const houtRaw=k?.hout?.[axis],hinRaw=k?.hin?.[axis];
+      const hasTout=toutRaw!=null,hasHout=houtRaw!=null,hasTin=tinRaw!=null,hasHin=hinRaw!=null;
+      const b=ptr+o*64,d=b>>>3;
+      memF64[d]=f;memF64[d+1]=+v;
+      memF64[d+2]=hasTout?+toutRaw:0;memF64[d+3]=hasHout?+houtRaw:0;
+      memF64[d+4]=hasTin?+tinRaw:0;memF64[d+5]=hasHin?+hinRaw:0;
+      memU8[b+48]=soft?1:0;memU8[b+49]=k?.auto?.[axis]?1:0;
+      memU8[b+50]=hasTout?1:0;memU8[b+51]=hasHout?1:0;
+      memU8[b+52]=hasTin?1:0;memU8[b+53]=hasHin?1:0;
+      memU8[b+54]=0;memU8[b+55]=0;memF64[d+7]=0;
+    }
+  }
+  function packPlainAxisKeys(ptr,keys){
+    for(let i=0;i<keys.length;i++){
+      const k=keys[i],hasTout=k.tout!=null,hasHout=k.hout!=null,hasTin=k.tin!=null,hasHin=k.hin!=null;
+      const b=ptr+i*64,d=b>>>3;
+      memF64[d]=+k.frame;memF64[d+1]=+k.value;
+      memF64[d+2]=hasTout?+k.tout:0;memF64[d+3]=hasHout?+k.hout:0;
+      memF64[d+4]=hasTin?+k.tin:0;memF64[d+5]=hasHin?+k.hin:0;
+      memU8[b+48]=typeof k.mode==='number'?k.mode:(k.mode==='soft'?1:k.mode==='step'?2:0);
+      memU8[b+49]=k.auto?1:0;
+      memU8[b+50]=hasTout?1:0;memU8[b+51]=hasHout?1:0;
+      memU8[b+52]=hasTin?1:0;memU8[b+53]=hasHin?1:0;
+      memU8[b+54]=0;memU8[b+55]=0;memF64[d+7]=0;
+    }
+  }
   function ensureSplineScratch(minCap){
     if(spRawPtr&&minCap<=spCap){syncMemViews();return;}
     const cap=Math.max(512,spCap*2,minCap);
@@ -32395,6 +33122,7 @@ const FrameWasmCore=(()=>{
   function syncMemViews(){
     if(viewBuf===mem.buffer)return;
     viewBuf=mem.buffer;
+    memU8=new Uint8Array(viewBuf);
     memF64=new Float64Array(viewBuf);
     memF32=new Float32Array(viewBuf);
     memI32=new Int32Array(viewBuf);
@@ -35307,6 +36035,108 @@ const FrameWasmCore=(()=>{
       const p=u8.byteLength?allocCopy(u8):0,pe=ext?.byteLength?allocCopy(ext):0;
       try{return api.unpackGlto(takeBytes(ex.frame_wasm_decode_gltf(p,u8.byteLength>>>0,pe,ext?(ext.byteLength>>>0):0,options.units??1000,options.allowSkeletonOnly?1:0)));}
       finally{if(pe)ex.frame_wasm_free(pe);if(p)ex.frame_wasm_free(p);}
+    },
+    evalExpression(source){
+      requireReady();stats.pureAnimOps++;
+      const raw=String(source);if(raw.length>4096)return null;
+      ensurePureAnimScratch(raw.length*3+8,0,0);
+      const {written}=te.encodeInto(raw,memU8.subarray(paTextPtr,paTextPtr+paTextCap));
+      return ex.frame_wasm_eval_expr(paTextPtr,written>>>0,paOutValPtr)?memF64[paOutValPtr>>>3]:null;
+    },
+    orientTargetWorldFrame(world16,pivot16=null,goal3=null,isCamera=false){
+      requireReady();stats.pureAnimOps++;
+      ensurePureAnimScratch(0,0,0);
+      memF64.set(world16,paWorldPtr>>>3);
+      if(pivot16)memF64.set(pivot16,paPivotPtr>>>3);
+      if(!ex.frame_wasm_target_orient(paWorldPtr,pivot16?paPivotPtr:0,goal3?1:0,goal3?+goal3[0]:0,goal3?+goal3[1]:0,goal3?+goal3[2]:0,isCamera?1:0,paOutMatPtr))throw Error('orientTargetWorldFrame failed');
+      return new Float64Array(mem.buffer,paOutMatPtr,16).slice();
+    },
+    animAutoSlope(fPrev,vPrev,fCur,vCur,fNext,vNext){
+      requireReady();stats.pureAnimOps++;
+      return ex.frame_wasm_anim_auto_slope(+fPrev,+vPrev,+fCur,+vCur,+fNext,+vNext);
+    },
+    animBezierTime(x0,x1,x2,x3,targetF){
+      requireReady();stats.pureAnimOps++;
+      return ex.frame_wasm_anim_bezier_time(+x0,+x1,+x2,+x3,+targetF);
+    },
+    animEvalCubic(y0,y1,y2,y3,u){
+      requireReady();stats.pureAnimOps++;
+      return ex.frame_wasm_anim_eval_cubic(+y0,+y1,+y2,+y3,+u);
+    },
+    animSegmentControlTrack(t,frames,segIdx,axis){
+      if(!ex)requireReady();stats.pureAnimOps++;
+      const start=segIdx>0?segIdx-1:0,end=segIdx+2<frames.length?segIdx+2:frames.length-1,cnt=end-start+1;
+      if(!paRawPtr||cnt>paKeyCap||viewBuf!==mem.buffer)ensurePureAnimScratch(0,cnt,0);
+      packTrackAxisWindow(paKeysPtr,t,frames,start,end,axis);
+      if(!ex.frame_wasm_anim_segment_control(paKeysPtr,cnt>>>0,(segIdx-start)>>>0,paCtrlPtr))throw Error('animSegmentControl failed');
+      const o=paCtrlPtr>>>3;
+      return [memF64[o],memF64[o+1],memF64[o+2],memF64[o+3],memF64[o+4],memF64[o+5],memF64[o+6],memF64[o+7]];
+    },
+    animSegmentControl(keys,segIdx){
+      if(!ex)requireReady();stats.pureAnimOps++;
+      const n=keys?keys.length:0;if(n<2||segIdx<0||segIdx+1>=n)return null;
+      if(!paRawPtr||n>paKeyCap||viewBuf!==mem.buffer)ensurePureAnimScratch(0,n,0);
+      packPlainAxisKeys(paKeysPtr,keys);
+      if(!ex.frame_wasm_anim_segment_control(paKeysPtr,n>>>0,segIdx>>>0,paCtrlPtr))return null;
+      const o=paCtrlPtr>>>3;
+      return [memF64[o],memF64[o+1],memF64[o+2],memF64[o+3],memF64[o+4],memF64[o+5],memF64[o+6],memF64[o+7]];
+    },
+    animSampleTrackAxis(t,frames,axis,frame,kind='number',minVal=-Infinity,maxVal=Infinity,baseVal=0){
+      if(!ex)requireReady();stats.pureAnimOps++;
+      const n=frames.length,kCode=typeof kind==='number'?kind:(kind==='integer'?1:kind==='discrete'?2:0);
+      if(!paRawPtr||4>paKeyCap||1>paFrameCap||viewBuf!==mem.buffer)ensurePureAnimScratch(0,4,1);
+      if(!n){
+        memF64[paFramesPtr>>>3]=+frame;
+        if(!ex.frame_wasm_anim_sample_batch(0,0,kCode>>>0,+minVal,+maxVal,+baseVal,paFramesPtr,1,paValuesPtr))throw Error('animSampleTrackAxis failed');
+        return memF64[paValuesPtr>>>3];
+      }
+      if(frame<=frames[0]){
+        if(kCode===0&&minVal===-Infinity&&maxVal===Infinity){const k0=t.keys.get(frames[0]);return k0?(Array.isArray(k0.v)?k0.v[axis]:k0.v):0;}
+        packTrackAxisWindow(paKeysPtr,t,frames,0,0,axis);memF64[paFramesPtr>>>3]=+frame;
+        ex.frame_wasm_anim_sample_batch(paKeysPtr,1,kCode>>>0,+minVal,+maxVal,+baseVal,paFramesPtr,1,paValuesPtr);
+        return memF64[paValuesPtr>>>3];
+      }
+      if(frame>=frames[n-1]){
+        if(kCode===0&&minVal===-Infinity&&maxVal===Infinity){const kn=t.keys.get(frames[n-1]);return kn?(Array.isArray(kn.v)?kn.v[axis]:kn.v):0;}
+        packTrackAxisWindow(paKeysPtr,t,frames,n-1,n-1,axis);memF64[paFramesPtr>>>3]=+frame;
+        ex.frame_wasm_anim_sample_batch(paKeysPtr,1,kCode>>>0,+minVal,+maxVal,+baseVal,paFramesPtr,1,paValuesPtr);
+        return memF64[paValuesPtr>>>3];
+      }
+      let lo=0,hi=n-1;while(hi-lo>1){const m=(lo+hi)>>1;if(frames[m]<=frame)lo=m;else hi=m;}
+      const start=lo>0?lo-1:0,end=lo+2<n?lo+2:n-1,cnt=end-start+1;
+      packTrackAxisWindow(paKeysPtr,t,frames,start,end,axis);
+      memF64[paFramesPtr>>>3]=+frame;
+      if(!ex.frame_wasm_anim_sample_batch(paKeysPtr,cnt>>>0,kCode>>>0,+minVal,+maxVal,+baseVal,paFramesPtr,1,paValuesPtr))throw Error('animSampleTrackAxis failed');
+      return memF64[paValuesPtr>>>3];
+    },
+    animSampleBatch(keys,kind=0,minVal=-Infinity,maxVal=Infinity,baseVal=0,frames=[]){
+      requireReady();stats.pureAnimOps++;
+      const kn=keys?keys.length:0,fn=frames?frames.length:0;
+      ensurePureAnimScratch(0,kn,fn);
+      if(kn)packPlainAxisKeys(paKeysPtr,keys);
+      const fo=paFramesPtr>>>3;for(let i=0;i<fn;i++)memF64[fo+i]=+frames[i];
+      const kCode=typeof kind==='number'?kind:(kind==='integer'?1:kind==='discrete'?2:0);
+      if(!ex.frame_wasm_anim_sample_batch(kn?paKeysPtr:0,kn>>>0,kCode>>>0,minVal==null?-Infinity:+minVal,maxVal==null?Infinity:+maxVal,+baseVal,fn?paFramesPtr:0,fn>>>0,fn?paValuesPtr:0))throw Error('animSampleBatch failed');
+      return fn?new Float64Array(mem.buffer,paValuesPtr,fn).slice():new Float64Array(0);
+    },
+    authorValidateText(kind,text){
+      requireReady();stats.pureAnimOps++;
+      if(typeof text!=='string')return false;
+      const km={forbidden:0,hex32:1,recordId:2,recordIdStrict:3,owner:4,field:5,name:6};
+      const kCode=typeof kind==='number'?kind:(km[kind]??-1);
+      if(kCode<0)return false;
+      ensurePureAnimScratch(text.length*3+8,0,0);
+      const {written}=te.encodeInto(text,memU8.subarray(paTextPtr,paTextPtr+paTextCap));
+      return ex.frame_wasm_author_validate_text(kCode>>>0,paTextPtr,written>>>0)===1;
+    },
+    authorValidateCasEnvelope(curEpoch,expEpoch,curEnvRev,expEnvRev,activeCount,retiredCount){
+      requireReady();stats.pureAnimOps++;
+      return ex.frame_wasm_author_validate_cas(0,+curEpoch,+expEpoch,+curEnvRev,+expEnvRev,activeCount>>>0,retiredCount>>>0)>>>0;
+    },
+    authorValidateCasRecordStep(isNew,isRetired,sameContent,prevRev,nextRev){
+      requireReady();stats.pureAnimOps++;
+      const flags=(isNew?1:0)|(isRetired?2:0)|(sameContent?4:0);
+      return ex.frame_wasm_author_validate_cas(1,+prevRev,+nextRev,0,0,flags>>>0,0)>>>0;
     }
   });
   globalThis.frameWasm=api;
@@ -38400,22 +39230,9 @@ window.frameEngine=(()=>{
       return byHash.get(parent)?.spline?.type === 'cloner' ? null : parent;
     }
     function orientWorldFrame(h,m,goal){
-      if(goal){
-        const localPivot=objectPivot(h),pivotFrame=FM.mul(m,localPivot),pivot=FM.point(pivotFrame,[0,0,0]),delta=FM.sub(goal,pivot);
-        if(Math.hypot(...delta)>1e-10){
-          const x=FM.unit(delta),oldX=FM.unit(FM.point(pivotFrame,[1,0,0],0)),cross=FM.cross(oldX,x),sine=Math.hypot(...cross);
-          const angle=Math.atan2(sine,Math.max(-1,Math.min(1,FM.dot(oldX,x))));
-          const axis=sine>1e-10?FM.unit(cross):FM.unit(FM.cross(oldX,Math.abs(oldX[1])<.9?[0,1,0]:[0,0,1]));
-          m=FM.mul(FM.about(FM.rotation(axis,angle),pivot),m);
-        }
-      }
-      if((frameLoadNodes()?frameLoadNodes().byHash.get(h):frameNodeByHash(h))?.type==='render'){
-        const rigid=FM.rigid(m),x=Array.from(rigid.slice(0,3)),oldZ=Array.from(rigid.slice(8,11)),cross=FM.cross(x,[0,1,0]);
-        const z=Math.hypot(...cross)>1e-10?FM.scale(FM.unit(cross),FM.dot(cross,oldZ)<0?-1:1):oldZ;
-        const level=FM.I();level.set(x,0);level.set(FM.unit(FM.cross(z,x)),4);level.set(z,8);level.set(m.slice(12,15),12);
-        m=FM.mul(level,FM.mul(FM.inv(rigid),m));
-      }
-      return m;
+      const isCamera=(frameLoadNodes()?frameLoadNodes().byHash.get(h):frameNodeByHash(h))?.type==='render';
+      if(!goal&&!isCamera)return m;
+      return globalThis.frameWasm.orientTargetWorldFrame(m,objectPivot(h),goal,isCamera);
     }
     function objectWorld(h,seen=new Set(),cache=poseWorlds,frame=null){
       if(cache.has(h))return cache.get(h);if(seen.has(h))throw Error('Cyclic hierarchy');seen.add(h);
@@ -43513,8 +44330,80 @@ fn materialVertexFrame(v:u32,frame:ObjectFrame,triangleBase:u32,instance:u32)->M
  var id=v;if(materialGroups||materialWire||materialUV){id=renderAliases[v];}let old=surfaceVertexFrame(id,frame);let record=packedNormals[id];let raw=loadPositionRaw(record.x);var bary=vec3f(0);if(materialWire){let role=v%3u;bary=vec3f(select(0.,1.,role==0u),select(0.,1.,role==1u),select(0.,1.,role==2u));}var material=materialTags[0];if(materialGroups){material=faceMaterial(v/3u+faceBase.y);}let localNormal=mat3x3f(projection.nx.xyz,projection.ny.xyz,projection.nz.xyz)*decodeOct(unpack2x16snorm(record.y));let local=(projection.inverse*vec4f(raw,1)).xyz;var uv=vec2f(0);if(materialUV){uv=importedUVs[v+faceBase.y*3u];}var edges=0u;if(materialWire){edges=surfaceWireEdges(v);}return MaterialOutput(old.position,old.normal,old.viewPosition,old.selected,bary,local,localNormal,material,uv,edges,select(0u,triangleBase+v/3u,materialWire),instance);
 }
 @vertex fn materialVS(@builtin(vertex_index) v:u32)->MaterialOutput{return materialVertexFrame(v,objectFrame,faceBase.x,0u);}
-fn cubeWeights(n:vec3f)->vec3f{let a=abs(normalize(n));let m=max(a.x,max(a.y,a.z));let w=smoothstep(vec3f(m-.025),vec3f(m),a);return w/(w.x+w.y+w.z);}
-fn cubeAxisUV(p:vec3f,n:vec3f,axis:u32)->vec2f{if(axis==0u){return vec2f(select(-p.z,p.z,n.x<0.),-p.y)+.5;}if(axis==1u){return vec2f(p.x,select(p.z,-p.z,n.y<0.))+.5;}return vec2f(select(p.x,-p.x,n.z<0.),-p.y)+.5;}
+// BEGIN GENERATED SLANG WGSL (viewport-material-triplanar | slang=64f5097375490cd7 | wgsl=214f90e4a672a333)
+fn frameCubeWeights_0( n_0 : vec3<f32>) -> vec3<f32>
+{
+    var a_1 : vec3<f32> = abs(normalize(n_0));
+    var _S1 : f32 = max(a_1.x, max(a_1.y, a_1.z));
+    var _S2 : f32 = _S1 - 0.02500000037252903f;
+    var w_0 : vec3<f32> = smoothstep(vec3<f32>(_S2, _S2, _S2), vec3<f32>(_S1, _S1, _S1), a_1);
+    return w_0 / vec3<f32>(max(w_0.x + w_0.y + w_0.z, 9.99999997475242708e-07f));
+}
+
+fn frameCubeAxisUV_0( p_0 : vec3<f32>,  n_1 : vec3<f32>,  axis_0 : u32) -> vec2<f32>
+{
+    var _S3 : f32;
+    if(axis_0 == u32(0))
+    {
+        if(((n_1.x) < 0.0f))
+        {
+            _S3 = p_0.z;
+        }
+        else
+        {
+            _S3 = - p_0.z;
+        }
+        return vec2<f32>(_S3, - p_0.y) + vec2<f32>(0.5f);
+    }
+    if(axis_0 == u32(1))
+    {
+        var _S4 : f32 = p_0.x;
+        if(((n_1.y) < 0.0f))
+        {
+            _S3 = - p_0.z;
+        }
+        else
+        {
+            _S3 = p_0.z;
+        }
+        return vec2<f32>(_S4, _S3) + vec2<f32>(0.5f);
+    }
+    if(((n_1.z) < 0.0f))
+    {
+        _S3 = - p_0.x;
+    }
+    else
+    {
+        _S3 = p_0.x;
+    }
+    return vec2<f32>(_S3, - p_0.y) + vec2<f32>(0.5f);
+}
+
+fn frameMapChannel_0( s_0 : vec4<f32>,  ch_0 : u32) -> f32
+{
+    if(ch_0 == u32(0))
+    {
+        return s_0.x;
+    }
+    if(ch_0 == u32(1))
+    {
+        return s_0.y;
+    }
+    if(ch_0 == u32(2))
+    {
+        return s_0.z;
+    }
+    if(ch_0 == u32(3))
+    {
+        return s_0.w;
+    }
+    return dot(s_0.xyz, vec3<f32>(0.29899999499320984f, 0.58700001239776611f, 0.11400000005960464f)) * s_0.w;
+}
+
+fn cubeWeights(n: vec3f) -> vec3f { return frameCubeWeights_0(n); }
+fn cubeAxisUV(p: vec3f, n: vec3f, axis: u32) -> vec2f { return frameCubeAxisUV_0(p, n, axis); }
+fn mapChannel(sample: vec4f, ch: f32) -> f32 { return frameMapChannel_0(sample, u32(ch)); }
+// END GENERATED SLANG WGSL (viewport-material-triplanar)
 fn cubeUV(p:vec3f,n:vec3f)->vec2f{let a=abs(n);if(a.x>=max(a.y,a.z)){return vec2f(select(-p.z,p.z,n.x<0.),-p.y)+.5;}if(a.y>=a.z){return vec2f(p.x,select(p.z,-p.z,n.y<0.))+.5;}return vec2f(select(p.x,-p.x,n.z<0.),-p.y)+.5;}
 fn mappedUV(input:MaterialOutput)->vec2f{if(materialUV){return input.uv;}return cubeUV(input.localPosition,input.localNormal);}
 fn sampleRawGrad(uv:vec2f,dx:vec2f,dy:vec2f,codeF:f32)->vec4f{let code=u32(codeF);let tier=code>>12u;let idx=i32(code&4095u);if(tier==1u){return textureSampleGrad(materialImages1,materialSampler,uv,idx,dx,dy);}if(tier==2u){return textureSampleGrad(materialImages2,materialSampler,uv,idx,dx,dy);}if(tier==3u){return textureSampleGrad(materialImages3,materialSampler,uv,idx,dx,dy);}return textureSampleGrad(materialImages,materialSampler,uv,idx,dx,dy);}
@@ -43522,7 +44411,6 @@ fn sampleColorGrad(uv:vec2f,dx:vec2f,dy:vec2f,codeF:f32)->vec4f{let code=u32(cod
 fn atlasDims(codeF:f32)->vec2f{let tier=u32(codeF)>>12u;if(tier==1u){return vec2f(textureDimensions(materialImages1));}if(tier==2u){return vec2f(textureDimensions(materialImages2));}if(tier==3u){return vec2f(textureDimensions(materialImages3));}return vec2f(textureDimensions(materialImages));}
 fn mappedImage(input:MaterialOutput,layer:f32)->vec4f{if(materialUV){return sampleRawGrad(input.uv,dpdx(input.uv),dpdy(input.uv),layer);}let w=cubeWeights(input.localNormal);var sample=vec4f(0);for(var axis=0u;axis<3u;axis++){if(w[axis]>0.){let uv=cubeAxisUV(input.localPosition,input.localNormal,axis);sample+=sampleRawGrad(uv,dpdx(uv),dpdy(uv),layer)*w[axis];}}return sample;}
 fn mappedColor(input:MaterialOutput,layer:f32)->vec4f{if(materialUV){return sampleColorGrad(input.uv,dpdx(input.uv),dpdy(input.uv),layer);}let w=cubeWeights(input.localNormal);var sample=vec4f(0);for(var axis=0u;axis<3u;axis++){if(w[axis]>0.){let uv=cubeAxisUV(input.localPosition,input.localNormal,axis);sample+=sampleColorGrad(uv,dpdx(uv),dpdy(uv),layer)*w[axis];}}return sample;}
-fn mapChannel(sample:vec4f,ch:f32)->f32{if(ch<4.){return sample[u32(ch)];}return dot(sample.rgb,vec3f(.299,.587,.114))*sample.a;}
 fn perturbNormal(input:MaterialOutput,n:vec3f,uv:vec2f,q:vec3f,strength:f32)->vec3f{let p1=dpdx(input.viewPosition);let p2=dpdy(input.viewPosition);let u1=dpdx(uv);let u2=dpdy(uv);let det=u1.x*u2.y-u1.y*u2.x;if(abs(det)<1e-12){return n;}let t=(p1*u2.y-p2*u1.y)/det;let b=(p2*u1.x-p1*u2.x)/det;let tangent=t-n*dot(n,t);if(dot(tangent,tangent)<1e-20){return n;}let T=normalize(tangent);let B=cross(n,T)*select(-1.,1.,dot(cross(n,T),b)>0.);return normalize(T*q.x*strength+B*q.y*strength+n*q.z);}
 fn mappedNormal(input:MaterialOutput,n:vec3f,layer:f32,strength:f32,normalY:f32)->vec3f{if(materialUV){let q=(sampleRawGrad(input.uv,dpdx(input.uv),dpdy(input.uv),layer).rgb*2.-1.)*vec3f(1,normalY,1);return perturbNormal(input,n,input.uv,q,strength);}let w=cubeWeights(input.localNormal);var result=vec3f(0);for(var axis=0u;axis<3u;axis++){if(w[axis]>0.){let uv=cubeAxisUV(input.localPosition,input.localNormal,axis);let q=(sampleRawGrad(uv,dpdx(uv),dpdy(uv),layer).rgb*2.-1.)*vec3f(1,-normalY,1);result+=perturbNormal(input,n,uv,q,strength)*w[axis];}}return normalize(result);}
 fn heightNormal(input:MaterialOutput,n:vec3f,uv:vec2f,layer:f32,strength:f32)->vec3f{let step=1./atlasDims(layer);let dx=dpdx(uv);let dy=dpdy(uv);let h=dot(sampleRawGrad(uv,dx,dy,layer).rgb,vec3f(.299,.587,.114));let hx=dot(sampleRawGrad(uv+vec2f(step.x,0),dx,dy,layer).rgb,vec3f(.299,.587,.114));let hy=dot(sampleRawGrad(uv+vec2f(0,step.y),dx,dy,layer).rgb,vec3f(.299,.587,.114));return perturbNormal(input,n,uv,vec3f((h-hx)/step.x,(h-hy)/step.y,1.),strength);}
@@ -48175,6 +49063,30 @@ plainSurfaceWire: plain
             return vec4f(n,-dot(n,vec3f(position.xy-params.viewport.zw,position.z)));
           }
           const wireLuma=vec3f(.2126,.7152,.0722);
+// BEGIN GENERATED SLANG WGSL (viewport-wire-stroke | slang=6c4e495fa985adf8 | wgsl=d1e813a2fa4f6c1e)
+fn frameModulateWireStroke_0( col_0 : vec3<f32>,  distPx_0 : vec3<f32>,  frequency_0 : f32,  lightWire_0 : bool,  luma_0 : f32) -> vec3<f32>
+{
+    var coverage_0 : f32 = saturate(2.5f - 2.0f * min(distPx_0.x, min(distPx_0.y, distPx_0.z)));
+    if((coverage_0 <= 0.0f))
+    {
+        return col_0;
+    }
+    var strength_0 : f32 = coverage_0 * (1.0f - 0.55000001192092896f * saturate(1.5f * frequency_0 - 0.5f));
+    var display_0 : vec3<f32> = saturate(col_0);
+    var ink_0 : f32;
+    if(lightWire_0)
+    {
+        ink_0 = 1.0f;
+    }
+    else
+    {
+        ink_0 = 0.0f;
+    }
+    return mix(col_0, mix(display_0, vec3<f32>(ink_0, ink_0, ink_0), vec3<f32>(((0.072999998927116394f + 0.035000000149011612f * luma_0) / max(abs(ink_0 - luma_0), 0.20000000298023224f)))), vec3<f32>(strength_0));
+}
+
+fn frameModulateWireStroke(col: vec3f, distPx: vec3f, frequency: f32, lightWire: bool, luma: f32) -> vec3f { return frameModulateWireStroke_0(col, distPx, frequency, lightWire, luma); }
+// END GENERATED SLANG WGSL (viewport-wire-stroke)
           fn polygonWireLayer(color:vec4f,bary:vec3f,reciprocalW:f32,cageEdges:u32,lightWire:bool,luma:f32)->vec4f{
             let screen=bary*reciprocalW;
             let span=max(abs(dpdx(screen)),abs(dpdy(screen)));
@@ -48185,16 +49097,8 @@ plainSurfaceWire: plain
               let marked=(vec3u(cageEdges)&vec3u(1u,2u,4u))!=vec3u(0u);
               distance=select(distance,vec3f(2.),marked);
             }
-            let coverage=clamp(2.5-2.*min(distance.x,min(distance.y,distance.z)),0.,1.);
-            if(coverage==0.){return color;}
             let frequency=max(span.x,max(span.y,span.z))/max(abs(reciprocalW),1e-20);
-            let strength=coverage*(1.-.55*clamp(1.5*frequency-.5,0.,1.));
-            // The viewport already encodes light for display. A bounded mix toward
-            // black or white gives roughly nine lightness points on neutral surfaces.
-            let display=clamp(color.rgb,vec3f(0),vec3f(1));
-            let ink=select(0.,1.,lightWire);let amount=(.073+.035*luma)/max(abs(ink-luma),.2);
-            let stroke=mix(display,vec3f(ink),amount);
-            return vec4f(mix(color.rgb,stroke,strength),color.a);
+            return vec4f(frameModulateWireStroke(color.rgb,distance,frequency,lightWire,luma),color.a);
           }
           fn polygonWireColor(color:vec4f,bary:vec3f,reciprocalW:f32,cageEdges:u32,lightWire:bool)->vec4f{
             return polygonWireLayer(color,bary,reciprocalW,cageEdges,lightWire,dot(clamp(color.rgb,vec3f(0),vec3f(1)),wireLuma));
@@ -70423,6 +71327,16 @@ return splinePipelinePromise;
           if (a.uv !== undefined)
             await setUVEditing(a.uv, a.focus ? resolve(a.focus).nativeHash : null);
           await draw(true);
+          if (renderer?.materialProgram?.pending.size || renderer?.materialProgram?.overlayPending.size ||
+              renderer?.replicaPending?.size || renderer?.materialProgram?.replicaPending?.size) {
+            await Promise.allSettled([
+              ...(renderer.materialProgram?.pending.values() || []),
+              ...(renderer.materialProgram?.overlayPending.values() || []),
+              ...(renderer.replicaPending?.values() || []),
+              ...(renderer.materialProgram?.replicaPending?.values() || [])
+            ]);
+            await draw(true);
+          }
           return {
             index: viewIndex, single: FrameViewWindows.single(viewIndex), shading: shadingMode,
             mode: elementMode, camera: Array.from(nativeCamera())

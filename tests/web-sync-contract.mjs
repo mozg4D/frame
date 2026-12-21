@@ -13,6 +13,7 @@ import {createHash} from 'node:crypto';
 import {H} from './hash-codec-fixture.mjs';
 import {extractBetween,hasCode} from './source-extract.mjs';
 import {syncUiIcons} from '../tools/sync-ui-icons.mjs';
+import {syncSlangWgsl} from '../tools/sync-slang-wgsl.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const f32 = Math.fround;
@@ -215,11 +216,16 @@ export async function webSyncContractChecks(options = {}) {
       readFile(patchPath, 'utf8'),
     ]);
 
-    // Verify exact AgX inset/outset matrix parity with index.html
+    // Verify exact AgX inset/outset matrix parity with Slang-synced WGSL in index.html
     for (const coeff of ['0.842479062253094', '0.0784335999999992', '0.0792237451477643', '1.19687900512017', '-0.0528968517574562']) {
-      assert.ok(html.includes(coeff), 'index.html AgX missing ' + coeff);
       assert.ok(pbrSlang.includes(coeff), 'frame_pbr.slang AgX missing ' + coeff);
+      const f32Prefix = String(Math.fround(Number(coeff))).slice(0, 8);
+      assert.ok(html.includes(f32Prefix), 'index.html AgX WGSL missing f32 coeff ' + f32Prefix);
     }
+    // Verify zero drift between native/shaders/shared/*.slang and all 7 synced WGSL blocks in index.html
+    const slangSync = syncSlangWgsl({write: false});
+    assert.equal(slangSync.ok, true, 'Slang -> WGSL sync drifted: ' + JSON.stringify(slangSync));
+    assert.equal(slangSync.blockCount, 7, 'Expected all 7 Slang -> WGSL synced blocks in index.html');
     // Verify Smart Glass / Smart SSS / Multi-scatter GGX / VNDF / Studio Dome functions exist in shared Slang
     for (const fn of ['evalSmartGlassFresnel', 'evalSmartGlassAbsorption', 'evalSmartSssSlab', 'evalBrdfDirect', 'agxToneMap', 'frameSrgbToLinear', 'frameSampleGgxVndf', 'frameEvalStudioDome']) {
       assert.ok(pbrSlang.includes(fn), 'frame_pbr.slang missing ' + fn);
@@ -268,7 +274,7 @@ export async function webSyncContractChecks(options = {}) {
         wgslBytes[label] = src.length;
       }
     }
-    return {wgslBytes, compiledWgslSource: wgslBytes ? 'inspected-all-4' : 'unavailable', shaderExecution: 'covered-by-runtime-pair-and-SharedSlangParity'};
+    return {wgslBytes, slangSync: {compiler: slangSync.compiler, blockCount: slangSync.blockCount, totalWgslBytes: slangSync.totalWgslBytes}, compiledWgslSource: wgslBytes ? 'inspected-all-4' : 'unavailable', shaderExecution: 'covered-by-runtime-pair-and-SharedSlangParity'};
   });
 
   // ---------------------------------------------------------------------------

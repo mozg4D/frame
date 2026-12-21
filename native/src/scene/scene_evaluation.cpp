@@ -1,4 +1,5 @@
 #include "scene_store_internal.hpp"
+#include "core/pure_math.hpp"
 #include "geometry/boolean_kernel.hpp"
 #include "geometry/cage_resolver.hpp"
 #include "geometry/spline_generators.hpp"
@@ -198,63 +199,12 @@ u32 SceneStore::evaluateHierarchy(JobSystem& jobs) {
             const u32 ownerSlot = handles_.toDense(ownerId);
             if (ownerSlot >= n) continue;
 
-            const Mat4d ownerW = worldTransforms_[ownerSlot];
-            const Mat4d ownerPivotW = Mat4d::mulAffine(ownerW, localPivots_[ownerSlot]);
-            const Vec3d pivotPos = ownerPivotW.translationVec();
-            const Vec3d aimPos   = worldTransforms_[tSlot].translationVec();
-            const Vec3d toAim    = aimPos - pivotPos;
-            const f64 dist = length(toAim);
-            if (dist < 1e-10) continue;
-
-            const Vec3d curX = normalize(ownerPivotW.transformVector({1.0, 0.0, 0.0}));
-            const Vec3d dstX = toAim * (1.0 / dist);
-            const Vec3d cr   = cross(curX, dstX);
-            const f64 sine   = length(cr);
-            const f64 cosA   = std::clamp(dot(curX, dstX), -1.0, 1.0);
-            Mat4d rotDelta   = Mat4d::identity();
-            if (cosA < 0.999999999 || sine > 1e-10) {
-                Vec3d axis = (sine > 1e-10)
-                                 ? (cr * (1.0 / sine))
-                                 : normalize(cross(curX, std::abs(curX.y) < 0.9 ? Vec3d{0.0, 1.0, 0.0} : Vec3d{0.0, 0.0, 1.0}));
-                const f64 al = length(axis);
-                if (al > 1e-12) {
-                    const Vec3d k = axis * (1.0 / al);
-                    const f64 ang = std::atan2(sine, cosA);
-                    const f64 c = std::cos(ang), s = std::sin(ang), oc = 1.0 - c;
-                    rotDelta.m[0] = c + k.x * k.x * oc;         rotDelta.m[4] = k.x * k.y * oc - k.z * s; rotDelta.m[8]  = k.x * k.z * oc + k.y * s;
-                    rotDelta.m[1] = k.y * k.x * oc + k.z * s;   rotDelta.m[5] = c + k.y * k.y * oc;       rotDelta.m[9]  = k.y * k.z * oc - k.x * s;
-                    rotDelta.m[2] = k.z * k.x * oc - k.y * s;   rotDelta.m[6] = k.z * k.y * oc + k.x * s; rotDelta.m[10] = c + k.z * k.z * oc;
-                }
-            }
-            const Mat4d pivotDelta = Mat4d::mulAffine(Mat4d::translation(pivotPos),
-                                                      Mat4d::mulAffine(rotDelta, Mat4d::translation(-pivotPos)));
-            Mat4d constrainedW = Mat4d::mulAffine(pivotDelta, ownerW);
-
-            // Camera horizon leveling matching index.html orientWorldFrame (lines 31454-31459),
-            // applied about the constrained custom pivot so leveling preserves both the
-            // pivot world position and the aimed pivot +X direction.
-            if (kinds_[ownerSlot] == EntityKind::Camera) {
-                const Mat4d aimedPivotW = Mat4d::mulAffine(constrainedW, localPivots_[ownerSlot]);
-                Mat4d rig = Mat4d::polarDecomposeBasis(aimedPivotW);
-                rig.m[12] = 0.0; rig.m[13] = 0.0; rig.m[14] = 0.0;
-                const Vec3d rx{rig.m[0], rig.m[1], rig.m[2]};
-                const Vec3d oldZ{rig.m[8], rig.m[9], rig.m[10]};
-                const Vec3d cx = cross(rx, Vec3d{0.0, 1.0, 0.0});
-                const f64 cxLen = length(cx);
-                const Vec3d rz = (cxLen > 1e-10)
-                                     ? ((cx * (1.0 / cxLen)) * (dot(cx, oldZ) < 0.0 ? -1.0 : 1.0))
-                                     : oldZ;
-                const Vec3d ry = normalize(cross(rz, rx));
-                Mat4d level = Mat4d::identity();
-                level.m[0] = rx.x; level.m[1] = rx.y; level.m[2] = rx.z;
-                level.m[4] = ry.x; level.m[5] = ry.y; level.m[6] = ry.z;
-                level.m[8] = rz.x; level.m[9] = rz.y; level.m[10] = rz.z;
-                const Mat4d levelRot = Mat4d::mulAffine(level, Mat4d::inverseAffine(rig));
-                const Mat4d levelPivotDelta = Mat4d::mulAffine(
-                    Mat4d::translation(pivotPos),
-                    Mat4d::mulAffine(levelRot, Mat4d::translation(-pivotPos)));
-                constrainedW = Mat4d::mulAffine(levelPivotDelta, constrainedW);
-            }
+            const Mat4d constrainedW = orientTargetWorldFrame(
+                worldTransforms_[ownerSlot],
+                localPivots_[ownerSlot],
+                true,
+                worldTransforms_[tSlot].translationVec(),
+                kinds_[ownerSlot] == EntityKind::Camera);
 
             worldTransforms_[ownerSlot] = constrainedW;
             markDirtySlot(ownerSlot);

@@ -5,10 +5,12 @@ import {createHash} from "node:crypto";
 import {fileURLToPath} from "node:url";
 import {extractBetween, extractStatement, replaceCode, extractFunction, hasCode, findCode, countCode, extractValue} from "./source-extract.mjs";
 import vm from "node:vm";
+import {loadActualBrowserFrameWasmCore} from "./wasm-browser-core.mjs";
 
 // --- numeric-display.mjs ---
 const {numericDisplayChecks} = await (async () => {
   const _logs = [], console = createCapturedConsole(_logs);
+  globalThis.frameWasm = await loadActualBrowserFrameWasmCore();
   const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
 const section=(start,end)=>extractBetween(html,start,end);
 const numbers=section('const NUMERIC_CONSTANTS=','const PAL =');

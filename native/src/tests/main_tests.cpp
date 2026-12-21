@@ -1,6 +1,8 @@
 #include "core/job_system.hpp"
 #include "core/math.hpp"
+#include "core/pure_math.hpp"
 #include "core/slot_map.hpp"
+#include "scene/animation_eval.hpp"
 #include "core/types.hpp"
 #include "core/utf8_path.hpp"
 #include "editor/command_bus.hpp"
@@ -16075,6 +16077,82 @@ static void testSharedPwaCore(JobSystem& jobs) {
                   gltfOut.materials.size() == 1u && std::abs(gltfOut.materials[0].rough - 75.0) < 1e-6,
                   "Phase 5b-2 decodeGltfWeb decodes EXT_mesh_gpu_instancing + KHR_materials_pbrSpecularGlossiness");
         }
+    }
+
+    // Phase 5c-2: Single-source pure_math, animation_eval, Target orient & author_rules
+    {
+        // 1. parseFiniteExpression (W3C/HTML + Native contracts)
+        f64 v = 0.0;
+        CHECK(parseFiniteExpression("2^3^2", v) && v == 512.0, "Phase 5c expr right-assoc power 2^3^2=512");
+        CHECK(parseFiniteExpression("-2^2", v) && v == -4.0, "Phase 5c expr unary minus -2^2=-4");
+        CHECK(parseFiniteExpression("2**-3", v) && v == 0.125, "Phase 5c expr negative exponent 2**-3=0.125");
+        CHECK(parseFiniteExpression("=1,5", v) && v == 1.5, "Phase 5c expr leading = with decimal comma");
+        CHECK(parseFiniteExpression("\xE2\x88\x92" "0", v) && v == 0.0 && std::signbit(v), "Phase 5c expr preserves -0.0");
+        CHECK(parseFiniteExpression("5e-324", v) && v > 0.0 && std::isfinite(v), "Phase 5c expr accepts subnormal 5e-324");
+        CHECK(parseFiniteExpression("\xD9\xA1\xD9\xA2\xD9\xA3", v) && v == 123.0, "Phase 5c expr Arabic-Indic 123");
+        CHECK(parseFiniteExpression("\xDB\xB1\xDB\xB2\xDB\xB3", v) && v == 123.0, "Phase 5c expr Persian 123");
+        CHECK(parseFiniteExpression("hypot()", v) && v == 0.0, "Phase 5c expr 0-arg hypot() == 0");
+        CHECK(!parseFiniteExpression(std::string("1\0+2", 4), v), "Phase 5c expr rejects embedded NUL");
+        CHECK(!parseFiniteExpression(std::string(4097, '1'), v), "Phase 5c expr rejects >4096 chars");
+        CHECK(!parseFiniteExpression(std::string(65535, ' ') + "1", v), "Phase 5c expr rejects >4096 padded raw");
+        CHECK(!parseFiniteExpression(std::string(129, '(') + "1" + std::string(129, ')'), v), "Phase 5c expr rejects >128 nesting");
+
+        // 2. Fritsch-Butland unequal-interval auto-tangent parity & 1e308 overflow safety
+        const f64 fbSlope = anim::autoSlopeFritschButland(0.0, 0.0, 10.0, 20.0, 50.0, 40.0);
+        CHECK(std::abs(fbSlope - (10.0 / 11.0)) < 1e-14, "Phase 5c Fritsch-Butland unequal slope == 10/11");
+        AnimationTrack track{};
+        Keyframe k0{}; k0.frame = 0.0;  k0.value = 0.0;  k0.interp = InterpMode::CubicBezier; k0.autoTangent = true;
+        Keyframe k1{}; k1.frame = 10.0; k1.value = 20.0; k1.interp = InterpMode::CubicBezier; k1.autoTangent = true;
+        Keyframe k2{}; k2.frame = 50.0; k2.value = 40.0; k2.interp = InterpMode::CubicBezier; k2.autoTangent = true;
+        track.keys = {k0, k1, k2};
+        track.recomputeAutoTangents();
+        anim::AxisKey abiKeys[3]{};
+        abiKeys[0] = {0.0, 0.0, 0,0,0,0, 1, 1, 0,0,0,0, 0,0, 0};
+        abiKeys[1] = {10.0, 20.0, 0,0,0,0, 1, 1, 0,0,0,0, 0,0, 0};
+        abiKeys[2] = {50.0, 40.0, 0,0,0,0, 1, 1, 0,0,0,0, 0,0, 0};
+        f64 maxAnimDiff = 0.0;
+        for (f64 f : {0.0, 3.0, 5.0, 10.0, 22.0, 35.0, 50.0}) {
+            const f64 a = track.evaluate(f);
+            const f64 b = anim::evalTrackAxis(abiKeys, 3u, anim::TrackKind::Number, -1e300, 1e300, 0.0, f);
+            maxAnimDiff = std::max(maxAnimDiff, std::abs(a - b));
+        }
+        CHECK(maxAnimDiff < 1e-12, "Phase 5c AnimationTrack matches anim::evalTrackAxis on unequal intervals");
+
+        anim::AxisKey hugeKeys[3]{};
+        hugeKeys[0] = {-1e308, -1e308, 0,0,0,0, 1, 1, 0,0,0,0, 0,0, 0};
+        hugeKeys[1] = {0.0, 0.0, 0,0,0,0, 1, 1, 0,0,0,0, 0,0, 0};
+        hugeKeys[2] = {1e308, 1e308, 0,0,0,0, 1, 1, 0,0,0,0, 0,0, 0};
+        const f64 hugeMid = anim::evalTrackAxis(hugeKeys, 3u, anim::TrackKind::Number,
+            -std::numeric_limits<f64>::infinity(), std::numeric_limits<f64>::infinity(), 0.0, 5e307);
+        CHECK(std::isfinite(hugeMid) && hugeMid > 0.0, "Phase 5c 1e308 animation evaluation stays finite");
+
+        // 3. Target shortest-rotation + Camera horizon leveling
+        Mat4d world = Mat4d::translation({10.0, 20.0, 30.0});
+        world.m[0] = 1.5; world.m[1] = 0.2; world.m[5] = 1.2; world.m[10] = 0.8;
+        const Mat4d piv = Mat4d::translation({5.0, 0.0, 0.0});
+        const Vec3d goal{110.0, 120.0, 80.0};
+        const Mat4d aimed = orientTargetWorldFrame(world, piv, true, goal, false);
+        const Mat4d aimedPiv = Mat4d::mulAffine(aimed, piv);
+        const Vec3d origPivPos = Mat4d::mulAffine(world, piv).translationVec();
+        CHECK(length(aimedPiv.translationVec() - origPivPos) < 1e-10, "Phase 5c Target preserves world pivot");
+        const Vec3d aimedX = normalize(aimedPiv.transformVector({1.0, 0.0, 0.0}));
+        const Vec3d wantX  = normalize(goal - origPivPos);
+        CHECK(dot(aimedX, wantX) > 1.0 - 1e-12, "Phase 5c Target aims +X at goal");
+        const Mat4d camLeveled = orientTargetWorldFrame(Mat4d::identity(), Mat4d::identity(), true, {30.0, 40.0, 50.0}, true);
+        CHECK(std::abs(camLeveled.m[9]) < 1e-12, "Phase 5c Camera horizon leveling zeros local Z.y");
+
+        // 4. author_rules validation & CAS status
+        CHECK(author_rules::isForbiddenPropertyKey("__proto__") && !author_rules::isForbiddenPropertyKey("data"),
+              "Phase 5c author_rules forbidden keys");
+        CHECK(author_rules::isValidOwnerRef("scene") &&
+              author_rules::isValidOwnerRef("0123456789abcdef0123456789abcdef") &&
+              !author_rules::isValidOwnerRef("BAD"),
+              "Phase 5c author_rules owner ref validation");
+        CHECK(author_rules::validateCasEnvelope(1, 1, 3, 3, 10, 20) == author_rules::CasStatus::Ok &&
+              author_rules::validateCasEnvelope(1, 2, 3, 3, 10, 20) == author_rules::CasStatus::EpochConflict &&
+              author_rules::validateCasRecordStep(false, true, false, 0, 1) == author_rules::CasStatus::RetiredIdConflict &&
+              author_rules::validateCasRecordStep(true, false, false, 0, 1) == author_rules::CasStatus::NewRecordRevNonZero,
+              "Phase 5c author_rules CAS checks");
     }
 
 }

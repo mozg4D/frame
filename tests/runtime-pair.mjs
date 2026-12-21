@@ -2043,6 +2043,89 @@ try {
     assert.ok(a5b2.meshParses >= b5b2.meshParses + 5, `Phase 5b-2 meshParses did not increment (${b5b2.meshParses} -> ${a5b2.meshParses})`);
     console.log(`PASS Phase 5b-2 pair (STEP washer + rounded-cube + mixed + glTF + GLB roundtrip, maxDelta=${maxStepGltfDelta.toFixed(6)} mm, meshParses=+${a5b2.meshParses - b5b2.meshParses})`);
   }
+  // Phase 5c: Paired WebGPU PWA vs DX12 EXE Core Animation (Unequal-Interval Fritsch-Butland) & Target Orientation
+  {
+    const b5c = (await web('diagnostics.frame')).wasm.stats;
+    let max5cDelta = 0;
+
+    // 1. Unequal-interval soft auto-tangent animation parity (0 -> 10 -> 50)
+    await Promise.all([web('scene.new'), native('scene.new')]);
+    const [wG, nG] = await Promise.all([
+      web('scene.create', { type: 'group', name: 'FBAnim' }),
+      native('scene.create', { type: 'group', name: 'FBAnim' }),
+    ]);
+    for (const [f, pos] of [[0, [0, 0, 0]], [10, [20, 40, 0]], [50, [40, 50, 100]]]) {
+      await Promise.all([
+        web('animation.key', { id: wG.hash, path: 'position', frame: f, value: pos, interpolation: 'soft' }),
+        native('animation.key', { id: nG.hash, path: 'position', frame: f, value: pos, interpolation: 'soft' }),
+      ]);
+    }
+    for (const f of [0, 3, 5, 10, 22, 35, 50]) {
+      await Promise.all([web('animation.seek', { frame: f }), native('animation.seek', { frame: f })]);
+      const [wp, np] = await Promise.all([
+        web('view.project', { id: wG.hash, point: [0, 0, 0] }),
+        native('view.project', { id: nG.hash, point: [0, 0, 0] }),
+      ]);
+      for (let i = 0; i < 3; i++) {
+        const d = Math.abs(wp.point[i] - np.point[i]);
+        max5cDelta = Math.max(max5cDelta, d);
+        assert.ok(d <= 1e-5, `Phase 5c unequal-interval Fritsch-Butland frame=${f}[${i}] delta=${d} mm (PWA=${wp.point[i]} EXE=${np.point[i]})`);
+      }
+    }
+
+    // 2. Target shortest-rotation + Camera horizon leveling parity
+    await Promise.all([web('scene.new'), native('scene.new')]);
+    const [wCube, nCube] = await Promise.all([
+      web('scene.create', { type: 'cube', name: 'AimCube' }),
+      native('scene.create', { type: 'cube', name: 'AimCube' }),
+    ]);
+    const [wTgt, nTgt] = await Promise.all([
+      web('scene.create', { type: 'target', name: 'CubeTgt', params: { object: wCube.hash } }),
+      native('scene.create', { type: 'target', name: 'CubeTgt', params: { object: nCube.hash } }),
+    ]);
+    const [wCam, nCam] = await Promise.all([
+      web('scene.create', { type: 'render', name: 'AimCam' }),
+      native('scene.create', { type: 'render', name: 'AimCam' }),
+    ]);
+    const [wCamTgt, nCamTgt] = await Promise.all([
+      web('scene.create', { type: 'target', name: 'CamTgt', params: { object: wCam.hash } }),
+      native('scene.create', { type: 'target', name: 'CamTgt', params: { object: nCam.hash } }),
+    ]);
+    const roll = 0.45, cr = Math.cos(roll), sr = Math.sin(roll);
+    const camInit = [1,0,0,0, 0,cr,sr,0, 0,-sr,cr,0, -40, 20, 30, 1];
+    const cubeInit = [1.5,0.2,0,0, 0,1.2,0,0, 0,0,0.8,0, 10, 20, 30, 1];
+    await Promise.all([
+      web('transform.setLiveBatch', { coordinates: 'world', items: [
+        { id: wCube.hash, matrix: cubeInit },
+        { id: wTgt.hash, matrix: [1,0,0,0, 0,1,0,0, 0,0,1,0, 120, 80, 50, 1] },
+        { id: wCam.hash, matrix: camInit },
+        { id: wCamTgt.hash, matrix: [1,0,0,0, 0,1,0,0, 0,0,1,0, 60, 45, -90, 1] },
+      ]}),
+      native('transform.setLiveBatch', { coordinates: 'world', items: [
+        { id: nCube.hash, matrix: cubeInit },
+        { id: nTgt.hash, matrix: [1,0,0,0, 0,1,0,0, 0,0,1,0, 120, 80, 50, 1] },
+        { id: nCam.hash, matrix: camInit },
+        { id: nCamTgt.hash, matrix: [1,0,0,0, 0,1,0,0, 0,0,1,0, 60, 45, -90, 1] },
+      ]}),
+    ]);
+    for (const [label, wid, nid] of [['AimCube', wCube.hash, nCube.hash], ['AimCam', wCam.hash, nCam.hash]]) {
+      for (const pt of [[0,0,0], [10,0,0], [0,10,0], [0,0,10]]) {
+        const [wp, np] = await Promise.all([
+          web('view.project', { id: wid, point: pt }),
+          native('view.project', { id: nid, point: pt }),
+        ]);
+        for (let i = 0; i < 3; i++) {
+          const d = Math.abs(wp.point[i] - np.point[i]);
+          max5cDelta = Math.max(max5cDelta, d);
+          assert.ok(d <= 1e-4, `Phase 5c ${label} target point ${JSON.stringify(pt)}[${i}] delta=${d} mm (PWA=${wp.point[i]} EXE=${np.point[i]})`);
+        }
+      }
+    }
+
+    const a5c = (await web('diagnostics.frame')).wasm.stats;
+    assert.ok(a5c.pureAnimOps > b5c.pureAnimOps, `Phase 5c pureAnimOps did not increment (${b5c.pureAnimOps} -> ${a5c.pureAnimOps})`);
+    console.log(`PASS Phase 5c pair (unequal-interval Fritsch-Butland + Target & Camera leveling, maxDelta=${max5cDelta.toFixed(6)} mm, pureAnimOps=+${a5c.pureAnimOps - b5c.pureAnimOps})`);
+  }
   await checkStaleCore(session);
   if(process.argv.includes('--large-cloner')) {
     console.log('Checking 250500 placements including the last four');
