@@ -1,4 +1,5 @@
 #include "viewport_tools.hpp"
+#include "mcp_bridge_client.hpp"
 
 FRAME_EXPORT_DX12_AGILITY_SDK()
 
@@ -177,6 +178,9 @@ int main(int argc, char** argv) {
 
     const std::filesystem::path shaderDir = exeDir / "shaders";
     const std::filesystem::path embeddedAssetsDir = gpu::ensureEmbeddedAssets(exeDir);
+    if (!aiPipeMode && aiScriptPath.empty() && !benchmarkMode && screenshotPath.empty()) {
+        gpu::ensureEmbeddedMcpHub(exeDir);
+    }
     const std::filesystem::path overlaySourceExePath = playerPayloadPath.empty() ? exePath : playerPayloadPath;
 
     io::setHostOverlayExecutablePath(overlaySourceExePath);
@@ -7181,6 +7185,13 @@ int main(int argc, char** argv) {
         }
     };
 
+    McpBridgeClient mcpBridge;
+    if (!benchmarkMode && !aiPipeMode && aiScriptPath.empty() && screenshotPath.empty()) {
+        const std::string initFile = currentFilePath.empty() ? std::string{} : pathToUtf8(currentFilePath);
+        const std::string initName = currentFilePath.empty() ? std::string("Untitled") : pathToUtf8(currentFilePath.filename());
+        mcpBridge.start(static_cast<std::uint64_t>(GetCurrentProcessId()), initName, initFile, GetForegroundWindow() == mainWin.hwnd());
+    }
+
     while (mainWin.isOpen()) {
         mainWin.input().beginFrame();
         for (auto& dw : detachedWindows) {
@@ -7204,6 +7215,55 @@ int main(int argc, char** argv) {
         if (mainWin.wasResized() && !mainWin.isMinimized()) {
             mainTargets.resize(dx12, mainWin.width(), mainWin.height());
             mainWin.clearResizedFlag();
+        }
+        {
+            const std::string curFile = currentFilePath.empty() ? std::string{} : pathToUtf8(currentFilePath);
+            const std::string curName = currentFilePath.empty() ? std::string("Untitled") : pathToUtf8(currentFilePath.filename());
+            mcpBridge.updateState(curName, curFile, GetForegroundWindow() == mainWin.hwnd());
+            mcpBridge.pollMainThread([&](std::string_view payloadJson, bool& outOk, std::string& outErr) -> std::string {
+                // Special case: view.screenshot returns PNG base64 directly for MCP ImageContent
+                if (payloadJson.find("\"view.screenshot\"") != std::string_view::npos) {
+                    dx12.waitIdle();
+                    auto rgba = renderer.readbackColorRgbaSync(mainTargets);
+                    const auto tmpPng = gpu::getFrameAppCacheRoot() / (L"mcp_shot_" + std::to_wstring(GetCurrentProcessId()) + L".png");
+                    if (!render::VisBufRenderer::saveRgbaToPngFile(tmpPng, mainTargets.width, mainTargets.height, rgba)) {
+                        outOk = false;
+                        outErr = "Failed encoding viewport screenshot PNG";
+                        return {};
+                    }
+                    std::ifstream pf(tmpPng, std::ios::binary);
+                    std::vector<u8> bytes((std::istreambuf_iterator<char>(pf)), std::istreambuf_iterator<char>());
+                    pf.close();
+                    std::error_code ec;
+                    std::filesystem::remove(tmpPng, ec);
+                    const std::string b64 = McpBridgeClient::base64Encode(bytes.data(), bytes.size());
+                    outOk = true;
+                    return "{\"mimeType\":\"image/png\",\"width\":" + std::to_string(mainTargets.width) +
+                           ",\"height\":" + std::to_string(mainTargets.height) +
+                           ",\"data\":\"" + b64 + "\"}";
+                }
+
+                const std::string resp = editor::executeFrameAiJson(payloadJson, cmdBus, scene);
+                scene.setSurfaceClonerMeshes(assets.canonical);
+                scene.evaluateHierarchy(jobs);
+                if (scene.hasCadGenerators()) {
+                    std::vector<u32> reb;
+                    if (scene.evaluateCadGenerators(assets.canonical, reb, gpuPatchFn, quadPatchGpuFn, &jobs)) {
+                        while (assets.meshlets.size() < assets.canonical.size()) {
+                            const u32 idx = static_cast<u32>(assets.meshlets.size());
+                            assets.spheres.push_back(assets.canonical[idx].sphere);
+                            assets.meshlets.push_back(buildMeshlets(assets.canonical[idx]));
+                        }
+                        for (u32 mi : reb) assets.rebuildMesh(mi);
+                        gpuMeshesDirty = true;
+                        scene.evaluateHierarchy(jobs);
+                    }
+                }
+                gpuMeshesDirty = true;
+                pathTracer.resetAccumulation();
+                outOk = true;
+                return resp;
+            });
         }
         for (size_t wi = 0; wi < detachedWindows.size();) {
             auto& dw = detachedWindows[wi];
@@ -13902,6 +13962,7 @@ int main(int argc, char** argv) {
         }
     }
 
+    mcpBridge.stop();
     mainWin.setGeometryCallback(nullptr);
     sceneControlHost.shutdown();
     shaderPrecompiler.stop();

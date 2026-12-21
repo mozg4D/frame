@@ -448,4 +448,64 @@ std::filesystem::path ensureEmbeddedAssets(const std::filesystem::path& exeDir) 
     return assetsRoot;
 }
 
+std::filesystem::path ensureEmbeddedMcpHub(const std::filesystem::path& exeDir) {
+    const std::filesystem::path dstPath = getFrameAppCacheRootImpl() / L"frame-hub.exe";
+    std::error_code ec;
+    std::filesystem::create_directories(dstPath.parent_path(), ec);
+
+    bool ready = false;
+    // Prefer embedded FRMB bin/frame-hub.exe; fall back to sibling dev-build frame-hub.exe
+    const u8* base = nullptr;
+    BundleEntry ent{};
+    bool hasEmbeddedHub = false;
+    {
+        std::lock_guard<std::mutex> lk(gBundleMutex);
+        ensureIndexLocked();
+        if (gBundle.base) {
+            auto it = gBundle.entries.find("bin/frame-hub.exe");
+            if (it != gBundle.entries.end()) {
+                base = gBundle.base;
+                ent  = it->second;
+                hasEmbeddedHub = true;
+            }
+        }
+    }
+
+    if (hasEmbeddedHub) {
+        ready = extractEntryIfNeeded("bin/frame-hub.exe", ent, base, dstPath);
+        if (!ready && std::filesystem::exists(dstPath, ec) && !ec) {
+            // Existing frame-hub.exe is currently running & locked by an active AI chat — keep using it.
+            ready = true;
+        }
+    } else {
+        const std::filesystem::path devHub = exeDir / L"frame-hub.exe";
+        if (std::filesystem::exists(devHub, ec) && !ec) {
+            const auto srcSz = std::filesystem::file_size(devHub, ec);
+            const auto dstSz = std::filesystem::exists(dstPath, ec) ? std::filesystem::file_size(dstPath, ec) : 0ull;
+            if (dstSz != srcSz) {
+                std::filesystem::copy_file(devHub, dstPath, std::filesystem::copy_options::overwrite_existing, ec);
+            }
+            ready = std::filesystem::exists(dstPath, ec) && !ec;
+        } else {
+            ready = std::filesystem::exists(dstPath, ec) && !ec;
+        }
+    }
+
+    if (!ready) return {};
+
+    // Run `frame-hub.exe --install-mcp` silently in background (no console window, idempotent)
+    std::wstring cmdLine = L"\"" + dstPath.wstring() + L"\" --install-mcp";
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi{};
+    if (CreateProcessW(dstPath.c_str(), cmdLine.data(), nullptr, nullptr, FALSE,
+                       CREATE_NO_WINDOW | DETACHED_PROCESS, nullptr, nullptr, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    return dstPath;
+}
+
 } // namespace frame::gpu
