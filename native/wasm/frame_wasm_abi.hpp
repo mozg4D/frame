@@ -277,7 +277,49 @@ struct alignas(8) WasmWebPlantHeader {
 };
 static_assert(sizeof(WasmWebPlantHeader) == 48);
 
-// Internal shared helpers between wasm_geometry_api.cpp, wasm_core_io_api.cpp and wasm_web_accel_api.cpp
+// Unified CSG Boolean part descriptor, session header and result header
+struct alignas(4) WasmBooleanPartDesc {
+    uint32_t posPtr;      // f32[3 * vertexCount]
+    uint32_t vertexCount;
+    uint32_t idxPtr;      // u32[indexCount]
+    uint32_t indexCount;
+    uint32_t matPtr;      // u32[indexCount / 3] (0 if none)
+    uint32_t matrixPtr;   // f64[16] column-major (0 if identity)
+    uint32_t flags;       // bit0 = hasMatrix
+};
+static_assert(sizeof(WasmBooleanPartDesc) == 28);
+
+struct alignas(4) WasmBooleanSessionHeader {
+    uint32_t needFilter;  // 1 if GPU pair-grid boxes are ready, 0 otherwise
+    uint32_t boxesAPtr;   // u32[boxesALen]
+    uint32_t boxesALen;
+    uint32_t boxesBPtr;   // u32[boxesBLen]
+    uint32_t boxesBLen;
+    uint32_t pad;
+};
+static_assert(sizeof(WasmBooleanSessionHeader) == 24);
+
+struct alignas(8) WasmBooleanResultHeader {
+    int32_t  rc;
+    uint32_t vertexCount;
+    uint32_t indexCount;
+    uint32_t seamVertexCount;
+    uint32_t seamIndexCount;
+    uint32_t displayEdgeCount;
+    uint32_t posPtr;
+    uint32_t idxPtr;
+    uint32_t matPtr;
+    uint32_t srcPtr;
+    uint32_t seamPosPtr;
+    uint32_t seamIdxPtr;
+    uint32_t displayEdgesPtr;
+    uint32_t reportJsonPtr;
+    uint32_t reportJsonLen;
+    uint32_t pad;
+};
+static_assert(sizeof(WasmBooleanResultHeader) == 64);
+
+// Internal shared helpers between wasm_geometry_api.cpp, wasm_core_io_api.cpp, wasm_web_accel_api.cpp and wasm_boolean_api.cpp
 void setLastError(std::string msg);
 uint32_t storeBytesResult(std::vector<uint8_t>&& bytes);
 

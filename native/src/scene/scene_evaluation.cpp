@@ -2,6 +2,8 @@
 #include "geometry/cage_resolver.hpp"
 #include "geometry/spline_generators.hpp"
 
+#include <span>
+
 namespace frame {
 
 using namespace store_detail;
@@ -1088,43 +1090,40 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                     continue;
                 }
             }
-            std::vector<CanonicalMesh> branchMeshes;
-            std::vector<u32> branchMats;
-            branchMeshes.reserve(branches.size());
-            branchMats.reserve(branches.size());
-            for (const auto& bd : branches) {
-                CanonicalMesh bm{};
-                if (mesh_edit::connectMeshes(bd.srcs, bm)) {
-                    branchMeshes.push_back(std::move(bm));
-                    branchMats.push_back(bd.baseMat);
-                }
-            }
-            if (branchMeshes.size() >= 2) {
-                CanonicalMesh acc = std::move(branchMeshes[0]);
-                u32 accMat = branchMats[0];
-                bool ok = true;
-                for (size_t biIdx = 1; biIdx < branchMeshes.size(); ++biIdx) {
-                    cad::BooleanInput bi{};
-                    bi.meshA    = &acc;
-                    bi.xformA   = Mat4d::identity();
-                    bi.baseMatA = accMat;
-                    bi.meshB    = &branchMeshes[biIdx];
-                    bi.xformB   = Mat4d::identity();
-                    bi.baseMatB = branchMats[biIdx];
-                    bi.op       = bp->op;
-                    CanonicalMesh next{};
-                    if (cad::computeMeshBoolean(bi, next, jobs)) {
-                        acc = std::move(next);
+            if (branches.size() >= 2) {
+                auto makeParts = [](const BranchData& bd) {
+                    std::vector<cad::BooleanPart> parts;
+                    parts.reserve(bd.srcs.size());
+                    for (const auto& s : bd.srcs) {
+                        parts.push_back({s.mesh, s.relativeTransform, s.baseMaterialId});
+                    }
+                    return parts;
+                };
+                CanonicalMesh acc{};
+                u32 accMat = branches[0].baseMat;
+                const auto parts0 = makeParts(branches[0]);
+                const auto parts1 = makeParts(branches[1]);
+                bool ok = cad::computeMeshBooleanParts(parts0, parts1, bp->op, acc, jobs);
+                if (ok && branches.size() > 2) {
+                    for (size_t biIdx = 2; biIdx < branches.size(); ++biIdx) {
                         if (acc.indices.empty()) {
                             if (bp->op != cad::BooleanOp::Union) break;
-                            if (biIdx + 1 < branchMeshes.size()) {
-                                acc = std::move(branchMeshes[++biIdx]);
-                                accMat = branchMats[biIdx];
+                            if (!mesh_edit::connectMeshes(branches[biIdx].srcs, acc)) {
+                                ok = false;
+                                break;
                             }
+                            accMat = branches[biIdx].baseMat;
+                            continue;
                         }
-                    } else {
-                        ok = false;
-                        break;
+                        const cad::BooleanPart accPart{&acc, Mat4d::identity(), accMat};
+                        const auto partsNext = makeParts(branches[biIdx]);
+                        CanonicalMesh next{};
+                        if (cad::computeMeshBooleanParts(std::span<const cad::BooleanPart>(&accPart, 1), partsNext, bp->op, next, jobs)) {
+                            acc = std::move(next);
+                        } else {
+                            ok = false;
+                            break;
+                        }
                     }
                 }
                 if (ok && !acc.indices.empty()) {

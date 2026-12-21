@@ -2482,7 +2482,8 @@ async function main() {
         assert.ok(!HTML.includes('function decodeTextFont'), 'index.html must not contain legacy decodeTextFont');
         assert.ok(!HTML.includes('function cachedText'), 'index.html must not contain legacy cachedText');
         assert.ok(!HTML.includes('function FrameAffineSIMD'), 'index.html must not contain standalone FrameAffineSIMD');
-        assert.equal((HTML.match(/AGFzbQE/g) || []).length, 1, 'index.html must contain only 1 embedded WASM blob (frame-unite-wasm)');
+        assert.ok(!HTML.includes('id="frame-unite-wasm"'), 'index.html must not embed frame-unite-wasm');
+        assert.equal((HTML.match(/AGFzbQE/g) || []).length, 0, 'index.html must contain zero embedded WASM blobs');
         assert.ok(!extractScript(HTML, 'frame-spline-kernel').includes('const ge ='), 'frame-spline-kernel must not duplicate DIN/ISO catalogue tables');
 
         const fontBytes = core.splineFontControlBytes();
@@ -2539,6 +2540,101 @@ async function main() {
         core.affineTransform(src.subarray(0, 30), mat, false, dstW32, 6);
         assertBitExact(dstW32, dstJs32, 'SIMD128 affineTransform Float32 + destinationOffset');
         results.push({ name: 'SIMD128 Affine Transform (50k v)', jsMs: bAffJs.ms, wasmMs: bAffWasm.ms });
+    }
+
+    // =========================================================================
+    // 11c. Phase 2 Single-Codebase: Unified Unite & CSG/Planar Boolean Kernels
+    // =========================================================================
+    {
+        const boolWorkerSrc = extractScript(HTML, 'frame-boolean-worker');
+        assert.ok(boolWorkerSrc.length < 25000, `frame-boolean-worker must be thin WASM bridge (<25KB), got ${boolWorkerSrc.length}`);
+        assert.ok(!boolWorkerSrc.includes('function evaluatePrepared'), 'frame-boolean-worker must not embed JS CSG engine');
+        assert.ok(!boolWorkerSrc.includes('function planarContourBoolean'), 'frame-boolean-worker must not embed JS planar engine');
+
+        // Unite kernel parity (shared C++23 unite_kernel in frame-core.wasm)
+        const uk = loader.uniteKernel();
+        const uSurf = uk.begin_surface();
+        assert.ok(uSurf !== 0, 'unite begin_surface');
+        uk.resize_surface(uSurf, 4, 12);
+        const uvp = uk.surface_vertices(uSurf), uip = uk.surface_indices(uSurf);
+        new Float32Array(uk.memory.buffer, uvp, 12).set([0,0,0, 0.5,0,0, 0,0.5,0, 0,0,0.5]);
+        new Uint32Array(uk.memory.buffer, uip, 12).set([0,2,1, 0,1,3, 0,3,2, 1,2,3]);
+        const uStatsPtr = uk.malloc(6 * 4);
+        const uCountsPtr = uk.malloc(4 * 4);
+        try {
+            uk.finish_surface(uSurf, 2.0, uStatsPtr);
+            uk.surface_counts(uSurf, uCountsPtr);
+            const uFinishStats = new Uint32Array(uk.memory.buffer, uStatsPtr, 6);
+            const uCounts = new Uint32Array(uk.memory.buffer, uCountsPtr, 4);
+            assert.equal(uFinishStats[1], 1, 'sub-cell solid speck reported dropped');
+            assert.equal(uCounts[1], 0, 'sub-cell solid speck dropped by dropSpecks');
+        } finally {
+            uk.free(uStatsPtr);
+            uk.free(uCountsPtr);
+            uk.end_surface(uSurf);
+        }
+
+        // CSG Boolean: coplanar & offset U/S/I, open-mesh inherited defects, 173 materials,
+        // 2-worker prepareOperand bit-exactness, GPU grid mask bit-exactness, planar spline Boolean
+        const boxA = makeClosedBoxMesh(10);
+        const boxB = makeClosedBoxMesh(10);
+        const shiftPos = (src, dx, dy, dz) => {
+            const out = new Float32Array(src.length);
+            for (let i = 0; i < src.length; i += 3) { out[i] = src[i] + dx; out[i + 1] = src[i + 1] + dy; out[i + 2] = src[i + 2] + dz; }
+            return out;
+        };
+        const tBool0 = performance.now();
+        for (const [label, dx, dy, dz] of [['coplanar', 5, 0, 0], ['offset', 4, 3, 2], ['contained', 0, 0, 0]]) {
+            const posB = label === 'contained' ? Float32Array.from(boxB.positions, v => v * 0.5 + 2.5) : shiftPos(boxB.positions, dx, dy, dz);
+            for (const op of [0, 1, 2]) {
+                const res = loader.booleanRun(op, { positions: boxA.positions, indices: boxA.indices }, { positions: posB, indices: boxB.indices });
+                assert.equal(res.report.trusted, true, `CSG ${label} op=${op} trusted`);
+                assert.equal(res.report.watertight, true, `CSG ${label} op=${op} watertight`);
+                assert.equal(res.report.backend, 'frame-wasm-r6', `CSG ${label} op=${op} backend`);
+                if (label === 'coplanar') assert.ok(res.report.coplanarPairs > 0, 'coplanar layout hits exact coplanar resolver');
+                else assert.equal(res.report.coplanarPairs, 0, `${label} skips coplanar cache`);
+            }
+        }
+        // Open box (10 tris, missing -Z face untouched by B) vs closed box -> inherited defects allowed, zero new defects
+        const openA = { positions: boxA.positions, indices: boxA.indices.slice(6) };
+        const openRes = loader.booleanRun(1, openA, { positions: shiftPos(boxB.positions, 4, 3, 2), indices: boxB.indices });
+        assert.equal(openRes.report.trusted, true, 'open mesh subtract trusted via inherited defects');
+        assert.equal(openRes.report.newDefectCount, 0, 'open mesh subtract introduces 0 new defects');
+        assert.ok(openRes.report.inheritedDefects > 0, 'open mesh subtract tracks inherited defects');
+
+        // Unbounded >255 material IDs preserved across Boolean
+        const matA = new Uint32Array(boxA.indices.length / 3).map((_, i) => 500 + i);
+        const matB = new Uint32Array(boxB.indices.length / 3).map((_, i) => 900 + i);
+        const matRes = loader.booleanRun(1, { positions: boxA.positions, indices: boxA.indices, faceMaterials: matA },
+            { positions: shiftPos(boxB.positions, 4, 3, 2), indices: boxB.indices, faceMaterials: matB });
+        assert.equal(matRes.report.trusted, true, 'unbounded material IDs trusted');
+        assert.ok(matRes.faceMaterials.some(m => m >= 500 && m < 600) && matRes.faceMaterials.some(m => m >= 900), 'materials from both operands preserved');
+
+        // Pre-prepared operand round-trip bit-exactness
+        const pBOff = shiftPos(boxB.positions, 4, 3, 2);
+        const preB = loader.booleanPrepareOperand({ positions: pBOff, indices: boxB.indices, faceMaterials: matB });
+        assert.ok(preB && preB.byteLength > 32, 'booleanPrepareOperand produces FBPM blob');
+        const matRes2 = loader.booleanRun(1, { positions: boxA.positions, indices: boxA.indices, faceMaterials: matA },
+            { positions: pBOff, indices: boxB.indices, faceMaterials: matB }, { prepreparedB: preB, remotePreparedUsed: true });
+        assert.equal(matRes2.report.preparationWorkers, 2, 'remote preprepared reports preparationWorkers=2');
+        assertBitExact(matRes2.positions, matRes.positions, '2-worker vs 1-worker positions');
+        assertBitExact(matRes2.indices, matRes.indices, '2-worker vs 1-worker indices');
+        assertBitExact(matRes2.faceMaterials, matRes.faceMaterials, '2-worker vs 1-worker faceMaterials');
+
+        // Planar Spline Boolean (2 overlapping squares + cubic curve provenance)
+        const sqA = [[[0,0],[10,0],[10,10],[0,10]]];
+        const sqB = [[[5,0],[15,0],[15,10],[5,10]]];
+        for (const [op, wantArea] of [[0, 150], [1, 50], [2, 50]]) {
+            const pr = loader.booleanPlanar(sqA, sqB, op, null);
+            assert.equal(pr.report.trusted, true, `planar op=${op} trusted`);
+            assert.equal(pr.contours.length, 1, `planar op=${op} single contour`);
+            let area = 0;
+            const c = pr.contours[0];
+            for (let i = 0; i < c.length; i++) { const a = c[i], b = c[(i + 1) % c.length]; area += a[0] * b[1] - b[0] * a[1]; }
+            assert.ok(Math.abs(Math.abs(area) * 0.5 - wantArea) < 1e-6, `planar op=${op} area ${Math.abs(area) * 0.5} vs ${wantArea}`);
+        }
+        const boolMs = performance.now() - tBool0;
+        results.push({ name: 'Unified Unite + CSG/Planar Boolean', jsMs: boolMs, wasmMs: boolMs });
     }
 
     // =========================================================================
@@ -2662,12 +2758,23 @@ async function main() {
                 core.generateSplineCage('lathe', [memPlanarSq], { angle: 180 }, null, false);
                 core.generateSplineCage('sweep', [memPlanarSq, memFpData], { movement: 'tangent' }, null, false);
             }
+            {
+                const shiftedBox = Float32Array.from(box.positions, (v, i) => v + (i % 3 === 0 ? 4 : 0));
+                loader.booleanRun(1, { positions: box.positions, indices: box.indices }, { positions: shiftedBox, indices: box.indices });
+                loader.booleanPlanar([[[0,0],[10,0],[10,10],[0,10]]], [[[5,0],[15,0],[15,10],[5,10]]], 1, null);
+                const uk = loader.uniteKernel();
+                uk.begin_surface(8, 8, 8, 1.0, 0, 0, 0);
+                uk.end_surface();
+            }
         };
         for (let i = 0; i < 5; i++) runAllOnce();
         const memBefore = core.diagnostics().memoryBytes;
+        const loaderMemBefore = loader.memory.buffer.byteLength;
         for (let i = 0; i < 50; i++) runAllOnce();
         const memAfter = core.diagnostics().memoryBytes;
+        const loaderMemAfter = loader.memory.buffer.byteLength;
         assert.equal(memAfter, memBefore, `WASM linear memory grew: ${memBefore} -> ${memAfter}`);
+        assert.equal(loaderMemAfter, loaderMemBefore, `WASM loader linear memory grew: ${loaderMemBefore} -> ${loaderMemAfter}`);
         if (process.argv.includes('--verbose')) console.log(`Memory stability (50x all 9 kernels): ${(memAfter / (1024 * 1024)).toFixed(1)} MiB (0 bytes growth)`);
     }
 

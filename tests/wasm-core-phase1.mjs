@@ -53,11 +53,11 @@ function makeSphereMesh(radius, rings = 20, segs = 32) {
     for (let r = 0; r <= rings; ++r) {
         const v = r / rings;
         const phi = v * Math.PI;
-        const y = Math.cos(phi) * radius;
-        const sr = Math.sin(phi) * radius;
+        const y = (r === 0) ? radius : (r === rings ? -radius : Math.cos(phi) * radius);
+        const sr = (r === 0 || r === rings) ? 0 : Math.sin(phi) * radius;
         for (let s = 0; s <= segs; ++s) {
             const u = s / segs;
-            const theta = u * Math.PI * 2;
+            const theta = (s === segs) ? 0 : u * Math.PI * 2;
             pos.push(Math.cos(theta) * sr, y, Math.sin(theta) * sr);
         }
     }

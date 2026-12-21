@@ -3,6 +3,7 @@
 #include <meshoptimizer.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <unordered_map>
 #include <vector>
@@ -265,14 +266,15 @@ void CanonicalMesh::computeCreaseNormals(std::span<const Vec2f> cornerUvs) {
                                            ? (1.0 - 1e-9)
                                            : std::cos((creaseDegD + 1e-5) * (kPiD / 180.0)));
 
-    // 1. Weld coincident 3D positions into logical vertex coordinates (exact index.html polygonCreaseData parity)
-    //    so UV-seam vertices share smooth groups across manifold edges while aliases keep distinct UVs.
-    struct QuantPosKey {
-        i64 x, y, z;
-        bool operator==(const QuantPosKey&) const = default;
+    // 1. Group exact coincident Float32 3D positions into logical vertex coordinates (exact index.html parity)
+    //    so UV-seam / crease aliases share smooth groups across manifold edges without ever welding distinct
+    //    micro-scale or Boolean seam vertices into non-manifold edges.
+    struct ExactPosKey {
+        u32 x, y, z;
+        bool operator==(const ExactPosKey&) const = default;
     };
-    struct QuantPosHash {
-        size_t operator()(const QuantPosKey& k) const noexcept {
+    struct ExactPosHash {
+        size_t operator()(const ExactPosKey& k) const noexcept {
             u64 h = 14695981039346656037ull;
             auto mix = [&](u64 v) { h ^= v; h *= 1099511628211ull; };
             mix(static_cast<u64>(k.x));
@@ -283,15 +285,15 @@ void CanonicalMesh::computeCreaseNormals(std::span<const Vec2f> cornerUvs) {
     };
     std::vector<u32> coords(origVCount, 0u);
     {
-        std::unordered_map<QuantPosKey, u32, QuantPosHash> coordMap;
+        std::unordered_map<ExactPosKey, u32, ExactPosHash> coordMap;
         coordMap.reserve(origVCount * 2u);
+        auto normBits = [](f32 c) noexcept -> u32 {
+            if (!std::isfinite(c)) return 0u;
+            return std::bit_cast<u32>(c == 0.0f ? 0.0f : c);
+        };
         for (size_t v = 0; v < origVCount; ++v) {
             const Vec3f& p = positions[v];
-            auto qCoord = [](f32 c) -> i64 {
-                const f64 d = std::isfinite(c) ? std::clamp(static_cast<f64>(c), -1e9, 1e9) : 0.0;
-                return static_cast<i64>(std::llround(d * 1e6));
-            };
-            const QuantPosKey key{qCoord(p.x), qCoord(p.y), qCoord(p.z)};
+            const ExactPosKey key{normBits(p.x), normBits(p.y), normBits(p.z)};
             auto [it, inserted] = coordMap.emplace(key, static_cast<u32>(coordMap.size()));
             coords[v] = it->second;
         }

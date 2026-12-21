@@ -10,6 +10,7 @@ import {physicalPixelNeighborhoods} from "./view-suite.js";
 import {surfaceDeviation} from "./boolean-unite-cpu.mjs";
 import {upperToolbarChecks} from "./file-io-browser.mjs";
 import {box, waitForSlice} from "../plugins/3d-printer/tests/slicer.mjs";
+import {loadFrameWasm} from "../native/wasm/frame_wasm_loader.mjs";
 
 // --- engineering-fixtures.mjs ---
 const {revolve, engineeringFixtures, binarySTL} = (() => {
@@ -127,7 +128,7 @@ const {booleanGpuGridChecks} = (() => {
       owner=owner?await call('scene.update',{id:owner.hash,params:{op}}):await call('scene.create',{type:'boolean',inputs:[a.hash,b.hash],params:{op}});
       const ms=performance.now()-started,report=owner.evaluation?.report;
       check(layout+' '+op+' '+(enabled?'GPU':'CPU')+' publishes within budget',!owner.buildError&&report?.trusted&&report.watertight&&ms<45000,{ms,error:owner.buildError,report:report?.postTransfer});
-      check('Selected '+(enabled===true?'hybrid':'CPU')+' backend',report.backend===(enabled===true?'webgpu-grid-cpu':'frame-js-r6'),report.backend);
+      check('Selected '+(enabled===true?'hybrid':'CPU')+' backend',report.backend===(enabled===true?'webgpu-grid-cpu':'frame-wasm-r6'),report.backend);
       if(layout==='coplanar')check('Coplanar patches enter the exact resolver',report.coplanarPairs>0,report.coplanarPairs);
       else check('Curved or contained operands skip the planar cache',report.coplanarPairs===0&&report.patchCacheMs===0,{pairs:report.coplanarPairs,ms:report.patchCacheMs});
       if(enabled===true&&layout==='contained')check('Containment survives an empty candidate set',report.gpuFilter.candidateTriangles===0,report.gpuFilter);
@@ -207,11 +208,11 @@ const {booleanIsoparmsChecks} = await (async () => {
   check(label+' draws all four cyan outline strokes',visible.every(Boolean),visible);
  };
  try{
-  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),context={performance,self:{postMessage(){}}};vm.createContext(context);vm.runInContext(html.match(/<script id="frame-boolean-worker" type="text\/plain">([\s\S]*?)<\/script>/)[1],context);
+  const wasm=await loadFrameWasm(await readFile(new URL('../wasm/frame-core.wasm',import.meta.url)));
   for(const scale of [1,1e-8]){
-   const p=Float32Array.from([0,0,0,2,0,0,4,0,0,0,2,0,2,2,0,4,2,0],v=>v*scale),ix=new Uint32Array([0,1,4,0,4,3,1,2,5,1,5,4]),guides=Float32Array.from([0,0,0,4,0,0],v=>v*scale),seam=Float32Array.from([2,0,0,2,2,0],v=>v*scale),result=context.booleanDisplayEdges(p,ix,guides,new Uint32Array([0,2]),seam,new Uint32Array([0,1])),keys=Array.from({length:result.length/2},(_,i)=>[result[i*2],result[i*2+1]].sort().join(':')).sort();
+   const p=Float32Array.from([0,0,0,2,0,0,4,0,0,0,2,0,2,2,0,4,2,0],v=>v*scale),ix=new Uint32Array([0,1,4,0,4,3,1,2,5,1,5,4]),guides=Float32Array.from([0,0,0,4,0,0],v=>v*scale),seam=Float32Array.from([2,0,0,2,2,0],v=>v*scale),result=wasm.booleanDisplayEdges(p,ix,guides,new Uint32Array([0,2]),seam,new Uint32Array([0,1])),keys=Array.from({length:result.length/2},(_,i)=>[result[i*2],result[i*2+1]].sort().join(':')).sort();
    check('Worker retains split source/seam edges at scale '+scale,JSON.stringify(keys)===JSON.stringify(['0:1','1:2','1:4']),keys);
-   const away=Float32Array.from(guides,(v,i)=>i%3===2?scale*1e-4:v),negative=context.booleanDisplayEdges(p,ix,away,new Uint32Array([0,2]),new Float32Array(0),new Uint32Array(0));check('Worker rejects a separate nearby guide at scale '+scale,negative.length===0,Array.from(negative));
+   const away=Float32Array.from(guides,(v,i)=>i%3===2?scale*1e-4:v),negative=wasm.booleanDisplayEdges(p,ix,away,new Uint32Array([0,2]),new Float32Array(0),new Uint32Array(0));check('Worker rejects a separate nearby guide at scale '+scale,negative.length===0,Array.from(negative));
   }
   const adapter=await page.evaluate(()=>{const a=frameEngine.renderer.device.adapterInfo;return {vendor:a.vendor,architecture:a.architecture,isFallbackAdapter:a.isFallbackAdapter,dpr:devicePixelRatio};});check('Uses hardware WebGPU at requested DPR',adapter.isFallbackAdapter===false&&!/swiftshader|llvmpipe|software/i.test(JSON.stringify(adapter))&&adapter.dpr===Number(process.env.FRAME_DPR||1),adapter);
   let inner;
@@ -513,10 +514,9 @@ function audit(mesh){
   return volume;
 }
 async function nativeFit(){
-  const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
-  const bytes=Buffer.from(html.match(/<script id="frame-unite-wasm"[^>]*>([^<]+)/)[1],'base64');
-  const {instance}=await WebAssembly.instantiate(bytes,{env:{emscripten_notify_memory_growth(){}},wasi_snapshot_preview1:{fd_write:()=>8,fd_seek:()=>8,fd_close:()=>8}});
-  const api=instance.exports;api._initialize();
+  const {loadFrameWasm}=await import('../native/wasm/frame_wasm_loader.mjs');
+  const wasm=await loadFrameWasm(await readFile(new URL('../wasm/frame-core.wasm',import.meta.url)));
+  const api=wasm.uniteKernel();
   return (input,pitch,optimize)=>{
     const s=api.begin_surface(),ptr=api.malloc(24);
     try{
@@ -933,17 +933,24 @@ async function surfaceControls(page,call){
     box([2.1,2.1,2.1],[2.3,2.3,2.3]),box([12,0,0],[12.6,.6,.6]),inverted(box([12.1,.1,.1],[12.4,.4,.4])),
     box([16,0,0],[17,.5,.5]),box([19,0,0],[22,.1,.1])]);
   const filtered=await page.evaluate(async({vertices,indices})=>{
-    const module=Uint8Array.from(atob(document.getElementById('frame-unite-wasm').textContent.trim()),x=>x.charCodeAt(0));
-    const {instance}=await WebAssembly.instantiate(module,{env:{emscripten_notify_memory_growth(){}},wasi_snapshot_preview1:{fd_close:()=>8,fd_seek:()=>8,fd_write:()=>8}});
-    const api=instance.exports;api._initialize();const mesh=api.begin_surface(),ptr=api.malloc(32);
+    await frameWasm.ready;
+    const mod=frameWasm.compiledModule();
+    let memRef=null;
+    const {exports:ex}=new WebAssembly.Instance(mod,{env:{emscripten_notify_memory_growth(){}},wasi_snapshot_preview1:{
+      fd_close:()=>0,fd_write:(_f,_i,_l,nw)=>{if(memRef&&nw)new DataView(memRef.buffer).setUint32(nw,0,true);return 0;},
+      fd_seek:()=>0,fd_read:()=>0,environ_sizes_get:(cp,bp)=>{if(memRef){const d=new DataView(memRef.buffer);d.setUint32(cp,0,true);d.setUint32(bp,0,true);}return 0;},
+      environ_get:()=>0,proc_exit:c=>{throw Error('WASM exit '+c);},clock_time_get:()=>0
+    }});
+    memRef=ex.memory;ex._initialize?.();
+    const mesh=ex.frame_wasm_unite_begin_surface(),ptr=ex.frame_wasm_alloc(32);
     try{
-      api.resize_surface(mesh,vertices.length/3,indices.length);
-      new Float32Array(api.memory.buffer,api.surface_vertices(mesh),vertices.length).set(vertices);
-      new Uint32Array(api.memory.buffer,api.surface_indices(mesh),indices.length).set(indices);
-      api.finish_surface(mesh,1,ptr);api.surface_counts(mesh,ptr+16);
-      const stats=new Uint32Array(api.memory.buffer,ptr,8);
+      ex.frame_wasm_unite_resize_surface(mesh,vertices.length/3,indices.length);
+      new Float32Array(ex.memory.buffer,ex.frame_wasm_unite_surface_vertices(mesh),vertices.length).set(vertices);
+      new Uint32Array(ex.memory.buffer,ex.frame_wasm_unite_surface_indices(mesh),indices.length).set(indices);
+      ex.frame_wasm_unite_finish_surface(mesh,1,ptr);ex.frame_wasm_unite_surface_counts(mesh,ptr+16);
+      const stats=new Uint32Array(ex.memory.buffer,ptr,8);
       return {input:stats[0],discarded:stats[1],result:stats[5]/3};
-    }finally{api.free(ptr);api.end_surface(mesh);}
+    }finally{ex.frame_wasm_free(ptr);ex.frame_wasm_unite_end_surface(mesh);}
   },boundary);
   assert.deepEqual(filtered,{input:84,discarded:2,result:48});
   await call('scene.new');

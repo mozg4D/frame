@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {readFile} from "node:fs/promises";
 import {fileURLToPath} from "node:url";
 import {extractFunction} from "./source-extract.mjs";
+import {loadFrameWasm} from "../native/wasm/frame_wasm_loader.mjs";
 
 // --- unite-deviation.mjs ---
 const {surfaceDeviation} = (() => {
@@ -85,14 +86,12 @@ export {surfaceDeviation};
 const {booleanKernelChecks} = await (async () => {
   const _logs = [], console = createCapturedConsole(_logs);
   async function booleanKernelChecks(){
-  const html=await readFile(new URL('../index.html',import.meta.url),'utf8');
-  const body=html.match(/<script id="frame-boolean-worker" type="text\/plain">([\s\S]*?)<\/script>/)[1];
-  const worker=new Function('self',body+'\nreturn {booleanFloatMeshCheck,prepareMeshFlat,buildFaceTopo,edgeNeighbor,booleanRayTree,booleanRayLeaves,triangulatePSLGCore};')({});
+  const wasm=await loadFrameWasm(await readFile(new URL('../wasm/frame-core.wasm',import.meta.url)));
   const checks=[];
   function check(name,run){run();checks.push({name,pass:true});}
   const pos=Float32Array.of(0,0,0,2,0,0,0,2,0,0,0,2);
   const faces=[0,2,1,0,1,3,1,2,3,2,0,3];
-  const validate=(p,ix,closed=true)=>worker.booleanFloatMeshCheck(p,Uint32Array.from(ix),closed);
+  const validate=(p,ix,closed=true)=>wasm.booleanFloatCheck(p,Uint32Array.from(ix),closed);
 
   check('Exact Float32 validation rejects invalid positions, triangles and edge winding',()=>{
     for(const point of [[-0,0,0],[NaN,0,0],[0,Infinity,0]])
@@ -124,40 +123,46 @@ const {booleanKernelChecks} = await (async () => {
 
   check('Repaired winding and nonmanifold input keep stable edge IDs and face neighbors',()=>{
     function verify(p,ix){
-      const {mesh,stats}=worker.prepareMeshFlat(p,Uint32Array.from(ix)),edges=new Map();
-      const offset=31,top=worker.buildFaceTopo(mesh,offset);
-      for(let i=0;i<mesh.triV.length;i++){
-        const a=mesh.triV[i],b=mesh.triV[i-i%3+(i+1)%3],key=[Math.min(a,b),Math.max(a,b)].join(',');
+      const offset=31,base=wasm.booleanTopoCheck(p,Uint32Array.from(ix),offset,[]);
+      const edges=new Map(),queries=[],expected=[];
+      for(let i=0;i<base.triV.length;i++){
+        const a=base.triV[i],b=base.triV[i-i%3+(i+1)%3],key=[Math.min(a,b),Math.max(a,b)].join(',');
         if(!edges.has(key))edges.set(key,{id:edges.size,incidents:[]});
-        assert.equal(mesh.triE[i],edges.get(key).id);
+        assert.equal(base.triE[i],edges.get(key).id);
         edges.get(key).incidents.push({a,b,face:Math.floor(i/3)});
       }
       for(const {incidents} of edges.values())for(const [j,{a,b,face}] of incidents.entries()){
         const neighbor=j<2?incidents[1-j]?.face:-1;
-        assert.equal(worker.edgeNeighbor(top,offset+b,offset+a,face),neighbor??-1);
+        queries.push([offset+b,offset+a,face]);
+        expected.push(neighbor??-1);
       }
-      return stats;
+      const checked=wasm.booleanTopoCheck(p,Uint32Array.from(ix),offset,queries);
+      for(let i=0;i<expected.length;i++)assert.equal(checked.answers[i],expected[i]);
+      return checked.stats;
     }
     assert.ok(verify(pos,[0,1,2,...faces.slice(3)]).windingRepairs>0);
     assert.equal(verify(Float32Array.of(...pos,0,3,4),[...faces,0,1,4]).nonManifoldEdges,1);
   });
 
   check('A classification ray partitions only the branches it reaches',()=>{
-    const pos=[],ids=[];
-    for(let i=0;i<192;i++){pos.push(i,0,0,i+.5,1,0,i,0,1);ids.push(i*3,i*3+1,i*3+2);}
-    const tree=worker.booleanRayTree({triCount:192,pos:Float64Array.from(pos),triV:Uint32Array.from(ids)});
-    assert.equal(tree.nodes.length,1);
-    assert.equal([...worker.booleanRayLeaves(tree,-1,-1,-1,-1,-1,-1)].length,0);
-    assert.equal(tree.nodes.length,1);
-    assert.ok([...worker.booleanRayLeaves(tree,.05,-1,.1,1e-8,1,1e-8)].length);
-    assert.ok(tree.nodes.length>1&&tree.nodes.length<15);
+    const rpos=[],ids=[];
+    for(let i=0;i<192;i++){rpos.push(i,0,0,i+.5,1,0,i,0,1);ids.push(i*3,i*3+1,i*3+2);}
+    const checked=wasm.booleanRayLeavesCheck(Float64Array.from(rpos),Uint32Array.from(ids),[
+      [-1,-1,-1,-1,-1,-1],
+      [.05,-1,.1,1e-8,1,1e-8]
+    ]);
+    assert.equal(checked.initialNodes,1);
+    assert.equal(checked.results[0].leaves.length,0);
+    assert.equal(checked.results[0].afterNodes,1);
+    assert.ok(checked.results[1].leaves.length>0);
+    assert.ok(checked.results[1].afterNodes>1&&checked.results[1].afterNodes<15);
   });
 
   check('Constrained flips preserve triangle order and reject crossing constraints',()=>{
     const points=[[0,0],[4,0],[4,3],[0,3],[2,0],[.8,1.6],[3.2,.7],[2.9,2.4],[1,2.6]].map(([x,y])=>({x,y}));
     const outer=[0,4,1,2,3],seg=[[5,2],[5,6],[5,7],[5,4],[6,1]];
-    assert.deepEqual(worker.triangulatePSLGCore(points,outer,seg),{ok:true,tris:[[0,4,5],[1,2,6],[4,1,6],[5,8,3],[3,0,5],[2,3,8],[6,5,4],[5,6,7],[6,2,7],[5,7,2],[2,8,5]]});
-    assert.equal(worker.triangulatePSLGCore(points.slice(0,4),[0,1,2,3],[[0,2],[1,3]]).ok,false);
+    assert.deepEqual(wasm.booleanTriangulatePslg(points,outer,seg),{ok:true,tris:[[0,4,5],[1,2,6],[4,1,6],[5,8,3],[3,0,5],[2,3,8],[6,5,4],[5,6,7],[6,2,7],[5,7,2],[2,8,5]]});
+    assert.equal(wasm.booleanTriangulatePslg(points.slice(0,4),[0,1,2,3],[[0,2],[1,3]]).ok,false);
   });
   return {pass:true,checks};
 }

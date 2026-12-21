@@ -135,6 +135,26 @@ set(GEOM_EXPORTS
     _frame_wasm_plant_web_header
     _frame_wasm_plant_web_free
     _frame_wasm_plant_bark_pixels
+    _frame_wasm_unite_prepare
+    _frame_wasm_unite_begin_surface
+    _frame_wasm_unite_end_surface
+    _frame_wasm_unite_surface_counts
+    _frame_wasm_unite_perimeter_counts
+    _frame_wasm_unite_surface_vertices
+    _frame_wasm_unite_surface_indices
+    _frame_wasm_unite_resize_surface
+    _frame_wasm_unite_finish_surface
+    _frame_wasm_unite_contour_slab
+    _frame_wasm_unite_begin_volume
+    _frame_wasm_unite_end_volume
+    _frame_wasm_unite_volume_slab
+    _frame_wasm_unite_begin_filter
+    _frame_wasm_unite_filter_tile
+    _frame_wasm_unite_accept_filter_tile
+    _frame_wasm_unite_finish_filter
+    _frame_wasm_unite_volume_bytes
+    _frame_wasm_unite_contour_volume
+    _frame_wasm_unite_refine_contour
 )
 add_executable(frame_geometry_wasm
     wasm_geometry_api.cpp
@@ -225,13 +245,28 @@ set(CORE_IO_EXPORTS
     _frame_wasm_spline_generate
     _frame_wasm_extrusion_reuse
     _frame_wasm_extrusion_plan_free
+    _frame_wasm_boolean_prepare_operand
+    _frame_wasm_boolean_begin
+    _frame_wasm_boolean_session_header
+    _frame_wasm_boolean_session_free
+    _frame_wasm_boolean_finish
+    _frame_wasm_boolean_result_header
+    _frame_wasm_boolean_result_free
+    _frame_wasm_boolean_planar
+    _frame_wasm_boolean_float_check
+    _frame_wasm_boolean_display_edges
+    _frame_wasm_boolean_triangulate_pslg
+    _frame_wasm_boolean_ray_vote_batch
+    _frame_wasm_boolean_ray_leaves_check
+    _frame_wasm_boolean_topo_check
 )
 add_executable(frame_core_io_wasm
     wasm_geometry_api.cpp
     wasm_core_io_api.cpp
     wasm_web_accel_api.cpp
+    wasm_boolean_api.cpp
 )
-set_source_files_properties(wasm_web_accel_api.cpp PROPERTIES COMPILE_OPTIONS "-O3")
+set_source_files_properties(wasm_web_accel_api.cpp wasm_boolean_api.cpp PROPERTIES COMPILE_OPTIONS "-O3")
 target_include_directories(frame_core_io_wasm PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(frame_core_io_wasm PRIVATE frame_io)
 frame_configure_standalone_wasm(frame_core_io_wasm "${CORE_IO_EXPORTS}")

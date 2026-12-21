@@ -8,6 +8,7 @@ import {authoringStampFixture} from "./plugins-core-cpu.mjs";
 import {html} from "./scene-data-runtime.mjs";
 import {extractBetween, extractFunction, extractScript, extractStatement, findCode, hasCode, replaceCode, countCode} from "./source-extract.mjs";
 import {performance as _imp1_performance} from "node:perf_hooks";
+import {loadFrameWasm} from "../native/wasm/frame_wasm_loader.mjs";
 
 // --- animation-transaction.mjs ---
 const {animationTransactionFixture, animationTransactionChecks} = await (async () => {
@@ -82,26 +83,37 @@ async function animationTransactionChecks(){
  await check('Snapshot failure never starts mutation and never leaks a busy barrier',()=>{const e=animationTransactionFixture();let ran=false;const err=Error('snapshot');e.snapshot=()=>{throw err;};assert.throws(()=>e.frameAnimationTransaction([],()=>ran=true),x=>x===err);assert.equal(ran,false);assert.equal(e.frameUITransaction,0);assert.equal(e.frameAnimationRevision,0);});
  await check('Normal attribute Set key remains functional and has one exact Undo/Redo',async()=>{const e=animationTransactionFixture();e.timelineFrame=7;const before=e.tracks();await e.frameAddAttributeKeys([{h:'a',path:'position',axes:[1]}]);const after=e.tracks();assert.ok(e.frameGetTrack('a','position').keys.has(7));assert.equal(e.undoStack.length,1);await e.frameUndoUI(true);assert.equal(e.tracks(),before);await e.frameUndoUI(false);assert.equal(e.tracks(),after);});
  await check('Delete key and Remove animation share atomic history without a second scene model',async()=>{for(const remove of [false,true]){const e=animationTransactionFixture(),before=e.tracks();e.timelineFrame=20;(remove?e.frameRemoveAttributeAnimation:e.frameDeleteAttributeKeys)([{h:'a',path:'position'}]);assert.equal(e.undoStack.length,1);assert.ok(remove?!e.frameGetTrack('a','position'):!e.frameGetTrack('a','position').keys.has(20));const after=e.tracks();await e.frameUndoUI(true);assert.equal(e.tracks(),before);await e.frameUndoUI(false);assert.equal(e.tracks(),after);}});
- await check('Embedded Boolean worker visits contiguous face ranges and matches exhaustive votes across BVH leaves',()=>{
-  const body=extractScript(html,'frame-boolean-worker');
-  const context={console,performance,self:{postMessage:()=>{}}};vm.createContext(context);vm.runInContext(body,context);
-  const code=extractFunction(body,'rayVote'),first=findCode(code,'const tree='),inner=first?findCode(code,'let o = t * 3',first.end):null;
-  assert(first&&inner);
-  const exhaustive=Function('return ('+code.slice(0,first.start)+'for(let t=0;t<M.triCount;t++){'+code.slice(inner.start)+')')();
+ await check('Unified WASM Boolean kernel visits contiguous face ranges and matches exhaustive votes across BVH leaves',async()=>{
+  const wasm=await loadFrameWasm(await readFile(new URL('../wasm/frame-core.wasm',import.meta.url)));
+  function exhaustive(M,ox,oy,oz,dx,dy,dz){
+   const dl=Math.hypot(dx,dy,dz);dx/=Math.max(dl,1e-30);dy/=Math.max(dl,1e-30);dz/=Math.max(dl,1e-30);
+   let hits=0;const eps=1e-11,tv=M.triV,p=M.pos;
+   for(let t=0;t<M.triCount;t++){
+    const o=t*3,ia=tv[o]*3,ib=tv[o+1]*3,ic=tv[o+2]*3,ax=p[ia],ay=p[ia+1],az=p[ia+2];
+    const e1x=p[ib]-ax,e1y=p[ib+1]-ay,e1z=p[ib+2]-az,e2x=p[ic]-ax,e2y=p[ic+1]-ay,e2z=p[ic+2]-az;
+    const px=dy*e2z-dz*e2y,py=dz*e2x-dx*e2z,pz=dx*e2y-dy*e2x,det=e1x*px+e1y*py+e1z*pz;
+    if(Math.abs(det)<1e-14)continue;
+    const inv=1/det,sx=ox-ax,sy=oy-ay,sz=oz-az,u=(sx*px+sy*py+sz*pz)*inv;
+    if(u<-eps||u>1+eps)continue;
+    const qx=sy*e1z-sz*e1y,qy=sz*e1x-sx*e1z,qz=sx*e1y-sy*e1x,v=(dx*qx+dy*qy+dz*qz)*inv;
+    if(!(v<-eps||u+v>1+eps||(e2x*qx+e2y*qy+e2z*qz)*inv<=1e-10)){if(u<eps||v<eps||1-u-v<eps)return -1;hits++;}
+   }
+   return hits&1;
+  }
+  const rays=[[-1,0,0,1,0,0],[-1,.2,.2,1,0,0],[0,0,0,-1,-1,-1],...Array.from({length:80},(_,i)=>[-2,i%9+.125,i%15+.25,1,(i%7-3)*.1,(i%11-5)*.01])];
   for(const count of [1,65,2047,2048,4099]){
    const pos=new Float64Array(count*9),triV=Uint32Array.from({length:count*3},(_,i)=>i);
    for(let i=0;i<count;i++){
     const x=i%11,y=i%7,z=i%13;pos.set([x,y,z,x,y+.75,z,x,y,z+.875],i*9);
    }
    const model={triCount:count,pos,triV};
-   for(const ray of [[-1,0,0,1,0,0],[-1,.2,.2,1,0,0],[0,0,0,-1,-1,-1],...Array.from({length:80},(_,i)=>[-2,i%9+.125,i%15+.25,1,(i%7-3)*.1,(i%11-5)*.01])]){
-    assert.equal(context.rayVote(model,...ray),exhaustive(model,...ray));
-   }
+   const res=wasm.booleanRayVoteBatch(pos,triV,rays);
+   for(let r=0;r<rays.length;r++)assert.equal(res.votes[r],exhaustive(model,...rays[r]));
    if(count>=2048){
-    assert(model.rayTree.nodes.length>1);
-    const leaves=[...context.booleanRayLeaves(model.rayTree,-1,.2,.2,1,.001,.001)];
-    assert(leaves.length>0);for(const leaf of leaves)assert(leaf.end>leaf.start&&leaf.end-leaf.start<=24);
-   }else assert.equal(model.rayTree,undefined);
+    assert(res.nodeCount>1);
+    assert(res.leaves.length>0);
+    for(const leaf of res.leaves)assert(leaf.end>leaf.start&&leaf.end-leaf.start<=24);
+   }else assert.equal(res.nodeCount,0);
   }
  });
  await check('Motion renderer already observes the shared revision and native track, no replacement helper',()=>{assert.ok(!html.includes('frameSyncMotionPath'));const draw=part(html,'function drawMotionPaths(){','function animationFinish(');assert.ok(hasCode(draw,'frameAnimationRevision'));assert.ok(hasCode(draw,'motionTrack(n)'));assert.ok(hasCode(part(html,'function animationFinish('),'draw(true)'));});
