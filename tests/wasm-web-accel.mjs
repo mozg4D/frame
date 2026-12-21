@@ -3241,6 +3241,141 @@ async function main() {
             const dt5b = performance.now() - t5b;
             results.push({ name: 'Phase 5b-1 SVG/3MF/DXF (all fixtures)', jsMs: dt5b, wasmMs: dt5b });
         }
+
+        // =========================================================================
+        // 31. Phase 5b-2: Unified C++23 STEP & glTF/GLB (all fixtures + hygiene)
+        // =========================================================================
+        let memStepBuf = null, memGltfBuf = null;
+        {
+            const t5b2 = performance.now();
+            // Source hygiene: retired JS STEP & glTF decoders and JS Blob worker fallback are gone from index.html
+            for (const sym of [
+                'function parseSTEP(',
+                'const stepMode = parser === parseSTEP',
+                "'KHR_materials_pbrSpecularGlossiness'",
+            ]) {
+                assert.ok(!HTML.includes(sym), `Retired Phase 5b-2 symbol ${sym} must not remain in index.html`);
+            }
+
+            // 1. All STEP fixtures (10+ valid OCCT/CAD + atomic rejects)
+            const stepDir = path.join(ROOT, 'tests/scenes/step');
+            const stepSources = JSON.parse(fs.readFileSync(path.join(stepDir, 'sources.json'), 'utf8'));
+            const stepRef = JSON.parse(fs.readFileSync(path.join(stepDir, 'reference.json'), 'utf8'));
+            for (const f of stepSources) {
+                const buf = fs.readFileSync(path.join(stepDir, f.name));
+                if (f.expected === 'reject') {
+                    assert.throws(() => core.parseStep(buf), /STEP:.*(?:compact|mapped assemblies|transformed assemblies)/, `STEP ${f.name} must reject`);
+                    continue;
+                }
+                if (!memStepBuf) memStepBuf = buf;
+                const wc = core.parseStep(buf);
+                const wl = loader.parseStep(buf);
+                assert.ok(wc.parts.length > 0, `STEP ${f.name} produces parts`);
+                assert.equal(wl.parts.length, wc.parts.length, `STEP ${f.name} part count loader vs core`);
+                for (let pi = 0; pi < wc.parts.length; pi++) {
+                    assertBitExact(wl.parts[pi].raw.vertices, wc.parts[pi].raw.vertices, `STEP ${f.name} part[${pi}] verts`);
+                    assertBitExact(wl.parts[pi].raw.indices, wc.parts[pi].raw.indices, `STEP ${f.name} part[${pi}] idx`);
+                }
+                const ref = stepRef.find(r => r.name === f.name);
+                if (ref) {
+                    const mn = [Infinity, Infinity, Infinity], mx = [-Infinity, -Infinity, -Infinity];
+                    for (const p of wc.parts) {
+                        const v = p.raw.vertices;
+                        for (let i = 0; i < v.length; i += 3) {
+                            for (let k = 0; k < 3; k++) { mn[k] = Math.min(mn[k], v[i + k]); mx[k] = Math.max(mx[k], v[i + k]); }
+                        }
+                    }
+                    for (let k = 0; k < 3; k++) {
+                        assert.ok(Math.abs(mn[k] - ref.bounds.min[k]) < 0.04, `STEP ${f.name} min[${k}] ${mn[k]} vs ${ref.bounds.min[k]}`);
+                        assert.ok(Math.abs(mx[k] - ref.bounds.max[k]) < 0.04, `STEP ${f.name} max[${k}] ${mx[k]} vs ${ref.bounds.max[k]}`);
+                    }
+                }
+            }
+            const washerStp = core.parseStep(fs.readFileSync(path.join(stepDir, 'washer.step')));
+            assert.equal(washerStp.parts.length, 1, 'STEP washer.step 1 part');
+            const mixedStp = core.parseStep(fs.readFileSync(path.join(stepDir, 'mixed.step')));
+            assert.equal(mixedStp.parts.length, 2, 'STEP mixed.step 2 parts');
+            assert.throws(() => core.parseStep(fs.readFileSync(path.join(stepDir, 'interior-bulge.step'))), /surface interior/, 'STEP interior-bulge rejects');
+
+            // 2. glTF / GLB fixtures (DamagedHelmet external resources + material-selects + extensions/instancing/skeleton)
+            const helmetDir = path.join(ROOT, 'tests/scenes/DamagedHelmet');
+            const helmetJson = fs.readFileSync(path.join(helmetDir, 'DamagedHelmet.gltf'));
+            const helmetDoc = JSON.parse(helmetJson.toString('utf8'));
+            const helmetUris = new Set([
+                ...(helmetDoc.buffers || []).map(b => b.uri).filter(u => u && !u.startsWith('data:')),
+                ...(helmetDoc.images || []).map(im => im.uri).filter(u => u && !u.startsWith('data:')),
+            ]);
+            const helmetExt = [...helmetUris].map(uri => ({ uri, missing: false, bytes: fs.readFileSync(path.join(helmetDir, uri)) }));
+            const helmetC = core.decodeGltf(helmetJson, helmetExt, { units: 1000 });
+            const helmetL = loader.decodeGltf(helmetJson, helmetExt, { units: 1000 });
+            assert.equal(helmetC.meshes.length, 1, 'DamagedHelmet 1 mesh');
+            assert.equal(helmetC.materials.length, 1, 'DamagedHelmet 1 material');
+            assert.equal(helmetC.materials[0].emm, 0, 'DamagedHelmet separates emissive map from scalar emm');
+            assert.ok(helmetC.materials[0].image !== undefined && helmetC.materials[0].emissionImage !== undefined && helmetC.materials[0].metalRoughImage !== undefined,
+                'DamagedHelmet resolves color/emissive/metalRough images');
+            assert.equal(helmetC.images.filter(Boolean).length, 5, 'DamagedHelmet loads all 5 external images');
+            assertBitExact(helmetL.meshes[0].vertices, helmetC.meshes[0].vertices, 'DamagedHelmet verts loader vs core');
+            assertBitExact(helmetL.meshes[0].indices, helmetC.meshes[0].indices, 'DamagedHelmet idx loader vs core');
+            assertBitExact(helmetL.meshes[0].uv, helmetC.meshes[0].uv, 'DamagedHelmet uv loader vs core');
+
+            memGltfBuf = fs.readFileSync(path.join(ROOT, 'tests/scenes/material-selects.gltf'));
+            const matSel = core.decodeGltf(memGltfBuf, null, { units: 1000 });
+            assert.ok(matSel.meshes.length === 1 && matSel.materials.length >= 1, 'material-selects.gltf decoded');
+
+            // Synthetic glTF: EXT_mesh_gpu_instancing + KHR_materials_pbrSpecularGlossiness + KHR_texture_transform + JOINTS_0/WEIGHTS_0 + skeleton
+            const binParts = new ArrayBuffer(120);
+            const dvS = new DataView(binParts);
+            // 0..35: 3 VEC3 positions (0,0,0), (1,0,0), (0,1,0)
+            [0,0,0, 1,0,0, 0,1,0].forEach((v, i) => dvS.setFloat32(i * 4, v, true));
+            // 36..59: 3 VEC2 UVs
+            [0,0, 1,0, 0,1].forEach((v, i) => dvS.setFloat32(36 + i * 4, v, true));
+            // 60..83: 2 VEC3 instance translations
+            [1,0,0, 2,0,0].forEach((v, i) => dvS.setFloat32(60 + i * 4, v, true));
+            // 84..95: 3 VEC4 uint8 JOINTS_0
+            for (let i = 0; i < 12; i++) dvS.setUint8(84 + i, i % 4 === 0 ? 0 : 0);
+            // 96..119: not enough for 3x16=48, use separate skin buffer below
+            const skinWeightsBuf = new Float32Array([1,0,0,0, 1,0,0,0, 1,0,0,0]);
+            const png1x1 = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
+            const synDoc = {
+                asset: { version: '2.0' },
+                extensionsUsed: ['EXT_mesh_gpu_instancing', 'KHR_materials_pbrSpecularGlossiness', 'KHR_texture_transform'],
+                scene: 0, scenes: [{ nodes: [0] }],
+                nodes: [{ name: 'InstRoot', mesh: 0, skin: 0, extensions: { EXT_mesh_gpu_instancing: { attributes: { TRANSLATION: 2 } } } }],
+                skins: [{ name: 'Arm', joints: [0] }],
+                meshes: [{ primitives: [{ attributes: { POSITION: 0, TEXCOORD_0: 1, JOINTS_0: 3, WEIGHTS_0: 4 }, material: 0 }] }],
+                materials: [{ name: 'SG', extensions: { KHR_materials_pbrSpecularGlossiness: { diffuseFactor: [1, 0, 0, 1], glossinessFactor: 0.25, diffuseTexture: { index: 0, extensions: { KHR_texture_transform: { offset: [0.5, 0.25], scale: [2, 2] } } } } } }],
+                textures: [{ source: 0 }],
+                images: [{ uri: 'data:image/png;base64,' + png1x1.toString('base64') }],
+                buffers: [
+                    { byteLength: 96, uri: 'data:application/octet-stream;base64,' + Buffer.from(binParts, 0, 96).toString('base64') },
+                    { byteLength: 48, uri: 'data:application/octet-stream;base64,' + Buffer.from(skinWeightsBuf.buffer).toString('base64') },
+                ],
+                bufferViews: [
+                    { buffer: 0, byteOffset: 0, byteLength: 36 },
+                    { buffer: 0, byteOffset: 36, byteLength: 24 },
+                    { buffer: 0, byteOffset: 60, byteLength: 24 },
+                    { buffer: 0, byteOffset: 84, byteLength: 12 },
+                    { buffer: 1, byteOffset: 0, byteLength: 48 },
+                ],
+                accessors: [
+                    { bufferView: 0, componentType: 5126, count: 3, type: 'VEC3' },
+                    { bufferView: 1, componentType: 5126, count: 3, type: 'VEC2' },
+                    { bufferView: 2, componentType: 5126, count: 2, type: 'VEC3' },
+                    { bufferView: 3, componentType: 5121, count: 3, type: 'VEC4' },
+                    { bufferView: 4, componentType: 5126, count: 3, type: 'VEC4' },
+                ],
+            };
+            const synRes = core.decodeGltf(Buffer.from(JSON.stringify(synDoc)), null, { units: 1000 });
+            assert.equal(synRes.objects.length, 3, 'EXT_mesh_gpu_instancing creates parent + 2 instances');
+            assert.equal(synRes.objects[1].matrix[9], 1000, 'Instance 1 tx = 1000 mm');
+            assert.equal(synRes.objects[2].matrix[9], 2000, 'Instance 2 tx = 2000 mm');
+            assert.ok(Math.abs(synRes.materials[0].rough - 75) < 1e-6 && synRes.materials[0].metal === 0, 'KHR_materials_pbrSpecularGlossiness rough=75 metal=0');
+            assert.ok(Math.abs(synRes.meshes[0].uv[0] - 0.5) < 1e-5 && Math.abs(synRes.meshes[0].uv[1] - 0.25) < 1e-5 && Math.abs(synRes.meshes[0].uv[2] - 2.5) < 1e-5, 'KHR_texture_transform applied to UV');
+            assert.ok(synRes.meshes[0].skinning && synRes.skeletonData?.skins.length === 1, 'JOINTS_0/WEIGHTS_0 + skeletonData decoded');
+
+            const dt5b2 = performance.now() - t5b2;
+            results.push({ name: 'Phase 5b-2 STEP & glTF/GLB (all fixtures)', jsMs: dt5b2, wasmMs: dt5b2 });
+        }
         const runAllOnce = () => {
             core.buildChildPairBLAS(box.positions, [packed], [box.indices], [0], [box.indices.length]);
             core.buildTLAS(Float32Array.of(0, 1), Float32Array.of(0, 1), Float32Array.of(0, 1), Float32Array.of(1, 2), Float32Array.of(1, 2), Float32Array.of(1, 2), 2);
@@ -3362,6 +3497,8 @@ async function main() {
                 core.decodeSvg(memSvgBuf, 'mem.svg');
                 core.decode3mf(mem3mfBuf);
                 core.parseDxf(memDxfBuf);
+                core.parseStep(memStepBuf);
+                core.decodeGltf(memGltfBuf, null, { units: 1000 });
             }
         };
         for (let i = 0; i < 5; i++) runAllOnce();

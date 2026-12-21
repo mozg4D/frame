@@ -1,4 +1,5 @@
 #include "io/step_io.hpp"
+#include "io/web_io.hpp"
 
 #include "core/math.hpp"
 #include "core/utf8_path.hpp"
@@ -1689,6 +1690,97 @@ static bool importStepBytesImpl(std::span<const u8> bytes,
     }
 
     std::string_view src(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+
+    // Unified Phase 5b-2 Web-Contract STEP Path:
+    // Use shared portable C++23 parseStepWeb (exact cubic Bezier fitting + surface_builder::buildSplineCell)
+    // for all standard ISO 10303-21 B-Rep STEP files, matching PWA triangles/bounds/volumes 1:1.
+    // Desktop-extended constructs (MAPPED_ITEM assemblies, AP242 TRIANGULATED_FACE/TESSELLATED_SHELL,
+    // POLY_LOOP, or minimal unit-test STEP payloads without FILE_SCHEMA/GLOBAL_UNIT_ASSIGNED_CONTEXT)
+    // continue through the extended desktop handler below.
+    {
+        auto hasTokenCI = [&](std::string_view tok) -> bool {
+            if (tok.size() > src.size()) return false;
+            for (size_t i = 0; i + tok.size() <= src.size(); ++i) {
+                bool eq = true;
+                for (size_t j = 0; j < tok.size(); ++j) {
+                    const unsigned char a = static_cast<unsigned char>(src[i + j]);
+                    const unsigned char b = static_cast<unsigned char>(tok[j]);
+                    if (std::toupper(a) != b) { eq = false; break; }
+                }
+                if (eq) return true;
+            }
+            return false;
+        };
+        const bool hasDesktopExt =
+            hasTokenCI("MAPPED_ITEM") || hasTokenCI("TRIANGULATED_FACE") ||
+            hasTokenCI("TESSELLATED_SHELL") || hasTokenCI("POLY_LOOP") ||
+            hasTokenCI("ADVANCED_FACE('',(),");
+        const bool hasWebPrereqs =
+            hasTokenCI("FILE_SCHEMA") && hasTokenCI("GLOBAL_UNIT_ASSIGNED_CONTEXT") &&
+            (hasTokenCI("MANIFOLD_SOLID_BREP") || hasTokenCI("BREP_WITH_VOIDS") ||
+             hasTokenCI("SHELL_BASED_SURFACE_MODEL") || hasTokenCI("FACE_BASED_SURFACE_MODEL"));
+        if (!hasDesktopExt && hasWebPrereqs) {
+            ParsedStepScene parsed{};
+            std::string webErr;
+            StepDecodeOptions opts{};
+            opts.rejectAssemblies = true;
+            if (!parseStepWeb(bytes, parsed, &webErr, opts)) {
+                if (outError) *outError = webErr.empty() ? "Invalid STEP file" : webErr;
+                return false;
+            }
+            if (!merge) { scene.clear(); meshes.clear(); }
+            HistoryEntry mergeHist{};
+            mergeHist.label = "Import STEP";
+            Aabb3f totalBounds{};
+            for (const auto& sp : parsed.parts) {
+                CanonicalMesh cm{};
+                cm.name = sp.name.empty() ? (name.empty() ? "STEP" : name) : sp.name;
+                const size_t vc = sp.vertices.size() / 3u;
+                cm.positions.resize(vc);
+                for (size_t v = 0; v < vc; ++v) {
+                    const f64 x = static_cast<f64>(sp.vertices[v * 3u + 0u]) * 0.001;
+                    const f64 y = static_cast<f64>(sp.vertices[v * 3u + 1u]) * 0.001;
+                    const f64 z = static_cast<f64>(sp.vertices[v * 3u + 2u]) * 0.001;
+                    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
+                        if (outError) *outError = "STEP vertex outside finite Float32 range";
+                        return false;
+                    }
+                    cm.positions[v] = {static_cast<f32>(x), static_cast<f32>(y), static_cast<f32>(z)};
+                }
+                cm.indices = sp.indices;
+                cm.creaseAngleDeg = 44.0f;
+                cm.computeCreaseNormals();
+                cm.recomputeBounds();
+                if (meshes.size() >= kInvalidU32 - meshBase) {
+                    if (outError) *outError = "Too many imported STEP meshes";
+                    return false;
+                }
+                const u32 mIdx = static_cast<u32>(meshBase + meshes.size());
+                const BoundingSphere4f sph = cm.sphere;
+                totalBounds.expand(cm.bounds.min);
+                totalBounds.expand(cm.bounds.max);
+                const std::string entName = cm.name;
+                meshes.push_back(std::move(cm));
+
+                EntityCreateDesc md{};
+                md.guid        = nextImportGuid();
+                md.name        = entName;
+                md.kind        = EntityKind::Mesh;
+                md.parent      = EntityId::invalid();
+                md.meshIndex   = mIdx;
+                md.localSphere = sph;
+                const EntityId eid = scene.createEntity(md);
+                if (merge) mergeHist.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(eid)});
+                outResult.rootEntities.push_back(eid);
+                ++outResult.importedEntities;
+                ++outResult.importedMeshes;
+            }
+            if (merge && !mergeHist.ops.empty()) scene.commitHistory(std::move(mergeHist));
+            scene.evaluateHierarchy(jobs);
+            outResult.worldBounds = totalBounds;
+            return outResult.importedMeshes > 0u;
+        }
+    }
     std::unordered_map<u32, StepEntity> ents;
     StepParser parser(src);
     if (!parser.parseDataSection(ents) || ents.empty()) {

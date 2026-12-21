@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-qBLljxKsoI736MTma7TDTolG1Atd/zhgdmgbN33NBXA=">
-<meta name="frame-version" content="2026 21 dec 19:45">
+<meta name="frame-wasm" content="sha256-mKSurRwIICLUmykJToqdi5CBwPgLmWBpNg6pVRbiTsg=">
+<meta name="frame-version" content="2026 21 dec 20:15">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -35222,6 +35222,91 @@ const FrameWasmCore=(()=>{
       const u8=bytes instanceof Uint8Array?bytes:new Uint8Array(bytes),p=u8.byteLength?allocCopy(u8):0;
       try{return api.unpackDxfo(takeBytes(ex.frame_wasm_parse_dxf(p,u8.byteLength>>>0)));}
       finally{if(p)ex.frame_wasm_free(p);}
+    },
+    packGlte(resources){
+      const encs=resources.map(r=>{const uri=te.encode(String(r.uri||'')),data=!r.missing&&r.bytes?(r.bytes instanceof Uint8Array?r.bytes:new Uint8Array(r.bytes)):null;return {missing:!!r.missing,uri,data};});
+      let total=8;for(const e of encs)total+=1+4+e.uri.byteLength+4+(e.data?e.data.byteLength:0);
+      const out=new Uint8Array(total),d=new DataView(out.buffer);
+      out[0]=0x47;out[1]=0x4c;out[2]=0x54;out[3]=0x45;d.setUint32(4,encs.length,true);
+      let o=8;for(const e of encs){out[o++]=e.missing?1:0;d.setUint32(o,e.uri.byteLength,true);o+=4;out.set(e.uri,o);o+=e.uri.byteLength;const dl=e.data?e.data.byteLength:0;d.setUint32(o,dl,true);o+=4;if(dl){out.set(e.data,o);o+=dl;}}
+      return out;
+    },
+    unpackStpo(bytes){
+      const d=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+      if(bytes.byteLength<8||d.getUint32(0,true)!==0x4f505453)throw Error('Invalid STPO response');
+      let o=4;
+      const rU32=()=>{const v=d.getUint32(o,true);o+=4;return v;},rStr=()=>{const n=rU32(),s=n?td.decode(bytes.subarray(o,o+n)):'';o+=n;return s;},a4=()=>{o=(o+3)&~3;};
+      const pc=rU32(),parts=new Array(pc);
+      for(let i=0;i<pc;i++){
+        const name=rStr(),vc=rU32(),tc=rU32();a4();
+        const pb=vc*12,vertices=vc?(((bytes.byteOffset+o)&3)===0?new Float32Array(bytes.buffer,bytes.byteOffset+o,vc*3).slice():new Float32Array(bytes.slice(o,o+pb).buffer)):new Float32Array(0);o+=pb;
+        const ib=tc*12,indices=tc?(((bytes.byteOffset+o)&3)===0?new Uint32Array(bytes.buffer,bytes.byteOffset+o,tc*3).slice():new Uint32Array(bytes.slice(o,o+ib).buffer)):new Uint32Array(0);o+=ib;
+        parts[i]={name,raw:{vertices,indices}};
+      }
+      return {parts};
+    },
+    unpackGlto(bytes){
+      const d=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+      if(bytes.byteLength<8||d.getUint32(0,true)!==0x4f544c47)throw Error('Invalid GLTO response');
+      let o=4;
+      const rU8=()=>bytes[o++],rU32=()=>{const v=d.getUint32(o,true);o+=4;return v;},rI32=()=>{const v=d.getInt32(o,true);o+=4;return v;},rF64=()=>{const v=d.getFloat64(o,true);o+=8;return v;};
+      const rStr=()=>{const n=rU32(),s=n?td.decode(bytes.subarray(o,o+n)):'';o+=n;return s;},rStrVec=()=>{const n=rU32(),a=new Array(n);for(let i=0;i<n;i++)a[i]=rStr();return a;};
+      const a4=()=>{o=(o+3)&~3;},a8=()=>{o=(o+7)&~7;};
+      const rF32A=n=>{const b=n*4,a=n?(((bytes.byteOffset+o)&3)===0?new Float32Array(bytes.buffer,bytes.byteOffset+o,n).slice():new Float32Array(bytes.slice(o,o+b).buffer)):new Float32Array(0);o+=b;return a;};
+      const rU32A=n=>{const b=n*4,a=n?(((bytes.byteOffset+o)&3)===0?new Uint32Array(bytes.buffer,bytes.byteOffset+o,n).slice():new Uint32Array(bytes.slice(o,o+b).buffer)):new Uint32Array(0);o+=b;return a;};
+      const rU16A=n=>{const b=n*2,a=n?(((bytes.byteOffset+o)&1)===0?new Uint16Array(bytes.buffer,bytes.byteOffset+o,n).slice():new Uint16Array(bytes.slice(o,o+b).buffer)):new Uint16Array(0);o+=b;return a;};
+      const rF64A=n=>{const b=n*8,a=n?(((bytes.byteOffset+o)&7)===0?new Float64Array(bytes.buffer,bytes.byteOffset+o,n).slice():new Float64Array(bytes.slice(o,o+b).buffer)):new Float64Array(0);o+=b;return a;};
+      const ic=rU32(),images=new Array(ic);for(let i=0;i<ic;i++){if(rU8()){const l=rU32();images[i]=bytes.slice(o,o+l);o+=l;}else images[i]=null;}
+      const mc=rU32(),materials=new Array(mc);
+      for(let i=0;i<mc;i++){
+        const name=rStr(),h=rF64(),s=rF64(),l=rF64(),rough=rF64(),metal=rF64(),emm=rF64(),opac=rF64(),bump=rF64(),aoStrength=rF64(),alphaCutoff=rF64(),alphaMode=rU8();
+        const normalImage=rI32(),aoImage=rI32(),image=rI32(),emissionImage=rI32(),metalRoughImage=rI32(),texcoord=rI32();
+        const emissionFactor=rU8()?[rF64(),rF64(),rF64()]:null;
+        let transform=undefined;
+        if(rU8()){const tf=rU8(),ox=rF64(),oy=rF64(),sx=rF64(),sy=rF64(),rot=rF64(),tc=rI32();transform={};if(tf&1)transform.offset=[ox,oy];if(tf&2)transform.scale=[sx,sy];if(tf&4)transform.rotation=rot;if(tf&8)transform.texCoord=tc;}
+        materials[i]={name,h,s,l,rough,metal,emm,opac,bump,opacityChannel:3,roughChannel:1,metalChannel:2,aoChannel:0,aoStrength,alphaMode,alphaCutoff,
+          normalImage:normalImage>=0?normalImage:undefined,aoImage:aoImage>=0?aoImage:undefined,image:image>=0?image:undefined,
+          emissionImage:emissionImage>=0?emissionImage:undefined,emissionFactor,metalRoughImage:metalRoughImage>=0?metalRoughImage:undefined,texcoord,transform};
+      }
+      const msc=rU32(),meshes=new Array(msc);
+      for(let i=0;i<msc;i++){
+        const vc=rU32(),tc=rU32(),hasUV=rU8()!==0,hasSkin=rU8()!==0;a4();
+        const vertices=rF32A(vc*3),indices=rU32A(tc*3),uv=hasUV?rF32A(tc*6):null,skinning=hasSkin?{joints:rU16A(vc*4),weights:rF32A(vc*4)}:null;
+        const rc=rU32(),ranges=new Array(rc);for(let j=0;j<rc;j++){const start=rU32(),count=rU32(),mat=rI32();ranges[j]={start,count,material:mat>=0?mat:undefined};}
+        meshes[i]={vertices,indices,uv,skinning,ranges,nativeExact:true,vertexCount:vc,triangleCount:tc};
+      }
+      const oc=rU32(),objects=new Array(oc);
+      for(let i=0;i<oc;i++){const parentIndex=rI32(),meshIndex=rI32(),name=rStr(),matrix=new Float64Array(12);for(let k=0;k<12;k++)matrix[k]=rF64();objects[i]={parentIndex,meshIndex,name,matrix};}
+      let skeletonData=null;
+      if(rU8()){
+        const units=rF64(),nc=rU32(),nodes=new Array(nc);
+        for(let i=0;i<nc;i++){const index=rI32(),parent=rI32(),skin=rI32(),mesh=rI32(),name=rStr(),cc=rU32(),children=new Array(cc);for(let j=0;j<cc;j++)children[j]=rI32();let matrix=null;if(rU8()){matrix=new Float64Array(16);for(let k=0;k<16;k++)matrix[k]=rF64();}const t=[rF64(),rF64(),rF64()],r=[rF64(),rF64(),rF64(),rF64()],s=[rF64(),rF64(),rF64()];nodes[i]={index,name,parent,children,matrix,t,r,s,skin:skin>=0?skin:null,mesh:mesh>=0?mesh:null};}
+        const skc=rU32(),skins=new Array(skc);
+        for(let i=0;i<skc;i++){const index=rI32(),skeleton=rI32(),name=rStr(),jc=rU32(),joints=new Array(jc);for(let j=0;j<jc;j++)joints[j]=rI32();const ic2=rU32(),inverseBindMatrices=new Array(ic2);for(let j=0;j<ic2;j++){const m=new Float64Array(16);for(let k=0;k<16;k++)m[k]=rF64();inverseBindMatrices[j]=m;}skins[i]={index,name,skeleton:skeleton>=0?skeleton:null,joints,inverseBindMatrices};}
+        const ac=rU32(),animations=new Array(ac);
+        for(let i=0;i<ac;i++){const index=rI32(),name=rStr(),duration=rF64(),spc=rU32(),samplers=new Array(spc);for(let j=0;j<spc;j++){if(rU8()){const comps=rU32(),interpolation=rStr(),tl=rU32();a8();const times=rF64A(tl),vl=rU32();a8();const values=rF64A(vl);samplers[j]={times,values,comps,interpolation};}else samplers[j]=null;}const chc=rU32(),channels=new Array(chc);for(let j=0;j<chc;j++){const node=rI32(),sampler=rI32(),path=rStr();channels[j]={node,path,sampler};}animations[i]={index,name,duration,channels,samplers};}
+        const smc=rU32(),skinnedMeshes=new Array(smc);for(let i=0;i<smc;i++){const nodeIndex=rI32(),meshIndex=rI32(),gltfMeshIndex=rI32(),skinIndex=rI32(),name=rStr();skinnedMeshes[i]={nodeIndex,meshIndex:gltfMeshIndex,skinIndex,name,raw:meshes[meshIndex]};}
+        skeletonData={nodes,skins,animations,skinnedMeshes,units};
+      }
+      const missingBuffers=rStrVec(),missingImages=rStrVec(),skippedImages=rStrVec();
+      const spc=rU32(),skippedPrimitives=new Array(spc);for(let i=0;i<spc;i++)skippedPrimitives[i]={mesh:rI32(),primitive:rI32(),reason:rStr()};
+      const smsc=rU32(),skippedMeshes=new Array(smsc);for(let i=0;i<smsc;i++)skippedMeshes[i]=rI32();
+      const snc=rU32(),skippedNodes=new Array(snc);for(let i=0;i<snc;i++)skippedNodes[i]={node:rI32(),reason:rStr()};
+      const unsupportedExtensions=rStrVec(),ignoredFeatures=rStrVec();
+      return {objects,meshes,materials,images,skeletonData,importReport:{format:'glTF',missingBuffers,missingImages,skippedImages,skippedPrimitives,skippedMeshes,skippedNodes,unsupportedExtensions,ignoredFeatures}};
+    },
+    parseStep(bytes){
+      requireReady();stats.ioOps++;
+      const u8=bytes instanceof Uint8Array?bytes:new Uint8Array(bytes),p=u8.byteLength?allocCopy(u8):0;
+      try{return api.unpackStpo(takeBytes(ex.frame_wasm_parse_step(p,u8.byteLength>>>0)));}
+      finally{if(p)ex.frame_wasm_free(p);}
+    },
+    decodeGltf(bytes,externalResources=null,options={}){
+      requireReady();stats.ioOps++;
+      const u8=bytes instanceof Uint8Array?bytes:new Uint8Array(bytes),ext=externalResources?.length?api.packGlte(externalResources):null;
+      const p=u8.byteLength?allocCopy(u8):0,pe=ext?.byteLength?allocCopy(ext):0;
+      try{return api.unpackGlto(takeBytes(ex.frame_wasm_decode_gltf(p,u8.byteLength>>>0,pe,ext?(ext.byteLength>>>0):0,options.units??1000,options.allowSkeletonOnly?1:0)));}
+      finally{if(pe)ex.frame_wasm_free(pe);if(p)ex.frame_wasm_free(p);}
     }
   });
   globalThis.frameWasm=api;
@@ -56953,51 +57038,31 @@ fn occupied(p:vec2i,channel:u32)->bool{
 
     async function parseInWorker(parser,buffer,extra=null){
       const wasmKind=typeof parser==='string'?parser:parser===convertBinarySTL?'stl':null;
-      if(wasmKind){
-        if(!FrameWasmCore.isReady())await FrameWasmCore.ready;
-        const wasmMod=FrameWasmCore.compiledModule();
-        if(!wasmMod)throw Error('Frame WASM core unavailable for '+wasmKind.toUpperCase());
-        const url=parseInWorker._wasmUrl??=URL.createObjectURL(new Blob([
-          FrameWasmCore.workerRuntimeSource(),
-          ';onmessage=e=>{try{const {buffer:buf,module:mod,kind,extra}=e.data;const rt=createWorkerWasmRuntime(mod);if(!rt)throw Error("WASM_UNAVAILABLE");const u8=new Uint8Array(buf),p=u8.byteLength?rt.alloc(u8):0;let h=0,pn=0;try{if(kind==="dxf"||kind==="3mf"||kind==="svg"){if(kind==="dxf")h=rt.ex.frame_wasm_parse_dxf(p,u8.byteLength>>>0);else if(kind==="3mf")h=rt.ex.frame_wasm_decode_3mf(p,u8.byteLength>>>0);else{const nb=rt.te.encode(String(extra??"scene.svg"));pn=nb.byteLength?rt.alloc(nb):0;h=rt.ex.frame_wasm_decode_svg(p,u8.byteLength>>>0,pn,nb.byteLength>>>0);}if(!h)throw Error(rt.err());const len=rt.ex.frame_wasm_bytes_len(h),ptr=rt.ex.frame_wasm_bytes_ptr(h);const rawBytes=ptr&&len?new Uint8Array(rt.mem.buffer,ptr,len).slice():new Uint8Array(0);rt.ex.frame_wasm_bytes_free(h);h=0;postMessage({rawBytes,wasmUsed:true},[rawBytes.buffer]);}else{if(kind==="ply")h=rt.ex.frame_wasm_parse_ply(p,u8.byteLength>>>0);else if(kind==="vtk")h=rt.ex.frame_wasm_parse_vtk(p,u8.byteLength>>>0);else if(kind==="stl")h=rt.ex.frame_wasm_parse_stl(p,u8.byteLength>>>0);else h=rt.ex.frame_wasm_parse_obj(p,u8.byteLength>>>0);if(!h)throw Error(rt.err());const hp=rt.ex.frame_wasm_parsed_mesh_header(h);if(!hp)throw Error("Invalid WASM parsed mesh header");const d=new DataView(rt.mem.buffer);const vc=d.getUint32(hp,true),tc=d.getUint32(hp+4,true),vp=d.getUint32(hp+8,true),ip=d.getUint32(hp+12,true),up=d.getUint32(hp+16,true),mp=d.getUint32(hp+20,true),ml=d.getUint32(hp+24,true);const vertices=vp&&vc?new Float32Array(rt.mem.buffer,vp,vc*3).slice():new Float32Array(0);const indices=ip&&tc?new Uint32Array(rt.mem.buffer,ip,tc*3).slice():new Uint32Array(0);const res={vertices,indices,vertexCount:vc,triangleCount:tc,nativeExact:true};const tr=[vertices.buffer,indices.buffer];if(kind==="stl")res.backend="wasm-core";else if(kind==="obj"){const uv=up&&tc?new Float32Array(rt.mem.buffer,up,tc*6).slice():null;res.uv=uv;if(uv)tr.push(uv.buffer);const meta=mp&&ml?JSON.parse(rt.td.decode(new Uint8Array(rt.mem.buffer,mp,ml))):{mtllibs:[],ranges:[]};res.mtllibs=meta.mtllibs||[];res.ranges=meta.ranges||[];}postMessage({result:res,wasmUsed:true},tr);}}finally{if(h){if(kind==="dxf"||kind==="3mf"||kind==="svg")rt.ex.frame_wasm_bytes_free(h);else rt.ex.frame_wasm_parsed_mesh_free(h);}if(pn)rt.ex.frame_wasm_free(pn);if(p)rt.ex.frame_wasm_free(p);}}catch(error){postMessage({error:error.message});}};'
-        ],{type:'text/javascript'}));
-        const worker=new Worker(url);
-        try{
-          const msg=await new Promise((resolve,reject)=>{
-            worker.onmessage=e=>e.data.error?reject(Error(e.data.error)):resolve(e.data);
-            worker.onerror=e=>reject(Error(e.message));
-            worker.postMessage({buffer,module:wasmMod,kind:wasmKind,extra},[buffer]);
-          });
-          if(msg.wasmUsed)FrameWasmCore.recordWorkerStat('parse');
-          if(wasmKind==='dxf')return FrameWasmCore.unpackDxfo(msg.rawBytes);
-          if(wasmKind==='3mf')return FrameWasmCore.unpack3mfo(msg.rawBytes);
-          if(wasmKind==='svg')return FrameWasmCore.unpackSvgo(msg.rawBytes);
-          return msg.result;
-        }finally{worker.terminate();}
-      }
-      const stepMode = parser === parseSTEP;
-      if (stepMode) await FrameWasmCore.ready;
-      const url = URL.createObjectURL(new Blob([
-            frameValueKey.toString(),
-            ';',
-            stepMode ? FrameWasmCore.splineWorkerRuntimeSource() + ';' +
-              document.getElementById('frame-spline-kernel').textContent +
-              ';' + frameCellLoops.toString() + ';' : '',
-            'const parse=' + parser.toString() + ';onmessage=e=>{if(e.data?.op==="init-wasm"){globalThis.frameWasm=createWorkerSplineBridge(createWorkerWasmRuntime(e.data.module));return;}try{const r=parse(e.data),buffers=new Set();function collect(x){if(ArrayBuffer.isView(x))buffers.add(x.buffer);else if(x instanceof ArrayBuffer)buffers.add(x);else if(x&&typeof x==="object")for(const v of Object.values(x))collect(v);}collect(r);postMessage(r,[...buffers]);}catch(error){postMessage({error:error.message});}}'
-          ], { type: 'text/javascript' })), worker = new Worker(url);
-      URL.revokeObjectURL(url);
-      try {
-        if (stepMode) {
-          worker.postMessage({ op: 'init-wasm', module: FrameWasmCore.compiledModule() });
-          FrameWasmCore.recordWorkerStat('init');
-        }
-        return await new Promise((resolve, reject) => {
-            worker.onmessage = e => e.data.error ? reject(Error(e.data.error)) : resolve(e.data);
-            worker.onerror = e => reject(Error(e.message));
-            worker.postMessage(buffer, [buffer]);
-          });
-      } finally {
-        worker.terminate(); }
+      if(!wasmKind)throw Error('Unsupported parser kind');
+      if(!FrameWasmCore.isReady())await FrameWasmCore.ready;
+      const wasmMod=FrameWasmCore.compiledModule();
+      if(!wasmMod)throw Error('Frame WASM core unavailable for '+wasmKind.toUpperCase());
+      const url=parseInWorker._wasmUrl??=URL.createObjectURL(new Blob([
+        FrameWasmCore.workerRuntimeSource(),
+        ';onmessage=e=>{try{const {buffer:buf,module:mod,kind,extra}=e.data;const rt=createWorkerWasmRuntime(mod);if(!rt)throw Error("WASM_UNAVAILABLE");const u8=new Uint8Array(buf),p=u8.byteLength?rt.alloc(u8):0;let h=0,pn=0;try{if(kind==="dxf"||kind==="3mf"||kind==="svg"||kind==="step"||kind==="gltf"){if(kind==="dxf")h=rt.ex.frame_wasm_parse_dxf(p,u8.byteLength>>>0);else if(kind==="3mf")h=rt.ex.frame_wasm_decode_3mf(p,u8.byteLength>>>0);else if(kind==="step")h=rt.ex.frame_wasm_parse_step(p,u8.byteLength>>>0);else if(kind==="gltf"){const eu=extra?.extBuf?new Uint8Array(extra.extBuf):null;pn=eu&&eu.byteLength?rt.alloc(eu):0;h=rt.ex.frame_wasm_decode_gltf(p,u8.byteLength>>>0,pn,eu?(eu.byteLength>>>0):0,extra?.units??1000,extra?.allowSkeletonOnly?1:0);}else{const nb=rt.te.encode(String(extra??"scene.svg"));pn=nb.byteLength?rt.alloc(nb):0;h=rt.ex.frame_wasm_decode_svg(p,u8.byteLength>>>0,pn,nb.byteLength>>>0);}if(!h)throw Error(rt.err());const len=rt.ex.frame_wasm_bytes_len(h),ptr=rt.ex.frame_wasm_bytes_ptr(h);const rawBytes=ptr&&len?new Uint8Array(rt.mem.buffer,ptr,len).slice():new Uint8Array(0);rt.ex.frame_wasm_bytes_free(h);h=0;postMessage({rawBytes,wasmUsed:true},[rawBytes.buffer]);}else{if(kind==="ply")h=rt.ex.frame_wasm_parse_ply(p,u8.byteLength>>>0);else if(kind==="vtk")h=rt.ex.frame_wasm_parse_vtk(p,u8.byteLength>>>0);else if(kind==="stl")h=rt.ex.frame_wasm_parse_stl(p,u8.byteLength>>>0);else h=rt.ex.frame_wasm_parse_obj(p,u8.byteLength>>>0);if(!h)throw Error(rt.err());const hp=rt.ex.frame_wasm_parsed_mesh_header(h);if(!hp)throw Error("Invalid WASM parsed mesh header");const d=new DataView(rt.mem.buffer);const vc=d.getUint32(hp,true),tc=d.getUint32(hp+4,true),vp=d.getUint32(hp+8,true),ip=d.getUint32(hp+12,true),up=d.getUint32(hp+16,true),mp=d.getUint32(hp+20,true),ml=d.getUint32(hp+24,true);const vertices=vp&&vc?new Float32Array(rt.mem.buffer,vp,vc*3).slice():new Float32Array(0);const indices=ip&&tc?new Uint32Array(rt.mem.buffer,ip,tc*3).slice():new Uint32Array(0);const res={vertices,indices,vertexCount:vc,triangleCount:tc,nativeExact:true};const tr=[vertices.buffer,indices.buffer];if(kind==="stl")res.backend="wasm-core";else if(kind==="obj"){const uv=up&&tc?new Float32Array(rt.mem.buffer,up,tc*6).slice():null;res.uv=uv;if(uv)tr.push(uv.buffer);const meta=mp&&ml?JSON.parse(rt.td.decode(new Uint8Array(rt.mem.buffer,mp,ml))):{mtllibs:[],ranges:[]};res.mtllibs=meta.mtllibs||[];res.ranges=meta.ranges||[];}postMessage({result:res,wasmUsed:true},tr);}}finally{if(h){if(kind==="dxf"||kind==="3mf"||kind==="svg"||kind==="step"||kind==="gltf")rt.ex.frame_wasm_bytes_free(h);else rt.ex.frame_wasm_parsed_mesh_free(h);}if(pn)rt.ex.frame_wasm_free(pn);if(p)rt.ex.frame_wasm_free(p);}}catch(error){postMessage({error:error.message});}};'
+      ],{type:'text/javascript'}));
+      const worker=new Worker(url);
+      try{
+        const transfers=[buffer];
+        if(extra?.extBuf)transfers.push(extra.extBuf);
+        const msg=await new Promise((resolve,reject)=>{
+          worker.onmessage=e=>e.data.error?reject(Error(e.data.error)):resolve(e.data);
+          worker.onerror=e=>reject(Error(e.message));
+          worker.postMessage({buffer,module:wasmMod,kind:wasmKind,extra},transfers);
+        });
+        if(msg.wasmUsed)FrameWasmCore.recordWorkerStat('parse');
+        if(wasmKind==='dxf')return FrameWasmCore.unpackDxfo(msg.rawBytes);
+        if(wasmKind==='3mf')return FrameWasmCore.unpack3mfo(msg.rawBytes);
+        if(wasmKind==='svg')return FrameWasmCore.unpackSvgo(msg.rawBytes);
+        if(wasmKind==='step')return FrameWasmCore.unpackStpo(msg.rawBytes);
+        if(wasmKind==='gltf')return FrameWasmCore.unpackGlto(msg.rawBytes);
+        return msg.result;
+      }finally{worker.terminate();}
     }
     async function runImport(name,readBuffer){
       if (button.disabled || editDrag || editFinishing || undoBusy)
@@ -60770,822 +60835,13 @@ state.pending = false; }
       return new Blob(parts, { type: 'model/3mf' });
     }
     async function decodeSTEP(file){
-      const {parts}=await parseInWorker(parseSTEP,await file.arrayBuffer());
-      const objects = parts.map(({ name, raw }) => ({
-            hash: FrameHash.newId(),
-            name,
-            parent: null,
-            type: 1,
-            flags: 3,
-            raw: {
-              ...raw, vertexCount: raw.vertices.length / 3, triangleCount: raw.indices.length / 3,
-              nativeExact: true, ranges: []
-            }
-          }));
+      if(file.size>512*1024*1024)throw Error('STEP: file exceeds 512 MiB');
+      const {parts}=await parseInWorker('step',await file.arrayBuffer());
+      const objects=parts.map(({name,raw})=>({
+        hash:FrameHash.newId(),name,parent:null,type:1,flags:3,
+        raw:{...raw,vertexCount:raw.vertices.length/3,triangleCount:raw.indices.length/3,nativeExact:true,ranges:[]}
+      }));
       return {objects,materials:[],images:[]};
-    }
-    // Tessellate STEP Part 21 into editable polygon parts in the parser worker.
-    function parseSTEP(buffer){
-      if(buffer.byteLength>512*1024*1024)throw Error('STEP: file exceeds 512 MiB');const K=FrameSplineKernel(),text=new TextDecoder().decode(buffer),entities=new Map();let at=0,tokens=0;
-      const bad = message => {
-        throw Error('STEP: ' + message); }, wordRe = /[A-Z_][A-Z_0-9]*/iy, refRe = /\d+/y,
-        enumRe = /\.([A-Z_0-9]+)\./iy,
-        numRe = /[+-]?(?:\d+\.?\d*|\.\d+)(?:[ED][+-]?\d+)?/iy,
-        matchAt = re => {
-        re.lastIndex = at;
-        return re.exec(text);
-      },
-        space = () => {
-        for (;;) {
-          while (at < text.length && text.charCodeAt(at) <= 32)
-            at++;
-          if (text.startsWith('/*', at)) {
-            const end = text.indexOf('*/', at + 2);
-            if (end < 0) bad('unterminated comment');
-            at = end + 2;
-          } else break;
-        }
-      },
-        take = s => {
-        space();
-        if (!text.startsWith(s, at)) bad('expected ' + s + ' at ' + at);
-        at += s.length;
-      },
-        word = () => {
-        space();
-        const m = matchAt(wordRe);
-        if (!m) bad('expected entity at ' + at);
-        at += m[0].length;
-        return m[0].toUpperCase();
-      };
-      function value(depth = 0) {
-        if (++tokens > 10000000 || depth > 64) bad('structure limit');
-        space();
-        const c = text[at];
-        if (c === '(') {
-          at++;
-          const a = [];
-          space();
-          if (text[at] !== ')')
-            for (;;) {
-            a.push(value(depth + 1));
-            space();
-            if (text[at] !== ',') break;
-            at++;
-          }
-          take(')');
-          return a;
-        }
-        if (c === "'") {
-          at++;
-          let out = '', closed = false;
-          while (at < text.length) {
-            const q = text[at++];
-            if (q === "'") {
-              if (text[at] === "'") {
-                out += "'";
-                at++;
-              } else {
-                closed = true;
-                break;
-              }
-            } else out += q;
-          }
-          if (!closed) bad('unterminated string');
-          return out.replace(/\\X2\\([0-9a-f]+)\\X0\\/gi,
-            (_, s) => s.match(/.{4}/g)?.map(h => String.fromCharCode(parseInt(h, 16))).join('') || ''
-          );
-        }
-        if (c === '#') {
-          at++;
-          const m = matchAt(refRe);
-          if (!m) bad('invalid reference');
-          at += m[0].length;
-          const ref = Number(m[0]);
-          if (!Number.isSafeInteger(ref) || ref < 1)
-            bad('invalid reference number');
-          return { ref };
-        }
-        if (c === '$' || c === '*') {
-          at++;
-          return null;
-        }
-        const enumValue = matchAt(enumRe);
-        if (enumValue) {
-          at += enumValue[0].length;
-          return { enum: enumValue[1].toUpperCase() };
-        }
-        const n = matchAt(numRe);
-        if (n) {
-          at += n[0].length;
-          const x = Number(n[0].replace(/D/i, 'E'));
-          if (!Number.isFinite(x)) bad('non-finite number');
-          return x;
-        }
-        const type = word();
-        return { type, args: value(depth + 1) };
-      }
-      take('ISO-10303-21;');
-      take('HEADER;');
-      let schema = false;
-      while (true) {
-        space();
-        if (text.startsWith('ENDSEC', at)) break;
-        const type = word(), args = value();
-        take(';');
-        if (type === 'FILE_SCHEMA') schema = true;
-      }
-      take('ENDSEC;');
-      if (!schema) bad('missing schema');
-      take('DATA;');
-      while (true) {
-        space();
-        if (text.startsWith('ENDSEC', at)) break;
-        const id = value();
-        if (!id?.ref || entities.has(id.ref))
-          bad('invalid or duplicate entity');
-        take('=');
-        space();
-        const components = [];
-        if (text[at] === '(') {
-          at++;
-          while (true) {
-            space();
-            if (text[at] === ')') {
-              at++;
-              break;
-            }
-            components.push({ type: word(), args: value() });
-          }
-        } else components.push({ type: word(), args: value() });
-        take(';');
-        entities.set(id.ref, components);
-        if (entities.size > 1000000) bad('entity limit');
-      }
-      take('ENDSEC;');
-      take('END-ISO-10303-21;');
-      space();
-      if (at !== text.length) bad('trailing data');
-      function references(v) {
-        if (v?.ref && !entities.has(v.ref)) bad('missing entity #' + v.ref);
-        if (Array.isArray(v)) v.forEach(references);
-        else if (v?.args) references(v.args);
-      }
-      for (const e of entities.values()) e.forEach(c => references(c.args));
-      const get = (r, type) => {
-        const e = entities.get(r?.ref);
-        if (!e) bad('missing entity #' + r?.ref);
-        const c = type ? e.find(c => c.type === type) : e[0];
-        if (!c) bad('expected ' + type + ' at #' + r.ref);
-        return c.args;
-      },
-        has = (r, type) => entities.get(r?.ref)?.some(c => c.type === type),
-        kind = r => entities.get(r?.ref)?.[0]?.type,
-        truth = v => {
-        if (!['T', 'F'].includes(v?.enum)) bad('invalid boolean');
-        return v.enum === 'T';
-      },
-        num = x => {
-        if (typeof x !== 'number' || !Number.isFinite(x))
-          bad('invalid number');
-        return x;
-      }, sub = (a, b) => a.map((v, k) => v - b[k]), add = (a, b) => a.map((v, k) => v + b[k]),
-        mul = (a, t) => a.map(v => v * t),
-        dot = (a, b) => a.reduce((s, v, k) => s + v * b[k], 0),
-        cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]],
-        length = a => Math.hypot(...a),
-        unit = a => {
-        const n = length(a);
-        if (n < 1e-14) bad('zero direction');
-        return mul(a, 1 / n);
-      }, dist = (a, b) => length(sub(a, b)),
-        lerp = (a, b, t) => add(mul(a, 1 - t), mul(b, t));
-      const point = r => {
-        const p = get(r, 'CARTESIAN_POINT')[1];
-        if (!Array.isArray(p) || p.length !== 3) bad('expected 3D point');
-        return p.map(num);
-      },
-        direction = r => {
-        const p = get(r, 'DIRECTION')[1];
-        if (p.length !== 3) bad('expected 3D direction');
-        return unit(p.map(num));
-      },
-        placement = r => {
-        const a = get(r, 'AXIS2_PLACEMENT_3D'), z = a[2] ? direction(a[2]) : [0, 0, 1],
-          raw = a[3] ? direction(a[3]) : Math.abs(z[0]) < .9 ? [1, 0, 0] : [0, 1, 0],
-          x = unit(sub(raw, mul(z, dot(raw, z)))), y = cross(z, x), origin = point(a[1]);
-        return {
-          origin,
-          x,
-          y,
-          z,
-          world: p => add(origin, add(mul(x, p[0]), add(mul(y, p[1]), mul(z, p[2])))),
-          local: p => {
-            const d = sub(p, origin);
-            return [dot(d, x), dot(d, y), dot(d, z)];
-          }
-        };
-      };
-      const prefixes={EXA:1e18,PETA:1e15,TERA:1e12,GIGA:1e9,MEGA:1e6,KILO:1e3,HECTO:100,DECA:10,DECI:.1,CENTI:.01,MILLI:.001,MICRO:1e-6,NANO:1e-9,PICO:1e-12};
-      function unitScale(r, seen = new Set()) {
-        if (seen.has(r.ref)) bad('cyclic units');
-        seen.add(r.ref);
-        if (has(r, 'SI_UNIT')) {
-          const a = get(r, 'SI_UNIT');
-          if (a[1]?.enum !== 'METRE') bad('unsupported length unit');
-          const p = a[0] === null ? 1 : prefixes[a[0]?.enum];
-          if (!p) bad('unknown unit prefix');
-          return 1000 * p;
-        }
-        if (has(r, 'CONVERSION_BASED_UNIT')) {
-          const a = get(r, 'CONVERSION_BASED_UNIT'),
-            m = has(a[1], 'MEASURE_WITH_UNIT') ?
-            get(a[1], 'MEASURE_WITH_UNIT') : get(a[1], 'LENGTH_MEASURE_WITH_UNIT');
-          return num(typeof m[0] === 'number' ? m[0] : m[0]?.args?.[0]) * unitScale(m[1], seen);
-        }
-        bad('unsupported length unit');
-      }
-      const contexts = new Map();
-      for (const [id, e] of entities) {
-        const u = e.find(c => c.type === 'GLOBAL_UNIT_ASSIGNED_CONTEXT');
-        if (u) {
-          const lengths = u.args[0].filter(r => has(r, 'LENGTH_UNIT'));
-          if (lengths.length !== 1) bad('ambiguous length units');
-          contexts.set(id, unitScale(lengths[0]));
-        }
-      }
-      if (!contexts.size) bad('missing length units');
-      const allScales = [...new Set(contexts.values())];
-      if (allScales.length !== 1)
-        bad('mixed representation units need explicit conversion');
-      const scale = allScales[0], mm = p => [p[0] * scale, p[2] * scale, -p[1] * scale], tolerance =
-        .001 / scale;
-      function bspline(r, surface = false) {
-        const type = surface ? 'B_SPLINE_SURFACE' : 'B_SPLINE_CURVE', knotType = type + '_WITH_KNOTS',
-          simple = kind(r) === knotType, base = simple ? get(r) : get(r, type),
-          a = simple ? base.slice(1) : base, p = num(a[0]), q = surface ? num(a[1]) : 0,
-          refs = a[surface ? 2 : 1],
-          cp = surface ? refs.map(row => row.map(point)) : refs.map(point),
-          weights = has(r, surface ? 'RATIONAL_B_SPLINE_SURFACE' : 'RATIONAL_B_SPLINE_CURVE') ?
-          get(r, surface ? 'RATIONAL_B_SPLINE_SURFACE' : 'RATIONAL_B_SPLINE_CURVE')[0] : null,
-          k = simple ? a.slice(surface ? 7 : 5) : get(r, knotType);
-        const knots = (counts, values, count, degree) => {
-          if (!Number.isInteger(degree) || degree < 1 || degree > 16 ||
-              !Array.isArray(counts) || counts.length !== values.length)
-            bad('invalid spline knots');
-          const out = [];
-          for (let i = 0; i < counts.length; i++) {
-            const n = counts[i], v = num(values[i]);
-            if (!Number.isInteger(n) || n < 1 || n > degree + 1 || i && v <= values[i - 1])
-              bad('invalid knot multiplicity');
-            for (let j = 0; j < n; j++) out.push(v);
-          }
-          if (out.length !== count + degree + 1)
-            bad('inconsistent spline knots');
-          return out;
-        },
-          U = knots(k[0], k[surface ? 2 : 1], cp.length, p),
-          V = surface ? knots(k[1], k[3], cp[0].length, q) : null;
-        if (surface && cp.some(row => row.length !== cp[0].length) ||
-            weights && (surface ? weights.length !== cp.length || weights.some(
-              (row, i) => row.length !== cp[i].length || row.some(w => !(w > 0))
-            ) : weights.length !== cp.length || weights.some(w => !(w > 0))))
-          bad('invalid rational control net');
-        function basis(t, degree, K, count) {
-          t = Math.max(K[degree], Math.min(K[count], t));
-          let lo = degree, hi = count;
-          if (t === K[count]) lo = count - 1;
-          else while (hi - lo > 1) {
-            const m = (lo + hi) >> 1;
-            if (t < K[m]) hi = m;
-            else lo = m;
-          }
-          const N = [1], left = [], right = [];
-          for (let j = 1; j <= degree; j++) {
-            left[j] = t - K[lo + 1 - j];
-            right[j] = K[lo + j] - t;
-            let saved = 0;
-            for (let i = 0; i < j; i++) {
-              const temp = N[i] / (right[i + 1] + left[j - i] || 1);
-              N[i] = saved + right[i + 1] * temp;
-              saved = left[j - i] * temp;
-            }
-            N[j] = saved;
-          }
-          return N.map((w, i) => [lo - degree + i, w]);
-        }
-        const evaluate = (u, v) => {
-          const A = basis(u, p, U, cp.length), B = surface ? basis(v, q, V, cp[0].length) : [[0, 1]], out = [0,
-            0, 0
-          ];
-          let sum = 0;
-          for (const [i, wa] of A)
-            for (const [j, wb] of B) {
-            const w = wa * wb * (weights ? (surface ? weights[i][j] : weights[i]) : 1), P =
-              surface ? cp[i][j] : cp[i];
-            sum += w;
-            for (let k = 0; k < 3; k++) out[k] += w * P[k];
-          }
-          if (!(sum > 0)) bad('invalid rational evaluation');
-          return mul(out, 1 / sum);
-        };
-        return {
-          evaluate, range: [U[p], U[cp.length]], vRange: surface ? [V[q], V[cp[0].length]] : null, knots: U
-        };
-      }
-      const curveCache = new Map();
-      function curve(r, depth = 0) {
-        if (depth > 32) bad('cyclic curve');
-        if (curveCache.has(r.ref)) return curveCache.get(r.ref);
-        const type = kind(r), a = get(r);
-        let c;
-        if (['SURFACE_CURVE', 'SEAM_CURVE'].includes(type))
-          c = curve(a[1], depth + 1);
-        else if (type === 'LINE') {
-          const p = point(a[1]), v = get(a[2], 'VECTOR'), d = mul(direction(v[1]), num(v[2]));
-          c = {
-            evaluate: t => add(p, mul(d, t)), inverse: p =>
-              dot(sub(p, point(a[1])), d) / dot(d, d), range: [-1, 1]
-          };
-        } else if (type === 'CIRCLE' || type === 'ELLIPSE') {
-          const f = placement(a[1]), rx = num(a[2]), ry = type === 'CIRCLE' ? rx : num(a[3]);
-          if (!(rx > 0 && ry > 0)) bad('invalid conic radius');
-          c = {
-            evaluate: t => f.world([rx * Math.cos(t), ry * Math.sin(t), 0]),
-            inverse: p => {
-              const q = f.local(p);
-              return Math.atan2(q[1] / ry, q[0] / rx);
-            },
-            range: [0, 2 * Math.PI],
-            period: 2 * Math.PI
-          };
-        } else if (has(r, 'B_SPLINE_CURVE') || type === 'B_SPLINE_CURVE_WITH_KNOTS')
-          c = bspline(r);
-        else if (type === 'TRIMMED_CURVE') {
-          c = { ...curve(a[1], depth + 1) };
-          const parameter = values => {
-            const p = values.find(v => v?.type === 'PARAMETER_VALUE');
-            return p ? num(p.args[0]) : closest(c, point(values.find(v => v?.ref)));
-          };
-          c.range = [parameter(a[2]), parameter(a[3])];
-        } else bad('unsupported curve ' + type + ' #' + r.ref);
-        curveCache.set(r.ref, c);
-        return c;
-      }
-      function closest(c, p) {
-        if (c.inverse) return c.inverse(p);
-        const [a, b] = c.range;
-        let best = a, error = Infinity, span = (b - a) / 64;
-        for (let i = 0; i <= 64; i++) {
-          const t = a + i * span, d = dist(c.evaluate(t), p);
-          if (d < error) {
-            best = t;
-            error = d;
-          }
-        }
-        let lo = Math.max(a, best - span), hi = Math.min(b, best + span);
-        for (let i = 0; i < 60; i++) {
-          const x = lo + (hi - lo) / 3, y = hi - (hi - lo) / 3;
-          if (dist(c.evaluate(x), p) < dist(c.evaluate(y), p))
-            hi = y;
-          else lo = x;
-        }
-        return (lo + hi) / 2;
-      }
-      const surfaceCache = new Map();
-      function surface(r) {
-        if (surfaceCache.has(r.ref)) return surfaceCache.get(r.ref);
-        const type = kind(r), a = get(r);
-        let s;
-        if (has(r, 'B_SPLINE_SURFACE') || type === 'B_SPLINE_SURFACE_WITH_KNOTS') {
-          s = bspline(r, true);
-          s.inverse = p => {
-            let uv = [0, 0], error = Infinity;
-            for (let i = 0; i <= 12; i++)
-              for (let j = 0; j <= 12; j++) {
-              const u = s.range[0] + (s.range[1] - s.range[0]) * i / 12,
-                v = s.vRange[0] + (s.vRange[1] - s.vRange[0]) * j / 12, d = dist(p, s.evaluate(u, v));
-              if (d < error) {
-                error = d;
-                uv = [u, v];
-              }
-            }
-            for (let k = 0; k < 30; k++) {
-              const [u, v] = uv, P = s.evaluate(u, v), du = (s.range[1] - s.range[0]) * 1e-5,
-                dv = (s.vRange[1] - s.vRange[0]) * 1e-5,
-                A = mul(sub(s.evaluate(u + du, v), s.evaluate(u - du, v)), 1 / (2 * du)),
-                B = mul(sub(s.evaluate(u, v + dv), s.evaluate(u, v - dv)), 1 / (2 * dv)),
-                D = sub(P, p), aa = dot(A, A), ab = dot(A, B), bb = dot(B, B),
-                det = aa * bb - ab * ab;
-              if (det < 1e-24) break;
-              uv = [
-                Math.max(s.range[0], Math.min(s.range[1], u - (bb * dot(A, D) - ab * dot(B, D)) / det)),
-                Math.max(s.vRange[0],
-                  Math.min(s.vRange[1], v - (aa * dot(B, D) - ab * dot(A, D)) / det)
-                )
-              ];
-            }
-            if (dist(s.evaluate(...uv), p) > tolerance * 2)
-              bad('surface inversion failed');
-            return uv;
-          };
-        } else {
-          const f = placement(a[1]), R = a[2];
-          if (type === 'PLANE')
-            s = {
-            evaluate: (u, v) => f.world([u, v, 0]), inverse: p => f.local(p).slice(0, 2), planar: true
-          };
-          else if (type === 'CYLINDRICAL_SURFACE')
-            s = {
-            evaluate: (u, v) => f.world([R * Math.cos(u), R * Math.sin(u), v]),
-            inverse: p => {
-              const q = f.local(p);
-              return [Math.atan2(q[1], q[0]), q[2]];
-            },
-            period: 2 * Math.PI
-          };
-          else if (type === 'CONICAL_SURFACE') {
-            const angle = num(a[3]), sin = Math.sin(angle), cos = Math.cos(angle);
-            s = {
-              evaluate: (u, v) => f.world([(R + v * sin) * Math.cos(u), (R + v * sin) * Math.sin(u), v * cos]),
-              inverse: p => {
-                const q = f.local(p);
-                return [Math.atan2(q[1], q[0]), q[2] / cos];
-              },
-              period: 2 * Math.PI
-            };
-          } else if (type === 'SPHERICAL_SURFACE')
-            s = {
-            evaluate: (u, v) => f.world([
-                R * Math.cos(v) * Math.cos(u), R * Math.cos(v) * Math.sin(u), R * Math.sin(v)
-              ]),
-            inverse: p => {
-              const q = f.local(p);
-              return [Math.atan2(q[1], q[0]), Math.atan2(q[2], Math.hypot(q[0], q[1]))];
-            },
-            period: 2 * Math.PI
-          };
-          else if (type === 'TOROIDAL_SURFACE') {
-            const minor = num(a[3]);
-            s = {
-              evaluate: (u, v) => f.world([
-                  (R + minor * Math.cos(v)) * Math.cos(u), (R + minor * Math.cos(v)) * Math.sin(u),
-                  minor * Math.sin(v)
-                ]),
-              inverse: p => {
-                const q = f.local(p);
-                return [Math.atan2(q[1], q[0]), Math.atan2(q[2], Math.hypot(q[0], q[1]) - R)];
-              },
-              period: 2 * Math.PI,
-              vPeriod: 2 * Math.PI
-            };
-          } else bad('unsupported surface ' + type + ' #' + r.ref);
-        }
-        s.type = type;
-        surfaceCache.set(r.ref, s);
-        return s;
-      }
-      for (const [id, e] of entities) {
-        if (e.some(c => c.type === 'MAPPED_ITEM'))
-          bad('mapped assemblies are not supported yet');
-        const transform = e.find(c => c.type === 'ITEM_DEFINED_TRANSFORMATION');
-        if (transform) {
-          const a = placement(transform.args[2]), b = placement(transform.args[3]);
-          if (dist(a.origin, b.origin) > tolerance || ['x', 'y', 'z'].some(k =>
-                dist(a[k], b[k]) > 1e-10))
-            bad('transformed assemblies are not supported yet');
-        }
-      }
-      const parts = [],
-        solids = [...entities].filter(([, e]) => e.some(c =>
-            [
-            'MANIFOLD_SOLID_BREP', 'BREP_WITH_VOIDS', 'SHELL_BASED_SURFACE_MODEL',
-            'FACE_BASED_SURFACE_MODEL'
-          ].includes(c.type)));
-      if (!solids.length) bad('no supported B-rep solids or surface shells');
-      let lastSolidError=null;
-      for (const [solidId] of solids) {
-        try {
-          const solid = { ref: solidId }, solidType = kind(solid), a = get(solid),
-            shells = solidType === 'BREP_WITH_VOIDS' ?
-            [a[1], ...a[2].map(r => get(r, 'ORIENTED_CLOSED_SHELL')[3])] :
-            Array.isArray(a[1]) ? a[1] : [a[1]], faces = shells.flatMap(r => get(r)[1]);
-          const data = {
-            version: 2, approximation: { angle: 5 }, next: 1, vertices: {}, segments: {}, sequences: [],
-            freeHandles: {}
-          }, vertices = new Map(), edges = new Map(), sourceEdges = new Map(),
-            uses = new Map(), curves = new Map(), surfaces = [], cells = [], domains = [];
-        const vertex = p => {
-          const P = mm(p), key = P.map(x => Math.round(x / 1e-7)).join(',');
-          if (vertices.has(key)) {
-            const id = vertices.get(key);
-            if (dist(data.vertices[id], P) > 2e-7)
-              bad('vertex precision collision');
-            return id;
-          }
-          const id = 'v' + data.next++;
-          data.vertices[id] = P;
-          vertices.set(key, id);
-          return id;
-        },
-          segment = (cp, fn, a0 = 0, b0 = 1) => {
-          const a = vertex(cp[0]), b = vertex(cp[3]);
-          if (a === b) bad('degenerate patch edge');
-          const C = cp.map(mm), key = [a, b].sort().join('|'), list = edges.get(key) || [],
-            found = list.find(id => {
-              const s = data.segments[id],
-                P = [
-                data.vertices[s.a], add(data.vertices[s.a], s.ha), add(data.vertices[s.b], s.hb),
-                data.vertices[s.b]
-              ];
-              return (s.a === a ? P : P.reverse()).every((p, i) => dist(p, C[i]) < 1e-5);
-            });
-          if (found) return { edge: found, reversed: data.segments[found].a !== a };
-          const id = 's' + data.next++, q = 'q' + data.next++;
-          data.segments[id] = { id, a, b, ha: sub(C[1], C[0]), hb: sub(C[2], C[3]), sequence: q };
-          data.sequences.push({ id: q, segments: [id], closed: false, first: a });
-          list.push(id);
-          edges.set(key, list);
-          if (fn) curves.set(id, { fn, a: a0, b: b0 });
-          return { edge: id, reversed: false };
-        },
-          fit = (fn, a, b) => {
-          const P = fn(a), Q = fn(b), A = fn(a + (b - a) / 3), B = fn(a + 2 * (b - a) / 3),
-            D = sub(sub(mul(A, 27), mul(P, 8)), Q), E = sub(sub(mul(B, 27), P), mul(Q, 8));
-          return [P, mul(sub(mul(D, 2), E), 1 / 18), mul(sub(mul(E, 2), D), 1 / 18), Q];
-        },
-          bezier = (cp, t) => {
-          const u = 1 - t;
-          return cp[0].map((p, k) => u * u * u * p + 3 * u * u * t * cp[1][k] + 3 * u * t * t * cp[2][k] +
-              t * t * t * cp[3][k]);
-        };
-        function fitPieces(fn, a, b, out = [], depth = 0) {
-          const cp = fit(fn, a, b), error = Math.max(...[.125, .25, .5, .75, .875].map(
-              t => dist(bezier(cp, t), fn(a + (b - a) * t))
-            ));
-          if (error > tolerance * .1 || dist(cp[0], cp[3]) < tolerance * .01) {
-            if (depth >= 16 || out.length > 200000)
-              bad('curve approximation limit');
-            const mid = (a + b) / 2;
-            fitPieces(fn, a, mid, out, depth + 1);
-            fitPieces(fn, mid, b, out, depth + 1);
-          } else out.push({ a, b, cp, ref: segment(cp, fn, a, b) });
-          return out;
-        }
-        function edge(r) {
-          if (sourceEdges.has(r.ref)) return sourceEdges.get(r.ref);
-          const e = get(r, 'EDGE_CURVE'), P = point(get(e[1], 'VERTEX_POINT')[1]),
-            Q = point(get(e[2], 'VERTEX_POINT')[1]), c = curve(e[3]), forward = truth(e[4]);
-          let a = closest(c, P), b = closest(c, Q);
-          if (c.period) {
-            if (forward) {
-              while (b <= a + 1e-10) b += c.period; } else while (b >= a - 1e-10)
-              b -= c.period;
-          }
-          if (dist(c.evaluate(a), P) > tolerance || dist(c.evaluate(b), Q) > tolerance)
-            bad('edge endpoints disagree with curve #' + r.ref);
-          const pieces = fitPieces(c.evaluate, a, b);
-          sourceEdges.set(r.ref, pieces);
-          return pieces;
-        }
-        const reverse=loop=>loop.slice().reverse().map(r=>({edge:r.edge,reversed:!r.reversed})),faceList=[];
-        for (const r of faces) {
-          const f = get(r, 'ADVANCED_FACE'), s = surface(f[2]),
-            bounds = f[1].map(b => {
-              const a = get(b), l = get(a[1], 'EDGE_LOOP')[1];
-              let refs = l.flatMap(oriented => {
-                  const e = get(oriented, 'ORIENTED_EDGE'), pieces = edge(e[3]).map(p => p.ref);
-                  return truth(e[4]) ? pieces : reverse(pieces);
-                });
-              if (!truth(a[2])) refs = reverse(refs);
-              return { refs, outer: has(b, 'FACE_OUTER_BOUND') };
-            });
-          const area = bound => {
-            let sum = [0, 0, 0], origin = null;
-            for (const ref of bound.refs) {
-              const cp = K.segmentPoints(data, ref.edge);
-              if (ref.reversed) cp.reverse();
-              origin ??= cp[0];
-              let a = cp[0];
-              for (let i = 1; i <= 8; i++) {
-                const b = bezier(cp, i / 8);
-                sum = add(sum, cross(sub(a, origin), sub(b, origin)));
-                a = b;
-              }
-            }
-            return length(sum);
-          };
-          bounds.sort((a, b) => +b.outer - +a.outer || (s.planar ? area(b) - area(a) : 0));
-          const loops = bounds.map(b => b.refs);
-          for (const loop of loops)
-            for (let i = 0; i < loop.length; i++) {
-            const a = data.segments[loop[i].edge], b = data.segments[loop[(i + 1) % loop.length].edge];
-            if ((loop[i].reversed ? a.a : a.b) !== (loop[(i + 1) % loop.length].reversed ? b.b : b.a))
-              bad('disconnected face boundary #' + r.ref);
-          }
-          faceList.push({ id: r.ref, s, loops, forward: truth(f[3]) });
-        }
-        for(const face of faceList){const {s,loops,forward}=face;if(s.planar){cells.push({loops});surfaces.push(s);domains.push(null);continue;}
-          // Rectangular parameter trims are converted to a shared isocurve network.
-          // Other trims reject atomically rather than filling holes or projecting a mesh.
-          const samples=loops.map(loop=>loop.map(ref=>{const e=data.segments[ref.edge],P=data.vertices[ref.reversed?e.b:e.a];return s.inverse([P[0]/scale,-P[2]/scale,P[1]/scale]);}));
-          const unwrap = (samples, axis, period) => {
-            if (!period) return;
-            for (const list of samples)
-              for (let i = 1; i < list.length; i++) {
-              while (list[i][axis] - list[i - 1][axis] > period / 2)
-                list[i][axis] -= period;
-              while (list[i][axis] - list[i - 1][axis] < -period / 2)
-                list[i][axis] += period;
-            }
-          };
-          unwrap(samples, 0, s.period);
-          unwrap(samples, 1, s.vPeriod);
-          let all=samples.flat(),u0=Math.min(...all.map(p=>p[0])),u1=Math.max(...all.map(p=>p[0])),v0=Math.min(...all.map(p=>p[1])),v1=Math.max(...all.map(p=>p[1]));const eps=1e-5;
-          if (s.period && loops.length === 2 && samples.every(
-              l => Math.max(...l.map(p => p[1])) - Math.min(...l.map(p => p[1])) < eps
-            )) {
-            u0 = 0;
-            u1 = s.period;
-            all = all.map(p => [(p[0] % s.period + s.period) % s.period, p[1]]);
-          } else if (loops.length !== 1)
-            bad('non-rectangular trimmed ' + s.type + ' face #' + face.id);
-          if(!(u1-u0>1e-10&&v1-v0>1e-10))bad('singular surface trim #'+face.id);
-          const near = (a, b) => Math.abs(a - b) < eps,
-            normalize = (p, axis) => {
-            const lo = axis ? v0 : u0, hi = axis ? v1 : u1, period = axis ? s.vPeriod : s.period;
-            if (period) {
-              while (p[axis] < lo - eps) p[axis] += period;
-              while (p[axis] > hi + eps) p[axis] -= period;
-            }
-            return p;
-          };
-          all.forEach(p => {
-              normalize(p, 0);
-              normalize(p, 1);
-            });
-          for (const list of samples)
-            for (let i = 0; i < list.length; i++) {
-            const a = list[i], b = list[(i + 1) % list.length];
-            if (!(near(a[0], u0) && near(b[0], u0) || near(a[0], u1) &&
-                  near(b[0], u1) || near(a[1], v0) && near(b[1], v0) ||
-                  near(a[1], v1) && near(b[1], v1)))
-              bad('non-rectangular trimmed ' + s.type + ' face #' + face.id);
-          }
-          const unique = a => a.sort((a, b) => a - b).filter((v, i, a) => !i || !near(v, a[i - 1])),
-            U = unique([
-              u0,
-              u1,
-              ...all.filter(p => near(p[1], v0) || near(p[1], v1)).map(p => p[0])
-            ]),
-            V = unique([
-              v0,
-              v1,
-              ...all.filter(p => near(p[0], u0) || near(p[0], u1)).map(p => p[1])
-            ]);
-          // Keep native cell boundaries cubic and shared; check actual native patch interiors below.
-          for (let i = 0; i + 1 < U.length; i++)
-            for (let j = 0; j + 1 < V.length; j++) {
-            const corners = [[U[i], V[j]], [U[i + 1], V[j]], [U[i + 1], V[j + 1]], [U[i], V[j + 1]]], refs = [], cp = [];
-            for (let k = 0; k < 4; k++) {
-              const a = corners[k], b = corners[(k + 1) % 4], C =
-                fit(t => s.evaluate(...lerp(a, b, t)), 0, 1);
-              cp.push(C);
-              refs.push(segment(C, t => s.evaluate(...lerp(a, b, t))));
-            }
-            if (!forward) refs.reverse().forEach(ref => ref.reversed = !ref.reversed);
-            cells.push({ loops: [refs] });
-            surfaces.push(s);
-            domains.push([U[i], U[i + 1], V[j], V[j + 1]]);
-          }
-        }
-        // Parameter grids can add vertices to a shared B-rep edge. Split its other
-        // incident face boundaries on the original curve, so caps never acquire T-junctions.
-        const active = new Set(cells.flatMap(c => c.loops.flatMap(l => l.map(r => r.edge)))),
-          activeVertices = new Set([...active].flatMap(id => {
-              const e = data.segments[id];
-              return [e.a, e.b];
-            })),
-          ordered = [...activeVertices].map(id => ({ id, p: data.vertices[id] })).sort(
-          (a, b) => a.p[0] - b.p[0]
-        ), replacements = new Map();
-        let candidates = 0;
-        for (const id of active) {
-          const e = data.segments[id], meta = curves.get(id);
-          if (!meta) continue;
-          const C = [
-            data.vertices[e.a], add(data.vertices[e.a], e.ha), add(data.vertices[e.b], e.hb),
-            data.vertices[e.b]
-          ],
-            lo = [0, 1, 2].map(k => Math.min(...C.map(p => p[k])) - 1e-6),
-            hi = [0, 1, 2].map(k => Math.max(...C.map(p => p[k])) + 1e-6),
-            cuts = [{ t: meta.a, id: e.a }, { t: meta.b, id: e.b }];
-          let left = 0, right = ordered.length;
-          while (left < right) {
-            const mid = (left + right) >> 1;
-            if (ordered[mid].p[0] < lo[0]) left = mid + 1;
-            else right = mid;
-          }
-          for (let i = left; i < ordered.length && ordered[i].p[0] <= hi[0]; i++) {
-            const v = ordered[i];
-            if (v.id === e.a || v.id === e.b || v.p.some((x, k) => x < lo[k] || x > hi[k]))
-              continue;
-            if (++candidates > 2000000) bad('shared boundary search limit');
-            const P = [v.p[0] / scale, -v.p[2] / scale, v.p[1] / scale],
-              t = closest({
-                evaluate: meta.fn, range: [Math.min(meta.a, meta.b), Math.max(meta.a, meta.b)]
-              }, P), fraction = (t - meta.a) / (meta.b - meta.a);
-            if (fraction > 1e-8 && fraction < 1 - 1e-8 && dist(meta.fn(t), P) * scale < 1e-6)
-              cuts.push({ t, id: v.id });
-          }
-          if (cuts.length <= 2) continue;
-          cuts.sort((a, b) => (a.t - b.t) * Math.sign(meta.b - meta.a));
-          const refs = [];
-          for (let i = 0; i + 1 < cuts.length; i++) {
-            const cp = fit(meta.fn, cuts[i].t, cuts[i + 1].t);
-            refs.push(segment(cp, meta.fn, cuts[i].t, cuts[i + 1].t));
-          }
-          replacements.set(id, refs);
-        }
-        for(const cell of cells)cell.loops=cell.loops.map(loop=>loop.flatMap(ref=>{const list=replacements.get(ref.edge);return list?(ref.reversed?reverse(list):list):[ref];}));
-        // Drop source seams superseded by the isocurve network, retaining only authored cell edges.
-        for (const cell of cells)
-          for (const loop of cell.loops)
-          for (const ref of loop) uses.set(ref.edge, (uses.get(ref.edge) || 0) + 1);
-        data.segments = Object.fromEntries(Object.entries(data.segments).filter(([id]) => uses.has(id)));
-        data.sequences = data.sequences.filter(q => uses.has(q.segments[0]));
-        const usedVertices = new Set(Object.values(data.segments).flatMap(e => [e.a, e.b]));
-        data.vertices = Object.fromEntries(Object.entries(data.vertices).filter(
-            ([id]) => usedVertices.has(id)
-          ));
-        if (cells.length > 100000 || Object.keys(data.segments).length > 200000)
-          bad('patch limit');
-        function triangleDistance(P, a, b, c) {
-          const u = sub(b, a), v = sub(c, a), w = sub(P, a), uu = dot(u, u), vv = dot(v, v),
-            uv = dot(u, v), wu = dot(w, u), wv = dot(w, v), den = uu * vv - uv * uv;
-          if (den > 1e-30) {
-            const x = (wu * vv - wv * uv) / den, y = (wv * uu - wu * uv) / den;
-            if (x >= 0 && y >= 0 && x + y <= 1) {
-              const n = cross(u, v);
-              return Math.abs(dot(w, n)) / length(n);
-            }
-          }
-          const edge = (a, b) => {
-            const d = sub(b, a), t = Math.max(0, Math.min(1, dot(sub(P, a), d) / (dot(d, d) || 1)));
-            return dist(P, add(a, mul(d, t)));
-          };
-          return Math.min(edge(a, b), edge(b, c), edge(c, a));
-        }
-        const positions = [], indices = [], canonical = new Map();
-        for (let i = 0; i < cells.length; i++) {
-          const cell = cells[i], surface = surfaces[i],
-            raw = K.buildSplineSurface.cell(data,
-            {
-              id: i, loops: cell.loops, planar: !!surface.planar,
-              sides: cell.loops.reduce((n, l) => n + l.length, 0)
-            },
-            3
-          ),
-            boundary = new Map(raw.boundary.map(([key, id]) => [id, key])), map = [];
-          for (let j = 0; j < raw.positions.length / 3; j++) {
-            const key = boundary.get(j);
-            if (key !== undefined && canonical.has(key)) {
-              map.push(canonical.get(key));
-              continue;
-            }
-            let P = Array.from(raw.positions.subarray(j * 3, j * 3 + 3));
-            if (!surface.planar && !boundary.has(j)) {
-              const uv = surface.inverse([P[0] / scale, -P[2] / scale, P[1] / scale]);
-              P = mm(surface.evaluate(...uv));
-            }
-            const id = positions.length / 3;
-            positions.push(...P);
-            map.push(id);
-            if (key !== undefined) canonical.set(key, id);
-          }
-          if (domains[i]) {
-            const [u0, u1, v0, v1] = domains[i],
-              local = map.map(id => positions.slice(id * 3, id * 3 + 3)), origin = local[0],
-              span = Math.max(...local.map(p => dist(p, origin))), limit = Math.max(.003, span * .001);
-            for (const u of [.25, .5, .75])
-              for (const v of [.25, .5, .75]) {
-              const P = mm(surface.evaluate(u0 + (u1 - u0) * u, v0 + (v1 - v0) * v));
-              let error = Infinity;
-              for (let j = 0; j < raw.indices.length; j += 3)
-                error = Math.min(error,
-                triangleDistance(P, ...Array.from(raw.indices.subarray(j, j + 3), k => local[k]))
-              );
-              if (!P.every(Number.isFinite) || error > limit)
-                bad('surface interior cannot be tessellated with a bounded error');
-            }
-          }
-          for (const index of raw.indices) indices.push(map[index]);
-          if (indices.length > 6000000) bad('polygon tessellation limit');
-        }
-        if(parts.length>=50000)bad('part limit');parts.push({name:a[0]||'STEP part '+(parts.length+1),raw:{vertices:new Float32Array(positions),indices:new Uint32Array(indices)}});
-      }catch(error){lastSolidError=error;}}
-      if(!parts.length)throw lastSolidError||Error('STEP: no supported B-rep solids or surface shells');
-      return {parts};
     }
     // DXF tags and geometry live only in this short-lived parser worker.
     let lastImportReport=null;
@@ -61957,446 +61213,45 @@ state.pending = false; }
 
     // Native glTF 2.0 decoder: best-effort transient CPU import data, canonical meshes/UV/masks use the existing owners.
     async function decodeGLTF(file,{files=[],baseURL=null,units=1000,readResource=null,allowSkeletonOnly=false}={}){
-      const bytes=new Uint8Array(await file.arrayBuffer()),view=new DataView(bytes.buffer);let doc,bin;
-      const parseJSONChunk=chunk=>{const text=new TextDecoder().decode(chunk).replace(/^\uFEFF/,'').replace(/\0+$/,'');return JSON.parse(text);};
-      if(bytes.length>=12&&view.getUint32(0,true)===0x46546c67){
-        const version=view.getUint32(4,true),total=view.getUint32(8,true),limit=Math.min(bytes.length,total);
-        if(version!==2||total<12||total>bytes.length)throw Error('Invalid GLB header');
-        for(let at=12;at+8<=limit;){
-          const n=view.getUint32(at,true),kind=view.getUint32(at+4,true);at+=8;
-          if(at+n>bytes.length)throw Error('Invalid GLB chunk');
-          if(kind===0x4e4f534a){if(!doc)doc=parseJSONChunk(bytes.subarray(at,at+n));}
-          else if(kind===0x004e4942&&!bin)bin=bytes.slice(at,at+n);
-          at+=n;
-        }
-      }else doc=parseJSONChunk(bytes);
-      if(!doc||typeof doc!=='object'||typeof doc.asset?.version!=='string'||!doc.asset.version.startsWith('2.'))throw Error('Expected glTF 2.0');
-      const supported = new Set([
-          'KHR_materials_unlit',
-          'KHR_texture_transform',
-          'KHR_mesh_quantization',
-          'EXT_texture_webp',
-          'KHR_materials_pbrSpecularGlossiness',
-          'KHR_materials_ior',
-          'KHR_materials_transmission',
-          'KHR_materials_emissive_strength',
-          'KHR_materials_clearcoat',
-          'KHR_materials_specular',
-          'KHR_materials_sheen',
-          'KHR_materials_volume',
-          'EXT_mesh_gpu_instancing'
-        ]);
-      const unsupportedExtensions=(doc.extensionsRequired||[]).filter(ext=>!supported.has(ext));
-      const missingBuffers=[],missingImages=[],skippedImages=[],skippedPrimitives=[],skippedMeshes=[],skippedNodes=[],ignoredFeatures=[];
-      const readURI = async uri => {
-        if (typeof uri !== 'string') throw Error('Missing glTF resource URI');
-        if (readResource) return readResource(uri);
-        if (uri.startsWith('data:')) {
-          const r = await fetch(uri);
-          return new Uint8Array(await r.arrayBuffer());
-        }
-        const path = decodeURIComponent(uri).replaceAll('\\', '/'),
-          match = files.find(f => (f.webkitRelativePath || f.name) === path) ||
-          files.find(f => f.name === path.split('/').pop());
-        if (match) return new Uint8Array(await match.arrayBuffer());
-        if (!baseURL)
-          throw new DOMException('Select the glTF together with its .bin and image files: ' + path,
-          'NotFoundError'
-        );
-        const u = new URL(uri, baseURL);
-        if (u.origin !== location.origin)
-          throw Error('glTF resource must use the scene origin');
-        const r = await fetch(u);
-        if (!r.ok)
-          throw new DOMException('glTF resource HTTP ' + r.status + ': ' + path,
-          r.status === 404 ? 'NotFoundError' : 'NetworkError'
-        );
+      const buf=await file.arrayBuffer(),bytes=new Uint8Array(buf),view=new DataView(buf);
+      const readURI=async uri=>{
+        if(typeof uri!=='string')throw Error('Missing glTF resource URI');
+        if(readResource)return readResource(uri);
+        const path=decodeURIComponent(uri).replaceAll('\\','/'),match=files.find(f=>(f.webkitRelativePath||f.name)===path)||files.find(f=>f.name===path.split('/').pop());
+        if(match)return new Uint8Array(await match.arrayBuffer());
+        if(!baseURL)throw new DOMException('Select the glTF together with its .bin and image files: '+path,'NotFoundError');
+        const u=new URL(uri,baseURL);if(u.origin!==location.origin)throw Error('glTF resource must use the scene origin');
+        const r=await fetch(u);if(!r.ok)throw new DOMException('glTF resource HTTP '+r.status+': '+path,r.status===404?'NotFoundError':'NetworkError');
         return new Uint8Array(await r.arrayBuffer());
       };
-      const buffers = await Promise.all((doc.buffers || []).map(
-          async(b, i) => {
-            try {
-              const data = b.uri ? await readURI(b.uri) : i === 0 && bin;
-              if (!data || !Number.isSafeInteger(b.byteLength) || b.byteLength < 0)
-                throw Error('Invalid glTF buffer');
-              return data.subarray(0, Math.min(b.byteLength, data.length));
-            } catch (e) {
-              if (e?.code === 'SOURCE_FOLDER_REQUIRED' || e?.grant)
-                throw e;
-              missingBuffers.push(b?.uri || ('buffer:' + i));
-              return null;
-            }
-          }
-        ));
-      const bufferView = id => {
-        const b = doc.bufferViews?.[id], data = b && buffers[b.buffer], at = b?.byteOffset || 0;
-        if (!data || !Number.isSafeInteger(at) || !Number.isSafeInteger(b.byteLength) ||
-            at < 0 || b.byteLength < 0 || at + b.byteLength > data.length)
-          throw Error('Invalid glTF bufferView');
-        return { def: b, data: data.subarray(at, at + b.byteLength) };
-      };
-      const component = {
-        5120: [1, 'getInt8', 127],
-        5121: [1, 'getUint8', 255],
-        5122: [2, 'getInt16', 32767],
-        5123: [2, 'getUint16', 65535],
-        5125: [4, 'getUint32', 4294967295],
-        5126: [4, 'getFloat32', 1]
-      },
-        dimensions = { SCALAR: 1, VEC2: 2, VEC3: 3, VEC4: 4, MAT4: 16 };
-      function accessor(id, type, allowNonFinite = false) {
-        const a = doc.accessors?.[id], c = a && component[a.componentType], size = dimensions[a?.type];
-        if (!a || !c || !size || type && a.type !== type || !Number.isSafeInteger(a.count) ||
-            a.count < 0 || a.count * size > 100000000)
-          throw Error('Invalid glTF accessor');
-        const out = new Float64Array(a.count * size),
-          get = (view, offset) => {
-          const x = view[c[1]](offset, true);
-          return a.normalized ? Math.max(-1, x / c[2]) : x;
-        };
-        if (a.bufferView !== undefined) {
-          const b = bufferView(a.bufferView), stride = b.def.byteStride || c[0] * size, offset =
-            a.byteOffset || 0;
-          if (stride < c[0] * size || !Number.isSafeInteger(offset) ||
-              offset < 0 || offset + (a.count ? ((a.count - 1) * stride + c[0] * size) : 0) > b.data.length)
-            throw Error('glTF accessor exceeds bufferView');
-          const view = new DataView(b.data.buffer, b.data.byteOffset, b.data.byteLength);
-          for (let i = 0; i < a.count; i++)
-            for (let k = 0; k < size; k++)
-            out[i * size + k] = get(view, offset + i * stride + k * c[0]);
-        }
-        if (a.sparse) {
-          const s = a.sparse, ic = component[s.indices?.componentType],
-            indices = bufferView(s.indices?.bufferView).data,
-            values = bufferView(s.values?.bufferView).data,
-            iv = new DataView(indices.buffer, indices.byteOffset, indices.byteLength),
-            start = s.indices.byteOffset || 0, vo = s.values.byteOffset || 0;
-          if (!ic || ![5121, 5123, 5125].includes(s.indices.componentType) ||
-              !Number.isInteger(s.count) || s.count < 0 || s.count > a.count ||
-              start + s.count * ic[0] > indices.length || vo + s.count * size * c[0] > values.length)
-            throw Error('Invalid sparse glTF accessor');
-          const valueView = new DataView(values.buffer, values.byteOffset, values.byteLength);
-          for (let i = 0; i < s.count; i++) {
-            const n = iv[ic[1]](start + i * ic[0], true);
-            if (n < 0 || n >= a.count) continue;
-            for (let k = 0; k < size; k++)
-              out[n * size + k] = get(valueView, vo + (i * size + k) * c[0]);
+      let extBuf=null;
+      try{
+        let jsonText=null;
+        if(bytes.length>=12&&view.getUint32(0,true)===0x46546c67){
+          const total=Math.min(bytes.length,view.getUint32(8,true));
+          for(let at=12;at+8<=total;){const n=view.getUint32(at,true),kind=view.getUint32(at+4,true);at+=8;if(at+n>bytes.length)break;if(kind===0x4e4f534a){const s=new TextDecoder().decode(bytes.subarray(at,at+n));if(s.includes('"uri"'))jsonText=s;break;}at+=n;}
+        }else jsonText=new TextDecoder().decode(bytes);
+        if(jsonText){
+          const doc=JSON.parse(jsonText.replace(/^\uFEFF/,'').replace(/\0+$/,''));
+          const uris=new Set();
+          for(const b of doc?.buffers||[])if(typeof b?.uri==='string'&&!b.uri.startsWith('data:'))uris.add(b.uri);
+          for(const im of doc?.images||[])if(typeof im?.uri==='string'&&!im.uri.startsWith('data:'))uris.add(im.uri);
+          if(uris.size){
+            const resources=await Promise.all([...uris].map(async uri=>{
+              try{return {uri,missing:false,bytes:await readURI(uri)};}
+              catch(e){if(e?.code==='SOURCE_FOLDER_REQUIRED'||e?.grant)throw e;return {uri,missing:true,bytes:null};}
+            }));
+            extBuf=FrameWasmCore.packGlte(resources).buffer;
           }
         }
-        if(!allowNonFinite&&!out.every(Number.isFinite))throw Error('Nonfinite glTF accessor');return out;
-      }
-      const supportedImageMime=mime=>!mime||/^image\/(png|jpe?g|webp|gif|bmp|avif|svg\+xml)$/i.test(mime);
-      const unsupportedImageMagic=d=>d.length>=4&&(d[0]===0xab&&d[1]===0x4b&&d[2]===0x54&&d[3]===0x58||d[0]===0x44&&d[1]===0x44&&d[2]===0x53&&d[3]===0x20);
-      const images = await Promise.all((doc.images || []).map(
-          async(image, i) => {
-            try {
-              if (!supportedImageMime(image?.mimeType)) {
-                skippedImages.push(image?.uri || image?.mimeType || ('image:' + i));
-                return null;
-              }
-              const raw = image.uri ? await readURI(image.uri) :
-                image.bufferView !== undefined ? bufferView(image.bufferView).data.slice() : null;
-              if (!raw || !raw.length || unsupportedImageMagic(raw)) {
-                skippedImages.push(image?.uri || ('image:' + i));
-                return null;
-              }
-              return raw;
-            } catch (e) {
-              if (e?.code === 'SOURCE_FOLDER_REQUIRED' || e?.grant)
-                throw e;
-              missingImages.push(image?.uri || ('image:' + i));
-              return null;
-            }
-          }
-        ));
-      const finiteOr=(v,d)=>Number.isFinite(v)?v:d;
-      const validTransform = t => {
-        if (!t || typeof t !== 'object') return undefined;
-        const out = {};
-        if (Array.isArray(t.offset) && t.offset.length === 2 && t.offset.every(Number.isFinite))
-          out.offset = t.offset;
-        if (Array.isArray(t.scale) && t.scale.length === 2 && t.scale.every(Number.isFinite))
-          out.scale = t.scale;
-        if (Number.isFinite(t.rotation)) out.rotation = t.rotation;
-        if (Number.isInteger(t.texCoord) && t.texCoord >= 0)
-          out.texCoord = t.texCoord;
-        return Object.keys(out).length ? out : undefined;
-      };
-      const resolveTex = info => {
-        if (!info || !Number.isInteger(info.index)) return null;
-        const tex = doc.textures?.[info.index];
-        if (!tex) return null;
-        const source = Number.isInteger(tex.source) ?
-          tex.source : Number.isInteger(tex.extensions?.EXT_texture_webp?.source) ?
-          tex.extensions.EXT_texture_webp.source : undefined;
-        if (source === undefined || !images[source]) return null;
-        return {
-          source,
-          texCoord: Number.isInteger(info.texCoord) && info.texCoord >= 0 ? info.texCoord : 0,
-          transform: validTransform(info.extensions?.KHR_texture_transform)
-        };
-      };
-      const importedMaterials=(doc.materials||[]).map((m,i)=>{
-        m=m&&typeof m==='object'?m:{};
-        const p=m.pbrMetallicRoughness||{},sg=!m.pbrMetallicRoughness&&m.extensions?.KHR_materials_pbrSpecularGlossiness||null;
-        const rawColor=Array.isArray(p.baseColorFactor)?p.baseColorFactor:Array.isArray(sg?.diffuseFactor)?sg.diffuseFactor:[1,1,1,1];
-        const c=[0,1,2].map(k=>clamp01(rawColor[k]??1));c.push(clamp01(rawColor[3]??1));
-        const baseTex = resolveTex(p.baseColorTexture || sg?.diffuseTexture),
-          mrTex = resolveTex(p.metallicRoughnessTexture), normTex = resolveTex(m.normalTexture),
-          aoTex = resolveTex(m.occlusionTexture), emTex = resolveTex(m.emissiveTexture);
-        const roughFactor=sg?1-clamp01(sg.glossinessFactor??1):clamp01(p.roughnessFactor??1);
-        const metalFactor=sg?0:clamp01(p.metallicFactor??1);
-        const emStrength=Math.max(0,finiteOr(m.extensions?.KHR_materials_emissive_strength?.emissiveStrength,1));
-        const emRaw=Array.isArray(m.emissiveFactor)&&m.emissiveFactor.length>=3?m.emissiveFactor.slice(0,3).map(v=>Math.max(0,finiteOr(v,0))*emStrength):null;
-        const emClamped=emRaw?emRaw.map(v=>Math.min(1,v)):null;
-        const alphaMode=['OPAQUE','MASK','BLEND'].includes(m.alphaMode)?m.alphaMode:'OPAQUE';
-        const alphaCutoff=clamp01(m.alphaCutoff??.5);
-        const normalScale=Math.abs(finiteOr(m.normalTexture?.scale,1));
-        const aoStrength=clamp01(m.occlusionTexture?.strength??1);
-        const {h,s,l}=rgbToHSL(c.slice(0,3).map(v=>Math.max(0,v)**(1/2.2)));
-        const primaryTex=baseTex||normTex||mrTex||aoTex||emTex,transform=primaryTex?.transform;
-        return {
-          name: typeof m.name === 'string' && m.name ? m.name : 'Material ' + (i + 1),
-          h,
-          s,
-          l,
-          rough: roughFactor * 100,
-          metal: metalFactor * 100,
-          emm: emTex ? 0 : Math.min(1, Math.max(...emRaw || [0, 0, 0])) * 100,
-          opac: ['BLEND', 'MASK'].includes(alphaMode) ? (1 - c[3]) * 100 : 0,
-          bump: normalScale * 100,
-          opacityChannel: 3,
-          roughChannel: 1,
-          metalChannel: 2,
-          aoChannel: 0,
-          aoStrength: aoStrength * 100,
-          alphaMode: alphaMode === 'BLEND' ? 3 : alphaMode === 'MASK' ? 2 : 1,
-          alphaCutoff: alphaCutoff * 100,
-          normalImage: normTex?.source,
-          aoImage: aoTex?.source,
-          image: baseTex?.source,
-          emissionImage: emTex && emRaw?.some(v => v > 0) ? emTex.source : undefined,
-          emissionFactor: emClamped,
-          metalRoughImage: mrTex?.source,
-          texcoord: transform?.texCoord ?? primaryTex?.texCoord ?? 0,
-          transform
-        };
-      });
-      const built=new Map();
-      function geometry(id){
-        if(built.has(id))return built.get(id);
-        const def=doc.meshes?.[id];if(!def?.primitives?.length){skippedMeshes.push(id);built.set(id,null);return null;}
-        const vertices=[],indices=[],uv=[],ranges=[],weld=new Map(),skinJoints=[],skinWeights=[];let hasUV=false,hasSkin=false;
-        for(let pi=0;pi<def.primitives.length;pi++){
-          const primitive=def.primitives[pi];
-          try{
-            const posId=primitive?.attributes?.POSITION;
-            if(primitive?.extensions?.KHR_draco_mesh_compression&&doc.accessors?.[posId]?.bufferView===undefined){skippedPrimitives.push({mesh:id,primitive:pi,reason:'draco'});continue;}
-            const mode=primitive?.mode??4;
-            if(![4,5,6].includes(mode)){skippedPrimitives.push({mesh:id,primitive:pi,reason:'mode:'+mode});continue;}
-            const p=accessor(posId,'VEC3',true),count=p.length/3;if(!count)continue;
-            const a=primitive.indices===undefined?Float64Array.from({length:count},(_,i)=>i):accessor(primitive.indices,'SCALAR');
-            if(primitive.indices!==undefined&&![5120,5121,5122,5123,5125].includes(doc.accessors[primitive.indices]?.componentType))throw Error('Invalid glTF index component type');
-            const matIdx=Number.isInteger(primitive.material)&&importedMaterials[primitive.material]?primitive.material:undefined;
-            const material=matIdx===undefined?undefined:importedMaterials[matIdx];
-            const tid=primitive.attributes?.['TEXCOORD_'+(material?.texcoord||0)];
-            let tex=null,jAttr=null,wAttr=null;
-            if(tid!==undefined)try{const candidate=accessor(tid,'VEC2',true);if(candidate.length===count*2)tex=candidate;}catch{}
-            if(primitive.attributes?.JOINTS_0!==undefined&&primitive.attributes?.WEIGHTS_0!==undefined){
-              try{
-                const ja=accessor(primitive.attributes.JOINTS_0,'VEC4',true),wa=accessor(primitive.attributes.WEIGHTS_0,'VEC4',true);
-                if(ja.length===count*4&&wa.length===count*4){jAttr=ja;wAttr=wa;hasSkin=true;}
-              }catch{}
-            }
-            hasUV||=!!tex&&[material?.image,material?.emissionImage,material?.metalRoughImage,material?.normalImage,material?.aoImage].some(v=>v!==undefined);
-            const remap=new Uint32Array(count);
-            for(let i=0;i<count;i++){
-              const x=Math.fround(p[i*3]*units),y=Math.fround(p[i*3+1]*units),z=Math.fround(p[i*3+2]*units);
-              if(!Number.isFinite(x)||!Number.isFinite(y)||!Number.isFinite(z)){remap[i]=0xffffffff;continue;}
-              const key=x+','+y+','+z;let v=weld.get(key);
-              if(v===undefined){
-                v=vertices.length/3;vertices.push(x,y,z);weld.set(key,v);
-                if(jAttr&&wAttr){
-                  let w0=Math.max(0,wAttr[i*4]||0),w1=Math.max(0,wAttr[i*4+1]||0),w2=Math.max(0,wAttr[i*4+2]||0),w3=Math.max(0,wAttr[i*4+3]||0);
-                  const ws=w0+w1+w2+w3;if(ws>1e-12){w0/=ws;w1/=ws;w2/=ws;w3/=ws;}else{w0=1;w1=w2=w3=0;}
-                  skinJoints.push(Math.max(0,Math.round(jAttr[i*4]||0)),Math.max(0,Math.round(jAttr[i*4+1]||0)),Math.max(0,Math.round(jAttr[i*4+2]||0)),Math.max(0,Math.round(jAttr[i*4+3]||0)));
-                  skinWeights.push(w0,w1,w2,w3);
-                }else{skinJoints.push(0,0,0,0);skinWeights.push(1,0,0,0);}
-              }
-              remap[i]=v;
-            }
-            const start=indices.length/3;
-            const emit=(x,y,z)=>{
-              if(!Number.isInteger(x)||!Number.isInteger(y)||!Number.isInteger(z)||x<0||y<0||z<0||x>=count||y>=count||z>=count)return;
-              const rx=remap[x],ry=remap[y],rz=remap[z];
-              if(rx===0xffffffff||ry===0xffffffff||rz===0xffffffff||rx===ry||ry===rz||rz===rx)return;
-              const tr=material?.transform;
-              for(const [v,rv]of [[x,rx],[y,ry],[z,rz]]){
-                indices.push(rv);
-                let u=tex&&Number.isFinite(tex[v*2])?tex[v*2]:0,t=tex&&Number.isFinite(tex[v*2+1])?tex[v*2+1]:0;
-                if(tr){const angle=tr.rotation||0,s=tr.scale||[1,1],o=tr.offset||[0,0],ux=u*s[0],ty=t*s[1];u=o[0]+Math.cos(angle)*ux-Math.sin(angle)*ty;t=o[1]+Math.sin(angle)*ux+Math.cos(angle)*ty;}
-                uv.push(Number.isFinite(u)?u:0,Number.isFinite(t)?t:0);
-              }
-            };
-            if(mode===4){const end=a.length-(a.length%3);for(let i=0;i<end;i+=3)emit(a[i],a[i+1],a[i+2]);}
-            else for(let i=2;i<a.length;i++)mode===6?emit(a[0],a[i-1],a[i]):i%2?emit(a[i-1],a[i-2],a[i]):emit(a[i-2],a[i-1],a[i]);
-            if(indices.length/3>start)ranges.push({start,count:indices.length/3-start,material:matIdx});
-          }catch(e){skippedPrimitives.push({mesh:id,primitive:pi,reason:e.message});}
-        }
-        if(!indices.length){skippedMeshes.push(id);built.set(id,null);return null;}
-        const raw = {
-          vertices: Float32Array.from(vertices),
-          indices: Uint32Array.from(indices),
-          uv: hasUV ? Float32Array.from(uv) : null,
-          skinning: hasSkin ? {
-            joints: Uint16Array.from(skinJoints), weights: Float32Array.from(skinWeights)
-          }: null,
-          ranges,
-          nativeExact: true,
-          vertexCount: vertices.length / 3,
-          triangleCount: indices.length / 3
-        };
-        built.set(id,raw);return raw;
-      }
-      const trsMatrix=(translation,rotation,scale)=>{
-        const m=FM.I();
-        let [x,y,z,w]=Array.isArray(rotation)&&rotation.length===4&&rotation.every(Number.isFinite)?rotation:[0,0,0,1];
-        const qLen=Math.hypot(x,y,z,w);if(qLen>1e-12){x/=qLen;y/=qLen;z/=qLen;w/=qLen;}else{x=0;y=0;z=0;w=1;}
-        const s=Array.isArray(scale)&&scale.length===3&&scale.every(Number.isFinite)?scale:[1,1,1];
-        const t=Array.isArray(translation)&&translation.length===3&&translation.every(Number.isFinite)?translation:[0,0,0];
-        m.set([1-2*(y*y+z*z),2*(x*y+z*w),2*(x*z-y*w)],0);
-        m.set([2*(x*y-z*w),1-2*(x*x+z*z),2*(y*z+x*w)],4);
-        m.set([2*(x*z+y*w),2*(y*z-x*w),1-2*(x*x+y*y)],8);
-        for(let j=0;j<3;j++)for(let k=0;k<3;k++)m[j*4+k]*=s[j];
-        m.set([t[0]*units,t[1]*units,t[2]*units],12);
-        return m;
-      };
-      const objects=[],seen=new Set(),defs=Array.isArray(doc.nodes)?doc.nodes:[];
-      const sceneRoots=doc.scenes?.[doc.scene??0]?.nodes;
-      const roots=Array.isArray(sceneRoots)?sceneRoots:defs.map((_,i)=>i).filter(i=>!defs.some(n=>n?.children?.includes(i)));
-      function visit(id,parent){
-        const n=defs[id];if(!n||seen.has(id))return;seen.add(id);
-        if(n.skin!==undefined&&!ignoredFeatures.includes('skin'))ignoredFeatures.push('skin');
-        let matrix=FM.I();
-        if(Array.isArray(n.matrix)&&n.matrix.length===16&&n.matrix.every(Number.isFinite)){
-          matrix=Float64Array.from(n.matrix);
-          if(Math.abs(matrix[3])<1e-4&&Math.abs(matrix[7])<1e-4&&Math.abs(matrix[11])<1e-4&&Math.abs(matrix[15]-1)<1e-4){matrix[3]=matrix[7]=matrix[11]=0;matrix[15]=1;}
-          else matrix=FM.I();
-          for(let k=12;k<15;k++)matrix[k]*=units;
-        }else matrix=trsMatrix(n.translation,n.rotation,n.scale);
-        const singular=!matrix.every(Number.isFinite)||Math.abs(FM.determinant(matrix))<1e-18;
-        let raw=n.mesh===undefined?null:geometry(n.mesh);
-        if(singular){
-          skippedNodes.push({node:id,reason:'singular-transform'});
-          if(raw){raw=null;}
-          const t=[Number.isFinite(matrix[12])?matrix[12]:0,Number.isFinite(matrix[13])?matrix[13]:0,Number.isFinite(matrix[14])?matrix[14]:0];
-          matrix=FM.I();matrix.set(t,12);
-        }
-        const hash=FrameHash.newId(),name=n.name||doc.meshes?.[n.mesh]?.name||'Object '+(id+1);
-        const instAttrs=raw&&n.extensions?.EXT_mesh_gpu_instancing?.attributes;
-        if(instAttrs){
-          let emitted=0;
-          try{
-            const tr=instAttrs.TRANSLATION!==undefined?accessor(instAttrs.TRANSLATION,'VEC3'):null;
-            const ro=instAttrs.ROTATION!==undefined?accessor(instAttrs.ROTATION,'VEC4'):null;
-            const sc=instAttrs.SCALE!==undefined?accessor(instAttrs.SCALE,'VEC3'):null;
-            const count=tr?tr.length/3:ro?ro.length/4:sc?sc.length/3:0;
-            if(count>0){
-              objects.push({hash,name,parent,matrix:FM.pack(matrix),flags:3,type:0,raw:null});
-              for(let k=0;k<count;k++){
-                const im=trsMatrix(tr?tr.subarray(k*3,k*3+3):null,ro?ro.subarray(k*4,k*4+4):null,sc?sc.subarray(k*3,k*3+3):null);
-                if(!im.every(Number.isFinite)||Math.abs(FM.determinant(im))<1e-18)continue;
-                objects.push({hash:FrameHash.newId(),name:name+' '+(k+1),parent:hash,matrix:FM.pack(im),flags:3,type:1,raw});emitted++;
-              }
-            }
-          }catch{}
-          if(!emitted)objects.push({hash,name,parent,matrix:FM.pack(matrix),flags:3,type:raw?1:0,raw});
-        }else objects.push({hash,name,parent,matrix:FM.pack(matrix),flags:3,type:raw?1:0,raw});
-        for(const child of n.children||[])visit(child,hash);
-      }
-      for(const id of roots)visit(id,null);
-      if(!objects.some(o=>o.raw)&&!defs.length&&Array.isArray(doc.meshes)){
-        for(let i=0;i<doc.meshes.length;i++){const raw=geometry(i);if(raw)objects.push({hash:FrameHash.newId(),name:doc.meshes[i]?.name||'Object '+(i+1),parent:null,matrix:FM.pack(FM.I()),flags:3,type:1,raw});}
-      }
-      if(!objects.some(o=>o.raw)&&!allowSkeletonOnly)throw Error('glTF contains no supported mesh geometry');
-      // Parse skins and skeletal animations when present
-      let skeletonData=null;
-      if((Array.isArray(doc.skins)&&doc.skins.length)||(Array.isArray(doc.animations)&&doc.animations.length)){
-        const nodeParents=new Int32Array(defs.length).fill(-1);
-        for(let i=0;i<defs.length;i++)for(const c of defs[i]?.children||[])if(c>=0&&c<defs.length)nodeParents[c]=i;
-        const skelNodes=defs.map((n,i)=>{
-          let mat=null;
-          if(Array.isArray(n?.matrix)&&n.matrix.length===16&&n.matrix.every(Number.isFinite)){
-            mat=Float64Array.from(n.matrix);for(let k=12;k<15;k++)mat[k]*=units;
-          }
-          const t=Array.isArray(n?.translation)&&n.translation.length===3?n.translation.map(v=>v*units):[0,0,0];
-          const r=Array.isArray(n?.rotation)&&n.rotation.length===4?n.rotation.slice():[0,0,0,1];
-          const s=Array.isArray(n?.scale)&&n.scale.length===3?n.scale.slice():[1,1,1];
-          return {index:i,name:n?.name||('Node '+i),parent:nodeParents[i],children:(n?.children||[]).slice(),matrix:mat,t,r,s,skin:n?.skin??null,mesh:n?.mesh??null};
-        });
-        const skins=(doc.skins||[]).map((sk,si)=>{
-          const joints=(sk.joints||[]).slice();
-          let ibms=null;
-          if(sk.inverseBindMatrices!==undefined){
-            try{
-              const rawIBM=accessor(sk.inverseBindMatrices,'MAT4',true);
-              if(rawIBM.length===joints.length*16){
-                ibms=[];
-                for(let j=0;j<joints.length;j++){
-                  const m=Float64Array.from(rawIBM.subarray(j*16,j*16+16));
-                  m[12]*=units;m[13]*=units;m[14]*=units;
-                  ibms.push(m);
-                }
-              }
-            }catch{}
-          }
-          if(!ibms)ibms=joints.map(()=>FM.I());
-          return {index:si,name:sk.name||('Skin '+si),skeleton:sk.skeleton??null,joints,inverseBindMatrices:ibms};
-        });
-        const animations=(doc.animations||[]).map((anim,ai)=>{
-          const samplers=(anim.samplers||[]).map(sp=>{
-            try{
-              const times=accessor(sp.input,'SCALAR');
-              const outDef=doc.accessors?.[sp.output];
-              const values=accessor(sp.output,outDef?.type,true);
-              const comps=dimensions[outDef?.type]||1;
-              return {times,values,comps,interpolation:sp.interpolation||'LINEAR'};
-            }catch{return null;}
-          });
-          const channels=(anim.channels||[]).filter(ch=>ch?.target&&Number.isInteger(ch.target.node)&&samplers[ch.sampler]).map(ch=>({
-            node:ch.target.node,path:ch.target.path,sampler:ch.sampler
-          }));
-          let duration=0;
-          for(const sp of samplers)if(sp?.times?.length)duration=Math.max(duration,sp.times[sp.times.length-1]);
-          return {index:ai,name:anim.name||('Animation '+(ai+1)),duration,channels,samplers};
-        });
-        const skinnedMeshes=[];
-        for(let i=0;i<defs.length;i++){
-          const nd=defs[i];
-          if(nd?.skin!==undefined&&nd.mesh!==undefined){
-            const raw=geometry(nd.mesh);
-            if(raw)skinnedMeshes.push({nodeIndex:i,meshIndex:nd.mesh,skinIndex:nd.skin,name:nd.name||doc.meshes?.[nd.mesh]?.name||('Skinned '+i),raw});
-          }
-        }
-        skeletonData={nodes:skelNodes,skins,animations,skinnedMeshes,units};
-      }
-      return {
-        objects,
-        materials: importedMaterials,
-        images,
-        skeletonData,
-        importReport: {
-          format: 'glTF',
-          missingBuffers,
-          missingImages,
-          skippedImages,
-          skippedPrimitives,
-          skippedMeshes,
-          skippedNodes,
-          unsupportedExtensions,
-          ignoredFeatures
-        }
-      };
+      }catch(e){if(e?.code==='SOURCE_FOLDER_REQUIRED'||e?.grant)throw e;}
+      const parsed=await parseInWorker('gltf',buf,{extBuf,units,allowSkeletonOnly:!!allowSkeletonOnly});
+      const hashes=parsed.objects.map(()=>FrameHash.newId());
+      const objects=parsed.objects.map((o,i)=>({
+        hash:hashes[i],name:o.name,parent:o.parentIndex>=0?hashes[o.parentIndex]:null,
+        matrix:o.matrix,flags:3,type:o.meshIndex>=0?1:0,raw:o.meshIndex>=0?parsed.meshes[o.meshIndex]:null
+      }));
+      return {objects,materials:parsed.materials,images:parsed.images,skeletonData:parsed.skeletonData,importReport:parsed.importReport};
     }
     function warmImportedSurfaces(r,objects,catalog){
       if(!catalog.length)return;

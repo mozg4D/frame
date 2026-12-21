@@ -3437,6 +3437,32 @@ export async function loadFrameWasm(wasmSource) {
                 if (pData) ex.frame_wasm_free(pData);
             }
         },
+        parseStep(bytes) {
+            const u8Arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+            const pData = u8Arr.byteLength ? allocBytes(u8Arr) : 0;
+            try {
+                return unpackStpo(takeBytesHandle(ex.frame_wasm_parse_step(pData, u8Arr.byteLength >>> 0)));
+            } finally {
+                if (pData) ex.frame_wasm_free(pData);
+            }
+        },
+        decodeGltf(bytes, externalResources = null, options = {}) {
+            const u8Arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+            const extArr = externalResources && externalResources.length ? packGlte(externalResources) : null;
+            const pData = u8Arr.byteLength ? allocBytes(u8Arr) : 0;
+            const pExt = extArr && extArr.byteLength ? allocBytes(extArr) : 0;
+            try {
+                return unpackGlto(takeBytesHandle(ex.frame_wasm_decode_gltf(
+                    pData, u8Arr.byteLength >>> 0,
+                    pExt, extArr ? (extArr.byteLength >>> 0) : 0,
+                    options.units ?? 1000,
+                    options.allowSkeletonOnly ? 1 : 0
+                )));
+            } finally {
+                if (pExt) ex.frame_wasm_free(pExt);
+                if (pData) ex.frame_wasm_free(pData);
+            }
+        },
     };
 
     function unpackSvgo(bytes) {
@@ -3637,6 +3663,202 @@ export async function loadFrameWasm(wasmSource) {
             }
         }
         return { items, report };
+    }
+
+    function packGlte(resources) {
+        const encs = resources.map(r => {
+            const uri = textEncoder.encode(String(r.uri || ''));
+            const data = (!r.missing && r.bytes) ? (r.bytes instanceof Uint8Array ? r.bytes : new Uint8Array(r.bytes)) : null;
+            return { missing: !!r.missing, uri, data };
+        });
+        let total = 8;
+        for (const e of encs) total += 1 + 4 + e.uri.byteLength + 4 + (e.data ? e.data.byteLength : 0);
+        const out = new Uint8Array(total);
+        const d = new DataView(out.buffer);
+        out[0] = 0x47; out[1] = 0x4c; out[2] = 0x54; out[3] = 0x45; // GLTE
+        d.setUint32(4, encs.length, true);
+        let o = 8;
+        for (const e of encs) {
+            out[o++] = e.missing ? 1 : 0;
+            d.setUint32(o, e.uri.byteLength, true); o += 4;
+            out.set(e.uri, o); o += e.uri.byteLength;
+            const dl = e.data ? e.data.byteLength : 0;
+            d.setUint32(o, dl, true); o += 4;
+            if (dl) { out.set(e.data, o); o += dl; }
+        }
+        return out;
+    }
+
+    function unpackStpo(bytes) {
+        const d = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        if (bytes.byteLength < 8 || d.getUint32(0, true) !== 0x4f505453) throw new Error('Invalid STPO response');
+        let o = 4;
+        const rU32 = () => { const v = d.getUint32(o, true); o += 4; return v; };
+        const rStr = () => { const n = rU32(); const s = n ? textDecoder.decode(bytes.subarray(o, o + n)) : ''; o += n; return s; };
+        const align4 = () => { o = (o + 3) & ~3; };
+        const pc = rU32();
+        const parts = new Array(pc);
+        for (let i = 0; i < pc; i++) {
+            const name = rStr();
+            const vc = rU32(), tc = rU32();
+            align4();
+            const pb = vc * 12;
+            const vertices = vc ? (((bytes.byteOffset + o) & 3) === 0 ? new Float32Array(bytes.buffer, bytes.byteOffset + o, vc * 3).slice() : new Float32Array(bytes.slice(o, o + pb).buffer)) : new Float32Array(0);
+            o += pb;
+            const ib = tc * 12;
+            const indices = tc ? (((bytes.byteOffset + o) & 3) === 0 ? new Uint32Array(bytes.buffer, bytes.byteOffset + o, tc * 3).slice() : new Uint32Array(bytes.slice(o, o + ib).buffer)) : new Uint32Array(0);
+            o += ib;
+            parts[i] = { name, raw: { vertices, indices } };
+        }
+        return { parts };
+    }
+
+    function unpackGlto(bytes) {
+        const d = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        if (bytes.byteLength < 8 || d.getUint32(0, true) !== 0x4f544c47) throw new Error('Invalid GLTO response');
+        let o = 4;
+        const rU8 = () => bytes[o++];
+        const rU32 = () => { const v = d.getUint32(o, true); o += 4; return v; };
+        const rI32 = () => { const v = d.getInt32(o, true); o += 4; return v; };
+        const rF64 = () => { const v = d.getFloat64(o, true); o += 8; return v; };
+        const rStr = () => { const n = rU32(); const s = n ? textDecoder.decode(bytes.subarray(o, o + n)) : ''; o += n; return s; };
+        const rStrVec = () => { const n = rU32(), a = new Array(n); for (let i = 0; i < n; i++) a[i] = rStr(); return a; };
+        const a4 = () => { o = (o + 3) & ~3; };
+        const a8 = () => { o = (o + 7) & ~7; };
+        const rF32Arr = count => {
+            const b = count * 4;
+            const arr = count ? (((bytes.byteOffset + o) & 3) === 0 ? new Float32Array(bytes.buffer, bytes.byteOffset + o, count).slice() : new Float32Array(bytes.slice(o, o + b).buffer)) : new Float32Array(0);
+            o += b; return arr;
+        };
+        const rU32Arr = count => {
+            const b = count * 4;
+            const arr = count ? (((bytes.byteOffset + o) & 3) === 0 ? new Uint32Array(bytes.buffer, bytes.byteOffset + o, count).slice() : new Uint32Array(bytes.slice(o, o + b).buffer)) : new Uint32Array(0);
+            o += b; return arr;
+        };
+        const rU16Arr = count => {
+            const b = count * 2;
+            const arr = count ? (((bytes.byteOffset + o) & 1) === 0 ? new Uint16Array(bytes.buffer, bytes.byteOffset + o, count).slice() : new Uint16Array(bytes.slice(o, o + b).buffer)) : new Uint16Array(0);
+            o += b; return arr;
+        };
+        const rF64Arr = count => {
+            const b = count * 8;
+            const arr = count ? (((bytes.byteOffset + o) & 7) === 0 ? new Float64Array(bytes.buffer, bytes.byteOffset + o, count).slice() : new Float64Array(bytes.slice(o, o + b).buffer)) : new Float64Array(0);
+            o += b; return arr;
+        };
+
+        const imgCount = rU32(), images = new Array(imgCount);
+        for (let i = 0; i < imgCount; i++) {
+            if (rU8()) { const len = rU32(); images[i] = bytes.slice(o, o + len); o += len; }
+            else images[i] = null;
+        }
+        const matCount = rU32(), materials = new Array(matCount);
+        for (let i = 0; i < matCount; i++) {
+            const name = rStr();
+            const h = rF64(), s = rF64(), l = rF64(), rough = rF64(), metal = rF64(), emm = rF64(), opac = rF64(), bump = rF64(), aoStrength = rF64(), alphaCutoff = rF64();
+            const alphaMode = rU8();
+            const normalImage = rI32(), aoImage = rI32(), image = rI32(), emissionImage = rI32(), metalRoughImage = rI32(), texcoord = rI32();
+            const emissionFactor = rU8() ? [rF64(), rF64(), rF64()] : null;
+            let transform = undefined;
+            if (rU8()) {
+                const tf = rU8(), ox = rF64(), oy = rF64(), sx = rF64(), sy = rF64(), rot = rF64(), tc = rI32();
+                transform = {};
+                if (tf & 1) transform.offset = [ox, oy];
+                if (tf & 2) transform.scale = [sx, sy];
+                if (tf & 4) transform.rotation = rot;
+                if (tf & 8) transform.texCoord = tc;
+            }
+            materials[i] = {
+                name, h, s, l, rough, metal, emm, opac, bump,
+                opacityChannel: 3, roughChannel: 1, metalChannel: 2, aoChannel: 0,
+                aoStrength, alphaMode, alphaCutoff,
+                normalImage: normalImage >= 0 ? normalImage : undefined,
+                aoImage: aoImage >= 0 ? aoImage : undefined,
+                image: image >= 0 ? image : undefined,
+                emissionImage: emissionImage >= 0 ? emissionImage : undefined,
+                emissionFactor,
+                metalRoughImage: metalRoughImage >= 0 ? metalRoughImage : undefined,
+                texcoord, transform,
+            };
+        }
+        const meshCount = rU32(), meshes = new Array(meshCount);
+        for (let i = 0; i < meshCount; i++) {
+            const vc = rU32(), tc = rU32(), hasUV = rU8() !== 0, hasSkin = rU8() !== 0;
+            a4();
+            const vertices = rF32Arr(vc * 3);
+            const indices = rU32Arr(tc * 3);
+            const uv = hasUV ? rF32Arr(tc * 6) : null;
+            const skinning = hasSkin ? { joints: rU16Arr(vc * 4), weights: rF32Arr(vc * 4) } : null;
+            const rc = rU32(), ranges = new Array(rc);
+            for (let j = 0; j < rc; j++) {
+                const start = rU32(), count = rU32(), mat = rI32();
+                ranges[j] = { start, count, material: mat >= 0 ? mat : undefined };
+            }
+            meshes[i] = { vertices, indices, uv, skinning, ranges, nativeExact: true, vertexCount: vc, triangleCount: tc };
+        }
+        const objCount = rU32(), objects = new Array(objCount);
+        for (let i = 0; i < objCount; i++) {
+            const parentIndex = rI32(), meshIndex = rI32(), name = rStr();
+            const matrix = new Float64Array(12);
+            for (let k = 0; k < 12; k++) matrix[k] = rF64();
+            objects[i] = { parentIndex, meshIndex, name, matrix };
+        }
+        let skeletonData = null;
+        if (rU8()) {
+            const units = rF64();
+            const nc = rU32(), nodes = new Array(nc);
+            for (let i = 0; i < nc; i++) {
+                const index = rI32(), parent = rI32(), skin = rI32(), mesh = rI32(), name = rStr();
+                const cc = rU32(), children = new Array(cc);
+                for (let j = 0; j < cc; j++) children[j] = rI32();
+                let matrix = null;
+                if (rU8()) { matrix = new Float64Array(16); for (let k = 0; k < 16; k++) matrix[k] = rF64(); }
+                const t = [rF64(), rF64(), rF64()], r = [rF64(), rF64(), rF64(), rF64()], s = [rF64(), rF64(), rF64()];
+                nodes[i] = { index, name, parent, children, matrix, t, r, s, skin: skin >= 0 ? skin : null, mesh: mesh >= 0 ? mesh : null };
+            }
+            const skc = rU32(), skins = new Array(skc);
+            for (let i = 0; i < skc; i++) {
+                const index = rI32(), skeleton = rI32(), name = rStr();
+                const jc = rU32(), joints = new Array(jc);
+                for (let j = 0; j < jc; j++) joints[j] = rI32();
+                const ic = rU32(), inverseBindMatrices = new Array(ic);
+                for (let j = 0; j < ic; j++) { const m = new Float64Array(16); for (let k = 0; k < 16; k++) m[k] = rF64(); inverseBindMatrices[j] = m; }
+                skins[i] = { index, name, skeleton: skeleton >= 0 ? skeleton : null, joints, inverseBindMatrices };
+            }
+            const ac = rU32(), animations = new Array(ac);
+            for (let i = 0; i < ac; i++) {
+                const index = rI32(), name = rStr(), duration = rF64();
+                const spc = rU32(), samplers = new Array(spc);
+                for (let j = 0; j < spc; j++) {
+                    if (rU8()) {
+                        const comps = rU32(), interpolation = rStr();
+                        const tl = rU32(); a8(); const times = rF64Arr(tl);
+                        const vl = rU32(); a8(); const values = rF64Arr(vl);
+                        samplers[j] = { times, values, comps, interpolation };
+                    } else samplers[j] = null;
+                }
+                const chc = rU32(), channels = new Array(chc);
+                for (let j = 0; j < chc; j++) { const node = rI32(), sampler = rI32(), path = rStr(); channels[j] = { node, path, sampler }; }
+                animations[i] = { index, name, duration, channels, samplers };
+            }
+            const smc = rU32(), skinnedMeshes = new Array(smc);
+            for (let i = 0; i < smc; i++) {
+                const nodeIndex = rI32(), meshIndex = rI32(), gltfMeshIndex = rI32(), skinIndex = rI32(), name = rStr();
+                skinnedMeshes[i] = { nodeIndex, meshIndex: gltfMeshIndex, skinIndex, name, raw: meshes[meshIndex] };
+            }
+            skeletonData = { nodes, skins, animations, skinnedMeshes, units };
+        }
+        const missingBuffers = rStrVec(), missingImages = rStrVec(), skippedImages = rStrVec();
+        const spc = rU32(), skippedPrimitives = new Array(spc);
+        for (let i = 0; i < spc; i++) skippedPrimitives[i] = { mesh: rI32(), primitive: rI32(), reason: rStr() };
+        const smsc = rU32(), skippedMeshes = new Array(smsc);
+        for (let i = 0; i < smsc; i++) skippedMeshes[i] = rI32();
+        const snc = rU32(), skippedNodes = new Array(snc);
+        for (let i = 0; i < snc; i++) skippedNodes[i] = { node: rI32(), reason: rStr() };
+        const unsupportedExtensions = rStrVec(), ignoredFeatures = rStrVec();
+        return {
+            objects, meshes, materials, images, skeletonData,
+            importReport: { format: 'glTF', missingBuffers, missingImages, skippedImages, skippedPrimitives, skippedMeshes, skippedNodes, unsupportedExtensions, ignoredFeatures },
+        };
     }
 
     function unpackSpr1(bytes) {

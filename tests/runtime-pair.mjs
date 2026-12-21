@@ -1983,6 +1983,66 @@ try {
     assert.ok(a5b.meshParses >= b5b.meshParses + 4, `Phase 5b-1 meshParses did not increment (${b5b.meshParses} -> ${a5b.meshParses})`);
     console.log(`PASS Phase 5b-1 pair (SVG octagon + 3MF box + DXF unicode-R2000 & 3dface, maxDelta=${maxIoDelta.toFixed(6)} mm, meshParses=+${a5b.meshParses - b5b.meshParses})`);
   }
+  // Phase 5b-2: Paired WebGPU PWA vs DX12 EXE Unified STEP & glTF/GLB parity
+  {
+    const b5b2 = (await web('diagnostics.frame')).wasm.stats;
+    let maxStepGltfDelta = 0;
+    const compareBounds2 = (label, a, b, tol = 1e-4) => {
+      for (const k of ['min', 'max']) {
+        for (let i = 0; i < 3; i++) {
+          const d = Math.abs(a[k][i] - b[k][i]);
+          const limit = Math.max(tol, Math.max(Math.abs(a[k][i]), Math.abs(b[k][i])) * 2e-7);
+          maxStepGltfDelta = Math.max(maxStepGltfDelta, d);
+          assert.ok(d <= limit, `${label} bounds.${k}[${i}] delta ${d} > ${limit} (PWA=${a[k][i]} EXE=${b[k][i]})`);
+        }
+      }
+    };
+
+    // 1. STEP washer.step, rounded-cube-rounded-cube.step, mixed.step
+    for (const stpName of ['washer.step', 'rounded-cube-rounded-cube.step', 'mixed.step']) {
+      const stpB64 = (await readFile(join(repoRoot, 'tests/scenes/step', stpName))).toString('base64');
+      await Promise.all([
+        web('scene.open', { name: stpName, base64: stpB64 }),
+        native('scene.open', { name: stpName, base64: stpB64 }),
+      ]);
+      const [wS, nS] = await Promise.all([web('scene.inspect'), native('scene.inspect')]);
+      const wM = wS.objects.filter(o => o.mesh), nM = nS.objects.filter(o => o.mesh);
+      assert.equal(wM.length, nM.length, `Phase 5b-2 STEP ${stpName} mesh count`);
+      for (let i = 0; i < wM.length; i++) {
+        assert.equal(wM[i].mesh.triangles, nM[i].mesh.triangles, `Phase 5b-2 STEP ${stpName}[${i}] triangles`);
+        assert.equal(wM[i].mesh.vertices, nM[i].mesh.vertices, `Phase 5b-2 STEP ${stpName}[${i}] vertices`);
+        compareBounds2(`Phase 5b-2 STEP ${stpName}[${i}]`, wM[i].bounds, nM[i].bounds, 1e-4);
+      }
+    }
+
+    // 2. glTF JSON with embedded data URI (material-selects.gltf) + GLB export->open roundtrip on both hosts
+    const gltfB64 = (await readFile(join(repoRoot, 'tests/scenes/material-selects.gltf'))).toString('base64');
+    await Promise.all([
+      web('scene.open', { name: 'material-selects.gltf', base64: gltfB64 }),
+      native('scene.open', { name: 'material-selects.gltf', base64: gltfB64 }),
+    ]);
+    const [wG, nG] = await Promise.all([web('scene.inspect'), native('scene.inspect')]);
+    const wGM = wG.objects.filter(o => o.mesh), nGM = nG.objects.filter(o => o.mesh);
+    assert.equal(wGM.length, nGM.length, 'Phase 5b-2 glTF mesh count');
+    assert.equal(wGM[0].mesh.triangles, nGM[0].mesh.triangles, 'Phase 5b-2 glTF triangle count');
+    assert.equal(wGM[0].mesh.vertices, nGM[0].mesh.vertices, 'Phase 5b-2 glTF welded vertex count');
+    compareBounds2('Phase 5b-2 glTF material-selects', wGM[0].bounds, nGM[0].bounds, 1e-4);
+
+    const exportedGlb = await web('scene.export', { format: 'glb', includeData: true });
+    await Promise.all([
+      web('scene.open', { name: 'pair-roundtrip.glb', base64: exportedGlb.base64 }),
+      native('scene.open', { name: 'pair-roundtrip.glb', base64: exportedGlb.base64 }),
+    ]);
+    const [wGlb, nGlb] = await Promise.all([web('scene.inspect'), native('scene.inspect')]);
+    const wGlbM = wGlb.objects.filter(o => o.mesh), nGlbM = nGlb.objects.filter(o => o.mesh);
+    assert.equal(wGlbM.length, nGlbM.length, 'Phase 5b-2 GLB roundtrip mesh count');
+    assert.equal(wGlbM[0].mesh.triangles, nGlbM[0].mesh.triangles, 'Phase 5b-2 GLB roundtrip triangle count');
+    compareBounds2('Phase 5b-2 GLB roundtrip', wGlbM[0].bounds, nGlbM[0].bounds, 1e-4);
+
+    const a5b2 = (await web('diagnostics.frame')).wasm.stats;
+    assert.ok(a5b2.meshParses >= b5b2.meshParses + 5, `Phase 5b-2 meshParses did not increment (${b5b2.meshParses} -> ${a5b2.meshParses})`);
+    console.log(`PASS Phase 5b-2 pair (STEP washer + rounded-cube + mixed + glTF + GLB roundtrip, maxDelta=${maxStepGltfDelta.toFixed(6)} mm, meshParses=+${a5b2.meshParses - b5b2.meshParses})`);
+  }
   await checkStaleCore(session);
   if(process.argv.includes('--large-cloner')) {
     console.log('Checking 250500 placements including the last four');

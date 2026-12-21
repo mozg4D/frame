@@ -329,6 +329,8 @@ set(CORE_IO_EXPORTS
     _frame_wasm_decode_svg
     _frame_wasm_decode_3mf
     _frame_wasm_parse_dxf
+    _frame_wasm_parse_step
+    _frame_wasm_decode_gltf
 )
 add_executable(frame_core_io_wasm
     wasm_geometry_api.cpp

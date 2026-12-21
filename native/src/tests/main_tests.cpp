@@ -16004,6 +16004,77 @@ static void testSharedPwaCore(JobSystem& jobs) {
             CHECK(sDxfUni.count() == 2u && foundUtf8Layer,
                   "Phase 5b-1 importDxfBytes preserves root Group + exact UTF-8 layer name matching PWA");
         }
+
+        // Phase 5b-2: Unified C++23 STEP (parseStepWeb) & glTF 2.0/GLB (decodeGltfWeb + extractGltfExternalUris)
+        {
+            // 1. Minimal ISO 10303-21 planar square face via parseStepWeb + surface_builder::buildSplineCell
+            const std::string minStep =
+                "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('t'),'2;1');\nFILE_NAME('t','2026',(''),(''),'','','');\n"
+                "FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n"
+                "#1=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n"
+                "#2=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNIT_ASSIGNED_CONTEXT((#1))REPRESENTATION_CONTEXT('3D','3D'));\n"
+                "#10=CARTESIAN_POINT('',(0.,0.,0.));\n#11=CARTESIAN_POINT('',(10.,0.,0.));\n"
+                "#12=CARTESIAN_POINT('',(10.,20.,0.));\n#13=CARTESIAN_POINT('',(0.,20.,0.));\n"
+                "#14=DIRECTION('',(0.,0.,1.));\n#15=DIRECTION('',(1.,0.,0.));\n#16=DIRECTION('',(0.,1.,0.));\n"
+                "#17=AXIS2_PLACEMENT_3D('',#10,#14,#15);\n#18=PLANE('',#17);\n"
+                "#20=VERTEX_POINT('',#10);#21=VERTEX_POINT('',#11);#22=VERTEX_POINT('',#12);#23=VERTEX_POINT('',#13);\n"
+                "#24=VECTOR('',#15,1.);#25=VECTOR('',#16,1.);\n"
+                "#26=LINE('',#10,#24);#27=LINE('',#11,#25);#28=LINE('',#12,#24);#29=LINE('',#13,#25);\n"
+                "#30=EDGE_CURVE('',#20,#21,#26,.T.);#31=EDGE_CURVE('',#21,#22,#27,.T.);\n"
+                "#32=EDGE_CURVE('',#22,#23,#28,.F.);#33=EDGE_CURVE('',#23,#20,#29,.F.);\n"
+                "#34=ORIENTED_EDGE('',*,*,#30,.T.);#35=ORIENTED_EDGE('',*,*,#31,.T.);\n"
+                "#36=ORIENTED_EDGE('',*,*,#32,.T.);#37=ORIENTED_EDGE('',*,*,#33,.T.);\n"
+                "#38=EDGE_LOOP('',(#34,#35,#36,#37));#39=FACE_OUTER_BOUND('',#38,.T.);\n"
+                "#40=ADVANCED_FACE('',(#39),#18,.T.);#41=OPEN_SHELL('',(#40));\n"
+                "#42=SHELL_BASED_SURFACE_MODEL('Plate',(#41));\n"
+                "ENDSEC;\nEND-ISO-10303-21;\n";
+            io::ParsedStepScene stpOut{};
+            std::string stpErr;
+            CHECK(io::parseStepWeb({reinterpret_cast<const u8*>(minStep.data()), minStep.size()}, stpOut, &stpErr) &&
+                  stpOut.parts.size() == 1u && stpOut.parts[0].name == "Plate" && stpOut.parts[0].indices.size() == 6u,
+                  "Phase 5b-2 parseStepWeb tessellates planar STEP face via shared surface_builder");
+
+            const std::string badMapped =
+                "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n"
+                "#1=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n"
+                "#2=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNIT_ASSIGNED_CONTEXT((#1))REPRESENTATION_CONTEXT('3D','3D'));\n"
+                "#3=MAPPED_ITEM('',#1,#2);\nENDSEC;\nEND-ISO-10303-21;\n";
+            io::ParsedStepScene stpBad{};
+            CHECK(!io::parseStepWeb({reinterpret_cast<const u8*>(badMapped.data()), badMapped.size()}, stpBad, &stpErr) &&
+                  stpErr.find("mapped assemblies") != std::string::npos,
+                  "Phase 5b-2 parseStepWeb rejects MAPPED_ITEM atomically when rejectAssemblies=true");
+
+            // 2. glTF 2.0 decodeGltfWeb: KHR_materials_pbrSpecularGlossiness + KHR_texture_transform + EXT_mesh_gpu_instancing + extractGltfExternalUris
+            const std::string extGltf =
+                "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":36,\"uri\":\"mesh.bin\"}],"
+                "\"images\":[{\"uri\":\"albedo.png\"},{\"uri\":\"data:image/png;base64,AA==\"}]}";
+            std::vector<std::string> uris;
+            CHECK(io::extractGltfExternalUris({reinterpret_cast<const u8*>(extGltf.data()), extGltf.size()}, uris) &&
+                  uris.size() == 2u && uris[0] == "mesh.bin" && uris[1] == "albedo.png",
+                  "Phase 5b-2 extractGltfExternalUris extracts non-data buffer and image URIs");
+
+            std::vector<u8> binData(60, 0u);
+            const f32 verts[9] = {0.f,0.f,0.f, 1.f,0.f,0.f, 0.f,1.f,0.f};
+            const f32 trs[6] = {1.f,0.f,0.f, 2.f,0.f,0.f};
+            std::memcpy(binData.data(), verts, 36);
+            std::memcpy(binData.data() + 36, trs, 24);
+            const std::string synGltf =
+                "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],"
+                "\"nodes\":[{\"name\":\"Inst\",\"mesh\":0,\"extensions\":{\"EXT_mesh_gpu_instancing\":{\"attributes\":{\"TRANSLATION\":1}}}}],"
+                "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"material\":0}]}],"
+                "\"materials\":[{\"name\":\"SG\",\"extensions\":{\"KHR_materials_pbrSpecularGlossiness\":{\"diffuseFactor\":[1,0,0,1],\"glossinessFactor\":0.25}}}],"
+                "\"buffers\":[{\"byteLength\":60,\"uri\":\"b.bin\"}],"
+                "\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},{\"buffer\":0,\"byteOffset\":36,\"byteLength\":24}],"
+                "\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},{\"bufferView\":1,\"componentType\":5126,\"count\":2,\"type\":\"VEC3\"}]}";
+            io::GltfExternalResource extRes{"b.bin", binData, false};
+            io::ParsedGltfScene gltfOut{};
+            std::string gltfErr;
+            CHECK(io::decodeGltfWeb({reinterpret_cast<const u8*>(synGltf.data()), synGltf.size()},
+                                    std::span<const io::GltfExternalResource>(&extRes, 1u), gltfOut, &gltfErr) &&
+                  gltfOut.objects.size() == 3u && std::abs(gltfOut.objects[1].matrix[9] - 1000.0) < 1e-6 &&
+                  gltfOut.materials.size() == 1u && std::abs(gltfOut.materials[0].rough - 75.0) < 1e-6,
+                  "Phase 5b-2 decodeGltfWeb decodes EXT_mesh_gpu_instancing + KHR_materials_pbrSpecularGlossiness");
+        }
     }
 
 }
