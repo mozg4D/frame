@@ -423,7 +423,21 @@ function(frame_deploy_runtime_dlls TARGET_NAME)
 endfunction()
 
 # =============================================================================
-# Embedded Single-File Runtime Resource Bundle (Shaders + Agility 621 + Stock Assets + Icon)
+# Standalone Lightweight C++23 MCP Hub (zero DX12/GPU/Node.js deps; embedded in FRMB)
+# =============================================================================
+
+add_executable(frame_hub
+    src/mcp_hub/main.cpp
+)
+set_target_properties(frame_hub PROPERTIES OUTPUT_NAME "frame-hub")
+target_link_libraries(frame_hub PRIVATE
+    frame_compile_opts
+    ws2_32.lib
+    bcrypt.lib
+)
+
+# =============================================================================
+# Embedded Single-File Runtime Resource Bundle (Shaders + Agility 621 + Stock Assets + Icon + MCP Hub)
 # =============================================================================
 
 set(FRAME_BUNDLE_DIR "${CMAKE_CURRENT_BINARY_DIR}/embedded_bundle")
@@ -447,13 +461,15 @@ if(Python3_Interpreter_FOUND)
             --agility "${FRAME_AGILITY_DIR}/bin/x64"
             --repo-root "${CMAKE_CURRENT_SOURCE_DIR}/.."
             --out-dir "${FRAME_BUNDLE_DIR}"
+            --hub-exe "$<TARGET_FILE:frame_hub>"
         DEPENDS ${ALL_DXIL_SHADERS}
             ${FRAME_STOCK_MODELS}
             ${FRAME_STOCK_TEXTURES}
+            frame_hub
             "${CMAKE_CURRENT_SOURCE_DIR}/cmake/pack_bundle.py"
             "${FRAME_AGILITY_DIR}/bin/x64/D3D12Core.dll"
             "${FRAME_AGILITY_DIR}/bin/x64/D3D12StateObjectCompiler.dll"
-        COMMENT "Packing standalone embedded resource bundle (shaders + Agility SDK 621 + stock assets + icon)"
+        COMMENT "Packing standalone embedded resource bundle (shaders + Agility SDK 621 + stock assets + icon + frame-hub.exe)"
         VERBATIM
     )
     add_custom_target(frame_bundle_gen DEPENDS "${FRAME_BUNDLE_BIN}" "${FRAME_BUNDLE_ICO}" "${FRAME_BUNDLE_RC}")
@@ -485,6 +501,7 @@ endif()
 
 add_executable(frame_native
     src/app_frame/main.cpp
+    src/app_frame/mcp_bridge_client.cpp
     src/app_frame/viewport_bounds.cpp
     src/app_frame/viewport_picking.cpp
     ${FRAME_NATIVE_RC_SRC}
@@ -524,6 +541,7 @@ target_link_libraries(frame_native PRIVATE
     frame_io
     frame_editor
     comdlg32.lib
+    ws2_32.lib
 )
 add_dependencies(frame_native frame_shaders)
 frame_deploy_runtime_dlls(frame_native)

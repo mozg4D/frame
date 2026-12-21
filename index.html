@@ -6,7 +6,7 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-cpQKzPEFdIDJteOrAvhPmNJyItjoXywWn3+vlLeA1tU=">
+<meta name="frame-wasm" content="sha256-0ZMoNwZJDM/UOVv8ObxDMFMI7y8Bx922DijU+jZC1Ao=">
 <meta name="frame-version" content="2026 22 dec 01:15">
 <title>Frame</title>
 <style>
@@ -76531,6 +76531,51 @@ return splinePipelinePromise;
 
       const listTools=()=>Array.from(tools.values(),({run,...descriptor})=>copy(descriptor));
       window.frameAI=Object.freeze({version,listTools,call:(name,args)=>call(name,args),batch:(commands,options={})=>call('api.batch',{...options,commands}),ready:api.ready});
+      // Silent local MCP Hub bridge (connects PWA tab to ws://127.0.0.1:38450/attach when frame-hub.exe is running)
+      if(typeof WebSocket==='function'&&location.protocol!=='file:'){
+        let hubWs=null,hubBackoff=1500,hubLastSig='';
+        const hubState=(type)=>({type,kind:'pwa',name:String(sceneFileName||'scene.hash'),file:String(sceneFileName||''),focused:typeof document.hasFocus==='function'?document.hasFocus():true});
+        const hubPushState=(type='update')=>{
+          if(!hubWs||hubWs.readyState!==1)return;
+          const st=hubState(type),sig=st.name+'|'+st.focused;
+          if(type==='update'&&sig===hubLastSig)return;
+          hubLastSig=sig;
+          try{hubWs.send(JSON.stringify(st));}catch(_){}
+        };
+        const hubConnect=()=>{
+          let ws;
+          try{ws=new WebSocket('ws://127.0.0.1:38450/attach');}catch(_){setTimeout(hubConnect,hubBackoff=Math.min(hubBackoff*1.5,5000));return;}
+          hubWs=ws;
+          ws.onopen=()=>{hubBackoff=1500;hubLastSig='';hubPushState('hello');};
+          ws.onmessage=async(ev)=>{
+            let msg;try{msg=JSON.parse(String(ev.data||''));}catch(_){return;}
+            if(!msg||msg.type!=='request'||!msg.id)return;
+            const p=msg.payload||{};
+            try{
+              let res;
+              if(p.op==='listTools'){res=listTools();}
+              else if(p.op==='batch'||p.op==='api.batch'){res=await window.frameAI.batch(p.calls||p.commands||[],{continueOnError:p.stopOnError===false});}
+              else if(p.op==='call'&&p.tool==='view.screenshot'){
+                const cv=document.querySelector('canvas');
+                const url=cv&&typeof cv.toDataURL==='function'?cv.toDataURL('image/jpeg',0.85):'';
+                const comma=url.indexOf(',');
+                if(comma<0)throw Error('Viewport canvas is unavailable for screenshot');
+                res={mimeType:'image/jpeg',width:cv.width,height:cv.height,data:url.slice(comma+1)};
+              }else if(p.op==='call'){res=await window.frameAI.call(p.tool||p.name,p.args||{});}
+              else{throw Error('Unsupported op: '+p.op);}
+              if(ws.readyState===1)ws.send(JSON.stringify({type:'response',id:msg.id,ok:true,result:res??null}));
+            }catch(err){
+              if(ws.readyState===1)ws.send(JSON.stringify({type:'response',id:msg.id,ok:false,error:err?.message||String(err)}));
+            }
+          };
+          ws.onclose=()=>{if(hubWs===ws)hubWs=null;setTimeout(hubConnect,hubBackoff=Math.min(hubBackoff*1.5,5000));};
+          ws.onerror=()=>{try{ws.close();}catch(_){}};
+        };
+        window.addEventListener('focus',()=>hubPushState('update'));
+        window.addEventListener('blur',()=>hubPushState('update'));
+        setInterval(()=>hubPushState('update'),2500);
+        setTimeout(hubConnect,300);
+      }
       const modelContext=document.modelContext;
       if(typeof modelContext?.registerTool==='function'){
         const families=new Set(['app','scene','instance','transform','measure','spline','mesh','geometry','material','selection','edit','view','animation','morph','tag','collab']);

@@ -149,6 +149,10 @@ def build_base_bundle(args: argparse.Namespace) -> None:
             if os.path.isfile(full) and fn.lower().endswith((".webp", ".png", ".jpg", ".jpeg")):
                 items.append((f"textures/{fn}", open(full, "rb").read()))
 
+    # 5. Embedded standalone MCP Hub binary (unpacked to %LOCALAPPDATA%\Frame\frame-hub.exe)
+    if args.hub_exe and os.path.isfile(args.hub_exe):
+        items.append(("bin/frame-hub.exe", open(args.hub_exe, "rb").read()))
+
     packed: list[tuple[bytes, int, bytes]] = []
     for key, raw in items:
         gz = gzip.compress(raw, compresslevel=9, mtime=0)
@@ -362,6 +366,7 @@ def main() -> None:
     ap.add_argument("--out-dir", default="")
     ap.add_argument("--exe", default="")
     ap.add_argument("--modules-bin", default="")
+    ap.add_argument("--hub-exe", default="")
     args = ap.parse_args()
 
     if args.mode == "base":

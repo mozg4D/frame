@@ -45,4 +45,9 @@ std::filesystem::path ensureEmbeddedAssets(const std::filesystem::path& exeDir);
 // Returns a per-user cache root under %LOCALAPPDATA%\Frame (or temp fallback).
 std::filesystem::path getFrameAppCacheRoot();
 
+// Extracts embedded (or sibling dev-build) frame-hub.exe to %LOCALAPPDATA%\Frame\frame-hub.exe
+// and silently triggers `frame-hub.exe --install-mcp` once so installed AI clients
+// (Antigravity, Claude Code, Codex, Cursor) discover Frame automatically regardless of Frame.exe's path.
+std::filesystem::path ensureEmbeddedMcpHub(const std::filesystem::path& exeDir);
+
 } // namespace frame::gpu
