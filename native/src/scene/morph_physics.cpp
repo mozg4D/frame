@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -11,420 +12,20 @@ namespace frame {
 
 namespace {
 
-void setIdentity3x3(f64 R[9]) {
-    R[0] = 1; R[1] = 0; R[2] = 0;
-    R[3] = 0; R[4] = 1; R[5] = 0;
-    R[6] = 0; R[7] = 0; R[8] = 1;
-}
-
-void rotationBetweenUnitVecs(Vec3d a, Vec3d b, f64 R[9]) {
-    const f64 c = std::clamp(dot(a, b), -1.0, 1.0);
-    if (c > 1.0 - 1e-12) {
-        setIdentity3x3(R);
-        return;
-    }
-    const Vec3d v = cross(a, b);
-    const f64 s2 = dot(v, v);
-    if (s2 < 1e-20) {
-        // 180-degree rotation around any axis orthogonal to a
-        Vec3d axis = std::abs(a.x) < 0.9 ? cross(a, {1, 0, 0}) : cross(a, {0, 1, 0});
-        const f64 al = length(axis);
-        if (al < 1e-12) { setIdentity3x3(R); return; }
-        axis = axis * (1.0 / al);
-        R[0] = 2.0 * axis.x * axis.x - 1.0; R[1] = 2.0 * axis.x * axis.y;       R[2] = 2.0 * axis.x * axis.z;
-        R[3] = 2.0 * axis.y * axis.x;       R[4] = 2.0 * axis.y * axis.y - 1.0; R[5] = 2.0 * axis.y * axis.z;
-        R[6] = 2.0 * axis.z * axis.x;       R[7] = 2.0 * axis.z * axis.y;       R[8] = 2.0 * axis.z * axis.z - 1.0;
-        return;
-    }
-    const f64 k = (1.0 - c) / s2;
-    const f64 vx = v.x, vy = v.y, vz = v.z;
-    R[0] = 1.0 + k * (-vy * vy - vz * vz); R[1] = -vz + k * (vx * vy);            R[2] =  vy + k * (vx * vz);
-    R[3] =  vz + k * (vy * vx);            R[4] = 1.0 + k * (-vx * vx - vz * vz); R[5] = -vx + k * (vy * vz);
-    R[6] = -vy + k * (vz * vx);            R[7] =  vx + k * (vz * vy);            R[8] = 1.0 + k * (-vx * vx - vy * vy);
-}
-
-// 3x3 Polar Decomposition rotation extraction for local-star Bezier handle rotation (exact Frame Morph/Physics contract!)
-void extractPolarRotation3x3(const f64 A[9], f64 R[9]) {
-    for (int i = 0; i < 9; ++i) R[i] = A[i];
-    auto det3 = [](const f64 M[9]) {
-        return M[0] * (M[4] * M[8] - M[5] * M[7]) -
-               M[1] * (M[3] * M[8] - M[5] * M[6]) +
-               M[2] * (M[3] * M[7] - M[4] * M[6]);
-    };
-    if (std::abs(det3(R)) < 1e-18) {
-        setIdentity3x3(R);
-        return;
-    }
-    for (int it = 0; it < 24; ++it) {
-        const f64 d = det3(R);
-        if (std::abs(d) < 1e-24) { setIdentity3x3(R); return; }
-        const f64 invD = 1.0 / d;
-        f64 invT[9] = {
-            (R[4] * R[8] - R[5] * R[7]) * invD, -(R[3] * R[8] - R[5] * R[6]) * invD,  (R[3] * R[7] - R[4] * R[6]) * invD,
-           -(R[1] * R[8] - R[2] * R[7]) * invD,  (R[0] * R[8] - R[2] * R[6]) * invD, -(R[0] * R[7] - R[1] * R[6]) * invD,
-            (R[1] * R[5] - R[2] * R[4]) * invD, -(R[0] * R[5] - R[2] * R[3]) * invD,  (R[0] * R[4] - R[1] * R[3]) * invD,
-        };
-        f64 normR = 0.0, normI = 0.0;
-        for (int i = 0; i < 9; ++i) { normR += R[i] * R[i]; normI += invT[i] * invT[i]; }
-        const f64 gamma = (normR > 1e-24 && normI > 1e-24) ? std::pow(normI / normR, 0.25) : 1.0;
-        f64 diff = 0.0;
-        for (int i = 0; i < 9; ++i) {
-            const f64 next = 0.5 * (gamma * R[i] + invT[i] / gamma);
-            diff += (next - R[i]) * (next - R[i]);
-            R[i] = next;
-        }
-        if (diff < 1e-22) break;
-    }
-}
-
-Vec3d mul3x3(const f64 R[9], Vec3d v) {
-    return {
-        R[0] * v.x + R[1] * v.y + R[2] * v.z,
-        R[3] * v.x + R[4] * v.y + R[5] * v.z,
-        R[6] * v.x + R[7] * v.y + R[8] * v.z
-    };
-}
-
-// Rotates a spline cage's Bezier handles using each vertex's 3x3 polar local-star frame + edge-length ratio
-void updateSplineHandlesPolar(const SplineCageData& restCage,
-                              const std::vector<Vec3d>& restPositions,
-                              const std::vector<std::pair<Vec3d, Vec3d>>& restHandles,
-                              SplineCageData& cage) {
-    const size_t nv = std::min(cage.vertices.size(), restPositions.size());
-    const size_t ns = std::min(cage.segments.size(), restHandles.size());
-    if (nv == 0 || ns == 0) return;
-
-    std::vector<std::vector<u32>> adj(nv);
-    for (size_t s = 0; s < ns; ++s) {
-        const u32 a = cage.segments[s].a, b = cage.segments[s].b;
-        if (a < nv && b < nv) {
-            adj[a].push_back(b);
-            adj[b].push_back(a);
-        }
-    }
-
-    std::vector<std::array<f64, 9>> vRot(nv);
-    for (size_t i = 0; i < nv; ++i) {
-        std::vector<std::pair<Vec3d, Vec3d>> dirs;
-        dirs.reserve(adj[i].size());
-        for (u32 nb : adj[i]) {
-            const Vec3d r = restPositions[nb] - restPositions[i];
-            const Vec3d c = cage.vertices[nb].pos - cage.vertices[i].pos;
-            const f64 rl = length(r), cl = length(c);
-            if (rl > 1e-12 && cl > 1e-12) dirs.emplace_back(r * (1.0 / rl), c * (1.0 / cl));
-        }
-        if (dirs.empty()) {
-            setIdentity3x3(vRot[i].data());
-            continue;
-        }
-        if (dirs.size() == 1) {
-            rotationBetweenUnitVecs(dirs[0].first, dirs[0].second, vRot[i].data());
-            continue;
-        }
-        f64 A[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
-        for (const auto& [r, c] : dirs) {
-            A[0] += c.x * r.x; A[1] += c.x * r.y; A[2] += c.x * r.z;
-            A[3] += c.y * r.x; A[4] += c.y * r.y; A[5] += c.y * r.z;
-            A[6] += c.z * r.x; A[7] += c.z * r.y; A[8] += c.z * r.z;
-        }
-        // Complete rank-2 planar stars with their oriented normal pair before polar decomposition
-        for (size_t a = 0; a < dirs.size(); ++a) {
-            for (size_t b = a + 1; b < dirs.size(); ++b) {
-                const Vec3d nr = cross(dirs[a].first, dirs[b].first);
-                const Vec3d nc = cross(dirs[a].second, dirs[b].second);
-                const f64 nrl = length(nr), ncl = length(nc);
-                if (nrl > 1e-6 && ncl > 1e-6) {
-                    const Vec3d r = nr * (1.0 / nrl);
-                    const Vec3d c = nc * (1.0 / ncl);
-                    A[0] += c.x * r.x; A[1] += c.x * r.y; A[2] += c.x * r.z;
-                    A[3] += c.y * r.x; A[4] += c.y * r.y; A[5] += c.y * r.z;
-                    A[6] += c.z * r.x; A[7] += c.z * r.y; A[8] += c.z * r.z;
-                }
-            }
-        }
-        const f64 detA = A[0] * (A[4] * A[8] - A[5] * A[7]) -
-                         A[1] * (A[3] * A[8] - A[5] * A[6]) +
-                         A[2] * (A[3] * A[7] - A[4] * A[6]);
-        if (std::abs(detA) < 1e-12) {
-            rotationBetweenUnitVecs(dirs[0].first, dirs[0].second, vRot[i].data());
-        } else {
-            extractPolarRotation3x3(A, vRot[i].data());
-        }
-    }
-
-    for (size_t s = 0; s < ns; ++s) {
-        auto& seg = cage.segments[s];
-        if (seg.a >= nv || seg.b >= nv) continue;
-        const f64 restLen = std::max(length(restPositions[seg.b] - restPositions[seg.a]), 1e-9);
-        const f64 curLen  = length(cage.vertices[seg.b].pos - cage.vertices[seg.a].pos);
-        const f64 scale   = std::clamp(curLen / restLen, 0.05, 10.0);
-        seg.ha = mul3x3(vRot[seg.a].data(), restHandles[s].first) * scale;
-        seg.hb = mul3x3(vRot[seg.b].data(), restHandles[s].second) * scale;
-    }
-    (void)restCage;
-}
-
-f64 evalMorphSplineWeight(f64 w) {
-    if (w < 0.0 || w > 1.0) return w;
-    // Canonical half-slope cubic Hermite: h01(w) + 0.5*(h10(w) + h11(w)) = 0.5*w + 1.5*w^2 - w^3
-    const f64 t2 = w * w;
-    const f64 t3 = t2 * w;
-    return 0.5 * w + 1.5 * t2 - t3;
-}
-
-// =============================================================================
-// FrameMorphMath Region-Key Evaluator (100% parity with index.html FrameMorphMath)
-// =============================================================================
-
-struct EvalMorphRegionItem {
-    const MorphRegionOp* src = nullptr;
-    std::array<f64, 4>   r{0.0, 0.0, 0.0, 1.0};
-    Vec3d                t{0.0, 0.0, 0.0};
-    Vec3d                s{1.0, 1.0, 1.0};
-    bool                 hasLinear = false;
-    std::array<f64, 4>   linAr{0.0, 0.0, 0.0, 1.0}, linBr{0.0, 0.0, 0.0, 1.0};
-    Vec3d                linAt{0.0, 0.0, 0.0}, linBt{0.0, 0.0, 0.0};
-    Vec3d                linAs{1.0, 1.0, 1.0}, linBs{1.0, 1.0, 1.0};
-    f64                  linU = 0.0;
-};
-
-std::array<f64, 4> slerpMorphQuat(std::array<f64, 4> a, std::array<f64, 4> b, f64 t) {
-    f64 d = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
-    if (d < 0.0) {
-        b = {-b[0], -b[1], -b[2], -b[3]};
-        d = -d;
-    }
-    if (d > 0.9995) {
-        std::array<f64, 4> m{
-            a[0] + (b[0] - a[0]) * t,
-            a[1] + (b[1] - a[1]) * t,
-            a[2] + (b[2] - a[2]) * t,
-            a[3] + (b[3] - a[3]) * t,
-        };
-        const f64 n = std::sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2] + m[3] * m[3]);
-        const f64 inv = n > 0.0 ? (1.0 / n) : 1.0;
-        return {m[0] * inv, m[1] * inv, m[2] * inv, m[3] * inv};
-    }
-    const f64 h = std::acos(std::min(1.0, d));
-    const f64 s = std::sin(h);
-    const f64 wa = std::sin((1.0 - t) * h) / s;
-    const f64 wb = std::sin(t * h) / s;
-    return {
-        a[0] * wa + b[0] * wb,
-        a[1] * wa + b[1] * wb,
-        a[2] * wa + b[2] * wb,
-        a[3] * wa + b[3] * wb,
-    };
-}
-
-Vec3d rotateByMorphQuat(Vec3d p, const std::array<f64, 4>& q) {
-    const Vec3d u{q[0], q[1], q[2]};
-    const Vec3d v = cross(u, p) * 2.0;
-    return p + v * q[3] + cross(u, v);
-}
-
-void interpolateMorphPoseKeys(const MorphPose& pose, f64 q, std::vector<EvalMorphRegionItem>& outItems) {
-    outItems.clear();
-    if (pose.keys.empty()) return;
-    for (const auto& k : pose.keys) {
-        if (std::abs(k.q - q) < 1e-12) {
-            outItems.reserve(k.regions.size());
-            for (const auto& r : k.regions) {
-                EvalMorphRegionItem item{};
-                item.src = &r;
-                item.r   = r.r;
-                item.t   = r.t;
-                item.s   = r.s;
-                outItems.push_back(item);
-            }
-            return;
-        }
-    }
-
-    std::vector<size_t> order(pose.keys.size());
-    for (size_t i = 0; i < order.size(); ++i) order[i] = i;
-    std::sort(order.begin(), order.end(), [&](size_t lhs, size_t rhs) {
-        return pose.keys[lhs].q < pose.keys[rhs].q;
-    });
-
-    size_t aIdx = order.front(), bIdx = order.back();
-    for (size_t i = 0; i + 1 < order.size(); ++i) {
-        if (q >= pose.keys[order[i]].q && q <= pose.keys[order[i + 1]].q) {
-            aIdx = order[i];
-            bIdx = order[i + 1];
-            break;
-        }
-    }
-    if (q <= pose.keys[order.front()].q) aIdx = bIdx = order.front();
-    if (q >= pose.keys[order.back()].q)  aIdx = bIdx = order.back();
-
-    const MorphKeyFrame& ka = pose.keys[aIdx];
-    const MorphKeyFrame& kb = pose.keys[bIdx];
-    f64 t = (aIdx == bIdx || std::abs(kb.q - ka.q) <= 1e-18) ? 0.0 : (q - ka.q) / (kb.q - ka.q);
-    if (pose.interp == MorphInterp::Spline) {
-        const f64 u = t;
-        const f64 u2 = u * u, u3 = u2 * u;
-        t = -2.0 * u3 + 3.0 * u2 + (u3 - 2.0 * u2 + u) * ka.slopeOut + (u3 - u2) * kb.slopeIn;
-    }
-
-    struct RegionPair {
-        const MorphRegionOp* a = nullptr;
-        const MorphRegionOp* b = nullptr;
-    };
-    std::vector<RegionPair> pairs;
-    std::unordered_map<std::string, size_t> pairLookup;
-    auto collectSide = [&](const std::vector<MorphRegionOp>& regs, bool isSideA) {
-        std::unordered_map<std::string, u32> counts;
-        for (const auto& r : regs) {
-            std::string sup = r.supportKey;
-            if (sup.empty()) {
-                for (size_t i = 0; i < r.ids.size(); ++i) {
-                    if (i > 0) sup.push_back('|');
-                    sup += r.ids[i];
-                }
-            }
-            const u32 occ = counts[sup]++;
-            std::string pairKey = sup;
-            pairKey.push_back('\x1f');
-            pairKey += std::to_string(occ);
-            auto [it, inserted] = pairLookup.emplace(std::move(pairKey), pairs.size());
-            if (inserted) pairs.push_back({});
-            if (isSideA) pairs[it->second].a = &r;
-            else         pairs[it->second].b = &r;
-        }
-    };
-    collectSide(ka.regions, true);
-    collectSide(kb.regions, false);
-
-    outItems.reserve(pairs.size());
-    for (const auto& pr : pairs) {
-        const MorphRegionOp* src = pr.a ? pr.a : pr.b;
-        if (!src) continue;
-        const std::array<f64, 4> ar = pr.a ? pr.a->r : std::array<f64, 4>{0.0, 0.0, 0.0, 1.0};
-        const std::array<f64, 4> br = pr.b ? pr.b->r : std::array<f64, 4>{0.0, 0.0, 0.0, 1.0};
-        const Vec3d at = pr.a ? pr.a->t : Vec3d{0.0, 0.0, 0.0};
-        const Vec3d bt = pr.b ? pr.b->t : Vec3d{0.0, 0.0, 0.0};
-        const Vec3d as = pr.a ? pr.a->s : Vec3d{1.0, 1.0, 1.0};
-        const Vec3d bs = pr.b ? pr.b->s : Vec3d{1.0, 1.0, 1.0};
-
-        EvalMorphRegionItem item{};
-        item.src = src;
-        item.r   = slerpMorphQuat(ar, br, t);
-        item.t   = at + (bt - at) * t;
-        item.s   = as + (bs - as) * t;
-        if (pose.interp == MorphInterp::Linear) {
-            item.hasLinear = true;
-            item.linAr = ar; item.linBr = br;
-            item.linAt = at; item.linBt = bt;
-            item.linAs = as; item.linBs = bs;
-            item.linU  = t;
-        }
-        outItems.push_back(item);
-    }
-}
-
-void applyMorphRegionItem(std::vector<Vec3d>& outPts,
-                          const std::vector<Vec3d>& refPts,
-                          const std::unordered_map<std::string, u32>& idToSlot,
-                          const EvalMorphRegionItem& item) {
-    if (!item.src) return;
-    const MorphRegionOp& r = *item.src;
-    const auto& basisSrc = r.referenceFrame ? refPts : outPts;
-
-    auto it0 = idToSlot.find(r.frame.axes[0]);
-    auto it1 = idToSlot.find(r.frame.axes[1]);
-    auto it2 = idToSlot.find(r.frame.axes[2]);
-    if (it0 == idToSlot.end() || it1 == idToSlot.end() || it2 == idToSlot.end()) return;
-
-    const Vec3d pa = basisSrc[it0->second];
-    const Vec3d pb = basisSrc[it1->second];
-    const Vec3d pc = basisSrc[it2->second];
-    const f64 rawLen = length(pb - pa);
-    Vec3d bx = rawLen > 0.0 ? (pb - pa) * (1.0 / rawLen) : Vec3d{0.0, 0.0, 0.0};
-    if (length(bx) < 0.5) bx = {1.0, 0.0, 0.0};
-    const Vec3d cr = cross(bx, pc - pa);
-    const f64 crLen = length(cr);
-    Vec3d bz = crLen > 0.0 ? cr * (1.0 / crLen) : Vec3d{0.0, 0.0, 0.0};
-    if (length(bz) < 0.5) {
-        const Vec3d up = std::abs(bx.y) < 0.9 ? Vec3d{0.0, 1.0, 0.0} : Vec3d{0.0, 0.0, 1.0};
-        const Vec3d cr2 = cross(bx, up);
-        const f64 cr2Len = length(cr2);
-        bz = cr2Len > 0.0 ? cr2 * (1.0 / cr2Len) : Vec3d{0.0, 0.0, 1.0};
-    }
-    const Vec3d by = cross(bz, bx);
-    const f64 bLen = std::max(1e-9, rawLen);
-
-    Vec3d bo{0.0, 0.0, 0.0};
-    const size_t anchorN = std::min(r.frame.anchorIds.size(), r.frame.anchorWeights.size());
-    for (size_t i = 0; i < anchorN; ++i) {
-        auto ait = idToSlot.find(r.frame.anchorIds[i]);
-        if (ait != idToSlot.end()) {
-            bo = bo + basisSrc[ait->second] * r.frame.anchorWeights[i];
-        }
-    }
-    if (r.frame.hasAnchorOffset) {
-        f64 offScale = 1.0;
-        if (r.frame.anchorIds.size() > 1u) {
-            auto a0 = idToSlot.find(r.frame.anchorIds[0]);
-            auto a1 = idToSlot.find(r.frame.anchorIds[1]);
-            if (a0 != idToSlot.end() && a1 != idToSlot.end()) {
-                offScale = length(basisSrc[a1->second] - basisSrc[a0->second]);
-            }
-        }
-        bo = bo + r.frame.anchorOffset * offScale;
-    }
-
-    auto toWorld = [&](Vec3d v) -> Vec3d {
-        return bx * v.x + by * v.y + bz * v.z;
-    };
-    struct WorldOp { f64 m[9]; Vec3d t; };
-    auto buildWorldOp = [&](const std::array<f64, 4>& qRot, Vec3d tVec, Vec3d sVec) -> WorldOp {
-        const Vec3d c0 = toWorld(rotateByMorphQuat({sVec.x, 0.0, 0.0}, qRot));
-        const Vec3d c1 = toWorld(rotateByMorphQuat({0.0, sVec.y, 0.0}, qRot));
-        const Vec3d c2 = toWorld(rotateByMorphQuat({0.0, 0.0, sVec.z}, qRot));
-        const Vec3d tr = toWorld(tVec * bLen);
-        WorldOp op{};
-        op.m[0] = c0.x * bx.x + c1.x * by.x + c2.x * bz.x;
-        op.m[1] = c0.x * bx.y + c1.x * by.y + c2.x * bz.y;
-        op.m[2] = c0.x * bx.z + c1.x * by.z + c2.x * bz.z;
-        op.m[3] = c0.y * bx.x + c1.y * by.x + c2.y * bz.x;
-        op.m[4] = c0.y * bx.y + c1.y * by.y + c2.y * bz.y;
-        op.m[5] = c0.y * bx.z + c1.y * by.z + c2.y * bz.z;
-        op.m[6] = c0.z * bx.x + c1.z * by.x + c2.z * bz.x;
-        op.m[7] = c0.z * bx.y + c1.z * by.y + c2.z * bz.y;
-        op.m[8] = c0.z * bx.z + c1.z * by.z + c2.z * bz.z;
-        op.t = bo + tr;
-        return op;
-    };
-
-    WorldOp wop{};
-    if (item.hasLinear) {
-        const WorldOp wa = buildWorldOp(item.linAr, item.linAt, item.linAs);
-        const WorldOp wc = buildWorldOp(item.linBr, item.linBt, item.linBs);
-        const f64 u = item.linU, v = 1.0 - u;
-        for (int k = 0; k < 9; ++k) wop.m[k] = wa.m[k] * v + wc.m[k] * u;
-        wop.t = wa.t * v + wc.t * u;
-    } else {
-        wop = buildWorldOp(item.r, item.t, item.s);
-    }
-
-    for (const std::string& id : r.ids) {
-        auto sit = idToSlot.find(id);
-        if (sit == idToSlot.end()) continue;
-        Vec3d& qPt = outPts[sit->second];
-        const f64 dx = qPt.x - bo.x, dy = qPt.y - bo.y, dz = qPt.z - bo.z;
-        qPt = {
-            wop.t.x + wop.m[0] * dx + wop.m[1] * dy + wop.m[2] * dz,
-            wop.t.y + wop.m[3] * dx + wop.m[4] * dy + wop.m[5] * dz,
-            wop.t.z + wop.m[6] * dx + wop.m[7] * dy + wop.m[8] * dz,
-        };
-    }
+morph_math::InterpKind toMathInterp(MorphInterp interp) {
+    if (interp == MorphInterp::Arc) return morph_math::InterpKind::Arc;
+    if (interp == MorphInterp::Spline) return morph_math::InterpKind::Spline;
+    return morph_math::InterpKind::Linear;
 }
 
 f64 poseNormalizedQ(const MorphPose& pose, f64 weightFraction) {
     const f64 mn = std::isfinite(pose.minWeight) ? pose.minWeight : 0.0;
     const f64 mx = std::isfinite(pose.maxWeight) ? pose.maxWeight : 1.0;
     return (mx > mn) ? (mn + weightFraction * (mx - mn)) : weightFraction;
+}
+
+bool isDirectLinearPose(const MorphPose& pose) {
+    return pose.interp == MorphInterp::Linear && !pose.hasKeysField && pose.keys.empty() && !pose.nativeCurves;
 }
 
 std::string nextUniquePoseId(const std::vector<MorphPose>& poses) {
@@ -444,15 +45,269 @@ std::string nextUniquePoseId(const std::vector<MorphPose>& poses) {
     return id;
 }
 
+morph_math::ReferenceData buildSplineRefFromCage(const SplineCageData& cage) {
+    morph_math::ReferenceData ref{};
+    const size_t nv = cage.vertices.size();
+    const size_t ns = cage.segments.size();
+    ref.vertices.reserve(nv);
+    std::vector<std::string> vIds(nv);
+    for (size_t vi = 0; vi < nv; ++vi) {
+        vIds[vi] = !cage.vertices[vi].id.empty() ? cage.vertices[vi].id : ("v" + std::to_string(vi));
+        ref.vertices.emplace_back(vIds[vi], cage.vertices[vi].pos);
+    }
+    ref.segments.reserve(ns);
+    for (size_t si = 0; si < ns; ++si) {
+        const auto& seg = cage.segments[si];
+        if (seg.a >= nv || seg.b >= nv) continue;
+        const std::string sid = !seg.id.empty() ? seg.id : ("e" + std::to_string(si));
+        ref.segments.push_back({sid, vIds[seg.a], vIds[seg.b], seg.ha, seg.hb});
+    }
+    ref.freeHandles.reserve(cage.freeHandles.size());
+    for (const auto& fh : cage.freeHandles) {
+        if (fh.vertex >= nv) continue;
+        const bool hasIn  = dot(fh.in, fh.in) > 0.0;
+        const bool hasOut = dot(fh.out, fh.out) > 0.0;
+        if (hasIn || hasOut) {
+            ref.freeHandles.push_back({vIds[fh.vertex], hasIn, hasOut, fh.in, fh.out});
+        }
+    }
+    return ref;
+}
+
+bool matchSplineSegId(const SplineSegment& seg, size_t si, const std::string& idStr) {
+    std::string stripped = idStr;
+    if (!stripped.empty() && (stripped[0] == 's' || stripped[0] == 'S' || stripped[0] == 'e' || stripped[0] == 'E')) {
+        stripped.erase(stripped.begin());
+    }
+    const std::string fallbackId = "e" + std::to_string(si);
+    return (!seg.id.empty() && (seg.id == idStr || seg.id == stripped || seg.id == ("s" + stripped) || seg.id == ("e" + stripped))) ||
+           (seg.id.empty() && (idStr == fallbackId || idStr == ("s" + std::to_string(si)) || stripped == std::to_string(si)));
+}
+
+void applyHandleDeltasToCage(SplineCageData& cage, const MorphPose& pose, f64 weightScale) {
+    if (pose.handleDeltas.empty() || std::abs(weightScale) < 1e-12) return;
+    for (const auto& [hk, hd] : pose.handleDeltas) {
+        if (hk.size() < 4u) continue;
+        const bool isHa = (hk.rfind("ha:", 0) == 0);
+        const bool isHb = (hk.rfind("hb:", 0) == 0);
+        if (!isHa && !isHb) continue;
+        const std::string idStr = hk.substr(3);
+        for (size_t si = 0; si < cage.segments.size(); ++si) {
+            auto& seg = cage.segments[si];
+            if (matchSplineSegId(seg, si, idStr)) {
+                const Vec3d delta{hd.x * weightScale, hd.y * weightScale, hd.z * weightScale};
+                if (isHa) seg.ha = seg.ha + delta;
+                else      seg.hb = seg.hb + delta;
+                break;
+            }
+        }
+    }
+}
+
+void addUniqueTriangleEdges(std::span<const u32> indices,
+                            const std::vector<u32>* meshToLogical,
+                            const std::vector<std::string>& vertexIds,
+                            std::vector<morph_math::SegmentDef>& outSegments) {
+    if (indices.size() < 3u || vertexIds.empty()) return;
+    std::unordered_set<std::string> seenEdges;
+    seenEdges.reserve(indices.size());
+    for (size_t i = 0; i + 2u < indices.size(); i += 3u) {
+        for (size_t k = 0; k < 3u; ++k) {
+            u32 ia = indices[i + k];
+            u32 ib = indices[i + ((k + 1u) % 3u)];
+            if (meshToLogical) {
+                if (ia >= meshToLogical->size() || ib >= meshToLogical->size()) continue;
+                ia = (*meshToLogical)[ia];
+                ib = (*meshToLogical)[ib];
+            }
+            if (ia >= vertexIds.size() || ib >= vertexIds.size() || ia == ib) continue;
+            const std::string& sa = vertexIds[ia];
+            const std::string& sb = vertexIds[ib];
+            const std::string key = (sa < sb) ? (sa + ":" + sb) : (sb + ":" + sa);
+            if (seenEdges.insert(key).second) {
+                outSegments.push_back({key, sa, sb, {0.0, 0.0, 0.0}, {0.0, 0.0, 0.0}});
+            }
+        }
+    }
+}
+
 } // namespace
 
 // =============================================================================
-// MorphTag
+// MorphTag (delegated to shared frame::morph_math kernel)
 // =============================================================================
+
+morph_math::ReferenceData MorphTag::buildReferenceData() const {
+    if (isSplineDomain) {
+        return buildSplineRefFromCage(restCage);
+    }
+    morph_math::ReferenceData ref{};
+    if (!polygonLogicalAliases.empty()) {
+        const size_t nl = polygonLogicalAliases.size();
+        ref.vertices.reserve(nl);
+        std::vector<std::string> logicalIds(nl);
+        std::vector<u32> meshToLogical(restPositions.size(), kInvalidU32);
+        for (size_t li = 0; li < nl; ++li) {
+            logicalIds[li] = (li < polygonVertexIds.size() && !polygonVertexIds[li].empty())
+                                 ? polygonVertexIds[li]
+                                 : std::to_string(li);
+            Vec3d pos{0.0, 0.0, 0.0};
+            bool found = false;
+            for (u32 alias : polygonLogicalAliases[li]) {
+                if (alias < restPositions.size()) {
+                    if (!found) {
+                        const Vec3f& rp = restPositions[alias];
+                        pos = {static_cast<f64>(rp.x), static_cast<f64>(rp.y), static_cast<f64>(rp.z)};
+                        found = true;
+                    }
+                    meshToLogical[alias] = static_cast<u32>(li);
+                }
+            }
+            ref.vertices.emplace_back(logicalIds[li], pos);
+        }
+        addUniqueTriangleEdges(restIndices, &meshToLogical, logicalIds, ref.segments);
+    } else {
+        const size_t nv = restPositions.size();
+        ref.vertices.reserve(nv);
+        std::vector<std::string> vIds(nv);
+        for (size_t vi = 0; vi < nv; ++vi) {
+            vIds[vi] = (vi < polygonVertexIds.size() && !polygonVertexIds[vi].empty())
+                           ? polygonVertexIds[vi]
+                           : std::to_string(vi);
+            const Vec3f& rp = restPositions[vi];
+            ref.vertices.emplace_back(vIds[vi], Vec3d{static_cast<f64>(rp.x), static_cast<f64>(rp.y), static_cast<f64>(rp.z)});
+        }
+        addUniqueTriangleEdges(restIndices, nullptr, vIds, ref.segments);
+    }
+    return ref;
+}
+
+morph_math::MorphModel MorphTag::buildMathModel(i32 isolatePoseIdx, f64 isolateFraction) const {
+    morph_math::MorphModel model{};
+    model.reference = buildReferenceData();
+
+    std::vector<u32> meshToLogical;
+    if (!isSplineDomain && !polygonLogicalAliases.empty()) {
+        meshToLogical.assign(restPositions.size(), kInvalidU32);
+        for (size_t li = 0; li < polygonLogicalAliases.size(); ++li) {
+            for (u32 alias : polygonLogicalAliases[li]) {
+                if (alias < meshToLogical.size()) meshToLogical[alias] = static_cast<u32>(li);
+            }
+        }
+    }
+
+    auto idForVert = [&](u32 vi) -> std::string {
+        if (isSplineDomain) {
+            if (vi >= restCage.vertices.size()) return {};
+            return !restCage.vertices[vi].id.empty() ? restCage.vertices[vi].id : ("v" + std::to_string(vi));
+        }
+        if (!meshToLogical.empty()) {
+            if (vi >= meshToLogical.size()) return {};
+            const u32 li = meshToLogical[vi];
+            if (li >= model.reference.vertices.size()) return {};
+            return model.reference.vertices[li].first;
+        }
+        if (vi >= model.reference.vertices.size()) return {};
+        return model.reference.vertices[vi].first;
+    };
+
+    const size_t startIdx = (isolatePoseIdx >= 0 && static_cast<size_t>(isolatePoseIdx) < poses.size())
+                                ? static_cast<size_t>(isolatePoseIdx)
+                                : 0u;
+    const size_t endIdx = (isolatePoseIdx >= 0 && static_cast<size_t>(isolatePoseIdx) < poses.size())
+                              ? (startIdx + 1u)
+                              : poses.size();
+    model.morphs.reserve(endIdx - startIdx);
+
+    for (size_t pi = startIdx; pi < endIdx; ++pi) {
+        const auto& pose = poses[pi];
+        morph_math::MorphChannel ch{};
+        ch.id = pose.id;
+        ch.name = pose.name;
+        ch.minVal = std::isfinite(pose.minWeight) ? pose.minWeight : 0.0;
+        ch.maxVal = std::isfinite(pose.maxWeight) ? pose.maxWeight : 1.0;
+        if (ch.maxVal <= ch.minVal) { ch.minVal = 0.0; ch.maxVal = 1.0; }
+        ch.value = poseNormalizedQ(pose, (isolatePoseIdx >= 0) ? isolateFraction : (pose.weight * 0.01));
+        ch.interpolation = toMathInterp(pose.interp);
+        ch.nativeCurves = pose.nativeCurves;
+        ch.curveMeta = pose.curveMeta;
+        ch.transformGroups = pose.transformGroups;
+
+        if (isDirectLinearPose(pose) && (!pose.deltas.empty() || !pose.handleDeltas.empty())) {
+            ch.directDeltas = true;
+            std::unordered_set<std::string> seen;
+            ch.deltas.reserve(pose.deltas.size() + pose.handleDeltas.size());
+            for (const auto& [vi, d] : pose.deltas) {
+                const std::string id = idForVert(vi);
+                if (!id.empty() && seen.insert(id).second) {
+                    ch.deltas.emplace_back(id, Vec3d{static_cast<f64>(d.x), static_cast<f64>(d.y), static_cast<f64>(d.z)});
+                }
+            }
+            for (const auto& [hk, hd] : pose.handleDeltas) {
+                const std::string mk = morph_math::mathKeyFromRaw(hk);
+                if (!mk.empty() && seen.insert(mk).second) {
+                    ch.deltas.emplace_back(mk, Vec3d{static_cast<f64>(hd.x), static_cast<f64>(hd.y), static_cast<f64>(hd.z)});
+                }
+            }
+        } else if (!pose.keys.empty() || pose.hasKeysField || pose.nativeCurves) {
+            ch.keys = pose.keys;
+        } else if (!pose.deltas.empty() || !pose.handleDeltas.empty()) {
+            // Exact PWA `poseCapturedKeys` parity: capture region key from posed delta target!
+            morph_math::ReferenceData posedRef = model.reference;
+            std::unordered_map<std::string, size_t> vLookup;
+            vLookup.reserve(posedRef.vertices.size() * 2u);
+            for (size_t i = 0; i < posedRef.vertices.size(); ++i) vLookup.emplace(posedRef.vertices[i].first, i);
+            std::unordered_set<std::string> appliedV;
+            for (const auto& [vi, d] : pose.deltas) {
+                const std::string id = idForVert(vi);
+                if (id.empty() || !appliedV.insert(id).second) continue;
+                auto it = vLookup.find(id);
+                if (it != vLookup.end()) {
+                    posedRef.vertices[it->second].second = posedRef.vertices[it->second].second +
+                        Vec3d{static_cast<f64>(d.x), static_cast<f64>(d.y), static_cast<f64>(d.z)};
+                }
+            }
+            for (const auto& [hk, hd] : pose.handleDeltas) {
+                const Vec3d hdv{static_cast<f64>(hd.x), static_cast<f64>(hd.y), static_cast<f64>(hd.z)};
+                if (hk.rfind("ha:", 0) == 0 || hk.rfind("hb:", 0) == 0) {
+                    const bool isHa = (hk[1] == 'a');
+                    const std::string sid = hk.substr(3);
+                    for (auto& seg : posedRef.segments) {
+                        if (seg.id == sid) {
+                            if (isHa) seg.ha = seg.ha + hdv;
+                            else      seg.hb = seg.hb + hdv;
+                            break;
+                        }
+                    }
+                } else if (hk.rfind("fi:", 0) == 0 || hk.rfind("fo:", 0) == 0) {
+                    const bool isIn = (hk[1] == 'i');
+                    const std::string vid = hk.substr(3);
+                    for (auto& fh : posedRef.freeHandles) {
+                        if (fh.vertexId == vid) {
+                            if (isIn && fh.hasIn)   fh.in  = fh.in  + hdv;
+                            if (!isIn && fh.hasOut) fh.out = fh.out + hdv;
+                            break;
+                        }
+                    }
+                }
+            }
+            const morph_math::PointMap targetPts = morph_math::extractPoints(posedRef);
+            morph_math::MorphKey k0{};
+            k0.q = 0.0;
+            morph_math::MorphKey k1{};
+            if (morph_math::capturePoseKey(model.reference, targetPts, 1.0, k1)) {
+                ch.keys = {std::move(k0), std::move(k1)};
+            }
+        }
+        model.morphs.push_back(std::move(ch));
+    }
+    return model;
+}
 
 void MorphTag::capturePolygonRest(const CanonicalMesh& mesh) {
     isSplineDomain = false;
     restPositions  = mesh.positions;
+    restIndices    = mesh.indices;
     ++evalRevision;
 }
 
@@ -465,13 +320,43 @@ void MorphTag::captureSplineRest(const SplineCageData& cage) {
 void MorphTag::adaptPolygonReference(const CanonicalMesh& newRest, std::span<const i32> oldToNewVertexMap) {
     isSplineDomain = false;
     if (oldToNewVertexMap.empty() && newRest.positions.size() == restPositions.size()) {
-        // Same topology: pose deltas remain relative to the updated reference positions.
         restPositions = newRest.positions;
+        restIndices   = newRest.indices;
         ++evalRevision;
         return;
     }
-    polygonLogicalAliases.clear();
-    polygonVertexIds.clear();
+
+    bool anyRegionKeys = false;
+    for (const auto& pose : poses) {
+        if (!pose.keys.empty() || pose.hasKeysField || pose.nativeCurves) {
+            anyRegionKeys = true;
+            break;
+        }
+    }
+    if (anyRegionKeys && oldToNewVertexMap.empty()) {
+        const morph_math::MorphModel beforeModel = buildMathModel(-1, 1.0);
+        std::vector<std::string> beforeIds;
+        beforeIds.reserve(beforeModel.reference.vertices.size());
+        for (const auto& [vid, _] : beforeModel.reference.vertices) beforeIds.push_back(vid);
+        std::vector<f32> flatPos(newRest.positions.size() * 3u);
+        for (size_t i = 0; i < newRest.positions.size(); ++i) {
+            flatPos[i * 3u + 0u] = newRest.positions[i].x;
+            flatPos[i * 3u + 1u] = newRest.positions[i].y;
+            flatPos[i * 3u + 2u] = newRest.positions[i].z;
+        }
+        const auto adapted = morph_math::adaptPolygonModel(beforeModel, beforeIds, flatPos, newRest.indices);
+        for (size_t pi = 0; pi < poses.size() && pi < adapted.morphs.size(); ++pi) {
+            if (!poses[pi].keys.empty() || poses[pi].hasKeysField || poses[pi].nativeCurves) {
+                poses[pi].keys = adapted.morphs[pi].keys;
+            }
+        }
+        polygonVertexIds = adapted.vertexIds;
+        polygonLogicalAliases.clear();
+    } else {
+        polygonLogicalAliases.clear();
+        polygonVertexIds.clear();
+    }
+
     const size_t newCount = newRest.positions.size();
     if (!oldToNewVertexMap.empty()) {
         for (auto& pose : poses) {
@@ -488,8 +373,7 @@ void MorphTag::adaptPolygonReference(const CanonicalMesh& newRest, std::span<con
             pose.deltas = std::move(remapped);
         }
     } else {
-        // Fallback when caller does not supply an explicit vertex remap: match surviving vertices by nearest old position
-        // via an O(N) 3D spatial hash grid (cell width 1.01e-3 > search radius 1e-3 => 27-neighbor probe is exact!).
+        // Spatial-hash remap + crease-split alias propagation for direct-delta polygon poses
         const std::vector<Vec3f>& oldRest = restPositions;
         bool anyDeltas = false;
         for (const auto& pose : poses) {
@@ -506,7 +390,6 @@ void MorphTag::adaptPolygonReference(const CanonicalMesh& newRest, std::span<con
             std::unordered_map<u64, u32> cellHead;
             cellHead.reserve(newCount);
             std::vector<u32> nextInCell(newCount, kInvalidU32);
-            // Insert in reverse order so linked-list traversal visits indices in ascending order (deterministic tie-break!).
             for (size_t ni = newCount; ni-- > 0u;) {
                 const Vec3f& p = newRest.positions[ni];
                 const u64 key = packCell(static_cast<i64>(std::floor(static_cast<f64>(p.x) * kInvCell)),
@@ -521,11 +404,11 @@ void MorphTag::adaptPolygonReference(const CanonicalMesh& newRest, std::span<con
 
             std::vector<u8> claimed(newCount, 0u);
             for (auto& pose : poses) {
+                if (pose.deltas.empty()) continue;
                 std::fill(claimed.begin(), claimed.end(), u8{0});
                 std::vector<std::pair<u32, Vec3f>> remapped;
                 remapped.reserve(pose.deltas.size() + 8u);
 
-                // Pass 1: claim stationary same-index vertices in O(1)
                 std::vector<u8> oldHandled(pose.deltas.size(), 0u);
                 for (size_t di = 0; di < pose.deltas.size(); ++di) {
                     const auto& [oldVi, d] = pose.deltas[di];
@@ -539,7 +422,6 @@ void MorphTag::adaptPolygonReference(const CanonicalMesh& newRest, std::span<con
                     }
                 }
 
-                // Pass 2: match shifted aliases 1-to-1 against unclaimed vertices via 27-neighbor spatial grid
                 for (size_t di = 0; di < pose.deltas.size(); ++di) {
                     if (oldHandled[di] != 0u) continue;
                     const auto& [oldVi, d] = pose.deltas[di];
@@ -573,7 +455,6 @@ void MorphTag::adaptPolygonReference(const CanonicalMesh& newRest, std::span<con
                     }
                 }
 
-                // Pass 3: propagate corner delta to any newly split shading aliases sharing an identical logical vertex position
                 const size_t baseRemapped = remapped.size();
                 for (size_t ri = 0; ri < baseRemapped; ++ri) {
                     const u32 matchedNi = remapped[ri].first;
@@ -599,7 +480,6 @@ void MorphTag::adaptPolygonReference(const CanonicalMesh& newRest, std::span<con
                         }
                     }
                 }
-
                 pose.deltas = std::move(remapped);
             }
         } else {
@@ -607,28 +487,67 @@ void MorphTag::adaptPolygonReference(const CanonicalMesh& newRest, std::span<con
         }
     }
     restPositions = newRest.positions;
+    restIndices   = newRest.indices;
     ++evalRevision;
 }
 
 void MorphTag::adaptSplineReference(const SplineCageData& newRest) {
     isSplineDomain = true;
-    // Remap pose deltas by stable SplineVertex::id so topology edits (splits/deletes) preserve unaffected pose deltas
     if (!restCage.vertices.empty()) {
+        bool anyRegionKeys = false;
+        for (const auto& pose : poses) {
+            if (!pose.keys.empty() || pose.hasKeysField || pose.nativeCurves) {
+                anyRegionKeys = true;
+                break;
+            }
+        }
+        if (anyRegionKeys) {
+            morph_math::MorphModel model = buildMathModel(-1, 1.0);
+            const morph_math::ReferenceData nextRef = buildSplineRefFromCage(newRest);
+            morph_math::adaptModel(model, nextRef);
+            for (size_t pi = 0; pi < poses.size() && pi < model.morphs.size(); ++pi) {
+                if (!poses[pi].keys.empty() || poses[pi].hasKeysField || poses[pi].nativeCurves) {
+                    poses[pi].keys = std::move(model.morphs[pi].keys);
+                }
+            }
+        }
+
         std::unordered_map<std::string, u32> idToNewIdx;
-        idToNewIdx.reserve(newRest.vertices.size());
+        idToNewIdx.reserve(newRest.vertices.size() * 2u);
         for (size_t i = 0; i < newRest.vertices.size(); ++i) {
-            idToNewIdx[newRest.vertices[i].id] = static_cast<u32>(i);
+            const std::string id = !newRest.vertices[i].id.empty() ? newRest.vertices[i].id : ("v" + std::to_string(i));
+            idToNewIdx[id] = static_cast<u32>(i);
+        }
+        std::unordered_set<std::string> validSegIds;
+        validSegIds.reserve(newRest.segments.size() * 2u);
+        for (size_t i = 0; i < newRest.segments.size(); ++i) {
+            const std::string sid = !newRest.segments[i].id.empty() ? newRest.segments[i].id : ("e" + std::to_string(i));
+            validSegIds.insert(sid);
         }
         for (auto& pose : poses) {
             std::vector<std::pair<u32, Vec3f>> remapped;
             remapped.reserve(pose.deltas.size());
             for (const auto& [oldVi, d] : pose.deltas) {
                 if (oldVi < restCage.vertices.size()) {
-                    auto it = idToNewIdx.find(restCage.vertices[oldVi].id);
+                    const std::string oldId = !restCage.vertices[oldVi].id.empty()
+                                                  ? restCage.vertices[oldVi].id
+                                                  : ("v" + std::to_string(oldVi));
+                    auto it = idToNewIdx.find(oldId);
                     if (it != idToNewIdx.end()) remapped.push_back({it->second, d});
                 }
             }
             pose.deltas = std::move(remapped);
+
+            std::vector<std::pair<std::string, Vec3f>> remappedH;
+            remappedH.reserve(pose.handleDeltas.size());
+            for (const auto& [hk, hd] : pose.handleDeltas) {
+                if (hk.size() > 3u && (hk.rfind("ha:", 0) == 0 || hk.rfind("hb:", 0) == 0)) {
+                    if (validSegIds.find(hk.substr(3)) != validSegIds.end()) remappedH.emplace_back(hk, hd);
+                } else if (hk.size() > 3u && (hk.rfind("fi:", 0) == 0 || hk.rfind("fo:", 0) == 0)) {
+                    if (idToNewIdx.find(hk.substr(3)) != idToNewIdx.end()) remappedH.emplace_back(hk, hd);
+                }
+            }
+            pose.handleDeltas = std::move(remappedH);
         }
     }
     restCage = newRest;
@@ -744,6 +663,11 @@ bool MorphTag::commitEditedPoseFromPolygon(const CanonicalMesh& sculptedMesh) {
     if (isSplineDomain || restPositions.empty() || activePoseIndex >= poses.size()) return false;
     auto& pose = poses[activePoseIndex];
     pose.deltas.clear();
+    pose.keys.clear();
+    pose.hasKeysField = false;
+    pose.curveMeta.clear();
+    pose.transformGroups.clear();
+    pose.nativeCurves = false;
     const size_t n = std::min(restPositions.size(), sculptedMesh.positions.size());
     for (size_t i = 0; i < n; ++i) {
         const Vec3f d = sculptedMesh.positions[i] - restPositions[i];
@@ -758,6 +682,11 @@ bool MorphTag::commitEditedPoseFromSpline(const SplineCageData& sculptedCage) {
     auto& pose = poses[activePoseIndex];
     pose.deltas.clear();
     pose.handleDeltas.clear();
+    pose.keys.clear();
+    pose.hasKeysField = false;
+    pose.curveMeta.clear();
+    pose.transformGroups.clear();
+    pose.nativeCurves = false;
     const size_t n = std::min(restCage.vertices.size(), sculptedCage.vertices.size());
     for (size_t i = 0; i < n; ++i) {
         const Vec3d d = sculptedCage.vertices[i].pos - restCage.vertices[i].pos;
@@ -784,387 +713,55 @@ bool MorphTag::commitEditedPoseFromSpline(const SplineCageData& sculptedCage) {
 
 bool MorphTag::solveWeightsFromTargets(std::span<const std::pair<u32, Vec3f>> targetVertPositions, f64 damping) {
     const size_t P = poses.size();
-    if (P == 0 || targetVertPositions.empty()) return false;
-
-    const f64 lam = std::max(damping, 1e-8);
-    const size_t restCount = isSplineDomain ? restCage.vertices.size() : restPositions.size();
-    auto getRestPos = [&](u32 vi) -> Vec3d {
-        if (isSplineDomain) return restCage.vertices[vi].pos;
-        const Vec3f& rp = restPositions[vi];
-        return {static_cast<f64>(rp.x), static_cast<f64>(rp.y), static_cast<f64>(rp.z)};
-    };
-
-    // Collect valid targets
-    struct TargetItem { u32 vi; Vec3d rest; Vec3d target; };
-    std::vector<TargetItem> items;
-    items.reserve(targetVertPositions.size());
-    for (const auto& [vi, tp] : targetVertPositions) {
-        if (vi >= restCount) continue;
-        items.push_back({vi, getRestPos(vi), {static_cast<f64>(tp.x), static_cast<f64>(tp.y), static_cast<f64>(tp.z)}});
-    }
-    if (items.empty()) return false;
-
-    // Precompute per-pose Arc centroids, spline-neighbor links, and deltas for target vertices
-    bool anyNonlinear = false;
-    bool anyRegionKeys = false;
-    std::vector<Vec3d> arcCentroids(P, {0, 0, 0});
-    std::vector<size_t> splinePoseIdx;
-    for (size_t p = 0; p < P; ++p) {
-        if (!poses[p].keys.empty()) {
-            anyRegionKeys = true;
-            anyNonlinear  = true;
-        }
-        if (poses[p].interp != MorphInterp::Linear) anyNonlinear = true;
-        if (poses[p].interp == MorphInterp::Spline) splinePoseIdx.push_back(p);
-        if (poses[p].interp == MorphInterp::Arc && !poses[p].deltas.empty()) {
-            Vec3d c{0, 0, 0};
-            for (const auto& [dvIdx, _] : poses[p].deltas) {
-                if (dvIdx < restCount) c = c + getRestPos(dvIdx);
-            }
-            arcCentroids[p] = c * (1.0 / static_cast<f64>(poses[p].deltas.size()));
-        }
-    }
-
-    // Build FrameMorphMath control space if any pose uses region keys
-    std::vector<Vec3d> keyRefPts;
-    std::unordered_map<std::string, u32> keyIdToSlot;
-    std::vector<u32> itemControlSlot(items.size(), kInvalidU32);
-    if (anyRegionKeys) {
-        if (isSplineDomain) {
-            const size_t nv = restCage.vertices.size();
-            const size_t ns = restCage.segments.size();
-            keyRefPts.resize(nv + ns * 2u);
-            keyIdToSlot.reserve(keyRefPts.size() * 2u);
-            for (size_t vi = 0; vi < nv; ++vi) {
-                keyRefPts[vi] = restCage.vertices[vi].pos;
-                const std::string& id = restCage.vertices[vi].id;
-                if (!id.empty()) keyIdToSlot.emplace(id, static_cast<u32>(vi));
-                keyIdToSlot.emplace(std::to_string(vi), static_cast<u32>(vi));
-            }
-            for (size_t si = 0; si < ns; ++si) {
-                const auto& seg = restCage.segments[si];
-                const std::string sid = !seg.id.empty() ? seg.id : ("e" + std::to_string(si));
-                const u32 sHa = static_cast<u32>(nv + si * 2u);
-                const u32 sHb = sHa + 1u;
-                keyRefPts[sHa] = (seg.a < nv ? restCage.vertices[seg.a].pos : Vec3d{}) + seg.ha;
-                keyRefPts[sHb] = (seg.b < nv ? restCage.vertices[seg.b].pos : Vec3d{}) + seg.hb;
-                keyIdToSlot.emplace("h:" + sid + ":ha", sHa);
-                keyIdToSlot.emplace("h:" + sid + ":hb", sHb);
-            }
-            for (size_t ti = 0; ti < items.size(); ++ti) itemControlSlot[ti] = items[ti].vi;
-        } else if (!polygonLogicalAliases.empty()) {
-            const size_t nl = polygonLogicalAliases.size();
-            keyRefPts.resize(nl, {0.0, 0.0, 0.0});
-            keyIdToSlot.reserve(nl * 2u);
-            std::vector<u32> meshToLogical(restPositions.size(), kInvalidU32);
-            for (size_t li = 0; li < nl; ++li) {
-                for (u32 alias : polygonLogicalAliases[li]) {
-                    if (alias < restPositions.size()) {
-                        const Vec3f& rp = restPositions[alias];
-                        keyRefPts[li] = {static_cast<f64>(rp.x), static_cast<f64>(rp.y), static_cast<f64>(rp.z)};
-                        meshToLogical[alias] = static_cast<u32>(li);
-                    }
-                }
-                if (li < polygonVertexIds.size() && !polygonVertexIds[li].empty()) {
-                    keyIdToSlot.emplace(polygonVertexIds[li], static_cast<u32>(li));
-                }
-                keyIdToSlot.emplace(std::to_string(li), static_cast<u32>(li));
-            }
-            for (size_t ti = 0; ti < items.size(); ++ti) {
-                if (items[ti].vi < meshToLogical.size()) itemControlSlot[ti] = meshToLogical[items[ti].vi];
-            }
-        } else {
-            const size_t nv = restPositions.size();
-            keyRefPts.resize(nv);
-            keyIdToSlot.reserve(nv * 2u);
-            for (size_t vi = 0; vi < nv; ++vi) {
-                const Vec3f& rp = restPositions[vi];
-                keyRefPts[vi] = {static_cast<f64>(rp.x), static_cast<f64>(rp.y), static_cast<f64>(rp.z)};
-                if (vi < polygonVertexIds.size() && !polygonVertexIds[vi].empty()) {
-                    keyIdToSlot.emplace(polygonVertexIds[vi], static_cast<u32>(vi));
-                }
-                keyIdToSlot.emplace(std::to_string(vi), static_cast<u32>(vi));
-            }
-            for (size_t ti = 0; ti < items.size(); ++ti) itemControlSlot[ti] = items[ti].vi;
-        }
-    }
-    std::vector<int> nextSplinePose(P, -1);
-    for (size_t k = 0; k + 1 < splinePoseIdx.size(); ++k) {
-        nextSplinePose[splinePoseIdx[k]] = static_cast<int>(splinePoseIdx[k + 1]);
-    }
-    // poseDeltas[p][ti] = delta of pose p at target item ti
-    std::vector<std::vector<Vec3d>> poseDeltas(P, std::vector<Vec3d>(items.size(), {0, 0, 0}));
-    std::vector<std::vector<bool>>  poseHasDelta(P, std::vector<bool>(items.size(), false));
-    for (size_t p = 0; p < P; ++p) {
-        for (size_t ti = 0; ti < items.size(); ++ti) {
-            for (const auto& [dvIdx, dv] : poses[p].deltas) {
-                if (dvIdx == items[ti].vi) {
-                    poseDeltas[p][ti] = {static_cast<f64>(dv.x), static_cast<f64>(dv.y), static_cast<f64>(dv.z)};
-                    poseHasDelta[p][ti] = true;
-                    break;
-                }
-            }
-        }
-    }
-
-    auto evalPoseContribution = [&](size_t p, size_t ti, f64 w) -> Vec3d {
-        if (!poseHasDelta[p][ti]) return {0, 0, 0};
-        const Vec3d& d = poseDeltas[p][ti];
-        const auto interp = poses[p].interp;
-        if (interp == MorphInterp::Linear) return d * w;
-        if (interp == MorphInterp::Spline) {
-            const f64 sw = evalMorphSplineWeight(w);
-            Vec3d boost{0, 0, 0};
-            const int np = nextSplinePose[p];
-            if (np >= 0 && w > 0.0 && w < 1.0 && poseHasDelta[static_cast<size_t>(np)][ti]) {
-                const f64 h11 = w * w * w - w * w;
-                boost = (poseDeltas[static_cast<size_t>(np)][ti] - d) * (0.25 * h11);
-            }
-            return d * sw + boost;
-        }
-        // MorphInterp::Arc
-        const Vec3d& restP = items[ti].rest;
-        const Vec3d& cen = arcCentroids[p];
-        const Vec3d r0 = restP - cen;
-        const Vec3d r1 = (restP + d) - cen;
-        const f64 l0 = length(r0), l1 = length(r1);
-        if (l0 > 1e-6 && l1 > 1e-6) {
-            const Vec3d u0 = r0 * (1.0 / l0), u1 = r1 * (1.0 / l1);
-            const f64 ang = std::acos(std::clamp(dot(u0, u1), -1.0, 1.0));
-            if (ang > 1e-3 && ang < kPiD - 1e-3) {
-                const Vec3d sl = (u0 * std::sin((1.0 - w) * ang) + u1 * std::sin(w * ang)) * (1.0 / std::sin(ang));
-                const f64 iL = l0 + (l1 - l0) * w;
-                return (cen + sl * iL) - restP;
-            }
-        }
-        return d * w;
-    };
-
-    auto evalFullPredictions = [&](const std::vector<f64>& wv, std::vector<Vec3d>& preds) {
-        preds.resize(items.size());
-        if (!anyRegionKeys) {
-            for (size_t ti = 0; ti < items.size(); ++ti) {
-                Vec3d pred = items[ti].rest;
-                for (size_t p = 0; p < P; ++p) pred = pred + evalPoseContribution(p, ti, wv[p]);
-                preds[ti] = pred;
-            }
-            return;
-        }
-        std::vector<Vec3d> outPts = keyRefPts;
-        std::vector<EvalMorphRegionItem> regItems;
-        for (size_t p = 0; p < P; ++p) {
-            if (!poses[p].keys.empty()) {
-                const f64 q = poseNormalizedQ(poses[p], (poses[p].maxWeight > poses[p].minWeight)
-                                                            ? ((wv[p] - poses[p].minWeight) / (poses[p].maxWeight - poses[p].minWeight))
-                                                            : wv[p]);
-                interpolateMorphPoseKeys(poses[p], q, regItems);
-                for (const auto& ri : regItems) applyMorphRegionItem(outPts, keyRefPts, keyIdToSlot, ri);
-            }
-        }
-        for (size_t ti = 0; ti < items.size(); ++ti) {
-            const u32 cs = itemControlSlot[ti];
-            Vec3d pred = (cs < outPts.size()) ? outPts[cs] : items[ti].rest;
-            for (size_t p = 0; p < P; ++p) {
-                if (poses[p].keys.empty()) pred = pred + evalPoseContribution(p, ti, wv[p]);
-            }
-            preds[ti] = pred;
-        }
-    };
-
-    auto solveLinearSystem = [&](std::vector<f64> A, std::vector<f64> b) -> std::vector<f64> {
-        std::vector<f64> x(P, 0.0);
-        for (size_t col = 0; col < P; ++col) {
-            size_t piv = col;
-            f64 best = std::abs(A[col * P + col]);
-            for (size_t r = col + 1; r < P; ++r) {
-                if (std::abs(A[r * P + col]) > best) { best = std::abs(A[r * P + col]); piv = r; }
-            }
-            if (best < 1e-18) continue;
-            if (piv != col) {
-                for (size_t c = col; c < P; ++c) std::swap(A[col * P + c], A[piv * P + c]);
-                std::swap(b[col], b[piv]);
-            }
-            const f64 diag = A[col * P + col];
-            for (size_t r = col + 1; r < P; ++r) {
-                const f64 f = A[r * P + col] / diag;
-                b[r] -= f * b[col];
-                for (size_t c = col; c < P; ++c) A[r * P + c] -= f * A[col * P + c];
-            }
-        }
-        for (size_t r = P; r-- > 0;) {
-            f64 sum = b[r];
-            for (size_t c = r + 1; c < P; ++c) sum -= A[r * P + c] * x[c];
-            const f64 diag = A[r * P + r];
-            x[r] = (std::abs(diag) > 1e-18) ? (sum / diag) : 0.0;
-        }
-        return x;
-    };
-
-    // Warm-start + multi-start bounded solve: respects pose [minWeight, maxWeight] and stabilizes drags near current weights
+    if (P == 0u || targetVertPositions.empty()) return false;
     if (mode == MorphMode::Modelling) mode = MorphMode::Solve;
-    std::vector<f64> lo(P, 0.0), hi(P, 1.0), wInit(P, 0.0);
-    for (size_t p = 0; p < P; ++p) {
+
+    const morph_math::MorphModel model = buildMathModel(-1, 1.0);
+    std::vector<u32> meshToLogical;
+    if (!isSplineDomain && !polygonLogicalAliases.empty()) {
+        meshToLogical.assign(restPositions.size(), kInvalidU32);
+        for (size_t li = 0; li < polygonLogicalAliases.size(); ++li) {
+            for (u32 alias : polygonLogicalAliases[li]) {
+                if (alias < meshToLogical.size()) meshToLogical[alias] = static_cast<u32>(li);
+            }
+        }
+    }
+
+    std::vector<morph_math::InverseTarget> targets;
+    targets.reserve(targetVertPositions.size());
+    std::unordered_set<std::string> seenIds;
+    for (const auto& [vi, tp] : targetVertPositions) {
+        std::string id;
+        if (isSplineDomain) {
+            if (vi >= restCage.vertices.size()) continue;
+            id = !restCage.vertices[vi].id.empty() ? restCage.vertices[vi].id : ("v" + std::to_string(vi));
+        } else if (!meshToLogical.empty()) {
+            if (vi >= meshToLogical.size()) continue;
+            const u32 li = meshToLogical[vi];
+            if (li >= model.reference.vertices.size()) continue;
+            id = model.reference.vertices[li].first;
+        } else {
+            if (vi >= model.reference.vertices.size()) continue;
+            id = model.reference.vertices[vi].first;
+        }
+        if (id.empty() || !seenIds.insert(id).second) continue;
+        targets.push_back({std::move(id), {static_cast<f64>(tp.x), static_cast<f64>(tp.y), static_cast<f64>(tp.z)}, 1.0});
+    }
+    if (targets.empty()) return false;
+
+    morph_math::InverseOptions opts{};
+    opts.tolerance  = 1e-6;
+    opts.damping    = std::max(damping, 1e-8);
+    opts.iterations = 32u;
+    opts.restart    = true;
+    const morph_math::InverseResult res = morph_math::solveInverse(model, targets, opts);
+
+    for (size_t p = 0; p < P && p < res.values.size(); ++p) {
+        if (!std::isfinite(res.values[p])) continue;
         const f64 mn = std::isfinite(poses[p].minWeight) ? poses[p].minWeight : 0.0;
         const f64 mx = std::isfinite(poses[p].maxWeight) ? poses[p].maxWeight : 1.0;
-        lo[p] = (mx > mn) ? mn : -2.0;
-        hi[p] = (mx > mn) ? mx : 2.0;
-        wInit[p] = std::clamp(poses[p].weight * 0.01, lo[p], hi[p]);
-    }
-
-    // FrameMorphMath.inverse leaves an already satisfied target alone. Without
-    // this stop, each repeated Solve moves the regularization centre again.
-    {
-        constexpr f64 tolerance = 0.05 * 0.001; // mm to scene metres
-        std::vector<Vec3d> current;
-        evalFullPredictions(wInit, current);
-        f64 residualSq = 0;
-        for (size_t i = 0; i < items.size(); ++i) {
-            const Vec3d r = items[i].target - current[i];
-            residualSq += dot(r, r);
-        }
-        if (residualSq <= tolerance * tolerance) return true;
-    }
-
-    auto evalCost = [&](const std::vector<f64>& wv, std::vector<Vec3d>& resOut, const std::vector<f64>& regCenter) -> f64 {
-        resOut.resize(items.size());
-        std::vector<Vec3d> preds;
-        evalFullPredictions(wv, preds);
-        f64 cost = 0.0;
-        for (size_t ti = 0; ti < items.size(); ++ti) {
-            const Vec3d r = items[ti].target - preds[ti];
-            resOut[ti] = r;
-            cost += dot(r, r);
-        }
-        for (size_t p = 0; p < P; ++p) {
-            const f64 dw = wv[p] - regCenter[p];
-            cost += lam * dw * dw;
-        }
-        return cost;
-    };
-
-    auto runLm = [&](std::vector<f64> wStart, const std::vector<f64>& regCenter) -> std::pair<f64, std::vector<f64>> {
-        std::vector<f64> w = std::move(wStart);
-        std::vector<Vec3d> res;
-        f64 curCost = evalCost(w, res, regCenter);
-        f64 mu = 1e-6;
-        constexpr f64 kEps = 1e-7;
-        for (int iter = 0; iter < 32; ++iter) {
-            std::vector<f64> A(P * P, 0.0);
-            std::vector<f64> b(P, 0.0);
-            for (size_t p = 0; p < P; ++p) {
-                A[p * P + p] = lam + mu;
-                b[p] = -lam * (w[p] - regCenter[p]);
-            }
-            if (anyRegionKeys) {
-                std::vector<std::vector<Vec3d>> colJac(P, std::vector<Vec3d>(items.size(), {0, 0, 0}));
-                std::vector<Vec3d> predP, predM;
-                for (size_t p = 0; p < P; ++p) {
-                    std::vector<f64> wp = w, wm = w;
-                    wp[p] += kEps;
-                    wm[p] -= kEps;
-                    evalFullPredictions(wp, predP);
-                    evalFullPredictions(wm, predM);
-                    for (size_t ti = 0; ti < items.size(); ++ti) {
-                        colJac[p][ti] = (predP[ti] - predM[ti]) * (0.5 / kEps);
-                    }
-                }
-                for (size_t ti = 0; ti < items.size(); ++ti) {
-                    for (size_t r = 0; r < P; ++r) {
-                        if (dot(colJac[r][ti], colJac[r][ti]) <= 1e-24) continue;
-                        b[r] += dot(colJac[r][ti], res[ti]);
-                        for (size_t c = r; c < P; ++c) {
-                            const f64 v = dot(colJac[r][ti], colJac[c][ti]);
-                            A[r * P + c] += v;
-                            if (r != c) A[c * P + r] += v;
-                        }
-                    }
-                }
-            } else {
-                for (size_t ti = 0; ti < items.size(); ++ti) {
-                    std::vector<Vec3d> jac(P, {0, 0, 0});
-                    for (size_t p = 0; p < P; ++p) {
-                        if (!poseHasDelta[p][ti]) continue;
-                        const Vec3d fp = evalPoseContribution(p, ti, w[p] + kEps);
-                        const Vec3d fm = evalPoseContribution(p, ti, w[p] - kEps);
-                        jac[p] = (fp - fm) * (0.5 / kEps);
-                    }
-                    for (size_t r = 0; r < P; ++r) {
-                        if (dot(jac[r], jac[r]) <= 1e-24) continue;
-                        b[r] += dot(jac[r], res[ti]);
-                        for (size_t c = r; c < P; ++c) {
-                            const f64 v = dot(jac[r], jac[c]);
-                            A[r * P + c] += v;
-                            if (r != c) A[c * P + r] += v;
-                        }
-                    }
-                }
-            }
-            const std::vector<f64> dw = solveLinearSystem(std::move(A), std::move(b));
-            f64 stepSq = 0.0;
-            std::vector<f64> cand(P);
-            for (size_t p = 0; p < P; ++p) {
-                cand[p] = std::clamp(w[p] + dw[p], lo[p], hi[p]);
-                stepSq += (cand[p] - w[p]) * (cand[p] - w[p]);
-            }
-            std::vector<Vec3d> candRes;
-            const f64 candCost = evalCost(cand, candRes, regCenter);
-            if (candCost < curCost) {
-                w = std::move(cand);
-                res = std::move(candRes);
-                curCost = candCost;
-                mu = std::max(mu * 0.25, 1e-12);
-                if (stepSq < 1e-24) break;
-            } else {
-                mu *= 8.0;
-                if (mu > 1e8) break;
-            }
-        }
-        return {curCost, std::move(w)};
-    };
-
-    std::vector<f64> w(P, 0.0);
-    if (!anyNonlinear) {
-        std::vector<f64> A(P * P, 0.0);
-        std::vector<f64> b(P, 0.0);
-        for (size_t p = 0; p < P; ++p) {
-            A[p * P + p] = lam;
-            b[p] = lam * wInit[p];
-        }
-        for (size_t ti = 0; ti < items.size(); ++ti) {
-            const Vec3d dy = items[ti].target - items[ti].rest;
-            for (size_t r = 0; r < P; ++r) {
-                if (!poseHasDelta[r][ti]) continue;
-                b[r] += dot(poseDeltas[r][ti], dy);
-                for (size_t c = r; c < P; ++c) {
-                    if (!poseHasDelta[c][ti]) continue;
-                    const f64 v = dot(poseDeltas[r][ti], poseDeltas[c][ti]);
-                    A[r * P + c] += v;
-                    if (r != c) A[c * P + r] += v;
-                }
-            }
-        }
-        w = solveLinearSystem(std::move(A), std::move(b));
-        bool clamped = false;
-        for (size_t p = 0; p < P; ++p) {
-            const f64 c = std::clamp(w[p], lo[p], hi[p]);
-            if (c != w[p]) { w[p] = c; clamped = true; }
-        }
-        if (clamped) {
-            // Projected LM refinement when active bounds are hit
-            w = runLm(w, wInit).second;
-        }
-    } else {
-        auto [costWarm, wWarm] = runLm(wInit, wInit);
-        std::vector<f64> zeros(P, 0.0);
-        for (size_t p = 0; p < P; ++p) zeros[p] = std::clamp(0.0, lo[p], hi[p]);
-        auto [costZero, wZero] = runLm(zeros, wInit);
-        w = (costZero + 1e-12 < costWarm) ? std::move(wZero) : std::move(wWarm);
-    }
-
-    for (size_t p = 0; p < P; ++p) {
-        if (std::isfinite(w[p])) {
-            poses[p].weight = std::clamp(w[p], lo[p], hi[p]) * 100.0;
-        }
+        const f64 span = (mx > mn) ? (mx - mn) : 1.0;
+        poses[p].weight = ((res.values[p] - mn) / span) * 100.0;
     }
     ++evalRevision;
     return true;
@@ -1178,160 +775,53 @@ bool MorphTag::evaluatePolygon(CanonicalMesh& mesh) const {
 
     mesh.positions = restPositions;
 
-    bool hasActiveRegionKeys = false;
-    if (mode == MorphMode::Edit && activePoseIndex < poses.size()) {
-        hasActiveRegionKeys = !poses[activePoseIndex].keys.empty();
+    const bool isolateEdit = (mode == MorphMode::Edit && activePoseIndex < poses.size());
+    bool allDirect = true;
+    if (isolateEdit) {
+        allDirect = isDirectLinearPose(poses[activePoseIndex]);
     } else {
         for (const auto& pose : poses) {
-            if (!pose.keys.empty()) {
-                const f64 w = pose.weight * 0.01;
-                if (std::abs(w) >= 1e-6 || std::abs(poseNormalizedQ(pose, w)) >= 1e-12) {
-                    hasActiveRegionKeys = true;
-                    break;
-                }
-            }
+            if (!isDirectLinearPose(pose)) { allDirect = false; break; }
         }
     }
 
-    if (hasActiveRegionKeys) {
-        std::vector<Vec3d> refPts;
-        std::unordered_map<std::string, u32> idToSlot;
-        const bool useLogicalAliases = !polygonLogicalAliases.empty();
-        if (useLogicalAliases) {
-            const size_t nl = polygonLogicalAliases.size();
-            refPts.resize(nl, {0.0, 0.0, 0.0});
-            idToSlot.reserve(nl * 2u);
-            for (size_t li = 0; li < nl; ++li) {
-                for (u32 alias : polygonLogicalAliases[li]) {
-                    if (alias < restPositions.size()) {
-                        const Vec3f& rp = restPositions[alias];
-                        refPts[li] = {static_cast<f64>(rp.x), static_cast<f64>(rp.y), static_cast<f64>(rp.z)};
-                        break;
-                    }
-                }
-                if (li < polygonVertexIds.size() && !polygonVertexIds[li].empty()) {
-                    idToSlot.emplace(polygonVertexIds[li], static_cast<u32>(li));
-                }
-                idToSlot.emplace(std::to_string(li), static_cast<u32>(li));
-            }
-        } else {
-            const size_t nv = restPositions.size();
-            refPts.resize(nv);
-            idToSlot.reserve(nv * 2u);
-            for (size_t vi = 0; vi < nv; ++vi) {
-                const Vec3f& rp = restPositions[vi];
-                refPts[vi] = {static_cast<f64>(rp.x), static_cast<f64>(rp.y), static_cast<f64>(rp.z)};
-                if (vi < polygonVertexIds.size() && !polygonVertexIds[vi].empty()) {
-                    idToSlot.emplace(polygonVertexIds[vi], static_cast<u32>(vi));
-                }
-                idToSlot.emplace(std::to_string(vi), static_cast<u32>(vi));
-            }
-        }
-        std::vector<Vec3d> outPts = refPts;
-        std::vector<EvalMorphRegionItem> regItems;
-        if (mode == MorphMode::Edit && activePoseIndex < poses.size()) {
-            const auto& pose = poses[activePoseIndex];
-            if (!pose.keys.empty()) {
-                interpolateMorphPoseKeys(pose, poseNormalizedQ(pose, 1.0), regItems);
-                for (const auto& ri : regItems) applyMorphRegionItem(outPts, refPts, idToSlot, ri);
-            }
-        } else {
-            for (const auto& pose : poses) {
-                if (pose.keys.empty()) continue;
-                const f64 q = poseNormalizedQ(pose, pose.weight * 0.01);
-                interpolateMorphPoseKeys(pose, q, regItems);
-                for (const auto& ri : regItems) applyMorphRegionItem(outPts, refPts, idToSlot, ri);
-            }
-        }
-        if (useLogicalAliases) {
-            for (size_t li = 0; li < polygonLogicalAliases.size(); ++li) {
-                const Vec3f pt{static_cast<f32>(outPts[li].x), static_cast<f32>(outPts[li].y), static_cast<f32>(outPts[li].z)};
-                for (u32 alias : polygonLogicalAliases[li]) {
-                    if (alias < mesh.positions.size()) mesh.positions[alias] = pt;
-                }
-            }
-        } else {
-            for (size_t vi = 0; vi < outPts.size() && vi < mesh.positions.size(); ++vi) {
-                mesh.positions[vi] = {static_cast<f32>(outPts[vi].x), static_cast<f32>(outPts[vi].y), static_cast<f32>(outPts[vi].z)};
-            }
-        }
-    }
-
-    // MorphMode::Edit isolates activePoseIndex at 100% weight for direct pose sculpting!
-    if (mode == MorphMode::Edit && activePoseIndex < poses.size()) {
-        if (poses[activePoseIndex].keys.empty()) {
+    if (allDirect) {
+        if (isolateEdit) {
             for (const auto& [vi, d] : poses[activePoseIndex].deltas) {
                 if (vi < mesh.positions.size()) mesh.positions[vi] = mesh.positions[vi] + d;
             }
+        } else {
+            for (const auto& pose : poses) {
+                const f32 w = static_cast<f32>(pose.weight * 0.01);
+                if (std::abs(w) < 1e-9f || pose.deltas.empty()) continue;
+                for (const auto& [vi, d] : pose.deltas) {
+                    if (vi < mesh.positions.size()) mesh.positions[vi] = mesh.positions[vi] + d * w;
+                }
+            }
         }
     } else {
-        // Collect consecutive MorphInterp::Spline poses for smooth Catmull-Rom cubic trajectory
-        std::vector<size_t> splinePoseIdx;
-        for (size_t pi = 0; pi < poses.size(); ++pi) {
-            if (poses[pi].keys.empty() && poses[pi].interp == MorphInterp::Spline) splinePoseIdx.push_back(pi);
-        }
-        for (size_t pi = 0; pi < poses.size(); ++pi) {
-            const auto& pose = poses[pi];
-            if (!pose.keys.empty()) continue;
-            const f32 w = static_cast<f32>(pose.weight * 0.01);
-            if (std::abs(w) < 1e-6f || pose.deltas.empty()) continue;
-
-            if (pose.interp == MorphInterp::Spline) {
-                const f32 sWeight = static_cast<f32>(evalMorphSplineWeight(static_cast<f64>(w)));
-                const f32 t = std::clamp(w, 0.0f, 1.0f);
-                const f32 h11 = t * t * t - t * t;
-                // Find neighbor spline pose for smooth tangent blending if present
-                const MorphPose* nextP = nullptr;
-                for (size_t k = 0; k + 1 < splinePoseIdx.size(); ++k) {
-                    if (splinePoseIdx[k] == pi) { nextP = &poses[splinePoseIdx[k + 1]]; break; }
-                }
-                for (const auto& [vi, d] : pose.deltas) {
-                    if (vi >= mesh.positions.size()) continue;
-                    Vec3f tangentBoost{0, 0, 0};
-                    if (nextP && w > 0.0f && w < 1.0f) {
-                        for (const auto& [nvi, nd] : nextP->deltas) {
-                            if (nvi == vi) { tangentBoost = (nd - d) * (0.25f * h11); break; }
-                        }
+        const morph_math::MorphModel model = buildMathModel(isolateEdit ? static_cast<i32>(activePoseIndex) : -1, 1.0);
+        const morph_math::PointMap out = morph_math::evaluateModel(model);
+        if (!polygonLogicalAliases.empty()) {
+            const size_t nl = std::min(polygonLogicalAliases.size(), model.reference.vertices.size());
+            for (size_t li = 0; li < nl; ++li) {
+                if (const Vec3d* pt = out.find(model.reference.vertices[li].first)) {
+                    const Vec3f pf{static_cast<f32>(pt->x), static_cast<f32>(pt->y), static_cast<f32>(pt->z)};
+                    for (u32 alias : polygonLogicalAliases[li]) {
+                        if (alias < mesh.positions.size()) mesh.positions[alias] = pf;
                     }
-                    mesh.positions[vi] = mesh.positions[vi] + d * sWeight + tangentBoost;
                 }
-            } else if (pose.interp == MorphInterp::Arc) {
-                // Rotational Arc trajectory around pose's stationary anchor centroid
-                Vec3f restCen{0, 0, 0};
-                for (const auto& [vi, _] : pose.deltas) {
-                    if (vi < restPositions.size()) restCen = restCen + restPositions[vi];
-                }
-                restCen = restCen * (1.0f / static_cast<f32>(pose.deltas.size()));
-                for (const auto& [vi, d] : pose.deltas) {
-                    if (vi >= mesh.positions.size()) continue;
-                    const Vec3f r0 = restPositions[vi] - restCen;
-                    const Vec3f r1 = (restPositions[vi] + d) - restCen;
-                    const f32 l0 = length(r0), l1 = length(r1);
-                    if (l0 > 1e-5f && l1 > 1e-5f) {
-                        const Vec3f u0 = r0 * (1.0f / l0), u1 = r1 * (1.0f / l1);
-                        const f32 cosA = std::clamp(dot(u0, u1), -1.0f, 1.0f);
-                        const f32 ang  = std::acos(cosA);
-                        if (ang > 1e-3f && ang < kPiF - 1e-3f) {
-                            const f32 sinA = std::sin(ang);
-                            const Vec3f slerpDir = (u0 * std::sin((1.0f - w) * ang) + u1 * std::sin(w * ang)) * (1.0f / sinA);
-                            const f32 interpL = l0 + (l1 - l0) * w;
-                            mesh.positions[vi] = mesh.positions[vi] + ((restCen + slerpDir * interpL) - restPositions[vi]);
-                            continue;
-                        }
-                    }
-                    mesh.positions[vi] = mesh.positions[vi] + d * w;
-                }
-            } else {
-                for (const auto& [vi, d] : pose.deltas) {
-                    if (vi < mesh.positions.size()) {
-                        mesh.positions[vi] = mesh.positions[vi] + d * w;
-                    }
+            }
+        } else {
+            const size_t nv = std::min(mesh.positions.size(), model.reference.vertices.size());
+            for (size_t vi = 0; vi < nv; ++vi) {
+                if (const Vec3d* pt = out.find(model.reference.vertices[vi].first)) {
+                    mesh.positions[vi] = {static_cast<f32>(pt->x), static_cast<f32>(pt->y), static_cast<f32>(pt->z)};
                 }
             }
         }
     }
 
-    // Recompute smooth/crease normals in-place preserving authored UVs & topology!
     std::vector<Vec2f> cornerUvs;
     if (mesh.hasAuthoredUv && mesh.uvs.size() == mesh.positions.size()) {
         cornerUvs.resize(mesh.indices.size());
@@ -1349,207 +839,65 @@ bool MorphTag::evaluateSpline(SplineCageData& cage) const {
     if (mode == MorphMode::Modelling) return false;
     if (mode == MorphMode::Edit && editSession.suspendAutoEval) return false;
     cage = restCage;
-    std::vector<Vec3d> restPos(restCage.vertices.size());
-    std::vector<std::pair<Vec3d, Vec3d>> restH(restCage.segments.size());
-    for (size_t i = 0; i < restCage.vertices.size(); ++i) restPos[i] = restCage.vertices[i].pos;
-    for (size_t i = 0; i < restCage.segments.size(); ++i) restH[i] = {restCage.segments[i].ha, restCage.segments[i].hb};
 
-    bool anyMoved = false;
-    bool anyExplicitHandleDelta = false;
-
-    bool hasActiveRegionKeys = false;
-    if (mode == MorphMode::Edit && activePoseIndex < poses.size()) {
-        hasActiveRegionKeys = !poses[activePoseIndex].keys.empty();
+    const bool isolateEdit = (mode == MorphMode::Edit && activePoseIndex < poses.size());
+    bool allDirect = true;
+    if (isolateEdit) {
+        allDirect = isDirectLinearPose(poses[activePoseIndex]);
     } else {
         for (const auto& pose : poses) {
-            if (!pose.keys.empty()) {
-                const f64 w = pose.weight * 0.01;
-                if (std::abs(w) >= 1e-6 || std::abs(poseNormalizedQ(pose, w)) >= 1e-12) {
-                    hasActiveRegionKeys = true;
-                    break;
-                }
-            }
+            if (!isDirectLinearPose(pose)) { allDirect = false; break; }
         }
     }
 
-    if (hasActiveRegionKeys) {
-        const size_t nv = restCage.vertices.size();
-        const size_t ns = restCage.segments.size();
-        std::vector<Vec3d> refPts(nv + ns * 2u);
-        std::unordered_map<std::string, u32> idToSlot;
-        idToSlot.reserve(refPts.size() * 2u);
-        for (size_t vi = 0; vi < nv; ++vi) {
-            refPts[vi] = restCage.vertices[vi].pos;
-            const std::string& id = restCage.vertices[vi].id;
-            if (!id.empty()) idToSlot.emplace(id, static_cast<u32>(vi));
-            idToSlot.emplace(std::to_string(vi), static_cast<u32>(vi));
-        }
-        for (size_t si = 0; si < ns; ++si) {
-            const auto& seg = restCage.segments[si];
-            const std::string sid = !seg.id.empty() ? seg.id : ("e" + std::to_string(si));
-            const u32 sHa = static_cast<u32>(nv + si * 2u);
-            const u32 sHb = sHa + 1u;
-            refPts[sHa] = (seg.a < nv ? restCage.vertices[seg.a].pos : Vec3d{}) + seg.ha;
-            refPts[sHb] = (seg.b < nv ? restCage.vertices[seg.b].pos : Vec3d{}) + seg.hb;
-            idToSlot.emplace("h:" + sid + ":ha", sHa);
-            idToSlot.emplace("h:" + sid + ":hb", sHb);
-        }
-        std::vector<Vec3d> outPts = refPts;
-        std::vector<EvalMorphRegionItem> regItems;
-        bool regionTouchedHandles = false;
-        auto markHandlesInItems = [&](const std::vector<EvalMorphRegionItem>& items) {
-            for (const auto& it : items) {
-                if (!it.src) continue;
-                for (const auto& id : it.src->ids) {
-                    if (id.rfind("h:", 0) == 0) { regionTouchedHandles = true; break; }
-                }
-            }
-        };
-        if (mode == MorphMode::Edit && activePoseIndex < poses.size()) {
+    if (allDirect) {
+        if (isolateEdit) {
             const auto& pose = poses[activePoseIndex];
-            if (!pose.keys.empty()) {
-                interpolateMorphPoseKeys(pose, poseNormalizedQ(pose, 1.0), regItems);
-                markHandlesInItems(regItems);
-                for (const auto& ri : regItems) applyMorphRegionItem(outPts, refPts, idToSlot, ri);
+            for (const auto& [vi, d] : pose.deltas) {
+                if (vi < cage.vertices.size()) cage.vertices[vi].pos = cage.vertices[vi].pos + Vec3d{d.x, d.y, d.z};
             }
+            applyHandleDeltasToCage(cage, pose, 1.0);
         } else {
             for (const auto& pose : poses) {
-                if (pose.keys.empty()) continue;
-                const f64 q = poseNormalizedQ(pose, pose.weight * 0.01);
-                interpolateMorphPoseKeys(pose, q, regItems);
-                markHandlesInItems(regItems);
-                for (const auto& ri : regItems) applyMorphRegionItem(outPts, refPts, idToSlot, ri);
-            }
-        }
-        for (size_t vi = 0; vi < nv; ++vi) {
-            if (dot(outPts[vi] - refPts[vi], outPts[vi] - refPts[vi]) > 1e-24) anyMoved = true;
-            cage.vertices[vi].pos = outPts[vi];
-        }
-        if (regionTouchedHandles) {
-            anyExplicitHandleDelta = true;
-            auto snapHandle = [](Vec3d control, Vec3d vertex) -> Vec3d {
-                const Vec3d delta = control - vertex;
-                const f64 m = std::max({1.0, std::abs(control.x), std::abs(control.y), std::abs(control.z),
-                                        std::abs(vertex.x), std::abs(vertex.y), std::abs(vertex.z)});
-                return (length(delta) <= 32.0 * 2.2204460492503131e-16 * m) ? Vec3d{0.0, 0.0, 0.0} : delta;
-            };
-            for (size_t si = 0; si < ns; ++si) {
-                auto& seg = cage.segments[si];
-                const u32 sHa = static_cast<u32>(nv + si * 2u);
-                const u32 sHb = sHa + 1u;
-                if (seg.a < nv) seg.ha = snapHandle(outPts[sHa], cage.vertices[seg.a].pos);
-                if (seg.b < nv) seg.hb = snapHandle(outPts[sHb], cage.vertices[seg.b].pos);
-            }
-        }
-    }
-
-    auto applyHandleDeltas = [&](const MorphPose& pose, f64 weightScale) {
-        if (pose.handleDeltas.empty() || std::abs(weightScale) < 1e-6) return;
-        anyExplicitHandleDelta = true;
-        for (const auto& [hk, hd] : pose.handleDeltas) {
-            if (hk.size() < 4u) continue;
-            const bool isHa = (hk.rfind("ha:", 0) == 0);
-            const bool isHb = (hk.rfind("hb:", 0) == 0);
-            if (!isHa && !isHb) continue;
-            std::string idStr = hk.substr(3);
-            std::string stripped = idStr;
-            if (!stripped.empty() && (stripped[0] == 's' || stripped[0] == 'S' || stripped[0] == 'e' || stripped[0] == 'E')) stripped.erase(stripped.begin());
-            bool matchedSeg = false;
-            for (size_t si = 0; si < cage.segments.size(); ++si) {
-                auto& seg = cage.segments[si];
-                const std::string fallbackId = "e" + std::to_string(si);
-                if ((!seg.id.empty() && (seg.id == idStr || seg.id == stripped || seg.id == ("s" + stripped) || seg.id == ("e" + stripped))) ||
-                    (seg.id.empty() && (idStr == fallbackId || idStr == ("s" + std::to_string(si)) || stripped == std::to_string(si)))) {
-                    const Vec3d delta{hd.x * weightScale, hd.y * weightScale, hd.z * weightScale};
-                    if (isHa) seg.ha = seg.ha + delta;
-                    else      seg.hb = seg.hb + delta;
-                    matchedSeg = true;
-                    break;
+                const f64 w = pose.weight * 0.01;
+                if (std::abs(w) < 1e-9 || (pose.deltas.empty() && pose.handleDeltas.empty())) continue;
+                for (const auto& [vi, d] : pose.deltas) {
+                    if (vi < cage.vertices.size()) cage.vertices[vi].pos = cage.vertices[vi].pos + Vec3d{d.x * w, d.y * w, d.z * w};
                 }
+                applyHandleDeltasToCage(cage, pose, w);
             }
-            (void)matchedSeg;
-        }
-    };
-
-    if (mode == MorphMode::Edit && activePoseIndex < poses.size()) {
-        if (poses[activePoseIndex].keys.empty()) {
-            for (const auto& [vi, d] : poses[activePoseIndex].deltas) {
-                if (vi < cage.vertices.size()) {
-                    cage.vertices[vi].pos = cage.vertices[vi].pos + Vec3d{d.x, d.y, d.z};
-                    anyMoved = true;
-                }
-            }
-            applyHandleDeltas(poses[activePoseIndex], 1.0);
         }
     } else {
-        std::vector<size_t> splinePoseIdx;
-        for (size_t pi = 0; pi < poses.size(); ++pi) {
-            if (poses[pi].keys.empty() && poses[pi].interp == MorphInterp::Spline) splinePoseIdx.push_back(pi);
+        const morph_math::MorphModel model = buildMathModel(isolateEdit ? static_cast<i32>(activePoseIndex) : -1, 1.0);
+        const morph_math::PointMap out = morph_math::evaluateModel(model);
+        morph_math::ReferenceData posed = model.reference;
+        morph_math::putPoints(posed, out);
+        const size_t nv = std::min(cage.vertices.size(), posed.vertices.size());
+        for (size_t vi = 0; vi < nv; ++vi) {
+            cage.vertices[vi].pos = posed.vertices[vi].second;
         }
-        for (size_t pi = 0; pi < poses.size(); ++pi) {
-            const auto& pose = poses[pi];
-            if (!pose.keys.empty()) continue;
-            const f64 w = pose.weight * 0.01;
-            if (std::abs(w) < 1e-6 || (pose.deltas.empty() && pose.handleDeltas.empty())) continue;
-            anyMoved = true;
-            if (pose.interp == MorphInterp::Arc) {
-                Vec3d restCen{0, 0, 0};
-                if (!pose.deltas.empty()) {
-                    for (const auto& [vi, _] : pose.deltas) {
-                        if (vi < restPos.size()) restCen = restCen + restPos[vi];
-                    }
-                    restCen = restCen * (1.0 / static_cast<f64>(pose.deltas.size()));
-                }
-                for (const auto& [vi, d] : pose.deltas) {
-                    if (vi >= cage.vertices.size()) continue;
-                    const Vec3d r0 = restPos[vi] - restCen;
-                    const Vec3d r1 = (restPos[vi] + Vec3d{d.x, d.y, d.z}) - restCen;
-                    const f64 l0 = length(r0), l1 = length(r1);
-                    if (l0 > 1e-6 && l1 > 1e-6) {
-                        const Vec3d u0 = r0 * (1.0 / l0), u1 = r1 * (1.0 / l1);
-                        const f64 ang = std::acos(std::clamp(dot(u0, u1), -1.0, 1.0));
-                        if (ang > 1e-3 && ang < kPiD - 1e-3) {
-                            const Vec3d sl = (u0 * std::sin((1.0 - w) * ang) + u1 * std::sin(w * ang)) * (1.0 / std::sin(ang));
-                            const f64 iL = l0 + (l1 - l0) * w;
-                            cage.vertices[vi].pos = cage.vertices[vi].pos + ((restCen + sl * iL) - restPos[vi]);
-                            continue;
-                        }
-                    }
-                    cage.vertices[vi].pos = cage.vertices[vi].pos + Vec3d{d.x * w, d.y * w, d.z * w};
-                }
-            } else if (pose.interp == MorphInterp::Spline) {
-                const f64 sW = evalMorphSplineWeight(w);
-                const f64 t = std::clamp(w, 0.0, 1.0);
-                const f64 h11 = t * t * t - t * t;
-                const MorphPose* nextP = nullptr;
-                for (size_t k = 0; k + 1 < splinePoseIdx.size(); ++k) {
-                    if (splinePoseIdx[k] == pi) { nextP = &poses[splinePoseIdx[k + 1]]; break; }
-                }
-                for (const auto& [vi, d] : pose.deltas) {
-                    if (vi >= cage.vertices.size()) continue;
-                    Vec3d boost{0, 0, 0};
-                    if (nextP && w > 0.0 && w < 1.0) {
-                        for (const auto& [nvi, nd] : nextP->deltas) {
-                            if (nvi == vi) {
-                                boost = Vec3d{nd.x - d.x, nd.y - d.y, nd.z - d.z} * (0.25 * h11);
-                                break;
-                            }
-                        }
-                    }
-                    cage.vertices[vi].pos = cage.vertices[vi].pos + Vec3d{d.x * sW, d.y * sW, d.z * sW} + boost;
-                }
-            } else {
-                for (const auto& [vi, d] : pose.deltas) {
-                    if (vi < cage.vertices.size()) {
-                        cage.vertices[vi].pos = cage.vertices[vi].pos + Vec3d{d.x * w, d.y * w, d.z * w};
-                    }
-                }
+        std::unordered_map<std::string, size_t> segMap;
+        segMap.reserve(posed.segments.size() * 2u);
+        for (size_t si = 0; si < posed.segments.size(); ++si) segMap.emplace(posed.segments[si].id, si);
+        for (size_t si = 0; si < cage.segments.size(); ++si) {
+            const std::string sid = !cage.segments[si].id.empty() ? cage.segments[si].id : ("e" + std::to_string(si));
+            auto it = segMap.find(sid);
+            if (it != segMap.end()) {
+                cage.segments[si].ha = posed.segments[it->second].ha;
+                cage.segments[si].hb = posed.segments[it->second].hb;
             }
-            applyHandleDeltas(pose, pose.interp == MorphInterp::Spline ? evalMorphSplineWeight(w) : w);
         }
-    }
-    if (anyMoved && !anyExplicitHandleDelta) {
-        updateSplineHandlesPolar(restCage, restPos, restH, cage);
+        std::unordered_map<std::string, size_t> fhMap;
+        for (size_t fi = 0; fi < posed.freeHandles.size(); ++fi) fhMap.emplace(posed.freeHandles[fi].vertexId, fi);
+        for (auto& fh : cage.freeHandles) {
+            if (fh.vertex >= nv) continue;
+            const std::string& vid = posed.vertices[fh.vertex].first;
+            auto it = fhMap.find(vid);
+            if (it != fhMap.end()) {
+                if (posed.freeHandles[it->second].hasIn)  fh.in  = posed.freeHandles[it->second].in;
+                if (posed.freeHandles[it->second].hasOut) fh.out = posed.freeHandles[it->second].out;
+            }
+        }
     }
     return true;
 }

@@ -315,14 +315,26 @@ set(CORE_IO_EXPORTS
     _frame_wasm_spline_set_sequence
     _frame_wasm_spline_resolve_topology
     _frame_wasm_spline_validate
+    _frame_wasm_morph_anchor
+    _frame_wasm_morph_frame
+    _frame_wasm_morph_region
+    _frame_wasm_morph_fit
+    _frame_wasm_morph_capture
+    _frame_wasm_morph_adapt
+    _frame_wasm_morph_adapt_polygon
+    _frame_wasm_morph_evaluate
+    _frame_wasm_morph_inverse
+    _frame_wasm_morph_pose_tracks
+    _frame_wasm_morph_bake_skeleton
 )
 add_executable(frame_core_io_wasm
     wasm_geometry_api.cpp
     wasm_core_io_api.cpp
     wasm_web_accel_api.cpp
     wasm_boolean_api.cpp
+    wasm_morph_api.cpp
 )
-set_source_files_properties(wasm_web_accel_api.cpp wasm_boolean_api.cpp PROPERTIES COMPILE_OPTIONS "-O3")
+set_source_files_properties(wasm_web_accel_api.cpp wasm_boolean_api.cpp wasm_morph_api.cpp PROPERTIES COMPILE_OPTIONS "-O3")
 target_include_directories(frame_core_io_wasm PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(frame_core_io_wasm PRIVATE frame_io)
 frame_configure_standalone_wasm(frame_core_io_wasm "${CORE_IO_EXPORTS}")

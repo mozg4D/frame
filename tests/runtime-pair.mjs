@@ -1771,6 +1771,147 @@ try {
     }
     console.log(`PASS Phase 4 pair (Organic patches maxSTLDelta=${maxOrgDelta.toFixed(6)} mm, pixels RGB+sky16+4modes, pick/view.pick delta=${navDelta.toFixed(3)} mm, Slang WGSL/DXIL GPU maxDelta=${maxSlangGpuDelta === null ? 'wgsl-ok' : maxSlangGpuDelta.toExponential(2)})`);
   }
+  // Phase 5a: Paired WebGPU PWA vs DX12 EXE Unified FrameMorph parity (Arc/Spline, nativeCurves+curveMeta HASH, IK Solve, Modelling topology)
+  {
+    const b5a = (await web('diagnostics.frame')).wasm.stats;
+    let maxMorphDelta = 0;
+
+    // 1. Multi-pose Arc + Spline region composition parity + bidirectional HASH round-trip
+    await web('scene.new');
+    const fingerData = {
+      version: 2, approximation: { angle: 10 }, next: 20,
+      vertices: { a: [0,0,0], b: [20,0,0], c: [20,10,0], d: [40,0,0], e: [40,10,0] },
+      segments: {
+        ab: { id: 'ab', a: 'a', b: 'b', ha: [0,0,0], hb: [0,0,0], sequence: 'q0' },
+        bc: { id: 'bc', a: 'b', b: 'c', ha: [0,0,0], hb: [0,0,0], sequence: 'q1' },
+        bd: { id: 'bd', a: 'b', b: 'd', ha: [0,0,0], hb: [0,0,0], sequence: 'q0' },
+        ce: { id: 'ce', a: 'c', b: 'e', ha: [0,0,0], hb: [0,0,0], sequence: 'q2' },
+        de: { id: 'de', a: 'd', b: 'e', ha: [0,0,0], hb: [0,0,0], sequence: 'q3' },
+      },
+      sequences: [
+        { id: 'q0', closed: false, first: 'a', segments: ['ab', 'bd'] },
+        { id: 'q1', closed: false, first: 'b', segments: ['bc'] },
+        { id: 'q2', closed: false, first: 'c', segments: ['ce'] },
+        { id: 'q3', closed: false, first: 'd', segments: ['de'] },
+      ],
+      freeHandles: {},
+    };
+    const wSp = await web('scene.create', { type: 'spline_patch', params: { 'auto lod': false } });
+    await web('spline.replace', { id: wSp.hash, data: fingerData });
+    await web('morph.edit', { id: wSp.hash, action: 'create' });
+    await web('morph.edit', { id: wSp.hash, action: 'add', name: 'Distal', interpolation: 'Arc', min: -1, max: 1, nativeCurves: false });
+    await web('morph.edit', { id: wSp.hash, action: 'key', pose: 'Distal', frame: 50, regions: [] });
+    await web('morph.edit', {
+      id: wSp.hash, action: 'key', pose: 'Distal', frame: 100, interpolation: 'Arc',
+      regions: [{ controls: ['v:d', 'v:e', 'hb:bd', 'hb:ce', 'ha:de', 'hb:de'], center: [20,0,0], axis: [0,0,1], angle: 65 }],
+    });
+    await web('morph.edit', { id: wSp.hash, action: 'add', name: 'Root', interpolation: 'Spline', min: -1, max: 1, nativeCurves: false });
+    await web('morph.edit', { id: wSp.hash, action: 'key', pose: 'Root', frame: 50, regions: [] });
+    await web('morph.edit', {
+      id: wSp.hash, action: 'key', pose: 'Root', frame: 100, interpolation: 'Spline',
+      regions: [{ controls: ['v:a','v:b','v:c','v:d','v:e','ha:ab','hb:ab','ha:bc','hb:bc','ha:bd','hb:bd','ha:ce','hb:ce','ha:de','hb:de'], center: [0,0,0], axis: [0,0,1], angle: 45 }],
+    });
+    await web('morph.edit', { id: wSp.hash, action: 'set', values: { Distal: 70, Root: 80 } });
+    const wFinger = (await web('spline.inspect', { id: wSp.hash })).data;
+    const fingerSaved = await web('scene.export', { includeData: true });
+    await native('scene.new');
+    await native('scene.open', { name: 'morph-5a-finger.hash', base64: fingerSaved.base64 });
+    const nSp = (await native('scene.inspect')).objects.find(o => o.type === 'spline_patch');
+    assert.ok(nSp, 'Phase 5a EXE missing spline_patch');
+    await native('morph.edit', { id: nSp.hash, action: 'set', values: { Distal: 70, Root: 80 } });
+    const nFinger = ((await native('spline.inspect', { id: nSp.hash })).data || (await native('spline.inspect', { id: nSp.hash })));
+    for (const vid of ['a', 'b', 'c', 'd', 'e']) {
+      for (let k = 0; k < 3; k++) {
+        const d = Math.abs(wFinger.vertices[vid][k] - nFinger.vertices[vid][k]);
+        maxMorphDelta = Math.max(maxMorphDelta, d);
+        assert.ok(d <= 1e-3, `Phase 5a finger ${vid}[${k}] delta ${d} mm > 1e-3 mm (PWA=${wFinger.vertices[vid][k]} EXE=${nFinger.vertices[vid][k]})`);
+      }
+    }
+
+    // 2. nativeCurves + curveMeta (custom cubic hout[1]=80 -> midpoint y=80.0 mm) PWA -> HASH -> EXE -> HASH -> PWA
+    await web('scene.new');
+    const triBase = [0, 0, 10, 100, 0, 0, 0, 100, 0];
+    const wTri = await web('mesh.create', { vertices: triBase, indices: [0, 1, 2] });
+    await web('morph.edit', { id: wTri.hash, action: 'create' });
+    const addedTri = await web('morph.edit', { id: wTri.hash, action: 'add', name: 'Trajectory' });
+    const triPose = addedTri.tag.poses[0], triPath = 'pose:' + triPose.id + ':0';
+    await web('animation.key', { id: wTri.hash, path: triPath, frame: 0, value: [0, 0, 10], interpolation: 'hard' });
+    await web('animation.key', { id: wTri.hash, path: triPath, frame: 100, value: [0, 100, 10], interpolation: 'hard' });
+    await session.page.evaluate(({ id, path }) => {
+      const before = snapshot(), track = frameGetTrack(id, path);
+      for (const f of [0, 100]) frameSetMode(track, track.keys.get(f), 1, 'soft');
+      frameWriteAxisHandle(track, track.keys.get(0), 1, 'out', [100 / 3, 80]);
+      frameWriteAxisHandle(track, track.keys.get(100), 1, 'in', [-100 / 3, 0]);
+      delete track._frames; frameCurvesChanged(); checkpoint(before);
+    }, { id: wTri.id, path: triPath });
+    await web('morph.edit', { id: wTri.hash, action: 'set', values: { Trajectory: 50 } });
+    const wTriDiag = await web('diagnostics.mesh', { id: wTri.hash, geometry: true });
+    const triSaved = await web('scene.export', { includeData: true });
+    await native('scene.new');
+    await native('scene.open', { name: 'morph-5a-native-curves.hash', base64: triSaved.base64 });
+    const nTri = (await native('scene.inspect')).objects.find(o => o.type === 'mesh');
+    assert.ok(nTri, 'Phase 5a EXE missing nativeCurves mesh');
+    await native('morph.edit', { id: nTri.hash, action: 'set', values: { Trajectory: 50 } });
+    const nTriDiag = await native('diagnostics.mesh', { id: nTri.hash, geometry: true });
+    for (const k of ['min', 'max']) {
+      for (let i = 0; i < 3; i++) {
+        const d = Math.abs(wTriDiag.bounds[k][i] - nTriDiag.bounds[k][i]);
+        maxMorphDelta = Math.max(maxMorphDelta, d);
+        assert.ok(d <= 1e-3, `Phase 5a nativeCurves bounds.${k}[${i}] delta ${d} mm (PWA=${wTriDiag.bounds[k][i]} EXE=${nTriDiag.bounds[k][i]})`);
+      }
+    }
+    // Verify exact y=80.0 midpoint on EXE via STL vertex check & round-trip EXE -> HASH -> PWA
+    const nTriStl = await native('scene.export', { format: 'stl', includeData: true });
+    if (nTriStl.transfer) await native('scene.export.release', { id: nTriStl.transfer.id });
+    const nStlBuf = Buffer.from(nTriStl.base64, 'base64');
+    let found80 = false;
+    for (let v = 0; v < 3; v++) {
+      // STL is Z-up: (x, -z, y) -> Y-up is (sx, sz, -sy)
+      const sx = nStlBuf.readFloatLE(84 + 12 + v * 12);
+      const sy = nStlBuf.readFloatLE(84 + 12 + v * 12 + 4);
+      const sz = nStlBuf.readFloatLE(84 + 12 + v * 12 + 8);
+      if (Math.abs(sx) < 1e-3 && Math.abs(sz - 80) < 1e-3 && Math.abs((-sy) - 10) < 1e-3) found80 = true;
+    }
+    assert.ok(found80, 'Phase 5a EXE nativeCurves midpoint vertex == [0, 80, 10] mm');
+    const exeTriSaved = await native('scene.export', { includeData: true });
+    if (exeTriSaved.transfer) await native('scene.export.release', { id: exeTriSaved.transfer.id });
+    await web('scene.new');
+    await web('scene.open', { name: 'morph-5a-roundtrip.hash', base64: exeTriSaved.base64 });
+    const rtTri = (await web('scene.inspect')).objects.find(o => o.type === 'mesh');
+    const rtDiag = await web('diagnostics.mesh', { id: rtTri.hash, geometry: true });
+    assert.equal(rtDiag.positionsSHA256, wTriDiag.positionsSHA256, 'Phase 5a nativeCurves EXE->HASH->PWA preserves exact vertex positions');
+
+    // 3. Modelling topology adaptation parity (mesh.edit addPoint on region-morphed mesh)
+    await Promise.all([
+      web('morph.edit', { id: rtTri.hash, action: 'mode', mode: 'Modelling' }),
+      native('morph.edit', { id: nTri.hash, action: 'mode', mode: 'Modelling' }),
+    ]);
+    const [wAddedPt, nAddedPt] = await Promise.all([
+      web('mesh.edit', { id: rtTri.hash, op: 'addPoint', edge: '0:1', t: 0.5 }),
+      native('mesh.edit', { id: nTri.hash, op: 'addPoint', edge: '0:1', t: 0.5 }),
+    ]);
+    await Promise.all([
+      web('morph.edit', { id: wAddedPt.id || rtTri.hash, action: 'set', values: { Trajectory: 50 } }),
+      native('morph.edit', { id: nAddedPt.id || nTri.hash, action: 'set', values: { Trajectory: 50 } }),
+    ]);
+    const [wTopoDiag, nTopoDiag] = await Promise.all([
+      web('diagnostics.mesh', { id: wAddedPt.id || rtTri.hash, geometry: true }),
+      native('diagnostics.mesh', { id: nAddedPt.id || nTri.hash, geometry: true }),
+    ]);
+    assert.equal(wTopoDiag.triangles, 2, 'Phase 5a PWA adapted mesh has 2 tris');
+    assert.equal(nTopoDiag.triangles, 2, 'Phase 5a EXE adapted mesh has 2 tris');
+    for (const k of ['min', 'max']) {
+      for (let i = 0; i < 3; i++) {
+        const d = Math.abs(wTopoDiag.bounds[k][i] - nTopoDiag.bounds[k][i]);
+        maxMorphDelta = Math.max(maxMorphDelta, d);
+        assert.ok(d <= 1e-3, `Phase 5a topology adapted bounds.${k}[${i}] delta ${d} mm`);
+      }
+    }
+
+    const a5a = (await web('diagnostics.frame')).wasm.stats;
+    assert.ok(a5a.morphOps > b5a.morphOps, `morphOps did not increment (${b5a.morphOps} -> ${a5a.morphOps})`);
+    console.log(`PASS Phase 5a pair (Arc+Spline finger + nativeCurves midpoint 80.0 mm + EXE<->PWA HASH + topology addPoint, maxDelta=${maxMorphDelta.toFixed(6)} mm, morphOps=+${a5a.morphOps - b5a.morphOps})`);
+  }
   await checkStaleCore(session);
   if(process.argv.includes('--large-cloner')) {
     console.log('Checking 250500 placements including the last four');

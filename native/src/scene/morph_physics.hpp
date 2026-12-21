@@ -5,6 +5,7 @@
 #include "geometry/canonical_mesh.hpp"
 #include "geometry/quad_spline_patch.hpp"
 #include "geometry/spline_patch.hpp"
+#include "scene/morph_math.hpp"
 #include <memory>
 
 #include <array>
@@ -31,30 +32,12 @@ enum class MorphInterp : u8 {
     Spline = 2,
 };
 
-struct MorphRegionFrame {
-    std::vector<std::string>   anchorIds;
-    std::vector<f64>           anchorWeights;
-    bool                       hasAnchorOffset = false;
-    Vec3d                      anchorOffset{};
-    std::array<std::string, 3> axes{};
-};
-
-struct MorphRegionOp {
-    std::vector<std::string> ids;
-    std::string              supportKey; // Canonical `_key` or `ids` joined by '|'
-    MorphRegionFrame         frame;
-    bool                     referenceFrame = false;
-    std::array<f64, 4>       r{0.0, 0.0, 0.0, 1.0}; // Quaternion (x, y, z, w)
-    Vec3d                    t{0.0, 0.0, 0.0};      // Local translation / basis.length
-    Vec3d                    s{1.0, 1.0, 1.0};      // Local scale
-};
-
-struct MorphKeyFrame {
-    f64                        q        = 0.0;
-    f64                        slopeIn  = 1.0;
-    f64                        slopeOut = 1.0;
-    std::vector<MorphRegionOp> regions;
-};
+using MorphRegionFrame    = morph_math::MorphFrame;
+using MorphRegionOp       = morph_math::MorphRegion;
+using MorphKeyFrame       = morph_math::MorphKey;
+using MorphCurveKeyMeta   = morph_math::MorphCurveKeyMeta;
+using MorphCurveMetaEntry = morph_math::MorphCurveMetaEntry;
+using MorphTransformGroup = morph_math::MorphTransformGroup;
 
 struct MorphPose {
     std::string                               id;
@@ -66,11 +49,10 @@ struct MorphPose {
     MorphInterp                               interp = MorphInterp::Linear;
     std::vector<std::pair<u32, Vec3f>>        deltas;       // (vertexIndex, localDelta)
     std::vector<std::pair<std::string, Vec3f>> handleDeltas; // Canonical spline handle deltas ("ha:<seg>", "hb:<seg>", "fi:<v>", "fo:<v>")
-    std::vector<MorphKeyFrame>                keys;         // Decoded FrameMorphMath region keys (Arc / Spline / multi-key Linear)
-    // Preserved verbatim Web FrameMorph HASH blobs (region keys, curveMeta, transformGroups)
-    std::vector<u8>                           rawKeysValue;
-    std::vector<u8>                           rawCurveMetaValue;
-    std::vector<u8>                           rawTransformGroupsValue;
+    bool                                      hasKeysField = false; // True when pose uses region keys (including empty `keys: []`)
+    std::vector<MorphKeyFrame>                keys;         // Unified frame::morph_math region keys (Arc / Spline / Linear)
+    std::vector<MorphCurveMetaEntry>          curveMeta;    // Unified frame::morph_math nativeCurves metadata
+    std::vector<MorphTransformGroup>          transformGroups; // Unified frame::morph_math nativeCurves warp groups
 };
 
 struct MorphEditSession {
@@ -92,13 +74,17 @@ struct MorphTag {
     u32                  activePoseIndex = 0; // Active pose isolated during MorphMode::Edit
     std::string          uid;                 // Canonical 32-hex tag UID for HASH round-trip
     std::string          activePoseId;        // Canonical active pose id for HASH round-trip
-    std::vector<Vec3f>   restPositions;     // Rest positions for polygon mesh
+    std::vector<Vec3f>   restPositions;       // Rest positions for polygon mesh
+    std::vector<u32>     restIndices;         // Rest triangle indices for polygon adjacency/adaptation
     std::vector<std::string>          polygonVertexIds;      // Optional stable Web polygon vertex IDs (`t.vertexIds`)
     std::vector<std::vector<u32>>     polygonLogicalAliases; // Optional logical-vertex -> split mesh shading aliases
     SplineCageData       restCage;          // Rest cage for spline/SplinePatch
     std::vector<MorphPose> poses;
     MorphEditSession     editSession;       // Transient Edit-mode isolation session (never saved directly to HASH)
     u64                  evalRevision = 0;
+
+    morph_math::ReferenceData buildReferenceData() const;
+    morph_math::MorphModel    buildMathModel(i32 isolatePoseIdx = -1, f64 isolateFraction = 1.0) const;
 
     void capturePolygonRest(const CanonicalMesh& mesh);
     void captureSplineRest(const SplineCageData& cage);
