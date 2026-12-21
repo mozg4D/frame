@@ -15274,6 +15274,96 @@ static void testSharedPwaCore(JobSystem& jobs) {
                   spline_authoring::validateSpline(chain).ok,
                   "spline_authoring::setSegmentsAsSequence joins 2 segments into 1 valid sequence");
         }
+        // Phase 3b: Unified web_poly extrudeFaces/Edges, duplicateFaces, autoWeldSingleVertex, connectMeshes & 2D/empty Boolean
+        {
+            const f32 qVerts[] = {0,0,0, 10,0,0, 10,10,0, 0,10,0};
+            const u32 qIdx[]   = {0,1,2, 0,2,3};
+            const f32 qUv[]    = {0,0, 1,0, 1,1, 0,0, 1,1, 0,1};
+            const u32 allF[]   = {0u, 1u};
+            const f64 offZ[]   = {0.0, 0.0, 5.0};
+            mesh_edit::web_poly::PolyEditOutput eo{};
+            std::string perr;
+            CHECK(mesh_edit::web_poly::extrudeFaces(qVerts, 4u, qIdx, 6u, qUv, 12u, allF, 2u, 5.0, offZ,
+                                                    eo, perr) &&
+                  eo.indices.size() == 30u && eo.uv.size() == 60u,
+                  "web_poly::extrudeFaces builds 2 caps + 8 perimeter wall tris preserving UVs");
+
+            const u32 edge01[] = {0u, 1u};
+            const f64 offY[]   = {0.0, -5.0, 0.0};
+            std::vector<u32> fEdges;
+            CHECK(mesh_edit::web_poly::extrudeEdges(qVerts, 4u, qIdx, 6u, qUv, 12u, edge01, 1u, offY,
+                                                    eo, &fEdges, perr) &&
+                  eo.indices.size() == 12u && fEdges.size() == 2u,
+                  "web_poly::extrudeEdges adds 2 tris and 1 frontier edge");
+
+            std::vector<u32> newFaces;
+            CHECK(mesh_edit::web_poly::duplicateFaces(qVerts, 4u, qIdx, 6u, qUv, 12u, allF, 1u,
+                                                      eo, &newFaces, perr) &&
+                  eo.indices.size() == 9u && newFaces.size() == 1u,
+                  "web_poly::duplicateFaces clones selected face cleanly");
+
+            const f32 wVerts[] = {-50,-50,0, 0,-50,0, 50,0,0, 50,0,0, 100,0,0, 50,50,0};
+            const u32 wIdx[]   = {0,1,2, 3,4,5};
+            CHECK(mesh_edit::web_poly::autoWeldSingleVertex(wVerts, 6u, wIdx, 6u, nullptr, 0u, 2u, 0.1,
+                                                            eo, perr) &&
+                  !eo.unchanged && eo.vertexCount == 5u && eo.indices.size() == 6u && eo.createdVertex >= 0,
+                  "web_poly::autoWeldSingleVertex welds bowtie vertex 6->5 retaining both tris");
+
+            const f32 tVerts[] = {0,0,0, 10,0,0, 0,10,0};
+            const u32 tIdx[]   = {0,1,2};
+            const u8  tEf[]    = {0x2u};
+            const f64 idMat[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+            const f64 refMat[16] = {-1,0,0,0, 0,1,0,0, 0,0,1,0, 20,0,0,1}; // det = -1 reflection
+            mesh_edit::web_poly::ConnectPartInput pA{}, pB{};
+            pA.posPtr = tVerts; pA.vertCount = 3u; pA.idxPtr = tIdx; pA.idxCount = 3u;
+            pA.edgeFlagsPtr = tEf; pA.edgeFlagCount = 1u; pA.baseMaterialId = 1u; pA.relMatrix16 = idMat;
+            pB = pA; pB.baseMaterialId = 2u; pB.relMatrix16 = refMat;
+            const mesh_edit::web_poly::ConnectPartInput parts[2] = {pA, pB};
+            mesh_edit::web_poly::ConnectOutput co{};
+            CHECK(mesh_edit::web_poly::connectMeshes(parts, co, perr) &&
+                  co.mesh.indices.size() == 6u && co.triEdgeFlags.size() == 2u &&
+                  co.triEdgeFlags[0] == 0x2u && co.triEdgeFlags[1] == 0x4u &&
+                  co.materialPalette.size() == 2u,
+                  "web_poly::connectMeshes swaps winding and triEdgeFlags bit1<->bit2 on reflection");
+
+            // Nested empty Boolean + 2D Planar Spline Boolean via CommandBus
+            SceneStore bSc;
+            std::vector<CanonicalMesh> bMs;
+            bSc.setCanonicalMeshesRef(&bMs);
+            bSc.ensureDefaultMaterial();
+            editor::CommandBus bBus;
+            editor::registerCoreSceneCommands(bBus, bSc, nullptr, &bMs);
+            const auto ca = bBus.dispatch("scene.create", {{"type", std::string("cube")}});
+            const auto cb = bBus.dispatch("scene.create", {{"type", std::string("cube")}});
+            bBus.dispatch("scene.select", {{"ids", std::vector<EntityId>{cb.affectedEntity}}});
+            bBus.dispatch("transform.set", {{"channel", std::string("position")}, {"axis", i64(0)}, {"value", 200.0}, {"coordinates", std::string("world")}});
+            const auto bEmpty = bBus.dispatch("scene.create", {
+                {"type", std::string("boolean")},
+                {"inputs", std::vector<EntityId>{ca.affectedEntity, cb.affectedEntity}},
+                {"params", std::string("{\"op\":\"intersect\"}")}
+            });
+            const auto cc = bBus.dispatch("scene.create", {{"type", std::string("cube")}});
+            const auto bNest = bBus.dispatch("scene.create", {
+                {"type", std::string("boolean")},
+                {"inputs", std::vector<EntityId>{bEmpty.affectedEntity, cc.affectedEntity}},
+                {"params", std::string("{\"op\":\"union\"}")}
+            });
+            CHECK(bEmpty.ok && bNest.ok && bNest.message.find("\"triangles\":12") != std::string::npos,
+                  "Nested Union(empty Intersect, C) preserves operand C (12 tris)");
+
+            const auto sa = bBus.dispatch("scene.create", {{"type", std::string("circle")}});
+            const auto sb = bBus.dispatch("scene.create", {{"type", std::string("circle")}});
+            bBus.dispatch("scene.select", {{"ids", std::vector<EntityId>{sb.affectedEntity}}});
+            bBus.dispatch("transform.set", {{"channel", std::string("position")}, {"axis", i64(0)}, {"value", 50.0}, {"coordinates", std::string("world")}});
+            const auto sBool = bBus.dispatch("scene.create", {
+                {"type", std::string("boolean")},
+                {"inputs", std::vector<EntityId>{sa.affectedEntity, sb.affectedEntity}},
+                {"params", std::string("{\"op\":\"subtract\"}")}
+            });
+            const auto* sBoolData = bSc.splineData(sBool.affectedEntity);
+            CHECK(sBool.ok && sBoolData && sBoolData->cage.segments.size() > 2u,
+                  "2D Planar Spline Boolean subtract produces cubic boundary segments");
+        }
     }
 
 }

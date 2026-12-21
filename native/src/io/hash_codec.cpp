@@ -3261,14 +3261,24 @@ bool importHashToSceneImpl(const HashDocument& doc,
             scene.setSavedActiveViewIndex(static_cast<u8>(std::clamp<i64>(std::llround(doc.camera[21]), 0, 3)));
             scene.setSavedSingleView(doc.camera[22] > 0.5);
         }
-        u8 webShade0 = 255u;
-        if (outCamera) {
-            outResult.importedCamera = outCamera->fromHashCameraArray(doc.camera, mmToSceneScale, &webShade0);
-        } else if (doc.camera.size() == 27) {
-            webShade0 = static_cast<u8>(std::clamp<i64>(std::llround(doc.camera[23]), 0, 8));
-        }
-        if (webShade0 <= 8u) {
-            scene.setSavedShadingMode(webShadingIndexToNative(webShade0));
+        if (doc.camera.size() == 27u) {
+            for (u8 vi = 0u; vi < 4u; ++vi) {
+                const u8 ws = static_cast<u8>(std::clamp<i64>(std::llround(doc.camera[23u + vi]), 0, 8));
+                scene.setSavedViewShading(vi, webShadingIndexToNative(ws));
+            }
+            scene.setSavedShadingMode(scene.savedViewShading(scene.savedActiveViewIndex()));
+            if (outCamera) {
+                u8 webShade0 = 255u;
+                outResult.importedCamera = outCamera->fromHashCameraArray(doc.camera, mmToSceneScale, &webShade0);
+            }
+        } else {
+            u8 webShade0 = 255u;
+            if (outCamera) {
+                outResult.importedCamera = outCamera->fromHashCameraArray(doc.camera, mmToSceneScale, &webShade0);
+            }
+            if (webShade0 <= 8u) {
+                scene.setSavedShadingMode(webShadingIndexToNative(webShade0));
+            }
         }
     }
 
@@ -3502,24 +3512,31 @@ bool exportSceneToHash(const SceneStore& scene,
     }
     addIds(K::all, orderedAll);
     recs.push_back(RawHashRecord{K::units, RecordType::Bytes, 0, {scene.savedDisplayUnit(), scene.savedRescaleUnit()}});
+    const bool hasCustomViews =
+        scene.savedActiveViewIndex() != 0u || !scene.savedSingleView() ||
+        scene.savedViewShading(0u) != 2u || scene.savedViewShading(1u) != 4u ||
+        scene.savedViewShading(2u) != 4u || scene.savedViewShading(3u) != 4u;
     if (perspectiveCamera) {
-        const u8 webShade = nativeShadingToWebIndex(scene.savedShadingMode());
+        const u8 webShade = nativeShadingToWebIndex(scene.savedViewShading(0u));
         auto camArr = perspectiveCamera->toWebHashCameraArray(sceneToMmScale, webShade, scene.savedActiveViewIndex(), scene.savedSingleView());
         const auto& retained = scene.savedHashCamera();
-        // A single supplied camera can update only the perspective pose. It
-        // cannot describe the other three saved views or their shading modes.
+        // A single supplied camera can update only the perspective pose.
         if (retained.size() >= 23u) std::copy(retained.begin() + 12, retained.begin() + 21, camArr.begin() + 12);
-        if (retained.size() == 27u) std::copy(retained.begin() + 24, retained.end(), camArr.begin() + 24);
+        for (u8 vi = 0u; vi < 4u; ++vi) camArr[23u + vi] = nativeShadingToWebIndex(scene.savedViewShading(vi));
         addF64(K::camera, camArr);
-    } else if (!scene.savedHashCamera().empty()) {
+    } else if (!scene.savedHashCamera().empty() || hasCustomViews) {
         // Headless/API saves retain exact camera pose and expose layout/shading
         // updates through the independent SceneStore settings.
         auto camera = scene.savedHashCamera();
-        if (camera.size() >= 23u) {
-            camera[21] = scene.savedActiveViewIndex();
-            camera[22] = scene.savedSingleView() ? 1.0 : 0.0;
+        if (camera.size() < 27u) {
+            ViewportCamera defCam{ViewKind::Perspective};
+            const auto defArr = defCam.toWebHashCameraArray(sceneToMmScale, nativeShadingToWebIndex(scene.savedViewShading(0u)),
+                                                            scene.savedActiveViewIndex(), scene.savedSingleView());
+            camera.assign(defArr.begin(), defArr.end());
         }
-        if (camera.size() == 27u) camera[23] = nativeShadingToWebIndex(scene.savedShadingMode());
+        camera[21] = scene.savedActiveViewIndex();
+        camera[22] = scene.savedSingleView() ? 1.0 : 0.0;
+        for (u8 vi = 0u; vi < 4u; ++vi) camera[23u + vi] = nativeShadingToWebIndex(scene.savedViewShading(vi));
         addF64(K::camera, camera);
     }
 

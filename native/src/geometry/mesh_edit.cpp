@@ -47,46 +47,6 @@ void toggleSorted(std::vector<T>& v, const T& val) {
     else v.insert(it, val);
 }
 
-void compactOrphanVertices(CanonicalMesh& mesh) {
-    const size_t vc = mesh.positions.size();
-    if (vc == 0) return;
-
-    std::vector<u32> remap(vc, kInvalidU32);
-    u32 nextV = 0;
-    for (u32 idx : mesh.indices) {
-        if (idx < vc && remap[idx] == kInvalidU32) {
-            remap[idx] = nextV++;
-        }
-    }
-    if (nextV == vc) return;
-
-    const bool hasN = (mesh.normals.size() == vc);
-    const bool hasU = (mesh.uvs.size() == vc);
-    const bool hasE = (mesh.vertexEdgeFlags.size() == vc);
-
-    std::vector<Vec3f> newPos(nextV);
-    std::vector<Vec3f> newNorm(hasN ? nextV : 0);
-    std::vector<Vec2f> newUv(hasU ? nextV : 0);
-    std::vector<u32>   newEf(hasE ? nextV : 0);
-
-    for (size_t v = 0; v < vc; ++v) {
-        const u32 nv = remap[v];
-        if (nv == kInvalidU32) continue;
-        newPos[nv] = mesh.positions[v];
-        if (hasN) newNorm[nv] = mesh.normals[v];
-        if (hasU) newUv[nv]   = mesh.uvs[v];
-        if (hasE) newEf[nv]   = mesh.vertexEdgeFlags[v];
-    }
-    for (u32& idx : mesh.indices) {
-        if (idx < vc) idx = remap[idx];
-    }
-
-    mesh.positions = std::move(newPos);
-    if (hasN) mesh.normals = std::move(newNorm);
-    if (hasU) mesh.uvs     = std::move(newUv);
-    if (hasE) mesh.vertexEdgeFlags = std::move(newEf);
-}
-
 } // namespace
 
 LogicalMeshTopology LogicalMeshTopology::build(const CanonicalMesh& mesh) {
@@ -342,136 +302,202 @@ u32 autoWeldSingleVertex(CanonicalMesh& mesh,
     if (outOldToNewTriMap) outOldToNewTriMap->clear();
     if (mesh.positions.empty() || mesh.indices.size() < 3) return kInvalidU32;
 
-    std::unordered_set<u32> movedAliasSet;
-    Vec3f movedPos{};
+    const u32 oldTriCount = static_cast<u32>(mesh.indices.size() / 3u);
+    std::vector<f32> packedPos;
+    std::vector<u32> packedIdx(static_cast<size_t>(oldTriCount) * 3u, 0u);
+    std::vector<f32> packedUv;
+    const bool hasUv = mesh.hasAuthoredUv && mesh.uvs.size() == mesh.positions.size() && oldTriCount > 0u;
+    if (hasUv) {
+        packedUv.resize(static_cast<size_t>(oldTriCount) * 6u);
+        for (size_t c = 0; c < mesh.indices.size(); ++c) {
+            const Vec2f uv = mesh.uvs[mesh.indices[c]];
+            packedUv[c * 2u + 0u] = uv.x;
+            packedUv[c * 2u + 1u] = uv.y;
+        }
+    }
+
+    u32 movedVertId = kInvalidU32;
+    u32 vertCount   = 0u;
     if (!movedAliasIndices.empty()) {
+        std::unordered_set<u32> movedAliasSet;
         for (u32 vi : movedAliasIndices) {
             if (vi < mesh.positions.size()) movedAliasSet.insert(vi);
         }
         if (movedAliasSet.empty()) return kInvalidU32;
-        movedPos = mesh.positions[*movedAliasSet.begin()];
+
+        // Partition stationary aliases into logical vertices without merging movedAliasSet into them,
+        // so moved vertices already snapped bitwise onto a stationary vertex remain distinct inputs to web_poly.
+        const f32 eps        = calcPosWeldEps(mesh);
+        const f32 weldRadius = eps * 2.0f;
+        const f32 weldRadSq  = weldRadius * weldRadius;
+        const f64 invCell    = 1.0 / (static_cast<f64>(weldRadius) * 1.01);
+        std::unordered_map<u64, std::vector<u32>> buckets;
+        buckets.reserve(mesh.positions.size());
+        std::vector<Vec3f> logicalPos;
+        logicalPos.reserve(mesh.positions.size());
+        std::vector<u32> vertToId(mesh.positions.size(), kInvalidU32);
+
+        for (size_t v = 0; v < mesh.positions.size(); ++v) {
+            if (movedAliasSet.contains(static_cast<u32>(v))) continue;
+            const Vec3f& p = mesh.positions[v];
+            const i64 qx = static_cast<i64>(std::floor(static_cast<f64>(p.x) * invCell));
+            const i64 qy = static_cast<i64>(std::floor(static_cast<f64>(p.y) * invCell));
+            const i64 qz = static_cast<i64>(std::floor(static_cast<f64>(p.z) * invCell));
+            const u64 centerKey = packPosCellKey(qx, qy, qz);
+            u32 foundLog = kInvalidU32;
+            if (auto it = buckets.find(centerKey); it != buckets.end()) {
+                for (u32 lid : it->second) {
+                    const Vec3f d = logicalPos[lid] - p;
+                    if (dot(d, d) <= weldRadSq) { foundLog = lid; break; }
+                }
+            }
+            if (foundLog == kInvalidU32) {
+                f32 bestD2 = weldRadSq;
+                for (i64 dz = -1; dz <= 1; ++dz) {
+                    for (i64 dy = -1; dy <= 1; ++dy) {
+                        for (i64 dx = -1; dx <= 1; ++dx) {
+                            if (dx == 0 && dy == 0 && dz == 0) continue;
+                            auto it = buckets.find(packPosCellKey(qx + dx, qy + dy, qz + dz));
+                            if (it == buckets.end()) continue;
+                            for (u32 lid : it->second) {
+                                const Vec3f d = logicalPos[lid] - p;
+                                const f32 d2 = dot(d, d);
+                                if (d2 <= bestD2) { bestD2 = d2; foundLog = lid; }
+                            }
+                        }
+                    }
+                }
+            }
+            if (foundLog == kInvalidU32) {
+                foundLog = static_cast<u32>(logicalPos.size());
+                logicalPos.push_back(p);
+                buckets[centerKey].push_back(foundLog);
+            }
+            vertToId[v] = foundLog;
+        }
+        movedVertId = static_cast<u32>(logicalPos.size());
+        logicalPos.push_back(mesh.positions[*movedAliasSet.begin()]);
+        for (u32 vi : movedAliasSet) vertToId[vi] = movedVertId;
+
+        vertCount = static_cast<u32>(logicalPos.size());
+        packedPos.resize(static_cast<size_t>(vertCount) * 3u);
+        for (u32 v = 0; v < vertCount; ++v) {
+            packedPos[static_cast<size_t>(v) * 3u + 0u] = logicalPos[v].x;
+            packedPos[static_cast<size_t>(v) * 3u + 1u] = logicalPos[v].y;
+            packedPos[static_cast<size_t>(v) * 3u + 2u] = logicalPos[v].z;
+        }
+        for (size_t c = 0; c < packedIdx.size(); ++c) {
+            const u32 vi = mesh.indices[c];
+            packedIdx[c] = (vi < vertToId.size() && vertToId[vi] != kInvalidU32) ? vertToId[vi] : 0u;
+        }
     } else {
         const LogicalMeshTopology topo = LogicalMeshTopology::build(mesh);
-        if (movedLogicalVert >= topo.logicalPositions.size()) return kInvalidU32;
-        movedPos = topo.logicalPositions[movedLogicalVert];
-        for (u32 vi : topo.logicalToAliases[movedLogicalVert]) movedAliasSet.insert(vi);
-    }
-
-    // Coordinate-relative Float32 coincidence check matching canonical HTML (index.html:36311)
-    // with slight allowance for inv(world)*world affine roundoff when snapped.
-    auto isCoincident = [&](const Vec3f& a, const Vec3f& b) -> bool {
-        if (weldToleranceLocal > 0.0f) {
-            const Vec3f d = a - b;
-            return dot(d, d) <= weldToleranceLocal * weldToleranceLocal;
+        if (movedLogicalVert >= topo.logicalVertexCount()) return kInvalidU32;
+        movedVertId = movedLogicalVert;
+        vertCount   = topo.logicalVertexCount();
+        packedPos.resize(static_cast<size_t>(vertCount) * 3u);
+        for (u32 v = 0; v < vertCount; ++v) {
+            packedPos[static_cast<size_t>(v) * 3u + 0u] = topo.logicalPositions[v].x;
+            packedPos[static_cast<size_t>(v) * 3u + 1u] = topo.logicalPositions[v].y;
+            packedPos[static_cast<size_t>(v) * 3u + 2u] = topo.logicalPositions[v].z;
         }
-        const f32 tx = std::max(1e-6f, std::max(std::abs(a.x), std::abs(b.x)) * 1e-5f);
-        const f32 ty = std::max(1e-6f, std::max(std::abs(a.y), std::abs(b.y)) * 1e-5f);
-        const f32 tz = std::max(1e-6f, std::max(std::abs(a.z), std::abs(b.z)) * 1e-5f);
-        return std::abs(a.x - b.x) <= tx && std::abs(a.y - b.y) <= ty && std::abs(a.z - b.z) <= tz;
-    };
-
-    u32 targetAlias = kInvalidU32;
-    f32 bestDistSq  = std::numeric_limits<f32>::max();
-    for (u32 v = 0; v < static_cast<u32>(mesh.positions.size()); ++v) {
-        if (movedAliasSet.contains(v)) continue;
-        const Vec3f& p = mesh.positions[v];
-        if (!isCoincident(p, movedPos)) continue;
-        const Vec3f d = p - movedPos;
-        const f32 d2 = dot(d, d);
-        if (d2 < bestDistSq) {
-            bestDistSq  = d2;
-            targetAlias = v;
+        for (size_t c = 0; c < packedIdx.size(); ++c) {
+            const u32 vi = mesh.indices[c];
+            packedIdx[c] = (vi < topo.vertToLogical.size()) ? topo.vertToLogical[vi] : 0u;
         }
     }
 
-    Vec3f stationaryPos = movedPos;
-    if (targetAlias != kInvalidU32) {
-        // Snap all aliases of moved vertex to the STATIONARY target vertex position (Frame contract!)
-        stationaryPos = mesh.positions[targetAlias];
-        for (u32 alias : movedAliasSet) {
-            mesh.positions[alias] = stationaryPos;
-        }
-    } else {
-        // When called without movedAliasIndices after an exact bitwise snap, LogicalMeshTopology may
-        // have already merged source & target aliases into `movedAliasSet`; check if any incident triangle
-        // became zero-area.
-        bool hasIncidentDegenerate = false;
-        const size_t tcCheck = mesh.indices.size() / 3;
-        for (size_t t = 0; t < tcCheck; ++t) {
-            const u32 i0 = mesh.indices[t * 3 + 0];
-            const u32 i1 = mesh.indices[t * 3 + 1];
-            const u32 i2 = mesh.indices[t * 3 + 2];
-            if (!movedAliasSet.contains(i0) && !movedAliasSet.contains(i1) && !movedAliasSet.contains(i2)) continue;
-            const Vec3f e1 = mesh.positions[i1] - mesh.positions[i0];
-            const Vec3f e2 = mesh.positions[i2] - mesh.positions[i0];
-            const Vec3f c  = cross(e1, e2);
-            const f32 scale = std::max({dot(e1, e1), dot(e2, e2), 1e-30f});
-            if (dot(c, c) <= scale * scale * 1e-12f || (c.x == 0.0f && c.y == 0.0f && c.z == 0.0f)) {
-                hasIncidentDegenerate = true;
-                break;
+    web_poly::PolyEditOutput out{};
+    std::string err;
+    if (!web_poly::autoWeldSingleVertex(
+            packedPos.data(), vertCount,
+            packedIdx.data(), static_cast<u32>(packedIdx.size()),
+            hasUv ? packedUv.data() : nullptr, static_cast<u32>(packedUv.size()),
+            movedVertId, static_cast<f64>(weldToleranceLocal),
+            out, err)) {
+        return kInvalidU32;
+    }
+    if (out.unchanged) return kInvalidU32;
+
+    if (outOldToNewTriMap) {
+        const bool droppedAnyTri = (out.triCount < oldTriCount);
+        if (droppedAnyTri) {
+            outOldToNewTriMap->assign(oldTriCount, kInvalidU32);
+            for (u32 nf = 0; nf < out.triCount && nf < out.sourceFaces.size(); ++nf) {
+                const i32 sf = out.sourceFaces[nf];
+                if (sf >= 0 && static_cast<u32>(sf) < oldTriCount) (*outOldToNewTriMap)[static_cast<u32>(sf)] = nf;
             }
+        } else {
+            outOldToNewTriMap->clear();
         }
-        if (!hasIncidentDegenerate) return kInvalidU32;
     }
 
-    // Remove ONLY incident triangles that became zero-area/degenerate (never drop thin non-incident faces!).
-    const size_t triCount = mesh.indices.size() / 3;
-    const bool hasTriMats = (mesh.triMaterialIds.size() == triCount);
-    const bool hasTriEdge = (mesh.triEdgeFlags.size() == triCount);
-
-    std::vector<u32> newIndices;
-    std::vector<u16> newTriMats;
-    std::vector<u8>  newTriEdges;
-    newIndices.reserve(mesh.indices.size());
-    if (hasTriMats) newTriMats.reserve(triCount);
-    if (hasTriEdge) newTriEdges.reserve(triCount);
-    if (outOldToNewTriMap) outOldToNewTriMap->assign(triCount, kInvalidU32);
-    bool droppedAnyTri = false;
-
-    for (size_t t = 0; t < triCount; ++t) {
-        const u32 i0 = mesh.indices[t * 3 + 0];
-        const u32 i1 = mesh.indices[t * 3 + 1];
-        const u32 i2 = mesh.indices[t * 3 + 2];
-        const bool incident = movedAliasSet.contains(i0) || movedAliasSet.contains(i1) || movedAliasSet.contains(i2);
-        if (incident) {
-            const Vec3f e1 = mesh.positions[i1] - mesh.positions[i0];
-            const Vec3f e2 = mesh.positions[i2] - mesh.positions[i0];
-            const Vec3f c  = cross(e1, e2);
-            const f32 scale = std::max({dot(e1, e1), dot(e2, e2), 1e-30f});
-            if (dot(c, c) <= scale * scale * 1e-12f || (c.x == 0.0f && c.y == 0.0f && c.z == 0.0f)) {
-                droppedAnyTri = true;
-                continue;
-            }
-        }
-        const u32 newTriIdx = static_cast<u32>(newIndices.size() / 3u);
-        if (outOldToNewTriMap) (*outOldToNewTriMap)[t] = newTriIdx;
-        newIndices.push_back(i0);
-        newIndices.push_back(i1);
-        newIndices.push_back(i2);
-        if (hasTriMats) newTriMats.push_back(mesh.triMaterialIds[t]);
-        if (hasTriEdge) newTriEdges.push_back(mesh.triEdgeFlags[t]);
+    Vec3f stationaryPos{};
+    bool hasStationaryPos = false;
+    if (out.hasCreatedVertex && out.createdVertex >= 0 && static_cast<u32>(out.createdVertex) < out.vertexCount) {
+        const size_t o = static_cast<size_t>(out.createdVertex) * 3u;
+        stationaryPos = {out.vertices[o], out.vertices[o + 1u], out.vertices[o + 2u]};
+        hasStationaryPos = true;
     }
-    if (outOldToNewTriMap && !droppedAnyTri) outOldToNewTriMap->clear();
 
-    mesh.indices = std::move(newIndices);
-    if (hasTriMats) mesh.triMaterialIds = std::move(newTriMats);
-    if (hasTriEdge) mesh.triEdgeFlags   = std::move(newTriEdges);
+    // Apply unified web_poly output (preserves UVs, K.faces masks, edge flags, bounds, and 44° crease normals)
+    const bool hadAuthoredUv = mesh.hasAuthoredUv;
+    const auto oldMats  = std::move(mesh.triMaterialIds);
+    const auto oldEdge  = std::move(mesh.triEdgeFlags);
+    const bool hasMats  = (oldMats.size() == oldTriCount);
+    const bool hasEdge  = (oldEdge.size() == oldTriCount);
+
+    mesh.triMaterialIds.clear();
+    mesh.triEdgeFlags.clear();
     mesh.triCellIds.clear();
     mesh.triCurvatureMask.clear();
+    mesh.vertexSoftWeights.clear();
+    mesh.normals.clear();
+    mesh.uvs.clear();
+    mesh.vertexEdgeFlags.clear();
 
-    compactOrphanVertices(mesh);
-    if (mesh.indices.empty()) {
+    if (out.triCount == 0u || out.indices.empty()) {
         mesh.positions.clear();
-        mesh.normals.clear();
-        mesh.uvs.clear();
-        mesh.vertexEdgeFlags.clear();
-        mesh.vertexSoftWeights.clear();
+        mesh.indices.clear();
+        mesh.hasAuthoredUv = hadAuthoredUv;
         mesh.recomputeBounds();
         return kInvalidU32;
     }
-    recomputeCreaseNormalsPreservingUvs(mesh);
 
-    // Resolve the surviving destination logical vertex matching stationaryPos
+    if (hasMats && out.sourceFaces.size() == out.triCount) {
+        mesh.triMaterialIds.resize(out.triCount, 0u);
+        for (u32 f = 0; f < out.triCount; ++f) {
+            const i32 s = out.sourceFaces[f];
+            if (s >= 0 && static_cast<u32>(s) < oldTriCount) mesh.triMaterialIds[f] = oldMats[static_cast<u32>(s)];
+        }
+    }
+    if (hasEdge && out.sourceFaces.size() == out.triCount) {
+        mesh.triEdgeFlags.resize(out.triCount, 0u);
+        for (u32 f = 0; f < out.triCount; ++f) {
+            const i32 s = out.sourceFaces[f];
+            if (s >= 0 && static_cast<u32>(s) < oldTriCount) mesh.triEdgeFlags[f] = oldEdge[static_cast<u32>(s)];
+        }
+    }
+
+    mesh.positions.resize(out.vertexCount);
+    for (u32 v = 0; v < out.vertexCount; ++v) {
+        const size_t o = static_cast<size_t>(v) * 3u;
+        mesh.positions[v] = {out.vertices[o], out.vertices[o + 1u], out.vertices[o + 2u]};
+    }
+    mesh.indices = out.indices;
+
+    std::vector<Vec2f> cornerUvs;
+    if (hadAuthoredUv && out.uv.size() == static_cast<size_t>(out.triCount) * 6u) {
+        cornerUvs.resize(static_cast<size_t>(out.triCount) * 3u);
+        for (size_t c = 0; c < cornerUvs.size(); ++c) {
+            cornerUvs[c] = {out.uv[c * 2u], out.uv[c * 2u + 1u]};
+        }
+    }
+    mesh.computeCreaseNormals(cornerUvs);
+    mesh.hasAuthoredUv = hadAuthoredUv;
+    mesh.recomputeBounds();
+
+    if (!hasStationaryPos) return kInvalidU32;
     const LogicalMeshTopology postTopo = LogicalMeshTopology::build(mesh);
     u32 bestPost = kInvalidU32;
     f32 bestD = std::numeric_limits<f32>::max();
@@ -844,135 +870,168 @@ u32 deleteSelectedComponents(CanonicalMesh& mesh,
     return oldTriCount - out.triCount;
 }
 
+void applyWebPolyEditOutputDeferred(CanonicalMesh& mesh,
+                                    const web_poly::PolyEditOutput& out,
+                                    u32 oldLogicalVertCount,
+                                    bool isAppendOnly,
+                                    bool preserveCopiedEdgeFlags,
+                                    std::vector<u32>* outDirectVerts,
+                                    std::vector<u32>* outVertFirstAlias,
+                                    std::vector<i32>* outSourceFaces) {
+    const size_t oldTriCount = mesh.indices.size() / 3u;
+    const bool hadAuthoredUv = mesh.hasAuthoredUv;
+    const auto oldMats  = std::move(mesh.triMaterialIds);
+    const auto oldCells = std::move(mesh.triCellIds);
+    const auto oldCurv  = std::move(mesh.triCurvatureMask);
+    const auto oldEdge  = std::move(mesh.triEdgeFlags);
+
+    const bool hasMats  = (oldMats.size() == oldTriCount);
+    const bool hasCells = (oldCells.size() == oldTriCount);
+    const bool hasCurv  = (oldCurv.size() == oldTriCount);
+    const bool hasEdge  = (oldEdge.size() == oldTriCount);
+
+    const size_t newTriCount = static_cast<size_t>(out.triCount);
+    const bool hasSrcMap = (out.sourceFaces.size() == newTriCount);
+
+    mesh.triMaterialIds.clear();
+    mesh.triCellIds.clear();
+    mesh.triCurvatureMask.clear();
+    mesh.triEdgeFlags.clear();
+    mesh.vertexSoftWeights.clear();
+    mesh.normals.clear();
+    mesh.uvs.clear();
+    mesh.vertexEdgeFlags.clear();
+    if (outDirectVerts) outDirectVerts->clear();
+    if (outVertFirstAlias) outVertFirstAlias->clear();
+
+    if (newTriCount == 0u || out.indices.empty()) {
+        mesh.positions.clear();
+        mesh.indices.clear();
+        mesh.hasAuthoredUv = hadAuthoredUv;
+        mesh.recomputeBounds();
+        if (outSourceFaces) *outSourceFaces = out.sourceFaces;
+        return;
+    }
+
+    if (hasMats && hasSrcMap) {
+        mesh.triMaterialIds.resize(newTriCount, 0u);
+        for (size_t f = 0; f < newTriCount; ++f) {
+            const i32 s = out.sourceFaces[f];
+            if (s >= 0 && static_cast<size_t>(s) < oldTriCount) mesh.triMaterialIds[f] = oldMats[static_cast<size_t>(s)];
+        }
+    }
+    if (hasCells && hasSrcMap) {
+        mesh.triCellIds.resize(newTriCount, 0u);
+        for (size_t f = 0; f < newTriCount; ++f) {
+            const i32 s = out.sourceFaces[f];
+            if (s >= 0 && static_cast<size_t>(s) < oldTriCount) mesh.triCellIds[f] = oldCells[static_cast<size_t>(s)];
+        }
+    }
+    if (hasCurv && hasSrcMap) {
+        mesh.triCurvatureMask.resize(newTriCount, 0u);
+        for (size_t f = 0; f < newTriCount; ++f) {
+            const i32 s = out.sourceFaces[f];
+            if (s >= 0 && static_cast<size_t>(s) < oldTriCount) mesh.triCurvatureMask[f] = oldCurv[static_cast<size_t>(s)];
+        }
+    }
+    if (hasEdge && hasSrcMap) {
+        mesh.triEdgeFlags.resize(newTriCount, 0u);
+        if (preserveCopiedEdgeFlags) {
+            for (size_t f = 0; f < newTriCount; ++f) {
+                const i32 s = out.sourceFaces[f];
+                if (s >= 0 && static_cast<size_t>(s) < oldTriCount) mesh.triEdgeFlags[f] = oldEdge[static_cast<size_t>(s)];
+            }
+        } else if (isAppendOnly) {
+            for (size_t f = 0; f < newTriCount && f < oldTriCount; ++f) {
+                const i32 s = out.sourceFaces[f];
+                if (s >= 0 && static_cast<size_t>(s) == f) mesh.triEdgeFlags[f] = oldEdge[f];
+            }
+        }
+    }
+
+    mesh.positions.resize(out.vertexCount);
+    for (u32 v = 0; v < out.vertexCount; ++v) {
+        const size_t o = static_cast<size_t>(v) * 3u;
+        mesh.positions[v] = {out.vertices[o], out.vertices[o + 1u], out.vertices[o + 2u]};
+    }
+    mesh.indices = out.indices;
+
+    if (outVertFirstAlias) {
+        outVertFirstAlias->resize(out.vertexCount);
+        for (u32 v = 0; v < out.vertexCount; ++v) (*outVertFirstAlias)[v] = v;
+    }
+    if (outDirectVerts) {
+        for (u32 v = oldLogicalVertCount; v < out.vertexCount; ++v) outDirectVerts->push_back(v);
+    }
+
+    if (hadAuthoredUv && out.uv.size() == newTriCount * 6u) {
+        mesh.uvs.assign(out.vertexCount, Vec2f{0.0f, 0.0f});
+        std::vector<u8> uvAssigned(out.vertexCount, 0u);
+        std::vector<std::vector<u32>> extraAliases(out.vertexCount);
+        for (size_t c = 0; c < mesh.indices.size(); ++c) {
+            const u32 lv = mesh.indices[c];
+            const Vec2f cuv{out.uv[c * 2u], out.uv[c * 2u + 1u]};
+            if (!uvAssigned[lv]) {
+                mesh.uvs[lv] = cuv;
+                uvAssigned[lv] = 1u;
+            } else if (mesh.uvs[lv].x != cuv.x || mesh.uvs[lv].y != cuv.y) {
+                u32 matchAlias = kInvalidU32;
+                for (u32 al : extraAliases[lv]) {
+                    if (mesh.uvs[al].x == cuv.x && mesh.uvs[al].y == cuv.y) { matchAlias = al; break; }
+                }
+                if (matchAlias == kInvalidU32) {
+                    matchAlias = static_cast<u32>(mesh.positions.size());
+                    mesh.positions.push_back(mesh.positions[lv]);
+                    mesh.uvs.push_back(cuv);
+                    extraAliases[lv].push_back(matchAlias);
+                    if (outDirectVerts && lv >= oldLogicalVertCount) outDirectVerts->push_back(matchAlias);
+                }
+                mesh.indices[c] = matchAlias;
+            }
+        }
+    }
+
+    mesh.hasAuthoredUv = hadAuthoredUv;
+    mesh.computeSmoothNormals();
+    mesh.recomputeBounds();
+    if (outSourceFaces) *outSourceFaces = out.sourceFaces;
+}
+
 u32 extrudeSelectedFaces(CanonicalMesh& mesh,
                          ComponentSelection& sel,
                          f32 distance,
                          const Vec3f* customOffsetLocal,
                          bool deferWeldNormals,
                          std::vector<u32>* outDirectVerts) {
-    const size_t origTriCount = mesh.indices.size() / 3;
-    if (origTriCount == 0 || sel.faces.empty()) return 0;
-
-    LogicalMeshTopology topo = LogicalMeshTopology::build(mesh);
-    std::vector<u8> isSelTri(origTriCount, 0u);
-    std::vector<u32> validSelFaces;
-    for (u32 f : sel.faces) {
-        if (f < origTriCount && !isSelTri[f]) {
-            isSelTri[f] = 1u;
-            validSelFaces.push_back(f);
-        }
-    }
-    if (validSelFaces.empty()) return 0;
-
-    // 1. Compute average outward normal across selected faces
-    Vec3f avgN{0.0f, 0.0f, 0.0f};
-    for (u32 f : validSelFaces) {
-        const Vec3f& p0 = mesh.positions[mesh.indices[f * 3 + 0]];
-        const Vec3f& p1 = mesh.positions[mesh.indices[f * 3 + 1]];
-        const Vec3f& p2 = mesh.positions[mesh.indices[f * 3 + 2]];
-        avgN = avgN + cross(p1 - p0, p2 - p0);
-    }
-    avgN = length(avgN) > 1e-12f ? normalize(avgN) : Vec3f{0.0f, 1.0f, 0.0f};
-    const Vec3f offset = customOffsetLocal ? *customOffsetLocal : (avgN * distance);
-
-    // 2. Find directed perimeter boundary edges of the selected face region (NO interior walls!)
-    struct BoundaryHalfEdge {
-        u32 logA = 0;
-        u32 logB = 0;
-        u16 matSlot = 0;
-    };
-    std::unordered_map<EdgeKey, u32, EdgeKeyHash> selEdgeCounts;
-    const bool hasTriMats = (mesh.triMaterialIds.size() == origTriCount);
-    const bool hasTriEdge = (mesh.triEdgeFlags.size() == origTriCount);
-
-    for (u32 f : validSelFaces) {
-        const u32 l0 = topo.vertToLogical[mesh.indices[f * 3 + 0]];
-        const u32 l1 = topo.vertToLogical[mesh.indices[f * 3 + 1]];
-        const u32 l2 = topo.vertToLogical[mesh.indices[f * 3 + 2]];
-        ++selEdgeCounts[EdgeKey::make(l0, l1)];
-        ++selEdgeCounts[EdgeKey::make(l1, l2)];
-        ++selEdgeCounts[EdgeKey::make(l2, l0)];
-    }
-
-    std::vector<BoundaryHalfEdge> perimeter;
-    for (u32 f : validSelFaces) {
-        const u32 ls[3] = {
-            topo.vertToLogical[mesh.indices[f * 3 + 0]],
-            topo.vertToLogical[mesh.indices[f * 3 + 1]],
-            topo.vertToLogical[mesh.indices[f * 3 + 2]]
-        };
-        const u16 matSlot = hasTriMats ? mesh.triMaterialIds[f] : 0u;
-        for (int e = 0; e < 3; ++e) {
-            const u32 la = ls[e];
-            const u32 lb = ls[(e + 1) % 3];
-            if (selEdgeCounts[EdgeKey::make(la, lb)] == 1u) {
-                perimeter.push_back({la, lb, matSlot});
-            }
-        }
-    }
-
-    // 3. Create translated cap vertices for every logical vertex touched by selected faces
-    const bool hasUvs = (mesh.uvs.size() == mesh.positions.size());
-    const bool hasNrm = (mesh.normals.size() == mesh.positions.size());
-    const bool hasEf  = (mesh.vertexEdgeFlags.size() == mesh.positions.size());
-
-    std::unordered_map<u32, u32> origToExtrudedVert;
-    std::unordered_map<u32, u32> logToExtrudedVert;
-    std::unordered_map<u32, u32> logToBaseVert;
+    const u32 origTriCount = static_cast<u32>(mesh.indices.size() / 3u);
+    if (origTriCount == 0u || sel.faces.empty()) return 0u;
     if (outDirectVerts) outDirectVerts->clear();
 
-    for (u32 f : validSelFaces) {
-        for (int c = 0; c < 3; ++c) {
-            const u32 origV = mesh.indices[f * 3 + c];
-            const u32 lv    = topo.vertToLogical[origV];
-            if (!logToBaseVert.contains(lv)) {
-                logToBaseVert[lv] = origV;
-            }
-            auto itExt = origToExtrudedVert.find(origV);
-            u32 newV = 0;
-            if (itExt == origToExtrudedVert.end()) {
-                newV = static_cast<u32>(mesh.positions.size());
-                mesh.positions.push_back(topo.logicalPositions[lv] + offset);
-                if (hasNrm) mesh.normals.push_back(mesh.normals[origV]);
-                if (hasUvs) mesh.uvs.push_back(mesh.uvs[origV]);
-                if (hasEf)  mesh.vertexEdgeFlags.push_back(mesh.vertexEdgeFlags[origV]);
-                origToExtrudedVert.emplace(origV, newV);
-                if (outDirectVerts) outDirectVerts->push_back(newV);
-            } else {
-                newV = itExt->second;
-            }
-            if (!logToExtrudedVert.contains(lv)) {
-                logToExtrudedVert[lv] = newV;
-            }
-            mesh.indices[f * 3 + c] = newV;
-        }
+    const LogicalMeshTopology topo = LogicalMeshTopology::build(mesh);
+    const PackedLogicalMesh packed = packCanonicalForWebPoly(mesh, topo, true);
+    const f64 customOff[3] = {
+        customOffsetLocal ? static_cast<f64>(customOffsetLocal->x) : 0.0,
+        customOffsetLocal ? static_cast<f64>(customOffsetLocal->y) : 0.0,
+        customOffsetLocal ? static_cast<f64>(customOffsetLocal->z) : 0.0
+    };
+    web_poly::PolyEditOutput out{};
+    std::string err;
+    if (!web_poly::extrudeFaces(
+            packed.pos.data(), packed.vertCount,
+            packed.idx.data(), static_cast<u32>(packed.idx.size()),
+            packed.hasUv ? packed.uv.data() : nullptr, static_cast<u32>(packed.uv.size()),
+            sel.faces.data(), static_cast<u32>(sel.faces.size()),
+            static_cast<f64>(distance), customOffsetLocal ? customOff : nullptr,
+            out, err)) {
+        return 0u;
     }
+    if (out.unchanged) return 0u;
 
-    // 4. Emit perimeter wall quads (2 triangles per boundary half-edge, outward CCW winding!)
-    u32 addedTris = 0;
-    for (const auto& bh : perimeter) {
-        const u32 baseA = logToBaseVert[bh.logA];
-        const u32 baseB = logToBaseVert[bh.logB];
-        const u32 topA  = logToExtrudedVert[bh.logA];
-        const u32 topB  = logToExtrudedVert[bh.logB];
-
-        mesh.indices.push_back(baseA); mesh.indices.push_back(baseB); mesh.indices.push_back(topB);
-        mesh.indices.push_back(baseA); mesh.indices.push_back(topB);  mesh.indices.push_back(topA);
-        if (hasTriMats) {
-            mesh.triMaterialIds.push_back(bh.matSlot);
-            mesh.triMaterialIds.push_back(bh.matSlot);
-        }
-        if (hasTriEdge) {
-            mesh.triEdgeFlags.push_back(0u);
-            mesh.triEdgeFlags.push_back(0u);
-        }
-        addedTris += 2u;
-    }
-
+    const u32 addedTris = (out.triCount > origTriCount) ? (out.triCount - origTriCount) : 0u;
     if (!deferWeldNormals) {
-        recomputeCreaseNormalsPreservingUvs(mesh);
+        applyWebPolyEditOutput(mesh, out, true, nullptr);
     } else {
-        mesh.recomputeBounds();
+        applyWebPolyEditOutputDeferred(mesh, out, packed.vertCount, true, false, outDirectVerts, nullptr, nullptr);
     }
     return addedTris;
 }
@@ -983,104 +1042,77 @@ u32 extrudeSelectedEdges(CanonicalMesh& mesh,
                          bool deferWeldNormals,
                          std::vector<u32>* outDirectVerts,
                          std::vector<std::pair<u32, u32>>* outFrontierAliasPairs) {
-    if (mesh.positions.empty() || sel.edges.empty()) return 0;
-
-    LogicalMeshTopology topo = LogicalMeshTopology::build(mesh);
-    const bool hasUvs     = (mesh.uvs.size() == mesh.positions.size());
-    const bool hasNrm     = (mesh.normals.size() == mesh.positions.size());
-    const bool hasEf      = (mesh.vertexEdgeFlags.size() == mesh.positions.size());
-    const size_t triCount = mesh.indices.size() / 3;
-    const bool hasTriMats = (mesh.triMaterialIds.size() == triCount);
-    const bool hasTriEdge = (mesh.triEdgeFlags.size() == triCount);
-
-    std::unordered_map<u32, u32> logToNewVert;
+    if (mesh.positions.empty() || sel.edges.empty()) return 0u;
     if (outDirectVerts) outDirectVerts->clear();
     if (outFrontierAliasPairs) outFrontierAliasPairs->clear();
 
-    auto getNewVert = [&](u32 lv, u32 preferredAlias) -> u32 {
-        if (auto it = logToNewVert.find(lv); it != logToNewVert.end()) return it->second;
-        const u32 origV = (preferredAlias < mesh.positions.size()) ? preferredAlias : topo.logicalToAliases[lv].front();
-        const u32 nv = static_cast<u32>(mesh.positions.size());
-        mesh.positions.push_back(topo.logicalPositions[lv] + offsetLocal);
-        if (hasNrm) mesh.normals.push_back(mesh.normals[origV]);
-        if (hasUvs) mesh.uvs.push_back(mesh.uvs[origV]);
-        if (hasEf)  mesh.vertexEdgeFlags.push_back(mesh.vertexEdgeFlags[origV]);
-        logToNewVert[lv] = nv;
-        if (outDirectVerts) outDirectVerts->push_back(nv);
-        return nv;
-    };
-
-    std::vector<std::pair<Vec3f, Vec3f>> newFrontierPos;
-    u32 addedTris = 0;
-
+    const u32 origTriCount = static_cast<u32>(mesh.indices.size() / 3u);
+    const LogicalMeshTopology topo = LogicalMeshTopology::build(mesh);
+    const PackedLogicalMesh packed = packCanonicalForWebPoly(mesh, topo, true);
+    std::vector<u32> flatEdges;
+    flatEdges.reserve(sel.edges.size() * 2u);
     for (const EdgeKey& ek : sel.edges) {
-        if (ek.a >= topo.logicalPositions.size() || ek.b >= topo.logicalPositions.size()) continue;
-        u32 dirA = ek.a;
-        u32 dirB = ek.b;
-        u32 aliasA = topo.logicalToAliases[dirA].front();
-        u32 aliasB = topo.logicalToAliases[dirB].front();
-        u16 wallMat = 0u;
-        const auto itEdge = std::find(topo.uniqueEdges.begin(), topo.uniqueEdges.end(), ek);
-        if (itEdge != topo.uniqueEdges.end()) {
-            const auto& inc = topo.edgeIncidentTris[static_cast<size_t>(itEdge - topo.uniqueEdges.begin())];
-            if (!inc.empty()) {
-                const u32 ti = inc[0];
-                if (hasTriMats && ti < mesh.triMaterialIds.size()) wallMat = mesh.triMaterialIds[ti];
-                const u32 cis[3] = {mesh.indices[ti * 3 + 0], mesh.indices[ti * 3 + 1], mesh.indices[ti * 3 + 2]};
-                const u32 ls[3]  = {topo.vertToLogical[cis[0]], topo.vertToLogical[cis[1]], topo.vertToLogical[cis[2]]};
-                for (int e = 0; e < 3; ++e) {
-                    const u32 u = ls[e];
-                    const u32 v = ls[(e + 1) % 3];
-                    if (EdgeKey::make(u, v) == ek) {
-                        dirA = v;
-                        dirB = u;
-                        aliasA = cis[(e + 1) % 3];
-                        aliasB = cis[e];
-                        break;
-                    }
-                }
-            }
-        }
-        const u32 bA = aliasA;
-        const u32 bB = aliasB;
-        const u32 tA = getNewVert(dirA, bA);
-        const u32 tB = getNewVert(dirB, bB);
-
-        mesh.indices.push_back(bA); mesh.indices.push_back(bB); mesh.indices.push_back(tB);
-        mesh.indices.push_back(bA); mesh.indices.push_back(tB); mesh.indices.push_back(tA);
-        if (hasTriMats) {
-            mesh.triMaterialIds.push_back(wallMat);
-            mesh.triMaterialIds.push_back(wallMat);
-        }
-        if (hasTriEdge) {
-            mesh.triEdgeFlags.push_back(0u);
-            mesh.triEdgeFlags.push_back(0u);
-        }
-        newFrontierPos.push_back({mesh.positions[tA], mesh.positions[tB]});
-        if (outFrontierAliasPairs) outFrontierAliasPairs->push_back({tA, tB});
-        addedTris += 2u;
+        flatEdges.push_back(ek.a);
+        flatEdges.push_back(ek.b);
     }
+    const f64 offD[3] = {
+        static_cast<f64>(offsetLocal.x),
+        static_cast<f64>(offsetLocal.y),
+        static_cast<f64>(offsetLocal.z)
+    };
+    web_poly::PolyEditOutput out{};
+    std::vector<u32> frontierEdges;
+    std::string err;
+    if (!web_poly::extrudeEdges(
+            packed.pos.data(), packed.vertCount,
+            packed.idx.data(), static_cast<u32>(packed.idx.size()),
+            packed.hasUv ? packed.uv.data() : nullptr, static_cast<u32>(packed.uv.size()),
+            flatEdges.data(), static_cast<u32>(sel.edges.size()),
+            offD, out, &frontierEdges, err)) {
+        return 0u;
+    }
+    if (out.unchanged || out.triCount <= origTriCount) return 0u;
 
-    if (addedTris > 0) {
-        if (!deferWeldNormals) {
-            recomputeCreaseNormalsPreservingUvs(mesh);
-            LogicalMeshTopology postTopo = LogicalMeshTopology::build(mesh);
-            sel.edges.clear();
-            auto findLog = [&](Vec3f p) -> u32 {
-                u32 best = 0; f32 bd = std::numeric_limits<f32>::max();
-                for (u32 i = 0; i < postTopo.logicalPositions.size(); ++i) {
-                    const Vec3f d = postTopo.logicalPositions[i] - p;
-                    const f32 dd = dot(d, d);
-                    if (dd < bd) { bd = dd; best = i; }
-                }
-                return best;
-            };
-            for (const auto& [pa, pb] : newFrontierPos) {
-                const EdgeKey nek = EdgeKey::make(findLog(pa), findLog(pb));
-                if (nek.a != nek.b) insertUniqueSorted(sel.edges, nek);
+    const u32 addedTris = out.triCount - origTriCount;
+    if (!deferWeldNormals) {
+        std::vector<std::pair<Vec3f, Vec3f>> frontierPos;
+        frontierPos.reserve(frontierEdges.size() / 2u);
+        for (size_t i = 0; i + 1u < frontierEdges.size(); i += 2u) {
+            const u32 ta = frontierEdges[i], tb = frontierEdges[i + 1u];
+            if (ta < out.vertexCount && tb < out.vertexCount) {
+                frontierPos.push_back({
+                    Vec3f{out.vertices[static_cast<size_t>(ta) * 3u], out.vertices[static_cast<size_t>(ta) * 3u + 1u], out.vertices[static_cast<size_t>(ta) * 3u + 2u]},
+                    Vec3f{out.vertices[static_cast<size_t>(tb) * 3u], out.vertices[static_cast<size_t>(tb) * 3u + 1u], out.vertices[static_cast<size_t>(tb) * 3u + 2u]}
+                });
             }
-        } else {
-            mesh.recomputeBounds();
+        }
+        applyWebPolyEditOutput(mesh, out, true, nullptr);
+        const LogicalMeshTopology postTopo = LogicalMeshTopology::build(mesh);
+        sel.edges.clear();
+        auto findLog = [&](Vec3f p) -> u32 {
+            u32 best = 0; f32 bd = std::numeric_limits<f32>::max();
+            for (u32 i = 0; i < postTopo.logicalPositions.size(); ++i) {
+                const Vec3f d = postTopo.logicalPositions[i] - p;
+                const f32 dd = dot(d, d);
+                if (dd < bd) { bd = dd; best = i; }
+            }
+            return best;
+        };
+        for (const auto& [pa, pb] : frontierPos) {
+            const EdgeKey nek = EdgeKey::make(findLog(pa), findLog(pb));
+            if (nek.a != nek.b) insertUniqueSorted(sel.edges, nek);
+        }
+    } else {
+        std::vector<u32> vertFirstAlias;
+        applyWebPolyEditOutputDeferred(mesh, out, packed.vertCount, true, false, outDirectVerts, &vertFirstAlias, nullptr);
+        if (outFrontierAliasPairs) {
+            outFrontierAliasPairs->reserve(frontierEdges.size() / 2u);
+            for (size_t i = 0; i + 1u < frontierEdges.size(); i += 2u) {
+                const u32 ta = frontierEdges[i], tb = frontierEdges[i + 1u];
+                if (ta < vertFirstAlias.size() && tb < vertFirstAlias.size()) {
+                    outFrontierAliasPairs->push_back({vertFirstAlias[ta], vertFirstAlias[tb]});
+                }
+            }
         }
     }
     return addedTris;
@@ -1090,115 +1122,93 @@ bool connectMeshes(std::span<const ConnectSource> sources, CanonicalMesh& outMes
     outMesh = CanonicalMesh{};
     outMesh.name = "ConnectedMesh";
 
-    bool anyValid = false;
-    bool anyHaveUv = false;
-    std::unordered_map<u32, u16> globalMatToSlot;
-
-    auto registerMatSlot = [&](u32 globalMatId) -> u16 {
-        if (globalMatId == kInvalidU32) return 0u;
-        if (auto it = globalMatToSlot.find(globalMatId); it != globalMatToSlot.end()) return it->second;
-        if (outMesh.materialPalette.size() >= 254) return 0u;
-        outMesh.materialPalette.push_back(globalMatId);
-        const u16 slot = static_cast<u16>(outMesh.materialPalette.size());
-        globalMatToSlot.emplace(globalMatId, slot);
-        return slot;
+    struct OwnedPartStorage {
+        std::vector<f32> pos;
+        std::vector<f32> uv;
+        std::vector<u32> mats;
     };
+    std::vector<OwnedPartStorage> storage;
+    std::vector<web_poly::ConnectPartInput> parts;
+    storage.reserve(sources.size());
+    parts.reserve(sources.size());
 
-    bool anyEdgeFlags = false;
-    bool anyCellIds   = false;
     for (const auto& src : sources) {
-        if (!src.mesh || src.mesh->positions.empty() || src.mesh->indices.size() < 3) continue;
-        anyValid = true;
-        if (src.mesh->hasAuthoredUv && src.mesh->uvs.size() == src.mesh->positions.size()) anyHaveUv = true;
-        const size_t tc = src.mesh->indices.size() / 3;
-        if (src.mesh->triEdgeFlags.size() == tc) anyEdgeFlags = true;
-        if (src.mesh->triCellIds.size() == tc)   anyCellIds   = true;
+        if (!src.mesh || src.mesh->positions.empty() || src.mesh->indices.size() < 3u) continue;
+        const CanonicalMesh& m = *src.mesh;
+        const size_t vc = m.positions.size();
+        const size_t tc = m.indices.size() / 3u;
+        OwnedPartStorage st{};
+        st.pos.resize(vc * 3u);
+        for (size_t v = 0; v < vc; ++v) {
+            st.pos[v * 3u + 0u] = m.positions[v].x;
+            st.pos[v * 3u + 1u] = m.positions[v].y;
+            st.pos[v * 3u + 2u] = m.positions[v].z;
+        }
+        const bool srcHasUv = m.hasAuthoredUv && (m.uvs.size() == vc);
+        if (srcHasUv) {
+            st.uv.resize(tc * 6u);
+            for (size_t c = 0; c < tc * 3u; ++c) {
+                const Vec2f uv = m.uvs[m.indices[c]];
+                st.uv[c * 2u + 0u] = uv.x;
+                st.uv[c * 2u + 1u] = uv.y;
+            }
+        }
+        const bool srcHasTriMats = (m.triMaterialIds.size() == tc) && !m.materialPalette.empty();
+        if (srcHasTriMats) {
+            st.mats.resize(tc, kInvalidU32);
+            for (size_t t = 0; t < tc; ++t) {
+                const u16 sLocal = m.triMaterialIds[t];
+                if (sLocal > 0u && static_cast<size_t>(sLocal - 1u) < m.materialPalette.size()) {
+                    st.mats[t] = m.materialPalette[sLocal - 1u];
+                }
+            }
+        }
+        storage.push_back(std::move(st));
+        const OwnedPartStorage& ref = storage.back();
+
+        web_poly::ConnectPartInput pi{};
+        pi.posPtr         = ref.pos.data();
+        pi.vertCount      = static_cast<u32>(vc);
+        pi.idxPtr         = m.indices.data();
+        pi.idxCount       = static_cast<u32>(m.indices.size());
+        pi.uvPtr          = ref.uv.empty() ? nullptr : ref.uv.data();
+        pi.uvFloatCount   = static_cast<u32>(ref.uv.size());
+        pi.matIdsPtr      = ref.mats.empty() ? nullptr : ref.mats.data();
+        pi.matIdCount     = static_cast<u32>(ref.mats.size());
+        pi.baseMaterialId = src.baseMaterialId;
+        pi.edgeFlagsPtr   = (m.triEdgeFlags.size() == tc) ? m.triEdgeFlags.data() : nullptr;
+        pi.edgeFlagCount  = (m.triEdgeFlags.size() == tc) ? static_cast<u32>(tc) : 0u;
+        pi.cellIdsPtr     = (m.triCellIds.size() == tc) ? m.triCellIds.data() : nullptr;
+        pi.cellIdCount    = (m.triCellIds.size() == tc) ? static_cast<u32>(tc) : 0u;
+        pi.relMatrix16    = src.relativeTransform.m;
+        parts.push_back(pi);
     }
-    if (!anyValid) return false;
+
+    web_poly::ConnectOutput conn{};
+    std::string err;
+    if (!web_poly::connectMeshes(parts, conn, err)) return false;
+
+    outMesh.positions.resize(conn.mesh.vertexCount);
+    for (u32 v = 0; v < conn.mesh.vertexCount; ++v) {
+        const size_t o = static_cast<size_t>(v) * 3u;
+        outMesh.positions[v] = {conn.mesh.vertices[o], conn.mesh.vertices[o + 1u], conn.mesh.vertices[o + 2u]};
+    }
+    outMesh.indices = std::move(conn.mesh.indices);
+    if (conn.hasMultiMat) {
+        outMesh.materialPalette = std::move(conn.materialPalette);
+        outMesh.triMaterialIds  = std::move(conn.triMaterialIds);
+    }
+    if (conn.hasAnyEdgeFlags) outMesh.triEdgeFlags = std::move(conn.triEdgeFlags);
+    if (conn.hasAnyCellIds)   outMesh.triCellIds   = std::move(conn.triCellIds);
 
     std::vector<Vec2f> cornerUvs;
-    bool useMultiMat = false;
-    for (const auto& src : sources) {
-        if (!src.mesh) continue;
-        if (!src.mesh->materialPalette.empty() || src.baseMaterialId != kInvalidU32) useMultiMat = true;
-    }
-
-    u32 cellOffset = 0u;
-    for (const auto& src : sources) {
-        if (!src.mesh || src.mesh->positions.empty() || src.mesh->indices.size() < 3) continue;
-        const CanonicalMesh& m = *src.mesh;
-        const u32 vBase = static_cast<u32>(outMesh.positions.size());
-        const bool flipWinding = (src.relativeTransform.determinant3x3() < 0.0);
-
-        outMesh.positions.reserve(outMesh.positions.size() + m.positions.size());
-        for (const Vec3f& p : m.positions) {
-            outMesh.positions.push_back(src.relativeTransform.transformPoint({p.x, p.y, p.z}).toFloat());
+    if (conn.hasAnyUv && conn.mesh.uv.size() == static_cast<size_t>(conn.mesh.triCount) * 6u) {
+        cornerUvs.resize(static_cast<size_t>(conn.mesh.triCount) * 3u);
+        for (size_t c = 0; c < cornerUvs.size(); ++c) {
+            cornerUvs[c] = {conn.mesh.uv[c * 2u], conn.mesh.uv[c * 2u + 1u]};
         }
-
-        const size_t triCount = m.indices.size() / 3;
-        const bool srcHasUv      = m.hasAuthoredUv && (m.uvs.size() == m.positions.size());
-        const bool srcHasTriMats = (m.triMaterialIds.size() == triCount) && !m.materialPalette.empty();
-        const bool srcHasEdges   = (m.triEdgeFlags.size() == triCount);
-        const bool srcHasCells   = (m.triCellIds.size() == triCount);
-        const u16 baseSlot = useMultiMat ? registerMatSlot(src.baseMaterialId) : 0u;
-        u32 maxLocalCell = 0u;
-
-        for (size_t t = 0; t < triCount; ++t) {
-            u32 i0 = vBase + m.indices[t * 3 + 0];
-            u32 i1 = vBase + m.indices[t * 3 + 1];
-            u32 i2 = vBase + m.indices[t * 3 + 2];
-            if (flipWinding) std::swap(i1, i2);
-            outMesh.indices.push_back(i0);
-            outMesh.indices.push_back(i1);
-            outMesh.indices.push_back(i2);
-
-            if (anyEdgeFlags) {
-                u8 ef = srcHasEdges ? m.triEdgeFlags[t] : 7u;
-                if (flipWinding) {
-                    // Swapping (v1 <-> v2): bit0(bc) stays bit0, bit1(ca) <-> bit2(ab)
-                    ef = static_cast<u8>((ef & 1u) | ((ef & 2u) << 1u) | ((ef & 4u) >> 1u));
-                }
-                outMesh.triEdgeFlags.push_back(ef);
-            }
-            if (anyCellIds) {
-                if (srcHasCells && m.triCellIds[t] != kInvalidU32) {
-                    outMesh.triCellIds.push_back(cellOffset + m.triCellIds[t]);
-                    if (m.triCellIds[t] + 1u > maxLocalCell) maxLocalCell = m.triCellIds[t] + 1u;
-                } else {
-                    outMesh.triCellIds.push_back(kInvalidU32);
-                }
-            }
-
-            if (anyHaveUv) {
-                if (srcHasUv) {
-                    const u32 c0 = m.indices[t * 3 + 0];
-                    const u32 c1 = m.indices[t * 3 + (flipWinding ? 2 : 1)];
-                    const u32 c2 = m.indices[t * 3 + (flipWinding ? 1 : 2)];
-                    cornerUvs.push_back(m.uvs[c0]);
-                    cornerUvs.push_back(m.uvs[c1]);
-                    cornerUvs.push_back(m.uvs[c2]);
-                } else {
-                    cornerUvs.push_back({0.0f, 0.0f});
-                    cornerUvs.push_back({0.0f, 0.0f});
-                    cornerUvs.push_back({0.0f, 0.0f});
-                }
-            }
-
-            if (useMultiMat) {
-                u16 slot = baseSlot;
-                if (srcHasTriMats) {
-                    const u16 sLocal = m.triMaterialIds[t];
-                    if (sLocal > 0 && static_cast<size_t>(sLocal - 1) < m.materialPalette.size()) {
-                        slot = registerMatSlot(m.materialPalette[sLocal - 1]);
-                    }
-                }
-                outMesh.triMaterialIds.push_back(slot);
-            }
-        }
-        cellOffset += maxLocalCell;
     }
-
-    outMesh.hasAuthoredUv = anyHaveUv && !cornerUvs.empty();
+    outMesh.hasAuthoredUv = conn.hasAnyUv && !cornerUvs.empty();
     outMesh.computeCreaseNormals(outMesh.hasAuthoredUv ? std::span<const Vec2f>(cornerUvs) : std::span<const Vec2f>{});
     outMesh.recomputeBounds();
     return true;
@@ -1994,47 +2004,25 @@ bool assignMaterialToFaces(CanonicalMesh& mesh,
 }
 
 u32 duplicateSelectedFaces(CanonicalMesh& mesh, ComponentSelection& sel) {
-    const u32 triCount = static_cast<u32>(mesh.indices.size() / 3);
-    if (triCount == 0 || sel.faces.empty()) return 0;
+    const u32 triCount = static_cast<u32>(mesh.indices.size() / 3u);
+    if (triCount == 0u || sel.faces.empty()) return 0u;
 
-    const bool hasUvs     = (mesh.uvs.size() == mesh.positions.size());
-    const bool hasNormals = (mesh.normals.size() == mesh.positions.size());
-    const bool hasEf      = (mesh.vertexEdgeFlags.size() == mesh.positions.size());
-    const bool hasTriMats = (mesh.triMaterialIds.size() == triCount);
-    const bool hasTriEdge = (mesh.triEdgeFlags.size() == triCount);
-
-    std::unordered_map<u32, u32> vertRemap;
-    vertRemap.reserve(sel.faces.size() * 3);
-
+    const LogicalMeshTopology topo = LogicalMeshTopology::build(mesh);
+    const PackedLogicalMesh packed = packCanonicalForWebPoly(mesh, topo, true);
+    web_poly::PolyEditOutput out{};
     std::vector<u32> newFaces;
-    newFaces.reserve(sel.faces.size());
-
-    for (u32 f : sel.faces) {
-        if (f >= triCount) continue;
-        const u32 newTriIdx = static_cast<u32>(mesh.indices.size() / 3);
-        for (int c = 0; c < 3; ++c) {
-            const u32 oldVi = mesh.indices[f * 3 + c];
-            auto it = vertRemap.find(oldVi);
-            u32 newVi = 0;
-            if (it != vertRemap.end()) {
-                newVi = it->second;
-            } else {
-                newVi = static_cast<u32>(mesh.positions.size());
-                mesh.positions.push_back(mesh.positions[oldVi]);
-                if (hasNormals) mesh.normals.push_back(mesh.normals[oldVi]);
-                if (hasUvs) mesh.uvs.push_back(mesh.uvs[oldVi]);
-                if (hasEf) mesh.vertexEdgeFlags.push_back(mesh.vertexEdgeFlags[oldVi]);
-                vertRemap.emplace(oldVi, newVi);
-            }
-            mesh.indices.push_back(newVi);
-        }
-        if (hasTriMats) mesh.triMaterialIds.push_back(mesh.triMaterialIds[f]);
-        if (hasTriEdge) mesh.triEdgeFlags.push_back(mesh.triEdgeFlags[f]);
-        newFaces.push_back(newTriIdx);
+    std::string err;
+    if (!web_poly::duplicateFaces(
+            packed.pos.data(), packed.vertCount,
+            packed.idx.data(), static_cast<u32>(packed.idx.size()),
+            packed.hasUv ? packed.uv.data() : nullptr, static_cast<u32>(packed.uv.size()),
+            sel.faces.data(), static_cast<u32>(sel.faces.size()),
+            out, &newFaces, err)) {
+        return 0u;
     }
+    if (out.unchanged || newFaces.empty()) return 0u;
 
-    if (newFaces.empty()) return 0;
-    mesh.recomputeBounds();
+    applyWebPolyEditOutputDeferred(mesh, out, packed.vertCount, true, true, nullptr, nullptr, nullptr);
     sel.faces = std::move(newFaces);
     return static_cast<u32>(sel.faces.size());
 }
@@ -4070,6 +4058,580 @@ bool lineCut(const f32* posPtr, u32 vertCount,
     }
 
     ws.finalize(out);
+    return true;
+}
+
+bool extrudeFaces(const f32* posPtr, u32 vertCount,
+                  const u32* idxPtr, u32 idxCount,
+                  const f32* uvPtr, u32 uvFloatCount,
+                  const u32* facesPtr, u32 faceCount,
+                  f64 distance, const f64* customOffset3Ptr,
+                  PolyEditOutput& out,
+                  std::string& outError) {
+    out = {};
+    PolyWorkspace ws;
+    if (!ws.initEditable(posPtr, vertCount, idxPtr, idxCount, uvPtr, uvFloatCount, outError)) return false;
+
+    const u32 origTriCount = ws.fLen;
+    if (origTriCount == 0u || faceCount == 0u || !facesPtr) {
+        ws.finalize(out);
+        out.unchanged = true;
+        return true;
+    }
+
+    std::vector<u8> isSelTri(origTriCount, 0u);
+    std::vector<u32> validSelFaces;
+    validSelFaces.reserve(faceCount);
+    for (u32 i = 0; i < faceCount; ++i) {
+        const u32 f = facesPtr[i];
+        if (f < origTriCount && !isSelTri[f]) {
+            isSelTri[f] = 1u;
+            validSelFaces.push_back(f);
+        }
+    }
+    if (validSelFaces.empty()) {
+        ws.finalize(out);
+        out.unchanged = true;
+        return true;
+    }
+
+    Vec3d offset{};
+    if (customOffset3Ptr) {
+        if (!std::isfinite(customOffset3Ptr[0]) || !std::isfinite(customOffset3Ptr[1]) || !std::isfinite(customOffset3Ptr[2])) {
+            outError = "Extrude offset must be finite";
+            return false;
+        }
+        offset = {customOffset3Ptr[0], customOffset3Ptr[1], customOffset3Ptr[2]};
+    } else {
+        if (!std::isfinite(distance)) {
+            outError = "Extrude distance must be finite";
+            return false;
+        }
+        Vec3d avgN{0.0, 0.0, 0.0};
+        for (u32 f : validSelFaces) {
+            const Vec3d p0 = ws.point(ws.ix[static_cast<size_t>(f) * 3u + 0u]);
+            const Vec3d p1 = ws.point(ws.ix[static_cast<size_t>(f) * 3u + 1u]);
+            const Vec3d p2 = ws.point(ws.ix[static_cast<size_t>(f) * 3u + 2u]);
+            avgN = avgN + cross(p1 - p0, p2 - p0);
+        }
+        const f64 nLen = length(avgN);
+        const Vec3d dir = (nLen > 1e-12) ? (avgN * (1.0 / nLen)) : Vec3d{0.0, 1.0, 0.0};
+        offset = dir * distance;
+    }
+
+    std::unordered_map<u64, u32> selEdgeCounts;
+    selEdgeCounts.reserve(validSelFaces.size() * 3u);
+    for (u32 f : validSelFaces) {
+        const size_t f3 = static_cast<size_t>(f) * 3u;
+        const u32 i0 = ws.ix[f3], i1 = ws.ix[f3 + 1u], i2 = ws.ix[f3 + 2u];
+        ++selEdgeCounts[packEdgeU64(i0, i1)];
+        ++selEdgeCounts[packEdgeU64(i1, i2)];
+        ++selEdgeCounts[packEdgeU64(i2, i0)];
+    }
+
+    struct BoundaryHalfEdge {
+        u32 a = 0;
+        u32 b = 0;
+        i32 sourceFace = -1;
+        f64 uvA[2]{};
+        f64 uvB[2]{};
+    };
+    std::vector<BoundaryHalfEdge> perimeter;
+    for (u32 f : validSelFaces) {
+        const size_t f3 = static_cast<size_t>(f) * 3u;
+        const size_t f6 = static_cast<size_t>(f) * 6u;
+        const u32 vs[3] = {ws.ix[f3], ws.ix[f3 + 1u], ws.ix[f3 + 2u]};
+        for (int e = 0; e < 3; ++e) {
+            const int ne = (e + 1) % 3;
+            const u32 va = vs[e], vb = vs[ne];
+            if (selEdgeCounts[packEdgeU64(va, vb)] == 1u) {
+                BoundaryHalfEdge bh{};
+                bh.a = va;
+                bh.b = vb;
+                bh.sourceFace = static_cast<i32>(f);
+                if (ws.hasUV) {
+                    bh.uvA[0] = ws.uv[f6 + static_cast<size_t>(e) * 2u];
+                    bh.uvA[1] = ws.uv[f6 + static_cast<size_t>(e) * 2u + 1u];
+                    bh.uvB[0] = ws.uv[f6 + static_cast<size_t>(ne) * 2u];
+                    bh.uvB[1] = ws.uv[f6 + static_cast<size_t>(ne) * 2u + 1u];
+                }
+                perimeter.push_back(bh);
+            }
+        }
+    }
+
+    std::unordered_map<u32, u32> vertToExtruded;
+    vertToExtruded.reserve(validSelFaces.size() * 3u);
+    for (u32 f : validSelFaces) {
+        const size_t f3 = static_cast<size_t>(f) * 3u;
+        for (int c = 0; c < 3; ++c) {
+            const u32 origV = ws.ix[f3 + static_cast<size_t>(c)];
+            auto it = vertToExtruded.find(origV);
+            u32 newV = 0u;
+            if (it == vertToExtruded.end()) {
+                const Vec3d bp = ws.point(origV);
+                newV = ws.addCoord(bp.x + offset.x, bp.y + offset.y, bp.z + offset.z);
+                vertToExtruded.emplace(origV, newV);
+            } else {
+                newV = it->second;
+            }
+            ws.ix[f3 + static_cast<size_t>(c)] = newV;
+        }
+    }
+
+    for (const auto& bh : perimeter) {
+        const u32 topA = vertToExtruded[bh.a];
+        const u32 topB = vertToExtruded[bh.b];
+        if (ws.hasUV) {
+            const f64 uv0[6] = {bh.uvA[0], bh.uvA[1], bh.uvB[0], bh.uvB[1], bh.uvB[0], bh.uvB[1]};
+            const f64 uv1[6] = {bh.uvA[0], bh.uvA[1], bh.uvB[0], bh.uvB[1], bh.uvA[0], bh.uvA[1]};
+            ws.append({bh.a, bh.b, topB}, bh.sourceFace, uv0);
+            ws.append({bh.a, topB, topA}, bh.sourceFace, uv1);
+        } else {
+            ws.append({bh.a, bh.b, topB}, bh.sourceFace, nullptr);
+            ws.append({bh.a, topB, topA}, bh.sourceFace, nullptr);
+        }
+    }
+
+    ws.finalize(out);
+    return true;
+}
+
+bool extrudeEdges(const f32* posPtr, u32 vertCount,
+                  const u32* idxPtr, u32 idxCount,
+                  const f32* uvPtr, u32 uvFloatCount,
+                  const u32* edgesPtr, u32 edgePairCount,
+                  const f64* offset3Ptr,
+                  PolyEditOutput& out,
+                  std::vector<u32>* outFrontierEdges,
+                  std::string& outError) {
+    out = {};
+    if (outFrontierEdges) outFrontierEdges->clear();
+    PolyWorkspace ws;
+    if (!ws.initEditable(posPtr, vertCount, idxPtr, idxCount, uvPtr, uvFloatCount, outError)) return false;
+
+    if (vertCount == 0u || edgePairCount == 0u || !edgesPtr) {
+        ws.finalize(out);
+        out.unchanged = true;
+        return true;
+    }
+    const Vec3d offset = offset3Ptr ? Vec3d{offset3Ptr[0], offset3Ptr[1], offset3Ptr[2]} : Vec3d{0.0, 0.0, 0.0};
+    if (!std::isfinite(offset.x) || !std::isfinite(offset.y) || !std::isfinite(offset.z)) {
+        outError = "Edge extrude offset must be finite";
+        return false;
+    }
+
+    PolyEdgeTable edgeTable;
+    edgeTable.build(ws.ix.data(), ws.fLen);
+
+    std::unordered_map<u32, u32> vertToNew;
+    vertToNew.reserve(static_cast<size_t>(edgePairCount) * 2u);
+    auto getNewVert = [&](u32 v) -> u32 {
+        if (auto it = vertToNew.find(v); it != vertToNew.end()) return it->second;
+        const Vec3d p = ws.point(v);
+        const u32 nv = ws.addCoord(p.x + offset.x, p.y + offset.y, p.z + offset.z);
+        vertToNew.emplace(v, nv);
+        return nv;
+    };
+
+    const u32 origTriCount = ws.fLen;
+    for (u32 i = 0; i < edgePairCount; ++i) {
+        const u32 ea = edgesPtr[static_cast<size_t>(i) * 2u];
+        const u32 eb = edgesPtr[static_cast<size_t>(i) * 2u + 1u];
+        if (ea >= vertCount || eb >= vertCount || ea == eb) continue;
+
+        u32 dirA = ea;
+        u32 dirB = eb;
+        i32 srcFace = -1;
+        f64 uvA[2] = {0.0, 0.0}, uvB[2] = {0.0, 0.0};
+        if (const PolyEdgeEntry* e = edgeTable.get(packEdgeU64(ea, eb)); e && e->f0 >= 0) {
+            srcFace = e->f0;
+            const size_t f3 = static_cast<size_t>(srcFace) * 3u;
+            const size_t f6 = static_cast<size_t>(srcFace) * 6u;
+            const u32 vs[3] = {ws.ix[f3], ws.ix[f3 + 1u], ws.ix[f3 + 2u]};
+            const u64 targetKey = packEdgeU64(ea, eb);
+            for (int k = 0; k < 3; ++k) {
+                const int nk = (k + 1) % 3;
+                if (packEdgeU64(vs[k], vs[nk]) == targetKey) {
+                    dirA = vs[nk];
+                    dirB = vs[k];
+                    if (ws.hasUV) {
+                        uvA[0] = ws.uv[f6 + static_cast<size_t>(nk) * 2u];
+                        uvA[1] = ws.uv[f6 + static_cast<size_t>(nk) * 2u + 1u];
+                        uvB[0] = ws.uv[f6 + static_cast<size_t>(k) * 2u];
+                        uvB[1] = ws.uv[f6 + static_cast<size_t>(k) * 2u + 1u];
+                    }
+                    break;
+                }
+            }
+        }
+        const u32 tA = getNewVert(dirA);
+        const u32 tB = getNewVert(dirB);
+        if (ws.hasUV) {
+            const f64 uv0[6] = {uvA[0], uvA[1], uvB[0], uvB[1], uvB[0], uvB[1]};
+            const f64 uv1[6] = {uvA[0], uvA[1], uvB[0], uvB[1], uvA[0], uvA[1]};
+            ws.append({dirA, dirB, tB}, srcFace, uv0);
+            ws.append({dirA, tB, tA}, srcFace, uv1);
+        } else {
+            ws.append({dirA, dirB, tB}, srcFace, nullptr);
+            ws.append({dirA, tB, tA}, srcFace, nullptr);
+        }
+        if (outFrontierEdges) {
+            outFrontierEdges->push_back(tA);
+            outFrontierEdges->push_back(tB);
+        }
+    }
+
+    ws.finalize(out);
+    if (out.triCount == origTriCount) out.unchanged = true;
+    return true;
+}
+
+bool duplicateFaces(const f32* posPtr, u32 vertCount,
+                    const u32* idxPtr, u32 idxCount,
+                    const f32* uvPtr, u32 uvFloatCount,
+                    const u32* facesPtr, u32 faceCount,
+                    PolyEditOutput& out,
+                    std::vector<u32>* outNewFaces,
+                    std::string& outError) {
+    out = {};
+    if (outNewFaces) outNewFaces->clear();
+    PolyWorkspace ws;
+    if (!ws.initEditable(posPtr, vertCount, idxPtr, idxCount, uvPtr, uvFloatCount, outError)) return false;
+
+    const u32 origTriCount = ws.fLen;
+    if (origTriCount == 0u || faceCount == 0u || !facesPtr) {
+        ws.finalize(out);
+        out.unchanged = true;
+        return true;
+    }
+
+    std::unordered_map<u32, u32> vertRemap;
+    vertRemap.reserve(static_cast<size_t>(faceCount) * 3u);
+    std::vector<u8> seenFace(origTriCount, 0u);
+    std::vector<u32> newFaces;
+    newFaces.reserve(faceCount);
+
+    for (u32 i = 0; i < faceCount; ++i) {
+        const u32 f = facesPtr[i];
+        if (f >= origTriCount || seenFace[f]) continue;
+        seenFace[f] = 1u;
+        const size_t f3 = static_cast<size_t>(f) * 3u;
+        const size_t f6 = static_cast<size_t>(f) * 6u;
+        std::array<u32, 3> tri{};
+        for (int c = 0; c < 3; ++c) {
+            const u32 oldV = ws.ix[f3 + static_cast<size_t>(c)];
+            auto it = vertRemap.find(oldV);
+            if (it != vertRemap.end()) {
+                tri[static_cast<size_t>(c)] = it->second;
+            } else {
+                const Vec3d p = ws.point(oldV);
+                const u32 nv = ws.addCoord(p.x, p.y, p.z);
+                vertRemap.emplace(oldV, nv);
+                tri[static_cast<size_t>(c)] = nv;
+            }
+        }
+        const u32 newTriIdx = ws.fLen;
+        if (ws.hasUV) {
+            const f64 cUV[6] = {
+                ws.uv[f6], ws.uv[f6 + 1u], ws.uv[f6 + 2u],
+                ws.uv[f6 + 3u], ws.uv[f6 + 4u], ws.uv[f6 + 5u]
+            };
+            ws.append(tri, static_cast<i32>(f), cUV);
+        } else {
+            ws.append(tri, static_cast<i32>(f), nullptr);
+        }
+        newFaces.push_back(newTriIdx);
+    }
+
+    ws.finalize(out);
+    if (newFaces.empty()) {
+        out.unchanged = true;
+    } else if (outNewFaces) {
+        *outNewFaces = std::move(newFaces);
+    }
+    return true;
+}
+
+bool autoWeldSingleVertex(const f32* posPtr, u32 vertCount,
+                          const u32* idxPtr, u32 idxCount,
+                          const f32* uvPtr, u32 uvFloatCount,
+                          u32 movedVertex,
+                          f64 weldToleranceLocal,
+                          PolyEditOutput& out,
+                          std::string& outError) {
+    out = {};
+    const u32 triCount = idxCount / 3u;
+    const bool hasUv = (uvPtr != nullptr && uvFloatCount >= static_cast<size_t>(triCount) * 6u);
+    if (vertCount == 0u || triCount == 0u || movedVertex >= vertCount) {
+        out.vertexCount = vertCount;
+        out.triCount    = triCount;
+        out.unchanged   = true;
+        return true;
+    }
+    for (u32 i = 0; i < triCount * 3u; ++i) {
+        if (idxPtr[i] >= vertCount) {
+            outError = "Auto-weld mesh index out of bounds";
+            return false;
+        }
+    }
+
+    auto readPt = [&](u32 v) -> Vec3f {
+        const size_t o = static_cast<size_t>(v) * 3u;
+        return {posPtr[o], posPtr[o + 1u], posPtr[o + 2u]};
+    };
+    const Vec3f movedPos = readPt(movedVertex);
+
+    auto isCoincident = [&](const Vec3f& a, const Vec3f& b) -> bool {
+        if (weldToleranceLocal > 0.0) {
+            const Vec3d d{static_cast<f64>(a.x) - b.x, static_cast<f64>(a.y) - b.y, static_cast<f64>(a.z) - b.z};
+            return dot(d, d) <= weldToleranceLocal * weldToleranceLocal;
+        }
+        const f32 tx = std::max(1e-6f, std::max(std::abs(a.x), std::abs(b.x)) * 1e-5f);
+        const f32 ty = std::max(1e-6f, std::max(std::abs(a.y), std::abs(b.y)) * 1e-5f);
+        const f32 tz = std::max(1e-6f, std::max(std::abs(a.z), std::abs(b.z)) * 1e-5f);
+        return std::abs(a.x - b.x) <= tx && std::abs(a.y - b.y) <= ty && std::abs(a.z - b.z) <= tz;
+    };
+
+    u32 target = kInvalidU32;
+    f64 bestDistSq = std::numeric_limits<f64>::max();
+    for (u32 v = 0; v < vertCount; ++v) {
+        if (v == movedVertex) continue;
+        const Vec3f p = readPt(v);
+        if (!isCoincident(p, movedPos)) continue;
+        const Vec3d d{static_cast<f64>(p.x) - movedPos.x, static_cast<f64>(p.y) - movedPos.y, static_cast<f64>(p.z) - movedPos.z};
+        const f64 d2 = dot(d, d);
+        if (d2 < bestDistSq) {
+            bestDistSq = d2;
+            target = v;
+        }
+    }
+
+    auto isDegenerateTri = [&](u32 i0, u32 i1, u32 i2) -> bool {
+        if (i0 == i1 || i1 == i2 || i2 == i0) return true;
+        const Vec3f p0 = readPt(i0), p1 = readPt(i1), p2 = readPt(i2);
+        const Vec3f e1 = p1 - p0;
+        const Vec3f e2 = p2 - p0;
+        const Vec3f c  = cross(e1, e2);
+        const f32 scale = std::max({dot(e1, e1), dot(e2, e2), 1e-30f});
+        return dot(c, c) <= scale * scale * 1e-12f || (c.x == 0.0f && c.y == 0.0f && c.z == 0.0f);
+    };
+
+    if (target == kInvalidU32) {
+        bool hasIncidentDegenerate = false;
+        for (u32 t = 0; t < triCount; ++t) {
+            const u32 i0 = idxPtr[static_cast<size_t>(t) * 3u + 0u];
+            const u32 i1 = idxPtr[static_cast<size_t>(t) * 3u + 1u];
+            const u32 i2 = idxPtr[static_cast<size_t>(t) * 3u + 2u];
+            if (i0 != movedVertex && i1 != movedVertex && i2 != movedVertex) continue;
+            if (isDegenerateTri(i0, i1, i2)) { hasIncidentDegenerate = true; break; }
+        }
+        if (!hasIncidentDegenerate) {
+            out.vertexCount = vertCount;
+            out.triCount    = triCount;
+            out.unchanged   = true;
+            return true;
+        }
+        target = movedVertex;
+    }
+
+    std::vector<u32> keptIdx;
+    std::vector<i32> keptSources;
+    std::vector<f32> keptUv;
+    keptIdx.reserve(static_cast<size_t>(triCount) * 3u);
+    keptSources.reserve(triCount);
+    if (hasUv) keptUv.reserve(static_cast<size_t>(triCount) * 6u);
+
+    std::vector<u8> used(vertCount, 0u);
+    for (u32 t = 0; t < triCount; ++t) {
+        const u32 r0 = idxPtr[static_cast<size_t>(t) * 3u + 0u];
+        const u32 r1 = idxPtr[static_cast<size_t>(t) * 3u + 1u];
+        const u32 r2 = idxPtr[static_cast<size_t>(t) * 3u + 2u];
+        const bool incident = (r0 == movedVertex || r1 == movedVertex || r2 == movedVertex);
+        const u32 i0 = (r0 == movedVertex) ? target : r0;
+        const u32 i1 = (r1 == movedVertex) ? target : r1;
+        const u32 i2 = (r2 == movedVertex) ? target : r2;
+        if (incident && isDegenerateTri(i0, i1, i2)) continue;
+        keptIdx.push_back(i0);
+        keptIdx.push_back(i1);
+        keptIdx.push_back(i2);
+        keptSources.push_back(static_cast<i32>(t));
+        used[i0] = used[i1] = used[i2] = 1u;
+        if (hasUv) {
+            const size_t f6 = static_cast<size_t>(t) * 6u;
+            for (size_t k = 0; k < 6u; ++k) keptUv.push_back(uvPtr[f6 + k]);
+        }
+    }
+
+    std::vector<u32> remap(vertCount, kInvalidU32);
+    u32 newVertCount = 0u;
+    for (u32 v = 0; v < vertCount; ++v) {
+        if (used[v]) remap[v] = newVertCount++;
+    }
+
+    out.vertices.resize(static_cast<size_t>(newVertCount) * 3u);
+    for (u32 v = 0; v < vertCount; ++v) {
+        const u32 nv = remap[v];
+        if (nv == kInvalidU32) continue;
+        const size_t src = static_cast<size_t>(v) * 3u;
+        const size_t dst = static_cast<size_t>(nv) * 3u;
+        out.vertices[dst + 0u] = posPtr[src + 0u];
+        out.vertices[dst + 1u] = posPtr[src + 1u];
+        out.vertices[dst + 2u] = posPtr[src + 2u];
+    }
+    for (u32& id : keptIdx) id = remap[id];
+
+    out.indices     = std::move(keptIdx);
+    out.sourceFaces = std::move(keptSources);
+    if (hasUv) out.uv = std::move(keptUv);
+    out.vertexCount      = newVertCount;
+    out.triCount         = static_cast<u32>(out.indices.size() / 3u);
+    out.hasCreatedVertex = true;
+    out.createdVertex    = (remap[target] != kInvalidU32) ? static_cast<i32>(remap[target]) : -1;
+    return true;
+}
+
+bool connectMeshes(std::span<const ConnectPartInput> parts,
+                   ConnectOutput& out,
+                   std::string& outError) {
+    out = {};
+    bool anyValid = false;
+    u64 totalVerts = 0u, totalTris = 0u;
+
+    for (const auto& part : parts) {
+        if (!part.posPtr || !part.idxPtr || part.vertCount == 0u || part.idxCount < 3u) continue;
+        const u32 tc = part.idxCount / 3u;
+        for (u32 c = 0; c < tc * 3u; ++c) {
+            if (part.idxPtr[c] >= part.vertCount) {
+                outError = "Connect mesh index out of bounds";
+                return false;
+            }
+        }
+        anyValid = true;
+        totalVerts += part.vertCount;
+        totalTris  += tc;
+        if (part.uvPtr && part.uvFloatCount >= static_cast<size_t>(tc) * 6u) out.hasAnyUv = true;
+        if ((part.matIdsPtr && part.matIdCount >= tc) || part.baseMaterialId != kInvalidU32) out.hasMultiMat = true;
+        if (part.edgeFlagsPtr && part.edgeFlagCount >= tc) out.hasAnyEdgeFlags = true;
+        if (part.cellIdsPtr && part.cellIdCount >= tc) out.hasAnyCellIds = true;
+    }
+    if (!anyValid) {
+        outError = "No valid meshes to connect";
+        return false;
+    }
+    if (totalVerts > std::numeric_limits<u32>::max() || totalTris * 3u > std::numeric_limits<u32>::max()) {
+        outError = "Connected mesh exceeds 32-bit index limit";
+        return false;
+    }
+
+    std::unordered_map<u32, u16> globalMatToSlot;
+    auto registerMatSlot = [&](u32 globalMatId) -> u16 {
+        if (globalMatId == kInvalidU32) return 0u;
+        if (auto it = globalMatToSlot.find(globalMatId); it != globalMatToSlot.end()) return it->second;
+        if (out.materialPalette.size() >= 65534u) return 0u;
+        out.materialPalette.push_back(globalMatId);
+        const u16 slot = static_cast<u16>(out.materialPalette.size());
+        globalMatToSlot.emplace(globalMatId, slot);
+        return slot;
+    };
+
+    out.mesh.vertices.reserve(static_cast<size_t>(totalVerts) * 3u);
+    out.mesh.indices.reserve(static_cast<size_t>(totalTris) * 3u);
+    out.mesh.sourceFaces.reserve(static_cast<size_t>(totalTris));
+    if (out.hasAnyUv) out.mesh.uv.reserve(static_cast<size_t>(totalTris) * 6u);
+    if (out.hasMultiMat) out.triMaterialIds.reserve(static_cast<size_t>(totalTris));
+    if (out.hasAnyEdgeFlags) out.triEdgeFlags.reserve(static_cast<size_t>(totalTris));
+    if (out.hasAnyCellIds) out.triCellIds.reserve(static_cast<size_t>(totalTris));
+
+    u32 cellOffset = 0u;
+    for (size_t pi = 0; pi < parts.size(); ++pi) {
+        const auto& part = parts[pi];
+        if (!part.posPtr || !part.idxPtr || part.vertCount == 0u || part.idxCount < 3u) continue;
+        const u32 tc = part.idxCount / 3u;
+        const u32 vBase = static_cast<u32>(out.mesh.vertices.size() / 3u);
+
+        Mat4d rel = Mat4d::identity();
+        bool hasMat = false;
+        if (part.relMatrix16) {
+            std::memcpy(rel.m, part.relMatrix16, 16u * sizeof(f64));
+            hasMat = true;
+        }
+        const bool flipWinding = hasMat && (rel.determinant3x3() < 0.0);
+
+        for (u32 v = 0; v < part.vertCount; ++v) {
+            const size_t o = static_cast<size_t>(v) * 3u;
+            if (hasMat) {
+                const Vec3f tp = rel.transformPoint({part.posPtr[o], part.posPtr[o + 1u], part.posPtr[o + 2u]}).toFloat();
+                out.mesh.vertices.push_back(tp.x);
+                out.mesh.vertices.push_back(tp.y);
+                out.mesh.vertices.push_back(tp.z);
+            } else {
+                out.mesh.vertices.push_back(part.posPtr[o]);
+                out.mesh.vertices.push_back(part.posPtr[o + 1u]);
+                out.mesh.vertices.push_back(part.posPtr[o + 2u]);
+            }
+        }
+
+        const bool srcHasUv    = part.uvPtr && (part.uvFloatCount >= static_cast<size_t>(tc) * 6u);
+        const bool srcHasMats  = part.matIdsPtr && (part.matIdCount >= tc);
+        const bool srcHasEdges = part.edgeFlagsPtr && (part.edgeFlagCount >= tc);
+        const bool srcHasCells = part.cellIdsPtr && (part.cellIdCount >= tc);
+        const u16 baseSlot = out.hasMultiMat ? registerMatSlot(part.baseMaterialId) : 0u;
+        u32 maxLocalCell = 0u;
+
+        for (u32 t = 0; t < tc; ++t) {
+            u32 i0 = vBase + part.idxPtr[static_cast<size_t>(t) * 3u + 0u];
+            u32 i1 = vBase + part.idxPtr[static_cast<size_t>(t) * 3u + 1u];
+            u32 i2 = vBase + part.idxPtr[static_cast<size_t>(t) * 3u + 2u];
+            if (flipWinding) std::swap(i1, i2);
+            out.mesh.indices.push_back(i0);
+            out.mesh.indices.push_back(i1);
+            out.mesh.indices.push_back(i2);
+            out.mesh.sourceFaces.push_back(static_cast<i32>(t));
+
+            if (out.hasAnyEdgeFlags) {
+                u8 ef = srcHasEdges ? part.edgeFlagsPtr[t] : 7u;
+                if (flipWinding) {
+                    ef = static_cast<u8>((ef & 1u) | ((ef & 2u) << 1u) | ((ef & 4u) >> 1u));
+                }
+                out.triEdgeFlags.push_back(ef);
+            }
+            if (out.hasAnyCellIds) {
+                if (srcHasCells && part.cellIdsPtr[t] != kInvalidU32) {
+                    out.triCellIds.push_back(cellOffset + part.cellIdsPtr[t]);
+                    if (part.cellIdsPtr[t] + 1u > maxLocalCell) maxLocalCell = part.cellIdsPtr[t] + 1u;
+                } else {
+                    out.triCellIds.push_back(kInvalidU32);
+                }
+            }
+            if (out.hasAnyUv) {
+                if (srcHasUv) {
+                    const size_t f6 = static_cast<size_t>(t) * 6u;
+                    const size_t c1 = flipWinding ? 4u : 2u;
+                    const size_t c2 = flipWinding ? 2u : 4u;
+                    out.mesh.uv.push_back(part.uvPtr[f6 + 0u]);
+                    out.mesh.uv.push_back(part.uvPtr[f6 + 1u]);
+                    out.mesh.uv.push_back(part.uvPtr[f6 + c1]);
+                    out.mesh.uv.push_back(part.uvPtr[f6 + c1 + 1u]);
+                    out.mesh.uv.push_back(part.uvPtr[f6 + c2]);
+                    out.mesh.uv.push_back(part.uvPtr[f6 + c2 + 1u]);
+                } else {
+                    for (int k = 0; k < 6; ++k) out.mesh.uv.push_back(0.0f);
+                }
+            }
+            if (out.hasMultiMat) {
+                u16 slot = baseSlot;
+                if (srcHasMats && part.matIdsPtr[t] != kInvalidU32) {
+                    slot = registerMatSlot(part.matIdsPtr[t]);
+                }
+                out.triMaterialIds.push_back(slot);
+            }
+        }
+        cellOffset += maxLocalCell;
+    }
+
+    out.mesh.vertexCount = static_cast<u32>(out.mesh.vertices.size() / 3u);
+    out.mesh.triCount    = static_cast<u32>(out.mesh.indices.size() / 3u);
     return true;
 }
 

@@ -1,4 +1,5 @@
 #include "frame_ai_internal.hpp"
+#include <bit>
 
 namespace frame::editor::ai_detail {
 
@@ -1091,6 +1092,259 @@ f64 pointTriangleDistSq(Vec3d p, Vec3d a, Vec3d b, Vec3d c, Vec3d& outClosest) {
     const f64 w = vc * denom;
     outClosest = a + ab * v + ac * w;
     return dot(p - outClosest, p - outClosest);
+}
+
+ScreenPickResult pickSceneAtScreenPx(SceneStore& scene,
+                                     const std::vector<CanonicalMesh>* meshes,
+                                     const FrameAiSessionState& state,
+                                     f64 xCss,
+                                     f64 yCss,
+                                     bool includeSplines) {
+    ScreenPickResult out{};
+    if (!std::isfinite(xCss) || !std::isfinite(yCss)) return out;
+
+    JobSystem jobs(1);
+    scene.evaluateHierarchy(jobs);
+
+    ViewportCamera cam = state.activeViewCam;
+    u32 vw = state.activeViewW, vh = state.activeViewH;
+    if (state.viewport.getActive) state.viewport.getActive(cam, vw, vh);
+    vw = std::max(vw, 1u);
+    vh = std::max(vh, 1u);
+    cam.updateMatrices(static_cast<f32>(vw) / static_cast<f32>(vh), {});
+
+    Vec3d rayO{}, rayD{};
+    cam.screenToWorldRay(static_cast<f32>(xCss), static_cast<f32>(yCss), vw, vh, rayO, rayD);
+    const f64 rayDLen = length(rayD);
+    if (rayDLen < 1e-12) return out;
+    rayD = rayD * (1.0 / rayDLen);
+
+    f64 bestT = std::numeric_limits<f64>::max();
+    const f64 minT = cam.isOrtho() ? -1e9 : 1e-6;
+
+    if (meshes && !meshes->empty()) {
+        std::vector<EvaluatedOccurrence> occs;
+        scene.collectEvaluatedOccurrences(occs, false);
+        for (const auto& occ : occs) {
+            if (!occ.ownerId.isValid() || !scene.isAlive(occ.ownerId)) continue;
+            if (!scene.isSlotVisibleEffective(scene.toDense(occ.ownerId))) continue;
+            if (occ.meshIndex >= meshes->size()) continue;
+            const CanonicalMesh& cm = (*meshes)[occ.meshIndex];
+            if (cm.indices.size() < 3u || cm.positions.empty()) continue;
+
+            const Mat4d invW = Mat4d::inverseAffine(occ.world);
+            const Vec3d lo = invW.transformPoint(rayO);
+            const Vec3d ld = invW.transformVector(rayD);
+            const f64 ld2 = dot(ld, ld);
+            if (ld2 < 1e-24) continue;
+
+            // Quick bounding-sphere reject in local space
+            const Vec3d sc{cm.sphere.x, cm.sphere.y, cm.sphere.z};
+            const Vec3d oc = lo - sc;
+            const f64 b = dot(oc, ld);
+            const f64 r = static_cast<f64>(cm.sphere.r) * 1.05 + 1e-4;
+            const f64 c = dot(oc, oc) - r * r;
+            if (b * b - ld2 * c < 0.0) continue;
+
+            const u32 tc = static_cast<u32>(cm.indices.size() / 3u);
+            for (u32 ti = 0; ti < tc; ++ti) {
+                const Vec3f& fa = cm.positions[cm.indices[ti * 3u + 0u]];
+                const Vec3f& fb = cm.positions[cm.indices[ti * 3u + 1u]];
+                const Vec3f& fc = cm.positions[cm.indices[ti * 3u + 2u]];
+                const Vec3d a{fa.x, fa.y, fa.z};
+                const Vec3d bP{fb.x, fb.y, fb.z};
+                const Vec3d cP{fc.x, fc.y, fc.z};
+                const Vec3d e1 = bP - a;
+                const Vec3d e2 = cP - a;
+                const Vec3d h = cross(ld, e2);
+                const f64 det = dot(e1, h);
+                if (std::abs(det) < 1e-14) continue;
+                const f64 invDet = 1.0 / det;
+                const Vec3d s = lo - a;
+                const f64 u = dot(s, h) * invDet;
+                if (u < -1e-6 || u > 1.0 + 1e-6) continue;
+                const Vec3d q = cross(s, e1);
+                const f64 v = dot(ld, q) * invDet;
+                if (v < -1e-6 || u + v > 1.0 + 1e-6) continue;
+                const f64 t = dot(e2, q) * invDet;
+                if (t > minT && t < bestT) {
+                    bestT = t;
+                    out.hit       = true;
+                    out.isSpline  = false;
+                    out.ownerId   = occ.ownerId;
+                    out.sourceId  = occ.sourceId;
+                    out.meshIndex = occ.meshIndex;
+                    out.triIndex  = ti;
+                    out.localPos  = lo + ld * t;
+                    out.worldPos  = rayO + rayD * t;
+                }
+            }
+        }
+    }
+
+    if (includeSplines && !out.hit) {
+        f64 bestDistPx = 12.0;
+        const Vec2d qPx{xCss, yCss};
+        for (u32 i = 0; i < scene.count(); ++i) {
+            if (!scene.isSlotVisibleEffective(i)) continue;
+            const EntityId eid = scene.entityIds()[i];
+            const SplineNodeData* sd = scene.splineData(eid);
+            if (!sd || sd->cage.vertices.empty()) continue;
+            const Mat4d& wm = scene.worldTransforms()[i];
+            const auto& cage = sd->cage;
+            for (u32 vi = 0; vi < static_cast<u32>(cage.vertices.size()); ++vi) {
+                const Vec3d wp = wm.transformPoint(cage.vertices[vi].pos);
+                Vec2f sp{};
+                if (!cam.projectWorldToScreen(wp, vw, vh, sp)) continue;
+                const f64 d = std::hypot(sp.x - qPx.x, sp.y - qPx.y);
+                if (d < bestDistPx) {
+                    bestDistPx     = d;
+                    out.hit        = true;
+                    out.isSpline   = true;
+                    out.ownerId    = eid;
+                    out.sourceId   = eid;
+                    out.splineVert = vi;
+                    out.splineSeg  = kInvalidU32;
+                    out.localPos   = cage.vertices[vi].pos;
+                    out.worldPos   = wp;
+                }
+            }
+            for (u32 si = 0; si < static_cast<u32>(cage.segments.size()); ++si) {
+                const auto& seg = cage.segments[si];
+                if (seg.a >= cage.vertices.size() || seg.b >= cage.vertices.size()) continue;
+                const Vec3d pa = cage.vertices[seg.a].pos;
+                const Vec3d pb = cage.vertices[seg.b].pos;
+                Vec2f prevSp{};
+                Vec3d prevWp{};
+                bool hasPrev = false;
+                constexpr int kSteps = 16;
+                for (int st = 0; st <= kSteps; ++st) {
+                    const f64 t = static_cast<f64>(st) / static_cast<f64>(kSteps);
+                    const Vec3d lp = spline_edit::evalCubic(pa, seg.ha, seg.hb, pb, t);
+                    const Vec3d wp = wm.transformPoint(lp);
+                    Vec2f sp{};
+                    const bool vis = cam.projectWorldToScreen(wp, vw, vh, sp);
+                    if (vis && hasPrev) {
+                        const f64 dx = sp.x - prevSp.x, dy = sp.y - prevSp.y;
+                        const f64 l2 = dx * dx + dy * dy;
+                        const f64 frac = l2 > 1e-12 ? std::clamp(((qPx.x - prevSp.x) * dx + (qPx.y - prevSp.y) * dy) / l2, 0.0, 1.0) : 0.0;
+                        const f64 px = prevSp.x + frac * dx, py = prevSp.y + frac * dy;
+                        const f64 d = std::hypot(qPx.x - px, qPx.y - py);
+                        if (d < bestDistPx) {
+                            bestDistPx     = d;
+                            out.hit        = true;
+                            out.isSpline   = true;
+                            out.ownerId    = eid;
+                            out.sourceId   = eid;
+                            out.splineVert = kInvalidU32;
+                            out.splineSeg  = si;
+                            out.localPos   = lp;
+                            out.worldPos   = prevWp + (wp - prevWp) * frac;
+                        }
+                    }
+                    prevSp = sp;
+                    prevWp = wp;
+                    hasPrev = vis;
+                }
+            }
+        }
+    }
+
+    return out;
+}
+
+namespace {
+
+struct ExactF32PosKey {
+    u32 x, y, z;
+    bool operator==(const ExactF32PosKey&) const = default;
+};
+
+struct ExactF32PosHash {
+    size_t operator()(const ExactF32PosKey& k) const noexcept {
+        u64 h = 14695981039346656037ull;
+        auto mix = [&](u64 v) { h ^= v; h *= 1099511628211ull; };
+        mix(static_cast<u64>(k.x));
+        mix(static_cast<u64>(k.y));
+        mix(static_cast<u64>(k.z));
+        return static_cast<size_t>(h);
+    }
+};
+
+inline u32 normF32PosBits(f32 c) noexcept {
+    return std::bit_cast<u32>(c == 0.0f ? 0.0f : c);
+}
+
+} // namespace
+
+u32 countCanonicalLogicalVertices(const CanonicalMesh& cm) {
+    const size_t n = cm.positions.size();
+    if (n == 0u) return 0u;
+    std::unordered_set<ExactF32PosKey, ExactF32PosHash> seen;
+    seen.reserve(n * 2u);
+    u32 count = 0u;
+    for (size_t i = 0; i < n; ++i) {
+        const Vec3f& p = cm.positions[i];
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
+            ++count;
+            continue;
+        }
+        const ExactF32PosKey key{normF32PosBits(p.x), normF32PosBits(p.y), normF32PosBits(p.z)};
+        if (seen.insert(key).second) ++count;
+    }
+    return count;
+}
+
+u32 extractCanonicalLogicalMesh(const CanonicalMesh& cm,
+                                std::vector<f32>& outPosMm,
+                                std::vector<u32>& outIndices,
+                                bool& outAllFinite,
+                                bool& outIndicesValid) {
+    outPosMm.clear();
+    outIndices.clear();
+    outAllFinite    = true;
+    outIndicesValid = true;
+    const size_t n = cm.positions.size();
+    if (n == 0u) return 0u;
+
+    std::unordered_map<ExactF32PosKey, u32, ExactF32PosHash> map;
+    map.reserve(n * 2u);
+    std::vector<u32> vertToLogical(n, 0u);
+    outPosMm.reserve(n * 3u);
+    u32 logicalCount = 0u;
+
+    for (size_t i = 0; i < n; ++i) {
+        const Vec3f& p = cm.positions[i];
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
+            outAllFinite = false;
+            vertToLogical[i] = logicalCount++;
+            outPosMm.push_back(p.x * 1000.0f);
+            outPosMm.push_back(p.y * 1000.0f);
+            outPosMm.push_back(p.z * 1000.0f);
+            continue;
+        }
+        const ExactF32PosKey key{normF32PosBits(p.x), normF32PosBits(p.y), normF32PosBits(p.z)};
+        auto [it, inserted] = map.emplace(key, logicalCount);
+        if (inserted) {
+            ++logicalCount;
+            outPosMm.push_back(p.x * 1000.0f);
+            outPosMm.push_back(p.y * 1000.0f);
+            outPosMm.push_back(p.z * 1000.0f);
+        }
+        vertToLogical[i] = it->second;
+    }
+
+    outIndices.resize(cm.indices.size(), 0u);
+    for (size_t k = 0; k < cm.indices.size(); ++k) {
+        const u32 vi = cm.indices[k];
+        if (vi >= n) {
+            outIndicesValid = false;
+            outIndices[k] = vi;
+        } else {
+            outIndices[k] = vertToLogical[vi];
+        }
+    }
+    return logicalCount;
 }
 
 } // namespace frame::editor::ai_detail

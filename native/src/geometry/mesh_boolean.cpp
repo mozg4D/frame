@@ -177,7 +177,9 @@ bool computeMeshBooleanParts(std::span<const BooleanPart> partsA,
                              std::span<const BooleanPart> partsB,
                              BooleanOp op,
                              CanonicalMesh& outMesh,
-                             JobSystem* jobs) {
+                             JobSystem* jobs,
+                             BooleanEvalMeta* outMeta) {
+    if (outMeta) *outMeta = {};
     outMesh = CanonicalMesh{};
     outMesh.name = std::string("Boolean_") + booleanOpLabel(op);
     if (partsA.empty() || partsB.empty()) return false;
@@ -265,6 +267,11 @@ bool computeMeshBooleanParts(std::span<const BooleanPart> partsA,
     if (!res.ok || !res.report.trusted) {
         outMesh = CanonicalMesh{};
         return false;
+    }
+    if (outMeta) {
+        outMeta->trusted        = res.report.trusted;
+        outMeta->empty          = res.report.empty || res.indices.empty();
+        outMeta->disjointBounds = res.report.disjointBounds;
     }
     if (res.indices.empty()) {
         outMesh.recomputeBounds();

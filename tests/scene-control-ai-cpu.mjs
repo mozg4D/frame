@@ -222,14 +222,13 @@ const {creationSanityCPUChecks} = await (async () => {
    }
    assert.equal(payload(2,44,Uint32Array.of(0,1,2,3)).edges,2);
   });
-  check('Boolean worker defaults to 44 degrees and accepts an explicit polygon threshold',()=>{
-   assert.ok(hasCode(html,"backend:'worker-polygon-crease-area'"));
-   const prep=extractBetween(html,'if(data.prepareRender!==false&&report.trusted','report.renderPreparationMilliseconds=');
-   assert.ok(hasCode(prep,'},data.creaseCos)'));
+  check('Boolean worker uses unified C++23 WASM kernel and strict 44-degree polygon crease threshold',()=>{
+   const bw=extractScript(html,'frame-boolean-worker');
+   assert.ok(bw.includes('frame_wasm_boolean_begin')&&bw.includes('frame_wasm_boolean_finish')&&bw.includes('frame_wasm_boolean_planar'));
+   assert.ok(html.includes('frame_wasm_poly_crease_normals'));
   });
-  const prepare=Function(extractFunction(html,'polygonCreaseData')+'\n'+extractFunction(html,'prepareBooleanRender')+';return prepareBooleanRender;')();
-  for(const degrees of [43,43.9,44.1,45,46,47])check('Actual Boolean normal aliases at '+degrees+' degrees',()=>{
-   const rad=degrees*Math.PI/180,r=prepare(new Float32Array([0,-30,0,0,30,0,-60,0,0,60*Math.cos(rad),0,60*Math.sin(rad)]),new Uint32Array([0,1,2,1,0,3]));
+  for(const degrees of [43,43.9,44.1,45,46,47])check('Actual WASM crease normal aliases at '+degrees+' degrees',()=>{
+   const rad=degrees*Math.PI/180,r=globalThis.frameWasm.polygonKernel({op:'creaseNormals',vertices:new Float32Array([0,-30,0,0,30,0,-60,0,0,60*Math.cos(rad),0,60*Math.sin(rad)]),indices:new Uint32Array([0,1,2,1,0,3])});
    assert.equal(r.positions.length/3,degrees>44?6:4);assert.equal(r.creaseCos,Math.cos(44*Math.PI/180));assert.equal(r.indices.length,6);
   });
   const at=performance.now();for(let i=0;i<100000;i++){K.primitivePivot('polyhedron',{});const n={};make(i%4).initialize(n);}const ms=performance.now()-at;timings.push({name:'100000 complete placement+origin calculations',ms,budget:2000});check('Placement calculation bounded latency',()=>assert.ok(ms<2000));

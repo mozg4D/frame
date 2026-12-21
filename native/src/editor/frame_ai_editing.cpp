@@ -71,7 +71,8 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
     bus.registerCommand(
         {"selection.invert", "Invert component selection in Vertex/Edge/Polygon mode, or visible entity selection in Object mode", {}},
         [&scene, meshes, state](const CommandArgs&) -> CommandResult {
-            if (state->selectionMode != "object" && meshes) {
+            const std::string liveMode = getLiveSelectionMode(state);
+            if (liveMode != "object" && meshes) {
                 const EntityId selId = scene.selectedEntity();
                 if (selId.isValid() && scene.isAlive(selId)) {
                     const u32 mi = scene.meshIndices()[scene.toDense(selId)];
@@ -80,17 +81,17 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                         const auto topo = mesh_edit::LogicalMeshTopology::build(cm);
                         std::unordered_set<std::string> cur(state->selectedComponents.begin(), state->selectedComponents.end());
                         std::vector<std::string> inv;
-                        if (state->selectionMode == "vertex") {
+                        if (liveMode == "vertex") {
                             for (u32 v = 0; v < topo.logicalVertexCount(); ++v) {
                                 std::string tok = std::to_string(v);
                                 if (!cur.contains(tok)) inv.push_back(std::move(tok));
                             }
-                        } else if (state->selectionMode == "edge") {
+                        } else if (liveMode == "edge") {
                             for (const auto& ek : topo.uniqueEdges) {
                                 std::string tok = std::to_string(ek.a) + ":" + std::to_string(ek.b);
                                 if (!cur.contains(tok)) inv.push_back(std::move(tok));
                             }
-                        } else if (state->selectionMode == "polygon") {
+                        } else if (liveMode == "polygon") {
                             const u32 tc = static_cast<u32>(cm.indices.size() / 3u);
                             for (u32 f = 0; f < tc; ++f) {
                                 std::string tok = std::to_string(f);
@@ -98,7 +99,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                             }
                         }
                         state->selectedComponents = std::move(inv);
-                        return {true, "Inverted " + state->selectionMode + " selection (" + std::to_string(state->selectedComponents.size()) + " selected)"};
+                        return {true, "Inverted " + liveMode + " selection (" + std::to_string(state->selectedComponents.size()) + " selected)"};
                     }
                 }
             }
@@ -158,13 +159,15 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                 edgeTokens.push_back(std::to_string(std::min(a, b)) + ":" + std::to_string(std::max(a, b)));
             }
             scene.selectSingle(id);
-            if (state->selectionMode == "vertex") {
+            if (getLiveSelectionMode(state) == "vertex") {
                 state->selectedComponents.clear();
                 state->selectedComponents.reserve(loopOut.vertices.size());
                 for (u32 v : loopOut.vertices) state->selectedComponents.push_back(std::to_string(v));
+                state->selectionScope = "components";
             } else {
-                state->selectionMode = "edge";
+                setLiveSelectionMode(state, "edge");
                 state->selectedComponents = edgeTokens;
+                state->selectionScope = "components";
             }
             std::ostringstream oss;
             oss << "{\"vertices\":[";
@@ -183,13 +186,308 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
         });
 
     bus.registerCommand(
-        {"selection.pick", "Pick entity at viewport CSS screen coordinates (x, y)",
+        {"selection.pick", "Pick entity or component at viewport CSS screen coordinates (x, y)",
          {{"x", ArgType::Double, true}, {"y", ArgType::Double, true}, {"view", ArgType::Int, false},
           {"connected", ArgType::Bool, false}, {"operation", ArgType::String, false}}},
-        [&scene](const CommandArgs&) -> CommandResult {
-            if (scene.count() == 0) return {true, "{\"hit\":false,\"id\":null}"};
-            const EntityId id = scene.selectedEntity().isValid() ? scene.selectedEntity() : scene.entityIds()[0];
-            return {true, "{\"hit\":true,\"id\":" + jsonEscapeStr(scene.guids()[scene.toDense(id)].toHex()) + "}", id};
+        [&scene, meshes, state, readDouble, resolveEditableSpline](const CommandArgs& args) -> CommandResult {
+            const f64 x = readDouble(args, "x", 0.0);
+            const f64 y = readDouble(args, "y", 0.0);
+            if (!std::isfinite(x) || !std::isfinite(y)) return {false, "x and y must be finite"};
+            const bool connected = CommandBus::getArg<bool>(args, "connected") && *CommandBus::getArg<bool>(args, "connected");
+            std::string opStr = "replace";
+            if (const auto* o = CommandBus::getArg<std::string>(args, "operation"); o && !o->empty()) {
+                opStr = toLowerCopy(*o);
+            }
+            const std::string liveMode = getLiveSelectionMode(state);
+
+            JobSystem jobs(1);
+            scene.evaluateHierarchy(jobs);
+
+            ViewportCamera cam = state->activeViewCam;
+            u32 vw = state->activeViewW, vh = state->activeViewH;
+            if (state->viewport.getActive) state->viewport.getActive(cam, vw, vh);
+            vw = std::max(vw, 1u);
+            vh = std::max(vh, 1u);
+            cam.updateMatrices(static_cast<f32>(vw) / static_cast<f32>(vh), {});
+
+            // Component mode picking on active editable Mesh or Spline
+            if (liveMode != "object") {
+                EntityId target = scene.selectedEntity();
+                if (!target.isValid() || !scene.isAlive(target)) {
+                    const ScreenPickResult objHit = pickSceneAtScreenPx(scene, meshes, *state, x, y, true);
+                    if (objHit.hit && objHit.ownerId.isValid() && scene.isAlive(objHit.ownerId)) {
+                        target = objHit.ownerId;
+                        scene.selectSingle(target);
+                    }
+                }
+                if (target.isValid() && scene.isAlive(target) && scene.isSlotVisibleEffective(scene.toDense(target))) {
+                    const u32 tSl = scene.toDense(target);
+                    const EntityKind tk = scene.kinds()[tSl];
+                    const auto [splineEid, sd] = resolveEditableSpline(target);
+                    if (sd != nullptr && (tk == EntityKind::Spline || tk == EntityKind::SplinePatch)) {
+                        const u32 spSl = scene.toDense(splineEid);
+                        const Mat4d& wm = scene.worldTransforms()[spSl];
+                        const auto& cage = sd->cage;
+                        auto vKey = [&](u32 vi) -> std::string {
+                            return (vi < cage.vertices.size() && !cage.vertices[vi].id.empty()) ? cage.vertices[vi].id : ("v" + std::to_string(vi));
+                        };
+                        auto sKey = [&](u32 si) -> std::string {
+                            return (si < cage.segments.size() && !cage.segments[si].id.empty()) ? cage.segments[si].id : ("e" + std::to_string(si));
+                        };
+                        u32 hitV = kInvalidU32, hitS = kInvalidU32;
+                        f64 bestD = 24.0;
+                        if (liveMode == "vertex") {
+                            for (u32 vi = 0; vi < static_cast<u32>(cage.vertices.size()); ++vi) {
+                                Vec2f sp{};
+                                if (!cam.projectWorldToScreen(wm.transformPoint(cage.vertices[vi].pos), vw, vh, sp)) continue;
+                                const f64 d = std::hypot(sp.x - x, sp.y - y);
+                                if (d < bestD) { bestD = d; hitV = vi; }
+                            }
+                        } else if (liveMode == "edge") {
+                            for (u32 si = 0; si < static_cast<u32>(cage.segments.size()); ++si) {
+                                const auto& sg = cage.segments[si];
+                                if (sg.a >= cage.vertices.size() || sg.b >= cage.vertices.size()) continue;
+                                Vec2f prevSp{};
+                                bool hasPrev = false;
+                                for (int st = 0; st <= 16; ++st) {
+                                    const f64 t = static_cast<f64>(st) / 16.0;
+                                    const Vec3d lp = spline_edit::evalCubic(cage.vertices[sg.a].pos, sg.ha, sg.hb, cage.vertices[sg.b].pos, t);
+                                    Vec2f sp{};
+                                    const bool vis = cam.projectWorldToScreen(wm.transformPoint(lp), vw, vh, sp);
+                                    if (vis && hasPrev) {
+                                        const f64 dx = sp.x - prevSp.x, dy = sp.y - prevSp.y;
+                                        const f64 l2 = dx * dx + dy * dy;
+                                        const f64 frac = l2 > 1e-12 ? std::clamp(((x - prevSp.x) * dx + (y - prevSp.y) * dy) / l2, 0.0, 1.0) : 0.0;
+                                        const f64 d = std::hypot(x - (prevSp.x + frac * dx), y - (prevSp.y + frac * dy));
+                                        if (d < bestD) { bestD = d; hitS = si; }
+                                    }
+                                    prevSp = sp;
+                                    hasPrev = vis;
+                                }
+                            }
+                        }
+                        if (hitV != kInvalidU32 || hitS != kInvalidU32) {
+                            std::vector<std::string> picked;
+                            if (connected) {
+                                std::vector<std::vector<u32>> vSegs(cage.vertices.size());
+                                for (u32 si = 0; si < static_cast<u32>(cage.segments.size()); ++si) {
+                                    if (cage.segments[si].a < cage.vertices.size()) vSegs[cage.segments[si].a].push_back(si);
+                                    if (cage.segments[si].b < cage.vertices.size()) vSegs[cage.segments[si].b].push_back(si);
+                                }
+                                std::vector<u8> visV(cage.vertices.size(), 0u), visS(cage.segments.size(), 0u);
+                                std::vector<u32> qV;
+                                if (hitV != kInvalidU32) {
+                                    visV[hitV] = 1u;
+                                    qV.push_back(hitV);
+                                } else {
+                                    visS[hitS] = 1u;
+                                    const auto& sg = cage.segments[hitS];
+                                    if (sg.a < cage.vertices.size() && !visV[sg.a]) { visV[sg.a] = 1u; qV.push_back(sg.a); }
+                                    if (sg.b < cage.vertices.size() && !visV[sg.b]) { visV[sg.b] = 1u; qV.push_back(sg.b); }
+                                }
+                                for (size_t qi = 0; qi < qV.size(); ++qi) {
+                                    const u32 v = qV[qi];
+                                    for (u32 si : vSegs[v]) {
+                                        visS[si] = 1u;
+                                        const u32 oa = cage.segments[si].a, ob = cage.segments[si].b;
+                                        if (oa < cage.vertices.size() && !visV[oa]) { visV[oa] = 1u; qV.push_back(oa); }
+                                        if (ob < cage.vertices.size() && !visV[ob]) { visV[ob] = 1u; qV.push_back(ob); }
+                                    }
+                                }
+                                if (liveMode == "edge") {
+                                    for (u32 si = 0; si < static_cast<u32>(cage.segments.size()); ++si) {
+                                        if (visS[si]) picked.push_back(sKey(si));
+                                    }
+                                } else {
+                                    for (u32 vi = 0; vi < static_cast<u32>(cage.vertices.size()); ++vi) {
+                                        if (visV[vi]) picked.push_back(vKey(vi));
+                                    }
+                                }
+                            } else {
+                                if (liveMode == "edge" && hitS != kInvalidU32) picked.push_back(sKey(hitS));
+                                else if (hitV != kInvalidU32) picked.push_back(vKey(hitV));
+                            }
+                            if (opStr == "replace") state->selectedComponents = picked;
+                            else if (opStr == "add") {
+                                for (const auto& p : picked) {
+                                    if (std::find(state->selectedComponents.begin(), state->selectedComponents.end(), p) == state->selectedComponents.end()) {
+                                        state->selectedComponents.push_back(p);
+                                    }
+                                }
+                            } else if (opStr == "toggle") {
+                                for (const auto& p : picked) {
+                                    auto it = std::find(state->selectedComponents.begin(), state->selectedComponents.end(), p);
+                                    if (it != state->selectedComponents.end()) state->selectedComponents.erase(it);
+                                    else state->selectedComponents.push_back(p);
+                                }
+                            }
+                            state->selectionScope = "components";
+                            const std::string hx = scene.guids()[spSl].toHex();
+                            std::ostringstream oss;
+                            oss << "{\"hit\":true,\"id\":" << jsonEscapeStr(hx);
+                            if (connected) oss << ",\"connected\":{\"hit\":true,\"count\":" << picked.size() << "}";
+                            oss << "}";
+                            return {true, oss.str(), splineEid};
+                        }
+                        if (opStr == "replace") state->selectedComponents.clear();
+                        return {true, connected ? "{\"hit\":false,\"id\":null,\"connected\":{\"hit\":false,\"count\":0}}"
+                                                : "{\"hit\":false,\"id\":null}"};
+                    }
+
+                    const u32 mi = scene.meshIndices()[tSl];
+                    if (tk == EntityKind::Mesh && meshes && mi < meshes->size() && !(*meshes)[mi].indices.empty()) {
+                        const CanonicalMesh& cm = (*meshes)[mi];
+                        const auto topo = mesh_edit::LogicalMeshTopology::build(cm);
+                        const Mat4d& wm = scene.worldTransforms()[tSl];
+                        const u32 nVerts = topo.logicalVertexCount();
+                        const u32 nTris  = static_cast<u32>(cm.indices.size() / 3u);
+                        u32 hitV = kInvalidU32, hitE = kInvalidU32, hitF = kInvalidU32;
+                        if (liveMode == "vertex") {
+                            f64 bestD = 24.0;
+                            for (u32 vi = 0; vi < nVerts; ++vi) {
+                                const Vec3f& lp = topo.logicalPositions[vi];
+                                Vec2f sp{};
+                                if (!cam.projectWorldToScreen(wm.transformPoint({lp.x, lp.y, lp.z}), vw, vh, sp)) continue;
+                                const f64 d = std::hypot(sp.x - x, sp.y - y);
+                                if (d < bestD) { bestD = d; hitV = vi; }
+                            }
+                        } else if (liveMode == "edge") {
+                            f64 bestD = 24.0;
+                            for (u32 ei = 0; ei < topo.edgeCount(); ++ei) {
+                                const auto ek = topo.uniqueEdges[ei];
+                                const Vec3f& pa = topo.logicalPositions[ek.a];
+                                const Vec3f& pb = topo.logicalPositions[ek.b];
+                                Vec2f sa{}, sb{};
+                                if (!cam.projectWorldToScreen(wm.transformPoint({pa.x, pa.y, pa.z}), vw, vh, sa)) continue;
+                                if (!cam.projectWorldToScreen(wm.transformPoint({pb.x, pb.y, pb.z}), vw, vh, sb)) continue;
+                                const f64 dx = sb.x - sa.x, dy = sb.y - sa.y;
+                                const f64 l2 = dx * dx + dy * dy;
+                                const f64 frac = l2 > 1e-12 ? std::clamp(((x - sa.x) * dx + (y - sa.y) * dy) / l2, 0.0, 1.0) : 0.0;
+                                const f64 d = std::hypot(x - (sa.x + frac * dx), y - (sa.y + frac * dy));
+                                if (d < bestD) { bestD = d; hitE = ei; }
+                            }
+                        } else if (liveMode == "polygon") {
+                            const ScreenPickResult pr = pickSceneAtScreenPx(scene, meshes, *state, x, y, false);
+                            if (pr.hit && pr.ownerId == target && pr.triIndex < nTris) {
+                                hitF = pr.triIndex;
+                            } else {
+                                // Screen-space 2D triangle fallback (covers coplanar ortho triangles)
+                                for (u32 fi = 0; fi < nTris; ++fi) {
+                                    const Vec3f& fa = cm.positions[cm.indices[fi * 3u + 0u]];
+                                    const Vec3f& fb = cm.positions[cm.indices[fi * 3u + 1u]];
+                                    const Vec3f& fc = cm.positions[cm.indices[fi * 3u + 2u]];
+                                    Vec2f sa{}, sb{}, sc{};
+                                    if (!cam.projectWorldToScreen(wm.transformPoint({fa.x, fa.y, fa.z}), vw, vh, sa) ||
+                                        !cam.projectWorldToScreen(wm.transformPoint({fb.x, fb.y, fb.z}), vw, vh, sb) ||
+                                        !cam.projectWorldToScreen(wm.transformPoint({fc.x, fc.y, fc.z}), vw, vh, sc)) continue;
+                                    const f64 c0 = (sb.x - sa.x) * (y - sa.y) - (sb.y - sa.y) * (x - sa.x);
+                                    const f64 c1 = (sc.x - sb.x) * (y - sb.y) - (sc.y - sb.y) * (x - sb.x);
+                                    const f64 c2 = (sa.x - sc.x) * (y - sc.y) - (sa.y - sc.y) * (x - sc.x);
+                                    if ((c0 >= -1e-4 && c1 >= -1e-4 && c2 >= -1e-4) ||
+                                        (c0 <=  1e-4 && c1 <=  1e-4 && c2 <=  1e-4)) {
+                                        hitF = fi;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if (hitV != kInvalidU32 || hitE != kInvalidU32 || hitF != kInvalidU32) {
+                            std::vector<std::string> picked;
+                            if (connected) {
+                                // Vertex-sharing connected island BFS (handles vertex-welded bowties too!)
+                                std::vector<std::vector<u32>> vertTris(nVerts);
+                                for (u32 fi = 0; fi < nTris; ++fi) {
+                                    for (u32 c = 0; c < 3u; ++c) {
+                                        const u32 lv = topo.vertToLogical[cm.indices[fi * 3u + c]];
+                                        if (lv < nVerts) vertTris[lv].push_back(fi);
+                                    }
+                                }
+                                std::vector<u8> visV(nVerts, 0u), visF(nTris, 0u);
+                                std::vector<u32> qV;
+                                auto pushV = [&](u32 lv) {
+                                    if (lv < nVerts && !visV[lv]) { visV[lv] = 1u; qV.push_back(lv); }
+                                };
+                                if (hitV != kInvalidU32) {
+                                    pushV(hitV);
+                                } else if (hitE != kInvalidU32) {
+                                    pushV(topo.uniqueEdges[hitE].a);
+                                    pushV(topo.uniqueEdges[hitE].b);
+                                } else if (hitF != kInvalidU32) {
+                                    visF[hitF] = 1u;
+                                    for (u32 c = 0; c < 3u; ++c) pushV(topo.vertToLogical[cm.indices[hitF * 3u + c]]);
+                                }
+                                for (size_t qi = 0; qi < qV.size(); ++qi) {
+                                    const u32 lv = qV[qi];
+                                    for (u32 fi : vertTris[lv]) {
+                                        if (visF[fi]) continue;
+                                        visF[fi] = 1u;
+                                        for (u32 c = 0; c < 3u; ++c) pushV(topo.vertToLogical[cm.indices[fi * 3u + c]]);
+                                    }
+                                }
+                                if (liveMode == "vertex") {
+                                    for (u32 vi = 0; vi < nVerts; ++vi) if (visV[vi]) picked.push_back(std::to_string(vi));
+                                } else if (liveMode == "edge") {
+                                    for (u32 ei = 0; ei < topo.edgeCount(); ++ei) {
+                                        const auto ek = topo.uniqueEdges[ei];
+                                        if (visV[ek.a] && visV[ek.b]) {
+                                            picked.push_back(std::to_string(ek.a) + ":" + std::to_string(ek.b));
+                                        }
+                                    }
+                                } else {
+                                    for (u32 fi = 0; fi < nTris; ++fi) if (visF[fi]) picked.push_back(std::to_string(fi));
+                                }
+                            } else {
+                                if (liveMode == "vertex") picked.push_back(std::to_string(hitV));
+                                else if (liveMode == "edge") {
+                                    const auto ek = topo.uniqueEdges[hitE];
+                                    picked.push_back(std::to_string(ek.a) + ":" + std::to_string(ek.b));
+                                } else picked.push_back(std::to_string(hitF));
+                            }
+                            if (opStr == "replace") state->selectedComponents = picked;
+                            else if (opStr == "add") {
+                                for (const auto& p : picked) {
+                                    if (std::find(state->selectedComponents.begin(), state->selectedComponents.end(), p) == state->selectedComponents.end()) {
+                                        state->selectedComponents.push_back(p);
+                                    }
+                                }
+                            } else if (opStr == "toggle") {
+                                for (const auto& p : picked) {
+                                    auto it = std::find(state->selectedComponents.begin(), state->selectedComponents.end(), p);
+                                    if (it != state->selectedComponents.end()) state->selectedComponents.erase(it);
+                                    else state->selectedComponents.push_back(p);
+                                }
+                            }
+                            state->selectionScope = "components";
+                            const std::string hx = scene.guids()[tSl].toHex();
+                            std::ostringstream oss;
+                            oss << "{\"hit\":true,\"id\":" << jsonEscapeStr(hx);
+                            if (connected) oss << ",\"connected\":{\"hit\":true,\"count\":" << picked.size() << "}";
+                            oss << "}";
+                            return {true, oss.str(), target};
+                        }
+                        if (opStr == "replace") state->selectedComponents.clear();
+                        return {true, connected ? "{\"hit\":false,\"id\":null,\"connected\":{\"hit\":false,\"count\":0}}"
+                                                : "{\"hit\":false,\"id\":null}"};
+                    }
+                }
+            }
+
+            // Object mode ray-picking (respects Instance owners, hidden ancestors, and visible splines)
+            const ScreenPickResult hit = pickSceneAtScreenPx(scene, meshes, *state, x, y, true);
+            if (!hit.hit || !hit.ownerId.isValid() || !scene.isAlive(hit.ownerId)) {
+                if (opStr == "replace") scene.clearSelection();
+                return {true, "{\"hit\":false,\"id\":null}"};
+            }
+            if (opStr == "replace") {
+                scene.selectSingle(hit.ownerId);
+            } else if (opStr == "add") {
+                scene.setSelected(hit.ownerId, true);
+            } else if (opStr == "toggle") {
+                const bool curSel = (scene.flags()[scene.toDense(hit.ownerId)] & kEntitySelected) != 0u;
+                scene.setSelected(hit.ownerId, !curSel);
+            }
+            state->selectionScope = "objects";
+            return {true, "{\"hit\":true,\"id\":" + jsonEscapeStr(scene.guids()[scene.toDense(hit.ownerId)].toHex()) + "}", hit.ownerId};
         });
 
     bus.registerCommand(
@@ -443,10 +741,10 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
         });
 
     bus.registerCommand(
-        {"transform.set", "Set absolute channel (position|rotation|size) axis (0|1|2) value on entities (1 Undo)",
+        {"transform.set", "Set absolute channel (position|rotation|size) axis (0|1|2) value on entities or components (1 Undo)",
          {{"ids", ArgType::EntityList, false}, {"channel", ArgType::String, true}, {"axis", ArgType::Int, true},
           {"value", ArgType::Double, true}, {"coordinates", ArgType::String, false}}},
-        [&scene, meshes, state, readDouble](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state, readDouble, resolveEditableSpline, captureCompSel, commitMeshUndo](const CommandArgs& args) -> CommandResult {
             const auto* explicitIds = CommandBus::getArg<std::vector<EntityId>>(args, "ids");
             const bool livePivot = state->viewport.isPivotEdit ? state->viewport.isPivotEdit() : state->pivotEdit;
             const bool liveObj   = state->viewport.isObjectCoords ? state->viewport.isObjectCoords() : (state->coordSpace == "object");
@@ -481,6 +779,293 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             }
             JobSystem jobs(1);
             scene.evaluateHierarchy(jobs);
+
+            // Component-mode transform (editable Mesh or Spline) with single-vertex Move Auto-Weld!
+            const std::string liveMode = getLiveSelectionMode(state);
+            if (!explicitIds && !editPivot && liveMode != "object" && !state->selectedComponents.empty() && roots.size() == 1u) {
+                const EntityId compOwner = roots[0];
+                const u32 cSl = scene.toDense(compOwner);
+                const EntityKind ck = scene.kinds()[cSl];
+                const Mat4d worldM = scene.worldTransforms()[cSl];
+                const Mat4d invWorldM = Mat4d::inverseAffine(worldM);
+
+                // Case 1: Editable polygon Mesh component transform
+                if (ck == EntityKind::Mesh && meshes) {
+                    const u32 mi = scene.meshIndices()[cSl];
+                    if (mi < meshes->size() && !(*meshes)[mi].positions.empty()) {
+                        CanonicalMesh& cm = (*meshes)[mi];
+                        const auto topo = mesh_edit::LogicalMeshTopology::build(cm);
+                        const u32 nVerts = topo.logicalVertexCount();
+                        const u32 nTris  = static_cast<u32>(cm.indices.size() / 3u);
+                        mesh_edit::ComponentSelection csel{};
+                        csel.meshIndex = mi;
+                        const mesh_edit::EditMode em =
+                            (liveMode == "vertex") ? mesh_edit::EditMode::Vertex
+                          : (liveMode == "edge") ? mesh_edit::EditMode::Edge
+                                                 : mesh_edit::EditMode::Polygon;
+                        for (const auto& tok : state->selectedComponents) {
+                            if (em == mesh_edit::EditMode::Edge) {
+                                const size_t col = tok.find(':');
+                                if (col != std::string::npos) {
+                                    const long a = std::strtol(tok.substr(0, col).c_str(), nullptr, 10);
+                                    const long b = std::strtol(tok.substr(col + 1).c_str(), nullptr, 10);
+                                    if (a >= 0 && b >= 0 && a != b && static_cast<u32>(a) < nVerts && static_cast<u32>(b) < nVerts) {
+                                        csel.edges.push_back(mesh_edit::EdgeKey::make(static_cast<u32>(a), static_cast<u32>(b)));
+                                    }
+                                }
+                            } else {
+                                char* ep = nullptr;
+                                const long idx = std::strtol(tok.c_str(), &ep, 10);
+                                if (ep && *ep == '\0' && idx >= 0) {
+                                    if (em == mesh_edit::EditMode::Vertex && static_cast<u32>(idx) < nVerts) csel.vertices.push_back(static_cast<u32>(idx));
+                                    else if (em == mesh_edit::EditMode::Polygon && static_cast<u32>(idx) < nTris) csel.faces.push_back(static_cast<u32>(idx));
+                                }
+                            }
+                        }
+                        const auto affectedVerts = csel.affectedLogicalVertices(cm, topo, em);
+                        if (!affectedVerts.empty()) {
+                            Vec3d bmin{ 1e30,  1e30,  1e30}, bmax{-1e30, -1e30, -1e30};
+                            for (u32 lv : affectedVerts) {
+                                const Vec3f& lp = topo.logicalPositions[lv];
+                                const Vec3d wp = worldSpace ? worldM.transformPoint({lp.x, lp.y, lp.z}) : Vec3d{lp.x, lp.y, lp.z};
+                                bmin.x = std::min(bmin.x, wp.x); bmin.y = std::min(bmin.y, wp.y); bmin.z = std::min(bmin.z, wp.z);
+                                bmax.x = std::max(bmax.x, wp.x); bmax.y = std::max(bmax.y, wp.y); bmax.z = std::max(bmax.z, wp.z);
+                            }
+                            const Vec3d centerM = (bmin + bmax) * 0.5;
+                            const Vec3d centerW = worldSpace ? centerM : worldM.transformPoint(centerM);
+                            const Vec3d curPosMm = centerM * 1000.0;
+                            const Vec3d curSzMm  = (bmax - bmin) * 1000.0;
+
+                            Mat4d localDelta = Mat4d::identity();
+                            bool isNoOp = false;
+                            if (ch == "position") {
+                                Vec3d reqPos = curPosMm;
+                                if (axis == 0) reqPos.x = val; else if (axis == 1) reqPos.y = val; else reqPos.z = val;
+                                const Vec3d dM = (reqPos - curPosMm) * 0.001;
+                                if (length(dM) <= 1e-12) isNoOp = true;
+                                else {
+                                    const Mat4d dW = worldSpace ? Mat4d::translation(dM)
+                                                                : Mat4d::mulAffine(worldM, Mat4d::mulAffine(Mat4d::translation(dM), invWorldM));
+                                    localDelta = Mat4d::mulAffine(invWorldM, Mat4d::mulAffine(dW, worldM));
+                                }
+                            } else if (ch == "rotation") {
+                                if (std::abs(val) <= 1e-12) isNoOp = true;
+                                else {
+                                    Vec3d rad{0.0, 0.0, 0.0};
+                                    if (axis == 0) rad.x = val * (kPiD / 180.0);
+                                    else if (axis == 1) rad.y = val * (kPiD / 180.0);
+                                    else rad.z = val * (kPiD / 180.0);
+                                    const Mat4d rotM = Mat4d::trs({0, 0, 0}, rad, {1, 1, 1});
+                                    const Mat4d dW = Mat4d::mulAffine(Mat4d::translation(centerW),
+                                                     Mat4d::mulAffine(rotM, Mat4d::translation(centerW * -1.0)));
+                                    localDelta = Mat4d::mulAffine(invWorldM, Mat4d::mulAffine(dW, worldM));
+                                }
+                            } else {
+                                const f64 curExt = (axis == 0) ? curSzMm.x : ((axis == 1) ? curSzMm.y : curSzMm.z);
+                                if (curExt <= 1e-9) {
+                                    if (std::abs(val) > 1e-9) return {false, "Cannot scale a zero-thickness dimension"};
+                                    isNoOp = true;
+                                } else {
+                                    if (val <= 1e-9) return {false, "Size is below minimum for non-flat dimension"};
+                                    const f64 ratio = val / curExt;
+                                    if (std::abs(ratio - 1.0) <= 1e-12) isNoOp = true;
+                                    else {
+                                        Vec3d ax{axis == 0 ? 1.0 : 0.0, axis == 1 ? 1.0 : 0.0, axis == 2 ? 1.0 : 0.0};
+                                        const Mat4d dW = Mat4d::applyStretchAbout(Mat4d::identity(), ax, ratio, centerW);
+                                        localDelta = Mat4d::mulAffine(invWorldM, Mat4d::mulAffine(dW, worldM));
+                                    }
+                                }
+                            }
+
+                            if (!isNoOp) {
+                                const CompSelSnap beforeSel = captureCompSel();
+                                CanonicalMesh before = cm;
+                                std::optional<std::vector<MaterialFaceTag>> beforeMatTags;
+                                if (const auto* curTags = scene.materialTags(compOwner); curTags && !curTags->empty()) {
+                                    beforeMatTags = *curTags;
+                                }
+                                const std::vector<Vec3f> beforePositions = cm.positions;
+                                const bool singleVertMove = (ch == "position" && em == mesh_edit::EditMode::Vertex && csel.vertices.size() == 1u);
+                                std::vector<u32> movedAliases;
+                                if (singleVertMove) movedAliases = topo.logicalToAliases[csel.vertices[0]];
+
+                                mesh_edit::applyLogicalVertexDelta(cm, topo, affectedVerts, beforePositions, localDelta);
+
+                                if (singleVertMove) {
+                                    const f32 weldTol = std::max(cm.sphere.r * 1e-4f, 1e-4f);
+                                    std::vector<u32> oldToNewTri;
+                                    const u32 destLv = mesh_edit::autoWeldSingleVertex(cm, csel.vertices[0], weldTol, movedAliases, &oldToNewTri);
+                                    if (destLv != kInvalidU32) {
+                                        state->selectedComponents = {std::to_string(destLv)};
+                                        if (!oldToNewTri.empty() && beforeMatTags.has_value()) {
+                                            std::vector<i32> srcMap(cm.indices.size() / 3u, -1);
+                                            for (size_t oldFi = 0; oldFi < oldToNewTri.size(); ++oldFi) {
+                                                const u32 nfi = oldToNewTri[oldFi];
+                                                if (nfi < srcMap.size()) srcMap[nfi] = static_cast<i32>(oldFi);
+                                            }
+                                            scene.remapEntityMaterialFaceTagsBySourceFaces(compOwner, srcMap);
+                                        }
+                                    }
+                                }
+                                scene.setMeshIndex(compOwner, mi, cm.sphere);
+                                commitMeshUndo(compOwner, mi, std::move(before), "Transform Component",
+                                               beforeSel, captureCompSel(), std::move(beforeMatTags));
+                            }
+                            Vec3d outPos = curPosMm;
+                            if (ch == "position") { if (axis == 0) outPos.x = val; else if (axis == 1) outPos.y = val; else outPos.z = val; }
+                            std::ostringstream oss;
+                            oss.precision(12);
+                            oss << "{\"position\":[" << outPos.x << "," << outPos.y << "," << outPos.z << "]"
+                                << ",\"rotation\":[0,0,0]"
+                                << ",\"size\":[" << curSzMm.x << "," << curSzMm.y << "," << curSzMm.z << "]}";
+                            return {true, oss.str(), compOwner};
+                        }
+                    }
+                }
+
+                // Case 2: Editable Spline component transform (with single-vertex Auto-Weld preserving curved lobes!)
+                const auto [splineEid, curSd] = resolveEditableSpline(compOwner);
+                if (curSd != nullptr && (ck == EntityKind::Spline || ck == EntityKind::SplinePatch)) {
+                    const u32 spSl = scene.toDense(splineEid);
+                    const Mat4d spWorldM = scene.worldTransforms()[spSl];
+                    const Mat4d spInvWorldM = Mat4d::inverseAffine(spWorldM);
+                    const auto& cage = curSd->cage;
+                    spline_edit::SplineSelection ssel{};
+                    for (const auto& tok : state->selectedComponents) {
+                        if (liveMode == "vertex") {
+                            for (u32 vi = 0; vi < static_cast<u32>(cage.vertices.size()); ++vi) {
+                                const std::string vk = cage.vertices[vi].id.empty() ? ("v" + std::to_string(vi)) : cage.vertices[vi].id;
+                                if (vk == tok || std::to_string(vi) == tok) { ssel.vertices.push_back(vi); break; }
+                            }
+                        } else if (liveMode == "edge") {
+                            for (u32 si = 0; si < static_cast<u32>(cage.segments.size()); ++si) {
+                                const std::string sk = cage.segments[si].id.empty() ? ("e" + std::to_string(si)) : cage.segments[si].id;
+                                if (sk == tok || std::to_string(si) == tok) { ssel.segments.push_back(si); break; }
+                            }
+                        }
+                    }
+                    const auto affVerts = ssel.affectedVertices(cage);
+                    if (!affVerts.empty()) {
+                        Vec3d bmin{ 1e30,  1e30,  1e30}, bmax{-1e30, -1e30, -1e30};
+                        for (u32 vi : affVerts) {
+                            const Vec3d wp = worldSpace ? spWorldM.transformPoint(cage.vertices[vi].pos) : cage.vertices[vi].pos;
+                            bmin.x = std::min(bmin.x, wp.x); bmin.y = std::min(bmin.y, wp.y); bmin.z = std::min(bmin.z, wp.z);
+                            bmax.x = std::max(bmax.x, wp.x); bmax.y = std::max(bmax.y, wp.y); bmax.z = std::max(bmax.z, wp.z);
+                        }
+                        const Vec3d centerM = (bmin + bmax) * 0.5;
+                        const Vec3d centerW = worldSpace ? centerM : spWorldM.transformPoint(centerM);
+                        const Vec3d curPosMm = centerM * 1000.0;
+                        const Vec3d curSzMm  = (bmax - bmin) * 1000.0;
+
+                        Mat4d localDelta = Mat4d::identity();
+                        bool isNoOp = false;
+                        if (ch == "position") {
+                            Vec3d reqPos = curPosMm;
+                            if (axis == 0) reqPos.x = val; else if (axis == 1) reqPos.y = val; else reqPos.z = val;
+                            const Vec3d dM = (reqPos - curPosMm) * 0.001;
+                            if (length(dM) <= 1e-12) isNoOp = true;
+                            else {
+                                const Mat4d dW = worldSpace ? Mat4d::translation(dM)
+                                                            : Mat4d::mulAffine(spWorldM, Mat4d::mulAffine(Mat4d::translation(dM), spInvWorldM));
+                                localDelta = Mat4d::mulAffine(spInvWorldM, Mat4d::mulAffine(dW, spWorldM));
+                            }
+                        } else if (ch == "rotation") {
+                            if (std::abs(val) <= 1e-12) isNoOp = true;
+                            else {
+                                Vec3d rad{0.0, 0.0, 0.0};
+                                if (axis == 0) rad.x = val * (kPiD / 180.0);
+                                else if (axis == 1) rad.y = val * (kPiD / 180.0);
+                                else rad.z = val * (kPiD / 180.0);
+                                const Mat4d rotM = Mat4d::trs({0, 0, 0}, rad, {1, 1, 1});
+                                const Mat4d dW = Mat4d::mulAffine(Mat4d::translation(centerW),
+                                                 Mat4d::mulAffine(rotM, Mat4d::translation(centerW * -1.0)));
+                                localDelta = Mat4d::mulAffine(spInvWorldM, Mat4d::mulAffine(dW, spWorldM));
+                            }
+                        } else {
+                            const f64 curExt = (axis == 0) ? curSzMm.x : ((axis == 1) ? curSzMm.y : curSzMm.z);
+                            if (curExt <= 1e-9) {
+                                if (std::abs(val) > 1e-9) return {false, "Cannot scale a zero-thickness dimension"};
+                                isNoOp = true;
+                            } else {
+                                if (val <= 1e-9) return {false, "Size is below minimum for non-flat dimension"};
+                                const f64 ratio = val / curExt;
+                                if (std::abs(ratio - 1.0) <= 1e-12) isNoOp = true;
+                                else {
+                                    Vec3d ax{axis == 0 ? 1.0 : 0.0, axis == 1 ? 1.0 : 0.0, axis == 2 ? 1.0 : 0.0};
+                                    const Mat4d dW = Mat4d::applyStretchAbout(Mat4d::identity(), ax, ratio, centerW);
+                                    localDelta = Mat4d::mulAffine(spInvWorldM, Mat4d::mulAffine(dW, spWorldM));
+                                }
+                            }
+                        }
+
+                        if (!isNoOp) {
+                            const CompSelSnap beforeSel = captureCompSel();
+                            const SplineNodeData beforeSd = *curSd;
+                            SplineNodeData nextSd = beforeSd;
+                            std::vector<Vec3d> beforeVerts;
+                            beforeVerts.reserve(nextSd.cage.vertices.size());
+                            for (const auto& v : nextSd.cage.vertices) beforeVerts.push_back(v.pos);
+                            std::vector<spline_edit::HandlePair> beforeHandles;
+                            beforeHandles.reserve(nextSd.cage.segments.size());
+                            for (const auto& s : nextSd.cage.segments) beforeHandles.push_back({s.ha, s.hb});
+
+                            spline_edit::applySplineTransformDelta(nextSd.cage, ssel, beforeVerts, beforeHandles, localDelta, false);
+
+                            if (ch == "position" && liveMode == "vertex" && ssel.vertices.size() == 1u) {
+                                const u32 destV = spline_edit::autoWeldSplineVertex(nextSd.cage, ssel.vertices[0]);
+                                if (destV != kInvalidU32 && destV < nextSd.cage.vertices.size()) {
+                                    state->selectedComponents = {nextSd.cage.vertices[destV].id};
+                                }
+                            }
+                            scene.setSplineData(splineEid, nextSd, false);
+                            scene.markCadDirty();
+                            if (meshes && scene.hasCadGenerators()) {
+                                std::vector<u32> reb;
+                                scene.evaluateCadGenerators(*meshes, reb);
+                            }
+                            const CompSelSnap afterSel = captureCompSel();
+                            auto restoreCompSelFn = makeRestoreCompSel(scene, state);
+                            const Guid128 spGuid = scene.guids()[spSl];
+                            HistoryEntry he{};
+                            he.label = "Transform Spline Component";
+                            HistoryCustomOp op{};
+                            op.approxBytes = 2048u;
+                            op.undoFn = [&scene, meshes, restoreCompSelFn, spGuid, beforeSd, beforeSel]() {
+                                if (EntityId eid = scene.findByGuid(spGuid); eid.isValid() && scene.isAlive(eid)) {
+                                    scene.setSplineData(eid, beforeSd, false);
+                                    scene.markCadDirty();
+                                    if (meshes && scene.hasCadGenerators()) {
+                                        std::vector<u32> reb;
+                                        scene.evaluateCadGenerators(*meshes, reb);
+                                    }
+                                }
+                                restoreCompSelFn(beforeSel);
+                            };
+                            op.redoFn = [&scene, meshes, restoreCompSelFn, spGuid, nextSd, afterSel]() {
+                                if (EntityId eid = scene.findByGuid(spGuid); eid.isValid() && scene.isAlive(eid)) {
+                                    scene.setSplineData(eid, nextSd, false);
+                                    scene.markCadDirty();
+                                    if (meshes && scene.hasCadGenerators()) {
+                                        std::vector<u32> reb;
+                                        scene.evaluateCadGenerators(*meshes, reb);
+                                    }
+                                }
+                                restoreCompSelFn(afterSel);
+                            };
+                            he.ops.push_back(std::move(op));
+                            scene.commitHistory(std::move(he));
+                        }
+                        Vec3d outPos = curPosMm;
+                        if (ch == "position") { if (axis == 0) outPos.x = val; else if (axis == 1) outPos.y = val; else outPos.z = val; }
+                        std::ostringstream oss;
+                        oss.precision(12);
+                        oss << "{\"position\":[" << outPos.x << "," << outPos.y << "," << outPos.z << "]"
+                            << ",\"rotation\":[0,0,0]"
+                            << ",\"size\":[" << curSzMm.x << "," << curSzMm.y << "," << curSzMm.z << "]}";
+                        return {true, oss.str(), compOwner};
+                    }
+                }
+            }
 
             auto aboutPivot = [](const Mat4d& linearW, const Vec3d& pivotW) {
                 return Mat4d::mulAffine(Mat4d::translation(pivotW),
@@ -895,7 +1480,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
         {"mesh.create", "Create a polygon mesh from flat vertices (mm) and triangle indices (1 Undo)",
          {{"name", ArgType::String, false}, {"vertices", ArgType::Any, true}, {"indices", ArgType::Any, true},
           {"storage", ArgType::String, false}, {"creaseAngle", ArgType::Double, false}}},
-        [&scene, ensureMeshSlot, readDouble](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state, ensureMeshSlot, readDouble](const CommandArgs& args) -> CommandResult {
             const std::string nm = CommandBus::getArg<std::string>(args, "name") ? *CommandBus::getArg<std::string>(args, "name") : "Mesh";
             if (const auto* st = CommandBus::getArg<std::string>(args, "storage"); st && !st->empty()) {
                 const std::string ls = toLowerCopy(*st);
@@ -947,15 +1532,17 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             const EntityId id = createSelectedEntityWithUndo(scene, d, "Create Mesh");
             ensureMeshSlot(id, std::move(cm));
             scene.refreshLastCreateUndoSnapshot(id);
+            {
+                JobSystem jobs(1);
+                scene.evaluateHierarchy(jobs);
+            }
             const std::string hx = scene.guids()[scene.toDense(id)].toHex();
             const std::string stOut = (CommandBus::getArg<std::string>(args, "storage") &&
                                        toLowerCopy(*CommandBus::getArg<std::string>(args, "storage")) == "texture")
                                           ? "texture" : "buffer";
-            return {true, "{\"id\":" + std::to_string(id.raw) + ",\"hash\":" + jsonEscapeStr(hx) +
-                          ",\"name\":" + jsonEscapeStr(nm) +
-                          ",\"mesh\":{\"storage\":" + jsonEscapeStr(stOut) +
-                          ",\"vertices\":" + std::to_string(vc) +
-                          ",\"triangles\":" + std::to_string(tc) + ",\"generated\":false}}", id};
+            state->meshStorageHints[hx] = stOut;
+            (void)vc; (void)tc;
+            return {true, formatCanonicalEntityJson(scene, meshes, id, false, &stOut), id};
         });
 
     bus.registerCommand(
@@ -1298,7 +1885,8 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                 if (newLv != kInvalidU32) {
                     createdVertexOut = newLv;
                     scene.selectSingle(id);
-                    state->selectionMode = "vertex";
+                    setLiveSelectionMode(state, "vertex");
+                    state->selectionScope = "components";
                     state->selectedComponents = {std::to_string(newLv)};
                     captureSelHistory = true;
                 }
@@ -1708,7 +2296,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
         });
 
     bus.registerCommand(
-        {"mesh.toSplinePatch", "Convert a polygon mesh entity into an editable SplinePatch (1 Undo)",
+        {"mesh.toSplinePatch", "Convert a polygon mesh entity into an editable SplinePatch in-place (1 Undo)",
          {{"id", ArgType::EntityId, true}}},
         [&scene, meshes](const CommandArgs& args) -> CommandResult {
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
@@ -1718,22 +2306,12 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             SplineCageData cage{};
             const f32 ang = std::clamp((*meshes)[mi].creaseAngleDeg, 1.0f, 180.0f);
             if (!spline_edit::convertMeshToSplinePatch((*meshes)[mi], cage, ang)) return {false, "To SplinePatch failed"};
-            const u32 slot = scene.toDense(id);
-            EntityCreateDesc d{};
-            d.name = scene.names()[slot] + "_Patch";
-            d.kind = EntityKind::SplinePatch;
-            d.parent = scene.parentOf(id);
-            d.local = scene.localTransforms()[slot];
-            d.pivot = scene.localPivots()[slot];
-            d.materialId = scene.materialIds()[slot];
-            d.colorRgba8 = scene.colors()[slot];
-            d.splineData.cage = std::move(cage);
-            d.splineData.isSurfacePatch = true;
-            d.splineData.subdiv = 6;
-            const EntityId pid = scene.createEntityWithUndo(d, "Convert To SplinePatch");
-            scene.markCadDirty();
-            scene.selectSingle(pid);
-            return {true, "Converted mesh to SplinePatch", pid};
+            if (!scene.convertMeshEntityToSplinePatchInPlace(id, std::move(cage), *meshes, true)) {
+                return {false, "In-place SplinePatch conversion failed"};
+            }
+            JobSystem jobs(1);
+            scene.evaluateHierarchy(jobs);
+            return {true, formatCanonicalEntityJson(scene, meshes, id, false, nullptr), id};
         });
 
     bus.registerCommand(
@@ -2232,7 +2810,19 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             const f64 dist = readDouble(args, "distance", 200.0) * 0.001;
             const auto added = spline_edit::outlineSplineSelection(next.cage, segs, dist, inner);
             scene.setSplineData(id, next, true);
-            return {true, "{\"addedSegments\":" + std::to_string(added.size()) + "}", reqId};
+            std::ostringstream oss;
+            oss << "{\"addedSegments\":" << added.size()
+                << ",\"generated\":{\"segments\":[";
+            for (size_t i = 0; i < added.size(); ++i) {
+                if (i > 0) oss << ",";
+                const u32 si = added[i];
+                const std::string sk = (si < next.cage.segments.size() && !next.cage.segments[si].id.empty())
+                                           ? next.cage.segments[si].id
+                                           : ("e" + std::to_string(si));
+                oss << jsonEscapeStr(sk);
+            }
+            oss << "]},\"report\":{\"backend\":\"offset-analytic-cubic-r48\"}}";
+            return {true, oss.str(), reqId};
         });
 
     bus.registerCommand(
@@ -2263,6 +2853,9 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             const EntityId reqId = *CommandBus::getArg<EntityId>(args, "id");
             if (!reqId.isValid() || !scene.isAlive(reqId)) return {false, "Entity not alive"};
             const auto [resId, curSd] = resolveEditableSpline(reqId);
+            if (!curSd && scene.kinds()[scene.toDense(reqId)] == EntityKind::SplinePatch) {
+                return {false, "SplinePatch has multiple or non-editable sources; edit a specific source spline"};
+            }
             const EntityId id = resId.isValid() ? resId : reqId;
             const auto* dStr = CommandBus::getArg<std::string>(args, "data");
             if (!dStr || dStr->empty()) return {false, "data is required"};

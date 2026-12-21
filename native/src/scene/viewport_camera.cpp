@@ -387,9 +387,9 @@ std::array<f64, 27> ViewportCamera::toWebHashCameraArray(f64 sceneToMmScale,
         static_cast<f64>(std::min<u8>(activeView, 3u)),
         singleView ? 1.0 : 0.0,
         static_cast<f64>(s0),
-        3.0, // isoparms
-        3.0, // isoparms
-        3.0  // isoparms
+        4.0, // isoparms
+        4.0, // isoparms
+        4.0  // isoparms
     };
 }
 
@@ -446,6 +446,9 @@ bool ViewportCamera::fromHashCameraArray(std::span<const f64> vals,
                 std::abs(vals[3]) <= 1e-9 && std::abs(vals[4]) <= 1e-9 &&
                 std::abs(vals[11] - 3.2) <= 1e-6;
             if (isUnframedPlaceholder) {
+                yaw_   = vals[0] + kPiD;
+                pitch_ = vals[1];
+                recomputePose();
                 if (vals.size() >= 23) {
                     if (vals[14] > 1e-6) orthoHalfHeight_ = std::clamp(vals[14] * mmToSceneScale, 1e-4, 5e5);
                     if (outActiveView) *outActiveView = static_cast<u8>(std::clamp<i64>(std::llround(vals[21]), 0, 3));

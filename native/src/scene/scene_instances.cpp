@@ -58,6 +58,10 @@ void SceneStore::collectSubtreeMeshes(EntityId root,
             occ.isSymmetryOccurrence = fromSymmetry;
             out.push_back(occ);
             if (k == EntityKind::Boolean || k == EntityKind::Unite) continue; // Consumes operand children!
+        } else if (k == EntityKind::Boolean && (flags_[slot] & kEntityEnabled) != 0) {
+            if (const auto* br = booleanEvalReport(root); br && br->evaluated && br->empty) {
+                continue; // Clean empty Boolean consumes its operand children without leaking them!
+            }
         } else if (k == EntityKind::Instance || k == EntityKind::Symmetry || k == EntityKind::Cloner) {
             std::vector<EvaluatedOccurrence> nested;
             if (!path) {

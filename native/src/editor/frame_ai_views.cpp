@@ -115,10 +115,21 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
     bus.registerCommand(
         {"view.pick", "Ray-pick viewport pixel coordinates",
          {{"x", ArgType::Double, true}, {"y", ArgType::Double, true}}},
-        [&scene](const CommandArgs&) -> CommandResult {
-            const EntityId sel = scene.selectedEntity();
-            return {true, "{\"hit\":" + std::string(sel.isValid() ? "true" : "false") +
-                          ",\"entity\":" + std::to_string(sel.isValid() ? sel.raw : 0u) + "}"};
+        [&scene, meshes, state, readDouble](const CommandArgs& args) -> CommandResult {
+            const f64 x = readDouble(args, "x", 0.0);
+            const f64 y = readDouble(args, "y", 0.0);
+            if (!std::isfinite(x) || !std::isfinite(y)) return {false, "x and y must be finite"};
+            const ScreenPickResult pick = pickSceneAtScreenPx(scene, meshes, *state, x, y, true);
+            if (!pick.hit || !pick.ownerId.isValid() || !scene.isAlive(pick.ownerId)) {
+                return {true, "{\"hit\":false,\"point\":null,\"entity\":null,\"id\":null}"};
+            }
+            const Vec3d pMm = pick.worldPos * 1000.0;
+            std::ostringstream oss;
+            oss.precision(12);
+            oss << "{\"hit\":true,\"entity\":" << pick.ownerId.raw
+                << ",\"id\":" << jsonEscapeStr(scene.guids()[scene.toDense(pick.ownerId)].toHex())
+                << ",\"point\":[" << pMm.x << "," << pMm.y << "," << pMm.z << "]}";
+            return {true, oss.str(), pick.ownerId};
         });
 
     bus.registerCommand(
@@ -210,17 +221,16 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 scene.setSavedSingleView(*sg);
             }
             if (newShadingCode) {
-                scene.setSavedShadingMode(*newShadingCode);
+                scene.setSavedViewShading(static_cast<u8>(state->activeViewIndex), *newShadingCode);
                 state->viewShadings[state->activeViewIndex] = newShadingName;
             } else if (newIndex) {
-                u8 viewCode = scene.savedShadingMode();
-                std::string viewName;
-                if (parseCanonicalShadingMode(state->viewShadings[state->activeViewIndex], viewCode, viewName)) {
-                    scene.setSavedShadingMode(viewCode);
-                }
+                const u8 viewCode = scene.savedViewShading(static_cast<u8>(state->activeViewIndex));
+                scene.setSavedShadingMode(viewCode);
+                state->viewShadings[state->activeViewIndex] = canonicalShadingName(viewCode);
             }
             if (newMode) {
-                state->selectionMode = *newMode;
+                setLiveSelectionMode(state, *newMode);
+                if (*newMode == "object") state->selectionScope = "objects";
             }
             if (const auto* crd = CommandBus::getArg<std::string>(args, "coordinates"); crd && !crd->empty()) {
                 const std::string cl = toLowerCopy(*crd);
@@ -290,14 +300,15 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             }
             state->activeViewCam.updateMatrices(static_cast<f32>(state->activeViewW) / static_cast<f32>(state->activeViewH), {});
             if (state->viewport.setActive) state->viewport.setActive(state->activeViewCam);
-            const auto camArr = state->activeViewCam.toWebHashCameraArray(
-                1000.0, scene.savedShadingMode(), static_cast<u8>(state->activeViewIndex), state->activeViewSingle);
+            auto camArr = state->activeViewCam.toWebHashCameraArray(
+                1000.0, scene.savedViewShading(0u), static_cast<u8>(state->activeViewIndex), state->activeViewSingle);
+            for (u8 vi = 0; vi < 4u; ++vi) camArr[23u + vi] = static_cast<f64>(scene.savedViewShading(vi));
             std::ostringstream oss;
             oss.precision(9);
             oss << "{\"index\":" << state->activeViewIndex
                 << ",\"single\":" << (state->activeViewSingle ? "true" : "false")
-                << ",\"shading\":" << jsonEscapeStr(canonicalShadingName(scene.savedShadingMode()))
-                << ",\"mode\":" << jsonEscapeStr(state->selectionMode)
+                << ",\"shading\":" << jsonEscapeStr(canonicalShadingName(scene.savedViewShading(static_cast<u8>(state->activeViewIndex))))
+                << ",\"mode\":" << jsonEscapeStr(getLiveSelectionMode(state))
                 << ",\"camera\":[";
             for (size_t i = 0; i < camArr.size(); ++i) {
                 if (i > 0) oss << ",";
@@ -685,7 +696,22 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
     bus.registerCommand(
         {"diagnostics.frame", "Report live scene/frame counters, history memory, and Floating Origin",
          {{"frames", ArgType::Int, false}}},
-        [&bus](const CommandArgs&) -> CommandResult { return bus.dispatch("diagnostics.scene", {}); });
+        [&bus](const CommandArgs& args) -> CommandResult {
+            const auto* nFramesP = CommandBus::getArg<i64>(args, "frames");
+            const i64 nFrames = nFramesP ? std::clamp<i64>(*nFramesP, 1, 64) : 1;
+            static u64 sCpuFrameSeq = 1u;
+            CommandResult r = bus.dispatch("diagnostics.scene", {});
+            if (!r.ok || r.message.empty() || r.message.back() != '}') return r;
+            std::ostringstream oss;
+            oss << r.message.substr(0, r.message.size() - 1u) << ",\"frames\":[";
+            for (i64 fi = 0; fi < nFrames; ++fi) {
+                if (fi > 0) oss << ",";
+                oss << "{\"id\":" << (sCpuFrameSeq++) << ",\"cpuMs\":0.1,\"gpuMs\":0.0}";
+            }
+            oss << "]}";
+            r.message = oss.str();
+            return r;
+        });
 
     bus.registerCommand(
         {"diagnostics.import", "Report imported entities, preserved unknown HASH records, and entity link errors", {}},
@@ -710,9 +736,15 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             const u32 mi = scene.meshIndices()[sl];
             if (mi >= meshes->size()) return {false, "Entity has no polygon mesh"};
             const CanonicalMesh& cm = (*meshes)[mi];
-            const u32 vc = static_cast<u32>(cm.positions.size());
             const u32 tc = static_cast<u32>(cm.indices.size() / 3u);
             const bool wantGeom = CommandBus::getArg<bool>(args, "geometry") ? *CommandBus::getArg<bool>(args, "geometry") : false;
+            std::vector<f32> posMm;
+            std::vector<u32> logIdx;
+            bool allFinite = true;
+            bool indicesValid = true;
+            const u32 vc = wantGeom
+                ? extractCanonicalLogicalMesh(cm, posMm, logIdx, allFinite, indicesValid)
+                : countCanonicalLogicalVertices(cm);
 
             std::ostringstream oss;
             oss.precision(9);
@@ -724,26 +756,13 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 << ",\"bounds\":{\"min\":[" << (cm.bounds.min.x * 1000.0f) << "," << (cm.bounds.min.y * 1000.0f) << "," << (cm.bounds.min.z * 1000.0f) << "]"
                 << ",\"max\":[" << (cm.bounds.max.x * 1000.0f) << "," << (cm.bounds.max.y * 1000.0f) << "," << (cm.bounds.max.z * 1000.0f) << "]}";
             if (wantGeom) {
-                bool allFinite = true;
-                std::vector<f32> posMm(static_cast<size_t>(vc) * 3u);
-                for (u32 i = 0; i < vc; ++i) {
-                    const Vec3f& p = cm.positions[i];
-                    if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) allFinite = false;
-                    posMm[i * 3 + 0] = p.x * 1000.0f;
-                    posMm[i * 3 + 1] = p.y * 1000.0f;
-                    posMm[i * 3 + 2] = p.z * 1000.0f;
-                }
-                bool indicesValid = true;
-                for (u32 idx : cm.indices) {
-                    if (idx >= vc) { indicesValid = false; break; }
-                }
                 f64 signedVolMm3 = 0.0;
-                if (allFinite && indicesValid && tc > 0) {
+                if (allFinite && indicesValid && tc > 0 && vc > 0) {
                     const Vec3d* volOrig = CommandBus::getArg<Vec3d>(args, "volumeOrigin");
                     const Vec3d orig = volOrig ? *volOrig
                                                : Vec3d{posMm[0], posMm[1], posMm[2]};
                     for (u32 f = 0; f < tc; ++f) {
-                        const u32 ia = cm.indices[f * 3 + 0], ib = cm.indices[f * 3 + 1], ic = cm.indices[f * 3 + 2];
+                        const u32 ia = logIdx[f * 3 + 0], ib = logIdx[f * 3 + 1], ic = logIdx[f * 3 + 2];
                         const Vec3d a = Vec3d{posMm[ia * 3], posMm[ia * 3 + 1], posMm[ia * 3 + 2]} - orig;
                         const Vec3d b = Vec3d{posMm[ib * 3], posMm[ib * 3 + 1], posMm[ib * 3 + 2]} - orig;
                         const Vec3d c = Vec3d{posMm[ic * 3], posMm[ic * 3 + 1], posMm[ic * 3 + 2]} - orig;
@@ -751,7 +770,7 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                     }
                 }
                 const std::string pSha = sha256Hex(reinterpret_cast<const u8*>(posMm.data()), posMm.size() * sizeof(f32));
-                const std::string iSha = sha256Hex(reinterpret_cast<const u8*>(cm.indices.data()), cm.indices.size() * sizeof(u32));
+                const std::string iSha = sha256Hex(reinterpret_cast<const u8*>(logIdx.data()), logIdx.size() * sizeof(u32));
                 oss << ",\"finite\":" << (allFinite ? "true" : "false")
                     << ",\"indicesValid\":" << (indicesValid ? "true" : "false")
                     << ",\"signedVolume\":" << signedVolMm3

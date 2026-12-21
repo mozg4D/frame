@@ -42,6 +42,12 @@ struct BooleanPart {
     u32                  baseMat = kInvalidU32;
 };
 
+struct BooleanEvalMeta {
+    bool trusted        = false;
+    bool empty          = false;
+    bool disjointBounds = false;
+};
+
 // Polygon CSG Boolean (BVH triangle intersections + finite-segment constrained triangulation,
 // winding classification and coplanar tie-breaking). Preserves UVs, cage edges and K.faces;
 // incomplete triangulation or newly introduced exact Float32 edge defects reject publication.
@@ -54,7 +60,8 @@ bool computeMeshBooleanParts(std::span<const BooleanPart> partsA,
                              std::span<const BooleanPart> partsB,
                              BooleanOp op,
                              CanonicalMesh& outMesh,
-                             JobSystem* jobs = nullptr);
+                             JobSystem* jobs = nullptr,
+                             BooleanEvalMeta* outMeta = nullptr);
 
 // Computes signed volume of a closed triangle mesh (positive for outward CCW winding).
 f64 computeSignedMeshVolume(const CanonicalMesh& mesh);
