@@ -3376,6 +3376,118 @@ async function main() {
             const dt5b2 = performance.now() - t5b2;
             results.push({ name: 'Phase 5b-2 STEP & glTF/GLB (all fixtures)', jsMs: dt5b2, wasmMs: dt5b2 });
         }
+
+        // =========================================================================
+        // 32. Phase 5c: Slang->WGSL Sync + Single-Source Expression, Animation,
+        //     Target Orientation & AuthorData Rules
+        // =========================================================================
+        {
+            const t5c = performance.now();
+            // Source hygiene: handwritten JS numeric parser removed, 7 Slang WGSL blocks present
+            assert.equal(HTML.includes('const NUMERIC_FUNCTIONS='), false, 'Superseded JS NUMERIC_FUNCTIONS still present in index.html');
+            const slangBlocks = HTML.match(/\/\/ BEGIN GENERATED SLANG WGSL \(/g) || [];
+            assert.equal(slangBlocks.length, 7, `Expected 7 generated Slang WGSL blocks in index.html, got ${slangBlocks.length}`);
+
+            const browserCore = await loadActualBrowserFrameWasmCore();
+            const statsBefore5c = browserCore.diagnostics().stats.pureAnimOps;
+
+            // 1. Finite numeric expression evaluator parity (loader vs browserCore)
+            const exprCases = [
+                ['2*(3+4)', 14], ['2^3^2', 512], ['-2^2', -4], ['2**-3', 0.125],
+                ['=sqrt(81)+abs(-1)', 10], ['min(3,2,1)', 1], ['clamp(7,0,4)', 4],
+                ['hypot(3,4)', 5], ['hypot()', 0], ['rad(180)', Math.PI], ['deg(pi)', 180],
+                ['12.5 + 3 * (4 - 1,5)', 20], ['=1,5', 1.5], ['+0,125e2', 12.5],
+                ['１２３', 123], ['−１２', -12], ['١٢٣', 123], ['۱۲۳', 123], ['−١٢+۳', -9],
+                ['1\u00a0+\u00a02', 3], ['1e-310', 1e-310], ['5e-324', Number.MIN_VALUE],
+            ];
+            for (const [src, want] of exprCases) {
+                const gl = loader.evalExpression(src);
+                const gb = browserCore.evalExpression(src);
+                assert.equal(gl, gb, `evalExpression loader vs browserCore (${src})`);
+                assert.equal(gl, want, `evalExpression(${src})`);
+            }
+            assert.ok(Object.is(loader.evalExpression('−0'), -0), 'evalExpression preserves -0');
+            assert.ok(Object.is(browserCore.evalExpression('−0'), -0), 'browserCore evalExpression preserves -0');
+            for (const bad of ['', ' ', '1/0', 'sqrt(-1)', 'ln(0)', '1\0+2', '1'.repeat(4097), ' '.repeat(65535) + '1', '('.repeat(129) + '1' + ')'.repeat(129)]) {
+                assert.equal(loader.evalExpression(bad), null, `evalExpression rejects ${bad.slice(0, 24)}`);
+                assert.equal(browserCore.evalExpression(bad), null, `browserCore evalExpression rejects ${bad.slice(0, 24)}`);
+            }
+
+            // 2. Animation Fritsch-Butland unequal-interval auto-slope, clamping, Bezier time & batch
+            const fbSlope = loader.animAutoSlope(0, 0, 10, 20, 50, 40);
+            assert.ok(Math.abs(fbSlope - (10 / 11)) < 1e-14, `Fritsch-Butland unequal slope ${fbSlope} vs ${10 / 11}`);
+            assert.equal(fbSlope, browserCore.animAutoSlope(0, 0, 10, 20, 50, 40), 'animAutoSlope bit-exact');
+            const animKeys = [
+                { frame: 0, value: 0, mode: 'soft', auto: true },
+                { frame: 10, value: 20, mode: 'soft', auto: true },
+                { frame: 50, value: 40, mode: 'soft', auto: true },
+            ];
+            const ctrl0 = loader.animSegmentControl(animKeys, 0);
+            const ctrl0b = browserCore.animSegmentControl(animKeys, 0);
+            assert.deepEqual(ctrl0, ctrl0b, 'animSegmentControl bit-exact');
+            assert.ok(Math.abs(ctrl0[5] - (20 - (10 / 11) * (10 / 3))) < 1e-12, 'segmentControl applies exact Fritsch-Butland handle');
+            const clampedKeys = [
+                { frame: 0, value: 0, mode: 'soft', auto: false, tout: 8, hout: 8 },
+                { frame: 10, value: 10, mode: 'soft', auto: false, tin: 8, hin: -8 },
+            ];
+            const cClamp = loader.animSegmentControl(clampedKeys, 0);
+            assert.ok(Math.abs((cClamp[2] - 0) - 5) < 1e-12 && Math.abs((10 - cClamp[4]) - 5) < 1e-12, 'segmentControl clamps overlapping handles proportionally');
+            const uMid = loader.animBezierTime(ctrl0[0], ctrl0[2], ctrl0[4], ctrl0[6], 5);
+            assert.equal(uMid, browserCore.animBezierTime(ctrl0[0], ctrl0[2], ctrl0[4], ctrl0[6], 5), 'animBezierTime bit-exact');
+            const xCheck = loader.animEvalCubic(ctrl0[0], ctrl0[2], ctrl0[4], ctrl0[6], uMid);
+            assert.ok(Math.abs(xCheck - 5) < 1e-11, `animBezierTime inverse residual=${Math.abs(xCheck - 5)}`);
+            const batchFrames = [0, 3, 5, 10, 22, 35, 50];
+            const batchL = loader.animSampleBatch(animKeys, 'number', -Infinity, Infinity, 0, batchFrames);
+            const batchB = browserCore.animSampleBatch(animKeys, 'number', -Infinity, Infinity, 0, batchFrames);
+            assertBitExact(batchL, batchB, 'animSampleBatch bit-exact');
+            assert.equal(batchL[0], 0); assert.equal(batchL[3], 20); assert.equal(batchL[6], 40);
+            // Overflow-safe 1e308 animation evaluation
+            const hugeKeys = [
+                { frame: -1e308, value: -1e308, mode: 'soft', auto: true },
+                { frame: 0, value: 0, mode: 'soft', auto: true },
+                { frame: 1e308, value: 1e308, mode: 'soft', auto: true },
+            ];
+            const hugeOut = loader.animSampleBatch(hugeKeys, 'number', -Infinity, Infinity, 0, [-5e307, 0, 5e307]);
+            assert.ok(Number.isFinite(hugeOut[0]) && hugeOut[1] === 0 && Number.isFinite(hugeOut[2]), '1e308 animation stays finite');
+
+            // 3. Target shortest-rotation + Camera horizon leveling
+            const shearedWorld = new Float64Array([1.5, 0.2, 0, 0,  0, 1.2, 0, 0,  0, 0, 0.8, 0,  10, 20, 30, 1]);
+            const localPivot = new Float64Array([1, 0, 0, 0,  0, 1, 0, 0,  0, 0, 1, 0,  5, 0, 0, 1]);
+            const goal = [110, 120, 80];
+            const aimedL = loader.orientTargetWorldFrame(shearedWorld, localPivot, goal, false);
+            const aimedB = browserCore.orientTargetWorldFrame(shearedWorld, localPivot, goal, false);
+            assertBitExact(aimedL, aimedB, 'orientTargetWorldFrame bit-exact');
+            const camL = loader.orientTargetWorldFrame(
+                new Float64Array([1, 0, 0, 0,  0, 1, 0, 0,  0, 0, 1, 0,  0, 0, 0, 1]),
+                null, [30, 40, 50], true
+            );
+            assert.ok(Math.abs(camL[9]) < 1e-12, `Camera horizon leveling Z.y=${camL[9]}`);
+
+            // 4. AuthorData / FrameFields validation & CAS rules
+            assert.equal(loader.authorValidateText('forbidden', '__proto__'), true);
+            assert.equal(loader.authorValidateText('forbidden', 'normalKey'), false);
+            assert.equal(loader.authorValidateText('hex32', 'a'.repeat(32)), true);
+            assert.equal(loader.authorValidateText('hex32', 'A'.repeat(32)), false);
+            assert.equal(loader.authorValidateText('owner', 'scene'), true);
+            assert.equal(loader.authorValidateText('owner', '0123456789abcdef0123456789abcdef'), true);
+            assert.equal(loader.authorValidateText('field', 'param:size x'), true);
+            assert.equal(loader.authorValidateText('field', '__proto__'), false);
+            assert.equal(loader.authorValidateCasEnvelope(1, 1, 5, 5, 10, 20), 0);
+            assert.equal(loader.authorValidateCasEnvelope(1, 2, 5, 5, 10, 20), 1);
+            assert.equal(loader.authorValidateCasEnvelope(1, 1, 5, 4, 10, 20), 2);
+            assert.equal(loader.authorValidateCasEnvelope(1, 1, 5, 5, 513, 0), 6);
+            assert.equal(loader.authorValidateCasEnvelope(1, 1, 5, 5, 0, 4097), 7);
+            assert.equal(loader.authorValidateCasRecordStep(true, false, false, 0, 0), 0);
+            assert.equal(loader.authorValidateCasRecordStep(true, false, false, 0, 1), 4);
+            assert.equal(loader.authorValidateCasRecordStep(false, true, false, 0, 1), 3);
+            assert.equal(loader.authorValidateCasRecordStep(false, false, true, 3, 3), 0);
+            assert.equal(loader.authorValidateCasRecordStep(false, false, false, 3, 4), 0);
+            assert.equal(loader.authorValidateCasRecordStep(false, false, false, 3, 6), 5);
+
+            assert.ok(browserCore.diagnostics().stats.pureAnimOps > statsBefore5c, 'pureAnimOps stat incremented');
+            const dt5c = performance.now() - t5c;
+            results.push({ name: 'Phase 5c Core Anim/Expr/Target/Auth', jsMs: dt5c, wasmMs: dt5c });
+        }
         const runAllOnce = () => {
             core.buildChildPairBLAS(box.positions, [packed], [box.indices], [0], [box.indices.length]);
             core.buildTLAS(Float32Array.of(0, 1), Float32Array.of(0, 1), Float32Array.of(0, 1), Float32Array.of(1, 2), Float32Array.of(1, 2), Float32Array.of(1, 2), 2);
@@ -3499,6 +3611,17 @@ async function main() {
                 core.parseDxf(memDxfBuf);
                 core.parseStep(memStepBuf);
                 core.decodeGltf(memGltfBuf, null, { units: 1000 });
+                core.evalExpression('=sqrt(81)+2^3^2-１２');
+                core.animAutoSlope(0, 0, 10, 20, 50, 40);
+                core.animSampleBatch([
+                    { frame: 0, value: 0, mode: 'soft', auto: true },
+                    { frame: 10, value: 20, mode: 'soft', auto: true },
+                    { frame: 50, value: 40, mode: 'soft', auto: true },
+                ], 'number', -Infinity, Infinity, 0, [0, 5, 10, 25, 50]);
+                core.orientTargetWorldFrame(memAffMat, null, [100, 50, -25], true);
+                core.authorValidateText('owner', 'scene');
+                core.authorValidateCasEnvelope(1, 1, 2, 2, 4, 8);
+                core.authorValidateCasRecordStep(false, false, false, 2, 3);
             }
         };
         for (let i = 0; i < 5; i++) runAllOnce();

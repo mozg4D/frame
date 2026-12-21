@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/pure_math.hpp"
 #include "core/types.hpp"
 
 #include <algorithm>
@@ -304,8 +305,8 @@ struct AuthorEnvelope {
 
 class AuthorDataStore {
 public:
-    static constexpr size_t kMaxRecordsPerOwner = 512;
-    static constexpr size_t kMaxRetiredPerOwner = 4096;
+    static constexpr size_t kMaxRecordsPerOwner = author_rules::kMaxRecordsPerOwner;
+    static constexpr size_t kMaxRetiredPerOwner = author_rules::kMaxRetiredPerOwner;
 
     void clear() {
         envelopes_.clear();
@@ -325,7 +326,7 @@ public:
     }
 
     bool replace(Guid128 ownerGuid, AuthorRecord rec, u64 expectedRevision = 0, std::string* outError = nullptr) {
-        if (rec.id.empty() || rec.id.size() > 128) {
+        if (!author_rules::isValidAuthorRecordId(rec.id, false)) {
             if (outError) *outError = "Invalid authorData record id";
             return false;
         }

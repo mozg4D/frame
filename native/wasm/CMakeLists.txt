@@ -331,6 +331,15 @@ set(CORE_IO_EXPORTS
     _frame_wasm_parse_dxf
     _frame_wasm_parse_step
     _frame_wasm_decode_gltf
+    _frame_wasm_eval_expr
+    _frame_wasm_target_orient
+    _frame_wasm_anim_auto_slope
+    _frame_wasm_anim_segment_control
+    _frame_wasm_anim_bezier_time
+    _frame_wasm_anim_eval_cubic
+    _frame_wasm_anim_sample_batch
+    _frame_wasm_author_validate_text
+    _frame_wasm_author_validate_cas
 )
 add_executable(frame_core_io_wasm
     wasm_geometry_api.cpp
@@ -339,8 +348,9 @@ add_executable(frame_core_io_wasm
     wasm_boolean_api.cpp
     wasm_morph_api.cpp
     wasm_file_io_api.cpp
+    wasm_pure_anim_api.cpp
 )
-set_source_files_properties(wasm_web_accel_api.cpp wasm_boolean_api.cpp wasm_morph_api.cpp wasm_file_io_api.cpp PROPERTIES COMPILE_OPTIONS "-O3")
+set_source_files_properties(wasm_web_accel_api.cpp wasm_boolean_api.cpp wasm_morph_api.cpp wasm_file_io_api.cpp wasm_pure_anim_api.cpp PROPERTIES COMPILE_OPTIONS "-O3")
 target_include_directories(frame_core_io_wasm PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(frame_core_io_wasm PRIVATE frame_io)
 frame_configure_standalone_wasm(frame_core_io_wasm "${CORE_IO_EXPORTS}")

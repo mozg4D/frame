@@ -1,0 +1,72 @@
+#pragma once
+
+#include "core/math.hpp"
+#include "core/types.hpp"
+
+#include <cstddef>
+#include <span>
+#include <string_view>
+
+namespace frame {
+
+// Single-source finite numeric expression evaluator shared by Frame.exe UI/AI and PWA via WASM.
+// Supports Unicode digits (Fullwidth, Arabic-Indic, Eastern Arabic/Persian), Unicode minus/dashes,
+// pi/e/tau/phi, leading '=', scalar decimal comma, right-associative ^/**, %, nesting cap (128),
+// raw length cap (4096 bytes/chars before trimming), and 26 standard math functions.
+bool parseFiniteExpression(std::string_view input, f64& outValue);
+
+// Scale-relative computed-zero display tolerance (16 * DBL_EPSILON * max finite |value|).
+f64 numericRoundoffTolerance(std::span<const f64> values);
+
+// Unified Target shortest-rotation (+X aims at goal about world pivot, preserving stretch/shear)
+// and Camera horizon leveling (preserves world pivot and aimed +X direction).
+Mat4d orientTargetWorldFrame(const Mat4d& world,
+                             const Mat4d& localPivot,
+                             bool hasGoal,
+                             Vec3d goal,
+                             bool isCamera);
+
+// Canonical AuthorData / FrameFields validation & CAS rules shared by AuthorDataStore and index.html.
+namespace author_rules {
+
+inline constexpr size_t kMaxRecordsPerOwner  = 512;
+inline constexpr size_t kMaxRetiredPerOwner  = 4096;
+inline constexpr size_t kMaxNameLength       = 256;
+inline constexpr size_t kMaxFieldNameLength  = 128;
+inline constexpr size_t kMaxRecordIdLength   = 128;
+inline constexpr size_t kMaxPayloadBytes     = 1048576;
+
+enum class CasStatus : u32 {
+    Ok                   = 0,
+    EpochConflict        = 1,
+    EnvelopeRevConflict  = 2,
+    RetiredIdConflict    = 3,
+    NewRecordRevNonZero  = 4,
+    RecordRevStepInvalid = 5,
+    RecordLimitExceeded  = 6,
+    RetiredLimitExceeded = 7,
+};
+
+bool isForbiddenPropertyKey(std::string_view key);
+bool isValidHex32(std::string_view id);
+bool isValidAuthorRecordId(std::string_view id, bool strictHex32 = false);
+bool isValidOwnerRef(std::string_view owner);
+bool isValidFieldName(std::string_view field);
+bool isValidObjectName(std::string_view name);
+
+CasStatus validateCasEnvelope(u64 currentEpoch,
+                              u64 expectedEpoch,
+                              u64 currentEnvRev,
+                              u64 expectedEnvRev,
+                              size_t activeCountAfter,
+                              size_t retiredCountAfter);
+
+CasStatus validateCasRecordStep(bool isNew,
+                                bool isRetired,
+                                bool sameContent,
+                                u64 prevRecordRev,
+                                u64 nextRecordRev);
+
+} // namespace author_rules
+
+} // namespace frame

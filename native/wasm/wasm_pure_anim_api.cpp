@@ -1,0 +1,186 @@
+#include "core/pure_math.hpp"
+#include "scene/animation_eval.hpp"
+
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <string_view>
+
+#ifdef __EMSCRIPTEN__
+#include <emscripten/emscripten.h>
+#include <emscripten/heap.h>
+#define FRAME_WASM_EXPORT extern "C" EMSCRIPTEN_KEEPALIVE
+#else
+#define FRAME_WASM_EXPORT extern "C"
+#endif
+
+namespace {
+
+bool readableRange(const void* ptr, size_t count, size_t width, size_t alignment = 1u) {
+    if (!ptr) return count == 0u;
+    if (count > std::numeric_limits<size_t>::max() / width) return false;
+    const uintptr_t start = reinterpret_cast<uintptr_t>(ptr);
+    const size_t bytes = count * width;
+    if (alignment > 1u && (start % alignment) != 0u) return false;
+#ifdef __EMSCRIPTEN__
+    const size_t heapSize = emscripten_get_heap_size();
+    return start <= heapSize && bytes <= heapSize - start;
+#else
+    return bytes <= UINTPTR_MAX - start;
+#endif
+}
+
+bool writableRange(void* ptr, size_t count, size_t width, size_t alignment = 1u) {
+    return readableRange(ptr, count, width, alignment);
+}
+
+bool toSafeU64(double v, frame::u64& out) {
+    if (!std::isfinite(v) || v < 0.0 || v > 9007199254740991.0) return false;
+    if (std::floor(v) != v) return false;
+    out = static_cast<frame::u64>(v);
+    return true;
+}
+
+} // namespace
+
+// =============================================================================
+// Phase 5c-2: Single-Source Pure Math, Target Orientation, Animation & AuthorData
+// =============================================================================
+
+FRAME_WASM_EXPORT int32_t frame_wasm_eval_expr(const char* ptr, uint32_t len, double* outVal) {
+    if (!writableRange(outVal, 1u, sizeof(double), alignof(double))) return 0;
+    if (len > 0u && !readableRange(ptr, len, 1u, 1u)) return 0;
+    const std::string_view sv(ptr ? ptr : "", len);
+    frame::f64 val = 0.0;
+    if (!frame::parseFiniteExpression(sv, val)) return 0;
+    *outVal = val;
+    return 1;
+}
+
+FRAME_WASM_EXPORT int32_t frame_wasm_target_orient(const double* world16,
+                                                   const double* pivot16,
+                                                   int32_t hasGoal,
+                                                   double gx,
+                                                   double gy,
+                                                   double gz,
+                                                   int32_t isCamera,
+                                                   double* out16) {
+    if (!world16 || !out16) return 0;
+    if (!readableRange(world16, 16u, sizeof(double), alignof(double))) return 0;
+    if (pivot16 && !readableRange(pivot16, 16u, sizeof(double), alignof(double))) return 0;
+    if (!writableRange(out16, 16u, sizeof(double), alignof(double))) return 0;
+
+    frame::Mat4d world = frame::Mat4d::identity();
+    std::memcpy(world.m, world16, 16u * sizeof(double));
+    frame::Mat4d pivot = frame::Mat4d::identity();
+    if (pivot16) std::memcpy(pivot.m, pivot16, 16u * sizeof(double));
+
+    const frame::Mat4d res = frame::orientTargetWorldFrame(
+        world, pivot, hasGoal != 0, frame::Vec3d{gx, gy, gz}, isCamera != 0);
+    std::memcpy(out16, res.m, 16u * sizeof(double));
+    return 1;
+}
+
+FRAME_WASM_EXPORT double frame_wasm_anim_auto_slope(double fPrev,
+                                                    double vPrev,
+                                                    double fCur,
+                                                    double vCur,
+                                                    double fNext,
+                                                    double vNext) {
+    return frame::anim::autoSlopeFritschButland(fPrev, vPrev, fCur, vCur, fNext, vNext);
+}
+
+FRAME_WASM_EXPORT int32_t frame_wasm_anim_segment_control(const void* keysPtr,
+                                                          uint32_t keyCount,
+                                                          uint32_t segIdx,
+                                                          double* out8) {
+    if (!keysPtr || !out8 || keyCount < 2u || segIdx + 1u >= keyCount) return 0;
+    if (!readableRange(keysPtr, keyCount, sizeof(frame::anim::AxisKey), alignof(frame::anim::AxisKey))) return 0;
+    if (!writableRange(out8, 8u, sizeof(double), alignof(double))) return 0;
+    const auto* keys = reinterpret_cast<const frame::anim::AxisKey*>(keysPtr);
+    return frame::anim::segmentControl(keys, keyCount, segIdx, out8) ? 1 : 0;
+}
+
+FRAME_WASM_EXPORT double frame_wasm_anim_bezier_time(double x0,
+                                                     double x1,
+                                                     double x2,
+                                                     double x3,
+                                                     double targetF) {
+    return frame::anim::solveBezierTime(x0, x1, x2, x3, targetF);
+}
+
+FRAME_WASM_EXPORT double frame_wasm_anim_eval_cubic(double y0,
+                                                    double y1,
+                                                    double y2,
+                                                    double y3,
+                                                    double u) {
+    return frame::anim::evalCubicScalar(y0, y1, y2, y3, u);
+}
+
+FRAME_WASM_EXPORT int32_t frame_wasm_anim_sample_batch(const void* keysPtr,
+                                                       uint32_t keyCount,
+                                                       uint32_t kind,
+                                                       double minVal,
+                                                       double maxVal,
+                                                       double baseVal,
+                                                       const double* framesPtr,
+                                                       uint32_t frameCount,
+                                                       double* outPtr) {
+    if (keyCount > 0u && !readableRange(keysPtr, keyCount, sizeof(frame::anim::AxisKey), alignof(frame::anim::AxisKey))) {
+        return 0;
+    }
+    if (frameCount > 0u && (!readableRange(framesPtr, frameCount, sizeof(double), alignof(double)) ||
+                            !writableRange(outPtr, frameCount, sizeof(double), alignof(double)))) {
+        return 0;
+    }
+    const auto* keys = keyCount > 0u ? reinterpret_cast<const frame::anim::AxisKey*>(keysPtr) : nullptr;
+    const auto tk = (kind == 1u) ? frame::anim::TrackKind::Integer
+                  : (kind == 2u) ? frame::anim::TrackKind::Discrete
+                                 : frame::anim::TrackKind::Number;
+    frame::anim::evalTrackAxisBatch(keys, keyCount, tk, minVal, maxVal, baseVal, framesPtr, frameCount, outPtr);
+    return 1;
+}
+
+FRAME_WASM_EXPORT int32_t frame_wasm_author_validate_text(uint32_t kind, const char* ptr, uint32_t len) {
+    if (len > 0u && !readableRange(ptr, len, 1u, 1u)) return -1;
+    const std::string_view sv(ptr ? ptr : "", len);
+    using namespace frame::author_rules;
+    switch (kind) {
+        case 0u: return isForbiddenPropertyKey(sv) ? 1 : 0;
+        case 1u: return isValidHex32(sv) ? 1 : 0;
+        case 2u: return isValidAuthorRecordId(sv, false) ? 1 : 0;
+        case 3u: return isValidAuthorRecordId(sv, true) ? 1 : 0;
+        case 4u: return isValidOwnerRef(sv) ? 1 : 0;
+        case 5u: return isValidFieldName(sv) ? 1 : 0;
+        case 6u: return isValidObjectName(sv) ? 1 : 0;
+        default: return -1;
+    }
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_author_validate_cas(uint32_t mode,
+                                                          double a,
+                                                          double b,
+                                                          double c,
+                                                          double d,
+                                                          uint32_t e,
+                                                          uint32_t f) {
+    using namespace frame::author_rules;
+    if (mode == 0u) {
+        frame::u64 curEp = 0, expEp = 0, curRev = 0, expRev = 0;
+        if (!toSafeU64(a, curEp) || !toSafeU64(b, expEp)) return static_cast<uint32_t>(CasStatus::EpochConflict);
+        if (!toSafeU64(c, curRev) || !toSafeU64(d, expRev)) return static_cast<uint32_t>(CasStatus::EnvelopeRevConflict);
+        return static_cast<uint32_t>(validateCasEnvelope(curEp, expEp, curRev, expRev, e, f));
+    }
+    if (mode == 1u) {
+        const bool isNew = (e & 1u) != 0u;
+        const bool isRetired = (e & 2u) != 0u;
+        const bool sameContent = (e & 4u) != 0u;
+        frame::u64 prevRev = 0, nextRev = 0;
+        if (!toSafeU64(a, prevRev) || !toSafeU64(b, nextRev)) {
+            return static_cast<uint32_t>(CasStatus::RecordRevStepInvalid);
+        }
+        return static_cast<uint32_t>(validateCasRecordStep(isNew, isRetired, sameContent, prevRev, nextRev));
+    }
+    return static_cast<uint32_t>(CasStatus::RecordRevStepInvalid);
+}

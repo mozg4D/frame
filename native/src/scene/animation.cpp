@@ -1,5 +1,6 @@
 #include "scene/animation.hpp"
 
+#include "scene/animation_eval.hpp"
 #include "scene/scene_store.hpp"
 
 #include <algorithm>
@@ -25,74 +26,18 @@ f64 segmentFraction(f64 first, f64 last, f64 frame) {
                       (last * scale - first * scale), 0.0, 1.0);
 }
 
-// Evaluates 1D value of 2D cubic Bezier (t(u), v(u)) at given target time `targetT` in [t0, t1]
-// Matches index.html frameSegmentControl + frameBezierTime!
+anim::KeyMode toAnimMode(InterpMode m) {
+    if (m == InterpMode::Step)   return anim::KeyMode::Step;
+    if (m == InterpMode::Linear) return anim::KeyMode::Hard;
+    return anim::KeyMode::Soft;
+}
+
+// Evaluates 1D value of 2D cubic Bezier via single-source frame::anim::evalCubicSegment.
 f64 evalCubicBezierSegment(const Keyframe& k0, const Keyframe& k1, f64 targetT) {
-    const f64 duration = k1.frame - k0.frame;
-    if (!(duration > 0.0)) return k0.value;
-    const f64 scale = std::isfinite(duration) ? 1.0 : 0.5;
-    const f64 dt = k1.frame * scale - k0.frame * scale;
-
-    const f64 da = (k0.interp == InterpMode::Linear) ? 0.0 : std::max(0.0, k0.outTangent.x) * scale;
-    const f64 db = (k1.interp == InterpMode::Linear) ? 0.0 : std::max(0.0, -k1.inTangent.x) * scale;
-    f64 ha = (k0.interp == InterpMode::Linear) ? 0.0 : k0.outTangent.y;
-    f64 hb = (k1.interp == InterpMode::Linear) ? 0.0 : k1.inTangent.y;
-    f64 x1, x2;
-    if (da > dt || db > dt - da) {
-        // Avoid overflowing da + db, and clip both components of each handle
-        // by the same factor so authored slopes survive time clamping.
-        const f64 largest = std::max(da, db);
-        const f64 sum = da / largest + db / largest;
-        const f64 sc = (dt / largest) / sum;
-        x1 = (da / largest) / sum;
-        x2 = 1.0 - (db / largest) / sum;
-        ha *= sc;
-        hb *= sc;
-    } else {
-        x1 = da / dt;
-        x2 = 1.0 - db / dt;
-    }
-
-    const f64 y0 = k0.value;
-    const f64 y1 = k0.value + ha;
-    const f64 y2 = k1.value + hb;
-    const f64 y3 = k1.value;
-
-    auto evalX = [&](f64 u) -> f64 {
-        const f64 m = 1.0 - u;
-        return 3.0*m*m*u*x1 + 3.0*m*u*u*x2 + u*u*u;
-    };
-    auto evalDX = [&](f64 u) -> f64 {
-        const f64 m = 1.0 - u;
-        return 3.0*m*m*x1 + 6.0*m*u*(x2 - x1) + 3.0*u*u*(1.0 - x2);
-    };
-
-    // Solve in the unit time interval: an absolute frame epsilon loses short
-    // curves, while evaluating absolute times loses precision far from zero.
-    const f64 target = segmentFraction(k0.frame, k1.frame, targetT);
-    f64 lo = 0.0, hi = 1.0;
-    if (target < 1e-8) {
-        // A stationary time endpoint can put the inverse many orders of
-        // magnitude below 1. For monotone controls x(u) >= u^3, so this tight
-        // upper bracket keeps the fixed iteration budget at the root's scale.
-        hi = std::min(1.0, std::cbrt(target) * (1.0 + 8.0 * std::numeric_limits<f64>::epsilon()));
-        if (evalX(hi) < target) hi = 1.0;
-    }
-    f64 u = target;
-    for (int iter = 0; iter < 64; ++iter) {
-        const f64 err = evalX(u) - target;
-        if (err == 0.0) break;
-        if (err < 0.0) lo = u;
-        else           hi = u;
-        const f64 dx = evalDX(u);
-        const f64 candidate = dx > 0.0 ? u - err / dx : lo;
-        const f64 next = (candidate > lo && candidate < hi) ? candidate : std::midpoint(lo, hi);
-        if (next == u) break;
-        u = next;
-    }
-
-    const f64 a = std::lerp(y0, y1, u), b = std::lerp(y1, y2, u), c = std::lerp(y2, y3, u);
-    return std::lerp(std::lerp(a, b, u), std::lerp(b, c, u), u);
+    return anim::evalCubicSegment(
+        k0.frame, k0.value, toAnimMode(k0.interp), k0.outTangent.x, k0.outTangent.y,
+        k1.frame, k1.value, toAnimMode(k1.interp), k1.inTangent.x,  k1.inTangent.y,
+        targetT);
 }
 
 struct PsrEval {
@@ -360,36 +305,15 @@ void AnimationTrack::recomputeAutoTangents() {
 
     for (size_t i = 0; i < n; ++i) {
         if (!keys[i].autoTangent) continue;
-        const f64 dtPrev = (i > 0) ? (keys[i].frame - keys[i - 1].frame) : 0.0;
-        const f64 dtNext = (i + 1 < n) ? (keys[i + 1].frame - keys[i].frame) : 0.0;
-
-        const f64 thirdPrev = std::isfinite(dtPrev) ? dtPrev / 3.0
-            : keys[i].frame / 3.0 - keys[i - 1].frame / 3.0;
-        const f64 thirdNext = std::isfinite(dtNext) ? dtNext / 3.0
-            : keys[i + 1].frame / 3.0 - keys[i].frame / 3.0;
-        keys[i].inTangent  = {-thirdPrev, 0.0};
-        keys[i].outTangent = { thirdNext, 0.0};
-        if (i > 0 && i + 1 < n && dtPrev > 0.0 && dtNext > 0.0) {
-            const f64 dvPrev = keys[i].value - keys[i - 1].value;
-            const f64 dvNext = keys[i + 1].value - keys[i].value;
-            // The same monotone harmonic slope, expressed as handle deltas:
-            // no absolute time cutoff, overflowing slopes or slope products.
-            if ((dvPrev > 0.0 && dvNext > 0.0) || (dvPrev < 0.0 && dvNext < 0.0)) {
-                const f64 valueScale = std::max(std::abs(dvPrev), std::abs(dvNext));
-                const bool overflow = !std::isfinite(dtPrev) || !std::isfinite(dtNext);
-                const f64 prev = overflow ? keys[i].frame * 0.5 - keys[i - 1].frame * 0.5 : dtPrev;
-                const f64 next = overflow ? keys[i + 1].frame * 0.5 - keys[i].frame * 0.5 : dtNext;
-                const f64 timeScale = std::max(prev, next);
-                const f64 a = std::abs(dvPrev) / valueScale;
-                const f64 b = std::abs(dvNext) / valueScale;
-                const f64 p = prev / timeScale, q = next / timeScale;
-                const f64 denominator = a * q + b * p;
-                if (denominator > 0.0) {
-                    keys[i].inTangent.y = -dvPrev * ((2.0 / 3.0) * (b * p / denominator));
-                    keys[i].outTangent.y = dvNext * ((2.0 / 3.0) * (a * q / denominator));
-                }
-            }
-        }
+        const bool hasPrev = (i > 0);
+        const bool hasNext = (i + 1 < n);
+        anim::autoTangentsFritschButland(
+            hasPrev ? keys[i - 1].frame : 0.0, hasPrev ? keys[i - 1].value : 0.0,
+            keys[i].frame, keys[i].value,
+            hasNext ? keys[i + 1].frame : 0.0, hasNext ? keys[i + 1].value : 0.0,
+            hasPrev, hasNext,
+            keys[i].inTangent.x, keys[i].inTangent.y,
+            keys[i].outTangent.x, keys[i].outTangent.y);
     }
 }
 

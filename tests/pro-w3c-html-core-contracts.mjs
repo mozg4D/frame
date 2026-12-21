@@ -47,7 +47,7 @@ function script(id) {
 }
 function load(code, globals = {}) {
   const context = vm.createContext({console, performance, TextEncoder, TextDecoder,
-    structuredClone, ...globals});
+    structuredClone, frameWasm, ...globals});
   vm.runInContext(code, context, {filename: 'index.html:w3c-extract', timeout: 2000});
   return context;
 }
