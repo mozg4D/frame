@@ -99,8 +99,7 @@ if (['all', 'cpu', 'native'].includes(scope)) {
   const env = {...process.env, FRAME_NATIVE_TESTS: nativeTests, FRAME_NATIVE_CORE_BRIDGE: nativeBridge};
   node('interop.hash', 'tests/web-sync-contract.mjs', [], {env, requires: 'native-build-provenance'});
   node('shared.native', 'tests/native-shared.mjs', [], {env, requires: 'native-build-provenance'});
-  stages.push({id: 'shared.native-legacy', command: process.execPath,
-    args: ['tests/native-shared.mjs', '--legacy-only', '--report=tests/results/native-legacy.json'], env, requires: 'native-build-provenance'});
+  // Legacy suite (suite.js/view-suite.js/features-suite.js) requires GPU pixels & Camera render, so it runs under hardware.native-api-legacy.
 }
 if (['all', 'hardware'].includes(scope)) {
   stages.push(process.platform === 'win32' && existsSync(hardwareTests)

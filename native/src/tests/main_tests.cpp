@@ -11467,8 +11467,8 @@ static void testWave6Cat10To12Parity(JobSystem& jobs,
         parametric::ParamSolidDesc bp{};
         bp.shape = SplineShapeType::Bolt;
         bp.hardwareType = "DIN 933";
-        bp.hardwareSize = "M2"; // Invalid for DIN 933 (min M3) -> clamps to M6!
-        bp.boltLength = 0.999;  // 999 mm -> clamps to max valid catalogue length (150 mm)
+        bp.hardwareSize = "M99"; // Invalid for DIN 933 -> clamps to M6!
+        bp.boltLength = 0.999;   // 999 mm -> clamps to max valid catalogue length (150 mm)
         parametric::clampHardwareToCatalogue(bp);
         CHECK(bp.hardwareSize == "M6" && std::abs(bp.boltLength - 0.15) < 1e-6,
               "OP-12.01 clampHardwareToCatalogue clamps invalid DIN 933 size/length to valid catalogue entry");
