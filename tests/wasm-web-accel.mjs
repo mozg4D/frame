@@ -2699,6 +2699,74 @@ async function main() {
             return { version: 2, approximation: { angle: 10 }, next: 10, vertices, segments, sequences, freeHandles: {} };
         })();
         const memPlanarSq = core.splinePrimitive('square', { 'side 1': 20, 'side 2': 20 }, false);
+        // =========================================================================
+        // 26. Phase 3a: Normal Map Kernel, Spline Line Cut, Bevel (Vertex+3D Edge),
+        //     Spline Outline Cage (2D+3D+Eviction), Surface Distribute & Recognition
+        // =========================================================================
+        {
+            const t0 = performance.now();
+            const geomScript = extractScript(HTML, 'frame-geometry-kernel');
+            assert.ok(geomScript.length < 4096, `frame-geometry-kernel must be thin WASM bridge (<4 KB, got ${geomScript.length} B)`);
+            const nmPresets = core.normalMapPresets();
+            assert.equal(Object.keys(nmPresets).length, 32, '32 built-in normal map presets');
+            assert.equal(nmPresets['tex-03'].mode, 2, 'tex-03 morphology/distance mode');
+            assert.equal(nmPresets['tex-22'].mode, 3, 'tex-22 bevel mode');
+            const img16 = new Uint8Array(16 * 16 * 4);
+            for (let i = 0; i < 256; i++) { img16[i * 4] = img16[i * 4 + 1] = img16[i * 4 + 2] = (i * 13) & 255; img16[i * 4 + 3] = 255; }
+            const nrm16 = core.generateNormalMap(img16, 16, 16, 1.0, 'textures/tex-01.png');
+            assert.equal(nrm16.byteLength, 16 * 16 * 4, 'generateNormalMap RGBA8 size');
+            assert.equal(nrm16[3], 255, 'generateNormalMap opaque alpha');
+
+            const sq = core.splinePrimitive('square', { 'side 1': 100, 'side 2': 100 }, false);
+            const proj = { frame: [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1], cx: 0, cy: 0, pixels: 1, ortho: true, near: 0.01, far: 100 };
+            const lcPlan = core.splineLineCut(sq, { projection: proj, line: [[0, -100], [0, 100]], planOnly: true });
+            assert.equal(lcPlan.hits.length, 2, 'splineLineCut planOnly 2 hits');
+            assert.equal(lcPlan.bridges.length, 1, 'splineLineCut planOnly 1 bridge');
+            const lcRes = core.splineLineCut(sq, { plan: lcPlan });
+            assert.equal(lcRes.changed, true, 'splineLineCut changed');
+            assert.equal(lcRes.vertices.length, 2, 'splineLineCut 2 new vertices');
+            assert.equal(lcRes.segments.length, 1, 'splineLineCut 1 new bridge segment');
+
+            const v0 = Object.keys(sq.vertices)[0];
+            const bevV = core.splineBevel({ data: sq, curve: true, size: 8, round: true, vertices: [v0] });
+            assert.equal(bevV.report.curve, true, 'vertex bevel report.curve');
+            assert.equal(Object.keys(bevV.data.vertices).length, 5, 'vertex bevel 4 -> 5 verts');
+            const cubeCage = core.paramSolidCage('cube', { 'size x': 40, 'size y': 40, 'size z': 40 }, false).data;
+            const bevE = core.splineBevel({ data: cubeCage, curve: false, size: 4, round: true });
+            assert.equal(bevE.data.version, 4, '3D edge bevel outputs v4 cage');
+            assert.ok(bevE.data.sourceCells?.length > 6, '3D edge bevel adds fillet/corner faces');
+
+            const helix = core.splinePrimitive('helix', { 'start diameter': 20, 'end diameter': 20, turns: 1, pitch: 10 }, false);
+            const hIds = Object.keys(helix.segments);
+            const hPrep = core.splineOutlinePrepare(helix, hIds, {}, true);
+            assert.equal(hPrep.mode, '3d', 'helix prepares 3D ribbon outline');
+            const hOut = core.splineOutlineApply(helix, hIds, { distance: 2, prepared: hPrep });
+            assert.ok(hOut.generated.segments.length > 0, '3D ribbon outline generates segments');
+            core.splineOutlineFree(hPrep);
+
+            // LRU eviction recovery for splineOutlinePrepare
+            const sqIds = Object.keys(sq.segments);
+            const ocHandles = [];
+            for (let i = 0; i < 18; i++) ocHandles.push(core.splineOutlinePrepare(sq, sqIds, {}, true));
+            const ocRec = core.splineOutlineApply(sq, sqIds, { distance: -5, prepared: ocHandles[0] });
+            assert.equal(ocRec.generated.segments.length, 4, 'evicted splineOutlinePrepare handle recovers transparently');
+            for (const h of ocHandles) core.splineOutlineFree(h);
+
+            const distPts = core.surfaceDistribute(box.positions, box.indices, 16, 42);
+            assert.equal(distPts.length, 16, 'surfaceDistribute count');
+            assert.ok(Math.abs(Math.hypot(...distPts[0].normal) - 1) < 1e-6, 'surfaceDistribute unit normal');
+
+            const recBox = core.surfaceRecognize(box.positions, box.indices, {});
+            assert.ok(recBox.data && Object.keys(recBox.data.vertices).length === 8 && Object.keys(recBox.data.segments).length === 12,
+                'surfaceRecognize cube -> 8 verts, 12 segments');
+            const wasmMs3a = performance.now() - t0;
+            results.push({ name: 'Phase 3a Geometry+Map Kernels', jsMs: wasmMs3a, wasmMs: wasmMs3a });
+        }
+
+        const memImg8 = new Uint8Array(8 * 8 * 4).fill(200);
+        const memCubeCage = core.paramSolidCage('cube', { 'size x': 20, 'size y': 20, 'size z': 20 }, false).data;
+        const memSqIds = Object.keys(memPlanarSq.segments);
+        const memProj = { frame: [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1], cx: 0, cy: 0, pixels: 1, ortho: true, near: 0.01, far: 100 };
         const runAllOnce = () => {
             core.buildChildPairBLAS(box.positions, [packed], [box.indices], [0], [box.indices.length]);
             core.buildTLAS(Float32Array.of(0, 1), Float32Array.of(0, 1), Float32Array.of(0, 1), Float32Array.of(1, 2), Float32Array.of(1, 2), Float32Array.of(1, 2), 2);
@@ -2771,6 +2839,17 @@ async function main() {
                 const uv = uk.begin_volume(8, 8, 8);
                 uk.volume_ingest_hermite(uv, 0, 0, 0);
                 uk.end_volume(uv);
+            }
+            {
+                core.generateNormalMap(memImg8, 8, 8, 1.0, 'tex-01');
+                core.splineLineCut(memPlanarSq, { projection: memProj, line: [[0, -20], [0, 20]] });
+                core.splineBevel({ data: memPlanarSq, curve: true, size: 2, round: true, vertices: [Object.keys(memPlanarSq.vertices)[0]] });
+                core.splineBevel({ data: memCubeCage, curve: false, size: 2, round: true });
+                const ocP = core.splineOutlinePrepare(memPlanarSq, memSqIds, {}, true);
+                core.splineOutlineApply(memPlanarSq, memSqIds, { distance: -2, prepared: ocP });
+                core.splineOutlineFree(ocP);
+                core.surfaceDistribute(box.positions, box.indices, 12, 7);
+                core.surfaceRecognize(box.positions, box.indices, {});
             }
         };
         for (let i = 0; i < 5; i++) runAllOnce();

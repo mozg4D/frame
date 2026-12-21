@@ -3,10 +3,15 @@
 #include "geometry/fast_patch_topology.hpp"
 #include "geometry/frame_parametric.hpp"
 #include "geometry/mesh_edit.hpp"
+#include "geometry/normal_map_kernel.hpp"
+#include "geometry/spline_bevel.hpp"
 #include "geometry/spline_generators.hpp"
+#include "geometry/spline_line_cut.hpp"
 #include "geometry/spline_outline.hpp"
+#include "geometry/spline_outline_cage.hpp"
 #include "geometry/spline_primitives.hpp"
 #include "geometry/spline_sampling.hpp"
+#include "geometry/surface_recognition.hpp"
 #include "io/mesh_io.hpp"
 #include "scene/morph_physics.hpp"
 #include "scene/cloner.hpp"
@@ -4949,4 +4954,731 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_affine_transform(const float* src,
     }
 #endif
     return 1u;
+}
+
+// =============================================================================
+// Phase 3a: Normal Map Kernel, Spline Line Cut, Bevel, Outline Cage, Surface Recognition
+// =============================================================================
+
+namespace {
+
+void writeCageCells(WireBufWriter& w,
+                    const frame::SplineCageData& c,
+                    const std::vector<std::array<std::string, 3>>* triVerts = nullptr) {
+    if (triVerts && !triVerts->empty()) {
+        w.u8v(2u);
+        w.u32v(static_cast<uint32_t>(triVerts->size()));
+        for (const auto& t : *triVerts) {
+            w.str(t[0]);
+            w.str(t[1]);
+            w.str(t[2]);
+        }
+        return;
+    }
+    if (!c.sourceCells.empty()) {
+        w.u8v(1u);
+        w.u32v(static_cast<uint32_t>(c.sourceCells.size()));
+        for (const auto& cell : c.sourceCells) {
+            w.u32v(static_cast<uint32_t>(cell.loops.size()));
+            for (const auto& lp : cell.loops) {
+                w.u32v(static_cast<uint32_t>(lp.size()));
+                for (const auto& ref : lp) {
+                    w.u32v(ref.edge);
+                    w.u8v(ref.reversed ? 1u : 0u);
+                }
+            }
+        }
+        return;
+    }
+    w.u8v(0u);
+}
+
+bool readCageCells(WireBufReader& r, frame::SplineCageData& c) {
+    uint8_t mode = 0u;
+    if (!r.u8v(mode)) return false;
+    c.sourceCells.clear();
+    if (mode == 0u) return true;
+    if (mode == 1u) {
+        uint32_t cellCount = 0u;
+        if (!r.u32v(cellCount) || cellCount > 2000000u) return false;
+        c.sourceCells.reserve(cellCount);
+        const uint32_t sCount = static_cast<uint32_t>(c.segments.size());
+        for (uint32_t ci = 0; ci < cellCount; ++ci) {
+            frame::SplineCell cell{};
+            uint32_t loopCount = 0u;
+            if (!r.u32v(loopCount) || loopCount > 100000u) return false;
+            cell.loops.resize(loopCount);
+            for (uint32_t li = 0; li < loopCount; ++li) {
+                uint32_t refCount = 0u;
+                if (!r.u32v(refCount) || refCount > 1000000u) return false;
+                cell.loops[li].resize(refCount);
+                for (uint32_t ri = 0; ri < refCount; ++ri) {
+                    uint32_t eIdx = 0u;
+                    uint8_t rev = 0u;
+                    if (!r.u32v(eIdx) || !r.u8v(rev) || eIdx >= sCount) return false;
+                    cell.loops[li][ri] = {eIdx, rev != 0u};
+                }
+            }
+            c.sourceCells.push_back(std::move(cell));
+        }
+        return true;
+    }
+    if (mode == 2u) {
+        uint32_t triCount = 0u;
+        if (!r.u32v(triCount) || triCount > 4000000u) return false;
+        std::string tmp;
+        for (uint32_t i = 0; i < triCount * 3u; ++i) {
+            if (!r.str(tmp)) return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+void writeOutlinePlane(WireBufWriter& w, const frame::spline_outline_cage::OutlinePlane& pl) {
+    w.f64v(pl.origin.x); w.f64v(pl.origin.y); w.f64v(pl.origin.z);
+    w.f64v(pl.normal.x); w.f64v(pl.normal.y); w.f64v(pl.normal.z);
+    w.f64v(pl.u.x);      w.f64v(pl.u.y);      w.f64v(pl.u.z);
+    w.f64v(pl.v.x);      w.f64v(pl.v.y);      w.f64v(pl.v.z);
+    w.f64v(pl.maxError);
+    w.f64v(pl.tolerance);
+    uint8_t pfl = 0u;
+    if (pl.planar) pfl |= 1u;
+    if (pl.collinear) pfl |= 2u;
+    if (pl.hasScale) pfl |= 4u;
+    w.u8v(pfl);
+    if (pl.hasScale) w.f64v(pl.scale);
+}
+
+void writeOutlineAnalysis(WireBufWriter& w, const frame::spline_outline_cage::OutlineAnalysis& a) {
+    w.u8v(a.ok ? 1u : 0u);
+    w.str(a.reason);
+    w.u32v(static_cast<uint32_t>(a.chains.size()));
+    for (const auto& ch : a.chains) {
+        w.u8v(ch.closed ? 1u : 0u);
+        w.u32v(static_cast<uint32_t>(ch.edges.size()));
+        for (const auto& e : ch.edges) {
+            w.str(e.id);
+            w.u8v(e.reversed ? 1u : 0u);
+        }
+        w.u32v(static_cast<uint32_t>(ch.vertices.size()));
+        for (const auto& vid : ch.vertices) w.str(vid);
+    }
+    w.u8v(a.hasPlane ? 1u : 0u);
+    if (a.hasPlane) writeOutlinePlane(w, a.plane);
+}
+
+struct SplineOutlineCageSlot {
+    uint32_t handle = 0u;
+    size_t   bytes  = 0u;
+    std::unique_ptr<frame::spline_outline_cage::PreparedSplineOutline> prepared;
+};
+
+constexpr size_t kMaxSplineOutlineCageEntries = 16u;
+constexpr size_t kMaxSplineOutlineCageBytes   = 32u * 1024u * 1024u;
+std::vector<SplineOutlineCageSlot> gSplineOutlines;
+size_t   gSplineOutlineBytes      = 0u;
+uint32_t gNextSplineOutlineHandle = 1u;
+
+size_t estimateSplineOutlineBytes(const frame::spline_outline_cage::PreparedSplineOutline& p) {
+    size_t b = sizeof(p);
+    if (!p.is3D) {
+        b += estimateOutlineBytes(p.prepared2D);
+    } else {
+        for (const auto& c : p.chains3D) {
+            b += sizeof(c) + c.vertices.size() * 24u;
+            for (const auto& pc : c.pieces) {
+                b += sizeof(pc) + pc.frames.size() * sizeof(frame::spline_outline_cage::Frame3D);
+            }
+        }
+    }
+    return b;
+}
+
+} // namespace
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_normal_map_presets_json() {
+    setLastError("");
+    const std::string json = frame::normal_map::presetsJson();
+    std::vector<uint8_t> bytes(json.begin(), json.end());
+    return storeBytesResult(std::move(bytes));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_normal_map_generate(
+    const uint8_t* rgbaPtr, uint32_t width, uint32_t height,
+    float strength, const char* pathPtr, uint32_t pathLen) {
+    setLastError("");
+    if (!rgbaPtr || width == 0u || height == 0u ||
+        width > 8192u || height > 8192u ||
+        !readableRange(rgbaPtr, static_cast<size_t>(width) * height * 4u, 1u, 1u)) {
+        setLastError("Invalid normal map input image");
+        return 0u;
+    }
+    if (pathLen > 0u && (!pathPtr || !readableRange(pathPtr, pathLen, 1u, 1u))) {
+        setLastError("Invalid normal map path hint");
+        return 0u;
+    }
+    std::string_view hint = (pathPtr && pathLen > 0u) ? std::string_view(pathPtr, pathLen) : std::string_view{};
+    std::vector<uint8_t> out;
+    if (!frame::normal_map::generateDerivedNormalMapRgba8(
+            std::span<const uint8_t>(rgbaPtr, static_cast<size_t>(width) * height * 4u),
+            width, height, out, strength, hint) || out.empty()) {
+        setLastError("Normal map generation failed");
+        return 0u;
+    }
+    return storeBytesResult(std::move(out));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_spline_line_cut(const uint8_t* inPtr, uint32_t inLen) {
+    setLastError("");
+    if (!inPtr || !readableRange(inPtr, inLen, 1u, 1u)) {
+        setLastError("Invalid spline line cut input buffer");
+        return 0u;
+    }
+    WireBufReader r{inPtr, inLen, 0u};
+    uint8_t flags = 0u;
+    if (!r.tag("SLC1") || !r.u8v(flags)) {
+        setLastError("Malformed SLC1 header");
+        return 0u;
+    }
+    frame::SplineCageData cage{};
+    if (!readCage(r, cage, nullptr) || !readCageCells(r, cage)) {
+        setLastError("Malformed SLC1 spline cage");
+        return 0u;
+    }
+    frame::spline_line_cut::Options opts{};
+    opts.planOnly = (flags & 8u) != 0u;
+    opts.hasPlan = (flags & 16u) != 0u;
+    opts.hasVisible = (flags & 32u) != 0u;
+    opts.hasMotionFrames = (flags & 64u) != 0u;
+    if (flags & 1u) {
+        for (int i = 0; i < 16; ++i) {
+            if (!r.f64v(opts.projection.frame[i]) || !std::isfinite(opts.projection.frame[i])) {
+                setLastError("Invalid SLC1 projection matrix");
+                return 0u;
+            }
+        }
+        uint8_t ortho = 0u;
+        if (!r.f64v(opts.projection.cx) || !r.f64v(opts.projection.cy) || !r.f64v(opts.projection.pixels) ||
+            !r.u8v(ortho) || !r.f64v(opts.projection.near) || !r.f64v(opts.projection.far)) {
+            setLastError("Malformed SLC1 projection");
+            return 0u;
+        }
+        opts.projection.ortho = (ortho != 0u);
+        uint32_t lineCount = 0u;
+        if (!r.u32v(lineCount) || lineCount > 100000u) {
+            setLastError("Invalid SLC1 line point count");
+            return 0u;
+        }
+        opts.line.resize(lineCount);
+        for (uint32_t i = 0; i < lineCount; ++i) {
+            if (!r.f64v(opts.line[i].x) || !r.f64v(opts.line[i].y)) {
+                setLastError("Malformed SLC1 line point");
+                return 0u;
+            }
+        }
+    }
+    if (flags & 2u) {
+        opts.hasSegmentsFilter = true;
+        uint32_t cnt = 0u;
+        if (!r.u32v(cnt) || cnt > 1000000u) { setLastError("Invalid SLC1 segments"); return 0u; }
+        opts.segments.resize(cnt);
+        for (uint32_t i = 0; i < cnt; ++i) if (!r.str(opts.segments[i])) { setLastError("Malformed SLC1 segment"); return 0u; }
+    }
+    if (flags & 4u) {
+        opts.hasCellsFilter = true;
+        uint32_t cnt = 0u;
+        if (!r.u32v(cnt) || cnt > 1000000u) { setLastError("Invalid SLC1 cells"); return 0u; }
+        opts.cells.resize(cnt);
+        for (uint32_t i = 0; i < cnt; ++i) if (!r.u32v(opts.cells[i])) { setLastError("Malformed SLC1 cell"); return 0u; }
+    }
+    if (opts.hasPlan) {
+        uint32_t ptCount = 0u, hitCount = 0u, brCount = 0u, holeCount = 0u;
+        if (!r.u32v(ptCount) || ptCount > 1000000u) { setLastError("Invalid SLC1 plan points"); return 0u; }
+        opts.plan.points.resize(ptCount);
+        for (uint32_t i = 0; i < ptCount; ++i) {
+            if (!r.f64v(opts.plan.points[i].x) || !r.f64v(opts.plan.points[i].y) || !r.f64v(opts.plan.points[i].z)) {
+                setLastError("Malformed SLC1 plan point"); return 0u;
+            }
+        }
+        if (!r.u32v(hitCount) || hitCount > 1000000u) { setLastError("Invalid SLC1 plan hits"); return 0u; }
+        opts.plan.hits.resize(hitCount);
+        for (uint32_t i = 0; i < hitCount; ++i) {
+            auto& h = opts.plan.hits[i];
+            if (!r.str(h.segmentId) || !r.f64v(h.t) || !r.str(h.vertexId) || !r.u32v(h.index)) {
+                setLastError("Malformed SLC1 plan hit"); return 0u;
+            }
+        }
+        if (!r.u32v(brCount) || brCount > 1000000u) { setLastError("Invalid SLC1 plan bridges"); return 0u; }
+        opts.plan.bridges.resize(brCount);
+        for (uint32_t i = 0; i < brCount; ++i) {
+            auto& b = opts.plan.bridges[i];
+            if (!r.u32v(b.a) || !r.u32v(b.b) || !r.u32v(b.probe)) {
+                setLastError("Malformed SLC1 plan bridge"); return 0u;
+            }
+        }
+        if (!r.u32v(holeCount) || holeCount > 1000000u) { setLastError("Invalid SLC1 plan holes"); return 0u; }
+        opts.plan.holeEdges.resize(holeCount);
+        for (uint32_t i = 0; i < holeCount; ++i) {
+            if (!r.str(opts.plan.holeEdges[i])) { setLastError("Malformed SLC1 plan hole"); return 0u; }
+        }
+    }
+    if (opts.hasVisible) {
+        uint32_t cnt = 0u;
+        if (!r.u32v(cnt) || cnt > 2000000u) { setLastError("Invalid SLC1 visible array"); return 0u; }
+        opts.visible.resize(cnt);
+        for (uint32_t i = 0; i < cnt; ++i) if (!r.u8v(opts.visible[i])) { setLastError("Malformed SLC1 visible flag"); return 0u; }
+    }
+
+    frame::spline_line_cut::Result res{};
+    std::string err;
+    if (!frame::spline_line_cut::execute(cage, opts, res, &err)) {
+        setLastError(err.empty() ? "Spline Line Cut failed" : err);
+        return 0u;
+    }
+
+    WireBufWriter w;
+    w.tag("SLCO");
+    if (res.planOnly) {
+        w.u8v(1u);
+        w.u32v(static_cast<uint32_t>(res.plan.points.size()));
+        for (const auto& p : res.plan.points) { w.f64v(p.x); w.f64v(p.y); w.f64v(p.z); }
+        w.u32v(static_cast<uint32_t>(res.plan.hits.size()));
+        for (const auto& h : res.plan.hits) {
+            w.str(h.segmentId); w.f64v(h.t); w.str(h.vertexId); w.u32v(h.index);
+        }
+        w.u32v(static_cast<uint32_t>(res.plan.bridges.size()));
+        for (const auto& b : res.plan.bridges) { w.u32v(b.a); w.u32v(b.b); w.u32v(b.probe); }
+        w.u32v(static_cast<uint32_t>(res.plan.holeEdges.size()));
+        for (const auto& he : res.plan.holeEdges) w.str(he);
+    } else {
+        w.u8v(2u);
+        w.u8v(res.changed ? 1u : 0u);
+        if (res.changed) {
+            writeCage(w, res.data);
+            writeCageCells(w, res.data);
+        }
+        w.u32v(static_cast<uint32_t>(res.vertices.size()));
+        for (const auto& v : res.vertices) w.str(v);
+        w.u32v(static_cast<uint32_t>(res.segments.size()));
+        for (const auto& s : res.segments) w.str(s);
+    }
+    return storeBytesResult(std::move(w.data));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_spline_bevel(const uint8_t* inPtr, uint32_t inLen) {
+    setLastError("");
+    if (!inPtr || !readableRange(inPtr, inLen, 1u, 1u)) {
+        setLastError("Invalid spline bevel input buffer");
+        return 0u;
+    }
+    WireBufReader r{inPtr, inLen, 0u};
+    uint8_t flags = 0u;
+    frame::spline_bevel::BevelArgs args{};
+    uint32_t vertCount = 0u, edgeCount = 0u;
+    if (!r.tag("SBV1") || !r.u8v(flags) || !r.f64v(args.size) || !r.u32v(vertCount) || vertCount > 1000000u) {
+        setLastError("Malformed SBV1 header");
+        return 0u;
+    }
+    args.curve = (flags & 1u) != 0u;
+    args.round = (flags & 2u) != 0u;
+    args.vertices.resize(vertCount);
+    for (uint32_t i = 0; i < vertCount; ++i) {
+        if (!r.str(args.vertices[i])) { setLastError("Malformed SBV1 vertex id"); return 0u; }
+    }
+    if (!r.u32v(edgeCount) || edgeCount > 1000000u) { setLastError("Malformed SBV1 edge count"); return 0u; }
+    args.edges.resize(edgeCount);
+    for (uint32_t i = 0; i < edgeCount; ++i) {
+        if (!r.str(args.edges[i])) { setLastError("Malformed SBV1 edge id"); return 0u; }
+    }
+    frame::SplineCageData cage{};
+    if (!readCage(r, cage, nullptr) || !readCageCells(r, cage)) {
+        setLastError("Malformed SBV1 spline cage");
+        return 0u;
+    }
+
+    frame::spline_bevel::BevelResult res{};
+    std::string err;
+    if (!frame::spline_bevel::bevelCage(cage, args, res, &err)) {
+        setLastError(err.empty() ? "Bevel failed" : err);
+        return 0u;
+    }
+
+    WireBufWriter w;
+    w.tag("SBVO");
+    writeCage(w, res.data);
+    writeCageCells(w, res.data);
+    w.u8v(res.report.curve ? 1u : 0u);
+    if (res.report.curve) {
+        w.u32v(static_cast<uint32_t>(res.selection.size()));
+        for (const auto& s : res.selection) w.str(s);
+    }
+    w.f64v(res.report.amount);
+    w.f64v(res.report.limit);
+    w.u32v(res.report.vertices);
+    w.u32v(res.report.edges);
+    w.u32v(res.report.faces);
+    return storeBytesResult(std::move(w.data));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_spline_outline_analyze(const uint8_t* inPtr, uint32_t inLen) {
+    setLastError("");
+    if (!inPtr || !readableRange(inPtr, inLen, 1u, 1u)) {
+        setLastError("Invalid spline outline analyze buffer");
+        return 0u;
+    }
+    WireBufReader r{inPtr, inLen, 0u};
+    uint8_t flags = 0u;
+    if (!r.tag("SOA1") || !r.u8v(flags)) { setLastError("Malformed SOA1 header"); return 0u; }
+    frame::spline_outline_cage::OutlineOptions opts{};
+    if (flags & 1u) {
+        frame::Vec3d n{};
+        if (!r.f64v(n.x) || !r.f64v(n.y) || !r.f64v(n.z)) { setLastError("Malformed SOA1 normal"); return 0u; }
+        opts.normal = n;
+    }
+    if (flags & 2u) {
+        double tol = 0.0;
+        if (!r.f64v(tol)) { setLastError("Malformed SOA1 tolerance"); return 0u; }
+        opts.tolerance = tol;
+    }
+    uint32_t segCount = 0u;
+    if (!r.u32v(segCount) || segCount > 1000000u) { setLastError("Invalid SOA1 segment count"); return 0u; }
+    std::vector<std::string> segIds(segCount);
+    for (uint32_t i = 0; i < segCount; ++i) {
+        if (!r.str(segIds[i])) { setLastError("Malformed SOA1 segment id"); return 0u; }
+    }
+    frame::SplineCageData cage{};
+    if (!readCage(r, cage, nullptr)) { setLastError("Malformed SOA1 cage"); return 0u; }
+
+    const auto a = frame::spline_outline_cage::analyzeSplineOutline(cage, segIds, opts);
+    WireBufWriter w;
+    w.tag("SOAO");
+    writeOutlineAnalysis(w, a);
+    return storeBytesResult(std::move(w.data));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_spline_outline_prepare(const uint8_t* inPtr, uint32_t inLen) {
+    setLastError("");
+    if (!inPtr || !readableRange(inPtr, inLen, 1u, 1u)) {
+        setLastError("Invalid spline outline prepare buffer");
+        return 0u;
+    }
+    WireBufReader r{inPtr, inLen, 0u};
+    uint8_t flags = 0u;
+    if (!r.tag("SOP1") || !r.u8v(flags)) { setLastError("Malformed SOP1 header"); return 0u; }
+    frame::spline_outline_cage::OutlineOptions opts{};
+    if (flags & 1u) {
+        frame::Vec3d n{};
+        if (!r.f64v(n.x) || !r.f64v(n.y) || !r.f64v(n.z)) { setLastError("Malformed SOP1 normal"); return 0u; }
+        opts.normal = n;
+    }
+    if (flags & 2u) {
+        double tol = 0.0;
+        if (!r.f64v(tol)) { setLastError("Malformed SOP1 tolerance"); return 0u; }
+        opts.tolerance = tol;
+    }
+    if (flags & 4u) {
+        double ft = 0.0;
+        if (!r.f64v(ft)) { setLastError("Malformed SOP1 fitTolerance"); return 0u; }
+        opts.fitTolerance = ft;
+    }
+    const bool flexible = (flags & 8u) != 0u;
+    uint32_t segCount = 0u;
+    if (!r.u32v(segCount) || segCount > 1000000u) { setLastError("Invalid SOP1 segment count"); return 0u; }
+    std::vector<std::string> segIds(segCount);
+    for (uint32_t i = 0; i < segCount; ++i) {
+        if (!r.str(segIds[i])) { setLastError("Malformed SOP1 segment id"); return 0u; }
+    }
+    frame::SplineCageData cage{};
+    if (!readCage(r, cage, nullptr)) { setLastError("Malformed SOP1 cage"); return 0u; }
+
+    frame::spline_outline_cage::PreparedSplineOutline prep{};
+    std::string err;
+    const bool ok = flexible
+        ? frame::spline_outline_cage::prepareSplineOutlineFlexible(cage, segIds, opts, prep, &err)
+        : frame::spline_outline_cage::prepareSplineOutlinePlanar(cage, segIds, opts, prep, &err);
+    if (!ok) {
+        setLastError(err.empty() ? "Outline prepare failed" : err);
+        return 0u;
+    }
+
+    const uint32_t handle = gNextSplineOutlineHandle++;
+    const size_t bytes = estimateSplineOutlineBytes(prep);
+    WireBufWriter w;
+    w.tag("SOPO");
+    w.u32v(handle);
+    w.u8v(prep.is3D ? 1u : 0u);
+    writeOutlinePlane(w, prep.plane);
+    writeOutlineAnalysis(w, prep.analysis);
+
+    gSplineOutlines.push_back({
+        handle,
+        bytes,
+        std::make_unique<frame::spline_outline_cage::PreparedSplineOutline>(std::move(prep)),
+    });
+    gSplineOutlineBytes += bytes;
+    while (gSplineOutlines.size() > kMaxSplineOutlineCageEntries || gSplineOutlineBytes > kMaxSplineOutlineCageBytes) {
+        if (gSplineOutlines.size() <= 1u) break;
+        gSplineOutlineBytes -= gSplineOutlines.front().bytes;
+        gSplineOutlines.erase(gSplineOutlines.begin());
+    }
+    return storeBytesResult(std::move(w.data));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_spline_outline_free(uint32_t handle) {
+    for (size_t i = 0; i < gSplineOutlines.size(); ++i) {
+        if (gSplineOutlines[i].handle == handle) {
+            gSplineOutlineBytes -= gSplineOutlines[i].bytes;
+            gSplineOutlines.erase(gSplineOutlines.begin() + static_cast<ptrdiff_t>(i));
+            return 1u;
+        }
+    }
+    return 0u;
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_spline_outline_apply(uint32_t handle, const uint8_t* inPtr, uint32_t inLen) {
+    setLastError("");
+    if (!inPtr || !readableRange(inPtr, inLen, 1u, 1u)) {
+        setLastError("Invalid spline outline apply buffer");
+        return 0u;
+    }
+    const frame::spline_outline_cage::PreparedSplineOutline* cached = nullptr;
+    if (handle != 0u) {
+        size_t idx = gSplineOutlines.size();
+        for (size_t i = 0; i < gSplineOutlines.size(); ++i) {
+            if (gSplineOutlines[i].handle == handle) { idx = i; break; }
+        }
+        if (idx == gSplineOutlines.size()) {
+            setLastError("OUTLINE_CAGE_HANDLE_EVICTED");
+            return 0u;
+        }
+        if (idx + 1u < gSplineOutlines.size()) {
+            SplineOutlineCageSlot slot = std::move(gSplineOutlines[idx]);
+            gSplineOutlines.erase(gSplineOutlines.begin() + static_cast<ptrdiff_t>(idx));
+            gSplineOutlines.push_back(std::move(slot));
+        }
+        cached = gSplineOutlines.back().prepared.get();
+    }
+
+    WireBufReader r{inPtr, inLen, 0u};
+    double distance = 0.0;
+    uint8_t flags = 0u;
+    if (!r.tag("SOX1") || !r.f64v(distance) || !r.u8v(flags)) {
+        setLastError("Malformed SOX1 header");
+        return 0u;
+    }
+    frame::spline_outline_cage::OutlineOptions opts{};
+    if (flags & 1u) {
+        frame::Vec3d n{};
+        if (!r.f64v(n.x) || !r.f64v(n.y) || !r.f64v(n.z)) { setLastError("Malformed SOX1 normal"); return 0u; }
+        opts.normal = n;
+    }
+    if (flags & 2u) {
+        double tol = 0.0;
+        if (!r.f64v(tol)) { setLastError("Malformed SOX1 tolerance"); return 0u; }
+        opts.tolerance = tol;
+    }
+    if (flags & 4u) {
+        double ft = 0.0;
+        if (!r.f64v(ft)) { setLastError("Malformed SOX1 fitTolerance"); return 0u; }
+        opts.fitTolerance = ft;
+    }
+    uint32_t segCount = 0u;
+    if (!r.u32v(segCount) || segCount > 1000000u) { setLastError("Invalid SOX1 segment count"); return 0u; }
+    std::vector<std::string> segIds(segCount);
+    for (uint32_t i = 0; i < segCount; ++i) {
+        if (!r.str(segIds[i])) { setLastError("Malformed SOX1 segment id"); return 0u; }
+    }
+    frame::SplineCageData cage{};
+    if (!readCage(r, cage, nullptr)) { setLastError("Malformed SOX1 cage"); return 0u; }
+
+    frame::spline_outline_cage::OutlineApplyResult res{};
+    std::string err;
+    if (!frame::spline_outline_cage::applySplineOutline(cage, segIds, distance, opts, cached, res, &err)) {
+        setLastError(err.empty() ? "Outline apply failed" : err);
+        return 0u;
+    }
+
+    WireBufWriter w;
+    w.tag("SOXO");
+    writeCage(w, res.data);
+    w.u32v(static_cast<uint32_t>(res.generated.vertices.size()));
+    for (const auto& v : res.generated.vertices) w.str(v);
+    w.u32v(static_cast<uint32_t>(res.generated.segments.size()));
+    for (const auto& s : res.generated.segments) w.str(s);
+    w.u32v(static_cast<uint32_t>(res.generated.components.size()));
+    for (const auto& c : res.generated.components) {
+        w.u8v(c.closed ? 1u : 0u);
+        w.u32v(static_cast<uint32_t>(c.vertices.size()));
+        for (const auto& v : c.vertices) w.str(v);
+        w.u32v(static_cast<uint32_t>(c.segments.size()));
+        for (const auto& s : c.segments) w.str(s);
+        w.u32v(static_cast<uint32_t>(c.sourceSegments.size()));
+        for (const auto& s : c.sourceSegments) w.str(s);
+    }
+    w.u8v(res.hasPlane ? 1u : 0u);
+    if (res.hasPlane) writeOutlinePlane(w, res.plane);
+    if (!res.hasReport) {
+        w.u8v(0u);
+    } else if (!res.report.is3D) {
+        w.u8v(1u);
+        writeOutlineStats(w, res.report.stats2D);
+    } else {
+        w.u8v(2u);
+        w.str(res.report.backend);
+        w.u32v(res.report.inputCurves);
+        w.u32v(res.report.outputCurves);
+        w.u32v(res.report.offsetCurves);
+        w.u32v(res.report.joinCurves);
+        w.f64v(res.report.maxFitError);
+        w.f64v(res.report.milliseconds);
+    }
+    return storeBytesResult(std::move(w.data));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_surface_distribute(
+    const float* posPtr, uint32_t vertCount,
+    const uint32_t* idxPtr, uint32_t idxCount,
+    uint32_t count, uint32_t seed) {
+    setLastError("");
+    if (!posPtr || !idxPtr || vertCount == 0u || idxCount < 3u ||
+        !readableRange(posPtr, static_cast<size_t>(vertCount) * 3u, sizeof(float), alignof(float)) ||
+        !readableRange(idxPtr, idxCount, sizeof(uint32_t), alignof(uint32_t))) {
+        setLastError("Object Cloner needs nondegenerate surface triangles");
+        return 0u;
+    }
+    if (static_cast<uint64_t>(count) * 48ull > 256ull * 1024ull * 1024ull) {
+        setLastError("Distribute sample count exceeds memory limit");
+        return 0u;
+    }
+    std::vector<double> samples6;
+    std::string err;
+    if (!frame::spline_outline_cage::distributeSurfacePoints(posPtr, vertCount, idxPtr, idxCount, count, seed, samples6, &err)) {
+        setLastError(err.empty() ? "Surface distribute failed" : err);
+        return 0u;
+    }
+    std::vector<uint8_t> out(samples6.size() * sizeof(double));
+    if (!out.empty()) std::memcpy(out.data(), samples6.data(), out.size());
+    return storeBytesResult(std::move(out));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_surface_recognize(
+    const void* posPtr, uint32_t vertCount, uint32_t isF64,
+    const uint32_t* idxPtr, uint32_t idxCount,
+    const uint8_t* optPtr, uint32_t optLen) {
+    setLastError("");
+    const size_t coordWidth = isF64 ? sizeof(double) : sizeof(float);
+    const size_t coordAlign = isF64 ? alignof(double) : alignof(float);
+    if ((vertCount > 0u && (!posPtr || !readableRange(posPtr, static_cast<size_t>(vertCount) * 3u, coordWidth, coordAlign))) ||
+        (idxCount > 0u && (!idxPtr || !readableRange(idxPtr, idxCount, sizeof(uint32_t), alignof(uint32_t))))) {
+        setLastError("Invalid surface recognition mesh buffers");
+        return 0u;
+    }
+    frame::surface_recognition::RecognitionOptions opts{};
+    if (optPtr && optLen > 0u) {
+        if (!readableRange(optPtr, optLen, 1u, 1u)) {
+            setLastError("Invalid surface recognition options buffer");
+            return 0u;
+        }
+        WireBufReader r{optPtr, optLen, 0u};
+        uint8_t flags = 0u;
+        if (!r.tag("SRG1") || !r.u8v(flags) ||
+            !r.f64v(opts.tolerance) || !r.f64v(opts.assemblyTolerance) ||
+            !r.f64v(opts.featureAngle) || !r.u32v(opts.angle)) {
+            setLastError("Malformed SRG1 options");
+            return 0u;
+        }
+        opts.splitParts = (flags & 1u) != 0u;
+        opts.requireComplete = (flags & 2u) != 0u;
+        opts.hasGroups = (flags & 4u) != 0u;
+        if (opts.hasGroups) {
+            uint32_t gc = 0u;
+            if (!r.u32v(gc) || gc > 4000000u) { setLastError("Invalid SRG1 groups"); return 0u; }
+            opts.groups.resize(gc);
+            for (uint32_t i = 0; i < gc; ++i) {
+                if (!readI32(r, opts.groups[i])) { setLastError("Malformed SRG1 group entry"); return 0u; }
+            }
+        }
+    }
+
+    frame::surface_recognition::RecognitionResult res{};
+    std::string err;
+    const float*  pf32 = isF64 ? nullptr : static_cast<const float*>(posPtr);
+    const double* pf64 = isF64 ? static_cast<const double*>(posPtr) : nullptr;
+    if (!frame::surface_recognition::recognizeMesh(pf32, pf64, vertCount, idxPtr, idxCount, opts, res, &err)) {
+        setLastError(err.empty() ? "Surface recognition failed" : err);
+        return 0u;
+    }
+
+    WireBufWriter w;
+    w.tag("SRGO");
+    if (res.hasParts) {
+        w.u8v(1u);
+        w.u32v(static_cast<uint32_t>(res.parts.size()));
+        for (const auto& part : res.parts) {
+            writeCage(w, part.data);
+            writeCageCells(w, part.data);
+            w.u8v(part.closed ? 1u : 0u);
+            w.u32v(static_cast<uint32_t>(part.faces.size()));
+            if (!part.faces.empty()) {
+                writeRawBytes(w, part.faces.data(), part.faces.size() * sizeof(uint32_t));
+            }
+        }
+    } else if (res.hasData) {
+        w.u8v(2u);
+        writeCage(w, res.data);
+        writeCageCells(w, res.data, res.sourceTriangleVertIds.empty() ? nullptr : &res.sourceTriangleVertIds);
+    } else {
+        w.u8v(0u);
+    }
+
+    const auto& rp = res.report;
+    w.f64v(rp.tolerance);
+    w.u32v(rp.inputTriangles);
+    w.u32v(rp.unrecognizedTriangles);
+    w.u32v(rp.degenerate);
+    w.u32v(rp.duplicates);
+    w.u32v(rp.nonManifold);
+    w.u32v(rp.planes);
+    w.u32v(rp.cylinders);
+    w.u32v(rp.cones);
+    w.u32v(rp.spheres);
+    uint8_t rfl = 0u;
+    if (rp.hasRevolvedBands) rfl |= 1u;
+    if (rp.hasExtrudedContours) rfl |= 2u;
+    if (rp.profileTolerance.has_value()) rfl |= 4u;
+    if (rp.hasPlanarLoops) rfl |= 8u;
+    if (rp.hasPartsCounts) rfl |= 16u;
+    if (rp.candidateSurfaces.present) rfl |= 32u;
+    if (rp.sourceTopology.valid) rfl |= 64u;
+    w.u8v(rfl);
+    if (rp.hasRevolvedBands) w.u32v(rp.revolvedBands);
+    if (rp.hasExtrudedContours) w.u32v(rp.extrudedContours);
+    if (rp.profileTolerance.has_value()) w.f64v(*rp.profileTolerance);
+    w.u32v(rp.vertices);
+    w.u32v(rp.segments);
+    if (rp.hasPlanarLoops) w.u32v(rp.planarLoops);
+    if (rp.hasPartsCounts) { w.u32v(rp.components); w.u32v(rp.recognizedComponents); }
+    w.str(rp.fallback);
+    w.u32v(rp.retainedTriangles);
+    if (rp.candidateSurfaces.present) {
+        w.u32v(rp.candidateSurfaces.planes);
+        w.u32v(rp.candidateSurfaces.cylinders);
+        w.u32v(rp.candidateSurfaces.cones);
+        w.u32v(rp.candidateSurfaces.spheres);
+    }
+    if (rp.sourceTopology.valid) {
+        w.u32v(rp.sourceTopology.components);
+        writeRawBytes(w, &rp.sourceTopology.eulerCharacteristic, sizeof(int32_t));
+    }
+    w.u32v(static_cast<uint32_t>(rp.regions.size()));
+    for (const auto& rg : rp.regions) {
+        w.str(rg.kind);
+        w.u32v(rg.triangles);
+        w.u8v(rg.error.has_value() ? 1u : 0u);
+        if (rg.error.has_value()) w.f64v(*rg.error);
+    }
+    w.str(rp.reason);
+    w.f64v(rp.milliseconds);
+    return storeBytesResult(std::move(w.data));
 }

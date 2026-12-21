@@ -1299,6 +1299,68 @@ try {
     assert.ok(afterStats.uniteOps > beforeStats.uniteOps, `uniteOps did not increment (${beforeStats.uniteOps} -> ${afterStats.uniteOps})`);
     console.log(`PASS Unite pair (cubes ${wUnite.triangles}/${nUnite.triangles}, cavity ${wCav.triangles}/${nCav.triangles}, smooth ${wSm.triangles}/${nSm.triangles}, dust 0/0) + WASM stats (booleanOps +${afterStats.booleanOps - beforeStats.booleanOps}, uniteOps +${afterStats.uniteOps - beforeStats.uniteOps})`);
   }
+  // Phase 3a: Paired WebGPU PWA vs DX12 EXE Bevel, Outline & Surface Recognition parity + WASM stats
+  {
+    const b3a = (await web('diagnostics.frame')).wasm.stats;
+    // 1. Curve vertex bevel parity on square
+    const runCurveBevel = async (call) => {
+      await call('scene.new');
+      const sq = await call('scene.create', { type: 'square', params: { 'side 1': 40, 'side 2': 40 } });
+      const ed = await call('scene.convert', { id: sq.hash });
+      const sp = await call('spline.inspect', { id: ed.hash });
+      const v0 = Object.keys((sp.data || sp).vertices)[0];
+      await call('geometry.bevel', { id: ed.hash, size: 6, vertices: [v0], round: true });
+      const after = await call('spline.inspect', { id: ed.hash });
+      return after.data || after;
+    };
+    const [wBv, nBv] = await Promise.all([runCurveBevel(web), runCurveBevel(native)]);
+    assert.equal(Object.keys(wBv.vertices).length, 5, 'PWA curve bevel 5 verts');
+    assert.equal(Object.keys(nBv.vertices).length, 5, 'EXE curve bevel 5 verts');
+    assert.equal(Object.keys(wBv.segments).length, Object.keys(nBv.segments).length, 'curve bevel segment count parity');
+
+    // 2. Planar outline parity on square
+    const runOutline = async (call) => {
+      await call('scene.new');
+      const sq = await call('scene.create', { type: 'square', params: { 'side 1': 40, 'side 2': 40 } });
+      const ed = await call('scene.convert', { id: sq.hash });
+      const sp = await call('spline.inspect', { id: ed.hash });
+      const segs = Object.keys((sp.data || sp).segments);
+      await call('spline.outline', { id: ed.hash, distance: -5, segments: segs, inner: false });
+      const after = await call('spline.inspect', { id: ed.hash });
+      return after.data || after;
+    };
+    const [wOl, nOl] = await Promise.all([runOutline(web), runOutline(native)]);
+    assert.equal(Object.keys(wOl.vertices).length, Object.keys(nOl.vertices).length, 'outline vertex count parity');
+    assert.equal(Object.keys(wOl.segments).length, Object.keys(nOl.segments).length, 'outline segment count parity');
+
+    // 3. Engineering Surface Recognition (mesh.toSplinePatch) parity on cube
+    const runRecog = async (call) => {
+      await call('scene.new');
+      const m = await call('mesh.create', {
+        vertices: [0,0,0, 40,0,0, 40,40,0, 0,40,0, 0,0,40, 40,0,40, 40,40,40, 0,40,40],
+        indices: [2,1,0, 3,2,0, 4,5,6, 4,6,7, 0,1,5, 0,5,4, 1,2,6, 1,6,5, 2,3,7, 2,7,6, 3,0,4, 3,4,7],
+      });
+      await call('mesh.toSplinePatch', { id: m.hash });
+      const patch = (await call('scene.inspect')).objects.find(o => o.type === 'spline_patch');
+      assert.ok(patch, 'mesh.toSplinePatch created spline_patch');
+      const sp = await call('spline.inspect', { id: patch.hash });
+      const meshDiag = await call('diagnostics.mesh', { id: patch.hash, geometry: true });
+      return { cage: sp.data || sp, mesh: meshDiag };
+    };
+    const [wRec, nRec] = await Promise.all([runRecog(web), runRecog(native)]);
+    assert.equal(Object.keys(wRec.cage.vertices).length, 8, 'PWA recognize cube 8 verts');
+    assert.equal(Object.keys(nRec.cage.vertices).length, 8, 'EXE recognize cube 8 verts');
+    assert.equal(Object.keys(wRec.cage.segments).length, 12, 'PWA recognize cube 12 segs');
+    assert.equal(Object.keys(nRec.cage.segments).length, 12, 'EXE recognize cube 12 segs');
+    assert.ok(Math.abs(Math.abs(wRec.mesh.signedVolume) - 64000) < 50 && Math.abs(Math.abs(nRec.mesh.signedVolume) - 64000) < 50,
+      `Recognized cube volume parity: PWA=${wRec.mesh.signedVolume} EXE=${nRec.mesh.signedVolume}`);
+
+    const a3a = (await web('diagnostics.frame')).wasm.stats;
+    assert.ok(a3a.splineBevels > b3a.splineBevels, `splineBevels did not increment (${b3a.splineBevels} -> ${a3a.splineBevels})`);
+    assert.ok(a3a.splineOutlines > b3a.splineOutlines, `splineOutlines did not increment (${b3a.splineOutlines} -> ${a3a.splineOutlines})`);
+    assert.ok(a3a.surfaceRecognitions > b3a.surfaceRecognitions, `surfaceRecognitions did not increment (${b3a.surfaceRecognitions} -> ${a3a.surfaceRecognitions})`);
+    console.log(`PASS Phase 3a pair (bevel 5/5 v, outline ${Object.keys(wOl.segments).length}/${Object.keys(nOl.segments).length} segs, recognize cube 8v/12s vol ${Math.round(Math.abs(wRec.mesh.signedVolume))}/${Math.round(Math.abs(nRec.mesh.signedVolume))}) + WASM stats (bevels +${a3a.splineBevels - b3a.splineBevels}, outlines +${a3a.splineOutlines - b3a.splineOutlines}, recognitions +${a3a.surfaceRecognitions - b3a.surfaceRecognitions})`);
+  }
   await checkStaleCore(session);
   if(process.argv.includes('--large-cloner')) {
     console.log('Checking 250500 placements including the last four');

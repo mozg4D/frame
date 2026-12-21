@@ -202,6 +202,12 @@ u32 bevelSplineVertices(SplineCageData& cage,
                         std::span<const u32> vertIndices,
                         f64 radius);
 
+// Bevels 3D spline cage edges in `segIndices` (empty = all) by `size` (round = fillet arc, false = chamfer).
+u32 bevelSplineCageEdges(SplineCageData& cage,
+                         std::span<const u32> segIndices,
+                         f64 size,
+                         bool round = true);
+
 // Projected Spline Line Cut: splits intersected cubic segments via exact de Casteljau & optionally joins cut points inside patch cells.
 u32 splineLineCut(SplineCageData& cage,
                   Vec3d cutA,

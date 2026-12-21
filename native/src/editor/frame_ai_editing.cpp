@@ -830,8 +830,9 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             if (sd) {
                 if (sizeVal == 0.0) return {true, "Beveled 0 spline corner(s)", reqId};
                 const f64 radius = std::max(1e-4, sizeVal * 0.001);
+                const bool round = CommandBus::getArg<bool>(args, "round") ? *CommandBus::getArg<bool>(args, "round") : true;
                 SplineNodeData next = *sd;
-                std::vector<u32> verts;
+                std::vector<u32> verts, edges;
                 if (const auto* vs = CommandBus::getArg<std::string>(args, "vertices"); vs && !vs->empty()) {
                     SimpleJson arr{};
                     if (parseSimpleJson(*vs, arr) && arr.k == SimpleJson::K::Arr) {
@@ -852,6 +853,32 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                             if (iv >= 0 && static_cast<size_t>(iv) < next.cage.vertices.size()) verts.push_back(static_cast<u32>(iv));
                         }
                     }
+                }
+                if (const auto* es = CommandBus::getArg<std::string>(args, "edges"); es && !es->empty()) {
+                    SimpleJson arr{};
+                    if (parseSimpleJson(*es, arr) && arr.k == SimpleJson::K::Arr) {
+                        for (const auto& el : arr.a) {
+                            i64 iv = -1;
+                            if (el.asExactInt(iv)) {
+                                if (iv >= 0 && static_cast<size_t>(iv) < next.cage.segments.size()) edges.push_back(static_cast<u32>(iv));
+                            } else if (el.k == SimpleJson::K::Str) {
+                                for (u32 i = 0; i < next.cage.segments.size(); ++i) {
+                                    const std::string ek = next.cage.segments[i].id.empty() ? ("e" + std::to_string(i)) : next.cage.segments[i].id;
+                                    if (ek == el.s || next.cage.segments[i].id == el.s) { edges.push_back(i); break; }
+                                }
+                            }
+                        }
+                    } else {
+                        for (f64 n : parseFlatNumbers(*es)) {
+                            const i64 iv = std::llround(n);
+                            if (iv >= 0 && static_cast<size_t>(iv) < next.cage.segments.size()) edges.push_back(static_cast<u32>(iv));
+                        }
+                    }
+                }
+                if (!edges.empty() && verts.empty()) {
+                    const u32 count = spline_edit::bevelSplineCageEdges(next.cage, edges, radius, round);
+                    scene.setSplineData(id, next, true);
+                    return {true, "Beveled " + std::to_string(count) + " spline edge(s)", reqId};
                 }
                 if (verts.empty()) {
                     verts.resize(next.cage.vertices.size());
