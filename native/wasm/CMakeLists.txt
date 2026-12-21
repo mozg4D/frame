@@ -279,6 +279,16 @@ set(CORE_IO_EXPORTS
     _frame_wasm_boolean_ray_vote_batch
     _frame_wasm_boolean_ray_leaves_check
     _frame_wasm_boolean_topo_check
+    _frame_wasm_normal_map_presets_json
+    _frame_wasm_normal_map_generate
+    _frame_wasm_spline_line_cut
+    _frame_wasm_spline_bevel
+    _frame_wasm_spline_outline_analyze
+    _frame_wasm_spline_outline_prepare
+    _frame_wasm_spline_outline_free
+    _frame_wasm_spline_outline_apply
+    _frame_wasm_surface_distribute
+    _frame_wasm_surface_recognize
 )
 add_executable(frame_core_io_wasm
     wasm_geometry_api.cpp

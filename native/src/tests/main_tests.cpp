@@ -21,15 +21,20 @@
 #include "geometry/mesh_boolean.hpp"
 #include "geometry/mesh_edit.hpp"
 #include "geometry/mesh_unite.hpp"
+#include "geometry/normal_map_kernel.hpp"
 #include "geometry/primitives.hpp"
 #include "geometry/procedural_plants.hpp"
 #include "geometry/quad_spline_patch.hpp"
 #include "geometry/retopology.hpp"
 #include "geometry/rmf_ribbon_plan.hpp"
+#include "geometry/spline_bevel.hpp"
 #include "geometry/spline_edit.hpp"
+#include "geometry/spline_line_cut.hpp"
+#include "geometry/spline_outline_cage.hpp"
 #include "geometry/spline_patch.hpp"
 #include "geometry/spline_primitives.hpp"
 #include "geometry/spline_sampling.hpp"
+#include "geometry/surface_recognition.hpp"
 #include "geometry/uv_tools.hpp"
 #if !defined(FRAME_TEST_CPU_ONLY)
 #include "gpu/dx12_context.hpp"
@@ -14980,6 +14985,176 @@ static void testSharedPwaCore(JobSystem& jobs) {
             const auto pSub = cad::boolean_kernel::evaluatePlanarBoolean(sqA, sqB, cad::boolean_kernel::Op::Difference);
             CHECK(pSub.ok && pSub.contours.size() == 1u && pSub.contours[0].size() == 4u,
                   "boolean_kernel::evaluatePlanarBoolean produces exact 2D Difference contour");
+        }
+    }
+
+    // Phase 3a: Unified Normal Map Kernel, Spline Line Cut, Bevel (Vertex + 3D Edge), Outline Cage (2D+3D) & Surface Recognition
+    {
+        // 1. Normal map kernel: 32 presets JSON + deterministic derived RGBA8 normal map
+        const std::string nmJson = normal_map::presetsJson();
+        CHECK(nmJson.find("\"tex-01\"") != std::string::npos &&
+              nmJson.find("\"tex-03\"") != std::string::npos &&
+              nmJson.find("\"tex-22\"") != std::string::npos &&
+              nmJson.find("\"tex-32\"") != std::string::npos,
+              "normal_map::presetsJson contains all 32 tex-01..tex-32 presets");
+        std::vector<u8> albedo(16u * 16u * 4u, 255u);
+        for (u32 y = 0; y < 16u; ++y) {
+            for (u32 x = 0; x < 16u; ++x) {
+                const u8 v = static_cast<u8>((x * 15u + y * 7u) & 255u);
+                const size_t o = (static_cast<size_t>(y) * 16u + x) * 4u;
+                albedo[o] = v; albedo[o + 1] = v; albedo[o + 2] = v; albedo[o + 3] = 255u;
+            }
+        }
+        std::vector<u8> nrmOut;
+        CHECK(normal_map::generateDerivedNormalMapRgba8(albedo, 16u, 16u, nrmOut, 1.0f, "textures/tex-01.png") &&
+              nrmOut.size() == albedo.size() && nrmOut[3] == 255u,
+              "normal_map::generateDerivedNormalMapRgba8 produces valid OpenGL tangent-space RGBA8 normal map");
+
+        // 2. Spline Line Cut: planar square planOnly + apply + perspective depth-varying cubic
+        {
+            spline_primitives::ProfileParams pp{}; pp.w = 100.0; pp.h = 100.0;
+            SplineCageData sq{};
+            CHECK(spline_primitives::buildProfilePrimitive(spline_primitives::ProfileKind::Square, pp, sq), "Square for lineCut");
+            spline_line_cut::Options opt{};
+            opt.line = {{0.0, -100.0}, {0.0, 100.0}};
+            opt.planOnly = true;
+            spline_line_cut::Result planRes{}, cutRes{};
+            CHECK(spline_line_cut::execute(sq, opt, planRes) && planRes.plan.hits.size() == 2u && planRes.plan.bridges.size() == 1u,
+                  "spline_line_cut::execute planOnly detects 2 edge hits + 1 interior cell bridge");
+            opt.planOnly = false;
+            opt.hasPlan = true;
+            opt.plan = planRes.plan;
+            CHECK(spline_line_cut::execute(sq, opt, cutRes) && cutRes.changed &&
+                  cutRes.vertices.size() == 2u && cutRes.segments.size() == 1u,
+                  "spline_line_cut::execute splits square and adds 1 cell bridge");
+        }
+
+        // 3. Spline Bevel: vertex racing-front bevel + 3D cube cage edge bevel
+        {
+            spline_primitives::ProfileParams pp{}; pp.w = 40.0; pp.h = 40.0;
+            SplineCageData sq{};
+            spline_primitives::buildProfilePrimitive(spline_primitives::ProfileKind::Square, pp, sq);
+            spline_bevel::BevelArgs va{};
+            va.curve = true; va.size = 5.0; va.round = true;
+            va.vertices = {sq.vertices[0].id};
+            spline_bevel::BevelResult vRes{};
+            CHECK(spline_bevel::bevelCage(sq, va, vRes) && vRes.report.curve && vRes.data.vertices.size() == 5u &&
+                  vRes.selection.size() == 2u,
+                  "spline_bevel::bevelCage curve vertex bevel rounds 1 corner (4 -> 5 verts)");
+
+            parametric::ParamSolidDesc cd{}; cd.shape = SplineShapeType::Cube; cd.sizeX = 40.0; cd.sizeY = 40.0; cd.sizeZ = 40.0; cd.unitScale = 1.0;
+            SplineCageData cubeCage{};
+            CHECK(parametric::buildParamSolidCageUnified(cd, cubeCage, nullptr, false, false), "Cube cage for 3D edge bevel");
+            spline_bevel::BevelArgs ea{};
+            ea.curve = false; ea.size = 4.0; ea.round = true;
+            spline_bevel::BevelResult eRes{};
+            CHECK(spline_bevel::bevelCage(cubeCage, ea, eRes) && !eRes.report.curve &&
+                  eRes.data.version == 4u && !eRes.data.sourceCells.empty() && eRes.report.faces > 6u,
+                  "spline_bevel::bevelCage 3D cube edge bevel builds filleted v4 cage with sourceCells");
+        }
+
+        // 4. Spline Outline Cage: 2D planar square + 3D spatial helix + distribute
+        {
+            spline_primitives::ProfileParams pp{}; pp.w = 40.0; pp.h = 40.0;
+            SplineCageData sq{};
+            spline_primitives::buildProfilePrimitive(spline_primitives::ProfileKind::Square, pp, sq);
+            std::vector<std::string> allSegs;
+            for (const auto& s : sq.segments) allSegs.push_back(s.id);
+            spline_outline_cage::PreparedSplineOutline prep{};
+            spline_outline_cage::OutlineApplyResult oRes{};
+            CHECK(spline_outline_cage::prepareSplineOutlineFlexible(sq, allSegs, {}, prep) && !prep.is3D &&
+                  spline_outline_cage::applySplineOutline(sq, allSegs, -4.0, {}, &prep, oRes) &&
+                  oRes.generated.segments.size() == 4u,
+                  "spline_outline_cage 2D planar offset generates 4 offset segments");
+
+            spline_primitives::ProfileParams hp{}; hp.startDiameter = 20.0; hp.endDiameter = 20.0; hp.turns = 1.0; hp.pitch = 10.0;
+            SplineCageData helix{};
+            spline_primitives::buildProfilePrimitive(spline_primitives::ProfileKind::Helix, hp, helix);
+            std::vector<std::string> hSegs;
+            for (const auto& s : helix.segments) hSegs.push_back(s.id);
+            spline_outline_cage::PreparedSplineOutline hPrep{};
+            spline_outline_cage::OutlineApplyResult hRes{};
+            CHECK(spline_outline_cage::prepareSplineOutlineFlexible(helix, hSegs, {}, hPrep) && hPrep.is3D &&
+                  spline_outline_cage::applySplineOutline(helix, hSegs, 2.0, {}, &hPrep, hRes) &&
+                  !hRes.generated.segments.empty(),
+                  "spline_outline_cage 3D spatial ribbon offset handles non-planar helix");
+        }
+
+        // 5. Engineering Surface Recognition: cube (6 planes) + cylinder (2 planes + cylinder) + sphere
+        {
+            auto recognizeCanonical = [](const CanonicalMesh& m) {
+                std::vector<f64> posMm(m.positions.size() * 3u);
+                for (size_t i = 0; i < m.positions.size(); ++i) {
+                    posMm[i * 3 + 0] = static_cast<f64>(m.positions[i].x) * 1000.0;
+                    posMm[i * 3 + 1] = static_cast<f64>(m.positions[i].y) * 1000.0;
+                    posMm[i * 3 + 2] = static_cast<f64>(m.positions[i].z) * 1000.0;
+                }
+                surface_recognition::RecognitionResult res{};
+                surface_recognition::recognizeMesh(
+                    nullptr, posMm.data(), static_cast<u32>(m.positions.size()),
+                    m.indices.data(), static_cast<u32>(m.indices.size()), {}, res);
+                return res;
+            };
+            const auto recCube = recognizeCanonical(primitives::makeCube(0.1f, 0.1f, 0.1f));
+            CHECK(recCube.hasData && recCube.data.vertices.size() == 8u && recCube.data.segments.size() == 12u,
+                  "surface_recognition recognizes cube into 8 verts / 12 segments");
+            const auto recCyl = recognizeCanonical(primitives::makeCylinder(0.05f, 0.12f, 32u));
+            CHECK(recCyl.hasData && recCyl.report.cylinders >= 1u && recCyl.report.planes >= 2u,
+                  "surface_recognition recognizes cylinder with curved cap arcs");
+            // Subdivided octa-sphere (level 2, 128 tris, R = 50 mm): no planar latitude quads,
+            // so engineering recognition extracts the exact 6-vertex / 12-arc spherical cage.
+            {
+                std::vector<std::array<f64, 3>> verts = {
+                    {1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+                std::vector<std::array<u32, 3>> tris = {
+                    {0, 2, 4}, {4, 2, 1}, {1, 2, 5}, {5, 2, 0},
+                    {4, 3, 0}, {1, 3, 4}, {5, 3, 1}, {0, 3, 5}};
+                for (int lvl = 0; lvl < 2; ++lvl) {
+                    std::unordered_map<u64, u32> mid;
+                    std::vector<std::array<u32, 3>> next;
+                    auto getMid = [&](u32 a, u32 b) -> u32 {
+                        const u64 k = (static_cast<u64>(std::min(a, b)) << 32) | std::max(a, b);
+                        if (auto it = mid.find(k); it != mid.end()) return it->second;
+                        const auto& pa = verts[a];
+                        const auto& pb = verts[b];
+                        const f64 mx = pa[0] + pb[0], my = pa[1] + pb[1], mz = pa[2] + pb[2];
+                        const f64 d = std::sqrt(mx * mx + my * my + mz * mz);
+                        const u32 id = static_cast<u32>(verts.size());
+                        verts.push_back({mx / d, my / d, mz / d});
+                        mid.emplace(k, id);
+                        return id;
+                    };
+                    for (const auto& t : tris) {
+                        const u32 ab = getMid(t[0], t[1]);
+                        const u32 bc = getMid(t[1], t[2]);
+                        const u32 ca = getMid(t[2], t[0]);
+                        next.push_back({t[0], ab, ca});
+                        next.push_back({t[1], bc, ab});
+                        next.push_back({t[2], ca, bc});
+                        next.push_back({ab, bc, ca});
+                    }
+                    tris = std::move(next);
+                }
+                std::vector<f64> sphPos(verts.size() * 3u);
+                for (size_t i = 0; i < verts.size(); ++i) {
+                    sphPos[i * 3 + 0] = verts[i][0] * 50.0;
+                    sphPos[i * 3 + 1] = verts[i][1] * 50.0;
+                    sphPos[i * 3 + 2] = verts[i][2] * 50.0;
+                }
+                std::vector<u32> sphIdx(tris.size() * 3u);
+                for (size_t i = 0; i < tris.size(); ++i) {
+                    sphIdx[i * 3 + 0] = tris[i][0];
+                    sphIdx[i * 3 + 1] = tris[i][1];
+                    sphIdx[i * 3 + 2] = tris[i][2];
+                }
+                surface_recognition::RecognitionResult recSph{};
+                surface_recognition::recognizeMesh(
+                    nullptr, sphPos.data(), static_cast<u32>(verts.size()),
+                    sphIdx.data(), static_cast<u32>(sphIdx.size()), {}, recSph);
+                CHECK(recSph.hasData && recSph.report.spheres == 1u &&
+                      recSph.data.vertices.size() == 6u && recSph.data.segments.size() == 12u,
+                      "surface_recognition recognizes icosphere as exact 6v/12s spherical cage");
+            }
         }
     }
 

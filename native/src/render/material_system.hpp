@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/types.hpp"
+#include "geometry/normal_map_kernel.hpp"
 #include "gpu/dx12_context.hpp"
 #include "scene/material.hpp"
 #include "scene/scene_store.hpp"
@@ -30,17 +31,8 @@ public:
     // Standalone WIC image decoder (PNG/JPEG/BMP/WebP/TIFF/GIF from memory bytes -> RGBA8)
     static bool decodeImageBytes(std::span<const u8> encodedBytes, DecodedImageRgba8& outImage);
 
-    // Exact FrameNormalMaps 32-preset multi-band derived normal map generator (synchronized with index.html!)
-    struct NormalMapPreset {
-        f32  strength   = 3.0f;
-        f32  bands[3]   = {1.0f, 1.0f, 0.35f};
-        u32  mode       = 0u; // 0=Luma, 1=ChromaSat, 2=MorphBevel, 3=FeatureRelief
-        f32  gamma      = 1.0f;
-        bool hasRange   = false;
-        f32  rangeMin   = 0.0f;
-        f32  rangeMax   = 1.0f;
-        f32  feature[4] = {0.2f, 0.6f, 8.0f, 0.03f};
-    };
+    // Exact FrameNormalMaps 32-preset multi-band derived normal map generator (shared in geometry/normal_map_kernel)
+    using NormalMapPreset = frame::normal_map::NormalMapPreset;
     static NormalMapPreset lookupNormalMapPreset(std::string_view pathHint);
     static bool generateDerivedNormalMapRgba8(const DecodedImageRgba8& colorImg,
                                               DecodedImageRgba8& outNormal,
