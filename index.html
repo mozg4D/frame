@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-ojpGhiyS0QgA5OsQ6hvXzkokXyUILELKUEkbbY+D96o=">
-<meta name="frame-version" content="2026 22 dec 17:45">
+<meta name="frame-wasm" content="sha256-iTQOv1OXk1b01ZzDSpDB3gEQ0D7J0feaCahxZYkCQiU=">
+<meta name="frame-version" content="2026 22 dec 18:20">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -38819,48 +38819,6 @@ const FrameWasmCore=(()=>{
       try{return takeMesh(ex.frame_wasm_boolean(pA,meshA.positions.length/3,iA,meshA.indices.length,xA,pB,meshB.positions.length/3,iB,meshB.indices.length,xB,op,creaseAngleDeg));}
       finally{ex.frame_wasm_free(pA);ex.frame_wasm_free(iA);if(xA)ex.frame_wasm_free(xA);ex.frame_wasm_free(pB);ex.frame_wasm_free(iB);if(xB)ex.frame_wasm_free(xB);}
     },
-    retopoQem(mesh,opts={}){
-      requireReady();stats.geometryOps++;
-      const p=allocCopy(mesh.positions),i=allocCopy(mesh.indices),s=opts.selectedFaces?.length?allocCopy(Uint32Array.from(opts.selectedFaces)):0;
-      try{
-        const fl=((opts.preserveHardEdges??true)?1:0)|((opts.preserveBoundary??true)?2:0);
-        return takeMesh(ex.frame_wasm_retopo_qem(p, mesh.positions.length / 3, i, mesh.indices.length, s,
-            opts.selectedFaces?.length || 0,
-            opts.targetTriangles || 0,
-            opts.targetRatio ?? 0.5,
-            opts.curvatureWeight ?? 2,
-            opts.maxDeviation || 0,
-            opts.smoothRadius || 0,
-            opts.creaseAngleDeg ?? 44,
-            fl,
-            opts.smoothIterations || 0
-          ));
-      }finally{ex.frame_wasm_free(p);ex.frame_wasm_free(i);if(s)ex.frame_wasm_free(s);}
-    },
-    subdivide(mesh,levels=1,smoothLoop=false,creaseAngleDeg=44){
-      requireReady();stats.geometryOps++;
-      const p=allocCopy(mesh.positions),i=allocCopy(mesh.indices);
-      try{return takeMesh(ex.frame_wasm_subdivide(p,mesh.positions.length/3,i,mesh.indices.length,levels,smoothLoop?1:0,creaseAngleDeg));}
-      finally{ex.frame_wasm_free(p);ex.frame_wasm_free(i);}
-    },
-    planeSlice(mesh,pt,nrm,discardNeg=true,capCut=true,creaseAngleDeg=44){
-      requireReady();stats.geometryOps++;
-      const p=allocCopy(mesh.positions),i=allocCopy(mesh.indices);
-      try{return takeMesh(ex.frame_wasm_plane_slice(p,mesh.positions.length/3,i,mesh.indices.length,pt[0],pt[1],pt[2],nrm[0],nrm[1],nrm[2],discardNeg?1:0,capCut?1:0,creaseAngleDeg));}
-      finally{ex.frame_wasm_free(p);ex.frame_wasm_free(i);}
-    },
-    evalSplinePatch(spl1Bytes,mode='cad',subdiv=6,lodScale=1){
-      requireReady();stats.geometryOps++;
-      const p=allocCopy(spl1Bytes);
-      try{return takeMesh(ex.frame_wasm_spline_patch_eval(p,spl1Bytes.byteLength,mode==='organic'?1:0,subdiv,lodScale));}
-      finally{ex.frame_wasm_free(p);}
-    },
-    projectUv(mesh,kind=0,angleLimitDeg=62,margin=0.012,creaseAngleDeg=44){
-      requireReady();stats.geometryOps++;
-      const p=allocCopy(mesh.positions),i=allocCopy(mesh.indices);
-      try{return takeMesh(ex.frame_wasm_uv_project(p,mesh.positions.length/3,i,mesh.indices.length,kind,angleLimitDeg,margin,creaseAngleDeg));}
-      finally{ex.frame_wasm_free(p);ex.frame_wasm_free(i);}
-    },
     makePlant(p,withPreview=false){
       requireReady();stats.geometryOps++;
       const presets=['bush','spruce','oak','poplar','pine','birch','palm','willow','fern','shrub','grass','tall-grass','daisy','poppy','lavender','iris'];
@@ -38894,8 +38852,6 @@ const FrameWasmCore=(()=>{
       const raw=takeBytes(ex.frame_wasm_plant_bark_pixels()),plane=192*192*4;
       return {color:raw.slice(0,plane),normal:raw.slice(plane,plane*2)};
     },
-    gzipCompress(bytes){requireReady();const p=allocCopy(bytes);try{return takeBytes(ex.frame_wasm_gzip_compress(p,bytes.byteLength));}finally{ex.frame_wasm_free(p);}},
-    gzipDecompress(bytes,maxDecoded=0){requireReady();const p=allocCopy(bytes);try{return takeBytes(ex.frame_wasm_gzip_decompress(p,bytes.byteLength,maxDecoded>>>0));}finally{ex.frame_wasm_free(p);}},
     splinePrimitive(type,params,applyOffset=false){requireReady();stats.splinePrimitives++;return spHelpers.splinePrimitive(ex,mem,lastErr,allocCopy,takeBytes,type,params,applyOffset);},
     splineFontControlBytes(){requireReady();return takeBytes(ex.frame_wasm_spline_font_control_bytes());},
     hardwareCatalogue(){requireReady();return spHelpers.hardwareCatalogue(ex,mem,lastErr,takeBytes);},

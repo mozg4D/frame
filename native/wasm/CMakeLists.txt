@@ -99,7 +99,7 @@ function(frame_configure_standalone_wasm TARGET_NAME EXPORT_LIST)
     endif()
 endfunction()
 
-# Target A: Pure Geometry Engine WASM (Boolean, Unite, Retopo, SplinePatch, RMF-Ribbon Plan, CAD, UV, Plants)
+# Target A: Pure Geometry Engine WASM (Boolean, Unite kernel, Plants)
 set(GEOM_EXPORTS
     _frame_wasm_abi_version
     _frame_wasm_core_source_id
@@ -112,21 +112,7 @@ set(GEOM_EXPORTS
     _frame_wasm_bytes_ptr
     _frame_wasm_bytes_len
     _frame_wasm_bytes_free
-    _frame_wasm_rmf_plan_header
-    _frame_wasm_rmf_plan_free
     _frame_wasm_boolean
-    _frame_wasm_unite
-    _frame_wasm_retopo_qem
-    _frame_wasm_isotropic_remesh
-    _frame_wasm_subdivide
-    _frame_wasm_taubin_smooth
-    _frame_wasm_plane_slice
-    _frame_wasm_spline_patch_eval
-    _frame_wasm_spline_patch_rmf_plan
-    _frame_wasm_param_solid_from_spl1
-    _frame_wasm_uv_project
-    _frame_wasm_procedural_plant
-    _frame_wasm_plant_texture_png
     _frame_wasm_plant_build_web
     _frame_wasm_plant_web_header
     _frame_wasm_plant_web_free
