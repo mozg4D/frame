@@ -12,7 +12,6 @@ import {gunzipSync} from 'node:zlib';
 import {launch, ready} from '../tools/browser.mjs';
 import {connectNativeBridge, option, repoRoot} from './native-test-harness.mjs';
 import {compareGeneratorCages} from './generator-cage-parity.mjs';
-import {loadFrameWasm, WasmFormat} from '../native/wasm/frame_wasm_loader.mjs';
 
 const executable = resolve(repoRoot, option('binary','Frame.exe'));
 const digest = bytes => createHash('sha256').update(bytes).digest('base64');
@@ -800,7 +799,6 @@ async function customSplineClonerPair(web, native) {
   assert.ok(afterSamples > beforeSamples, `Expected splineSamples to increase (${beforeSamples} -> ${afterSamples})`);
 
   const saved = await web('scene.export', { includeData: true });
-  const hashBytes = Buffer.from(saved.base64, 'base64');
   await native('scene.new');
   await native('scene.open', { name: 'custom-spline-cloner.hash', base64: saved.base64 });
   const nativeCloner = (await native('scene.inspect')).objects.find(o => o.type === 'cloner');
@@ -817,14 +815,6 @@ async function customSplineClonerPair(web, native) {
     native('diagnostics.replicas', { id: nativeCloner.hash, limit: 1000 }),
   ]);
   compare('custom spline object cloner (parallel)', webParallel.copies, nativeParallel.copies, 1e-9);
-
-  // Standalone WASM HASH -> STL must evaluate the Cloner via shared adaptive spline sampling.
-  const loader = await loadFrameWasm(wasm);
-  const stlBytes = loader.convertFormat(WasmFormat.HASH, hashBytes, WasmFormat.STL, 0.001);
-  assert.ok(stlBytes.byteLength >= 84, 'Standalone WASM STL output too small');
-  const stlTris = new DataView(stlBytes.buffer, stlBytes.byteOffset, stlBytes.byteLength).getUint32(80, true);
-  assert.equal(stlTris, webTangent.count, `WASM HASH->STL triangle count ${stlTris} != adaptive Cloner count ${webTangent.count}`);
-  console.log('PASS standalone WASM HASH->STL adaptive spline cloner', stlTris, 'triangles, splineSamples delta', afterSamples - beforeSamples);
 }
 
 async function splinePatchPair(web, native) {
@@ -1150,62 +1140,6 @@ try {
     const outAfter = (await web('diagnostics.frame')).wasm.stats.splineOutlines;
     assert.ok(outAfter > outBefore, `splineOutlines did not increase (${outBefore} -> ${outAfter})`);
     console.log('PASS splineOutlines WASM stat delta: +' + (outAfter - outBefore));
-  }
-  // Verify standalone WASM HASH->STL evaluates Extrude (12 exact, <=0.001 mm) + Lathe + Sweep (CPU evalPatch fallback, Y-up bounds match <=1.5 mm).
-  {
-    const loader = await loadFrameWasm(wasm);
-    const stlBoundsYUp = (bytes) => {
-      const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-      const tris = dv.getUint32(80, true);
-      assert.equal(bytes.byteLength, 84 + tris * 50, 'Standalone WASM STL byte length');
-      const sMin = [Infinity, Infinity, Infinity], sMax = [-Infinity, -Infinity, -Infinity];
-      for (let p = 84; p < bytes.byteLength; p += 50) {
-        for (let v = 0; v < 3; v++) {
-          const sx = dv.getFloat32(p + 12 + v * 12, true);
-          const sy = dv.getFloat32(p + 12 + v * 12 + 4, true);
-          const sz = dv.getFloat32(p + 12 + v * 12 + 8, true);
-          const yUp = [sx, sz, -sy];
-          for (let k = 0; k < 3; k++) {
-            assert.ok(Number.isFinite(yUp[k]), 'Non-finite vertex in standalone WASM STL');
-            if (yUp[k] < sMin[k]) sMin[k] = yUp[k];
-            if (yUp[k] > sMax[k]) sMax[k] = yUp[k];
-          }
-        }
-      }
-      return { tris, min: sMin, max: sMax };
-    };
-    const maxBoundsDelta = (aMin, aMax, bMin, bMax) => Math.max(
-      ...aMin.map((v, k) => Math.abs(v - bMin[k])),
-      ...aMax.map((v, k) => Math.abs(v - bMax[k])),
-    );
-
-    await web('scene.new');
-    const p1 = await web('scene.create', { type: 'square', params: { 'side 1': 20, 'side 2': 10 } });
-    const exOnly = await web('scene.create', { type: 'extrude', inputs: [p1.hash], params: { offset: 15 } });
-    const exOnlyMesh = await web('diagnostics.mesh', { id: exOnly.hash, geometry: true });
-    const exSaved = await web('scene.export', { includeData: true });
-    const exStl = loader.convertFormat(WasmFormat.HASH, Buffer.from(exSaved.base64, 'base64'), WasmFormat.STL, 0.001);
-    const exStats = stlBoundsYUp(exStl);
-    assert.equal(exStats.tris, 12, 'Standalone WASM Extrude exact 12 triangles');
-    assert.equal(exStats.tris, exOnlyMesh.triangles, 'Standalone WASM Extrude matches WebGPU');
-    const exBoundsDelta = maxBoundsDelta(exOnlyMesh.bounds.min, exOnlyMesh.bounds.max, exStats.min, exStats.max);
-    assert.ok(exBoundsDelta <= 0.001, `Standalone WASM Extrude bounds delta ${exBoundsDelta} mm > 0.001 mm`);
-
-    const p2 = await web('scene.create', { type: 'helix', params: { turns: 1, pitch: 10 } });
-    const p2b = await web('scene.create', { type: 'circle', params: { diameter: 16 } });
-    const p3 = await web('scene.create', { type: 'helix', params: { turns: 1, pitch: 10 } });
-    const ltObj = await web('scene.create', { type: 'lathe', inputs: [p2.hash], params: { angle: 180 } });
-    const swObj = await web('scene.create', { type: 'sweep', inputs: [p2b.hash, p3.hash], params: { movement: 'tangent' } });
-    const webMeshes = await Promise.all([exOnly.hash, ltObj.hash, swObj.hash].map(h => web('diagnostics.mesh', { id: h, geometry: true })));
-    const webMin = [0, 1, 2].map(k => Math.min(...webMeshes.map(m => m.bounds.min[k])));
-    const webMax = [0, 1, 2].map(k => Math.max(...webMeshes.map(m => m.bounds.max[k])));
-    const saved = await web('scene.export', { includeData: true });
-    const stlBytes = loader.convertFormat(WasmFormat.HASH, Buffer.from(saved.base64, 'base64'), WasmFormat.STL, 0.001);
-    const combined = stlBoundsYUp(stlBytes);
-    assert.ok(combined.tris > 1000, `Standalone WASM Extrude+Lathe+Sweep tris too small: ${combined.tris}`);
-    const boundsDelta = maxBoundsDelta(webMin, webMax, combined.min, combined.max);
-    assert.ok(boundsDelta <= 1.5, `Standalone WASM STL Y-up bounds delta ${boundsDelta} mm > 1.5 mm`);
-    console.log(`PASS standalone WASM HASH->STL Extrude (12 exact, delta ${exBoundsDelta.toFixed(6)} mm) + Lathe + Sweep (${combined.tris} CPU tris, Y-up bounds delta ${boundsDelta.toFixed(6)} mm)`);
   }
   await splineProfilePair(web,native);
   await splinePatchPair(web,native);

@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-r61dev7gX0joJGOIJjMmSCqkK2nyDBivPoFkP+4Sc1k=">
-<meta name="frame-version" content="2026 22 dec 16:36">
+<meta name="frame-wasm" content="sha256-ojpGhiyS0QgA5OsQ6hvXzkokXyUILELKUEkbbY+D96o=">
+<meta name="frame-version" content="2026 22 dec 17:45">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -38893,24 +38893,6 @@ const FrameWasmCore=(()=>{
       requireReady();stats.geometryOps++;
       const raw=takeBytes(ex.frame_wasm_plant_bark_pixels()),plane=192*192*4;
       return {color:raw.slice(0,plane),normal:raw.slice(plane,plane*2)};
-    },
-    convertFormat(srcFmt,bytes,dstFmt,mmScale=0.001){
-      requireReady();stats.ioOps++;
-      const p=allocCopy(bytes);
-      try{return takeBytes(ex.frame_wasm_io_convert(srcFmt,p,bytes.byteLength,dstFmt,mmScale));}
-      finally{ex.frame_wasm_free(p);}
-    },
-    hashToShareUrl(hashBytes){
-      requireReady();stats.ioOps++;
-      const p=allocCopy(hashBytes);
-      try{return td.decode(takeBytes(ex.frame_wasm_hash_to_share_url(p,hashBytes.byteLength)));}
-      finally{ex.frame_wasm_free(p);}
-    },
-    shareUrlToHash(url){
-      requireReady();stats.ioOps++;
-      const b=te.encode(url),p=allocCopy(b);
-      try{return takeBytes(ex.frame_wasm_share_url_to_hash(p,b.byteLength));}
-      finally{ex.frame_wasm_free(p);}
     },
     gzipCompress(bytes){requireReady();const p=allocCopy(bytes);try{return takeBytes(ex.frame_wasm_gzip_compress(p,bytes.byteLength));}finally{ex.frame_wasm_free(p);}},
     gzipDecompress(bytes,maxDecoded=0){requireReady();const p=allocCopy(bytes);try{return takeBytes(ex.frame_wasm_gzip_decompress(p,bytes.byteLength,maxDecoded>>>0));}finally{ex.frame_wasm_free(p);}},

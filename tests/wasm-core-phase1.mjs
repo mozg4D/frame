@@ -7,7 +7,7 @@ import zlib from 'node:zlib';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
-import { loadFrameWasm, WasmFormat, WasmBooleanOp, WasmUvKind } from '../native/wasm/frame_wasm_loader.mjs';
+import { loadFrameWasm, WasmBooleanOp, WasmUvKind } from '../native/wasm/frame_wasm_loader.mjs';
 import { printSuiteResult } from './test-policy.mjs';
 const _verbose = process.argv.includes('--verbose') || process.argv.includes('--json');
 const log = (...args) => { if (_verbose) console.log(...args); };
@@ -163,8 +163,6 @@ export async function runSuiteForProfile(profileName) {
 
     assert.equal(geom.abiVersion(), 1);
     assert.equal(coreIo.abiVersion(), 1);
-    assert.equal(geom.hasIo, shipped);
-    assert.equal(coreIo.hasIo, true);
     console.log(`Load+instantiate: geometry=${geomLoadMs.toFixed(1)}ms, core_io=${ioLoadMs.toFixed(1)}ms`);
 
     // 1. Boolean CSG (Union / Subtract / Intersect)
@@ -290,62 +288,7 @@ export async function runSuiteForProfile(profileName) {
     assertMeshValid(spEval.res, 'SplinePatch 2304-cell CPU eval');
     console.log(`SplinePatch 2,304 cells: RMF-Plan CAD=${rmfCad.res.triCount} tris in ${rmfCad.ms.toFixed(2)}ms | Organic=${rmfOrg.res.triCount} tris in ${rmfOrg.ms.toFixed(2)}ms | CPU Eval=${spEval.res.triCount} tris in ${spEval.ms.toFixed(2)}ms`);
 
-    // 6. Full Scene & 11-Format I/O Verification on real fixtures
-    const carBytes = fs.readFileSync(path.join(ROOT, 'models/car.hash'));
-    const carFlat = measureMs(() => coreIo.importFlatScene(WasmFormat.HASH, carBytes, 0.001));
-    assert(carFlat.res.meshCount >= 1 && carFlat.res.materialCount >= 9, `Car import unexpected: ${JSON.stringify(carFlat.res, (k,v)=>ArrayBuffer.isView(v)?`[${v.length}]`:v)}`);
-    const carTotalTris = carFlat.res.meshes.reduce((s, m) => s + m.triCount, 0);
-    console.log(`HASH Flat Import (models/car.hash, ${(carBytes.length/1024).toFixed(1)}KB): ${carFlat.res.entityCount} entities, ${carFlat.res.meshCount} meshes (${carTotalTris} tris), ${carFlat.res.materialCount} mats, ${carFlat.res.importedFaceMasks} masks in ${carFlat.ms.toFixed(2)}ms`);
-
-    const humanBytes = fs.readFileSync(path.join(ROOT, 'models/human-female-1-standing.hash'));
-    const humanFlat = measureMs(() => coreIo.importFlatScene(WasmFormat.HASH, humanBytes, 0.001));
-    assert(humanFlat.res.meshCount >= 1);
-
-    const zooBytes = fs.readFileSync(path.join(ROOT, 'tests/scenes/spline-surface-zoo.hash'));
-    const zooFlat = measureMs(() => coreIo.importFlatScene(WasmFormat.HASH, zooBytes, 0.001));
-    assert(zooFlat.res.meshCount >= 1 && zooFlat.res.assetCount >= 1);
-    console.log(`HASH Fixtures: human=${humanFlat.res.meshes.reduce((s,m)=>s+m.triCount,0)} tris (${humanFlat.ms.toFixed(2)}ms) | spline-surface-zoo=${zooFlat.res.meshCount} meshes, ${zooFlat.res.assetCount} assets (${zooFlat.ms.toFixed(2)}ms)`);
-
-    // 11-format round-trips using car.hash (and cube HASH for STEP/DXF/SVG speed)
-    const cubeHashBytes = fs.readFileSync(path.join(ROOT, 'tests/scenes/october26-cube.hash'));
-    const formatsToRoundTrip = [
-        ['STL',  WasmFormat.STL],
-        ['OBJ',  WasmFormat.OBJ],
-        ['GLB',  WasmFormat.GLB],
-        ['STEP', WasmFormat.STEP],
-        ['3MF',  WasmFormat.THREEMF],
-        ['PLY',  WasmFormat.PLY],
-        ['VTK',  WasmFormat.VTK],
-        ['DXF',  WasmFormat.DXF],
-    ];
-    const rtSummary = [];
-    for (const [label, fmt] of formatsToRoundTrip) {
-        const exp = measureMs(() => coreIo.convertFormat(WasmFormat.HASH, cubeHashBytes, fmt, 0.001));
-        assert(exp.res.length > 32, `${label} export too small: ${exp.res.length}`);
-        if (fmt === WasmFormat.GLB) assert.equal(Buffer.from(exp.res.slice(0, 4)).toString('ascii'), 'glTF');
-        if (fmt === WasmFormat.STEP) assert(Buffer.from(exp.res.slice(0, 64)).toString('ascii').includes('ISO-10303-21'));
-        if (fmt === WasmFormat.THREEMF) assert(exp.res[0] === 0x50 && exp.res[1] === 0x4B);
-        const imp = measureMs(() => coreIo.importFlatScene(fmt, exp.res, 0.001));
-        assert(imp.res.entityCount >= 1, `${label} re-import failed`);
-        rtSummary.push(`${label}(${exp.res.length}B, ${(exp.ms + imp.ms).toFixed(1)}ms)`);
-    }
-    // SVG case-insensitive physical units (BUG-P032 check!)
-    const svgText = '<svg xmlns="http://www.w3.org/2000/svg" width="25.4MM" height="12.7MM" viewBox="0 0 25.4 12.7"><path d="M 0 0 L 25.4 0 L 25.4 12.7 Z"/></svg>';
-    const svgHash = coreIo.convertFormat(WasmFormat.SVG, Buffer.from(svgText, 'utf8'), WasmFormat.HASH, 0.001);
-    assert(svgHash.length > 64, 'SVG uppercase MM unit import failed');
-    // Share URL round-trip
-    const shareUrl = coreIo.hashToShareUrl(cubeHashBytes);
-    assert(shareUrl.includes('#scene=v1.'), `Unexpected share URL: ${shareUrl.slice(0, 60)}`);
-    const shareBack = coreIo.shareUrlToHash(shareUrl);
-    assert(shareBack.length > 64);
-    // Validate that Web's own FrameHash accepts WASM-exported HASH!
-    const sReader = webHash.reader(new Blob([shareBack]));
-    const sIdx = await sReader.index();
-    assert(sIdx.size > 0, 'Web FrameHash failed to index WASM-produced HASH');
-    assert.equal((await sReader.read(sIdx.get(webHash.K.version)))[0], 1);
-    console.log(`11-Format Roundtrips: ${rtSummary.join(', ')} + SVG(uppercase MM) + ShareURL -> Web FrameHash OK`);
-
-    // 7. Memory Leak Stability Check (50 iterations)
+    // 6. Memory Leak Stability Check (50 iterations)
     const memBefore = geom.memory.buffer.byteLength;
     for (let k = 0; k < 50; ++k) {
         const r = geom.boolean(boxA, boxB, WasmBooleanOp.SUBTRACT);
@@ -354,23 +297,6 @@ export async function runSuiteForProfile(profileName) {
     const memAfter = geom.memory.buffer.byteLength;
     assert.equal(memAfter, memBefore, `WASM linear memory grew during 50 repeated ops: ${memBefore} -> ${memAfter}`);
     console.log(`Memory stability (50x Boolean): ${(memAfter / (1024 * 1024)).toFixed(1)} MiB (0 bytes growth)`);
-
-    // 8. Head-to-Head Benchmarks: WASM vs Web JS HASH decode on car.hash
-    const wasmCarMs = [];
-    for (let k = 0; k < 5; ++k) {
-        const { ms } = measureMs(() => coreIo.importFlatScene(WasmFormat.HASH, carBytes, 0.001));
-        wasmCarMs.push(ms);
-    }
-    const jsCarMs = [];
-    for (let k = 0; k < 5; ++k) {
-        const t0 = performance.now();
-        const r = webHash.reader(new Blob([carBytes]));
-        const idx = await r.index();
-        for (const [, rec] of idx) await r.read(rec);
-        jsCarMs.push(performance.now() - t0);
-    }
-    const med = (a) => [...a].sort((x, y) => x - y)[Math.floor(a.length / 2)];
-    console.log(`Benchmark HASH (car.hash): WASM full import+normals=${med(wasmCarMs).toFixed(2)}ms vs Web JS decode-only=${med(jsCarMs).toFixed(2)}ms (${(med(jsCarMs)/med(wasmCarMs)).toFixed(1)}x faster)`);
 
     const geomBrKB = +(zlib.brotliCompressSync(geomBytes, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 11 } }).length / 1024).toFixed(1);
     const ioBrKB   = +(zlib.brotliCompressSync(ioBytes, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 11 } }).length / 1024).toFixed(1);
@@ -390,8 +316,6 @@ export async function runSuiteForProfile(profileName) {
         unite48Ms: +uniteSmooth.ms.toFixed(1),
         qemMs: +qem.ms.toFixed(1),
         rmfCad2304Ms: +rmfCad.ms.toFixed(1),
-        carWasmMs: +med(wasmCarMs).toFixed(2),
-        carJsMs: +med(jsCarMs).toFixed(2),
     };
 }
 
@@ -409,7 +333,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
         catch (error) { results.push({profile, pass: false, error: error.stack || error.message}); }
     }
     console.log = origLog;
-    const report = {pass: results.every(result => result.pass), scope: 'C++ WASM and JS CPU only', checks: results.length * 12, results};
+    const report = {pass: results.every(result => result.pass), scope: 'C++ WASM and JS CPU only', checks: results.length * 10, results};
     fs.mkdirSync(path.join(ROOT, 'tests/results'), {recursive: true});
     fs.writeFileSync(path.join(ROOT, 'tests/results/wasm-core-phase1.json'), JSON.stringify(report, null, 2));
     printSuiteResult('wasm-core-phase1', report, performance.now() - started);
