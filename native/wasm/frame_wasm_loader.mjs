@@ -226,7 +226,6 @@ export async function loadFrameWasm(wasmSource) {
     const api = {
         exports: ex,
         memory: mem,
-        hasIo: typeof ex.frame_wasm_io_convert === 'function',
         abiVersion: () => ex.frame_wasm_abi_version(),
 
         boolean(meshA, meshB, op = WasmBooleanOp.SUBTRACT, opts = {}) {
@@ -562,69 +561,6 @@ export async function loadFrameWasm(wasmSource) {
                 color: raw.slice(0, plane),
                 normal: raw.slice(plane, plane * 2),
             };
-        },
-
-        convertFormat(srcFormat, bytes, dstFormat, mmToSceneScale = 0.001) {
-            if (!api.hasIo) throw new Error('WASM binary built without I/O module');
-            const ptr = allocBytes(bytes);
-            try {
-                const h = ex.frame_wasm_io_convert(srcFormat, ptr, bytes.byteLength, dstFormat, mmToSceneScale);
-                return takeBytesHandle(h);
-            } finally {
-                ex.frame_wasm_free(ptr);
-            }
-        },
-
-        importFlatScene(srcFormat, bytes, mmToSceneScale = 0.001) {
-            if (!api.hasIo) throw new Error('WASM binary built without I/O module');
-            const ptr = allocBytes(bytes);
-            let sceneHandle = 0;
-            try {
-                sceneHandle = ex.frame_wasm_io_import_flat(srcFormat, ptr, bytes.byteLength, mmToSceneScale);
-                if (!sceneHandle) throw new Error(lastError());
-                const hp = ex.frame_wasm_flat_scene_header(sceneHandle);
-                const view = dv();
-                const entityCount       = view.getUint32(hp + 0, true);
-                const meshCount         = view.getUint32(hp + 4, true);
-                const materialCount     = view.getUint32(hp + 8, true);
-                const assetCount        = view.getUint32(hp + 12, true);
-                const evaluatedSplines  = view.getUint32(hp + 16, true);
-                const importedFaceMasks = view.getUint32(hp + 20, true);
-                const boundsMin = [view.getFloat32(hp + 24, true), view.getFloat32(hp + 28, true), view.getFloat32(hp + 32, true)];
-                const boundsMax = [view.getFloat32(hp + 36, true), view.getFloat32(hp + 40, true), view.getFloat32(hp + 44, true)];
-                const meshes = [];
-                for (let m = 0; m < meshCount; ++m) {
-                    const mp = ex.frame_wasm_flat_scene_mesh(sceneHandle, m);
-                    meshes.push(readMeshFromHeaderPtr(mp));
-                }
-                return { entityCount, meshCount, materialCount, assetCount, evaluatedSplines, importedFaceMasks, boundsMin, boundsMax, meshes };
-            } finally {
-                ex.frame_wasm_free(ptr);
-                if (sceneHandle) ex.frame_wasm_flat_scene_free(sceneHandle);
-            }
-        },
-
-        hashToShareUrl(hashBytes) {
-            if (!api.hasIo) throw new Error('WASM binary built without I/O module');
-            const ptr = allocBytes(hashBytes);
-            try {
-                const h = ex.frame_wasm_hash_to_share_url(ptr, hashBytes.byteLength);
-                return textDecoder.decode(takeBytesHandle(h));
-            } finally {
-                ex.frame_wasm_free(ptr);
-            }
-        },
-
-        shareUrlToHash(url) {
-            if (!api.hasIo) throw new Error('WASM binary built without I/O module');
-            const bytes = textEncoder.encode(url);
-            const ptr = allocBytes(bytes);
-            try {
-                const h = ex.frame_wasm_share_url_to_hash(ptr, bytes.byteLength);
-                return takeBytesHandle(h);
-            } finally {
-                ex.frame_wasm_free(ptr);
-            }
         },
 
         gzipCompress(bytes) {

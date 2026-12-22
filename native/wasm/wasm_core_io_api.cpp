@@ -1,23 +1,12 @@
 #include "frame_wasm_abi.hpp"
 
-#include "core/job_system.hpp"
-#include "geometry/canonical_mesh.hpp"
-#include "geometry/mesh_boolean.hpp"
-#include "io/extra_io.hpp"
-#include "io/gltf_io.hpp"
 #include "io/gzip_codec.hpp"
 #include "io/hash_codec.hpp"
-#include "io/mesh_io.hpp"
-#include "io/step_io.hpp"
-#include "scene/scene_store.hpp"
 
 #include <cmath>
 #include <cstring>
-#include <memory>
 #include <limits>
-#include <optional>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 #ifdef __EMSCRIPTEN__
@@ -32,20 +21,6 @@ namespace frame::wasm_abi {
 
 namespace {
 
-struct FlatSceneSlot {
-    SceneStore                   scene;
-    std::vector<CanonicalMesh>   meshes;
-    std::vector<WasmMeshHeader>  meshHeaders;
-    WasmFlatSceneHeader          header{};
-};
-
-uint32_t gNextSceneHandle = 1u;
-std::unordered_map<uint32_t, std::unique_ptr<FlatSceneSlot>> gScenes;
-
-inline uint32_t ptrToU32(const void* p) {
-    return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p));
-}
-
 bool validInputBytes(const void* p, size_t size) {
     if (!p) return size == 0;
 #ifdef __EMSCRIPTEN__
@@ -57,256 +32,12 @@ bool validInputBytes(const void* p, size_t size) {
 #endif
 }
 
-bool importFormatIntoScene(uint32_t fmt, std::span<const u8> bytes, double mmScale,
-                           SceneStore& scene, std::vector<CanonicalMesh>& meshes,
-                           JobSystem& jobs, WasmFlatSceneHeader& outMeta, std::string& err) {
-    outMeta = WasmFlatSceneHeader{};
-    const f64 s = mmScale > 0.0 ? mmScale : 0.001;
-
-    if (fmt == kFormatHash) {
-        hash::HashDocument doc{};
-        if (!hash::decodeHashBytes(bytes, doc, &err)) return false;
-        hash::HashImportResult res{};
-        if (!hash::importHashToScene(doc, scene, meshes, jobs, res, s, nullptr)) {
-            err = "HASH scene import failed";
-            return false;
-        }
-        outMeta.entityCount       = scene.count();
-        outMeta.meshCount         = static_cast<uint32_t>(meshes.size());
-        outMeta.materialCount     = static_cast<uint32_t>(scene.materials().size());
-        outMeta.assetCount        = res.importedAssets;
-        outMeta.evaluatedSplines  = res.evaluatedSplines;
-        outMeta.importedFaceMasks = res.importedFaceMasks;
-        outMeta.boundsMin[0] = res.worldBounds.min.x; outMeta.boundsMin[1] = res.worldBounds.min.y; outMeta.boundsMin[2] = res.worldBounds.min.z;
-        outMeta.boundsMax[0] = res.worldBounds.max.x; outMeta.boundsMax[1] = res.worldBounds.max.y; outMeta.boundsMax[2] = res.worldBounds.max.z;
-        return true;
-    }
-
-    io::MeshImportResult mr{};
-    bool ok = false;
-    switch (fmt) {
-    case kFormatStl:  ok = io::importStlBytes(bytes, "Import", scene, meshes, jobs, mr, false, s, &err); break;
-    case kFormatObj:  ok = io::importObjBytes(bytes, "Import", {}, scene, meshes, jobs, mr, false, s, &err); break;
-    case kFormatGlb:  ok = io::importGlbBytes(bytes, "Import", scene, meshes, jobs, mr, false, &err); break;
-    case kFormatStep: ok = io::importStepBytes(bytes, "Import", scene, meshes, jobs, mr, false, &err); break;
-    case kFormatPly:  ok = io::importPlyBytes(bytes, "Import", scene, meshes, jobs, mr, false, s, &err); break;
-    case kFormatVtk:  ok = io::importVtkBytes(bytes, "Import", scene, meshes, jobs, mr, false, s, &err); break;
-    case kFormat3mf:  ok = io::import3mfBytes(bytes, "Import", scene, meshes, jobs, mr, false, s, &err); break;
-    case kFormatSvg:  ok = io::importSvgBytes(bytes, "Import", scene, jobs, mr, false, s, &err); break;
-    case kFormatDxf:  ok = io::importDxfBytes(bytes, "Import", scene, meshes, jobs, mr, false, s, &err); break;
-    default:
-        err = "Unsupported import format ID";
-        return false;
-    }
-    if (!ok) return false;
-
-    outMeta.entityCount   = scene.count();
-    outMeta.meshCount     = static_cast<uint32_t>(meshes.size());
-    outMeta.materialCount = static_cast<uint32_t>(scene.materials().size());
-    outMeta.assetCount    = mr.importedAssets;
-    outMeta.boundsMin[0] = mr.worldBounds.min.x; outMeta.boundsMin[1] = mr.worldBounds.min.y; outMeta.boundsMin[2] = mr.worldBounds.min.z;
-    outMeta.boundsMax[0] = mr.worldBounds.max.x; outMeta.boundsMax[1] = mr.worldBounds.max.y; outMeta.boundsMax[2] = mr.worldBounds.max.z;
-    return true;
-}
-
-bool exportSceneToFormat(uint32_t fmt, const SceneStore& scene, std::span<const CanonicalMesh> meshes,
-                         double sceneToMmScale, std::vector<u8>& outBytes, std::string& err) {
-    const f64 s = sceneToMmScale > 0.0 ? sceneToMmScale : 1000.0;
-    outBytes.clear();
-    switch (fmt) {
-    case kFormatHash: return hash::exportSceneToHash(scene, meshes, outBytes, s, true, nullptr);
-    case kFormatStl:  return io::exportSceneToStlBytes(scene, meshes, outBytes, s);
-    case kFormatObj: {
-        std::string objText;
-        if (!io::exportSceneToObjText(scene, meshes, objText, nullptr, "", s)) return false;
-        outBytes.assign(objText.begin(), objText.end());
-        return true;
-    }
-    case kFormatGlb:  return io::exportSceneToGlbBytes(scene, meshes, outBytes);
-    case kFormatStep: return io::exportSceneToStepBytes(scene, meshes, outBytes, s);
-    case kFormatPly:  return io::exportSceneToPlyBytes(scene, meshes, outBytes, true, s);
-    case kFormatVtk:  return io::exportSceneToVtkBytes(scene, meshes, outBytes, s);
-    case kFormat3mf:  return io::exportSceneTo3mfBytes(scene, meshes, outBytes, s);
-    case kFormatSvg:  return io::exportSceneToSvgBytes(scene, meshes, outBytes, s);
-    case kFormatDxf:  return io::exportSceneToDxfBytes(scene, meshes, outBytes, s);
-    case kFormatGltf: return io::exportSceneToGltfJsonBytes(scene, meshes, outBytes);
-    default:
-        err = "Unsupported export format ID";
-        return false;
-    }
-}
-
 } // namespace
 
 } // namespace frame::wasm_abi
 
 using namespace frame;
 using namespace frame::wasm_abi;
-
-// Universal in-memory converter across all 11 Frame formats (e.g. STEP -> HASH, HASH -> GLB, 3MF -> HASH)
-FRAME_WASM_EXPORT uint32_t frame_wasm_io_convert(
-    uint32_t srcFormat, const uint8_t* srcPtr, uint32_t srcLen,
-    uint32_t dstFormat, double mmToSceneScale) {
-    setLastError("");
-    if (!srcPtr || srcLen == 0u) {
-        setLastError("Empty input bytes");
-        return 0u;
-    }
-    if (!validInputBytes(srcPtr, srcLen)) {
-        setLastError("Out-of-bounds input bytes");
-        return 0u;
-    }
-    if (!std::isfinite(mmToSceneScale)) {
-        setLastError("Import scale must be finite");
-        return 0u;
-    }
-    // Conversion is content-addressed. Normal editor imports still receive fresh
-    // identities, and an existing HASH keeps its authored GUIDs unchanged.
-    std::optional<io::ScopedImportIdentity> identity;
-    if (srcFormat != kFormatHash) identity.emplace(srcFormat, std::span<const u8>(srcPtr, srcLen));
-    JobSystem jobs(0);
-    SceneStore scene;
-    std::vector<CanonicalMesh> meshes;
-    WasmFlatSceneHeader meta{};
-    std::string err;
-    const double s = mmToSceneScale > 0.0 ? mmToSceneScale : 0.001;
-    if (!importFormatIntoScene(srcFormat, std::span<const u8>(srcPtr, srcLen), s, scene, meshes, jobs, meta, err)) {
-        setLastError(err.empty() ? "Import failed" : err);
-        return 0u;
-    }
-    scene.evaluateHierarchy(jobs);
-
-    std::vector<u8> outBytes;
-    if (!exportSceneToFormat(dstFormat, scene, meshes, 1.0 / s, outBytes, err)) {
-        setLastError(err.empty() ? "Export failed" : err);
-        return 0u;
-    }
-    return storeBytesResult(std::move(outBytes));
-}
-
-// Direct import into zero-copy flat scene memory (avoids re-encoding HASH when uploading straight to WebGPU!)
-FRAME_WASM_EXPORT uint32_t frame_wasm_io_import_flat(
-    uint32_t srcFormat, const uint8_t* srcPtr, uint32_t srcLen, double mmToSceneScale) {
-    setLastError("");
-    if (!srcPtr || srcLen == 0u) {
-        setLastError("Empty input bytes");
-        return 0u;
-    }
-    if (!validInputBytes(srcPtr, srcLen)) {
-        setLastError("Out-of-bounds input bytes");
-        return 0u;
-    }
-    if (!std::isfinite(mmToSceneScale)) {
-        setLastError("Import scale must be finite");
-        return 0u;
-    }
-    std::optional<io::ScopedImportIdentity> identity;
-    if (srcFormat != kFormatHash) identity.emplace(srcFormat, std::span<const u8>(srcPtr, srcLen));
-    auto slot = std::make_unique<FlatSceneSlot>();
-    JobSystem jobs(0);
-    std::string err;
-    if (!importFormatIntoScene(srcFormat, std::span<const u8>(srcPtr, srcLen), mmToSceneScale,
-                               slot->scene, slot->meshes, jobs, slot->header, err)) {
-        setLastError(err.empty() ? "Import failed" : err);
-        return 0u;
-    }
-    slot->scene.evaluateHierarchy(jobs);
-    slot->meshHeaders.resize(slot->meshes.size());
-    for (size_t i = 0; i < slot->meshes.size(); ++i) {
-        CanonicalMesh& m = slot->meshes[i];
-        if (m.normals.size() != m.positions.size()) m.computeCreaseNormals();
-        m.recomputeBounds();
-        WasmMeshHeader& h = slot->meshHeaders[i];
-        h = WasmMeshHeader{};
-        h.vertexCount     = static_cast<uint32_t>(m.positions.size());
-        h.triCount        = static_cast<uint32_t>(m.indices.size() / 3u);
-        h.posPtr          = m.positions.empty() ? 0u : ptrToU32(m.positions.data());
-        h.normPtr         = m.normals.empty() ? 0u : ptrToU32(m.normals.data());
-        h.uvPtr           = (m.uvs.size() == m.positions.size() && !m.uvs.empty()) ? ptrToU32(m.uvs.data()) : 0u;
-        h.idxPtr          = m.indices.empty() ? 0u : ptrToU32(m.indices.data());
-        h.triEdgeFlagsPtr = (m.triEdgeFlags.size() == h.triCount && !m.triEdgeFlags.empty()) ? ptrToU32(m.triEdgeFlags.data()) : 0u;
-        h.triCellIdsPtr   = (m.triCellIds.size() == h.triCount && !m.triCellIds.empty()) ? ptrToU32(m.triCellIds.data()) : 0u;
-        h.triMatIdsPtr    = (m.triMaterialIds.size() == h.triCount && !m.triMaterialIds.empty()) ? ptrToU32(m.triMaterialIds.data()) : 0u;
-        h.flags           = (m.hasAuthoredUv ? 1u : 0u)
-                          | (h.triEdgeFlagsPtr ? 2u : 0u)
-                          | (h.triCellIdsPtr ? 4u : 0u)
-                          | (h.triMatIdsPtr ? 8u : 0u);
-        h.boundsMin[0] = m.bounds.min.x; h.boundsMin[1] = m.bounds.min.y; h.boundsMin[2] = m.bounds.min.z;
-        h.boundsMax[0] = m.bounds.max.x; h.boundsMax[1] = m.bounds.max.y; h.boundsMax[2] = m.bounds.max.z;
-        h.signedVolume = cad::computeSignedMeshVolume(m);
-    }
-
-    const uint32_t id = gNextSceneHandle++;
-    gScenes.emplace(id, std::move(slot));
-    return id;
-}
-
-FRAME_WASM_EXPORT const WasmFlatSceneHeader* frame_wasm_flat_scene_header(uint32_t sceneHandle) {
-    auto it = gScenes.find(sceneHandle);
-    return it != gScenes.end() ? &it->second->header : nullptr;
-}
-
-FRAME_WASM_EXPORT const WasmMeshHeader* frame_wasm_flat_scene_mesh(uint32_t sceneHandle, uint32_t meshIndex) {
-    auto it = gScenes.find(sceneHandle);
-    if (it == gScenes.end() || meshIndex >= it->second->meshHeaders.size()) return nullptr;
-    return &it->second->meshHeaders[meshIndex];
-}
-
-FRAME_WASM_EXPORT void frame_wasm_flat_scene_free(uint32_t sceneHandle) {
-    gScenes.erase(sceneHandle);
-}
-
-FRAME_WASM_EXPORT uint32_t frame_wasm_hash_to_share_url(const uint8_t* hashPtr, uint32_t hashLen) {
-    setLastError("");
-    if (!hashPtr || hashLen == 0u || !validInputBytes(hashPtr, hashLen)) {
-        setLastError("Empty HASH bytes");
-        return 0u;
-    }
-    hash::HashDocument doc{};
-    std::string err;
-    if (!hash::decodeHashBytes(std::span<const u8>(hashPtr, hashLen), doc, &err)) {
-        setLastError(err.empty() ? "HASH decode failed" : err);
-        return 0u;
-    }
-    JobSystem jobs(0);
-    SceneStore scene;
-    std::vector<CanonicalMesh> meshes;
-    hash::HashImportResult res{};
-    if (!hash::importHashToScene(doc, scene, meshes, jobs, res, 0.001, nullptr)) {
-        setLastError("HASH import failed");
-        return 0u;
-    }
-    std::string url;
-    if (!hash::encodeSceneToShareUrl(scene, meshes, url)) {
-        setLastError("Share URL encode failed");
-        return 0u;
-    }
-    std::vector<uint8_t> out(url.begin(), url.end());
-    return storeBytesResult(std::move(out));
-}
-
-FRAME_WASM_EXPORT uint32_t frame_wasm_share_url_to_hash(const uint8_t* urlPtr, uint32_t urlLen) {
-    setLastError("");
-    if (!urlPtr || urlLen == 0u || !validInputBytes(urlPtr, urlLen)) {
-        setLastError("Empty Share URL");
-        return 0u;
-    }
-    JobSystem jobs(0);
-    SceneStore scene;
-    std::vector<CanonicalMesh> meshes;
-    hash::HashImportResult res{};
-    std::string_view sv(reinterpret_cast<const char*>(urlPtr), urlLen);
-    if (!hash::importShareUrlToScene(sv, scene, meshes, jobs, res, 0.001, nullptr)) {
-        setLastError("Share URL decode failed");
-        return 0u;
-    }
-    std::vector<u8> outBytes;
-    if (!hash::exportSceneToHash(scene, meshes, outBytes, 1000.0, true, nullptr)) {
-        setLastError("HASH encode failed");
-        return 0u;
-    }
-    return storeBytesResult(std::move(outBytes));
-}
 
 // =============================================================================
 // Fused HASH v1 Codec & RFC 1952 Gzip Accelerators (shared with Web FrameHash)

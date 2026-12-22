@@ -76,18 +76,6 @@ struct alignas(4) WasmUniteOperandDesc {
 };
 static_assert(sizeof(WasmUniteOperandDesc) == 24);
 
-// Flat imported scene descriptor for zero-copy multi-mesh transfer to WebGPU
-struct alignas(8) WasmFlatSceneHeader {
-    uint32_t entityCount;
-    uint32_t meshCount;
-    uint32_t materialCount;
-    uint32_t assetCount;
-    uint32_t evaluatedSplines;
-    uint32_t importedFaceMasks;
-    float    boundsMin[3];
-    float    boundsMax[3];
-};
-
 // Path Tracer 2-level Child-Pair BVH2 BLAS result
 struct alignas(8) WasmBlasHeader {
     uint32_t nodeCount;

@@ -2,6 +2,10 @@
 
 ## December 22, 2026
 
+- **Standalone WASM converter removed (`2026 22 dec 17:45`)**
+  - Removed the seven web-unused standalone exports `frame_wasm_io_convert`, `frame_wasm_io_import_flat`, `frame_wasm_flat_scene_{header,mesh,free}`, `frame_wasm_hash_to_share_url` and `frame_wasm_share_url_to_hash`, together with `WasmFlatSceneHeader`, their `FrameWasmCore` wrappers and the matching standalone loader methods. No editor path called them. Web HASH, Share URL and file import/export keep their existing browser paths, and the native `io`/`hash` libraries remain unchanged.
+  - `wasm/frame-core.wasm` shrinks from `7,253,157` to `5,563,685` bytes (gzip-9 `2,538,423` → `1,983,795`, brotli `1,786,152` → `1,410,279`). The release build still uses `-O3`, LTO and SIMD128. The standalone HASH→STL checks in `tests/runtime-pair.mjs` and the flat-import, format round-trip and Share URL sections of `tests/wasm-core-phase1.mjs` were retired with the exports.
+
 - **Runtime cleanup and plugin archive (`2026 22 dec 16:36`)**
   - Removed the unused web Quad Patch BVH and topology bridge and its four WASM exports. The native DX12 solver and the shared geometry library remain intact. The release build still uses `-O3`, LTO and SIMD128.
   - The WASM contract matrix now compares all `frame_wasm_*` exports with the references in the browser, embedded workers and standalone loader. The Slang sync tool emits only the helpers reachable from the WGSL wrappers.

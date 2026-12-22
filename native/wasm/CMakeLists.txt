@@ -182,13 +182,6 @@ frame_configure_standalone_wasm(frame_geometry_wasm "${GEOM_EXPORTS}")
 # Target B: Full Geometry + Scene + 11-Format I/O + Web Engine Accelerators WASM
 set(CORE_IO_EXPORTS
     ${GEOM_EXPORTS}
-    _frame_wasm_io_convert
-    _frame_wasm_io_import_flat
-    _frame_wasm_flat_scene_header
-    _frame_wasm_flat_scene_mesh
-    _frame_wasm_flat_scene_free
-    _frame_wasm_hash_to_share_url
-    _frame_wasm_share_url_to_hash
     _frame_wasm_gzip_compress
     _frame_wasm_gzip_decompress
     _frame_wasm_hash_prepare_predict
