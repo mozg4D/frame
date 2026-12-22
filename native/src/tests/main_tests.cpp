@@ -6896,7 +6896,7 @@ static void testWave5UiIconsMaterialParity(JobSystem& jobs) {
     }
 
 #if !defined(FRAME_TEST_CPU_ONLY)
-    // 3. DirectWrite 14px -> 16px lineHeight, radial gradients, all 11 plugin icons & preserved shader icons
+    // 3. DirectWrite 14px -> 16px lineHeight, radial gradients, the Atomic plugin icon & preserved shader icons
     {
         CHECK(std::abs(ui::DirectWriteTextAtlas::lineHeightPx(14.0f) - 16.0f) < 0.01f &&
               std::abs(ui::DirectWriteTextAtlas::lineHeightPx(28.0f) - 32.0f) < 0.01f,
@@ -6905,10 +6905,7 @@ static void testWave5UiIconsMaterialParity(JobSystem& jobs) {
         const ui::IconId wave5Icons[] = {
             ui::IconId::TabMaterialMgr, ui::IconId::TabMaterials,
             ui::IconId::ShadingSolid,   ui::IconId::ShadingRender,
-            ui::IconId::Plugin3dPrinter, ui::IconId::PluginAtomic, ui::IconId::PluginMill,
-            ui::IconId::PluginThermal,   ui::IconId::PluginStructural, ui::IconId::PluginCircuit,
-            ui::IconId::PluginCfd,       ui::IconId::PluginMagneto, ui::IconId::PluginCut,
-            ui::IconId::PluginRf,        ui::IconId::PluginOptics,
+            ui::IconId::PluginAtomic,
             ui::IconId::TexClearLarge,   ui::IconId::TexClearSmall, ui::IconId::CurvesClose,
             ui::IconId::TabShaders,      ui::IconId::CurvatureShader, ui::IconId::QuadPatchShader,
         };

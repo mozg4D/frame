@@ -3602,37 +3602,22 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             // TAB 5: Plugins (#pluginsPanel — exact HTML 8-column 32x32 icon grid!)
             // -----------------------------------------------------------------
             else if (activeTab_ == PanelTab::Plugins) {
-                static constexpr std::array<IconId, 11> kPluginGridIcons = {
-                    IconId::Plugin3dPrinter,
-                    IconId::PluginAtomic,
-                    IconId::PluginMill,
-                    IconId::PluginThermal,
-                    IconId::PluginStructural,
-                    IconId::PluginCircuit,
-                    IconId::PluginCfd,
-                    IconId::PluginMagneto,
-                    IconId::PluginCut,
-                    IconId::PluginRf,
-                    IconId::PluginOptics,
-                };
                 BoxStyle pg{};
                 pg.dir  = FlexDir::Row;
                 pg.wrap = true;
                 yoga.beginBox(pg);
-                for (u32 ti = 0; ti < static_cast<u32>(kPluginGridIcons.size()); ++ti) {
-                    BoxStyle item{};
-                    item.widthDip            = 32.0f;
-                    item.heightDip           = 32.0f;
-                    item.flexShrink          = 0.0f;
-                    item.bgColor             = 0;
-                    item.hoverBgColor        = packRgba8(0x3A, 0x3A, 0x3A, 255);
-                    item.interactive         = true;
-                    item.blocksViewportInput = true;
-                    item.hasIcon             = true;
-                    item.icon                = kPluginGridIcons[ti];
-                    yoga.beginBox(item, kActPluginToggleBase + ti);
-                    yoga.endBox();
-                }
+                BoxStyle item{};
+                item.widthDip            = 32.0f;
+                item.heightDip           = 32.0f;
+                item.flexShrink          = 0.0f;
+                item.bgColor             = 0;
+                item.hoverBgColor        = packRgba8(0x3A, 0x3A, 0x3A, 255);
+                item.interactive         = true;
+                item.blocksViewportInput = true;
+                item.hasIcon             = true;
+                item.icon                = IconId::PluginAtomic;
+                yoga.beginBox(item, kActPluginToggleBase);
+                yoga.endBox();
                 yoga.endBox();
             }
 
@@ -7601,27 +7586,14 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     ++wIdx;
                 }
             }
-        } else if (actClicked >= kActPluginToggleBase && actClicked < kActPluginToggleBase + 11u) {
-            static constexpr std::array<std::pair<const char*, const char*>, 11> kPluginTileIds = {{
-                {"3d-printer", "printer"},
-                {"atomic",     "atomic"},
-                {"mill",       "cnc"},
-                {"thermal",    "thermal"},
-                {"structural", "structural"},
-                {"circuit",    "circuit"},
-                {"cfd",        "cfd"},
-                {"magneto",    "magneto"},
-                {"cut",        "cut"},
-                {"rf",         "rf"},
-                {"optics",     "optics"},
-            }};
-            const auto& [pid, ptype] = kPluginTileIds[actClicked - kActPluginToggleBase];
+        } else if (actClicked == kActPluginToggleBase) {
+            constexpr const char* pid = "atomic";
             if (pluginHost_) {
                 if (const auto* pm = pluginHost_->find(pid); pm && !pm->enabled) {
                     pluginHost_->setEnabled(pid, true);
                 }
             }
-            const auto res = bus.dispatch("plugins.create", {{"plugin", std::string(pid)}, {"type", std::string(ptype)}});
+            const auto res = bus.dispatch("plugins.create", {{"plugin", std::string(pid)}, {"type", std::string(pid)}});
             if (res.ok) {
                 activeTab_       = PanelTab::Attributes;
                 selectedTagKind_ = SelectedTagKind::None;

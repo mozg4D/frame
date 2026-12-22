@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-ZWAzT2R7KHReYgXSQ36SQ5nywMx/o2EXJHWefKmx9x0=">
-<meta name="frame-version" content="2026 22 dec 13:53">
+<meta name="frame-wasm" content="sha256-r61dev7gX0joJGOIJjMmSCqkK2nyDBivPoFkP+4Sc1k=">
+<meta name="frame-version" content="2026 22 dec 16:36">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -58,7 +58,7 @@ padding:0 3px;outline:none;cursor:nesw-resize;user-select:none;-webkit-user-sele
 .checker{background:repeating-conic-gradient(#242424 0 25%,#1e1e1e 0 50%) 0/16px 16px}#matList{display:flex;flex-wrap:wrap;align-content:start;padding:2px}.mat-card{width:59px;height:78px;padding:2px;border-radius:5px}.mat-card.sel{outline:1px solid #5a8aff;outline-offset:-1px}.mat-swatch{width:48px;height:48px;border-radius:50%;margin:auto}.mat-card input{width:55px;background:none;border:0;color:#aaa;text-align:center;margin-top:3px;outline:0}#texGrid{display:grid;grid-template-columns:repeat(auto-fill,64px)}.tex-card{width:64px;height:64px;border:1px solid #222;background:#202020;color:#666;font-size:14px}.tex-card.on{outline:1px solid #8fb8ff;outline-offset:-1px}
 #modelbar{margin-top:0}#timeline{display:flex;align-items:center;gap:0;height:30px;flex-shrink:0;margin-top:4px;padding-left:2px}.tl-btn{width:28px;height:28px;flex-shrink:0;border-radius:3px}.tl-btn:hover,.ubtn:hover{background:#4d4d4d}.tl-btn svg{width:28px;height:28px}.tl-inp{min-width:28px;width:30px;flex:1;height:20px;background:#111;border:0;border-radius:4px;color:#ddd;text-align:right;padding:0 3px;outline:0}.tl-frame{display:none}.tl-sep{color:#6a6a6a;margin:0 1px}#units{display:flex;gap:8px;padding:2px 4px;flex-shrink:0}.ugrp{display:flex;gap:2px;align-items:center}.ulab{color:#6a6a6a}.uval{color:#d8d8d8;min-width:26px;text-align:center}.ubtn{width:16px;height:16px;border-radius:3px;line-height:14px}.frame-psr-head{display:grid;grid-template-columns:repeat(3,1fr);padding-left:11px;height:20px;flex-shrink:0}.frame-psr-head button{color:#8a8a8a;font-size:14px}.frame-psr-head button:hover{color:#ddd}#hud{padding:2px 1px 1px;display:flex;flex-direction:column;gap:2px;flex-shrink:0}.row{display:grid;grid-template-columns:10px 1fr 1fr 1fr;gap:2px;align-items:center}.ax-x,#attrContent .cloner-random-head .ax-x{color:#ff5a5a}.ax-y,#attrContent .cloner-random-head .ax-y{color:#5ad17a}.ax-z,#attrContent .cloner-random-head .ax-z{color:#5a8aff}.val{width:100%;min-width:0;height:16px;border:0;border-radius:5px;background:#111;color:#ddd;text-align:right;padding:0 4px;outline:0;cursor:nesw-resize}
 #menu{position:fixed;z-index:60;min-width:160px;max-width:100vw;max-height:90vh;overflow:auto;background:#262626;border:1px solid #000;border-radius:4px;padding:2px 0;box-shadow:0 5px 18px #0005}.menu-item{display:block;width:100%;text-align:left;white-space:nowrap;padding:3px 12px;color:#d8d8d8}.menu-item:hover{background:#3a3a3a}.menu-item:focus,.menu-item:focus-visible{outline:none}.menu-item[aria-checked=true]{color:#8fb8ff}.menu-item[aria-current=true]{background:#3a3a3a}.menu-sep{border-top:1px solid #393939;margin:3px 0}
-dialog{width:min(460px,calc(100vw - 24px));max-height:calc(100vh - 24px);padding:0;border:1px solid #555;border-radius:6px;background:#222;color:#d8d8d8;overflow:auto}dialog::backdrop{background:#0006}.dialog-head{display:flex;align-items:center;justify-content:space-between;padding:8px 12px;border-bottom:1px solid #333}.dialog-head button{width:24px;height:24px}.dialog-body{padding:12px;line-height:20px;user-select:text}.dialog-body p{margin:4px 0 12px}.dialog-actions{display:flex;justify-content:flex-end;gap:6px;padding:0 12px 12px}.dialog-body input{width:100%;padding:5px;background:#111;color:#ddd;border:1px solid #444;border-radius:4px}.dialog-actions button{padding:5px 12px;background:#333;border-radius:4px}.dialog-actions button:last-child{background:#293747}kbd{background:#111;border:1px solid #555;border-radius:3px;padding:0 3px}
+dialog{width:min(460px,calc(100vw - 24px));max-height:calc(100vh - 24px);padding:0;border:1px solid #555;border-radius:6px;background:#222;color:#d8d8d8;overflow:auto}dialog::backdrop{background:#0006}kbd{background:#111;border:1px solid #555;border-radius:3px;padding:0 3px}
 
 #panel{container-type:inline-size;-webkit-text-size-adjust:100%;text-size-adjust:100%}.tabgrp{flex:1;min-width:0}.tabgrp .tabbtn{flex:0 0 32px;min-width:32px;max-width:32px}.tabact{flex-shrink:0}.obj-lib-grid{grid-template-columns:repeat(auto-fill,32px)}
 
@@ -309,7 +309,7 @@ html[data-frame-player] :is(#panel,#frame-curves,#frame-engine-handles,#frame-en
 </div>
 </div>
 <div id="menu" role="menu" hidden></div>
-<dialog id="dialog"><div class="dialog-head"><span id="dialogTitle"></span><button id="dialogClose" aria-label="Close">×</button></div><div class="dialog-body" id="dialogBody"></div><div class="dialog-actions"><button id="dialogCancel">Cancel</button><button id="dialogOK">OK</button></div></dialog><dialog id="helpDialog" aria-label="FRAME Help">
+<dialog id="helpDialog" aria-label="FRAME Help">
   <div class="help-card">
     <div class="help-body">
       <strong>For people</strong>
@@ -1128,7 +1128,6 @@ const t=(()=>{
     SurfacePatch:t
   };
 })();e.SurfaceBuilder=p,"undefined"!=typeof module&&module.exports&&(module.exports=p)}(t);const n=t.SurfaceBuilder;
-const l=(e,t,n)=>Math.max(t,Math.min(n,e));
 function c(e){return {isMatrix4:!0,elements:e?.isMatrix4?e.elements.slice():Array.from(e||[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1])};}
 function u(e,t){
   const m=t?.elements||t;
@@ -1184,16 +1183,9 @@ function f(){
   const m = (e = [0, 0, 0]) => [+e[0] || 0, +e[1] || 0, +e[2] || 0],
     g = (e, t) => [e[0] + t[0], e[1] + t[1], e[2] + t[2]],
     M = (e, t) => [e[0] - t[0], e[1] - t[1], e[2] - t[2]], b = (e, t) => [e[0] * t, e[1] * t, e[2] * t],
-    v = (e, t) => e[0] * t[0] + e[1] * t[1] + e[2] * t[2],
-    y = (e, t) => [e[1] * t[2] - e[2] * t[1], e[2] * t[0] - e[0] * t[2], e[0] * t[1] - e[1] * t[0]],
-    x = e => Math.hypot(e[0], e[1], e[2]), w = e => {
-    let t = x(e);
-    return t > 1e-9 ? b(e, 1 / t) : [0, 0, 0]
-  },
+    x = e => Math.hypot(e[0], e[1], e[2]),
     S = (e, t, n) => [e[0] + (t[0] - e[0]) * n, e[1] + (t[1] - e[1]) * n, e[2] + (t[2] - e[2]) * n],
-    A = (e, t) => x(M(e, t)), k = (e, t, n = 1e-7) => A(e, t) <= n,
-    z = e => Array.isArray(e) && e.length >= 3 && e.slice(0, 3).every(Number.isFinite)
-  ;
+    A = (e, t) => x(M(e, t)), k = (e, t, n = 1e-7) => A(e, t) <= n;
   function q(e) {
     if (!e || "object" != typeof e) throw new Error("invalid spline data");
     return delete e.autoBorder,
@@ -1388,43 +1380,7 @@ function T(e, t) {
       }),
     { vertex: c, left: t, right: h, t: n }
   }
-  function K(e) {
-    let t = new Set;
-    for (let n of Object.keys(e.segments)) {
-      let r = e.segments[n];
-      r && e.vertices[r.a] && e.vertices[r.b] && r.a !== r.b ? (t.add(r.a),
-      t.add(r.b)) : delete e.segments[n]
-  }
-  for (let t of e.sequences)
-    if (t.segments = t.segments.filter(n => e.segments[n]?.sequence === t.id), t.segments.length) {
-    let n = e.segments[t.segments[0]], r = e.segments[t.segments.at(-1)];
-    t.first = n.a,
-      t.closed = t.segments.length >= 2 && r.b === n.a
-    } else t.first = null, t.closed = !1;
-    e.sequences = e.sequences.filter(e => e.segments.length);
-    for (let n of Object.keys(e.vertices))
-      t.has(n) || delete e.vertices[n]
-    ;
-    if (e.freeHandles)
-      for (let t of Object.keys(e.freeHandles))
-      e.vertices[t] || delete e.freeHandles[t];
-    return e
-  }
-  function Y(e, t) {
-    let n = P(e, t.id);
-    return t.reversed ? n.slice().reverse() : n
-  }
 const X=(()=>{
-  const dot = (a, b) => {
-    let value = 0;
-    for (let k = 0; k < a.length; k++) value += a[k] * b[k];
-    return value;
-  },
-    sub = (a, b) => {
-    const value = new Array(a.length);
-    for (let k = 0; k < a.length; k++) value[k] = a[k] - b[k];
-    return value;
-  };
   const gauss=[
     [.005299532504175,.013576229705877],[.027712488463384,.031126761969324],
     [.067184398806084,.047579255841246],[.122297795822499,.062314485627767],
@@ -1464,7 +1420,6 @@ function classifySurfaceCell(data,fill){
   return requireSplineWasm().classifySurfaceCell(edges,!!fill.planar);
 }
 // Construction plans are generated in native/src/geometry/spline_generators.cpp.
-const ie=A,le=(e,t)=>e.map((e,n)=>e+t[n]),ce=(e,t)=>e.map(e=>e*t);
 function he(e, t, n = {}) {
   const r = requireSplineWasm().generateSplineCage('extrude', [e], {
     offset: Math.hypot(...t), 'start cap': n.startCap !== false, 'end cap': n.endCap !== false
@@ -1472,12 +1427,6 @@ function he(e, t, n = {}) {
   if (r.resolved) generatedCellPlans.set(r.data, r.resolved);
   return { data: r.data };
 }
-  const fe = 2 * Math.PI, de = Math.PI / 180;
-  function pe(e) {
-    let t = Number.isFinite(+e?.approximation) ?
-      +e.approximation : Number.isFinite(+e?.subdivs) ? 360 / Math.max(3, +e.subdivs) : 10;
-    return l(Math.round(t), 1, 180)
-  }
   function hwCat(){return requireSplineWasm().hardwareCatalogue();}
   function be(e){const b=hwCat().bolts;return Object.keys((b[e]||b.DIN912).lengths);}
   function ve(e){const b=hwCat().bolts,t=(b[e.standard]||b.DIN912).lengths;return t[e.size]||t[Object.keys(t)[0]];}
@@ -1529,18 +1478,6 @@ function Ze(e,t){
       return t * t + n * n + r * r <= h * Math.max(i, e[0] * e[0] + e[1] * e[1] + e[2] * e[2])
     };
     return f(n) && f(r)
-  }
-  function st(e) {
-    if (!e) return e
-    ;
-    for (const t of Object.values(e.segments))
-      rt(e.vertices[t.a], e.vertices[t.b], t.ha || [0, 0, 0], t.hb || [0, 0, 0]) &&
-      (t.ha = [0, 0, 0], t.hb = [0, 0, 0], t.soft = !1);
-    return e
-  }
-  function ot(e, t, n, r) {
-    let s = e?.segments?.[t]?.approximation?.angle ?? e?.approximation?.angle;
-    return Number.isFinite(+s) && (n.segments[r].approximation = { angle: l(Math.round(+s), 1, 180) }), r
   }
   function vt(e, t, n) {
     const r = e => null == e ? e : n + e;
@@ -4442,7 +4379,7 @@ fn traceShadowTransmittance(rayO: vec3f, rayD: vec3f, tMax: f32, rng: ptr<functi
 }
 
 // --- Environment Evaluation & 2D CDF Importance Sampling + Shared Slang PBR/GGX/SmartGlass/SmartSSS ---
-// BEGIN GENERATED SLANG WGSL (pathtracer-pbr-brdf | slang=999709fed2664a7d | wgsl=521f110d5a87f6b4)
+// BEGIN GENERATED SLANG WGSL (pathtracer-pbr-brdf | slang=62ff4a0f7c9d9dd4 | wgsl=f3e18b32f499d733)
 fn frameDirToEquirect_0( d_1 : vec3<f32>) -> vec2<f32>
 {
     return vec2<f32>(fract(atan2(d_1.z, d_1.x) * 0.15915493667125702f + 0.5f), acos(clamp(d_1.y, -1.0f, 1.0f)) * 0.31830987334251404f);
@@ -4593,9 +4530,7 @@ fn evalSmartSssSlab_0( baseColor_0 : vec3<f32>,  sss_0 : f32,  metal_0 : f32,  w
 fn dirToEquirect(d: vec3f) -> vec2f { return frameDirToEquirect_0(d); }
 fn equirectToDir(uv: vec2f) -> vec3f { return frameEquirectToDir_0(uv); }
 fn fresnelSchlick(cosT: f32, f0: vec3f) -> vec3f { return fresnelSchlick_0(cosT, f0); }
-fn fresnelDielectric(cosI_in: f32, etaI: f32, etaT: f32) -> f32 { return fresnelDielectric_0(cosI_in, etaI, etaT); }
 fn ggxD(nh: f32, a2: f32) -> f32 { return ggxD_0(nh, a2); }
-fn ggxLambda(cosT: f32, a2: f32) -> f32 { return ggxLambda_0(cosT, a2); }
 fn ggxG1(cosT: f32, a2: f32) -> f32 { return ggxG1_0(cosT, a2); }
 fn ggxG2(nv: f32, nl: f32, a2: f32) -> f32 { return ggxG2_0(nv, nl, a2); }
 fn ggxMultiScatterScale(f0: vec3f, rough: f32, nv: f32) -> vec3f { return ggxMultiScatterScale_0(f0, rough, nv); }
@@ -5736,7 +5671,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 }
 
 // Troy Sobotka AgX Filmic Tone Mapping & linearToSRGB (synced from shared/frame_pbr.slang)
-// BEGIN GENERATED SLANG WGSL (pathtracer-tonemap | slang=95febbd19e9456e8 | wgsl=3e1588c138b45dae)
+// BEGIN GENERATED SLANG WGSL (pathtracer-tonemap | slang=420883cad33a5341 | wgsl=dd41d5be7480f206)
 fn agxDefaultContrast_0( x_0 : vec3<f32>) -> vec3<f32>
 {
     var x2_0 : vec3<f32> = x_0 * x_0;
@@ -5790,7 +5725,6 @@ fn frameLinearToSRGB_0( c_2 : vec3<f32>) -> vec3<f32>
     return vec3<f32>(_S1, _S2, _S3);
 }
 
-fn agxDefaultContrast(x: vec3f) -> vec3f { return agxDefaultContrast_0(x); }
 fn agxTonemap(color: vec3f) -> vec3f { return agxToneMap_0(color); }
 fn linearToSRGB(c: vec3f) -> vec3f { return frameLinearToSRGB_0(c); }
 // END GENERATED SLANG WGSL (pathtracer-tonemap)
@@ -9845,11 +9779,6 @@ const CURVE_GIZMO = {
     [2.35, 1.0]
   ]
 };
-function frameAutoSlope(t,frames,i,axis){
-  if(i<=0||i>=frames.length-1)return 0;
-  const a=frames[i-1],f=frames[i],b=frames[i+1];
-  return globalThis.frameWasm.animAutoSlope(a,frameKeyNumbers(t,t.keys.get(a))[axis],f,frameKeyNumbers(t,t.keys.get(f))[axis],b,frameKeyNumbers(t,t.keys.get(b))[axis]);
-}
 function frameSetAuto(t,k,axis,value){if(!Array.isArray(k.auto))k.auto=Array(frameCurveDimensions(t)).fill(false);k.auto[axis]=!!value;}
 
 function frameCurveDimensions(t){return t.dimensions||(t.kind==='quaternion'?3:Array.isArray(t.keys.values().next().value?.v)?t.keys.values().next().value.v.length:Array.isArray(t.base)?t.base.length:1);}
@@ -9980,17 +9909,8 @@ function frameInsertCurveKey(t,frame,onlyAxis=null){
     framePutAxisRecord(t,frame,axis,{value:m[1],mode:hard?'hard':'soft',in:hard?[0,0]:[e[0]-frame,e[1]-m[1]],out:hard?[0,0]:[g[0]-frame,g[1]-m[1]]});inserted=true;
   }return inserted;
 }
-function frameKeySlope(t,frames,i,axis){
-  const a=Math.max(0,i-1),b=Math.min(frames.length-1,i+1);if(a===b)return 0;
-  return (frameKeyNumbers(t,t.keys.get(frames[b]))[axis]-frameKeyNumbers(t,t.keys.get(frames[a]))[axis])/(frames[b]-frames[a]);
-}
 function frameCubicNumber(a,b,c,d,t){return globalThis.frameWasm.animEvalCubic(a,b,c,d,t);}
 function frameBezierNumber(a,b,c,d,u){return frameCubicNumber(a,b,c,d,u);}
-
-
-
-
-
 // A menu owns a compact snapshot of the selected point IDs. Materialize all
 // descriptors only for an action that needs them, not merely to paint the menu.
 // Opening an unanimated face menu needs eligibility, not millions of corner
@@ -10857,7 +10777,7 @@ function framePaintCurves(){
   }
   frameCurvesClampView();
   frameCurvesUpdateMapping(W, H);
-  const v = c.view, p = c.plot;
+  const p = c.plot;
   frameCurvesPaintGrid(ctx,W,H);ctx.save();ctx.beginPath();ctx.rect(0,0,W,p.bottom);ctx.clip();
   const handleDraw = [];
   for (const ch of c.channels) {
@@ -10866,7 +10786,7 @@ function framePaintCurves(){
     ctx.strokeStyle = ch.color;
     ctx.lineWidth = 1;
     ctx.beginPath();
-    const first = frames[0], last = frames.at(-1);
+    const first = frames[0];
     ctx.moveTo(...c.xy(first, frameKeyNumbers(ch.t, ch.t.keys.get(first))[ch.axis], ch));
     if(ch.readOnly){
       const xy=f=>c.xy(f,ch.t.keys.get(f).v[ch.axis],ch);
@@ -12609,19 +12529,10 @@ function foliageKey(p){
   if(!usesGardenFoliage(p.form))parts.push(p.habit,isGround(p.form)&&p.habit<=16?1:p.density,p.thinness,p.twigThickness);
   return parts.join('/');
 }
-const TAU = 2 * Math.PI, GOLDEN = Math.PI * (3 - Math.sqrt(5)), UP = [0,1,0];
+const TAU = 2 * Math.PI, GOLDEN = Math.PI * (3 - Math.sqrt(5));
 const sat = x => Math.max(0,Math.min(1,x));
 const lerp = (a,b,t) => a+(b-a)*t;
 const ease = (a,b,x) => {const v=sat((x-a)/(b-a));return v*v*(3-2*v);};
-const plus = (a,b) => [a[0]+b[0],a[1]+b[1],a[2]+b[2]];
-const minus = (a,b) => [a[0]-b[0],a[1]-b[1],a[2]-b[2]];
-const times = (a,k) => [a[0]*k,a[1]*k,a[2]*k];
-const dot = (a,b) => a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
-const cross = (a,b) => [a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
-const norm = a => times(a,1/(Math.hypot(...a)||1));
-const along = (p,axis,d) => [p[0]+axis[0]*d,p[1]+axis[1]*d,p[2]+axis[2]*d];
-const mix3 = (a,b,t) => [lerp(a[0],b[0],t),lerp(a[1],b[1],t),lerp(a[2],b[2],t)];
-const azimuth = a => [Math.cos(a),0,Math.sin(a)];
 function noise(seed,id,channel) {
   let n=Math.imul(seed+1,0x369dea0f)^Math.imul(id+1,0x1f123bb5)^Math.imul(channel+11,0x05491333);
   n=Math.imul(n^(n>>>16),0x7feb352d); n=Math.imul(n^(n>>>15),0x846ca68b);
@@ -17217,31 +17128,6 @@ function create(type, parent=null, name=definitions[type][0], append=false) {
   }
   if(name===definitions[type][0])n.name=hardwareName(n)||name;if(append)nodes.push(n);else nodes.unshift(n);FramePlugins.dispatch('created',n);return n;
 }
-function demo() {
-  nodes = [];
-  frameChannels.clear();
-  frameChannelSelection = [];
-  frameCurves.editing = false;
-  frameCurves.context = [];
-  frameCurves.selection = [];
-  frameCurves.signature = '';
-  selectedTag = null;
-  selectedTags.clear();
-  treeAllFolded = false;
-  foldSnapshot = null;
-  setBrowserIcon();
-  for (const [name,types] of [
-    ['Scene',['render','target','infinite','mesh']],
-    ['Primitives',['cube','cylinder','tube','sphere','capsule','nut','washer','bolt']],
-    ['Splines',['spline','square','circle','polyhedron','text','helix','gear','pulley']],
-    ['Generators',['spline_patch','extrude','lathe','sweep','boolean','unite','symmetry','cloner','instance']],
-    ['Library',['human','car','tree']]
-  ]) { const group=create('group',null,name); for (const type of types) create(type,group.id); }
-  const tags=create('group',null,'Tags');
-  for(const [kind,t] of Object.entries(tagDefinitions)){const n=create(kind==='bevel'?'spline':'mesh',tags.id,t.name);n.tags.push({kind,params:{...defaults(t.fields),...kind==='morph'?{mode:'Modelling'}:{}}});}
-  const cube=nodes.find(n=>n.type==='cube');cube.tags.push({kind:'material',params:defaults(tagDefinitions.material.fields)});
-  focusId=cube.id;selected=new Set([cube.id]);render();
-}
 function snapshot() {
   return FrameHash.snapshot({
       authorData: FrameAuthorData.root(),
@@ -17429,14 +17315,6 @@ function restore(value, heldAnimation = null) {
     frameUITransaction--; }
 }
 // UI metadata and GPU edits share one chronological command sequence.
-function frameSnapshotContent(value) {
-  const data = value instanceof Uint8Array ? FrameHash.openSnapshot(value) : { ...value };
-  delete data.nativeFrames;
-  delete data.nativePivot;
-  delete data.preserveCameraFrames;
-  delete data.splineComponents;
-  return frameValueKey(data);
-}
 let frameUIUndoSequence=[],frameUIRedoSequence=[];
 const frameAtomicGroups=new Map();
 window.frameAtomicGroups=frameAtomicGroups;
@@ -18427,14 +18305,7 @@ function numberOptions(type,key){
   if(key==='smooth')Object.assign(o,{length:true,min:0,prec:2,stepFixed:1});
   if(key==='deviation'||key==='max deviation')Object.assign(o,{length:true,min:1e-4,prec:3,stepFixed:.05});
   if(type==='unite'&&key==='smoothing')Object.assign(o,{min:0,prec:6});
-  if(type==='printer'){
-    delete o.length;
-    if(['Start layer','Finish layer'].includes(key))Object.assign(o,{int:true,min:1,max:3332,stepFixed:1,scrubRange:()=>[1,3332]});
-    else if(key==='Layer position')Object.assign(o,{int:true,min:0,max:0,stepFixed:1});
-    else if(key==='Perimeters')Object.assign(o,{int:true,min:1,max:1000,stepFixed:1});
-    else if(key==='Overhang angle')Object.assign(o,{min:0,max:90,stepFixed:1});
-    else Object.assign(o,{min:.1,max:100,stepFixed:.1});
-  }return o;
+  return o;
 }
 function frameConstraintHierarchyValid(id, parent) {
   if (window.FrameSpline && !FrameSpline.dependencyValid(new Map([[id, parent]])))
@@ -19135,18 +19006,6 @@ function showMenu(x,y,items,focus=true){
   menu.style.top = Math.min(y, Math.max(0, menuWindow.innerHeight - menu.offsetHeight)) + 'px';
   if (focus) menu.querySelector('button:not(:disabled)')?.focus();
 }
-function openDialog(title, html, accept = null, ok = 'OK') {
-  FrameViewWindows.placeUI($('dialog'));
-  $('dialogTitle').textContent = title;
-  $('dialogBody').innerHTML = html;
-  $('dialogOK').textContent = ok;
-  $('dialogCancel').hidden = !accept;
-  $('dialogOK').onclick = () => {
-    accept?.();
-    $('dialog').close();
-  };
-  if (!$('dialog').open) $('dialog').showModal();
-}
 const frameClonerCountFields=new Set(['count','count x','count y','count z','step','offset']);
 function frameClonerApplyDraft(owner,key,value,apply){
   const engine=window.frameEngine,space=engine?.scene,selection=[...selected],targets=[...new Set([owner.id,...selection])].map(node)
@@ -19159,8 +19018,6 @@ function frameClonerApplyDraft(owner,key,value,apply){
      targets.some(({n,params,previous})=>node(n.id)!==n||n.params!==params||frameValueKey(params)!==previous))return;
   apply();
 }
-$('dialogClose').onclick=$('dialogCancel').onclick=()=>$('dialog').close();
-$('dialog').onclick=e=>{if(e.target===$('dialog')){const r=$('dialog').getBoundingClientRect();if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)$('dialog').close();}};
 FrameViewWindows.onDocument('pointerdown',
   e => {
     if (!e.target.closest('#menu,#btnOpen,#btnSave'))
@@ -21703,7 +21560,6 @@ async function frameDropFiles(e) {
   frameTextureDrops=frameTextureDrops.then(applyImages,applyImages);
   await frameTextureDrops;
 }
-function assignMaterial(owner,index,fromEditor=false){return frameAssignMaterial(owner,index,fromEditor).catch(fileOperationError);}
 async function assignTexture(owner,url){
   const n = frameMaterialOwner(node(owner)), documentNodes = nodes;
   if (!n) return;
@@ -23989,7 +23845,7 @@ FrameViewWindows.onDocument('pointerdown',
   true
 );
 FrameViewWindows.onDocument('keydown',e=>{
-  if(e.defaultPrevented||e.target.closest('input:not([readonly]),textarea,select,[contenteditable]')||$('dialog').open||$('helpDialog').open||!$('menu').hidden)return;
+  if(e.defaultPrevented||e.target.closest('input:not([readonly]),textarea,select,[contenteditable]')||$('helpDialog').open||!$('menu').hidden)return;
   const key=frameShortcutKey(e),ctrl=e.ctrlKey||e.metaKey;
   if(['Delete','Backspace'].includes(e.key)){if($('matList').matches(':hover'))selectionArea='materials';else if(selectionArea==='materials')return;}
   if(selectionArea==='textures'&&(ctrl&&['a','c','v','d'].includes(key)||e.key==='Delete'||e.key==='Backspace')){e.preventDefault();return;}
@@ -24128,7 +23984,7 @@ FrameViewWindows.onDocument('keydown',e=>{if((e.key==='Enter'||e.key===' ')&&e.t
 // BEGIN native-uv-lighting-hooks
 // UI/engine boundary: only small scene/selection metadata crosses this bridge.
 window.frameViewportKeyboardActive = () => !framePlayer && (selectionArea === 'viewport' ||
-    FrameViewWindows.hovered()) && !$('dialog').open && !$('helpDialog').open &&
+    FrameViewWindows.hovered()) && !$('helpDialog').open &&
   $('menu').hidden && !FrameViewWindows.inputDocument.activeElement?.closest('#frame-curves');
 for (const type of [
     'pointerdown', 'pointermove', 'pointerup', 'pointercancel', 'dblclick', 'contextmenu', 'wheel',
@@ -24996,7 +24852,7 @@ const FrameGeometry=(()=>{
   }
   function innerOutline(result, base, ids) {
     if (!result.generated?.segments.length) return;
-    const d = result.data, K = FrameSpline.K(), selected = new Set(ids),
+    const d = result.data, K = FrameSpline.K(),
       corners = new Set(ids.flatMap(id => [base.segments[id].a, base.segments[id].b])),
       created = result.generated.vertices, candidates = new Map();
     for (const component of result.generated.components) {
@@ -25697,7 +25553,6 @@ FrameViewWindows.onDocument('pointerdown',e=>{if(!e.target.closest('#frame-engin
 
 // Float64 Morph region frames, quaternion interpolation and IK math from Frame r248.
 const FrameMorphMath = (() => {
-  const referencePoints = new WeakMap();
   const add = (a, b) => a.map((v, i) => v + b[i]),
     sub = (a, b) => a.map((v, i) => v - b[i]),
     mul = (a, k) => a.map((v) => v * k);
@@ -25711,7 +25566,6 @@ const FrameMorphMath = (() => {
     unit = (a) => mul(a, 1 / (norm(a) || 1)),
     mix = (a, b, t) => a.map((v, i) => v + (b[i] - v) * t),
     clone = (x) => structuredClone(x);
-  const ident = () => ({ r: [0, 0, 0, 1], t: [0, 0, 0], s: [1, 1, 1] });
   function rotate(p, q) {
     const u = q.slice(0, 3),
       v = mul(cross(u, p), 2);
@@ -28924,7 +28778,6 @@ window.FrameSpline=(()=>{
         FrameMorph.selectionChanged();
       });
   }
-  function hit(x,y){return window.frameEngine?.hitSpline(x,y,!!drawing);}
   function boxMove(e) {
     box.end = [e.clientX, e.clientY];
     const [x, y] = box.start, [u, v] = box.end;
@@ -35065,7 +34918,7 @@ fn orgCellEdge(ci: u32, k: u32) -> u32 {
   return d1.z;
 }
 
-// BEGIN GENERATED SLANG WGSL (fast-patch-organic | slang=9a5bcff2353f911d | wgsl=4a451a860aaef28a)
+// BEGIN GENERATED SLANG WGSL (fast-patch-organic | slang=92c8b43bb9d301d7 | wgsl=a9dac41887bd046c)
 struct FpCubic_0
 {
      p0_1 : vec3<f32>,
@@ -35073,16 +34926,6 @@ struct FpCubic_0
      p2_1 : vec3<f32>,
      p3_1 : vec3<f32>,
 };
-
-fn FpCubic_x24init_0( p0_2 : vec3<f32>,  p1_2 : vec3<f32>,  p2_2 : vec3<f32>,  p3_2 : vec3<f32>) -> FpCubic_0
-{
-    var _S1 : FpCubic_0;
-    _S1.p0_1 = p0_2;
-    _S1.p1_1 = p1_2;
-    _S1.p2_1 = p2_2;
-    _S1.p3_1 = p3_2;
-    return _S1;
-}
 
 fn fpOrgShiftEdge_0( c_0 : FpCubic_0,  refP_0 : vec3<f32>) -> FpCubic_0
 {
@@ -35754,11 +35597,8 @@ fn orgSampleDensity(d0: vec4f, d1: vec4f, d2: vec4f, d3: vec4f, fraction: f32, r
 fn orgShiftEdge(c: array<vec3f, 4>, refP: vec3f) -> array<vec3f, 4> { return fromFpCubic(fpOrgShiftEdge_0(toFpCubic(c), refP)); }
 fn orgLoadB0(cPrev: array<vec3f, 4>, cCur: array<vec3f, 4>) -> vec3f { return fpOrgLoadB0_0(toFpCubic(cPrev), toFpCubic(cCur)); }
 fn orgLoadB3(cCur: array<vec3f, 4>, cNext: array<vec3f, 4>) -> vec3f { return fpOrgLoadB3_0(toFpCubic(cCur), toFpCubic(cNext)); }
-fn orgEdgeCDQuad(cPrev: array<vec3f, 4>, cCur: array<vec3f, 4>, cNext: array<vec3f, 4>, cOpp: array<vec3f, 4>) -> OrgEdgeCD { return fromFpEdgeCD(fpOrgEdgeCDQuad_0(toFpCubic(cPrev), toFpCubic(cCur), toFpCubic(cNext), toFpCubic(cOpp))); }
 fn orgEdgeCD(cPrev: array<vec3f, 4>, cCur: array<vec3f, 4>, cNext: array<vec3f, 4>) -> OrgEdgeCD { return fromFpEdgeCD(fpOrgEdgeCD_0(toFpCubic(cPrev), toFpCubic(cCur), toFpCubic(cNext))); }
 fn orgLagrange5(p0: vec3f, p1: vec3f, p2: vec3f, p3: vec3f, p4: vec3f, t: f32) -> vec3f { return fpLagrange5_0(p0, p1, p2, p3, p4, t); }
-fn orgSectionNormal(a: array<vec3f, 4>, b: array<vec3f, 4>, t: f32) -> vec3f { return fpOrgSectionNormal_0(toFpCubic(a), toFpCubic(b), t); }
-fn orgSurfaceShift(a: array<vec3f, 4>, b: array<vec3f, 4>, t: f32) -> f32 { return fpOrgSurfaceShift_0(toFpCubic(a), toFpCubic(b), t); }
 fn evalOrgTriPosRaw(c0: array<vec3f, 4>, c1: array<vec3f, 4>, c2: array<vec3f, 4>, cd0: OrgEdgeCD, cd1: OrgEdgeCD, cd2: OrgEdgeCD, w1: f32, w2: f32) -> vec3f { return fpEvalOrgTriPosRaw_0(toFpCubic(c0), toFpCubic(c1), toFpCubic(c2), toFpEdgeCD(cd0), toFpEdgeCD(cd1), toFpEdgeCD(cd2), w1, w2); }
 fn evalOrgQuadCore(c0: array<vec3f, 4>, c1: array<vec3f, 4>, c2: array<vec3f, 4>, c3: array<vec3f, 4>, uIn: f32, vIn: f32) -> OrgQuadCore { let r = fpEvalOrgQuadCore_0(toFpCubic(c0), toFpCubic(c1), toFpCubic(c2), toFpCubic(c3), uIn, vIn); return OrgQuadCore(r.pos_0, r.du_0, r.dv_0); }
 // END GENERATED SLANG WGSL (fast-patch-organic)
@@ -39015,26 +38855,6 @@ const FrameWasmCore=(()=>{
       try{return takeMesh(ex.frame_wasm_spline_patch_eval(p,spl1Bytes.byteLength,mode==='organic'?1:0,subdiv,lodScale));}
       finally{ex.frame_wasm_free(p);}
     },
-    quadPatchBvh(mesh){
-      requireReady();stats.geometryOps++;
-      const p=allocCopy(mesh.positions),i=allocCopy(mesh.indices);
-      try{
-        const handle=ex.frame_wasm_quad_patch_bvh(p,mesh.positions.length/3,i,mesh.indices.length);
-        if(!handle)throw Error(lastErr());
-        const bytes=takeBytes(ex.frame_wasm_quad_patch_bvh_bytes(handle));
-        return {handle,bytes};
-      }finally{ex.frame_wasm_free(p);ex.frame_wasm_free(i);}
-    },
-    quadPatchBvhFree(handle){
-      if(ex&&handle)ex.frame_wasm_quad_patch_bvh_free(handle>>>0);
-    },
-    quadPatchTopo(bvhHandle,mesh,targetCells=64,creaseAngleDeg=40){
-      requireReady();stats.geometryOps++;
-      const p=allocCopy(mesh.positions),i=allocCopy(mesh.indices);
-      try{
-        return takeBytes(ex.frame_wasm_quad_patch_topo(bvhHandle>>>0,p,mesh.positions.length/3,i,mesh.indices.length,targetCells>>>0,creaseAngleDeg));
-      }finally{ex.frame_wasm_free(p);ex.frame_wasm_free(i);}
-    },
     projectUv(mesh,kind=0,angleLimitDeg=62,margin=0.012,creaseAngleDeg=44){
       requireReady();stats.geometryOps++;
       const p=allocCopy(mesh.positions),i=allocCopy(mesh.indices);
@@ -41515,7 +41335,6 @@ window.frameEngine=(()=>{
     // All blocks retain the same canonical vertex IDs, adjacency and selection bitset.
     const pagedReadWGSL=`${PAGED_SCALAR_WGSL}
       fn vector(t:texture_2d_array<u32>,i:u32)->vec4u{return vec4u(scalar(t,i*4u),scalar(t,i*4u+1u),scalar(t,i*4u+2u),scalar(t,i*4u+3u));}
-      fn vector2(t:texture_2d_array<u32>,i:u32)->vec4u{return vec4u(scalar(t,i*2u),scalar(t,i*2u+1u),0u,0u);}
       fn pos(t:texture_2d_array<u32>,v:u32)->vec3f{return bitcast<vec3f>(vec3u(scalar(t,v*3u),scalar(t,v*3u+1u),scalar(t,v*3u+2u)));}
       fn linear(id:vec3u,groups:vec3u)->u32{return id.x+id.y*groups.x*128u;}
       fn normalPack(n:vec3f)->u32{let l=abs(n.x)+abs(n.y)+abs(n.z);var e=vec2f(0);if(l>0){e=n.xy/l;if(n.z<0){e=(vec2f(1)-abs(e.yx))*select(vec2f(-1),vec2f(1),e>=vec2f(0));}}return pack2x16snorm(e);}
@@ -41523,9 +41342,7 @@ window.frameEngine=(()=>{
     const pagedWGSL=`requires readonly_and_readwrite_storage_textures;${pagedReadWGSL}
       fn getR(t:texture_storage_2d_array<r32uint,read_write>,i:u32)->u32{let p=address(i,textureDimensions(t),textureNumLayers(t));return textureLoad(t,p.xy,p.z).x;}
       fn putR(t:texture_storage_2d_array<r32uint,read_write>,i:u32,v:u32){let p=address(i,textureDimensions(t),textureNumLayers(t));textureStore(t,p.xy,p.z,vec4u(v,0,0,0));}
-      fn getRG(t:texture_storage_2d_array<r32uint,read_write>,i:u32)->vec2u{return vec2u(getR(t,i*2u),getR(t,i*2u+1u));}
       fn putRG(t:texture_storage_2d_array<r32uint,read_write>,i:u32,v:vec2u){putR(t,i*2u,v.x);putR(t,i*2u+1u,v.y);}
-      fn getRGBA(t:texture_storage_2d_array<r32uint,read_write>,i:u32)->vec4u{return vec4u(getR(t,i*4u),getR(t,i*4u+1u),getR(t,i*4u+2u),getR(t,i*4u+3u));}
       fn putRGBA(t:texture_storage_2d_array<r32uint,read_write>,i:u32,v:vec4u){for(var j=0u;j<4u;j++){putR(t,i*4u+j,v[j]);}}
     `;
     function makePagedTexture(gpu,label,count,format='r32uint'){
@@ -42476,7 +42293,7 @@ window.frameEngine=(()=>{
 
     const CAMERA_RELATIVE_WGSL=`fn frameCameraRelative(rotation:mat4x4f)->mat4x4f{var relative=rotation;relative[3].z=rotation[3].z-3.2;return relative;}
 `;
-    const POSE_WGSL = `struct ObjectFrame{matrix:mat4x4f,nx:vec4f,ny:vec4f,nz:vec4f,flags:vec4u};fn objectPoint(p:vec3f,f:ObjectFrame)->vec3f{if((f.flags.x&1u)!=0u){return(f.matrix*vec4f(p,1)).xyz;}return p;}fn objectCenterOffset(p:vec3f,f:ObjectFrame,center:vec3f)->vec3f{if((f.flags.x&2u)!=0u){return(f.matrix*vec4f(p,1)).xyz;}if((f.flags.x&1u)!=0u){return(f.matrix*vec4f(p,1)).xyz-center;}return p-center;}`;
+    const POSE_WGSL = `struct ObjectFrame{matrix:mat4x4f,nx:vec4f,ny:vec4f,nz:vec4f,flags:vec4u};fn objectCenterOffset(p:vec3f,f:ObjectFrame,center:vec3f)->vec3f{if((f.flags.x&2u)!=0u){return(f.matrix*vec4f(p,1)).xyz;}if((f.flags.x&1u)!=0u){return(f.matrix*vec4f(p,1)).xyz-center;}return p-center;}`;
     const FLOATING_ORIGIN_REBASE_RADIUS=128000;
     let floatingOriginRebases=0,floatingOriginScene=null;
     let preserveSelectionTags = false;
@@ -47681,8 +47498,6 @@ fn cubeWeights(n: vec3f) -> vec3f { return frameCubeWeights_0(n); }
 fn cubeAxisUV(p: vec3f, n: vec3f, axis: u32) -> vec2f { return frameCubeAxisUV_0(p, n, axis); }
 fn mapChannel(sample: vec4f, ch: f32) -> f32 { return frameMapChannel_0(sample, u32(ch)); }
 // END GENERATED SLANG WGSL (viewport-material-triplanar)
-fn cubeUV(p:vec3f,n:vec3f)->vec2f{let a=abs(n);if(a.x>=max(a.y,a.z)){return vec2f(select(-p.z,p.z,n.x<0.),-p.y)+.5;}if(a.y>=a.z){return vec2f(p.x,select(p.z,-p.z,n.y<0.))+.5;}return vec2f(select(p.x,-p.x,n.z<0.),-p.y)+.5;}
-fn mappedUV(input:MaterialOutput)->vec2f{if(materialUV){return input.uv;}return cubeUV(input.localPosition,input.localNormal);}
 fn sampleRawGrad(uv:vec2f,dx:vec2f,dy:vec2f,codeF:f32)->vec4f{let code=u32(codeF);let tier=code>>12u;let idx=i32(code&4095u);if(tier==1u){return textureSampleGrad(materialImages1,materialSampler,uv,idx,dx,dy);}if(tier==2u){return textureSampleGrad(materialImages2,materialSampler,uv,idx,dx,dy);}if(tier==3u){return textureSampleGrad(materialImages3,materialSampler,uv,idx,dx,dy);}return textureSampleGrad(materialImages,materialSampler,uv,idx,dx,dy);}
 fn sampleColorGrad(uv:vec2f,dx:vec2f,dy:vec2f,codeF:f32)->vec4f{let code=u32(codeF);let tier=code>>12u;let idx=i32(code&4095u);if(tier==1u){return textureSampleGrad(materialColorImages1,materialSampler,uv,idx,dx,dy);}if(tier==2u){return textureSampleGrad(materialColorImages2,materialSampler,uv,idx,dx,dy);}if(tier==3u){return textureSampleGrad(materialColorImages3,materialSampler,uv,idx,dx,dy);}return textureSampleGrad(materialColorImages,materialSampler,uv,idx,dx,dy);}
 fn atlasDims(codeF:f32)->vec2f{let tier=u32(codeF)>>12u;if(tier==1u){return vec2f(textureDimensions(materialImages1));}if(tier==2u){return vec2f(textureDimensions(materialImages2));}if(tier==3u){return vec2f(textureDimensions(materialImages3));}return vec2f(textureDimensions(materialImages));}
@@ -51016,7 +50831,6 @@ plainSurfaceWire: plain
     function renderDeferredSceneLines(r,encoder,color,depth,width,height,grid=true,ids=null,background=null){
       if(!polygonWire()&&!deferPluginSceneLines(r))return;
       // Lines do not write depth: draw them once after every opaque plugin has written its surfaces.
-      const state=r.nativeSurfaceLines;
       const pass=encoder.beginRenderPass({colorAttachments:[{view:color.createView(),loadOp:'load',storeOp:'store'}],depthStencilAttachment:{view:depth.createView(),depthReadOnly:true}});
       if (grid) drawViewGrid(pass, width, height);
       drawNativeSurfaceLines(r, pass, depth, ids || r.triangleIds, width, height, background,
@@ -53968,7 +53782,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
       };
     }
     function cameraRay(clientX,clientY) {
-      const rect=canvas.getBoundingClientRect(),cy=Math.cos(yaw),sy=Math.sin(yaw),cx=Math.cos(pitch),sx=Math.sin(pitch);
+      const rect=canvas.getBoundingClientRect();
       const inverse=inverseView;
       const origin=inverse([-panX-orbitOffset[0],-panY-orbitOffset[1],3.2-orbitOffset[2]]);
       const ndcX=(clientX-rect.left)/rect.width*2-1,ndcY=1-(clientY-rect.top)/rect.height*2;
@@ -54189,8 +54003,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
           prior.panY !== panY || prior.ox !== orbitOffset[0] || prior.oy !== orbitOffset[1] ||
           prior.oz !== orbitOffset[2]) {
         const aspect = canvas.clientWidth / Math.max(1, canvas.clientHeight), clip = clippingPlanes();
-        const cy = Math.cos(yaw), sy = Math.sin(yaw), cx = Math.cos(pitch), sx = Math.sin(pitch),
-          x = inverseView([1, 0, 0]), y = inverseView([0, 1, 0]), z = inverseView([0, 0, 1]),
+        const x = inverseView([1, 0, 0]), y = inverseView([0, 1, 0]), z = inverseView([0, 0, 1]),
           px = orbitOffset[0] + panX, py = orbitOffset[1] + panY, d = 3.2 - orbitOffset[2],
           f = cameraFocal(), planes = [];
         for (const sign of [-1, 1]) {
@@ -61117,7 +60930,6 @@ fn occupied(p:vec2i,channel:u32)->bool{
     });
     onNavigation('pointermove',event=>{
       if(!drag||event.pointerId!==drag.id)return;if(!drag.navigationBlocked&&cameraNavigationOwned()){cancelCameraNavigation();return;}
-      const dx=event.clientX-drag.x,dy=event.clientY-drag.y;
       drag.x=event.clientX;drag.y=event.clientY;
       if(!drag.navigationBlocked&&(event.buttons&3)===3){
         if(!drag.lookAround)beginLookAround(drag,event.clientX,event.clientY);
@@ -61494,7 +61306,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
       map.set(key, nativeRecord(key, type, value));
     }
     function nativeObjects(records=scene.records){
-      const {K,T}=FrameHash,ids=records.get(K.all)?.value||[],ownerAddress=ids.length>=4096?FrameHash.addressOwner:null;
+      const {K}=FrameHash,ids=records.get(K.all)?.value||[],ownerAddress=ids.length>=4096?FrameHash.addressOwner:null;
       return ids.map(hash => {
           const address = ownerAddress ? ownerAddress(hash) : field => FrameHash.address(hash, field),
             get = f => records.get(address(f))?.value, type = get('type')?.[0] ?? 1;
@@ -62057,11 +61869,6 @@ state.pending = false; }
           }
         }
       };
-    }
-    function frameClonerPathIndices(length,step,offset,closed){
-      const range=FrameWasmCore.clonerPathIndices(length,step,offset,closed);
-      if(!range)throw frameReplicaCapacityError('Cloner spline placement indices exceed safe integer precision');
-      return range;
     }
     function frameClonerPathPlan(n,target,p){
       const data=target.splineData||FrameSpline.states.get(target.id)?.data;
@@ -69232,7 +69039,6 @@ return splinePipelinePromise;
       }
       for(const m of scene.curveReplicas||[])drawCopy(m);
     }
-    function selectedId(id){return selected.has(id);}
     function splineBounds(hash){
       const d=splineDisplays.get(hash);if(!d||!Number.isFinite(d.min[0]))return null;const world=objectWorld(hash),old=d.worldBoundsCache;
       if(!old||old.world!==world||d.min.some((v,i)=>v!==old.min[i])||d.max.some((v,i)=>v!==old.max[i]))d.worldBoundsCache={world,min:[...d.min],max:[...d.max],box:transformedBox({min:d.min,max:d.max},world)};
@@ -69283,7 +69089,6 @@ return splinePipelinePromise;
         restoreCamera(saved);
       }
     }
-    function instanceSourceFrame(source){return FM.inv(FM.mul(objectWorld(source),objectPivot(source)));}
     function splineOccurrenceFrame(source,target,instances=[]){
       if(!instances.length)return objectRelativeFrame(source,target);let matrix=objectRelativeFrame(instances[0].nativeHash,target);
       for (let i = 0; i < instances.length; i++) {
@@ -77118,7 +76923,7 @@ return splinePipelinePromise;
   function applyIdle(){
     if(!frameUpdateReady)return;
     const canApply=()=>frameUpdateReady&&!pendingLaunches&&performance.now()-lastInput>=quietMs&&
-      !$('dialog').open&&$('menu').hidden&&!document.activeElement?.matches('input,textarea,select,[contenteditable="true"]');
+      $('menu').hidden&&!document.activeElement?.matches('input,textarea,select,[contenteditable="true"]');
     if(canApply()&&!nodes.length)frameEngine.applyIdleUpdate(()=>{if(canApply()){frameUpdateReady=false;location.reload();}}).catch(fileOperationError);
     schedule(quietMs);
   }

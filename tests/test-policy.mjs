@@ -1,6 +1,7 @@
 // Extra plugins and DPR2 are opt-in. The normal verification scope is core + Atomic.
 import {mkdir, writeFile, readFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
+import {readFileSync} from 'node:fs';
 import {fileURLToPath} from 'node:url';
 import {resolve, join} from 'node:path';
 
@@ -9,9 +10,13 @@ const requestedPlugins = pluginArg ? pluginArg.slice('--plugins='.length).split(
 if (pluginArg && !requestedPlugins.length || requestedPlugins.some(id => !/^[a-z0-9-]+$/.test(id) || id === 'none')) {
   throw Error('Use --plugins=<id,...> to add plugins to Atomic, or --plugins=all');
 }
-export const selectedPlugins = requestedPlugins.includes('all') ? ['all'] : [...new Set(['atomic', ...requestedPlugins])];
-export const pluginEnabled = id => selectedPlugins.includes('all') || selectedPlugins.includes(id);
-export const extraPluginsEnabled = selectedPlugins.includes('all');
+const installed = JSON.parse(readFileSync(new URL('../plugins/index.json', import.meta.url), 'utf8')).map(path => path.split('/')[0]);
+for (const id of requestedPlugins) {
+  if (id !== 'all' && !installed.includes(id)) throw Error('Plugin is not installed: ' + id);
+}
+export const selectedPlugins = requestedPlugins.includes('all') ? installed : [...new Set(['atomic', ...requestedPlugins])];
+export const pluginEnabled = id => selectedPlugins.includes(id);
+export const extraPluginsEnabled = requestedPlugins.includes('all') && installed.some(id => id !== 'atomic');
 export const testDprs = process.argv.includes('--dpr2') ? [1, 2] : [Number(process.env.FRAME_DPR || 1)];
 export const excludedPluginResult = reason => ({skipped: true, reason, checks: [], timings: []});
 
@@ -238,10 +243,7 @@ export async function resetBrowserPage(page) {
         if (v.separate) await frameAI.call('view.window', {action: 'close', index: v.index}).catch(() => {});
       }
     } catch {}
-    for (const id of ['helpDialog', 'dialog']) {
-      const d = document.getElementById(id);
-      if (d?.open) d.close();
-    }
+    document.getElementById('helpDialog')?.close();
     const menu = document.getElementById('menu');
     if (menu) menu.hidden = true;
     if (document.activeElement && document.activeElement !== document.body) {

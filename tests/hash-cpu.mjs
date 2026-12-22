@@ -34,7 +34,7 @@ assert.throws(()=>H.openSnapshot(snapshot.subarray(0,-1)));const cycle={};cycle.
 const id=H.K.parameters,record=await H.pack({id,type:H.T.value,value}),file=record.blob,input=H.reader(file),index=await input.index();assert.equal(index.get(id).type,H.T.value);assert.deepEqual(await input.read(index.get(id)),value);
 const repeated={nodes:Array.from({length:1000},(_,i)=>({name:'Object',visible:true,enabled:true,params:{size:i,segments:16}}))};
 assert(H.snapshot(repeated).byteLength<JSON.stringify(repeated).length,'Repeated authoring keys must be interned');
-for(const symbol of ['snapshot','checkpoint','restore','frameSnapshotContent','frameUndoUI']){const fn=extractFunction(html,symbol);assert(!/JSON\./.test(fn),symbol+' cannot use JSON');}
+for(const symbol of ['snapshot','checkpoint','restore','frameUndoUI']){const fn=extractFunction(html,symbol);assert(!/JSON\./.test(fn),symbol+' cannot use JSON');}
 console.log({pass:true,checks:14,historyBytes:snapshot.byteLength,nativeType:H.T.value});
     return finalizeCapturedScript("hashNativeState", _logs, _exitCode);
   })();

@@ -19,19 +19,7 @@ const PALETTE_END = '// END GENERATED UI PALETTE';
 const ICONS_BEGIN = '// BEGIN GENERATED UI ICONS (tools/sync-ui-icons.mjs)';
 const ICONS_END = '// END GENERATED UI ICONS';
 
-const PLUGIN_ICON_DIRS = {
-  Plugin3dPrinter: '3d-printer',
-  PluginAtomic: 'atomic',
-  PluginMill: 'mill',
-  PluginThermal: 'thermal',
-  PluginStructural: 'structural',
-  PluginCircuit: 'circuit',
-  PluginCfd: 'cfd',
-  PluginMagneto: 'magneto',
-  PluginCut: 'cut',
-  PluginRf: 'rf',
-  PluginOptics: 'optics',
-};
+const PLUGIN_ICON_DIRS = {PluginAtomic: 'atomic'};
 
 const PALETTE_CPP_NAMES = [
   ['group', 'kGroup'],

@@ -518,7 +518,7 @@ function affineChecks() {
       FM.mul(world(parent(hash)), locals.get(hash)) : locals.get(hash)) || FM.I();
     const context = load(fmSource + line('    function objectLocal(') + line('    function transformParent(') +
       take('    function objectRelativeFrame(', '    function splineInFrame(') +
-      take('    function instanceSourceFrame(', '    function instanceCreationFrame('), {
+      take('    function splineOccurrenceFrame(', '    function instanceCreationFrame('), {
       nativeValue, poseObjects: () => objects, poseRecordCache: {}, poseConstraints: constraints,
       frameNodeByHash: hash => ({type: types.get(hash)}),
       objectWorld: hash => { calls.push(hash); return world(hash); },

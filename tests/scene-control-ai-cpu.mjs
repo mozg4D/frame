@@ -248,7 +248,7 @@ function harness(html){
  const kernel=Function('return ('+extractScript(html,'frame-spline-kernel')+')')()();
  const ai=extractFunction(html,'initializeFrameAI');
  const definitionSource=extractStatement(html,'const boltLabels =')+'\n'+extractBetween(html,'const approximation =','const generatorTypes')+'\n'+extractStatement(html,'const defaults = fields =>');
- const factorySource=extractBetween(html,'function hardwareName(','function demo()');
+ const factorySource=extractBetween(html,'function hardwareName(','function snapshot()');
  const parameterSource=extractBetween(ai,'function parameters(',"register('scene.catalogue'");
  const handlerSource=extractStatement(ai,"register('scene.create'");
  const schemaSource=extractBetween(ai,'const fail=(code,message)=>', 'const register=(name,description,inputSchema,');
