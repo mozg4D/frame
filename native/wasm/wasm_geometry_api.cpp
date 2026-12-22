@@ -455,7 +455,9 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_plane_slice(
     CanonicalMesh in{};
     if (!buildInputMesh(pos, nv, idx, ni, creaseAngleDeg, in)) return 0u;
     CanonicalMesh out{};
-    if (!cad::sliceMeshWithPlane(in, {px, py, pz}, {nx, ny, nz}, discardNeg != 0u, capCut != 0u, out)) {
+    const auto result = cad::sliceMeshWithPlane(in, {px, py, pz}, {nx, ny, nz}, discardNeg != 0u, capCut != 0u, out);
+    if (result == cad::PlaneSliceResult::Unchanged) return storeMeshResult(std::move(in));
+    if (result == cad::PlaneSliceResult::Failed) {
         setLastError("Plane slice failed");
         return 0u;
     }

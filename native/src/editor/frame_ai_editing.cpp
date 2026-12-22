@@ -1974,8 +1974,9 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                     if (!cutChanged && !cutErr.empty()) return {false, cutErr};
                 } else {
                     CanonicalMesh out{};
-                    if (!cad::sliceMeshWithPlane(cm, {0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, true, true, out)) return {false, "Slice failed"};
-                    cm = std::move(out);
+                    const auto result = cad::sliceMeshWithPlane(cm, {}, {0.0f, 1.0f, 0.0f}, true, true, out);
+                    if (result == cad::PlaneSliceResult::Failed) return {false, "Slice failed"};
+                    if (result == cad::PlaneSliceResult::Sliced) cm = std::move(out);
                 }
             } else if (op == "bridge") {
                 const auto topo = mesh_edit::LogicalMeshTopology::build(cm);
@@ -2183,8 +2184,8 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                        a.hasCustomUvProjection == b.hasCustomUvProjection &&
                        a.creaseAngleDeg == b.creaseAngleDeg;
             };
-            scene.setMeshIndex(id, mi, cm.sphere);
             const bool didMutate = !meshUnchanged(before, cm);
+            if (didMutate) scene.setMeshIndex(id, mi, cm.sphere);
             if (didMutate && !sourceFaces.empty() && beforeMatTags.has_value()) {
                 scene.remapEntityMaterialFaceTagsBySourceFaces(id, sourceFaces);
             }

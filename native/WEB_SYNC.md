@@ -2,6 +2,11 @@
 
 ## December 22, 2026
 
+- **Plane slice and polygon history (`2026 22 dec 13:53`):**
+  - The shared C++ plane slicer distinguishes an unchanged mesh from a cut or a failed operation. The editor keeps the original mesh and history when the retained half already contains every indexed vertex within the clipping tolerance. WASM returns the input geometry in that case.
+  - The polygon matrix copies the edge flags of both grids and recognizes the specific Bridge rejection for an occupied span. It checks that accepted pairs add two triangles and rejected pairs leave all mesh bytes and history intact. All 200 polygon cases passed, including case 13. The frozen JavaScript kernel agreed on all 141 disjoint pairs (70 accepted, 71 rejected).
+  - Native and browser regressions cover repeat and tangent slices. The native Oak fixture now verifies that `scene.create` returns a ready mesh and that reevaluation skips unchanged geometry.
+
 - **Canonical frameAI registry and MCP dispatch (`2026 22 dec 13:30`):**
   - Removed 114 native-only command registrations and the MCP exclusion list. Native discovery, `app.describe`, schema lookup, direct calls and batch preflight use the same registry. Scripts using retired names must switch to the commands returned by `listTools`.
   - The desktop editor and `scene.create` share creation transactions in `native/src/editor/scene_creation.cpp`. Gizmo gestures, coordinate edits, file actions and history use editor operations or canonical commands directly.

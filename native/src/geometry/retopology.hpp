@@ -50,13 +50,15 @@ bool smoothMeshTaubin(CanonicalMesh& mesh,
                       f32 mu = -0.47f,
                       bool preserveBoundary = true);
 
-// Exact Polygon Line Cut / Plane Slice: splits triangles crossing plane (planePoint, planeNormal),
-// optionally keeps only the positive half-space and/or caps the open cross-section!
-bool sliceMeshWithPlane(const CanonicalMesh& input,
-                        Vec3f planePoint,
-                        Vec3f planeNormal,
-                        bool discardNegativeHalf,
-                        bool capCut,
-                        CanonicalMesh& outMesh);
+enum class PlaneSliceResult { Failed, Unchanged, Sliced };
+
+// Sliced publishes a new mesh. Unchanged keeps the input, including authored
+// channels and topology. Callers must not replace it or commit history.
+PlaneSliceResult sliceMeshWithPlane(const CanonicalMesh& input,
+                                    Vec3f planePoint,
+                                    Vec3f planeNormal,
+                                    bool discardNegativeHalf,
+                                    bool capCut,
+                                    CanonicalMesh& outMesh);
 
 } // namespace frame::cad
