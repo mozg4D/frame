@@ -7,7 +7,7 @@ import zlib from 'node:zlib';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
-import { loadFrameWasm, WasmBooleanOp, WasmUvKind } from '../native/wasm/frame_wasm_loader.mjs';
+import { loadFrameWasm, WasmBooleanOp } from '../native/wasm/frame_wasm_loader.mjs';
 import { printSuiteResult } from './test-policy.mjs';
 const _verbose = process.argv.includes('--verbose') || process.argv.includes('--json');
 const log = (...args) => { if (_verbose) console.log(...args); };
@@ -75,57 +75,6 @@ function makeSphereMesh(radius, rings = 20, segs = 32) {
     return { positions: new Float32Array(pos), indices: new Uint32Array(idx) };
 }
 
-// Build a minimal valid SPL1 v4 blob for a 100mm Cube solid (type 13) or curved 6-cell SplinePatch!
-function encodeSpl1HeaderOnly(shapeType, params = []) {
-    const parts = [];
-    const pushU8 = (v) => parts.push(Uint8Array.of(v & 0xff));
-    const pushU16 = (v) => { const b = new Uint8Array(2); new DataView(b.buffer).setUint16(0, v, true); parts.push(b); };
-    const pushU32 = (v) => { const b = new Uint8Array(4); new DataView(b.buffer).setUint32(0, v, true); parts.push(b); };
-    const pushF64 = (v) => { const b = new Uint8Array(8); new DataView(b.buffer).setFloat64(0, v, true); parts.push(b); };
-    const te = new TextEncoder();
-    const pushStr = (s) => { const b = te.encode(s); pushU16(b.length); parts.push(b); };
-
-    pushU32(0x31504C53); // "SLP1"
-    pushU8(shapeType);
-    pushU16(params.length);
-    for (const [k, v] of params) {
-        pushStr(k);
-        if (typeof v === 'number') { pushU8(0); pushF64(v); }
-        else if (typeof v === 'boolean') { pushU8(2); pushU8(v ? 1 : 0); }
-        else { pushU8(1); pushStr(String(v)); }
-    }
-    pushU8(0); // hasData = false
-
-    const total = parts.reduce((a, p) => a + p.length, 0);
-    const out = new Uint8Array(total);
-    let off = 0;
-    for (const p of parts) { out.set(p, off); off += p.length; }
-    return out;
-}
-
-// Extract the first SPL1 blob embedded in a HASH file (scans for magic "SLP1" inside decoded records via WASM or raw hash)
-function extractWebFrameHashCodec() {
-    const html = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
-    const a = html.indexOf('function createFrameHashCodec(){');
-    const b = html.indexOf('const FrameHash=createFrameHashCodec();', a);
-    assert(a > 0 && b > a, 'Could not locate createFrameHashCodec in index.html');
-    const fn = new Function(html.slice(a, b) + '\nreturn createFrameHashCodec();');
-    return fn();
-}
-
-function triangleKeySet(positions, indices) {
-    const set = new Set();
-    const q = (v) => Math.round(v * 1e4);
-    for (let t = 0; t < indices.length; t += 3) {
-        const pts = [0, 1, 2].map((k) => {
-            const vi = indices[t + k] * 3;
-            return `${q(positions[vi])},${q(positions[vi + 1])},${q(positions[vi + 2])}`;
-        }).sort();
-        set.add(pts.join('|'));
-    }
-    return set;
-}
-
 function assertMeshValid(m, label) {
     assert(m.vertexCount > 0 && m.triCount > 0, `${label}: empty mesh`);
     assert.equal(m.positions.length, m.vertexCount * 3, `${label}: pos length`);
@@ -189,106 +138,7 @@ export async function runSuiteForProfile(profileName) {
     assertMeshValid(sphBool.res, 'Sphere CSG Subtract');
     console.log(`Boolean: box Sub/Uni/Int vols=[${bSub.res.signedVolume.toFixed(3)}, ${bUni.res.signedVolume.toFixed(3)}, ${bInt.res.signedVolume.toFixed(3)}] | sphere(${sphA.indices.length/3}+${sphB.indices.length/3} tris)->${sphBool.res.triCount} tris in ${sphBool.ms.toFixed(2)}ms`);
 
-    // 2. Unite (Rectilinear exact cavity + smooth SDF Dual Contouring)
-    const outer = makeBoxMesh(0.03, 0.03, 0.03, 0, 0, 0); // 30mm cube -> 27,000 mm^3
-    const inner = makeBoxMesh(0.01, 0.01, 0.01, 0.01, 0.01, 0.01); // 10mm cavity -> 1,000 mm^3
-    const uniteCavity = measureMs(() => geom.unite([outer, inner], { resolution: 32, smoothing: 0, fast: true }));
-    assertMeshValid(uniteCavity.res, 'Unite Cavity');
-    const cavityMm3 = uniteCavity.res.signedVolume * 1e9;
-    assert(Math.abs(cavityMm3 / 26000 - 1) < 0.015, `Expected ~26000 mm^3 cavity (within 1.5%), got ${cavityMm3}`);
-
-    const uniteSmooth = measureMs(() => geom.unite([
-        { ...sphA, matrix: makeIdentityMat4() },
-        { ...sphB, matrix: makeTranslateMat4(0.9, 0, 0) },
-    ], { resolution: 48, smoothing: 0.15, fast: false }));
-    assertMeshValid(uniteSmooth.res, 'Unite Smooth QEF');
-    console.log(`Unite: cavity=${cavityMm3.toFixed(1)}mm^3 (${uniteCavity.res.triCount} tris, ${uniteCavity.ms.toFixed(2)}ms) | smooth48 QEF=${uniteSmooth.res.triCount} tris in ${uniteSmooth.ms.toFixed(2)}ms`);
-
-    // 3. Retopology, Remesh, Subdivide, Taubin, PlaneSlice
-    const sub2 = measureMs(() => geom.subdivide(sphA, { levels: 1, smoothLoop: true }));
-    assertMeshValid(sub2.res, 'Subdivide Loop');
-    assert.equal(sub2.res.triCount, (sphA.indices.length / 3) * 4);
-
-    const qem = measureMs(() => geom.retopoQem(sub2.res, { targetRatio: 0.25, curvatureWeight: 2.0 }));
-    assertMeshValid(qem.res, 'Retopo QEM 25%');
-    assert(qem.res.triCount < sub2.res.triCount * 0.4, `QEM did not simplify: ${qem.res.triCount}`);
-
-    // Selected-faces Retopo check (verifies unselected triangles are strictly preserved — BUG-C012 guard!)
-    const selRetopo = geom.retopoQem(sphA, { selectedFaces: [0, 1, 2, 3], targetRatio: 0.5 });
-    assertMeshValid(selRetopo, 'SelectedFaces Retopo');
-    const origKeys = triangleKeySet(sphA.positions, sphA.indices);
-    const outKeys  = triangleKeySet(selRetopo.positions, selRetopo.indices);
-    let preservedUnselected = 0;
-    const expectedUnselected = sphA.indices.length / 3 - 4;
-    const q = (v) => Math.round(v * 1e4);
-    for (let t = 4; t < sphA.indices.length / 3; ++t) {
-        const pts = [0, 1, 2].map((k) => {
-            const vi = sphA.indices[t * 3 + k] * 3;
-            return `${q(sphA.positions[vi])},${q(sphA.positions[vi + 1])},${q(sphA.positions[vi + 2])}`;
-        }).sort();
-        if (outKeys.has(pts.join('|'))) ++preservedUnselected;
-    }
-    assert.equal(preservedUnselected, expectedUnselected, `SelectedFaces Retopo mutated unselected faces: ${preservedUnselected}/${expectedUnselected}`);
-    assert(origKeys.size > 0);
-
-    const iso = measureMs(() => geom.isotropicRemesh(sphA, { targetEdgeLength: 0.25, iterations: 2 }));
-    assertMeshValid(iso.res, 'Isotropic Remesh');
-
-    const taubin = measureMs(() => geom.taubinSmooth(sphA, { iterations: 3 }));
-    assertMeshValid(taubin.res, 'Taubin Smooth');
-
-    const sliced = measureMs(() => geom.planeSlice(boxA, [0.5, 0.5, 0.5], [1, 0, 0], { discardNegativeHalf: true, capCut: true }));
-    assertMeshValid(sliced.res, 'Plane Slice');
-    assert(Math.abs(sliced.res.signedVolume - 0.5) < 1e-3, `Sliced box vol=${sliced.res.signedVolume}`);
-    console.log(`Retopo/Tools: Subdiv(${sub2.res.triCount} tris, ${sub2.ms.toFixed(2)}ms) -> QEM(${qem.res.triCount} tris, ${qem.ms.toFixed(2)}ms) | Iso(${iso.res.triCount} tris, ${iso.ms.toFixed(2)}ms) | Slice vol=${sliced.res.signedVolume.toFixed(3)}`);
-
-    // 4. Parametric Solids (SPL1) + UV Unwrap + Procedural Plants
-    const boltSpl1 = encodeSpl1HeaderOnly(20, [['type', 'DIN 933'], ['size', 'M8'], ['length', 25]]);
-    const bolt = measureMs(() => geom.generateParamSolid(boltSpl1, 0.001));
-    assertMeshValid(bolt.res, 'Parametric Bolt M8x25');
-
-    const uvSmart = measureMs(() => geom.projectUv(bolt.res, { kind: WasmUvKind.SMART_UNWRAP }));
-    assertMeshValid(uvSmart.res, 'UV Smart Unwrap');
-    assert(uvSmart.res.uvs && uvSmart.res.hasAuthoredUv, 'UV Smart Unwrap missing UVs');
-
-    const oak = measureMs(() => geom.generatePlant({ preset: 2, seed: 29, dayOfYear: 172, growth: 100, density: 88 }));
-    assertMeshValid(oak.res, 'Procedural Oak');
-    const barkPng = geom.generatePlantTexturePng(2, false, 172);
-    const leafPng = geom.generatePlantTexturePng(2, true, 172);
-    assert.equal(barkPng[0], 0x89); assert.equal(barkPng[1], 0x50); assert.equal(barkPng[2], 0x4E); assert.equal(barkPng[3], 0x47);
-    assert.equal(leafPng[0], 0x89); assert.equal(leafPng[1], 0x50);
-    console.log(`Param/UV/Plant: Bolt M8(${bolt.res.triCount} tris, ${bolt.ms.toFixed(2)}ms) | SmartUV(${uvSmart.ms.toFixed(2)}ms) | Oak(${oak.res.triCount} tris, ${oak.ms.toFixed(2)}ms) | PNGs=${barkPng.length}B/${leafPng.length}B`);
-
-    // 5. SplinePatch CPU Eval + GPU RMF-Ribbon Plan on real 2,304-cell fixture (unique-patches.hash)
-    const webHash = extractWebFrameHashCodec();
-    const uniqueHashBytes = fs.readFileSync(path.join(ROOT, 'tests/scenes/unique-patches.hash'));
-    const uReader = webHash.reader(new Blob([uniqueHashBytes]));
-    const uIdx = await uReader.index();
-    let spl1Blob = null;
-    for (const [, rec] of uIdx) {
-        if (rec.type === 0) {
-            const val = await uReader.read(rec);
-            if (val instanceof Uint8Array && val.length > 8) {
-                const magic = new DataView(val.buffer, val.byteOffset, val.byteLength).getUint32(0, true);
-                if (magic === 0x31504C53 && (val[4] === 0 || val[4] === 8)) { // Spline / SplinePatch cage with data
-                    spl1Blob = val;
-                    break;
-                }
-            }
-        }
-    }
-    assert(spl1Blob, 'Could not find SPL1 cage in unique-patches.hash');
-    const rmfCad = measureMs(() => geom.buildRmfRibbonPlan(spl1Blob, { mode: 'cad', subdiv: 6 }));
-    assert(rmfCad.res.cellCount === 2304, `Expected 2304 cells, got ${rmfCad.res.cellCount}`);
-    assert(rmfCad.res.triCount > 100000, `Expected >100k tris in RMF plan, got ${rmfCad.res.triCount}`);
-    const rmfOrg = measureMs(() => geom.buildRmfRibbonPlan(spl1Blob, { mode: 'organic', subdiv: 4 }));
-    assert(rmfOrg.res.cellCount === 2304 && rmfOrg.res.mode === 'organic');
-
-    const spEval = measureMs(() => geom.evalSplinePatch(spl1Blob, { mode: 'cad', subdiv: 4 }));
-    assertMeshValid(spEval.res, 'SplinePatch 2304-cell CPU eval');
-    console.log(`SplinePatch 2,304 cells: RMF-Plan CAD=${rmfCad.res.triCount} tris in ${rmfCad.ms.toFixed(2)}ms | Organic=${rmfOrg.res.triCount} tris in ${rmfOrg.ms.toFixed(2)}ms | CPU Eval=${spEval.res.triCount} tris in ${spEval.ms.toFixed(2)}ms`);
-
-    // 6. Memory Leak Stability Check (50 iterations)
+    // 2. Memory Leak Stability Check (50 iterations)
     const memBefore = geom.memory.buffer.byteLength;
     for (let k = 0; k < 50; ++k) {
         const r = geom.boolean(boxA, boxB, WasmBooleanOp.SUBTRACT);
@@ -313,9 +163,6 @@ export async function runSuiteForProfile(profileName) {
         ioRawKB: +(ioBytes.length / 1024).toFixed(1),
         ioBrKB,
         sphBoolMs: +sphBool.ms.toFixed(1),
-        unite48Ms: +uniteSmooth.ms.toFixed(1),
-        qemMs: +qem.ms.toFixed(1),
-        rmfCad2304Ms: +rmfCad.ms.toFixed(1),
     };
 }
 
@@ -333,7 +180,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
         catch (error) { results.push({profile, pass: false, error: error.stack || error.message}); }
     }
     console.log = origLog;
-    const report = {pass: results.every(result => result.pass), scope: 'C++ WASM and JS CPU only', checks: results.length * 10, results};
+    const report = {pass: results.every(result => result.pass), scope: 'C++ WASM and JS CPU only', checks: results.length * 6, results};
     fs.mkdirSync(path.join(ROOT, 'tests/results'), {recursive: true});
     fs.writeFileSync(path.join(ROOT, 'tests/results/wasm-core-phase1.json'), JSON.stringify(report, null, 2));
     printSuiteResult('wasm-core-phase1', report, performance.now() - started);

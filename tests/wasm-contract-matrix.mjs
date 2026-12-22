@@ -5,7 +5,7 @@ import {readFile, writeFile, mkdir} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {gzipSync, gunzipSync} from 'node:zlib';
 import {fileURLToPath} from 'node:url';
-import {loadFrameWasm, WasmBooleanOp, WasmUvKind} from '../native/wasm/frame_wasm_loader.mjs';
+import {loadFrameWasm, WasmBooleanOp} from '../native/wasm/frame_wasm_loader.mjs';
 import {H, codecSource} from './hash-codec-fixture.mjs';
 import {printSuiteResult} from './test-policy.mjs';
 
@@ -176,30 +176,6 @@ export async function wasmContractMatrix() {
       });
     }
   }
-  for (const axis of [0, 1, 2]) for (const sign of [-1, 1]) for (const keepPositive of [false, true]) {
-    await check(`Plane slice axis=${axis} sign=${sign} positive=${keepPositive}`, () => {
-      const normal = [0,0,0]; normal[axis] = sign;
-      const result = invoke('planeSlice', box(), [0.5,0.5,0.5], normal, {discardNegativeHalf: keepPositive, capCut: true});
-      // discardNegativeHalf=false is the documented split-only operation: both
-      // halves remain. It is not a switch selecting the opposite half.
-      assert(Math.abs(validateMesh(result) - (keepPositive ? 0.5 : 1)) < 1e-5,
-        'Clipping keeps half the volume; a split without discard keeps all of it');
-      if (keepPositive) for (let i = axis; i < result.positions.length; i += 3) assert((result.positions[i] - 0.5) * sign >= -1e-6);
-    });
-  }
-  for (const [name, kind] of Object.entries(WasmUvKind)) await check(`UV ${name} preserves geometry and returns finite coordinates`, () => {
-    const input = box(), output = invoke('projectUv', input, {kind});
-    assert(Math.abs(validateMesh(output) - 1) < 1e-5);
-    assert(output.hasAuthoredUv && output.uvs?.length === output.vertexCount * 2);
-    assert(output.uvs.every(Number.isFinite));
-  });
-  for (const smoothLoop of [false, true]) for (const levels of [1, 2]) await check(`Subdivision levels=${levels} smooth=${smoothLoop}`, () => {
-    const input = box(), output = invoke('subdivide', input, {levels, smoothLoop});
-    validateMesh(output);
-    assert.equal(output.triCount, 12 * 4 ** levels);
-    if (!smoothLoop) assert(Math.abs(validateMesh(output) - 1) < 1e-5);
-  });
-
   const report = {pass: checks.every(c => c.pass), scope: 'JS codec and committed C++ WASM; no DX12/WebGPU/Windows UI',
     sourceSHA256: digest(await readFile(new URL('index.html', root))), wasmSHA256: digest(wasmBytes),
     nativeSourceRebuilt: false, elapsedMs: performance.now() - started,

@@ -42,40 +42,6 @@ struct alignas(8) WasmMeshHeader {
 };
 static_assert(sizeof(WasmMeshHeader) == 72);
 
-// Flat POD header describing an RmfRibbonPlan ready for direct WebGPU upload (frame-fast-patch-wgsl)
-struct alignas(8) WasmRmfPlanHeader {
-    uint32_t mode;            // 0 = CAD, 1 = Organic
-    uint32_t effectiveSubdiv;
-    float    lodScale;
-    uint32_t edgeCount;
-    uint32_t cellCount;
-    uint32_t aliasCount;
-    uint32_t triCount;
-    uint32_t cageVertsCount;  // Vec4f count
-    uint32_t cageVertsPtr;    // f32[4 * cageVertsCount]
-    uint32_t cageEdgesPtr;    // f32[8 * edgeCount] (2 * Vec4f per edge)
-    uint32_t cellDefsPtr;     // u32[8 * cellCount]
-    uint32_t aliasTasksPtr;   // u32[4 * aliasCount]
-    uint32_t aliasUvsPtr;     // f32[2 * aliasCount]
-    uint32_t aliasEdgeFlagsPtr; // u32[aliasCount]
-    uint32_t indicesPtr;      // u32[3 * triCount]
-    uint32_t triCellIdsPtr;   // u32[triCount]
-    uint32_t triEdgeFlagsPtr; // u8[triCount]
-    uint32_t pad;
-};
-static_assert(sizeof(WasmRmfPlanHeader) == 72);
-
-// Operand descriptor passed from JS into frame_wasm_unite
-struct alignas(4) WasmUniteOperandDesc {
-    uint32_t posPtr;    // f32[3 * vertexCount]
-    uint32_t vertexCount;
-    uint32_t idxPtr;    // u32[3 * triCount]
-    uint32_t triCount;
-    uint32_t xformPtr;  // f64[16] column-major Mat4d (0 = identity)
-    uint32_t baseMatId; // 0xFFFFFFFF = inherit
-};
-static_assert(sizeof(WasmUniteOperandDesc) == 24);
-
 // Path Tracer 2-level Child-Pair BVH2 BLAS result
 struct alignas(8) WasmBlasHeader {
     uint32_t nodeCount;
