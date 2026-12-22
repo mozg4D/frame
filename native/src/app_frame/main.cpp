@@ -1868,11 +1868,12 @@ int main(int argc, char** argv) {
         u32 mIdx = kInvalidU32;
         if (!resolveSelectedMeshIndex(mIdx)) return;
         if (isMorphTopologyLocked(scene.selectedEntity())) { statusBanner = "Morph active: switch to Modelling mode for topology edits"; return; }
-        CanonicalMesh before = assets.canonical[mIdx];
+        auto& mesh = assets.canonical[mIdx];
         CanonicalMesh out{};
-        const Vec3f c = before.bounds.center();
-        if (cad::sliceMeshWithPlane(before, c, {0.0f, 1.0f, 0.0f}, true, true, out)) {
-            assets.canonical[mIdx] = std::move(out);
+        const Vec3f c = mesh.bounds.center();
+        if (cad::sliceMeshWithPlane(mesh, c, {0.0f, 1.0f, 0.0f}, true, true, out) == cad::PlaneSliceResult::Sliced) {
+            CanonicalMesh before = std::move(mesh);
+            mesh = std::move(out);
             commitMeshMutationWithUndo(mIdx, std::move(before), "Plane Slice");
             statusBanner = "Sliced mesh with capped cross-section";
         }

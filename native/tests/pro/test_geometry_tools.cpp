@@ -2214,7 +2214,7 @@ void addRetopoUniteTests(Suite& suite) {
         const auto input=boxMesh({-1,-1,-1},{1,1,1});
         const Vec3f n=axis==0?Vec3f{1,0,0}:axis==1?Vec3f{0,1,0}:Vec3f{0,0,1};
         CanonicalMesh out;
-        REQUIRE(cad::sliceMeshWithPlane(input,{0,0,0},n,true,true,out));
+        REQUIRE(cad::sliceMeshWithPlane(input,{0,0,0},n,true,true,out) == cad::PlaneSliceResult::Sliced);
         assertClosed(t,out);
         NEAR(signedVolume(out),4.0,2e-6);
         NEAR(surfaceArea(out),16.0,2e-6);
@@ -2227,7 +2227,7 @@ void addRetopoUniteTests(Suite& suite) {
     suite.add("retopology/plane_slice_oblique_central_half",[](Test& t) {
         const auto input=boxMesh({-1,-1,-1},{1,1,1});
         CanonicalMesh out;
-        REQUIRE(cad::sliceMeshWithPlane(input,{0,0,0},{1,1,1},true,true,out));
+        REQUIRE(cad::sliceMeshWithPlane(input,{0,0,0},{1,1,1},true,true,out) == cad::PlaneSliceResult::Sliced);
         assertClosed(t,out);
         // Diagnostic only: this clone never replaces the exact-incidence oracle.
         // Fixed representatives, no transitive chain-welding; tolerance is
@@ -2261,7 +2261,7 @@ void addRetopoUniteTests(Suite& suite) {
     suite.add("retopology/plane_slice_off_origin_volume",[](Test& t) {
         const auto input=boxMesh({-1,-1,-1},{1,1,1});
         CanonicalMesh out;
-        REQUIRE(cad::sliceMeshWithPlane(input,{0,0.25f,0},{0,1,0},true,true,out));
+        REQUIRE(cad::sliceMeshWithPlane(input,{0,0.25f,0},{0,1,0},true,true,out) == cad::PlaneSliceResult::Sliced);
         assertClosed(t,out);
         NEAR(signedVolume(out),3.0,3e-6);
         NEAR(surfaceArea(out),14.0,3e-6);
@@ -2271,7 +2271,7 @@ void addRetopoUniteTests(Suite& suite) {
     suite.add("retopology/plane_slice_keeps_both_halves",[](Test& t) {
         const auto input=boxMesh({-1,-1,-1},{1,1,1});
         CanonicalMesh out;
-        REQUIRE(cad::sliceMeshWithPlane(input,{0,0.25f,0},{0,1,0},false,false,out));
+        REQUIRE(cad::sliceMeshWithPlane(input,{0,0.25f,0},{0,1,0},false,false,out) == cad::PlaneSliceResult::Sliced);
         assertClosed(t,out);
         NEAR(signedVolume(out),8.0,3e-6);
         NEAR(surfaceArea(out),24.0,3e-6);

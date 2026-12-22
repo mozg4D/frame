@@ -299,6 +299,7 @@ CanonicalMesh fixture(int index) {
         mesh.positions.insert(mesh.positions.end(), second.positions.begin(), second.positions.end());
         mesh.normals.insert(mesh.normals.end(), second.normals.begin(), second.normals.end());
         mesh.uvs.insert(mesh.uvs.end(), second.uvs.begin(), second.uvs.end());
+        mesh.triEdgeFlags.insert(mesh.triEdgeFlags.end(), second.triEdgeFlags.begin(), second.triEdgeFlags.end());
         for (u32 i : second.indices) mesh.indices.push_back(i + offset);
         break;
     }
@@ -463,8 +464,17 @@ Result operation(CaseContext& t, int op, int step, int index, Rng& rng,
         if (!found && !topology.uniqueEdges.empty()) a = b = topology.uniqueEdges[0];
         args["edges"] = edgeArray(a, b);
         details = " edges=" + std::get<std::string>(args["edges"]);
-        mayReject = !found;
-        return dispatchStep("bridge");
+        auto result = dispatchStep("bridge");
+        // Disjoint endpoints do not guarantee an empty span. The proposed
+        // quad can overlap a face or use an already occupied internal edge.
+        if (result.ok) {
+            t.check(found && m.indices.size() / 3 == triangles + 2, "polygon.bridge.two_faces", details);
+        } else if (found) {
+            result.rejectionPermitted = result.message == "Bridge needs two boundary edges with room for a new face";
+        } else {
+            result.rejectionPermitted = true;
+        }
+        return result;
     }
     case 5:
         args["op"] = std::string("closeHole");
@@ -604,9 +614,16 @@ void runPolygonCase(CaseContext& t, int localIndex) {
         const int op = (localIndex + 7 * step) % static_cast<int>(names.size());
         const CanonicalMesh before = meshes[0];
         const u32 depth = scene.undoDepth(), redoDepth = scene.redoDepth();
+        const auto revision = scene.structureRevision();
         const auto result = poly::operation(t, op, step + 1, localIndex, rng, scene, meshes, owner, bus, camera);
         const bool exactChanged = !meshExact(before, meshes[0]);
         const bool effective = !poly::sameModelGeometry(before, meshes[0]);
+        if (op == 11 && !before.indices.empty() && before.bounds.min.y >= 0.0f) {
+            t.check(result.ok && !exactChanged && scene.structureRevision() == revision,
+                    "polygon.slice.retained_half_unchanged", before.name);
+            t.check(scene.undoDepth() == depth && scene.redoDepth() == redoDepth,
+                    "polygon.slice.history_unchanged", before.name);
+        }
         t.hit(std::string("polygon.") + names[op], effective);
         t.check(result.ok || result.rejectionPermitted, "polygon.operation.accepted", result.message);
         t.require(checkMesh(t, meshes[0], names[op]), "polygon.operation.safe", names[op]);

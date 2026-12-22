@@ -3078,10 +3078,53 @@ static void testCadBooleanAndRetopology(JobSystem& jobs) {
     CHECK(std::abs(volPostSmooth - volPreSmooth) < volPreSmooth * 0.12, "Taubin smooth preserves volume without heavy shrink");
 
     CanonicalMesh sliced{}, slicedQuarter{};
-    CHECK(cad::sliceMeshWithPlane(boxA, boxA.bounds.center(), {0.0f, 1.0f, 0.0f}, true, true, sliced), "Plane slice at center with cap succeeds");
+    CHECK(cad::sliceMeshWithPlane(boxA, boxA.bounds.center(), {0.0f, 1.0f, 0.0f}, true, true, sliced) == cad::PlaneSliceResult::Sliced, "Plane slice at center with cap succeeds");
     CHECK(std::abs(cad::computeSignedMeshVolume(sliced) - 0.5) < 0.01, "Capped half-cube slice has exact volume = 0.5");
-    CHECK(cad::sliceMeshWithPlane(boxA, {0.0f, 0.25f, 0.0f}, {0.0f, 1.0f, 0.0f}, true, true, slicedQuarter), "Off-origin capped plane slice succeeds");
+    CHECK(cad::sliceMeshWithPlane(boxA, {0.0f, 0.25f, 0.0f}, {0.0f, 1.0f, 0.0f}, true, true, slicedQuarter) == cad::PlaneSliceResult::Sliced, "Off-origin capped plane slice succeeds");
     CHECK(std::abs(cad::computeSignedMeshVolume(slicedQuarter) - 0.25) < 0.01, "Off-origin capped slice proves exact outward cap normal (vol = 0.25)");
+
+    // The command must distinguish a real cut from touching the retained
+    // side again. A no-op must not rebuild channels or invalidate Redo.
+    {
+        SceneStore scene;
+        std::vector<CanonicalMesh> models{boxA};
+        scene.setCanonicalMeshesRef(&models);
+        EntityCreateDesc desc{};
+        desc.name = "Cut";
+        desc.kind = EntityKind::Mesh;
+        desc.meshIndex = 0;
+        desc.localSphere = models[0].sphere;
+        const EntityId owner = scene.createEntity(desc);
+        editor::CommandBus commands;
+        editor::registerCoreSceneCommands(commands, scene, nullptr, &models);
+        auto cut = [&] { return commands.dispatch("mesh.edit", {{"id", owner}, {"op", std::string("slice")}}); };
+        scene.clearHistory();
+        const auto first = cut();
+        CHECK(first.ok && first.message.find("\"changed\":true") != std::string::npos &&
+              scene.undoDepth() == 1 && std::abs(cad::computeSignedMeshVolume(models[0]) - 0.5) < 0.01,
+              "A crossing slice changes the mesh in a single history entry");
+        CHECK(scene.setNameWithUndo(owner, "Pending rename") && scene.undo(), "Prepare Redo after the slice");
+        auto& retained = models[0];
+        retained.name = "Retained";
+        retained.triEdgeFlags.assign(retained.indices.size() / 3, 5u);
+        retained.vertexSoftWeights.assign(retained.positions.size(), 0.25f);
+        const auto* positions = retained.positions.data();
+        const auto revision = scene.structureRevision();
+        const auto again = cut();
+        CHECK(again.ok && again.message.find("\"changed\":false") != std::string::npos &&
+              retained.positions.data() == positions && retained.name == "Retained" &&
+              retained.triEdgeFlags == std::vector<u8>(retained.indices.size() / 3, 5u) &&
+              retained.vertexSoftWeights == std::vector<f32>(retained.positions.size(), 0.25f),
+              "Repeating a capped plane slice keeps the same mesh, name, flags and weights");
+        CHECK(scene.structureRevision() == revision && scene.undoDepth() == 1 && scene.redoDepth() == 1 &&
+              scene.redo() && scene.names()[scene.toDense(owner)] == "Pending rename",
+              "A no-op slice leaves revisions and the next Redo intact");
+        CanonicalMesh unused{};
+        CHECK(cad::sliceMeshWithPlane(boxA, {0, 2, 0}, {0, 1, 0}, true, true, unused) == cad::PlaneSliceResult::Failed,
+              "Discarding every face still rejects an empty result");
+        CHECK(cad::sliceMeshWithPlane(boxA, {0, 2, 0}, {0, 1, 0}, false, false, unused) == cad::PlaneSliceResult::Unchanged,
+              "Keeping both sides of an external plane leaves the mesh intact");
+    }
 
     std::printf("  Boolean & Retopo verified: Diag(U=%.3f S=%.3f I=%.3f), Copl(S=%.3f), QEM(%u->%u tris), SliceVol=%.3f\n",
                 vU, vS, vI, cad::computeSignedMeshVolume(cS), knotTris, retopoTris, cad::computeSignedMeshVolume(sliced));
@@ -3620,6 +3663,15 @@ static void testFullCoreModelingToolsAndExtraIo(JobSystem& jobs) {
         bMesh.recomputeBounds();
         const u32 bridged = mesh_edit::bridgeEdges(bMesh, mesh_edit::EdgeKey::make(0, 1), mesh_edit::EdgeKey::make(3, 4));
         CHECK(bridged == 2u, "bridgeEdges creates quad (2 tris) joining 2 boundary edges");
+
+        // The same disjoint edge ids on an occupied quad cannot accept a second face.
+        CanonicalMesh occupied{};
+        occupied.positions = {{0,0,0}, {1,0,0}, {1,0,1}, {0,0,1}};
+        occupied.indices = {0,1,2, 0,2,3};
+        occupied.recomputeBounds();
+        const auto priorIndices = occupied.indices;
+        CHECK(mesh_edit::bridgeEdges(occupied, {0,1}, {2,3}) == 0u && occupied.indices == priorIndices,
+              "Bridge rejects opposite boundary edges whose span is already filled");
     }
 
     // 2. Spline tools: Outline, Bevel, Line Cut, Toggle Border, Equal/Hard handles
@@ -7501,12 +7553,15 @@ void testWave4QaParity(JobSystem& jobs, const std::filesystem::path& repoRoot) {
         auto rOak = bus.dispatch("scene.create", {{"type", std::string("plant")}});
         CHECK(rOak.ok && rOak.affectedEntity.isValid(), "W4.2 create Oak plant");
         const EntityId oakId = rOak.affectedEntity;
-        sc.evaluateHierarchy(jobs);
-        std::vector<u32> reb;
-        CHECK(sc.evaluateCadGenerators(ms, reb, nullptr, nullptr, &jobs), "W4.2 evaluate Oak plant");
-
+        if (!sc.isAlive(oakId)) return;
         const u32 oakMesh0 = sc.meshIndices()[sc.toDense(oakId)];
-        CHECK(oakMesh0 < ms.size() && ms[oakMesh0].materialPalette.size() == 2u, "W4.2 Oak has 2 material slots (Bark + Foliage)");
+        CHECK(oakMesh0 < ms.size() && !ms[oakMesh0].indices.empty(), "W4.2 scene.create returns an evaluated Oak mesh");
+        if (oakMesh0 >= ms.size()) return;
+        std::vector<u32> reb;
+        CHECK(!sc.evaluateCadGenerators(ms, reb, nullptr, nullptr, &jobs) && reb.empty(),
+              "W4.2 unchanged Oak does not rebuild after scene.create");
+        CHECK(ms[oakMesh0].materialPalette.size() == 2u, "W4.2 Oak has 2 material slots (Bark + Foliage)");
+        if (ms[oakMesh0].materialPalette.size() != 2u) return;
         const u32 oakBarkId = ms[oakMesh0].materialPalette[0];
         const u32 oakFolId  = ms[oakMesh0].materialPalette[1];
         CHECK(oakBarkId < sc.materials().size() && sc.materials()[oakBarkId].name == "Oak Bark", "W4.2 Oak Bark material name");

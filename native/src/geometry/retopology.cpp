@@ -1206,15 +1206,25 @@ bool smoothMeshTaubin(CanonicalMesh& mesh,
 // 5. Polygon Line Cut / Plane Slice
 // =============================================================================
 
-bool sliceMeshWithPlane(const CanonicalMesh& input,
-                        Vec3f planePoint,
-                        Vec3f planeNormal,
-                        bool discardNegativeHalf,
-                        bool capCut,
-                        CanonicalMesh& outMesh) {
-    if (input.indices.size() < 3) return false;
+PlaneSliceResult sliceMeshWithPlane(const CanonicalMesh& input,
+                                    Vec3f planePoint,
+                                    Vec3f planeNormal,
+                                    bool discardNegativeHalf,
+                                    bool capCut,
+                                    CanonicalMesh& outMesh) {
+    if (input.indices.size() < 3) return PlaneSliceResult::Failed;
     const Vec3f n = normalize(planeNormal);
     const f32 eps = std::max(input.sphere.r * 1e-5f, 1e-6f);
+    // Use the same tolerance as clipSide. A plane touching the retained
+    // surface must not reconstruct its triangles, append "_Cut" or cap it twice.
+    bool negative = false, positive = false;
+    for (const u32 vi : input.indices) {
+        const f32 distance = dot(input.positions[vi] - planePoint, n);
+        negative |= distance < -eps;
+        positive |= distance > eps;
+        if (negative && (discardNegativeHalf || positive)) break;
+    }
+    if (!negative || (!discardNegativeHalf && !positive)) return PlaneSliceResult::Unchanged;
     const bool hasUvs = (input.uvs.size() == input.positions.size());
 
     outMesh = CanonicalMesh{};
@@ -1407,10 +1417,10 @@ bool sliceMeshWithPlane(const CanonicalMesh& input,
         }
     }
 
-    if (outMesh.indices.empty()) return false;
+    if (outMesh.indices.empty()) return PlaneSliceResult::Failed;
     outMesh.computeCreaseNormals(cornerUvs);
     outMesh.recomputeBounds();
-    return true;
+    return PlaneSliceResult::Sliced;
 }
 
 } // namespace frame::cad
