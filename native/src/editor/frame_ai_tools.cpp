@@ -1,4 +1,5 @@
 #include "frame_ai_internal.hpp"
+#include "editor/scene_creation.hpp"
 
 namespace frame::editor {
 
@@ -476,7 +477,6 @@ std::string formatCanonicalEntityJson(const SceneStore& scene,
 void registerCanonicalFrameAiCommands(CommandBus& bus,
                                       SceneStore& scene,
                                       std::vector<CanonicalMesh>* meshes,
-                                      SceneClipboard* clipboard,
                                       PluginHost* plugins,
                                       HostViewportAccessor viewport) {
     auto state = std::make_shared<FrameAiSessionState>();
@@ -680,78 +680,6 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         return "stand";
     };
 
-    bus.registerCommand(
-        {"stock.create", "Create a stock Car or Human asset loaded from models/",
-         {{"type", ArgType::String, false}, {"kind", ArgType::String, false}, {"name", ArgType::String, false},
-          {"preset", ArgType::String, false}, {"pose", ArgType::String, false}}},
-        [&scene, meshes, normalizeHumanPreset, normalizeHumanPose](const CommandArgs& args) -> CommandResult {
-            std::string rawKind;
-            if (const auto* t = CommandBus::getArg<std::string>(args, "type"); t && !t->empty()) rawKind = *t;
-            else if (const auto* k = CommandBus::getArg<std::string>(args, "kind"); k && !k->empty()) rawKind = *k;
-            const std::string kind = toLowerCopy(rawKind);
-            if (kind != "car" && kind != "human") {
-                return {false, "Unknown stock asset type (expected car|human): " + kind};
-            }
-            StockAssetParams sap{};
-            sap.kind = kind;
-            if (kind == "human") {
-                // Canonical HTML default: type='man', pose='stand' (human-male-1-standing.hash)
-                sap.preset = CommandBus::getArg<std::string>(args, "preset")
-                                 ? normalizeHumanPreset(*CommandBus::getArg<std::string>(args, "preset"))
-                                 : "man";
-                sap.pose   = CommandBus::getArg<std::string>(args, "pose")
-                                 ? normalizeHumanPose(*CommandBus::getArg<std::string>(args, "pose"))
-                                 : "stand";
-            } else {
-                sap.preset = CommandBus::getArg<std::string>(args, "preset")
-                                 ? *CommandBus::getArg<std::string>(args, "preset")
-                                 : "blue";
-            }
-
-            hash::LoadedStockAsset loaded{};
-            std::string err;
-            if (!hash::loadStockAssetCombinedMesh(sap, scene, loaded, &err, 0.001)) {
-                return {false, err};
-            }
-            const std::string displayName =
-                (CommandBus::getArg<std::string>(args, "name") && !CommandBus::getArg<std::string>(args, "name")->empty())
-                    ? *CommandBus::getArg<std::string>(args, "name")
-                    : (kind == "human" ? "Human" : "Car");
-            loaded.mesh.name       = displayName;
-            sap.librarySlots       = std::move(loaded.librarySlots);
-            sap.hasAuthoredCarPaint = loaded.hasAuthoredCarPaint;
-            sap.authoredPaintHsl    = loaded.authoredPaintHsl;
-            sap.hasAuthoredCarSeams = loaded.hasAuthoredCarSeams;
-            sap.authoredSeamsHsl    = loaded.authoredSeamsHsl;
-            const std::string desiredPreset = sap.preset;
-
-            EntityCreateDesc d{};
-            d.name             = displayName;
-            d.kind             = EntityKind::StockAsset;
-            d.stockAssetParams = std::move(sap);
-            d.localSphere      = loaded.mesh.sphere;
-            d.materialId       = loaded.baseMaterialId;
-            d.flags            = kEntityVisible | kEntityEnabled;
-            if (meshes) {
-                d.meshIndex = static_cast<u32>(meshes->size());
-                meshes->push_back(std::move(loaded.mesh));
-            }
-            const EntityId id = scene.createEntity(d);
-            if (!loaded.materialTags.empty()) {
-                scene.setMaterialTags(id, std::move(loaded.materialTags));
-            }
-            if (kind == "car" && desiredPreset != "blue") {
-                scene.applyStockCarColorPreset(id, desiredPreset, false);
-            }
-            scene.selectSingle(id);
-            {
-                HistoryEntry he{};
-                he.label = "Create " + displayName;
-                he.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(id)});
-                scene.commitHistory(std::move(he));
-            }
-            return {true, "Created stock " + kind + " (" + displayName + ")", id};
-        });
 
     // Shared Web-canonical parameter applier (mm -> scene meters * 0.001, matching index.html definitions)
     auto applyCanonicalParamsJson = [&scene, meshes, normalizeHumanPreset, normalizeHumanPose](EntityId id, const std::string& pj) -> bool {
@@ -1197,7 +1125,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         {"scene.create", "Create any Frame scene object by canonical type name in ONE Undo transaction",
          {{"type", ArgType::String, true}, {"name", ArgType::String, false}, {"parent", ArgType::EntityId, false},
           {"inputs", ArgType::EntityList, false}, {"params", ArgType::Any, false}}},
-        [&bus, &scene, meshes, state, applyCanonicalParamsJson, validateHardwareParamsJson](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state, normalizeHumanPreset, normalizeHumanPose, applyCanonicalParamsJson, validateHardwareParamsJson](const CommandArgs& args) -> CommandResult {
             const std::string t = toLowerCopy(*CommandBus::getArg<std::string>(args, "type"));
             const std::string* paramsJson = CommandBus::getArg<std::string>(args, "params");
             const std::string pView = paramsJson ? *paramsJson : std::string{};
@@ -1230,107 +1158,58 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             CommandResult res{};
             if (t == "cube" || t == "cylinder" || t == "tube" || t == "sphere" || t == "capsule" ||
                 t == "nut" || t == "washer" || t == "bolt") {
-                // Use Web-canonical mm defaults (100 mm = 0.1 m) so scene.create matches Web definitions!
-                CommandArgs a;
-                a["type"] = t;
-                if (t == "cube") {
-                    a["sizeX"] = 0.1; a["sizeY"] = 0.1; a["sizeZ"] = 0.1;
-                } else if (t == "cylinder") {
-                    a["diameter"] = 0.1; a["height"] = 0.1;
-                } else if (t == "tube") {
-                    a["outerDiameter"] = 0.1; a["innerDiameter"] = 0.05; a["height"] = 0.1;
-                } else if (t == "sphere") {
-                    a["diameter"] = 0.1;
-                } else if (t == "capsule") {
-                    a["diameter"] = 0.1; a["height"] = 0.1;
-                } else if (t == "bolt") {
-                    a["boltLength"] = 0.02;
-                }
-                res = bus.dispatch("param.createSolid", a);
-                if (res.ok && res.affectedEntity.isValid() && scene.isAlive(res.affectedEntity)) {
-                    if (const auto* cur = scene.paramSolidDesc(res.affectedEntity); cur && (t == "nut" || t == "washer" || t == "bolt")) {
-                        auto ps = *cur;
-                        ps.unitScale = 0.001;
-                        scene.setParamSolidDesc(res.affectedEntity, ps, false);
-                    }
-                }
+                res = createSolid(scene, t);
             } else if (t == "square" || t == "circle" || t == "polyhedron" || t == "ngon" ||
                        t == "text" || t == "helix" || t == "gear" || t == "pulley") {
-                CommandArgs a;
-                a["type"] = t;
-                a["viewKind"] = static_cast<u32>(state->activeViewCam.viewKind());
-                if (t != "helix") a["diameter"] = 0.1;
-                std::string sVal;
-                if (extractJsonStringField(pView, "text", sVal)) a["text"] = sVal;
-                res = bus.dispatch("param.createSpline", a);
-                if (res.ok && res.affectedEntity.isValid() && scene.isAlive(res.affectedEntity)) {
-                    if (const auto* cur = scene.paramSplineDesc(res.affectedEntity)) {
-                        auto ps = *cur;
-                        ps.unitScale = 0.001;
-                        scene.setParamSplineDesc(res.affectedEntity, ps, false);
-                    }
-                }
+                std::string text = "Text";
+                extractJsonStringField(pView, "text", text);
+                res = createProfile(scene, t, static_cast<u32>(state->activeViewCam.viewKind()), text);
             } else if (t == "spline" || t == "arc" || t == "hole") {
-                CommandArgs a;
-                a["kind"] = (t == "spline") ? std::string("circle") : t;
-                a["viewKind"] = static_cast<u32>(state->activeViewCam.viewKind());
-                res = bus.dispatch("spline.create", a);
+                res = createEditableSpline(scene, t, static_cast<u32>(state->activeViewCam.viewKind()));
             } else if (t == "splinepatch" || t == "spline_patch" || t == "patch" || t == "spline patch") {
-                CommandArgs a;
+                SplinePatchParams patch{};
                 f64 sub = 0.0;
                 if (extractJsonNumberField(pView, "subdiv", sub) || extractJsonNumberField(pView, "subdivision", sub)) {
-                    a["subdiv"] = static_cast<u32>(std::clamp(std::lround(sub), 1l, 256l));
+                    patch.subdiv = static_cast<u32>(std::clamp(std::lround(sub), 1l, 256l));
                 }
                 std::string mStr;
-                if (extractJsonStringField(pView, "mode", mStr)) a["mode"] = mStr;
-                res = bus.dispatch("cad.createSplinePatch", a);
+                if (extractJsonStringField(pView, "mode", mStr) && mStr == "organic") patch.mode = SplinePatchMode::Organic;
+                res = createPatch(scene, patch);
             } else if (profileGenerator) {
-                const char* command = t == "extrude" ? "cad.createExtrude" : t == "lathe" ? "cad.createLathe" : "cad.createSweep";
-                res = bus.dispatch(command, {{"inputs", inputs ? *inputs : std::vector<EntityId>{}}});
+                const auto kind = t == "extrude" ? EntityKind::Extrude : t == "lathe" ? EntityKind::Lathe : EntityKind::Sweep;
+                res = createProfileGenerator(scene, kind, inputs ? std::span<const EntityId>(*inputs) : std::span<const EntityId>{});
             } else if (t == "boolean") {
-                res = bus.dispatch("cad.createBoolean", {});
+                res = createBoolean(scene);
             } else if (t == "unite") {
-                res = bus.dispatch("cad.createUnite", {});
+                res = createUnite(scene);
             } else if (t == "group" || t == "empty") {
-                CommandArgs a;
-                if (const auto* nm = CommandBus::getArg<std::string>(args, "name")) a["name"] = *nm;
-                res = bus.dispatch("scene.createGroup", a);
-            } else if (t == "instance") {
-                std::string fileP, objP;
-                if (extractJsonStringField(pView, "file", fileP) && !fileP.empty()) {
-                    CommandArgs a;
-                    a["path"] = fileP;
-                    if (const auto* nm = CommandBus::getArg<std::string>(args, "name")) a["name"] = *nm;
-                    res = bus.dispatch("scene.createFileInstance", a);
-                    if (res.ok && meshes) {
-                        JobSystem jobs(2);
-                        std::vector<u32> changedMeshes;
-                        const std::filesystem::path rootPath = state->currentFilePath.empty() ? std::filesystem::path{} : pathFromUtf8(state->currentFilePath);
-                        state->fileMgr.setRootScenePath(rootPath);
-                        state->fileMgr.syncExternalInstances(scene, *meshes, jobs, rootPath.parent_path(), false, changedMeshes);
-                    }
-                } else {
-                    CommandArgs a;
-                    if (extractJsonStringField(pView, "object", objP) && !objP.empty()) {
-                        EntityId srcE = EntityId::invalid();
-                        if (auto gObj = Guid128::fromHex(objP)) srcE = scene.findByGuid(*gObj);
-                        if (!srcE.isValid()) {
+                EntityCreateDesc group{};
+                group.kind = EntityKind::Group;
+                const auto* name = CommandBus::getArg<std::string>(args, "name");
+                group.name = name ? *name : "Group";
+                res = {true, "Created Group", createSelectedEntityWithUndo(scene, group, "Create Group")};
+            } else if (t == "instance" || t == "fileinstance" || t == "file_instance") {
+                std::string file, object;
+                if (t == "instance" || !extractJsonStringField(pView, "path", file))
+                    extractJsonStringField(pView, "file", file);
+                if (t == "instance" && file.empty()) {
+                    EntityId source = scene.selectedEntity();
+                    if (extractJsonStringField(pView, "object", object) && !object.empty()) {
+                        EntityId found = EntityId::invalid();
+                        if (auto guid = Guid128::fromHex(object)) found = scene.findByGuid(*guid);
+                        if (!found.isValid()) {
                             for (u32 k = 0; k < scene.count(); ++k) {
-                                if (scene.names()[k] == objP) { srcE = scene.entityIds()[k]; break; }
+                                if (scene.names()[k] == object) { found = scene.entityIds()[k]; break; }
                             }
                         }
-                        if (srcE.isValid()) a["source"] = srcE;
+                        if (found.isValid()) source = found;
                     }
-                    res = bus.dispatch("scene.createInstance", a);
+                    res = createInstance(scene, source);
+                } else {
+                    const auto* name = CommandBus::getArg<std::string>(args, "name");
+                    res = createFileInstance(scene, file, name ? *name : "FileInstance");
                 }
-            } else if (t == "fileinstance" || t == "file_instance") {
-                CommandArgs a;
-                std::string pth;
-                if (!extractJsonStringField(pView, "path", pth)) extractJsonStringField(pView, "file", pth);
-                a["path"] = pth;
-                if (const auto* nm = CommandBus::getArg<std::string>(args, "name")) a["name"] = *nm;
-                res = bus.dispatch("scene.createFileInstance", a);
-                if (res.ok && meshes) {
+                if (!file.empty() && res.ok && meshes) {
                     JobSystem jobs(2);
                     std::vector<u32> changedMeshes;
                     const std::filesystem::path rootPath = state->currentFilePath.empty() ? std::filesystem::path{} : pathFromUtf8(state->currentFilePath);
@@ -1338,23 +1217,58 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     state->fileMgr.syncExternalInstances(scene, *meshes, jobs, rootPath.parent_path(), false, changedMeshes);
                 }
             } else if (t == "car" || t == "human") {
-                CommandArgs a;
-                a["type"] = t;
-                if (const auto* nm = CommandBus::getArg<std::string>(args, "name")) a["name"] = *nm;
-                std::string pr, po;
-                if (extractJsonStringField(pView, "type", pr) || extractJsonStringField(pView, "preset", pr) || extractJsonStringField(pView, "color preset", pr)) a["preset"] = pr;
-                if (extractJsonStringField(pView, "pose", po)) a["pose"] = po;
-                res = bus.dispatch("stock.create", a);
+                StockAssetParams sap{};
+                sap.kind = t;
+                std::string preset, pose;
+                if (!extractJsonStringField(pView, "type", preset) && !extractJsonStringField(pView, "preset", preset))
+                    extractJsonStringField(pView, "color preset", preset);
+                extractJsonStringField(pView, "pose", pose);
+                sap.preset = t == "human" ? normalizeHumanPreset(preset) : (preset.empty() ? "blue" : preset);
+                sap.pose = t == "human" ? normalizeHumanPose(pose) : "stand";
+                const auto* name = CommandBus::getArg<std::string>(args, "name");
+                const std::string displayName = name && !name->empty() ? *name : (t == "human" ? "Human" : "Car");
+                hash::LoadedStockAsset loaded{};
+                std::string error;
+                if (!hash::loadStockAssetCombinedMesh(sap, scene, loaded, &error, 0.001, &state->viewport.stockSearchRoots))
+                    return {false, error};
+                loaded.mesh.name       = displayName;
+                sap.librarySlots       = std::move(loaded.librarySlots);
+                sap.hasAuthoredCarPaint = loaded.hasAuthoredCarPaint;
+                sap.authoredPaintHsl    = loaded.authoredPaintHsl;
+                sap.hasAuthoredCarSeams = loaded.hasAuthoredCarSeams;
+                sap.authoredSeamsHsl    = loaded.authoredSeamsHsl;
+                const std::string desiredPreset = sap.preset;
+
+                EntityCreateDesc d{};
+                d.name             = displayName;
+                d.kind             = EntityKind::StockAsset;
+                d.stockAssetParams = std::move(sap);
+                d.localSphere      = loaded.mesh.sphere;
+                d.materialId       = loaded.baseMaterialId;
+                d.flags            = kEntityVisible | kEntityEnabled;
+                if (state->viewport.addStockMesh) {
+                    d.meshIndex = state->viewport.addStockMesh(std::move(loaded.mesh));
+                } else if (meshes) {
+                    d.meshIndex = static_cast<u32>(meshes->size());
+                    meshes->push_back(std::move(loaded.mesh));
+                }
+                auto beforeSelection = captureSelectionGuids(scene);
+                const EntityId id = scene.createEntity(d);
+                if (!loaded.materialTags.empty()) scene.setMaterialTags(id, std::move(loaded.materialTags));
+                if (t == "car" && desiredPreset != "blue") scene.applyStockCarColorPreset(id, desiredPreset, false);
+                HistoryEntry history{};
+                history.label = "Create " + displayName;
+                history.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(id)});
+                commitCreationWithSelection(scene, std::move(history), id, std::move(beforeSelection));
+                res = {true, "Created " + displayName, id};
             } else if (t == "symmetry") {
-                res = bus.dispatch("scene.createSymmetry", {});
+                res = createSymmetry(scene);
             } else if (t == "cloner") {
-                res = bus.dispatch("scene.createCloner", {});
+                res = createCloner(scene);
             } else if (t == "light" || t == "infinite" || t == "pointlight" || t == "sunlight" || t == "point light" || t == "directional light") {
-                CommandArgs a;
                 bool isPt = (t == "pointlight" || t == "point light");
                 extractJsonBoolField(pView, "point", isPt);
-                a["point"] = isPt;
-                res = bus.dispatch("scene.createLight", a);
+                res = createLight(scene, isPt);
             } else if (t == "camera" || t == "render") {
                 ViewportCamera cam = state->activeViewCam;
                 u32 vw = state->activeViewW, vh = state->activeViewH;
@@ -1366,14 +1280,13 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 camPose.m[4]  = uF.x;  camPose.m[5]  = uF.y;  camPose.m[6]  = uF.z;
                 camPose.m[8]  = -rF.x; camPose.m[9]  = -rF.y; camPose.m[10] = -rF.z;
                 camPose.m[12] = pos.x; camPose.m[13] = pos.y; camPose.m[14] = pos.z;
-                res = bus.dispatch("scene.createCamera", {{"local", camPose}});
+                res = createCamera(scene, camPose);
             } else if (t == "target") {
-                res = bus.dispatch("scene.createTarget", {});
+                res = createTarget(scene);
             } else if (t == "plant" || t == "tree") {
-                CommandArgs a;
-                std::string pre;
-                if (extractJsonStringField(pView, "preset", pre) || extractJsonStringField(pView, "type", pre)) a["preset"] = pre;
-                res = bus.dispatch("plant.create", a);
+                std::string preset = "oak";
+                if (!extractJsonStringField(pView, "preset", preset)) extractJsonStringField(pView, "type", preset);
+                res = createPlant(scene, preset);
             } else if (t == "plane" || t == "torus" || t == "cone" || t == "beveledbox") {
                 EntityCreateDesc d{};
                 d.name = CommandBus::getArg<std::string>(args, "name") ? *CommandBus::getArg<std::string>(args, "name") : t;
@@ -2240,7 +2153,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
     bus.registerCommand(
         {"scene.convert", "Convert generator/parametric object or external FileInstance to editable entities (Make Editable)",
          {{"id", ArgType::EntityId, true}}},
-        [&bus, &scene, meshes, state](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
             const u32 slot = scene.toDense(id);
@@ -2347,7 +2260,9 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                             created.empty() ? EntityId::invalid() : created[0]};
                 }
             }
-            auto r = bus.dispatch("scene.makeEditable", {{"entity", id}});
+            const auto baked = scene.bakeGeneratorToEntities(id, true);
+            if (baked.empty()) return {false, "Selected entity is not an active generator"};
+            CommandResult r{true, "Baked " + std::to_string(baked.size()) + " entity(s)", baked.front()};
             if (r.ok) {
                 JobSystem jobs(1);
                 scene.evaluateHierarchy(jobs);
@@ -2932,8 +2847,6 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
     registerAnimationAndUv(bus, scene, meshes, state);
     registerViewAndDiagnostics(bus, scene, meshes, state);
     registerCollaborationAndData(bus, scene, meshes, state);
-
-    (void)clipboard;
 }
 
 } // namespace frame::editor

@@ -526,13 +526,19 @@ Result operation(CaseContext& t, int op, int step, int index, Rng& rng,
         mayReject = triangles == 0 || std::none_of(m.positions.begin(), m.positions.end(),
                         [&](Vec3f p) { return p.y > std::max(m.sphere.r * 1e-5f, 1e-6f); });
         return dispatchStep("slice plane=y0 positiveHalf=true cap=true");
-    case 12:
-        command = "mesh.retopologize";
-        args["angle"] = 38.0 + (index % 5) * 5.0;
-        args["deviation"] = 0.0;
-        mayReject = triangles == 0;
-        details = " angle=" + std::to_string(std::get<f64>(args["angle"]));
-        return dispatchStep("qem");
+    case 12: {
+        const CanonicalMesh before = m;
+        const f64 angle = 38.0 + (index % 5) * 5.0;
+        details = " angle=" + std::to_string(angle);
+        directStep("qem");
+        cad::RetopoParams params{};
+        params.targetRatio = static_cast<f32>(std::clamp(1.0 - angle / 120.0, 0.2, 0.95));
+        params.lockBoundaryVertices = true;
+        CanonicalMesh output;
+        const bool ok = cad::retopologizeQem(m, params, output);
+        if (ok) { m = std::move(output); customCommit(scene, meshes, owner, before, "Retopologize Mesh"); }
+        return {ok, triangles == 0, "qem"};
+    }
     case 13: {
         const CanonicalMesh before = m;
         const float target = std::max(m.sphere.r * 0.42f, 0.025f);

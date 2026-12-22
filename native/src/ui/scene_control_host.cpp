@@ -1475,7 +1475,8 @@ const runtime = (() => {
         if (typeof i.hooks.onBeforeSave === 'function') i.lifecycle.onBeforeSave.add(i.hooks.onBeforeSave);
         if (typeof i.hooks.onFrame === 'function') i.lifecycle.onFrame.add(i.hooks.onFrame);
         assertLive(i);
-        return { exports: [...new Set([...Object.keys(ns).filter(k => k !== 'activate' && typeof ns[k] === 'function'), ...Object.keys(i.hooks.exports || {}).filter(k => typeof i.hooks.exports[k] === 'function')])].slice(0, 256) };
+        return { exports: [...new Set([...Object.keys(ns).filter(k => k !== 'activate' && typeof ns[k] === 'function'), ...Object.keys(i.hooks.exports || {}).filter(k => typeof i.hooks.exports[k] === 'function')])].slice(0, 256) };)FRAME_SC_3",
+R"FRAME_SC_3B(
       } catch (e) { stop(key); throw e; }
     }
     function stop(key) {
@@ -1627,7 +1628,7 @@ const runtime = (() => {
     return new Promise((resolve, reject) => { w.requests.set(id, { resolve, reject }); w.worker.postMessage({ type: 'request', id, ...payload }); });
   }
   function terminate(context, reason, err = null) {
-)FRAME_SC_3",
+)FRAME_SC_3B",
 R"FRAME_SC_4(    const w = workers.get(context), affected = [];
     for (const i of instances.values()) if (i.context === context && i.live) { i.live = false; publish(i, err ? 'error' : 'stopped', reason, err); affected.push({ owner: i.owner, id: i.id }); }
     if (w) { w.live = false; workers.delete(context); w.worker.terminate(); URL.revokeObjectURL(w.url); for (const r of w.requests.values()) r.reject(err || makeErr('CONTEXT_TERMINATED', 'Worker stopped')); w.requests.clear(); }

@@ -1,0 +1,27 @@
+#pragma once
+
+#include "editor/command_bus.hpp"
+
+namespace frame::editor {
+
+// Shared creation transactions for interactive tools and scene.create.
+// An explicit empty profile list keeps API creation independent of selection.
+CommandResult createSolid(SceneStore& scene, const std::string& t);
+CommandResult createProfile(SceneStore& scene, const std::string& t, u32 viewKindRaw = 0, const std::string& text = "Text");
+CommandResult createEditableSpline(SceneStore& scene, std::string_view kind, u32 viewKindRaw);
+CommandResult createProfileGenerator(SceneStore& scene, EntityKind kind,
+                                     std::optional<std::span<const EntityId>> inputs = std::nullopt,
+                                     f64 depth = 0.01, f64 bevelSize = 0.0);
+CommandResult createPatch(SceneStore& scene, const SplinePatchParams& params = {});
+CommandResult createBoolean(SceneStore& scene);
+CommandResult createUnite(SceneStore& scene, const cad::UniteParams& params = {});
+CommandResult createInstance(SceneStore& scene, EntityId src);
+CommandResult createFileInstance(SceneStore& scene, const std::string& path, const std::string& name);
+CommandResult createSymmetry(SceneStore& scene, u32 axis = 0);
+CommandResult createCloner(SceneStore& scene, ClonerMode mode = ClonerMode::Grid);
+CommandResult createLight(SceneStore& scene, bool isPoint = false);
+CommandResult createCamera(SceneStore& scene, const Mat4d& pose, const CameraParams& params = {});
+CommandResult createTarget(SceneStore& scene);
+CommandResult createPlant(SceneStore& scene, const std::string& pStr = "oak");
+
+} // namespace frame::editor

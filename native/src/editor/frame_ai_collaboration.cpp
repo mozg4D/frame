@@ -603,29 +603,6 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             return {true, formatReceipt(rit->second, inc)};
         });
 
-    bus.registerCommand(
-        {"collab.status", "Inspect local collaboration/host sync session status", {}},
-        [state](const CommandArgs&) -> CommandResult {
-            std::ostringstream oss;
-            oss << "{\"connected\":" << (state->hostConnected ? "true" : "false")
-                << ",\"sessionId\":" << jsonEscapeStr(state->collabSessionId)
-                << ",\"revision\":" << state->collabRevision
-                << ",\"participants\":" << state->collabSessions.size()
-                << ",\"stream\":" << jsonEscapeStr(state->collabStreamId) << "}";
-            return {true, oss.str()};
-        });
-
-    bus.registerCommand(
-        {"collab.sync", "Commit a local collaboration delta sync revision", {}},
-        [&scene, state](const CommandArgs&) -> CommandResult {
-            ++state->collabRevision;
-            std::ostringstream oss;
-            oss << "{\"revision\":" << state->collabRevision
-                << ",\"entities\":" << scene.count()
-                << ",\"docRev\":" << scene.documentation().revision() << "}";
-            return {true, oss.str()};
-        });
-
     // =========================================================================
     // 14. Canonical Web FrameFields (`fields.read/readBatch/write/list`) & AuthorData (`authorData.get/inspect/replace`)
     //     Preserves legacy native parameter forms while conforming to canonical Web CAS + Undo contracts.
@@ -1108,37 +1085,6 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             return {true, "FrameField saved"};
         });
 
-    bus.registerCommand(
-        {"fields.delete", "Delete a native typed field with chronological Undo and monotonic API revisions",
-         {{"name", ArgType::String, true}, {"entity", ArgType::EntityId, false}}},
-        [&scene, typedFieldRevision](const CommandArgs& args) -> CommandResult {
-            Guid128 owner{};
-            if (const auto* entity = CommandBus::getArg<EntityId>(args, "entity")) {
-                if (!scene.isAlive(*entity)) return {false, "Unknown FrameField owner"};
-                owner = scene.guids()[scene.toDense(*entity)];
-            }
-            const auto& name = *CommandBus::getArg<std::string>(args, "name");
-            const auto* entry = scene.fields().read(owner, name);
-            if (!entry) return {false, "FrameField not found: " + name};
-            const FrameFieldEntry before = *entry;
-            const auto revision = typedFieldRevision();
-            if (!revision || *revision >= 9007199254740991ull) return {false, "Legacy FrameField CAS revision capacity exhausted"};
-            scene.fields().remove(owner, name);
-            typedFieldRevision();
-            HistoryCustomOp operation{};
-            operation.approxBytes = sizeof(FrameFieldEntry) + before.name.size() + before.kind.size() + before.strVal.size() + 256u;
-            operation.undoFn = [&scene, owner, before, typedFieldRevision]() {
-                scene.fields().write(owner, before);
-                typedFieldRevision();
-            };
-            operation.redoFn = [&scene, owner, name, typedFieldRevision]() {
-                scene.fields().remove(owner, name);
-                typedFieldRevision();
-            };
-            scene.commitHistory(HistoryEntry{"Delete FrameField", {std::move(operation)}});
-            return {true, "FrameField removed"};
-        });
-
     using AuthorAllocations = std::unordered_map<std::string, std::unordered_set<std::string>>;
     auto syncAuthorReservations = [&scene, state]() {
         if (state->authorReservationDocGen != scene.documentGeneration()) {
@@ -1419,33 +1365,6 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             commitAuthorEnvelope(ownerG, beforeEnv, afterEnv, "Replace AuthorData");
             state->authorAllocations = std::move(allocations);
             return {true, "AuthorData saved"};
-        });
-
-    bus.registerCommand(
-        {"authorData.remove", "Remove an inert author record with a tombstone and one chronological Undo",
-         {{"id", ArgType::String, true}, {"entity", ArgType::EntityId, false}}},
-        [&scene, state, syncAuthorReservations, authorAllocationPlan, commitAuthorEnvelope](const CommandArgs& args) -> CommandResult {
-            syncAuthorReservations();
-            Guid128 owner{};
-            if (const auto* entity = CommandBus::getArg<EntityId>(args, "entity")) {
-                if (!scene.isAlive(*entity)) return {false, "Unknown authorData owner"};
-                owner = scene.guids()[scene.toDense(*entity)];
-            }
-            const auto& id = *CommandBus::getArg<std::string>(args, "id");
-            const auto* current = scene.authorData().find(owner);
-            if (!current || !current->records.contains(id)) return {false, "AuthorData record not found"};
-            AuthorEnvelope after = *current;
-            after.records.erase(id);
-            after.retired.insert(id);
-            if (after.retired.size() > AuthorDataStore::kMaxRetiredPerOwner) return {false, "Owner retired tombstone cap (4096) reached"};
-            ++after.revision;
-            AuthorAllocations allocations;
-            std::string error;
-            if (!authorAllocationPlan(owner, after, allocations, error)) return {false, error};
-            const AuthorEnvelope before = *current;
-            commitAuthorEnvelope(owner, before, after, "Remove AuthorData");
-            state->authorAllocations = std::move(allocations);
-            return {true, "AuthorData removed"};
         });
 }
 

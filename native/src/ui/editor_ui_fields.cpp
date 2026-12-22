@@ -788,7 +788,6 @@ void EditorUi::readSelectedCoords(const SceneStore& scene,
 }
 
 void EditorUi::applyCoordField(SceneStore& scene,
-                               editor::CommandBus& bus,
                                editor::CoordSpace space,
                                bool pivotEdit,
                                u32 fieldId,
@@ -965,7 +964,7 @@ void EditorUi::applyCoordField(SceneStore& scene,
         }
     }
     if (recordUndo && !entry.items.empty()) {
-        bus.dispatch("transform.commitDelta", {{"delta", std::move(entry)}});
+        scene.commitTransformDelta(std::move(entry));
     }
 }
 
@@ -1002,7 +1001,10 @@ void EditorUi::applyMaterialField(SceneStore& scene,
     ensureEditableMaterial(scene, bus);
     MaterialRecord m = scene.materials()[activeMaterial_];
     if (!mutateRecord(m)) return;
-    bus.dispatch("material.update", {{"materialId", activeMaterial_}, {"material", m}, {"recordUndo", recordUndo}});
+    if (recordUndo) {
+        const MaterialRecord before = scene.materials()[activeMaterial_];
+        scene.updateMaterialWithUndo(activeMaterial_, before, m);
+    } else scene.updateMaterial(activeMaterial_, m);
 }
 
 std::vector<EntityId> EditorUi::selectedSameTypeEntities(const SceneStore& scene) {

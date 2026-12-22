@@ -1061,6 +1061,30 @@ try {
   assert.equal(start.coreSourceId,id,'Stale WASM source identity');
   assert.equal((await native('diagnostics.frame')).coreSourceId,id,'Stale EXE source identity');
   console.log('PASS EXE, WASM, sources and embedded exporter',id,adapter);
+  const webTools=await session.page.evaluate(()=>frameAI.listTools().map(t=>t.name).sort());
+  const nativeTools=api.listTools().map(t=>t.name).sort();
+  assert.equal(new Set(webTools).size,webTools.length,'Duplicate browser tool');
+  assert.deepEqual(nativeTools,webTools,'The native registry must match the live browser API before MCP routing');
+  const description=await native('app.describe');
+  assert.equal(description.toolCount,webTools.length);
+  assert.deepEqual(description.tools.slice().sort(),webTools);
+  const before=await api.request({op:'sceneSnapshot'});
+  const history=await native('edit.history',{action:'status'});
+  for(const tool of ['scene.createGroup','file.new','param.createSolid','modeling.extrude','mesh.retopologize','history.undo']){
+    const commands=[{name:'scene.create',args:{type:'group',name:'Must never run'}},{name:tool}];
+    for(const request of [{op:'getSchema',tool},{op:'call',tool},{op:'call',name:tool},
+      {op:'batch',calls:commands},{op:'api.batch',commands,continueOnError:true},
+      {op:'call',tool:'api.batch',args:{commands,atomic:true}}]){
+      const result=await api.request(request);
+      assert.equal(result.ok,false,JSON.stringify(request));
+      assert.match(result.message,/unknown tool/i);
+      if(result.results) assert.equal(result.results.length,0,'Preflight must reject before the first mutation');
+    }
+  }
+  assert.deepEqual(await api.request({op:'sceneSnapshot'}),before);
+  assert.deepEqual(await native('edit.history',{action:'status'}),history);
+  console.log('PASS identical frameAI names, app.describe and preflight rejection of retired commands',webTools.length);
+
   for(const [label,count,params] of cases) {
     const [a,b]=await Promise.all([build(web,params,count),build(native,params,count)]);
     compare(label,a.copies,b.copies);

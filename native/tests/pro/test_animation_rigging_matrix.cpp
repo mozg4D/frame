@@ -1516,15 +1516,14 @@ void addInterpolationPlaybackTests(Suite& suite) {
         c.near(tl.currentFrame, 17.5, 0.0, "stopped playback preserves final frame");
     });
 
-    suite.add("playback/range-command-and-fps-updates", "P2", [](Check& c) {
+    suite.add("playback/authored-range-and-fps-updates", "P2", [](Check& c) {
         SceneStore scene;
         interpPlaybackEntity(scene);
-        editor::CommandBus bus;
-        editor::registerCoreSceneCommands(bus, scene);
         auto& tl = scene.animation().timeline();
         tl.currentFrame = -2.5;
-        const auto changed = bus.dispatch("anim.setRange", {{"startFrame", -8.5}, {"endFrame", 3.25}, {"fps", 48.0}});
-        c.require(changed.ok, "range/fps command accepted valid fractional negative range");
+        tl.startFrame = -8.5;
+        tl.endFrame = 3.25;
+        tl.fps = 48.0;
         c.near(tl.startFrame, -8.5, 0.0, "range start updated");
         c.near(tl.endFrame, 3.25, 0.0, "range end updated");
         c.near(tl.fps, 48.0, 0.0, "fps updated");
@@ -1532,14 +1531,19 @@ void addInterpolationPlaybackTests(Suite& suite) {
         tl.playing = true;
         tl.loop = true;
         scene.animation().advancePlayback(scene, 0.125);
-        c.near(tl.currentFrame, -8.25, 1e-12, "new range governs subsequent loop boundary");
-        c.expect(bus.dispatch("anim.setRange", {{"fps", 0.0}}).ok, "minimum fps update accepted");
-        c.near(tl.fps, 1.0, 0.0, "fps editor lower bound");
-        c.expect(bus.dispatch("anim.setRange", {{"fps", 500.0}}).ok, "maximum fps update accepted");
-        c.near(tl.fps, 240.0, 0.0, "fps editor upper bound");
+        c.near(tl.currentFrame, -2.0, 0.0, "a late tick advances just one rounded frame");
+        tl.currentFrame = 4.0;
+        scene.animation().advancePlayback(scene, 1.0 / tl.fps);
+        c.near(tl.currentFrame, tl.startFrame, 0.0, "a tick past the last frame wraps to the authored start");
+        for (const f64 fps : {1.0, 240.0}) {
+            tl.fps = fps;
+            tl.currentFrame = 0;
+            scene.animation().advancePlayback(scene, 1.0 / fps);
+            c.near(tl.currentFrame, 1.0, 1e-12, "one frame at the authored playback rate");
+        }
     });
 
-    suite.add("playback/start-only-range-edit-maintains-order", "P2", [](Check& c) {
+    suite.add("playback/retired-setRange-cannot-mutate-timeline", "P2", [](Check& c) {
         SceneStore scene;
         editor::CommandBus bus;
         editor::registerCoreSceneCommands(bus, scene);
@@ -1548,13 +1552,9 @@ void addInterpolationPlaybackTests(Suite& suite) {
         tl.endFrame = 5.0;
         tl.currentFrame = 0.0;
         const auto result = bus.dispatch("anim.setRange", {{"startFrame", 10.25}});
-        if (result.ok) {
-            c.expect(tl.startFrame <= tl.endFrame,
-                     "an accepted start-only range update cannot invert timeline endpoints");
-        } else {
-            c.expect(tl.startFrame == -5.0 && tl.endFrame == 5.0 && tl.currentFrame == 0.0,
-                     "a rejected range update must leave timeline unchanged");
-        }
+        c.expect(!result.ok && !bus.hasCommand("anim.setRange"), "removed range command cannot mutate the timeline");
+        c.expect(tl.startFrame == -5.0 && tl.endFrame == 5.0 && tl.currentFrame == 0.0,
+                 "a rejected range update must leave timeline unchanged");
     });
 
     suite.add("playback/scalar-key-navigation-wrap-and-filter", "P2", [](Check& c) {

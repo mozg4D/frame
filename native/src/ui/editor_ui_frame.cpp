@@ -200,7 +200,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     else                          scene.setLocalTransform(rs.id, rs.beforeLocal);
                 }
             } else if (isMatEd && activeMaterial_ < scene.materials().size()) {
-                bus.dispatch("material.update", {{"materialId", activeMaterial_}, {"material", editSessionBeforeMat_}, {"recordUndo", false}});
+                scene.updateMaterial(activeMaterial_, editSessionBeforeMat_);
             } else if (!editSessionBeforeAttr_.empty()) {
                 restoreAttrSnaps(scene, editSessionBeforeAttr_);
             } else if (editFieldId_ == kMeshCreaseDeg) {
@@ -283,7 +283,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 if (spec.isInt) parsed = clampToNumericSpec(spec, std::round(parsed));
                 if (editSessionMutated_) {
                     if (isCoordEd) {
-                        applyCoordField(scene, bus, gizmo.coordSpace(), gizmo.pivotEdit(), editFieldId_, parsed, false, meshes, compSel);
+                        applyCoordField(scene, gizmo.coordSpace(), gizmo.pivotEdit(), editFieldId_, parsed, false, meshes, compSel);
                         if (uvProjDirty_) hostEvent = EditorHostEvent::UvProjectionEdited;
                         else if (hasPendingCompCoordDelta_) hostEvent = EditorHostEvent::ApplyComponentCoordDelta;
                     } else if (isMatEd) {
@@ -296,7 +296,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     commitFromSessionBaseline();
                 } else {
                     if (isCoordEd) {
-                        applyCoordField(scene, bus, gizmo.coordSpace(), gizmo.pivotEdit(), editFieldId_, parsed, true, meshes, compSel);
+                        applyCoordField(scene, gizmo.coordSpace(), gizmo.pivotEdit(), editFieldId_, parsed, true, meshes, compSel);
                         if (uvProjDirty_) hostEvent = EditorHostEvent::UvProjectionEdited;
                         else if (hasPendingCompCoordDelta_) hostEvent = EditorHostEvent::ApplyComponentCoordDelta;
                     } else if (isMatEd) {
@@ -717,7 +717,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
 
     if (input.focusLost) {
         commitActiveTextEdit();
-        cancelActiveInteractions(scene, bus, gizmo, meshes, compSel);
+        cancelActiveInteractions(scene, gizmo, meshes, compSel);
     }
     if (input.leftJustPressed) {
         suppressNextNumEditClick_ = false;
@@ -798,7 +798,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             f64 nextVal = clampToNumericSpec(spec, baseVal + (input.keyPressed == VK_UP ? step : -step));
             if (spec.isInt) nextVal = clampToNumericSpec(spec, std::round(nextVal));
             if (editFieldId_ >= kPosX && editFieldId_ <= kSclZ) {
-                applyCoordField(scene, bus, gizmo.coordSpace(), gizmo.pivotEdit(), editFieldId_, nextVal, false, meshes, compSel);
+                applyCoordField(scene, gizmo.coordSpace(), gizmo.pivotEdit(), editFieldId_, nextVal, false, meshes, compSel);
                 if (hasPendingCompCoordDelta_) hostEvent = EditorHostEvent::ApplyComponentCoordDelta;
             } else if (isMaterialField(editFieldId_)) {
                 applyMaterialField(scene, bus, editFieldId_, nextVal, false);
@@ -1121,7 +1121,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 matAutoSplitBeforeAssigns_.clear();
             } else if (scrubMutated_) {
                 if (isMatScrub && activeMaterial_ < scene.materials().size()) {
-                    bus.dispatch("material.update", {{"materialId", activeMaterial_}, {"material", scrubBeforeMat_}, {"recordUndo", false}});
+                    scene.updateMaterial(activeMaterial_, scrubBeforeMat_);
                 } else if (isCoordScrub && scrubIsUvProj_) {
                     uvProjDirty_      = true;
                     uvProjRecordUndo_ = false;
@@ -1144,8 +1144,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         else                    scene.setLocalTransform(rs.id, rs.beforeLocal);
                     }
                 } else if (isCoordScrub && scrubEntity_.isValid() && scene.isAlive(scrubEntity_)) {
-                    if (scrubAffectsPivot_) bus.dispatch("transform.setPivot", {{"entity", scrubEntity_}, {"pivot", scrubBeforePivot_}, {"recordUndo", false}});
-                    else                    bus.dispatch("transform.setLocal", {{"entity", scrubEntity_}, {"matrix", scrubBeforeLocal_}, {"recordUndo", false}});
+                    if (scrubAffectsPivot_) scene.setLocalPivot(scrubEntity_, scrubBeforePivot_);
+                    else                    scene.setLocalTransform(scrubEntity_, scrubBeforeLocal_);
                 } else if (!scrubBeforeAttr_.empty()) {
                     restoreAttrSnaps(scene, scrubBeforeAttr_);
                 } else if (scrubFieldId_ == kMeshCreaseDeg) {
@@ -1193,7 +1193,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 }
                 scrubLastValue_ = curVal;
                 if (isCoordScrub) {
-                    applyCoordField(scene, bus, gizmo.coordSpace(), gizmo.pivotEdit(), scrubFieldId_, curVal, false, meshes, compSel);
+                    applyCoordField(scene, gizmo.coordSpace(), gizmo.pivotEdit(), scrubFieldId_, curVal, false, meshes, compSel);
                     if (uvProjDirty_) hostEvent = EditorHostEvent::UvProjectionEdited;
                     else if (hasPendingCompCoordDelta_) hostEvent = EditorHostEvent::ApplyComponentCoordDelta;
                 } else if (isMatScrub) {
@@ -1364,7 +1364,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 matAutoSplitTempId_ = kInvalidU32;
                 matAutoSplitBeforeAssigns_.clear();
             } else if (activeMaterial_ < scene.materials().size()) {
-                bus.dispatch("material.update", {{"materialId", activeMaterial_}, {"material", hslBeforeMat_}, {"recordUndo", false}});
+                scene.updateMaterial(activeMaterial_, hslBeforeMat_);
             }
             hslBarDragging_ = -1;
         } else if (input.leftDown) {
@@ -5634,7 +5634,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             f64 nextVal = clampToNumericSpec(spec, cur + (input.wheelDelta > 0.0f ? step : -step));
             if (spec.isInt) nextVal = clampToNumericSpec(spec, std::round(nextVal));
             if (fid >= kPosX && fid <= kSclZ) {
-                applyCoordField(scene, bus, gizmo.coordSpace(), gizmo.pivotEdit(), fid, nextVal, true, meshes, compSel);
+                applyCoordField(scene, gizmo.coordSpace(), gizmo.pivotEdit(), fid, nextVal, true, meshes, compSel);
                 if (uvProjDirty_) hostEvent = EditorHostEvent::UvProjectionEdited;
                 else if (hasPendingCompCoordDelta_) hostEvent = EditorHostEvent::ApplyComponentCoordDelta;
             } else if (isMaterialField(fid)) {

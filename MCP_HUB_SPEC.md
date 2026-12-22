@@ -75,12 +75,14 @@ If `target` is omitted:
 
 ## 4. Curated MCP Tool Surface (Token-Efficient)
 
-Exposing all ~125 `frameAI` commands directly in `tools/list` wastes ~15–25k tokens per turn. Instead, `frame-hub.exe` exposes **14 focused tools** (~2k tokens total) plus full access to every `frameAI` command:
+Exposing all `frameAI` commands directly in `tools/list` wastes ~15–25k tokens per turn. Instead, `frame-hub.exe` exposes **14 focused tools** (~2k tokens total) plus full access to every `frameAI` command:
+
+Native and browser sessions expose the same command names. The native command registry is the source for discovery, schemas, direct calls and batch validation. The hub forwards requests to the selected session. It only applies the optional keyword query to search results. Unknown commands fail validation before a batch starts.
 
 | MCP Tool | Maps to `frameAI` | Purpose |
 | :--- | :--- | :--- |
 | `frame_targets` | Hub-local | List all connected Native `Frame.exe` windows & PWA browser tabs |
-| `frame_tools_search` | `listTools` + filter | Search schemas of all ~125 `frameAI` tools by keyword (`spline`, `uv`, `physics`, `render`, …) |
+| `frame_tools_search` | `listTools` + filter | Search schemas of all `frameAI` tools by keyword (`spline`, `uv`, `physics`, `render`, …) |
 | `frame_call` | `call` | Call any `frameAI` tool by canonical name (`tool`, `args`) |
 | `frame_batch` | `batch` | Run an ordered batch of `frameAI` calls (`calls`, `stopOnError`) |
 | `scene_inspect` | `scene.inspect` | Read scene hierarchy, bounds, transforms, materials, build errors |

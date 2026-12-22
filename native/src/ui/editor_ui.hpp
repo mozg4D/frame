@@ -435,7 +435,6 @@ public:
 
     // Cancels any active UI drag/scrub/resize/menu on focus loss (WM_KILLFOCUS / WM_CAPTURECHANGED)
     void cancelActiveInteractions(SceneStore& scene,
-                                  editor::CommandBus& bus,
                                   editor::TransformGizmo& gizmo,
                                   std::span<CanonicalMesh> meshes = {},
                                   const mesh_edit::ComponentSelection* compSel = nullptr);
@@ -801,7 +800,6 @@ public:
                             const mesh_edit::ComponentSelection* compSel = nullptr) const;
 
     void applyCoordField(SceneStore& scene,
-                         editor::CommandBus& bus,
                          editor::CoordSpace space,
                          bool pivotEdit,
                          u32 fieldId,

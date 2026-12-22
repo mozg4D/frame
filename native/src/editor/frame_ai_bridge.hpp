@@ -26,8 +26,8 @@ std::string formatCanonicalEntityJson(const SceneStore& scene,
 //   {"op":"batch","calls":[{"tool":"...","args":{...}}, ...],"stopOnError":true}
 //
 // Preflights direct schemas and earlier-result references before batch admission.
-// Batches are sequential and non-atomic: handler/result-dependent errors retain
-// partial completion and each successful command's independent Undo entry.
+// Sequential batches retain partial results by default. With atomic:true,
+// failures roll back and success produces one history entry.
 std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, SceneStore& scene);
 
 } // namespace frame::editor

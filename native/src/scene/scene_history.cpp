@@ -23,6 +23,11 @@ void SceneStore::clearHistory() {
 
 void SceneStore::commitTransformDelta(TransformDeltaEntry&& entry) {
     if (entry.items.empty()) return;
+    // A gesture commits directly from the UI. Reject the entire delta if any frame is invalid.
+    for (const auto& item : entry.items) {
+        for (const Mat4d* matrix : {&item.beforeLocal, &item.afterLocal, &item.beforePivot, &item.afterPivot})
+            for (const f64 value : matrix->m) if (!std::isfinite(value)) return;
+    }
     // No-op guard (AGENTS.md:23): unchanged gestures must never create Undo or clear Redo!
     entry.items.erase(std::remove_if(entry.items.begin(), entry.items.end(), [](const TransformDeltaEntry::Item& it) {
         return it.affectsPivot ? mat4EqualBitwise(it.beforePivot, it.afterPivot)
