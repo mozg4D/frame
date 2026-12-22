@@ -234,14 +234,14 @@ constexpr DinBoltRow kDinBolt7982[] = {
     {"ST6.3", 6.3, 12.4, 3.8, 7.1, 3.62, 1.8},
 };
 
-template <typename T, size_t N>
-const T& lookupDinRow(const T (&table)[N], std::string_view key, std::string_view fallbackKey = {}) {
-    for (size_t i = 0; i < N; ++i) {
-        if (key == table[i].key) return table[i];
+template <typename Table>
+const auto& lookupDinRow(const Table& table, std::string_view key, std::string_view fallbackKey = {}) {
+    for (const auto& row : table) {
+        if (key == row.key) return row;
     }
     if (!fallbackKey.empty()) {
-        for (size_t i = 0; i < N; ++i) {
-            if (fallbackKey == table[i].key) return table[i];
+        for (const auto& row : table) {
+            if (fallbackKey == row.key) return row;
         }
     }
     return table[0];

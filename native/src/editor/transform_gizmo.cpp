@@ -1677,7 +1677,7 @@ void TransformGizmo::updateDrag(SceneStore& scene,
     }
 }
 
-void TransformGizmo::endDrag(SceneStore& scene, CommandBus& bus) {
+void TransformGizmo::endDrag(SceneStore& scene) {
     if (!dragging_ || componentDrag_) return;
     dragging_      = false;
     hasSnapTarget_ = false;
@@ -1752,7 +1752,7 @@ void TransformGizmo::endDrag(SceneStore& scene, CommandBus& bus) {
             entry.items.push_back(item);
         }
         if (!entry.items.empty()) {
-            bus.dispatch("transform.commitDelta", {{"delta", std::move(entry)}});
+            scene.commitTransformDelta(std::move(entry));
         }
     }
 

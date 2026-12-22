@@ -634,7 +634,7 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
   if(nativeExtensions){
     for(const rough of [0,50,100])for(const metal of [0,100])add(`native-specific/material-values/${rough}/${metal}`,'native-specific',async()=>{
       const id=await mesh(),m=await call('material.create',{name:'Native material',params:{h:185,s:35,l:60,rough,metal,opac:0}});
-      const read=async()=> (await call('scene.listMaterials')).find(x=>x.index===m.id);
+      const read=async()=> (await call('scene.inspect')).materials.find(x=>x.index===m.id);
       check('native material store retains explicit PBR values',(await read()).rough===rough&&(await read()).metal===metal&&(await read()).h===185,await read());
       await call('material.assign',{id,material:m.material});
       await call('material.rename',{material:m.material,name:'Renamed native material'});
@@ -649,8 +649,10 @@ export async function runSharedContractSuite(api,{progress=()=>{},beforeCase=asy
       await call('fields.write',{name:'answer',numValue:42,expectedRevision:first.rev});
       await rejected('fields.write',{name:'answer',numValue:43,expectedRevision:first.rev});
       check('native stale revision cannot overwrite accepted number',(await call('fields.read',{name:'answer'})).value===42);
-      await call('fields.delete',{name:'answer'});await rejected('fields.read',{name:'answer'});
-      check('native deletion removes field from discovery',!(await call('fields.list')).some(f=>f.name==='answer'));
+      await history('undo');
+      check('native field Undo restores the first value',closeNumber((await call('fields.read',{name:'answer'})).value,value,Math.abs(value)*1e-12));
+      await history('undo');await rejected('fields.read',{name:'answer'});
+      check('undoing field creation removes it from discovery',!(await call('fields.list')).some(f=>f.name==='answer'));
     });
   }
 

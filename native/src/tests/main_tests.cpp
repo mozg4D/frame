@@ -6,6 +6,7 @@
 #include "core/types.hpp"
 #include "core/utf8_path.hpp"
 #include "editor/command_bus.hpp"
+#include "editor/scene_creation.hpp"
 #include "editor/frame_ai_bridge.hpp"
 #include "editor/plugin_host.hpp"
 #include "editor/selection_tools.hpp"
@@ -1451,9 +1452,12 @@ static void testEditorCoreGizmoCommandBus(JobSystem& jobs) {
 
     // Reject missing required arg & NaN
     CHECK(!bus.dispatch("scene.select", {}).ok, "CommandBus rejects missing required argument");
+    editor::CommandBus matrixProbe;
+    matrixProbe.registerCommand({"test.matrix", "Validate a matrix", {{"matrix", editor::ArgType::Mat4d, true}}},
+                                [](const editor::CommandArgs&) { return editor::CommandResult{true, {}}; });
     Mat4d nanMat = Mat4d::identity();
     nanMat.m[12] = std::numeric_limits<f64>::quiet_NaN();
-    CHECK(!bus.dispatch("transform.setLocal", {{"entity", frontId}, {"matrix", nanMat}}).ok, "CommandBus rejects NaN Mat4d");
+    CHECK(!matrixProbe.dispatch("test.matrix", {{"matrix", nanMat}}).ok, "CommandBus rejects NaN Mat4d");
 
     CHECK(bus.dispatch("scene.select", {{"ids", std::vector<EntityId>{frontId}}}).ok, "CommandBus scene.select succeeded");
     CHECK(scene.selectedEntity() == frontId, "FrontBox selected");
@@ -1494,24 +1498,24 @@ static void testEditorCoreGizmoCommandBus(JobSystem& jobs) {
     // Drag and commit -> Undo -> Redo
     CHECK(gizmo.beginDrag(scene, cam, 1280, 720, 1.0f, midX.x, midX.y), "Gizmo beginDrag MoveX commit");
     gizmo.updateDrag(scene, cam, 1280, 720, midX.x + 120.0f * xSign, midX.y);
-    gizmo.endDrag(scene, bus);
+    gizmo.endDrag(scene);
     scene.evaluateHierarchy(jobs);
     const f64 movedX = scene.worldTransforms()[scene.toDense(frontId)].translationVec().x;
     CHECK(movedX > 0.5 && scene.undoDepth() == 1, "Gizmo release committed 1 Undo entry");
-    CHECK(bus.dispatch("history.undo").ok, "CommandBus history.undo succeeded");
+    CHECK(bus.dispatch("edit.history", {{"action", std::string("undo")}}).ok, "CommandBus history.undo succeeded");
     scene.evaluateHierarchy(jobs);
     CHECK(std::abs(scene.worldTransforms()[scene.toDense(frontId)].translationVec().x) < 1e-9, "Undo restored pre-drag X");
-    CHECK(bus.dispatch("history.redo").ok, "CommandBus history.redo succeeded");
+    CHECK(bus.dispatch("edit.history", {{"action", std::string("redo")}}).ok, "CommandBus history.redo succeeded");
     scene.evaluateHierarchy(jobs);
     CHECK(std::abs(scene.worldTransforms()[scene.toDense(frontId)].translationVec().x - movedX) < 1e-9, "Redo restored dragged X");
 
     // Pivot Edit moves localPivot WITHOUT moving worldTransform!
-    bus.dispatch("history.undo");
+    bus.dispatch("edit.history", {{"action", std::string("undo")}});
     scene.evaluateHierarchy(jobs);
     gizmo.setPivotEdit(true);
     CHECK(gizmo.beginDrag(scene, cam, 1280, 720, 1.0f, midX.x, midX.y), "Gizmo Pivot Edit beginDrag");
     gizmo.updateDrag(scene, cam, 1280, 720, midX.x + 80.0f * xSign, midX.y);
-    gizmo.endDrag(scene, bus);
+    gizmo.endDrag(scene);
     scene.evaluateHierarchy(jobs);
     CHECK(std::abs(scene.worldTransforms()[scene.toDense(frontId)].translationVec().x) < 1e-9,
           "Pivot Edit kept object world frame unchanged");
@@ -1974,7 +1978,7 @@ static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
     scene.evaluateHierarchy(jobs);
 
     // Reparent B under A preserving world frame ({4,0,0})
-    CHECK(bus.dispatch("scene.reparent", {{"entity", idB}, {"parent", idA}}).ok, "Reparent B under A succeeded");
+    CHECK(bus.dispatch("scene.update", {{"id", idB}, {"parent", idA}}).ok, "Reparent B under A succeeded");
     scene.evaluateHierarchy(jobs);
     const Vec3d bWorld = scene.worldTransforms()[scene.toDense(idB)].translationVec();
     CHECK(std::abs(bWorld.x - 4.0) < 1e-9 && std::abs(bWorld.y - 0.0) < 1e-9 && std::abs(bWorld.z - 0.0) < 1e-9,
@@ -1983,14 +1987,14 @@ static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
     CHECK(!scene.reparentEntity(idA, idB, true, true), "Reparent rejects parent cycle");
 
     // Rename, Visible, Enabled via CommandBus
-    CHECK(bus.dispatch("scene.rename", {{"entity", idA}, {"name", std::string("Chassis")}}).ok, "CommandBus rename");
+    CHECK(bus.dispatch("scene.update", {{"id", idA}, {"name", std::string("Chassis")}}).ok, "CommandBus rename");
     CHECK(scene.names()[scene.toDense(idA)] == "Chassis", "Entity renamed");
-    CHECK(bus.dispatch("scene.setVisible", {{"entity", idA}, {"visible", false}}).ok, "CommandBus setVisible");
+    CHECK(bus.dispatch("scene.update", {{"id", idA}, {"visible", false}}).ok, "CommandBus setVisible");
     CHECK((scene.flags()[scene.toDense(idA)] & kEntityVisible) == 0, "Entity hidden");
-    CHECK(bus.dispatch("scene.setVisible", {{"entity", idA}, {"visible", true}}).ok, "Restore visible");
-    CHECK(bus.dispatch("scene.setEnabled", {{"entity", idB}, {"enabled", false}}).ok, "CommandBus setEnabled");
+    CHECK(bus.dispatch("scene.update", {{"id", idA}, {"visible", true}}).ok, "Restore visible");
+    CHECK(bus.dispatch("scene.update", {{"id", idB}, {"enabled", false}}).ok, "CommandBus setEnabled");
     CHECK((scene.flags()[scene.toDense(idB)] & kEntityEnabled) == 0, "Entity disabled");
-    CHECK(bus.dispatch("scene.setEnabled", {{"entity", idB}, {"enabled", true}}).ok, "Restore enabled");
+    CHECK(bus.dispatch("scene.update", {{"id", idB}, {"enabled", true}}).ok, "Restore enabled");
 
     // Material Create + Assign + Update (Undo-aware!)
     CHECK(bus.dispatch("material.create").ok && scene.materials().size() == 1, "CommandBus material.create");
@@ -2004,32 +2008,32 @@ static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
 
     // Duplicate & Clipboard Copy/Paste
     scene.selectSingle(idA);
-    CHECK(bus.dispatch("scene.copy").ok && !clip.empty(), "Clipboard copied selected subtree");
+    CHECK(bus.dispatch("edit.copy").ok && !clip.empty(), "Clipboard copied selected subtree");
     const u32 beforePaste = scene.count();
-    CHECK(bus.dispatch("scene.paste").ok && scene.count() > beforePaste, "Clipboard pasted independent subtree");
+    CHECK(bus.dispatch("edit.paste").ok && scene.count() > beforePaste, "Clipboard pasted independent subtree");
 
     // Rescale x10 / /10 (with selection AND empty selection!)
     scene.selectSingle(idA);
     scene.evaluateHierarchy(jobs);
     const Vec3d beforeScale = scene.localTransforms()[scene.toDense(idA)].columnLengths();
-    CHECK(bus.dispatch("scene.rescale", {{"factor", 10.0}}).ok, "Rescale x10 selected");
+    CHECK(scene.rescaleSelectedOrScene(10.0, true), "Rescale x10 selected");
     const Vec3d afterScale = scene.localTransforms()[scene.toDense(idA)].columnLengths();
     CHECK(std::abs(afterScale.x - beforeScale.x * 10.0) < 1e-6, "Rescale x10 scaled axis length by 10x");
-    CHECK(bus.dispatch("scene.rescale", {{"factor", 0.1}}).ok, "Rescale /10 restored scale");
+    CHECK(scene.rescaleSelectedOrScene(0.1, true), "Rescale /10 restored scale");
 
     // Empty-selection Rescale keeps selection empty!
     scene.clearSelection();
-    CHECK(bus.dispatch("scene.rescale", {{"factor", 10.0}}).ok && scene.selectedCount() == 0,
+    CHECK(scene.rescaleSelectedOrScene(10.0, true) && scene.selectedCount() == 0,
           "Rescale with empty selection scales roots & retains empty selection");
-    CHECK(bus.dispatch("scene.rescale", {{"factor", 0.1}}).ok, "Undo empty-selection rescale via /10");
+    CHECK(scene.rescaleSelectedOrScene(0.1, true), "Undo empty-selection rescale via /10");
 
     // AutoPivot & Diagnostics
     scene.selectSingle(idA);
-    CHECK(bus.dispatch("scene.autoPivot").ok, "AutoPivot succeeded");
-    CHECK(bus.dispatch("diagnostics.scene").ok, "CommandBus diagnostics.scene succeeded");
+    CHECK(scene.autoPivotSelected(true), "AutoPivot succeeded");
+    CHECK(bus.dispatch("diagnostics.frame").ok, "CommandBus diagnostics.frame succeeded");
 
     // Delete with Undo -> then full chronological Undo all the way back to empty scene & Redo forward!
-    CHECK(bus.dispatch("scene.deleteSelected").ok, "Delete selected with Undo");
+    CHECK(bus.dispatch("scene.delete", {{"ids", scene.selectedEntities()}}).ok, "Delete selected with Undo");
     const u32 undoSteps = scene.undoDepth();
     CHECK(undoSteps >= 12, "Chronological history recorded all distinct operations");
     while (scene.undoDepth() > 0) {
@@ -2547,7 +2551,7 @@ static void testCoreIoAndCamerasAndGizmo(JobSystem& jobs) {
             gz.updateDrag(pScene, cam, 1280, 720, midX.x + 60.0f, midX.y);
             gz.onPivotKeyUp(20.40);
             CHECK(gz.pivotEdit(), "Releasing P mid-drag keeps Pivot Edit active until drag finishes");
-            gz.endDrag(pScene, pBus);
+            gz.endDrag(pScene);
             CHECK(!gz.pivotEdit(), "Ending drag restores prior Pivot Edit OFF state");
         }
 
@@ -2562,7 +2566,7 @@ static void testCoreIoAndCamerasAndGizmo(JobSystem& jobs) {
         // Ctrl-drag + End -> 2 entities, 1 Undo deletes duplicate cleanly!
         CHECK(gz.beginDrag(gScene, cam, 1280, 720, 1.0f, midX.x, midX.y, true), "Ctrl-drag beginDrag commit");
         gz.updateDrag(gScene, cam, 1280, 720, midX.x + 90.0f, midX.y);
-        gz.endDrag(gScene, gBus);
+        gz.endDrag(gScene);
         CHECK(gScene.count() == 2u && gScene.undoDepth() == 1u, "Ctrl-drag release committed copy+motion in 1 Undo");
         CHECK(gScene.undo() && gScene.count() == 1u, "Single Undo reverted Ctrl-drag duplicate + motion");
     }
@@ -2879,9 +2883,8 @@ static void testCadInteractiveSplinesAndGenerators(JobSystem& jobs) {
     profile.kind = EntityKind::Spline;
     profile.splineData.cage = spline_edit::makeSplineWithHole(1.0, 0.42, 2);
     const EntityId profileId = sc.createEntity(profile);
-    auto rExt = bus.dispatch("cad.createExtrude", {{"depth", 1.2}, {"bevelSize", 0.04},
-                                                   {"inputs", std::vector<EntityId>{profileId}}});
-    CHECK(rExt.ok && rExt.affectedEntity.isValid(), "CommandBus cad.createExtrude succeeds");
+    auto rExt = editor::createProfileGenerator(sc, EntityKind::Extrude, std::span(&profileId, 1), 1.2, 0.04);
+    CHECK(rExt.ok && rExt.affectedEntity.isValid(), "Create Extrude succeeds");
     sc.evaluateHierarchy(jobs);
     std::vector<u32> rebuilt;
     CHECK(sc.evaluateCadGenerators(meshes, rebuilt) && rebuilt.size() == 1, "evaluateCadGenerators builds Extrude mesh");
@@ -2897,7 +2900,7 @@ static void testCadInteractiveSplinesAndGenerators(JobSystem& jobs) {
     CHECK(volAfter > volBefore * 1.85, "Doubling Extrude depth doubles live solid volume");
 
     const Guid128 profileGuid = sc.guids()[sc.toDense(profileId)];
-    const auto rBake = bus.dispatch("scene.makeEditable", {{"entity", extId}});
+    const auto rBake = bus.dispatch("scene.convert", {{"id", extId}});
     CHECK(rBake.ok && rBake.affectedEntity == extId && sc.kinds()[sc.toDense(extId)] == EntityKind::SplinePatch,
           "Make Editable turns Extrude into a patch on the same owner");
     CHECK(!sc.extrudeParams(extId) && !sc.findByGuid(profileGuid).isValid() && sc.childrenOf(extId).size() == 1,
@@ -2905,7 +2908,7 @@ static void testCadInteractiveSplinesAndGenerators(JobSystem& jobs) {
     CHECK(sc.undo() && sc.extrudeParams(extId) && sc.extrudeParams(extId)->depth == 2.4 &&
           sc.parentOf(sc.findByGuid(profileGuid)) == extId, "Undo restores Extrude, parameters and input");
     CHECK(sc.redo() && sc.splinePatchParams(extId), "Redo restores editable patch");
-    CHECK(bus.dispatch("scene.makeEditable", {{"entity", extId}}).ok &&
+    CHECK(bus.dispatch("scene.convert", {{"id", extId}}).ok &&
           sc.kinds()[sc.toDense(extId)] == EntityKind::Mesh && sc.childrenOf(extId).empty(),
           "The second conversion bakes the same owner into a mesh");
     CHECK(sc.undo() && sc.splinePatchParams(extId) && sc.childrenOf(extId).size() == 1,
@@ -2955,8 +2958,8 @@ static void testCadBooleanAndRetopology(JobSystem& jobs) {
     sc.setSelection(pairSel);
     editor::CommandBus bus;
     editor::registerCoreSceneCommands(bus, sc);
-    auto rBool = bus.dispatch("cad.createBoolean", {{"op", 1u}});
-    CHECK(rBool.ok, "CommandBus cad.createBoolean succeeds");
+    auto rBool = editor::createBoolean(sc);
+    CHECK(rBool.ok, "Boolean creation succeeds");
     sc.evaluateHierarchy(jobs);
     std::vector<u32> reb;
     CHECK(sc.evaluateCadGenerators(meshes, reb) && reb.size() == 1, "Live Boolean generator evaluates mesh");
@@ -2994,8 +2997,8 @@ static void testCadBooleanAndRetopology(JobSystem& jobs) {
         cSc.setSelection(std::array<EntityId, 2>{baId, bbId});
         editor::CommandBus cBus;
         editor::registerCoreSceneCommands(cBus, cSc);
-        auto rb = cBus.dispatch("cad.createBoolean", {{"op", 1u}});
-        CHECK(rb.ok, "Regression setup cad.createBoolean succeeds");
+        auto rb = editor::createBoolean(cSc);
+        CHECK(rb.ok, "Regression setup creates a Boolean");
         const EntityId boolId = rb.affectedEntity;
 
         cSc.evaluateHierarchy(jobs);
@@ -3111,8 +3114,7 @@ static void testCadUvToolsAndAnimationHashRoundTrip(JobSystem& jobs) {
     profile.kind = EntityKind::Spline;
     profile.splineData.cage = spline_edit::makeSplineWithHole(1.0, 0.42, 2);
     const EntityId profileId = sc.createEntity(profile);
-    auto rExt = bus.dispatch("cad.createExtrude", {{"depth", 0.5}, {"bevelSize", 0.04},
-                                                   {"inputs", std::vector<EntityId>{profileId}}});
+    auto rExt = editor::createProfileGenerator(sc, EntityKind::Extrude, std::span(&profileId, 1), 0.5, 0.04);
     CHECK(rExt.ok, "Create Extrude for animation test");
     const EntityId extId = rExt.affectedEntity;
     sc.evaluateHierarchy(jobs);
@@ -3121,7 +3123,7 @@ static void testCadUvToolsAndAnimationHashRoundTrip(JobSystem& jobs) {
 
     // Keyframe at frame 0: pos=(0,0,0), depth=0.5
     sc.animation().timeline().currentFrame = 0.0;
-    CHECK(bus.dispatch("anim.setKey", {{"entity", extId}, {"frame", 0.0}}).ok, "Set keyframe @0");
+    CHECK(sc.animation().setEntityPsrKeysWithUndo(sc, extId, 0.0), "Set keyframe @0");
 
     // Move & deepen at frame 60: pos=(4,2,0), depth=2.5
     sc.setLocalTransform(extId, Mat4d::translation({4.0, 2.0, 0.0}));
@@ -3129,10 +3131,10 @@ static void testCadUvToolsAndAnimationHashRoundTrip(JobSystem& jobs) {
     ep.depth = 2.5;
     sc.setExtrudeParams(extId, ep, false);
     sc.animation().timeline().currentFrame = 60.0;
-    CHECK(bus.dispatch("anim.setKey", {{"entity", extId}, {"frame", 60.0}}).ok, "Set keyframe @60");
+    CHECK(sc.animation().setEntityPsrKeysWithUndo(sc, extId, 60.0), "Set keyframe @60");
 
     // Scrub to midpoint frame 30 -> symmetric ease-in/out cubic hits exact midpoint (2, 1, 0) & depth 1.5!
-    CHECK(bus.dispatch("anim.setFrame", {{"frame", 30.0}}).ok, "Scrub to frame 30");
+    CHECK(bus.dispatch("animation.seek", {{"frame", i64(30)}}).ok, "Scrub to frame 30");
     const Vec3d midPos = sc.localTransforms()[sc.toDense(extId)].translationVec();
     const f64 midDepth = sc.extrudeParams(extId)->depth;
     CHECK(std::abs(midPos.x - 2.0) < 1e-4 && std::abs(midPos.y - 1.0) < 1e-4, "Cubic Bezier animation midpoint Pos=(2,1,0)");
@@ -3498,19 +3500,24 @@ static void testFullCoreGeneratorsTagsDocAndFrameAi(JobSystem& jobs) {
         editor::registerCoreSceneCommands(bus, sc);
 
         const std::string listResp = editor::executeFrameAiJson(R"({"op":"listTools"})", bus, sc);
-        CHECK(listResp.find("\"ok\":true") != std::string::npos && listResp.find("param.createSolid") != std::string::npos,
-              "frameAI listTools exposes registered CommandBus schemas");
+        CHECK(listResp.find("\"ok\":true") != std::string::npos && listResp.find("\"scene.create\"") != std::string::npos &&
+              !bus.hasCommand("param.createSolid") && !bus.hasCommand("scene.createGroup"),
+              "Only canonical creation commands are registered");
+        const auto rejected = editor::executeFrameAiJson(
+            R"({"op":"call","tool":"api.batch","args":{"commands":[{"name":"scene.create","args":{"type":"group"}},{"name":"scene.createGroup"}]}})", bus, sc);
+        CHECK(rejected.find("\"ok\":false") != std::string::npos && rejected.find("unknown tool") != std::string::npos &&
+              sc.count() == 0 && sc.undoDepth() == 0, "Removed aliases abort batch preflight before the first write");
 
         const std::string batchResp = editor::executeFrameAiJson(
             R"({"op":"batch","calls":[
-                {"tool":"param.createSolid","args":{"type":"bolt","hardwareSize":"M10","boltLength":0.04}},
-                {"tool":"plant.create","args":{"preset":"birch","seed":7}},
-                {"tool":"cad.createSplinePatch","args":{"mode":"organic","subdiv":8}},
-                {"tool":"doc.set","args":{"text":"# Assembly Spec\nM10 Bolt + Birch"}},
+                {"tool":"scene.create","args":{"type":"bolt","params":{"size":"M10","length":40}}},
+                {"tool":"scene.create","args":{"type":"plant","params":{"type":"birch","seed":7}}},
+                {"tool":"scene.create","args":{"type":"spline_patch","params":{"mode":"organic","subdivision":8}}},
+                {"tool":"docs.update","args":{"version":"0","text":"# Assembly Spec\nM10 Bolt + Birch"}},
                 {"tool":"authorData.replace","args":{"id":"ctrl.main","kind":"data","format":"frame.test","payload":"v1"}}
             ]})",
             bus, sc);
-        CHECK(batchResp.find("\"ok\":true") != std::string::npos, "frameAI batch executes parametric/plant/patch/doc/authorData");
+        CHECK(batchResp.find("\"completed\":5") != std::string::npos, "frameAI batch executes parametric/plant/patch/doc/authorData");
         CHECK(sc.count() == 3u, "frameAI created 3 entities");
         CHECK(sc.documentation().text().find("Assembly Spec") != std::string::npos, "SceneDocStore updated via frameAI");
 
@@ -3526,7 +3533,7 @@ static void testFullCoreGeneratorsTagsDocAndFrameAi(JobSystem& jobs) {
 
         // Reject invalid arg type before mutation
         const std::string badResp = editor::executeFrameAiJson(
-            R"({"op":"call","tool":"plant.create","args":{"growth":"not-a-number"}})", bus, sc);
+            R"({"op":"call","tool":"scene.create","args":{"type":false}})", bus, sc);
         CHECK(badResp.find("\"ok\":false") != std::string::npos && sc.count() == 3u,
               "frameAI rejects bad schema argument before mutating scene");
 
@@ -3963,7 +3970,7 @@ static void testStage38CoreCompleteness(JobSystem& jobs) {
 
         const u32 undoBefore = sc.undoDepth();
         sc.selectSingle(idA);
-        CHECK(bus.dispatch("scene.isolate").ok && sc.isIsolated(), "scene.isolate entered Isolate Mode");
+        CHECK(sc.toggleIsolateSelected() && sc.isIsolated(), "Entered Isolate Mode");
         CHECK(sc.undoDepth() == undoBefore, "Isolate Mode created zero Undo entries");
         CHECK((sc.flags()[sc.toDense(idB)] & kEntityVisible) != 0, "Isolate Mode preserved authored kEntityVisible on BoxB");
         CHECK(sc.isSlotVisibleEffective(sc.toDense(idA)) && !sc.isSlotVisibleEffective(sc.toDense(idB)),
@@ -3978,7 +3985,8 @@ static void testStage38CoreCompleteness(JobSystem& jobs) {
         const std::string snapJson = editor::executeFrameAiJson("{\"op\":\"sceneSnapshot\"}", bus, sc);
         CHECK(snapJson.find("\"isolated\":true") != std::string::npos, "frameAI sceneSnapshot reports isolated=true");
 
-        CHECK(bus.dispatch("scene.clearIsolate").ok && !sc.isIsolated(), "scene.clearIsolate restored full visibility");
+        sc.clearIsolate();
+        CHECK(!sc.isIsolated(), "Exiting Isolate restored full visibility");
         CHECK(sc.isSlotVisibleEffective(sc.toDense(idB)), "BoxB visible again after clearing Isolate");
     }
 
@@ -4051,10 +4059,14 @@ static void testStage38CoreCompleteness(JobSystem& jobs) {
         sc.createEntity(tgt);
         sc.evaluateHierarchy(jobs);
 
-        CHECK(bus.dispatch("light.configure", {{"entity", lid}, {"r", 1.0}, {"g", 0.5}, {"b", 0.25}, {"showHelper", true}}).ok,
-              "light.configure command validates & mutates Light RGB");
-        CHECK(bus.dispatch("camera.configure", {{"entity", cid}, {"resX", 2560u}, {"resY", 1440u}, {"samples", 128u}, {"environment", std::string("off")}}).ok,
-              "camera.configure command updates Res/Samples/Environment");
+        auto light = *sc.lightParams(lid);
+        light.color = {1.0f, 0.5f, 0.25f};
+        light.showHelper = true;
+        sc.setLightParams(lid, light, true);
+        CHECK(sc.lightParams(lid)->color.y == 0.5f, "Light RGB updated");
+        CHECK(bus.dispatch("scene.update", {{"id", cid}, {"params", std::string(R"({"resolution x":2560,"resolution y":1440,"samples":128,"environment":"off"})")}}).ok &&
+              sc.cameraParams(cid)->resX == 2560 && sc.cameraParams(cid)->samples == 128,
+              "scene.update updates camera resolution, samples and environment");
 
         ViewportCamera vpCam;
         vpCam.setTargetAndAngles({0.0, 1.0, 0.0}, 0.5, 0.35, 10.0);
@@ -4191,8 +4203,8 @@ static void testStage38CoreCompleteness(JobSystem& jobs) {
         std::vector<CanonicalMesh> meshes;
         editor::CommandBus bus;
         editor::registerCoreSceneCommands(bus, sc);
-        const auto cr = bus.dispatch("scene.createFileInstance", {{"path", tmpObj.string()}, {"name", std::string("ExtTri")}});
-        CHECK(cr.ok && cr.affectedEntity.isValid(), "scene.createFileInstance created External File Instance");
+        const auto cr = editor::createFileInstance(sc, tmpObj.string(), "ExtTri");
+        CHECK(cr.ok && cr.affectedEntity.isValid(), "File Instance creation created External File Instance");
         CHECK(!sc.instanceParams(cr.affectedEntity)->sourceGuid.isValid(), "External File Instance keeps sourceGuid mutually exclusive/empty");
 
         io::FileInstanceManager fim;
@@ -4745,13 +4757,13 @@ static void testStage310FullCoreParity(JobSystem& jobs) {
         editor::registerCoreSceneCommands(aiBus, aiSc);
         const std::string batchReq =
             "{\"op\":\"api.batch\",\"calls\":["
-            "{\"tool\":\"scene.createGroup\",\"args\":{\"name\":\"ChainRoot\"}},"
-            "{\"tool\":\"scene.rename\",\"args\":{\"entity\":\"$ref:0\",\"name\":\"ChainedName\"}},"
+            "{\"tool\":\"scene.create\",\"args\":{\"type\":\"group\",\"name\":\"ChainRoot\"}},"
+            "{\"tool\":\"scene.update\",\"args\":{\"id\":\"$ref:0\",\"name\":\"ChainedName\"}},"
             "{\"tool\":\"fields.write\",\"args\":{\"entity\":\"$ref:0\",\"name\":\"tag\",\"value\":\"ok\"}},"
             "{\"tool\":\"fields.read\",\"args\":{\"entity\":\"$ref:0\",\"name\":\"tag\"}}"
             "]}";
         const std::string batchResp = editor::executeFrameAiJson(batchReq, aiBus, aiSc);
-        CHECK(batchResp.find("\"ok\":true") != std::string::npos && batchResp.find("ChainedName") != std::string::npos &&
+        CHECK(batchResp.find("\"ok\":true,\"completed\":4") != std::string::npos && batchResp.find("\"ok\":false") == std::string::npos &&
               aiSc.count() == 1 && aiSc.names()[0] == "ChainedName",
               "frameAI api.batch $ref result chaining resolves entity across batch steps");
     }
@@ -4760,7 +4772,7 @@ static void testStage310FullCoreParity(JobSystem& jobs) {
 }
 
 static void testStage311CoreFidelityAndPerf(JobSystem& jobs, const std::filesystem::path& repoRoot) {
-    std::printf("[Test] Stage 3.11 Core Fidelity, Web Parity & 120 frameAI Tools ...\n");
+    std::printf("[Test] Stage 3.11 Core Fidelity, Web Parity & frameAI Tools ...\n");
 
     // 1. Unicode digit expression parsing & independent duplication mesh clone
     {
@@ -5050,7 +5062,7 @@ static void testStage311CoreFidelityAndPerf(JobSystem& jobs, const std::filesyst
         std::filesystem::remove_all(tmpDir, rmEc);
     }
 
-    // 5. ALL 120 Canonical Web window.frameAI Tools, uncapped directional measure.gap, diagnostics.normals, PluginHost, Scene Control Formulas & Share URL
+    // 5. Canonical Web window.frameAI Tools, uncapped directional measure.gap, diagnostics.normals, PluginHost, Scene Control Formulas & Share URL
     {
         SceneStore sc;
         std::vector<CanonicalMesh> meshes;
@@ -5059,42 +5071,12 @@ static void testStage311CoreFidelityAndPerf(JobSystem& jobs, const std::filesyst
         editor::CommandBus bus;
         editor::registerCoreSceneCommands(bus, sc, &clip, &meshes, &pluginHost);
 
-        static constexpr const char* kAll120CanonicalTools[] = {
-            "app.describe", "api.batch",
-            "scene.catalogue", "scene.connect", "scene.convert", "scene.create", "scene.delete", "scene.duplicate",
-            "scene.export", "scene.export.read", "scene.export.release", "scene.file", "scene.file.cancel",
-            "scene.file.changes", "scene.file.reload", "scene.file.request", "scene.file.sync", "scene.group",
-            "scene.host.connect", "scene.host.disconnect", "scene.inspect", "scene.merge", "scene.new", "scene.open",
-            "scene.save", "scene.saveAs", "scene.select", "scene.share", "scene.update",
-            "edit.copy", "edit.history", "edit.paste", "selection.invert", "selection.loop", "selection.pick",
-            "selection.rectangle", "selection.soft", "transform.apply", "transform.set",
-            "geometry.bevel", "mesh.create", "mesh.edit", "mesh.inspect", "mesh.replace", "mesh.retopologize",
-            "mesh.toSplinePatch", "spline.border", "spline.delete", "spline.inspect", "spline.lineCut",
-            "spline.outline", "spline.rebuild", "spline.replace", "spline.tangents", "instance.files",
-            "material.assign", "material.create", "material.remove", "material.rename", "material.texture",
-            "tag.list", "tag.read", "tag.set",
-            "morph.edit", "morph.importSkeleton", "physics.configure", "physics.inspect", "physics.reset",
-            "physics.setMasses", "physics.step",
-            "animation.capture", "animation.inspect", "animation.key", "animation.loop", "animation.pause",
-            "animation.play", "animation.sampleTransforms", "animation.seek", "animation.tangent",
-            "animation.trajectory", "curves.inspect", "curves.view",
-            "uv.inspect", "uv.renderTemplate", "uv.set", "uv.transform", "uv.unwrap", "uv.window",
-            "view.edgeAngles", "view.pick", "view.project", "view.set", "view.solo", "view.window", "view.windows",
-            "render.export", "render.inspect", "render.pixels", "render.start", "render.stop",
-            "measure.gap", "diagnostics.appearance", "diagnostics.frame", "diagnostics.import", "diagnostics.mesh",
-            "diagnostics.normals", "diagnostics.pixels", "diagnostics.replicas", "diagnostics.softSelection",
-            "docs.create", "docs.delete", "docs.get", "docs.inspect", "docs.replace", "docs.search", "docs.update",
-            "plugins.command", "plugins.create", "plugins.describe", "plugins.list"
-        };
-        static_assert(std::size(kAll120CanonicalTools) == 120u);
-        u32 missingTools = 0;
-        for (const char* toolName : kAll120CanonicalTools) {
-            if (!bus.hasCommand(toolName)) {
-                std::fprintf(stderr, "  [MISSING frameAI tool] %s\n", toolName);
-                ++missingTools;
-            }
-        }
-        CHECK(missingTools == 0u, "All 120 canonical web window.frameAI tools are registered on CommandBus");
+        // runtime-pair compares the entire native registry with live frameAI.listTools().
+        const auto schemas = bus.schemas();
+        CHECK(schemas.size() == 153u, "Portable core exposes all 153 canonical tools");
+        CHECK(bus.hasCommand("scene.create") && bus.hasCommand("measure.gap") && bus.hasCommand("api.batch") &&
+              !bus.hasCommand("view.edgeAngles") && !bus.hasCommand("mesh.retopologize"),
+              "Canonical tools are registered without native aliases");
 
         // Directional signed measure.gap + uncapped vertex count (> 3000 verts!)
         CanonicalMesh hiMesh = primitives::makeHeroTorusKnot(1.0f, 128, 16); // >2048 verts!
@@ -5142,7 +5124,7 @@ static void testStage311CoreFidelityAndPerf(JobSystem& jobs, const std::filesyst
         {
             std::ofstream mf(tmpPlgDir / "manifest.json", std::ios::binary);
             mf << "{\"id\":\"demo-kit\",\"name\":\"Demo Kit\",\"version\":\"1.2.0\",\"description\":\"Test plugin\","
-               << "\"commands\":[{\"name\":\"spawnGroup\",\"description\":\"Create a group\",\"target\":\"scene.createGroup\"}]}";
+               << "\"commands\":[{\"name\":\"spawnGroup\",\"description\":\"Create a group\",\"target\":\"scene.create\"}]}";
         }
         CHECK(pluginHost.discover(tmpPlgRoot) == 1u, "PluginHost discovers plugins/*/manifest.json from disk");
         const auto pList = bus.dispatch("plugins.list");
@@ -5150,7 +5132,8 @@ static void testStage311CoreFidelityAndPerf(JobSystem& jobs, const std::filesyst
         const auto pDesc = bus.dispatch("plugins.describe", {{"plugin", std::string("demo-kit")}});
         CHECK(pDesc.ok && pDesc.message.find("spawnGroup") != std::string::npos, "plugins.describe reports plugin commands");
         const u32 countBeforePlg = sc.count();
-        const auto pCmd = bus.dispatch("plugins.command", {{"id", std::string("demo-kit")}, {"operation", std::string("spawnGroup")}});
+        const auto pCmd = bus.dispatch("plugins.command", {{"id", std::string("demo-kit")}, {"operation", std::string("spawnGroup")},
+                                                         {"args", std::string(R"({"type":"group"})")}});
         CHECK(pCmd.ok && sc.count() == countBeforePlg + 1u, "plugins.command dispatches target command via CommandBus");
         std::error_code plgRmEc;
         std::filesystem::remove_all(tmpPlgRoot, plgRmEc);
@@ -5163,8 +5146,13 @@ static void testStage311CoreFidelityAndPerf(JobSystem& jobs, const std::filesyst
             "formula BoxA scl.y = radius * 2.0 + 0.5\n"
             "formula material:FormulaMat rough = clamp(radius * 15, 0, 100)\n"
             "formula * field.area = radius * radius\n";
-        CHECK(bus.dispatch("programs.set", {{"id", std::string("fprog")}, {"source", progSrc}}).ok, "programs.set parses widgets & formulas");
-        CHECK(bus.dispatch("programs.run", {{"id", std::string("fprog")}}).ok, "programs.run executes declarative formulas");
+        SceneControlProgram formulaProgram{};
+        formulaProgram.id = "fprog";
+        formulaProgram.source = progSrc;
+        CHECK(sc.programs().set(std::move(formulaProgram)), "Program store parses widgets and formulas");
+        auto* storedProgram = sc.programs().get("fprog");
+        CHECK(storedProgram && sc.evaluateSceneControlProgramWithUndo(*storedProgram, "Run Program") > 0,
+              "Scene Control evaluates declarative formulas");
         const Vec3d sclA = sc.localTransforms()[sc.toDense(idA)].columnLengths();
         CHECK(std::abs(sclA.x - 2.0) < 1e-4 && std::abs(sclA.y - 4.5) < 1e-4, "Scene Control formula computes scl.y = radius*2+0.5");
         CHECK(std::abs(sc.materials()[fMatId].rough - 30.0) < 1e-4, "Scene Control formula updates non-default material roughness");
@@ -5183,7 +5171,7 @@ static void testStage311CoreFidelityAndPerf(JobSystem& jobs, const std::filesyst
               "Share URL decodes back into exact SceneStore entity count");
     }
 
-    std::printf("  Stage 3.11 Core Fidelity & 120 frameAI Tools completed (see suite verdict)\n");
+    std::printf("  Stage 3.11 Core Fidelity & frameAI Tools completed (see suite verdict)\n");
 }
 
 static void testNavigationHoverAndDeterminism(JobSystem& jobs, const std::filesystem::path& shaderDir) {
@@ -5301,7 +5289,7 @@ static void testNavigationHoverAndDeterminism(JobSystem& jobs, const std::filesy
               "mouseInside=false immediately clears sidebar icon hover & wantsMouse at identical cursor coordinates");
 
         // Wheel scrolling over attribute name labels (both numeric scrub label and enum cycle label) mutates field values!
-        const auto nutRes = uiBus.dispatch("param.createSolid", {{"type", std::string("nut")}});
+        const auto nutRes = uiBus.dispatch("scene.create", {{"type", std::string("nut")}});
         CHECK(nutRes.ok && nutRes.affectedEntity.isValid(), "Created Nut for attribute label wheel regression");
         editorUi.setActiveTab(ui::PanelTab::Attributes);
         f32 numLabX = -1.0f, numLabY = -1.0f, enumLabX = -1.0f, enumLabY = -1.0f;
@@ -5472,7 +5460,6 @@ static void testQaParityAndRegressions(JobSystem& jobs, const std::filesystem::p
         SceneClipboard clip;
         editor::CommandBus bus;
         editor::registerCoreSceneCommands(bus, sc, &clip, &meshes);
-        editor::registerCanonicalFrameAiCommands(bus, sc, &meshes, &clip);
         // BUG-P003: undeclared argument rejected without mutating scene
         CHECK(bus.dispatch("scene.create", {{"type", std::string("group")}, {"name", std::string("Retained")}}).ok, "Setup group");
         const std::string badNew = editor::executeFrameAiJson("{\"op\":\"call\",\"tool\":\"scene.new\",\"args\":{\"qaUnexpected\":true}}", bus, sc);
@@ -6004,8 +5991,8 @@ static void testWave2CoreParity(JobSystem& jobs) {
         std::vector<CanonicalMesh> meshes;
         std::vector<u32> rebuilt;
 
-        const auto rPlant = bus.dispatch("plant.create", {{"preset", std::string("oak")}});
-        CHECK(rPlant.ok && rPlant.affectedEntity.isValid(), "plant.create(oak) succeeds");
+        const auto rPlant = bus.dispatch("scene.create", {{"type", std::string("plant")}});
+        CHECK(rPlant.ok && rPlant.affectedEntity.isValid(), "Oak creation succeeds");
         scene.evaluateCadGenerators(meshes, rebuilt, {}, {}, &jobs);
         scene.evaluateHierarchy(jobs);
 
@@ -6016,8 +6003,8 @@ static void testWave2CoreParity(JobSystem& jobs) {
               scene.materials()[1].mapAssets[kMapNormal] != kInvalidU32,
               "Oak bark material binds procedural bark normal map");
 
-        const auto rSph = bus.dispatch("param.createSolid", {{"type", std::string("sphere")}});
-        CHECK(rSph.ok && rSph.affectedEntity.isValid(), "param.createSolid(sphere) succeeds after plant");
+        const auto rSph = bus.dispatch("scene.create", {{"type", std::string("sphere")}});
+        CHECK(rSph.ok && rSph.affectedEntity.isValid(), "Sphere creation succeeds after plant");
         const u32 sphSlot = scene.toDense(rSph.affectedEntity);
         CHECK(sphSlot < scene.count() && scene.materialIds()[sphSlot] == kInvalidU32,
               "Sphere created after Oak stays unassigned (Default), never receives Oak Bark");
@@ -6032,11 +6019,11 @@ static void testWave2CoreParity(JobSystem& jobs) {
         std::vector<CanonicalMesh> meshes;
         std::vector<u32> rebuilt;
 
-        auto rPersp = bus.dispatch("param.createSpline", {{"type", std::string("circle")}, {"viewKind", 0u}});
-        auto rTop   = bus.dispatch("param.createSpline", {{"type", std::string("circle")}, {"viewKind", 1u}});
-        auto rFront = bus.dispatch("param.createSpline", {{"type", std::string("square")}, {"viewKind", 2u}});
-        auto rRight = bus.dispatch("param.createSpline", {{"type", std::string("helix")},  {"viewKind", 3u}});
-        CHECK(rPersp.ok && rTop.ok && rFront.ok && rRight.ok, "param.createSpline across all 4 ViewKinds succeeds");
+        auto rPersp = editor::createProfile(scene, "circle", 0u);
+        auto rTop   = editor::createProfile(scene, "circle", 1u);
+        auto rFront = editor::createProfile(scene, "square", 2u);
+        auto rRight = editor::createProfile(scene, "helix", 3u);
+        CHECK(rPersp.ok && rTop.ok && rFront.ok && rRight.ok, "Profile creation across all 4 ViewKinds succeeds");
 
         const u32 pSlot = scene.toDense(rPersp.affectedEntity);
         const u32 tSlot = scene.toDense(rTop.affectedEntity);
@@ -6342,7 +6329,7 @@ static void testWave4GizmoInputMenusParity(JobSystem& jobs) {
             CHECK(gz.beginDrag(sc, cam, 1280, 720, 1.0f, srHitPt.x, srHitPt.y), "Begin RotateScreen drag");
             const Vec2f pt6{originPx.x, originPx.y + 92.25f}; // 3 o'clock -> 6 o'clock clockwise on screen
             gz.updateDrag(sc, cam, 1280, 720, pt6.x, pt6.y);
-            gz.endDrag(sc, bus);
+            gz.endDrag(sc);
             sc.evaluateHierarchy(jobs);
             const Mat4d wAfter = sc.worldTransforms()[sc.toDense(id)];
             const Mat4d deltaW = Mat4d::mulAffine(wAfter, Mat4d::inverseAffine(wBefore));
@@ -6444,7 +6431,7 @@ static void testWave4GizmoInputMenusParity(JobSystem& jobs) {
             dragMoveXTo({0.5 * gStep, 0.0, 0.0});
             CHECK(!gz.hasActiveSnapTarget(), "No snap when moved target is >25 DIP from vertices and grid lines");
         }
-        gz.endDrag(sc, bus);
+        gz.endDrag(sc);
 
         // Post-constraint 10 DIP gate on MoveX: stationary vertex along camera ray at same pixel as {0.5*gStep, 0, 0}
         // projects to target pixel (<10 DIP) but orthogonal projection onto X shifts target >10 DIP -> rejected!
@@ -6504,7 +6491,7 @@ static void testWave4GizmoInputMenusParity(JobSystem& jobs) {
             CHECK(gz.hitTest(sc, cam, 1280, 720, 1.0f, scaleXHit.x, scaleXHit.y) == editor::GizmoPart::ScaleX, "ScaleX hit");
             CHECK(gz.beginDrag(sc, cam, 1280, 720, 1.0f, scaleXHit.x, scaleXHit.y, false, meshes), "Begin ScaleX Q");
             gz.updateDrag(sc, cam, 1280, 720, scaleXHit.x + 55.0f, scaleXHit.y, false, meshes);
-            gz.endDrag(sc, bus);
+            gz.endDrag(sc);
             sc.evaluateHierarchy(jobs);
             const f64 qSt = gz.quantStepForView(cam, 720);
             const f64 sizeQ = length(sc.worldTransforms()[sc.toDense(id0)].transformVector({1.0, 0.0, 0.0}));
@@ -6515,7 +6502,7 @@ static void testWave4GizmoInputMenusParity(JobSystem& jobs) {
             gz.setSnapEnabled(true);
             CHECK(gz.beginDrag(sc, cam, 1280, 720, 1.0f, scaleXHit.x, scaleXHit.y, false, meshes), "Begin ScaleX S");
             gz.updateDrag(sc, cam, 1280, 720, scaleXHit.x + 42.0f, scaleXHit.y, false, meshes);
-            gz.endDrag(sc, bus);
+            gz.endDrag(sc);
             sc.evaluateHierarchy(jobs);
             const f64 sizeS = length(sc.worldTransforms()[sc.toDense(id0)].transformVector({1.0, 0.0, 0.0}));
             CHECK(std::abs(sizeS - std::round(sizeS / qSt) * qSt) < 1e-4, "Scale + S snaps total size to step");
@@ -6557,7 +6544,7 @@ static void testWave4GizmoInputMenusParity(JobSystem& jobs) {
         CHECK(sc.autoPivotSelected(true, &camEye, meshes) && sc.undoDepth() == 1u,
               "Repeated Auto Pivot at same corner skips duplicate Undo");
 
-        // Symmetry reflection parent via CommandBus "scene.autoPivot"
+        // Symmetry reflection parent via Auto Pivot
         EntityCreateDesc symD{}; symD.name = "Sym"; symD.kind = EntityKind::Symmetry; symD.symmetryParams.axisX = true;
         const EntityId symId = sc.createEntity(symD);
         EntityCreateDesc childD{}; childD.name = "SymChild"; childD.meshIndex = 0; childD.localSphere = meshes[0].sphere;
@@ -6566,11 +6553,10 @@ static void testWave4GizmoInputMenusParity(JobSystem& jobs) {
         sc.evaluateHierarchy(jobs);
         sc.selectSingle(chId);
         const Vec3d wPosBefore = sc.worldTransforms()[sc.toDense(chId)].translationVec();
-        const auto res = bus.dispatch("scene.autoPivot", {{"eye", camEye}});
-        CHECK(res.ok, "CommandBus scene.autoPivot executes cleanly under Symmetry");
+        CHECK(sc.autoPivotSelected(true, &camEye, meshes), "Auto Pivot executes cleanly under Symmetry");
         sc.evaluateHierarchy(jobs);
         CHECK(length(sc.worldTransforms()[sc.toDense(chId)].translationVec() - wPosBefore) < 1e-12,
-              "scene.autoPivot leaves Symmetry child world origin intact");
+              "Auto Pivot leaves Symmetry child world origin intact");
     }
 
     // D. Formula Parser parity
@@ -7004,7 +6990,7 @@ static void testGizmoAndCoordRegressions(JobSystem& jobs) {
             maxStepDeg = std::max(maxStepDeg, std::abs(diff));
             prevYaw = eul.y;
         }
-        gz.endDrag(sc, bus);
+        gz.endDrag(sc);
         CHECK(maxStepDeg < 25.0, "RotateY sweep across horizon & second monitor has zero 180-deg jump");
     }
 
@@ -7088,22 +7074,22 @@ static void testGizmoAndCoordRegressions(JobSystem& jobs) {
               "Initial rotated cube Object Size is 1000x1000x1000 mm");
 
         // Scale to 0 on X, Y, Z in Object coords, then return to 1000 on X, Y, Z
-        ed.applyCoordField(sc, bus, editor::CoordSpace::Object, false, ui::EditorUi::kSclX, 0.0, true, meshes);
+        ed.applyCoordField(sc, editor::CoordSpace::Object, false, ui::EditorUi::kSclX, 0.0, true, meshes);
         sc.evaluateHierarchy(jobs);
-        ed.applyCoordField(sc, bus, editor::CoordSpace::Object, false, ui::EditorUi::kSclY, 0.0, true, meshes);
+        ed.applyCoordField(sc, editor::CoordSpace::Object, false, ui::EditorUi::kSclY, 0.0, true, meshes);
         sc.evaluateHierarchy(jobs);
-        ed.applyCoordField(sc, bus, editor::CoordSpace::Object, false, ui::EditorUi::kSclZ, 0.0, true, meshes);
+        ed.applyCoordField(sc, editor::CoordSpace::Object, false, ui::EditorUi::kSclZ, 0.0, true, meshes);
         sc.evaluateHierarchy(jobs);
 
-        ed.applyCoordField(sc, bus, editor::CoordSpace::Object, false, ui::EditorUi::kSclX, 1000.0, true, meshes);
+        ed.applyCoordField(sc, editor::CoordSpace::Object, false, ui::EditorUi::kSclX, 1000.0, true, meshes);
         sc.evaluateHierarchy(jobs);
-        ed.applyCoordField(sc, bus, editor::CoordSpace::Object, false, ui::EditorUi::kSclY, 1000.0, true, meshes);
+        ed.applyCoordField(sc, editor::CoordSpace::Object, false, ui::EditorUi::kSclY, 1000.0, true, meshes);
         sc.evaluateHierarchy(jobs);
-        ed.applyCoordField(sc, bus, editor::CoordSpace::Object, false, ui::EditorUi::kSclZ, 1000.0, true, meshes);
+        ed.applyCoordField(sc, editor::CoordSpace::Object, false, ui::EditorUi::kSclZ, 1000.0, true, meshes);
         sc.evaluateHierarchy(jobs);
 
         // Now scale ONLY X to 1500 in Object coords -> ONLY X may change, Y & Z stay strictly 1000!
-        ed.applyCoordField(sc, bus, editor::CoordSpace::Object, false, ui::EditorUi::kSclX, 1500.0, true, meshes);
+        ed.applyCoordField(sc, editor::CoordSpace::Object, false, ui::EditorUi::kSclX, 1500.0, true, meshes);
         sc.evaluateHierarchy(jobs);
         Vec3d p1{}, r1{}, s1{};
         ed.readSelectedCoords(sc, editor::CoordSpace::Object, false, p1, r1, s1, meshes);
@@ -7112,7 +7098,7 @@ static void testGizmoAndCoordRegressions(JobSystem& jobs) {
 
         // Rotating in Object coordinates MUST NOT change Size!
         for (f64 deg : {15.0, 45.0, 90.0, 137.5, -63.0}) {
-            ed.applyCoordField(sc, bus, editor::CoordSpace::Object, false, ui::EditorUi::kRotY, deg, true, meshes);
+            ed.applyCoordField(sc, editor::CoordSpace::Object, false, ui::EditorUi::kRotY, deg, true, meshes);
             sc.evaluateHierarchy(jobs);
             Vec3d pr{}, rr{}, sr{};
             ed.readSelectedCoords(sc, editor::CoordSpace::Object, false, pr, rr, sr, meshes);
@@ -7148,7 +7134,7 @@ static void testGizmoAndCoordRegressions(JobSystem& jobs) {
         const EntityId sqId = sc.createEntity(sq);
         sc.selectSingle(sqId);
         sc.evaluateHierarchy(jobs);
-        ed.applyCoordField(sc, bus, editor::CoordSpace::Object, false, ui::EditorUi::kRotY, 45.0, true, meshes);
+        ed.applyCoordField(sc, editor::CoordSpace::Object, false, ui::EditorUi::kRotY, 45.0, true, meshes);
         sc.evaluateHierarchy(jobs);
         Vec3d sp{}, sr{}, ss{};
         ed.readSelectedCoords(sc, editor::CoordSpace::Object, false, sp, sr, ss, meshes);
@@ -7171,7 +7157,7 @@ static void testGizmoAndCoordRegressions(JobSystem& jobs) {
         sc.evaluateHierarchy(jobs);
         Vec3d gp0{}, gr0{}, gs0{}, gp1{}, gr1{}, gs1{};
         ed.readSelectedCoords(sc, editor::CoordSpace::Object, false, gp0, gr0, gs0, meshes);
-        ed.applyCoordField(sc, bus, editor::CoordSpace::Object, false, ui::EditorUi::kRotZ, 53.0, true, meshes);
+        ed.applyCoordField(sc, editor::CoordSpace::Object, false, ui::EditorUi::kRotZ, 53.0, true, meshes);
         sc.evaluateHierarchy(jobs);
         ed.readSelectedCoords(sc, editor::CoordSpace::Object, false, gp1, gr1, gs1, meshes);
         CHECK(gs0.x > 1000.0 && length(gs1 - gs0) < 1e-3,
@@ -7183,9 +7169,9 @@ static void testGizmoAndCoordRegressions(JobSystem& jobs) {
         const Mat4d wBeforePiv = sc.worldTransforms()[sc.toDense(cid)];
         Vec3d peP0{}, peR0{}, peS0{};
         ed.readSelectedCoords(sc, editor::CoordSpace::World, true, peP0, peR0, peS0, meshes);
-        ed.applyCoordField(sc, bus, editor::CoordSpace::World, true, ui::EditorUi::kPosX, peP0.x + 250.0, true, meshes);
-        ed.applyCoordField(sc, bus, editor::CoordSpace::World, true, ui::EditorUi::kRotY, peR0.y + 30.0, true, meshes);
-        ed.applyCoordField(sc, bus, editor::CoordSpace::World, true, ui::EditorUi::kSclX, peS0.x * 3.0, true, meshes);
+        ed.applyCoordField(sc, editor::CoordSpace::World, true, ui::EditorUi::kPosX, peP0.x + 250.0, true, meshes);
+        ed.applyCoordField(sc, editor::CoordSpace::World, true, ui::EditorUi::kRotY, peR0.y + 30.0, true, meshes);
+        ed.applyCoordField(sc, editor::CoordSpace::World, true, ui::EditorUi::kSclX, peS0.x * 3.0, true, meshes);
         sc.evaluateHierarchy(jobs);
         const Mat4d wAfterPiv = sc.worldTransforms()[sc.toDense(cid)];
         Vec3d peP1{}, peR1{}, peS1{};
@@ -7257,7 +7243,7 @@ static void testGizmoAndCoordRegressions(JobSystem& jobs) {
         sc.selectSingle(clnId);
         Vec3d clP0{}, clR0{}, clS0{}, clP1{}, clR1{}, clS1{};
         ed.readSelectedCoords(sc, editor::CoordSpace::Object, false, clP0, clR0, clS0, meshes);
-        ed.applyCoordField(sc, bus, editor::CoordSpace::Object, false, ui::EditorUi::kRotY, 41.0, true, meshes);
+        ed.applyCoordField(sc, editor::CoordSpace::Object, false, ui::EditorUi::kRotY, 41.0, true, meshes);
         sc.evaluateHierarchy(jobs);
         ed.readSelectedCoords(sc, editor::CoordSpace::Object, false, clP1, clR1, clS1, meshes);
         CHECK(clS0.x > 4999.0 && length(clS1 - clS0) < 1e-2,
@@ -7330,7 +7316,7 @@ static void testWave3QaParityAndPerf(JobSystem& jobs) {
         editor::registerCoreSceneCommands(bus, sc, nullptr, &meshes);
 
         // A. ParamSolid Cube -> Stage 1 SplinePatch + child Spline (in-place same GUID!) -> Stage 2 Mesh (in-place same GUID!)
-        const auto crCube = bus.dispatch("param.createSolid", {{"type", std::string("cube")}});
+        const auto crCube = bus.dispatch("scene.create", {{"type", std::string("cube")}});
         CHECK(crCube.ok && sc.count() == 1u, "W3.2 created parametric Cube");
         const EntityId cubeId = sc.selectedEntity();
         const Guid128 origGuid = sc.guids()[sc.toDense(cubeId)];
@@ -7375,7 +7361,7 @@ static void testWave3QaParityAndPerf(JobSystem& jobs) {
               "W3.2 Redo Stage 2 restores Mesh");
 
         // B. Tube Stage 1 cage keeps center bore strictly OPEN (16 annular cells, zero center-plug triangles!)
-        const auto crTube = bus.dispatch("param.createSolid", {{"type", std::string("tube")}});
+        const auto crTube = bus.dispatch("scene.create", {{"type", std::string("tube")}});
         CHECK(crTube.ok, "W3.2 created parametric Tube");
         const EntityId tubeId = sc.selectedEntity();
         sc.evaluateCadGenerators(meshes, reb);
@@ -7393,7 +7379,7 @@ static void testWave3QaParityAndPerf(JobSystem& jobs) {
         CHECK(!borePlugged, "W3.2 Tube Stage 1 SplinePatch preserves open hollow bore (no center plug)");
 
         // C. ParamSpline (Circle) -> in-place editable Spline (same GUID, no duplicate)
-        const auto crCirc = bus.dispatch("param.createSpline", {{"type", std::string("circle")}});
+        const auto crCirc = editor::createProfile(sc, "circle");
         CHECK(crCirc.ok, "W3.2 created parametric Circle");
         const EntityId circId = sc.selectedEntity();
         const Guid128 circGuid = sc.guids()[sc.toDense(circId)];
@@ -7412,8 +7398,8 @@ static void testWave3QaParityAndPerf(JobSystem& jobs) {
         SceneStore sc;
         editor::CommandBus bus;
         editor::registerCoreSceneCommands(bus, sc);
-        const auto crL = bus.dispatch("scene.createLight");
-        CHECK(crL.ok && sc.count() == 1u, "W3.7 scene.createLight creates Sunlight");
+        const auto crL = editor::createLight(sc);
+        CHECK(crL.ok && sc.count() == 1u, "W3.7 createLight creates Sunlight");
         const EntityId lightId = sc.selectedEntity();
         sc.evaluateHierarchy(jobs);
         const Mat4d lw = sc.worldTransforms()[sc.toDense(lightId)];
@@ -7477,12 +7463,12 @@ void testWave4QaParity(JobSystem& jobs, const std::filesystem::path& repoRoot) {
         editor::registerCoreSceneCommands(bus, sc, nullptr, &ms);
 
         const u32 kNeutralGray = packRgba8(128, 128, 128, 255);
-        auto rCircle = bus.dispatch("param.createSpline", {{"type", std::string("circle")}});
+        auto rCircle = editor::createProfile(sc, "circle");
         CHECK(rCircle.ok && rCircle.affectedEntity.isValid(), "W4.1 create Circle spline");
         CHECK(sc.colors()[sc.toDense(rCircle.affectedEntity)] == kNeutralGray,
               "W4.1 Circle spline uses neutral gray fallback color (no cyan)");
 
-        auto rPatch = bus.dispatch("cad.createSplinePatch", {{"mode", std::string("cad")}, {"subdiv", u32(8)}});
+        auto rPatch = editor::createPatch(sc, {.subdiv = 8});
         CHECK(rPatch.ok && rPatch.affectedEntity.isValid(), "W4.1 create SplinePatch wrapping Circle");
         CHECK(sc.colors()[sc.toDense(rPatch.affectedEntity)] == kNeutralGray,
               "W4.1 SplinePatch uses neutral gray fallback color (no cyan/blue in Render)");
@@ -7494,9 +7480,9 @@ void testWave4QaParity(JobSystem& jobs, const std::filesystem::path& repoRoot) {
         CHECK(pMesh < ms.size() && !ms[pMesh].indices.empty(), "W4.1 Circle + SplinePatch produces valid triangles");
 
         // Verify Extrude / Lathe / Sweep / Unite also default to neutral gray
-        for (const char* cmd : {"cad.createExtrude", "cad.createLathe", "cad.createSweep", "cad.createUnite"}) {
+        for (const auto kind : {EntityKind::Extrude, EntityKind::Lathe, EntityKind::Sweep, EntityKind::Unite}) {
             sc.clearSelection();
-            auto r = bus.dispatch(cmd);
+            auto r = kind == EntityKind::Unite ? editor::createUnite(sc) : editor::createProfileGenerator(sc, kind);
             CHECK(r.ok && r.affectedEntity.isValid(), "W4.1 CAD generator creation succeeds");
             CHECK(sc.colors()[sc.toDense(r.affectedEntity)] == kNeutralGray,
                   "W4.1 CAD generator defaults to neutral gray fallback (no cyan tint)");
@@ -7512,7 +7498,7 @@ void testWave4QaParity(JobSystem& jobs, const std::filesystem::path& repoRoot) {
         editor::CommandBus bus;
         editor::registerCoreSceneCommands(bus, sc, nullptr, &ms);
 
-        auto rOak = bus.dispatch("plant.create", {{"preset", std::string("oak")}});
+        auto rOak = bus.dispatch("scene.create", {{"type", std::string("plant")}});
         CHECK(rOak.ok && rOak.affectedEntity.isValid(), "W4.2 create Oak plant");
         const EntityId oakId = rOak.affectedEntity;
         sc.evaluateHierarchy(jobs);
@@ -9089,7 +9075,7 @@ static void testWave6Cat4To6Parity(JobSystem& jobs,
             CHECK(gz.beginDrag(scSym, cam, 1280u, 720u, 1.0f, p0.x, p0.y, false, msSym, editor::GizmoPart::MoveX),
                   "W6.2 OP-04.09 beginDrag on reflected Symmetry MoveX succeeds");
             gz.updateDrag(scSym, cam, 1280u, 720u, p1.x, p1.y, false, msSym);
-            gz.endDrag(scSym, bus);
+            gz.endDrag(scSym);
             scSym.evaluateHierarchy(jobs);
 
             const f64 srcXAfter = scSym.localTransforms()[scSym.toDense(srcId)].m[12];
@@ -9180,7 +9166,7 @@ static void testWave6Cat4To6Parity(JobSystem& jobs,
             CHECK(gz.beginDrag(sc, topCam, 1280u, 720u, 1.0f, p0.x, p0.y, false, meshes, editor::GizmoPart::MoveX),
                   "W6.2 OP-05.02 MoveX commit beginDrag succeeds");
             gz.updateDrag(sc, topCam, 1280u, 720u, p1.x, p1.y, false, meshes);
-            gz.endDrag(sc, bus);
+            gz.endDrag(sc);
             sc.evaluateHierarchy(jobs);
             const Vec3d afterX = mT(sc.localTransforms()[sc.toDense(cubeId)]);
             CHECK(std::abs((afterX.x - startPos.x) - 0.8) < 0.02 &&
@@ -9195,7 +9181,7 @@ static void testWave6Cat4To6Parity(JobSystem& jobs,
             CHECK(gz.beginDrag(sc, topCam, 1280u, 720u, 1.0f, p0.x, p0.y, false, meshes, editor::GizmoPart::PlaneXZ),
                   "W6.2 OP-05.02 PlaneXZ beginDrag succeeds");
             gz.updateDrag(sc, topCam, 1280u, 720u, p1.x, p1.y, false, meshes);
-            gz.endDrag(sc, bus);
+            gz.endDrag(sc);
             sc.evaluateHierarchy(jobs);
             const Vec3d afterXZ = mT(sc.localTransforms()[sc.toDense(cubeId)]);
             CHECK(std::abs((afterXZ.x - afterX.x) - (-0.3)) < 0.02 &&
@@ -9220,7 +9206,7 @@ static void testWave6Cat4To6Parity(JobSystem& jobs,
                   "W6.2 OP-05.03 RotateY beginDrag succeeds");
             const f32 angRad = 23.0f * (kPiF / 180.0f); // should snap to 20 degrees!
             gz.updateDrag(sc, topCam, 1280u, 720u, pivPx.x + std::cos(angRad) * r, pivPx.y + std::sin(angRad) * r, false, meshes);
-            gz.endDrag(sc, bus);
+            gz.endDrag(sc);
             sc.evaluateHierarchy(jobs);
             const Mat4d rotM = sc.localTransforms()[sc.toDense(cubeId)];
             const f64 rotYDeg = std::abs(std::atan2(rotM.m[2], rotM.m[0]) * (180.0 / kPiVal));
@@ -9237,7 +9223,7 @@ static void testWave6Cat4To6Parity(JobSystem& jobs,
             CHECK(gz.beginDrag(sc, topCam, 1280u, 720u, 2.0f, pivPx.x + 80.0f, pivPx.y, false, meshes, editor::GizmoPart::ScaleX),
                   "W6.2 OP-05.04 ScaleX beginDrag succeeds");
             gz.updateDrag(sc, topCam, 1280u, 720u, pivPx.x + 160.0f, pivPx.y, false, meshes);
-            gz.endDrag(sc, bus);
+            gz.endDrag(sc);
             sc.evaluateHierarchy(jobs);
             const Mat4d mSx = sc.localTransforms()[sc.toDense(cubeId)];
             CHECK(length(mCol(mSx, 0)) > 1.3 &&
@@ -9281,7 +9267,7 @@ static void testWave6Cat4To6Parity(JobSystem& jobs,
             CHECK(gz.beginDrag(sc, topCam, 1280u, 720u, 1.0f, p0.x, p0.y, true, meshes, editor::GizmoPart::MoveX),
                   "W6.2 OP-05.05 second Ctrl+drag beginDrag succeeds");
             gz.updateDrag(sc, topCam, 1280u, 720u, p1.x, p1.y, false, meshes);
-            gz.endDrag(sc, bus);
+            gz.endDrag(sc);
             sc.evaluateHierarchy(jobs);
             CHECK(sc.count() == count0 + 1u && sc.undoDepth() == undo0 + 1u,
                   "W6.2 OP-05.05 Ctrl+drag release commits duplicate + move in strictly 1 Undo");
@@ -9344,7 +9330,7 @@ static void testWave6Cat4To6Parity(JobSystem& jobs,
             CHECK(gz.beginDrag(sc, topCam, 1280u, 720u, 1.0f, p0.x, p0.y, false, meshes, editor::GizmoPart::MoveX),
                   "W6.2 OP-05.07 Pivot Edit drag begins");
             gz.updateDrag(sc, topCam, 1280u, 720u, p1.x, p1.y, false, meshes);
-            gz.endDrag(sc, bus);
+            gz.endDrag(sc);
             gz.onPivotKeyUp(2.3);
             sc.evaluateHierarchy(jobs);
             const Vec3d worldAfter = mT(sc.worldTransforms()[sc.toDense(cubeId)]);
@@ -10079,8 +10065,8 @@ static void testWave6Cat7To9Parity(JobSystem& jobs, const std::filesystem::path&
         editor::CommandBus bus;
         editor::registerCoreSceneCommands(bus, sc, &clip, &ms);
 
-        const auto hm = bus.dispatch("stock.create", {{"type", std::string("human")}});
-        CHECK(hm.ok && hm.affectedEntity.isValid(), "W6.3 OP-07.04 stock.create human succeeds");
+        const auto hm = bus.dispatch("scene.create", {{"type", std::string("human")}});
+        CHECK(hm.ok && hm.affectedEntity.isValid(), "W6.3 OP-07.04 scene.create human succeeds");
         const auto* sap0 = sc.stockAssetParams(hm.affectedEntity);
         CHECK(sap0 && sap0->preset == "man" && sap0->pose == "stand",
               "W6.3 OP-07.04 Stock Human defaults to man / stand");
@@ -10253,7 +10239,7 @@ static void testWave6Cat7To9Parity(JobSystem& jobs, const std::filesystem::path&
         openSp.kind = EntityKind::Spline;
         openSp.splineData.cage = spline_edit::makeArcSpline(0.5, 0.0, 180.0, 2);
         const EntityId arcId = sc.createEntity(openSp);
-        const auto extOpen = bus.dispatch("cad.createExtrude", {{"depth", 0.25}});
+        const auto extOpen = editor::createProfileGenerator(sc, EntityKind::Extrude, std::nullopt, 0.25);
         CHECK(extOpen.ok && sc.reparentEntity(arcId, extOpen.affectedEntity, false, false), "W6.3 OP-08.04 reparent open arc");
         evalAll(sc, ms);
         const u32 openMi = sc.meshIndices()[sc.toDense(extOpen.affectedEntity)];
@@ -10267,7 +10253,7 @@ static void testWave6Cat7To9Parity(JobSystem& jobs, const std::filesystem::path&
         latheProf.kind = EntityKind::Spline;
         latheProf.splineData.cage = spline_edit::makeLatheProfileSpline(0.3, 0.6);
         const EntityId lpId = sc.createEntity(latheProf);
-        const auto lathe = bus.dispatch("cad.createLathe", {{"angleDeg", 360.0}});
+        const auto lathe = editor::createProfileGenerator(sc, EntityKind::Lathe);
         CHECK(lathe.ok && sc.reparentEntity(lpId, lathe.affectedEntity, false, false), "W6.3 OP-08.04 reparent lathe profile");
         evalAll(sc, ms);
         const u32 latheMi = sc.meshIndices()[sc.toDense(lathe.affectedEntity)];
@@ -10278,7 +10264,7 @@ static void testWave6Cat7To9Parity(JobSystem& jobs, const std::filesystem::path&
         const auto swProf = bus.dispatch("scene.create", {{"type", std::string("circle")}, {"params", std::string("{\"diameter\":30}")}});
         const auto swPath = bus.dispatch("scene.create", {{"type", std::string("helix")}, {"params", std::string("{\"turns\":1.5,\"start diameter\":120,\"end diameter\":120,\"pitch\":80}")}});
         sc.clearSelection();
-        const auto sw = bus.dispatch("cad.createSweep");
+        const auto sw = editor::createProfileGenerator(sc, EntityKind::Sweep);
         CHECK(sw.ok && sc.sweepParams(sw.affectedEntity) && !sc.sweepParams(sw.affectedEntity)->parallelMovement,
               "W6.3 OP-08.04 Sweep defaults to tangent (parallelMovement == false)");
         CHECK(sc.reparentEntity(swProf.affectedEntity, sw.affectedEntity, false, false) &&
@@ -10377,10 +10363,10 @@ static void testWave6Cat7To9Parity(JobSystem& jobs, const std::filesystem::path&
         sc.setLocalTransform(s2.affectedEntity, Mat4d::translation({0.055, 0.0, 0.0}));
         const EntityId uPair[2] = {s1.affectedEntity, s2.affectedEntity};
         sc.setSelection(uPair);
-        const auto un = bus.dispatch("cad.createUnite", {{"resolution", u32(512)}, {"smoothing", 0.004}, {"fast", false}});
+        const auto un = editor::createUnite(sc, {.resolution = 512, .smoothing = 0.004, .fast = false});
         CHECK(un.ok && sc.uniteParams(un.affectedEntity) && sc.uniteParams(un.affectedEntity)->resolution == 512u &&
               sc.parentOf(s1.affectedEntity) == un.affectedEntity && sc.parentOf(s2.affectedEntity) == un.affectedEntity,
-              "W6.3 OP-08.06 cad.createUnite wraps spheres & supports resolution up to 512");
+              "W6.3 OP-08.06 Unite wraps spheres & supports resolution up to 512");
         // Lower to 48 for fast test execution of Quality + Fast + Interactive preview
         auto up = *sc.uniteParams(un.affectedEntity);
         up.resolution = 48u;
@@ -10422,17 +10408,17 @@ static void testWave6Cat7To9Parity(JobSystem& jobs, const std::filesystem::path&
         editor::registerCoreSceneCommands(bus, sc, &clip, &ms);
 
         // Unbound Instance when nothing selected
-        const auto emptyInst = bus.dispatch("scene.createInstance");
+        const auto emptyInst = editor::createInstance(sc, sc.selectedEntity());
         CHECK(emptyInst.ok && emptyInst.affectedEntity.isValid() &&
               sc.names()[sc.toDense(emptyInst.affectedEntity)] == "Instance",
-              "W6.3 OP-08.07 scene.createInstance allows creating unbound Instance with empty selection");
+              "W6.3 OP-08.07 createInstance allows creating unbound Instance with empty selection");
 
         // Bound Instance: exact source name, placed at exact source pivot (no +1.8m offset!), visible even when source root hidden!
         const auto srcCube = bus.dispatch("scene.create", {{"type", std::string("cube")}, {"name", std::string("MasterBox")}});
         sc.setLocalTransform(srcCube.affectedEntity, Mat4d::translation({0.25, 0.1, -0.05}));
         sc.selectSingle(srcCube.affectedEntity);
         evalAll(sc, ms);
-        const auto boundInst = bus.dispatch("scene.createInstance");
+        const auto boundInst = editor::createInstance(sc, sc.selectedEntity());
         CHECK(boundInst.ok && boundInst.affectedEntity.isValid(), "W6.3 OP-08.07 create bound Instance");
         evalAll(sc, ms);
         const u32 biSl = sc.toDense(boundInst.affectedEntity);
@@ -10500,28 +10486,28 @@ static void testWave6Cat7To9Parity(JobSystem& jobs, const std::filesystem::path&
 
         // Symmetry: axis=1 sets ONLY axisY, axis=2 sets ONLY axisZ, lowercase AI params work, X+Y -> 4 occurrences!
         CHECK(bus.dispatch("scene.new").ok, "W6.3 OP-08.07 clear for Symmetry");
-        const auto symY = bus.dispatch("scene.createSymmetry", {{"axis", u32(1)}});
-        const auto symZ = bus.dispatch("scene.createSymmetry", {{"axis", u32(2)}});
+        const auto symY = editor::createSymmetry(sc, 1);
+        const auto symZ = editor::createSymmetry(sc, 2);
         CHECK(symY.ok && sc.symmetryParams(symY.affectedEntity) &&
               !sc.symmetryParams(symY.affectedEntity)->axisX &&
               sc.symmetryParams(symY.affectedEntity)->axisY &&
               !sc.symmetryParams(symY.affectedEntity)->axisZ,
-              "W6.3 OP-08.07 scene.createSymmetry axis=1 sets strictly axisY (not stale axisX)");
+              "W6.3 OP-08.07 createSymmetry axis=1 sets strictly axisY (not stale axisX)");
         CHECK(symZ.ok && sc.symmetryParams(symZ.affectedEntity) &&
               !sc.symmetryParams(symZ.affectedEntity)->axisX &&
               !sc.symmetryParams(symZ.affectedEntity)->axisY &&
               sc.symmetryParams(symZ.affectedEntity)->axisZ,
-              "W6.3 OP-08.07 scene.createSymmetry axis=2 sets strictly axisZ");
+              "W6.3 OP-08.07 createSymmetry axis=2 sets strictly axisZ");
         CHECK(bus.dispatch("scene.update", {{"id", symY.affectedEntity}, {"params", std::string("{\"x\":true,\"y\":true,\"z\":false}")}}).ok &&
               sc.symmetryParams(symY.affectedEntity)->axisX && sc.symmetryParams(symY.affectedEntity)->axisY,
               "W6.3 OP-08.07 Symmetry accepts lowercase x/y/z AI params");
 
-        // Cloner: Surface mode (3) allowed in scene.createCloner, Spline align='tangent', & Surface normal on negatively scaled target!
+        // Cloner: Surface mode (3) allowed in createCloner, Spline align='tangent', & Surface normal on negatively scaled target!
         CHECK(bus.dispatch("scene.new").ok, "W6.3 OP-08.07 clear for Cloner");
-        const auto clnSurf = bus.dispatch("scene.createCloner", {{"mode", u32(3)}});
+        const auto clnSurf = editor::createCloner(sc, ClonerMode::Surface);
         CHECK(clnSurf.ok && sc.clonerParams(clnSurf.affectedEntity) &&
               sc.clonerParams(clnSurf.affectedEntity)->mode == ClonerMode::Surface,
-              "W6.3 OP-08.07 scene.createCloner supports mode=3 (ClonerMode::Surface)");
+              "W6.3 OP-08.07 createCloner supports mode=3 (ClonerMode::Surface)");
         CHECK(bus.dispatch("scene.update", {{"id", clnSurf.affectedEntity},
             {"params", std::string("{\"step\":50,\"offset\":10,\"align\":\"tangent\",\"random position x\":20}")}}).ok,
               "W6.3 OP-08.07 Cloner updates spline step/offset/align/randomPos via AI params");
@@ -11378,7 +11364,7 @@ static void testWave6Cat10To12Parity(JobSystem& jobs,
               "OP-11.02 Ctrl+drag created independent child copy in 1 Undo");
         CHECK(sc.undo() && sc.count() == countBeforeCopy, "OP-11.02 Undo removed Ctrl+drag copy atomically");
 
-        const EntityId tgt = bus.dispatch("scene.createTarget").affectedEntity;
+        const EntityId tgt = editor::createTarget(sc).affectedEntity;
         sc.reparentEntity(tgt, a, true, false);
         CHECK(!sc.isTargetLinkValid(tgt, a), "OP-11.02 isTargetLinkValid rejects ancestor cycle");
         CHECK(sc.isTargetLinkValid(tgt, b), "OP-11.02 isTargetLinkValid allows unrelated target");
@@ -11393,8 +11379,8 @@ static void testWave6Cat10To12Parity(JobSystem& jobs,
         CHECK(sc.undo() && (sc.flags()[sc.toDense(a)] & kEntityVisible) != 0u && (sc.flags()[sc.toDense(b)] & kEntityVisible) != 0u,
               "OP-11.04 Single Undo restored both visibility flags");
 
-        const EntityId cam1 = bus.dispatch("scene.createCamera").affectedEntity;
-        const EntityId cam2 = bus.dispatch("scene.createCamera").affectedEntity;
+        const EntityId cam1 = editor::createCamera(sc, Mat4d::translation({0.0, 2.5, 6.0})).affectedEntity;
+        const EntityId cam2 = editor::createCamera(sc, Mat4d::translation({0.0, 2.5, 6.0})).affectedEntity;
         const std::vector<std::pair<EntityId, bool>> enBatch = {{cam1, true}};
         CHECK(sc.setEnabledBatchWithUndo(enBatch), "OP-11.04 setEnabledBatchWithUndo enabled Camera 1");
         CHECK((sc.flags()[sc.toDense(cam1)] & kEntityEnabled) != 0u && (sc.flags()[sc.toDense(cam2)] & kEntityEnabled) == 0u,
@@ -11509,7 +11495,7 @@ static void testWave6Cat10To12Parity(JobSystem& jobs,
         plSc.setCanonicalMeshesRef(&plMs);
         editor::CommandBus plBus;
         editor::registerCoreSceneCommands(plBus, plSc, nullptr, &plMs);
-        const EntityId plantId = plBus.dispatch("plant.create", {{"preset", std::string("oak")}}).affectedEntity;
+        const EntityId plantId = plBus.dispatch("scene.create", {{"type", std::string("plant")}}).affectedEntity;
         CHECK(plantId.isValid(), "OP-12.02 Created Plant");
         plants::PlantParams nextP = *plSc.plantParams(plantId);
         nextP.preset = plants::PlantPreset::Pine;
@@ -11585,7 +11571,7 @@ static void testWave6Cat10To12Parity(JobSystem& jobs,
             runUiFrame(idle);
             CHECK(true, "OP-12.03 Mixed-type multi-select renders empty Attributes tab cleanly");
 
-            const EntityId boltId = busUi.dispatch("param.createSolid", {{"type", std::string("bolt")}}).affectedEntity;
+            const EntityId boltId = busUi.dispatch("scene.create", {{"type", std::string("bolt")}}).affectedEntity;
             scUi.selectSingle(boltId);
             runUiFrame(idle);
             gpu::WindowInputState wheelIn{};
@@ -11597,7 +11583,7 @@ static void testWave6Cat10To12Parity(JobSystem& jobs,
             CHECK(editorUi.panelScrollDip() >= 0.0f && editorUi.panelScrollDip() < 5000.0f,
                   "OP-12.01 Attributes panel scroll is cleanly clamped to measured content height");
 
-            const EntityId camId = busUi.dispatch("scene.createCamera").affectedEntity;
+            const EntityId camId = editor::createCamera(scUi, Mat4d::translation({0.0, 2.5, 6.0})).affectedEntity;
             scUi.selectSingle(camId);
             runUiFrame(idle);
             CHECK(true, "OP-12.01 Camera attributes (wrapped rows, lowercase env) render cleanly");
@@ -11946,8 +11932,8 @@ static void testWave6Cat13To14Parity(JobSystem& jobs,
         editor::registerCoreSceneCommands(bus, sc, nullptr, &meshes);
 
         // Sunlight spawns at origin, stays lit when hidden (visibility), disabled only via Enabled/ancestor Enabled!
-        const EntityId sunId = bus.dispatch("scene.createLight", {{"point", false}}).affectedEntity;
-        CHECK(sunId.isValid() && sc.isAlive(sunId), "OP-14.01 scene.createLight creates Sunlight");
+        const EntityId sunId = editor::createLight(sc, false).affectedEntity;
+        CHECK(sunId.isValid() && sc.isAlive(sunId), "OP-14.01 createLight creates Sunlight");
         sc.evaluateHierarchy(jobs);
         const Mat4d& sunW = sc.worldTransforms()[sc.toDense(sunId)];
         const Vec3d sunPos{sunW.m[12], sunW.m[13], sunW.m[14]};
@@ -11983,13 +11969,14 @@ static void testWave6Cat13To14Parity(JobSystem& jobs,
               "OP-14.01 3200K warm Kelvin RGB and 2.5 deg angular size applied to Sunlight");
 
         // Camera creation: res up to 8192, unbounded samples, disables prior cameras in 1 Undo!
-        const EntityId cam1 = bus.dispatch("scene.createCamera", {{"resX", u32(3840u)}, {"resY", u32(2160u)}, {"samples", u32(2048u)}}).affectedEntity;
+        const EntityId cam1 = editor::createCamera(sc, Mat4d::translation({0.0, 2.5, 6.0}),
+                                                     {.resX = 3840, .resY = 2160, .samples = 2048}).affectedEntity;
         CHECK(cam1.isValid() && sc.cameraParams(cam1)->resX == 3840u && sc.cameraParams(cam1)->samples == 2048u,
-              "OP-14.02 scene.createCamera accepts 4K resolution and unbounded samples=2048");
+              "OP-14.02 createCamera accepts 4K resolution and unbounded samples=2048");
         CHECK(sc.firstEnabledCamera() == cam1, "OP-14.02 cam1 is firstEnabledCamera");
 
         const u32 uCam2 = sc.undoDepth();
-        const EntityId cam2 = bus.dispatch("scene.createCamera").affectedEntity;
+        const EntityId cam2 = editor::createCamera(sc, Mat4d::translation({0.0, 2.5, 6.0})).affectedEntity;
         CHECK(sc.undoDepth() == uCam2 + 1u && sc.firstEnabledCamera() == cam2 &&
               (sc.flags()[sc.toDense(cam1)] & kEntityEnabled) == 0u,
               "OP-14.02 Creating cam2 disables cam1 in single Undo");
@@ -11998,14 +11985,14 @@ static void testWave6Cat13To14Parity(JobSystem& jobs,
               "OP-14.02 Single Undo removes cam2 and re-enables cam1");
 
         // Target spawns at root origin with empty targetGuid
-        const EntityId tgt = bus.dispatch("scene.createTarget").affectedEntity;
+        const EntityId tgt = editor::createTarget(sc).affectedEntity;
         sc.evaluateHierarchy(jobs);
         const Mat4d& tgtW = sc.worldTransforms()[sc.toDense(tgt)];
         const Vec3d tgtPos{tgtW.m[12], tgtW.m[13], tgtW.m[14]};
         CHECK(tgt.isValid() && !sc.parentOf(tgt).isValid() &&
               length(tgtPos) < 1e-6 &&
               !sc.targetParams(tgt)->targetGuid.isValid(),
-              "OP-14.02 scene.createTarget spawns at root origin with empty targetGuid");
+              "OP-14.02 createTarget spawns at root origin with empty targetGuid");
 
         // Camera frustum helper extends along +axX (verified via pickSceneHelper on +X frustum corner, NOT -X!)
         sc.setLocalTransform(cam1, Mat4d::identity());
@@ -12034,7 +12021,7 @@ static void testWave6Cat13To14Parity(JobSystem& jobs,
         tp.targetGuid = sc.guids()[sc.toDense(tgt)];
         sc.setTargetParams(tgt, tp);
         CHECK(!sc.targetParams(tgt)->targetGuid.isValid(), "OP-14.02 setTargetParams rejects self-target cycle");
-        const EntityId tgt2 = bus.dispatch("scene.createTarget").affectedEntity;
+        const EntityId tgt2 = editor::createTarget(sc).affectedEntity;
         tp.targetGuid = sc.guids()[sc.toDense(tgt2)];
         sc.setTargetParams(tgt, tp);
         CHECK(!sc.targetParams(tgt)->targetGuid.isValid(), "OP-14.02 setTargetParams rejects Target->Target link");
@@ -12441,7 +12428,6 @@ static void testWave6Cat15To17Parity(JobSystem& jobs,
         sc.ensureDefaultMaterial();
         editor::CommandBus bus;
         editor::registerCoreSceneCommands(bus, sc, nullptr, &meshes);
-        editor::registerCanonicalFrameAiCommands(bus, sc, &meshes, nullptr);
 
         // Timeline defaults match HTML (endFrame=120, loop=false)
         CHECK(std::abs(sc.animation().timeline().endFrame - 120.0) < 1e-6 &&
@@ -12516,11 +12502,11 @@ static void testWave6Cat15To17Parity(JobSystem& jobs,
         const Guid128 matG = sc.materials()[matIdx].uid;
         sc.animation().setPropertyKey(matG, "mat.rough", 0.0, 10.0, InterpMode::Linear);
         sc.animation().setPropertyKey(matG, "mat.rough", 20.0, 90.0, InterpMode::Linear);
-        const EntityId sunId = bus.dispatch("scene.createLight", {{"point", false}}).affectedEntity;
+        const EntityId sunId = editor::createLight(sc, false).affectedEntity;
         const Guid128 sunG = sc.guids()[sc.toDense(sunId)];
         sc.animation().setPropertyKey(sunG, "light.temperatureK", 0.0, 2500.0, InterpMode::Linear);
         sc.animation().setPropertyKey(sunG, "light.temperatureK", 20.0, 9500.0, InterpMode::Linear);
-        const EntityId camId = bus.dispatch("scene.createCamera").affectedEntity;
+        const EntityId camId = editor::createCamera(sc, Mat4d::translation({0.0, 2.5, 6.0})).affectedEntity;
         const Guid128 camG = sc.guids()[sc.toDense(camId)];
         sc.animation().setPropertyKey(camG, "camera.fov", 0.0, 30.0, InterpMode::Linear);
         sc.animation().setPropertyKey(camG, "camera.fov", 20.0, 70.0, InterpMode::Linear);
@@ -12556,7 +12542,6 @@ static void testWave6Cat15To17Parity(JobSystem& jobs,
         sc.ensureDefaultMaterial();
         editor::CommandBus bus;
         editor::registerCoreSceneCommands(bus, sc, nullptr, &meshes);
-        editor::registerCanonicalFrameAiCommands(bus, sc, &meshes, nullptr);
 
         // Create SplinePatch + MorphTag on SplinePatch (verify resolveSplineSource & resolveMorphOwner!)
         const EntityId spId = bus.dispatch("scene.create", {{"type", std::string("splinePatch")}, {"name", std::string("MorphPatch")}}).affectedEntity;
@@ -12686,7 +12671,6 @@ static void testWave6Cat15To17Parity(JobSystem& jobs,
         sc.ensureDefaultMaterial();
         editor::CommandBus bus;
         editor::registerCoreSceneCommands(bus, sc, nullptr, &meshes);
-        editor::registerCanonicalFrameAiCommands(bus, sc, &meshes, nullptr);
 
         const EntityId spId = bus.dispatch("scene.create", {{"type", std::string("splinePatch")}, {"name", std::string("PhysPatch")}}).affectedEntity;
         sc.evaluateHierarchy(jobs);
@@ -12795,7 +12779,7 @@ static void testWave6Cat15To17Parity(JobSystem& jobs,
         editor::registerCoreSceneCommands(bus, sc, &clip, &meshes);
 
         // Navigated camera & playhead preserved across unrelated Undo/Redo + anim re-eval at playhead!
-        const EntityId camId = bus.dispatch("scene.createCamera").affectedEntity;
+        const EntityId camId = editor::createCamera(sc, Mat4d::translation({0.0, 2.5, 6.0})).affectedEntity;
         const EntityId boxId = bus.dispatch("scene.create", {{"type", std::string("cube")}, {"name", std::string("HistBox")}}).affectedEntity;
         sc.evaluateHierarchy(jobs);
 
@@ -12895,7 +12879,6 @@ static void testWave6Cat15To17Parity(JobSystem& jobs,
         sc.setCanonicalMeshesRef(&meshes);
         editor::CommandBus bus;
         editor::registerCoreSceneCommands(bus, sc, nullptr, &meshes);
-        editor::registerCanonicalFrameAiCommands(bus, sc, &meshes, nullptr);
 
         // 1 Mi UTF-16 cap constant
         size_t docLimit = SceneDocStore::kMaxUtf16CodeUnits;
@@ -14839,7 +14822,7 @@ static void testSharedPwaCore(JobSystem& jobs) {
         }
 
         // Point light vs Infinite light, StockAsset car/human, and Plugin opaque object type
-        const auto ptRes  = bus.dispatch("scene.createLight", {{"point", true}});
+        const auto ptRes  = editor::createLight(sc, true);
         const auto infRes = bus.dispatch("scene.create", {{"type", std::string("infinite")}});
         CHECK(ptRes.ok && infRes.ok &&
               editor::canonicalObjectType(sc, ptRes.affectedEntity) == "point" &&
@@ -15254,13 +15237,13 @@ static void testSharedPwaCore(JobSystem& jobs) {
             SceneStore hwSc;
             editor::CommandBus hwBus;
             editor::registerCoreSceneCommands(hwBus, hwSc);
-            const auto rNut = hwBus.dispatch("param.createSolid", {{"type", std::string("nut")}});
-            const auto rWsh = hwBus.dispatch("param.createSolid", {{"type", std::string("washer")}});
-            const auto rBlt = hwBus.dispatch("param.createSolid", {{"type", std::string("bolt")}});
+            const auto rNut = hwBus.dispatch("scene.create", {{"type", std::string("nut")}});
+            const auto rWsh = hwBus.dispatch("scene.create", {{"type", std::string("washer")}});
+            const auto rBlt = hwBus.dispatch("scene.create", {{"type", std::string("bolt")}});
             CHECK(rNut.ok && hwSc.names()[hwSc.toDense(rNut.affectedEntity)] == "regular M6" &&
                   rWsh.ok && hwSc.names()[hwSc.toDense(rWsh.affectedEntity)] == "DIN 125 M6" &&
                   rBlt.ok && hwSc.names()[hwSc.toDense(rBlt.affectedEntity)] == "DIN 912 M6*20",
-                  "param.createSolid hardware auto-names match HTML defaults");
+                  "Hardware auto-names match HTML defaults");
 
             // Close zoom (<10 mm) -> beginOrbitDrag -> updateOrbitDrag(0, 0) must produce zero camera jump!
             ViewportCamera closeCam(ViewKind::Perspective);

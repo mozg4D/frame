@@ -223,7 +223,7 @@ public:
                     f32 visibleSurfaceDepth = -1.0f,
                     bool checkSnapOcclusion = true);
 
-    void endDrag(SceneStore& scene, CommandBus& bus);
+    void endDrag(SceneStore& scene);
     void cancelDrag(SceneStore& scene);
 
     void buildDrawList(const SceneStore& scene,

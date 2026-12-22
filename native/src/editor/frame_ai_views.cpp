@@ -14,108 +14,6 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
     // 9. View & Render (12 canonical tools — exact Web schemas; GPU overrides in main.cpp)
     // =========================================================================
     bus.registerCommand(
-        {"view.edgeAngles", "Report dihedral edge angle distribution or configure Curvature/Retopology visualization",
-         {{"id", ArgType::EntityId, false}, {"enabled", ArgType::Bool, false}, {"mode", ArgType::String, false},
-          {"smooth", ArgType::Double, false}, {"retopology", ArgType::Bool, false}, {"angle", ArgType::Double, false},
-          {"deviation", ArgType::Double, false}, {"add", ArgType::Bool, false}, {"tag", ArgType::String, false},
-          {"selection", ArgType::Bool, false}, {"faces", ArgType::Any, false}}},
-        [&scene, meshes, resolveEntity, readDouble](const CommandArgs& args) -> CommandResult {
-            const EntityId id = resolveEntity(args, "id");
-            if (!id.isValid() || !scene.isAlive(id) || !meshes) return {false, "Mesh not available"};
-            const u32 mi = scene.meshIndices()[scene.toDense(id)];
-            if (mi >= meshes->size()) return {false, "Entity has no polygon mesh"};
-
-            // Validate configuration parameters BEFORE mutating!
-            const bool hasConfig = args.contains("enabled") || args.contains("mode") || args.contains("smooth") ||
-                                   args.contains("retopology") || args.contains("angle") || args.contains("deviation") ||
-                                   args.contains("add");
-            if (args.contains("smooth")) {
-                const f64 sm = readDouble(args, "smooth", -1.0);
-                if (!std::isfinite(sm) || sm < 0.0) return {false, "smooth radius must be finite and non-negative"};
-            }
-            if (args.contains("angle")) {
-                const f64 an = readDouble(args, "angle", -1.0);
-                if (!std::isfinite(an) || an <= 0.0 || an > 180.0) return {false, "angle must be in (0, 180]"};
-            }
-            if (args.contains("deviation")) {
-                const f64 dv = readDouble(args, "deviation", -1.0);
-                if (!std::isfinite(dv) || dv < 0.0) return {false, "deviation must be non-negative"};
-            }
-            if (const auto* m = CommandBus::getArg<std::string>(args, "mode")) {
-                const std::string lm = toLowerCopy(*m);
-                if (lm != "bend" && lm != "gaussian") return {false, "Invalid curvature mode: " + *m};
-            }
-
-            if (hasConfig) {
-                const Guid128 g = scene.guids()[scene.toDense(id)];
-                std::optional<std::vector<CurvatureTag>> beforeTags;
-                if (const auto* cts = scene.curvatureTags(id)) beforeTags = *cts;
-                const bool wantEnabled = CommandBus::getArg<bool>(args, "enabled") ? *CommandBus::getArg<bool>(args, "enabled") : true;
-                const bool wantAdd = CommandBus::getArg<bool>(args, "add") ? *CommandBus::getArg<bool>(args, "add") : false;
-                if (!wantEnabled && !wantAdd) {
-                    scene.removeCurvatureTag(id);
-                } else {
-                    CurvatureTag& ct = wantAdd ? scene.addCurvatureTag(id, CurvatureTag{}) : scene.ensureCurvatureTag(id);
-                    if (const auto* m = CommandBus::getArg<std::string>(args, "mode")) {
-                        ct.mode = (toLowerCopy(*m) == "gaussian") ? CurvatureMode::Gaussian : CurvatureMode::Bend;
-                    }
-                    if (args.contains("smooth")) ct.smooth = readDouble(args, "smooth", 0.0) * 0.001;
-                    if (const auto* ret = CommandBus::getArg<bool>(args, "retopology")) ct.retopology = *ret;
-                    if (args.contains("angle")) ct.angleDeg = std::clamp(readDouble(args, "angle", 10.0), 1.0, 60.0);
-                    if (args.contains("deviation")) ct.deviation = readDouble(args, "deviation", 0.0) * 0.001;
-                    scene.markCadDirty();
-                }
-                std::optional<std::vector<CurvatureTag>> afterTags;
-                if (const auto* cts = scene.curvatureTags(id)) afterTags = *cts;
-                HistoryEntry he{};
-                he.label = "Configure Edge Angles";
-                HistoryCustomOp op{};
-                op.approxBytes = 512u;
-                auto restore = [&scene, g](const std::optional<std::vector<CurvatureTag>>& tags) {
-                    const EntityId eid = scene.findByGuid(g);
-                    if (!eid.isValid() || !scene.isAlive(eid)) return;
-                    scene.removeCurvatureTag(eid);
-                    if (tags) {
-                        for (const auto& t : *tags) scene.addCurvatureTag(eid, t);
-                    }
-                    scene.markCadDirty();
-                };
-                op.undoFn = [restore, bt = std::move(beforeTags)]() { restore(bt); };
-                op.redoFn = [restore, at = std::move(afterTags)]() { restore(at); };
-                he.ops.push_back(std::move(op));
-                scene.commitHistory(std::move(he));
-            }
-
-            const CanonicalMesh& cm = (*meshes)[mi];
-            const auto topo = mesh_edit::LogicalMeshTopology::build(cm);
-            const size_t tc = cm.indices.size() / 3u;
-            std::vector<Vec3f> faceN(tc, {0, 1, 0});
-            for (size_t t = 0; t < tc; ++t) {
-                const Vec3f& a = cm.positions[cm.indices[t * 3 + 0]];
-                const Vec3f& b = cm.positions[cm.indices[t * 3 + 1]];
-                const Vec3f& c = cm.positions[cm.indices[t * 3 + 2]];
-                const Vec3f n = cross(b - a, c - a);
-                const f32 len = length(n);
-                if (len > 1e-12f) faceN[t] = n * (1.0f / len);
-            }
-            u32 hardEdges = 0, softEdges = 0, boundary = 0;
-            f64 maxDeg = 0.0;
-            for (const auto& inc : topo.edgeIncidentTris) {
-                if (inc.size() < 2u) { ++boundary; continue; }
-                const f64 d = std::clamp(static_cast<f64>(dot(faceN[inc[0]], faceN[inc[1]])), -1.0, 1.0);
-                const f64 deg = std::acos(d) * (180.0 / kPiD);
-                maxDeg = std::max(maxDeg, deg);
-                if (deg > static_cast<f64>(cm.creaseAngleDeg)) ++hardEdges;
-                else ++softEdges;
-            }
-            std::ostringstream oss;
-            oss << "{\"creaseAngleDeg\":" << cm.creaseAngleDeg << ",\"hardEdges\":" << hardEdges
-                << ",\"softEdges\":" << softEdges << ",\"boundaryEdges\":" << boundary
-                << ",\"maxDihedralDeg\":" << maxDeg << "}";
-            return {true, oss.str(), id};
-        });
-
-    bus.registerCommand(
         {"view.pick", "Ray-pick viewport pixel coordinates",
          {{"x", ArgType::Double, true}, {"y", ArgType::Double, true}}},
         [&scene, meshes, state, readDouble](const CommandArgs& args) -> CommandResult {
@@ -1478,11 +1376,11 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
     bus.registerCommand(
         {"diagnostics.frame", "Report live scene/frame counters, history memory, and Floating Origin",
          {{"frames", ArgType::Int, false}}},
-        [&bus](const CommandArgs& args) -> CommandResult {
+        [&scene](const CommandArgs& args) -> CommandResult {
             const auto* nFramesP = CommandBus::getArg<i64>(args, "frames");
             const i64 nFrames = nFramesP ? std::clamp<i64>(*nFramesP, 1, 64) : 1;
             static u64 sCpuFrameSeq = 1u;
-            CommandResult r = bus.dispatch("diagnostics.scene", {});
+            CommandResult r = sceneDiagnostics(scene);
             if (!r.ok || r.message.empty() || r.message.back() != '}') return r;
             std::ostringstream oss;
             oss << r.message.substr(0, r.message.size() - 1u) << ",\"frames\":[";

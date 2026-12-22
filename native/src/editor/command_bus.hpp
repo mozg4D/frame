@@ -5,6 +5,7 @@
 #include "scene/material.hpp"
 #include "scene/scene_store.hpp"
 
+#include <filesystem>
 #include <functional>
 #include <optional>
 #include <string>
@@ -123,6 +124,8 @@ struct HostViewportAccessor {
     std::function<bool(bool& outOpen, std::string& outMode, std::vector<u32>& outAxes, u32& outChannels, u32& outSamples, u32& outTriangles)> getCurvesState;
     std::function<std::string()>                                      getEditMode;
     std::function<void(const std::string&)>                           setEditMode;
+    std::vector<std::filesystem::path> stockSearchRoots{};
+    std::function<u32(CanonicalMesh&&)> addStockMesh{};
 };
 
 // Creation commands restore their before/after selection in the same history
@@ -137,8 +140,9 @@ EntityId createSelectedEntityWithUndo(SceneStore& scene,
                                      const EntityCreateDesc& desc,
                                      const std::string& label);
 
-// Registers core scene, selection, hierarchy, clipboard, generators, transform, material, diagnostics, and Undo/Redo commands on `bus` bound to `scene`,
-// plus all 120 canonical web `window.frameAI` tool registrations (host apps may override GPU/Win32-backed tools afterwards).
+CommandResult sceneDiagnostics(const SceneStore& scene);
+
+// Hosts replace GPU and window implementations under the same canonical names.
 void registerCoreSceneCommands(CommandBus& bus,
                                SceneStore& scene,
                                SceneClipboard* clipboard = nullptr,
@@ -149,7 +153,6 @@ void registerCoreSceneCommands(CommandBus& bus,
 void registerCanonicalFrameAiCommands(CommandBus& bus,
                                       SceneStore& scene,
                                       std::vector<CanonicalMesh>* meshes = nullptr,
-                                      SceneClipboard* clipboard = nullptr,
                                       PluginHost* plugins = nullptr,
                                       HostViewportAccessor viewport = {});
 

@@ -78,6 +78,7 @@ set(FRAME_IO_SOURCES
 
 set(FRAME_EDITOR_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/editor/command_bus.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/editor/scene_creation.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/editor/frame_ai_bridge.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/editor/frame_ai_tools.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/editor/frame_ai_values.cpp"

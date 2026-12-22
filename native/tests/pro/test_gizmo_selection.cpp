@@ -28,6 +28,7 @@
 namespace gizmo_tests {
 using namespace frame;
 using namespace frame::editor;
+using frame::editor::parseFiniteExpression;
 constexpr u32 kWidth = 1000;
 constexpr u32 kHeight = 800;
 constexpr f32 kUiScale = 1.0f;
@@ -581,7 +582,7 @@ void runHitTests(Suite& t) {
             CHECK(hitColoredVertex(draw,plus,scaleXRgb));
             CHECK(!hitColoredVertex(draw,minus,scaleXRgb));
             CHECK(g.hitTest(scene,cam,kWidth,kHeight,1,20,20)==GizmoPart::MoveScreen);
-            if (cancel) g.cancelDrag(scene); else { CommandBus bus; g.endDrag(scene,bus); }
+            if (cancel) g.cancelDrag(scene); else g.endDrag(scene);
             CHECK(!g.isDragging()); CHECK(g.activePart()==GizmoPart::None); CHECK(!g.hasActiveSnapTarget());
             CHECK(scene.undoDepth()==0);
             g.buildDrawList(scene,cam,kWidth,kHeight,1,draw);
@@ -1164,23 +1165,11 @@ void runComponentTests(Suite& t) {
 // END COMPONENT TESTS
 
 // BEGIN OBJECT TESTS
-// Adapter for the one public command emitted by endDrag. The real SceneStore
-// history executes both Undo and Redo; no gizmo or scene operation is mocked.
+// Count the real scene history entries produced by a finished gesture.
 int objectFinish(TransformGizmo& gizmo, SceneStore& scene) {
-    CommandBus bus;
-    int dispatches = 0;
-    CommandSchema schema{"transform.commitDelta", "Commit the authored gesture delta", {}};
-    auto& parameter=schema.params.emplace_back();
-    parameter.name="delta";
-    parameter.type=ArgType::TransformDelta;
-    bus.registerCommand(std::move(schema), [&](const auto& args) {
-        ++dispatches;
-        auto delta = std::get<TransformDeltaEntry>(args.at("delta"));
-        scene.commitTransformDelta(std::move(delta));
-        return CommandResult{};
-    });
-    gizmo.endDrag(scene, bus);
-    return dispatches;
+    const auto before = scene.undoDepth();
+    gizmo.endDrag(scene);
+    return static_cast<int>(scene.undoDepth()) - static_cast<int>(before);
 }
 
 Vec3d objectPoint(const Mat4d& a, Vec3d p) {
@@ -1487,7 +1476,7 @@ void runObjectTests(Suite& t) {
             CHECK(f.scene.undoDepth()==0);CHECK(f.scene.redoDepth()==0);objectCheckRestored(f);
             CHECK(!f.scene.findByGuid(copyGuid).isValid());
         } else {
-            const auto final=localOf(f.scene,copy);CHECK(objectFinish(g,f.scene)==0);CHECK(f.scene.undoDepth()==1);
+            const auto final=localOf(f.scene,copy);CHECK(objectFinish(g,f.scene)==1);CHECK(f.scene.undoDepth()==1);
             REQUIRE(f.scene.undo());evaluate(f.scene);CHECK(f.scene.count()==oldCount);CHECK(!f.scene.findByGuid(copyGuid).isValid());
             REQUIRE(f.scene.redo());evaluate(f.scene);const auto restored=f.scene.findByGuid(copyGuid);REQUIRE(restored.isValid());
             CHECK(f.scene.count()==oldCount+3);CHECK(matrixExact(localOf(f.scene,restored),final));CHECK(f.scene.childrenOf(restored).size()==1);

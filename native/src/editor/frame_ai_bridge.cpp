@@ -1001,8 +1001,7 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
                 if (!tn) tn = listArr.aVal[i].find("name");
                 if (tn && tn->kind == JsonVal::Kind::String) {
                     const std::string& nm = tn->sVal;
-                    if (nm == "scene.new" || nm == "scene.open" || nm == "edit.history" ||
-                        nm == "history.undo" || nm == "history.redo" || nm == "history.clear") {
+                    if (nm == "scene.new" || nm == "scene.open" || nm == "edit.history") {
                         return "{\"ok\":false,\"message\":" + jsonEscape("Command is not allowed inside an atomic batch: " + nm) + ",\"results\":[]}";
                     }
                 }

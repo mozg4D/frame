@@ -14,11 +14,12 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
     bus.registerCommand(
         {"animation.capture", "Capture PSR keyframes for entity at current frame",
          {{"id", ArgType::EntityId, false}, {"vertices", ArgType::Any, false}}},
-        [&bus, resolveEntity](const CommandArgs& args) -> CommandResult {
-            CommandArgs a;
+        [&scene, resolveEntity](const CommandArgs& args) -> CommandResult {
             const EntityId id = resolveEntity(args, "id");
-            if (id.isValid()) a["entity"] = id;
-            return bus.dispatch("anim.setKey", a);
+            if (!scene.isAlive(id)) return {false, "Select an entity to keyframe"};
+            const f64 frame = scene.animation().timeline().currentFrame;
+            if (!scene.animation().setEntityPsrKeysWithUndo(scene, id, frame)) return {false, "Failed to set keyframe"};
+            return {true, "Keyframed @" + std::to_string(static_cast<int>(std::lround(frame))), id};
         });
 
     bus.registerCommand(

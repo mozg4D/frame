@@ -2,6 +2,13 @@
 
 ## December 22, 2026
 
+- **Canonical frameAI registry and MCP dispatch (`2026 22 dec 13:30`):**
+  - Removed 114 native-only command registrations and the MCP exclusion list. Native discovery, `app.describe`, schema lookup, direct calls and batch preflight use the same registry. Scripts using retired names must switch to the commands returned by `listTools`.
+  - The desktop editor and `scene.create` share creation transactions in `native/src/editor/scene_creation.cpp`. Gizmo gestures, coordinate edits, file actions and history use editor operations or canonical commands directly.
+  - `tests/runtime-pair.mjs` compares all native tool names with the live browser registry and verifies that retired calls fail before a batch can change the scene or its history.
+  - Verified 153 matching names on WebGPU and DX12 (RTX 3060), 439 shared desktop cases and bidirectional HASH interop. The portable bridge and desktop pipe each rejected all 114 retired names through six request forms with no scene or history changes. The hub forwarded direct and batched calls to a test WebSocket adapter backed by the desktop pipe.
+  - Standalone CAD matrix case 13 still reports the same nine edge-flag, Bridge and Slice assertions with both the previous (`85fef4c`) and current editor code.
+
 - **Axis Travel, Belt Pitch-Line Routing, Stock Audit, Atomic `api.batch`, Scene Control Lifecycle & Persistent Patch Surfaces (`2026 22 dec 01:15`, `coreSourceId = a6f1081a058977c5e31a6544031f6a78771544aa09a02698aec8c5da272f492c`, `wasm/frame-core.wasm` `sha256-cpQKzPEFdIDJteOrAvhPmNJyItjoXywWn3+vlLeA1tU=`):**
   - **Shared C++23/WASM Kernels (`native/src/geometry/{clearance_kernel,belt_routing,stock_audit}.{hpp,cpp}`, `native/wasm/{wasm_web_accel_api.cpp,frame_wasm_loader.mjs,CMakeLists.txt}`, `native/src/core_sources.cmake`):**
     - `clearance_kernel`: exact 3D triangle-mesh BVH closest-points (`findClosestMeshes`) and 1-Lipschitz branch-and-bound swept linear-axis clearance & first-contact solver (`solveSweptClearance`) with per-pair `exclude`/`excludePairs` support.

@@ -1,7 +1,7 @@
 #include "viewport_tools.hpp"
 #include "mcp_bridge_client.hpp"
 #include "../mcp_hub/mcp_json.hpp"
-#include "../mcp_hub/mcp_legacy_filter.hpp"
+#include "editor/scene_creation.hpp"
 
 FRAME_EXPORT_DX12_AGILITY_SDK()
 
@@ -481,6 +481,28 @@ int main(int argc, char** argv) {
     // Component Modeling Mode state (Object / Vertex / Edge / Polygon) + Interactive Spline Editing
     mesh_edit::EditMode            editMode        = mesh_edit::EditMode::Object;
 
+    bool                           gpuMeshesDirty  = false;
+    auto stockExtraSearchRoots = [&]() -> std::vector<std::filesystem::path> {
+        std::vector<std::filesystem::path> roots;
+        if (!exeDir.empty()) {
+            roots.push_back(exeDir);
+            roots.push_back(exeDir / ".." / ".." / "..");
+        }
+        if (!embeddedAssetsDir.empty()) roots.push_back(embeddedAssetsDir);
+        return roots;
+    };
+
+    auto applyObjectSelection = [&scene](std::span<const EntityId> ids, std::string_view mode) {
+        if (mode == "replace") {
+            scene.setSelection(ids);
+            return;
+        }
+        for (EntityId id : ids) {
+            if (!scene.isAlive(id)) continue;
+            if (mode == "toggle") scene.toggleSelected(id);
+            else scene.setSelected(id, mode == "add");
+        }
+    };
     editor::HostViewportAccessor hostViewport{
         [&](ViewportCamera& outCam, u32& outW, u32& outH) -> bool {
             outCam = panes[activePaneIdx].cam;
@@ -516,6 +538,11 @@ int main(int argc, char** argv) {
             else                     editMode = mesh_edit::EditMode::Object;
         }
     };
+    hostViewport.stockSearchRoots = stockExtraSearchRoots();
+    hostViewport.addStockMesh = [&](CanonicalMesh&& mesh) {
+        gpuMeshesDirty = true;
+        return assets.addMesh(std::move(mesh));
+    };
     editor::registerCoreSceneCommands(cmdBus, scene, &clipboard, &assets.canonical, &pluginHost, std::move(hostViewport));
 
     CameraPoseSnapshot prePanPose{};
@@ -527,7 +554,6 @@ int main(int argc, char** argv) {
     mesh_edit::LogicalMeshTopology compTopo{};
     u32                            compTopoMeshIdx = kInvalidU32;
     bool                           compTopoDirty   = true;
-    bool                           gpuMeshesDirty  = false;
     bool                           dxrBlasDirty    = false;
 
     spline_edit::SplineSelection   splineSel{};
@@ -1380,7 +1406,7 @@ int main(int argc, char** argv) {
         d.colorRgba8  = packRgba8(128, 128, 128, 255);
         const EntityId eid = scene.createEntityWithUndo(d, "Create " + assets.canonical[mIdx].name);
         scene.evaluateHierarchy(jobs);
-        cmdBus.dispatch("scene.selectMany", {{"entities", std::vector<EntityId>{eid}}, {"mode", std::string("replace")}});
+        scene.selectSingle(eid);
         editorUi.scrollToSelected(scene);
         statusBanner = "Created " + d.name;
     };
@@ -1480,6 +1506,7 @@ int main(int argc, char** argv) {
         }
     };
 
+    std::function<editor::CommandResult(EntityId)> performMakeEditableTarget;
     auto performConnectOrMakeEditable = [&]() {
         const EntityId sel = scene.selectedEntity();
         if (!sel.isValid() || !scene.isAlive(sel)) return;
@@ -1606,7 +1633,7 @@ int main(int argc, char** argv) {
                 k == EntityKind::ParamSolid || k == EntityKind::ParamSpline || k == EntityKind::Plant ||
                 k == EntityKind::StockAsset ||
                 (k == EntityKind::Spline && scene.meshIndices()[scene.toDense(sel)] != kInvalidU32)) {
-                auto r = cmdBus.dispatch("scene.makeEditable", {{"entity", sel}});
+                auto r = performMakeEditableTarget(sel);
                 while (assets.meshlets.size() < assets.canonical.size()) {
                     const u32 idx = static_cast<u32>(assets.meshlets.size());
                     assets.spheres.push_back(assets.canonical[idx].sphere);
@@ -3196,73 +3223,10 @@ int main(int argc, char** argv) {
         }
     };
 
-    auto stockExtraSearchRoots = [&]() -> std::vector<std::filesystem::path> {
-        std::vector<std::filesystem::path> roots;
-        if (!exeDir.empty()) {
-            roots.push_back(exeDir);
-            roots.push_back(exeDir / ".." / ".." / "..");
-        }
-        if (!embeddedAssetsDir.empty()) roots.push_back(embeddedAssetsDir);
-        return roots;
-    };
-
-    auto spawnStockAsset = [&](const std::string& kind, const std::string& optPreset = "", const std::string& optPose = "", const std::string& optName = "") {
-        StockAssetParams sap{};
-        sap.kind = (kind == "human") ? "human" : "car";
-        if (sap.kind == "human") {
-            // Canonical HTML default: type='man', pose='stand' (models/human-male-1-standing.hash)
-            sap.preset = (optPreset == "woman" || optPreset == "female") ? "woman" : "man";
-            sap.pose   = (optPose == "sit" || optPose == "sitting") ? "sit"
-                       : ((optPose == "walk" || optPose == "walking") ? "walk" : "stand");
-        } else {
-            sap.preset = optPreset.empty() ? "blue" : optPreset;
-            sap.pose   = "stand";
-        }
-        const auto extraRoots = stockExtraSearchRoots();
-        hash::LoadedStockAsset loaded{};
-        std::string err;
-        if (!hash::loadStockAssetCombinedMesh(sap, scene, loaded, &err, 0.001, &extraRoots)) {
-            statusBanner = err.empty() ? ("Stock asset not found: " + hash::resolveStockAssetRelPath(sap)) : err;
-            return;
-        }
-
-        const std::string displayName = !optName.empty() ? optName : ((sap.kind == "human") ? "Human" : "Car");
-        loaded.mesh.name        = displayName;
-        sap.librarySlots        = std::move(loaded.librarySlots);
-        sap.hasAuthoredCarPaint = loaded.hasAuthoredCarPaint;
-        sap.authoredPaintHsl    = loaded.authoredPaintHsl;
-        sap.hasAuthoredCarSeams = loaded.hasAuthoredCarSeams;
-        sap.authoredSeamsHsl    = loaded.authoredSeamsHsl;
-        const std::string desiredPreset = sap.preset;
-
-        const u32 mIdx = assets.addMesh(std::move(loaded.mesh));
-        gpuMeshesDirty = true;
-
-        EntityCreateDesc sd{};
-        sd.name             = displayName;
-        sd.kind             = EntityKind::StockAsset;
-        sd.meshIndex        = mIdx;
-        sd.localSphere      = assets.canonical[mIdx].sphere;
-        sd.materialId       = loaded.baseMaterialId;
-        sd.stockAssetParams = std::move(sap);
-        sd.flags            = kEntityVisible | kEntityEnabled;
-        const EntityId rootId = scene.createEntity(sd);
-        if (!loaded.materialTags.empty()) {
-            scene.setMaterialTags(rootId, std::move(loaded.materialTags));
-        }
-        if (kind != "human" && desiredPreset != "blue") {
-            scene.applyStockCarColorPreset(rootId, desiredPreset, false);
-        }
-        scene.evaluateHierarchy(jobs);
-        scene.selectSingle(rootId);
-        {
-            HistoryEntry he{};
-            he.label = "Add Stock " + displayName;
-            he.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(rootId)});
-            scene.commitHistory(std::move(he));
-        }
-        statusBanner = "Added Stock " + displayName;
-        editorUi.scrollToSelected(scene);
+    auto spawnStockAsset = [&](const std::string& kind) {
+        const auto result = cmdBus.dispatch("scene.create", {{"type", kind}});
+        statusBanner = result.ok ? "Added Stock " + scene.names()[scene.toDense(result.affectedEntity)] : result.message;
+        if (result.ok) editorUi.scrollToSelected(scene);
     };
 
     auto reloadStockAsset = [&](EntityId stockId) {
@@ -4014,126 +3978,6 @@ int main(int argc, char** argv) {
         return isRnd ? render::ShadingMode::RenderIsoparms : (isOff ? render::ShadingMode::IsoparmsOnly : render::ShadingMode::SolidIsoparms);
     };
 
-    // Register host commands on CommandBus (accessible to UI, hotkeys, plugins & AI!)
-    cmdBus.registerCommand({"file.new", "Clear scene and start a new document", {}},
-        [&](const editor::CommandArgs&) -> editor::CommandResult { clearToNewScene(); return {true, statusBanner}; });
-    cmdBus.registerCommand({"file.open", "Open .hash, .glb, .obj or .stl scene", {{"path", editor::ArgType::String, true}}},
-        [&](const editor::CommandArgs& args) -> editor::CommandResult {
-            const auto& p = *editor::CommandBus::getArg<std::string>(args, "path");
-            return {loadSceneFile(std::filesystem::path(p), false), statusBanner};
-        });
-    cmdBus.registerCommand({"file.openHash", "Open a Frame binary .hash scene", {{"path", editor::ArgType::String, true}}},
-        [&](const editor::CommandArgs& args) -> editor::CommandResult {
-            const auto& p = *editor::CommandBus::getArg<std::string>(args, "path");
-            return {loadSceneFile(std::filesystem::path(p), false), statusBanner};
-        });
-    cmdBus.registerCommand({"file.merge", "Merge .hash, .glb, .obj or .stl into current scene", {{"path", editor::ArgType::String, true}}},
-        [&](const editor::CommandArgs& args) -> editor::CommandResult {
-            const auto& p = *editor::CommandBus::getArg<std::string>(args, "path");
-            return {loadSceneFile(std::filesystem::path(p), true), statusBanner};
-        });
-    cmdBus.registerCommand({"file.saveHash", "Save current scene to binary .hash", {{"path", editor::ArgType::String, true}}},
-        [&](const editor::CommandArgs& args) -> editor::CommandResult {
-            const auto& p = *editor::CommandBus::getArg<std::string>(args, "path");
-            return {exportSceneFile(std::filesystem::path(p)), statusBanner};
-        });
-    cmdBus.registerCommand({"file.export", "Export scene to .hash, .glb, .obj, .stl or .png", {{"path", editor::ArgType::String, true}}},
-        [&](const editor::CommandArgs& args) -> editor::CommandResult {
-            const auto& p = *editor::CommandBus::getArg<std::string>(args, "path");
-            return {exportSceneFile(std::filesystem::path(p)), statusBanner};
-        });
-    cmdBus.registerCommand({"scene.createPrimitive", "Create an authored primitive or SplinePatch", {{"kind", editor::ArgType::String, true}}},
-        [&](const editor::CommandArgs& args) -> editor::CommandResult {
-            spawnPrimitive(*editor::CommandBus::getArg<std::string>(args, "kind"));
-            return {true, statusBanner, scene.selectedEntity()};
-        });
-    cmdBus.registerCommand({"view.frameSelection", "Frame active viewport camera around selection or scene", {}},
-        [&](const editor::CommandArgs&) -> editor::CommandResult {
-            frameSelectionOrScene(scene, panes[activePaneIdx].cam);
-            return {true, "Camera framed"};
-        });
-    cmdBus.registerCommand({"view.setQuad", "Enable or disable 4-pane Quad-View", {{"enabled", editor::ArgType::Bool, true}}},
-        [&](const editor::CommandArgs& args) -> editor::CommandResult {
-            quadView = *editor::CommandBus::getArg<bool>(args, "enabled");
-            return {true, quadView ? "Quad-View enabled" : "Single-View enabled"};
-        });
-    cmdBus.registerCommand({"modeling.extrude", "Extrude selected polygon faces or edges", {}},
-        [&](const editor::CommandArgs&) -> editor::CommandResult { performComponentExtrude(); return {true, statusBanner}; });
-    cmdBus.registerCommand({"modeling.connect", "Connect selected meshes or bake selected generator", {}},
-        [&](const editor::CommandArgs&) -> editor::CommandResult { performConnectOrMakeEditable(); return {true, statusBanner}; });
-    cmdBus.registerCommand({"modeling.retopologize", "Curvature-guided QEM retopology on selected mesh (1 Undo)", {}},
-        [&](const editor::CommandArgs&) -> editor::CommandResult { performMeshRetopo(false); return {true, statusBanner}; });
-    cmdBus.registerCommand({"modeling.isotropicRemesh", "Isotropic BVH-reprojected remeshing on selected mesh (1 Undo)", {}},
-        [&](const editor::CommandArgs&) -> editor::CommandResult { performMeshRetopo(true); return {true, statusBanner}; });
-    cmdBus.registerCommand({"modeling.subdivide", "Loop 1-to-4 subdivision on selected mesh (1 Undo)", {}},
-        [&](const editor::CommandArgs&) -> editor::CommandResult { performMeshSubdivide(); return {true, statusBanner}; });
-    cmdBus.registerCommand({"modeling.smooth", "Volume-preserving Taubin smooth on selected mesh (1 Undo)", {}},
-        [&](const editor::CommandArgs&) -> editor::CommandResult { performMeshTaubinSmooth(); return {true, statusBanner}; });
-    cmdBus.registerCommand({"modeling.slicePlane", "Plane slice with watertight cross-section cap on selected mesh (1 Undo)", {}},
-        [&](const editor::CommandArgs&) -> editor::CommandResult { performMeshSlicePlane(); return {true, statusBanner}; });
-    cmdBus.registerCommand({"uv.unwrapSmart", "Angle-based Smart UV Unwrap & shelf packing into [0,1]^2 (1 Undo)", {}},
-        [&](const editor::CommandArgs&) -> editor::CommandResult { performUvProjection(uv_tools::UvProjectionKind::SmartUnwrap); return {true, statusBanner}; });
-    cmdBus.registerCommand({"uv.project", "Apply UV projection (0=Smart,1=Box,5=Planar,6=Cyl,7=Sph) in 1 Undo",
-                            {{"kind", editor::ArgType::UInt32, true}}},
-        [&](const editor::CommandArgs& args) -> editor::CommandResult {
-            const u32 k = std::min(*editor::CommandBus::getArg<u32>(args, "kind"), 7u);
-            performUvProjection(static_cast<uv_tools::UvProjectionKind>(k));
-            return {true, statusBanner};
-        });
-    cmdBus.registerCommand({"modeling.closeHole", "Close boundary hole containing selected edge", {}},
-        [&](const editor::CommandArgs&) -> editor::CommandResult { performMeshCloseHole(); return {true, statusBanner}; });
-    cmdBus.registerCommand({"modeling.bridge", "Bridge two selected boundary edges with a quad", {}},
-        [&](const editor::CommandArgs&) -> editor::CommandResult { performMeshBridge(); return {true, statusBanner}; });
-    cmdBus.registerCommand({"modeling.selectLoop", "Select continuous edge loop from selected edge", {}},
-        [&](const editor::CommandArgs&) -> editor::CommandResult { performMeshSelectLoop(); return {true, statusBanner}; });
-    cmdBus.registerCommand({"modeling.selectIsland", "Select edge-connected polygon island", {}},
-        [&](const editor::CommandArgs&) -> editor::CommandResult { performMeshSelectIsland(); return {true, statusBanner}; });
-    cmdBus.registerCommand({"modeling.paintFaces", "Assign active material to selected polygon faces via K.faces", {}},
-        [&](const editor::CommandArgs&) -> editor::CommandResult { performMeshAssignFaceMaterial(); return {true, statusBanner}; });
-    cmdBus.registerCommand({"spline.outlineSelected", "Offset selected spline segments with optional connecting ring", {}},
-        [&](const editor::CommandArgs&) -> editor::CommandResult { performSplineOutline(); return {true, statusBanner}; });
-    cmdBus.registerCommand({"spline.bevel", "Bevel selected spline corners into smooth Bezier fillets", {}},
-        [&](const editor::CommandArgs&) -> editor::CommandResult { performSplineBevel(); return {true, statusBanner}; });
-    cmdBus.registerCommand({"spline.toggleBorder", "Toggle SplinePatch border constraint on selected spline segments", {}},
-        [&](const editor::CommandArgs&) -> editor::CommandResult { performSplineToggleBorder(); return {true, statusBanner}; });
-    cmdBus.registerCommand({"spline.equalHandles", "Equalize opposite Bezier handle directions and lengths", {}},
-        [&](const editor::CommandArgs&) -> editor::CommandResult { performSplineHandlesMode(true); return {true, statusBanner}; });
-    cmdBus.registerCommand({"spline.hardHandles", "Convert selected spline vertices to hard corners", {}},
-        [&](const editor::CommandArgs&) -> editor::CommandResult { performSplineHandlesMode(false); return {true, statusBanner}; });
-    cmdBus.registerCommand({"morph.addTag", "Attach MorphTag and capture rest pose on selected mesh or spline", {}},
-        [&](const editor::CommandArgs&) -> editor::CommandResult { performMorphAddTag(); return {true, statusBanner}; });
-    cmdBus.registerCommand({"morph.capturePose", "Capture current deformed geometry as a new MorphTag pose", {}},
-        [&](const editor::CommandArgs&) -> editor::CommandResult { performMorphCapturePose(); return {true, statusBanner}; });
-    cmdBus.registerCommand({"stock.create", "Load stock library asset (car/human) into scene",
-        {{"type", editor::ArgType::String, false}, {"kind", editor::ArgType::String, false},
-         {"name", editor::ArgType::String, false}, {"preset", editor::ArgType::String, false},
-         {"pose", editor::ArgType::String, false}}},
-        [&](const editor::CommandArgs& args) -> editor::CommandResult {
-            std::string k;
-            if (const auto* t = editor::CommandBus::getArg<std::string>(args, "type"); t && !t->empty()) k = *t;
-            else if (const auto* ka = editor::CommandBus::getArg<std::string>(args, "kind"); ka && !ka->empty()) k = *ka;
-            if (k != "car" && k != "human") return {false, "Unknown stock asset type (expected car|human): " + k};
-            const std::string pr = editor::CommandBus::getArg<std::string>(args, "preset") ? *editor::CommandBus::getArg<std::string>(args, "preset") : "";
-            const std::string po = editor::CommandBus::getArg<std::string>(args, "pose") ? *editor::CommandBus::getArg<std::string>(args, "pose") : "";
-            const std::string nm = editor::CommandBus::getArg<std::string>(args, "name") ? *editor::CommandBus::getArg<std::string>(args, "name") : "";
-            spawnStockAsset(k, pr, po, nm);
-            return {scene.selectedEntity().isValid(), statusBanner, scene.selectedEntity()};
-        });
-    cmdBus.registerCommand({"io.export", "Export scene to any supported format (.hash/.stl/.obj/.glb/.gltf/.ply/.vtk/.3mf/.step/.svg/.dxf/.html/.exe)",
-        {{"path", editor::ArgType::String, true}}},
-        [&](const editor::CommandArgs& args) -> editor::CommandResult {
-            const std::filesystem::path p = pathFromUtf8(*editor::CommandBus::getArg<std::string>(args, "path"));
-            const bool ok = exportSceneFile(p);
-            return {ok, statusBanner};
-        });
-    cmdBus.registerCommand({"io.import", "Open or merge any supported 3D/CAD/vector file into scene",
-        {{"path", editor::ArgType::String, true}, {"merge", editor::ArgType::Bool, false}}},
-        [&](const editor::CommandArgs& args) -> editor::CommandResult {
-            const std::filesystem::path p = pathFromUtf8(*editor::CommandBus::getArg<std::string>(args, "path"));
-            const bool m = editor::CommandBus::getArg<bool>(args, "merge") ? *editor::CommandBus::getArg<bool>(args, "merge") : false;
-            const bool ok = loadSceneFile(p, m);
-            return {ok, statusBanner};
-        });
     // Live GUI/DX12 host overrides for canonical web window.frameAI tools (exact Web canonical schemas!)
     cmdBus.registerCommand({"scene.new", "Clear scene to an empty document", {}},
         [&](const editor::CommandArgs&) -> editor::CommandResult { clearToNewScene(); return {true, statusBanner}; });
@@ -4326,7 +4170,7 @@ int main(int argc, char** argv) {
             msg += "]}";
             return {true, msg};
         });
-    auto performMakeEditableTarget = [&](EntityId target) -> editor::CommandResult {
+    performMakeEditableTarget = [&](EntityId target) -> editor::CommandResult {
         if (!target.isValid() || !scene.isAlive(target)) return {false, "No entity selected"};
         const u32 slot = scene.toDense(target);
         if (auto* qt = scene.quadPatchTag(target)) {
@@ -4447,13 +4291,6 @@ int main(int argc, char** argv) {
         gpuMeshesDirty = true;
         return {true, "Baked " + std::to_string(baked.size()) + " entity(s)", baked[0]};
     };
-    cmdBus.registerCommand({"scene.makeEditable", "Bake selected generator or recursively localize external FileInstance (one Undo)",
-        {{"entity", editor::ArgType::EntityId, false}}},
-        [&](const editor::CommandArgs& args) -> editor::CommandResult {
-            EntityId target = scene.selectedEntity();
-            if (const auto* e = editor::CommandBus::getArg<EntityId>(args, "entity")) target = *e;
-            return performMakeEditableTarget(target);
-        });
     cmdBus.registerCommand({"scene.convert", "Convert generator/parametric object or recursively localize external FileInstance (Make Editable)",
         {{"id", editor::ArgType::EntityId, true}}},
         [&](const editor::CommandArgs& args) -> editor::CommandResult {
@@ -5217,7 +5054,7 @@ int main(int argc, char** argv) {
                               "\"customAttributes\":false,\"fieldSubscriptions\":true,\"frameLifecycle\":true,\"testCopies\":false},"
                               "\"player\":{\"active\":" + std::string(exePlayerMode ? "true" : "false") +
                               ",\"inlineMode\":" + std::string(exePlayerMode ? "true" : "false") +
-                              ",\"export\":\"io.export / scene.export (.exe, .html)\"},"
+                              ",\"export\":\"scene.export (.exe, .html)\"},"
                               "\"declarative\":{\"available\":true,\"widgets\":[\"slider\",\"toggle\",\"button\"]},"
                               "\"managed\":{\"available\":true,\"runtime\":\"webview2\",\"lazy\":true,"
                               "\"contexts\":[\"main\",\"named-worker\"],\"portableApi\":\"ctx.api.call / transform.setLiveBatch\"},"
@@ -5998,7 +5835,7 @@ int main(int argc, char** argv) {
             framesOss << "]";
             diagTargets.destroy(dx12);
             const auto& cs = renderer.lastCullStats();
-            auto base = cmdBus.dispatch("diagnostics.scene", {});
+            auto base = editor::sceneDiagnostics(scene);
             if (!base.ok || base.message.empty() || base.message.back() != '}') return base;
             std::ostringstream wlOss;
             wlOss << ",\"worklist\":{\"pages\":" << cs.worklistPages
@@ -6231,7 +6068,7 @@ int main(int argc, char** argv) {
     }
 
     if (selectFirst && scene.count() > 0) {
-        cmdBus.dispatch("scene.selectMany", {{"entities", std::vector<EntityId>{scene.entityIds()[0]}}, {"mode", std::string("replace")}});
+        scene.selectSingle(scene.entityIds()[0]);
     }
 
     std::vector<GpuInstanceData> cpuInstances;
@@ -6488,7 +6325,7 @@ int main(int argc, char** argv) {
         stackPicker.reset();
         gizmo.clearHover();
         gizmo.resetOrthoQuantStep();
-        editorUi.cancelActiveInteractions(scene, cmdBus, gizmo, assets.canonical, &compSel);
+        editorUi.cancelActiveInteractions(scene, gizmo, assets.canonical, &compSel);
     };
 
     // Zero-stall batched sub-range MegaVertices + MegaMeshlets upload + ComputeQueue DXR BLAS refit
@@ -6634,7 +6471,7 @@ int main(int argc, char** argv) {
                 }
             } else if (!kin.keyPressedCtrl && !kin.keyPressedMeta && !kin.keyPressedAlt && kin.keyPressed == VK_SPACE &&
                        scene.animation().hasTracks()) {
-                statusBanner = cmdBus.dispatch("anim.togglePlay").message;
+                statusBanner = cmdBus.dispatch(scene.animation().timeline().playing ? "animation.pause" : "animation.play").message;
             }
             return;
         }
@@ -6665,21 +6502,21 @@ int main(int argc, char** argv) {
         const bool shortcutShift = kin.keyPressedShift;
         if (shortcutCtrl && kin.keyPressed == 'Z') {
             admitHistoryBarrier();
-            if (shortcutShift) cmdBus.dispatch("history.redo");
-            else               cmdBus.dispatch("history.undo");
+            if (shortcutShift) scene.redo();
+            else               scene.undo();
             compTopoDirty = true;
             return;
         }
         if (shortcutCtrl && kin.keyPressed == 'Y') {
             admitHistoryBarrier();
-            cmdBus.dispatch("history.redo");
+            scene.redo();
             compTopoDirty = true;
             return;
         }
         if (shortcutCtrl && kin.keyPressed == 'O') {
             std::filesystem::path chosen;
             if (gpu::Win32Window::showOpenSceneDialog(mainWin.hwnd(), chosen, false)) {
-                cmdBus.dispatch("file.open", {{"path", chosen.string()}});
+                loadSceneFile(chosen, false);
             }
             return;
         }
@@ -6690,7 +6527,7 @@ int main(int argc, char** argv) {
                 std::filesystem::path chosen;
                 const std::wstring defName = currentFilePath.empty() ? L"scene.hash" : (currentFilePath.stem().wstring() + L".hash");
                 if (gpu::Win32Window::showSaveHashDialog(mainWin.hwnd(), chosen, defName)) {
-                    cmdBus.dispatch("file.saveHash", {{"path", chosen.string()}});
+                    exportSceneFile(chosen);
                     editorUi.showToast("Saved " + chosen.filename().string());
                 }
             }
@@ -6764,7 +6601,7 @@ int main(int argc, char** argv) {
                 }
                 return;
             }
-            auto r = cmdBus.dispatch("scene.copy");
+            auto r = cmdBus.dispatch("edit.copy");
             statusBanner = r.message;
             return;
         }
@@ -6795,7 +6632,7 @@ int main(int argc, char** argv) {
                 }
                 return;
             }
-            auto r = cmdBus.dispatch("scene.paste");
+            auto r = cmdBus.dispatch("edit.paste");
             statusBanner = r.message;
             editorUi.scrollToSelected(scene);
             return;
@@ -6909,7 +6746,7 @@ int main(int argc, char** argv) {
             case VK_SPACE:
                 if (isMainWindow && editorUi.isHoveringCurves(kin.mouseX, kin.mouseY)) break;
                 if (editorUi.isMenuOpen() || editorUi.isHelpVisible()) break;
-                statusBanner = cmdBus.dispatch("anim.togglePlay").message;
+                statusBanner = cmdBus.dispatch(scene.animation().timeline().playing ? "animation.pause" : "animation.play").message;
                 break;
             case VK_BACK:
             case VK_DELETE:
@@ -6947,12 +6784,12 @@ int main(int argc, char** argv) {
                             if (ensureComponentTopology(ow, mi) && !compSel.empty(editMode)) {
                                 performComponentDelete();
                             } else {
-                                auto r = cmdBus.dispatch("scene.deleteSelected");
+                                auto r = cmdBus.dispatch("scene.delete", {{"ids", scene.selectedEntities()}});
                                 statusBanner = r.message;
                             }
                         }
                     } else {
-                        auto r = cmdBus.dispatch("scene.deleteSelected");
+                        auto r = cmdBus.dispatch("scene.delete", {{"ids", scene.selectedEntities()}});
                         statusBanner = r.message;
                     }
                 }
@@ -7175,7 +7012,7 @@ int main(int argc, char** argv) {
                     gizmo.clearHover();
                     gizmo.clearTempComponentPivot();
                 } else {
-                    cmdBus.dispatch("scene.clearSelection");
+                    scene.clearSelection();
                     gizmo.clearHover();
                     gizmo.clearTempComponentPivot();
                     stackPicker.reset();
@@ -7228,25 +7065,6 @@ int main(int argc, char** argv) {
                 const std::string reqOp = hasReqJson ? reqObj.getString("op") : std::string{};
                 const std::string reqTool = hasReqJson ? reqObj.getString("tool") : std::string{};
 
-                // Reject legacy GUI/CommandBus duplicates so Native and PWA expose the exact same canonical frameAI API
-                if (reqOp == "call" && frame::mcp::isLegacyNativeTool(reqTool)) {
-                    outOk = false;
-                    outErr = "Legacy native command '" + reqTool + "' is disabled in MCP; use frame_tools_search for the canonical frameAI tool.";
-                    return {};
-                }
-                if (reqOp == "batch") {
-                    if (const auto* calls = reqObj.get("calls"); calls && calls->isArray()) {
-                        for (const auto& c : calls->arr) {
-                            const std::string cn = !c.getString("tool").empty() ? c.getString("tool") : c.getString("name");
-                            if (frame::mcp::isLegacyNativeTool(cn)) {
-                                outOk = false;
-                                outErr = "Legacy native command '" + cn + "' is disabled in MCP; use frame_tools_search for the canonical frameAI tool.";
-                                return {};
-                            }
-                        }
-                    }
-                }
-
                 // Special case: view.screenshot returns PNG base64 directly for MCP ImageContent
                 if (reqOp == "call" && reqTool == "view.screenshot") {
                     dx12.waitIdle();
@@ -7271,20 +7089,6 @@ int main(int argc, char** argv) {
 
                 const std::string resp = editor::executeFrameAiJson(payloadJson, cmdBus, scene);
                 if (reqOp == "listTools") {
-                    frame::mcp::Json parsed;
-                    if (frame::mcp::parseJson(resp, parsed) && parsed.isObject()) {
-                        if (auto* toolsArr = parsed.get("tools"); toolsArr && toolsArr->isArray()) {
-                            frame::mcp::Json canonical = frame::mcp::Json::makeArray();
-                            for (auto& item : toolsArr->arr) {
-                                if (!frame::mcp::isLegacyNativeTool(item.getString("name"))) {
-                                    canonical.arr.push_back(std::move(item));
-                                }
-                            }
-                            parsed.set("tools", std::move(canonical));
-                            outOk = true;
-                            return frame::mcp::dumpJson(parsed);
-                        }
-                    }
                     outOk = true;
                     return resp;
                 }
@@ -7503,7 +7307,7 @@ int main(int argc, char** argv) {
             mainPressPickHasWorld  = false;
             gizmo.clearHover();
             scene.setHovered(EntityId::invalid());
-            editorUi.cancelActiveInteractions(scene, cmdBus, gizmo, assets.canonical, &compSel);
+            editorUi.cancelActiveInteractions(scene, gizmo, assets.canonical, &compSel);
         }
 
         if (!mainMin) {
@@ -8099,18 +7903,18 @@ int main(int argc, char** argv) {
         }
 
         switch (hostEv) {
-        case ui::EditorHostEvent::NewScene:  cmdBus.dispatch("file.new"); break;
+        case ui::EditorHostEvent::NewScene:  clearToNewScene(); break;
         case ui::EditorHostEvent::OpenScene: {
             std::filesystem::path chosen;
             if (gpu::Win32Window::showOpenSceneDialog(mainWin.hwnd(), chosen, false)) {
-                cmdBus.dispatch("file.open", {{"path", chosen.string()}});
+                loadSceneFile(chosen, false);
             }
             break;
         }
         case ui::EditorHostEvent::MergeScene: {
             std::filesystem::path chosen;
             if (gpu::Win32Window::showOpenSceneDialog(mainWin.hwnd(), chosen, true)) {
-                cmdBus.dispatch("file.merge", {{"path", chosen.string()}});
+                loadSceneFile(chosen, true);
             }
             break;
         }
@@ -8123,7 +7927,7 @@ int main(int argc, char** argv) {
                 std::filesystem::path chosen;
                 const std::wstring defName = currentFilePath.empty() ? L"scene.hash" : (currentFilePath.stem().wstring() + L".hash");
                 if (gpu::Win32Window::showSaveHashDialog(mainWin.hwnd(), chosen, defName)) {
-                    cmdBus.dispatch("file.saveHash", {{"path", chosen.string()}});
+                    exportSceneFile(chosen);
                     editorUi.showToast("Saved " + chosen.filename().string());
                 }
             }
@@ -8133,7 +7937,7 @@ int main(int argc, char** argv) {
             std::filesystem::path chosen;
             const std::wstring defName = currentFilePath.empty() ? L"scene.hash" : (currentFilePath.stem().wstring() + L".hash");
             if (gpu::Win32Window::showSaveHashDialog(mainWin.hwnd(), chosen, defName)) {
-                cmdBus.dispatch("file.saveHash", {{"path", chosen.string()}});
+                exportSceneFile(chosen);
                 editorUi.showToast("Saved " + chosen.filename().string());
             }
             break;
@@ -8145,7 +7949,7 @@ int main(int argc, char** argv) {
             std::filesystem::path chosen;
             const std::wstring defName = currentFilePath.empty() ? L"scene.glb" : (currentFilePath.stem().wstring() + L".glb");
             if (gpu::Win32Window::showExportSceneDialog(mainWin.hwnd(), chosen, defName)) {
-                cmdBus.dispatch("file.export", {{"path", chosen.string()}});
+                exportSceneFile(chosen);
             }
             break;
         }
@@ -8267,23 +8071,23 @@ int main(int argc, char** argv) {
             }
             break;
         }
-        case ui::EditorHostEvent::Undo:              admitHistoryBarrier(); cmdBus.dispatch("history.undo"); compTopoDirty = true; break;
-        case ui::EditorHostEvent::Redo:              admitHistoryBarrier(); cmdBus.dispatch("history.redo"); compTopoDirty = true; break;
-        case ui::EditorHostEvent::CreateCube:        statusBanner = cmdBus.dispatch("param.createSolid", {{"type", std::string("cube")}}).message; editorUi.scrollToSelected(scene); break;
-        case ui::EditorHostEvent::CreateSphere:      statusBanner = cmdBus.dispatch("param.createSolid", {{"type", std::string("sphere")}}).message; editorUi.scrollToSelected(scene); break;
-        case ui::EditorHostEvent::CreateCylinder:    statusBanner = cmdBus.dispatch("param.createSolid", {{"type", std::string("cylinder")}}).message; editorUi.scrollToSelected(scene); break;
-        case ui::EditorHostEvent::CreateTube:        statusBanner = cmdBus.dispatch("param.createSolid", {{"type", std::string("tube")}}).message; editorUi.scrollToSelected(scene); break;
-        case ui::EditorHostEvent::CreateCapsule:     statusBanner = cmdBus.dispatch("param.createSolid", {{"type", std::string("capsule")}}).message; editorUi.scrollToSelected(scene); break;
-        case ui::EditorHostEvent::CreateCone:        cmdBus.dispatch("scene.createPrimitive", {{"kind", std::string("cone")}}); break;
-        case ui::EditorHostEvent::CreateTorus:       cmdBus.dispatch("scene.createPrimitive", {{"kind", std::string("torus")}}); break;
-        case ui::EditorHostEvent::CreatePlane:       cmdBus.dispatch("scene.createPrimitive", {{"kind", std::string("plane")}}); break;
-        case ui::EditorHostEvent::CreateSplinePatch: statusBanner = cmdBus.dispatch("cad.createSplinePatch").message; editorUi.scrollToSelected(scene); break;
-        case ui::EditorHostEvent::CreatePolyhedron:  statusBanner = cmdBus.dispatch("param.createSpline", {{"type", std::string("polyhedron")}, {"viewKind", static_cast<u32>(panes[activePaneIdx].cam.viewKind())}}).message; editorUi.scrollToSelected(scene); break;
-        case ui::EditorHostEvent::CreatePulley:      statusBanner = cmdBus.dispatch("param.createSpline", {{"type", std::string("pulley")},     {"viewKind", static_cast<u32>(panes[activePaneIdx].cam.viewKind())}}).message; editorUi.scrollToSelected(scene); break;
+        case ui::EditorHostEvent::Undo:              admitHistoryBarrier(); scene.undo(); compTopoDirty = true; break;
+        case ui::EditorHostEvent::Redo:              admitHistoryBarrier(); scene.redo(); compTopoDirty = true; break;
+        case ui::EditorHostEvent::CreateCube:        statusBanner = editor::createSolid(scene, "cube").message; editorUi.scrollToSelected(scene); break;
+        case ui::EditorHostEvent::CreateSphere:      statusBanner = editor::createSolid(scene, "sphere").message; editorUi.scrollToSelected(scene); break;
+        case ui::EditorHostEvent::CreateCylinder:    statusBanner = editor::createSolid(scene, "cylinder").message; editorUi.scrollToSelected(scene); break;
+        case ui::EditorHostEvent::CreateTube:        statusBanner = editor::createSolid(scene, "tube").message; editorUi.scrollToSelected(scene); break;
+        case ui::EditorHostEvent::CreateCapsule:     statusBanner = editor::createSolid(scene, "capsule").message; editorUi.scrollToSelected(scene); break;
+        case ui::EditorHostEvent::CreateCone:        spawnPrimitive("cone"); break;
+        case ui::EditorHostEvent::CreateTorus:       spawnPrimitive("torus"); break;
+        case ui::EditorHostEvent::CreatePlane:       spawnPrimitive("plane"); break;
+        case ui::EditorHostEvent::CreateSplinePatch: statusBanner = editor::createPatch(scene).message; editorUi.scrollToSelected(scene); break;
+        case ui::EditorHostEvent::CreatePolyhedron:  statusBanner = editor::createProfile(scene, "polyhedron", static_cast<u32>(panes[activePaneIdx].cam.viewKind())).message; editorUi.scrollToSelected(scene); break;
+        case ui::EditorHostEvent::CreatePulley:      statusBanner = editor::createProfile(scene, "pulley", static_cast<u32>(panes[activePaneIdx].cam.viewKind())).message; editorUi.scrollToSelected(scene); break;
         case ui::EditorHostEvent::CreateFileInstance: {
             std::filesystem::path chosen;
             if (gpu::Win32Window::showOpenSceneDialog(mainWin.hwnd(), chosen, false)) {
-                auto r = cmdBus.dispatch("scene.createFileInstance", {{"path", chosen.string()}, {"name", chosen.stem().string() + "_Ref"}});
+                auto r = editor::createFileInstance(scene, chosen.string(), chosen.stem().string() + "_Ref");
                 statusBanner = r.message;
                 std::vector<u32> changed;
                 std::vector<io::FileInstanceManager::SyncedPartInfo> changedParts;
@@ -8303,7 +8107,7 @@ int main(int argc, char** argv) {
             break;
         }
         case ui::EditorHostEvent::ToggleIsolate:
-            statusBanner = cmdBus.dispatch("scene.isolate").message;
+            statusBanner = scene.toggleIsolateSelected() ? "Isolate Mode ON" : "Isolate Mode OFF";
             break;
         case ui::EditorHostEvent::ToggleSplineDraw:
             if (splineDrawActive && splineDrawIsDraft && splineDrawEntity.isValid() && scene.isAlive(splineDrawEntity)) {
@@ -8872,8 +8676,8 @@ int main(int argc, char** argv) {
         case ui::EditorHostEvent::UiScaleDown:       userUiScale = std::max(userUiScale - 0.125f, 0.75f); break;
         case ui::EditorHostEvent::UiScaleUp:         userUiScale = std::min(userUiScale + 0.125f, 2.0f); break;
         case ui::EditorHostEvent::ToggleVsync:       uiState.vsync = !uiState.vsync; break;
-        case ui::EditorHostEvent::FrameSelected:     cmdBus.dispatch("view.frameSelection"); break;
-        case ui::EditorHostEvent::DeleteSelected:    cmdBus.dispatch("scene.deleteSelected"); break;
+        case ui::EditorHostEvent::FrameSelected:     frameSelectionOrScene(scene, panes[activePaneIdx].cam); break;
+        case ui::EditorHostEvent::DeleteSelected:    cmdBus.dispatch("scene.delete", {{"ids", scene.selectedEntities()}}); break;
         case ui::EditorHostEvent::GroupSelected:     statusBanner = cmdBus.dispatch("scene.group", {{"ids", scene.selectedRoots()}}).message; break;
         case ui::EditorHostEvent::UngroupSelected:   statusBanner = cmdBus.dispatch("scene.ungroup").message; break;
         case ui::EditorHostEvent::SelectChildren: {
@@ -8888,11 +8692,11 @@ int main(int argc, char** argv) {
             break;
         }
         case ui::EditorHostEvent::DuplicateSelected: statusBanner = cmdBus.dispatch("scene.duplicate", {{"ids", scene.selectedRoots()}}).message; editorUi.scrollToSelected(scene); break;
-        case ui::EditorHostEvent::CreateInstance:    statusBanner = cmdBus.dispatch("scene.createInstance").message; editorUi.scrollToSelected(scene); break;
-        case ui::EditorHostEvent::CreateSymmetry:    statusBanner = cmdBus.dispatch("scene.createSymmetry").message; editorUi.scrollToSelected(scene); break;
-        case ui::EditorHostEvent::CreateCloner:      statusBanner = cmdBus.dispatch("scene.createCloner").message; editorUi.scrollToSelected(scene); break;
-        case ui::EditorHostEvent::CreateLight:       statusBanner = cmdBus.dispatch("scene.createLight").message; editorUi.scrollToSelected(scene); break;
-        case ui::EditorHostEvent::CreateTarget:      statusBanner = cmdBus.dispatch("scene.createTarget").message; editorUi.scrollToSelected(scene); break;
+        case ui::EditorHostEvent::CreateInstance:    statusBanner = editor::createInstance(scene, scene.selectedEntity()).message; editorUi.scrollToSelected(scene); break;
+        case ui::EditorHostEvent::CreateSymmetry:    statusBanner = editor::createSymmetry(scene).message; editorUi.scrollToSelected(scene); break;
+        case ui::EditorHostEvent::CreateCloner:      statusBanner = editor::createCloner(scene).message; editorUi.scrollToSelected(scene); break;
+        case ui::EditorHostEvent::CreateLight:       statusBanner = editor::createLight(scene).message; editorUi.scrollToSelected(scene); break;
+        case ui::EditorHostEvent::CreateTarget:      statusBanner = editor::createTarget(scene).message; editorUi.scrollToSelected(scene); break;
         case ui::EditorHostEvent::CreateCamera: {
             // Place new Camera at current main Perspective pose (+X forward, +Y up, +Z = -right)!
             const ViewportCamera& p0 = panes[0].cam;
@@ -8903,7 +8707,7 @@ int main(int argc, char** argv) {
             camPose.m[4] = uF.x;  camPose.m[5] = uF.y;  camPose.m[6] = uF.z;
             camPose.m[8] = -rF.x; camPose.m[9] = -rF.y; camPose.m[10] = -rF.z;
             camPose.m[12] = pos.x; camPose.m[13] = pos.y; camPose.m[14] = pos.z;
-            statusBanner = cmdBus.dispatch("scene.createCamera", {{"local", camPose}}).message;
+            statusBanner = editor::createCamera(scene, camPose).message;
             editorUi.scrollToSelected(scene);
             // Frame contract (OP-14.02): Creating a Camera activates it and promotes Perspective ONLY from Solid* -> Render*!
             const EntityId newCam = scene.selectedEntity();
@@ -8920,18 +8724,18 @@ int main(int argc, char** argv) {
             }
             break;
         }
-        case ui::EditorHostEvent::CreateUnite:       statusBanner = cmdBus.dispatch("cad.createUnite").message; editorUi.scrollToSelected(scene); break;
-        case ui::EditorHostEvent::CreateBolt:        statusBanner = cmdBus.dispatch("param.createSolid", {{"type", std::string("bolt")}}).message; editorUi.scrollToSelected(scene); break;
-        case ui::EditorHostEvent::CreateNut:         statusBanner = cmdBus.dispatch("param.createSolid", {{"type", std::string("nut")}}).message; editorUi.scrollToSelected(scene); break;
-        case ui::EditorHostEvent::CreateWasher:      statusBanner = cmdBus.dispatch("param.createSolid", {{"type", std::string("washer")}}).message; editorUi.scrollToSelected(scene); break;
-        case ui::EditorHostEvent::CreateGear:        statusBanner = cmdBus.dispatch("param.createSpline", {{"type", std::string("gear")},   {"viewKind", static_cast<u32>(panes[activePaneIdx].cam.viewKind())}}).message; editorUi.scrollToSelected(scene); break;
-        case ui::EditorHostEvent::CreateTextSpline:  statusBanner = cmdBus.dispatch("param.createSpline", {{"type", std::string("text")},   {"viewKind", static_cast<u32>(panes[activePaneIdx].cam.viewKind())}}).message; editorUi.scrollToSelected(scene); break;
-        case ui::EditorHostEvent::CreatePlant:       statusBanner = cmdBus.dispatch("plant.create", {{"preset", std::string("oak")}}).message; editorUi.scrollToSelected(scene); break;
+        case ui::EditorHostEvent::CreateUnite:       statusBanner = editor::createUnite(scene).message; editorUi.scrollToSelected(scene); break;
+        case ui::EditorHostEvent::CreateBolt:        statusBanner = editor::createSolid(scene, "bolt").message; editorUi.scrollToSelected(scene); break;
+        case ui::EditorHostEvent::CreateNut:         statusBanner = editor::createSolid(scene, "nut").message; editorUi.scrollToSelected(scene); break;
+        case ui::EditorHostEvent::CreateWasher:      statusBanner = editor::createSolid(scene, "washer").message; editorUi.scrollToSelected(scene); break;
+        case ui::EditorHostEvent::CreateGear:        statusBanner = editor::createProfile(scene, "gear", static_cast<u32>(panes[activePaneIdx].cam.viewKind())).message; editorUi.scrollToSelected(scene); break;
+        case ui::EditorHostEvent::CreateTextSpline:  statusBanner = editor::createProfile(scene, "text", static_cast<u32>(panes[activePaneIdx].cam.viewKind())).message; editorUi.scrollToSelected(scene); break;
+        case ui::EditorHostEvent::CreatePlant:       statusBanner = editor::createPlant(scene).message; editorUi.scrollToSelected(scene); break;
         case ui::EditorHostEvent::CreateStockCar:    spawnStockAsset("car"); break;
         case ui::EditorHostEvent::CreateStockHuman:  spawnStockAsset("human"); break;
         case ui::EditorHostEvent::ReloadStockAsset:  if (scene.selectedEntity().isValid()) reloadStockAsset(scene.selectedEntity()); break;
-        case ui::EditorHostEvent::RescaleUp:         statusBanner = cmdBus.dispatch("scene.rescale", {{"factor", 10.0}}).message; break;
-        case ui::EditorHostEvent::RescaleDown:       statusBanner = cmdBus.dispatch("scene.rescale", {{"factor", 0.1}}).message; break;
+        case ui::EditorHostEvent::RescaleUp:         statusBanner = scene.rescaleSelectedOrScene(10.0, true) ? "Rescaled x10" : "Nothing to rescale"; break;
+        case ui::EditorHostEvent::RescaleDown:       statusBanner = scene.rescaleSelectedOrScene(0.1, true) ? "Rescaled /10" : "Nothing to rescale"; break;
         case ui::EditorHostEvent::AutoPivot: {
             const Vec3d eyeW = panes[activePaneIdx].cam.positionWorld();
             const EntityId apSpline = syncSplineSelOwner();
@@ -9007,16 +8811,16 @@ int main(int argc, char** argv) {
                     break;
                 }
             }
-            statusBanner = cmdBus.dispatch("scene.autoPivot", {{"eye", eyeW}}).message;
+            statusBanner = scene.autoPivotSelected(true, &eyeW, assets.canonical) ? "Auto Pivot updated" : "No selection for Auto Pivot";
             break;
         }
-        case ui::EditorHostEvent::CreateSplineCircle:statusBanner = cmdBus.dispatch("param.createSpline", {{"type", std::string("circle")}, {"viewKind", static_cast<u32>(panes[activePaneIdx].cam.viewKind())}}).message; editorUi.scrollToSelected(scene); break;
-        case ui::EditorHostEvent::CreateSplineSquare:statusBanner = cmdBus.dispatch("param.createSpline", {{"type", std::string("square")}, {"viewKind", static_cast<u32>(panes[activePaneIdx].cam.viewKind())}}).message; editorUi.scrollToSelected(scene); break;
-        case ui::EditorHostEvent::CreateSplineHelix: statusBanner = cmdBus.dispatch("param.createSpline", {{"type", std::string("helix")},  {"viewKind", static_cast<u32>(panes[activePaneIdx].cam.viewKind())}}).message; editorUi.scrollToSelected(scene); break;
-        case ui::EditorHostEvent::CreateExtrude:     statusBanner = cmdBus.dispatch("cad.createExtrude").message; editorUi.scrollToSelected(scene); break;
-        case ui::EditorHostEvent::CreateLathe:       statusBanner = cmdBus.dispatch("cad.createLathe").message; editorUi.scrollToSelected(scene); break;
-        case ui::EditorHostEvent::CreateSweep:       statusBanner = cmdBus.dispatch("cad.createSweep").message; editorUi.scrollToSelected(scene); break;
-        case ui::EditorHostEvent::CreateBoolean:     statusBanner = cmdBus.dispatch("cad.createBoolean", {{"op", 1u}}).message; editorUi.scrollToSelected(scene); break;
+        case ui::EditorHostEvent::CreateSplineCircle:statusBanner = editor::createProfile(scene, "circle", static_cast<u32>(panes[activePaneIdx].cam.viewKind())).message; editorUi.scrollToSelected(scene); break;
+        case ui::EditorHostEvent::CreateSplineSquare:statusBanner = editor::createProfile(scene, "square", static_cast<u32>(panes[activePaneIdx].cam.viewKind())).message; editorUi.scrollToSelected(scene); break;
+        case ui::EditorHostEvent::CreateSplineHelix: statusBanner = editor::createProfile(scene, "helix", static_cast<u32>(panes[activePaneIdx].cam.viewKind())).message; editorUi.scrollToSelected(scene); break;
+        case ui::EditorHostEvent::CreateExtrude:     statusBanner = editor::createProfileGenerator(scene, EntityKind::Extrude).message; editorUi.scrollToSelected(scene); break;
+        case ui::EditorHostEvent::CreateLathe:       statusBanner = editor::createProfileGenerator(scene, EntityKind::Lathe).message; editorUi.scrollToSelected(scene); break;
+        case ui::EditorHostEvent::CreateSweep:       statusBanner = editor::createProfileGenerator(scene, EntityKind::Sweep).message; editorUi.scrollToSelected(scene); break;
+        case ui::EditorHostEvent::CreateBoolean:     statusBanner = editor::createBoolean(scene).message; editorUi.scrollToSelected(scene); break;
         case ui::EditorHostEvent::SplineToggleSmooth:performSplineToggleSmooth(); break;
         case ui::EditorHostEvent::SplineSubdivideSeg:performSplineSubdivideSeg(); break;
         case ui::EditorHostEvent::SplineExtrudeSeg:  performSplineExtrudeSeg(); break;
@@ -9423,8 +9227,14 @@ int main(int argc, char** argv) {
             }
             break;
         }
-        case ui::EditorHostEvent::AnimSetKey:        statusBanner = cmdBus.dispatch("anim.setKey").message; break;
-        case ui::EditorHostEvent::AnimDeleteKey:     statusBanner = cmdBus.dispatch("anim.deleteKey").message; break;
+        case ui::EditorHostEvent::AnimSetKey:        statusBanner = cmdBus.dispatch("animation.capture").message; break;
+        case ui::EditorHostEvent::AnimDeleteKey: {
+            const auto id = scene.selectedEntity();
+            if (!scene.isAlive(id)) statusBanner = "No entity selected";
+            else statusBanner = scene.animation().deleteEntityKeysAtFrameWithUndo(scene, id, scene.animation().timeline().currentFrame)
+                ? "Deleted keyframe" : "No keyframe at frame";
+            break;
+        }
         case ui::EditorHostEvent::AnimRemoveTracks: {
             const EntityId sel = scene.selectedEntity();
             if (sel.isValid() && scene.isAlive(sel)) {
@@ -9435,24 +9245,24 @@ int main(int argc, char** argv) {
             }
             break;
         }
-        case ui::EditorHostEvent::AnimTogglePlay:    statusBanner = cmdBus.dispatch("anim.togglePlay").message; break;
-        case ui::EditorHostEvent::AnimToggleLoop:    statusBanner = cmdBus.dispatch("anim.toggleLoop").message; break;
-        case ui::EditorHostEvent::AnimPrevKey: {
-            std::vector<Guid128> selGuids;
-            for (EntityId eid : scene.selectedEntities()) {
-                if (scene.isAlive(eid)) selGuids.push_back(scene.guids()[scene.toDense(eid)]);
-            }
-            const f64 f = scene.animation().findPrevKeyFrame(scene.animation().timeline().currentFrame, selGuids);
-            statusBanner = cmdBus.dispatch("anim.setFrame", {{"frame", f}}).message;
-            break;
-        }
+        case ui::EditorHostEvent::AnimTogglePlay:    statusBanner = cmdBus.dispatch(scene.animation().timeline().playing ? "animation.pause" : "animation.play").message; break;
+        case ui::EditorHostEvent::AnimToggleLoop:    statusBanner = cmdBus.dispatch("animation.loop", {{"enabled", !scene.animation().timeline().loop}}).message; break;
+        case ui::EditorHostEvent::AnimPrevKey:
         case ui::EditorHostEvent::AnimNextKey: {
             std::vector<Guid128> selGuids;
             for (EntityId eid : scene.selectedEntities()) {
                 if (scene.isAlive(eid)) selGuids.push_back(scene.guids()[scene.toDense(eid)]);
             }
-            const f64 f = scene.animation().findNextKeyFrame(scene.animation().timeline().currentFrame, selGuids);
-            statusBanner = cmdBus.dispatch("anim.setFrame", {{"frame", f}}).message;
+            auto& animation = scene.animation();
+            const f64 f = hostEv == ui::EditorHostEvent::AnimPrevKey
+                ? animation.findPrevKeyFrame(animation.timeline().currentFrame, selGuids)
+                : animation.findNextKeyFrame(animation.timeline().currentFrame, selGuids);
+            auto& timeline = animation.timeline();
+            animation.stopPlayback();
+            timeline.currentFrame = std::clamp(f, timeline.startFrame, timeline.endFrame);
+            if (timeline.currentFrame <= 0.0) scene.restoreAllSplinePhysicsToRest();
+            animation.evaluateIntoScene(scene, timeline.currentFrame);
+            statusBanner = "Frame " + std::to_string(static_cast<int>(std::lround(timeline.currentFrame)));
             break;
         }
         case ui::EditorHostEvent::ToggleDetachedView:
@@ -10355,7 +10165,7 @@ int main(int argc, char** argv) {
                     const bool mainSnapOcc = isSurfaceSnapShadingMode(panes[activePaneIdx].shadingMode);
                     gizmo.updateDrag(scene, activeCam, pw, ph, lx, ly, false, assets.canonical, pickSurfDepth, mainSnapOcc);
                 } else {
-                    gizmo.endDrag(scene, cmdBus);
+                    gizmo.endDrag(scene);
                 }
             } else if (marqueeDragging) {
                 marqueeRectPx.z = in.mouseX;
@@ -10495,7 +10305,7 @@ int main(int argc, char** argv) {
                                 }
                             }
                             std::string mode = marqueeAddLatched ? "add" : (marqueeToggleLatched ? "toggle" : "replace");
-                            cmdBus.dispatch("scene.selectMany", {{"entities", std::move(hits)}, {"mode", mode}});
+                            applyObjectSelection(hits, mode);
                             statusBanner = "GPU Marquee selected " + std::to_string(scene.selectedCount()) + " objs";
                         }
                     }
@@ -11672,7 +11482,7 @@ int main(int argc, char** argv) {
                                         }
                                     }
                                     if (otherObj.isValid()) {
-                                        cmdBus.dispatch("scene.selectMany", {{"entities", std::vector<EntityId>{otherObj}}, {"mode", std::string("replace")}});
+                                        scene.selectSingle(otherObj);
                                         compSel.clear();
                                         splineSel.clear();
                                         selectedPatchCells.clear();
@@ -11744,14 +11554,14 @@ int main(int argc, char** argv) {
                             }
                             if (resolved.isValid()) {
                                 std::string mode = in.shiftDown ? "add" : (in.ctrlDown ? "toggle" : "replace");
-                                cmdBus.dispatch("scene.selectMany", {{"entities", std::vector<EntityId>{resolved}}, {"mode", mode}});
+                                applyObjectSelection(std::span(&resolved, 1), mode);
                                 if (mode == "replace" && resolvedSymOcc.active && resolved == resolvedSymOcc.sourceId) {
                                     scene.setActiveSymmetryOccurrence(resolvedSymOcc);
                                 }
                                 triggerBoundsFlash();
                                 editorUi.scrollToSelected(scene);
                             } else if (!in.shiftDown && !in.ctrlDown) {
-                                cmdBus.dispatch("scene.clearSelection");
+                                scene.clearSelection();
                                 gizmo.clearHover();
                                 gizmo.clearTempComponentPivot();
                                 stackPicker.reset();
@@ -11786,7 +11596,7 @@ int main(int argc, char** argv) {
                     }
                 }
             } else {
-                gizmo.endDrag(scene, cmdBus);
+                gizmo.endDrag(scene);
             }
         }
         if (!in.leftDown && !in.middleDown && !in.rightDown && !in.touchActive) {
@@ -12177,7 +11987,7 @@ int main(int argc, char** argv) {
                 if (din.leftDown) {
                     gizmo.updateDrag(scene, dCam, paneW, paneH, dlx, dly, false, assets.canonical, -1.0f, dSnapOcc);
                 } else {
-                    gizmo.endDrag(scene, cmdBus);
+                    gizmo.endDrag(scene);
                     gizmoOwnerWindowId = 0u;
                 }
                 dCaptured = true;
@@ -12273,7 +12083,7 @@ int main(int argc, char** argv) {
                             }
                             collectMarqueeVisibleSplines(scene, dCam, paneW, paneH, rx0, ry0, rx1, ry1, selIds);
                             std::string mode = dw.marqueeAddLatched ? "add" : (dw.marqueeToggleLatched ? "toggle" : "replace");
-                            cmdBus.dispatch("scene.selectMany", {{"entities", std::move(selIds)}, {"mode", mode}});
+                            applyObjectSelection(selIds, mode);
                             editorUi.scrollToSelected(scene);
                         }
                     }
@@ -12753,7 +12563,7 @@ int main(int argc, char** argv) {
                                     }
                                 }
                                 if (otherObj.isValid()) {
-                                    cmdBus.dispatch("scene.selectMany", {{"entities", std::vector<EntityId>{otherObj}}, {"mode", std::string("replace")}});
+                                    scene.selectSingle(otherObj);
                                     compSel.clear();
                                     splineSel.clear();
                                     selectedPatchCells.clear();
@@ -12836,14 +12646,14 @@ int main(int argc, char** argv) {
                         }
                         if (resolved.isValid()) {
                             std::string mode = din.shiftDown ? "add" : (din.ctrlDown ? "toggle" : "replace");
-                            cmdBus.dispatch("scene.selectMany", {{"entities", std::vector<EntityId>{resolved}}, {"mode", mode}});
+                            applyObjectSelection(std::span(&resolved, 1), mode);
                             if (mode == "replace" && dResolvedSymOcc.active && resolved == dResolvedSymOcc.sourceId) {
                                 scene.setActiveSymmetryOccurrence(dResolvedSymOcc);
                             }
                             triggerBoundsFlash();
                             editorUi.scrollToSelected(scene);
                         } else if (!din.shiftDown && !din.ctrlDown) {
-                            cmdBus.dispatch("scene.clearSelection");
+                            scene.clearSelection();
                             gizmo.clearHover();
                             gizmo.clearTempComponentPivot();
                             stackPicker.reset();
@@ -13986,7 +13796,7 @@ int main(int argc, char** argv) {
                 const f64 flashCachedMs = Clock::nowMs() - tFl1;
 
                 const f64 tDel0 = Clock::nowMs();
-                auto delRes = cmdBus.dispatch("scene.deleteSelected");
+                auto delRes = cmdBus.dispatch("scene.delete", {{"ids", scene.selectedEntities()}});
                 const f64 deleteAllMs = Clock::nowMs() - tDel0;
 
                 std::printf("OpsBenchmark:    SelectAll(%u)=%.3f ms (gpuFull=%u, dirty=%zu) | GizmoFirst=%.3f ms | GizmoCached=%.3f ms | FlashFirst=%.3f ms | FlashCached=%.3f ms | DeleteAll=%.3f ms (ok=%u, rem=%u)\n",

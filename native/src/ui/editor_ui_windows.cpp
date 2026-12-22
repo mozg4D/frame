@@ -63,7 +63,6 @@ void EditorUi::emitViewportOverlays(UiRenderer& uiRenderer,
 }
 
 void EditorUi::cancelActiveInteractions(SceneStore& scene,
-                                        editor::CommandBus& bus,
                                         editor::TransformGizmo& gizmo,
                                         std::span<CanonicalMesh> meshes,
                                         const mesh_edit::ComponentSelection* compSel) {
@@ -77,7 +76,7 @@ void EditorUi::cancelActiveInteractions(SceneStore& scene,
     } else if (scrubFieldId_ != kNumNone) {
         if (scrubMutated_) {
             if (isMaterialField(scrubFieldId_) && activeMaterial_ < scene.materials().size()) {
-                bus.dispatch("material.update", {{"materialId", activeMaterial_}, {"material", scrubBeforeMat_}, {"recordUndo", false}});
+                scene.updateMaterial(activeMaterial_, scrubBeforeMat_);
             } else if (scrubFieldId_ >= kPosX && scrubFieldId_ <= kSclZ && scrubIsUvProj_) {
                 uvProjDirty_      = true;
                 uvProjRecordUndo_ = false;
@@ -98,8 +97,8 @@ void EditorUi::cancelActiveInteractions(SceneStore& scene,
                     else                    scene.setLocalTransform(rs.id, rs.beforeLocal);
                 }
             } else if (scrubFieldId_ >= kPosX && scrubFieldId_ <= kSclZ && scrubEntity_.isValid() && scene.isAlive(scrubEntity_)) {
-                if (scrubAffectsPivot_) bus.dispatch("transform.setPivot", {{"entity", scrubEntity_}, {"pivot", scrubBeforePivot_}, {"recordUndo", false}});
-                else                    bus.dispatch("transform.setLocal", {{"entity", scrubEntity_}, {"matrix", scrubBeforeLocal_}, {"recordUndo", false}});
+                if (scrubAffectsPivot_) scene.setLocalPivot(scrubEntity_, scrubBeforePivot_);
+                else                    scene.setLocalTransform(scrubEntity_, scrubBeforeLocal_);
             } else if (!scrubBeforeAttr_.empty()) {
                 restoreAttrSnaps(scene, scrubBeforeAttr_);
             } else {
@@ -166,7 +165,7 @@ void EditorUi::cancelActiveInteractions(SceneStore& scene,
                 else                          scene.setLocalTransform(rs.id, rs.beforeLocal);
             }
         } else if (isMatEd && activeMaterial_ < scene.materials().size()) {
-            bus.dispatch("material.update", {{"materialId", activeMaterial_}, {"material", editSessionBeforeMat_}, {"recordUndo", false}});
+            scene.updateMaterial(activeMaterial_, editSessionBeforeMat_);
         } else if (!editSessionBeforeAttr_.empty()) {
             restoreAttrSnaps(scene, editSessionBeforeAttr_);
         } else if (editFieldId_ == kMeshCreaseDeg) {
@@ -227,7 +226,7 @@ void EditorUi::cancelActiveInteractions(SceneStore& scene,
     suppressNextEnumClick_ = false;
     if (hslBarDragging_ >= 0) {
         if (!matAutoSplitActive_ && activeMaterial_ < scene.materials().size()) {
-            bus.dispatch("material.update", {{"materialId", activeMaterial_}, {"material", hslBeforeMat_}, {"recordUndo", false}});
+            scene.updateMaterial(activeMaterial_, hslBeforeMat_);
         }
         hslBarDragging_ = -1;
     }

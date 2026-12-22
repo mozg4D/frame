@@ -7,7 +7,6 @@
 
 #include "ws_hub.hpp"
 #include "mcp_json.hpp"
-#include "mcp_legacy_filter.hpp"
 #include "mcp_register.hpp"
 
 #include <fcntl.h>
@@ -111,7 +110,7 @@ Json buildCuratedToolsList() {
         Json p = Json::makeObject();
         p.set("query", propStr("Optional case-insensitive keyword filter (e.g. 'spline', 'material', 'render', 'authorData'). Omit to list all tool names."));
         tools.arr.push_back(makeToolDef("frame_tools_search",
-            "Search all ~125 native/PWA frameAI tools and inspect their exact JSON parameter schemas.", std::move(p)));
+            "Search all native/PWA frameAI tools and inspect their exact JSON parameter schemas.", std::move(p)));
     }
 
     // 3. frame_call
@@ -359,10 +358,6 @@ std::string handleMcpRequest(FrameHubServer& hub, std::string_view rawJson) {
             payload.set("op", Json::makeString("listTools"));
         } else if (toolName == "frame_call") {
             const std::string subTool = cleanArgs.getString("tool");
-            if (isLegacyNativeTool(subTool)) {
-                return dumpJson(makeRpcOk(id, makeToolTextResult(
-                    "Legacy native command '" + subTool + "' is disabled in MCP; use frame_tools_search to find the canonical frameAI tool.", true)));
-            }
             payload.set("op", Json::makeString("call"));
             payload.set("tool", Json::makeString(subTool));
             if (const Json* sub = cleanArgs.get("args"); sub && sub->isObject()) payload.set("args", *sub);
@@ -370,13 +365,6 @@ std::string handleMcpRequest(FrameHubServer& hub, std::string_view rawJson) {
         } else if (toolName == "frame_batch") {
             payload.set("op", Json::makeString("batch"));
             if (const Json* c = cleanArgs.get("calls"); c && c->isArray()) {
-                for (const auto& entry : c->arr) {
-                    const std::string cn = !entry.getString("tool").empty() ? entry.getString("tool") : entry.getString("name");
-                    if (isLegacyNativeTool(cn)) {
-                        return dumpJson(makeRpcOk(id, makeToolTextResult(
-                            "Legacy native command '" + cn + "' is disabled in MCP; use frame_tools_search to find the canonical frameAI tool.", true)));
-                    }
-                }
                 payload.set("calls", *c);
             } else {
                 payload.set("calls", Json::makeArray());
@@ -406,7 +394,6 @@ std::string handleMcpRequest(FrameHubServer& hub, std::string_view rawJson) {
                     Json filtered = Json::makeArray();
                     for (const auto& item : toolsArrPtr->arr) {
                         const std::string rawName = item.getString("name");
-                        if (isLegacyNativeTool(rawName)) continue;
                         const std::string nm = net::toLowerAscii(rawName);
                         const std::string ds = net::toLowerAscii(item.getString("description"));
                         if (nm.find(q) != std::string::npos || ds.find(q) != std::string::npos) {
@@ -418,7 +405,6 @@ std::string handleMcpRequest(FrameHubServer& hub, std::string_view rawJson) {
                     Json compact = Json::makeArray();
                     for (const auto& item : toolsArrPtr->arr) {
                         const std::string rawName = item.getString("name");
-                        if (isLegacyNativeTool(rawName)) continue;
                         Json c = Json::makeObject();
                         c.set("name", Json::makeString(rawName));
                         c.set("description", Json::makeString(item.getString("description")));
@@ -442,7 +428,9 @@ std::string handleMcpRequest(FrameHubServer& hub, std::string_view rawJson) {
             return dumpJson(makeRpcOk(id, std::move(res)));
         }
 
-        return dumpJson(makeRpcOk(id, makeToolTextResult(dumpJson(result))));
+        // Native replies carry the frameAI envelope, including batch preflight errors.
+        const bool failed = result.isObject() && !result.getBool("ok", true);
+        return dumpJson(makeRpcOk(id, makeToolTextResult(dumpJson(result), failed)));
     }
 
     if (isNotification) return {};
