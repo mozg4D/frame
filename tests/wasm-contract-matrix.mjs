@@ -50,7 +50,8 @@ function record(type, raw, flags = 0) {
 
 export async function wasmContractMatrix() {
   const wasmBytes = await readFile(new URL('wasm/frame-core.wasm', root));
-  const api = await loadFrameWasm(wasmBytes);
+  const wasmModule = await WebAssembly.compile(wasmBytes);
+  const api = await loadFrameWasm(wasmModule);
   const accelerated = Function(codecSource + ';return createFrameHashCodec();')();
   accelerated.attachWasm(api);
   const checks = [], calls = new Map(), started = performance.now();
@@ -60,6 +61,16 @@ export async function wasmContractMatrix() {
     try { await run(); const ms = performance.now() - at; assert(ms < budgetMs, `Completed operation took ${ms.toFixed(1)} ms, budget ${budgetMs} ms`); checks.push({name, pass: true, ms, budgetMs}); }
     catch (error) { checks.push({name, pass: false, ms: performance.now() - at, budgetMs, error: error.stack || error.message}); }
   };
+
+  await check('Frame WASM exports match browser, worker and standalone loader references', async () => {
+    const hosts = await Promise.all(['index.html', 'native/wasm/frame_wasm_loader.mjs']
+      .map(path => readFile(new URL(path, root), 'utf8')));
+    const references = new Set(hosts.flatMap(source =>
+      Array.from(source.matchAll(/\.(frame_wasm_\w+)\b/g), match => match[1])));
+    const exports = WebAssembly.Module.exports(wasmModule)
+      .map(item => item.name).filter(name => name.startsWith('frame_wasm_'));
+    assert.deepEqual(exports.sort(), [...references].sort());
+  });
 
   // Every integer/floating word boundary, both byte alignments and raw bit patterns.
   const lengths = [0, 1, 2, 3, 7, 31, 32, 33, 1023, 1024, 1025];

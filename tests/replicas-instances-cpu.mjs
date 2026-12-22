@@ -42,7 +42,7 @@ const {instanceSplineCPUChecks} = await (async () => {
   const mixedCopy=add('mixedCopy','instance',null,'hmixed');
   check('Mixed group Instance filters each leaf without duplicating or losing occurrence frames',()=>assert.deepEqual(api.splineSources(mixedCopy,[],new Set(),true,null,true).map(r=>[r.node.id,r.instances.map(n=>n.id)]),[['profile',['mixedCopy']]]));
   const FM=Function('return ('+extractValue(html,'const FM=')+')')(),worlds=new Map(),pivots=new Map();
-  const functions=extractBetween(html,'function instanceSourceFrame(','function instanceCreationFrame('),math=Function('FM','objectWorld','objectPivot','objectReference','objectRelativeFrame',functions+';return {splineOccurrenceFrame,splineOccurrencePivot};')(FM,h=>worlds.get(h)||FM.I(),h=>pivots.get(h)||FM.I(),objectReference,(from,to)=>FM.mul(FM.inv(worlds.get(to)||FM.I()),worlds.get(from)||FM.I())),near=(a,b)=>assert.ok(a.every((v,i)=>Math.abs(v-b[i])<1e-8),JSON.stringify({a:[...a],b:[...b]}));
+  const functions=extractBetween(html,'function splineOccurrenceFrame(','function instanceCreationFrame('),math=Function('FM','objectWorld','objectPivot','objectReference','objectRelativeFrame',functions+';return {splineOccurrenceFrame,splineOccurrencePivot};')(FM,h=>worlds.get(h)||FM.I(),h=>pivots.get(h)||FM.I(),objectReference,(from,to)=>FM.mul(FM.inv(worlds.get(to)||FM.I()),worlds.get(from)||FM.I())),near=(a,b)=>assert.ok(a.every((v,i)=>Math.abs(v-b[i])<1e-8),JSON.stringify({a:[...a],b:[...b]}));
   worlds.set('hsource',FM.translation([4800,200,30]));pivots.set('hsource',FM.translation([5,7,0]));worlds.set('hcopy',FM.translation([120,230,340]));worlds.set('hex',FM.translation([-10,20,30]));
   check('Source stock placement cancels, authored source pivot stays at occurrence origin',()=>{const m=math.splineOccurrenceFrame('hsource','hex',[copy]);near(FM.point(m,[5,7,0]),[130,210,310]);near(FM.point(m,[15,27,0]),[140,230,310]);});
   const shear=FM.I();shear[0]=-2;shear[4]=.4;shear[5]=3;shear[10]=.5;shear.set([120,230,340],12);worlds.set('hcopy',shear);
@@ -63,7 +63,7 @@ export {instanceSplineCPUChecks};
 const {instancePolygonCageChecks} = await (async () => {
   const _logs = [], console = createCapturedConsole(_logs);
   async function instancePolygonCageChecks(){
- const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),code=extractBetween(html,'function replicaDisplay(mesh)','function selectedId('),checks=[],timings=[];
+ const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),code=extractBetween(html,'function replicaDisplay(mesh)','function splineBounds('),checks=[],timings=[];
  const I=()=>[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1],mul=(a,b)=>Array.from({length:16},(_,i)=>{const row=i%4,col=i>>2;let v=0;for(let k=0;k<4;k++)v+=a[k*4+row]*b[col*4+k];return v;});
  const test=(name,fn)=>{try{fn();checks.push({name,pass:true});}catch(e){checks.push({name,pass:false,error:e.stack});}};
  function fixture(source=code,{curve=false,selected=true,mode='polygon',shading='solid'}={}){
@@ -109,14 +109,13 @@ function span(from,to){
  return extractBetween(text,from,to);
 }
 const safe=span('const frameReplicaArrayMax=', 'function surfacePlacements(');
-const pathIndices=extractFunction(text,'frameClonerPathIndices');
 const selection=extractFunction(text,'unionSelectionBounds');
 const {loadActualBrowserFrameWasmCore}=await import('./wasm-browser-core.mjs');
 const core=await loadActualBrowserFrameWasmCore();
 const {frameClonerPlacementCount,countChecked,layout,pathIndex,union,selectionBytes}=new Function('FrameWasmCore',`
- ${safe}${pathIndices}${selection}
+ ${safe}${selection}
  return {frameClonerPlacementCount,countChecked:frameReplicaPlacementCount,layout:frameReplicaLayout,
-   pathIndex:frameClonerPathIndices,union:unionSelectionBounds,selectionBytes:frameReplicaSelectionBytes};
+   pathIndex:FrameWasmCore.clonerPathIndices,union:unionSelectionBounds,selectionBytes:frameReplicaSelectionBytes};
 `)(core);
 
 const radial=count=>({type:'radial',count});
@@ -154,7 +153,7 @@ for(const length of [1.27,10,23,-1+21.25])for(const step of [.125,1,2.13,60])
  }
 assert.deepEqual(pathIndex(15e6,1,0,false),[0,15000001]);
 assert.deepEqual(pathIndex(15e6,1,0,true),[0,15000000]);
-assert.throws(()=>pathIndex(1,Number.MIN_VALUE,0,false),/safe integer/);
+assert.equal(pathIndex(1,Number.MIN_VALUE,0,false),null,'Reject intervals beyond safe integer precision');
 
 // The indexed generator must use the exact prior global seeded sequence,
 // including all draws for placements skipped by alternate source families.
@@ -260,7 +259,7 @@ function part(a,b){
  return extractBetween(html,a,b);
 }
 const snippets=part('function bindNumber(input,o){',"FrameViewWindows.onDocument('pointerdown',e=>{if(numericSession")+
- part('function openDialog(title,html,accept=',"$('dialogClose').onclick");
+ part('const frameClonerCountFields=',"FrameViewWindows.onDocument('pointerdown',");
 const setup=new Function('stat',`
  ${snippets}
  class Control extends EventTarget {

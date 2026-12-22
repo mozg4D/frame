@@ -123,10 +123,6 @@ set(GEOM_EXPORTS
     _frame_wasm_plane_slice
     _frame_wasm_spline_patch_eval
     _frame_wasm_spline_patch_rmf_plan
-    _frame_wasm_quad_patch_bvh
-    _frame_wasm_quad_patch_bvh_bytes
-    _frame_wasm_quad_patch_bvh_free
-    _frame_wasm_quad_patch_topo
     _frame_wasm_param_solid_from_spl1
     _frame_wasm_uv_project
     _frame_wasm_procedural_plant

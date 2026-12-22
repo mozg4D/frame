@@ -1,13 +1,3 @@
 [
-  "3d-printer/plugin.json",
-  "atomic/plugin.json",
-  "mill/plugin.json",
-  "thermal/plugin.json",
-  "structural/plugin.json",
-  "circuit/plugin.json",
-  "cfd/plugin.json",
-  "magneto/plugin.json",
-  "cut/plugin.json",
-  "rf/plugin.json",
-  "optics/plugin.json"
+  "atomic/plugin.json"
 ]

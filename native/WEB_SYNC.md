@@ -2,6 +2,11 @@
 
 ## December 22, 2026
 
+- **Runtime cleanup and plugin archive (`2026 22 dec 16:36`)**
+  - Removed the unused web Quad Patch BVH and topology bridge and its four WASM exports. The native DX12 solver and the shared geometry library remain intact. The release build still uses `-O3`, LTO and SIMD128.
+  - The WASM contract matrix now compares all `frame_wasm_*` exports with the references in the browser, embedded workers and standalone loader. The Slang sync tool emits only the helpers reachable from the WGSL wrappers.
+  - Both plugin grids and catalogues now contain Atomic alone. The other ten packages and their original catalogues are preserved in `_archive/plugins-2026-12-22.zip`. Core browser tests own their box fixture independently of 3D Printer.
+
 - **Plane slice and polygon history (`2026 22 dec 13:53`):**
   - The shared C++ plane slicer distinguishes an unchanged mesh from a cut or a failed operation. The editor keeps the original mesh and history when the retained half already contains every indexed vertex within the clipping tolerance. WASM returns the input geometry in that case.
   - The polygon matrix copies the edge flags of both grids and recognizes the specific Bridge rejection for an occupied span. It checks that accepted pairs add two triangles and rejected pairs leave all mesh bytes and history intact. All 200 polygon cases passed, including case 13. The frozen JavaScript kernel agreed on all 141 disjoint pairs (70 accepted, 71 rejected).

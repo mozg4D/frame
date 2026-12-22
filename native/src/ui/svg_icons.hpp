@@ -198,18 +198,8 @@ enum class IconId : u16 {
     PlantLavender,
     PlantIris,
 
-    // 11 Canonical HTML Plugins (32x32)
-    Plugin3dPrinter,
+    // Plugins (32x32)
     PluginAtomic,
-    PluginMill,
-    PluginThermal,
-    PluginStructural,
-    PluginCircuit,
-    PluginCfd,
-    PluginMagneto,
-    PluginCut,
-    PluginRf,
-    PluginOptics,
 
     // UI Slot & Curves Utility SVGs
     TexClearLarge,
@@ -441,29 +431,9 @@ inline const SvgIconSpec& getSvgIconSpec(IconId id) {
         {IconId::PlantIris, 24, 24,
          R"SVG(<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path d="M12 22v-9m0 6-6-4m6 2 6-4m-6-2Q7 7 3 10l2 4 7-2 7 2 2-4q-4-3-9 1zm0 0Q6 8 9 4q1-2 3 1 2-3 3-1 3 4-3 7z" fill="none" stroke="#a4b3a0" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round"/></svg>)SVG"},
 
-        // 11 Canonical HTML Plugins (32x32)
-        {IconId::Plugin3dPrinter, 32, 32,
-         R"SVG(<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32" fill="#92aaa4"><path fill-rule="evenodd" d="M5.5 19.5q2-.1 4-.4V18H13v-6.9l-.5.1v-1l1.5-.2V7.8q0-.8 1-.8t1 .8v2l5-.6v1l-.5.1-.5 5.1q2.7-.9 6-.9.6 0 .5.7c-.3 3.8-2.7 7.1-6.5 8.8H7.2l-1.9-3.8q-.3-.7.2-.7zM15 18.4v-4.8c0-2.2 3.2-2.2 3.2-.1L18 17.6q-1.5.6-3 .8zM25.5 16.2a.5.8 0 1 0-1 0a.5.8 0 1 0 1 0z"/></svg>)SVG"},
+        // Plugins (32x32)
         {IconId::PluginAtomic, 32, 32,
          R"SVG(<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32"><g fill="none" stroke="#7bbcd2" stroke-width="1"><ellipse cx="16" cy="16" rx="12" ry="4"/><ellipse cx="16" cy="16" rx="6" ry="12" transform="rotate(35 16 16)"/><ellipse cx="16" cy="16" rx="6" ry="12" transform="rotate(-35 16 16)"/></g><g fill="#7bbcd2"><circle cx="16" cy="16" r="2.5"/><circle cx="5" cy="14" r="1.5"/><circle cx="21" cy="7" r="1.5"/><circle cx="21" cy="25" r="1.5"/></g></svg>)SVG"},
-        {IconId::PluginMill, 32, 32,
-         R"SVG(<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32" fill="none" stroke="#92aaa4" stroke-width="1" stroke-linecap="square" stroke-linejoin="miter"><path d="M5.5 25.5h21M7.5 25.5v-19h17v19M9.5 10.5h13M14.5 10.5v7h4v-7M16.5 17.5v4M13.5 22.5h6M10.5 25.5v-3h12v3"/></svg>)SVG"},
-        {IconId::PluginThermal, 32, 32,
-         R"SVG(<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32" fill="none" stroke="#dc9c76" stroke-width="1"><path stroke-linecap="square" stroke-linejoin="miter" d="M7.5 11.5 16.5 6.5 25.5 11.5v10l-9 5-9-5zM7.5 11.5l9 5 9-5M16.5 16.5v10"/><path stroke-width="1.5" stroke-linecap="round" d="M12.5 16.5c-2 2 2 3 0 5M16.5 16.5c-2 2 2 3 0 5M20.5 16.5c-2 2 2 3 0 5"/></svg>)SVG"},
-        {IconId::PluginStructural, 32, 32,
-         R"SVG(<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32" fill="none" stroke="#dfaa68" stroke-width="1" stroke-linejoin="miter"><path d="M7.5 9.5h17v15h-17zM7.5 9.5l17 15M24.5 9.5l-17 15M7.5 17.5h17M16.5 9.5v15"/><path stroke-linecap="square" d="M5.5 26.5h6m9 0h6M8.5 24.5v2m15-2v2M16.5 4.5v4m-2-2 2 2 2-2"/></svg>)SVG"},
-        {IconId::PluginCircuit, 32, 32,
-         R"SVG(<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32" fill="none" stroke="#b8d1bd" stroke-width="1" stroke-linecap="square" stroke-linejoin="miter"><path d="M4.5 16.5h5l2-4 3 8 3-8 3 8 2-4h5M5.5 15.5v-8h21v8M5.5 17.5v8h21v-8"/><circle cx="5.5" cy="16.5" r="1.5" fill="#1c1c1c"/><circle cx="26.5" cy="16.5" r="1.5" fill="#1c1c1c"/></svg>)SVG"},
-        {IconId::PluginCfd, 32, 32,
-         R"SVG(<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32" fill="none" stroke="#73adc7" stroke-width="1" stroke-linejoin="miter"><path d="M10.5 10.5 19.5 5.5l8 5v11l-9 5-8-5zM10.5 10.5l8 5 9-5M18.5 15.5v11"/><path stroke-width="1.5" stroke-linecap="round" d="M5.5 13.5h6m-6 5h10m-10 5h6M14.5 16.5l2 2-2 2"/></svg>)SVG"},
-        {IconId::PluginMagneto, 32, 32,
-         R"SVG(<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32"><path d="M8 9h5v10a3 3 0 0 0 6 0V9h5v10a8 8 0 0 1-16 0Z" fill="#a57dbe"/><path d="M8 6h5v4H8zm11 0h5v4h-5z" fill="#cfc0d7"/></svg>)SVG"},
-        {IconId::PluginCut, 32, 32,
-         R"SVG(<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32"><g fill="none" stroke="#c6a377" stroke-width="1.5" stroke-linejoin="round"><path d="M6 23.5h20v3H6zM13.5 5.5h5v6l-2.5 4-2.5-4z"/><path d="M16 16v6" stroke="#e1ba88"/><path d="m12 19-2-2m10 2 2-2M9 25h4m6 0h4"/></g></svg>)SVG"},
-        {IconId::PluginRf, 32, 32,
-         R"SVG(<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32" fill="none" stroke="#7ab7cf" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 13.5h5v5h-5zM9.5 10.5a8 8 0 0 0 0 11M22.5 10.5a8 8 0 0 1 0 11M6.5 7.5a12 12 0 0 0 0 17M25.5 7.5a12 12 0 0 1 0 17"/></svg>)SVG"},
-        {IconId::PluginOptics, 32, 32,
-         R"SVG(<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32"><g fill="none" stroke="#8fcbd6" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M14 5C10 10.5 10 21.5 14 27C18 21.5 18 10.5 14 5Z"/><path d="M3 8H9M3 16H9M3 24H9M19.5 8L29 16L19.5 24M19.5 16H29"/></g></svg>)SVG"},
 
         // UI Slot & Curves Utility SVGs
         {IconId::TexClearLarge, 20, 20,

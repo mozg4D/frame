@@ -5,7 +5,7 @@ import {fileURLToPath} from "node:url";
 import {createHash} from "node:crypto";
 import {launch, ready, serve} from "../tools/browser.mjs";
 import {chromium} from "playwright";
-import {box} from "../plugins/3d-printer/tests/slicer.mjs";
+import {box} from "./box-fixture.mjs";
 import {extractBetween} from "./source-extract.mjs";
 
 // --- plugin-infrastructure.mjs ---
@@ -15,6 +15,8 @@ const {pluginLayoutChecks, pluginInfrastructureChecks} = await (async () => {
  const catalogue=JSON.parse(await readFile(new URL('index.json',root),'utf8')),checks=[];
  const directories=(await readdir(root,{withFileTypes:true})).filter(e=>e.isDirectory()).map(e=>e.name).sort();
  assert.deepEqual(directories,catalogue.map(path=>path.split('/')[0]).sort(),'Every plugin directory belongs to the catalogue');
+ const icons=JSON.parse(await readFile(new URL('icons.json',root),'utf8'));
+ assert.deepEqual(icons.map(row=>row.id),catalogue.map(path=>path.split('/')[0]),'Icon order follows the installed plugin catalogue');
  for(const id of directories.filter(pluginEnabled)){
   const folder=new URL(id+'/',root),entries=await readdir(folder,{withFileTypes:true});
   assert.deepEqual(entries.filter(e=>e.isFile()).map(e=>e.name).sort(),['AGENTS.md','icon.svg','plugin.js','plugin.json'],id+' has exactly four plugin files');

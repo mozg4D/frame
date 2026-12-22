@@ -4,7 +4,7 @@ import {fileURLToPath} from "node:url";
 import {launch, ready} from "../tools/browser.mjs";
 import {readFile, writeFile, mkdir} from "node:fs/promises";
 import {createHash} from "node:crypto";
-import {box} from "../plugins/3d-printer/tests/slicer.mjs";
+import {box} from "./box-fixture.mjs";
 
 // --- material-startup-browser.mjs ---
 const {materialStartupChecks} = (() => {

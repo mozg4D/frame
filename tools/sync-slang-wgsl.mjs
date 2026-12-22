@@ -173,9 +173,7 @@ const TARGETS = [
       const d2e = findByPrefix(decls, 'fn', 'frameDirToEquirect').name;
       const e2d = findByPrefix(decls, 'fn', 'frameEquirectToDir').name;
       const fs = findByPrefix(decls, 'fn', 'fresnelSchlick').name;
-      const fd = findByPrefix(decls, 'fn', 'fresnelDielectric').name;
       const gd = findByPrefix(decls, 'fn', 'ggxD').name;
-      const gl = findByPrefix(decls, 'fn', 'ggxLambda').name;
       const g1 = findByPrefix(decls, 'fn', 'ggxG1').name;
       const g2 = findByPrefix(decls, 'fn', 'ggxG2').name;
       const ms = findByPrefix(decls, 'fn', 'ggxMultiScatterScale').name;
@@ -188,9 +186,7 @@ const TARGETS = [
         `fn dirToEquirect(d: vec3f) -> vec2f { return ${d2e}(d); }`,
         `fn equirectToDir(uv: vec2f) -> vec3f { return ${e2d}(uv); }`,
         `fn fresnelSchlick(cosT: f32, f0: vec3f) -> vec3f { return ${fs}(cosT, f0); }`,
-        `fn fresnelDielectric(cosI_in: f32, etaI: f32, etaT: f32) -> f32 { return ${fd}(cosI_in, etaI, etaT); }`,
         `fn ggxD(nh: f32, a2: f32) -> f32 { return ${gd}(nh, a2); }`,
-        `fn ggxLambda(cosT: f32, a2: f32) -> f32 { return ${gl}(cosT, a2); }`,
         `fn ggxG1(cosT: f32, a2: f32) -> f32 { return ${g1}(cosT, a2); }`,
         `fn ggxG2(nv: f32, nl: f32, a2: f32) -> f32 { return ${g2}(nv, nl, a2); }`,
         `fn ggxMultiScatterScale(f0: vec3f, rough: f32, nv: f32) -> vec3f { return ${ms}(f0, rough, nv); }`,
@@ -205,11 +201,9 @@ const TARGETS = [
     entry: 'csSyncPtTonemap',
     sources: ['shared/frame_pbr.slang', 'shared/wgsl_sync_exports.slang'],
     wrap(decls) {
-      const ac = findByPrefix(decls, 'fn', 'agxDefaultContrast').name;
       const tm = findByPrefix(decls, 'fn', 'agxToneMap').name;
       const sr = findByPrefix(decls, 'fn', 'frameLinearToSRGB').name;
       return [
-        `fn agxDefaultContrast(x: vec3f) -> vec3f { return ${ac}(x); }`,
         `fn agxTonemap(color: vec3f) -> vec3f { return ${tm}(color); }`,
         `fn linearToSRGB(c: vec3f) -> vec3f { return ${sr}(c); }`,
       ].join('\n');
@@ -283,11 +277,8 @@ const TARGETS = [
       const sh = findByPrefix(decls, 'fn', 'fpOrgShiftEdge').name;
       const b0 = findByPrefix(decls, 'fn', 'fpOrgLoadB0').name;
       const b3 = findByPrefix(decls, 'fn', 'fpOrgLoadB3').name;
-      const cdq = findByPrefix(decls, 'fn', 'fpOrgEdgeCDQuad').name;
       const cd = findByPrefix(decls, 'fn', 'fpOrgEdgeCD').name;
       const lag = findByPrefix(decls, 'fn', 'fpLagrange5').name;
-      const sn = findByPrefix(decls, 'fn', 'fpOrgSectionNormal').name;
-      const ss = findByPrefix(decls, 'fn', 'fpOrgSurfaceShift').name;
       const tri = findByPrefix(decls, 'fn', 'fpEvalOrgTriPosRaw').name;
       const quad = findByPrefix(decls, 'fn', 'fpEvalOrgQuadCore').name;
       return [
@@ -301,11 +292,8 @@ const TARGETS = [
         `fn orgShiftEdge(c: array<vec3f, 4>, refP: vec3f) -> array<vec3f, 4> { return fromFpCubic(${sh}(toFpCubic(c), refP)); }`,
         `fn orgLoadB0(cPrev: array<vec3f, 4>, cCur: array<vec3f, 4>) -> vec3f { return ${b0}(toFpCubic(cPrev), toFpCubic(cCur)); }`,
         `fn orgLoadB3(cCur: array<vec3f, 4>, cNext: array<vec3f, 4>) -> vec3f { return ${b3}(toFpCubic(cCur), toFpCubic(cNext)); }`,
-        `fn orgEdgeCDQuad(cPrev: array<vec3f, 4>, cCur: array<vec3f, 4>, cNext: array<vec3f, 4>, cOpp: array<vec3f, 4>) -> OrgEdgeCD { return fromFpEdgeCD(${cdq}(toFpCubic(cPrev), toFpCubic(cCur), toFpCubic(cNext), toFpCubic(cOpp))); }`,
         `fn orgEdgeCD(cPrev: array<vec3f, 4>, cCur: array<vec3f, 4>, cNext: array<vec3f, 4>) -> OrgEdgeCD { return fromFpEdgeCD(${cd}(toFpCubic(cPrev), toFpCubic(cCur), toFpCubic(cNext))); }`,
         `fn orgLagrange5(p0: vec3f, p1: vec3f, p2: vec3f, p3: vec3f, p4: vec3f, t: f32) -> vec3f { return ${lag}(p0, p1, p2, p3, p4, t); }`,
-        `fn orgSectionNormal(a: array<vec3f, 4>, b: array<vec3f, 4>, t: f32) -> vec3f { return ${sn}(toFpCubic(a), toFpCubic(b), t); }`,
-        `fn orgSurfaceShift(a: array<vec3f, 4>, b: array<vec3f, 4>, t: f32) -> f32 { return ${ss}(toFpCubic(a), toFpCubic(b), t); }`,
         `fn evalOrgTriPosRaw(c0: array<vec3f, 4>, c1: array<vec3f, 4>, c2: array<vec3f, 4>, cd0: OrgEdgeCD, cd1: OrgEdgeCD, cd2: OrgEdgeCD, w1: f32, w2: f32) -> vec3f { return ${tri}(toFpCubic(c0), toFpCubic(c1), toFpCubic(c2), toFpEdgeCD(cd0), toFpEdgeCD(cd1), toFpEdgeCD(cd2), w1, w2); }`,
         `fn evalOrgQuadCore(c0: array<vec3f, 4>, c1: array<vec3f, 4>, c2: array<vec3f, 4>, c3: array<vec3f, 4>, uIn: f32, vIn: f32) -> OrgQuadCore { let r = ${quad}(toFpCubic(c0), toFpCubic(c1), toFpCubic(c2), toFpCubic(c3), uIn, vIn); return OrgQuadCore(r.${qcFields[0].name}, r.${qcFields[1].name}, r.${qcFields[2].name}); }`,
       ].join('\n');
@@ -451,10 +439,23 @@ function compileTargetWgsl(slangc, target, priorFnSigs) {
   const allDecls = splitTopLevelDecls(raw);
   const kept = [];
   const emittedFnSigs = new Map();
+  const wrappers = target.wrap(allDecls);
+  // Slang can emit unused helpers such as generated struct constructors.
+  // Follow calls from the public wrappers, preserving the original declaration order.
+  const helpers = new Map(allDecls.filter(d => d.kind === 'fn').map(d => [d.name, d.text]));
+  const used = new Set();
+  function visitCalls(source) {
+    for (const [, name] of source.matchAll(/\b([A-Za-z_]\w*)\s*\(/g)) {
+      if (!helpers.has(name) || used.has(name)) continue;
+      used.add(name);
+      visitCalls(helpers.get(name));
+    }
+  }
+  visitCalls(wrappers);
   for (const d of allDecls) {
     if (d.kind === 'var') continue;
     if (d.kind === 'struct' && /^Sync/.test(d.name)) continue;
-    if (d.kind === 'fn' && (d.isCompute || /^csSync/.test(d.name))) continue;
+    if (d.kind === 'fn' && !used.has(d.name)) continue;
     if (d.kind === 'fn' && priorFnSigs && priorFnSigs.has(d.name)) {
       const got = fnTypeSig(d.text);
       const exp = priorFnSigs.get(d.name);
@@ -467,7 +468,6 @@ function compileTargetWgsl(slangc, target, priorFnSigs) {
     kept.push(compactWgslDecl(d.text));
   }
 
-  const wrappers = target.wrap(allDecls);
   const body = [...kept, wrappers].join('\n\n').trim();
   checkWgslHygiene(body, target.id);
   return { body, emittedFnSigs };
