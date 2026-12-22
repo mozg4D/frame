@@ -1,6 +1,6 @@
 # Frame AI API v1.3
 
-The application exposes `window.frameAI` inside `index.html`, without a network listener, external runtime scripts, a second scene model, or automatic geometry readback. Source of truth for tool names and JSON schemas:
+The PWA exposes `window.frameAI` inside `index.html`. Read its current tool names and input schemas with `listTools()`. For desktop and MCP differences see the [unified core baseline](../UNIFIED_CORE_PLAN.md#baseline).
 
 ```js
 await frameAI.ready;
@@ -40,7 +40,9 @@ Generator `evaluation.report.diagnostics` exposes `generatedFamily`, `knownSurfa
 
 ## Batch, placement and measurement
 
-`frameAI.batch(commands, {continueOnError:false})` and `frameAI.call('api.batch', {commands,continueOnError})` reserve one FIFO slot. Commands run consecutively and return ordered `{index,name,ok,result|error}` receipts plus `completed`. Direct argument schemas are checked before execution. Arguments can reference an earlier result using `{$ref:'alias.hash'}` or `{$ref:'0.hash'}`. Reference-dependent validation occurs when that command runs. Batches stop on the first error unless requested otherwise, retain completed edits and each command's Undo, and reject nested batches. They are not atomic transactions.
+`frameAI.batch(commands, {continueOnError:false})` and `frameAI.call('api.batch', {commands,continueOnError})` reserve one FIFO slot. Commands run consecutively and return ordered `{index,name,ok,result|error}` receipts plus `completed`. Direct argument schemas are checked before execution. Arguments can reference an earlier result using `{$ref:'alias.hash'}` or `{$ref:'0.hash'}`. Reference-dependent validation occurs when that command runs. Ordinary batches stop on the first error by default, retain completed edits and each command's Undo, and reject nested batches.
+
+The optional `atomic:true` requests one Undo and rollback on failure. It excludes `continueOnError:true`. Avoid relying on rollback in the native editor until the [history boundary defect](../UNIFIED_CORE_PLAN.md#execution-order) is fixed. The Hub's `frame_batch` shortcut currently forwards only `calls` and `stopOnError`.
 
 ```js
 const result = await frameAI.batch([
@@ -86,7 +88,7 @@ await frameAI.call('collab.release', {session,claim:note.claim.id});
 await frameAI.call('collab.leave', {session});
 ```
 
-Use `collab.run` with `name:'api.batch'` for a dependent command sequence. Batches keep their existing per-command Undo and partial-completion semantics: a complete request receipt can contain a batch result with `ok:false`. Coordination tools belong outside batches. Always await dependent requests or put them in one batch; concurrent submissions are scheduled when admitted to the native queue. Existing direct `frameAI.call` clients remain supported and their mutation events have a null participant.
+Use `collab.run` with `name:'api.batch'` for a dependent command sequence. By default, each command keeps its own Undo. A complete request receipt can contain a batch result with `ok:false`. Coordination tools belong outside batches. Always await dependent requests or put them in one batch; concurrent submissions are scheduled when admitted to the native queue. Existing direct `frameAI.call` clients remain supported and their mutation events have a null participant.
 
 `collab.message({session,to:otherParticipantId,text})` publishes an addressed message; omit `to` to broadcast. Messages are public within this page. Poll `collab.events({session,stream,after,limit})`, keep `stream`, and advance `after` to `nextCursor`, even when no addressed messages are returned. The feed includes presence, notes, request receipts, command activity and observed native revisions. `truncated` or `reset` means reread participants, claims and relevant scene state. Command targets in the feed are bounded hints; they are not a complete geometry/dependency change set. `scene.observed` reports an observed authoring revision, not proof of who made an edit.
 

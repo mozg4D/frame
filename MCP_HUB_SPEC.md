@@ -77,14 +77,14 @@ If `target` is omitted:
 
 Exposing all `frameAI` commands directly in `tools/list` wastes ~15–25k tokens per turn. Instead, `frame-hub.exe` exposes **14 focused tools** (~2k tokens total) plus full access to every `frameAI` command:
 
-Native and browser sessions expose the same command names. The native command registry is the source for discovery, schemas, direct calls and batch validation. The hub forwards requests to the selected session. It only applies the optional keyword query to search results. Unknown commands fail validation before a batch starts.
+At [the audit baseline](UNIFIED_CORE_PLAN.md#baseline), both hosts expose the same 153 command names. Each session supplies its own schemas, validation and results. The Hub forwards requests to the selected session and can filter the returned list by keyword. See U10 in the [unified core plan](UNIFIED_CORE_PLAN.md#execution-order) for the work required to share the registry and handlers.
 
 | MCP Tool | Maps to `frameAI` | Purpose |
 | :--- | :--- | :--- |
 | `frame_targets` | Hub-local | List all connected Native `Frame.exe` windows & PWA browser tabs |
 | `frame_tools_search` | `listTools` + filter | Search schemas of all `frameAI` tools by keyword (`spline`, `uv`, `physics`, `render`, …) |
 | `frame_call` | `call` | Call any `frameAI` tool by canonical name (`tool`, `args`) |
-| `frame_batch` | `batch` | Run an ordered batch of `frameAI` calls (`calls`, `stopOnError`) |
+| `frame_batch` | `batch` | Forward `calls` and `stopOnError`. Use `{name,args}` items on both hosts pending schema alignment. |
 | `scene_inspect` | `scene.inspect` | Read scene hierarchy, bounds, transforms, materials, build errors |
 | `scene_create` | `scene.create` | Create primitives, splines, groups, lights, generators, bolts/nuts/washers |
 | `scene_update` | `scene.update` | Update object metadata / parameters |
@@ -114,7 +114,7 @@ Text WebSocket frames (UTF-8 JSON):
   ```json
   { "type": "request", "id": "req_1", "payload": { "op": "call", "tool": "scene.inspect", "args": {} } }
   ```
-  Notice `payload` is **byte-for-byte identical** to the existing `frame::editor::executeFrameAiJson(payloadJson, cmdBus, scene)` protocol (`native/src/editor/frame_ai_bridge.hpp`) AND maps 1:1 to `window.frameAI.call` / `window.frameAI.batch` / `window.frameAI.listTools` in `index.html`!
+  The native adapter uses `executeFrameAiJson`. The web adapter calls `window.frameAI`. The Hub currently describes batch items with `tool` and forwards them unchanged. The PWA requires `name`, while native also accepts `tool`. Native batch items can carry JSON in a message string where browser results are structured. Test both transports before relying on common output.
 
 ---
 
@@ -131,7 +131,9 @@ Only configs whose parent directory already exists on the machine are updated.
 
 ---
 
-## 7. Implementation Checklist & Handoff Status
+## 7. Historical implementation checks
+
+The following observations belong to earlier builds. Record current qualification in [the sync log](native/WEB_SYNC.md) against the candidate commit.
 
 ### Phase 1 — `frame-hub.exe` Pure-C++23 MCP Server + Loopback WS Hub + Auto-Registrar
 - [x] `native/src/mcp_hub/mcp_json.hpp` — self-contained C++23 JSON DOM parser/serializer (zero external deps)
@@ -149,14 +151,13 @@ Only configs whose parent directory already exists on the machine are updated.
   - Sends `hello` (`kind: "native"`, current `.hash` path/name, PID, window focus) and `update` on focus / file open / save.
   - Dispatches incoming `{"type":"request","id":...,"payload":...}` to a thread-safe queue drained on the **main UI/DX12 thread** in `main.cpp` (with full hierarchy/CAD/GPU mesh refresh).
   - Added `view.screenshot` handler returning PNG base64 from `renderer.readbackColorRgbaSync(...)` so `view_screenshot` returns native MCP `image` (`image/png`) directly.
-- [ ] *(Optional follow-up polish)* Wait up to `1500 ms` if an interactive mouse drag/gesture is active before executing mutating MCP calls.
-- [ ] *(Optional follow-up polish)* Wrap `batch` calls in a single grouped Undo transaction when `atomicUndo: true` (resolves `Frame-notes.md` 2026-12-20 item #1).
+- [ ] Verify common gesture admission and `BUSY` behavior. Route atomic batches through the shared transaction service. The direct `api.batch` option is `atomic`. The shortcut currently omits it. See U0 and U10.
 
 ### Phase 3 — Browser PWA Integration (`index.html`)
 - [x] Added silent auto-connect bridge in `index.html` right after `window.frameAI = Object.freeze(...)`:
   - Connects `new WebSocket('ws://127.0.0.1:38450/attach')` with exponential backoff (`1.5s → 5s`, silent when no Hub is running).
   - Sends `hello` (`kind: "pwa"`, document name, `document.hasFocus()`) and `update` on `focus`/`blur`/interval.
-  - Dispatches incoming `request.payload` to `window.frameAI.listTools()` / `window.frameAI.call(tool, args)` / `window.frameAI.batch(calls, stopOnError)`, plus `view.screenshot` via `canvas.toDataURL('image/jpeg', 0.85)`, and replies with `{"type":"response","id":...}`.
+  - Dispatches incoming `request.payload` to `window.frameAI.listTools()` / `window.frameAI.call(tool, args)` / `window.frameAI.batch(calls, {continueOnError: stopOnError === false})`, plus `view.screenshot` via `canvas.toDataURL('image/jpeg', 0.85)`, and replies with `{"type":"response","id":...}`.
   - *(Note: `ws_hub.hpp` sets `Access-Control-Allow-Private-Network: true` on HTTP responses for Chromium Private Network Access.)*
 
 ### Phase 4 — End-to-End Qualification
