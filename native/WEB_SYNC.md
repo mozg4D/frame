@@ -1,6 +1,12 @@
 # Web (`index.html`) ↔ Native (`native/`) Sync Log
 
+Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
+
 ## December 22, 2026
+
+- **Unified core audit and plan** — [f0c7990](https://github.com/mozg4D/frame/tree/f0c7990e0524c66ee19a23dc4753531830f1f9f4) is the measured baseline. Both editors reported the same source ID and 153 tool names. The browser still owns editor operations in JavaScript, and the shipped WASM target omits `frame_editor`. The [baseline](../UNIFIED_CORE_PLAN.md#baseline) records the scope of the paired checks and the differences found.
+- **Next action** — U0.1. Reproduce rollback and partial Undo at 100 transforms in the native history tests and the shipped pair before changing the transaction implementation. Broad manual acceptance remains pending. This planning update changes no runtime artifacts.
+- **Cleanup** — superseded the old handoff, UI parity matrix and native roadmap. Deferred avatar work remains in the [wishlist](../wishlist.md). Removed the two offline repackers for the retired HTML font blob. `node tests/spline-surfaces-cpu.mjs --only=textPresets` passed 601 checks including the 591 glyphs supplied by WASM.
 
 - **Editor-unused WASM geometry exports removed (`2026 22 dec 18:20`)**
   - Removed the web-unused exports `frame_wasm_unite` (monolithic Unite; the editor uses the slab `unite_*` kernel), `retopo_qem`, `isotropic_remesh`, `subdivide`, `taubin_smooth`, `plane_slice`, `uv_project`, `spline_patch_eval`, `spline_patch_rmf_plan` with `rmf_plan_{header,free}`, `param_solid_from_spl1`, `procedural_plant` and `plant_texture_png`, plus `WasmRmfPlanHeader`, `WasmUniteOperandDesc`, their uncalled `FrameWasmCore` wrappers (`retopoQem`, `subdivide`, `planeSlice`, `evalSplinePatch`, `projectUv`, `gzipCompress`, `gzipDecompress`) and the matching standalone loader methods. The native C++ kernels (retopology, remesh, subdivision, Taubin, plane slice, UV projection, SplinePatch/RMF plan, parametric solids, plants) remain unchanged and keep serving the DX12 editor.
@@ -195,7 +201,7 @@
     - `frame_tests.exe` 10 suites (**1,148/1,148 PASS**, `0` failures, `0` D3D12 Debug Layer warnings): `SharedSlangParity` (22/22, `492.9 ms`), `Phase4WorklistPaging` (36/36, `578.3 ms`, 1-page vs 7-page bit-identical `maxChannelDiff = 0`, `diffPx = 0`, `pickMatch = 1`), `Dx12Hardware500k` (245/245, **500k instances `1.201 ms` GPU / `1.221 ms` CPU**, `CullPass1 0.111 ms`), `Stage2MaterialsAndGpuRmfSplinePatch` (22/22, `unique-patches.hash` 2,304 cells / `195,847` tris in `9.453 ms`), `SharedPwaCore` (257/257, `1,904.1 ms`), `CadBooleanAndRetopology` (42/42, `19.7 ms`), `QaParityAndRegressions` (63/63, `22,678.7 ms`), `Wave3RenderAndNavParity` (119/119, `453.1 ms`), `Wave4GizmoInputMenusParity` (108/108, `3.1 ms`), `Wave6Cat7To9Parity` (234/234, `2,554.2 ms`).
     - Browser & contract suites: `node tests/syntax.mjs` (16/16 PASS, `628 ms`), `node tests/web-sync-contract.mjs` (5/5 PASS), `node tests/wasm-web-accel.mjs` (28/28 PASS, `7,075 ms`), `node tests/camera-lines-browser.mjs --headless` (457/457 PASS, `103.8 s`), `node tests/spline-surfaces-browser.mjs --headless --only=fastSplinePatch` (19/19 PASS, `12.3 s`), `node tests/native-shared.mjs --desktop --binary=Frame.exe` (3,265/3,265 PASS, `4,107 ms`).
   - **Remaining host-specific behavior (intentional by architecture):** WebGPU/WGSL runtime in `index.html` vs DX12/DXR1.1/Mesh-Shader runtime in `Frame.exe`; browser DOM/Worker/IndexedDB/PWA Service Worker shell vs Win32/ImGui/native file-host shell; DXIL vs WGSL transcendental/FMA rounding (`<= 1.94e-5` across shared shader outputs, `<= 0.000046 mm` on CAD/Organic FastPatch vertices).
-  - **Next concrete tasks (Phase 5 — eliminate remaining PWA ↔ EXE logic duplication; full plan in `ANTIGRAVITY_HANDOFF.md`):**
+  - **Historical Phase 5 tasks** ([handoff at f0c7990](https://github.com/mozg4D/frame/blob/f0c7990e0524c66ee19a23dc4753531830f1f9f4/ANTIGRAVITY_HANDOFF.md))
     1. **Phase 5a — Unified `FrameMorph` in C++23 / WASM + `Frame.exe`:** Unify `FrameMorphMath` (`index.html` L25127–26045, `~70 KB` total with `FrameMorph`, `0` WASM calls) and `native/src/scene/morph_physics.{hpp,cpp}` into one `frame::morph_math` kernel (region frames, `Arc`/`Spline`/`Linear` multi-key, `nativeCurves` + `transformGroups`, polar handle rotation, damped least-squares `solve`/`fit`, `Modelling` topology adapt) with WASM exports + paired PWA↔EXE regressions.
     2. **Phase 5b — Unified 3D/CAD File I/O (`STEP`, `DXF`, `SVG`, `3MF`, `glTF/GLB`):** Wire `native/src/io/{step_io,extra_io,gltf_io}.cpp` into `wasm/frame-core.wasm` (`parseInWorker`), align behavioral parity with PWA reference, and delete all 5 duplicate JS codecs plus superseded legacy `OBJ`/`PLY`/`VTK` JS fallbacks (`~170 KB` removed).
     3. **Phase 5c — Auto-injected Slang→WGSL in `index.html` + Unified Core Animation:** Add `tools/sync-slang-wgsl.mjs` (`--write`/`--check` enforced in `tests/web-sync-contract.mjs`) so `native/shaders/shared/*.slang` directly updates both DXIL and `index.html` WGSL blocks, and unify core animation evaluation (`index.html` L9024–9573, `22.8 KB`) with `native/src/scene/animation.cpp` via WASM (+ `parseFiniteExpression`, `Target`, `FrameAuthorData`/`Fields` CAS rules).
@@ -403,7 +409,7 @@
 - Native viewport rendering initializes newly placed color targets before UAV shading. Text quads retain their atlas page. Video writing owns Media Foundation on a dedicated MTA thread and indexes AVI frames for seeking.
 - Wave 6 verification passed with 49 native suites (743,761 assertions), 3,030 native bridge checks, 3,155 standalone checks, 2,631 web checks, native HASH interop and 16 syntax checks. The DX12 debug layer still warns about feature queries and reports live objects at shutdown.
 
-## Current automated qualification
+## Historical automated qualification
 
 The historical implementation status below is not a current all-features test
 certificate. [JS/native testing](../tests/NATIVE_TESTING.md) describes the common

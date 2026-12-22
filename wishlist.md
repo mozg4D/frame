@@ -69,12 +69,16 @@ A single coherent surface/topology pipeline that turns messy, real-world inputs 
 
 ## 4. Current Prerequisite Focus (Before Returning to This Wishlist)
 
-- Harden Frame core stability and parity between Web (`index.html` / WebGPU) and Native (`Frame.exe` / DX12):
+- Follow the [unified core plan](UNIFIED_CORE_PLAN.md) before returning to these research goals. Preserve the following quality targets.
   - Zero rendering glitches (depth-occluded splines, crisp overlays at all scales from sub-mm STL to large scenes).
   - Reliable startup/hardware diagnostics across different user GPUs and drivers.
   - Rock-solid selection, deletion, hotkeys, gizmo interaction, Undo/Redo, and `.hash` round-trip reliability.
 
 ---
+
+## Deferred Neira runtime work
+
+Keep the proposed avatar engine separate from Frame acceptance. Preserve the [original design notes](https://github.com/mozg4D/frame/blob/f0c7990e0524c66ee19a23dc4753531830f1f9f4/native/ROADMAP.md#L249-L265) for GPU skinning and blendshapes with BLAS refit, hair and cloth dynamics, camera-based pose tracking and retargeting, and asynchronous AI control. Reassess dependencies, toolchain and hardware when this work resumes. Check DX12 debug-layer availability on the actual test machine.
 
 ## 5. Deferred Shaders Tab (`Curvature` / `Retopology` & `Quad Patch` / Quad Remesh)
 
