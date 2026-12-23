@@ -26,16 +26,16 @@ OUTCOMES = {
 # These are input sites, not a substitute for scanning the rest of the program.
 # Missing anchors block refresh so a deleted writer needs explicit review.
 INPUTS = [
-    ('scene.create', 'web/creation palette', WEB, 'function add(type)', 'n = create(type)'),
+    ('scene.create', 'web/creation palette', WEB, 'function add(type)', 'n = createOwner(type)'),
     ('scene.select', 'web/Browser row', WEB, 'function selectRow(', 'function frameMergeSelection('),
     ('scene.select', 'web/viewport', WEB, 'function applyObjectSelection(', 'function selectObjects('),
     ('scene.select', 'native/Browser row', 'ui/editor_ui_frame.cpp', 'scene.setSelection(nextSel)'),
     ('scene.select', 'native/viewport', APP, 'scene.setSelection(ids)'),
-    ('scene.group', 'web/Browser menu', WEB, "['Group',()=>groupObjects()]", 'function groupObjects('),
-    ('scene.group', 'web/Alt+G', WEB, "key==='g'&&selected.size", 'function groupObjects('),
+    ('scene.group', 'web/Browser menu', WEB, "['Group',groupSelection]", 'function groupSelection('),
+    ('scene.group', 'web/Alt+G', WEB, "key==='g'&&selected.size", 'function groupSelection('),
     ('scene.group', 'native/menu', APP, 'case ui::EditorHostEvent::GroupSelected:'),
     ('scene.group', 'native/Alt+G', APP, "kin.keyPressed == 'G'", 'auto handleViewportShortcut ='),
-    ('scene.ungroup', 'web/Browser menu', WEB, "['Ungroup',()=>window.frameAI.call('scene.ungroup')", 'function ungroupObjects('),
+    ('scene.ungroup', 'web/Browser menu', WEB, "['Ungroup',()=>window.frameAI.call('scene.ungroup')", 'function commitHierarchy('),
     ('scene.ungroup', 'native/menu', APP, 'case ui::EditorHostEvent::UngroupSelected:'),
     ('scene.update', 'web/Browser drop', WEB, 'function moveRows(', 'node(id).parent=parent'),
     ('scene.update', 'native/Browser drop', 'ui/editor_ui_frame.cpp', 'scene.reparentOrReorderRootsWithUndo('),
@@ -50,7 +50,7 @@ INPUTS = [
     ('edit.history', 'web/Ctrl+Y', WEB, "if (key === 'y') history(false)", 'function history(back)'),
     ('edit.history', 'web/Curves Ctrl+Z or Shift+Ctrl+Z', WEB, 'e.shiftKey ? redo() : undo()', 'function undo(){history(true);}', 'function undoEdit()'),
     ('edit.history', 'web/Curves Ctrl+Y', WEB, 'function redo(){history(false);}', 'function redoEdit()'),
-    ('edit.history', 'native/Ctrl+Z or Shift+Ctrl+Z', APP, "if (shortcutCtrl && kin.keyPressed == 'Z')", 'if (shortcutShift) scene.redo()', 'else               scene.undo()'),
+    ('edit.history', 'native/Ctrl+Z or Shift+Ctrl+Z', APP, "if (shortcutCtrl && kin.keyPressed == 'Z')", 'dispatchHistory(shortcutShift)', 'cmdBus.dispatch("edit.history"'),
     ('edit.history', 'native/Ctrl+Y', APP, "if (shortcutCtrl && kin.keyPressed == 'Y')"),
     ('edit.history', 'native/Undo', APP, 'case ui::EditorHostEvent::Undo:'),
     ('edit.history', 'native/Redo', APP, 'case ui::EditorHostEvent::Redo:'),
@@ -60,8 +60,8 @@ INPUTS = [
     ('scene.open', 'native/file', APP, 'hash::loadHashFile(', 'hash::importHashToScene('),
 ]
 TARGETS = {
-    'scene.ungroup': ('scene/scene_hierarchy.cpp', 'SceneStore::ungroup(', 'editor::planUngroup('),
-    'scene.group': ('scene/scene_hierarchy.cpp', 'SceneStore::groupSelected('),
+    'scene.ungroup': ('scene/scene_hierarchy.cpp', 'SceneStore::ungroup(', 'editor::editHierarchy('),
+    'scene.group': ('scene/scene_hierarchy.cpp', 'SceneStore::group(', 'editor::editHierarchy('),
     'edit.history': ('scene/scene_history.cpp', 'SceneStore::undo()', 'SceneStore::redo()'),
     'api.batch': ('scene/scene_history.cpp', 'SceneStore::beginAtomicBatch(', 'SceneStore::commitAtomicBatch(', 'SceneStore::rollbackAtomicBatch('),
 }
@@ -191,15 +191,16 @@ def public_rows(scan, sources, registry):
         if route.startswith('native/') and name in TARGETS:
             sites += locate(sources, *TARGETS[name])
         add(name, route, sites, OUTCOMES[name])
-    add('scene.ungroup', 'portable target resolution', locate(sources, 'editor/ungroup.cpp', 'uint32_t planUngroup(') +
-        locate(sources, 'scene/scene_hierarchy.cpp', 'editor::planUngroup(') +
-        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'editor::planUngroup(') +
-        locate(sources, WEB, 'globalThis.frameWasm.planUngroup(', 'ex.frame_wasm_plan_ungroup_v1('),
-        'Reject invalid targets and choose distinct outermost groups in authored order. Host commits remain separate.',
-        'U1.2', 'shared')
-    for name in ('scene.ungroup', 'api.batch'):
+    for name in ('scene.create', 'scene.group', 'scene.ungroup'):
+        add(name, 'portable group hierarchy edits', locate(sources, 'editor/ungroup.cpp', 'uint32_t editHierarchy(') +
+            locate(sources, 'scene/scene_hierarchy.cpp', 'editor::editHierarchy(') +
+            locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'editHierarchy(static_cast<HierarchyOp>') +
+            locate(sources, WEB, 'globalThis.frameWasm.editHierarchy(', 'ex.frame_wasm_edit_hierarchy_v1('),
+            'Write group placement, parent links and selection in authored order. Host journals remain separate.',
+            'U2.2', 'shared')
+    for name in ('scene.ungroup', 'scene.group', 'api.batch', 'scene.create', 'scene.update', 'scene.select', 'transform.set', 'edit.history'):
         add(name, 'portable admission and transaction policy',
-            locate(sources, 'editor/command_service.hpp', '"' + name + '", "') +
+            locate(sources, 'editor/command_service.hpp', '"' + name + '"}') +
             locate(sources, 'editor/command_service.cpp', 'CommandService::open(', 'CommandService::step(') +
             locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_command_open_v1(', 'frame_wasm_command_step_v1(') +
             locate(sources, WEB, 'FrameWasmCore.openCommand(', 'FrameWasmCore.commandStep(') +

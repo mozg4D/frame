@@ -83,8 +83,8 @@ def link_report(registry, sources, desktop, wasm_dir):
     refs = set(re.findall(r'\bframe_wasm_\w+', sources['index.html']))
     # O3 can fold the only call into the export. Keep instantiated helper
     # evidence separate from the count of standalone editor symbols.
-    symbol = 'frame::editor::planUngroup'
-    abi = 'frame_wasm_plan_ungroup_v1'
+    symbol = 'frame::editor::editHierarchy'
+    abi = 'frame_wasm_edit_hierarchy_v1'
     if (symbol not in pc or 'ungroup.cpp' not in objects or
             abi not in functions or abi not in exports or abi not in refs or symbol + '(' not in wasm):
         raise ValueError('Missing portable ungroup link evidence')

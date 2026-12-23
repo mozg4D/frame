@@ -84,13 +84,17 @@ FRAME_WASM_EXPORT const char* frame_wasm_batch_check_v1(const char* data, uint32
     return nullptr;
 }
 
-// One caller-owned allocation: count records followed by count result slots.
-FRAME_WASM_EXPORT uint32_t frame_wasm_plan_ungroup_v1(editor::UngroupRow* rows, uint32_t count) {
-    static_assert(sizeof(editor::UngroupRow) == 5 * sizeof(uint32_t));
-    constexpr size_t stride = sizeof(editor::UngroupRow) + sizeof(uint32_t);
-    if (!rows || !count || reinterpret_cast<uintptr_t>(rows) % alignof(editor::UngroupRow) ||
-        count > UINT32_MAX / stride || !validInputBytes(rows, count * stride)) return 0;
-    return editor::planUngroup({rows, count}, {reinterpret_cast<uint32_t*>(rows + count), count});
+// Caller-owned rows, root scratch and ordered writes, in a single span.
+FRAME_WASM_EXPORT uint32_t frame_wasm_edit_hierarchy_v1(uint32_t op, editor::HierarchyRow* rows, uint32_t count) {
+    using namespace frame::editor;
+    static_assert(sizeof(HierarchyRow) == 20 && sizeof(HierarchyWrite) == 12);
+    constexpr size_t stride = sizeof(HierarchyRow) + sizeof(uint32_t) + sizeof(HierarchyWrite);
+    if (!rows || reinterpret_cast<uintptr_t>(rows) % alignof(HierarchyRow) ||
+        count > (UINT32_MAX - sizeof(HierarchyWrite)) / stride ||
+        !validInputBytes(rows, count * stride + sizeof(HierarchyWrite))) return 0;
+    auto* roots = reinterpret_cast<uint32_t*>(rows + count);
+    return editHierarchy(static_cast<HierarchyOp>(op), {rows, count}, {roots, count},
+                         {reinterpret_cast<HierarchyWrite*>(roots + count), count + 1});
 }
 
 // =============================================================================

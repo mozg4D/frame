@@ -8,9 +8,25 @@
 namespace frame::editor {
 
 // Numeric values are part of the versioned WASM ABI.
-enum class Operation : uint32_t { Ungroup = 1, Batch = 2 };
+enum class Operation : uint32_t {
+    Ungroup = 1, Batch = 2, Group = 3, Create = 4, Update = 5,
+    Select = 6, Transform = 7, History = 8
+};
+// Admission is shared even where a descriptor still covers other kinds of
+// objects, component edits or host-specific history queries.
+struct EntryPoint { Operation op; std::string_view name; };
+inline constexpr EntryPoint entryPoints[] = {
+    {Operation::Ungroup, "scene.ungroup"}, {Operation::Batch, "api.batch"},
+    {Operation::Group, "scene.group"}, {Operation::Create, "scene.create"},
+    {Operation::Update, "scene.update"}, {Operation::Select, "scene.select"},
+    {Operation::Transform, "transform.set"}, {Operation::History, "edit.history"}
+};
+constexpr std::optional<Operation> operationFor(std::string_view name) {
+    for (const auto& entry : entryPoints) if (entry.name == name) return entry.op;
+    return {};
+}
 enum class HistoryPolicy { Reversible, Container };
-enum class ResultType { PromotedObjects, BatchReceipt };
+enum class ResultType { PromotedObjects, GroupObject, BatchReceipt };
 struct CommandSpec {
     Operation operation;
     HistoryPolicy history;
@@ -23,6 +39,9 @@ inline constexpr CommandSpec commandRegistry[] = {
     {Operation::Ungroup, HistoryPolicy::Reversible, ResultType::PromotedObjects,
      "scene.ungroup", "Ungroup selected Group roots, preserving child world transforms in one Undo.",
      R"json({"type":"object","properties":{"ids":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000}},"additionalProperties":false})json"},
+    {Operation::Group, HistoryPolicy::Reversible, ResultType::GroupObject,
+     "scene.group", "Group selected roots at the first Browser row, preserving hierarchy and world transforms.",
+     R"json({"type":"object","properties":{"ids":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000,"minItems":1}},"required":["ids"],"additionalProperties":false})json"},
     {Operation::Batch, HistoryPolicy::Container, ResultType::BatchReceipt,
      "api.batch", "Run commands in one FIFO slot. Use as and $ref for earlier results. Ordinary errors retain completed edits. Atomic commands share one Undo or roll back.",
      R"json({"type":"object","properties":{"commands":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string","maxLength":4096},"args":{"type":"object","properties":{},"additionalProperties":true},"as":{"type":"string","maxLength":4096}},"additionalProperties":false,"required":["name"]},"maxItems":1000,"minItems":1},"continueOnError":{"type":"boolean"},"atomic":{"type":"boolean"}},"additionalProperties":false,"required":["commands"]})json"}

@@ -29,7 +29,7 @@ void splineCreationFrameAndPivot(u32 viewKindRaw, Mat4d& outLocal, Mat4d& outPiv
 CommandResult wrapChildren(SceneStore& scene, const EntityCreateDesc& d, std::span<const EntityId> children,
                            const std::string& label, bool markCad = true) {
     auto beforeSelection = captureSelectionGuids(scene);
-    const EntityId owner = scene.createEntity(d);
+    const EntityId owner = scene.createEntity(d, SceneStore::Insert::Front);
     const Guid128 parentGuid = scene.guids()[scene.toDense(owner)];
     HistoryEntry hist{};
     hist.label = "Create " + label;

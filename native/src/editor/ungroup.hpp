@@ -5,20 +5,32 @@
 
 namespace frame::editor {
 
-// A transient projection of requested objects and their ancestors. One row
-// per distinct object. Parent indices refer to this call only, in any order.
+// Transient indices in a projection of targets, ancestor paths and (for
+// ungroup) direct children. The host supplies existing sibling order keys.
 inline constexpr uint32_t noParent = UINT32_MAX;
-enum class UngroupRole : uint32_t { Ancestor, Group, InvalidTarget };
-struct UngroupRow {
+inline constexpr uint32_t newGroup = UINT32_MAX - 1;
+enum class HierarchyOp : uint32_t { Ungroup = 1, Group = 2, Create = 3 };
+enum class HierarchyRole : uint32_t { Context, Group, Object };
+struct HierarchyRow {
     uint32_t parent;
     int32_t order;
-    UngroupRole role;
+    HierarchyRole role;
     uint32_t first = noParent, next = noParent; // scratch
 };
 
-// Replace each returned group in situ with its direct children in order.
-// The concatenation is the new selection. Zero rejects the entire request.
-// Output needs one index per row. No allocations, recursion or retained state.
-uint32_t planUngroup(std::span<UngroupRow> rows, std::span<uint32_t> output);
+// Insert a new group before anchor (no anchor = document front). Keep the
+// authored row on adoption. Replace a removed group by its ordered children.
+// Reading the non-adoption, non-removal edits in order gives the selection.
+struct HierarchyWrite {
+    uint32_t node, parent, anchor;
+    bool removes() const { return node == anchor && node != noParent; }
+    bool selects() const { return !removes() && parent != newGroup; }
+};
+
+// Scratch needs one index per row. Output needs at most rows.size()+1.
+// Create accepts just the requested parent as a context row, or no rows.
+// Returns zero on rejection. No recursion, allocation or retained scene.
+uint32_t editHierarchy(HierarchyOp op, std::span<HierarchyRow> rows,
+                       std::span<uint32_t> roots, std::span<HierarchyWrite> writes);
 
 } // namespace frame::editor

@@ -17211,20 +17211,29 @@ static void testWave5Dx12AssetGcAndDeadBlasPruning(JobSystem& jobs,
 
 static void testPortableUngroup(JobSystem& jobs) {
     using namespace editor;
-    std::vector<UngroupRow> rows = {
-        {1, -1, UngroupRole::Group}, {noParent, 4, UngroupRole::Group},
-        {3, 0, UngroupRole::Group}, {noParent, -2, UngroupRole::Ancestor}
+    std::vector<HierarchyRow> rows = {
+        {1, -1, HierarchyRole::Group}, {noParent, 4, HierarchyRole::Group},
+        {3, 0, HierarchyRole::Group}, {noParent, -2, HierarchyRole::Context}
     };
     std::vector<u32> out(rows.size());
-    CHECK(planUngroup(rows, out) == 2 && out[0] == 2 && out[1] == 1, "Preorder and outermost targets");
-    CHECK(!planUngroup(rows, std::span(out).first(2)), "Reject insufficient output");
-    rows[0].role = UngroupRole::InvalidTarget;
-    CHECK(!planUngroup(rows, out), "Validate even a nested target");
-    rows[0].role = UngroupRole::Group;
+    std::vector<HierarchyWrite> writes(rows.size() + 1);
+    auto lift = [&] { return editHierarchy(HierarchyOp::Ungroup, rows, out, writes); };
+    CHECK(lift() == 3 && writes[0].node == 2 && writes[1].node == 1 && writes[2].node == 0 &&
+          writes[2].selects() && writes[2].parent == noParent, "Preorder and outermost targets");
+    CHECK(!editHierarchy(HierarchyOp::Group, rows, std::span(out).first(2), writes), "Reject insufficient scratch");
+    CHECK(!editHierarchy(HierarchyOp::Group, rows, out, std::span(writes).first(2)), "Reject insufficient output");
+    rows[0].role = HierarchyRole::Object;
+    CHECK(!lift(), "Validate even a nested target");
+    CHECK(editHierarchy(HierarchyOp::Group, rows, out, writes) == 3 && writes[0].node == newGroup &&
+          writes[0].anchor == 2 && writes[0].parent == 3 && writes[1].node == 2 && writes[2].node == 1 &&
+          writes[2].parent == newGroup && !writes[2].selects(), "Group uses the first Browser row");
+    CHECK(editHierarchy(HierarchyOp::Create, {}, {}, writes) == 1 && writes[0].selects() &&
+          writes[0].anchor == noParent && writes[0].parent == noParent, "Front insertion");
+    rows[0].role = HierarchyRole::Group;
     rows[1].parent = 0;
-    CHECK(!planUngroup(rows, out), "Reject detached cycle before applying valid roots");
+    CHECK(!lift(), "Reject detached cycle before applying valid roots");
     rows[1].parent = 4;
-    CHECK(!planUngroup(rows, out), "Reject dangling parent");
+    CHECK(!lift(), "Reject dangling parent");
 
     SceneStore sc;
     CommandBus bus;
@@ -17292,6 +17301,46 @@ static void testPortableUngroup(JobSystem& jobs) {
           "Empty lift clears unrelated selection and Undo restores it");
     sc.selectSingle(sc.findByGuid(groupGuid));
     CHECK(bus.dispatch("scene.ungroup").ok && sc.selectedEntity() == a, "Omitted ids use the live selection");
+
+    // Imported keys can be consecutive. Move only the occupied part of the range.
+    SceneStore dense;
+    auto row = [&](i32 key, EntityId parent = EntityId::invalid()) {
+        EntityCreateDesc d{};
+        d.kind = EntityKind::Group;
+        d.parent = parent;
+        d.siblingOrder = key;
+        return dense.createEntity(d);
+    };
+    const auto left = row(1), center = row(2), right = row(3), far = row(100);
+    const auto child1 = row(6, center), child2 = row(7, center), child3 = row(9, center);
+    const auto initial = dense.orderedGuids();
+    CHECK(dense.ungroup(std::vector{center}) == 1 && dense.siblingOrderOf(far) == 100 &&
+          dense.siblingOrderOf(left) < dense.siblingOrderOf(child1) && dense.siblingOrderOf(child1) < dense.siblingOrderOf(child2) &&
+          dense.siblingOrderOf(child2) < dense.siblingOrderOf(child3) && dense.siblingOrderOf(child3) < dense.siblingOrderOf(right),
+          "Dense order splice stops before the next gap");
+    const auto promoted = dense.orderedGuids();
+    CHECK(dense.undo() && dense.orderedGuids() == initial && dense.siblingOrderOf(right) == 3 &&
+          dense.redo() && dense.orderedGuids() == promoted, "Dense lift replays exact keys");
+    const auto wrapper = dense.group(std::vector{child2, child1}, "Wrapper");
+    CHECK(dense.isAlive(wrapper) && dense.childrenOf(wrapper) == std::vector<EntityId>({child1, child2}) &&
+          dense.siblingOrderOf(far) == 100 && dense.siblingOrderOf(left) < dense.siblingOrderOf(wrapper) &&
+          dense.siblingOrderOf(wrapper) < dense.siblingOrderOf(child1), "Dense insert uses the first authored child");
+    const auto wrapped = dense.orderedGuids();
+    CHECK(dense.undo() && dense.orderedGuids() == promoted && dense.redo() && dense.orderedGuids() == wrapped,
+          "Dense wrapper restores authored order");
+
+    SceneStore families;
+    CommandBus commands;
+    registerCoreSceneCommands(commands, families);
+    auto solid = [&] { return commands.dispatch("scene.create", {{"type", std::string("cube")}}).affectedEntity; };
+    const auto first = solid(), second = solid(), third = solid();
+    const auto start = families.orderedGuids();
+    const std::vector inputs{second, third, first};
+    const auto owner = commands.dispatch("scene.create", {{"type", std::string("cloner")}, {"inputs", inputs}}).affectedEntity;
+    CHECK(families.isAlive(owner) && families.childrenOf(owner) == inputs, "Explicit input order overrides insertion order");
+    const auto assembled = families.orderedGuids();
+    CHECK(families.undo() && families.orderedGuids() == start && families.redo() && families.orderedGuids() == assembled,
+          "Input order and prior rows replay with the owner");
 }
 
 static void testAtomicHistory(JobSystem& jobs) {

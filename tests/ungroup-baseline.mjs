@@ -100,7 +100,10 @@ async function replay(host,scenario) {
     objects:s.rows.map(([name,parent,,world])=>[name,parent,world]).sort(([a],[b])=>a.localeCompare(b)),
     selection:s.selected.toSorted()
   } : s);
-  return {inputs:hash(inputs),state:hash(states),effects:hash(effects),camera:hash(camera),calls:inputs.length,
+  // Compare the whole ordered document. Only the duplicate copy of the
+  // selection exposed by the browser viewport is host-specific.
+  const document=hash(states.map(s=>s.rows?{rows:s.rows,selected:s.selected}:s));
+  return {inputs:hash(inputs),state:hash(states),document,effects:hash(effects),camera:hash(camera),calls:inputs.length,
     requestBytes:inputs.reduce((n,v)=>n+Buffer.byteLength(v),0),replyBytes,durations,
     order:states[0].rows.map(r=>r[0]),selected:states.slice(1).find(s=>s.rows).selected};
 }
@@ -179,6 +182,8 @@ function summarize(runs) {
   }
   for (const name of ['common','expanded','atomic']) {
     const cases=runs.map(r=>r.blocks[name]?.fixture).filter(Boolean);
+    const current=runs.filter(r=>r.build==='current').map(r=>r.blocks[name].fixture.document);
+    assert.equal(new Set(current).size,1,name+' ordered document differs between current hosts');
     assert.equal(new Set(cases.map(f=>f.inputs)).size,1,name+' input mismatch');
     assert.equal(new Set(cases.map(f=>f.effects)).size,1,name+' hierarchy, transform or selection mismatch');
   }

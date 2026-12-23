@@ -24,7 +24,7 @@ function install() {
   }
   window.testTrace = {event,sample,admit(ticket){tx=ticket;},
     drain() { sample(); tx = 0; atomic = false; return events.splice(0); },
-    bypass() { return !!ungroupObjects(); }
+    bypass() { return !!commitHierarchy(1,selected); }
   };
 }
 
@@ -38,20 +38,20 @@ export function instrumentShell(html, wasm) {
   const before = (anchor,code)=>replace(anchor,code+'\n'+anchor);
   const tag = source.match(/<meta name="frame-wasm" content="sha256-[^"]+">/)[0];
   replace(tag,'<meta name="frame-wasm" content="sha256-'+createHash('sha256').update(wasm).digest('base64')+'">');
-  before('function ungroupObjects(ids=[...selected]){','('+install.toString().replaceAll('\r\n','\n')+')();');
+  before('function commitHierarchy(op,ids){','('+install.toString().replaceAll('\r\n','\n')+')();');
   after('compiled=mod;instance=inst;ex=inst.exports;mem=inst.exports.memory;',
     'window.testPlannerEntries = ex.frame_test_ungroup_entries;');
   after("if(!ticket)fail('BUSY','Finish the active editor gesture first');",
     'window.testTrace.admit(ticket);');
-  before('const out = ungroupObjects(a.ids === undefined ? undefined : refs(a.ids).map(n => n.id));',
+  before('const out = commitHierarchy(1,a.ids === undefined ? selected : refs(a.ids).map(n=>n.id));',
     "window.testTrace.event('dispatch');");
   // Negative control for a host-side substitute that produces the right
   // result for the one-parent fixture without entering the shared handler.
-  before('const size=ex.frame_wasm_plan_ungroup_v1(ptr,count)>>>0;',
-    "if (window.testTrace.skipPlanner) return [rows[0]];");
-  after('const size=ex.frame_wasm_plan_ungroup_v1(ptr,count)>>>0;', 'window.testTrace.sample();');
-  after('selected = new Set(lifted.map(n=>n.id));',
-    "window.testTrace.event(frameUITransaction > 0 ? 'apply' : 'unowned',groups.length,lifted.length);");
+  before('const size=ex.frame_wasm_edit_hierarchy_v1(op,ptr,count)>>>0;',
+    "if (window.testTrace.skipPlanner) return [{node:rows[0],parent:null,anchor:rows[0]},{node:rows[1],parent:null,anchor:rows[0]}];");
+  after('const size=ex.frame_wasm_edit_hierarchy_v1(op,ptr,count)>>>0;', 'window.testTrace.sample();');
+  after('selected=new Set(selection.map(n=>n.id));',
+    "if(replace.size)window.testTrace.event(frameUITransaction > 0 ? 'apply' : 'unowned',replace.size,selection.length);");
   after('frameUIUndoSequence.push(window.frameEngine?.noteUIUndo?.() || 0);',
     "window.testTrace.event(window.frameAtomicPending() ? 'stage' : 'commit');");
   after('redoBytes: savedUIRedo.stack.reduce((n,s)=>n+s.byteLength,0), over:false };',
