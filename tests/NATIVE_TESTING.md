@@ -255,6 +255,51 @@ a Windows edit with history disabled and corrupts recorded events to check
 for missing or duplicate phases, transaction mismatches and stalled revisions.
 These controls run only on fresh test scenes. Menu and Hub routes stay open.
 
+### Ungroup release baseline (U1.4)
+
+Run `node tests/ungroup-baseline.mjs` on an idle Windows machine with
+the portable CMake, Git history, tar, Chromium, Windows GPU performance
+counters and NVIDIA driver tools. Keep hardware, driver, browser, DPR 1,
+build profile and power settings fixed. Use `--quick` only to check setup.
+Commit the candidate first. The harness rejects local changes to the
+measured release files and a different live core source ID. Run the separate
+release and trace checks above before accepting a comparison.
+
+The harness runs original `f0c7990`, accepted `9630a94` and the current
+pair, then reverses the order. Byte-identical accepted and current packages
+share a run. Each launch uses a fresh browser profile and isolated server
+or a fresh `--ai-pipe` process. Startup ends at browser readiness or the
+first desktop tool list. These measure different boundaries. OS file and
+driver caches remain live. The first group creation and first replay of
+each scenario are separate from two warmups and ten timed repetitions.
+
+The common scenario moves a group with one child to X = 42.25 mm and
+ungroups the current selection. The original desktop rejects explicit IDs.
+Time the expanded explicit, nested and repeated selection cases plus the
+atomic success and rollback replays on supported builds only. Use fixture
+names to resolve fresh GUIDs. Verify ordered snapshots within each build
+and compare named hierarchy, world transforms and selection membership
+across hosts. Order differences stay visible in the report.
+
+Read `tests/results/unified-core/ungroup-baseline.json` for per-call wall
+times, sample counts, median, nearest-rank p95 and maximum. Compare each
+operation **within the same backend**. Include Playwright or pipe overhead.
+Keep each launch's raw values for noise review before changing budgets.
+The first response to a regression is to repeat on the same hardware.
+Never mix `ungroup-quick.json` or a private trace build into the reference.
+
+CPU time and summed GPU engine time cover the warm replay block for the
+isolated processes. Concurrent engines can overlap. Desktop pipe execution
+can issue no GPU work. Small values can fall below the Windows clock
+resolution. Check the independent process cycle count in those cases.
+Do not convert cycles to milliseconds using the advertised clock speed.
+Working set, private bytes, dedicated and shared GPU memory are
+endpoint samples. Working sets can double-count shared pages. Resource Timing
+reports same-origin web payloads. Request and reply sizes are serialized
+logical values, excluding error envelopes and transport framing. These
+measurements do not certify frame presentation, per-call GPU time, peak
+allocation, or interactive latency.
+
 ## Reports, known failures, and CI
 
 Each comprehensive run writes isolated logs and `report.json` below

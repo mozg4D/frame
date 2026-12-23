@@ -51,6 +51,8 @@ export async function withBuilds(run) {
       command('tar',['-xf',tar,'-C',dir]);
       return describe(dir,revision,label);
     }
+    git('diff','--exit-code','HEAD','--','tests/ungroup-*.mjs','tests/ungroup-counters.ps1',
+      'tests/native-test-harness.mjs','tools/browser.mjs');
     const current = describe(repoRoot,git('rev-parse','HEAD'),'current');
     const builds = [archive(original,'original')];
     if (paths.every(path=>git('rev-parse','HEAD:'+path)===git('rev-parse',accepted+':'+path)))
