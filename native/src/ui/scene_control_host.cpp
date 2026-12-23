@@ -470,11 +470,13 @@ function unwrapCallResponse(raw) {
     try { obj = JSON.parse(raw); } catch { return { ok: true, message: raw }; }
   }
   if (!obj || typeof obj !== 'object') return obj;
+  if (Array.isArray(obj.results) && Number.isInteger(obj.completed)) return obj;
   if (obj.ok === false) {
     const err = new Error(obj.message || 'Frame command failed');
     err.code = obj.code || 'COMMAND_FAILED';
     throw err;
   }
+  if (Object.hasOwn(obj, 'result')) return obj.result;
   if (typeof obj.message === 'string') {
     const trimmed = obj.message.trim();
     if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {

@@ -88,7 +88,15 @@ def link_report(registry, sources, desktop, wasm_dir):
     if (symbol not in pc or 'ungroup.cpp' not in objects or
             abi not in functions or abi not in exports or abi not in refs or symbol + '(' not in wasm):
         raise ValueError('Missing portable ungroup link evidence')
+    command_abi = ['frame_wasm_' + name + '_v1' for name in
+                   ('batch_check', 'command_open', 'command_step', 'command_close')]
+    command_symbols = ['frame::editor::BatchSymbols::validate', 'frame::editor::CommandService::step']
+    if ('command_service.cpp' not in objects or not set(command_symbols) <= pc or
+            not set(command_abi) <= functions & set(exports) & refs or
+            'frame_wasm_atomic_commands' in exports):
+        raise ValueError('Missing portable command service or stale eligibility export')
     summary = dict(nativeMap=digest(map_file), wasmMap=digest(wasm_file),
+                   commands=dict(desktop=command_symbols, wasmExports=command_abi),
                    ungroup=dict(desktop=symbol, wasmExport=abi, wasmStandalone=symbol in web),
                    mappedPE=digest(image), mappedText=exe_text, shippedText=shipping_text,
                    sameCode=exe_text == shipping_text, sameWasm=True, libraries=targets,

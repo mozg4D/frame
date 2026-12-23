@@ -73,6 +73,50 @@ export async function wasmContractMatrix() {
     assert.deepEqual(exports.sort(), [...references].sort());
   });
 
+  await check('Command admission, stale completions and journal acknowledgments', async () => {
+    const core=await loadActualBrowserFrameWasmCore();
+    for(const [op,count,flags] of [[0,1,0],[1,0,0],[1,2,0],[2,1001,0],[2,1,3],[1,1,4],[2,1,8]])
+      assert.equal(api.exports.frame_wasm_command_open_v1(op,count,flags),0);
+    const tx=core.openCommand(2,2,true,false,false);
+    assert.ok(tx);
+    assert.equal(core.openCommand(1,1,false,false,false),0);
+    assert.equal(core.commandStep(tx+1,true),0);
+    core.closeCommand(tx+1);
+    assert.equal(core.commandStep(tx,true),1);
+    assert.equal(core.commandStep(tx,false),4);
+    assert.equal(core.commandStep(tx,true),0);
+    assert.deepEqual(core.closeCommand(tx,true),{completed:0,failedIndex:1});
+    const next=core.openCommand(2,3,false,true,false);
+    assert.ok(next && next!==tx);
+    assert.equal(core.commandStep(tx,true),0);
+    assert.equal(core.commandStep(next,false),1);
+    assert.equal(core.commandStep(next,true),1);
+    assert.equal(core.commandStep(next,false),2);
+    assert.deepEqual(core.closeCommand(next),{completed:1,failedIndex:0});
+    const final=core.openCommand(2,1,true,false,false);
+    assert.equal(core.commandStep(final,true),3);
+    assert.deepEqual(core.closeCommand(final),{completed:1,failedIndex:-1});
+  });
+
+  await check('Batch symbol span validation and preflight', async () => {
+    const core=await loadActualBrowserFrameWasmCore();
+    const create=[0,'scene.create'], lift=[0,'scene.ungroup'], alias=[1,'parent'];
+    assert.equal(core.checkBatch([create,alias,lift,[2,'parent.hash'],[2,'0.hash']],true),null);
+    for (const tokens of [[alias],[lift,alias,alias],[create,alias,lift,alias],[lift,[2,'0.hash']],
+      [create,lift,[2,'00.hash']],[create,lift,[2,'0..hash']],[lift,[3,'?']],[[0,'collab.join']],
+      [[0,'api.batch']],[[0,'scene.file.wait']],[[0,'scene.new']]])
+      assert.ok(core.checkBatch(tokens,true));
+    assert.equal(core.checkBatch([[0,'scene.new']],false),null);
+    const check=api.exports.frame_wasm_batch_check_v1, end=api.memory.buffer.byteLength;
+    for (const [ptr,size] of [[0,0],[0,5],[end-1,5],[end-8,0xffffffff]]) assert.ok(check(ptr,size,0));
+    const p=api.exports.frame_wasm_alloc(8);
+    try {
+      new Uint8Array(api.memory.buffer,p,8).set([0,255,255,255,255,1,2,3]);
+      assert.ok(check(p,8,0));
+      assert.ok(check(p,3,0));
+    } finally {api.exports.frame_wasm_free(p);}
+  });
+
   await check('Portable ungroup selection and caller-owned WASM bounds', async () => {
     const core = await loadActualBrowserFrameWasmCore();
     const rows = [

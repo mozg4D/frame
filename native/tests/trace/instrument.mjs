@@ -20,6 +20,7 @@ instrument('editor/ungroup.cpp', [
 ]);
 if (project === 'FrameNative') {
   instrument('editor/frame_ai_bridge.cpp', [
+    ['        Decision decision{};', '        trace::tx = ticket;'],
     ['    const std::string& op = opV->sVal;', String.raw`    trace::Request probe(scene);
     trace::skipPlanner = root.find("testSkipPlanner") != nullptr;
     if (op == "testBypass") return scene.ungroupSelected() ? R"({"ok":true})" : R"({"ok":false})";
@@ -27,7 +28,7 @@ if (project === 'FrameNative') {
   ]);
   instrument('editor/command_bus.cpp', [
     ['        res = it->second.handler(normalized ? *normalized : args);',
-     '        if (name == "scene.ungroup") trace::dispatch();', true]
+     '        if (name == "scene.ungroup") trace::dispatch(ticket);', true]
   ]);
   instrument('scene/scene_hierarchy.cpp', [
     // A single root group has index zero in the value-initialized plan.

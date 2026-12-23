@@ -6227,6 +6227,10 @@ int main(int argc, char** argv) {
     };
 
     bool  marqueeDragging = false;
+    cmdBus.gestureActive = [&] {
+        return gizmo.isDragging() || splineDirectDragActive || mainViewportPressOwned || marqueeDragging ||
+               motionKeyDragging || editorUi.isScrubbing();
+    };
     Vec4f marqueeRectPx{};
 
     u64 frameCounter        = 0;

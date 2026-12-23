@@ -1,6 +1,5 @@
 #include "frame_wasm_abi.hpp"
 #include "frame_core_id.hpp"
-#include "core/atomic_commands.hpp"
 
 #include "core/math.hpp"
 #include "core/types.hpp"
@@ -181,10 +180,6 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_abi_version() {
 
 FRAME_WASM_EXPORT const char* frame_wasm_core_source_id() {
     return frame::coreSourceId;
-}
-
-FRAME_WASM_EXPORT const char* frame_wasm_atomic_commands() {
-    return frame::atomicCommands;
 }
 
 FRAME_WASM_EXPORT void* frame_wasm_alloc(uint32_t bytes) {

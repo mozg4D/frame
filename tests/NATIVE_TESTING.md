@@ -243,7 +243,7 @@ the instrumented run.
 Both hosts run [the same replay](ungroup-replay.mjs). Compare the real
 planner entry, child removal and promotion counts, selection, history and
 publication sequence with independently inspected document state. Transactions
-are test-local serials scoped to a dispatch or an atomic batch. Zero denotes
+use the live C++ service ticket for a dispatch or an atomic batch. Zero denotes
 a direct write. Web reports the author generation and physical UI snapshots.
 Desktop reports structure and selection revisions and the undo stack depth.
 One Undo must restore the complete batch on both hosts. The rollback case
@@ -308,6 +308,12 @@ reports same-origin web payloads. Request and reply sizes are serialized
 logical values, excluding error envelopes and transport framing. These
 measurements do not certify frame presentation, per-call GPU time, peak
 allocation, or interactive latency.
+
+### Command contract (U2.1)
+
+The release build runs `node tests/command-contract.mjs` before copying the candidate EXE. Repeat it with the shipping pair from the repository root. The test opens a fresh isolated WebGPU editor at DPR 1 and a hardware DX12 process. It compares the public descriptions and schemas and checks the raw Windows pipe before any JSON decoder can obscure an old result shape. It also exercises the Browser menu, a held pointer, coordination reads, FIFO, negative preflight cases, chained results, ordinary and atomic failures, Undo, Redo and attributed retries. See `tests/results/unified-core/command-contract.json` for the adapter, binary and core ID.
+
+Run the Windows CPU suite `PortableUngroup` for menu-command admission with a gesture hook and the service state machine. Use `npm run test:wasm:matrix` for caller-owned spans, bounds and stale tickets. Repeat the U1.3 traces and U1.4 release measurements above. The comparison accepts only the specifically reviewed native decoder change. It checks both the historical samples and a simultaneous rerun of the accepted pair. Menu dispatch tests on CPU do not establish physical Windows input or Hub routing.
 
 ## Reports, known failures, and CI
 

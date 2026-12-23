@@ -26,7 +26,15 @@ function latency(samples) {
 
 export function compare(baseline,run) {
   assert.deepEqual(run.machine,baseline.machine,'Hardware, OS, driver or Node changed');
-  assert.deepEqual(run.sources,baseline.sources,'Review changed fixtures or test harness first');
+  const sources={...baseline.sources};
+  // U2.1 reads the typed success payload and error code from the pipe.
+  // Pin this exact decoder change. Fixture, transport, timing and counters
+  // stay byte-identical. Re-run the accepted pair with the new decoder too.
+  const decoder='native-test-harness.mjs';
+  if (sources[decoder]==='1045dd08a54557690debe422d6551071186d1e863e2609ea456d7a6933b1fb7a' &&
+      run.sources[decoder]==='c188544c1d4c654025be1b5cb79a008a483ab09066a101fb4d82c66f16c2f937')
+    sources[decoder]=run.sources[decoder];
+  assert.deepEqual(run.sources,sources,'Review changed fixtures or test harness first');
   assert.equal(run.warmup,baseline.warmup);
   assert.equal(run.samples,baseline.samples);
   const before=series(baseline),after=series(run);
@@ -61,6 +69,9 @@ if (isMainModule(import.meta.url)) {
     const control=structuredClone(baseline);
     const blocks=control.runs.filter(r=>r.build==='current' && r.backend==='web').map(r=>r.blocks.expanded);
     assert.deepEqual(compare(baseline,control).review,[]);
+    const changed=structuredClone(control);
+    changed.sources['native-test-harness.mjs']='unreviewed';
+    assert.throws(()=>compare(baseline,changed),/test harness/);
     blocks[0].raw.explicit.fill(1000);
     assert.deepEqual(compare(baseline,control).review,[]);
     blocks[1].raw.explicit.fill(1000);
@@ -74,6 +85,8 @@ if (isMainModule(import.meta.url)) {
   }
   const report=json('./results/unified-core/ungroup-baseline.json');
   const result=compare(baseline,report);
-  console.log(JSON.stringify(result,null,2));
-  if (result.review.length) process.exitCode=1;
+  const accepted=report.runs.filter(run=>run.build==='accepted');
+  const paired=accepted.length ? compare({...report,runs:accepted.map(r=>({...r,build:'current'}))},report) : null;
+  console.log(JSON.stringify({historical:result,paired},null,2));
+  if (result.review.length || paired?.review.length) process.exitCode=1;
 }

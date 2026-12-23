@@ -40,9 +40,15 @@ Generator `evaluation.report.diagnostics` exposes `generatedFamily`, `knownSurfa
 
 ## Batch, placement and measurement
 
-`frameAI.batch(commands, {continueOnError:false})` and `frameAI.call('api.batch', {commands,continueOnError})` reserve one FIFO slot. Commands run consecutively and return ordered `{index,name,ok,result|error}` receipts plus `completed`. Direct argument schemas are checked before execution. Arguments can reference an earlier result using `{$ref:'alias.hash'}` or `{$ref:'0.hash'}`. Reference-dependent validation occurs when that command runs. Ordinary batches stop on the first error by default, retain completed edits and each command's Undo, and reject nested batches.
+Use `frameAI.batch(commands, options)` or `frameAI.call('api.batch', {commands, ...options})`. Both reserve one FIFO slot. Supply 1 to 1000 entries of the form `{name, args?, as?}`. The public API requires `name`. The Windows pipe also has a separate `op:"batch"` transport with its own `tool` spelling.
 
-The optional `atomic:true` requests one Undo and rollback on failure. It excludes `continueOnError:true`. Avoid relying on rollback in the native editor until the [history boundary defect](../UNIFIED_CORE_PLAN.md#execution-order) is fixed. The Hub's `frame_batch` shortcut currently forwards only `calls` and `stopOnError`.
+- Each `as` must be unique and match `[A-Za-z][A-Za-z0-9_]*`. Inside an argument use `{$ref:'parent.hash'}`, `{$ref:'0.hash'}` or `{$ref:'lifted.objects.0.hash'}`. Reference objects have exactly one field. The root names a strictly earlier result. Numeric roots use zero-based decimal indices without leading zeros.
+- Invalid aliases, forward or undeclared references, malformed placeholders, unknown commands, nested batches, coordination calls and invalid direct argument shapes fail before the first edit. Resolved values and paths are checked during execution. A failed command supplies no result for subsequent references.
+- Results contain `ok`, `completed` and ordered `{index,name,ok,result|error}` entries. An ordinary batch keeps completed edits with their individual Undo steps. It stops at the first runtime error unless `continueOnError:true` is set. An invoked batch with a runtime failure returns a receipt. Preflight rejection fails the call itself.
+
+Set `atomic:true` for a single Undo across reversible edits. Only eligible commands can run. Combining this option with `continueOnError:true` fails preflight. A runtime failure adds `failedIndex`. Check `rolledBack` before relying on restoration. Confirmed rollback resets `completed` to zero and preserves the previous Redo branch. The Hub's `frame_batch` shortcut currently forwards only `calls` and `stopOnError`.
+
+Wait for an active gesture to finish on `BUSY`. Ordinary API calls execute once per submission. After a lost response use `collab.run` with the original session, request ID and arguments for requests originally issued through that route. For a direct call, inspect the current scene before deciding whether to issue another edit.
 
 ```js
 const result = await frameAI.batch([
@@ -160,7 +166,7 @@ Material/camera updates:
 
 `scene.group`, `scene.connect` and `scene.merge` use normal native hierarchy/conversion/import transactions. `scene.inspect.selection.splines` exposes component sets for all selected cages. Discover exact schemas with `frameAI.listTools()`.
 
-`scene.ungroup({ids:[groupHash]})` targets the specified groups even when other objects are selected. Omit `ids` to use the current selection. An empty list, missing object or non-group rejects the whole edit. Repeated IDs count once. When an ancestor and its descendant are both requested, only the outer group is removed. Its children take its place in sibling order and keep their world frames. The lifted children become selected. Undo restores the previous selection and hierarchy together.
+`scene.ungroup({ids:[groupHash]})` targets the specified groups even when other objects are selected. Omit `ids` to use the current selection. An empty list, missing object or non-group rejects the whole edit. Repeated IDs count once. When an ancestor and its descendant are both requested, only the outer group is removed. Its children take its place in sibling order and keep their world frames. The lifted children become selected. Both editors return `{objects:[...]}` in promotion order, including an empty array for an empty group. Use `hash` for a stable reference. The Windows pipe places that value in `result`. Unknown targets report `NOT_FOUND`. Invalid shapes and non-group targets report `INVALID_ARGUMENT`. Undo restores the previous selection and hierarchy together.
 
 
 ## Embedded Text spline conversion

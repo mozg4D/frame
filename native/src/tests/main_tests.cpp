@@ -17243,6 +17243,26 @@ static void testPortableUngroup(JobSystem& jobs) {
     const auto before = sc.orderedGuids();
     sc.setSelectionWithPrimary(std::vector{mesh, other}, other);
     auto run = [&](std::vector<EntityId> ids) { return bus.dispatch("scene.ungroup", {{"ids", std::move(ids)}}).ok; };
+    bus.gestureActive = [] { return true; };
+    const auto busy = bus.dispatch("scene.ungroup", {{"ids", std::vector{group}}});
+    CHECK(!busy.ok && busy.code && std::string_view(busy.code) == "BUSY", "Reject menu during gesture");
+    CHECK(executeFrameAiJson(R"({"op":"call","tool":"api.batch","args":{"commands":[{"name":"scene.ungroup"}]}})", bus, sc)
+        .find("BUSY") != std::string::npos, "Reject batch during gesture");
+    bus.gestureActive = {};
+    auto& service = bus.service;
+    const auto ticket = service.open(Operation::Batch, 2, true, false, false);
+    CHECK(ticket && !run({group}) && !service.close(ticket+1), "Only active transaction may dispatch or close");
+    CHECK(service.step(ticket, true) == Decision::Next && service.step(ticket, false) == Decision::Rollback &&
+          service.close(ticket) && service.step(ticket, true) == Decision::Invalid, "Reject stale completion");
+    const auto commit = service.open(Operation::Batch, 2, true, false, false);
+    CHECK(service.step(commit, true) == Decision::Next && service.step(commit, true) == Decision::Commit &&
+          service.commitFailed(commit) == Decision::Rollback && service.receipt(commit, false).completed == 2 &&
+          service.receipt(commit, true).completed == 0 && service.receipt(commit).failedIndex == 1 &&
+          service.close(commit), "Do not claim rollback until restoration succeeds");
+    const auto partial = service.open(Operation::Batch, 3, false, true, false);
+    CHECK(service.step(partial, false) == Decision::Next && service.step(partial, true) == Decision::Next &&
+          service.step(partial, false) == Decision::Return && service.receipt(partial).completed == 1 &&
+          service.receipt(partial).failedIndex == 0 && service.close(partial), "Ordinary errors keep subsequent successes");
     CHECK(!run({}) && !run({group, mesh}) && !run({group, EntityId::invalid()}), "Reject invalid sets as a unit");
     CHECK(sc.orderedGuids() == before && sc.selectedEntity() == other && sc.undoDepth() == 0, "No rejected mutations");
     sc.evaluateHierarchy(jobs);

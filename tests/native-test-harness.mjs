@@ -63,8 +63,9 @@ export async function saveReport(report, defaultName) {
 export function decodeNativeEnvelope(tool, envelope) {
   if (!envelope.ok) {
     const error = Error(envelope.message || `Native command failed: ${tool}`);
-    error.code = 'NATIVE_COMMAND_ERROR'; error.envelope = envelope; throw error;
+    error.code = envelope.code || 'NATIVE_COMMAND_ERROR'; error.envelope = envelope; throw error;
   }
+  if (Object.hasOwn(envelope, 'result')) return envelope.result;
   if (typeof envelope.message === 'string' && /^[\[{]/.test(envelope.message.trim())) {
     try { return JSON.parse(envelope.message); }
     catch (error) { throw Error(`Native ${tool} returned malformed JSON data: ${envelope.message.slice(0, 400)}`, {cause: error}); }

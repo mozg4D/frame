@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-uKL1gADdRfnTKCTfRLAYXDVKNCke78B4wi8IZqmmLHE=">
-<meta name="frame-version" content="2026 23 dec 20:54">
+<meta name="frame-wasm" content="sha256-uEDLnJKBQc2+3pnkbXxT0aHexPzlvTDMbmq6q+38RxE=">
+<meta name="frame-version" content="2026 23 dec 22:50">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -19273,7 +19273,7 @@ function objectMenu(x,y,id=focusId,tagIndex=null,action=null){
     ungroupable = targets.length && targets.every(n => n.type === 'group');
   showMenu(x,y,[
     ['Group',()=>groupObjects()],
-    ...ungroupable?[['Ungroup',()=>ungroupObjects()]]:[],
+    ...ungroupable?[['Ungroup',()=>window.frameAI.call('scene.ungroup').catch(error=>console.warn(error.message))]]:[],
     ...children(id).length ? [
       [
         'Select children',
@@ -38096,9 +38096,37 @@ const FrameWasmCore=(()=>{
     get ready(){return warmup();},
     isReady:()=>!!ex,
     get coreSourceId(){return ex?td.decode(new Uint8Array(mem.buffer,ex.frame_wasm_core_source_id(),64)):null;},
-    atomicCommands(){
-      const ptr=ex.frame_wasm_atomic_commands(), bytes=new Uint8Array(mem.buffer,ptr);
-      return new Set(td.decode(bytes.subarray(0,bytes.indexOf(0))).trim().split(/\s+/));
+    openCommand(op,count,atomic,keepGoing,busy){
+      requireReady();
+      return ex.frame_wasm_command_open_v1(op,count,(atomic?1:0)|(keepGoing?2:0)|(busy?4:0))>>>0;
+    },
+    commandStep(ticket,ok){
+      return ex.frame_wasm_command_step_v1(ticket,ok?1:0);
+    },
+    closeCommand(ticket,restored=false){
+      const word=ex.frame_wasm_command_close_v1(ticket,restored?1:0)>>>0;
+      return {completed:word&65535,failedIndex:(word>>>16)-1};
+    },
+    checkBatch(tokens,atomic){
+      requireReady();
+      const size=tokens.reduce((n,[,text])=>n+5+text.length*3,0);
+      if(!size||size>0xffffffff)throw RangeError('Invalid batch token span');
+      const ptr=ex.frame_wasm_alloc(size)>>>0;
+      if(!ptr)throw Error('Frame WASM OOM');
+      try{
+        const data=new Uint8Array(mem.buffer,ptr,size),view=new DataView(mem.buffer,ptr,size);
+        let pos=0;
+        for(const [kind,text] of tokens){
+          data[pos]=kind;
+          const {written}=te.encodeInto(text,data.subarray(pos+5));
+          view.setUint32(pos+1,written,true);
+          pos+=5+written;
+        }
+        const error=ex.frame_wasm_batch_check_v1(ptr,pos,atomic?1:0)>>>0;
+        if(!error)return null;
+        const bytes=new Uint8Array(mem.buffer,error);
+        return td.decode(bytes.subarray(0,bytes.indexOf(0)));
+      }finally{ex.frame_wasm_free(ptr);}
     },
     planUngroup(ids,lookup){
       requireReady();
@@ -71593,12 +71621,13 @@ return splinePipelinePromise;
         vector = { ...array(num, 3), minItems: 3 }, choice = (...values) => ({ enum: values }),
         required = (schema, ...keys) => ({ ...schema, required: keys }),
         reqObj = (properties, ...keys) => required(obj(properties), ...keys);
-      function validate(s,v,path='arguments'){
+      function validate(s,v,path='arguments',deferRefs=false){
+        if(deferRefs && v && typeof v==='object' && Object.hasOwn(v,'$ref'))return;
         if (Array.isArray(s.anyOf)) {
           let matched = false;
           for (const sub of s.anyOf) {
             try {
-              validate(sub, v, path);
+              validate(sub, v, path,deferRefs);
               matched = true;
               break;
             } catch {}
@@ -71629,7 +71658,7 @@ return splinePipelinePromise;
           if (s.pattern !== undefined && !new RegExp(s.pattern).test(v))
             fail('INVALID_ARGUMENT', path + ' does not match required pattern');
         }
-        if(Array.isArray(v)){if(v.length<(s.minItems??0)||v.length>(s.maxItems??Infinity))fail('INVALID_ARGUMENT',path+' has invalid length');if(s.items)v.forEach((x,i)=>validate(s.items,x,path+'['+i+']'));}
+        if(Array.isArray(v)){if(v.length<(s.minItems??0)||v.length>(s.maxItems??Infinity))fail('INVALID_ARGUMENT',path+' has invalid length');if(s.items)v.forEach((x,i)=>validate(s.items,x,path+'['+i+']',deferRefs));}
         if (s.type === 'object') {
           for (const k of s.required || [])
             if (!Object.hasOwn(v, k))
@@ -71638,7 +71667,7 @@ return splinePipelinePromise;
             if (!Object.hasOwn(s.properties, k)) {
               if (s.additionalProperties === false)
                 fail('INVALID_ARGUMENT', 'Unknown ' + path + '.' + k);
-            } else validate(s.properties[k], x, path + '.' + k);
+            } else validate(s.properties[k], x, path + '.' + k,deferRefs);
           }
         }
       }
@@ -71652,7 +71681,30 @@ return splinePipelinePromise;
           }, run
         }
       );
-      const batchCommand = reqObj({ name: str, args: openObj, as: str }, 'name');
+      const editorCommands={"scene.ungroup":["Ungroup selected Group roots, preserving child world transforms in one Undo.",{"type":"object","properties":{"ids":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000}},"additionalProperties":false}],"api.batch":["Run commands in one FIFO slot. Use as and $ref for earlier results. Ordinary errors retain completed edits. Atomic commands share one Undo or roll back.",{"type":"object","properties":{"commands":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string","maxLength":4096},"args":{"type":"object","properties":{},"additionalProperties":true},"as":{"type":"string","maxLength":4096}},"additionalProperties":false,"required":["name"]},"maxItems":1000,"minItems":1},"continueOnError":{"type":"boolean"},"atomic":{"type":"boolean"}},"additionalProperties":false,"required":["commands"]}]}; // generated
+      function preflightBatch(a){
+        const tokens=[];
+        function collect(value){
+          if(!value || typeof value!=='object')return;
+          if(Object.hasOwn(value,'$ref')){
+            if(typeof value.$ref!=='string' || Object.keys(value).length!==1)
+              fail('INVALID_ARGUMENT','Malformed batch reference');
+            tokens.push([2,value.$ref]);
+          }else for(const child of Object.values(value))collect(child);
+        }
+        for(const command of a.commands){
+          const tool=tools.get(command.name);
+          if(!tool)fail('INVALID_ARGUMENT','unknown tool: '+command.name);
+          if(command.args && Object.hasOwn(command.args,'$ref'))
+            fail('INVALID_ARGUMENT','Batch references belong inside arguments');
+          tokens.push([0,command.name]);
+          if(command.as!==undefined)tokens.push([1,command.as]);
+          collect(command.args);
+          validate(tool.inputSchema,command.args||{},'arguments',true);
+        }
+        const error=FrameWasmCore.checkBatch(tokens,a.atomic);
+        if(error)fail('INVALID_ARGUMENT',error);
+      }
       function batchReference(value,results){
         if(Array.isArray(value))return value.map(v=>batchReference(v,results));
         if (value && typeof value === 'object') {
@@ -71675,31 +71727,9 @@ return splinePipelinePromise;
         return value;
       }
       let atomicGroupCounter = 0;
-      register('api.batch',
-        'Run commands consecutively in one FIFO admission. Optional as names and {$ref:"name.hash"} arguments reference earlier results. Default (atomic:false) stops on error and retains completed Undo entries. Atomic mode groups reversible document edits in one Undo. Unsupported effects are rejected before execution.',
-        reqObj({ commands: nonEmpty(batchCommand, 1000), continueOnError: bool, atomic: bool }, 'commands'),
-        false,
-        async(a, _, context) => {
+      register('api.batch',...editorCommands['api.batch'],false,async(a, _, context) => {
         const atomic = !!a.atomic;
-        if (atomic && a.continueOnError)
-          fail('INVALID_ARGUMENT', 'atomic:true cannot be combined with continueOnError:true');
-        const names = new Set();
-        const allowedAtomic = atomic && FrameWasmCore.atomicCommands();
-        for (const command of a.commands) {
-          const tool = tools.get(command.name);
-          if (!tool || command.name === 'api.batch' || tool.coordination)
-            fail('INVALID_ARGUMENT', 'Unknown, nested or coordination batch command: ' + command.name);
-          if (atomic && !allowedAtomic.has(command.name))
-            fail('INVALID_ARGUMENT', 'Command is not allowed inside an atomic batch: ' + command.name);
-          if (command.as) {
-            if (!/^[A-Za-z][A-Za-z0-9_]*$/.test(command.as) || names.has(command.as))
-              fail('INVALID_ARGUMENT', 'Invalid or duplicate batch result name');
-            names.add(command.as);
-          }
-          const hasRef = v => v && typeof v === 'object' && (Object.hasOwn(v, '$ref') ||
-              Object.values(v).some(hasRef));
-          if (!hasRef(command.args)) validate(tool.inputSchema, command.args || {});
-        }
+        preflightBatch(a);
         const preSeq = atomic && typeof transformSequence !== 'undefined' ? transformSequence : 0;
         const originalObjects = atomic && elementMode === 'object' ?
           [...selected].map(id => node(id)?.nativeHash || id) : null;
@@ -71726,7 +71756,12 @@ return splinePipelinePromise;
           }
         };
         const results = [], named = new Map();
-        let failed = false, failedIndex = -1;
+        const receipt = (rolledBack=false) => {
+          const {completed,failedIndex}=context.finishBatch(rolledBack);
+          const ok=failedIndex<0;
+          return {ok, completed, results, ...atomic && {atomic, rolledBack, ...!ok && {failedIndex}}};
+        };
+        let decision;
         for (let index = 0; index < a.commands.length; index++) {
           const command = a.commands[index];
           try {
@@ -71744,8 +71779,6 @@ return splinePipelinePromise;
             named.set(String(index), value);
             if (command.as) named.set(command.as, value);
           } catch (error) {
-            failed = true;
-            failedIndex = index;
             results.push({
                 index,
                 name: command.name,
@@ -71755,10 +71788,12 @@ return splinePipelinePromise;
                   ...error.completed ? { completed: true, receipt: error.receipt }: {}
                 }
               });
-            if (atomic || !a.continueOnError) break;
           }
+          decision=FrameWasmCore.commandStep(context.ticket,results[index].ok);
+          if(decision!==1)break; // Next
         }
         if (atomic) {
+          const failed=decision!==3; // Commit
           const groups = globalThis.frameAtomicGroups;
           const { pins } = frameAtomicHistory;
           const finish = () => {
@@ -71809,16 +71844,14 @@ return splinePipelinePromise;
                 await choose(refs(originalObjects));
                 await selectionQueue;
               }
-              return { ok: false, atomic: true, rolledBack, completed: rolledBack ? 0 :
-                results.filter(r => r.ok).length, failedIndex, results };
+              return receipt(rolledBack);
             }
           } else {
             releaseSavedMeta(savedMetaRedo);
             finish();
           }
-          return { ok: true, atomic: true, rolledBack: false, completed: results.length, results };
         }
-        return { ok: results.every(r => r.ok), completed: results.filter(r => r.ok).length, results };
+        return receipt();
       });
       register('tag.list','Open Plugins and list installed native plugin tags without executing unused modules.',emptyObj,true,async()=>{await FramePlugins.open();return FramePlugins.tagList();});
       register('tag.set',
@@ -74514,10 +74547,7 @@ return splinePipelinePromise;
           return describe(n);
         }
       );
-      register('scene.ungroup',
-        'Ungroup selected Group roots, preserving child world transforms in one Undo.',
-        obj({ ids: array(str, 100000) }),
-        false,
+      register('scene.ungroup',...editorCommands['scene.ungroup'],false,
         async a => {
           const out = ungroupObjects(a.ids === undefined ? undefined : refs(a.ids).map(n => n.id));
           if (!out) fail('INVALID_ARGUMENT', 'Choose Group objects');
@@ -76256,13 +76286,27 @@ return splinePipelinePromise;
           checkNoNativeIO();
           checkDocReady();
           checkAuthorIdle();
+          const direct=!admitted && name==='scene.ungroup', batch=name==='api.batch';
+          let ticket=0;
+          if(direct||batch){
+            if(batch && input.atomic && input.continueOnError)
+              fail('INVALID_ARGUMENT','atomic:true cannot be combined with continueOnError:true');
+            ticket=FrameWasmCore.openCommand(direct?1:2,batch?input.commands.length:1,
+              input.atomic,input.continueOnError,api.transforming||heldPointers.size||boxDrag||drag||numericSession||treeGesture);
+            if(!ticket)fail('BUSY','Finish the active editor gesture first');
+          }
           const id = ++sequence;
           window.dispatchEvent(new CustomEvent('frame-ai-call', { detail: { id, name, state: 'start' } }));
           let value, handlerCompleted = false;
           try {
             sessionGuard?.();
             value = await tool.run(input, interruption, {
-                bridgeGuard, sessionGuard,
+                bridgeGuard, sessionGuard, ticket,
+                finishBatch: batch ? restored => {
+                  const result=FrameWasmCore.closeCommand(ticket,restored);
+                  ticket=0;
+                  return result;
+                } : null,
                 signal: name === 'scene.export' || name === 'scene.saveAs' ? signal : null
               });
             handlerCompleted = true;
@@ -76271,8 +76315,8 @@ return splinePipelinePromise;
             window.dispatchEvent(new CustomEvent('frame-ai-call', { detail: { id, name, state: 'complete' } }));
             return result;
           } catch (error) {
-            if (tool.authoringData && !tool.dataOnly && handlerCompleted)
-              error = Object.assign(new Error('Authoring operation completed before settlement failed; reread current state before retrying: ' +
+            if ((tool.authoringData || direct || batch) && !tool.dataOnly && handlerCompleted)
+              error = Object.assign(new Error('Authoring operation completed before settlement failed. Reread current state before retrying: ' +
                     (error.message || String(error)), { cause: error }),
                 { code: 'AUTHORING_POST_SETTLE_FAILED', completed: true, receipt: copy(value ?? null) }
               );
@@ -76286,6 +76330,11 @@ return splinePipelinePromise;
                 { detail: { id, name, state: 'error', code: error.code || 'COMMAND_FAILED' } }
               ));
             throw error;
+          } finally {
+            if(ticket){
+              if(direct)FrameWasmCore.commandStep(ticket,handlerCompleted);
+              FrameWasmCore.closeCommand(ticket);
+            }
           }
         };
         return admitted ? execute() : enqueueCommand(execute, {
