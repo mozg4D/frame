@@ -288,6 +288,15 @@ Keep each launch's raw values for noise review before changing budgets.
 The first response to a regression is to repeat on the same hardware.
 Never mix `ungroup-quick.json` or a private trace build into the reference.
 
+After the run, use `node tests/ungroup-budget.mjs` to compare the current
+pair against [U1.4](../native/evidence/U1.4.json). The check rejects changed
+hardware, software, inputs, state, sample counts and missing operations.
+It requests review when **both** new launches exceed both reference launches
+for the median, p95 or worst time of the same operation. Two launches
+provide a descriptive range only. Check isolated spikes in the raw data too.
+Run with `--self-test` to test a single spike, sustained slowdown, state
+corruption and a different adapter without launching the editors.
+
 CPU time and summed GPU engine time cover the warm replay block for the
 isolated processes. Concurrent engines can overlap. Desktop pipe execution
 can issue no GPU work. Small values can fall below the Windows clock
