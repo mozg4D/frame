@@ -2,9 +2,34 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
-## U0 atomic history and offline packaging
+## U1.1 route inventory
 
-**Continue with U1.1 on the latest remote main.** Inventory all command registrations and direct writes, including the two batch coordinators below. Start with `node tools/index-map.mjs` and the [plan](../UNIFIED_CORE_PLAN.md#execution-order). Keep broad manual acceptance on hold. Use a clean checkout if the local main has unrelated work.
+**Continue with U1.2 from current remote main.** Extract a small portable handler subset into one source list for desktop, CPU tests and WASM. Start with explicit group targeting. Keep the selection UI, platform services and device handles outside that subset. Preserve one document per host. Keep manual acceptance on hold.
+
+[Source pair 899b1d0](https://github.com/mozg4D/frame/tree/899b1d09956bcb9a48045552e1c64b92f313fa38) · [Inventory implementation f97e079](https://github.com/mozg4D/frame/commit/f97e0798bf798d8f25650586b012af72ab8656a0) · [Receipt](evidence/U1.1.json) · [Reproduction](../tests/NATIVE_TESTING.md#unified-core-route-inventory-u11)
+
+### What the next edit must cover
+
+| Operation | Web owners | Desktop owners | Open obligation |
+| --- | --- | --- | --- |
+| Explicit ungroup | [API](../index.html#L74467), [Browser](../index.html#L19272), [ungroupObjects](../index.html#L19078) | [Menu](src/app_frame/main.cpp#L8683), [schema and handler](src/editor/command_bus.cpp#L284), [ungroupSelected](src/scene/scene_hierarchy.cpp#L843) | Resolve explicit IDs independently of the current selection. Preserve order, world frames, selection and inverse. |
+| Group and parent | [groupObjects](../index.html#L19060), [moveRows](../index.html#L19317), [Alt+G](../index.html#L23935) | [Alt+G](src/app_frame/main.cpp#L6497), [menu](src/app_frame/main.cpp#L8682), [direct Browser drop](src/ui/editor_ui_frame.cpp#L6476) | Preserve the previous selection before dispatch and restore sibling order. |
+| Transform | [Numeric](../index.html#L43860), [drag](../index.html#L55242), [release](../index.html#L59419) | [Field](src/ui/editor_ui_fields.cpp#L962), [gizmo](src/editor/transform_gizmo.cpp#L1675), [Escape](src/ui/editor_ui_frame.cpp#L1144), [window cancellation](src/ui/editor_ui_windows.cpp#L97) | Include direct setters and cancellation. A preview may publish only one final history record. |
+| Undo and Redo | [History](../index.html#L17376), [Curves](../index.html#L11547), [shortcuts](../index.html#L23902) | [API](src/editor/frame_ai_editing.cpp#L17), [direct shortcuts](src/app_frame/main.cpp#L6504), [direct events](src/app_frame/main.cpp#L8075) | Reconcile replay, evaluation and the API action set. Doc history remains independent. |
+| Batch | [JS coordinator](../index.html#L71628), including UI, metadata and GPU journals | [Bridge](src/editor/frame_ai_bridge.cpp#L1017) and [SceneStore staging](src/scene/scene_history.cpp#L105) | Share preflight, rollback and publication. Only the U0 eligibility declaration has shared ownership here. |
+
+**Next failing case.** `node tests/runtime-pair.mjs --ungroup-only` creates two children, places their parent at world X = 42.25 mm, selects an unrelated group, then passes the parent's hash to `scene.ungroup`. The browser preserved order and matrices, selected the lifted children, restored the original state in one Undo and replayed it in one Redo. Windows rejected the undeclared `ids` and left the inspected state unchanged. The strict assertion fails on the current EXE. Keep this test through U2.
+
+### Scope and evidence
+
+- The shipping pair returned 153 names per host on hardware WebGPU and DX12 at DPR 1. The [scanner](../tools/inventory/report.py) reconciled 153 browser registrations, 185 native registrations including 32 desktop overrides and 14 Hub definitions. The [desktop registry](src/editor/command_bus.cpp#L85) replaces earlier handlers by name. The report retains both source locations and checks the active descriptor, including conditional WebView2 registrations.
+- Of the 125 schema differences, five involve top-level properties (`authorData.replace`, `fields.list`, `fields.read`, `fields.write`, `scene.ungroup`). The first four also differ on required fields. Twelve read-only hints differ. The generated reports keep these sets separate.
+- 45,180 editor rows cover public routes and conservative source candidates. Of these, 45,094 are pending review, 85 cover platform primitives and one records the U0 shared eligibility declaration. No exceptions approved. This count includes local temporaries, helper calls and overlapping routes. Four parser recoveries have explicit review rows for SVG radii and animation parameter packs. U1.3 must establish actual execution and detect bypasses. U11 must retire or reconcile every remaining candidate.
+- Plugin implementation stays outside the editor migration register. The separate Atomic report includes 18 operation registrations. [PluginHost status](src/editor/plugin_host.cpp#L313) only reports native capability. The pre-existing U0 offline package and detachable EXE resources are unchanged.
+- The speed WASM rebuild matched the shipped bytes. A clean MSVC Release build produced different machine code layout. Relinking the retained U0 objects with `/MAP` in a private output directory reproduced the shipped `.text` SHA-256. The final maps contain 136 matching ordinary qualified names. The Windows link includes `frame_editor` with 142 observed editor names. The WASM link omits it and shows zero such names. Inlining and overloaded names limit these counts. No handler parity is inferred.
+- Passed seven scanner controls, source census, report regeneration, artifact identity, live capture and `--history-only` on both hosts, including interruption cases. No shipping writer changed or retired. All five shipping files match U0 byte for byte, giving zero size delta and 208 Frame WASM exports. No new runtime timing measurement. Live Hub routing, input replay, plugin execution, broad suites, DPR 2 and large-project performance remain untested here.
+
+## U0 atomic history and offline packaging
 
 **Release `2026 22 dec 23:45`** · [Artifact hashes, measurements and scope](evidence/U0.json) · [Download the editor](https://mozg4d.github.io/frame/Frame.html)
 
