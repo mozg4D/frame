@@ -314,7 +314,6 @@ bool SceneStore::moveBrowserRows(std::span<const EntityId> roots, EntityId targe
         last = std::clamp(preferred, last + 1, upper);
         if (old != last) changes->push_back({guids_[s], old, static_cast<i32>(last)});
     }
-    if (last >= nextSiblingOrder_) nextSiblingOrder_ = static_cast<i32>(last + 16);
     const bool wasCustom = hasCustomSiblingOrder_;
     const auto primary = guid(primarySelected_);
     std::vector<Guid128> selection;
@@ -326,9 +325,10 @@ bool SceneStore::moveBrowserRows(std::span<const EntityId> roots, EntityId targe
         if (rows[i].role != RowRole::Root) continue;
         const auto id = entity(i), before = parentOf(id), after = entity(rows[i].parent);
         if (before == after) continue;
-        const auto local = localTransforms_[slots[i]];
-        reparentEntity(id, after, true, false);
-        hist.ops.push_back(HistoryReparentOp{guid(id), guid(before), guid(after), local, localTransforms_[slots[i]]});
+        const auto slot = slots[i];
+        Mat4d local{};
+        if (!prepareParentFrame(slot, after.isValid() ? handles_.toDense(after) : kInvalidU32, local)) return false;
+        hist.ops.push_back(HistoryReparentOp{guid(id), guid(before), guid(after), localTransforms_[slot], local});
     }
     HistoryCustomOp state{};
     state.approxBytes = vectorHeapBytes(*changes) + vectorHeapBytes(selection) + 256;
@@ -348,6 +348,15 @@ bool SceneStore::moveBrowserRows(std::span<const EntityId> roots, EntityId targe
     };
     state.undoFn = [restore, wasCustom] { restore(false, wasCustom); };
     state.redoFn = [restore] { restore(true, true); };
+    // A failed inverse or an overflowing local on any root rejects the entire
+    // drop, including row keys. Every entry above still refers to the same scene.
+    for (const auto& op : hist.ops) {
+        const auto& edit = std::get<HistoryReparentOp>(op);
+        const auto parent = edit.afterParentGuid;
+        installParentFrame(handles_.toDense(findByGuid(edit.entityGuid)),
+                           parent.isValid() ? handles_.toDense(findByGuid(parent)) : kInvalidU32, edit.afterLocal);
+    }
+    if (last >= nextSiblingOrder_) nextSiblingOrder_ = static_cast<i32>(last + 16);
     for (const auto& change : *changes) noteSiblingOrder(change.after);
     state.redoFn();
     hist.ops.push_back(std::move(state));
@@ -741,12 +750,54 @@ void SceneStore::restoreCompactMeshBatch(std::span<const CompactMeshDeleteRecord
     }
 }
 
+bool SceneStore::prepareParentFrame(u32 slot, u32 newParentSlot, Mat4d& afterLocal) const {
+    // Read the live authoring paths even before hierarchy evaluation. No
+    // scene-sized copy or rank scan is needed for direct parent assignment.
+    std::vector<editor::ParentFrame> path;
+    const auto append = [&](u32 at, bool owner) {
+        const auto start = path.size();
+        while (at != kInvalidU32) {
+            if (at >= count() || path.size() - start >= count()) return false;
+            const bool cut = !owner && kinds_[at] == EntityKind::Cloner;
+            const Mat4d frame = cut ? Mat4d::identity() : localTransforms_[at];
+            auto& row = path.emplace_back(editor::ParentFrame{at, cut ? 1u : 0u, {}});
+            for (u32 c = 0; c < 4; ++c) std::copy_n(frame.m + 4 * c, 3, row.local.data() + 3 * c);
+            owner = false;
+            at = parentSlots_[at];
+        }
+        return true;
+    };
+    if (!append(slot, true)) return false;
+    const auto split = path.size();
+    if (!append(newParentSlot, false)) return false;
+    const std::span<const editor::ParentFrame> rows(path);
+    editor::ParentChange change{};
+    if (editor::changeParent(rows.first(split), rows.subspan(split), change) != editor::ParentResult::Changed)
+        return false;
+    for (u32 c = 0; c < 4; ++c) std::copy_n(change.local.data() + 3 * c, 3, afterLocal.m + 4 * c);
+    return true;
+}
+
+void SceneStore::installParentFrame(u32 slot, u32 newParentSlot, const Mat4d& afterLocal) {
+    const bool attached = newParentSlot != kInvalidU32 && kinds_[newParentSlot] != EntityKind::Cloner;
+    parentSlots_[slot]     = newParentSlot;
+    localTransforms_[slot] = afterLocal;
+    worldTransforms_[slot] = attached
+                                 ? Mat4d::mulAffine(computeLiveWorldTransform(newParentSlot), afterLocal)
+                                 : afterLocal;
+    depthOrderDirty_      = true;
+    allTransformsDirty_   = true;
+    fullGpuUploadPending_ = true;
+    ++structureRevision_;
+    ++transformRevision_;
+}
+
 bool SceneStore::reparentEntity(EntityId id, EntityId newParent, bool preserveWorldFrame, bool recordUndo) {
     const u32 slot = handles_.toDense(id);
     if (slot == kInvalidU32) return false;
     if (newParent.isValid()) {
         if (!isAlive(newParent)) return false;
-        if (id == newParent || isAncestorOf(id, newParent)) return false; // Strict cycle rejection!
+        if (!preserveWorldFrame && (id == newParent || isAncestorOf(id, newParent))) return false;
     }
     if (wouldReparentCreateTargetCycle(id, newParent)) return false; // Reject parent+Target cycles!
 
@@ -759,45 +810,9 @@ bool SceneStore::reparentEntity(EntityId id, EntityId newParent, bool preserveWo
     const Guid128 newParentGuid = (newParentSlot != kInvalidU32) ? guids_[newParentSlot] : Guid128{};
     const Mat4d   beforeLocal   = localTransforms_[slot];
 
-    // Compute exact live world transform from authored localTransforms_ chain so reparenting
-    // immediately after setLocalTransform (before evaluateHierarchy) never reads stale worldTransforms_ (BUG-F003).
-    // Frame contract: direct children of a Cloner do NOT inherit the Cloner's transform!
-    auto computeLiveWorld = [&](u32 s) -> Mat4d {
-        Mat4d w = localTransforms_[s];
-        u32 p = parentSlots_[s];
-        u32 guard = 0;
-        while (p != kInvalidU32 && p < localTransforms_.size() && guard++ < count()) {
-            if (kinds_[p] == EntityKind::Cloner) break;
-            w = Mat4d::mulAffine(localTransforms_[p], w);
-            p = parentSlots_[p];
-        }
-        return w;
-    };
-    const bool newParentIsCloner = (newParentSlot != kInvalidU32 && kinds_[newParentSlot] == EntityKind::Cloner);
-    const Mat4d oldWorld       = computeLiveWorld(slot);
-    const Mat4d newParentWorld = (newParentSlot != kInvalidU32 && !newParentIsCloner)
-                                     ? computeLiveWorld(newParentSlot)
-                                     : Mat4d::identity();
-
     Mat4d afterLocal = beforeLocal;
-    if (preserveWorldFrame) {
-        if (newParentSlot != kInvalidU32 && !newParentIsCloner) {
-            afterLocal = Mat4d::mulAffine(Mat4d::inverseAffine(newParentWorld), oldWorld);
-        } else {
-            afterLocal = oldWorld;
-        }
-    }
-
-    parentSlots_[slot]     = newParentSlot;
-    localTransforms_[slot] = afterLocal;
-    worldTransforms_[slot] = (newParentSlot != kInvalidU32 && !newParentIsCloner)
-                                 ? Mat4d::mulAffine(newParentWorld, afterLocal)
-                                 : afterLocal;
-    depthOrderDirty_      = true;
-    allTransformsDirty_   = true;
-    fullGpuUploadPending_ = true;
-    ++structureRevision_;
-    ++transformRevision_;
+    if (preserveWorldFrame && !prepareParentFrame(slot, newParentSlot, afterLocal)) return false;
+    installParentFrame(slot, newParentSlot, afterLocal);
 
     if (recordUndo) {
         HistoryEntry h{};

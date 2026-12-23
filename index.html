@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-eJnbAlCAmAgHhm8JPMOuaITFY5d/0KRkWrW2d5ukhfI=">
-<meta name="frame-version" content="2026 24 dec 00:54">
+<meta name="frame-wasm" content="sha256-v1l9mYivQLXJdwI/2hzBg0KHbdL1Ptmsk8+FntkG3Fw=">
+<meta name="frame-version" content="2026 24 dec 01:51">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -19362,7 +19362,7 @@ async function moveRows(ids, target, mode, copy) {
     globalThis.frameWasm.finishGesture(5,()=>{
       let edit=copy?null:plan(ids);
       if(!edit&&!copy)return;
-      commit(()=>{
+      const apply=()=>{
         let focus=ids[0];
         if(copy){
           const mapping=new Map(),parent=target?(mode==='child'?target.id:target.parent):null;
@@ -19373,14 +19373,17 @@ async function moveRows(ids, target, mode, copy) {
           if(!selected.size)selected=new Set(clones);
         }
         if(edit){
-          for(const {node,parent} of edit.roots)node.parent=parent;
+          if(copy||!window.frameEngine?.scene)
+            for(const {node,parent} of edit.roots)node.parent=parent;
           nodes=edit.order;
         }
         if(target)target.folded=false;
         focusId=anchorId=focus;
         selectedTag=null;
         selectedTags.clear();
-      });
+      };
+      if(!copy&&window.frameEngine?.scene)window.frameEngine.commitBrowserMove(edit.roots,apply);
+      else commit(apply);
     });
   }finally{if(detached){frameBatchDepth--;checkpoint(reparentBefore);}}}
 function moveTags(tokens,owner,index,copy){
@@ -38175,6 +38178,50 @@ const FrameWasmCore=(()=>{
         return true;
       }
       finally{this.commandStep(ticket,ok);this.closeCommand(ticket);}
+    },
+    changeParent(source,destination){
+      requireReady();
+      const count=source.length+destination.length,bytes=(count+1)*104;
+      if(bytes>0xffffffff)throw RangeError('Parent paths exceed WASM memory');
+      const ptr=ex.frame_wasm_alloc(bytes)>>>0;
+      if(!ptr)throw Error('Frame WASM OOM');
+      try{
+        const words=new Uint32Array(mem.buffer,ptr,bytes/4),data=new Float64Array(mem.buffer,ptr,bytes/8);
+        let i=0;
+        for(const path of [source,destination])for(const {slot,absolute,local} of path){
+          if(slot==null||local.length!==12)return null;
+          words[i*26]=slot;
+          words[i*26+1]=absolute?1:0;
+          data.set(local,i*13+1);
+          i++;
+        }
+        const result=ex.frame_wasm_change_parent_v1(ptr,source.length,destination.length);
+        if(result===1)return {changed:false};
+        if(result!==2)return null;
+        const output=new Uint32Array(mem.buffer,ptr+count*104,2);
+        return {changed:true,before:output[0],after:output[1],
+          local:new Float64Array(mem.buffer,ptr+count*104+8,12).slice()};
+      }finally{ex.frame_wasm_free(ptr);}
+    },
+    orderSelection(list,owners,lookup){
+      requireReady();
+      if(owners.length<2)return owners;
+      const bytes=owners.length*8;
+      if(bytes>0xffffffff)throw RangeError('Selection exceeds WASM memory');
+      const ptr=ex.frame_wasm_alloc(bytes)>>>0;
+      if(!ptr)throw Error('Frame WASM OOM');
+      try{
+        const data=new Uint32Array(mem.buffer,ptr,owners.length*2);
+        for(let i=0;i<owners.length;i++){
+          const slot=lookup(owners[i].id,'slot');
+          if(slot==null)throw Error('Missing selection owner');
+          data[i*2]=data[i*2+1]=slot;
+        }
+        const count=ex.frame_wasm_order_selection_v1(ptr,owners.length);
+        if(!count)throw Error('Invalid selection');
+        const order=new Uint32Array(mem.buffer,ptr,count*2);
+        return Array.from({length:count},(_,i)=>list[order[i*2]]);
+      }finally{ex.frame_wasm_free(ptr);}
     },
     moveRows(list,ids,target,mode,lookup){
       requireReady();
@@ -62968,6 +63015,51 @@ state.pending = false; }
     } finally {
       replicaBuilding = false; }
     }
+    // Project only the two ancestry paths. The core can cancel a common
+    // ancestor without forming either large world translation. Camera and
+    // Target constraints already have a resolved world frame in this host.
+    function prepareParentChange(owner,parent){
+      const path=start=>{
+        const rows=[];
+        for(let n=start;n;n=node(n.parent)){
+          if(rows.length>=nodes.length)throw Error('Invalid parent path');
+          const h=n.nativeHash,cut=n!==owner&&n.type==='cloner';
+          const absolute=cut||poseConstraints.has(h)||n.type==='render';
+          const local=cut?FM.I():absolute?objectWorld(h):objectLocal(h);
+          rows.push({slot:frameLookupNode(n.id,'slot'),absolute,local:FM.pack(local)});
+        }
+        return rows;
+      };
+      const change=FrameWasmCore.changeParent(path(owner),path(parent));
+      if(!change||!change.changed)return change;
+      const at=i=>i===0xffffffff?null:nodes[i];
+      const before=at(change.before),after=at(change.after);
+      if((before?.id??null)!==(owner.parent??null)||after!==(parent??null))return null;
+      return {changed:true,owner,before,after,local:change.local};
+    }
+    function commitParentChanges(changes,action){
+      // Install the authored link and packed frame in the same UI snapshot.
+      // syncNativeObjects subsequently sees the new parent in both views and
+      // does not run the implicit group/duplicate world compensation again.
+      if(changes.some(c=>!c))throw Error('Invalid parent change');
+      commit(()=>{
+        for(const change of changes){
+          if(!change.changed)continue;
+          const {owner,after,local}=change,h=owner.nativeHash;
+          owner.parent=after?.id??null;
+          if(after)nativePut(scene.records,h,'parent',FrameHash.T.ids,[after.nativeHash]);
+          else scene.records.delete(FrameHash.address(h,'parent'));
+          putFrame(h,'matrix',FM.unpack(local));
+          poseRecordCache=null;
+          poseWorlds.clear();
+        }
+        action();
+      });
+    }
+    function commitBrowserMove(roots,action){
+      const changes=roots.map(r=>prepareParentChange(r.node,node(r.parent)));
+      if(changes.every(Boolean))commitParentChanges(changes,action);
+    }
     function syncNativeObjects(objects){
       if(!scene||nativeIOBusy&&!splineLoadFinalizing)return;FramePlugins.dispatch('sync');const lightBefore=viewportLightingSignature();
       const present=objects.filter(o=>o.type===0||o.type===2||Number.isInteger(o.index)&&scene.meshes[o.index]);
@@ -72227,10 +72319,10 @@ return splinePipelinePromise;
           bounds: selectionBox
         };
       }
-      function choose(list) {
+      function choose(list, primary = list[0]) {
         clearMotionSelection();
         selected = new Set(list.map(n => n.id));
-        focusId = anchorId = list[0]?.id || null;
+        focusId = anchorId = primary?.id || null;
         selectedTag = null;
         selectedTags.clear();
         selectionArea = 'objects';
@@ -73218,9 +73310,9 @@ return splinePipelinePromise;
               !frameTargetValid(n, a.params.object))
             fail('INVALID_ARGUMENT', 'Target link would create a transform cycle');
           const parent = a.parent ? resolve(a.parent) : null;
-          if (a.parent !== undefined && !frameConstraintHierarchyValid(n.id, parent?.id || null) ||
-              parent && (parent === n || descendants(n.id).includes(parent.id)))
-            fail('INVALID_ARGUMENT', 'Parent would create a transform cycle');
+          let change = a.parent !== undefined ? prepareParentChange(n, parent) : null;
+          if (a.parent !== undefined && (!change || !frameConstraintHierarchyValid(n.id, parent?.id || null)))
+            fail('INVALID_ARGUMENT', 'Parent would create a transform cycle or invalid frame');
           if (!FrameSpline.dependencyValid(a.parent !== undefined ? new Map([[n.id, parent?.id || null]]) : new Map(),
               a.params?.object !== undefined ? new Map([[n.id, a.params.object]]) : new Map()
             ))
@@ -73246,8 +73338,11 @@ return splinePipelinePromise;
           }
           if (detached) frameBatchDepth++;
           try {
-            commit(() => {
-                if (a.parent !== undefined) n.parent = parent?.id || null;
+            if (detached) {
+              change = prepareParentChange(n, parent);
+              if (!change) fail('INVALID_ARGUMENT', 'Invalid parent after detachment');
+            }
+            commitParentChanges(change ? [change] : [], () => {
                 if (n.type === 'render' && a.enabled)
                   for (const other of nodes)
                   if (other.type === 'render') other.enabled = false;
@@ -73336,7 +73431,8 @@ return splinePipelinePromise;
           }, 'ids'),
         false,
         async a => {
-        const list = refs(a.ids), mode = a.mode || 'object';
+        const requested = refs(a.ids), mode = a.mode || 'object';
+        const list = mode === 'object' ? FrameWasmCore.orderSelection(nodes,requested,frameLookupNode) : requested;
         if (mode === 'object' && !a.components)
           FramePlugins.dispatch('clearSelection');
         if (a.components) {
@@ -73364,7 +73460,7 @@ return splinePipelinePromise;
               fail('INVALID_ARGUMENT', 'Invalid mesh component index');
           }
         }
-        await choose(list);
+        await choose(list, requested[0]);
         setViewerMode('element', mode);
         await selectionQueue;
         if (a.components?.length === 0) {
@@ -76861,7 +76957,7 @@ return splinePipelinePromise;
       save3MF,
       saveGLB,
       loadHash,
-      syncObjects: syncNativeObjects,
+      syncObjects: syncNativeObjects, commitBrowserMove,
       syncVisibilityFast,
       pluginHistoryRecords: () => [...metaUndo, ...metaRedo].flatMap(
         action => [...action.before?.objects || [], ...action.after?.objects || []].flatMap(

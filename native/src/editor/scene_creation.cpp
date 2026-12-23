@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <utility>
+#include <unordered_set>
 
 namespace frame::editor {
 namespace {
@@ -24,6 +25,18 @@ void splineCreationFrameAndPivot(u32 viewKindRaw, Mat4d& outLocal, Mat4d& outPiv
             outPivot = Mat4d::inverseAffine(outLocal);
         }
     }
+}
+
+// Explicit sources determine generator order. They are never a temporary
+// selection, since creation must journal the user's original focus and IDs.
+std::vector<EntityId> generatorInputs(const SceneStore& scene, std::span<const EntityId> inputs) {
+    if (inputs.empty()) return scene.selectedRoots();
+    std::vector<EntityId> roots;
+    std::unordered_set<u32> seen;
+    roots.reserve(inputs.size());
+    for (const auto id : inputs)
+        if (scene.isAlive(id) && seen.insert(id.raw).second) roots.push_back(id);
+    return roots;
 }
 
 CommandResult wrapChildren(SceneStore& scene, const EntityCreateDesc& d, std::span<const EntityId> children,
@@ -223,8 +236,9 @@ CommandResult createProfileGenerator(SceneStore& scene, EntityKind kind,
     return wrapChildren(scene, d, children, d.name);
 }
 
-CommandResult createPatch(SceneStore& scene, const SplinePatchParams& params) {
-    const auto roots = scene.selectedRoots();
+CommandResult createPatch(SceneStore& scene, const SplinePatchParams& params,
+                          std::span<const EntityId> inputs) {
+    const auto roots = generatorInputs(scene, inputs);
     std::vector<EntityId> splineKids;
     for (EntityId r : roots) {
         if (!scene.isAlive(r)) continue;
@@ -243,11 +257,12 @@ CommandResult createPatch(SceneStore& scene, const SplinePatchParams& params) {
         d.splineData.autoLod = d.splinePatchParams.autoLod;
     }
     d.colorRgba8 = packRgba8(128, 128, 128, 255);
-    return wrapChildren(scene, d, splineKids, d.name);
+    return wrapChildren(scene, d, inputs.empty() ? splineKids : roots, d.name);
 }
 
-CommandResult createBoolean(SceneStore& scene) {
-    const auto roots = scene.selectedRoots();
+CommandResult createBoolean(SceneStore& scene,
+                            std::span<const EntityId> inputs) {
+    const auto roots = generatorInputs(scene, inputs);
     std::vector<EntityId> solids;
     for (EntityId r : roots) {
         if (!scene.isAlive(r)) continue;
@@ -270,11 +285,12 @@ CommandResult createBoolean(SceneStore& scene) {
     d.booleanParams.op = cad::BooleanOp::Subtract;
     d.local = scene.worldTransforms()[scene.toDense(solids[0])];
     d.colorRgba8 = scene.colors()[scene.toDense(solids[0])];
-    return wrapChildren(scene, d, std::span(solids).first(2), "Boolean");
+    return wrapChildren(scene, d, inputs.empty() ? std::span(solids).first(2) : std::span(roots), "Boolean");
 }
 
-CommandResult createUnite(SceneStore& scene, const cad::UniteParams& params) {
-    const auto roots = scene.selectedRoots();
+CommandResult createUnite(SceneStore& scene, const cad::UniteParams& params,
+                          std::span<const EntityId> inputs) {
+    const auto roots = generatorInputs(scene, inputs);
     EntityCreateDesc d{};
     d.name = "Unite";
     d.kind = EntityKind::Unite;
@@ -312,9 +328,10 @@ CommandResult createFileInstance(SceneStore& scene, const std::string& path, con
     return {true, "Created External File Instance", id};
 }
 
-CommandResult createSymmetry(SceneStore& scene, u32 axis) {
+CommandResult createSymmetry(SceneStore& scene, u32 axis,
+                             std::span<const EntityId> inputs) {
     if (axis > 2u) return {false, "Invalid symmetry axis"};
-    const auto roots = scene.selectedRoots();
+    const auto roots = generatorInputs(scene, inputs);
     EntityCreateDesc d{};
     d.name = "Symmetry";
     d.kind = EntityKind::Symmetry;
@@ -326,8 +343,9 @@ CommandResult createSymmetry(SceneStore& scene, u32 axis) {
     return wrapChildren(scene, d, roots, d.name, false);
 }
 
-CommandResult createCloner(SceneStore& scene, ClonerMode mode) {
-    const auto roots = scene.selectedRoots();
+CommandResult createCloner(SceneStore& scene, ClonerMode mode,
+                           std::span<const EntityId> inputs) {
+    const auto roots = generatorInputs(scene, inputs);
     EntityCreateDesc d{};
     d.name = "Cloner";
     d.kind = EntityKind::Cloner;

@@ -448,6 +448,11 @@ struct HistoryReparentOp {
     Guid128 afterParentGuid{};
     Mat4d   beforeLocal = Mat4d::identity();
     Mat4d   afterLocal  = Mat4d::identity();
+    // A direct parent edit swaps the live selection with its snapshot on
+    // each replay. Group and drag transactions keep their own selection op.
+    bool swapSelection = false;
+    mutable std::vector<Guid128> selection{};
+    mutable Guid128 primary{};
 };
 
 enum class EntityMetaField : u8 {
@@ -1165,7 +1170,7 @@ public:
         Mat4d w = localTransforms_[slot];
         u32 cur = parentSlots_[slot];
         u32 guard = 0;
-        while (cur != kInvalidU32 && cur < localTransforms_.size() && guard++ < 256u) {
+        while (cur != kInvalidU32 && cur < localTransforms_.size() && guard++ < count()) {
             if (kinds_[cur] == EntityKind::Cloner) break;
             w = Mat4d::mulAffine(localTransforms_[cur], w);
             cur = parentSlots_[cur];
@@ -1392,6 +1397,8 @@ private:
     // Conservative across Undo, Redo and deletion. All keys ever assigned
     // are multiples of this power of two, including restored snapshots.
     i32                              orderSpacing_          = 16;
+    bool prepareParentFrame(u32 slot, u32 parent, Mat4d& local) const;
+    void installParentFrame(u32 slot, u32 parent, const Mat4d& local);
     bool moveBrowserRows(std::span<const EntityId> roots, EntityId target, int zone);
     void noteSiblingOrder(i32 key) {
         if (key < firstSiblingOrder_) firstSiblingOrder_ = key;

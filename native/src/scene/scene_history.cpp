@@ -413,7 +413,23 @@ bool SceneStore::applyHistoryOp(const HistoryOp& op, bool isUndo) {
             if (!id.isValid()) { ok = false; return; }
             const Guid128 targetPGuid = isUndo ? item.beforeParentGuid : item.afterParentGuid;
             EntityId pId = targetPGuid.isValid() ? findByGuid(targetPGuid) : EntityId::invalid();
-            if (targetPGuid.isValid() && !pId.isValid()) ok = false;
+            if (targetPGuid.isValid() && !pId.isValid()) { ok = false; return; }
+            if (item.swapSelection) {
+                std::vector<EntityId> restored;
+                restored.reserve(item.selection.size());
+                for (const auto& g : item.selection) {
+                    if (auto selected = findByGuid(g); selected.isValid()) restored.push_back(selected);
+                }
+                std::vector<Guid128> current;
+                current.reserve(selectionOrder().size());
+                for (const auto selected : selectionOrder()) current.push_back(guids_[handles_.toDense(selected)]);
+                const auto primary = primarySelected_.isValid() ? guids_[handles_.toDense(primarySelected_)] : Guid128{};
+                setSelectionWithPrimary(restored, findByGuid(item.primary));
+                historyBytes_ -= vectorHeapBytes(item.selection);
+                item.selection = std::move(current);
+                item.primary = primary;
+                historyBytes_ += vectorHeapBytes(item.selection);
+            }
             const u32 slot = handles_.toDense(id);
             parentSlots_[slot]     = pId.isValid() ? handles_.toDense(pId) : kInvalidU32;
             localTransforms_[slot] = isUndo ? item.beforeLocal : item.afterLocal;

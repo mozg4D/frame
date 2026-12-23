@@ -261,14 +261,14 @@ struct Mat4d {
     }
 
     // Exact Float64 affine inverse (preserves non-uniform scale, reflection & shear, scale-normalized for extreme scales!)
-    static Mat4d inverseAffine(const Mat4d& a) {
+    static bool tryInverseAffine(const Mat4d& a, Mat4d& result) {
         const Vec3d c0{a.m[0], a.m[1], a.m[2]};
         const Vec3d c1{a.m[4], a.m[5], a.m[6]};
         const Vec3d c2{a.m[8], a.m[9], a.m[10]};
         const f64 maxAbs = std::max({std::abs(c0.x), std::abs(c0.y), std::abs(c0.z),
                                      std::abs(c1.x), std::abs(c1.y), std::abs(c1.z),
                                      std::abs(c2.x), std::abs(c2.y), std::abs(c2.z)});
-        if (!(maxAbs > 0.0) || !std::isfinite(maxAbs)) return identity();
+        if (!(maxAbs > 0.0) || !std::isfinite(maxAbs)) return false;
         const f64 invS = 1.0 / maxAbs;
         const Vec3d s0 = c0 * invS;
         const Vec3d s1 = c1 * invS;
@@ -277,7 +277,7 @@ struct Mat4d {
         const Vec3d r1 = cross(s2, s0);
         const Vec3d r2 = cross(s0, s1);
         const f64 det = dot(s0, r0);
-        if (!std::isfinite(det) || std::abs(det) < 1e-30) return identity();
+        if (!std::isfinite(det) || std::abs(det) < 1e-30) return false;
         const f64 invDet = invS / det;
         Mat4d inv{};
         // Rows of adjugate divided by det = rows of A^{-1} -> write into columns
@@ -289,7 +289,13 @@ struct Mat4d {
         inv.m[12] = invT.x;
         inv.m[13] = invT.y;
         inv.m[14] = invT.z;
-        return inv;
+        result = inv;
+        return true;
+    }
+    static Mat4d inverseAffine(const Mat4d& a) {
+        Mat4d result{};
+        tryInverseAffine(a, result);
+        return result;
     }
 
     // Cancellation-free stretch of affine frame `m` by `factor` along unit `axisDir` about `pivot`.

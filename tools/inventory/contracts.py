@@ -37,7 +37,7 @@ INPUTS = [
     ('scene.group', 'native/Alt+G', APP, "kin.keyPressed == 'G'", 'auto handleViewportShortcut ='),
     ('scene.ungroup', 'web/Browser menu', WEB, "['Ungroup',()=>window.frameAI.call('scene.ungroup')", 'function commitHierarchy('),
     ('scene.ungroup', 'native/menu', APP, 'case ui::EditorHostEvent::UngroupSelected:'),
-    ('scene.update', 'web/Browser drop', WEB, 'function moveRows(', 'globalThis.frameWasm.finishGesture(5,', 'node.parent=parent;'),
+    ('scene.update', 'web/Browser drop', WEB, 'function moveRows(', 'globalThis.frameWasm.finishGesture(5,', 'window.frameEngine.commitBrowserMove(', 'function commitParentChanges('),
     ('scene.update', 'native/Browser drop', 'ui/editor_ui_frame.cpp', 'bus.finishGesture(editor::Operation::Update', 'scene.reparentOrReorderRootsWithUndo('),
     ('transform.set', 'web/numeric field', WEB, 'window.frameEngine.applyNumeric(channel, axis,', 'globalThis.frameWasm.finishGesture(7,', 'function applyNumeric('),
     ('transform.set', 'native/numeric commit', 'ui/editor_ui_frame.cpp', 'bus.finishGesture(editor::Operation::Transform'),
@@ -192,6 +192,18 @@ def public_rows(scan, sources, registry):
         if route.startswith('native/') and name in TARGETS:
             sites += locate(sources, *TARGETS[name])
         add(name, route, sites, OUTCOMES[name])
+    add('scene.update', 'portable parent assignment', locate(sources, 'editor/ungroup.cpp', 'ParentResult changeParent(') +
+        locate(sources, 'scene/scene_hierarchy.cpp', 'editor::changeParent(') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_change_parent_v1(') +
+        locate(sources, WEB, 'function prepareParentChange(', 'function commitParentChanges('),
+        'Preserve the row slot, cancel the shared ancestor path and write the new local frame. Host journals remain separate.',
+        'U2.2', 'shared')
+    add('scene.select', 'portable object selection order', locate(sources, 'editor/ungroup.cpp', 'uint32_t orderSelection(') +
+        locate(sources, 'editor/frame_ai_tools.cpp', 'orderSelection(rows)') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_order_selection_v1(') +
+        locate(sources, WEB, 'FrameWasmCore.orderSelection('),
+        'Order explicitly selected object IDs by authoring slot and retain the first requested focus.',
+        'U2.2', 'shared')
     add('scene.update', 'portable Browser drop', locate(sources, 'editor/ungroup.cpp', 'bool moveRows(') +
         locate(sources, 'scene/scene_hierarchy.cpp', 'editor::moveRows(') +
         locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'editor::moveRows(') +

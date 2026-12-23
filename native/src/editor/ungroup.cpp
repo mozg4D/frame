@@ -1,4 +1,5 @@
 #include "editor/ungroup.hpp"
+#include "core/math.hpp"
 
 #include <algorithm>
 
@@ -129,6 +130,69 @@ bool moveRows(std::span<MoveRow> rows, uint32_t target, int32_t zone) {
         }
     }
     return changed;
+}
+
+uint32_t orderSelection(std::span<SelectionRow> rows) {
+    std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
+        return a.order != b.order ? a.order < b.order : a.slot < b.slot;
+    });
+    const auto end = std::unique(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
+        return a.slot == b.slot;
+    });
+    return static_cast<uint32_t>(end - rows.begin());
+}
+
+ParentResult changeParent(std::span<const ParentFrame> source, std::span<const ParentFrame> destination,
+                          ParentChange& change) {
+    if (source.empty() || source.front().slot == noParent) return ParentResult::Invalid;
+    const uint32_t owner = source.front().slot;
+    auto validate = [owner](std::span<const ParentFrame> path, bool fromOwner) {
+        for (size_t i = 0; i < path.size(); ++i) {
+            const auto& row = path[i];
+            if (row.slot == noParent || row.absolute > 1 || (row.slot == owner && (!fromOwner || i)))
+                return false;
+            for (double v : row.local) if (!std::isfinite(v)) return false;
+        }
+        return true;
+    };
+    if (!validate(source, true) || !validate(destination, false)) return ParentResult::Invalid;
+    const auto before = source.size() > 1 ? source[1].slot : noParent;
+    const auto after = destination.empty() ? noParent : destination.front().slot;
+    if (before == after) return ParentResult::Unchanged;
+
+    // Remove the common suffix before multiplying. Subtracting two world
+    // translations can discard an entire local edit far from the origin.
+    auto effective = [](std::span<const ParentFrame> path) {
+        for (size_t i = 0; i < path.size(); ++i) if (path[i].absolute) return path.first(i + 1);
+        return path;
+    };
+    source = effective(source);
+    destination = effective(destination);
+    while (!destination.empty() && source.size() > 1 && source.back().slot == destination.back().slot) {
+        source = source.first(source.size() - 1);
+        destination = destination.first(destination.size() - 1);
+    }
+    auto compose = [](std::span<const ParentFrame> path) {
+        Mat4d result{};
+        for (const auto& row : path) {
+            Mat4d local{};
+            for (unsigned c = 0; c < 4; ++c) std::copy_n(row.local.data() + c * 3, 3, local.m + c * 4);
+            result = Mat4d::mulAffine(local, result);
+        }
+        return result;
+    };
+    auto local = compose(source);
+    if (!destination.empty()) {
+        const auto parent = compose(destination);
+        Mat4d inverse{};
+        if (!Mat4d::tryInverseAffine(parent, inverse)) return ParentResult::Invalid;
+        local = Mat4d::mulAffine(inverse, local);
+    }
+    PackedFrame packed{};
+    for (unsigned c = 0; c < 4; ++c) std::copy_n(local.m + c * 4, 3, packed.data() + c * 3);
+    for (double v : packed) if (!std::isfinite(v)) return ParentResult::Invalid;
+    change = {before, after, packed};
+    return ParentResult::Changed;
 }
 
 } // namespace frame::editor

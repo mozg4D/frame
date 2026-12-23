@@ -84,6 +84,27 @@ FRAME_WASM_EXPORT const char* frame_wasm_batch_check_v1(const char* data, uint32
     return nullptr;
 }
 
+// Input paths and a single changed parent/local record. No mutable memory
+// survives the call, including on invalid input and unchanged parenting.
+FRAME_WASM_EXPORT uint32_t frame_wasm_change_parent_v1(editor::ParentFrame* rows, uint32_t from, uint32_t to) {
+    using namespace frame::editor;
+    static_assert(sizeof(ParentFrame) == 104 && sizeof(ParentChange) == 104);
+    constexpr auto maxCount = (UINT32_MAX - sizeof(ParentChange)) / sizeof(ParentFrame);
+    if (!rows || !from || from > maxCount || to > maxCount - from ||
+        reinterpret_cast<uintptr_t>(rows) % alignof(ParentFrame) ||
+        !validInputBytes(rows, (from + to) * sizeof(ParentFrame) + sizeof(ParentChange))) return 0;
+    auto* out = reinterpret_cast<ParentChange*>(rows + from + to);
+    return static_cast<uint32_t>(changeParent({rows, from}, {rows + from, to}, *out));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_order_selection_v1(editor::SelectionRow* rows, uint32_t count) {
+    static_assert(sizeof(editor::SelectionRow) == 8);
+    if (!rows || !count || count > UINT32_MAX / sizeof(editor::SelectionRow) ||
+        reinterpret_cast<uintptr_t>(rows) % alignof(editor::SelectionRow) ||
+        !validInputBytes(rows, count * sizeof(editor::SelectionRow))) return 0;
+    return editor::orderSelection({rows, count});
+}
+
 FRAME_WASM_EXPORT uint32_t frame_wasm_move_rows_v1(editor::MoveRow* rows, uint32_t count,
                                                uint32_t target, int32_t zone) {
     static_assert(sizeof(editor::MoveRow) == 12);

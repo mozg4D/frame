@@ -1,5 +1,6 @@
 #include "frame_ai_internal.hpp"
 #include "editor/scene_creation.hpp"
+#include "editor/ungroup.hpp"
 
 namespace frame::editor {
 
@@ -42,7 +43,8 @@ std::string formatCanonicalEntityJson(const SceneStore& scene,
     };
 
     std::ostringstream oss;
-    oss.precision(12);
+    // Position and affine fields must round-trip even for a distant ancestor.
+    oss.precision(std::numeric_limits<f64>::max_digits10);
     oss << "{\"id\":" << eid.raw
         << ",\"hash\":" << jsonEscapeStr(hashHex)
         << ",\"guid\":" << jsonEscapeStr(hashHex)
@@ -56,6 +58,7 @@ std::string formatCanonicalEntityJson(const SceneStore& scene,
         << ",\"editable\":" << (editable ? "true" : "false")
         << ",\"pos\":[" << cleanZero(wp.x * 1000.0) << "," << cleanZero(wp.y * 1000.0) << "," << cleanZero(wp.z * 1000.0) << "]";
 
+    oss.precision(12);
     // Direct generator sources (hashes of direct input children)
     oss << ",\"sources\":[";
     {
@@ -311,11 +314,13 @@ std::string formatCanonicalEntityJson(const SceneStore& scene,
     }
     oss << "}";
 
-    // Local matrix (12 floats, mm), pivot (12 floats, mm), worldMatrix (16 floats, mm)
+    // Positions in these Float64 frames are expressed in millimetres.
+    oss.precision(std::numeric_limits<f64>::max_digits10);
     oss << ",\"matrix\":"; emitPacked12(oss, localM);
     oss << ",\"pivot\":";  emitPacked12(oss, pivotM);
     oss << ",\"worldMatrix\":"; emitMat16(oss, worldM);
 
+    oss.precision(12);
     // World bounds in mm
     {
         Vec3d bmin{ 1e30,  1e30,  1e30};
@@ -1154,8 +1159,8 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     }
                 }
                 if (groupType) return {false, "inputs require a generator"};
-                if (!profileGenerator) scene.setSelection(*inputs);
             }
+            const auto sources = inputs ? std::span<const EntityId>(*inputs) : std::span<const EntityId>{};
 
             CommandResult res{};
             if (t == "cube" || t == "cylinder" || t == "tube" || t == "sphere" || t == "capsule" ||
@@ -1176,14 +1181,14 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 }
                 std::string mStr;
                 if (extractJsonStringField(pView, "mode", mStr) && mStr == "organic") patch.mode = SplinePatchMode::Organic;
-                res = createPatch(scene, patch);
+                res = createPatch(scene, patch, sources);
             } else if (profileGenerator) {
                 const auto kind = t == "extrude" ? EntityKind::Extrude : t == "lathe" ? EntityKind::Lathe : EntityKind::Sweep;
-                res = createProfileGenerator(scene, kind, inputs ? std::span<const EntityId>(*inputs) : std::span<const EntityId>{});
+                res = createProfileGenerator(scene, kind, sources);
             } else if (t == "boolean") {
-                res = createBoolean(scene);
+                res = createBoolean(scene, sources);
             } else if (t == "unite") {
-                res = createUnite(scene);
+                res = createUnite(scene, {}, sources);
             } else if (groupType) {
                 const auto* name = CommandBus::getArg<std::string>(args, "name");
                 const auto id = scene.createGroup(parentArg ? *parentArg : EntityId::invalid(), name ? *name : "Group");
@@ -1194,7 +1199,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 if (t == "instance" || !extractJsonStringField(pView, "path", file))
                     extractJsonStringField(pView, "file", file);
                 if (t == "instance" && file.empty()) {
-                    EntityId source = scene.selectedEntity();
+                    EntityId source = sources.empty() ? scene.selectedEntity() : sources.front();
                     if (extractJsonStringField(pView, "object", object) && !object.empty()) {
                         EntityId found = EntityId::invalid();
                         if (auto guid = Guid128::fromHex(object)) found = scene.findByGuid(*guid);
@@ -1263,9 +1268,9 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 commitCreationWithSelection(scene, std::move(history), id, std::move(beforeSelection));
                 res = {true, "Created " + displayName, id};
             } else if (t == "symmetry") {
-                res = createSymmetry(scene);
+                res = createSymmetry(scene, 0, sources);
             } else if (t == "cloner") {
-                res = createCloner(scene);
+                res = createCloner(scene, ClonerMode::Grid, sources);
             } else if (t == "light" || t == "infinite" || t == "pointlight" || t == "sunlight" || t == "point light" || t == "directional light") {
                 bool isPt = (t == "pointlight" || t == "point light");
                 extractJsonBoolField(pView, "point", isPt);
@@ -1319,22 +1324,10 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 if (!groupType && parentArg && parentArg->isValid() && scene.isAlive(*parentArg)) {
                     scene.reparentEntity(res.affectedEntity, *parentArg, true, false);
                 }
-                // Ensure every explicit input is owned by the created generator (preserving inputs order).
-                if (inputs && !inputs->empty() &&
-                    (t == "boolean" || t == "unite" ||
-                     t == "symmetry" || t == "cloner" || t == "splinepatch" || t == "spline_patch" ||
-                     t == "patch" || t == "spline patch")) {
-                    for (EntityId inp : *inputs) {
-                        if (scene.isAlive(inp) && scene.parentOf(inp) != res.affectedEntity) {
-                            scene.reparentEntity(inp, res.affectedEntity, true, false);
-                        }
-                    }
-                }
                 if (!pView.empty()) {
                     applyCanonicalParamsJson(res.affectedEntity, pView);
                 }
-                if (!groupType) scene.refreshLastCreateUndoSnapshot(res.affectedEntity,
-                    inputs ? std::span<const EntityId>(*inputs) : std::span<const EntityId>{});
+                if (!groupType) scene.refreshLastCreateUndoSnapshot(res.affectedEntity, sources);
                 {
                     JobSystem jobs(1);
                     scene.evaluateHierarchy(jobs);
@@ -1493,7 +1486,8 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 }
             };
 
-            const ParamStateBag beforeBag = captureParams(id);
+            const bool editsParams = args.contains("params");
+            const ParamStateBag beforeBag = editsParams ? captureParams(id) : ParamStateBag{};
 
             std::string afterName = beforeName;
             bool afterVis = beforeVis;
@@ -1504,9 +1498,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             if (const auto* v = CommandBus::getArg<bool>(args, "visible")) afterVis = *v;
             if (const auto* e = CommandBus::getArg<bool>(args, "enabled")) afterEn = *e;
             if (const auto* p = CommandBus::getArg<EntityId>(args, "parent")) {
-                if (p->isValid() && (!scene.isAlive(*p) || *p == id || scene.isAncestorOf(id, *p))) {
-                    return {false, "Invalid parent or cycle"};
-                }
+                if (p->isValid() && !scene.isAlive(*p)) return {false, "Parent not found", {}, "NOT_FOUND"};
                 afterPar = *p;
             }
             if (const auto* pj = CommandBus::getArg<std::string>(args, "params"); pj && !pj->empty()) {
@@ -1591,7 +1583,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             }
 
             if (afterPar != beforePar && !scene.reparentEntity(id, afterPar, true, false))
-                return {false, "Invalid parent or dependency cycle"};
+                return {false, "Invalid parent or dependency cycle", {}, "INVALID_ARGUMENT"};
             if (afterName != beforeName) scene.setName(id, afterName);
             if (afterVis != beforeVis)   scene.setVisible(id, afterVis);
             if (afterEn != beforeEn)     scene.setEnabled(id, afterEn);
@@ -1606,41 +1598,44 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             }
             (void)kind;
 
-            const ParamStateBag afterBag = captureParams(id);
+            HistoryEntry he{};
+            he.label = "Update Entity";
             const Mat4d afterLocal = scene.localTransforms()[scene.toDense(id)];
-            const Guid128 afterParG = afterPar.isValid() ? scene.guids()[scene.toDense(afterPar)] : Guid128{};
-            const bool anyChanged = (afterName != beforeName) || (afterVis != beforeVis) ||
-                                    (afterEn != beforeEn) || (afterPar != beforePar) || paramsChanged;
-            if (anyChanged) {
-                HistoryEntry he{};
-                he.label = "Update Entity";
+            if (afterPar != beforePar) {
+                const auto afterParG = afterPar.isValid() ? scene.guids()[scene.toDense(afterPar)] : Guid128{};
+                auto focus = captureSelectionGuids(scene);
+                he.ops.push_back(HistoryReparentOp{g, beforeParG, afterParG, beforeLocal, afterLocal,
+                                                   true, std::move(focus.ordered), focus.primary});
+            }
+            if (afterName != beforeName || afterVis != beforeVis || afterEn != beforeEn || paramsChanged) {
+                const ParamStateBag afterBag = paramsChanged ? captureParams(id) : ParamStateBag{};
                 HistoryCustomOp op{};
-                op.approxBytes = 512u;
-                op.undoFn = [&scene, restoreParams, g, beforeName, beforeVis, beforeEn, beforeParG, beforeLocal, beforeBag, paramsChanged]() {
+                op.approxBytes = 512u + 2 * sizeof(ParamStateBag) + beforeName.capacity() + afterName.capacity();
+                op.undoFn = [&scene, restoreParams, g, beforeName, beforeVis, beforeEn, beforeLocal, beforeBag, paramsChanged]() {
                     const EntityId eid = scene.findByGuid(g);
                     if (!eid.isValid() || !scene.isAlive(eid)) return;
                     scene.setName(eid, beforeName);
                     scene.setVisible(eid, beforeVis);
                     scene.setEnabled(eid, beforeEn);
-                    const EntityId par = beforeParG.isValid() ? scene.findByGuid(beforeParG) : EntityId::invalid();
-                    scene.reparentEntity(eid, par, false, false);
-                    scene.setLocalTransform(eid, beforeLocal);
-                    if (paramsChanged) restoreParams(eid, beforeBag);
+                    if (paramsChanged) {
+                        scene.setLocalTransform(eid, beforeLocal);
+                        restoreParams(eid, beforeBag);
+                    }
                 };
-                op.redoFn = [&scene, restoreParams, g, afterName, afterVis, afterEn, afterParG, afterLocal, afterBag, paramsChanged]() {
+                op.redoFn = [&scene, restoreParams, g, afterName, afterVis, afterEn, afterLocal, afterBag, paramsChanged]() {
                     const EntityId eid = scene.findByGuid(g);
                     if (!eid.isValid() || !scene.isAlive(eid)) return;
                     scene.setName(eid, afterName);
                     scene.setVisible(eid, afterVis);
                     scene.setEnabled(eid, afterEn);
-                    const EntityId par = afterParG.isValid() ? scene.findByGuid(afterParG) : EntityId::invalid();
-                    scene.reparentEntity(eid, par, false, false);
-                    scene.setLocalTransform(eid, afterLocal);
-                    if (paramsChanged) restoreParams(eid, afterBag);
+                    if (paramsChanged) {
+                        scene.setLocalTransform(eid, afterLocal);
+                        restoreParams(eid, afterBag);
+                    }
                 };
                 he.ops.push_back(std::move(op));
-                scene.commitHistory(std::move(he));
             }
+            if (!he.ops.empty()) scene.commitHistory(std::move(he));
             return {true, "Updated entity", id};
         });
 
@@ -1756,7 +1751,17 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 }
             }
 
-            scene.setSelectionWithPrimary(list, list.empty() ? EntityId::invalid() : list.front());
+            const EntityId primary = list.empty() ? EntityId::invalid() : list.front();
+            if (mode == "object" && list.size() > 1) {
+                std::vector<SelectionRow> rows;
+                rows.reserve(list.size());
+                for (auto id : list) rows.push_back({scene.toDense(id), scene.siblingOrderOf(id)});
+                const auto size = orderSelection(rows);
+                std::vector<EntityId> ordered;
+                ordered.reserve(size);
+                for (u32 i = 0; i < size; ++i) ordered.push_back(scene.entityIds()[rows[i].slot]);
+                scene.setSelectionWithPrimary(ordered, primary);
+            } else scene.setSelectionWithPrimary(list, primary);
             setLiveSelectionMode(state, mode);
             state->selectedComponents = parsedComps;
             bool canComp = false;
@@ -1770,9 +1775,10 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             oss << "{\"mode\":" << jsonEscapeStr(mode)
                 << ",\"count\":" << scene.selectedCount()
                 << ",\"ids\":[";
-            for (size_t i = 0; i < list.size(); ++i) {
+            const auto selected = scene.selectionOrder();
+            for (size_t i = 0; i < selected.size(); ++i) {
                 if (i > 0) oss << ",";
-                oss << jsonEscapeStr(scene.guids()[scene.toDense(list[i])].toHex());
+                oss << jsonEscapeStr(scene.guids()[scene.toDense(selected[i])].toHex());
             }
             oss << "],\"components\":[";
             for (size_t i = 0; i < parsedComps.size(); ++i) {
