@@ -153,6 +153,59 @@ entry points. Static imports are an inventory rather than proof of execution;
 runtime test receipts remain authoritative. Setup calls and expected-error checks
 are distinguished from passing behavioral oracles.
 
+## Unified core route inventory (U1.1)
+
+Run from the root with Node, Python 3.11+ and the native toolchain. Use a clean
+checkout and the shipping pair under review. Keep the full reports under
+`tests/results/unified-core/`. The two source checks need only Node, Python
+and the pinned parsers. They do not launch either host.
+
+```powershell
+python -m venv native/build/inventory-env
+$py = "native/build/inventory-env/Scripts/python.exe"
+& $py -m pip install -r tools/inventory/requirements.txt
+& $py tools/inventory/test_inventory.py
+& $py tools/inventory/report.py --source-only
+```
+
+For the live comparison, use hardware WebGPU at DPR 1 and desktop DX12.
+`--inventory-only` captures the two registries and exercises explicit ungroup
+in fresh, isolated documents. `--ungroup-only` also requires both hosts to
+accept the edit. This stricter test exposes the open U2 divergence on U0.
+
+```powershell
+native\build-inventory.cmd
+node tests/runtime-pair.mjs --inventory-only
+& $py tools/inventory/report.py --check
+```
+
+The build uses private Ninja trees, MSVC `/MAP` and Emscripten
+`--emit-symbol-map` on the speed profile. It does not deploy artifacts.
+Use `--desktop <directory>` to supply a matching `frame_native.map` and
+`frame_native.exe` from a release link. Check `links.sameCode` before attributing
+the map to shipping machine code. A fresh MSVC build can differ in layout.
+WASM must match byte for byte. Linked names can be folded, overloaded or
+inlined. Keep actual entry and commit traces separate.
+
+| Report | How to read it |
+| --- | --- |
+| `registries.json`, `differences.json` | Live descriptions, schema and annotation differences. Only object key order and required-field order are ignored. |
+| `public.json` | One command and entry route per row, including the Hub, Scene Control, WebMCP filter, explicit UI and automatic paths. Each row gives owners, intended outcome, proof still needed, assigned work and disposition. |
+| `routes.jsonl` | Full editor register including source owners, switch and shortcut conditions, callbacks, writes and shader entries. Each site stores line, UTF-8 byte column, kind, target and a short expression digest. Coordinates start at 1 within the source fragment, with lines mapped back to the enclosing file. |
+| `plugins.jsonl` | Plugin-owned operations, code and shaders. Keep these outside the editor migration count. The Frame plugin interface stays in the editor register. |
+| `blocks.json`, `shaders.json`, `parse-review.json` | HTML boundaries, shader declarations and reviewed grammar recoveries. An unreviewed recovery stops generation. |
+| `links.json`, `dormant.json` | Final symbol indices, object and library evidence, exports, shadowed handlers and external loader. An absent literal reference alone cannot establish dead code. |
+| `summary.json` | Source fingerprints, host and link identity, counts, checks and route digests. Keep the reviewed receipt in `native/evidence/`. |
+
+During migration, omit `--check` to generate a candidate. Compare the reports
+before updating the receipt. A command new to either registry or the static
+registrations enters the union even if missing from the plan. Update the command
+map and resolve missing owners before accepting it. The source check detects
+same-count substitutions, including changed assignments and calls. The register
+intentionally retains scratch writes and unresolved dynamic calls as pending for
+review. Lexical routes can overlap. Counts measure inventory scope, never
+executed features or percentages of shared code.
+
 ## Reports, known failures, and CI
 
 Each comprehensive run writes isolated logs and `report.json` below

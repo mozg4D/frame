@@ -1,0 +1,235 @@
+"""Connect live public operations to registration sites and non-API input routes."""
+from collections import Counter
+import re
+
+from sources import read
+
+
+WEB = 'index.html'
+APP = 'native/src/app_frame/main.cpp'
+HUB = 'native/src/mcp_hub/main.cpp'
+BRIDGE = 'native/src/editor/frame_ai_bridge.cpp'
+PROOF = 'Match handler and commit traces, typed success and rejection, effects, inverse, replay and retired writers.'
+OUTCOMES = {
+    'api.batch': 'Reject invalid references before edits. Preserve ordinary partial results and U0 atomic rollback, Redo and one Undo.',
+    'edit.history': 'Apply one chronological step. Preserve the playhead and selection. Resolve status, inspect and clear explicitly.',
+    'scene.create': 'Create one owner with stable identity, parent, name, pivot and selection. Undo once.',
+    'scene.group': 'Wrap selected roots in order, preserve world frames and restore selection on Undo.',
+    'scene.ungroup': 'Honor explicit parent IDs despite unrelated selection. Lift children in order with unchanged world frames. Undo once.',
+    'scene.update': 'Preserve world frames and sibling order on reparent. Reject cycles before writing. Restore on Undo.',
+    'scene.select': 'Resolve stable IDs, selection mode and primary owner. Synchronize the Browser, components and gizmo.',
+    'scene.inspect': 'Read identity, parent order, selection and local and world frames without changing history.',
+    'transform.set': 'Set the requested absolute channel on selected roots once. Preserve shear and restore the previous pose on cancel or Undo.',
+    'scene.save': 'Persist authored Float64 frames and stable relationships. Reopen and edit on both hosts.',
+    'scene.open': 'Decode the same document and invalidate old jobs. Verify identity, frames, selection and subsequent edits.',
+}
+# These are input sites, not a substitute for scanning the rest of the program.
+# Missing anchors block refresh so a deleted writer needs explicit review.
+INPUTS = [
+    ('scene.create', 'web/creation palette', WEB, 'function add(type)', 'n = create(type)'),
+    ('scene.select', 'web/Browser row', WEB, 'function selectRow(', 'function frameMergeSelection('),
+    ('scene.select', 'web/viewport', WEB, 'function applyObjectSelection(', 'function selectObjects('),
+    ('scene.select', 'native/Browser row', 'ui/editor_ui_frame.cpp', 'scene.setSelection(nextSel)'),
+    ('scene.select', 'native/viewport', APP, 'scene.setSelection(ids)'),
+    ('scene.group', 'web/Browser menu', WEB, "['Group',()=>groupObjects()]", 'function groupObjects('),
+    ('scene.group', 'web/Alt+G', WEB, "key==='g'&&selected.size", 'function groupObjects('),
+    ('scene.group', 'native/menu', APP, 'case ui::EditorHostEvent::GroupSelected:'),
+    ('scene.group', 'native/Alt+G', APP, "kin.keyPressed == 'G'", 'auto handleViewportShortcut ='),
+    ('scene.ungroup', 'web/Browser menu', WEB, "['Ungroup',()=>ungroupObjects()]", 'function ungroupObjects('),
+    ('scene.ungroup', 'native/menu', APP, 'case ui::EditorHostEvent::UngroupSelected:'),
+    ('scene.update', 'web/Browser drop', WEB, 'function moveRows(', 'node(id).parent=parent'),
+    ('scene.update', 'native/Browser drop', 'ui/editor_ui_frame.cpp', 'scene.reparentOrReorderRootsWithUndo('),
+    ('transform.set', 'web/numeric field', WEB, 'window.frameEngine.applyNumeric(channel, axis,', 'function applyNumeric('),
+    ('transform.set', 'native/numeric field', 'ui/editor_ui_fields.cpp', 'EditorUi::applyCoordField(', 'scene.setLocalTransform(rid, afterLocal)'),
+    ('transform.set', 'native/Escape', 'ui/editor_ui_frame.cpp', 'auto revertActiveNumericField =', 'scene.setLocalTransform(rs.id, rs.beforeLocal)'),
+    ('transform.set', 'native/window cancel', 'ui/editor_ui_windows.cpp', 'EditorUi::cancelActiveInteractions(', 'scene.setLocalTransform(rs.id, rs.beforeLocal)'),
+    ('transform.set', 'web/numeric cancel', WEB, 'function settleNumericDrag(', 'function finishNumeric('),
+    ('transform.set', 'web/gizmo', WEB, 'function startViewTransform(', 'function flushTransform(', 'function endTransform('),
+    ('transform.set', 'native/gizmo', 'editor/transform_gizmo.cpp', 'TransformGizmo::updateDrag(', 'TransformGizmo::endDrag(', 'TransformGizmo::cancelDrag('),
+    ('edit.history', 'web/Ctrl+Z or Shift+Ctrl+Z', WEB, "if (key === 'z') history(!e.shiftKey)", 'function history(back)'),
+    ('edit.history', 'web/Ctrl+Y', WEB, "if (key === 'y') history(false)", 'function history(back)'),
+    ('edit.history', 'web/Curves Ctrl+Z or Shift+Ctrl+Z', WEB, 'e.shiftKey ? redo() : undo()', 'function undo(){history(true);}', 'function undoEdit()'),
+    ('edit.history', 'web/Curves Ctrl+Y', WEB, 'function redo(){history(false);}', 'function redoEdit()'),
+    ('edit.history', 'native/Ctrl+Z or Shift+Ctrl+Z', APP, "if (shortcutCtrl && kin.keyPressed == 'Z')", 'if (shortcutShift) scene.redo()', 'else               scene.undo()'),
+    ('edit.history', 'native/Ctrl+Y', APP, "if (shortcutCtrl && kin.keyPressed == 'Y')"),
+    ('edit.history', 'native/Undo', APP, 'case ui::EditorHostEvent::Undo:'),
+    ('edit.history', 'native/Redo', APP, 'case ui::EditorHostEvent::Redo:'),
+    ('scene.save', 'web/file', WEB, 'function saveSceneFile(', 'function saveHash('),
+    ('scene.save', 'native/file', APP, 'auto exportSceneFile =', 'hash::exportSceneToHash('),
+    ('scene.open', 'web/file', WEB, 'function loadHash(', 'function loadHashMeshes('),
+    ('scene.open', 'native/file', APP, 'hash::loadHashFile(', 'hash::importHashToScene('),
+]
+TARGETS = {
+    'scene.ungroup': ('scene/scene_hierarchy.cpp', 'SceneStore::ungroupSelected('),
+    'scene.group': ('scene/scene_hierarchy.cpp', 'SceneStore::groupSelected('),
+    'edit.history': ('scene/scene_history.cpp', 'SceneStore::undo()', 'SceneStore::redo()'),
+    'api.batch': ('scene/scene_history.cpp', 'SceneStore::beginAtomicBatch(', 'SceneStore::commitAtomicBatch(', 'SceneStore::rollbackAtomicBatch('),
+}
+ENTRIES = {
+    'web': [('frameAI', WEB, 'window.frameAI=Object.freeze('),
+            ('plugin context.api', WEB, 'return window.frameAI;'),
+            ('Scene Control', WEB, 'FrameScenePrograms.install({call:'),
+            ('Hub frame_call', WEB, 'window.frameAI.call(p.tool||p.name,')],
+    'native': [('pipe', APP, 'executeFrameAiJson(line,'),
+               ('script', APP, 'executeFrameAiJson(req,'),
+               ('WebView2', 'ui/scene_control_host.cpp', 'executeFrameAiJson(bridgeReq,'),
+               ('Hub frame_call', APP, 'executeFrameAiJson(payloadJson,')],
+}
+
+
+def locate(sources, path, *needles):
+    if path not in sources:
+        path = 'native/src/' + path
+    text = sources[path]
+    result = []
+    for needle in needles:
+        offset = text.find(needle)
+        if offset < 0:
+            raise ValueError(f'Review retired route in {path} containing {needle!r}')
+        result.append(dict(file=path, line=1 + text.count('\n', 0, offset), via=needle))
+    return result
+
+
+def plan():
+    commands = {}
+    for line in read('UNIFIED_CORE_PLAN.md').splitlines():
+        if not line.startswith('| U') or ' | ' not in line:
+            continue
+        parts = [s.strip() for s in line.strip('|').split('|')]
+        if len(parts) == 4 and parts[2].isdigit():
+            work, family, count, names = parts
+            names = re.findall(r'\x60([^\x60]+)\x60', names)
+            if len(names) != int(count) or set(names) & commands.keys() or len(set(names)) != len(names):
+                raise ValueError('Update command map for ' + family)
+            commands.update({n: work for n in names})
+    return commands
+
+
+def canonical(value, key=''):
+    if isinstance(value, dict):
+        return {k: canonical(v, k) for k, v in value.items()}
+    if isinstance(value, list):
+        return sorted(value) if key == 'required' else [canonical(v) for v in value]
+    return value
+
+
+def differences(web, native):
+    a, b = [d['inputSchema'] for d in (web, native)]
+    return [label for label, diff in [
+        ('schema', canonical(a) != canonical(b)),
+        ('properties', a.get('properties', {}).keys() != b.get('properties', {}).keys()),
+        ('required', set(a.get('required', [])) != set(b.get('required', []))),
+        ('readOnlyHint', web['annotations']['readOnlyHint'] != native['annotations']['readOnlyHint'])
+    ] if diff]
+
+
+def command_union(scan, commands, registry):
+    live, problems = {}, []
+    for host in ENTRIES:
+        live[host] = {d['name']: d for d in registry[host]}
+        if len(live[host]) != len(registry[host]):
+            problems.append('duplicate live names on ' + host)
+    names = set(commands).union(*live.values(), (n for h, n in scan.registrations if h in live))
+    problems.extend('unassigned command ' + n for n in sorted(names - commands.keys()))
+    return live, names, problems
+
+
+def public_rows(scan, sources, registry):
+    commands = plan()
+    rows, dormant, drift = [], [], {}
+    live, names, problems = command_union(scan, commands, registry)
+    html = sources[WEB]
+    family_filter = re.search(r'const families=new Set\(\[(.*?)\]\)', html[html.index('const modelContext=document.modelContext'):])
+    families = set(re.findall(r"'(\w+)'", family_filter[1]))
+    routes = {host: [(label, locate(sources, path, site)) for label, path, site in entries]
+              for host, entries in ENTRIES.items()}
+
+    def add(op, route, owners, outcome, work=None, disposition='pending'):
+        rows.append(dict(operation=op, route=route, owners=owners, outcome=outcome,
+                         proof=PROOF, work=work or commands.get(op), disposition=disposition))
+
+    app_lines = sources[APP].splitlines()
+    for name in sorted(names):
+        if all(name in live[h] for h in live):
+            drift[name] = differences(live['web'][name], live['native'][name])
+        for host, by_name in live.items():
+            entries = list(scan.registrations.get((host, name), []))
+            descriptor = by_name.get(name)
+            if not entries or not descriptor:
+                problems.append(f'{host} {name} missing registration or live descriptor')
+            if len(entries) > 1:
+                overrides = [e for e in entries if e['file'] == APP]
+                if len(overrides) != 1 or len(entries) != 2:
+                    problems.append('review multiple registrations ' + name)
+                else:
+                    override = overrides[0]
+                    # The WebView2 override is conditional. Check the actual descriptor.
+                    declaration = '\n'.join(app_lines[override['line']-1:override['end']])
+                    if descriptor and descriptor['description'] in declaration:
+                        other = next(e for e in entries if e != override)
+                        dormant.append(dict(operation=name, route='desktop', registration=other,
+                                            replacedBy=override, reason='overridden on this desktop, retained for portable callers'))
+                        entries = [override]
+                    else:
+                        problems.append('verify active desktop registration for ' + name)
+            if host == 'native' and name in TARGETS:
+                entries += locate(sources, *TARGETS[name])
+            if host == 'native' and name == 'api.batch':
+                entries += locate(sources, BRIDGE, 'callTool->sVal == "api.batch"', 'scene.beginAtomicBatch(')
+            paths = list(routes[host])
+            if host == 'web' and name.split('.')[0] in families and name != 'collab.run':
+                paths.append(('WebMCP', locate(sources, WEB, 'modelContext.registerTool(definition)')))
+            if name == 'api.batch':
+                paths.append(('Hub frame_batch', locate(sources, WEB, 'window.frameAI.batch(p.calls') if host == 'web'
+                              else locate(sources, BRIDGE, 'if (op == "batch"')))
+            for label, entry in paths:
+                reference = live['web'].get(name) or descriptor or {}
+                add(name, host + '/' + label, entry + entries, OUTCOMES.get(name, reference.get('description', name)))
+
+    for name, route, file, *needles in INPUTS:
+        sites = locate(sources, file, *needles)
+        if route.startswith('native/') and name in TARGETS:
+            sites += locate(sources, *TARGETS[name])
+        add(name, route, sites, OUTCOMES[name])
+    add('api.batch', 'eligibility declaration', locate(sources, 'core/atomic_commands.hpp', 'char atomicCommands[]') +
+        locate(sources, BRIDGE, 'allowsAtomicCommand(nm)') + locate(sources, WEB, 'FrameWasmCore.atomicCommands()') +
+        locate(sources, 'native/wasm/wasm_geometry_api.cpp', 'frame_wasm_atomic_commands()'),
+        'Use one allowlist for reversible commands. The transaction coordinators remain separate.', 'U0–U2', 'shared')
+    hub = re.findall(r'(?:makeToolDef\(|t\.set\("name", Json::makeString\()"(\w+)"', sources[HUB])
+    special = {'frame_targets': 'List sessions without invoking a document.', 'frame_tools_search': 'Filter the selected live registry.',
+               'frame_call': 'Route by target and preserve the command receipt.', 'frame_batch': OUTCOMES['api.batch'],
+               'view_screenshot': 'Return the selected viewport as MCP image content.'}
+    if set(special) - set(hub) or len(set(hub)) != len(hub):
+        problems.append('missing or duplicate Hub entries')
+    for name in hub:
+        sites = locate(sources, HUB, '"' + name + '"')
+        op = name.replace('_', '.')
+        if name == 'view_screenshot':
+            sites += locate(sources, APP, 'reqTool == "view.screenshot"') + locate(sources, WEB, "p.tool==='view.screenshot'")
+        elif name not in special and op not in commands:
+            problems.append('unmapped Hub shortcut ' + name)
+        add(name, 'Hub', sites, special.get(name) or OUTCOMES.get(op) or 'Forward ' + op + ' to the selected host.', 'U10')
+    add('plugins.command', 'native/status diagnostic', locate(sources, 'editor/plugin_host.cpp',
+        'manifest.commands.push_back({"status"'), 'Report host capability independently of plugin execution.', 'U9')
+    add('animation.play', 'native/frame', locate(sources, APP, 'scene.animation().advancePlayback(scene,',
+        'scene.animation().lastAdvanceSteppedFrame()', 'scene.animation().evaluatePointDeforms(scene, assets.canonical, curF,'),
+        'Advance simulation and point deformation on the same clock as playback.', 'U6')
+    add('animation.play', 'web/frame', locate(sources, WEB, 'function setTimelineFrame(', 'function frameEvaluateAnimation('),
+        'Advance the timeline, evaluate tracks, then await simulations before presentation.', 'U6')
+    add('viewport', 'web/frame', locate(sources, WEB, 'function renderFrameNow()', 'function withRenderMaterials('),
+        'Pick the finest required LOD, shading and overlays without stale selection or redundant uploads.', 'U8')
+    add('viewport', 'native/frame', locate(sources, APP, 'scene.evaluateCadGenerators(assets.canonical, rebuiltMeshes,',
+        'pathTracer.render(cmd,', 'uiRenderer.render(cmd, frameIdx, mainTargets'),
+        'Publish current geometry and preserve view shading, visibility and overlay order.', 'U8')
+    for (kind, name), sites in scan.registrations.items():
+        if kind == 'plugin':
+            for site in sites:
+                package = site['file'].split('/')[1]
+                add(package + '/' + name, 'plugin/operations', [site],
+                    'Expose ' + name + ' via the plugin interface. Verify capability and effects in the plugin.', 'U9')
+    summary = dict(live={k: len(v) for k, v in live.items()}, mapped=len(commands), union=len(names),
+                   registrations=dict(Counter(k for (k, _), sites in scan.registrations.items() for site in sites)),
+                   shadowed=len(dormant), hub=len(hub), inputRoutes=len(INPUTS),
+                   differences={k: [op for op in drift if k in drift[op]]
+                                for k in ('schema', 'properties', 'required', 'readOnlyHint')})
+    return rows, dormant, summary, problems

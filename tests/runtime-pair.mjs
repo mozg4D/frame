@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {spawnSync} from 'node:child_process';
 import {existsSync} from 'node:fs';
-import {mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
+import {mkdir, mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {dirname, join, resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
@@ -1162,6 +1162,46 @@ async function atomicHistoryPair(web,api) {
   assert.deepEqual(results,[], 'Atomic history diverged: '+JSON.stringify(results));
 }
 
+// U1 records the first divergent step. --ungroup-only enforces the U2 contract.
+async function explicitUngroup(call) {
+  await call('scene.new');
+  const create=async (name,parent)=> (await call('scene.create',{type:'group',name,...(parent?{parent}:{})})).hash;
+  const group=await create('Parent'), a=await create('A',group), b=await create('B',group);
+  await call('transform.set',{ids:[group],channel:'position',axis:0,value:42.25,coordinates:'world'});
+  const other=await create('Unrelated');
+  await call('scene.select',{ids:[other]});
+  const snapshot=async()=>{
+    const {objects,selection}=await call('scene.inspect');
+    return {objects:objects.map(({hash,parent,worldMatrix})=>({hash,parent,worldMatrix})),selected:selection.objects};
+  };
+  const before=await snapshot();
+  const kids=before.objects.filter(o=>o.parent===group);
+  assert.deepEqual(kids.map(o=>o.hash).sort(),[a,b].sort());
+  assert.deepEqual(before.selected,[other]);
+  assert.ok(kids.every(o=>Math.abs(o.worldMatrix[12]-42.25)<1e-8));
+  try {
+    await call('scene.ungroup',{ids:[group]});
+  } catch (e) {
+    assert.deepEqual(await snapshot(),before,'A rejected ungroup must leave the document untouched');
+    return {accepted:false,error:e.message};
+  }
+  const after=await snapshot();
+  assert.deepEqual(after.objects.map(o=>o.hash).sort(),[other,a,b].sort());
+  const lifted=after.objects.filter(o=>o.hash!==other);
+  assert.ok(lifted.every(o=>!o.parent));
+  assert.deepEqual(lifted.map(o=>o.hash),kids.map(o=>o.hash));
+  assert.deepEqual([...after.selected].sort(),[a,b].sort());
+  for(const [i,o] of lifted.entries()) {
+    assert.equal(o.worldMatrix.length,16);
+    o.worldMatrix.forEach((v,j)=>assert.ok(Math.abs(v-kids[i].worldMatrix[j])<1e-8));
+  }
+  await call('edit.history',{action:'undo'});
+  assert.deepEqual(await snapshot(),before);
+  await call('edit.history',{action:'redo'});
+  assert.deepEqual(await snapshot(),after);
+  return {accepted:true,children:kids.length,x:42.25,undo:true,redo:true};
+}
+
 const id=sourceId();
 checkExporter(await readFile(executable));
 if(process.argv.includes('--artifacts-only')) {
@@ -1179,7 +1219,10 @@ try {
     return {vendor:info.vendor,description:info.description,fallback:info.isFallbackAdapter,dpr:devicePixelRatio};
   });
   assert.ok(adapter.vendor&&!adapter.fallback&&!/swiftshader|llvmpipe|software/i.test(JSON.stringify(adapter)));
-  api=await connectNativeBridge({executable,mode:'desktop',onDiagnostic:line=>{if(line.includes('[DX12] Adapter:'))console.log(line);}});
+  let dx12;
+  api=await connectNativeBridge({executable,mode:'desktop',onDiagnostic:line=>{
+    if(line.includes('[DX12] Adapter:')) { dx12=line; console.log(line); }
+  }});
   const web=(name,args={})=>session.page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]);
   const native=(name,args={})=>api.call(name,args);
   const start=await web('diagnostics.frame');
@@ -1187,9 +1230,34 @@ try {
   assert.equal(start.coreSourceId,id,'Stale WASM source identity');
   assert.equal((await native('diagnostics.frame')).coreSourceId,id,'Stale EXE source identity');
   console.log('PASS EXE, WASM, sources and embedded exporter',id,adapter);
-  await atomicHistoryPair(web,api);
-  await atomicInterruptions(session);
-  if(!process.argv.includes('--history-only')) {
+  const inventory=process.argv.includes('--inventory-only') || process.argv.includes('--ungroup-only');
+  if(inventory) {
+    assert.equal(adapter.dpr,1);
+    assert.ok(dx12 && !/warp|software/i.test(dx12), 'Expected a hardware DX12 adapter');
+    const registries = {
+      coreSourceId:id, adapter, dx12,
+      binary:digest(await readFile(executable)), wasm:digest(wasm), shell:digest(html),
+      exports:WebAssembly.Module.exports(new WebAssembly.Module(wasm)).map(e=>e.name),
+      web:await session.page.evaluate(()=>frameAI.listTools()), native:api.listTools(),
+      ungroup:{web:await explicitUngroup(web),native:await explicitUngroup(native)}
+    };
+    const dir=join(repoRoot,'tests/results/unified-core');
+    await mkdir(dir,{recursive:true});
+    await writeFile(join(dir,'registries.json'),JSON.stringify(registries,null,2));
+    console.log('Captured live registries',registries.web.length,'WebGPU,',registries.native.length,'DX12');
+    console.log('Explicit ungroup with unrelated selection',registries.ungroup);
+    assert.ok(registries.ungroup.web.accepted,'PWA explicit ungroup reference failed');
+    if(!registries.ungroup.native.accepted)
+      assert.match(registries.ungroup.native.error,/Unknown parameter 'ids' for tool 'scene\.ungroup'/);
+    if(process.argv.includes('--ungroup-only')) {
+      assert.ok(registries.ungroup.web.accepted && registries.ungroup.native.accepted,
+        'Both hosts must accept scene.ungroup({ids})');
+    }
+  } else {
+    await atomicHistoryPair(web,api);
+    await atomicInterruptions(session);
+  }
+  if(!inventory && !process.argv.includes('--history-only')) {
   const webTools=await session.page.evaluate(()=>frameAI.listTools().map(t=>t.name).sort());
   const nativeTools=api.listTools().map(t=>t.name).sort();
   assert.equal(new Set(webTools).size,webTools.length,'Duplicate browser tool');
