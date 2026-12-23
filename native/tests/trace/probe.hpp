@@ -15,7 +15,7 @@ namespace frame::trace {
 // The pipe invokes the bridge synchronously. Observe the real journal and
 // publish sites independently of dispatch, including an unowned mutation.
 inline thread_local SceneStore* scene = nullptr;
-inline thread_local unsigned serial = 0, tx = 0;
+inline thread_local unsigned tx = 0;
 inline thread_local bool atomic = false, skipPlanner = false;
 struct Request {
     explicit Request(SceneStore& store) { scene = &store; tx = 0; atomic = false; }
@@ -30,8 +30,8 @@ inline void event(const char* phase, size_t removed = 0, size_t lifted = 0) {
         scene->undoDepth(), scene->count(), scene->selectedCount(), removed, lifted);
     std::fflush(stdout);
 }
-inline void begin() { atomic = true; tx = ++serial; event("begin"); }
-inline void dispatch() { if (!atomic) tx = ++serial; event("dispatch"); }
+inline void begin() { atomic = true; event("begin"); }
+inline void dispatch(unsigned ticket) { tx = ticket; event("dispatch"); }
 inline void enter() { event("enter"); }
 }
 #endif

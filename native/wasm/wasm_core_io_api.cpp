@@ -1,6 +1,7 @@
 #include "frame_wasm_abi.hpp"
 
 #include "editor/ungroup.hpp"
+#include "editor/command_service.hpp"
 #include "io/gzip_codec.hpp"
 #include "io/hash_codec.hpp"
 
@@ -39,6 +40,49 @@ bool validInputBytes(const void* p, size_t size) {
 
 using namespace frame;
 using namespace frame::wasm_abi;
+
+// One editor per WASM instance. Workers never inherit a live ticket.
+static editor::CommandService commandService;
+FRAME_WASM_EXPORT uint32_t frame_wasm_command_open_v1(uint32_t op, uint32_t count, uint32_t flags) {
+    return commandService.open(static_cast<editor::Operation>(op), count, flags & 1, flags & 2, flags & ~3u);
+}
+FRAME_WASM_EXPORT uint32_t frame_wasm_command_step_v1(uint32_t ticket, uint32_t success) {
+    if (success > 1) return 0;
+    return static_cast<uint32_t>(commandService.step(ticket, success != 0));
+}
+// End the lease even on a host exception. A stale close cannot release the
+// next transaction. Counts fit in 16 bits under the public 1000-command limit.
+FRAME_WASM_EXPORT uint32_t frame_wasm_command_close_v1(uint32_t ticket, uint32_t restored) {
+    if (!commandService.owns(ticket)) return 0;
+    const auto receipt = commandService.receipt(ticket, restored == 1);
+    commandService.close(ticket);
+    return (static_cast<uint32_t>(receipt.failedIndex + 1) << 16) | receipt.completed;
+}
+
+// One UTF-8 span of (kind, byte length, text) tokens per batch. Only the
+// command names, aliases and references cross this boundary, never a scene.
+FRAME_WASM_EXPORT const char* frame_wasm_batch_check_v1(const char* data, uint32_t size, uint32_t atomic) {
+    constexpr auto bad = "Invalid batch token stream";
+    if (atomic > 1 || !data || !size || !validInputBytes(data, size)) return bad;
+    editor::BatchSymbols symbols;
+    uint32_t index = 0;
+    bool aliasAllowed = false;
+    while (size) {
+        if (size < 5) return bad;
+        const auto kind = static_cast<editor::Token>(data[0]);
+        uint32_t length;
+        std::memcpy(&length, data + 1, 4);
+        if (length > size - 5) return bad;
+        if (kind == editor::Token::Alias && !aliasAllowed) return bad;
+        aliasAllowed = kind == editor::Token::Command;
+        if (aliasAllowed && ++index > 1000) return bad;
+        if (!index) return bad;
+        if (const auto* err = symbols.validate(kind, {data + 5, length}, index - 1, atomic != 0)) return err;
+        size -= 5 + length;
+        data += 5 + length;
+    }
+    return nullptr;
+}
 
 // One caller-owned allocation: count records followed by count result slots.
 FRAME_WASM_EXPORT uint32_t frame_wasm_plan_ungroup_v1(editor::UngroupRow* rows, uint32_t count) {

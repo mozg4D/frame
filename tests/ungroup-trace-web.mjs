@@ -6,7 +6,7 @@ import {ready, serve} from '../tools/browser.mjs';
 // Installed inside the authoring script. Sample the real WASM entry count
 // before every event and on drain, including calls outside the JS adapter.
 function install() {
-  let serial = 0, tx = 0, atomic = false, entries = 0;
+  let tx = 0, atomic = false, entries = 0;
   const events = [];
   function emit(phase, removed = 0, lifted = 0) {
     events.push({phase, origin:atomic?'api.batch':tx?'api':'direct', tx,
@@ -20,10 +20,9 @@ function install() {
   function event(phase, removed, lifted) {
     sample();
     if (phase === 'begin') atomic = true;
-    if (phase === 'begin' || (phase === 'dispatch' && !atomic)) tx = ++serial;
     emit(phase, removed, lifted);
   }
-  window.testTrace = {event,sample,
+  window.testTrace = {event,sample,admit(ticket){tx=ticket;},
     drain() { sample(); tx = 0; atomic = false; return events.splice(0); },
     bypass() { return !!ungroupObjects(); }
   };
@@ -42,6 +41,8 @@ export function instrumentShell(html, wasm) {
   before('function ungroupObjects(ids=[...selected]){','('+install.toString().replaceAll('\r\n','\n')+')();');
   after('compiled=mod;instance=inst;ex=inst.exports;mem=inst.exports.memory;',
     'window.testPlannerEntries = ex.frame_test_ungroup_entries;');
+  after("if(!ticket)fail('BUSY','Finish the active editor gesture first');",
+    'window.testTrace.admit(ticket);');
   before('const out = ungroupObjects(a.ids === undefined ? undefined : refs(a.ids).map(n => n.id));',
     "window.testTrace.event('dispatch');");
   // Negative control for a host-side substitute that produces the right
@@ -57,7 +58,7 @@ export function instrumentShell(html, wasm) {
     "window.testTrace.event('begin');");
   after('releaseSavedMeta(savedMetaRedo);\n            finish();',
     "window.testTrace.event('commit');");
-  before('return { ok: false, atomic: true, rolledBack, completed: rolledBack ? 0 :',
+  before('return receipt(rolledBack);',
     "window.testTrace.event('rollback');");
   return source;
 }

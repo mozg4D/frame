@@ -35,7 +35,7 @@ INPUTS = [
     ('scene.group', 'web/Alt+G', WEB, "key==='g'&&selected.size", 'function groupObjects('),
     ('scene.group', 'native/menu', APP, 'case ui::EditorHostEvent::GroupSelected:'),
     ('scene.group', 'native/Alt+G', APP, "kin.keyPressed == 'G'", 'auto handleViewportShortcut ='),
-    ('scene.ungroup', 'web/Browser menu', WEB, "['Ungroup',()=>ungroupObjects()]", 'function ungroupObjects('),
+    ('scene.ungroup', 'web/Browser menu', WEB, "['Ungroup',()=>window.frameAI.call('scene.ungroup')", 'function ungroupObjects('),
     ('scene.ungroup', 'native/menu', APP, 'case ui::EditorHostEvent::UngroupSelected:'),
     ('scene.update', 'web/Browser drop', WEB, 'function moveRows(', 'node(id).parent=parent'),
     ('scene.update', 'native/Browser drop', 'ui/editor_ui_frame.cpp', 'scene.reparentOrReorderRootsWithUndo('),
@@ -197,10 +197,19 @@ def public_rows(scan, sources, registry):
         locate(sources, WEB, 'globalThis.frameWasm.planUngroup(', 'ex.frame_wasm_plan_ungroup_v1('),
         'Reject invalid targets and choose distinct outermost groups in authored order. Host commits remain separate.',
         'U1.2', 'shared')
-    add('api.batch', 'eligibility declaration', locate(sources, 'core/atomic_commands.hpp', 'char atomicCommands[]') +
-        locate(sources, BRIDGE, 'allowsAtomicCommand(nm)') + locate(sources, WEB, 'FrameWasmCore.atomicCommands()') +
-        locate(sources, 'native/wasm/wasm_geometry_api.cpp', 'frame_wasm_atomic_commands()'),
-        'Use one allowlist for reversible commands. The transaction coordinators remain separate.', 'U0–U2', 'shared')
+    for name in ('scene.ungroup', 'api.batch'):
+        add(name, 'portable admission and transaction policy',
+            locate(sources, 'editor/command_service.hpp', '"' + name + '", "') +
+            locate(sources, 'editor/command_service.cpp', 'CommandService::open(', 'CommandService::step(') +
+            locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_command_open_v1(', 'frame_wasm_command_step_v1(') +
+            locate(sources, WEB, 'FrameWasmCore.openCommand(', 'FrameWasmCore.commandStep(') +
+            locate(sources, BRIDGE if name == 'api.batch' else 'editor/command_bus.cpp', 'service.open(', 'service.step('),
+            'Gate the active ticket and determine whether to continue, publish or roll back. Hosts still own the journals.',
+            'U2.1', 'shared')
+    add('api.batch', 'portable preflight', locate(sources, 'editor/command_service.cpp', 'BatchSymbols::validate(', 'bool reversible(') +
+        locate(sources, BRIDGE, 'symbols.validate(Token::Command') + locate(sources, WEB, 'FrameWasmCore.checkBatch(') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_batch_check_v1('),
+        'Apply the same eligibility, alias and reference rules before executing any command.', 'U2.1', 'shared')
     hub = re.findall(r'(?:makeToolDef\(|t\.set\("name", Json::makeString\()"(\w+)"', sources[HUB])
     special = {'frame_targets': 'List sessions without invoking a document.', 'frame_tools_search': 'Filter the selected live registry.',
                'frame_call': 'Route by target and preserve the command receipt.', 'frame_batch': OUTCOMES['api.batch'],

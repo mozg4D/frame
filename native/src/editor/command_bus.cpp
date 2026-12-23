@@ -91,6 +91,11 @@ bool CommandBus::hasCommand(std::string_view name) const {
     return registry_.find(std::string(name)) != registry_.end();
 }
 
+const CommandSchema* CommandBus::schema(const std::string& name) const {
+    const auto it = registry_.find(name);
+    return it != registry_.end() ? &it->second.schema : nullptr;
+}
+
 bool CommandBus::validate(std::string_view name, const CommandArgs& args, std::string& outError) const {
     auto it = registry_.find(std::string(name));
     if (it == registry_.end()) {
@@ -168,7 +173,18 @@ bool CommandBus::validate(std::string_view name, const CommandArgs& args, std::s
     return true;
 }
 
-CommandResult CommandBus::dispatch(std::string_view name, const CommandArgs& args) {
+CommandResult CommandBus::dispatch(std::string_view name, const CommandArgs& args, uint32_t batchTicket) {
+    const auto* spec = commandSpec(name);
+    const bool ungroup = spec && spec->operation == Operation::Ungroup;
+    const bool direct = ungroup && !batchTicket;
+    const auto ticket = direct ? service.open(Operation::Ungroup, 1, false, false, busy()) : batchTicket;
+    if (ungroup && (!service.owns(ticket) || (!direct && busy())))
+        return {false, "Finish the active editor gesture first", {}, "BUSY"};
+    struct Release {
+        CommandService& service;
+        uint32_t ticket;
+        ~Release() { if (ticket) service.close(ticket); }
+    } release{service, direct ? ticket : 0};
     std::string err;
     CommandResult res{};
     if (!validate(name, args, err)) {
@@ -200,6 +216,8 @@ CommandResult CommandBus::dispatch(std::string_view name, const CommandArgs& arg
         res = it->second.handler(normalized ? *normalized : args);
     }
 
+    if (direct) service.step(ticket, res.ok);
+    if (ungroup && !res.ok && !res.code) res.code = "INVALID_ARGUMENT";
     if (log_.size() >= kMaxLogEntries) {
         log_.erase(log_.begin());
     }
@@ -282,13 +300,13 @@ void registerCoreSceneCommands(CommandBus& bus,
         });
 
     bus.registerCommand(
-        {"scene.ungroup", "Ungroup selected Group roots, preserving child world transforms in one Undo.",
+        {"scene.ungroup", std::string(commandSpec("scene.ungroup")->description),
          {{"ids", ArgType::EntityList, false}}},
         [&scene](const CommandArgs& args) -> CommandResult {
             const auto* ids = CommandBus::getArg<std::vector<EntityId>>(args, "ids");
             const u32 cnt = ids ? scene.ungroup(*ids) : scene.ungroupSelected();
             if (cnt == 0) return {false, "Choose Group objects"};
-            return {true, "Ungrouped " + std::to_string(cnt) + " group(s)"};
+            return {true, "Ungrouped"};
         });
 
     bus.registerCommand(

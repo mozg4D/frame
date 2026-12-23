@@ -28,6 +28,13 @@ std::string formatCanonicalEntityJson(const SceneStore& scene,
 // Preflights direct schemas and earlier-result references before batch admission.
 // Sequential batches retain partial results by default. With atomic:true,
 // failures roll back and success produces one history entry.
-std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, SceneStore& scene);
+// Local attributed commands consume the value without a second transport
+// envelope. A completed batch may contain individual command failures.
+struct LocalCallStatus {
+    bool completed = false;
+    const char* errorCode = "COMMAND_FAILED";
+};
+std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, SceneStore& scene,
+                               LocalCallStatus* local = nullptr);
 
 } // namespace frame::editor

@@ -519,16 +519,16 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         });
 
     bus.registerCommand(
-        {"api.batch", "Execute a batch of Frame AI tool calls sequentially with canonical preflight validation (pass atomic:true for a single-Undo transaction with rollback on failure)",
+        {"api.batch", std::string(commandSpec("api.batch")->description),
          {{"commands", ArgType::Any, true}, {"continueOnError", ArgType::Bool, false}, {"atomic", ArgType::Bool, false}}},
         [&bus, &scene](const CommandArgs& args) -> CommandResult {
             const auto* commands = CommandBus::getArg<std::string>(args, "commands");
             if (!commands) return {false, "Batch commands must be an array"};
             const auto* keepGoing = CommandBus::getArg<bool>(args, "continueOnError");
             const auto* atomicP   = CommandBus::getArg<bool>(args, "atomic");
-            const std::string response = executeFrameAiJson("{\"op\":\"batch\",\"commands\":" + *commands +
+            const std::string response = executeFrameAiJson("{\"op\":\"call\",\"tool\":\"api.batch\",\"args\":{\"commands\":" + *commands +
                 ",\"continueOnError\":" + (keepGoing && *keepGoing ? "true" : "false") +
-                ",\"atomic\":" + (atomicP && *atomicP ? "true" : "false") + "}", bus, scene);
+                ",\"atomic\":" + (atomicP && *atomicP ? "true" : "false") + "}}", bus, scene);
             MiniJson result{};
             if (!parseMiniJsonValue(response, result)) return {false, "Invalid batch response"};
             const auto* ok = result.get("ok");

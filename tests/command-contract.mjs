@@ -1,0 +1,208 @@
+// The raw pipe must expose structured results. Do not let a harness silently
+// turn an old success message into a passing command contract.
+import assert from 'node:assert/strict';
+import {launch,ready} from '../tools/browser.mjs';
+import {connectNativeBridge,repoRoot,option} from './native-test-harness.mjs';
+import {resolve} from 'node:path';
+import {mkdir,readFile,writeFile} from 'node:fs/promises';
+import {createHash} from 'node:crypto';
+
+const executable=resolve(repoRoot,option('binary','Frame.exe'));
+const session=await launch({headless:true});
+let desktop;
+const missing='ffffffffffffffffffffffffffffffff';
+const lift=(...ids)=>({name:'scene.ungroup',args:{ids}});
+const ref=$ref=>({$ref});
+const make={name:'scene.create',args:{type:'group',name:'Created'},as:'made'};
+const invalid=[
+  {},{commands:[]},{commands:[make],atomic:true,continueOnError:true},
+  {commands:[make],continueOnError:1},{commands:[make],atomic:'yes'},
+  {commands:[make,{tool:'scene.ungroup'}]},{commands:[make,{...lift(),extra:true}]},
+  {commands:[make,make]},{commands:[{...make,as:''}]},{commands:[{...make,as:'0'}]},
+  {commands:[make,{name:'api.batch',args:{commands:[make]}}]},
+  {commands:[make,{name:'collab.participants'}]},{commands:[make,{name:'scene.file.wait',args:{after:0}}]},
+  {commands:[make,{name:'scene.new'}],atomic:true},
+  {commands:[make,lift(ref('made.hash'),7)]},{commands:[make,lift({$ref:'made.hash',extra:1})]},
+  {commands:[make,lift(ref(1))]},{commands:[make,lift(ref('made..hash'))]},
+  {commands:[make,lift(ref('00.hash'))]},{commands:[make,lift(ref('missing.hash'))]},
+  {commands:[make,lift(ref('1.hash'))]},{commands:[make,lift(ref('later.hash')),{...make,as:'later'}]},
+  {commands:[make,{name:'scene.ungroup',args:ref('made')}]},
+  {commands:[make,{name:'scene.create',args:{type:'group',parent:ref('missing.hash')}}]}
+];
+async function probe(host,call,raw) {
+  const inspect=()=>call('scene.inspect');
+  const create=async (name,parent)=>(await call('scene.create',{type:'group',name,...parent&&{parent}})).hash;
+  const batch=args=>raw('api.batch',args);
+  const undo=()=>call('edit.history',{action:'undo'});
+  const redo=()=>call('edit.history',{action:'redo'});
+  const ungroup=ids=>raw('scene.ungroup',{ids});
+  const state=async()=>{
+    const {objects,selection}=await inspect();
+    return {objects:objects.map(o=>[o.hash,o.parent,o.worldMatrix]),selection:selection.objects};
+  };
+  await call('scene.new');
+  const group=await create('Parent'),child=await create('Child',group),next=await create('Next',group);
+  await call('transform.set',{ids:[group],channel:'position',axis:0,value:42.25,coordinates:'world'});
+  const before=await state();
+  const order=before.objects.filter(o=>o[1]===group).map(o=>o[0]);
+  assert.deepEqual(order.slice().sort(),[child,next].sort());
+  assert.deepEqual(await ungroup([group,missing]),{ok:false,code:'NOT_FOUND',message:'Object not found: '+missing});
+  const bad=[];
+  for (const args of [{ids:[]},{ids:[1]},{ids:'abc'},{ids:['x'.repeat(4097)]},{id:group}]) {
+    const error=await raw('scene.ungroup',args);
+    assert.equal(error.code,'INVALID_ARGUMENT',JSON.stringify(error));
+    bad.push(error.message);
+  }
+  assert.deepEqual(await state(),before);
+  const result=await ungroup([group,group]);
+  assert.ok(result.ok && Array.isArray(result.result?.objects),JSON.stringify(result));
+  assert.deepEqual(result.result.objects.map(o=>o.hash),order);
+  for (const obj of result.result.objects) {
+    assert.equal(obj.parent,null);
+    assert.equal(obj.selected,true);
+    assert.equal(obj.type,'group');
+    assert.equal(obj.worldMatrix[12],42.25);
+    assert.equal(obj.matrix[9],42.25);
+  }
+  const after=await state();
+  assert.deepEqual(after.selection,order);
+  await undo();
+  assert.deepEqual(await state(),before);
+  for(const args of invalid) {
+    const rejected=await batch(args);
+    assert.equal(rejected.code,'INVALID_ARGUMENT',JSON.stringify({args,rejected}));
+    assert.deepEqual(rejected.results??[],[]);
+  }
+  assert.deepEqual(await state(),before);
+  await redo();
+  assert.deepEqual(await state(),after,'Rejected batch destroyed Redo');
+  console.log('PASS',host,'direct results, order, 42.25 mm, errors and',invalid.length,'preflight rejections before mutation');
+  await call('scene.new');
+  for (const path of ['made.hash','0.hash']) {
+    const receipt=await batch({atomic:true,commands:[make,lift(ref(path))]});
+    assert.equal(receipt.ok,true,JSON.stringify(receipt));
+    assert.equal(receipt.completed,2);
+    assert.equal(receipt.results[0].name,'scene.create');
+    assert.match(receipt.results[0].result.hash,/^[0-9a-f]{32}$/);
+    assert.deepEqual(receipt.results[1],{index:1,name:'scene.ungroup',ok:true,result:{objects:[]}});
+    assert.equal((await inspect()).objects.length,0);
+  }
+  const a=await create('A'),b=await create('B',a),c=await create('C',b);
+  const initial=await state();
+  const chained=await batch({atomic:true,commands:[{...lift(a),as:'promoted'},lift(ref('promoted.objects.0.hash'))]});
+  assert.equal(chained.completed,2,JSON.stringify(chained));
+  assert.equal(chained.results[0].result.objects[0].hash,b);
+  assert.equal(chained.results[1].result.objects[0].hash,c);
+  await undo();
+  assert.deepEqual(await state(),initial);
+  const roll=await batch({atomic:true,commands:[lift(a),lift(missing)]});
+  assert.equal(roll.failedIndex,1);
+  assert.equal(roll.completed,0);
+  assert.equal(roll.rolledBack,true);
+  assert.deepEqual(await state(),initial);
+  await redo();
+  assert.deepEqual((await state()).selection,[c]);
+  await undo();
+  for(const keep of [false,true]) {
+    const receipt=await batch({continueOnError:keep,commands:[lift(a),lift(missing),lift(b)]});
+    assert.equal(receipt.ok,false);
+    assert.equal(receipt.completed,keep?2:1);
+    assert.equal(receipt.results.length,keep?3:2);
+    assert.deepEqual(receipt.results[1],{name:'scene.ungroup',index:1,ok:false,
+      error:{code:'NOT_FOUND',message:'Object not found: '+missing}});
+    assert.deepEqual((await state()).selection,[keep?c:b]);
+    if (keep) await undo();
+    await undo();
+    assert.deepEqual(await state(),initial);
+  }
+  const earlier=await batch({continueOnError:true,commands:[
+    {...lift(missing),as:'failed'},lift(ref('failed.objects.0.hash')),lift(a)]});
+  assert.equal(earlier.completed,1);
+  assert.deepEqual(earlier.results[1].error,{code:'INVALID_ARGUMENT',message:'Unknown batch result: failed'});
+  await undo();
+  assert.deepEqual(await state(),initial);
+  const [first,second,last]=await Promise.all([ungroup([a]),ungroup([a]),ungroup([b])]);
+  assert.equal(first.result.objects[0].hash,b);
+  assert.equal(second.code,'NOT_FOUND');
+  assert.equal(last.result.objects[0].hash,c);
+  await undo();
+  await undo();
+  assert.deepEqual(await state(),initial);
+  console.log('PASS',host,'chained references, partial completion, continuation, rollback, FIFO and direct retry');
+  const client=(await call('collab.join',{name:'Contract test'})).participant.id;
+  const request={session:client,requestId:'ungroup-once',name:'scene.ungroup',args:{ids:[a]}};
+  const apply=await call('collab.run',request),again=await call('collab.run',request);
+  assert.equal(apply.state,'complete',JSON.stringify(apply));
+  assert.deepEqual(again.result,apply.result);
+  assert.equal(apply.result.objects?.[0]?.hash,b,JSON.stringify(apply));
+  await undo();
+  assert.deepEqual(await state(),initial);
+  const partial=await call('collab.run',{session:client,requestId:'partial',name:'api.batch',
+    args:{commands:[lift(missing),lift(a)]}});
+  assert.equal(partial.state,'complete',JSON.stringify(partial));
+  assert.equal(partial.result.ok,false);
+  assert.equal(partial.result.completed,0);
+  assert.deepEqual(await state(),initial);
+  const refused=await call('collab.run',{...request,requestId:'unknown',args:{ids:[missing]}});
+  assert.equal(refused.state,'failed');
+  assert.equal(refused.error.code,'NOT_FOUND');
+  console.log('PASS',host,'attributed retry and failed batch receipt');
+  return {bad,preflight:invalid.length,ordered:true,retry:true,fifo:true,atomic:true};
+}
+try {
+  const {page}=session;
+  await ready(page);
+  const adapter=await page.evaluate(()=>[frameEngine.renderer.device.adapterInfo.vendor,
+    frameEngine.renderer.device.adapterInfo.isFallbackAdapter,devicePixelRatio]);
+  assert.ok(adapter[0] && !adapter[1] && adapter[2]===1);
+  let dx12;
+  desktop=await connectNativeBridge({executable,mode:'desktop',onDiagnostic:s=>{if(s.includes('[DX12] Adapter:'))dx12=s;}});
+  assert.ok(dx12 && !/warp|software/i.test(dx12));
+  const web=(name,args={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]);
+  const rawWeb=(name,args)=>page.evaluate(async ([n,a])=>{
+    try {const result=await frameAI.call(n,a);return n==='api.batch'?result:{ok:true,result};}
+    catch({code,message}){return {ok:false,code,message};}
+  },[name,args]);
+  const rawDesktop=(tool,args)=>desktop.request({op:'call',tool,args});
+  const tools=await page.evaluate(()=>frameAI.listTools());
+  for(const name of ['scene.ungroup','api.batch']) {
+    const a=tools.find(t=>t.name===name),b=desktop.listTools().find(t=>t.name===name);
+    assert.deepEqual(b.inputSchema,a.inputSchema);
+    assert.equal(b.description,a.description);
+    assert.equal(b.annotations.readOnlyHint,a.annotations.readOnlyHint);
+    assert.deepEqual((await desktop.request({op:'getSchema',tool:name})).inputSchema,a.inputSchema);
+  }
+  console.log('PASS descriptors',adapter,dx12);
+  await web('scene.new');
+  const parent=await web('scene.create',{type:'group',name:'Menu'});
+  const child=await web('scene.create',{type:'group',name:'Child',parent:parent.hash});
+  await web('scene.select',{ids:[parent.hash]});
+  const row=page.locator('[data-id="'+parent.id+'"] .ob-name');
+  await row.hover({timeout:3000});
+  await page.mouse.down();
+  try {
+    for (const [name,args] of [['scene.ungroup',{}],['api.batch',{commands:[lift(parent.hash)]}]])
+      assert.equal((await rawWeb(name,args)).code,'BUSY');
+    await web('collab.participants');
+  } finally {await page.mouse.up();}
+  await row.click({button:'right',timeout:3000});
+  await page.locator('#menu').getByRole('menuitem',{name:'Ungroup',exact:true}).click({timeout:3000});
+  assert.deepEqual((await web('scene.inspect')).selection.objects,[child.hash]);
+  await web('edit.history',{action:'undo'});
+  assert.equal((await web('scene.inspect')).objects.find(o=>o.hash===child.hash).parent,parent.hash);
+  console.log('PASS Browser context menu, held pointer BUSY, coordination read, Undo');
+  const browser=await probe('PWA',web,rawWeb);
+  const native=await probe('EXE',desktop.call,rawDesktop);
+  assert.deepEqual(browser,native);
+  const coreSourceId=(await web('diagnostics.frame')).coreSourceId;
+  assert.equal((await desktop.call('diagnostics.frame')).coreSourceId,coreSourceId);
+  const dir=resolve(repoRoot,'tests/results/unified-core');
+  await mkdir(dir,{recursive:true});
+  const exe=createHash('sha256').update(await readFile(executable)).digest('hex');
+  await writeFile(resolve(dir,'command-contract.json'),JSON.stringify({coreSourceId,exe,adapter,dx12,
+    descriptors:['scene.ungroup','api.batch'],browserMenu:true,gesture:true,browser,native},null,2)+'\n');
+  console.log('PASS command contract',coreSourceId);
+} finally {
+  await desktop?.close();
+  await session.close();
+}

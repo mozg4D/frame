@@ -561,8 +561,9 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             const u64 revBefore = liveDocRev();
             const std::string callPayload = "{\"op\":\"call\",\"tool\":" + jsonEscapeStr(name) +
                                             ",\"args\":" + (argsJson.empty() ? "{}" : argsJson) + "}";
-            const std::string rawResp = executeFrameAiJson(callPayload, bus, scene);
-            const bool callOk = (rawResp.find("\"ok\":true") != std::string::npos);
+            LocalCallStatus status;
+            const std::string rawResp = executeFrameAiJson(callPayload, bus, scene, &status);
+            const bool callOk = status.completed;
 
             rec.finishedAtMs    = nowMs();
             rec.finalDocumentId = state->collabDocId;
@@ -576,7 +577,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 rec.resultAvailable = (rawResp.size() <= 262144u);
                 if (!rec.resultAvailable) rec.resultJson.clear();
             } else {
-                rec.errorCode    = "COMMAND_FAILED";
+                rec.errorCode    = status.errorCode;
                 std::string msg;
                 if (extractJsonStringField(rawResp, "message", msg)) rec.errorMessage = msg;
                 else rec.errorMessage = rawResp;

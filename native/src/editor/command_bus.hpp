@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/math.hpp"
+#include "editor/command_service.hpp"
 #include "core/types.hpp"
 #include "scene/material.hpp"
 #include "scene/scene_store.hpp"
@@ -67,6 +68,7 @@ struct CommandResult {
     bool        ok = false;
     std::string message;
     EntityId    affectedEntity = EntityId::invalid();
+    const char* code = nullptr;
 };
 
 struct CommandLogEntry {
@@ -83,9 +85,13 @@ public:
 
     void registerCommand(CommandSchema schema, Handler handler);
     bool hasCommand(std::string_view name) const;
+    const CommandSchema* schema(const std::string& name) const;
 
     bool validate(std::string_view name, const CommandArgs& args, std::string& outError) const;
-    CommandResult dispatch(std::string_view name, const CommandArgs& args = {});
+    CommandResult dispatch(std::string_view name, const CommandArgs& args = {}, uint32_t batchTicket = 0);
+    CommandService service;
+    std::function<bool()> gestureActive;
+    bool busy() const { return gestureActive && gestureActive(); }
 
     std::vector<const CommandSchema*> schemas() const;
     const std::vector<CommandLogEntry>& log() const { return log_; }

@@ -12,6 +12,8 @@ import {Worker as NodeWorker} from "node:worker_threads";
 import {performance as _imp1_performance} from "node:perf_hooks";
 import fs from "node:fs";
 
+import {loadActualBrowserFrameWasmCore} from './wasm-browser-core.mjs';
+
 // --- ai-collaboration.mjs ---
 const {collaborationChecks} = await (async () => {
   const _logs = [], console = createCapturedConsole(_logs);
@@ -33,6 +35,7 @@ async function waitForAdmission(editor,session,requestId){
   await new Promise(resolve=>setImmediate(resolve));
  }
 }
+let commandCore;
 function environment(){
  const hooks={time:1000,wait:null,effects:0};
  const code=`
@@ -46,7 +49,7 @@ function environment(){
  ${fragment('function validate(s,v,path=', 'const register=')}
  ${fragment('const register=')}
  ${fragment('let documentationWindow=null;', 'async function settleDocument')}
- ${fragment('const batchCommand=', "register('tag.list'")}
+ ${fragment('const editorCommands=', "register('tag.list'")}
  register('scene.update','fixture',required(obj({id:str,name:str}),'id','name'),false,async a=>{if(hooks.wait)await hooks.wait;const n=nodes.find(n=>n.nativeHash===a.id);if(!n)fail('NOT_FOUND','Missing fixture owner');hooks.effects++;n.name=a.name;FrameAuthorData.generation++;return {hash:n.nativeHash,name:n.name};});
  register('scene.new','fixture',obj({}),false,()=>{FrameAuthorData.documentToken='document-'+crypto.randomUUID();FrameAuthorData.epoch=crypto.randomUUID();FrameAuthorData.generation=0;return {new:true};});
  register('scene.fail','fixture',obj({}),false,()=>{throw Object.assign(Error('fixture failure'),{code:'FIXTURE'});});
@@ -56,10 +59,11 @@ function environment(){
  ${fragment('const collaboration=createFrameCollaboration(', 'const listTools=')}
  return {call,nodes,data:FrameAuthorData,block:v=>nativeIOBusy=v};
  `;
- return {...new Function('input','hooks','crypto',code)({A,B,C},hooks,webcrypto),hooks};
+ return {...new Function('input','hooks','crypto','FrameWasmCore',code)({A,B,C},hooks,webcrypto,commandCore),hooks};
 }
 
 async function collaborationChecks(){
+ commandCore=await loadActualBrowserFrameWasmCore();
  const checks=[];
  async function check(name,fn,budgetMs=2000){const start=performance.now();try{await fn();const elapsedMs=performance.now()-start;assert.ok(elapsedMs<budgetMs,`${elapsedMs} >= ${budgetMs}`);checks.push({name,pass:true,elapsedMs,budgetMs});}catch(error){checks.push({name,pass:false,error:error.stack});}}
  const join=async(e,name='Chat',ttlSeconds=1800)=>(await e.call('collab.join',{name,ttlSeconds})).participant.id;
@@ -125,7 +129,6 @@ const {creationSanityCPUChecks} = await (async () => {
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[],timings=[];
  const check=(name,fn)=>{fn();checks.push({name,pass:true});};
  try{
-  const {loadActualBrowserFrameWasmCore}=await import('./wasm-browser-core.mjs');
   globalThis.frameWasm=await loadActualBrowserFrameWasmCore();
   const kernelSource=extractScript(html,'frame-spline-kernel');
   const K=Function('return ('+kernelSource+')')()();
@@ -267,7 +270,6 @@ function harness(html){
 }
 
 async function sceneCreateNameCPUChecks(){
- const {loadActualBrowserFrameWasmCore}=await import('./wasm-browser-core.mjs');
  globalThis.frameWasm=await loadActualBrowserFrameWasmCore();
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),checks=[],timings=[];
  const check=(name,fn)=>{fn();checks.push({name,pass:true});};
@@ -587,6 +589,7 @@ export {sceneControlDataReviewChecks};
 
 // --- scene-data-docs-barrier.mjs ---
 export async function sceneDataDocsBarrierChecks() {
+  const commandCore=await loadActualBrowserFrameWasmCore();
   return (async () => {
     const _logs = [], console = createCapturedConsole(_logs);
     let _exitCode = 0;
@@ -605,7 +608,7 @@ const queue=fragment('let documentationWindow=null;','async function settleDocum
 const deferred=()=>{let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b;});return {promise,resolve,reject};};
 const tick=async()=>{for(let i=0;i<100;i++)await Promise.resolve();};
 function env(){
- const events=[],c={copy:structuredClone,events,tail:Promise.resolve(),sequence:0,nativeIOBusy:false,scene:{},FrameAuthorData:{ready:true,json:x=>structuredClone(x),busy:false},undoBusy:false,frameUITransaction:0,numericSession:null,treeGesture:null,api:{ready:Promise.resolve(),transforming:false},heldPointers:new Set(),boxDrag:null,drag:null,docs:{get:()=>({version:'epoch:0'})},tools:new Map(),validate:()=>{},json:x=>structuredClone(x),fail:(code,message)=>{throw Object.assign(Error(message),{code});},settle:async()=>{events.push('settle');},window:{dispatchEvent:()=>{}},CustomEvent:class{},canvas:{dataset:{ready:'true'}},objectActionQueue:Promise.resolve(),clipboardSerial:Promise.resolve(),selectionQueue:Promise.resolve(),editSerial:Promise.resolve(),appearanceQueue:Promise.resolve(),replicaQueue:Promise.resolve(),animationSerial:Promise.resolve()};
+ const events=[],c={FrameWasmCore:commandCore,copy:structuredClone,events,tail:Promise.resolve(),sequence:0,nativeIOBusy:false,scene:{},FrameAuthorData:{ready:true,json:x=>structuredClone(x),busy:false},undoBusy:false,frameUITransaction:0,numericSession:null,treeGesture:null,api:{ready:Promise.resolve(),transforming:false},heldPointers:new Set(),boxDrag:null,drag:null,docs:{get:()=>({version:'epoch:0'})},tools:new Map(),validate:()=>{},json:x=>structuredClone(x),fail:(code,message)=>{throw Object.assign(Error(message),{code});},settle:async()=>{events.push('settle');},window:{dispatchEvent:()=>{}},CustomEvent:class{},canvas:{dataset:{ready:'true'}},objectActionQueue:Promise.resolve(),clipboardSerial:Promise.resolve(),selectionQueue:Promise.resolve(),editSerial:Promise.resolve(),appearanceQueue:Promise.resolve(),replicaQueue:Promise.resolve(),animationSerial:Promise.resolve()};
  vm.createContext(c);
  vm.runInContext(queue+fragment('async function settleDocument(replace=false)')+'\n'+fragment('frameNativeFileTask=(run,')+'\n'+call+'\nfunction popup(value){documentationWindow=value;}',c);
  c.register=(name,run,{authoringData=false,dataOnly=false}={})=>c.tools.set(name,{inputSchema:{},annotations:{readOnlyHint:dataOnly},authoringData,dataOnly,run});
