@@ -2,9 +2,37 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U2.1 command contract
+
+**Continue with U2.2 on current remote main.** Create A and then B under the same group. The PWA inserts B,A and the EXE inserts A,B. Both preserve their own order in the promoted selection. Pin the PWA order, world X = 42.25 mm and one Undo and Redo through creation, parenting, selection, transform, inspect and ungroup before replacing either hierarchy writer. Include the actual entry routes specified in [U2.2](../UNIFIED_CORE_PLAN.md#u2-prove-the-entire-route-on-a-small-document). Keep broad manual acceptance on hold.
+
+[Measured pair 5152928](https://github.com/mozg4D/frame/commit/51529288db7e13964f17fa18368648d7aa1f9a26) · [Receipt and raw measurements](evidence/U2.1.json) · [Reproduction](../tests/NATIVE_TESTING.md#command-contract-u21) · [Public batch contract](../tools/README.md#batch-placement-and-measurement)
+
+- [CommandService](src/editor/command_service.cpp) and its [typed registry](src/editor/command_service.hpp) now cover `scene.ungroup` and `api.batch`. The browser promise queue and desktop event loop schedule requests. The service admits one ticket, rejects overlapping work and gestures, advances the batch and decides whether to return, commit or roll back. Coordination reads can proceed outside the editing queue. Host journals still have to confirm restoration.
+- [Browser calls and menu](../index.html) and the native [CommandBus](src/editor/command_bus.cpp), [menu](src/app_frame/main.cpp), [pipe and script](src/editor/frame_ai_bridge.cpp) use the same admission policy. Removed the direct Browser menu write, the old atomic list and export, separate alias rules and independent batch completion counters. The [native collaboration handler](src/editor/frame_ai_collaboration.cpp) now distinguishes dispatch failure from a completed request containing a failed batch. Updated the Scene Control decoder.
+- Ungroup returns `objects` in promoted order. Unknown IDs report `NOT_FOUND`. Both hosts reject an undeclared reference before executing a prefix. Empty, nested and malformed batches fail preflight. Ordinary runtime errors preserve completed edits. Only ordinary batches allow `continueOnError`. Atomic batches require reversible commands. Direct retries execute against current state. An identical attributed retry returns the stored result. See [executable cases](../tests/command-contract.mjs).
+- Passed the paired release build, U0 pressure histories, standalone editor, both exported Players, WebGPU and DX12 on RTX 2080 Ti at DPR 1. The contract checked 24 invalid requests per host, FIFO, references to returned children, attributed retries, Undo, Redo, a held browser pointer and a real Browser context menu action. Native menu admission and the gesture hook ran on CPU. Private probes observed one actual ticket per atomic replay on each host and detected bypasses. The final WASM and desktop code section matched the link proofs. Both hosts advertise 153 commands. Schema differences fell from 125 to 123.
+- Document changes and history storage are still in `ungroupObjects` and [SceneStore::ungroup](src/scene/scene_hierarchy.cpp). Local IDs, descriptive inspector fields, eligibility for pending commands, the legacy Windows batch transport and live Hub routing remain separate. Physical Windows input, interactive WebView2, live Hub, DPR 2, heavy scenes, other plugins and full local suites were outside this check. No exceptions.
+
+### U2.1 timing and size review
+
+Two independent runs alternated the original `f0c7990`, the accepted `9630a94` (same shipping bytes as `9299402`) and the current pair in both orders. Each cell gives the pooled median / p95 in ms over 40 warm API round trips. Original selected ungroup measured 14.355 / 15.121 on web and 0.083 / 0.112 on Windows.
+
+| Operation | Web accepted | Web current | EXE accepted | EXE current |
+| --- | ---: | ---: | ---: | ---: |
+| Selected parent | 14.726 / 15.158 | 14.668 / 14.969 | 0.069 / 0.103 | 0.093 / 0.120 |
+| Explicit parent | 14.411 / 14.792 | 14.295 / 14.793 | 0.078 / 0.120 | 0.137 / 0.184 |
+| Unknown ID | 1.233 / 1.526 | 1.206 / 1.415 | 0.074 / 0.117 | 0.060 / 0.086 |
+| Atomic commit | 80.015 / 80.449 | 80.087 / 80.441 | 0.676 / 0.895 | 0.715 / 0.965 |
+| Atomic rollback | 80.335 / 80.748 | 80.516 / 80.988 | 0.650 / 0.909 | 0.661 / 0.947 |
+
+- Both timing checks requested review. Six signals repeated against the paired control. Five concern the Windows success path. The new JSON result formats each promoted child with `formatCanonicalEntityJson`. Logical replies grew by 429 bytes in the one-child replay and 4,337 across the expanded replay. We accept the measured 24 and 59 microsecond median increases for these two pipe calls to provide usable child references. The menu and bus log skip serialization. Recheck this path when U2.2 shares the inspector. No timing limit was relaxed.
+- The other repeated signal was the web inspection maximum, 3.690 to 4.692 ms. A separate reverse-first run after settling browser processes and ten warmups recorded 180 inspections per build. Median / p95 / worst went from 2.953 / 3.391 / 4.247 to 2.982 / 3.471 / 3.941 ms. The maximum increase did not repeat. The small median difference remains visible. Two attempts with changing process sets were discarded. Neither entered the budget.
+- Relative to U1.4, WASM grew by 5,123 bytes raw, 2,223 gzip-9 and 1,895 Brotli-11. Four new function bodies include the 3,399-byte batch validator and 492 bytes for ticket operations. One export retired, leaving 212. The HTML shell gained 2,673 bytes, the standalone editor 4,071 and the EXE 23,198 including the exporter and JSON validation. The receipt records cumulative deltas, process cycles, GPU engine time, sampled memory, startup and transfer sizes. No permanent polygon copy or new GPU readback. Endpoint samples cannot establish peak memory.
+
 ## U1.4 ungroup release baseline
 
-**Continue with U2.1 on current remote main.** Start with the typed contract for `scene.ungroup`. Inspect the web registration, `CommandBus` and `executeFrameAiJson`. A successful web call returns promoted `objects` while the desktop returns a message. An unknown ID fails at different boundaries. Pin these differences before replacing either path. Cover FIFO admission, BUSY, validation, typed results, batch policy and a single transaction owner for the first case. Keep broad manual acceptance on hold.
+**U1.4 handoff to U2.1.** Start with the typed contract for `scene.ungroup`. Inspect the web registration, `CommandBus` and `executeFrameAiJson`. A successful web call returns promoted `objects` while the desktop returns a message. An unknown ID fails at different boundaries. Pin these differences before replacing either path. Cover FIFO admission, BUSY, validation, typed results, batch policy and a single transaction owner for the first case. Keep broad manual acceptance on hold.
 
 [Measured revision 1a9dddb](https://github.com/mozg4D/frame/commit/1a9dddbd011615dac132bc3d21bd5197a3ce4a9e) · [Baseline and samples](evidence/U1.4.json) · [Run and compare](../tests/NATIVE_TESTING.md#ungroup-release-baseline-u14)
 
