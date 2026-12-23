@@ -1,0 +1,94 @@
+import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
+import {chromium} from 'playwright';
+import {ready, serve} from '../tools/browser.mjs';
+
+// Installed inside the authoring script. Sample the real WASM entry count
+// before every event and on drain, including calls outside the JS adapter.
+function install() {
+  let serial = 0, tx = 0, atomic = false, entries = 0;
+  const events = [];
+  function emit(phase, removed = 0, lifted = 0) {
+    events.push({phase, origin:atomic?'api.batch':tx?'api':'direct', tx,
+      revision:FrameAuthorData.generation, undo:undoStack.length,
+      objects:nodes.length, selected:selected.size, removed, lifted});
+  }
+  function sample() {
+    const current = window.testPlannerEntries();
+    while (entries < current) { ++entries; emit('enter'); }
+  }
+  function event(phase, removed, lifted) {
+    sample();
+    if (phase === 'begin') atomic = true;
+    if (phase === 'begin' || (phase === 'dispatch' && !atomic)) tx = ++serial;
+    emit(phase, removed, lifted);
+  }
+  window.testTrace = {event,sample,
+    drain() { sample(); tx = 0; atomic = false; return events.splice(0); },
+    bypass() { return !!ungroupObjects(); }
+  };
+}
+
+export function instrumentShell(html, wasm) {
+  let source = html.toString().replaceAll('\r\n','\n');
+  function replace(anchor, code) {
+    assert.equal(source.split(anchor).length,2,'Expected one '+anchor);
+    source = source.replace(anchor,()=>code);
+  }
+  const after = (anchor,code)=>replace(anchor,anchor+'\n'+code);
+  const before = (anchor,code)=>replace(anchor,code+'\n'+anchor);
+  const tag = source.match(/<meta name="frame-wasm" content="sha256-[^"]+">/)[0];
+  replace(tag,'<meta name="frame-wasm" content="sha256-'+createHash('sha256').update(wasm).digest('base64')+'">');
+  before('function ungroupObjects(ids=[...selected]){','('+install.toString().replaceAll('\r\n','\n')+')();');
+  after('compiled=mod;instance=inst;ex=inst.exports;mem=inst.exports.memory;',
+    'window.testPlannerEntries = ex.frame_test_ungroup_entries;');
+  before('const out = ungroupObjects(a.ids === undefined ? undefined : refs(a.ids).map(n => n.id));',
+    "window.testTrace.event('dispatch');");
+  // Negative control for a host-side substitute that produces the right
+  // result for the one-parent fixture without entering the shared handler.
+  before('const size=ex.frame_wasm_plan_ungroup_v1(ptr,count)>>>0;',
+    "if (window.testTrace.skipPlanner) return [rows[0]];");
+  after('const size=ex.frame_wasm_plan_ungroup_v1(ptr,count)>>>0;', 'window.testTrace.sample();');
+  after('selected = new Set(lifted.map(n=>n.id));',
+    "window.testTrace.event(frameUITransaction > 0 ? 'apply' : 'unowned',groups.length,lifted.length);");
+  after('frameUIUndoSequence.push(window.frameEngine?.noteUIUndo?.() || 0);',
+    "window.testTrace.event(window.frameAtomicPending() ? 'stage' : 'commit');");
+  after('redoBytes: savedUIRedo.stack.reduce((n,s)=>n+s.byteLength,0), over:false };',
+    "window.testTrace.event('begin');");
+  after('releaseSavedMeta(savedMetaRedo);\n            finish();',
+    "window.testTrace.event('commit');");
+  before('return { ok: false, atomic: true, rolledBack, completed: rolledBack ? 0 :',
+    "window.testTrace.event('rollback');");
+  return source;
+}
+
+export async function traceBrowser(shell, wasm) {
+  const server = await serve();
+  let browser;
+  async function close() { await browser?.close(); await server.close(); }
+  try {
+    browser = await chromium.launch({headless:true,channel:'chromium',executablePath:process.env.FRAME_BROWSER||undefined,
+      args:['--enable-unsafe-webgpu','--disable-background-timer-throttling','--disable-renderer-backgrounding']});
+    const page = await browser.newPage({viewport:{width:1280,height:900},deviceScaleFactor:1,serviceWorkers:'block'});
+    await page.route(server.url+'/index.html',route=>route.fulfill({body:shell,contentType:'text/html; charset=utf-8'}));
+    await page.route(server.url+'/wasm/frame-core.wasm',route=>route.fulfill({body:wasm,contentType:'application/wasm'}));
+    await page.goto(server.url+'/index.html');
+    await ready(page);
+    const adapter = await page.evaluate(()=>{
+      const info = frameEngine.renderer.device.adapterInfo;
+      return {vendor:info.vendor,description:info.description,fallback:info.isFallbackAdapter,dpr:devicePixelRatio};
+    });
+    assert.ok(adapter.vendor && !adapter.fallback && !/swiftshader|llvmpipe|software/i.test(JSON.stringify(adapter)));
+    assert.equal(adapter.dpr,1);
+    return {adapter,close,
+      call:(name,args={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]),
+      drain:()=>page.evaluate(()=>window.testTrace.drain()),
+      bypass:()=>page.evaluate(()=>window.testTrace.bypass()),
+      skipPlanner:()=>page.evaluate(async()=>{
+        window.testTrace.skipPlanner = true;
+        try { await frameAI.call('scene.ungroup',{}); }
+        finally { window.testTrace.skipPlanner = false; }
+      })
+    };
+  } catch (error) { await close(); throw error; }
+}
