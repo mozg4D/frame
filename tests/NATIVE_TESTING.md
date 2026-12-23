@@ -352,6 +352,16 @@ the packaged Hub digest and both core IDs, then writes the result to
 `frame_call` independently of the pipe. It does not certify physical Windows
 input, all Hub tools or interactive WebView2.
 
+Run `node tests/document-timings.mjs` after the ungroup baseline on the same
+idle machine. This adds separate API round trips for reparenting B under P and
+grouping A with B. The test alternates original, accepted and current pairs
+in both orders, keeps the cold call separate and records ten samples per
+launch after two warmups. It checks stable per-build results, camera and
+hardware and compares current flat rows to the PWA contract. Review the
+`review` entries in `tests/results/unified-core/document-timings.json` using
+the same rule as the ungroup baseline. Resource counters cover the whole
+warm block including document setup and state checks.
+
 ## Reports, known failures, and CI
 
 Each comprehensive run writes isolated logs and `report.json` below
