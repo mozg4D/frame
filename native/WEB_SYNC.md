@@ -2,9 +2,22 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U1.2 portable ungroup targets
+
+**Continue with U1.3 on current remote main.** Add test-only probes for the live planner and both commit sites. Pair them with the existing repeated ungroup case and a deliberately bypassed call. Count one commit per successful transaction and zero for rejection or rollback. Keep broad manual acceptance on hold.
+
+[Implementation 07c74e6](https://github.com/mozg4D/frame/commit/07c74e6ba9d0e2f8e77bc39c925a41a7f1674a91) · [Release evidence](evidence/U1.2.json) · [Reproduction](../tests/NATIVE_TESTING.md#portable-ungroup-targets-u12) · Version `2026 23 dec 20:54`
+
+- [One portable list](src/core_sources.cmake) compiles [planUngroup](src/editor/ungroup.cpp) into desktop, CPU tests and speed WASM. It validates all targets, rejects cycles and keeps the outermost groups in authored order. The previous JS and selection-only C++ root filters are gone from this operation. Explicit IDs never replace the pre-edit selection. Omitted IDs use current selection.
+- The [browser adapter](../index.html) and [Windows adapter](src/scene/scene_hierarchy.cpp) project only the requested paths. The [versioned export](wasm/wasm_core_io_api.cpp) takes 24 bytes per distinct path node including output and scratch, with one planner call and no retained data. Desktop and WASM maps correspond to the packaged bytes. LTO inlines the planner into the export and retains its sort helpers. The full desktop editor library remains outside WASM.
+- Hosts still own child splices, frame application and history. Windows journals sibling changes once per affected parent, composes the child local with its group and restores selection order independently of dense storage. Web applies the plan in one pass. The browser history lock previously suppressed viewport selection restoration. Reading owners through the pose cache during restore could also preserve a dissolved group's offset in an identity child. The second Undo then returned X = 84.5 instead of 42.25 mm. The pair now checks both selection representations and three repeated edits with exact replay.
+- Verified the release build, standalone editor and both offline Players, WebGPU and DX12 at DPR 1 on RTX 2080 Ti, CPU suites, ABI matrix, syntax, HASH interop and route inventory. The live pair still has 153 commands per host and 125 schema differences. Top-level property differences fell from five to four. The separate Atomic inventory digest is unchanged. No new exceptions. UI input, live Hub routing, plugin execution, large-scene measurements, DPR 2 and full suites remain outside this check.
+- Relative to U0, WASM grew by 6,551 raw bytes, 2,171 gzip-9 bytes and 2,509 Brotli-11 bytes for the planner, its sort specialization and one export. EXE grew by 7,911 bytes including the exporter. The standalone editor grew by 3,784 bytes. In 30 timed implicit ungroup calls per host on fresh two-child scenes, median and p95 were 14.958 and 15.613 ms on web, 0.070 and 0.117 ms on desktop. U0 measured 14.934 and 15.746 ms, 0.087 and 0.184 ms respectively. These include local transport. The receipt includes the original baseline and worst sample. U1.4 still owes representative replay and resource measurements.
+- **Next observable mismatch for U2.** Inspect the direct result of `scene.ungroup` on a valid group. Web returns `objects` and Windows returns `message`. Native also lacks the browser's item restrictions on `ids`. Keep these pending alongside the shared document, transaction service and cross-save proof.
+
 ## U1.1 route inventory
 
-**Continue with U1.2 from current remote main.** Extract a small portable handler subset into one source list for desktop, CPU tests and WASM. Start with explicit group targeting. Keep the selection UI, platform services and device handles outside that subset. Preserve one document per host. Keep manual acceptance on hold.
+The U1.1 handoff identified explicit group targeting as the first portable operation.
 
 [Source pair 899b1d0](https://github.com/mozg4D/frame/tree/899b1d09956bcb9a48045552e1c64b92f313fa38) · [Inventory implementation f97e079](https://github.com/mozg4D/frame/commit/f97e0798bf798d8f25650586b012af72ab8656a0) · [Receipt](evidence/U1.1.json) · [Reproduction](../tests/NATIVE_TESTING.md#unified-core-route-inventory-u11)
 
@@ -18,7 +31,7 @@ Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptanc
 | Undo and Redo | [History](../index.html#L17376), [Curves](../index.html#L11547), [shortcuts](../index.html#L23902) | [API](src/editor/frame_ai_editing.cpp#L17), [direct shortcuts](src/app_frame/main.cpp#L6504), [direct events](src/app_frame/main.cpp#L8075) | Reconcile replay, evaluation and the API action set. Doc history remains independent. |
 | Batch | [JS coordinator](../index.html#L71628), including UI, metadata and GPU journals | [Bridge](src/editor/frame_ai_bridge.cpp#L1017) and [SceneStore staging](src/scene/scene_history.cpp#L105) | Share preflight, rollback and publication. Only the U0 eligibility declaration has shared ownership here. |
 
-**Next failing case.** `node tests/runtime-pair.mjs --ungroup-only` creates two children, places their parent at world X = 42.25 mm, selects an unrelated group, then passes the parent's hash to `scene.ungroup`. The browser preserved order and matrices, selected the lifted children, restored the original state in one Undo and replayed it in one Redo. Windows rejected the undeclared `ids` and left the inspected state unchanged. The strict assertion fails on the current EXE. Keep this test through U2.
+**Original failing case.** `node tests/runtime-pair.mjs --ungroup-only` creates two children, places their parent at world X = 42.25 mm, selects an unrelated group, then passes the parent's hash to `scene.ungroup`. The browser preserved order and matrices, selected the lifted children, restored the original state in one Undo and replayed it in one Redo. Windows rejected the undeclared `ids` and left the inspected state unchanged. U1.2 fixed this case. Keep the test through U2.
 
 ### Scope and evidence
 
