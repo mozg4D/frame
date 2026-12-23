@@ -11,5 +11,7 @@ set "CMAKE=native\.toolchain\cmake\bin\cmake.exe"
   -DCMAKE_C_COMPILER=cl.exe -DCMAKE_CXX_COMPILER=cl.exe || exit /b 1
 "%CMAKE%" --build "%BDIR%" --target frame_native --parallel 10 || exit /b 1
 node tests\runtime-pair.mjs --binary="%BDIR%\frame_native.exe" || exit /b 1
+node tools\standalone-editor.mjs || exit /b 1
+node tests\standalone-editor.mjs --binary="%BDIR%\frame_native.exe" || exit /b 1
 copy /Y "%BDIR%\frame_native.exe" Frame.exe >nul || exit /b 1
 echo [OK] Frame.exe and wasm/frame-core.wasm verified together

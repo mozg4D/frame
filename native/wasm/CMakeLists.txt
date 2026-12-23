@@ -103,6 +103,7 @@ endfunction()
 set(GEOM_EXPORTS
     _frame_wasm_abi_version
     _frame_wasm_core_source_id
+    _frame_wasm_atomic_commands
     _frame_wasm_alloc
     _frame_wasm_free
     _frame_wasm_last_error_ptr

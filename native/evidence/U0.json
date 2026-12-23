@@ -1,0 +1,227 @@
+{
+  "stage": "U0",
+  "baselineCommit": "1184a4df151b380678236dac2a70bd1ebdb99c2e",
+  "coreSourceId": "329e294e041a60d5101d6ecc47c2bcabfc5571e7dea52c7d537d804261136beb",
+  "version": "2026 22 dec 23:45",
+  "platform": "Windows, GeForce RTX 2080 Ti, hardware WebGPU and DX12, DPR 1",
+  "fixtures": {
+    "priorTransforms": [
+      0,
+      99,
+      100,
+      101
+    ],
+    "baselineNativeFailures": {
+      "rollback": [
+        100,
+        101
+      ],
+      "undo": [
+        99,
+        100,
+        101
+      ]
+    },
+    "afterNativeFailures": 0,
+    "afterBrowserFailures": 0,
+    "interruptions": [
+      "injected allocation error",
+      "one-step history budget",
+      "session cancellation after an awaited command"
+    ]
+  },
+  "passed": {
+    "AtomicHistory": 673,
+    "AxisTravelBeltStockAndSurfaces": 35,
+    "syntax": 16,
+    "webSyncContract": true,
+    "releasePair": true,
+    "embeddedExporter": true,
+    "standaloneEditor": true,
+    "standaloneEditorPlayer": true,
+    "nativePlayer": true,
+    "externalRequests": 0
+  },
+  "excluded": [
+    "full suite",
+    "DPR 2",
+    "non-Atomic plugins",
+    "OS memory exhaustion",
+    "large project qualification"
+  ],
+  "workload": "Two atomic world-X changes on one group. Timed around the API request from Node. Undo outside timing, 5 warm-ups and 22 samples. Development machine under concurrent build load.",
+  "timings": {
+    "EXE-before": {
+      "medianMs": 0.525,
+      "p95Ms": 0.64,
+      "observations": [
+        0.53,
+        0.518,
+        0.628,
+        0.525,
+        0.52,
+        0.516,
+        0.512,
+        0.552,
+        0.517,
+        0.506,
+        0.508,
+        0.999,
+        0.64,
+        0.576,
+        0.626,
+        0.525,
+        0.534,
+        0.547,
+        0.521,
+        0.559,
+        0.513,
+        0.5
+      ]
+    },
+    "EXE-after": {
+      "medianMs": 0.532,
+      "p95Ms": 0.847,
+      "observations": [
+        0.732,
+        0.847,
+        0.584,
+        0.614,
+        0.677,
+        0.587,
+        0.521,
+        0.514,
+        0.58,
+        0.521,
+        0.554,
+        0.528,
+        0.529,
+        0.51,
+        0.499,
+        0.534,
+        0.532,
+        0.526,
+        0.532,
+        0.504,
+        0.514,
+        1.53
+      ]
+    },
+    "PWA-before": {
+      "medianMs": 30.8815,
+      "p95Ms": 32.309,
+      "observations": [
+        27.266,
+        31.219,
+        30.857,
+        30.825,
+        31.503,
+        29.29,
+        33.555,
+        29.901,
+        30.658,
+        29.61,
+        32.181,
+        30.401,
+        31.034,
+        30.318,
+        29.8,
+        31.205,
+        30.906,
+        31.659,
+        31.071,
+        32.309,
+        29.935,
+        31.761
+      ]
+    },
+    "PWA-after": {
+      "medianMs": 30.7785,
+      "p95Ms": 32.518,
+      "observations": [
+        31.941,
+        28.151,
+        31.487,
+        32.002,
+        29.729,
+        31.333,
+        31.645,
+        29.245,
+        31.75,
+        30.016,
+        30.117,
+        32.518,
+        32.398,
+        28.591,
+        30.461,
+        30.151,
+        30.676,
+        32.079,
+        29.361,
+        30.804,
+        30.753,
+        39.895
+      ]
+    }
+  },
+  "baseline": {
+    "index.html": {
+      "sha256": "3f642cbc56dab5350154cbd78b4a00dcc480ce7191bd944ebe6051cf642d3bdc",
+      "bytes": 4073244,
+      "gzip9": 1053278
+    },
+    "frame-sw.js": {
+      "sha256": "9af40a7917bcc003d442767f7aa48dbfd9e5767986bef4961c1f7a0fb6e0fb26",
+      "bytes": 6106,
+      "gzip9": 2274
+    },
+    "wasm/frame-core.wasm": {
+      "sha256": "89340ebf53979356f4d59cc34a90c1de0110d03ec9d1f79a09a8716589024225",
+      "bytes": 5288039,
+      "gzip9": 1876765,
+      "br11": 1332607,
+      "api": 207
+    },
+    "Frame.exe": {
+      "sha256": "afcd8a90462d53f9d00509bbcfbb94b74820eac17cf47a76bc3dfce320759aa9",
+      "bytes": 23310504,
+      "gzip9": 16672402
+    }
+  },
+  "artifacts": {
+    "index.html": {
+      "sha256": "888678ee3d5700339f9541c70a66423e8bae42170f65a80322cbd195783ae9cd",
+      "bytes": 4076246,
+      "gzip9": 1054190
+    },
+    "frame-sw.js": {
+      "sha256": "3650484a89a11a6be1c05e3070cd72bf9690782a3cf583e85a31c3e4339c1dcc",
+      "bytes": 6106,
+      "gzip9": 2275
+    },
+    "wasm/frame-core.wasm": {
+      "sha256": "ee6ba9bab65c24102efa831e7c40829b2198eaf31a08074a7a66de06b88f7ae6",
+      "bytes": 5354790,
+      "gzip9": 1877650,
+      "br11": 1333878,
+      "api": 208
+    },
+    "Frame.exe": {
+      "sha256": "8dedf11b9a4fc6710b25f72a7bf1d9763355edab1e20ac1b34d52f05138ea7e7",
+      "bytes": 23462889,
+      "gzip9": 16739909
+    },
+    "Frame.html": {
+      "sha256": "868983a7961cc21d615bfb79d79b43f6606254a6d75af754b243204ba4f33fb3",
+      "bytes": 8824154,
+      "gzip9": 6645863
+    }
+  },
+  "baselineSameToolchain": {
+    "sha256": "e9a102dab1bae5b642450e5bdd1d1485f5053b4e35b80add099af3316189a4d1",
+    "bytes": 5353865,
+    "gzip9": 1877289,
+    "br11": 1333666,
+    "api": 207
+  }
+}

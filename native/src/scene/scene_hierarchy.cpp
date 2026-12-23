@@ -1218,6 +1218,10 @@ bool SceneStore::deleteEntitiesWithUndo(std::span<const EntityId> ids, bool dele
     const u64 minEntryBytes = compactCount * sizeof(CompactMeshDeleteRecord) +
                               fullCount * sizeof(HistoryOp) +
                               (compactCount > 0u ? sizeof(HistoryOp) : 0ull);
+    if (atomic_.active && minEntryBytes > atomic_.limit - std::min(atomic_.limit, historyBytes())) {
+        atomic_.failed = true;
+        return false;
+    }
     if (minEntryBytes > kMaxHistoryBytes) {
         if (!targetParams_.empty()) {
             std::vector<u8> frozenSlot(n, 0u);

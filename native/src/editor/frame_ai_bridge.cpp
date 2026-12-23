@@ -1,6 +1,7 @@
 #include "editor/frame_ai_bridge.hpp"
 
 #include "core/job_system.hpp"
+#include "core/atomic_commands.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -1001,27 +1002,28 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
                 if (!tn) tn = listArr.aVal[i].find("name");
                 if (tn && tn->kind == JsonVal::Kind::String) {
                     const std::string& nm = tn->sVal;
-                    if (nm == "scene.new" || nm == "scene.open" || nm == "edit.history") {
+                    if (!allowsAtomicCommand(nm)) {
                         return "{\"ok\":false,\"message\":" + jsonEscape("Command is not allowed inside an atomic batch: " + nm) + ",\"results\":[]}";
                     }
                 }
             }
         }
-        SceneStore::AtomicBatchToken atomicTok{};
-        if (atomic) atomicTok = scene.beginAtomicBatch();
-
         bool allOk = true;
         int failedIndex = -1;
         std::vector<CommandResult> prevResults;
         prevResults.reserve(listArr.aVal.size());
         JobSystem batchJobs(1);
         std::ostringstream oss;
+        if (atomic && !scene.beginAtomicBatch(listArr.aVal.size())) {
+            return R"({"ok":false,"atomic":true,"rolledBack":false,"completed":0,"message":"Cannot reserve atomic history","results":[]})";
+        }
         oss << "{\"results\":[";
         for (size_t i = 0; i < listArr.aVal.size(); ++i) {
             if (i > 0) oss << ",";
             const auto& c = listArr.aVal[i];
             CommandResult r = invokeToolFromJson(c, bus, scene, &prevResults, &aliases);
             scene.evaluateHierarchy(batchJobs);
+            if (atomic && scene.atomicBatchFailed()) r = {false, "Atomic history budget exceeded"};
             if (!r.ok) {
                 allOk = false;
                 if (failedIndex < 0) failedIndex = static_cast<int>(i);
@@ -1034,13 +1036,14 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
         for (const auto& r : prevResults) if (r.ok) ++completedCount;
         bool rolledBack = false;
         if (atomic) {
+            if (allOk && !scene.commitAtomicBatch()) {
+                allOk = false;
+                failedIndex = static_cast<int>(prevResults.size()) - 1;
+            }
             if (!allOk) {
-                scene.rollbackAtomicBatch(atomicTok);
+                rolledBack = scene.rollbackAtomicBatch();
                 scene.evaluateHierarchy(batchJobs);
-                rolledBack = true;
-                completedCount = 0u;
-            } else {
-                scene.commitAtomicBatch(atomicTok, "Atomic Batch");
+                if (rolledBack) completedCount = 0u;
             }
         }
         oss << "],\"ok\":" << (allOk ? "true" : "false")
@@ -1048,6 +1051,9 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
         if (atomic) {
             oss << ",\"atomic\":true,\"rolledBack\":" << (rolledBack ? "true" : "false");
             if (failedIndex >= 0) oss << ",\"failedIndex\":" << failedIndex;
+            if (!allOk && !rolledBack) oss << R"(,"message":"Atomic rollback incomplete")";
+            else if (!allOk && !prevResults.empty() && prevResults.back().ok)
+                oss << R"(,"message":"Cannot reserve atomic history for commit")";
         }
         oss << "}";
         return oss.str();

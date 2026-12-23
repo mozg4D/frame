@@ -9,6 +9,7 @@ using namespace store_detail;
 // =============================================================================
 
 void SceneStore::clearHistory() {
+    if (atomic_.active) { atomic_.failed = true; return; }
     const bool hadEntries = !undoStack_.empty() || !redoStack_.empty();
     for (const auto& entry : undoStack_) adjustHistoryTextureLeases(entry, false);
     for (const auto& entry : redoStack_) adjustHistoryTextureLeases(entry, false);
@@ -17,7 +18,6 @@ void SceneStore::clearHistory() {
     std::vector<HistoryTextureRef>{}.swap(historyTextureRefs_);
     historyBytes_ = 0;
     historyTextureBytes_ = 0;
-    historyTransformActions_ = 0;
     if (hadEntries) ++historyEvictionRevision_;
 }
 
@@ -49,6 +49,16 @@ void SceneStore::commitTransformDelta(TransformDeltaEntry&& entry) {
 void SceneStore::commitHistory(HistoryEntry&& entry) {
     if (entry.ops.empty()) return;
     prepareHistoryTextureLeases(entry);
+    if (atomic_.active) {
+        // A producer may record several inverses per command. Keep even the
+        // first over-budget inverse until the dispatcher rolls the command back.
+        adjustHistoryTextureLeases(entry, true);
+        historyBytes_ += entry.approxBytes();
+        atomic_.entries.push_back(std::move(entry));
+        refreshHistoryTextureBytes();
+        enforceHistoryBudget();
+        return;
+    }
     if (entry.approxBytes() > kMaxHistoryBytes) {
         // The edit itself has already succeeded. An unrecordable edit is a
         // history barrier, never permission to exceed the hard memory cap or
@@ -60,29 +70,30 @@ void SceneStore::commitHistory(HistoryEntry&& entry) {
     // A branch may still need an image referenced by the discarded Redo
     // records. Publish the new lease before releasing the old one.
     adjustHistoryTextureLeases(entry, true);
+    publishHistory(std::move(entry));
+}
+
+void SceneStore::publishHistory(HistoryEntry&& entry) {
     const bool hadRedo = !redoStack_.empty();
     for (const auto& e : redoStack_) {
         historyBytes_ -= std::min(historyBytes_, e.approxBytes());
-        historyTransformActions_ -= e.isTransformOnly() ? 1u : 0u;
         adjustHistoryTextureLeases(e, false);
     }
     std::vector<HistoryEntry>{}.swap(redoStack_);
     if (hadRedo) ++historyEvictionRevision_;
     historyBytes_ += entry.approxBytes();
-    historyTransformActions_ += entry.isTransformOnly() ? 1u : 0u;
     undoStack_.push_back(std::move(entry));
     refreshHistoryTextureBytes();
     enforceHistoryBudget();
 }
 
 void SceneStore::coalesceUndoEntriesSince(u32 startDepth, std::string label) {
-    if (undoStack_.size() <= static_cast<size_t>(startDepth) + 1u) return;
+    if (atomic_.active || undoStack_.size() <= static_cast<size_t>(startDepth) + 1u) return;
     HistoryEntry combined{};
     combined.label = std::move(label);
     for (size_t i = startDepth; i < undoStack_.size(); ++i) {
         auto& e = undoStack_[i];
         historyBytes_ -= std::min(historyBytes_, e.approxBytes());
-        historyTransformActions_ -= e.isTransformOnly() ? 1u : 0u;
         adjustHistoryTextureLeases(e, false);
         for (auto& op : e.ops) combined.ops.push_back(std::move(op));
     }
@@ -91,59 +102,106 @@ void SceneStore::coalesceUndoEntriesSince(u32 startDepth, std::string label) {
     if (!combined.ops.empty()) commitHistory(std::move(combined));
 }
 
-SceneStore::AtomicBatchToken SceneStore::beginAtomicBatch() {
-    AtomicBatchToken tok{};
-    tok.startDepth = static_cast<u32>(undoStack_.size());
-    tok.savedRedo  = std::move(redoStack_);
-    redoStack_.clear();
-    tok.active     = true;
-    return tok;
+bool SceneStore::beginAtomicBatch(size_t calls, u64 byteLimit) {
+    if (atomic_.active || historyReplay_) return false;
+    const auto limit = std::min(byteLimit, kMaxHistoryBytes);
+    const auto used = historyBytes();
+    if (used > limit || calls > (limit - used) / sizeof(HistoryEntry)) return false;
+    AtomicBatch batch;
+    batch.limit = limit;
+#if defined(__cpp_exceptions)
+    try {
+#endif
+        const auto selected = selectedEntities();
+        if (selected.size() > (limit - used - calls * sizeof(HistoryEntry)) / sizeof(Guid128)) return false;
+        batch.selection.reserve(selected.size());
+        for (const auto id : selected) batch.selection.push_back(guids_[handles_.toDense(id)]);
+        if (isAlive(primarySelected_)) batch.primary = guids_[handles_.toDense(primarySelected_)];
+        batch.entries.reserve(calls);
+#if defined(__cpp_exceptions)
+    } catch (const std::bad_alloc&) { return false; }
+#endif
+    batch.active = true;
+    atomic_ = std::move(batch);
+    return true;
 }
 
-void SceneStore::commitAtomicBatch(AtomicBatchToken& token, std::string label) {
-    if (!token.active) return;
-    token.active = false;
-    if (undoStack_.size() > static_cast<size_t>(token.startDepth)) {
-        // Release texture leases held by the superseded Redo stack.
-        for (const auto& e : token.savedRedo) {
-            historyBytes_ -= std::min(historyBytes_, e.approxBytes());
-            historyTransformActions_ -= e.isTransformOnly() ? 1u : 0u;
-            adjustHistoryTextureLeases(e, false);
+bool SceneStore::commitAtomicBatch() {
+    if (!atomic_.active || atomic_.failed) return false;
+    auto& entries = atomic_.entries;
+    if (entries.empty()) { atomic_ = {}; return true; }
+
+    HistoryEntry combined;
+    combined.label = "Atomic Batch";
+    size_t ops = 0, leases = 0;
+    u64 stagedBytes = 0;
+    for (const auto& entry : entries) {
+        ops += entry.ops.size();
+        leases += entry.textureLeases.size();
+        stagedBytes += entry.approxBytes();
+    }
+    // Reserve all merge scratch before moving any inverse. A single entry
+    // transfers its vectors directly. The old Redo branch is still live.
+    const u64 scratch = entries.size() == 1 ? 0 : ops * sizeof(HistoryOp) + leases * sizeof(Guid128);
+    const auto used = historyBytes();
+    const auto slots = undoStack_.capacity();
+    const auto extra = slots == undoStack_.size() ? std::max<size_t>(1, slots / 2) : 0;
+    if (used > atomic_.limit || scratch + extra * sizeof(HistoryEntry) > atomic_.limit - used) return false;
+#if defined(__cpp_exceptions)
+    try {
+#endif
+        if (extra) undoStack_.reserve(slots + extra);
+        if (entries.size() > 1) {
+            combined.ops.reserve(ops);
+            combined.textureLeases.reserve(leases);
         }
-        if (!token.savedRedo.empty()) ++historyEvictionRevision_;
-        token.savedRedo.clear();
-        coalesceUndoEntriesSince(token.startDepth, std::move(label));
-        refreshHistoryTextureBytes();
-        enforceHistoryBudget();
+#if defined(__cpp_exceptions)
+    } catch (const std::bad_alloc&) { return false; }
+#endif
+    if (entries.size() == 1) {
+        combined.ops = std::move(entries.front().ops);
+        combined.textureLeases = std::move(entries.front().textureLeases);
     } else {
-        // No undoable mutations occurred: preserve preexisting Redo stack untouched.
-        redoStack_ = std::move(token.savedRedo);
-        token.savedRedo.clear();
+        for (auto& entry : entries) {
+            for (auto& op : entry.ops) combined.ops.push_back(std::move(op));
+            combined.textureLeases.insert(combined.textureLeases.end(), entry.textureLeases.begin(), entry.textureLeases.end());
+        }
+        // Transfer every lease (including repeated owners) with its reference
+        // count. No image can be freed between staging and publication.
     }
+    historyBytes_ -= stagedBytes;
+    atomic_ = {};
+    publishHistory(std::move(combined));
+    return true;
 }
 
-void SceneStore::rollbackAtomicBatch(AtomicBatchToken& token) {
-    if (!token.active) return;
-    token.active = false;
-    suppressHistoryReplayNotice_ = true;
-    while (undoStack_.size() > static_cast<size_t>(token.startDepth)) {
-        if (!undo()) break;
+bool SceneStore::rollbackAtomicBatch() {
+    if (!atomic_.active) return false;
+    bool restored = true;
+    for (auto it = atomic_.entries.rbegin(); it != atomic_.entries.rend(); ++it)
+        if (!replayUndo(*it)) restored = false;
+    std::vector<EntityId> selected;
+    selected.reserve(atomic_.selection.size());
+    for (const auto guid : atomic_.selection) {
+        const auto id = findByGuid(guid);
+        if (id.isValid()) selected.push_back(id);
+        else restored = false;
     }
-    suppressHistoryReplayNotice_ = false;
-    // Discard temporary entries rolled onto redoStack_ by the rollback undos.
-    for (const auto& e : redoStack_) {
-        historyBytes_ -= std::min(historyBytes_, e.approxBytes());
-        historyTransformActions_ -= e.isTransformOnly() ? 1u : 0u;
-        adjustHistoryTextureLeases(e, false);
+    setSelectionWithPrimary(selected, findByGuid(atomic_.primary));
+    for (const auto& entry : atomic_.entries) {
+        historyBytes_ -= entry.approxBytes();
+        adjustHistoryTextureLeases(entry, false);
     }
-    redoStack_.clear();
-    redoStack_ = std::move(token.savedRedo);
-    token.savedRedo.clear();
+    atomic_ = {};
     refreshHistoryTextureBytes();
-    enforceHistoryBudget();
+    return restored;
 }
 
 void SceneStore::enforceHistoryBudget() {
+    if (atomic_.active) {
+        if (historyBytes() > atomic_.limit) atomic_.failed = true;
+        return;
+    }
     // Include unused stack capacity and both branches. Prefer releasing empty
     // slots before discarding another chronological action.
     if (historyBytes() > kMaxHistoryBytes) {
@@ -151,34 +209,23 @@ void SceneStore::enforceHistoryBudget() {
         redoStack_.shrink_to_fit();
         historyTextureRefs_.shrink_to_fit();
     }
-    while (historyBytes() > kMaxHistoryBytes || historyTransformActions_ > kMaxHistoryTransformActions) {
-        const bool bytesExceeded = historyBytes() > kMaxHistoryBytes;
+    while (historyBytes() > kMaxHistoryBytes) {
         auto* stack = !undoStack_.empty() ? &undoStack_ : &redoStack_;
-        if (stack->empty()) {
-            clearHistory();
-            break;
-        }
-        size_t evictIdx = 0;
-        if (!bytesExceeded && historyTransformActions_ > kMaxHistoryTransformActions) {
-            // Only transform-action cap exceeded: evict the oldest transform-only entry,
-            // preserving earlier non-transform (create/delete/topology) history!
-            bool found = false;
-            for (size_t i = 0; i < undoStack_.size(); ++i) {
-                if (undoStack_[i].isTransformOnly()) { stack = &undoStack_; evictIdx = i; found = true; break; }
-            }
-            if (!found) {
-                for (size_t i = 0; i < redoStack_.size(); ++i) {
-                    if (redoStack_[i].isTransformOnly()) { stack = &redoStack_; evictIdx = i; found = true; break; }
-                }
-            }
-            if (!found) { historyTransformActions_ = 0u; break; }
-        }
-        const auto& victim = (*stack)[evictIdx];
-        historyBytes_ -= std::min(historyBytes_, victim.approxBytes());
-        historyTransformActions_ -= victim.isTransformOnly() ? 1u : 0u;
-        adjustHistoryTextureLeases(victim, false);
-        stack->erase(stack->begin() + static_cast<ptrdiff_t>(evictIdx));
+        if (stack->empty()) { clearHistory(); break; }
+        // Free a prefix in one move. A large edit can supersede thousands
+        // of small operations. Leave a little room for subsequent edits.
+        size_t n = 0;
+        const auto target = kMaxHistoryBytes - kMaxHistoryBytes / 128;
+        do {
+            const auto& victim = (*stack)[n++];
+            historyBytes_ -= std::min(historyBytes_, victim.approxBytes());
+            adjustHistoryTextureLeases(victim, false);
+            if (!victim.textureLeases.empty()) refreshHistoryTextureBytes();
+        } while (n < stack->size() && historyBytes() > target &&
+                 (historyBytes() > kMaxHistoryBytes || n + 1 < stack->size()));
+        stack->erase(stack->begin(), stack->begin() + static_cast<ptrdiff_t>(n));
         if (stack->empty()) std::vector<HistoryEntry>{}.swap(*stack);
+        else if (historyBytes() > kMaxHistoryBytes) stack->shrink_to_fit();
         refreshHistoryTextureBytes();
         ++historyEvictionRevision_;
     }
@@ -224,6 +271,7 @@ void SceneStore::collectReferencedMeshSlots(u32 slotCount, std::vector<u8>& outR
     };
     markStack(undoStack_);
     markStack(redoStack_);
+    markStack(atomic_.entries);
 }
 
 bool SceneStore::isMeshSlotReferencedInHistory(u32 meshIdx, Guid128 ignoreSameEntityGuid) const {
@@ -262,7 +310,7 @@ bool SceneStore::isMeshSlotReferencedInHistory(u32 meshIdx, Guid128 ignoreSameEn
         }
         return false;
     };
-    return scanStack(undoStack_) || scanStack(redoStack_);
+    return scanStack(undoStack_) || scanStack(redoStack_) || scanStack(atomic_.entries);
 }
 
 u32 SceneStore::reclaimUnreferencedMeshes(std::vector<CanonicalMesh>& meshes, std::vector<u32>* outFreeSlots) const {
@@ -295,13 +343,14 @@ u32 SceneStore::reclaimUnreferencedMeshes(std::vector<CanonicalMesh>& meshes, st
     return reclaimed;
 }
 
-void SceneStore::applyHistoryOp(const HistoryOp& op, bool isUndo) {
+bool SceneStore::applyHistoryOp(const HistoryOp& op, bool isUndo) {
+    bool ok = true;
     std::visit([&](const auto& item) {
         using T = std::decay_t<decltype(item)>;
         if constexpr (std::is_same_v<T, TransformDeltaEntry>) {
             for (const auto& ti : item.items) {
                 EntityId target = isAlive(ti.id) ? ti.id : (ti.guid.isValid() ? findByGuid(ti.guid) : EntityId::invalid());
-                if (!target.isValid()) continue;
+                if (!target.isValid()) { ok = false; continue; }
                 if (ti.affectsPivot) setLocalPivot(target, isUndo ? ti.beforePivot : ti.afterPivot);
                 else                 setLocalTransform(target, isUndo ? ti.beforeLocal : ti.afterLocal);
             }
@@ -318,6 +367,7 @@ void SceneStore::applyHistoryOp(const HistoryOp& op, bool isUndo) {
             if (isUndo) {
                 EntityId restored = findByGuid(item.snap.guid);
                 if (!restored.isValid()) restored = restoreEntitySnapshot(item.snap);
+                if (!restored.isValid()) ok = false;
                 if (restored.isValid()) {
                     const u32 rSlot = handles_.toDense(restored);
                     for (size_t childIndex = 0; childIndex < item.detachedChildren.size(); ++childIndex) {
@@ -348,6 +398,7 @@ void SceneStore::applyHistoryOp(const HistoryOp& op, bool isUndo) {
         } else if constexpr (std::is_same_v<T, HistoryBatchDeleteOp>) {
             if (isUndo) {
                 restoreCompactMeshBatch(item.records);
+                if (atomic_.active) for (const auto& rec : item.records) if (!findByGuid(rec.guid).isValid()) ok = false;
             } else {
                 std::vector<EntityId> toKill;
                 toKill.reserve(item.records.size());
@@ -359,9 +410,10 @@ void SceneStore::applyHistoryOp(const HistoryOp& op, bool isUndo) {
             }
         } else if constexpr (std::is_same_v<T, HistoryReparentOp>) {
             EntityId id = findByGuid(item.entityGuid);
-            if (!id.isValid()) return;
+            if (!id.isValid()) { ok = false; return; }
             const Guid128 targetPGuid = isUndo ? item.beforeParentGuid : item.afterParentGuid;
             EntityId pId = targetPGuid.isValid() ? findByGuid(targetPGuid) : EntityId::invalid();
+            if (targetPGuid.isValid() && !pId.isValid()) ok = false;
             const u32 slot = handles_.toDense(id);
             parentSlots_[slot]     = pId.isValid() ? handles_.toDense(pId) : kInvalidU32;
             localTransforms_[slot] = isUndo ? item.beforeLocal : item.afterLocal;
@@ -372,7 +424,7 @@ void SceneStore::applyHistoryOp(const HistoryOp& op, bool isUndo) {
             ++transformRevision_;
         } else if constexpr (std::is_same_v<T, HistoryEntityMetaOp>) {
             EntityId id = findByGuid(item.entityGuid);
-            if (!id.isValid()) return;
+            if (!id.isValid()) { ok = false; return; }
             switch (item.field) {
             case EntityMetaField::Name:
                 if (const auto* p = std::get_if<MetaBeforeAfter<std::string>>(&item.payload)) setName(id, isUndo ? p->before : p->after);
@@ -451,7 +503,7 @@ void SceneStore::applyHistoryOp(const HistoryOp& op, bool isUndo) {
                         materialGuidMap_.erase(materials_.back().uid);
                         materials_.pop_back();
                         ++materialRevision_;
-                    }
+                    } else ok = false;
                 } else {
                     if (findMaterialByGuid(item.afterMat.uid) == kInvalidU32) {
                         addMaterial(item.afterMat);
@@ -461,20 +513,32 @@ void SceneStore::applyHistoryOp(const HistoryOp& op, bool isUndo) {
                 updateMaterial(item.materialIndex, isUndo ? item.beforeMat : item.afterMat);
             }
         } else if constexpr (std::is_same_v<T, HistoryCustomOp>) {
-            if (isUndo) { if (item.undoFn) item.undoFn(); }
+            if (isUndo) { if (item.undoFn) item.undoFn(); else ok = false; }
             else        { if (item.redoFn) item.redoFn(); }
             if (!item.textureLeases.empty()) {
                 for (auto& material : materials_) resolveMaterialTextureGuids(material);
             }
         }
     }, op);
+    return ok;
 }
 
 bool SceneStore::undo() {
-    if (undoStack_.empty()) return false;
+    if (atomic_.active || undoStack_.empty()) return false;
     HistoryEntry entry = std::move(undoStack_.back());
     undoStack_.pop_back();
     if (undoStack_.empty()) std::vector<HistoryEntry>{}.swap(undoStack_);
+    replayUndo(entry);
+    redoStack_.push_back(std::move(entry));
+    refreshHistoryTextureBytes();
+    enforceHistoryBudget();
+    lastHistoryReplayAction_ = "undo";
+    ++historyReplayRevision_;
+    return true;
+}
+
+bool SceneStore::replayUndo(const HistoryEntry& entry) {
+    bool restored = true;
     // Preserve navigated Camera world frames across non-authored-camera hierarchy/reparent/object-copy Undo
     // (AGENTS.md:57,58: navigated cameras keep their frames; newly restored copied cameras keep authored placement)
     std::vector<std::pair<Guid128, Mat4d>> preservedNavCamWorlds;
@@ -505,12 +569,13 @@ bool SceneStore::undo() {
             if (const auto* createOp = std::get_if<HistoryEntityCreateOp>(&(*it))) {
                 const EntityId id = findByGuid(createOp->snap.guid);
                 if (id.isValid()) pendingDestroy.push_back(id);
+                else restored = false;
             } else {
                 if (!pendingDestroy.empty()) {
                     destroyEntitiesBatch(pendingDestroy);
                     pendingDestroy.clear();
                 }
-                applyHistoryOp(*it, true);
+                if (!applyHistoryOp(*it, true)) restored = false;
             }
         }
         if (!pendingDestroy.empty()) destroyEntitiesBatch(pendingDestroy);
@@ -528,18 +593,11 @@ bool SceneStore::undo() {
     if (animation_.hasTracks()) {
         animation_.evaluateIntoScene(*this, animation_.timeline().currentFrame);
     }
-    redoStack_.push_back(std::move(entry));
-    refreshHistoryTextureBytes();
-    enforceHistoryBudget();
-    if (!suppressHistoryReplayNotice_) {
-        lastHistoryReplayAction_ = "undo";
-        ++historyReplayRevision_;
-    }
-    return true;
+    return restored;
 }
 
 bool SceneStore::redo() {
-    if (redoStack_.empty()) return false;
+    if (atomic_.active || redoStack_.empty()) return false;
     HistoryEntry entry = std::move(redoStack_.back());
     redoStack_.pop_back();
     if (redoStack_.empty()) std::vector<HistoryEntry>{}.swap(redoStack_);
@@ -596,10 +654,8 @@ bool SceneStore::redo() {
     undoStack_.push_back(std::move(entry));
     refreshHistoryTextureBytes();
     enforceHistoryBudget();
-    if (!suppressHistoryReplayNotice_) {
-        lastHistoryReplayAction_ = "redo";
-        ++historyReplayRevision_;
-    }
+    lastHistoryReplayAction_ = "redo";
+    ++historyReplayRevision_;
     return true;
 }
 

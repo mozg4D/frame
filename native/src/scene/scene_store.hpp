@@ -573,9 +573,8 @@ using HistoryOp = std::variant<
 struct HistoryEntry {
     std::string            label;
     std::vector<HistoryOp> ops;
-    std::vector<Guid128>   textureLeases; // Filled on admission, deduplicated across this entry.
+    std::vector<Guid128>   textureLeases; // One reference per distinct image per contributing command.
     u64 approxBytes() const;
-    bool isTransformOnly() const;
 };
 
 u64 canonicalMeshHeapBytes(const CanonicalMesh& mesh);
@@ -1048,17 +1047,13 @@ public:
     u64  historyEvictionRevision() const { return historyEvictionRevision_; }
 
     // Unified Chronological Undo/Redo (256 MiB RAM cap)
-    struct AtomicBatchToken {
-        u32                       startDepth = 0u;
-        std::vector<HistoryEntry> savedRedo;
-        bool                      active     = false;
-    };
     void commitTransformDelta(TransformDeltaEntry&& entry);
     void commitHistory(HistoryEntry&& entry);
     void coalesceUndoEntriesSince(u32 startDepth, std::string label);
-    AtomicBatchToken beginAtomicBatch();
-    void commitAtomicBatch(AtomicBatchToken& token, std::string label = "Atomic Batch");
-    void rollbackAtomicBatch(AtomicBatchToken& token);
+    bool beginAtomicBatch(size_t calls, u64 byteLimit = kMaxHistoryBytes);
+    bool atomicBatchFailed() const { return atomic_.failed; }
+    bool commitAtomicBatch();
+    bool rollbackAtomicBatch();
     bool undo();
     bool redo();
     void clearHistory();
@@ -1067,7 +1062,9 @@ public:
     u32  undoDepth() const { return static_cast<u32>(undoStack_.size()); }
     u32  redoDepth() const { return static_cast<u32>(redoStack_.size()); }
     u64  historyBytes() const {
-        return historyBytes_ + historyTextureBytes_ + historyTextureRefs_.capacity() * sizeof(HistoryTextureRef) +
+        return historyBytes_ + atomic_.selection.capacity() * sizeof(Guid128) +
+                               (atomic_.entries.capacity() - atomic_.entries.size()) * sizeof(HistoryEntry) +
+                               historyTextureBytes_ + historyTextureRefs_.capacity() * sizeof(HistoryTextureRef) +
                                ((undoStack_.capacity() - undoStack_.size()) +
                                 (redoStack_.capacity() - redoStack_.size())) * sizeof(HistoryEntry);
     }
@@ -1194,7 +1191,9 @@ private:
     void packGpuSlot(u32 denseSlot, GpuInstanceData& dst) const;
     void packOccurrence(const EvaluatedOccurrence& occ, GpuInstanceData& dst) const;
     void applyConvertedSnapInPlace(EntityId target, const EntitySnapshot& snap);
-    void applyHistoryOp(const HistoryOp& op, bool isUndo);
+    void publishHistory(HistoryEntry&& entry);
+    bool replayUndo(const HistoryEntry& entry);
+    bool applyHistoryOp(const HistoryOp& op, bool isUndo);
     void enforceHistoryBudget();
     void prepareHistoryTextureLeases(HistoryEntry& entry) const;
     void adjustHistoryTextureLeases(const HistoryEntry& entry, bool retain);
@@ -1401,14 +1400,19 @@ private:
     };
     std::vector<HistoryTextureRef> historyTextureRefs_;
     u64 historyTextureBytes_ = 0;
-    u32 historyTransformActions_ = 0;
+    struct AtomicBatch {
+        std::vector<HistoryEntry> entries;
+        std::vector<Guid128> selection;
+        Guid128 primary{};
+        u64 limit = 0;
+        bool active = false;
+        bool failed = false;
+    } atomic_;
     u64 historyEvictionRevision_ = 1;
     u64 historyReplayRevision_   = 0;
     std::string lastHistoryReplayAction_;
-    bool suppressHistoryReplayNotice_ = false;
     bool historyReplay_ = false;
     static constexpr u64 kMaxHistoryBytes = 256ull * 1024ull * 1024ull;
-    static constexpr u32 kMaxHistoryTransformActions = 100u;
 };
 
 } // namespace frame

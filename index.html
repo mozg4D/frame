@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-iTQOv1OXk1b01ZzDSpDB3gEQ0D7J0feaCahxZYkCQiU=">
-<meta name="frame-version" content="2026 22 dec 18:20">
+<meta name="frame-wasm" content="sha256-7mupurZcJBAu+oMefECCmyGY6vMaCAdKembeBriPeuY=">
+<meta name="frame-version" content="2026 22 dec 23:45">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -7917,7 +7917,7 @@ fn normal(@builtin(global_invocation_id) id: vec3u) {
 <script>
 const framePlayer=!!globalThis.frameHTMLPlayer;
 document.documentElement.toggleAttribute('data-frame-player',framePlayer);
-function frameResourceURL(value){return globalThis.frameHTMLPlayer?globalThis.frameHTMLPlayer.resource(value):value;}
+function frameResourceURL(value){return (globalThis.frameHTMLPlayer||globalThis.frameOffline)?.resource(value)??value;}
 
 // One-file export packaging. The native HASH and program sources stay unchanged.
 function createFrameHTMLPackage(){
@@ -17163,6 +17163,12 @@ function frameTrimUIUndo() {
   const snapshotBytes = () => [...undoStack, ...redoStack].reduce((sum, s) => sum + s.byteLength, 0);
   let total = window.frameUIUndoBytes(), limit = window.frameEngine?.reserveUIUndo?.(total) ??
     frameHistoryBudget.bytes;
+  const batch = window.frameAtomicPending?.();
+  if (batch) {
+    if (total + batch.redoBytes > limit || snapshotBytes() + batch.redoBytes > frameHistoryBudget.uiBytes ||
+        undoStack.length - batch.uiStart > frameHistoryBudget.steps) batch.over = true;
+    return;
+  }
   for (const [stack, sequences] of [[undoStack, frameUIUndoSequence], [redoStack, frameUIRedoSequence]])
     while (stack.length && (snapshotBytes() > frameHistoryBudget.uiBytes || total > limit)) {
     stack.shift();
@@ -17216,7 +17222,7 @@ function checkpoint(before) {
   undoStack.push(before);
   if (removedCards) frameTextureRemovalHistory.set(before, removedCards);
   frameUIUndoSequence.push(window.frameEngine?.noteUIUndo?.() || 0);
-  if (undoStack.length > frameHistoryBudget.steps) {
+  if (undoStack.length > frameHistoryBudget.steps && !window.frameAtomicPending?.()) {
     undoStack.shift();
     frameUIUndoSequence.shift();
   }
@@ -17315,9 +17321,10 @@ function restore(value, heldAnimation = null) {
     frameUITransaction--; }
 }
 // UI metadata and GPU edits share one chronological command sequence.
-let frameUIUndoSequence=[],frameUIRedoSequence=[];
+let frameUIUndoSequence=[],frameUIRedoSequence=[],frameAtomicHistory=null;
 const frameAtomicGroups=new Map();
 window.frameAtomicGroups=frameAtomicGroups;
+window.frameAtomicPending=()=>frameAtomicHistory;
 window.frameHistoryGroup=seq=>seq?frameAtomicGroups.get(seq)||0:0;
 window.frameSwapUIRedo=next=>{const saved={stack:redoStack,seq:frameUIRedoSequence};redoStack=next?next.stack:[];frameUIRedoSequence=next?next.seq:[];return saved;};
 const frameTextureRemovalHistory=new WeakMap();
@@ -23472,9 +23479,9 @@ async function frameSaveHTML(name=sceneFileName){
   const pending=(async()=>{
    let blob=supplied;
    if(blob===undefined){
-    const response=await fetch(url.href,path==='wasm/frame-core.wasm'?{integrity:document.querySelector('meta[name=frame-wasm]').content}:undefined);
+    const response=await fetch(globalThis.frameOffline?.resource(url)??url.href,path==='wasm/frame-core.wasm'?{integrity:document.querySelector('meta[name=frame-wasm]').content}:undefined);
     if(!response.ok||response.type==='opaque')throw Error('Cannot embed '+path+': HTTP '+response.status);
-    if(response.url)key(response.url);
+    if(response.url&&!globalThis.frameOffline)key(response.url);
     blob=await response.blob();
    }
    if(!(blob instanceof Blob))throw Error('Invalid binary resource: '+path);
@@ -23488,7 +23495,7 @@ async function frameSaveHTML(name=sceneFileName){
   if(await FrameHTMLPackage.sourceIdentity(text)!==expected){lastError=Error('Frame changed since this tab opened. Reload Frame before exporting HTML.');return false;}
   source=text;return true;
  }
- try{await accept(await fetch(sourceURL,{cache:'no-cache'}));}catch(error){lastError=error;}
+ try{await accept(globalThis.frameOffline?new Response(globalThis.frameOffline.source):await fetch(sourceURL,{cache:'no-cache'}));}catch(error){lastError=error;}
  if(!source&&typeof caches!=='undefined')try{for(const id of await caches.keys())if(await accept(await (await caches.open(id)).match(sourceURL)))break;}catch(error){lastError=error;}
  if(!source)throw lastError||Error('The current Frame source is unavailable. Reload Frame before exporting HTML.');
  await FrameFileSources.flush();await window.frameEngine.animationFlush();await FramePlugins.flush({author:true});
@@ -37871,7 +37878,7 @@ const FrameWasmCore=(()=>{
     if(ex)return true;
     const t0=performance.now();
     try{
-      const url=globalThis.frameHTMLPlayer?.resource(MODULE_PATH)??MODULE_PATH;
+      const url=(globalThis.frameHTMLPlayer||globalThis.frameOffline)?.resource(MODULE_PATH)??MODULE_PATH;
       const integrity=globalThis.document?.querySelector('meta[name=frame-wasm]').content;
       const resp=await fetch(url,{integrity});
       if(!resp.ok)throw Error('HTTP '+resp.status+' loading '+MODULE_PATH);
@@ -38085,6 +38092,10 @@ const FrameWasmCore=(()=>{
     get ready(){return warmup();},
     isReady:()=>!!ex,
     get coreSourceId(){return ex?td.decode(new Uint8Array(mem.buffer,ex.frame_wasm_core_source_id(),64)):null;},
+    atomicCommands(){
+      const ptr=ex.frame_wasm_atomic_commands(), bytes=new Uint8Array(mem.buffer,ptr);
+      return new Set(td.decode(bytes.subarray(0,bytes.indexOf(0))).trim().split(/\s+/));
+    },
     compiledModule:()=>compiled,
     workerRuntimeSource:()=>createWorkerWasmRuntime.toString(),
     splineWorkerRuntimeSource:()=>createWorkerWasmRuntime.toString()+';'+createSplineWasmHelpers.toString()+';'+createWorkerSplineBridge.toString(),
@@ -55961,6 +55972,12 @@ fn occupied(p:vec2i,channel:u32)->bool{
           discardRecord(action.geometry);
         }
       };
+      const batch = window.frameAtomicPending?.();
+      if (batch) {
+        if (metaUndo.length - batch.metaStart > frameHistoryBudget.steps || over()) batch.over = true;
+        frameTrimUIUndo();
+        return !over();
+      }
       while (metaUndo.length > frameHistoryBudget.steps) retire(metaUndo.shift());
       while (over()) {
         const i = undoRAM.findIndex(r => !pinned.includes(r));
@@ -56328,6 +56345,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
               undoBytes -= redo.bytes;
             discardRecord(redo);
           }
+          if (globalThis.__frameSuppressHistoryEvent) throw error;
           editError(error);
         } finally {
           if (!metaRedo.includes(action) && action.metadataBytes)
@@ -56350,6 +56368,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
         didAny = true;
       } while (group && (window.frameHistoryGroup?.(topUndoSeq()) || 0) === group);
       if (didAny && !globalThis.__frameSuppressHistoryEvent) globalThis.frameProgramNotifyHistory?.('undo');
+      return didAny;
     }
     async function redoEdit(){
       if (editDrag || gizmoSession || editFinishing || undoBusy || button.disabled)
@@ -69856,7 +69875,7 @@ return splinePipelinePromise;
     }
     function setSplineError(hash,message){canvas.dataset.splineError=JSON.stringify({hash,message});}
     function reserveUIUndo(bytes) {
-      while (undoRAM.length && undoBytes + undoReservedBytes + bytes > RAM_UNDO_LIMIT) {
+      while (!window.frameAtomicPending?.() && undoRAM.length && undoBytes + undoReservedBytes + bytes > RAM_UNDO_LIMIT) {
         const old = undoRAM.shift();
         undoBytes -= old.bytes;
         old.ram = null;
@@ -71607,7 +71626,7 @@ return splinePipelinePromise;
       }
       let atomicGroupCounter = 0;
       register('api.batch',
-        'Run commands consecutively in one FIFO admission. Optional as names and {$ref:"name.hash"} arguments reference earlier results. Default (atomic:false) stops on error and retains completed Undo entries; pass atomic:true for a single-Undo transaction with automatic rollback on failure.',
+        'Run commands consecutively in one FIFO admission. Optional as names and {$ref:"name.hash"} arguments reference earlier results. Default (atomic:false) stops on error and retains completed Undo entries. Atomic mode groups reversible document edits in one Undo. Unsupported effects are rejected before execution.',
         reqObj({ commands: nonEmpty(batchCommand, 1000), continueOnError: bool, atomic: bool }, 'commands'),
         false,
         async(a, _, context) => {
@@ -71615,12 +71634,12 @@ return splinePipelinePromise;
         if (atomic && a.continueOnError)
           fail('INVALID_ARGUMENT', 'atomic:true cannot be combined with continueOnError:true');
         const names = new Set();
-        const forbiddenAtomic = new Set(['scene.new', 'scene.open', 'edit.history', 'history.undo', 'history.redo', 'history.clear']);
+        const allowedAtomic = atomic && FrameWasmCore.atomicCommands();
         for (const command of a.commands) {
           const tool = tools.get(command.name);
           if (!tool || command.name === 'api.batch' || tool.coordination)
             fail('INVALID_ARGUMENT', 'Unknown, nested or coordination batch command: ' + command.name);
-          if (atomic && forbiddenAtomic.has(command.name))
+          if (atomic && !allowedAtomic.has(command.name))
             fail('INVALID_ARGUMENT', 'Command is not allowed inside an atomic batch: ' + command.name);
           if (command.as) {
             if (!/^[A-Za-z][A-Za-z0-9_]*$/.test(command.as) || names.has(command.as))
@@ -71632,9 +71651,15 @@ return splinePipelinePromise;
           if (!hasRef(command.args)) validate(tool.inputSchema, command.args || {});
         }
         const preSeq = atomic && typeof transformSequence !== 'undefined' ? transformSequence : 0;
+        const originalObjects = atomic && elementMode === 'object' ?
+          [...selected].map(id => node(id)?.nativeHash || id) : null;
         let savedUIRedo = null, savedMetaRedo = null;
         if (atomic) {
-          savedUIRedo = globalThis.frameSwapUIRedo?.(null) || null;
+          savedUIRedo = globalThis.frameSwapUIRedo(null);
+          const pins = savedUIRedo.stack.filter(s => !frameHistoryPins.has(s));
+          for (const snapshot of pins) frameHistoryPins.add(snapshot);
+          frameAtomicHistory = { uiStart: undoStack.length, metaStart: metaUndo.length, pins,
+            redoBytes: savedUIRedo.stack.reduce((n,s)=>n+s.byteLength,0), over:false };
           if (typeof metaRedo !== 'undefined') {
             savedMetaRedo = metaRedo;
             metaRedo = [];
@@ -71653,14 +71678,18 @@ return splinePipelinePromise;
         const results = [], named = new Map();
         let failed = false, failedIndex = -1;
         for (let index = 0; index < a.commands.length; index++) {
-          context.sessionGuard?.();
           const command = a.commands[index];
           try {
+            context.sessionGuard?.();
             const value = await call(command.name, batchReference(command.args || {}, named),
               context.bridgeGuard,
               context.sessionGuard,
               true
             );
+            if (atomic) {
+              context.sessionGuard?.();
+              if (frameAtomicHistory.over) fail('HISTORY_BUDGET', 'Atomic history budget exceeded');
+            }
             results.push({ index, name: command.name, ok: true, result: value });
             named.set(String(index), value);
             if (command.as) named.set(command.as, value);
@@ -71680,32 +71709,62 @@ return splinePipelinePromise;
           }
         }
         if (atomic) {
-          const endSeq = typeof transformSequence !== 'undefined' ? transformSequence : preSeq;
-          if (failed) {
-            if (endSeq > preSeq) {
-              const gid = ++atomicGroupCounter;
-              for (let s = preSeq + 1; s <= endSeq; s++) globalThis.frameAtomicGroups?.set(s, gid);
-              globalThis.__frameSuppressHistoryEvent = true;
-              try {
-                await undoEdit();
-                releaseRedo();
-              } finally {
-                globalThis.__frameSuppressHistoryEvent = false;
-                for (let s = preSeq + 1; s <= endSeq; s++) globalThis.frameAtomicGroups?.delete(s);
-              }
+          const groups = globalThis.frameAtomicGroups;
+          const { pins } = frameAtomicHistory;
+          const finish = () => {
+            frameAtomicHistory = null;
+            for (const snapshot of pins) frameHistoryPins.delete(snapshot);
+            while (undoStack.length > frameHistoryBudget.steps) {
+              undoStack.shift();
+              frameUIUndoSequence.shift();
             }
-            if (savedUIRedo) globalThis.frameSwapUIRedo?.(savedUIRedo);
-            if (typeof metaRedo !== 'undefined') metaRedo = savedMetaRedo || [];
-            await settle();
-            return { ok: false, atomic: true, rolledBack: true, completed: 0, failedIndex, results };
-          }
-          if (endSeq > preSeq) {
+            reportUndo();
+            // Forget groups once neither history branch owns any of their records.
+            if (groups.size > 2 * frameHistoryBudget.steps) {
+              const live = new Set([...frameUIUndoSequence, ...frameUIRedoSequence, undoGPU?.sequence,
+                ...undoRAM.map(r=>r.sequence), ...metaUndo.map(a=>a.sequence), ...metaRedo.map(a=>a.sequence)]);
+              for (const seq of groups.keys()) if (!live.has(seq)) groups.delete(seq);
+            }
+          };
+          const current = () => [
+            ...frameUIUndoSequence, ...metaUndo.map(a => a.sequence),
+            ...undoRAM.map(r => r.sequence), undoGPU?.sequence
+          ].filter(seq => seq > preSeq);
+          const pending = current();
+          if (pending.length) {
             const gid = ++atomicGroupCounter;
-            for (let s = preSeq + 1; s <= endSeq; s++) globalThis.frameAtomicGroups?.set(s, gid);
-            releaseSavedMeta(savedMetaRedo);
+            for (const seq of pending) groups.set(seq, gid);
+          }
+          if (failed || !pending.length) {
+            let rolledBack = true;
+            try {
+              if (failed && pending.length) {
+                globalThis.__frameSuppressHistoryEvent = true;
+                rolledBack = !!await undoEdit() && !current().length;
+              }
+            } finally {
+              globalThis.__frameSuppressHistoryEvent = false;
+              for (const seq of pending) groups.delete(seq);
+              releaseRedo();
+              if (savedUIRedo) globalThis.frameSwapUIRedo?.(savedUIRedo);
+              metaRedo = savedMetaRedo || [];
+              finish();
+            }
+            if (failed) {
+              await settle();
+              if (rolledBack && pending.length && originalObjects) {
+                // GPU selection completion can trail a UI snapshot restore.
+                // Rebind both owners, even when the Browser already looks correct.
+                await selectionQueue;
+                await choose(refs(originalObjects));
+                await selectionQueue;
+              }
+              return { ok: false, atomic: true, rolledBack, completed: rolledBack ? 0 :
+                results.filter(r => r.ok).length, failedIndex, results };
+            }
           } else {
-            if (savedUIRedo) globalThis.frameSwapUIRedo?.(savedUIRedo);
-            if (typeof metaRedo !== 'undefined') metaRedo = savedMetaRedo || [];
+            releaseSavedMeta(savedMetaRedo);
+            finish();
           }
           return { ok: true, atomic: true, rolledBack: false, completed: results.length, results };
         }
@@ -76816,7 +76875,7 @@ return splinePipelinePromise;
 
 // Reuse the original worker URL so installed r248 clients also receive the new shell.
 (()=>{
-  if(framePlayer)return;
+  if(framePlayer||globalThis.frameOffline)return;
   const version=document.querySelector('meta[name="frame-version"]').content;
   let launchSerial=Promise.resolve(),pendingLaunches=0;
   if ('launchQueue' in window)
