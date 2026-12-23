@@ -33,4 +33,18 @@ struct HierarchyWrite {
 uint32_t editHierarchy(HierarchyOp op, std::span<HierarchyRow> rows,
                        std::span<uint32_t> roots, std::span<HierarchyWrite> writes);
 
+// Browser moves operate on the complete authored order, which can differ
+// from tree preorder. The source index belongs to the destination slot.
+// Parent and role always refer to the original row.
+enum class RowRole : uint32_t { Still, Requested, Root, Descendant };
+struct MoveRow {
+    uint32_t parent;
+    RowRole role;
+    uint32_t source = noParent;
+};
+
+// Before (-1), first child (0), after (1) or end of document (2).
+// A false result leaves the caller's document untouched. Discard scratch.
+bool moveRows(std::span<MoveRow> rows, uint32_t target, int32_t zone);
+
 } // namespace frame::editor

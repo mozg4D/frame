@@ -11,10 +11,15 @@ import {once} from 'node:events';
 import {launch,ready} from '../tools/browser.mjs';
 import {repoRoot,option,decodeNativeEnvelope} from './native-test-harness.mjs';
 import {documentHierarchy} from './document-hierarchy.mjs';
+import {instrumentShell,traceBrowser} from './ungroup-trace-web.mjs';
+import {documentInput,browserInput} from './document-input.mjs';
 
-const release=join(repoRoot,'native/build/ReleaseStandalone');
+const trace=process.argv.includes('--trace-input');
+const release=join(repoRoot,trace?'native/build/trace/desktop':'native/build/ReleaseStandalone');
 const profile=await mkdtemp(join(release,'test-hub-'));
 const env={...process.env,LOCALAPPDATA:profile,APPDATA:profile,HOME:profile,USERPROFILE:profile};
+const tracePath=join(profile,'gestures.txt');
+if(trace)env.FRAME_TRACE_INPUT=tracePath;
 const run=(path,stdio)=>spawn(path,[],{env,cwd:release,windowsHide:true,stdio});
 const hub=run(join(release,'frame-hub.exe'),['pipe','pipe','pipe']);
 const lines=createInterface({input:hub.stdout})[Symbol.asyncIterator]();
@@ -57,7 +62,10 @@ try{
   assert.match(probe.stderr,/Ready \(proxy\)/);
   assert.equal(JSON.parse(JSON.parse(probe.stdout).result.content[0].text).hubPort,inventory.hubPort);
   const initial=new Set(inventory.targets.map(t=>t.id));
-  session=await launch({headless:true});
+  if(trace){
+    const wasm=await readFile(join(release,'../wasm/frame_core_io_wasm.wasm'));
+    session=await traceBrowser(instrumentShell(await readFile(join(repoRoot,'index.html')),wasm),wasm);
+  }else session=await launch({headless:true});
   const {page}=session;
   await ready(page);
   const marker=randomUUID().slice(0,16)+'.hash';
@@ -66,38 +74,89 @@ try{
     frameSetSceneFileName(name);
     return (await frameAI.call('diagnostics.frame')).coreSourceId;
   },marker);
-  const webId=await attached(t=>t.kind==='pwa'&&!initial.has(t.id)&&t.name===marker);
-  console.log('PWA attached');
-  desktop=run(resolve(repoRoot,option('binary','Frame.exe')),['ignore','ignore','ignore']);
-  const nativeId=await attached(t=>t.kind==='native'&&!initial.has(t.id)&&t.pid===desktop.pid);
+  // The private browser intercepts its shell and WASM in Playwright.
+  // Observe that page directly. The release test requires both Hub clients.
+  const webId=trace?null:await attached(t=>t.kind==='pwa'&&!initial.has(t.id)&&t.name===marker);
+  console.log(trace?'Instrumented PWA ready':'PWA attached');
+  const binary=trace?join(release,'frame_native.exe'):resolve(repoRoot,option('binary','Frame.exe'));
+  desktop=spawn('python',['-u',join(repoRoot,'tests/document-window.py'),binary],
+    {env,cwd:release,windowsHide:true,stdio:['pipe','pipe','inherit']});
+  const replies=createInterface({input:desktop.stdout})[Symbol.asyncIterator]();
+  async function reply(){
+    let timer;
+    try{
+      const {value,done}=await Promise.race([replies.next(),new Promise((_,reject)=>{
+        timer=setTimeout(()=>reject(Error('Win32 input timeout')),30000);
+      })]);
+      assert.ok(!done,'Isolated editor closed');
+      return JSON.parse(value);
+    }finally{clearTimeout(timer);}
+  }
+  const window=await reply();
+  console.log('Isolated Win32 client',window);
+  const nativeId=await attached(t=>t.kind==='native'&&!initial.has(t.id)&&t.pid===window.pid);
+  const act=async(...args)=>{
+    desktop.stdin.write(JSON.stringify(args)+'\n');
+    assert.equal(await reply(),true);
+  };
+  // The test driver verifies the client size and DPI before accepting input.
+  const row=({name})=>[1205,{B:41,Gap:58,A:75,Group:41}[name]];
+  const winInput={
+    click:(object,ctrl)=>act(ctrl?'ctrl':'click',...row(object)),
+    async number(){await act('click',1258,814);await act('number');},
+    drag:(from,to)=>act('drag',...row(from),...row(to)),
+    release:()=>act('release',...row({name:'B'})),
+    key:name=>act(name),
+    async menu(object,name){
+      await act('right',...row(object));
+      await act('click',1240,{Group:53,Ungroup:73}[name]);
+    }
+  };
   assert.notEqual(nativeId,webId);
   const digest=async path=>createHash('sha256').update(await readFile(path)).digest('hex');
   const embeddedHub=await digest(join(profile,'Frame','frame-hub.exe'));
   assert.equal(embeddedHub,await digest(join(release,'frame-hub.exe')),'Wrong Hub payload in the shipped EXE');
-  const report={role,second:'proxy',embeddedHub,coreSourceId:core};
+  const report={role,second:'proxy',embeddedHub,coreSourceId:core,input:{}};
   for(const [kind,target] of [['pwa',webId],['native',nativeId]]){
     const call=async(tool,args={})=>{
       assert.equal(desktop.exitCode,null);
       assert.ok(!page.isClosed());
+      if(trace && kind==='pwa')return session.call(tool,args);
       const current=await targets();
       const exact=current.filter(t=>t.id===target||t.name.toLowerCase()===target||t.file.toLowerCase()===target);
       assert.equal(exact.length,1);
       assert.equal(exact[0].id,target);
       assert.equal(exact[0].kind,kind);
-      if(kind==='native')assert.equal(exact[0].pid,desktop.pid);
+      if(kind==='native')assert.equal(exact[0].pid,window.pid);
       const r=await rpc('frame_call',{target,tool,args});
       return kind==='native'?decodeNativeEnvelope(tool,r):r;
     };
     assert.equal((await call('diagnostics.frame')).coreSourceId,core);
-    report[kind]=await documentHierarchy('Hub '+kind,call);
+    report[kind]=await documentHierarchy((trace?'Trace ':'Hub ')+kind,call);
+    // Count actual C++ entries and successful CommandService steps. The
+    // first counter detects moves outside an Update ticket.
+    const counters=async()=>{
+      if(kind==='pwa')return page.evaluate(()=>[0,1,2,3].map(i=>window.testGestureCount(i)));
+      const data=await readFile(tracePath,'utf8');
+      return [0,1,2,3].map(i=>data.split(String(i)).length-1);
+    };
+    const before=trace?await counters():null;
+    report.input[kind]=await documentInput(kind,call,kind==='native'?winInput:browserInput(page));
+    if(trace){
+      const delta=(await counters()).map((n,i)=>n-before[i]);
+      const observed={unowned:delta[0],moves:delta[1],updates:delta[2],transforms:delta[3]};
+      console.log(kind,'input trace',observed);
+      assert.deepEqual(observed,{unowned:0,moves:1,updates:1,transforms:1});
+      (report.gestures??={})[kind]=observed;
+    }
   }
   await mkdir(join(repoRoot,'tests/results/unified-core'),{recursive:true});
-  await writeFile(join(repoRoot,'tests/results/unified-core/document-hub.json'),JSON.stringify(report,null,2)+'\n');
-  console.log('PASS routed frame_call',report);
+  await writeFile(join(repoRoot,trace?'native/build/trace/input.json':'tests/results/unified-core/document-hub.json'),JSON.stringify(report,null,2)+'\n');
+  console.log(trace?'PASS instrumented input':'PASS routed frame_call',report);
 }finally{
   if(desktop && desktop.exitCode===null){
     const exit=once(desktop,'exit');
-    desktop.kill();
+    desktop.stdin.end();
     await exit;
   }
   await session?.close();

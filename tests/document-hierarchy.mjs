@@ -1,5 +1,19 @@
 import assert from 'node:assert/strict';
 
+export function assertDocument(host,step,s,rows,selected,hash){
+  assert.deepEqual(s.objects.map(o=>o.name),rows.map(r=>r[0]),host+' '+step+' authoring order');
+  assert.deepEqual(s.selection.objects,selected.map(hash),host+' '+step+' selection');
+  if(s.selection.nativeObjects)assert.deepEqual(s.selection.nativeObjects,s.selection.objects);
+  for(const [i,[name,parent,local=0,world=local]] of rows.entries()){
+    const o=s.objects[i];
+    assert.equal(o.hash,hash(name),step+' identity '+name);
+    assert.equal(o.parent,hash(parent),step+' parent '+name);
+    assert.equal(o.selected,selected.includes(name),step+' selection flag '+name);
+    assert.deepEqual(o.matrix,[1,0,0,0,1,0,0,0,1,local,0,0],step+' local '+name);
+    assert.deepEqual(o.worldMatrix,[1,0,0,0,0,1,0,0,0,0,1,0,world,0,0,1],step+' world '+name);
+  }
+}
+
 // A flat authoring row can precede its parent. Check that order independently
 // of the displayed tree, and compare exact stable IDs again after each Undo.
 export async function documentHierarchy(host,call) {
@@ -20,17 +34,7 @@ export async function documentHierarchy(host,call) {
   let checks=0;
   const check=async (step,rows,selected)=>{
     const s=await call('scene.inspect');
-    assert.deepEqual(s.objects.map(o=>o.name),rows.map(r=>r[0]),host+' '+step+' authoring order');
-    assert.deepEqual(s.selection.objects,ids(...selected),host+' '+step+' selection');
-    if(s.selection.nativeObjects)assert.deepEqual(s.selection.nativeObjects,s.selection.objects);
-    for(const [i,[name,parent,local=0,world=local]] of rows.entries()){
-      const o=s.objects[i];
-      assert.equal(o.hash,hash(name),step+' identity '+name);
-      assert.equal(o.parent,hash(parent),step+' parent '+name);
-      assert.equal(o.selected,selected.includes(name),step+' selection flag '+name);
-      assert.deepEqual(o.matrix,[1,0,0,0,1,0,0,0,1,local,0,0],step+' local '+name);
-      assert.deepEqual(o.worldMatrix,[1,0,0,0,0,1,0,0,0,0,1,0,world,0,0,1],step+' world '+name);
-    }
+    assertDocument(host,step,s,rows,selected,hash);
     checks++;
   };
   async function cycle(label,before,after) {

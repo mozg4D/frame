@@ -140,11 +140,27 @@ export async function wasmContractMatrix() {
     assert.deepEqual(plan(3,[]),[{node:undefined,parent:null,anchor:null}]);
     assert.equal(plan(3,['first','leaf']),null);
     for(const ids of [[],['outer','other'],['first','missing']])assert.equal(ungroup(ids),null);
+    const move=(ids,target,zone)=>core.moveRows(rows,ids,target,zone,lookup);
+    assert.deepEqual(move(['leaf','outer'],first,'child'),{
+      order:[first,leaf,outer,other],roots:[{node:outer,parent:'first'}]
+    });
+    assert.deepEqual(move(['outer'],first,'before').order,[leaf,outer,other,first]);
+    assert.deepEqual(move(['leaf'],null,'end'),{
+      order:[first,outer,other,leaf],roots:[{node:leaf,parent:null}]
+    });
+    assert.equal(move(['first'],outer,'before'),null);
+    assert.equal(move(['outer'],other,'after'),null);
+    assert.equal(move(['missing'],first,'child'),null);
+    assert.equal(move(['leaf'],first,'unknown'),null);
     rows[2].parent='leaf';
+    assert.equal(move(['first'],null,'end'),null);
     assert.equal(ungroup(['first','leaf']),null);
     const edit=api.exports.frame_wasm_edit_hierarchy_v1, end=api.memory.buffer.byteLength;
     for(const [ptr,n] of [[0,1],[end-1,1],[end-44,1],[end-48,0xffffffff],[end-49,1],[end-8,0]])
       assert.equal(edit(1,ptr,n),0);
+    const drop=api.exports.frame_wasm_move_rows_v1;
+    for(const [ptr,n] of [[0,1],[end-12,0],[end-13,1],[end-8,1],[end-12,0xffffffff]])
+      assert.equal(drop(ptr,n,0,0),0);
     assert.equal(edit(3,end-8,0),0);
     assert.equal(edit(99,end-12,0),0);
   });

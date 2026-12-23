@@ -4,14 +4,31 @@
 #include <emscripten/emscripten.h>
 namespace frame::trace {
 inline unsigned entries = 0;
+inline unsigned gestures[4] = {};
+inline void gesture(unsigned kind) { ++gestures[kind]; }
 inline void enter() { ++entries; }
+#ifdef FRAME_PROBE_EXPORTS
+extern "C" EMSCRIPTEN_KEEPALIVE unsigned frame_test_gesture_count(unsigned kind) {
+    return kind < 4 ? gestures[kind] : 0;
+}
 extern "C" EMSCRIPTEN_KEEPALIVE unsigned frame_test_ungroup_entries() { return entries; }
+#endif
 }
 #else
 #include "scene/scene_store.hpp"
 #include <cstdio>
+#include <cstdlib>
 
 namespace frame::trace {
+// Only the private desktop test sets this path inside its temporary profile.
+inline void gesture(unsigned kind) {
+    if (const auto* path = _wgetenv(L"FRAME_TRACE_INPUT")) {
+        if (auto* file = _wfopen(path, L"ab")) {
+            std::fputc('0' + kind, file);
+            std::fclose(file);
+        }
+    }
+}
 // The pipe invokes the bridge synchronously. Observe the real journal and
 // publish sites independently of dispatch, including an unowned mutation.
 inline thread_local SceneStore* scene = nullptr;
@@ -35,3 +52,12 @@ inline void dispatch(unsigned ticket) { tx = ticket; event("dispatch"); }
 inline void enter() { event("enter"); }
 }
 #endif
+
+namespace frame::trace {
+inline thread_local unsigned operation = 0;
+inline void onMove() { gesture(operation == 5 ? 1 : 0); }
+inline void onSuccess() {
+    if (operation == 5) gesture(2);
+    if (operation == 7) gesture(3);
+}
+}

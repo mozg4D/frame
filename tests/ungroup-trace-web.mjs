@@ -40,7 +40,7 @@ export function instrumentShell(html, wasm) {
   replace(tag,'<meta name="frame-wasm" content="sha256-'+createHash('sha256').update(wasm).digest('base64')+'">');
   before('function commitHierarchy(op,ids){','('+install.toString().replaceAll('\r\n','\n')+')();');
   after('compiled=mod;instance=inst;ex=inst.exports;mem=inst.exports.memory;',
-    'window.testPlannerEntries = ex.frame_test_ungroup_entries;');
+    'window.testPlannerEntries = ex.frame_test_ungroup_entries; window.testGestureCount=ex.frame_test_gesture_count;');
   after("if(!ticket)fail('BUSY','Finish the active editor gesture first');",
     'window.testTrace.admit(ticket);');
   before('const out = commitHierarchy(1,a.ids === undefined ? selected : refs(a.ids).map(n=>n.id));',
@@ -81,7 +81,7 @@ export async function traceBrowser(shell, wasm) {
     });
     assert.ok(adapter.vendor && !adapter.fallback && !/swiftshader|llvmpipe|software/i.test(JSON.stringify(adapter)));
     assert.equal(adapter.dpr,1);
-    return {adapter,close,
+    return {adapter,close,page,
       call:(name,args={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]),
       drain:()=>page.evaluate(()=>window.testTrace.drain()),
       bypass:()=>page.evaluate(()=>window.testTrace.bypass()),

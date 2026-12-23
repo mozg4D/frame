@@ -172,10 +172,10 @@ assert.match(map.toString(),/\?editHierarchy@editor@frame@@.*frame_scene:ungroup
 assert.ok(symbols.includes(symbol+'('),'Expected planner or its inlined sort helpers');
 const exportsOf = bytes=>WebAssembly.Module.exports(new WebAssembly.Module(bytes)).map(e=>e.name);
 const exports = exportsOf(wasm);
-for (const name of ['frame_wasm_edit_hierarchy_v1','frame_test_ungroup_entries']) {
+for (const name of ['frame_wasm_edit_hierarchy_v1','frame_wasm_move_rows_v1','frame_test_gesture_count','frame_test_ungroup_entries']) {
   assert.ok(exports.includes(name) && symbols.includes(':'+name));
 }
-assert.deepEqual(exports.filter(e=>e!=='frame_test_ungroup_entries').sort(),exportsOf(production).sort());
+assert.deepEqual(exports.filter(e=>!['frame_test_ungroup_entries','frame_test_gesture_count'].includes(e)).sort(),exportsOf(production).sort());
 assert.ok(!exportsOf(production).includes('frame_test_ungroup_entries'));
 for (const name of ['testBypass','testUnowned','testSkipPlanner'])
   assert.ok(image.includes(name) && !release.includes(name));

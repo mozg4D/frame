@@ -217,7 +217,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
     };
 
     // Helper to commit an active numeric field edit ONLY when user actually modified text or arrow-stepped!
-    auto commitActiveNumericField = [&](bool forceCommit) {
+    auto applyNumericEdit = [&](bool forceCommit) {
         if (editFieldId_ == kNumNone) return;
         const bool isCoordEd = (editFieldId_ >= kPosX && editFieldId_ <= kSclZ);
         const bool isMatEd   = isMaterialField(editFieldId_);
@@ -314,6 +314,14 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             commitFromSessionBaseline();
         }
         clearNumericEditState();
+    };
+
+    auto commitActiveNumericField = [&](bool forceCommit) {
+        if (editFieldId_ < kPosX || editFieldId_ > kSclZ) return applyNumericEdit(forceCommit);
+        if (!bus.finishGesture(editor::Operation::Transform, [&] {
+            applyNumericEdit(forceCommit);
+            return true;
+        })) revertActiveNumericField();
     };
 
     auto startNumericScrub = [&](u32 fid) {
@@ -6317,6 +6325,14 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
 
     // Update Objects Browser Drag-and-Drop (Multi-root Reorder/Reparent/Ctrl-Copy OR drop onto Object Reference slot! Escape cancels!)
     if (browserDragEntity_.isValid()) {
+        auto selectDraggedRow = [&] {
+            if (!scene.isAlive(browserDragEntity_) ||
+                (scene.flags()[scene.toDense(browserDragEntity_)] & kEntitySelected)) return;
+            scene.selectSingle(browserDragEntity_);
+            selectedTagKind_ = SelectedTagKind::None;
+            selectedTagOwner_ = EntityId::invalid();
+            browserClearedComponents_ = true;
+        };
         if (input.keyPressed == VK_ESCAPE) {
             browserDragEntity_ = EntityId::invalid();
             browserDragRoots_.clear();
@@ -6325,8 +6341,10 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             browserDropZone_   = 0;
             browserDropToRoot_ = false;
         } else if (input.leftDown) {
-            if (!browserDragging_ && std::hypot(input.mouseX - browserDragStartX_, input.mouseY - browserDragStartY_) > 4.0f) {
+            if (!browserDragging_ && std::hypot(input.mouseX - browserDragStartX_, input.mouseY - browserDragStartY_) > 3.0f) {
                 browserDragging_ = true;
+                // Keep a live reference field available until the drop target is known.
+                if (!lastRefDropOwner_.isValid()) selectDraggedRow();
             }
             if (browserDragging_) {
                 browserDropRowOff_ = kInvalidU32;
@@ -6352,7 +6370,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                                             : browserDragRoots_;
                     for (EntityId root : roots) {
                         EntityId cur = cand;
-                        for (int guard = 0; guard < 1024 && cur.isValid() && scene.isAlive(cur); ++guard) {
+                        for (u32 guard = 0; guard < scene.count() && cur.isValid() && scene.isAlive(cur); ++guard) {
                             if (cur == root) return true;
                             cur = scene.parentOf(cur);
                         }
@@ -6473,7 +6491,10 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                             zone = browserDropZone_;
                         }
                     }
-                    if (scene.reparentOrReorderRootsWithUndo(moveRoots, tgt, zone, input.ctrlDown)) {
+                    if (bus.finishGesture(editor::Operation::Update, [&] {
+                        selectDraggedRow();
+                        return scene.reparentOrReorderRootsWithUndo(moveRoots, tgt, zone, input.ctrlDown);
+                    })) {
                         if (zone == 0 && tgt.isValid()) {
                             collapsedEntityRaw_.erase(tgt.raw);
                         }

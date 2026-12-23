@@ -265,7 +265,7 @@ Commit the candidate first. The harness rejects local changes to the
 measured release files and a different live core source ID. Run the separate
 release and trace checks above before accepting a comparison.
 
-The harness runs original `f0c7990`, accepted `0ac7da2` and the current
+The harness runs original `f0c7990`, accepted `8e0b0b7` and the current
 pair, then reverses the order. Byte-identical accepted and current packages
 share a run. Each launch uses a fresh browser profile and isolated server
 or a fresh `--ai-pipe` process. Startup ends at browser readiness or the
@@ -292,7 +292,7 @@ The first response to a regression is to repeat on the same hardware.
 Never mix `ungroup-quick.json` or a private trace build into the reference.
 
 After the run, use `node tests/ungroup-budget.mjs` to compare the current
-pair against [U2.1](../native/evidence/U2.1.json) and the alternating control. The check rejects changed
+pair against [U2.2a](../native/evidence/U2.2a.json) and the alternating control. The check rejects changed
 hardware, software, inputs, state, sample counts and missing operations.
 It requests review when **both** new launches exceed both reference launches
 for the median, p95 or worst time of the same operation. Two launches
@@ -340,17 +340,36 @@ node tests/document-input.mjs
 node tests/document-hub.mjs
 ```
 
-The input test uses a fresh hardware browser at DPR 1 and trusted keyboard
-and pointer events. It covers numeric X, a Browser drop, Group from the
-menu and Alt+G, and keyboard history. The Hub test needs the build's
-`native/build/ReleaseStandalone/frame-hub.exe` and the standard loopback port
-38450. A second stdio client must join the same Hub as a proxy. The test
-uses a temporary desktop profile and a random browser document name. Before
-each call it requires a unique explicit ID for a new matching target. It checks
-the packaged Hub digest and both core IDs, then writes the result to
-`tests/results/unified-core/document-hub.json`. This exercises routed
-`frame_call` independently of the pipe. It does not certify physical Windows
-input, all Hub tools or interactive WebView2.
+The input test uses a fresh hardware browser at DPR 1 and Playwright keyboard
+and pointer events. The Hub test repeats the same 20 input states in the
+browser and a private Windows editor alongside the 31 API states. Type
+X = 42.25 mm, drag A across Gap into B, attempt Group through the API before
+release and require `BUSY`. Check the resulting B, A, Gap order, selection
+in the Browser and engine, and A at local X = -42.25 mm and world X = 0.
+Replay Alt+G, the Group and Ungroup context menu entries and Ctrl+Z / Ctrl+Y.
+The desktop context menu has no Redo entry.
+
+Use Python 3 on Windows with a 1440 x 860 client at 96 DPI. The helper
+creates a private inactive desktop, checks window ownership before each
+message and sends Win32 mouse, character and key messages. Modifier state
+is confined to the attached test threads. No desktop switch, system cursor
+movement or existing editor window is involved. These tests do not exercise
+physical device routing, focus transfer or interactive WebView2.
+
+The Hub test uses `native/build/ReleaseStandalone/frame-hub.exe` and
+loopback port 38450. A second stdio client must join the same Hub as a proxy.
+The editor gets a temporary profile and the browser a random document name.
+Each `frame_call` targets a unique new ID. Check the packaged Hub digest
+and both core IDs in `tests/results/unified-core/document-hub.json`.
+
+After `native\\build-inventory.cmd --trace` run
+`node tests/document-hub.mjs --trace-input`. The private build counts
+`moveRows` entries inside and outside Update and successful Update and
+Transform steps during the UI replay only. The private browser uses the
+intercepted shell and direct API reads. The private EXE uses the Hub.
+Each host must have one owned
+move, zero unowned moves, one Update and one Transform. Inspect
+`native/build/trace/input.json` separately from the release replay.
 
 Run `node tests/document-timings.mjs` after the ungroup baseline on the same
 idle machine. This adds separate API round trips for reparenting B under P and

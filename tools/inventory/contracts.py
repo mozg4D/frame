@@ -37,9 +37,10 @@ INPUTS = [
     ('scene.group', 'native/Alt+G', APP, "kin.keyPressed == 'G'", 'auto handleViewportShortcut ='),
     ('scene.ungroup', 'web/Browser menu', WEB, "['Ungroup',()=>window.frameAI.call('scene.ungroup')", 'function commitHierarchy('),
     ('scene.ungroup', 'native/menu', APP, 'case ui::EditorHostEvent::UngroupSelected:'),
-    ('scene.update', 'web/Browser drop', WEB, 'function moveRows(', 'node(id).parent=parent'),
-    ('scene.update', 'native/Browser drop', 'ui/editor_ui_frame.cpp', 'scene.reparentOrReorderRootsWithUndo('),
-    ('transform.set', 'web/numeric field', WEB, 'window.frameEngine.applyNumeric(channel, axis,', 'function applyNumeric('),
+    ('scene.update', 'web/Browser drop', WEB, 'function moveRows(', 'globalThis.frameWasm.finishGesture(5,', 'node.parent=parent;'),
+    ('scene.update', 'native/Browser drop', 'ui/editor_ui_frame.cpp', 'bus.finishGesture(editor::Operation::Update', 'scene.reparentOrReorderRootsWithUndo('),
+    ('transform.set', 'web/numeric field', WEB, 'window.frameEngine.applyNumeric(channel, axis,', 'globalThis.frameWasm.finishGesture(7,', 'function applyNumeric('),
+    ('transform.set', 'native/numeric commit', 'ui/editor_ui_frame.cpp', 'bus.finishGesture(editor::Operation::Transform'),
     ('transform.set', 'native/numeric field', 'ui/editor_ui_fields.cpp', 'EditorUi::applyCoordField(', 'scene.setLocalTransform(rid, afterLocal)'),
     ('transform.set', 'native/Escape', 'ui/editor_ui_frame.cpp', 'auto revertActiveNumericField =', 'scene.setLocalTransform(rs.id, rs.beforeLocal)'),
     ('transform.set', 'native/window cancel', 'ui/editor_ui_windows.cpp', 'EditorUi::cancelActiveInteractions(', 'scene.setLocalTransform(rs.id, rs.beforeLocal)'),
@@ -191,6 +192,12 @@ def public_rows(scan, sources, registry):
         if route.startswith('native/') and name in TARGETS:
             sites += locate(sources, *TARGETS[name])
         add(name, route, sites, OUTCOMES[name])
+    add('scene.update', 'portable Browser drop', locate(sources, 'editor/ungroup.cpp', 'bool moveRows(') +
+        locate(sources, 'scene/scene_hierarchy.cpp', 'editor::moveRows(') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'editor::moveRows(') +
+        locate(sources, WEB, 'globalThis.frameWasm.moveRows(', 'ex.frame_wasm_move_rows_v1('),
+        'Splice whole branches in authoring order. Hosts preserve world frames, focus and one Undo.',
+        'U2.2', 'shared')
     for name in ('scene.create', 'scene.group', 'scene.ungroup'):
         add(name, 'portable group hierarchy edits', locate(sources, 'editor/ungroup.cpp', 'uint32_t editHierarchy(') +
             locate(sources, 'scene/scene_hierarchy.cpp', 'editor::editHierarchy(') +

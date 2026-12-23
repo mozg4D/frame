@@ -483,6 +483,10 @@ public:
     bool isEditingText() const {
         return editFieldId_ != 0 || (editingDoc_ && (showDoc_ || standaloneDocOpen_)) || textEditMode_ != TextEditMode::None;
     }
+    bool hasDocumentGesture() const {
+        return isScrubbing() || browserDragEntity_.isValid() ||
+               (editFieldId_ >= kPosX && editFieldId_ <= kSclZ);
+    }
     bool isScrubbing() const { return scrubFieldId_ != 0 || enumScrubAct_ != 0u || hslBarDragging_ >= 0; }
     bool hasActiveInteraction() const {
         return scrubFieldId_ != 0 || pendingNumScrubField_ != 0 || enumScrubAct_ != 0u ||

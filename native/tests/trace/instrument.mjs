@@ -12,10 +12,17 @@ function instrument(path, edits) {
     source = source.replace(anchor, () => before === 'replace' ? code : before ? code+'\n'+anchor : anchor+'\n'+code);
   }
   const file = join(out,basename(path));
-  source = '#include "probe.hpp"\n'+source;
+  const define = path === 'editor/ungroup.cpp' ? '#define FRAME_PROBE_EXPORTS\n' : '';
+  source = define+'#include "probe.hpp"\n'+source;
   if (!existsSync(file) || readFileSync(file,'utf8') !== source) writeFileSync(file,source);
 }
+instrument('editor/command_service.cpp', [
+  ['    return owner_ = serial_;', '    trace::operation = static_cast<unsigned>(op);', true],
+  ['    if (success) ++completed_;', '    if (success) trace::onSuccess();', true],
+  ['    owner_ = 0;', '    trace::operation = 0;']
+]);
 instrument('editor/ungroup.cpp', [
+  ['bool moveRows(std::span<MoveRow> rows, uint32_t target, int32_t zone) {', '    trace::onMove();'],
   ['std::span<uint32_t> output, std::span<HierarchyWrite> writes) {', '    if (op == HierarchyOp::Ungroup) trace::enter();']
 ]);
 if (project === 'FrameNative') {
