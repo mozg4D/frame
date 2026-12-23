@@ -160,6 +160,8 @@ Material/camera updates:
 
 `scene.group`, `scene.connect` and `scene.merge` use normal native hierarchy/conversion/import transactions. `scene.inspect.selection.splines` exposes component sets for all selected cages. Discover exact schemas with `frameAI.listTools()`.
 
+`scene.ungroup({ids:[groupHash]})` targets the specified groups even when other objects are selected. Omit `ids` to use the current selection. An empty list, missing object or non-group rejects the whole edit. Repeated IDs count once. When an ancestor and its descendant are both requested, only the outer group is removed. Its children take its place in sibling order and keep their world frames. The lifted children become selected. Undo restores the previous selection and hierarchy together.
+
 
 ## Embedded Text spline conversion
 

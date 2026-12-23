@@ -282,10 +282,12 @@ void registerCoreSceneCommands(CommandBus& bus,
         });
 
     bus.registerCommand(
-        {"scene.ungroup", "Ungroup selected Group entities preserving child world frames (one Undo)", {}},
-        [&scene](const CommandArgs&) -> CommandResult {
-            const u32 cnt = scene.ungroupSelected(true);
-            if (cnt == 0) return {false, "No Group selected"};
+        {"scene.ungroup", "Ungroup selected Group roots, preserving child world transforms in one Undo.",
+         {{"ids", ArgType::EntityList, false}}},
+        [&scene](const CommandArgs& args) -> CommandResult {
+            const auto* ids = CommandBus::getArg<std::vector<EntityId>>(args, "ids");
+            const u32 cnt = ids ? scene.ungroup(*ids) : scene.ungroupSelected();
+            if (cnt == 0) return {false, "Choose Group objects"};
             return {true, "Ungrouped " + std::to_string(cnt) + " group(s)"};
         });
 

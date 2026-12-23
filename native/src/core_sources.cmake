@@ -76,6 +76,12 @@ set(FRAME_IO_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/io/web_io_xml.cpp"
 )
 
+# Small portable operations called by SceneStore and the browser ABI.
+# Keep CommandBus and desktop services out of this list.
+set(FRAME_PORTABLE_EDITOR_SOURCES
+    "${CMAKE_CURRENT_LIST_DIR}/editor/ungroup.cpp"
+)
+
 set(FRAME_EDITOR_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/editor/command_bus.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/editor/scene_creation.cpp"

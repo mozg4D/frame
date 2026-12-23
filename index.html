@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-7mupurZcJBAu+oMefECCmyGY6vMaCAdKembeBriPeuY=">
-<meta name="frame-version" content="2026 22 dec 23:45">
+<meta name="frame-wasm" content="sha256-uKL1gADdRfnTKCTfRLAYXDVKNCke78B4wi8IZqmmLHE=">
+<meta name="frame-version" content="2026 23 dec 20:54">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -13464,9 +13464,9 @@ function createFrameNodeLookup(readNodes){
     // Live owner hashes can change during conversion. A slot check also catches
     // replacement/reordering without relying on unrelated editor generations.
     if(n){
-      if(list[table.slots.get(n)]!==n||(field===null?n.id!==value&&n.nativeHash!==value:n[field]!==value)){rebuild(list);n=find();}
+      if(list[table.slots.get(n)]!==n||(field===null?n.id!==value&&n.nativeHash!==value:n[field==='slot'?'id':field]!==value)){rebuild(list);n=find();}
     }else if(stale(list)){rebuild(list);n=find();}
-    return n;
+    return field==='slot'?table.slots.get(n):n;
   };
 }
 const frameLookupNode=createFrameNodeLookup(()=>nodes);
@@ -17312,7 +17312,7 @@ function restore(value, heldAnimation = null) {
       if (n.tags.some(t => t.kind === 'morph')) FrameMorph.request(n);
     frameRefreshAnimationUI();
     if ($('frame-engine-canvas').dataset.elementMode === 'object')
-      frameSelectEngineObjects();
+      frameSelectEngineObjects(false, true);
     FramePlugins.dispatch('restored');
     if (s.nativeComponents)
       window.frameEngine?.restoreComponents(s.nativeComponents);
@@ -19076,22 +19076,26 @@ function groupObjects(ids=[...selected]){
   return group;
 }
 function ungroupObjects(ids=[...selected]){
-  const wanted=new Set(ids),ordered=treeOrder().filter(id=>wanted.has(id)),groups=roots(new Set(ordered)).map(node).filter(n=>n?.type==='group');if(!groups.length)return [];const lifted=[];
+  const groups=globalThis.frameWasm.planUngroup(ids,frameLookupNode);
+  if(!groups)return null;
+  const removed=new Set(groups.map(g=>g.id)), {byParent}=frameHierarchyIndex(), lifted=[];
+  for(const g of groups)for(const child of byParent.get(g.id)||[])lifted.push(child);
   commit(() => {
-      for (const g of groups) {
-        const kids = children(g.id), at = nodes.indexOf(g), parent = g.parent;
-        for (const k of kids) k.parent = parent;
-        nodes = nodes.filter(n => n.id !== g.id && !kids.includes(n));
-        nodes.splice(Math.max(0, Math.min(at, nodes.length)), 0, ...kids);
-        lifted.push(...kids.map(k => k.id));
+      const next=[];
+      for(const n of nodes){
+        if(removed.has(n.id)){
+          for(const child of byParent.get(n.id)||[])next.push(child);
+        }else if(!removed.has(n.parent))next.push(n);
       }
-      selected = new Set(lifted);
-      focusId = anchorId = lifted[0] || null;
+      for(const g of groups)for(const child of byParent.get(g.id)||[])child.parent=g.parent;
+      nodes=next;
+      selected = new Set(lifted.map(n=>n.id));
+      focusId = anchorId = lifted[0]?.id || null;
       selectedTag = null;
       selectedTags.clear();
     });
   frameSelectEngineObjects();
-  return lifted.map(node).filter(Boolean);
+  return lifted;
 }
 async function connectObjects(targets = [...selected].map(node)) {
   const before = snapshot();
@@ -24178,13 +24182,13 @@ FrameViewWindows.onWindow('frame-engine-selection',e=>{
   refreshSelection();
   scrollToFocus();
 });
-function frameSelectEngineObjects(flash=true){return frameReadHierarchy(()=>{
+function frameSelectEngineObjects(flash=true,restoring=false){return frameReadHierarchy(()=>{
   const ids=new Set(roots(selected).flatMap(id=>[id,...descendants(id)])),hashes=new Set(nodes.filter(n=>ids.has(n.id)).map(n=>n.nativeHash));
   return window.frameEngine?.selectObjects((window.frameEngine.scene?.meshes || []).map(
       (m, i) => hashes.has(m.hashId) ? i : -1
     ).filter(i => i >= 0),
     {
-      flash, preserveTags: !flash,
+      flash, restoring, preserveTags: !flash,
       objectHashes: [...selected].map(id => node(id)?.nativeHash).filter(Boolean)
     }
   );
@@ -38095,6 +38099,37 @@ const FrameWasmCore=(()=>{
     atomicCommands(){
       const ptr=ex.frame_wasm_atomic_commands(), bytes=new Uint8Array(mem.buffer,ptr);
       return new Set(td.decode(bytes.subarray(0,bytes.indexOf(0))).trim().split(/\s+/));
+    },
+    planUngroup(ids,lookup){
+      requireReady();
+      const targets=new Set(ids),index=new Map(),rows=[];
+      for(const id of targets){
+        for(let at=id;at!=null&&!index.has(at);){
+          const n=lookup(at);
+          if(!n)return null;
+          index.set(at,rows.length);
+          rows.push(n);
+          at=n.parent;
+        }
+      }
+      const count=rows.length,bytes=count*24;
+      if(!count)return null;
+      if(bytes>0xffffffff)throw RangeError('Ungroup projection exceeds WASM memory');
+      const ptr=ex.frame_wasm_alloc(bytes)>>>0;
+      if(!ptr)throw Error('Frame WASM OOM');
+      try{
+        // UngroupRow v1 uses five words per node followed by the result indices.
+        const words=new Uint32Array(mem.buffer,ptr,count*5);
+        for(let i=0;i<count;i++){
+          const n=rows[i];
+          words[i*5]=n.parent==null?0xffffffff:index.get(n.parent);
+          words[i*5+1]=lookup(n.id,'slot');
+          words[i*5+2]=targets.has(n.id)?(n.type==='group'?1:2):0;
+        }
+        const size=ex.frame_wasm_plan_ungroup_v1(ptr,count)>>>0;
+        if(!size)return null;
+        return Array.from(new Uint32Array(mem.buffer,ptr+count*20,size),i=>rows[i]);
+      }finally{ex.frame_wasm_free(ptr);}
     },
     compiledModule:()=>compiled,
     workerRuntimeSource:()=>createWorkerWasmRuntime.toString(),
@@ -61209,7 +61244,22 @@ fn occupied(p:vec2i,channel:u32)->bool{
       coordinateCache = null;
     }
     async function selectObjects(indices,options={}){
-      if(!scene||editDrag||editFinishing||undoBusy||button.disabled)return;
+      if(!scene||editDrag||editFinishing||button.disabled)return;
+      if(undoBusy){
+        // The UI snapshot owns this selection. Publish it before releasing
+        // the history lock so a late draw cannot overwrite the restored rows.
+        if(options.restoring&&frameUITransaction&&elementMode==='object'){
+          const pivot=componentPivot;
+          selectionGeneration++;
+          selectionBusy=false;
+          applyObjectSelection(indices,options);
+          componentPivot=pivot;
+          updateHandles();
+          preserveSelectionTags=false;
+          draw(false);
+        }
+        return;
+      }
       if (options.flash !== false || options.objectHashes && options.objectHashes.join() !== objectSelection.join()) {
         boundsFlashUntil = 0;
         for (const svg of gizmoViews.values())
@@ -74469,10 +74519,8 @@ return splinePipelinePromise;
         obj({ ids: array(str, 100000) }),
         false,
         async a => {
-          const ns = a.ids !== undefined ? refs(a.ids) : [...selected].map(node).filter(Boolean);
-          if (!ns.length || ns.some(n => n.type !== 'group'))
-            fail('INVALID_ARGUMENT', 'Choose Group objects');
-          const out = ungroupObjects(ns.map(n => n.id));
+          const out = ungroupObjects(a.ids === undefined ? undefined : refs(a.ids).map(n => n.id));
+          if (!out) fail('INVALID_ARGUMENT', 'Choose Group objects');
           await settle();
           return { objects: describeMany(out) };
         }
@@ -76640,8 +76688,10 @@ return splinePipelinePromise;
       restoreUIFrames: (values, pivot) => {
         componentPivot = pivot ? Float64Array.from(pivot) : null;
         if (!values || !scene) return;
+        // Missing fields below delete records. Do not refill the pose cache
+        // from the pre-restore matrices while checking which owners survived.
+        const owners = new Set(scene.records.get(FrameHash.K.all)?.value || []);
         poseRecordCache = null;
-        const owners = new Set(poseObjects().map(o => o.hash));
         for (const o of values)
           if (owners.has(o.hash))
           for (const field of ['matrix', 'pivot', 'projection']) {

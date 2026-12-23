@@ -8,6 +8,7 @@ import {fileURLToPath} from 'node:url';
 import {loadFrameWasm, WasmBooleanOp} from '../native/wasm/frame_wasm_loader.mjs';
 import {H, codecSource} from './hash-codec-fixture.mjs';
 import {printSuiteResult} from './test-policy.mjs';
+import {loadActualBrowserFrameWasmCore} from './wasm-browser-core.mjs';
 
 const root = new URL('../', import.meta.url);
 const bytesOf = value => new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
@@ -70,6 +71,23 @@ export async function wasmContractMatrix() {
     const exports = WebAssembly.Module.exports(wasmModule)
       .map(item => item.name).filter(name => name.startsWith('frame_wasm_'));
     assert.deepEqual(exports.sort(), [...references].sort());
+  });
+
+  await check('Portable ungroup selection and caller-owned WASM bounds', async () => {
+    const core = await loadActualBrowserFrameWasmCore();
+    const rows = [
+      {id:'leaf',parent:'outer',type:'group'}, {id:'first',parent:null,type:'group'},
+      {id:'outer',parent:null,type:'group'}, {id:'other',parent:'outer',type:'cube'}
+    ];
+    const lookup = (id,field) => field==='slot' ? rows.findIndex(r=>r.id===id) : rows.find(r=>r.id===id);
+    assert.deepEqual(core.planUngroup(['leaf','outer','first','outer'],lookup),[rows[1],rows[2]]);
+    assert.deepEqual(core.planUngroup(['leaf','first'],lookup),[rows[1],rows[0]]);
+    for(const ids of [[],['outer','other'],['first','missing']])assert.equal(core.planUngroup(ids,lookup),null);
+    rows[2].parent='leaf';
+    assert.equal(core.planUngroup(['first','leaf'],lookup),null);
+    const plan=api.exports.frame_wasm_plan_ungroup_v1, end=api.memory.buffer.byteLength;
+    for(const [ptr,n] of [[0,1],[end-1,1],[end-20,1],[end-24,0xffffffff],[end-25,1],[end-24,0]])
+      assert.equal(plan(ptr,n),0);
   });
 
   // Every integer/floating word boundary, both byte alignments and raw bit patterns.

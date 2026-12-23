@@ -961,9 +961,11 @@ public:
                                                          bool copyMode = false);
     i32                   siblingOrderOf(EntityId id) const;
     bool                  hasCustomSiblingOrder() const { return hasCustomSiblingOrder_; }
+    std::vector<u32>      orderedSlots() const;
     std::vector<Guid128>  orderedGuids() const;
     EntityId              groupSelected(const std::string& name = "Group", bool recordUndo = true);
-    u32                   ungroupSelected(bool recordUndo = true);
+    u32                   ungroup(std::span<const EntityId> ids, bool recordUndo = true);
+    u32                   ungroupSelected(bool recordUndo = true) { return ungroup(selectedEntities(), recordUndo); }
     std::vector<EntityId> duplicateEntities(std::span<const EntityId> rootIds, bool recordUndo = true);
     bool                  deleteEntitiesWithUndo(std::span<const EntityId> ids, bool deleteSubtrees = false);
     bool                  rescaleSelectedOrScene(f64 factor, bool recordUndo = true);
@@ -1092,6 +1094,8 @@ public:
 
     EntityId                     selectedEntity() const { return primarySelected_; }
     EntityId                     hoveredEntity() const { return hovered_; }
+    // Selection chronology survives dense slot compaction. Borrow until the next selection edit.
+    std::span<const EntityId>    selectionOrder() const { return selectedList_; }
     std::vector<EntityId>        selectedEntities() const;
     std::vector<EntityId>        selectedRoots() const; // Excludes entities whose ancestor is also selected
     const std::vector<EntityId>& selectedRootsCached() const;
@@ -1185,6 +1189,7 @@ public:
 private:
     void collectSplineCagesInGenSpace(EntityId owner, EntityId child, std::vector<SplineCageData>& out) const;
     void ensureChildIndex() const;
+    std::vector<u32> orderedRootSlots() const;
     std::span<const u32> childSlotsOf(u32 parentSlot) const;
     void rebuildDepthOrder();
     void markDirtySlot(u32 denseSlot);

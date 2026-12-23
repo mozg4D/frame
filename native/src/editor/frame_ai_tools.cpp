@@ -1873,7 +1873,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 << ",\"selection\":{\"scope\":" << jsonEscapeStr(effScope)
                 << ",\"mode\":" << jsonEscapeStr(liveMode)
                 << ",\"objects\":[";
-            const auto selEnts = scene.selectedEntities();
+            const auto selEnts = scene.selectionOrder();
             for (size_t i = 0; i < selEnts.size(); ++i) {
                 if (i > 0) oss << ",";
                 oss << jsonEscapeStr(scene.guids()[scene.toDense(selEnts[i])].toHex());
@@ -1885,8 +1885,12 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             }
             oss << "]},\"objects\":[";
             const u32 lim = scene.count();
-            for (u32 i = 0; i < lim; ++i) {
-                if (i > 0) oss << ",";
+            // Dense slots change on deletion and recreation. Expose authored
+            // sibling order through ungroup, Undo and Redo.
+            bool firstObject = true;
+            for (u32 i : scene.orderedSlots()) {
+                if (!firstObject) oss << ",";
+                firstObject = false;
                 const EntityId eid = scene.entityIds()[i];
                 const u32 mi = scene.meshIndices()[i];
                 const std::string hashHex = scene.guids()[i].toHex();

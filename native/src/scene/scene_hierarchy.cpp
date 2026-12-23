@@ -1,4 +1,5 @@
 #include "scene_store_internal.hpp"
+#include "editor/ungroup.hpp"
 
 #include <cstring>
 
@@ -32,31 +33,42 @@ i32 SceneStore::siblingOrderOf(EntityId id) const {
     return (s != kInvalidU32 && s < siblingOrders_.size()) ? siblingOrders_[s] : 0;
 }
 
-std::vector<Guid128> SceneStore::orderedGuids() const {
-    const u32 n = count();
-    std::vector<EntityId> roots;
-    roots.reserve(n);
-    for (u32 i = 0; i < n; ++i) {
-        if (parentSlots_[i] == kInvalidU32) roots.push_back(entityIds_[i]);
-    }
-    if (roots.size() > 1) {
-        std::stable_sort(roots.begin(), roots.end(), [&](EntityId a, EntityId b) {
-            return siblingOrderOf(a) < siblingOrderOf(b);
-        });
-    }
-    std::vector<Guid128> out;
-    out.reserve(n);
-    std::unordered_set<u32> seen;
-    seen.reserve(n);
-    auto visit = [&](auto& self, EntityId id) -> void {
-        if (!isAlive(id) || !seen.insert(id.raw).second) return;
-        out.push_back(guids_[handles_.toDense(id)]);
-        for (EntityId c : childrenOf(id)) self(self, c);
+std::vector<u32> SceneStore::orderedRootSlots() const {
+    std::vector<u32> roots;
+    for (u32 s = 0; s < count(); ++s) if (parentSlots_[s] == kInvalidU32) roots.push_back(s);
+    const auto before = [&](u32 a, u32 b) {
+        return siblingOrders_[a] != siblingOrders_[b] ? siblingOrders_[a] < siblingOrders_[b] : a < b;
     };
-    for (EntityId r : roots) visit(visit, r);
-    for (u32 i = 0; i < n; ++i) {
-        if (seen.insert(entityIds_[i].raw).second) out.push_back(guids_[i]);
+    if (!std::is_sorted(roots.begin(), roots.end(), before)) std::sort(roots.begin(), roots.end(), before);
+    return roots;
+}
+
+std::vector<u32> SceneStore::orderedSlots() const {
+    auto pending = orderedRootSlots();
+    if (pending.size() == count()) return pending;
+    std::reverse(pending.begin(), pending.end());
+    std::vector<u32> out;
+    out.reserve(count());
+    while (!pending.empty()) {
+        const u32 slot = pending.back();
+        pending.pop_back();
+        out.push_back(slot);
+        const auto children = childSlotsOf(slot);
+        pending.insert(pending.end(), children.rbegin(), children.rend());
     }
+    // Each object has at most one parent. Cycles are unreachable from roots.
+    if (out.size() != count()) {
+        std::vector<bool> seen(count());
+        for (u32 slot : out) seen[slot] = true;
+        for (u32 i = 0; i < count(); ++i) if (!seen[i]) out.push_back(i);
+    }
+    return out;
+}
+
+std::vector<Guid128> SceneStore::orderedGuids() const {
+    std::vector<Guid128> out;
+    out.reserve(count());
+    for (u32 slot : orderedSlots()) out.push_back(guids_[slot]);
     return out;
 }
 
@@ -840,168 +852,121 @@ EntityId SceneStore::groupSelected(const std::string& name, bool recordUndo) {
     return groupId;
 }
 
-u32 SceneStore::ungroupSelected(bool recordUndo) {
-    const auto roots = selectedRoots();
-    if (roots.empty()) return 0;
+u32 SceneStore::ungroup(std::span<const EntityId> ids, bool recordUndo) {
+    using editor::UngroupRole;
+    if (ids.empty()) return 0;
+    std::vector<editor::UngroupRow> rows;
+    std::vector<u32> slots;
+    std::unordered_map<u32, u32> index;
+    for (EntityId id : ids) {
+        if (!isAlive(id)) return 0;
+        const u32 target = handles_.toDense(id);
+        for (u32 s = target; s != kInvalidU32; s = parentSlots_[s]) {
+            if (!index.emplace(s, static_cast<u32>(slots.size())).second) break;
+            slots.push_back(s);
+            rows.push_back({editor::noParent, siblingOrders_[s], UngroupRole::Ancestor});
+        }
+        rows[index.at(target)].role = kinds_[target] == EntityKind::Group
+            ? UngroupRole::Group : UngroupRole::InvalidTarget;
+    }
+    for (size_t i = 0; i < slots.size(); ++i) {
+        const u32 p = parentSlots_[slots[i]];
+        if (p != kInvalidU32) rows[i].parent = index.at(p);
+    }
+    std::vector<u32> plan(rows.size());
+    const u32 countGroups = editor::planUngroup(rows, plan);
+    if (!countGroups) return 0;
 
-    std::vector<Guid128> beforeSelGuids;
-    for (EntityId sid : selectedEntities()) {
-        if (isAlive(sid)) beforeSelGuids.push_back(guids_[handles_.toDense(sid)]);
+    // Read child ranges before any parent or dense slot changes. A sibling
+    // list shared by several groups is spliced and journaled only once.
+    std::vector<EntityId> groups, lifted;
+    std::unordered_set<u32> removed, parents;
+    for (u32 i = 0; i < countGroups; ++i) {
+        const u32 g = slots[plan[i]];
+        groups.push_back(entityIds_[g]);
+        removed.insert(g);
+        parents.insert(parentSlots_[g]);
+        for (u32 child : childSlotsOf(g)) lifted.push_back(entityIds_[child]);
+    }
+
+    struct OrderChange { Guid128 guid; i32 before, after; };
+    const auto changes = std::make_shared<std::vector<OrderChange>>();
+    auto splice = [&](std::span<const u32> siblings) {
+        i32 order = 0;
+        auto assign = [&](u32 s) {
+            if (siblingOrders_[s] != order) changes->push_back({guids_[s], siblingOrders_[s], order});
+            order += 16;
+        };
+        for (u32 s : siblings) {
+            if (removed.contains(s)) {
+                for (u32 child : childSlotsOf(s)) assign(child);
+            } else assign(s);
+        }
+        nextSiblingOrder_ = std::max(nextSiblingOrder_, order);
+    };
+    for (u32 p : parents) {
+        if (p != kInvalidU32) splice(childSlotsOf(p));
+        else splice(orderedRootSlots());
     }
 
     HistoryEntry hist{};
     hist.label = "Ungroup";
-    if (recordUndo && !beforeSelGuids.empty()) {
-        HistoryCustomOp selBefore{};
-        selBefore.approxBytes = beforeSelGuids.size() * sizeof(Guid128) + 64u;
-        selBefore.undoFn = [this, beforeSelGuids]() {
-            std::vector<EntityId> ids;
-            for (const Guid128& g : beforeSelGuids) {
-                const EntityId eid = findByGuid(g);
-                if (eid.isValid() && isAlive(eid)) ids.push_back(eid);
+    if (recordUndo) {
+        const auto beforePrimary = isAlive(primarySelected_) ? guids_[handles_.toDense(primarySelected_)] : Guid128{};
+        std::vector<Guid128> before, after;
+        for (EntityId id : selectionOrder()) before.push_back(guids_[handles_.toDense(id)]);
+        for (EntityId id : lifted) after.push_back(guids_[handles_.toDense(id)]);
+        const Guid128 afterPrimary = after.empty() ? Guid128{} : after.front();
+        const auto bytes = vectorHeapBytes(*changes) + vectorHeapBytes(before) + vectorHeapBytes(after);
+        auto restore = [this, changes]
+                       (bool redo, bool custom, const std::vector<Guid128>& selected, Guid128 primary) {
+            for (const auto& change : *changes) {
+                const u32 slot = handles_.toDense(findByGuid(change.guid));
+                if (slot != kInvalidU32) siblingOrders_[slot] = redo ? change.after : change.before;
             }
-            setSelection(ids);
+            hasCustomSiblingOrder_ = custom;
+            ++structureRevision_;
+            std::vector<EntityId> selection;
+            for (Guid128 guid : selected) if (auto id = findByGuid(guid); id.isValid()) selection.push_back(id);
+            setSelectionWithPrimary(selection, findByGuid(primary));
         };
-        hist.ops.push_back(std::move(selBefore));
-    }
-    std::vector<EntityId> lifted;
-    u32 ungroupedCount = 0;
-
-    for (EntityId gid : roots) {
-        if (!isAlive(gid)) continue;
-        const u32 gSlot = handles_.toDense(gid);
-        if (kinds_[gSlot] != EntityKind::Group) continue;
-
-        const EntityId grandParent = parentOf(gid);
-        const u32 gpSlot = grandParent.isValid() ? handles_.toDense(grandParent) : kInvalidU32;
-        const bool gpIsCloner = (gpSlot != kInvalidU32 && kinds_[gpSlot] == EntityKind::Cloner);
-        const Guid128  gGuid       = guids_[gSlot];
-        const Guid128  gpGuid      = (gpSlot != kInvalidU32) ? guids_[gpSlot] : Guid128{};
-        const Mat4d    invGpWorld  = (gpSlot != kInvalidU32 && !gpIsCloner)
-                                         ? Mat4d::inverseAffine(worldTransforms_[gpSlot])
-                                         : Mat4d::identity();
-
-        // Gather current grandparent siblings in display order so kids replace Group in place!
-        std::vector<EntityId> gpSibs;
-        for (u32 i = 0; i < count(); ++i) {
-            if (parentSlots_[i] == gpSlot) gpSibs.push_back(entityIds_[i]);
-        }
-        std::stable_sort(gpSibs.begin(), gpSibs.end(), [&](EntityId a, EntityId b) {
-            return siblingOrderOf(a) < siblingOrderOf(b);
-        });
-        const auto kids = childrenOf(gid);
-
-        // Capture GUID-keyed sibling orders before ungrouping (for exact Undo!)
-        std::vector<std::pair<Guid128, i32>> beforeOrders;
-        beforeOrders.reserve(gpSibs.size() + kids.size());
-        for (EntityId sId : gpSibs) {
-            const u32 ss = handles_.toDense(sId);
-            beforeOrders.emplace_back(guids_[ss], siblingOrders_[ss]);
-        }
-        for (EntityId cId : kids) {
-            const u32 cs = handles_.toDense(cId);
-            beforeOrders.emplace_back(guids_[cs], siblingOrders_[cs]);
-        }
-
-        // Build flattened sibling list replacing `gid` with `kids` in exact authored order
-        std::vector<EntityId> flattened;
-        flattened.reserve(gpSibs.size() + kids.size());
-        for (EntityId sId : gpSibs) {
-            if (sId == gid) {
-                flattened.insert(flattened.end(), kids.begin(), kids.end());
-            } else {
-                flattened.push_back(sId);
-            }
-        }
-        std::vector<std::pair<Guid128, i32>> afterOrders;
-        afterOrders.reserve(flattened.size());
-        for (size_t idx = 0; idx < flattened.size(); ++idx) {
-            const u32 fs = handles_.toDense(flattened[idx]);
-            const i32 ord = static_cast<i32>(idx * 16u);
-            siblingOrders_[fs] = ord;
-            afterOrders.emplace_back(guids_[fs], ord);
-        }
-        if (static_cast<i32>(flattened.size() * 16u + 16u) > nextSiblingOrder_) {
-            nextSiblingOrder_ = static_cast<i32>(flattened.size() * 16u + 16u);
-        }
-        const bool wasCustom = hasCustomSiblingOrder_;
-        hasCustomSiblingOrder_ = true;
-
-        // Push order restoration op BEFORE reparent/delete so Undo restores Group first, then exact siblingOrders!
-        if (recordUndo && !beforeOrders.empty()) {
-            HistoryCustomOp ordOp{};
-            ordOp.approxBytes = vectorHeapBytes(beforeOrders) + vectorHeapBytes(afterOrders);
-            auto undoFn = [this, b = std::move(beforeOrders), wasCustom]() {
-                for (const auto& [g, ord] : b) {
-                    const EntityId eid = findByGuid(g);
-                    if (eid.isValid()) siblingOrders_[handles_.toDense(eid)] = ord;
-                }
-                hasCustomSiblingOrder_ = wasCustom;
-                ++structureRevision_;
-            };
-            auto redoFn = [this, a = std::move(afterOrders)]() {
-                for (const auto& [g, ord] : a) {
-                    const EntityId eid = findByGuid(g);
-                    if (eid.isValid()) siblingOrders_[handles_.toDense(eid)] = ord;
-                }
-                hasCustomSiblingOrder_ = true;
-                ++structureRevision_;
-            };
-            ordOp.approxBytes += sizeof(undoFn) + sizeof(redoFn) + 64u;
-            ordOp.undoFn = std::move(undoFn);
-            ordOp.redoFn = std::move(redoFn);
-            hist.ops.push_back(std::move(ordOp));
-        }
-
-        for (EntityId child : kids) {
-            const u32 cs = handles_.toDense(child);
-            const Guid128 cGuid = guids_[cs];
-            const Mat4d beforeLocal = localTransforms_[cs];
-            const Mat4d afterLocal  = (gpSlot != kInvalidU32 && !gpIsCloner)
-                                          ? Mat4d::mulAffine(invGpWorld, worldTransforms_[cs])
-                                          : worldTransforms_[cs];
-            parentSlots_[cs]     = gpSlot;
-            localTransforms_[cs] = afterLocal;
-            lifted.push_back(child);
-            if (recordUndo) {
-                hist.ops.push_back(HistoryReparentOp{cGuid, gGuid, gpGuid, beforeLocal, afterLocal});
-            }
-        }
-
-        if (recordUndo) {
-            EntitySnapshot gSnap = snapshotEntity(gid);
-            gSnap.flags &= static_cast<u8>(~kEntitySelected);
-            hist.ops.push_back(HistoryEntityDeleteOp{std::move(gSnap), {}});
-        }
-        destroyEntity(gid);
-        ++ungroupedCount;
+        // Undo runs after group recreation. Redo selects the surviving children
+        // before removal. Both paths also handle an empty selection.
+        HistoryCustomOp state{};
+        state.undoFn = [restore, custom = hasCustomSiblingOrder_, before = std::move(before), beforePrimary]() {
+            restore(false, custom, before, beforePrimary);
+        };
+        state.redoFn = [restore, after = std::move(after), afterPrimary]() {
+            restore(true, true, after, afterPrimary);
+        };
+        state.approxBytes = bytes + 2 * sizeof(restore) + 192;
+        hist.ops.reserve(1 + groups.size() + lifted.size());
+        hist.ops.push_back(std::move(state));
     }
 
-    if (ungroupedCount > 0) {
-        depthOrderDirty_      = true;
-        allTransformsDirty_   = true;
-        fullGpuUploadPending_ = true;
-        if (!lifted.empty()) setSelection(lifted);
-        if (recordUndo && !hist.ops.empty()) {
-            std::vector<Guid128> afterSelGuids;
-            for (EntityId sid : lifted) {
-                if (isAlive(sid)) afterSelGuids.push_back(guids_[handles_.toDense(sid)]);
-            }
-            HistoryCustomOp selAfter{};
-            selAfter.approxBytes = afterSelGuids.size() * sizeof(Guid128) + 64u;
-            selAfter.redoFn = [this, afterSelGuids]() {
-                std::vector<EntityId> ids;
-                for (const Guid128& g : afterSelGuids) {
-                    const EntityId eid = findByGuid(g);
-                    if (eid.isValid() && isAlive(eid)) ids.push_back(eid);
-                }
-                setSelection(ids);
-            };
-            hist.ops.push_back(std::move(selAfter));
-            commitHistory(std::move(hist));
+    for (EntityId child : lifted) {
+        const u32 s = handles_.toDense(child), group = parentSlots_[s], parent = parentSlots_[group];
+        // Compose the authored locals directly, including edits made earlier
+        // in the same batch before the next hierarchy evaluation.
+        const Mat4d local = Mat4d::mulAffine(localTransforms_[group], localTransforms_[s]);
+        if (recordUndo) hist.ops.push_back(HistoryReparentOp{guids_[s], guids_[group],
+            parent == kInvalidU32 ? Guid128{} : guids_[parent], localTransforms_[s], local});
+        parentSlots_[s] = parent;
+        localTransforms_[s] = local;
+    }
+    if (recordUndo) {
+        for (EntityId group : groups) {
+            auto snap = snapshotEntity(group);
+            snap.flags &= static_cast<u8>(~kEntitySelected);
+            hist.ops.push_back(HistoryEntityDeleteOp{std::move(snap), {}});
         }
     }
-    return ungroupedCount;
+    for (const auto& change : *changes) siblingOrders_[handles_.toDense(findByGuid(change.guid))] = change.after;
+    hasCustomSiblingOrder_ = true;
+    setSelectionWithPrimary(lifted, lifted.empty() ? EntityId::invalid() : lifted.front());
+    destroyEntitiesBatch(groups);
+    if (recordUndo) commitHistory(std::move(hist));
+    return countGroups;
 }
 
 std::vector<EntityId> SceneStore::duplicateEntities(std::span<const EntityId> rootIds, bool recordUndo) {

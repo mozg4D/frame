@@ -169,9 +169,9 @@ $py = "native/build/inventory-env/Scripts/python.exe"
 ```
 
 For the live comparison, use hardware WebGPU at DPR 1 and desktop DX12.
-`--inventory-only` captures the two registries and exercises explicit ungroup
-in fresh, isolated documents. `--ungroup-only` also requires both hosts to
-accept the edit. This stricter test exposes the open U2 divergence on U0.
+`--inventory-only` and `--ungroup-only` capture the two registries and require
+the U1.2 ungroup checks on both hosts in fresh documents. The same checks run
+in the release pair. The U1.1 receipt records the original desktop failure.
 
 ```powershell
 native\build-inventory.cmd
@@ -181,8 +181,9 @@ node tests/runtime-pair.mjs --inventory-only
 
 The build uses private Ninja trees, MSVC `/MAP` and Emscripten
 `--emit-symbol-map` on the speed profile. It does not deploy artifacts.
-Use `--desktop <directory>` to supply a matching `frame_native.map` and
-`frame_native.exe` from a release link. Check `links.sameCode` before attributing
+Use `--desktop <directory>` and `--wasm <directory>` for release builds that
+already emitted the maps. Each directory must contain the CMake-generated
+source identity, Ninja graph, image and map from that build. Check `links.sameCode` before attributing
 the map to shipping machine code. A fresh MSVC build can differ in layout.
 WASM must match byte for byte. Linked names can be folded, overloaded or
 inlined. Keep actual entry and commit traces separate.
@@ -196,6 +197,19 @@ inlined. Keep actual entry and commit traces separate.
 | `blocks.json`, `shaders.json`, `parse-review.json` | HTML boundaries, shader declarations and reviewed grammar recoveries. An unreviewed recovery stops generation. |
 | `links.json`, `dormant.json` | Final symbol indices, object and library evidence, exports, shadowed handlers and external loader. An absent literal reference alone cannot establish dead code. |
 | `summary.json` | Source fingerprints, host and link identity, counts, checks and route digests. Keep the reviewed receipt in `native/evidence/`. |
+
+### Portable ungroup targets (U1.2)
+
+The portable CPU suite is `frame_core_tests --suite=PortableUngroup`. It covers
+invalid projections, multiple groups sharing a parent, reversed and duplicate
+requests, shear before evaluation, empty selection, primary selection and
+atomic rollback. Run `npm run test:wasm:matrix` for the actual browser adapter
+and malformed ABI spans. Run `node tests/runtime-pair.mjs --ungroup-only` for
+the release pair. The browser assertions compare both `selection.objects`
+and `selection.nativeObjects` after each replay. In the speed build, LTO may
+inline the handler into the sole exported caller. The report checks the
+versioned export, its host reference, the planner's symbol evidence and the
+desktop object. U1.3 adds the execution and commit evidence.
 
 During migration, omit `--check` to generate a candidate. Compare the reports
 before updating the receipt. A command new to either registry or the static

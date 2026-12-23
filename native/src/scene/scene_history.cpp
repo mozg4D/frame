@@ -112,7 +112,7 @@ bool SceneStore::beginAtomicBatch(size_t calls, u64 byteLimit) {
 #if defined(__cpp_exceptions)
     try {
 #endif
-        const auto selected = selectedEntities();
+        const auto selected = selectionOrder();
         if (selected.size() > (limit - used - calls * sizeof(HistoryEntry)) / sizeof(Guid128)) return false;
         batch.selection.reserve(selected.size());
         for (const auto id : selected) batch.selection.push_back(guids_[handles_.toDense(id)]);

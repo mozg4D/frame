@@ -1,5 +1,5 @@
 // Bump with the visible application version for each published runtime release.
-const VERSION='2026 22 dec 23:45',CACHE='frame-native-'+VERSION,ROOT=self.registration.scope;
+const VERSION='2026 23 dec 20:54',CACHE='frame-native-'+VERSION,ROOT=self.registration.scope;
 const SHELL=new URL('index.html',ROOT).href;
 const CORE=["index.html","manifest.webmanifest","wasm/frame-core.wasm","frame-icon.svg"];
 const EXTRA_ICONS=["frame-icon-192.png","frame-icon-512.png","frame-icon-maskable-512.png","frame-hash-256.png","frame.ico"];

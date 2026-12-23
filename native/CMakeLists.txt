@@ -130,6 +130,7 @@ target_link_libraries(frame_geometry PUBLIC frame_core meshoptimizer)
 
 add_library(frame_scene STATIC
     ${FRAME_SCENE_SOURCES}
+    ${FRAME_PORTABLE_EDITOR_SOURCES}
 )
 target_include_directories(frame_scene PUBLIC src)
 target_link_libraries(frame_scene PUBLIC frame_core frame_geometry)
