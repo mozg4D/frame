@@ -383,10 +383,24 @@ inline bool probeHubHealth(std::uint16_t port) {
     if (::connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
         const char* req = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
         if (sendAll(s, req, std::strlen(req))) {
-            char buf[512]{};
-            const int n = ::recv(s, buf, sizeof(buf) - 1, 0);
-            if (n > 0 && std::string_view(buf, static_cast<std::size_t>(n)).find("frame-hub") != std::string_view::npos) {
-                ok = true;
+            // The server writes headers and JSON separately. TCP can split
+            // either write. Read the bounded health reply through clean EOF.
+            char buf[4096];
+            size_t used = 0;
+            while (used < sizeof(buf)) {
+                const int n = ::recv(s, buf + used, static_cast<int>(sizeof(buf) - used), 0);
+                if (n < 0) break;
+                if (n == 0) {
+                    const std::string_view response(buf, used);
+                    const auto body = response.find("\r\n\r\n");
+                    Json h;
+                    ok = response.starts_with("HTTP/1.1 200 ") && body != response.npos &&
+                         parseJson(response.substr(body + 4), h) && h.isObject() &&
+                         h.getString("service") == "frame-hub" && h.getBool("ok", false) &&
+                         h.getNumber("port", 0) == port;
+                    break;
+                }
+                used += static_cast<size_t>(n);
             }
         }
     }

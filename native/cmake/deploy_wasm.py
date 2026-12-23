@@ -22,7 +22,15 @@ if count != 1:
 header = (root / "native/src/editor/command_service.hpp").read_text(encoding="utf-8")
 entries = re.findall(r'"([\w.]+)", "([^"]+)",\s*R"json\((.*?)\)json"', header)
 registry = {name: [help_text, json.loads(schema)] for name, help_text, schema in entries}
-if set(registry) != {"scene.ungroup", "api.batch"}:
+numbers = dict(re.findall(r"(\w+) = (\d+)", header.split("enum class HistoryPolicy")[0]))
+operations = {name: int(numbers[key]) for key, name in re.findall(r'\{Operation::(\w+), "([\w.]+)"\}', header)}
+if len(operations) != len(numbers) or len(set(operations.values())) != len(numbers):
+    raise SystemExit("Incomplete command entry points")
+updated, count = re.subn(r"const editorOperations=.*?; // generated", lambda _:
+    "const editorOperations=" + json.dumps(operations, separators=(",", ":")) + "; // generated", updated)
+if count != 1:
+    raise SystemExit("Expected one embedded command table")
+if set(registry) != {"scene.ungroup", "scene.group", "api.batch"}:
     raise SystemExit("Incomplete portable command registry")
 updated, count = re.subn(r"const editorCommands=.*?; // generated", lambda _:
     "const editorCommands=" + json.dumps(registry, separators=(",", ":")) + "; // generated", updated)

@@ -1143,6 +1143,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             if (parentArg && parentArg->isValid() && !scene.isAlive(*parentArg)) {
                 return {false, "Parent entity not alive"};
             }
+            const bool groupType = t == "group" || t == "empty";
             const bool profileGenerator = t == "extrude" || t == "lathe" || t == "sweep";
             const auto* inputs = CommandBus::getArg<std::vector<EntityId>>(args, "inputs");
             if (inputs && !inputs->empty()) {
@@ -1152,6 +1153,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                         return {false, "Parent/input would create a hierarchy cycle"};
                     }
                 }
+                if (groupType) return {false, "inputs require a generator"};
                 if (!profileGenerator) scene.setSelection(*inputs);
             }
 
@@ -1182,12 +1184,11 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 res = createBoolean(scene);
             } else if (t == "unite") {
                 res = createUnite(scene);
-            } else if (t == "group" || t == "empty") {
-                EntityCreateDesc group{};
-                group.kind = EntityKind::Group;
+            } else if (groupType) {
                 const auto* name = CommandBus::getArg<std::string>(args, "name");
-                group.name = name ? *name : "Group";
-                res = {true, "Created Group", createSelectedEntityWithUndo(scene, group, "Create Group")};
+                const auto id = scene.createGroup(parentArg ? *parentArg : EntityId::invalid(), name ? *name : "Group");
+                if (!id.isValid()) return {false, "Invalid group parent"};
+                res = {true, "Created Group", id};
             } else if (t == "instance" || t == "fileinstance" || t == "file_instance") {
                 std::string file, object;
                 if (t == "instance" || !extractJsonStringField(pView, "path", file))
@@ -1253,7 +1254,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     meshes->push_back(std::move(loaded.mesh));
                 }
                 auto beforeSelection = captureSelectionGuids(scene);
-                const EntityId id = scene.createEntity(d);
+                const EntityId id = scene.createEntity(d, SceneStore::Insert::Front);
                 if (!loaded.materialTags.empty()) scene.setMaterialTags(id, std::move(loaded.materialTags));
                 if (t == "car" && desiredPreset != "blue") scene.applyStockCarColorPreset(id, desiredPreset, false);
                 HistoryEntry history{};
@@ -1315,7 +1316,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 if (const auto* nm = CommandBus::getArg<std::string>(args, "name")) {
                     scene.setName(res.affectedEntity, *nm);
                 }
-                if (parentArg && parentArg->isValid() && scene.isAlive(*parentArg)) {
+                if (!groupType && parentArg && parentArg->isValid() && scene.isAlive(*parentArg)) {
                     scene.reparentEntity(res.affectedEntity, *parentArg, true, false);
                 }
                 // Ensure every explicit input is owned by the created generator (preserving inputs order).
@@ -1332,7 +1333,8 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 if (!pView.empty()) {
                     applyCanonicalParamsJson(res.affectedEntity, pView);
                 }
-                scene.refreshLastCreateUndoSnapshot(res.affectedEntity);
+                if (!groupType) scene.refreshLastCreateUndoSnapshot(res.affectedEntity,
+                    inputs ? std::span<const EntityId>(*inputs) : std::span<const EntityId>{});
                 {
                     JobSystem jobs(1);
                     scene.evaluateHierarchy(jobs);
@@ -1588,10 +1590,11 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 }
             }
 
+            if (afterPar != beforePar && !scene.reparentEntity(id, afterPar, true, false))
+                return {false, "Invalid parent or dependency cycle"};
             if (afterName != beforeName) scene.setName(id, afterName);
             if (afterVis != beforeVis)   scene.setVisible(id, afterVis);
             if (afterEn != beforeEn)     scene.setEnabled(id, afterEn);
-            if (afterPar != beforePar)   scene.reparentEntity(id, afterPar, true, false);
 
             bool paramsChanged = false;
             if (const auto* pj = CommandBus::getArg<std::string>(args, "params"); pj && !pj->empty()) {
@@ -1753,7 +1756,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 }
             }
 
-            scene.setSelection(list);
+            scene.setSelectionWithPrimary(list, list.empty() ? EntityId::invalid() : list.front());
             setLiveSelectionMode(state, mode);
             state->selectedComponents = parsedComps;
             bool canComp = false;
@@ -1888,7 +1891,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             // Dense slots change on deletion and recreation. Expose authored
             // sibling order through ungroup, Undo and Redo.
             bool firstObject = true;
-            for (u32 i : scene.orderedSlots()) {
+            for (u32 i : scene.authoredSlots()) {
                 if (!firstObject) oss << ",";
                 firstObject = false;
                 const EntityId eid = scene.entityIds()[i];

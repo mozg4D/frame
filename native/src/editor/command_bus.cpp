@@ -11,35 +11,31 @@
 
 namespace frame::editor {
 
-std::vector<Guid128> captureSelectionGuids(const SceneStore& scene) {
-    const auto selected = scene.selectedEntities();
-    const EntityId primary = scene.selectedEntity();
-    std::vector<Guid128> guids;
-    guids.reserve(selected.size());
-    for (EntityId id : selected) {
-        if (id != primary) guids.push_back(scene.guids()[scene.toDense(id)]);
+CreationSelection captureSelectionGuids(const SceneStore& scene) {
+    CreationSelection result{};
+    const auto primary = scene.selectedEntity();
+    for (EntityId id : scene.selectionOrder()) {
+        result.ordered.push_back(scene.guids()[scene.toDense(id)]);
+        if (id == primary) result.primary = result.ordered.back();
     }
-    if (std::find(selected.begin(), selected.end(), primary) != selected.end()) {
-        guids.push_back(scene.guids()[scene.toDense(primary)]);
-    }
-    return guids;
+    return result;
 }
 
 void commitCreationWithSelection(SceneStore& scene,
                                  HistoryEntry&& history,
                                  EntityId created,
-                                 std::vector<Guid128> beforeSelection) {
+                                 CreationSelection beforeSelection) {
     const Guid128 createdGuid = scene.guids()[scene.toDense(created)];
     HistoryCustomOp selection{};
-    selection.approxBytes = static_cast<u64>(beforeSelection.capacity() + 1) * sizeof(Guid128);
+    selection.approxBytes = static_cast<u64>(beforeSelection.ordered.capacity() + 2) * sizeof(Guid128);
     selection.undoFn = [&scene, beforeSelection = std::move(beforeSelection)]() {
         std::vector<EntityId> selected;
-        selected.reserve(beforeSelection.size());
-        for (const Guid128& guid : beforeSelection) {
+        selected.reserve(beforeSelection.ordered.size());
+        for (const Guid128& guid : beforeSelection.ordered) {
             const EntityId id = scene.findByGuid(guid);
             if (id.isValid()) selected.push_back(id);
         }
-        scene.setSelection(selected);
+        scene.setSelectionWithPrimary(selected, scene.findByGuid(beforeSelection.primary));
     };
     selection.redoFn = [&scene, createdGuid]() {
         scene.selectSingle(scene.findByGuid(createdGuid));
@@ -56,7 +52,7 @@ EntityId createSelectedEntityWithUndo(SceneStore& scene,
                                      const EntityCreateDesc& desc,
                                      const std::string& label) {
     auto beforeSelection = captureSelectionGuids(scene);
-    const EntityId id = scene.createEntity(desc);
+    const EntityId id = scene.createEntity(desc, SceneStore::Insert::Front);
     HistoryEntry history{};
     history.label = label;
     history.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(id)});
@@ -174,11 +170,11 @@ bool CommandBus::validate(std::string_view name, const CommandArgs& args, std::s
 }
 
 CommandResult CommandBus::dispatch(std::string_view name, const CommandArgs& args, uint32_t batchTicket) {
-    const auto* spec = commandSpec(name);
-    const bool ungroup = spec && spec->operation == Operation::Ungroup;
-    const bool direct = ungroup && !batchTicket;
-    const auto ticket = direct ? service.open(Operation::Ungroup, 1, false, false, busy()) : batchTicket;
-    if (ungroup && (!service.owns(ticket) || (!direct && busy())))
+    const auto operation = operationFor(name);
+    const bool managed = operation && *operation != Operation::Batch;
+    const bool direct = managed && !batchTicket;
+    const auto ticket = direct ? service.open(*operation, 1, false, false, busy()) : batchTicket;
+    if (managed && (!service.owns(ticket) || (!direct && busy())))
         return {false, "Finish the active editor gesture first", {}, "BUSY"};
     struct Release {
         CommandService& service;
@@ -217,7 +213,7 @@ CommandResult CommandBus::dispatch(std::string_view name, const CommandArgs& arg
     }
 
     if (direct) service.step(ticket, res.ok);
-    if (ungroup && !res.ok && !res.code) res.code = "INVALID_ARGUMENT";
+    if (commandSpec(name) && !res.ok && !res.code) res.code = "INVALID_ARGUMENT";
     if (log_.size() >= kMaxLogEntries) {
         log_.erase(log_.begin());
     }
@@ -287,15 +283,12 @@ void registerCoreSceneCommands(CommandBus& bus,
     };
 
     bus.registerCommand(
-        {"scene.group", "Wrap specified entity ids in a new Group preserving world frames (one Undo)",
+        {"scene.group", std::string(commandSpec("scene.group")->description),
          {{"ids", ArgType::EntityList, true}}},
         [&scene](const CommandArgs& args) -> CommandResult {
             const auto& ids = *CommandBus::getArg<std::vector<EntityId>>(args, "ids");
-            if (ids.empty()) return {false, "No entities provided to group"};
-            for (EntityId id : ids) if (!scene.isAlive(id)) return {false, "Entity not alive"};
-            scene.setSelection(ids);
-            const EntityId gid = scene.groupSelected("Group", true);
-            if (!gid.isValid()) return {false, "No entities selected to group"};
+            const EntityId gid = scene.group(ids, "Group", true);
+            if (!gid.isValid()) return {false, "Choose objects"};
             return {true, "Grouped selection", gid};
         });
 

@@ -747,9 +747,15 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             const bool editPivot = !explicitIds && livePivot;
             std::vector<EntityId> roots;
             if (explicitIds) {
+                std::unordered_set<u32> requested;
                 for (EntityId id : *explicitIds) {
-                    if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
-                    roots.push_back(id);
+                    if (!scene.isAlive(id)) return {false, "Entity not alive"};
+                    if (!requested.insert(id.raw).second) return {false, "Provide distinct transform targets"};
+                }
+                for (EntityId id : *explicitIds) {
+                    EntityId parent = scene.parentOf(id);
+                    while (parent.isValid() && !requested.contains(parent.raw)) parent = scene.parentOf(parent);
+                    if (!parent.isValid()) roots.push_back(id);
                 }
             } else {
                 roots = scene.selectedRoots();
@@ -766,7 +772,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             if (editPivot && (ch == "size" || ch == "scale")) {
                 return {false, "Cannot scale size while Pivot Edit is active"};
             }
-            bool worldSpace = !liveObj;
+            bool worldSpace = explicitIds || !liveObj;
             if (const auto* coords = CommandBus::getArg<std::string>(args, "coordinates"); coords && !coords->empty()) {
                 const std::string c = toLowerCopy(*coords);
                 if (c == "object") worldSpace = false;
@@ -1199,6 +1205,14 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             }
 
             if (std::abs(deltaW.determinant3x3()) < 1e-24) return {false, "Transform is not invertible"};
+            if (explicitIds) {
+                scene.setSelectionWithPrimary(*explicitIds, explicitIds->front());
+                setLiveSelectionMode(state, "object");
+                state->selectionScope = "objects";
+                state->selectedComponents.clear();
+                state->pivotEdit = false;
+                state->coordSpace = worldSpace ? "world" : "object";
+            }
 
             TransformDeltaEntry entry{};
             for (EntityId id : roots) {

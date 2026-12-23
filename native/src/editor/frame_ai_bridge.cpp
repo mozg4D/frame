@@ -731,9 +731,9 @@ bool preflightBatchCall(const JsonVal& callObj,
         outErr = "Batch references belong inside arguments";
         return false;
     }
-    if (argsV && toolName == "scene.ungroup") {
+    if (const auto* spec = commandSpec(toolName); argsV && spec) {
         return validateRefsRecursive(*argsV, callIdx, symbols, legacy, outErr) &&
-               validateInput(inputSchema(Operation::Ungroup), *argsV, outErr, true, legacy);
+               validateInput(inputSchema(spec->operation), *argsV, outErr, true, legacy);
     }
     if (argsV) {
         for (const auto& [k, v] : argsV->oVal) {
@@ -887,11 +887,12 @@ CommandResult invokeToolFromJson(const JsonVal& callObj,
         return true;
     };
 
+    const auto* spec = commandSpec(toolName);
     CommandArgs cargs;
     if (const JsonVal* argsV = callObj.find("args")) {
-        if (toolName == "scene.ungroup" && !prevResults) {
+        if (spec && !prevResults) {
             std::string error;
-            if (!validateInput(inputSchema(Operation::Ungroup), *argsV, error))
+            if (!validateInput(inputSchema(spec->operation), *argsV, error))
                 return {false, error, {}, "INVALID_ARGUMENT"};
         }
         if (argsV->kind != JsonVal::Kind::Object) {
@@ -914,10 +915,10 @@ CommandResult invokeToolFromJson(const JsonVal& callObj,
                 }
                 useV = &resolvedV;
             }
-            if (toolName == "scene.ungroup") {
+            if (spec && spec->operation != Operation::Batch) {
                 if (prevResults) {
                     std::string error;
-                    const auto& schema = *inputSchema(Operation::Ungroup).find("properties")->find("ids");
+                    const auto& schema = *inputSchema(spec->operation).find("properties")->find("ids");
                     if (!validateInput(schema, *useV, error, false, false, "arguments.ids"))
                         return {false, error, {}, "INVALID_ARGUMENT"};
                 }
@@ -941,8 +942,9 @@ CommandResult invokeToolFromJson(const JsonVal& callObj,
         }
     }
     auto result = bus.dispatch(toolName, cargs, ticket);
-    const auto* spec = commandSpec(toolName);
-    if (result.ok && spec && spec->result == ResultType::PromotedObjects) {
+    if (result.ok && spec && spec->result == ResultType::GroupObject) {
+        result.message = formatCanonicalEntityJson(scene, scene.canonicalMeshes(), result.affectedEntity);
+    } else if (result.ok && spec && spec->result == ResultType::PromotedObjects) {
         // Encode only on the JSON boundary. Menu dispatch and the bus log never
         // materialize or retain descriptors. Dense slots can change on deletion.
         result.message = R"({"objects":[)";
@@ -1194,7 +1196,7 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
         }
         auto result = invokeToolFromJson(root, bus, scene, nullptr);
         if (local) local->completed = result.ok;
-        if (callTool && callTool->sVal == "scene.ungroup") {
+        if (callTool && commandSpec(callTool->sVal)) {
             if (local && result.ok) return result.message;
             if (result.ok) return R"({"ok":true,"result":)" + result.message + "}";
             if (!result.code) result.code = "INVALID_ARGUMENT";

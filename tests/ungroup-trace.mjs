@@ -8,7 +8,7 @@ import {connectNativeBridge,repoRoot} from './native-test-harness.mjs';
 import {atomicUngroup,explicitUngroup} from './ungroup-replay.mjs';
 import {instrumentShell,traceBrowser} from './ungroup-trace-web.mjs';
 
-const operation = 'scene.ungroup', symbol = 'frame::editor::planUngroup';
+const operation = 'scene.ungroup', symbol = 'frame::editor::editHierarchy';
 const cases = {explicit:2,emptyIds:'empty',unknownGuid:'unknown',emptyGroup:0,
   repeat1:2,repeat2:2,repeat3:2,mixedTargets:null,nested:1,implicit:1};
 const out = join(repoRoot,'native/build/trace');
@@ -168,11 +168,11 @@ const [image,wasm,map,symbols,html,release,production] = await Promise.all([
 const shell = instrumentShell(html,wasm);
 const stamp = image.readUInt32LE(image.readUInt32LE(60)+8);
 assert.ok(map.subarray(0,256).includes('Timestamp is '+stamp.toString(16)+' '));
-assert.match(map.toString(),/\?planUngroup@editor@frame@@.*frame_scene:ungroup.cpp.obj/);
+assert.match(map.toString(),/\?editHierarchy@editor@frame@@.*frame_scene:ungroup.cpp.obj/);
 assert.ok(symbols.includes(symbol+'('),'Expected planner or its inlined sort helpers');
 const exportsOf = bytes=>WebAssembly.Module.exports(new WebAssembly.Module(bytes)).map(e=>e.name);
 const exports = exportsOf(wasm);
-for (const name of ['frame_wasm_plan_ungroup_v1','frame_test_ungroup_entries']) {
+for (const name of ['frame_wasm_edit_hierarchy_v1','frame_test_ungroup_entries']) {
   assert.ok(exports.includes(name) && symbols.includes(':'+name));
 }
 assert.deepEqual(exports.filter(e=>e!=='frame_test_ungroup_entries').sort(),exportsOf(production).sort());

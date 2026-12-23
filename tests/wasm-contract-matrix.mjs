@@ -124,14 +124,29 @@ export async function wasmContractMatrix() {
       {id:'outer',parent:null,type:'group'}, {id:'other',parent:'outer',type:'cube'}
     ];
     const lookup = (id,field) => field==='slot' ? rows.findIndex(r=>r.id===id) : rows.find(r=>r.id===id);
-    assert.deepEqual(core.planUngroup(['leaf','outer','first','outer'],lookup),[rows[1],rows[2]]);
-    assert.deepEqual(core.planUngroup(['leaf','first'],lookup),[rows[1],rows[0]]);
-    for(const ids of [[],['outer','other'],['first','missing']])assert.equal(core.planUngroup(ids,lookup),null);
+    const plan=(op,ids)=>core.editHierarchy(op,ids,lookup,id=>rows.filter(n=>n.parent===id));
+    const [leaf,first,outer,other]=rows;
+    const ungroup=ids=>plan(1,ids);
+    assert.deepEqual(ungroup(['leaf','outer','first','outer']),[
+      {node:first,parent:null,anchor:first},{node:outer,parent:null,anchor:outer},
+      {node:leaf,parent:null,anchor:outer},{node:other,parent:null,anchor:outer}
+    ]);
+    assert.deepEqual(ungroup(['leaf','first']).map(w=>w.node),[first,leaf]);
+    assert.deepEqual(plan(2,['other','first','other']),[
+      {node:undefined,parent:null,anchor:first},{node:first,parent:undefined,anchor:null},
+      {node:other,parent:undefined,anchor:null}
+    ]);
+    assert.deepEqual(plan(3,['leaf']),[{node:undefined,parent:leaf,anchor:null}]);
+    assert.deepEqual(plan(3,[]),[{node:undefined,parent:null,anchor:null}]);
+    assert.equal(plan(3,['first','leaf']),null);
+    for(const ids of [[],['outer','other'],['first','missing']])assert.equal(ungroup(ids),null);
     rows[2].parent='leaf';
-    assert.equal(core.planUngroup(['first','leaf'],lookup),null);
-    const plan=api.exports.frame_wasm_plan_ungroup_v1, end=api.memory.buffer.byteLength;
-    for(const [ptr,n] of [[0,1],[end-1,1],[end-20,1],[end-24,0xffffffff],[end-25,1],[end-24,0]])
-      assert.equal(plan(ptr,n),0);
+    assert.equal(ungroup(['first','leaf']),null);
+    const edit=api.exports.frame_wasm_edit_hierarchy_v1, end=api.memory.buffer.byteLength;
+    for(const [ptr,n] of [[0,1],[end-1,1],[end-44,1],[end-48,0xffffffff],[end-49,1],[end-8,0]])
+      assert.equal(edit(1,ptr,n),0);
+    assert.equal(edit(3,end-8,0),0);
+    assert.equal(edit(99,end-12,0),0);
   });
 
   // Every integer/floating word boundary, both byte alignments and raw bit patterns.

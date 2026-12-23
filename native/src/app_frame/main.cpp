@@ -6451,6 +6451,12 @@ int main(int argc, char** argv) {
         std::vector<TextureAssetRecord> textures;
     };
     std::optional<FrozenMaterialClipboard> materialClipboard;
+    auto dispatchHistory = [&](bool redo) {
+        admitHistoryBarrier();
+        const auto result = cmdBus.dispatch("edit.history", {{"action", std::string(redo ? "redo" : "undo")}});
+        if (result.ok) compTopoDirty = true;
+    };
+
     auto handleViewportShortcut = [&](const gpu::WindowInputState& kin,
                                       ViewportCamera& targetCam,
                                       u32 targetViewH,
@@ -6506,16 +6512,11 @@ int main(int argc, char** argv) {
         const bool shortcutCtrl  = kin.keyPressedCtrl && !kin.keyPressedAlt;
         const bool shortcutShift = kin.keyPressedShift;
         if (shortcutCtrl && kin.keyPressed == 'Z') {
-            admitHistoryBarrier();
-            if (shortcutShift) scene.redo();
-            else               scene.undo();
-            compTopoDirty = true;
+            dispatchHistory(shortcutShift);
             return;
         }
         if (shortcutCtrl && kin.keyPressed == 'Y') {
-            admitHistoryBarrier();
-            scene.redo();
-            compTopoDirty = true;
+            dispatchHistory(true);
             return;
         }
         if (shortcutCtrl && kin.keyPressed == 'O') {
@@ -8076,8 +8077,8 @@ int main(int argc, char** argv) {
             }
             break;
         }
-        case ui::EditorHostEvent::Undo:              admitHistoryBarrier(); scene.undo(); compTopoDirty = true; break;
-        case ui::EditorHostEvent::Redo:              admitHistoryBarrier(); scene.redo(); compTopoDirty = true; break;
+        case ui::EditorHostEvent::Undo:              dispatchHistory(false); break;
+        case ui::EditorHostEvent::Redo:              dispatchHistory(true); break;
         case ui::EditorHostEvent::CreateCube:        statusBanner = editor::createSolid(scene, "cube").message; editorUi.scrollToSelected(scene); break;
         case ui::EditorHostEvent::CreateSphere:      statusBanner = editor::createSolid(scene, "sphere").message; editorUi.scrollToSelected(scene); break;
         case ui::EditorHostEvent::CreateCylinder:    statusBanner = editor::createSolid(scene, "cylinder").message; editorUi.scrollToSelected(scene); break;

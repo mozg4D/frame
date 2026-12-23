@@ -1,6 +1,6 @@
 # Frame unified core plan
 
-**U2.1 verified. Hold broad manual acceptance.** Continue with **U2.2** in [execution order](#execution-order) on current remote main. Read the [command contract handoff](native/WEB_SYNC.md#u21-command-contract) and pin the different insertion and selection orders before migrating the first document writer. Work through one observable behavior at a time. The first release candidate for user review must pass [the acceptance checklist](#manual-acceptance). Keep completed evidence in the sync log. This file is the single active migration backlog for both editors.
+**U2.2 in progress. Hold broad manual acceptance.** The [small document replay](tests/document-hierarchy.mjs) pins the PWA authoring order, parentage, selection and transforms from [the U2.1 handoff](native/WEB_SYNC.md#u21-command-contract). Work through one observable behavior at a time. The first release candidate for user review must pass [the acceptance checklist](#manual-acceptance). Keep completed evidence in the sync log. This file is the single active migration backlog for both editors.
 
 **Goal.** A user can validate a project in the PWA and trust the same modeling operations in the Windows editor. An edit from the Browser, a viewport, a numeric field, a script, a plugin or AI must reach the same operation. Working PWA behavior is the starting reference. Preserve the UI. When either implementation violates an invariant, write the intended behavior and a failing test before porting it. Protect existing documents and precision.
 

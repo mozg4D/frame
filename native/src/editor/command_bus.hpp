@@ -135,13 +135,16 @@ struct HostViewportAccessor {
 };
 
 // Creation commands restore their before/after selection in the same history
-// entry as the authored entities. GUIDs survive Undo/Redo handle replacement;
-// the primary selection is last so restoring a multi-selection preserves it.
-std::vector<Guid128> captureSelectionGuids(const SceneStore& scene);
+// entry as the authored entities. Keep the ordered list and primary separate.
+struct CreationSelection {
+    std::vector<Guid128> ordered;
+    Guid128 primary;
+};
+CreationSelection captureSelectionGuids(const SceneStore& scene);
 void commitCreationWithSelection(SceneStore& scene,
                                  HistoryEntry&& history,
                                  EntityId created,
-                                 std::vector<Guid128> beforeSelection);
+                                 CreationSelection beforeSelection);
 EntityId createSelectedEntityWithUndo(SceneStore& scene,
                                      const EntityCreateDesc& desc,
                                      const std::string& label);

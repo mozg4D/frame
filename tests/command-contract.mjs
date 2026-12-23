@@ -1,6 +1,7 @@
 // The raw pipe must expose structured results. Do not let a harness silently
 // turn an old success message into a passing command contract.
 import assert from 'node:assert/strict';
+import {documentHierarchy} from './document-hierarchy.mjs';
 import {launch,ready} from '../tools/browser.mjs';
 import {connectNativeBridge,repoRoot,option} from './native-test-harness.mjs';
 import {resolve} from 'node:path';
@@ -45,7 +46,7 @@ async function probe(host,call,raw) {
   await call('transform.set',{ids:[group],channel:'position',axis:0,value:42.25,coordinates:'world'});
   const before=await state();
   const order=before.objects.filter(o=>o[1]===group).map(o=>o[0]);
-  assert.deepEqual(order.slice().sort(),[child,next].sort());
+  assert.deepEqual(order,[next,child]);
   assert.deepEqual(await ungroup([group,missing]),{ok:false,code:'NOT_FOUND',message:'Object not found: '+missing});
   const bad=[];
   for (const args of [{ids:[]},{ids:[1]},{ids:'abc'},{ids:['x'.repeat(4097)]},{id:group}]) {
@@ -89,6 +90,25 @@ async function probe(host,call,raw) {
   }
   const a=await create('A'),b=await create('B',a),c=await create('C',b);
   const initial=await state();
+  for (const args of [{},{ids:[]},{ids:['bad',1]},{ids:[a],parent:b}]) {
+    const error=await raw('scene.group',args);
+    assert.equal(error.code,'INVALID_ARGUMENT',JSON.stringify(error));
+  }
+  assert.equal((await raw('scene.group',{ids:[b,missing]})).code,'NOT_FOUND');
+  assert.deepEqual(await state(),initial);
+  const wrap={name:'scene.group',args:{ids:[c,b,b]},as:'wrapped'};
+  const rollback=await batch({atomic:true,commands:[wrap,lift(missing)]});
+  assert.equal(rollback.rolledBack,true,JSON.stringify(rollback));
+  assert.equal(rollback.failedIndex,1);
+  assert.deepEqual(await state(),initial);
+  const wrapped=await batch({atomic:true,commands:[wrap,lift(ref('wrapped.hash'))]});
+  assert.equal(wrapped.completed,2,JSON.stringify(wrapped));
+  assert.equal(wrapped.results[0].result.parent,a);
+  assert.deepEqual(wrapped.results[1].result.objects.map(o=>o.hash),[b]);
+  assert.deepEqual((await state()).selection,[b]);
+  await undo();
+  assert.deepEqual(await state(),initial);
+  console.log('PASS',host,'Group validation, duplicate and covered roots, result reference and rollback');
   const chained=await batch({atomic:true,commands:[{...lift(a),as:'promoted'},lift(ref('promoted.objects.0.hash'))]});
   assert.equal(chained.completed,2,JSON.stringify(chained));
   assert.equal(chained.results[0].result.objects[0].hash,b);
@@ -147,6 +167,23 @@ async function probe(host,call,raw) {
   assert.equal(refused.state,'failed');
   assert.equal(refused.error.code,'NOT_FOUND');
   console.log('PASS',host,'attributed retry and failed batch receipt');
+
+  await call('scene.new');
+  const solid=async name=>(await call('scene.create',{type:'cube',name})).hash;
+  const one=await solid('One'),two=await solid('Two'),three=await solid('Three');
+  const inputs=[two,three,one];
+  await call('scene.select',{ids:inputs});
+  const prior=await state();
+  assert.deepEqual(prior.objects.map(o=>o[0]),[three,two,one]);
+  const owner=await call('scene.create',{type:'cloner',inputs,params:{type:'radial',count:3}});
+  const assembled=await state();
+  assert.deepEqual(assembled.objects.map(([id,parent])=>[id,parent]),
+    [[owner.hash,null],...inputs.map(id=>[id,owner.hash])]);
+  await undo();
+  assert.deepEqual(await state(),prior);
+  await redo();
+  assert.deepEqual(await state(),assembled);
+  console.log('PASS',host,'explicit generator input order and one history step');
   return {bad,preflight:invalid.length,ordered:true,retry:true,fifo:true,atomic:true};
 }
 try {
@@ -165,7 +202,7 @@ try {
   },[name,args]);
   const rawDesktop=(tool,args)=>desktop.request({op:'call',tool,args});
   const tools=await page.evaluate(()=>frameAI.listTools());
-  for(const name of ['scene.ungroup','api.batch']) {
+  for(const name of ['scene.ungroup','scene.group','api.batch']) {
     const a=tools.find(t=>t.name===name),b=desktop.listTools().find(t=>t.name===name);
     assert.deepEqual(b.inputSchema,a.inputSchema);
     assert.equal(b.description,a.description);
@@ -191,6 +228,8 @@ try {
   await web('edit.history',{action:'undo'});
   assert.equal((await web('scene.inspect')).objects.find(o=>o.hash===child.hash).parent,parent.hash);
   console.log('PASS Browser context menu, held pointer BUSY, coordination read, Undo');
+  const documentStates=await documentHierarchy('PWA',web);
+  assert.equal(await documentHierarchy('EXE',desktop.call),documentStates);
   const browser=await probe('PWA',web,rawWeb);
   const native=await probe('EXE',desktop.call,rawDesktop);
   assert.deepEqual(browser,native);
@@ -200,7 +239,7 @@ try {
   await mkdir(dir,{recursive:true});
   const exe=createHash('sha256').update(await readFile(executable)).digest('hex');
   await writeFile(resolve(dir,'command-contract.json'),JSON.stringify({coreSourceId,exe,adapter,dx12,
-    descriptors:['scene.ungroup','api.batch'],browserMenu:true,gesture:true,browser,native},null,2)+'\n');
+    descriptors:['scene.ungroup','scene.group','api.batch'],documentStates,browserMenu:true,gesture:true,browser,native},null,2)+'\n');
   console.log('PASS command contract',coreSourceId);
 } finally {
   await desktop?.close();

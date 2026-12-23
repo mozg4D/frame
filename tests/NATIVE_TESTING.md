@@ -265,7 +265,7 @@ Commit the candidate first. The harness rejects local changes to the
 measured release files and a different live core source ID. Run the separate
 release and trace checks above before accepting a comparison.
 
-The harness runs original `f0c7990`, accepted `9630a94` and the current
+The harness runs original `f0c7990`, accepted `0ac7da2` and the current
 pair, then reverses the order. Byte-identical accepted and current packages
 share a run. Each launch uses a fresh browser profile and isolated server
 or a fresh `--ai-pipe` process. Startup ends at browser readiness or the
@@ -279,7 +279,10 @@ Time the expanded explicit, nested and repeated selection cases plus the
 atomic success and rollback replays on supported builds only. Use fixture
 names to resolve fresh GUIDs. Verify ordered snapshots within each build
 and compare named hierarchy, world transforms and selection membership
-across hosts. Order differences stay visible in the report.
+across hosts. Retain each older build's order. Current hosts must match on
+every ordered row, local and world matrix and ordered selection. Only the
+browser exposes the duplicate selection from the viewport. Its agreement
+with the Browser tree is checked separately.
 
 Read `tests/results/unified-core/ungroup-baseline.json` for per-call wall
 times, sample counts, median, nearest-rank p95 and maximum. Compare each
@@ -289,7 +292,7 @@ The first response to a regression is to repeat on the same hardware.
 Never mix `ungroup-quick.json` or a private trace build into the reference.
 
 After the run, use `node tests/ungroup-budget.mjs` to compare the current
-pair against [U1.4](../native/evidence/U1.4.json). The check rejects changed
+pair against [U2.1](../native/evidence/U2.1.json) and the alternating control. The check rejects changed
 hardware, software, inputs, state, sample counts and missing operations.
 It requests review when **both** new launches exceed both reference launches
 for the median, p95 or worst time of the same operation. Two launches
@@ -313,7 +316,41 @@ allocation, or interactive latency.
 
 The release build runs `node tests/command-contract.mjs` before copying the candidate EXE. Repeat it with the shipping pair from the repository root. The test opens a fresh isolated WebGPU editor at DPR 1 and a hardware DX12 process. It compares the public descriptions and schemas and checks the raw Windows pipe before any JSON decoder can obscure an old result shape. It also exercises the Browser menu, a held pointer, coordination reads, FIFO, negative preflight cases, chained results, ordinary and atomic failures, Undo, Redo and attributed retries. See `tests/results/unified-core/command-contract.json` for the adapter, binary and core ID.
 
-Run the Windows CPU suite `PortableUngroup` for menu-command admission with a gesture hook and the service state machine. Use `npm run test:wasm:matrix` for caller-owned spans, bounds and stale tickets. Repeat the U1.3 traces and U1.4 release measurements above. The comparison accepts only the specifically reviewed native decoder change. It checks both the historical samples and a simultaneous rerun of the accepted pair. Menu dispatch tests on CPU do not establish physical Windows input or Hub routing.
+Run the Windows CPU suite `PortableUngroup` for menu-command admission with a gesture hook and the service state machine. Use `npm run test:wasm:matrix` for caller-owned spans, bounds and stale tickets. Repeat the U1.3 traces and U1.4 release measurements above. The comparison pins the archived control and the additional ordered document digest. It checks both the historical samples and a simultaneous rerun of the accepted pair. Menu dispatch tests on CPU do not establish physical Windows input or Hub routing.
+
+### Small document hierarchy (U2.2)
+
+The [shared replay](document-hierarchy.mjs) runs from the paired contract and the
+Hub test. Create A and then B under P. The flat authoring rows are B, A, P,
+while a tree traversal visits P first. Preserve those two orders independently.
+Move P to world X = 42.25 mm, reparent an unrelated row, group duplicate and
+reversed targets, dissolve explicit parents, add a child to the moved group
+and create a solid above the group rows. Each history cycle checks GUIDs,
+the selected list and flags, and all local and world matrix elements.
+The command contract also makes a Cloner with three explicit inputs in the
+order Two, Three, One. Preserve that order independently of the front
+insertion policy across Undo and Redo. The nested Cloner release replay
+must still emit seven occurrences.
+
+Run from the repository root on Windows after a successful paired build.
+
+```sh
+node tests/command-contract.mjs
+node tests/document-input.mjs
+node tests/document-hub.mjs
+```
+
+The input test uses a fresh hardware browser at DPR 1 and trusted keyboard
+and pointer events. It covers numeric X, a Browser drop, Group from the
+menu and Alt+G, and keyboard history. The Hub test needs the build's
+`native/build/ReleaseStandalone/frame-hub.exe` and the standard loopback port
+38450. A second stdio client must join the same Hub as a proxy. The test
+uses a temporary desktop profile and a random browser document name. Before
+each call it requires a unique explicit ID for a new matching target. It checks
+the packaged Hub digest and both core IDs, then writes the result to
+`tests/results/unified-core/document-hub.json`. This exercises routed
+`frame_call` independently of the pipe. It does not certify physical Windows
+input, all Hub tools or interactive WebView2.
 
 ## Reports, known failures, and CI
 

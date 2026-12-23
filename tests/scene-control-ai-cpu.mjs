@@ -264,7 +264,9 @@ function harness(html){
  const setViewerMode=()=>{},commit=fn=>fn(),isSplineObject=()=>false,settle=async()=>{},choose=async()=>{},describe=n=>structuredClone(n);
  ${schemaSource}\n${anyParamsSource}
  const register=(name,description,schema,readOnly,fn)=>{handler=fn;inputSchema=schema;};
- ${parameterSource}\n${factorySource}\n${handlerSource}
+ ${parameterSource}\n${factorySource}\n${extractFunction(html,'createOwner')}\n${extractFunction(html,'applyHierarchy')}
+ const frameLookupNode=()=>undefined;
+ ${handlerSource}
  return {call:async a=>{validate(inputSchema,a);return handler(JSON.parse(JSON.stringify(a)));},ui:type=>structuredClone(create(type)),reset:()=>{nodes=[];},count:()=>nodes.length};`;
  return Function('kernel',code)(kernel);
 }
@@ -279,6 +281,7 @@ async function sceneCreateNameCPUChecks(){
    {type:'washer',params:{type:'DIN 9021',size:'M10'},label:'Washer',auto:'DIN 9021 M10'},
    {type:'bolt',params:{type:'DIN 912',size:'M10',length:40},label:'Bolt',auto:'DIN 912 M10*40'},
    {type:'tree',params:{type:'poplar'},label:'Tree',auto:'Poplar'},
+   {type:'group',params:{},label:'Group',auto:'Group'},
    {type:'cube',params:{'size x':17},label:'Cube',auto:'Cube'}
   ];
   for(const c of cases){

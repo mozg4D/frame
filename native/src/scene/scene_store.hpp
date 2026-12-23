@@ -30,6 +30,8 @@
 
 namespace frame {
 
+namespace editor { enum class HierarchyOp : uint32_t; }
+
 enum EntityFlags : u8 {
     kEntityVisible           = 1u << 0,
     kEntitySelected          = 1u << 1,
@@ -613,9 +615,10 @@ public:
     void reserve(u32 capacity);
     void clear();
 
-    EntityId createEntity(const EntityCreateDesc& desc);
+    enum class Insert { Append, Front };
+    EntityId createEntity(const EntityCreateDesc& desc, Insert insert = Insert::Append);
     EntityId createEntityWithUndo(const EntityCreateDesc& desc, const std::string& label = "Create");
-    void     refreshLastCreateUndoSnapshot(EntityId id);
+    void     refreshLastCreateUndoSnapshot(EntityId id, std::span<const EntityId> inputs = {});
     void     destroyEntity(EntityId id);
     void     destroyEntitiesBatch(std::span<const EntityId> ids);
     bool     isAlive(EntityId id) const { return handles_.isAlive(id); }
@@ -962,6 +965,9 @@ public:
     i32                   siblingOrderOf(EntityId id) const;
     bool                  hasCustomSiblingOrder() const { return hasCustomSiblingOrder_; }
     std::vector<u32>      orderedSlots() const;
+    std::vector<u32>      authoredSlots() const;
+    EntityId              createGroup(EntityId parent, const std::string& name);
+    EntityId              group(std::span<const EntityId> ids, const std::string& name, bool recordUndo = true);
     std::vector<Guid128>  orderedGuids() const;
     EntityId              groupSelected(const std::string& name = "Group", bool recordUndo = true);
     u32                   ungroup(std::span<const EntityId> ids, bool recordUndo = true);
@@ -1189,6 +1195,7 @@ public:
 private:
     void collectSplineCagesInGenSpace(EntityId owner, EntityId child, std::vector<SplineCageData>& out) const;
     void ensureChildIndex() const;
+    u32 applyHierarchy(editor::HierarchyOp op, std::span<const EntityId> ids, const std::string& name, bool recordUndo);
     std::vector<u32> orderedRootSlots() const;
     std::span<const u32> childSlotsOf(u32 parentSlot) const;
     void rebuildDepthOrder();
@@ -1381,6 +1388,14 @@ private:
     std::vector<EvaluatedOccurrence> lastEvaluatedOccurrences_;
     std::vector<i32>                 siblingOrders_;
     i32                              nextSiblingOrder_      = 16;
+    i32                              firstSiblingOrder_     = 0;
+    // Conservative across Undo, Redo and deletion. All keys ever assigned
+    // are multiples of this power of two, including restored snapshots.
+    i32                              orderSpacing_          = 16;
+    void noteSiblingOrder(i32 key) {
+        if (key < firstSiblingOrder_) firstSiblingOrder_ = key;
+        while (key & (orderSpacing_ - 1)) orderSpacing_ >>= 1;
+    }
     bool                             hasCustomSiblingOrder_ = false;
 
     // Non-destructive Isolate Mode (never mutates kEntityVisible or Undo history!)

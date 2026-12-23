@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-uEDLnJKBQc2+3pnkbXxT0aHexPzlvTDMbmq6q+38RxE=">
-<meta name="frame-version" content="2026 23 dec 22:50">
+<meta name="frame-wasm" content="sha256-D26Y7cvIYsNLcc79R09QqLs6M3V3HmsuWTvMxzf8d2c=">
+<meta name="frame-version" content="2026 24 dec 00:00">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -17436,7 +17436,7 @@ function add(type){
   if($('frame-engine-canvas').dataset.elementMode!=='object')window.frameEngine?.setViewerMode('element','object');
   const lightPlacement=type==='infinite'?window.frameEngine?.infinitePlacement?.():null;
   commit(() => {
-      const source = node(treeOrder().find(id => selected.has(id)) || focusId), n = create(type);
+      const source = node(treeOrder().find(id => selected.has(id)) || focusId), n = createOwner(type);
       if (isSplineObject(n)) window.frameEngine?.initializeSplineCreation(n);
       if (type === 'instance' && source) {
         n.name = source.name;
@@ -19057,45 +19057,64 @@ FrameViewWindows.onDocument('keydown',
 function animationItems(){
   return animationMenuItems(frameCurrentDescriptors());
 }
-function groupObjects(ids=[...selected]){
-  const wanted=new Set(ids),ordered=treeOrder().filter(id=>wanted.has(id)),top=roots(new Set(ordered));if(!top.length)return null;let group;
-  commit(() => {
-      const first = node(top[0]), at = nodes.indexOf(first), frame =
-        frameEngine.packLocalFrame(first.nativeHash);
-      group = create('group', first.parent);
-      group.creationFrame = frame;
-      nodes.splice(nodes.indexOf(group), 1);
-      nodes.splice(at, 0, group);
-      for (const id of top) node(id).parent = group.id;
-      selected = new Set([group.id]);
-      focusId = anchorId = group.id;
-      selectedTag = null;
-      selectedTags.clear();
-    });
-  frameSelectEngineObjects();
-  return group;
+function groupSelection(){
+  return window.frameAI.call('scene.group',{ids:[...selected]}).catch(error=>console.warn(error.message));
 }
-function ungroupObjects(ids=[...selected]){
-  const groups=globalThis.frameWasm.planUngroup(ids,frameLookupNode);
-  if(!groups)return null;
-  const removed=new Set(groups.map(g=>g.id)), {byParent}=frameHierarchyIndex(), lifted=[];
-  for(const g of groups)for(const child of byParent.get(g.id)||[])lifted.push(child);
-  commit(() => {
-      const next=[];
-      for(const n of nodes){
-        if(removed.has(n.id)){
-          for(const child of byParent.get(n.id)||[])next.push(child);
-        }else if(!removed.has(n.parent))next.push(n);
+// The portable writer specifies row placement, ownership and selection. Keep
+// actual UI records, pose synchronization and binary history on the host.
+function applyHierarchy(writes,name) {
+  const removed=new Set(),replace=new Map(),selection=[];
+  let group;
+  for(const {node:n,parent,anchor} of writes){
+    if(n===undefined){
+      const frame=anchor&&frameEngine.packLocalFrame(anchor.nativeHash);
+      group=create('group',parent?.id??null,name);
+      if(anchor){
+        group.creationFrame=frame;
+        nodes.shift();
+        nodes.splice(nodes.indexOf(anchor),0,group);
       }
-      for(const g of groups)for(const child of byParent.get(g.id)||[])child.parent=g.parent;
-      nodes=next;
-      selected = new Set(lifted.map(n=>n.id));
-      focusId = anchorId = lifted[0]?.id || null;
-      selectedTag = null;
-      selectedTags.clear();
-    });
+      selection.push(group);
+    }else if(n===anchor){
+      replace.set(n,[]);
+      removed.add(n);
+    }else{
+      n.parent=parent===undefined?group.id:parent?.id??null;
+      if(anchor){
+        removed.add(n);
+        replace.get(anchor).push(n);
+        selection.push(n);
+      }
+    }
+  }
+  if(removed.size){
+    const next=[];
+    for(const n of nodes){
+      if(!removed.has(n))next.push(n);
+      else if(replace.has(n))for(const child of replace.get(n))next.push(child);
+    }
+    nodes=next;
+  }
+  selected=new Set(selection.map(n=>n.id));
+  focusId=anchorId=selection[0]?.id??null;
+  selectedTag=null;
+  selectedTags.clear();
+  return selection;
+}
+function createOwner(type,parent=null,name){
+  if(type!=='group')return create(type,parent,name);
+  const writes=globalThis.frameWasm.editHierarchy(3,parent==null?[]:[parent],frameLookupNode);
+  if(!writes)throw Error('Invalid group parent');
+  return applyHierarchy(writes,name)[0];
+}
+function commitHierarchy(op,ids){
+  const byParent=op===1?frameHierarchyIndex().byParent:null;
+  const writes=globalThis.frameWasm.editHierarchy(op,ids,frameLookupNode,id=>byParent.get(id)||[]);
+  if(!writes)return null;
+  let result;
+  commit(()=>{result=applyHierarchy(writes);});
   frameSelectEngineObjects();
-  return lifted;
+  return result;
 }
 async function connectObjects(targets = [...selected].map(node)) {
   const before = snapshot();
@@ -19272,7 +19291,7 @@ function objectMenu(x,y,id=focusId,tagIndex=null,action=null){
     morphable = targets.every(n => ['mesh', 'spline', 'spline_patch'].includes(n.type)),
     ungroupable = targets.length && targets.every(n => n.type === 'group');
   showMenu(x,y,[
-    ['Group',()=>groupObjects()],
+    ['Group',groupSelection],
     ...ungroupable?[['Ungroup',()=>window.frameAI.call('scene.ungroup').catch(error=>console.warn(error.message))]]:[],
     ...children(id).length ? [
       [
@@ -23936,7 +23955,7 @@ FrameViewWindows.onDocument('keydown',e=>{
       });
     return;
   }
-  if(e.altKey&&!ctrl&&!e.shiftKey&&key==='g'&&selected.size){e.preventDefault();groupObjects();return;}
+  if(e.altKey&&!ctrl&&!e.shiftKey&&key==='g'&&selected.size){e.preventDefault();groupSelection();return;}
   if ((e.key === 'Delete' || e.key === 'Backspace') && !e.target.closest?.('[data-field]')) {
     e.preventDefault();
     remove();
@@ -38128,35 +38147,41 @@ const FrameWasmCore=(()=>{
         return td.decode(bytes.subarray(0,bytes.indexOf(0)));
       }finally{ex.frame_wasm_free(ptr);}
     },
-    planUngroup(ids,lookup){
+    editHierarchy(op,ids,lookup,children){
       requireReady();
       const targets=new Set(ids),index=new Map(),rows=[];
+      const append=n=>{index.set(n.id,rows.length);rows.push(n);};
       for(const id of targets){
         for(let at=id;at!=null&&!index.has(at);){
           const n=lookup(at);
           if(!n)return null;
-          index.set(at,rows.length);
-          rows.push(n);
-          at=n.parent;
+          append(n);
+          at=op===3?null:n.parent;
         }
+        if(op===1)for(const child of children(id))if(!index.has(child.id))append(child);
       }
-      const count=rows.length,bytes=count*24;
-      if(!count)return null;
-      if(bytes>0xffffffff)throw RangeError('Ungroup projection exceeds WASM memory');
+      if(op!==3&&!rows.length)return null;
+      const count=rows.length,bytes=count*36+12;
+      if(bytes>0xffffffff)throw RangeError('Hierarchy projection exceeds WASM memory');
       const ptr=ex.frame_wasm_alloc(bytes)>>>0;
       if(!ptr)throw Error('Frame WASM OOM');
       try{
-        // UngroupRow v1 uses five words per node followed by the result indices.
         const words=new Uint32Array(mem.buffer,ptr,count*5);
         for(let i=0;i<count;i++){
           const n=rows[i];
-          words[i*5]=n.parent==null?0xffffffff:index.get(n.parent);
+          words[i*5]=op===3||n.parent==null?0xffffffff:index.get(n.parent);
           words[i*5+1]=lookup(n.id,'slot');
-          words[i*5+2]=targets.has(n.id)?(n.type==='group'?1:2):0;
+          words[i*5+2]=op===3||!targets.has(n.id)?0:n.type==='group'?1:2;
         }
-        const size=ex.frame_wasm_plan_ungroup_v1(ptr,count)>>>0;
+        const size=ex.frame_wasm_edit_hierarchy_v1(op,ptr,count)>>>0;
         if(!size)return null;
-        return Array.from(new Uint32Array(mem.buffer,ptr+count*20,size),i=>rows[i]);
+        const data=new Uint32Array(mem.buffer,ptr+count*24,size*3);
+        const writes=[];
+        // null denotes the root list, undefined denotes the pending group.
+        const ref=i=>i===0xffffffff?null:rows[i];
+        for(let i=0;i<data.length;i+=3)
+          writes.push({node:ref(data[i]),parent:ref(data[i+1]),anchor:ref(data[i+2])});
+        return writes;
       }finally{ex.frame_wasm_free(ptr);}
     },
     compiledModule:()=>compiled,
@@ -71559,6 +71584,7 @@ return splinePipelinePromise;
     function initializeFrameAI(){
       const version='1.3.0',tools=new Map();let tail=Promise.resolve(),sequence=0;
       let documentationWindow=null;const documentationAdmissions=[];
+      const editorOperations={"scene.ungroup":1,"api.batch":2,"scene.group":3,"scene.create":4,"scene.update":5,"scene.select":6,"transform.set":7,"edit.history":8}; // generated
       // Reserve the ordinary FIFO immediately. Only the verified popup's writes
       // may enter this slot, and their lane never depends on the slot itself.
       function enqueueCommand(run,{documentation=null,bridge=false}={}){
@@ -71681,7 +71707,7 @@ return splinePipelinePromise;
           }, run
         }
       );
-      const editorCommands={"scene.ungroup":["Ungroup selected Group roots, preserving child world transforms in one Undo.",{"type":"object","properties":{"ids":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000}},"additionalProperties":false}],"api.batch":["Run commands in one FIFO slot. Use as and $ref for earlier results. Ordinary errors retain completed edits. Atomic commands share one Undo or roll back.",{"type":"object","properties":{"commands":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string","maxLength":4096},"args":{"type":"object","properties":{},"additionalProperties":true},"as":{"type":"string","maxLength":4096}},"additionalProperties":false,"required":["name"]},"maxItems":1000,"minItems":1},"continueOnError":{"type":"boolean"},"atomic":{"type":"boolean"}},"additionalProperties":false,"required":["commands"]}]}; // generated
+      const editorCommands={"scene.ungroup":["Ungroup selected Group roots, preserving child world transforms in one Undo.",{"type":"object","properties":{"ids":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000}},"additionalProperties":false}],"scene.group":["Group selected roots at the first Browser row, preserving hierarchy and world transforms.",{"type":"object","properties":{"ids":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000,"minItems":1}},"required":["ids"],"additionalProperties":false}],"api.batch":["Run commands in one FIFO slot. Use as and $ref for earlier results. Ordinary errors retain completed edits. Atomic commands share one Undo or roll back.",{"type":"object","properties":{"commands":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string","maxLength":4096},"args":{"type":"object","properties":{},"additionalProperties":true},"as":{"type":"string","maxLength":4096}},"additionalProperties":false,"required":["name"]},"maxItems":1000,"minItems":1},"continueOnError":{"type":"boolean"},"atomic":{"type":"boolean"}},"additionalProperties":false,"required":["commands"]}]}; // generated
       function preflightBatch(a){
         const tokens=[];
         function collect(value){
@@ -72545,7 +72571,7 @@ return splinePipelinePromise;
         const instanceSource = a.type === 'instance' ? objectReference(a.params?.object) : null;
         let n;
         commit(() => {
-            n = create(a.type, parent?.id || null, a.name ?? definitions[a.type][0]);
+            n = createOwner(a.type, parent?.id || null, a.name ?? definitions[a.type][0]);
             n.params = { ...n.params, ...FramePlugins.parameterPatch(n, a.params || {}) };
             n.name = a.name ?? (hardwareName(n) || n.name);
             if (instanceSource) {
@@ -74535,21 +74561,17 @@ return splinePipelinePromise;
         return sample(src);
       });
       register('render.inspect','Read Camera viewport preview and export status.',emptyObj,true,()=>renderState());
-      register('scene.group',
-        'Group selected roots at the first browser row, preserving hierarchy and world transforms.',
-        reqObj({ ids: array(str, 100000) }, 'ids'),
-        false,
+      register('scene.group',...editorCommands['scene.group'],false,
         async a => {
-          const ns = refs(a.ids);
-          if (!ns.length) fail('INVALID_ARGUMENT', 'Choose objects');
-          const n = groupObjects(ns.map(n => n.id));
+          const out = commitHierarchy(2,refs(a.ids).map(n=>n.id));
+          if (!out) fail('INVALID_ARGUMENT', 'Choose objects');
           await settle();
-          return describe(n);
+          return describe(out[0]);
         }
       );
       register('scene.ungroup',...editorCommands['scene.ungroup'],false,
         async a => {
-          const out = ungroupObjects(a.ids === undefined ? undefined : refs(a.ids).map(n => n.id));
+          const out = commitHierarchy(1,a.ids === undefined ? selected : refs(a.ids).map(n=>n.id));
           if (!out) fail('INVALID_ARGUMENT', 'Choose Group objects');
           await settle();
           return { objects: describeMany(out) };
@@ -76286,12 +76308,12 @@ return splinePipelinePromise;
           checkNoNativeIO();
           checkDocReady();
           checkAuthorIdle();
-          const direct=!admitted && name==='scene.ungroup', batch=name==='api.batch';
+          const operation=editorOperations[name], batch=name==='api.batch', direct=!admitted && !batch && operation;
           let ticket=0;
           if(direct||batch){
             if(batch && input.atomic && input.continueOnError)
               fail('INVALID_ARGUMENT','atomic:true cannot be combined with continueOnError:true');
-            ticket=FrameWasmCore.openCommand(direct?1:2,batch?input.commands.length:1,
+            ticket=FrameWasmCore.openCommand(operation,batch?input.commands.length:1,
               input.atomic,input.continueOnError,api.transforming||heldPointers.size||boxDrag||drag||numericSession||treeGesture);
             if(!ticket)fail('BUSY','Finish the active editor gesture first');
           }

@@ -580,6 +580,8 @@ void SceneStore::clear() {
     lastEvaluatedOccurrences_.clear();
     siblingOrders_.clear();
     nextSiblingOrder_      = 16;
+    firstSiblingOrder_     = 0;
+    orderSpacing_          = 16;
     hasCustomSiblingOrder_ = false;
     cameraParams_.clear();
     cameraNavRevisions_.clear();
@@ -2026,7 +2028,7 @@ u32 SceneStore::findMaterialByGuid(Guid128 guid) const {
     return it != materialGuidMap_.end() ? it->second : kInvalidU32;
 }
 
-EntityId SceneStore::createEntity(const EntityCreateDesc& desc) {
+EntityId SceneStore::createEntity(const EntityCreateDesc& desc, Insert insert) {
     const u32 slot = static_cast<u32>(entityIds_.size());
     const EntityId id = handles_.allocate(slot);
     const Guid128 guid = (desc.guid.isValid() && !guidMap_.contains(desc.guid)) ? desc.guid : allocateFreshGuid();
@@ -2069,12 +2071,20 @@ EntityId SceneStore::createEntity(const EntityCreateDesc& desc) {
     dirtyGpu_.push_back(1);
     names_.push_back(desc.name);
     i32 assignedOrder = desc.siblingOrder;
+    // Authoring commands insert new owners above the existing rows. File
+    // readers, procedural children and snapshot replay retain explicit order.
+    if (insert == Insert::Front && assignedOrder == kInvalidSiblingOrder) {
+        if (firstSiblingOrder_ > kInvalidSiblingOrder + 16) assignedOrder = firstSiblingOrder_ - 16;
+        else if (firstSiblingOrder_ > kInvalidSiblingOrder + 1) assignedOrder = firstSiblingOrder_ - 1;
+        hasCustomSiblingOrder_ = true;
+    }
     if (assignedOrder == kInvalidSiblingOrder) {
         assignedOrder = nextSiblingOrder_;
         nextSiblingOrder_ += 16;
     } else if (assignedOrder >= nextSiblingOrder_) {
         nextSiblingOrder_ = assignedOrder + 16;
     }
+    noteSiblingOrder(assignedOrder);
     siblingOrders_.push_back(assignedOrder);
 
     if (resolvedKind == EntityKind::Instance) {
@@ -2186,7 +2196,23 @@ EntityId SceneStore::createEntityWithUndo(const EntityCreateDesc& desc, const st
     return id;
 }
 
-void SceneStore::refreshLastCreateUndoSnapshot(EntityId id) {
+void SceneStore::refreshLastCreateUndoSnapshot(EntityId id, std::span<const EntityId> inputs) {
+    // scene.create moves explicit inputs to the tail in argument order. The
+    // order determines e.g. which Cloner family gets the first placement.
+    struct Change { Guid128 guid; i32 before, after; };
+    std::shared_ptr<std::vector<Change>> changes;
+    if (isAlive(id) && !inputs.empty()) {
+        std::unordered_set<u32> seen;
+        changes = std::make_shared<std::vector<Change>>();
+        for (EntityId child : inputs) {
+            if (parentOf(child) != id || !seen.insert(child.raw).second) continue;
+            const u32 s = handles_.toDense(child);
+            changes->push_back({guids_[s], siblingOrders_[s], nextSiblingOrder_});
+            siblingOrders_[s] = nextSiblingOrder_;
+            nextSiblingOrder_ += 16;
+        }
+        if (!changes->empty()) ++structureRevision_;
+    }
     auto& entries = atomic_.active ? atomic_.entries : undoStack_;
     if (!isAlive(id) || entries.empty()) return;
     const Guid128 g = guids_[handles_.toDense(id)];
@@ -2197,6 +2223,20 @@ void SceneStore::refreshLastCreateUndoSnapshot(EntityId id) {
             HistoryEntry previousLeases;
             previousLeases.textureLeases = top.textureLeases;
             cop->snap = snapshotEntity(id);
+            if (changes && !changes->empty()) {
+                auto restore = [this, changes](bool redo) {
+                    for (const auto& change : *changes) {
+                        const u32 s = handles_.toDense(findByGuid(change.guid));
+                        if (s != kInvalidU32) siblingOrders_[s] = redo ? change.after : change.before;
+                    }
+                    ++structureRevision_;
+                };
+                HistoryCustomOp order{};
+                order.approxBytes = vectorHeapBytes(*changes) + 2 * sizeof(restore) + 64;
+                order.undoFn = [restore] { restore(false); };
+                order.redoFn = [restore] { restore(true); };
+                top.ops.push_back(std::move(order));
+            }
             prepareHistoryTextureLeases(top);
             adjustHistoryTextureLeases(top, true);
             adjustHistoryTextureLeases(previousLeases, false);
