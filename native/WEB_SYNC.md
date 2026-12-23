@@ -2,6 +2,17 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U1.3 ungroup transaction traces
+
+**Continue with U1.4 on current remote main.** Establish a reproducible baseline on uninstrumented builds before changing either transaction service. Start with the [42.25 mm replay](../tests/ungroup-replay.mjs) and the two-command success and rollback cases. Pin fixture inputs, hardware, source ID and artifact hashes. Record per-operation costs separately from launch, and compare observable results across repeated runs. Keep broad manual acceptance on hold.
+
+[Implementation 6bacd69](https://github.com/mozg4D/frame/commit/6bacd69c944f982487cbfbb90178cafae0b098c5) · [Trace evidence](evidence/U1.3.json) · [Reproduction](../tests/NATIVE_TESTING.md#ungroup-transaction-traces-u13)
+
+- The [private build](tests/trace/probes.cmake) instruments the real `frame::editor::planUngroup` entry. The [browser probe](../tests/ungroup-trace-web.mjs) reads the WASM entry counter before applying the plan. The [desktop probes](tests/trace/instrument.mjs) observe CommandBus, SceneStore and history publication. The [paired test](../tests/ungroup-trace.mjs) checks final link evidence, transaction ownership, revisions, child splices, selection, world frames and history. Each host passed seven ordinary edits and three rejections. An unknown GUID reaches the web handler but fails before desktop dispatch.
+- Two valid operations staged twice and published once. One Undo restored the entire scene. Trying to ungroup the promoted cube reached the planner, rolled back the first edit, published nothing and retained Redo. Direct calls and host substitutes produced the expected visible edit but failed validation on both hosts. A desktop write with history disabled also failed validation. Missing and duplicate events, crossed transactions and a stalled revision were rejected.
+- Shipping replay, inventory and link checks, syntax, bidirectional HASH and standalone packaging passed. Two isolated WebGPU and DX12 runs on RTX 2080 Ti at DPR 1 produced identical reports in 6.17 and 6.13 seconds including startup. All five shipping hashes match U1.2. No release, runtime change, retired production writer or exception. The private WASM adds 58 bytes and one counter export. Do not ship these test images.
+- U2 still owns the first result mismatch. Web returns `objects` and desktop returns a message. `ungroupObjects` and `SceneStore::ungroup` still apply the plan independently. Browser stores two grouped UI snapshots where desktop retains one merged journal. Menu, keyboard, gesture cancellation, live Hub, plugin execution, DPR 2, large scenes and full suites were outside this run.
+
 ## U1.2 portable ungroup targets
 
 **Continue with U1.3 on current remote main.** Add test-only probes for the live planner and both commit sites. Pair them with the existing repeated ungroup case and a deliberately bypassed call. Count one commit per successful transaction and zero for rejection or rollback. Keep broad manual acceptance on hold.

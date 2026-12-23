@@ -1,0 +1,350 @@
+{
+  "stage": "U1.3",
+  "revision": "6bacd69c944f982487cbfbb90178cafae0b098c5",
+  "previous": "1d6b2fb0eb88a3c9d4e4cb0a8a805fe55bb09188",
+  "operation": "scene.ungroup",
+  "symbol": "frame::editor::planUngroup",
+  "coreSourceId": "2d10eac21c9479449f62ab144f0eeda0e3ce343b738207c9544c08e0b5cce9e7",
+  "scope": "Command API and atomic batch only. Shared target planning, two host apply paths and two history coordinators. U2 remains open.",
+  "sources": {
+    "testBuild": "native/tests/trace/probes.cmake",
+    "planner": "native/src/editor/ungroup.cpp",
+    "replay": "tests/ungroup-replay.mjs",
+    "traces": "tests/ungroup-trace.mjs",
+    "browser": "tests/ungroup-trace-web.mjs",
+    "native": "native/tests/trace/instrument.mjs"
+  },
+  "shipping": {
+    "artifacts": {
+      "index.html": {
+        "bytes": 4078225,
+        "sha256": "053534591dc5c8162b24dab3797a4a74816d9cb43cd694a43dc314de966b9470"
+      },
+      "frame-sw.js": {
+        "bytes": 6106,
+        "sha256": "3fab9a805d9ff32988cf1f37adacfbfa3ae47e52683c57600d67e7c3962514d7"
+      },
+      "Frame.html": {
+        "bytes": 8827938,
+        "sha256": "5c8b3ae55b179e62b88d06c4f2c1544140dc87c589d2772a97ed8fba240b5dcd"
+      },
+      "wasm/frame-core.wasm": {
+        "bytes": 5361341,
+        "sha256": "b8a2f58000dd45f9d32824df44b0185c354a34291eefc078c22f0866a9a62c71"
+      },
+      "Frame.exe": {
+        "bytes": 23470800,
+        "sha256": "64c3758a1da5c2179f1c3a92bc921a21a7a8e7f276720e34fa8ce5e4758beff4"
+      }
+    },
+    "byteDelta": 0,
+    "productionMapMatches": true,
+    "productionInventory": "native/evidence/U1.2.json",
+    "newProductionExports": 0
+  },
+  "privateBuild": {
+    "profile": "Release /MAP and speed O3 LTO SIMD128 --emit-symbol-map",
+    "directory": "native/build/trace",
+    "shell": {
+      "bytes": 4079554,
+      "sha256": "7597c8225d2209a2067bc3b7fda78f06c9056031fde62dd97ea2ee4a18a3f56e"
+    },
+    "wasm": {
+      "bytes": 5361399,
+      "sha256": "188c3c1c91c90b4b21ad42ed393f24449f8d3baf009b71edd36f5a3fda667ce5"
+    },
+    "image": {
+      "bytes": 23470800,
+      "sha256": "713d30469c40559039896da7466a190e423378517ba9d8db6594012df9dff55e"
+    },
+    "map": {
+      "bytes": 41452120,
+      "sha256": "76cea25d0af63944ed645b34ba662ea983738d54ffa1ed59476b8fb84637c268"
+    },
+    "symbols": {
+      "bytes": 983559,
+      "sha256": "d59b049eabacc0ddb8d6fba4029f46f27c50da5ea7dba9232492d5a865741390"
+    },
+    "nativeSymbol": "?planUngroup@editor@frame@@ in frame_scene:ungroup.cpp.obj",
+    "wasmExport": "frame_wasm_plan_ungroup_v1",
+    "probe": "frame_test_ungroup_entries"
+  },
+  "tests": {
+    "passed": [
+      "Shipping pair --ungroup-only",
+      "Private trace pair twice at DPR 1",
+      "Source and release map inventory --check",
+      "syntax",
+      "web-sync-contract including bidirectional HASH",
+      "Standalone editor --check"
+    ],
+    "rejectedByVerifier": [
+      "Direct edit without dispatch on both hosts",
+      "Substitute planner on both hosts",
+      "Desktop write without Undo",
+      "Missing or repeated dispatch, enter, apply or commit",
+      "Zero or crossed transaction",
+      "Stalled document revision"
+    ],
+    "skipped": [
+      "Menu and keyboard",
+      "Hub",
+      "Cancellation during interactive input",
+      "Plugin execution",
+      "DPR 2",
+      "Full suites",
+      "Large-scene performance"
+    ],
+    "failed": [],
+    "correctedDuringDevelopment": [
+      "Sample the WASM counter before splicing children",
+      "Freeze the revision across all phases in the stalled revision control"
+    ],
+    "processWallMs": [
+      6167.6806,
+      6132.1956
+    ],
+    "timingScope": "Whole trace test including both application starts. No shipping latency inference.",
+    "rawReportSHA256": "8c9c35ddf83077baec89b19a25a41ceb5a95d426a86ffd3063d2b47ddd74ef2a",
+    "identicalRepeatedReports": true
+  },
+  "observations": {
+    "accepted": true,
+    "children": 2,
+    "x": 42.25,
+    "undo": true,
+    "redo": true,
+    "rejection": true,
+    "empty": true,
+    "nested": true,
+    "implicit": true,
+    "repeatedUndo": 3
+  },
+  "expected": {
+    "ordinaryCommits": 7,
+    "ordinaryRejections": 3,
+    "atomicSuccess": {
+      "plannerEntries": 2,
+      "applied": 2,
+      "commits": 1,
+      "undoSteps": 1
+    },
+    "atomicFailure": {
+      "plannerEntries": 2,
+      "applied": 1,
+      "commits": 0,
+      "rollback": 1,
+      "redoPreserved": true
+    },
+    "unknownGuid": "PWA rejects in handler. EXE rejects before dispatch."
+  },
+  "legend": {
+    "columns": [
+      "phase",
+      "origin",
+      "tx",
+      "revision",
+      "selectionRevision",
+      "undo",
+      "objects",
+      "selected",
+      "removed",
+      "lifted"
+    ],
+    "tx": "Test-local serial, zero for a direct edit",
+    "revision": "Web author generation or desktop structure revision",
+    "selectionRevision": "Desktop only",
+    "undo": "Physical UI snapshot count or desktop journal depth",
+    "removed": "Groups removed at apply",
+    "lifted": "Direct children promoted at apply"
+  },
+  "web": {
+    "backend": "WebGPU",
+    "adapter": {
+      "vendor": "nvidia",
+      "description": "",
+      "fallback": false,
+      "dpr": 1
+    },
+    "events": {
+      "explicit": [
+        ["dispatch","api",1,4,null,4,4,1,0,0],
+        ["enter","api",1,4,null,4,4,1,0,0],
+        ["apply","api",1,4,null,4,3,2,1,2],
+        ["commit","api",1,5,null,5,3,2,0,0]
+      ],
+      "emptyIds": [
+        ["dispatch","api",2,0,null,4,4,1,0,0]
+      ],
+      "unknownGuid": [
+        ["dispatch","api",3,0,null,4,4,1,0,0]
+      ],
+      "emptyGroup": [
+        ["dispatch","api",4,0,null,5,3,2,0,0],
+        ["enter","api",4,0,null,5,3,2,0,0],
+        ["apply","api",4,0,null,5,2,0,1,0],
+        ["commit","api",4,1,null,6,2,0,0,0]
+      ],
+      "repeat1": [
+        ["dispatch","api",5,0,null,4,4,1,0,0],
+        ["enter","api",5,0,null,4,4,1,0,0],
+        ["apply","api",5,0,null,4,3,2,1,2],
+        ["commit","api",5,1,null,5,3,2,0,0]
+      ],
+      "repeat2": [
+        ["dispatch","api",6,0,null,4,4,1,0,0],
+        ["enter","api",6,0,null,4,4,1,0,0],
+        ["apply","api",6,0,null,4,3,2,1,2],
+        ["commit","api",6,1,null,5,3,2,0,0]
+      ],
+      "repeat3": [
+        ["dispatch","api",7,0,null,4,4,1,0,0],
+        ["enter","api",7,0,null,4,4,1,0,0],
+        ["apply","api",7,0,null,4,3,2,1,2],
+        ["commit","api",7,1,null,5,3,2,0,0]
+      ],
+      "mixedTargets": [
+        ["dispatch","api",8,4,null,9,7,1,0,0],
+        ["enter","api",8,4,null,9,7,1,0,0]
+      ],
+      "nested": [
+        ["dispatch","api",9,4,null,9,7,1,0,0],
+        ["enter","api",9,4,null,9,7,1,0,0],
+        ["apply","api",9,4,null,9,6,1,1,1],
+        ["commit","api",9,5,null,10,6,1,0,0]
+      ],
+      "implicit": [
+        ["dispatch","api",10,5,null,10,6,1,0,0],
+        ["enter","api",10,5,null,10,6,1,0,0],
+        ["apply","api",10,5,null,10,5,1,1,1],
+        ["commit","api",10,6,null,11,5,1,0,0]
+      ],
+      "success": [
+        ["begin","api.batch",11,4,null,4,4,1,0,0],
+        ["dispatch","api.batch",11,4,null,4,4,1,0,0],
+        ["enter","api.batch",11,4,null,4,4,1,0,0],
+        ["apply","api.batch",11,4,null,4,3,1,1,1],
+        ["stage","api.batch",11,5,null,5,3,1,0,0],
+        ["dispatch","api.batch",11,5,null,5,3,1,0,0],
+        ["enter","api.batch",11,5,null,5,3,1,0,0],
+        ["apply","api.batch",11,5,null,5,2,1,1,1],
+        ["stage","api.batch",11,6,null,6,2,1,0,0],
+        ["commit","api.batch",11,6,null,6,2,1,0,0]
+      ],
+      "rollback": [
+        ["begin","api.batch",12,0,null,4,4,1,0,0],
+        ["dispatch","api.batch",12,0,null,4,4,1,0,0],
+        ["enter","api.batch",12,0,null,4,4,1,0,0],
+        ["apply","api.batch",12,0,null,4,3,1,1,1],
+        ["stage","api.batch",12,1,null,5,3,1,0,0],
+        ["dispatch","api.batch",12,1,null,5,3,1,0,0],
+        ["enter","api.batch",12,1,null,5,3,1,0,0],
+        ["rollback","api.batch",12,0,null,4,4,1,0,0]
+      ],
+      "bypass": [
+        ["enter","direct",0,0,null,4,4,1,0,0],
+        ["apply","direct",0,0,null,4,3,1,1,1],
+        ["commit","direct",0,1,null,5,3,1,0,0]
+      ],
+      "substitute": [
+        ["dispatch","api",13,0,null,4,4,1,0,0],
+        ["apply","api",13,0,null,4,3,1,1,1],
+        ["commit","api",13,1,null,5,3,1,0,0]
+      ]
+    }
+  },
+  "native": {
+    "backend": "DX12",
+    "adapter": "[DX12] Adapter: NVIDIA GeForce RTX 2080 Ti (10.8 GB VRAM) | SM 6.9 | MeshShaders=1 | EnhancedBarriers=1 | DXR1.1=1 | Tearing=1",
+    "events": {
+      "explicit": [
+        ["dispatch","api",1,12,11,5,4,1,0,0],
+        ["enter","api",1,12,11,5,4,1,0,0],
+        ["apply","api",1,13,13,5,3,2,1,2],
+        ["commit","api",1,13,13,6,3,2,0,0]
+      ],
+      "emptyIds": [
+        ["dispatch","api",2,18,15,5,4,1,0,0]
+      ],
+      "unknownGuid": [],
+      "emptyGroup": [
+        ["dispatch","api",3,22,17,6,3,2,0,0],
+        ["enter","api",3,22,17,6,3,2,0,0],
+        ["apply","api",3,23,18,6,2,0,1,0],
+        ["commit","api",3,23,18,7,2,0,0,0]
+      ],
+      "repeat1": [
+        ["dispatch","api",4,31,23,5,4,1,0,0],
+        ["enter","api",4,31,23,5,4,1,0,0],
+        ["apply","api",4,32,25,5,3,2,1,2],
+        ["commit","api",4,32,25,6,3,2,0,0]
+      ],
+      "repeat2": [
+        ["dispatch","api",5,37,27,5,4,1,0,0],
+        ["enter","api",5,37,27,5,4,1,0,0],
+        ["apply","api",5,38,29,5,3,2,1,2],
+        ["commit","api",5,38,29,6,3,2,0,0]
+      ],
+      "repeat3": [
+        ["dispatch","api",6,43,31,5,4,1,0,0],
+        ["enter","api",6,43,31,5,4,1,0,0],
+        ["apply","api",6,44,33,5,3,2,1,2],
+        ["commit","api",6,44,33,6,3,2,0,0]
+      ],
+      "mixedTargets": [
+        ["dispatch","api",7,63,47,10,7,1,0,0],
+        ["enter","api",7,63,47,10,7,1,0,0]
+      ],
+      "nested": [
+        ["dispatch","api",8,63,47,10,7,1,0,0],
+        ["enter","api",8,63,47,10,7,1,0,0],
+        ["apply","api",8,64,49,10,6,1,1,1],
+        ["commit","api",8,64,49,11,6,1,0,0]
+      ],
+      "implicit": [
+        ["dispatch","api",9,64,49,11,6,1,0,0],
+        ["enter","api",9,64,49,11,6,1,0,0],
+        ["apply","api",9,65,51,11,5,1,1,1],
+        ["commit","api",9,65,51,12,5,1,0,0]
+      ],
+      "success": [
+        ["begin","api.batch",10,84,65,4,4,1,0,0],
+        ["dispatch","api.batch",10,84,65,4,4,1,0,0],
+        ["enter","api.batch",10,84,65,4,4,1,0,0],
+        ["apply","api.batch",10,85,67,4,3,1,1,1],
+        ["stage","api.batch",10,85,67,4,3,1,0,0],
+        ["dispatch","api.batch",10,85,67,4,3,1,0,0],
+        ["enter","api.batch",10,85,67,4,3,1,0,0],
+        ["apply","api.batch",10,86,69,4,2,1,1,1],
+        ["stage","api.batch",10,86,69,4,2,1,0,0],
+        ["commit","api.batch",10,86,69,5,2,1,0,0]
+      ],
+      "rollback": [
+        ["begin","api.batch",11,94,73,4,4,1,0,0],
+        ["dispatch","api.batch",11,94,73,4,4,1,0,0],
+        ["enter","api.batch",11,94,73,4,4,1,0,0],
+        ["apply","api.batch",11,95,75,4,3,1,1,1],
+        ["stage","api.batch",11,95,75,4,3,1,0,0],
+        ["dispatch","api.batch",11,95,75,4,3,1,0,0],
+        ["enter","api.batch",11,95,75,4,3,1,0,0],
+        ["rollback","api.batch",11,99,79,4,4,1,0,0]
+      ],
+      "bypass": [
+        ["enter","direct",0,113,87,4,4,1,0,0],
+        ["apply","direct",0,114,89,4,3,1,1,1],
+        ["commit","direct",0,114,89,5,3,1,0,0]
+      ],
+      "substitute": [
+        ["dispatch","api",12,118,91,4,4,1,0,0],
+        ["apply","api",12,119,93,4,3,1,1,1],
+        ["commit","api",12,119,93,5,3,1,0,0]
+      ],
+      "unowned": [
+        ["enter","direct",0,123,95,4,4,1,0,0],
+        ["unowned","direct",0,124,97,4,3,1,1,1]
+      ]
+    }
+  },
+  "exceptions": [],
+  "next": "U1.4"
+}
