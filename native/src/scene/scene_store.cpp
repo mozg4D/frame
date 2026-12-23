@@ -99,12 +99,6 @@ u64 HistoryEntry::approxBytes() const {
     return total;
 }
 
-bool HistoryEntry::isTransformOnly() const {
-    return !ops.empty() && std::all_of(ops.begin(), ops.end(), [](const HistoryOp& op) {
-        return std::holds_alternative<TransformDeltaEntry>(op);
-    });
-}
-
 SceneStore::SceneStore() : nextGuidSeed_(initialEntropySeed(this)) {}
 
 Guid128 SceneStore::allocateFreshGuid() {
@@ -1927,6 +1921,7 @@ u32 SceneStore::pruneUnusedTextureAssets() {
     };
     remapHistoryAssets(undoStack_);
     remapHistoryAssets(redoStack_);
+    remapHistoryAssets(atomic_.entries);
     refreshHistoryTextureBytes();
     if (!historyReplay_) enforceHistoryBudget();
     ++materialRevision_;
@@ -2192,9 +2187,10 @@ EntityId SceneStore::createEntityWithUndo(const EntityCreateDesc& desc, const st
 }
 
 void SceneStore::refreshLastCreateUndoSnapshot(EntityId id) {
-    if (!isAlive(id) || undoStack_.empty()) return;
+    auto& entries = atomic_.active ? atomic_.entries : undoStack_;
+    if (!isAlive(id) || entries.empty()) return;
     const Guid128 g = guids_[handles_.toDense(id)];
-    auto& top = undoStack_.back();
+    auto& top = entries.back();
     for (auto& op : top.ops) {
         if (auto* cop = std::get_if<HistoryEntityCreateOp>(&op); cop && cop->snap.guid == g) {
             const u64 beforeBytes = top.approxBytes();

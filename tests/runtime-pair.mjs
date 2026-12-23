@@ -1026,6 +1026,142 @@ async function checkStaleCore(session) {
   } finally {await context.close();}
 }
 
+async function atomicInterruptions(session) {
+  const context=await session.browser.newContext({serviceWorkers:'block',deviceScaleFactor:1});
+  try {
+    const page=await context.newPage();
+    // Only this isolated fixture has a one-step budget. Fail an allocation
+    // before the second write, after the preceding asynchronous edit settled.
+    const source=html.toString().replace('steps: [150, 300, 500][tier]', 'steps: 1')
+      .replace('const command = a.commands[index];\n          try {',
+        '$&\n            if(index===1 && globalThis.failAllocation) throw new RangeError("allocation fixture");');
+    assert.ok(source.includes('steps: 1') && source.includes('allocation fixture'));
+    await page.route('**/index.html',route=>route.fulfill({contentType:'text/html',body:source}));
+    await page.goto(session.url+'/index.html');
+    await ready(page);
+    for(const fault of ['allocation','budget','cancel']) {
+      const check=await page.evaluate(async fault=>{
+        const {call}=frameAI;
+        await call('scene.new');
+        const {hash}=await call('scene.create',{type:'group'});
+        const move=value=>({name:'transform.set',args:{ids:[hash],channel:'position',coordinates:'world',axis:0,value}});
+        await call('transform.set',move(4).args);
+        await call('edit.history',{action:'undo'});
+        const args={atomic:true,commands:[move(5),move(6)]};
+        let result,interrupted=false;
+        if(fault==='cancel') {
+          const session=(await call('collab.join',{name:'History fixture'})).participant.id;
+          const leave=({detail})=>{
+            if(detail.name!=='transform.set'||detail.state!=='complete')return;
+            removeEventListener('frame-ai-call',leave);
+            interrupted=true;
+            void call('collab.leave',{session});
+          };
+          addEventListener('frame-ai-call',leave);
+          result=(await call('collab.run',{session,requestId:'cancel-edit',name:'api.batch',args})).result;
+        } else {
+          globalThis.failAllocation=fault==='allocation';
+          result=await call('api.batch',args);
+          globalThis.failAllocation=false;
+        }
+        const x=async()=>Math.round((await call('scene.inspect')).objects[0].worldMatrix[12]);
+        const restored=await x();
+        await call('edit.history',{action:'redo'});
+        return {restored,redo:await x(),result,interrupted};
+      },fault);
+      assert.equal(check.restored,0,JSON.stringify(check));
+      assert.equal(check.redo,4,JSON.stringify(check));
+      assert.ok(check.result?.rolledBack && !check.result.completed, JSON.stringify(check));
+      if(fault==='cancel')assert.ok(check.interrupted);
+      else assert.match(check.result.results.at(-1).error.message,fault==='allocation'?/allocation fixture/:/budget/i);
+      console.log('PASS atomic interruption',fault);
+    }
+  } finally { await context.close(); }
+}
+
+async function atomicHistoryPair(web,api) {
+  const results=[];
+  for(const [host,call] of [['PWA',web],['EXE',(name,args)=>api.call(name,args)]]) {
+    for(const depth of [0,99,100,101]) for(const fail of [true,false]) {
+      await call('scene.new');
+      const {hash}=await call('scene.create',{type:'group',name:'Axis'});
+      const move=value=>({name:'transform.set',args:{ids:[hash],channel:'position',coordinates:'world',axis:0,value}});
+      const batch=args=>host==='EXE'?api.request({op:'call',tool:'api.batch',args}):web('api.batch',args);
+      const x=async()=> (await call('scene.inspect')).objects.find(o=>o.hash===hash).worldMatrix[12];
+      if(depth) assert.equal((await batch({commands:Array.from({length:depth},(_,i)=>move(i+1))})).completed,depth);
+      assert.ok(Math.abs(await x()-depth)<1e-8);
+      const r=await batch({atomic:true,commands:fail?
+        [move(123),{name:'scene.create',args:{type:'notAFrameType'}}]:[move(201),move(202)]});
+      assert.equal(r.ok,!fail);
+      assert.equal(r.rolledBack,fail);
+      assert.equal(r.completed,fail?0:2);
+      if(!fail) {
+        assert.ok(Math.abs(await x()-202)<1e-8);
+        await call('edit.history',{action:'undo'});
+      }
+      const actual=await x();
+      if(Math.abs(actual-depth)>1e-8)results.push({host,action:fail?'rollback':'undo',expected:depth,actual});
+      if(!fail) {
+        await call('edit.history',{action:'redo'});
+        assert.ok(Math.abs(await x()-202)<1e-8);
+      }
+    }
+    console.log('Checked atomic history',host,'at 0, 99, 100 and 101 transforms');
+    await call('scene.new');
+    const {hash}=await call('scene.create',{type:'group',name:'Original'});
+    const move=value=>({name:'transform.set',args:{ids:[hash],channel:'position',coordinates:'world',axis:0,value}});
+    const batch=commands=>host==='EXE'?api.request({op:'call',tool:'api.batch',args:{atomic:true,commands}}):
+      web('api.batch',{atomic:true,commands});
+    const inspect=async()=>{
+      const {objects,selection}=await call('scene.inspect');
+      const obj=objects.find(o=>o.hash===hash);
+      return {count:objects.length,name:obj.name,x:Math.round(obj.worldMatrix[12]),selection:selection.objects};
+    };
+    const undo=()=>call('edit.history',{action:'undo'});
+    const redo=()=>call('edit.history',{action:'redo'});
+    const mixed=[{name:'scene.update',args:{id:hash,name:'Changed'}},move(7),
+      {name:'mesh.create',args:{name:'Triangle',vertices:[0,0,0,1,0,0,0,1,0],indices:[0,1,2]}}];
+    await call('transform.set',move(9).args);
+    await undo();
+    const initial=await inspect();
+    const rejected=await batch([move(1),{name:'scene.new'}]).catch(e=>({ok:false,message:e.message}));
+    assert.equal(rejected.ok,false);
+    assert.match(rejected.message,/not allowed/i);
+    assert.deepEqual(await inspect(),initial);
+    assert.ok((await batch([{name:'scene.inspect'}])).ok);
+    await redo();
+    assert.equal((await inspect()).x,9);
+    await undo();
+    const failed=await batch([...mixed,{name:'scene.create',args:{type:'notAFrameType'}}]);
+    assert.equal(failed.failedIndex,3,JSON.stringify(failed).slice(0,500));
+    assert.ok(failed.rolledBack && !failed.completed);
+    assert.deepEqual(await inspect(),initial,host+' restores selection and geometry');
+    await redo();
+    assert.equal((await inspect()).x,9);
+    await undo();
+    const done=await batch(mixed);
+    assert.ok(done.ok,JSON.stringify(done).slice(0,500));
+    const committed=await inspect();
+    assert.equal(committed.name,'Changed');
+    assert.equal(committed.count,2);
+    assert.equal(committed.x,7);
+    await undo();
+    const previous=await inspect();
+    assert.equal(previous.count,1);
+    assert.equal(previous.name,'Original');
+    assert.equal(previous.x,0);
+    await redo();
+    assert.deepEqual(await inspect(),committed);
+    await call('transform.set',move(11).args);
+    assert.equal((await inspect()).x,11);
+    await undo();
+    assert.equal((await inspect()).x,7);
+    console.log('PASS mixed history, geometry, selection, prior Redo and next edit',host);
+    await call('scene.new');
+  }
+  assert.deepEqual(results,[], 'Atomic history diverged: '+JSON.stringify(results));
+}
+
 const id=sourceId();
 checkExporter(await readFile(executable));
 if(process.argv.includes('--artifacts-only')) {
@@ -1051,6 +1187,9 @@ try {
   assert.equal(start.coreSourceId,id,'Stale WASM source identity');
   assert.equal((await native('diagnostics.frame')).coreSourceId,id,'Stale EXE source identity');
   console.log('PASS EXE, WASM, sources and embedded exporter',id,adapter);
+  await atomicHistoryPair(web,api);
+  await atomicInterruptions(session);
+  if(!process.argv.includes('--history-only')) {
   const webTools=await session.page.evaluate(()=>frameAI.listTools().map(t=>t.name).sort());
   const nativeTools=api.listTools().map(t=>t.name).sort();
   assert.equal(new Set(webTools).size,webTools.length,'Duplicate browser tool');
@@ -2111,6 +2250,7 @@ try {
     const nativeSamples=await largeCloner(native);
     const browserSamples=await largeCloner(web);
     compare('250500-copy grid samples',browserSamples,nativeSamples);
+  }
   }
   assert.equal(sourceId(),id,'Core changed during the comparison');
 } finally {

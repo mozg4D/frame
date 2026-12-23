@@ -1,5 +1,7 @@
 # Keep runtime validation hashes identical in Git and Windows working copies.
 index.html text eol=lf
+Frame.html -text -diff
+tools/standalone-editor.mjs text eol=lf
 tools/build-unite.mjs text eol=lf
 tools/unite-kernel.cpp text eol=lf
 tools/unite-surface.h text eol=lf

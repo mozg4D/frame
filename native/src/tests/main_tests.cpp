@@ -17208,6 +17208,95 @@ static void testWave5Dx12AssetGcAndDeadBlasPruning(JobSystem& jobs,
 }
 #endif
 
+static void testAtomicHistory(JobSystem& jobs) {
+    using editor::executeFrameAiJson;
+    for (int depth : {0, 99, 100, 101}) for (bool fail : {true, false}) {
+        SceneStore sc;
+        std::vector<CanonicalMesh> meshes;
+        editor::CommandBus bus;
+        editor::registerCoreSceneCommands(bus, sc, nullptr, &meshes);
+        const EntityId id = bus.dispatch("scene.create", {{"type", std::string("group")}}).affectedEntity;
+        CHECK(sc.isAlive(id), "Atomic history fixture");
+        if (!sc.isAlive(id)) return;
+        const auto hash = sc.guids()[sc.toDense(id)].toHex();
+        const auto move = [&](int x) {
+            return "{\"tool\":\"transform.set\",\"args\":{\"channel\":\"position\",\"coordinates\":\"world\",\"ids\":[\"" +
+                   hash + "\"],\"axis\":0,\"value\":" + std::to_string(x) + "}}";
+        };
+        const auto atX = [&](int x) {
+            sc.evaluateHierarchy(jobs);
+            return std::abs(sc.worldTransforms()[sc.toDense(id)].m[12] * 1000.0 - x) < 1e-8;
+        };
+        for (int x = 1; x <= depth; ++x) {
+            const auto r = executeFrameAiJson("{\"op\":\"call\"," + move(x).substr(1), bus, sc);
+            CHECK(r.find("\"ok\":true") != std::string::npos, "Seed transform");
+        }
+        CHECK(atX(depth), "World position before batch");
+        const auto before = sc.undoDepth();
+        CHECK(before == static_cast<u32>(depth + 1), "No arbitrary transform count eviction");
+        const auto r = executeFrameAiJson("{\"op\":\"batch\",\"atomic\":true,\"calls\":[" +
+            move(fail ? 123 : 201) + "," + (fail ? "{\"tool\":\"scene.create\",\"args\":{\"type\":\"notAFrameType\"}}" : move(202)) +
+            "]}", bus, sc);
+        if (fail) {
+            CHECK(r.find("\"rolledBack\":true") != std::string::npos && atX(depth), "Failed batch restores X at history boundary");
+            CHECK(sc.undoDepth() == before && !sc.redoDepth(), "Rollback preserves stack depths");
+        } else {
+            CHECK(r.find("\"completed\":2") != std::string::npos && atX(202), "Both steps applied");
+            CHECK(sc.undo() && atX(depth), "One Undo reverts both transforms under history pressure");
+            CHECK(sc.redo() && atX(202), "One Redo restores both transforms");
+        }
+    }
+    SceneStore sc;
+    std::vector<CanonicalMesh> meshes;
+    editor::CommandBus bus;
+    editor::registerCoreSceneCommands(bus, sc, nullptr, &meshes);
+    const EntityId id = bus.dispatch("scene.create", {{"type", std::string("group")}}).affectedEntity;
+    bus.dispatch("scene.create", {{"type", std::string("group")}});
+    CHECK(sc.undo(), "Existing Redo branch");
+    sc.setSelected(id, true);
+    const auto bytes = sc.historyBytes();
+    const auto replay = sc.historyReplayRevision();
+    const auto eviction = sc.historyEvictionRevision();
+    CHECK(!sc.beginAtomicBatch(2, bytes + 1), "Refuse inadequate reservation before mutation");
+    CHECK(sc.beginAtomicBatch(1) && sc.commitAtomicBatch(), "Empty transaction");
+    CHECK(sc.redoDepth() == 1 && sc.historyBytes() == bytes, "Empty transaction preserves Redo and memory");
+    for (bool pressure : {false, true}) {
+        CHECK(sc.beginAtomicBatch(2, bytes + 128 * 1024), "Reserve before mutation");
+        CHECK(!sc.beginAtomicBatch(1) && !sc.undo() && !sc.redo(), "No reentrant history");
+        int value = 0;
+        for (int i : {1, 2}) {
+            HistoryCustomOp op;
+            op.undoFn = [&, i] { CHECK(value == i, "Reverse callback order"); --value; };
+            op.redoFn = [&] { ++value; };
+            op.meshLeases.push_back(7);
+            if (pressure && i == 2) op.approxBytes = 256 * 1024;
+            HistoryEntry entry;
+            entry.ops.emplace_back(std::move(op));
+            ++value;
+            sc.commitHistory(std::move(entry));
+        }
+        sc.clearSelection();
+        CHECK(sc.isMeshSlotReferencedInHistory(7), "Pending mesh pinned");
+        std::vector<u8> mask;
+        sc.collectReferencedMeshSlots(8, mask);
+        CHECK(mask[7] && sc.undoDepth() == 1 && sc.redoDepth() == 1, "Both published branches untouched");
+        if (pressure) CHECK(sc.atomicBatchFailed() && !sc.commitAtomicBatch(), "Oversized batch cannot publish");
+        CHECK(sc.rollbackAtomicBatch() && value == 0, "Cancel or budget failure restores state");
+        CHECK(!sc.isMeshSlotReferencedInHistory(7) && sc.selectedEntity() == id, "Restore selection and release staging");
+        CHECK(sc.historyBytes() == bytes && sc.undoDepth() == 1 && sc.redoDepth() == 1, "Preserve prior history");
+        CHECK(sc.historyReplayRevision() == replay && sc.historyEvictionRevision() == eviction, "No rollback notices");
+    }
+    const auto blocked = executeFrameAiJson(R"({"op":"batch","atomic":true,"calls":[{"tool":"scene.create","args":{"type":"cube"}},{"tool":"scene.new"}]})", bus, sc);
+    CHECK(blocked.find("not allowed") != std::string::npos && sc.count() == 1 && sc.redoDepth() == 1,
+          "Reject irreversible action before first command");
+    CHECK(sc.redo() && sc.count() == 2 && sc.undo() && sc.count() == 1, "Preserved Redo remains usable");
+    CHECK(sc.beginAtomicBatch(1), "Test unresolvable inverse");
+    HistoryEntry broken;
+    broken.ops.emplace_back(HistoryCustomOp{});
+    sc.commitHistory(std::move(broken));
+    CHECK(!sc.rollbackAtomicBatch(), "Never report rollback success for missing inverse");
+}
+
 static void testAxisTravelBeltStockAndSurfaces(JobSystem& jobs) {
     // 1. clearance_kernel: exact 3D triangle-triangle (surface-to-surface < vertex-to-vertex) + swept travel with excludePairs
     {
@@ -17585,6 +17674,7 @@ int main(int argc, char** argv) {
             gAssertions += surfaceCoverageAssertionCount();
         }},
         {"SharedPwaCore", "cpu", [&]{ testSharedPwaCore(jobs); }},
+        {"AtomicHistory", "cpu", [&]{ testAtomicHistory(jobs); }},
         {"AxisTravelBeltStockAndSurfaces", "cpu", [&]{ testAxisTravelBeltStockAndSurfaces(jobs); }},
         {"Wave5CoreUndoJobGeometryAndStep", "cpu", [&]{ testWave5CoreUndoJobGeometryAndStep(jobs); }},
 #if defined(FRAME_TEST_CPU_ONLY)

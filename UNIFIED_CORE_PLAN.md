@@ -1,6 +1,6 @@
 # Frame unified core plan
 
-**Status — implementation open. Hold broad manual acceptance.** Start with [U0 and U1](#execution-order). Work through one observable behavior at a time. The first release candidate for user review must pass [the acceptance checklist](#manual-acceptance). Keep completed evidence in [the sync log](native/WEB_SYNC.md). This file is the single active migration backlog for both editors.
+**U0 complete. Hold broad manual acceptance.** Continue with **U1.1** in [execution order](#execution-order) on the current remote main branch. Read the [U0 evidence](native/WEB_SYNC.md#u0-atomic-history-and-offline-packaging) before editing. Work through one observable behavior at a time. The first release candidate for user review must pass [the acceptance checklist](#manual-acceptance). Keep completed evidence in [the sync log](native/WEB_SYNC.md). This file is the single active migration backlog for both editors.
 
 **Goal.** A user can validate a project in the PWA and trust the same modeling operations in the Windows editor. An edit from the Browser, a viewport, a numeric field, a script, a plugin or AI must reach the same operation. Working PWA behavior is the starting reference. Preserve the UI. When either implementation violates an invariant, write the intended behavior and a failing test before porting it. Protect existing documents and precision.
 
@@ -68,15 +68,17 @@ Compile the registry and the operations into both targets. The lower API in the 
 
 ## Execution order
 
-All items below start open. Check one off only with the corresponding code, removed paths and recorded evidence. Keep this list current when starting or finishing a step. The tests named below are existing starting points. Missing cases are deliverables.
+Check an item off only with the corresponding code, removed paths and recorded evidence. Keep this list current when starting or finishing a step. The tests named below are existing starting points. Missing cases are deliverables.
 
 ### U0. Protect data before widening the migration
 
-- [ ] **U0.1** Add the following two cases to [runtime-pair](tests/runtime-pair.mjs) and a focused native history test. Run them on the baseline first. Use a fresh scene for each case. Create one group and issue 100 distinct, non-atomic `transform.set` operations on its world position X with values 1 through 100. Read `worldMatrix[12]` from `scene.inspect`. Include a control with short history.
+- [x] **U0.1** Add the following two cases to [runtime-pair](tests/runtime-pair.mjs) and a focused native history test. Run them on the baseline first. Use a fresh scene for each case. Create one group and issue 100 distinct, non-atomic `transform.set` operations on its world position X with values 1 through 100. Read `worldMatrix[12]` from `scene.inspect`. Include a control with short history.
   - Call `api.batch` with `atomic:true`, set X to 123 and create an unsupported object type. Both report `rolledBack:true`, `completed:0`. Native leaves X at 123. Require X = 100 as in the PWA. Keep the failure inside execution when stricter preflight is introduced, using deterministic test fault injection if necessary.
   - Call a successful atomic batch setting X to 201 and then 202. Require one Undo to return 100 and Redo to return 202. Native returned 201 after Undo.
-- [ ] **U0.2** Fix [scene_history.cpp](native/src/scene/scene_history.cpp) and [frame_ai_bridge.cpp](native/src/editor/frame_ai_bridge.cpp). The current `startDepth` can stay constant when [the transform limit](native/src/scene/scene_store.hpp) evicts an older entry. Stage a transaction's inverses independently of evictable stack depth. Reserve bounded capacity before mutation. Preserve the previous Redo branch until commit. Publish one entry on success. Roll back in reverse order, including pending resources, and report rollback only after it succeeds. Handle no-op, undoable and irreversible effects explicitly. Reject non-reversible actions in atomic mode before side effects.
-- [ ] **U0.3** Exercise 0, 99, 100 and 101 prior actions, mixed UI and geometry, small byte budgets, existing Redo, cancellation, allocation failure and asynchronous completion. Compare scene, history, selection, resources and subsequent edits. Remove arbitrary transform-only truncation as the shared memory policy lands. Raising the cap alone repeats the bug later.
+- [x] **U0.2** Fix [scene_history.cpp](native/src/scene/scene_history.cpp) and [frame_ai_bridge.cpp](native/src/editor/frame_ai_bridge.cpp). The current `startDepth` can stay constant when [the transform limit](native/src/scene/scene_store.hpp) evicts an older entry. Stage a transaction's inverses independently of evictable stack depth. Reserve bounded capacity before mutation. Preserve the previous Redo branch until commit. Publish one entry on success. Roll back in reverse order, including pending resources, and report rollback only after it succeeds. Handle no-op, undoable and irreversible effects explicitly. Reject non-reversible actions in atomic mode before side effects.
+- [x] **U0.3** Exercise 0, 99, 100 and 101 prior actions, mixed UI and geometry, small byte budgets, existing Redo, cancellation, allocation failure and asynchronous completion. Compare scene, history, selection, resources and subsequent edits. Remove arbitrary transform-only truncation as the shared memory policy lands. Raising the cap alone repeats the bug later.
+
+**Result.** [U0 receipt](native/evidence/U0.json) and [handoff](native/WEB_SYNC.md#u0-atomic-history-and-offline-packaging). Both hosts now take atomic eligibility from [one C++ declaration](native/src/core/atomic_commands.hpp). The PWA still journals browser and GPU actions in JS. U1 must inventory these writers. U2 must replace the independent transaction coordinators, including error handling and the temporary eligibility list, with the shared command contract.
 
 ### U1. Establish proof and a shared entry point
 
@@ -223,6 +225,12 @@ Reproduce the size measurement from the root of a clean checkout.
 ```sh
 node -e "const b=require('node:fs').readFileSync('wasm/frame-core.wasm'),z=require('node:zlib'),e=WebAssembly.Module.exports(new WebAssembly.Module(b)); console.log({raw:b.length,gzip9:z.gzipSync(b,{level:9}).length,br11:z.brotliCompressSync(b,{params:{[z.constants.BROTLI_PARAM_QUALITY]:11}}).length,api:e.filter(x=>x.name.startsWith('frame_wasm_')).length})"
 ```
+
+## Delivery formats
+
+- [Frame.html](Frame.html) is the full downloadable editor. Open a local copy without a server, with WebGPU available. It contains the editor source, WASM, the installed Atomic plugin, stock models and textures. The hosted [index.html](index.html) keeps the core separately cacheable and streamable. Both run the same source and use the same WASM digest.
+- **Save as HTML** in either editor produces a self-contained scene Player. Use HASH for editable scenes. Player export from the standalone editor reads its pristine source and requested resources from the bundle, without nesting a second editor archive.
+- Generate the file with [standalone-editor.mjs](tools/standalone-editor.mjs) after the pair build. The build runs this automatically. Check it with `node tools/standalone-editor.mjs --check` and `node tests/standalone-editor.mjs --binary=Frame.exe`. A release also verifies the hosted Frame.html bytes.
 
 ## Verification
 
