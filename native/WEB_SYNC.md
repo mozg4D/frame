@@ -2,6 +2,40 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U2.2 group hierarchy and ordered selection
+
+**Keep U2.2 open.** The A then B case now agrees through a mixed document and ten Undo and Redo cycles. Continue with a native Browser drop of A onto B after setting B to world X = 42.25 mm. A must stay at world X = 0 mm, with local X = -42.25 mm. Undo the drop with the keyboard and redo it from the menu. Compare the actual Windows input path with [the browser replay](../tests/document-input.mjs), including the selection and the transaction that owns each edit. Do this before starting U2.3.
+
+[Measured pair bdf1258](https://github.com/mozg4D/frame/commit/bdf12583f0fc547987f2268b3375d62afdcf8576) · [Receipt and raw data](evidence/U2.2a.json) · [Reproduction](../tests/NATIVE_TESTING.md#small-document-hierarchy-u22)
+
+- [The shared editor](src/editor/ungroup.cpp) accepts targets, ancestor paths and direct children for promotion. It validates the projection, chooses the first Browser row, removes covered roots and emits ordered inserts, parent changes, removals and selected rows. [WASM](wasm/wasm_core_io_api.cpp) uses 36 bytes per projected row plus 12 bytes in caller memory. The old planner export and JS `groupObjects` and `ungroupObjects` are gone. The [browser adapter](../index.html) and [SceneStore](src/scene/scene_hierarchy.cpp) apply the writes to the existing document and history.
+- [The desktop inspector](src/editor/frame_ai_tools.cpp) exposes flat authoring order. B,A,P is the flat order while the Browser visits P,B,A. New owners go to the front. The first mixed-owner build changed the nested Cloner from seven to eight occurrences. Preserving explicit `inputs` at the tail in argument order fixed this. [The paired tests](../tests/command-contract.mjs) verify a three-input permutation through one history entry. Dense order keys use a scan when a gap runs out. The inverse records only changed keys. The live registries expose 153 commands on each host, with 122 schema differences remaining.
+- Group returns an object descriptor. An atomic batch can use `wrapped.hash` in a subsequent call. [The command service](src/editor/command_service.hpp) admits the document edits and history. The [Windows menu and shortcuts](src/app_frame/main.cpp) invoke `edit.history` through the bus after settling active input. [The Hub](src/mcp_hub/ws_hub.hpp) now reads the bounded health response through connection close. The header alone previously made a later process start a second server and split the targets.
+- [The replay](../tests/document-hierarchy.mjs) verified 31 document states on each API and again via routed `frame_call` for each host. Checks include stable identities, exact local and world transforms, ordered selection, parentage, creation under a translated parent and mixed solid insertion. The real Hub test also matched the extracted executable to the build and confirmed a second proxy. Tests used isolated documents on RTX 2080 Ti at DPR 1. Browser input covered the numeric field, drag, Group and Ungroup menus, Alt+G and keyboard history. Private traces covered explicit ungroup, atomic commit, rollback and bypass controls on both backends.
+- Passed the release build including U0 histories, standalone editor and both exported Players, 849 native CPU assertions in five suites, 210 WASM checks, 16 syntax checks, five web sync checks and 716 CPU and 214 browser Scene Control checks. Physical Windows input, interactive WebView2, large scenes, DPR 2, other plugins and full local suites were outside this change.
+- The independent parent, numeric transform, selection and inspector code in `index.html`, `frame_ai_editing.cpp`, `frame_ai_tools.cpp` and the native UI still needs consolidation. The browser and native history stores and GPU resource lifetimes remain separate. The two journals applying shared group writes do not demonstrate a single document writer. No exception requested.
+
+### U2.2 timing and size review
+
+Two runs of [the release benchmark](../tests/ungroup-baseline.mjs) and two of [the reparent and group benchmark](../tests/document-timings.mjs) alternated original `f0c7990`, accepted `0ac7da2` and current `bdf1258` in both directions. Each cell gives pooled median / p95 API round-trip time in ms. Each build has four isolated launches per host per benchmark, with ten warm replays per launch. The receipt includes cold calls, raw data, process and GPU counters, and transfers. A separate attempt lost a Chromium process before counter sampling and was discarded in full.
+
+| Operation | Web accepted | Web current | EXE accepted | EXE current |
+| --- | ---: | ---: | ---: | ---: |
+| Create Group | 15.8851 / 19.3463 | 15.9854 / 19.3358 | 0.2743 / 0.4744 | 0.2673 / 0.5078 |
+| Reparent | 3.7043 / 4.2728 | 3.7357 / 4.5272 | 0.0620 / 0.0862 | 0.0641 / 0.1052 |
+| Group A and B | 9.4994 / 10.3018 | 9.6283 / 10.8294 | 0.0744 / 0.1292 | 0.1117 / 0.1899 |
+| Set world X | 17.0812 / 18.3139 | 17.4305 / 18.1228 | 0.2200 / 0.2950 | 0.2125 / 0.2375 |
+| Inspect | 3.0574 / 3.8795 | 3.1485 / 3.7418 | 0.1938 / 0.3587 | 0.1829 / 0.2512 |
+| Explicit ungroup | 14.5154 / 15.6452 | 14.4477 / 15.8328 | 0.1440 / 0.1896 | 0.1455 / 0.2072 |
+| Undo | 4.5740 / 11.7534 | 4.5864 / 11.7506 | 0.1963 / 0.7866 | 0.1981 / 0.8647 |
+| Redo | 4.9250 / 6.9290 | 4.8011 / 7.3611 | 0.1872 / 0.4205 | 0.1903 / 0.3882 |
+| Atomic rollback | 79.9117 / 81.0042 | 80.3877 / 81.4709 | 0.6554 / 0.7633 | 0.7192 / 1.5833 |
+
+- **Timing review remains open.** The ungroup comparison flagged 17 recurring metrics against the simultaneous control and 76 against archived measurements. Several concern Windows atomic commit, rollback and history. The expanded web case peaked at 750.3 MiB of sampled private bytes and 171.8 MiB of dedicated GPU memory on the new pair, compared with 759.3 and 172.3 MiB. Windows samples were 496.8 and 221.2 MiB, compared with 502.2 and 221.2 MiB. Samples only cover block endpoints.
+- To investigate the Windows tails, replayed `atomicUngroup` via `desktopHost` with five warmups and 100 replays per launch, in accepted, current, current, accepted order. Over 200 samples per command per build, commit median / p95 was 0.7758 / 1.5683 then 0.7777 / 1.4471 ms. Rollback was 0.7455 / 1.5161 then 0.7568 / 1.5267 ms. The p95 ranges across launches overlapped for each command. The short-run p95 increase did not persist at that magnitude. Keep the original alerts.
+- All three recurring metrics in the additional benchmark concern desktop Group. It now serializes a usable group descriptor, increasing the logical response from 91 to 471 bytes. The median increased by 0.0373 ms. Menu dispatch skips JSON serialization. The original Windows and web Group times were 0.0982 / 0.1717 and 8.9032 / 10.3544 ms respectively. Revisit the desktop adapter cost during inspector migration.
+- Relative to U2.1, the shell grew 1,159 bytes (434 gzip), WASM 999 bytes (261 gzip, 731 fewer Brotli), EXE 1,730 bytes (1,177 gzip) and offline editor 924 bytes (1,097 gzip). The service worker stayed the same size. The hierarchy ABI body is 1,128 bytes with inlined editor logic. Its sort helpers occupy 6,014 bytes in this build. The previous planner export was removed, keeping 212 public WASM functions. The receipt includes cumulative changes from the original pair.
+
 ## U2.1 command contract
 
 **Continue with U2.2 on current remote main.** Create A and then B under the same group. The PWA inserts B,A and the EXE inserts A,B. Both preserve their own order in the promoted selection. Pin the PWA order, world X = 42.25 mm and one Undo and Redo through creation, parenting, selection, transform, inspect and ungroup before replacing either hierarchy writer. Include the actual entry routes specified in [U2.2](../UNIFIED_CORE_PLAN.md#u2-prove-the-entire-route-on-a-small-document). Keep broad manual acceptance on hold.
