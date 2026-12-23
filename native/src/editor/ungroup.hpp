@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <span>
 
@@ -46,5 +47,26 @@ struct MoveRow {
 // Before (-1), first child (0), after (1) or end of document (2).
 // A false result leaves the caller's document untouched. Discard scratch.
 bool moveRows(std::span<MoveRow> rows, uint32_t target, int32_t zone);
+
+// Caller-owned paths start with the moving object and the proposed parent
+// respectively. Slots identify live authoring rows for this call only. A
+// resolved world frame terminates inheritance but not ancestry validation.
+using PackedFrame = std::array<double, 12>;
+struct ParentFrame {
+    uint32_t slot, absolute;
+    PackedFrame local;
+};
+struct ParentChange {
+    uint32_t before, after;
+    PackedFrame local;
+};
+enum class ParentResult : uint32_t { Invalid, Unchanged, Changed };
+ParentResult changeParent(std::span<const ParentFrame> source, std::span<const ParentFrame> destination,
+                          ParentChange& change);
+
+// Resolve object selection in authoring order, independent of request order.
+// The caller retains the first requested object as primary focus.
+struct SelectionRow { uint32_t slot; int32_t order; };
+uint32_t orderSelection(std::span<SelectionRow> rows);
 
 } // namespace frame::editor

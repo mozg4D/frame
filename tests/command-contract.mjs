@@ -1,7 +1,7 @@
 // The raw pipe must expose structured results. Do not let a harness silently
 // turn an old success message into a passing command contract.
 import assert from 'node:assert/strict';
-import {documentHierarchy} from './document-hierarchy.mjs';
+import {documentHierarchy,parentAssignment} from './document-hierarchy.mjs';
 import {launch,ready} from '../tools/browser.mjs';
 import {connectNativeBridge,repoRoot,option} from './native-test-harness.mjs';
 import {resolve} from 'node:path';
@@ -175,6 +175,7 @@ async function probe(host,call,raw) {
   await call('scene.select',{ids:inputs});
   const prior=await state();
   assert.deepEqual(prior.objects.map(o=>o[0]),[three,two,one]);
+  assert.deepEqual(prior.selection,[three,two,one]);
   const owner=await call('scene.create',{type:'cloner',inputs,params:{type:'radial',count:3}});
   const assembled=await state();
   assert.deepEqual(assembled.objects.map(([id,parent])=>[id,parent]),
@@ -183,6 +184,15 @@ async function probe(host,call,raw) {
   assert.deepEqual(await state(),prior);
   await redo();
   assert.deepEqual(await state(),assembled);
+  await undo();
+  await call('scene.select',{ids:[one]});
+  const single=await state();
+  assert.deepEqual(single.selection,[one]);
+  const againOwner=await call('scene.create',{type:'cloner',inputs,params:{type:'radial',count:3}});
+  assert.deepEqual((await state()).objects.map(([id,parent])=>[id,parent]),
+    [[againOwner.hash,null],...inputs.map(id=>[id,againOwner.hash])]);
+  await undo();
+  assert.deepEqual(await state(),single);
   console.log('PASS',host,'explicit generator input order and one history step');
   return {bad,preflight:invalid.length,ordered:true,retry:true,fifo:true,atomic:true};
 }
@@ -230,6 +240,8 @@ try {
   console.log('PASS Browser context menu, held pointer BUSY, coordination read, Undo');
   const documentStates=await documentHierarchy('PWA',web);
   assert.equal(await documentHierarchy('EXE',desktop.call),documentStates);
+  const parentStates=await parentAssignment('PWA',web,rawWeb);
+  assert.equal(await parentAssignment('EXE',desktop.call,rawDesktop),parentStates);
   const browser=await probe('PWA',web,rawWeb);
   const native=await probe('EXE',desktop.call,rawDesktop);
   assert.deepEqual(browser,native);
@@ -239,7 +251,7 @@ try {
   await mkdir(dir,{recursive:true});
   const exe=createHash('sha256').update(await readFile(executable)).digest('hex');
   await writeFile(resolve(dir,'command-contract.json'),JSON.stringify({coreSourceId,exe,adapter,dx12,
-    descriptors:['scene.ungroup','scene.group','api.batch'],documentStates,browserMenu:true,gesture:true,browser,native},null,2)+'\n');
+    descriptors:['scene.ungroup','scene.group','api.batch'],documentStates,parentStates,browserMenu:true,gesture:true,browser,native},null,2)+'\n');
   console.log('PASS command contract',coreSourceId);
 } finally {
   await desktop?.close();

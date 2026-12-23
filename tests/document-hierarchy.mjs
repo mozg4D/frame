@@ -90,3 +90,98 @@ export async function documentHierarchy(host,call) {
   console.log('PASS',host,checks,'document states, flat order, hierarchy, selection, local/world matrices, Undo and Redo');
   return checks;
 }
+
+// scene.update retains the flat insertion slot. A drop can also reorder rows.
+// History snapshots the live selection on each side, including selection-only
+// changes made between the assignment and Undo.
+export async function parentAssignment(host,call,raw) {
+  const ids=new Map(),x=42.25;
+  const hash=n=>n==null?null:ids.get(n);
+  const create=async(name,parent)=>{
+    const o=await call('scene.create',{type:'group',name,...parent&&{parent:hash(parent)}});
+    assert.match(o.hash,/^[0-9a-f]{32}$/);
+    ids.set(name,o.hash);
+  };
+  const update=(parent,more)=>call('scene.update',{id:hash('A'),parent,...more});
+  const history=action=>call('edit.history',{action});
+  const select=(...names)=>call('scene.select',{ids:names.map(hash)});
+  const pos=(name,value)=>call('transform.set',{ids:[hash(name)],channel:'position',axis:0,value,coordinates:'world'});
+  let checks=0;
+  const check=async(step,rows,selected)=>{
+    const state=await call('scene.inspect');
+    assertDocument(host,step,state,rows,selected,hash);
+    for(const o of state.objects)if(o.pos)assert.deepEqual(o.pos,o.worldMatrix.slice(12,15));
+    checks++;
+  };
+  await call('scene.new');
+  await create('A');
+  await create('Gap');
+  await create('B');
+  await pos('B',x);
+  const selection=await select('Gap','B','Gap');
+  const prefix=[['B',null,x],['Gap']],ordered=['B','Gap'];
+  const root=[...prefix,['A']],child=[...prefix,['A','B',-x,0]];
+  // The result schemas still differ. Check both lists without adapting a
+  // command result into the other editor's representation.
+  assert.deepEqual(selection.objects??selection.ids,ordered.map(hash));
+  await check('reverse selection',root,ordered);
+  await update(hash('B'));
+  await check('assign across gap',child,ordered);
+  await select('A');
+  if(raw){
+    const invalid={id:hash('A'),name:'Rejected',parent:null};
+    for(const [args,code] of [[invalid,'INVALID_ARGUMENT'],[{...invalid,parent:3},'INVALID_ARGUMENT'],
+      [{...invalid,id:hash('B'),parent:hash('A')},'INVALID_ARGUMENT'],
+      [{...invalid,parent:'f'.repeat(32)},'NOT_FOUND']]){
+      const error=await raw('scene.update',args);
+      assert.equal(error.code,code,JSON.stringify(error));
+    }
+    const batch=await raw('api.batch',{commands:[{name:'scene.create',args:{type:'group',name:'Rejected'}},
+      {name:'scene.update',args:invalid}]});
+    assert.equal(batch.code,'INVALID_ARGUMENT',JSON.stringify(batch));
+    const rollback=await raw('api.batch',{atomic:true,commands:[
+      {name:'scene.create',args:{type:'group',name:'Temporary'},as:'temp'},
+      {name:'scene.update',args:{...invalid,parent:{$ref:'temp.hash'}}},
+      {name:'scene.ungroup',args:{ids:['f'.repeat(32)]}}
+    ]});
+    assert.equal(rollback.failedIndex,2,JSON.stringify(rollback));
+    assert.deepEqual(rollback.results.map(r=>r.ok),[true,true,false]);
+    assert.equal(rollback.completed,0);
+    assert.equal(rollback.rolledBack,true);
+    assertDocument(host,'rollback referenced parent',await call('scene.inspect'),child,['A'],hash);
+  }
+  await update(hash('B'));
+  await check('same parent',child,['A']);
+  await history('undo');
+  await check('undo with selection',root,ordered);
+  await history('redo');
+  await check('redo with selection',child,['A']);
+  ids.set('Renamed',hash('A'));
+  const detached=[...prefix,['Renamed']];
+  await update('',{name:'Renamed'});
+  await check('detach and rename',detached,['Renamed']);
+  await history('undo');
+  await check('undo detach and rename',child,['A']);
+  await history('redo');
+  await check('redo detach and rename',detached,['Renamed']);
+
+  await call('scene.new');
+  await create('P');
+  await create('A','P');
+  await create('B','P');
+  await pos('A',0.25);
+  await pos('B',x);
+  const far=2**54;
+  await pos('P',far);
+  const distant=local=>[['B','P',x,far+x],local,['P',null,far]];
+  const before=distant(['A','P',0.25,far]),after=distant(['A','B',-42,far]);
+  await check('distant ancestor',before,['P']);
+  await update(hash('B'));
+  await check('preserve sub-unit placement',after,['P']);
+  await history('undo');
+  await check('undo precise placement',before,['P']);
+  await history('redo');
+  await check('redo precise placement',after,['P']);
+  console.log('PASS',host,checks,'parent assignment states, ordered selection, stable row, precision and history');
+  return checks;
+}

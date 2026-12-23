@@ -17236,6 +17236,42 @@ static void testPortableUngroup(JobSystem& jobs) {
     CHECK(!lift(), "Reject dangling parent");
 
     {
+        const auto position = [](u32 slot, double x, double y = 0.0) {
+            return ParentFrame{slot, 0, {1,0,0,0,1,0,0,0,1,x,y,0}};
+        };
+        ParentFrame source[]{position(0, 0.25), position(1, 3), position(2, 0x1p60)};
+        ParentFrame target[]{position(3, 42.25), source[2]};
+        ParentChange edit{};
+        CHECK(changeParent(source, target, edit) == ParentResult::Changed && edit.before == 1 &&
+              edit.after == 3 && edit.local[9] == -39, "Cancel distant common ancestor before parent edit");
+        CHECK(changeParent(source, std::span(source).subspan(1), edit) == ParentResult::Unchanged,
+              "Same parent is a no-op");
+        CHECK(changeParent(source, std::span(source), edit) == ParentResult::Invalid,
+              "Reject self before writing");
+        target[1] = source[0];
+        target[0].absolute = 1;
+        CHECK(changeParent(source, target, edit) == ParentResult::Invalid,
+              "Cloner does not mask structural cycle");
+        target[1] = source[2];
+        target[0] = position(3, 0);
+        target[0].local[0] = -2;
+        target[0].local[3] = 1;
+        source[0] = position(0, 0.25, 4);
+        CHECK(changeParent(source, target, edit) == ParentResult::Changed &&
+              edit.local[9] == 0.375 && edit.local[10] == 4 && edit.local[0] == -0.5 &&
+              edit.local[3] == 0.5, "Reflection and shear retained");
+        target[0].local[0] = 0;
+        CHECK(changeParent(source, target, edit) == ParentResult::Invalid && edit.local[9] == 0.375,
+              "Singular destination leaves the output untouched");
+        target[0] = position(3, 0);
+        target[0].local[9] = std::numeric_limits<double>::infinity();
+        CHECK(changeParent(source, target, edit) == ParentResult::Invalid, "Reject nonfinite parent frame");
+        SelectionRow requested[]{{5,3},{4,0},{4,0},{2,3}};
+        CHECK(orderSelection(requested) == 3 && requested[0].slot == 4 &&
+              requested[1].slot == 2 && requested[2].slot == 5, "Stable authored order and deduplication");
+    }
+
+    {
         const std::vector<MoveRow> fixture = {
             {3, RowRole::Requested}, {noParent, RowRole::Still}, {noParent, RowRole::Still},
             {noParent, RowRole::Requested}, {3, RowRole::Still}
@@ -17269,11 +17305,19 @@ static void testPortableUngroup(JobSystem& jobs) {
         };
         const std::vector<EntityId> before{b, gap, a}, after{b, a, gap};
         doc.selectSingle(a);
-        doc.setLocalTransform(b, Mat4d::translation({42.25, 0., 0.}));
         const auto depth = doc.undoDepth();
         const auto drop = [&](EntityId id, EntityId target, int zone) {
             return doc.reparentOrReorderRootsWithUndo(std::span(&id, 1), target, zone, false);
         };
+        Mat4d half{};
+        half.m[0] = 0.5;
+        doc.setLocalTransform(b, half);
+        doc.setLocalTransform(a, Mat4d::translation({std::numeric_limits<double>::max(), 0., 0.}));
+        CHECK(!doc.reparentOrReorderRootsWithUndo(std::vector{gap, a}, b, 0, false) &&
+              !doc.parentOf(gap).isValid() && !doc.parentOf(a).isValid() && doc.undoDepth() == depth &&
+              order() == before && doc.selectedEntity() == a, "Reject an overflowing second root before any drop write");
+        doc.setLocalTransform(a, Mat4d::identity());
+        doc.setLocalTransform(b, Mat4d::translation({42.25, 0., 0.}));
         CHECK(order() == before && drop(a, b, 0) && order() == after && doc.parentOf(a) == b &&
               doc.localTransforms()[doc.toDense(a)].translationVec().x == -42.25, "Reparent across a bystander");
         CHECK(!drop(a, b, 0) && !drop(b, a, 0) && doc.undoDepth() == depth + 1,

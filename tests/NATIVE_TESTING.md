@@ -265,7 +265,7 @@ Commit the candidate first. The harness rejects local changes to the
 measured release files and a different live core source ID. Run the separate
 release and trace checks above before accepting a comparison.
 
-The harness runs original `f0c7990`, accepted `8e0b0b7` and the current
+The harness runs original `f0c7990`, accepted `473e957` and the current
 pair, then reverses the order. Byte-identical accepted and current packages
 share a run. Each launch uses a fresh browser profile and isolated server
 or a fresh `--ai-pipe` process. Startup ends at browser readiness or the
@@ -292,7 +292,7 @@ The first response to a regression is to repeat on the same hardware.
 Never mix `ungroup-quick.json` or a private trace build into the reference.
 
 After the run, use `node tests/ungroup-budget.mjs` to compare the current
-pair against [U2.2a](../native/evidence/U2.2a.json) and the alternating control. The check rejects changed
+pair against [U2.2b](../native/evidence/U2.2b.json) and the alternating control. The check rejects changed
 hardware, software, inputs, state, sample counts and missing operations.
 It requests review when **both** new launches exceed both reference launches
 for the median, p95 or worst time of the same operation. Two launches
@@ -327,8 +327,16 @@ Move P to world X = 42.25 mm, reparent an unrelated row, group duplicate and
 reversed targets, dissolve explicit parents, add a child to the moved group
 and create a solid above the group rows. Each history cycle checks GUIDs,
 the selected list and flags, and all local and world matrix elements.
+The same replay checks 12 more states for direct parent changes. Select Gap
+then B, assign A to B with X = 42.25 mm and keep B, Gap, A in flat order.
+Choose A before Undo. Check both selection snapshots, the no-op assignment,
+and detaching with an empty string and renaming in one edit. Reject cycles,
+missing objects, non-string parents and a malformed ordinary batch before
+the first write. Roll back a renamed object and its temporary parent when
+a later atomic step fails. With a shared ancestor at X = 2^54, retain the difference
+between 0.25 and 42.25 mm in the new local transform through Undo and Redo.
 The command contract also makes a Cloner with three explicit inputs in the
-order Two, Three, One. Preserve that order independently of the front
+order Two, Three, One. Restore Three, Two, One on Undo and repeat with only One selected. Preserve input order independently of the front
 insertion policy across Undo and Redo. The nested Cloner release replay
 must still emit seven occurrences.
 
@@ -365,7 +373,9 @@ and both core IDs in `tests/results/unified-core/document-hub.json`.
 After `native\\build-inventory.cmd --trace` run
 `node tests/document-hub.mjs --trace-input`. The private build counts
 `moveRows` entries inside and outside Update and successful Update and
-Transform steps during the UI replay only. The private browser uses the
+Transform steps during the UI replay. Expect one shared parent write on
+drop. Count three changed parent frames under Update and one ordered
+multi-selection under Select during the 12 assignment states. The private browser uses the
 intercepted shell and direct API reads. The private EXE uses the Hub.
 Each host must have one owned
 move, zero unowned moves, one Update and one Transform. Inspect

@@ -152,6 +152,15 @@ export async function wasmContractMatrix() {
     assert.equal(move(['outer'],other,'after'),null);
     assert.equal(move(['missing'],first,'child'),null);
     assert.equal(move(['leaf'],first,'unknown'),null);
+    assert.deepEqual(core.orderSelection(rows,[other,first,other,leaf],lookup),[leaf,first,other]);
+    const frame=(slot,x)=>({slot,local:[1,0,0,0,1,0,0,0,1,x,0,0]});
+    const far=frame(3,2**54),a=frame(0,0.25),b=frame(1,42.25);
+    assert.deepEqual(core.changeParent([a,far],[b,far]),{
+      changed:true,before:3,after:1,local:new Float64Array(frame(0,-42).local)
+    });
+    assert.deepEqual(core.changeParent([a,far],[far]),{changed:false});
+    assert.equal(core.changeParent([a],[b,a]),null);
+    assert.equal(core.changeParent([a],[frame(2,NaN)]),null);
     rows[2].parent='leaf';
     assert.equal(move(['first'],null,'end'),null);
     assert.equal(ungroup(['first','leaf']),null);
@@ -161,6 +170,12 @@ export async function wasmContractMatrix() {
     const drop=api.exports.frame_wasm_move_rows_v1;
     for(const [ptr,n] of [[0,1],[end-12,0],[end-13,1],[end-8,1],[end-12,0xffffffff]])
       assert.equal(drop(ptr,n,0,0),0);
+    const change=api.exports.frame_wasm_change_parent_v1,order=api.exports.frame_wasm_order_selection_v1;
+    for(const [ptr,m,n] of [[0,1,0],[end-208,0,1],[end-209,1,0],[end-200,1,0],
+      [end-208,1,1],[end-208,0xffffffff,2],[end-208,1,0xffffffff]])
+      assert.equal(change(ptr,m,n),0);
+    for(const [ptr,n] of [[0,1],[end-8,0],[end-9,1],[end-4,1],[end-8,0xffffffff]])
+      assert.equal(order(ptr,n),0);
     assert.equal(edit(3,end-8,0),0);
     assert.equal(edit(99,end-12,0),0);
   });

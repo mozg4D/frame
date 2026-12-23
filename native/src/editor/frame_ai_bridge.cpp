@@ -749,6 +749,13 @@ bool preflightBatchCall(const JsonVal& callObj,
             // Defer only unresolved values, never direct siblings/array shape.
             // Earlier steps may create referenced entities; their existence is
             // checked at dispatch, while direct scalar types are known now.
+            if (!legacy && toolName == "scene.update" && k == "parent") {
+                std::string_view ref;
+                if (v.kind != JsonVal::Kind::String && !extractRefSpec(v, ref, false)) {
+                    outErr = "arguments.parent must be string";
+                    return false;
+                }
+            }
             if (!preflightArgumentShape(v, param->type, scene, legacy)) {
                 outErr = "Batch item " + std::to_string(callIdx) + ": invalid JSON argument type for '" + k + "' in tool '" + toolName + "'";
                 return false;
@@ -934,8 +941,12 @@ CommandResult invokeToolFromJson(const JsonVal& callObj,
                 cargs[k] = std::move(ids);
                 continue;
             }
+            const bool parent = toolName == "scene.update" && k == "parent";
+            if (parent && useV->kind != JsonVal::Kind::String)
+                return {false, "arguments.parent must be string", {}, "INVALID_ARGUMENT"};
             CommandArg converted{};
             if (!coerceJsonToArg(*useV, param->type, scene, converted)) {
+                if (parent) return {false, "Object not found: " + useV->sVal, {}, "NOT_FOUND"};
                 return {false, "Invalid JSON argument type for '" + k + "' in tool '" + toolName + "'"};
             }
             cargs[k] = std::move(converted);

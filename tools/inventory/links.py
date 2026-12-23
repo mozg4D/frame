@@ -92,6 +92,16 @@ def link_report(registry, sources, desktop, wasm_dir):
     drop = 'frame_wasm_move_rows_v1'
     if move not in pc or drop not in functions or drop not in exports or drop not in refs:
         raise ValueError('Missing portable Browser drop link evidence')
+    parent = 'frame::editor::changeParent'
+    selection = 'frame::editor::orderSelection'
+    # MSVC may inline the selection wrapper and emit only its sort helpers.
+    # Require a code symbol with this row, comparator and contributing object.
+    selection_sort = any('USelectionRow@editor@frame@@' in line and '??orderSelection@' in line
+                         and ' f ' in line and line.endswith(':ungroup.cpp.obj') for line in native.splitlines())
+    parent_abi = ['frame_wasm_change_parent_v1', 'frame_wasm_order_selection_v1']
+    if (parent not in pc or (selection not in pc and not selection_sort)
+            or not set(parent_abi) <= functions & set(exports) & refs):
+        raise ValueError('Missing parent assignment or selection order link evidence')
     command_abi = ['frame_wasm_' + name + '_v1' for name in
                    ('batch_check', 'command_open', 'command_step', 'command_close')]
     command_symbols = ['frame::editor::BatchSymbols::validate', 'frame::editor::CommandService::step']
@@ -101,6 +111,8 @@ def link_report(registry, sources, desktop, wasm_dir):
         raise ValueError('Missing portable command service or stale eligibility export')
     summary = dict(nativeMap=digest(map_file), wasmMap=digest(wasm_file),
                    commands=dict(desktop=command_symbols, wasmExports=command_abi),
+                   parentAssignment=dict(desktop=parent, selection=selection, selectionStandalone=selection in pc,
+                                         selectionSortHelper=selection_sort, wasmExports=parent_abi),
                    browserDrop=dict(desktop=move, wasmExport=drop, wasmStandalone=move in web),
                    ungroup=dict(desktop=symbol, wasmExport=abi, wasmStandalone=symbol in web),
                    mappedPE=digest(image), mappedText=exe_text, shippedText=shipping_text,

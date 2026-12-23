@@ -22,6 +22,8 @@ instrument('editor/command_service.cpp', [
   ['    owner_ = 0;', '    trace::operation = 0;']
 ]);
 instrument('editor/ungroup.cpp', [
+  ['    change = {before, after, packed};', '    trace::onParent();'],
+  ['    return static_cast<uint32_t>(end - rows.begin());', '    trace::onSelection();', true],
   ['bool moveRows(std::span<MoveRow> rows, uint32_t target, int32_t zone) {', '    trace::onMove();'],
   ['std::span<uint32_t> output, std::span<HierarchyWrite> writes) {', '    if (op == HierarchyOp::Ungroup) trace::enter();']
 ]);
