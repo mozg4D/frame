@@ -272,11 +272,96 @@ bool SceneStore::wouldReparentCreateTargetCycle(EntityId id, EntityId newParent)
     return false;
 }
 
+bool SceneStore::moveBrowserRows(std::span<const EntityId> roots, EntityId target, int zone) {
+    using editor::RowRole;
+    if (zone != 2 && !isAlive(target)) return false;
+    const auto slots = authoredSlots();
+    std::vector<u32> index(count());
+    for (u32 i = 0; i < count(); ++i) index[slots[i]] = i;
+    std::vector<editor::MoveRow> rows;
+    rows.reserve(count());
+    for (u32 s : slots) {
+        const u32 parent = parentSlots_[s];
+        rows.push_back({parent == kInvalidU32 ? editor::noParent : index[parent], RowRole::Still});
+    }
+    for (EntityId id : roots) {
+        if (!isAlive(id)) return false;
+        rows[index[handles_.toDense(id)]].role = RowRole::Requested;
+    }
+    if (!editor::moveRows(rows, zone == 2 ? editor::noParent : index[handles_.toDense(target)], zone)) return false;
+    const auto entity = [&](u32 i) {
+        return i == editor::noParent ? EntityId::invalid() : entityIds_[slots[i]];
+    };
+    const auto guid = [&](EntityId id) {
+        return id.isValid() ? guids_[handles_.toDense(id)] : Guid128{};
+    };
+    for (u32 i = 0; i < count(); ++i)
+        if (rows[i].role == RowRole::Root && wouldReparentCreateTargetCycle(entity(i), entity(rows[i].parent)))
+            return false;
+
+    // Preserve unrelated keys. If a gap is full, shift successors only
+    // until the next free key. Record changes by stable identity for replay.
+    struct OrderChange { Guid128 guid; i32 before, after; };
+    const auto changes = std::make_shared<std::vector<OrderChange>>();
+    int64_t last = kInvalidSiblingOrder;
+    for (u32 i = 0; i < count(); ++i) {
+        const u32 source = rows[i].source;
+        const u32 s = slots[source];
+        const auto old = siblingOrders_[s];
+        const int64_t upper = INT32_MAX - 16LL - (count() - i - 1);
+        const int64_t preferred = rows[source].role == RowRole::Still ? old :
+            (i ? last + 1 : static_cast<int64_t>(firstSiblingOrder_) - static_cast<int64_t>(count()));
+        last = std::clamp(preferred, last + 1, upper);
+        if (old != last) changes->push_back({guids_[s], old, static_cast<i32>(last)});
+    }
+    if (last >= nextSiblingOrder_) nextSiblingOrder_ = static_cast<i32>(last + 16);
+    const bool wasCustom = hasCustomSiblingOrder_;
+    const auto primary = guid(primarySelected_);
+    std::vector<Guid128> selection;
+    for (EntityId id : selectionOrder()) selection.push_back(guid(id));
+    HistoryEntry hist{};
+    hist.label = (zone == 0 || zone == 2) ? "Reparent" : "Reorder";
+    hist.ops.reserve(roots.size() + 1);
+    for (u32 i = 0; i < count(); ++i) {
+        if (rows[i].role != RowRole::Root) continue;
+        const auto id = entity(i), before = parentOf(id), after = entity(rows[i].parent);
+        if (before == after) continue;
+        const auto local = localTransforms_[slots[i]];
+        reparentEntity(id, after, true, false);
+        hist.ops.push_back(HistoryReparentOp{guid(id), guid(before), guid(after), local, localTransforms_[slots[i]]});
+    }
+    HistoryCustomOp state{};
+    state.approxBytes = vectorHeapBytes(*changes) + vectorHeapBytes(selection) + 256;
+    const auto restore = [this, changes, primary, selected = std::make_shared<std::vector<Guid128>>(std::move(selection))]
+                         (bool redo, bool custom) {
+        for (const auto& change : *changes) {
+            const u32 s = handles_.toDense(findByGuid(change.guid));
+            if (s != kInvalidU32) siblingOrders_[s] = redo ? change.after : change.before;
+        }
+        hasCustomSiblingOrder_ = custom;
+        ++structureRevision_;
+        if (hasCadGenerators()) ++cadGeneratorRevision_;
+        fullGpuUploadPending_ = true;
+        std::vector<EntityId> ids;
+        for (auto g : *selected) if (auto id = findByGuid(g); id.isValid()) ids.push_back(id);
+        setSelectionWithPrimary(ids, findByGuid(primary));
+    };
+    state.undoFn = [restore, wasCustom] { restore(false, wasCustom); };
+    state.redoFn = [restore] { restore(true, true); };
+    for (const auto& change : *changes) noteSiblingOrder(change.after);
+    state.redoFn();
+    hist.ops.push_back(std::move(state));
+    commitHistory(std::move(hist));
+    return true;
+}
+
 bool SceneStore::reparentOrReorderRootsWithUndo(std::span<const EntityId> rootIds,
                                                 EntityId target,
                                                 int dropZone,
                                                 bool copyMode) {
     if (rootIds.empty()) return false;
+    if (!copyMode) return moveBrowserRows(rootIds, target, dropZone);
+
     // Filter to top-level roots in authored browser preorder
     std::unordered_set<u32> wanted;
     for (EntityId id : rootIds) if (isAlive(id)) wanted.insert(id.raw);
@@ -300,14 +385,6 @@ bool SceneStore::reparentOrReorderRootsWithUndo(std::span<const EntityId> rootId
     const EntityId newParent = (dropZone == 2) ? EntityId::invalid()
                              : ((dropZone == 0) ? target : parentOf(target));
 
-    if (!copyMode) {
-        for (EntityId r : topRoots) {
-            if (dropZone != 2 && (r == target || isAncestorOf(r, target))) return false;
-            if (newParent.isValid() && (r == newParent || isAncestorOf(r, newParent))) return false;
-            if (wouldReparentCreateTargetCycle(r, newParent)) return false;
-        }
-    }
-
     // Order topRoots in current display preorder
     if (topRoots.size() > 1) {
         std::unordered_map<u32, u32> rank;
@@ -322,19 +399,13 @@ bool SceneStore::reparentOrReorderRootsWithUndo(std::span<const EntityId> rootId
 
     const bool wasCustom = hasCustomSiblingOrder_;
     HistoryEntry hist{};
-    hist.label = copyMode ? "Copy & Place" : ((dropZone == 0 || dropZone == 2) ? "Reparent" : "Reorder");
-
-    std::vector<EntityId> moving = topRoots;
-    if (copyMode) {
-        // Duplicate selected subtrees without committing separate history, then place copies in 1 Undo!
-        const auto copies = duplicateEntities(topRoots, false);
-        if (copies.empty()) return false;
-        for (EntityId cRoot : copies) {
-            for (EntityId sub : subtreeOf(cRoot)) {
-                hist.ops.push_back(HistoryEntityCreateOp{snapshotEntity(sub)});
-            }
+    hist.label = "Copy & Place";
+    const auto moving = duplicateEntities(topRoots, false);
+    if (moving.empty()) return false;
+    for (EntityId cRoot : moving) {
+        for (EntityId child : subtreeOf(cRoot)) {
+            hist.ops.push_back(HistoryEntityCreateOp{snapshotEntity(child)});
         }
-        moving = copies;
     }
 
     // Reparent each moving root preserving live world affine frame
@@ -421,7 +492,7 @@ bool SceneStore::reparentOrReorderRootsWithUndo(std::span<const EntityId> rootId
         fullGpuUploadPending_ = true;
     };
     hist.ops.push_back(std::move(ordOp));
-    if (copyMode) setSelection(moving);
+    setSelection(moving);
     commitHistory(std::move(hist));
     return true;
 }

@@ -75,4 +75,60 @@ uint32_t editHierarchy(HierarchyOp op, std::span<HierarchyRow> rows,
     return size;
 }
 
+bool moveRows(std::span<MoveRow> rows, uint32_t target, int32_t zone) {
+    if (rows.empty() || rows.size() >= newGroup || zone < -1 || zone > 2 ||
+        (zone == 2 ? target != noParent : target >= rows.size())) return false;
+    const auto size = static_cast<uint32_t>(rows.size());
+    for (auto& row : rows) {
+        if ((row.parent != noParent && row.parent >= size) ||
+            (row.role != RowRole::Still && row.role != RowRole::Requested)) return false;
+        row.source = noParent;
+    }
+    // Thread the path through source, then unwind from the first resolved
+    // ancestor. Only a completed path has the done mark. No depth limit.
+    constexpr uint32_t done = noParent - 1;
+    const auto moving = [&](uint32_t i) { return i != noParent && rows[i].role != RowRole::Still; };
+    uint32_t moved = 0;
+    for (uint32_t i = 0; i < size; ++i) {
+        uint32_t head = noParent, at = i;
+        while (at != noParent && rows[at].source != done) {
+            auto& row = rows[at];
+            if (row.source != noParent) return false;
+            row.source = head == noParent ? at : head;
+            head = at;
+            at = row.parent;
+        }
+        bool covered = moving(at);
+        while (head != noParent) {
+            auto& row = rows[head];
+            if (covered) row.role = RowRole::Descendant;
+            else if (row.role == RowRole::Requested) row.role = RowRole::Root;
+            covered = moving(head);
+            if (covered) ++moved;
+            head = row.source == head ? noParent : row.source;
+            row.source = done;
+        }
+    }
+    if (!moved || moving(target)) return false;
+    const auto parent = zone == 2 ? noParent : zone == 0 ? target : rows[target].parent;
+    const uint32_t cut = zone == 2 ? size : target + (zone >= 0);
+    uint32_t start = 0;
+    for (uint32_t i = 0; i < cut; ++i) if (!moving(i)) ++start;
+
+    // Stable splice of entire branches, including interleaved descendants.
+    bool changed = false;
+    uint32_t next = 0, branch = start;
+    for (uint32_t i = 0; i < size; ++i) {
+        if (next == start) next += moved;
+        const auto dest = moving(i) ? branch++ : next++;
+        rows[dest].source = i;
+        if (i != dest) changed = true;
+        if (rows[i].role == RowRole::Root && rows[i].parent != parent) {
+            rows[i].parent = parent;
+            changed = true;
+        }
+    }
+    return changed;
+}
+
 } // namespace frame::editor

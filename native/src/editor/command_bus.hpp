@@ -93,6 +93,22 @@ public:
     std::function<bool()> gestureActive;
     bool busy() const { return gestureActive && gestureActive(); }
 
+    // Only the UI that owns the gesture may finish it. Reentrant commands
+    // and API calls still need their own ticket and cannot bypass busy().
+    template<class Apply>
+    bool finishGesture(Operation op, Apply apply) {
+        const auto ticket = service.open(op, 1, false, false, false);
+        if (!ticket) return false;
+        struct Release {
+            CommandService& service;
+            uint32_t ticket;
+            ~Release() { service.close(ticket); }
+        } release{service, ticket};
+        const bool ok = apply();
+        service.step(ticket, ok);
+        return ok;
+    }
+
     std::vector<const CommandSchema*> schemas() const;
     const std::vector<CommandLogEntry>& log() const { return log_; }
     void clearLog() { log_.clear(); }

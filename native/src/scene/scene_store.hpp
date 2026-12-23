@@ -1392,6 +1392,7 @@ private:
     // Conservative across Undo, Redo and deletion. All keys ever assigned
     // are multiples of this power of two, including restored snapshots.
     i32                              orderSpacing_          = 16;
+    bool moveBrowserRows(std::span<const EntityId> roots, EntityId target, int zone);
     void noteSiblingOrder(i32 key) {
         if (key < firstSiblingOrder_) firstSiblingOrder_ = key;
         while (key & (orderSpacing_ - 1)) orderSpacing_ >>= 1;

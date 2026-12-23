@@ -84,6 +84,15 @@ FRAME_WASM_EXPORT const char* frame_wasm_batch_check_v1(const char* data, uint32
     return nullptr;
 }
 
+FRAME_WASM_EXPORT uint32_t frame_wasm_move_rows_v1(editor::MoveRow* rows, uint32_t count,
+                                               uint32_t target, int32_t zone) {
+    static_assert(sizeof(editor::MoveRow) == 12);
+    if (!rows || !count || reinterpret_cast<uintptr_t>(rows) % alignof(editor::MoveRow) ||
+        count > UINT32_MAX / sizeof(editor::MoveRow) ||
+        !validInputBytes(rows, count * sizeof(editor::MoveRow))) return 0;
+    return editor::moveRows({rows, count}, target, zone);
+}
+
 // Caller-owned rows, root scratch and ordered writes, in a single span.
 FRAME_WASM_EXPORT uint32_t frame_wasm_edit_hierarchy_v1(uint32_t op, editor::HierarchyRow* rows, uint32_t count) {
     using namespace frame::editor;

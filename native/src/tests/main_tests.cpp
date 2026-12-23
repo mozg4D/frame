@@ -17235,6 +17235,58 @@ static void testPortableUngroup(JobSystem& jobs) {
     rows[1].parent = 4;
     CHECK(!lift(), "Reject dangling parent");
 
+    {
+        const std::vector<MoveRow> fixture = {
+            {3, RowRole::Requested}, {noParent, RowRole::Still}, {noParent, RowRole::Still},
+            {noParent, RowRole::Requested}, {3, RowRole::Still}
+        };
+        auto move = fixture;
+        CHECK(moveRows(move, 1, 0) && move[3].parent == 1 && move[0].parent == 3 &&
+              move[0].role == RowRole::Descendant && move[3].role == RowRole::Root &&
+              move[0].source == 1 && move[1].source == 0 && move[2].source == 3 &&
+              move[3].source == 4 && move[4].source == 2, "Stable flat branch move with covered child");
+        move = fixture;
+        CHECK(!moveRows(move, 4, -1), "Cannot drop before a descendant");
+        move = fixture;
+        move[1].parent = 2;
+        move[2].parent = 1;
+        CHECK(!moveRows(move, noParent, 2), "Reject disconnected cycles on a move");
+        move.assign(100000, {noParent, RowRole::Still});
+        for (u32 i = 0; i + 2 < move.size(); ++i) move[i].parent = i + 1;
+        move[99998].role = RowRole::Requested;
+        CHECK(moveRows(move, 99999, 1) && move[0].source == 99999 && move[99999].source == 99998,
+              "Deep reverse parent chain uses caller storage");
+    }
+    {
+        SceneStore doc;
+        const auto a = doc.createGroup({}, "A");
+        const auto gap = doc.createGroup({}, "Gap");
+        const auto b = doc.createGroup({}, "B");
+        const auto order = [&] {
+            std::vector<EntityId> ids;
+            for (auto s : doc.authoredSlots()) ids.push_back(doc.entityIds()[s]);
+            return ids;
+        };
+        const std::vector<EntityId> before{b, gap, a}, after{b, a, gap};
+        doc.selectSingle(a);
+        doc.setLocalTransform(b, Mat4d::translation({42.25, 0., 0.}));
+        const auto depth = doc.undoDepth();
+        const auto drop = [&](EntityId id, EntityId target, int zone) {
+            return doc.reparentOrReorderRootsWithUndo(std::span(&id, 1), target, zone, false);
+        };
+        CHECK(order() == before && drop(a, b, 0) && order() == after && doc.parentOf(a) == b &&
+              doc.localTransforms()[doc.toDense(a)].translationVec().x == -42.25, "Reparent across a bystander");
+        CHECK(!drop(a, b, 0) && !drop(b, a, 0) && doc.undoDepth() == depth + 1,
+              "No-op and cycle create no history");
+        doc.selectSingle(gap);
+        CHECK(doc.undo() && order() == before && doc.selectedEntity() == a &&
+              doc.redo() && order() == after && doc.selectedEntity() == a, "Drop restores focus and order");
+        CHECK(drop(b, {}, 2) && order().front() == gap && doc.parentOf(a) == b &&
+              drop(b, gap, -1) && order() == after, "End and before move the complete branch");
+        doc.evaluateHierarchy(jobs);
+        CHECK(doc.worldTransforms()[doc.toDense(a)].translationVec().x == 0., "World frame survives row moves");
+    }
+
     SceneStore sc;
     CommandBus bus;
     registerCoreSceneCommands(bus, sc);

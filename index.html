@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-D26Y7cvIYsNLcc79R09QqLs6M3V3HmsuWTvMxzf8d2c=">
-<meta name="frame-version" content="2026 24 dec 00:00">
+<meta name="frame-wasm" content="sha256-eJnbAlCAmAgHhm8JPMOuaITFY5d/0KRkWrW2d5ukhfI=">
+<meta name="frame-version" content="2026 24 dec 00:54">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -18893,7 +18893,10 @@ for(const [i,id]of ['px','rx','sx','py','ry','sy','pz','rz','sz'].entries()){
           node(id).transform[i] = value * (i % 3 === 1 ? 1 : unitMillimeters[displayUnitIndex]);
       },
       snap: () => window.frameEngine?.beginNumeric(),
-      commit: t => window.frameEngine?.finishNumeric(t, true),
+      commit: t => {
+        if (t && !globalThis.frameWasm.finishGesture(7, () => window.frameEngine.finishNumeric(t, true)))
+          window.frameEngine.finishNumeric(t, false);
+      },
       revert: t => window.frameEngine?.finishNumeric(t, false)
     }
   );
@@ -19355,19 +19358,31 @@ async function moveRows(ids, target, mode, copy) {
       window.frameEngine.duplicateRows(ids, target?.id, mode).catch(fileOperationError);
       return;
     }
-  if(target){const idSet=new Set(ids);for(let p=target;p;p=p.parent==null?null:node(p.parent))if(idSet.has(p.id))return;}
-  commit(()=>{
-    const parent=target?(mode==='child'?target.id:target.parent):null;
-    const beforeSelection=[...selected],mapping=new Map(),moved=copy?ids.map(id=>cloneBranch(id,parent,mapping)):ids;
-    for(const id of moved)node(id).parent=parent;
-    const branches=new Set();frameReadHierarchy(()=>{for(const id of moved){branches.add(id);for(const child of descendants(id))branches.add(child);}});
-    const records=[],rest=[];for(const n of nodes)(branches.has(n.id)?records:rest).push(n);
-    const index=target?(mode==='child'||mode==='after'?rest.indexOf(target)+1:rest.indexOf(target)):rest.length;
-    nodes=rest.slice(0,index).concat(records,rest.slice(index));if(target)target.folded=false;
-    const preserved=beforeSelection.map(id=>copy?mapping.get(id):id).filter(id=>branches.has(id));
-    selected=new Set(preserved.length?preserved:moved);focusId=anchorId=moved[0];selectedTag=null;selectedTags.clear();
-  });
-}finally{if(detached){frameBatchDepth--;checkpoint(reparentBefore);}}}
+    const plan=branches=>globalThis.frameWasm.moveRows(nodes,branches,target,mode,frameLookupNode);
+    globalThis.frameWasm.finishGesture(5,()=>{
+      let edit=copy?null:plan(ids);
+      if(!edit&&!copy)return;
+      commit(()=>{
+        let focus=ids[0];
+        if(copy){
+          const mapping=new Map(),parent=target?(mode==='child'?target.id:target.parent):null;
+          const clones=ids.map(id=>cloneBranch(id,parent,mapping));
+          edit=plan(clones);
+          focus=clones[0];
+          selected=new Set([...selected].map(id=>mapping.get(id)).filter(id=>id!=null));
+          if(!selected.size)selected=new Set(clones);
+        }
+        if(edit){
+          for(const {node,parent} of edit.roots)node.parent=parent;
+          nodes=edit.order;
+        }
+        if(target)target.folded=false;
+        focusId=anchorId=focus;
+        selectedTag=null;
+        selectedTags.clear();
+      });
+    });
+  }finally{if(detached){frameBatchDepth--;checkpoint(reparentBefore);}}}
 function moveTags(tokens,owner,index,copy){
   const records=tokens.map(token=>{const [id,i]=token.split(':');return {owner:id,index:+i,tag:node(id)?.tags[+i]};}).filter(r=>r.tag);
   if(records.some(r=>['morph','uv'].includes(r.tag.kind)&&(r.owner!==owner||r.tag.kind==='morph'&&copy)))return;
@@ -19654,6 +19669,7 @@ FrameViewWindows.onDocument('pointermove',e=>{
         selectedTag = null;
         focusId = anchorId = g.id;
         refreshSelection(true);
+        frameSelectEngineObjects(false);
       }
       g.ids = roots(selected);
     }
@@ -38145,6 +38161,51 @@ const FrameWasmCore=(()=>{
         if(!error)return null;
         const bytes=new Uint8Array(mem.buffer,error);
         return td.decode(bytes.subarray(0,bytes.indexOf(0)));
+      }finally{ex.frame_wasm_free(ptr);}
+    },
+    // Commit a synchronous UI gesture after its pointer or text session.
+    // API mutations already hold a ticket and use their own admission path.
+    finishGesture(op,apply){
+      const ticket=this.openCommand(op,1,false,false,false);
+      if(!ticket)return false;
+      let ok=false;
+      try{
+        apply();
+        ok=true;
+        return true;
+      }
+      finally{this.commandStep(ticket,ok);this.closeCommand(ticket);}
+    },
+    moveRows(list,ids,target,mode,lookup){
+      requireReady();
+      const count=list.length,bytes=count*12,none=0xffffffff;
+      const zone=target?({before:-1,child:0,after:1})[mode]:2;
+      const at=target?lookup(target.id,'slot'):none;
+      if(!count||!Number.isInteger(zone)||at==null||target&&list[at]!==target)return null;
+      if(bytes>0xffffffff)throw RangeError('Browser rows exceed WASM memory');
+      const ptr=ex.frame_wasm_alloc(bytes)>>>0;
+      if(!ptr)throw Error('Frame WASM OOM');
+      try{
+        const data=new Uint32Array(mem.buffer,ptr,count*3);
+        for(let i=0;i<count;i++){
+          const p=list[i].parent;
+          const index=p==null?none:lookup(p,'slot');
+          if(index==null)return null;
+          data[i*3]=index;
+          data[i*3+1]=0;
+        }
+        for(const id of ids){
+          const i=lookup(id,'slot');
+          if(i==null)return null;
+          data[i*3+1]=1;
+        }
+        if(!ex.frame_wasm_move_rows_v1(ptr,count,at,zone))return null;
+        const order=new Array(count),roots=[];
+        for(let i=0;i<count;i++){
+          order[i]=list[data[i*3+2]];
+          if(data[i*3+1]===2)roots.push({node:list[i],parent:list[data[i*3]]?.id??null});
+        }
+        return {order,roots};
       }finally{ex.frame_wasm_free(ptr);}
     },
     editHierarchy(op,ids,lookup,children){

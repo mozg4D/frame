@@ -174,6 +174,7 @@ set(CORE_IO_EXPORTS
     _frame_wasm_command_step_v1
     _frame_wasm_command_close_v1
     _frame_wasm_edit_hierarchy_v1
+    _frame_wasm_move_rows_v1
     _frame_wasm_gzip_compress
     _frame_wasm_gzip_decompress
     _frame_wasm_hash_prepare_predict
