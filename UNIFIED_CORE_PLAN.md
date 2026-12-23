@@ -1,6 +1,6 @@
 # Frame unified core plan
 
-**U2.1 in progress. Hold broad manual acceptance.** Continue with **U2.1** in [execution order](#execution-order) on the current remote main branch. Read the [release baseline handoff](native/WEB_SYNC.md#u14-ungroup-release-baseline) before editing. Work through one observable behavior at a time. The first release candidate for user review must pass [the acceptance checklist](#manual-acceptance). Keep completed evidence in the sync log. This file is the single active migration backlog for both editors.
+**U2.1 verified. Hold broad manual acceptance.** Continue with **U2.2** in [execution order](#execution-order) on current remote main. Read the [command contract handoff](native/WEB_SYNC.md#u21-command-contract) and pin the different insertion and selection orders before migrating the first document writer. Work through one observable behavior at a time. The first release candidate for user review must pass [the acceptance checklist](#manual-acceptance). Keep completed evidence in the sync log. This file is the single active migration backlog for both editors.
 
 **Goal.** A user can validate a project in the PWA and trust the same modeling operations in the Windows editor. An edit from the Browser, a viewport, a numeric field, a script, a plugin or AI must reach the same operation. Working PWA behavior is the starting reference. Preserve the UI. When either implementation violates an invariant, write the intended behavior and a failing test before porting it. Protect existing documents and precision.
 
@@ -92,14 +92,14 @@ For the U1 inventory, store one row per behavior and input route with the follow
 | Field | Example starting point for explicit ungroup |
 | --- | --- |
 | Operation and route | `scene.ungroup` from API, repeated for the Browser and native menu |
-| Current owners | `ungroupObjects` → WASM and `SceneStore::ungroup` both call `frame::editor::planUngroup`. Hosts still apply the plan. |
+| Current owners | The [command service](native/src/editor/command_service.cpp) admits the request. `ungroupObjects` → WASM and `SceneStore::ungroup` call `frame::editor::planUngroup`. Hosts still apply and journal the plan. |
 | Required outcome | A parent chosen by hash is removed. Unrelated selection cannot redirect the edit. Preserve child world frames and restore the hierarchy with one Undo. |
-| Proof to attach | [Shared planner, commits, effects and negative controls](native/evidence/U1.3.json) cover API and atomic batches. UI routes, equal result envelopes and retirement of the two writers remain open. |
-| Disposition | Pending U2. Close only after the above checks pass. |
+| Proof to attach | [Shared planner, commits, effects and negative controls](native/evidence/U1.3.json) cover API and atomic batches. [U2.1](native/evidence/U2.1.json) covers the public envelopes, Browser menu and native command dispatch. Physical Windows input, the shared document writer and cross-save replay remain open. |
+| Disposition | Pending U2.2 and U2.3. Close the route only after the above checks pass. |
 
 ### U2. Prove the entire route on a small document
 
-- [ ] **U2.1** Implement the typed registry, FIFO admission, `BUSY` during gestures, argument and reference validation, result/error encoding and transaction service for the first use case. Reuse these in browser calls, native calls and each UI. Separate coordination-only reads. Define empty batches, aliases, nested calls, `continueOnError`, retries and atomic eligibility explicitly.
+- [x] **U2.1** Implement the typed registry, FIFO admission, `BUSY` during gestures, argument and reference validation, result/error encoding and transaction service for the first use case. Reuse these in browser calls, native calls and each UI. Separate coordination-only reads. Define empty batches, aliases, nested calls, `continueOnError`, retries and atomic eligibility explicitly. [Command contract and timings](native/evidence/U2.1.json) · [Reproduction](tests/NATIVE_TESTING.md#command-contract-u21).
 - [ ] **U2.2** Migrate group creation, parenting, selection, absolute transform, explicit ungroup, inspect, Undo and Redo. Include native menu, Browser action, numeric entry, drag, keyboard, API and routed MCP where applicable. Replace JS `groupObjects`, `ungroupObjects` and corresponding native command logic for this case. Ensure native direct UI history paths join the same transaction service.
 - [ ] **U2.3** Stream this document to HASH, reopen in both directions, edit again and compare stable IDs, parent order, local and world matrices, selection and history after each edit. Include the U0 cases and the 42.25 mm control. Demonstrate one writer with no permanent second scene. Review speed, size and cleanup before repeating the pattern.
 
