@@ -1,6 +1,6 @@
 # Frame unified core plan
 
-**U1.1 complete. Hold broad manual acceptance.** Continue with **U1.2** in [execution order](#execution-order) on the current remote main branch. Read the [inventory handoff](native/WEB_SYNC.md#u11-route-inventory) before editing. Work through one observable behavior at a time. The first release candidate for user review must pass [the acceptance checklist](#manual-acceptance). Keep completed evidence in the sync log. This file is the single active migration backlog for both editors.
+**U1.2 complete. Hold broad manual acceptance.** Continue with **U1.3** in [execution order](#execution-order) on the current remote main branch. Read the [portable ungroup handoff](native/WEB_SYNC.md#u12-portable-ungroup-targets) before editing. Work through one observable behavior at a time. The first release candidate for user review must pass [the acceptance checklist](#manual-acceptance). Keep completed evidence in the sync log. This file is the single active migration backlog for both editors.
 
 **Goal.** A user can validate a project in the PWA and trust the same modeling operations in the Windows editor. An edit from the Browser, a viewport, a numeric field, a script, a plugin or AI must reach the same operation. Working PWA behavior is the starting reference. Preserve the UI. When either implementation violates an invariant, write the intended behavior and a failing test before porting it. Protect existing documents and precision.
 
@@ -83,7 +83,7 @@ Check an item off only with the corresponding code, removed paths and recorded e
 ### U1. Establish proof and a shared entry point
 
 - [x] **U1.1** Inventory all command registrations, UI and shortcut writes, per-frame callbacks, workers, plugins, importers, renderer decisions and save paths. Start from `node tools/index-map.mjs`, [core_sources.cmake](native/src/core_sources.cmake), [native main](native/src/app_frame/main.cpp), [the command map](#command-coverage), [coverage inventory](tests/coverage-inventory.mjs) and the current linker outputs. Classify every reachable rule as shared, pending, adapter or approved exception. Record dormant source separately. Look for direct state writes in UI code even when a command of the same name already exists. [Receipt](native/evidence/U1.1.json) · [Regenerate the register](tests/NATIVE_TESTING.md#unified-core-route-inventory-u11).
-- [ ] **U1.2** Split portable handlers from host calls. Add the portable subset to the native, [CPU test](native/tests/CMakeLists.txt) and [WASM](native/wasm/CMakeLists.txt) builds using one source list. Keep platform headers, native paths, window setup, Hub registration and DX12 handles out of it. Start with the smallest useful operations. Linking every desktop feature and exporting every method would undermine size and startup.
+- [x] **U1.2** Split portable handlers from host calls. Add the portable subset to the native, [CPU test](native/tests/CMakeLists.txt) and [WASM](native/wasm/CMakeLists.txt) builds using one source list. Keep platform headers, native paths, window setup, Hub registration and DX12 handles out of it. [Ungroup target planning](native/src/editor/ungroup.cpp) is the first shared editor operation. [Receipt](native/evidence/U1.2.json). The commits, history and command responses still need U1.3 and U2.
 - [ ] **U1.3** Add test-only traces at real handler entry and document commit. Record operation, shared implementation symbol, origin, transaction, revisions, effects and backend. Pair call traces with build reachability and observable state assertions. Detect missing probes, writes without transactions, double application and JS or native semantic bypasses. Add a negative control that bypasses dispatch and verify the test fails.
 - [ ] **U1.4** Establish before-change measurements and deterministic replays. Keep the [PWA contracts](AGENTS.md) and [native contracts](native/AGENTS.md) as constraints. Replace any source-extraction test coupled to retired JS with an equal or stronger executable test before deletion.
 
@@ -92,7 +92,7 @@ For the U1 inventory, store one row per behavior and input route with the follow
 | Field | Example starting point for explicit ungroup |
 | --- | --- |
 | Operation and route | `scene.ungroup` from API, repeated for the Browser and native menu |
-| Current owners | `index.html` → `ungroupObjects` and `command_bus.cpp` → `SceneStore::ungroupSelected` |
+| Current owners | `ungroupObjects` → WASM and `SceneStore::ungroup` both call `frame::editor::planUngroup`. Hosts still apply the plan. |
 | Required outcome | A parent chosen by hash is removed. Unrelated selection cannot redirect the edit. Preserve child world frames and restore the hierarchy with one Undo. |
 | Proof to attach | Shared handler and commit trace from each host, result comparison, negative test, released resources and retired call sites |
 | Disposition | Pending U2. Close only after the above checks pass. |

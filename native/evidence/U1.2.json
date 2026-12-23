@@ -1,0 +1,319 @@
+{
+  "stage": "U1.2",
+  "revision": "07c74e6ba9d0e2f8e77bc39c925a41a7f1674a91",
+  "coreSourceId": "2d10eac21c9479449f62ab144f0eeda0e3ce343b738207c9544c08e0b5cce9e7",
+  "device": "[DX12] Adapter: NVIDIA GeForce RTX 2080 Ti (10.8 GB VRAM) | SM 6.9 | MeshShaders=1 | EnhancedBarriers=1 | DXR1.1=1 | Tearing=1",
+  "browser": {
+    "vendor": "nvidia",
+    "description": "",
+    "fallback": false,
+    "dpr": 1
+  },
+  "source": {
+    "files": 255,
+    "scopes": 17026,
+    "sites": {
+      "call": 122956,
+      "entry": 884,
+      "write": 56960,
+      "mutator": 30778,
+      "case": 1481,
+      "conditional": 80
+    },
+    "scriptBlocks": 24,
+    "workerFragments": [
+      "parseInWorker/worker",
+      "hashWorkerSource/worker",
+      "polygonWorker/worker"
+    ],
+    "recoveries": 4,
+    "sourceSHA256": "bb087b8f84f100497c27ac4e9c8aad1ac5ed2fc9ac0b4390b0cb273c846ac2d2",
+    "sitesSHA256": "2a697cdc6dc31dbfdda7630dc6001a652e3b520d7a69932ca3d3be35d94797cd"
+  },
+  "public": {
+    "live": {
+      "web": 153,
+      "native": 153
+    },
+    "mapped": 153,
+    "union": 153,
+    "registrations": {
+      "web": 153,
+      "native": 185,
+      "plugin": 18
+    },
+    "shadowed": 32,
+    "hub": 14,
+    "inputRoutes": 32,
+    "differences": {
+      "schema": 125,
+      "properties": 4,
+      "required": 4,
+      "readOnlyHint": 12
+    }
+  },
+  "links": {
+    "nativeMap": "03bcac5e556c6d76f4e16c4331ea067ce08d9cd6f1b74da757c4c1112275572c",
+    "wasmMap": "6d755d6113cf6eb4af0256da13bec4f22128e02901feaeb6e7767cca9bf6206b",
+    "ungroup": {
+      "desktop": "frame::editor::planUngroup",
+      "wasmExport": "frame_wasm_plan_ungroup_v1",
+      "wasmStandalone": false
+    },
+    "mappedPE": "64c3758a1da5c2179f1c3a92bc921a21a7a8e7f276720e34fa8ce5e4758beff4",
+    "mappedText": "424bab1b9a3e2c179c23ce2e617b290a5e9ebae781e14ca1753153ca02f2efd9",
+    "shippedText": "424bab1b9a3e2c179c23ce2e617b290a5e9ebae781e14ca1753153ca02f2efd9",
+    "sameCode": true,
+    "sameWasm": true,
+    "libraries": {
+      "desktop": [
+        "frame_core",
+        "frame_d3d12ma",
+        "frame_editor",
+        "frame_geometry",
+        "frame_gpu",
+        "frame_io",
+        "frame_render",
+        "frame_scene",
+        "frame_ui",
+        "frame_yoga"
+      ],
+      "wasm": [
+        "frame_core",
+        "frame_geometry",
+        "frame_io",
+        "frame_scene"
+      ]
+    },
+    "frameExports": 209,
+    "commonQualifiedNames": 136,
+    "editorNames": {
+      "desktop": 143,
+      "wasm": 0
+    }
+  },
+  "ungroup": {
+    "web": {
+      "accepted": true,
+      "children": 2,
+      "x": 42.25,
+      "undo": true,
+      "redo": true,
+      "rejection": true,
+      "empty": true,
+      "nested": true,
+      "implicit": true,
+      "repeatedUndo": 3
+    },
+    "native": {
+      "accepted": true,
+      "children": 2,
+      "x": 42.25,
+      "undo": true,
+      "redo": true,
+      "rejection": true,
+      "empty": true,
+      "nested": true,
+      "implicit": true,
+      "repeatedUndo": 3
+    }
+  },
+  "shaders": 274,
+  "pluginRows": {
+    "atomic": 521
+  },
+  "pluginReportSHA256": "d46817d692d3aecd14afeb2ccf011a5c87701bf7908e7edf018f8fbd7af7b76c",
+  "routes": 45199,
+  "byWork": {
+    "U6": 2859,
+    "U0–U2": 28,
+    "U10": 2385,
+    "U9": 2908,
+    "U4": 11179,
+    "U5": 3151,
+    "U8": 8709,
+    "U7": 4342,
+    "U2–U3": 146,
+    "U3": 8556,
+    "U1.2": 1,
+    "U2": 935
+  },
+  "dispositions": {
+    "pending": 45112,
+    "shared": 2,
+    "adapter": 85
+  },
+  "artifacts": {
+    "index.html": {
+      "bytes": 4078225,
+      "sha256": "053534591dc5c8162b24dab3797a4a74816d9cb43cd694a43dc314de966b9470"
+    },
+    "frame-sw.js": {
+      "bytes": 6106,
+      "sha256": "3fab9a805d9ff32988cf1f37adacfbfa3ae47e52683c57600d67e7c3962514d7"
+    },
+    "Frame.html": {
+      "bytes": 8827938,
+      "sha256": "5c8b3ae55b179e62b88d06c4f2c1544140dc87c589d2772a97ed8fba240b5dcd"
+    },
+    "wasm/frame-core.wasm": {
+      "bytes": 5361341,
+      "sha256": "b8a2f58000dd45f9d32824df44b0185c354a34291eefc078c22f0866a9a62c71"
+    },
+    "Frame.exe": {
+      "bytes": 23470800,
+      "sha256": "64c3758a1da5c2179f1c3a92bc921a21a7a8e7f276720e34fa8ce5e4758beff4"
+    }
+  },
+  "reportSHA256": "6fa90eec9fe6218931e602a7c7b3e3073a4a77e94ac1b36bac59d5848ac9c149",
+  "problems": [],
+  "version": "2026 23 dec 20:54",
+  "previous": "07bc5c2e0077990e09c86b3169eeb9a70d96159d",
+  "portable": {
+    "source": "native/src/editor/ungroup.cpp",
+    "sourceList": "FRAME_PORTABLE_EDITOR_SOURCES",
+    "builds": [
+      "frame_scene (Windows)",
+      "frame_test_core (CPU)",
+      "frame_scene (WASM)"
+    ],
+    "scope": "Reject invalid targets and order distinct outer groups. Commit, history storage, descriptors and receipts remain host-owned.",
+    "abi": {
+      "version": 1,
+      "bytesPerProjectedNode": 24,
+      "solverCalls": 1,
+      "retainedBytes": 0,
+      "geometryReadbacks": 0
+    },
+    "linkScope": "MSVC release map and speed WASM symbol map from the shipped links. Inlined planner evidenced by the ABI and its sort helper instantiations. Handler and commit probes pending U1.3."
+  },
+  "regressionsBeforeFix": [
+    "Windows rejected explicit ids.",
+    "Dense slot changes reversed the selection reported after Undo.",
+    "Web object selection in the viewport could diverge from the Browser after history.",
+    "Repeated web ungroup and Undo could advance child world X from 42.25 to 84.5 mm."
+  ],
+  "verification": {
+    "passed": {
+      "PortableUngroup": 18,
+      "AtomicHistory": 673,
+      "CoreSceneHistoryGeneratorsAndCommands": 78,
+      "syntax": 16,
+      "wasmContractMatrix": 208,
+      "sceneControlData": 19,
+      "nodeLookupAndSelectionHierarchy": 24,
+      "inventoryControls": 7,
+      "webSyncContract": true,
+      "releasePair": true,
+      "standaloneEditor": true,
+      "webPlayer": true,
+      "desktopPlayer": true,
+      "artifactsOnly": true
+    },
+    "excluded": [
+      "full suites",
+      "DPR 2",
+      "plugin execution",
+      "live Hub routing",
+      "native and browser UI input replay",
+      "large-scene speed and memory qualification"
+    ]
+  },
+  "bytes": {
+    "wasm": {
+      "f0c7990": {
+        "raw": 5288039,
+        "gzip9": 1876765,
+        "br11": 1332607,
+        "exports": 207
+      },
+      "U0": {
+        "raw": 5354790,
+        "gzip9": 1877650,
+        "br11": 1333878,
+        "exports": 208
+      },
+      "U12": {
+        "raw": 5361341,
+        "gzip9": 1879821,
+        "br11": 1336387,
+        "exports": 209
+      }
+    },
+    "wasmFromU0": {
+      "raw": 6551,
+      "gzip9": 2171,
+      "br11": 2509,
+      "exports": 1
+    },
+    "wasmFromOriginal": {
+      "raw": 73302,
+      "gzip9": 3056,
+      "br11": 3780,
+      "exports": 2
+    },
+    "rawFromU0": {
+      "index.html": 1979,
+      "frame-sw.js": 0,
+      "Frame.html": 3784,
+      "wasm/frame-core.wasm": 6551,
+      "Frame.exe": 7911
+    }
+  },
+  "latency": {
+    "operation": "scene.ungroup with implicit selection",
+    "scene": "Fresh group, two group children, world X = 42.25 mm. Inspect before and after, undo and verify original parentage and X outside the timed section.",
+    "mode": "Wall clock including local transport. Two sessions per pair. Four warmups and 15 timed calls per session. Nearest rank percentiles.",
+    "order": [
+      "f0c7990",
+      "U0",
+      "U12",
+      "U12",
+      "U0",
+      "f0c7990"
+    ],
+    "summary": {
+      "f0c7990-web": {
+        "n": 30,
+        "medianMs": 14.771,
+        "p95Ms": 15.395,
+        "maxMs": 15.487
+      },
+      "f0c7990-native": {
+        "n": 30,
+        "medianMs": 0.075,
+        "p95Ms": 0.123,
+        "maxMs": 0.155
+      },
+      "U0-web": {
+        "n": 30,
+        "medianMs": 14.934,
+        "p95Ms": 15.746,
+        "maxMs": 15.872
+      },
+      "U0-native": {
+        "n": 30,
+        "medianMs": 0.087,
+        "p95Ms": 0.184,
+        "maxMs": 0.194
+      },
+      "U12-web": {
+        "n": 30,
+        "medianMs": 14.958,
+        "p95Ms": 15.613,
+        "maxMs": 15.747
+      },
+      "U12-native": {
+        "n": 30,
+        "medianMs": 0.07,
+        "p95Ms": 0.117,
+        "maxMs": 0.3
+      }
+    }
+  },
+  "remaining": {
+    "next": "U1.3 handler and commit tracing with bypass controls",
+    "result": "Web returns objects. Windows returns message. Unify receipts and schema constraints in U2."
+  },
+  "exceptions": []
+}
