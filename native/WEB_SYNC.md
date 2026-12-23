@@ -2,6 +2,36 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U2.2 Browser moves and numeric input
+
+**Keep U2.2 open.** The release replay passes 31 API states and 20 input states on each editor. Next, assign A to translated B through `scene.update` with Gap between them. A direct parent assignment must retain A's authoring slot. A Browser drop moves the entire branch. Preserve world frames, focus and the exact inverse for both operations.
+
+[Measured pair ad411f3](https://github.com/mozg4D/frame/commit/ad411f3d2a056cf3f1063d5de45ccd44b74de35e) · [Receipt and raw measurements](evidence/U2.2b.json) · [Reproduction](../tests/NATIVE_TESTING.md#small-document-hierarchy-u22)
+
+- After setting B to world X = 42.25 mm, dragging A across Gap into B left the desktop order at B, Gap, A with B selected. The PWA Browser selected A but the viewport still reported B. The [input replay](../tests/document-input.mjs) now requires B, A, Gap, A selected, local X = -42.25 mm and world X = 0 mm. Undo restores B, Gap, A and keeps A selected. Redo restores the drop.
+- [The portable move](src/editor/ungroup.cpp) resolves covered targets and cycles iteratively and splices whole branches in authored order. It replaces the JS branch collection and splice and the desktop sibling-only renumbering for non-copy drops. [The WASM adapter](wasm/wasm_core_io_api.cpp) accepts 12 scratch bytes per row. [SceneStore](src/scene/scene_hierarchy.cpp) maps existing order keys and saves changes and focus by GUID. No persistent scene copy or new geometry readback is involved. Copy and reference assignment still follow separate paths.
+- [The browser](../index.html) synchronizes the viewport at the drag threshold. [The desktop](src/ui/editor_ui_frame.cpp) keeps the reference field available until it knows the destination. Both editors reject Group while the pointer is held. Private probes observed one `moveRows` entry inside Update, none outside it, one successful Update and one successful Transform per UI replay. A ticket covers the commit. Hosts still implement previews, local and world conversion, selection, inspection and history storage.
+- The packaged editor and PWA ran through two explicit Hub targets. The [Windows driver](../tests/document-window.py) sent synthetic Win32 messages to its own inactive desktop. The browser used Playwright events at DPR 1. The tests covered Alt+G, the Group and Ungroup menus and Ctrl+Z / Ctrl+Y. The desktop context menu has no Redo item. Physical device routing and focus transitions remain untested. The private PWA used direct reads because its intercepted shell did not attach to the Hub.
+- Paired runtime, history pressure, contract, both standalone exports, 957 assertions across six native CPU suites, syntax, web sync, WASM matrix, numeric display, Scene Control, inventory and private trace controls passed. During concurrent linking the suite recorded a `fields.write` timing failure. The complete Scene Control browser suite passed on retry with the unchanged 3000 ms limit. An earlier package with stale embedded HTML was rejected by the build. Only the verified second package is included.
+- Against `8e0b0b7`, WASM grew by 833 raw bytes, 352 gzip bytes and 608 Brotli bytes. The additional export occupies 803 function body bytes. The HTML shell grew by 1,777 bytes, standalone Frame.html by 1,052 and the EXE by 11,168. The service worker length stayed constant. The receipt also compares each file with `f0c7990`.
+
+
+### U2.2b timing review
+
+Two complete comparisons alternated `f0c7990`, `8e0b0b7` and `ad411f3` on the same RTX 2080 Ti. The API table pools warm samples and reports median / p95 in milliseconds, including transport. Each cell compares a single backend with its previous release. Startup, raw samples, memory snapshots and the original release are in the receipt. One run was discarded when Chromium changed processes between counter reads.
+
+| Operation | PWA previous | PWA current | EXE previous | EXE current |
+| --- | ---: | ---: | ---: | ---: |
+| Assign parent | 3.610 / 4.325 | 3.676 / 4.308 | 0.071 / 0.111 | 0.074 / 0.118 |
+| Group | 9.679 / 10.510 | 9.327 / 10.471 | 0.111 / 0.165 | 0.113 / 0.186 |
+| Explicit ungroup | 14.109 / 14.572 | 14.142 / 14.971 | 0.153 / 0.210 | 0.148 / 0.186 |
+| Undo in expanded replay | 4.690 / 11.531 | 4.966 / 11.384 | 0.210 / 0.714 | 0.214 / 0.730 |
+| Redo in expanded replay | 4.469 / 7.305 | 5.031 / 7.095 | 0.204 / 0.245 | 0.204 / 0.261 |
+
+The timing review command returned 1 in both comparisons. There were 53 and 32 signals against the alternating control. Thirteen recurred across seven desktop calls. None recurred in the separate reparent and group replay. The longer desktop replay alternated both builds in both orders with 100 repetitions per launch. All seven pooled p95 values fell, including Undo from 0.360 to 0.318 ms and rollback from 1.385 to 1.267 ms. The selection and Undo medians rose by 0.004 and 0.003 ms. Short-run signals remain in the receipt, including the historical comparison. No timing limit changed.
+
+The input comparison used the same three rows on both releases. Start the timer when sending button release and stop at the first Hub inspection with A under B. This includes transport, target validation, synchronization and frame scheduling. Twenty samples per build and editor gave PWA 17.30 / 17.96 to 17.53 / 18.27 ms and desktop 28.26 / 29.05 to 28.31 / 33.50 ms. Both desktop outliers came from a single candidate launch. In a further 50 desktop drops per build, median / p95 was 28.37 / 28.83 ms previously and 28.31 / 28.75 ms in the candidate. One candidate sample took 93.59 ms. Its first inspection already had the correct parent. This end-to-end measurement cannot isolate the source of that delay. Keep it visible for the next input pass.
+
 ## U2.2 group hierarchy and ordered selection
 
 **Keep U2.2 open.** The A then B case now agrees through a mixed document and ten Undo and Redo cycles. Continue with a native Browser drop of A onto B after setting B to world X = 42.25 mm. A must stay at world X = 0 mm, with local X = -42.25 mm. Undo the drop with the keyboard and redo it from the menu. Compare the actual Windows input path with [the browser replay](../tests/document-input.mjs), including the selection and the transaction that owns each edit. Do this before starting U2.3.
