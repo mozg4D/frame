@@ -1,6 +1,6 @@
 # Frame unified core plan
 
-**U0 complete. Hold broad manual acceptance.** Continue with **U1.1** in [execution order](#execution-order) on the current remote main branch. Read the [U0 evidence](native/WEB_SYNC.md#u0-atomic-history-and-offline-packaging) before editing. Work through one observable behavior at a time. The first release candidate for user review must pass [the acceptance checklist](#manual-acceptance). Keep completed evidence in [the sync log](native/WEB_SYNC.md). This file is the single active migration backlog for both editors.
+**U1.1 in progress. Hold broad manual acceptance.** Continue in [execution order](#execution-order) on the current remote main branch. Read the [sync log](native/WEB_SYNC.md) before editing. Work through one observable behavior at a time. The first release candidate for user review must pass [the acceptance checklist](#manual-acceptance). Keep completed evidence in the sync log. This file is the single active migration backlog for both editors.
 
 **Goal.** A user can validate a project in the PWA and trust the same modeling operations in the Windows editor. An edit from the Browser, a viewport, a numeric field, a script, a plugin or AI must reach the same operation. Working PWA behavior is the starting reference. Preserve the UI. When either implementation violates an invariant, write the intended behavior and a failing test before porting it. Protect existing documents and precision.
 
@@ -143,6 +143,8 @@ For the U1 inventory, store one row per behavior and input route with the follow
 - [ ] Test single and quad views, thin edges, transparent stacks, very large coordinates, detached views, input while rendering and device recovery. Check pixels and performance on both real backends. Start with `camera-lines-*`, `viewport-gizmo-*`, `web-sync-contract`, `popup-packaging` and `tools/sync-slang-wgsl.mjs --check`.
 
 ### U9. Data, extensions and Atomic
+
+Keep plugins separate from Frame. This includes Atomic. The shared editor owns the plugin interface, resource contracts and dispatch. Plugin operations, models, weights and shaders belong to the plugin package. Test integration through that interface. Do not compile plugins into Frame or introduce built-in substitutes.
 
 - [ ] Share author data and fields, revisions, tombstones, compare-and-set, tag inheritance, plugin records, Doc patches, edit barriers and scene program lifecycle. Keep text composition, window creation and JS execution in the appropriate host. Route program and plugin edits back through the core. Cover worker cancellation, session replacement, stale writes, script errors and offline assets.
 - [ ] Reconcile [plugin contracts](plugins/AGENTS.md), native `PluginHost` and `window.frameCore`. Share discovery rules, schema and operation semantics, scene capture, source accuracy, signature checks, editor hooks, GPU ownership and cleanup. A manifest or embedded payload proves packaging only.

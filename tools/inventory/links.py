@@ -1,0 +1,93 @@
+"""Release link evidence. Symbol presence alone never closes a behavior."""
+from base64 import b64encode
+from hashlib import sha256
+from pathlib import Path
+import re
+import struct
+
+from sources import read
+
+
+BUILD = Path('native/build/inventory')
+
+
+def digest(path):
+    return sha256(Path(path).read_bytes()).hexdigest()
+
+
+def pe_text(image, link_map=None):
+    data = image.read_bytes()
+    pe = struct.unpack_from('<I', data, 60)[0]
+    count, stamp, _, _, size = struct.unpack_from('<HIIIH', data, pe + 6)
+    if link_map and f'Timestamp is {stamp:x} ' not in link_map[:256]:
+        raise ValueError('MSVC map timestamp differs from the mapped EXE')
+    for i in range(count):
+        name, _, _, length, offset = struct.unpack_from('<8sIIII', data, pe + 24 + size + i * 40)
+        if name.rstrip(b'\0') == b'.text':
+            return sha256(data[offset:offset+length]).hexdigest()
+    raise ValueError('Missing PE code section')
+
+
+def verify_pair(registry):
+    for key, filename in [('binary', 'Frame.exe'), ('wasm', 'wasm/frame-core.wasm'), ('shell', 'index.html')]:
+        if b64encode(sha256(Path(filename).read_bytes()).digest()).decode() != registry[key]:
+            raise ValueError('Recapture live registries for ' + filename)
+    for host in ('desktop', 'wasm'):
+        if registry['coreSourceId'] not in read(BUILD / host / 'generated/frame_core_id.hpp'):
+            raise ValueError('Rebuild stale ' + host + ' link evidence')
+    if digest(BUILD / 'wasm/frame_core_io_wasm.wasm') != digest('wasm/frame-core.wasm'):
+        raise ValueError('Mapped WASM differs from the shipping module')
+
+
+def link_report(registry, sources, desktop):
+    verify_pair(registry)
+    image = desktop / 'frame_native.exe'
+    map_file = image.with_suffix('.map')
+    native = read(map_file)
+    wasm_file = BUILD / 'wasm/frame_core_io_wasm.wasm.symbols'
+    wasm = read(wasm_file)
+    exe_text = pe_text(image, native)
+    shipping_text = pe_text(Path('Frame.exe'))
+    # MSVC gives mangled names and contributing objects. Emscripten emits
+    # demangled function names after LTO. Only compare ordinary qualified names.
+    pc = set()
+    objects = set()
+    for line in native.splitlines():
+        if not line.endswith('.cpp.obj'):
+            continue
+        objects.add(line.split()[-1].split(':')[-1].removesuffix('.obj'))
+        m = re.match(r' \w+:\w+\s+\?(\w+(?:@\w+)*@frame)@@', line)
+        if m:
+            pc.add('::'.join(reversed(m[1].split('@'))))
+    web = set(re.findall(r'^\d+:(frame::[\w:]+)\(', wasm, re.M))
+    exports = sorted(n for n in registry['exports'] if n.startswith('frame_wasm_'))
+    # ICF can give two export names the same implementation address.
+    functions = set(re.findall(r'^\d+:(frame_wasm_\w+)$', wasm, re.M))
+    if not pc or not web or not functions or 'frame::editor::executeFrameAiJson' not in pc:
+        raise ValueError('Missing final symbols')
+    headers = read('native/src/core_sources.cmake')
+    groups = {p: group for group, block in re.findall(r'set\(FRAME_(\w+)_SOURCES(.*?)\n\)', headers, re.S)
+              for p in re.findall(r'/([\w/]+\.cpp)', block)}
+    targets = {}
+    for host, filename in [('desktop', 'frame_native.exe'), ('wasm', 'frame_core_io_wasm.wasm')]:
+        ninja = read(BUILD / host / 'build.ninja')
+        target = next(line for line in ninja.splitlines() if line.startswith('build ' + filename + ':'))
+        targets[host] = sorted(set(re.findall(r'(?:lib)?(frame_\w+)\.(?:lib|a)\b', target)))
+    if 'frame_editor' not in targets['desktop'] or 'frame_io' not in targets['wasm']:
+        raise ValueError('Could not resolve link inputs')
+    units = []
+    for path in sources:
+        if path.endswith('.cpp'):
+            units.append(dict(path=path, sourceList=groups.get(path.removeprefix('native/src/')),
+                              desktopObject=Path(path).name in objects and '/mcp_hub/' not in path))
+    refs = set(re.findall(r'\bframe_wasm_\w+', sources['index.html']))
+    summary = dict(nativeMap=digest(map_file), wasmMap=digest(wasm_file),
+                   mappedPE=digest(image), mappedText=exe_text, shippedText=shipping_text,
+                   sameCode=exe_text == shipping_text, sameWasm=True, libraries=targets,
+                   frameExports=len(exports), commonQualifiedNames=len(pc & web),
+                   editorNames={k: len([s for s in names if s.startswith('frame::editor::')])
+                                for k, names in [('desktop', pc), ('wasm', web)]})
+    return dict(summary=summary, units=units, common=sorted(pc & web),
+                desktop=sorted(pc), wasm=sorted(web), exports=exports,
+                withoutLiteralReference=sorted(set(exports) - refs),
+                withoutDistinctSymbol=sorted(set(exports) - functions))
