@@ -20,6 +20,7 @@ add_library(frame_test_core STATIC
     ${FRAME_CORE_SOURCES}
     ${FRAME_GEOMETRY_SOURCES}
     ${FRAME_SCENE_SOURCES}
+    ${FRAME_PORTABLE_EDITOR_SOURCES}
     ${FRAME_IO_SOURCES}
     ${FRAME_HOST_IO_SOURCES}
     ${FRAME_EDITOR_SOURCES}
@@ -84,7 +85,7 @@ set(FRAME_CPU_SUITES
     RealWebCoreHashFixtures Stage38CoreCompleteness Stage39HtmlUiParity
     Stage310FullCoreParity Stage311CoreFidelityAndPerf
     NavigationHoverAndDeterminism QaParityAndRegressions Wave2CoreParity Wave3RenderAndNavParity
-    Wave4GizmoInputMenusParity Wave5UiIconsMaterialParity Stage62ModularExeAndHtmlPlayer CoreCoverageCombinations SurfaceCoverage AtomicHistory AxisTravelBeltStockAndSurfaces)
+    Wave4GizmoInputMenusParity Wave5UiIconsMaterialParity Stage62ModularExeAndHtmlPlayer CoreCoverageCombinations SurfaceCoverage AtomicHistory PortableUngroup AxisTravelBeltStockAndSurfaces)
 foreach(suite IN LISTS FRAME_CPU_SUITES)
     add_test(NAME "native.cpu.${suite}" COMMAND frame_core_tests
         "--suite=${suite}" "--repo-root=${FRAME_TEST_REPO_ROOT}")

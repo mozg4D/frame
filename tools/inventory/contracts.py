@@ -60,7 +60,7 @@ INPUTS = [
     ('scene.open', 'native/file', APP, 'hash::loadHashFile(', 'hash::importHashToScene('),
 ]
 TARGETS = {
-    'scene.ungroup': ('scene/scene_hierarchy.cpp', 'SceneStore::ungroupSelected('),
+    'scene.ungroup': ('scene/scene_hierarchy.cpp', 'SceneStore::ungroup(', 'editor::planUngroup('),
     'scene.group': ('scene/scene_hierarchy.cpp', 'SceneStore::groupSelected('),
     'edit.history': ('scene/scene_history.cpp', 'SceneStore::undo()', 'SceneStore::redo()'),
     'api.batch': ('scene/scene_history.cpp', 'SceneStore::beginAtomicBatch(', 'SceneStore::commitAtomicBatch(', 'SceneStore::rollbackAtomicBatch('),
@@ -191,6 +191,12 @@ def public_rows(scan, sources, registry):
         if route.startswith('native/') and name in TARGETS:
             sites += locate(sources, *TARGETS[name])
         add(name, route, sites, OUTCOMES[name])
+    add('scene.ungroup', 'portable target resolution', locate(sources, 'editor/ungroup.cpp', 'uint32_t planUngroup(') +
+        locate(sources, 'scene/scene_hierarchy.cpp', 'editor::planUngroup(') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'editor::planUngroup(') +
+        locate(sources, WEB, 'globalThis.frameWasm.planUngroup(', 'ex.frame_wasm_plan_ungroup_v1('),
+        'Reject invalid targets and choose distinct outermost groups in authored order. Host commits remain separate.',
+        'U1.2', 'shared')
     add('api.batch', 'eligibility declaration', locate(sources, 'core/atomic_commands.hpp', 'char atomicCommands[]') +
         locate(sources, BRIDGE, 'allowsAtomicCommand(nm)') + locate(sources, WEB, 'FrameWasmCore.atomicCommands()') +
         locate(sources, 'native/wasm/wasm_geometry_api.cpp', 'frame_wasm_atomic_commands()'),

@@ -1,5 +1,6 @@
 #include "frame_wasm_abi.hpp"
 
+#include "editor/ungroup.hpp"
 #include "io/gzip_codec.hpp"
 #include "io/hash_codec.hpp"
 
@@ -38,6 +39,15 @@ bool validInputBytes(const void* p, size_t size) {
 
 using namespace frame;
 using namespace frame::wasm_abi;
+
+// One caller-owned allocation: count records followed by count result slots.
+FRAME_WASM_EXPORT uint32_t frame_wasm_plan_ungroup_v1(editor::UngroupRow* rows, uint32_t count) {
+    static_assert(sizeof(editor::UngroupRow) == 5 * sizeof(uint32_t));
+    constexpr size_t stride = sizeof(editor::UngroupRow) + sizeof(uint32_t);
+    if (!rows || !count || reinterpret_cast<uintptr_t>(rows) % alignof(editor::UngroupRow) ||
+        count > UINT32_MAX / stride || !validInputBytes(rows, count * stride)) return 0;
+    return editor::planUngroup({rows, count}, {reinterpret_cast<uint32_t*>(rows + count), count});
+}
 
 // =============================================================================
 // Fused HASH v1 Codec & RFC 1952 Gzip Accelerators (shared with Web FrameHash)

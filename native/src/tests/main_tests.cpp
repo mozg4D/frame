@@ -6,6 +6,7 @@
 #include "core/types.hpp"
 #include "core/utf8_path.hpp"
 #include "editor/command_bus.hpp"
+#include "editor/ungroup.hpp"
 #include "editor/scene_creation.hpp"
 #include "editor/frame_ai_bridge.hpp"
 #include "editor/plugin_host.hpp"
@@ -17208,6 +17209,71 @@ static void testWave5Dx12AssetGcAndDeadBlasPruning(JobSystem& jobs,
 }
 #endif
 
+static void testPortableUngroup(JobSystem& jobs) {
+    using namespace editor;
+    std::vector<UngroupRow> rows = {
+        {1, -1, UngroupRole::Group}, {noParent, 4, UngroupRole::Group},
+        {3, 0, UngroupRole::Group}, {noParent, -2, UngroupRole::Ancestor}
+    };
+    std::vector<u32> out(rows.size());
+    CHECK(planUngroup(rows, out) == 2 && out[0] == 2 && out[1] == 1, "Preorder and outermost targets");
+    CHECK(!planUngroup(rows, std::span(out).first(2)), "Reject insufficient output");
+    rows[0].role = UngroupRole::InvalidTarget;
+    CHECK(!planUngroup(rows, out), "Validate even a nested target");
+    rows[0].role = UngroupRole::Group;
+    rows[1].parent = 0;
+    CHECK(!planUngroup(rows, out), "Reject detached cycle before applying valid roots");
+    rows[1].parent = 4;
+    CHECK(!planUngroup(rows, out), "Reject dangling parent");
+
+    SceneStore sc;
+    CommandBus bus;
+    registerCoreSceneCommands(bus, sc);
+    auto add = [&](EntityId parent = EntityId::invalid(), EntityKind kind = EntityKind::Group) {
+        EntityCreateDesc d{};
+        d.kind = kind;
+        d.parent = parent;
+        return sc.createEntity(d);
+    };
+    const auto outer = add(), group = add(outer), a = add(group), b = add(group), keep = add(outer);
+    const auto next = add(outer), c = add(next), other = add(), mesh = add(other, EntityKind::Mesh);
+    const auto empty = add();
+    const auto guid = [&](EntityId id) { return sc.guids()[sc.toDense(id)]; };
+    const auto groupGuid = guid(group), nextGuid = guid(next), emptyGuid = guid(empty);
+    const auto before = sc.orderedGuids();
+    sc.setSelectionWithPrimary(std::vector{mesh, other}, other);
+    auto run = [&](std::vector<EntityId> ids) { return bus.dispatch("scene.ungroup", {{"ids", std::move(ids)}}).ok; };
+    CHECK(!run({}) && !run({group, mesh}) && !run({group, EntityId::invalid()}), "Reject invalid sets as a unit");
+    CHECK(sc.orderedGuids() == before && sc.selectedEntity() == other && sc.undoDepth() == 0, "No rejected mutations");
+    sc.evaluateHierarchy(jobs);
+    auto frame = Mat4d::translation({0.04225, 1, -3});
+    frame.m[4] = 0.35;
+    sc.setLocalTransform(group, frame);
+    sc.setLocalTransform(a, Mat4d::translation({0, 2, 0}));
+    CHECK(run({next, a, group, group}), "Target groups independently of selection and prior evaluation");
+    sc.evaluateHierarchy(jobs);
+    CHECK(sc.childrenOf(outer) == std::vector<EntityId>({a, b, keep, c}), "Replace groups at their original sibling positions");
+    CHECK(sc.selectedCount() == 3 && sc.selectedEntity() == a, "Primary follows the first lifted child");
+    const auto& world = sc.worldTransforms()[sc.toDense(a)];
+    CHECK(std::abs(world.m[12] - 0.74225) < 1e-12 && world.m[4] == 0.35, "Preserve unevaluated affine and shear");
+    const auto after = sc.orderedGuids();
+    CHECK(sc.undoDepth() == 1 && sc.undo() && sc.orderedGuids() == before, "One Undo restores every sibling");
+    CHECK(sc.selectedCount() == 2 && sc.selectedEntity() == other && sc.selectionOrder().front() == mesh &&
+          sc.parentOf(a) == sc.findByGuid(groupGuid),
+          "Undo restores unrelated primary and stable parent identity");
+    CHECK(sc.redo() && sc.orderedGuids() == after && sc.selectedEntity() == a, "Redo restores order and selection");
+    CHECK(sc.undo() && sc.beginAtomicBatch(1) && run({sc.findByGuid(groupGuid), sc.findByGuid(nextGuid)}) &&
+          sc.rollbackAtomicBatch() && sc.orderedGuids() == before && sc.redoDepth() == 1, "True rollback preserves Redo");
+    sc.clearSelection();
+    CHECK(run({sc.findByGuid(emptyGuid)}) && sc.selectedCount() == 0 && sc.undo() && sc.selectedCount() == 0,
+          "Empty group with empty preselection");
+    sc.selectSingle(other);
+    CHECK(run({sc.findByGuid(emptyGuid)}) && sc.selectedCount() == 0 && sc.undo() && sc.selectedEntity() == other,
+          "Empty lift clears unrelated selection and Undo restores it");
+    sc.selectSingle(sc.findByGuid(groupGuid));
+    CHECK(bus.dispatch("scene.ungroup").ok && sc.selectedEntity() == a, "Omitted ids use the live selection");
+}
+
 static void testAtomicHistory(JobSystem& jobs) {
     using editor::executeFrameAiJson;
     for (int depth : {0, 99, 100, 101}) for (bool fail : {true, false}) {
@@ -17675,6 +17741,7 @@ int main(int argc, char** argv) {
         }},
         {"SharedPwaCore", "cpu", [&]{ testSharedPwaCore(jobs); }},
         {"AtomicHistory", "cpu", [&]{ testAtomicHistory(jobs); }},
+        {"PortableUngroup", "cpu", [&]{ testPortableUngroup(jobs); }},
         {"AxisTravelBeltStockAndSurfaces", "cpu", [&]{ testAxisTravelBeltStockAndSurfaces(jobs); }},
         {"Wave5CoreUndoJobGeometryAndStep", "cpu", [&]{ testWave5CoreUndoJobGeometryAndStep(jobs); }},
 #if defined(FRAME_TEST_CPU_ONLY)

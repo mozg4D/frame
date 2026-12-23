@@ -13,7 +13,8 @@ from sources import read, scan_sources
 
 
 OUT = Path('tests/results/unified-core')
-RECEIPT = Path('native/evidence/U1.1.json')
+STAGE = 'U1.2'
+RECEIPT = Path('native/evidence') / (STAGE + '.json')
 # An owner can contain several kinds of work. These are review queues, never
 # permission to skip nodes which don't match a known mutation or entry name.
 QUEUES = {
@@ -175,7 +176,7 @@ def run(args):
     print('Reconciling live commands, Hub shortcuts, direct input routes and final links', flush=True)
     registry = json.loads(read(OUT / 'registries.json'))
     rows, dormant, public, problems = public_rows(scan, sources, registry)
-    links = link_report(registry, sources, args.desktop)
+    links = link_report(registry, sources, args.desktop, args.wasm)
     if 'frame_wasm_loader.mjs' not in sources[WEB]:
         dormant.append(dict(route='shipping hosts', file='native/wasm/frame_wasm_loader.mjs',
                             reason='External and test loader. The PWA hosts FrameWasmCore directly.'))
@@ -203,7 +204,7 @@ def run(args):
     diff = public.pop('differences')
     store('differences.json', diff)
     public['differences'] = {k: len(v) for k, v in diff.items()}
-    summary = dict(stage='U1.1', revision=subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(),
+    summary = dict(stage=STAGE, revision=subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(),
                    coreSourceId=registry['coreSourceId'], device=registry['dx12'], browser=registry['adapter'],
                    source=counts, public=public, links=links['summary'], ungroup=registry['ungroup'],
                    shaders=sum(not is_plugin(row) for row in shaders),
@@ -228,6 +229,7 @@ def run(args):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--desktop', type=Path, default=BUILD / 'desktop', help='Directory with matching frame_native.exe and .map')
+    parser.add_argument('--wasm', type=Path, default=BUILD / 'wasm', help='Directory with matching WASM and symbol map')
     parser.add_argument('--source-only', action='store_true', help='Compare source census to the reviewed receipt without running hosts')
     parser.add_argument('--check', action='store_true', help='Compare generated routes and artifacts to the reviewed receipt')
     run(parser.parse_args())

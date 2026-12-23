@@ -1114,6 +1114,7 @@ async function atomicHistoryPair(web,api) {
       web('api.batch',{atomic:true,commands});
     const inspect=async()=>{
       const {objects,selection}=await call('scene.inspect');
+      if(host==='PWA')assert.deepEqual(selection.nativeObjects,selection.objects,'Viewport and Browser agree after mixed history');
       const obj=objects.find(o=>o.hash===hash);
       return {count:objects.length,name:obj.name,x:Math.round(obj.worldMatrix[12]),selection:selection.objects};
     };
@@ -1162,7 +1163,7 @@ async function atomicHistoryPair(web,api) {
   assert.deepEqual(results,[], 'Atomic history diverged: '+JSON.stringify(results));
 }
 
-// U1 records the first divergent step. --ungroup-only enforces the U2 contract.
+// Explicit ids must not temporarily become the selection saved for Undo.
 async function explicitUngroup(call) {
   await call('scene.new');
   const create=async (name,parent)=> (await call('scene.create',{type:'group',name,...(parent?{parent}:{})})).hash;
@@ -1172,6 +1173,7 @@ async function explicitUngroup(call) {
   await call('scene.select',{ids:[other]});
   const snapshot=async()=>{
     const {objects,selection}=await call('scene.inspect');
+    if(selection.nativeObjects)assert.deepEqual(selection.nativeObjects,selection.objects,'Viewport and Browser agree after ungroup');
     return {objects:objects.map(({hash,parent,worldMatrix})=>({hash,parent,worldMatrix})),selected:selection.objects};
   };
   const before=await snapshot();
@@ -1179,27 +1181,66 @@ async function explicitUngroup(call) {
   assert.deepEqual(kids.map(o=>o.hash).sort(),[a,b].sort());
   assert.deepEqual(before.selected,[other]);
   assert.ok(kids.every(o=>Math.abs(o.worldMatrix[12]-42.25)<1e-8));
-  try {
-    await call('scene.ungroup',{ids:[group]});
-  } catch (e) {
-    assert.deepEqual(await snapshot(),before,'A rejected ungroup must leave the document untouched');
-    return {accepted:false,error:e.message};
-  }
+  await call('scene.ungroup',{ids:[group]});
   const after=await snapshot();
   assert.deepEqual(after.objects.map(o=>o.hash).sort(),[other,a,b].sort());
   const lifted=after.objects.filter(o=>o.hash!==other);
   assert.ok(lifted.every(o=>!o.parent));
   assert.deepEqual(lifted.map(o=>o.hash),kids.map(o=>o.hash));
-  assert.deepEqual([...after.selected].sort(),[a,b].sort());
+  assert.deepEqual(after.objects.map(o=>o.hash),before.objects.filter(o=>!o.parent)
+    .flatMap(o=>o.hash===group?kids.map(k=>k.hash):[o.hash]),'Children replace the exact parent row');
+  assert.deepEqual(after.selected,kids.map(o=>o.hash));
   for(const [i,o] of lifted.entries()) {
     assert.equal(o.worldMatrix.length,16);
     o.worldMatrix.forEach((v,j)=>assert.ok(Math.abs(v-kids[i].worldMatrix[j])<1e-8));
   }
   await call('edit.history',{action:'undo'});
   assert.deepEqual(await snapshot(),before);
+  for(const ids of [[],[group,'ffffffffffffffffffffffffffffffff']]){
+    await assert.rejects(()=>call('scene.ungroup',{ids}));
+    assert.deepEqual(await snapshot(),before,'Reject before writing and preserve Redo');
+  }
   await call('edit.history',{action:'redo'});
   assert.deepEqual(await snapshot(),after);
-  return {accepted:true,children:kids.length,x:42.25,undo:true,redo:true};
+  await call('scene.ungroup',{ids:[other]});
+  assert.deepEqual((await snapshot()).selected,[],'Removing an empty group clears the selection');
+  await call('edit.history',{action:'undo'});
+  assert.deepEqual(await snapshot(),after);
+
+  // A missing local matrix means identity. After Undo the next snapshot
+  // must not reuse a child world matrix from the dissolved hierarchy.
+  await call('edit.history',{action:'undo'});
+  assert.deepEqual(await snapshot(),before);
+  await call('scene.select',{ids:[group]});
+  const selectedParent=await snapshot();
+  for(let i=0;i<3;i++){
+    await call('scene.ungroup');
+    assert.deepEqual(await snapshot(),after);
+    await call('edit.history',{action:'undo'});
+    assert.deepEqual(await snapshot(),selectedParent,'Repeated ungroup must not accumulate the parent transform');
+  }
+  await call('edit.history',{action:'redo'});
+  assert.deepEqual(await snapshot(),after);
+
+  const outer=await create('Outer'),inner=await create('Inner',outer),leaf=await create('Leaf',inner);
+  const nonGroup=(await call('scene.create',{type:'cube',name:'Solid'})).hash;
+  await call('scene.select',{ids:[other]});
+  const nested=await snapshot();
+  await assert.rejects(()=>call('scene.ungroup',{ids:[outer,nonGroup]}));
+  assert.deepEqual(await snapshot(),nested);
+  await call('scene.ungroup',{ids:[inner,outer,inner]});
+  const promoted=await snapshot();
+  assert.deepEqual(promoted.selected,[inner]);
+  assert.ok(promoted.objects.some(o=>o.hash===inner&&!o.parent));
+  assert.equal(promoted.objects.find(o=>o.hash===leaf).parent,inner);
+  await call('scene.ungroup');
+  assert.deepEqual((await snapshot()).selected,[leaf]);
+  await call('edit.history',{action:'undo'});
+  assert.deepEqual(await snapshot(),promoted);
+  await call('edit.history',{action:'undo'});
+  assert.deepEqual(await snapshot(),nested);
+  return {accepted:true,children:kids.length,x:42.25,undo:true,redo:true,
+    rejection:true,empty:true,nested:true,implicit:true,repeatedUndo:3};
 }
 
 const id=sourceId();
@@ -1246,18 +1287,16 @@ try {
     await writeFile(join(dir,'registries.json'),JSON.stringify(registries,null,2));
     console.log('Captured live registries',registries.web.length,'WebGPU,',registries.native.length,'DX12');
     console.log('Explicit ungroup with unrelated selection',registries.ungroup);
-    assert.ok(registries.ungroup.web.accepted,'PWA explicit ungroup reference failed');
-    if(!registries.ungroup.native.accepted)
-      assert.match(registries.ungroup.native.error,/Unknown parameter 'ids' for tool 'scene\.ungroup'/);
-    if(process.argv.includes('--ungroup-only')) {
-      assert.ok(registries.ungroup.web.accepted && registries.ungroup.native.accepted,
-        'Both hosts must accept scene.ungroup({ids})');
-    }
+    assert.deepEqual(registries.ungroup.native,registries.ungroup.web);
   } else {
     await atomicHistoryPair(web,api);
     await atomicInterruptions(session);
   }
   if(!inventory && !process.argv.includes('--history-only')) {
+  assert.deepEqual(await explicitUngroup(native),await explicitUngroup(web));
+  console.log('PASS explicit and implicit ungroup, nested targets, selection, Undo and Redo');
+  await native('scene.new');
+  await web('scene.new');
   const webTools=await session.page.evaluate(()=>frameAI.listTools().map(t=>t.name).sort());
   const nativeTools=api.listTools().map(t=>t.name).sort();
   assert.equal(new Set(webTools).size,webTools.length,'Duplicate browser tool');

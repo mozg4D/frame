@@ -161,6 +161,13 @@ const {nodeLookupChecks} = await (async () => {
   for(let pass=0;pass<4;pass++)for(let i=0;i<owners.length;i++){assert.equal(get(owners[i].id),owners[i]);assert.equal(get(owners[i].nativeHash,'nativeHash'),owners[i]);}
   const elapsed=performance.now()-at;timings.push({name:'80000 valid lookups in 10000 owners',ms:elapsed,numericArrayReads:reads});
   check('Warm valid owner lookups use one slot check each, independent of scene size',()=>assert.equal(reads,80000));
+  check('Ungroup order projection reads one live slot per owner without rebuilding the index',()=>{
+    reads=0;
+    for(let i=0;i<owners.length;i++){
+      assert.equal(get(owners[i].id,'slot'),i);
+      assert.equal(reads,i+1);
+    }
+  });
   check('All 10000 authored parents resolve using current owner records',()=>{for(let i=1;i<owners.length;i++)assert.equal(get(owners[i].parent),owners[(i-1)>>1]);});
   check('Reparented owner retains identity and current parent',()=>{owners[9].parent='n5';assert.equal(get('n9').parent,'n5');});
   check('Live native hash reassignment resolves new and retires old hash',()=>{const old=owners[9].nativeHash;owners[9].nativeHash='f'.repeat(32);assert.equal(get(owners[9].nativeHash,'nativeHash'),owners[9]);assert.equal(get(old,'nativeHash'),undefined);});

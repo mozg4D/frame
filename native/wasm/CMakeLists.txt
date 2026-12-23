@@ -66,6 +66,7 @@ target_link_libraries(frame_geometry PUBLIC frame_core meshoptimizer)
 
 add_library(frame_scene STATIC
     ${FRAME_SCENE_SOURCES}
+    ${FRAME_PORTABLE_EDITOR_SOURCES}
 )
 target_include_directories(frame_scene PUBLIC "${FRAME_SRC_DIR}")
 target_link_libraries(frame_scene PUBLIC frame_core frame_geometry)
@@ -169,6 +170,7 @@ frame_configure_standalone_wasm(frame_geometry_wasm "${GEOM_EXPORTS}")
 # Target B: Full Geometry + Scene + 11-Format I/O + Web Engine Accelerators WASM
 set(CORE_IO_EXPORTS
     ${GEOM_EXPORTS}
+    _frame_wasm_plan_ungroup_v1
     _frame_wasm_gzip_compress
     _frame_wasm_gzip_decompress
     _frame_wasm_hash_prepare_predict

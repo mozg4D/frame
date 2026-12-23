@@ -28,23 +28,23 @@ def pe_text(image, link_map=None):
     raise ValueError('Missing PE code section')
 
 
-def verify_pair(registry):
+def verify_pair(registry, desktop, wasm_dir):
     for key, filename in [('binary', 'Frame.exe'), ('wasm', 'wasm/frame-core.wasm'), ('shell', 'index.html')]:
         if b64encode(sha256(Path(filename).read_bytes()).digest()).decode() != registry[key]:
             raise ValueError('Recapture live registries for ' + filename)
-    for host in ('desktop', 'wasm'):
-        if registry['coreSourceId'] not in read(BUILD / host / 'generated/frame_core_id.hpp'):
+    for host, directory in [('desktop', desktop), ('wasm', wasm_dir)]:
+        if registry['coreSourceId'] not in read(directory / 'generated/frame_core_id.hpp'):
             raise ValueError('Rebuild stale ' + host + ' link evidence')
-    if digest(BUILD / 'wasm/frame_core_io_wasm.wasm') != digest('wasm/frame-core.wasm'):
+    if digest(wasm_dir / 'frame_core_io_wasm.wasm') != digest('wasm/frame-core.wasm'):
         raise ValueError('Mapped WASM differs from the shipping module')
 
 
-def link_report(registry, sources, desktop):
-    verify_pair(registry)
+def link_report(registry, sources, desktop, wasm_dir):
+    verify_pair(registry, desktop, wasm_dir)
     image = desktop / 'frame_native.exe'
     map_file = image.with_suffix('.map')
     native = read(map_file)
-    wasm_file = BUILD / 'wasm/frame_core_io_wasm.wasm.symbols'
+    wasm_file = wasm_dir / 'frame_core_io_wasm.wasm.symbols'
     wasm = read(wasm_file)
     exe_text = pe_text(image, native)
     shipping_text = pe_text(Path('Frame.exe'))
@@ -70,7 +70,7 @@ def link_report(registry, sources, desktop):
               for p in re.findall(r'/([\w/]+\.cpp)', block)}
     targets = {}
     for host, filename in [('desktop', 'frame_native.exe'), ('wasm', 'frame_core_io_wasm.wasm')]:
-        ninja = read(BUILD / host / 'build.ninja')
+        ninja = read((desktop if host == 'desktop' else wasm_dir) / 'build.ninja')
         target = next(line for line in ninja.splitlines() if line.startswith('build ' + filename + ':'))
         targets[host] = sorted(set(re.findall(r'(?:lib)?(frame_\w+)\.(?:lib|a)\b', target)))
     if 'frame_editor' not in targets['desktop'] or 'frame_io' not in targets['wasm']:
@@ -81,7 +81,15 @@ def link_report(registry, sources, desktop):
             units.append(dict(path=path, sourceList=groups.get(path.removeprefix('native/src/')),
                               desktopObject=Path(path).name in objects and '/mcp_hub/' not in path))
     refs = set(re.findall(r'\bframe_wasm_\w+', sources['index.html']))
+    # O3 can fold the only call into the export. Keep instantiated helper
+    # evidence separate from the count of standalone editor symbols.
+    symbol = 'frame::editor::planUngroup'
+    abi = 'frame_wasm_plan_ungroup_v1'
+    if (symbol not in pc or 'ungroup.cpp' not in objects or
+            abi not in functions or abi not in exports or abi not in refs or symbol + '(' not in wasm):
+        raise ValueError('Missing portable ungroup link evidence')
     summary = dict(nativeMap=digest(map_file), wasmMap=digest(wasm_file),
+                   ungroup=dict(desktop=symbol, wasmExport=abi, wasmStandalone=symbol in web),
                    mappedPE=digest(image), mappedText=exe_text, shippedText=shipping_text,
                    sameCode=exe_text == shipping_text, sameWasm=True, libraries=targets,
                    frameExports=len(exports), commonQualifiedNames=len(pc & web),
