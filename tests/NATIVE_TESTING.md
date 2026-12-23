@@ -220,6 +220,41 @@ intentionally retains scratch writes and unresolved dynamic calls as pending for
 review. Lexical routes can overlap. Counts measure inventory scope, never
 executed features or percentages of shared code.
 
+### Ungroup transaction traces (U1.3)
+
+Use the same portable Windows toolchain, installed Playwright and hardware
+requirements as the release pair. Run from the repository root.
+
+```powershell
+node tests/runtime-pair.mjs --ungroup-only
+native\build-inventory.cmd --trace
+node tests/ungroup-trace.mjs
+```
+
+The first command exercises the shipping pair. The next two create and run
+private builds under `native/build/trace/`. Never distribute them. CMake
+substitutes generated translation units at configuration time. Each insertion
+must match a single source site. The isolated browser intercepts the shell
+and module requests and checks the private WASM digest with service workers
+blocked. The production core ID identifies the underlying sources only.
+Use the separate image, module, shell and map hashes in `ungroup.json` for
+the instrumented run.
+
+Both hosts run [the same replay](ungroup-replay.mjs). Compare the real
+planner entry, child removal and promotion counts, selection, history and
+publication sequence with independently inspected document state. Transactions
+are test-local serials scoped to a dispatch or an atomic batch. Zero denotes
+a direct write. Web reports the author generation and physical UI snapshots.
+Desktop reports structure and selection revisions and the undo stack depth.
+One Undo must restore the complete batch on both hosts. The rollback case
+must keep the previous Redo usable.
+
+The test requires successful edits that bypass dispatch and edits that skip
+the shared planner to fail trace validation on both hosts. It also exercises
+a Windows edit with history disabled and corrupts recorded events to check
+for missing or duplicate phases, transaction mismatches and stalled revisions.
+These controls run only on fresh test scenes. Menu and Hub routes stay open.
+
 ## Reports, known failures, and CI
 
 Each comprehensive run writes isolated logs and `report.json` below
