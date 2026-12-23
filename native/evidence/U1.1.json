@@ -1,0 +1,180 @@
+{
+  "stage": "U1.1",
+  "revision": "899b1d09956bcb9a48045552e1c64b92f313fa38",
+  "coreSourceId": "329e294e041a60d5101d6ecc47c2bcabfc5571e7dea52c7d537d804261136beb",
+  "device": "[DX12] Adapter: NVIDIA GeForce RTX 2080 Ti (10.8 GB VRAM) | SM 6.9 | MeshShaders=1 | EnhancedBarriers=1 | DXR1.1=1 | Tearing=1",
+  "browser": {
+    "vendor": "nvidia",
+    "description": "",
+    "fallback": false,
+    "dpr": 1
+  },
+  "source": {
+    "files": 253,
+    "scopes": 17020,
+    "sites": {
+      "call": 122940,
+      "entry": 884,
+      "write": 56942,
+      "mutator": 30769,
+      "case": 1481,
+      "conditional": 80
+    },
+    "scriptBlocks": 24,
+    "workerFragments": [
+      "parseInWorker/worker",
+      "hashWorkerSource/worker",
+      "polygonWorker/worker"
+    ],
+    "recoveries": 4,
+    "sourceSHA256": "9b75896b59be4511bacad208d85d122885a0929ee45186db2012a90f8500a831",
+    "sitesSHA256": "356420aab30f9d9a7d8ddb11dc64427d535e3d4779555e8babfff7c703607fc2"
+  },
+  "public": {
+    "live": {
+      "web": 153,
+      "native": 153
+    },
+    "mapped": 153,
+    "union": 153,
+    "registrations": {
+      "web": 153,
+      "native": 185,
+      "plugin": 18
+    },
+    "shadowed": 32,
+    "hub": 14,
+    "inputRoutes": 32,
+    "differences": {
+      "schema": 125,
+      "properties": 5,
+      "required": 4,
+      "readOnlyHint": 12
+    }
+  },
+  "links": {
+    "nativeMap": "72d5298040a6341feffb3cd1c088047d108b46b8833d5c0b3c85db35ef6c0abf",
+    "wasmMap": "fbc2ad66478e65c1233fd797fe6f849e024156cad3159c2473b01507074a5a2b",
+    "mappedPE": "a4b096e62fd1091e384ea2b4990a0e53438dfce2c848686c74918c59d20d4f40",
+    "mappedText": "0cdaee1a4060e538b7a935127fd4a2ac730181f558e3bbf426bf7beac1b31b04",
+    "shippedText": "0cdaee1a4060e538b7a935127fd4a2ac730181f558e3bbf426bf7beac1b31b04",
+    "sameCode": true,
+    "sameWasm": true,
+    "libraries": {
+      "desktop": [
+        "frame_core",
+        "frame_d3d12ma",
+        "frame_editor",
+        "frame_geometry",
+        "frame_gpu",
+        "frame_io",
+        "frame_render",
+        "frame_scene",
+        "frame_ui",
+        "frame_yoga"
+      ],
+      "wasm": [
+        "frame_core",
+        "frame_geometry",
+        "frame_io",
+        "frame_scene"
+      ]
+    },
+    "frameExports": 208,
+    "commonQualifiedNames": 136,
+    "editorNames": {
+      "desktop": 142,
+      "wasm": 0
+    }
+  },
+  "ungroup": {
+    "web": {
+      "accepted": true,
+      "children": 2,
+      "x": 42.25,
+      "undo": true,
+      "redo": true
+    },
+    "native": {
+      "accepted": false,
+      "error": "Unknown parameter 'ids' for tool 'scene.ungroup'"
+    }
+  },
+  "shaders": 274,
+  "pluginRows": {
+    "atomic": 521
+  },
+  "pluginReportSHA256": "d46817d692d3aecd14afeb2ccf011a5c87701bf7908e7edf018f8fbd7af7b76c",
+  "routes": 45180,
+  "byWork": {
+    "U6": 2859,
+    "U0\u2013U2": 28,
+    "U10": 2387,
+    "U9": 2908,
+    "U4": 11178,
+    "U5": 3154,
+    "U8": 8705,
+    "U7": 4341,
+    "U2\u2013U3": 146,
+    "U3": 8552,
+    "U2": 922
+  },
+  "dispositions": {
+    "pending": 45094,
+    "shared": 1,
+    "adapter": 85
+  },
+  "artifacts": {
+    "index.html": {
+      "bytes": 4076246,
+      "sha256": "888678ee3d5700339f9541c70a66423e8bae42170f65a80322cbd195783ae9cd"
+    },
+    "frame-sw.js": {
+      "bytes": 6106,
+      "sha256": "3650484a89a11a6be1c05e3070cd72bf9690782a3cf583e85a31c3e4339c1dcc"
+    },
+    "Frame.html": {
+      "bytes": 8824154,
+      "sha256": "868983a7961cc21d615bfb79d79b43f6606254a6d75af754b243204ba4f33fb3"
+    },
+    "wasm/frame-core.wasm": {
+      "bytes": 5354790,
+      "sha256": "ee6ba9bab65c24102efa831e7c40829b2198eaf31a08074a7a66de06b88f7ae6"
+    },
+    "Frame.exe": {
+      "bytes": 23462889,
+      "sha256": "8dedf11b9a4fc6710b25f72a7bf1d9763355edab1e20ac1b34d52f05138ea7e7"
+    }
+  },
+  "reportSHA256": "ac058851377bcc5ed664bc038a3b49e5a9b5927bdcdbd5dec4b7494747060098",
+  "problems": [],
+  "implementationCommit": "f97e0798bf798d8f25650586b012af72ab8656a0",
+  "linkScope": "Speed WASM and MSVC Release static CRT. Native map regenerated from retained U0 objects. Compare .text for the shipped program, not the PE timestamp or resources.",
+  "verification": {
+    "passed": [
+      "inventory controls (7)",
+      "live registries and artifact identity",
+      "atomic history, interruption and recovery on the pair",
+      "WASM bytes and original desktop code section",
+      "inventory regeneration and source review"
+    ],
+    "failed": [
+      "--ungroup-only on desktop rejects explicit ids (U2)"
+    ],
+    "excluded": [
+      "full suites",
+      "DPR 2",
+      "plugin execution",
+      "live Hub routing",
+      "UI input replay",
+      "performance qualification"
+    ]
+  },
+  "sizeDeltaFromU0": {
+    "raw": 0,
+    "gzip9": 0,
+    "wasmBrotli11": 0,
+    "exports": 0
+  },
+  "exceptions": []
+}
