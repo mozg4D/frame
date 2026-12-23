@@ -2,6 +2,27 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U1.4 ungroup release baseline
+
+**Continue with U2.1 on current remote main.** Start with the typed contract for `scene.ungroup`. Inspect the web registration, `CommandBus` and `executeFrameAiJson`. A successful web call returns promoted `objects` while the desktop returns a message. An unknown ID fails at different boundaries. Pin these differences before replacing either path. Cover FIFO admission, BUSY, validation, typed results, batch policy and a single transaction owner for the first case. Keep broad manual acceptance on hold.
+
+[Measured revision 1a9dddb](https://github.com/mozg4D/frame/commit/1a9dddbd011615dac132bc3d21bd5197a3ce4a9e) · [Baseline and samples](evidence/U1.4.json) · [Run and compare](../tests/NATIVE_TESTING.md#ungroup-release-baseline-u14)
+
+- The [release benchmark](../tests/ungroup-baseline.mjs) alternated `f0c7990` and current in both orders. The accepted `9630a94` pair has the same five shipping hashes as current. No release delta, production writer removal, runtime modification or exception. Eight fresh launches on Ryzen 7 3700X, RTX 2080 Ti, driver 621.47 and Chromium 156 at DPR 1 yielded 76 timing series. All 62 current series have a [comparison check](../tests/ungroup-budget.mjs). A single measured sample includes the host API round trip. Compare only within a backend.
+- Median / p95 in ms for 20 warm calls per row. Each scenario also stores its first replay, worst stalls, host process CPU time and cycles, summed GPU engine time, memory samples and payload sizes.
+
+| Fixture | WebGPU via Playwright | DX12 via pipe |
+| --- | ---: | ---: |
+| Selected group, one child at X = 42.25 mm, original | 14.554 / 14.896 | 0.089 / 0.104 |
+| Same selected group, current | 14.723 / 15.334 | 0.070 / 0.084 |
+| Explicit parent and unrelated selection | 14.285 / 14.838 | 0.074 / 0.086 |
+| Atomic pair, one Undo | 80.282 / 80.471 | 0.673 / 0.993 |
+| Second command rejects, first rolled back | 80.556 / 80.789 | 0.652 / 0.676 |
+
+- Both hosts produced identical named parent links, world matrices and selection membership. Exact order was stable within each host. Creating A then B under a parent yields B,A on web and A,B on desktop, including the promoted selection. Preserve each observed order in evidence until U2.2 aligns it. The original Windows build rejected explicit IDs and the original browser viewport disagreed with the tree after Undo. The current [replays](../tests/ungroup-replay.mjs) pass both checks.
+- [CI on 9630a94](https://github.com/mozg4D/frame/actions/runs/51405129184/job/158834636456) failed in `transformMetadataWork`. Reproduced locally and fixed the stale test fixture in [362a6e0](https://github.com/mozg4D/frame/commit/362a6e0d2987ba03914bb4993f0ccd3434817f3e). It now reads real HASH owner keys once, rejects pose cache reads and checks implicit identity restoration. Passed 344 CPU performance checks, 17 harness checks, release ungroup, unchanged U1.3 trace report and budget controls for slowdown, changed state and hardware.
+- Windows process counters can lag or round short intervals to zero. All warm blocks recorded positive cycle counts. Desktop `diagnostics.frame` currently reports fixed times, so these measurements exclude it. No claim for frame presentation, per-call GPU duration, peak memory, interactive input, Hub, heavy scenes, other plugins, DPR 2 or full suites.
+
 ## U1.3 ungroup transaction traces
 
 **Continue with U1.4 on current remote main.** Establish a reproducible baseline on uninstrumented builds before changing either transaction service. Start with the [42.25 mm replay](../tests/ungroup-replay.mjs) and the two-command success and rollback cases. Pin fixture inputs, hardware, source ID and artifact hashes. Record per-operation costs separately from launch, and compare observable results across repeated runs. Keep broad manual acceptance on hold.
