@@ -132,7 +132,7 @@ export async function connectNativeBridge({executable, repoRoot: cwd = repoRoot,
     if (!wireTools.ok || !Array.isArray(wireTools.tools)) throw Error('Native listTools failed: ' + JSON.stringify(wireTools));
   } catch (error) { child.kill(); await exited; lines.close(); throw error; }
   return {
-    version: wireTools.version || '1.3.0',
+    version: wireTools.version || '1.3.0', pid: child.pid,
     ready: Promise.resolve(),
     listTools: () => wireTools.tools,
     healthy: () => !failure && !closed,

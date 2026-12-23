@@ -79,3 +79,41 @@ export async function explicitUngroup(call) {
   return {accepted:true,children:kids.length,x:42.25,undo:true,redo:true,
     rejection:true,empty:true,nested:true,implicit:true,repeatedUndo:3};
 }
+
+export async function atomicUngroup(call) {
+  // Two child splices and one publication. Failure after the first write
+  // must leave the original scene and the previously published Redo intact.
+  await call('scene.new');
+  const create = async (name,parent)=>(await call('scene.create',{type:'group',name,...(parent?{parent}:{})})).hash;
+  const a = await create('A'), x = (await call('scene.create',{type:'cube',name:'X',parent:a})).hash;
+  const b = await create('B'), y = await create('Y',b);
+  await call('scene.select',{ids:[a]});
+  async function snapshot() {
+    const {objects,selection} = await call('scene.inspect');
+    if (selection.nativeObjects) assert.deepEqual(selection.nativeObjects,selection.objects);
+    return {objects:objects.map(({hash,parent,worldMatrix})=>({hash,parent,worldMatrix})),selected:selection.objects};
+  }
+  const initial = await snapshot();
+  const ungroup = id=>({name:'scene.ungroup',args:{ids:[id]}});
+  async function batch(commands, rollback=false) {
+    const result = await call('api.batch',{commands,atomic:true});
+    assert.equal(result.ok,!rollback,JSON.stringify(result));
+    assert.equal(result.rolledBack,rollback);
+    assert.equal(result.completed,rollback?0:commands.length);
+    if (rollback) assert.equal(result.failedIndex,1);
+  }
+  await batch([ungroup(a),ungroup(b)]);
+  const committed = await snapshot();
+  assert.deepEqual(committed.objects.map(o=>o.hash).sort(),[x,y].sort());
+  assert.ok(committed.objects.every(o=>!o.parent));
+  assert.deepEqual(committed.selected,[y]);
+  await call('edit.history',{action:'undo'});
+  assert.deepEqual(await snapshot(),initial);
+  await batch([ungroup(a),ungroup(x)],true);
+  assert.deepEqual(await snapshot(),initial);
+  await call('edit.history',{action:'redo'});
+  assert.deepEqual(await snapshot(),committed);
+  await call('edit.history',{action:'undo'});
+  assert.deepEqual(await snapshot(),initial);
+  return {snapshot,initial,x,b,y};
+}
