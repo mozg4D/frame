@@ -5,7 +5,7 @@ import {createHash} from 'node:crypto';
 import {readFile, writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {connectNativeBridge,repoRoot} from './native-test-harness.mjs';
-import {explicitUngroup} from './ungroup-replay.mjs';
+import {atomicUngroup,explicitUngroup} from './ungroup-replay.mjs';
 import {instrumentShell,traceBrowser} from './ungroup-trace-web.mjs';
 
 const operation = 'scene.ungroup', symbol = 'frame::editor::planUngroup';
@@ -119,43 +119,17 @@ async function replay(host,backend) {
   }
   checkerControls(captures[0]);
 
-  // Two child splices and one publication. Failure after the first write
-  // must leave the original scene and the previously published Redo intact.
-  await call('scene.new');
-  const create = async (name,parent)=>(await call('scene.create',{type:'group',name,...(parent?{parent}:{})})).hash;
-  const a = await create('A'), x = (await call('scene.create',{type:'cube',name:'X',parent:a})).hash;
-  const b = await create('B'), y = await create('Y',b);
-  await call('scene.select',{ids:[a]});
-  async function snapshot() {
-    const {objects,selection} = await call('scene.inspect');
-    if (selection.nativeObjects) assert.deepEqual(selection.nativeObjects,selection.objects);
-    return {objects:objects.map(({hash,parent,worldMatrix})=>({hash,parent,worldMatrix})),selected:selection.objects};
-  }
-  const initial = await snapshot();
-  const ungroup = id=>({name:operation,args:{ids:[id]}});
-  async function batch(commands, spec) {
+  const batches = [];
+  const {snapshot,initial,x,b,y} = await atomicUngroup(async(name,args)=>{
     await drain();
-    const result = await call('api.batch',{commands,atomic:true});
-    const events = await drain();
-    assert.equal(result.ok,!spec.rollback,JSON.stringify(result));
-    assert.equal(result.rolledBack,!!spec.rollback);
-    assert.equal(result.completed,spec.rollback?0:commands.length);
-    check(events,{...spec,atomic:true});
-    return events;
-  }
-  const success = await batch([ungroup(a),ungroup(b)],{calls:[1,1]});
-  const committed = await snapshot();
-  assert.deepEqual(committed.objects.map(o=>o.hash).sort(),[x,y].sort());
-  assert.ok(committed.objects.every(o=>!o.parent));
-  assert.deepEqual(committed.selected,[y]);
-  await call('edit.history',{action:'undo'});
-  assert.deepEqual(await snapshot(),initial);
-  const rollback = await batch([ungroup(a),ungroup(x)],{calls:[1,null],rollback:true});
-  assert.deepEqual(await snapshot(),initial);
-  await call('edit.history',{action:'redo'});
-  assert.deepEqual(await snapshot(),committed);
-  await call('edit.history',{action:'undo'});
-  assert.deepEqual(await snapshot(),initial);
+    const result = await call(name,args);
+    if (name==='api.batch') batches.push(await drain());
+    return result;
+  });
+  assert.equal(batches.length,2);
+  const [success,rollback] = batches;
+  check(success,{calls:[1,1],atomic:true});
+  check(rollback,{calls:[1,null],atomic:true,rollback:true});
 
   // A real write via a direct host call must be observed and rejected even
   // though it gives the exact expected result and can be undone.
