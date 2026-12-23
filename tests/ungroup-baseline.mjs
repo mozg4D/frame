@@ -127,8 +127,9 @@ async function block(host,scenario,counters) {
   const after=await counters.read(ids);
   assert.deepEqual(await host.pids(),ids,'Process set changed inside the measured block');
   const cpuMs=ms(after.cpuMs-before.cpuMs),gpuEngineMs=ms(after.gpuEngineMs-before.gpuEngineMs);
-  assert.ok(cpuMs>=0 && gpuEngineMs>=0);
-  return {fixture,coldMs,raw,replyBytes:stats(responses),wallMs,cpuMs,gpuEngineMs,before,after};
+  const cpuCycles=after.cpuCycles-before.cpuCycles;
+  assert.ok(cpuMs>=0 && gpuEngineMs>=0 && Number.isSafeInteger(cpuCycles) && cpuCycles>0);
+  return {fixture,coldMs,raw,replyBytes:stats(responses),wallMs,cpuMs,cpuCycles,gpuEngineMs,before,after};
 }
 
 async function measure(build,backend,counters) {
@@ -185,7 +186,8 @@ function summarize(runs) {
 }
 
 const machine={cpu:cpus()[0].model,threads:cpus().length,ram:totalmem(),windows:release(),node:process.version,gpu:driver()};
-const sources=Object.fromEntries(['ungroup-replay.mjs','ungroup-baseline.mjs','ungroup-baseline-hosts.mjs','ungroup-counters.ps1']
+const sources=Object.fromEntries(['ungroup-replay.mjs','ungroup-baseline.mjs','ungroup-baseline-hosts.mjs','ungroup-counters.ps1',
+  '../tools/browser.mjs','native-test-harness.mjs']
   .map(file=>[file,digest(readFileSync(new URL(file,import.meta.url),'utf8').replaceAll('\r\n','\n'))]));
 await withBuilds(async builds=>{
   const counters=counterReader();
