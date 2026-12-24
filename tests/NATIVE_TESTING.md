@@ -812,6 +812,15 @@ The native PortableUngroup suite also checks a name crossing two complete
 chunk boundaries, collisions with unknown records, a truncated Float32
 and a late authoring error followed by a successful retry.
 
+Compare all records, including exact wire bytes, after the group file
+has passed through the opposite host. The PWA can add its compact camera
+when opening a fresh desktop file. An unused runtime material must add
+no records. Seed five libraries, including a material identical to the
+fallback and two with the same name. Open and save on desktop, PWA and
+desktop again. Check material order, GUIDs, names and all 20 values.
+The CPU test also exercises base bindings, explicit tags, changed values,
+an external map and reuse of the generated UID in another document.
+
 Exercise all eight combinations of visible, enabled and folded. Toggle
 visibility in the Browser and check the staged byte record before Copy.
 Default flags must remove it. Open on desktop, ungroup, undo and save.

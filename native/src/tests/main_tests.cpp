@@ -17743,6 +17743,62 @@ static void testPortableUngroup(JobSystem& jobs) {
               "History charges each frozen GUID once across consecutive moves");
     }
     {
+        SceneStore doc;
+        const auto group = doc.createGroup({}, "Shelf");
+        const u32 def = doc.ensureDefaultMaterial();
+        const auto stock = doc.materials()[def];
+        hash::HashDocument result;
+        const auto saved = [&]() {
+            std::vector<u8> bytes;
+            result = {};
+            return hash::exportSceneToHash(doc, {}, bytes) && hash::decodeHashBytes(bytes, result);
+        };
+        CHECK(saved() && result.materials.empty() && doc.materials().size() == 1,
+              "Saving a plain group leaves the generated default on the shelf only");
+        doc.setEntityMaterial(group, def);
+        CHECK(saved() && result.materials.size() == 1 && result.materials[0].uid == stock.uid &&
+              result.objects.size() == 1 && result.objects[0].materialTags.size() == 1 &&
+              result.objects[0].materialTags[0].materialUid == stock.uid,
+              "Explicit use of the generated default retains the library record and a valid tag");
+        doc.setEntityMaterial(group, kInvalidU32);
+        MaterialFaceTag tag{};
+        tag.materialId = def;
+        doc.setMaterialTags(group, {tag});
+        CHECK(saved() && result.materials.size() == 1 && result.materials[0].uid == stock.uid,
+              "A group tag can reference the runtime material without a base assignment");
+        doc.setMaterialTags(group, {});
+        doc.materialsMut()[def].rough = 51.;
+        CHECK(saved() && result.materials.size() == 1 && result.materials[0].params.size() == 20 &&
+              result.materials[0].params[4] == 51., "Preserve modified shelf parameters");
+        doc.materialsMut()[def] = stock;
+        doc.materialsMut()[def].mapGuids[0] = Guid128::fromHexLiteral("3201f2840d0900e00000000088200000");
+        CHECK(saved() && result.materials.size() == 1 && !result.materials[0].maps.empty() &&
+              result.materials[0].maps[0] == doc.materials()[def].mapGuids[0],
+              "Preserve the default if it acquired an external map reference");
+        doc.materialsMut()[def] = stock;
+        CHECK(saved() && result.materials.empty(), "Unreferenced default is eligible again");
+        doc.addMaterial(stock);
+        CHECK(saved() && result.materials.size() == 1 && result.materials[0].uid == stock.uid,
+              "An authored replacement with exactly the same UID, name and values survives");
+        doc.clear();
+        doc.createGroup({}, "Reopened");
+        doc.addMaterial(stock);
+        doc.ensureDefaultMaterial();
+        CHECK(saved() && result.materials.size() == 1 && result.materials[0].uid == stock.uid,
+              "A prior runtime UID does not leak into the next document");
+        doc.clear();
+        const auto root = doc.createGroup({}, "Tagged");
+        auto paint = stock;
+        paint.name = "Lake";
+        const auto material = doc.addMaterial(paint);
+        doc.setEntityMaterial(root, material);
+        doc.ensureDefaultMaterial();
+        CHECK(saved() && result.materials.size() == 1 && result.materials[0].uid == paint.uid &&
+              result.objects.size() == 1 && result.objects[0].materialTags.size() == 1 &&
+              result.objects[0].materialTags[0].materialUid == paint.uid,
+              "Prepending a runtime default preserves the authored tag and its material ID");
+    }
+    {
         // Include two full blocks and a short raw tail. A later owner
         // field must follow the patched length at its exact byte offset.
         SceneStore doc;

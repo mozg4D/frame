@@ -75,7 +75,7 @@ async function state(call) {
 }
 
 // Read the complete encoded records including their 26-byte headers.
-// The hosts may still omit different default fields.
+// A fresh desktop file can still acquire the compact web camera.
 async function compareRecords(source,target,required) {
   const read=async path=>{
     const data=await readFile(path),index=await H.index(new Blob([data]));
@@ -85,10 +85,12 @@ async function compareRecords(source,target,required) {
   for(const key of required)assert.ok(before.has(key)&&after.has(key),'Missing shared record '+key);
   let common=0,bytes=0;
   for(const [key,raw] of before){
-    if(!after.has(key))continue;
+    assert.ok(after.has(key),'The opposite host lost record '+key);
     assert.deepEqual(after.get(key),raw,'Header, encoding and body for '+key);
     common++;bytes+=raw.length;
   }
+  assert.ok(after.has(H.K.camera),'Cross-save includes the PWA camera');
+  assert.equal(after.size,before.size+Number(!before.has(H.K.camera)),'Unexpected record added on cross-save');
   return {before:before.size,after:after.size,common,bytes,required:required.length};
 }
 
@@ -152,6 +154,7 @@ async function pivotPresence(from,to,webTarget,dir){
       assert.deepEqual(present('matrix'),x?[p]:[],stage+' matrix records');
       if(x)assert.deepEqual(Array.from(await H.read(blob,headers.get(H.address(p,'matrix')))),local(x));
       assert.ok(!headers.has(H.K.units),'Defaults omit the units record');
+      assert.ok(!headers.has(H.K.materials),'The runtime material must stay out of a plain group file');
     };
     const source=join(dir,label+'-pivot-'+stage+'.hash'),target=join(dir,opposite+'-again-'+stage+'.hash');
     await stream(from,source);
@@ -209,6 +212,7 @@ async function direction(from,to,webTarget,dir) {
   const headers=await H.index(blob);
   const owners=await H.read(blob,headers.get(H.K.all));
   assert.deepEqual(owners,first.map(r=>r.hash),label+' binary owner order');
+  assert.ok(!headers.has(H.K.materials),label+' has no authored materials');
   const url='/'+relative(repoRoot,file).split(sep).join('/');
   await to('scene.open',webTarget?{url}:{path:file});
   assert.deepEqual(await state(to),{rows:first,selected:[],primary:null,depth:[0,0]},label+' open');
@@ -402,6 +406,52 @@ async function branchFlags(page,web,desktop,dir){
   return out;
 }
 
+// An authored material can match the fallback in every field and name.
+// Build each library independently from the same clean group document.
+async function materialRoundTrip(web,desktop,dir) {
+  const {K,T}=H,baseline=[0,0,50,0,50,0,0,0,4,0,0,0,0,50,100,0,1,1.5,0,1];
+  await web('scene.new');
+  await web('scene.create',{type:'group',name:'Root'});
+  const seed=join(dir,'material-root.hash'),out=[];
+  await stream(web,seed);
+  const data=await readFile(seed);
+  assert.ok(!(await H.index(new Blob([data]))).has(K.materials));
+  for(const names of [[],['Default'],['Lake'],['Lake','Default'],['Default','Default']]){
+    const parts=[data],values=[],ids=names.map(()=>H.newId());
+    const put=async(id,type,value)=>parts.push((await H.pack({id,type,value})).blob);
+    for(const [i,uid] of ids.entries()){
+      const params=Float64Array.from(baseline);
+      if(i||names[i]==='Lake')params[0]=142.25;
+      values.push(params);
+      await put(H.address(uid,'name'),T.text,names[i]);
+      await put(H.address(uid,'parameters'),T.float64,params);
+    }
+    if(ids.length)await put(K.materials,T.ids,ids);
+    let bytes=Buffer.from(await new Blob(parts).arrayBuffer());
+    const sizes=[];
+    for(const call of [desktop,web,desktop]){
+      await call('scene.open',{name:'materials.hash',base64:bytes.toString('base64')});
+      const path=join(dir,'library-'+out.length+'-'+sizes.length+'.hash');
+      await stream(call,path);
+      bytes=await readFile(path);
+      const blob=new Blob([bytes]),index=await H.index(blob);
+      const read=key=>H.read(blob,index.get(key));
+      assert.equal(index.has(K.materials),ids.length>0);
+      if(ids.length)assert.deepEqual(await read(K.materials),ids);
+      for(const [i,uid]of ids.entries()){
+        assert.equal(await read(H.address(uid,'name')),names[i]);
+        assert.deepEqual(await read(H.address(uid,'parameters')),values[i]);
+      }
+      sizes.push(bytes.length);
+    }
+    out.push({names,sizes});
+  }
+  await web('scene.new');
+  await desktop('scene.new');
+  console.log('PASS',out.length,'libraries preserve material IDs, order, duplicate names and all 20 values');
+  return out;
+}
+
 export async function documentHash(web,desktop,page) {
   const results=join(repoRoot,'tests/results/unified-core');
   await mkdir(results,{recursive:true});
@@ -410,6 +460,7 @@ export async function documentHash(web,desktop,page) {
     const forward=await direction(web,desktop,false,dir),back=await direction(desktop,web,true,dir);
     forward.cameras=await cameraRoundTrip(web,desktop,dir);
     forward.flags=await branchFlags(page,web,desktop,dir);
+    forward.libraries=await materialRoundTrip(web,desktop,dir);
     return [forward,back];
   } finally {
     await rm(dir,{recursive:true,force:true,maxRetries:3});
