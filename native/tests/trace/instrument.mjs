@@ -27,7 +27,7 @@ instrument('editor/position.cpp', [
 ]);
 instrument('editor/ungroup.cpp', [
   ['    change = {before, after, packed};', '    trace::onParent();'],
-  ['    return static_cast<uint32_t>(end - rows.begin());', '    trace::onSelection();', true],
+  ['SelectionPlan orderSelection(std::span<SelectionRow> rows, bool toggle) {', '    trace::onSelection(toggle);'],
   ['bool moveRows(std::span<MoveRow> rows, uint32_t target, int32_t zone) {', '    trace::onMove();'],
   ['std::span<uint32_t> output, std::span<HierarchyWrite> writes) {', '    if (op == HierarchyOp::Ungroup) trace::enter();']
 ]);

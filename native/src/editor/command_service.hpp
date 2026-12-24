@@ -25,8 +25,8 @@ constexpr std::optional<Operation> operationFor(std::string_view name) {
     for (const auto& entry : entryPoints) if (entry.name == name) return entry.op;
     return {};
 }
-enum class HistoryPolicy { Reversible, Container };
-enum class ResultType { PromotedObjects, GroupObject, BatchReceipt };
+enum class HistoryPolicy { Reversible, Transient, Container };
+enum class ResultType { PromotedObjects, GroupObject, Selection, BatchReceipt };
 struct CommandSpec {
     Operation operation;
     HistoryPolicy history;
@@ -42,6 +42,9 @@ inline constexpr CommandSpec commandRegistry[] = {
     {Operation::Group, HistoryPolicy::Reversible, ResultType::GroupObject,
      "scene.group", "Group selected roots at the first Browser row, preserving hierarchy and world transforms.",
      R"json({"type":"object","properties":{"ids":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000,"minItems":1}},"required":["ids"],"additionalProperties":false})json"},
+    {Operation::Select, HistoryPolicy::Transient, ResultType::Selection,
+     "scene.select", "Select objects or Vertex/Polygon components on one editable mesh or spline. Spline keys can include segment and handle IDs in Edge/Vertex. Object selection returns objects and ids in authored order, count and primary (the first requested hash or null).",
+     R"json({"type":"object","properties":{"ids":{"type":"array","items":{"type":"string","maxLength":4096}},"mode":{"type":"string","enum":["object","vertex","edge","polygon"]},"components":{"type":"array","items":{"type":["integer","string"]},"maxItems":100000}},"additionalProperties":false,"required":["ids"]})json"},
     {Operation::Batch, HistoryPolicy::Container, ResultType::BatchReceipt,
      "api.batch", "Run commands in one FIFO slot. Use as and $ref for earlier results. Ordinary errors retain completed edits. Atomic commands share one Undo or roll back.",
      R"json({"type":"object","properties":{"commands":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string","maxLength":4096},"args":{"type":"object","properties":{},"additionalProperties":true},"as":{"type":"string","maxLength":4096}},"additionalProperties":false,"required":["name"]},"maxItems":1000,"minItems":1},"continueOnError":{"type":"boolean"},"atomic":{"type":"boolean"}},"additionalProperties":false,"required":["commands"]})json"}

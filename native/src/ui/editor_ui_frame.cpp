@@ -8009,21 +8009,22 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 const EntityId eid = scene.entityIds()[sl];
                 selectedTagKind_          = SelectedTagKind::None;
                 browserClearedComponents_ = true;
-                if (input.shiftDown && !input.ctrlDown && browserAnchorRow_ != kInvalidU32 && browserAnchorRow_ < totalRows) {
-                    const u32 r0 = std::min(browserAnchorRow_, clickedRow);
-                    const u32 r1 = std::max(browserAnchorRow_, clickedRow);
-                    for (u32 ri = r0; ri <= r1; ++ri) {
-                        const u32 rsl = flatFastPath_ ? ri : treeRows_[ri].denseSlot;
-                        if (rsl < scene.count()) scene.setSelected(scene.entityIds()[rsl], true);
+                const bool range = input.shiftDown && !input.ctrlDown && browserAnchorRow_ != kInvalidU32 && browserAnchorRow_ < totalRows;
+                const bool removing = input.ctrlDown && (scene.flags()[sl] & kEntitySelected) != 0u;
+                if (bus.finishGesture(editor::Operation::Select, [&] {
+                    if (!range) return scene.selectObjectRows({&eid, 1}, input.ctrlDown);
+                    const auto previous = scene.selectionOrder();
+                    const u32 first = std::min(browserAnchorRow_, clickedRow);
+                    const u32 last = std::max(browserAnchorRow_, clickedRow);
+                    std::vector<EntityId> request{eid};
+                    request.reserve(previous.size() + (last - first) + 2);
+                    request.insert(request.end(), previous.begin(), previous.end());
+                    for (u32 row = first; row <= last; ++row) {
+                        const u32 slot = flatFastPath_ ? row : treeRows_[row].denseSlot;
+                        if (slot < scene.count()) request.push_back(scene.entityIds()[slot]);
                     }
-                } else if (input.ctrlDown) {
-                    const bool wasSel = (scene.flags()[sl] & kEntitySelected) != 0u;
-                    scene.toggleSelected(eid);
-                    if (!wasSel) browserAnchorRow_ = clickedRow;
-                } else {
-                    scene.selectSingle(eid);
-                    browserAnchorRow_ = clickedRow;
-                }
+                    return scene.selectObjectRows(request);
+                }) && !range && !removing) browserAnchorRow_ = clickedRow;
                 const u32 mid = scene.effectiveMaterialId(eid);
                 selectionArea_ = SelectionArea::Objects;
                 activeMaterial_ = (mid < scene.materials().size()) ? mid : 0u;

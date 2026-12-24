@@ -17305,8 +17305,30 @@ static void testPortableUngroup(JobSystem& jobs) {
         target[0].local[9] = std::numeric_limits<double>::infinity();
         CHECK(changeParent(source, target, edit) == ParentResult::Invalid, "Reject nonfinite parent frame");
         SelectionRow requested[]{{5,3},{4,0},{4,0},{2,3}};
-        CHECK(orderSelection(requested) == 3 && requested[0].slot == 4 &&
-              requested[1].slot == 2 && requested[2].slot == 5, "Stable authored order and deduplication");
+        const auto plan = orderSelection(requested);
+        CHECK(plan.count == 3 && plan.primary == 5 && requested[0].slot == 4 &&
+              requested[1].slot == 2 && requested[2].slot == 5, "Authored order independent of primary focus");
+        SelectionRow toggle[]{{4,0},{5,3},{4,0},{2,3}};
+        const auto removed = orderSelection(toggle, true);
+        CHECK(removed.count == 2 && removed.primary == 2 && toggle[0].slot == 2 &&
+              toggle[1].slot == 5, "Toggle removes the clicked object and focuses the first remaining row");
+        SelectionRow last[]{{1,0},{1,0}};
+        CHECK(orderSelection(last, true).primary == noParent && orderSelection({}).count == 0,
+              "Empty selection has no primary");
+        SceneStore doc;
+        const auto a = doc.createGroup({}, "A"), gap = doc.createGroup({}, "Gap"), b = doc.createGroup({}, "B");
+        const auto depth = doc.undoDepth();
+        const std::array reverse{gap, b, gap};
+        const std::array same{b, gap}, invalid{a, EntityId::invalid()};
+        CHECK(doc.selectObjectRows(reverse) && doc.selectedEntity() == gap && doc.selectionOrder().size() == 2 &&
+              doc.selectionOrder()[0] == b && doc.selectionOrder()[1] == gap, "Reverse order keeps first requested focus");
+        CHECK(doc.selectObjectRows(same) && doc.selectedEntity() == b && !doc.selectObjectRows(invalid) &&
+              doc.selectedEntity() == b && doc.selectedCount() == 2, "Invalid owner preserves the live focus and order");
+        CHECK(doc.selectObjectRows({&b,1}, true) && doc.selectedEntity() == gap &&
+              doc.selectObjectRows({&b,1}, true) && doc.selectedEntity() == b && doc.selectionOrder()[0] == b,
+              "Click and Ctrl-click share authored order");
+        CHECK(doc.selectObjectRows({}) && doc.selectedCount() == 0 && !doc.selectedEntity().isValid() &&
+              doc.undoDepth() == depth, "Selection changes are transient");
     }
 
     {

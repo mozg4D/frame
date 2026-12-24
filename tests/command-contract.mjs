@@ -1,7 +1,7 @@
 // The raw pipe must expose structured results. Do not let a harness silently
 // turn an old success message into a passing command contract.
 import assert from 'node:assert/strict';
-import {documentHierarchy,parentAssignment,absolutePosition} from './document-hierarchy.mjs';
+import {documentHierarchy,parentAssignment,absolutePosition,objectSelection} from './document-hierarchy.mjs';
 import {launch,ready} from '../tools/browser.mjs';
 import {connectNativeBridge,repoRoot,option} from './native-test-harness.mjs';
 import {resolve} from 'node:path';
@@ -30,6 +30,31 @@ const invalid=[
   {commands:[make,{name:'scene.ungroup',args:ref('made')}]},
   {commands:[make,{name:'scene.create',args:{type:'group',parent:ref('missing.hash')}}]}
 ];
+async function selectionInputs(host,call,raw) {
+  await call('scene.new');
+  const {hash}=await call('mesh.create',{vertices:[0,0,0,2,0,0,0,2,0],indices:[0,1,2]});
+  const ids=[hash];
+  const many=await call('scene.select',{ids:Array(10001).fill(hash)});
+  assert.deepEqual(many.objects,ids);
+  assert.equal(many.primary,hash);
+  assert.equal(many.count,1);
+  for(const args of [{mode:'vertex',components:[0]},{mode:'vertex',components:[]},{mode:'object'}]){
+    await call('scene.select',{ids,...args});
+    const {selection}=await call('scene.inspect');
+    assert.equal(selection.mode,args.mode);
+    assert.deepEqual(selection.objects,ids);
+  }
+  for(const value of [{mode:'unknown'},{components:[false]},{ids:[null]}]){
+    const reply=await raw('api.batch',{commands:[
+      {name:'scene.select',args:{ids:[]}},
+      {name:'scene.select',args:{ids,...value}}
+    ]});
+    assert.equal(reply.code,'INVALID_ARGUMENT');
+    assert.equal((await call('scene.inspect')).selection.primary,hash);
+  }
+  console.log('PASS',host,'selection preflight, 10001 duplicate IDs, vertex owner and object mode');
+}
+
 async function probe(host,call,raw) {
   const inspect=()=>call('scene.inspect');
   const create=async (name,parent)=>(await call('scene.create',{type:'group',name,...parent&&{parent}})).hash;
@@ -212,7 +237,7 @@ try {
   },[name,args]);
   const rawDesktop=(tool,args)=>desktop.request({op:'call',tool,args});
   const tools=await page.evaluate(()=>frameAI.listTools());
-  for(const name of ['scene.ungroup','scene.group','api.batch']) {
+  for(const name of ['scene.ungroup','scene.group','scene.select','api.batch']) {
     const a=tools.find(t=>t.name===name),b=desktop.listTools().find(t=>t.name===name);
     assert.deepEqual(b.inputSchema,a.inputSchema);
     assert.equal(b.description,a.description);
@@ -244,6 +269,10 @@ try {
   assert.equal(await parentAssignment('EXE',desktop.call,rawDesktop),parentStates);
   const positionStates=await absolutePosition('PWA',web,rawWeb);
   assert.equal(await absolutePosition('EXE',desktop.call,rawDesktop),positionStates);
+  const selectionStates=await objectSelection('PWA',web,rawWeb);
+  assert.equal(await objectSelection('EXE',desktop.call,rawDesktop),selectionStates);
+  await selectionInputs('PWA',web,rawWeb);
+  await selectionInputs('EXE',desktop.call,rawDesktop);
   const browser=await probe('PWA',web,rawWeb);
   const native=await probe('EXE',desktop.call,rawDesktop);
   assert.deepEqual(browser,native);
@@ -253,7 +282,7 @@ try {
   await mkdir(dir,{recursive:true});
   const exe=createHash('sha256').update(await readFile(executable)).digest('hex');
   await writeFile(resolve(dir,'command-contract.json'),JSON.stringify({coreSourceId,exe,adapter,dx12,
-    descriptors:['scene.ungroup','scene.group','api.batch'],documentStates,parentStates,positionStates,browserMenu:true,gesture:true,browser,native},null,2)+'\n');
+    descriptors:['scene.ungroup','scene.group','scene.select','api.batch'],documentStates,parentStates,positionStates,selectionStates,browserMenu:true,gesture:true,browser,native},null,2)+'\n');
   console.log('PASS command contract',coreSourceId);
 } finally {
   await desktop?.close();

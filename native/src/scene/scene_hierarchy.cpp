@@ -11,6 +11,23 @@ using namespace store_detail;
 // Hierarchy, Snapshots, Group, Ungroup, Duplicate, Delete, Rescale, AutoPivot
 // =============================================================================
 
+bool SceneStore::selectObjectRows(std::span<const EntityId> requested, bool toggle) {
+    if (toggle && requested.size() != 1) return false;
+    std::vector<editor::SelectionRow> rows;
+    rows.reserve(requested.size() + (toggle ? selectedList_.size() : 0));
+    for (const auto id : requested) {
+        if (!isAlive(id)) return false;
+        rows.push_back({toDense(id), siblingOrderOf(id)});
+    }
+    if (toggle) for (const auto id : selectedList_) rows.push_back({toDense(id), siblingOrderOf(id)});
+    const auto plan = editor::orderSelection(rows, toggle);
+    std::vector<EntityId> ordered;
+    ordered.reserve(plan.count);
+    for (u32 i = 0; i < plan.count; ++i) ordered.push_back(entityIds_[rows[i].slot]);
+    setSelectionWithPrimary(ordered, plan.count ? entityIds_[plan.primary] : EntityId::invalid());
+    return true;
+}
+
 EntityId SceneStore::parentOf(EntityId id) const {
     const u32 slot = handles_.toDense(id);
     if (slot == kInvalidU32) return EntityId::invalid();

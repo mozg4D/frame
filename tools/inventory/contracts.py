@@ -207,11 +207,13 @@ def public_rows(scan, sources, registry):
         locate(sources, WEB, 'function prepareParentChange(', 'function commitParentChanges('),
         'Preserve the row slot, cancel the shared ancestor path and write the new local frame. Host journals remain separate.',
         'U2.2', 'shared')
-    add('scene.select', 'portable object selection order', locate(sources, 'editor/ungroup.cpp', 'uint32_t orderSelection(') +
-        locate(sources, 'editor/frame_ai_tools.cpp', 'orderSelection(rows)') +
-        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_order_selection_v1(') +
-        locate(sources, WEB, 'FrameWasmCore.orderSelection('),
-        'Order explicitly selected object IDs by authoring slot and retain the first requested focus.',
+    add('scene.select', 'portable object selection and focus', locate(sources, 'editor/ungroup.cpp', 'SelectionPlan orderSelection(') +
+        locate(sources, 'scene/scene_hierarchy.cpp', 'editor::orderSelection(rows, toggle)') +
+        locate(sources, 'editor/frame_ai_tools.cpp', 'scene.selectObjectRows(', 'formatObjectSelectionJson(', 'primaryHash(scene)') +
+        locate(sources, 'ui/editor_ui_frame.cpp', 'scene.selectObjectRows(') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_order_selection_v1(', 'frame_wasm_toggle_selection_v1(') +
+        locate(sources, WEB, 'FrameWasmCore.orderSelection(', 'globalThis.frameWasm.orderSelection(', 'function selectionInfo()'),
+        'Order requested objects by authored row. Keep primary focus independent of that order through API and Browser clicks.',
         'U2.2', 'shared')
     add('scene.update', 'portable Browser drop', locate(sources, 'editor/ungroup.cpp', 'bool moveRows(') +
         locate(sources, 'scene/scene_hierarchy.cpp', 'editor::moveRows(') +

@@ -96,9 +96,9 @@ def key(vk, mod=0):
 # WM_MOUSEMOVE, WM_LBUTTONDOWN/UP, WM_RBUTTONDOWN/UP. Hold a drag
 # across the Hub write attempt and release only when the driver requests it.
 def act(what, *args):
-    if what in ('click', 'right', 'ctrl'):
+    if what in ('click', 'right', 'ctrl', 'shift'):
         down, up, button = (0x204, 0x205, 2) if what == 'right' else (0x201, 0x202, 1)
-        mod = 8 if what == 'ctrl' else 0
+        mod = 8 if what == 'ctrl' else 4 if what == 'shift' else 0
         pt = point(*args)
         dispatch(0x200, mod, pt)
         dispatch(down, button | mod, pt)

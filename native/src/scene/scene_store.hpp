@@ -651,6 +651,7 @@ public:
     void setSelected(EntityId id, bool selected);
     void toggleSelected(EntityId id);
     void setSelection(std::span<const EntityId> ids);
+    bool selectObjectRows(std::span<const EntityId> requested, bool toggle = false);
     void setSelectionWithPrimary(std::span<const EntityId> ids, EntityId primary);
     void setHovered(EntityId id);
     void clearSelection();

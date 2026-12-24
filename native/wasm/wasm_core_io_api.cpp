@@ -139,12 +139,25 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_change_parent_v1(editor::ParentFrame* rows
     return static_cast<uint32_t>(changeParent({rows, from}, {rows + from, to}, *out));
 }
 
-FRAME_WASM_EXPORT uint32_t frame_wasm_order_selection_v1(editor::SelectionRow* rows, uint32_t count) {
+// Input is a slot and an order key per row. The count and sorted slots
+// are the result. Reuse the first scratch key for the primary slot.
+static uint32_t selectRows(editor::SelectionRow* rows, uint32_t count, bool toggle) {
     static_assert(sizeof(editor::SelectionRow) == 8);
+    if (!rows && !count && !toggle) return editor::orderSelection({}).count;
     if (!rows || !count || count > UINT32_MAX / sizeof(editor::SelectionRow) ||
         reinterpret_cast<uintptr_t>(rows) % alignof(editor::SelectionRow) ||
         !validInputBytes(rows, count * sizeof(editor::SelectionRow))) return 0;
-    return editor::orderSelection({rows, count});
+    const auto plan = editor::orderSelection({rows, count}, toggle);
+    if (plan.count) rows[0].order = static_cast<int32_t>(plan.primary);
+    return plan.count;
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_order_selection_v1(editor::SelectionRow* rows, uint32_t count) {
+    return selectRows(rows, count, false);
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_toggle_selection_v1(editor::SelectionRow* rows, uint32_t count) {
+    return selectRows(rows, count, true);
 }
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_move_rows_v1(editor::MoveRow* rows, uint32_t count,

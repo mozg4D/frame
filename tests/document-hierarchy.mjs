@@ -121,9 +121,9 @@ export async function parentAssignment(host,call,raw) {
   const selection=await select('Gap','B','Gap');
   const prefix=[['B',null,x],['Gap']],ordered=['B','Gap'];
   const root=[...prefix,['A']],child=[...prefix,['A','B',-x,0]];
-  // The result schemas still differ. Check both lists without adapting a
-  // command result into the other editor's representation.
-  assert.deepEqual(selection.objects??selection.ids,ordered.map(hash));
+  assert.deepEqual(selection.objects,ordered.map(hash));
+  assert.deepEqual(selection.ids,selection.objects);
+  assert.equal(selection.primary,hash('Gap'));
   await check('reverse selection',root,ordered);
   await update(hash('B'));
   await check('assign across gap',child,ordered);
@@ -263,4 +263,83 @@ export async function absolutePosition(host,call,raw) {
   }
   console.log('PASS',host,count,'absolute position states, live selection, distant origin and replay');
   return count;
+}
+
+// Authored order and the requested focus are independent. Compare the public
+// result, live Browser, per-object flags and viewport after every operation.
+export async function objectSelection(host,call,raw) {
+  await call('scene.new');
+  const ids=new Map(),x=42.25;
+  for(const name of ['A','Gap','B']){
+    const o=await call('scene.create',{name,type:'group'});
+    ids.set(name,o.hash);
+  }
+  const hash=n=>n==null?null:ids.get(n);
+  const rows=[['B',null,x],['Gap'],['A']],child=[...rows.slice(0,2),['A','B',-x,0]];
+  const order=['B','Gap'];
+  await call('transform.set',{ids:[hash('B')],coordinates:'world',axis:0,channel:'position',value:x});
+  let checks=0;
+  function result(s,names,focus) {
+    assert.deepEqual(s.objects,names.map(hash));
+    assert.deepEqual(s.ids,s.objects);
+    assert.equal(s.count,names.length);
+    assert.equal(s.primary,hash(focus));
+    assert.equal(s.mode,'object');
+    assert.equal(s.scope,'objects');
+    assert.deepEqual(s.components,[]);
+    if(s.nativeObjects)assert.deepEqual(s.nativeObjects,s.objects);
+  }
+  async function check(label,expected,names,focus){
+    const state=await call('scene.inspect');
+    assertDocument(host,label,state,expected,names,hash);
+    assert.equal(state.selection.primary,hash(focus),host+' primary '+label);
+    assert.equal(state.selection.count,names.length);
+    checks++;
+  }
+  async function select(request,names,expected=rows){
+    const args={ids:request.map(hash)};
+    const reply=raw?await raw('scene.select',args):{ok:true,result:await call('scene.select',args)};
+    assert.equal(reply.ok,true);
+    result(reply.result,names,request[0]);
+    await check('selection '+request.join(','),expected,names,request[0]);
+  }
+  await select(['Gap','B','Gap'],order);
+  await select(['B','Gap'],order);
+  await select(['Gap','B'],order);
+  await select([],[]);
+  await select(['A'],['A']);
+  await select(['Gap','B'],order);
+  await call('scene.update',{id:hash('A'),parent:hash('B')});
+  await check('assignment',child,order,'Gap');
+  await select(['A'],['A'],child);
+  await call('edit.history',{action:'undo'});
+  await check('undo recovers primary',rows,order,'Gap');
+  await select(['B','Gap'],order);
+  await call('edit.history',{action:'redo'});
+  await check('selection change keeps Redo',child,['A'],'A');
+  await call('edit.history',{action:'undo'});
+  await check('replay updated primary',rows,order,'B');
+  if(raw){
+    const missing='f'.repeat(32);
+    for(const [args,code] of [[{ids:[hash('A'),missing]},'NOT_FOUND'],[{ids:[null]},'INVALID_ARGUMENT'],
+      [{ids:[],mode:'invalid'},'INVALID_ARGUMENT']]){
+      const error=await raw('scene.select',args);
+      assert.equal(error.code,code,JSON.stringify(error));
+    }
+    assert.equal((await raw('api.batch',{atomic:true,commands:[{name:'scene.select',args:{ids:[]}}]})).code,'INVALID_ARGUMENT');
+    await check('rejected input',rows,order,'B');
+    const batch=await raw('api.batch',{commands:[
+      {name:'scene.select',as:'pick',args:{ids:[hash('Gap'),hash('B')]}},
+      {name:'scene.select',args:{ids:[{$ref:'pick.primary'}]}},
+      {name:'scene.select',args:{ids:{$ref:'pick.objects'}}},
+      {name:'scene.select',args:{ids:{$ref:'pick.ids'}}}
+    ]});
+    assert.equal(batch.ok,true,JSON.stringify(batch).slice(0,450));
+    result(batch.results[0].result,order,'Gap');
+    result(batch.results[1].result,['Gap'],'Gap');
+    for(const i of [2,3])result(batch.results[i].result,order,'B');
+    await check('batch references',rows,order,'B');
+  }
+  console.log('PASS',host,checks,'selection states, ordered IDs, primary focus and replay');
+  return checks;
 }
