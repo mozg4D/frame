@@ -108,7 +108,7 @@ const {hashSaveStreamingChecks} = await (async () => {
 async function hashSaveStreamingChecks(){
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),source=extractFunction(html,'saveHash');
  const {loadActualBrowserFrameWasmCore}=await import('./wasm-browser-core.mjs');
- const core=await loadActualBrowserFrameWasmCore(),pack=extractFunction(html,'packNativeRecord');
+ const core=await loadActualBrowserFrameWasmCore(),pack=extractFunction(html,'packNativeRecords');
  const id=i=>i.toString(16).padStart(32,'0'),rows=Array.from({length:4000},(_,i)=>({id:id(i+1),type:H.T.text,value:'Object '+i})),large={id:id(4001),type:H.T.bytes,value:randomBytes(5*1024*1024+7)},position={id:id(4002),type:H.T.float32,value:{gpu:true,field:'positions',mesh:{hashId:'mesh'},resource:'current',count:3}},base=new Float32Array([1,2,3]);rows.splice(2000,0,large,position);
  const checks=[],check=(name,pass)=>{assert(pass,name);checks.push({name,pass:true});};
  function harness(){
@@ -120,7 +120,7 @@ async function hashSaveStreamingChecks(){
  }
  const ids=[id(4),id(2),id(1),id(3),id(5)];
  rows.unshift({id:H.K.all,type:H.T.ids,value:ids});
- const start=core.diagnostics().stats.hashOwnerBlocks;
+ const counters=core.diagnostics().stats,start=counters.hashOwnerBlocks;
  const plain=harness(),blob=await plain.save(),bytes=Buffer.from(await blob.arrayBuffer()),digest=b=>createHash('sha256').update(b).digest('hex'),input=H.reader(blob),index=await input.index();
  assert.deepEqual(await input.read(index.get(H.K.all)),ids);
  check('Every metadata record, camera and large payload survives native Blob save',index.size===rows.length+1&&digest(await input.read(index.get(large.id)))===digest(large.value));
@@ -130,6 +130,28 @@ async function hashSaveStreamingChecks(){
  await streamed.save({write:async part=>chunks.push(part),close:async()=>closes++,abort:async()=>aborts++});
  check('Streaming preserves exact native record order and bytes',digest(Buffer.from(await new Blob(chunks).arrayBuffer()))===digest(bytes));
  check('Blob and stream both pass K.all through the shared writer',core.diagnostics().stats.hashOwnerBlocks===start+2);
+ const after=core.diagnostics().stats;
+ check('Both saves encode 4000 labels, owners and camera through bounded metadata batches',
+   after.hashRecordsEncoded-counters.hashRecordsEncoded===8004&&after.hashRecordBatches-counters.hashRecordBatches===16);
+ const fileIndex=Function('FrameHash','frameUTF8',extractFunction(html,'createFrameFileIndex')+';return createFrameFileIndex;')(H,new TextEncoder());
+ const indexed=harness(),written=fileIndex(),chunksWithIndex=[],owner=id(51),long='\uFEFF'+'Ω'.repeat(240);
+ const fields=[
+   {id:H.K.all,type:H.T.ids,value:[owner]},
+   {id:H.address(owner,'name'),type:H.T.text,value:long},
+   {id:H.address(owner,'matrix'),type:H.T.float64,value:new Float64Array([1,0,0,0,1,0,0,0,1,42.25,0,0])},
+   ...[127,128,65535,65536].map((n,i)=>({id:id(130+i),type:H.T.bytes,value:randomBytes(n)}))
+ ];
+ indexed.context.scene.records=new Map(fields.map(r=>[r.id,r]));
+ let visited=0;
+ await indexed.save({indexRecord:async(record,packed,value)=>{
+   visited++;await Promise.resolve();
+   assert.equal(packed.blob.size,packed.storedBytes+26);
+   await written.record(record,packed,value);
+ },write:async part=>chunksWithIndex.push(part),close:async()=>{}});
+ const received=await fileIndex().read(new Blob(chunksWithIndex)),snapshot=await written.written();
+ check('The asynchronous save index covers every header and agrees with a fresh read at both size thresholds',
+   visited===fields.length+1&&received.version===snapshot.version&&received.names.get(owner)===long&&received.positions.get(owner)[0]===42.25);
+ assert.deepEqual(received,snapshot);
  check('Small metadata records share bounded writes around an oversized record',chunks.length===3&&chunks[0].size<=4*1024*1024&&chunks[1].size>4*1024*1024&&chunks[2].size<=4*1024*1024);
  check('Save yields by elapsed work instead of pausing for every record',streamed.stats().yields>0&&streamed.stats().yields<rows.length/10);
  check('Successful output closes once and releases native IO',closes===1&&aborts===0&&streamed.stats().locks===1&&streamed.stats().unlocks===1);

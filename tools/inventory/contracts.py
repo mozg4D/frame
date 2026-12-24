@@ -227,8 +227,14 @@ def public_rows(scan, sources, registry):
         locate(sources, 'io/hash_codec.hpp', 'bool writeOwnerIds(') +
         locate(sources, 'io/hash_codec.cpp', 'const auto slots = scene.authoredSlots()', 'writeOwnerIds(owners.payload,') +
         locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_hash_owners_v1(', 'hash::writeOwnerIds(') +
-        locate(sources, WEB, 'ex.frame_wasm_hash_owners_v1(', 'function packNativeRecord(', 'FrameWasmCore.hashOwners(value)'),
+        locate(sources, WEB, 'ex.frame_wasm_hash_owners_v1(', 'function packNativeRecords(', 'FrameWasmCore.hashOwners(value)'),
         'Write K.all in flat authored order. A Browser traversal can move parents ahead of children.',
+        'U2.3', 'shared')
+    add('scene.export', 'HASH metadata encoding',
+        locate(sources, 'io/hash_codec.cpp', 'u16 encodeHashBlock(', 'bool appendHashRecord(', 'if (!appendHashRecord(outBytes,', 'writeHeader(out, static_cast<u16>(type) | flags,') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_hash_records_v1(', 'hash::appendHashRecord(', 'hash::encodeHashBlock(') +
+        locate(sources, WEB, 'ex.frame_wasm_hash_records_v1(', 'FrameWasmCore.hashRecords(rows,bytes)', 'of packNativeRecords(records)', 'of packNativeRecords(clip.records.values())'),
+        'Emit typed records with common framing and compression in contiguous metadata windows. GPU readbacks and larger raw payloads stay on the streaming path.',
         'U2.3', 'shared')
     add('edit.history', 'portable keyboard admission',
         locate(sources, WEB, 'function requestHistory(', 'enqueueHistory=enter=>enqueueCommand(', 'FrameWasmCore.openCommand(operation,') +

@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-HrdVFSOlzVlO1njB/Zad0O6C2FHaKHXElJDBBT1oM2M=">
-<meta name="frame-version" content="2026 24 dec 21:04">
+<meta name="frame-wasm" content="sha256-hhu6K4ciDqTfdarBZh9BBfY+sGPWORG/xI8tKmZt/cM=">
+<meta name="frame-version" content="2026 24 dec 22:05">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -8765,6 +8765,7 @@ function createFrameHashCodec(){
       newId,
       hex,
       idBytes,
+      typed,
       pack,
       packForWrite,
       index,
@@ -8791,6 +8792,7 @@ function createFrameHashWriteBatch(write,limit=4*1024*1024){
   function seal(){if(first<at){parts.push(slab.subarray(first,at));first=at;}}
   return {
     get size(){return size;},
+    appendPart(bytes){seal();parts.push(bytes);size+=bytes.byteLength;},
     append(packed){
       size+=26+packed.storedBytes;
       if(packed.head){
@@ -36129,6 +36131,8 @@ const FrameWasmCore=(()=>{
     hashBlocksDecoded: 0,
     hashBlocksEncoded: 0,
     hashOwnerBlocks: 0,
+    hashRecordBatches: 0,
+    hashRecordsEncoded: 0,
     hashPredictPrepared: 0,
     hashPredictRestored: 0,
     workerInstantiations: 0,
@@ -38250,6 +38254,28 @@ const FrameWasmCore=(()=>{
     closeCommand(ticket,restored=false){
       const word=ex.frame_wasm_command_close_v1(ticket,restored?1:0)>>>0;
       return {completed:word&65535,failedIndex:(word>>>16)-1};
+    },
+    hashRecords(rows,bytes){
+      requireReady();
+      if(!Number.isSafeInteger(bytes)||bytes<=0||bytes>256*1024)throw Error('Invalid HASH metadata size');
+      const ptr=ex.frame_wasm_alloc(bytes)>>>0;
+      if(!ptr)throw Error('Frame WASM OOM');
+      try{
+        const data=new Uint8Array(mem.buffer,ptr,bytes),header=new DataView(mem.buffer,ptr,bytes);
+        let at=0;
+        for(const {record:{type,id},raw} of rows){
+          if(typeof id!=='string'||id.length!==32)throw Error('Invalid HASH identifier');
+          if((type&65535)!==type||raw.length>65535||at+36+raw.length>bytes)throw Error('Invalid HASH metadata record');
+          header.setUint16(at,type,true);header.setUint16(at+2,raw.length,true);
+          if(te.encodeInto(id,data.subarray(at+4,at+36)).read!==32)throw Error('Invalid HASH identifier');
+          data.set(raw,at+36);at+=36+raw.length;
+        }
+        if(at!==bytes)throw Error('Invalid HASH metadata size');
+        const out=takeBytes(ex.frame_wasm_hash_records_v1(ptr,bytes));
+        stats.hashRecordBatches++;
+        stats.hashRecordsEncoded+=rows.length;
+        return out;
+      }finally{ex.frame_wasm_free(ptr);}
     },
     hashOwners(ids){
       requireReady();
@@ -56217,7 +56243,8 @@ fn occupied(p:vec2i,channel:u32)->bool{
       clip.readers = (clip.readers || 0) + 1;
       try {
         const parts = [];
-        for (const record of clip.records.values()) {
+        for (const {record,raw:encoded,part} of packNativeRecords(clip.records.values())) {
+          if(part!==undefined){if(part)parts.push(part);continue;}
           let value = record.value;
           if (value?.gpu) {
             const raw = await nativeReadGPU(clip.gpu, value.resource, value.count);
@@ -56225,7 +56252,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
               new Float32Array(raw.buffer) : record.type === FrameHash.T.bytes ?
               raw.subarray(0, value.byteLength) : new Uint32Array(raw.buffer);
           }
-          parts.push((await packNativeRecord(record,value,false)).blob);
+          parts.push((await FrameHash.pack({...record,value},encoded)).blob);
         }
         return new Blob(parts, { type: 'application/x-frame-hash' });
       } finally {
@@ -65115,9 +65142,42 @@ state.pending = false; }
       }
       return blob;
     }
-    function packNativeRecord(record,value,writable){
-      const raw=record.id===FrameHash.K.all?FrameWasmCore.hashOwners(value):undefined;
-      return (writable?FrameHash.packForWrite:FrameHash.pack)({...record,value},raw);
+    function packNativeRecords(records){
+      // Hand off only contiguous CPU metadata. A GPU read or a large
+      // payload ends the window. No borrowed WASM views survive a yield.
+      const rows=[];
+      let bytes=0;
+      function* flush(){
+        if(!rows.length)return;
+        const data=FrameWasmCore.hashRecords(rows,bytes);
+        const view=new DataView(data.buffer,data.byteOffset,data.byteLength);
+        let at=0;
+        for(let i=0;i<rows.length;i++){
+          const {record,raw}=rows[i],start=at;
+          const type=view.getUint16(start,true),storedBytes=view.getUint32(start+18,true);
+          at+=26+storedBytes;
+          if(at>data.length||view.getUint32(start+22,true)||storedBytes>raw.length||
+              (type&255)!==record.type)throw Error('Invalid HASH metadata output');
+          const end=at,packed={type,rawBytes:raw.length,storedBytes,
+            inline:storedBytes<128?data.subarray(start+26,end):null,
+            get blob(){return new Blob([data.subarray(start,end)]);}};
+          // Expose each header to the file index. Send all rows in one write.
+          yield {record,packed,part:i+1===rows.length?data:null};
+        }
+        if(at!==data.length)throw Error('Invalid HASH metadata output length');
+        rows.length=0;bytes=0;
+      }
+      return (function*(){
+        for(const record of records){
+          const {value}=record;
+          if(value?.gpu){yield* flush();yield {record};continue;}
+          const raw=record.id===FrameHash.K.all?FrameWasmCore.hashOwners(value):FrameHash.typed(record.type,value);
+          if(raw.length>=65536){yield* flush();yield {record,raw};continue;}
+          if(rows.length>=512||bytes+36+raw.length>256*1024)yield* flush();
+          rows.push({record,raw});bytes+=36+raw.length;
+        }
+        yield* flush();
+      })();
     }
     async function saveHash(writable = null) {
       if (typeof FrameScenePrograms !== 'undefined') await FrameScenePrograms.runBeforeSave?.({ format: 'hash' });
@@ -65194,8 +65254,10 @@ state.pending = false; }
         }
         const records=imageRecords.length||geoRecords.length?[...metaRecords,...imageRecords,...geoRecords]:rawRecords;
         let done=0;
-        for(const record of records){
-          if(scene!==space)throw Error('Scene changed during HASH Save.');let value=record.value,packed;
+        for(const item of packNativeRecords(records)){
+          if(scene!==space)throw Error('Scene changed during HASH Save.');
+          const {record,part}=item;
+          let value=record.value,packed=item.packed;
           if(value?.gpu){
             const reference=value.field==='positions'&&morphStates.get(value.mesh?.hashId)?.base,res=reference||value.resource;
             const byteLength=record.type===FrameHash.T.bytes?value.byteLength:value.count*4;
@@ -65208,10 +65270,20 @@ state.pending = false; }
               value=record.type===FrameHash.T.float32?new Float32Array(raw.buffer):record.type===FrameHash.T.bytes?raw.subarray(0,value.byteLength):new Uint32Array(raw.buffer);
             }
           }
-          if(!packed){packed=packNativeRecord(record,value,writable);if(!packed.head)packed=await packed;}
+          if(!packed){
+            packed=(writable?FrameHash.packForWrite:FrameHash.pack)({...record,value},item.raw);
+            if(!packed.head)packed=await packed;
+          }
           if(writable?.indexRecord){const indexed=writable.indexRecord(record,packed,value);if(indexed)await indexed;}
           const size=26+packed.storedBytes;rawBytes+=packed.rawBytes;storedBytes+=size;
-          if(batch){if(batch.size&&batch.size+size>batchLimit)await batch.flush();if(size>batchLimit)await writable.write(packed.blob);else batch.append(packed);}else parts.push(packed.blob);
+          if(part!==null){
+            if(batch){
+              if(batch.size&&batch.size+(part?.byteLength??size)>batchLimit)await batch.flush();
+              if(part)batch.appendPart(part);
+              else if(size>batchLimit)await writable.write(packed.blob);
+              else batch.append(packed);
+            }else parts.push(part??packed.blob);
+          }
           progress('Saving HASH · '+(++done)+' / '+records.length);
           if(performance.now()-lastYield>=16){await new Promise(r=>setTimeout(r,0));lastYield=performance.now();}
         }

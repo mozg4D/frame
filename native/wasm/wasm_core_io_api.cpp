@@ -65,14 +65,46 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_command_close_v1(uint32_t ticket, uint32_t
     return (static_cast<uint32_t>(receipt.failedIndex + 1) << 16) | receipt.completed;
 }
 
+static std::optional<Guid128> readHashId(const u8* data) {
+    const std::string_view id(reinterpret_cast<const char*>(data), 32);
+    for (const char c : id) if (c >= 'A' && c <= 'F') return std::nullopt;
+    return Guid128::fromHex(id);
+}
+
+// Metadata input is a series of uint16 type, uint16 payload size,
+// 32 ASCII ID bytes and raw typed bytes. The adapter alone owns this
+// temporary layout. Only complete HASH records reach the caller.
+FRAME_WASM_EXPORT uint32_t frame_wasm_hash_records_v1(const uint8_t* data, uint32_t bytes) {
+    setLastError("");
+    if (!data || !bytes || bytes > 256u * 1024u || !validInputBytes(data, bytes)) {
+        setLastError("Invalid HASH metadata buffer range");
+        return 0;
+    }
+    std::vector<u8> out;
+    out.reserve(bytes);
+    while (bytes) {
+        if (bytes < 36u) { setLastError("Truncated HASH metadata"); return 0; }
+        u16 type, length;
+        std::memcpy(&type, data, 2);
+        std::memcpy(&length, data + 2, 2);
+        auto id = readHashId(data + 4);
+        if (!id || length > bytes - 36u ||
+            !hash::appendHashRecord(out, *id, static_cast<hash::RecordType>(type), {data + 36, length}, true)) {
+            setLastError("Invalid HASH metadata record");
+            return 0;
+        }
+        data += 36u + length;
+        bytes -= 36u + length;
+    }
+    return storeBytesResult(std::move(out));
+}
+
 // Each ID is 32 ASCII bytes on entry. Compact the window in place. The
 // output prefix never reaches an unread ID, even for an unaligned window.
 FRAME_WASM_EXPORT uint32_t frame_wasm_hash_owners_v1(uint8_t* data, uint32_t bytes) {
     if (!data || !bytes || bytes % 32 || !validInputBytes(data, bytes)) return 0;
     const bool ok = hash::writeOwnerIds({data, bytes / 2}, bytes / 32, [&](size_t i) -> std::optional<Guid128> {
-        const std::string_view id(reinterpret_cast<const char*>(data + i * 32), 32);
-        for (const char c : id) if (c >= 'A' && c <= 'F') return std::nullopt;
-        return Guid128::fromHex(id);
+        return readHashId(data + i * 32);
     });
     return ok ? bytes / 2 : 0;
 }
@@ -370,28 +402,6 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_place_hierarchy_v1(editor::HierarchyRow* r
 
 namespace {
 
-inline bool isPrecompressedBytes(std::span<const u8> raw) {
-    if (raw.size() < 12) return false;
-    if (raw[0] == 0x89 && raw[1] == 0x50 && raw[2] == 0x4E && raw[3] == 0x47 &&
-        raw[4] == 0x0D && raw[5] == 0x0A && raw[6] == 0x1A && raw[7] == 0x0A) return true; // PNG
-    if (raw[0] == 0xFF && raw[1] == 0xD8 && raw[2] == 0xFF) return true; // JPEG
-    if (raw[0] == 0x52 && raw[1] == 0x49 && raw[2] == 0x46 && raw[3] == 0x46 &&
-        raw[8] == 0x57 && raw[9] == 0x45 && raw[10] == 0x42 && raw[11] == 0x50) return true; // WebP
-    return false;
-}
-
-inline uint32_t hashTypeWidth(uint32_t t) {
-    switch (t) {
-    case 0: return 1u;  // Bytes
-    case 3: return 4u;  // Uint32
-    case 4: return 16u; // Ids
-    case 5: return 4u;  // Float32
-    case 6: return 8u;  // Float64
-    case 7: return 1u;  // Text
-    case 8: return 1u;  // Value
-    default: return 0u;
-    }
-}
 
 // Exact Web-parity restorePredict supporting optional checkFinite (bit0), trackMax (bit1), hasMaxExclusive (bit2)
 bool restorePredictWebParity(std::span<const u8> encoded, uint32_t recordType,
@@ -571,7 +581,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_hash_decode_block(
     if (!validInputBytes(packedPtr, packedLen) || (outMaxPtr && !validInputBytes(outMaxPtr, sizeof(*outMaxPtr)))) {
         setLastError("Invalid HASH decode buffer range"); return 0u;
     }
-    const uint32_t width = hashTypeWidth(recordType);
+    const uint32_t width = recordType <= 65535u ? hash::typeWidth(static_cast<hash::RecordType>(recordType)) : 0;
     if (width == 0u) {
         setLastError("Unsupported HASH record type");
         return 0u;
@@ -666,32 +676,12 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_hash_encode_block(
         setLastError("Invalid HASH encode buffer range"); return 0u;
     }
     std::span<const u8> raw(rawPtr, rawLen);
-    uint32_t bestFlags = 0u;
+    if (recordType > 65535u || !hash::typeWidth(static_cast<hash::RecordType>(recordType))) {
+        setLastError("Unsupported HASH record type"); return 0u;
+    }
     std::vector<u8> bestBytes;
-    size_t bestSize = raw.size();
-
-    const bool skipCompress = (raw.size() < 128u) || (recordType == 0u && isPrecompressedBytes(raw));
-    if (!skipCompress) {
-        std::vector<u8> gzRaw;
-        if (io::gzipCompress(raw, gzRaw) && gzRaw.size() < bestSize) {
-            bestSize = gzRaw.size();
-            bestBytes = std::move(gzRaw);
-            bestFlags = hash::kFlagZip;
-        }
-        if (recordType == 3u || recordType == 5u) {
-            std::vector<u8> pred, gzPred;
-            if (hash::preparePredict(raw, static_cast<hash::RecordType>(recordType), pred) &&
-                io::gzipCompress(pred, gzPred) && gzPred.size() < bestSize) {
-                bestSize = gzPred.size();
-                bestBytes = std::move(gzPred);
-                bestFlags = hash::kFlagZip | hash::kFlagPredict;
-            }
-        }
-    }
-
-    if (bestFlags == 0u) {
-        bestBytes.assign(raw.begin(), raw.end());
-    }
-    if (outFlagsPtr) *outFlagsPtr = bestFlags;
+    const u16 flags = hash::encodeHashBlock(static_cast<hash::RecordType>(recordType), raw, bestBytes);
+    if (!flags) bestBytes.assign(raw.begin(), raw.end());
+    if (outFlagsPtr) *outFlagsPtr = flags;
     return storeBytesResult(std::move(bestBytes));
 }

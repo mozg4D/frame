@@ -17694,6 +17694,28 @@ static void testPortableUngroup(JobSystem& jobs) {
         const std::vector<Guid128> expected{guid(z), guid(g), guid(b), guid(a), guid(p)};
         CHECK(doc.orderedGuids() != expected, "The Browser has a different order from the document");
         const std::string marked = "\xEF\xBB\xBF" "Frame";
+        const auto nameKey = hash::address(guid(g), hash::K::name);
+        for (bool compress : {false, true}) {
+            std::vector<u8> stream;
+            for (size_t count : {0u, 1u, 127u, 128u, 65535u}) {
+                const std::vector<u8> text(count, 'x');
+                const size_t at = stream.size();
+                CHECK(hash::appendHashRecord(stream, nameKey, hash::RecordType::Text, text, compress),
+                      "Write a whole HASH text record at each metadata boundary");
+                const bool zip = compress && count >= 128;
+                u64 length = 0;
+                if (stream.size() >= at + 26u) std::memcpy(&length, stream.data() + at + 18u, sizeof(length));
+                CHECK(stream.size() >= at + 26u && stream[at] == 7u && stream[at + 1u] == (zip ? 1 : 0) &&
+                      Guid128::fromWireBytes(stream.data() + at + 2u) == nameKey &&
+                      stream.size() == at + 26u + length && (zip ? length < count : length == count),
+                      "Wire header preserves ID, type, flags and exact stored length");
+            }
+            const auto before = stream;
+            const std::array<u8, 3> tail{};
+            CHECK(!hash::appendHashRecord(stream, nameKey, hash::RecordType::Float64, tail, compress) &&
+                  !hash::appendHashRecord(stream, nameKey, static_cast<hash::RecordType>(2), tail, compress) &&
+                  stream == before, "Invalid typed records append no header or payload");
+        }
         doc.setName(g, "");
         doc.setName(b, marked);
         doc.setName(a, "Scene");
