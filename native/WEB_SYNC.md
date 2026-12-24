@@ -2,6 +2,78 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U2.3 Export cost and cleanup
+
+[Measured pair](https://github.com/mozg4D/frame/tree/5160c10b291b5dc7b4f51b7764ab7d0930a71098) · [Evidence and samples](evidence/U2.3i.json) · [Interchange](../tests/document-hash.mjs) · [Timings](../tests/document-timings.mjs)
+
+[U2.3h](#u23-ordered-group-files) saved groups in the same order on both hosts. It took an additional 8.62 ms to save a compressed document with 100,003 interleaved groups. This follow-up keeps that order and removes the extra cost on the same fixture.
+
+### Native writer
+
+The [HASH writer](src/io/hash_codec.cpp) now grows its output span once for a 26-byte record header. It writes the type, GUID and length directly into that span. The default path supplies all twelve authored frame components in millimetres without constructing an intermediate 4×4 matrix. A custom scale changes the three translations after packing. A non-identity pivot always needs a record, so the writer can skip checking mesh bounds in that case. An explicit identity pivot on a group or an off-center mesh still survives.
+
+Three isolated alternatives informed the choice. Packing frames alone improved the large permuted case. Caching field presence during reservation also helped but increased live allocations by 100,042 bytes in the mixed case. Combining packed frames with one header resize gave the best compressed median in both halves of the last trial. It needed no new array.
+
+Windows CPU export used the same fixtures and MSVC x64 release settings as the previous build. Four launches per version alternated in two rounds, with opposite starting order. Each launch checked the raw and compressed digests for all three orders at 4,096 and 100,003 groups plus the increasing five-group case. The 112 file comparisons all matched. Both allocation passes also agreed for each case.
+
+| Order of 100,003 groups | Encoding | U2.3h median ms | U2.3i median ms | U2.3h worst ms | U2.3i worst ms | Peak bytes in both |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Mixed | Compressed | 91.86 | 79.74 | 105.67 | 80.88 | 14,668,176 |
+| Mixed | Raw | 79.89 | 67.55 | 82.32 | 68.90 | 16,949,080 |
+| Increasing | Compressed | 77.60 | 67.38 | 80.83 | 78.72 | 14,079,353 |
+| Increasing | Raw | 67.26 | 56.65 | 71.51 | 69.94 | 16,549,029 |
+| Decreasing | Compressed | 77.26 | 68.08 | 79.14 | 78.49 | 14,077,886 |
+| Decreasing | Raw | 66.03 | 56.72 | 72.54 | 58.18 | 16,549,029 |
+
+Medians fell for all 14 cases. The table pools 28 individual exports for each increasing case and 12 for each other case, per version. The mixed compressed file stayed at 13,719,681 bytes. Requested allocations fell from 23 to 22. The sum of requests rose by 103 bytes due to the early output growth steps. The live peak stayed fixed. Peaks cover the exporting thread's ordinary C++ requests, excluding the existing scene, allocator bookkeeping and validation reads.
+
+### Browser binding
+
+The [browser writer](../index.html) now visits the immutable field descriptors by index. The first trial compared that change with a variant that also duplicated the individual field cases in JavaScript. Indexing alone lowered the 8,193-group median in both orders and kept field decisions with the C++ writer.
+
+The shipping comparison alternated 101 samples per size and version, then reversed both the size sequence and the starting version. Installing metadata for 8,193 groups took 38.24 and 31.99 ms median before, 32.06 and 31.27 ms after. The 512-group medians also fell. At five and 4,096 groups the medians moved in opposite directions in the two runs. The 8,193-group p95 fell from 55.97 to 49.08 ms in one run and rose from 49.81 to 53.19 ms in the other. All 36,528 values and their key order matched. The field calls stayed at three per large fixture.
+
+In three hardware exports of 4,096 groups, V8 heap samples rose by 7.88 to 8.82 MB and returned to within 5,796 to 67,540 bytes of the previous readings after release and collection. WASM memory stayed at 16 MiB. These are sampled JS readings and exclude external Blob storage and GPU memory. A forced late failure revoked the only URL and the retry succeeded.
+
+### API latency
+
+Two [HASH timing runs](../tests/document-timings.mjs) alternated archived and current pairs on the same machine. Times below pool 160 warm samples per operation and build in milliseconds. The fixture creates a hierarchy, edits X, groups it, exports the file, reads the transfer and opens the file again.
+
+| Operation | f0c7990 median | U2.3h median | U2.3i median | U2.3h p95 | U2.3i p95 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Browser export | 6.014 | 2.401 | 2.519 | 3.471 | 3.459 |
+| Browser transfer read | 1.090 | 1.055 | 1.107 | 1.619 | 1.651 |
+| Browser open | 42.607 | 30.054 | 30.164 | 44.995 | 45.210 |
+| EXE export | 0.1191 | 0.0774 | 0.0850 | 0.1214 | 0.1686 |
+| EXE transfer read | 0.1041 | 0.0725 | 0.0769 | 0.1197 | 0.1288 |
+| EXE open | 0.2582 | 0.2246 | 0.2569 | 0.3571 | 0.4001 |
+
+The runs raised six and three signals. Only EXE export p95 and worst repeated. The slowest EXE export rose from 0.216 to 0.693 ms. We repeated each operation separately with 15 warmups and 200 measured samples per launch, reversing the version order.
+
+In the fixed scene the EXE export p95 ranges overlapped at 0.086–0.139 ms before and 0.078–0.097 ms after. The maxima were 0.205 and 0.223 ms. Separate EXE open medians rose from 0.185–0.186 to 0.209–0.286 ms. Browser open stayed between 33.28 and 33.38 ms by median. The longest reopen increased from 36.69 to 53.98 ms in the browser and from 0.474 to 0.893 ms on desktop. Keep these small-file timings under review. The large-document result covers export only.
+
+In the first four isolated browser runs the median for reading 1,310 bytes rose from 0.92–1.00 to 1.26–1.39 ms. Eight more launches with both starting orders gave overlapping ranges. Across 800 round trips per version the median went from 1.173 to 1.114 ms and p95 from 2.119 to 2.002 ms. We also timed 160 batches of ten calls per version inside the page. The median batch mean rose from 0.29 to 0.31 ms per read and p95 from 0.41 to 0.50 ms. One launch reached 2.37 ms per read in its slowest batch. These results do not establish a consistent round-trip penalty or a faster reader. All repeated reads returned identical bytes within each launch.
+
+### Release checks
+
+The [command contract](../tests/command-contract.mjs), hardware WebGPU at DPR 1 and DX12 on a GeForce RTX 2080 Ti passed with the same source ID. Both editors and the two offline Player exports passed their packaging checks. All 14 complete group transfers matched in both directions. The additional comparisons included pivots, units, names, all eight combinations of flags, 13 post-open states per direction and five material libraries. All four altered transfer IDs failed safely on both hosts.
+
+The three CPU suites passed 2,452 assertions. [New checks](src/tests/main_tests.cpp) exercise reflection, shear, a tiny authored position and a retained metre component with compression off and on at two scales. The released WASM passed 220 checks. HASH passed 174 CPU and seven browser checks. The linked inventory matched both binaries with 153 commands on each host and 43 shared routes.
+
+The [previous CI run](https://github.com/mozg4D/frame/actions/runs/51686246561) found an outdated camera source check. Reproducing the failure also exposed a missing normalization function in its extracted runtime. The corrected [test](../tests/camera-lines-cpu.mjs) checks the live pose and cached authoring pose on animated and ordinary restores. The three camera sections passed 129 checks.
+
+| Artifact | Change since U2.3h in bytes | Change in gzip 9 | Change since f0c7990 in bytes | Change in gzip 9 since f0c7990 |
+| --- | ---: | ---: | ---: | ---: |
+| Hosted HTML | +71 | +20 | +74,355 | +21,595 |
+| Service worker | 0 | 0 | 0 | +1 |
+| WASM | −355 | −191 | +118,946 | +21,019 |
+| EXE | −632 | −437 | +367,103 | +195,298 |
+| Standalone editor | −232 | −193 | — | — |
+
+WASM retained 233 exports. Its Brotli 11 size grew 396 bytes to 1,349,305. The EXE code section shrank 1,024 bytes and the resource overlay shrank 120 bytes. The aligned function table grew 512 bytes. The x64 range for the export routine shrank 192 bytes.
+
+This closes U2 for the plain group document. Follow [the U3 plan](../UNIFIED_CORE_PLAN.md#u3-document-editing-and-input) for other owners, starting with [Target placement](evidence/U2.3h.json#targetBaseline). Physical input, interactive WebView2 and broad manual acceptance remain open.
+
 ## U2.3 Ordered group files
 
 [Measured pair](https://github.com/mozg4D/frame/tree/5cf71fccc26fd7ba776f441cb3424af25af8675c) · [Evidence](evidence/U2.3h.json) · [Reproduction](../tests/NATIVE_TESTING.md#small-document-hash-interchange-u23) · [Interchange](../tests/document-hash.mjs)
