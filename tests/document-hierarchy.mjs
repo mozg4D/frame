@@ -1092,6 +1092,82 @@ export async function nestedCreation(host,call,raw=call){
   return states;
 }
 
+// Undo and Redo retain a neighboring Browser row, including changes made
+// after the edit. The group's children straddle the unrelated branch.
+export async function groupBranchScope(page){
+  const call=(name,args={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]);
+  const create=async(name,parent)=>(await call('scene.create',{type:'group',name,...parent&&{parent}})).hash;
+  const history=action=>call('edit.history',{action});
+  const move=(id,value)=>call('transform.set',{ids:[id],channel:'position',coordinates:'world',axis:0,value});
+  const read=async()=>{
+    const s=await call('scene.inspect');
+    return {rows:s.objects.map(n=>[n.hash,n.parent,n.name,n.matrix,n.worldMatrix,n.sources]),selection:s.selection};
+  };
+  let states=0;
+  for(const kind of ['wrap','promote','empty','multi']){
+    await call('scene.new');
+    const p=await create('Parent'),wrap=kind==='wrap',multi=kind==='multi';
+    const target=wrap?p:await create('Wrapper',p);
+    const a=kind!=='empty'?await create('A',target):null;
+    const other=multi?await create('Second',p):null;
+    const gap=await create('Gap',p),leaf=await create('Leaf',gap);
+    const b=a?await create('B',target):null;
+    const c=other?await create('C',other):null;
+    const empty=multi?await create('Empty',p):null;
+    await move(p,42.25);
+    if(a){await move(a,0.25);await move(b,-13.5);}
+    if(c)await move(c,2**-42);
+    await call('scene.select',{ids:[gap,p]});
+    await history('clear');
+    const before=await read();
+    const group=wrap?(await call('scene.group',{ids:[a,b]})).hash:target;
+    if(!wrap)await call('scene.ungroup',{ids:multi?[other,empty,target]:[target]});
+    const after=await read();
+    assert.deepEqual(after.rows.map(r=>r[0]),wrap?[group,b,leaf,gap,a,p]:multi?[leaf,gap,c,b,a,p]:
+      a?[leaf,gap,b,a,p]:[leaf,gap,p],kind+' flat order');
+    if(kind==='promote'){
+      // B was immediately before Leaf. Its original insertion point must
+      // survive or the whole exchange must wait until the anchor is back.
+      const leafId=await page.evaluate(hash=>frameNodeByHash(hash).id,leaf);
+      const replace=hash=>page.evaluate(([id,hash])=>{
+        const row=node(id),old=row.nativeHash;
+        row.nativeHash=hash??FrameHash.newId();
+        return old;
+      },[leafId,hash]);
+      const old=await replace(null);
+      const readFault=async()=>[await history('status'),await page.evaluate(()=>({
+        rows:nodes.map(n=>[n.id,n.nativeHash,n.parent]),selected:[...selected],focusId,poses:frameEngine.poseSnapshot()
+      }))];
+      const prior=await readFault();
+      for(let i=0;i<2;i++){
+        const code=await page.evaluate(()=>frameAI.call('edit.history',{action:'undo'}).then(()=>null,e=>e.code));
+        assert.equal(code,'HISTORY_CONFLICT');
+        assert.deepEqual(await readFault(),prior);
+      }
+      await replace(old);
+    }
+    for(const action of ['undo','redo','undo','redo']){
+      const folded=action==='undo';
+      await page.evaluate(([hash,fold])=>{
+        const row=window.neighbor=frameNodeByHash(hash);
+        if(row.folded!==fold)toggleFold(row);
+      },[gap,folded]);
+      assert.equal((await history(action)).changed,true);
+      assert.deepEqual(await read(),folded?before:after,kind+' '+action+' order, links, frames and selection');
+      assert.deepEqual(await page.evaluate(hash=>{
+        const n=frameNodeByHash(hash);
+        return [n===window.neighbor,n.folded];
+      },gap),[true,folded],kind+' '+action+' replaced the neighboring row');
+      const status=await history('status');
+      assert.deepEqual([status.undoDepth,status.redoDepth],folded?[0,1]:[1,0]);
+      states++;
+    }
+  }
+  await page.evaluate(()=>{delete window.neighbor;});
+  console.log('PASS PWA',states,'wrap, promotion, empty and multi-group replay with a live neighboring branch');
+  return states;
+}
+
 export async function groupHistoryBytes(host,call){
   const history=action=>call('edit.history',{action});
   const create=name=>call('scene.create',{type:'group',name});
@@ -1100,7 +1176,7 @@ export async function groupHistoryBytes(host,call){
     await call('scene.new');
     const a=await create('A'),b=await create('B');
     for(let i=0;i<extra;i++)await create('Unrelated '+i);
-    const measure=async (operation,edit)=>{
+    const measure=async (operation,edit,removed)=>{
       await call('scene.select',{ids:[]});
       await history('clear');
       const result=await edit(),bytes=[];
@@ -1111,20 +1187,21 @@ export async function groupHistoryBytes(host,call){
         assert.ok(h.historyBytes>0);
         bytes.push(h.historyBytes);
       }
-      if(operation==='create'&&extra){
-        const prior=rows.find(r=>r.operation==='create');
-        // Only Redo stores the created row, including its local UI handle.
-        const handleDelta=host==='PWA'?result.id.length-prior.handleBytes:0;
-        assert.deepEqual(bytes,[prior.bytes[0],prior.bytes[1]+handleDelta,prior.bytes[2]],
-          host+' creation history grew with unrelated rows');
+      const handleBytes=host==='PWA'?(removed??result).id.length:0;
+      if(extra){
+        const prior=rows.find(r=>r.operation===operation);
+        // The record restoring the group carries its local UI handle.
+        const delta=handleBytes-prior.handleBytes;
+        assert.deepEqual(bytes,prior.bytes.map((value,i)=>value+((i===1)!==!!removed?delta:0)),
+          host+' '+operation+' history grew with unrelated rows');
       }
-      rows.push({extra,operation,bytes,...host==='PWA'&&operation==='create'&&{handleBytes:result.id.length}});
+      rows.push({extra,operation,bytes,handleBytes});
       return result;
     };
     await measure('create',()=>create('Life'));
     await history('undo');
     const wrap=await measure('group',()=>call('scene.group',{ids:[a.hash,b.hash]}));
-    await measure('ungroup',()=>call('scene.ungroup',{ids:[wrap.hash]}));
+    await measure('ungroup',()=>call('scene.ungroup',{ids:[wrap.hash]}),wrap);
     assert.deepEqual((await call('scene.inspect')).objects.slice(-2).map(o=>o.hash),[b.hash,a.hash]);
   }
   console.log('PASS',host,'group edit, Undo and Redo bytes with zero or 32 unrelated rows',rows);

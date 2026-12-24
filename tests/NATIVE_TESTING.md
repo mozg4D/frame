@@ -384,12 +384,22 @@ repair, child membership, exact matrices, revisions and history bytes.
 The paired contract also records `groupBytes` for the edit and both
 history directions with zero and 32 unrelated groups.
 
-For group creation, require equal retained charges after subtracting
-the difference in the local handle's byte length on Redo. Exercise the
+For creation, wrapping and promotion, require equal retained charges
+after accounting for the local handle's byte length in the record
+that restores the group. Exercise the
 Browser fold handler on an unrelated live row in `groupCreationScope`.
 Check its object identity and folded state, the group's exact local frame
 and pivot, two attempts with a recycled handle and a repaired Redo after
 changing the parent's UI handle. The parent GUID must stay unchanged.
+
+Run `groupBranchScope` in the isolated browser. Place an unrelated
+branch between children of the selected group. Fold or unfold it after
+each edit. Verify the exact row and its current folded state, flat order,
+sources, local and world matrices, focus, selection and depths on two
+Undo/Redo pairs. Cover wrap, promotion, empty removal and three groups
+promoted together. For promotion also replace the GUID of the row that
+followed B. Require two rejections before transfer and restore the
+original GUID for the retry.
 
 Run `nestedCreation` directly and on both Hub targets. Create A under P,
 B under A and C under B using result references in one atomic batch.

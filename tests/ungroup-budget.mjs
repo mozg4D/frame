@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {isMainModule} from './test-policy.mjs';
 
-const reviewedHostSource='bd17b6a5fed965e3b6ed801e62a811f9f2ce4e7d652dc5f71b20a016adf37e4e';
+const reviewedHostSource='c2185708163ffe2a6997066d15a01603420ef8e9683e8515829de952221421d0';
 
 function series(report) {
   const groups=new Map();
