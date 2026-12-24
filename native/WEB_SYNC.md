@@ -2,6 +2,49 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U2.2 Group wrapping and promotion history
+
+[Measured pair 80809b7](https://github.com/mozg4D/frame/commit/80809b7e6c66a9a48a26483735b52bc84f1cdfe1) · [Receipt and samples](evidence/U2.2p.json) · [Reproduction](../tests/NATIVE_TESTING.md#small-document-hierarchy-u22)
+
+The U2.2o browser replaced a neighboring row and reverted a fold change when undoing a wrap. Diagnostic replay found the same problem on all 16 exchanges covering a wrap, a promotion, an empty group and three groups promoted together. The prior flat order, matrices and selection checks alone passed.
+
+The PWA now keeps the shared hierarchy writer's anchor for a wrap. For promotion it records the GUID of each displaced row and of the following untouched neighbor, using zero for the end. Consecutive rows share a destination. A record carries the removed payloads only in the direction that restores those groups. The shared parent edits carry both local frames. Preflight resolves rows and anchors against earlier operations in the same transaction before either journal transfers an entry. The browser still walks the full flat list for promotion, with one temporary array of live row references. The desktop store retains its sparse order keys.
+
+The [neighbor test](../tests/document-hierarchy.mjs) changes the fold state before every Undo and Redo. All 16 exchanges kept the same neighbor object, its new folded state, exact flat order, direct sources, local and world matrices, selection and both depths. With a different GUID on the row following B, Undo was rejected twice before any transfer. Restoring its GUID allowed the retry. Other browser controls covered 28 row conflicts, 12 stale links and eight selection cases with changed or reused handles. The transient wrapper and nested batch controls cover rollback with pending Redo.
+
+The table shows retained bytes after the edit, Undo and Redo in one release run. U2.2p had the same charge at two and 34 initial rows. The test accounts for the local handle length in the direction that restores the group.
+
+| Operation | U2.2o PWA, 2 rows | U2.2o PWA, 34 rows | U2.2p PWA, either size | EXE, either size |
+| --- | ---: | ---: | ---: | ---: |
+| Create | 214 / 420 / 214 | 214 / 420 / 214 | 214 / 423 / 214 | 7728 / 7744 / 7728 |
+| Wrap | 1415 / 1578 / 1415 | 6685 / 6848 / 6685 | 738 / 948 / 738 | 15184 / 15200 / 15184 |
+| Promote | 1575 / 1420 / 1575 | 6845 / 6690 / 6845 | 1016 / 822 / 1016 | 15232 / 15264 / 15232 |
+
+The creation Redo payload now takes three more bytes because the same array holds single and multi-group restores. This sample used four-byte local handles. The test accounts for actual handle length.
+
+### Group wrapping and promotion timings
+
+The [group response fixture](../tests/document-timings.mjs) starts a fresh document for each sample and measures the first group, an update, a wrap and a promotion. The history fixture places Gap between the two selected children. Times are median / p95 milliseconds from 160 warm round trips per operation and host across two runs.
+
+| Operation | PWA U2.2o | PWA U2.2p | EXE U2.2o | EXE U2.2p |
+| --- | ---: | ---: | ---: | ---: |
+| First group | 18.705 / 19.221 | 18.698 / 19.294 | 0.244 / 0.311 | 0.246 / 0.344 |
+| Update | 3.287 / 3.722 | 3.196 / 3.830 | 0.081 / 0.114 | 0.081 / 0.104 |
+| Wrap | 13.360 / 14.146 | 13.415 / 14.182 | 0.090 / 0.125 | 0.089 / 0.110 |
+| Promote | 17.330 / 17.793 | 17.360 / 17.813 | 0.101 / 0.128 | 0.100 / 0.129 |
+| Undo wrap | 4.721 / 5.292 | 3.965 / 4.366 | 0.193 / 0.239 | 0.193 / 0.227 |
+| Redo wrap | 5.101 / 5.795 | 4.057 / 4.401 | 0.188 / 0.228 | 0.190 / 0.219 |
+
+The two group response runs flagged five and three metrics with no recurrence. Neither wrap-history run flagged a metric. Both browser history calls improved at the median and p95 over the two launches in each run.
+
+The two wider timing checks returned review status with 36 and 37 paired observations against U2.2o, including 13 in common. Historical checks flagged 31 and 22 against U2.2e with 19 in common. A 30-trial follow-up in previous / current / current / previous order repeated six browser increases including scene.new p95 at 15.35–19.00 ms against 10.67–11.22 ms. The EXE Undo maximum did not recur. A second control used 60 trials per launch in reverse order. Only scene.new p95 and unknown-GUID rejection median were higher in both pairs. Pooling the 120 samples per revision gave 10.921 → 10.994 ms and 1.143 → 1.259 ms respectively. The larger scene.new spike did not recur. Rejection latency remains under review. The thresholds are unchanged.
+
+The paired build passed on RTX 2080 Ti hardware at DPR 1 with U0 controls, the standalone editor and both Player exports. The release and trace Hub runs each covered 524 states per target. The existing private native probes and link map were reused with the same core ID and matching release code and WASM bytes. Browser traces used the new shell. PortableUngroup and AtomicHistory passed 2540 assertions. Syntax, sync, 212 WASM checks, CPU history and HASH, focused animation and texture tests, inventory and the budget self-test passed. The inventory covers 153 commands and 30 shared routes.
+
+The browser changes are concentrated in `groupSnapshot`, `groupPlacements` and `publishGroupRows`. Relative to U2.2o, the raw and gzip-9 increases are 3711 / 917 bytes in the page, 0 / 1 in the service worker, 904 / 817 in the EXE and 1224 / 860 in the standalone editor. The EXE growth is in the web exporter overlay. WASM is unchanged. Since `f0c7990`, raw and gzip-9 increases are 53,630 / 15,356 bytes in the page, 292,924 / 156,224 in the EXE and 99,158 / 12,885 in WASM with 16 additional exports and 10,656 extra Brotli-11 bytes.
+
+**U2.2 remains open.** This record covers object-mode edits of plain groups. Other row families, animated or tagged rows, file sources and independent focus still use a full UI record. The non-copy Browser drop still replaced neighboring rows in a separate diagnostic with interleaved children. Keep U2.3 and broad manual acceptance pending.
+
 ## U2.2 Group creation history
 
 [Measured pair 496cd17](https://github.com/mozg4D/frame/commit/496cd1782af4f6c608b3341180e404ff2bf16312) · [Receipt and samples](evidence/U2.2o.json) · [Reproduction](../tests/NATIVE_TESTING.md#small-document-hierarchy-u22)
