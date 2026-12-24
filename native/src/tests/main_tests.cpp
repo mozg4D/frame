@@ -17680,6 +17680,69 @@ static void testPortableUngroup(JobSystem& jobs) {
         CHECK(doc.worldTransforms()[doc.toDense(a)].translationVec().x == 0., "World frame survives row moves");
     }
     {
+        SceneStore doc;
+        const auto p = doc.createGroup({}, "Parent");
+        const auto a = doc.createGroup(p, "A");
+        const auto b = doc.createGroup(a, "B");
+        const auto other = doc.createGroup({}, "Other");
+        EntityCreateDesc desc{};
+        desc.kind = EntityKind::Group;
+        desc.name = "Authored origin";
+        desc.parent = p;
+        desc.hasExplicitPivot = true;
+        const auto authored = doc.createEntity(desc);
+        const auto ag = doc.guids()[doc.toDense(a)];
+        const auto frozen = [&](EntityId id) { return doc.isAlive(id) && doc.hasGroupPivot(doc.toDense(id)); };
+        const auto move = [&](double x, bool record = true) { return doc.setObjectPositionMm(p, 0, x, false, record); };
+        doc.clearHistory();
+        CHECK(move(0.) && !doc.undoDepth() && !frozen(p) && !frozen(a) && !frozen(b) &&
+              !frozen(other) && frozen(authored), "An unchanged position preserves the implicit and authored origins");
+        CHECK(move(1., false) && !frozen(p) && !frozen(b) && move(0., false) && !doc.undoDepth(),
+              "A cancelled numeric preview leaves no frozen defaults");
+        CHECK(doc.beginAtomicBatch(1) && move(42.25) && frozen(p) && frozen(a) && frozen(b) &&
+              !frozen(other) && doc.rollbackAtomicBatch() && !frozen(p) && !frozen(a) && !frozen(b) &&
+              frozen(authored) && !doc.undoDepth(), "Atomic rollback releases only the newly frozen origins");
+        CHECK(move(42.25) && frozen(p) && frozen(a) && frozen(b) && move(0.) && frozen(b) &&
+              doc.undo() && frozen(p) && frozen(a) && frozen(b), "Only the first move owns frozen origins");
+        CHECK(doc.ungroup(std::array{a}) == 1 && doc.undo() && frozen(doc.findByGuid(ag)) && frozen(b) &&
+              doc.undo() && !frozen(p) && !frozen(doc.findByGuid(ag)) && !frozen(b) && frozen(authored) &&
+              doc.redo() && frozen(doc.findByGuid(ag)) && frozen(b) && !frozen(other),
+              "Frozen origins follow GUIDs after the dense rows move");
+        const auto later = SceneFrame::fromMm(Mat4d::translation({0., 7., 0.}));
+        doc.setLocalPivot(b, later);
+        CHECK(doc.undo() && !frozen(p) && !frozen(doc.findByGuid(ag)) && frozen(authored) &&
+              doc.pivotFrames()[doc.toDense(b)] == later && doc.redo() && doc.pivotFrames()[doc.toDense(b)] == later,
+              "Position replay preserves an independently changed descendant pivot");
+        const auto fresh = doc.createGroup(p, "New child");
+        CHECK(!frozen(fresh) && move(17.) && frozen(fresh) && doc.undo() && !frozen(fresh) && frozen(p),
+              "A structural edit invalidates the frozen branch cache");
+    }
+    {
+        SceneStore doc;
+        const auto p = doc.createGroup({}, "Parent");
+        const auto a = doc.createGroup(p, "A");
+        doc.clearHistory();
+        TransformDeltaEntry edit;
+        const auto before = doc.localFrames()[doc.toDense(p)];
+        CHECK(doc.setObjectPositionMm(p, 0, 42.25, false, false), "Preview a numeric move");
+        edit.items.push_back({p, before, doc.localFrames()[doc.toDense(p)], {}, {}, false, {}});
+        doc.commitTransformDelta(std::move(edit));
+        CHECK(doc.hasGroupPivot(doc.toDense(a)) && doc.undoDepth() == 1 && doc.undo() &&
+              !doc.hasGroupPivot(doc.toDense(p)) && !doc.hasGroupPivot(doc.toDense(a)) && doc.redo() &&
+              doc.hasGroupPivot(doc.toDense(a)), "Commit a preview and replay its explicit origins in one step");
+    }
+    {
+        SceneStore doc;
+        const auto p = doc.createGroup({}, "Parent");
+        for (int i = 0; i < 128; ++i) doc.createGroup(p, "Child");
+        doc.clearHistory();
+        CHECK(doc.setObjectPositionMm(p, 0, 42.25, false, true), "Freeze many descendants");
+        const auto first = doc.historyBytes();
+        CHECK(doc.setObjectPositionMm(p, 0, 43., false, true) &&
+              first >= doc.historyBytes() - first + 129u * sizeof(Guid128),
+              "History charges each frozen GUID once across consecutive moves");
+    }
+    {
         // A tree traversal puts P before its children, changing where the
         // children land when P is later removed in the other editor.
         SceneStore doc;

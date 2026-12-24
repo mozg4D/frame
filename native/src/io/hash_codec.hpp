@@ -145,9 +145,11 @@ constexpr u32 typeWidth(RecordType t) {
 }
 
 enum OwnerField : u8 {
-    WriteType = 1, WriteName = 2, WriteParent = 4, WriteFlags = 8
+    WriteType = 1, WriteName = 2, WriteParent = 4, WriteFlags = 8, WriteMatrix = 16, WritePivot = 32
 };
-u8 ownerFields(u8 type, std::string_view name, bool hasParent, u8 flags);
+u8 ownerFields(u8 type, std::string_view name, bool hasParent, u8 flags,
+               const std::array<f64, 12>* local, bool hasPivot);
+constexpr bool writeUnits(u32 display, u32 rescale) { return display != 2 || rescale != 2; }
 
 // A zero flag uses the caller's raw bytes. Chunk slices have already
 // passed the eligibility checks on the complete record.

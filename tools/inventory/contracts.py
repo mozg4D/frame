@@ -231,10 +231,17 @@ def public_rows(scan, sources, registry):
         'Write K.all in flat authored order. A Browser traversal can move parents ahead of children.',
         'U2.3', 'shared')
     add('scene.export', 'HASH owner fields',
-        locate(sources, 'io/hash_codec.cpp', 'u8 ownerFields(', 'const auto fields = ownerFields(objType,', 'if (fields & WriteFlags)') +
-        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_hash_owner_fields_v1(', 'hash::ownerFields(') +
-        locate(sources, WEB, 'ex.frame_wasm_hash_owner_fields_v1(', 'globalThis.frameWasm.hashOwnerFields(objects,i)', "if(mask&8)write('flags'"),
-        'Use the same type, name, parent and flag record decisions on both hosts. Preserve explicit text and the folded bit.',
+        locate(sources, 'io/hash_codec.cpp', 'u8 ownerFields(', 'const auto fields = ownerFields(objType,', 'if (fields & WriteFlags)', 'if (fields & WriteMatrix)', 'if ((fields & WritePivot)') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_hash_owner_fields_v2(', 'hash::ownerFields(') +
+        locate(sources, WEB, 'ex.frame_wasm_hash_owner_fields_v2(', 'globalThis.frameWasm.hashOwnerFields(objects,i,frames)', "if(mask&8)write('flags'", "if(mask&16)write('matrix'", "if(mask&32)write('pivot'"),
+        'Share type, name, parent, flags, matrix and pivot decisions for groups. Keep explicit origins and exact offsets.',
+        'U2.3', 'shared')
+    add('scene.export', 'HASH display and rescale units',
+        locate(sources, 'io/hash_codec.hpp', 'constexpr bool writeUnits(') +
+        locate(sources, 'io/hash_codec.cpp', 'if (writeUnits(scene.savedDisplayUnit()') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_hash_write_units_v1(', 'hash::writeUnits(') +
+        locate(sources, WEB, 'ex.frame_wasm_hash_write_units_v1(', 'FrameWasmCore.hashWriteUnits(displayUnitIndex, rescaleUnitIndex)'),
+        'Omit units only if both labels are the document default.',
         'U2.3', 'shared')
     add('scene.export', 'HASH metadata encoding',
         locate(sources, 'io/hash_codec.cpp', 'u16 encodeHashBlock(', 'bool appendHashRecord(', 'if (!appendHashRecord(outBytes,', 'writeHeader(out, static_cast<u16>(type) | flags,') +

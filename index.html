@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-FXfsKDQfb56nOjFAvGgsaRV/mfoe4inOdKK+De3330M=">
-<meta name="frame-version" content="2026 24 dec 22:44">
+<meta name="frame-wasm" content="sha256-ZhpPKvdoOeFv1xXCQAQB+o12D/6m9VxTV/DS2kJ2Px4=">
+<meta name="frame-version" content="2026 24 dec 23:15">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -38278,27 +38278,40 @@ const FrameWasmCore=(()=>{
         return out;
       }finally{ex.frame_wasm_free(ptr);}
     },
-    hashOwnerFields(objects,first=0){
+    hashWriteUnits(display,rescale){
+      requireReady();
+      return !!ex.frame_wasm_hash_write_units_v1(display,rescale);
+    },
+    hashOwnerFields(objects,first=0,frames=null){
       requireReady();
       const count=Math.min(objects.length-first,4096);
       if(!Number.isSafeInteger(first)||first<0||count<=0)throw Error('Invalid HASH owner range');
-      const size=count*12,ptr=ex.frame_wasm_alloc(size)>>>0;
+      const size=(count*12+7)&~7,capacity=(frames?.matrixCount??count)*12;
+      const ptr=ex.frame_wasm_alloc(size+capacity*8)>>>0;
       if(!ptr)throw Error('Frame WASM OOM');
       try{
         const data=new Uint8Array(mem.buffer,ptr,size);
+        const locals=new Float64Array(mem.buffer,ptr+size,capacity);
+        let used=0;
         for(let i=0;i<count;i++){
           const row=objects[first+i],name=row.name,at=i*12;
+          const matrix=frames?frames.matrices[i]:row.matrix,pivot=frames?frames.pivots[i]:row.pivot;
+          if(matrix){
+            if(matrix.length!==12)throw Error('Invalid HASH local frame');
+            locals.set(matrix,used);
+            used+=12;
+          }
           // Only an exact short ASCII default can disappear. Never
           // truncate a Unicode code unit to an ASCII byte. The full
           // name stays on the original record until UTF-8 encoding.
           const length=Math.min(8,name.length);
           data[at]=row.type;
           data[at+1]=row.flags;
-          data[at+2]=row.parent?1:0;
+          data[at+2]=(row.parent?1:0)|(matrix?2:0)|(pivot?4:0);
           data[at+3]=length;
           for(let k=0;k<length;k++)data[at+4+k]=Math.min(255,name.charCodeAt(k));
         }
-        if(ex.frame_wasm_hash_owner_fields_v1(ptr,size)!==count)throw Error('Invalid HASH owner fields');
+        if(ex.frame_wasm_hash_owner_fields_v2(ptr,size+used*8,count)!==count)throw Error('Invalid HASH owner fields');
         stats.hashFieldBatches++;
         return new Uint8Array(mem.buffer,ptr,count).slice();
       }finally{ex.frame_wasm_free(ptr);}
@@ -62106,14 +62119,25 @@ fn occupied(p:vec2i,channel:u32)->bool{
           global.materials.length || global.documentation)
         nativePut(records, K.parameters, null, T.value, global);
       const ownerAddress=objects.length>=4096?FrameHash.addressOwner:null;
+      // Resolve sparse prior values once. Keep references only for the
+      // current window, including the large-document address functions.
+      const frames={addresses:[],matrices:[],pivots:[],matrixCount:0};
       let fields,at=0;
       for(let i=0;i<objects.length;i++){
         if(!fields||at===fields.length){
-          fields=globalThis.frameWasm.hashOwnerFields(objects,i);
+          frames.matrixCount=0;
+          const count=Math.min(objects.length-i,4096);
+          for(let j=0;j<count;j++){
+            const row=objects[i+j],address=frames.addresses[j]=ownerAddress?.(row.hash);
+            const matrix=frames.matrices[j]=row.matrix??prior?.get(address?address('matrix'):FrameHash.address(row.hash,'matrix'))?.value;
+            frames.pivots[j]=row.pivot??prior?.get(address?address('pivot'):FrameHash.address(row.hash,'pivot'))?.value;
+            if(matrix)frames.matrixCount++;
+          }
+          fields=globalThis.frameWasm.hashOwnerFields(objects,i,frames);
           at=0;
         }
-        const o=objects[i],mask=fields[at++];
-        const cold=ownerAddress?.(o.hash),key=field=>cold?cold(field):FrameHash.address(o.hash,field),
+        const o=objects[i],slot=at++,mask=fields[slot];
+        const cold=frames.addresses[slot],key=field=>cold?cold(field):FrameHash.address(o.hash,field),
           write=(field,type,value)=>{if(!cold)return nativePut(records,o.hash,field,type,value);const id=key(field);records.set(id,nativeRecord(id,type,value));};
         if (o.authoring) {
           const { recordValues, ...authoring }= o.authoring;
@@ -62140,11 +62164,11 @@ fn occupied(p:vec2i,channel:u32)->bool{
             }
           }
         }
-        for (const field of ['matrix', 'pivot', 'projection', 'light']) {
+        if(mask&16)write('matrix',T.float64,frames.matrices[slot]);
+        if(mask&32)write('pivot',T.float64,frames.pivots[slot]);
+        for (const field of ['projection', 'light']) {
           const value = o[field] ?? prior?.get(key(field))?.value;
-          // An authored relative offset can be smaller than display tolerance.
-          if (value && !(field === 'matrix' && FM.equal(FM.unpack(value), FM.I(), 0)) &&
-              !(field === 'light' && value[0] === 100 && value[1] === 6500 && value[2] === 30))
+          if (value && !(field === 'light' && value[0] === 100 && value[1] === 6500 && value[2] === 30))
             write(field, T.float64, value);
         }
         if(mask&1)write('type',T.bytes,new Uint8Array([o.type]));
@@ -65236,7 +65260,7 @@ state.pending = false; }
         for(const m of scene.meshes)if(m.fastPatch&&!m.replicaMatrix)await ensureFastPatchFullLOD(m);
         for (const mesh of scene.meshes) ensureImportedUV(mesh);
         nativePut(scene.records, FrameHash.K.camera, null, FrameHash.T.float64, nativeCamera());
-        if (displayUnitIndex !== 2 || rescaleUnitIndex !== 2)
+        if (FrameWasmCore.hashWriteUnits(displayUnitIndex, rescaleUnitIndex))
           nativePut(scene.records, FrameHash.K.units, null, FrameHash.T.bytes,
           new Uint8Array([displayUnitIndex, rescaleUnitIndex])
         );

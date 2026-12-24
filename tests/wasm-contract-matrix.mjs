@@ -104,9 +104,43 @@ export async function wasmContractMatrix() {
     for(let at=0;at<rows.length;at+=4096)
       assert.deepEqual(Array.from(core.hashOwnerFields(rows,at)),expected.slice(at,at+4096));
     assert.equal(core.diagnostics().stats.hashFieldBatches-before,3);
-    const call=api.exports.frame_wasm_hash_owner_fields_v1,end=api.memory.buffer.byteLength;
-    for(const [ptr,len] of [[0,12],[end-12,0],[end-12,11],[end-11,12],[end-12,0xfffffffc]])
-      assert.equal(call(ptr,len),0);
+    const call=api.exports.frame_wasm_hash_owner_fields_v2,end=api.memory.buffer.byteLength;
+    for(const [ptr,len,n] of [[0,16,1],[end-16,0,1],[end-16,15,1],[end-15,16,1],[end-16,0xfffffffc,1],[end-16,16,0],[end-16,16,4097]])
+      assert.equal(call(ptr,len,n),0);
+  });
+
+  await check('HASH omits only exact identity locals and retains every explicit pivot',async()=>{
+    const core=await loadActualBrowserFrameWasmCore();
+    const identity=Float64Array.of(1,0,0,0,1,0,0,0,1,0,0,0),rows=[],expected=[];
+    for(let i=0;i<8193;i++){
+      const matrix=i%5===0?undefined:identity.slice(),pivot=i%3===0?identity:undefined;
+      const changed=matrix&&i%4!==0;
+      if(changed){
+        const at=i%12;
+        matrix[at]=identity[at]?1+Number.EPSILON:(i%2?1e-28:-Number.MIN_VALUE);
+      }else if(matrix)matrix[10]=-0;
+      rows.push({type:0,name:'Scene',flags:3,matrix,pivot});
+      expected.push(1|(changed?16:0)|(pivot?32:0));
+    }
+    for(let at=0;at<rows.length;at+=4096)
+      assert.deepEqual(Array.from(core.hashOwnerFields(rows,at)),expected.slice(at,at+4096));
+    for(let display=0;display<=6;display++)for(let rescale=0;rescale<=6;rescale++)
+      assert.equal(core.hashWriteUnits(display,rescale),display!==2||rescale!==2);
+    assert.throws(()=>core.hashOwnerFields([{...rows[0],matrix:identity.subarray(1)}]),/Invalid HASH local frame/);
+    const call=api.exports.frame_wasm_hash_owner_fields_v2,ptr=api.exports.frame_wasm_alloc(112);
+    assert.ok(ptr);
+    try{
+      const data=new Uint8Array(api.memory.buffer,ptr,112);
+      for(const [presence,size,length] of [[8,16,0],[0,16,9],[0,112,0],[2,16,0],[2,111,0]]){
+        data.fill(0);
+        data[2]=presence;data[3]=length;
+        assert.equal(call(ptr,size,1),0);
+      }
+      data.fill(0);data[2]=6;
+      new Float64Array(api.memory.buffer,ptr+16,12).set(identity);
+      assert.equal(call(ptr,112,1),1);
+      assert.equal(data[0],1|2|8|32);
+    }finally{api.exports.frame_wasm_free(ptr);}
   });
 
   await check('Shared record writer preserves header order, typed bytes, compression and short tails',async()=>{

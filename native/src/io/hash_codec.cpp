@@ -993,7 +993,8 @@ u16 encodeHashBlock(RecordType type, std::span<const u8> raw, std::vector<u8>& e
     return flags;
 }
 
-u8 ownerFields(u8 type, std::string_view name, bool hasParent, u8 flags) {
+u8 ownerFields(u8 type, std::string_view name, bool hasParent, u8 flags,
+               const std::array<f64, 12>* local, bool hasPivot) {
     // Empty authored text is different from an omitted default. The
     // browser passes up to eight code units, preserving ASCII exactly.
     constexpr std::string_view group = "Scene", mesh = "Mesh";
@@ -1003,6 +1004,11 @@ u8 ownerFields(u8 type, std::string_view name, bool hasParent, u8 flags) {
     if (name != (type == 0 ? group : mesh)) fields |= WriteName;
     if (hasParent) fields |= WriteParent;
     if (flags != 3) fields |= WriteFlags;
+    // An arbitrarily small local offset is authored. The presence of
+    // a pivot carries information even when its value is the identity.
+    constexpr std::array<f64, 12> identity{1,0,0, 0,1,0, 0,0,1, 0,0,0};
+    if (local && *local != identity) fields |= WriteMatrix;
+    if (hasPivot) fields |= WritePivot;
     return fields;
 }
 
@@ -3610,7 +3616,8 @@ bool exportSceneToHash(const SceneStore& scene,
             return false;
         recs.push_back(std::move(owners));
     }
-    recs.push_back(RawHashRecord{K::units, RecordType::Bytes, 0, {scene.savedDisplayUnit(), scene.savedRescaleUnit()}});
+    if (writeUnits(scene.savedDisplayUnit(), scene.savedRescaleUnit()))
+        recs.push_back(RawHashRecord{K::units, RecordType::Bytes, 0, {scene.savedDisplayUnit(), scene.savedRescaleUnit()}});
     const bool hasCustomShading =
         scene.savedViewShading(0u) != 2u || scene.savedViewShading(1u) != 4u ||
         scene.savedViewShading(2u) != 4u || scene.savedViewShading(3u) != 4u;
@@ -4111,7 +4118,10 @@ bool exportSceneToHash(const SceneStore& scene,
 
         const u8 hFlags = static_cast<u8>(((flags[i] & kEntityVisible) ? 1u : 0u) |
             ((flags[i] & kEntityEnabled) ? 2u : 0u) | (scene.isFolded(eids[i]) ? 4u : 0u));
-        const auto fields = ownerFields(objType, names[i], parents[i] < n, hFlags);
+        const auto localMm = writeFrame(scene.localFrames()[i]).packedAffine();
+        const auto pivotMm = writeFrame(scene.pivotFrames()[i]);
+        const auto fields = ownerFields(objType, names[i], parents[i] < n, hFlags, &localMm,
+                                        scene.hasGroupPivot(i) || !isIdentityMat4d(pivotMm));
         if (fields & WriteType) addU8(address(oid, K::type), objType);
         if (fields & WriteName) addText(address(oid, K::name), names[i]);
         if (fields & WriteParent) addIds(address(oid, K::parent), std::span<const Guid128>(&guids[parents[i]], 1));
@@ -5167,13 +5177,7 @@ bool exportSceneToHash(const SceneStore& scene,
             }
         }
 
-        const auto localMm = writeFrame(scene.localFrames()[i]);
-        if (!isIdentityMat4d(localMm)) {
-            const auto packed = localMm.packedAffine();
-            addF64(address(oid, K::matrix), packed);
-        }
-
-        const auto pivotMm = writeFrame(scene.pivotFrames()[i]);
+        if (fields & WriteMatrix) addF64(address(oid, K::matrix), localMm);
         Mat4d implicitDefaultPivotMm = Mat4d::identity();
         if (kinds[i] == EntityKind::Mesh && hasMesh && !sourceMesh->positions.empty()) {
             Aabb3f b;
@@ -5194,7 +5198,7 @@ bool exportSceneToHash(const SceneStore& scene,
         for (int k = 0; k < 16; ++k) {
             if (std::abs(pivotMm.m[k] - implicitDefaultPivotMm.m[k]) > 1e-9) { differsFromImplicit = true; break; }
         }
-        if (!isIdentityMat4d(pivotMm) || differsFromImplicit) {
+        if ((fields & WritePivot) || differsFromImplicit) {
             const auto packed = pivotMm.packedAffine();
             addF64(address(oid, K::pivot), packed);
         }

@@ -71,19 +71,33 @@ static std::optional<Guid128> readHashId(const u8* data) {
     return Guid128::fromHex(id);
 }
 
-// Each input row is type, flags, parent presence, prefix length and
-// up to eight ASCII bytes. Replace the input prefix with one mask per row.
-FRAME_WASM_EXPORT uint32_t frame_wasm_hash_owner_fields_v1(uint8_t* data, uint32_t bytes) {
+FRAME_WASM_EXPORT uint32_t frame_wasm_hash_write_units_v1(uint32_t display, uint32_t rescale) {
+    return hash::writeUnits(display, rescale);
+}
+
+// Rows contain type, flags, parent/matrix/pivot presence, prefix length
+// and eight ASCII bytes. Only present matrices follow the aligned table.
+// An explicit pivot needs one bit regardless of its value.
+FRAME_WASM_EXPORT uint32_t frame_wasm_hash_owner_fields_v2(uint8_t* data, uint32_t bytes, uint32_t count) {
     constexpr uint32_t stride = 12;
-    if (!data || !bytes || bytes % stride || bytes > 4096 * stride || !validInputBytes(data, bytes)) return 0;
-    const uint32_t count = bytes / stride;
+    if (!data || !count || count > 4096) return 0;
+    uint32_t cursor = (count * stride + 7u) & ~7u;
+    constexpr uint32_t width = 12u * sizeof(f64);
+    if (bytes < cursor || bytes > cursor + count * width || !validInputBytes(data, bytes)) return 0;
     for (uint32_t i = 0; i < count; ++i) {
         const auto* row = data + i * stride;
-        if (row[2] > 1 || row[3] > 8) return 0;
+        const auto present = row[2];
+        if (present > 7 || row[3] > 8) return 0;
+        std::array<f64, 12> local;
+        if (present & 2) {
+            if (bytes - cursor < width) return 0;
+            std::memcpy(local.data(), data + cursor, width);
+            cursor += width;
+        }
         const std::string_view name(reinterpret_cast<const char*>(row + 4), row[3]);
-        data[i] = hash::ownerFields(row[0], name, row[2] != 0, row[1]);
+        data[i] = hash::ownerFields(row[0], name, present & 1, row[1], (present & 2) ? &local : nullptr, present & 4);
     }
-    return count;
+    return cursor == bytes ? count : 0;
 }
 
 // Metadata input is a series of uint16 type, uint16 payload size,

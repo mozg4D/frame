@@ -795,7 +795,15 @@ and a compressed value. Compare both readers and the omitted default.
 Save the reopened document immediately. Compare complete encoded records
 at matching addresses, including headers and compressed payloads. Require
 the owners, version, non-default names, types, parents, non-identity local
-frames and hidden flags from the fixtures. Default omission may still vary.
+frames, explicit origins and hidden flags from the fixtures.
+Check six transfers in each direction for a parent with two children and
+an unrelated group. Creation has no pivot records. Moving the parent to
+X = 42.25 mm freezes three identity pivots. Undo releases all three and
+Redo restores them. Returning to zero removes only the matrix. Wrapping
+the two children preserves their pivots. The default pair of units takes
+no record. Check Enter, Undo, Escape and Redo in both numeric fields via
+the isolated Hub test below. Compare saved pivots after each action.
+
 Exercise all eight combinations of visible, enabled and folded. Toggle
 visibility in the Browser and check the staged byte record before Copy.
 Default flags must remove it. Open on desktop, ungroup, undo and save.
@@ -817,8 +825,10 @@ the second save and `HashCodecAndRealFiles` for nine repository fixtures.
 Run `node tests/hash-cpu.mjs` for Blob and writable sinks,
 `node tests/wasm-contract-matrix.mjs` for ID windows and malformed input and
 `node tests/hash-browser.mjs --only=wasmPwaBrowser` for live encoder use.
-Compare type, name, parent and flags decisions on 8,193 owners across three
-windows. Include non-ASCII characters with low bytes matching the ASCII
+Compare type, name, parent, flags, matrix and pivot decisions on 8,193
+owners across three windows. Check all 49 unit pairs, sparse locals,
+subnormal offsets, signed zero and truncated payloads. Include non-ASCII
+characters with low bytes matching the ASCII
 defaults. Run `node tests/scene-control-ai-cpu.mjs --only=sceneControlData,sceneReservations,sceneAuthoringStartup`
 for authoring and reservation fixtures that install HASH records.
 Verify header order and stored lengths around 127 and 128 bytes. Include
