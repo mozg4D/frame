@@ -27,6 +27,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -442,15 +443,16 @@ public:
 
     void setMcpHandler(McpHandler fn) { mcpHandler_ = std::move(fn); }
 
-    // Attempts leader bind on kDefaultHubPort..kDefaultHubPort+kMaxHubPortOffset.
-    // Returns true if THIS process owns the Hub (outPort set).
-    // Returns false if an existing healthy Frame Hub already owns kDefaultHubPort (outExistingPort set).
-    bool startOrDetectExisting(std::uint16_t& outPort, bool& outIsLeader) {
+    // Default launch keeps the standard election range. An explicit port
+    // limits a private profile to one loopback endpoint. Zero asks Windows
+    // for a free port so a test cannot take over a running user's Hub.
+    bool startOrDetectExisting(std::uint16_t& outPort, bool& outIsLeader,
+                               std::optional<std::uint16_t> requested = std::nullopt) {
         outIsLeader = false;
-        outPort = kDefaultHubPort;
-
-        for (std::uint16_t offset = 0; offset <= kMaxHubPortOffset; ++offset) {
-            const std::uint16_t port = static_cast<std::uint16_t>(kDefaultHubPort + offset);
+        const auto start = requested.value_or(kDefaultHubPort);
+        const auto last = requested ? 0 : kMaxHubPortOffset;
+        for (std::uint16_t offset = 0; offset <= last; ++offset) {
+            auto port = static_cast<std::uint16_t>(start + offset);
             SOCKET s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
             if (s == INVALID_SOCKET) return false;
 
@@ -464,6 +466,14 @@ public:
             inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
 
             if (::bind(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0 && ::listen(s, SOMAXCONN) == 0) {
+                if (!port) {
+                    int len = sizeof(addr);
+                    if (::getsockname(s, reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
+                        ::closesocket(s);
+                        return false;
+                    }
+                    port = ntohs(addr.sin_port);
+                }
                 listenSock_ = s;
                 port_ = port;
                 running_.store(true);
@@ -476,7 +486,7 @@ public:
             ::closesocket(s);
 
             // Check if an existing Frame Hub is already healthy on this port
-            if (net::probeHubHealth(port)) {
+            if (port && net::probeHubHealth(port)) {
                 outPort = port;
                 outIsLeader = false;
                 return true;

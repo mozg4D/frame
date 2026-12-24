@@ -29,6 +29,7 @@ instrument('editor/position.cpp', [
   ['    local.m[14] = position.z;', '    trace::onWrite(inverse);']
 ]);
 instrument('editor/ungroup.cpp', [
+  ['    // The first common ancestor cancels,', '    trace::onPlacement(writes.front().node == newGroup);', true],
   ['    change = {before, after, packed};', '    trace::onParent();'],
   ['SelectionPlan orderSelection(std::span<SelectionRow> rows, bool toggle) {', '    trace::onSelection(toggle);'],
   ['bool moveRows(std::span<MoveRow> rows, uint32_t target, int32_t zone) {', '    trace::onMove();'],

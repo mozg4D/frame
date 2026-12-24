@@ -12,7 +12,9 @@
 #include <fcntl.h>
 #include <io.h>
 
+#include <charconv>
 #include <cstdio>
+#include <optional>
 #include <iostream>
 #include <string>
 #include <string_view>
@@ -455,10 +457,22 @@ int main(int argc, char** argv) {
 
     bool installOnly = false;
     bool daemonOnly = false;
+    std::optional<std::uint16_t> requestedPort;
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg(argv[i]);
         if (arg == "--install-mcp") installOnly = true;
         else if (arg == "--daemon") daemonOnly = true;
+        else if (arg.starts_with("--port=")) {
+            const auto value = arg.substr(7);
+            std::uint16_t port = 0;
+            const auto end = value.data() + value.size();
+            const auto [ptr, ec] = std::from_chars(value.data(), end, port);
+            if (requestedPort || ec != std::errc{} || ptr != end || (port && port < 1024)) {
+                std::fprintf(stderr, "[frame-hub] Expected a single --port=0 or --port=1024..65535\n");
+                return 2;
+            }
+            requestedPort = port;
+        }
     }
 
     if (installOnly) {
@@ -494,9 +508,10 @@ int main(int argc, char** argv) {
 
     std::uint16_t hubPort = kDefaultHubPort;
     bool isLeader = false;
-    if (!hub.startOrDetectExisting(hubPort, isLeader)) {
+    if (!hub.startOrDetectExisting(hubPort, isLeader, requestedPort)) {
         std::fprintf(stderr, "[frame-hub] Failed binding or locating Frame Hub on ports %u..%u\n",
-                     kDefaultHubPort, kDefaultHubPort + kMaxHubPortOffset);
+                     static_cast<unsigned>(requestedPort.value_or(kDefaultHubPort)),
+                     static_cast<unsigned>(requestedPort.value_or(kDefaultHubPort + kMaxHubPortOffset)));
         ::WSACleanup();
         return 1;
     }
@@ -526,7 +541,7 @@ int main(int argc, char** argv) {
             int status = 0;
             if (!net::httpPostLoopback(hubPort, "/mcp", line, reply, status)) {
                 // Leader exited or crashed — try promoting ourselves to leader seamlessly!
-                if (hub.startOrDetectExisting(hubPort, isLeader) && isLeader) {
+                if (hub.startOrDetectExisting(hubPort, isLeader, requestedPort) && isLeader) {
                     std::fprintf(stderr, "[frame-hub] Promoted to leader on 127.0.0.1:%u\n", hubPort);
                     reply = handleMcpRequest(hub, line);
                 } else {

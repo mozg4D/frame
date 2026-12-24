@@ -152,6 +152,118 @@ SelectionPlan orderSelection(std::span<SelectionRow> rows, bool toggle) {
     return {static_cast<uint32_t>(end - rows.begin()), remove ? rows.front().slot : focus};
 }
 
+Mat4d unpackLocal(const PackedFrame& value) {
+    Mat4d m{};
+    for (unsigned c = 0; c < 4; ++c) std::copy_n(value.data() + c * 3, 3, m.m + c * 4);
+    return m;
+}
+
+bool packLocal(const Mat4d& m, PackedFrame& value) {
+    for (unsigned c = 0; c < 4; ++c) std::copy_n(m.m + c * 4, 3, value.data() + c * 3);
+    return std::all_of(value.begin(), value.end(), [](double x) { return std::isfinite(x); });
+}
+
+bool placeHierarchy(std::span<const HierarchyRow> rows, std::span<const HierarchyWrite> writes,
+                    std::span<HierarchyPose> poses) {
+    using Basis = HierarchyBasis;
+    const auto n = rows.size();
+    if (!n || n >= newGroup || poses.size() != n + 1 || writes.empty() || writes.size() > n + 1) return false;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (rows[i].parent != noParent && rows[i].parent >= n) return false;
+        if (poses[i].basis > Basis::WorldCloner) return false;
+        poses[i].marked = 0;
+        for (double v : poses[i].local) if (!std::isfinite(v)) return false;
+    }
+    const auto resolved = [&](uint32_t i) { return poses[i].basis >= Basis::World; };
+    const auto inherited = [&](uint32_t p) {
+        return p != noParent && (poses[p].basis == Basis::Cloner || poses[p].basis == Basis::WorldCloner)
+            ? noParent : p;
+    };
+    const auto parent = [&](uint32_t i) {
+        return resolved(i) ? noParent : inherited(rows[i].parent);
+    };
+    const auto matrix = [&](uint32_t i) { return unpackLocal(poses[i].local); };
+
+    // The first common ancestor cancels, even when its translation would
+    // round away the entire edit. Cache the destination inverse for siblings.
+    if (writes.front().node == newGroup) {
+        const auto anchor = writes.front().anchor, p = writes.front().parent;
+        if (anchor >= n || writes.size() < 2 || writes[1].node != anchor || rows[anchor].parent != p) return false;
+        if (!resolved(anchor)) poses.back().local = poses[anchor].local;
+        for (double v : poses.back().local) if (!std::isfinite(v)) return false;
+        const auto group = unpackLocal(poses.back().local);
+        const auto destination = inherited(p);
+        for (auto i = destination; i != noParent; i = parent(i)) {
+            if (poses[i].marked) return false;
+            poses[i].marked = 1;
+        }
+        uint32_t previous = newGroup;
+        Mat4d inverse{};
+        for (const auto& w : writes.subspan(1)) {
+            if (w.node >= n || w.parent != newGroup || w.anchor != noParent || poses[w.node].marked) return false;
+            auto source = matrix(w.node);
+            auto common = parent(w.node);
+            size_t depth = 0;
+            poses[w.node].marked = 2;
+            while (common != noParent && poses[common].marked != 1) {
+                if (poses[common].marked == 2) return false;
+                if (++depth >= n) return false;
+                source = Mat4d::mulAffine(matrix(common), source);
+                common = parent(common);
+            }
+            if (common != previous) {
+                auto target = group;
+                for (auto i = destination; i != common; i = parent(i))
+                    target = Mat4d::mulAffine(matrix(i), target);
+                if (!Mat4d::tryInverseAffine(target, inverse)) return false;
+                for (double v : inverse.m) if (!std::isfinite(v)) return false;
+                previous = common;
+            }
+            const auto local = w.node == anchor && !resolved(anchor)
+                ? Mat4d::identity() : Mat4d::mulAffine(inverse, source);
+            if (!packLocal(local, poses[w.node].local)) return false;
+        }
+        return true;
+    }
+
+    // Ordinary promotion is exactly one product. A resolved world input
+    // needs the new parent's inverse, which is common to this child run.
+    uint32_t removed = noParent;
+    Mat4d inverse{};
+    bool ready = false;
+    for (const auto& w : writes) {
+        if (w.node >= n || poses[w.node].marked) return false;
+        poses[w.node].marked = 1;
+        if (w.removes()) {
+            if (rows[w.node].role != HierarchyRole::Group || w.parent != noParent) return false;
+            removed = w.node;
+            ready = false;
+            continue;
+        }
+        if (removed == noParent || w.anchor != removed || rows[w.node].parent != removed ||
+            w.parent != rows[removed].parent) return false;
+        const bool absolute = resolved(w.node);
+        auto local = matrix(w.node);
+        if (!absolute) local = Mat4d::mulAffine(matrix(removed), local);
+        if (absolute || resolved(removed)) {
+            if (!ready) {
+                Mat4d target{};
+                size_t depth = 0;
+                for (auto i = inherited(w.parent); i != noParent; i = parent(i)) {
+                    if (++depth > n) return false;
+                    target = Mat4d::mulAffine(matrix(i), target);
+                }
+                if (!Mat4d::tryInverseAffine(target, inverse)) return false;
+                for (double v : inverse.m) if (!std::isfinite(v)) return false;
+                ready = true;
+            }
+            local = Mat4d::mulAffine(inverse, local);
+        }
+        if (!packLocal(local, poses[w.node].local)) return false;
+    }
+    return true;
+}
+
 ParentResult changeParent(std::span<const ParentFrame> source, std::span<const ParentFrame> destination,
                           ParentChange& change) {
     if (source.empty() || source.front().slot == noParent) return ParentResult::Invalid;
@@ -184,11 +296,7 @@ ParentResult changeParent(std::span<const ParentFrame> source, std::span<const P
     }
     auto compose = [](std::span<const ParentFrame> path) {
         Mat4d result{};
-        for (const auto& row : path) {
-            Mat4d local{};
-            for (unsigned c = 0; c < 4; ++c) std::copy_n(row.local.data() + c * 3, 3, local.m + c * 4);
-            result = Mat4d::mulAffine(local, result);
-        }
+        for (const auto& row : path) result = Mat4d::mulAffine(unpackLocal(row.local), result);
         return result;
     };
     auto local = compose(source);
@@ -199,8 +307,7 @@ ParentResult changeParent(std::span<const ParentFrame> source, std::span<const P
         local = Mat4d::mulAffine(inverse, local);
     }
     PackedFrame packed{};
-    for (unsigned c = 0; c < 4; ++c) std::copy_n(local.m + c * 4, 3, packed.data() + c * 3);
-    for (double v : packed) if (!std::isfinite(v)) return ParentResult::Invalid;
+    if (!packLocal(local, packed)) return ParentResult::Invalid;
     change = {before, after, packed};
     return ParentResult::Changed;
 }

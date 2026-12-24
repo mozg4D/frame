@@ -8,19 +8,20 @@ import {createInterface} from 'node:readline';
 import {join,resolve,dirname} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 import {once} from 'node:events';
-import {launch,ready} from '../tools/browser.mjs';
+import {ready} from '../tools/browser.mjs';
 import {repoRoot,option,decodeNativeEnvelope} from './native-test-harness.mjs';
-import {documentHierarchy,parentAssignment,absolutePosition,objectSelection,groupInspection,hierarchyReplay} from './document-hierarchy.mjs';
-import {instrumentShell,traceBrowser} from './ungroup-trace-web.mjs';
+import {documentHierarchy,parentAssignment,absolutePosition,objectSelection,groupInspection,hierarchyReplay,hierarchyPrecision} from './document-hierarchy.mjs';
+import {instrumentShell,documentBrowser} from './ungroup-trace-web.mjs';
 import {documentInput,browserInput} from './document-input.mjs';
 
 const trace=process.argv.includes('--trace-input');
+const isolated=process.argv.includes('--isolated');
 const release=join(repoRoot,trace?'native/build/trace/desktop':'native/build/ReleaseStandalone');
 const profile=await mkdtemp(join(release,'test-hub-'));
 const env={...process.env,LOCALAPPDATA:profile,APPDATA:profile,HOME:profile,USERPROFILE:profile};
 const tracePath=join(profile,'gestures.txt');
 if(trace)env.FRAME_TRACE_INPUT=tracePath;
-const run=(path,stdio)=>spawn(path,[],{env,cwd:release,windowsHide:true,stdio});
+const run=(path,stdio)=>spawn(path,isolated?['--port=0']:[],{env,cwd:release,windowsHide:true,stdio});
 const hub=run(join(release,'frame-hub.exe'),['pipe','pipe','pipe']);
 const lines=createInterface({input:hub.stdout})[Symbol.asyncIterator]();
 let session,desktop,serial=0,role;
@@ -55,8 +56,21 @@ async function attached(match){
 try{
   const inventory=await rpc('frame_targets');
   console.log('Hub',role,inventory.hubPort);
-  assert.equal(inventory.hubPort,38450,'Browser and stdio proxy must share the default Frame port');
-  const probe=spawnSync(join(release,'frame-hub.exe'),[],{cwd:profile,env,windowsHide:true,encoding:'utf8',timeout:15000,
+  const port=isolated?inventory.hubPort:undefined;
+  const exe=join(release,'frame-hub.exe');
+  if(isolated){
+    assert.equal(role,'leader');
+    assert.ok(Number.isInteger(port)&&port>=1024&&port<=65535);
+    const discovery=JSON.parse(await readFile(join(profile,'Frame','hub.json'),'utf8'));
+    assert.equal(discovery.pid,hub.pid);
+    assert.equal(discovery.port,port);
+    assert.equal(inventory.targets.length,0);
+    for(const bad of [['--port='],['--port=1'],['--port=65536'],['--port=38450x'],['--port=0','--port=0']]){
+      const run=spawnSync(exe,bad,{cwd:profile,env,windowsHide:true,encoding:'utf8',timeout:5000,input:''});
+      assert.equal(run.status,2,'Rejected '+bad.join(' '));
+    }
+  }else assert.equal(inventory.hubPort,38450,'Browser and stdio proxy must share the default Frame port');
+  const probe=spawnSync(exe,isolated?['--port='+port]:[],{cwd:profile,env,windowsHide:true,encoding:'utf8',timeout:15000,
     input:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'frame_targets',arguments:{}}})+'\n'});
   assert.equal(probe.status,0,probe.stderr);
   assert.match(probe.stderr,/Ready \(proxy\)/);
@@ -64,8 +78,9 @@ try{
   const initial=new Set(inventory.targets.map(t=>t.id));
   if(trace){
     const wasm=await readFile(join(release,'../wasm/frame_core_io_wasm.wasm'));
-    session=await traceBrowser(instrumentShell(await readFile(join(repoRoot,'index.html')),wasm),wasm);
-  }else session=await launch({headless:true});
+    const shell=instrumentShell(await readFile(join(repoRoot,'index.html')),wasm);
+    session=await documentBrowser({port,shell,wasm});
+  }else session=await documentBrowser({port});
   const {page}=session;
   await ready(page);
   const marker=randomUUID().slice(0,16)+'.hash';
@@ -116,7 +131,7 @@ try{
   const digest=async path=>createHash('sha256').update(await readFile(path)).digest('hex');
   const embeddedHub=await digest(join(profile,'Frame','frame-hub.exe'));
   assert.equal(embeddedHub,await digest(join(release,'frame-hub.exe')),'Wrong Hub payload in the shipped EXE');
-  const report={role,second:'proxy',embeddedHub,coreSourceId:core,input:{},parent:{},position:{},selection:{},inspection:{},replay:{}};
+  const report={role,second:'proxy',isolated,embeddedHub,coreSourceId:core,input:{},parent:{},position:{},selection:{},inspection:{},replay:{},precision:{}};
   for(const [kind,target] of [['pwa',webId],['native',nativeId]]){
     const call=async(tool,args={})=>{
       assert.equal(desktop.exitCode,null);
@@ -136,9 +151,9 @@ try{
     // Count actual C++ entries and successful CommandService steps. The
     // first counter detects moves outside an Update ticket.
     const counters=async()=>{
-      if(kind==='pwa')return page.evaluate(()=>Array.from({length:20},(_,i)=>window.testGestureCount(i)));
+      if(kind==='pwa')return page.evaluate(()=>Array.from({length:25},(_,i)=>window.testGestureCount(i)));
       const data=await readFile(tracePath,'utf8');
-      return Array.from({length:20},(_,i)=>data.split(String.fromCharCode(48+i)).length-1);
+      return Array.from({length:25},(_,i)=>data.split(String.fromCharCode(48+i)).length-1);
     };
     const start=trace?await counters():null;
     report.parent[kind]=await parentAssignment((trace?'Trace ':'Hub ')+kind,call);
@@ -177,12 +192,20 @@ try{
       (report.inspectionTrace??={})[kind]=observed;
     }
     report.replay[kind]=await hierarchyReplay((trace?'Trace ':'Hub ')+kind,call);
-    const inputStart=trace?await counters():null;
+    const precisionStart=trace?await counters():null;
     if(trace){
-      const api=inputStart.slice(16).map((n,i)=>n-replayStart[i+16]);
+      const api=precisionStart.slice(16,20).map((n,i)=>n-replayStart[i+16]);
       console.log(kind,'API history steps, Undo, Redo, unowned',api);
       assert.deepEqual(api,[30,15,15,0]);
       (report.historySteps??={})[kind]={api};
+    }
+    report.precision[kind]=await hierarchyPrecision((trace?'Trace ':'Hub ')+kind,call,kind==='native');
+    const inputStart=trace?await counters():null;
+    if(trace){
+      const api=inputStart.slice(20).map((n,i)=>n-precisionStart[i+20]);
+      console.log(kind,'API group and ungroup frames, unowned, successful steps',api);
+      assert.deepEqual(api,[3,3,0,3,3]);
+      (report.placementTrace??={})[kind]={api};
     }
     report.input[kind]=await documentInput(kind,call,kind==='native'?winInput:browserInput(page));
     if(trace){
@@ -190,7 +213,11 @@ try{
       const selections={selections:delta[5],toggles:delta[10],steps:delta[11],unowned:delta[12]};
       console.log(kind,'Browser selection trace',selections);
       assert.deepEqual(selections,{selections:20,toggles:7,steps:20,unowned:0});
-      const keyboard=delta.slice(16);
+      const input=delta.slice(20);
+      console.log(kind,'UI group and ungroup frames, unowned, successful steps',input);
+      assert.deepEqual(input,[2,1,0,2,1]);
+      report.placementTrace[kind].input=input;
+      const keyboard=delta.slice(16,20);
       console.log(kind,'keyboard history steps, Undo, Redo, unowned',keyboard);
       assert.deepEqual(keyboard,[12,7,5,0]);
       report.historySteps[kind].keyboard=keyboard;

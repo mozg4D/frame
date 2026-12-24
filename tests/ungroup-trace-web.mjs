@@ -51,7 +51,7 @@ export function instrumentShell(html, wasm) {
   // Negative control for a host-side substitute that produces the right
   // result for the one-parent fixture without entering the shared handler.
   before('const size=ex.frame_wasm_edit_hierarchy_v1(op,ptr,count)>>>0;',
-    "if (window.testTrace.skipPlanner) return [{node:rows[0],parent:null,anchor:rows[0]},{node:rows[1],parent:null,anchor:rows[0]}];");
+    "if (window.testTrace.skipPlanner) return [{node:rows[0],parent:null,anchor:rows[0]},{node:rows[1],parent:null,anchor:rows[0],local:frameEngine.packLocalFrame(rows[1].nativeHash)}];");
   after('const size=ex.frame_wasm_edit_hierarchy_v1(op,ptr,count)>>>0;', 'window.testTrace.sample();');
   after('selected=new Set(selection.map(n=>n.id));',
     "if(replace.size)window.testTrace.event(frameUITransaction > 0 ? 'apply' : 'unowned',replace.size,selection.length);");
@@ -66,16 +66,22 @@ export function instrumentShell(html, wasm) {
   return source;
 }
 
-export async function traceBrowser(shell, wasm) {
+// Pin only the test browser's loopback endpoint to the Hub in its private
+// profile. The release path loads the ordinary shell and WASM unchanged.
+export async function documentBrowser({port, shell, wasm} = {}) {
+  assert.equal(!!shell,!!wasm);
   const server = await serve();
   let browser;
   async function close() { await browser?.close(); await server.close(); }
   try {
     browser = await chromium.launch({headless:true,channel:'chromium',executablePath:process.env.FRAME_BROWSER||undefined,
-      args:['--enable-unsafe-webgpu','--disable-background-timer-throttling','--disable-renderer-backgrounding']});
+      args:['--enable-unsafe-webgpu','--disable-background-timer-throttling','--disable-renderer-backgrounding',
+        ...port?['--host-resolver-rules=MAP 127.0.0.1:38450 127.0.0.1:'+port]:[]]});
     const page = await browser.newPage({viewport:{width:1280,height:900},deviceScaleFactor:1,serviceWorkers:'block'});
-    await page.route(server.url+'/index.html',route=>route.fulfill({body:shell,contentType:'text/html; charset=utf-8'}));
-    await page.route(server.url+'/wasm/frame-core.wasm',route=>route.fulfill({body:wasm,contentType:'application/wasm'}));
+    if(shell){
+      await page.route(server.url+'/index.html',route=>route.fulfill({body:shell,contentType:'text/html; charset=utf-8'}));
+      await page.route(server.url+'/wasm/frame-core.wasm',route=>route.fulfill({body:wasm,contentType:'application/wasm'}));
+    }
     await page.goto(server.url+'/index.html');
     await ready(page);
     const adapter = await page.evaluate(()=>{
@@ -84,6 +90,7 @@ export async function traceBrowser(shell, wasm) {
     });
     assert.ok(adapter.vendor && !adapter.fallback && !/swiftshader|llvmpipe|software/i.test(JSON.stringify(adapter)));
     assert.equal(adapter.dpr,1);
+    if(!shell)return {adapter,close,page};
     return {adapter,close,page,
       call:(name,args={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]),
       drain:()=>page.evaluate(()=>window.testTrace.drain()),

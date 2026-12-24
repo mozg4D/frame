@@ -265,7 +265,7 @@ Commit the candidate first. The harness rejects local changes to the
 measured release files and a different live core source ID. Run the separate
 release and trace checks above before accepting a comparison.
 
-The harness runs original `f0c7990`, accepted `0e86bc4` and the current
+The harness runs original `f0c7990`, accepted `f803c68` and the current
 pair, then reverses the order. Byte-identical accepted and current packages
 share a run. Each launch uses a fresh browser profile and isolated server
 or a fresh `--ai-pipe` process. Startup ends at browser readiness or the
@@ -357,6 +357,21 @@ through history. A direct Target is excluded from the source list. The
 Hub runs ten states per editor. Direct calls also cover a rejected batch
 before mutation and a read-only atomic batch.
 
+Run `hierarchyPrecision` for 31 states in each editor and each Hub target.
+Set A and B to 0.25 and 42.25 mm under P while P is at zero. Repeat with
+P at 2^54 mm. Wrap the two rows, then in a separate scene assign A under
+B and ungroup B. After each operation, Undo and Redo, compare every
+local and world matrix, row, ID and focus. Bring the distant P back to
+zero and cross both edits again. Check -42 mm exactly. At 0.25 mm allow
+only four times Number.EPSILON times 42.25 mm on A's X axis for the
+desktop conversion from metres. In five more states wrap A at 1 mm and
+B at 1 + 2^-42 mm. The new local X of A is -2^-42 mm. Require this exact
+offset on the web and allow the same four-epsilon bound at the scale of B
+on the desktop. Require exact world positions on both hosts through
+Undo, Redo and ungroup. The CPU and WASM tests also reject
+invalid spans, singular inverses and nonfinite results before publication.
+A rejected desktop command must retain a pending Redo.
+
 Run `hierarchyReplay` for creation, group, ungroup, direct parent change and
 a position control. Change selection before Undo and again before Redo.
 Check the ordered rows, owner IDs, frames, membership and primary focus
@@ -396,8 +411,8 @@ node tests/document-hub.mjs
 The input test uses a fresh hardware browser at DPR 1 and Playwright keyboard
 and pointer events. The Hub test repeats the same 32 input states in the
 browser and a private Windows editor alongside the 31 hierarchy, 12 parent
-assignment, 19 absolute position, 12 selection, 10 group inspection and 50
-history states. Type
+assignment, 19 absolute position, 12 selection, 10 group inspection, 50
+history and 31 placement precision states. Type
 X = 42.25 mm for B. Select Gap before Undo, type 99 for Gap, press Escape
 and redo the B edit without selecting B again. Ctrl-click B to add it
 ahead of Gap, then remove each row. Reverse the click order, select a
@@ -425,6 +440,17 @@ The editor gets a temporary profile and the browser a random document name.
 Each `frame_call` targets a unique new ID. Check the packaged Hub digest
 and both core IDs in `tests/results/unified-core/document-hub.json`.
 
+With a resident Hub, add `--isolated` to both document-hub runs to exercise
+the newly packaged server. This also avoids routing any test client through
+a different editor version. `frame-hub.exe --port=0` asks Windows to assign
+a loopback port in the temporary profile. The native client reads its normal
+discovery file. Chromium maps only the default loopback endpoint to that
+port. A second stdio process joins with `--port=<assigned port>`. Check the
+leader PID, the empty target list, proxy election and both new targets.
+The release browser uses the actual shell and WASM without interception.
+Keep existing user processes running. Older Hub versions can round numbers
+near integers, including the 2^-42 mm case, even with a new editor.
+
 After `native\\build-inventory.cmd --trace` run
 `node tests/document-hub.mjs --trace-input`. The private build counts
 `moveRows` entries inside and outside Update and successful Update and
@@ -444,11 +470,23 @@ keyboard fixture check seven Undo and five Redo entries. Each needs one
 successful History step. Reject any replay outside a ticket. Inspect
 `native/build/trace/input.json` separately from the release replay.
 
+For the precision fixture count three wraps and three promotions per editor
+in `placeHierarchy`. Direct input must give two wraps and one promotion.
+Check these against successful Group and Ungroup steps. Reject any
+placement without an owning command.
+
 In the ten inspection states require ten `inspectGroups` calls on each
 host, ten successful Inspect steps and zero projections without a ticket.
 The read-only command may run during a gesture but cannot preempt a live
 batch. Check that the desktop command log retains status without copying
 the scene response.
+
+Use `node tests/document-timings.mjs --precision` to measure a wrap and
+immediate ungroup at 2^54 mm. The original desktop requires selection.
+Use that form on every build. Compare authoring coordinates outside
+the timed calls. Keep the old coordinates in `document-precision.json`.
+Check the new pair for -42 and 0 mm inside the group, then 0.25 and
+42.25 mm under P. Each launch uses five warmups and 40 measured pairs.
 
 Use `node tests/document-timings.mjs --history` for repeated Undo and
 Redo with unrelated selections. Each sample groups A and B in a fresh

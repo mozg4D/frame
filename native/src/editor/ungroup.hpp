@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <span>
 
+namespace frame { struct Mat4d; }
+
 namespace frame::editor {
 
 // Transient indices in a projection of targets, ancestor paths and (for
@@ -48,10 +50,31 @@ struct MoveRow {
 // A false result leaves the caller's document untouched. Discard scratch.
 bool moveRows(std::span<MoveRow> rows, uint32_t target, int32_t zone);
 
+using PackedFrame = std::array<double, 12>;
+Mat4d unpackLocal(const PackedFrame& value);
+bool packLocal(const Mat4d& m, PackedFrame& value);
+
+// Scratch rows share the projection indices of editHierarchy. A Cloner
+// cuts inheritance for its children. A resolved world pose is already in
+// document space. A Cloner can itself be constrained. The ABI uses bit 0
+// for the cut and bit 1 for a world input. The last row is the new group.
+enum class HierarchyBasis : uint32_t { Local, Cloner, World, WorldCloner };
+struct HierarchyPose {
+    HierarchyBasis basis = HierarchyBasis::Local;
+    uint32_t marked = 0;
+    PackedFrame local{};
+};
+
+// Resolve all local writes before a host creates or reparents anything.
+// Caller provides the authored anchor in poses.back() only for a World
+// anchor, since its ordinary input holds the resolved pose. Discard all
+// scratch on failure. No persistent matrices or per-child allocation.
+bool placeHierarchy(std::span<const HierarchyRow> rows, std::span<const HierarchyWrite> writes,
+                    std::span<HierarchyPose> poses);
+
 // Caller-owned paths start with the moving object and the proposed parent
 // respectively. Slots identify live authoring rows for this call only. A
 // resolved world frame terminates inheritance but not ancestry validation.
-using PackedFrame = std::array<double, 12>;
 struct ParentFrame {
     uint32_t slot, absolute;
     PackedFrame local;

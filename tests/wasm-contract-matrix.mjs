@@ -142,6 +142,55 @@ export async function wasmContractMatrix() {
     } finally {api.exports.frame_wasm_free(p);}
   });
 
+  await check('Group and promotion local frames round-trip through the shared pose span', async () => {
+    const core=await loadActualBrowserFrameWasmCore();
+    const a={id:'A',parent:'P',x:.25},b={id:'B',parent:'P',x:42.25},p={id:'P',parent:null,x:2**54};
+    const rows=[b,a,p];
+    for(const row of rows)row.type='group';
+    const lookup=(id,field)=>field==='slot'?rows.findIndex(r=>r.id===id):rows.find(r=>r.id===id);
+    const matrix=(x,scale=1)=>[scale,0,0,0,1,0,0,0,1,x,0,0];
+    const read=r=>({basis:r.basis??0,local:matrix(r.x,r.scale)});
+    const edit=(op,ids)=>core.editHierarchy(op,ids,lookup,id=>rows.filter(n=>n.parent===id),read);
+    const group=edit(2,['A','B']);
+    assert.deepEqual(group.map(w=>[w.node?.id??null,...w.local]),[
+      [null,...matrix(42.25)],['B',...matrix(0)],['A',...matrix(-42)]
+    ]);
+    b.scale=0;
+    assert.equal(edit(2,['A','B']),null);
+    b.scale=.5;
+    b.x=Number.MAX_VALUE;
+    assert.equal(edit(2,['B']),null);
+    b.scale=1;
+    b.x=42.25;
+    assert.equal(core.editHierarchy(2,['A','B'],lookup,null,r=>({
+      basis:r===b?2:0,local:matrix(r.x)
+    })),null,'Missing authored frame of a resolved anchor');
+    p.x=15;
+    const resolved=core.editHierarchy(2,['A','B'],lookup,null,(r,anchor)=>({
+      basis:r===b?2:0,local:matrix(r===b?22:r.x),authored:anchor?matrix(5):null
+    }));
+    assert.deepEqual(resolved.map(w=>w.local[9]),[5,2,-4.75]);
+    p.x=2**54;
+    a.parent='B';
+    a.x=-42;
+    const promote=edit(1,['B']);
+    assert.equal(promote[1].node,a);
+    assert.equal(promote[1].parent,p);
+    assert.deepEqual([...promote[1].local],matrix(.25));
+    a.x=Infinity;
+    assert.equal(edit(1,['B']),null);
+    a.x=2;
+    b.scale=Number.MAX_VALUE;
+    assert.equal(edit(1,['B']),null);
+    b.scale=1;
+    a.basis=4;
+    assert.equal(edit(1,['B']),null);
+    const apply=api.exports.frame_wasm_place_hierarchy_v1,end=api.memory.buffer.byteLength;
+    for(const [ptr,n,writes] of [[0,2,2],[end-392,2,2],[end-440,0,1],[end-440,2,0],
+      [end-440,2,4],[end-440,0xffffffff,2],[end-439,2,2],[end-8,0x40000000,2]])
+      assert.equal(apply(ptr,n,writes),0);
+  });
+
   await check('Portable ungroup selection and caller-owned WASM bounds', async () => {
     const core = await loadActualBrowserFrameWasmCore();
     const rows = [

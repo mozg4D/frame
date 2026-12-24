@@ -587,3 +587,102 @@ export async function historyFifo(page){
   console.log('PASS browser API and window history in one FIFO, intermediate focus and restored ID');
   return states;
 }
+
+// Compare world positions as well as authored locals. A rounded world frame
+// can hide a displaced child until the common parent returns to the origin.
+export async function hierarchyPrecision(host,call,metres=false){
+  let checks=0;
+  for(const ungroup of [false,true])for(const far of [0,2**54]){
+    const names=new Map(),x=42.25;
+    const hash=name=>name==null?null:names.get(name);
+    const create=async(name,parent)=>names.set(name,(await call('scene.create',{
+      type:'group',name,...parent&&{parent:hash(parent)}
+    })).hash);
+    const position=(name,value)=>call('transform.set',{ids:[hash(name)],coordinates:'world',channel:'position',axis:0,value});
+    const history=action=>call('edit.history',{action});
+    const result=ungroup?'A':'Group';
+    const check=async(phase,changed,p,focus)=>{
+      const step=[host,ungroup?'ungroup':'group',far,phase].join(' ');
+      const state=await call('scene.inspect');
+      const root=['P',null,p],b=['B','P',x,p+x];
+      const rows=ungroup
+        ?changed?[['A','P',.25,p+.25],root]:[b,['A','B',-42,p+.25],root]
+        :changed?[['Group','P',x,p+x],['B','Group',0,p+x],['A','Group',-42,p+.25],root]
+          :[b,['A','P',.25,p+.25],root];
+      const a=state.objects.find(o=>o.hash===hash('A'));
+      // The desktop composes metre translations before converting to mm.
+      // Bound only the cancellation residue at 0.25 mm by the local operands.
+      if(metres)for(const [matrix,index] of [[a.matrix,9],[a.worldMatrix,12]]){
+        const expected=rows.find(r=>r[0]==='A')[index===9?2:3];
+        if(expected!==.25)continue;
+        assert.ok(Math.abs(matrix[index]-expected)<=4*Number.EPSILON*x,
+          step+(index===9?' local':' world')+' X '+matrix[index]+' should be 0.25');
+        rows.find(r=>r[0]==='A')[index===9?2:3]=matrix[index];
+      }
+      assertDocument(host,step,state,rows,[focus],hash);
+      assert.equal(state.selection.primary,hash(focus),step+' primary');
+      checks++;
+    };
+    await call('scene.new');
+    await create('P');
+    await create('A','P');
+    await create('B','P');
+    await position('A',.25);
+    await position('B',x);
+    if(far)await position('P',far);
+    if(ungroup)await call('scene.update',{id:hash('A'),parent:hash('B')});
+    await call('scene.select',{ids:[hash('P')]});
+    await check('before',false,far,'P');
+    if(ungroup)await call('scene.ungroup',{ids:[hash('B')]});
+    else names.set('Group',(await call('scene.group',{ids:[hash('A'),hash('B')]})).hash);
+    await check('edit',true,far,result);
+    await history('undo');
+    await check('Undo',false,far,'P');
+    await history('redo');
+    await check('Redo',true,far,result);
+    if(!far)continue;
+    await position('P',0);
+    await check('return to origin',true,0,'P');
+    await history('undo');
+    await check('Undo return',true,far,'P');
+    await history('undo');
+    await check('Undo hierarchy again',false,far,'P');
+    await history('redo');
+    await check('Redo hierarchy again',true,far,'P');
+    await history('redo');
+    await check('Redo return',true,0,'P');
+  }
+  // This translation is representable, but smaller than the tolerance used
+  // for comparing display poses. It must survive publication and replay.
+  await call('scene.new');
+  const ids=new Map(),offset=2**-42,x=1+offset,hash=n=>n==null?null:ids.get(n);
+  for(const name of ['A','B']){
+    const {hash:id}=await call('scene.create',{type:'group',name});
+    ids.set(name,id);
+    await call('transform.set',{ids:[id],coordinates:'world',channel:'position',axis:0,value:name==='A'?1:x});
+  }
+  const tiny=async(step,wrapped,selected)=>{
+    const state=await call('scene.inspect');
+    const a=state.objects.find(o=>o.hash===hash('A'));
+    const local=wrapped?-offset:1;
+    if(metres&&wrapped)assert.ok(Math.abs(a.matrix[9]-local)<=4*Number.EPSILON*x,step+' local A');
+    else assert.equal(a.matrix[9],local,step+' local A');
+    const rows=wrapped?[['Group',null,x],['B','Group',0,x],['A','Group',a.matrix[9],1]]:
+      [['B',null,x],['A',null,1]];
+    assertDocument(host,step,state,rows,selected,hash);
+    assert.equal(state.selection.primary,hash(selected[0]),step+' primary');
+    checks++;
+  };
+  await tiny('small difference',false,['B']);
+  const group=await call('scene.group',{ids:[hash('A'),hash('B')]});
+  ids.set('Group',group.hash);
+  await tiny('retain small local',true,['Group']);
+  await call('edit.history',{action:'undo'});
+  await tiny('Undo small local',false,['B']);
+  await call('edit.history',{action:'redo'});
+  await tiny('Redo small local',true,['Group']);
+  await call('scene.ungroup',{});
+  await tiny('promote small local',false,['B','A']);
+  console.log('PASS',host,checks,'hierarchy precision states, local position and return to origin');
+  return checks;
+}

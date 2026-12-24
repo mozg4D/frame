@@ -235,11 +235,19 @@ def public_rows(scan, sources, registry):
         locate(sources, WEB, 'globalThis.frameWasm.moveRows(', 'ex.frame_wasm_move_rows_v1('),
         'Splice whole branches in authoring order. Hosts preserve world frames, focus and one Undo.',
         'U2.2', 'shared')
+    for name in ('scene.group', 'scene.ungroup'):
+        add(name, 'portable group frame placement', locate(sources, 'editor/ungroup.cpp', 'bool placeHierarchy(') +
+            locate(sources, 'scene/scene_hierarchy.cpp', 'editor::placeHierarchy(') +
+            locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_place_hierarchy_v1(') +
+            locate(sources, WEB, 'FrameWasmCore.editHierarchy(', 'ex.frame_wasm_place_hierarchy_v1(', 'function installParentFrame('),
+            'Resolve group and child frames before changing parents. Cancel common ancestors. Each host still records its own inverse.',
+            'U2.2', 'shared')
     for name in ('scene.create', 'scene.group', 'scene.ungroup'):
         add(name, 'portable group hierarchy edits', locate(sources, 'editor/ungroup.cpp', 'uint32_t editHierarchy(') +
             locate(sources, 'scene/scene_hierarchy.cpp', 'editor::editHierarchy(') +
             locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'editHierarchy(static_cast<HierarchyOp>') +
-            locate(sources, WEB, 'globalThis.frameWasm.editHierarchy(', 'ex.frame_wasm_edit_hierarchy_v1('),
+            locate(sources, WEB, 'globalThis.frameWasm.editHierarchy(' if name == 'scene.create' else
+                   'FrameWasmCore.editHierarchy(', 'ex.frame_wasm_edit_hierarchy_v1('),
             'Write group placement, parent links and selection in authored order. Host journals remain separate.',
             'U2.2', 'shared')
     for name in ('scene.ungroup', 'scene.group', 'api.batch', 'scene.create', 'scene.update', 'scene.select', 'transform.set', 'edit.history', 'scene.inspect'):

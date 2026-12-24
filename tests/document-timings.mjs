@@ -8,8 +8,9 @@ import {counterReader,desktopHost,digest,driver,output,webHost,withBuilds} from 
 
 const nested=process.argv.includes('--nested');
 const history=process.argv.includes('--history');
-assert.ok(!nested||!history,'Choose one fixture per measurement');
-const warmup=nested||history?5:2, samples=nested||history?40:10;
+const precision=process.argv.includes('--precision');
+assert.ok([nested,history,precision].filter(Boolean).length<=1,'Choose one fixture per measurement');
+const warmup=nested||history||precision?5:2, samples=nested||history||precision?40:10;
 const ms=x=>Number(x.toFixed(4));
 const bytes=x=>Buffer.byteLength(JSON.stringify(x??null));
 function stats(raw) {
@@ -136,14 +137,58 @@ async function replayHistory(call,verify){
   return {durations,sizes,fixture};
 }
 
+// Measure a wrap and its inverse under a large translation. Retain the
+// previous builds' rounded coordinates in the report for comparison.
+async function replayPrecision(call,verify,metres){
+  await call('scene.new');
+  const create=async(name,parent)=>(await call('scene.create',{type:'group',name,...parent&&{parent}})).hash;
+  const p=await create('P'),a=await create('A',p),b=await create('B',p);
+  const far=2**54;
+  for(const [id,value] of [[a,.25],[b,42.25],[p,far]])
+    await call('transform.set',{ids:[id],coordinates:'world',channel:'position',axis:0,value});
+  const durations={},sizes={};
+  async function time(name,args){
+    const start=performance.now();
+    const result=await call(name,args);
+    durations[name]=ms(performance.now()-start);
+    sizes[name]={request:bytes([name,args]),reply:bytes(result)};
+    return call('scene.inspect');
+  }
+  const grouped=await time('scene.group',{ids:[a,b]});
+  const wrap=grouped.objects.find(o=>![a,b,p].includes(o.hash));
+  assert.equal(grouped.objects.length,4);
+  assert.equal(wrap.parent,p);
+  assert.deepEqual(grouped.selection.objects,[wrap.hash]);
+  // The original desktop supports only the selection form.
+  const lifted=await time('scene.ungroup',{});
+  assert.equal(lifted.objects.length,3);
+  const locals=(state,parent)=>[a,b].map(id=>{
+    const o=state.objects.find(r=>r.hash===id);
+    assert.equal(o.parent,parent);
+    assert.ok(Number.isFinite(o.matrix[9]));
+    return o.matrix[9];
+  });
+  const fixture={camera:digest(JSON.stringify(grouped.view.camera)),far,
+    anchor:wrap.matrix[9],adopted:locals(grouped,wrap.hash),promoted:locals(lifted,p)};
+  if(verify){
+    assert.equal(fixture.anchor,42.25);
+    assert.deepEqual(fixture.adopted,[-42,0]);
+    if(metres)assert.ok(Math.abs(fixture.promoted[0]-.25)<=4*Number.EPSILON*42.25);
+    else assert.equal(fixture.promoted[0],.25);
+    assert.equal(fixture.promoted[1],42.25);
+  }
+  return {durations,sizes,fixture};
+}
+
 async function measure(build,backend,counters) {
   const host=await (backend==='web'?webHost:desktopHost)(build.dir);
   try {
     assert.equal((await host.call('diagnostics.frame')).coreSourceId,build.coreSourceId);
-    const run=history?()=>replayHistory(host.call,build.label==='current'):
+    const run=precision?()=>replayPrecision(host.call,build.label==='current',backend==='desktop'):
+      history?()=>replayHistory(host.call,build.label==='current'):
       nested?await prepareNested(host.call,backend==='web'||build.label!=='original'):()=>replay(host.call);
     const {fixture,durations:coldMs}=await run();
-    if(!nested && !history && build.label==='current'){
+    if(!nested && !history && !precision && build.label==='current'){
       assert.deepEqual(fixture.before,['B','A','P']);
       assert.deepEqual(fixture.after,['Group','B','A','P']);
       assert.ok(fixture.returnedHash && fixture.helpers);
@@ -193,7 +238,7 @@ await withBuilds(async builds=>{
       }
     }
     const report={machine,source,warmup,samples,builds:builds.map(({dir,...b})=>b),runs,review};
-    writeFileSync(join(output,history?'document-history.json':nested?'document-nested.json':'document-timings.json'),JSON.stringify(report,null,2)+'\n');
-    console.log('PASS',history?'live selection on Undo and Redo':nested?'nested group inspection':'ordered reparent and group replay','timing signals for review',review.length);
+    writeFileSync(join(output,precision?'document-precision.json':history?'document-history.json':nested?'document-nested.json':'document-timings.json'),JSON.stringify(report,null,2)+'\n');
+    console.log('PASS',precision?'wrap and promote at a distant origin':history?'live selection on Undo and Redo':nested?'nested group inspection':'ordered reparent and group replay','timing signals for review',review.length);
   }finally{counters.close();}
 });

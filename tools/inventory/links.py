@@ -88,6 +88,10 @@ def link_report(registry, sources, desktop, wasm_dir):
     if (symbol not in pc or 'ungroup.cpp' not in objects or
             abi not in functions or abi not in exports or abi not in refs or symbol + '(' not in wasm):
         raise ValueError('Missing portable ungroup link evidence')
+    placement = 'frame::editor::placeHierarchy'
+    place_abi = 'frame_wasm_place_hierarchy_v1'
+    if placement not in pc or place_abi not in functions or place_abi not in exports or place_abi not in refs:
+        raise ValueError('Missing group placement link evidence')
     move = 'frame::editor::moveRows'
     drop = 'frame_wasm_move_rows_v1'
     if move not in pc or drop not in functions or drop not in exports or drop not in refs:
@@ -130,6 +134,7 @@ def link_report(registry, sources, desktop, wasm_dir):
                    inspection=dict(desktop=inspection, wasmExport=inspect_abi, wasmStandalone=inspection in web),
                    position=dict(desktop=position[0], writeStandalone=position[1] in pc, wasmExports=position_abi),
                    browserDrop=dict(desktop=move, wasmExport=drop, wasmStandalone=move in web),
+                   hierarchyPlacement=dict(desktop=placement, wasmExport=place_abi, wasmStandalone=placement in web),
                    ungroup=dict(desktop=symbol, wasmExport=abi, wasmStandalone=symbol in web),
                    mappedPE=digest(image), mappedText=exe_text, shippedText=shipping_text,
                    sameCode=exe_text == shipping_text, sameWasm=True, libraries=targets,
