@@ -113,7 +113,7 @@ bool SceneStore::reorderEntityRelativeTo(EntityId id, EntityId targetSibling, bo
     const Guid128 eGuid = guids_[slot];
     const Guid128 oldPGuid = oldParent.isValid() ? guids_[handles_.toDense(oldParent)] : Guid128{};
     const Guid128 newPGuid = targetParent.isValid() ? guids_[handles_.toDense(targetParent)] : Guid128{};
-    const Mat4d beforeLocal = localTransforms_[slot];
+    const auto beforeLocal = localTransforms_[slot];
     const i32 movedBeforeOrder = siblingOrders_[slot];
     const bool wasCustom = hasCustomSiblingOrder_;
 
@@ -354,7 +354,7 @@ bool SceneStore::moveBrowserRows(std::span<const EntityId> roots, EntityId targe
         const auto id = entity(i), before = parentOf(id), after = entity(rows[i].parent);
         if (before == after) continue;
         const auto slot = slots[i];
-        Mat4d local{};
+        SceneFrame local{};
         if (!prepareParentFrame(slot, after.isValid() ? handles_.toDense(after) : kInvalidU32, local)) return false;
         hist.ops.push_back(HistoryReparentOp{guid(id), guid(before), guid(after), localTransforms_[slot], local});
     }
@@ -434,7 +434,7 @@ bool SceneStore::reparentOrReorderRootsWithUndo(std::span<const EntityId> rootId
             const Guid128 eGuid    = guids_[ms];
             const Guid128 oldPGuid = oldP.isValid() ? guids_[handles_.toDense(oldP)] : Guid128{};
             const Guid128 newPGuid = newParent.isValid() ? guids_[handles_.toDense(newParent)] : Guid128{};
-            const Mat4d beforeLocal = localTransforms_[ms];
+            const auto beforeLocal = localTransforms_[ms];
             if (reparentEntity(m, newParent, true, false)) {
                 hist.ops.push_back(HistoryReparentOp{eGuid, oldPGuid, newPGuid, beforeLocal, localTransforms_[handles_.toDense(m)]});
             }
@@ -704,7 +704,6 @@ void SceneStore::restoreCompactMeshBatch(std::span<const CompactMeshDeleteRecord
     siblingOrders_.reserve(newCap);
     guidMap_.reserve(guidMap_.size() + addCount);
 
-    const Mat4d idMat = Mat4d::identity();
     bool restoredAny = false;
     for (const auto& rec : records) {
         if (rec.guid.isValid() && guidMap_.contains(rec.guid)) continue;
@@ -712,20 +711,14 @@ void SceneStore::restoreCompactMeshBatch(std::span<const CompactMeshDeleteRecord
         const EntityId id = handles_.allocate(slot);
         const Guid128 guid = rec.guid.isValid() ? rec.guid : allocateFreshGuid();
 
-        Mat4d local = idMat;
-        local.m[0]  = rec.local12[0];  local.m[1]  = rec.local12[1];  local.m[2]  = rec.local12[2];  local.m[3]  = 0.0;
-        local.m[4]  = rec.local12[3];  local.m[5]  = rec.local12[4];  local.m[6]  = rec.local12[5];  local.m[7]  = 0.0;
-        local.m[8]  = rec.local12[6];  local.m[9]  = rec.local12[7];  local.m[10] = rec.local12[8];  local.m[11] = 0.0;
-        local.m[12] = rec.local12[9];  local.m[13] = rec.local12[10]; local.m[14] = rec.local12[11]; local.m[15] = 1.0;
-
         entityIds_.push_back(id);
         guids_.push_back(guid);
         kinds_.push_back(EntityKind::Mesh);
         parentSlots_.push_back(kInvalidU32);
         depths_.push_back(0u);
-        localTransforms_.push_back(local);
-        localPivots_.push_back(idMat);
-        worldTransforms_.push_back(local);
+        localTransforms_.push_back(rec.local);
+        localPivots_.emplace_back();
+        worldTransforms_.push_back(rec.local);
         localSpheres_.push_back(rec.localSphere);
         meshIndices_.push_back(rec.meshIndex);
         materialIds_.push_back(rec.materialId);
@@ -759,7 +752,7 @@ void SceneStore::restoreCompactMeshBatch(std::span<const CompactMeshDeleteRecord
     }
 }
 
-bool SceneStore::prepareParentFrame(u32 slot, u32 newParentSlot, Mat4d& afterLocal) const {
+bool SceneStore::prepareParentFrame(u32 slot, u32 newParentSlot, SceneFrame& afterLocal) const {
     // Read the live authoring paths even before hierarchy evaluation. No
     // scene-sized copy or rank scan is needed for direct parent assignment.
     std::vector<editor::ParentFrame> path;
@@ -768,9 +761,8 @@ bool SceneStore::prepareParentFrame(u32 slot, u32 newParentSlot, Mat4d& afterLoc
         while (at != kInvalidU32) {
             if (at >= count() || path.size() - start >= count()) return false;
             const bool cut = !owner && kinds_[at] == EntityKind::Cloner;
-            const Mat4d frame = cut ? Mat4d::identity() : localTransforms_[at];
             auto& row = path.emplace_back(editor::ParentFrame{at, cut ? 1u : 0u, {}});
-            if (!editor::packLocal(frame, row.local)) return false;
+            row.local = cut ? SceneFrame{}.packedMm() : localTransforms_[at].packedMm();
             owner = false;
             at = parentSlots_[at];
         }
@@ -783,16 +775,16 @@ bool SceneStore::prepareParentFrame(u32 slot, u32 newParentSlot, Mat4d& afterLoc
     editor::ParentChange change{};
     if (editor::changeParent(rows.first(split), rows.subspan(split), change) != editor::ParentResult::Changed)
         return false;
-    afterLocal = editor::unpackLocal(change.local);
+    afterLocal = localTransforms_[slot].updatedMm(change.local);
     return true;
 }
 
-void SceneStore::installParentFrame(u32 slot, u32 newParentSlot, const Mat4d& afterLocal) {
+void SceneStore::installParentFrame(u32 slot, u32 newParentSlot, const SceneFrame& afterLocal) {
     const bool attached = newParentSlot != kInvalidU32 && kinds_[newParentSlot] != EntityKind::Cloner;
     parentSlots_[slot]     = newParentSlot;
     localTransforms_[slot] = afterLocal;
     worldTransforms_[slot] = attached
-                                 ? Mat4d::mulAffine(computeLiveWorldTransform(newParentSlot), afterLocal)
+                                 ? SceneFrame::compose(liveWorldFrame(newParentSlot), afterLocal)
                                  : afterLocal;
     depthOrderDirty_      = true;
     allTransformsDirty_   = true;
@@ -817,9 +809,9 @@ bool SceneStore::reparentEntity(EntityId id, EntityId newParent, bool preserveWo
     const Guid128 entityGuid    = guids_[slot];
     const Guid128 oldParentGuid = (oldParentSlot != kInvalidU32) ? guids_[oldParentSlot] : Guid128{};
     const Guid128 newParentGuid = (newParentSlot != kInvalidU32) ? guids_[newParentSlot] : Guid128{};
-    const Mat4d   beforeLocal   = localTransforms_[slot];
+    const auto   beforeLocal   = localTransforms_[slot];
 
-    Mat4d afterLocal = beforeLocal;
+    auto afterLocal = beforeLocal;
     if (preserveWorldFrame && !prepareParentFrame(slot, newParentSlot, afterLocal)) return false;
     installParentFrame(slot, newParentSlot, afterLocal);
 
@@ -903,7 +895,7 @@ u32 SceneStore::applyHierarchy(editor::HierarchyOp op, std::span<const EntityId>
         for (u32 i = 0; i < slots.size(); ++i) {
             const u32 s = slots[i];
             if (kinds_[s] == EntityKind::Cloner) poses[i].basis = editor::HierarchyBasis::Cloner;
-            if (!editor::packLocal(localTransforms_[s], poses[i].local)) return 0;
+            poses[i].local = localTransforms_[s].packedMm();
         }
         if (!editor::placeHierarchy(rows, writes, poses)) return 0;
     }
@@ -978,7 +970,7 @@ u32 SceneStore::applyHierarchy(editor::HierarchyOp op, std::span<const EntityId>
         desc.name = name;
         desc.parent = entity(writes.front().parent);
         desc.siblingOrder = groupOrder;
-        if (anchor != kInvalidU32) desc.local = editor::unpackLocal(poses.back().local);
+        if (anchor != kInvalidU32) desc.local = localTransforms_[anchor].updatedMm(poses.back().local);
         created = createEntity(desc);
         if (recordUndo) hist.ops.push_back(HistoryEntityCreateOp{snapshotEntity(created)});
     }
@@ -997,8 +989,8 @@ u32 SceneStore::applyHierarchy(editor::HierarchyOp op, std::span<const EntityId>
         const u32 s = slot(w.node);
         const EntityId old = parentOf(entityIds_[s]);
         const EntityId parent = w.parent == newGroup ? created : entity(w.parent);
-        const Mat4d local = localTransforms_[s];
-        const auto next = editor::unpackLocal(poses[w.node].local);
+        const auto local = localTransforms_[s];
+        const auto next = local.updatedMm(poses[w.node].local);
         if (w.parent == newGroup) {
             installParentFrame(s, handles_.toDense(parent), next);
         } else {
@@ -1202,16 +1194,10 @@ bool SceneStore::deleteEntitiesWithUndo(std::span<const EntityId> ids, bool dele
     const bool auxMapsEmpty = morphTags_.empty() && physicsTags_.empty() && curvatureTags_.empty() &&
                               quadPatchTags_.empty() && materialTags_.empty() && opaqueObjectParams_.empty() &&
                               extrudeDefaultPivotSet_.empty();
-    static constexpr f64 kExactIdentity[16] = {
-        1.0, 0.0, 0.0, 0.0,
-        0.0, 1.0, 0.0, 0.0,
-        0.0, 0.0, 1.0, 0.0,
-        0.0, 0.0, 0.0, 1.0
-    };
     auto isCompactPlainMesh = [&](u32 slot, EntityId id) -> bool {
         if (kinds_[slot] != EntityKind::Mesh || parentSlots_[slot] < n || !names_[slot].empty()) return false;
         if (!childSlotsOf(slot).empty()) return false;
-        if (std::memcmp(localPivots_[slot].m, kExactIdentity, sizeof(kExactIdentity)) != 0) return false;
+        if (localPivots_[slot] != SceneFrame{}) return false;
         if (auxMapsEmpty) return true;
         return !morphTags_.contains(id.raw) && !physicsTags_.contains(id.raw) &&
                !curvatureTags_.contains(id.raw) && !quadPatchTags_.contains(id.raw) &&
@@ -1253,8 +1239,8 @@ bool SceneStore::deleteEntitiesWithUndo(std::span<const EntityId> ids, bool dele
                 const u32 pSlot = parentSlots_[ownerSlot];
                 const bool parentInherits = (pSlot < n && !seenSlot[pSlot] && kinds_[pSlot] != EntityKind::Cloner);
                 const Mat4d frozenLocal = parentInherits
-                    ? Mat4d::mulAffine(Mat4d::inverseAffine(worldTransforms_[pSlot]), worldTransforms_[ownerSlot])
-                    : worldTransforms_[ownerSlot];
+                    ? Mat4d::mulAffine(Mat4d::inverseAffine(worldTransforms_[pSlot].metres()), worldTransforms_[ownerSlot].metres())
+                    : worldTransforms_[ownerSlot].metres();
                 setLocalTransform(ownerId, frozenLocal);
             }
         }
@@ -1318,12 +1304,12 @@ bool SceneStore::deleteEntitiesWithUndo(std::span<const EntityId> ids, bool dele
             const u32 ownerSlot = handles_.toDense(ownerId);
             if (ownerSlot >= n || seenSlot[ownerSlot] || frozenSlot[ownerSlot]) continue;
             frozenSlot[ownerSlot] = 1u;
-            const Mat4d beforeLocal = localTransforms_[ownerSlot];
+            const auto beforeLocal = localTransforms_[ownerSlot];
             const u32 pSlot = parentSlots_[ownerSlot];
             const bool parentInherits = (pSlot < n && kinds_[pSlot] != EntityKind::Cloner);
             const Mat4d frozenLocal = parentInherits
-                ? Mat4d::mulAffine(Mat4d::inverseAffine(worldTransforms_[pSlot]), worldTransforms_[ownerSlot])
-                : worldTransforms_[ownerSlot];
+                ? Mat4d::mulAffine(Mat4d::inverseAffine(worldTransforms_[pSlot].metres()), worldTransforms_[ownerSlot].metres())
+                : worldTransforms_[ownerSlot].metres();
             TransformDeltaEntry::Item item{};
             item.id          = ownerId;
             item.guid        = guids_[ownerSlot];
@@ -1345,11 +1331,7 @@ bool SceneStore::deleteEntitiesWithUndo(std::span<const EntityId> ids, bool dele
         if (isCompactPlainMesh(slot, id)) {
             CompactMeshDeleteRecord rec{};
             rec.guid = guids_[slot];
-            const Mat4d& lm = localTransforms_[slot];
-            rec.local12[0]  = lm.m[0];  rec.local12[1]  = lm.m[1];  rec.local12[2]  = lm.m[2];
-            rec.local12[3]  = lm.m[4];  rec.local12[4]  = lm.m[5];  rec.local12[5]  = lm.m[6];
-            rec.local12[6]  = lm.m[8];  rec.local12[7]  = lm.m[9];  rec.local12[8]  = lm.m[10];
-            rec.local12[9]  = lm.m[12]; rec.local12[10] = lm.m[13]; rec.local12[11] = lm.m[14];
+            rec.local = localTransforms_[slot];
             rec.localSphere  = localSpheres_[slot];
             rec.meshIndex    = meshIndices_[slot];
             rec.materialId   = materialIds_[slot];
@@ -1365,7 +1347,7 @@ bool SceneStore::deleteEntitiesWithUndo(std::span<const EntityId> ids, bool dele
         EntitySnapshot snap = snapshotEntity(id);
         snap.flags &= static_cast<u8>(~(kEntitySelected | kEntityHovered));
         std::vector<Guid128> detached;
-        std::vector<Mat4d> detachedLocals;
+        std::vector<SceneFrame> detachedLocals;
         for (u32 childSlot : childSlotsOf(slot)) {
             if (!seenSlot[childSlot]) {
                 detached.push_back(guids_[childSlot]);
@@ -1599,13 +1581,13 @@ bool SceneStore::rescaleSelectedOrScene(f64 factor, bool recordUndo) {
 
     for (EntityId id : targets) {
         const u32 slot = handles_.toDense(id);
-        const Mat4d beforeLocal = localTransforms_[slot];
-        const Mat4d beforeWorld = worldTransforms_[slot];
+        const auto beforeLocal = localTransforms_[slot];
+        const auto beforeWorld = worldTransforms_[slot].millimetres();
         Mat4d afterWorld = beforeWorld;
 
         if (hasSelection) {
             // Scale about each selected root's world pivot
-            const Vec3d pivotW = Mat4d::mulAffine(beforeWorld, localPivots_[slot]).translationVec();
+            const Vec3d pivotW = Mat4d::mulAffine(beforeWorld, localPivots_[slot].millimetres()).translationVec();
             const Mat4d deltaW = Mat4d::mulAffine(Mat4d::translation(pivotW),
                                                   Mat4d::mulAffine(sMat, Mat4d::translation(-pivotW)));
             afterWorld = Mat4d::mulAffine(deltaW, beforeWorld);
@@ -1616,11 +1598,12 @@ bool SceneStore::rescaleSelectedOrScene(f64 factor, bool recordUndo) {
 
         const u32 pSlot = parentSlots_[slot];
         const Mat4d afterLocal = (pSlot != kInvalidU32 && kinds_[pSlot] != EntityKind::Cloner)
-                                     ? Mat4d::mulAffine(Mat4d::inverseAffine(worldTransforms_[pSlot]), afterWorld)
+                                     ? Mat4d::mulAffine(Mat4d::inverseAffine(worldTransforms_[pSlot].millimetres()), afterWorld)
                                      : afterWorld;
 
-        setLocalTransform(id, afterLocal);
-        delta.items.push_back({id, beforeLocal, afterLocal, localPivots_[slot], localPivots_[slot], false, guids_[slot]});
+        const auto frame = SceneFrame::fromMm(afterLocal);
+        setLocalTransform(id, frame);
+        delta.items.push_back({id, beforeLocal, frame, localPivots_[slot], localPivots_[slot], false, guids_[slot]});
     }
 
     if (recordUndo && !delta.items.empty()) {
@@ -1699,8 +1682,8 @@ bool SceneStore::autoPivotSelected(bool recordUndo,
             if (!isAlive(nid) || ownersWithOcc.contains(nid.raw) || consumedBySelectedGen(nid)) continue;
             const u32 ns = handles_.toDense(nid);
             const Mat4d dispW = applySym
-                                    ? Mat4d::mulAffine(activeSymOcc_.sourceToOcc, worldTransforms_[ns])
-                                    : worldTransforms_[ns];
+                                    ? Mat4d::mulAffine(activeSymOcc_.sourceToOcc, worldTransforms_[ns].metres())
+                                    : worldTransforms_[ns].metres();
             const u32 mi = meshIndices_[ns];
             if (mi < meshes.size() && !meshes[mi].positions.empty()) {
                 const Aabb3f& b = meshes[mi].bounds;
@@ -1758,16 +1741,17 @@ bool SceneStore::autoPivotSelected(bool recordUndo,
 
     for (EntityId id : roots) {
         const u32 slot = handles_.toDense(id);
-        const Mat4d beforePivot = localPivots_[slot];
+        const auto beforePivot = localPivots_[slot].metres();
         Mat4d afterPivot = beforePivot;
-        const Vec3d chosenLocal = Mat4d::inverseAffine(worldTransforms_[slot]).transformPoint(best);
+        const Vec3d chosenLocal = Mat4d::inverseAffine(worldTransforms_[slot].metres()).transformPoint(best);
         afterPivot.m[12] = chosenLocal.x;
         afterPivot.m[13] = chosenLocal.y;
         afterPivot.m[14] = chosenLocal.z;
         if (mat4dAlmostEqual(beforePivot, afterPivot)) continue;
 
+        const auto prior = localPivots_[slot];
         setLocalPivot(id, afterPivot);
-        delta.items.push_back({id, localTransforms_[slot], localTransforms_[slot], beforePivot, afterPivot, true, guids_[slot]});
+        delta.items.push_back({id, localTransforms_[slot], localTransforms_[slot], prior, afterPivot, true, guids_[slot]});
     }
 
     if (!delta.items.empty() && recordUndo) {
@@ -2093,7 +2077,7 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
         if (!occs.empty()) {
             const EntityId genParent = parentOf(genId);
             const u32 gpSlot = genParent.isValid() ? handles_.toDense(genParent) : kInvalidU32;
-            const Mat4d invParentW = (gpSlot != kInvalidU32) ? Mat4d::inverseAffine(worldTransforms_[gpSlot]) : Mat4d::identity();
+            const Mat4d invParentW = (gpSlot != kInvalidU32) ? Mat4d::inverseAffine(worldTransforms_[gpSlot].metres()) : Mat4d::identity();
             const std::string baseName = names_[gSlot].empty() ? "Stock" : names_[gSlot];
             HistoryEntry hist{};
             hist.label = "Make Editable";
@@ -2109,7 +2093,7 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
                 gd.flags  = kEntityVisible | kEntityEnabled;
                 containerParent = createEntity(gd);
                 worldTransforms_[handles_.toDense(containerParent)] = worldTransforms_[gSlot];
-                invContainerW = Mat4d::inverseAffine(worldTransforms_[gSlot]);
+                invContainerW = Mat4d::inverseAffine(worldTransforms_[gSlot].metres());
                 baked.push_back(containerParent);
                 if (recordUndo) hist.ops.push_back(HistoryEntityCreateOp{snapshotEntity(containerParent)});
             }
@@ -2186,7 +2170,7 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
     const u32 gpSlot = genParent.isValid() ? handles_.toDense(genParent) : kInvalidU32;
     const bool gpIsCloner = (gpSlot != kInvalidU32 && kinds_[gpSlot] == EntityKind::Cloner);
     const Mat4d invParentW = (gpSlot != kInvalidU32 && !gpIsCloner)
-                                 ? Mat4d::inverseAffine(worldTransforms_[gpSlot])
+                                 ? Mat4d::inverseAffine(worldTransforms_[gpSlot].metres())
                                  : Mat4d::identity();
     const std::string baseName = names_[gSlot].empty() ? "Baked" : names_[gSlot];
 
@@ -2209,8 +2193,8 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
                     }
 
                     const u32 srcSlot = handles_.toDense(src);
-                    const Mat4d genWorld = worldTransforms_[gSlot];
-                    const Mat4d srcPivotInv = Mat4d::inverseAffine(localPivots_[srcSlot]);
+                    const Mat4d genWorld = worldTransforms_[gSlot].metres();
+                    const Mat4d srcPivotInv = Mat4d::inverseAffine(localPivots_[srcSlot].metres());
                     const Mat4d clonedRootWorld = Mat4d::mulAffine(genWorld, srcPivotInv);
                     const Mat4d clonedRootLocal = Mat4d::mulAffine(invParentW, clonedRootWorld);
                     const u32 ownMat = effectiveMaterialId(genId);
@@ -2284,7 +2268,7 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
     // In-place conversion of Cloner / Symmetry into Group (matches PWA bakeCloner, 1 Undo).
     struct SourceMeta {
         std::string name;
-        Mat4d pivot = Mat4d::identity();
+        SceneFrame pivot{};
         std::vector<MaterialFaceTag> matTags;
     };
     std::vector<SourceMeta> srcMeta;
@@ -2315,7 +2299,7 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
 
     const EntitySnapshot before = snapshotEntity(genId);
     const Guid128 targetGuid = guids_[gSlot];
-    const Mat4d genWorld = worldTransforms_[gSlot];
+    const Mat4d genWorld = worldTransforms_[gSlot].metres();
     const Mat4d invGenW = Mat4d::inverseAffine(genWorld);
 
     HistoryEntry hist{};

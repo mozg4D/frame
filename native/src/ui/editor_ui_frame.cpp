@@ -144,7 +144,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         for (EntityId rid : scene.selectedRootsCached()) {
             if (!scene.isAlive(rid)) continue;
             const u32 sl = scene.toDense(rid);
-            editSessionBeforeRoots_.push_back({rid, scene.localTransforms()[sl], scene.localPivots()[sl]});
+            editSessionBeforeRoots_.push_back({rid, scene.localFrames()[sl], scene.pivotFrames()[sl]});
         }
         editSessionBeforeAttr_.clear();
         if (fid != kTlCurFrame && fid != kTlTotalFrames && fid != kSoftSelRadius &&
@@ -247,9 +247,9 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     item.guid         = scene.guids()[slot];
                     item.affectsPivot = editSessionAffectsPivot_;
                     item.beforeLocal  = rs.beforeLocal;
-                    item.afterLocal   = scene.localTransforms()[slot];
+                    item.afterLocal   = scene.localFrames()[slot];
                     item.beforePivot  = rs.beforePivot;
-                    item.afterPivot   = scene.localPivots()[slot];
+                    item.afterPivot   = scene.pivotFrames()[slot];
                     entry.items.push_back(item);
                 }
                 if (!entry.items.empty()) scene.commitTransformDelta(std::move(entry));
@@ -356,7 +356,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         for (EntityId rid : scene.selectedRootsCached()) {
             if (!scene.isAlive(rid)) continue;
             const u32 sl = scene.toDense(rid);
-            scrubBeforeRoots_.push_back({rid, scene.localTransforms()[sl], scene.localPivots()[sl]});
+            scrubBeforeRoots_.push_back({rid, scene.localFrames()[sl], scene.pivotFrames()[sl]});
         }
         scrubBeforeAttr_.clear();
         if (fid != kTlCurFrame && fid != kTlTotalFrames && fid != kSoftSelRadius &&
@@ -365,8 +365,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
         }
         if (scrubEntity_.isValid() && scene.isAlive(scrubEntity_)) {
             const u32 sl = scene.toDense(scrubEntity_);
-            scrubBeforeLocal_ = scene.localTransforms()[sl];
-            scrubBeforePivot_ = scene.localPivots()[sl];
+            scrubBeforeLocal_ = scene.localFrames()[sl];
+            scrubBeforePivot_ = scene.pivotFrames()[sl];
         }
         if (isMaterialField(fid) && activeMaterial_ < scene.materials().size()) {
             scrubBeforeMat_ = scene.materials()[activeMaterial_];
@@ -1259,9 +1259,9 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         item.guid         = scene.guids()[slot];
                         item.affectsPivot = scrubAffectsPivot_;
                         item.beforeLocal  = rs.beforeLocal;
-                        item.afterLocal   = scene.localTransforms()[slot];
+                        item.afterLocal   = scene.localFrames()[slot];
                         item.beforePivot  = rs.beforePivot;
-                        item.afterPivot   = scene.localPivots()[slot];
+                        item.afterPivot   = scene.pivotFrames()[slot];
                         entry.items.push_back(item);
                     }
                     if (!entry.items.empty()) scene.commitTransformDelta(std::move(entry));
@@ -1273,9 +1273,9 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     item.guid         = scene.guids()[slot];
                     item.affectsPivot = scrubAffectsPivot_;
                     item.beforeLocal  = scrubBeforeLocal_;
-                    item.afterLocal   = scene.localTransforms()[slot];
+                    item.afterLocal   = scene.localFrames()[slot];
                     item.beforePivot  = scrubBeforePivot_;
-                    item.afterPivot   = scene.localPivots()[slot];
+                    item.afterPivot   = scene.pivotFrames()[slot];
                     entry.items.push_back(item);
                     scene.commitTransformDelta(std::move(entry));
                 } else if (!scrubBeforeAttr_.empty()) {

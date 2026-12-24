@@ -14,9 +14,9 @@ export function browserInput(page){
   };
   return {
     click:(object,modifier)=>row(object).click({modifiers:modifier==='shift'?['Shift']:modifier?['Control']:[]}),
-    async number(cancel=false){
+    async number(cancel=false,value=42.25){
       const field=page.locator('#px');
-      await field.fill(cancel?'99':'42.25');
+      await field.fill(cancel?'99':String(value));
       await field.press(cancel?'Escape':'Enter');
     },
     async drag(from,to){
@@ -143,6 +143,56 @@ export async function documentInput(host,call,input){
   return checks;
 }
 
+// Use the actual numeric controls for both writes after setup. A successful
+// Redo must reach 12, and a one-bit edit must block it on either host.
+export async function numericPositionRedo(host,call,input){
+  let checks=0;
+  for(const [initial,next,parent] of [[.25,.25,42.25],[-2.39,-2.39,-.43],
+      [-1.9600000000000002,-1.9600000000000004],[-1.9600000000000004,-1.9600000000000002]]){
+    await call('scene.new');
+    const create=async name=>(await call('scene.create',{type:'group',name})).hash;
+    const a=await create('A');
+    const set=(id,value)=>call('transform.set',{ids:[id],channel:'position',axis:0,coordinates:'world',value});
+    await set(a,initial);
+    if(parent!=null){
+      const b=await create('B');
+      await set(b,parent);
+      await call('scene.update',{id:a,parent:b});
+      await call('scene.ungroup',{ids:[b]});
+    }
+    const base=parent==null?2:6;
+    const check=async(label,x,undo,redo)=>{
+      const start=performance.now();
+      for(;;){
+        const state=await call('scene.inspect');
+        const h=await call('edit.history',{action:'status'});
+        try{
+          assertDocument(host,label,state,[['A',null,x]],['A'],n=>n==null?null:a);
+          assert.equal(state.selection.primary,a);
+          assert.deepEqual([h.undoDepth,h.redoDepth],[undo,redo],host+' '+label);
+          ++checks;
+          return;
+        }catch(error){
+          if(performance.now()-start>3000)throw error;
+          await delay(30);
+        }
+      }
+    };
+    await check('before typing',initial,base,0);
+    await input.number(false,12);
+    await check('typed 12',12,base+1,0);
+    await input.key('undo');
+    await check('keyboard Undo',initial,base,1);
+    await input.number(false,next);
+    const repeat=initial===next;
+    await check('typed '+next,next,base+Number(!repeat),Number(repeat));
+    await input.key('redo');
+    await check('keyboard Redo',repeat?12:next,base+1,0);
+  }
+  console.log('PASS',host,checks,'numeric field and keyboard Redo states');
+  return checks;
+}
+
 if(isMainModule(import.meta.url)){
   const session=await launch({headless:true});
   const {page}=session;
@@ -154,5 +204,6 @@ if(isMainModule(import.meta.url)){
     console.log('PWA',gpu);
     const call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]);
     await documentInput('PWA',call,browserInput(page));
+    await numericPositionRedo('PWA',call,browserInput(page));
   }finally{await session.close();}
 }

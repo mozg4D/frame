@@ -421,8 +421,8 @@ private:
         Guid128  guid{};
         Mat4d    parentWorldInv = Mat4d::identity();
         Mat4d    beforeWorld    = Mat4d::identity();
-        Mat4d    beforeLocal    = Mat4d::identity();
-        Mat4d    beforePivot    = Mat4d::identity();
+        SceneFrame beforeLocal{};
+        SceneFrame beforePivot{};
     };
 
     std::array<f64, 3> computeReflectionSigns(Vec3d pivotWorld, const Mat4d& basis, const ViewportCamera& cam) const;

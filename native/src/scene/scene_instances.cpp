@@ -44,7 +44,7 @@ void SceneStore::collectSubtreeMeshes(EntityId root,
             occ.ownerId              = ownerOverride.isValid() ? ownerOverride : root;
             occ.sourceId             = root;
             occ.symmetrySourceId     = fromSymmetry ? root : EntityId::invalid();
-            occ.world                = Mat4d::mulAffine(transformPrefix, worldTransforms_[slot]);
+            occ.world                = Mat4d::mulAffine(transformPrefix, worldTransforms_[slot].metres());
             occ.sourceToOccurrence   = fromSymmetry ? transformPrefix : Mat4d::identity();
             occ.meshIndex            = meshIndices_[slot];
             occ.materialId           = effectiveMaterialId(root);
@@ -146,7 +146,7 @@ void SceneStore::expandGenerator(EntityId genId, std::vector<EvaluatedOccurrence
     if ((!ignoreRootVisibility && (flags_[gSlot] & kEntityVisible) == 0) || (flags_[gSlot] & kEntityEnabled) == 0) return;
 
     const EntityKind k = kinds_[gSlot];
-    const Mat4d& genWorld = worldTransforms_[gSlot];
+    const Mat4d& genWorld = worldTransforms_[gSlot].metres();
     const u8 ownerFlags   = flags_[gSlot];
 
     // Frame contract (index.html refreshMaterialOwners):
@@ -200,7 +200,7 @@ void SceneStore::expandGenerator(EntityId genId, std::vector<EvaluatedOccurrence
         const EntityId src = findByGuid(ip->sourceGuid);
         if (!src.isValid() || src == genId || isAncestorOf(src, genId)) return;
         const u32 sSlot = handles_.toDense(src);
-        const Mat4d srcPivotW = Mat4d::mulAffine(worldTransforms_[sSlot], localPivots_[sSlot]);
+        const Mat4d srcPivotW = Mat4d::mulAffine(worldTransforms_[sSlot].metres(), localPivots_[sSlot].metres());
         const Mat4d prefix    = Mat4d::mulAffine(genWorld, Mat4d::inverseAffine(srcPivotW));
         const size_t beforeCount = outOccurrences.size();
         // Frame contract (AGENTS.md): Referenced root visibility is independent of Instance visibility;
@@ -326,7 +326,7 @@ void SceneStore::expandGenerator(EntityId genId, std::vector<EvaluatedOccurrence
                     path.fail("Object Cloner failed to sample spline path");
                     return;
                 }
-                Mat4d toGen = Mat4d::mulAffine(invGenW, worldTransforms_[tSlot]);
+                Mat4d toGen = Mat4d::mulAffine(invGenW, worldTransforms_[tSlot].metres());
                 for (int j = 12; j < 15; ++j) toGen.m[j] *= 1000.0;
                 const char* err = nullptr;
                 if (!pathPlan.reset(cp->splineStep * 1000.0, cp->splineOffset * 1000.0, cp->splineAlignTangent, 0.001, &err)) {
@@ -358,7 +358,7 @@ void SceneStore::expandGenerator(EntityId genId, std::vector<EvaluatedOccurrence
                 struct TargetMeshRef { u32 meshIdx; Mat4d world; Mat4d toGen; };
                 std::vector<TargetMeshRef> targetRefs;
                 if (meshIndices_[tSlot] < surfMeshes.size() && surfMeshes[meshIndices_[tSlot]].indices.size() >= 3) {
-                    targetRefs.push_back({meshIndices_[tSlot], worldTransforms_[tSlot], Mat4d::mulAffine(invGenW, worldTransforms_[tSlot])});
+                    targetRefs.push_back({meshIndices_[tSlot], worldTransforms_[tSlot].metres(), Mat4d::mulAffine(invGenW, worldTransforms_[tSlot].metres())});
                 } else {
                     std::vector<EvaluatedOccurrence> tgtOccs;
                     collectSubtreeMeshes(targetId, Mat4d::identity(), targetId, flags_[tSlot], tgtOccs, &path, false, true);
@@ -599,7 +599,7 @@ void SceneStore::expandGenerator(EntityId genId, std::vector<EvaluatedOccurrence
         for (const u32 slot : kids) {
             if (!(flags_[slot] & kEntityEnabled)) continue;
             const size_t begin = leaves.size();
-            const Mat4d cancel = clonerFamilyPivotCancel(worldTransforms_[slot], localPivots_[slot]);
+            const Mat4d cancel = clonerFamilyPivotCancel(worldTransforms_[slot].metres(), localPivots_[slot].metres());
             collectSubtreeMeshes(entityIds_[slot], cancel, genId, ownerFlags,
                                  leaves, &path, false, true);
             if (!path.ok) return;
@@ -866,7 +866,7 @@ bool SceneStore::collectEvaluatedOccurrences(std::vector<EvaluatedOccurrence>& o
             EvaluatedOccurrence occ{};
             occ.ownerId     = entityIds_[i];
             occ.sourceId    = entityIds_[i];
-            occ.world       = worldTransforms_[i];
+            occ.world       = worldTransforms_[i].metres();
             occ.meshIndex   = meshIndices_[i];
             occ.materialId  = effectiveMaterialId(entityIds_[i]);
             occ.localSphere = localSpheres_[i];
@@ -894,7 +894,7 @@ void SceneStore::collectGpuLights(std::vector<GpuSceneLight>& outLights) const {
         // (and ancestor enable), NEVER on viewport visibility (hiding the 3D sun helper keeps light ON!).
         if (!isSlotEnabledEffective(slot)) continue;
 
-        const Mat4d& w = worldTransforms_[slot];
+        const Mat4d& w = worldTransforms_[slot].metres();
         GpuSceneLight gl{};
         if (lp.kind == LightKind::Directional) {
             // Frame contract: Infinite/Directional light emits along local +X, so direction TOWARD light (L) is -localX!
@@ -915,7 +915,7 @@ void SceneStore::collectGpuLights(std::vector<GpuSceneLight>& outLights) const {
 // =============================================================================
 
 void SceneStore::packGpuSlot(u32 slot, GpuInstanceData& dst) const {
-    const Mat4d& w = worldTransforms_[slot];
+    const Mat4d& w = worldTransforms_[slot].metres();
     dst.localToGpuOrigin = Float3x4::fromWorldCameraRelative(w, gpuOrigin_);
 
     const BoundingSphere4f ls = localSpheres_[slot];
@@ -1119,7 +1119,7 @@ bool SceneStore::syncGpuInstances(Vec3d cameraWorldPos,
             EvaluatedOccurrence occ{};
             occ.ownerId     = entityIds_[i];
             occ.sourceId    = entityIds_[i];
-            occ.world       = worldTransforms_[i];
+            occ.world       = worldTransforms_[i].metres();
             occ.meshIndex   = meshIndices_[i];
             occ.materialId  = effectiveMaterialId(entityIds_[i]);
             occ.localSphere = localSpheres_[i];

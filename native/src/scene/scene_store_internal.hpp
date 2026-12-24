@@ -80,8 +80,6 @@ bool materialsEqualExact(const MaterialRecord& a, const MaterialRecord& b);
 
 bool materialsMatchAppearance(const MaterialRecord& a, const MaterialRecord& b);
 
-bool mat4EqualBitwise(const Mat4d& a, const Mat4d& b);
-
 std::string remapGuidHexInText(std::string text,
                                const std::unordered_map<std::string, std::string>& hexMap);
 

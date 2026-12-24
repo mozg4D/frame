@@ -22,6 +22,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <unordered_set>
 
@@ -3407,30 +3408,31 @@ void SceneControlHost::notifySceneEvent(const SceneStore& scene,
         includedSlots.push_back(i);
     }
 
+    oss.precision(std::numeric_limits<f64>::max_digits10);
     auto emitMat12Mm = [&](const Mat4d& m) {
         oss << "[" << m.m[0] << "," << m.m[1] << "," << m.m[2] << ","
             << m.m[4] << "," << m.m[5] << "," << m.m[6] << ","
             << m.m[8] << "," << m.m[9] << "," << m.m[10] << ","
-            << (m.m[12] * 1000.0) << "," << (m.m[13] * 1000.0) << "," << (m.m[14] * 1000.0) << "]";
+            << m.m[12] << "," << m.m[13] << "," << m.m[14] << "]";
     };
     auto emitMat16Mm = [&](const Mat4d& m) {
         oss << "[" << m.m[0] << "," << m.m[1] << "," << m.m[2] << ",0,"
             << m.m[4] << "," << m.m[5] << "," << m.m[6] << ",0,"
             << m.m[8] << "," << m.m[9] << "," << m.m[10] << ",0,"
-            << (m.m[12] * 1000.0) << "," << (m.m[13] * 1000.0) << "," << (m.m[14] * 1000.0) << ",1]";
+            << m.m[12] << "," << m.m[13] << "," << m.m[14] << ",1]";
     };
 
     oss << "],\"poses\":{";
     for (size_t k = 0; k < includedSlots.size(); ++k) {
         if (k > 0u) oss << ",";
         const u32 i = includedSlots[k];
-        const Mat4d world = scene.computeLiveWorldTransform(i);
+        const Mat4d world = scene.liveWorldFrame(i).millimetres();
         const Vec3d wp = world.translationVec();
         oss << jsonEsc(scene.guids()[i].toHex()) << ":{\"pos\":["
-            << (wp.x * 1000.0) << "," << (wp.y * 1000.0) << "," << (wp.z * 1000.0) << "],\"matrix\":";
-        emitMat12Mm(scene.localTransforms()[i]);
+            << wp.x << "," << wp.y << "," << wp.z << "],\"matrix\":";
+        emitMat12Mm(scene.localFrames()[i].millimetres());
         oss << ",\"pivot\":";
-        emitMat12Mm(scene.localPivots()[i]);
+        emitMat12Mm(scene.pivotFrames()[i].millimetres());
         oss << ",\"worldMatrix\":";
         emitMat16Mm(world);
         oss << "}";

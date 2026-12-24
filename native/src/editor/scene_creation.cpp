@@ -10,9 +10,8 @@ namespace {
 
 // Match index.html splineCreationFrame() / splineCreationPivot() for Native ViewKind:
 // 0=Perspective (XZ + compensating pivot), 1=Top (XZ), 2=Front (YZ), 3=Right (XY).
-void splineCreationFrameAndPivot(u32 viewKindRaw, Mat4d& outLocal, Mat4d& outPivot) {
-    outLocal = Mat4d::identity();
-    outPivot = Mat4d::identity();
+void splineCreationFrameAndPivot(u32 viewKindRaw, SceneFrame& local, SceneFrame& pivot) {
+    Mat4d outLocal{}, outPivot{};
     if (viewKindRaw == 2u) {
         // Front (+X view, YZ plane): col0=(0,0,-1), col1=(0,1,0), col2=(1,0,0)
         outLocal.m[0] = 0.0; outLocal.m[2] = -1.0;
@@ -25,6 +24,8 @@ void splineCreationFrameAndPivot(u32 viewKindRaw, Mat4d& outLocal, Mat4d& outPiv
             outPivot = Mat4d::inverseAffine(outLocal);
         }
     }
+    local = outLocal;
+    pivot = outPivot;
 }
 
 // Explicit sources determine generator order. They are never a temporary
@@ -52,9 +53,9 @@ CommandResult wrapChildren(SceneStore& scene, const EntityCreateDesc& d, std::sp
         const auto oldParent = scene.parentSlots()[slot];
         const Guid128 oldGuid = oldParent != kInvalidU32 ? scene.guids()[oldParent] : Guid128{};
         const Guid128 guid = scene.guids()[slot];
-        const Mat4d local = scene.localTransforms()[slot];
+        const auto local = scene.localFrames()[slot];
         if (scene.reparentEntity(child, owner, true, false)) {
-            hist.ops.push_back(HistoryReparentOp{guid, oldGuid, parentGuid, local, scene.localTransforms()[scene.toDense(child)]});
+            hist.ops.push_back(HistoryReparentOp{guid, oldGuid, parentGuid, local, scene.localFrames()[scene.toDense(child)]});
         }
     }
     if (markCad) scene.markCadDirty();

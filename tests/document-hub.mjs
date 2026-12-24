@@ -10,9 +10,9 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {once} from 'node:events';
 import {ready} from '../tools/browser.mjs';
 import {repoRoot,option,decodeNativeEnvelope} from './native-test-harness.mjs';
-import {documentHierarchy,parentAssignment,absolutePosition,objectSelection,groupInspection,hierarchyReplay,hierarchyPrecision,historyReplies} from './document-hierarchy.mjs';
+import {documentHierarchy,parentAssignment,absolutePosition,objectSelection,groupInspection,hierarchyReplay,hierarchyPrecision,historyReplies,positionRedo,emptySelectionScope} from './document-hierarchy.mjs';
 import {instrumentShell,documentBrowser} from './ungroup-trace-web.mjs';
-import {documentInput,browserInput} from './document-input.mjs';
+import {documentInput,browserInput,numericPositionRedo} from './document-input.mjs';
 
 const trace=process.argv.includes('--trace-input');
 const isolated=process.argv.includes('--isolated');
@@ -118,7 +118,7 @@ try{
   const row=({name})=>[1205,{B:41,Gap:58,A:75,Group:41}[name]];
   const winInput={
     click:(object,modifier)=>act(modifier==='shift'?'shift':modifier?'ctrl':'click',...row(object)),
-    async number(cancel=false){await act('click',1258,814);await act(cancel?'cancel-number':'number');},
+    async number(cancel=false,value=42.25){await act('click',1258,814);await act(cancel?'cancel-number':'number',String(value));},
     drag:(from,to)=>act('drag',...row(from),...row(to)),
     release:()=>act('release',...row({name:'B'})),
     key:name=>act(name),
@@ -200,7 +200,7 @@ try{
       assert.deepEqual(api,[30,15,15,0]);
       (report.historySteps??={})[kind]={api};
     }
-    report.precision[kind]=await hierarchyPrecision((trace?'Trace ':'Hub ')+kind,call,kind==='native');
+    report.precision[kind]=await hierarchyPrecision((trace?'Trace ':'Hub ')+kind,call);
     const inputStart=trace?await counters():null;
     if(trace){
       const api=inputStart.slice(20).map((n,i)=>n-precisionStart[i+20]);
@@ -228,7 +228,10 @@ try{
       assert.deepEqual(observed,{unowned:0,moves:1,updates:1,transforms:1,parents:1,positions:1,forward:2,inverse:1});
       (report.gestures??={})[kind]=observed;
     }
+    (report.positionRedo??={})[kind]=await positionRedo((trace?'Trace ':'Hub ')+kind,call);
     (report.replies??={})[kind]=await historyReplies((trace?'Trace ':'Hub ')+kind,call);
+    (report.scope??={})[kind]=await emptySelectionScope((trace?'Trace ':'Hub ')+kind,call);
+    (report.numericRedo??={})[kind]=await numericPositionRedo(kind,call,kind==='native'?winInput:browserInput(page));
   }
   await mkdir(join(repoRoot,'tests/results/unified-core'),{recursive:true});
   await writeFile(join(repoRoot,trace?'native/build/trace/input.json':'tests/results/unified-core/document-hub.json'),JSON.stringify(report,null,2)+'\n');

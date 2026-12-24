@@ -3,6 +3,7 @@
 #include "core/job_system.hpp"
 #include "editor/position.hpp"
 #include "scene/cloner.hpp"
+#include "scene/scene_frame.hpp"
 #include "core/math.hpp"
 #include "core/slot_map.hpp"
 #include "core/types.hpp"
@@ -24,6 +25,7 @@
 #include <functional>
 #include <optional>
 #include <span>
+#include <ranges>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -315,8 +317,8 @@ struct EntityCreateDesc {
     Guid128     guid{}; // Optional explicit 128-bit HASH GUID (auto-generated if invalid/zero)
     EntityKind  kind        = EntityKind::Mesh;
     EntityId    parent      = EntityId::invalid();
-    Mat4d       local            = Mat4d::identity();
-    Mat4d       pivot            = Mat4d::identity();
+    SceneFrame local{};
+    SceneFrame pivot{};
     bool        hasExplicitPivot = false; // Authored K::pivot present (e.g. identity pivot on Extrude must not be auto-overwritten)
     u32         meshIndex   = kInvalidU32;
     u32         materialId  = kInvalidU32; // Optional index into SceneStore::materials()
@@ -353,8 +355,8 @@ struct EntitySnapshot {
     Guid128          parentGuid{};
     std::string      name;
     EntityKind       kind        = EntityKind::Mesh;
-    Mat4d            local       = Mat4d::identity();
-    Mat4d            pivot       = Mat4d::identity();
+    SceneFrame local{};
+    SceneFrame pivot{};
     u32              meshIndex   = kInvalidU32;
     u32              materialId  = kInvalidU32;
     BoundingSphere4f localSphere{};
@@ -417,12 +419,15 @@ struct EntitySnapshot {
 struct TransformDeltaEntry {
     struct Item {
         EntityId id;
-        Mat4d    beforeLocal  = Mat4d::identity();
-        Mat4d    afterLocal   = Mat4d::identity();
-        Mat4d    beforePivot  = Mat4d::identity();
-        Mat4d    afterPivot   = Mat4d::identity();
+        SceneFrame beforeLocal{};
+        SceneFrame afterLocal{};
+        SceneFrame beforePivot{};
+        SceneFrame afterPivot{};
         bool     affectsPivot = false;
         Guid128  guid{}; // Optional stable GUID fallback if entity was recreated via Undo
+        bool finite() const {
+            return beforeLocal.finite() && afterLocal.finite() && beforePivot.finite() && afterPivot.finite();
+        }
     };
     std::vector<Item> items;
     u64 approxBytes() const { return sizeof(TransformDeltaEntry) + items.capacity() * sizeof(Item); }
@@ -441,12 +446,16 @@ struct HistoryEntityDeleteOp {
     std::vector<Guid128> detachedChildren;
     // Saving only child GUIDs requires inverse(parentWorld)*world on Undo, which
     // loses authored Float64 bits (and shear fidelity after repeated replay).
-    std::vector<Mat4d>   detachedChildLocals;
+    std::vector<SceneFrame> detachedChildLocals;
 };
 
 struct HistoryPositionOp {
     Guid128 owner;
     editor::PositionChange change;
+    u64 beforeMetres = 0, afterMetres = 0;
+
+    static HistoryPositionOp capture(Guid128 owner, const SceneFrame& before, const SceneFrame& after);
+    bool apply(SceneFrame& frame, bool inverse) const;
 };
 
 // Ordered membership and primary focus are independent. Only one side of
@@ -467,8 +476,8 @@ struct HistoryReparentOp {
     Guid128 entityGuid{};
     Guid128 beforeParentGuid{};
     Guid128 afterParentGuid{};
-    Mat4d   beforeLocal = Mat4d::identity();
-    Mat4d   afterLocal  = Mat4d::identity();
+    SceneFrame beforeLocal{};
+    SceneFrame afterLocal{};
     // One exchange for an entire drop or group edit lives in HistoryRowsOp.
     // A standalone parent assignment owns its own exchange.
     std::optional<HistorySelection> selection{};
@@ -570,7 +579,7 @@ struct HistoryCustomOp {
 
 struct CompactMeshDeleteRecord {
     Guid128          guid{};
-    f64              local12[12]{}; // Column-major 3x4 affine columns (col0..col3 x/y/z)
+    SceneFrame       local{};
     BoundingSphere4f localSphere{};
     u32              meshIndex    = kInvalidU32;
     u32              materialId   = kInvalidU32;
@@ -653,8 +662,8 @@ public:
     u32 toDense(EntityId id) const { return handles_.toDense(id); }
 
     // Mutators (mark dirty bitsets & bump revisions)
-    void setLocalTransform(EntityId id, const Mat4d& local);
-    void setLocalPivot(EntityId id, const Mat4d& pivot);
+    void setLocalTransform(EntityId id, const SceneFrame& local);
+    void setLocalPivot(EntityId id, const SceneFrame& pivot);
     void setName(EntityId id, std::string name);
     void setColor(EntityId id, u32 rgba8);
     void setEntityMaterial(EntityId id, u32 materialId);
@@ -1083,7 +1092,8 @@ public:
     u64  historyEvictionRevision() const { return historyEvictionRevision_; }
 
     // Unified Chronological Undo/Redo (256 MiB RAM cap)
-    bool setObjectPosition(EntityId id, u32 axis, f64 value, bool objectSpace, bool recordUndo);
+    Mat4d objectFrameMm(u32 slot, bool objectSpace) const;
+    bool setObjectPositionMm(EntityId id, u32 axis, f64 value, bool objectSpace, bool recordUndo);
     void commitTransformDelta(TransformDeltaEntry&& entry);
     void commitHistory(HistoryEntry&& entry);
     void coalesceUndoEntriesSince(u32 startDepth, std::string label);
@@ -1112,8 +1122,10 @@ public:
     const std::vector<EntityId>&         entityIds() const { return entityIds_; }
     const std::vector<Guid128>&          guids() const { return guids_; }
     const std::vector<EntityKind>&       kinds() const { return kinds_; }
-    const std::vector<Mat4d>&            localTransforms() const { return localTransforms_; }
-    const std::vector<Mat4d>&            worldTransforms() const { return worldTransforms_; }
+    const std::vector<SceneFrame>& localFrames() const { return localTransforms_; }
+    auto localTransforms() const { return localTransforms_ | std::views::transform(&SceneFrame::metres); }
+    const std::vector<SceneFrame>& worldFrames() const { return worldTransforms_; }
+    auto worldTransforms() const { return worldTransforms_ | std::views::transform(&SceneFrame::metres); }
     const std::vector<BoundingSphere4f>& localSpheres() const { return localSpheres_; }
     const std::vector<u32>&              meshIndices() const { return meshIndices_; }
     const std::vector<u32>&              materialIds() const { return materialIds_; }
@@ -1123,7 +1135,8 @@ public:
     const std::vector<u8>&               matTypes() const { return matTypes_; }
     const std::vector<u32>&              parentSlots() const { return parentSlots_; }
     const std::vector<u32>&              depths() const { return depths_; }
-    const std::vector<Mat4d>&            localPivots() const { return localPivots_; }
+    const std::vector<SceneFrame>& pivotFrames() const { return localPivots_; }
+    auto localPivots() const { return localPivots_ | std::views::transform(&SceneFrame::metres); }
     const std::vector<u8>&               flags() const { return flags_; }
     const std::vector<std::string>&      names() const { return names_; }
 
@@ -1188,15 +1201,16 @@ public:
     u64   structureRevision() const { return structureRevision_; }
     u64   transformRevision() const { return transformRevision_; }
     bool  hasDirtyTransforms() const { return allTransformsDirty_ || !dirtyTransformList_.empty(); }
-    Mat4d computeLiveWorldTransform(u32 slot) const {
+    Mat4d computeLiveWorldTransform(u32 slot) const { return liveWorldFrame(slot).metres(); }
+    SceneFrame liveWorldFrame(u32 slot) const {
         if (slot >= localTransforms_.size()) return Mat4d::identity();
         if (!hasDirtyTransforms()) return worldTransforms_[slot];
-        Mat4d w = localTransforms_[slot];
+        auto w = localTransforms_[slot];
         u32 cur = parentSlots_[slot];
         u32 guard = 0;
         while (cur != kInvalidU32 && cur < localTransforms_.size() && guard++ < count()) {
             if (kinds_[cur] == EntityKind::Cloner) break;
-            w = Mat4d::mulAffine(localTransforms_[cur], w);
+            w = SceneFrame::compose(localTransforms_[cur], w);
             cur = parentSlots_[cur];
         }
         return w;
@@ -1277,9 +1291,9 @@ private:
     std::vector<EntityKind>       kinds_;
     std::vector<u32>              parentSlots_;
     std::vector<u32>              depths_;
-    std::vector<Mat4d>            localTransforms_;
-    std::vector<Mat4d>            localPivots_;
-    std::vector<Mat4d>            worldTransforms_;
+    std::vector<SceneFrame>       localTransforms_;
+    std::vector<SceneFrame>       localPivots_;
+    std::vector<SceneFrame>       worldTransforms_;
     std::vector<BoundingSphere4f> localSpheres_;
     std::vector<u32>              meshIndices_;
     std::vector<u32>              materialIds_;
@@ -1424,8 +1438,8 @@ private:
     // Conservative across Undo, Redo and deletion. All keys ever assigned
     // are multiples of this power of two, including restored snapshots.
     i32                              orderSpacing_          = 16;
-    bool prepareParentFrame(u32 slot, u32 parent, Mat4d& local) const;
-    void installParentFrame(u32 slot, u32 parent, const Mat4d& local);
+    bool prepareParentFrame(u32 slot, u32 parent, SceneFrame& local) const;
+    void installParentFrame(u32 slot, u32 parent, const SceneFrame& local);
     bool moveBrowserRows(std::span<const EntityId> roots, EntityId target, int zone);
     void noteSiblingOrder(i32 key) {
         if (key < firstSiblingOrder_) firstSiblingOrder_ = key;

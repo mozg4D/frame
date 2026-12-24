@@ -153,13 +153,11 @@ SelectionPlan orderSelection(std::span<SelectionRow> rows, bool toggle) {
 }
 
 Mat4d unpackLocal(const PackedFrame& value) {
-    Mat4d m{};
-    for (unsigned c = 0; c < 4; ++c) std::copy_n(value.data() + c * 3, 3, m.m + c * 4);
-    return m;
+    return Mat4d::unpackAffine(value.data());
 }
 
 bool packLocal(const Mat4d& m, PackedFrame& value) {
-    for (unsigned c = 0; c < 4; ++c) std::copy_n(m.m + c * 4, 3, value.data() + c * 3);
+    value = m.packedAffine();
     return std::all_of(value.begin(), value.end(), [](double x) { return std::isfinite(x); });
 }
 

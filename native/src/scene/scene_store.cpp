@@ -156,7 +156,7 @@ bool SceneClipboard::copySelected(const SceneStore& scene) {
         if (isRoot) {
             // Preserve world frame for top-level clipboard items so Paste works even if original parent is deleted!
             const u32 s = scene.toDense(id);
-            snap.local      = scene.worldTransforms()[s];
+            snap.local      = scene.worldFrames()[s];
             snap.parentGuid = Guid128{};
         }
         // Freeze canonical mesh geometry directly inside SceneClipboard (independent of scene & survives New/Open!)
@@ -278,7 +278,7 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo) 
     const bool uniteParentIsCloner = unitePasteTarget.isValid() &&
                                      scene.kinds()[scene.toDense(unitePasteTarget)] == EntityKind::Cloner;
     const Mat4d invUniteParentWorld = (unitePasteTarget.isValid() && !uniteParentIsCloner)
-                                          ? Mat4d::inverseAffine(scene.computeLiveWorldTransform(scene.toDense(unitePasteTarget)))
+                                          ? Mat4d::inverseAffine(scene.liveWorldFrame(scene.toDense(unitePasteTarget)).millimetres())
                                           : Mat4d::identity();
 
     std::vector<Guid128> beforeSelGuids;
@@ -406,7 +406,7 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo) 
         } else if (unitePasteParentGuid.isValid()) {
             copy.parentGuid = unitePasteParentGuid;
             if (!uniteParentIsCloner) {
-                copy.local = Mat4d::mulAffine(invUniteParentWorld, orig.local);
+                copy.local = SceneFrame::fromMm(Mat4d::mulAffine(invUniteParentWorld, orig.local.millimetres()));
             }
         }
         // Remap internal object references (Instance, Target, Surface Cloner, AuthorData) via object-only guidRemap
@@ -2039,14 +2039,14 @@ EntityId SceneStore::createEntity(const EntityCreateDesc& desc, Insert insert) {
 
     u32 parentSlot = kInvalidU32;
     u32 depth = 0;
-    Mat4d initWorld = desc.local;
+    auto initWorld = desc.local;
     if (desc.parent.isValid() && handles_.isAlive(desc.parent)) {
         parentSlot = handles_.toDense(desc.parent);
         depth      = depths_[parentSlot] + 1u;
         // Frame contract: direct children of a Cloner are input links whose authored world frames do not inherit Cloner transform!
         initWorld  = (kinds_[parentSlot] == EntityKind::Cloner)
                          ? desc.local
-                         : Mat4d::mulAffine(worldTransforms_[parentSlot], desc.local);
+                         : SceneFrame::compose(worldTransforms_[parentSlot], desc.local);
     }
 
     EntityKind resolvedKind = desc.kind;
@@ -2270,8 +2270,8 @@ void SceneStore::destroyEntity(EntityId id) {
                     const u32 pSlot = parentSlots_[ownerSlot];
                     const bool parentInherits = (pSlot != kInvalidU32 && kinds_[pSlot] != EntityKind::Cloner);
                     const Mat4d frozenLocal = parentInherits
-                        ? Mat4d::mulAffine(Mat4d::inverseAffine(worldTransforms_[pSlot]), worldTransforms_[ownerSlot])
-                        : worldTransforms_[ownerSlot];
+                        ? Mat4d::mulAffine(Mat4d::inverseAffine(worldTransforms_[pSlot].metres()), worldTransforms_[ownerSlot].metres())
+                        : worldTransforms_[ownerSlot].metres();
                     localTransforms_[ownerSlot] = frozenLocal;
                     if (!dirtyTransform_[ownerSlot]) {
                         dirtyTransform_[ownerSlot] = 1;
@@ -2442,8 +2442,8 @@ void SceneStore::destroyEntitiesBatch(std::span<const EntityId> ids) {
                 const u32 pSlot = parentSlots_[ownerSlot];
                 const bool parentInherits = (pSlot < n && !doomed[pSlot] && kinds_[pSlot] != EntityKind::Cloner);
                 const Mat4d frozenLocal = parentInherits
-                    ? Mat4d::mulAffine(Mat4d::inverseAffine(worldTransforms_[pSlot]), worldTransforms_[ownerSlot])
-                    : worldTransforms_[ownerSlot];
+                    ? Mat4d::mulAffine(Mat4d::inverseAffine(worldTransforms_[pSlot].metres()), worldTransforms_[ownerSlot].metres())
+                    : worldTransforms_[ownerSlot].metres();
                 localTransforms_[ownerSlot] = frozenLocal;
                 if (!dirtyTransform_[ownerSlot]) {
                     dirtyTransform_[ownerSlot] = 1u;
@@ -2730,7 +2730,21 @@ void SceneStore::markDirtySlot(u32 denseSlot) {
     }
 }
 
-void SceneStore::setLocalTransform(EntityId id, const Mat4d& local) {
+Mat4d SceneStore::objectFrameMm(u32 slot, bool objectSpace) const {
+    const auto pivot = localPivots_[slot].millimetres();
+    const auto parent = parentSlots_[slot];
+    if (!objectSpace || parent == kInvalidU32 || kinds_[parent] == EntityKind::Cloner)
+        return Mat4d::mulAffine(liveWorldFrame(slot).millimetres(), pivot);
+
+    // Remove the common origin before composition, as in placePosition.
+    auto basis = liveWorldFrame(parent).millimetres();
+    basis.m[12] = basis.m[13] = basis.m[14] = 0.;
+    const auto inverse = Mat4d::inverseAffine(Mat4d::polarDecomposeBasis(basis));
+    const auto local = Mat4d::mulAffine(localTransforms_[slot].millimetres(), pivot);
+    return Mat4d::mulAffine(Mat4d::mulAffine(inverse, basis), local);
+}
+
+void SceneStore::setLocalTransform(EntityId id, const SceneFrame& local) {
     const u32 slot = handles_.toDense(id);
     if (slot == kInvalidU32) return;
     localTransforms_[slot] = local;
@@ -2785,7 +2799,7 @@ void SceneStore::setLocalTransform(EntityId id, const Mat4d& local) {
     ++transformRevision_;
 }
 
-void SceneStore::setLocalPivot(EntityId id, const Mat4d& pivot) {
+void SceneStore::setLocalPivot(EntityId id, const SceneFrame& pivot) {
     const u32 slot = handles_.toDense(id);
     if (slot == kInvalidU32) return;
     localPivots_[slot] = pivot;

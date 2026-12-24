@@ -126,7 +126,7 @@ bool evalSceneControlFormula(std::string_view expr, const std::unordered_map<std
 }
 
 struct ProgramChangeLog {
-    std::unordered_map<Guid128, std::pair<Mat4d, Mat4d>, Guid128Hash> transforms;
+    std::unordered_map<Guid128, std::pair<SceneFrame, SceneFrame>, Guid128Hash> transforms;
     std::unordered_map<u32, std::pair<MaterialRecord, MaterialRecord>> materials;
     struct FieldDelta {
         Guid128         owner{};
@@ -145,7 +145,7 @@ struct ProgramChangeLog {
     };
     std::vector<TagDelta> tagOps;
 
-    void noteTransform(Guid128 g, const Mat4d& before, const Mat4d& after) {
+    void noteTransform(Guid128 g, const SceneFrame& before, const SceneFrame& after) {
         auto it = transforms.find(g);
         if (it == transforms.end()) transforms.emplace(g, std::make_pair(before, after));
         else it->second.second = after;
@@ -294,27 +294,25 @@ static bool applySceneControlPropertyImpl(SceneStore& self,
         return false;
     }
     if (p == "pos.x" || p == "pos.y" || p == "pos.z") {
-        const Mat4d before = self.localTransforms()[sl];
-        Mat4d m = before;
-        if (p == "pos.x") m.m[12] = v;
-        else if (p == "pos.y") m.m[13] = v;
-        else m.m[14] = v;
-        self.setLocalTransform(target, m);
-        if (log) log->noteTransform(tGuid, before, m);
+        const auto before = self.localFrames()[sl];
+        const unsigned axis = p == "pos.x" ? 0u : p == "pos.y" ? 1u : 2u;
+        const auto after = before.withComponents(Mat4d::translation({v, v, v}), 1u << axis, false);
+        self.setLocalTransform(target, after);
+        if (log) log->noteTransform(tGuid, before, after);
         return true;
     }
     if (p == "rot.x" || p == "rot.y" || p == "rot.z" || p == "scl.x" || p == "scl.y" || p == "scl.z") {
-        const Mat4d before = self.localTransforms()[sl];
-        const Vec3d t = before.translationVec();
-        Vec3d r = Mat4d::extractEulerXYZ(before);
-        Vec3d s = before.columnLengths();
+        const auto before = self.localFrames()[sl];
+        const auto mm = before.millimetres();
+        Vec3d r = Mat4d::extractEulerXYZ(mm);
+        Vec3d s = mm.columnLengths();
         if (p == "rot.x") r.x = v * (kPiD / 180.0);
         else if (p == "rot.y") r.y = v * (kPiD / 180.0);
         else if (p == "rot.z") r.z = v * (kPiD / 180.0);
         else if (p == "scl.x") s.x = std::max(v, 1e-4);
         else if (p == "scl.y") s.y = std::max(v, 1e-4);
         else s.z = std::max(v, 1e-4);
-        const Mat4d after = Mat4d::trs(t, r, s);
+        const auto after = before.withComponents(Mat4d::trs({}, r, s), 0, true);
         self.setLocalTransform(target, after);
         if (log) log->noteTransform(tGuid, before, after);
         return true;
@@ -462,7 +460,7 @@ u32 SceneStore::evaluateSceneControlProgramWithUndo(const SceneControlProgram& p
     if (!log.transforms.empty()) {
         TransformDeltaEntry tde{};
         for (const auto& [g, pair] : log.transforms) {
-            if (mat4dAlmostEqual(pair.first, pair.second)) continue;
+            if (pair.first == pair.second) continue;
             const EntityId eid = findByGuid(g);
             TransformDeltaEntry::Item item{};
             item.id           = eid;

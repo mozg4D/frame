@@ -185,9 +185,9 @@ void commandSchemaCoverage(CoverageChecks& c, JobSystem& jobs) {
         TransformDeltaEntry delta;
         delta.items.push_back({witness});
         delta.items[0].affectsPivot = true;
-        Mat4d* matrices[] = {&delta.items[0].beforeLocal, &delta.items[0].afterLocal,
+        SceneFrame* matrices[] = {&delta.items[0].beforeLocal, &delta.items[0].afterLocal,
                             &delta.items[0].beforePivot, &delta.items[0].afterPivot};
-        matrices[field]->m[12] = std::numeric_limits<f64>::quiet_NaN();
+        *matrices[field] = Mat4d::translation({std::numeric_limits<f64>::quiet_NaN(), 0., 0.});
         c.expect(!probe.dispatch("coverage.compound", {{"delta", delta}}).ok && handled == 0,
                  "compound transform rejects nonfinite matrix before invoking handler " + std::to_string(field));
     }
@@ -371,7 +371,7 @@ bool authoredEqual(const AuthoredState& a, const AuthoredState& b, std::string* 
         const auto& x = a.entities[i]; const auto& y = b.entities[i];
         if (x.guid != y.guid || x.parentGuid != y.parentGuid || x.name != y.name || x.kind != y.kind)
             return fail("entity identity/hierarchy/name/kind " + x.name);
-        if (!matrixEqual(x.local, y.local) || !matrixEqual(x.pivot, y.pivot)) return fail("affine/pivot " + x.name);
+        if (x.local != y.local || x.pivot != y.pivot) return fail("affine/pivot " + x.name);
         if ((x.flags & (kEntityVisible | kEntityEnabled)) != (y.flags & (kEntityVisible | kEntityEnabled)))
             return fail("visible/enabled " + x.name);
         if (x.materialId != y.materialId) return fail("material assignment " + x.name);
@@ -481,8 +481,8 @@ void affineHistoryCombinations(CoverageChecks& c, JobSystem& jobs) {
         const auto loadedChild = loaded.findByGuid(childGuid);
         if (c.expect(loadedChild.isValid(), label + ": HASH retains stable child identity")) {
             const auto src = scene.snapshotEntity(restoredChild), dst = loaded.snapshotEntity(loadedChild);
-            c.expect(src.parentGuid == dst.parentGuid && src.name == dst.name && matrixEqual(src.local, dst.local) &&
-                         matrixEqual(src.pivot, dst.pivot), label + ": HASH preserves parent/name/shear/reflection/pivot");
+            c.expect(src.parentGuid == dst.parentGuid && src.name == dst.name && src.local.packedMm() == dst.local.packedMm() &&
+                         src.pivot.packedMm() == dst.pivot.packedMm(), label + ": HASH preserves parent/name/shear/reflection/pivot");
             c.expect(dst.materialId < loaded.materials().size() && loaded.materials()[dst.materialId].uid == paint.uid,
                      label + ": HASH preserves assigned material identity");
             const auto meshId = loaded.meshIndices()[loaded.toDense(loadedChild)];

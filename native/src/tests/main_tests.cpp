@@ -253,6 +253,15 @@ static void testSoaScene500k(JobSystem& jobs) {
     const bool needFull2 = scene.syncGpuInstances({15.0, 12.0, 25.0}, jobs, gpuInst, dirty);
     CHECK(!needFull2 && dirty.empty(), "Orbit within Floating Origin sector uploads 0 bytes!");
 
+    // A short list of dirty roots covers the whole round-robin hierarchy.
+    for (u32 g = 0; g < groups.size(); ++g)
+        scene.setLocalTransform(groups[g], Mat4d::translation({g * 10., 0., 2.}));
+    CHECK(scene.evaluateHierarchy(jobs) == kCount, "All descendants of the 1000 roots evaluated");
+    CHECK(scene.worldFrames().back().packedMm()[11] == 500000., "Last child inherits the edited root");
+    CHECK(scene.syncGpuInstances({15., 12., 25.}, jobs, gpuInst, dirty), "Complete closure packs all instances");
+    CHECK(!scene.evaluateHierarchy(jobs) && !scene.syncGpuInstances({15., 12., 25.}, jobs, gpuInst, dirty)
+          && dirty.empty(), "No stale dirty slots after complete closure");
+
     // Sparse move + Delta Undo/Redo test
     const Mat4d oldLocal = scene.localTransforms()[1000];
     const Mat4d newLocal = Mat4d::translation({5.0, 8.0, 2.0});
@@ -17210,7 +17219,106 @@ static void testWave5Dx12AssetGcAndDeadBlasPruning(JobSystem& jobs,
 }
 #endif
 
+static void testPositionPrecision(JobSystem& jobs) {
+    // A and B share a possibly distant, rotated or sheared ancestor. The
+    // native Y input must survive a change of X, including history exchange.
+    for (int shape = 0; shape < 4; ++shape) for (bool distant : {false, true})
+    for (bool wrap : {false, true}) for (int offset = 0; offset < 3; ++offset)
+    for (double x : {.25, -13.5, -2.39}) for (bool edit : {false, true}) {
+        SceneStore doc;
+        EntityCreateDesc desc{};
+        desc.kind = EntityKind::Group;
+        Mat4d parent = Mat4d::translation({distant ? 0x1p54 : 0., 0., 0.});
+        if (shape == 1) { parent.m[5] = parent.m[10] = 0.; parent.m[6] = 1.; parent.m[9] = -1.; }
+        if (shape == 2) { parent.m[0] = parent.m[5] = 0.; parent.m[1] = 1.; parent.m[4] = -1.; }
+        if (shape == 3) parent.m[4] = .125;
+        desc.local = SceneFrame::fromMm(parent);
+        const auto p = doc.createEntity(desc);
+        desc.parent = p;
+        const double y = offset == 1 ? .00071 : 0., by = offset == 2 ? .00071 : 0.;
+        const double bx = x == -2.39 ? -.43 : 42.25;
+        desc.siblingOrder = 10;
+        desc.local = Mat4d::translation({x / 1000., y, 0.});
+        const auto a = doc.createEntity(desc);
+        desc.siblingOrder = 0;
+        desc.local = Mat4d::translation({bx / 1000., by, 0.});
+        const auto b = doc.createEntity(desc);
+        auto frame = [&](EntityId id) { return doc.localFrames()[doc.toDense(id)]; };
+        auto owner = b;
+        if (wrap) owner = doc.group(std::array{a,b}, "Wrap", true);
+        else CHECK(doc.reparentEntity(a, b, true, true), "Assign below the common ancestor");
+        CHECK(owner.isValid() && frame(a).millimetres().m[12] == x - bx &&
+              frame(a).metres().m[13] == y - by && frame(owner).metres().m[13] == by,
+              "Cancel the ancestor before changing units or multiplying frames");
+        CHECK(doc.ungroup(std::array{owner}, true) == 1 && doc.parentOf(a) == p &&
+              frame(a).millimetres().m[12] == x && frame(a).metres().m[13] == y,
+              "Promotion preserves the authored translation");
+        const auto lifted = frame(a);
+        CHECK(doc.undo() && doc.redo() && doc.parentOf(a) == p && frame(a) == lifted,
+              "Promotion replays the exact stored frame");
+        doc.setLocalTransform(p, Mat4d::identity());
+        CHECK(doc.setObjectPositionMm(a, 0, 12., false, true) && doc.undo() && frame(a) == lifted,
+              "Undo recovers the original local after returning to the origin");
+        const auto depth = doc.undoDepth();
+        const auto input = x + (edit ? 0x1p-42 : 0.);
+        CHECK(doc.setObjectPositionMm(a, 0, input, false, true) && doc.undoDepth() == depth + edit &&
+              doc.redoDepth() == unsigned(!edit) && doc.redo() == !edit &&
+              frame(a).millimetres().m[12] == (edit ? input : 12.) && frame(a).metres().m[13] == y &&
+              (!wrap || frame(b).metres().m[13] == by), "Only an actual position edit clears Redo");
+    }
+
+    // These two Float64 inputs have the same nearest metre coordinate.
+    const double first = -1.9600000000000002, second = -1.9600000000000004;
+    CHECK(first != second && first / 1000. == second / 1000., "Adjacent input witness");
+    SceneStore source;
+    EntityCreateDesc d{};
+    d.kind = EntityKind::Group;
+    auto m = Mat4d::translation({first, second, 0x1p-42});
+    m.m[0] = m.m[5] = 0.; m.m[1] = 1.; m.m[4] = -1.; m.m[8] = .125;
+    d.local = SceneFrame::fromMm(m);
+    d.pivot = SceneFrame::fromMm(Mat4d::translation({second, 0., first}));
+    const auto a = source.createEntity(d);
+    d.local = SceneFrame::fromMm(Mat4d::translation({0., 0x1p-42, 0.}));
+    d.pivot = Mat4d::identity();
+    d.parent = a;
+    const auto b = source.createEntity(d);
+    source.evaluateHierarchy(jobs);
+    std::vector<u8> bytes;
+    hash::HashDocument decoded;
+    hash::HashImportResult result;
+    std::vector<CanonicalMesh> meshes;
+    SceneStore loaded;
+    CHECK(hash::exportSceneToHash(source, {}, bytes) && hash::decodeHashBytes(bytes, decoded) &&
+          hash::importHashToScene(decoded, loaded, meshes, jobs, result), "Reopen authored affine coefficients in HASH");
+    if (loaded.count() != 2) { CHECK(false, "Both objects reopened"); return; }
+    for (const auto id : {a, b}) {
+        const auto s = source.toDense(id);
+        const auto restored = loaded.findByGuid(source.guids()[s]);
+        if (!restored.isValid()) { CHECK(false, "Loaded identity"); return; }
+        const auto t = loaded.toDense(restored);
+        CHECK(source.localFrames()[s] == loaded.localFrames()[t] &&
+              source.pivotFrames()[s] == loaded.pivotFrames()[t] &&
+              source.worldFrames()[s] == loaded.worldFrames()[t], "Exact local, pivot and world after HASH");
+    }
+    const auto root = loaded.findByGuid(source.guids()[source.toDense(a)]);
+    const auto slot = loaded.toDense(root);
+    const auto original = loaded.localFrames()[slot];
+    CHECK(loaded.setObjectPositionMm(root, 0, 12., false, true) && loaded.undo() &&
+          loaded.localFrames()[slot] == original && loaded.redo(), "Replay after loading a nonzero pivot");
+    const auto after = loaded.localFrames()[slot].millimetres();
+    CHECK(after.transformPoint(loaded.pivotFrames()[slot].millimetres().translationVec()).x == 12. &&
+          after.m[13] == second && after.m[14] == 0x1p-42 && after.m[8] == .125,
+          "Position a rotated pivot without disturbing the other axes or shear");
+    const double raw = .0123456789;
+    loaded.setLocalTransform(root, Mat4d::translation({raw, raw, 0.}));
+    CHECK(loaded.setObjectPositionMm(root, 0, first, false, true) &&
+          loaded.localTransforms()[slot].m[13] == raw && loaded.undo() &&
+          loaded.localTransforms()[slot].m[12] == raw && loaded.localTransforms()[slot].m[13] == raw,
+          "Native metre values that do not round trip through mm survive an edit and its inverse");
+}
+
 static void testPortableUngroup(JobSystem& jobs) {
+    testPositionPrecision(jobs);
     using namespace editor;
     {
         constexpr auto context = HierarchyRole::Context;
@@ -17283,7 +17391,7 @@ static void testPortableUngroup(JobSystem& jobs) {
         SceneStore doc;
         EntityCreateDesc desc{};
         desc.kind = EntityKind::Group;
-        desc.local.m[0] = 0;
+        desc.local = Mat4d::scale({0., 1., 1.});
         const auto a = doc.createEntity(desc);
         doc.selectSingle(a);
         CHECK(doc.createGroup({}, "Pending").isValid() && doc.undo(), "Set up pending Redo");
@@ -17372,12 +17480,12 @@ static void testPortableUngroup(JobSystem& jobs) {
         const auto other = doc.createGroup({}, "Other");
         const auto depth = doc.undoDepth();
         doc.selectSingle(owner);
-        CHECK(doc.setObjectPosition(owner, 0, 42.25, false, true) && doc.undoDepth() == depth + 1 &&
-              doc.setObjectPosition(owner, 0, 42.25, false, true) && doc.undoDepth() == depth + 1,
+        CHECK(doc.setObjectPositionMm(owner, 0, 42250., false, true) && doc.undoDepth() == depth + 1 &&
+              doc.setObjectPositionMm(owner, 0, 42250., false, true) && doc.undoDepth() == depth + 1,
               "One position entry for a repeated edit");
         doc.selectSingle(other);
         CHECK(doc.undo() && doc.selectedEntity() == other && doc.localTransforms()[doc.toDense(owner)].m[12] == 0. &&
-              doc.setObjectPosition(owner, 0, 0., false, true) && doc.redo() && doc.selectedEntity() == other &&
+              doc.setObjectPositionMm(owner, 0, 0., false, true) && doc.redo() && doc.selectedEntity() == other &&
               doc.localTransforms()[doc.toDense(owner)].m[12] == 42.25, "No-op preserves Redo and unrelated selection");
     }
     std::vector<HierarchyRow> rows = {
@@ -17681,8 +17789,9 @@ static void testReplayAdmission(JobSystem& jobs) {
         desc.name = "B";
         const auto b = doc.createEntity(desc);
         desc.name = "A";
-        desc.local = Mat4d::translation({.00025, .003, -.001});
-        desc.local.m[4] = .5;
+        auto sheared = Mat4d::translation({.00025, .003, -.001});
+        sheared.m[4] = .5;
+        desc.local = sheared;
         if (!forward) desc.parent = b;
         const auto a = doc.createEntity(desc);
         desc.parent = EntityId::invalid();
@@ -17715,7 +17824,7 @@ static void testReplayAdmission(JobSystem& jobs) {
         auto target = b;
         if (missing) {
             const auto before = snapshot();
-            const auto local = doc.localTransforms(), world = doc.worldTransforms();
+            const auto local = doc.localFrames(), world = doc.worldFrames();
             CHECK(!replay() && !replay(), "Reject missing GUID on every attempt");
             editor::CommandBus bus;
             editor::registerCoreSceneCommands(bus, doc);
@@ -17727,8 +17836,8 @@ static void testReplayAdmission(JobSystem& jobs) {
                   "Public replay distinguishes an incomplete entry from an empty stack");
             CHECK(before == snapshot(), "Preserve both stacks, replay action, revisions, rows, focus and leases");
             CHECK(doc.count() == local.size() &&
-                  std::memcmp(doc.localTransforms().data(), local.data(), local.size()*sizeof(Mat4d)) == 0 &&
-                  std::memcmp(doc.worldTransforms().data(), world.data(), world.size()*sizeof(Mat4d)) == 0,
+                  doc.localFrames() == local &&
+                  doc.worldFrames() == world,
                   "Failed replay does not touch authored or evaluated matrices");
             target = doc.restoreEntitySnapshot(saved);
         }
@@ -17746,7 +17855,7 @@ static void testReplayAdmission(JobSystem& jobs) {
         doc.clearHistory();
         CHECK(doc.beginAtomicBatch(3), "Begin transient group");
         const auto g = doc.group(std::array{a, b}, "Temporary", true);
-        CHECK(g.isValid() && doc.setObjectPosition(g, 0, .04225, false, true) &&
+        CHECK(g.isValid() && doc.setObjectPositionMm(g, 0, 42.25, false, true) &&
               doc.ungroup(std::array{g}, true) && doc.commitAtomicBatch(), "Create, move and consume one GUID");
         for (int pass = 0; pass < 2; ++pass) {
             CHECK(doc.undo() && doc.count() == 2 && !doc.parentOf(a).isValid(), "Transient inverse is valid");

@@ -594,7 +594,7 @@ bool FileInstanceManager::localizeFileInstance(SceneStore& scene,
         if (recordUndo) {
             const u32 cs = scene.toDense(ch);
             hist.ops.push_back(HistoryReparentOp{scene.guids()[cs], origSnap.guid, localGroupGuid,
-                                                 scene.localTransforms()[cs], scene.localTransforms()[cs]});
+                                                 scene.localFrames()[cs], scene.localFrames()[cs]});
         }
         scene.reparentEntity(ch, localGroup, false);
     }

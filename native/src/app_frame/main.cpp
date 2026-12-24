@@ -1549,8 +1549,8 @@ int main(int argc, char** argv) {
                 origDesc.guid        = scene.guids()[slot];
                 origDesc.kind        = scene.kinds()[slot];
                 origDesc.parent      = scene.parentOf(sel);
-                origDesc.local       = scene.localTransforms()[slot];
-                origDesc.pivot       = scene.localPivots()[slot];
+                origDesc.local       = scene.localFrames()[slot];
+                origDesc.pivot       = scene.pivotFrames()[slot];
                 origDesc.meshIndex   = mIdx;
                 origDesc.materialId  = scene.materialIds()[slot];
                 origDesc.localSphere = assets.spheres[mIdx];
@@ -2392,8 +2392,8 @@ int main(int argc, char** argv) {
         d.name               = scene.names()[slot] + "_Patch";
         d.kind               = EntityKind::SplinePatch;
         d.parent             = scene.parentOf(sel);
-        d.local              = scene.localTransforms()[slot];
-        d.pivot              = scene.localPivots()[slot];
+        d.local              = scene.localFrames()[slot];
+        d.pivot              = scene.pivotFrames()[slot];
         d.materialId         = scene.materialIds()[slot];
         d.colorRgba8         = scene.colors()[slot];
         d.splineData.cage    = std::move(cage);
@@ -3727,8 +3727,8 @@ int main(int argc, char** argv) {
                 item.guid        = scene.guids()[s];
                 item.beforeLocal = prevLocal;
                 item.afterLocal  = newLocal;
-                item.beforePivot = scene.localPivots()[s];
-                item.afterPivot  = scene.localPivots()[s];
+                item.beforePivot = scene.pivotFrames()[s];
+                item.afterPivot  = scene.pivotFrames()[s];
                 entry.items.push_back(item);
                 scene.commitTransformDelta(std::move(entry));
             }
@@ -4204,8 +4204,8 @@ int main(int argc, char** argv) {
                 origDesc.guid        = scene.guids()[slot];
                 origDesc.kind        = scene.kinds()[slot];
                 origDesc.parent      = scene.parentOf(target);
-                origDesc.local       = scene.localTransforms()[slot];
-                origDesc.pivot       = scene.localPivots()[slot];
+                origDesc.local       = scene.localFrames()[slot];
+                origDesc.pivot       = scene.pivotFrames()[slot];
                 origDesc.meshIndex   = mIdx;
                 origDesc.materialId  = scene.materialIds()[slot];
                 origDesc.localSphere = assets.spheres[mIdx];
@@ -6876,10 +6876,10 @@ int main(int argc, char** argv) {
                         item.id           = rid;
                         item.guid         = scene.guids()[sl];
                         item.affectsPivot = gizmo.pivotEdit();
-                        item.beforeLocal  = scene.localTransforms()[sl];
-                        item.beforePivot  = scene.localPivots()[sl];
+                        item.beforeLocal  = scene.localFrames()[sl];
+                        item.beforePivot  = scene.pivotFrames()[sl];
                         if (gizmo.pivotEdit()) {
-                            const Mat4d pivBeforeW = Mat4d::mulAffine(wBefore, item.beforePivot);
+                            const Mat4d pivBeforeW = Mat4d::mulAffine(wBefore, item.beforePivot.metres());
                             const Mat4d pivAfterW  = Mat4d::mulAffine(worldDelta, pivBeforeW);
                             const Mat4d nextPiv    = Mat4d::mulAffine(Mat4d::inverseAffine(wBefore), pivAfterW);
                             scene.setLocalPivot(rid, nextPiv);
@@ -9666,8 +9666,8 @@ int main(int argc, char** argv) {
                                 redoDesc.guid        = scene.guids()[slDr];
                                 redoDesc.name        = scene.names()[slDr];
                                 redoDesc.kind        = EntityKind::Spline;
-                                redoDesc.local       = scene.localTransforms()[slDr];
-                                redoDesc.pivot       = scene.localPivots()[slDr];
+                                redoDesc.local       = scene.localFrames()[slDr];
+                                redoDesc.pivot       = scene.pivotFrames()[slDr];
                                 redoDesc.colorRgba8  = scene.colors()[slDr];
                                 redoDesc.materialId  = scene.materialIds()[slDr];
                                 redoDesc.localSphere = scene.localSpheres()[slDr];
@@ -10546,7 +10546,7 @@ int main(int argc, char** argv) {
                                         d.local = of;
                                         d.pivot = Mat4d::identity();
                                     }
-                                    const Vec3d v0 = Mat4d::inverseAffine(d.local).transformPoint(hitW);
+                                    const Vec3d v0 = Mat4d::inverseAffine(d.local.metres()).transformPoint(hitW);
                                     d.splineData.cage.version = 4;
                                     d.splineData.cage.vertices.push_back({"v0", v0});
                                     d.localSphere = {static_cast<f32>(v0.x), static_cast<f32>(v0.y), static_cast<f32>(v0.z), 0.5f};
@@ -10595,8 +10595,8 @@ int main(int argc, char** argv) {
                                             redoDesc.guid        = scene.guids()[slDr];
                                             redoDesc.name        = scene.names()[slDr];
                                             redoDesc.kind        = EntityKind::Spline;
-                                            redoDesc.local       = scene.localTransforms()[slDr];
-                                            redoDesc.pivot       = scene.localPivots()[slDr];
+                                            redoDesc.local       = scene.localFrames()[slDr];
+                                            redoDesc.pivot       = scene.pivotFrames()[slDr];
                                             redoDesc.colorRgba8  = scene.colors()[slDr];
                                             redoDesc.materialId  = scene.materialIds()[slDr];
                                             redoDesc.localSphere = scene.localSpheres()[slDr];

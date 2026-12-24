@@ -1114,6 +1114,7 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
 
     if (op == "sceneSnapshot") {
         std::ostringstream oss;
+        oss.precision(std::numeric_limits<f64>::max_digits10);
         oss << "{\"ok\":true,\"count\":" << scene.count()
             << ",\"isolated\":" << (scene.isIsolated() ? "true" : "false")
             << ",\"shadingMode\":" << static_cast<u32>(scene.savedShadingMode())
@@ -1127,7 +1128,7 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
         const u32 lim = scene.count();
         for (u32 i = 0; i < lim; ++i) {
             if (i > 0) oss << ",";
-            const Vec3d wp = scene.worldTransforms()[i].translationVec();
+            const Vec3d wp = scene.worldFrames()[i].millimetres().translationVec();
             oss << "{\"id\":" << scene.entityIds()[i].raw
                 << ",\"guid\":" << jsonEscape(scene.guids()[i].toHex())
                 << ",\"name\":" << jsonEscape(scene.names()[i])
@@ -1135,7 +1136,7 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
                 << ",\"visible\":" << ((scene.flags()[i] & kEntityVisible) ? "true" : "false")
                 << ",\"enabled\":" << ((scene.flags()[i] & kEntityEnabled) ? "true" : "false")
                 << ",\"selected\":" << ((scene.flags()[i] & kEntitySelected) ? "true" : "false")
-                << ",\"pos\":[" << (wp.x * 1000.0) << "," << (wp.y * 1000.0) << "," << (wp.z * 1000.0) << "]}";
+                << ",\"pos\":[" << wp.x << "," << wp.y << "," << wp.z << "]}";
         }
         oss << "]}";
         return oss.str();
