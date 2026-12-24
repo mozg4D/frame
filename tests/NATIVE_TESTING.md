@@ -440,6 +440,16 @@ hardware and compares current flat rows to the PWA contract. Review the
 the same rule as the ungroup baseline. Resource counters cover the whole
 warm block including document setup and state checks.
 
+Run `node tests/document-timings.mjs --nested` to measure repeated
+`scene.inspect` calls after moving a chain of 96 groups to X 42.25 mm.
+Check all identities, parent links and world positions on every call. The
+PWA and current desktop must also return all direct inputs and all helper
+centers. Save the first read separately, warm up five times, then measure
+40 reads per launch. `tests/results/unified-core/document-nested.json`
+records request and reply sizes, process counters and samples. The counters
+include the assertions and serialization of the results during the 40 reads.
+The latency samples cover the public API round trip alone.
+
 ## Reports, known failures, and CI
 
 Each comprehensive run writes isolated logs and `report.json` below

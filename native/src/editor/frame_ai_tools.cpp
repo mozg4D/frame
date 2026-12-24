@@ -130,22 +130,22 @@ std::string describeEntity(const SceneStore& scene, const std::vector<CanonicalM
     const bool editable = (k == EntityKind::Mesh || k == EntityKind::Spline);
 
     auto cleanZero = [](f64 v) -> f64 { return (v == 0.0) ? 0.0 : v; };
-    auto emitPacked12 = [&](std::ostringstream& os, const Mat4d& m) {
-        os << "["
-           << cleanZero(m.m[0]) << "," << cleanZero(m.m[1]) << "," << cleanZero(m.m[2]) << ","
-           << cleanZero(m.m[4]) << "," << cleanZero(m.m[5]) << "," << cleanZero(m.m[6]) << ","
-           << cleanZero(m.m[8]) << "," << cleanZero(m.m[9]) << "," << cleanZero(m.m[10]) << ","
-           << cleanZero(m.m[12] * 1000.0) << "," << cleanZero(m.m[13] * 1000.0) << "," << cleanZero(m.m[14] * 1000.0)
-           << "]";
-    };
-    auto emitMat16 = [&](std::ostringstream& os, const Mat4d& m) {
-        os << "[";
-        for (int i = 0; i < 16; ++i) {
-            if (i > 0) os << ",";
-            const f64 v = (i >= 12 && i <= 14) ? (m.m[i] * 1000.0) : m.m[i];
-            os << cleanZero(v);
+    // Matrix and pivot rows contain many exact zeros and ones. Skip the
+    // floating-point formatter for those values, including negative zero.
+    // All other values still use the stream's round-trip precision.
+    auto emitFrame = [](std::ostringstream& os, const Mat4d& m, int rows) {
+        os.put('[');
+        for (int column = 0; column < 4; ++column) {
+            for (int row = 0; row < rows; ++row) {
+                if (column || row) os.put(',');
+                f64 v = m.m[column * 4 + row];
+                if (column == 3 && row < 3) v *= 1000.0;
+                if (v == 0.0) os.put('0');
+                else if (v == 1.0) os.put('1');
+                else os << v;
+            }
         }
-        os << "]";
+        os.put(']');
     };
 
     std::ostringstream oss;
@@ -428,9 +428,9 @@ std::string describeEntity(const SceneStore& scene, const std::vector<CanonicalM
 
     // Positions in these Float64 frames are expressed in millimetres.
     oss.precision(std::numeric_limits<f64>::max_digits10);
-    oss << ",\"matrix\":"; emitPacked12(oss, localM);
-    oss << ",\"pivot\":";  emitPacked12(oss, pivotM);
-    oss << ",\"worldMatrix\":"; emitMat16(oss, worldM);
+    oss << ",\"matrix\":"; emitFrame(oss, localM, 3);
+    oss << ",\"pivot\":";  emitFrame(oss, pivotM, 3);
+    oss << ",\"worldMatrix\":"; emitFrame(oss, worldM, 4);
 
     // Group helpers retain the exact world origin, even far from zero.
     if (group) {
