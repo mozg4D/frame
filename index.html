@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-4ZngSSlNsIgqfN13rWyGGm8CDq38lpcuT19DS1iZcjI=">
-<meta name="frame-version" content="2026 24 dec 04:06">
+<meta name="frame-wasm" content="sha256-dal0Zi/p91p4NVEJ5m9Km3dEUHQO/dCnkriSQ5hMZYs=">
+<meta name="frame-version" content="2026 24 dec 05:32">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -38236,6 +38236,52 @@ const FrameWasmCore=(()=>{
           local:new Float64Array(mem.buffer,ptr+count*104+8,12).slice()};
       }finally{ex.frame_wasm_free(ptr);}
     },
+    // One synchronous projection in authoring order. Only materialized
+    // sources and final group boxes survive the scratch allocation.
+    inspectGroups(list,read){
+      requireReady();
+      const bytes=list.length*72,groups=new Map();
+      if(!bytes)return groups;
+      if(bytes>0xffffffff)throw RangeError('Inspection exceeds WASM memory');
+      const ptr=ex.frame_wasm_alloc(bytes)>>>0;
+      if(!ptr)throw Error('Frame WASM OOM');
+      try{
+        let words,coords;
+        const refresh=()=>{
+          if(words?.buffer===mem.buffer)return;
+          words=new Uint32Array(mem.buffer,ptr,bytes/4);
+          coords=new Float64Array(mem.buffer,ptr,bytes/8);
+        };
+        for(let i=0;i<list.length;i++){
+          const n=list[i],{parent,kind,box,origin,scale}=read(n);
+          refresh();
+          const w=18*i,d=9*i;
+          words[w]=parent??0xffffffff;
+          words[w+1]=kind;
+          words[w+5]=box?1:0;
+          if(box){
+            coords.set(box.min,d+3);
+            coords.set(box.max,d+6);
+          }else if(kind===1){
+            coords.set(origin,d+3);
+            coords[d+6]=scale;
+          }
+          if(kind===1)groups.set(n,{sources:[],bounds:{center:origin}});
+        }
+        if(!ex.frame_wasm_inspect_groups_v1(ptr,list.length))throw Error('Invalid inspection hierarchy or bounds');
+        refresh();
+        for(let i=0;i<list.length;i++){
+          const w=18*i,d=9*i;
+          if(words[w+1]!==1)continue;
+          const {sources,bounds}=groups.get(list[i]);
+          for(let j=words[w+2];j!==0xffffffff;j=words[18*j+3])sources.push(list[j].nativeHash);
+          bounds.min=Array.from(coords.subarray(d+3,d+6));
+          bounds.max=Array.from(coords.subarray(d+6,d+9));
+          if(words[w+5])bounds.center=bounds.min.map((v,k)=>v*.5+bounds.max[k]*.5);
+        }
+        return groups;
+      }finally{ex.frame_wasm_free(ptr);}
+    },
     orderSelection(list,owners,lookup,toggle=false){
       requireReady();
       const bytes=owners.length*8;
@@ -71816,7 +71862,7 @@ return splinePipelinePromise;
     function initializeFrameAI(){
       const version='1.3.0',tools=new Map();let tail=Promise.resolve(),sequence=0;
       let documentationWindow=null;const documentationAdmissions=[];
-      const editorOperations={"scene.ungroup":1,"api.batch":2,"scene.group":3,"scene.create":4,"scene.update":5,"scene.select":6,"transform.set":7,"edit.history":8}; // generated
+      const editorOperations={"scene.ungroup":1,"api.batch":2,"scene.group":3,"scene.create":4,"scene.update":5,"scene.select":6,"transform.set":7,"edit.history":8,"scene.inspect":9}; // generated
       // Reserve the ordinary FIFO immediately. Only the verified popup's writes
       // may enter this slot, and their lane never depends on the slot itself.
       function enqueueCommand(run,{documentation=null,bridge=false}={}){
@@ -71939,7 +71985,7 @@ return splinePipelinePromise;
           }, run
         }
       );
-      const editorCommands={"scene.ungroup":["Ungroup selected Group roots, preserving child world transforms in one Undo.",{"type":"object","properties":{"ids":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000}},"additionalProperties":false}],"scene.group":["Group selected roots at the first Browser row, preserving hierarchy and world transforms.",{"type":"object","properties":{"ids":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000,"minItems":1}},"required":["ids"],"additionalProperties":false}],"scene.select":["Select objects or Vertex/Polygon components on one editable mesh or spline. Spline keys can include segment and handle IDs in Edge/Vertex. Object selection returns objects and ids in authored order, count and primary (the first requested hash or null).",{"type":"object","properties":{"ids":{"type":"array","items":{"type":"string","maxLength":4096}},"mode":{"type":"string","enum":["object","vertex","edge","polygon"]},"components":{"type":"array","items":{"type":["integer","string"]},"maxItems":100000}},"additionalProperties":false,"required":["ids"]}],"api.batch":["Run commands in one FIFO slot. Use as and $ref for earlier results. Ordinary errors retain completed edits. Atomic commands share one Undo or roll back.",{"type":"object","properties":{"commands":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string","maxLength":4096},"args":{"type":"object","properties":{},"additionalProperties":true},"as":{"type":"string","maxLength":4096}},"additionalProperties":false,"required":["name"]},"maxItems":1000,"minItems":1},"continueOnError":{"type":"boolean"},"atomic":{"type":"boolean"}},"additionalProperties":false,"required":["commands"]}]}; // generated
+      const editorCommands={"scene.ungroup":["Ungroup selected Group roots, preserving child world transforms in one Undo.",{"type":"object","properties":{"ids":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000}},"additionalProperties":false}],"scene.group":["Group selected roots at the first Browser row, preserving hierarchy and world transforms.",{"type":"object","properties":{"ids":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000,"minItems":1}},"required":["ids"],"additionalProperties":false}],"scene.select":["Select objects or Vertex/Polygon components on one editable mesh or spline. Spline keys can include segment and handle IDs in Edge/Vertex. Object selection returns objects and ids in authored order, count and primary (the first requested hash or null).",{"type":"object","properties":{"ids":{"type":"array","items":{"type":"string","maxLength":4096}},"mode":{"type":"string","enum":["object","vertex","edge","polygon"]},"components":{"type":"array","items":{"type":["integer","string"]},"maxItems":100000}},"additionalProperties":false,"required":["ids"]}],"scene.inspect":["Read scene, selection, camera and performance state. Groups report direct inputs in authored order and world bounds in mm. Empty groups use a 12 pixel helper radius in the active view. No geometry readback.",{"type":"object","properties":{},"additionalProperties":false}],"api.batch":["Run commands in one FIFO slot. Use as and $ref for earlier results. Ordinary errors retain completed edits. Atomic commands share one Undo or roll back.",{"type":"object","properties":{"commands":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string","maxLength":4096},"args":{"type":"object","properties":{},"additionalProperties":true},"as":{"type":"string","maxLength":4096}},"additionalProperties":false,"required":["name"]},"maxItems":1000,"minItems":1},"continueOnError":{"type":"boolean"},"atomic":{"type":"boolean"}},"additionalProperties":false,"required":["commands"]}]}; // generated
       function preflightBatch(a){
         const tokens=[];
         function collect(value){
@@ -72314,6 +72360,7 @@ return splinePipelinePromise;
       }
       function describe(n, inspection = null) {
         inspection = inspection?.meshes ? inspection : null;
+        const group = inspection?.groups?.get(n);
         const m = inspection ? inspection.meshes.get(n.nativeHash)?.[0] : meshOf(n),
           fullLod = m?.fastPatch?.lods?.get(m.fastPatch.fullLod), state = FrameSpline.states.get(n.id),
           d = n.splineData || state?.data;
@@ -72329,13 +72376,13 @@ return splinePipelinePromise;
           enabled: n.enabled,
           selected: selected.has(n.id),
           editable: n.type === 'mesh' || FrameSpline.isEditable(n),
-          sources: nativeInputHashes(n, inspection?.children),
+          sources: group ? group.sources : nativeInputHashes(n, inspection?.children),
           params: copy(n.params),
           evaluation: state?.report ? { report: copy(state.report), empty: !!state.empty }: null,
           matrix: n.nativeHash ? Array.from(FM.pack(objectLocal(n.nativeHash))) : null,
           pivot: n.nativeHash ? Array.from(FM.pack(objectPivot(n.nativeHash, inspection))) : null,
           worldMatrix: n.nativeHash ? Array.from(objectWorld(n.nativeHash)) : null,
-          bounds: n.nativeHash ? nodeBounds(n.nativeHash, inspection) : null,
+          bounds: group ? group.bounds : n.nativeHash ? nodeBounds(n.nativeHash, inspection) : null,
           mesh: m ? {
             vertices: fullLod ? fullLod.vertexCount : m.vertexCount,
             triangles: fullLod ? fullLod.triangleCount : m.triangleCount,
@@ -72374,6 +72421,26 @@ return splinePipelinePromise;
         return index;
       }
       function describeMany(list){const inspection=inspectionIndex();return list.map(n=>describe(n,inspection));}
+      function inspectSceneObjects(){
+        const index=inspectionIndex();
+        if(nodes.some(n=>n.type==='group')){
+          index.groups=FrameWasmCore.inspectGroups(nodes,n=>{
+            const h=n.nativeHash,parent=frameLookupNode(n.parent,'slot');
+            if(n.type==='group'){
+              const origin=FM.point(objectWorld(h),[0,0,0]);
+              return {parent,kind:1,origin,scale:worldPerPixel(origin)};
+            }
+            const kind=n.type==='instance'?3:FrameSpline.supported.has(n.type)?2:0;
+            if(parent==null||!h)return {parent,kind};
+            // Match nodeBounds on the whole subtree. Pass current geometry
+            // boxes only. No descendant helper or viewport hit area is data.
+            const boxes=(index.meshes.get(h)||[]).map(m=>({min:m.boundsMin,max:m.boundsMax}));
+            for(const b of [splineBounds(h),pluginBounds(h,n),cloudBounds(h)])if(b)boxes.push(b);
+            return {parent,kind,box:unionSelectionBounds(boxes)};
+          });
+        }
+        return nodes.map(n=>describe(n,index));
+      }
       function selectionInfo() {
         const occurrence = objectOccurrenceTransform();
         return {
@@ -72700,15 +72767,12 @@ return splinePipelinePromise;
           return { enabled: true, influenced: state.count, weights };
         }
       );
-      register('scene.inspect',
-        'Read lightweight scene, selection, camera and performance state. No geometry readback.',
-        emptyObj,
-        true,
+      register('scene.inspect',...editorCommands['scene.inspect'],true,
         () => {
           const ownerHashes = new Set(poseObjects().map(o => o.hash));
           return ({
               version,
-              objects: describeMany(nodes),
+              objects: inspectSceneObjects(),
               selection: {
                 ...selectionInfo(),
                 splines: [...FrameSpline.edits].filter(([, e]) => e.selection.size).map(

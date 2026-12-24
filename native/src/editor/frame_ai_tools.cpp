@@ -1,6 +1,7 @@
 #include "frame_ai_internal.hpp"
 #include "editor/scene_creation.hpp"
 #include "editor/ungroup.hpp"
+#include "editor/inspection.hpp"
 
 namespace frame::editor {
 
@@ -29,14 +30,96 @@ std::string formatObjectSelectionJson(const SceneStore& scene) {
            R"(,"ids":)" + objects + R"(,"components":[]})";
 }
 
-std::string formatCanonicalEntityJson(const SceneStore& scene,
-                                      const std::vector<CanonicalMesh>* meshes,
-                                      EntityId eid,
-                                      bool includeChildren,
-                                      const std::string* storageHint) {
+namespace {
+
+InspectionKind inspectionKind(EntityKind kind) {
+    switch (kind) {
+        case EntityKind::Group: return InspectionKind::Group;
+        case EntityKind::Instance: return InspectionKind::Instance;
+        case EntityKind::Spline: case EntityKind::ParamSpline: case EntityKind::ParamSolid:
+        case EntityKind::SplinePatch: case EntityKind::Extrude: case EntityKind::Sweep:
+        case EntityKind::Lathe: case EntityKind::Boolean: case EntityKind::Unite:
+            return InspectionKind::Shape;
+        default: return InspectionKind::Other;
+    }
+}
+
+// Borrow each published local box. Never traverse a mesh again per ancestor.
+void addLocalBox(InspectionRow& row, const Aabb3f& box, const Mat4d& world) {
+    if (box.min.x > box.max.x || box.min.y > box.max.y || box.min.z > box.max.z) return;
+    for (unsigned corner = 0; corner < 8; ++corner) {
+        const auto p = world.transformPoint({corner & 1u ? box.max.x : box.min.x,
+                                             corner & 2u ? box.max.y : box.min.y,
+                                             corner & 4u ? box.max.z : box.min.z}) * 1000.0;
+        const std::array<double, 3> point{p.x, p.y, p.z};
+        if (!row.geometry) {
+            row.min = row.max = point;
+            row.geometry = 1;
+        } else {
+            for (unsigned k = 0; k < 3; ++k) {
+                row.min[k] = std::min(row.min[k], point[k]);
+                row.max[k] = std::max(row.max[k], point[k]);
+            }
+        }
+    }
+}
+
+struct SceneInspection {
+    std::vector<u32> order, index;
+    std::vector<InspectionRow> rows;
+
+    bool read(const SceneStore& scene, const std::vector<CanonicalMesh>* meshes,
+              const ViewportCamera& camera, u32 height) {
+        order = scene.authoredSlots();
+        const auto& kinds = scene.kinds();
+        if (std::find(kinds.begin(), kinds.end(), EntityKind::Group) == kinds.end()) return true;
+        index.resize(order.size());
+        rows.resize(order.size());
+        for (u32 i = 0; i < order.size(); ++i) index[order[i]] = i;
+        auto includeMesh = [&](InspectionRow& row, u32 mi, const Mat4d& world) {
+            if (meshes && mi < meshes->size() && !(*meshes)[mi].positions.empty())
+                addLocalBox(row, (*meshes)[mi].bounds, world);
+        };
+        for (u32 i = 0; i < order.size(); ++i) {
+            const u32 slot = order[i], parent = scene.parentSlots()[slot];
+            auto& row = rows[i];
+            if (parent != kInvalidU32) {
+                if (parent >= index.size()) return false;
+                row.parent = index[parent];
+            }
+            row.kind = inspectionKind(kinds[slot]);
+            const auto& world = scene.worldTransforms()[slot];
+            if (row.kind == InspectionKind::Group) {
+                const auto p = world.translationVec();
+                row.min = {p.x * 1000.0, p.y * 1000.0, p.z * 1000.0};
+                row.max[0] = camera.worldPerPixelAt(p, height) * 1000.0;
+            } else if (parent != kInvalidU32) {
+                includeMesh(row, scene.meshIndices()[slot], world);
+                if (!row.geometry) {
+                    const auto* sd = scene.splineData(scene.entityIds()[slot]);
+                    if (sd && !sd->cage.vertices.empty())
+                        addLocalBox(row, spline_edit::computeCageAabb(sd->cage), world);
+                }
+            }
+        }
+        if (scene.hasActiveGenerators()) {
+            for (const auto& occ : scene.lastEvaluatedOccurrences()) {
+                if (!scene.isAlive(occ.ownerId)) continue;
+                auto& row = rows[index[scene.toDense(occ.ownerId)]];
+                if (row.parent != kInvalidU32) includeMesh(row, occ.meshIndex, occ.world);
+            }
+        }
+        return inspectGroups(rows);
+    }
+};
+
+std::string describeEntity(const SceneStore& scene, const std::vector<CanonicalMesh>* meshes,
+                           EntityId eid, bool includeChildren, const std::string* storageHint,
+                           const SceneInspection* inspection) {
     if (!eid.isValid() || !scene.isAlive(eid)) return "null";
     const u32 sl = scene.toDense(eid);
     const EntityKind k = scene.kinds()[sl];
+    const auto* group = inspection && k == EntityKind::Group ? &inspection->rows[inspection->index[sl]] : nullptr;
     const std::string hashHex = scene.guids()[sl].toHex();
     const u32 pSlot = scene.parentSlots()[sl];
     const u32 mi = scene.meshIndices()[sl];
@@ -86,7 +169,13 @@ std::string formatCanonicalEntityJson(const SceneStore& scene,
     oss << ",\"sources\":[";
     {
         bool firstSrc = true;
-        if (k == EntityKind::SplinePatch || k == EntityKind::Extrude || k == EntityKind::Lathe || k == EntityKind::Sweep) {
+        if (group) {
+            for (u32 j = group->firstSource; j != kInvalidU32; j = inspection->rows[j].nextSource) {
+                if (!firstSrc) oss << ",";
+                firstSrc = false;
+                oss << jsonEscapeStr(scene.guids()[inspection->order[j]].toHex());
+            }
+        } else if (k == EntityKind::SplinePatch || k == EntityKind::Extrude || k == EntityKind::Lathe || k == EntityKind::Sweep) {
             for (EntityId ch : scene.childrenOf(eid)) {
                 if (!scene.isAlive(ch)) continue;
                 const u32 csl = scene.toDense(ch);
@@ -343,9 +432,23 @@ std::string formatCanonicalEntityJson(const SceneStore& scene,
     oss << ",\"pivot\":";  emitPacked12(oss, pivotM);
     oss << ",\"worldMatrix\":"; emitMat16(oss, worldM);
 
-    oss.precision(12);
-    // World bounds in mm
-    {
+    // Group helpers retain the exact world origin, even far from zero.
+    if (group) {
+        const auto& lo = group->min;
+        const auto& hi = group->max;
+        auto point = [&](const std::array<double, 3>& p) {
+            oss << '[' << cleanZero(p[0]) << ',' << cleanZero(p[1]) << ',' << cleanZero(p[2]) << ']';
+        };
+        oss << ",\"bounds\":{\"min\":";
+        point(lo);
+        oss << ",\"max\":";
+        point(hi);
+        oss << ",\"center\":";
+        if (!group->geometry) point({wp.x * 1000.0, wp.y * 1000.0, wp.z * 1000.0});
+        else point({lo[0] * .5 + hi[0] * .5, lo[1] * .5 + hi[1] * .5, lo[2] * .5 + hi[2] * .5});
+        oss << '}';
+    } else {
+        oss.precision(12);
         Vec3d bmin{ 1e30,  1e30,  1e30};
         Vec3d bmax{-1e30, -1e30, -1e30};
         bool hasBounds = false;
@@ -372,6 +475,7 @@ std::string formatCanonicalEntityJson(const SceneStore& scene,
         }
     }
 
+    oss.precision(12);
     // Tags (with canonical `mask` flag on material chips)
     const auto& mats = scene.materials();
     oss << ",\"tags\":[";
@@ -481,6 +585,8 @@ std::string formatCanonicalEntityJson(const SceneStore& scene,
     }
     if (!buildErr.empty()) {
         oss << ",\"buildError\":" << jsonEscapeStr(buildErr);
+    } else if (group) {
+        oss << ",\"buildError\":null";
     }
 
     if (includeChildren && k == EntityKind::Group) {
@@ -500,6 +606,13 @@ std::string formatCanonicalEntityJson(const SceneStore& scene,
     }
     oss << "}";
     return oss.str();
+}
+
+} // namespace
+
+std::string formatCanonicalEntityJson(const SceneStore& scene, const std::vector<CanonicalMesh>* meshes,
+                                      EntityId id, bool includeChildren, const std::string* storageHint) {
+    return describeEntity(scene, meshes, id, includeChildren, storageHint, nullptr);
 }
 
 void registerCanonicalFrameAiCommands(CommandBus& bus,
@@ -1810,7 +1923,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         });
 
     bus.registerCommand(
-        {"scene.inspect", "Inspect full scene summary including objects, mesh counts, materials and statistics", {}},
+        {"scene.inspect", std::string(commandSpec("scene.inspect")->description), {}},
         [&scene, meshes, state](const CommandArgs&) -> CommandResult {
             u64 totalVerts = 0, totalTris = 0, totalMeshes = 0;
             const auto& mats = scene.materials();
@@ -1910,8 +2023,10 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             const u32 lim = scene.count();
             // Dense slots change on deletion and recreation. Expose authored
             // sibling order through ungroup, Undo and Redo.
+            SceneInspection inspection;
+            if (!inspection.read(scene, meshes, cam, vh)) return {false, "Invalid inspection hierarchy or bounds"};
             bool firstObject = true;
-            for (u32 i : scene.authoredSlots()) {
+            for (u32 i : inspection.order) {
                 if (!firstObject) oss << ",";
                 firstObject = false;
                 const EntityId eid = scene.entityIds()[i];
@@ -1927,7 +2042,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     totalTris  += (*meshes)[mi].indices.size() / 3u;
                     ++totalMeshes;
                 }
-                oss << formatCanonicalEntityJson(scene, meshes, eid, false, lookupMeshStorageHint(state.get(), hashHex));
+                oss << describeEntity(scene, meshes, eid, false, lookupMeshStorageHint(state.get(), hashHex), &inspection);
             }
             oss << "],\"entities\":[";
             for (u32 i = 0; i < lim; ++i) {

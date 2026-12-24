@@ -265,7 +265,7 @@ Commit the candidate first. The harness rejects local changes to the
 measured release files and a different live core source ID. Run the separate
 release and trace checks above before accepting a comparison.
 
-The harness runs original `f0c7990`, accepted `b5273fc` and the current
+The harness runs original `f0c7990`, accepted `d24598e` and the current
 pair, then reverses the order. Byte-identical accepted and current packages
 share a run. Each launch uses a fresh browser profile and isolated server
 or a fresh `--ai-pipe` process. Startup ends at browser readiness or the
@@ -292,7 +292,7 @@ The first response to a regression is to repeat on the same hardware.
 Never mix `ungroup-quick.json` or a private trace build into the reference.
 
 After the run, use `node tests/ungroup-budget.mjs` to compare the current
-pair against [U2.2d](../native/evidence/U2.2d.json) and the alternating control. The check rejects changed
+pair against [U2.2e](../native/evidence/U2.2e.json) and the alternating control. The check rejects changed
 hardware, software, inputs, state, sample counts and missing operations.
 It requests review when **both** new launches exceed both reference launches
 for the median, p95 or worst time of the same operation. Two launches
@@ -341,6 +341,21 @@ first requested hash (null after clear). Check `scene.inspect` after
 switching primary without changing membership, reparenting and replay.
 Check `$ref` for all three result paths. An atomic batch still rejects
 transient selection. The browser keeps its extra viewport diagnostics.
+
+For `scene.inspect`, assign A to B with Gap between them, then select Gap
+and B. Require B to list A in `sources`, clear that link on Undo and
+restore it on Redo. Reading twice or inside an atomic batch must preserve
+history. Compare the full group flags, names, parents, local and world frames,
+local pivots, direct input order, selection and focus. Project small steps
+along three world axes using `view.project`. The smaller singular value of
+the screen derivative gives the local scale independent of camera pose.
+Allow 0.02 px for projection rounding when checking the 12 px helper radius.
+An empty group follows the active camera and contributes no geometry to its
+parent. Insert a 100 mm cube under A and verify both ancestor boxes within
+0.000003 mm (desktop Float32 metre storage). Remove and restore the cube
+through history. A direct Target is excluded from the source list. The
+Hub runs ten states per editor. Direct calls also cover a rejected batch
+before mutation and a read-only atomic batch.
 
 For one ordinary root the position command and the numeric field share the
 same C++ translation and replay calls. Check the edited and unedited axes,
@@ -408,9 +423,16 @@ requires 17 Select steps including seven Ctrl-clicks. No selection planner invoc
 its ticket. Inspect
 `native/build/trace/input.json` separately from the release replay.
 
+In the ten inspection states require ten `inspectGroups` calls on each
+host, ten successful Inspect steps and zero projections without a ticket.
+The read-only command may run during a gesture but cannot preempt a live
+batch. Check that the desktop command log retains status without copying
+the scene response.
+
 Run `node tests/document-timings.mjs` after the ungroup baseline on the same
 idle machine. This adds separate API round trips for reparenting B under P and
-grouping A with B. The test alternates original, accepted and current pairs
+grouping A with B. Also time the two following `scene.inspect` calls and
+record the bytes of their results. The test alternates original, accepted and current pairs
 in both orders, keeps the cold call separate and records ten samples per
 launch after two warmups. It checks stable per-build results, camera and
 hardware and compares current flat rows to the PWA contract. Review the

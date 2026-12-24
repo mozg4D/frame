@@ -73,10 +73,35 @@ export async function wasmContractMatrix() {
     assert.deepEqual(exports.sort(), [...references].sort());
   });
 
+  await check('Group inspection, geometry propagation, indirect inputs, cycles and scratch bounds', async () => {
+    const core=await loadActualBrowserFrameWasmCore();
+    const leaf={nativeHash:'leaf',parent:2,kind:1,origin:[42.25,0,0],scale:.25};
+    const other={parent:3,kind:0,box:{min:[10,20,30],max:[40,50,60]}};
+    const root={kind:1,origin:[0,0,0],scale:1};
+    const excluded={parent:2,kind:0};
+    const shape={nativeHash:'shape',parent:2,kind:2};
+    const rows=[leaf,other,root,excluded,shape];
+    const plan=core.inspectGroups(rows,n=>n);
+    assert.equal(plan.size,2);
+    assert.deepEqual(plan.get(leaf),{sources:[],bounds:{min:[39.25,-3,-3],max:[45.25,3,3],center:[42.25,0,0]}});
+    assert.deepEqual(plan.get(root),{sources:['leaf','shape'],bounds:{min:[10,20,30],max:[40,50,60],center:[25,35,45]}});
+    assert.throws(()=>core.inspectGroups([{...root,parent:0}],n=>n),/Invalid inspection/);
+    assert.throws(()=>core.inspectGroups([{...root,parent:2}],n=>n),/Invalid inspection/);
+    assert.throws(()=>core.inspectGroups([{...other,parent:null,box:{min:[0,0,0],max:[1,-1,2]}}],n=>n),/Invalid inspection/);
+    const end=api.memory.buffer.byteLength;
+    for(const [ptr,n] of [[0,1],[end-8,0],[end-73,1],[end-64,1],[end-72,0xffffffff]])
+      assert.equal(api.exports.frame_wasm_inspect_groups_v1(ptr,n),0);
+  });
+
   await check('Command admission, stale completions and journal acknowledgments', async () => {
     const core=await loadActualBrowserFrameWasmCore();
     for(const [op,count,flags] of [[0,1,0],[1,0,0],[1,2,0],[2,1001,0],[2,1,3],[1,1,4],[2,1,8]])
       assert.equal(api.exports.frame_wasm_command_open_v1(op,count,flags),0);
+    const inspection=core.openCommand(9,1,false,false,true);
+    assert.ok(inspection);
+    assert.equal(core.openCommand(9,1,false,false,true),0);
+    assert.equal(core.commandStep(inspection,true),2);
+    assert.deepEqual(core.closeCommand(inspection),{completed:1,failedIndex:-1});
     const tx=core.openCommand(2,2,true,false,false);
     assert.ok(tx);
     assert.equal(core.openCommand(1,1,false,false,false),0);

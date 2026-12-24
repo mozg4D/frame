@@ -1,6 +1,8 @@
 #include "frame_wasm_abi.hpp"
 
 #include "editor/ungroup.hpp"
+#include "editor/inspection.hpp"
+#include <cstddef>
 #include "editor/position.hpp"
 #include "editor/command_service.hpp"
 #include "io/gzip_codec.hpp"
@@ -45,7 +47,8 @@ using namespace frame::wasm_abi;
 // One editor per WASM instance. Workers never inherit a live ticket.
 static editor::CommandService commandService;
 FRAME_WASM_EXPORT uint32_t frame_wasm_command_open_v1(uint32_t op, uint32_t count, uint32_t flags) {
-    return commandService.open(static_cast<editor::Operation>(op), count, flags & 1, flags & 2, flags & ~3u);
+    if (flags & ~7u) return 0;
+    return commandService.open(static_cast<editor::Operation>(op), count, flags & 1, flags & 2, flags & 4);
 }
 FRAME_WASM_EXPORT uint32_t frame_wasm_command_step_v1(uint32_t ticket, uint32_t success) {
     if (success > 1) return 0;
@@ -126,6 +129,15 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_replay_position_v1(double* words, uint32_t
     if (!editor::writePosition(frame, change, inverse != 0)) return 0;
     std::memcpy(words + 9, frame.m + 12, 3 * sizeof(double));
     return 1;
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_inspect_groups_v1(editor::InspectionRow* rows, uint32_t count) {
+    using Row = editor::InspectionRow;
+    static_assert(sizeof(Row) == 72 && offsetof(Row, min) == 24 && offsetof(Row, max) == 48);
+    if (!rows || !count || count > UINT32_MAX / sizeof(Row) ||
+        reinterpret_cast<uintptr_t>(rows) % alignof(Row) ||
+        !validInputBytes(rows, count * sizeof(Row))) return 0;
+    return editor::inspectGroups({rows, count});
 }
 
 FRAME_WASM_EXPORT uint32_t frame_wasm_change_parent_v1(editor::ParentFrame* rows, uint32_t from, uint32_t to) {

@@ -1,7 +1,7 @@
 // The raw pipe must expose structured results. Do not let a harness silently
 // turn an old success message into a passing command contract.
 import assert from 'node:assert/strict';
-import {documentHierarchy,parentAssignment,absolutePosition,objectSelection} from './document-hierarchy.mjs';
+import {documentHierarchy,parentAssignment,absolutePosition,objectSelection,groupInspection} from './document-hierarchy.mjs';
 import {launch,ready} from '../tools/browser.mjs';
 import {connectNativeBridge,repoRoot,option} from './native-test-harness.mjs';
 import {resolve} from 'node:path';
@@ -237,7 +237,7 @@ try {
   },[name,args]);
   const rawDesktop=(tool,args)=>desktop.request({op:'call',tool,args});
   const tools=await page.evaluate(()=>frameAI.listTools());
-  for(const name of ['scene.ungroup','scene.group','scene.select','api.batch']) {
+  for(const name of ['scene.ungroup','scene.group','scene.select','scene.inspect','api.batch']) {
     const a=tools.find(t=>t.name===name),b=desktop.listTools().find(t=>t.name===name);
     assert.deepEqual(b.inputSchema,a.inputSchema);
     assert.equal(b.description,a.description);
@@ -256,6 +256,7 @@ try {
     for (const [name,args] of [['scene.ungroup',{}],['api.batch',{commands:[lift(parent.hash)]}]])
       assert.equal((await rawWeb(name,args)).code,'BUSY');
     await web('collab.participants');
+    assert.ok((await web('scene.inspect')).objects.some(o=>o.hash===parent.hash && o.sources[0]===child.hash));
   } finally {await page.mouse.up();}
   await row.click({button:'right',timeout:3000});
   await page.locator('#menu').getByRole('menuitem',{name:'Ungroup',exact:true}).click({timeout:3000});
@@ -271,6 +272,8 @@ try {
   assert.equal(await absolutePosition('EXE',desktop.call,rawDesktop),positionStates);
   const selectionStates=await objectSelection('PWA',web,rawWeb);
   assert.equal(await objectSelection('EXE',desktop.call,rawDesktop),selectionStates);
+  const inspectionStates=await groupInspection('PWA',web,rawWeb);
+  assert.equal(await groupInspection('EXE',desktop.call,rawDesktop),inspectionStates);
   await selectionInputs('PWA',web,rawWeb);
   await selectionInputs('EXE',desktop.call,rawDesktop);
   const browser=await probe('PWA',web,rawWeb);
@@ -282,7 +285,7 @@ try {
   await mkdir(dir,{recursive:true});
   const exe=createHash('sha256').update(await readFile(executable)).digest('hex');
   await writeFile(resolve(dir,'command-contract.json'),JSON.stringify({coreSourceId,exe,adapter,dx12,
-    descriptors:['scene.ungroup','scene.group','scene.select','api.batch'],documentStates,parentStates,positionStates,selectionStates,browserMenu:true,gesture:true,browser,native},null,2)+'\n');
+    descriptors:['scene.ungroup','scene.group','scene.select','scene.inspect','api.batch'],documentStates,parentStates,positionStates,selectionStates,inspectionStates,browserMenu:true,gesture:true,browser,native},null,2)+'\n');
   console.log('PASS command contract',coreSourceId);
 } finally {
   await desktop?.close();

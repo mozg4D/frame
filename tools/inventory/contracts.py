@@ -207,6 +207,12 @@ def public_rows(scan, sources, registry):
         locate(sources, WEB, 'function prepareParentChange(', 'function commitParentChanges('),
         'Preserve the row slot, cancel the shared ancestor path and write the new local frame. Host journals remain separate.',
         'U2.2', 'shared')
+    add('scene.inspect', 'portable group description', locate(sources, 'editor/inspection.cpp', 'bool inspectGroups(') +
+        locate(sources, 'editor/frame_ai_tools.cpp', 'return inspectGroups(rows)', 'inspection.read(scene,') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_inspect_groups_v1(') +
+        locate(sources, WEB, 'FrameWasmCore.inspectGroups(', 'function inspectSceneObjects('),
+        'Report ordered direct inputs and world bounds. Exclude empty helpers from descendant geometry.',
+        'U2.2', 'shared')
     add('scene.select', 'portable object selection and focus', locate(sources, 'editor/ungroup.cpp', 'SelectionPlan orderSelection(') +
         locate(sources, 'scene/scene_hierarchy.cpp', 'editor::orderSelection(rows, toggle)') +
         locate(sources, 'editor/frame_ai_tools.cpp', 'scene.selectObjectRows(', 'formatObjectSelectionJson(', 'primaryHash(scene)') +
@@ -228,7 +234,7 @@ def public_rows(scan, sources, registry):
             locate(sources, WEB, 'globalThis.frameWasm.editHierarchy(', 'ex.frame_wasm_edit_hierarchy_v1('),
             'Write group placement, parent links and selection in authored order. Host journals remain separate.',
             'U2.2', 'shared')
-    for name in ('scene.ungroup', 'scene.group', 'api.batch', 'scene.create', 'scene.update', 'scene.select', 'transform.set', 'edit.history'):
+    for name in ('scene.ungroup', 'scene.group', 'api.batch', 'scene.create', 'scene.update', 'scene.select', 'transform.set', 'edit.history', 'scene.inspect'):
         add(name, 'portable admission and transaction policy',
             locate(sources, 'editor/command_service.hpp', '"' + name + '"}') +
             locate(sources, 'editor/command_service.cpp', 'CommandService::open(', 'CommandService::step(') +

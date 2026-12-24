@@ -7,6 +7,7 @@
 #include "core/utf8_path.hpp"
 #include "editor/command_bus.hpp"
 #include "editor/ungroup.hpp"
+#include "editor/inspection.hpp"
 #include "editor/scene_creation.hpp"
 #include "editor/frame_ai_bridge.hpp"
 #include "editor/plugin_host.hpp"
@@ -17211,6 +17212,55 @@ static void testWave5Dx12AssetGcAndDeadBlasPruning(JobSystem& jobs,
 
 static void testPortableUngroup(JobSystem& jobs) {
     using namespace editor;
+    {
+        using Kind = InspectionKind;
+        InspectionRow rows[6]{};
+        rows[0].kind = rows[1].kind = rows[2].kind = Kind::Group;
+        rows[0].parent = rows[2].parent = rows[3].parent = rows[5].parent = 1;
+        rows[0].min = {42.25, 0., 0.};
+        rows[0].max[0] = .25;
+        rows[4].parent = 3;
+        rows[4].geometry = 1;
+        rows[4].min = {-4., 1., 2.};
+        rows[4].max = {4., 2., 3.};
+        rows[5].kind = Kind::Instance;
+        rows[5].geometry = 1;
+        rows[5].min = {0., -1., 0.};
+        rows[5].max = {2., 9., 7.};
+        CHECK(inspectGroups(rows), "Read groups in flat order");
+        CHECK(rows[1].firstSource == 0 && rows[0].nextSource == 2 && rows[2].nextSource == 5 &&
+              rows[5].nextSource == noParent, "Direct inputs preserve authored order and skip unrelated helpers");
+        CHECK(rows[0].min[0] == 39.25 && rows[0].max[1] == 3. && !rows[0].geometry &&
+              rows[2].min[2] == -1e-6, "Empty group helper uses 12 pixels at its own origin with a finite floor");
+        CHECK(rows[1].geometry && rows[1].min[0] == -4. && rows[1].max[0] == 4. &&
+              rows[1].min[1] == -1. && rows[1].max[1] == 9., "Only real bounds propagate and merge");
+        std::vector<InspectionRow> deep(16384);
+        for (u32 i = 0; i < deep.size(); ++i) {
+            deep[i].kind = Kind::Group;
+            if (i) deep[i].parent = i - 1;
+        }
+        deep.back().geometry = 1;
+        deep.back().max[2] = 1.;
+        CHECK(inspectGroups(deep) && deep[0].max[2] == 1., "Iterative inspection of a deep hierarchy");
+        deep[0].parent = 2;
+        CHECK(!inspectGroups(deep), "Reject cycles");
+        deep[0].parent = static_cast<u32>(deep.size());
+        CHECK(!inspectGroups(deep), "Reject out of range parent");
+        deep[0].parent = noParent;
+        deep.back().max[2] = std::numeric_limits<double>::infinity();
+        CHECK(!inspectGroups(deep), "Reject nonfinite bounds");
+        CommandBus bus;
+        bus.gestureActive = [] { return true; };
+        bus.registerCommand({"scene.inspect", "Inspect", {}}, [](const CommandArgs&) {
+            return CommandResult{true, std::string(5000, 'x')};
+        });
+        CHECK(bus.dispatch("scene.inspect").message.size() == 5000 && bus.log().size() == 1 &&
+              bus.log().back().result.ok && bus.log().back().result.message.empty(),
+              "Read during a gesture without retaining scene descriptions");
+        auto ticket = bus.service.open(Operation::Group, 1, false, false, false);
+        CHECK(ticket && !bus.dispatch("scene.inspect").ok && bus.service.close(ticket),
+              "Inspect cannot steal an active transaction");
+    }
     {
         Mat4d local = Mat4d::translation({0x1p54, -11., 7.});
         local.m[0] = -2.;
