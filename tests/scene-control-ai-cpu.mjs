@@ -514,7 +514,7 @@ await suite('independent-history-probes',html,async check=>{
 
 {
 const html=await readIndex();
-function lifecycleEnvironment({initial=true}={}){
+function lifecycleEnvironment({initial=true,elementMode='object'}={}){
  const service=codecSource+'const FrameValue=createFrameHashCodec().values;'+keySource+slice(html,'const FrameAuthorData=(()=>{','const FrameDocumentation='),ai=extractFunction(html,'initializeFrameAI'),listener=slice(html,"FrameViewWindows.onWindow('frame-engine-scene',e=>{","FrameViewWindows.onWindow('frame-engine-selection'"),dispose=extractFunction(html,'disposeScene'),event=extractFunction(html,'canonicalMeshIndices')+'\n'+slice(html,'function nativeSceneEvent(','function nativeSceneStats(name){'),load=extractFunction(html,'loadHash'),fresh=extractFunction(html,'newFile'),startup=slice(html,'async function start(){','const zipCRC32='),fileTask=line(html,'frameNativeFileTask=(run,'),settleDocument=extractFunction(ai,'settleDocument'),call=extractFunction(ai,'call'),schemas=slice(ai,'const fail=(code,message)=>','const register=');
  const code=`
  let mode='ok',strictSettle=false,settlements=0,ordinaryRuns=0,disposed=0,rendered=0,completedEvents=0,listenerErrors=[],allocation=0;
@@ -554,11 +554,18 @@ function lifecycleEnvironment({initial=true}={}){
  ${fileTask}
  ${call}
  if(initial)nativeSceneEvent('initial.hash');
- return {FrameAuthorData,loadHash,newFile,start,call,fileTask:(run,options)=>frameNativeFileTask(run,options),strict:v=>strictSettle=v,queueDrain(){let reject;objectActionQueue=new Promise((_,r)=>reject=r);return ()=>reject(Error('retired work failed'));},queueGate(){let release;tail=new Promise(resolve=>release=resolve);return release;},get scene(){return scene;},get nodes(){return nodes;},get state(){return {settlements,ordinaryRuns,epoch:FrameAuthorData.epoch,ready:FrameAuthorData.ready,disposed,rendered,allocation,nativeIOBusy,listenerErrors:[...listenerErrors],records:scene?[...scene.records]:null,nodes:structuredClone(nodes)};},mode:v=>mode=v,gate,release:()=>releaseGate(),event:()=>nativeSceneEvent('manual.hash'),disposeOther:()=>disposeScene({meshes:[],records:new Map()}),setPartial:()=>{scene=makeScene();}};
+ return {FrameAuthorData,loadHash,newFile,start,call,get scope(){return selectionScope;},fileTask:(run,options)=>frameNativeFileTask(run,options),strict:v=>strictSettle=v,queueDrain(){let reject;objectActionQueue=new Promise((_,r)=>reject=r);return ()=>reject(Error('retired work failed'));},queueGate(){let release;tail=new Promise(resolve=>release=resolve);return release;},get scene(){return scene;},get nodes(){return nodes;},get state(){return {settlements,ordinaryRuns,epoch:FrameAuthorData.epoch,ready:FrameAuthorData.ready,disposed,rendered,allocation,nativeIOBusy,listenerErrors:[...listenerErrors],records:scene?[...scene.records]:null,nodes:structuredClone(nodes)};},mode:v=>mode=v,gate,release:()=>releaseGate(),event:()=>nativeSceneEvent('manual.hash'),disposeOther:()=>disposeScene({meshes:[],records:new Map()}),setPartial:()=>{scene=makeScene();}};
  `;
- return new Function('initial','crypto','plain',code)(initial,webcrypto,plain);
+ return new Function('initial','crypto','plain','elementMode',code)(initial,webcrypto,plain,elementMode);
 }
 await suite('independent-open-lifecycle-probes',html,async check=>{
+ for(const [elementMode,scope] of [['object','objects'],['vertex','components'],['edge','components'],['polygon','components']]){
+  await check('New initializes selection scope in '+elementMode+' mode',async()=>{
+   const e=lifecycleEnvironment({elementMode});
+   await e.call('scene.new',{});
+   assert.equal(e.scope,scope);
+  });
+ }
  for(const mode of ['preflight','renderer','abort-before'])await check('Failure before disposal preserves current authoring readiness and CAS: '+mode,async()=>{const e=lifecycleEnvironment(),old=await e.call('authorData.get',{owner:'scene'}),scene=e.scene;e.mode(mode);await assert.rejects(e.loadHash({name:'same.hash',size:1}));assert.equal(e.scene,scene);assert.equal(e.state.disposed,0);assert.equal(e.state.nativeIOBusy,false);assert.deepEqual(await e.call('authorData.get',{owner:'scene'}),old);e.mode('ok');await assert.doesNotReject(e.call('authorData.replace',{owner:'scene',expected:{epoch:old.epoch,revision:old.data.revision},records:old.data.records}));});
  for(const mode of ['install','polygons','abort-after','dispose','allocation'])await check('Failure after disposal rejects stale and partial metadata: '+mode,async()=>{const e=lifecycleEnvironment(),old=await e.call('authorData.get',{owner:'scene'});e.mode(mode);await assert.rejects(e.loadHash({name:'same.hash',size:1}));assert.ok(e.state.disposed>=1);assert.notEqual(e.state.epoch,old.epoch);assert.equal(e.state.nativeIOBusy,false);await assert.rejects(e.call('authorData.get',{owner:'scene'}),x=>x.code==='NOT_READY');await assert.rejects(e.call('authorData.replace',{owner:'scene',expected:{epoch:old.epoch,revision:old.data.revision},records:old.data.records}),x=>x.code==='NOT_READY'||x.code==='CONFLICT');});
  for(const mode of ['listener','render-listener','docs-listener'])await check('DOM-swallowed scene-install exception cannot publish metadata readiness: '+mode,async()=>{const e=lifecycleEnvironment();e.mode(mode);try{await e.loadHash({name:'same.hash',size:1});}catch{}assert.equal(e.state.listenerErrors.length,1);await assert.rejects(e.call('authorData.get',{owner:'scene'}),x=>x.code==='NOT_READY');});

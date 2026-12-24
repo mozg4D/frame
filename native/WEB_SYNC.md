@@ -14,6 +14,8 @@ Both uninstrumented APIs and the two Hub targets agreed through 227 exact positi
 
 A new document in object mode starts in `objects` scope, matching explicit deselection. The 9 scope states include a real mesh vertex, inspection and an empty history action. Weights [1, 0, 0, 0] confirm the selected vertex. PWA mesh counts and native component ID lists still differ. Clearing just the vertices with the owner retained can also report a different scope.
 
+The [first portable run](https://github.com/mozg4D/frame/actions/runs/51569570989) found two extracted New File environments missing the editor mode. Both now supply it. Local reruns passed 168 HASH and 720 Scene Control checks including object, vertex, edge and polygon modes. The correction changes only test setup and assertions. All five release files are unchanged.
+
 The release pair passed on RTX 2080 Ti, DX12 and WebGPU at DPR 1. Isolated Hub input covered 473 states per editor with a private desktop for Win32 messages. The separate probe builds found 30 history API steps and 12 keyboard steps on each host, zero unowned in either sample. The placement counters agreed on three group and three ungroup calls via API and two group and one ungroup via input. The shipping links matched both maps. The inventory retained 153 live commands per editor with 21 shared routes. Instrumentation stays outside the release.
 
 ### Measurements for the exact position case
