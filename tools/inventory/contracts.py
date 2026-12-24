@@ -205,7 +205,15 @@ def public_rows(scan, sources, registry):
         locate(sources, 'scene/scene_hierarchy.cpp', 'editor::changeParent(') +
         locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_change_parent_v1(') +
         locate(sources, WEB, 'function prepareParentChange(', 'function commitParentChanges('),
-        'Preserve the row slot, cancel the shared ancestor path and write the new local frame. Host journals remain separate.',
+        'Preserve the row slot, cancel the shared ancestor path and compute the new local frame.',
+        'U2.2', 'shared')
+    add('edit.history', 'portable parent writes',
+        locate(sources, 'editor/parent_edit.cpp', 'const ParentState* parentTarget(', 'bool writeParent(') +
+        locate(sources, 'scene/scene_history.cpp', 'editor::parentTarget(', 'ok = installParentFrame(') +
+        locate(sources, 'scene/scene_hierarchy.cpp', 'editor::writeParent(') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_write_parents_v1(') +
+        locate(sources, WEB, 'function prepareParentWrites(', 'function publishParentWrites('),
+        'Check the live source link and publish the chosen GUID and local frame on edit, replay and rollback.',
         'U2.2', 'shared')
     add('edit.history', 'portable keyboard admission',
         locate(sources, WEB, 'function requestHistory(', 'enqueueHistory=enter=>enqueueCommand(', 'FrameWasmCore.openCommand(operation,') +
@@ -213,7 +221,7 @@ def public_rows(scan, sources, registry):
         locate(sources, APP, 'dispatchHistory(shortcutShift)', 'cmdBus.dispatch("edit.history"') +
         locate(sources, 'editor/command_bus.cpp', 'service.open(', 'service.step(') +
         locate(sources, 'editor/command_service.cpp', 'CommandService::open(', 'CommandService::step('),
-        'Admit a keyboard Undo or Redo once. Release its ticket after replay. The two journals still apply their own inverses.',
+        'Admit a keyboard Undo or Redo once. Release its ticket after replay. The hosts retain separate journals.',
         'U2.2', 'shared')
     add('scene.inspect', 'portable group description', locate(sources, 'editor/inspection.cpp', 'bool inspectGroups(') +
         locate(sources, 'editor/frame_ai_tools.cpp', 'return inspectGroups(rows)', 'inspection.read(scene,') +
@@ -239,7 +247,7 @@ def public_rows(scan, sources, registry):
         add(name, 'portable group frame placement', locate(sources, 'editor/ungroup.cpp', 'bool placeHierarchy(') +
             locate(sources, 'scene/scene_hierarchy.cpp', 'editor::placeHierarchy(') +
             locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_place_hierarchy_v1(') +
-            locate(sources, WEB, 'FrameWasmCore.editHierarchy(', 'ex.frame_wasm_place_hierarchy_v1(', 'function installParentFrame('),
+            locate(sources, WEB, 'FrameWasmCore.editHierarchy(', 'ex.frame_wasm_place_hierarchy_v1(', 'function publishParentWrites('),
             'Resolve group and child frames before changing parents. Cancel common ancestors. Each host still records its own inverse.',
             'U2.2', 'shared')
     for name in ('scene.create', 'scene.group', 'scene.ungroup'):

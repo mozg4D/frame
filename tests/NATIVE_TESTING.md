@@ -426,6 +426,27 @@ new document and an explicit empty object selection. Both must return
 check `components` on both routes and weights [1, 0, 0, 0]. The public
 mesh component arrays still differ between hosts.
 
+The command contract also runs `parentReplayAdmission` on a private browser
+document. Change the source link outside the UI journal, leaving the old
+destination present. Require `HISTORY_CONFLICT` and compare both branches,
+authoring links, focus and poses before repairing the link and trying again.
+The 12 cases include Undo and Redo for assignment, wrap, promotion, rename
+with assignment and two atomic sequences with a stale second edge.
+Use native `AtomicHistory` for the same source-link invariant, a damaged
+affine, a missing destination and a destination below its own child.
+
+Use `parentHistoryBytes` with an empty selection. Read the charged bytes for
+an assignment, Undo and Redo at two and 34 groups. Only the number of
+unrelated groups changes. Require the three charges to match across the two
+sizes on each host. The journal formats have different overheads.
+
+Run `parentTransaction` through the API and both Hub targets. In one atomic
+batch move A under B, move B under Gap, promote B's children and return A
+to the document root. B starts at X = 42.25 mm. Undo restores B by GUID.
+Repeat with a failing fifth operation while Redo is available. Require four
+successful steps followed by rollback, then consume the retained Redo.
+Compare the six states, both depths, row order, selection and matrices.
+
 Run `historyReplies` in the command and Hub tests below. A successful Undo
 or Redo returns selection fields with `changed:true`. An empty stack returns
 the current selection with `changed:false`. Read both depths with `status`
@@ -512,11 +533,24 @@ in `placeHierarchy`. Direct input must give two wraps and one promotion.
 Check these against successful Group and Ungroup steps. Reject any
 placement without an owning command.
 
+Count actual `editor::writeParent` publications in the private builds.
+The assignment fixture must reach six forward and three inverse writes.
+The alternating history fixture requires 17 and 12. Pointer, menu and
+keyboard input require 14 and 10. The atomic fixture including rollback
+requires 16 and 12. Check zero unowned writes in each of these four
+windows. Planning and preflight alone must not increment the counters.
+
 In the ten inspection states require ten `inspectGroups` calls on each
 host, ten successful Inspect steps and zero projections without a ticket.
 The read-only command may run during a gesture but cannot preempt a live
 batch. Check that the desktop command log retains status without copying
 the scene response.
+
+Use `node tests/document-timings.mjs --parent` to time assignment, Undo
+and Redo on a stable 34-group scene. Each iteration restores A to the
+root before the next measurement. Keep state and history reads outside
+the timed calls. The original web release predates status. The two newer
+builds report retained history bytes in `document-parent.json`.
 
 Use `node tests/document-timings.mjs --precision` to measure a wrap and
 immediate ungroup at 2^54 mm. The original desktop requires selection.

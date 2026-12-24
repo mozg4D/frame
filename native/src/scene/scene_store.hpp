@@ -2,6 +2,7 @@
 
 #include "core/job_system.hpp"
 #include "editor/position.hpp"
+#include "editor/parent_edit.hpp"
 #include "scene/cloner.hpp"
 #include "scene/scene_frame.hpp"
 #include "core/math.hpp"
@@ -473,14 +474,13 @@ struct HistoryRowsOp {
 };
 
 struct HistoryReparentOp {
-    Guid128 entityGuid{};
-    Guid128 beforeParentGuid{};
-    Guid128 afterParentGuid{};
-    SceneFrame beforeLocal{};
-    SceneFrame afterLocal{};
+    editor::ParentEdit edit;
     // One exchange for an entire drop or group edit lives in HistoryRowsOp.
     // A standalone parent assignment owns its own exchange.
     std::optional<HistorySelection> selection{};
+    HistoryReparentOp(Guid128 owner, Guid128 before, Guid128 after, const SceneFrame& oldLocal,
+                      const SceneFrame& newLocal, std::optional<HistorySelection> saved = {})
+        : edit{owner, {before, oldLocal}, {after, newLocal}}, selection(std::move(saved)) {}
 };
 
 enum class EntityMetaField : u8 {
@@ -992,7 +992,8 @@ public:
     bool                  isAncestorOf(EntityId candidateAncestor, EntityId node) const;
     bool                  isTargetLinkValid(EntityId targetEntity, EntityId refEntity) const;
     bool                  wouldReparentCreateTargetCycle(EntityId id, EntityId newParent) const;
-    bool                  reparentEntity(EntityId id, EntityId newParent, bool preserveWorldFrame = true, bool recordUndo = true);
+    bool                  reparentEntity(EntityId id, EntityId newParent, bool preserveWorldFrame = true,
+                                         bool recordUndo = true, HistoryEntry* transaction = nullptr);
     bool                  reorderEntityRelativeTo(EntityId id, EntityId targetSibling, bool placeAfter, bool recordUndo = true);
     // Multi-root Objects Browser DnD (dropZone: -1=before target, 0=first child of target, +1=after target, 2=last root)
     bool                  reparentOrReorderRootsWithUndo(std::span<const EntityId> rootIds,
@@ -1439,7 +1440,7 @@ private:
     // are multiples of this power of two, including restored snapshots.
     i32                              orderSpacing_          = 16;
     bool prepareParentFrame(u32 slot, u32 parent, SceneFrame& local) const;
-    void installParentFrame(u32 slot, u32 parent, const SceneFrame& local);
+    bool installParentFrame(u32 slot, const editor::ParentEdit& edit, bool inverse, bool deferWorld = false);
     bool moveBrowserRows(std::span<const EntityId> roots, EntityId target, int zone);
     void noteSiblingOrder(i32 key) {
         if (key < firstSiblingOrder_) firstSiblingOrder_ = key;

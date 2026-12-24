@@ -1522,7 +1522,6 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             const bool beforeVis = (scene.flags()[sl] & kEntityVisible) != 0u;
             const bool beforeEn  = (scene.flags()[sl] & kEntityEnabled) != 0u;
             const EntityId beforePar = scene.parentOf(id);
-            const Guid128 beforeParG = beforePar.isValid() ? scene.guids()[scene.toDense(beforePar)] : Guid128{};
             const auto beforeLocal = scene.localFrames()[sl];
 
             // Capture full pre-edit parametric state for exact single-Undo restoration (BUG-P028)!
@@ -1736,7 +1735,9 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 }
             }
 
-            if (afterPar != beforePar && !scene.reparentEntity(id, afterPar, true, false))
+            HistoryEntry he{};
+            he.label = "Update Entity";
+            if (afterPar != beforePar && !scene.reparentEntity(id, afterPar, true, true, &he))
                 return {false, "Invalid parent or dependency cycle", {}, "INVALID_ARGUMENT"};
             if (afterName != beforeName) scene.setName(id, afterName);
             if (afterVis != beforeVis)   scene.setVisible(id, afterVis);
@@ -1752,14 +1753,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             }
             (void)kind;
 
-            HistoryEntry he{};
-            he.label = "Update Entity";
             const auto afterLocal = scene.localFrames()[scene.toDense(id)];
-            if (afterPar != beforePar) {
-                const auto afterParG = afterPar.isValid() ? scene.guids()[scene.toDense(afterPar)] : Guid128{};
-                he.ops.push_back(HistoryReparentOp{g, beforeParG, afterParG, beforeLocal, afterLocal,
-                                                   scene.captureSelection()});
-            }
             if (afterName != beforeName || afterVis != beforeVis || afterEn != beforeEn || paramsChanged) {
                 const ParamStateBag afterBag = paramsChanged ? captureParams(id) : ParamStateBag{};
                 HistoryCustomOp op{};

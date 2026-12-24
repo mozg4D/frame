@@ -102,7 +102,10 @@ def link_report(registry, sources, desktop, wasm_dir):
     # Require a code symbol with this row, comparator and contributing object.
     selection_sort = any('USelectionRow@editor@frame@@' in line and '??orderSelection@' in line
                          and ' f ' in line and line.endswith(':ungroup.cpp.obj') for line in native.splitlines())
-    parent_abi = ['frame_wasm_change_parent_v1', 'frame_wasm_order_selection_v1']
+    parent_abi = ['frame_wasm_change_parent_v1', 'frame_wasm_order_selection_v1', 'frame_wasm_write_parents_v1']
+    parent_write = 'frame::editor::writeParent'
+    if 'parent_edit.cpp' not in objects or parent_write not in pc:
+        raise ValueError('Missing portable parent writer')
     if (parent not in pc or (selection not in pc and not selection_sort)
             or not set(parent_abi) <= functions & set(exports) & refs):
         raise ValueError('Missing parent assignment or selection order link evidence')
@@ -128,7 +131,7 @@ def link_report(registry, sources, desktop, wasm_dir):
         raise ValueError('Missing portable command service or stale eligibility export')
     summary = dict(nativeMap=digest(map_file), wasmMap=digest(wasm_file),
                    commands=dict(desktop=command_symbols, wasmExports=command_abi),
-                   parentAssignment=dict(desktop=parent, selection=selection, selectionStandalone=selection in pc,
+                   parentAssignment=dict(desktop=parent, writer=parent_write, selection=selection, selectionStandalone=selection in pc,
                                          selectionSortHelper=selection_sort, wasmExports=parent_abi),
                    selection=dict(desktop=selection, wasmExports=selection_abi),
                    inspection=dict(desktop=inspection, wasmExport=inspect_abi, wasmStandalone=inspection in web),

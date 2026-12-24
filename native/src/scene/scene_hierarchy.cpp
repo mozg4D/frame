@@ -361,10 +361,8 @@ bool SceneStore::moveBrowserRows(std::span<const EntityId> roots, EntityId targe
     // A failed inverse or an overflowing local on any root rejects the entire
     // drop, including row keys. Every entry above still refers to the same scene.
     for (const auto& op : hist.ops) {
-        const auto& edit = std::get<HistoryReparentOp>(op);
-        const auto parent = edit.afterParentGuid;
-        installParentFrame(handles_.toDense(findByGuid(edit.entityGuid)),
-                           parent.isValid() ? handles_.toDense(findByGuid(parent)) : kInvalidU32, edit.afterLocal);
+        const auto& edit = std::get<HistoryReparentOp>(op).edit;
+        if (!installParentFrame(handles_.toDense(findByGuid(edit.owner)), edit, false)) return false;
     }
     if (last >= nextSiblingOrder_) nextSiblingOrder_ = static_cast<i32>(last + 16);
     writeRowKeys(state, false);
@@ -779,21 +777,29 @@ bool SceneStore::prepareParentFrame(u32 slot, u32 newParentSlot, SceneFrame& aft
     return true;
 }
 
-void SceneStore::installParentFrame(u32 slot, u32 newParentSlot, const SceneFrame& afterLocal) {
-    const bool attached = newParentSlot != kInvalidU32 && kinds_[newParentSlot] != EntityKind::Cloner;
-    parentSlots_[slot]     = newParentSlot;
-    localTransforms_[slot] = afterLocal;
-    worldTransforms_[slot] = attached
-                                 ? SceneFrame::compose(liveWorldFrame(newParentSlot), afterLocal)
-                                 : afterLocal;
+bool SceneStore::installParentFrame(u32 slot, const editor::ParentEdit& edit, bool inverse, bool deferWorld) {
+    if (slot >= count() || guids_[slot] != edit.owner) return false;
+    const auto old = parentSlots_[slot];
+    editor::ParentState state{old == kInvalidU32 ? Guid128{} : guids_[old], {}};
+    if (!editor::writeParent(state, edit, inverse)) return false;
+    const u32 parent = state.parent.isValid() ? handles_.toDense(findByGuid(state.parent)) : kInvalidU32;
+    if (state.parent.isValid() && parent == kInvalidU32) return false;
+    parentSlots_[slot] = parent;
+    localTransforms_[slot] = state.local;
+    // Replay and promotion publish many links before evaluating the tree.
+    if (!deferWorld)
+        worldTransforms_[slot] = parent != kInvalidU32 && kinds_[parent] != EntityKind::Cloner
+            ? SceneFrame::compose(liveWorldFrame(parent), state.local) : state.local;
     depthOrderDirty_      = true;
     allTransformsDirty_   = true;
     fullGpuUploadPending_ = true;
     ++structureRevision_;
     ++transformRevision_;
+    return true;
 }
 
-bool SceneStore::reparentEntity(EntityId id, EntityId newParent, bool preserveWorldFrame, bool recordUndo) {
+bool SceneStore::reparentEntity(EntityId id, EntityId newParent, bool preserveWorldFrame, bool recordUndo,
+                                HistoryEntry* transaction) {
     const u32 slot = handles_.toDense(id);
     if (slot == kInvalidU32) return false;
     if (newParent.isValid()) {
@@ -813,13 +819,17 @@ bool SceneStore::reparentEntity(EntityId id, EntityId newParent, bool preserveWo
 
     auto afterLocal = beforeLocal;
     if (preserveWorldFrame && !prepareParentFrame(slot, newParentSlot, afterLocal)) return false;
-    installParentFrame(slot, newParentSlot, afterLocal);
-
+    HistoryReparentOp op{entityGuid, oldParentGuid, newParentGuid, beforeLocal, afterLocal};
+    if (transaction) op.selection = captureSelection();
+    if (!installParentFrame(slot, op.edit, false)) return false;
     if (recordUndo) {
-        HistoryEntry h{};
-        h.label = "Reparent";
-        h.ops.push_back(HistoryReparentOp{entityGuid, oldParentGuid, newParentGuid, beforeLocal, afterLocal});
-        commitHistory(std::move(h));
+        if (transaction) transaction->ops.emplace_back(std::move(op));
+        else {
+            HistoryEntry h{};
+            h.label = "Reparent";
+            h.ops.emplace_back(std::move(op));
+            commitHistory(std::move(h));
+        }
     }
     return true;
 }
@@ -991,14 +1001,9 @@ u32 SceneStore::applyHierarchy(editor::HierarchyOp op, std::span<const EntityId>
         const EntityId parent = w.parent == newGroup ? created : entity(w.parent);
         const auto local = localTransforms_[s];
         const auto next = local.updatedMm(poses[w.node].local);
-        if (w.parent == newGroup) {
-            installParentFrame(s, handles_.toDense(parent), next);
-        } else {
-            // Deleting the old groups invalidates the entire hierarchy once.
-            localTransforms_[s] = next;
-            parentSlots_[s] = slot(w.parent);
-        }
-        if (recordUndo) hist.ops.push_back(HistoryReparentOp{guids_[s], guid(old), guid(parent), local, localTransforms_[s]});
+        HistoryReparentOp change{guids_[s], guid(old), guid(parent), local, next};
+        if (!installParentFrame(s, change.edit, false, !creates)) return 0;
+        if (recordUndo) hist.ops.emplace_back(std::move(change));
     }
     if (recordUndo) for (EntityId group : groups) {
         auto snap = snapshotEntity(group);
