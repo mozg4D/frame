@@ -1139,7 +1139,12 @@ function historyChecks() {
     });
 
   function admissionFixture() {
-    const events = [], e = load(take('    let historySerial=', '    async function undoEdit(){'), {
+    const events = [], e = load(
+      take('    let historySerial=', '    async function undoEdit(){') +
+      'let tail=Promise.resolve();const documentationAdmissions=[];' +
+      take('      function enqueueCommand(', '      async function settleDocument('), {
+      FrameWasmCore: frameWasm, editorOperations: {'edit.history': 8},
+      api: {}, heldPointers: new Set(), boxDrag: null, drag: null, numericSession: null, treeGesture: null,
       scene: {}, objectActionQueue: Promise.resolve(), polygonClick: Promise.resolve(),
       selectionPending: Promise.resolve(), selectionQueue: Promise.resolve(), editSerial: Promise.resolve(),
       gizmoSession: null, polygonTools: {mode: 'lineCut'}, renderAttributes: no,
@@ -1177,6 +1182,42 @@ function historyChecks() {
     e.objectActionQueue = Promise.resolve();
     await e.requestHistory(false);
     assert.deepEqual(e.events, ['end tool', 'redo']);
+    assert.equal(run(e, 'historyRequests'), 0);
+  });
+  check('History checks for an active Browser gesture after the preceding command settles', async () => {
+    const e = admissionFixture();
+    const prior = e.enqueueCommand(() => { e.treeGesture = {}; });
+    await assert.rejects(e.requestHistory(true), {code: 'BUSY'});
+    await prior;
+    assert.deepEqual(e.events, []);
+    e.treeGesture = null;
+    await e.requestHistory(true);
+    assert.deepEqual(e.events, ['end tool', 'undo']);
+  });
+  check('History joins the API queue without blocking an earlier settlement or releasing another ticket', async () => {
+    const e = admissionFixture();
+    const first = e.enqueueCommand(async () => {
+      await run(e, 'historySerial');
+      e.events.push('first');
+    });
+    e.undoEdit = async () => {
+      assert.equal(frameWasm.openCommand(8, 1, false, false, false), 0);
+      e.events.push('undo');
+    };
+    const key = e.requestHistory(true), last = e.enqueueCommand(() => e.events.push('last'));
+    await Promise.all([first, key, last]);
+    assert.deepEqual(e.events, ['first', 'end tool', 'undo', 'last']);
+    const ticket = frameWasm.openCommand(8, 1, false, false, false);
+    assert.ok(ticket);
+    try {
+      await assert.rejects(e.requestHistory(false), {code: 'BUSY'});
+      assert.equal(frameWasm.openCommand(8, 1, false, false, false), 0);
+      await e.requestHistory(false, true);
+      assert.equal(frameWasm.commandStep(ticket, true), 2);
+    } finally {
+      frameWasm.closeCommand(ticket);
+    }
+    assert.equal(e.events.filter(x => x === 'redo').length, 1);
     assert.equal(run(e, 'historyRequests'), 0);
   });
   check('Chronological arbitration interleaves UI, metadata and geometry in every ordering', async () => {

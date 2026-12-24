@@ -102,13 +102,17 @@ export async function documentInput(host,call,input){
     await assert.rejects(call('scene.group',{ids:[b.hash]}),
       error=>error.code==='BUSY'||/BUSY|active editor gesture|active gesture/i.test(error.message));
   }finally{await input.release();}
-  await check('drop',dropped,['A']);
+  await check('drop',dropped,['A'],false,'A');
+  await input.click(b);
+  await check('change after drop',dropped,['B'],false,'B');
   await input.key('undo');
-  await check('undo drop',moved,['A']);
+  await check('undo drop',moved,['A'],false,'A');
+  await input.click(gap);
+  await check('change after undo',moved,['Gap'],false,'Gap');
   await input.key('redo');
-  await check('redo drop',dropped,['A']);
+  await check('redo drop',dropped,['B'],false,'B');
   await input.key('undo');
-  await check('restore',moved,['A']);
+  await check('restore',moved,['Gap'],false,'Gap');
   console.log('PASS',host,'Browser BUSY, drop across Gap, selection, local/world and history');
   for(const menu of [false,true]){
     const label=menu?'Browser menu':'Alt+G';
@@ -129,10 +133,12 @@ export async function documentInput(host,call,input){
   }
   await input.menu(objects.get('Group'),'Ungroup');
   await check('menu ungroup',lifted,['B','A']);
+  await input.click(b);
+  await check('change after ungroup',lifted,['B'],false,'B');
   await input.key('undo');
-  await check('undo ungroup',grouped,['Group']);
+  await check('undo ungroup',grouped,['Group'],false,'Group');
   await input.key('redo');
-  await check('redo ungroup',lifted,['B','A']);
+  await check('redo ungroup',lifted,['B'],false,'B');
   console.log('PASS',host,checks,'input states including Alt+G, Group and Ungroup menus');
   return checks;
 }

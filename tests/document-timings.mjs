@@ -7,7 +7,9 @@ import {cpus,release,totalmem} from 'node:os';
 import {counterReader,desktopHost,digest,driver,output,webHost,withBuilds} from './ungroup-baseline-hosts.mjs';
 
 const nested=process.argv.includes('--nested');
-const warmup=nested?5:2, samples=nested?40:10;
+const history=process.argv.includes('--history');
+assert.ok(!nested||!history,'Choose one fixture per measurement');
+const warmup=nested||history?5:2, samples=nested||history?40:10;
 const ms=x=>Number(x.toFixed(4));
 const bytes=x=>Buffer.byteLength(JSON.stringify(x??null));
 function stats(raw) {
@@ -85,13 +87,64 @@ async function prepareNested(call,checkGroups){
   };
 }
 
+// Keep one group edit live. Replacing the selection before each direction
+// exercises the exchanged membership and focus. Time only the history call.
+// Record the older hosts' actual selections, even when the old contract differs.
+async function prepareHistory(call,verify){
+  await call('scene.new');
+  const create=async name=>(await call('scene.create',{type:'group',name})).hash;
+  const a=await create('A'),gap=await create('Gap'),b=await create('B');
+  await call('transform.set',{ids:[b],coordinates:'world',channel:'position',axis:0,value:42.25});
+  const select=(...ids)=>call('scene.select',{ids});
+  await select(gap,b);
+  await call('scene.group',{ids:[a,b]});
+  const state=await call('scene.inspect',{});
+  const names=new Map([[a,'A'],[gap,'Gap'],[b,'B']]);
+  const group=state.objects.find(o=>!names.has(o.hash)).hash;
+  names.set(group,'Group');
+  const camera=digest(JSON.stringify(state.view.camera));
+  return async()=>{
+    const durations={},sizes={},fixture={camera};
+    for(const action of ['undo','redo']){
+      const undo=action==='undo';
+      if(undo)await select(a,gap);
+      else await select(gap,b);
+      const args={action},start=performance.now();
+      const result=await call('edit.history',args);
+      durations[action]=ms(performance.now()-start);
+      sizes[action]={request:bytes(['edit.history',args]),reply:bytes(result)};
+      const {objects,selection}=await call('scene.inspect',{});
+      const byId=new Map(objects.map(o=>[o.hash,o]));
+      assert.equal(objects.length,undo?3:4);
+      assert.equal(byId.has(group),!undo);
+      for(const id of [a,b,gap]){
+        const row=byId.get(id);
+        assert.equal(row.parent,undo||id===gap?null:group);
+        assert.equal(row.worldMatrix[12],id===b?42.25:0);
+      }
+      const focus=fixture[action]={
+        order:objects.map(o=>names.get(o.hash)),
+        selected:selection.objects.map(id=>names.get(id)),
+        primary:names.get(selection.primary)??null
+      };
+      if(verify){
+        assert.deepEqual(focus.order,undo?['B','Gap','A']:['Group','B','Gap','A']);
+        assert.deepEqual(focus.selected,undo?['B','Gap']:['Gap','A']);
+        assert.equal(focus.primary,undo?'Gap':'A');
+      }
+    }
+    return {durations,sizes,fixture};
+  };
+}
+
 async function measure(build,backend,counters) {
   const host=await (backend==='web'?webHost:desktopHost)(build.dir);
   try {
     assert.equal((await host.call('diagnostics.frame')).coreSourceId,build.coreSourceId);
-    const run=nested?await prepareNested(host.call,backend==='web'||build.label==='current'):()=>replay(host.call);
+    const run=history?await prepareHistory(host.call,build.label==='current'):
+      nested?await prepareNested(host.call,backend==='web'||build.label!=='original'):()=>replay(host.call);
     const {fixture,durations:coldMs}=await run();
-    if(!nested && build.label==='current'){
+    if(!nested && !history && build.label==='current'){
       assert.deepEqual(fixture.before,['B','A','P']);
       assert.deepEqual(fixture.after,['Group','B','A','P']);
       assert.ok(fixture.returnedHash && fixture.helpers);
@@ -113,7 +166,7 @@ async function measure(build,backend,counters) {
     assert.ok(Number.isSafeInteger(cpuCycles) && cpuCycles>0);
     const block={cpuCycles,cpuMs:ms(after.cpuMs-before.cpuMs),gpuEngineMs:ms(after.gpuEngineMs-before.gpuEngineMs),before,after};
     const summary=Object.fromEntries(Object.entries(raw).map(([name,r])=>[name,stats(r)]));
-    const metric=nested?'inspect.nested':'scene.group';
+    const metric=history?'redo':nested?'inspect.nested':'scene.group';
     console.log(build.label,backend,metric,'median',summary[metric].median,'ms');
     return {build:build.label,backend,adapter:host.adapter,launchMs:ms(host.startup),fixture,coldMs,raw,summary,sizes,block};
   }finally{await host.close();}
@@ -141,7 +194,7 @@ await withBuilds(async builds=>{
       }
     }
     const report={machine,source,warmup,samples,builds:builds.map(({dir,...b})=>b),runs,review};
-    writeFileSync(join(output,nested?'document-nested.json':'document-timings.json'),JSON.stringify(report,null,2)+'\n');
-    console.log('PASS',nested?'nested group inspection':'ordered reparent and group replay','timing signals for review',review.length);
+    writeFileSync(join(output,history?'document-history.json':nested?'document-nested.json':'document-timings.json'),JSON.stringify(report,null,2)+'\n');
+    console.log('PASS',history?'live selection on Undo and Redo':nested?'nested group inspection':'ordered reparent and group replay','timing signals for review',review.length);
   }finally{counters.close();}
 });

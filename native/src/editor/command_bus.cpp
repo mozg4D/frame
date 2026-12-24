@@ -11,20 +11,10 @@
 
 namespace frame::editor {
 
-CreationSelection captureSelectionGuids(const SceneStore& scene) {
-    CreationSelection result{};
-    const auto primary = scene.selectedEntity();
-    for (EntityId id : scene.selectionOrder()) {
-        result.ordered.push_back(scene.guids()[scene.toDense(id)]);
-        if (id == primary) result.primary = result.ordered.back();
-    }
-    return result;
-}
-
 void commitCreationWithSelection(SceneStore& scene,
                                  HistoryEntry&& history,
                                  EntityId created,
-                                 CreationSelection beforeSelection) {
+                                 HistorySelection beforeSelection) {
     const Guid128 createdGuid = scene.guids()[scene.toDense(created)];
     HistoryCustomOp selection{};
     selection.approxBytes = static_cast<u64>(beforeSelection.ordered.capacity() + 2) * sizeof(Guid128);
@@ -51,7 +41,7 @@ void commitCreationWithSelection(SceneStore& scene,
 EntityId createSelectedEntityWithUndo(SceneStore& scene,
                                      const EntityCreateDesc& desc,
                                      const std::string& label) {
-    auto beforeSelection = captureSelectionGuids(scene);
+    auto beforeSelection = scene.captureSelection();
     const EntityId id = scene.createEntity(desc, SceneStore::Insert::Front);
     HistoryEntry history{};
     history.label = label;

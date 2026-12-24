@@ -1394,7 +1394,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     d.meshIndex = static_cast<u32>(meshes->size());
                     meshes->push_back(std::move(loaded.mesh));
                 }
-                auto beforeSelection = captureSelectionGuids(scene);
+                auto beforeSelection = scene.captureSelection();
                 const EntityId id = scene.createEntity(d, SceneStore::Insert::Front);
                 if (!loaded.materialTags.empty()) scene.setMaterialTags(id, std::move(loaded.materialTags));
                 if (t == "car" && desiredPreset != "blue") scene.applyStockCarColorPreset(id, desiredPreset, false);
@@ -1739,9 +1739,8 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             const Mat4d afterLocal = scene.localTransforms()[scene.toDense(id)];
             if (afterPar != beforePar) {
                 const auto afterParG = afterPar.isValid() ? scene.guids()[scene.toDense(afterPar)] : Guid128{};
-                auto focus = captureSelectionGuids(scene);
                 he.ops.push_back(HistoryReparentOp{g, beforeParG, afterParG, beforeLocal, afterLocal,
-                                                   true, std::move(focus.ordered), focus.primary});
+                                                   scene.captureSelection()});
             }
             if (afterName != beforeName || afterVis != beforeVis || afterEn != beforeEn || paramsChanged) {
                 const ParamStateBag afterBag = paramsChanged ? captureParams(id) : ParamStateBag{};

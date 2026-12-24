@@ -56,6 +56,8 @@ if (project === 'FrameNative') {
      '    if (op == HierarchyOp::Ungroup) trace::event(recordUndo && !hist.ops.empty() ? "apply" : "unowned", groups.size(), selected.size());']
   ]);
   instrument('scene/scene_history.cpp', [
+    ['bool SceneStore::undo() {', '    trace::onHistory(false);'],
+    ['bool SceneStore::redo() {', '    trace::onHistory(true);'],
     ['    atomic_ = std::move(batch);', '    trace::begin();'],
     ['        atomic_.entries.push_back(std::move(entry));', '        trace::event("stage");'],
     ['    historyBytes_ += entry.approxBytes();\n    undoStack_.push_back(std::move(entry));', '    trace::event("commit");'],

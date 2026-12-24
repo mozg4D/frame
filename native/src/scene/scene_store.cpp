@@ -69,7 +69,9 @@ u64 HistoryEntry::approxBytes() const {
             } else if constexpr (std::is_same_v<T, HistoryBatchDeleteOp>) {
                 total += vectorHeapBytes(item.records);
             } else if constexpr (std::is_same_v<T, HistoryReparentOp>) {
-                total += vectorHeapBytes(item.selection);
+                if (item.selection) total += vectorHeapBytes(item.selection->ordered);
+            } else if constexpr (std::is_same_v<T, HistoryRowsOp>) {
+                total += vectorHeapBytes(item.keys) + vectorHeapBytes(item.selection.ordered);
             } else if constexpr (std::is_same_v<T, HistoryEntityMetaOp>) {
                 std::visit([&](const auto& pay) {
                     using P = std::decay_t<decltype(pay)>;

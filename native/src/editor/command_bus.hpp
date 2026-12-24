@@ -150,17 +150,10 @@ struct HostViewportAccessor {
     std::function<u32(CanonicalMesh&&)> addStockMesh{};
 };
 
-// Creation commands restore their before/after selection in the same history
-// entry as the authored entities. Keep the ordered list and primary separate.
-struct CreationSelection {
-    std::vector<Guid128> ordered;
-    Guid128 primary;
-};
-CreationSelection captureSelectionGuids(const SceneStore& scene);
 void commitCreationWithSelection(SceneStore& scene,
                                  HistoryEntry&& history,
                                  EntityId created,
-                                 CreationSelection beforeSelection);
+                                 HistorySelection beforeSelection);
 EntityId createSelectedEntityWithUndo(SceneStore& scene,
                                      const EntityCreateDesc& desc,
                                      const std::string& label);

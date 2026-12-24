@@ -41,7 +41,7 @@ std::vector<EntityId> generatorInputs(const SceneStore& scene, std::span<const E
 
 CommandResult wrapChildren(SceneStore& scene, const EntityCreateDesc& d, std::span<const EntityId> children,
                            const std::string& label, bool markCad = true) {
-    auto beforeSelection = captureSelectionGuids(scene);
+    auto beforeSelection = scene.captureSelection();
     const EntityId owner = scene.createEntity(d, SceneStore::Insert::Front);
     const Guid128 parentGuid = scene.guids()[scene.toDense(owner)];
     HistoryEntry hist{};

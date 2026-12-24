@@ -1,7 +1,7 @@
 // The raw pipe must expose structured results. Do not let a harness silently
 // turn an old success message into a passing command contract.
 import assert from 'node:assert/strict';
-import {documentHierarchy,parentAssignment,absolutePosition,objectSelection,groupInspection} from './document-hierarchy.mjs';
+import {documentHierarchy,parentAssignment,absolutePosition,objectSelection,groupInspection,hierarchyReplay,historyFifo} from './document-hierarchy.mjs';
 import {launch,ready} from '../tools/browser.mjs';
 import {connectNativeBridge,repoRoot,option} from './native-test-harness.mjs';
 import {resolve} from 'node:path';
@@ -255,6 +255,12 @@ try {
   try {
     for (const [name,args] of [['scene.ungroup',{}],['api.batch',{commands:[lift(parent.hash)]}]])
       assert.equal((await rawWeb(name,args)).code,'BUSY');
+    assert.equal(await page.evaluate(()=>frameEngine.undoEdit().then(()=>null,e=>e.code)),'BUSY');
+    const operationError=()=>page.locator('#frame-engine-canvas').getAttribute('data-operation-error');
+    const previous=await operationError();
+    await page.keyboard.press('Control+z');
+    await web('scene.inspect');
+    assert.equal(await operationError(),previous);
     await web('collab.participants');
     assert.ok((await web('scene.inspect')).objects.some(o=>o.hash===parent.hash && o.sources[0]===child.hash));
   } finally {await page.mouse.up();}
@@ -263,7 +269,7 @@ try {
   assert.deepEqual((await web('scene.inspect')).selection.objects,[child.hash]);
   await web('edit.history',{action:'undo'});
   assert.equal((await web('scene.inspect')).objects.find(o=>o.hash===child.hash).parent,parent.hash);
-  console.log('PASS Browser context menu, held pointer BUSY, coordination read, Undo');
+  console.log('PASS Browser context menu, held pointer BUSY for API and window history, coordination read, Undo');
   const documentStates=await documentHierarchy('PWA',web);
   assert.equal(await documentHierarchy('EXE',desktop.call),documentStates);
   const parentStates=await parentAssignment('PWA',web,rawWeb);
@@ -274,6 +280,9 @@ try {
   assert.equal(await objectSelection('EXE',desktop.call,rawDesktop),selectionStates);
   const inspectionStates=await groupInspection('PWA',web,rawWeb);
   assert.equal(await groupInspection('EXE',desktop.call,rawDesktop),inspectionStates);
+  const fifo=await historyFifo(page);
+  const replayStates=await hierarchyReplay('PWA',web,rawWeb);
+  assert.equal(await hierarchyReplay('EXE',desktop.call,rawDesktop),replayStates);
   await selectionInputs('PWA',web,rawWeb);
   await selectionInputs('EXE',desktop.call,rawDesktop);
   const browser=await probe('PWA',web,rawWeb);
@@ -285,7 +294,7 @@ try {
   await mkdir(dir,{recursive:true});
   const exe=createHash('sha256').update(await readFile(executable)).digest('hex');
   await writeFile(resolve(dir,'command-contract.json'),JSON.stringify({coreSourceId,exe,adapter,dx12,
-    descriptors:['scene.ungroup','scene.group','scene.select','scene.inspect','api.batch'],documentStates,parentStates,positionStates,selectionStates,inspectionStates,browserMenu:true,gesture:true,browser,native},null,2)+'\n');
+    descriptors:['scene.ungroup','scene.group','scene.select','scene.inspect','api.batch'],documentStates,parentStates,positionStates,selectionStates,inspectionStates,replayStates,fifo,browserMenu:true,gesture:true,browser,native},null,2)+'\n');
   console.log('PASS command contract',coreSourceId);
 } finally {
   await desktop?.close();
