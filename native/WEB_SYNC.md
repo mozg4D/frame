@@ -2,6 +2,52 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U2.2 Position replay and history limits
+
+[Measured pair 78a675d](https://github.com/mozg4D/frame/commit/78a675dd0ef1a009ea593768078c77a8898b5847) · [Receipt and samples](evidence/U2.2u.json) · [Reproduction](../tests/NATIVE_TESTING.md#small-document-hierarchy-u22)
+
+The [previous browser](evidence/U2.2t.json) advanced the journal in eight attempts to restore a position whose owner had disappeared. Replaying one move also overwrote independent edits to the owner, its parent and a child. A selection that referred to the missing owner could mask the first defect.
+
+The PWA now checks position owners alongside hierarchy changes in replay order before making the first write. It rejects all 16 attempts, including repeated requests, and completes eight retries after repair. The [desktop tests](src/tests/main_tests.cpp) exercise the corresponding projection. Both hosts can undo and redo a batch that creates a group, moves it and removes it again. In the private Hub trace each host entered the position writer once in the batch and four times in history. Three writes were forward and two were inverse. All five had a command owner.
+
+The PWA retains the owner GUID, the two translation endpoints and only those pivots that the move froze. [The portable writer](src/editor/position.cpp) applies the endpoints to the live local frame. An independently edited pivot survives both directions. Active gestures keep the temporary state required to cancel. Eight browser exchanges check the live basis, pivot, parent and child frames, including a shear term of 2^-42.
+
+### Browser history charges
+
+The first edit sets world X to 42.25 mm and freezes missing pivot defaults. The test then clears history and sets X to −13.5 mm. It checks both endpoints and the raw frame records on Undo and Redo. The values are bytes charged to edit history.
+
+| Scene | First edit, U2.2t | First edit, U2.2u | Second edit, U2.2t | Second edit, U2.2u |
+| --- | ---: | ---: | ---: | ---: |
+| One object | 2,806 | 748 | 3,190 | 336 |
+| Parent, owner, one child | 6,434 | 860 | 7,010 | 336 |
+| Parent, owner, 33 children | 67,604 | 4,444 | 74,324 | 336 |
+
+### Oldest retained action
+
+A parent change and a position in the same batch could previously split at the history limit. Evicting only the other half still let an older snapshot undo changes across the missing step. The PWA now retires every earlier action on the affected branch through the complete evicted transaction. It defers trimming the opposite branch until the exchange ends.
+
+Both 500-step runs exhausted Undo exactly at the retained boundary. The parent link and X = 42.25 mm survived an extra Undo, then all 500 steps replayed. Private one-step and two-step cases cover both journal orders, an older unrelated edit, ordinary and atomic changes, and pressure from a mesh edit. The CPU cases also cover UI byte limits, archived geometry, Redo and release of the active GPU record.
+
+### Group name storage
+
+The [Linux job for U2.2t](https://github.com/mozg4D/frame/actions/runs/51626875150/job/159576236376) found five failures on clearing a long group name. We reproduced all five with GCC 15.2 and libstdc++ on Windows. Assigning an empty string could retain the old capacity on both the live and archived rows. Swapping the strings when setting the name and capturing the removed group releases that storage. All 1,834 assertions in the same portable suite then passed with both GCC and MSVC.
+
+### Timing review
+
+Each of two rounds passed 12 isolated launches and 138 series. One launch with unavailable Windows counters was discarded and repeated. Relative to U2.2t the budget check flagged 47 metrics in the first round and 17 in the second. Three repeated, covering the worst browser atomic Undo time and desktop p95 and worst time for explicit promotion. The historical comparison against the original build flagged 47 and 22 metrics, with 14 repeats. Two more launches per build ran 30 repetitions of the affected scenarios, with U2.2t first and last. None of the three remained separated. The worst browser atomic Undo was 16.1789 and 15.1191 ms on the previous pair and 14.2872 and 14.6374 ms on the new one. Desktop explicit promotion p95 was 0.1776 and 0.1866 ms before and 0.1936 and 0.153 ms after.
+
+The group reply fixture flagged four metrics and then two. Only the browser median for `scene.update` repeated. Pooling 160 samples per build, its median went from 3.3298 to 3.4553 ms and p95 from 4.2596 to 4.4363 ms. The browser median for explicit promotion moved from 17.258 to 17.3084 ms. With the current web build first and last and 60 samples per launch, the previous update medians were 3.2073 and 3.1816 ms and the new ones 3.0508 and 3.2877 ms. The median separation did not persist. This control flagged p95 for update and explicit promotion.
+
+The history fixture flagged six metrics and then four. Browser Redo p95 and worst time repeated. Across 160 measurements per build, browser Undo and Redo medians moved from 3.9995 and 4.0838 to 4.0609 and 4.1782 ms. Desktop medians moved from 0.1956 and 0.1922 to 0.2006 and 0.1954 ms. Browser Redo p95 went from 4.5265 to 5.0774 ms. A reversed browser control with 60 samples per launch measured Redo p95 at 4.3055 and 4.5162 ms before and 4.7459 and 4.6019 ms after. The worst times were 4.6573 and 4.6845 ms before and 5.3787 and 7.3159 ms after. Both increases persisted. The control also flagged Undo median, p95 and worst time. These figures include the browser and API round trip. Keep this regression visible through the replay work. The timing limits are unchanged.
+
+### Verification and size
+
+Both the private and release Hub runs covered 553 states per host on RTX 2080 Ti at DPR 1. The release pair passed U0, standalone and both Player checks. Three MSVC suites passed 2,805 assertions. The browser polygon gesture tests passed on buffer and paged storage with no WebGPU validation errors. The 213 WASM checks, syntax, web sync, CPU Scene Control, history, affine, transform notification, HASH, focused animation and texture checks, inventory tests and budget self-test passed. The inventory covered 153 commands and 35 shared routes. Private link maps agreed with release code and WASM.
+
+Relative to U2.2t the page added 2,354 raw / 1,243 gzip-9 bytes, the standalone editor 1,656 / 1,226 and the EXE 1,247 / 1,249. Only the overlay changed size in the EXE. WASM retained its raw and gzip-9 size and export count and shrank by 327 Brotli-11 bytes. The worker retained its size. Relative to `f0c7990`, raw / gzip-9 increases were 62,988 / 18,297 bytes for the page, 324,861 / 176,347 for the EXE and 112,308 / 17,612 for WASM, with 18 more exports and 14,024 extra Brotli-11 bytes.
+
+**U2.2 remains open.** The two hosts still decide replay order independently. The desktop walks one entry in forward or reverse order. The PWA compares UI, metadata and geometry sequences, then merges the projected dependencies again. A private browser fixture assigned the same serial to a UI record and a position. Both orders advanced in each direction. This test injects a fault directly into the journal. No public path that produces duplicate serials is known. Move that decision into portable code and use one order for admission and execution. Keep separate host storage visible until the remaining writes have been demonstrated. Broad manual acceptance remains on hold.
+
 ## U2.2 Live group properties
 
 [Measured pair e9e9ef5](https://github.com/mozg4D/frame/commit/e9e9ef521a9cb30830244767ab1ee7ee590cf2d5) · [Receipt and samples](evidence/U2.2t.json) · [Reproduction](../tests/NATIVE_TESTING.md#small-document-hierarchy-u22)
