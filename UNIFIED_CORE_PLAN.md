@@ -1,6 +1,6 @@
 # Frame unified core plan
 
-**U2.3 in progress. Hold broad manual acceptance.** The [common HASH field decisions](native/WEB_SYNC.md#u23-owner-fields-and-folding) now cover type, name, parent and flags. Preserve explicit pivots and verify temporary storage on export. The first release candidate for user review must pass [the acceptance checklist](#manual-acceptance). Keep completed evidence in the sync log. This file is the single active migration backlog for both editors.
+**U2.3 in progress. Hold broad manual acceptance.** Both hosts now preserve [frozen group origins](native/WEB_SYNC.md#u23-frozen-group-origins) on cross-save. Reduce temporary memory on desktop export and check remaining document defaults. The first release candidate for user review must pass [the acceptance checklist](#manual-acceptance). Keep completed evidence in the sync log. This file is the single active migration backlog for both editors.
 
 **Goal.** A user can validate a project in the PWA and trust the same modeling operations in the Windows editor. An edit from the Browser, a viewport, a numeric field, a script, a plugin or AI must reach the same operation. Working PWA behavior is the starting reference. Preserve the UI. When either implementation violates an invariant, write the intended behavior and a failing test before porting it. Protect existing documents and precision.
 
@@ -131,7 +131,8 @@ For the U1 inventory, store one row per behavior and input route with the follow
   - [x] Retain exact UTF-8 names and group flags. Check compact camera records on desktop API export, subsequent layout and shading changes and reopening. [Results](native/evidence/U2.3a.json).
   - [x] Share typed metadata framing and compression. Compare complete records after cross-save and both browser output paths at the boundaries of the encoding window. [Measurements](native/evidence/U2.3b.json).
   - [x] Share type, name, parent and flags decisions. Check all eight flag combinations after cross-open and Ungroup/Undo. Exercise the Windows tree through Left, Right and reopening. [Results](native/evidence/U2.3c.json).
-  - [ ] Preserve explicit group pivots through moves, history and cross-save. The PWA freezes Parent, A and B on a move to 42.25 mm. The EXE drops those three identity records. Share matrix and pivot omission and check document defaults.
+  - [x] Preserve explicit group origins through moves, Undo, Redo, Escape and cross-save. Share matrix, pivot and unit omission. [Results](native/evidence/U2.3d.json).
+  - [ ] Account for the extra default material records and the initial perspective camera. Preserve authored materials, including any named Default, and imported views.
   - [ ] Bound temporary storage on desktop export and measure it on both hosts. Keep file access and GPU data movement local. Verify cleanup on release and failure.
 
 **Dependency rule.** Complete U0–U2 before broad changes. Expand the document in U3. U4–U9 can then proceed by feature dependencies. Move each feature's save records, API, diagnostics, UI and tests in the same step. Start U10 with the first operation and finish after all families. Reserve U11 for the complete candidate. Coordinate changes to shared dispatch, history and generated outputs through one integration branch at a time.
