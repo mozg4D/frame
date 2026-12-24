@@ -7,7 +7,7 @@
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
 <meta name="frame-wasm" content="sha256-WAtZKwn8y7JLMik2MLdBeSAinesGXpQA/fD6c6f4zmI=">
-<meta name="frame-version" content="2026 24 dec 16:21">
+<meta name="frame-version" content="2026 24 dec 16:51">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -17192,10 +17192,11 @@ function checkpoint(before) {
     aliases = frameChangedMaterials.size ? frameShareBoundMaterials(frameChangedMaterials) : undefined;
   frameChangedMaterials.clear();
   const edits = arguments[1]?.parentEdits;
-  const removedCards = visibilityOnly || old.parentOnly ? null : framePruneRemovedMaterials(old);
+  const compact = old.parentOnly || old.groupOnly;
+  const removedCards = visibilityOnly || compact ? null : framePruneRemovedMaterials(old);
   // A type or object-count change already proves that the transaction changed
   // the document. Only the pre-edit snapshot enters the undo stack.
-  if (!edits && !old.parentOnly && old.nodes.length===nodes.length && old.nodes.every((n,i)=>n.type===nodes[i].type) &&
+  if (!edits && !compact && old.nodes.length===nodes.length && old.nodes.every((n,i)=>n.type===nodes[i].type) &&
       FrameHash.sameSnapshotContent(before, snapshot()))
     return aliases;
   FrameAuthorData.changed();
@@ -17204,7 +17205,7 @@ function checkpoint(before) {
     timeline.restoreFrame = true;
   if (timeline && timeline.total !== timelineTotal)
     timeline.restoreTotal = true;
-  const oldCameras = old.parentOnly ? [] : old.nodes.filter(n => n.type === 'render');
+  const oldCameras = compact ? [] : old.nodes.filter(n => n.type === 'render');
   if (oldCameras.length) {
     const liveHashes = new Set(nodes.map(q => q.nativeHash));
     const cameras = oldCameras.filter(n => liveHashes.has(n.nativeHash));
@@ -17247,7 +17248,7 @@ function checkpoint(before) {
   return aliases;
 }
 function commit(action, refresh = true) {
-  const before = snapshot();
+  const before = arguments[2]?.createGroup && window.frameEngine?.groupSnapshot?.() || snapshot();
   frameUITransaction++;
   try {
     action();
@@ -17350,8 +17351,8 @@ async function frameUndoUI(back) {
   if (!from.length) return;
   const target = from.at(-1), state = FrameHash.openSnapshot(target);
   const writes = arguments[1]?.get(target) ?? window.frameEngine?.prepareHistoryWrite?.(state, back);
-  if (state.parentOnly) {
-    const reverse = window.frameEngine.exchangeParentEdit(state, writes);
+  if (state.parentOnly || state.groupOnly) {
+    const reverse = window.frameEngine.exchangeHierarchyEdit(state, writes);
     frameHierarchySnapshots.add(reverse);
     from.pop();
     to.push(reverse);
@@ -17462,7 +17463,7 @@ function add(type){
   frameObjectSelectionAction();selectionArea='objects';numericSession?.input.blur();numericSession?.finish(true);
   if($('frame-engine-canvas').dataset.elementMode!=='object')window.frameEngine?.setViewerMode('element','object');
   const lightPlacement=type==='infinite'?window.frameEngine?.infinitePlacement?.():null;
-  const journal={};
+  const journal={createGroup:type==='group'};
   commit(() => {
       const source = node(treeOrder().find(id => selected.has(id)) || focusId), n = createOwner(type,null,undefined,journal);
       if (isSplineObject(n)) window.frameEngine?.initializeSplineCreation(n);
@@ -63471,17 +63472,36 @@ state.pending = false; }
     function selectionConflict(){
       throw Object.assign(Error('Selection history no longer matches this document'),{code:'HISTORY_CONFLICT'});
     }
+    // During admission a creation can supply a member for the next record.
+    // Only the affected rows need temporary slots. The dense scene is shared.
+    function historyRows(rows){
+      const lookup=rows===nodes?frameLookupNode:createFrameNodeLookup(()=>rows);
+      const changed=new Map(),added=[],handles=new Map();
+      const at=slot=>slot<rows.length?rows[slot]:added[slot-rows.length];
+      function slotOf(hash){
+        if(changed.has(hash))return changed.get(hash);
+        const row=lookup(hash,'nativeHash');
+        return row?lookup(row.id,'slot'):0xffffffff;
+      }
+      function project(hash,row){
+        if(!row){changed.set(hash,0xffffffff);return;}
+        const prior=handles.get(row.id)??lookup(row.id);
+        if(prior&&slotOf(prior.nativeHash)!==0xffffffff)selectionConflict();
+        handles.set(row.id,row);
+        changed.set(hash,rows.length+added.length);
+        added.push(row);
+      }
+      return {rows,slotOf,at,project,get count(){return rows.length+added.length;}};
+    }
     function prepareSelectionWrite(state,projection){
-      const list=state.nodes??projection;
+      const list=state.nodes??projection?.rows;
       let record=state.selectionRecord,slots;
       if(record){
         const count=record.byteLength/16-1;
         slots=new Uint32Array(count);
-        const lookup=list===nodes?frameLookupNode:createFrameNodeLookup(()=>list);
         for(let i=0;i<count;i++){
           const hash=FrameHash.hex(record.subarray(16+i*16,32+i*16));
-          const owner=lookup(hash,'nativeHash');
-          slots[i]=owner?lookup(owner.id,'slot'):0xffffffff;
+          slots[i]=projection.slotOf(hash);
         }
       }else{
         // Full UI snapshots already own their target rows. Non-object
@@ -63503,18 +63523,31 @@ state.pending = false; }
         if(!record)return null;
         slots=Uint32Array.from(state.selection,id=>byId.get(id));
       }
-      const write=FrameWasmCore.writeSelection(record,slots,list.length);
+      const write=FrameWasmCore.writeSelection(record,slots,state.selectionRecord?projection.count:list.length);
       if(!write)selectionConflict();
-      const members=new Set();
-      for(const slot of write.slots)members.add(list[slot].id);
+      const at=state.selectionRecord?projection.at:slot=>list[slot],members=new Set();
+      for(const slot of write.slots)members.add(at(slot).id);
       if(members.size!==slots.length)selectionConflict();
-      return {members,primary:list[write.primary]?.id??null};
+      return {members,primary:at(write.primary)?.id??null};
     }
-    function prepareHistoryWrite(state,back,links,projection=nodes){
+    function prepareHistoryWrite(state,back,links,projection){
+      if(state.selectionRecord)projection??=historyRows(nodes);
       const groups=state.groupEdits&&frameProjectGroups(state.groupEdits,back,links,state.nodes);
+      let groupRow;
+      if(state.groupOnly){
+        const [[hash,parent]]=groups,row=state.groupRow;
+        if(parent===undefined?!!row:!row||row.type!=='group'||row.nativeHash!==hash)parentConflict();
+        if(row){
+          [groupRow]=FrameAuthorData.restoreNodes([row],[]);
+          if(groupRow.pluginRecords?.$frameRecords)
+            groupRow.pluginRecords=FramePluginRecords.restore(groupRow.pluginRecords);
+          if(groupRow.authorData)FrameAuthorData.reserveNodes([groupRow]);
+        }
+        projection.project(hash,row);
+      }
       const selection=prepareSelectionWrite(state,projection);
       const parents=state.parentEdits&&prepareParentWrites(state.parentEdits,back,state.nodes,null,links);
-      return {parents,selection,groups};
+      return {parents,selection,groups,groupRow};
     }
     // Validate a whole atomic group before its first step. Carry only changed
     // links across records. A metadata snapshot cannot repair a stale link by
@@ -63528,23 +63561,23 @@ state.pending = false; }
       // Its dependencies must be admitted before that transform replays.
       if(last===stack.length)return null;
       const plan=new Map(),links=new Map();
-      let current,projection=nodes;
+      let current,projection=historyRows(nodes);
       for(let i=stack.length-1;i>=last;i--){
         const state=FrameHash.openSnapshot(stack[i]);
         if(state.parentEdits||state.groupEdits){
           const writes=prepareHistoryWrite(state,back,links,projection);
           plan.set(stack[i],writes);
           if(writes.parents)for(const [hash,row] of writes.parents)links.set(hash,row.parent);
-          if(writes.groups)for(const [hash,parent] of writes.groups)links.set(hash,parent);
-        }
-        if(i>last&&state.nodes&&!frameStableRows.has(stack[i])){
-          projection=state.nodes;
-          if(state.groupEdits){
-            if(current)for(const [hash,parent] of plan.get(stack[i]).groups){
+          if(writes.groups)for(const [hash,parent] of writes.groups){
+            links.set(hash,parent);
+            if(current){
               if(parent===undefined)current.delete(hash);else current.add(hash);
             }
-            continue;
           }
+        }
+        if(i>last&&state.nodes&&!frameStableRows.has(stack[i])){
+          projection=historyRows(state.nodes);
+          if(state.groupEdits)continue;
           if(!current){
             current=new Set(nodes.map(n=>n.nativeHash));
             for(const [hash,parent] of links)if(parent===undefined)current.delete(hash);else current.add(hash);
@@ -63569,23 +63602,54 @@ state.pending = false; }
       poseRecordCache=null;
       poseWorlds.clear();
     }
-    function parentSnapshot(parentEdits){
+    function hierarchySnapshot(edit){
       const record=(selected.size?selected.has(focusId):focusId==null)&&selectionRecord(selected,focusId,node);
       if(!record){
         // A tag or a plugin can focus a row outside object membership.
         // Its UI snapshot must keep that independent focus on reversal.
         const full=FrameHash.openSnapshot(snapshot());
-        full.parentEdits=parentEdits;
+        if(edit.parentEdits)full.parentEdits=edit.parentEdits;
+        if(edit.groupEdits)full.groupEdits=edit.groupEdits;
         return FrameHash.snapshot(full);
       }
-      return FrameHash.snapshot({parentOnly:true,parentEdits,selectionRecord:record,
-        selectedTag,selectedTags:[...selectedTags],activeMaterial,selectedMaterials:[...selectedMaterials]});
+      return FrameHash.snapshot({...edit,selectionRecord:record,
+        selectedTag,selectedTags:[...selectedTags],activeMaterial,selectedMaterials:[...selectedMaterials]},
+        FramePluginRecords.replacer);
     }
-    function exchangeParentEdit(state,writes){
-      const reverse=parentSnapshot(state.parentEdits);
+    function parentSnapshot(parentEdits){
+      return hierarchySnapshot({parentOnly:true,parentEdits});
+    }
+    function groupSnapshot(groupEdits,removed){
+      const state={groupOnly:true};
+      if(groupEdits)state.groupEdits=groupEdits;
+      if(removed){
+        const hash=removed.nativeHash;
+        const row=state.groupRow={...removed};
+        delete row.parent;
+        const frame=nativeValue(hash,'matrix'),pivot=nativeValue(hash,'pivot');
+        if(frame)row.creationFrame=frame;
+        if(pivot)row.creationPivot=pivot;
+      }
+      return hierarchySnapshot(state);
+    }
+    function exchangeHierarchyEdit(state,writes){
+      let reverse;
       frameUITransaction++;
       try{
-        publishParentWrites(writes.parents);
+        if(state.groupOnly){
+          const [[hash,parent]]=writes.groups;
+          const removed=parent===undefined?frameNodeByHash(hash):null;
+          reverse=groupSnapshot(state.groupEdits,removed);
+          if(removed){
+            nodes.splice(frameLookupNode(removed.id,'slot'),1);
+          }else{
+            const row=writes.groupRow;
+            row.parent=parent===null?null:frameNodeByHash(parent).id;
+            if(row.authorData)FrameAuthorData.reserveNodes([row])();
+            nodes.unshift(row);
+          }
+        }else reverse=parentSnapshot(state.parentEdits);
+        if(writes.parents)publishParentWrites(writes.parents);
         selected=writes.selection.members;
         focusId=anchorId=writes.selection.primary;
         selectedTag=state.selectedTag;
@@ -73328,7 +73392,7 @@ return splinePipelinePromise;
           fail('INVALID_ARGUMENT', 'Object reference does not exist');
         setViewerMode('element', 'object');
         const instanceSource = a.type === 'instance' ? objectReference(a.params?.object) : null;
-        const journal={};
+        const journal={createGroup:a.type==='group'};
         let n;
         commit(() => {
             n = createOwner(a.type, parent?.id || null, a.name ?? definitions[a.type][0],journal);
@@ -77569,7 +77633,7 @@ return splinePipelinePromise;
       saveGLB,
       loadHash,
       syncObjects: syncNativeObjects, commitBrowserMove, commitHierarchyRows,
-      prepareHistoryWrite, publishParentWrites, exchangeParentEdit,
+      prepareHistoryWrite, publishParentWrites, groupSnapshot, exchangeHierarchyEdit,
       syncVisibilityFast,
       pluginHistoryRecords: () => [...metaUndo, ...metaRedo].flatMap(
         action => [...action.before?.objects || [], ...action.after?.objects || []].flatMap(

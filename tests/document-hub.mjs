@@ -10,7 +10,7 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {once} from 'node:events';
 import {ready} from '../tools/browser.mjs';
 import {repoRoot,option,decodeNativeEnvelope} from './native-test-harness.mjs';
-import {documentHierarchy,parentAssignment,absolutePosition,objectSelection,groupInspection,groupReplies,groupLifetime,hierarchyReplay,
+import {documentHierarchy,parentAssignment,absolutePosition,objectSelection,groupInspection,groupReplies,groupLifetime,nestedCreation,hierarchyReplay,
   hierarchyPrecision,historyReplies,positionRedo,emptySelectionScope,parentTransaction} from './document-hierarchy.mjs';
 import {instrumentShell,documentBrowser} from './ungroup-trace-web.mjs';
 import {documentInput,browserInput,numericPositionRedo,multiRowDrop} from './document-input.mjs';
@@ -194,8 +194,17 @@ try{
     }
     const lifetimeStart=trace?await counters():null;
     (report.lifetime??={})[kind]=await groupLifetime((trace?'Trace ':'Hub ')+kind,call);
+    const nestedStart=trace?await counters():null;
+    if(trace)groupRows('lifetime',nestedStart.map((n,i)=>n-lifetimeStart[i]),18,14);
+    (report.nestedCreation??={})[kind]=await nestedCreation((trace?'Trace ':'Hub ')+kind,call);
     const atomicStart=trace?await counters():null;
-    if(trace)groupRows('lifetime',atomicStart.map((n,i)=>n-lifetimeStart[i]),18,14);
+    if(trace){
+      const delta=atomicStart.map((n,i)=>n-nestedStart[i]);
+      groupRows('nested',delta,13,9);
+      // Three created rows exchange membership on two Undo/Redo pairs
+      // and one private rollback. The position has its own history item.
+      selectionWrites('nested',delta,15);
+    }
     (report.parentTransaction??={})[kind]=await parentTransaction((trace?'Trace ':'Hub ')+kind,call,call);
     const start=trace?await counters():null;
     if(trace){

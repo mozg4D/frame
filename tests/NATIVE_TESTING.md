@@ -384,6 +384,30 @@ repair, child membership, exact matrices, revisions and history bytes.
 The paired contract also records `groupBytes` for the edit and both
 history directions with zero and 32 unrelated groups.
 
+For group creation, require equal retained charges after subtracting
+the difference in the local handle's byte length on Redo. Exercise the
+Browser fold handler on an unrelated live row in `groupCreationScope`.
+Check its object identity and folded state, the group's exact local frame
+and pivot, two attempts with a recycled handle and a repaired Redo after
+changing the parent's UI handle. The parent GUID must stay unchanged.
+
+Run `nestedCreation` directly and on both Hub targets. Create A under P,
+B under A and C under B using result references in one atomic batch.
+Move A to 42.25 mm with P at 0.25 mm. Check the complete flat order,
+parent links, world X, primary selection and both stack depths across
+two Undo/Redo pairs and an intervening failed batch. Trace the projected
+row insertions and removals and the actual selection publications.
+
+Run `node tests/document-timings.mjs --creation` for warm round trips on
+34 existing groups. Each trial creates one child and measures Undo and
+Redo. Read status, check the world position and remove the child outside
+the timed calls. Retain request and reply sizes, history charge and the
+process counters for both launches of each build.
+The historical EXE at `f0c7990` compensates the parent's 42.25 mm offset
+with a -42.25 mm child translation. Record this result separately. Both
+paired builds require exactly zero local X and 42.25 mm world X on
+creation and Redo. The parent's world X must survive all three calls.
+
 Run `hierarchyPrecision` for 31 states in each editor and each Hub target.
 Set A and B to 0.25 and 42.25 mm under P while P is at zero. Repeat with
 P at 2^54 mm. Wrap the two rows, then in a separate scene assign A under
