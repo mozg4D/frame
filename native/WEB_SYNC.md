@@ -2,6 +2,76 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U2.2 Group frame placement
+
+**Keep U2.2 open.** Both editors calculate the group's frame and the local frames of the adopted or promoted rows in [placeHierarchy](src/editor/ungroup.cpp). Each editor still records its own history.
+
+[Measured pair 2868669](https://github.com/mozg4D/frame/commit/28686693c8125ca49261389532a5f86130666fd9) · [Receipt and raw measurements](evidence/U2.2h.json) · [Reproduction](../tests/NATIVE_TESTING.md#small-document-hierarchy-u22)
+
+### Three ways to see the lost offset
+
+Set A and B at X 0.25 and 42.25 mm under P. Move P to 2^54 mm. At this scale even a correct world position for A can round to the position of P. Check the authored locals, bring P back to zero and replay both edits. Run each case with a fresh document.
+
+| Edit | Previous PWA | New PWA and EXE |
+| --- | ---: | ---: |
+| Wrap A and B, read A under the new group | -44 mm | -42 mm |
+| Put A under B, ungroup B and read A under P | 0 mm | 0.25 mm |
+| Wrap A and B and immediately ungroup, read both under P | 0 and 44 mm | 0.25 and 42.25 mm |
+
+The [previous desktop](https://github.com/mozg4D/frame/commit/f803c68b070cabc415ed7bbb295ed83bfb131863) already preserved these positions. Its internal metre translations yield 0.2500000000000002 mm on promotion at both parent positions. Only the desktop check of A at 0.25 mm allows the cancellation residue, at most four times `Number.EPSILON` times 42.25 mm. Web offsets and -42 mm are exact.
+
+A separate [five-state check](../tests/document-hierarchy.mjs) uses A at 1 and B at 1 + 2^-42 mm. The previous PWA treated A's new local as identity and moved it to B. Both editors keep A at world X 1 mm through Group, Undo, Redo and Ungroup. The browser keeps the exact -2^-42 mm local. Desktop local error is bounded by four times `Number.EPSILON` times B's position.
+
+### Before either host changes a parent
+
+- The [planner](src/editor/ungroup.hpp) returns the ordered row edits. The new function consumes those edits, cancels the common ancestor before multiplying and reuses a destination inverse across siblings. Ordinary promotion is the product of the removed group's local and its child's local. A Cloner cuts inheritance for its children. The PWA supplies resolved world poses where required.
+- The [WASM adapter](wasm/wasm_core_io_api.cpp) appends 104 bytes of temporary pose data per projected row and one pending group slot. One call places all affected rows. The browser copies the changed frames out before freeing the span and installs links and locals together. It no longer recomputes these locals from rounded world positions during synchronization. Matrix records omit only an exact identity. Ordinary creation skips the pose span.
+- [SceneStore](src/scene/scene_hierarchy.cpp) validates every placement before changing order keys, inserting a group or recording an edit. Rejecting a singular anchor leaves selection, revision, history bytes and an existing Redo intact. The old loop could ignore a reparenting failure after inserting the group.
+
+### Exact numbers through the Hub
+
+The first run through the resident Hub on port 38450 changed B to exactly 1 mm **before** the wrap. The old [JSON writer](src/mcp_hub/mcp_json.hpp) rounded any number within 10^-12 of an integer. Only exact integers now take that shortcut, both in the Hub and in the desktop WebSocket client.
+
+To test the actual embedded binary alongside a running installation, [start a private leader](../tests/NATIVE_TESTING.md#small-document-hierarchy-u22) with `--port=0`. The editor reads its temporary discovery file. Chromium redirects only the default loopback endpoint to this port. The second stdio process joins as a proxy. Check the packaged Hub digest, the initial empty target set and the two new target IDs.
+
+The new leader preserved all ten numbers in a separate JSON-RPC echo test. The older leader rounded five. The default launch still starts at 38450. A running leader keeps its old behavior until it exits and the updated Hub starts. No existing session was terminated.
+
+### Checks on the new pair
+
+- The two release Hub clients passed 197 states apiece. The [direct tests](../tests/command-contract.mjs) include all 31 precision states and 55 history states in each editor. A separate comparison checked 84 live states and 282 group descriptions per host.
+- [Private counters](tests/trace/probe.hpp) recorded three wraps and three promotions for the precision calls and two wraps and one promotion for input in each host. Every placement matched a successful command. No placement ran outside an admitted operation. The negative controls still detect a skipped handler or an unowned edit. The normal link audit compares the release EXE code and WASM bytes independently.
+- Passed the paired release and U0 cases, isolated editor and Player exports, 1,014 native assertions in six focused suites, 31 browser history CPU checks, 212 WASM checks, 16 syntax checks, five sync checks and seven inventory controls. Scene Control passed 716 CPU and 2,095 hardware browser checks at DPR 1 on the RTX 2080 Ti. The longest field write took 2,039 ms under the unchanged 3,000 ms limit.
+- Window input uses Playwright and Win32 messages. Physical input, interactive WebView2, full local suites, DPR 2, other plugins and large scenes remain open. No exceptions added.
+
+### Timing and size
+
+| Operation below a parent at 2^54 mm | Previous median / p95 | New median / p95 |
+| --- | ---: | ---: |
+| PWA Group | 15.6699 / 15.9587 ms | 15.6694 / 16.1687 ms |
+| PWA Ungroup | 12.9933 / 13.5656 ms | 12.9622 / 13.4579 ms |
+| EXE Group | 0.0893 / 0.1186 ms | 0.0869 / 0.1018 ms |
+| EXE Ungroup | 0.0863 / 0.1165 ms | 0.0872 / 0.1059 ms |
+
+The [precision test](../tests/document-timings.mjs) retains the previous PWA's different coordinates. Three increases in the first two launches prompted the longer comparison above. Each build ran 120 repetitions on the web and 400 on desktop across four fresh processes per host. The slowest wrap rose from 16.2114 to 18.6573 ms on the web and from 0.3188 to 0.4385 ms on desktop. Launch ranges overlapped. The independent 96-group inspection and history comparisons raised no paired flags.
+
+The two short budget comparisons returned 1 with 22 and 49 paired signals. Ten recurred. Against the original f0c7990 the counts were 28 and 38, with 20 recurring. Longer comparisons left two calls with higher medians in every new process. Desktop atomic rollback rose from 0.6572 to 0.6900 ms. Web Undo after an atomic batch rose from 12.1652 to 12.3745 ms.
+
+Repeat in eight more processes per host, starting with the new build. Across 1,600 desktop rollbacks per build, the median went from 0.6485 to 0.6408 ms. Across 480 web Undo calls the median went from 12.5693 to 12.3290 ms and the maximum from 16.7328 to 17.7992 ms. The first new desktop process was slower on assignment, inspection, Group and inspection together. For 1,600 more sequences per build starting with the previous editor, the medians were 0.4761 and 0.4778 ms and p95 fell from 0.6436 to 0.6097 ms. These repeats did not isolate a consistent slowdown. Keep the original flags and outliers.
+
+Across 400 expanded desktop sequences per process, median GPU time fell from 3,510 to 3,496 ms. Dedicated memory at the end stayed at 231,968,768 bytes. For 60 web atomic sequences, median GPU time rose from 5,987 to 6,038 ms. One new browser process ended with 184,455,168 dedicated bytes against the previous maximum of 180,576,256. The other three overlapped the previous range. These samples include setup and checks and can miss transient peaks.
+
+The shell grew by 2,078 bytes, the standalone editor by 2,572, WASM by 3,637 (1,550 compressed with Brotli 11) and the EXE by 7,228. `frame-sw.js` stayed the same size. WASM has 220 `frame_wasm_` exports, one more than the previous release. The placement export accounts for 3,811 body bytes. Sharing the frame helpers reduced the parent assignment export by 312 bytes. On Windows the executable gained 4,608 bytes of code, 512 of resources and 2,108 of overlay. The main `placeHierarchy` range spans 3,658 bytes in the x64 exception directory. Both the editor and Hub match their separate uninstrumented code sections byte for byte.
+
+Relative to f0c7990, the shell has grown by 26,619 bytes (7,778 gzip), WASM by 97,584 (12,392 gzip) and the EXE by 248,528 (127,551 gzip). The original revision lacks the standalone editor. See the receipt for all five sizes, process counters and per-launch measurements.
+
+### Next journal check
+
+Start with a failed internal write. The [CPU diagnostic](evidence/U2.2h.json) under `openReplayFailure` creates A and B. Run Undo of a detach, Redo of an attach and Redo of a wrap. All three controls restore both entities. Repeat after removing B with `destroyEntity` outside recorded history. In [SceneStore](src/scene/scene_history.cpp), Undo ignores the failure from `replayUndo` and Redo ignores failures from `applyHistoryOp`. Each reports success, advances the revision and transfers the entry. The first two operations leave A without its intended parent. The last recreates the wrapper with only A attached.
+
+Compiling the previous hierarchy and ungroup sources against the same CPU library gives the same six results. The journal source is unchanged. This intervention tests an internal invariant. No ordinary UI or API action has produced the missing reference in these tests. Validate the whole operation before changing either stack. Include GUIDs created or removed inside that same entry, the U0 pressure and rollback cases and the successful selection exchange.
+
+Create A and B, set B to 42.25 mm, wrap them, select A and B with A as primary, then Undo and Redo. The rows and focus agree. The PWA returns the selection with each history result and the desktop returns a success message. Try Redo again. The PWA succeeds with unchanged selection. The EXE reports `Nothing to redo`. The first Undo on an empty scene also differs. [Native history readers](../tests/runtime-pair.mjs) already use `status`. Preserve them when consolidating [command results](src/editor/frame_ai_editing.cpp) and [the browser journal](../index.html). Hold U2.3 until the small document shares its forward and inverse writes.
+
 ## U2.2 History and primary focus
 
 **Keep U2.2 open.** Creation of a group, wrapping rows, ungrouping and moving a branch now restore the selection that was live when the user last crossed the edit. An unrelated position edit leaves the live selection alone. Both editors still own their own history stores.
