@@ -75,7 +75,7 @@ async function state(call) {
 }
 
 // Read the complete encoded records including their 26-byte headers.
-// A fresh desktop file can still acquire the compact web camera.
+// Even a fresh desktop group file must declare its perspective.
 async function compareRecords(source,target,required) {
   const read=async path=>{
     const data=await readFile(path),index=await H.index(new Blob([data]));
@@ -90,7 +90,7 @@ async function compareRecords(source,target,required) {
     common++;bytes+=raw.length;
   }
   assert.ok(after.has(H.K.camera),'Cross-save includes the PWA camera');
-  assert.equal(after.size,before.size+Number(!before.has(H.K.camera)),'Unexpected record added on cross-save');
+  assert.equal(after.size,before.size,'Unexpected record added on cross-save');
   return {before:before.size,after:after.size,common,bytes,required:required.length};
 }
 
@@ -218,7 +218,7 @@ async function direction(from,to,webTarget,dir) {
   assert.deepEqual(await state(to),{rows:first,selected:[],primary:null,depth:[0,0]},label+' open');
   const target=join(dir,webTarget?'web-rows.hash':'native-rows.hash');
   await stream(to,target);
-  const compared=await compareRecords(file,target,[H.K.version,H.K.all,...(webTarget?[]:[H.K.camera]),
+  const compared=await compareRecords(file,target,[H.K.version,H.K.all,H.K.camera,
     ...[p,b,a].map(hash=>H.address(hash,'pivot')),
     ...first.flatMap(({hash,parent})=>['type','name',...(parent?['parent']:[]),...(hash===p||hash===z?['matrix']:[])]
       .map(k=>H.address(hash,k)))]);
@@ -290,6 +290,93 @@ async function direction(from,to,webTarget,dir) {
 
 // The 12-value perspective record and the 23-value layout record are
 // complete saves. A later object edit must keep all of their authored data.
+// A world-space eye and an orbit pivot need not share the viewing axis.
+// Compare coordinates relative to each viewport center and height.
+async function perspectiveProjection(page,web,desktop,expected){
+  const [yaw,pitch]=expected,eye=expected.slice(8,11);
+  const cy=Math.cos(yaw),sy=Math.sin(yaw),cp=Math.cos(pitch),sp=Math.sin(pitch);
+  const f=[cp*sy,-sp,cp*cy],r=[cy,0,-sy],u=[sp*sy,cp,sp*cy];
+  const rect=await page.evaluate(()=>{
+    const {left,top,width,height}=document.querySelector('#frame-engine-canvas').getBoundingClientRect();
+    return [left+width/2,top+height/2,height];
+  });
+  const out=[];
+  for(const [z,x,y] of [[240,0,0],[800,0,0],[800,80,0],[800,0,80]]){
+    const point=eye.map((v,i)=>v+f[i]*z+r[i]*x+u[i]*y);
+    const normalized=async call=>{
+      const {screen,viewport}=await call('view.project',{point});
+      assert.ok(screen?.length===2);
+      const [cx,cy,h]=viewport?[viewport[0]/2,viewport[1]/2,viewport[1]]:rect;
+      return [(screen[0]-cx)/h,(screen[1]-cy)/h];
+    };
+    const a=await normalized(web),b=await normalized(desktop);
+    const focal=.5/Math.tan(Math.PI/8);
+    assert.ok(Math.hypot(a[0]-x*focal/z,a[1]+y*focal/z)<1e-8,'Perspective reference');
+    assert.ok(Math.hypot(a[0]-b[0],a[1]-b[1])<1e-6,'Loaded EXE projection must match the PWA');
+    out.push({point,web:a,desktop:b});
+  }
+  return out;
+}
+
+async function livePerspective(page,web,desktop,dir){
+  for(const call of [web,desktop]){
+    await call('scene.new');
+    // New can retain the previous quad layout. Both projections below
+    // use the center and height of a single perspective viewport.
+    await call('view.set',{index:0,single:true});
+    await call('scene.create',{type:'group',name:'Basis'});
+  }
+  const initial=(await web('scene.inspect')).view.camera;
+  assert.equal(initial.length,12);
+  const out=[];
+  const read=async file=>{
+    const blob=new Blob([await readFile(file)]),headers=await H.index(blob);
+    return Array.from(await H.read(blob,headers.get(H.K.camera)));
+  };
+  for(const name of ['new','loaded','pan','pole','flipped','angles']){
+    let reply;
+    if(name==='angles'){
+      const camera=(await desktop('scene.inspect')).view.camera;
+      camera[0]+=.127;
+      camera[1]-=.31;
+      reply=await desktop('view.set',{camera});
+      await web('view.set',{camera});
+    }else if(name!=='new'){
+      if(name!=='loaded'){
+        const pitch=name==='pole'?Math.PI/2:name==='flipped'?1.6:.67;
+        await web('view.set',{camera:[-.257,pitch,1.25,28.25,-13.5,12.345,3,-1,25,531.25,-273,740]});
+      }
+      const path=join(dir,name+'.hash');
+      await stream(web,path);
+      if(name==='pan')await desktop('scene.open',{name:'pan.hash',base64:(await readFile(path)).toString('base64')});
+      else await desktop('scene.open',{path});
+    }
+    const expected=(await web('scene.inspect')).view.camera;
+    const points=await perspectiveProjection(page,web,desktop,expected);
+    const live=(await desktop('scene.inspect')).view.camera;
+    const file=join(dir,name+'-out.hash');
+    await stream(desktop,file);
+    const saved=await read(file);
+    assert.equal(expected.length,12);
+    assert.deepEqual(live,saved,'Live and saved perspectives agree on '+name);
+    if(reply)assert.deepEqual(reply.camera,saved,'Angle edits keep the world eye');
+    assert.deepEqual(saved,expected,'All perspective fields survive '+name);
+    out.push({name,expected,live,saved,points});
+  }
+  for(const call of [web,desktop]){
+    const before=(await call('scene.inspect')).view;
+    const layout=[...initial,2.5,7,300,10,-9,450,-7,80,900,2,0];
+    for(const camera of [initial.slice(1),initial.with(2,0),initial.with(11,-1),layout.with(17,0),
+      layout.with(21,1.5),layout.with(22,2),[...layout,5,1,9,0]]){
+      await assert.rejects(()=>call('view.set',{index:1,single:false,camera}),/camera/i);
+      const fresh=(await call('scene.inspect')).view;
+      assert.deepEqual([fresh.camera,fresh.index,fresh.single],[before.camera,before.index,before.single]);
+    }
+  }
+  console.log('PASS',out.length,'live perspectives, saved poses and normalized screen projections');
+  return out;
+}
+
 async function cameraRoundTrip(web,desktop,dir){
   const result=[];
   const cameraOf=async file=>{
@@ -309,6 +396,7 @@ async function cameraRoundTrip(web,desktop,dir){
     const expected=await cameraOf(source);
     assert.equal(expected.length,size);
     await desktop('scene.open',{path:source});
+    assert.deepEqual((await desktop('scene.inspect')).view.camera,expected,'Inspect perspective in every layout');
     await desktop('transform.set',{ids:[hash],channel:'position',axis:0,coordinates:'world',value:42.25});
     await stream(desktop,target);
     const saved=await cameraOf(target);
@@ -459,6 +547,7 @@ export async function documentHash(web,desktop,page) {
   try {
     const forward=await direction(web,desktop,false,dir),back=await direction(desktop,web,true,dir);
     forward.cameras=await cameraRoundTrip(web,desktop,dir);
+    forward.perspectives=await livePerspective(page,web,desktop,dir);
     forward.flags=await branchFlags(page,web,desktop,dir);
     forward.libraries=await materialRoundTrip(web,desktop,dir);
     return [forward,back];

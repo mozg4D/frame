@@ -223,6 +223,22 @@ def public_rows(scan, sources, registry):
         locate(sources, WEB, 'ex.frame_wasm_history_order_v1(', 'function historySchedule(', 'function prepareHistoryReplay(', 'async function transferHistory('),
         'Choose the current transaction and its direction once. Admit and apply the same record sequence. Hosts retain their storage.',
         'U2.2', 'shared')
+    add('scene.new', 'empty perspective',
+        locate(sources, 'scene/viewport_camera.hpp', 'kEmptyPerspective{') +
+        locate(sources, 'scene/viewport_camera.cpp', 'void ViewportCamera::resetEmptyPerspective()', 'fromHashCameraArray(kEmptyPerspective)') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_empty_perspective_v1(', 'kEmptyPerspective.data()') +
+        locate(sources, WEB, 'ex.frame_wasm_empty_perspective_v1(', 'restoreCamera(normalizedPerspective(FrameWasmCore.emptyPerspective()))') +
+        locate(sources, APP, 'panes[0].cam.resetEmptyPerspective()'),
+        'Use one exact empty document pose in world millimetres. Each host converts it to its live coordinate frame.',
+        'U2.3', 'shared')
+    add('view.set', 'perspective admission',
+        locate(sources, 'scene/viewport_camera.hpp', 'bool validCameraRecord(') +
+        locate(sources, 'editor/frame_ai_views.cpp', 'CommandResult applyViewCamera(', 'validCameraRecord(*input)') +
+        locate(sources, APP, 'editor::applyViewCamera(') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_valid_camera_v1(', 'return validCameraRecord(') +
+        locate(sources, WEB, 'ex.frame_wasm_valid_camera_v1(', 'return FrameWasmCore.validCamera(v)'),
+        'Validate the supplied Float64s before changing the live camera or its layout.',
+        'U2.3', 'shared')
     add('scene.export', 'flat HASH owner list',
         locate(sources, 'io/hash_codec.hpp', 'bool writeOwnerIds(') +
         locate(sources, 'io/hash_codec.cpp', 'const auto slots = scene.authoredSlots()', 'writeOwnerIds(owners.payload,') +

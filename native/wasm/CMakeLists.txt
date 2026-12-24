@@ -197,6 +197,8 @@ set(CORE_IO_EXPORTS
     _frame_wasm_hash_owners_v1
     _frame_wasm_hash_owner_fields_v2
     _frame_wasm_hash_write_units_v1
+    _frame_wasm_empty_perspective_v1
+    _frame_wasm_valid_camera_v1
     _frame_wasm_hash_records_v1
     _frame_wasm_bvh_build_blas
     _frame_wasm_bvh_blas_header

@@ -109,6 +109,36 @@ export async function wasmContractMatrix() {
       assert.equal(call(ptr,len,n),0);
   });
 
+  await check('New restores the shared world perspective through a bounded output',async()=>{
+    const core=await loadActualBrowserFrameWasmCore(),call=api.exports.frame_wasm_empty_perspective_v1;
+    const a=-Math.PI/4,b=Math.PI/6,cy=Math.cos(a),sy=Math.sin(a),cx=Math.cos(b),sx=Math.sin(b),s=2/Math.sqrt(30000);
+    const expected=[a,b,.4,0,-.4/s,-3/s,0,1.8/s,
+      (sx*sy*.4-cx*sy*8.55)/s,(cx*.4+sx*8.55)/s,(sx*cy*.4-cx*cy*8.55)/s,11.4/s];
+    const values=core.emptyPerspective();
+    assert.deepEqual(Array.from(values),expected);
+    values[0]=0;
+    assert.deepEqual(Array.from(core.emptyPerspective()),expected);
+    const ptr=api.exports.frame_wasm_alloc(104);
+    try{
+      const end=api.memory.buffer.byteLength;
+      const buffer=new Uint8Array(api.memory.buffer,ptr,104);
+      buffer.fill(0xa5);
+      for(const [where,size] of [[0,96],[ptr,95],[ptr,97],[end-95,96],[ptr,0xffffffff]])
+        assert.equal(call(where,size),0);
+      assert.ok(buffer.every(v=>v===0xa5));
+      assert.equal(call(ptr,96),96);
+      assert.deepEqual(Array.from(new Float64Array(api.memory.buffer,ptr,12)),expected);
+      assert.ok(buffer.subarray(96).every(v=>v===0xa5));
+      const valid=api.exports.frame_wasm_valid_camera_v1;
+      assert.equal(valid(ptr,96),1);
+      for(const [where,size] of [[0,96],[ptr,95],[ptr,97],[end-95,96],[ptr,0xffffffff]])
+        assert.equal(valid(where,size),0);
+      assert.equal(core.validCamera(expected),true);
+      assert.equal(core.validCamera(expected.with(0,NaN)),false);
+      assert.equal(core.validCamera(expected.with(11,0)),false);
+    }finally{api.exports.frame_wasm_free(ptr);}
+  });
+
   await check('HASH omits only exact identity locals and retains every explicit pivot',async()=>{
     const core=await loadActualBrowserFrameWasmCore();
     const identity=Float64Array.of(1,0,0,0,1,0,0,0,1,0,0,0),rows=[],expected=[];

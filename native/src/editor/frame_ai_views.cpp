@@ -3,6 +3,33 @@
 #include "geometry/clearance_kernel.hpp"
 #include "geometry/stock_audit.hpp"
 
+namespace frame::editor {
+
+// Both the window host and the CPU bridge accept the same Frame camera.
+// Validate the whole record before applying any view option.
+CommandResult applyViewCamera(SceneStore& scene, const CommandArgs& args, ViewportCamera& camera, bool mainView) {
+    if (mainView && scene.isCameraNavigationOwnedByAnimation(scene.firstEnabledCamera()))
+        return {false, "Camera navigation is owned by animation"};
+    const auto* input = CommandBus::getArg<std::vector<f64>>(args, "camera");
+    if (!input || !validCameraRecord(*input)) return {false, "Invalid camera record", {}, "INVALID_ARGUMENT"};
+    const auto& values = *input;
+    const auto count = values.size();
+    camera.setViewKind(ViewKind::Perspective);
+    camera.fromHashCameraArray(values, 0.001, nullptr, nullptr, nullptr, false);
+    if (mainView) {
+        scene.setSavedActiveViewIndex(count >= 23 ? static_cast<u8>(values[21]) : 0u);
+        if (count >= 23) scene.setSavedSingleView(values[22] != 0.0);
+        for (u8 i = 0; i < 4; ++i)
+            scene.setSavedViewShading(i, count == 27 ? hash::webShadingIndexToNative(static_cast<u8>(values[23 + i]))
+                                                      : (i == 0 ? 2u : 4u));
+        scene.setSavedShadingMode(scene.savedViewShading(scene.savedActiveViewIndex()));
+        scene.setSavedHashCamera(values);
+    }
+    return {true, {}};
+}
+
+} // namespace frame::editor
+
 namespace frame::editor::ai_detail {
 
 void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMesh>* meshes,
@@ -101,10 +128,13 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 const std::string lc = toLowerCopy(*c);
                 if (lc != "world" && lc != "object") return {false, "Invalid coordinates: " + *c};
             }
-            const u32 targetViewIdx = newIndex ? *newIndex : state->activeViewIndex;
-            if (targetViewIdx == 0u && args.contains("camera") &&
-                scene.isCameraNavigationOwnedByAnimation(scene.firstEnabledCamera())) {
-                return {false, "Camera navigation is owned by animation"};
+            if (args.contains("camera")) {
+                const auto applied = applyViewCamera(scene, args, state->activeViewCam);
+                if (!applied.ok) return applied;
+                if (!newIndex) newIndex = scene.savedActiveViewIndex();
+                state->activeViewSingle = scene.savedSingleView();
+                for (u8 i = 0; i < 4; ++i)
+                    state->viewShadings[i] = canonicalShadingName(scene.savedViewShading(i));
             }
 
             if (newIndex) {
@@ -115,7 +145,13 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 static constexpr ViewKind kWebIdxToViewKind[4] = {
                     ViewKind::Perspective, ViewKind::Top, ViewKind::Right, ViewKind::Front
                 };
+                const bool restorePerspective = !*newIndex && state->activeViewCam.isOrtho();
                 state->activeViewCam.setViewKind(kWebIdxToViewKind[*newIndex]);
+                if (restorePerspective) {
+                    if (!scene.savedHashCamera().empty())
+                        state->activeViewCam.fromHashCameraArray(scene.savedHashCamera());
+                    else state->activeViewCam.resetEmptyPerspective();
+                }
             }
             if (const auto* sg = CommandBus::getArg<bool>(args, "single")) {
                 state->activeViewSingle = *sg;
@@ -148,10 +184,7 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 state->snapEnabled = *sn;
                 if (*sn) state->quantizeEnabled = false;
             }
-            if (const auto* camStr = CommandBus::getArg<std::string>(args, "camera"); camStr && !camStr->empty()) {
-                const auto nums = parseFlatNumbers(*camStr);
-                if (!nums.empty()) state->activeViewCam.fromHashCameraArray(nums, 0.001);
-            }
+
             auto frameEntities = [&](const std::vector<EntityId>& targets) {
                 if (targets.empty()) return;
                 JobSystem jobs(1);
@@ -201,11 +234,10 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             }
             state->activeViewCam.updateMatrices(static_cast<f32>(state->activeViewW) / static_cast<f32>(state->activeViewH), {});
             if (state->viewport.setActive) state->viewport.setActive(state->activeViewCam);
-            auto camArr = state->activeViewCam.toWebHashCameraArray(
-                1000.0, scene.savedViewShading(0u), static_cast<u8>(state->activeViewIndex), state->activeViewSingle);
-            for (u8 vi = 0; vi < 4u; ++vi) camArr[23u + vi] = static_cast<f64>(scene.savedViewShading(vi));
+            const auto record = hash::cameraRecord(scene, state->perspective());
+            const auto camArr = record.values();
             std::ostringstream oss;
-            oss.precision(9);
+            oss.precision(std::numeric_limits<f64>::max_digits10);
             oss << "{\"index\":" << state->activeViewIndex
                 << ",\"single\":" << (state->activeViewSingle ? "true" : "false")
                 << ",\"shading\":" << jsonEscapeStr(canonicalShadingName(scene.savedViewShading(static_cast<u8>(state->activeViewIndex))))

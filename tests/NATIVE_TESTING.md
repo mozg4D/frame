@@ -813,13 +813,32 @@ chunk boundaries, collisions with unknown records, a truncated Float32
 and a late authoring error followed by a successful retry.
 
 Compare all records, including exact wire bytes, after the group file
-has passed through the opposite host. The PWA can add its compact camera
-when opening a fresh desktop file. An unused runtime material must add
+has passed through the opposite host. Both hosts must write a compact
+perspective for a fresh document. An unused runtime material must add
 no records. Seed five libraries, including a material identical to the
 fallback and two with the same name. Open and save on desktop, PWA and
 desktop again. Check material order, GUIDs, names and all 20 values.
 The CPU test also exercises base bindings, explicit tags, changed values,
 an external map and reuse of the generated UID in another document.
+
+Check the live view with a new document, a path and Base64 import,
+pan, a pole, a reversed up vector and a change to the angles alone.
+Project two points on the viewing axis and points to the right and above.
+Use the web canvas rectangle and the desktop viewport reported by the API.
+Compare offsets in units of viewport height. The allowed error is 1e-6.
+Compare the inspected perspective with the exact saved values even while
+an orthographic pane is active. Reject bad camera values before changing
+the selected pane or layout. The native CPU case also checks both poles
+and restores the entire camera after a cancelled pan.
+
+Run `node tests/camera-lines-cpu.mjs --only=cameraHashCoordinates,cameraViewState`,
+`node tests/camera-lines-browser.mjs --only=cameraHashBrowser`,
+`node tests/pro-w3c-html-core-contracts.mjs --section=gesture-render` and
+`node tests/wasm-contract-matrix.mjs` alongside the interchange test.
+The ungroup timings keep the recorded camera digest. Check the previous
+desktop default only on the archived builds that produced it. The current
+desktop digest must equal the PWA value. Check inputs, ordered state,
+hardware, counters and timing signals as before.
 
 Exercise all eight combinations of visible, enabled and folded. Toggle
 visibility in the Browser and check the staged byte record before Copy.

@@ -12,7 +12,16 @@ import {repoRoot,connectNativeBridge} from './native-test-harness.mjs';
 export const digest = x=>createHash('sha256').update(x).digest('hex');
 export const output = join(repoRoot,'tests/results/unified-core');
 const original = 'f0c7990e0524c66ee19a23dc4753531830f1f9f4';
-const accepted = 'faf102ba58a6d513b12b5d30c3ba8e08ed9cfa74';
+const accepted = 'd10ce04b1425a4cb36d3f819aa8ec9341ab1ec79';
+// Retain the actual camera hash in every measurement. Only the two
+// archived desktop executables used the former 27-value default.
+export function checkInitialPerspective(builds,build,backend,camera) {
+  const {revision}=builds.find(b=>b.label===build);
+  const legacy=backend==='desktop' && [original,'d10ce04b1425a4cb36d3f819aa8ec9341ab1ec79'].includes(revision);
+  assert.equal(camera,legacy?'f706c9ec1ca6b1308f4293abf2970df8cfd8a19f446771541cfbd43fa2932813':
+    'ed3733e717ffb66f8c668c94e3fd57fadb01e37ffaa119a5e3b1397790d17379','Unexpected startup camera on '+backend+' at '+revision);
+}
+
 function command(bin,args,cwd=repoRoot) {
   const result = spawnSync(bin,args,{cwd,windowsHide:true,encoding:'utf8'});
   assert.equal(result.status,0,result.error?.message || result.stderr);

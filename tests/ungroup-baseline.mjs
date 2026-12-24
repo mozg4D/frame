@@ -4,7 +4,7 @@ import {readFileSync,writeFileSync} from 'node:fs';
 import {cpus,release,totalmem} from 'node:os';
 import {join} from 'node:path';
 import {atomicUngroup,explicitUngroup} from './ungroup-replay.mjs';
-import {counterReader,desktopHost,digest,driver,output,webHost,withBuilds} from './ungroup-baseline-hosts.mjs';
+import {checkInitialPerspective,counterReader,desktopHost,digest,driver,output,webHost,withBuilds} from './ungroup-baseline-hosts.mjs';
 
 const quick = process.argv.includes('--quick');
 const samples = quick ? 1 : 10;
@@ -165,8 +165,8 @@ async function measure(build,backend,counters) {
   } finally { await host.close(); }
 }
 
-function summarize(runs) {
-  const result={},fixtures=new Map(),cameras=new Map(),adapters=new Map();
+function summarize(runs,builds) {
+  const result={},fixtures=new Map(),adapters=new Map();
   for (const run of runs) {
     const {build,backend,adapter}=run;
     if (!adapters.has(backend)) adapters.set(backend,adapter);
@@ -175,8 +175,7 @@ function summarize(runs) {
       const key=[build,backend,name].join('.');
       if (!fixtures.has(key)) fixtures.set(key,fixture);
       assert.deepEqual(fixture,fixtures.get(key),key+' changed after restart');
-      if (!cameras.has(backend)) cameras.set(backend,fixture.camera);
-      assert.equal(fixture.camera,cameras.get(backend),'Camera changed on '+backend);
+      checkInitialPerspective(builds,build,backend,fixture.camera);
       for (const [op,times] of Object.entries(raw)) (result[key+'.'+op]??=[]).push(...times);
     }
   }
@@ -205,7 +204,7 @@ await withBuilds(async builds=>{
         console.log(build.label,backend,'launch',run.launchMs,'ms, common ungroup',stats(run.blocks.common.raw.implicit));
       }
     }
-    const summary=summarize(runs);
+    const summary=summarize(runs,builds);
     const report={machine,sources,builds:builds.map(({dir,...data})=>data),samples,warmup,summary,runs};
     const file=join(output,quick?'ungroup-quick.json':'ungroup-baseline.json');
     writeFileSync(file,JSON.stringify(report,null,2)+'\n');

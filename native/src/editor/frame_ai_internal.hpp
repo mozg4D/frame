@@ -255,6 +255,9 @@ struct FrameAiSessionState {
     bool                                     snapEnabled      = false;
     bool                                     quantizeEnabled  = false;
     HostViewportAccessor                     viewport;
+    const ViewportCamera* perspective() const {
+        return viewport.mainPerspective ? viewport.mainPerspective : &activeViewCam;
+    }
 
     // Canonical Frame Collaboration state (matches index.html:46718-46784, BUG-C001)
     std::string                                     collabStreamId;
