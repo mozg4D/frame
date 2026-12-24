@@ -7,7 +7,7 @@
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
 <meta name="frame-wasm" content="sha256-WAtZKwn8y7JLMik2MLdBeSAinesGXpQA/fD6c6f4zmI=">
-<meta name="frame-version" content="2026 24 dec 17:16">
+<meta name="frame-version" content="2026 24 dec 17:39">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -17225,7 +17225,7 @@ function checkpoint(before) {
   if (edits || arguments[1]?.groupEdits || old.preserveCameraFrames?.length || timeline?.restoreFrame || timeline?.restoreTotal)
     before = FrameHash.snapshot(old);
   undoStack.push(before);
-  if (old.parentEdits || old.groupEdits) frameHierarchySnapshots.add(before);
+  if (old.parentEdits || old.groupEdits || old.rowOrder) frameHierarchySnapshots.add(before);
   // A full metadata snapshot in a batch carries payloads for the same
   // objects. It has no authority to insert or remove a missing owner.
   if (window.frameAtomicPending?.() && old.nodes?.length === nodes.length &&
@@ -19473,7 +19473,7 @@ async function moveRows(ids, target, mode, copy) {
         selectedTag=null;
         selectedTags.clear();
       };
-      if(!copy&&window.frameEngine?.scene)window.frameEngine.commitBrowserMove(edit.roots,apply);
+      if(!copy&&window.frameEngine?.scene)window.frameEngine.commitBrowserMove(edit,target,apply);
       else commit(apply);
     });
   }finally{if(detached){frameBatchDepth--;checkpoint(reparentBefore);}}}
@@ -38462,15 +38462,16 @@ const FrameWasmCore=(()=>{
           first=false;
         }
         if(!ex.frame_wasm_move_rows_v1(ptr,count,at,zone))return null;
-        const order=new Array(count),roots=[];
+        const order=new Array(count),roots=[],moving=[];
         let primary;
         for(let i=0;i<count;i++){
           order[i]=list[data[i*3+2]];
           const role=data[i*3+1];
+          if(role>=2)moving.push(list[i]);
           if(role===4)primary=list[i];
           if(role===2||role===4)roots.push({node:list[i],parent:list[data[i*3]]?.id??null});
         }
-        return {order,roots,primary};
+        return {order,roots,primary,moving};
       }finally{ex.frame_wasm_free(ptr);}
     },
     editHierarchy(op,ids,lookup,children,readPose){
@@ -63531,16 +63532,16 @@ state.pending = false; }
       if(members.size!==slots.length)selectionConflict();
       return {members,primary:at(write.primary)?.id??null};
     }
-    function groupPlacements(state,projection,groups){
+    function preparePlacements(state,projection,groups){
       const edit=state.groupEdits;
-      if(edit.create){
+      if(edit?.create){
         const anchor=edit.anchor&&FrameHash.hex(edit.anchor);
         if(anchor&&projection.slotOf(anchor)===0xffffffff)parentConflict();
         return {anchor};
       }
       // Each run of displaced rows is placed before its next unchanged
       // neighbor. Resolve all anchors before moving either history stack.
-      const order=state.groupOrder,before=new Map(),placed=new Set();
+      const order=state.rowOrder,before=new Map(),placed=new Set();
       for(let i=0;i<order.length;i+=32){
         const owner=FrameHash.hex(order.subarray(i,i+16));
         const next=FrameHash.hex(order.subarray(i+16,i+32));
@@ -63550,7 +63551,8 @@ state.pending = false; }
         before.get(next).push(owner);
       }
       for(const next of before.keys())if(next!==rootGuid&&
-         (groups.has(next)||placed.has(next)||projection.slotOf(next)===0xffffffff))parentConflict();
+         (groups?.has(next)||placed.has(next)||projection.slotOf(next)===0xffffffff))parentConflict();
+      if(state.fold&&projection.slotOf(state.fold.hash)===0xffffffff)parentConflict();
       return {before,placed};
     }
     function prepareHistoryWrite(state,back,links,projection){
@@ -63572,8 +63574,8 @@ state.pending = false; }
           projection.project(hash,row);
           links.set(hash,parent);
         }
-        placement=groupPlacements(state,projection,groups);
       }
+      if(state.groupOnly||state.rowOrder)placement=preparePlacements(state,projection,groups);
       const selection=prepareSelectionWrite(state,projection);
       const parents=state.parentEdits&&prepareParentWrites(state.parentEdits,back,state.nodes,null,links);
       return {parents,selection,groups,groupRows,placement};
@@ -63593,7 +63595,7 @@ state.pending = false; }
       let current,projection=historyRows(nodes);
       for(let i=stack.length-1;i>=last;i--){
         const state=FrameHash.openSnapshot(stack[i]);
-        if(state.parentEdits||state.groupEdits){
+        if(state.parentEdits||state.groupEdits||state.rowOrder){
           const writes=prepareHistoryWrite(state,back,links,projection);
           plan.set(stack[i],writes);
           if(writes.parents)for(const [hash,row] of writes.parents)links.set(hash,row.parent);
@@ -63645,8 +63647,25 @@ state.pending = false; }
         selectedTag,selectedTags:[...selectedTags],activeMaterial,selectedMaterials:[...selectedMaterials]},
         FramePluginRecords.replacer);
     }
-    function parentSnapshot(parentEdits){
-      return hierarchySnapshot({parentOnly:true,parentEdits});
+    function capturePlacements(moved){
+      const order=new Uint8Array(32*moved.size);
+      let at=order.length,next=rootGuid;
+      for(let i=nodes.length-1;at&&i>=0;i--){
+        const hash=nodes[i].nativeHash;
+        if(!moved.has(hash)){next=hash;continue;}
+        at-=32;
+        order.set(FrameHash.idBytes(hash),at);
+        order.set(FrameHash.idBytes(next),at+16);
+      }
+      if(at)parentConflict();
+      return order;
+    }
+    function parentSnapshot(parentEdits,moved,fold){
+      const state={parentOnly:true};
+      if(parentEdits)state.parentEdits=parentEdits;
+      if(moved)state.rowOrder=capturePlacements(moved);
+      if(fold)state.fold={hash:fold,folded:frameNodeByHash(fold).folded};
+      return hierarchySnapshot(state);
     }
     function groupSnapshot(groupEdits,parentEdits,withRows=false){
       const state={groupOnly:true};
@@ -63668,20 +63687,11 @@ state.pending = false; }
         const moved=new Set(state.groupRows?.map(n=>n.nativeHash));
         for(let i=0;i<(parentEdits?.length??0);i+=240)
           moved.add(FrameHash.hex(parentEdits.subarray(i,i+16)));
-        const order=state.groupOrder=new Uint8Array(32*moved.size);
-        let at=order.length,next=rootGuid;
-        for(let i=nodes.length-1;at&&i>=0;i--){
-          const hash=nodes[i].nativeHash;
-          if(!moved.has(hash)){next=hash;continue;}
-          at-=32;
-          order.set(FrameHash.idBytes(hash),at);
-          order.set(FrameHash.idBytes(next),at+16);
-        }
-        if(at)parentConflict();
+        state.rowOrder=capturePlacements(moved);
       }
       return hierarchySnapshot(state);
     }
-    function publishGroupRows({groups,groupRows,placement}){
+    function publishPlacements({groups,groupRows,placement}){
       if(groupRows){
         for(const row of groupRows){
           const parent=groups.get(row.nativeHash);
@@ -63705,7 +63715,7 @@ state.pending = false; }
       }
       for(const n of nodes){
         const hash=n.nativeHash;
-        if(placed.has(hash)||groups.has(hash))continue;
+        if(placed.has(hash)||groups?.has(hash))continue;
         insert(hash);
         next.push(n);
       }
@@ -63718,9 +63728,10 @@ state.pending = false; }
       try{
         if(state.groupOnly){
           reverse=groupSnapshot(state.groupEdits,state.parentEdits,!state.groupRows);
-          publishGroupRows(writes);
-        }else reverse=parentSnapshot(state.parentEdits);
+        }else reverse=parentSnapshot(state.parentEdits,writes.placement?.placed,state.fold?.hash);
+        if(writes.placement)publishPlacements(writes);
         if(writes.parents)publishParentWrites(writes.parents);
+        if(state.fold)frameNodeByHash(state.fold.hash).folded=state.fold.folded;
         selected=writes.selection.members;
         focusId=anchorId=writes.selection.primary;
         selectedTag=state.selectedTag;
@@ -63734,16 +63745,16 @@ state.pending = false; }
       }finally{frameUITransaction--;}
       return reverse;
     }
-    function commitParentChanges(changes,action,compact=false,pending,groupEdits){
+    function commitParentChanges(changes,action,{compact=false,pending,groupEdits,drop}={}){
       const moved=changes.filter(c=>c.changed);
-      if(!moved.length&&(!compact||!groupEdits)){
+      if(!moved.length&&(!compact||!groupEdits&&!drop)){
         if(!compact)commit(action,true,{groupEdits});
         return;
       }
       const parentEdits=moved.length?parentJournal(moved):undefined;
       const writes=parentEdits&&prepareParentWrites(parentEdits,false,null,pending);
       const before=!compact?snapshot():groupEdits?
-        groupSnapshot(groupEdits,parentEdits,!groupEdits.create):parentSnapshot(parentEdits);
+        groupSnapshot(groupEdits,parentEdits,!groupEdits.create):parentSnapshot(parentEdits,drop?.moved,drop?.fold);
       frameUITransaction++;
       try{
         action();
@@ -63769,12 +63780,19 @@ state.pending = false; }
       const compact=elementMode==='object'&&!frameBatchDepth&&
         writes.every(({node:n})=>!n||n.type==='group'&&!n.tags.length&&!n.librarySlots?.length&&
           !n.fileSource&&!frameChannels.has(n.nativeHash))&&(groupEdits.create||nodes.every(n=>n.nativeHash));
-      commitParentChanges(changes,()=>{result=applyHierarchy(writes);},compact,group?.nativeHash,groupEdits);
+      commitParentChanges(changes,()=>{result=applyHierarchy(writes);},{compact,pending:group?.nativeHash,groupEdits});
       return result;
     }
-    function commitBrowserMove(roots,action){
+    function commitBrowserMove({roots,moving},target,action){
       const changes=roots.map(r=>prepareParentChange(r.node,node(r.parent)));
-      if(changes.every(Boolean))commitParentChanges(changes,action);
+      if(!changes.every(Boolean))return;
+      // The core marks complete branches, including interleaved children.
+      // Reordering alone is an edit even when no root changes parent.
+      const compact=elementMode==='object'&&!frameBatchDepth&&nodes.every(n=>n.nativeHash)&&
+        moving.every(n=>n.type==='group'&&!n.fileSource&&!n.tags.length&&!frameChannels.has(n.nativeHash));
+      const drop=compact?{moved:new Set(moving.map(n=>n.nativeHash)),
+        fold:target?.folded?target.nativeHash:undefined}:undefined;
+      commitParentChanges(changes,action,{compact,drop});
     }
     function syncNativeObjects(objects){
       if(!scene||nativeIOBusy&&!splineLoadFinalizing)return;FramePlugins.dispatch('sync');const lightBefore=viewportLightingSignature();
@@ -74102,7 +74120,7 @@ return splinePipelinePromise;
                 const prior = hardwareName(n), auto = n.name === prior;
                 Object.assign(n.params, FramePlugins.parameterPatch(n, a.params));
                 if (a.name === undefined && auto) n.name = hardwareName(n);
-              },compact);
+              },{compact});
           } finally {
             if (detached) {
               frameBatchDepth--;

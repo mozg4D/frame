@@ -13,7 +13,7 @@ import {repoRoot,option,decodeNativeEnvelope} from './native-test-harness.mjs';
 import {documentHierarchy,parentAssignment,absolutePosition,objectSelection,groupInspection,groupReplies,groupLifetime,nestedCreation,hierarchyReplay,
   hierarchyPrecision,historyReplies,positionRedo,emptySelectionScope,parentTransaction} from './document-hierarchy.mjs';
 import {instrumentShell,documentBrowser} from './ungroup-trace-web.mjs';
-import {documentInput,browserInput,numericPositionRedo,multiRowDrop} from './document-input.mjs';
+import {documentInput,browserInput,numericPositionRedo,multiRowDrop,branchDrop,liveDropNeighbor} from './document-input.mjs';
 
 const trace=process.argv.includes('--trace-input');
 const isolated=process.argv.includes('--isolated');
@@ -307,6 +307,17 @@ try{
       assert.deepEqual([delta[0],delta[1]],[0,5]);
       parentWrites('multiDrop',delta,4,4);
       selectionWrites('multiDrop',delta,9,3);
+    }
+    const branchStart=trace?await counters():null;
+    const branch=await branchDrop(kind,call,kind==='native'?winInput:browserInput(page),
+      kind==='native'?null:liveDropNeighbor(page));
+    (report.branchDrop??={})[kind]=branch.states;
+    (report.branchHistory??={})[kind==='native'?'desktop':'web']=branch.rows;
+    if(trace){
+      const delta=(await counters()).map((n,i)=>n-branchStart[i]);
+      assert.deepEqual([delta[0],delta[1]],[0,4]);
+      parentWrites('branchDrop',delta,6,4);
+      selectionWrites('branchDrop',delta,16,4);
     }
     (report.positionRedo??={})[kind]=await positionRedo((trace?'Trace ':'Hub ')+kind,call);
     (report.replies??={})[kind]=await historyReplies((trace?'Trace ':'Hub ')+kind,call);
