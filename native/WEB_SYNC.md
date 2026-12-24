@@ -2,6 +2,48 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U2.2 Selection replay and multi-row drops
+
+[Measured pair 5be12bb](https://github.com/mozg4D/frame/commit/5be12bb0ceddb8b23e0544d475d6302112549b57) · [Receipt and samples](evidence/U2.2l.json) · [Reproduction](../tests/NATIVE_TESTING.md#small-document-hierarchy-u22)
+
+Select Gap and Ctrl-click A in the B, Gap, A document. The previous EXE kept A primary after moving both rows before B or into B. The PWA focused Gap. The [shared move](src/editor/ungroup.cpp) marks the first selected root on a changed drop. The desktop supplies the selection order independently of the dense slot order. A drop after B that already has the requested order preserves A and a pending Redo. Both editors passed all 17 states across the three drop zones, checking identities, parents, exact local and world frames, selection and both depths.
+
+The previous compact browser journal rejected an object when its UI handle changed, and accepted the same handle reassigned to a different GUID. The [selection writer](src/editor/selection.hpp) resolves the saved membership and primary against the document at the point of replay. A compact assignment stores the primary GUID and ordered GUIDs. Full UI records derive them from their target rows. The [WASM call](wasm/wasm_core_io_api.cpp) uses a 16-byte header and 20 bytes per selected object including scratch. Desktop history resolves the same record against the current entity handles. The two hosts still retain their own opposite journal entries.
+
+The first fix checked compound operations with at least two UI records. An atomic batch containing one UI assignment and a position step from the other journal exposed a partial Undo. X changed from 42.25 to zero before the invalid selection blocked the assignment. Both Undo and Redo now validate the UI record before either step. The [eight browser controls](../tests/document-hierarchy.mjs) inject changed and recycled handles in isolated scenes, check two refusals on a stale identity and verify recovery after repair.
+
+| Private window | Selection publications per host | Browser focus changes from moves | Outside an owning command |
+| --- | ---: | ---: | ---: |
+| API replay including clear and restored rows | 24 | 0 | 0 |
+| Successful and failed atomic batches | 20 | 0 | 0 |
+| Single drag, menus and keyboard | 10 | 1 | 0 |
+| Five multi-row gestures with two no-ops | 9 | 3 | 0 |
+
+The private counters measure focus resolution and host publication separately. The EXE checks the projected selection and resolves the live handles on replay. The PWA consumes prepared results. Each release Hub target and each instrumented target passed 496 states. Hardware was an RTX 2080 Ti, WebGPU and DX12 at DPR 1. Native input used a private desktop at 96 DPI. Six portable CPU suites passed 2,707 assertions. Physical Windows input, interactive WebView2, DPR 2, unrelated plugins and the full local gates remain unverified.
+
+### Selection replay cost
+
+For an ordinary group assignment with an empty selection, each journal charge for assignment, Undo and Redo was 405 bytes in the PWA, up from 392, and 3,808 bytes in the EXE, unchanged. Increasing the scene from two to 34 groups did not change either charge. The following API times include transport. Values are median / p95 / worst in ms across 80 warm calls per build and operation, with two launches in opposite order. The wrap fixture changes the live selection before Undo and again before Redo.
+
+| Operation | Original f0c7990 | Previous 12c99c4 | Candidate 5be12bb |
+| --- | ---: | ---: | ---: |
+| PWA wrap Undo | 3.9414 / 4.5733 / 4.9486 | 4.7174 / 5.7655 / 5.9368 | 4.7326 / 5.4060 / 5.9134 |
+| PWA wrap Redo | 4.0869 / 4.7791 / 7.2784 | 5.1328 / 5.8190 / 6.7609 | 5.1380 / 5.5557 / 6.0062 |
+| EXE wrap Undo | 0.2020 / 0.2461 / 0.3495 | 0.1949 / 0.2430 / 0.2901 | 0.1958 / 0.2600 / 0.3926 |
+| EXE wrap Redo | 0.1986 / 0.2361 / 0.3435 | 0.1893 / 0.2593 / 0.2901 | 0.1911 / 0.2298 / 0.5794 |
+| PWA assign Undo | 7.9176 / 9.0431 / 10.1995 | 6.7331 / 7.3776 / 8.2498 | 6.4878 / 7.3372 / 11.3469 |
+| PWA assign Redo | 7.9802 / 9.2985 / 10.7695 | 6.6596 / 7.8626 / 8.8630 | 6.4760 / 7.3819 / 9.7700 |
+| EXE assign Undo | 0.2215 / 0.2742 / 0.3952 | 0.2042 / 0.2752 / 0.5118 | 0.2147 / 0.2814 / 0.3849 |
+| EXE assign Redo | 0.2185 / 0.2776 / 0.3545 | 0.1970 / 0.2353 / 0.3206 | 0.2134 / 0.2409 / 0.2910 |
+
+Two rounds of assignment and wrap measurements had no recurring signals against 12c99c4. The first round flagged the PWA assignment Undo maximum, both desktop assignment replay medians and the desktop wrap Undo maximum. The second flagged PWA assignment and Redo medians and the desktop assignment Undo maximum. Runs with a disappearing Chromium process during Windows counter collection were discarded and repeated.
+
+The broader timing check requested review in both runs. Of 30 and 29 paired signals, three recurred in the atomic fixture. A separate check increased that fixture to 30 repetitions per launch in previous, candidate, candidate, previous order. No signal for those three operations cleared the review threshold in both candidate launches. The PWA inspection maximum over 360 calls per version fell from 8.7221 to 6.2316 ms. The PWA Undo maximum over 120 calls rose from 17.7724 to 17.9981 ms. The desktop selection median over 60 calls rose from 0.0593 to 0.0620 ms. The older U2.2e comparison still flagged 19 recurring metrics including atomic replay. All original signals and thresholds are retained.
+
+The WASM module grew by 465 bytes and now exposes 222 Frame exports. The selection record and admission changes added 4,425 bytes to the hosted shell and 1,864 bytes to the standalone editor. Desktop added 512 bytes in the code section and 1,416 bytes in the overlay. The matched desktop map keeps the exchange function and inlines the focus check.
+
+**U2.2 remains open.** Direct object descriptions, row lifetime, the two journal owners and non-object editor state still need separate coverage. Keep U2.3 and broad manual acceptance pending.
+
 ## U2.2 Reversible parent edits
 
 [Measured pair 2bcf3ae](https://github.com/mozg4D/frame/commit/2bcf3ae99a65b85e040311fb7ec8cab44a02dbef) · [Receipt and samples](evidence/U2.2k.json) · [Reproduction](../tests/NATIVE_TESTING.md#small-document-hierarchy-u22)
