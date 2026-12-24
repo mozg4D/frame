@@ -1,0 +1,251 @@
+// Release interchange. The binary oracle reads actual K.all bytes. The two
+// editors also have to agree with an independent timeline after the transfer.
+import assert from 'node:assert/strict';
+import {mkdir,mkdtemp,open,readFile,rm} from 'node:fs/promises';
+import {join,relative,sep} from 'node:path';
+import {gunzipSync} from 'node:zlib';
+import {H} from './hash-codec-fixture.mjs';
+import {repoRoot} from './native-test-harness.mjs';
+
+async function stream(call,file) {
+  const result=await call('scene.export',{format:'hash',transfer:true});
+  const id=result.transfer.id;
+  let offset=0,parts=0;
+  try {
+    assert.equal(result.base64,undefined);
+    const sink=await open(file,'wx');
+    try {
+      // Cross the middle of records, GUIDs and Base64 triplets.
+      const length=131;
+      do {
+        const chunk=await call('scene.export.read',{id,offset,length});
+        assert.equal(chunk.id,id);
+        assert.equal(chunk.totalBytes,result.bytes);
+        assert.equal(chunk.offset,offset);
+        assert.equal(chunk.bytes,Math.min(length,result.bytes-offset));
+        const data=Buffer.from(chunk.base64,'base64');
+        assert.equal(data.length,chunk.bytes);
+        assert.equal(data.toString('base64'),chunk.base64);
+        await sink.writeFile(data);
+        ++parts;
+        offset+=data.length;
+        assert.equal(chunk.nextOffset,offset);
+        assert.equal(chunk.eof,offset===result.bytes);
+      } while(offset<result.bytes);
+      assert.ok(parts>1);
+    } finally { await sink.close(); }
+  } finally {
+    assert.equal((await call('scene.export.release',{id})).released,true);
+  }
+  assert.equal((await call('scene.export.release',{id})).released,false);
+  return {parts,bytes:offset};
+}
+
+const local=x=>[1,0,0,0,1,0,0,0,1,x,0,0];
+const world=x=>[1,0,0,0,0,1,0,0,0,0,1,0,x,0,0,1];
+async function state(call) {
+  const {objects,selection}=await call('scene.inspect');
+  const {undoDepth,redoDepth}=await call('edit.history',{action:'status'});
+  return {rows:objects.map(({hash,name,parent,matrix,worldMatrix,pivot})=>({hash,name,parent,matrix,worldMatrix,pivot})),
+    selected:selection.objects,primary:selection.primary,depth:[undoDepth,redoDepth]};
+}
+
+async function groupNames(from,to,webTarget,dir){
+  const file=join(dir,webTarget?'desktop-names.hash':'browser-names.hash');
+  const cases=['','Scene','\uFEFFFrame','Box 𝄞','   ','Тест','\uFEFF'+'x'.repeat(255)];
+  const expected=[];
+  await from('scene.new');
+  for(const name of cases){
+    const {hash}=await from('scene.create',{type:'group',name:'Seed'});
+    await from('scene.update',{id:hash,name,visible:false,enabled:false});
+    expected.unshift({hash,name,visible:false,enabled:false});
+  }
+  const read=async call=>(await call('scene.inspect')).objects.map(({hash,name,visible,enabled})=>({hash,name,visible,enabled}));
+  assert.deepEqual(await read(from),expected);
+  const transfer=await stream(from,file);
+  const blob=new Blob([await readFile(file)]),headers=await H.index(blob);
+  for(const {hash,name} of expected){
+    const record=headers.get(H.address(hash,'name'));
+    if(name==='Scene'){
+      assert.equal(record,undefined,'Default group name may be omitted');
+      continue;
+    }
+    assert.equal(record?.type,H.T.text,'An empty name still needs a text record');
+    const bytes=Buffer.from(await blob.slice(record.offset,record.offset+record.length).arrayBuffer());
+    assert.deepEqual(record.encoding===record.type?bytes:gunzipSync(bytes),Buffer.from(name,'utf8'));
+  }
+  const url='/'+relative(repoRoot,file).split(sep).join('/');
+  for(const call of [to,from]){
+    const web=call===to?webTarget:!webTarget;
+    await call('scene.open',web?{url}:{path:file});
+    assert.deepEqual(await read(call),expected,'Keep empty text and initial U+FEFF on open');
+    await call('scene.new');
+  }
+  return {...transfer,names:cases.length};
+}
+
+async function direction(from,to,webTarget,dir) {
+  await from('scene.new');
+  await to('scene.new');
+  const group=async(name,parent)=>(await from('scene.create',{type:'group',name,...parent&&{parent}})).hash;
+  const p=await group('P'),a=await group('A',p),b=await group('B',p),z=await group('Z');
+  const move=(id,value)=>({name:'transform.set',args:{ids:[id],coordinates:'world',axis:0,channel:'position',value}});
+  await from('transform.set',move(p,42.25).args);
+  await from('scene.update',{id:z,parent:p});
+  await from('scene.select',{ids:[z]});
+  const {hash:g}=await from('scene.group',{ids:[a,b,a]});
+  const names=new Map([[z,'Z'],[g,'Group'],[b,'B'],[a,'A'],[p,'P']]);
+  assert.equal(names.size,5);
+  const row=(hash,parent,x,wx=x)=>({hash,name:names.get(hash),parent,matrix:local(x),worldMatrix:world(wx),pivot:local(0)});
+  const first=[row(z,p,-42.25,0),row(g,p,0,42.25),row(b,g,0,42.25),row(a,g,0,42.25),row(p,null,42.25)];
+  const second=[first[2],first[3],row(z,null,0),row(g,null,42.25)];
+  const last=(x=42.25)=>[second[2],row(b,null,42.25),row(a,null,x)];
+  const file=join(dir,webTarget?'desktop.hash':'browser.hash');
+  const label=webTarget?'EXE to PWA':'PWA to EXE';
+  const initial={rows:first,selected:[g],primary:g,depth:[7,0]};
+  assert.deepEqual(await state(from),initial,label+' before saving');
+  const transfer=await stream(from,file);
+  assert.deepEqual(await state(from),initial,label+' after saving');
+  // This tiny fixture uses a separate file reader outside the live sessions.
+  const blob=new Blob([await readFile(file)]);
+  const headers=await H.index(blob);
+  const owners=await H.read(blob,headers.get(H.K.all));
+  assert.deepEqual(owners,first.map(r=>r.hash),label+' binary owner order');
+  const url='/'+relative(repoRoot,file).split(sep).join('/');
+  await to('scene.open',webTarget?{url}:{path:file});
+  assert.deepEqual(await state(to),{rows:first,selected:[],primary:null,depth:[0,0]},label+' open');
+  const steps=[];
+  async function check(action,rows,selected,primary,undo,redo=0) {
+    const expected={rows,selected,primary,depth:[undo,redo]};
+    for(const call of [from,to])assert.deepEqual(await state(call),expected,label+' '+action+(call===from?' original':' reopened'));
+    steps.push({action,order:rows.map(r=>r.name),selected:selected.map(h=>names.get(h)),primary:names.get(primary),
+      depth:expected.depth,x:rows.find(r=>r.hash===a).worldMatrix[12]});
+  }
+  await from('edit.history',{action:'clear'});
+  for(const call of [from,to])await call('scene.select',{ids:[b,z]});
+  await check('select',first,[z,b],b,0);
+  async function both(name,args) {
+    for(const call of [from,to])await call(name,args);
+  }
+  const history=action=>both('edit.history',{action});
+  await both('scene.ungroup',{ids:[p]});
+  await check('remove parent',second,[z,g],z,1);
+  await history('undo');
+  await check('restore parent',first,[z,b],b,0,1);
+  await history('redo');
+  await check('remove parent again',second,[z,g],z,1);
+  await both('scene.ungroup',{ids:[g]});
+  await check('remove wrapper',last(),[b,a],b,2);
+  await history('undo');
+  await check('restore wrapper',second,[z,g],z,1,1);
+  await history('redo');
+  await check('remove wrapper again',last(),[b,a],b,2);
+
+  // The U0 failure and success controls run on the continued document. A
+  // pending Redo must survive rollback after 100 prior, separate transforms.
+  await history('clear');
+  const batch=async(call,commands)=>call('api.batch',{commands,atomic:true});
+  for(const call of [from,to]){
+    const fill=await call('api.batch',{commands:Array.from({length:100},(_,i)=>move(a,i+1))});
+    assert.equal(fill.completed,100);
+  }
+  await check('100 moves',last(100),[a],a,100);
+  const reject=async()=>{
+    for(const call of [from,to]){
+      const failure=await batch(call,[move(a,123),{name:'scene.create',args:{type:'notAFrameType'}}]);
+      assert.equal(failure.failedIndex,1);
+      assert.equal(failure.rolledBack,true);
+      assert.equal(failure.completed,0);
+    }
+  };
+  await reject();
+  await check('rollback',last(100),[a],a,100);
+  for(const call of [from,to]){
+    const success=await batch(call,[move(a,201),move(a,202)]);
+    assert.equal(success.completed,2);
+    assert.equal(success.ok,true);
+  }
+  await check('commit',last(202),[a],a,101);
+  await history('undo');
+  await check('undo atomic',last(100),[a],a,100,1);
+  await reject();
+  await check('rollback with redo',last(100),[a],a,100,1);
+  await history('redo');
+  await check('redo atomic',last(202),[a],a,101);
+  console.log('PASS',label,transfer.bytes,'bytes in',transfer.parts,'parts,',steps.length,'paired states');
+  const payload=await groupNames(from,to,webTarget,dir);
+  console.log('PASS',label,payload.names,'exact group names, visibility and enable flags in both readers');
+  return {label,transfer,owners:owners.map(h=>names.get(h)),steps,payload};
+}
+
+// The 12-value perspective record and the 23-value layout record are
+// complete saves. A later object edit must keep all of their authored data.
+async function cameraRoundTrip(web,desktop,dir){
+  const result=[];
+  const cameraOf=async file=>{
+    const blob=new Blob([await readFile(file)]),headers=await H.index(blob);
+    return Array.from(await H.read(blob,headers.get(H.K.camera)));
+  };
+  for(const size of [12,23,27]){
+    await web('scene.new');
+    await desktop('scene.new');
+    const {hash}=await web('scene.create',{type:'group',name:'Axis'});
+    const pose=(await web('scene.inspect')).view.camera.slice(0,12);
+    if(size>=23)pose.push(2.5,7,300,10,-9,450,-7,80,900,2,0);
+    if(size===27)pose.push(5,1,2,0);
+    await web('view.set',{camera:pose});
+    const source=join(dir,'browser-'+size+'.hash'),target=join(dir,'desktop-'+size+'.hash');
+    await stream(web,source);
+    const expected=await cameraOf(source);
+    assert.equal(expected.length,size);
+    await desktop('scene.open',{path:source});
+    await desktop('transform.set',{ids:[hash],channel:'position',axis:0,coordinates:'world',value:42.25});
+    await stream(desktop,target);
+    const saved=await cameraOf(target);
+    assert.deepEqual(saved,expected,'Preserve all '+size+' Float64 camera values after moving Axis');
+    const url='/'+relative(repoRoot,target).split(sep).join('/');
+    await web('scene.open',{url});
+    const {objects,view}=await web('scene.inspect');
+    assert.equal(objects.find(o=>o.hash===hash).worldMatrix[12],42.25);
+    const actual=view.camera;
+    assert.equal(actual.length,expected.length);
+    for(let i=0;i<actual.length;i++)assert.ok(Math.abs(actual[i]-expected[i])<=(i<21?1e-9:0),'Reopened camera component '+i);
+    await desktop('view.set',{index:1,single:false});
+    const layoutFile=join(dir,'pane-'+size+'.hash');
+    await stream(desktop,layoutFile);
+    const layout=await cameraOf(layoutFile);
+    assert.equal(layout.length,Math.max(23,size));
+    const keep=size===12?12:21;
+    assert.deepEqual(layout.slice(0,keep),expected.slice(0,keep));
+    assert.deepEqual(layout.slice(21),[1,0,...expected.slice(23)]);
+    await desktop('scene.open',{path:layoutFile});
+    const second=join(dir,'second-'+size+'.hash');
+    await stream(desktop,second);
+    assert.deepEqual(await cameraOf(second),layout,'Opening Top must keep the perspective mode');
+    await desktop('view.set',{index:1,single:false,shading:'solid-wire'});
+    const changed=join(dir,'layout-'+size+'.hash');
+    await stream(desktop,changed);
+    const expanded=await cameraOf(changed);
+    assert.equal(expanded.length,27);
+    assert.deepEqual(expanded.slice(0,23),layout.slice(0,23));
+    assert.deepEqual(expanded.slice(21),size===27?[1,0,5,2,2,0]:[1,0,4,2,3,3]);
+    result.push({size,expected,saved,reopened:actual,layout,expanded});
+    console.log('PASS camera HASH',size,'values, edit, reopen, layout and shading');
+  }
+  await web('scene.new');
+  await desktop('scene.new');
+  return result;
+}
+
+export async function documentHash(web,desktop) {
+  const results=join(repoRoot,'tests/results/unified-core');
+  await mkdir(results,{recursive:true});
+  const dir=await mkdtemp(join(results,'interchange-'));
+  try {
+    const forward=await direction(web,desktop,false,dir),back=await direction(desktop,web,true,dir);
+    forward.cameras=await cameraRoundTrip(web,desktop,dir);
+    return [forward,back];
+  } finally {
+    await rm(dir,{recursive:true,force:true,maxRetries:3});
+  }
+}

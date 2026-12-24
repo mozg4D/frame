@@ -12,7 +12,8 @@ const precision=process.argv.includes('--precision');
 const parent=process.argv.includes('--parent');
 const replies=process.argv.includes('--replies');
 const creation=process.argv.includes('--creation');
-const modes=[nested,history,precision,parent,replies,creation].filter(Boolean);
+const hash=process.argv.includes('--hash');
+const modes=[nested,history,precision,parent,replies,creation,hash].filter(Boolean);
 assert.ok(modes.length<=1,'Choose one fixture per measurement');
 const warmup=modes.length?5:2,samples=modes.length?40:10;
 const ms=x=>Number(x.toFixed(4));
@@ -309,11 +310,52 @@ async function replayReplies(call,verify){
   return {durations,sizes,fixture:{camera:digest(JSON.stringify(s.view.camera)),complete}};
 }
 
+// Save the custom order each time. Reusing a reopened document as the
+// next source would hide the previous desktop writer's change to K.all.
+async function replayHash(call,verify) {
+  await call('scene.new');
+  const create=async(name,parent)=>(await call('scene.create',{type:'group',name,...parent&&{parent}})).hash;
+  const p=await create('P'),a=await create('A',p),b=await create('B',p),z=await create('Z');
+  await call('transform.set',{ids:[p],coordinates:'world',channel:'position',axis:0,value:42.25});
+  await call('scene.update',{id:z,parent:p});
+  await call('scene.group',{ids:[a,b]});
+  const before=await call('scene.inspect');
+  const durations={},sizes={};
+  async function time(name,args) {
+    const start=performance.now(),result=await call(name,args);
+    durations[name]=ms(performance.now()-start);
+    sizes[name]={request:bytes([name,args]),reply:bytes(result)};
+    return result;
+  }
+  const saved=await time('scene.export',{format:'hash',transfer:true});
+  const id=saved.transfer.id;
+  let chunk;
+  try {
+    chunk=await time('scene.export.read',{id,offset:0,length:1048576});
+    assert.ok(chunk.eof && chunk.bytes===saved.bytes);
+  } finally {
+    assert.ok((await call('scene.export.release',{id})).released);
+  }
+  sizes['scene.export'].file=saved.bytes;
+  await time('scene.open',{name:'timed.hash',base64:chunk.base64});
+  const after=await call('scene.inspect');
+  const order=s=>s.objects.map(o=>o.name);
+  const fixture={camera:digest(JSON.stringify(before.view.camera)),before:order(before),after:order(after)};
+  if(verify){
+    assert.deepEqual(fixture.before,['Z','Group','B','A','P']);
+    const rows=s=>s.objects.map(o=>[o.hash,o.parent,o.matrix,o.worldMatrix,o.pivot]);
+    assert.deepEqual(rows(after),rows(before));
+    assert.equal(after.objects.find(o=>o.hash===a).worldMatrix[12],42.25);
+  }
+  return {durations,sizes,fixture};
+}
+
 async function measure(build,backend,counters) {
   const host=await (backend==='web'?webHost:desktopHost)(build.dir);
   try {
     assert.equal((await host.call('diagnostics.frame')).coreSourceId,build.coreSourceId);
-    const run=creation?await prepareCreation(host.call,build.label!=='original',backend):
+    const run=hash?()=>replayHash(host.call,build.label==='current'):
+      creation?await prepareCreation(host.call,build.label!=='original',backend):
       replies?()=>replayReplies(host.call,build.label==='current'):
       parent?await prepareParent(host.call,build.label!=='original'):
       precision?()=>replayPrecision(host.call,build.label==='current'):
@@ -342,7 +384,7 @@ async function measure(build,backend,counters) {
     assert.ok(Number.isSafeInteger(cpuCycles) && cpuCycles>0);
     const block={cpuCycles,cpuMs:ms(after.cpuMs-before.cpuMs),gpuEngineMs:ms(after.gpuEngineMs-before.gpuEngineMs),before,after};
     const summary=Object.fromEntries(Object.entries(raw).map(([name,r])=>[name,stats(r)]));
-    const metric=creation?'create':parent?'assign':history?'redo':nested?'inspect.nested':'scene.group';
+    const metric=hash?'scene.export':creation?'create':parent?'assign':history?'redo':nested?'inspect.nested':'scene.group';
     console.log(build.label,backend,metric,'median',summary[metric].median,'ms');
     return {build:build.label,backend,adapter:host.adapter,launchMs:ms(host.startup),fixture,coldMs,raw,summary,sizes,block};
   }finally{await host.close();}
@@ -370,7 +412,7 @@ await withBuilds(async builds=>{
       }
     }
     const report={machine,source,warmup,samples,builds:builds.map(({dir,...b})=>b),runs,review};
-    const name=creation?'creation':replies?'replies':parent?'parent':precision?'precision':history?'history':nested?'nested':'timings';
+    const name=hash?'hash':creation?'creation':replies?'replies':parent?'parent':precision?'precision':history?'history':nested?'nested':'timings';
     writeFileSync(join(output,'document-'+name+'.json'),JSON.stringify(report,null,2)+'\n');
     console.log('PASS',name,'timing signals for review',review.length);
   }finally{counters.close();}

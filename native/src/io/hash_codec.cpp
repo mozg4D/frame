@@ -696,7 +696,8 @@ bool decodeHashBytes(std::span<const u8> bytes, HashDocument& outDoc, std::strin
     auto readText = [&](Guid128 id, std::string& outStr) -> bool {
         std::vector<u8> raw;
         if (!readTyped(id, RecordType::Text, raw)) return false;
-        outStr.assign(reinterpret_cast<const char*>(raw.data()), raw.size());
+        if (raw.empty()) outStr.clear();
+        else outStr.assign(reinterpret_cast<const char*>(raw.data()), raw.size());
         return true;
     };
 
@@ -1071,7 +1072,7 @@ bool encodeHashRecords(std::span<const RawHashRecord> records, std::vector<u8>& 
         const u8* ptr = useBest ? best.data() : raw.data();
         const size_t len = useBest ? best.size() : raw.size();
         writeHeader(outBytes, enc, rec.id, static_cast<u64>(len));
-        outBytes.insert(outBytes.end(), ptr, ptr + len);
+        if (len) outBytes.insert(outBytes.end(), ptr, ptr + len);
     }
     return true;
 }
@@ -1437,6 +1438,14 @@ bool importHashToSceneImpl(const HashDocument& doc,
             scene.setSavedRescaleUnit(doc.units[1]);
         }
         scene.setSavedHashCamera(doc.camera);
+        // The optional document shading setting belongs to the active view.
+        // Select it before restoring that setting so an orthographic mode
+        // cannot leak into the perspective view on the next save.
+        if (doc.camera.size() >= 23u) {
+            scene.setSavedActiveViewIndex(static_cast<u8>(std::clamp<i64>(std::llround(doc.camera[21]), 0, 3)));
+            scene.setSavedSingleView(doc.camera[22] > 0.5);
+            scene.setSavedShadingMode(scene.savedViewShading(scene.savedActiveViewIndex()));
+        }
     }
 
     // 1. Import texture assets (K::assets)
@@ -3366,10 +3375,6 @@ bool importHashToSceneImpl(const HashDocument& doc,
     }
 
     if (!merge && doc.camera.size() >= 6) {
-        if (doc.camera.size() >= 23u) {
-            scene.setSavedActiveViewIndex(static_cast<u8>(std::clamp<i64>(std::llround(doc.camera[21]), 0, 3)));
-            scene.setSavedSingleView(doc.camera[22] > 0.5);
-        }
         if (doc.camera.size() == 27u) {
             for (u8 vi = 0u; vi < 4u; ++vi) {
                 const u8 ws = static_cast<u8>(std::clamp<i64>(std::llround(doc.camera[23u + vi]), 0, 8));
@@ -3609,22 +3614,23 @@ bool exportSceneToHash(const SceneStore& scene,
         recs.push_back(std::move(r));
     };
 
-    // Header global records: K::version = 1, K::all = ordered guids, K::units, optional K::camera (canonical web 27-Float64!)
+    // Global records include the optional 12, 23 or 27 value web camera.
     addU32(K::version, 1u);
-    std::vector<Guid128> orderedAll;
-    if (scene.hasCustomSiblingOrder()) orderedAll = scene.orderedGuids();
-    else {
-        std::vector<EntityId> ids = scene.entityIds();
-        std::stable_sort(ids.begin(), ids.end(), [&](EntityId a, EntityId b) { return scene.siblingOrderOf(a) < scene.siblingOrderOf(b); });
-        orderedAll.reserve(ids.size());
-        for (EntityId id : ids) orderedAll.push_back(scene.guids()[scene.toDense(id)]);
+    // K::all is the flat document order. A Browser walk would move each
+    // parent ahead of its children and change later promotion and replay.
+    {
+        const auto slots = scene.authoredSlots();
+        RawHashRecord owners{K::all, RecordType::Ids, 0, {}};
+        owners.payload.resize(slots.size() * 16);
+        if (!writeOwnerIds(owners.payload, slots.size(), [&](size_t i) { return scene.guids()[slots[i]]; }))
+            return false;
+        recs.push_back(std::move(owners));
     }
-    addIds(K::all, orderedAll);
     recs.push_back(RawHashRecord{K::units, RecordType::Bytes, 0, {scene.savedDisplayUnit(), scene.savedRescaleUnit()}});
-    const bool hasCustomViews =
-        scene.savedActiveViewIndex() != 0u || !scene.savedSingleView() ||
+    const bool hasCustomShading =
         scene.savedViewShading(0u) != 2u || scene.savedViewShading(1u) != 4u ||
         scene.savedViewShading(2u) != 4u || scene.savedViewShading(3u) != 4u;
+    const bool hasCustomViews = hasCustomShading || scene.savedActiveViewIndex() != 0u || !scene.savedSingleView();
     if (perspectiveCamera) {
         const u8 webShade = nativeShadingToWebIndex(scene.savedViewShading(0u));
         auto camArr = perspectiveCamera->toWebHashCameraArray(sceneToMmScale, webShade, scene.savedActiveViewIndex(), scene.savedSingleView());
@@ -3633,19 +3639,25 @@ bool exportSceneToHash(const SceneStore& scene,
         if (retained.size() >= 23u) std::copy(retained.begin() + 12, retained.begin() + 21, camArr.begin() + 12);
         for (u8 vi = 0u; vi < 4u; ++vi) camArr[23u + vi] = nativeShadingToWebIndex(scene.savedViewShading(vi));
         addF64(K::camera, camArr);
+    } else if (scene.savedHashCamera().size() == 12u && !hasCustomViews) {
+        addF64(K::camera, scene.savedHashCamera());
     } else if (!scene.savedHashCamera().empty() || hasCustomViews) {
-        // Headless/API saves retain exact camera pose and expose layout/shading
-        // updates through the independent SceneStore settings.
+        // Only extend a compact record when the new layout or shading
+        // needs the extra fields. Keep every authored camera coordinate.
         auto camera = scene.savedHashCamera();
-        if (camera.size() < 27u) {
+        if (camera.size() < 23u) {
             ViewportCamera defCam{ViewKind::Perspective};
             const auto defArr = defCam.toWebHashCameraArray(sceneToMmScale, nativeShadingToWebIndex(scene.savedViewShading(0u)),
                                                             scene.savedActiveViewIndex(), scene.savedSingleView());
-            camera.assign(defArr.begin(), defArr.end());
+            if (camera.size() == 12u) camera.insert(camera.end(), defArr.begin() + 12, defArr.begin() + 23);
+            else camera.assign(defArr.begin(), defArr.end());
         }
         camera[21] = scene.savedActiveViewIndex();
         camera[22] = scene.savedSingleView() ? 1.0 : 0.0;
-        for (u8 vi = 0u; vi < 4u; ++vi) camera[23u + vi] = nativeShadingToWebIndex(scene.savedViewShading(vi));
+        if (hasCustomShading && camera.size() < 27u) camera.resize(27u);
+        if (camera.size() >= 27u) {
+            for (u8 vi = 0u; vi < 4u; ++vi) camera[23u + vi] = nativeShadingToWebIndex(scene.savedViewShading(vi));
+        }
         addF64(K::camera, camera);
     }
 
@@ -3656,7 +3668,7 @@ bool exportSceneToHash(const SceneStore& scene,
     const bool hasDoc      = !normalizedDoc.empty();
     const bool hasFields   = !scene.fields().all().empty();
     const bool hasPrograms = !scene.programs().all().empty();
-    const bool hasShading  = (scene.savedShadingMode() != 2u);
+    const bool hasShading  = hasCustomShading && scene.savedShadingMode() != 2u;
     const auto& tlGlobal   = scene.animation().timeline();
     const TimelineState tlDefault{};
     const bool hasTimelineMeta = (tlGlobal.fps != tlDefault.fps ||
@@ -4115,7 +4127,9 @@ bool exportSceneToHash(const SceneStore& scene,
 
         if (objType != 1u) addU8(address(oid, K::type), objType);
         const std::string& nm = names[i];
-        if (!nm.empty() && nm != (objType == 0 ? "Scene" : "Mesh")) {
+        // An absent record means the default. An authored empty string
+        // needs a zero-length text record to survive the next open.
+        if (nm != (objType == 0 ? "Scene" : "Mesh")) {
             addText(address(oid, K::name), nm);
         }
         if (parents[i] != kInvalidU32 && parents[i] < n) {

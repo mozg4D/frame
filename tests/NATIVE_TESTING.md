@@ -769,6 +769,51 @@ records request and reply sizes, process counters and samples. The counters
 include the assertions and serialization of the results during the 40 reads.
 The latency samples cover the public API round trip alone.
 
+### Small document HASH interchange (U2.3)
+
+Run `node tests/runtime-pair.mjs --history-only` on the release pair. It
+runs the U0 controls and [file exchange](document-hash.mjs). Use an isolated
+hardware browser at DPR 1 and the desktop bridge. The test streams to a
+temporary file in 131-byte reads, checks offsets, length and EOF, releases
+the handle twice and decodes the owner record outside the running editors.
+The desktop opens the file by path and Chromium opens a same-origin URL.
+The file is removed after the two directions finish. Inspect
+`tests/results/unified-core/document-interchange.json` for the core ID,
+adapters, part counts and expected continuation after every comparison.
+
+Place P at X = 42.25 mm. Assign Z while preserving its world position.
+Wrap A and B with A requested twice. K.all must contain Z, Group, B, A, P
+in that order. The tree displays P first. Opening clears history and
+selection. Select B and Z on both hosts. Promoting P gives B, A, Z, Group.
+Promoting the wrapper gives Z, B, A. Check identity, parent, pivot, local
+and world matrices, selection, focus and both depths through Undo and Redo.
+On the continued document, move A 100 times. Verify rollback after failure, one
+Undo of a successful batch, another rollback with Redo pending and Redo.
+Repeat the transfer with seven disabled, hidden groups. Check each name's
+UTF-8 bytes including empty text, leading U+FEFF, whitespace, non-BMP text
+and a compressed value. Compare both readers and the omitted default.
+Export each of the 12, 23 and 27 value web cameras, open on desktop and
+move Axis to X = 42.25 mm. Check exact Float64 values in the desktop API
+export, the reopened browser pose within 1e-9 and the retained coordinates
+after layout and shading edits. Reopen with Top active and repeat the save
+before changing shading. This checks persistence. Desktop viewport
+navigation and the camera reported by live inspection need separate tests.
+
+Run `PortableUngroup` for compressed and uncompressed native saves including
+the second save and `HashCodecAndRealFiles` for nine repository fixtures.
+Run `node tests/hash-cpu.mjs` for Blob and writable sinks,
+`node tests/wasm-contract-matrix.mjs` for ID windows and malformed input and
+`node tests/hash-browser.mjs --only=wasmPwaBrowser` for live encoder use.
+
+Run `node tests/document-timings.mjs --hash` on a committed pair. It builds
+the custom order anew each time and measures export, a single transfer read
+and opening the same small bytes by Base64. The separate file exchange
+exercises multiple reads. The timing report in
+`tests/results/unified-core/document-hash.json` includes a cold call,
+five warmups and 40 measured round trips per launch in both build orders.
+Resource counters include the setup and assertions. The timing intervals
+cover individual API calls.
+
 ## Reports, known failures, and CI
 
 Each comprehensive run writes isolated logs and `report.json` below

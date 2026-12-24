@@ -17680,6 +17680,77 @@ static void testPortableUngroup(JobSystem& jobs) {
         CHECK(doc.worldTransforms()[doc.toDense(a)].translationVec().x == 0., "World frame survives row moves");
     }
     {
+        // A tree traversal puts P before its children, changing where the
+        // children land when P is later removed in the other editor.
+        SceneStore doc;
+        const auto p = doc.createGroup({}, "P");
+        const auto a = doc.createGroup(p, "A");
+        const auto b = doc.createGroup(p, "B");
+        const auto z = doc.createGroup({}, "Z");
+        CHECK(doc.reparentEntity(z, p, true, false), "Assign Z to P without moving the row");
+        const auto g = doc.group(std::vector{a, b}, "Group");
+        CHECK(g.isValid() && doc.hasCustomSiblingOrder(), "Wrap changes sibling order");
+        const auto guid = [&](EntityId id) { return doc.guids()[doc.toDense(id)]; };
+        const std::vector<Guid128> expected{guid(z), guid(g), guid(b), guid(a), guid(p)};
+        CHECK(doc.orderedGuids() != expected, "The Browser has a different order from the document");
+        const std::string marked = "\xEF\xBB\xBF" "Frame";
+        doc.setName(g, "");
+        doc.setName(b, marked);
+        doc.setName(a, "Scene");
+        const auto savedOwners = [](const SceneStore& scene, hash::HashDocument& loaded, bool compress) {
+            std::vector<u8> bytes;
+            std::vector<Guid128> owners;
+            if (hash::exportSceneToHash(scene, {}, bytes, 1000., compress) && hash::decodeHashBytes(bytes, loaded))
+                for (const auto& row : loaded.objects) owners.push_back(row.id);
+            return owners;
+        };
+        for (bool compress : {false, true}) {
+            hash::HashDocument file;
+            CHECK(savedOwners(doc, file, compress) == expected, "K.all follows flat authoring order after wrap");
+            CHECK(file.objects.size() == 5 && file.objects[1].name.empty() && file.objects[2].name == marked &&
+                  file.objects[3].name == "Scene", "Preserve empty text, initial U+FEFF and default group names");
+            SceneStore reopened;
+            std::vector<CanonicalMesh> meshes;
+            hash::HashImportResult result;
+            CHECK(hash::importHashToScene(file, reopened, meshes, jobs, result), "Read children before parents");
+            CHECK(savedOwners(reopened, file, compress) == expected, "Parent-first load preserves K.all on the next save");
+            const std::vector<Guid128> promoted{guid(b), guid(a), guid(z), guid(g)};
+            CHECK(reopened.ungroup(std::vector{reopened.findByGuid(guid(p))}) == 1 &&
+                  savedOwners(reopened, file, compress) == promoted, "Promote at the saved parent row");
+            CHECK(reopened.undo() && savedOwners(reopened, file, compress) == expected &&
+                  reopened.redo() && savedOwners(reopened, file, compress) == promoted, "K.all follows Undo and Redo");
+            const std::vector<f64> views{-0.75, 0.5, 0.4, 0, -34.6, -259.8, 0, 155.8, 441.1, 400.2, -441.2, 987.2,
+                                         2.5, 7, 300, 10, -9, 450, -7, 80, 900, 2, 0, 5, 1, 2, 0};
+            for (size_t size : {12u, 23u, 27u}) {
+                SceneStore cameras;
+                CHECK(savedOwners(reopened, file, compress) == promoted, "Start each camera test with fresh document settings");
+                file.camera.assign(views.begin(), views.begin() + size);
+                const auto initial = file.camera;
+                CHECK(hash::importHashToScene(file, cameras, meshes, jobs, result) &&
+                      savedOwners(cameras, file, compress) == promoted && file.camera == initial,
+                      "Object-only saves preserve the exact camera record");
+                cameras.setSavedActiveViewIndex(1u);
+                cameras.setSavedSingleView(false);
+                cameras.setSavedShadingMode(cameras.savedViewShading(1u));
+                CHECK(savedOwners(cameras, file, compress) == promoted && file.camera.size() == std::max<size_t>(23, size) &&
+                      std::equal(views.begin(), views.begin() + (size == 12 ? 12 : 21), file.camera.begin()) &&
+                      file.camera[21] == 1 && file.camera[22] == 0, "Layout edits retain perspective and saved ortho poses");
+                const auto layout = file.camera;
+                SceneStore next;
+                CHECK(hash::importHashToScene(file, next, meshes, jobs, result) &&
+                      next.savedShadingMode() == cameras.savedViewShading(1u) &&
+                      next.savedViewShading(0u) == cameras.savedViewShading(0u) &&
+                      next.savedViewShading(1u) == cameras.savedViewShading(1u) &&
+                      savedOwners(next, file, compress) == promoted && file.camera == layout,
+                      "Reopening the Top layout must not change perspective shading on the second save");
+                cameras.setSavedViewShading(1u, 1u);
+                CHECK(savedOwners(cameras, file, compress) == promoted && layout.size() >= 23 && file.camera.size() == 27 &&
+                      std::equal(layout.begin(), layout.begin() + 23, file.camera.begin()) && file.camera[24] == 2,
+                      "Shading edits append the web modes without replacing the layout");
+            }
+        }
+    }
+    {
         // Input order of the moving set can differ from the order of
         // its live anchors. Preserve ties and the inverse across both.
         std::array<RowWrite, 4> changes{{{5, 3, 0}, {1, 0, 0}, {2, 3, 0}, {4, noParent, 0}}};

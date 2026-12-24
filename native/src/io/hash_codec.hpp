@@ -68,6 +68,19 @@ inline constexpr Guid128 light      = Guid128::fromHexLiteral("6d1e2923a88b638b1
 
 constexpr Guid128 address(Guid128 owner, Guid128 field) { return owner ^ field; }
 
+// Consume authored rows directly. Hosts may pass a window of the list.
+// Never traverse the tree or sort by GUID, parent or recycled handle here.
+template<class ReadOwner>
+bool writeOwnerIds(std::span<u8> wire, size_t count, ReadOwner readOwner) {
+    if (wire.size() % 16 || wire.size() / 16 != count) return false;
+    for (size_t i = 0; i < count; ++i) {
+        const std::optional<Guid128> owner = readOwner(i);
+        if (!owner) return false;
+        owner->toWireBytes(wire.data() + i * 16);
+    }
+    return true;
+}
+
 // Structured binary FrameValue tree (RecordType::Value = 8, tags 0..14)
 struct FrameValue {
     enum class Kind : u8 {
