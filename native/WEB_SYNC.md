@@ -2,6 +2,45 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U2.2 Group row lifetime
+
+[Measured pair 86d60b6](https://github.com/mozg4D/frame/commit/86d60b66340d831c1da712d116d294c1dc7f5775) · [Receipt and samples](evidence/U2.2n.json) · [Reproduction](../tests/NATIVE_TESTING.md#small-document-hierarchy-u22)
+
+The U2.2m PWA transferred history in 18 of the first 24 injected conflicts. An older parent check caught six. The new native test failed six assertions after moving a group outside its journal. During development a rename snapshot could also supply a missing row before replay reached its creation. The final 28 browser cases cover both directions, compound edits across both stacks, repeat rejection and retry after repair.
+
+[writeGroupRow](src/editor/parent_edit.cpp) distinguishes an absent row from a live root. The record contains the owner GUID and its expected parent GUID. The shared writer rejects an occupied identity, missing parent, self link or stale row before publishing a change. Both editors project the sequence against prior writes before transferring a compound entry. The desktop also checks the links during private rollback. A browser metadata snapshot with unchanged rows cannot manufacture an intermediate owner. The browser ABI uses 32 bytes of records and 24 bytes of scratch per affected group.
+
+The [transient group test](../tests/document-hierarchy.mjs) creates a wrapper, adds a child, then promotes the children and removes an empty group in one transaction. It checks stable identity, the 42.25 mm transform, two exchanges and rollback with pending Redo. Both private traces recorded the same insert and remove checks per command sequence, including preflight. The transient group took 18 and 14, mixed parent edits 6 and 4, edit replies 6 and 2, and replay 26 and 10. All ran under the corresponding command.
+
+The retained history charge still grew with unrelated rows in the PWA. The table gives bytes after the command, Undo and Redo in the same release run. The initial scene has two groups. Native storage stayed constant at both sizes.
+
+| Edit | PWA | PWA with 32 more rows | EXE at either size |
+| --- | ---: | ---: | ---: |
+| Create | 918 / 1078 / 918 | 6188 / 6348 / 6188 | 7728 / 7744 / 7728 |
+| Wrap | 1415 / 1578 / 1415 | 6685 / 6848 / 6685 | 15184 / 15200 / 15184 |
+| Promote | 1575 / 1420 / 1575 | 6845 / 6690 / 6845 | 15232 / 15264 / 15232 |
+
+### Group lifetime timings
+
+Two runs gave 160 warm API round trips per operation and host in each version. Values are median / p95 in milliseconds, including transport and UI work. The complete per-launch samples and response sizes are in the receipt.
+
+| Operation | PWA U2.2m | PWA U2.2n | EXE U2.2m | EXE U2.2n |
+| --- | ---: | ---: | ---: | ---: |
+| Create | 18.683 / 19.556 | 18.711 / 19.279 | 0.246 / 0.341 | 0.246 / 0.314 |
+| Update | 3.242 / 3.815 | 3.211 / 3.569 | 0.081 / 0.116 | 0.081 / 0.100 |
+| Wrap | 13.373 / 14.413 | 13.432 / 14.200 | 0.088 / 0.129 | 0.088 / 0.116 |
+| Promote | 17.344 / 18.094 | 17.370 / 17.847 | 0.101 / 0.139 | 0.100 / 0.119 |
+| Undo | 4.713 / 5.409 | 4.674 / 5.438 | 0.194 / 0.222 | 0.195 / 0.268 |
+| Redo | 5.125 / 5.860 | 5.072 / 5.614 | 0.190 / 0.224 | 0.189 / 0.270 |
+
+Group reply runs flagged two and five metrics with no recurrence. History runs flagged zero and two. Keep the higher desktop Undo and Redo p95 visible. Both broader timing checks returned review status. The paired reports flagged 32 and 31 metrics against U2.2m with eight in common. The historical reports flagged 34 and 26 against U2.2e with 17 in common. An additional run used the same scenarios, counters, two warmups and 30 repetitions per launch in previous, current, current, previous order. None of the eight paired differences held across both launches per version. The thresholds are unchanged.
+
+On the RTX 2080 Ti at DPR 1, the paired build, isolated Win32 and headless WebGPU checks, U0 controls, standalone editor and both Player exports passed. The release and trace runs each covered 518 states per Hub target. Six portable suites passed 2782 assertions. The 212 WASM checks, binary HASH, CPU history, scene control, focused animation and material checks, syntax, sync and inventory passed. The inventory mapped 153 commands and 30 shared routes. The private map matched release code and WASM.
+
+Compared with U2.2m, the raw and gzip-9 byte changes were +4949 / +1441 in the page, 0 / -1 in the worker, +397 / +135 in WASM, +2084 / +1430 in the EXE and +2104 / +1689 in the standalone editor. WASM added one span export and 158 Brotli-11 bytes. The EXE added 1024 bytes of code and 1572 bytes of overlay, with 512 fewer bytes in read-only data. The private map places `applyHierarchy` in 9121 bytes and `replayHistory` in 4405. These aligned sections and symbol ranges include compiler and packaging effects. Since `f0c7990`, the page grew by 46,896 raw bytes, WASM by 99,158 with 16 more exports and the EXE by 291,238.
+
+**U2.2 remains open.** Next, keep the creation history for a group independent of unrelated UI rows. Group payloads, ordering and storage in the two journals still belong to the hosts. Keep U2.3 and broad manual acceptance pending.
+
 ## U2.2 Group edit replies
 
 [Measured pair 2219da9](https://github.com/mozg4D/frame/commit/2219da94920acefbc24129b9a5d36361f987f28e) · [Receipt and samples](evidence/U2.2m.json) · [Reproduction](../tests/NATIVE_TESTING.md#small-document-hierarchy-u22)
