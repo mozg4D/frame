@@ -2,6 +2,68 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U2.3 Export memory and transfer ownership
+
+[Measured pair](https://github.com/mozg4D/frame/tree/220182230104a2555201a954b09982a7b41a9e43) · [Evidence](evidence/U2.3e.json) · [Reproduction](../tests/NATIVE_TESTING.md#small-document-hash-interchange-u23) · [Interchange](../tests/document-hash.mjs)
+
+### Which transfer owns a file
+
+On [U2.3d](evidence/U2.3d.json) the desktop parsed the numeric prefix of a transfer ID. A suffix, leading space, leading zero and plus sign all let a caller read and release an existing file. Both hosts now require the exact ID. The [desktop command](src/editor/frame_ai_tools.cpp) prepares the reply before inserting a new handle. A collision leaves the existing file in place. The [regression](../tests/document-hash.mjs) checks each rejected read and release, verifies that the original bytes are still available, reads the empty slice at EOF, rejects a read beyond EOF and checks a second release.
+
+Desktop `scene.export.read` now returns the same seven fields as the PWA. Use `base64` for the payload and `totalBytes` for the file length. The desktop aliases `data` and `total` were removed. All repository clients use the retained names. External clients using the aliases need to update.
+
+### Temporary storage
+
+The [desktop writer](src/io/hash_codec.cpp) formerly accumulated every raw record before encoding. Now it borrows the current text, numeric fields or image bytes and releases a generated payload before preparing the next one. Large records reserve their size and flag table, then encode each block and fill its entry by offset. Compression and framing use the same functions as browser metadata. Temporary ID sets cover resource and tag GUIDs and unknown records. Object IDs already have a live index. Real material assignments resolve from the store. Only synthesized mesh materials need a separate per-owner mapping.
+
+A completed vector replaces the prior result only after validation. The [native tests](src/tests/main_tests.cpp) use a name crossing two full block boundaries plus a raw tail, duplicate and conflicting unknown addresses, a misaligned Float32 payload, a late authoring failure and a successful retry. Unknown records preserve their original encoding and first occurrence unless an authored field already occupies that address. Encoded files remain in memory until release. Generated geometry still needs temporary space for the current record.
+
+The CPU fixture from [U2.3d](evidence/U2.3d.json) uses deterministic GUIDs, parents, names, flags, local frames and pivots. The SHA-256 digests matched across releases for all six files. The allocator counted ordinary C++ new and new[] on the exporting thread, including the retained output. It excludes existing scene storage, allocator overhead, over-aligned and C allocations, GPU resources, file I/O and other threads.
+
+| Groups | Compression | File bytes | U2.3d peak bytes | U2.3e peak bytes | U2.3d allocations | U2.3e allocations |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 5 | Off or on | 800 | 5,078 | 2,336 | 62 | 40 |
+| 4,096 | Off | 608,323 | 3,178,385 | 1,245,914 | 32,601 | 16,405 |
+| 4,096 | On | 555,713 | 3,180,790 | 1,248,319 | 32,608 | 16,412 |
+| 100,003 | Off | 14,948,231 | 79,635,981 | 30,377,666 | 795,416 | 400,033 |
+| 100,003 | On | 13,643,344 | 77,150,596 | 27,892,281 | 795,428 | 400,043 |
+
+The largest compressed case reduced the peak by 63.8%. Live storage at return matched in all cases. At 100,003 groups the compressed result retained 16,734,952 bytes of vector capacity. The extra peak occurs as the vector grows. Empty authoring tables still allocate on Windows.
+
+For 4,096 groups on Chromium, the sampled V8 heap increase ranged from 7.35 to 8.33 MB. After release and forced collection the observed difference was 7,140–64,360 bytes. The WASM heap stayed at 16 MiB. V8 sampling excludes external Blob storage and unsampled peaks. The browser revoked the object URL on release and after a simulated late download failure. A retry succeeded.
+
+Four launches alternated previous, current, current and previous on the same CPU. Each measured export used a new output vector. Allocation tracking was off during timing. At 100,003 groups, median compressed export fell from 156.57–157.68 to 105.44–107.73 ms. The uncompressed medians fell from 143.49–144.64 to 93.12–96.29 ms. At 4,096 groups compressed medians fell from 5.92–6.25 to 4.68–4.82 ms. At five groups they fell from 10.19–11.07 to 5.88–5.89 microseconds. These times exclude IPC, GPU reads, disk writes and document construction.
+
+### Timings
+
+The [document tests](../tests/document-timings.mjs) ran two rounds on the same hardware with unchanged thresholds. Each cell gives median and p95 in milliseconds over 160 warm calls.
+
+| Operation | U2.3d PWA | U2.3e PWA | U2.3d EXE | U2.3e EXE |
+| --- | ---: | ---: | ---: | ---: |
+| Export | 2.367 / 3.200 | 2.326 / 3.548 | 0.092 / 0.144 | 0.091 / 0.137 |
+| Read | 1.025 / 1.399 | 1.038 / 1.424 | 0.106 / 0.139 | 0.080 / 0.113 |
+| Open | 29.909 / 45.418 | 30.126 / 45.582 | 0.220 / 0.325 | 0.228 / 0.329 |
+| Undo | 4.186 / 5.033 | 4.099 / 4.694 | 0.212 / 0.352 | 0.206 / 0.330 |
+| Redo | 4.254 / 4.894 | 4.197 / 4.734 | 0.203 / 0.377 | 0.198 / 0.321 |
+
+The compressed five-owner files still had 1,310 bytes on the PWA and 1,343 on the EXE. All 22 and 24 source records respectively matched byte for byte after cross-save. The median desktop read reply shrank from 3,701 to 1,886 bytes. In the separate retained-file fixture a shorter ID gave 3,700 and 1,885 bytes. Reading this file 200 times per launch reduced the desktop median from 0.105–0.115 to 0.077–0.084 ms and p95 from 0.148–0.171 to 0.118–0.130 ms. Browser medians overlapped and the reply stayed at 1,876 bytes. With 768-byte slices and reversed launch order, replies shrank from 2,163 to 1,116 bytes. Desktop medians fell from 0.093–0.095 to 0.062–0.084 ms and p95 from 0.146–0.154 to 0.093–0.125 ms. One attempt at the full-file read was excluded because Chromium changed its process set. The replacement passed the membership check.
+
+Of seven HASH timing signals, only worst web export repeated in the second round. The maximum there was 11.571 ms compared with 7.368 ms. The two reverse-order launches instead flagged worst desktop export and the desktop Open median. Faster full reads persisted, at 0.080–0.083 ms versus 0.108–0.109 ms. With one unchanged scene, 200 exports per launch gave overlapping median and p95 ranges for both hosts. Each launch produced identical bytes on every export. The longest PWA calls were 3.722 and 3.723 ms across the two builds. Desktop maxima were 0.273 and 0.354 ms. The worst case did not increase on both launches in either host. Reopening one retained 1,310-byte file 200 times per launch gave overlapping median ranges in both hosts. On the PWA they were 33.304–33.318 and 33.297–33.330 ms. On desktop they were 0.171–0.181 and 0.178–0.180 ms.
+
+In the first history round the desktop Undo p95 and Redo p95 and worst were higher. None repeated in round two. With reverse launch order only the desktop Redo median was higher, starting at 0.201 ms versus a previous high of 0.198 ms. The 200-call desktop control produced no warnings. Redo medians were 0.216–0.263 ms on U2.3d and 0.205–0.209 ms on U2.3e. For the PWA, 120 operations on a fixed group in each launch gave overlapping medians for both Undo and Redo. The small Undo median shift seen in U2.3d did not persist in this comparison.
+
+The [paired replay](../tests/ungroup-baseline.mjs) measured 138 series. Relative to U2.3d the two rounds flagged 79 and 19 comparisons, with ten in common. Against the original baseline the counts were 41 and 53, with 30 in common. With 30 repetitions, only the worst desktop inspection in the atomic scenario repeated. The maximum rose from 0.359–0.385 to 0.439–0.571 ms while the median fell from 0.227–0.247 to 0.218–0.220 ms. The reverse-order control used 150 repetitions and 900 inspections per launch. Median ranges overlapped at 0.222–0.223 and 0.217–0.225 ms. The corresponding worst ranges were 0.727–0.814 and 0.448–0.678 ms. One current launch had higher p95 at 0.415 ms and the other had lower p95 at 0.257 ms. There was no consistent increase across runs.
+
+A separate CPU control ran the shipping WASM and browser record installer in two orders with 31 alternating blocks per size. At 8,193 groups the median changed from 29.486 to 30.892 ms and from 28.216 to 28.274 ms. P95 changed from 46.599 to 50.987 ms and from 49.474 to 47.545 ms. The larger increase did not persist when the order changed. At 4,096 groups the corresponding medians were 12.387 to 12.433 ms and 13.557 to 12.514 ms. At five and 512 groups the medians fell in both rounds. The fixture checks every ordered entry, with author publication and pose hooks stubbed.
+
+### Coverage and open work
+
+The [release test](../tests/runtime-pair.mjs) passed on RTX 2080 Ti with hardware WebGPU in Chromium at DPR 1 and desktop DX12. The standalone editor and both offline Player exports passed. Private and shipped code and WASM matched. The release and instrumented Hub tests each checked 558 states per host, with Win32 messages at 96 DPI on a private desktop. Four CPU suites passed 3,082 assertions, including nine real files. Other checks included 218 WASM, 171 HASH CPU, seven HASH browser, 36 authoring, 33 history and seven inventory tests. The inventory reports 153 live tools per host and 40 shared routes.
+
+Compared with [U2.3d](evidence/U2.3d.json), Frame.exe gained 3,170 raw and 1,634 gzip bytes. Its aligned code section grew by 3,072 bytes. Frame.html gained 212 raw and 249 gzip bytes. The index kept its raw size and shrank by three gzip bytes. WASM kept its export count and shrank by eight raw bytes. Its gzip and Brotli sizes rose by 162 and 510 bytes.
+
+Of five material catalogues, the desktop added a generated Default to the three that were empty or began with Lake. All authored GUIDs, names and values survived, including two entries named Default and a first entry identical to the runtime material. Preserve these records when removing unused generated entries. In the [projection control](evidence/U2.3e.json), a point on the PWA forward axis landed 72.4 pixels right and 119.9 pixels below center in a 1,440 × 860 desktop viewport after import. The PWA residual was below 1e-8 pixels. The EXE preserved all 12 camera values in the file. Separate orientation from the direction to the orbit pivot during import. Physical Windows input, interactive WebView2, File menu saves and broad manual acceptance remain open.
+
 ## U2.3 Frozen group origins
 
 [Measured pair](https://github.com/mozg4D/frame/tree/adea0c0f211a3049e9f792df0f23775ddf5b76ca) · [Evidence](evidence/U2.3d.json) · [Reproduction](../tests/NATIVE_TESTING.md#small-document-hash-interchange-u23) · [Interchange](../tests/document-hash.mjs)
