@@ -1,10 +1,10 @@
 #include "editor/position.hpp"
 
 namespace frame::editor {
-namespace {
-bool finiteVector(Vec3d v) {
+bool validPosition(Vec3d v) {
     return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
 }
+namespace {
 f64 component(Vec3d v, u32 axis) {
     return axis == 0 ? v.x : axis == 1 ? v.y : v.z;
 }
@@ -12,7 +12,7 @@ f64 component(Vec3d v, u32 axis) {
 
 PositionResult placePosition(const Mat4d& local, const Mat4d& parent, Vec3d pivot,
                              u32 axis, f64 value, bool objectSpace, PositionChange& change) {
-    if (axis > 2 || !std::isfinite(value) || !finiteVector(pivot)) return PositionResult::Invalid;
+    if (axis > 2 || !std::isfinite(value) || !validPosition(pivot)) return PositionResult::Invalid;
     for (const auto v : local.m) if (!std::isfinite(v)) return PositionResult::Invalid;
     for (const auto v : parent.m) if (!std::isfinite(v)) return PositionResult::Invalid;
 
@@ -49,7 +49,7 @@ PositionResult placePosition(const Mat4d& local, const Mat4d& parent, Vec3d pivo
         return start + direction * (requested - current);
     };
     const Vec3d after{solve(0), solve(1), solve(2)};
-    if (!finiteVector(after)) return PositionResult::Invalid;
+    if (!validPosition(after)) return PositionResult::Invalid;
     if (after.x == before.x && after.y == before.y && after.z == before.z) return PositionResult::Unchanged;
     change = {before, after};
     return PositionResult::Changed;
@@ -57,7 +57,7 @@ PositionResult placePosition(const Mat4d& local, const Mat4d& parent, Vec3d pivo
 
 bool writePosition(Mat4d& local, const PositionChange& change, bool inverse) {
     const auto position = inverse ? change.before : change.after;
-    if (!finiteVector(position)) return false;
+    if (!validPosition(position)) return false;
     local.m[12] = position.x;
     local.m[13] = position.y;
     local.m[14] = position.z;

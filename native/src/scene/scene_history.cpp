@@ -476,8 +476,7 @@ public:
                 for (const auto& key : item.keys) if (!link(key.guid)) return false;
                 return true;
             } else if constexpr (std::is_same_v<T, HistoryPositionOp>) {
-                Mat4d probe{};
-                return link(item.owner) && editor::writePosition(probe, item.change, undo);
+                return link(item.owner) && editor::validPosition(undo ? item.change.before : item.change.after);
             } else if constexpr (std::is_same_v<T, TransformDeltaEntry>) {
                 for (const auto& delta : item.items) {
                     if (delta.guid.isValid()) {
