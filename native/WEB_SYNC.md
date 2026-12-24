@@ -2,6 +2,55 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U2.3 HASH interchange
+
+[Measured pair](https://github.com/mozg4D/frame/tree/389551098c900198904e13d39076d40c2c914f4e) · [Evidence](evidence/U2.3a.json) · [Reproduction](../tests/NATIVE_TESTING.md#small-document-hash-interchange-u23) · [Test](../tests/document-hash.mjs)
+
+### Order and continuation
+
+The [previous pair](#cross-save-baseline) changed the object order on desktop export. Eight direct checks failed with compression on and off. The EXE now reads `SceneStore::authoredSlots` without sorting another list of handles or walking the tree. Both hosts use [writeOwnerIds](src/io/hash_codec.hpp) to write each ordered 16-byte ID. The browser uses one scratch allocation capped at 128 KiB for 4,096 IDs per call. The output is the existing ID record. The save and clipboard paths share the adapter.
+
+The test transfers a five-group HASH in 131-byte reads. It checks offsets, final length, EOF and release. A separate reader verifies Z, Group, B, A, P before either host opens the file. The EXE opens a path and the PWA opens a same-origin URL. The PWA wrote 1,310 bytes in ten reads and the EXE wrote 1,005 in eight. Both hosts clear selection and history on Open.
+
+Both directions passed the same 13 subsequent comparisons. Selecting B and Z aligns the editing sessions. Removing P gives B, A, Z, Group and removing the wrapper gives Z, B, A. Undo and Redo retain IDs, parents, local and world frames, pivots, order, focus and selection. After 100 edits, a failed atomic batch preserves X = 100 mm. A successful pair of moves ends at 202 mm. One Undo and a second failure leave Redo available. Redo restores 202 mm at depth 101. The parent started at 42.25 mm.
+
+### Names and views
+
+An empty name used to become Scene. The [desktop writer](src/io/hash_codec.cpp) now distinguishes an empty text record from an omitted default. The [web decoder](../index.html) retains a leading U+FEFF. Both readers preserve the seven hidden and disabled groups, including whitespace, Cyrillic, non-BMP and compressed text.
+
+An intermediate desktop build replaced the 12 and 23 value cameras with a default 27 value array. Orbit depth jumped from 987.269 to 95,000 mm. API export now preserves every saved Float64 after a position edit. Layout and shading changes extend the record as needed. A second desktop save after activating Top previously changed the perspective mode in four CPU checks. Restore the active pane before applying its mode and omit redundant defaults. Reopening on the web preserves the pose within 1e-9 and layout and modes exactly.
+
+### Timing and size
+
+The [ID list comparison](evidence/U2.3a.json) ran the previous JS conversion and the new release WASM bridge under Node. It compared output bytes, alternated order and measured 51 blocks per list size after ten warmups. Median milliseconds fell from 0.00132 to 0.00113 for five owners, 0.948 to 0.249 for 4,096 and 24.675 to 6.104 for 100,003. This isolates the CPU cost of one record.
+
+Warm API round trips on the five-group document in milliseconds, previous to current. The two rounds give 160 values per host and build. Each saves a freshly created document.
+
+| Host and call | Median | p95 |
+| --- | ---: | ---: |
+| PWA export | 6.081 → 6.073 | 8.646 → 8.672 |
+| PWA read | 1.067 → 1.077 | 2.853 → 2.654 |
+| PWA open | 42.720 → 42.878 | 44.317 → 44.424 |
+| EXE export | 0.0887 → 0.0899 | 0.131 → 0.145 |
+| EXE read | 0.0865 → 0.0875 | 0.110 → 0.133 |
+| EXE open | 0.2117 → 0.2187 | 0.344 → 0.385 |
+
+The earlier EXE saved a different owner order. These timings include the transport and do not establish faster end-to-end saves. Reversing launch order with 60 calls per launch flagged the worst browser export, the median and worst browser read and the worst desktop read. The two export median ranges overlapped. A further control kept one file open per launch and repeated the same read 200 times. The previous and current p95 ranges overlapped on both hosts. Each of the 1,600 timed responses matched the initial read of its handle. Keep the variable read times under review.
+
+The two 138-series comparisons flagged 11 and 88 values against U2.2v. Four appeared twice. The browser p95 and maximum for a position change and rejection of mixed targets matched at ten repetitions. None repeated in the control with 30 repetitions per launch. The range of p95 for position went from 17.695–18.170 ms to 17.441–17.653 ms. Relative to f0c7990 there were 39 and 147 flags with 38 recurring. The historical comparison spans substantial changes in work and results. Retain these review signals. No budget was relaxed.
+
+Neither the HASH nor the Undo and Redo fixture flagged the same measure in both 40-call rounds. Combined desktop Undo median fell from 0.227 to 0.213 ms while p95 increased from 0.347 to 0.388 ms. The second round lost process counters during one history launch and was rerun in full. Only stable process sets are included.
+
+The release and private input runs covered 553 states per host on RTX 2080 Ti at DPR 1 with isolated Chromium, DX12 and a private Windows desktop. The release pair, standalone editor and both Player exports passed. Additional checks included 2,950 native assertions in four selected suites with nine real HASH files, 215 WASM checks, 169 HASH CPU checks and seven browser checks. The inventory counted 153 live tools per host and 37 shared routes. The private link build matched the release code and WASM.
+
+Compared with [U2.2v](evidence/U2.2v.json), WASM grew by one export, 1,149 raw bytes and 301 gzip bytes. Brotli shrank by 25 bytes. The EXE grew by 1,082 bytes, index.html by 1,300 and Frame.html by 844. Individual EXE section sizes include alignment. No exception was adopted.
+
+### Remaining work
+
+The desktop API still builds the full HASH buffer before sending parts. The PWA and EXE still have separate group record and encoding decisions. An immediate save after cross-open retained every common record byte in the five-group fixture. The desktop added default units and material records and omitted three identity pivots. The PWA dropped default units and added a camera on the reverse path. Share the writer and measure the temporary storage before closing U2.3.
+
+Live desktop `scene.inspect.view.camera` still differs from the saved perspective. These checks cover API persistence. Interactive navigation, native File menu saves, physical Windows input and interactive WebView2 remain unverified. Hold broad manual acceptance.
+
 ## U2.2 Replay order
 
 [Measured pair 4d00048](https://github.com/mozg4D/frame/commit/4d000482e95c28a42bf22f2eadadeb31d276bf8f) · [Receipt and samples](evidence/U2.2v.json) · [Reproduction](../tests/NATIVE_TESTING.md#small-document-hierarchy-u22)
