@@ -276,13 +276,24 @@ def public_rows(scan, sources, registry):
             locate(sources, WEB, 'FrameWasmCore.editHierarchy(', 'ex.frame_wasm_place_hierarchy_v1(', 'function publishParentWrites('),
             'Resolve group and child frames before changing parents. Cancel common ancestors. Each host still records its own inverse.',
             'U2.2', 'shared')
+    for name in ('scene.create', 'scene.group', 'scene.ungroup', 'edit.history'):
+        add(name, 'portable group properties', locate(sources, 'editor/parent_edit.cpp', 'bool writeGroupPayload(') +
+            locate(sources, 'scene/scene_hierarchy.cpp', 'static void installGroupPayload(',
+                   'bool SceneStore::saveGroupPayload(', 'writeGroupPayload(initial,') +
+            locate(sources, 'scene/scene_history.cpp', '!saveGroupPayload(*snap') +
+            locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_write_group_payload_v1(') +
+            locate(sources, WEB, 'groupPayload(rows,mode,saved)', 'ex.frame_wasm_write_group_payload_v1(',
+                   'globalThis.frameWasm.groupPayload(', 'FrameWasmCore.groupPayload(state.groupRows,',
+                   'state.groupPayload=FrameWasmCore.groupPayload('),
+            'Create, capture and restore the current plain group name, enabled and visible flags, local frame and pivot. Hosts retain tags, UI identity and resource leases.',
+            'U2.2', 'shared')
     for name in ('scene.create', 'scene.group', 'scene.ungroup'):
         add(name, 'portable group lifetime', locate(sources, 'editor/parent_edit.cpp', 'bool writeGroupRow(') +
             locate(sources, 'scene/scene_hierarchy.cpp', 'writeGroupRow(destination', 'writeGroupRow(live') +
             locate(sources, 'scene/scene_history.cpp', 'editor::writeGroupRow(current') +
             locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_write_group_rows_v1(') +
             locate(sources, WEB, 'function frameGroupJournal(', 'function frameProjectGroups(', 'state.groupEdits&&frameProjectGroups('),
-            'Resolve the lifetime of a group GUID and the expected parent before a forward edit or history transfer. Hosts retain the row payload.',
+            'Resolve the lifetime of a group GUID and the expected parent before a forward edit or history transfer. Verify the group kind before removal.',
             'U2.2', 'shared')
         add(name, 'portable group hierarchy edits', locate(sources, 'editor/ungroup.cpp', 'uint32_t editHierarchy(') +
             locate(sources, 'scene/scene_hierarchy.cpp', 'editor::editHierarchy(') +

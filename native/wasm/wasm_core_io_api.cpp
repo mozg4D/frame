@@ -192,6 +192,53 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_write_row_order_v1(editor::RowWrite* write
     return editor::writeRowOrder({writes, count}, {inverse, count}, capacity);
 }
 
+// Each row has two header words, optional local and pivot frames, then
+// UTF-8 bytes padded to eight bytes. Scratch belongs to the caller. No
+// partially translated batch is published on failure.
+FRAME_WASM_EXPORT uint32_t frame_wasm_write_group_payload_v1(uint8_t* data, uint32_t bytes,
+                                                             uint32_t count, uint32_t mode) {
+    if (!data || !count || count > bytes / 8 || bytes % 8 || reinterpret_cast<uintptr_t>(data) % 8 ||
+        mode > 2 || !validInputBytes(data, bytes)) return 0;
+    using Frame = editor::PackedFrame;
+    static_assert(sizeof(Frame) == 96);
+    for (uint32_t i = 0; i < count; ++i) {
+        if (bytes < 8) return 0;
+        auto* header = reinterpret_cast<uint32_t*>(data);
+        const uint32_t flags = header[0], length = header[1];
+        const bool omitted = (flags & 16) != 0;
+        if (flags > 31 || (omitted && (mode || length))) return 0;
+        const uint32_t offset = 8 + ((flags & 4) ? 96 : 0) + ((flags & 8) ? 96 : 0);
+        const uint64_t end = offset + (omitted ? 8ull : ((uint64_t(length) + 7) & ~7ull));
+        if (end > bytes) return 0;
+        editor::GroupPayload input{}, output{};
+        auto* text = reinterpret_cast<char*>(data + offset);
+        if (!omitted) input.name = std::string_view(text, length);
+        input.visible = (flags & 1) != 0;
+        input.enabled = (flags & 2) != 0;
+        input.hasLocal = (flags & 4) != 0;
+        input.hasPivot = (flags & 8) != 0;
+        const auto read = [&](uint32_t at) {
+            Frame frame;
+            std::memcpy(frame.data(), data + at, sizeof(Frame));
+            return SceneFrame::fromMm(frame);
+        };
+        if (input.hasLocal) input.local = read(8);
+        if (input.hasPivot) input.pivot = read(offset - 96);
+        if (!editor::writeGroupPayload(output, input, static_cast<editor::GroupTransfer>(mode))) return 0;
+        if (output.name.size() > end - offset || output.hasLocal != input.hasLocal ||
+            output.hasPivot != input.hasPivot) return 0;
+        header[0] = (output.visible ? 1u : 0u) | (output.enabled ? 2u : 0u) |
+                    (output.hasLocal ? 4u : 0u) | (output.hasPivot ? 8u : 0u);
+        header[1] = static_cast<uint32_t>(output.name.size());
+        if (output.hasLocal) std::memcpy(data + 8, output.local.packedMm().data(), 96);
+        if (output.hasPivot) std::memcpy(data + offset - 96, output.pivot.packedMm().data(), 96);
+        if (output.name.data() != text) std::memcpy(text, output.name.data(), output.name.size());
+        data += static_cast<uint32_t>(end);
+        bytes -= static_cast<uint32_t>(end);
+    }
+    return bytes == 0;
+}
+
 // Immutable (owner, parent) GUID pairs and one projected link per row.
 // The caller discards all scratch if any entry fails the lifetime check.
 FRAME_WASM_EXPORT uint32_t frame_wasm_write_group_rows_v1(editor::GroupRow* rows, uint32_t count, uint32_t insert) {

@@ -366,6 +366,8 @@ struct EntitySnapshot {
     u8               metallic8   = 20;
     u8               matType     = 0;
     u8               flags       = kEntityVisible | kEntityEnabled;
+    // Only group authoring entries exchange mutable properties on removal.
+    bool             groupPayload = false;
     i32              siblingOrder = kInvalidSiblingOrder;
 
     bool               hasInstance    = false;
@@ -685,6 +687,7 @@ public:
     bool selectObjectRows(std::span<const EntityId> requested, bool toggle = false);
     void setSelectionWithPrimary(std::span<const EntityId> ids, EntityId primary);
     HistorySelection captureSelection() const;
+    bool saveGroupPayload(EntitySnapshot& snap, u32 slot, bool transfer);
     void setHovered(EntityId id);
     void clearSelection();
     void selectSingle(EntityId id);
@@ -1015,7 +1018,7 @@ public:
     EntityId              createGroup(EntityId parent, const std::string& name);
     EntityId              group(std::span<const EntityId> ids, const std::string& name, bool recordUndo = true);
     std::vector<Guid128>  orderedGuids() const;
-    EntityId              groupSelected(const std::string& name = "Group", bool recordUndo = true);
+    EntityId              groupSelected(const std::string& name = editor::defaultGroupName, bool recordUndo = true);
     u32                   ungroup(std::span<const EntityId> ids, bool recordUndo = true);
     u32                   ungroupSelected(bool recordUndo = true) { return ungroup(selectedEntities(), recordUndo); }
     std::vector<EntityId> duplicateEntities(std::span<const EntityId> rootIds, bool recordUndo = true);

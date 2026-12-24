@@ -278,7 +278,7 @@ void registerCoreSceneCommands(CommandBus& bus,
          {{"ids", ArgType::EntityList, true}}},
         [&scene](const CommandArgs& args) -> CommandResult {
             const auto& ids = *CommandBus::getArg<std::vector<EntityId>>(args, "ids");
-            const EntityId gid = scene.group(ids, "Group", true);
+            const EntityId gid = scene.group(ids, defaultGroupName, true);
             if (!gid.isValid()) return {false, "Choose objects"};
             return {true, "Grouped selection", gid};
         });

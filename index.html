@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-fhbIqiZTgP1x72FoLvYF0Wn/OzZV5qWRQW8DSGC/wUs=">
-<meta name="frame-version" content="2026 24 dec 18:35">
+<meta name="frame-wasm" content="sha256-sFOr5MUGXlLycZCuy7s5ZOkiXAMdyCA/LVmnym8cuUw=">
+<meta name="frame-version" content="2026 24 dec 19:14">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -19163,10 +19163,14 @@ function applyHierarchy(writes,name) {
   let group;
   for(const {node:n,parent,anchor,local,hash} of writes){
     if(n===undefined){
-      group=create('group',parent?.id??null,name);
+      const payload={name,creationFrame:local};
+      if(!globalThis.frameWasm.groupPayload([payload],0))throw Error('Invalid group properties');
+      group=create('group',parent?.id??null,payload.name);
       group.nativeHash=hash;
+      group.visible=payload.visible;
+      group.enabled=payload.enabled;
       if(anchor){
-        group.creationFrame=local;
+        group.creationFrame=payload.creationFrame;
         nodes.shift();
         nodes.splice(nodes.indexOf(anchor),0,group);
       }
@@ -36110,7 +36114,7 @@ frameHTMLSourceIdentity?.catch(()=>{});
 // Loaded once, cached offline by Service Worker, shared across Web Workers via precompiled WebAssembly.Module.
 const FrameWasmCore=(()=>{
   const MODULE_PATH='wasm/frame-core.wasm';
-  const td=new TextDecoder('utf-8'),te=new TextEncoder();
+  const td=new TextDecoder('utf-8'),te=new TextEncoder(),groupText=new TextDecoder('utf-8',{ignoreBOM:true,fatal:true});
   const stats = {
     hashBlocksDecoded: 0,
     hashBlocksEncoded: 0,
@@ -38354,6 +38358,55 @@ const FrameWasmCore=(()=>{
         if(!primary)return null;
         slots.set(new Uint32Array(mem.buffer,output,count));
         return {slots,primary:count?primary-1:null};
+      }finally{ex.frame_wasm_free(ptr);}
+    },
+    // One caller-owned batch per exchange. Keep names and Float64 frames
+    // in the journal as the same opaque bytes returned by the writer.
+    groupPayload(rows,mode,saved){
+      requireReady();
+      const names=mode===2?null:rows.map(n=>n.name===undefined?null:te.encode(n.name));
+      let bytes=mode===2?saved?.byteLength:0;
+      if(names)for(let i=0;i<rows.length;i++){
+        const row=rows[i],name=names[i];
+        bytes+=8+(row.creationFrame?96:0)+(row.creationPivot?96:0)+(name?Math.ceil(name.length/8)*8:8);
+      }
+      if(!rows.length||!bytes||bytes>0xffffffff||bytes%8)return null;
+      const ptr=ex.frame_wasm_alloc(bytes)>>>0;
+      if(!ptr)throw Error('Frame WASM OOM');
+      try{
+        const raw=new Uint8Array(mem.buffer,ptr,bytes),words=new Uint32Array(mem.buffer,ptr,bytes/4);
+        if(!names)raw.set(saved);
+        else{
+          raw.fill(0);
+          let at=0;
+          for(let i=0;i<rows.length;i++){
+            const row=rows[i],name=names[i],local=row.creationFrame,pivot=row.creationPivot;
+            words[at/4]=(row.visible?1:0)|(row.enabled?2:0)|(local?4:0)|(pivot?8:0)|(name?0:16);
+            words[at/4+1]=name?.length??0;
+            at+=8;
+            for(const frame of [local,pivot])if(frame){
+              if(frame.length!==12)return null;
+              new Float64Array(mem.buffer,ptr+at,12).set(frame);
+              at+=96;
+            }
+            if(name)raw.set(name,at);
+            at+=name?Math.ceil(name.length/8)*8:8;
+          }
+        }
+        if(!ex.frame_wasm_write_group_payload_v1(ptr,bytes,rows.length,mode))return null;
+        if(mode===1)return raw.slice();
+        let at=0;
+        for(const row of rows){
+          const flags=words[at/4],size=words[at/4+1];
+          row.visible=!!(flags&1);
+          row.enabled=!!(flags&2);
+          at+=8;
+          if(flags&4){row.creationFrame=new Float64Array(mem.buffer,ptr+at,12).slice();at+=96;}
+          if(flags&8){row.creationPivot=new Float64Array(mem.buffer,ptr+at,12).slice();at+=96;}
+          row.name=groupText.decode(raw.subarray(at,at+size));
+          at+=Math.ceil(size/8)*8;
+        }
+        return rows;
       }finally{ex.frame_wasm_free(ptr);}
     },
     writeGroupRows(records,slots,insert){
@@ -63582,6 +63635,7 @@ state.pending = false; }
       let groupRows,placement;
       if(state.groupOnly){
         if(state.groupRows){
+          if(!FrameWasmCore.groupPayload(state.groupRows,2,state.groupPayload))parentConflict();
           groupRows=FrameAuthorData.restoreNodes(state.groupRows,[]);
           for(const row of groupRows)if(row.pluginRecords?.$frameRecords)
             row.pluginRecords=FramePluginRecords.restore(row.pluginRecords);
@@ -63724,6 +63778,12 @@ state.pending = false; }
           if(frame)row.creationFrame=frame;
           if(pivot)row.creationPivot=pivot;
           rows.push(row);
+        }
+        state.groupPayload=FrameWasmCore.groupPayload(rows,1);
+        if(!state.groupPayload)parentConflict();
+        for(const row of rows){
+          delete row.name;delete row.visible;delete row.enabled;
+          delete row.creationFrame;delete row.creationPivot;
         }
       }
       if(order)state.rowOrder=order;
@@ -73545,9 +73605,9 @@ return splinePipelinePromise;
         const journal={createGroup:a.type==='group'};
         let n;
         commit(() => {
-            n = createOwner(a.type, parent?.id || null, a.name ?? definitions[a.type][0],journal);
+            n = createOwner(a.type, parent?.id || null, a.type==='group'?a.name:a.name??definitions[a.type][0],journal);
             n.params = { ...n.params, ...FramePlugins.parameterPatch(n, a.params || {}) };
-            n.name = a.name ?? (hardwareName(n) || n.name);
+            if(a.type!=='group')n.name = a.name ?? (hardwareName(n) || n.name);
             if (instanceSource) {
               n.name = a.name ?? instanceSource.name;
               n.params.object = instanceSource.nativeHash;

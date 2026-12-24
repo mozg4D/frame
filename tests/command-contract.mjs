@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {documentHierarchy,parentAssignment,absolutePosition,objectSelection,groupInspection,groupReplies,hierarchyReplay,
   historyFifo,hierarchyPrecision,historyReplies,positionRedo,emptySelectionScope,parentReplayAdmission,
   parentHistoryBytes,parentTransaction,selectionAdmission,lifetimeAdmission,groupLifetime,groupHistoryBytes,
-  nestedCreation,groupCreationScope,groupBranchScope,groupAnchorReplay} from './document-hierarchy.mjs';
+  nestedCreation,groupCreationScope,groupBranchScope,groupAnchorReplay,groupPayloadReplay,groupKindConflict} from './document-hierarchy.mjs';
 import {launch,ready} from '../tools/browser.mjs';
 import {connectNativeBridge,repoRoot,option} from './native-test-harness.mjs';
 import {resolve} from 'node:path';
@@ -323,6 +323,9 @@ try {
   const branchScope=await groupBranchScope(page);
   const anchorStates=await groupAnchorReplay(page);
   assert.equal(anchorStates,18);
+  const propertyStates=await groupPayloadReplay(page),kindConflicts=await groupKindConflict(page);
+  assert.equal(propertyStates,12);
+  assert.equal(kindConflicts,4);
   const nestedStates=await nestedCreation('PWA',web,rawWeb);
   assert.equal(await nestedCreation('EXE',desktop.call,rawDesktop),nestedStates);
   const groupBytes={pwa:await groupHistoryBytes('PWA',web),native:await groupHistoryBytes('EXE',desktop.call)};
@@ -361,6 +364,7 @@ try {
   await mkdir(dir,{recursive:true});
   const exe=createHash('sha256').update(await readFile(executable)).digest('hex');
   await writeFile(resolve(dir,'command-contract.json'),JSON.stringify({coreSourceId,exe,adapter,dx12,
+    propertyStates,kindConflicts,
     descriptors,documentStates,parentStates,parentBytes,staleParents,staleSelections,staleGroups,lifetimeStates,groupBytes,creationScope,branchScope,anchorStates,nestedStates,atomicParents,positionStates,selectionStates,inspectionStates,groupReplyStates,replayStates,replyStates,precisionStates,positionRedoStates,scopeStates,fifo,browserMenu:true,gesture:true,browser,native},null,2)+'\n');
   console.log('PASS command contract',coreSourceId);
 } finally {

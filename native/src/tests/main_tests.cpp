@@ -17824,6 +17824,91 @@ static void testPortableUngroup(JobSystem& jobs) {
         CHECK(doc.isAlive(doc.restoreEntitySnapshot(saved)) && (redo ? doc.redo() : doc.undo()),
               "Retry after restoring the missing owner");
     }
+    // Edits made directly on a live owner, without another history step,
+    // travel with it on the next exchange. Exercise two different payloads.
+    for (const std::string_view kind : {"create", "wrap", "promote", "empty", "multi"}) {
+        const bool created = kind == "create" || kind == "wrap", multi = kind == "multi";
+        SceneStore doc;
+        const auto parent = doc.createGroup({}, "Parent");
+        auto g = created ? EntityId::invalid() : doc.createGroup(parent, "Wrapper");
+        const auto h = multi ? doc.createGroup(parent, "Other") : EntityId::invalid();
+        const auto a = doc.createGroup(created || kind == "empty" ? parent : g, "A");
+        const auto b = doc.createGroup(multi ? h : created || kind == "empty" ? parent : g, "B");
+        doc.clearHistory();
+        if (kind == "create") g = doc.createGroup(parent, "New");
+        if (kind == "wrap") g = doc.group(std::array{a, b}, "Group");
+        auto first = doc.snapshotEntity(g), second = doc.snapshotEntity(h);
+        if (!created) {
+            const auto n = multi ? doc.ungroup(std::array{g, h}) : doc.ungroup(std::array{g});
+            CHECK(n == (multi ? 2u : 1u) && doc.undo(), "Restore groups before changing live properties");
+        }
+        const auto initial = doc.historyBytes();
+        u64 previous = initial;
+        for (int cycle = 0; cycle < 2; ++cycle) {
+            for (auto* image : {&first, &second}) if (image->guid.isValid()) {
+                const auto id = doc.findByGuid(image->guid);
+                const bool other = image == &second;
+                auto f = image->local.packedMm(), p = image->pivot.packedMm();
+                f[3] = 0x1p-42;
+                f[9] = other ? 42.25 : 0.25 + cycle;
+                p[10] = -13.5 - cycle;
+                doc.setLocalTransform(id, image->local.updatedMm(f));
+                doc.setLocalPivot(id, image->pivot.updatedMm(p));
+                doc.setVisible(id, cycle != 0);
+                doc.setEnabled(id, cycle == 0);
+                doc.setName(id, (other ? "H" : "G") + std::string(31 + cycle * 41, cycle ? 'x' : 'y'));
+                *image = doc.snapshotEntity(id);
+            }
+            CHECK(created ? doc.undo() && doc.redo() : doc.redo() && doc.undo(), "Exchange group twice");
+            for (auto* image : {&first, &second}) if (image->guid.isValid()) {
+                const auto actual = doc.snapshotEntity(doc.findByGuid(image->guid));
+                CHECK(actual.name == image->name && actual.parentGuid == image->parentGuid &&
+                      !((actual.flags ^ image->flags) & (kEntityVisible | kEntityEnabled)) &&
+                      actual.local == image->local && actual.pivot == image->pivot,
+                      "Retain live name, visible, enabled, local and pivot at removal");
+            }
+            CHECK(doc.historyBytes() > previous, "Account for each longer group name");
+            previous = doc.historyBytes();
+        }
+        const auto shrink = [&](const EntitySnapshot& image) {
+            if (image.guid.isValid()) doc.setName(doc.findByGuid(image.guid), "");
+        };
+        shrink(first);
+        shrink(second);
+        CHECK((created ? doc.undo() && doc.redo() : doc.redo() && doc.undo()) &&
+              doc.historyBytes() == initial && doc.snapshotEntity(doc.findByGuid(first.guid)).name.empty(),
+              "Empty name releases the long name and remains empty");
+    }
+    // A different kind under the same GUID must not disappear after a
+    // valid pose in the same transaction has already changed the document.
+    for (const bool redo : {false, true}) {
+        SceneStore doc;
+        const auto other = doc.createGroup({}, "Other");
+        auto g = redo ? doc.createGroup({}, "G") : EntityId::invalid();
+        doc.clearHistory();
+        CHECK(doc.beginAtomicBatch(2), "Begin compound group kind check");
+        const auto pose = [&] { return doc.setObjectPositionMm(other, 0, 42.25, false, true); };
+        if (redo) CHECK(pose(), "Set position before deleting empty group");
+        else g = doc.createGroup({}, "G");
+        const auto snap = doc.snapshotEntity(g);
+        if (redo) CHECK(doc.ungroup(std::array{g}) == 1, "Promote empty group");
+        else CHECK(pose(), "Set position after group creation");
+        CHECK(doc.commitAtomicBatch() && (!redo || doc.undo()), "Prepare compound kind check");
+        doc.destroyEntity(doc.findByGuid(snap.guid));
+        auto changed = snap;
+        changed.kind = EntityKind::Mesh;
+        changed.name = "Other owner";
+        auto live = doc.restoreEntitySnapshot(changed);
+        const auto state = [&] {
+            return std::tuple{doc.historyBytes(), doc.undoDepth(), doc.redoDepth(), doc.structureRevision(),
+                doc.selectionRevision(), doc.transformRevision(), doc.localFrames(), doc.guids(), doc.selectedEntity()};
+        };
+        const auto before = state();
+        const auto step = [&] { return redo ? doc.redo() : doc.undo(); };
+        CHECK(!step() && !step() && doc.isAlive(live) && before == state(), "Reject a recycled group GUID before writes");
+        doc.destroyEntity(live);
+        CHECK(doc.isAlive(doc.restoreEntitySnapshot(snap)) && step(), "Retry with group restored");
+    }
 
     SceneStore sc;
     CommandBus bus;

@@ -30,4 +30,23 @@ bool writeGroupRow(std::optional<Guid128>& live, const GroupRow& row, bool paren
     return true;
 }
 
+bool writeGroupPayload(GroupPayload& target, const GroupPayload& source, GroupTransfer transfer) {
+    const bool create = transfer == GroupTransfer::Create;
+    if (!create && transfer != GroupTransfer::Capture && transfer != GroupTransfer::Restore) return false;
+    if ((!create && !source.name.data()) || (source.hasLocal && !source.local.finite()) ||
+        (source.hasPivot && (create || !source.pivot.finite()))) return false;
+    // An empty authored name is distinct from an omitted one. Preserve
+    // native metre components and the presence of an explicit identity.
+    GroupPayload next{};
+    next.name = source.name.data() ? source.name : std::string_view{defaultGroupName};
+    if (source.hasLocal) { next.local = source.local; next.hasLocal = true; }
+    if (!create) {
+        if (source.hasPivot) { next.pivot = source.pivot; next.hasPivot = true; }
+        next.visible = source.visible;
+        next.enabled = source.enabled;
+    }
+    target = next;
+    return true;
+}
+
 } // namespace frame::editor
