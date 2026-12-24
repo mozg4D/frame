@@ -421,22 +421,31 @@ namespace {
 class ReplayProjection {
     const SceneStore& scene;
     using Link = std::optional<Guid128>; // absent entity, root or parent
-    std::optional<std::unordered_map<Guid128, Link, Guid128Hash>> links;
+    struct Projected { Link parent; bool group; };
+    std::optional<std::unordered_map<Guid128, Projected, Guid128Hash>> links;
     size_t materialCount;
 
     Link link(Guid128 guid) const {
         if (links) {
             const auto it = links->find(guid);
-            if (it != links->end()) return it->second;
+            if (it != links->end()) return it->second.parent;
         }
         const auto id = scene.findByGuid(guid);
         if (!id.isValid()) return {};
         const auto p = scene.parentSlots()[scene.toDense(id)];
         return p == kInvalidU32 ? Guid128{} : scene.guids()[p];
     }
-    void write(Guid128 guid, Link parent) {
+    bool group(Guid128 guid) const {
+        if (links) {
+            const auto it = links->find(guid);
+            if (it != links->end()) return it->second.group;
+        }
+        const auto id = scene.findByGuid(guid);
+        return id.isValid() && scene.kinds()[scene.toDense(id)] == EntityKind::Group;
+    }
+    void write(Guid128 guid, Link parent, bool isGroup = false) {
         if (!links) links.emplace();
-        links->insert_or_assign(guid, parent);
+        links->insert_or_assign(guid, Projected{parent, isGroup});
     }
     bool lifetime(Guid128 guid, Guid128 parent, bool restore) {
         if (!guid.isValid() || link(guid).has_value() == restore) return false;
@@ -447,9 +456,18 @@ class ReplayProjection {
     bool lifetime(const EntitySnapshot& snap, bool restore) {
         if (snap.kind != EntityKind::Group) return lifetime(snap.guid, snap.parentGuid, restore);
         auto current = link(snap.guid);
+        if (!restore && !group(snap.guid)) return false;
+        if (snap.groupPayload) {
+            if (restore && (!snap.local.finite() || !snap.pivot.finite())) return false;
+            if (!restore) {
+                const auto id = scene.findByGuid(snap.guid);
+                if (id.isValid() && (!scene.localFrames()[scene.toDense(id)].finite() ||
+                                     !scene.pivotFrames()[scene.toDense(id)].finite())) return false;
+            }
+        }
         const bool parent = !snap.parentGuid.isValid() || link(snap.parentGuid).has_value();
         if (!editor::writeGroupRow(current, {snap.guid, snap.parentGuid}, parent, restore)) return false;
-        write(snap.guid, current);
+        write(snap.guid, current, restore);
         return true;
     }
     bool move(Guid128 guid, Guid128 parent) {
@@ -461,7 +479,7 @@ class ReplayProjection {
             if (!next) return false;
             p = *next;
         }
-        write(guid, parent);
+        write(guid, parent, group(guid));
         return true;
     }
     bool selection(const HistorySelection& saved) const {
@@ -495,12 +513,9 @@ public:
                        move(item.edit.owner, next->parent);
             } else if constexpr (std::is_same_v<T, HistoryRowsOp>) {
                 if (!selection(item.selection)) return false;
-                if (!item.placements.empty()) {
-                    for (const auto& p : item.placements)
-                        if (!link(p.owner) || (p.neighbor.isValid() && !link(p.neighbor))) return false;
-                    return true;
-                }
-                for (const auto& key : item.keys) if (!link(key.guid)) return false;
+                if (item.placements.empty()) return false;
+                for (const auto& p : item.placements)
+                    if (!link(p.owner) || (p.neighbor.isValid() && !link(p.neighbor))) return false;
                 return true;
             } else if constexpr (std::is_same_v<T, HistoryPositionOp>) {
                 return link(item.owner) && editor::validPosition(undo ? item.change.before : item.change.after);
@@ -615,12 +630,7 @@ bool SceneStore::applyHistoryOp(HistoryOp& op, bool isUndo, bool unchanged) {
             if (!item.apply(local, isUndo)) { ok = false; return; }
             setLocalTransform(target, local);
         } else if constexpr (std::is_same_v<T, HistoryRowsOp>) {
-            if (!item.placements.empty()) {
-                ok = exchangeRows(item, isUndo, unchanged);
-                return;
-            }
-            ok = exchangeSelection(item.selection);
-            if (ok) writeRowKeys(item, isUndo);
+            ok = exchangeRows(item, isUndo, unchanged);
         } else if constexpr (std::is_same_v<T, HistoryReparentOp>) {
             const auto id = findByGuid(item.edit.owner);
             if (!id.isValid()) { ok = false; return; }
@@ -798,9 +808,9 @@ bool SceneStore::replayHistory(HistoryEntry& entry, bool isUndo) {
         std::vector<EntityId> pendingDestroy;
         for (size_t i = 0; i < entry.ops.size(); ++i) {
             auto& op = replayOp(entry, i, isUndo);
-            const auto* create = std::get_if<HistoryEntityCreateOp>(&op);
-            const auto* remove = std::get_if<HistoryEntityDeleteOp>(&op);
-            const auto* snap = create ? &create->snap : remove ? &remove->snap : nullptr;
+            auto* create = std::get_if<HistoryEntityCreateOp>(&op);
+            auto* remove = std::get_if<HistoryEntityDeleteOp>(&op);
+            auto* snap = create ? &create->snap : remove ? &remove->snap : nullptr;
             const bool erase = isUndo ? create != nullptr : remove != nullptr;
             if (!erase && !pendingDestroy.empty()) {
                 destroyEntitiesBatch(pendingDestroy);
@@ -824,8 +834,9 @@ bool SceneStore::replayHistory(HistoryEntry& entry, bool isUndo) {
             }
             if (erase) {
                 const EntityId id = findByGuid(snap->guid);
-                if (id.isValid()) pendingDestroy.push_back(id);
-                else restored = false;
+                if (!id.isValid() || (snap->groupPayload && !atomic_.active &&
+                    !saveGroupPayload(*snap, handles_.toDense(id), true))) restored = false;
+                else pendingDestroy.push_back(id);
             } else {
                 if (!applyHistoryOp(op, isUndo, order != nullptr)) restored = false;
             }

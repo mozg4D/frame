@@ -1147,6 +1147,87 @@ export async function groupAnchorReplay(page){
   return states;
 }
 
+export async function groupPayloadReplay(page){
+  const call=(name,args={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]);
+  const history=action=>call('edit.history',{action});
+  const create=async(name,parent)=>(await call('scene.create',{type:'group',name,...parent&&{parent}})).hash;
+  let count=0;
+  for(const kind of ['create','wrap','promote','empty','multi']){
+    await call('scene.new');
+    const created=kind==='create'||kind==='wrap',multi=kind==='multi';
+    const parent=await create('P');
+    let g=created?null:await create('Wrapper',parent);
+    const h=multi?await create('Other',parent):null;
+    const a=await create('A',created||kind==='empty'?parent:g);
+    const b=await create('B',multi?h:created||kind==='empty'?parent:g);
+    await history('clear');
+    if(kind==='create')g=await create('New',parent);
+    else if(kind==='wrap')g=(await call('scene.group',{ids:[a,b]})).hash;
+    else{
+      await call('scene.ungroup',{ids:multi?[g,h]:[g]});
+      await history('undo');
+    }
+    const ids=multi?[g,h]:[g];
+    const read=()=>page.evaluate(ids=>ids.map(hash=>{
+      const n=frameNodeByHash(hash),{matrix,pivot}=frameEngine.poseSnapshot([hash]).poses[hash];
+      return {hash,name:n.name,visible:n.visible,enabled:n.enabled,parent:node(n.parent).nativeHash,matrix,pivot};
+    }),ids);
+    for(let cycle=0;cycle<2;cycle++){
+      await page.evaluate(([ids,cycle])=>{
+        const frames=ids.map((hash,i)=>{
+          const n=frameNodeByHash(hash),{matrix,pivot}=frameEngine.poseSnapshot([hash]).poses[hash];
+          n.name=(i?'H':'G')+(cycle?'x':'y').repeat(31+cycle*41);
+          n.visible=!!cycle;n.enabled=!cycle;
+          matrix[3]=2**-42;matrix[9]=i?42.25:0.25+cycle;pivot[10]=-13.5-cycle;
+          return {hash,matrix,pivot};
+        });
+        frameEngine.restoreUIFrames(frames);
+      },[ids,cycle]);
+      const before=await read();
+      assert.equal((await history(created?'undo':'redo')).changed,true);
+      assert.equal((await history(created?'redo':'undo')).changed,true);
+      assert.deepEqual(await read(),before,kind+' group payload cycle '+cycle);
+      count+=ids.length;
+    }
+  }
+  console.log('PASS PWA',count,'live group payloads after a full exchange');
+  return count;
+}
+
+export async function groupKindConflict(page){
+  let rejected=0;
+  const call=(name,args={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]);
+  const create=async name=>(await call('scene.create',{type:'group',name})).hash;
+  const history=action=>call('edit.history',{action});
+  for(const redo of [false,true]){
+    await call('scene.new');
+    const other=await create('Other');
+    let g=redo?await create('G'):null;
+    await history('clear');
+    const pose={name:'transform.set',args:{ids:[other],coordinates:'world',channel:'position',axis:0,value:42.25}};
+    const createStep={name:'scene.create',args:{name:'G',type:'group'}};
+    const removeStep={name:'scene.ungroup',args:{ids:[g]}};
+    await call('api.batch',{atomic:true,commands:redo?[pose,removeStep]:[createStep,pose]});
+    if(redo)await history('undo');
+    else g=(await call('scene.inspect')).objects.find(o=>o.name==='G').hash;
+    await page.evaluate(g=>{frameNodeByHash(g).type='mesh';},g);
+    const read=async()=>[await history('status'),await page.evaluate(()=>({
+      kinds:nodes.map(n=>[n.nativeHash,n.type,n.name,n.parent]),selected:[...selected],focusId,poses:frameEngine.poseSnapshot()
+    }))];
+    const before=await read(),action=redo?'redo':'undo';
+    for(let i=0;i<2;i++){
+      const code=await page.evaluate(action=>frameAI.call('edit.history',{action}).then(()=>null,e=>e.code),action);
+      assert.equal(code,'HISTORY_CONFLICT');
+      assert.deepEqual(await read(),before);
+      rejected++;
+    }
+    await page.evaluate(g=>{frameNodeByHash(g).type='group';},g);
+    assert.equal((await history(action)).changed,true);
+  }
+  console.log('PASS PWA',rejected,'group kind conflicts before the first pose write');
+  return rejected;
+}
+
 // Undo and Redo retain a neighboring Browser row, including changes made
 // after the edit. The group's children straddle the unrelated branch.
 export async function groupBranchScope(page){

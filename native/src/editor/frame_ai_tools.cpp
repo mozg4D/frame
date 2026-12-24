@@ -1394,7 +1394,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 res = createUnite(scene, {}, sources);
             } else if (groupType) {
                 const auto* name = CommandBus::getArg<std::string>(args, "name");
-                const auto id = scene.createGroup(parentArg ? *parentArg : EntityId::invalid(), name ? *name : "Group");
+                const auto id = scene.createGroup(parentArg ? *parentArg : EntityId::invalid(), name ? *name : defaultGroupName);
                 if (!id.isValid()) return {false, "Invalid group parent"};
                 res = {true, "Created Group", id};
             } else if (t == "instance" || t == "fileinstance" || t == "file_instance") {

@@ -162,9 +162,9 @@ try{
     // Count actual C++ entries and successful CommandService steps. The
     // first counter detects moves outside an Update ticket.
     const counters=async()=>{
-      if(kind==='pwa')return page.evaluate(()=>Array.from({length:40},(_,i)=>window.testGestureCount(i)));
+      if(kind==='pwa')return page.evaluate(()=>Array.from({length:44},(_,i)=>window.testGestureCount(i)));
       const data=await readFile(tracePath,'utf8');
-      return Array.from({length:40},(_,i)=>data.split(String.fromCharCode(48+i)).length-1);
+      return Array.from({length:44},(_,i)=>data.split(String.fromCharCode(48+i)).length-1);
     };
     function parentWrites(label,delta,forward,inverse){
       const observed={forward:delta[25],inverse:delta[26],unowned:delta[27]};
@@ -273,6 +273,10 @@ try{
       console.log(kind,'group order capture, replay, unowned',order);
       assert.deepEqual(order,[1,18,0]);
       (report.groupOrder??={})[kind]=order;
+      const payload=precisionStart.slice(40,44).map((n,i)=>n-replayStart[i+40]);
+      console.log(kind,'group properties create, capture, restore, unowned',payload);
+      assert.deepEqual(payload,[17,10,9,0]);
+      (report.groupPayload??={})[kind]=payload;
     }
     report.precision[kind]=await hierarchyPrecision((trace?'Trace ':'Hub ')+kind,call);
     const inputStart=trace?await counters():null;

@@ -3,6 +3,7 @@
 #include "scene/scene_frame.hpp"
 
 #include <optional>
+#include <string_view>
 
 namespace frame::editor {
 
@@ -23,10 +24,22 @@ const ParentState* parentTarget(const ParentEdit& edit, Guid128 current, bool in
 bool writeParent(ParentState& live, const ParentEdit& edit, bool inverse);
 
 // An absent row has no link. A present root has a link to the zero GUID.
-// Payloads and handles belong to the host. Only GUIDs survive the journal.
+// Only GUIDs survive a change of host handle.
 struct GroupRow {
     Guid128 owner, parent;
 };
 bool writeGroupRow(std::optional<Guid128>& live, const GroupRow& row, bool parentPresent, bool insert);
+
+// A view lasts until the adapter publishes the row or moves its name
+// into the opposite journal. Selection and Browser folding have other owners.
+inline constexpr char defaultGroupName[] = "Group";
+enum class GroupTransfer : u32 { Create, Capture, Restore };
+struct GroupPayload {
+    std::string_view name;
+    SceneFrame local, pivot;
+    bool visible = true, enabled = true;
+    bool hasLocal = false, hasPivot = false;
+};
+bool writeGroupPayload(GroupPayload& target, const GroupPayload& source, GroupTransfer transfer);
 
 } // namespace frame::editor

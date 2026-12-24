@@ -142,6 +142,26 @@ export async function wasmContractMatrix() {
     } finally {api.exports.frame_wasm_free(p);}
   });
 
+  await check('Group property batches preserve explicit names, live flags and optional authored frames',async()=>{
+    const core=await loadActualBrowserFrameWasmCore();
+    const matrix=x=>new Float64Array([1,0,0,2**-42,1,0,0,0,1,x,0,0]);
+    const birth=[{}, {name:''},{name:'\ufeffGroup \u{1f642}',creationFrame:matrix(42.25)}];
+    assert.ok(core.groupPayload(birth,0));
+    assert.deepEqual(birth.map(row=>[row.name,row.enabled,row.visible]),[
+      ['Group',true,true],['',true,true],['\ufeffGroup \u{1f642}',true,true]]);
+    birth[0].creationPivot=matrix(-13.5);
+    birth[1].visible=false;
+    birth[2].enabled=false;
+    const data=core.groupPayload(birth,1);
+    const out=[{},{},{}];
+    assert.ok(core.groupPayload(out,2,data));
+    const values=rows=>rows.map(r=>[r.name,r.visible,r.enabled,
+      r.creationFrame&&Array.from(r.creationFrame),r.creationPivot&&Array.from(r.creationPivot)]);
+    assert.deepEqual(values(out),values(birth));
+    assert.equal(core.groupPayload([{},{},{}],2,data.subarray(0,data.length-8)),null);
+    assert.equal(core.groupPayload([{name:'bad',creationFrame:matrix(Infinity)}],1),null);
+  });
+
   await check('Group and promotion local frames round-trip through the shared pose span', async () => {
     const core=await loadActualBrowserFrameWasmCore();
     const a={id:'A',parent:'P',x:.25},b={id:'B',parent:'P',x:42.25},p={id:'P',parent:null,x:2**54};
@@ -311,6 +331,37 @@ export async function wasmContractMatrix() {
     const ptr=api.exports.frame_wasm_alloc(704);
     try{
       const ids=new Uint8Array(api.memory.buffer,ptr,704),coords=new Float64Array(api.memory.buffer,ptr,88);
+      {
+        const payload=api.exports.frame_wasm_write_group_payload_v1;
+        for(const [p,size,n,mode] of [[0,8,1,0],[ptr+1,8,1,0],[ptr,0,1,0],[ptr,8,0,1],
+          [end-8,16,1,0],[ptr,9,1,0],[ptr,8,0xffffffff,0],[ptr,8,1,3]])
+          assert.equal(payload(p,size,n,mode),0);
+        const head=new Uint32Array(ids.buffer,ptr,176);
+        ids.fill(0);head[0]=16;
+        assert.equal(payload(ptr,8,1,0),0,'No room for the default name');
+        assert.equal(payload(ptr,16,1,0),1);
+        assert.deepEqual([...head.slice(0,2)],[3,5]);
+        assert.equal(new TextDecoder().decode(ids.slice(8,13)),'Group');
+        ids.fill(0);
+        assert.equal(payload(ptr,8,1,0),1);
+        assert.deepEqual([...head.slice(0,2)],[3,0],'Explicit empty name');
+        for(const [flags,size,mode] of [[32,8,1],[16,16,2],[8,104,0],[4,96,1]]){
+          ids.fill(0);head[0]=flags;
+          assert.equal(payload(ptr,size,1,mode),0);
+      }
+        ids.fill(0);head[1]=0xffffffff;
+        assert.equal(payload(ptr,8,1,1),0);
+        ids.fill(0);head[0]=13;head[1]=4;
+        coords[4]=2**-42;coords[10]=42.25;coords[23]=-13.5;
+        ids.set([240,159,153,130],200);
+        head[52]=2;
+        const expected=ids.slice(0,216);
+        assert.equal(payload(ptr,216,2,1),1);
+        assert.equal(payload(ptr,216,2,2),1);
+        assert.deepEqual(ids.slice(0,216),expected);
+        coords[23]=Infinity;
+        assert.equal(payload(ptr,216,2,2),0);
+      }
       const lifetime=api.exports.frame_wasm_write_group_rows_v1;
       for(const [p,n,d] of [[0,1,0],[ptr,0,0],[ptr+1,1,0],[end-48,1,0],[ptr,0xffffffff,0],[ptr,1,2]])
         assert.equal(lifetime(p,n,d),0);

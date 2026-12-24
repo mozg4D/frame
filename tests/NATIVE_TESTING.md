@@ -472,6 +472,16 @@ to verify admission before the first pose write. In the private Hub run,
 `hierarchyReplay` must enter the order writer once for promotion capture
 and 18 times for create, wrap and promotion replay on each host.
 
+Run `groupPayloadReplay` and the matching desktop `PortableUngroup`
+fixture. Modify a live group's name, visibility, enable flag, 2^-42 shear,
+local position and pivot without recording an edit. Check two complete
+exchanges after creation, wrap and single, empty and multi-group promotion.
+Desktop should charge the current name and release it for an empty name.
+The `hierarchyReplay` probe counts 17 initial payloads, ten captures and
+nine restorations per host. In `groupKindConflict`, put a mesh under the
+group GUID before a compound Undo or Redo. Both attempts must reject
+before the position write. Restore the group and retry.
+
 Run `multiRowDrop` through both private windows. In the flat B, Gap, A
 order, move B to X = 42.25 mm. Select Gap and Ctrl-click A. Move A before
 B or onto B. Both roots move and Gap becomes primary. Undo restores A as
