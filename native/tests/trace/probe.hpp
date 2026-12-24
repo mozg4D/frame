@@ -4,12 +4,12 @@
 #include <emscripten/emscripten.h>
 namespace frame::trace {
 inline unsigned entries = 0;
-inline unsigned gestures[28] = {};
+inline unsigned gestures[32] = {};
 inline void gesture(unsigned kind) { ++gestures[kind]; }
 inline void enter() { ++entries; }
 #ifdef FRAME_PROBE_EXPORTS
 extern "C" EMSCRIPTEN_KEEPALIVE unsigned frame_test_gesture_count(unsigned kind) {
-    return kind < 28 ? gestures[kind] : 0;
+    return kind < 32 ? gestures[kind] : 0;
 }
 extern "C" EMSCRIPTEN_KEEPALIVE unsigned frame_test_ungroup_entries() { return entries; }
 #endif
@@ -71,6 +71,10 @@ inline void onSelection(bool toggle) {
     if (toggle) gesture(10);
 }
 inline void onMove() { gesture(operation == 5 ? 1 : 0); }
+inline void onMoveFocus() { gesture(operation == 5 ? 31 : 30); }
+inline void onSelectionReplay(bool published) {
+    gesture(operation == 8 || operation == 2 ? (published ? 29 : 28) : 30);
+}
 inline void onInspection() {
     gesture(operation == 9 || operation == 2 ? 13 : 15);
 }
@@ -83,6 +87,9 @@ inline void onHistory(bool redo) {
 #if defined(__EMSCRIPTEN__) && defined(FRAME_PROBE_EXPORTS)
 extern "C" EMSCRIPTEN_KEEPALIVE void frame_test_history(unsigned redo) {
     onHistory(redo != 0);
+}
+extern "C" EMSCRIPTEN_KEEPALIVE void frame_test_selection_applied() {
+    onSelectionReplay(true);
 }
 #endif
 inline void onSuccess() {

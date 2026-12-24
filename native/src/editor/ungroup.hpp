@@ -39,11 +39,14 @@ uint32_t editHierarchy(HierarchyOp op, std::span<HierarchyRow> rows,
 // Browser moves operate on the complete authored order, which can differ
 // from tree preorder. The source index belongs to the destination slot.
 // Parent and role always refer to the original row.
-enum class RowRole : uint32_t { Still, Requested, Root, Descendant };
+// Mark the first requested row in selection order Primary. A changed move
+// returns exactly one Primary root, even if the preferred row was covered.
+enum class RowRole : uint32_t { Still, Requested, Root, Descendant, Primary };
 struct MoveRow {
     uint32_t parent;
     RowRole role;
     uint32_t source = noParent;
+    bool root() const { return role == RowRole::Root || role == RowRole::Primary; }
 };
 
 // Before (-1), first child (0), after (1) or end of document (2).

@@ -216,12 +216,15 @@ export async function wasmContractMatrix() {
     for(const ids of [[],['outer','other'],['first','missing']])assert.equal(ungroup(ids),null);
     const move=(ids,target,zone)=>core.moveRows(rows,ids,target,zone,lookup);
     assert.deepEqual(move(['leaf','outer'],first,'child'),{
-      order:[first,leaf,outer,other],roots:[{node:outer,parent:'first'}]
+      order:[first,leaf,outer,other],roots:[{node:outer,parent:'first'}],primary:outer
     });
     assert.deepEqual(move(['outer'],first,'before').order,[leaf,outer,other,first]);
     assert.deepEqual(move(['leaf'],null,'end'),{
-      order:[first,outer,other,leaf],roots:[{node:leaf,parent:null}]
+      order:[first,outer,other,leaf],roots:[{node:leaf,parent:null}],primary:leaf
     });
+    assert.equal(move(['first','first','leaf'],outer,'after').primary,first);
+    assert.equal(move(['leaf','first'],outer,'after').primary,leaf);
+    assert.equal(move(['leaf','missing'],outer,'after'),null);
     assert.equal(move(['first'],outer,'before'),null);
     assert.equal(move(['outer'],other,'after'),null);
     assert.equal(move(['missing'],first,'child'),null);
@@ -277,6 +280,27 @@ export async function wasmContractMatrix() {
     const ptr=api.exports.frame_wasm_alloc(704);
     try{
       const ids=new Uint8Array(api.memory.buffer,ptr,704),coords=new Float64Array(api.memory.buffer,ptr,88);
+      const restore=api.exports.frame_wasm_write_selection_v1;
+      for(const [p,n,cap] of [[0,0,0],[ptr+1,1,1],[end-8,0,0],[end-48,2,2],[ptr,2,1],
+        [ptr,0x40000000,0x40000000],[ptr,1,0xffffffff]])assert.equal(restore(p,n,cap),0);
+      ids.fill(0);
+      assert.equal(restore(ptr,0,0)>>>0,0xffffffff);
+      ids[0]=2;ids[16]=1;ids[32]=2;
+      const handles=new Uint32Array(api.memory.buffer,ptr+48,2);
+      handles.set([4,0]);
+      assert.equal(restore(ptr,2,5),1,'Focus a resolved slot at zero, independent of membership order');
+      assert.deepEqual([...handles],[4,0]);
+      ids[0]=1;
+      assert.equal(restore(ptr,2,5),5);
+      handles[1]=5;
+      assert.equal(restore(ptr,2,5),0,'Unresolved second member');
+      handles[1]=0;ids[0]=3;
+      assert.equal(restore(ptr,2,5),0,'Unknown primary');
+      ids[0]=ids[32]=1;
+      assert.equal(restore(ptr,2,5),0,'Ambiguous primary');
+      ids[32]=0;
+      assert.equal(restore(ptr,2,5),0,'Missing member GUID');
+      assert.equal(restore(ptr,0,0),0,'Empty selection with a primary');
       ids.fill(0);
       for(let i=0;i<2;i++){
         ids[240*i]=i+1;ids[240*i+32]=3;

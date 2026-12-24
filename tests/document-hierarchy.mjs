@@ -840,6 +840,71 @@ export async function parentReplayAdmission(page){
   return count;
 }
 
+// Simulate a changed UI handle and then a recycled one. A history record
+// must still find the original GUID or reject before transferring a step.
+export async function selectionAdmission(page){
+  const call=(tool,args={})=>page.evaluate(([name,a])=>frameAI.call(name,a),[tool,args]);
+  const history=action=>call('edit.history',{action});
+  const create=async name=>(await call('scene.create',{type:'group',name})).hash;
+  let checks=0;
+  for(const recycled of [false,true])for(const batch of [false,true])for(const action of ['undo','redo']){
+    await call('scene.new');
+    const a=await create('A'),b=await create('B'),c=await create('C'),gap=await create('Gap');
+    const select=ids=>call('scene.select',{ids});
+    const update=(id,parent)=>({name:'scene.update',args:{id,parent}});
+    await select([gap,a]);
+    await history('clear');
+    if(batch){
+      // In replay order the valid position step precedes the stale
+      // selection. Only the parent operation owns a UI journal entry.
+      const commands=[update(a,b),{name:'transform.set',args:{ids:[c],coordinates:'world',channel:'position',axis:0,value:42.25}}];
+      if(action==='redo')commands.reverse();
+      assert.equal((await call('api.batch',{atomic:true,commands})).ok,true);
+    }else await call('scene.update',{id:a,parent:b});
+    if(action==='redo'){
+      await select([gap,a]);
+      await history('undo');
+    }
+    await select([c]);
+    const change=(field,value)=>page.evaluate(([field,value])=>{
+      const n=nodes.find(n=>n.name==='Gap');
+      const old=n[field];
+      n[field]=value??(field==='id'?'new-gap-handle':FrameHash.newId());
+      return old;
+    },[field,value]);
+    const field=recycled?'nativeHash':'id';
+    const prior=await change(field);
+    if(recycled){
+      const read=async()=>[await history('status'),await page.evaluate(()=>({
+        links:nodes.map(n=>[n.id,n.nativeHash,n.parent]),primary:focusId,selection:[...selected],
+        poses:frameEngine.poseSnapshot()
+      }))];
+      const before=await read();
+      for(let i=0;i<2;i++){
+        const code=await page.evaluate(async action=>{
+          try{return (await frameAI.call('edit.history',{action})).changed;}catch(error){return error.code;}
+        },action);
+        assert.equal(code,'HISTORY_CONFLICT','recycled handle '+action);
+        assert.deepEqual(await read(),before,'no selection or stack transfer on conflict');
+      }
+      await change(field,prior);
+    }
+    assert.equal((await history(action)).changed,true);
+    const s=await call('scene.inspect');
+    assert.deepEqual(s.selection.objects,[gap,a]);
+    assert.equal(s.selection.primary,gap);
+    assert.deepEqual(s.selection.nativeObjects,[gap,a]);
+    const parent=h=>s.objects.find(o=>o.hash===h).parent;
+    assert.deepEqual([parent(a),parent(b)],action==='undo'?[null,null]:[b,null]);
+    assert.equal(s.objects.find(o=>o.hash===c).worldMatrix[12],batch&&action==='redo'?42.25:0);
+    assert.equal((await history(action==='undo'?'redo':'undo')).changed,true);
+    assert.deepEqual((await call('scene.inspect')).selection.objects,[c]);
+    checks++;
+  }
+  console.log('PASS PWA',checks,'selection GUID, recycled handle, atomic rejection and live exchange cases');
+  return checks;
+}
+
 // Submit five requests without awaiting any single call. Window shortcuts
 // and API requests must observe the same chronological order.
 export async function historyFifo(page){

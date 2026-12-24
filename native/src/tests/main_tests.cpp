@@ -17571,15 +17571,42 @@ static void testPortableUngroup(JobSystem& jobs) {
     }
 
     {
+        SceneStore doc;
+        const auto a = doc.createGroup({}, "A"), gap = doc.createGroup({}, "Gap"), b = doc.createGroup({}, "B");
+        const std::array roots{a, gap}; // Dense order differs from the selected order.
+        CHECK(doc.selectObjectRows(roots) && doc.selectionOrder().front() == gap && doc.selectedEntity() == a,
+              "Multiple rows with the last row primary");
+        const auto depth = doc.undoDepth();
+        for (const int zone : {-1, 0}) {
+            CHECK(doc.reparentOrReorderRootsWithUndo(roots, b, zone, false) && doc.selectedEntity() == gap &&
+                  doc.selectedCount() == 2 && doc.selectionOrder().front() == gap && doc.undoDepth() == depth + 1,
+                  "Changed drop focuses the first selected root without replacing membership");
+            CHECK(doc.undo() && doc.selectedEntity() == a && doc.undoDepth() == depth && doc.redoDepth() == 1,
+                  "Drop Undo restores the independent primary");
+            const auto rev = doc.selectionRevision();
+            CHECK(!doc.reparentOrReorderRootsWithUndo(roots, b, 1, false) && doc.selectedEntity() == a &&
+                  doc.selectionRevision() == rev && doc.redoDepth() == 1, "Unchanged drop keeps primary and Redo");
+            CHECK(doc.redo() && doc.selectedEntity() == gap && doc.selectedCount() == 2, "Drop Redo restores first root");
+            CHECK(doc.undo() && doc.selectedEntity() == a, "Second Undo restores the previous primary");
+        }
+    }
+    {
         const std::vector<MoveRow> fixture = {
             {3, RowRole::Requested}, {noParent, RowRole::Still}, {noParent, RowRole::Still},
             {noParent, RowRole::Requested}, {3, RowRole::Still}
         };
         auto move = fixture;
         CHECK(moveRows(move, 1, 0) && move[3].parent == 1 && move[0].parent == 3 &&
-              move[0].role == RowRole::Descendant && move[3].role == RowRole::Root &&
+              move[0].role == RowRole::Descendant && move[3].role == RowRole::Primary &&
               move[0].source == 1 && move[1].source == 0 && move[2].source == 3 &&
               move[3].source == 4 && move[4].source == 2, "Stable flat branch move with covered child");
+        move = fixture;
+        move[0].role = RowRole::Primary;
+        CHECK(moveRows(move, 1, 0) && move[0].role == RowRole::Descendant && move[3].role == RowRole::Primary,
+              "A covered child cannot be primary after a branch move");
+        move = fixture;
+        move[0].role = move[3].role = RowRole::Primary;
+        CHECK(!moveRows(move, 1, 0), "Reject two preferred roots");
         move = fixture;
         CHECK(!moveRows(move, 4, -1), "Cannot drop before a descendant");
         move = fixture;

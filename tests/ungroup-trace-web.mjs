@@ -41,7 +41,9 @@ export function instrumentShell(html, wasm) {
   before('function commitHierarchy(op,ids){','('+install.toString().replaceAll('\r\n','\n')+')();');
   after('compiled=mod;instance=inst;ex=inst.exports;mem=inst.exports.memory;',
     'window.testPlannerEntries = ex.frame_test_ungroup_entries; window.testGestureCount=ex.frame_test_gesture_count; '+
-    'window.testHistoryEntry=ex.frame_test_history;');
+    'window.testHistoryEntry=ex.frame_test_history; window.testSelectionApplied=ex.frame_test_selection_applied;');
+  after('if (selectionWrite) anchorId = focusId;', 'if(selectionWrite)window.testSelectionApplied();');
+  after('focusId=anchorId=writes.selection.primary;', 'window.testSelectionApplied();');
   after('async function undoEdit(){','window.testHistoryEntry(0);');
   after('async function redoEdit(){','window.testHistoryEntry(1);');
   after("if(!ticket)fail('BUSY','Finish the active editor gesture first');",

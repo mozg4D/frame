@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-+meMT+quknYsv4Sqrz5Mcv+aJnd32VLtxDv6ACAONK4=">
-<meta name="frame-version" content="2026 24 dec 14:49">
+<meta name="frame-wasm" content="sha256-X6RQZztTebYsHrJoi2VvnEGSmozVQvcRU6xN4eTcVB8=">
+<meta name="frame-version" content="2026 24 dec 15:21">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -17255,7 +17255,7 @@ function commit(action, refresh = true) {
     frameUITransaction--; }
 }
 function restore(value, heldAnimation = null) {
-  const parentWrites = arguments[2];
+  const parentWrites = arguments[2]?.parents, selectionWrite = arguments[2]?.selection;
   frameChangedMaterials.clear();
   FrameAuthorData.reset();
   frameUITransaction++;
@@ -17270,8 +17270,9 @@ function restore(value, heldAnimation = null) {
     nodes = restoredNodes;
     FrameAuthorData.setRoot(restoredAuthorData);
     publishAuthorData();
-    selected = new Set(s.selection);
-    focusId = s.focusId;
+    selected = selectionWrite?.members ?? new Set(s.selection);
+    focusId = selectionWrite ? selectionWrite.primary : s.focusId;
+    if (selectionWrite) anchorId = focusId;
     selectedTag = s.selectedTag;
     selectedTags = new Set(s.selectedTags || []);
     if (parentWrites) window.frameEngine.publishParentWrites(parentWrites);
@@ -17343,10 +17344,9 @@ async function frameUndoUI(back) {
     b = back ? frameUIRedoSequence : frameUIUndoSequence;
   if (!from.length) return;
   const target = from.at(-1), state = FrameHash.openSnapshot(target);
-  const parentWrites = state.parentEdits && (arguments[1]?.get(target) ||
-    window.frameEngine.prepareParentWrites(state.parentEdits, back, state.nodes));
+  const writes = arguments[1]?.get(target) ?? window.frameEngine?.prepareHistoryWrite?.(state, back);
   if (state.parentOnly) {
-    const reverse = window.frameEngine.exchangeParentEdit(state, parentWrites);
+    const reverse = window.frameEngine.exchangeParentEdit(state, writes);
     frameParentSnapshots.add(reverse);
     from.pop();
     to.push(reverse);
@@ -17384,7 +17384,7 @@ async function frameUndoUI(back) {
       next = FrameHash.snapshot(state);
     }
   }
-  restore(next, null, parentWrites);
+  restore(next, null, writes);
   if (removal) {
     if (back) frameRestoreTextureCards(removal);
     frameTextureRemovalHistory.set(reverse,
@@ -19385,7 +19385,7 @@ async function moveRows(ids, target, mode, copy) {
       let edit=copy?null:plan(ids);
       if(!edit&&!copy)return;
       const apply=()=>{
-        let focus=ids[0];
+        let focus=edit?.primary.id;
         if(copy){
           const mapping=new Map(),parent=target?(mode==='child'?target.id:target.parent):null;
           const clones=ids.map(id=>cloneBranch(id,parent,mapping));
@@ -38253,6 +38253,22 @@ const FrameWasmCore=(()=>{
           local:new Float64Array(mem.buffer,ptr+count*104+8,12).slice()};
       }finally{ex.frame_wasm_free(ptr);}
     },
+    writeSelection(record,slots,capacity){
+      requireReady();
+      const count=slots.length,bytes=16+count*20;
+      if(bytes>0xffffffff||record.byteLength!==16+count*16)throw RangeError('Invalid selection journal');
+      const ptr=ex.frame_wasm_alloc(bytes)>>>0;
+      if(!ptr)throw Error('Frame WASM OOM');
+      try{
+        const output=ptr+record.byteLength;
+        new Uint8Array(mem.buffer,ptr,record.byteLength).set(record);
+        new Uint32Array(mem.buffer,output,count).set(slots);
+        const primary=ex.frame_wasm_write_selection_v1(ptr,count,capacity)>>>0;
+        if(!primary)return null;
+        slots.set(new Uint32Array(mem.buffer,output,count));
+        return {slots,primary:count?primary-1:null};
+      }finally{ex.frame_wasm_free(ptr);}
+    },
     writeParents(edits,live,inverse){
       requireReady();
       const count=live.length,bytes=count*352;
@@ -38355,18 +38371,23 @@ const FrameWasmCore=(()=>{
           data[i*3]=index;
           data[i*3+1]=0;
         }
+        let first=true;
         for(const id of ids){
           const i=lookup(id,'slot');
-          if(i==null)return null;
-          data[i*3+1]=1;
+          if(i==null||i<0||i>=count)return null;
+          if(!data[i*3+1])data[i*3+1]=first?4:1;
+          first=false;
         }
         if(!ex.frame_wasm_move_rows_v1(ptr,count,at,zone))return null;
         const order=new Array(count),roots=[];
+        let primary;
         for(let i=0;i<count;i++){
           order[i]=list[data[i*3+2]];
-          if(data[i*3+1]===2)roots.push({node:list[i],parent:list[data[i*3]]?.id??null});
+          const role=data[i*3+1];
+          if(role===4)primary=list[i];
+          if(role===2||role===4)roots.push({node:list[i],parent:list[data[i*3]]?.id??null});
         }
-        return {order,roots};
+        return {order,roots,primary};
       }finally{ex.frame_wasm_free(ptr);}
     },
     editHierarchy(op,ids,lookup,children,readPose){
@@ -63351,6 +63372,68 @@ state.pending = false; }
       }
       return writes;
     }
+    function selectionRecord(ids,focus,lookup){
+      const count=ids.size??ids.length;
+      if(count>Math.floor((0xffffffff-16)/20))throw RangeError('Selection exceeds WASM memory');
+      const bytes=new Uint8Array(16+count*16);
+      let offset=16;
+      for(const id of ids){
+        const hash=lookup(id)?.nativeHash;
+        if(!hash)return null;
+        const guid=FrameHash.idBytes(hash);
+        if(id===focus)bytes.set(guid);
+        bytes.set(guid,offset);
+        offset+=16;
+      }
+      return bytes;
+    }
+    function selectionConflict(){
+      throw Object.assign(Error('Selection history no longer matches this document'),{code:'HISTORY_CONFLICT'});
+    }
+    function prepareSelectionWrite(state,projection){
+      const list=state.nodes??projection;
+      let record=state.selectionRecord,slots;
+      if(record){
+        const count=record.byteLength/16-1;
+        slots=new Uint32Array(count);
+        const lookup=list===nodes?frameLookupNode:createFrameNodeLookup(()=>list);
+        for(let i=0;i<count;i++){
+          const hash=FrameHash.hex(record.subarray(16+i*16,32+i*16));
+          const owner=lookup(hash,'nativeHash');
+          slots[i]=owner?lookup(owner.id,'slot'):0xffffffff;
+        }
+      }else{
+        // Full UI snapshots already own their target rows. Non-object
+        // focus (tags and components) stays with its own editor.
+        if(!state.nodes||state.selectedTag||state.selectedTags?.length||state.nativeComponents||
+           !state.selection||(state.selection.length?!state.selection.includes(state.focusId):state.focusId!=null))
+          return null;
+        // Index only the selected subset. Restoring one object in a large
+        // document must not allocate a second scene index.
+        const byId=new Map();
+        for(const id of state.selection)byId.set(id,-1);
+        let remaining=byId.size;
+        for(let i=0;remaining&&i<list.length;i++){
+          if(byId.get(list[i].id)!==-1)continue;
+          byId.set(list[i].id,i);
+          remaining--;
+        }
+        record=selectionRecord(state.selection,state.focusId,id=>list[byId.get(id)]);
+        if(!record)return null;
+        slots=Uint32Array.from(state.selection,id=>byId.get(id));
+      }
+      const write=FrameWasmCore.writeSelection(record,slots,list.length);
+      if(!write)selectionConflict();
+      const members=new Set();
+      for(const slot of write.slots)members.add(list[slot].id);
+      if(members.size!==slots.length)selectionConflict();
+      return {members,primary:list[write.primary]?.id??null};
+    }
+    function prepareHistoryWrite(state,back,links,projection=nodes){
+      const selection=prepareSelectionWrite(state,projection);
+      const parents=state.parentEdits&&prepareParentWrites(state.parentEdits,back,state.nodes,null,links);
+      return {parents,selection};
+    }
     // Validate a whole atomic group before its first step. Carry only changed
     // links across records. A metadata snapshot cannot repair a stale link by
     // accident. The prepared output is consumed once by frameUndoUI.
@@ -63359,17 +63442,20 @@ state.pending = false; }
       let last=stack.length;
       for(let i=last-1;i>=0&&frameHistoryGroup(seq[i])===group;i--)
         if(frameParentSnapshots.has(stack[i]))last=i;
-      if(last>=stack.length-1)return null;
+      // A single UI entry can follow a transform from the other journal.
+      // Its dependencies must be admitted before that transform replays.
+      if(last===stack.length)return null;
       const plan=new Map(),links=new Map();
-      let current;
+      let current,projection=nodes;
       for(let i=stack.length-1;i>=last;i--){
         const state=FrameHash.openSnapshot(stack[i]);
         if(state.parentEdits){
-          const writes=prepareParentWrites(state.parentEdits,back,state.nodes,null,links);
+          const writes=prepareHistoryWrite(state,back,links,projection);
           plan.set(stack[i],writes);
-          for(const [hash,row] of writes)links.set(hash,row.parent);
+          for(const [hash,row] of writes.parents)links.set(hash,row.parent);
         }
         if(i>last&&state.nodes){
+          projection=state.nodes;
           current??=new Set(nodes.map(n=>n.nativeHash));
           const next=new Set(),ids=new Map();
           for(const n of state.nodes){next.add(n.nativeHash);ids.set(n.id,n.nativeHash);}
@@ -63392,17 +63478,24 @@ state.pending = false; }
       poseWorlds.clear();
     }
     function parentSnapshot(parentEdits){
-      return FrameHash.snapshot({parentOnly:true,parentEdits,selection:[...selected],focusId,
+      const record=(selected.size?selected.has(focusId):focusId==null)&&selectionRecord(selected,focusId,node);
+      if(!record){
+        // A tag or a plugin can focus a row outside object membership.
+        // Its UI snapshot must keep that independent focus on reversal.
+        const full=FrameHash.openSnapshot(snapshot());
+        full.parentEdits=parentEdits;
+        return FrameHash.snapshot(full);
+      }
+      return FrameHash.snapshot({parentOnly:true,parentEdits,selectionRecord:record,
         selectedTag,selectedTags:[...selectedTags],activeMaterial,selectedMaterials:[...selectedMaterials]});
     }
     function exchangeParentEdit(state,writes){
-      if(state.selection.some(id=>!node(id))||state.focusId&&!node(state.focusId))parentConflict();
       const reverse=parentSnapshot(state.parentEdits);
       frameUITransaction++;
       try{
-        publishParentWrites(writes);
-        selected=new Set(state.selection);
-        focusId=anchorId=state.focusId;
+        publishParentWrites(writes.parents);
+        selected=writes.selection.members;
+        focusId=anchorId=writes.selection.primary;
         selectedTag=state.selectedTag;
         selectedTags=new Set(state.selectedTags);
         activeMaterial=state.activeMaterial;
@@ -77377,7 +77470,7 @@ return splinePipelinePromise;
       saveGLB,
       loadHash,
       syncObjects: syncNativeObjects, commitBrowserMove, commitHierarchyRows,
-      prepareParentWrites, publishParentWrites, exchangeParentEdit,
+      prepareHistoryWrite, publishParentWrites, exchangeParentEdit,
       syncVisibilityFast,
       pluginHistoryRecords: () => [...metaUndo, ...metaRedo].flatMap(
         action => [...action.before?.objects || [], ...action.after?.objects || []].flatMap(

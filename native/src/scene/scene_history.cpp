@@ -1,4 +1,5 @@
 #include "scene_store_internal.hpp"
+#include "editor/selection.hpp"
 
 namespace frame {
 
@@ -223,14 +224,12 @@ bool SceneStore::rollbackAtomicBatch() {
     bool restored = true;
     for (auto it = atomic_.entries.rbegin(); it != atomic_.entries.rend(); ++it)
         if (!replayHistory(*it, true)) restored = false;
-    std::vector<EntityId> selected;
-    selected.reserve(atomic_.selection.size());
-    for (const auto guid : atomic_.selection) {
-        const auto id = findByGuid(guid);
-        if (id.isValid()) selected.push_back(id);
-        else restored = false;
-    }
-    setSelectionWithPrimary(selected, findByGuid(atomic_.primary));
+    std::vector<EntityId> selected(atomic_.selection.size());
+    EntityId focus;
+    if (editor::writeSelection({atomic_.selection, atomic_.primary}, std::span(selected), focus,
+                               EntityId::invalid(), [&](Guid128 id, u32) { return findByGuid(id); }))
+        setSelectionWithPrimary(selected, focus);
+    else restored = false;
     for (const auto& entry : atomic_.entries) {
         historyBytes_ -= entry.approxBytes();
         adjustHistoryTextureLeases(entry, false);
@@ -398,15 +397,10 @@ HistorySelection SceneStore::captureSelection() const {
 }
 
 bool SceneStore::exchangeSelection(HistorySelection& saved) {
-    std::vector<EntityId> restored;
-    restored.reserve(saved.ordered.size());
-    for (const auto& guid : saved.ordered) {
-        const auto id = findByGuid(guid);
-        if (!id.isValid()) return false;
-        restored.push_back(id);
-    }
-    const auto primary = findByGuid(saved.primary);
-    if (saved.primary.isValid() && !primary.isValid()) return false;
+    std::vector<EntityId> restored(saved.ordered.size());
+    EntityId primary;
+    if (!editor::writeSelection({saved.ordered, saved.primary}, std::span(restored), primary,
+                                EntityId::invalid(), [&](Guid128 id, u32) { return findByGuid(id); })) return false;
     // Rollback discards staged entries. Do not allocate a Redo snapshot
     // under pressure or charge one to the retained Redo branch.
     if (!atomic_.active) {
@@ -463,12 +457,10 @@ class ReplayProjection {
         return true;
     }
     bool selection(const HistorySelection& saved) const {
-        bool primary = !saved.primary.isValid();
-        for (const auto guid : saved.ordered) {
-            if (!link(guid)) return false;
-            if (guid == saved.primary) primary = true;
-        }
-        return primary;
+        u32 ordinal;
+        if (!editor::selectionFocus({saved.ordered, saved.primary}, ordinal)) return false;
+        for (const auto guid : saved.ordered) if (!link(guid)) return false;
+        return true;
     }
 
 public:

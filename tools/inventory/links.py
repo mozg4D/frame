@@ -113,7 +113,11 @@ def link_report(registry, sources, desktop, wasm_dir):
     if (parent not in pc or (selection not in pc and not selection_sort)
             or not set(parent_abi) <= functions & set(exports) & refs):
         raise ValueError('Missing parent assignment or selection order link evidence')
-    selection_abi = ['frame_wasm_order_selection_v1', 'frame_wasm_toggle_selection_v1']
+    selection_abi = ['frame_wasm_order_selection_v1', 'frame_wasm_toggle_selection_v1', 'frame_wasm_write_selection_v1']
+    focus = 'frame::editor::selectionFocus'
+    exchange = 'frame::SceneStore::exchangeSelection'
+    if focus not in pc and exchange not in pc:
+        raise ValueError('Missing selection history link evidence')
     if not set(selection_abi) <= functions & set(exports) & refs:
         raise ValueError('Missing selection or toggle link evidence')
     inspection = 'frame::editor::inspectGroups'
@@ -139,7 +143,8 @@ def link_report(registry, sources, desktop, wasm_dir):
                                          writeStandalone=parent_write in pc, wasmWriteStandalone=parent_write in web,
                                          selection=selection, selectionStandalone=selection in pc,
                                          selectionSortHelper=selection_sort, wasmExports=parent_abi),
-                   selection=dict(desktop=selection, wasmExports=selection_abi),
+                   selection=dict(desktop=selection, wasmExports=selection_abi,
+                                  focusStandalone=focus in pc, exchangeStandalone=exchange in pc),
                    inspection=dict(desktop=inspection, wasmExport=inspect_abi, wasmStandalone=inspection in web),
                    position=dict(desktop=position[0], writeStandalone=position[1] in pc, wasmExports=position_abi),
                    browserDrop=dict(desktop=move, wasmExport=drop, wasmStandalone=move in web),
