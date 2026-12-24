@@ -1,6 +1,6 @@
 # Frame unified core plan
 
-**U2.3 in progress. Hold broad manual acceptance.** The [desktop HASH writer](native/WEB_SYNC.md#u23-export-memory-and-transfer-ownership) now releases temporary payloads per record. Check the runtime material, perspective camera and remaining differences in record assembly. The first release candidate for user review must pass [the acceptance checklist](#manual-acceptance). Keep completed evidence in the sync log. This file is the single active migration backlog for both editors.
+**U2.3 in progress. Hold broad manual acceptance.** The [plain group file](native/WEB_SYNC.md#u23-material-identity-and-sparse-authoring) now keeps its authored library through both hosts. Restore the live camera from its authored perspective and check remaining record assembly. The first release candidate for user review must pass [the acceptance checklist](#manual-acceptance). Keep completed evidence in the sync log. This file is the single active migration backlog for both editors.
 
 **Goal.** A user can validate a project in the PWA and trust the same modeling operations in the Windows editor. An edit from the Browser, a viewport, a numeric field, a script, a plugin or AI must reach the same operation. Working PWA behavior is the starting reference. Preserve the UI. When either implementation violates an invariant, write the intended behavior and a failing test before porting it. Protect existing documents and precision.
 
@@ -132,9 +132,11 @@ For the U1 inventory, store one row per behavior and input route with the follow
   - [x] Share typed metadata framing and compression. Compare complete records after cross-save and both browser output paths at the boundaries of the encoding window. [Measurements](native/evidence/U2.3b.json).
   - [x] Share type, name, parent and flags decisions. Check all eight flag combinations after cross-open and Ungroup/Undo. Exercise the Windows tree through Left, Right and reopening. [Results](native/evidence/U2.3c.json).
   - [x] Preserve explicit group origins through moves, Undo, Redo, Escape and cross-save. Share matrix, pivot and unit omission. [Results](native/evidence/U2.3d.json).
-  - [ ] Account for the extra default material records and the initial perspective camera. Preserve authored materials, including any named Default, and imported views.
+  - [x] Omit the unused generated material in the group document and preserve authored materials including repeated names and matching values. [Interchange](native/evidence/U2.3f.json).
+  - [ ] Preserve the initial perspective, eye and independent orbit pivot. Compare live view projections on import and check that current and saved views agree. [Offset on import](native/evidence/U2.3e.json).
   - [x] Measure export memory on both hosts. Bound desktop encoding to the output, address tables, one generated record and compression scratch. Check byte identity, exact transfer IDs and cleanup on release and failure. [Results](native/evidence/U2.3e.json).
-  - [ ] Finish shared record assembly for the group document and remove empty per-owner authoring allocations. Check complete record sets and review save speed and size again.
+  - [x] Remove empty per-owner authoring allocations and compare every record through the group document transfer. [Allocation controls](native/evidence/U2.3f.json).
+  - [ ] Finish shared record assembly for the group document. Check complete record sets, live projections, speed, memory, file size and cleanup together.
 
 **Dependency rule.** Complete U0–U2 before broad changes. Expand the document in U3. U4–U9 can then proceed by feature dependencies. Move each feature's save records, API, diagnostics, UI and tests in the same step. Start U10 with the first operation and finish after all families. Reserve U11 for the complete candidate. Coordinate changes to shared dispatch, history and generated outputs through one integration branch at a time.
 
