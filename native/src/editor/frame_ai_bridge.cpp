@@ -629,8 +629,31 @@ bool validateInput(const JsonVal& schema, const JsonVal& value, std::string& err
                    bool placeholders = false, bool legacy = false, std::string path = "arguments") {
     std::string_view ref;
     if (placeholders && extractRefSpec(value, ref, legacy)) return true;
-    const std::string& type = schema.find("type")->sVal;
+    const auto& types = *schema.find("type");
+    const std::string& type = types.sVal;
     using Kind = JsonVal::Kind;
+    if (const auto* choices = schema.find("enum")) {
+        std::string expected;
+        for (const auto& choice : choices->aVal) {
+            if (value.kind == Kind::String && value.sVal == choice.sVal) return true;
+            if (!expected.empty()) expected += ", ";
+            expected += choice.sVal;
+        }
+        error = path + " must be one of " + expected;
+        return false;
+    }
+    if (types.kind == Kind::Array) {
+        std::string expected;
+        for (const auto& option : types.aVal) {
+            if (option.sVal == "string" && value.kind == Kind::String) return true;
+            if (option.sVal == "integer" && value.kind == Kind::Number &&
+                std::abs(value.nVal) <= 9007199254740991. && std::trunc(value.nVal) == value.nVal) return true;
+            if (!expected.empty()) expected += '/';
+            expected += option.sVal;
+        }
+        error = path + " must be " + expected;
+        return false;
+    }
     if (type == "object" && value.kind == Kind::Object) {
         if (const auto* required = schema.find("required")) {
             for (const auto& key : required->aVal) {
@@ -653,8 +676,9 @@ bool validateInput(const JsonVal& schema, const JsonVal& value, std::string& err
     }
     if (type == "array" && value.kind == Kind::Array) {
         const auto* min = schema.find("minItems");
+        const auto* max = schema.find("maxItems");
         if ((min && value.aVal.size() < static_cast<size_t>(min->nVal)) ||
-            value.aVal.size() > static_cast<size_t>(schema.find("maxItems")->nVal)) {
+            (max && value.aVal.size() > static_cast<size_t>(max->nVal))) {
             error = path + " has invalid length";
             return false;
         }
@@ -731,7 +755,7 @@ bool preflightBatchCall(const JsonVal& callObj,
         outErr = "Batch references belong inside arguments";
         return false;
     }
-    if (const auto* spec = commandSpec(toolName); argsV && spec) {
+    if (const auto* spec = commandSpec(toolName); argsV && spec && !(legacy && spec->operation == Operation::Select)) {
         return validateRefsRecursive(*argsV, callIdx, symbols, legacy, outErr) &&
                validateInput(inputSchema(spec->operation), *argsV, outErr, true, legacy);
     }
@@ -895,9 +919,11 @@ CommandResult invokeToolFromJson(const JsonVal& callObj,
     };
 
     const auto* spec = commandSpec(toolName);
+    // The low-level batch protocol can reference numeric native handles.
+    const bool typed = spec && !(legacy && spec->operation == Operation::Select);
     CommandArgs cargs;
     if (const JsonVal* argsV = callObj.find("args")) {
-        if (spec && !prevResults) {
+        if (typed && !prevResults) {
             std::string error;
             if (!validateInput(inputSchema(spec->operation), *argsV, error))
                 return {false, error, {}, "INVALID_ARGUMENT"};
@@ -922,16 +948,23 @@ CommandResult invokeToolFromJson(const JsonVal& callObj,
                 }
                 useV = &resolvedV;
             }
-            if (spec && spec->operation != Operation::Batch) {
-                if (prevResults) {
-                    std::string error;
-                    const auto& schema = *inputSchema(spec->operation).find("properties")->find("ids");
-                    if (!validateInput(schema, *useV, error, false, false, "arguments.ids"))
-                        return {false, error, {}, "INVALID_ARGUMENT"};
-                }
+            if (typed && prevResults) {
+                std::string error;
+                const auto& schema = *inputSchema(spec->operation).find("properties")->find(k);
+                if (!validateInput(schema, *useV, error, false, false, "arguments." + k))
+                    return {false, error, {}, "INVALID_ARGUMENT"};
+            }
+            if (typed && k == "ids") {
                 std::vector<EntityId> ids;
                 ids.reserve(useV->aVal.size());
                 for (const auto& ref : useV->aVal) {
+                    if (spec->operation == Operation::Select) {
+                        CommandArg owner{};
+                        if (!coerceJsonToArg(ref, ArgType::EntityId, scene, owner) || !std::get<EntityId>(owner).isValid())
+                            return {false, "Object not found: " + ref.sVal, {}, "NOT_FOUND"};
+                        ids.push_back(std::get<EntityId>(owner));
+                        continue;
+                    }
                     const auto guid = Guid128::fromHex(ref.sVal);
                     const auto id = guid ? scene.findByGuid(*guid) : EntityId::invalid();
                     if (!id.isValid() || ref.sVal.find_first_of("ABCDEF") != std::string::npos)
@@ -953,7 +986,9 @@ CommandResult invokeToolFromJson(const JsonVal& callObj,
         }
     }
     auto result = bus.dispatch(toolName, cargs, ticket);
-    if (result.ok && spec && spec->result == ResultType::GroupObject) {
+    if (result.ok && spec && spec->result == ResultType::Selection && result.message.empty()) {
+        result.message = formatObjectSelectionJson(scene);
+    } else if (result.ok && spec && spec->result == ResultType::GroupObject) {
         result.message = formatCanonicalEntityJson(scene, scene.canonicalMeshes(), result.affectedEntity);
     } else if (result.ok && spec && spec->result == ResultType::PromotedObjects) {
         // Encode only on the JSON boundary. Menu dispatch and the bus log never

@@ -265,7 +265,7 @@ Commit the candidate first. The harness rejects local changes to the
 measured release files and a different live core source ID. Run the separate
 release and trace checks above before accepting a comparison.
 
-The harness runs original `f0c7990`, accepted `4713f7c` and the current
+The harness runs original `f0c7990`, accepted `b5273fc` and the current
 pair, then reverses the order. Byte-identical accepted and current packages
 share a run. Each launch uses a fresh browser profile and isolated server
 or a fresh `--ai-pipe` process. Startup ends at browser readiness or the
@@ -292,7 +292,7 @@ The first response to a regression is to repeat on the same hardware.
 Never mix `ungroup-quick.json` or a private trace build into the reference.
 
 After the run, use `node tests/ungroup-budget.mjs` to compare the current
-pair against [U2.2c](../native/evidence/U2.2c.json) and the alternating control. The check rejects changed
+pair against [U2.2d](../native/evidence/U2.2d.json) and the alternating control. The check rejects changed
 hardware, software, inputs, state, sample counts and missing operations.
 It requests review when **both** new launches exceed both reference launches
 for the median, p95 or worst time of the same operation. Two launches
@@ -335,6 +335,13 @@ missing objects, non-string parents and a malformed ordinary batch before
 the first write. Roll back a renamed object and its temporary parent when
 a later atomic step fails. With a shared ancestor at X = 2^54, retain the difference
 between 0.25 and 42.25 mm in the new local transform through Undo and Redo.
+For `scene.select` in Object mode compare `objects` and `ids` with the
+same ordered hash list, `count` with its length and `primary` with the
+first requested hash (null after clear). Check `scene.inspect` after
+switching primary without changing membership, reparenting and replay.
+Check `$ref` for all three result paths. An atomic batch still rejects
+transient selection. The browser keeps its extra viewport diagnostics.
+
 For one ordinary root the position command and the numeric field share the
 same C++ translation and replay calls. Check the edited and unedited axes,
 a separate pivot under a sheared parent, 2^54 to 42.25 mm, Object versus
@@ -357,11 +364,14 @@ node tests/document-hub.mjs
 ```
 
 The input test uses a fresh hardware browser at DPR 1 and Playwright keyboard
-and pointer events. The Hub test repeats the same 22 input states in the
+and pointer events. The Hub test repeats the same 29 input states in the
 browser and a private Windows editor alongside the 31 hierarchy, 12 parent
-assignment and 19 absolute position states. Type
+assignment, 19 absolute position and 12 selection states. Type
 X = 42.25 mm for B. Select Gap before Undo, type 99 for Gap, press Escape
-and redo the B edit without selecting B again. Drag A across Gap into B,
+and redo the B edit without selecting B again. Ctrl-click B to add it
+ahead of Gap, then remove each row. Reverse the click order, select a
+range across Gap using Shift and check the primary object after each
+operation. Drag A across Gap into B,
 attempt Group through the API before
 release and require `BUSY`. Check the resulting B, A, Gap order, selection
 in the Browser and engine, and A at local X = -42.25 mm and world X = 0.
@@ -385,14 +395,17 @@ After `native\\build-inventory.cmd --trace` run
 `node tests/document-hub.mjs --trace-input`. The private build counts
 `moveRows` entries inside and outside Update and successful Update and
 Transform steps during the UI replay. Expect one shared parent write on
-drop. Count three changed parent frames under Update and one ordered
-multi-selection under Select during the 12 assignment states. The private browser uses the
+drop. Count three changed parent frames under Update and two explicit
+selections under Select during the 12 assignment states. The private browser uses the
 intercepted shell and direct API reads. The private EXE uses the Hub.
 Each host must have one owned
 move, zero unowned moves, one Update and one Transform. Check one position
 change and one Undo and Redo pair for the field. The 19 position states
 exercise eight API commands, including two no-ops. Expect six changed
-placements under Transform, twelve forward writes and six inverses. Inspect
+placements under Transform, twelve forward writes and six inverses. The object fixture requires
+eight Select entries and eight successful Select steps. The UI fixture
+requires 17 Select steps including seven Ctrl-clicks. No selection planner invocation can escape
+its ticket. Inspect
 `native/build/trace/input.json` separately from the release replay.
 
 Run `node tests/document-timings.mjs` after the ungroup baseline on the same

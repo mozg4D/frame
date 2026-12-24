@@ -65,8 +65,11 @@ ParentResult changeParent(std::span<const ParentFrame> source, std::span<const P
                           ParentChange& change);
 
 // Resolve object selection in authoring order, independent of request order.
-// The caller retains the first requested object as primary focus.
+// Replace takes the first request as focus. Toggle takes a clicked row
+// followed by the previous selection. The first remaining row gets focus
+// if the clicked row was removed. Only the first count slots are published.
 struct SelectionRow { uint32_t slot; int32_t order; };
-uint32_t orderSelection(std::span<SelectionRow> rows);
+struct SelectionPlan { uint32_t count = 0, primary = noParent; };
+SelectionPlan orderSelection(std::span<SelectionRow> rows, bool toggle = false);
 
 } // namespace frame::editor

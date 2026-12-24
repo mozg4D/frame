@@ -6,6 +6,29 @@ namespace frame::editor {
 
 using namespace ai_detail;
 
+static std::string selectedHashes(const SceneStore& scene) {
+    std::string list = "[";
+    list.reserve(2 + scene.selectedCount() * size_t{35});
+    for (const auto id : scene.selectionOrder()) {
+        if (list.size() > 1) list += ',';
+        list += '"' + scene.guids()[scene.toDense(id)].toHex() + '"';
+    }
+    list += ']';
+    return list;
+}
+
+static std::string primaryHash(const SceneStore& scene) {
+    const auto primary = scene.selectedEntity();
+    return scene.isAlive(primary) ? '"' + scene.guids()[scene.toDense(primary)].toHex() + '"' : "null";
+}
+
+std::string formatObjectSelectionJson(const SceneStore& scene) {
+    const auto objects = selectedHashes(scene);
+    return R"({"mode":"object","scope":"objects","count":)" + std::to_string(scene.selectedCount()) +
+           R"(,"primary":)" + primaryHash(scene) + R"(,"objects":)" + objects +
+           R"(,"ids":)" + objects + R"(,"components":[]})";
+}
+
 std::string formatCanonicalEntityJson(const SceneStore& scene,
                                       const std::vector<CanonicalMesh>* meshes,
                                       EntityId eid,
@@ -1641,7 +1664,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
 
     // Web-canonical scene.select (object|vertex|edge|polygon + full component validation, BUG-P031)
     bus.registerCommand(
-        {"scene.select", "Select objects, or explicit Vertex/Polygon/Spline components on one editable object",
+        {"scene.select", std::string(commandSpec("scene.select")->description),
          {{"ids", ArgType::EntityList, true}, {"mode", ArgType::String, false}, {"components", ArgType::Any, false}}},
         [&scene, meshes, state, resolveEditableSpline, parseStrictJsonIntArray](const CommandArgs& args) -> CommandResult {
             const auto& list = *CommandBus::getArg<std::vector<EntityId>>(args, "ids");
@@ -1752,15 +1775,8 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             }
 
             const EntityId primary = list.empty() ? EntityId::invalid() : list.front();
-            if (mode == "object" && list.size() > 1) {
-                std::vector<SelectionRow> rows;
-                rows.reserve(list.size());
-                for (auto id : list) rows.push_back({scene.toDense(id), scene.siblingOrderOf(id)});
-                const auto size = orderSelection(rows);
-                std::vector<EntityId> ordered;
-                ordered.reserve(size);
-                for (u32 i = 0; i < size; ++i) ordered.push_back(scene.entityIds()[rows[i].slot]);
-                scene.setSelectionWithPrimary(ordered, primary);
+            if (mode == "object") {
+                if (!scene.selectObjectRows(list)) return {false, "Selected object is no longer available"};
             } else scene.setSelectionWithPrimary(list, primary);
             setLiveSelectionMode(state, mode);
             state->selectedComponents = parsedComps;
@@ -1770,6 +1786,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 canComp = (k0 == EntityKind::Mesh || k0 == EntityKind::Spline || k0 == EntityKind::SplinePatch);
             }
             state->selectionScope = (mode != "object" && (!parsedComps.empty() || canComp)) ? "components" : "objects";
+            if (mode == "object") return {true, {}, scene.selectedEntity()};
 
             std::ostringstream oss;
             oss << "{\"mode\":" << jsonEscapeStr(mode)
@@ -1881,13 +1898,10 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 << ",\"ambient\":[0.035,0.26],\"sources\":[" << lightingSources.str() << "]}"
                 << ",\"selection\":{\"scope\":" << jsonEscapeStr(effScope)
                 << ",\"mode\":" << jsonEscapeStr(liveMode)
-                << ",\"objects\":[";
-            const auto selEnts = scene.selectionOrder();
-            for (size_t i = 0; i < selEnts.size(); ++i) {
-                if (i > 0) oss << ",";
-                oss << jsonEscapeStr(scene.guids()[scene.toDense(selEnts[i])].toHex());
-            }
-            oss << "],\"components\":[";
+                << ",\"count\":" << scene.selectedCount()
+                << ",\"primary\":" << primaryHash(scene)
+                << ",\"objects\":" << selectedHashes(scene)
+                << ",\"components\":[";
             for (size_t i = 0; i < state->selectedComponents.size(); ++i) {
                 if (i > 0) oss << ",";
                 oss << jsonEscapeStr(state->selectedComponents[i]);

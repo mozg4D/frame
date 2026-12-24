@@ -179,6 +179,7 @@ set(CORE_IO_EXPORTS
     _frame_wasm_replay_position_v1
     _frame_wasm_change_parent_v1
     _frame_wasm_order_selection_v1
+    _frame_wasm_toggle_selection_v1
     _frame_wasm_gzip_compress
     _frame_wasm_gzip_decompress
     _frame_wasm_hash_prepare_predict

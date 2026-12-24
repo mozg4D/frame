@@ -13,7 +13,7 @@ export function browserInput(page){
     return [x+width/2,y+height/2];
   };
   return {
-    click:(object,ctrl)=>row(object).click({modifiers:ctrl?['Control']:[]}),
+    click:(object,modifier)=>row(object).click({modifiers:modifier==='shift'?['Shift']:modifier?['Control']:[]}),
     async number(cancel=false){
       const field=page.locator('#px');
       await field.fill(cancel?'99':'42.25');
@@ -45,7 +45,7 @@ export async function documentInput(host,call,input){
   const grouped=[['Group',null,x],['B','Group',0,x],['Gap'],['A','Group',-x,0]];
   const lifted=[moved[0],['A'],['Gap']];
   let checks=0;
-  async function check(label,rows,selection,newGroup=false){
+  async function check(label,rows,selection,newGroup=false,primary){
     const start=performance.now();
     for(;;){
       const state=await call('scene.inspect');
@@ -56,6 +56,7 @@ export async function documentInput(host,call,input){
       }
       try{
         assertDocument(host,label,state,rows,selection,hash);
+        if(primary!==undefined)assert.equal(state.selection.primary,hash(primary),host+' focus '+label);
         checks++;
         break;
       }catch(error){
@@ -78,8 +79,23 @@ export async function documentInput(host,call,input){
   await check('Escape numeric',base,['Gap']);
   await input.key('redo');
   await check('redo after Escape',moved,['Gap']);
+  await input.click(b,true);
+  await check('reverse toggle',moved,['B','Gap'],false,'B');
+  await input.click(b,true);
+  await check('remove primary',moved,['Gap'],false,'Gap');
+  await input.click(gap,true);
+  await check('clear last',moved,[],false,null);
+  await input.click(b);
+  await input.click(gap,true);
+  await check('focus second row',moved,['B','Gap'],false,'Gap');
+  await input.click(b,true);
+  await check('remove other row',moved,['Gap'],false,'Gap');
   await input.click(b);
   await check('reselect B',moved,['B']);
+  await input.click(a,'shift');
+  await check('range across Gap',moved,['B','Gap','A'],false,'A');
+  await input.click(b);
+  await check('after range',moved,['B'],false,'B');
   console.log('PASS',host,'numeric X, unrelated selection, Escape and retained Redo');
   await input.drag(a,b);
   try{

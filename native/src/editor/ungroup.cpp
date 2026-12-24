@@ -132,14 +132,24 @@ bool moveRows(std::span<MoveRow> rows, uint32_t target, int32_t zone) {
     return changed;
 }
 
-uint32_t orderSelection(std::span<SelectionRow> rows) {
+SelectionPlan orderSelection(std::span<SelectionRow> rows, bool toggle) {
+    if (rows.empty()) return {};
+    const auto focus = rows.front().slot;
+    const bool remove = toggle && std::any_of(rows.begin() + 1, rows.end(),
+        [focus](const auto& row) { return row.slot == focus; });
+    if (remove) {
+        const auto end = std::remove_if(rows.begin(), rows.end(),
+            [focus](const auto& row) { return row.slot == focus; });
+        rows = rows.first(static_cast<size_t>(end - rows.begin()));
+        if (rows.empty()) return {};
+    }
     std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
         return a.order != b.order ? a.order < b.order : a.slot < b.slot;
     });
     const auto end = std::unique(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
         return a.slot == b.slot;
     });
-    return static_cast<uint32_t>(end - rows.begin());
+    return {static_cast<uint32_t>(end - rows.begin()), remove ? rows.front().slot : focus};
 }
 
 ParentResult changeParent(std::span<const ParentFrame> source, std::span<const ParentFrame> destination,

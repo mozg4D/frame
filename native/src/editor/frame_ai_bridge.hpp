@@ -11,6 +11,9 @@ namespace frame::editor {
 // PWA object type for Scene Control and frameAI. Native kind badges are separate.
 std::string canonicalObjectType(const SceneStore& scene, EntityId id);
 
+// Format only on the public boundary. A large selection stays out of the bus log.
+std::string formatObjectSelectionJson(const SceneStore& scene);
+
 // Canonical Web `window.frameAI` entity description JSON (mm/deg, sources, params, bounds, evaluation, mesh, spline, tags).
 std::string formatCanonicalEntityJson(const SceneStore& scene,
                                       const std::vector<CanonicalMesh>* meshes,

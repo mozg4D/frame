@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-y6PMhLEFh2E0nBRHTtNOoAwXhZgMrOpu0PWTpyMBpXc=">
-<meta name="frame-version" content="2026 24 dec 03:07">
+<meta name="frame-wasm" content="sha256-4ZngSSlNsIgqfN13rWyGGm8CDq38lpcuT19DS1iZcjI=">
+<meta name="frame-version" content="2026 24 dec 04:06">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -17716,19 +17716,24 @@ function frameMergeSelection(base, hits, operation = 'replace') {
   return out;
 }
 function selectRow(id,event={}){
-  if(FramePlugins.dispatch('rowSelect',node(id),event))return;FramePlugins.dispatch('clearSelection');
-  if(!node(id))return;frameObjectSelectionAction();selectionArea='objects';selectedTags.clear();selectedTag=null;
-  if (event.shiftKey && !event.ctrlKey && !event.metaKey) {
-    const rows = frameBrowserLogicalRows(), a = frameBrowserLogicalIndex(anchorId, rows),
-      b = frameBrowserLogicalIndex(id, rows);
-    if (a < 0 || b < 0) selected.add(id);
-    else
-      for (let i = Math.min(a, b); i <= Math.max(a, b); i++)
-      selected.add(rows[i].n.id);
-  }
-  else if(event.ctrlKey||event.metaKey){if(selected.has(id))selected.delete(id);else{selected.add(id);anchorId=id;}}
-  else{selected=new Set([id]);anchorId=id;}
-  focusId=id;frameSelectObjectMaterial(node(id));activateTab('tabAttributes');refreshSelection();frameSelectEngineObjects();
+  const owner=node(id);
+  if(!owner||FramePlugins.dispatch('rowSelect',owner,event))return;
+  const toggle=event.ctrlKey||event.metaKey;
+  globalThis.frameWasm.finishGesture(6,()=>{
+    const request=[owner];
+    if(toggle||event.shiftKey)for(const key of selected)request.push(node(key));
+    if(event.shiftKey&&!toggle){
+      const rows=frameBrowserLogicalRows(),a=frameBrowserLogicalIndex(anchorId,rows),b=frameBrowserLogicalIndex(id,rows);
+      if(a>=0&&b>=0)for(let i=Math.min(a,b);i<=Math.max(a,b);i++)request.push(rows[i].n);
+    }
+    const plan=globalThis.frameWasm.orderSelection(nodes,request,frameLookupNode,toggle);
+    FramePlugins.dispatch('clearSelection');
+    frameObjectSelectionAction();selectionArea='objects';selectedTags.clear();selectedTag=null;
+    selected=new Set(plan.objects.map(n=>n.id));
+    focusId=plan.primary?.id??null;
+    if((toggle&&selected.has(id))||(!toggle&&!event.shiftKey))anchorId=id;
+    frameSelectObjectMaterial(owner);activateTab('tabAttributes');refreshSelection();frameSelectEngineObjects();
+  });
 }
 function frameBrowserSelectTagRange(anchor,owner,index){
   const w=frameBrowserWindow,first=w.index.get(anchor.owner),last=w.index.get(owner);
@@ -38231,25 +38236,28 @@ const FrameWasmCore=(()=>{
           local:new Float64Array(mem.buffer,ptr+count*104+8,12).slice()};
       }finally{ex.frame_wasm_free(ptr);}
     },
-    orderSelection(list,owners,lookup){
+    orderSelection(list,owners,lookup,toggle=false){
       requireReady();
-      if(owners.length<2)return owners;
       const bytes=owners.length*8;
       if(bytes>0xffffffff)throw RangeError('Selection exceeds WASM memory');
-      const ptr=ex.frame_wasm_alloc(bytes)>>>0;
-      if(!ptr)throw Error('Frame WASM OOM');
+      const ptr=bytes?ex.frame_wasm_alloc(bytes)>>>0:0;
+      if(bytes&&!ptr)throw Error('Frame WASM OOM');
       try{
         const data=new Uint32Array(mem.buffer,ptr,owners.length*2);
         for(let i=0;i<owners.length;i++){
           const slot=lookup(owners[i].id,'slot');
-          if(slot==null)throw Error('Missing selection owner');
+          if(slot==null||list[slot]!==owners[i])throw Error('Missing selection owner');
           data[i*2]=data[i*2+1]=slot;
         }
-        const count=ex.frame_wasm_order_selection_v1(ptr,owners.length);
-        if(!count)throw Error('Invalid selection');
+        const plan=toggle?ex.frame_wasm_toggle_selection_v1:ex.frame_wasm_order_selection_v1;
+        const count=plan(ptr,owners.length);
+        if(!count){
+          if(bytes&&!toggle)throw Error('Invalid selection');
+          return {objects:[],primary:null};
+        }
         const order=new Uint32Array(mem.buffer,ptr,count*2);
-        return Array.from({length:count},(_,i)=>list[order[i*2]]);
-      }finally{ex.frame_wasm_free(ptr);}
+        return {objects:Array.from({length:count},(_,i)=>list[order[2*i]]),primary:list[order[1]]};
+      }finally{if(ptr)ex.frame_wasm_free(ptr);}
     },
     moveRows(list,ids,target,mode,lookup){
       requireReady();
@@ -71931,7 +71939,7 @@ return splinePipelinePromise;
           }, run
         }
       );
-      const editorCommands={"scene.ungroup":["Ungroup selected Group roots, preserving child world transforms in one Undo.",{"type":"object","properties":{"ids":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000}},"additionalProperties":false}],"scene.group":["Group selected roots at the first Browser row, preserving hierarchy and world transforms.",{"type":"object","properties":{"ids":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000,"minItems":1}},"required":["ids"],"additionalProperties":false}],"api.batch":["Run commands in one FIFO slot. Use as and $ref for earlier results. Ordinary errors retain completed edits. Atomic commands share one Undo or roll back.",{"type":"object","properties":{"commands":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string","maxLength":4096},"args":{"type":"object","properties":{},"additionalProperties":true},"as":{"type":"string","maxLength":4096}},"additionalProperties":false,"required":["name"]},"maxItems":1000,"minItems":1},"continueOnError":{"type":"boolean"},"atomic":{"type":"boolean"}},"additionalProperties":false,"required":["commands"]}]}; // generated
+      const editorCommands={"scene.ungroup":["Ungroup selected Group roots, preserving child world transforms in one Undo.",{"type":"object","properties":{"ids":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000}},"additionalProperties":false}],"scene.group":["Group selected roots at the first Browser row, preserving hierarchy and world transforms.",{"type":"object","properties":{"ids":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000,"minItems":1}},"required":["ids"],"additionalProperties":false}],"scene.select":["Select objects or Vertex/Polygon components on one editable mesh or spline. Spline keys can include segment and handle IDs in Edge/Vertex. Object selection returns objects and ids in authored order, count and primary (the first requested hash or null).",{"type":"object","properties":{"ids":{"type":"array","items":{"type":"string","maxLength":4096}},"mode":{"type":"string","enum":["object","vertex","edge","polygon"]},"components":{"type":"array","items":{"type":["integer","string"]},"maxItems":100000}},"additionalProperties":false,"required":["ids"]}],"api.batch":["Run commands in one FIFO slot. Use as and $ref for earlier results. Ordinary errors retain completed edits. Atomic commands share one Undo or roll back.",{"type":"object","properties":{"commands":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string","maxLength":4096},"args":{"type":"object","properties":{},"additionalProperties":true},"as":{"type":"string","maxLength":4096}},"additionalProperties":false,"required":["name"]},"maxItems":1000,"minItems":1},"continueOnError":{"type":"boolean"},"atomic":{"type":"boolean"}},"additionalProperties":false,"required":["commands"]}]}; // generated
       function preflightBatch(a){
         const tokens=[];
         function collect(value){
@@ -72383,6 +72391,8 @@ return splinePipelinePromise;
           scope: selectionScope,
           mode: elementMode,
           objects: [...selected].map(id => node(id)?.nativeHash || id),
+          count: selected.size,
+          primary: selected.has(focusId) ? node(focusId)?.nativeHash || focusId : null,
           nativeObjects: [...objectSelection],
           spline: FrameSpline.editingHash,
           components: [...FrameSpline.selection()],
@@ -73494,16 +73504,10 @@ return splinePipelinePromise;
           return { deleted: list.map(n => n.nativeHash || n.id) };
         }
       );
-      register('scene.select',
-        'Select objects, or explicit Vertex/Polygon IDs on one editable mesh/spline. Spline keys may also be segment/handle IDs in Edge/Vertex.',
-        reqObj({
-            ids: array(str, 10000), mode: choice('object', 'vertex', 'edge', 'polygon'),
-            components: array({ type: ['integer', 'string'] }, 100000)
-          }, 'ids'),
-        false,
-        async a => {
-        const requested = refs(a.ids), mode = a.mode || 'object';
-        const list = mode === 'object' ? FrameWasmCore.orderSelection(nodes,requested,frameLookupNode) : requested;
+      register('scene.select',...editorCommands['scene.select'],false,async a=>{
+        const requested=refs(a.ids),mode=a.mode||'object';
+        const {objects:list,primary}=mode==='object'?FrameWasmCore.orderSelection(nodes,requested,frameLookupNode):
+          {objects:requested,primary:requested[0]};
         if (mode === 'object' && !a.components)
           FramePlugins.dispatch('clearSelection');
         if (a.components) {
@@ -73531,7 +73535,7 @@ return splinePipelinePromise;
               fail('INVALID_ARGUMENT', 'Invalid mesh component index');
           }
         }
-        await choose(list, requested[0]);
+        await choose(list,primary);
         setViewerMode('element', mode);
         await selectionQueue;
         if (a.components?.length === 0) {
@@ -73562,7 +73566,11 @@ return splinePipelinePromise;
             notifyTransformUI();
           }
         }
-        selectionArea=mode==='object'?'objects':'viewport';await draw(true);return selectionInfo();
+        selectionArea=mode==='object'?'objects':'viewport';
+        await draw(true);
+        const result=selectionInfo();
+        if(mode==='object')result.ids=result.objects;
+        return result;
       });
       function prepareViewportPick(index, requireSwitch = false) {
         const ok = activateFrameView(index);

@@ -152,7 +152,12 @@ export async function wasmContractMatrix() {
     assert.equal(move(['outer'],other,'after'),null);
     assert.equal(move(['missing'],first,'child'),null);
     assert.equal(move(['leaf'],first,'unknown'),null);
-    assert.deepEqual(core.orderSelection(rows,[other,first,other,leaf],lookup),[leaf,first,other]);
+    assert.deepEqual(core.orderSelection(rows,[other,first,other,leaf],lookup),{objects:[leaf,first,other],primary:other});
+    assert.deepEqual(core.orderSelection(rows,[],lookup),{objects:[],primary:null});
+    assert.deepEqual(core.orderSelection(rows,[first],lookup),{objects:[first],primary:first});
+    assert.deepEqual(core.orderSelection(rows,[first,first],lookup,true),{objects:[],primary:null});
+    assert.deepEqual(core.orderSelection(rows,[other,leaf,first],lookup,true),{objects:[leaf,first,other],primary:other});
+    assert.deepEqual(core.orderSelection(rows,[first,other,first,leaf],lookup,true),{objects:[leaf,other],primary:leaf});
     const frame=(slot,x)=>({slot,local:[1,0,0,0,1,0,0,0,1,x,0,0]});
     const far=frame(3,2**54),a=frame(0,0.25),b=frame(1,42.25);
     const identity=frame(0,0).local,pivot=[0,0,0];
@@ -193,7 +198,7 @@ export async function wasmContractMatrix() {
       [end-208,1,1],[end-208,0xffffffff,2],[end-208,1,0xffffffff]])
       assert.equal(change(ptr,m,n),0);
     for(const [ptr,n] of [[0,1],[end-8,0],[end-9,1],[end-4,1],[end-8,0xffffffff]])
-      assert.equal(order(ptr,n),0);
+      for(const op of [order,api.exports.frame_wasm_toggle_selection_v1])assert.equal(op(ptr,n),0);
     assert.equal(edit(3,end-8,0),0);
     assert.equal(edit(99,end-12,0),0);
   });
