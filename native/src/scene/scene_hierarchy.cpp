@@ -303,6 +303,90 @@ void SceneStore::writeRowKeys(const HistoryRowsOp& edit, bool inverse) {
     fullGpuUploadPending_ = true;
 }
 
+// Browser drops have an order dependency even when no parent changed.
+// Resolve all GUIDs against the current flat order. Previously assigned
+// keys are hints for preserving exact gaps across an ordinary exchange.
+bool SceneStore::exchangeBrowserRows(HistoryRowsOp& saved, bool inverse, bool unchanged) {
+    const auto earlier = [&](u32 a, u32 b) {
+        return siblingOrders_[a] != siblingOrders_[b] ? siblingOrders_[a] < siblingOrders_[b] : a < b;
+    };
+    std::vector<u32> slots;
+    if (unchanged) {
+        // Include both sides of every run and all shifted keys. No other
+        // row can split a run while the flat order revision is unchanged.
+        slots.reserve(saved.placements.size() * 3 + saved.keys.size());
+        const auto append = [&](Guid128 id) {
+            if (id.isValid()) slots.push_back(handles_.toDense(findByGuid(id)));
+        };
+        for (const auto& p : saved.placements) {
+            append(p.owner);
+            append(p.neighbor);
+            append(p.opposite);
+        }
+        for (const auto& k : saved.keys) append(k.guid);
+        if (std::find(slots.begin(), slots.end(), kInvalidU32) != slots.end()) return false;
+        std::sort(slots.begin(), slots.end(), earlier);
+        slots.erase(std::unique(slots.begin(), slots.end()), slots.end());
+    } else slots = authoredSlots();
+    const auto size = static_cast<u32>(slots.size());
+    const auto position = [&](Guid128 id) {
+        const u32 s = handles_.toDense(findByGuid(id));
+        if (s == kInvalidU32) return kInvalidU32;
+        const auto it = std::lower_bound(slots.begin(), slots.end(), s, earlier);
+        return it != slots.end() && *it == s ? static_cast<u32>(it - slots.begin()) : kInvalidU32;
+    };
+    std::vector<editor::RowWrite> writes;
+    writes.reserve(saved.placements.size());
+    for (const auto& p : saved.placements) {
+        const auto next = p.neighbor.isValid() ? position(p.neighbor) : editor::noParent;
+        if (p.neighbor.isValid() && next == kInvalidU32) return false;
+        writes.push_back({position(p.owner), next, 0});
+    }
+    std::vector<editor::RowPlacement> prior(writes.size());
+    if (!editor::writeRowOrder(writes, prior, size)) return false;
+
+    std::unordered_map<u32, i32> hints;
+    hints.reserve(saved.keys.size());
+    for (const auto& key : saved.keys) {
+        const auto slot = handles_.toDense(findByGuid(key.guid));
+        if (slot != kInvalidU32) hints.emplace(slot, inverse ? key.before : key.after);
+    }
+    HistoryRowsOp resolved{};
+    resolved.wasCustom = saved.wasCustom;
+    int64_t last = kInvalidSiblingOrder;
+    size_t removed = 0, placed = 0;
+    u32 read = 0;
+    for (u32 i = 0; i < size; ++i) {
+        while (removed < prior.size() && prior[removed].row == read) {
+            ++removed;
+            ++read;
+        }
+        const u32 source = placed < writes.size() && writes[placed].destination == i ?
+            writes[placed++].source : read++;
+        const u32 slot = slots[source];
+        const auto hint = hints.find(slot);
+        const i32 old = siblingOrders_[slot];
+        const int64_t preferred = hint == hints.end() ? old : hint->second;
+        const int64_t upper = INT32_MAX - 16LL - (size - i - 1);
+        last = std::clamp(preferred, last + 1, upper);
+        if (last != preferred) resolved.wasCustom = true;
+        if (old != last) {
+            const auto key = static_cast<i32>(last);
+            resolved.keys.push_back({guids_[slot], inverse ? key : old, inverse ? old : key});
+        }
+    }
+    if (!exchangeSelection(saved.selection)) return false;
+    for (size_t i = 0; i < prior.size(); ++i) {
+        const auto p = prior[i];
+        const auto opposite = unchanged ? saved.placements[i].neighbor : Guid128{};
+        saved.placements[i] = {guids_[slots[p.row]],
+                               p.neighbor == editor::noParent ? Guid128{} : guids_[slots[p.neighbor]], opposite};
+    }
+    if (last >= nextSiblingOrder_) nextSiblingOrder_ = static_cast<i32>(last + 16);
+    writeRowKeys(resolved, inverse);
+    return true;
+}
+
 bool SceneStore::moveBrowserRows(std::span<const EntityId> roots, EntityId target, int zone) {
     using editor::RowRole;
     if (zone != 2 && !isAlive(target)) return false;
@@ -345,6 +429,21 @@ bool SceneStore::moveBrowserRows(std::span<const EntityId> roots, EntityId targe
     // until the next free key. Record changes by stable identity for replay.
     HistoryRowsOp state{};
     state.wasCustom = hasCustomSiblingOrder_;
+    // Capture the original neighbor for every displaced row, including
+    // descendants. Only stable identities survive this call.
+    std::vector<editor::RowWrite> moved;
+    for (u32 i = 0; i < rows.size(); ++i)
+        if (rows[i].role != RowRole::Still) moved.push_back({i, editor::noParent, 0});
+    std::vector<editor::RowPlacement> prior(moved.size());
+    if (!editor::writeRowOrder(moved, prior, count())) return false;
+    state.placements.reserve(prior.size());
+    // The forward splice places every moving row in a single run.
+    const auto tail = std::find_if(rows.rbegin(), rows.rend(), [&](const auto& row) {
+        return rows[row.source].role != RowRole::Still;
+    });
+    const auto following = tail == rows.rbegin() ? Guid128{} : guid(entity((tail - 1)->source));
+    for (const auto& p : prior)
+        state.placements.push_back({guid(entity(p.row)), guid(entity(p.neighbor)), following});
     int64_t last = kInvalidSiblingOrder;
     for (u32 i = 0; i < count(); ++i) {
         const u32 source = rows[i].source;
@@ -377,6 +476,7 @@ bool SceneStore::moveBrowserRows(std::span<const EntityId> roots, EntityId targe
     }
     if (last >= nextSiblingOrder_) nextSiblingOrder_ = static_cast<i32>(last + 16);
     writeRowKeys(state, false);
+    state.placementRevision = structureRevision_;
     if (primarySelected_ != focus && (flags_[handles_.toDense(focus)] & kEntitySelected)) {
         primarySelected_ = focus;
         ++selectionRevision_;

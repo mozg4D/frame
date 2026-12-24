@@ -39,6 +39,7 @@ instrument('editor/ungroup.cpp', [
   ['SelectionPlan orderSelection(std::span<SelectionRow> rows, bool toggle) {', '    trace::onSelection(toggle);'],
   ['bool moveRows(std::span<MoveRow> rows, uint32_t target, int32_t zone) {', '    trace::onMove();'],
   ['    rows[preferred].role = RowRole::Primary;', '    trace::onMoveFocus();'],
+  ['        w.destination = at - removed + placed++;\n    }', '    trace::onRowOrder();'],
   ['bool selectionFocus(SelectionView saved, u32& ordinal) {', '    trace::onSelectionReplay(false);'],
   ['std::span<uint32_t> output, std::span<HierarchyWrite> writes) {', '    if (op == HierarchyOp::Ungroup) trace::enter();']
 ]);

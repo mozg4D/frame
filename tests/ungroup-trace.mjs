@@ -176,6 +176,7 @@ const probes = ['frame_test_gesture_count','frame_test_ungroup_entries','frame_t
 for (const name of ['frame_wasm_edit_hierarchy_v1','frame_wasm_move_rows_v1',
   'frame_wasm_order_selection_v1','frame_wasm_toggle_selection_v1','frame_wasm_change_parent_v1',
   'frame_wasm_write_parents_v1','frame_wasm_write_group_rows_v1','frame_wasm_write_selection_v1',
+  'frame_wasm_write_row_order_v1',
   'frame_wasm_position_v1','frame_wasm_replay_position_v1','frame_wasm_inspect_groups_v1','frame_wasm_place_hierarchy_v1',...probes]) {
   assert.ok(exports.includes(name) && symbols.includes(':'+name));
 }

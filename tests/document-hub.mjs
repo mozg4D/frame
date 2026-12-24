@@ -162,9 +162,9 @@ try{
     // Count actual C++ entries and successful CommandService steps. The
     // first counter detects moves outside an Update ticket.
     const counters=async()=>{
-      if(kind==='pwa')return page.evaluate(()=>Array.from({length:37},(_,i)=>window.testGestureCount(i)));
+      if(kind==='pwa')return page.evaluate(()=>Array.from({length:40},(_,i)=>window.testGestureCount(i)));
       const data=await readFile(tracePath,'utf8');
-      return Array.from({length:37},(_,i)=>data.split(String.fromCharCode(48+i)).length-1);
+      return Array.from({length:40},(_,i)=>data.split(String.fromCharCode(48+i)).length-1);
     };
     function parentWrites(label,delta,forward,inverse){
       const observed={forward:delta[25],inverse:delta[26],unowned:delta[27]};
@@ -318,6 +318,10 @@ try{
       assert.deepEqual([delta[0],delta[1]],[0,4]);
       parentWrites('branchDrop',delta,6,4);
       selectionWrites('branchDrop',delta,16,4);
+      const order={capture:delta[37],replay:delta[38],unowned:delta[39]};
+      console.log(kind,'portable row order',order);
+      assert.deepEqual(order,{capture:4,replay:16,unowned:0});
+      (report.rowOrder??={})[kind]=order;
     }
     (report.positionRedo??={})[kind]=await positionRedo((trace?'Trace ':'Hub ')+kind,call);
     (report.replies??={})[kind]=await historyReplies((trace?'Trace ':'Hub ')+kind,call);

@@ -483,6 +483,22 @@ drop, change the GUID of the next unchanged row. Require two refusals
 with `HISTORY_CONFLICT` and unmodified history, links, poses and focus.
 Restore the GUID and verify both directions.
 
+Run `dropAnchorReplay` in the browser and `PortableUngroup` on desktop.
+Where the original order is B, C, Gap, A, remove Gap before Undo in
+each drop, B before Redo of the reorder and Gap before Redo of the
+reparent. Require two refusals before any change, including the
+parent frame. Restore the same GUID with a different handle at the
+end of the list. Require B, C, Gap, A on Undo, Gap, C, A, B on Redo
+before B and B, C, A, Gap on Redo onto B. Go back and forth once more
+to verify that the reverse record captured the repaired order.
+
+The instrumented Hub run must count four captures and 16 exchanges
+inside `editor::writeRowOrder` on each host during `branchDrop`.
+The WASM contract compares its sparse writes with an independent list
+splice for all 536 assignments of five rows to a moving set and valid
+neighbors in reverse request order. Include duplicate rows, moved or
+absent anchors, truncated spans, overflow and alignment checks.
+
 Run `selectionAdmission` in the browser command contract. Change Gap's UI
 handle outside the journal, keeping its stable GUID. Undo and Redo must
 still select Gap. Repeat with the handle intact and a different GUID.

@@ -17678,6 +17678,70 @@ static void testPortableUngroup(JobSystem& jobs) {
         doc.evaluateHierarchy(jobs);
         CHECK(doc.worldTransforms()[doc.toDense(a)].translationVec().x == 0., "World frame survives row moves");
     }
+    {
+        // Input order of the moving set can differ from the order of
+        // its live anchors. Preserve ties and the inverse across both.
+        std::array<RowWrite, 4> changes{{{5, 3, 0}, {1, 0, 0}, {2, 3, 0}, {4, noParent, 0}}};
+        std::array<RowPlacement, 4> prior{};
+        CHECK(writeRowOrder(changes, prior, 6) &&
+              changes[0].source == 1 && changes[0].destination == 0 &&
+              changes[1].source == 5 && changes[1].destination == 2 &&
+              changes[2].source == 2 && changes[2].destination == 3 &&
+              changes[3].source == 4 && changes[3].destination == 5,
+              "Stable placements around live neighbors and at document end");
+        CHECK(prior[0].row == 1 && prior[0].neighbor == 3 && prior[1].row == 2 && prior[1].neighbor == 3 &&
+              prior[2].row == 4 && prior[2].neighbor == noParent && prior[3].row == 5 && prior[3].neighbor == noParent,
+              "The inverse skips every moved row in both runs");
+        for (auto invalid : {RowWrite{2, noParent, 0}, RowWrite{6, noParent, 0}, RowWrite{1, 2, 0}, RowWrite{0, 6, 0}}) {
+            std::array<RowWrite, 2> pair{{{2, noParent, 0}, invalid}};
+            CHECK(!writeRowOrder(pair, std::span(prior).first(2), 6), "Reject duplicate, missing or moved neighbors");
+        }
+        CHECK(!writeRowOrder({}, {}, 2) && !writeRowOrder(changes, std::span(prior).first(3), 6) &&
+              !writeRowOrder(changes, prior, 3), "Reject incomplete order scratch");
+    }
+    // A valid order key is only a local storage detail. Restore the
+    // neighbor in a different slot at the end of the document and require
+    // the repaired exchange to use its live position.
+    for (int zone : {-1, 0}) for (bool redo : {false, true}) {
+        SceneStore doc;
+        const auto a = doc.createGroup({}, "A");
+        const auto gap = doc.createGroup({}, "Gap");
+        const auto c = doc.createGroup(a, "C");
+        const auto b = doc.createGroup({}, "B");
+        doc.setLocalTransform(b, Mat4d::translation({42.25, 0., 0.}));
+        doc.selectSingle(a);
+        doc.clearHistory();
+        CHECK(doc.reparentOrReorderRootsWithUndo(std::span(&a, 1), b, zone, false), "Move the interleaved branch");
+        if (redo) CHECK(doc.undo(), "Prepare a forward transfer");
+        const auto anchor = zone == -1 && redo ? b : gap;
+        auto snap = doc.snapshotEntity(anchor);
+        doc.destroyEntity(anchor);
+        const auto order = [&] {
+            std::vector<EntityId> ids;
+            for (auto s : doc.authoredSlots()) ids.push_back(doc.entityIds()[s]);
+            return ids;
+        };
+        const auto state = [&] {
+            return std::tuple{doc.undoDepth(), doc.redoDepth(), doc.historyBytes(), order(), doc.parentSlots(),
+                              doc.localFrames(), doc.selectedEntity(), doc.selectionRevision(), doc.structureRevision()};
+        };
+        const auto replay = [&] { return redo ? doc.redo() : doc.undo(); };
+        const auto before = state();
+        CHECK(!replay() && !replay() && state() == before, "A missing neighbor rejects before parent, order or selection writes");
+        snap.siblingOrder = 100;
+        const auto repaired = doc.restoreEntitySnapshot(snap);
+        CHECK(doc.isAlive(repaired) && repaired != anchor, "The original GUID resolves through a fresh handle");
+        const auto g = anchor == gap ? repaired : gap, target = anchor == b ? repaired : b;
+        const auto prior = order();
+        const auto expected = !redo ? std::vector{target, c, g, a} :
+            zone == -1 ? std::vector{g, c, a, target} : std::vector{target, c, a, g};
+        CHECK(replay() && order() == expected && doc.parentOf(c) == a &&
+              doc.parentOf(a) == (zone == 0 && redo ? target : EntityId::invalid()) &&
+              doc.localTransforms()[doc.toDense(a)].translationVec().x == (zone == 0 && redo ? -42.25 : 0.),
+              "Retry uses the live neighbor, exact order and local frame");
+        CHECK((redo ? doc.undo() : doc.redo()) && order() == prior && replay() && order() == expected,
+              "Subsequent reversal exchanges the repaired order");
+    }
 
     SceneStore sc;
     CommandBus bus;
