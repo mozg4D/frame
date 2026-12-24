@@ -2,6 +2,42 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U2.2 Browser order replay
+
+[Measured pair 8c1dc9d](https://github.com/mozg4D/frame/commit/8c1dc9dd85107e43ddbf03ca3da5a1321992d22f) · [Receipt and samples](evidence/U2.2r.json) · [Reproduction](../tests/NATIVE_TESTING.md#small-document-hierarchy-u22)
+
+The U2.2q desktop accepted four transfers with an absent neighbor. Three of four repairs by stable GUID at a different sort key gave the wrong order. In the new fixture both directions refuse a missing neighbor twice before changing the selection, the parent frame or either stack. Returning that GUID with a new handle at the end of the list gives B, C, Gap, A on Undo. Redo gives Gap, C, A, B for a reorder before the relocated B and B, C, A, Gap for a drop onto B. Reversing again returns the order with the repaired neighbor.
+
+[`editor::writeRowOrder`](src/editor/ungroup.cpp) receives live positions and a following neighbor for each displaced row. It rejects duplicate sources, missing or moving anchors and short output spans. Each consecutive run shares the following untouched neighbor in the inverse. The forward pass subtracts all removed rows before the anchor and adds the number of placements already emitted. Ties preserve journal order. The adapters consume the resulting sparse destination slots and save stable GUIDs in the opposite direction. An independent [list splice](../tests/wasm-contract-matrix.mjs) covered 536 assignments for five rows and malformed calls.
+
+The PWA uses 20 bytes of caller-owned WASM scratch per affected row. It also uses these writes for promotion, exposing the groups to restore as transient trailing slots. The UI streams live references into one replacement array. The desktop projects changed keys and both sets of neighbors when the structure revision of a single drop still matches. It checks the revision before the parent operations and updates it only after successful replay. Otherwise it resolves the current authored order. The complete lookup can still scale with scene size after intervening structural edits.
+
+### Unchanged document scale
+
+The first implementation sorted all authored rows on every desktop transfer. A diagnostic under compilation load showed roughly 4 ms at 100,004 rows. The following [CPU comparison](evidence/U2.2r.json) ran separately after the builds finished. It used the U2.2q hierarchy and history translation units in the first U2.2r test harness, the first implementation and the final optimized CPU library. Each variant performed the same two-row reorder and checked the actual order. The two launches in opposite order supplied 160 warm transfers per direction.
+
+| Variant and rows | Undo median / p95, µs | Redo median / p95, µs | History bytes |
+| --- | ---: | ---: | ---: |
+| Previous algorithm, 100,004 | 0.4 / 0.5 | 0.3 / 0.4 | 7600 |
+| First implementation, 100,004 | 2523.45 / 2931.8 | 2548.6 / 3004.9 | 7664 |
+| Final, 4 | 1.2 / 1.3 | 1.1 / 1.6 | 7696 |
+| Final, 1,028 | 1.2 / 1.4 | 1.1 / 1.5 | 7696 |
+| Final, 100,004 | 1.2 / 1.3 | 1.1 / 1.2 | 7696 |
+
+The final version pays about 0.8 µs extra at the median for these checks. The timer excludes the GUI, GPU, pointer travel and command transport. For the isolated Hub fixtures with six and 38 rows the PWA retained 241 bytes per reorder and 498 per reparent. The EXE retained 7696 in either case. All five charges in each series matched. Both private probes counted four captures and 16 exchanges with zero unowned calls.
+
+### Timing review
+
+Both replay runs passed state checks for 12 launches and 138 timing series. The unchanged timing gate requested review in both runs. Comparisons with U2.2q flagged 35 then nine metrics with no overlap. Comparisons with the original build flagged 46 then 37, including 19 repeats. The group reply check flagged five then six with no overlap. Group history flagged two then one. The repeated PWA Undo median bands were 4.0091 to 4.0274 ms and 4.095 to 4.1097 ms from the highest previous to the lowest current launch. Pooled over 160 samples per build, browser Undo moved from 4.0471 to 4.0857 ms and Redo from 4.141 to 4.1479 ms. Desktop Undo moved from 0.1971 to 0.1965 ms and Redo from 0.1941 to 0.1915 ms.
+
+The extra 60-sample web control put U2.2r first and last. Its Undo medians of 4.1591 and 3.8529 ms bracketed U2.2q at 4.0057 and 4.0167 ms. Undo worst, Redo p95 and Redo worst still requested review. This fixture reverses a wrap. It exercises the existing single-group insertion path. The timings retain all flagged metrics and do not establish a general speedup.
+
+The paired build passed on RTX 2080 Ti at DPR 1, including the U0 controls, standalone editor and both Player exports. Both release and trace tests passed 548 states per Hub target. Three native CPU suites passed 2647 assertions. The 212 WASM checks, syntax, sync, CPU Scene Control, history and HASH checks, focused animation and texture controls, inventory and timing self-test passed. The inventory covers 153 commands and 31 shared routes. The release and private map builds agreed on code and WASM bytes. The public ABI adds `frame_wasm_write_row_order_v1`. The WASM link map exposes that entry. Private probes count calls in the C++ source.
+
+Relative to U2.2q the page grew by 2249 raw / 524 gzip-9 bytes. The service worker held its size and shrank by one compressed byte. WASM grew by 12,200 / 4250 bytes and 3850 Brotli-11 bytes. The EXE grew by 16,331 / 11,061 bytes with 11,776 in the code section and 4555 in the overlay. The standalone editor grew by 6370 / 4844 bytes. Since `f0c7990` the raw / gzip-9 increases are 57,106 / 16,202 bytes in the page, 309,569 / 167,635 in the EXE and 111,358 / 17,135 in WASM with 17 additional exports and 14,506 extra Brotli-11 bytes.
+
+**U2.2 remains open.** A separate [group order test](evidence/U2.2r.json) removed and restored a neighbor outside the journal before wrap Redo, empty group Undo and both directions of single and multi-group promotion. The desktop still accepted five of six transfers with a missing neighbor and produced the wrong order in all six repaired cases. The PWA passed 18 repaired exchanges. Group payloads and the two journals also remain under review. Hold U2.3 and broad manual acceptance.
+
 ## U2.2 Browser drop history
 
 [Measured pair 9577611](https://github.com/mozg4D/frame/commit/9577611e0cfe6e5dd3ca8a679b3f2377004f0f6c) · [Receipt and samples](evidence/U2.2q.json) · [Reproduction](../tests/NATIVE_TESTING.md#small-document-hierarchy-u22)

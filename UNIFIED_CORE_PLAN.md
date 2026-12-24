@@ -1,6 +1,6 @@
 # Frame unified core plan
 
-**U2.2 in progress. Hold broad manual acceptance.** [Browser drop history](native/WEB_SYNC.md#u22-browser-drop-history) now preserves unrelated live rows. Next, resolve branch order from stable neighbors in the shared core. An isolated test still found four accepted transfers with missing neighbors in EXE. Keep U2.3 pending until both editors use the same writes. The first release candidate for user review must pass [the acceptance checklist](#manual-acceptance). Keep completed evidence in the sync log. This file is the single active migration backlog for both editors.
+**U2.2 in progress. Hold broad manual acceptance.** [Browser order replay](native/WEB_SYNC.md#u22-browser-order-replay) now resolves branch positions from live neighbors in both editors. Next, fix the five accepted missing neighbors and six misplaced repairs in group promotion and wrapping. Keep U2.3 pending until both editors use the same writes. The first release candidate for user review must pass [the acceptance checklist](#manual-acceptance). Keep completed evidence in the sync log. This file is the single active migration backlog for both editors.
 
 **Goal.** A user can validate a project in the PWA and trust the same modeling operations in the Windows editor. An edit from the Browser, a viewport, a numeric field, a script, a plugin or AI must reach the same operation. Working PWA behavior is the starting reference. Preserve the UI. When either implementation violates an invariant, write the intended behavior and a failing test before porting it. Protect existing documents and precision.
 
@@ -119,7 +119,8 @@ For the U1 inventory, store one row per behavior and input route with the follow
   - [x] Keep group creation history independent of unrelated rows. Test the affected payload, a live parent handle, nested creation, atomic failure, Undo and Redo. [Measured pair](native/evidence/U2.2o.json).
   - [x] Preserve unrelated Browser rows during wrap and promotion of plain groups. Verify interleaved row order, empty and multi-group promotion, prior focus, exact local and world frames, and the edit, Undo and Redo charges. [Measured pair](native/evidence/U2.2p.json).
   - [x] Preserve unrelated rows on non-copy Browser drops that change order or parent. Verify an interleaved child, exact local and world frames, pending Redo, live selection and charges at two document sizes. [Measured pair](native/evidence/U2.2q.json).
-  - [ ] Share the order writer for Browser drop replay. Reject missing neighbors before any transfer. Restore live rows by GUID even when a repaired neighbor has a different local handle or sort key.
+  - [x] Share the order writer for Browser drop replay. Reject missing neighbors before any transfer. Restore live rows by GUID even when a repaired neighbor has a different local handle or sort key. [Measured pair](native/evidence/U2.2r.json).
+  - [ ] Check the same neighbors during group promotion and wrap replay, including multi-group, empty and interrupted branches.
   - [ ] Consolidate group payload, order and remaining history writes. Keep the two journal owners visible until the remaining forward and inverse writes have been demonstrated.
 - [ ] **U2.3** Stream this document to HASH, reopen in both directions, edit again and compare stable IDs, parent order, local and world matrices, selection and history after each edit. Include the U0 cases and the 42.25 mm control. Demonstrate one writer with no permanent second scene. Review speed, size and cleanup before repeating the pattern.
 
