@@ -201,6 +201,149 @@ export async function multiRowDrop(host,call,input){
   return checks;
 }
 
+// The moving branch is interleaved in authored order. Its parent is
+// visible at Browser row three on both hosts. Only the pointer performs
+// the drop, with platform shortcuts for four subsequent exchanges.
+export async function branchDrop(host,call,input,observe=null){
+  const history=action=>call('edit.history',{action});
+  const rows=[];
+  let states=0;
+  for(const extra of [0,32])for(const zone of [-1,0]){
+    await call('scene.new');
+    const create=(name,parent)=>call('scene.create',{type:'group',name,...parent&&{parent:parent.hash}});
+    for(let i=0;i<extra;i++)await create('Unrelated '+i);
+    const keep=await create('Keep'),leaf=await create('Leaf',keep);
+    const a=await create('A'),gap=await create('Gap'),c=await create('C',a),b=await create('B');
+    await call('transform.set',{ids:[b.hash],coordinates:'world',channel:'position',axis:0,value:42.25});
+    await input.click(a);
+    await history('clear');
+    const charges=[];
+    const check=async (applied,focus,step)=>{
+      const start=performance.now(),label=host+' branch '+zone+' '+extra+' '+step;
+      for(;;){
+        const s=await call('scene.inspect'),h=await history('status');
+        try{
+          const order=applied?(zone?[c,a,b,gap]:[b,c,a,gap]):[b,c,gap,a];
+          assert.deepEqual(s.objects.slice(0,6).map(n=>n.hash),[...order,leaf,keep].map(n=>n.hash),label);
+          const byID=new Map(s.objects.map(n=>[n.hash,n]));
+          const root=byID.get(a.hash),child=byID.get(c.hash);
+          assert.equal(root.parent,applied&&!zone?b.hash:null,label);
+          assert.equal(root.matrix[9],applied&&!zone?-42.25:0,label);
+          assert.equal(child.parent,a.hash,label);
+          assert.deepEqual([root.worldMatrix[12],child.worldMatrix[12],byID.get(b.hash).worldMatrix[12]],[0,0,42.25],label);
+          assert.equal(s.objects.length,extra+6,label);
+          assert.deepEqual(s.selection.objects,[focus.hash],label);
+          assert.equal(s.selection.primary,focus.hash,label);
+          assert.deepEqual([h.undoDepth,h.redoDepth],step==='start'?[0,0]:applied?[1,0]:[0,1],label);
+          if(step!=='start')charges.push(h.historyBytes);
+          states++;
+          return;
+        }catch(error){
+          if(performance.now()-start>3000)throw error;
+          await delay(30);
+        }
+      }
+    };
+    await check(false,a,'start');
+    await input.drag(a,b,zone);
+    await input.release(b,zone);
+    await check(true,a,'drop');
+    await call('scene.select',{ids:[gap.hash]});
+    for(const action of ['undo','redo','undo','redo']){
+      const back=action==='undo';
+      const verify=await observe?.(keep,back);
+      await input.key(action);
+      await check(!back,back?a:gap,action);
+      await verify?.();
+    }
+    if(extra)assert.deepEqual(charges,rows.find(q=>q.zone===zone).charges,host+' unrelated drop charge');
+    rows.push({extra,zone,charges});
+  }
+  console.log('PASS',host,states,'interleaved branch, parent, position, focus and history',rows);
+  return {states,rows};
+}
+
+export const liveDropNeighbor=page=>async(keep,folded)=>{
+  await page.evaluate(([hash,folded])=>{
+    const n=window.savedDropNeighbor=frameNodeByHash(hash);
+    if(n.folded!==folded)toggleFold(n);
+  },[keep.hash,folded]);
+  return async()=>{
+    const result=await page.evaluate(hash=>{
+      const n=frameNodeByHash(hash);
+      const state=[n===window.savedDropNeighbor,n.folded];
+      delete window.savedDropNeighbor;
+      return state;
+    },keep.hash);
+    assert.deepEqual(result,[true,folded],'unrelated Browser row changed on replay');
+  };
+};
+
+// A drop expands its destination. That particular fold change belongs to
+// the edit and has to reverse with it. No change to a second row belongs
+// to the drop. An order-only record also depends on the original neighbor.
+export async function dropAdmission(page){
+  const call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]);
+  const input=browserInput(page);
+  const create=(name,parent)=>call('scene.create',{type:'group',name,...parent&&{parent:parent.hash}});
+  const history=action=>call('edit.history',{action});
+  let states=0;
+  for(const folded of [true,false]){
+    await call('scene.new');
+    const a=await create('A'),gap=await create('Gap');
+    if(!folded)await create('C',a);
+    const b=await create('B');
+    if(folded){
+      await create('D',b);
+      await page.evaluate(hash=>toggleFold(frameNodeByHash(hash)),b.hash);
+    }
+    await input.click(a);
+    await history('clear');
+    const check=async applied=>{
+      const start=performance.now();
+      for(;;){
+        const h=await history('status');
+        if(h.undoDepth===+applied&&h.redoDepth===+!applied)break;
+        if(performance.now()-start>3000)assert.fail('Drop did not settle');
+        await delay(20);
+      }
+      const status=await page.evaluate(([a,b])=>{
+        const owner=frameNodeByHash(a),target=frameNodeByHash(b);
+        return [owner.parent===target.id,target.folded,nodes.indexOf(owner)<nodes.indexOf(target)];
+      },[a.hash,b.hash]);
+      assert.deepEqual(status,[folded&&applied,folded&&!applied,!folded&&applied]);
+      states++;
+    };
+    await input.drag(a,b,folded?0:-1);
+    await input.release();
+    await check(true);
+    if(!folded){
+      const change=value=>page.evaluate(([id,value])=>{
+        const row=node(id),prior=row.nativeHash;
+        row.nativeHash=value??FrameHash.newId();
+        return prior;
+      },[gap.id,value]);
+      const prior=await change(null);
+      const read=async()=>[await history('status'),await page.evaluate(()=>({
+        rows:nodes.map(n=>[n.id,n.nativeHash,n.parent]),focusId,members:[...selected],poses:frameEngine.poseSnapshot()
+      }))];
+      const before=await read();
+      for(let i=0;i<2;i++){
+        const code=await page.evaluate(()=>frameAI.call('edit.history',{action:'undo'}).then(()=>null,e=>e.code));
+        assert.equal(code,'HISTORY_CONFLICT');
+        assert.deepEqual(await read(),before);
+      }
+      await change(prior);
+    }
+    await input.key('undo');
+    await check(false);
+    await input.key('redo');
+    await check(true);
+  }
+  console.log('PASS PWA',states,'destination fold and order-only rejection with repaired retry');
+  return states;
+}
+
 // Use the actual numeric controls for both writes after setup. A successful
 // Redo must reach 12, and a one-bit edit must block it on either host.
 export async function numericPositionRedo(host,call,input){
@@ -263,6 +406,8 @@ if(isMainModule(import.meta.url)){
     const call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]);
     await documentInput('PWA',call,browserInput(page));
     await multiRowDrop('PWA',call,browserInput(page));
+    await branchDrop('PWA',call,browserInput(page),liveDropNeighbor(page));
+    await dropAdmission(page);
     await numericPositionRedo('PWA',call,browserInput(page));
   }finally{await session.close();}
 }

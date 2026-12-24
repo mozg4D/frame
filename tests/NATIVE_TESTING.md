@@ -471,6 +471,18 @@ The private counters must see five moves, three primary writes and nine
 published selection exchanges. The existing single-row input window
 remains independent.
 
+Run `branchDrop` through both private windows. In B, C, Gap, A order, C
+belongs to A. Drag A before B and then in a fresh document onto B at
+X = 42.25 mm. Select Gap after each drop. Check the full branch order,
+exact local and world positions, focus and history depths across two
+Undo / Redo cycles. Add 32 unrelated groups and require the same charges
+for each operation. Check 24 states per target. In the PWA, also keep a
+live reference to Keep and toggle its fold before all 16 exchanges.
+Run `dropAdmission` to reverse a destination expansion. For an order-only
+drop, change the GUID of the next unchanged row. Require two refusals
+with `HISTORY_CONFLICT` and unmodified history, links, poses and focus.
+Restore the GUID and verify both directions.
+
 Run `selectionAdmission` in the browser command contract. Change Gap's UI
 handle outside the journal, keeping its stable GUID. Undo and Redo must
 still select Gap. Repeat with the handle intact and a different GUID.

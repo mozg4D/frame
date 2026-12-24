@@ -216,11 +216,11 @@ export async function wasmContractMatrix() {
     for(const ids of [[],['outer','other'],['first','missing']])assert.equal(ungroup(ids),null);
     const move=(ids,target,zone)=>core.moveRows(rows,ids,target,zone,lookup);
     assert.deepEqual(move(['leaf','outer'],first,'child'),{
-      order:[first,leaf,outer,other],roots:[{node:outer,parent:'first'}],primary:outer
+      order:[first,leaf,outer,other],roots:[{node:outer,parent:'first'}],primary:outer,moving:[leaf,outer,other]
     });
     assert.deepEqual(move(['outer'],first,'before').order,[leaf,outer,other,first]);
     assert.deepEqual(move(['leaf'],null,'end'),{
-      order:[first,outer,other,leaf],roots:[{node:leaf,parent:null}],primary:leaf
+      order:[first,outer,other,leaf],roots:[{node:leaf,parent:null}],primary:leaf,moving:[leaf]
     });
     assert.equal(move(['first','first','leaf'],outer,'after').primary,first);
     assert.equal(move(['leaf','first'],outer,'after').primary,leaf);
