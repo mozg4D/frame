@@ -2817,7 +2817,9 @@ void SceneStore::setLocalPivot(EntityId id, const SceneFrame& pivot) {
 void SceneStore::setName(EntityId id, std::string name) {
     const u32 slot = handles_.toDense(id);
     if (slot == kInvalidU32) return;
-    names_[slot] = std::move(name);
+    // Move assignment of a short string can retain the previous allocation.
+    // Return that storage to the temporary before history captures the name.
+    names_[slot].swap(name);
     ++structureRevision_;
 }
 

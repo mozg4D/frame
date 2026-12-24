@@ -482,6 +482,29 @@ nine restorations per host. In `groupKindConflict`, put a mesh under the
 group GUID before a compound Undo or Redo. Both attempts must reject
 before the position write. Restore the group and retry.
 
+Run `positionAdmission` and the corresponding `AtomicHistory` cases.
+Remove the position owner outside history. The current selection and the
+parent edge must be independent of that GUID. Reject two transfers in
+each direction for a single position, two positions and both orders of
+a position and a parent change. Keep both stacks intact and retry after
+repair. In `positionLiveReplay`, edit the owner's basis and pivot, the
+parent and child frames and the selection independently. Exchange four
+times and check exact local frames, focus and charges with zero and 32
+unrelated rows. Run `transientPosition` on both APIs and both Hub targets.
+Wrap two groups, place the wrapper at X = 42.25 mm and promote its children
+in one batch. Verify two cycles, even though the moving GUID exists only
+between other steps of the entry. Trace one edit, three forward writes
+and two inverse writes in each editor.
+
+Use `historyBoundary` at the browser's normal limit and in the one-step
+interruption fixture. Rename A or place Other at 7 mm. Attach A to B and
+place Other at X = 42.25 mm in one atomic entry. Fill the opposite
+journal with newer edits. Undo the complete
+suffix and check that an extra Undo cannot detach A or move Other.
+Replay every retained action. In `mixedRetirement`, include a mesh edit,
+a creation and a position in a two-slot fixture. Repeat under position,
+creation and mesh pressure and verify the live vertex count as well.
+
 Run `multiRowDrop` through both private windows. In the flat B, Gap, A
 order, move B to X = 42.25 mm. Select Gap and Ctrl-click A. Move A before
 B or onto B. Both roots move and Gap becomes primary. Undo restores A as

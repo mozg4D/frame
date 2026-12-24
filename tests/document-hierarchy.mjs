@@ -1147,6 +1147,200 @@ export async function groupAnchorReplay(page){
   return states;
 }
 
+// Drive the real oldest-entry boundary or the one-step private fixture.
+// The parent and position of one atomic edit must retire together.
+export async function historyBoundary(page){
+  const rows=[];
+  for(const journal of ['position','parent']){
+    const row=await page.evaluate(async journal=>{
+      const call=(name,args={})=>frameAI.call(name,args);
+      await call('scene.new');
+      const create=async name=>(await call('scene.create',{name,type:'group'})).hash;
+      const a=await create('A'),b=await create('B'),o=await create('Other'),d=await create('D');
+      const history=action=>call('edit.history',{action});
+      const move=value=>({name:'transform.set',args:{ids:[o],channel:'position',coordinates:'world',axis:0,value}});
+      const parent=id=>({name:'scene.update',args:{id:a,parent:id}});
+      const read=async()=>{
+        const {undoDepth,redoDepth,lastUndo}=await history('status'),{objects}=await call('scene.inspect');
+        return [undoDepth,redoDepth,lastUndo,objects.find(n=>n.hash===a).parent===b,objects.find(n=>n.hash===o).worldMatrix[12]];
+      };
+      await history('clear');
+      // The older entry belongs to the other journal. A full snapshot
+      // here would also revert the evicted position if it remained live.
+      if(journal==='position')await call('scene.update',{id:a,name:'Renamed'});
+      else await call('transform.set',move(7).args);
+      const batch=await call('api.batch',{atomic:true,commands:[parent(b),move(42.25)]});
+      if(!batch.ok)throw Error(JSON.stringify(batch));
+      const start=await read(),steps=frameHistoryBudget.steps;
+      for(let i=0;i<steps;i++){
+        const cmd=journal==='position'?move(i+1):parent(i%2?b:d);
+        await call(cmd.name,cmd.args);
+      }
+      const full=await read();
+      for(let i=0;i<steps;i++)if(!(await history('undo')).changed)throw Error('Missing recent edit '+i);
+      const recent=await read(),changed=(await history('undo')).changed,last=await read();
+      for(let i=0;i<steps;i++)if(!(await history('redo')).changed)throw Error('Missing recent Redo '+i);
+      return {steps,journal,start,full,recent,changed,last,replayed:await read()};
+    },journal);
+    const {steps,start,full,recent,changed,last,replayed}=row;
+    assert.deepEqual(start,[Math.min(2,steps),0,'Atomic Batch',true,42.25]);
+    assert.deepEqual(full,journal==='position'?[steps,0,'Position',true,steps]:[steps,0,'UI',steps%2===0,42.25]);
+    assert.deepEqual(recent,[0,steps,'',true,42.25]);
+    assert.equal(changed,false);
+    assert.deepEqual(last,recent);
+    assert.deepEqual(replayed,full);
+    console.log('PASS PWA',steps,journal,'edits, complete retirement and full Redo');
+    rows.push(row);
+  }
+  return rows;
+}
+
+// The moving wrapper is absent before and after the transaction. Both
+// directions must resolve it in the intermediate document by GUID.
+export async function transientPosition(host,call,raw=call){
+  const history=action=>call('edit.history',{action});
+  await call('scene.new');
+  const create=async name=>(await call('scene.create',{type:'group',name})).hash;
+  const a=await create('A'),b=await create('B'),gap=await create('Gap');
+  await history('clear');
+  const ref={$ref:'wrapper.hash'};
+  const commands=[
+    {name:'scene.group',args:{ids:[a,b]},as:'wrapper'},
+    {name:'transform.set',args:{ids:[ref],coordinates:'world',channel:'position',axis:0,value:42.25}},
+    {name:'scene.ungroup',args:{ids:[ref]}}
+  ];
+  const result=await raw('api.batch',{atomic:true,commands});
+  assert.ok(result.ok,host+' '+JSON.stringify(result));
+  const wrapper=result.results[0].result.hash;
+  let states=0;
+  const check=async applied=>{
+    const {objects,selection}=await call('scene.inspect'),s=await history('status');
+    assert.deepEqual(objects.map(n=>n.hash),[gap,b,a],host+' transient rows');
+    assert.ok(objects.every(n=>n.parent===null&&n.hash!==wrapper));
+    for(const n of objects)assert.equal(n.worldMatrix[12],applied&&n.hash!==gap?42.25:0);
+    assert.deepEqual(selection.objects,applied?[b,a]:[gap]);
+    assert.equal(selection.primary,applied?b:gap);
+    assert.deepEqual([s.undoDepth,s.redoDepth],applied?[1,0]:[0,1]);
+    states++;
+  };
+  await check(true);
+  for(let i=0;i<2;i++){
+    assert.equal((await history('undo')).changed,true);
+    await check(false);
+    assert.equal((await history('redo')).changed,true);
+    await check(true);
+  }
+  console.log('PASS',host,states,'position states on a transient group');
+  return states;
+}
+
+// A position action can be the only owner of a GUID. Make sure that
+// selection and the parent edge cannot reject the bad GUID on its behalf.
+export async function positionAdmission(page){
+  const call=(name,args={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]);
+  const history=action=>call('edit.history',{action});
+  const create=async name=>(await call('scene.create',{type:'group',name})).hash;
+  const place=(hash,value)=>({name:'transform.set',args:{ids:[hash],coordinates:'world',channel:'position',axis:0,value}});
+  let blocked=0,repaired=0;
+  for(const mode of ['single','positions','first','last'])for(const action of ['undo','redo']){
+    await call('scene.new');
+    const o=await create('Owner'),v=await create('Other'),a=await create('A'),b=await create('B');
+    const select=()=>call('scene.select',{ids:[a]});
+    await select();
+    await history('clear');
+    const pose=place(o,42.25),valid=place(v,-13.5),link={name:'scene.update',args:{id:a,parent:b}};
+    const undo=action==='undo';
+    if(mode==='single')await call(pose.name,pose.args);
+    else{
+      const commands=mode==='positions'?(undo?[pose,valid]:[valid,pose]):
+        (mode==='first')===undo?[link,pose]:[pose,valid,link];
+      assert.ok((await call('api.batch',{atomic:true,commands})).ok);
+    }
+    await select();
+    if(!undo){assert.ok((await history('undo')).changed);await select();}
+    const read=async()=>[await history('status'),await page.evaluate(()=>({
+      rows:nodes.map(n=>[n.nativeHash,n.id,n.parent]),selected:[...selected],focusId,poses:frameEngine.poseSnapshot()
+    }))];
+    const change=hash=>page.evaluate(hash=>{nodes.find(n=>n.name==='Owner').nativeHash=hash??FrameHash.newId();},hash);
+    await change();
+    const before=await read();
+    for(let i=0;i<2;i++){
+      const code=await page.evaluate(action=>frameAI.call('edit.history',{action}).then(()=>null,e=>e.code),action);
+      assert.equal(code,'HISTORY_CONFLICT',mode+' '+action);
+      assert.deepEqual(await read(),before,mode+' '+action+' before first write');
+      blocked++;
+    }
+    await change(o);
+    assert.equal((await history(action)).changed,true);
+    const {objects}=await call('scene.inspect'),get=h=>objects.find(n=>n.hash===h);
+    assert.equal(get(o).worldMatrix[12],undo?0:42.25);
+    assert.equal(get(a).parent,!undo&&['first','last'].includes(mode)?b:null);
+    const state=await history('status');
+    assert.deepEqual([state.undoDepth,state.redoDepth],undo?[0,1]:[1,0]);
+    repaired++;
+  }
+  console.log('PASS PWA',blocked,'missing position owners and',repaired,'repaired exchanges');
+  return {blocked,repaired};
+}
+
+// Position owns the translation endpoints. Independent changes to the
+// basis and other owners must survive every subsequent exchange.
+export async function positionLiveReplay(page){
+  const call=(name,args={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]);
+  const history=action=>call('edit.history',{action});
+  const create=async(name,parent)=>(await call('scene.create',{type:'group',name,...parent&&{parent}})).hash;
+  const charges=[];
+  let states=0;
+  for(const extra of [0,32]){
+    await call('scene.new');
+    const p=await create('P'),o=await create('Owner',p),c=await create('Child',o);
+    for(let i=0;i<extra;i++)await create('Gap'+i);
+    await history('clear');
+    const rawFrames=()=>page.evaluate(()=>frameEngine.uiFrames());
+    const before=await rawFrames();
+    await call('transform.set',{ids:[o],coordinates:'world',channel:'position',axis:0,value:42.25});
+    const after=await rawFrames();
+    assert.ok((await history('undo')).changed);
+    assert.deepEqual(await rawFrames(),before,'Undo releases the pivots frozen by the move');
+    assert.ok((await history('redo')).changed);
+    assert.deepEqual(await rawFrames(),after,'Redo restores the exact frozen defaults');
+    await call('scene.select',{ids:[c]});
+    const ids=[p,o,c],bytes=(await history('status')).historyBytes;
+    assert.ok(bytes>0);
+    charges.push(bytes);
+    for(let i=0;i<4;i++){
+      const undo=i%2===0;
+      const wanted=await page.evaluate(([ids,i])=>{
+        const frames=ids.map((hash,k)=>{
+          const {matrix,pivot}=frameEngine.poseSnapshot([hash]).poses[hash];
+          matrix[3]=2**-42+i+k;matrix[8]=1.25+i+k;
+          pivot[11]=-8.25-i-k;
+          if(k!==1)matrix[9]=7+i+k;
+          return {hash,matrix,pivot};
+        });
+        frameEngine.restoreUIFrames(frames);
+        return frames;
+      },[ids,i]);
+      wanted[1].matrix[9]=undo?0:42.25;
+      assert.ok((await history(undo?'undo':'redo')).changed);
+      const actual=await page.evaluate(ids=>ids.map(hash=>{
+        const {matrix,pivot}=frameEngine.poseSnapshot([hash]).poses[hash];
+        return {hash,matrix,pivot};
+      }),ids);
+      assert.deepEqual(actual,wanted);
+      const {objects,selection}=await call('scene.inspect'),s=await history('status');
+      assert.deepEqual(ids.map(hash=>objects.find(n=>n.hash===hash).parent),[null,p,o]);
+      assert.deepEqual(selection.objects,[c]);
+      assert.equal(selection.primary,c);
+      assert.deepEqual([s.undoDepth,s.redoDepth,s.historyBytes],undo?[0,1,bytes]:[1,0,bytes]);
+      states++;
+    }
+  }
+  assert.equal(charges[0],charges[1]);
+  console.log('PASS PWA',states,'live position exchanges, history bytes',charges);
+  return {states,charges};
+}
+
 export async function groupPayloadReplay(page){
   const call=(name,args={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]);
   const history=action=>call('edit.history',{action});

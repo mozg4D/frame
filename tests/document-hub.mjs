@@ -10,7 +10,7 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {once} from 'node:events';
 import {ready} from '../tools/browser.mjs';
 import {repoRoot,option,decodeNativeEnvelope} from './native-test-harness.mjs';
-import {documentHierarchy,parentAssignment,absolutePosition,objectSelection,groupInspection,groupReplies,groupLifetime,nestedCreation,hierarchyReplay,
+import {documentHierarchy,parentAssignment,absolutePosition,objectSelection,groupInspection,groupReplies,groupLifetime,nestedCreation,hierarchyReplay,transientPosition,
   hierarchyPrecision,historyReplies,positionRedo,emptySelectionScope,parentTransaction} from './document-hierarchy.mjs';
 import {instrumentShell,documentBrowser} from './ungroup-trace-web.mjs';
 import {documentInput,browserInput,numericPositionRedo,multiRowDrop,branchDrop,liveDropNeighbor} from './document-input.mjs';
@@ -162,9 +162,9 @@ try{
     // Count actual C++ entries and successful CommandService steps. The
     // first counter detects moves outside an Update ticket.
     const counters=async()=>{
-      if(kind==='pwa')return page.evaluate(()=>Array.from({length:44},(_,i)=>window.testGestureCount(i)));
+      if(kind==='pwa')return page.evaluate(()=>Array.from({length:48},(_,i)=>window.testGestureCount(i)));
       const data=await readFile(tracePath,'utf8');
-      return Array.from({length:44},(_,i)=>data.split(String.fromCharCode(48+i)).length-1);
+      return Array.from({length:48},(_,i)=>data.split(String.fromCharCode(48+i)).length-1);
     };
     function parentWrites(label,delta,forward,inverse){
       const observed={forward:delta[25],inverse:delta[26],unowned:delta[27]};
@@ -192,7 +192,17 @@ try{
       (report.selectionWrites??={})[kind]??={};
       report.selectionWrites[kind][label]=observed;
     }
+    const transientStart=trace?await counters():null;
+    (report.transientPosition??={})[kind]=await transientPosition((trace?'Trace ':'Hub ')+kind,call);
     const lifetimeStart=trace?await counters():null;
+    if(trace){
+      const delta=lifetimeStart.map((v,i)=>v-transientStart[i]);
+      const writes={changes:delta[6],forward:delta[7],inverse:delta[8],direct:delta[9],
+        batch:delta[44],batchWrites:delta[45],historyWrites:delta[46],unowned:delta[47]};
+      console.log(kind,'transient position',writes);
+      assert.deepEqual(writes,{changes:1,forward:3,inverse:2,direct:0,batch:1,batchWrites:1,historyWrites:4,unowned:0});
+      (report.transientWrites??={})[kind]=writes;
+    }
     (report.lifetime??={})[kind]=await groupLifetime((trace?'Trace ':'Hub ')+kind,call);
     const nestedStart=trace?await counters():null;
     if(trace)groupRows('lifetime',nestedStart.map((n,i)=>n-lifetimeStart[i]),18,14);
