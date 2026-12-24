@@ -2,6 +2,42 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U2.2 History and primary focus
+
+**Keep U2.2 open.** Creation of a group, wrapping rows, ungrouping and moving a branch now restore the selection that was live when the user last crossed the edit. An unrelated position edit leaves the live selection alone. Both editors still own their own history stores.
+
+[Measured pair 881a9b6](https://github.com/mozg4D/frame/commit/881a9b6604287f87ad6c0e89a9a6a6274fab7738) · [Receipt and raw measurements](evidence/U2.2g.json) · [Reproduction](../tests/NATIVE_TESTING.md#small-document-hierarchy-u22)
+
+### Replay and command order
+
+- On [0e86bc4](https://github.com/mozg4D/frame/commit/0e86bc4a8b9782036f72d9a6258cd1743d6e0b2c), changing focus before Undo and Redo exposed six desktop mismatches in 35 states. The new projection matches the previous PWA on all 35. Direct calls in both editors also passed [55 states](../tests/document-hierarchy.mjs) including an empty selection, new group focus after restoration, and a failed atomic batch between Undo and Redo.
+- In [SceneStore](src/scene/scene_history.cpp) the desktop exchanges one ordered GUID list and primary GUID at each replay. [Row changes](src/scene/scene_hierarchy.cpp) carry typed keys and one selection per edit. They replace the captured callbacks with fixed results on these routes. Standalone reparenting uses the same exchange. The history budget counts saved vector capacity, including growth and shrinkage. Rollback discards its temporary history without recording the opposite selection. The PWA restores the saved primary object independently of list order after a rollback.
+- With A in the scene, issue Create B, Undo, Inspect, Redo and Inspect together. The two reads used to see B both times in the PWA. The first read now sees only A and the second sees B with its original ID and focus, followed by A. The window request reserves its FIFO place immediately and opens History after pending input settles. An API call uses its existing admission. Holding the Browser pointer over a parent previously let window Undo delete its child. A conflicting window request now returns `BUSY` and Ctrl+Z leaves both the document and diagnostics intact.
+- Before this change, all 30 API replays and none of 12 shortcuts had a History ticket on the web. The private builds now observe 15 Undo and 15 Redo entries through the API and seven Undo and five Redo entries through keyboard input in **each** editor. Each entry has one successful History step. No entry escaped admission. The normal link audit verifies the shipped desktop code and WASM separately from this diagnostic build.
+
+### Timing and size
+
+| Calls after changing focus | Previous median / p95 | New median / p95 |
+| --- | ---: | ---: |
+| PWA Undo | 4.6917 / 5.1651 ms | 4.6846 / 5.1769 ms |
+| PWA Redo | 4.8757 / 5.5415 ms | 4.8228 / 5.3020 ms |
+| EXE Undo | 0.1823 / 0.2519 ms | 0.1807 / 0.2093 ms |
+| EXE Redo | 0.1781 / 0.2410 ms | 0.1801 / 0.2126 ms |
+
+The [release timing fixture](../tests/document-timings.mjs) sets B to world X 42.25 mm and wraps A and B. Each timed pair uses a fresh edit. The original f0c7990 browser doubled B's X on the second Redo of the same wrap. The previous and current browsers held 42.25 mm across all 17 repetitions. In the table each build has four fresh launches per host, with 120 calls per direction in the browser and 400 on Windows. Only the history round trips are timed.
+
+The two short comparisons returned 1 with 47 and 10 paired signals. Only the longest desktop Undo after an atomic edit repeated in both. In the longer sample of 800 Undo calls per build that maximum rose from 1.432 to 1.548 ms, while the median fell from 0.575 to 0.572 ms. No median, p95 or worst time had a higher candidate minimum than the previous maximum across all four launches of the longer comparisons. In another four desktop processes per build, each with 400 repetitions, the median of assignment, inspection, grouping and inspection together rose from 0.4773 to 0.4928 ms. The slowest atomic Undo fell from 1.703 to 1.605 ms. Atomic Redo had one longer tail, from a maximum of 1.576 to 4.698 ms, with medians of 0.561 and 0.553 ms. The launch ranges overlapped. The [receipt](evidence/U2.2g.json) includes the outliers.
+
+
+The EXE shrank by 9,699 bytes, the shell grew by 1,461 and the standalone editor by 712. WASM kept the same size and 219 exports. Replacing the previous 64-byte source ID with the new one reproduced the complete shipped WASM. The browser uses the existing command service. Compressed sizes, raw timing samples, process counters and coverage limits are in the receipt.
+
+### Verification and remaining work
+
+- The two release Hub targets each passed 166 states. These include 32 input steps and 50 history states. The separate 84-state comparison includes 282 group descriptions. Input uses Playwright events and Win32 messages on an inactive desktop.
+- Passed the release pair, the U0 pressure and rollback cases, both Player exports, isolated offline editor, 999 assertions in six focused native suites, 31 browser history CPU checks, 16 syntax checks, 211 WASM checks, five web sync checks and seven inventory controls. Scene Control passed 716 CPU and 2,095 hardware browser checks at DPR 1 on the RTX 2080 Ti. The Force Color write took 2,058 ms against 3,000 ms on this run. Previous intermittent overruns remain recorded.
+- Physical input, interactive WebView2, full local suites, DPR 2, other plugins and large scenes remain untested here. No exceptions added.
+- Next, create A and B under P. Set X to 0.25 and 42.25 mm while P is at zero. Move P to 2^54 mm. Grouping the two leaves A at local -44 mm on the web and -42 mm on desktop. In a fresh copy, assign A under B and ungroup B. The PWA reports A at local zero and the EXE preserves 0.25 mm within metre storage roundoff. Redo reproduces both differences. The zero-parent controls pass. Resolve this precision loss and the separate forward and inverse writers before cross-save.
+
 ## U2.2 Group inspection
 
 **Keep U2.2 open.** On the 42.25 mm document both editors now describe A under B, including B's direct inputs and world bounds. Changing the selection between history commands still exposes a difference after creating a group, wrapping A and B or ungrouping B. Reparent and absolute position are separate controls.
