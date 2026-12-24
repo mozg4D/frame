@@ -1,6 +1,6 @@
 # Frame unified core plan
 
-**U2.2 in progress. Hold broad manual acceptance.** [Group order replay](native/WEB_SYNC.md#u22-group-order-replay) now checks the live neighbors on both hosts. Next, reject a GUID reused by a different object kind and retain live group properties across an exchange. Keep U2.3 pending until both editors use the same writes. The first release candidate for user review must pass [the acceptance checklist](#manual-acceptance). Keep completed evidence in the sync log. This file is the single active migration backlog for both editors.
+**U2.2 in progress. Hold broad manual acceptance.** Both hosts now preserve [live group properties](native/WEB_SYNC.md#u22-live-group-properties) and reject a different kind under the same GUID. Next, check position owners before replay and preserve independent frame edits in the browser. Keep U2.3 pending until both editors use the same writes. The first release candidate for user review must pass [the acceptance checklist](#manual-acceptance). Keep completed evidence in the sync log. This file is the single active migration backlog for both editors.
 
 **Goal.** A user can validate a project in the PWA and trust the same modeling operations in the Windows editor. An edit from the Browser, a viewport, a numeric field, a script, a plugin or AI must reach the same operation. Working PWA behavior is the starting reference. Preserve the UI. When either implementation violates an invariant, write the intended behavior and a failing test before porting it. Protect existing documents and precision.
 
@@ -121,7 +121,9 @@ For the U1 inventory, store one row per behavior and input route with the follow
   - [x] Preserve unrelated rows on non-copy Browser drops that change order or parent. Verify an interleaved child, exact local and world frames, pending Redo, live selection and charges at two document sizes. [Measured pair](native/evidence/U2.2q.json).
   - [x] Share the order writer for Browser drop replay. Reject missing neighbors before any transfer. Restore live rows by GUID even when a repaired neighbor has a different local handle or sort key. [Measured pair](native/evidence/U2.2r.json).
   - [x] Check the same neighbors during group promotion and wrap replay, including multi-group, empty and interrupted branches. [Measured pair](native/evidence/U2.2s.json).
-  - [ ] Restore the current group name, visible and enabled flags, local frame and pivot captured on removal. Reject a different object kind under the same GUID before the first step of a compound exchange.
+  - [x] Restore the current group name, visible and enabled flags, local frame and pivot captured on removal. Reject a different object kind under the same GUID before the first step of a compound exchange. [Measured pair](native/evidence/U2.2t.json).
+  - [ ] Check the position owner in chronological replay order before transferring a step. Preserve independent edits to the linear basis, pivot, parent and child frames. Include an owner created and removed within the same atomic entry.
+  - [ ] Keep atomic history indivisible during eviction. Fill either browser journal after a batch with a parent change and a position. Check the oldest retained boundary at one and 500 steps.
   - [ ] Consolidate group payload, order and remaining history writes. Keep the two journal owners visible until the remaining forward and inverse writes have been demonstrated.
 - [ ] **U2.3** Stream this document to HASH, reopen in both directions, edit again and compare stable IDs, parent order, local and world matrices, selection and history after each edit. Include the U0 cases and the 42.25 mm control. Demonstrate one writer with no permanent second scene. Review speed, size and cleanup before repeating the pattern.
 
