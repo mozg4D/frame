@@ -26,7 +26,7 @@ OUTCOMES = {
 # These are input sites, not a substitute for scanning the rest of the program.
 # Missing anchors block refresh so a deleted writer needs explicit review.
 INPUTS = [
-    ('scene.create', 'web/creation palette', WEB, 'function add(type)', 'n = createOwner(type)'),
+    ('scene.create', 'web/creation palette', WEB, 'function add(type)', 'n = createOwner(type,'),
     ('scene.select', 'web/Browser row', WEB, 'function selectRow(', 'function frameMergeSelection('),
     ('scene.select', 'web/viewport', WEB, 'function applyObjectSelection(', 'function selectObjects('),
     ('scene.select', 'native/Browser row', 'ui/editor_ui_frame.cpp', 'scene.setSelection(nextSel)'),
@@ -270,6 +270,13 @@ def public_rows(scan, sources, registry):
             'Resolve group and child frames before changing parents. Cancel common ancestors. Each host still records its own inverse.',
             'U2.2', 'shared')
     for name in ('scene.create', 'scene.group', 'scene.ungroup'):
+        add(name, 'portable group lifetime', locate(sources, 'editor/parent_edit.cpp', 'bool writeGroupRow(') +
+            locate(sources, 'scene/scene_hierarchy.cpp', 'writeGroupRow(destination', 'writeGroupRow(live') +
+            locate(sources, 'scene/scene_history.cpp', 'editor::writeGroupRow(current') +
+            locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_write_group_rows_v1(') +
+            locate(sources, WEB, 'function frameGroupJournal(', 'function frameProjectGroups(', 'state.groupEdits&&frameProjectGroups('),
+            'Resolve the lifetime of a group GUID and the expected parent before a forward edit or history transfer. Hosts retain the row payload.',
+            'U2.2', 'shared')
         add(name, 'portable group hierarchy edits', locate(sources, 'editor/ungroup.cpp', 'uint32_t editHierarchy(') +
             locate(sources, 'scene/scene_hierarchy.cpp', 'editor::editHierarchy(') +
             locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'editHierarchy(static_cast<HierarchyOp>') +

@@ -280,6 +280,28 @@ export async function wasmContractMatrix() {
     const ptr=api.exports.frame_wasm_alloc(704);
     try{
       const ids=new Uint8Array(api.memory.buffer,ptr,704),coords=new Float64Array(api.memory.buffer,ptr,88);
+      const lifetime=api.exports.frame_wasm_write_group_rows_v1;
+      for(const [p,n,d] of [[0,1,0],[ptr,0,0],[ptr+1,1,0],[end-48,1,0],[ptr,0xffffffff,0],[ptr,1,2]])
+        assert.equal(lifetime(p,n,d),0);
+      ids.fill(0);
+      ids[0]=1;ids[16]=3;ids[32]=2;
+      assert.equal(lifetime(ptr,2,1),0,'Missing destination parent');
+      ids[84]=1;
+      assert.equal(lifetime(ptr,2,1),1,'Create a nested row and a root');
+      assert.deepEqual([ids[64],ids[80],ids[88],ids[104]],[3,1,0,1]);
+      assert.equal(lifetime(ptr,2,1),0,'Occupied GUID');
+      ids[64]=4;
+      assert.equal(lifetime(ptr,2,0),0,'Reject a stale parent');
+      ids[64]=3;
+      assert.equal(lifetime(ptr,2,0),1);
+      assert.deepEqual([ids[64],ids[80],ids[88],ids[104]],[0,0,0,0]);
+      assert.equal(lifetime(ptr,2,0),0,'Missing owner');
+      ids[16]=1;
+      assert.equal(lifetime(ptr,2,1),0,'Self parent');
+      ids[16]=0;ids[84]=2;
+      assert.equal(lifetime(ptr,2,1),0,'Unknown presence flag');
+      ids[84]=0;ids[0]=0;
+      assert.equal(lifetime(ptr,2,1),0,'Zero owner');
       const restore=api.exports.frame_wasm_write_selection_v1;
       for(const [p,n,cap] of [[0,0,0],[ptr+1,1,1],[end-8,0,0],[end-48,2,2],[ptr,2,1],
         [ptr,0x40000000,0x40000000],[ptr,1,0xffffffff]])assert.equal(restore(p,n,cap),0);

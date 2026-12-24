@@ -102,12 +102,14 @@ def link_report(registry, sources, desktop, wasm_dir):
     # Require a code symbol with this row, comparator and contributing object.
     selection_sort = any('USelectionRow@editor@frame@@' in line and '??orderSelection@' in line
                          and ' f ' in line and line.endswith(':ungroup.cpp.obj') for line in native.splitlines())
-    parent_abi = ['frame_wasm_change_parent_v1', 'frame_wasm_order_selection_v1', 'frame_wasm_write_parents_v1']
+    parent_abi = ['frame_wasm_change_parent_v1', 'frame_wasm_order_selection_v1', 'frame_wasm_write_parents_v1',
+                  'frame_wasm_write_group_rows_v1']
     parent_write = 'frame::editor::writeParent'
     # Release LTO folds the small write wrapper into the adapter. Require
     # the endpoint check from its own unit and the consumer in SceneStore.
     # The private build counts writes independently of symbol visibility.
-    parent_symbols = ['frame::editor::parentTarget', 'frame::SceneStore::installParentFrame']
+    parent_symbols = ['frame::editor::parentTarget', 'frame::SceneStore::installParentFrame',
+                      'frame::editor::writeGroupRow']
     if 'parent_edit.cpp' not in objects or not set(parent_symbols) <= pc:
         raise ValueError('Missing parent edit or SceneStore publication evidence')
     if (parent not in pc or (selection not in pc and not selection_sort)

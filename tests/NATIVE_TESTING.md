@@ -365,6 +365,25 @@ Require structured JSON in the direct pipe. On both Hub targets and
 both direct hosts use `owner.sources.0` from the update result as the
 next selection in a batch. Check all 16 states per host.
 
+Run `groupLifetime` through the direct contract and both Hub targets.
+Group A and B under P at 42.25 mm. Create Added inside the temporary
+wrapper. Remove the wrapper and an existing empty sibling together.
+Check six states including two Undo and Redo cycles and a failed batch
+with a pending Redo. Verify that Added keeps its GUID and that the
+intermediate wrapper disappears from each final state.
+
+The private PWA test `lifetimeAdmission` injects 28 conflicts across
+creation, wrapping, empty and nonempty promotions, a multi-group
+promotion and mixed history with and without a rename. For removal,
+substitute a different GUID or reparent the group. For restoration,
+occupy the GUID or remove its parent. Reject twice before changing
+either stack, names, selection, links or poses. Repair and transfer
+once. The native `AtomicHistory` suite changes the live group's parent
+and creates a colliding entity outside history. Check repeated rejection,
+repair, child membership, exact matrices, revisions and history bytes.
+The paired contract also records `groupBytes` for the edit and both
+history directions with zero and 32 unrelated groups.
+
 Run `hierarchyPrecision` for 31 states in each editor and each Hub target.
 Set A and B to 0.25 and 42.25 mm under P while P is at zero. Repeat with
 P at 2^54 mm. Wrap the two rows, then in a separate scene assign A under
@@ -575,6 +594,13 @@ the scene response or the projected groups. In the reply fixture count
 13 projections under direct edits, one under Batch and 16 under Inspect.
 Both promoted groups share one projection per command. Reject any call
 without an owning ticket in either window.
+
+Count successful `writeGroupRow` transitions in the private builds.
+The temporary wrapper fixture requires 18 inserts and 14 removals.
+The atomic parent fixture requires six and four, group replies six
+and two, and the alternating replay 26 and ten. Require zero transitions
+outside the owning command. These counts measure projected links.
+The hosts still manage object allocation and snapshot payloads.
 
 Use `node tests/document-timings.mjs --replies` to measure group creation,
 update, wrap and promotion through each public API. Record returned bytes

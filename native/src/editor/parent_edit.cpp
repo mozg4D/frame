@@ -18,4 +18,16 @@ bool writeParent(ParentState& live, const ParentEdit& edit, bool inverse) {
     return true;
 }
 
+bool writeGroupRow(std::optional<Guid128>& live, const GroupRow& row, bool parentPresent, bool insert) {
+    if (!row.owner.isValid() || row.owner == row.parent || (row.parent.isValid() && !parentPresent)) return false;
+    if (insert) {
+        if (live) return false;
+        live = row.parent;
+    } else {
+        if (!live || *live != row.parent) return false;
+        live.reset();
+    }
+    return true;
+}
+
 } // namespace frame::editor

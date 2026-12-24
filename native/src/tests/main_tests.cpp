@@ -17878,6 +17878,70 @@ static void testReplayAdmission(JobSystem& jobs) {
         CHECK(!doc.undo() && doc.transformRevision() == revision && doc.undoDepth() == 1,
               "Reject damaged affine without writing its valid parent");
     }
+    // Deliberately change the group itself behind the journal. A child
+    // reparent check alone cannot detect an occupied GUID or a different
+    // live parent on the group about to disappear.
+    for (std::string_view kind : {"create", "wrap", "promote", "empty", "multi", "mixed"})
+    for (bool redo : {false, true}) {
+        SceneStore doc;
+        const auto root = EntityId::invalid();
+        const auto p = doc.createGroup(root, "P"), gap = doc.createGroup(root, "Gap");
+        const auto other = doc.createGroup(root, "Other");
+        const bool creating = kind == "create" || kind == "wrap" || kind == "mixed";
+        const bool insert = creating == redo;
+        auto owner = creating ? root : doc.createGroup(p, "Life");
+        const bool child = kind == "wrap" || kind == "promote" || kind == "multi";
+        const auto a = child ? doc.createGroup(creating ? p : owner, "A") : root;
+        const auto b = kind == "wrap" ? doc.createGroup(p, "B") : root;
+        const auto second = kind == "multi" ? doc.createGroup(p, "Second") : root;
+        const auto guid = [&](EntityId id) { return doc.guids()[doc.toDense(id)]; };
+        const Guid128 next = second.isValid() ? guid(second) : Guid128{};
+        doc.setSelectionWithPrimary(std::array{other}, other);
+        doc.clearHistory();
+        const auto position = [&] { return doc.setObjectPositionMm(other, 0, 42.25, false, true); };
+        if (kind == "mixed") CHECK(doc.beginAtomicBatch(2) && (!redo || position()), "Begin compound lifetime");
+        if (kind == "wrap") owner = doc.group(std::array{a, b}, "Wrap", true);
+        else if (creating) owner = doc.createGroup(p, "Life");
+        const auto group = guid(owner);
+        if (!creating) {
+            const auto removed = second.isValid() ? doc.ungroup(std::array{second, owner}, true)
+                                                  : doc.ungroup(std::array{owner}, true);
+            CHECK(removed == (second.isValid() ? 2u : 1u), "Remove the expected rows");
+        }
+        if (kind == "mixed") CHECK((redo || position()) && doc.commitAtomicBatch(), "Commit compound lifetime");
+        if (redo) CHECK(doc.undo(), "Prepare group lifetime Redo");
+        doc.setSelectionWithPrimary(std::array{other}, other);
+        if (insert) {
+            EntityCreateDesc collision{};
+            collision.kind = EntityKind::Group;
+            collision.guid = group;
+            owner = doc.createEntity(collision);
+            CHECK(doc.isAlive(owner) && guid(owner) == group, "Occupy the GUID outside history");
+        } else {
+            owner = doc.findByGuid(group);
+            CHECK(doc.isAlive(owner) && doc.reparentEntity(owner, gap, true, false), "Change the source group link");
+        }
+        const auto state = [&] {
+            return std::tuple{doc.undoDepth(), doc.redoDepth(), doc.historyBytes(), doc.historyReplayRevision(),
+                doc.structureRevision(), doc.transformRevision(), doc.selectionRevision(), doc.selectedEntity(),
+                doc.guids(), doc.parentSlots(), doc.orderedSlots(), doc.localFrames(), doc.worldFrames()};
+        };
+        const auto replay = [&] { return redo ? doc.redo() : doc.undo(); };
+        const auto before = state();
+        const bool rejected = !replay();
+        CHECK(rejected && !replay() && before == state(), "Reject stale group lifetime before any replay or transfer");
+        if (!rejected) continue;
+        if (insert) doc.destroyEntity(owner);
+        else CHECK(doc.reparentEntity(owner, p, true, false), "Restore the expected parent");
+        CHECK(replay() && doc.undoDepth() == unsigned(redo) && doc.redoDepth() == unsigned(!redo),
+              "Repaired group lifetime transfers one entry");
+        owner = doc.findByGuid(group);
+        CHECK(doc.isAlive(owner) == insert && (!insert || doc.parentOf(owner) == p) &&
+              (!child || doc.parentOf(a) == (insert ? owner : p)) &&
+              (!next.isValid() || doc.isAlive(doc.findByGuid(next)) == insert), "Restore the intended group and hierarchy");
+        if (kind == "mixed") CHECK(doc.localFrames()[doc.toDense(other)].millimetres().translationVec().x == (redo ? 42.25 : 0.0),
+                                   "Position transfers with the repaired lifetime");
+    }
     // The missing entity is a deliberate out-of-journal change. A stale
     // reference at the end of a wrap must block even its first insertion.
     for (int mode : {0, 1, 2}) for (bool missing : {false, true}) {

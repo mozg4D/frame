@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-q4/2EDskzUujDbi5uJk7wdCX7IcdjpVWWY2ToJgaumI=">
-<meta name="frame-version" content="2026 24 dec 15:57">
+<meta name="frame-wasm" content="sha256-WAtZKwn8y7JLMik2MLdBeSAinesGXpQA/fD6c6f4zmI=">
+<meta name="frame-version" content="2026 24 dec 16:21">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -17220,10 +17220,15 @@ function checkpoint(before) {
     }
   }
   if (edits) old.parentEdits = edits;
-  if (edits || old.preserveCameraFrames?.length || timeline?.restoreFrame || timeline?.restoreTotal)
+  if (arguments[1]?.groupEdits) old.groupEdits = arguments[1].groupEdits;
+  if (edits || old.groupEdits || old.preserveCameraFrames?.length || timeline?.restoreFrame || timeline?.restoreTotal)
     before = FrameHash.snapshot(old);
   undoStack.push(before);
-  if (old.parentEdits) frameParentSnapshots.add(before);
+  if (old.parentEdits || old.groupEdits) frameHierarchySnapshots.add(before);
+  // A full metadata snapshot in a batch carries payloads for the same
+  // objects. It has no authority to insert or remove a missing owner.
+  if (window.frameAtomicPending?.() && old.nodes?.length === nodes.length &&
+      old.nodes.every((n,i)=>n.nativeHash===nodes[i].nativeHash)) frameStableRows.add(before);
   if (removedCards) frameTextureRemovalHistory.set(before, removedCards);
   frameUIUndoSequence.push(window.frameEngine?.noteUIUndo?.() || 0);
   if (undoStack.length > frameHistoryBudget.steps && !window.frameAtomicPending?.()) {
@@ -17246,7 +17251,7 @@ function commit(action, refresh = true) {
   frameUITransaction++;
   try {
     action();
-    checkpoint(before);
+    checkpoint(before,arguments[2]);
     if (refresh) render();
   } catch (error) {
     FrameAuthorData.changed();
@@ -17334,8 +17339,8 @@ window.frameAtomicGroups=frameAtomicGroups;
 window.frameAtomicPending=()=>frameAtomicHistory;
 window.frameHistoryGroup=seq=>seq?frameAtomicGroups.get(seq)||0:0;
 window.frameSwapUIRedo=next=>{const saved={stack:redoStack,seq:frameUIRedoSequence};redoStack=next?next.stack:[];frameUIRedoSequence=next?next.seq:[];return saved;};
-const frameTextureRemovalHistory=new WeakMap();
-const frameParentSnapshots=new WeakSet();
+const frameTextureRemovalHistory=new WeakMap(),frameStableRows=new WeakSet();
+const frameHierarchySnapshots=new WeakSet();
 window.frameClearUIRedo=()=>{redoStack=[];frameUIRedoSequence=[];};
 window.frameHistorySequence=back=>(back?frameUIUndoSequence:frameUIRedoSequence).at(-1)||0;
 async function frameUndoUI(back) {
@@ -17347,7 +17352,7 @@ async function frameUndoUI(back) {
   const writes = arguments[1]?.get(target) ?? window.frameEngine?.prepareHistoryWrite?.(state, back);
   if (state.parentOnly) {
     const reverse = window.frameEngine.exchangeParentEdit(state, writes);
-    frameParentSnapshots.add(reverse);
+    frameHierarchySnapshots.add(reverse);
     from.pop();
     to.push(reverse);
     b.push(a.pop() || 0);
@@ -17358,13 +17363,14 @@ async function frameUndoUI(back) {
   const rawOpposite = state.nativeComponents && window.frameEngine?.snapshotComponents ?
     await window.frameEngine.snapshotComponents() : snapshot(),
     removal = frameTextureRemovalHistory.get(target),
-    needsPatch = !!(state.parentEdits || state.preserveCameraFrames?.length || state.timeline?.restoreFrame ||
+    needsPatch = !!(state.parentEdits || state.groupEdits || state.preserveCameraFrames?.length || state.timeline?.restoreFrame ||
       state.timeline?.restoreTotal);
   let opposite = null, reverse = rawOpposite;
   if (needsPatch || removal) {
     opposite = FrameHash.openSnapshot(rawOpposite);
     if (needsPatch) {
       if (state.parentEdits) opposite.parentEdits = state.parentEdits;
+      if (state.groupEdits) opposite.groupEdits = state.groupEdits;
       opposite.preserveCameraFrames = state.preserveCameraFrames;
       if (state.timeline?.restoreFrame) opposite.timeline.restoreFrame = true;
       if (state.timeline?.restoreTotal) opposite.timeline.restoreTotal = true;
@@ -17373,7 +17379,8 @@ async function frameUndoUI(back) {
   }
   from.pop();
   to.push(reverse);
-  if (state.parentEdits) frameParentSnapshots.add(reverse);
+  if (state.parentEdits || state.groupEdits) frameHierarchySnapshots.add(reverse);
+  if (frameStableRows.has(target)) frameStableRows.add(reverse);
   b.push(a.pop() || 0);
   let next = target;
   if (state.timeline) {
@@ -17455,8 +17462,9 @@ function add(type){
   frameObjectSelectionAction();selectionArea='objects';numericSession?.input.blur();numericSession?.finish(true);
   if($('frame-engine-canvas').dataset.elementMode!=='object')window.frameEngine?.setViewerMode('element','object');
   const lightPlacement=type==='infinite'?window.frameEngine?.infinitePlacement?.():null;
+  const journal={};
   commit(() => {
-      const source = node(treeOrder().find(id => selected.has(id)) || focusId), n = createOwner(type);
+      const source = node(treeOrder().find(id => selected.has(id)) || focusId), n = createOwner(type,null,undefined,journal);
       if (isSplineObject(n)) window.frameEngine?.initializeSplineCreation(n);
       if (type === 'instance' && source) {
         n.name = source.name;
@@ -17467,7 +17475,7 @@ function add(type){
       focusId = anchorId = n.id;
       selectedTag = null;
       selectedTags.clear();
-    });
+    },true,journal);
   if(type==='infinite'&&lightPlacement&&focusId){const n=node(focusId);if(n)window.frameEngine?.initializeLight?.(n.nativeHash,lightPlacement);}
   frameSelectEngineObjects(false);activateTab('tabAttributes');$('obScroll').scrollTop=0;
 }
@@ -19090,14 +19098,72 @@ function groupSelection(){
 }
 // The portable writer specifies row placement, ownership and selection. Keep
 // actual UI records, pose synchronization and binary history on the host.
+// One direction for the whole operation. A wrap creates one group, a
+// promotion can remove several disjoint groups. Keep only the GUID pairs
+// alongside the existing binary payload.
+function frameGroupJournal(writes){
+  const create=writes[0].node===undefined;
+  const roots=create?[writes[0]]:writes.filter(w=>w.node===w.anchor);
+  if(!roots.length||roots.length>Math.floor(0xffffffff/56))throw RangeError('Invalid group journal');
+  const records=new Uint8Array(32*roots.length);
+  for(let i=0;i<roots.length;i++){
+    const w=roots[i],owner=create?(w.hash=FrameHash.newId()):w.node.nativeHash;
+    const parent=create?w.parent:node(w.node.parent);
+    records.set(FrameHash.idBytes(owner),32*i);
+    if(parent)records.set(FrameHash.idBytes(parent.nativeHash),32*i+16);
+  }
+  const edit={create,records};
+  frameProjectGroups(edit,false);
+  return edit;
+}
+function frameProjectGroups(edit,back,links,restored){
+  const conflict=()=>{throw Object.assign(Error('Group history no longer matches this document'),{code:'HISTORY_CONFLICT'});};
+  const {records}=edit,count=records.length/32,insert=edit.create!==back,zero='0'.repeat(32);
+  const slots=new Uint8Array(24*count),owners=[];
+  // Avoid repeated searches for missing GUIDs during a multi-row restore.
+  const index=count>1?new Map(nodes.map(n=>[n.nativeHash,n])):null;
+  const lookup=h=>index?index.get(h):frameNodeByHash(h);
+  for(let i=0;i<count;i++){
+    const hash=FrameHash.hex(records.subarray(i*32,i*32+16));
+    const parent=FrameHash.hex(records.subarray(i*32+16,i*32+32));
+    owners.push(hash);
+    let current;
+    if(links?.has(hash))current=links.get(hash);
+    else{
+      const n=lookup(hash);
+      if(n){
+        if(n.type!=='group')conflict();
+        current=n.parent==null?null:node(n.parent)?.nativeHash;
+        if(current===undefined)conflict();
+      }
+    }
+    if(current)slots.set(FrameHash.idBytes(current),24*i);
+    slots[24*i+16]=current!==undefined;
+    slots[24*i+20]=parent===zero||(links?.has(parent)?links.get(parent)!==undefined:!!lookup(parent));
+  }
+  const output=globalThis.frameWasm.writeGroupRows(records,slots,insert);
+  if(!output)conflict();
+  const next=new Map(),target=restored&&new Map(restored.map(n=>[n.nativeHash,n]));
+  for(let i=0;i<count;i++){
+    const hash=owners[i],parent=FrameHash.hex(output.subarray(i*24,i*24+16));
+    const link=output[i*24+16]?(parent===zero?null:parent):undefined;
+    if(next.has(hash))conflict();
+    if(target){
+      const row=target.get(hash);
+      if(link===undefined?row:!row||row.type!=='group'||row.parent!==(link===null?null:target.get(link)?.id))conflict();
+    }
+    next.set(hash,link);
+  }
+  return next;
+}
 function applyHierarchy(writes,name) {
   const removed=new Set(),replace=new Map(),selection=[];
   let group;
   for(const {node:n,parent,anchor,local,hash} of writes){
     if(n===undefined){
       group=create('group',parent?.id??null,name);
+      group.nativeHash=hash;
       if(anchor){
-        group.nativeHash=hash;
         group.creationFrame=local;
         nodes.shift();
         nodes.splice(nodes.indexOf(anchor),0,group);
@@ -19128,10 +19194,11 @@ function applyHierarchy(writes,name) {
   selectedTags.clear();
   return selection;
 }
-function createOwner(type,parent=null,name){
+function createOwner(type,parent,name,journal){
   if(type!=='group')return create(type,parent,name);
   const writes=globalThis.frameWasm.editHierarchy(3,parent==null?[]:[parent],frameLookupNode);
   if(!writes)throw Error('Invalid group parent');
+  journal.groupEdits=frameGroupJournal(writes);
   return applyHierarchy(writes,name)[0];
 }
 function commitHierarchy(op,ids){
@@ -38267,6 +38334,20 @@ const FrameWasmCore=(()=>{
         if(!primary)return null;
         slots.set(new Uint32Array(mem.buffer,output,count));
         return {slots,primary:count?primary-1:null};
+      }finally{ex.frame_wasm_free(ptr);}
+    },
+    writeGroupRows(records,slots,insert){
+      requireReady();
+      const count=records.byteLength/32,bytes=count*56;
+      if(!count||!Number.isInteger(count)||bytes>0xffffffff||slots.byteLength!==count*24)throw RangeError('Invalid group journal');
+      const ptr=ex.frame_wasm_alloc(bytes)>>>0;
+      if(!ptr)throw Error('Frame WASM OOM');
+      try{
+        const dst=ptr+records.byteLength;
+        new Uint8Array(mem.buffer,ptr,records.byteLength).set(records);
+        new Uint8Array(mem.buffer,dst,slots.byteLength).set(slots);
+        if(!ex.frame_wasm_write_group_rows_v1(ptr,count,insert?1:0))return null;
+        return new Uint8Array(mem.buffer,dst,slots.byteLength).slice();
       }finally{ex.frame_wasm_free(ptr);}
     },
     writeParents(edits,live,inverse){
@@ -63430,9 +63511,10 @@ state.pending = false; }
       return {members,primary:list[write.primary]?.id??null};
     }
     function prepareHistoryWrite(state,back,links,projection=nodes){
+      const groups=state.groupEdits&&frameProjectGroups(state.groupEdits,back,links,state.nodes);
       const selection=prepareSelectionWrite(state,projection);
       const parents=state.parentEdits&&prepareParentWrites(state.parentEdits,back,state.nodes,null,links);
-      return {parents,selection};
+      return {parents,selection,groups};
     }
     // Validate a whole atomic group before its first step. Carry only changed
     // links across records. A metadata snapshot cannot repair a stale link by
@@ -63441,7 +63523,7 @@ state.pending = false; }
       const stack=back?undoStack:redoStack,seq=back?frameUIUndoSequence:frameUIRedoSequence;
       let last=stack.length;
       for(let i=last-1;i>=0&&frameHistoryGroup(seq[i])===group;i--)
-        if(frameParentSnapshots.has(stack[i]))last=i;
+        if(frameHierarchySnapshots.has(stack[i]))last=i;
       // A single UI entry can follow a transform from the other journal.
       // Its dependencies must be admitted before that transform replays.
       if(last===stack.length)return null;
@@ -63449,14 +63531,24 @@ state.pending = false; }
       let current,projection=nodes;
       for(let i=stack.length-1;i>=last;i--){
         const state=FrameHash.openSnapshot(stack[i]);
-        if(state.parentEdits){
+        if(state.parentEdits||state.groupEdits){
           const writes=prepareHistoryWrite(state,back,links,projection);
           plan.set(stack[i],writes);
-          for(const [hash,row] of writes.parents)links.set(hash,row.parent);
+          if(writes.parents)for(const [hash,row] of writes.parents)links.set(hash,row.parent);
+          if(writes.groups)for(const [hash,parent] of writes.groups)links.set(hash,parent);
         }
-        if(i>last&&state.nodes){
+        if(i>last&&state.nodes&&!frameStableRows.has(stack[i])){
           projection=state.nodes;
-          current??=new Set(nodes.map(n=>n.nativeHash));
+          if(state.groupEdits){
+            if(current)for(const [hash,parent] of plan.get(stack[i]).groups){
+              if(parent===undefined)current.delete(hash);else current.add(hash);
+            }
+            continue;
+          }
+          if(!current){
+            current=new Set(nodes.map(n=>n.nativeHash));
+            for(const [hash,parent] of links)if(parent===undefined)current.delete(hash);else current.add(hash);
+          }
           const next=new Set(),ids=new Map();
           for(const n of state.nodes){next.add(n.nativeHash);ids.set(n.id,n.nativeHash);}
           for(const hash of current)if(!next.has(hash))links.set(hash,undefined);
@@ -63507,10 +63599,10 @@ state.pending = false; }
       }finally{frameUITransaction--;}
       return reverse;
     }
-    function commitParentChanges(changes,action,compact=false,pending){
+    function commitParentChanges(changes,action,compact=false,pending,groupEdits){
       const moved=changes.filter(c=>c.changed);
       if(!moved.length){
-        if(!compact)commit(action);
+        if(!compact)commit(action,true,{groupEdits});
         return;
       }
       const parentEdits=parentJournal(moved),writes=prepareParentWrites(parentEdits,false,null,pending);
@@ -63519,7 +63611,7 @@ state.pending = false; }
       try{
         action();
         publishParentWrites(writes);
-        checkpoint(before,compact?undefined:{parentEdits});
+        checkpoint(before,compact?undefined:{parentEdits,groupEdits});
         render();
       }catch(error){
         FrameAuthorData.changed();
@@ -63529,12 +63621,13 @@ state.pending = false; }
     function commitHierarchyRows(op,ids,children){
       const writes=FrameWasmCore.editHierarchy(op,ids,frameLookupNode,children,hierarchyPose);
       if(!writes)return null;
-      const group=op===2?{nativeHash:writes[0].hash=FrameHash.newId()}:null;
+      const groupEdits=frameGroupJournal(writes);
+      const group=op===2?{nativeHash:writes[0].hash}:null;
       const changes=[];
       for(const {node:owner,parent,anchor,local} of writes)if(owner&&owner!==anchor)
         changes.push({changed:true,owner,before:node(owner.parent),after:parent===undefined?group:parent,local});
       let result;
-      commitParentChanges(changes,()=>{result=applyHierarchy(writes);},false,group?.nativeHash);
+      commitParentChanges(changes,()=>{result=applyHierarchy(writes);},false,group?.nativeHash,groupEdits);
       return result;
     }
     function commitBrowserMove(roots,action){
@@ -73235,9 +73328,10 @@ return splinePipelinePromise;
           fail('INVALID_ARGUMENT', 'Object reference does not exist');
         setViewerMode('element', 'object');
         const instanceSource = a.type === 'instance' ? objectReference(a.params?.object) : null;
+        const journal={};
         let n;
         commit(() => {
-            n = createOwner(a.type, parent?.id || null, a.name ?? definitions[a.type][0]);
+            n = createOwner(a.type, parent?.id || null, a.name ?? definitions[a.type][0],journal);
             n.params = { ...n.params, ...FramePlugins.parameterPatch(n, a.params || {}) };
             n.name = a.name ?? (hardwareName(n) || n.name);
             if (instanceSource) {
@@ -73257,7 +73351,7 @@ return splinePipelinePromise;
             focusId = anchorId = n.id;
             selectedTag = null;
             selectedTags.clear();
-          });
+          },true,journal);
         await settle();
         if (placement) initializeLight(n.nativeHash, placement);
         await choose([n]);

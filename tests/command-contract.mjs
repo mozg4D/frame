@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import {documentHierarchy,parentAssignment,absolutePosition,objectSelection,groupInspection,groupReplies,hierarchyReplay,
   historyFifo,hierarchyPrecision,historyReplies,positionRedo,emptySelectionScope,parentReplayAdmission,
-  parentHistoryBytes,parentTransaction,selectionAdmission} from './document-hierarchy.mjs';
+  parentHistoryBytes,parentTransaction,selectionAdmission,lifetimeAdmission,groupLifetime,groupHistoryBytes} from './document-hierarchy.mjs';
 import {launch,ready} from '../tools/browser.mjs';
 import {connectNativeBridge,repoRoot,option} from './native-test-harness.mjs';
 import {resolve} from 'node:path';
@@ -315,6 +315,10 @@ try {
   assert.equal(await parentAssignment('EXE',desktop.call,rawDesktop),parentStates);
   const staleParents=await parentReplayAdmission(page);
   const staleSelections=await selectionAdmission(page);
+  const staleGroups=await lifetimeAdmission(page);
+  const lifetimeStates=await groupLifetime('PWA',web,rawWeb);
+  assert.equal(await groupLifetime('EXE',desktop.call,rawDesktop),lifetimeStates);
+  const groupBytes={pwa:await groupHistoryBytes('PWA',web),native:await groupHistoryBytes('EXE',desktop.call)};
   const atomicParents=await parentTransaction('PWA',web,rawWeb);
   assert.equal(await parentTransaction('EXE',desktop.call,rawDesktop),atomicParents);
   const parentBytes={pwa:await parentHistoryBytes('PWA',web),native:await parentHistoryBytes('EXE',desktop.call)};
@@ -350,7 +354,7 @@ try {
   await mkdir(dir,{recursive:true});
   const exe=createHash('sha256').update(await readFile(executable)).digest('hex');
   await writeFile(resolve(dir,'command-contract.json'),JSON.stringify({coreSourceId,exe,adapter,dx12,
-    descriptors,documentStates,parentStates,parentBytes,staleParents,staleSelections,atomicParents,positionStates,selectionStates,inspectionStates,groupReplyStates,replayStates,replyStates,precisionStates,positionRedoStates,scopeStates,fifo,browserMenu:true,gesture:true,browser,native},null,2)+'\n');
+    descriptors,documentStates,parentStates,parentBytes,staleParents,staleSelections,staleGroups,lifetimeStates,groupBytes,atomicParents,positionStates,selectionStates,inspectionStates,groupReplyStates,replayStates,replyStates,precisionStates,positionRedoStates,scopeStates,fifo,browserMenu:true,gesture:true,browser,native},null,2)+'\n');
   console.log('PASS command contract',coreSourceId);
 } finally {
   await desktop?.close();
