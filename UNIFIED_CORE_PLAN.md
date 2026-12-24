@@ -1,6 +1,6 @@
 # Frame unified core plan
 
-**U2.3 in progress. Hold broad manual acceptance.** The [replay checks and cross-save baseline](native/WEB_SYNC.md#u22-replay-order) found that the EXE changes the flat owner list in HASH after wrapping two children. Preserve the list and prove the subsequent edits on both hosts. The first release candidate for user review must pass [the acceptance checklist](#manual-acceptance). Keep completed evidence in the sync log. This file is the single active migration backlog for both editors.
+**U2.3 in progress. Hold broad manual acceptance.** Both editors now [preserve the flat owner list and subsequent edits](native/WEB_SYNC.md#u23-hash-interchange) in the small document. Consolidate the remaining HASH writer and verify the streamed output. The first release candidate for user review must pass [the acceptance checklist](#manual-acceptance). Keep completed evidence in the sync log. This file is the single active migration backlog for both editors.
 
 **Goal.** A user can validate a project in the PWA and trust the same modeling operations in the Windows editor. An edit from the Browser, a viewport, a numeric field, a script, a plugin or AI must reach the same operation. Working PWA behavior is the starting reference. Preserve the UI. When either implementation violates an invariant, write the intended behavior and a failing test before porting it. Protect existing documents and precision.
 
@@ -95,7 +95,7 @@ For the U1 inventory, store one row per behavior and input route with the follow
 | Current owners | The [command service](native/src/editor/command_service.cpp) admits the request. Browser `commitHierarchy` via WASM and native `SceneStore::applyHierarchy` call [`frame::editor::editHierarchy`](native/src/editor/ungroup.cpp). Hosts apply writes and retain separate journals. |
 | Required outcome | A parent chosen by hash is removed. Unrelated selection cannot redirect the edit. Preserve child world frames and restore the hierarchy with one Undo. |
 | Proof to attach | [Shared planner, commits, effects and negative controls](native/evidence/U1.3.json) cover API and atomic batches. [U2.1](native/evidence/U2.1.json) covers the public envelopes, Browser menu and native command dispatch. [U2.2 progress](native/evidence/U2.2a.json) covers ordered rows, group edits and routed `frame_call`. [U2.2 input](native/evidence/U2.2b.json) covers both menu paths, direct input, shortcuts and transaction probes on an isolated desktop. Physical input, the remaining document writers and cross-save replay remain open. |
-| Disposition | Pending U2.3. The [last replay run](native/evidence/U2.2v.json) covers the small document. Close the route only after the interchange checks pass. |
+| Disposition | Pending U2.3. The [interchange run](native/evidence/U2.3a.json) covers the small document. Close the route after both editors use a single writer for this scope. |
 
 ### U2. Prove the entire route on a small document
 
@@ -127,7 +127,9 @@ For the U1 inventory, store one row per behavior and input route with the follow
   - [x] Determine the chronological transaction and its replay order once in portable code. Use that order for admission and application. Exercise both directions, temporary owners, rollback and empty branches. [Measured pair](native/evidence/U2.2v.json).
   - [x] Consolidate group payload, order and remaining history writes for the small document. The [trace](native/evidence/U2.2v.json) covers parent, selection, group row, placement, payload and position through commit and inverse. Keep the browser stacks and native entry storage identified until U3.
 - [ ] **U2.3** Stream this document to HASH, reopen in both directions, edit again and compare stable IDs, parent order, local and world matrices, selection and history after each edit. Include the U0 cases and the 42.25 mm control. Demonstrate one writer with no permanent second scene. Review speed, size and cleanup before repeating the pattern.
-  - [ ] Preserve flat order Z, Group, B, A, P in the owner record, including when a parent follows its children. Exercise chunk reads and release, cross-open, promotion and history on each editor. [First divergence](native/WEB_SYNC.md#cross-save-baseline).
+  - [x] Preserve flat order Z, Group, B, A, P in the owner record, including when a parent follows its children. Exercise chunk reads and release, cross-open, promotion and history on each editor. [First divergence](native/WEB_SYNC.md#cross-save-baseline) · [Reproduction](tests/NATIVE_TESTING.md#small-document-hash-interchange-u23).
+  - [x] Retain exact UTF-8 names and group flags. Check compact camera records on desktop API export, subsequent layout and shading changes and reopening. [Results](native/evidence/U2.3a.json).
+  - [ ] Share the encoder for typed metadata and the group record decisions. Compare emitted bytes and memory bounds on both hosts. Keep file access and GPU data movement local.
 
 **Dependency rule.** Complete U0–U2 before broad changes. Expand the document in U3. U4–U9 can then proceed by feature dependencies. Move each feature's save records, API, diagnostics, UI and tests in the same step. Start U10 with the first operation and finish after all families. Reserve U11 for the complete candidate. Coordinate changes to shared dispatch, history and generated outputs through one integration branch at a time.
 
