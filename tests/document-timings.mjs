@@ -87,10 +87,10 @@ async function prepareNested(call,checkGroups){
   };
 }
 
-// Keep one group edit live. Replacing the selection before each direction
-// exercises the exchanged membership and focus. Time only the history call.
-// Record the older hosts' actual selections, even when the old contract differs.
-async function prepareHistory(call,verify){
+// Recreate the same hierarchy for each sample. The original f0c7990 web
+// editor doubles B's translation on the second Redo of one wrap. Time only
+// the two history calls. The correctness fixture exercises repeated replay.
+async function replayHistory(call,verify){
   await call('scene.new');
   const create=async name=>(await call('scene.create',{type:'group',name})).hash;
   const a=await create('A'),gap=await create('Gap'),b=await create('B');
@@ -102,46 +102,45 @@ async function prepareHistory(call,verify){
   const names=new Map([[a,'A'],[gap,'Gap'],[b,'B']]);
   const group=state.objects.find(o=>!names.has(o.hash)).hash;
   names.set(group,'Group');
+  assert.equal(state.objects.find(o=>o.hash===b).worldMatrix[12],42.25);
   const camera=digest(JSON.stringify(state.view.camera));
-  return async()=>{
-    const durations={},sizes={},fixture={camera};
-    for(const action of ['undo','redo']){
-      const undo=action==='undo';
-      if(undo)await select(a,gap);
-      else await select(gap,b);
-      const args={action},start=performance.now();
-      const result=await call('edit.history',args);
-      durations[action]=ms(performance.now()-start);
-      sizes[action]={request:bytes(['edit.history',args]),reply:bytes(result)};
-      const {objects,selection}=await call('scene.inspect',{});
-      const byId=new Map(objects.map(o=>[o.hash,o]));
-      assert.equal(objects.length,undo?3:4);
-      assert.equal(byId.has(group),!undo);
-      for(const id of [a,b,gap]){
-        const row=byId.get(id);
-        assert.equal(row.parent,undo||id===gap?null:group);
-        assert.equal(row.worldMatrix[12],id===b?42.25:0);
-      }
-      const focus=fixture[action]={
-        order:objects.map(o=>names.get(o.hash)),
-        selected:selection.objects.map(id=>names.get(id)),
-        primary:names.get(selection.primary)??null
-      };
-      if(verify){
-        assert.deepEqual(focus.order,undo?['B','Gap','A']:['Group','B','Gap','A']);
-        assert.deepEqual(focus.selected,undo?['B','Gap']:['Gap','A']);
-        assert.equal(focus.primary,undo?'Gap':'A');
-      }
+  const durations={},sizes={},fixture={camera};
+  for(const action of ['undo','redo']){
+    const undo=action==='undo';
+    if(undo)await select(a,gap);
+    else await select(gap,b);
+    const args={action},start=performance.now();
+    const result=await call('edit.history',args);
+    durations[action]=ms(performance.now()-start);
+    sizes[action]={request:bytes(['edit.history',args]),reply:bytes(result)};
+    const {objects,selection}=await call('scene.inspect',{});
+    const byId=new Map(objects.map(o=>[o.hash,o]));
+    assert.equal(objects.length,undo?3:4);
+    assert.equal(byId.has(group),!undo);
+    for(const id of [a,b,gap]){
+      const row=byId.get(id);
+      assert.equal(row.parent,undo||id===gap?null:group);
+      assert.equal(row.worldMatrix[12],id===b?42.25:0);
     }
-    return {durations,sizes,fixture};
-  };
+    const focus=fixture[action]={
+      order:objects.map(o=>names.get(o.hash)),
+      selected:selection.objects.map(id=>names.get(id)),
+      primary:names.get(selection.primary)??null
+    };
+    if(verify){
+      assert.deepEqual(focus.order,undo?['B','Gap','A']:['Group','B','Gap','A']);
+      assert.deepEqual(focus.selected,undo?['B','Gap']:['Gap','A']);
+      assert.equal(focus.primary,undo?'Gap':'A');
+    }
+  }
+  return {durations,sizes,fixture};
 }
 
 async function measure(build,backend,counters) {
   const host=await (backend==='web'?webHost:desktopHost)(build.dir);
   try {
     assert.equal((await host.call('diagnostics.frame')).coreSourceId,build.coreSourceId);
-    const run=history?await prepareHistory(host.call,build.label==='current'):
+    const run=history?()=>replayHistory(host.call,build.label==='current'):
       nested?await prepareNested(host.call,backend==='web'||build.label!=='original'):()=>replay(host.call);
     const {fixture,durations:coldMs}=await run();
     if(!nested && !history && build.label==='current'){
