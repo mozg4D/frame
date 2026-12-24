@@ -2,6 +2,45 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U2.2 Group creation history
+
+[Measured pair 496cd17](https://github.com/mozg4D/frame/commit/496cd1782af4f6c608b3341180e404ff2bf16312) · [Receipt and samples](evidence/U2.2o.json) · [Reproduction](../tests/NATIVE_TESTING.md#small-document-hierarchy-u22)
+
+After creating a group in U2.2n, folding another branch and undoing the creation reopened that branch. The browser restored all UI rows to remove one group. The [new test](../tests/document-hierarchy.mjs) failed both the live row identity check and the history size comparison. The desktop already stored a fixed amount for this edit.
+
+Both the Browser command and `scene.create` now use a binary group record in object mode. It holds the stable owner and parent, ordered selection, primary, tags and material focus. Only the reverse of removal also captures the group's own payload, including its local frame and pivot. Redo resolves the current parent handle and restores the group at the document front. Admission assigns temporary slots to rows added by earlier steps, sharing the base list. A non-object focus outside membership still requires the full UI fallback. Rendering and native record synchronization still traverse the scene.
+
+The retained bytes below are for a new group with empty prior selection. The Redo record in this paired run contains a four-byte UI handle. A separate test run with a three-byte handle took 419 bytes. The test accounts for that byte length only.
+
+| Existing groups | PWA U2.2n edit / Undo / Redo | PWA U2.2o | EXE both versions |
+| ---: | ---: | ---: | ---: |
+| 2 | 918 / 1078 / 918 | 214 / 420 / 214 | 7728 / 7744 / 7728 |
+| 34 | 6188 / 6348 / 6188 | 214 / 420 / 214 | 7728 / 7744 / 7728 |
+
+The browser kept the unrelated row and its folded state across four exchanges. Redo twice rejected an occupied UI handle before either history depth changed. After repair and a change of parent handle, the child retained the exact 0.25 mm local offset, 2^-42 shear and -13.5 mm pivot. A separate atomic batch created three descendants under P at 0.25 mm and moved their common root to 42.25 mm. Two Undo/Redo pairs and rollback of a failed batch with pending Redo preserved all links, IDs, selection and transforms. Traces on each host counted 13 insertions and nine removals including checks, and 15 actual selection publications. All belonged to their commands.
+
+### Group creation timings
+
+The [creation fixture](../tests/document-timings.mjs) times a child under a translated parent in a document with 34 existing groups. It checks the child and parent outside each timed call. The original desktop at `f0c7990` inserted a child with local X -42.25 mm and world X zero. Both paired builds require local zero and world X 42.25 mm after creation and Redo. The history control measures the earlier three-group wrap. Each cell shows median / p95 milliseconds for 160 warm round trips over two runs.
+
+| Operation | PWA U2.2n | PWA U2.2o | EXE U2.2n | EXE U2.2o |
+| --- | ---: | ---: | ---: | ---: |
+| Create child | 18.823 / 20.832 | 9.068 / 20.473 | 0.239 / 0.329 | 0.234 / 0.294 |
+| Undo creation | 7.547 / 8.851 | 5.883 / 7.031 | 0.194 / 0.251 | 0.191 / 0.224 |
+| Redo creation | 9.392 / 10.320 | 7.574 / 8.553 | 0.197 / 0.231 | 0.193 / 0.234 |
+| Undo wrap | 4.693 / 5.163 | 4.750 / 5.215 | 0.194 / 0.220 | 0.196 / 0.229 |
+| Redo wrap | 5.075 / 5.459 | 5.091 / 5.629 | 0.192 / 0.228 | 0.193 / 0.221 |
+
+Browser creation improved most at the median. Its worst call rose from 21.925 to 26.380 ms. The first run flagged two worst values, neither of which recurred. The timed fixture uses longer names than the scaling fixture, with 6469 / 6630 / 6469 retained bytes before this change and 214 / 420 / 214 after. The wrap control flagged three and two metrics, with none recurring.
+
+Both wider timing checks returned review status, with 38 and 33 paired observations against U2.2n. Thirteen repeated. The historical comparison against U2.2e flagged 32 and 22, with 15 in common. The control used two warmups and 30 repetitions per launch in previous, current, current, previous order. Three browser observations held across the two launches of each version. Implicit ungroup p95 moved from 15.087–15.097 to 15.100–15.283 ms. Atomic rollback p95 moved from 80.614–80.849 to 81.069–81.244 ms, with the worst call at 85.315 ms versus 81.075 ms. Median rollback times overlapped. Keep these tails under review. The thresholds are unchanged.
+
+The RTX 2080 Ti at DPR 1 passed the paired build, U0 controls, standalone editor and both Player exports. The release and trace Hub tests each covered 524 states per target. PortableUngroup and AtomicHistory passed 2540 native assertions. The CPU history and HASH checks, scene control, animation transaction, texture drag, WASM matrix, syntax, sync, budget self-test and inventory checks passed. The inventory maps 153 commands and 30 shared routes.
+
+The web change is in `historyRows`, `prepareHistoryWrite`, `groupSnapshot` and `exchangeHierarchyEdit`. Relative to U2.2n the raw and gzip-9 increases are 3023 / 814 bytes in the page, 782 / 814 in the EXE and 1084 / 822 in the standalone editor. Only the module overlay grew in the EXE. WASM is byte-identical. Since `f0c7990` the raw and gzip-9 increases are 49,919 / 14,439 bytes in the page, 292,020 / 155,407 in the EXE and 99,158 / 12,885 in WASM, which added 16 exports and 10,656 Brotli-11 bytes.
+
+**U2.2 remains open.** Wrapping two objects and promoting the children still retained 6685 and 6845 bytes respectively with 32 extra rows in this browser run. Test both row order and unchanged neighboring branches before replacing those records. Keep U2.3 and broad manual acceptance pending.
+
 ## U2.2 Group row lifetime
 
 [Measured pair 86d60b6](https://github.com/mozg4D/frame/commit/86d60b66340d831c1da712d116d294c1dc7f5775) · [Receipt and samples](evidence/U2.2n.json) · [Reproduction](../tests/NATIVE_TESTING.md#small-document-hierarchy-u22)
