@@ -2,6 +2,121 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U2.3 Ordered group files
+
+[Measured pair](https://github.com/mozg4D/frame/tree/5cf71fccc26fd7ba776f441cb3424af25af8675c) · [Evidence](evidence/U2.3h.json) · [Reproduction](../tests/NATIVE_TESTING.md#small-document-hash-interchange-u23) · [Interchange](../tests/document-hash.mjs)
+
+### One order for the group document
+
+All 14 files in the [previous comparison](evidence/U2.3g.json) changed when saved in the other editor. The addresses and values matched. On the wrapped document the first different byte was at offset 138. Changing the release test to inspect the physical order caught this difference on the previous build.
+
+[The C++ writer](src/io/hash_codec.hpp) emits the version, the authored owner IDs, optional display and rescale units, then the camera if present. For each owner it emits the present fields in the order type, name, parent, flags, local matrix and pivot. The [Windows encoder](src/io/hash_codec.cpp) binds payloads immediately. Both passes use the same [authored order](src/scene/scene_hierarchy.cpp). Increasing keys, including ties, and strictly decreasing keys use direct indices. A mixed order keeps one permutation of 32-bit indices. Ties keep their physical order.
+
+[WASM](wasm/wasm_core_io_api.cpp) runs the same functions at compile time for four header layouts and all 64 field masks. At first use the browser reads ten descriptors and the sequences in a single 570-byte call. The immutable descriptors have no reference to WASM memory. The browser binds existing data and the live camera, accepting the final owner list after file references are resolved. Filtering and separating metadata, images and GPU geometry now share one pass. No extra scene is retained.
+
+A CPU streaming fixture had replaced visibility synchronization with an empty function and supplied no version. It now provides both mandatory records out of order. Missing owners or a mistyped version abort before the first GPU read or output write. Blob and streamed output match across the 4 MiB write boundary. The [Player CPU fixture](../tests/html-player-cpu.mjs) also loads the normalization helper missed by [the previous CI run](https://github.com/mozg4D/frame/actions/runs/51679875136). It checks the world eye and pivot in a scene with nonzero center, pan and scale 0.5.
+
+### Complete file comparison
+
+Both hosts now write identical files for every step of the [order probe](evidence/U2.3h.json). Each host took the first turn once. Each destination reopened the source and saved it again. This comparison holds the document's object IDs fixed. Two independently created scenes have different IDs.
+
+| Source state | File bytes in either direction |
+| --- | ---: |
+| Four groups | 542 |
+| Move parent to 42.25 mm | 1,030 |
+| Reparent and wrap | 1,310 |
+| Promote children | 912 |
+| Undo | 1,310 |
+| Redo | 912 |
+| Long name and flag changes | 965 |
+
+The [release comparison](../tests/document-hash.mjs) reads the physical offsets to detect duplicate records, gaps or trailing bytes. It checks full file bytes on each cross-save of the wrapped scene, the seven-name fixture, six matrix and pivot states per host and all eight flag combinations after Ungroup and Undo. Four more inputs reverse the record sequence and put the units first. The three non-default pairs each saved 281 bytes on both editors. An explicit default pair returned to the original 253-byte file. The 131-byte transfer chunks, 13 subsequent states in each direction, exact transfer IDs and release checks remain in place.
+
+### Memory during Windows export
+
+Keeping the permutation through the last owner raised the first build's peak by 400,051 bytes on a mixed 100,003-group document. This is 4 bytes per slot and 39 bytes requested for large-vector alignment by this MSVC build. An isolated trial showed that reserving space for the known fields removed a much larger cost, the overlap between the old and new output buffers during growth.
+
+The shipped encoder counts the fixed group fields in physical order with the same field masks and writer. It reserves space after the variable-length header. It leaves incremental growth in place for other object families and when a name reaches the 128-byte compression threshold with compression enabled. The count uses no record list.
+
+These are peak live requested bytes during one export of 100,003 groups, excluding the scene and the allocator's own bookkeeping. The measurement covers ordinary C++ allocations on the exporting thread. The first build used the ordered writer without reserving output. Each pair of allocation runs agreed exactly.
+
+| Order | Encoding | U2.3g | First ordered build | U2.3h | Allocations in U2.3h | File bytes |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Increasing | Compressed | 27,892,281 | 27,892,281 | 14,079,353 | 22 | 13,643,344 |
+| Decreasing | Compressed | 27,806,531 | 27,806,531 | 14,077,886 | 22 | 13,643,215 |
+| Mixed | Compressed | 23,397,726 | 23,797,777 | 14,668,176 | 23 | 13,719,681 |
+| Increasing | Raw | 30,377,666 | 30,377,666 | 16,549,029 | 15 | 14,948,231 |
+| Decreasing | Raw | 30,377,666 | 30,377,666 | 16,549,029 | 15 | 14,948,231 |
+| Mixed | Raw | 30,377,666 | 30,777,717 | 16,949,080 | 16 | 14,948,231 |
+
+The six increasing-order files with 5, 4,096 or 100,003 groups retained their exact SHA-256 digests, including when an unused runtime default was present. For the eight decreasing and mixed cases an independent reader matched all encoded records at their new positions, checked the owner list and found no file growth. Each large file had 295,380 records. In all 14 cases the final capacity equaled the file length on this toolchain.
+
+### Large document costs
+
+Median CPU export time for 100,003 groups in milliseconds. Increasing order used 14 samples per build. The other orders used 12 each in two rounds with opposite launch order. Each launch also repeated the allocation check and verified the file digest.
+
+| Order | U2.3g raw | U2.3h raw | U2.3g compressed | U2.3h compressed |
+| --- | ---: | ---: | ---: | ---: |
+| Increasing | 70.70 | 66.47 | 80.04 | 76.33 |
+| Decreasing | 66.30 | 64.46 | 77.76 | 76.27 |
+| Mixed | 71.70 | 78.29 | 82.73 | 91.35 |
+
+The mixed case sets each key to the physical slot multiplied by 37 modulo the group count. U2.3g sorted the list of IDs but visited payloads in storage order. With the new order, the writer checks frame presence in physical order to reserve the file, then reads frames again in authored order. The mixed regression persisted on large files, including raw output. The 4,096-group mixed control improved from 3.67 to 3.39 ms compressed. Investigate reuse of the fields already determined for reservation and the cost of scattered reads before extending the writer.
+
+On the browser side, two extended trials each alternated the same 8,193 groups between versions 101 times. Installing the 36,528 metadata records took 27.06 and 28.39 ms median before, 28.59 and 29.07 ms after. Five groups took 6.04 and 5.61 microseconds before, 6.37 and 6.50 after. The larger case crossed the field interface three times, including the final single owner. An isolated 31-sample trial traversed the same frozen column descriptors by index. Its 8,193-group median fell from 29.54 to 27.73 ms. The five-group case rose from 7.07 to 7.29 microseconds. Repeat this experiment on the longer series before choosing an iteration method.
+
+### Browser export and cleanup
+
+Three browser exports of 4,096 groups each produced 550,182 bytes and 12,100 records with one field batch per export. WASM memory stayed at 16 MiB. Sampled V8 heap use rose by 6,450,740 to 8,233,672 bytes. After release and forced collection the differences were 7,200 to 67,840 bytes. The samples cover JS allocations at observed points. The actual peak between samples, GPU memory and the native Blob store are outside this measurement.
+
+All six successful exports including the five-group controls released the transfer and revoked the URL. A forced late failure also revoked its only URL. The four altered IDs in each host failed both read and release. In every case the original handle kept working until released.
+
+### Latency review
+
+Two rounds of [document timings](../tests/document-timings.mjs) alternated the original, accepted and new builds on the same machine. The table pools 160 warm samples per operation and build. Times are in milliseconds. The [report](evidence/U2.3h.json) retains the separate launches, raw samples, process counters, memory observations, response sizes, checks on camera and owner order, and all review signals.
+
+| Operation | f0c7990 median | U2.3g median | U2.3h median | U2.3g p95 | U2.3h p95 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Browser export | 6.266 | 2.367 | 2.346 | 4.008 | 3.318 |
+| Browser transfer read | 1.144 | 1.052 | 1.056 | 2.060 | 1.460 |
+| Browser open | 42.505 | 30.171 | 30.075 | 46.271 | 45.859 |
+| Browser Undo | 4.011 | 4.083 | 4.098 | 4.711 | 4.841 |
+| Browser Redo | 4.165 | 4.209 | 4.251 | 4.664 | 4.891 |
+| EXE export | 0.1104 | 0.0770 | 0.0761 | 0.1093 | 0.1384 |
+| EXE transfer read | 0.1019 | 0.0723 | 0.0714 | 0.0987 | 0.1125 |
+| EXE open | 0.2404 | 0.2151 | 0.2238 | 0.3105 | 0.3668 |
+| EXE Undo | 0.2157 | 0.1915 | 0.2008 | 0.2331 | 0.3099 |
+| EXE Redo | 0.2097 | 0.1884 | 0.1944 | 0.2260 | 0.2870 |
+
+The HASH comparisons requested review on five and nine metrics. Five repeated. Both history runs also requested review, with seven and six signals. Four repeated. Additional trials reversed the launch order and then isolated the operations.
+
+- With 200 exports of an unchanged scene per launch, EXE p95 fell from 0.125–0.141 to 0.104–0.116 ms. Browser p95 fell from 2.68–3.14 to 2.47–2.52 ms. Every saved file equaled the first file of its launch.
+- Repeated reads of the retained file gave overlapping median and p95 ranges on each host. A separate 768-byte EXE read also produced overlapping medians. All 1,310 bytes and the seven response keys were checked on the complete reads.
+- The reverse-order browser open medians separated by at least 1.58 ms. Reopening a fixed file 200 times per launch gave 33.30–33.32 ms across both builds. The same EXE test gave overlapping medians and a p95 increase from 0.205–0.211 to 0.224–0.239 ms. A second EXE-only series reversed launch order. The new p95 was 0.234–0.244 ms against 0.262–0.345 ms previously.
+- The EXE history test with 200 newly prepared edits per launch still signaled on Undo p95. In a separate control, 400 Undo and Redo cycles on the same document produced overlapping ranges. The corresponding 120-cycle browser control also passed without signals. Keep the separate warm histories and the scene replacement measurements for future comparison.
+
+For Ungroup, the two [budget comparisons](../tests/ungroup-budget.mjs) flagged 26 and 39 metrics against U2.3g. Seven repeated, covering selection, New, group creation and Undo. None separated both pairs of launches in the follow-up with 30 trials per scenario. In the first comparison of common selection, the browser medians differed by 0.047 ms. With 30 trials the new medians were 31.75 and 31.76 ms against 31.80 and 31.85 ms. The separate desktop atomic inspection control used 150 trials per launch and gave overlapping medians. Against f0c7990, 21 of the 34 and 41 signals repeated, including cube creation, history and validation delays. Keep the historical warnings. Both budget runs requested review and no limits changed.
+
+### Verification and linked size
+
+[Release pair](../tests/runtime-pair.mjs) on an RTX 2080 Ti at DPR 1 with hardware WebGPU and DX12. Checks included both standalone Player exports, editor packaging, the command contract and rejection of mismatched WASM. Both traced and release [Hub tests](../tests/document-hub.mjs) covered 558 states per host with Win32 messages on a private desktop at 96 DPI. Four CPU suites passed 3,128 assertions, including all four combinations of unit and camera presence with increasing, reversed, tied and interleaved owner keys. The [WASM tests](../tests/wasm-contract-matrix.mjs) passed 220 checks including all 68 layout rows and buffer bounds. Further checks covered 174 CPU and seven browser HASH cases, 93 Player CPU cases, 68 CPU and 47 browser camera cases, 28 view, 33 history, 36 authoring and seven inventory checks. The inventory matched the linked code and WASM with 153 commands per host and 43 shared routes.
+
+| Shipped artifact | Bytes | Change since U2.3g | Change in gzip 9 | Change since f0c7990 | Change in gzip 9 since f0c7990 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Hosted HTML | 4,147,528 | +1,807 | +627 | +74,284 | +21,575 |
+| Service worker | 6,106 | 0 | 0 | 0 | +1 |
+| WASM | 5,407,340 | +944 | +731 | +119,301 | +21,210 |
+| EXE | 23,678,239 | +4,371 | +2,612 | +367,735 | +195,735 |
+| Standalone editor | 8,878,824 | +1,812 | +1,258 | — | — |
+
+WASM has 233 exports, one more than U2.3g. With Brotli 11 it grew by 942 bytes to 1,348,909. The change covers the layout table and its checked copy. On Windows the aligned code section grew by 3,072 bytes. The first ordered build had used half that increase. The rest of the shipped delta came from the embedded resources. The x64 function table bounds the new authored order routine at 333 bytes. The export routine's own range shrank by 835 bytes, the slot wrapper shrank by 74 and the Browser move routine grew by 29. These ranges exclude the code emitted separately for their helpers and the padding between routines.
+
+### Scope of U2
+
+The plain group document now has a shared route from editing and replay to the ordered HASH records. The mixed-order performance follow-up remains open before U3. The adapters retain storage for the two histories, GPU resources, file destinations and platform input. Other owners, their extra records and broader view behavior remain in [the plan](../UNIFIED_CORE_PLAN.md#u3-document-editing-and-input). Physical Windows input, interactive WebView2 and broad manual acceptance remain open.
+
+The first [Target control for U3](evidence/U2.3h.json#targetBaseline) tested six cases per host. With a parent at 42.25 mm the PWA created its Target at local X 0 and world X 42.25. The EXE created it at local X −42.25 and world X 0. Redo and cross-open preserved those different choices. Both root cases agreed on the position. The EXE also emitted 155 bytes for an unused generated material and 11 extra bytes for the empty reference. Its Target payload followed the ordinary row fields, while the PWA put it first. Start U3 with creation under the requested parent and the Target record.
+
 ## U2.3 Live perspective and saved camera
 
 [Measured pair](https://github.com/mozg4D/frame/tree/61684fcd5a6c4ba04abeb7ef88a3d2d2a7cbc6fa) · [Evidence](evidence/U2.3g.json) · [Reproduction](../tests/NATIVE_TESTING.md#small-document-hash-interchange-u23) · [Interchange](../tests/document-hash.mjs)
