@@ -2,6 +2,48 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U2.2 Browser drop history
+
+[Measured pair 9577611](https://github.com/mozg4D/frame/commit/9577611e0cfe6e5dd3ca8a679b3f2377004f0f6c) · [Receipt and samples](evidence/U2.2q.json) · [Reproduction](../tests/NATIVE_TESTING.md#small-document-hierarchy-u22)
+
+In authored order B, C, Gap, A, the row C belongs to A. Dragging A before B produces C, A, B, Gap. Dragging it onto B produces B, C, A, Gap, with A at local X = -42.25 mm and world X = 0. Both Undo and Redo must keep an unrelated row and any fold change made on that row since the last command.
+
+U2.2p replaced the neighboring row and lost the fold on all 16 browser exchanges. With the GUID of Gap changed outside the journal, an order-only Undo also went through. The [new controls](../tests/document-input.mjs) require two rejections, a repaired retry and Redo. They also check that opening a folded destination remains reversible.
+
+The PWA uses the complete moving set from `editor::moveRows`. It records a displaced GUID and its following unchanged neighbor, the selection, the parent edits and a fold only if it opened the destination. A pure reorder has its own history entry. The same placement helpers handle promotion. This avoids rebuilding untouched Browser rows during replay. It still takes a walk over the flat list and a temporary list of row references. The shared core, command schema and desktop journal did not change.
+
+The table gives retained bytes after the drop, Undo and Redo. A second cycle repeated the same charges. Each document has Keep and Leaf in addition to the four test rows.
+
+| Drop | U2.2p PWA, 6 rows | U2.2p PWA, 38 rows | U2.2q PWA, either size | EXE, either size |
+| --- | ---: | ---: | ---: | ---: |
+| Before B | 1578 / 1578 / 1578 | 6822 / 6822 / 6822 | 241 / 241 / 241 | 7600 / 7600 / 7600 |
+| Onto B | 1838 / 1936 / 1838 | 7079 / 7177 / 7079 | 498 / 498 / 498 | 7600 / 7600 / 7600 |
+
+Both targets passed the new 24 states through the isolated Hub, including changing the live selection to Gap. Each private trace recorded four moves, six forward and four inverse parent writes and 16 selection exchanges, all within their commands. The 17 multi-row controls also covered a no-op with pending Redo.
+
+### Browser drop control timings
+
+The adjacent [timing fixtures](../tests/document-timings.mjs) exercise the group API and Undo / Redo of a wrap with interleaved rows. Each entry shows median / p95 in milliseconds, pooled over 160 warm calls per operation and target. These samples exclude pointer travel and frame presentation.
+
+| Operation | PWA U2.2p | PWA U2.2q | EXE U2.2p | EXE U2.2q |
+| --- | ---: | ---: | ---: | ---: |
+| First group | 18.791 / 19.610 | 18.690 / 19.514 | 0.251 / 0.389 | 0.265 / 0.489 |
+| Update | 3.425 / 4.015 | 3.313 / 3.953 | 0.082 / 0.110 | 0.086 / 0.153 |
+| Wrap | 13.350 / 14.130 | 13.388 / 14.383 | 0.089 / 0.131 | 0.096 / 0.201 |
+| Promote | 17.315 / 17.870 | 17.279 / 18.215 | 0.102 / 0.143 | 0.105 / 0.170 |
+| Undo wrap | 4.223 / 5.570 | 4.047 / 4.551 | 0.199 / 0.324 | 0.202 / 0.308 |
+| Redo wrap | 4.264 / 5.557 | 4.182 / 4.775 | 0.193 / 0.316 | 0.199 / 0.312 |
+
+The two response tests flagged three and eleven metrics. Two recurred, the desktop wrap median and the browser wrap maximum (16.336 → 17.829 ms pooled). The desktop code bytes were identical. The browser first group maximum also grew from 20.066 to 25.657 ms. No history signal recurred. Desktop Redo reached 0.597 ms against 0.462 ms.
+
+The wider timing comparisons returned review status with 12 and 16 paired observations against U2.2p and 32 and 43 historical observations against U2.2e. Three paired and 23 historical observations recurred. A 34.001 ms common ungroup in the browser did not recur in the second run. A 30-trial follow-up in previous / current / current / previous order did not reproduce increases in transform.set p95 or scene.select p95 in both pairs. The transform.set maximum remained higher in both launches (27.383 and 19.558 ms against 19.465 and 18.189 ms). A 60-trial control in reverse order gave median / p95 / maximum of 16.915 / 18.575 / 19.234 ms on U2.2p and 16.950 / 18.313 / 18.798 ms on U2.2q across 120 samples per revision. The higher maximum did not repeat. No threshold changed.
+
+The paired build passed the U0 pressure and rollback controls, standalone editor and both Player exports. The release and private Hub runs each covered 548 states per target. The link map and existing native test probes were reused with identical code and WASM. The updated web shell ran in all browser checks. PortableUngroup and AtomicHistory passed 2540 assertions. Checks include 212 WASM contracts with the exact moving subset, 720 CPU Scene Control checks, 168 HASH checks, syntax, sync, focused history, animation and texture controls, inventory and the budget self-test. Hardware was an RTX 2080 Ti at DPR 1 with WebGPU and DX12. The private desktop used Win32 messages.
+
+Relative to U2.2p, the raw / gzip-9 increases are 1227 / 322 bytes in the page, 0 / 1 in the service worker, 314 / 350 in the EXE and 428 / 337 in the standalone editor. Only the web exporter overlay grew in the EXE. WASM is identical. Since `f0c7990`, the raw / gzip-9 increases are 54,857 / 15,678 bytes in the page, 293,238 / 156,574 in the EXE and 99,158 / 12,885 in WASM with 16 additional exports and 10,656 extra Brotli-11 bytes.
+
+**U2.2 remains open.** This change covers plain group branches in object mode. A separate desktop fault test deleted the next untouched neighbor outside the journal before Undo or Redo of either drop. All four transfers went through. Restoring the same GUID at a new key also left the wrong order in three of four variants. Share those decisions before U2.3 and keep broad manual acceptance pending.
+
 ## U2.2 Group wrapping and promotion history
 
 [Measured pair 80809b7](https://github.com/mozg4D/frame/commit/80809b7e6c66a9a48a26483735b52bc84f1cdfe1) · [Receipt and samples](evidence/U2.2p.json) · [Reproduction](../tests/NATIVE_TESTING.md#small-document-hierarchy-u22)
