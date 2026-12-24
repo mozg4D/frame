@@ -451,7 +451,10 @@ batch. Check that the desktop command log retains status without copying
 the scene response.
 
 Use `node tests/document-timings.mjs --history` for repeated Undo and
-Redo with unrelated selections. Each launch groups A and B once. Select A
+Redo with unrelated selections. Each sample groups A and B in a fresh
+document. This keeps the 42.25 mm control meaningful on `f0c7990`. That
+browser reports 84.5 mm for B on a second Redo of the same group edit.
+The separate correctness test repeats replay on a single edit. Select A
 then Gap before Undo and Gap then B before Redo. Verify stable IDs,
 parents, world positions and the two focus states outside the timed calls.
 Record earlier builds' differing selections in `document-history.json`.
