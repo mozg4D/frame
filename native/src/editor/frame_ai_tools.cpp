@@ -83,16 +83,41 @@ void addLocalBox(InspectionRow& row, const Aabb3f& box, const Mat4d& world) {
 
 struct SceneInspection {
     std::vector<u32> order, index;
+    std::unordered_map<u32, u32> branch;
     std::vector<InspectionRow> rows;
 
+    u32 rank(u32 slot) const {
+        if (slot < index.size()) return index[slot];
+        const auto pos = branch.find(slot);
+        return pos == branch.end() ? kInvalidU32 : pos->second;
+    }
+
     bool read(const SceneStore& scene, const std::vector<CanonicalMesh>* meshes,
-              const ViewportCamera& camera, u32 height) {
-        order = scene.authoredSlots();
+              const ViewportCamera& camera, u32 height, std::span<const EntityId> replies = {},
+              bool freshGroup = false) {
         const auto& kinds = scene.kinds();
-        if (std::find(kinds.begin(), kinds.end(), EntityKind::Group) == kinds.end()) return true;
-        index.resize(order.size());
+        if (replies.empty()) {
+            order = scene.authoredSlots();
+            if (std::find(kinds.begin(), kinds.end(), EntityKind::Group) == kinds.end()) return true;
+            index.resize(order.size());
+            for (u32 i = 0; i < order.size(); ++i) index[order[i]] = i;
+        } else {
+            // Hierarchy commands return disjoint roots. Read their branches
+            // once, preserving authored sibling order and omitting ancestors.
+            const auto append = [&](u32 slot) {
+                if (branch.emplace(slot, static_cast<u32>(order.size())).second) order.push_back(slot);
+            };
+            for (auto id : replies) {
+                const u32 slot = scene.toDense(id);
+                if (kinds[slot] == EntityKind::Group) append(slot);
+            }
+            if (order.empty()) return true;
+            if (!freshGroup) {
+                for (size_t i = 0; i < order.size(); ++i)
+                    for (auto child : scene.childrenOf(scene.entityIds()[order[i]])) append(scene.toDense(child));
+            }
+        }
         rows.resize(order.size());
-        for (u32 i = 0; i < order.size(); ++i) index[order[i]] = i;
         auto includeMesh = [&](InspectionRow& row, u32 mi, const Mat4d& world) {
             if (meshes && mi < meshes->size() && !(*meshes)[mi].positions.empty())
                 addLocalBox(row, (*meshes)[mi].bounds, world);
@@ -100,10 +125,7 @@ struct SceneInspection {
         for (u32 i = 0; i < order.size(); ++i) {
             const u32 slot = order[i], parent = scene.parentSlots()[slot];
             auto& row = rows[i];
-            if (parent != kInvalidU32) {
-                if (parent >= index.size()) return false;
-                row.parent = index[parent];
-            }
+            if (parent != kInvalidU32) row.parent = rank(parent);
             row.kind = inspectionKind(kinds[slot]);
             const auto& world = scene.worldTransforms()[slot];
             if (row.kind == InspectionKind::Group) {
@@ -111,7 +133,7 @@ struct SceneInspection {
                 const auto mm = scene.worldFrames()[slot].millimetres().translationVec();
                 row.min = {mm.x, mm.y, mm.z};
                 row.max[0] = camera.worldPerPixelAt(p, height) * 1000.0;
-            } else if (parent != kInvalidU32) {
+            } else if (row.parent != kInvalidU32) {
                 includeMesh(row, scene.meshIndices()[slot], world);
                 if (!row.geometry) {
                     const auto* sd = scene.splineData(scene.entityIds()[slot]);
@@ -120,10 +142,12 @@ struct SceneInspection {
                 }
             }
         }
-        if (scene.hasActiveGenerators()) {
+        if (!freshGroup && scene.hasActiveGenerators()) {
             for (const auto& occ : scene.lastEvaluatedOccurrences()) {
                 if (!scene.isAlive(occ.ownerId)) continue;
-                auto& row = rows[index[scene.toDense(occ.ownerId)]];
+                const u32 i = rank(scene.toDense(occ.ownerId));
+                if (i == kInvalidU32) continue;
+                auto& row = rows[i];
                 if (row.parent != kInvalidU32) includeMesh(row, occ.meshIndex, occ.world);
             }
         }
@@ -137,7 +161,7 @@ std::string describeEntity(const SceneStore& scene, const std::vector<CanonicalM
     if (!eid.isValid() || !scene.isAlive(eid)) return "null";
     const u32 sl = scene.toDense(eid);
     const EntityKind k = scene.kinds()[sl];
-    const auto* group = inspection && k == EntityKind::Group ? &inspection->rows[inspection->index[sl]] : nullptr;
+    const auto* group = inspection && k == EntityKind::Group ? &inspection->rows[inspection->rank(sl)] : nullptr;
     const std::string hashHex = scene.guids()[sl].toHex();
     const u32 pSlot = scene.parentSlots()[sl];
     const u32 mi = scene.meshIndices()[sl];
@@ -640,6 +664,31 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                                       HostViewportAccessor viewport) {
     auto state = std::make_shared<FrameAiSessionState>();
     state->viewport = std::move(viewport);
+    bus.projectReply = [&scene, meshes, state](Operation op, CommandResult& result) {
+        const bool promoted = op == Operation::Ungroup;
+        if (!promoted) {
+            if (op != Operation::Create && op != Operation::Update && op != Operation::Group) return;
+            if (!scene.isAlive(result.affectedEntity) ||
+                scene.kinds()[scene.toDense(result.affectedEntity)] != EntityKind::Group) return;
+        }
+        const auto ids = promoted ? scene.selectionOrder() : std::span<const EntityId>(&result.affectedEntity, 1);
+        ViewportCamera cam = state->activeViewCam;
+        u32 vw = state->activeViewW, vh = state->activeViewH;
+        if (state->viewport.getActive) state->viewport.getActive(cam, vw, vh);
+        SceneInspection inspection;
+        if (!ids.empty() && !inspection.read(scene, meshes, cam, vh, ids, op == Operation::Create)) {
+            result = {false, "Invalid inspection hierarchy or bounds"};
+            return;
+        }
+        result.message = promoted ? R"({"objects":[)" : "";
+        for (size_t i = 0; i < ids.size(); ++i) {
+            if (i) result.message += ',';
+            const auto hash = scene.guids()[scene.toDense(ids[i])].toHex();
+            result.message += describeEntity(scene, meshes, ids[i], false, lookupMeshStorageHint(state.get(), hash), &inspection);
+        }
+        if (promoted) result.message += "]}";
+        result.projection = promoted ? ResultType::PromotedObjects : ResultType::GroupObject;
+    };
     state->collabObservedDocGen = scene.documentGeneration();
     if (meshes) scene.setSurfaceClonerMeshes(*meshes);
     if (plugins) {
@@ -1492,7 +1541,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     scene.evaluateHierarchy(jobs);
                 }
                 const EntityId eid = res.affectedEntity;
-                res.message = formatCanonicalEntityJson(scene, meshes, eid, false, nullptr);
+                if (!groupType) res.message = formatCanonicalEntityJson(scene, meshes, eid, false, nullptr);
             }
             return res;
         });

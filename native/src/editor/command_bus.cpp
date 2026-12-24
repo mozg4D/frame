@@ -156,7 +156,7 @@ bool CommandBus::validate(std::string_view name, const CommandArgs& args, std::s
     return true;
 }
 
-CommandResult CommandBus::dispatch(std::string_view name, const CommandArgs& args, uint32_t batchTicket) {
+CommandResult CommandBus::dispatch(std::string_view name, const CommandArgs& args, uint32_t batchTicket, Reply reply) {
     const auto operation = operationFor(name);
     const bool managed = operation && *operation != Operation::Batch;
     const bool direct = managed && !batchTicket;
@@ -199,7 +199,6 @@ CommandResult CommandBus::dispatch(std::string_view name, const CommandArgs& arg
         res = it->second.handler(normalized ? *normalized : args);
     }
 
-    if (direct) service.step(ticket, res.ok);
     if (commandSpec(name) && !res.ok && !res.code) res.code = "INVALID_ARGUMENT";
     if (log_.size() >= kMaxLogEntries) {
         log_.erase(log_.begin());
@@ -208,6 +207,8 @@ CommandResult CommandBus::dispatch(std::string_view name, const CommandArgs& arg
     // scene descriptions in the command log.
     log_.push_back(CommandLogEntry{nextSeq_++, std::string(name),
         res.ok && (operation == Operation::Inspect || operation == Operation::History) ? CommandResult{true, {}} : res});
+    if (reply == Reply::Api && res.ok && operation && projectReply) projectReply(*operation, res);
+    if (direct) service.step(ticket, res.ok);
     return res;
 }
 

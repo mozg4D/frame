@@ -6,7 +6,8 @@
 
 namespace frame::editor {
 
-// One transient row per object, in flat authoring order. All distances in mm.
+// One transient row per object. Siblings stay in authoring order even when
+// only the returned branches are projected. All distances in mm.
 // Shape denotes a FrameSpline input (including solids and generators).
 enum class InspectionKind : uint32_t { Other, Group, Shape, Instance };
 struct InspectionRow {

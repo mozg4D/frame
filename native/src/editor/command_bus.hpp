@@ -69,6 +69,7 @@ struct CommandResult {
     std::string message;
     EntityId    affectedEntity = EntityId::invalid();
     const char* code = nullptr;
+    std::optional<ResultType> projection = {};
 };
 
 struct CommandLogEntry {
@@ -88,7 +89,12 @@ public:
     const CommandSchema* schema(const std::string& name) const;
 
     bool validate(std::string_view name, const CommandArgs& args, std::string& outError) const;
-    CommandResult dispatch(std::string_view name, const CommandArgs& args = {}, uint32_t batchTicket = 0);
+    enum class Reply { Status, Api };
+    CommandResult dispatch(std::string_view name, const CommandArgs& args = {}, uint32_t batchTicket = 0,
+                           Reply reply = Reply::Status);
+    // API adapters may project committed objects while this ticket still owns
+    // the scene. Menu commands and the log keep only the handler's status.
+    std::function<void(Operation, CommandResult&)> projectReply;
     CommandService service;
     std::function<bool()> gestureActive;
     bool busy() const { return gestureActive && gestureActive(); }

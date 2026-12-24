@@ -10,7 +10,7 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {once} from 'node:events';
 import {ready} from '../tools/browser.mjs';
 import {repoRoot,option,decodeNativeEnvelope} from './native-test-harness.mjs';
-import {documentHierarchy,parentAssignment,absolutePosition,objectSelection,groupInspection,hierarchyReplay,
+import {documentHierarchy,parentAssignment,absolutePosition,objectSelection,groupInspection,groupReplies,hierarchyReplay,
   hierarchyPrecision,historyReplies,positionRedo,emptySelectionScope,parentTransaction} from './document-hierarchy.mjs';
 import {instrumentShell,documentBrowser} from './ungroup-trace-web.mjs';
 import {documentInput,browserInput,numericPositionRedo,multiRowDrop} from './document-input.mjs';
@@ -162,9 +162,9 @@ try{
     // Count actual C++ entries and successful CommandService steps. The
     // first counter detects moves outside an Update ticket.
     const counters=async()=>{
-      if(kind==='pwa')return page.evaluate(()=>Array.from({length:32},(_,i)=>window.testGestureCount(i)));
+      if(kind==='pwa')return page.evaluate(()=>Array.from({length:34},(_,i)=>window.testGestureCount(i)));
       const data=await readFile(tracePath,'utf8');
-      return Array.from({length:32},(_,i)=>data.split(String.fromCharCode(48+i)).length-1);
+      return Array.from({length:34},(_,i)=>data.split(String.fromCharCode(48+i)).length-1);
     };
     function parentWrites(label,delta,forward,inverse){
       const observed={forward:delta[25],inverse:delta[26],unowned:delta[27]};
@@ -221,13 +221,22 @@ try{
       (report.selectionTrace??={})[kind]=observed;
     }
     report.inspection[kind]=await groupInspection((trace?'Trace ':'Hub ')+kind,call);
-    const replayStart=trace?await counters():null;
+    const replyStart=trace?await counters():null;
     if(trace){
-      const delta=replayStart.map((n,i)=>n-inspectStart[i]);
+      const delta=replyStart.map((n,i)=>n-inspectStart[i]);
       const observed={projections:delta[13],steps:delta[14],unowned:delta[15]};
       console.log(kind,'inspection trace',observed);
       assert.deepEqual(observed,{projections:10,steps:10,unowned:0});
       (report.inspectionTrace??={})[kind]=observed;
+    }
+    (report.groupReplies??={})[kind]=await groupReplies((trace?'Trace ':'Hub ')+kind,call);
+    const replayStart=trace?await counters():null;
+    if(trace){
+      const delta=replayStart.map((n,i)=>n-replyStart[i]);
+      const observed={edits:delta[32],batch:delta[33],inspections:delta[13],steps:delta[14],unowned:delta[15]};
+      console.log(kind,'group reply trace',observed);
+      assert.deepEqual(observed,{edits:13,batch:1,inspections:16,steps:16,unowned:0});
+      (report.groupReplyTrace??={})[kind]=observed;
     }
     report.replay[kind]=await hierarchyReplay((trace?'Trace ':'Hub ')+kind,call);
     const precisionStart=trace?await counters():null;

@@ -224,11 +224,23 @@ def public_rows(scan, sources, registry):
         'Admit a keyboard Undo or Redo once. Release its ticket after replay. The hosts retain separate journals.',
         'U2.2', 'shared')
     add('scene.inspect', 'portable group description', locate(sources, 'editor/inspection.cpp', 'bool inspectGroups(') +
-        locate(sources, 'editor/frame_ai_tools.cpp', 'return inspectGroups(rows)', 'inspection.read(scene,') +
+        locate(sources, 'editor/frame_ai_tools.cpp', 'return inspectGroups(rows)', 'inspection.read(scene, meshes, cam, vh)') +
         locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_inspect_groups_v1(') +
         locate(sources, WEB, 'FrameWasmCore.inspectGroups(', 'function inspectSceneObjects('),
         'Report ordered direct inputs and world bounds. Exclude empty helpers from descendant geometry.',
         'U2.2', 'shared')
+    for name, web in [('scene.create', 'inspectSceneObjects([n],true)'),
+                      ('scene.update', 'inspectSceneObjects([n])'),
+                      ('scene.group', 'return inspectSceneObjects(out)[0]'),
+                      ('scene.ungroup', 'objects: inspectSceneObjects(out)')]:
+        add(name, 'portable group reply', locate(sources, 'editor/inspection.cpp', 'bool inspectGroups(') +
+            locate(sources, BRIDGE, 'CommandBus::Reply::Api') +
+            locate(sources, 'editor/command_bus.cpp', 'projectReply(*operation, res)') +
+            locate(sources, 'editor/frame_ai_tools.cpp', 'bus.projectReply =', 'inspection.read(scene, meshes, cam, vh, ids') +
+            locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_inspect_groups_v1(') +
+            locate(sources, WEB, 'FrameWasmCore.inspectGroups(', web),
+            'Project returned group branches in the owning command. Share ordered sources and bounds with inspection.',
+            'U2.2', 'shared')
     add('scene.select', 'portable object selection and focus', locate(sources, 'editor/ungroup.cpp', 'SelectionPlan orderSelection(') +
         locate(sources, 'scene/scene_hierarchy.cpp', 'editor::orderSelection(rows, toggle)') +
         locate(sources, 'editor/frame_ai_tools.cpp', 'scene.selectObjectRows(', 'formatObjectSelectionJson(', 'primaryHash(scene)') +
