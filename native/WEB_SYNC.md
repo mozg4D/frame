@@ -2,6 +2,72 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U2.3 Live perspective and saved camera
+
+[Measured pair](https://github.com/mozg4D/frame/tree/61684fcd5a6c4ba04abeb7ef88a3d2d2a7cbc6fa) · [Evidence](evidence/U2.3g.json) · [Reproduction](../tests/NATIVE_TESTING.md#small-document-hash-interchange-u23) · [Interchange](../tests/document-hash.mjs)
+
+### Which view was active
+
+On [U2.3f](evidence/U2.3f.json) a fresh Windows API export had no camera. When opening the browser file, Windows preserved the original bytes but aimed the eye at the orbit pivot. A forward point appeared 72.397 pixels to the right and 119.880 below center. With pan, the orbit pivot can lie anywhere in the picture. The authored yaw and pitch set the viewing direction.
+
+Both hosts now start from one [world-space camera](src/scene/viewport_camera.hpp). A preliminary native conversion through trigonometry differed by one Float64 step at the eye's X coordinate. The shared record specifies the exact PWA result for the empty 100 mm box. [Windows](src/scene/viewport_camera.cpp) keeps the world eye, independent pivot, angles, pan, zoom and depth until navigation changes them. Restoring a cancelled pan also restores the original record. The browser retains the original values while the normalized pose, roll, scene center and scale are unchanged.
+
+The desktop [command handler](src/editor/frame_ai_views.cpp) and browser now validate the same 12, 23 and 27 number layouts before applying view changes. Desktop `view.set` requires a numeric array of one of those lengths. The existing short legacy file reader is separate. [Inspection and export](src/io/hash_codec.cpp) take the main perspective even when another pane is active. Desktop inspection and `view.set` return the compact record with web shading indices and enough digits to preserve each Float64.
+
+Six cases cover New, path and Base64 import, pan, a pole, a reversed up vector and a change of angles alone. Each compared 12 exact numbers from inspection and save. Two forward probes at different depths and two offset probes measured the projected coordinates independently. The maximum difference across the 24 points was 4.72 × 10⁻⁸ of viewport height against a limit of 10⁻⁶. Both forward probes of the initial imported camera landed at the desktop viewport center. Each host rejected seven invalid records without changing the pane, layout or camera. The test sets single view explicitly because the previous case can leave the PWA in quad view after New.
+
+Both directions now transfer 22 matching encoded records in 1,310 bytes and 23 in 877 bytes after the name and flag edits. The desktop adds 122 bytes for its previously missing camera. The 12, 23 and 27 value camera cases retain their exact records through the Windows position edit and save. Native CPU checks also cover both poles, inverted pitches and a cancelled pan.
+
+### Timing controls
+
+Two rounds alternated [U2.3f](evidence/U2.3f.json), the candidate and the original build. Each entry below gives median and p95 milliseconds across 160 warm calls. Cold results, maxima, payload sizes, Windows counters and the original measurements are in the evidence. The previous desktop camera digest is valid only for the two archived executables that produced it. The current editors both have to match the browser digest. Inputs, effects, document order, process membership checks and regression thresholds remain in force.
+
+| Operation | U2.3f PWA | U2.3g PWA | U2.3f EXE | U2.3g EXE |
+| --- | ---: | ---: | ---: | ---: |
+| Export | 2.307 / 3.490 | 2.397 / 3.368 | 0.076 / 0.113 | 0.074 / 0.099 |
+| Read | 1.011 / 1.373 | 1.033 / 1.443 | 0.070 / 0.092 | 0.070 / 0.091 |
+| Open | 30.310 / 44.450 | 29.945 / 44.861 | 0.210 / 0.311 | 0.211 / 0.285 |
+| Undo | 4.037 / 4.642 | 4.018 / 4.569 | 0.202 / 0.351 | 0.204 / 0.281 |
+| Redo | 4.100 / 4.823 | 4.111 / 4.496 | 0.197 / 0.363 | 0.197 / 0.264 |
+
+The desktop read reply grew from 1,678 to 1,842 median bytes with the extra camera. Web export median rose 3.9%, its p95 fell and its worst call grew from 8.92 to 9.98 ms. The first HASH comparison raised three signals and the second four. None repeated for the same operation and metric. The history comparisons raised zero and five respectively.
+
+The 60-sample reverse comparison raised 11 HASH signals including both export medians and the browser Open p95. With the same scene retained for 200 exports per launch, the web medians moved from 2.012 and 2.075 ms before to 1.779 and 1.879 ms after. Desktop export medians were between 0.065 and 0.075 ms across those launches. Reusing the same transfer for 200 reads gave web medians of 0.965 and 1.041 ms before and 0.909 and 0.910 ms after. Desktop read medians were 0.079 and 0.091 ms before and 0.067 and 0.075 ms after. With equal 768-byte slices the new desktop p95 values were 0.104 and 0.072 ms against 0.132 and 0.182 ms previously.
+
+The two [ungroup replays](../tests/ungroup-baseline.mjs) raised 43 and 22 signals against U2.3f and 23 and 21 against U2.2e. Eight paired signals recurred, all in the atomic scenario. Six historical signals recurred separately. With 30 trials per launch the paired signals for desktop group creation and selection and web Undo did not repeat. Desktop inspection medians also overlapped in the 150-trial control. The 60-trial reverse history comparison and 200-trial desktop history comparison found no signals.
+
+Web New still had higher p95 values in that 30-trial test, at 14.10 and 16.92 ms against 11.82 and 12.11 ms. The maxima were 17.29 and 17.98 ms against 11.82 and 12.35 ms. With the launch order reversed and 100 trials per launch, the new p95 values were 12.34 and 12.31 ms against 12.36 and 12.65 ms. The maxima were 17.75 and 12.49 ms against 14.29 and 16.85 ms. Replaying a single web document for 120 calls per operation per launch raised no history signal.
+
+Opening an identical file 200 times per launch exposed a run of four web calls over 60 ms on the new build, reaching 185.36 ms. The second new launch had one such call at 111.06 ms. The previous build had no such calls but its second launch had a 48.89 ms median against 33.34 ms in the first. When we reversed the launch order, all four medians were between 33.25 and 33.36 ms. The highest call was 46.30 ms across those 800 Opens. The reason for the earlier stalls remains open. The 60 ms count describes the distribution. All samples and the original regression thresholds are retained.
+
+### Export memory and scale
+
+The camera-free C++ fixtures with 5, 4,096 and 100,003 groups retained identical SHA-256 digests, capacities, allocation counts and peaks with compression on and off. The compressed 100,003-group export made 31 ordinary C++ allocations and peaked at 27,892,281 live requested bytes. With the unassigned runtime material present it made one extra allocation of 48 bytes and wrote the same file. The counts exclude the source scene, allocator internals and process memory.
+
+With counting off, median compressed export times on 100,003 groups were 81.15 and 79.14 ms before and 78.81 and 82.15 ms after. One new run had a worst time of 90.43 ms. Without compression the medians were 69.46 and 69.14 ms before and 68.23 and 70.22 ms after. Each large launch used seven timed exports.
+
+For 8,193 groups, installing browser metadata took 27.65 and 29.66 ms median before and 27.50 and 29.36 ms after. A separate hardware test of 4,096 groups sampled V8 heap increases of 7.77–7.96 MB. After releasing the transfer and collecting garbage, 9,968–63,576 bytes remained above the initial readings. WASM stayed at 16 MiB. The sampling excludes unsampled peaks and external Blob storage. The browser revoked the object URL after release and after a forced download failure. Retry succeeded.
+
+### Verification and size
+
+[Release checks](../tests/runtime-pair.mjs) passed on an RTX 2080 Ti with hardware WebGPU at DPR 1 and DX12. These include the standalone editor, offline Players from both hosts and startup rejection of a mismatched WASM. The traced and release [Hub runs](../tests/document-hub.mjs) each covered 558 states per host. Windows used Win32 messages on a private desktop at 96 DPI. The four native CPU suites passed 3,124 assertions. Checks covered 219 WASM, 68 CPU and 47 browser camera, 171 CPU and seven browser HASH, 28 view, 33 history, 36 authoring and seven inventory cases. The inventory matched both linked code and WASM, with 153 live commands per host and 42 shared routes.
+
+| Artifact | Raw delta in bytes | gzip delta in bytes |
+| --- | ---: | ---: |
+| Frame.exe | +19,037 | +2,600 |
+| Frame.html | +984 | +746 |
+| index.html | +1,224 | +234 |
+| frame-sw.js | 0 | +1 |
+| wasm/frame-core.wasm | +669 | +505 |
+
+The two new WASM calls read the default and validate a supplied record. The linked desktop export function shrank 755 bytes. The new `cameraRecord` range occupies 868 bytes. Of the executable growth, 16,896 bytes are in the aligned data section. The 239 MSVC type names referring to the command variant grew by 16,252 bytes in aggregate. The added Float64 vector appears in all 239. The remaining class and struct names had no net change. The code, read-only data and relocations grew by 512 bytes each and the packaged resources by 605. Review using a named command argument container when expanding typed dispatch.
+
+### Remaining order difference
+
+The [assembly probe](evidence/U2.3g.json) found different record orders in all 14 pairs despite matching file lengths and field addresses. The PWA camera follows the owner records. The EXE writes the camera before those records, then visits physical storage slots. On the 1,310-byte fixture the first difference is at byte offset 138. The PWA writes Z’s matrix there and the EXE writes the camera. Use the authored owner list and a single ordered writer for the header and group fields. Check the complete file after each edit.
+
+This stage covers API and HASH perspective exchange. Other navigation, live orthographic editing, detached views and animated cameras remain in later view work. Physical input, interactive WebView2, File menu saves and broad acceptance remain open.
+
 ## U2.3 Material identity and sparse authoring
 
 [Measured pair](https://github.com/mozg4D/frame/tree/988d5f01bb32f2c22717e2343fdce8c4ca95e851) · [Evidence](evidence/U2.3f.json) · [Reproduction](../tests/NATIVE_TESTING.md#small-document-hash-interchange-u23) · [Interchange](../tests/document-hash.mjs)
