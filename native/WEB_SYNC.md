@@ -2,6 +2,56 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U2.3 Frozen group origins
+
+[Measured pair](https://github.com/mozg4D/frame/tree/adea0c0f211a3049e9f792df0f23775ddf5b76ca) · [Evidence](evidence/U2.3d.json) · [Reproduction](../tests/NATIVE_TESTING.md#small-document-hash-interchange-u23) · [Interchange](../tests/document-hash.mjs)
+
+### Preserving a zero pivot
+
+A group with no pivot record and a group with an explicit pivot at the origin have identical coordinates. On [U2.3c](evidence/U2.3c.json), comparing the actual records revealed that the desktop dropped all three explicit origins after moving Parent and its children. The new cross-save check failed on that release. Both hosts now retain the three records. The PWA produced 22 records and 1,310 bytes in the five-owner case. All 22 matched byte for byte in the desktop save. All 24 desktop records and 1,343 bytes appeared unchanged on the reverse trip. Each reader still adds document defaults.
+
+The [shared HASH writer](src/io/hash_codec.cpp) omits a local matrix only when it equals the exact identity. An explicit pivot keeps its record even at the origin. Both hosts skip the unit record only for a pair of default millimetre labels. The [WASM adapter](wasm/wasm_core_io_api.cpp) packs 12-byte headers for at most 4,096 owners, followed by the present local matrices. It uses one bit for pivot presence. Values remain on the browser records. The [WASM matrix](../tests/wasm-contract-matrix.mjs) checked 8,193 rows, signed zero, subnormal offsets, invalid buffers, all 49 unit pairs and a successful retry after rejection.
+
+The [native store](src/scene/scene_store.hpp) retains one bit per dense slot for group origins. A [committed move](src/scene/scene_history.cpp) fixes the origins of the moved group and its descendants. Typing a value and completing a preview reach the same freeze operation. Repeated moves can skip traversal of the same frozen branch until the hierarchy changes, a pivot changes or Undo releases a frozen record. The history budget includes only the newly frozen GUIDs in addition to the move. Replay resolves them after dense slot changes and leaves separately moved pivots intact. The browser still holds its own journal.
+
+The [release and private Hub runs](../tests/document-hub.mjs) each covered 558 states per host. Typing 42.25 mm on a parent with one child saved two origins. Undo released both and Escape preserved the Redo branch. Redo restored both. In each direction, the separate two-child transfer checked creation, a move, Undo, Redo, a return to zero and wrapping. The pivot counts were 0, 3, 0, 3, 3 and 3. The return to zero removed the matrix. Other coverage included an authored origin, a later pivot edit, Ungroup and restoration by GUID, a new child, a failed transaction and history accounting across 129 frozen origins.
+
+### Performance
+
+An isolated CPU test ran the two shipping WASM modules and the corresponding installNativeRecords functions with sparse matrices and identity pivots. The author publication and pose hooks were stubbed. It checked ordered records before and after 31 alternating blocks per size. At 8,193 groups all 36,528 entries matched. Medians fell from 34.565 to 30.051 ms and from 33.122 to 29.353 ms when reversing the size and first-build order. P95 changed from 51.396 to 51.996 ms and from 51.329 to 47.209 ms. At 4,096 groups the median went from 15.289 to 13.233 ms and from 14.721 to 13.455 ms. The five- and 512-group medians fell in both controls. This fixture includes fields absent from the U2.3c CPU comparison.
+
+The [paired replay](../tests/ungroup-baseline.mjs) measured 138 series. One launch lost a Windows process counter and was discarded. The two complete rounds flagged 37 and 30 comparisons against U2.3c with eight in common. Against the original baseline the counts were 63 and 73 with 49 in common. With 30 repetitions, only the desktop inspection median in the atomic scenario repeated, from 0.199–0.206 to 0.210–0.229 ms. At 150 samples per launch the medians were 0.210–0.212 and 0.218–0.223 ms. The inspection function sizes did not change. The extra 6–13 microseconds remain unexplained. The thresholds are unchanged.
+
+The [document tests](../tests/document-timings.mjs) measured 160 warm samples per operation and build across two rounds. Each cell shows median and p95 in milliseconds.
+
+| Operation | U2.3c PWA | U2.3d PWA | U2.3c EXE | U2.3d EXE |
+| --- | ---: | ---: | ---: | ---: |
+| Export | 2.289 / 3.302 | 2.339 / 3.292 | 0.092 / 0.143 | 0.098 / 0.151 |
+| Read | 1.005 / 1.373 | 1.035 / 1.678 | 0.086 / 0.116 | 0.110 / 0.148 |
+| Open | 30.240 / 44.597 | 30.012 / 44.765 | 0.219 / 0.335 | 0.231 / 0.359 |
+| Undo | 4.188 / 4.797 | 4.155 / 4.990 | 0.199 / 0.277 | 0.200 / 0.295 |
+| Redo | 4.257 / 4.929 | 4.290 / 4.862 | 0.194 / 0.265 | 0.193 / 0.258 |
+
+Three of eleven initial HASH signals repeated. They concerned desktop export median and read median and p95. Only the two read signals remained in reverse launch order. The move added three 122-byte pivot records and omitting default units saved 28 bytes. The desktop file grew from 1,005 to 1,343 bytes. The read reply grew from 2,797 to 3,701 bytes because both base64 and data hold the same encoded text. Reading the full retained handle 200 times per launch reproduced the higher desktop median. For 768-byte slices at the same offset, desktop medians overlapped at 0.088–0.101 and 0.082–0.102 ms and p95 fell. The larger reply appears to account for much of the difference. The browser read median and p95 also rose in this control at a constant 1,310 bytes. Reopening one fixed 1,310-byte file yielded overlapping median ranges in both hosts. Exporting a fixed scene 200 times per launch produced identical bytes within each launch. The browser median ranges overlapped and desktop medians fell from 0.077–0.084 to 0.073–0.076 ms.
+
+The first history round flagged the browser Redo median, p95 and worst. Only worst desktop Undo was flagged in the second. In reverse launch order the PWA Undo and Redo medians and p95 rose. The desktop Redo median also rose. With 200 samples per launch the desktop history ranges overlapped. With 120 samples on one fixed group, the PWA Undo median rose from 4.064–4.163 to 4.208–4.306 ms. The Redo medians and both p95 ranges overlapped. The small Undo increase needs follow-up.
+
+### Storage and remaining defaults
+
+The evidence includes a CPU allocation baseline for the [desktop writer](src/io/hash_codec.cpp). It tracks requested sizes from ordinary C++ new and new[] on the exporting thread, including the output buffer. It excludes prior scene storage, C allocation, over-aligned allocations, allocator overhead, GPU resources and file I/O. Two measured calls for each size and compression setting gave identical counts and bytes. With 100,003 groups and compression, 795,428 allocations reached a combined live peak of 77,150,596 bytes. The file was 13,643,344 bytes with 16,734,952 bytes of vector capacity. With compression off the peak was 79,635,981 bytes for a 14,948,231-byte result. These counts are separate from process working sets. The next step is to release decoded records during encoding and verify output bytes, retention and failure handling.
+
+On all six saves from the PWA, desktop Open and Save added three records and 155 bytes for the material named Default. The reverse trip added a 12-number camera and 122 bytes. Distinguish runtime material creation from authored names before changing these records. Imported view records and the live desktop camera inspection also need separate checks.
+
+The release pair, standalone editor and both Player exports passed on RTX 2080 Ti with Chromium WebGPU at DPR 1 and desktop DX12. The Windows input tests used Win32 messages on a private desktop at 96 DPI. Four native suites passed 3,072 assertions including nine real files. Other checks included 218 WASM, 171 HASH CPU, seven HASH browser, 36 authoring and 33 history checks. The inventory counted 153 live tools per host and 40 shared routes. The private link and release builds matched in code and WASM.
+
+Relative to [U2.3c](evidence/U2.3c.json), WASM gained one export, 283 raw bytes and 160 gzip bytes. Brotli shrank by 505 bytes. The raw and gzip increases were 1,346 and 397 bytes for index.html, 748 and 571 bytes for Frame.html and 7,661 and 4,612 bytes for Frame.exe. Native section sizes include alignment. Physical Windows input, interactive WebView2, File menu saves and broad manual acceptance remain open.
+
+### Export ownership
+
+On 4,096 groups, sampled V8 heap use rose by 8.09–12.06 MB during PWA export. After release and forced collection, the observed increase was 7,204–76,456 bytes. The WASM heap stayed at 16 MiB. The samples exclude external Blob storage, other processes and unsampled peaks. Object URLs were revoked on success and after a simulated late failure. A retry succeeded.
+
+The desktop accepted a suffix, leading space, extra zero or plus sign on a live transfer ID for both read and release. All four cases released the original file. On the PWA the original remained readable in every case. The next change should require the exact ID for both operations and keep a single copy of the encoded bytes in the reply.
+
 ## U2.3 Owner fields and folding
 
 [Measured pair](https://github.com/mozg4D/frame/tree/b9e08c0d5a9ee4e21503f99bf5cdabab2a32f1e9) · [Evidence](evidence/U2.3c.json) · [Reproduction](../tests/NATIVE_TESTING.md#small-document-hash-interchange-u23) · [Test](../tests/document-hash.mjs)
