@@ -913,6 +913,165 @@ export async function parentReplayAdmission(page){
   return count;
 }
 
+// Create a wrapper and a new child, then promote that child while removing
+// both the wrapper and a pre-existing empty group. The intermediate GUID is
+// present only within the transaction, including during replay and rollback.
+export async function groupLifetime(host,call,raw=call){
+  await call('scene.new');
+  const create=async(name,parent)=>(await call('scene.create',{type:'group',name,...parent&&{parent}})).hash;
+  const p=await create('P'),a=await create('A',p),b=await create('B',p),gap=await create('Gap',p);
+  const history=action=>call('edit.history',{action});
+  await call('transform.set',{ids:[p],coordinates:'world',channel:'position',axis:0,value:42.25});
+  await call('scene.select',{ids:[a]});
+  await history('clear');
+  const ref={$ref:'wrapper.hash'};
+  const commands=[
+    {name:'scene.group',args:{ids:[a,b]},as:'wrapper'},
+    {name:'scene.create',args:{type:'group',name:'Added',parent:ref}},
+    {name:'scene.ungroup',args:{ids:[gap,ref]}}
+  ];
+  const result=await raw('api.batch',{commands,atomic:true});
+  assert.ok(result.ok,host+' '+JSON.stringify(result));
+  const [wrapper,added,promoted]=result.results.map(r=>r.result);
+  assert.equal(added.parent,wrapper.hash);
+  assert.deepEqual(promoted.objects.map(o=>o.hash),[added.hash,b,a]);
+  let states=0;
+  const check=async applied=>{
+    const {objects,selection}=await call('scene.inspect');
+    assert.deepEqual(objects.map(o=>o.hash),[applied?added.hash:gap,b,a,p],host+' flat row lifetime');
+    assert.deepEqual(objects.map(o=>o.parent),[p,p,p,null]);
+    assert.deepEqual(objects.find(o=>o.hash===p).sources,[applied?added.hash:gap,b,a]);
+    for(const o of objects)assert.equal(o.worldMatrix[12],42.25);
+    assert.deepEqual(selection.objects,applied?[added.hash,b,a]:[a]);
+    assert.equal(selection.primary,applied?added.hash:a);
+    const s=await history('status');
+    assert.deepEqual([s.undoDepth,s.redoDepth],applied?[1,0]:[0,1]);
+    states++;
+  };
+  await check(true);
+  for(let n=0;n<2;n++){
+    assert.ok((await history('undo')).changed);
+    await check(false);
+    if(!n){
+      const failed=await raw('api.batch',{atomic:true,commands:[...commands,
+        {name:'scene.ungroup',args:{ids:['f'.repeat(32)]}}]});
+      assert.deepEqual([failed.failedIndex,failed.completed,failed.rolledBack],[3,0,true]);
+      await check(false);
+    }
+    assert.ok((await history('redo')).changed);
+    await check(true);
+  }
+  console.log('PASS',host,states,'transient wrapper, promoted and restored GUIDs and retained Redo');
+  return states;
+}
+
+// Measure the retained payload separately from the compact GUID pairs.
+// Each operation gets its own one-entry history at the same initial size.
+export async function groupHistoryBytes(host,call){
+  const history=action=>call('edit.history',{action});
+  const create=name=>call('scene.create',{type:'group',name});
+  const rows=[];
+  for(const extra of [0,32]){
+    await call('scene.new');
+    const a=await create('A'),b=await create('B');
+    for(let i=0;i<extra;i++)await create('Unrelated '+i);
+    const measure=async (operation,edit)=>{
+      await call('scene.select',{ids:[]});
+      await history('clear');
+      const result=await edit(),bytes=[];
+      for(const action of [null,'undo','redo']){
+        if(action)assert.equal((await history(action)).changed,true);
+        const h=await history('status');
+        assert.deepEqual([h.undoDepth,h.redoDepth],action==='undo'?[0,1]:[1,0]);
+        assert.ok(h.historyBytes>0);
+        bytes.push(h.historyBytes);
+      }
+      rows.push({extra,operation,bytes});
+      return result;
+    };
+    await measure('create',()=>create('Life'));
+    await history('undo');
+    const wrap=await measure('group',()=>call('scene.group',{ids:[a.hash,b.hash]}));
+    await measure('ungroup',()=>call('scene.ungroup',{ids:[wrap.hash]}));
+    assert.deepEqual((await call('scene.inspect')).objects.slice(-2).map(o=>o.hash),[b.hash,a.hash]);
+  }
+  console.log('PASS',host,'group edit, Undo and Redo bytes with zero or 32 unrelated rows',rows);
+  return rows;
+}
+
+// A lifetime record must consume the exact owned row, or insert into an
+// empty GUID with the original parent still present. Use an isolated page
+// to inject out-of-journal changes without publishing them to the renderer.
+export async function lifetimeAdmission(page){
+  const call=(tool,args={})=>page.evaluate(([name,a])=>frameAI.call(name,a),[tool,args]);
+  const history=action=>call('edit.history',{action});
+  const create=async(name,parent)=>(await call('scene.create',{type:'group',name,...parent&&{parent}})).hash;
+  const read=async()=>[await history('status'),await page.evaluate(()=>({
+    links:nodes.map(n=>[n.id,n.nativeHash,n.parent,n.name]),primary:focusId,selection:[...selected],
+    poses:frameEngine.poseSnapshot()
+  }))];
+  let count=0;
+  for(const kind of ['create','wrap','promote','empty','multi','mixed','metadata'])for(const action of ['undo','redo']){
+    const mixed=kind==='mixed'||kind==='metadata';
+    const creating=mixed||kind==='create'||kind==='wrap',insert=creating===(action==='redo');
+    for(const fault of insert?['collision','missing parent']:['missing owner','changed parent']){
+      const label=[kind,action,fault].join(' ');
+      await call('scene.new');
+      const p=await create('P'),gap=await create('Gap'),other=await create('Other');
+      let owner=creating?null:await create('Life',p);
+      const makeChild=['wrap','promote','multi'].includes(kind);
+      const a=makeChild?await create('A',owner??p):null;
+      const b=kind==='wrap'?await create('B',p):null;
+      const second=kind==='multi'?await create('Second',p):null;
+      await call('scene.select',{ids:[other]});
+      await history('clear');
+      if(mixed){
+        const commands=[{name:'scene.create',args:{type:'group',name:'Life',parent:p}},
+          {name:'transform.set',args:{ids:[other],coordinates:'world',channel:'position',axis:0,value:42.25}}];
+        if(kind==='metadata')commands.splice(1,0,{name:'scene.update',args:{id:other,name:'Renamed'}});
+        if(action==='redo')commands.reverse();
+        const batch=await call('api.batch',{atomic:true,commands});
+        assert.equal(batch.ok,true);
+        owner=batch.results.find(r=>r.name==='scene.create').result.hash;
+      }else if(kind==='create')owner=await create('Life',p);
+      else if(kind==='wrap')owner=(await call('scene.group',{ids:[a,b]})).hash;
+      else await call('scene.ungroup',{ids:second?[second,owner]:[owner]});
+      if(action==='redo')assert.equal((await history('undo')).changed,true);
+      await call('scene.select',{ids:[other]});
+      const mutate=prior=>page.evaluate(({owner,p,gap,fault,prior})=>{
+        const n=prior?node(prior.id):frameNodeByHash(fault==='collision'?gap:fault==='missing parent'?p:owner);
+        const old={id:n.id,hash:n.nativeHash,parent:n.parent};
+        if(prior){n.nativeHash=prior.hash;n.parent=prior.parent;}
+        else if(fault==='changed parent')n.parent=frameNodeByHash(gap).id;
+        else n.nativeHash=fault==='collision'?owner:FrameHash.newId();
+        return old;
+      },{owner,p,gap,fault,prior});
+      const saved=await mutate(),before=await read();
+      for(let i=0;i<2;i++){
+        const code=await page.evaluate(async action=>{
+          try{return (await frameAI.call('edit.history',{action})).changed;}catch(error){return error.code;}
+        },action);
+        assert.equal(code,'HISTORY_CONFLICT',label);
+        assert.deepEqual(await read(),before,label+' no partial transfer');
+      }
+      await mutate(saved);
+      assert.equal((await history(action)).changed,true,label+' repaired retry');
+      const {objects}=await call('scene.inspect');
+      assert.equal(objects.some(o=>o.hash===owner),insert,label);
+      if(insert)assert.equal(objects.find(o=>o.hash===owner).parent,p,label);
+      if(a)assert.equal(objects.find(o=>o.hash===a).parent,insert?owner:p,label);
+      if(second)assert.equal(objects.some(o=>o.hash===second),insert,label);
+      if(mixed)assert.equal(objects.find(o=>o.hash===other).worldMatrix[12],action==='redo'?42.25:0,label);
+      if(kind==='metadata')assert.equal(objects.find(o=>o.hash===other).name,action==='redo'?'Renamed':'Other',label);
+      const h=await history('status');
+      assert.deepEqual([h.undoDepth,h.redoDepth],action==='undo'?[0,1]:[1,0],label);
+      count++;
+    }
+  }
+  console.log('PASS PWA',count,'group lifetime conflicts, atomic rejection and repaired replay');
+  return count;
+}
+
 // Simulate a changed UI handle and then a recycled one. A history record
 // must still find the original GUID or reject before transferring a step.
 export async function selectionAdmission(page){

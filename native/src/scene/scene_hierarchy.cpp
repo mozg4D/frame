@@ -936,6 +936,22 @@ u32 SceneStore::applyHierarchy(editor::HierarchyOp op, std::span<const EntityId>
         if (siblingOrders_[s] != key) state.keys.push_back({guids_[s], siblingOrders_[s], key});
     };
     const bool creates = writes.front().node == newGroup;
+    // Resolve lifetime in GUID space before touching order keys or parents.
+    // The handle allocated below belongs only to this publication.
+    GroupRow birth{};
+    std::optional<Guid128> destination;
+    if (creates) {
+        const auto parent = entity(writes.front().parent);
+        birth = {allocateFreshGuid(), guid(parent)};
+        if (findByGuid(birth.owner).isValid() ||
+            !writeGroupRow(destination, birth, isAlive(parent), true)) return 0;
+    } else {
+        for (const auto& w : writes) if (w.removes()) {
+            const auto id = entity(w.node), parent = entity(rows[w.node].parent);
+            std::optional<Guid128> live = guid(parentOf(id));
+            if (!writeGroupRow(live, {guid(id), guid(parent)}, isAlive(parent), false)) return 0;
+        }
+    }
     const u32 anchor = slot(writes.front().anchor);
     i32 groupOrder = kInvalidSiblingOrder;
     bool dense = false;
@@ -993,10 +1009,12 @@ u32 SceneStore::applyHierarchy(editor::HierarchyOp op, std::span<const EntityId>
         EntityCreateDesc desc{};
         desc.kind = EntityKind::Group;
         desc.name = name;
-        desc.parent = entity(writes.front().parent);
+        desc.guid = birth.owner;
+        desc.parent = destination->isValid() ? findByGuid(*destination) : EntityId::invalid();
         desc.siblingOrder = groupOrder;
         if (anchor != kInvalidU32) desc.local = localTransforms_[anchor].updatedMm(poses.back().local);
         created = createEntity(desc);
+        if (!isAlive(created)) return 0;
         if (recordUndo) hist.ops.push_back(HistoryEntityCreateOp{snapshotEntity(created)});
     }
     for (const auto& w : writes) {

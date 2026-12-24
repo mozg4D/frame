@@ -266,10 +266,11 @@ function harness(html){
  ${schemaSource}\n${anyParamsSource}
  const register=(name,description,schema,readOnly,fn)=>{handler=fn;inputSchema=schema;};
  ${parameterSource}\n${factorySource}\n${extractFunction(html,'createOwner')}\n${extractFunction(html,'applyHierarchy')}
- const frameLookupNode=()=>undefined;
+ const frameLookupNode=()=>undefined,frameNodeByHash=h=>nodes.find(n=>n.nativeHash===h);
+ ${extractFunction(html,'frameGroupJournal')}\n${extractFunction(html,'frameProjectGroups')}
  ${handlerSource}
  return {call:async a=>{validate(inputSchema,a);return handler(JSON.parse(JSON.stringify(a)));},ui:type=>structuredClone(create(type)),reset:()=>{nodes=[];},count:()=>nodes.length};`;
- return Function('kernel',code)(kernel);
+ return Function('kernel','FrameHash',code)(kernel,nativeCodec);
 }
 
 async function sceneCreateNameCPUChecks(){

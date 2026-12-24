@@ -180,6 +180,28 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_write_parents_v1(void* memory, uint32_t co
     return 1;
 }
 
+// Immutable (owner, parent) GUID pairs and one projected link per row.
+// The caller discards all scratch if any entry fails the lifetime check.
+FRAME_WASM_EXPORT uint32_t frame_wasm_write_group_rows_v1(editor::GroupRow* rows, uint32_t count, uint32_t insert) {
+    struct Slot { Guid128 parent; uint32_t present, parentPresent; };
+    static_assert(sizeof(editor::GroupRow) == 32 && sizeof(Slot) == 24);
+    constexpr auto stride = sizeof(editor::GroupRow) + sizeof(Slot);
+    if (!rows || !count || insert > 1 || count > UINT32_MAX / stride ||
+        reinterpret_cast<uintptr_t>(rows) % alignof(editor::GroupRow) ||
+        !validInputBytes(rows, count * stride)) return 0;
+    auto* slots = reinterpret_cast<Slot*>(rows + count);
+    for (uint32_t i = 0; i < count; ++i) {
+        auto& slot = slots[i];
+        if (slot.present > 1 || slot.parentPresent > 1) return 0;
+        std::optional<Guid128> live;
+        if (slot.present) live = slot.parent;
+        if (!editor::writeGroupRow(live, rows[i], slot.parentPresent != 0, insert != 0)) return 0;
+        slot.parent = live.value_or(Guid128{});
+        slot.present = live.has_value();
+    }
+    return 1;
+}
+
 // Binary journal = primary GUID then ordered GUIDs. The following scratch
 // slots refer only to the projection for this step. Zero rejects, UINT32_MAX
 // clears the selection, otherwise the result is a one-based primary slot.

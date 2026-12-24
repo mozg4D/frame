@@ -444,6 +444,14 @@ class ReplayProjection {
         write(guid, restore ? Link{parent} : Link{});
         return true;
     }
+    bool lifetime(const EntitySnapshot& snap, bool restore) {
+        if (snap.kind != EntityKind::Group) return lifetime(snap.guid, snap.parentGuid, restore);
+        auto current = link(snap.guid);
+        const bool parent = !snap.parentGuid.isValid() || link(snap.parentGuid).has_value();
+        if (!editor::writeGroupRow(current, {snap.guid, snap.parentGuid}, parent, restore)) return false;
+        write(snap.guid, current);
+        return true;
+    }
     bool move(Guid128 guid, Guid128 parent) {
         if (!link(guid)) return false;
         // A stale destination can still exist but now lie below the child.
@@ -470,9 +478,9 @@ public:
         return std::visit([&](const auto& item) -> bool {
             using T = std::decay_t<decltype(item)>;
             if constexpr (std::is_same_v<T, HistoryEntityCreateOp>) {
-                return lifetime(item.snap.guid, item.snap.parentGuid, !undo);
+                return lifetime(item.snap, !undo);
             } else if constexpr (std::is_same_v<T, HistoryEntityDeleteOp>) {
-                if (!lifetime(item.snap.guid, item.snap.parentGuid, undo)) return false;
+                if (!lifetime(item.snap, undo)) return false;
                 for (auto child : item.detachedChildren)
                     if (!move(child, undo ? item.snap.guid : Guid128{})) return false;
                 return true;
@@ -773,17 +781,35 @@ bool SceneStore::replayHistory(HistoryEntry& entry, bool isUndo) {
         std::vector<EntityId> pendingDestroy;
         for (size_t i = 0; i < entry.ops.size(); ++i) {
             auto& op = replayOp(entry, i, isUndo);
-            const auto* create = isUndo ? std::get_if<HistoryEntityCreateOp>(&op) : nullptr;
-            const auto* remove = isUndo ? nullptr : std::get_if<HistoryEntityDeleteOp>(&op);
-            if (create || remove) {
-                const EntityId id = findByGuid(create ? create->snap.guid : remove->snap.guid);
+            const auto* create = std::get_if<HistoryEntityCreateOp>(&op);
+            const auto* remove = std::get_if<HistoryEntityDeleteOp>(&op);
+            const auto* snap = create ? &create->snap : remove ? &remove->snap : nullptr;
+            const bool erase = isUndo ? create != nullptr : remove != nullptr;
+            if (!erase && !pendingDestroy.empty()) {
+                destroyEntitiesBatch(pendingDestroy);
+                pendingDestroy.clear();
+            }
+            // Stack transfers have already projected the complete entry.
+            // Atomic rollback consumes its private entries directly. Resolve
+            // the same row transition here without allocating another journal.
+            if (atomic_.active && snap && snap->kind == EntityKind::Group) {
+                const auto id = findByGuid(snap->guid);
+                std::optional<Guid128> live;
+                if (isAlive(id)) {
+                    const auto parent = parentOf(id);
+                    live = isAlive(parent) ? guids_[toDense(parent)] : Guid128{};
+                }
+                const bool parent = !snap->parentGuid.isValid() || isAlive(findByGuid(snap->parentGuid));
+                if (!editor::writeGroupRow(live, {snap->guid, snap->parentGuid}, parent, !erase)) {
+                    restored = false;
+                    continue;
+                }
+            }
+            if (erase) {
+                const EntityId id = findByGuid(snap->guid);
                 if (id.isValid()) pendingDestroy.push_back(id);
                 else restored = false;
             } else {
-                if (!pendingDestroy.empty()) {
-                    destroyEntitiesBatch(pendingDestroy);
-                    pendingDestroy.clear();
-                }
                 if (!applyHistoryOp(op, isUndo)) restored = false;
             }
         }
