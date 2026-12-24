@@ -359,6 +359,58 @@ try{
     (report.replies??={})[kind]=await historyReplies((trace?'Trace ':'Hub ')+kind,call);
     (report.scope??={})[kind]=await emptySelectionScope((trace?'Trace ':'Hub ')+kind,call);
     (report.numericRedo??={})[kind]=await numericPositionRedo(kind,call,kind==='native'?winInput:browserInput(page));
+    {
+      const input=kind==='native'?winInput:browserInput(page);
+      await call('scene.new');
+      const create=async(name,parent)=>call('scene.create',{type:'group',name,...parent&&{parent}});
+      const other=await create('Other'),p=await create('B'),a=await create('A',p.hash);
+      await input.click({...p,name:'B'});
+      const wait=async(x,depth)=>{
+        const start=performance.now();
+        for(;;){
+          const s=await call('scene.inspect'),h=await call('edit.history',{action:'status'});
+          try{
+            assert.equal(s.selection.primary,p.hash);
+            assert.equal(s.objects.find(o=>o.hash===p.hash).matrix[9],x);
+            if(depth)assert.deepEqual([h.undoDepth,h.redoDepth],depth);
+            return;
+          }catch(error){
+            if(performance.now()-start>3000)throw error;
+            await delay(30);
+          }
+        }
+      };
+      await wait(0);
+      await call('edit.history',{action:'clear'});
+      const stages=[];
+      async function check(label,x,depth){
+        await wait(x,depth);
+        const {transfer:{id},bytes}=await call('scene.export',{format:'hash',transfer:true});
+        try{
+          const r=await call('scene.export.read',{id,offset:0,length:bytes});
+          assert.ok(r.eof);
+          const blob=new Blob([Buffer.from(r.base64,'base64')]),headers=await H.index(blob);
+          for(const owner of [p,a,other]){
+            const pivot=headers.get(H.address(owner.hash,'pivot'));
+            assert.equal(!!pivot,!!x&&owner!==other,kind+' '+label+' pivot');
+            if(pivot)assert.deepEqual(Array.from(await H.read(blob,pivot)),[1,0,0,0,1,0,0,0,1,0,0,0]);
+          }
+          stages.push({label,x,depth,pivots:x?2:0});
+        }finally{await call('scene.export.release',{id});}
+      }
+      await check('initial',0,[0,0]);
+      await input.number();
+      await check('Enter',42.25,[1,0]);
+      await input.key('undo');
+      await check('Undo',0,[0,1]);
+      await input.number(true);
+      await input.click({...p,name:'B'});
+      await check('Escape',0,[0,1]);
+      await input.key('redo');
+      await check('Redo',42.25,[1,0]);
+      (report.numericPivots??={})[kind]=stages;
+      console.log('PASS',kind,'numeric Enter, Undo, Escape, Redo and saved pivot records');
+    }
     if(kind==='native'){
       // A folded Branch moves Neighbor into the second Browser row.
       await call('scene.new');

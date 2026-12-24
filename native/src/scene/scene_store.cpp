@@ -61,7 +61,9 @@ u64 HistoryEntry::approxBytes() const {
         std::visit([&](const auto& item) {
             using T = std::decay_t<decltype(item)>;
             if constexpr (std::is_same_v<T, TransformDeltaEntry>) {
-                total += vectorHeapBytes(item.items);
+                total += vectorHeapBytes(item.items) + vectorHeapBytes(item.frozenGroupPivots);
+            } else if constexpr (std::is_same_v<T, HistoryPositionOp>) {
+                total += vectorHeapBytes(item.frozenGroupPivots);
             } else if constexpr (std::is_same_v<T, HistoryEntityCreateOp>) {
                 total += snapshotHeapBytes(item.snap);
             } else if constexpr (std::is_same_v<T, HistoryEntityDeleteOp>) {
@@ -550,6 +552,7 @@ void SceneStore::reserve(u32 cap) {
     matTypes_.reserve(cap);
     flags_.reserve(cap);
     folded_.reserve(cap);
+    groupPivots_.reserve(cap);
     dirtyTransform_.reserve(cap);
     dirtyGpu_.reserve(cap);
     names_.reserve(cap);
@@ -576,6 +579,8 @@ void SceneStore::clear() {
     matTypes_.clear();
     flags_.clear();
     folded_.clear();
+    groupPivots_.clear();
+    frozenGroupRoot_ = EntityId::invalid();
     dirtyTransform_.clear();
     dirtyGpu_.clear();
     names_.clear();
@@ -2075,6 +2080,7 @@ EntityId SceneStore::createEntity(const EntityCreateDesc& desc, Insert insert) {
     matTypes_.push_back(desc.matType);
     flags_.push_back(desc.flags);
     folded_.push_back(desc.folded);
+    groupPivots_.push_back(resolvedKind == EntityKind::Group && (desc.hasExplicitPivot || desc.pivot != SceneFrame{}));
     dirtyTransform_.push_back(1);
     dirtyGpu_.push_back(1);
     names_.push_back(desc.name);
@@ -2364,6 +2370,7 @@ void SceneStore::destroyEntity(EntityId id) {
         matTypes_[slot]        = matTypes_[last];
         flags_[slot]           = flags_[last];
         folded_[slot]          = folded_[last];
+        groupPivots_[slot]     = groupPivots_[last];
         dirtyTransform_[slot]  = 1;
         dirtyGpu_[slot]        = 1;
         names_[slot]           = std::move(names_[last]);
@@ -2388,6 +2395,7 @@ void SceneStore::destroyEntity(EntityId id) {
     matTypes_.pop_back();
     flags_.pop_back();
     folded_.pop_back();
+    groupPivots_.pop_back();
     dirtyTransform_.pop_back();
     dirtyGpu_.pop_back();
     names_.pop_back();
@@ -2490,6 +2498,8 @@ void SceneStore::destroyEntitiesBatch(std::span<const EntityId> ids) {
         matTypes_.clear();
         flags_.clear();
         folded_.clear();
+        groupPivots_.clear();
+        frozenGroupRoot_ = EntityId::invalid();
         dirtyTransform_.clear();
         dirtyGpu_.clear();
         names_.clear();
@@ -2668,6 +2678,7 @@ void SceneStore::destroyEntitiesBatch(std::span<const EntityId> ids) {
             matTypes_[write]        = matTypes_[read];
             flags_[write]           = flags_[read];
             folded_[write]          = folded_[read];
+            groupPivots_[write]     = groupPivots_[read];
             names_[write]           = std::move(names_[read]);
             siblingOrders_[write]   = siblingOrders_[read];
         }
@@ -2691,6 +2702,7 @@ void SceneStore::destroyEntitiesBatch(std::span<const EntityId> ids) {
     matTypes_.resize(write);
     flags_.resize(write);
     folded_.resize(write);
+    groupPivots_.resize(write);
     dirtyTransform_.assign(write, 1u);
     dirtyGpu_.assign(write, 1u);
     names_.resize(write);
@@ -2812,6 +2824,7 @@ void SceneStore::setLocalPivot(EntityId id, const SceneFrame& pivot) {
     const u32 slot = handles_.toDense(id);
     if (slot == kInvalidU32) return;
     localPivots_[slot] = pivot;
+    if (kinds_[slot] == EntityKind::Group) frozenGroupRoot_ = EntityId::invalid();
     if (!dirtyTransform_[slot]) {
         dirtyTransform_[slot] = 1;
         dirtyTransformList_.push_back(slot);

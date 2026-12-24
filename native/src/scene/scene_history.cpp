@@ -40,6 +40,37 @@ bool HistoryPositionOp::apply(SceneFrame& frame, bool inverse) const {
     return true;
 }
 
+// Moving a branch fixes the implicit origins of its groups, even if the
+// move later returns to zero. Keep just the IDs first fixed by this edit.
+void SceneStore::freezeGroupPivots(EntityId owner, std::vector<Guid128>& frozen) {
+    if (!isAlive(owner) || (owner == frozenGroupRoot_ && frozenGroupRevision_ == structureRevision_)) return;
+    const auto root = toDense(owner);
+    if (kinds_[root] != EntityKind::Group) return;
+    hierarchyWork_.clear();
+    hierarchyWork_.push_back(root);
+    for (size_t i = 0; i < hierarchyWork_.size(); ++i) {
+        const auto slot = hierarchyWork_[i];
+        if (kinds_[slot] == EntityKind::Group && !groupPivots_[slot] && localPivots_[slot] == SceneFrame{}) {
+            frozen.push_back(guids_[slot]);
+            groupPivots_[slot] = true;
+        }
+        for (auto child : childSlotsOf(slot)) hierarchyWork_.push_back(child);
+    }
+    frozenGroupRoot_ = owner;
+    frozenGroupRevision_ = structureRevision_;
+}
+
+void SceneStore::replayGroupPivots(std::span<const Guid128> frozen, bool inverse) {
+    if (inverse && !frozen.empty()) frozenGroupRoot_ = EntityId::invalid();
+    for (const auto& guid : frozen) {
+        const auto target = findByGuid(guid);
+        if (!target.isValid()) continue;
+        const auto slot = toDense(target);
+        // Never overwrite an independent edit to the actual pivot.
+        if (kinds_[slot] == EntityKind::Group && localPivots_[slot] == SceneFrame{}) groupPivots_[slot] = !inverse;
+    }
+}
+
 bool SceneStore::setObjectPositionMm(EntityId id, u32 axis, f64 value, bool objectSpace, bool recordUndo) {
     if (!isAlive(id)) return false;
     const u32 slot = toDense(id);
@@ -61,7 +92,9 @@ bool SceneStore::setObjectPositionMm(EntityId id, u32 axis, f64 value, bool obje
     if (recordUndo) {
         HistoryEntry history{};
         history.label = "Position";
-        history.ops.emplace_back(HistoryPositionOp::capture(guids_[slot], before, after));
+        auto op = HistoryPositionOp::capture(guids_[slot], before, after);
+        freezeGroupPivots(id, op.frozenGroupPivots);
+        history.ops.emplace_back(std::move(op));
         commitHistory(std::move(history));
     }
     return true;
@@ -84,6 +117,8 @@ void SceneStore::commitTransformDelta(TransformDeltaEntry&& entry) {
         if (!item.guid.isValid() && isAlive(item.id)) {
             item.guid = guids_[handles_.toDense(item.id)];
         }
+        if (!item.affectsPivot && item.guid.isValid())
+            freezeGroupPivots(findByGuid(item.guid), entry.frozenGroupPivots);
     }
     HistoryEntry h{};
     h.label = entry.items[0].affectsPivot ? "Pivot" : "Transform";
@@ -568,6 +603,7 @@ bool SceneStore::applyHistoryOp(HistoryOp& op, bool isUndo, bool unchanged) {
                 if (ti.affectsPivot) setLocalPivot(target, isUndo ? ti.beforePivot : ti.afterPivot);
                 else                 setLocalTransform(target, isUndo ? ti.beforeLocal : ti.afterLocal);
             }
+            if (ok) replayGroupPivots(item.frozenGroupPivots, isUndo);
         } else if constexpr (std::is_same_v<T, HistoryEntityCreateOp>) {
             if (isUndo) {
                 EntityId id = findByGuid(item.snap.guid);
@@ -628,6 +664,7 @@ bool SceneStore::applyHistoryOp(HistoryOp& op, bool isUndo, bool unchanged) {
             auto local = localTransforms_[toDense(target)];
             if (!item.apply(local, isUndo)) { ok = false; return; }
             setLocalTransform(target, local);
+            replayGroupPivots(item.frozenGroupPivots, isUndo);
         } else if constexpr (std::is_same_v<T, HistoryRowsOp>) {
             ok = exchangeRows(item, isUndo, unchanged);
         } else if constexpr (std::is_same_v<T, HistoryReparentOp>) {

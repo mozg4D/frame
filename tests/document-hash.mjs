@@ -109,6 +109,54 @@ async function groupNames(from,to,webTarget,dir){
   return {...transfer,names:cases.length,compared};
 }
 
+// A group pivot is normally the local origin. A move freezes that value
+// for every descendant. Compare record presence as well as numeric values.
+async function pivotPresence(from,to,webTarget,dir){
+  const label=webTarget?'desktop':'browser',opposite=webTarget?'browser':'desktop';
+  await from('scene.new');
+  const create=async(name,parent)=>(await from('scene.create',{type:'group',name,...parent&&{parent}})).hash;
+  const p=await create('Parent'),a=await create('A',p),b=await create('B',p),other=await create('Other');
+  await from('edit.history',{action:'clear'});
+  const ids=[p,a,b,other],out=[];
+  async function check(stage,x,frozen){
+    const expected=frozen?[p,a,b]:[];
+    const verify=async path=>{
+      const blob=new Blob([await readFile(path)]),headers=await H.index(blob);
+      const present=key=>ids.filter(h=>headers.has(H.address(h,key)));
+      assert.deepEqual(present('pivot'),expected,label+' '+stage+' explicit pivots');
+      for(const hash of expected)assert.deepEqual(Array.from(await H.read(blob,headers.get(H.address(hash,'pivot')))),local(0));
+      assert.deepEqual(present('matrix'),x?[p]:[],stage+' matrix records');
+      if(x)assert.deepEqual(Array.from(await H.read(blob,headers.get(H.address(p,'matrix')))),local(x));
+      assert.ok(!headers.has(H.K.units),'Defaults omit the units record');
+    };
+    const source=join(dir,label+'-pivot-'+stage+'.hash'),target=join(dir,opposite+'-again-'+stage+'.hash');
+    await stream(from,source);
+    await verify(source);
+    const url='/'+relative(repoRoot,source).split(sep).join('/');
+    await to('scene.open',webTarget?{url}:{path:source});
+    assert.deepEqual((await state(to)).rows,(await state(from)).rows);
+    await stream(to,target);
+    await verify(target);
+    out.push({stage,x,pivots:expected.length});
+  }
+  const move=value=>from('transform.set',{ids:[p],channel:'position',coordinates:'world',axis:0,value});
+  await check('create',0,false);
+  await move(42.25);
+  await check('move',42.25,true);
+  await from('edit.history',{action:'undo'});
+  await check('undo',0,false);
+  await from('edit.history',{action:'redo'});
+  await check('redo',42.25,true);
+  await move(0);
+  await check('return',0,true);
+  await from('scene.group',{ids:[a,b]});
+  await check('group',0,true);
+  await from('scene.new');
+  await to('scene.new');
+  console.log('PASS',label,out.length,'explicit pivot and matrix states after cross-save');
+  return out;
+}
+
 async function direction(from,to,webTarget,dir) {
   await from('scene.new');
   await to('scene.new');
@@ -142,6 +190,7 @@ async function direction(from,to,webTarget,dir) {
   const target=join(dir,webTarget?'web-rows.hash':'native-rows.hash');
   await stream(to,target);
   const compared=await compareRecords(file,target,[H.K.version,H.K.all,...(webTarget?[]:[H.K.camera]),
+    ...[p,b,a].map(hash=>H.address(hash,'pivot')),
     ...first.flatMap(({hash,parent})=>['type','name',...(parent?['parent']:[]),...(hash===p||hash===z?['matrix']:[])]
       .map(k=>H.address(hash,k)))]);
   const steps=[];
@@ -206,7 +255,8 @@ async function direction(from,to,webTarget,dir) {
   const payload=await groupNames(from,to,webTarget,dir);
   console.log('PASS',label,payload.names,'exact group names, visibility and enable flags in both readers');
   console.log('PASS',label,'identical encoded records after cross-save',compared,payload.compared);
-  return {label,transfer,owners:owners.map(h=>names.get(h)),steps,payload,compared};
+  const pivots=await pivotPresence(from,to,webTarget,dir);
+  return {label,transfer,owners:owners.map(h=>names.get(h)),steps,payload,compared,pivots};
 }
 
 // The 12-value perspective record and the 23-value layout record are

@@ -370,6 +370,7 @@ struct EntitySnapshot {
     // Only group authoring entries exchange mutable properties on removal.
     bool             groupPayload = false;
     bool             folded = false;
+    bool             hasGroupPivot = false;
     i32              siblingOrder = kInvalidSiblingOrder;
 
     bool               hasInstance    = false;
@@ -435,7 +436,10 @@ struct TransformDeltaEntry {
         }
     };
     std::vector<Item> items;
-    u64 approxBytes() const { return sizeof(TransformDeltaEntry) + items.capacity() * sizeof(Item); }
+    std::vector<Guid128> frozenGroupPivots{};
+    u64 approxBytes() const {
+        return sizeof(TransformDeltaEntry) + items.capacity() * sizeof(Item) + frozenGroupPivots.capacity() * sizeof(Guid128);
+    }
 };
 
 // =============================================================================
@@ -458,6 +462,7 @@ struct HistoryPositionOp {
     Guid128 owner;
     editor::PositionChange change;
     u64 beforeMetres = 0, afterMetres = 0;
+    std::vector<Guid128> frozenGroupPivots{};
 
     static HistoryPositionOp capture(Guid128 owner, const SceneFrame& before, const SceneFrame& after);
     bool apply(SceneFrame& frame, bool inverse) const;
@@ -688,6 +693,7 @@ public:
     void setEnabled(EntityId id, bool enabled);
     bool isFolded(EntityId id) const;
     bool setFolded(EntityId id, bool folded);
+    bool hasGroupPivot(u32 slot) const { return groupPivots_[slot]; }
     void setSelected(EntityId id, bool selected);
     void toggleSelected(EntityId id);
     void setSelection(std::span<const EntityId> ids);
@@ -1269,6 +1275,8 @@ private:
     bool exchangeSelection(HistorySelection& saved);
     void writeRowKeys(const HistoryRowsOp& edit, bool inverse);
     bool exchangeRows(HistoryRowsOp& saved, bool inverse, bool unchanged);
+    void freezeGroupPivots(EntityId owner, std::vector<Guid128>& frozen);
+    void replayGroupPivots(std::span<const Guid128> frozen, bool inverse);
     bool transferHistory(bool isUndo);
     bool replayHistory(HistoryEntry& entry, editor::ReplayOrder replay);
     bool applyHistoryOp(HistoryOp& op, bool isUndo, bool unchanged);
@@ -1324,6 +1332,9 @@ private:
     std::vector<u8>               flags_;
     // One document bit per dense owner. Keep HASH folding separate from kEntityHovered.
     std::vector<bool>             folded_;
+    // Group pivots have an implicit value at the origin. A frozen or
+    // explicitly authored origin must still be written on the next save.
+    std::vector<bool>             groupPivots_;
     std::vector<u8>               dirtyTransform_;
     std::vector<u8>               dirtyGpu_;
     std::vector<std::string>      names_;
@@ -1425,6 +1436,8 @@ private:
     mutable std::vector<u32> childOffsets_;
     mutable std::vector<u32> childSlots_;
     mutable u64             childIndexRevision_ = 0;
+    EntityId                frozenGroupRoot_ = EntityId::invalid();
+    u64                     frozenGroupRevision_ = 0;
 
     // Topological depth-sorted execution order (parent depth < child depth)
     std::vector<u32> depthOrder_;

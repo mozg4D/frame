@@ -697,6 +697,7 @@ EntitySnapshot SceneStore::snapshotEntity(EntityId id) const {
     snap.matType      = matTypes_[slot];
     snap.flags        = flags_[slot];
     snap.folded       = folded_[slot];
+    snap.hasGroupPivot = groupPivots_[slot];
     snap.siblingOrder = siblingOrders_[slot];
     if (auto it = instanceParams_.find(id.raw); it != instanceParams_.end()) {
         snap.hasInstance = true; snap.instanceParams = it->second;
@@ -785,6 +786,7 @@ static void installGroupPayload(EntityCreateDesc& row, const editor::GroupPayloa
     row.name = payload.name;
     row.local = payload.local;
     row.pivot = payload.pivot;
+    row.hasExplicitPivot = payload.hasPivot;
     row.flags = groupFlags(row.flags, payload);
 }
 
@@ -792,7 +794,8 @@ bool SceneStore::saveGroupPayload(EntitySnapshot& snap, u32 slot, bool transfer)
     const u8 flags = flags_[slot];
     editor::GroupPayload saved;
     if (!editor::writeGroupPayload(saved, {names_[slot], localTransforms_[slot], localPivots_[slot],
-            (flags & kEntityVisible) != 0, (flags & kEntityEnabled) != 0, true, true},
+            (flags & kEntityVisible) != 0, (flags & kEntityEnabled) != 0, true,
+            groupPivots_[slot] || localPivots_[slot] != SceneFrame{}},
             editor::GroupTransfer::Capture)) return false;
     if (transfer) {
         // The row is about to be destroyed. Give it the old allocation
@@ -803,6 +806,7 @@ bool SceneStore::saveGroupPayload(EntitySnapshot& snap, u32 slot, bool transfer)
     }
     snap.local = saved.local;
     snap.pivot = saved.pivot;
+    snap.hasGroupPivot = saved.hasPivot;
     snap.flags = groupFlags(snap.flags, saved);
     snap.folded = folded_[slot];
     snap.groupPayload = true;
@@ -816,11 +820,12 @@ EntityId SceneStore::restoreEntitySnapshot(const EntitySnapshot& snap) {
     d.parent      = snap.parentGuid.isValid() ? findByGuid(snap.parentGuid) : EntityId::invalid();
     d.flags       = static_cast<u8>(snap.flags & ~kEntityHovered);
     d.folded      = snap.folded;
+    d.hasExplicitPivot = snap.hasGroupPivot;
     if (snap.groupPayload) {
         editor::GroupPayload payload;
         if (snap.kind != EntityKind::Group || !editor::writeGroupPayload(payload,
             {snap.name, snap.local, snap.pivot, (snap.flags & kEntityVisible) != 0,
-             (snap.flags & kEntityEnabled) != 0, true, true}, editor::GroupTransfer::Restore)) return EntityId::invalid();
+             (snap.flags & kEntityEnabled) != 0, true, snap.hasGroupPivot}, editor::GroupTransfer::Restore)) return EntityId::invalid();
         installGroupPayload(d, payload);
     } else {
         d.name = snap.name;
@@ -889,6 +894,7 @@ void SceneStore::restoreCompactMeshBatch(std::span<const CompactMeshDeleteRecord
     matTypes_.reserve(newCap);
     flags_.reserve(newCap);
     folded_.reserve(newCap);
+    groupPivots_.reserve(newCap);
     dirtyTransform_.reserve(newCap);
     dirtyGpu_.reserve(newCap);
     names_.reserve(newCap);
@@ -919,6 +925,7 @@ void SceneStore::restoreCompactMeshBatch(std::span<const CompactMeshDeleteRecord
         matTypes_.push_back(rec.matType);
         flags_.push_back(static_cast<u8>(rec.flags & ~(kEntitySelected | kEntityHovered)));
         folded_.push_back(rec.folded);
+        groupPivots_.push_back(false);
         dirtyTransform_.push_back(1u);
         dirtyGpu_.push_back(1u);
         names_.emplace_back();
