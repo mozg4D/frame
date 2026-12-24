@@ -616,7 +616,7 @@ bool SceneStore::applyHistoryOp(HistoryOp& op, bool isUndo, bool unchanged) {
             setLocalTransform(target, local);
         } else if constexpr (std::is_same_v<T, HistoryRowsOp>) {
             if (!item.placements.empty()) {
-                ok = exchangeBrowserRows(item, isUndo, unchanged);
+                ok = exchangeRows(item, isUndo, unchanged);
                 return;
             }
             ok = exchangeSelection(item.selection);
@@ -762,15 +762,14 @@ bool SceneStore::transferHistory(bool isUndo) {
 
 bool SceneStore::replayHistory(HistoryEntry& entry, bool isUndo) {
     bool restored = true;
-    // A single Browser drop ends with the order record. The preceding
-    // parent writes change the structure revision but never the flat order.
-    // Compare at entry boundaries so both directions can reuse the same
-    // sparse projection. Other edits must resolve against live positions.
-    auto* drop = entry.ops.empty() ? nullptr : std::get_if<HistoryRowsOp>(&entry.ops.back());
-    const bool unchanged = drop && !drop->placements.empty() && drop->placementRevision == structureRevision_ &&
-        std::all_of(entry.ops.begin(), entry.ops.end() - 1, [](const HistoryOp& op) {
-            return std::holds_alternative<HistoryReparentOp>(op);
-        });
+    // Compare before the entry's own parent and lifetime writes. A
+    // combined transaction can have several different sets of live rows.
+    // Only reuse the sparse projection for the complete original edit.
+    HistoryRowsOp* order = nullptr;
+    for (auto& op : entry.ops) if (auto* item = std::get_if<HistoryRowsOp>(&op)) {
+        if (item->stepCount == entry.ops.size() && item->placementRevision == structureRevision_) order = item;
+        break;
+    }
     // Preserve navigated Camera world frames across non-authored-camera hierarchy/reparent/object-copy Undo
     // (AGENTS.md:57,58: navigated cameras keep their frames; newly restored copied cameras keep authored placement)
     std::vector<std::pair<Guid128, Mat4d>> preservedNavCamWorlds;
@@ -828,7 +827,7 @@ bool SceneStore::replayHistory(HistoryEntry& entry, bool isUndo) {
                 if (id.isValid()) pendingDestroy.push_back(id);
                 else restored = false;
             } else {
-                if (!applyHistoryOp(op, isUndo, unchanged)) restored = false;
+                if (!applyHistoryOp(op, isUndo, order != nullptr)) restored = false;
             }
         }
         if (!pendingDestroy.empty()) destroyEntitiesBatch(pendingDestroy);
@@ -846,7 +845,7 @@ bool SceneStore::replayHistory(HistoryEntry& entry, bool isUndo) {
     if (animation_.hasTracks()) {
         animation_.evaluateIntoScene(*this, animation_.timeline().currentFrame);
     }
-    if (unchanged && restored) drop->placementRevision = structureRevision_;
+    if (order && restored) order->placementRevision = structureRevision_;
     return restored;
 }
 

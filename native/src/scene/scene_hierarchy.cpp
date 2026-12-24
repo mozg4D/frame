@@ -303,10 +303,14 @@ void SceneStore::writeRowKeys(const HistoryRowsOp& edit, bool inverse) {
     fullGpuUploadPending_ = true;
 }
 
-// Browser drops have an order dependency even when no parent changed.
+static bool earlierGuid(Guid128 a, Guid128 b) {
+    return a.hi != b.hi ? a.hi < b.hi : a.lo < b.lo;
+}
+
+// Group edits and Browser drops have order dependencies even when no parent changed.
 // Resolve all GUIDs against the current flat order. Previously assigned
 // keys are hints for preserving exact gaps across an ordinary exchange.
-bool SceneStore::exchangeBrowserRows(HistoryRowsOp& saved, bool inverse, bool unchanged) {
+bool SceneStore::exchangeRows(HistoryRowsOp& saved, bool inverse, bool unchanged) {
     const auto earlier = [&](u32 a, u32 b) {
         return siblingOrders_[a] != siblingOrders_[b] ? siblingOrders_[a] < siblingOrders_[b] : a < b;
     };
@@ -337,11 +341,24 @@ bool SceneStore::exchangeBrowserRows(HistoryRowsOp& saved, bool inverse, bool un
     };
     std::vector<editor::RowWrite> writes;
     writes.reserve(saved.placements.size());
+    const auto groups = saved.insert ? std::span<const Guid128>(&saved.placements.front().owner, 1) :
+        std::span<const Guid128>(saved.retired);
+    const auto affectedGroup = [&](Guid128 id) {
+        return std::binary_search(groups.begin(), groups.end(), id, earlierGuid);
+    };
+    const bool erase = saved.insert == inverse;
     for (const auto& p : saved.placements) {
-        const auto next = p.neighbor.isValid() ? position(p.neighbor) : editor::noParent;
+        if (erase && affectedGroup(p.owner)) continue;
+        const auto owner = position(p.owner);
+        u32 next = p.neighbor.isValid() ? position(p.neighbor) : editor::noParent;
         if (p.neighbor.isValid() && next == kInvalidU32) return false;
-        writes.push_back({position(p.owner), next, 0});
+        if (saved.insert && !p.neighbor.isValid() && size > 1) next = owner == 0 ? 1u : 0u;
+        writes.push_back({owner, next, 0});
     }
+    // Lifetime records remove these slots later. Put them in a trailing
+    // run so the inverse skips them when finding each surviving neighbor.
+    if (erase) for (const auto id : groups) writes.push_back({position(id), editor::noParent, 0});
+    if (writes.size() != saved.placements.size() || groups.size() > size) return false;
     std::vector<editor::RowPlacement> prior(writes.size());
     if (!editor::writeRowOrder(writes, prior, size)) return false;
 
@@ -356,7 +373,8 @@ bool SceneStore::exchangeBrowserRows(HistoryRowsOp& saved, bool inverse, bool un
     int64_t last = kInvalidSiblingOrder;
     size_t removed = 0, placed = 0;
     u32 read = 0;
-    for (u32 i = 0; i < size; ++i) {
+    const auto survivors = size - (erase ? static_cast<u32>(groups.size()) : 0u);
+    for (u32 i = 0; i < survivors; ++i) {
         while (removed < prior.size() && prior[removed].row == read) {
             ++removed;
             ++read;
@@ -367,7 +385,7 @@ bool SceneStore::exchangeBrowserRows(HistoryRowsOp& saved, bool inverse, bool un
         const auto hint = hints.find(slot);
         const i32 old = siblingOrders_[slot];
         const int64_t preferred = hint == hints.end() ? old : hint->second;
-        const int64_t upper = INT32_MAX - 16LL - (size - i - 1);
+        const int64_t upper = INT32_MAX - 16LL - (survivors - i - 1);
         last = std::clamp(preferred, last + 1, upper);
         if (last != preferred) resolved.wasCustom = true;
         if (old != last) {
@@ -376,11 +394,16 @@ bool SceneStore::exchangeBrowserRows(HistoryRowsOp& saved, bool inverse, bool un
         }
     }
     if (!exchangeSelection(saved.selection)) return false;
-    for (size_t i = 0; i < prior.size(); ++i) {
+    // A new group always returns to the same anchor. For promotion the
+    // two sets of neighbors form the next sparse projection together,
+    // regardless of how the owners changed their relative order.
+    if (!saved.insert) for (size_t i = 0; i < prior.size(); ++i) {
         const auto p = prior[i];
         const auto opposite = unchanged ? saved.placements[i].neighbor : Guid128{};
-        saved.placements[i] = {guids_[slots[p.row]],
-                               p.neighbor == editor::noParent ? Guid128{} : guids_[slots[p.neighbor]], opposite};
+        const auto owner = guids_[slots[p.row]];
+        const auto neighbor = p.neighbor == editor::noParent || (inverse && affectedGroup(owner)) ?
+            Guid128{} : guids_[slots[p.neighbor]];
+        saved.placements[i] = {owner, neighbor, opposite};
     }
     if (last >= nextSiblingOrder_) nextSiblingOrder_ = static_cast<i32>(last + 16);
     writeRowKeys(resolved, inverse);
@@ -477,6 +500,7 @@ bool SceneStore::moveBrowserRows(std::span<const EntityId> roots, EntityId targe
     if (last >= nextSiblingOrder_) nextSiblingOrder_ = static_cast<i32>(last + 16);
     writeRowKeys(state, false);
     state.placementRevision = structureRevision_;
+    state.stepCount = hist.ops.size() + 1;
     if (primarySelected_ != focus && (flags_[handles_.toDense(focus)] & kEntitySelected)) {
         primarySelected_ = focus;
         ++selectionRevision_;
@@ -966,6 +990,63 @@ u32 SceneStore::ungroup(std::span<const EntityId> ids, bool recordUndo) {
     return applyHierarchy(editor::HierarchyOp::Ungroup, ids, {}, recordUndo);
 }
 
+// Keep the next untouched row of each affected run without sorting the
+// whole store. Project only the affected rows and their first successors.
+// Multiple promoted children share the successor of their removed parent.
+static bool capturePromotion(HistoryRowsOp& state, std::span<const editor::HierarchyWrite> writes,
+                             std::span<const u32> slots, std::span<const i32> keys, std::span<const Guid128> ids) {
+    const auto earlier = [&](u32 a, u32 b) { return keys[a] != keys[b] ? keys[a] < keys[b] : a < b; };
+    std::vector<u32> affected;
+    affected.reserve(writes.size());
+    for (const auto& w : writes) {
+        affected.push_back(slots[w.node]);
+        if (w.removes()) state.retired.push_back(ids[slots[w.node]]);
+    }
+    std::sort(state.retired.begin(), state.retired.end(), earlierGuid);
+    std::sort(affected.begin(), affected.end(), earlier);
+    std::vector<u32> next(affected.size(), kInvalidU32);
+    const i32 firstKey = keys[affected.front()], lastKey = keys[affected.back()];
+    int64_t upper = static_cast<int64_t>(INT32_MAX) + 1;
+    for (u32 i = 0; i < keys.size(); ++i) {
+        // Scan in dense slot order. At equal keys the first candidate
+        // wins, so later slots at or above its key cannot improve it.
+        const i32 key = keys[i];
+        if (key < firstKey || key >= upper) continue;
+        if (key > lastKey) {
+            upper = key;
+            next.back() = i;
+            continue;
+        }
+        const auto it = std::lower_bound(affected.begin(), affected.end(), i, earlier);
+        if (it == affected.begin() || (it != affected.end() && *it == i)) continue;
+        if (it == affected.end()) upper = key;
+        auto& target = next[static_cast<size_t>(it - affected.begin() - 1)];
+        if (target == kInvalidU32 || earlier(i, target)) target = i;
+    }
+    std::vector<u32> projection, source(affected.size());
+    projection.reserve(affected.size() * 2);
+    for (size_t i = 0; i < affected.size(); ++i) {
+        source[i] = static_cast<u32>(projection.size());
+        projection.push_back(affected[i]);
+        if (next[i] != kInvalidU32) projection.push_back(next[i]);
+    }
+    std::vector<editor::RowWrite> moved;
+    moved.reserve(affected.size());
+    for (u32 pos : source) moved.push_back({pos, editor::noParent, 0});
+    std::vector<editor::RowPlacement> inverse(moved.size());
+    if (!editor::writeRowOrder(moved, inverse, static_cast<u32>(projection.size()))) return false;
+    state.placements.reserve(affected.size());
+    for (const auto& p : inverse)
+        state.placements.push_back({ids[projection[p.row]], p.neighbor == editor::noParent ?
+            Guid128{} : ids[projection[p.neighbor]], {}});
+    const auto index = [&](u32 row) {
+        return static_cast<size_t>(std::lower_bound(affected.begin(), affected.end(), slots[row], earlier) - affected.begin());
+    };
+    for (const auto& w : writes) if (!w.removes())
+        state.placements[index(w.node)].opposite = state.placements[index(w.anchor)].neighbor;
+    return true;
+}
+
 u32 SceneStore::applyHierarchy(editor::HierarchyOp op, std::span<const EntityId> ids,
                                const std::string& name, bool recordUndo) {
     using namespace editor;
@@ -1053,6 +1134,12 @@ u32 SceneStore::applyHierarchy(editor::HierarchyOp op, std::span<const EntityId>
         }
     }
     const u32 anchor = slot(writes.front().anchor);
+    if (recordUndo) {
+        if (creates) {
+            state.insert = true;
+            state.placements.push_back({birth.owner, guid(entity(writes.front().anchor)), {}});
+        } else if (!capturePromotion(state, writes, slots, siblingOrders_, guids_)) return 0;
+    }
     i32 groupOrder = kInvalidSiblingOrder;
     bool dense = false;
     if (creates) {
@@ -1145,7 +1232,12 @@ u32 SceneStore::applyHierarchy(editor::HierarchyOp op, std::span<const EntityId>
     }
     setSelectionWithPrimary(selected, selected.empty() ? EntityId::invalid() : selected.front());
     if (!groups.empty()) destroyEntitiesBatch(groups);
-    if (recordUndo) commitHistory(std::move(hist));
+    if (recordUndo) {
+        auto& order = std::get<HistoryRowsOp>(hist.ops[creates ? 1 : 0]);
+        order.stepCount = hist.ops.size();
+        order.placementRevision = structureRevision_;
+        commitHistory(std::move(hist));
+    }
     return creates ? 1u : static_cast<u32>(groups.size());
 }
 

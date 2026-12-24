@@ -471,7 +471,12 @@ struct HistoryRowsOp {
     struct Placement { Guid128 owner, neighbor, opposite; };
     std::vector<Key> keys;
     std::vector<Placement> placements;
+    // Inverse placement includes the groups to restore. Their forward
+    // positions are omitted from the final row projection on promotion.
+    std::vector<Guid128> retired;
     u64 placementRevision = 0;
+    size_t stepCount = 0;
+    bool insert = false;
     bool wasCustom = false;
     HistorySelection selection;
 };
@@ -1253,7 +1258,7 @@ private:
     void publishHistory(HistoryEntry&& entry);
     bool exchangeSelection(HistorySelection& saved);
     void writeRowKeys(const HistoryRowsOp& edit, bool inverse);
-    bool exchangeBrowserRows(HistoryRowsOp& saved, bool inverse, bool unchanged);
+    bool exchangeRows(HistoryRowsOp& saved, bool inverse, bool unchanged);
     bool transferHistory(bool isUndo);
     bool replayHistory(HistoryEntry& entry, bool isUndo);
     bool applyHistoryOp(HistoryOp& op, bool isUndo, bool unchanged);

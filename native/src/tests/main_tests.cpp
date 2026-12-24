@@ -17742,6 +17742,88 @@ static void testPortableUngroup(JobSystem& jobs) {
         CHECK((redo ? doc.undo() : doc.redo()) && order() == prior && replay() && order() == expected,
               "Subsequent reversal exchanges the repaired order");
     }
+    // A retired group occupies a position only on the side that restores
+    // it. Its following live neighbor can change handle and order key.
+    for (const std::string_view kind : {"wrap", "empty", "promote", "multi"}) for (bool redo : {false, true}) {
+        const bool wrap = kind == "wrap", empty = kind == "empty", multi = kind == "multi";
+        if ((wrap && !redo) || (empty && redo)) continue;
+        SceneStore doc;
+        const auto tail = doc.createGroup({}, "Tail");
+        const auto group = wrap ? EntityId::invalid() : doc.createGroup({}, "G");
+        const auto a = empty ? EntityId::invalid() : doc.createGroup(group, "A");
+        const auto second = multi ? doc.createGroup({}, "H") : EntityId::invalid();
+        const auto gap = doc.createGroup({}, "Gap");
+        const auto b = empty ? EntityId::invalid() : doc.createGroup(group, "B");
+        if (multi) doc.createGroup(second, "C");
+        doc.clearSelection();
+        doc.clearHistory();
+        if (wrap) CHECK(doc.group(std::array{a, b}, "G").isValid(), "Wrap an interleaved pair");
+        else if (multi) CHECK(doc.ungroup(std::array{group, second}) == 2, "Promote both interrupted branches");
+        else CHECK(doc.ungroup(std::array{group}) == 1, "Promote one branch");
+        if (redo) CHECK(doc.undo(), "Prepare the forward group transfer");
+        const auto anchor = wrap ? b : empty || redo ? tail : gap;
+        auto snap = doc.snapshotEntity(anchor);
+        doc.destroyEntity(anchor);
+        const auto order = [&] {
+            std::string result;
+            for (const auto slot : doc.authoredSlots()) {
+                if (!result.empty()) result += ' ';
+                result += doc.snapshotEntity(doc.entityIds()[slot]).name;
+            }
+            return result;
+        };
+        const auto state = [&] {
+            return std::tuple{doc.undoDepth(), doc.redoDepth(), doc.historyBytes(), doc.historyReplayRevision(),
+                doc.structureRevision(), doc.selectionRevision(), doc.selectedEntity(), doc.guids(),
+                doc.parentSlots(), doc.localFrames(), order()};
+        };
+        const auto replay = [&] { return redo ? doc.redo() : doc.undo(); };
+        const auto before = state();
+        CHECK(!replay() && !replay() && state() == before, "A missing group neighbor prevents the complete transfer");
+        snap.siblingOrder = anchor == tail ? -999 : 100;
+        const auto repaired = doc.restoreEntitySnapshot(snap);
+        CHECK(doc.isAlive(repaired) && repaired != anchor, "Recover the original neighbor with a different handle");
+        const auto live = order();
+        const auto expected = wrap ? "Gap A Tail G B" : empty ? "G Tail Gap" :
+            multi ? (redo ? "C B A Tail Gap" : "H A G Tail C B Gap") :
+            redo ? "B A Tail Gap" : "A G Tail B Gap";
+        CHECK(replay() && order() == expected, "Use the new location of the repaired group neighbor");
+        CHECK((redo ? doc.undo() : doc.redo()) && order() == live && replay() && order() == expected,
+              "Repeat both directions around the repaired group neighbor");
+    }
+    // Neither an old dense index nor a correct key alone can prove that
+    // a missing neighbor still exists during a compound exchange.
+    for (bool redo : {false, true}) {
+        SceneStore doc;
+        const auto tail = doc.createGroup({}, "Tail");
+        const auto g = doc.createGroup({}, "G");
+        doc.createGroup(g, "A");
+        const auto gap = doc.createGroup({}, "Gap");
+        doc.createGroup(g, "B");
+        const auto other = doc.createGroup({}, "Other");
+        doc.clearSelection();
+        doc.clearHistory();
+        CHECK(doc.beginAtomicBatch(2), "Start a group and pose transaction");
+        const auto place = [&] { return doc.setObjectPositionMm(other, 0, 42.25, false, true); };
+        if (redo) CHECK(place(), "Set a pose before the promotion");
+        CHECK(doc.ungroup(std::array{g}) == 1, "Promote the group in the transaction");
+        if (!redo) CHECK(place(), "Set a pose after the promotion");
+        CHECK(doc.commitAtomicBatch(), "Commit one group and pose exchange");
+        if (redo) CHECK(doc.undo(), "Prepare a compound forward transfer");
+        const auto anchor = redo ? tail : gap;
+        const auto saved = doc.snapshotEntity(anchor);
+        doc.destroyEntity(anchor);
+        const auto before = std::tuple{doc.undoDepth(), doc.redoDepth(), doc.historyBytes(), doc.structureRevision(),
+            doc.transformRevision(), doc.selectionRevision(), doc.localFrames(), doc.parentSlots()};
+        for (int i = 0; i < 2; ++i) {
+            const bool rejected = !(redo ? doc.redo() : doc.undo());
+            const auto after = std::tuple{doc.undoDepth(), doc.redoDepth(), doc.historyBytes(), doc.structureRevision(),
+                doc.transformRevision(), doc.selectionRevision(), doc.localFrames(), doc.parentSlots()};
+            CHECK(rejected && before == after, "Missing neighbor rejects before the first position write");
+        }
+        CHECK(doc.isAlive(doc.restoreEntitySnapshot(saved)) && (redo ? doc.redo() : doc.undo()),
+              "Retry after restoring the missing owner");
+    }
 
     SceneStore sc;
     CommandBus bus;

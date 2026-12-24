@@ -257,11 +257,11 @@ def public_rows(scan, sources, registry):
         'Resolve saved GUIDs against the target rows before publishing ordered membership and primary focus. Host journals retain the opposite selection.',
         'U2.2', 'shared')
     add('edit.history', 'portable Browser row order', locate(sources, 'editor/ungroup.cpp', 'bool writeRowOrder(') +
-        locate(sources, 'scene/scene_hierarchy.cpp', 'bool SceneStore::exchangeBrowserRows(', 'editor::writeRowOrder(moved', 'editor::writeRowOrder(writes') +
-        locate(sources, 'scene/scene_history.cpp', 'ok = exchangeBrowserRows(') +
+        locate(sources, 'scene/scene_hierarchy.cpp', 'bool SceneStore::exchangeRows(', 'editor::writeRowOrder(moved, prior', 'editor::writeRowOrder(writes') +
+        locate(sources, 'scene/scene_history.cpp', 'ok = exchangeRows(') +
         locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_write_row_order_v1(') +
-        locate(sources, WEB, 'function resolveRowOrder(', 'ex.frame_wasm_write_row_order_v1('),
-        'Resolve moved branches by live GUID, preserve untouched row order and exchange the prior neighbors on replay.',
+        locate(sources, WEB, 'function resolveRowOrder(', 'function resolveGroupSlot(', 'ex.frame_wasm_write_row_order_v1('),
+        'Resolve drops, group insertion and promotion by live GUID. Preserve untouched row order and exchange prior neighbors on replay.',
         'U2.2', 'shared')
     add('scene.update', 'portable Browser drop', locate(sources, 'editor/ungroup.cpp', 'bool moveRows(') +
         locate(sources, 'scene/scene_hierarchy.cpp', 'editor::moveRows(') +

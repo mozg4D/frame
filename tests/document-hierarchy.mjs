@@ -1092,6 +1092,61 @@ export async function nestedCreation(host,call,raw=call){
   return states;
 }
 
+// The caller mutates only a private scratch document between two commands.
+export async function groupAnchorReplay(page){
+  const call=(name,args={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]);
+  const history=action=>call('edit.history',{action});
+  const create=async(name,parent)=>(await call('scene.create',{type:'group',name,...parent&&{parent}})).hash;
+  let states=0;
+  for(const kind of ['wrap','empty','promote','multi'])for(const redo of [false,true]){
+    const wrap=kind==='wrap',empty=kind==='empty',multi=kind==='multi';
+    if(wrap&&!redo||empty&&redo)continue;
+    await call('scene.new');
+    const tail=await create('Tail'),g=wrap?null:await create('G');
+    const a=empty?null:await create('A',g),h=multi?await create('H'):null;
+    const gap=await create('Gap'),b=empty?null:await create('B',g);
+    if(multi)await create('C',h);
+    await call('scene.select',{ids:[]});
+    await history('clear');
+    let wrapper;
+    if(wrap)wrapper=(await call('scene.group',{ids:[a,b]})).hash;
+    else await call('scene.ungroup',{ids:multi?[g,h]:[g]});
+    if(redo)await history('undo');
+    const anchor=wrap?b:empty||redo?tail:gap;
+    const id=await page.evaluate(hash=>{
+      const n=frameNodeByHash(hash);n.nativeHash=FrameHash.newId();return n.id;
+    },anchor);
+    const read=async()=>[await history('status'),await page.evaluate(()=>({
+      rows:nodes.map(n=>[n.id,n.nativeHash,n.parent]),focusId,members:[...selected],poses:frameEngine.poseSnapshot()
+    }))];
+    const action=redo?'redo':'undo',prior=await read();
+    for(let i=0;i<2;i++){
+      const code=await page.evaluate(action=>frameAI.call('edit.history',{action}).then(()=>null,e=>e.code),action);
+      assert.equal(code,'HISTORY_CONFLICT');
+      assert.deepEqual(await read(),prior);
+    }
+    const live=await page.evaluate(([id,hash,first])=>{
+      const row=node(id);
+      row.nativeHash=hash;row.id='repaired-anchor';
+      const rest=nodes.filter(n=>n!==row);
+      nodes=first?[row,...rest]:[...rest,row];
+      return nodes.map(n=>n.nativeHash);
+    },[id,anchor,anchor===tail]);
+    const expected=wrap?'Gap A Tail G B':empty?'G Tail Gap':multi?
+      redo?'C B A Tail Gap':'H A G Tail C B Gap':
+      redo?'B A Tail Gap':'A G Tail B Gap';
+    for(const step of [action,redo?'undo':'redo',action]){
+      assert.equal((await history(step)).changed,true);
+      const {objects}=await call('scene.inspect');
+      if(step===action)assert.equal(objects.map(n=>n.hash===wrapper?'G':n.name).join(' '),expected,kind+' '+step);
+      else assert.deepEqual(objects.map(n=>n.hash),live,kind+' opposite');
+      states++;
+    }
+  }
+  console.log('PASS PWA',states,'group exchanges around repaired order anchors');
+  return states;
+}
+
 // Undo and Redo retain a neighboring Browser row, including changes made
 // after the edit. The group's children straddle the unrelated branch.
 export async function groupBranchScope(page){
