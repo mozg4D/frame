@@ -344,6 +344,79 @@ export async function objectSelection(host,call,raw) {
   return checks;
 }
 
+// A returned group is a public object descriptor. It is also available to
+// the next command as a batch reference. Compare it with a fresh read while
+// the camera, membership and world frames are unchanged.
+export async function groupReplies(host,call,raw=call){
+  await call('scene.new');
+  await call('view.set',{index:0,single:true});
+  // Hub clients expose decoded results. At the direct boundary require
+  // structured data even when the old message field contains valid JSON.
+  const edit=async(name,args)=>{
+    if(raw===call)return call(name,args);
+    const envelope=await raw(name,args);
+    assert.ok(envelope.ok && envelope.result,host+' structured '+name);
+    return envelope.result;
+  };
+  let checks=0;
+  const compare=async(label,reply,hash=reply.hash)=>{
+    assert.match(hash,/^[0-9a-f]{32}$/,host+' '+label+' hash');
+    const s=await call('scene.inspect');
+    const expected=s.objects.find(o=>o.hash===hash);
+    assert.ok(expected,host+' '+label+' live identity');
+    assert.equal(expected.type,'group');
+    for(const key of ['id','hash','type','name','parent','visible','enabled','selected','editable',
+        'sources','params','matrix','pivot','worldMatrix','bounds','tags','mesh','spline','evaluation','buildError']){
+      assert.ok(Object.hasOwn(reply,key),host+' '+label+' missing '+key);
+      assert.deepEqual(reply[key],expected[key],host+' '+label+' '+key);
+    }
+    checks++;
+    return hash;
+  };
+  const create=async(name,parent)=>compare('create '+name,await edit('scene.create',{type:'group',name,...parent&&{parent}}));
+  const a=await create('A'),gap=await create('Gap'),b=await create('B');
+  await call('transform.set',{ids:[b],coordinates:'world',channel:'position',axis:0,value:42.25});
+  await compare('parent',await edit('scene.update',{id:a,parent:b}),a);
+  const c=await create('C',b);
+  const wrap=async label=>{
+    const group=await edit('scene.group',{ids:[gap,b]});
+    await compare(label+' wrap',group);
+    assert.deepEqual(group.sources,[b,gap]);
+    const lifted=await edit('scene.ungroup',{ids:[group.hash]});
+    assert.deepEqual(lifted.objects.map(o=>o.hash),[b,gap]);
+    for(const o of lifted.objects)await compare(label+' promote '+o.name,o);
+  };
+  await wrap('empty');
+  await call('view.set',{index:1,single:true});
+  const renamed=await edit('scene.update',{id:b,name:'Renamed',enabled:false,visible:false});
+  await compare('disabled',renamed,b);
+  assert.deepEqual(renamed.sources,[c,a]);
+  await compare('enabled',await edit('scene.update',{id:b,enabled:true,visible:true}),b);
+  const solid=await call('scene.create',{type:'cube',name:'Solid',parent:a});
+  await call('scene.create',{type:'target',name:'Goal',parent:a});
+  const nested=await edit('scene.update',{id:a,name:'Nested'});
+  await compare('exclude Target',nested,a);
+  assert.deepEqual(nested.sources,[solid.hash]);
+  await wrap('geometry');
+  await call('transform.set',{ids:[b],coordinates:'world',channel:'position',axis:0,value:2**54});
+  const distant=await edit('scene.update',{id:b,name:'Distant'});
+  await compare('distant world frame',distant,b);
+  assert.equal(distant.worldMatrix[12],2**54);
+  {
+    const action=await raw('api.batch',{commands:[
+      {name:'scene.update',args:{id:b,name:'Final'},as:'owner'},
+      {name:'scene.select',args:{ids:[{$ref:'owner.sources.0'}]}}
+    ]});
+    assert.equal(action.ok,true,host+' projected source reference '+JSON.stringify(action));
+    assert.deepEqual(action.results[0].result.sources,[c,a]);
+    assert.deepEqual(action.results[1].result.objects,[c]);
+    assert.deepEqual((await call('scene.inspect')).selection.objects,[c]);
+    checks++;
+  }
+  console.log('PASS',host,checks,'group replies, authored inputs, projected bounds and live handles');
+  return checks;
+}
+
 // A group lists direct inputs in authored order. Bounds comprise real geometry
 // through arbitrary descendants. Empty helpers are view-sized and never inflate
 // a parent. Measure pixels via the public projection, independently of camera

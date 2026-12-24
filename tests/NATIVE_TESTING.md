@@ -357,6 +357,14 @@ through history. A direct Target is excluded from the source list. The
 Hub runs ten states per editor. Direct calls also cover a rejected batch
 before mutation and a read-only atomic batch.
 
+Run `groupReplies` to compare 20 fields on every returned group with
+the immediate inspection. Include creation under a translated parent,
+reparenting, flags, renaming, wrapping and promoting two branches,
+geometry under a nested group, a Target and a world offset of 2^54 mm.
+Require structured JSON in the direct pipe. On both Hub targets and
+both direct hosts use `owner.sources.0` from the update result as the
+next selection in a batch. Check all 16 states per host.
+
 Run `hierarchyPrecision` for 31 states in each editor and each Hub target.
 Set A and B to 0.25 and 42.25 mm under P while P is at zero. Repeat with
 P at 2^54 mm. Wrap the two rows, then in a separate scene assign A under
@@ -559,11 +567,19 @@ keyboard input require 14 and 10. The atomic fixture including rollback
 requires 16 and 12. Check zero unowned writes in each of these four
 windows. Planning and preflight alone must not increment the counters.
 
-In the ten inspection states require ten `inspectGroups` calls on each
-host, ten successful Inspect steps and zero projections without a ticket.
+In the ten inspection states require ten `inspectGroups` calls under
+Inspect, ten successful Inspect steps and zero projections without a ticket.
 The read-only command may run during a gesture but cannot preempt a live
 batch. Check that the desktop command log retains status without copying
-the scene response.
+the scene response or the projected groups. In the reply fixture count
+13 projections under direct edits, one under Batch and 16 under Inspect.
+Both promoted groups share one projection per command. Reject any call
+without an owning ticket in either window.
+
+Use `node tests/document-timings.mjs --replies` to measure group creation,
+update, wrap and promotion through each public API. Record returned bytes
+and descriptor completeness with the 40 warm samples per launch in
+`document-replies.json`. Verify the scene outside the measured calls.
 
 Use `node tests/document-timings.mjs --parent` to time assignment, Undo
 and Redo on a stable 34-group scene. Each iteration restores A to the

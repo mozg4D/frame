@@ -10,7 +10,8 @@ const nested=process.argv.includes('--nested');
 const history=process.argv.includes('--history');
 const precision=process.argv.includes('--precision');
 const parent=process.argv.includes('--parent');
-const modes=[nested,history,precision,parent].filter(Boolean);
+const replies=process.argv.includes('--replies');
+const modes=[nested,history,precision,parent,replies].filter(Boolean);
 assert.ok(modes.length<=1,'Choose one fixture per measurement');
 const warmup=modes.length?5:2,samples=modes.length?40:10;
 const ms=x=>Number(x.toFixed(4));
@@ -224,11 +225,47 @@ async function prepareParent(call,modern){
   };
 }
 
+// Time complete API round trips. The previous EXE has no group result on
+// update and incomplete groups on creation, wrap and promotion. Keep it in
+// the comparison and record each payload size, including those differences.
+async function replayReplies(call,verify){
+  await call('scene.new');
+  const durations={},sizes={},complete={};
+  async function time(name,args){
+    const start=performance.now();
+    const result=await call(name,args);
+    durations[name]=ms(performance.now()-start);
+    sizes[name]={request:bytes([name,args]),reply:bytes(result)};
+    return result;
+  }
+  const a=await time('scene.create',{type:'group',name:'A'});
+  const b=await call('scene.create',{type:'group',name:'B'});
+  const update=await time('scene.update',{id:a.hash,name:'Updated'});
+  const wrap=await time('scene.group',{ids:[a.hash,b.hash]});
+  const promoted=await time('scene.ungroup',{});
+  const s=await call('scene.inspect');
+  assert.equal(s.objects.length,2);
+  assert.equal(s.objects.find(o=>o.hash===a.hash).name,'Updated');
+  const projected=o=>!!o?.bounds && Array.isArray(o.sources) && o.buildError===null;
+  complete.create=projected(a);
+  complete.update=projected(update);
+  complete.group=projected(wrap) && wrap.sources.length===2;
+  complete.ungroup=promoted?.objects?.length===2 && promoted.objects.every(projected);
+  if(verify){
+    assert.ok(Object.values(complete).every(Boolean));
+    assert.equal(update.hash,a.hash);
+    assert.deepEqual(wrap.sources,[b.hash,a.hash]);
+    assert.deepEqual(promoted.objects.map(o=>o.hash),[b.hash,a.hash]);
+  }
+  return {durations,sizes,fixture:{camera:digest(JSON.stringify(s.view.camera)),complete}};
+}
+
 async function measure(build,backend,counters) {
   const host=await (backend==='web'?webHost:desktopHost)(build.dir);
   try {
     assert.equal((await host.call('diagnostics.frame')).coreSourceId,build.coreSourceId);
-    const run=parent?await prepareParent(host.call,build.label!=='original'):
+    const run=replies?()=>replayReplies(host.call,build.label==='current'):
+      parent?await prepareParent(host.call,build.label!=='original'):
       precision?()=>replayPrecision(host.call,build.label==='current'):
       history?()=>replayHistory(host.call,build.label==='current'):
       nested?await prepareNested(host.call,backend==='web'||build.label!=='original'):()=>replay(host.call);
@@ -283,7 +320,7 @@ await withBuilds(async builds=>{
       }
     }
     const report={machine,source,warmup,samples,builds:builds.map(({dir,...b})=>b),runs,review};
-    const name=parent?'parent':precision?'precision':history?'history':nested?'nested':'timings';
+    const name=replies?'replies':parent?'parent':precision?'precision':history?'history':nested?'nested':'timings';
     writeFileSync(join(output,'document-'+name+'.json'),JSON.stringify(report,null,2)+'\n');
     console.log('PASS',name,'timing signals for review',review.length);
   }finally{counters.close();}

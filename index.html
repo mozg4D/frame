@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-X6RQZztTebYsHrJoi2VvnEGSmozVQvcRU6xN4eTcVB8=">
-<meta name="frame-version" content="2026 24 dec 15:21">
+<meta name="frame-wasm" content="sha256-q4/2EDskzUujDbi5uJk7wdCX7IcdjpVWWY2ToJgaumI=">
+<meta name="frame-version" content="2026 24 dec 15:57">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -72775,20 +72775,25 @@ return splinePipelinePromise;
       }
       function inspectionIndex() {
         const index = boundsOwnerIndex();
-        index.children = new Map();
-        for (const n of nodes) {
-          let list = index.children.get(n.parent);
-          if (!list) index.children.set(n.parent, list = []);
-          list.push(n);
-        }
+        index.children = frameHierarchyIndex().byParent;
         return index;
       }
       function describeMany(list){const inspection=inspectionIndex();return list.map(n=>describe(n,inspection));}
-      function inspectSceneObjects(){
-        const index=inspectionIndex();
-        if(nodes.some(n=>n.type==='group')){
-          index.groups=FrameWasmCore.inspectGroups(nodes,n=>{
-            const h=n.nativeHash,parent=frameLookupNode(n.parent,'slot');
+      function inspectSceneObjects(list=nodes,emptyGroup=false){
+        const index=emptyGroup?{meshes:new Map(),children:new Map()}:inspectionIndex();
+        if(list.some(n=>n.type==='group')){
+          // A hierarchy reply contains disjoint roots. Only their groups and
+          // descendants need scratch rows. Preserve authored order per parent.
+          const rows=list===nodes?nodes:list.filter(n=>n.type==='group');
+          const slots=list===nodes?null:new Map();
+          if(slots)for(let i=0;i<rows.length;i++){
+            const n=rows[i];
+            if(slots.has(n.id))throw Error('Invalid inspection hierarchy');
+            slots.set(n.id,i);
+            for(const child of index.children.get(n.id)||[])rows.push(child);
+          }
+          index.groups=FrameWasmCore.inspectGroups(rows,n=>{
+            const h=n.nativeHash,parent=slots?slots.get(n.parent):frameLookupNode(n.parent,'slot');
             if(n.type==='group'){
               const origin=FM.point(objectWorld(h),[0,0,0]);
               return {parent,kind:1,origin,scale:worldPerPixel(origin)};
@@ -72802,7 +72807,7 @@ return splinePipelinePromise;
             return {parent,kind,box:unionSelectionBounds(boxes)};
           });
         }
-        return nodes.map(n=>describe(n,index));
+        return list.map(n=>describe(n,index));
       }
       function selectionInfo() {
         const occurrence = objectOccurrenceTransform();
@@ -73256,7 +73261,7 @@ return splinePipelinePromise;
         await settle();
         if (placement) initializeLight(n.nativeHash, placement);
         await choose([n]);
-        return describe(n);
+        return n.type==='group'?inspectSceneObjects([n],true)[0]:describe(n);
       });
       register('morph.edit',
         'Morph Tag r248: edit pose trajectories in the native Curves editor, set region keys/options, and solve selected component targets. Display weights and pose frames use 0..100; region angles use degrees.',
@@ -73869,7 +73874,7 @@ return splinePipelinePromise;
             }
           }
           await settle();
-          return describe(n);
+          return n.type==='group'?inspectSceneObjects([n])[0]:describe(n);
         }
       );
       const docs = FrameDocumentation.create({
@@ -75231,7 +75236,7 @@ return splinePipelinePromise;
           const out = commitHierarchy(2,refs(a.ids).map(n=>n.id));
           if (!out) fail('INVALID_ARGUMENT', 'Choose objects');
           await settle();
-          return describe(out[0]);
+          return inspectSceneObjects(out)[0];
         }
       );
       register('scene.ungroup',...editorCommands['scene.ungroup'],false,
@@ -75239,7 +75244,7 @@ return splinePipelinePromise;
           const out = commitHierarchy(1,a.ids === undefined ? selected : refs(a.ids).map(n=>n.id));
           if (!out) fail('INVALID_ARGUMENT', 'Choose Group objects');
           await settle();
-          return { objects: describeMany(out) };
+          return { objects: inspectSceneObjects(out) };
         }
       );
       register('scene.connect', 'Convert one stage and connect compatible selected object families.',

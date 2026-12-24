@@ -987,24 +987,11 @@ CommandResult invokeToolFromJson(const JsonVal& callObj,
         }
     }
     const auto replay = scene.historyReplayRevision();
-    auto result = bus.dispatch(toolName, cargs, ticket);
+    auto result = bus.dispatch(toolName, cargs, ticket, CommandBus::Reply::Api);
     if (result.ok && spec && spec->result == ResultType::History && result.message.empty()) {
         result.message = formatLiveSelectionJson(scene, "object", "objects", {}, scene.historyReplayRevision() != replay);
     } else if (result.ok && spec && spec->result == ResultType::Selection && result.message.empty()) {
         result.message = formatObjectSelectionJson(scene);
-    } else if (result.ok && spec && spec->result == ResultType::GroupObject) {
-        result.message = formatCanonicalEntityJson(scene, scene.canonicalMeshes(), result.affectedEntity);
-    } else if (result.ok && spec && spec->result == ResultType::PromotedObjects) {
-        // Encode only on the JSON boundary. Menu dispatch and the bus log never
-        // materialize or retain descriptors. Dense slots can change on deletion.
-        result.message = R"({"objects":[)";
-        bool first = true;
-        for (const auto id : scene.selectionOrder()) {
-            if (!first) result.message += ',';
-            first = false;
-            result.message += formatCanonicalEntityJson(scene, scene.canonicalMeshes(), id);
-        }
-        result.message += "]}";
     }
     return result;
 }
@@ -1187,7 +1174,7 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
                 if (r.ok) {
                     // Unmigrated tools can still return a plain status string.
                     JsonVal parsed;
-                    const bool data = commandSpec(command->sVal) || (!r.message.empty() &&
+                    const bool data = r.projection || commandSpec(command->sVal) || (!r.message.empty() &&
                         (r.message.front() == '{' || r.message.front() == '[') && JsonParser(r.message).parse(parsed));
                     oss << ",\"result\":";
                     if (data) oss << r.message;
@@ -1247,7 +1234,7 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
         }
         auto result = invokeToolFromJson(root, bus, scene, nullptr);
         if (local) local->completed = result.ok;
-        if (callTool && commandSpec(callTool->sVal)) {
+        if (result.projection || (callTool && commandSpec(callTool->sVal))) {
             if (local && result.ok) return result.message;
             if (result.ok) return R"({"ok":true,"result":)" + result.message + "}";
             if (!result.code) result.code = "INVALID_ARGUMENT";

@@ -262,6 +262,7 @@ function harness(html){
  const FrameSpline={supported:['nut','bolt','washer','cube'],generators:new Set(),dependencyValid:()=>true,K:()=>kernel};
  const refs=()=>[],resolve=()=>null;
  const setViewerMode=()=>{},commit=fn=>fn(),isSplineObject=()=>false,settle=async()=>{},choose=async()=>{},describe=n=>structuredClone(n);
+ const inspectSceneObjects=list=>list.map(describe);
  ${schemaSource}\n${anyParamsSource}
  const register=(name,description,schema,readOnly,fn)=>{handler=fn;inputSchema=schema;};
  ${parameterSource}\n${factorySource}\n${extractFunction(html,'createOwner')}\n${extractFunction(html,'applyHierarchy')}

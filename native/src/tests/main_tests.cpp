@@ -17451,6 +17451,22 @@ static void testPortableUngroup(JobSystem& jobs) {
               "Inspect cannot steal an active transaction");
     }
     {
+        SceneStore sc;
+        CommandBus bus;
+        registerCoreSceneCommands(bus, sc);
+        const auto reply = executeFrameAiJson(
+            R"({"op":"call","tool":"scene.create","args":{"type":"group","name":"Result"}})", bus, sc);
+        CHECK(reply.starts_with(R"({"ok":true,"result":{)") && reply.find(R"("bounds":{)") != std::string::npos &&
+              reply.find(R"("buildError":null)") != std::string::npos, "Group creation projects a structured reply");
+        const auto id = sc.selectedEntity();
+        CHECK(sc.isAlive(id) && bus.log().back().result.affectedEntity == id &&
+              !bus.log().back().result.projection && bus.log().back().result.message == "Created Group",
+              "A group descriptor never enters the command log");
+        const auto status = bus.dispatch("scene.update", {{"id", id}, {"name", std::string("Menu")}});
+        CHECK(status.ok && !status.projection && status.message == "Updated entity",
+              "Direct command dispatch keeps a small status without projecting the branch");
+    }
+    {
         Mat4d local = Mat4d::translation({0x1p54, -11., 7.});
         local.m[0] = -2.;
         local.m[4] = .5;
