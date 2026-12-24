@@ -104,8 +104,12 @@ def link_report(registry, sources, desktop, wasm_dir):
                          and ' f ' in line and line.endswith(':ungroup.cpp.obj') for line in native.splitlines())
     parent_abi = ['frame_wasm_change_parent_v1', 'frame_wasm_order_selection_v1', 'frame_wasm_write_parents_v1']
     parent_write = 'frame::editor::writeParent'
-    if 'parent_edit.cpp' not in objects or parent_write not in pc:
-        raise ValueError('Missing portable parent writer')
+    # Release LTO folds the small write wrapper into the adapter. Require
+    # the endpoint check from its own unit and the consumer in SceneStore.
+    # The private build counts writes independently of symbol visibility.
+    parent_symbols = ['frame::editor::parentTarget', 'frame::SceneStore::installParentFrame']
+    if 'parent_edit.cpp' not in objects or not set(parent_symbols) <= pc:
+        raise ValueError('Missing parent edit or SceneStore publication evidence')
     if (parent not in pc or (selection not in pc and not selection_sort)
             or not set(parent_abi) <= functions & set(exports) & refs):
         raise ValueError('Missing parent assignment or selection order link evidence')
@@ -131,7 +135,9 @@ def link_report(registry, sources, desktop, wasm_dir):
         raise ValueError('Missing portable command service or stale eligibility export')
     summary = dict(nativeMap=digest(map_file), wasmMap=digest(wasm_file),
                    commands=dict(desktop=command_symbols, wasmExports=command_abi),
-                   parentAssignment=dict(desktop=parent, writer=parent_write, selection=selection, selectionStandalone=selection in pc,
+                   parentAssignment=dict(desktop=parent, publication=parent_symbols,
+                                         writeStandalone=parent_write in pc, wasmWriteStandalone=parent_write in web,
+                                         selection=selection, selectionStandalone=selection in pc,
                                          selectionSortHelper=selection_sort, wasmExports=parent_abi),
                    selection=dict(desktop=selection, wasmExports=selection_abi),
                    inspection=dict(desktop=inspection, wasmExport=inspect_abi, wasmStandalone=inspection in web),
