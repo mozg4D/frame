@@ -131,6 +131,24 @@ bool encodeFrameValue(const FrameValue& value, std::vector<u8>& outBytes, std::s
 bool preparePredict(std::span<const u8> raw, RecordType type, std::vector<u8>& out);
 bool restorePredict(std::span<const u8> encoded, RecordType type, std::vector<u8>& out, std::string* outError = nullptr);
 
+constexpr u32 typeWidth(RecordType t) {
+    switch (t) {
+        case RecordType::Bytes:   return 1;
+        case RecordType::Uint32:  return 4;
+        case RecordType::Ids:     return 16;
+        case RecordType::Float32: return 4;
+        case RecordType::Float64: return 8;
+        case RecordType::Text:    return 1;
+        case RecordType::Value:   return 1;
+    }
+    return 0;
+}
+
+// A zero flag uses the caller's raw bytes. Chunk slices have already
+// passed the eligibility checks on the complete record.
+u16 encodeHashBlock(RecordType type, std::span<const u8> raw, std::vector<u8>& encoded, bool chunk = false);
+bool appendHashRecord(std::vector<u8>& out, Guid128 id, RecordType type, std::span<const u8> raw, bool compress);
+
 struct RawHashRecord {
     Guid128    id{};
     RecordType type     = RecordType::Bytes;

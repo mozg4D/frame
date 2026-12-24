@@ -34,19 +34,6 @@ void setFallbackAssetRoots(std::vector<std::filesystem::path> roots) {
 
 namespace {
 
-constexpr u32 typeWidth(RecordType t) {
-    switch (t) {
-        case RecordType::Bytes:   return 1;
-        case RecordType::Uint32:  return 4;
-        case RecordType::Ids:     return 16;
-        case RecordType::Float32: return 4;
-        case RecordType::Float64: return 8;
-        case RecordType::Text:    return 1;
-        case RecordType::Value:   return 1;
-    }
-    return 0;
-}
-
 bool isValidBaseType(u16 base) {
     return base == 0 || base == 3 || base == 4 || base == 5 || base == 6 || base == 7 || base == 8;
 }
@@ -990,11 +977,37 @@ bool loadHashFile(const std::filesystem::path& path, HashDocument& outDoc, std::
     return decodeHashBytes(bytes, outDoc, outError);
 }
 
+u16 encodeHashBlock(RecordType type, std::span<const u8> raw, std::vector<u8>& encoded, bool chunk) {
+    encoded.clear();
+    if (!chunk && (raw.size() < 128 || (type == RecordType::Bytes && isPrecompressedImage(raw)))) return 0;
+    u16 flags = 0;
+    if (io::gzipCompress(raw, encoded) && encoded.size() < raw.size()) flags = kFlagZip;
+    if (type == RecordType::Float32 || type == RecordType::Uint32) {
+        std::vector<u8> predicted, zipped;
+        if (preparePredict(raw, type, predicted) && io::gzipCompress(predicted, zipped) &&
+            zipped.size() < (flags ? encoded.size() : raw.size())) {
+            encoded = std::move(zipped);
+            flags = kFlagZip | kFlagPredict;
+        }
+    }
+    return flags;
+}
+
+bool appendHashRecord(std::vector<u8>& out, Guid128 id, RecordType type, std::span<const u8> raw, bool compress) {
+    const u32 width = typeWidth(type);
+    if (!width || raw.size() % width) return false;
+    std::vector<u8> encoded;
+    const u16 flags = compress ? encodeHashBlock(type, raw, encoded) : 0;
+    const std::span<const u8> payload = flags ? std::span<const u8>(encoded) : raw;
+    writeHeader(out, static_cast<u16>(type) | flags, id, payload.size());
+    if (!payload.empty()) out.insert(out.end(), payload.begin(), payload.end());
+    return true;
+}
+
 bool encodeHashRecords(std::span<const RawHashRecord> records, std::vector<u8>& outBytes, bool compress) {
     outBytes.clear();
     for (const auto& rec : records) {
         const std::span<const u8> raw = rec.payload;
-        u16 enc = static_cast<u16>(rec.type);
         const u32 width = typeWidth(rec.type);
 
         // Canonical kFlagChunked streaming compression for large records (> 1.5 MiB)
@@ -1010,24 +1023,8 @@ bool encodeHashRecords(std::span<const RawHashRecord> records, std::vector<u8>& 
                 const size_t sz  = std::min<size_t>(blockRaw, raw.size() - off);
                 const std::span<const u8> bSlice = raw.subspan(off, sz);
                 auto& co = chunks[b];
-                std::vector<u8> best;
-                u32 bFlags = 0;
-                bool useBest = false;
-                std::vector<u8> zipped;
-                if (io::gzipCompress(bSlice, zipped) && zipped.size() < sz) {
-                    best = std::move(zipped); bFlags = kFlagZip; useBest = true;
-                }
-                if (rec.type == RecordType::Float32 || rec.type == RecordType::Uint32) {
-                    std::vector<u8> pred, predZip;
-                    if (preparePredict(bSlice, rec.type, pred) && io::gzipCompress(pred, predZip)) {
-                        const size_t curBest = useBest ? best.size() : sz;
-                        if (predZip.size() < curBest) {
-                            best = std::move(predZip); bFlags = kFlagZip | kFlagPredict; useBest = true;
-                        }
-                    }
-                }
-                if (useBest) { co.data = std::move(best); co.flags = bFlags; }
-                else         { co.data.assign(bSlice.begin(), bSlice.end()); co.flags = 0; }
+                co.flags = encodeHashBlock(rec.type, bSlice, co.data, true);
+                if (!co.flags) co.data.assign(bSlice.begin(), bSlice.end());
                 totalChunkData += co.data.size();
             }
             const u64 payloadLen = 16ull + static_cast<u64>(blockCount) * 8ull + totalChunkData;
@@ -1045,34 +1042,7 @@ bool encodeHashRecords(std::span<const RawHashRecord> records, std::vector<u8>& 
             continue;
         }
 
-        std::vector<u8> best;
-        bool useBest = false;
-
-        if (compress && raw.size() >= 128 &&
-            !(rec.type == RecordType::Bytes && isPrecompressedImage(raw))) {
-            std::vector<u8> zipped;
-            if (io::gzipCompress(raw, zipped) && zipped.size() < raw.size()) {
-                best = std::move(zipped);
-                enc = static_cast<u16>(rec.type) | kFlagZip;
-                useBest = true;
-            }
-            if (rec.type == RecordType::Float32 || rec.type == RecordType::Uint32) {
-                std::vector<u8> pred, predZip;
-                if (preparePredict(raw, rec.type, pred) && io::gzipCompress(pred, predZip)) {
-                    const size_t curBest = useBest ? best.size() : raw.size();
-                    if (predZip.size() < curBest) {
-                        best = std::move(predZip);
-                        enc = static_cast<u16>(rec.type) | kFlagZip | kFlagPredict;
-                        useBest = true;
-                    }
-                }
-            }
-        }
-
-        const u8* ptr = useBest ? best.data() : raw.data();
-        const size_t len = useBest ? best.size() : raw.size();
-        writeHeader(outBytes, enc, rec.id, static_cast<u64>(len));
-        if (len) outBytes.insert(outBytes.end(), ptr, ptr + len);
+        if (!appendHashRecord(outBytes, rec.id, rec.type, raw, compress)) return false;
     }
     return true;
 }

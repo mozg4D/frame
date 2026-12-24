@@ -792,6 +792,10 @@ Undo of a successful batch, another rollback with Redo pending and Redo.
 Repeat the transfer with seven disabled, hidden groups. Check each name's
 UTF-8 bytes including empty text, leading U+FEFF, whitespace, non-BMP text
 and a compressed value. Compare both readers and the omitted default.
+Save the reopened document immediately. Compare complete encoded records
+at matching addresses, including headers and compressed payloads. Require
+the owners, version, non-default names, types, parents, non-identity local
+frames and hidden flags from the fixtures. Default omission may still vary.
 Export each of the 12, 23 and 27 value web cameras, open on desktop and
 move Axis to X = 42.25 mm. Check exact Float64 values in the desktop API
 export, the reopened browser pose within 1e-9 and the retained coordinates
@@ -804,6 +808,12 @@ the second save and `HashCodecAndRealFiles` for nine repository fixtures.
 Run `node tests/hash-cpu.mjs` for Blob and writable sinks,
 `node tests/wasm-contract-matrix.mjs` for ID windows and malformed input and
 `node tests/hash-browser.mjs --only=wasmPwaBrowser` for live encoder use.
+Verify header order and stored lengths around 127 and 128 bytes. Include
+all seven types, incompressible data, predicted words, images, empty text
+and the transition from 65,535 to 65,536 bytes. After an invalid suffix,
+retry the original input. The browser must encode multiple records per
+WASM call, stop at GPU and large payloads and retain an identical file
+index through asynchronous writes, batch rollover and a fresh read.
 
 Run `node tests/document-timings.mjs --hash` on a committed pair. It builds
 the custom order anew each time and measures export, a single transfer read

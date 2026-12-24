@@ -50,6 +50,24 @@ async function state(call) {
     selected:selection.objects,primary:selection.primary,depth:[undoDepth,redoDepth]};
 }
 
+// Read the complete encoded records including their 26-byte headers.
+// The hosts may still omit different default fields.
+async function compareRecords(source,target,required) {
+  const read=async path=>{
+    const data=await readFile(path),index=await H.index(new Blob([data]));
+    return new Map([...index].map(([key,h])=>[key,data.subarray(h.offset-26,h.offset+h.length)]));
+  };
+  const before=await read(source),after=await read(target);
+  for(const key of required)assert.ok(before.has(key)&&after.has(key),'Missing shared record '+key);
+  let common=0,bytes=0;
+  for(const [key,raw] of before){
+    if(!after.has(key))continue;
+    assert.deepEqual(after.get(key),raw,'Header, encoding and body for '+key);
+    common++;bytes+=raw.length;
+  }
+  return {before:before.size,after:after.size,common,bytes,required:required.length};
+}
+
 async function groupNames(from,to,webTarget,dir){
   const file=join(dir,webTarget?'desktop-names.hash':'browser-names.hash');
   const cases=['','Scene','\uFEFFFrame','Box 𝄞','   ','Тест','\uFEFF'+'x'.repeat(255)];
@@ -75,13 +93,20 @@ async function groupNames(from,to,webTarget,dir){
     assert.deepEqual(record.encoding===record.type?bytes:gunzipSync(bytes),Buffer.from(name,'utf8'));
   }
   const url='/'+relative(repoRoot,file).split(sep).join('/');
+  let compared;
   for(const call of [to,from]){
     const web=call===to?webTarget:!webTarget;
     await call('scene.open',web?{url}:{path:file});
     assert.deepEqual(await read(call),expected,'Keep empty text and initial U+FEFF on open');
+    if(call===to){
+      const target=join(dir,webTarget?'web-labels.hash':'native-labels.hash');
+      await stream(to,target);
+      compared=await compareRecords(file,target,[H.K.version,H.K.all,...expected.flatMap(({hash,name})=>
+        (name==='Scene'?['type','flags']:['type','flags','name']).map(k=>H.address(hash,k)))]);
+    }
     await call('scene.new');
   }
-  return {...transfer,names:cases.length};
+  return {...transfer,names:cases.length,compared};
 }
 
 async function direction(from,to,webTarget,dir) {
@@ -114,6 +139,11 @@ async function direction(from,to,webTarget,dir) {
   const url='/'+relative(repoRoot,file).split(sep).join('/');
   await to('scene.open',webTarget?{url}:{path:file});
   assert.deepEqual(await state(to),{rows:first,selected:[],primary:null,depth:[0,0]},label+' open');
+  const target=join(dir,webTarget?'web-rows.hash':'native-rows.hash');
+  await stream(to,target);
+  const compared=await compareRecords(file,target,[H.K.version,H.K.all,...(webTarget?[]:[H.K.camera]),
+    ...first.flatMap(({hash,parent})=>['type','name',...(parent?['parent']:[]),...(hash===p||hash===z?['matrix']:[])]
+      .map(k=>H.address(hash,k)))]);
   const steps=[];
   async function check(action,rows,selected,primary,undo,redo=0) {
     const expected={rows,selected,primary,depth:[undo,redo]};
@@ -175,7 +205,8 @@ async function direction(from,to,webTarget,dir) {
   console.log('PASS',label,transfer.bytes,'bytes in',transfer.parts,'parts,',steps.length,'paired states');
   const payload=await groupNames(from,to,webTarget,dir);
   console.log('PASS',label,payload.names,'exact group names, visibility and enable flags in both readers');
-  return {label,transfer,owners:owners.map(h=>names.get(h)),steps,payload};
+  console.log('PASS',label,'identical encoded records after cross-save',compared,payload.compared);
+  return {label,transfer,owners:owners.map(h=>names.get(h)),steps,payload,compared};
 }
 
 // The 12-value perspective record and the 23-value layout record are

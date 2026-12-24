@@ -90,6 +90,36 @@ export async function wasmContractMatrix() {
       assert.equal(owners(ptr,len),0);
   });
 
+  await check('Shared record writer preserves header order, typed bytes, compression and short tails',async()=>{
+    const core=await loadActualBrowserFrameWasmCore();
+    assert.equal(typeof core.hashRecords,'function','The release must expose the shared metadata writer');
+    const id=i=>i.toString(16).padStart(32,'0');
+    const {T}=H;
+    const rows=[
+      [T.text,''],[T.bytes,new Uint8Array(1)],[T.text,'\uFEFFFrame'],[T.ids,[id(2),id(1)]],
+      [T.float64,new Float64Array([1,0,0,0,1,0,0,0,1,42.25,0,1e-28])],
+      [T.text,'y'.repeat(127)],[T.text,'z'.repeat(128)],[T.text,'a'.repeat(65535)],
+      [T.uint32,Uint32Array.from({length:2048},(_,i)=>i)],
+      [T.float32,Float32Array.from({length:2048},(_,i)=>i*.25)],
+      [T.value,{name:'Δ',values:[1,true,null]}],
+      [T.bytes,Uint8Array.of(137,80,78,71,13,10,26,10,...new Uint8Array(220))]
+    ].map(([type,value],i)=>({record:{id:id(19-i),type,value},raw:H.typed(type,value)}));
+    const expected=[];
+    for(const {record} of rows)expected.push((await accelerated.pack(record)).blob);
+    const bytes=new Uint8Array(await new Blob(expected).arrayBuffer());
+    const write=items=>core.hashRecords(items,items.reduce((n,r)=>n+36+r.raw.length,0));
+    const before=core.diagnostics().stats.hashRecordBatches;
+    equalBytes(write(rows),bytes,'batch agrees with independent JS headers');
+    assert.equal(core.diagnostics().stats.hashRecordBatches,before+1);
+    const call=api.exports.frame_wasm_hash_records_v1,end=api.memory.buffer.byteLength;
+    for(const [ptr,len] of [[0,36],[end-36,0],[end-35,36],[end-36,0xffffffff]])
+      assert.equal(call(ptr,len),0);
+    for(const [type,idText,len] of [[T.ids,id(1),15],[T.float64,id(2),9],[T.float32,id(3),3],
+      [2,id(4),1],[T.text,id(15).toUpperCase(),1],[T.text,'é'.repeat(32),1],[T.text,id(1),65536]])
+      assert.throws(()=>write([rows[0],{record:{type,id:idText},raw:new Uint8Array(len)}]),/Invalid HASH/);
+    equalBytes(write(rows),bytes,'valid retry after malformed suffix');
+  });
+
   await check('History order, split journals, invalid serials and exact sequence IDs above 32 bits', async () => {
     const core=await loadActualBrowserFrameWasmCore();
     const base=2**42;
