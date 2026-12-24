@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-WAtZKwn8y7JLMik2MLdBeSAinesGXpQA/fD6c6f4zmI=">
-<meta name="frame-version" content="2026 24 dec 17:39">
+<meta name="frame-wasm" content="sha256-aEfz26JPsBk8FXvg5vbNMo3nowbaFFI8q4KgZ/1dthg=">
+<meta name="frame-version" content="2026 24 dec 18:00">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -38322,6 +38322,24 @@ const FrameWasmCore=(()=>{
           local:new Float64Array(mem.buffer,ptr+count*104+8,12).slice()};
       }finally{ex.frame_wasm_free(ptr);}
     },
+    writeRowOrder(links,capacity){
+      requireReady();
+      const count=links.length/2,bytes=count*20;
+      if(!count||!Number.isInteger(count)||bytes>0xffffffff||!Number.isInteger(capacity)||capacity>=0xfffffffe||
+         count>capacity)return null;
+      const ptr=ex.frame_wasm_alloc(bytes)>>>0;
+      if(!ptr)throw Error('Frame WASM OOM');
+      try{
+        const input=new Uint32Array(mem.buffer,ptr,count*3);
+        for(let i=0;i<count;i++){
+          input[i*3]=links[i*2];
+          input[i*3+1]=links[i*2+1];
+        }
+        if(!ex.frame_wasm_write_row_order_v1(ptr,count,capacity))return null;
+        const data=new Uint32Array(mem.buffer,ptr,count*5).slice();
+        return {writes:data.subarray(0,count*3),prior:data.subarray(count*3)};
+      }finally{ex.frame_wasm_free(ptr);}
+    },
     writeSelection(record,slots,capacity){
       requireReady();
       const count=slots.length,bytes=16+count*20;
@@ -63541,19 +63559,22 @@ state.pending = false; }
       }
       // Each run of displaced rows is placed before its next unchanged
       // neighbor. Resolve all anchors before moving either history stack.
-      const order=state.rowOrder,before=new Map(),placed=new Set();
+      const order=state.rowOrder,targets=new Map();
       for(let i=0;i<order.length;i+=32){
         const owner=FrameHash.hex(order.subarray(i,i+16));
         const next=FrameHash.hex(order.subarray(i+16,i+32));
-        if(placed.has(owner)||projection.slotOf(owner)===0xffffffff)parentConflict();
-        placed.add(owner);
-        if(!before.has(next))before.set(next,[]);
-        before.get(next).push(owner);
+        if(targets.has(owner)||projection.slotOf(owner)===0xffffffff)parentConflict();
+        targets.set(owner,next);
       }
-      for(const next of before.keys())if(next!==rootGuid&&
-         (groups?.has(next)||placed.has(next)||projection.slotOf(next)===0xffffffff))parentConflict();
+      for(const next of targets.values())if(next!==rootGuid&&
+         (groups?.has(next)||targets.has(next)||projection.slotOf(next)===0xffffffff))parentConflict();
       if(state.fold&&projection.slotOf(state.fold.hash)===0xffffffff)parentConflict();
-      return {before,placed};
+      // Treat disappearing groups as a trailing run, omitted on publication.
+      if(groups)for(const [hash,parent] of groups){
+        if(parent===undefined)targets.set(hash,rootGuid);
+        else if(!targets.has(hash))parentConflict();
+      }
+      return {targets};
     }
     function prepareHistoryWrite(state,back,links,projection){
       if(state.selectionRecord)projection??=historyRows(nodes);
@@ -63647,27 +63668,49 @@ state.pending = false; }
         selectedTag,selectedTags:[...selectedTags],activeMaterial,selectedMaterials:[...selectedMaterials]},
         FramePluginRecords.replacer);
     }
-    function capturePlacements(moved){
-      const order=new Uint8Array(32*moved.size);
-      let at=order.length,next=rootGuid;
-      for(let i=nodes.length-1;at&&i>=0;i--){
-        const hash=nodes[i].nativeHash;
-        if(!moved.has(hash)){next=hash;continue;}
-        at-=32;
-        order.set(FrameHash.idBytes(hash),at);
-        order.set(FrameHash.idBytes(next),at+16);
+    // Admission resolves GUIDs for the whole transaction. Translate them
+    // to authored positions only when the preceding steps have published.
+    function resolveRowOrder(targets,restored){
+      const added=restored?.length??0;
+      const extra=added?new Map(restored.map((n,i)=>[n.nativeHash,nodes.length+i])):null;
+      function slot(hash){
+        const at=extra?.get(hash);
+        if(at!==undefined)return at;
+        const row=frameNodeByHash(hash);
+        if(!row)parentConflict();
+        return frameLookupNode(row.id,'slot');
       }
-      if(at)parentConflict();
-      return order;
+      const links=new Uint32Array(targets.size*2);
+      let i=0;
+      for(const [owner,next] of targets){
+        links[i++]=slot(owner);
+        links[i++]=next===rootGuid?0xffffffff:slot(next);
+      }
+      const plan=FrameWasmCore.writeRowOrder(links,nodes.length+added);
+      if(!plan)parentConflict();
+      // The restored payloads are virtual trailing rows. They do not
+      // belong to the opposite side's live-order record.
+      const inverse=new Uint8Array(32*(targets.size-added));
+      for(let j=0;j<inverse.length;j+=32){
+        const source=plan.prior[j/16],next=plan.prior[j/16+1];
+        inverse.set(FrameHash.idBytes(nodes[source].nativeHash),j);
+        if(next!==0xffffffff)inverse.set(FrameHash.idBytes(nodes[next].nativeHash),j+16);
+      }
+      return {...plan,inverse};
     }
-    function parentSnapshot(parentEdits,moved,fold){
+    function capturePlacements(moved){
+      const targets=new Map();
+      for(const owner of moved)targets.set(owner,rootGuid);
+      return resolveRowOrder(targets).inverse;
+    }
+    function parentSnapshot(parentEdits,order,fold){
       const state={parentOnly:true};
       if(parentEdits)state.parentEdits=parentEdits;
-      if(moved)state.rowOrder=capturePlacements(moved);
+      if(order)state.rowOrder=order;
       if(fold)state.fold={hash:fold,folded:frameNodeByHash(fold).folded};
       return hierarchySnapshot(state);
     }
-    function groupSnapshot(groupEdits,parentEdits,withRows=false){
+    function groupSnapshot(groupEdits,parentEdits,withRows=false,order){
       const state={groupOnly:true};
       if(groupEdits)state.groupEdits=groupEdits;
       if(parentEdits)state.parentEdits=parentEdits;
@@ -63683,7 +63726,8 @@ state.pending = false; }
           rows.push(row);
         }
       }
-      if(groupEdits&&!groupEdits.create){
+      if(order)state.rowOrder=order;
+      else if(groupEdits&&!groupEdits.create){
         const moved=new Set(state.groupRows?.map(n=>n.nativeHash));
         for(let i=0;i<(parentEdits?.length??0);i+=240)
           moved.add(FrameHash.hex(parentEdits.subarray(i,i+16)));
@@ -63699,36 +63743,35 @@ state.pending = false; }
         }
         if(groupRows.some(n=>n.authorData))FrameAuthorData.reserveNodes(groupRows)();
       }
-      if(!placement.before){
+      if(!placement.plan){
         const slot=hash=>frameLookupNode(frameNodeByHash(hash).id,'slot');
         if(groupRows)nodes.splice(placement.anchor?slot(placement.anchor):0,0,groupRows[0]);
         else nodes.splice(slot(groups.keys().next().value),1);
         return;
       }
-      const {before,placed}=placement;
-      const owners=new Map(groupRows?.map(n=>[n.nativeHash,n]));
-      for(const n of nodes)if(placed.has(n.nativeHash))owners.set(n.nativeHash,n);
-      const next=[];
-      function insert(anchor){
-        const run=before.get(anchor);
-        if(run)for(const hash of run)next.push(owners.get(hash));
+      const {writes,prior}=placement.plan;
+      const next=new Array(nodes.length+(groupRows?.length??0)-(groups&&!groupRows?groups.size:0));
+      let removed=0,placed=0,read=0;
+      for(let i=0;i<next.length;i++){
+        while(prior[removed]===read){removed+=2;read++;}
+        if(writes[placed+1]===i){
+          const source=writes[placed];
+          next[i]=source<nodes.length?nodes[source]:groupRows[source-nodes.length];
+          placed+=3;
+        }else next[i]=nodes[read++];
       }
-      for(const n of nodes){
-        const hash=n.nativeHash;
-        if(placed.has(hash)||groups?.has(hash))continue;
-        insert(hash);
-        next.push(n);
-      }
-      insert(rootGuid);
       nodes=next;
     }
     function exchangeHierarchyEdit(state,writes){
       let reverse;
       frameUITransaction++;
       try{
+        const placement=writes.placement;
+        if(placement?.targets)placement.plan=resolveRowOrder(placement.targets,writes.groupRows);
+        const order=placement?.plan?.inverse;
         if(state.groupOnly){
-          reverse=groupSnapshot(state.groupEdits,state.parentEdits,!state.groupRows);
-        }else reverse=parentSnapshot(state.parentEdits,writes.placement?.placed,state.fold?.hash);
+          reverse=groupSnapshot(state.groupEdits,state.parentEdits,!state.groupRows,order);
+        }else reverse=parentSnapshot(state.parentEdits,order,state.fold?.hash);
         if(writes.placement)publishPlacements(writes);
         if(writes.parents)publishParentWrites(writes.parents);
         if(state.fold)frameNodeByHash(state.fold.hash).folded=state.fold.folded;
@@ -63754,7 +63797,8 @@ state.pending = false; }
       const parentEdits=moved.length?parentJournal(moved):undefined;
       const writes=parentEdits&&prepareParentWrites(parentEdits,false,null,pending);
       const before=!compact?snapshot():groupEdits?
-        groupSnapshot(groupEdits,parentEdits,!groupEdits.create):parentSnapshot(parentEdits,drop?.moved,drop?.fold);
+        groupSnapshot(groupEdits,parentEdits,!groupEdits.create):
+        parentSnapshot(parentEdits,drop&&capturePlacements(drop.moved),drop?.fold);
       frameUITransaction++;
       try{
         action();

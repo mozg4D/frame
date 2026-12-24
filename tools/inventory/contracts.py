@@ -256,6 +256,13 @@ def public_rows(scan, sources, registry):
         locate(sources, WEB, 'function prepareSelectionWrite(', 'function prepareHistoryWrite(', 'ex.frame_wasm_write_selection_v1('),
         'Resolve saved GUIDs against the target rows before publishing ordered membership and primary focus. Host journals retain the opposite selection.',
         'U2.2', 'shared')
+    add('edit.history', 'portable Browser row order', locate(sources, 'editor/ungroup.cpp', 'bool writeRowOrder(') +
+        locate(sources, 'scene/scene_hierarchy.cpp', 'bool SceneStore::exchangeBrowserRows(', 'editor::writeRowOrder(moved', 'editor::writeRowOrder(writes') +
+        locate(sources, 'scene/scene_history.cpp', 'ok = exchangeBrowserRows(') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_write_row_order_v1(') +
+        locate(sources, WEB, 'function resolveRowOrder(', 'ex.frame_wasm_write_row_order_v1('),
+        'Resolve moved branches by live GUID, preserve untouched row order and exchange the prior neighbors on replay.',
+        'U2.2', 'shared')
     add('scene.update', 'portable Browser drop', locate(sources, 'editor/ungroup.cpp', 'bool moveRows(') +
         locate(sources, 'scene/scene_hierarchy.cpp', 'editor::moveRows(') +
         locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'editor::moveRows(') +

@@ -53,6 +53,22 @@ struct MoveRow {
 // A false result leaves the caller's document untouched. Discard scratch.
 bool moveRows(std::span<MoveRow> rows, uint32_t target, int32_t zone);
 
+// Transient authored positions, never tree preorder or a host handle.
+// The saved neighbor is the next row outside the entire moving set.
+// A missing neighbor is an error. Only noParent denotes the document end.
+struct RowPlacement {
+    uint32_t row, neighbor;
+};
+struct RowWrite {
+    uint32_t source, destination, ordinal;
+};
+
+// Initialize source with a live position and destination with the resolved
+// neighbor. Supply noParent for every destination on first capture. On
+// success the writes are in output order and the inverse in input order.
+// The caller can stream unchanged ranges between these sparse writes.
+bool writeRowOrder(std::span<RowWrite> writes, std::span<RowPlacement> inverse, uint32_t count);
+
 using PackedFrame = std::array<double, 12>;
 Mat4d unpackLocal(const PackedFrame& value);
 bool packLocal(const Mat4d& m, PackedFrame& value);

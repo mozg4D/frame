@@ -96,6 +96,10 @@ def link_report(registry, sources, desktop, wasm_dir):
     drop = 'frame_wasm_move_rows_v1'
     if move not in pc or drop not in functions or drop not in exports or drop not in refs:
         raise ValueError('Missing portable Browser drop link evidence')
+    row_order = 'frame::editor::writeRowOrder'
+    row_abi = 'frame_wasm_write_row_order_v1'
+    if row_order not in pc or row_abi not in functions or row_abi not in exports or row_abi not in refs:
+        raise ValueError('Missing portable row order link evidence')
     parent = 'frame::editor::changeParent'
     selection = 'frame::editor::orderSelection'
     # MSVC may inline the selection wrapper and emit only its sort helpers.
@@ -150,6 +154,7 @@ def link_report(registry, sources, desktop, wasm_dir):
                    inspection=dict(desktop=inspection, wasmExport=inspect_abi, wasmStandalone=inspection in web),
                    position=dict(desktop=position[0], writeStandalone=position[1] in pc, wasmExports=position_abi),
                    browserDrop=dict(desktop=move, wasmExport=drop, wasmStandalone=move in web),
+                   rowOrder=dict(desktop=row_order, wasmExport=row_abi, wasmStandalone=row_order in web),
                    hierarchyPlacement=dict(desktop=placement, wasmExport=place_abi, wasmStandalone=placement in web),
                    ungroup=dict(desktop=symbol, wasmExport=abi, wasmStandalone=symbol in web),
                    mappedPE=digest(image), mappedText=exe_text, shippedText=shipping_text,

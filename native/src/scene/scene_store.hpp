@@ -468,7 +468,10 @@ struct HistorySelection {
 
 struct HistoryRowsOp {
     struct Key { Guid128 guid; i32 before, after; };
+    struct Placement { Guid128 owner, neighbor, opposite; };
     std::vector<Key> keys;
+    std::vector<Placement> placements;
+    u64 placementRevision = 0;
     bool wasCustom = false;
     HistorySelection selection;
 };
@@ -1250,9 +1253,10 @@ private:
     void publishHistory(HistoryEntry&& entry);
     bool exchangeSelection(HistorySelection& saved);
     void writeRowKeys(const HistoryRowsOp& edit, bool inverse);
+    bool exchangeBrowserRows(HistoryRowsOp& saved, bool inverse, bool unchanged);
     bool transferHistory(bool isUndo);
     bool replayHistory(HistoryEntry& entry, bool isUndo);
-    bool applyHistoryOp(HistoryOp& op, bool isUndo);
+    bool applyHistoryOp(HistoryOp& op, bool isUndo, bool unchanged);
     void enforceHistoryBudget();
     void prepareHistoryTextureLeases(HistoryEntry& entry) const;
     void adjustHistoryTextureLeases(const HistoryEntry& entry, bool retain);

@@ -144,6 +144,45 @@ bool moveRows(std::span<MoveRow> rows, uint32_t target, int32_t zone) {
     return true;
 }
 
+bool writeRowOrder(std::span<RowWrite> writes, std::span<RowPlacement> inverse, uint32_t count) {
+    if (writes.empty() || writes.size() > count || inverse.size() != writes.size() || count >= newGroup)
+        return false;
+    for (uint32_t i = 0; i < writes.size(); ++i) {
+        auto& w = writes[i];
+        if (w.source >= count || (w.destination != noParent && w.destination >= count)) return false;
+        w.ordinal = i;
+        inverse[i].row = w.source;
+    }
+    const auto earlier = [](const RowPlacement& a, const RowPlacement& b) { return a.row < b.row; };
+    if (!std::is_sorted(inverse.begin(), inverse.end(), earlier))
+        std::sort(inverse.begin(), inverse.end(), earlier);
+    // Contiguous runs share one following neighbor. Interleaved children
+    // need their own anchors even when their parent was the only drag root.
+    uint32_t next = count, anchor = noParent;
+    for (size_t i = inverse.size(); i-- > 0;) {
+        auto& p = inverse[i];
+        if (p.row == next) return false;
+        if (p.row + 1 != next) anchor = p.row + 1;
+        p.neighbor = anchor;
+        next = p.row;
+    }
+    // Resolve stable ties by record order. For each anchor subtract the
+    // rows already removed before it and add those already placed.
+    const auto before = [](const RowWrite& a, const RowWrite& b) {
+        return a.destination == b.destination ? a.ordinal < b.ordinal : a.destination < b.destination;
+    };
+    if (!std::is_sorted(writes.begin(), writes.end(), before))
+        std::sort(writes.begin(), writes.end(), before);
+    uint32_t removed = 0, placed = 0;
+    for (auto& w : writes) {
+        const uint32_t at = w.destination == noParent ? count : w.destination;
+        while (removed < inverse.size() && inverse[removed].row < at) ++removed;
+        if (removed < inverse.size() && inverse[removed].row == at) return false;
+        w.destination = at - removed + placed++;
+    }
+    return true;
+}
+
 bool selectionFocus(SelectionView saved, u32& ordinal) {
     ordinal = kInvalidU32;
     if (saved.ordered.empty()) return !saved.primary.isValid();

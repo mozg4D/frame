@@ -262,6 +262,37 @@ export async function wasmContractMatrix() {
     for(const [ptr,n] of [[0,1],[end-1,1],[end-44,1],[end-48,0xffffffff],[end-49,1],[end-8,0]])
       assert.equal(edit(1,ptr,n),0);
     const drop=api.exports.frame_wasm_move_rows_v1;
+    // Compare the sparse writes with a small independent list splice.
+    // Cover every moving subset and every choice of anchor for five rows.
+    const none=0xffffffff,live=[0,1,2,3,4];
+    for(let mask=1;mask<32;mask++){
+      const moving=live.filter(i=>mask>>i&1).reverse();
+      const fixed=live.filter(i=>!(mask>>i&1)),anchors=[...fixed,none];
+      for(let sample=0;sample<anchors.length**moving.length;sample++){
+        let choice=sample;
+        const links=moving.flatMap(source=>{
+          const target=anchors[choice%anchors.length];
+          choice=Math.floor(choice/anchors.length);
+          return [source,target];
+        });
+        const plan=core.writeRowOrder(new Uint32Array(links),live.length);
+        const expected=[...fixed];
+        for(let i=0;i<links.length;i+=2){
+          const at=links[i+1]===none?expected.length:expected.indexOf(links[i+1]);
+          expected.splice(at,0,links[i]);
+        }
+        const actual=[...fixed];
+        for(let i=0;i<plan.writes.length;i+=3)actual.splice(plan.writes[i+1],0,plan.writes[i]);
+        assert.deepEqual(actual,expected);
+        assert.deepEqual([...plan.prior],moving.slice().reverse().flatMap(i=>[i,fixed.find(j=>j>i)??none]));
+      }
+    }
+    for(const invalid of [[],[1],[0,1,0,2],[0,0],[1,2,2,none],[5,none],[0,5]])
+      assert.equal(core.writeRowOrder(new Uint32Array(invalid),live.length),null);
+    const restoreOrder=api.exports.frame_wasm_write_row_order_v1;
+    for(const [p,n,c] of [[0,1,1],[end-20,0,1],[end-21,1,1],[end-16,1,1],[end-20,2,1],
+      [end-20,0xffffffff,0xffffffff],[end-20,1,0xffffffff],[end-20,0x10000000,0x10000000]])
+      assert.equal(restoreOrder(p,n,c),0);
     for(const [ptr,n] of [[0,1],[end-12,0],[end-13,1],[end-8,1],[end-12,0xffffffff]])
       assert.equal(drop(ptr,n,0,0),0);
     const place=api.exports.frame_wasm_position_v1,replay=api.exports.frame_wasm_replay_position_v1;

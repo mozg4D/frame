@@ -344,6 +344,63 @@ export async function dropAdmission(page){
   return states;
 }
 
+// Both directions depend on the next untouched row. Replace its handle,
+// move it to the end and verify that the same GUID determines the splice.
+export async function dropAnchorReplay(page){
+  const call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]);
+  const input=browserInput(page);
+  const history=action=>call('edit.history',{action});
+  const create=(name,parent)=>call('scene.create',{type:'group',name,...parent&&{parent:parent.hash}});
+  let checks=0;
+  for(const zone of [-1,0])for(const action of ['undo','redo']){
+    await call('scene.new');
+    const a=await create('A'),gap=await create('Gap'),c=await create('C',a),b=await create('B');
+    await call('transform.set',{ids:[b.hash],coordinates:'world',channel:'position',axis:0,value:42.25});
+    await input.click(a);
+    await history('clear');
+    await input.drag(a,b,zone);
+    await input.release(b,zone);
+    const start=performance.now();
+    while((await history('status')).undoDepth!==1){
+      if(performance.now()-start>3000)assert.fail('Drop did not settle');
+      await delay(20);
+    }
+    const redo=action==='redo',anchor=zone&&redo?b:gap;
+    if(redo)await history('undo');
+    await page.evaluate(hash=>{frameNodeByHash(hash).nativeHash=FrameHash.newId();},anchor.hash);
+    const read=async()=>[await history('status'),await page.evaluate(()=>({
+      rows:nodes.map(n=>[n.id,n.nativeHash,n.parent]),focusId,members:[...selected],poses:frameEngine.poseSnapshot()
+    }))];
+    const before=await read();
+    for(let i=0;i<2;i++){
+      assert.equal(await page.evaluate(action=>frameAI.call('edit.history',{action}).then(()=>null,e=>e.code),action),
+        'HISTORY_CONFLICT');
+      assert.deepEqual(await read(),before);
+    }
+    const prior=await page.evaluate(([name,hash])=>{
+      const row=nodes.find(n=>n.name===name);
+      row.nativeHash=hash;
+      row.id='repaired-row';
+      nodes=[...nodes.filter(n=>n!==row),row];
+      return nodes.map(n=>n.nativeHash);
+    },[anchor===b?'B':'Gap',anchor.hash]);
+    const expected=(!redo?[b,c,gap,a]:zone?[gap,c,a,b]:[b,c,a,gap]).map(n=>n.hash);
+    for(const step of [action,redo?'undo':'redo',action]){
+      assert.equal((await history(step)).changed,true);
+      const s=await call('scene.inspect');
+      assert.deepEqual(s.objects.map(n=>n.hash),step===action?expected:prior);
+      const root=s.objects.find(n=>n.hash===a.hash),child=s.objects.find(n=>n.hash===c.hash);
+      const parent=zone===0&&step==='redo';
+      assert.deepEqual([root.parent,child.parent],[parent?b.hash:null,a.hash]);
+      assert.deepEqual([root.matrix[9],root.worldMatrix[12],child.worldMatrix[12]],[parent?-42.25:0,0,0]);
+      assert.equal(s.selection.primary,a.hash);
+      checks++;
+    }
+  }
+  console.log('PASS PWA',checks,'drop exchanges with a repaired neighbor at a different position');
+  return checks;
+}
+
 // Use the actual numeric controls for both writes after setup. A successful
 // Redo must reach 12, and a one-bit edit must block it on either host.
 export async function numericPositionRedo(host,call,input){
@@ -408,6 +465,7 @@ if(isMainModule(import.meta.url)){
     await multiRowDrop('PWA',call,browserInput(page));
     await branchDrop('PWA',call,browserInput(page),liveDropNeighbor(page));
     await dropAdmission(page);
+    await dropAnchorReplay(page);
     await numericPositionRedo('PWA',call,browserInput(page));
   }finally{await session.close();}
 }
