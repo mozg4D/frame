@@ -219,7 +219,8 @@ struct FrameAiSessionState {
     std::shared_ptr<PluginHost>              ownedPlugins;
     PluginHost*                              plugins = nullptr;
     io::FileInstanceManager                  fileMgr;
-    std::unordered_map<u32, std::vector<u8>> exportHandles;
+    // Public IDs are opaque strings. A numeric prefix does not own a file.
+    std::unordered_map<std::string, std::vector<u8>> exportHandles;
     u32                                      nextExportHandle = 1;
     std::string                              currentFilePath;
     bool                                     externalModified = false;

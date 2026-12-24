@@ -244,10 +244,10 @@ def public_rows(scan, sources, registry):
         'Omit units only if both labels are the document default.',
         'U2.3', 'shared')
     add('scene.export', 'HASH metadata encoding',
-        locate(sources, 'io/hash_codec.cpp', 'u16 encodeHashBlock(', 'bool appendHashRecord(', 'if (!appendHashRecord(outBytes,', 'writeHeader(out, static_cast<u16>(type) | flags,') +
+        locate(sources, 'io/hash_codec.cpp', 'u16 encodeHashBlock(', 'bool appendHashRecord(', 'if (!appendHashRecord(outBytes,', 'validOutput = appendHashRecord(output,', 'writeHeader(out, static_cast<u16>(type) | flags,') +
         locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_hash_records_v1(', 'hash::appendHashRecord(', 'hash::encodeHashBlock(') +
         locate(sources, WEB, 'ex.frame_wasm_hash_records_v1(', 'FrameWasmCore.hashRecords(rows,bytes)', 'of packNativeRecords(records)', 'of packNativeRecords(clip.records.values())'),
-        'Emit typed records with common framing and compression in contiguous metadata windows. GPU readbacks and larger raw payloads stay on the streaming path.',
+        'Share typed framing and compression. The browser passes bounded metadata windows. The desktop consumes each payload before preparing the next one.',
         'U2.3', 'shared')
     add('edit.history', 'portable keyboard admission',
         locate(sources, WEB, 'function requestHistory(', 'enqueueHistory=enter=>enqueueCommand(', 'FrameWasmCore.openCommand(operation,') +

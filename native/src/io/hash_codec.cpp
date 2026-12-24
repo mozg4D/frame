@@ -1015,6 +1015,37 @@ u8 ownerFields(u8 type, std::string_view name, bool hasParent, u8 flags,
 bool appendHashRecord(std::vector<u8>& out, Guid128 id, RecordType type, std::span<const u8> raw, bool compress) {
     const u32 width = typeWidth(type);
     if (!width || raw.size() % width) return false;
+    // Stream each large typed record into the destination. Reserve the
+    // wire table first. Offsets survive vector growth while pointers do not.
+    if (compress && raw.size() > kChunkBytes &&
+        !(type == RecordType::Bytes && isPrecompressedImage(raw))) {
+        const u32 blockRaw = std::max(width, (kChunkBytes / width) * width);
+        const auto blocks = 1 + (raw.size() - 1) / blockRaw;
+        if (blocks > std::numeric_limits<u32>::max()) return false;
+        const u32 blockCount = static_cast<u32>(blocks);
+        writeHeader(out, static_cast<u16>(type) | kFlagChunked, id, 0);
+        const auto begin = out.size();
+        writeU64LE(out, static_cast<u64>(raw.size()));
+        writeU32LE(out, blockRaw);
+        writeU32LE(out, blockCount);
+        auto entry = out.size();
+        out.resize(entry + 8 * blocks);
+        std::vector<u8> encoded;
+        while (!raw.empty()) {
+            const auto slice = raw.first(std::min<size_t>(blockRaw, raw.size()));
+            const u32 flags = encodeHashBlock(type, slice, encoded, true);
+            const auto payload = flags ? std::span<const u8>(encoded) : slice;
+            const u32 length = static_cast<u32>(payload.size());
+            std::memcpy(out.data() + entry, &length, sizeof(length));
+            std::memcpy(out.data() + entry + 4, &flags, sizeof(flags));
+            out.insert(out.end(), payload.begin(), payload.end());
+            entry += 8;
+            raw = raw.subspan(slice.size());
+        }
+        const u64 length = out.size() - begin;
+        std::memcpy(out.data() + begin - sizeof(length), &length, sizeof(length));
+        return true;
+    }
     std::vector<u8> encoded;
     const u16 flags = compress ? encodeHashBlock(type, raw, encoded) : 0;
     const std::span<const u8> payload = flags ? std::span<const u8>(encoded) : raw;
@@ -1026,42 +1057,7 @@ bool appendHashRecord(std::vector<u8>& out, Guid128 id, RecordType type, std::sp
 bool encodeHashRecords(std::span<const RawHashRecord> records, std::vector<u8>& outBytes, bool compress) {
     outBytes.clear();
     for (const auto& rec : records) {
-        const std::span<const u8> raw = rec.payload;
-        const u32 width = typeWidth(rec.type);
-
-        // Canonical kFlagChunked streaming compression for large records (> 1.5 MiB)
-        if (compress && raw.size() > kChunkBytes && width > 0 &&
-            !(rec.type == RecordType::Bytes && isPrecompressedImage(raw))) {
-            const u32 blockRaw = std::max(width, (kChunkBytes / width) * width);
-            const u32 blockCount = static_cast<u32>((raw.size() + blockRaw - 1u) / blockRaw);
-            struct ChunkOut { std::vector<u8> data; u32 flags = 0; };
-            std::vector<ChunkOut> chunks(blockCount);
-            size_t totalChunkData = 0;
-            for (u32 b = 0; b < blockCount; ++b) {
-                const size_t off = static_cast<size_t>(b) * blockRaw;
-                const size_t sz  = std::min<size_t>(blockRaw, raw.size() - off);
-                const std::span<const u8> bSlice = raw.subspan(off, sz);
-                auto& co = chunks[b];
-                co.flags = encodeHashBlock(rec.type, bSlice, co.data, true);
-                if (!co.flags) co.data.assign(bSlice.begin(), bSlice.end());
-                totalChunkData += co.data.size();
-            }
-            const u64 payloadLen = 16ull + static_cast<u64>(blockCount) * 8ull + totalChunkData;
-            writeHeader(outBytes, static_cast<u16>(rec.type) | kFlagChunked, rec.id, payloadLen);
-            writeU64LE(outBytes, static_cast<u64>(raw.size()));
-            writeU32LE(outBytes, blockRaw);
-            writeU32LE(outBytes, blockCount);
-            for (const auto& co : chunks) {
-                writeU32LE(outBytes, static_cast<u32>(co.data.size()));
-                writeU32LE(outBytes, co.flags);
-            }
-            for (const auto& co : chunks) {
-                outBytes.insert(outBytes.end(), co.data.begin(), co.data.end());
-            }
-            continue;
-        }
-
-        if (!appendHashRecord(outBytes, rec.id, rec.type, raw, compress)) return false;
+        if (!appendHashRecord(outBytes, rec.id, rec.type, rec.payload, compress)) return false;
     }
     return true;
 }
@@ -3552,13 +3548,29 @@ bool exportSceneToHash(const SceneStore& scene,
                        f64 sceneToMmScale,
                        bool compress,
                        const ViewportCamera* perspectiveCamera) {
-    std::vector<RawHashRecord> recs;
-    // Collision-free 128-bit synthetic tag GUID generator (mixes all 4 u64 halves + checks uniqueness!)
+    // Do not accumulate a second, decoded copy of every record. Only
+    // publish the completed document after authoring validation succeeds.
+    std::vector<u8> output;
+    std::unordered_set<Guid128, Guid128Hash> remaining;
+    for (const auto& record : scene.unknownHashRecords()) remaining.insert(record.id);
+    bool validOutput = true;
+    const auto emit = [&](Guid128 id, RecordType type, std::span<const u8> data) {
+        if (!validOutput) return;
+        if (!remaining.empty()) remaining.erase(id);
+        validOutput = appendHashRecord(output, id, type, data, compress);
+    };
+
+    // Release each geometry payload before allocating the next one.
+    const auto emitOwned = [&](RawHashRecord record) { emit(record.id, record.type, record.payload); };
+
+    // The store already indexes all object GUIDs. Only tags and resource
+    // GUIDs need a temporary set when allocating synthetic tag addresses.
     std::unordered_set<Guid128, Guid128Hash> usedTagUids;
-    usedTagUids.reserve(scene.guids().size() * 3u + scene.materials().size() + scene.textureAssets().size() + 16u);
-    for (const Guid128& g : scene.guids()) usedTagUids.insert(g);
     for (const auto& m : scene.materials()) usedTagUids.insert(m.uid);
     for (const auto& a : scene.textureAssets()) usedTagUids.insert(a.uid);
+    auto claimTag = [&](Guid128 id) {
+        return !scene.findByGuid(id).isValid() && usedTagUids.insert(id).second;
+    };
     auto mixHash64 = [](u64 x) -> u64 {
         x += 0x9E3779B97F4A7C15ull;
         x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
@@ -3571,37 +3583,33 @@ bool exportSceneToHash(const SceneStore& scene,
             const u64 b = mixHash64(oid.lo ^ mixHash64(refUid.hi ^ extra ^ (attempt * 0x9E3779B97F4A7C15ull)));
             Guid128 cand{a ^ mixHash64(b ^ domain), b ^ mixHash64(a ^ extra)};
             if (!cand.isValid()) cand.lo = 1ull;
-            if (usedTagUids.insert(cand).second) return cand;
+            if (claimTag(cand)) return cand;
         }
     };
 
     const u32 n = scene.count();
-    recs.reserve(static_cast<size_t>(n) * 6u + scene.materials().size() * 4u + scene.textureAssets().size() * 2u + 10u);
-
     auto addU32 = [&](Guid128 id, u32 val) {
-        RawHashRecord r{id, RecordType::Uint32, 0, {}};
-        r.payload.resize(4);
-        std::memcpy(r.payload.data(), &val, 4);
-        recs.push_back(std::move(r));
+        emit(id, RecordType::Uint32, {reinterpret_cast<const u8*>(&val), sizeof(val)});
     };
     auto addU8 = [&](Guid128 id, u8 val) {
-        recs.push_back(RawHashRecord{id, RecordType::Bytes, 0, {val}});
+        emit(id, RecordType::Bytes, {&val, 1});
     };
     auto addText = [&](Guid128 id, const std::string& s) {
-        recs.push_back(RawHashRecord{id, RecordType::Text, 0,
-            std::vector<u8>(reinterpret_cast<const u8*>(s.data()), reinterpret_cast<const u8*>(s.data()) + s.size())});
+        emit(id, RecordType::Text, {reinterpret_cast<const u8*>(s.data()), s.size()});
     };
     auto addIds = [&](Guid128 id, std::span<const Guid128> ids) {
-        RawHashRecord r{id, RecordType::Ids, 0, {}};
-        r.payload.resize(ids.size() * 16);
-        for (size_t i = 0; i < ids.size(); ++i) ids[i].toWireBytes(r.payload.data() + i * 16);
-        recs.push_back(std::move(r));
+        if (ids.size() == 1) {
+            u8 wire[16];
+            ids.front().toWireBytes(wire);
+            emit(id, RecordType::Ids, wire);
+            return;
+        }
+        std::vector<u8> wire(ids.size() * 16);
+        for (size_t i = 0; i < ids.size(); ++i) ids[i].toWireBytes(wire.data() + i * 16);
+        emit(id, RecordType::Ids, wire);
     };
     auto addF64 = [&](Guid128 id, std::span<const f64> vals) {
-        RawHashRecord r{id, RecordType::Float64, 0, {}};
-        r.payload.resize(vals.size() * 8);
-        if (!vals.empty()) std::memcpy(r.payload.data(), vals.data(), vals.size() * 8);
-        recs.push_back(std::move(r));
+        emit(id, RecordType::Float64, {reinterpret_cast<const u8*>(vals.data()), vals.size_bytes()});
     };
 
     // Global records include the optional 12, 23 or 27 value web camera.
@@ -3614,10 +3622,12 @@ bool exportSceneToHash(const SceneStore& scene,
         owners.payload.resize(slots.size() * 16);
         if (!writeOwnerIds(owners.payload, slots.size(), [&](size_t i) { return scene.guids()[slots[i]]; }))
             return false;
-        recs.push_back(std::move(owners));
+        emit(owners.id, owners.type, owners.payload);
     }
-    if (writeUnits(scene.savedDisplayUnit(), scene.savedRescaleUnit()))
-        recs.push_back(RawHashRecord{K::units, RecordType::Bytes, 0, {scene.savedDisplayUnit(), scene.savedRescaleUnit()}});
+    if (writeUnits(scene.savedDisplayUnit(), scene.savedRescaleUnit())) {
+        const u8 units[]{scene.savedDisplayUnit(), scene.savedRescaleUnit()};
+        emit(K::units, RecordType::Bytes, units);
+    }
     const bool hasCustomShading =
         scene.savedViewShading(0u) != 2u || scene.savedViewShading(1u) != 4u ||
         scene.savedViewShading(2u) != 4u || scene.savedViewShading(3u) != 4u;
@@ -3878,7 +3888,7 @@ bool exportSceneToHash(const SceneStore& scene,
 
         std::vector<u8> valBytes;
         if (encodeFrameValue(rootParams, valBytes)) {
-            recs.push_back(RawHashRecord{K::parameters, RecordType::Value, 0, std::move(valBytes)});
+            emit(K::parameters, RecordType::Value, valBytes);
         }
     }
 
@@ -3932,7 +3942,7 @@ bool exportSceneToHash(const SceneStore& scene,
             const auto& a = texAssets[ai];
             assetIds.push_back(a.uid);
             if (!a.encodedBytes.empty()) {
-                recs.push_back(RawHashRecord{address(a.uid, K::image), RecordType::Bytes, 0, a.encodedBytes});
+                emit(address(a.uid, K::image), RecordType::Bytes, a.encodedBytes);
             } else if (!a.path.empty()) {
                 addText(address(a.uid, K::path), a.path);
             }
@@ -3991,15 +4001,10 @@ bool exportSceneToHash(const SceneStore& scene,
     }
 
     std::unordered_map<u64, Guid128> synthMatGuidByKey;
-    std::vector<Guid128> entityMatGuid(n);
-    for (u32 i = 0; i < n; ++i) {
-        if (entMats[i] != kInvalidU32 && entMats[i] < sceneMats.size()) {
-            entityMatGuid[i] = sceneMats[entMats[i]].uid;
-            continue;
-        }
-        // Do not synthesize fallback materials when the scene already has authored materials (BUG-P033)
-        // or when the entity has no mesh (Groups, Lights, Cameras, Targets, etc.) or uses per-face K::faces masks (BUG-P025).
-        if (!sceneMats.empty()) continue;
+    // Resolve real materials from the store. A per-owner table is only
+    // needed for generated fallback materials on unbound meshes.
+    std::vector<Guid128> fallbackMaterials;
+    for (u32 i = 0; i < n && sceneMats.empty() && !meshes.empty(); ++i) {
         const u32 mi = meshIdxs[i];
         if (mi == kInvalidU32 || mi >= meshes.size() || meshes[mi].positions.empty() || meshes[mi].indices.empty()) {
             continue;
@@ -4025,7 +4030,8 @@ bool exportSceneToHash(const SceneStore& scene,
             const Guid128 mUid{0x4652414D454D4154ull ^ (idx * 0x9E3779B97F4A7C15ull), key ^ (idx * 0xBF58476D1CE4E5B9ull)};
             synthMatGuidByKey[key] = mUid;
             matOrder.push_back(mUid);
-            entityMatGuid[i] = mUid;
+            if (fallbackMaterials.empty()) fallbackMaterials.resize(n);
+            fallbackMaterials[i] = mUid;
 
             MaterialRecord mr{};
             mr.uid  = mUid;
@@ -4042,7 +4048,7 @@ bool exportSceneToHash(const SceneStore& scene,
             const auto mp = mr.toParamsArray();
             addF64(address(mUid, K::parameters), mp);
         } else {
-            entityMatGuid[i] = it->second;
+            fallbackMaterials[i] = it->second;
         }
     }
     if (!matOrder.empty()) {
@@ -4054,6 +4060,8 @@ bool exportSceneToHash(const SceneStore& scene,
     const auto& eids  = scene.entityIds();
     for (u32 i = 0; i < n; ++i) {
         const Guid128 oid = guids[i];
+        const Guid128 baseMaterialUid = entMats[i] < sceneMats.size() ? sceneMats[entMats[i]].uid :
+                                     fallbackMaterials.empty() ? Guid128{} : fallbackMaterials[i];
         const u32 mIdx = meshIdxs[i];
         const CanonicalMesh* sourceMesh = mIdx < meshes.size() ? &meshes[mIdx] : nullptr;
         if (const auto* qt = scene.quadPatchTag(eids[i]); qt && qt->hasSourceBackup && qt->sourceBackup) sourceMesh = qt->sourceBackup.get();
@@ -4149,7 +4157,7 @@ bool exportSceneToHash(const SceneStore& scene,
         auto writeSplineBlob = [&](const SplineAuthoringBlob& sb) {
             std::vector<u8> blobBytes;
             if (encodeSplineBlob(sb, blobBytes)) {
-                recs.push_back(RawHashRecord{address(oid, K::spline), RecordType::Bytes, 0, std::move(blobBytes)});
+                emit(address(oid, K::spline), RecordType::Bytes, blobBytes);
                 exportedAuthoringSpline = true;
             }
         };
@@ -4352,7 +4360,7 @@ bool exportSceneToHash(const SceneStore& scene,
                         std::string uidStr = isHex32(ps.uid) ? ps.uid : fallbackUid.toHex();
                         std::string matStr = isHex32(ps.materialUid) ? ps.materialUid : std::string{};
                         if (matStr.empty()) {
-                            if (entityMatGuid[i].isValid()) matStr = entityMatGuid[i].toHex();
+                            if (baseMaterialUid.isValid()) matStr = baseMaterialUid.toHex();
                             else if (!sceneMats.empty()) matStr = sceneMats[0].uid.toHex();
                             else continue;
                         }
@@ -4376,11 +4384,11 @@ bool exportSceneToHash(const SceneStore& scene,
                         sl.objectVal.push_back({"index", makeInt(static_cast<i64>(si))});
                         slotsArr.arrayVal.push_back(std::move(sl));
                     }
-                } else if (entityMatGuid[i].isValid()) {
+                } else if (baseMaterialUid.isValid()) {
                     FrameValue sl{}; sl.kind = FrameValue::Kind::Object;
-                    const Guid128 sUid{oid.hi ^ 0x534C4F5455494400ull, oid.lo ^ entityMatGuid[i].lo};
+                    const Guid128 sUid{oid.hi ^ 0x534C4F5455494400ull, oid.lo ^ baseMaterialUid.lo};
                     sl.objectVal.push_back({"uid", makeStr(sUid.toHex())});
-                    sl.objectVal.push_back({"materialUID", makeStr(entityMatGuid[i].toHex())});
+                    sl.objectVal.push_back({"materialUID", makeStr(baseMaterialUid.toHex())});
                     sl.objectVal.push_back({"index", makeInt(0)});
                     slotsArr.arrayVal.push_back(std::move(sl));
                 }
@@ -4871,7 +4879,7 @@ bool exportSceneToHash(const SceneStore& scene,
                         for (u32 fi : ct.maskedFaces) maxFace = std::max(maxFace, fi);
                         std::vector<u8> maskBytes((static_cast<size_t>(maxFace) + 8u) / 8u, 0u);
                         for (u32 fi : ct.maskedFaces) maskBytes[fi >> 3] |= static_cast<u8>(1u << (fi & 7u));
-                        recs.push_back(RawHashRecord{address(tagUid, K::faces), RecordType::Bytes, 0, std::move(maskBytes)});
+                        emit(address(tagUid, K::faces), RecordType::Bytes, maskBytes);
                         tv.objectVal.push_back({"mask", makeStr(tagUid.toHex())});
                     }
                     tagsArr.arrayVal.push_back(std::move(tv));
@@ -5172,7 +5180,7 @@ bool exportSceneToHash(const SceneStore& scene,
                 if (objParams.findKey("animation") == nullptr) { FrameValue ea{}; ea.kind = FrameValue::Kind::Array; objParams.objectVal.push_back({"animation", std::move(ea)}); }
                 std::vector<u8> pvBytes;
                 if (encodeFrameValue(objParams, pvBytes)) {
-                    recs.push_back(RawHashRecord{address(oid, K::parameters), RecordType::Value, 0, std::move(pvBytes)});
+                    emit(address(oid, K::parameters), RecordType::Value, pvBytes);
                 }
             }
         }
@@ -5222,7 +5230,7 @@ bool exportSceneToHash(const SceneStore& scene,
         auto exportAuthoredMaterialTags = [&](std::vector<Guid128>& tagList) {
             const auto* tags = scene.materialTags(eids[i]);
             if (!tags) return false;
-            const Guid128 base = entityMatGuid[i];
+            const Guid128 base = baseMaterialUid;
             size_t lastUnmasked = tags->size();
             for (size_t t = 0; t < tags->size(); ++t) {
                 const auto& tag = (*tags)[t];
@@ -5239,7 +5247,7 @@ bool exportSceneToHash(const SceneStore& scene,
                 const bool unmasked = SceneStore::isUnmaskedMaterialTag(tag);
                 if (unmasked && !base.isValid()) continue; // An explicit material removal must remain removed.
                 const Guid128 material = t == lastUnmasked && base.isValid() ? base : sceneMats[tag.materialId].uid;
-                const Guid128 uid = tag.tagUid.isValid() && usedTagUids.insert(tag.tagUid).second
+                const Guid128 uid = tag.tagUid.isValid() && claimTag(tag.tagUid)
                     ? tag.tagUid : makeUniqueTagUid(oid, material, 0x5441474641434553ull, tagList.size());
                 tagList.push_back(uid);
                 addIds(address(uid, K::material), std::span<const Guid128>(&material, 1));
@@ -5255,7 +5263,7 @@ bool exportSceneToHash(const SceneStore& scene,
                     const size_t needed = faces.empty() ? 0u : (static_cast<size_t>(*std::max_element(faces.begin(), faces.end())) + 8u) / 8u;
                     std::vector<u8> mask(std::max<size_t>(needed, tag.authoredFaceMaskBytes), 0u);
                     for (u32 face : faces) mask[face >> 3u] |= static_cast<u8>(1u << (face & 7u));
-                    recs.push_back(RawHashRecord{address(uid, K::faces), RecordType::Bytes, 0, std::move(mask)});
+                    emit(address(uid, K::faces), RecordType::Bytes, mask);
                 }
             }
             return !tagList.empty();
@@ -5263,7 +5271,7 @@ bool exportSceneToHash(const SceneStore& scene,
         if (exportedAuthoringSpline) {
             std::vector<Guid128> tagList;
             if (!exportAuthoredMaterialTags(tagList)) {
-                const Guid128 baseUid = entityMatGuid[i];
+                const Guid128 baseUid = baseMaterialUid;
                 if (baseUid.isValid()) {
                     const Guid128 tagUid = makeUniqueTagUid(oid, baseUid, 0x5441474D41544552ull, 0xA5A55A5Au);
                     addIds(address(tagUid, K::material), std::span<const Guid128>(&baseUid, 1));
@@ -5277,7 +5285,7 @@ bool exportSceneToHash(const SceneStore& scene,
 
             std::vector<Guid128> tagList;
             const bool hasAuthoredTags = exportAuthoredMaterialTags(tagList);
-            const Guid128 baseUid = entityMatGuid[i];
+            const Guid128 baseUid = baseMaterialUid;
             if (!hasAuthoredTags && baseUid.isValid()) {
                 const Guid128 tagUid = makeUniqueTagUid(oid, baseUid, 0x5441474D41544552ull, 0xA5A55A5Au);
                 tagList.push_back(tagUid);
@@ -5304,13 +5312,13 @@ bool exportSceneToHash(const SceneStore& scene,
                     const Guid128 tagUid = makeUniqueTagUid(oid, mUid, 0x5441474641434553ull, static_cast<u64>(s + 1u));
                     tagList.push_back(tagUid);
                     addIds(address(tagUid, K::material), std::span<const Guid128>(&mUid, 1));
-                    recs.push_back(RawHashRecord{address(tagUid, K::faces), RecordType::Bytes, 0, std::move(mask)});
+                    emit(address(tagUid, K::faces), RecordType::Bytes, mask);
                 }
             }
 
             // Export face-varying UVs if authored
             if (cm.hasAuthoredUv && cm.uvs.size() == cm.positions.size() && triCount > 0) {
-                const Guid128 uvTagUid = authoredUvTag.isValid() && usedTagUids.insert(authoredUvTag).second
+                const Guid128 uvTagUid = authoredUvTag.isValid() && claimTag(authoredUvTag)
                     ? authoredUvTag : makeUniqueTagUid(oid, Guid128{}, 0x5441475556434F52ull, 0x5556555655565556ull);
                 tagList.push_back(uvTagUid);
                 RawHashRecord uvRec{address(uvTagUid, K::uv), RecordType::Float32, 0, {}};
@@ -5323,7 +5331,7 @@ bool exportSceneToHash(const SceneStore& scene,
                         dst[f * 6 + c * 2 + 1] = uv.y;
                     }
                 }
-                recs.push_back(std::move(uvRec));
+                emitOwned(std::move(uvRec));
             }
 
             if (!tagList.empty()) {
@@ -5351,7 +5359,7 @@ bool exportSceneToHash(const SceneStore& scene,
                 };
                 std::memcpy(posRec.payload.data() + v * 12, p, 12);
             }
-            recs.push_back(std::move(posRec));
+            emitOwned(std::move(posRec));
 
             RawHashRecord idxRec{address(oid, K::indices), RecordType::Uint32, 0, {}};
             idxRec.payload.resize(cm.indices.size() * 4);
@@ -5361,12 +5369,12 @@ bool exportSceneToHash(const SceneStore& scene,
                                       : (sourceVertexMap.empty() ? cm.indices[corner] : sourceVertexMap[cm.indices[corner]]);
                 std::memcpy(idxRec.payload.data() + corner * sizeof(u32), &index, sizeof(u32));
             }
-            recs.push_back(std::move(idxRec));
+            emitOwned(std::move(idxRec));
         } else {
             // Groups and empty owners retain their authored tag identities too.
             std::vector<Guid128> tagList;
-            if (!exportAuthoredMaterialTags(tagList) && entityMatGuid[i].isValid()) {
-                const Guid128 baseUid = entityMatGuid[i];
+            if (!exportAuthoredMaterialTags(tagList) && baseMaterialUid.isValid()) {
+                const Guid128 baseUid = baseMaterialUid;
                 const Guid128 tagUid = makeUniqueTagUid(oid, baseUid, 0x5441474D41544552ull, 0xA5A55A5Au);
                 addIds(address(tagUid, K::material), std::span<const Guid128>(&baseUid, 1));
                 tagList.push_back(tagUid);
@@ -5375,20 +5383,16 @@ bool exportSceneToHash(const SceneStore& scene,
         }
     }
 
-    if (!encodeHashRecords(recs, outBytes, compress)) return false;
+    if (!validOutput) return false;
 
-    // Verbatim round-trip preservation of any unknown HASH v1 records loaded from disk!
-    if (!scene.unknownHashRecords().empty()) {
-        std::unordered_set<Guid128, Guid128Hash> emittedIds;
-        emittedIds.reserve(recs.size());
-        for (const auto& r : recs) emittedIds.insert(r.id);
-        for (const auto& ur : scene.unknownHashRecords()) {
-            if (emittedIds.contains(ur.id)) continue;
-            writeHeader(outBytes, ur.encoding, ur.id, static_cast<u64>(ur.rawPayload.size()));
-            outBytes.insert(outBytes.end(), ur.rawPayload.begin(), ur.rawPayload.end());
-            emittedIds.insert(ur.id);
-        }
+    // Preserve the first unknown record unless a current writer claimed
+    // its address. This tracks only unknown IDs, including duplicates.
+    for (const auto& ur : scene.unknownHashRecords()) {
+        if (!remaining.erase(ur.id)) continue;
+        writeHeader(output, ur.encoding, ur.id, static_cast<u64>(ur.rawPayload.size()));
+        output.insert(output.end(), ur.rawPayload.begin(), ur.rawPayload.end());
     }
+    outBytes.swap(output);
     return true;
 }
 

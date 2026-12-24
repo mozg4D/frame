@@ -2839,22 +2839,25 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
 
             if (!ok) return {false, "Export failed for format: " + fmt};
             const u32 handle = state->nextExportHandle++;
+            const auto id = std::to_string(handle);
             const size_t totalBytes = bytes.size();
             const std::string digest = sha256Hex(bytes.data(), bytes.size());
             const bool incData = CommandBus::getArg<bool>(args, "includeData") ? *CommandBus::getArg<bool>(args, "includeData") : false;
             std::string b64;
             if (incData) b64 = hash::encodeBase64(bytes);
-            state->exportHandles[handle] = std::move(bytes);
             std::ostringstream oss;
-            oss << "{\"id\":" << jsonEscapeStr(std::to_string(handle))
-                << ",\"transfer\":{\"id\":" << jsonEscapeStr(std::to_string(handle)) << "}"
+            oss << "{\"id\":" << jsonEscapeStr(id)
+                << ",\"transfer\":{\"id\":" << jsonEscapeStr(id) << "}"
                 << ",\"handle\":" << handle
                 << ",\"format\":" << jsonEscapeStr(fmt)
                 << ",\"bytes\":" << totalBytes
                 << ",\"sha256\":" << jsonEscapeStr(digest);
             if (incData) oss << ",\"base64\":" << jsonEscapeStr(b64);
             oss << "}";
-            return {true, oss.str()};
+            auto reply = std::move(oss).str();
+            if (!state->exportHandles.try_emplace(id, std::move(bytes)).second)
+                return {false, "Export handle is still in use"};
+            return {true, std::move(reply)};
         });
 
     bus.registerCommand(
@@ -2862,8 +2865,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
          {{"id", ArgType::String, true}, {"offset", ArgType::Int, false}, {"length", ArgType::Int, false}}},
         [state, readDouble](const CommandArgs& args) -> CommandResult {
             const std::string& idS = *CommandBus::getArg<std::string>(args, "id");
-            const u32 h = static_cast<u32>(std::strtoul(idS.c_str(), nullptr, 10));
-            auto it = state->exportHandles.find(h);
+            auto it = state->exportHandles.find(idS);
             if (it == state->exportHandles.end()) return {false, "Export handle not found"};
             const auto& buf = it->second;
             const i64 offI = static_cast<i64>(std::llround(readDouble(args, "offset", 0.0)));
@@ -2882,11 +2884,9 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 << ",\"nextOffset\":" << nextOff
                 << ",\"bytes\":" << cnt
                 << ",\"totalBytes\":" << buf.size()
-                << ",\"total\":" << buf.size()
                 << ",\"eof\":" << (nextOff >= buf.size() ? "true" : "false")
-                << ",\"base64\":" << jsonEscapeStr(b64)
-                << ",\"data\":" << jsonEscapeStr(b64) << "}";
-            return {true, oss.str()};
+                << ",\"base64\":\"" << b64 << "\"}";
+            return {true, std::move(oss).str()};
         });
 
     bus.registerCommand(
@@ -2894,8 +2894,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
          {{"id", ArgType::String, true}}},
         [state](const CommandArgs& args) -> CommandResult {
             const std::string& idS = *CommandBus::getArg<std::string>(args, "id");
-            const u32 h = static_cast<u32>(std::strtoul(idS.c_str(), nullptr, 10));
-            const bool existed = (state->exportHandles.erase(h) > 0);
+            const bool existed = (state->exportHandles.erase(idS) > 0);
             return {true, std::string("{\"released\":") + (existed ? "true" : "false") + "}"};
         });
 
