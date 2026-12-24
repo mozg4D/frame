@@ -2,6 +2,49 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U2.2 Live group properties
+
+[Measured pair e9e9ef5](https://github.com/mozg4D/frame/commit/e9e9ef521a9cb30830244767ab1ee7ee590cf2d5) · [Receipt and samples](evidence/U2.2t.json) · [Reproduction](../tests/NATIVE_TESTING.md#small-document-hierarchy-u22)
+
+The [previous pair](evidence/U2.2s.json) disagreed when a group acquired new properties without another history entry. Both restored its parent. The desktop restored the earlier name, flags, local frame and pivot on every exchange. It also removed an unrelated mesh that occupied the original GUID. The PWA already kept all 12 sets of live properties and refused four attempts to remove the wrong object kind.
+
+Both editors now call [`editor::writeGroupPayload`](src/editor/parent_edit.cpp) to create, capture and restore group properties. The writer distinguishes an explicit empty name from the creation default. It keeps storage units and optional frames intact. The [desktop journal](src/scene/scene_hierarchy.cpp) prepares the final slots before changing the document, moves live names into the entry on removal and adjusts retained heap bytes. The browser packs the affected rows into one WASM span. Each eight-byte header precedes optional sets of 12 Float64 values for the local frame and pivot and a UTF-8 name padded to eight bytes. The UI keeps ownership of fold state and host resources.
+
+The desktop now preserves all 12 property sets across two cycles of creation, wrapping and promotion of single, empty and multiple groups. The projected kind check blocks both compound transfers before the unrelated position entry can change the scene. The [browser checks](../tests/document-hierarchy.mjs) also retry after repair. Both hosts recorded 17 creations, ten captures and nine restores in the private Hub replay. Every call had a command owner. Trace and release runs each covered 548 states per host on RTX 2080 Ti at DPR 1.
+
+### Promotion and history size
+
+A [native CPU benchmark](evidence/U2.2t.json) measured promotion of two interleaved children at three sizes. Each build ran twice, in opposite order, with five warmups and 80 samples per launch. The test excludes input, rendering and command transport.
+
+| Version and rows | Forward median / p95, ms | Undo median, µs | Redo median, µs |
+| --- | ---: | ---: | ---: |
+| U2.2s, 5 | 0.0071 / 0.0102 | 2.4 | 2.0 |
+| U2.2t, 5 | 0.0063 / 0.0068 | 2.4 | 2.0 |
+| U2.2s, 1,029 | 0.0377 / 0.058 | 2.4 | 2.5 |
+| U2.2t, 1,029 | 0.0432 / 0.0534 | 3.3 | 3.5 |
+| U2.2s, 100,005 | 3.40145 / 5.4814 | 4.75 | 51.8 |
+| U2.2t, 100,005 | 3.04875 / 4.8246 | 4.85 | 52.05 |
+
+Both CPU builds charged 15,408 bytes at every size. Desktop replay at 1,029 rows took about one extra microsecond in each direction. The browser charged 214 / 424 / 214 bytes for creation, 738 / 948 / 738 for wrapping and 1014 / 820 / 1014 for promotion, measured at commit, Undo and Redo. Adding 32 unrelated rows left each charge unchanged.
+
+### Timing review
+
+Two rounds each passed 12 isolated launches and 138 series. The budget check requested review for 31 and 36 metrics relative to U2.2s. Nine repeated, covering browser promotion of an empty group, the desktop position command and six desktop medians in the atomic scenario. The historical comparison against the original build flagged 31 and 36 metrics, with 20 repeats. Two more launches per build used 30 samples per scenario, with U2.2s first and last. Only desktop atomic Redo remained separated. The previous medians were 0.5943 and 0.5519 ms, the new ones 0.5978 and 0.6189 ms. This remains a performance observation.
+
+The group reply fixture flagged five metrics and then three. Only browser creation p95 and worst time repeated. Pooling 160 samples per build, the median went from 18.7847 to 18.8727 ms and p95 from 19.5397 to 19.9496 ms. The median for explicit browser promotion went from 17.3608 to 17.2672 ms. A reversed web control with 60 samples per launch put U2.2t first and last. Creation p95 remained higher, at 21.1778 and 20.5536 ms against the previous 20.0911 and 20.308 ms. The worst time also stayed higher. This is a repeatable increase in that fixture. The measurement includes API and UI work and does not isolate the payload writer.
+
+The first history run had no signals and the second had three. Across 160 samples per build, browser Undo and Redo medians moved from 4.2278 and 4.3371 to 4.1782 and 4.2361 ms. The corresponding desktop medians moved from 0.1969 and 0.1935 to 0.1972 and 0.1922 ms. The timing limits are unchanged.
+
+### Verification and size
+
+The release pair passed U0, standalone and both Player checks. Three native CPU suites passed 2746 assertions. The 213 WASM checks, syntax, web sync, CPU Scene Control, history, HASH, focused animation and texture checks, inventory tests and budget self-test passed. The inventory covered 153 commands and 35 shared routes. Private link maps agreed with release code and WASM.
+
+Relative to U2.2s the page added 2929 raw / 695 gzip-9 bytes, the standalone editor 1560 / 1038, the EXE 5192 / 3114 and WASM 950 / 476. WASM added one export and 798 Brotli-11 bytes. The worker retained its size. Native code grew by 3584 bytes, read-only data by 512 and the overlay by 1096. Observed ranges included 252 bytes for `writeGroupPayload` and 715 for `saveGroupPayload`. Relative to `f0c7990` raw / gzip-9 increases were 60,634 / 17,054 bytes for the page, 323,614 / 175,098 for the EXE and 112,308 / 17,612 for WASM, with 18 more exports and 14,351 extra Brotli-11 bytes.
+
+**U2.2 remains open.** The [next regression](evidence/U2.2t.json) uses a private PWA scene. Changing the owner GUID outside history allowed a position record to transfer in both directions. One atomic Undo with a parent edit also went through. When the selection had no reason to reference the owner, all eight single and compound transfers went through, including both orders of a parent edit and two position writes. In a separate experiment, Undo and Redo of position restored an old linear basis and pivot on the owner and overwrote newly authored parent and child frames. Check the owner in replay order and apply the position endpoints to the live frame. Keep the two journal owners visible and hold broad manual acceptance.
+
+A second case uses ordinary calls at the default 500-step browser budget. Attach A to B and place Other at 42.25 mm in one atomic batch. Make 500 more position edits and undo all 500. One more Undo detached A but left Other at 42.25 mm. After 500 parent edits instead, the extra Undo moved Other to zero while A remained attached. The same two partial transfers occur with a private one-step budget. Evict the complete transaction whenever a journal retires one of its parts.
+
 ## U2.2 Group order replay
 
 [Measured pair 242c7d4](https://github.com/mozg4D/frame/commit/242c7d4bf73d495347bda18678cf12085c7872ea) · [Receipt and samples](evidence/U2.2s.json) · [Reproduction](../tests/NATIVE_TESTING.md#small-document-hierarchy-u22)
