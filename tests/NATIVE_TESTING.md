@@ -804,6 +804,14 @@ the two children preserves their pivots. The default pair of units takes
 no record. Check Enter, Undo, Escape and Redo in both numeric fields via
 the isolated Hub test below. Compare saved pivots after each action.
 
+Exercise the exact export ID in both directions. Read the empty slice
+at EOF and reject an offset beyond EOF. Try a suffix, a space, a leading
+zero and a plus sign on the ID. Failed reads and releases must leave
+the valid handle readable. Release once and confirm the next read fails.
+The native PortableUngroup suite also checks a name crossing two complete
+chunk boundaries, collisions with unknown records, a truncated Float32
+and a late authoring error followed by a successful retry.
+
 Exercise all eight combinations of visible, enabled and folded. Toggle
 visibility in the Browser and check the staged byte record before Copy.
 Default flags must remove it. Open on desktop, ungroup, undo and save.

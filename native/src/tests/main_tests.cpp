@@ -17743,6 +17743,57 @@ static void testPortableUngroup(JobSystem& jobs) {
               "History charges each frozen GUID once across consecutive moves");
     }
     {
+        // Include two full blocks and a short raw tail. A later owner
+        // field must follow the patched length at its exact byte offset.
+        SceneStore doc;
+        const auto root = doc.createGroup({}, "First");
+        const auto child = doc.createGroup(root, "Second");
+        const auto owner = doc.guids()[doc.toDense(child)];
+        const std::string longName = std::string(2u * hash::kChunkBytes, 'X') + "abc";
+        doc.setName(child, longName);
+        UnknownHashRecord extra{};
+        extra.id = Guid128::fromHexLiteral("0841d1a4504d99121dbd96236567162f");
+        extra.rawPayload = {4u, 2u};
+        doc.unknownHashRecords().push_back(extra);
+        auto duplicate = extra;
+        duplicate.rawPayload = {7u};
+        doc.unknownHashRecords().push_back(duplicate);
+        duplicate.id = hash::address(owner, hash::K::name);
+        doc.unknownHashRecords().push_back(duplicate);
+        for (bool compress : {false, true}) {
+            std::vector<u8> bytes;
+            hash::HashDocument loaded;
+            CHECK(hash::exportSceneToHash(doc, {}, bytes, 1000., compress) && hash::decodeHashBytes(bytes, loaded) &&
+                  loaded.objects.size() == 2 && loaded.objects[0].id == owner && loaded.objects[0].name == longName &&
+                  loaded.objects[0].parent == doc.guids()[doc.toDense(root)],
+                  "Decode a multi-block name followed by parent and unknown records");
+            CHECK(loaded.unknownRecords.size() == 1 && loaded.unknownRecords[0].id == extra.id &&
+                  loaded.unknownRecords[0].rawPayload == extra.rawPayload,
+                  "Keep the first unknown record and prefer authored data on an address collision");
+            CHECK(compress ? bytes.size() < hash::kChunkBytes : bytes.size() > longName.size(),
+                  "Only the compressed file uses the short chunk table");
+        }
+        doc.setName(child, "Second");
+        std::vector<u8> retained;
+        CHECK(hash::exportSceneToHash(doc, {}, retained), "Prepare a previous complete result");
+        const auto previous = retained;
+        AuthorRecord overflow{};
+        overflow.id = "sizeTest";
+        overflow.format = "frame.size-test";
+        overflow.payload.assign(4u * 1024u * 1024u, 'X');
+        CHECK(doc.authorData().replace(owner, std::move(overflow)) &&
+              !hash::exportSceneToHash(doc, {}, retained) && retained == previous,
+              "Late authoring validation publishes no partial replacement");
+        doc.authorData().clear();
+        CHECK(hash::exportSceneToHash(doc, {}, retained) && retained == previous,
+              "Retry after a late failure produces the original complete document");
+        hash::RawHashRecord misaligned{hash::K::positions, hash::RecordType::Float32, 0, {}};
+        misaligned.payload.resize(hash::kChunkBytes + 1u);
+        std::vector<u8> invalid;
+        CHECK(!hash::encodeHashRecords(std::span(&misaligned, 1), invalid, true) && invalid.empty(),
+              "A partial final float leaves no chunk header");
+    }
+    {
         // A tree traversal puts P before its children, changing where the
         // children land when P is later removed in the other editor.
         SceneStore doc;

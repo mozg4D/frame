@@ -41,6 +41,30 @@ async function stream(call,file) {
   return {parts,bytes:offset};
 }
 
+async function exportLifecycle(call) {
+  const {transfer:{id},bytes}=await call('scene.export',{format:'hash',transfer:true});
+  const read=(id,offset=0)=>call('scene.export.read',{id,offset,length:31});
+  const release=async id=>(await call('scene.export.release',{id})).released;
+  const variants=[id+'extra',' '+id,'0'+id,'+'+id];
+  try{
+    const first=await read(id);
+    assert.equal(first.bytes,31);
+    assert.deepEqual(Object.keys(first).sort(),['base64','bytes','eof','id','nextOffset','offset','totalBytes']);
+    const last=await read(id,bytes);
+    assert.deepEqual([last.bytes,last.nextOffset,last.base64,last.eof],[0,bytes,'',true]);
+    await assert.rejects(()=>read(id,bytes+1));
+    for(const other of variants){
+      await assert.rejects(()=>read(other),/not found/i);
+      assert.equal(await release(other),false,'Only the exact transfer ID can release the file');
+      assert.deepEqual(await read(id),first);
+    }
+  }finally{assert.ok(await release(id));}
+  await assert.rejects(()=>read(id),/not found/i);
+  assert.equal(await release(id),false);
+  console.log('PASS exact export ID, EOF, out-of-range read, release and retry');
+  return {variants:variants.length,eof:true,released:true};
+}
+
 const local=x=>[1,0,0,0,1,0,0,0,1,x,0,0];
 const world=x=>[1,0,0,0,0,1,0,0,0,0,1,0,x,0,0,1];
 async function state(call) {
@@ -177,6 +201,7 @@ async function direction(from,to,webTarget,dir) {
   const label=webTarget?'EXE to PWA':'PWA to EXE';
   const initial={rows:first,selected:[g],primary:g,depth:[7,0]};
   assert.deepEqual(await state(from),initial,label+' before saving');
+  const lifecycle=await exportLifecycle(from);
   const transfer=await stream(from,file);
   assert.deepEqual(await state(from),initial,label+' after saving');
   // This tiny fixture uses a separate file reader outside the live sessions.
@@ -256,7 +281,7 @@ async function direction(from,to,webTarget,dir) {
   console.log('PASS',label,payload.names,'exact group names, visibility and enable flags in both readers');
   console.log('PASS',label,'identical encoded records after cross-save',compared,payload.compared);
   const pivots=await pivotPresence(from,to,webTarget,dir);
-  return {label,transfer,owners:owners.map(h=>names.get(h)),steps,payload,compared,pivots};
+  return {label,transfer,owners:owners.map(h=>names.get(h)),steps,payload,compared,pivots,lifecycle};
 }
 
 // The 12-value perspective record and the 23-value layout record are
