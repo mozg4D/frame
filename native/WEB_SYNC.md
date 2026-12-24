@@ -2,6 +2,41 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U2.2 Coordinate precision and empty selection
+
+[Measured pair 7716104](https://github.com/mozg4D/frame/commit/7716104fe0774ff1f10043b7a960e0262227257a) · [Receipt and samples](evidence/U2.2j.json) · [Reproduction](../tests/NATIVE_TESTING.md#small-document-hierarchy-u22)
+
+The previous EXE could lose Redo on an exact repeat and keep it on a real change. Assigning A at 0.25 mm to B at 42.25 mm made A report 0.2500000000000002 mm in world space. Separately, dividing -1.9600000000000002 and -1.9600000000000004 by 1000 collapses them to one metre double. The first value is also the local needed to restore -2.39 mm under -0.43 mm. Rounding the result or adding a comparison tolerance loses authored input.
+
+[SceneFrame](src/scene/scene_frame.hpp) holds a single packed affine. The position and hierarchy kernels now receive mm from both editors. Native snapshots, placement, API reads, numeric entry, inverse writes and the default HASH translation keep that unit. Geometry, camera and rendering read metre matrices by value. A native metre axis that cannot round-trip through mm retains its original bits until a write replaces it. The unit mask stays in memory. The file still stores twelve Float64 coefficients. [The affine product](src/core/math.hpp) preserves operation order for both column strides.
+
+Both uninstrumented APIs and the two Hub targets agreed through 227 exact position and Redo states each, including assignment, Group, promotion, negative inputs, both adjacent directions and edits of 2^-42 mm. A repeat preserved the 12 mm Redo. The field and keyboard runs checked 20 states per host. The 31 distant-origin states now require exact locals. Native tests cover 288 coupled combinations plus a binary HASH round trip with pivots and shear. The 14 selected CPU suites passed 434,284 assertions including the three real HASH fixtures.
+
+A new document in object mode starts in `objects` scope, matching explicit deselection. The 9 scope states include a real mesh vertex, inspection and an empty history action. Weights [1, 0, 0, 0] confirm the selected vertex. PWA mesh counts and native component ID lists still differ. Clearing just the vertices with the owner retained can also report a different scope.
+
+The release pair passed on RTX 2080 Ti, DX12 and WebGPU at DPR 1. Isolated Hub input covered 473 states per editor with a private desktop for Win32 messages. The separate probe builds found 30 history API steps and 12 keyboard steps on each host, zero unowned in either sample. The placement counters agreed on three group and three ungroup calls via API and two group and one ungroup via input. The shipping links matched both maps. The inventory retained 153 live commands per editor with 21 shared routes. Instrumentation stays outside the release.
+
+### Measurements for the exact position case
+
+Wall times in ms for a parent at 2^54 mm. Each cell shows median / p95 / worst across 80 warm calls from two launches. [The precision report](evidence/U2.2j.json) includes cold samples, counters and the actual local positions returned by each build.
+
+| Operation | Original f0c7990 | Previous b0dea80 | Candidate 7716104 |
+| --- | ---: | ---: | ---: |
+| PWA group | 15.7055 / 16.6193 / 17.4477 | 15.7411 / 16.6454 / 17.0595 | 15.6781 / 16.5817 / 18.4933 |
+| PWA ungroup | 12.7165 / 13.7215 / 14.1486 | 13.1204 / 13.8798 / 14.0334 | 12.7357 / 13.7041 / 15.0234 |
+| EXE group | 0.0910 / 0.1217 / 0.1996 | 0.0933 / 0.1478 / 0.2186 | 0.0895 / 0.1530 / 0.3080 |
+| EXE ungroup | 0.0742 / 0.1200 / 0.1443 | 0.0925 / 0.1735 / 0.5333 | 0.0881 / 0.1274 / 0.4394 |
+
+The two worst-case PWA times exceeded the previous pair in both launches. Neither median nor p95 did so on this fixture. The broader replay budget flagged 14 paired comparisons in the first run and 44 in the second. Both runs exited 1 with unchanged thresholds. Only p95 and worst for desktop scene.new in the atomic fixture repeated, by 0.0034 and 0.0068 ms in the respective comparisons. Ten calls per launch make p95 and worst the same sample. A 7.47 ms median shift for empty-group removal in the second web run warrants a larger control. Both builds had samples near 3 and 17 ms. Over 120 isolated repeats per build, medians were 4.641 and 4.644 ms with p95 of 19.37 and 16.38 ms. The larger shift did not reproduce there. These runs do not establish the cause of the tails. The budget remains flagged.
+
+In a separate CPU comparison, moving 1,000 roots affected all 500,000 slots. The first trial was slower because it repacked matrices and walked a complete closure serially. Direct packed composition and reusing the parallel depth order when all slots are dirty reduced the release median from 23.16 to 7.56 ms for evaluation and 78.99 to 6.19 ms for instance preparation. Camera motion within the origin sector uploaded no instance data. Single-leaf edits rose from 45.78 to 61.37 ns including conversion from a native metre input. These measurements cover CPU work. They do not measure a rendered frame.
+
+The three dense affine arrays use 36,000,000 fewer payload bytes at 500,000 entries. The median process peak working set in the isolated harness changed from 325.3 to 287.1 MiB. For the 1,000-object engineering fixture the two unmodified EXEs completed ten opens and ten HASH exports each. Across eight warm samples per build, median open time changed from 1,098 to 1,080 ms and export from 241.5 to 237.4 ms. The separate single-asset CPU control changed from 1.480 to 1.502 ms at import and 0.969 to 1.042 ms at export. An earlier private harness replaced the Car resource with a scene containing a Car. This caused a recursive load in that temporary directory. The receipt excludes this invalid experiment from comparisons.
+
+Against b0dea80 the EXE grew by 24,060 bytes. Its code section grew by 24,064 bytes and read-only data by 512 bytes, with 516 fewer overlay bytes. The additional code includes native frame views, exact history and the hierarchy path. Link-time inlining limits independent attribution. WASM lost 527 bytes and retained 220 Frame exports. The standalone editor lost 516 bytes. The receipt includes raw, compressed and cumulative deltas.
+
+**U2.2 remains open.** The shared planner does not own every publication or inverse. Follow `commitParentChanges` and `installParentFrame` in the PWA and `HistoryReparentOp` in [desktop replay](src/scene/scene_history.cpp) through forward, Undo, Redo and rollback. Consolidate the remaining selection and inspection writes on this document before U2.3. Physical Windows input, interactive WebView2, full suites, unrelated plugins, DPR 2 and broad manual acceptance remain outside this run.
+
 ## U2.2 History replay
 
 [Measured pair 1d7c073](https://github.com/mozg4D/frame/commit/1d7c0734f5d4efef12f4f574ad8388362e21be4e) · [Receipt, timings and next case](evidence/U2.2i.json) · [Reproduction](../tests/NATIVE_TESTING.md#small-document-hierarchy-u22)
