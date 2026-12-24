@@ -1263,7 +1263,7 @@ try {
   } else {
     await atomicHistoryPair(web,api);
     await atomicInterruptions(session);
-    const interchange=await documentHash(web,(name,args)=>name==='api.batch'?api.request({op:'call',tool:name,args}):native(name,args));
+    const interchange=await documentHash(web,(name,args)=>name==='api.batch'?api.request({op:'call',tool:name,args}):native(name,args),session.page);
     const resultDir=join(repoRoot,'tests/results/unified-core');
     await writeFile(join(resultDir,'document-interchange.json'),JSON.stringify({coreSourceId:id,adapter,dx12,interchange},null,2));
   }

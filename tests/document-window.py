@@ -121,7 +121,8 @@ def act(what, *args):
         time.sleep(.16)
         key(27 if what == 'cancel-number' else 13)
     else:
-        shortcuts = {'undo': (ord('Z'), 17), 'redo': (ord('Y'), 17), 'group': (ord('G'), 18)}
+        shortcuts = {'undo': (ord('Z'), 17), 'redo': (ord('Y'), 17), 'group': (ord('G'), 18),
+                     'collapse': (0x25,), 'expand': (0x27,)}
         key(*shortcuts[what])
     time.sleep(.14)
 

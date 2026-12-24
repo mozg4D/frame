@@ -549,6 +549,7 @@ void SceneStore::reserve(u32 cap) {
     metallic8_.reserve(cap);
     matTypes_.reserve(cap);
     flags_.reserve(cap);
+    folded_.reserve(cap);
     dirtyTransform_.reserve(cap);
     dirtyGpu_.reserve(cap);
     names_.reserve(cap);
@@ -574,6 +575,7 @@ void SceneStore::clear() {
     metallic8_.clear();
     matTypes_.clear();
     flags_.clear();
+    folded_.clear();
     dirtyTransform_.clear();
     dirtyGpu_.clear();
     names_.clear();
@@ -2072,6 +2074,7 @@ EntityId SceneStore::createEntity(const EntityCreateDesc& desc, Insert insert) {
     metallic8_.push_back(desc.metallic8);
     matTypes_.push_back(desc.matType);
     flags_.push_back(desc.flags);
+    folded_.push_back(desc.folded);
     dirtyTransform_.push_back(1);
     dirtyGpu_.push_back(1);
     names_.push_back(desc.name);
@@ -2360,6 +2363,7 @@ void SceneStore::destroyEntity(EntityId id) {
         metallic8_[slot]       = metallic8_[last];
         matTypes_[slot]        = matTypes_[last];
         flags_[slot]           = flags_[last];
+        folded_[slot]          = folded_[last];
         dirtyTransform_[slot]  = 1;
         dirtyGpu_[slot]        = 1;
         names_[slot]           = std::move(names_[last]);
@@ -2383,6 +2387,7 @@ void SceneStore::destroyEntity(EntityId id) {
     metallic8_.pop_back();
     matTypes_.pop_back();
     flags_.pop_back();
+    folded_.pop_back();
     dirtyTransform_.pop_back();
     dirtyGpu_.pop_back();
     names_.pop_back();
@@ -2484,6 +2489,7 @@ void SceneStore::destroyEntitiesBatch(std::span<const EntityId> ids) {
         metallic8_.clear();
         matTypes_.clear();
         flags_.clear();
+        folded_.clear();
         dirtyTransform_.clear();
         dirtyGpu_.clear();
         names_.clear();
@@ -2661,6 +2667,7 @@ void SceneStore::destroyEntitiesBatch(std::span<const EntityId> ids) {
             metallic8_[write]       = metallic8_[read];
             matTypes_[write]        = matTypes_[read];
             flags_[write]           = flags_[read];
+            folded_[write]          = folded_[read];
             names_[write]           = std::move(names_[read]);
             siblingOrders_[write]   = siblingOrders_[read];
         }
@@ -2683,6 +2690,7 @@ void SceneStore::destroyEntitiesBatch(std::span<const EntityId> ids) {
     metallic8_.resize(write);
     matTypes_.resize(write);
     flags_.resize(write);
+    folded_.resize(write);
     dirtyTransform_.assign(write, 1u);
     dirtyGpu_.assign(write, 1u);
     names_.resize(write);
@@ -2865,6 +2873,18 @@ void SceneStore::updateLocalSphere(EntityId id, BoundingSphere4f localSphere) {
     localSpheres_[slot] = localSphere;
     markDirtySlot(slot);
     if (hasActiveGenerators()) fullGpuUploadPending_ = true;
+}
+
+bool SceneStore::isFolded(EntityId id) const {
+    const u32 slot = handles_.toDense(id);
+    return slot != kInvalidU32 && folded_[slot];
+}
+
+bool SceneStore::setFolded(EntityId id, bool folded) {
+    const u32 slot = handles_.toDense(id);
+    if (slot == kInvalidU32 || folded_[slot] == folded) return false;
+    folded_[slot] = folded;
+    return true;
 }
 
 void SceneStore::setVisible(EntityId id, bool visible) {

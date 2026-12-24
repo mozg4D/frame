@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-hhu6K4ciDqTfdarBZh9BBfY+sGPWORG/xI8tKmZt/cM=">
-<meta name="frame-version" content="2026 24 dec 22:05">
+<meta name="frame-wasm" content="sha256-FXfsKDQfb56nOjFAvGgsaRV/mfoe4inOdKK+De3330M=">
+<meta name="frame-version" content="2026 24 dec 22:44">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -36132,6 +36132,7 @@ const FrameWasmCore=(()=>{
     hashBlocksEncoded: 0,
     hashOwnerBlocks: 0,
     hashRecordBatches: 0,
+    hashFieldBatches: 0,
     hashRecordsEncoded: 0,
     hashPredictPrepared: 0,
     hashPredictRestored: 0,
@@ -38275,6 +38276,31 @@ const FrameWasmCore=(()=>{
         stats.hashRecordBatches++;
         stats.hashRecordsEncoded+=rows.length;
         return out;
+      }finally{ex.frame_wasm_free(ptr);}
+    },
+    hashOwnerFields(objects,first=0){
+      requireReady();
+      const count=Math.min(objects.length-first,4096);
+      if(!Number.isSafeInteger(first)||first<0||count<=0)throw Error('Invalid HASH owner range');
+      const size=count*12,ptr=ex.frame_wasm_alloc(size)>>>0;
+      if(!ptr)throw Error('Frame WASM OOM');
+      try{
+        const data=new Uint8Array(mem.buffer,ptr,size);
+        for(let i=0;i<count;i++){
+          const row=objects[first+i],name=row.name,at=i*12;
+          // Only an exact short ASCII default can disappear. Never
+          // truncate a Unicode code unit to an ASCII byte. The full
+          // name stays on the original record until UTF-8 encoding.
+          const length=Math.min(8,name.length);
+          data[at]=row.type;
+          data[at+1]=row.flags;
+          data[at+2]=row.parent?1:0;
+          data[at+3]=length;
+          for(let k=0;k<length;k++)data[at+4+k]=Math.min(255,name.charCodeAt(k));
+        }
+        if(ex.frame_wasm_hash_owner_fields_v1(ptr,size)!==count)throw Error('Invalid HASH owner fields');
+        stats.hashFieldBatches++;
+        return new Uint8Array(mem.buffer,ptr,count).slice();
       }finally{ex.frame_wasm_free(ptr);}
     },
     hashOwners(ids){
@@ -62080,7 +62106,13 @@ fn occupied(p:vec2i,channel:u32)->bool{
           global.materials.length || global.documentation)
         nativePut(records, K.parameters, null, T.value, global);
       const ownerAddress=objects.length>=4096?FrameHash.addressOwner:null;
-      for(const o of objects){
+      let fields,at=0;
+      for(let i=0;i<objects.length;i++){
+        if(!fields||at===fields.length){
+          fields=globalThis.frameWasm.hashOwnerFields(objects,i);
+          at=0;
+        }
+        const o=objects[i],mask=fields[at++];
         const cold=ownerAddress?.(o.hash),key=field=>cold?cold(field):FrameHash.address(o.hash,field),
           write=(field,type,value)=>{if(!cold)return nativePut(records,o.hash,field,type,value);const id=key(field);records.set(id,nativeRecord(id,type,value));};
         if (o.authoring) {
@@ -62115,10 +62147,10 @@ fn occupied(p:vec2i,channel:u32)->bool{
               !(field === 'light' && value[0] === 100 && value[1] === 6500 && value[2] === 30))
             write(field, T.float64, value);
         }
-        if(o.type!==1)write('type',T.bytes,new Uint8Array([o.type]));
-        if(o.name!==(o.type===0?'Scene':'Mesh'))write('name',T.text,o.name);
-        if(o.parent)write('parent',T.ids,[o.parent]);
-        if(o.flags!==3)write('flags',T.bytes,new Uint8Array([o.flags]));
+        if(mask&1)write('type',T.bytes,new Uint8Array([o.type]));
+        if(mask&2)write('name',T.text,o.name);
+        if(mask&4)write('parent',T.ids,[o.parent]);
+        if(mask&8)write('flags',T.bytes,new Uint8Array([o.flags]));
         if(o.type===1&&o.index!==undefined){const mesh=scene.meshes[o.index];mesh.hashId=o.hash;mesh.splineGenerated=!!spline;
           for (const [field, type] of [['positions', T.float32], ['indices', T.uint32]])
             write(field, type,
@@ -64116,8 +64148,11 @@ state.pending = false; }
         byHash.set(e.hash, e);
         if (scene.records) {
           const key = FrameHash.address(e.hash, 'flags');
-          const cur = scene.records.get(key)?.value?.[0];
-          if (cur !== e.flags) nativePut(scene.records, e.hash, 'flags', FrameHash.T.uint8, new Uint8Array([e.flags]));
+          const cur = scene.records.get(key)?.value?.[0] ?? 3;
+          if (cur !== e.flags) {
+            nativePut(scene.records, e.hash, 'flags', FrameHash.T.bytes, new Uint8Array([e.flags]));
+            if (e.flags === 3) scene.records.delete(key);
+          }
         }
       }
       for (const mesh of scene.meshes) {

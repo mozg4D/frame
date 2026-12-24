@@ -517,6 +517,7 @@ public:
                        move(item.edit.owner, next->parent);
             } else if constexpr (std::is_same_v<T, HistoryRowsOp>) {
                 if (!selection(item.selection)) return false;
+                if (item.expandedOwner.isValid() && !link(item.expandedOwner)) return false;
                 if (item.placements.empty()) return false;
                 for (const auto& p : item.placements)
                     if (!link(p.owner) || (p.neighbor.isValid() && !link(p.neighbor))) return false;

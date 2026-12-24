@@ -379,6 +379,7 @@ function environment(){
  return new Function('input','crypto',body)({A,B,codec},webcrypto);
 }
 async function sceneControlDataChecks(){
+ globalThis.frameWasm=await loadActualBrowserFrameWasmCore();
 const results=[],timings=[];
 async function check(name,fn,budgetMs=1000){const start=performance.now();try{await fn();const elapsedMs=performance.now()-start;assert.ok(elapsedMs<budgetMs,`${name}: ${elapsedMs} >= ${budgetMs}`);results.push({name,pass:true,elapsedMs,budgetMs});}catch(e){results.push({name,pass:false,error:e.stack,elapsedMs:performance.now()-start,budgetMs});}}
 const e=environment(),D=e.FrameAuthorData,F=e.FrameFields;
@@ -737,6 +738,7 @@ const report={pass:checks.every(c=>c.pass),checks,timings,indexSHA256:createHash
 
 // --- scene-reservations.mjs ---
 export async function sceneReservationsChecks() {
+ globalThis.frameWasm=await loadActualBrowserFrameWasmCore();
   return (async () => {
     const _logs = [], console = createCapturedConsole(_logs);
     let _exitCode = 0;
@@ -787,6 +789,7 @@ const report={pass:checks.every(c=>c.pass),checks,indexSHA256:createHash('sha256
 
 // --- scene-authoring-startup.mjs ---
 export async function sceneAuthoringStartupChecks() {
+ globalThis.frameWasm=await loadActualBrowserFrameWasmCore();
   return (async () => {
     const _logs = [], console = createCapturedConsole(_logs);
     let _exitCode = 0;

@@ -90,6 +90,25 @@ export async function wasmContractMatrix() {
       assert.equal(owners(ptr,len),0);
   });
 
+  await check('HASH owner fields include empty names, exact defaults and every flag combination',async()=>{
+    const core=await loadActualBrowserFrameWasmCore(),rows=[],expected=[];
+    assert.equal(typeof core.hashOwnerFields,'function','Expected shared owner field decisions');
+    for(const type of [0,1,2])for(const flags of [0,1,2,3,4,5,6,7,131])for(const parent of [null,'a'.repeat(32)])
+      for(const name of ['','Scene','Mesh','Group','Mesh\0','Scene   ','\u0153cene','\u014desh','\uFEFFScene','Scene'+'x'.repeat(500)]){
+        rows.push({name,type,flags,parent});
+        expected.push((type!==1?1:0)|(name!==(type===0?'Scene':'Mesh')?2:0)|(parent?4:0)|(flags!==3?8:0));
+      }
+    const n=rows.length;
+    while(rows.length<8193){rows.push(rows[rows.length%n]);expected.push(expected[expected.length%n]);}
+    const before=core.diagnostics().stats.hashFieldBatches;
+    for(let at=0;at<rows.length;at+=4096)
+      assert.deepEqual(Array.from(core.hashOwnerFields(rows,at)),expected.slice(at,at+4096));
+    assert.equal(core.diagnostics().stats.hashFieldBatches-before,3);
+    const call=api.exports.frame_wasm_hash_owner_fields_v1,end=api.memory.buffer.byteLength;
+    for(const [ptr,len] of [[0,12],[end-12,0],[end-12,11],[end-11,12],[end-12,0xfffffffc]])
+      assert.equal(call(ptr,len),0);
+  });
+
   await check('Shared record writer preserves header order, typed bytes, compression and short tails',async()=>{
     const core=await loadActualBrowserFrameWasmCore();
     assert.equal(typeof core.hashRecords,'function','The release must expose the shared metadata writer');

@@ -503,6 +503,7 @@ try {
     assert.ok(exported.base64 && exported.base64.length > 1000, 'scene.export returned empty HASH');
     const afterExport = await page.evaluate(() => window.frameWasm.diagnostics());
     assert.ok(afterExport.stats.hashOwnerBlocks>before.hashOwnerBlocks,'Expected shared K.all writer during export');
+    assert.ok(afterExport.stats.hashFieldBatches>before.hashFieldBatches,'Expected portable field decisions during export');
     const batches=afterExport.stats.hashRecordBatches-before.hashRecordBatches;
     assert.ok(batches>0&&afterExport.stats.hashRecordsEncoded-before.hashRecordsEncoded>batches,
       'Expected a batch of actual WASM HASH records on car export: '+JSON.stringify(afterExport.stats));

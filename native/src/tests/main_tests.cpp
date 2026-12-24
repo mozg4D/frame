@@ -17729,6 +17729,29 @@ static void testPortableUngroup(JobSystem& jobs) {
         for (bool compress : {false, true}) {
             hash::HashDocument file;
             CHECK(savedOwners(doc, file, compress) == expected, "K.all follows flat authoring order after wrap");
+            for (u8 mask = 0; mask < 8; ++mask) {
+                auto input = file;
+                input.objects.back().flags = mask;
+                SceneStore branch;
+                std::vector<CanonicalMesh> models;
+                hash::HashImportResult report;
+                CHECK(hash::importHashToScene(input, branch, models, jobs, report), "Load the folded document");
+                const auto parent = branch.findByGuid(expected.back());
+                CHECK(branch.isFolded(parent) == !!(mask & 4), "Read the folded bit independently of visibility");
+                branch.setHovered(parent);
+                hash::HashDocument output;
+                CHECK(savedOwners(branch, output, compress) == expected && output.objects.back().flags == mask,
+                      "Hover cannot change saved HASH flags");
+                CHECK(branch.ungroup(std::vector{parent}) == 1 && branch.undo() &&
+                      savedOwners(branch, output, compress) == expected && output.objects.back().flags == mask,
+                      "Fold follows a restored parent into another slot");
+                const auto restored = branch.findByGuid(expected.back());
+                const auto rev = branch.visibilityRevision();
+                CHECK(branch.setFolded(restored, !(mask & 4)) && !branch.setFolded(restored, !(mask & 4)) &&
+                      branch.visibilityRevision() == rev && branch.redo() && branch.undo() &&
+                      savedOwners(branch, output, compress) == expected && output.objects.back().flags == (mask ^ 4),
+                      "Changing the fold preserves Redo and refreshes the next inverse");
+            }
             CHECK(file.objects.size() == 5 && file.objects[1].name.empty() && file.objects[2].name == marked &&
                   file.objects[3].name == "Scene", "Preserve empty text, initial U+FEFF and default group names");
             SceneStore reopened;
@@ -17792,6 +17815,25 @@ static void testPortableUngroup(JobSystem& jobs) {
         }
         CHECK(!writeRowOrder({}, {}, 2) && !writeRowOrder(changes, std::span(prior).first(3), 6) &&
               !writeRowOrder(changes, prior, 3), "Reject incomplete order scratch");
+    }
+    for (int zone : {-1, 0, 1}) {
+        SceneStore doc;
+        const auto b = doc.createGroup({}, "B");
+        doc.createGroup(b, "Leaf");
+        const auto keep = doc.createGroup({}, "Neighbor");
+        const auto a = doc.createGroup({}, "A");
+        doc.selectSingle(a);
+        doc.clearHistory();
+        CHECK(doc.setFolded(b, true) && !doc.undoDepth() &&
+              doc.reparentOrReorderRootsWithUndo(std::span(&a, 1), b, zone, false) && !doc.isFolded(b),
+              "A Browser drop expands the target");
+        CHECK(doc.setFolded(keep, true) && doc.undo() && doc.isFolded(b) && doc.isFolded(keep) &&
+              doc.redo() && !doc.isFolded(b) && doc.isFolded(keep), "Exchange only the drop target fold");
+        auto snap = doc.snapshotEntity(keep);
+        doc.destroyEntity(keep);
+        const auto next = doc.restoreEntitySnapshot(snap);
+        CHECK(doc.isFolded(next) && !doc.isFolded(keep) && !doc.isFolded(a) &&
+              !doc.setFolded(keep, false) && doc.isFolded(next), "Dense repair and stale handles keep the right fold");
     }
     // A valid order key is only a local storage detail. Restore the
     // neighbor in a different slot at the end of the document and require

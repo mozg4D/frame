@@ -329,6 +329,7 @@ struct EntityCreateDesc {
     u8          metallic8   = 20;
     u8          matType     = 0; // 0=PBR, 1=SmartGlass, 2=SmartSSS
     u8          flags       = kEntityVisible | kEntityEnabled;
+    bool        folded      = false;
     i32         siblingOrder = kInvalidSiblingOrder;
 
     InstanceParams             instanceParams{};
@@ -368,6 +369,7 @@ struct EntitySnapshot {
     u8               flags       = kEntityVisible | kEntityEnabled;
     // Only group authoring entries exchange mutable properties on removal.
     bool             groupPayload = false;
+    bool             folded = false;
     i32              siblingOrder = kInvalidSiblingOrder;
 
     bool               hasInstance    = false;
@@ -480,6 +482,8 @@ struct HistoryRowsOp {
     size_t stepCount = 0;
     bool insert = false;
     bool wasCustom = false;
+    Guid128 expandedOwner{};
+    bool folded = false;
     HistorySelection selection;
 };
 
@@ -599,6 +603,7 @@ struct CompactMeshDeleteRecord {
     u8               metallic8    = 13;
     u8               matType      = 0;
     u8               flags        = kEntityVisible | kEntityEnabled;
+    bool             folded       = false;
 };
 
 struct HistoryBatchDeleteOp {
@@ -681,6 +686,8 @@ public:
     void updateLocalSphere(EntityId id, BoundingSphere4f localSphere);
     void setVisible(EntityId id, bool visible);
     void setEnabled(EntityId id, bool enabled);
+    bool isFolded(EntityId id) const;
+    bool setFolded(EntityId id, bool folded);
     void setSelected(EntityId id, bool selected);
     void toggleSelected(EntityId id);
     void setSelection(std::span<const EntityId> ids);
@@ -1315,6 +1322,8 @@ private:
     std::vector<u8>               metallic8_;
     std::vector<u8>               matTypes_;
     std::vector<u8>               flags_;
+    // One document bit per dense owner. Keep HASH folding separate from kEntityHovered.
+    std::vector<bool>             folded_;
     std::vector<u8>               dirtyTransform_;
     std::vector<u8>               dirtyGpu_;
     std::vector<std::string>      names_;

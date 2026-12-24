@@ -1008,7 +1008,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     const auto& row = treeRows_[static_cast<u32>(curRow)];
                     const EntityId eid = scene.entityIds()[row.denseSlot];
                     if (row.hasChildren && row.expanded) {
-                        collapsedEntityRaw_.insert(eid.raw);
+                        scene.setFolded(eid, true);
                         treeDirty_ = true;
                     } else if (const EntityId p = scene.parentOf(eid); p.isValid() && scene.isAlive(p)) {
                         scene.selectSingle(p);
@@ -1018,7 +1018,8 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                     const auto& row = treeRows_[static_cast<u32>(curRow)];
                     const EntityId eid = scene.entityIds()[row.denseSlot];
                     if (row.hasChildren && !row.expanded) {
-                        collapsedEntityRaw_.erase(eid.raw);
+                        scene.setFolded(eid, false);
+                        treeAllFolded_ = false;
                         treeDirty_ = true;
                     } else if (const auto kids = scene.childrenOf(eid); !kids.empty()) {
                         scene.selectSingle(kids[0]);
@@ -6495,9 +6496,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         selectDraggedRow();
                         return scene.reparentOrReorderRootsWithUndo(moveRoots, tgt, zone, input.ctrlDown);
                     })) {
-                        if (zone == 0 && tgt.isValid()) {
-                            collapsedEntityRaw_.erase(tgt.raw);
-                        }
+                        if (input.ctrlDown && zone == 0 && tgt.isValid()) scene.setFolded(tgt, false);
                         treeDirty_ = true;
                     }
                 }
@@ -6957,7 +6956,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                 const EntityId target = refGuid.isValid() ? scene.findByGuid(refGuid) : EntityId::invalid();
                 if (target.isValid() && scene.isAlive(target)) {
                     for (EntityId p = scene.parentOf(target); p.isValid() && scene.isAlive(p); p = scene.parentOf(p)) {
-                        if (collapsedEntityRaw_.erase(p.raw) > 0u) treeDirty_ = true;
+                        if (scene.setFolded(p, false)) treeDirty_ = true;
                     }
                     scene.selectSingle(target);
                     scrollToSelected(scene);
@@ -7654,15 +7653,18 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             docCaret_ = std::min(docCaret_, scene.documentation().text().size());
         } else if (actClicked == kActFoldAllTree) {
             if (!treeAllFolded_) {
-                foldSnapshotRaw_ = collapsedEntityRaw_;
+                foldSnapshot_.clear();
                 for (u32 i = 0; i < scene.count(); ++i) {
-                    if (!scene.childrenOf(scene.entityIds()[i]).empty()) {
-                        collapsedEntityRaw_.insert(scene.entityIds()[i].raw);
-                    }
+                    const auto id = scene.entityIds()[i];
+                    if (scene.childrenOf(id).empty()) continue;
+                    foldSnapshot_.emplace_back(scene.guids()[i], scene.isFolded(id));
+                    scene.setFolded(id, true);
                 }
                 treeAllFolded_ = true;
             } else {
-                collapsedEntityRaw_ = foldSnapshotRaw_;
+                for (const auto& [guid, folded] : foldSnapshot_)
+                    scene.setFolded(scene.findByGuid(guid), folded);
+                foldSnapshot_.clear();
                 treeAllFolded_      = false;
             }
             treeDirty_ = true;
@@ -7903,13 +7905,10 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             const u32 totalRows = flatFastPath_ ? scene.count() : static_cast<u32>(treeRows_.size());
             const u32 firstRow  = static_cast<u32>(std::clamp(browserScrollRows_, 0.0, static_cast<f64>(std::max<u32>(totalRows, 1u) - 1u)));
             if (firstRow + off < totalRows && !flatFastPath_) {
-                const u32 raw = scene.entityIds()[treeRows_[firstRow + off].denseSlot].raw;
-                if (collapsedEntityRaw_.contains(raw)) {
-                    collapsedEntityRaw_.erase(raw);
-                    treeAllFolded_ = false;
-                } else {
-                    collapsedEntityRaw_.insert(raw);
-                }
+                const auto id = scene.entityIds()[treeRows_[firstRow + off].denseSlot];
+                const bool folded = scene.isFolded(id);
+                scene.setFolded(id, !folded);
+                if (folded) treeAllFolded_ = false;
                 treeDirty_ = true;
             }
         } else if (actClicked >= kActRowTagMatBase && actClicked < kActRowTagMatBase + 100000u) {
