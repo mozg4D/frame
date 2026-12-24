@@ -30,6 +30,23 @@ std::string formatObjectSelectionJson(const SceneStore& scene) {
            R"(,"ids":)" + objects + R"(,"components":[]})";
 }
 
+std::string formatLiveSelectionJson(const SceneStore& scene, std::string_view mode,
+                                    std::string_view scope, std::span<const std::string> components,
+                                    std::optional<bool> changed) {
+    std::string out = R"({"scope":)" + jsonEscapeStr(mode == "object" ? "objects" : scope) +
+                      R"(,"mode":)" + jsonEscapeStr(mode) +
+                      R"(,"count":)" + std::to_string(scene.selectedCount()) +
+                      R"(,"primary":)" + primaryHash(scene) + R"(,"objects":)" + selectedHashes(scene);
+    if (changed) out += *changed ? R"(,"changed":true)" : R"(,"changed":false)";
+    out += R"(,"components":[)";
+    for (size_t i = 0; i < components.size(); ++i) {
+        if (i) out += ',';
+        out += jsonEscapeStr(components[i]);
+    }
+    out += "]}";
+    return out;
+}
+
 namespace {
 
 InspectionKind inspectionKind(EntityKind kind) {
@@ -2005,20 +2022,10 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                                     << ",\"direction\":[" << dir.x << "," << dir.y << "," << dir.z << "]}";
                 }
             }
-            const std::string effScope = (liveMode == "object") ? std::string("objects") : state->selectionScope;
             oss << "],\"lighting\":{\"revision\":" << scene.lightRevision()
                 << ",\"ambient\":[0.035,0.26],\"sources\":[" << lightingSources.str() << "]}"
-                << ",\"selection\":{\"scope\":" << jsonEscapeStr(effScope)
-                << ",\"mode\":" << jsonEscapeStr(liveMode)
-                << ",\"count\":" << scene.selectedCount()
-                << ",\"primary\":" << primaryHash(scene)
-                << ",\"objects\":" << selectedHashes(scene)
-                << ",\"components\":[";
-            for (size_t i = 0; i < state->selectedComponents.size(); ++i) {
-                if (i > 0) oss << ",";
-                oss << jsonEscapeStr(state->selectedComponents[i]);
-            }
-            oss << "]},\"objects\":[";
+                << ",\"selection\":" << formatLiveSelectionJson(scene, liveMode, state->selectionScope, state->selectedComponents)
+                << ",\"objects\":[";
             const u32 lim = scene.count();
             // Dense slots change on deletion and recreation. Expose authored
             // sibling order through ungroup, Undo and Redo.

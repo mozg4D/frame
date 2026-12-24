@@ -202,7 +202,7 @@ bool SceneStore::rollbackAtomicBatch() {
     if (!atomic_.active) return false;
     bool restored = true;
     for (auto it = atomic_.entries.rbegin(); it != atomic_.entries.rend(); ++it)
-        if (!replayUndo(*it)) restored = false;
+        if (!replayHistory(*it, true)) restored = false;
     std::vector<EntityId> selected;
     selected.reserve(atomic_.selection.size());
     for (const auto guid : atomic_.selection) {
@@ -399,13 +399,131 @@ bool SceneStore::exchangeSelection(HistorySelection& saved) {
     return true;
 }
 
+namespace {
+
+// Resolve each dependency at the point where replay consumes it. A group
+// can be created, edited and removed within the same entry. Only changed
+// links need scratch storage. Ordinary position edits allocate none.
+class ReplayProjection {
+    const SceneStore& scene;
+    using Link = std::optional<Guid128>; // absent entity, root or parent
+    std::optional<std::unordered_map<Guid128, Link, Guid128Hash>> links;
+    size_t materialCount;
+
+    Link link(Guid128 guid) const {
+        if (links) {
+            const auto it = links->find(guid);
+            if (it != links->end()) return it->second;
+        }
+        const auto id = scene.findByGuid(guid);
+        if (!id.isValid()) return {};
+        const auto p = scene.parentSlots()[scene.toDense(id)];
+        return p == kInvalidU32 ? Guid128{} : scene.guids()[p];
+    }
+    void write(Guid128 guid, Link parent) {
+        if (!links) links.emplace();
+        links->insert_or_assign(guid, parent);
+    }
+    bool lifetime(Guid128 guid, Guid128 parent, bool restore) {
+        if (!guid.isValid() || link(guid).has_value() == restore) return false;
+        if (restore && parent.isValid() && !link(parent)) return false;
+        write(guid, restore ? Link{parent} : Link{});
+        return true;
+    }
+    bool move(Guid128 guid, Guid128 parent) {
+        if (!link(guid)) return false;
+        // A stale destination can still exist but now lie below the child.
+        for (auto p = parent; p.isValid();) {
+            if (p == guid) return false;
+            const auto next = link(p);
+            if (!next) return false;
+            p = *next;
+        }
+        write(guid, parent);
+        return true;
+    }
+    bool selection(const HistorySelection& saved) const {
+        bool primary = !saved.primary.isValid();
+        for (const auto guid : saved.ordered) {
+            if (!link(guid)) return false;
+            if (guid == saved.primary) primary = true;
+        }
+        return primary;
+    }
+
+public:
+    explicit ReplayProjection(const SceneStore& source) : scene(source), materialCount(source.materials().size()) {}
+
+    bool accept(const HistoryOp& op, bool undo) {
+        return std::visit([&](const auto& item) -> bool {
+            using T = std::decay_t<decltype(item)>;
+            if constexpr (std::is_same_v<T, HistoryEntityCreateOp>) {
+                return lifetime(item.snap.guid, item.snap.parentGuid, !undo);
+            } else if constexpr (std::is_same_v<T, HistoryEntityDeleteOp>) {
+                if (!lifetime(item.snap.guid, item.snap.parentGuid, undo)) return false;
+                for (auto child : item.detachedChildren)
+                    if (!move(child, undo ? item.snap.guid : Guid128{})) return false;
+                return true;
+            } else if constexpr (std::is_same_v<T, HistoryBatchDeleteOp>) {
+                for (const auto& rec : item.records)
+                    if (!lifetime(rec.guid, {}, undo)) return false;
+                return true;
+            } else if constexpr (std::is_same_v<T, HistoryReparentOp>) {
+                return (!item.selection || selection(*item.selection)) &&
+                       move(item.entityGuid, undo ? item.beforeParentGuid : item.afterParentGuid);
+            } else if constexpr (std::is_same_v<T, HistoryRowsOp>) {
+                if (!selection(item.selection)) return false;
+                for (const auto& key : item.keys) if (!link(key.guid)) return false;
+                return true;
+            } else if constexpr (std::is_same_v<T, HistoryPositionOp>) {
+                Mat4d probe{};
+                return link(item.owner) && editor::writePosition(probe, item.change, undo);
+            } else if constexpr (std::is_same_v<T, TransformDeltaEntry>) {
+                for (const auto& delta : item.items) {
+                    if (delta.guid.isValid()) {
+                        if (!link(delta.guid)) return false;
+                    } else if (!scene.isAlive(delta.id) || !link(scene.guids()[scene.toDense(delta.id)])) return false;
+                }
+                return true;
+            } else if constexpr (std::is_same_v<T, HistoryEntityMetaOp>) {
+                return link(item.entityGuid).has_value();
+            } else if constexpr (std::is_same_v<T, HistoryMaterialOp>) {
+                if (!item.isAdd) return item.materialIndex < materialCount;
+                if (undo) {
+                    if (!materialCount || item.materialIndex != materialCount - 1 ||
+                        scene.materials()[item.materialIndex].uid != item.afterMat.uid) return false;
+                    --materialCount;
+                } else {
+                    if (item.materialIndex != materialCount || scene.findMaterialByGuid(item.afterMat.uid) != kInvalidU32)
+                        return false;
+                    ++materialCount;
+                }
+                return true;
+            } else {
+                static_assert(std::is_same_v<T, HistoryCustomOp>);
+                // Some selection callbacks are intentionally Undo-only.
+                return bool(item.undoFn);
+            }
+        }, op);
+    }
+};
+
+// Validation and execution must visit the very same operations in order.
+template<class Entry>
+auto& replayOp(Entry& entry, size_t step, bool undo) {
+    return entry.ops[undo ? entry.ops.size() - 1 - step : step];
+}
+
+} // namespace
+
 bool SceneStore::applyHistoryOp(HistoryOp& op, bool isUndo) {
     bool ok = true;
     std::visit([&](auto& item) {
         using T = std::decay_t<decltype(item)>;
         if constexpr (std::is_same_v<T, TransformDeltaEntry>) {
             for (const auto& ti : item.items) {
-                EntityId target = isAlive(ti.id) ? ti.id : (ti.guid.isValid() ? findByGuid(ti.guid) : EntityId::invalid());
+                const auto target = ti.guid.isValid() ? findByGuid(ti.guid) :
+                                    isAlive(ti.id) ? ti.id : EntityId::invalid();
                 if (!target.isValid()) { ok = false; continue; }
                 if (ti.affectsPivot) setLocalPivot(target, isUndo ? ti.beforePivot : ti.afterPivot);
                 else                 setLocalTransform(target, isUndo ? ti.beforeLocal : ti.afterLocal);
@@ -416,7 +534,7 @@ bool SceneStore::applyHistoryOp(HistoryOp& op, bool isUndo) {
                 if (id.isValid()) destroyEntity(id);
             } else {
                 if (!findByGuid(item.snap.guid).isValid()) {
-                    restoreEntitySnapshot(item.snap);
+                    ok = restoreEntitySnapshot(item.snap).isValid();
                 }
             }
         } else if constexpr (std::is_same_v<T, HistoryEntityDeleteOp>) {
@@ -590,20 +708,39 @@ bool SceneStore::applyHistoryOp(HistoryOp& op, bool isUndo) {
 }
 
 bool SceneStore::undo() {
-    if (atomic_.active || undoStack_.empty()) return false;
-    HistoryEntry entry = std::move(undoStack_.back());
-    undoStack_.pop_back();
-    if (undoStack_.empty()) std::vector<HistoryEntry>{}.swap(undoStack_);
-    replayUndo(entry);
-    redoStack_.push_back(std::move(entry));
+    return transferHistory(true);
+}
+bool SceneStore::redo() {
+    return transferHistory(false);
+}
+
+bool SceneStore::transferHistory(bool isUndo) {
+    auto& from = isUndo ? undoStack_ : redoStack_;
+    auto& to = isUndo ? redoStack_ : undoStack_;
+    if (atomic_.active || historyReplay_ || from.empty()) return false;
+    auto& entry = from.back();
+#if defined(__cpp_exceptions)
+    try {
+#endif
+        ReplayProjection projection(*this);
+        for (size_t i = 0; i < entry.ops.size(); ++i)
+            if (!projection.accept(replayOp(entry, i, isUndo), isUndo)) return false;
+        if (to.size() == to.capacity()) to.reserve(to.size() + std::max<size_t>(1, to.size() / 2));
+#if defined(__cpp_exceptions)
+    } catch (const std::bad_alloc&) { return false; }
+#endif
+    if (!replayHistory(entry, isUndo)) return false;
+    to.push_back(std::move(entry));
+    from.pop_back();
+    if (from.empty()) std::vector<HistoryEntry>{}.swap(from);
     refreshHistoryTextureBytes();
     enforceHistoryBudget();
-    lastHistoryReplayAction_ = "undo";
+    lastHistoryReplayAction_ = isUndo ? "undo" : "redo";
     ++historyReplayRevision_;
     return true;
 }
 
-bool SceneStore::replayUndo(HistoryEntry& entry) {
+bool SceneStore::replayHistory(HistoryEntry& entry, bool isUndo) {
     bool restored = true;
     // Preserve navigated Camera world frames across non-authored-camera hierarchy/reparent/object-copy Undo
     // (AGENTS.md:57,58: navigated cameras keep their frames; newly restored copied cameras keep authored placement)
@@ -631,9 +768,12 @@ bool SceneStore::replayUndo(HistoryEntry& entry) {
     {
         ScopedHistoryReplay replay(historyReplay_);
         std::vector<EntityId> pendingDestroy;
-        for (auto it = entry.ops.rbegin(); it != entry.ops.rend(); ++it) {
-            if (const auto* createOp = std::get_if<HistoryEntityCreateOp>(&(*it))) {
-                const EntityId id = findByGuid(createOp->snap.guid);
+        for (size_t i = 0; i < entry.ops.size(); ++i) {
+            auto& op = replayOp(entry, i, isUndo);
+            const auto* create = isUndo ? std::get_if<HistoryEntityCreateOp>(&op) : nullptr;
+            const auto* remove = isUndo ? nullptr : std::get_if<HistoryEntityDeleteOp>(&op);
+            if (create || remove) {
+                const EntityId id = findByGuid(create ? create->snap.guid : remove->snap.guid);
                 if (id.isValid()) pendingDestroy.push_back(id);
                 else restored = false;
             } else {
@@ -641,7 +781,7 @@ bool SceneStore::replayUndo(HistoryEntry& entry) {
                     destroyEntitiesBatch(pendingDestroy);
                     pendingDestroy.clear();
                 }
-                if (!applyHistoryOp(*it, true)) restored = false;
+                if (!applyHistoryOp(op, isUndo)) restored = false;
             }
         }
         if (!pendingDestroy.empty()) destroyEntitiesBatch(pendingDestroy);
@@ -660,69 +800,6 @@ bool SceneStore::replayUndo(HistoryEntry& entry) {
         animation_.evaluateIntoScene(*this, animation_.timeline().currentFrame);
     }
     return restored;
-}
-
-bool SceneStore::redo() {
-    if (atomic_.active || redoStack_.empty()) return false;
-    HistoryEntry entry = std::move(redoStack_.back());
-    redoStack_.pop_back();
-    if (redoStack_.empty()) std::vector<HistoryEntry>{}.swap(redoStack_);
-    std::vector<std::pair<Guid128, Mat4d>> preservedNavCamWorlds;
-    if (!cameraNavRevisions_.empty()) {
-        for (const auto& [cg, rev] : cameraNavRevisions_) {
-            if (rev == 0u) continue;
-            const EntityId cid = findByGuid(cg);
-            if (!cid.isValid() || !isAlive(cid)) continue;
-            bool explicitCameraTransform = false;
-            for (const auto& op : entry.ops) {
-                if (const auto* td = std::get_if<TransformDeltaEntry>(&op)) {
-                    for (const auto& it : td->items) {
-                        if (it.guid == cg || it.id == cid) { explicitCameraTransform = true; break; }
-                    }
-                }
-                if (explicitCameraTransform) break;
-            }
-            if (!explicitCameraTransform) {
-                preservedNavCamWorlds.emplace_back(cg, computeLiveWorldTransform(handles_.toDense(cid)));
-            }
-        }
-    }
-    {
-        ScopedHistoryReplay replay(historyReplay_);
-        std::vector<EntityId> pendingDestroy;
-        for (auto& op : entry.ops) {
-            if (const auto* delOp = std::get_if<HistoryEntityDeleteOp>(&op)) {
-                const EntityId id = findByGuid(delOp->snap.guid);
-                if (id.isValid()) pendingDestroy.push_back(id);
-            } else {
-                if (!pendingDestroy.empty()) {
-                    destroyEntitiesBatch(pendingDestroy);
-                    pendingDestroy.clear();
-                }
-                applyHistoryOp(op, false);
-            }
-        }
-        if (!pendingDestroy.empty()) destroyEntitiesBatch(pendingDestroy);
-    }
-    for (const auto& [cg, worldM] : preservedNavCamWorlds) {
-        const EntityId cid = findByGuid(cg);
-        if (!cid.isValid() || !isAlive(cid)) continue;
-        const EntityId pId = parentOf(cid);
-        Mat4d desiredLocal = worldM;
-        if (pId.isValid() && isAlive(pId) && kinds_[handles_.toDense(pId)] != EntityKind::Cloner) {
-            desiredLocal = Mat4d::mulAffine(Mat4d::inverseAffine(computeLiveWorldTransform(handles_.toDense(pId))), worldM);
-        }
-        setLocalTransform(cid, desiredLocal);
-    }
-    if (animation_.hasTracks()) {
-        animation_.evaluateIntoScene(*this, animation_.timeline().currentFrame);
-    }
-    undoStack_.push_back(std::move(entry));
-    refreshHistoryTextureBytes();
-    enforceHistoryBudget();
-    lastHistoryReplayAction_ = "redo";
-    ++historyReplayRevision_;
-    return true;
 }
 
 // =============================================================================

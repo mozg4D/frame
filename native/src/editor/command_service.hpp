@@ -26,8 +26,8 @@ constexpr std::optional<Operation> operationFor(std::string_view name) {
     for (const auto& entry : entryPoints) if (entry.name == name) return entry.op;
     return {};
 }
-enum class HistoryPolicy { Reversible, Transient, Container, ReadOnly };
-enum class ResultType { PromotedObjects, GroupObject, Selection, BatchReceipt, SceneDescription };
+enum class HistoryPolicy { Reversible, Transient, Container, ReadOnly, Journal };
+enum class ResultType { PromotedObjects, GroupObject, Selection, BatchReceipt, SceneDescription, History };
 struct CommandSpec {
     Operation operation;
     HistoryPolicy history;
@@ -49,6 +49,9 @@ inline constexpr CommandSpec commandRegistry[] = {
     {Operation::Inspect, HistoryPolicy::ReadOnly, ResultType::SceneDescription,
      "scene.inspect", "Read scene, selection, camera and performance state. Groups report direct inputs in authored order and world bounds in mm. Empty groups use a 12 pixel helper radius in the active view. No geometry readback.",
      R"json({"type":"object","properties":{},"additionalProperties":false})json"},
+    {Operation::History, HistoryPolicy::Journal, ResultType::History,
+     "edit.history", "Undo or redo one transaction. Return the current selection and changed (false on an empty stack). Status and inspect report both depths, memory and host labels. Clear discards both stacks and returns status. Excluded from atomic batches.",
+     R"json({"type":"object","properties":{"action":{"type":"string","enum":["undo","redo","status","inspect","clear"]}},"additionalProperties":false,"required":["action"]})json"},
     {Operation::Batch, HistoryPolicy::Container, ResultType::BatchReceipt,
      "api.batch", "Run commands in one FIFO slot. Use as and $ref for earlier results. Ordinary errors retain completed edits. Atomic commands share one Undo or roll back.",
      R"json({"type":"object","properties":{"commands":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string","maxLength":4096},"args":{"type":"object","properties":{},"additionalProperties":true},"as":{"type":"string","maxLength":4096}},"additionalProperties":false,"required":["name"]},"maxItems":1000,"minItems":1},"continueOnError":{"type":"boolean"},"atomic":{"type":"boolean"}},"additionalProperties":false,"required":["commands"]})json"}

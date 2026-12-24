@@ -210,7 +210,7 @@ CommandResult CommandBus::dispatch(std::string_view name, const CommandArgs& arg
     // Keep the status of an inspection without pinning up to 256 complete
     // scene descriptions in the command log.
     log_.push_back(CommandLogEntry{nextSeq_++, std::string(name),
-        res.ok && operation == Operation::Inspect ? CommandResult{true, {}} : res});
+        res.ok && (operation == Operation::Inspect || operation == Operation::History) ? CommandResult{true, {}} : res});
     return res;
 }
 

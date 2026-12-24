@@ -15,16 +15,18 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
     // 3. Edit, Selection & Transform (canonical Web schemas!)
     // =========================================================================
     bus.registerCommand(
-        {"edit.history", "Execute unified Undo/Redo history action (undo|redo|status|clear)",
+        {"edit.history", std::string(commandSpec("edit.history")->description),
          {{"action", ArgType::String, true}}},
-        [&scene, meshes](const CommandArgs& args) -> CommandResult {
-            const std::string act = toLowerCopy(*CommandBus::getArg<std::string>(args, "action"));
-            if (act == "undo") {
-                const bool ok = scene.undo();
-                if (ok) {
-                    if (scene.animation().hasTracks()) {
-                        scene.animation().evaluateIntoScene(scene, scene.animation().timeline().currentFrame);
-                    }
+        [&scene, meshes, state](const CommandArgs& args) -> CommandResult {
+            const auto& act = *CommandBus::getArg<std::string>(args, "action");
+            if (act == "undo" || act == "redo") {
+                const bool back = act == "undo";
+                const bool pending = (back ? scene.undoDepth() : scene.redoDepth()) != 0;
+                const bool changed = back ? scene.undo() : scene.redo();
+                if (pending && !changed)
+                    return {false, "Cannot replay this history entry", {}, "HISTORY_CONFLICT"};
+                if (changed) {
+                    // SceneStore already evaluated animation at the current playhead.
                     JobSystem jobs(1);
                     scene.evaluateHierarchy(jobs);
                     if (meshes && scene.hasCadGenerators()) {
@@ -32,28 +34,13 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                         scene.evaluateCadGenerators(*meshes, reb);
                     }
                 }
-                return {ok, ok ? "Undid 1 step" : "Nothing to undo"};
+                // A shortcut must not serialize a large object selection.
+                const auto mode = getLiveSelectionMode(state);
+                if (mode == "object") return {true, {}};
+                return {true, formatLiveSelectionJson(scene, mode, state->selectionScope, state->selectedComponents, changed)};
             }
-            if (act == "redo") {
-                const bool ok = scene.redo();
-                if (ok) {
-                    if (scene.animation().hasTracks()) {
-                        scene.animation().evaluateIntoScene(scene, scene.animation().timeline().currentFrame);
-                    }
-                    JobSystem jobs(1);
-                    scene.evaluateHierarchy(jobs);
-                    if (meshes && scene.hasCadGenerators()) {
-                        std::vector<u32> reb;
-                        scene.evaluateCadGenerators(*meshes, reb);
-                    }
-                }
-                return {ok, ok ? "Redid 1 step" : "Nothing to redo"};
-            }
-            if (act == "clear") {
-                scene.clearHistory();
-                return {true, "Cleared history"};
-            }
-            if (act == "inspect" || act == "status") {
+            if (act == "inspect" || act == "status" || act == "clear") {
+                if (act == "clear") scene.clearHistory();
                 std::ostringstream oss;
                 oss << "{\"undoDepth\":" << scene.undoDepth() << ",\"redoDepth\":" << scene.redoDepth()
                     << ",\"historyBytes\":" << scene.historyBytes()

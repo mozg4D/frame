@@ -568,6 +568,95 @@ export async function hierarchyReplay(host,call,raw){
   return checks;
 }
 
+// Require the real transport result. A success message, a missing inverse or
+// a no-op that moves the other stack are three different failures.
+export async function historyReplies(host,call,raw){
+  let checks=0;
+  const history=async action=>{
+    if(!raw)return call('edit.history',{action});
+    const reply=await raw('edit.history',{action});
+    assert.deepEqual(Object.keys(reply).sort(),['ok','result'],JSON.stringify(reply));
+    assert.equal(reply.ok,true);
+    return reply.result;
+  };
+  const depth=async (undo,redo,action='status')=>{
+    const result=await history(action);
+    assert.deepEqual([result.undoDepth,result.redoDepth],[undo,redo],host+' '+action);
+    assert.ok(Number.isSafeInteger(result.historyBytes) && result.historyBytes>=0);
+    for(const [key,n] of [['lastUndo',undo],['lastRedo',redo]]){
+      assert.equal(typeof result[key],'string');
+      assert.equal(!!result[key],!!n);
+    }
+    ++checks;
+    return result;
+  };
+  const step=async (action,changed,objects,primary)=>{
+    const result=await history(action);
+    const {selection}=await call('scene.inspect');
+    for(const field of ['mode','scope','count','objects','primary','components'])
+      assert.deepEqual(result[field],selection[field],host+' '+action+' '+field);
+    assert.deepEqual([result.changed,result.objects,result.count,result.primary],
+      [changed,objects,objects.length,primary],host+' '+action);
+    ++checks;
+  };
+  await call('scene.new');
+  await step('undo',false,[],null);
+  await step('redo',false,[],null);
+  await depth(0,0);
+  const create=async name=>(await call('scene.create',{type:'group',name})).hash;
+  const a=await create('A'),b=await create('B');
+  await call('transform.set',{ids:[b],channel:'position',coordinates:'world',axis:0,value:42.25});
+  const wrapper=(await call('scene.group',{ids:[a,b]})).hash;
+  await call('scene.select',{ids:[a,b]});
+  await depth(4,0);
+  await step('undo',true,[b],b);
+  const saved=await depth(3,1);
+  assert.deepEqual(await depth(3,1,'inspect'),saved);
+  if(raw){
+    for(const args of [{},{action:'bad'},{action:1},{action:'redo',extra:true}]){
+      assert.equal((await raw('edit.history',args)).code,'INVALID_ARGUMENT');
+    }
+    for(const atomic of [false,true]){
+      const result=await raw('api.batch',{atomic,commands:[
+        {name:'scene.create',args:{type:'group',name:'Forbidden'}},
+        {name:'edit.history',args:{action:atomic?'clear':'unknown'}}
+      ]});
+      assert.equal(result.code,'INVALID_ARGUMENT');
+    }
+    assert.deepEqual(await depth(3,1),saved);
+  }
+  await step('redo',true,[b,a],a);
+  await step('redo',false,[b,a],a);
+  await depth(4,0);
+  assert.ok((await call('scene.inspect')).objects.some(o=>o.hash===wrapper));
+  await step('undo',true,[b],b);
+  const before=await call('scene.inspect');
+  await depth(0,0,'clear');
+  await step('undo',false,[b],b);
+  await step('redo',false,[b],b);
+  assert.deepEqual((await call('scene.inspect')).objects,before.objects);
+  const result=await (raw??call)('api.batch',{atomic:true,commands:[1,2].map(value=>({
+    name:'transform.set',args:{ids:[b],channel:'position',axis:0,value,coordinates:'world'}
+  }))});
+  assert.equal(result.ok,true);
+  await depth(1,0);
+  await step('undo',true,[b],b);
+  await depth(0,1);
+  assert.equal((await call('scene.inspect')).objects.find(o=>o.hash===b).worldMatrix[12],42.25);
+  await step('redo',true,[b],b);
+  await depth(1,0);
+  const batch=await (raw??call)('api.batch',{commands:[
+    {name:'edit.history',args:{action:'undo'},as:'back'},
+    {name:'scene.select',args:{ids:[{$ref:'back.primary'}]}}
+  ]});
+  assert.equal(batch.ok,true);
+  assert.equal(batch.results[0].result.changed,true);
+  assert.equal(batch.results[1].result.primary,b);
+  await depth(0,1);
+  console.log('PASS',host,checks,'history replies, empty branches, status, clear and batch');
+  return checks;
+}
+
 // Submit five requests without awaiting any single call. Window shortcuts
 // and API requests must observe the same chronological order.
 export async function historyFifo(page){

@@ -265,7 +265,7 @@ Commit the candidate first. The harness rejects local changes to the
 measured release files and a different live core source ID. Run the separate
 release and trace checks above before accepting a comparison.
 
-The harness runs original `f0c7990`, accepted `f803c68` and the current
+The harness runs original `f0c7990`, accepted `e391e00` and the current
 pair, then reverses the order. Byte-identical accepted and current packages
 share a run. Each launch uses a fresh browser profile and isolated server
 or a fresh `--ai-pipe` process. Startup ends at browser readiness or the
@@ -399,6 +399,21 @@ The command contract also makes a Cloner with three explicit inputs in the
 order Two, Three, One. Restore Three, Two, One on Undo and repeat with only One selected. Preserve input order independently of the front
 insertion policy across Undo and Redo. The nested Cloner release replay
 must still emit seven occurrences.
+
+The `AtomicHistory` CPU suite removes B outside the journal before Undo of
+a detach, Redo of an attach and Redo of a wrap. Check two refusals and a
+raw `HISTORY_CONFLICT`, the original stack labels and depths, matrix bytes,
+selection, revisions and leases. Restore B by GUID and repeat the same
+request. Also check an ID created and consumed within a single batch, a
+missing row key, a missing selection and a cycle through a live parent.
+
+Run `historyReplies` in the command and Hub tests below. A successful Undo
+or Redo returns selection fields with `changed:true`. An empty stack returns
+the current selection with `changed:false`. Read both depths with `status`
+and its `inspect` alias. Labels and RAM charges describe the host journal.
+Use a temporary document to check `clear`, which releases both branches
+while preserving the document. The entire tool is excluded from atomic
+batches. In an ordinary batch, reference the primary returned by Undo.
 
 Run from the repository root on Windows after a successful paired build.
 

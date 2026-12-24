@@ -17669,7 +17669,132 @@ static void testPortableUngroup(JobSystem& jobs) {
           "Input order and prior rows replay with the owner");
 }
 
+static void testReplayAdmission(JobSystem& jobs) {
+    // The missing entity is a deliberate out-of-journal change. A stale
+    // reference at the end of a wrap must block even its first insertion.
+    for (int mode : {0, 1, 2}) for (bool missing : {false, true}) {
+        SceneStore doc;
+        const bool forward = mode != 0, wrap = mode == 2;
+        EntityCreateDesc desc{};
+        desc.kind = EntityKind::Group;
+        desc.local = Mat4d::translation({.04225, .2, -.3});
+        desc.name = "B";
+        const auto b = doc.createEntity(desc);
+        desc.name = "A";
+        desc.local = Mat4d::translation({.00025, .003, -.001});
+        desc.local.m[4] = .5;
+        if (!forward) desc.parent = b;
+        const auto a = doc.createEntity(desc);
+        desc.parent = EntityId::invalid();
+        desc.name = "Gap";
+        const auto gap = doc.createEntity(desc);
+        doc.clearHistory();
+        doc.setSelectionWithPrimary(std::array{gap, a}, gap);
+        if (wrap) {
+            CHECK(doc.group(std::array{a,b}, "Wrap", true).isValid(), "Record wrap");
+        } else {
+            CHECK(doc.reparentEntity(a, forward ? b : EntityId::invalid(), true, true), "Record parent change");
+        }
+        if (forward) CHECK(doc.undo(), "Prepare Redo");
+        CHECK(!doc.parentOf(a).isValid() && doc.count() == 3, "Detached before replay");
+        const auto saved = doc.snapshotEntity(b);
+        if (missing) doc.destroyEntity(b);
+        doc.setSelectionWithPrimary(std::array{a, gap}, a);
+        doc.evaluateHierarchy(jobs);
+        const auto snapshot = [&] {
+            std::vector<u8> leases;
+            doc.collectReferencedMeshSlots(8, leases);
+            const auto selection = doc.selectionOrder();
+            return std::tuple{doc.undoDepth(), doc.redoDepth(), doc.historyBytes(), doc.historyEvictionRevision(),
+                doc.historyReplayRevision(), doc.lastHistoryReplayAction(), doc.lastUndoLabel(), doc.lastRedoLabel(),
+                doc.structureRevision(), doc.transformRevision(), doc.selectionRevision(), doc.guids(),
+                doc.orderedSlots(), doc.siblingOrderOf(a), doc.siblingOrderOf(gap), doc.parentOf(a),
+                std::vector<EntityId>(selection.begin(), selection.end()), doc.selectedEntity(), leases};
+        };
+        const auto replay = [&] { return forward ? doc.redo() : doc.undo(); };
+        auto target = b;
+        if (missing) {
+            const auto before = snapshot();
+            const auto local = doc.localTransforms(), world = doc.worldTransforms();
+            CHECK(!replay() && !replay(), "Reject missing GUID on every attempt");
+            editor::CommandBus bus;
+            editor::registerCoreSceneCommands(bus, doc);
+            const auto request = forward ? R"({"op":"call","tool":"edit.history","args":{"action":"redo"}})" :
+                                           R"({"op":"call","tool":"edit.history","args":{"action":"undo"}})";
+            const auto rejected = editor::executeFrameAiJson(request, bus, doc);
+            CHECK(rejected.find("\"ok\":false") != std::string::npos &&
+                  rejected.find("\"code\":\"HISTORY_CONFLICT\"") != std::string::npos,
+                  "Public replay distinguishes an incomplete entry from an empty stack");
+            CHECK(before == snapshot(), "Preserve both stacks, replay action, revisions, rows, focus and leases");
+            CHECK(doc.count() == local.size() &&
+                  std::memcmp(doc.localTransforms().data(), local.data(), local.size()*sizeof(Mat4d)) == 0 &&
+                  std::memcmp(doc.worldTransforms().data(), world.data(), world.size()*sizeof(Mat4d)) == 0,
+                  "Failed replay does not touch authored or evaluated matrices");
+            target = doc.restoreEntitySnapshot(saved);
+        }
+        const auto revision = doc.historyReplayRevision();
+        CHECK(replay() && doc.historyReplayRevision() == revision + 1, "Valid entry or repair replays once");
+        const auto parent = doc.parentOf(a);
+        CHECK(wrap ? parent.isValid() && doc.parentOf(target) == parent && doc.count() == 4 : parent == target,
+              "Replay restores the entire hierarchy");
+        CHECK(doc.undoDepth() == unsigned(forward) && doc.redoDepth() == unsigned(!forward),
+              "Transfer exactly one entry");
+    }
+    {
+        SceneStore doc;
+        const auto a = doc.createGroup({}, "A"), b = doc.createGroup({}, "B");
+        doc.clearHistory();
+        CHECK(doc.beginAtomicBatch(3), "Begin transient group");
+        const auto g = doc.group(std::array{a, b}, "Temporary", true);
+        CHECK(g.isValid() && doc.setObjectPosition(g, 0, .04225, false, true) &&
+              doc.ungroup(std::array{g}, true) && doc.commitAtomicBatch(), "Create, move and consume one GUID");
+        for (int pass = 0; pass < 2; ++pass) {
+            CHECK(doc.undo() && doc.count() == 2 && !doc.parentOf(a).isValid(), "Transient inverse is valid");
+            CHECK(doc.redo() && doc.count() == 2 && !doc.parentOf(b).isValid(), "Transient forward is valid");
+        }
+    }
+    {
+        SceneStore doc;
+        const auto a = doc.createGroup({}, "A"), b = doc.createGroup({}, "B");
+        doc.clearHistory();
+        int commits = 0;
+        HistoryEntry bad{};
+        HistoryRowsOp rows{};
+        rows.keys.push_back({doc.guids()[doc.toDense(b)],0,1});
+        bad.ops.emplace_back(std::move(rows));
+        HistoryCustomOp effect{};
+        effect.undoFn = [&] { ++commits; };
+        effect.redoFn = [&] { --commits; };
+        effect.meshLeases = {7};
+        bad.ops.emplace_back(std::move(effect));
+        doc.commitHistory(std::move(bad));
+        doc.destroyEntity(b);
+        const auto bytes = doc.historyBytes();
+        CHECK(!doc.undo() && !commits && doc.isAlive(a) && doc.undoDepth() == 1 && !doc.redoDepth() &&
+              doc.historyBytes() == bytes && doc.isMeshSlotReferencedInHistory(7),
+              "Missing order key blocks earlier callback and keeps mesh lease");
+    }
+    {
+        SceneStore doc;
+        const auto a = doc.createGroup({}, "A"), b = doc.createGroup({}, "B");
+        doc.clearHistory();
+        doc.selectSingle(b);
+        doc.createGroup({}, "C");
+        doc.destroyEntity(b);
+        const auto revision = doc.structureRevision();
+        CHECK(!doc.undo() && doc.structureRevision() == revision && doc.count() == 2,
+              "Missing focus must block deletion of the created row");
+        doc.clearHistory();
+        const auto c = doc.selectedEntity();
+        CHECK(doc.reparentEntity(a,c,true,true) && doc.undo() && doc.reparentEntity(c,a,true,false),
+              "Reverse the hierarchy outside the journal");
+        CHECK(!doc.redo() && doc.redoDepth() == 1 && !doc.parentOf(a).isValid() && doc.parentOf(c) == a,
+              "An existing parent below its child is invalid on replay");
+    }
+}
+
 static void testAtomicHistory(JobSystem& jobs) {
+    testReplayAdmission(jobs);
     using editor::executeFrameAiJson;
     for (int depth : {0, 99, 100, 101}) for (bool fail : {true, false}) {
         SceneStore sc;

@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {isMainModule} from './test-policy.mjs';
 
+const reviewedHostSource='c0169639e56497e4aab5eee3b462129806f4347b14a2d32dac795f66a7aee98d';
+
 function series(report) {
   const groups=new Map();
   for (const run of report.runs.filter(run=>run.build==='current')) {
@@ -31,7 +33,7 @@ export function compare(baseline,run) {
   // fixture, timing loop and counter reader must match the reviewed pair.
   const hosts='ungroup-baseline-hosts.mjs';
   if (sources[hosts]==='50d6537c28db07b835ca07783251824727d7ec19fbc6c51059434e271f00404b' &&
-      run.sources[hosts]==='407ec34abc264078e91d74aee68567c0377c04bd3d2d7f2ee4b04f8f296b0577')
+      run.sources[hosts]===reviewedHostSource)
     sources[hosts]=run.sources[hosts];
   assert.deepEqual(run.sources,sources,'Review changed fixtures or test harness first');
   assert.equal(run.warmup,baseline.warmup);
@@ -72,7 +74,7 @@ if (isMainModule(import.meta.url)) {
     changed.sources['native-test-harness.mjs']='unreviewed';
     assert.throws(()=>compare(baseline,changed),/test harness/);
     const ordered=structuredClone(baseline);
-    ordered.sources['ungroup-baseline-hosts.mjs']='407ec34abc264078e91d74aee68567c0377c04bd3d2d7f2ee4b04f8f296b0577';
+    ordered.sources['ungroup-baseline-hosts.mjs']=reviewedHostSource;
     assert.deepEqual(compare(baseline,ordered).review,[]);
     ordered.runs.find(r=>r.build==='current'&&r.backend==='desktop').blocks.expanded.fixture.order=['A','B'];
     assert.throws(()=>compare(baseline,ordered),/replay differs/);
