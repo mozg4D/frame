@@ -271,6 +271,32 @@ export async function wasmContractMatrix() {
     for(const [ptr,m,n] of [[0,1,0],[end-208,0,1],[end-209,1,0],[end-200,1,0],
       [end-208,1,1],[end-208,0xffffffff,2],[end-208,1,0xffffffff]])
       assert.equal(change(ptr,m,n),0);
+    const write=api.exports.frame_wasm_write_parents_v1;
+    for(const [ptr,n,d] of [[0,1,0],[end-352,0,0],[end-353,1,0],[end-344,1,1],
+      [end-352,0xffffffff,1],[end-352,1,2]])assert.equal(write(ptr,n,d),0);
+    const ptr=api.exports.frame_wasm_alloc(704);
+    try{
+      const ids=new Uint8Array(api.memory.buffer,ptr,704),coords=new Float64Array(api.memory.buffer,ptr,88);
+      ids.fill(0);
+      for(let i=0;i<2;i++){
+        ids[240*i]=i+1;ids[240*i+32]=3;
+        coords.set([1,0,0,0,1,0,0,0,1,.25,0,0],30*i+6);
+        coords.set([1,0,0,0,1,0,0,0,1,-42,0,0],30*i+18);
+      }
+      const original=ids.slice(0,480);
+      assert.equal(write(ptr,2,0),1);
+      assert.equal(write(ptr,2,0),0,'Refuse duplicate forward');
+      assert.deepEqual([ids[480],ids[592],coords[71],coords[85]],[3,3,-42,-42]);
+      assert.equal(write(ptr,2,1),1);
+      assert.deepEqual([ids[480],ids[592],coords[71],coords[85]],[0,0,.25,.25]);
+      assert.deepEqual(ids.slice(0,480),original);
+      ids[592]=2;
+      assert.equal(write(ptr,2,0),0,'Reject stale second source');
+      ids[480]=0;ids[592]=0;coords[57]=Infinity;
+      assert.equal(write(ptr,2,0),0,'Reject non-finite second target');
+      ids.set(original);ids[240]=0;ids[32]=1;
+      assert.equal(write(ptr,1,0),0,'Reject self-parent');
+    }finally{api.exports.frame_wasm_free(ptr);}
     for(const [ptr,n] of [[0,1],[end-8,0],[end-9,1],[end-4,1],[end-8,0xffffffff]])
       for(const op of [order,api.exports.frame_wasm_toggle_selection_v1])assert.equal(op(ptr,n),0);
     assert.equal(edit(3,end-8,0),0);

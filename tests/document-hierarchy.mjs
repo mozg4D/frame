@@ -698,6 +698,148 @@ export async function historyReplies(host,call,raw){
   return checks;
 }
 
+// B disappears in the middle of the transaction. Undo must recreate B
+// before the earlier links can consume it. Never use a dense index as ID.
+export async function parentTransaction(host,call,raw){
+  await call('scene.new');
+  const rows=new Map();
+  const hash=name=>name?rows.get(name):null;
+  for(const name of ['A','B','Gap'])rows.set(name,(await call('scene.create',{type:'group',name})).hash);
+  await call('transform.set',{ids:[hash('B')],coordinates:'world',channel:'position',axis:0,value:42.25});
+  const history=action=>call('edit.history',{action});
+  await history('clear');
+  const move=(name,to)=>({name:'scene.update',args:{id:hash(name),parent:hash(to)??''}});
+  const commands=[move('A','B'),move('B','Gap'),{name:'scene.ungroup',args:{ids:[hash('B')]}},move('A',null)];
+  let states=0;
+  const check=async (phase,applied)=>{
+    const doc=await call('scene.inspect'),h=await history('status');
+    assertDocument(host,phase,doc,applied?[['Gap'],['A']]:[['Gap'],['B',null,42.25],['A']],
+      applied?['A']:['B'],hash);
+    assert.deepEqual([h.undoDepth,h.redoDepth],applied?[1,0]:[0,1]);
+    states++;
+  };
+  const result=await (raw||call)('api.batch',{commands,atomic:true});
+  assert.equal(result.ok,true,JSON.stringify(result));
+  await check('atomic removal',true);
+  for(let i=0;i<2;i++){
+    assert.equal((await history('undo')).changed,true);
+    await check('restore parent',false);
+    if(raw&&!i){
+      const failure=await raw('api.batch',{atomic:true,commands:[...commands,
+        {name:'scene.ungroup',args:{ids:['f'.repeat(32)]}}]});
+      assert.deepEqual([failure.failedIndex,failure.completed,failure.rolledBack],[4,0,true]);
+      await check('rollback preserves Redo',false);
+    }
+    assert.equal((await history('redo')).changed,true);
+    await check('remove parent again',true);
+  }
+  console.log('PASS',host,states,'atomic parent states, ordered replay and disappearing GUID');
+  return states;
+}
+
+// Keep the changed link and selection identical. An unrelated row should
+// not appear in the history cost of a single assignment or its inverse.
+export async function parentHistoryBytes(host,call){
+  const history=action=>call('edit.history',{action});
+  const create=async name=>(await call('scene.create',{type:'group',name})).hash;
+  const results=[];
+  for(const extra of [0,32]){
+    await call('scene.new');
+    const id=await create('A'),parent=await create('B');
+    for(let i=0;i<extra;i++)await create('Unrelated group '+i);
+    await call('scene.select',{ids:[]});
+    await history('clear');
+    await call('scene.update',{id,parent});
+    const retained=[];
+    for(const action of [null,'undo','redo']){
+      if(action)assert.equal((await history(action)).changed,true);
+      const s=await history('status'),doc=await call('scene.inspect');
+      assert.equal(doc.objects.find(o=>o.hash===id).parent,action==='undo'?null:parent);
+      assert.deepEqual([s.undoDepth,s.redoDepth],action==='undo'?[0,1]:[1,0]);
+      assert.ok(s.historyBytes>0);
+      retained.push(s.historyBytes);
+    }
+    results.push(retained);
+  }
+  assert.deepEqual(results[1],results[0],host+' parent history grew with unrelated objects');
+  console.log('PASS',host,'parent edit, Undo and Redo bytes at 2 and 34 rows',results);
+  return results;
+}
+
+// Change one live authoring link outside history, as in testReplayAdmission.
+// Keep the destination present. A stale edge must not be silently repaired by
+// replacing the whole document or by writing the first sibling of a wrap.
+export async function parentReplayAdmission(page){
+  const call=(tool,args={})=>page.evaluate(([name,a])=>frameAI.call(name,a),[tool,args]);
+  const history=action=>call('edit.history',{action});
+  const create=async name=>(await call('scene.create',{type:'group',name})).hash;
+  const state=async()=>({
+    journal:await history('status'),
+    ...await page.evaluate(()=>({
+      links:nodes.map(n=>[n.nativeHash,n.parent]),
+      selected:[...selected],primary:focusId,poses:frameEngine.poseSnapshot()
+    }))
+  });
+  const relink=([a,p])=>page.evaluate(([h,parent])=>{
+    const owner=frameNodeByHash(h),prior=node(owner.parent)?.nativeHash??null;
+    owner.parent=parent?frameNodeByHash(parent).id:null;
+    return prior;
+  },[a,p]);
+  let count=0;
+  for(const op of ['assign','wrap','promote','rename'])for(const action of ['undo','redo']){
+    await call('scene.new');
+    const a=await create('A'),b=await create('B'),gap=await create('Gap');
+    await call('transform.set',{ids:[b],coordinates:'world',channel:'position',axis:0,value:42.25});
+    if(op==='promote')await call('scene.update',{id:a,parent:b});
+    await history('clear');
+    if(op==='wrap')await call('scene.group',{ids:[a,b]});
+    else if(op==='promote')await call('scene.ungroup',{ids:[b]});
+    else await call('scene.update',{id:a,parent:b,...op==='rename'&&{name:'renamed'}});
+    if(action==='redo')await history('undo');
+    await call('scene.select',{ids:[gap]});
+    const prior=await relink([a,gap]),before=await state();
+    for(let i=0;i<2;i++){
+      const result=await page.evaluate(async action=>{
+        try{return await frameAI.call('edit.history',{action});}catch(e){return e.code;}
+      },action);
+      assert.equal(result,'HISTORY_CONFLICT',op+' '+action+' stale source');
+      assert.deepEqual(await state(),before);
+    }
+    await relink([a,prior]);
+    assert.equal((await history(action)).changed,true);
+    const after=await history('status');
+    assert.deepEqual([after.undoDepth,after.redoDepth],action==='undo'?[0,1]:[1,0]);
+    count++;
+  }
+  // The valid edge must stay untouched when the second edge in replay
+  // order is stale, including when a full metadata record separates them.
+  for(const metadata of [false,true])for(const action of ['undo','redo']){
+    await call('scene.new');
+    const a=await create('A'),b=await create('B'),c=await create('C'),gap=await create('Gap');
+    await history('clear');
+    const attach=(id,parent)=>({name:'scene.update',args:{id,parent}});
+    const commands=[attach(a,b)];
+    if(metadata)commands.push({name:'scene.update',args:{id:gap,name:'Changed'}});
+    commands.push(attach(b,c));
+    assert.equal((await call('api.batch',{atomic:true,commands})).ok,true);
+    if(action==='redo')await history('undo');
+    const owner=action==='undo'?a:b;
+    const prior=await relink([owner,gap]),before=await state();
+    const result=await page.evaluate(async action=>{
+      try{return await frameAI.call('edit.history',{action});}catch(e){return e.code;}
+    },action);
+    assert.equal(result,'HISTORY_CONFLICT','atomic '+action);
+    assert.deepEqual(await state(),before,'atomic conflict must precede the first write');
+    await relink([owner,prior]);
+    assert.equal((await history(action)).changed,true);
+    const doc=await call('scene.inspect'),parent=id=>doc.objects.find(o=>o.hash===id).parent;
+    assert.deepEqual([parent(a),parent(b)],action==='undo'?[null,null]:[b,c]);
+    count++;
+  }
+  console.log('PASS PWA',count,'stale parent replay cases, repeat rejection and repair');
+  return count;
+}
+
 // Submit five requests without awaiting any single call. Window shortcuts
 // and API requests must observe the same chronological order.
 export async function historyFifo(page){

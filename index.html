@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-XP1J8KxEOrgUTZOvcgqwxegKEBixi5ysF/aauJgRzlY=">
-<meta name="frame-version" content="2026 24 dec 13:16">
+<meta name="frame-wasm" content="sha256-+meMT+quknYsv4Sqrz5Mcv+aJnd32VLtxDv6ACAONK4=">
+<meta name="frame-version" content="2026 24 dec 14:49">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -8763,6 +8763,7 @@ function createFrameHashCodec(){
       addressOwner,
       newId,
       hex,
+      idBytes,
       pack,
       packForWrite,
       index,
@@ -17190,10 +17191,11 @@ function checkpoint(before) {
   const old = FrameHash.openSnapshot(before),
     aliases = frameChangedMaterials.size ? frameShareBoundMaterials(frameChangedMaterials) : undefined;
   frameChangedMaterials.clear();
-  const removedCards = visibilityOnly ? null : framePruneRemovedMaterials(old);
+  const edits = arguments[1]?.parentEdits;
+  const removedCards = visibilityOnly || old.parentOnly ? null : framePruneRemovedMaterials(old);
   // A type or object-count change already proves that the transaction changed
   // the document. Only the pre-edit snapshot enters the undo stack.
-  if (old.nodes.length===nodes.length && old.nodes.every((n,i)=>n.type===nodes[i].type) &&
+  if (!edits && !old.parentOnly && old.nodes.length===nodes.length && old.nodes.every((n,i)=>n.type===nodes[i].type) &&
       FrameHash.sameSnapshotContent(before, snapshot()))
     return aliases;
   FrameAuthorData.changed();
@@ -17202,7 +17204,7 @@ function checkpoint(before) {
     timeline.restoreFrame = true;
   if (timeline && timeline.total !== timelineTotal)
     timeline.restoreTotal = true;
-  const oldCameras = old.nodes.filter(n => n.type === 'render');
+  const oldCameras = old.parentOnly ? [] : old.nodes.filter(n => n.type === 'render');
   if (oldCameras.length) {
     const liveHashes = new Set(nodes.map(q => q.nativeHash));
     const cameras = oldCameras.filter(n => liveHashes.has(n.nativeHash));
@@ -17217,9 +17219,11 @@ function checkpoint(before) {
       }).map(n => n.nativeHash);
     }
   }
-  if (old.preserveCameraFrames?.length || timeline?.restoreFrame || timeline?.restoreTotal)
+  if (edits) old.parentEdits = edits;
+  if (edits || old.preserveCameraFrames?.length || timeline?.restoreFrame || timeline?.restoreTotal)
     before = FrameHash.snapshot(old);
   undoStack.push(before);
+  if (old.parentEdits) frameParentSnapshots.add(before);
   if (removedCards) frameTextureRemovalHistory.set(before, removedCards);
   frameUIUndoSequence.push(window.frameEngine?.noteUIUndo?.() || 0);
   if (undoStack.length > frameHistoryBudget.steps && !window.frameAtomicPending?.()) {
@@ -17251,6 +17255,7 @@ function commit(action, refresh = true) {
     frameUITransaction--; }
 }
 function restore(value, heldAnimation = null) {
+  const parentWrites = arguments[2];
   frameChangedMaterials.clear();
   FrameAuthorData.reset();
   frameUITransaction++;
@@ -17269,6 +17274,7 @@ function restore(value, heldAnimation = null) {
     focusId = s.focusId;
     selectedTag = s.selectedTag;
     selectedTags = new Set(s.selectedTags || []);
+    if (parentWrites) window.frameEngine.publishParentWrites(parentWrites);
     if (s.materials)
       materials.splice(0, materials.length,
       ...(window.frameFiles?.restoreMaterials(s.materials) || s.materials).map(
@@ -17297,7 +17303,7 @@ function restore(value, heldAnimation = null) {
     render();
     window.frameEngine?.restoreUIFrames?.(s.nativeFrames?.filter(
         f => !s.preserveCameraFrames?.includes(f.hash)
-      ), s.nativePivot);
+      ), s.nativePivot, parentWrites);
     syncMaterial();
     framePruneTextureCards();
     if (heldAnimation !== null) {
@@ -17328,6 +17334,7 @@ window.frameAtomicPending=()=>frameAtomicHistory;
 window.frameHistoryGroup=seq=>seq?frameAtomicGroups.get(seq)||0:0;
 window.frameSwapUIRedo=next=>{const saved={stack:redoStack,seq:frameUIRedoSequence};redoStack=next?next.stack:[];frameUIRedoSequence=next?next.seq:[];return saved;};
 const frameTextureRemovalHistory=new WeakMap();
+const frameParentSnapshots=new WeakSet();
 window.frameClearUIRedo=()=>{redoStack=[];frameUIRedoSequence=[];};
 window.frameHistorySequence=back=>(back?frameUIUndoSequence:frameUIRedoSequence).at(-1)||0;
 async function frameUndoUI(back) {
@@ -17336,16 +17343,28 @@ async function frameUndoUI(back) {
     b = back ? frameUIRedoSequence : frameUIUndoSequence;
   if (!from.length) return;
   const target = from.at(-1), state = FrameHash.openSnapshot(target);
+  const parentWrites = state.parentEdits && (arguments[1]?.get(target) ||
+    window.frameEngine.prepareParentWrites(state.parentEdits, back, state.nodes));
+  if (state.parentOnly) {
+    const reverse = window.frameEngine.exchangeParentEdit(state, parentWrites);
+    frameParentSnapshots.add(reverse);
+    from.pop();
+    to.push(reverse);
+    b.push(a.pop() || 0);
+    frameTrimUIUndo();
+    return;
+  }
   FrameAuthorData.preflightHistory(state);
   const rawOpposite = state.nativeComponents && window.frameEngine?.snapshotComponents ?
     await window.frameEngine.snapshotComponents() : snapshot(),
     removal = frameTextureRemovalHistory.get(target),
-    needsPatch = !!(state.preserveCameraFrames?.length || state.timeline?.restoreFrame ||
+    needsPatch = !!(state.parentEdits || state.preserveCameraFrames?.length || state.timeline?.restoreFrame ||
       state.timeline?.restoreTotal);
   let opposite = null, reverse = rawOpposite;
   if (needsPatch || removal) {
     opposite = FrameHash.openSnapshot(rawOpposite);
     if (needsPatch) {
+      if (state.parentEdits) opposite.parentEdits = state.parentEdits;
       opposite.preserveCameraFrames = state.preserveCameraFrames;
       if (state.timeline?.restoreFrame) opposite.timeline.restoreFrame = true;
       if (state.timeline?.restoreTotal) opposite.timeline.restoreTotal = true;
@@ -17354,6 +17373,7 @@ async function frameUndoUI(back) {
   }
   from.pop();
   to.push(reverse);
+  if (state.parentEdits) frameParentSnapshots.add(reverse);
   b.push(a.pop() || 0);
   let next = target;
   if (state.timeline) {
@@ -17364,7 +17384,7 @@ async function frameUndoUI(back) {
       next = FrameHash.snapshot(state);
     }
   }
-  restore(next);
+  restore(next, null, parentWrites);
   if (removal) {
     if (back) frameRestoreTextureCards(removal);
     frameTextureRemovalHistory.set(reverse,
@@ -19070,14 +19090,14 @@ function groupSelection(){
 }
 // The portable writer specifies row placement, ownership and selection. Keep
 // actual UI records, pose synchronization and binary history on the host.
-function applyHierarchy(writes,name,install) {
+function applyHierarchy(writes,name) {
   const removed=new Set(),replace=new Map(),selection=[];
   let group;
-  for(const {node:n,parent,anchor,local} of writes){
+  for(const {node:n,parent,anchor,local,hash} of writes){
     if(n===undefined){
       group=create('group',parent?.id??null,name);
       if(anchor){
-        group.nativeHash??=FrameHash.newId();
+        group.nativeHash=hash;
         group.creationFrame=local;
         nodes.shift();
         nodes.splice(nodes.indexOf(anchor),0,group);
@@ -19087,7 +19107,6 @@ function applyHierarchy(writes,name,install) {
       replace.set(n,[]);
       removed.add(n);
     }else{
-      install(n,parent===undefined?group:parent,local);
       if(anchor){
         removed.add(n);
         replace.get(anchor).push(n);
@@ -38234,6 +38253,21 @@ const FrameWasmCore=(()=>{
           local:new Float64Array(mem.buffer,ptr+count*104+8,12).slice()};
       }finally{ex.frame_wasm_free(ptr);}
     },
+    writeParents(edits,live,inverse){
+      requireReady();
+      const count=live.length,bytes=count*352;
+      if(!count||bytes>0xffffffff||edits.byteLength!==count*240)throw RangeError('Invalid parent journal');
+      const ptr=ex.frame_wasm_alloc(bytes)>>>0;
+      if(!ptr)throw Error('Frame WASM OOM');
+      try{
+        const output=ptr+edits.byteLength;
+        new Uint8Array(mem.buffer,ptr,edits.byteLength).set(edits);
+        const slots=new Uint8Array(mem.buffer,output,count*112);
+        for(let i=0;i<count;i++)slots.set(live[i],i*112);
+        if(!ex.frame_wasm_write_parents_v1(ptr,count,inverse?1:0))return null;
+        return new Uint8Array(mem.buffer,output,count*112).slice();
+      }finally{ex.frame_wasm_free(ptr);}
+    },
     // One synchronous projection in authoring order. Only materialized
     // sources and final group boxes survive the scratch allocation.
     inspectGroups(list,read){
@@ -56666,7 +56700,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
         if (ui > Math.max(geometry?.sequence || 0, metadata?.sequence || 0)) {
           undoBusy = true;
           try {
-            await frameUndoUI(true); } finally {
+            await frameUndoUI(true, parentPlan); } finally {
             undoBusy = false;
             window.frameProgramRefresh?.('history-ready');
           }
@@ -56735,6 +56769,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
       const firstSeq = topUndoSeq();
       if (!firstSeq) return;
       const group = window.frameHistoryGroup?.(firstSeq) || 0;
+      const parentPlan = group ? prepareParentGroup(true, group) : null;
       let didAny = false;
       do {
         if (!(await stepUndo())) break;
@@ -56760,7 +56795,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
         if (ui && (!next || ui < (next.sequence || 0))) {
           undoBusy = true;
           try {
-            await frameUndoUI(false); } finally {
+            await frameUndoUI(false, parentPlan); } finally {
             undoBusy = false;
             window.frameProgramRefresh?.('history-ready');
           }
@@ -56837,6 +56872,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
       const firstSeq = topRedoSeq();
       if (!firstSeq) return;
       const group = window.frameHistoryGroup?.(firstSeq) || 0;
+      const parentPlan = group ? prepareParentGroup(false, group) : null;
       let didAny = false;
       do {
         if (!(await stepRedo())) break;
@@ -63258,30 +63294,154 @@ state.pending = false; }
       if(absolute)return {basis:cloner?3:2,local:FM.pack(objectWorld(h)),authored:anchor?FM.pack(objectLocal(h)):null};
       return {basis:cloner?1:0,local:FM.pack(objectLocal(h))};
     }
-    function installParentFrame(owner,after,local){
-      const h=owner.nativeHash;
-      owner.parent=after?.id??null;
-      if(after)nativePut(scene.records,h,'parent',FrameHash.T.ids,[after.nativeHash]);
-      else scene.records.delete(FrameHash.address(h,'parent'));
-      putFrame(h,'matrix',FM.unpack(local),0);
+    // The persistent part of a parent edit is the same in either direction.
+    // Store GUIDs and both packed mm frames. Slots can change on every replay.
+    const rootGuid='0'.repeat(32);
+    function parentJournal(changes){
+      if(changes.length>Math.floor(0xffffffff/352))throw RangeError('Parent journal exceeds WASM memory');
+      const bytes=new Uint8Array(changes.length*240),coords=new Float64Array(bytes.buffer);
+      for(let i=0;i<changes.length;i++){
+        const {owner,before,after,local}=changes[i];
+        bytes.set(FrameHash.idBytes(owner.nativeHash),240*i);
+        bytes.set(FrameHash.idBytes(before?.nativeHash??rootGuid),240*i+16);
+        bytes.set(FrameHash.idBytes(after?.nativeHash??rootGuid),240*i+32);
+        coords.set(FM.pack(objectLocal(owner.nativeHash)),30*i+6);
+        coords.set(local,30*i+18);
+      }
+      return bytes;
+    }
+    function parentConflict(){
+      throw Object.assign(Error('Parent history no longer matches this document'),{code:'HISTORY_CONFLICT'});
+    }
+    function parentLink(hash,projection){
+      if(projection?.has(hash))return projection.get(hash);
+      const owner=frameNodeByHash(hash);
+      if(!owner)return undefined;
+      return owner.parent==null?null:node(owner.parent)?.nativeHash;
+    }
+    function prepareParentWrites(edits,inverse,restored,pending,projection){
+      const owners=[],live=[],writes=new Map();
+      for(let i=0;i<edits.length;i+=240){
+        const hash=FrameHash.hex(edits.subarray(i,i+16)),p=parentLink(hash,projection);
+        if(p===undefined)parentConflict();
+        owners.push(hash);
+        live.push(FrameHash.idBytes(p??rootGuid));
+      }
+      const out=FrameWasmCore.writeParents(edits,live,inverse);
+      if(!out)parentConflict();
+      // A compound replay can restore a group and consume it in one step.
+      // Resolve every endpoint before publishing rows or transferring history.
+      const target=restored&&new Map(restored.map(n=>[n.nativeHash,n]));
+      for(let i=0;i<owners.length;i++){
+        const hash=owners[i],p=FrameHash.hex(out.subarray(i*112,i*112+16));
+        const parent=p===rootGuid?null:p;
+        if(writes.has(hash)||target&&!target.has(hash))parentConflict();
+        if(parent&&parent!==pending&&(target?!target.has(parent):parentLink(parent,projection)===undefined))parentConflict();
+        writes.set(hash,{parent,local:new Float64Array(out.buffer,112*i+16,12)});
+      }
+      // Standalone replay keeps the rest of the live tree. An existing
+      // destination may now be below the moving object.
+      if(!restored&&!pending)for(const [hash,{parent}] of writes){
+        let depth=0;
+        for(let p=parent;p;){
+          if(p===hash||++depth>nodes.length+(projection?.size??0))parentConflict();
+          p=writes.has(p)?writes.get(p).parent:parentLink(p,projection);
+          if(p===undefined)parentConflict();
+        }
+      }
+      return writes;
+    }
+    // Validate a whole atomic group before its first step. Carry only changed
+    // links across records. A metadata snapshot cannot repair a stale link by
+    // accident. The prepared output is consumed once by frameUndoUI.
+    function prepareParentGroup(back,group){
+      const stack=back?undoStack:redoStack,seq=back?frameUIUndoSequence:frameUIRedoSequence;
+      let last=stack.length;
+      for(let i=last-1;i>=0&&frameHistoryGroup(seq[i])===group;i--)
+        if(frameParentSnapshots.has(stack[i]))last=i;
+      if(last>=stack.length-1)return null;
+      const plan=new Map(),links=new Map();
+      let current;
+      for(let i=stack.length-1;i>=last;i--){
+        const state=FrameHash.openSnapshot(stack[i]);
+        if(state.parentEdits){
+          const writes=prepareParentWrites(state.parentEdits,back,state.nodes,null,links);
+          plan.set(stack[i],writes);
+          for(const [hash,row] of writes)links.set(hash,row.parent);
+        }
+        if(i>last&&state.nodes){
+          current??=new Set(nodes.map(n=>n.nativeHash));
+          const next=new Set(),ids=new Map();
+          for(const n of state.nodes){next.add(n.nativeHash);ids.set(n.id,n.nativeHash);}
+          for(const hash of current)if(!next.has(hash))links.set(hash,undefined);
+          for(const n of state.nodes)if(!current.has(n.nativeHash))
+            links.set(n.nativeHash,n.parent==null?null:ids.get(n.parent));
+          current=next;
+        }
+      }
+      return plan;
+    }
+    function publishParentWrites(writes){
+      for(const [h,{parent,local}] of writes){
+        frameNodeByHash(h).parent=parent?frameNodeByHash(parent).id:null;
+        if(parent)nativePut(scene.records,h,'parent',FrameHash.T.ids,[parent]);
+        else scene.records.delete(FrameHash.address(h,'parent'));
+        putFrame(h,'matrix',FM.unpack(local),0);
+      }
       poseRecordCache=null;
       poseWorlds.clear();
     }
-    function commitParentChanges(changes,action){
-      // Write the link and local frame together. syncNativeObjects sees
-      // the new parent in both views and skips world-frame compensation.
-      if(changes.some(c=>!c))throw Error('Invalid parent change');
-      commit(()=>{
-        for(const change of changes)if(change.changed)
-          installParentFrame(change.owner,change.after,change.local);
+    function parentSnapshot(parentEdits){
+      return FrameHash.snapshot({parentOnly:true,parentEdits,selection:[...selected],focusId,
+        selectedTag,selectedTags:[...selectedTags],activeMaterial,selectedMaterials:[...selectedMaterials]});
+    }
+    function exchangeParentEdit(state,writes){
+      if(state.selection.some(id=>!node(id))||state.focusId&&!node(state.focusId))parentConflict();
+      const reverse=parentSnapshot(state.parentEdits);
+      frameUITransaction++;
+      try{
+        publishParentWrites(writes);
+        selected=new Set(state.selection);
+        focusId=anchorId=state.focusId;
+        selectedTag=state.selectedTag;
+        selectedTags=new Set(state.selectedTags);
+        activeMaterial=state.activeMaterial;
+        selectedMaterials=new Set(state.selectedMaterials);
+        render();
+        syncMaterial();
+        if(elementMode==='object')frameSelectEngineObjects(false,true);
+        FramePlugins.dispatch('restored');
+      }finally{frameUITransaction--;}
+      return reverse;
+    }
+    function commitParentChanges(changes,action,compact=false,pending){
+      const moved=changes.filter(c=>c.changed);
+      if(!moved.length){
+        if(!compact)commit(action);
+        return;
+      }
+      const parentEdits=parentJournal(moved),writes=prepareParentWrites(parentEdits,false,null,pending);
+      const before=compact?parentSnapshot(parentEdits):snapshot();
+      frameUITransaction++;
+      try{
         action();
-      });
+        publishParentWrites(writes);
+        checkpoint(before,compact?undefined:{parentEdits});
+        render();
+      }catch(error){
+        FrameAuthorData.changed();
+        throw error;
+      }finally{frameUITransaction--;}
     }
     function commitHierarchyRows(op,ids,children){
       const writes=FrameWasmCore.editHierarchy(op,ids,frameLookupNode,children,hierarchyPose);
       if(!writes)return null;
+      const group=op===2?{nativeHash:writes[0].hash=FrameHash.newId()}:null;
+      const changes=[];
+      for(const {node:owner,parent,anchor,local} of writes)if(owner&&owner!==anchor)
+        changes.push({changed:true,owner,before:node(owner.parent),after:parent===undefined?group:parent,local});
       let result;
-      commit(()=>{result=applyHierarchy(writes,undefined,installParentFrame);});
+      commitParentChanges(changes,()=>{result=applyHierarchy(writes);},false,group?.nativeHash);
       return result;
     }
     function commitBrowserMove(roots,action){
@@ -73582,9 +73742,9 @@ return splinePipelinePromise;
               ))
               fail('INVALID_ARGUMENT', 'Generator input Instance must reference native spline geometry');
           }
-          const reparentBefore = a.parent !== undefined ? snapshot() : null;
+          const reparentBefore = a.parent !== undefined && FramePlugins.hooks().some(h=>h.beforeReparent) ? snapshot() : null;
           let detached = false;
-          if (a.parent !== undefined) {
+          if (reparentBefore) {
             frameBatchDepth++;
             try {
               detached = !!(await FramePlugins.dispatch('beforeReparent', n, parent));
@@ -73597,6 +73757,8 @@ return splinePipelinePromise;
               change = prepareParentChange(n, parent);
               if (!change) fail('INVALID_ARGUMENT', 'Invalid parent after detachment');
             }
+            const compact=!!change&&!detached&&!frameBatchDepth&&n.type==='group'&&elementMode==='object'&&
+              a.name===undefined&&a.visible===undefined&&a.enabled===undefined&&a.params===undefined;
             commitParentChanges(change ? [change] : [], () => {
                 if (n.type === 'render' && a.enabled)
                   for (const other of nodes)
@@ -73606,7 +73768,7 @@ return splinePipelinePromise;
                 const prior = hardwareName(n), auto = n.name === prior;
                 Object.assign(n.params, FramePlugins.parameterPatch(n, a.params));
                 if (a.name === undefined && auto) n.name = hardwareName(n);
-              });
+              },compact);
           } finally {
             if (detached) {
               frameBatchDepth--;
@@ -77169,7 +77331,7 @@ return splinePipelinePromise;
         }
         return { objects, poses };
       },
-      restoreUIFrames: (values, pivot) => {
+      restoreUIFrames: (values, pivot, parentWrites) => {
         componentPivot = pivot ? Float64Array.from(pivot) : null;
         if (!values || !scene) return;
         // Missing fields below delete records. Do not refill the pose cache
@@ -77179,6 +77341,7 @@ return splinePipelinePromise;
         for (const o of values)
           if (owners.has(o.hash))
           for (const field of ['matrix', 'pivot', 'projection']) {
+          if (field === 'matrix' && parentWrites?.has(o.hash)) continue;
           if (o[field])
             nativePut(scene.records, o.hash, field, FrameHash.T.float64, Float64Array.from(o[field]));
           else scene.records.delete(FrameHash.address(o.hash, field));
@@ -77214,6 +77377,7 @@ return splinePipelinePromise;
       saveGLB,
       loadHash,
       syncObjects: syncNativeObjects, commitBrowserMove, commitHierarchyRows,
+      prepareParentWrites, publishParentWrites, exchangeParentEdit,
       syncVisibilityFast,
       pluginHistoryRecords: () => [...metaUndo, ...metaRedo].flatMap(
         action => [...action.before?.objects || [], ...action.after?.objects || []].flatMap(

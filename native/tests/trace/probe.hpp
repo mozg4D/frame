@@ -4,12 +4,12 @@
 #include <emscripten/emscripten.h>
 namespace frame::trace {
 inline unsigned entries = 0;
-inline unsigned gestures[25] = {};
+inline unsigned gestures[28] = {};
 inline void gesture(unsigned kind) { ++gestures[kind]; }
 inline void enter() { ++entries; }
 #ifdef FRAME_PROBE_EXPORTS
 extern "C" EMSCRIPTEN_KEEPALIVE unsigned frame_test_gesture_count(unsigned kind) {
-    return kind < 25 ? gestures[kind] : 0;
+    return kind < 28 ? gestures[kind] : 0;
 }
 extern "C" EMSCRIPTEN_KEEPALIVE unsigned frame_test_ungroup_entries() { return entries; }
 #endif
@@ -61,6 +61,11 @@ inline void onPosition() {
 }
 inline void onWrite(bool inverse) { gesture(inverse ? 8 : 7); }
 inline void onParent() { if (operation == 5) gesture(4); }
+inline void onParentWrite(bool inverse) {
+    const bool owned = operation == 2 || operation == 8 ||
+        (!inverse && (operation == 1 || operation == 3 || operation == 5));
+    gesture(owned ? (inverse ? 26 : 25) : 27);
+}
 inline void onSelection(bool toggle) {
     gesture(operation == 6 ? 5 : 12);
     if (toggle) gesture(10);

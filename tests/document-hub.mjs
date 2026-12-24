@@ -10,7 +10,8 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {once} from 'node:events';
 import {ready} from '../tools/browser.mjs';
 import {repoRoot,option,decodeNativeEnvelope} from './native-test-harness.mjs';
-import {documentHierarchy,parentAssignment,absolutePosition,objectSelection,groupInspection,hierarchyReplay,hierarchyPrecision,historyReplies,positionRedo,emptySelectionScope} from './document-hierarchy.mjs';
+import {documentHierarchy,parentAssignment,absolutePosition,objectSelection,groupInspection,hierarchyReplay,
+  hierarchyPrecision,historyReplies,positionRedo,emptySelectionScope,parentTransaction} from './document-hierarchy.mjs';
 import {instrumentShell,documentBrowser} from './ungroup-trace-web.mjs';
 import {documentInput,browserInput,numericPositionRedo} from './document-input.mjs';
 
@@ -37,7 +38,15 @@ async function rpc(name,args={}){
     assert.equal(reply.id,id);
     assert.ok(!reply.error,JSON.stringify(reply.error));
     const text=reply.result.content[0].text;
-    if(reply.result.isError)throw Error(name+' failed: '+text.slice(0,300));
+    if(reply.result.isError){
+      // A failed atomic batch also has a structured receipt. Its caller
+      // checks the failed command, rollback and retained Redo explicitly.
+      if(name==='frame_call'&&args.tool==='api.batch'&&args.args?.atomic){
+        const receipt=JSON.parse(text);
+        if(receipt.ok===false&&receipt.atomic===true&&receipt.rolledBack===true)return receipt;
+      }
+      throw Error(name+' failed: '+text.slice(0,300));
+    }
     return JSON.parse(text);
   }finally{clearTimeout(timer);}
 }
@@ -152,11 +161,21 @@ try{
     // Count actual C++ entries and successful CommandService steps. The
     // first counter detects moves outside an Update ticket.
     const counters=async()=>{
-      if(kind==='pwa')return page.evaluate(()=>Array.from({length:25},(_,i)=>window.testGestureCount(i)));
+      if(kind==='pwa')return page.evaluate(()=>Array.from({length:28},(_,i)=>window.testGestureCount(i)));
       const data=await readFile(tracePath,'utf8');
-      return Array.from({length:25},(_,i)=>data.split(String.fromCharCode(48+i)).length-1);
+      return Array.from({length:28},(_,i)=>data.split(String.fromCharCode(48+i)).length-1);
     };
+    function parentWrites(label,delta,forward,inverse){
+      const observed={forward:delta[25],inverse:delta[26],unowned:delta[27]};
+      console.log(kind,label,'portable parent writes',observed);
+      assert.deepEqual(observed,{forward,inverse,unowned:0});
+      (report.parentWrites??={})[kind]??={};
+      report.parentWrites[kind][label]=observed;
+    }
+    const atomicStart=trace?await counters():null;
+    (report.parentTransaction??={})[kind]=await parentTransaction((trace?'Trace ':'Hub ')+kind,call,call);
     const start=trace?await counters():null;
+    if(trace)parentWrites('atomic',start.map((n,i)=>n-atomicStart[i]),16,12);
     report.parent[kind]=await parentAssignment((trace?'Trace ':'Hub ')+kind,call);
     const before=trace?await counters():null;
     if(trace){
@@ -164,6 +183,7 @@ try{
       console.log(kind,'parent trace',observed);
       assert.deepEqual(observed,{assignments:3,selections:2});
       (report.parentTrace??={})[kind]=observed;
+      parentWrites('assignment',before.map((n,i)=>n-start[i]),6,3);
     }
     report.position[kind]=await absolutePosition((trace?'Trace ':'Hub ')+kind,call);
     const end=trace?await counters():null;
@@ -199,11 +219,12 @@ try{
       console.log(kind,'API history steps, Undo, Redo, unowned',api);
       assert.deepEqual(api,[30,15,15,0]);
       (report.historySteps??={})[kind]={api};
+      parentWrites('replay',precisionStart.map((n,i)=>n-replayStart[i]),17,12);
     }
     report.precision[kind]=await hierarchyPrecision((trace?'Trace ':'Hub ')+kind,call);
     const inputStart=trace?await counters():null;
     if(trace){
-      const api=inputStart.slice(20).map((n,i)=>n-precisionStart[i+20]);
+      const api=inputStart.slice(20,25).map((n,i)=>n-precisionStart[i+20]);
       console.log(kind,'API group and ungroup frames, unowned, successful steps',api);
       assert.deepEqual(api,[3,3,0,3,3]);
       (report.placementTrace??={})[kind]={api};
@@ -214,7 +235,8 @@ try{
       const selections={selections:delta[5],toggles:delta[10],steps:delta[11],unowned:delta[12]};
       console.log(kind,'Browser selection trace',selections);
       assert.deepEqual(selections,{selections:20,toggles:7,steps:20,unowned:0});
-      const input=delta.slice(20);
+      parentWrites('input',delta,14,10);
+      const input=delta.slice(20,25);
       console.log(kind,'UI group and ungroup frames, unowned, successful steps',input);
       assert.deepEqual(input,[2,1,0,2,1]);
       report.placementTrace[kind].input=input;

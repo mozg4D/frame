@@ -28,6 +28,9 @@ instrument('editor/position.cpp', [
   ['    change = {before, after};', '    trace::onPosition();'],
   ['    local.m[14] = position.z;', '    trace::onWrite(inverse);']
 ]);
+instrument('editor/parent_edit.cpp', [
+  ['    live = *target;', '    trace::onParentWrite(inverse);']
+]);
 instrument('editor/ungroup.cpp', [
   ['    // The first common ancestor cancels,', '    trace::onPlacement(writes.front().node == newGroup);', true],
   ['    change = {before, after, packed};', '    trace::onParent();'],

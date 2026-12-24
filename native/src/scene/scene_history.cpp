@@ -489,8 +489,10 @@ public:
                     if (!lifetime(rec.guid, {}, undo)) return false;
                 return true;
             } else if constexpr (std::is_same_v<T, HistoryReparentOp>) {
-                return (!item.selection || selection(*item.selection)) &&
-                       move(item.entityGuid, undo ? item.beforeParentGuid : item.afterParentGuid);
+                const auto current = link(item.edit.owner);
+                const auto* next = current ? editor::parentTarget(item.edit, *current, undo) : nullptr;
+                return next && (!item.selection || selection(*item.selection)) &&
+                       move(item.edit.owner, next->parent);
             } else if constexpr (std::is_same_v<T, HistoryRowsOp>) {
                 if (!selection(item.selection)) return false;
                 for (const auto& key : item.keys) if (!link(key.guid)) return false;
@@ -611,20 +613,10 @@ bool SceneStore::applyHistoryOp(HistoryOp& op, bool isUndo) {
             ok = exchangeSelection(item.selection);
             if (ok) writeRowKeys(item, isUndo);
         } else if constexpr (std::is_same_v<T, HistoryReparentOp>) {
-            EntityId id = findByGuid(item.entityGuid);
+            const auto id = findByGuid(item.edit.owner);
             if (!id.isValid()) { ok = false; return; }
-            const Guid128 targetPGuid = isUndo ? item.beforeParentGuid : item.afterParentGuid;
-            EntityId pId = targetPGuid.isValid() ? findByGuid(targetPGuid) : EntityId::invalid();
-            if (targetPGuid.isValid() && !pId.isValid()) { ok = false; return; }
             if (item.selection && !exchangeSelection(*item.selection)) { ok = false; return; }
-            const u32 slot = handles_.toDense(id);
-            parentSlots_[slot]     = pId.isValid() ? handles_.toDense(pId) : kInvalidU32;
-            localTransforms_[slot] = isUndo ? item.beforeLocal : item.afterLocal;
-            depthOrderDirty_      = true;
-            allTransformsDirty_   = true;
-            fullGpuUploadPending_ = true;
-            ++structureRevision_;
-            ++transformRevision_;
+            ok = installParentFrame(handles_.toDense(id), item.edit, isUndo, true);
         } else if constexpr (std::is_same_v<T, HistoryEntityMetaOp>) {
             EntityId id = findByGuid(item.entityGuid);
             if (!id.isValid()) { ok = false; return; }

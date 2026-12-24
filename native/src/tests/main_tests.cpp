@@ -17778,6 +17778,63 @@ static void testPortableUngroup(JobSystem& jobs) {
 }
 
 static void testReplayAdmission(JobSystem& jobs) {
+    // A live destination alone is insufficient. An out-of-band reparent
+    // must not be overwritten even if both old endpoints still exist.
+    for (bool redo : {false, true}) for (bool wrap : {false, true}) {
+        SceneStore doc;
+        auto a = doc.createGroup({}, "A"), b = doc.createGroup({}, "B"), gap = doc.createGroup({}, "Gap");
+        doc.setObjectPositionMm(b, 0, 42.25, false, false);
+        doc.clearHistory();
+        if (wrap) CHECK(doc.group(std::array{a, b}, "Wrap", true).isValid(), "Record a wrap");
+        else CHECK(doc.reparentEntity(a, b, true, true), "Record an attachment");
+        if (redo) CHECK(doc.undo(), "Prepare attachment Redo");
+        const auto oldParent = doc.parentOf(a);
+        CHECK(doc.reparentEntity(a, gap, true, false), "Move A outside recorded history");
+        doc.selectSingle(gap);
+        const auto snapshot = [&] {
+            return std::tuple{doc.undoDepth(), doc.redoDepth(), doc.historyReplayRevision(), doc.structureRevision(),
+                doc.transformRevision(), doc.historyBytes(), doc.guids(), doc.selectedEntity(),
+                doc.parentSlots(), doc.localFrames(), doc.worldFrames()};
+        };
+        const auto before = snapshot();
+        const auto replay = [&] { return redo ? doc.redo() : doc.undo(); };
+        CHECK(!replay() && before == snapshot(), "Stale source link blocks all replay writes and stack transfer");
+        if (doc.parentOf(a) != gap) continue;
+        CHECK(doc.reparentEntity(a, oldParent, true, false) && replay(), "Repair the source link and retry the pending step");
+        CHECK(redo ? (wrap ? doc.parentOf(a) == doc.parentOf(b) && doc.parentOf(a).isValid()
+                           : doc.parentOf(a) == b) : !doc.parentOf(a).isValid(), "Apply the original edge exactly once");
+    }
+    for (bool redo : {false, true}) {
+        SceneStore doc;
+        const auto a = doc.createGroup({}, "A"), b = doc.createGroup({}, "B");
+        const auto c = doc.createGroup({}, "C"), gap = doc.createGroup({}, "Gap");
+        doc.clearHistory();
+        CHECK(doc.beginAtomicBatch(2) && doc.reparentEntity(a,b) && doc.reparentEntity(b,c) &&
+              doc.commitAtomicBatch(), "Two related edges in one entry");
+        if (redo) CHECK(doc.undo(), "Prepare compound Redo");
+        const auto owner = redo ? b : a, prior = doc.parentOf(owner);
+        CHECK(doc.reparentEntity(owner, gap, true, false), "Invalidate the second edge in replay order");
+        const auto before = doc.parentSlots();
+        const auto revision = doc.structureRevision();
+        auto replay = [&] { return redo ? doc.redo() : doc.undo(); };
+        CHECK(!replay() && doc.parentSlots() == before && doc.structureRevision() == revision,
+              "Compound conflict must precede even the first valid edge");
+        CHECK(doc.reparentEntity(owner,prior,true,false) && replay(), "Repair and replay both edges");
+    }
+    {
+        SceneStore doc;
+        const auto a = doc.createGroup({}, "A"), b = doc.createGroup({}, "B");
+        doc.clearHistory();
+        auto bad = Mat4d::identity();
+        bad.m[4] = INFINITY;
+        HistoryEntry entry{};
+        entry.ops.emplace_back(HistoryReparentOp{doc.guids()[doc.toDense(a)],doc.guids()[doc.toDense(b)],{},
+                                                  SceneFrame::fromMm(bad),{}});
+        doc.commitHistory(std::move(entry));
+        const auto revision = doc.transformRevision();
+        CHECK(!doc.undo() && doc.transformRevision() == revision && doc.undoDepth() == 1,
+              "Reject damaged affine without writing its valid parent");
+    }
     // The missing entity is a deliberate out-of-journal change. A stale
     // reference at the end of a wrap must block even its first insertion.
     for (int mode : {0, 1, 2}) for (bool missing : {false, true}) {

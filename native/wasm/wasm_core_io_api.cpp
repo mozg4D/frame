@@ -1,6 +1,7 @@
 #include "frame_wasm_abi.hpp"
 
 #include "editor/ungroup.hpp"
+#include "editor/parent_edit.hpp"
 #include "editor/inspection.hpp"
 #include <cstddef>
 #include "editor/position.hpp"
@@ -149,6 +150,33 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_change_parent_v1(editor::ParentFrame* rows
         !validInputBytes(rows, (from + to) * sizeof(ParentFrame) + sizeof(ParentChange))) return 0;
     auto* out = reinterpret_cast<ParentChange*>(rows + from + to);
     return static_cast<uint32_t>(changeParent({rows, from}, {rows + from, to}, *out));
+}
+
+// Immutable 240-byte edits followed by 112-byte publication slots. A slot
+// supplies the live parent GUID and receives the chosen link and mm frame.
+// Host publishes only after the entire span succeeds. No retained pointers.
+FRAME_WASM_EXPORT uint32_t frame_wasm_write_parents_v1(void* memory, uint32_t count, uint32_t inverse) {
+    struct Record {
+        Guid128 owner, before, after;
+        editor::PackedFrame oldLocal, newLocal;
+    };
+    struct Slot { Guid128 parent; editor::PackedFrame local; };
+    static_assert(sizeof(Record) == 240 && sizeof(Slot) == 112);
+    constexpr auto stride = sizeof(Record) + sizeof(Slot);
+    if (!memory || !count || inverse > 1 || count > UINT32_MAX / stride ||
+        reinterpret_cast<uintptr_t>(memory) % alignof(Record) ||
+        !validInputBytes(memory, count * stride)) return 0;
+    const auto* edits = static_cast<Record*>(memory);
+    auto* slots = reinterpret_cast<Slot*>(static_cast<Record*>(memory) + count);
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto& e = edits[i];
+        const editor::ParentEdit edit{e.owner, {e.before, SceneFrame::fromMm(e.oldLocal)},
+                                               {e.after, SceneFrame::fromMm(e.newLocal)}};
+        editor::ParentState state{slots[i].parent, {}};
+        if (!editor::writeParent(state, edit, inverse != 0)) return 0;
+        slots[i] = {state.parent, state.local.packedMm()};
+    }
+    return 1;
 }
 
 // Input is a slot and an order key per row. The count and sorted slots
