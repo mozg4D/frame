@@ -17791,6 +17791,19 @@ static void testReplayAdmission(JobSystem& jobs) {
         CHECK(!doc.redo() && doc.redoDepth() == 1 && !doc.parentOf(a).isValid() && doc.parentOf(c) == a,
               "An existing parent below its child is invalid on replay");
     }
+    {
+        SceneStore doc;
+        const auto id = doc.createGroup({}, "A");
+        doc.clearHistory();
+        HistoryEntry entry{};
+        const auto owner = doc.guids()[doc.toDense(id)];
+        entry.ops.emplace_back(HistoryPositionOp{owner, {{NAN,0.,0.},{1.,0.,0.}}});
+        entry.ops.emplace_back(HistoryPositionOp{owner, {{2.,0.,0.},{3.,0.,0.}}});
+        doc.commitHistory(std::move(entry));
+        const auto revision = doc.transformRevision();
+        CHECK(!doc.undo() && doc.transformRevision() == revision && doc.undoDepth() == 1,
+              "A non-finite position blocks all writes even when the first inverse is valid");
+    }
 }
 
 static void testAtomicHistory(JobSystem& jobs) {

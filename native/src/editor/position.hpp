@@ -11,6 +11,9 @@ struct PositionChange {
 };
 enum class PositionResult : u32 { Invalid, Unchanged, Changed };
 
+// A journal can validate either side without applying it to a dummy frame.
+bool validPosition(Vec3d position);
+
 // Set one coordinate of the pivot, preserving the linear frame and all
 // unedited axes. Object coordinates use the rigid axes of the parent.
 PositionResult placePosition(const Mat4d& local, const Mat4d& parent, Vec3d pivot,
