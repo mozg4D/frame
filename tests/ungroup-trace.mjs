@@ -6,7 +6,7 @@ import {readFile, writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {connectNativeBridge,repoRoot} from './native-test-harness.mjs';
 import {atomicUngroup,explicitUngroup} from './ungroup-replay.mjs';
-import {instrumentShell,traceBrowser} from './ungroup-trace-web.mjs';
+import {instrumentShell,documentBrowser} from './ungroup-trace-web.mjs';
 
 const operation = 'scene.ungroup', symbol = 'frame::editor::editHierarchy';
 const cases = {explicit:2,emptyIds:'empty',unknownGuid:'unknown',emptyGroup:0,
@@ -175,7 +175,7 @@ const exports = exportsOf(wasm), shipped = exportsOf(production);
 const probes = ['frame_test_gesture_count','frame_test_ungroup_entries','frame_test_history'];
 for (const name of ['frame_wasm_edit_hierarchy_v1','frame_wasm_move_rows_v1',
   'frame_wasm_order_selection_v1','frame_wasm_toggle_selection_v1','frame_wasm_change_parent_v1',
-  'frame_wasm_position_v1','frame_wasm_replay_position_v1','frame_wasm_inspect_groups_v1',...probes]) {
+  'frame_wasm_position_v1','frame_wasm_replay_position_v1','frame_wasm_inspect_groups_v1','frame_wasm_place_hierarchy_v1',...probes]) {
   assert.ok(exports.includes(name) && symbols.includes(':'+name));
 }
 assert.deepEqual(exports.filter(e=>!probes.includes(e)).sort(),shipped.sort());
@@ -197,7 +197,7 @@ async function run(host,backend) {
     if (backend==='DX12') assert.ok(exit.quitAcknowledged && exit.code===0,JSON.stringify(exit));
   }
 }
-const web = await run(await traceBrowser(shell,wasm),'WebGPU');
+const web = await run(await documentBrowser({shell,wasm}),'WebGPU');
 const native = await run(await desktop(),'DX12');
 assert.deepEqual(web.observations,native.observations);
 // The unknown GUID is resolved at different boundaries, before any write.

@@ -17213,6 +17213,87 @@ static void testWave5Dx12AssetGcAndDeadBlasPruning(JobSystem& jobs,
 static void testPortableUngroup(JobSystem& jobs) {
     using namespace editor;
     {
+        constexpr auto context = HierarchyRole::Context;
+        constexpr auto selected = HierarchyRole::Group;
+        const auto pose = [](double x, HierarchyBasis basis = HierarchyBasis::Local) {
+            return HierarchyPose{basis, 0, {1,0,0,0,1,0,0,0,1,x,0,0}};
+        };
+        // Wrap 0 and 1 under the parent of 0. Their immediate parents are
+        // siblings under 4. The common transform is intentionally singular.
+        HierarchyRow tree[]{{2,0,selected},{3,1,selected},{4,2,context},{4,3,context},{noParent,4,context}};
+        const HierarchyWrite wrap[]{{newGroup,2,0},{0,newGroup,noParent},{1,newGroup,noParent}};
+        std::array<HierarchyPose,6> initial{pose(42.25),pose(.25),pose(3),pose(5),pose(0x1p54),pose(0)};
+        initial[4].local[0] = 0.;
+        auto frames = initial;
+        CHECK(placeHierarchy(tree, wrap, frames) && frames[0].local == pose(0).local &&
+              frames[1].local == pose(-40).local && frames.back().local == initial[0].local,
+              "Cancel a distant common transform across different branches");
+        frames = initial;
+        frames[0].local[0] = -2;
+        frames[0].local[3] = 1;
+        frames[1].local[10] = 2;
+        CHECK(placeHierarchy(tree, wrap, frames) && frames[1].local[9] == 21 &&
+              frames[1].local[10] == 2 && frames[1].local[0] == -.5 && frames[1].local[3] == .5,
+              "Preserve a reflected sheared frame on group adoption");
+        frames = initial;
+        frames[0].local[0] = 0;
+        CHECK(!placeHierarchy(tree, wrap, frames), "Reject a singular destination");
+        frames = initial;
+        frames[3].basis = HierarchyBasis::Cloner;
+        frames[4] = pose(20);
+        CHECK(placeHierarchy(tree, wrap, frames) && frames[1].local[9] == -65,
+              "A Cloner cuts its child's inherited path");
+        frames = initial;
+        frames[3].basis = HierarchyBasis::WorldCloner;
+        frames[4] = pose(20);
+        CHECK(placeHierarchy(tree, wrap, frames) && frames[1].local[9] == -65,
+              "A constrained Cloner still cuts the inherited path");
+        frames = initial;
+        frames[3].basis = HierarchyBasis::World;
+        frames[4] = pose(20);
+        CHECK(placeHierarchy(tree, wrap, frames) && frames[1].local[9] == -60,
+              "A world input terminates the inherited path");
+        frames = initial;
+        tree[3].parent = 3;
+        CHECK(!placeHierarchy(tree, wrap, frames), "Reject a cycle in the moving branch");
+        tree[3].parent = 4;
+        frames = initial;
+        CHECK(!placeHierarchy(tree, wrap, std::span(frames).first(5)), "Reject short pose scratch");
+        const HierarchyRow solo[]{{noParent,0,selected}};
+        const HierarchyWrite one[]{{newGroup,noParent,0},{0,newGroup,noParent}};
+        std::array<HierarchyPose,2> huge{pose(std::numeric_limits<double>::max()), pose(0)};
+        huge[0].local[0] = .5;
+        CHECK(!placeHierarchy(solo, one, huge), "Reject an overflowing inverse even for a single anchor");
+        const HierarchyRow branch[]{{1,0,context},{2,1,selected},{noParent,2,context}};
+        const HierarchyWrite promote[]{{1,noParent,1},{0,2,1}};
+        std::array<HierarchyPose,4> lift{pose(-42),pose(42.25),pose(0x1p54),pose(0)};
+        CHECK(placeHierarchy(branch, promote, lift) && lift[0].local == pose(.25).local,
+              "A promoted child needs only two local frames");
+        lift = {pose(22,HierarchyBasis::World),pose(42.25),pose(15),pose(0)};
+        CHECK(placeHierarchy(branch, promote, lift) && lift[0].local == pose(7).local,
+              "Convert a resolved child from world space on promotion");
+        lift = {pose(2),pose(20,HierarchyBasis::World),pose(15),pose(0)};
+        CHECK(placeHierarchy(branch, promote, lift) && lift[0].local == pose(7).local,
+              "A resolved group contributes its world transform once");
+        lift = {pose(2),pose(0),pose(0),pose(0)};
+        lift[1].local[0] = std::numeric_limits<double>::max();
+        CHECK(!placeHierarchy(branch, promote, lift), "Reject a nonfinite product before promotion");
+    }
+    {
+        SceneStore doc;
+        EntityCreateDesc desc{};
+        desc.kind = EntityKind::Group;
+        desc.local.m[0] = 0;
+        const auto a = doc.createEntity(desc);
+        doc.selectSingle(a);
+        CHECK(doc.createGroup({}, "Pending").isValid() && doc.undo(), "Set up pending Redo");
+        const auto revision = doc.structureRevision();
+        const auto bytes = doc.historyBytes();
+        CHECK(!doc.group(std::array{a}, "Rejected", true).isValid() && doc.count() == 1 &&
+              doc.selectedEntity() == a && doc.historyBytes() == bytes && doc.structureRevision() == revision &&
+              doc.redo() && doc.count() == 2, "A rejected wrap preserves selection, rows and the previous Redo");
+    }
+    {
         using Kind = InspectionKind;
         InspectionRow rows[6]{};
         rows[0].kind = rows[1].kind = rows[2].kind = Kind::Group;

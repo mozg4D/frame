@@ -1,7 +1,7 @@
 // The raw pipe must expose structured results. Do not let a harness silently
 // turn an old success message into a passing command contract.
 import assert from 'node:assert/strict';
-import {documentHierarchy,parentAssignment,absolutePosition,objectSelection,groupInspection,hierarchyReplay,historyFifo} from './document-hierarchy.mjs';
+import {documentHierarchy,parentAssignment,absolutePosition,objectSelection,groupInspection,hierarchyReplay,historyFifo,hierarchyPrecision} from './document-hierarchy.mjs';
 import {launch,ready} from '../tools/browser.mjs';
 import {connectNativeBridge,repoRoot,option} from './native-test-harness.mjs';
 import {resolve} from 'node:path';
@@ -280,6 +280,8 @@ try {
   assert.equal(await objectSelection('EXE',desktop.call,rawDesktop),selectionStates);
   const inspectionStates=await groupInspection('PWA',web,rawWeb);
   assert.equal(await groupInspection('EXE',desktop.call,rawDesktop),inspectionStates);
+  const precisionStates=await hierarchyPrecision('PWA',web);
+  assert.equal(await hierarchyPrecision('EXE',desktop.call,true),precisionStates);
   const fifo=await historyFifo(page);
   const replayStates=await hierarchyReplay('PWA',web,rawWeb);
   assert.equal(await hierarchyReplay('EXE',desktop.call,rawDesktop),replayStates);
@@ -294,7 +296,7 @@ try {
   await mkdir(dir,{recursive:true});
   const exe=createHash('sha256').update(await readFile(executable)).digest('hex');
   await writeFile(resolve(dir,'command-contract.json'),JSON.stringify({coreSourceId,exe,adapter,dx12,
-    descriptors:['scene.ungroup','scene.group','scene.select','scene.inspect','api.batch'],documentStates,parentStates,positionStates,selectionStates,inspectionStates,replayStates,fifo,browserMenu:true,gesture:true,browser,native},null,2)+'\n');
+    descriptors:['scene.ungroup','scene.group','scene.select','scene.inspect','api.batch'],documentStates,parentStates,positionStates,selectionStates,inspectionStates,replayStates,precisionStates,fifo,browserMenu:true,gesture:true,browser,native},null,2)+'\n');
   console.log('PASS command contract',coreSourceId);
 } finally {
   await desktop?.close();

@@ -128,7 +128,8 @@ inline void dumpJsonTo(const Json& j, std::string& out, int indent = -1, int dep
                 out += "null";
             } else {
                 const double r = std::round(j.nVal);
-                if (std::abs(j.nVal - r) < 1e-12 && r >= -9007199254740991.0 && r <= 9007199254740991.0) {
+                // Routing must preserve small authored offsets on both sides of an integer.
+                if (j.nVal == r && r >= -9007199254740991.0 && r <= 9007199254740991.0) {
                     char buf[32];
                     auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), static_cast<std::int64_t>(r));
                     if (ec == std::errc{}) out.append(buf, ptr);

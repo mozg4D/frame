@@ -770,7 +770,7 @@ bool SceneStore::prepareParentFrame(u32 slot, u32 newParentSlot, Mat4d& afterLoc
             const bool cut = !owner && kinds_[at] == EntityKind::Cloner;
             const Mat4d frame = cut ? Mat4d::identity() : localTransforms_[at];
             auto& row = path.emplace_back(editor::ParentFrame{at, cut ? 1u : 0u, {}});
-            for (u32 c = 0; c < 4; ++c) std::copy_n(frame.m + 4 * c, 3, row.local.data() + 3 * c);
+            if (!editor::packLocal(frame, row.local)) return false;
             owner = false;
             at = parentSlots_[at];
         }
@@ -783,7 +783,7 @@ bool SceneStore::prepareParentFrame(u32 slot, u32 newParentSlot, Mat4d& afterLoc
     editor::ParentChange change{};
     if (editor::changeParent(rows.first(split), rows.subspan(split), change) != editor::ParentResult::Changed)
         return false;
-    for (u32 c = 0; c < 4; ++c) std::copy_n(change.local.data() + 3 * c, 3, afterLocal.m + 4 * c);
+    afterLocal = editor::unpackLocal(change.local);
     return true;
 }
 
@@ -895,6 +895,19 @@ u32 SceneStore::applyHierarchy(editor::HierarchyOp op, std::span<const EntityId>
         for (const auto& w : writes) if (w.parent == newGroup &&
             wouldReparentCreateTargetCycle(entity(w.node), parent)) return 0;
     }
+    // Preflight every local frame before creating a group, assigning keys
+    // or recording history. A singular relative destination rejects the edit.
+    std::vector<editor::HierarchyPose> poses;
+    if (op != HierarchyOp::Create) {
+        poses.resize(rows.size() + 1);
+        for (u32 i = 0; i < slots.size(); ++i) {
+            const u32 s = slots[i];
+            if (kinds_[s] == EntityKind::Cloner) poses[i].basis = editor::HierarchyBasis::Cloner;
+            if (!editor::packLocal(localTransforms_[s], poses[i].local)) return 0;
+        }
+        if (!editor::placeHierarchy(rows, writes, poses)) return 0;
+    }
+
     HistoryRowsOp state{};
     state.wasCustom = hasCustomSiblingOrder_;
     if (recordUndo) state.selection = captureSelection();
@@ -965,7 +978,7 @@ u32 SceneStore::applyHierarchy(editor::HierarchyOp op, std::span<const EntityId>
         desc.name = name;
         desc.parent = entity(writes.front().parent);
         desc.siblingOrder = groupOrder;
-        if (anchor != kInvalidU32) desc.local = localTransforms_[anchor];
+        if (anchor != kInvalidU32) desc.local = editor::unpackLocal(poses.back().local);
         created = createEntity(desc);
         if (recordUndo) hist.ops.push_back(HistoryEntityCreateOp{snapshotEntity(created)});
     }
@@ -985,12 +998,12 @@ u32 SceneStore::applyHierarchy(editor::HierarchyOp op, std::span<const EntityId>
         const EntityId old = parentOf(entityIds_[s]);
         const EntityId parent = w.parent == newGroup ? created : entity(w.parent);
         const Mat4d local = localTransforms_[s];
+        const auto next = editor::unpackLocal(poses[w.node].local);
         if (w.parent == newGroup) {
-            reparentEntity(entityIds_[s], parent, true, false);
+            installParentFrame(s, handles_.toDense(parent), next);
         } else {
-            // Compose dirty authored locals before deletion, without inverting a
-            // possibly ill-conditioned common ancestor or using its stale pose.
-            localTransforms_[s] = Mat4d::mulAffine(localTransforms_[slot(w.anchor)], local);
+            // Deleting the old groups invalidates the entire hierarchy once.
+            localTransforms_[s] = next;
             parentSlots_[s] = slot(w.parent);
         }
         if (recordUndo) hist.ops.push_back(HistoryReparentOp{guids_[s], guid(old), guid(parent), local, localTransforms_[s]});

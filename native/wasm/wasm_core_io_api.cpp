@@ -194,6 +194,22 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_edit_hierarchy_v1(uint32_t op, editor::Hie
                          {reinterpret_cast<HierarchyWrite*>(roots + count), count + 1});
 }
 
+// The existing planner writes remain in their original span. The adapter
+// appends one aligned pose for each input row and the pending group.
+FRAME_WASM_EXPORT uint32_t frame_wasm_place_hierarchy_v1(editor::HierarchyRow* rows, uint32_t count, uint32_t written) {
+    using namespace frame::editor;
+    static_assert(sizeof(HierarchyPose) == 104 && alignof(HierarchyPose) == 8);
+    constexpr uint64_t stride = sizeof(HierarchyRow) + sizeof(uint32_t) + sizeof(HierarchyWrite);
+    const uint64_t offset = (count * stride + sizeof(HierarchyWrite) + 7) & ~uint64_t{7};
+    const uint64_t bytes = offset + (uint64_t{count} + 1) * sizeof(HierarchyPose);
+    if (!rows || !count || !written || bytes > UINT32_MAX || written > count + 1 ||
+        reinterpret_cast<uintptr_t>(rows) % alignof(HierarchyPose) ||
+        !validInputBytes(rows, static_cast<uint32_t>(bytes))) return 0;
+    const auto* writes = reinterpret_cast<const HierarchyWrite*>(reinterpret_cast<const uint32_t*>(rows + count) + count);
+    auto* poses = reinterpret_cast<HierarchyPose*>(reinterpret_cast<uint8_t*>(rows) + offset);
+    return placeHierarchy({rows, count}, {writes, written}, {poses, count + 1});
+}
+
 // =============================================================================
 // Fused HASH v1 Codec & RFC 1952 Gzip Accelerators (shared with Web FrameHash)
 // =============================================================================

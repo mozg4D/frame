@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-KNlKJdinI2ZWM2uEngP5XBWVv1Yo+jNikCYRdE0ncmY=">
-<meta name="frame-version" content="2026 24 dec 06:54">
+<meta name="frame-wasm" content="sha256-NL/1gRbLRbICwtQ3SIJ4yy21SCq4Xlr7ZHMmj0fZybw=">
+<meta name="frame-version" content="2026 24 dec 07:51">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -19070,15 +19070,15 @@ function groupSelection(){
 }
 // The portable writer specifies row placement, ownership and selection. Keep
 // actual UI records, pose synchronization and binary history on the host.
-function applyHierarchy(writes,name) {
+function applyHierarchy(writes,name,install) {
   const removed=new Set(),replace=new Map(),selection=[];
   let group;
-  for(const {node:n,parent,anchor} of writes){
+  for(const {node:n,parent,anchor,local} of writes){
     if(n===undefined){
-      const frame=anchor&&frameEngine.packLocalFrame(anchor.nativeHash);
       group=create('group',parent?.id??null,name);
       if(anchor){
-        group.creationFrame=frame;
+        group.nativeHash??=FrameHash.newId();
+        group.creationFrame=local;
         nodes.shift();
         nodes.splice(nodes.indexOf(anchor),0,group);
       }
@@ -19087,7 +19087,7 @@ function applyHierarchy(writes,name) {
       replace.set(n,[]);
       removed.add(n);
     }else{
-      n.parent=parent===undefined?group.id:parent?.id??null;
+      install(n,parent===undefined?group:parent,local);
       if(anchor){
         removed.add(n);
         replace.get(anchor).push(n);
@@ -19117,10 +19117,8 @@ function createOwner(type,parent=null,name){
 }
 function commitHierarchy(op,ids){
   const byParent=op===1?frameHierarchyIndex().byParent:null;
-  const writes=globalThis.frameWasm.editHierarchy(op,ids,frameLookupNode,id=>byParent.get(id)||[]);
-  if(!writes)return null;
-  let result;
-  commit(()=>{result=applyHierarchy(writes);});
+  const result=frameEngine.commitHierarchyRows(op,ids,id=>byParent.get(id)||[]);
+  if(!result)return null;
   frameSelectEngineObjects();
   return result;
 }
@@ -38337,7 +38335,7 @@ const FrameWasmCore=(()=>{
         return {order,roots};
       }finally{ex.frame_wasm_free(ptr);}
     },
-    editHierarchy(op,ids,lookup,children){
+    editHierarchy(op,ids,lookup,children,readPose){
       requireReady();
       const targets=new Set(ids),index=new Map(),rows=[];
       const append=n=>{index.set(n.id,rows.length);rows.push(n);};
@@ -38351,7 +38349,10 @@ const FrameWasmCore=(()=>{
         if(op===1)for(const child of children(id))if(!index.has(child.id))append(child);
       }
       if(op!==3&&!rows.length)return null;
-      const count=rows.length,bytes=count*36+12;
+      const count=rows.length,plan=count*36+12,offset=Math.ceil(plan/8)*8;
+      // HierarchyPose has two u32 words followed by twelve f64 coordinates.
+      // Use the final slot for the pending group. Plain creation needs no poses.
+      const bytes=readPose?offset+(count+1)*104:plan;
       if(bytes>0xffffffff)throw RangeError('Hierarchy projection exceeds WASM memory');
       const ptr=ex.frame_wasm_alloc(bytes)>>>0;
       if(!ptr)throw Error('Frame WASM OOM');
@@ -38365,12 +38366,40 @@ const FrameWasmCore=(()=>{
         }
         const size=ex.frame_wasm_edit_hierarchy_v1(op,ptr,count)>>>0;
         if(!size)return null;
-        const data=new Uint32Array(mem.buffer,ptr+count*24,size*3);
-        const writes=[];
+        if(readPose){
+          const first=new Uint32Array(mem.buffer,ptr+count*24,3);
+          const anchor=first[0]===0xfffffffe?first[2]:-1;
+          let modes,coords;
+          for(let i=0;i<count;i++){
+            const {basis,local,authored}=readPose(rows[i],i===anchor);
+            if(local.length!==12)return null;
+            // Reading a resolved pose can grow WASM memory.
+            if(coords?.buffer!==mem.buffer){
+              modes=new Uint32Array(mem.buffer,ptr+offset,(count+1)*26);
+              coords=new Float64Array(mem.buffer,ptr+offset,(count+1)*13);
+            }
+            modes[i*26]=basis;
+            coords.set(local,i*13+1);
+            if(i===anchor&&(basis&2)){
+              if(authored?.length!==12)return null;
+              coords.set(authored,count*13+1);
+            }
+          }
+          if(!ex.frame_wasm_place_hierarchy_v1(ptr,count,size))return null;
+        }
+        const data=new Uint32Array(mem.buffer,ptr+count*24,size*3),writes=[];
         // null denotes the root list, undefined denotes the pending group.
         const ref=i=>i===0xffffffff?null:rows[i];
-        for(let i=0;i<data.length;i+=3)
-          writes.push({node:ref(data[i]),parent:ref(data[i+1]),anchor:ref(data[i+2])});
+        const packed=readPose?new Float64Array(mem.buffer,ptr+offset,(count+1)*13):null;
+        for(let i=0;i<data.length;i+=3){
+          const node=data[i],anchor=data[i+2];
+          const w={node:ref(node),parent:ref(data[i+1]),anchor:ref(anchor)};
+          if(packed&&node!==anchor){
+            const start=(node===0xfffffffe?count:node)*13+1;
+            w.local=packed.slice(start,start+12);
+          }
+          writes.push(w);
+        }
         return writes;
       }finally{ex.frame_wasm_free(ptr);}
     },
@@ -61707,7 +61736,8 @@ fn occupied(p:vec2i,channel:u32)->bool{
         }
         for (const field of ['matrix', 'pivot', 'projection', 'light']) {
           const value = o[field] ?? prior?.get(key(field))?.value;
-          if (value && !(field === 'matrix' && FM.equal(FM.unpack(value), FM.I())) &&
+          // An authored relative offset can be smaller than display tolerance.
+          if (value && !(field === 'matrix' && FM.equal(FM.unpack(value), FM.I(), 0)) &&
               !(field === 'light' && value[0] === 100 && value[1] === 6500 && value[2] === 30))
             write(field, T.float64, value);
         }
@@ -63184,24 +63214,37 @@ state.pending = false; }
       if((before?.id??null)!==(owner.parent??null)||after!==(parent??null))return null;
       return {changed:true,owner,before,after,local:change.local};
     }
+    function hierarchyPose(n,anchor){
+      const h=n.nativeHash,cloner=n.type==='cloner';
+      const absolute=poseConstraints.has(h)||n.type==='render';
+      if(absolute)return {basis:cloner?3:2,local:FM.pack(objectWorld(h)),authored:anchor?FM.pack(objectLocal(h)):null};
+      return {basis:cloner?1:0,local:FM.pack(objectLocal(h))};
+    }
+    function installParentFrame(owner,after,local){
+      const h=owner.nativeHash;
+      owner.parent=after?.id??null;
+      if(after)nativePut(scene.records,h,'parent',FrameHash.T.ids,[after.nativeHash]);
+      else scene.records.delete(FrameHash.address(h,'parent'));
+      putFrame(h,'matrix',FM.unpack(local),0);
+      poseRecordCache=null;
+      poseWorlds.clear();
+    }
     function commitParentChanges(changes,action){
-      // Install the authored link and packed frame in the same UI snapshot.
-      // syncNativeObjects subsequently sees the new parent in both views and
-      // does not run the implicit group/duplicate world compensation again.
+      // Write the link and local frame together. syncNativeObjects sees
+      // the new parent in both views and skips world-frame compensation.
       if(changes.some(c=>!c))throw Error('Invalid parent change');
       commit(()=>{
-        for(const change of changes){
-          if(!change.changed)continue;
-          const {owner,after,local}=change,h=owner.nativeHash;
-          owner.parent=after?.id??null;
-          if(after)nativePut(scene.records,h,'parent',FrameHash.T.ids,[after.nativeHash]);
-          else scene.records.delete(FrameHash.address(h,'parent'));
-          putFrame(h,'matrix',FM.unpack(local));
-          poseRecordCache=null;
-          poseWorlds.clear();
-        }
+        for(const change of changes)if(change.changed)
+          installParentFrame(change.owner,change.after,change.local);
         action();
       });
+    }
+    function commitHierarchyRows(op,ids,children){
+      const writes=FrameWasmCore.editHierarchy(op,ids,frameLookupNode,children,hierarchyPose);
+      if(!writes)return null;
+      let result;
+      commit(()=>{result=applyHierarchy(writes,undefined,installParentFrame);});
+      return result;
     }
     function commitBrowserMove(roots,action){
       const changes=roots.map(r=>prepareParentChange(r.node,node(r.parent)));
@@ -77128,7 +77171,7 @@ return splinePipelinePromise;
       save3MF,
       saveGLB,
       loadHash,
-      syncObjects: syncNativeObjects, commitBrowserMove,
+      syncObjects: syncNativeObjects, commitBrowserMove, commitHierarchyRows,
       syncVisibilityFast,
       pluginHistoryRecords: () => [...metaUndo, ...metaRedo].flatMap(
         action => [...action.before?.objects || [], ...action.after?.objects || []].flatMap(
