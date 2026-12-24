@@ -1,11 +1,25 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <unordered_map>
 
 namespace frame::editor {
+
+// An entry is a contiguous range in authored order. A dense desktop
+// journal already owns that range. Separate host journals supply an
+// index of the transaction without moving their snapshots or GPU leases.
+struct HistoryKey { double sequence, group; };
+struct ReplayOrder {
+    size_t first, count;
+    bool undo;
+    size_t index(size_t step) const { return first + (undo ? count - 1 - step : step); }
+};
+ReplayOrder replayOrder(size_t size, bool undo, std::span<const HistoryKey> keys = {},
+                        std::span<uint32_t> index = {}, size_t ui = 0, size_t metadata = 0);
 
 // Numeric values are part of the versioned WASM ABI.
 enum class Operation : uint32_t {

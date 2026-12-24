@@ -35,7 +35,7 @@
 
 namespace frame {
 
-namespace editor { enum class HierarchyOp : uint32_t; }
+namespace editor { enum class HierarchyOp : uint32_t; struct ReplayOrder; }
 
 enum EntityFlags : u8 {
     kEntityVisible           = 1u << 0,
@@ -1263,7 +1263,7 @@ private:
     void writeRowKeys(const HistoryRowsOp& edit, bool inverse);
     bool exchangeRows(HistoryRowsOp& saved, bool inverse, bool unchanged);
     bool transferHistory(bool isUndo);
-    bool replayHistory(HistoryEntry& entry, bool isUndo);
+    bool replayHistory(HistoryEntry& entry, editor::ReplayOrder replay);
     bool applyHistoryOp(HistoryOp& op, bool isUndo, bool unchanged);
     void enforceHistoryBudget();
     void prepareHistoryTextureLeases(HistoryEntry& entry) const;

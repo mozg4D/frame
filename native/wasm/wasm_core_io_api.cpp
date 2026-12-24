@@ -65,6 +65,24 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_command_close_v1(uint32_t ticket, uint32_t
     return (static_cast<uint32_t>(receipt.failedIndex + 1) << 16) | receipt.completed;
 }
 
+// Three top runs of (sequence, transaction) Float64 pairs, then one
+// uint32_t of scratch per pair. Replace the input prefix with ordered
+// record indices only after the complete transaction is admitted.
+FRAME_WASM_EXPORT uint32_t frame_wasm_history_order_v1(editor::HistoryKey* keys, uint32_t count,
+        uint32_t ui, uint32_t metadata, uint32_t undo) {
+    constexpr size_t stride = sizeof(editor::HistoryKey) + sizeof(uint32_t);
+    static_assert(stride == 20);
+    if (!keys || !count || undo > 1 || count > UINT32_MAX / stride ||
+        reinterpret_cast<uintptr_t>(keys) % alignof(editor::HistoryKey) ||
+        !validInputBytes(keys, count * stride)) return 0;
+    auto* index = reinterpret_cast<uint32_t*>(keys + count);
+    const auto order = editor::replayOrder(count, undo != 0, {keys, count}, {index, count}, ui, metadata);
+    auto* output = reinterpret_cast<std::byte*>(keys);
+    for (size_t i = 0; i < order.count; ++i)
+        std::memcpy(output + i * sizeof(uint32_t), &index[order.index(i)], sizeof(uint32_t));
+    return static_cast<uint32_t>(order.count);
+}
+
 // One UTF-8 span of (kind, byte length, text) tokens per batch. Only the
 // command names, aliases and references cross this boundary, never a scene.
 FRAME_WASM_EXPORT const char* frame_wasm_batch_check_v1(const char* data, uint32_t size, uint32_t atomic) {

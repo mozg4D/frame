@@ -480,7 +480,19 @@ Desktop should charge the current name and release it for an empty name.
 The `hierarchyReplay` probe counts 17 initial payloads, ten captures and
 nine restorations per host. In `groupKindConflict`, put a mesh under the
 group GUID before a compound Undo or Redo. Both attempts must reject
-before the position write. Restore the group and retry.
+before the position write. Restore the group and retry. Repeat with a
+parent change before the removal in replay order. Resolve the kind of
+the projected row even when its parent link has already been checked.
+
+Run the history order fixture in `wasm-contract-matrix.mjs` and the
+matching `AtomicHistory` cases. Compare dense desktop replay and all
+three browser journals. Check 4,374 combinations against a flat ordered
+timeline, including serials above 32 bits. Reject an invalid span, an
+ambiguous sequence, a split transaction and reversed serials within a
+journal. In `historyOrderConflict`, inject a duplicate UI and position
+serial in both command orders and directions. Reject twice without
+moving either stack, repair the serial and retry. Trace the shared order
+function on the temporary owner, nested rollback, API and keyboard paths.
 
 Run `positionAdmission` and the corresponding `AtomicHistory` cases.
 Remove the position owner outside history. The current selection and the

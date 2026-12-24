@@ -22,7 +22,15 @@ if count != 1:
 header = (root / "native/src/editor/command_service.hpp").read_text(encoding="utf-8")
 entries = re.findall(r'"([\w.]+)", "([^"]+)",\s*R"json\((.*?)\)json"', header)
 registry = {name: [help_text, json.loads(schema)] for name, help_text, schema in entries}
-numbers = dict(re.findall(r"(\w+) = (\d+)", header.split("enum class HistoryPolicy")[0]))
+op_enum = re.findall(r"\benum\s+class\s+Operation\s*:\s*uint32_t\s*\{([^{}]*)\}", header)
+if len(op_enum) != 1:
+    raise SystemExit("Expected one portable operation enum")
+numbers = {}
+for member in op_enum[0].rstrip().removesuffix(",").split(","):
+    pair = re.fullmatch(r"\s*(\w+)\s*=\s*(\d+)\s*", member)
+    if not pair or pair[1] in numbers:
+        raise SystemExit("Invalid portable operation number")
+    numbers[pair[1]] = int(pair[2])
 operations = {name: int(numbers[key]) for key, name in re.findall(r'\{Operation::(\w+), "([\w.]+)"\}', header)}
 if len(operations) != len(numbers) or len(set(operations.values())) != len(numbers):
     raise SystemExit("Incomplete command entry points")

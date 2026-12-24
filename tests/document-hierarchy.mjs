@@ -1234,6 +1234,55 @@ export async function transientPosition(host,call,raw=call){
   return states;
 }
 
+// Inject ambiguous serials without changing either payload or its group.
+// A failed preflight must leave the whole transaction available for retry.
+export async function historyOrderConflict(page){
+  const call=(name,args={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]);
+  const history=action=>call('edit.history',{action});
+  const create=async name=>(await call('scene.create',{name,type:'group'})).hash;
+  let blocked=0,repaired=0;
+  for(const direction of ['undo','redo'])for(const parentFirst of [false,true]){
+    await call('scene.new');
+    const a=await create('A'),b=await create('B'),o=await create('Other');
+    await history('clear');
+    const link={name:'scene.update',args:{id:a,parent:b}};
+    const move={name:'transform.set',args:{ids:[o],channel:'position',axis:0,coordinates:'world',value:42.25}};
+    assert.ok((await call('api.batch',{atomic:true,commands:parentFirst?[link,move]:[move,link]})).ok);
+    const undo=direction==='undo';
+    if(!undo)assert.ok((await history('undo')).changed);
+    const read=async()=>{
+      const {objects,selection}=await call('scene.inspect'),status=await history('status');
+      return {status,selection,rows:objects.map(r=>[r.hash,r.parent,r.localMatrix,r.worldMatrix])};
+    };
+    const before=await read();
+    const original=await page.evaluate(undo=>{
+      const seq=undo?frameUIUndoSequence:frameUIRedoSequence,id=seq.at(-1),group=frameHistoryGroup(id);
+      const other=[...frameAtomicGroups].find(([n,g])=>n!==id&&g===group);
+      if(!group||!other)throw Error('Missing mixed transaction');
+      seq[seq.length-1]=other[0];
+      return id;
+    },undo);
+    for(let i=0;i<2;i++){
+      const code=await page.evaluate(action=>frameAI.call('edit.history',{action}).then(()=>null,e=>e.code),direction);
+      assert.equal(code,'HISTORY_CONFLICT');
+      assert.deepEqual(await read(),before);
+      blocked++;
+    }
+    await page.evaluate(([undo,id])=>{
+      const seq=undo?frameUIUndoSequence:frameUIRedoSequence;
+      seq[seq.length-1]=id;
+    },[undo,original]);
+    assert.ok((await history(direction)).changed);
+    const {objects}=await call('scene.inspect'),s=await history('status');
+    assert.equal(objects.find(n=>n.hash===a).parent,undo?null:b);
+    assert.equal(objects.find(n=>n.hash===o).worldMatrix[12],undo?0:42.25);
+    assert.deepEqual([s.undoDepth,s.redoDepth],undo?[0,1]:[1,0]);
+    repaired++;
+  }
+  console.log('PASS PWA',blocked,'ambiguous history sequences and',repaired,'repaired exchanges');
+  return {blocked,repaired};
+}
+
 // A position action can be the only owner of a GUID. Make sure that
 // selection and the parent edge cannot reject the bad GUID on its behalf.
 export async function positionAdmission(page){
@@ -1393,15 +1442,18 @@ export async function groupKindConflict(page){
   const call=(name,args={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]);
   const create=async name=>(await call('scene.create',{type:'group',name})).hash;
   const history=action=>call('edit.history',{action});
-  for(const redo of [false,true]){
+  for(const reparent of [false,true])for(const redo of [false,true]){
     await call('scene.new');
     const other=await create('Other');
+    const parent=reparent?await create('B'):null;
     let g=redo?await create('G'):null;
     await history('clear');
     const pose={name:'transform.set',args:{ids:[other],coordinates:'world',channel:'position',axis:0,value:42.25}};
-    const createStep={name:'scene.create',args:{name:'G',type:'group'}};
+    const createStep={name:'scene.create',as:'wrapper',args:{name:'G',type:'group'}};
     const removeStep={name:'scene.ungroup',args:{ids:[g]}};
-    await call('api.batch',{atomic:true,commands:redo?[pose,removeStep]:[createStep,pose]});
+    const links=reparent?[{name:'scene.update',args:{id:redo?g:{$ref:'wrapper.hash'},parent}}]:[];
+    const commands=redo?[pose,...links,removeStep]:[createStep,...links,pose];
+    assert.ok((await call('api.batch',{atomic:true,commands})).ok);
     if(redo)await history('undo');
     else g=(await call('scene.inspect')).objects.find(o=>o.name==='G').hash;
     await page.evaluate(g=>{frameNodeByHash(g).type='mesh';},g);
@@ -1417,6 +1469,9 @@ export async function groupKindConflict(page){
     }
     await page.evaluate(g=>{frameNodeByHash(g).type='group';},g);
     assert.equal((await history(action)).changed,true);
+    const {objects}=await call('scene.inspect');
+    assert.ok(!objects.some(n=>n.hash===g));
+    assert.equal(objects.find(n=>n.hash===other).worldMatrix[12],redo?42.25:0);
   }
   console.log('PASS PWA',rejected,'group kind conflicts before the first pose write');
   return rejected;

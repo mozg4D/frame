@@ -1,8 +1,58 @@
 #include "editor/command_service.hpp"
 
 #include <charconv>
+#include <cmath>
 
 namespace frame::editor {
+namespace {
+bool indexHistory(std::span<const HistoryKey> keys, size_t ui, size_t metadata,
+                  bool undo, std::span<uint32_t> index) {
+    if (ui > keys.size() || metadata > keys.size() - ui ||
+        keys.size() > UINT32_MAX || index.size() != keys.size()) return false;
+    // Input runs start at the stack top, most recent on Undo and oldest
+    // on Redo. Merge by sequence in linear time. Never narrow JS serials.
+    size_t offset[] = {0, ui, ui + metadata};
+    size_t remaining[] = {ui, metadata, keys.size() - ui - metadata};
+    const auto valid = [](double v) {
+        return v >= 0. && v <= 9007199254740991. && v == std::trunc(v);
+    };
+    double last = 0;
+    for (size_t n = 0; n < keys.size(); ++n) {
+        size_t lane = 0, selected = keys.size();
+        for (size_t j = 0; j < 3; ++j) if (remaining[j]) {
+            const size_t slot = undo ? offset[j] + remaining[j] - 1 : offset[j];
+            if (selected == keys.size() || keys[slot].sequence < keys[selected].sequence) {
+                selected = slot;
+                lane = j;
+            }
+        }
+        const auto& key = keys[selected];
+        if (!valid(key.sequence) || key.sequence <= last || !valid(key.group)) return false;
+        last = key.sequence;
+        index[n] = static_cast<uint32_t>(selected);
+        --remaining[lane];
+        if (!undo) ++offset[lane];
+    }
+    return true;
+}
+}
+
+ReplayOrder replayOrder(size_t size, bool undo, std::span<const HistoryKey> keys,
+                        std::span<uint32_t> index, size_t ui, size_t metadata) {
+    ReplayOrder entry{0, size, undo};
+    if (keys.empty() && index.empty() && !ui && !metadata) return entry;
+    if (!size || keys.size() != size || !indexHistory(keys, ui, metadata, undo, index)) return {};
+    const auto group = keys[index[entry.index(0)]].group;
+    size_t count = 1;
+    if (group) {
+        while (count < size && keys[index[entry.index(count)]].group == group) ++count;
+        // A split group would transfer only part of a transaction.
+        for (size_t i = count; i < size; ++i)
+            if (keys[index[entry.index(i)]].group == group) return {};
+    }
+    return {undo ? size - count : 0, count, undo};
+}
+
 namespace {
 
 // Pending migrations can only opt in if their effects are already journaled.

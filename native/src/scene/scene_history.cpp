@@ -1,4 +1,5 @@
 #include "scene_store_internal.hpp"
+#include "editor/command_service.hpp"
 #include "editor/selection.hpp"
 
 namespace frame {
@@ -222,8 +223,11 @@ bool SceneStore::commitAtomicBatch() {
 bool SceneStore::rollbackAtomicBatch() {
     if (!atomic_.active) return false;
     bool restored = true;
-    for (auto it = atomic_.entries.rbegin(); it != atomic_.entries.rend(); ++it)
-        if (!replayHistory(*it, true)) restored = false;
+    const auto rollback = editor::replayOrder(atomic_.entries.size(), true);
+    for (size_t i = 0; i < rollback.count; ++i) {
+        auto& entry = atomic_.entries[rollback.index(i)];
+        if (!replayHistory(entry, editor::replayOrder(entry.ops.size(), true))) restored = false;
+    }
     std::vector<EntityId> selected(atomic_.selection.size());
     EntityId focus;
     if (editor::writeSelection({atomic_.selection, atomic_.primary}, std::span(selected), focus,
@@ -549,12 +553,6 @@ public:
     }
 };
 
-// Validation and execution must visit the very same operations in order.
-template<class Entry>
-auto& replayOp(Entry& entry, size_t step, bool undo) {
-    return entry.ops[undo ? entry.ops.size() - 1 - step : step];
-}
-
 } // namespace
 
 bool SceneStore::applyHistoryOp(HistoryOp& op, bool isUndo, bool unchanged) {
@@ -749,17 +747,19 @@ bool SceneStore::transferHistory(bool isUndo) {
     auto& to = isUndo ? redoStack_ : undoStack_;
     if (atomic_.active || historyReplay_ || from.empty()) return false;
     auto& entry = from.back();
+    const auto replay = editor::replayOrder(entry.ops.size(), isUndo);
+    if (!replay.count) return false;
 #if defined(__cpp_exceptions)
     try {
 #endif
         ReplayProjection projection(*this);
-        for (size_t i = 0; i < entry.ops.size(); ++i)
-            if (!projection.accept(replayOp(entry, i, isUndo), isUndo)) return false;
+        for (size_t i = 0; i < replay.count; ++i)
+            if (!projection.accept(entry.ops[replay.index(i)], replay.undo)) return false;
         if (to.size() == to.capacity()) to.reserve(to.size() + std::max<size_t>(1, to.size() / 2));
 #if defined(__cpp_exceptions)
     } catch (const std::bad_alloc&) { return false; }
 #endif
-    if (!replayHistory(entry, isUndo)) return false;
+    if (!replayHistory(entry, replay)) return false;
     to.push_back(std::move(entry));
     from.pop_back();
     if (from.empty()) std::vector<HistoryEntry>{}.swap(from);
@@ -770,7 +770,8 @@ bool SceneStore::transferHistory(bool isUndo) {
     return true;
 }
 
-bool SceneStore::replayHistory(HistoryEntry& entry, bool isUndo) {
+bool SceneStore::replayHistory(HistoryEntry& entry, editor::ReplayOrder steps) {
+    const bool isUndo = steps.undo;
     bool restored = true;
     // Compare before the entry's own parent and lifetime writes. A
     // combined transaction can have several different sets of live rows.
@@ -806,8 +807,8 @@ bool SceneStore::replayHistory(HistoryEntry& entry, bool isUndo) {
     {
         ScopedHistoryReplay replay(historyReplay_);
         std::vector<EntityId> pendingDestroy;
-        for (size_t i = 0; i < entry.ops.size(); ++i) {
-            auto& op = replayOp(entry, i, isUndo);
+        for (size_t i = 0; i < steps.count; ++i) {
+            auto& op = entry.ops[steps.index(i)];
             auto* create = std::get_if<HistoryEntityCreateOp>(&op);
             auto* remove = std::get_if<HistoryEntityDeleteOp>(&op);
             auto* snap = create ? &create->snap : remove ? &remove->snap : nullptr;

@@ -162,9 +162,9 @@ try{
     // Count actual C++ entries and successful CommandService steps. The
     // first counter detects moves outside an Update ticket.
     const counters=async()=>{
-      if(kind==='pwa')return page.evaluate(()=>Array.from({length:48},(_,i)=>window.testGestureCount(i)));
+      if(kind==='pwa')return page.evaluate(()=>Array.from({length:52},(_,i)=>window.testGestureCount(i)));
       const data=await readFile(tracePath,'utf8');
-      return Array.from({length:48},(_,i)=>data.split(String.fromCharCode(48+i)).length-1);
+      return Array.from({length:52},(_,i)=>data.split(String.fromCharCode(48+i)).length-1);
     };
     function parentWrites(label,delta,forward,inverse){
       const observed={forward:delta[25],inverse:delta[26],unowned:delta[27]};
@@ -192,6 +192,13 @@ try{
       (report.selectionWrites??={})[kind]??={};
       report.selectionWrites[kind][label]=observed;
     }
+    function replayOrder(label,delta,expected){
+      const counts=delta.slice(48,52);
+      console.log(kind,label,'portable replay order, Undo, Redo, rollback, unowned',counts);
+      assert.deepEqual(counts,expected);
+      (report.replayOrder??={})[kind]??={};
+      report.replayOrder[kind][label]=counts;
+    }
     const transientStart=trace?await counters():null;
     (report.transientPosition??={})[kind]=await transientPosition((trace?'Trace ':'Hub ')+kind,call);
     const lifetimeStart=trace?await counters():null;
@@ -202,6 +209,7 @@ try{
       console.log(kind,'transient position',writes);
       assert.deepEqual(writes,{changes:1,forward:3,inverse:2,direct:0,batch:1,batchWrites:1,historyWrites:4,unowned:0});
       (report.transientWrites??={})[kind]=writes;
+      replayOrder('transient',delta,[2,2,0,0]);
     }
     (report.lifetime??={})[kind]=await groupLifetime((trace?'Trace ':'Hub ')+kind,call);
     const nestedStart=trace?await counters():null;
@@ -214,6 +222,9 @@ try{
       // Three created rows exchange membership on two Undo/Redo pairs
       // and one private rollback. The position has its own history item.
       selectionWrites('nested',delta,15);
+      // One browser plan spans four journal records. The desktop also
+      // plans each of the four private entries inside the rollback.
+      replayOrder('nested',delta,[2,2,kind==='native'?5:1,0]);
     }
     (report.parentTransaction??={})[kind]=await parentTransaction((trace?'Trace ':'Hub ')+kind,call,call);
     const start=trace?await counters():null;
@@ -276,6 +287,7 @@ try{
       console.log(kind,'API history steps, Undo, Redo, unowned',api);
       assert.deepEqual(api,[30,15,15,0]);
       (report.historySteps??={})[kind]={api};
+      replayOrder('api',precisionStart.map((n,i)=>n-replayStart[i]),[15,15,0,0]);
       parentWrites('replay',precisionStart.map((n,i)=>n-replayStart[i]),17,12);
       groupRows('replay',precisionStart.map((n,i)=>n-replayStart[i]),26,10);
       selectionWrites('replay',precisionStart.map((n,i)=>n-replayStart[i]),24);
@@ -312,6 +324,7 @@ try{
       console.log(kind,'keyboard history steps, Undo, Redo, unowned',keyboard);
       assert.deepEqual(keyboard,[12,7,5,0]);
       report.historySteps[kind].keyboard=keyboard;
+      replayOrder('keyboard',delta,[7,5,0,0]);
       (report.browserSelectionTrace??={})[kind]=selections;
       const observed={unowned:delta[0],moves:delta[1],updates:delta[2],transforms:delta[3],parents:delta[4],positions:delta[6],forward:delta[7],inverse:delta[8]};
       console.log(kind,'input trace',observed);
