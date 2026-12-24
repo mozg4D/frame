@@ -1,4 +1,5 @@
 #include "editor/ungroup.hpp"
+#include "editor/selection.hpp"
 #include "core/math.hpp"
 
 #include <algorithm>
@@ -80,7 +81,13 @@ bool moveRows(std::span<MoveRow> rows, uint32_t target, int32_t zone) {
     if (rows.empty() || rows.size() >= newGroup || zone < -1 || zone > 2 ||
         (zone == 2 ? target != noParent : target >= rows.size())) return false;
     const auto size = static_cast<uint32_t>(rows.size());
+    uint32_t preferred = noParent;
     for (auto& row : rows) {
+        if (row.role == RowRole::Primary) {
+            if (preferred != noParent) return false;
+            preferred = static_cast<uint32_t>(&row - rows.data());
+            row.role = RowRole::Requested;
+        }
         if ((row.parent != noParent && row.parent >= size) ||
             (row.role != RowRole::Still && row.role != RowRole::Requested)) return false;
         row.source = noParent;
@@ -118,18 +125,37 @@ bool moveRows(std::span<MoveRow> rows, uint32_t target, int32_t zone) {
 
     // Stable splice of entire branches, including interleaved descendants.
     bool changed = false;
-    uint32_t next = 0, branch = start;
+    uint32_t next = 0, branch = start, first = noParent;
     for (uint32_t i = 0; i < size; ++i) {
         if (next == start) next += moved;
         const auto dest = moving(i) ? branch++ : next++;
         rows[dest].source = i;
         if (i != dest) changed = true;
-        if (rows[i].role == RowRole::Root && rows[i].parent != parent) {
+        if (rows[i].role != RowRole::Root) continue;
+        if (first == noParent) first = i;
+        if (rows[i].parent != parent) {
             rows[i].parent = parent;
             changed = true;
         }
     }
-    return changed;
+    if (!changed) return false;
+    if (preferred == noParent || rows[preferred].role != RowRole::Root) preferred = first;
+    rows[preferred].role = RowRole::Primary;
+    return true;
+}
+
+bool selectionFocus(SelectionView saved, u32& ordinal) {
+    ordinal = kInvalidU32;
+    if (saved.ordered.empty()) return !saved.primary.isValid();
+    if (!saved.primary.isValid() || saved.ordered.size() >= kInvalidU32) return false;
+    for (u32 i = 0; i < saved.ordered.size(); ++i) {
+        const auto id = saved.ordered[i];
+        if (!id.isValid()) return false;
+        if (id != saved.primary) continue;
+        if (ordinal != kInvalidU32) return false;
+        ordinal = i;
+    }
+    return ordinal != kInvalidU32;
 }
 
 SelectionPlan orderSelection(std::span<SelectionRow> rows, bool toggle) {

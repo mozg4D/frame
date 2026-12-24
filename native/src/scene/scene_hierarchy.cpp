@@ -319,6 +319,14 @@ bool SceneStore::moveBrowserRows(std::span<const EntityId> roots, EntityId targe
         if (!isAlive(id)) return false;
         rows[index[handles_.toDense(id)]].role = RowRole::Requested;
     }
+    // The viewport's cached roots are in dense storage order. Selection
+    // order survives a slot swap and is independent of the clicked row.
+    for (const auto id : selectionOrder()) {
+        auto& row = rows[index[handles_.toDense(id)]];
+        if (row.role != RowRole::Requested) continue;
+        row.role = RowRole::Primary;
+        break;
+    }
     if (!editor::moveRows(rows, zone == 2 ? editor::noParent : index[handles_.toDense(target)], zone)) return false;
     const auto entity = [&](u32 i) {
         return i == editor::noParent ? EntityId::invalid() : entityIds_[slots[i]];
@@ -326,9 +334,12 @@ bool SceneStore::moveBrowserRows(std::span<const EntityId> roots, EntityId targe
     const auto guid = [&](EntityId id) {
         return id.isValid() ? guids_[handles_.toDense(id)] : Guid128{};
     };
-    for (u32 i = 0; i < count(); ++i)
-        if (rows[i].role == RowRole::Root && wouldReparentCreateTargetCycle(entity(i), entity(rows[i].parent)))
+    EntityId focus = EntityId::invalid();
+    for (u32 i = 0; i < count(); ++i) {
+        if (rows[i].role == RowRole::Primary) focus = entity(i);
+        if (rows[i].root() && wouldReparentCreateTargetCycle(entity(i), entity(rows[i].parent)))
             return false;
+    }
 
     // Preserve unrelated keys. If a gap is full, shift successors only
     // until the next free key. Record changes by stable identity for replay.
@@ -350,7 +361,7 @@ bool SceneStore::moveBrowserRows(std::span<const EntityId> roots, EntityId targe
     hist.label = (zone == 0 || zone == 2) ? "Reparent" : "Reorder";
     hist.ops.reserve(roots.size() + 1);
     for (u32 i = 0; i < count(); ++i) {
-        if (rows[i].role != RowRole::Root) continue;
+        if (!rows[i].root()) continue;
         const auto id = entity(i), before = parentOf(id), after = entity(rows[i].parent);
         if (before == after) continue;
         const auto slot = slots[i];
@@ -366,6 +377,10 @@ bool SceneStore::moveBrowserRows(std::span<const EntityId> roots, EntityId targe
     }
     if (last >= nextSiblingOrder_) nextSiblingOrder_ = static_cast<i32>(last + 16);
     writeRowKeys(state, false);
+    if (primarySelected_ != focus && (flags_[handles_.toDense(focus)] & kEntitySelected)) {
+        primarySelected_ = focus;
+        ++selectionRevision_;
+    }
     hist.ops.push_back(std::move(state));
     commitHistory(std::move(hist));
     return true;

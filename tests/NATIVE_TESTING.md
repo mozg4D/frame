@@ -400,6 +400,25 @@ and focus, followed by A. Hold the Browser pointer over a parent and check
 that a window Undo rejects with `BUSY`. Press Ctrl+Z during the same
 gesture. Keep the child and leave the error display unchanged.
 
+Run `multiRowDrop` through both private windows. In the flat B, Gap, A
+order, move B to X = 42.25 mm. Select Gap and Ctrl-click A. Move A before
+B or onto B. Both roots move and Gap becomes primary. Undo restores A as
+primary. Dropping after B in the original order must keep A and the Redo
+branch. Redo must recover Gap. Also select B and A and drop after Gap.
+Check 17 states including exact local and world frames and both depths.
+The private counters must see five moves, three primary writes and nine
+published selection exchanges. The existing single-row input window
+remains independent.
+
+Run `selectionAdmission` in the browser command contract. Change Gap's UI
+handle outside the journal, keeping its stable GUID. Undo and Redo must
+still select Gap. Repeat with the handle intact and a different GUID.
+Require two refusals with `HISTORY_CONFLICT` and no change in the recorded
+poses, links, focus, membership or history charges. Restore the original
+GUID, replay and consume the opposite entry. In the atomic cases place
+a valid X = 42.25 mm operation before the conflict in replay order. The
+position and parent use separate journals. Check both replay directions.
+
 For one ordinary root the position command and the numeric field share the
 same C++ translation and replay calls. Check the edited and unedited axes,
 a separate pivot under a sheared parent, 2^54 to 42.25 mm, Object versus

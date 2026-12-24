@@ -237,11 +237,18 @@ def public_rows(scan, sources, registry):
         locate(sources, WEB, 'FrameWasmCore.orderSelection(', 'globalThis.frameWasm.orderSelection(', 'function selectionInfo()'),
         'Order requested objects by authored row. Keep primary focus independent of that order through API and Browser clicks.',
         'U2.2', 'shared')
+    add('edit.history', 'ordered object selection replay', locate(sources, 'editor/selection.hpp', 'bool writeSelection(') +
+        locate(sources, 'editor/ungroup.cpp', 'bool selectionFocus(') +
+        locate(sources, 'scene/scene_history.cpp', 'editor::selectionFocus(', 'bool SceneStore::exchangeSelection(') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_write_selection_v1(') +
+        locate(sources, WEB, 'function prepareSelectionWrite(', 'function prepareHistoryWrite(', 'ex.frame_wasm_write_selection_v1('),
+        'Resolve saved GUIDs against the target rows before publishing ordered membership and primary focus. Host journals retain the opposite selection.',
+        'U2.2', 'shared')
     add('scene.update', 'portable Browser drop', locate(sources, 'editor/ungroup.cpp', 'bool moveRows(') +
         locate(sources, 'scene/scene_hierarchy.cpp', 'editor::moveRows(') +
         locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'editor::moveRows(') +
         locate(sources, WEB, 'globalThis.frameWasm.moveRows(', 'ex.frame_wasm_move_rows_v1('),
-        'Splice whole branches in authoring order. Hosts preserve world frames, focus and one Undo.',
+        'Splice whole branches in authoring order. A changed move focuses the first selected root. A no-op preserves focus and Redo.',
         'U2.2', 'shared')
     for name in ('scene.group', 'scene.ungroup'):
         add(name, 'portable group frame placement', locate(sources, 'editor/ungroup.cpp', 'bool placeHierarchy(') +

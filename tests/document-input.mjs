@@ -19,10 +19,11 @@ export function browserInput(page){
       await field.fill(cancel?'99':String(value));
       await field.press(cancel?'Escape':'Enter');
     },
-    async drag(from,to){
+    async drag(from,to,zone=0){
+      const [x,y]=await position(to);
       await page.mouse.move(...await position(from));
       await page.mouse.down();
-      await page.mouse.move(...await position(to),{steps:6});
+      await page.mouse.move(x,y+6*zone,{steps:6});
     },
     release:()=>page.mouse.up(),
     key:name=>page.keyboard.press({undo:'Control+z',redo:'Control+y',group:'Alt+g'}[name]),
@@ -143,6 +144,63 @@ export async function documentInput(host,call,input){
   return checks;
 }
 
+// A Ctrl-click makes A primary while the first selected root is a different
+// row. A successful move focuses the first root. A no-op keeps the live
+// primary, including when another drop can still be redone.
+export async function multiRowDrop(host,call,input){
+  const x=42.25,base=[['B',null,x],['Gap'],['A']];
+  let checks=0;
+  for(const zone of [-1,0,1]){
+    await call('scene.new');
+    const obj={};
+    for(const name of ['A','Gap','B'])obj[name]=await call('scene.create',{type:'group',name});
+    const hash=name=>name==null?null:obj[name].hash;
+    const first=zone===1?'B':'Gap',target=zone===1?'Gap':'B',selection=[first,'A'];
+    const moved=zone<0?[base[1],base[2],base[0]]:zone>0?[base[1],base[0],base[2]]:
+      [base[0],['Gap','B',-x,0],['A','B',-x,0]];
+    const check=async(step,rows,primary,undo,redo)=>{
+      const start=performance.now(),label=host+' multi-row '+zone+' '+step;
+      for(;;){
+        const s=await call('scene.inspect'),h=await call('edit.history',{action:'status'});
+        try{
+          assertDocument(host,label,s,rows,selection,hash);
+          assert.equal(s.selection.count,2,label+' count');
+          assert.equal(s.selection.primary,hash(primary),label+' primary');
+          assert.deepEqual([h.undoDepth,h.redoDepth],[undo,redo],label+' history');
+          checks++;
+          break;
+        }catch(e){
+          if(performance.now()-start>3000)throw e;
+          await delay(30);
+        }
+      }
+    };
+    const drop=async z=>{
+      await input.drag(obj.A,obj[target],z);
+      await input.release(obj[target],z);
+    };
+    await call('transform.set',{ids:[hash('B')],coordinates:'world',channel:'position',axis:0,value:x});
+    await input.click(obj[first]);
+    await input.click(obj.A,true);
+    await call('edit.history',{action:'clear'});
+    await check('start',base,'A',0,0);
+    await drop(zone);
+    await check('drop',moved,first,1,0);
+    await input.key('undo');
+    await check('undo',base,'A',0,1);
+    if(zone!==1){
+      await drop(1);
+      await check('unchanged',base,'A',0,1);
+    }
+    await input.key('redo');
+    await check('redo',moved,first,1,0);
+    await input.key('undo');
+    await check('second undo',base,'A',0,1);
+  }
+  console.log('PASS',host,checks,'multi-row Browser focus, order, placement and retained Redo states');
+  return checks;
+}
+
 // Use the actual numeric controls for both writes after setup. A successful
 // Redo must reach 12, and a one-bit edit must block it on either host.
 export async function numericPositionRedo(host,call,input){
@@ -204,6 +262,7 @@ if(isMainModule(import.meta.url)){
     console.log('PWA',gpu);
     const call=(n,a={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[n,a]);
     await documentInput('PWA',call,browserInput(page));
+    await multiRowDrop('PWA',call,browserInput(page));
     await numericPositionRedo('PWA',call,browserInput(page));
   }finally{await session.close();}
 }

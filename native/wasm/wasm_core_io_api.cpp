@@ -1,6 +1,7 @@
 #include "frame_wasm_abi.hpp"
 
 #include "editor/ungroup.hpp"
+#include "editor/selection.hpp"
 #include "editor/parent_edit.hpp"
 #include "editor/inspection.hpp"
 #include <cstddef>
@@ -177,6 +178,20 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_write_parents_v1(void* memory, uint32_t co
         slots[i] = {state.parent, state.local.packedMm()};
     }
     return 1;
+}
+
+// Binary journal = primary GUID then ordered GUIDs. The following scratch
+// slots refer only to the projection for this step. Zero rejects, UINT32_MAX
+// clears the selection, otherwise the result is a one-based primary slot.
+FRAME_WASM_EXPORT uint32_t frame_wasm_write_selection_v1(Guid128* record, uint32_t count, uint32_t capacity) {
+    constexpr uint32_t header = sizeof(Guid128), stride = sizeof(Guid128) + sizeof(uint32_t);
+    if (!record || count > capacity || capacity == UINT32_MAX || reinterpret_cast<uintptr_t>(record) % alignof(Guid128) ||
+        count > (UINT32_MAX - header) / stride || !validInputBytes(record, header + count * stride)) return 0;
+    auto* slots = reinterpret_cast<uint32_t*>(record + count + 1);
+    uint32_t primary;
+    if (!editor::writeSelection({{record + 1, count}, *record}, std::span(slots, count), primary, kInvalidU32,
+                                [&](Guid128, u32 i) { return slots[i] < capacity ? slots[i] : kInvalidU32; })) return 0;
+    return count ? primary + 1 : UINT32_MAX;
 }
 
 // Input is a slot and an order key per row. The count and sorted slots

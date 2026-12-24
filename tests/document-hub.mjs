@@ -13,7 +13,7 @@ import {repoRoot,option,decodeNativeEnvelope} from './native-test-harness.mjs';
 import {documentHierarchy,parentAssignment,absolutePosition,objectSelection,groupInspection,hierarchyReplay,
   hierarchyPrecision,historyReplies,positionRedo,emptySelectionScope,parentTransaction} from './document-hierarchy.mjs';
 import {instrumentShell,documentBrowser} from './ungroup-trace-web.mjs';
-import {documentInput,browserInput,numericPositionRedo} from './document-input.mjs';
+import {documentInput,browserInput,numericPositionRedo,multiRowDrop} from './document-input.mjs';
 
 const trace=process.argv.includes('--trace-input');
 const isolated=process.argv.includes('--isolated');
@@ -125,11 +125,12 @@ try{
   };
   // The test driver verifies the client size and DPI before accepting input.
   const row=({name})=>[1205,{B:41,Gap:58,A:75,Group:41}[name]];
+  const dropPoint=(target,zone)=>{const [x,y]=row(target);return [x,y+6*zone];};
   const winInput={
     click:(object,modifier)=>act(modifier==='shift'?'shift':modifier?'ctrl':'click',...row(object)),
     async number(cancel=false,value=42.25){await act('click',1258,814);await act(cancel?'cancel-number':'number',String(value));},
-    drag:(from,to)=>act('drag',...row(from),...row(to)),
-    release:()=>act('release',...row({name:'B'})),
+    drag:(from,to,zone=0)=>act('drag',...row(from),...dropPoint(to,zone)),
+    release:(to={name:'B'},zone=0)=>act('release',...dropPoint(to,zone)),
     key:name=>act(name),
     async menu(object,name){
       await act('right',...row(object));
@@ -161,9 +162,9 @@ try{
     // Count actual C++ entries and successful CommandService steps. The
     // first counter detects moves outside an Update ticket.
     const counters=async()=>{
-      if(kind==='pwa')return page.evaluate(()=>Array.from({length:28},(_,i)=>window.testGestureCount(i)));
+      if(kind==='pwa')return page.evaluate(()=>Array.from({length:32},(_,i)=>window.testGestureCount(i)));
       const data=await readFile(tracePath,'utf8');
-      return Array.from({length:28},(_,i)=>data.split(String.fromCharCode(48+i)).length-1);
+      return Array.from({length:32},(_,i)=>data.split(String.fromCharCode(48+i)).length-1);
     };
     function parentWrites(label,delta,forward,inverse){
       const observed={forward:delta[25],inverse:delta[26],unowned:delta[27]};
@@ -172,10 +173,26 @@ try{
       (report.parentWrites??={})[kind]??={};
       report.parentWrites[kind][label]=observed;
     }
+    function selectionWrites(label,delta,expected,drops=0){
+      const observed={resolved:delta[28],published:delta[29],unowned:delta[30],drops:delta[31]};
+      console.log(kind,label,'selection replay',observed);
+      assert.equal(observed.unowned,0);
+      assert.equal(observed.published,expected);
+      assert.equal(observed.drops,drops);
+      // Desktop validates the stable primary in ReplayProjection as well
+      // as when resolving handles. The browser consumes prepared records.
+      assert.ok(observed.resolved>=expected);
+      (report.selectionWrites??={})[kind]??={};
+      report.selectionWrites[kind][label]=observed;
+    }
     const atomicStart=trace?await counters():null;
     (report.parentTransaction??={})[kind]=await parentTransaction((trace?'Trace ':'Hub ')+kind,call,call);
     const start=trace?await counters():null;
-    if(trace)parentWrites('atomic',start.map((n,i)=>n-atomicStart[i]),16,12);
+    if(trace){
+      const delta=start.map((n,i)=>n-atomicStart[i]);
+      parentWrites('atomic',delta,16,12);
+      selectionWrites('atomic',delta,20);
+    }
     report.parent[kind]=await parentAssignment((trace?'Trace ':'Hub ')+kind,call);
     const before=trace?await counters():null;
     if(trace){
@@ -220,6 +237,7 @@ try{
       assert.deepEqual(api,[30,15,15,0]);
       (report.historySteps??={})[kind]={api};
       parentWrites('replay',precisionStart.map((n,i)=>n-replayStart[i]),17,12);
+      selectionWrites('replay',precisionStart.map((n,i)=>n-replayStart[i]),24);
     }
     report.precision[kind]=await hierarchyPrecision((trace?'Trace ':'Hub ')+kind,call);
     const inputStart=trace?await counters():null;
@@ -236,6 +254,7 @@ try{
       console.log(kind,'Browser selection trace',selections);
       assert.deepEqual(selections,{selections:20,toggles:7,steps:20,unowned:0});
       parentWrites('input',delta,14,10);
+      selectionWrites('input',delta,10,1);
       const input=delta.slice(20,25);
       console.log(kind,'UI group and ungroup frames, unowned, successful steps',input);
       assert.deepEqual(input,[2,1,0,2,1]);
@@ -249,6 +268,14 @@ try{
       console.log(kind,'input trace',observed);
       assert.deepEqual(observed,{unowned:0,moves:1,updates:1,transforms:1,parents:1,positions:1,forward:2,inverse:1});
       (report.gestures??={})[kind]=observed;
+    }
+    const multiStart=trace?await counters():null;
+    (report.multiDrop??={})[kind]=await multiRowDrop(kind,call,kind==='native'?winInput:browserInput(page));
+    if(trace){
+      const delta=(await counters()).map((n,i)=>n-multiStart[i]);
+      assert.deepEqual([delta[0],delta[1]],[0,5]);
+      parentWrites('multiDrop',delta,4,4);
+      selectionWrites('multiDrop',delta,9,3);
     }
     (report.positionRedo??={})[kind]=await positionRedo((trace?'Trace ':'Hub ')+kind,call);
     (report.replies??={})[kind]=await historyReplies((trace?'Trace ':'Hub ')+kind,call);

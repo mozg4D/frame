@@ -36,6 +36,8 @@ instrument('editor/ungroup.cpp', [
   ['    change = {before, after, packed};', '    trace::onParent();'],
   ['SelectionPlan orderSelection(std::span<SelectionRow> rows, bool toggle) {', '    trace::onSelection(toggle);'],
   ['bool moveRows(std::span<MoveRow> rows, uint32_t target, int32_t zone) {', '    trace::onMove();'],
+  ['    rows[preferred].role = RowRole::Primary;', '    trace::onMoveFocus();'],
+  ['bool selectionFocus(SelectionView saved, u32& ordinal) {', '    trace::onSelectionReplay(false);'],
   ['std::span<uint32_t> output, std::span<HierarchyWrite> writes) {', '    if (op == HierarchyOp::Ungroup) trace::enter();']
 ]);
 if (project === 'FrameNative') {
@@ -60,6 +62,7 @@ if (project === 'FrameNative') {
      '    if (op == HierarchyOp::Ungroup) trace::event(recordUndo && !hist.ops.empty() ? "apply" : "unowned", groups.size(), selected.size());']
   ]);
   instrument('scene/scene_history.cpp', [
+    ['    setSelectionWithPrimary(restored, primary);', '    trace::onSelectionReplay(true);'],
     ['bool SceneStore::undo() {', '    trace::onHistory(false);'],
     ['bool SceneStore::redo() {', '    trace::onHistory(true);'],
     ['    atomic_ = std::move(batch);', '    trace::begin();'],
