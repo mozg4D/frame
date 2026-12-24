@@ -257,7 +257,7 @@ def public_rows(scan, sources, registry):
         locate(sources, 'io/hash_codec.hpp', 'void writeDocumentHeader(', 'void writeOwnerFields(', 'if (fields & WritePivot)') +
         locate(sources, 'io/hash_codec.cpp', 'writeDocumentHeader(writeUnits(', 'writeOwnerFields(fields,') +
         locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_hash_layout_v1(', 'hash::writeDocumentHeader(layout & 1,', 'hash::writeOwnerFields(fields, append)') +
-        locate(sources, WEB, 'ex.frame_wasm_hash_layout_v1(', 'globalThis.frameWasm.hashLayout()', 'of owners[mask]', 'FrameWasmCore.hashLayout().headers['),
+        locate(sources, WEB, 'ex.frame_wasm_hash_layout_v1(', 'globalThis.frameWasm.hashLayout()', 'const columns=owners[mask]', 'FrameWasmCore.hashLayout().headers['),
         'Use one typed sequence per header and owner mask. Bind local payloads in that sequence and stream records in authored order.',
         'U2.3', 'shared')
     add('scene.export', 'HASH display and rescale units',
