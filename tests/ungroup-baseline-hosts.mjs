@@ -12,7 +12,7 @@ import {repoRoot,connectNativeBridge} from './native-test-harness.mjs';
 export const digest = x=>createHash('sha256').update(x).digest('hex');
 export const output = join(repoRoot,'tests/results/unified-core');
 const original = 'f0c7990e0524c66ee19a23dc4753531830f1f9f4';
-const accepted = '234cba7b54094ce70130ca6ad5a14c9a8a6e3cf9';
+const accepted = '64cfae21ccaa88556cd00d84ba9cf19839aa2526';
 function command(bin,args,cwd=repoRoot) {
   const result = spawnSync(bin,args,{cwd,windowsHide:true,encoding:'utf8'});
   assert.equal(result.status,0,result.error?.message || result.stderr);

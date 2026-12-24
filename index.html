@@ -7,7 +7,7 @@
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
 <meta name="frame-wasm" content="sha256-WAtZKwn8y7JLMik2MLdBeSAinesGXpQA/fD6c6f4zmI=">
-<meta name="frame-version" content="2026 24 dec 16:51">
+<meta name="frame-version" content="2026 24 dec 17:16">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -17222,7 +17222,7 @@ function checkpoint(before) {
   }
   if (edits) old.parentEdits = edits;
   if (arguments[1]?.groupEdits) old.groupEdits = arguments[1].groupEdits;
-  if (edits || old.groupEdits || old.preserveCameraFrames?.length || timeline?.restoreFrame || timeline?.restoreTotal)
+  if (edits || arguments[1]?.groupEdits || old.preserveCameraFrames?.length || timeline?.restoreFrame || timeline?.restoreTotal)
     before = FrameHash.snapshot(old);
   undoStack.push(before);
   if (old.parentEdits || old.groupEdits) frameHierarchySnapshots.add(before);
@@ -19114,6 +19114,7 @@ function frameGroupJournal(writes){
     if(parent)records.set(FrameHash.idBytes(parent.nativeHash),32*i+16);
   }
   const edit={create,records};
+  if(create&&writes[0].anchor)edit.anchor=FrameHash.idBytes(writes[0].anchor.nativeHash);
   frameProjectGroups(edit,false);
   return edit;
 }
@@ -63530,24 +63531,52 @@ state.pending = false; }
       if(members.size!==slots.length)selectionConflict();
       return {members,primary:at(write.primary)?.id??null};
     }
+    function groupPlacements(state,projection,groups){
+      const edit=state.groupEdits;
+      if(edit.create){
+        const anchor=edit.anchor&&FrameHash.hex(edit.anchor);
+        if(anchor&&projection.slotOf(anchor)===0xffffffff)parentConflict();
+        return {anchor};
+      }
+      // Each run of displaced rows is placed before its next unchanged
+      // neighbor. Resolve all anchors before moving either history stack.
+      const order=state.groupOrder,before=new Map(),placed=new Set();
+      for(let i=0;i<order.length;i+=32){
+        const owner=FrameHash.hex(order.subarray(i,i+16));
+        const next=FrameHash.hex(order.subarray(i+16,i+32));
+        if(placed.has(owner)||projection.slotOf(owner)===0xffffffff)parentConflict();
+        placed.add(owner);
+        if(!before.has(next))before.set(next,[]);
+        before.get(next).push(owner);
+      }
+      for(const next of before.keys())if(next!==rootGuid&&
+         (groups.has(next)||placed.has(next)||projection.slotOf(next)===0xffffffff))parentConflict();
+      return {before,placed};
+    }
     function prepareHistoryWrite(state,back,links,projection){
       if(state.selectionRecord)projection??=historyRows(nodes);
       const groups=state.groupEdits&&frameProjectGroups(state.groupEdits,back,links,state.nodes);
-      let groupRow;
+      let groupRows,placement;
       if(state.groupOnly){
-        const [[hash,parent]]=groups,row=state.groupRow;
-        if(parent===undefined?!!row:!row||row.type!=='group'||row.nativeHash!==hash)parentConflict();
-        if(row){
-          [groupRow]=FrameAuthorData.restoreNodes([row],[]);
-          if(groupRow.pluginRecords?.$frameRecords)
-            groupRow.pluginRecords=FramePluginRecords.restore(groupRow.pluginRecords);
-          if(groupRow.authorData)FrameAuthorData.reserveNodes([groupRow]);
+        if(state.groupRows){
+          groupRows=FrameAuthorData.restoreNodes(state.groupRows,[]);
+          for(const row of groupRows)if(row.pluginRecords?.$frameRecords)
+            row.pluginRecords=FramePluginRecords.restore(row.pluginRecords);
+          if(groupRows.some(n=>n.authorData))FrameAuthorData.reserveNodes(groupRows);
         }
-        projection.project(hash,row);
+        links??=new Map();
+        let i=0;
+        for(const [hash,parent] of groups){
+          const row=groupRows?.[i++];
+          if(parent===undefined?!!row:!row||row.type!=='group'||row.nativeHash!==hash)parentConflict();
+          projection.project(hash,row);
+          links.set(hash,parent);
+        }
+        placement=groupPlacements(state,projection,groups);
       }
       const selection=prepareSelectionWrite(state,projection);
       const parents=state.parentEdits&&prepareParentWrites(state.parentEdits,back,state.nodes,null,links);
-      return {parents,selection,groups,groupRow};
+      return {parents,selection,groups,groupRows,placement};
     }
     // Validate a whole atomic group before its first step. Carry only changed
     // links across records. A metadata snapshot cannot repair a stale link by
@@ -63619,35 +63648,77 @@ state.pending = false; }
     function parentSnapshot(parentEdits){
       return hierarchySnapshot({parentOnly:true,parentEdits});
     }
-    function groupSnapshot(groupEdits,removed){
+    function groupSnapshot(groupEdits,parentEdits,withRows=false){
       const state={groupOnly:true};
       if(groupEdits)state.groupEdits=groupEdits;
-      if(removed){
-        const hash=removed.nativeHash;
-        const row=state.groupRow={...removed};
-        delete row.parent;
-        const frame=nativeValue(hash,'matrix'),pivot=nativeValue(hash,'pivot');
-        if(frame)row.creationFrame=frame;
-        if(pivot)row.creationPivot=pivot;
+      if(parentEdits)state.parentEdits=parentEdits;
+      if(withRows){
+        const rows=state.groupRows=[],records=groupEdits.records;
+        for(let i=0;i<records.length;i+=32){
+          const hash=FrameHash.hex(records.subarray(i,i+16));
+          const row={...frameNodeByHash(hash)};
+          delete row.parent;
+          const frame=nativeValue(hash,'matrix'),pivot=nativeValue(hash,'pivot');
+          if(frame)row.creationFrame=frame;
+          if(pivot)row.creationPivot=pivot;
+          rows.push(row);
+        }
+      }
+      if(groupEdits&&!groupEdits.create){
+        const moved=new Set(state.groupRows?.map(n=>n.nativeHash));
+        for(let i=0;i<(parentEdits?.length??0);i+=240)
+          moved.add(FrameHash.hex(parentEdits.subarray(i,i+16)));
+        const order=state.groupOrder=new Uint8Array(32*moved.size);
+        let at=order.length,next=rootGuid;
+        for(let i=nodes.length-1;at&&i>=0;i--){
+          const hash=nodes[i].nativeHash;
+          if(!moved.has(hash)){next=hash;continue;}
+          at-=32;
+          order.set(FrameHash.idBytes(hash),at);
+          order.set(FrameHash.idBytes(next),at+16);
+        }
+        if(at)parentConflict();
       }
       return hierarchySnapshot(state);
+    }
+    function publishGroupRows({groups,groupRows,placement}){
+      if(groupRows){
+        for(const row of groupRows){
+          const parent=groups.get(row.nativeHash);
+          row.parent=parent===null?null:frameNodeByHash(parent).id;
+        }
+        if(groupRows.some(n=>n.authorData))FrameAuthorData.reserveNodes(groupRows)();
+      }
+      if(!placement.before){
+        const slot=hash=>frameLookupNode(frameNodeByHash(hash).id,'slot');
+        if(groupRows)nodes.splice(placement.anchor?slot(placement.anchor):0,0,groupRows[0]);
+        else nodes.splice(slot(groups.keys().next().value),1);
+        return;
+      }
+      const {before,placed}=placement;
+      const owners=new Map(groupRows?.map(n=>[n.nativeHash,n]));
+      for(const n of nodes)if(placed.has(n.nativeHash))owners.set(n.nativeHash,n);
+      const next=[];
+      function insert(anchor){
+        const run=before.get(anchor);
+        if(run)for(const hash of run)next.push(owners.get(hash));
+      }
+      for(const n of nodes){
+        const hash=n.nativeHash;
+        if(placed.has(hash)||groups.has(hash))continue;
+        insert(hash);
+        next.push(n);
+      }
+      insert(rootGuid);
+      nodes=next;
     }
     function exchangeHierarchyEdit(state,writes){
       let reverse;
       frameUITransaction++;
       try{
         if(state.groupOnly){
-          const [[hash,parent]]=writes.groups;
-          const removed=parent===undefined?frameNodeByHash(hash):null;
-          reverse=groupSnapshot(state.groupEdits,removed);
-          if(removed){
-            nodes.splice(frameLookupNode(removed.id,'slot'),1);
-          }else{
-            const row=writes.groupRow;
-            row.parent=parent===null?null:frameNodeByHash(parent).id;
-            if(row.authorData)FrameAuthorData.reserveNodes([row])();
-            nodes.unshift(row);
-          }
+          reverse=groupSnapshot(state.groupEdits,state.parentEdits,!state.groupRows);
+          publishGroupRows(writes);
         }else reverse=parentSnapshot(state.parentEdits);
         if(writes.parents)publishParentWrites(writes.parents);
         selected=writes.selection.members;
@@ -63665,16 +63736,18 @@ state.pending = false; }
     }
     function commitParentChanges(changes,action,compact=false,pending,groupEdits){
       const moved=changes.filter(c=>c.changed);
-      if(!moved.length){
+      if(!moved.length&&(!compact||!groupEdits)){
         if(!compact)commit(action,true,{groupEdits});
         return;
       }
-      const parentEdits=parentJournal(moved),writes=prepareParentWrites(parentEdits,false,null,pending);
-      const before=compact?parentSnapshot(parentEdits):snapshot();
+      const parentEdits=moved.length?parentJournal(moved):undefined;
+      const writes=parentEdits&&prepareParentWrites(parentEdits,false,null,pending);
+      const before=!compact?snapshot():groupEdits?
+        groupSnapshot(groupEdits,parentEdits,!groupEdits.create):parentSnapshot(parentEdits);
       frameUITransaction++;
       try{
         action();
-        publishParentWrites(writes);
+        if(writes)publishParentWrites(writes);
         checkpoint(before,compact?undefined:{parentEdits,groupEdits});
         render();
       }catch(error){
@@ -63691,7 +63764,12 @@ state.pending = false; }
       for(const {node:owner,parent,anchor,local} of writes)if(owner&&owner!==anchor)
         changes.push({changed:true,owner,before:node(owner.parent),after:parent===undefined?group:parent,local});
       let result;
-      commitParentChanges(changes,()=>{result=applyHierarchy(writes);},false,group?.nativeHash,groupEdits);
+      // Material retirement, animation and non-object tools keep their
+      // full UI history until those owners have their own replay records.
+      const compact=elementMode==='object'&&!frameBatchDepth&&
+        writes.every(({node:n})=>!n||n.type==='group'&&!n.tags.length&&!n.librarySlots?.length&&
+          !n.fileSource&&!frameChannels.has(n.nativeHash))&&(groupEdits.create||nodes.every(n=>n.nativeHash));
+      commitParentChanges(changes,()=>{result=applyHierarchy(writes);},compact,group?.nativeHash,groupEdits);
       return result;
     }
     function commitBrowserMove(roots,action){
