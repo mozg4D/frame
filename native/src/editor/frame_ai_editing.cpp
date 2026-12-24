@@ -1174,7 +1174,12 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             Vec3d stretchAxis{1.0, 0.0, 0.0};
             f64 stretchRatio = 1.0;
 
-            if (ch == "position") {
+            const bool position = ch == "position" && !editPivot && roots.size() == 1 &&
+                                  scene.kinds()[leadSl] != EntityKind::Camera;
+            if (position) {
+                if (!scene.setObjectPosition(lead, static_cast<u32>(axis), val / 1000., !worldSpace, true))
+                    return {false, "Invalid position or parent frame", {}, "INVALID_ARGUMENT"};
+            } else if (ch == "position") {
                 Vec3d reqPos = curPosMm;
                 if (axis == 0) reqPos.x = val; else if (axis == 1) reqPos.y = val; else reqPos.z = val;
                 const Vec3d dPosM = ref.transformVector((reqPos - curPosMm) * 0.001);
@@ -1215,7 +1220,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             }
 
             TransformDeltaEntry entry{};
-            for (EntityId id : roots) {
+            if (!position) for (EntityId id : roots) {
                 const u32 sl = scene.toDense(id);
                 const Mat4d before = scene.localTransforms()[sl];
                 const Mat4d beforePiv = scene.localPivots()[sl];
@@ -1247,7 +1252,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             const Vec3d outRot = Mat4d::extractEulerXYZ(afterRel) * (180.0 / kPiD);
             const Vec3d outSz  = measureSizeMm(makeBasis());
             std::ostringstream oss;
-            oss.precision(12);
+            oss.precision(std::numeric_limits<f64>::max_digits10);
             oss << "{\"position\":[" << outPos.x << "," << outPos.y << "," << outPos.z << "]"
                 << ",\"rotation\":[" << outRot.x << "," << outRot.y << "," << outRot.z << "]"
                 << ",\"size\":[" << outSz.x << "," << outSz.y << "," << outSz.z << "]}";

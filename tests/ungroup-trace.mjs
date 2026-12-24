@@ -173,7 +173,8 @@ assert.ok(symbols.includes(symbol+'('),'Expected planner or its inlined sort hel
 const exportsOf = bytes=>WebAssembly.Module.exports(new WebAssembly.Module(bytes)).map(e=>e.name);
 const exports = exportsOf(wasm);
 for (const name of ['frame_wasm_edit_hierarchy_v1','frame_wasm_move_rows_v1',
-  'frame_wasm_order_selection_v1','frame_wasm_change_parent_v1','frame_test_gesture_count','frame_test_ungroup_entries']) {
+  'frame_wasm_order_selection_v1','frame_wasm_change_parent_v1',
+  'frame_wasm_position_v1','frame_wasm_replay_position_v1','frame_test_gesture_count','frame_test_ungroup_entries']) {
   assert.ok(exports.includes(name) && symbols.includes(':'+name));
 }
 assert.deepEqual(exports.filter(e=>!['frame_test_ungroup_entries','frame_test_gesture_count'].includes(e)).sort(),exportsOf(production).sort());

@@ -185,3 +185,82 @@ export async function parentAssignment(host,call,raw) {
   console.log('PASS',host,checks,'parent assignment states, ordered selection, stable row, precision and history');
   return checks;
 }
+
+// A position edit moves a stable owner and leaves the current selection
+// alone on replay. The independent parent edit above swaps its selection.
+export async function absolutePosition(host,call,raw) {
+  const x=42.25,far=2**54,ids=new Map();
+  const hash=name=>name==null?null:ids.get(name);
+  const create=async(name,parent)=>{
+    const row=await call('scene.create',{type:'group',name,...parent&&{parent:hash(parent)}});
+    assert.match(row.hash,/^[0-9a-f]{32}$/);
+    ids.set(name,row.hash);
+  };
+  const select=name=>call('scene.select',{ids:[hash(name)]});
+  const set=async(name,value,coordinates='world')=>{
+    const r=await call('transform.set',{...name&&{ids:[hash(name)]},channel:'position',axis:0,value,coordinates});
+    assert.deepEqual(r.position,[value,0,0],host+' returned X '+value);
+  };
+  let count=0;
+  const check=async(label,rows,selected)=>{
+    assertDocument(host,label,await call('scene.inspect'),rows,[selected],hash);
+    count++;
+  };
+  const cycle=async(label,from,to,live)=>{
+    await call('edit.history',{action:'undo'});
+    await check('undo '+label,from,live);
+    await call('edit.history',{action:'redo'});
+    await check('redo '+label,to,live);
+  };
+  await call('scene.new');
+  for(const name of ['A','Gap','B'])await create(name);
+  const roots=value=>[['B',null,value],['Gap'],['A']];
+  const base=roots(0),placed=roots(x);
+  await select('A');
+  await check('prior selection',base,'A');
+  await set('B',x);
+  await check('explicit X',placed,'B');
+  await select('Gap');
+  await call('edit.history',{action:'undo'});
+  await check('unrelated selection survives Undo',base,'Gap');
+  await set(null,0);
+  await call('edit.history',{action:'redo'});
+  await check('no-op keeps Redo',placed,'Gap');
+  await set('B',x);
+  await cycle('repeat X',base,placed,'B');
+  await set('B',far);
+  await check('far position',roots(far),'B');
+  await set('B',x);
+  await check('absolute X from distant position',placed,'B');
+  await select('Gap');
+  await cycle('recover far position',roots(far),placed,'Gap');
+
+  await create('Child','B');
+  const opened=[['Child','B',0,x],...placed],world=[['Child','B',x,2*x],...placed];
+  await set('Child',2*x);
+  await check('world under B',world,'Child');
+  await select('A');
+  await cycle('world under B',opened,world,'A');
+  const local=[['Child','B',-x,0],...placed];
+  await set('Child',-x,'object');
+  await check('object relative to B',local,'Child');
+  await cycle('object relative to B',world,local,'Child');
+  await select('A');
+  await set(null,x);
+  const moved=[...local.slice(0,-1),['A',null,x]];
+  await check('implicit X',moved,'A');
+  await select('B');
+  await cycle('implicit X',local,moved,'B');
+  if(raw){
+    const rollback=await raw('api.batch',{atomic:true,commands:[
+      {name:'transform.set',args:{ids:[hash('A')],channel:'position',axis:0,value:-x,coordinates:'world'}},
+      {name:'scene.ungroup',args:{ids:['f'.repeat(32)]}}
+    ]});
+    assert.equal(rollback.failedIndex,1,JSON.stringify(rollback));
+    assert.equal(rollback.rolledBack,true);
+    assert.equal(rollback.completed,0);
+    assertDocument(host,'rollback position',await call('scene.inspect'),moved,['B'],hash);
+  }
+  console.log('PASS',host,count,'absolute position states, live selection, distant origin and replay');
+  return count;
+}

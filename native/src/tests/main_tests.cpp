@@ -17211,6 +17211,44 @@ static void testWave5Dx12AssetGcAndDeadBlasPruning(JobSystem& jobs,
 
 static void testPortableUngroup(JobSystem& jobs) {
     using namespace editor;
+    {
+        Mat4d local = Mat4d::translation({0x1p54, -11., 7.});
+        local.m[0] = -2.;
+        local.m[4] = .5;
+        PositionChange edit{};
+        CHECK(placePosition(local, Mat4d::identity(), {}, 0, 42.25, false, edit) == PositionResult::Changed &&
+              writePosition(local, edit, false) && local.m[12] == 42.25 && local.m[13] == -11. &&
+              local.m[0] == -2. && local.m[4] == .5, "Absolute position preserves tiny edits and the linear frame");
+        CHECK(writePosition(local, edit, true) && local.m[12] == 0x1p54 &&
+              writePosition(local, edit, false) && local.m[12] == 42.25, "Replay both position endpoints exactly");
+        CHECK(placePosition(local, Mat4d::identity(), {}, 0, 42.25, false, edit) == PositionResult::Unchanged,
+              "Unchanged coordinates do not create history");
+        const auto far = Mat4d::translation({0x1p54, 0., 0.});
+        CHECK(placePosition(local, far, {1., .5, 0.}, 0, 5.25, true, edit) == PositionResult::Changed &&
+              edit.after.x == 7., "Object position ignores a distant parent origin and includes the local pivot");
+        Mat4d parent{};
+        parent.m[0] = 0.; parent.m[1] = 2.; parent.m[4] = -1.; parent.m[5] = .5;
+        CHECK(placePosition(local, parent, {}, 0, 15., false, edit) == PositionResult::Changed &&
+              writePosition(local, edit, false) && local.m[12] == 43.25 && local.m[13] == -15. &&
+              parent.transformPoint(local.translationVec()).y == 79., "Sheared parent preserves unedited world axes");
+        parent.m[1] = 0.;
+        CHECK(placePosition(local, parent, {}, 1, 2., false, edit) == PositionResult::Invalid &&
+              placePosition(local, far, {}, 3, 2., true, edit) == PositionResult::Invalid &&
+              placePosition(local, far, {}, 0, std::numeric_limits<double>::infinity(), true, edit) == PositionResult::Invalid,
+              "Reject singular parents, bad axes and non-finite requests");
+        SceneStore doc;
+        const auto owner = doc.createGroup({}, "Position");
+        const auto other = doc.createGroup({}, "Other");
+        const auto depth = doc.undoDepth();
+        doc.selectSingle(owner);
+        CHECK(doc.setObjectPosition(owner, 0, 42.25, false, true) && doc.undoDepth() == depth + 1 &&
+              doc.setObjectPosition(owner, 0, 42.25, false, true) && doc.undoDepth() == depth + 1,
+              "One position entry for a repeated edit");
+        doc.selectSingle(other);
+        CHECK(doc.undo() && doc.selectedEntity() == other && doc.localTransforms()[doc.toDense(owner)].m[12] == 0. &&
+              doc.setObjectPosition(owner, 0, 0., false, true) && doc.redo() && doc.selectedEntity() == other &&
+              doc.localTransforms()[doc.toDense(owner)].m[12] == 42.25, "No-op preserves Redo and unrelated selection");
+    }
     std::vector<HierarchyRow> rows = {
         {1, -1, HierarchyRole::Group}, {noParent, 4, HierarchyRole::Group},
         {3, 0, HierarchyRole::Group}, {noParent, -2, HierarchyRole::Context}

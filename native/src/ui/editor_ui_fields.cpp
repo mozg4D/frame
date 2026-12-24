@@ -852,9 +852,18 @@ void EditorUi::applyCoordField(SceneStore& scene,
     SelectionCoordContext ctx{};
     if (!buildSelectionCoordContext(scene, space, meshes, compSel, ctx)) return;
 
+    const bool hasCompEdit = (!pivotEdit && ctx.rootsSpan().size() == 1 && compSel &&
+                              (!compSel->vertices.empty() || !compSel->edges.empty() || !compSel->faces.empty()));
+    const f64 unitScale = displayUnitScale(displayUnit_);
+    if (fieldId >= kPosX && fieldId <= kPosZ && !pivotEdit && !hasCompEdit && !ctx.symActive &&
+        ctx.rootsSpan().size() == 1 && scene.kinds()[scene.toDense(ctx.rootsSpan().front())] != EntityKind::Camera) {
+        scene.setObjectPosition(ctx.rootsSpan().front(), fieldId - kPosX, newValue / unitScale,
+                                space != editor::CoordSpace::World, recordUndo);
+        return;
+    }
     const Mat4d relative = Mat4d::mulAffine(Mat4d::inverseAffine(ctx.refFrame), ctx.selFrame);
     const Vec3d pivotW   = ctx.selFrame.translationVec();
-    const f64 invUnit    = 1.0 / displayUnitScale(displayUnit_);
+    const f64 invUnit    = 1.0 / unitScale;
 
     Mat4d worldDelta = Mat4d::identity();
     bool useStretch = false;
@@ -920,8 +929,6 @@ void EditorUi::applyCoordField(SceneStore& scene,
     const Vec3d effectiveStretchPivot = ctx.symActive ? ctx.symOccToSource.transformPoint(pivotW) : pivotW;
     const Vec3d effectiveStretchAxis  = ctx.symActive ? normalize(ctx.symOccToSource.transformVector(stretchAxis)) : stretchAxis;
 
-    const bool hasCompEdit = (!pivotEdit && ctx.rootsSpan().size() == 1 && compSel &&
-                              (!compSel->vertices.empty() || !compSel->edges.empty() || !compSel->faces.empty()));
     if (hasCompEdit) {
         hasPendingCompCoordDelta_ = true;
         pendingCompDelta_         = effectiveDelta;
@@ -1497,7 +1504,9 @@ EditorUi::NumericFieldSpec EditorUi::numericFieldSpec(u32 fid, const SceneStore&
     NumericFieldSpec spec{};
     const f64 us = std::max(unitScale, 1e-6);
     if (fid >= kPosX && fid <= kPosZ) {
-        spec.minVal = -1e7 * us; spec.maxVal = 1e7 * us; spec.minStep = 1e-6; spec.prec = 4;
+        spec.minVal = std::numeric_limits<f64>::lowest();
+        spec.maxVal = std::numeric_limits<f64>::max();
+        spec.minStep = 1e-6; spec.prec = 4;
         return spec;
     }
     if (fid >= kRotX && fid <= kRotZ) {

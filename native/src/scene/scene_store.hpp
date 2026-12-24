@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/job_system.hpp"
+#include "editor/position.hpp"
 #include "scene/cloner.hpp"
 #include "core/math.hpp"
 #include "core/slot_map.hpp"
@@ -442,6 +443,11 @@ struct HistoryEntityDeleteOp {
     std::vector<Mat4d>   detachedChildLocals;
 };
 
+struct HistoryPositionOp {
+    Guid128 owner;
+    editor::PositionChange change;
+};
+
 struct HistoryReparentOp {
     Guid128 entityGuid{};
     Guid128 beforeParentGuid{};
@@ -573,6 +579,7 @@ using HistoryOp = std::variant<
     HistoryEntityDeleteOp,
     HistoryBatchDeleteOp,
     HistoryReparentOp,
+    HistoryPositionOp,
     HistoryEntityMetaOp,
     HistoryMaterialOp,
     HistoryCustomOp>;
@@ -1060,6 +1067,7 @@ public:
     u64  historyEvictionRevision() const { return historyEvictionRevision_; }
 
     // Unified Chronological Undo/Redo (256 MiB RAM cap)
+    bool setObjectPosition(EntityId id, u32 axis, f64 value, bool objectSpace, bool recordUndo);
     void commitTransformDelta(TransformDeltaEntry&& entry);
     void commitHistory(HistoryEntry&& entry);
     void coalesceUndoEntriesSince(u32 startDepth, std::string label);

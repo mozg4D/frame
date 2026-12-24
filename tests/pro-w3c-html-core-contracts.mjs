@@ -617,7 +617,7 @@ function affineChecks() {
       line('    function objectDescendants(') + line('    function selectedRoots(') +
       take('function frameSelectionRoots(', 'function treeOrder(') +
       take('    function objectPivot(', '    function selectionFrame(') +
-      take('    function applyObjectDelta(', '    function poseRay(') +
+      take('    function freezeObjectFrames(', '    function poseRay(') +
       '\nfunction syncPoseWorld(){poseWorlds.clear();poseEpoch++;}' +
       '\nfunction releaseRedo(){metaRedo=[];}', env);
     const add = (hash, type = 'mesh', parent = null, matrix = null, bounds = null) => {
