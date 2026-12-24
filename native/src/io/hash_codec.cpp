@@ -1117,10 +1117,14 @@ u8 nativeShadingToWebIndex(u8 nativeIdx) {
     return kMap[std::min<u8>(nativeIdx, 8u)];
 }
 
+} // namespace
+
 u8 webShadingIndexToNative(u8 webIdx) {
     static constexpr u8 kMap[9] = {0u, 3u, 1u, 4u, 2u, 5u, 6u, 7u, 8u};
     return kMap[std::min<u8>(webIdx, 8u)];
 }
+
+namespace {
 
 // Parse FrameAuthorData envelope (supports BOTH canonical web array-of-records + retired AND legacy native object-map!)
 void importAuthorDataEnvelope(const FrameValue& adVal, Guid128 ownerGuid, SceneStore& scene) {
@@ -3542,6 +3546,35 @@ FrameValue physicsConfig(const SceneStore& scene, EntityId owner, const SplinePh
     return ph;
 }
 
+CameraRecord cameraRecord(const SceneStore& scene, const ViewportCamera* perspective, f64 sceneToMmScale) {
+    CameraRecord record;
+    record.customShading =
+        scene.savedViewShading(0u) != 2u || scene.savedViewShading(1u) != 4u ||
+        scene.savedViewShading(2u) != 4u || scene.savedViewShading(3u) != 4u;
+    const bool hasCustomViews = record.customShading || scene.savedActiveViewIndex() != 0u || !scene.savedSingleView();
+    const auto& saved = scene.savedHashCamera();
+    if (perspective && perspective->isOrtho()) perspective = nullptr;
+    if (!perspective && saved.empty() && !hasCustomViews) return record;
+
+    // Only pane zero supplies the live optical pose. Keep the authored
+    // orthographic coordinates when a separate pane is active.
+    auto& data = record.data;
+    if (perspective) {
+        data = perspective->toWebHashCameraArray(sceneToMmScale);
+        if (saved.size() >= 23u) std::copy_n(saved.begin() + 12, 9, data.begin() + 12);
+    } else {
+        if (saved.size() < 23u && (hasCustomViews || saved.size() != 12u))
+            data = ViewportCamera{}.toWebHashCameraArray(sceneToMmScale);
+        if (saved.size() >= 12u) std::copy_n(saved.begin(), saved.size() >= 23u ? 21 : 12, data.begin());
+    }
+    record.count = record.customShading || saved.size() == 27u ? 27u :
+                   hasCustomViews || saved.size() >= 23u ? 23u : 12u;
+    data[21] = scene.savedActiveViewIndex();
+    data[22] = scene.savedSingleView() ? 1.0 : 0.0;
+    for (u8 i = 0; i < 4; ++i) data[23 + i] = nativeShadingToWebIndex(scene.savedViewShading(i));
+    return record;
+}
+
 bool exportSceneToHash(const SceneStore& scene,
                        std::span<const CanonicalMesh> meshes,
                        std::vector<u8>& outBytes,
@@ -3628,39 +3661,8 @@ bool exportSceneToHash(const SceneStore& scene,
         const u8 units[]{scene.savedDisplayUnit(), scene.savedRescaleUnit()};
         emit(K::units, RecordType::Bytes, units);
     }
-    const bool hasCustomShading =
-        scene.savedViewShading(0u) != 2u || scene.savedViewShading(1u) != 4u ||
-        scene.savedViewShading(2u) != 4u || scene.savedViewShading(3u) != 4u;
-    const bool hasCustomViews = hasCustomShading || scene.savedActiveViewIndex() != 0u || !scene.savedSingleView();
-    if (perspectiveCamera) {
-        const u8 webShade = nativeShadingToWebIndex(scene.savedViewShading(0u));
-        auto camArr = perspectiveCamera->toWebHashCameraArray(sceneToMmScale, webShade, scene.savedActiveViewIndex(), scene.savedSingleView());
-        const auto& retained = scene.savedHashCamera();
-        // A single supplied camera can update only the perspective pose.
-        if (retained.size() >= 23u) std::copy(retained.begin() + 12, retained.begin() + 21, camArr.begin() + 12);
-        for (u8 vi = 0u; vi < 4u; ++vi) camArr[23u + vi] = nativeShadingToWebIndex(scene.savedViewShading(vi));
-        addF64(K::camera, camArr);
-    } else if (scene.savedHashCamera().size() == 12u && !hasCustomViews) {
-        addF64(K::camera, scene.savedHashCamera());
-    } else if (!scene.savedHashCamera().empty() || hasCustomViews) {
-        // Only extend a compact record when the new layout or shading
-        // needs the extra fields. Keep every authored camera coordinate.
-        auto camera = scene.savedHashCamera();
-        if (camera.size() < 23u) {
-            ViewportCamera defCam{ViewKind::Perspective};
-            const auto defArr = defCam.toWebHashCameraArray(sceneToMmScale, nativeShadingToWebIndex(scene.savedViewShading(0u)),
-                                                            scene.savedActiveViewIndex(), scene.savedSingleView());
-            if (camera.size() == 12u) camera.insert(camera.end(), defArr.begin() + 12, defArr.begin() + 23);
-            else camera.assign(defArr.begin(), defArr.end());
-        }
-        camera[21] = scene.savedActiveViewIndex();
-        camera[22] = scene.savedSingleView() ? 1.0 : 0.0;
-        if (hasCustomShading && camera.size() < 27u) camera.resize(27u);
-        if (camera.size() >= 27u) {
-            for (u8 vi = 0u; vi < 4u; ++vi) camera[23u + vi] = nativeShadingToWebIndex(scene.savedViewShading(vi));
-        }
-        addF64(K::camera, camera);
-    }
+    const auto viewport = cameraRecord(scene, perspectiveCamera, sceneToMmScale);
+    if (viewport.count) addF64(K::camera, viewport.values());
 
     // Export Scene Documentation, Shading Mode (9 modes), Fields, Programs, Root AuthorData, Timeline & Animation tracks
     const AuthorEnvelope* rootAd = scene.authorData().find(K::zero);
@@ -3669,7 +3671,7 @@ bool exportSceneToHash(const SceneStore& scene,
     const bool hasDoc      = !normalizedDoc.empty();
     const bool hasFields   = !scene.fields().all().empty();
     const bool hasPrograms = !scene.programs().all().empty();
-    const bool hasShading  = hasCustomShading && scene.savedShadingMode() != 2u;
+    const bool hasShading  = viewport.customShading && scene.savedShadingMode() != 2u;
     const auto& tlGlobal   = scene.animation().timeline();
     const TimelineState tlDefault{};
     const bool hasTimelineMeta = (tlGlobal.fps != tlDefault.fps ||

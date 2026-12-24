@@ -71,6 +71,19 @@ static std::optional<Guid128> readHashId(const u8* data) {
     return Guid128::fromHex(id);
 }
 
+FRAME_WASM_EXPORT uint32_t frame_wasm_valid_camera_v1(const uint8_t* data, uint32_t bytes) {
+    std::array<f64, 27> values;
+    if (!data || bytes > sizeof(values) || bytes % sizeof(f64) || !validInputBytes(data, bytes)) return 0;
+    std::memcpy(values.data(), data, bytes);
+    return validCameraRecord({values.data(), bytes / sizeof(f64)});
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_empty_perspective_v1(uint8_t* out, uint32_t bytes) {
+    if (!out || bytes != sizeof(kEmptyPerspective) || !validInputBytes(out, bytes)) return 0;
+    std::memcpy(out, kEmptyPerspective.data(), bytes);
+    return bytes;
+}
+
 FRAME_WASM_EXPORT uint32_t frame_wasm_hash_write_units_v1(uint32_t display, uint32_t rescale) {
     return hash::writeUnits(display, rescale);
 }

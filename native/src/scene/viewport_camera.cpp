@@ -2,12 +2,18 @@
 
 #include <algorithm>
 #include <cmath>
-#include <limits>
+
 
 namespace frame {
 
 ViewportCamera::ViewportCamera(ViewKind kind) : viewKind_(kind) {
     recomputePose();
+}
+
+void ViewportCamera::resetEmptyPerspective() {
+    viewKind_ = ViewKind::Perspective;
+    resetSurfaceMemory();
+    fromHashCameraArray(kEmptyPerspective);
 }
 
 void ViewportCamera::setViewKind(ViewKind kind) {
@@ -324,7 +330,8 @@ CameraPoseSnapshot ViewportCamera::capturePose() const {
         roll_,
         distance_,
         orthoHalfHeight_,
-        rememberedDepth_
+        rememberedDepth_,
+        perspective_
     };
 }
 
@@ -338,6 +345,11 @@ void ViewportCamera::restorePose(const CameraPoseSnapshot& snap) {
     orthoHalfHeight_ = std::max(snap.orthoHalfHeight, 1e-4);
     rememberedDepth_ = std::max(snap.rememberedDepth, 1e-4);
     recomputePose();
+    if (snap.perspective.mmToSceneScale > 0.0) {
+        perspective_ = snap.perspective;
+        const auto& v = perspective_.values;
+        positionWorld_ = Vec3d{v[8], v[9], v[10]} * perspective_.mmToSceneScale;
+    }
 }
 
 std::array<f64, 8> ViewportCamera::toHashCameraArray(f64 sceneToMmScale) const {
@@ -368,7 +380,7 @@ std::array<f64, 27> ViewportCamera::toWebHashCameraArray(f64 sceneToMmScale,
     f64 webYaw = std::fmod(yaw_ + kPiD, 2.0 * kPiD);
     if (webYaw > kPiD)  webYaw -= 2.0 * kPiD;
     if (webYaw < -kPiD) webYaw += 2.0 * kPiD;
-    return {
+    std::array<f64, 27> out{
         webYaw,
         pitch_,
         1.0,
@@ -391,88 +403,66 @@ std::array<f64, 27> ViewportCamera::toWebHashCameraArray(f64 sceneToMmScale,
         4.0, // isoparms
         4.0  // isoparms
     };
+    if (perspective_.mmToSceneScale > 0.0) {
+        std::copy(perspective_.values.begin(), perspective_.values.end(), out.begin());
+        const f64 factor = perspective_.mmToSceneScale * sceneToMmScale;
+        if (factor != 1.0) for (size_t i = 3; i < 12; ++i) out[i] *= factor;
+    }
+    return out;
 }
 
 bool ViewportCamera::fromHashCameraArray(std::span<const f64> vals,
                                          f64 mmToSceneScale,
                                          u8* outWebShading0,
                                          u8* outActiveView,
-                                         bool* outSingleView) {
+                                         bool* outSingleView,
+                                         bool fileDefaults) {
     if (vals.size() < 6) return false;
     for (f64 v : vals) {
         if (!std::isfinite(v)) return false;
     }
 
-    // Canonical web index.html format: 12, 23, or 27 Float64s!
     if (vals.size() == 12 || vals.size() == 23 || vals.size() == 27) {
+        if (!(mmToSceneScale > 0.0 && std::isfinite(mmToSceneScale)) || !validCameraRecord(vals))
+            return false;
         const Vec3d pivot{vals[5] * mmToSceneScale, vals[6] * mmToSceneScale, vals[7] * mmToSceneScale};
         const Vec3d eye{vals[8] * mmToSceneScale, vals[9] * mmToSceneScale, vals[10] * mmToSceneScale};
-        const Vec3d off = eye - pivot;
-        const f64 dist  = length(off);
-        if (dist > 1e-6) {
-            // Eye/pivot retain the actual orbit placement; the stored angles
-            // choose its authored hemisphere. Principal asin/atan2 alone loses
-            // the up/right direction after crossing a pole. At a pole the eye
-            // contains no reliable horizontal heading, so retain authored yaw.
-            const f64 yawHint = vals[0] + kPiD;
-            const f64 pitchHint = vals[1];
-            Vec3d hintRight{}, hintUp{}, hintForward{};
-            computePerspBasisFloat64(yawHint, pitchHint, 0.0, hintRight, hintUp, hintForward);
-            const Vec3d residual = off + hintForward * dist;
-            const f64 coordinateScale = std::max({dist,
-                std::abs(eye.x), std::abs(eye.y), std::abs(eye.z),
-                std::abs(pivot.x), std::abs(pivot.y), std::abs(pivot.z)});
-            const f64 roundoff = coordinateScale * (8.0 * std::numeric_limits<f64>::epsilon());
-            const bool retainAngles = std::max({std::abs(residual.x), std::abs(residual.y), std::abs(residual.z)}) <= roundoff;
-            const f64 hemisphere = std::cos(pitchHint) < 0.0 ? -1.0 : 1.0;
-            const f64 horizontal = std::hypot(off.x, off.z);
-            const f64 yawBase = horizontal > roundoff
-                                    ? std::atan2(hemisphere * off.x, hemisphere * off.z)
-                                    : yawHint;
-            const f64 pitchBase = std::atan2(off.y, hemisphere * horizontal);
-            // Near a pole even a representable horizontal offset can lose many
-            // heading bits in eye - pivot. Consistent authored angles are exact
-            // orientation metadata and need no inversion of those coordinates.
-            const f64 yaw = retainAngles ? yawHint : yawHint + std::remainder(yawBase - yawHint, 2.0 * kPiD);
-            const f64 pitch = retainAngles ? pitchHint : pitchHint + std::remainder(pitchBase - pitchHint, 2.0 * kPiD);
-            setTargetAndAngles(pivot, yaw, pitch, dist);
+        const f64 yaw = vals[0] + kPiD;
+        const f64 pitch = vals[1];
+        // Older stock files carried a normalized, unframed placeholder.
+        // Keep the layout but let callers frame geometry in this case.
+        const bool unframed = fileDefaults && length(pivot) <= 1e-9 && length(eye) <= 1e-9 &&
+            std::abs(vals[3]) <= 1e-9 && std::abs(vals[4]) <= 1e-9 &&
+            std::abs(vals[11] - 3.2) <= 1e-6;
+        if (unframed) {
+            yaw_ = yaw;
+            pitch_ = pitch;
+            recomputePose();
         } else {
-            // Detect legacy unframed normalized default camera [yaw, pitch, 1, 0,0, 0,0,0, 0,0,0, 3.2]
-            // (used in stock human-*.hash and release-1000-10m.hash before world-mm eye serialization).
-            // Retain its view layout/shading metadata, but return false so callers auto-frame scene bounds
-            // instead of placing the camera 3.2 mm from the world origin.
-            const bool isUnframedPlaceholder =
-                length(pivot) <= 1e-9 && length(eye) <= 1e-9 &&
-                std::abs(vals[3]) <= 1e-9 && std::abs(vals[4]) <= 1e-9 &&
-                std::abs(vals[11] - 3.2) <= 1e-6;
-            if (isUnframedPlaceholder) {
-                yaw_   = vals[0] + kPiD;
-                pitch_ = vals[1];
-                recomputePose();
-                if (vals.size() >= 23) {
-                    if (vals[14] > 1e-6) orthoHalfHeight_ = std::clamp(vals[14] * mmToSceneScale, 1e-4, 5e5);
-                    if (outActiveView) *outActiveView = static_cast<u8>(std::clamp<i64>(std::llround(vals[21]), 0, 3));
-                    if (outSingleView) *outSingleView = (vals[22] > 0.5);
-                }
-                if (vals.size() == 27 && outWebShading0) {
-                    *outWebShading0 = static_cast<u8>(std::clamp<i64>(std::llround(vals[23]), 0, 8));
-                }
-                return false;
+            // The pivot is independent of the viewing ray. Use the authored
+            // orientation even off axis and at either pole. Navigation starts
+            // at the optical target at the supplied depth.
+            const f64 depth = vals[11] * mmToSceneScale;
+            Vec3d right{}, up{}, forward{};
+            computePerspBasisFloat64(yaw, pitch, 0.0, right, up, forward);
+            roll_ = 0.0;
+            setFovDeg(45.0f);
+            setTargetAndAngles(eye + forward * depth, yaw, pitch, depth);
+            if (!isOrtho()) {
+                positionWorld_ = eye;
+                std::copy_n(vals.begin(), 12, perspective_.values.begin());
+                perspective_.mmToSceneScale = mmToSceneScale;
             }
-            const f64 fallbackDist = std::max(vals[11] * mmToSceneScale, 1e-4);
-            setTargetAndAngles(pivot, vals[0] + kPiD, vals[1], fallbackDist);
         }
         if (vals.size() >= 23) {
             if (vals[14] > 1e-6) orthoHalfHeight_ = std::clamp(vals[14] * mmToSceneScale, 1e-4, 5e5);
             if (outActiveView) *outActiveView = static_cast<u8>(std::clamp<i64>(std::llround(vals[21]), 0, 3));
             if (outSingleView) *outSingleView = (vals[22] > 0.5);
         }
-        if (vals.size() == 27 && outWebShading0) {
+        if (vals.size() == 27 && outWebShading0)
             *outWebShading0 = static_cast<u8>(std::clamp<i64>(std::llround(vals[23]), 0, 8));
-        }
         hasPrev_ = false;
-        recomputePose();
-        return true;
+        return !unframed;
     }
 
     // Legacy native 6/8-Float64 format
@@ -515,6 +505,7 @@ void ViewportCamera::basisFloat64(Vec3d& outRight, Vec3d& outUp, Vec3d& outForwa
 }
 
 void ViewportCamera::recomputePose() {
+    perspective_.mmToSceneScale = 0.0;
     Vec3d fwdD{}, rightD{}, upD{};
 
     switch (viewKind_) {

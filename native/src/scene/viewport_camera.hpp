@@ -27,6 +27,31 @@ inline const char* viewKindLabel(ViewKind k) {
     return "Persp";
 }
 
+// PWA perspective for the empty 100 mm box in HASH world millimetres.
+// Store the eye once so trigonometric rounding cannot change saved bits.
+inline constexpr std::array<f64, 12> kEmptyPerspective{
+    -kPiD / 4.0, kPiD / 6.0, 0.4, 0.0, -34.64101615137755, -259.8076211353316, 0.0, 155.88457268119896,
+    441.18477472195775, 400.22586011784745, -441.1847747219578, 987.2689603142601
+};
+
+inline bool validCameraRecord(std::span<const f64> v) {
+    if (v.size() != 12 && v.size() != 23 && v.size() != 27) return false;
+    for (const f64 n : v) if (!std::isfinite(n)) return false;
+    if (v[2] <= 0 || v[11] <= 0) return false;
+    const auto index = [](f64 n, f64 max) { return n >= 0 && n <= max && n == std::trunc(n); };
+    if (v.size() >= 23 && (v[14] <= 0 || v[17] <= 0 || v[20] <= 0 ||
+                            !index(v[21], 3) || !index(v[22], 1))) return false;
+    for (size_t i = 23; i < v.size(); ++i) if (!index(v[i], 8)) return false;
+    return true;
+}
+
+// Preserve the independent pan, pivot, world eye and exact input doubles
+// until navigation supplies a new pose. A zero scale means no authored pose.
+struct AuthoredPerspective {
+    std::array<f64, 12> values{};
+    f64 mmToSceneScale = 0.0;
+};
+
 struct CameraPoseSnapshot {
     ViewKind kind            = ViewKind::Perspective;
     Vec3d    target{0.0, 0.0, 0.0};
@@ -36,6 +61,7 @@ struct CameraPoseSnapshot {
     f64      distance        = 95.0;
     f64      orthoHalfHeight = 12.0;
     f64      rememberedDepth = 12.0;
+    AuthoredPerspective perspective{};
 };
 
 struct OrbitDragAnchor {
@@ -57,10 +83,11 @@ public:
     ViewKind viewKind() const { return viewKind_; }
     bool     isOrtho() const { return viewKind_ != ViewKind::Perspective; }
     void     setViewKind(ViewKind kind);
+    void     resetEmptyPerspective();
 
     // Yaw/pitch remain continuous and unwrapped, including through either pole.
     void setTargetAndAngles(Vec3d target, f64 yawRad, f64 pitchRad, f64 distance);
-    void setRollRad(f64 rollRad) { roll_ = rollRad; recomputePose(); }
+    void setRollRad(f64 rollRad) { if (rollRad != roll_) { roll_ = rollRad; recomputePose(); } }
     f64  rollRad() const { return roll_; }
     void setOrthoCenterAndHalfHeight(Vec3d target, f64 halfHeight);
     void setFovDeg(f32 deg) { fovYRad_ = std::clamp(deg, 10.0f, 120.0f) * (kPiF / 180.0f); }
@@ -112,7 +139,8 @@ public:
                                             f64 mmToSceneScale = 0.001,
                                             u8* outWebShading0 = nullptr,
                                             u8* outActiveView = nullptr,
-                                            bool* outSingleView = nullptr);
+                                            bool* outSingleView = nullptr,
+                                            bool fileDefaults = true);
 
     void updateMatrices(f32 aspect, Vec3d gpuOrigin);
 
@@ -162,6 +190,7 @@ private:
 
     Vec3d target_{0.0, 0.0, 0.0};
     Vec3d positionWorld_{0.0, 40.0, 90.0};
+    AuthoredPerspective perspective_{};
     f64   yaw_             = 0.65;
     f64   pitch_           = 0.42;
     f64   roll_            = 0.0;

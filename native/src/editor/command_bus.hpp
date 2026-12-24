@@ -47,6 +47,7 @@ using CommandArg = std::variant<
     Mat4d,
     EntityId,
     std::vector<EntityId>,
+    std::vector<f64>,
     TransformDeltaEntry,
     MaterialRecord>;
 
@@ -154,7 +155,12 @@ struct HostViewportAccessor {
     std::function<void(const std::string&)>                           setEditMode;
     std::vector<std::filesystem::path> stockSearchRoots{};
     std::function<u32(CanonicalMesh&&)> addStockMesh{};
+    // Borrowed for synchronous reads. The main pane outlives the command bus.
+    const ViewportCamera* mainPerspective = nullptr;
 };
+
+CommandResult applyViewCamera(SceneStore& scene, const CommandArgs& args,
+                              ViewportCamera& camera, bool mainView = true);
 
 void commitCreationWithSelection(SceneStore& scene,
                                  HistoryEntry&& history,

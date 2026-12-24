@@ -3,7 +3,11 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {isMainModule} from './test-policy.mjs';
 
-const reviewedHostSource='d141ab5ec55f932632c270e50feeffcd12637519d2ef2ce51b5b47382fb92cdc';
+const reviewedHostSource='15e9d0a6904609b2dbefc23ae335db1f316cc77c84e4697c55f9e35d7f97f12a';
+
+const reviewedReplaySource='fdf48620dd33947f7a69643fba12f99791bf05ba758c96a17ff0913fe2c6ea43';
+const formerDesktopCamera='f706c9ec1ca6b1308f4293abf2970df8cfd8a19f446771541cfbd43fa2932813';
+const sharedPerspective='ed3733e717ffb66f8c668c94e3fd57fadb01e37ffaa119a5e3b1397790d17379';
 
 function series(report) {
   const groups=new Map();
@@ -29,9 +33,13 @@ function latency(samples) {
 export function compare(baseline,run) {
   assert.deepEqual(run.machine,baseline.machine,'Hardware, OS, driver or Node changed');
   const sources={...baseline.sources};
-  // Only the pinned comparison revision changed. The ordered digest,
-  // fixture, timing loop and counter reader must match the reviewed pair.
+  // U2.3g pins the old and new default camera independently of the operation
+  // results. The replay inputs, measurement loops and counters are unchanged.
   const hosts='ungroup-baseline-hosts.mjs';
+  const replay='ungroup-baseline.mjs';
+  const sharedView=run.sources[replay]===reviewedReplaySource && run.sources[hosts]===reviewedHostSource;
+  if (sharedView && sources[replay]==='7020c884cc4cf8baef88eced5c1fbf34ef3bef894deb3abd6d2e41c78d578ff6')
+    sources[replay]=reviewedReplaySource;
   if (sources[hosts]==='50d6537c28db07b835ca07783251824727d7ec19fbc6c51059434e271f00404b' &&
       run.sources[hosts]===reviewedHostSource)
     sources[hosts]=run.sources[hosts];
@@ -48,7 +56,10 @@ export function compare(baseline,run) {
     assert.equal(current.length,prior.length);
     for (const [i,s] of current.entries()) {
       assert.deepEqual(s.adapter,prior[i].adapter);
-      assert.deepEqual(s.fixture,prior[i].fixture,name+' replay differs');
+      const expected={...prior[i].fixture};
+      if (sharedView && name.startsWith('desktop.') && expected.camera===formerDesktopCamera)
+        expected.camera=sharedPerspective;
+      assert.deepEqual(s.fixture,expected,name+' replay differs');
       assert.equal(s.samples.length,prior[i].samples.length);
     }
     // Flag a sustained shift beyond both reference launches. The observed
@@ -76,6 +87,14 @@ if (isMainModule(import.meta.url)) {
     const ordered=structuredClone(baseline);
     ordered.sources['ungroup-baseline-hosts.mjs']=reviewedHostSource;
     assert.deepEqual(compare(baseline,ordered).review,[]);
+    const corrected=structuredClone(ordered);
+    corrected.sources['ungroup-baseline.mjs']=reviewedReplaySource;
+    assert.throws(()=>compare(baseline,corrected),/replay differs/);
+    for(const r of corrected.runs.filter(r=>r.backend==='desktop'&&r.build==='current'))
+      for(const b of Object.values(r.blocks))b.fixture.camera=sharedPerspective;
+    assert.deepEqual(compare(baseline,corrected).review,[]);
+    corrected.runs.find(r=>r.build==='current'&&r.backend==='desktop').blocks.common.fixture.camera='corrupt';
+    assert.throws(()=>compare(baseline,corrected),/replay differs/);
     ordered.runs.find(r=>r.build==='current'&&r.backend==='desktop').blocks.expanded.fixture.order=['A','B'];
     assert.throws(()=>compare(baseline,ordered),/replay differs/);
     blocks[0].raw.explicit.fill(1000);

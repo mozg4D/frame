@@ -1992,9 +1992,8 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             ViewportCamera cam = state->activeViewCam;
             u32 vw = state->activeViewW, vh = state->activeViewH;
             if (state->viewport.getActive) state->viewport.getActive(cam, vw, vh);
-            auto camArr = cam.toWebHashCameraArray(
-                1000.0, scene.savedViewShading(0u), activeViewIdx, scene.savedSingleView());
-            for (u8 vi = 0; vi < 4u; ++vi) camArr[23u + vi] = static_cast<f64>(scene.savedViewShading(vi));
+            const auto record = hash::cameraRecord(scene, state->viewport.mainPerspective ? state->viewport.mainPerspective : &cam);
+            const auto camArr = record.values();
 
             std::ostringstream oss;
             oss.precision(12);
@@ -2011,10 +2010,12 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 << jsonEscapeStr(canonicalShadingName(scene.savedViewShading(2u))) << ","
                 << jsonEscapeStr(canonicalShadingName(scene.savedViewShading(3u))) << "]"
                 << ",\"camera\":[";
+            oss.precision(std::numeric_limits<f64>::max_digits10);
             for (size_t ci = 0; ci < camArr.size(); ++ci) {
                 if (ci > 0) oss << ",";
                 oss << (camArr[ci] == 0.0 ? 0.0 : camArr[ci]);
             }
+            oss.precision(12);
             oss << "],\"mode\":" << jsonEscapeStr(liveMode)
                 << ",\"navigationOwnedByAnimation\":" << (scene.isCameraNavigationOwnedByAnimation(scene.firstEnabledCamera()) ? "true" : "false") << "}"
                 << ",\"materials\":[";
@@ -2487,6 +2488,8 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             state->collabClaimOrder.clear();
             state->activeViewIndex  = 0u;
             state->activeViewSingle = true;
+            state->activeViewCam.resetEmptyPerspective();
+            if (state->viewport.setActive) state->viewport.setActive(state->activeViewCam);
             scene.setSavedActiveViewIndex(0u);
             scene.setSavedSingleView(true);
             scene.setSavedViewShading(0u, 2u);
@@ -2515,6 +2518,17 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             const bool hasPath = pa && !pa->empty();
             const bool hasUrl  = ua && !ua->empty();
             const bool hasB64  = b64 && !b64->empty();
+            const auto restoreView = [&] {
+                state->activeViewIndex = scene.savedActiveViewIndex();
+                state->activeViewSingle = scene.savedSingleView();
+                for (u8 vi = 0; vi < 4u; ++vi)
+                    state->viewShadings[vi] = canonicalShadingName(scene.savedViewShading(vi));
+                state->activeViewCam.resetEmptyPerspective();
+                if (!scene.savedHashCamera().empty())
+                    state->activeViewCam.fromHashCameraArray(scene.savedHashCamera());
+                if (state->viewport.setActive) state->viewport.setActive(state->activeViewCam);
+                state->meshStorageHints.clear();
+            };
             if (!hasPath && !hasUrl && !hasB64) return {false, "Provide path, url, or base64"};
 
             JobSystem jobs(2);
@@ -2538,12 +2552,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     }
                     ok = hash::importHashToScene(doc, scene, mv, jobs, ir);
                     if (ok) {
-                        state->activeViewIndex = std::min<u32>(scene.savedActiveViewIndex(), 3u);
-                        state->activeViewSingle = scene.savedSingleView();
-                        for (u8 vi = 0; vi < 4u; ++vi) {
-                            state->viewShadings[vi] = canonicalShadingName(scene.savedViewShading(vi));
-                        }
-                        state->meshStorageHints.clear();
+                        restoreView();
                     }
                 } else {
                     const auto tmpDir = std::filesystem::temp_directory_path();
@@ -2579,12 +2588,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             if (p.find("#hash=") != std::string::npos || p.find("#scene=") != std::string::npos || p.starts_with("hash=")) {
                 hash::HashImportResult ir{};
                 if (!hash::importShareUrlToScene(p, scene, mv, jobs, ir)) return {false, "Invalid #hash share URL"};
-                state->activeViewIndex = std::min<u32>(scene.savedActiveViewIndex(), 3u);
-                state->activeViewSingle = scene.savedSingleView();
-                for (u8 vi = 0; vi < 4u; ++vi) {
-                    state->viewShadings[vi] = canonicalShadingName(scene.savedViewShading(vi));
-                }
-                state->meshStorageHints.clear();
+                restoreView();
                 return {true, "Loaded share URL (" + std::to_string(ir.importedEntities) + " entities)"};
             }
             const std::filesystem::path fp = pathFromUtf8(p);
@@ -2596,12 +2600,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 hash::HashImportResult ir{};
                 ok = hash::loadHashFile(fp, doc, &err) && hash::importHashToScene(doc, scene, mv, jobs, ir);
                 if (ok) {
-                    state->activeViewIndex = std::min<u32>(scene.savedActiveViewIndex(), 3u);
-                    state->activeViewSingle = scene.savedSingleView();
-                    for (u8 vi = 0; vi < 4u; ++vi) {
-                        state->viewShadings[vi] = canonicalShadingName(scene.savedViewShading(vi));
-                    }
-                    state->meshStorageHints.clear();
+                    restoreView();
                 }
             } else if (ext == ".stl") {
                 io::MeshImportResult ir{};
@@ -2673,7 +2672,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         if (p.empty()) return {false, "No save path specified"};
         std::vector<u8> bytes;
         const std::span<const CanonicalMesh> ms = meshes ? std::span<const CanonicalMesh>(*meshes) : std::span<const CanonicalMesh>{};
-        if (!hash::exportSceneToHash(scene, ms, bytes, 1000.0, true)) return {false, "HASH export failed"};
+        if (!hash::exportSceneToHash(scene, ms, bytes, 1000.0, true, state->perspective())) return {false, "HASH export failed"};
         {
             std::ofstream ofs(pathFromUtf8(p), std::ios::binary);
             if (!ofs.is_open()) return {false, "Failed to write file: " + p};
@@ -2724,7 +2723,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
          {{"path", ArgType::String, false}, {"name", ArgType::String, false}, {"ids", ArgType::EntityList, false},
           {"includeData", ArgType::Bool, false}, {"download", ArgType::Bool, false}, {"createOnly", ArgType::Bool, false},
           {"strictMaterials", ArgType::Bool, false}}},
-        [&scene, meshes, doSaveHash, checkStrictMaterialsBeforeSave, formatMaterialWarningsField](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state, doSaveHash, checkStrictMaterialsBeforeSave, formatMaterialWarningsField](const CommandArgs& args) -> CommandResult {
             std::vector<MaterialDiagnosticWarning> warns;
             if (!checkStrictMaterialsBeforeSave(args, warns)) {
                 return {false, "MATERIAL_UNRESOLVED: " + std::to_string(warns.size()) + " unresolved material warning(s) — " + warns[0].message};
@@ -2734,7 +2733,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             }
             std::vector<u8> bytes;
             const std::span<const CanonicalMesh> ms = meshes ? std::span<const CanonicalMesh>(*meshes) : std::span<const CanonicalMesh>{};
-            if (!hash::exportSceneToHash(scene, ms, bytes, 1000.0, true)) return {false, "HASH export failed"};
+            if (!hash::exportSceneToHash(scene, ms, bytes, 1000.0, true, state->perspective())) return {false, "HASH export failed"};
             const bool inc = CommandBus::getArg<bool>(args, "includeData") ? *CommandBus::getArg<bool>(args, "includeData") : false;
             std::ostringstream oss;
             oss << "{\"bytes\":" << bytes.size();
@@ -2781,7 +2780,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             const std::span<const CanonicalMesh> ms = meshes ? std::span<const CanonicalMesh>(*meshes) : std::span<const CanonicalMesh>{};
             std::vector<u8> bytes;
             bool ok = false;
-            if (fmt == "hash")             ok = hash::exportSceneToHash(scene, ms, bytes, 1000.0, true);
+            if (fmt == "hash")             ok = hash::exportSceneToHash(scene, ms, bytes, 1000.0, true, state->perspective());
             else if (fmt == "stl")         ok = io::exportSceneToStlBytes(scene, ms, bytes, 1000.0);
             else if (fmt == "obj") {
                 std::string objTxt;
@@ -2800,13 +2799,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 if (const auto* reqName = CommandBus::getArg<std::string>(args, "name"); reqName && !reqName->empty()) {
                     exportTitle = *reqName;
                 }
-                ViewportCamera cam = state->activeViewCam;
-                const ViewportCamera* camPtr = nullptr;
-                if (scene.savedHashCamera().empty() && state->viewport.getActive) {
-                    u32 vw = state->activeViewW, vh = state->activeViewH;
-                    state->viewport.getActive(cam, vw, vh);
-                    camPtr = &cam;
-                }
+                const auto* camPtr = state->perspective();
                 const std::filesystem::path baseDir = state->currentFilePath.empty()
                                                           ? std::filesystem::path{}
                                                           : pathFromUtf8(state->currentFilePath).parent_path();
@@ -2818,13 +2811,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 if (const auto* reqName = CommandBus::getArg<std::string>(args, "name"); reqName && !reqName->empty()) {
                     exportTitle = *reqName;
                 }
-                ViewportCamera cam = state->activeViewCam;
-                const ViewportCamera* camPtr = nullptr;
-                if (scene.savedHashCamera().empty() && state->viewport.getActive) {
-                    u32 vw = state->activeViewW, vh = state->activeViewH;
-                    state->viewport.getActive(cam, vw, vh);
-                    camPtr = &cam;
-                }
+                const auto* camPtr = state->perspective();
                 io::ExePlayerExportOptions exeOpts{};
                 exeOpts.title             = exportTitle;
                 exeOpts.perspectiveCamera = camPtr;

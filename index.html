@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-rOlUQn8XZhJ9GeiJgQymI07YbJTWm0AtkRVvqfi1wVs=">
-<meta name="frame-version" content="2026 25 dec 00:19">
+<meta name="frame-wasm" content="sha256-o8Yx05NdQY1Vt8AsHF8BO+9I7xACkWafsTllctpfy3E=">
+<meta name="frame-version" content="2026 25 dec 00:54">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -38278,6 +38278,26 @@ const FrameWasmCore=(()=>{
         return out;
       }finally{ex.frame_wasm_free(ptr);}
     },
+    validCamera(v){
+      if(!v||!Number.isInteger(v.length)||v.length<1||v.length>27)return false;
+      for(let i=0;i<v.length;i++)if(!Number.isFinite(v[i]))return false;
+      requireReady();
+      const bytes=v.length*8,ptr=ex.frame_wasm_alloc(bytes)>>>0;
+      if(!ptr)throw Error('Frame WASM OOM');
+      try{
+        new Float64Array(mem.buffer,ptr,v.length).set(v);
+        return !!ex.frame_wasm_valid_camera_v1(ptr,bytes);
+      }finally{ex.frame_wasm_free(ptr);}
+    },
+    emptyPerspective(){
+      requireReady();
+      const bytes=12*8,ptr=ex.frame_wasm_alloc(bytes)>>>0;
+      if(!ptr)throw Error('Frame WASM OOM');
+      try{
+        if(ex.frame_wasm_empty_perspective_v1(ptr,bytes)!==bytes)throw Error('Invalid empty perspective');
+        return Array.from(new Float64Array(mem.buffer,ptr,12));
+      }finally{ex.frame_wasm_free(ptr);}
+    },
     hashWriteUnits(display,rescale){
       requireReady();
       return !!ex.frame_wasm_hash_write_units_v1(display,rescale);
@@ -44705,6 +44725,7 @@ window.frameEngine=(()=>{
 
     let orbitPivot=[0,0,0],orbitOffset=[0,0,0],orbitDepth=3.2,orbitGeneration=0;
     function resetView() {
+      authoredPerspective=null;
       viewStates.fill(null);
       viewIndex = 0;
       activeView = mainActiveView = 0;
@@ -44720,8 +44741,10 @@ window.frameEngine=(()=>{
       for (const i of frameViewSections.keys())
         viewShadings[i] = defaultViewShadings[frameViewKind(i)];
       shadingMode = viewShadings[0];
-      if (!scene?.meshes.length)
-        restoreCamera([-Math.PI / 4, Math.PI / 6, .4, 0, -.4, -3, 0, 1.8, 0, 0, -5.35, 11.4]);
+      if (scene && !scene.meshes.length) {
+        cameraRoll = 0;
+        restoreCamera(normalizedPerspective(FrameWasmCore.emptyPerspective()));
+      }
       orbitGeneration++;
     }
 
@@ -64223,8 +64246,22 @@ state.pending = false; }
       }
     }
     function nativeCamera(){
-      viewStates[viewIndex]=captureCamera();const values=[...(viewStates[0]||defaultCamera(0))],eye=inverseView([-values[3]-values[8],-values[4]-values[9],3.2-values[10]],values[0],values[1],0);
-      for(let k=0;k<3;k++){values[5+k]=values[5+k]/scene.scale+scene.center[k];values[8+k]=eye[k]/scene.scale+scene.center[k];}values[3]/=scene.scale;values[4]/=scene.scale;values[11]/=scene.scale;
+      viewStates[viewIndex]=captureCamera();
+      const state=viewStates[0]||defaultCamera(0),source=authoredPerspective;
+      let values;
+      if(source&&source.scale===scene.scale&&source.roll===cameraRoll&&
+          source.center.every((x,k)=>x===scene.center[k])&&source.state.every((v,k)=>v===state[k])){
+        // Do not re-derive an unchanged world eye from normalized offsets.
+        values=source.values.slice();
+      }else{
+        values=[...state];
+        const eye=inverseView([-state[3]-state[8],-state[4]-state[9],3.2-state[10]],state[0],state[1],0);
+        for(let k=0;k<3;k++){
+          values[5+k]=state[5+k]/scene.scale+scene.center[k];
+          values[8+k]=eye[k]/scene.scale+scene.center[k];
+        }
+        values[3]/=scene.scale;values[4]/=scene.scale;values[11]/=scene.scale;
+      }
       const modesChanged = viewShadings.slice(0, 4).some((v, i) => v !== defaultViewShadings[i]);
       const changed = viewStates.slice(1, 4).some((v, i) => {
           if (!v) return false;
@@ -64238,16 +64275,12 @@ state.pending = false; }
       }
       return new Float64Array([...values,mainActiveView,single?1:0,...modesChanged?viewShadings.slice(0,4).map(v=>viewShadingNames.indexOf(v)):[]]);
     }
+    let authoredPerspective=null;
     function validNativeCamera(v) {
-      return v && (v.length === 12 || v.length === 23 || v.length === 27) &&
-        !v.some(n => !Number.isFinite(n)) && v[2] > 0 && v[11] > 0 &&
-        (v.length === 12 || v[14] > 0 && v[17] > 0 && v[20] > 0 && Number.isInteger(v[21]) &&
-          v[21] >= 0 && v[21] <= 3 && (v[22] === 0 || v[22] === 1)) &&
-        (v.length !== 27 || Array.from(v.slice(23)).every(n =>
-            Number.isInteger(n) && n >= 0 && n < viewShadingNames.length));
+      return FrameWasmCore.validCamera(v);
     }
-    function applyNativeCamera(v,preservePerspective=false){
-      if(!v)return;const perspective=Array.from(v.slice(0,12)),eye=rotatePoint(Array.from(v.slice(8,11),(n,k)=>(n-scene.center[k])*scene.scale),v[0],v[1],0);
+    function normalizedPerspective(v){
+      const perspective=Array.from(v.slice(0,12)),eye=rotatePoint(Array.from(v.slice(8,11),(n,k)=>(n-scene.center[k])*scene.scale),v[0],v[1],0);
       perspective[3] *= scene.scale;
       perspective[4] *= scene.scale;
       for (let k = 0; k < 3; k++)
@@ -64256,7 +64289,13 @@ state.pending = false; }
       perspective[9] = -perspective[4] - eye[1];
       perspective[10] = 3.2 - eye[2];
       perspective[11] *= scene.scale;
-      if (!preservePerspective) viewStates[0] = perspective;
+      authoredPerspective={values:Array.from(v.slice(0,12)),state:perspective.slice(),
+        center:Array.from(scene.center),scale:scene.scale,roll:cameraRoll};
+      return perspective;
+    }
+    function applyNativeCamera(v,preservePerspective=false){
+      if(!v)return;
+      if(!preservePerspective)viewStates[0]=normalizedPerspective(v);
       if(v.length>=23)for(let i=1;i<4;i++){
         const state=defaultCamera(i),c=rotatePoint(scene.center,state[0],state[1],i),j=12+(i-1)*3;
         state[2]=1/(v[j+2]*scene.scale);state[3]=(c[0]-v[j])*scene.scale;state[4]=(c[1]-v[j+1])*scene.scale;viewStates[i]=state;

@@ -975,6 +975,20 @@ CommandResult invokeToolFromJson(const JsonVal& callObj,
                 cargs[k] = std::move(ids);
                 continue;
             }
+            if (toolName == "view.set" && k == "camera") {
+                // Keep the decoded numbers typed across dispatch. An invalid
+                // shape reaches the same admission check as a direct call.
+                std::vector<f64> values;
+                if (useV->kind == JsonVal::Kind::Array && useV->aVal.size() <= 27) {
+                    values.reserve(useV->aVal.size());
+                    for (const auto& value : useV->aVal) {
+                        if (value.kind != JsonVal::Kind::Number) { values.clear(); break; }
+                        values.push_back(value.nVal);
+                    }
+                }
+                cargs[k] = std::move(values);
+                continue;
+            }
             const bool parent = toolName == "scene.update" && k == "parent";
             if (parent && useV->kind != JsonVal::Kind::String)
                 return {false, "arguments.parent must be string", {}, "INVALID_ARGUMENT"};

@@ -1557,7 +1557,7 @@ function gestureRenderChecks() {
 
   check('All nine Surface/Lines combinations preserve legacy HASH indices and finite camera validation', () => {
     const c = load(take('const frameShadingStates={', 'function frameSyncShadingControls(') +
-      line('    const viewShadingNames=') + line('    function validNativeCamera('));
+      line('    const viewShadingNames=') + line('    function validNativeCamera('), {FrameWasmCore: frameWasm});
     const expected = ['solid', 'wireframe', 'solid-wire', 'isoparms', 'solid-isoparms', 'off', 'render', 'render-wire', 'render-isoparms'];
     assert.deepEqual(plain(run(c, 'viewShadingNames')), expected);
     const seen = new Set();

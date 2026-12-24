@@ -17799,6 +17799,44 @@ static void testPortableUngroup(JobSystem& jobs) {
               "Prepending a runtime default preserves the authored tag and its material ID");
     }
     {
+        ViewportCamera cam;
+        cam.resetEmptyPerspective();
+        const auto initial = cam.toWebHashCameraArray();
+        CHECK(std::equal(kEmptyPerspective.begin(), kEmptyPerspective.end(), initial.begin()),
+              "World perspective of the empty box preserves the exact HASH record");
+        for (const f64 pitch : {0.67, kPiD * 0.5, -kPiD * 0.5, 1.6, -1.6}) {
+            constexpr f64 yaw = -0.257;
+            const std::array<f64, 12> v{yaw, pitch, 1.25, 28.25, -13.5, 12.345, 3, -1, 25, 531.25, -273, 740};
+            CHECK(cam.fromHashCameraArray(v), "An offset orbit pivot does not set the viewing direction");
+            const Vec3d eye{0.025, 0.53125, -0.273};
+            const Vec3d forward{std::cos(pitch) * std::sin(yaw), -std::sin(pitch), std::cos(pitch) * std::cos(yaw)};
+            Vec3d origin{}, ray{};
+            cam.screenToWorldRay(720, 430, 1440, 860, origin, ray);
+            Vec3d r{}, u{}, f{};
+            cam.basisFloat64(r, u, f);
+            CHECK(length(origin - eye) < 1e-14 && length(ray - forward) < 1e-7 && length(f - forward) < 1e-12,
+                  "The screen center ray starts at the supplied eye and follows both authored angles");
+            cam.updateMatrices(1440.0f / 860, {});
+            const auto record = cam.toWebHashCameraArray();
+            CHECK(std::equal(v.begin(), v.end(), record.begin()), "Inspection retains pan, zoom, eye, pivot and orbit depth");
+            const auto before = cam.capturePose();
+            cam.pan(16.5, -2.5, 860.0f);
+            const auto moved = cam.toWebHashCameraArray();
+            CHECK(moved[8] != v[8] && std::abs(moved[8] - cam.positionWorld().x * 1000.0) < 1e-10,
+                  "Navigation replaces the stored eye");
+            cam.restorePose(before);
+            CHECK(cam.toWebHashCameraArray() == record, "A cancelled pan restores every input double");
+            ViewportCamera next;
+            CHECK(next.fromHashCameraArray(moved) && length(next.positionWorld() -
+                  Vec3d{moved[8], moved[9], moved[10]} * 0.001) < 1e-14,
+                  "A saved navigation pose reopens at the new eye");
+        }
+        const std::array<f64, 12> placeholder{0.5, 0.2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 3.2};
+        CHECK(!cam.fromHashCameraArray(placeholder), "Unframed stock data still requests bounds fitting");
+        CHECK(cam.fromHashCameraArray(placeholder, 0.001, nullptr, nullptr, nullptr, false) &&
+              length(cam.positionWorld()) == 0, "An explicit view can put the eye at the pivot");
+    }
+    {
         // Include two full blocks and a short raw tail. A later owner
         // field must follow the patched length at its exact byte offset.
         SceneStore doc;

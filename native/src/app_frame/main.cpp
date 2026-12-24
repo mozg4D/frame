@@ -466,6 +466,7 @@ int main(int argc, char** argv) {
     // 4-Pane Quad-View + Single-View state matching Frame HTML (TL=Persp, TR=Top, BL=Right, BR=Front)
     std::array<ViewportPane, 4> panes;
     panes[0].cam.setViewKind(initialViewKind);
+    if (initialViewKind == ViewKind::Perspective) panes[0].cam.resetEmptyPerspective();
     panes[1].cam.setViewKind(ViewKind::Top);
     panes[2].cam.setViewKind(ViewKind::Right);
     panes[3].cam.setViewKind(ViewKind::Front);
@@ -538,6 +539,7 @@ int main(int argc, char** argv) {
             else                     editMode = mesh_edit::EditMode::Object;
         }
     };
+    hostViewport.mainPerspective = &panes[0].cam;
     hostViewport.stockSearchRoots = stockExtraSearchRoots();
     hostViewport.addStockMesh = [&](CanonicalMesh&& mesh) {
         gpuMeshesDirty = true;
@@ -963,7 +965,7 @@ int main(int argc, char** argv) {
         editorUi.resetForNewScene();
         stackPicker.reset();
         for (auto& p : panes) p.cam.resetSurfaceMemory();
-        panes[0].cam.setTargetAndAngles({0.0, 0.0, 0.0}, 0.7853981633974483, 0.5235987755982988, 1.8);
+        panes[0].cam.resetEmptyPerspective();
         panes[1].cam.setOrthoCenterAndHalfHeight({0.0, 0.0, 0.0}, 1.0);
         panes[2].cam.setOrthoCenterAndHalfHeight({0.0, 0.0, 0.0}, 1.0);
         panes[3].cam.setOrthoCenterAndHalfHeight({0.0, 0.0, 0.0}, 1.0);
@@ -4561,6 +4563,27 @@ int main(int argc, char** argv) {
                 else if (ls == "render-isoparms" || ls == "render_isoparms" || ls == "8")   parsedShadingCode = u8(8);
                 else return {false, "Unknown shading mode: " + *s};
             }
+            if (args.contains("camera")) {
+                const auto* index = editor::CommandBus::getArg<i64>(args, "index");
+                auto* window = index ? (*index < 4 ? nullptr : &detachedWindows[static_cast<size_t>(*index - 4)])
+                                     : findDetachedWindow(activeViewportWindowId);
+                auto& views = window ? window->panes : panes;
+                const auto applied = editor::applyViewCamera(scene, args, views[0].cam, !window);
+                if (!applied.ok) return applied;
+                if (!window) {
+                    activePaneIdx = scene.savedActiveViewIndex();
+                    quadView = !scene.savedSingleView();
+                    const auto& supplied = scene.savedHashCamera();
+                    for (u8 i = 0; i < 4; ++i) {
+                        panes[i].shadingMode = savedCodeToShadingMode(scene.savedViewShading(i));
+                        if (i == 0 || supplied.size() < 23) continue;
+                        const size_t j = 12 + 3 * (i - 1);
+                        const f64 x = supplied[j] * 0.001, y = supplied[j + 1] * 0.001;
+                        const Vec3d center = i == 1 ? Vec3d{x, 0, y} : i == 2 ? Vec3d{x, y, 0} : Vec3d{0, y, x};
+                        panes[i].cam.setOrthoCenterAndHalfHeight(center, supplied[j + 2] * 0.001);
+                    }
+                }
+            }
             if (const auto* idx = editor::CommandBus::getArg<i64>(args, "index")) {
                 if (*idx < 4) {
                     activeViewportWindowId = 0u;
@@ -4593,70 +4616,7 @@ int main(int argc, char** argv) {
                 else if (lm == "polygon") editMode = mesh_edit::EditMode::Polygon;
             }
             ViewportCamera& targetCam = activeDw ? activeDw->panes[activeDw->activePaneIdx].cam : panes[activePaneIdx].cam;
-            if (const auto* camStr = editor::CommandBus::getArg<std::string>(args, "camera"); camStr && !camStr->empty()) {
-                if (!activeDw && activePaneIdx == 0u &&
-                    scene.isCameraNavigationOwnedByAnimation(scene.firstEnabledCamera())) {
-                    return {false, "Camera navigation is owned by animation"};
-                }
-                std::vector<f64> nums;
-                const char* p = camStr->c_str();
-                const char* end = p + camStr->size();
-                while (p < end) {
-                    while (p < end && !(std::isdigit(static_cast<unsigned char>(*p)) || *p == '-' || *p == '+' || *p == '.')) ++p;
-                    if (p >= end) break;
-                    char* np = nullptr;
-                    const f64 v = std::strtod(p, &np);
-                    if (np == p) { ++p; continue; }
-                    if (std::isfinite(v)) nums.push_back(v);
-                    p = np;
-                }
-                if (!nums.empty()) {
-                    bool appliedAngleOnlyOrbit = false;
-                    if (nums.size() == 12u || nums.size() == 23u || nums.size() == 27u) {
-                        const Vec3d pivot{nums[5] * 0.001, nums[6] * 0.001, nums[7] * 0.001};
-                        const Vec3d eye{nums[8] * 0.001, nums[9] * 0.001, nums[10] * 0.001};
-                        const f64 dist = length(eye - pivot);
-                        const f64 curScale = std::max<f64>(1.0, length(targetCam.positionWorld()) + length(targetCam.targetWorld()));
-                        const bool samePivotAndEye = (dist > 1e-6) &&
-                            length(pivot - targetCam.targetWorld()) <= curScale * 1e-4 &&
-                            length(eye - targetCam.positionWorld()) <= curScale * 1e-4;
-                        if (samePivotAndEye) {
-                            // Caller read view.camera and mutated yaw/pitch directly (e.g. camera[0] += 0.1)
-                            // without recomputing eye[8..10]; honor the updated angles directly like applyNativeCamera.
-                            targetCam.setTargetAndAngles(pivot, nums[0] + kPiD, nums[1], dist);
-                            appliedAngleOnlyOrbit = true;
-                        }
-                    }
-                    if (!appliedAngleOnlyOrbit) {
-                        targetCam.fromHashCameraArray(nums, 0.001);
-                    }
-                    if (nums.size() == 23u || nums.size() == 27u) {
-                        if (nums[14] > 1e-6) {
-                            const f64 hh = std::clamp(nums[14] * 0.001, 1e-4, 5e5);
-                            for (u32 pi = 1u; pi < 4u; ++pi) {
-                                panes[pi].cam.setOrthoCenterAndHalfHeight(panes[pi].cam.targetWorld(), hh);
-                            }
-                        }
-                        if (!editor::CommandBus::getArg<i64>(args, "index") && !activeDw) {
-                            activePaneIdx = static_cast<u32>(std::clamp<i64>(std::llround(nums[21]), 0, 3));
-                            scene.setSavedActiveViewIndex(static_cast<u8>(activePaneIdx));
-                        }
-                        if (!editor::CommandBus::getArg<bool>(args, "single") && !activeDw) {
-                            const bool sng = (nums[22] > 0.5);
-                            quadView = !sng;
-                            scene.setSavedSingleView(sng);
-                        }
-                    }
-                    if (nums.size() == 27u && !parsedShadingCode && !activeDw) {
-                        for (u8 vi = 0u; vi < 4u; ++vi) {
-                            const u8 sc = static_cast<u8>(std::clamp<i64>(std::llround(nums[23u + vi]), 0, 8));
-                            panes[vi].shadingMode = savedCodeToShadingMode(sc);
-                            scene.setSavedViewShading(vi, sc);
-                        }
-                        scene.setSavedShadingMode(scene.savedViewShading(static_cast<u8>(activePaneIdx)));
-                    }
-                }
-            }
+
             if (const auto* crd = editor::CommandBus::getArg<std::string>(args, "coordinates"); crd && !crd->empty()) {
                 std::string lc = *crd;
                 for (char& ch : lc) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
@@ -4731,8 +4691,13 @@ int main(int argc, char** argv) {
             const u8 activeShadeCode = shadingModeToSavedCode(activeViewportShadingRef());
             const u32 reportedIdx = activeDw ? static_cast<u32>(4u + (activeDw - detachedWindows.data())) : activePaneIdx;
             const bool reportedSingle = activeDw ? !activeDw->quadView : !quadView;
-            auto camArr = targetCam.toWebHashCameraArray(1000.0, scene.savedViewShading(0u), static_cast<u8>(activeDw ? activeDw->activePaneIdx : activePaneIdx), reportedSingle);
-            for (u8 vi = 0; vi < 4u; ++vi) camArr[23u + vi] = static_cast<f64>(scene.savedViewShading(vi));
+            auto record = hash::cameraRecord(scene, &panes[0].cam);
+            if (activeDw) {
+                record.data = activeDw->panes[0].cam.toWebHashCameraArray(
+                    1000.0, static_cast<u8>(record.data[23]), static_cast<u8>(activeDw->activePaneIdx), reportedSingle);
+                record.count = record.data.size();
+            }
+            const auto camArr = record.values();
             static const char* kShadingNames[9] = {"solid", "solid-wire", "solid-isoparms", "wireframe", "isoparms", "off", "render", "render-wire", "render-isoparms"};
             const char* shName = kShadingNames[activeShadeCode < 9u ? activeShadeCode : 2u];
             const char* modeName = (editMode == mesh_edit::EditMode::Vertex) ? "vertex"
@@ -4746,7 +4711,7 @@ int main(int argc, char** argv) {
             for (size_t i = 0; i < camArr.size(); ++i) {
                 if (i > 0) camJson += ",";
                 char numBuf[48];
-                std::snprintf(numBuf, sizeof(numBuf), "%.9g", camArr[i]);
+                std::snprintf(numBuf, sizeof(numBuf), "%.17g", camArr[i]);
                 camJson += numBuf;
             }
             camJson += "]}";

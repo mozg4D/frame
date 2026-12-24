@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {readFileSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {cpus,release,totalmem} from 'node:os';
-import {counterReader,desktopHost,digest,driver,output,webHost,withBuilds} from './ungroup-baseline-hosts.mjs';
+import {checkInitialPerspective,counterReader,desktopHost,digest,driver,output,webHost,withBuilds} from './ungroup-baseline-hosts.mjs';
 
 const nested=process.argv.includes('--nested');
 const history=process.argv.includes('--history');
@@ -400,7 +400,7 @@ await withBuilds(async builds=>{
       const side=runs.filter(r=>r.backend===backend);
       for(const r of side){
         assert.deepEqual(r.adapter,side[0].adapter);
-        assert.equal(r.fixture.camera,side[0].fixture.camera);
+        checkInitialPerspective(builds,r.build,backend,r.fixture.camera);
         assert.deepEqual(r.fixture,side.find(s=>s.build===r.build).fixture);
       }
       for(const name of Object.keys(side[0].raw))for(const metric of ['median','p95','worst']){

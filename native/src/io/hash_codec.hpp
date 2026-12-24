@@ -272,6 +272,19 @@ void extendImportedMeshAliases(SceneStore& scene, EntityId owner,
 // The public physics.inspect and HASH records use the same millimetre-based configuration.
 FrameValue physicsConfig(const SceneStore& scene, EntityId owner, const SplinePhysicsTag& tag, f64 sceneToMmScale);
 
+u8 webShadingIndexToNative(u8 webIdx);
+
+// The main perspective, layout and shading have the same wire values
+// for inspect, view.set and HASH. Empty means no camera was supplied.
+struct CameraRecord {
+    std::array<f64, 27> data{};
+    size_t count = 0;
+    bool customShading = false;
+    std::span<const f64> values() const { return {data.data(), count}; }
+};
+CameraRecord cameraRecord(const SceneStore& scene, const ViewportCamera* perspective,
+                          f64 sceneToMmScale = 1000.0);
+
 // Exports a native SceneStore + CanonicalMesh list into a canonical binary HASH v1 byte stream.
 bool exportSceneToHash(const SceneStore& scene,
                        std::span<const CanonicalMesh> meshes,
