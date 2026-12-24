@@ -269,6 +269,10 @@ try{
       parentWrites('replay',precisionStart.map((n,i)=>n-replayStart[i]),17,12);
       groupRows('replay',precisionStart.map((n,i)=>n-replayStart[i]),26,10);
       selectionWrites('replay',precisionStart.map((n,i)=>n-replayStart[i]),24);
+      const order=precisionStart.slice(37,40).map((n,i)=>n-replayStart[i+37]);
+      console.log(kind,'group order capture, replay, unowned',order);
+      assert.deepEqual(order,[1,18,0]);
+      (report.groupOrder??={})[kind]=order;
     }
     report.precision[kind]=await hierarchyPrecision((trace?'Trace ':'Hub ')+kind,call);
     const inputStart=trace?await counters():null;

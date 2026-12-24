@@ -461,6 +461,17 @@ and focus, followed by A. Hold the Browser pointer over a parent and check
 that a window Undo rejects with `BUSY`. Press Ctrl+Z during the same
 gesture. Keep the child and leave the error display unchanged.
 
+Run `groupAnchorReplay` on a fresh PWA document and the matching six
+`PortableUngroup` cases on desktop. Remove a neighbor before wrap Redo,
+empty group Undo and each direction of single and multi-group promotion.
+Repeat the refusal and compare history, focus, poses and authored order.
+Restore the same GUID with a different handle at the other end of the
+document. Check the new order and two more transfers in each case.
+Desktop also combines promotion with a position change in both directions
+to verify admission before the first pose write. In the private Hub run,
+`hierarchyReplay` must enter the order writer once for promotion capture
+and 18 times for create, wrap and promotion replay on each host.
+
 Run `multiRowDrop` through both private windows. In the flat B, Gap, A
 order, move B to X = 42.25 mm. Select Gap and Ctrl-click A. Move A before
 B or onto B. Both roots move and Gap becomes primary. Undo restores A as

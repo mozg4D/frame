@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-aEfz26JPsBk8FXvg5vbNMo3nowbaFFI8q4KgZ/1dthg=">
-<meta name="frame-version" content="2026 24 dec 18:00">
+<meta name="frame-wasm" content="sha256-fhbIqiZTgP1x72FoLvYF0Wn/OzZV5qWRQW8DSGC/wUs=">
+<meta name="frame-version" content="2026 24 dec 18:35">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -63735,6 +63735,16 @@ state.pending = false; }
       }
       return hierarchySnapshot(state);
     }
+    // A new group occupies one virtual trailing slot until the shared
+    // writer resolves its anchor. With no anchor it returns to the front.
+    function resolveGroupSlot({groups,groupRows,placement}){
+      const slot=hash=>frameLookupNode(frameNodeByHash(hash).id,'slot');
+      const source=groupRows?nodes.length:slot(groups.keys().next().value);
+      const next=groupRows&&nodes.length?(placement.anchor?slot(placement.anchor):0):0xffffffff;
+      const plan=FrameWasmCore.writeRowOrder(new Uint32Array([source,next]),nodes.length+(groupRows?1:0));
+      if(!plan)parentConflict();
+      return groupRows?plan.writes[1]:plan.prior[0];
+    }
     function publishPlacements({groups,groupRows,placement}){
       if(groupRows){
         for(const row of groupRows){
@@ -63744,9 +63754,8 @@ state.pending = false; }
         if(groupRows.some(n=>n.authorData))FrameAuthorData.reserveNodes(groupRows)();
       }
       if(!placement.plan){
-        const slot=hash=>frameLookupNode(frameNodeByHash(hash).id,'slot');
-        if(groupRows)nodes.splice(placement.anchor?slot(placement.anchor):0,0,groupRows[0]);
-        else nodes.splice(slot(groups.keys().next().value),1);
+        if(groupRows)nodes.splice(placement.slot,0,groupRows[0]);
+        else nodes.splice(placement.slot,1);
         return;
       }
       const {writes,prior}=placement.plan;
@@ -63768,6 +63777,7 @@ state.pending = false; }
       try{
         const placement=writes.placement;
         if(placement?.targets)placement.plan=resolveRowOrder(placement.targets,writes.groupRows);
+        else if(placement)placement.slot=resolveGroupSlot(writes);
         const order=placement?.plan?.inverse;
         if(state.groupOnly){
           reverse=groupSnapshot(state.groupEdits,state.parentEdits,!state.groupRows,order);
