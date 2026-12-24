@@ -265,7 +265,7 @@ Commit the candidate first. The harness rejects local changes to the
 measured release files and a different live core source ID. Run the separate
 release and trace checks above before accepting a comparison.
 
-The harness runs original `f0c7990`, accepted `d24598e` and the current
+The harness runs original `f0c7990`, accepted `0e86bc4` and the current
 pair, then reverses the order. Byte-identical accepted and current packages
 share a run. Each launch uses a fresh browser profile and isolated server
 or a fresh `--ai-pipe` process. Startup ends at browser readiness or the
@@ -357,6 +357,21 @@ through history. A direct Target is excluded from the source list. The
 Hub runs ten states per editor. Direct calls also cover a rejected batch
 before mutation and a read-only atomic batch.
 
+Run `hierarchyReplay` for creation, group, ungroup, direct parent change and
+a position control. Change selection before Undo and again before Redo.
+Check the ordered rows, owner IDs, frames, membership and primary focus
+through a second exchange and a clear. The position control leaves the
+current selection alone. The other four cases exchange it with the selection
+saved at the last edit or replay. Both Hub targets run 50 states. The direct
+command contract also checks five states around atomic creation and parent
+assignment. Check a failed batch between Undo and Redo for retained focus
+and a usable Redo branch. On the same browser page enqueue Create B,
+window Undo, Inspect, window Redo and Inspect without waiting between
+requests. The first read sees only A. The second sees B with its original ID
+and focus, followed by A. Hold the Browser pointer over a parent and check
+that a window Undo rejects with `BUSY`. Press Ctrl+Z during the same
+gesture. Keep the child and leave the error display unchanged.
+
 For one ordinary root the position command and the numeric field share the
 same C++ translation and replay calls. Check the edited and unedited axes,
 a separate pivot under a sheared parent, 2^54 to 42.25 mm, Object versus
@@ -379,9 +394,10 @@ node tests/document-hub.mjs
 ```
 
 The input test uses a fresh hardware browser at DPR 1 and Playwright keyboard
-and pointer events. The Hub test repeats the same 29 input states in the
+and pointer events. The Hub test repeats the same 32 input states in the
 browser and a private Windows editor alongside the 31 hierarchy, 12 parent
-assignment, 19 absolute position and 12 selection states. Type
+assignment, 19 absolute position, 12 selection, 10 group inspection and 50
+history states. Type
 X = 42.25 mm for B. Select Gap before Undo, type 99 for Gap, press Escape
 and redo the B edit without selecting B again. Ctrl-click B to add it
 ahead of Gap, then remove each row. Reverse the click order, select a
@@ -390,7 +406,10 @@ operation. Drag A across Gap into B,
 attempt Group through the API before
 release and require `BUSY`. Check the resulting B, A, Gap order, selection
 in the Browser and engine, and A at local X = -42.25 mm and world X = 0.
-Replay Alt+G, the Group and Ungroup context menu entries and Ctrl+Z / Ctrl+Y.
+Select B after the drop, then Gap after Undo. Redo must recover B and
+the next Undo must recover Gap. Replay Alt+G, the Group and Ungroup
+context menu entries and Ctrl+Z / Ctrl+Y. Change focus after Ungroup and
+check it after Redo.
 The desktop context menu has no Redo entry.
 
 Use Python 3 on Windows with a 1440 x 860 client at 96 DPI. The helper
@@ -419,8 +438,10 @@ change and one Undo and Redo pair for the field. The 19 position states
 exercise eight API commands, including two no-ops. Expect six changed
 placements under Transform, twelve forward writes and six inverses. The object fixture requires
 eight Select entries and eight successful Select steps. The UI fixture
-requires 17 Select steps including seven Ctrl-clicks. No selection planner invocation can escape
-its ticket. Inspect
+requires 20 Select steps including seven Ctrl-clicks. All must have a ticket.
+In the history fixture check 15 Undo and 15 Redo entries per host. In the
+keyboard fixture check seven Undo and five Redo entries. Each needs one
+successful History step. Reject any replay outside a ticket. Inspect
 `native/build/trace/input.json` separately from the release replay.
 
 In the ten inspection states require ten `inspectGroups` calls on each
@@ -428,6 +449,13 @@ host, ten successful Inspect steps and zero projections without a ticket.
 The read-only command may run during a gesture but cannot preempt a live
 batch. Check that the desktop command log retains status without copying
 the scene response.
+
+Use `node tests/document-timings.mjs --history` for repeated Undo and
+Redo with unrelated selections. Each launch groups A and B once. Select A
+then Gap before Undo and Gap then B before Redo. Verify stable IDs,
+parents, world positions and the two focus states outside the timed calls.
+Record earlier builds' differing selections in `document-history.json`.
+The current pair must restore Gap and then A with the right membership.
 
 Run `node tests/document-timings.mjs` after the ungroup baseline on the same
 idle machine. This adds separate API round trips for reparenting B under P and

@@ -17433,8 +17433,14 @@ static void testPortableUngroup(JobSystem& jobs) {
         CHECK(!drop(a, b, 0) && !drop(b, a, 0) && doc.undoDepth() == depth + 1,
               "No-op and cycle create no history");
         doc.selectSingle(gap);
-        CHECK(doc.undo() && order() == before && doc.selectedEntity() == a &&
-              doc.redo() && order() == after && doc.selectedEntity() == a, "Drop restores focus and order");
+        CHECK(doc.undo() && order() == before && doc.selectedEntity() == a,
+              "Drop Undo restores focus and order");
+        doc.setSelectionWithPrimary(std::vector{b, a}, a);
+        CHECK(doc.redo() && order() == after && doc.selectedEntity() == gap && doc.selectedCount() == 1,
+              "Drop Redo restores the selection made before Undo");
+        CHECK(doc.undo() && order() == before && doc.selectedEntity() == a && doc.selectedCount() == 2 &&
+              doc.selectionOrder().front() == b && doc.redo() && doc.selectedEntity() == gap,
+              "Repeated drop replay exchanges the live membership and primary");
         CHECK(drop(b, {}, 2) && order().front() == gap && doc.parentOf(a) == b &&
               drop(b, gap, -1) && order() == after, "End and before move the complete branch");
         doc.evaluateHierarchy(jobs);
@@ -17534,6 +17540,39 @@ static void testPortableUngroup(JobSystem& jobs) {
     const auto wrapped = dense.orderedGuids();
     CHECK(dense.undo() && dense.orderedGuids() == promoted && dense.redo() && dense.orderedGuids() == wrapped,
           "Dense wrapper restores authored order");
+
+    {
+        SceneStore doc;
+        std::vector<EntityId> objects;
+        for (int i = 0; i < 256; ++i) {
+            EntityCreateDesc desc{};
+            desc.kind = EntityKind::Group;
+            objects.push_back(doc.createEntity(desc));
+        }
+        const auto primary = objects.back();
+        doc.setSelectionWithPrimary(objects, primary);
+        const auto id = doc.createGroup({}, "New");
+        const auto key = doc.guids()[doc.toDense(id)];
+        CHECK(doc.undo() && doc.selectedCount() == objects.size() && doc.selectedEntity() == primary,
+              "Create Undo restores a large selection and its own focus");
+        doc.clearSelection();
+        CHECK(doc.redo() && doc.selectedEntity() == doc.findByGuid(key), "Created selection follows its GUID");
+        doc.clearSelection();
+        CHECK(doc.undo() && doc.selectedCount() == 0, "A cleared opposite remains empty");
+        const auto emptyBytes = doc.historyBytes();
+        doc.setSelectionWithPrimary(objects, primary);
+        CHECK(doc.redo() && doc.selectedCount() == 0 && doc.undo() && doc.selectedEntity() == primary &&
+              doc.historyBytes() == emptyBytes, "An exchange releases the larger saved selection");
+        doc.setSelectionWithPrimary(objects, primary);
+        CHECK(doc.redo() && doc.historyBytes() >= emptyBytes + objects.size() * sizeof(Guid128),
+              "Account for live selection growth on Redo");
+        const auto fullBytes = doc.historyBytes();
+        CHECK(doc.beginAtomicBatch(2) && doc.createGroup({}, "Rollback").isValid() &&
+              doc.rollbackAtomicBatch() && doc.historyBytes() == fullBytes && doc.selectedCount() == 0,
+              "Rollback releases temporary selection without charging an opposite");
+        CHECK(doc.undo() && doc.historyBytes() == emptyBytes && doc.selectedEntity() == primary &&
+              doc.selectedCount() == objects.size(), "Rollback retains the earlier exchange");
+    }
 
     SceneStore families;
     CommandBus commands;

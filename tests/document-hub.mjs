@@ -10,7 +10,7 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {once} from 'node:events';
 import {launch,ready} from '../tools/browser.mjs';
 import {repoRoot,option,decodeNativeEnvelope} from './native-test-harness.mjs';
-import {documentHierarchy,parentAssignment,absolutePosition,objectSelection,groupInspection} from './document-hierarchy.mjs';
+import {documentHierarchy,parentAssignment,absolutePosition,objectSelection,groupInspection,hierarchyReplay} from './document-hierarchy.mjs';
 import {instrumentShell,traceBrowser} from './ungroup-trace-web.mjs';
 import {documentInput,browserInput} from './document-input.mjs';
 
@@ -116,7 +116,7 @@ try{
   const digest=async path=>createHash('sha256').update(await readFile(path)).digest('hex');
   const embeddedHub=await digest(join(profile,'Frame','frame-hub.exe'));
   assert.equal(embeddedHub,await digest(join(release,'frame-hub.exe')),'Wrong Hub payload in the shipped EXE');
-  const report={role,second:'proxy',embeddedHub,coreSourceId:core,input:{},parent:{},position:{},selection:{},inspection:{}};
+  const report={role,second:'proxy',embeddedHub,coreSourceId:core,input:{},parent:{},position:{},selection:{},inspection:{},replay:{}};
   for(const [kind,target] of [['pwa',webId],['native',nativeId]]){
     const call=async(tool,args={})=>{
       assert.equal(desktop.exitCode,null);
@@ -136,9 +136,9 @@ try{
     // Count actual C++ entries and successful CommandService steps. The
     // first counter detects moves outside an Update ticket.
     const counters=async()=>{
-      if(kind==='pwa')return page.evaluate(()=>Array.from({length:16},(_,i)=>window.testGestureCount(i)));
+      if(kind==='pwa')return page.evaluate(()=>Array.from({length:20},(_,i)=>window.testGestureCount(i)));
       const data=await readFile(tracePath,'utf8');
-      return Array.from({length:16},(_,i)=>data.split(String.fromCharCode(48+i)).length-1);
+      return Array.from({length:20},(_,i)=>data.split(String.fromCharCode(48+i)).length-1);
     };
     const start=trace?await counters():null;
     report.parent[kind]=await parentAssignment((trace?'Trace ':'Hub ')+kind,call);
@@ -168,20 +168,32 @@ try{
       (report.selectionTrace??={})[kind]=observed;
     }
     report.inspection[kind]=await groupInspection((trace?'Trace ':'Hub ')+kind,call);
-    const inputStart=trace?await counters():null;
+    const replayStart=trace?await counters():null;
     if(trace){
-      const delta=inputStart.map((n,i)=>n-inspectStart[i]);
+      const delta=replayStart.map((n,i)=>n-inspectStart[i]);
       const observed={projections:delta[13],steps:delta[14],unowned:delta[15]};
       console.log(kind,'inspection trace',observed);
       assert.deepEqual(observed,{projections:10,steps:10,unowned:0});
       (report.inspectionTrace??={})[kind]=observed;
+    }
+    report.replay[kind]=await hierarchyReplay((trace?'Trace ':'Hub ')+kind,call);
+    const inputStart=trace?await counters():null;
+    if(trace){
+      const api=inputStart.slice(16).map((n,i)=>n-replayStart[i+16]);
+      console.log(kind,'API history steps, Undo, Redo, unowned',api);
+      assert.deepEqual(api,[30,15,15,0]);
+      (report.historySteps??={})[kind]={api};
     }
     report.input[kind]=await documentInput(kind,call,kind==='native'?winInput:browserInput(page));
     if(trace){
       const delta=(await counters()).map((n,i)=>n-inputStart[i]);
       const selections={selections:delta[5],toggles:delta[10],steps:delta[11],unowned:delta[12]};
       console.log(kind,'Browser selection trace',selections);
-      assert.deepEqual(selections,{selections:17,toggles:7,steps:17,unowned:0});
+      assert.deepEqual(selections,{selections:20,toggles:7,steps:20,unowned:0});
+      const keyboard=delta.slice(16);
+      console.log(kind,'keyboard history steps, Undo, Redo, unowned',keyboard);
+      assert.deepEqual(keyboard,[12,7,5,0]);
+      report.historySteps[kind].keyboard=keyboard;
       (report.browserSelectionTrace??={})[kind]=selections;
       const observed={unowned:delta[0],moves:delta[1],updates:delta[2],transforms:delta[3],parents:delta[4],positions:delta[6],forward:delta[7],inverse:delta[8]};
       console.log(kind,'input trace',observed);

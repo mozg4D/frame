@@ -366,9 +366,42 @@ u32 SceneStore::reclaimUnreferencedMeshes(std::vector<CanonicalMesh>& meshes, st
     return reclaimed;
 }
 
-bool SceneStore::applyHistoryOp(const HistoryOp& op, bool isUndo) {
+HistorySelection SceneStore::captureSelection() const {
+    HistorySelection result{};
+    result.ordered.reserve(selectionOrder().size());
+    const auto primary = selectedEntity();
+    for (const auto id : selectionOrder()) {
+        result.ordered.push_back(guids_[handles_.toDense(id)]);
+        if (id == primary) result.primary = result.ordered.back();
+    }
+    return result;
+}
+
+bool SceneStore::exchangeSelection(HistorySelection& saved) {
+    std::vector<EntityId> restored;
+    restored.reserve(saved.ordered.size());
+    for (const auto& guid : saved.ordered) {
+        const auto id = findByGuid(guid);
+        if (!id.isValid()) return false;
+        restored.push_back(id);
+    }
+    const auto primary = findByGuid(saved.primary);
+    if (saved.primary.isValid() && !primary.isValid()) return false;
+    // Rollback discards staged entries. Do not allocate a Redo snapshot
+    // under pressure or charge one to the retained Redo branch.
+    if (!atomic_.active) {
+        auto live = captureSelection();
+        historyBytes_ -= vectorHeapBytes(saved.ordered);
+        saved = std::move(live);
+        historyBytes_ += vectorHeapBytes(saved.ordered);
+    }
+    setSelectionWithPrimary(restored, primary);
+    return true;
+}
+
+bool SceneStore::applyHistoryOp(HistoryOp& op, bool isUndo) {
     bool ok = true;
-    std::visit([&](const auto& item) {
+    std::visit([&](auto& item) {
         using T = std::decay_t<decltype(item)>;
         if constexpr (std::is_same_v<T, TransformDeltaEntry>) {
             for (const auto& ti : item.items) {
@@ -437,28 +470,16 @@ bool SceneStore::applyHistoryOp(const HistoryOp& op, bool isUndo) {
             auto local = localTransforms_[toDense(target)];
             if (!editor::writePosition(local, item.change, isUndo)) { ok = false; return; }
             setLocalTransform(target, local);
+        } else if constexpr (std::is_same_v<T, HistoryRowsOp>) {
+            ok = exchangeSelection(item.selection);
+            if (ok) writeRowKeys(item, isUndo);
         } else if constexpr (std::is_same_v<T, HistoryReparentOp>) {
             EntityId id = findByGuid(item.entityGuid);
             if (!id.isValid()) { ok = false; return; }
             const Guid128 targetPGuid = isUndo ? item.beforeParentGuid : item.afterParentGuid;
             EntityId pId = targetPGuid.isValid() ? findByGuid(targetPGuid) : EntityId::invalid();
             if (targetPGuid.isValid() && !pId.isValid()) { ok = false; return; }
-            if (item.swapSelection) {
-                std::vector<EntityId> restored;
-                restored.reserve(item.selection.size());
-                for (const auto& g : item.selection) {
-                    if (auto selected = findByGuid(g); selected.isValid()) restored.push_back(selected);
-                }
-                std::vector<Guid128> current;
-                current.reserve(selectionOrder().size());
-                for (const auto selected : selectionOrder()) current.push_back(guids_[handles_.toDense(selected)]);
-                const auto primary = primarySelected_.isValid() ? guids_[handles_.toDense(primarySelected_)] : Guid128{};
-                setSelectionWithPrimary(restored, findByGuid(item.primary));
-                historyBytes_ -= vectorHeapBytes(item.selection);
-                item.selection = std::move(current);
-                item.primary = primary;
-                historyBytes_ += vectorHeapBytes(item.selection);
-            }
+            if (item.selection && !exchangeSelection(*item.selection)) { ok = false; return; }
             const u32 slot = handles_.toDense(id);
             parentSlots_[slot]     = pId.isValid() ? handles_.toDense(pId) : kInvalidU32;
             localTransforms_[slot] = isUndo ? item.beforeLocal : item.afterLocal;
@@ -582,7 +603,7 @@ bool SceneStore::undo() {
     return true;
 }
 
-bool SceneStore::replayUndo(const HistoryEntry& entry) {
+bool SceneStore::replayUndo(HistoryEntry& entry) {
     bool restored = true;
     // Preserve navigated Camera world frames across non-authored-camera hierarchy/reparent/object-copy Undo
     // (AGENTS.md:57,58: navigated cameras keep their frames; newly restored copied cameras keep authored placement)
@@ -669,7 +690,7 @@ bool SceneStore::redo() {
     {
         ScopedHistoryReplay replay(historyReplay_);
         std::vector<EntityId> pendingDestroy;
-        for (const auto& op : entry.ops) {
+        for (auto& op : entry.ops) {
             if (const auto* delOp = std::get_if<HistoryEntityDeleteOp>(&op)) {
                 const EntityId id = findByGuid(delOp->snap.guid);
                 if (id.isValid()) pendingDestroy.push_back(id);

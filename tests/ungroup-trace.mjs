@@ -171,14 +171,15 @@ assert.ok(map.subarray(0,256).includes('Timestamp is '+stamp.toString(16)+' '));
 assert.match(map.toString(),/\?editHierarchy@editor@frame@@.*frame_scene:ungroup.cpp.obj/);
 assert.ok(symbols.includes(symbol+'('),'Expected planner or its inlined sort helpers');
 const exportsOf = bytes=>WebAssembly.Module.exports(new WebAssembly.Module(bytes)).map(e=>e.name);
-const exports = exportsOf(wasm);
+const exports = exportsOf(wasm), shipped = exportsOf(production);
+const probes = ['frame_test_gesture_count','frame_test_ungroup_entries','frame_test_history'];
 for (const name of ['frame_wasm_edit_hierarchy_v1','frame_wasm_move_rows_v1',
   'frame_wasm_order_selection_v1','frame_wasm_toggle_selection_v1','frame_wasm_change_parent_v1',
-  'frame_wasm_position_v1','frame_wasm_replay_position_v1','frame_test_gesture_count','frame_test_ungroup_entries']) {
+  'frame_wasm_position_v1','frame_wasm_replay_position_v1','frame_wasm_inspect_groups_v1',...probes]) {
   assert.ok(exports.includes(name) && symbols.includes(':'+name));
 }
-assert.deepEqual(exports.filter(e=>!['frame_test_ungroup_entries','frame_test_gesture_count'].includes(e)).sort(),exportsOf(production).sort());
-assert.ok(!exportsOf(production).includes('frame_test_ungroup_entries'));
+assert.deepEqual(exports.filter(e=>!probes.includes(e)).sort(),shipped.sort());
+assert.ok(!shipped.some(e=>e.startsWith('frame_test_')));
 for (const name of ['testBypass','testUnowned','testSkipPlanner'])
   assert.ok(image.includes(name) && !release.includes(name));
 assert.ok(!html.includes('window.testTrace'));

@@ -289,6 +289,20 @@ bool SceneStore::wouldReparentCreateTargetCycle(EntityId id, EntityId newParent)
     return false;
 }
 
+void SceneStore::writeRowKeys(const HistoryRowsOp& edit, bool inverse) {
+    for (const auto& key : edit.keys) {
+        const auto slot = handles_.toDense(findByGuid(key.guid));
+        if (slot == kInvalidU32) continue;
+        siblingOrders_[slot] = inverse ? key.before : key.after;
+        noteSiblingOrder(siblingOrders_[slot]);
+    }
+    hasCustomSiblingOrder_ = !inverse || edit.wasCustom;
+    if (edit.keys.empty()) return;
+    ++structureRevision_;
+    if (hasCadGenerators()) ++cadGeneratorRevision_;
+    fullGpuUploadPending_ = true;
+}
+
 bool SceneStore::moveBrowserRows(std::span<const EntityId> roots, EntityId target, int zone) {
     using editor::RowRole;
     if (zone != 2 && !isAlive(target)) return false;
@@ -318,8 +332,8 @@ bool SceneStore::moveBrowserRows(std::span<const EntityId> roots, EntityId targe
 
     // Preserve unrelated keys. If a gap is full, shift successors only
     // until the next free key. Record changes by stable identity for replay.
-    struct OrderChange { Guid128 guid; i32 before, after; };
-    const auto changes = std::make_shared<std::vector<OrderChange>>();
+    HistoryRowsOp state{};
+    state.wasCustom = hasCustomSiblingOrder_;
     int64_t last = kInvalidSiblingOrder;
     for (u32 i = 0; i < count(); ++i) {
         const u32 source = rows[i].source;
@@ -329,12 +343,9 @@ bool SceneStore::moveBrowserRows(std::span<const EntityId> roots, EntityId targe
         const int64_t preferred = rows[source].role == RowRole::Still ? old :
             (i ? last + 1 : static_cast<int64_t>(firstSiblingOrder_) - static_cast<int64_t>(count()));
         last = std::clamp(preferred, last + 1, upper);
-        if (old != last) changes->push_back({guids_[s], old, static_cast<i32>(last)});
+        if (old != last) state.keys.push_back({guids_[s], old, static_cast<i32>(last)});
     }
-    const bool wasCustom = hasCustomSiblingOrder_;
-    const auto primary = guid(primarySelected_);
-    std::vector<Guid128> selection;
-    for (EntityId id : selectionOrder()) selection.push_back(guid(id));
+    state.selection = captureSelection();
     HistoryEntry hist{};
     hist.label = (zone == 0 || zone == 2) ? "Reparent" : "Reorder";
     hist.ops.reserve(roots.size() + 1);
@@ -347,24 +358,6 @@ bool SceneStore::moveBrowserRows(std::span<const EntityId> roots, EntityId targe
         if (!prepareParentFrame(slot, after.isValid() ? handles_.toDense(after) : kInvalidU32, local)) return false;
         hist.ops.push_back(HistoryReparentOp{guid(id), guid(before), guid(after), localTransforms_[slot], local});
     }
-    HistoryCustomOp state{};
-    state.approxBytes = vectorHeapBytes(*changes) + vectorHeapBytes(selection) + 256;
-    const auto restore = [this, changes, primary, selected = std::make_shared<std::vector<Guid128>>(std::move(selection))]
-                         (bool redo, bool custom) {
-        for (const auto& change : *changes) {
-            const u32 s = handles_.toDense(findByGuid(change.guid));
-            if (s != kInvalidU32) siblingOrders_[s] = redo ? change.after : change.before;
-        }
-        hasCustomSiblingOrder_ = custom;
-        ++structureRevision_;
-        if (hasCadGenerators()) ++cadGeneratorRevision_;
-        fullGpuUploadPending_ = true;
-        std::vector<EntityId> ids;
-        for (auto g : *selected) if (auto id = findByGuid(g); id.isValid()) ids.push_back(id);
-        setSelectionWithPrimary(ids, findByGuid(primary));
-    };
-    state.undoFn = [restore, wasCustom] { restore(false, wasCustom); };
-    state.redoFn = [restore] { restore(true, true); };
     // A failed inverse or an overflowing local on any root rejects the entire
     // drop, including row keys. Every entry above still refers to the same scene.
     for (const auto& op : hist.ops) {
@@ -374,8 +367,7 @@ bool SceneStore::moveBrowserRows(std::span<const EntityId> roots, EntityId targe
                            parent.isValid() ? handles_.toDense(findByGuid(parent)) : kInvalidU32, edit.afterLocal);
     }
     if (last >= nextSiblingOrder_) nextSiblingOrder_ = static_cast<i32>(last + 16);
-    for (const auto& change : *changes) noteSiblingOrder(change.after);
-    state.redoFn();
+    writeRowKeys(state, false);
     hist.ops.push_back(std::move(state));
     commitHistory(std::move(hist));
     return true;
@@ -903,18 +895,15 @@ u32 SceneStore::applyHierarchy(editor::HierarchyOp op, std::span<const EntityId>
         for (const auto& w : writes) if (w.parent == newGroup &&
             wouldReparentCreateTargetCycle(entity(w.node), parent)) return 0;
     }
-    const bool wasCustom = hasCustomSiblingOrder_;
-    const auto beforePrimary = guid(primarySelected_);
-    std::vector<Guid128> before;
-    if (recordUndo) for (EntityId id : selectionOrder()) before.push_back(guid(id));
+    HistoryRowsOp state{};
+    state.wasCustom = hasCustomSiblingOrder_;
+    if (recordUndo) state.selection = captureSelection();
 
     // Translate the portable placement anchors into the store's order keys.
     // Creating a group at the front costs one key. A sole promoted child can
     // take its removed parent's key without inspecting unrelated siblings.
-    struct OrderChange { Guid128 guid; i32 before, after; };
-    const auto changes = std::make_shared<std::vector<OrderChange>>();
     auto assign = [&](u32 s, i32 key) {
-        if (siblingOrders_[s] != key) changes->push_back({guids_[s], siblingOrders_[s], key});
+        if (siblingOrders_[s] != key) state.keys.push_back({guids_[s], siblingOrders_[s], key});
     };
     const bool creates = writes.front().node == newGroup;
     const u32 anchor = slot(writes.front().anchor);
@@ -940,7 +929,7 @@ u32 SceneStore::applyHierarchy(editor::HierarchyOp op, std::span<const EntityId>
     if (dense) {
         // An import or repeated splice may exhaust the guaranteed gap. Walk
         // authoring order once, keeping unrelated keys as soon as a gap opens.
-        changes->clear();
+        state.keys.clear();
         std::unordered_map<u32, size_t> splices;
         for (size_t i = 0; i < writes.size(); ++i)
             if (writes[i].removes()) splices.emplace(slot(writes[i].node), i);
@@ -985,32 +974,10 @@ u32 SceneStore::applyHierarchy(editor::HierarchyOp op, std::span<const EntityId>
         if (w.removes()) groups.push_back(id);
         if (w.selects()) selected.push_back(id);
     }
-    if (recordUndo) {
-        std::vector<Guid128> after;
-        for (EntityId id : selected) after.push_back(guid(id));
-        const Guid128 afterPrimary = after.empty() ? Guid128{} : after.front();
-        const auto bytes = vectorHeapBytes(*changes) + vectorHeapBytes(before) + vectorHeapBytes(after);
-        auto restore = [this, changes](bool redo, bool custom, const std::vector<Guid128>& selection, Guid128 primary) {
-            for (const auto& change : *changes) {
-                const u32 s = handles_.toDense(findByGuid(change.guid));
-                if (s != kInvalidU32) siblingOrders_[s] = redo ? change.after : change.before;
-            }
-            hasCustomSiblingOrder_ = custom;
-            ++structureRevision_;
-            std::vector<EntityId> restored;
-            for (Guid128 g : selection) if (auto id = findByGuid(g); id.isValid()) restored.push_back(id);
-            setSelectionWithPrimary(restored, findByGuid(primary));
-        };
-        HistoryCustomOp state{};
-        state.undoFn = [restore, wasCustom, before = std::move(before), beforePrimary]() {
-            restore(false, wasCustom, before, beforePrimary);
-        };
-        state.redoFn = [restore, after = std::move(after), afterPrimary]() {
-            restore(true, true, after, afterPrimary);
-        };
-        state.approxBytes = bytes + 2 * sizeof(restore) + 192;
-        hist.ops.push_back(std::move(state));
-    }
+    // The created row must exist before Redo can select it. Conversely,
+    // Undo must restore removed groups before it can recover their focus.
+    writeRowKeys(state, false);
+    if (recordUndo) hist.ops.push_back(std::move(state));
 
     for (const auto& w : writes) {
         if (w.node == newGroup || w.removes()) continue;
@@ -1033,11 +1000,6 @@ u32 SceneStore::applyHierarchy(editor::HierarchyOp op, std::span<const EntityId>
         snap.flags &= static_cast<u8>(~kEntitySelected);
         hist.ops.push_back(HistoryEntityDeleteOp{std::move(snap), {}});
     }
-    for (const auto& change : *changes) {
-        siblingOrders_[handles_.toDense(findByGuid(change.guid))] = change.after;
-        noteSiblingOrder(change.after);
-    }
-    hasCustomSiblingOrder_ = true;
     setSelectionWithPrimary(selected, selected.empty() ? EntityId::invalid() : selected.front());
     if (!groups.empty()) destroyEntitiesBatch(groups);
     if (recordUndo) commitHistory(std::move(hist));

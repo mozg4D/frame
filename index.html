@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-nUnliLzpzgJYijqY6p/dTp0lx5k3m7QsYQT6GNrHBuA=">
-<meta name="frame-version" content="2026 24 dec 06:04">
+<meta name="frame-wasm" content="sha256-KNlKJdinI2ZWM2uEngP5XBWVv1Yo+jNikCYRdE0ncmY=">
+<meta name="frame-version" content="2026 24 dec 06:54">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -56586,17 +56586,39 @@ fn occupied(p:vec2i,channel:u32)->bool{
       }
       finally{if(record.reserved){if(renderer===record.gpu&&(record.gpu.historyEpoch||0)===epoch)undoReservedBytes-=record.bytes;record.reserved=false;}}
     }
-    let historySerial=Promise.resolve(),historyRequests=0;
-    function requestHistory(back){
+    let historySerial=Promise.resolve(),historyRequests=0,enqueueHistory;
+    function requestHistory(back,admitted=false){
       const space=scene,pending=[objectActionQueue,polygonClick,selectionPending,selectionQueue,editSerial,gizmoSession?.completion];
       historyRequests++;
-      const task=historySerial.then(async()=>{
-        await Promise.all(pending);await editSerial;await selectionQueue;
-        if(scene!==space)return;
-        if(polygonTools.mode){endPolygonTool();renderAttributes();}
-        await (back?undoEdit():redoEdit());await selectionQueue;
-      }).finally(()=>{historyRequests--;});
-      historySerial=task.catch(()=>{});return task;
+      // Reserve the FIFO immediately. Publish historySerial only after this
+      // slot starts, since earlier API calls wait for that promise to settle.
+      const enter=open=>{
+        const task=historySerial.then(async()=>{
+          await Promise.all(pending);await editSerial;await selectionQueue;
+          if(scene!==space)return;
+          // Let a pending gesture finish with its own ticket before opening
+          // History. API and batch calls already own the enclosing command.
+          const ticket=open?open():0;
+          // An ignored shortcut during a gesture is a cancelled input.
+          // Window callers still need the same BUSY code as the public API.
+          if(open&&!ticket)throw Object.assign(Error('History is busy'),{name:'AbortError',code:'BUSY'});
+          let completed=false;
+          try{
+            if(polygonTools.mode){endPolygonTool();renderAttributes();}
+            await (back?undoEdit():redoEdit());
+            await selectionQueue;
+            completed=true;
+          }finally{
+            if(ticket){
+              FrameWasmCore.commandStep(ticket,completed);
+              FrameWasmCore.closeCommand(ticket);
+            }
+          }
+        });
+        historySerial=task.catch(()=>{});
+        return task;
+      };
+      return (admitted?enter():enqueueHistory(enter)).finally(()=>{historyRequests--;});
     }
     async function undoEdit(){
       if (editDrag || gizmoSession || editFinishing || undoBusy || button.disabled)
@@ -71879,6 +71901,11 @@ return splinePipelinePromise;
           finally{close();activate();await slot.writes;lease?.release(failure?.message);}
         });tail=task;return task;
       }
+      function openEditorCommand(operation,count,atomic,keepGoing){
+        return FrameWasmCore.openCommand(operation,count,atomic,keepGoing,
+          api.transforming||heldPointers.size||boxDrag||drag||numericSession||treeGesture);
+      }
+      enqueueHistory=enter=>enqueueCommand(()=>enter(()=>openEditorCommand(editorOperations['edit.history'],1,false,false)));
       async function settleDocument(replace = false) {
         await api.ready;
         if (replace && (canvas.dataset.ready === 'error' || !scene || FrameAuthorData.ready === false)) {
@@ -72037,6 +72064,7 @@ return splinePipelinePromise;
         const preSeq = atomic && typeof transformSequence !== 'undefined' ? transformSequence : 0;
         const originalObjects = atomic && elementMode === 'object' ?
           [...selected].map(id => node(id)?.nativeHash || id) : null;
+        const originalPrimary = originalObjects?.indexOf(node(focusId)?.nativeHash || focusId);
         let savedUIRedo = null, savedMetaRedo = null;
         if (atomic) {
           savedUIRedo = globalThis.frameSwapUIRedo(null);
@@ -72145,7 +72173,8 @@ return splinePipelinePromise;
                 // GPU selection completion can trail a UI snapshot restore.
                 // Rebind both owners, even when the Browser already looks correct.
                 await selectionQueue;
-                await choose(refs(originalObjects));
+                const restored = refs(originalObjects);
+                await choose(restored, restored[originalPrimary] ?? null);
                 await selectionQueue;
               }
               return receipt(rolledBack);
@@ -75703,7 +75732,7 @@ return splinePipelinePromise;
         reqObj({ action: choice('undo', 'redo') }, 'action'),
         false,
         async a => {
-          await requestHistory(a.action === 'undo');
+          await requestHistory(a.action === 'undo',true);
           await settle();
           return selectionInfo();
         }
@@ -76613,8 +76642,7 @@ return splinePipelinePromise;
           if(direct||batch){
             if(batch && input.atomic && input.continueOnError)
               fail('INVALID_ARGUMENT','atomic:true cannot be combined with continueOnError:true');
-            ticket=FrameWasmCore.openCommand(operation,batch?input.commands.length:1,
-              input.atomic,input.continueOnError,api.transforming||heldPointers.size||boxDrag||drag||numericSession||treeGesture);
+            ticket=openEditorCommand(operation,batch?input.commands.length:1,input.atomic,input.continueOnError);
             if(!ticket)fail('BUSY','Finish the active editor gesture first');
           }
           const id = ++sequence;

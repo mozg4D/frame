@@ -22,6 +22,7 @@
 #include <atomic>
 #include <cmath>
 #include <functional>
+#include <optional>
 #include <span>
 #include <string>
 #include <unordered_map>
@@ -448,17 +449,29 @@ struct HistoryPositionOp {
     editor::PositionChange change;
 };
 
+// Ordered membership and primary focus are independent. Only one side of
+// a history exchange is stored. A replay collects the other side by GUID.
+struct HistorySelection {
+    std::vector<Guid128> ordered;
+    Guid128 primary{};
+};
+
+struct HistoryRowsOp {
+    struct Key { Guid128 guid; i32 before, after; };
+    std::vector<Key> keys;
+    bool wasCustom = false;
+    HistorySelection selection;
+};
+
 struct HistoryReparentOp {
     Guid128 entityGuid{};
     Guid128 beforeParentGuid{};
     Guid128 afterParentGuid{};
     Mat4d   beforeLocal = Mat4d::identity();
     Mat4d   afterLocal  = Mat4d::identity();
-    // A direct parent edit swaps the live selection with its snapshot on
-    // each replay. Group and drag transactions keep their own selection op.
-    bool swapSelection = false;
-    mutable std::vector<Guid128> selection{};
-    mutable Guid128 primary{};
+    // One exchange for an entire drop or group edit lives in HistoryRowsOp.
+    // A standalone parent assignment owns its own exchange.
+    std::optional<HistorySelection> selection{};
 };
 
 enum class EntityMetaField : u8 {
@@ -579,6 +592,7 @@ using HistoryOp = std::variant<
     HistoryEntityDeleteOp,
     HistoryBatchDeleteOp,
     HistoryReparentOp,
+    HistoryRowsOp,
     HistoryPositionOp,
     HistoryEntityMetaOp,
     HistoryMaterialOp,
@@ -653,6 +667,7 @@ public:
     void setSelection(std::span<const EntityId> ids);
     bool selectObjectRows(std::span<const EntityId> requested, bool toggle = false);
     void setSelectionWithPrimary(std::span<const EntityId> ids, EntityId primary);
+    HistorySelection captureSelection() const;
     void setHovered(EntityId id);
     void clearSelection();
     void selectSingle(EntityId id);
@@ -1218,8 +1233,10 @@ private:
     void packOccurrence(const EvaluatedOccurrence& occ, GpuInstanceData& dst) const;
     void applyConvertedSnapInPlace(EntityId target, const EntitySnapshot& snap);
     void publishHistory(HistoryEntry&& entry);
-    bool replayUndo(const HistoryEntry& entry);
-    bool applyHistoryOp(const HistoryOp& op, bool isUndo);
+    bool exchangeSelection(HistorySelection& saved);
+    void writeRowKeys(const HistoryRowsOp& edit, bool inverse);
+    bool replayUndo(HistoryEntry& entry);
+    bool applyHistoryOp(HistoryOp& op, bool isUndo);
     void enforceHistoryBudget();
     void prepareHistoryTextureLeases(HistoryEntry& entry) const;
     void adjustHistoryTextureLeases(const HistoryEntry& entry, bool retain);

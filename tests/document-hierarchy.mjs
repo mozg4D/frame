@@ -460,3 +460,130 @@ export async function groupInspection(host,call,raw){
   console.log('PASS',host,checks,'group inspection states, direct sources, projected helpers, descendant bounds and replay');
   return checks;
 }
+
+// A hierarchy edit exchanges the selection at replay time. The primary row
+// may not be the first selected row in authored order. A position edit must
+// leave both alone. Check a second exchange and a cleared opposite as well.
+export async function hierarchyReplay(host,call,raw){
+  const x=42.25,ids=new Map();
+  const hash=name=>name==null?null:ids.get(name);
+  const create=async name=>ids.set(name,(await call('scene.create',{name,type:'group'})).hash);
+  const pos=()=>call('transform.set',{ids:[hash('B')],coordinates:'world',channel:'position',axis:0,value:x});
+  const assign=()=>call('scene.update',{id:hash('A'),parent:hash('B')});
+  const select=(...names)=>call('scene.select',{ids:names.map(hash)});
+  const undo=()=>call('edit.history',{action:'undo'});
+  const redo=()=>call('edit.history',{action:'redo'});
+  const base=[['B'],['Gap'],['A']],moved=[['B',null,x],['Gap'],['A']];
+  const adopted=[moved[0],['Gap'],['A','B',-x,0]];
+  const wrapped=[['Group',null,x],['B','Group',0,x],['Gap'],['A','Group',-x,0]];
+  let checks=0;
+  for(const [op,before,after] of [
+    ['create',moved,[['New'],...moved]],
+    ['group',moved,wrapped],
+    ['ungroup',adopted,[['A'],['Gap']]],
+    ['parent',moved,adopted],
+    ['position',base,moved]
+  ]){
+    const exchange=op!=='position';
+    const check=async (phase,rows,selection,primary)=>{
+      const state=await call('scene.inspect'),label=op+' '+phase;
+      assertDocument(host,label,state,rows,selection,hash);
+      assert.equal(state.selection.primary,hash(primary),host+' '+label+' primary');
+      assert.equal(state.selection.count,selection.length);
+      checks++;
+    };
+    await call('scene.new');
+    ids.clear();
+    for(const name of ['A','Gap','B'])await create(name);
+    if(exchange)await pos();
+    if(op==='ungroup')await assign();
+    await select('A','Gap');
+    await check('before',before,['Gap','A'],'A');
+    if(op==='create')await create('New');
+    if(op==='group')ids.set('Group',(await call('scene.group',{ids:[hash('A'),hash('B')]})).hash);
+    if(op==='ungroup')await call('scene.ungroup',{ids:[hash('B')]});
+    if(op==='parent')await assign();
+    if(op==='position')await pos();
+    const result={create:'New',group:'Group',ungroup:'A',position:'B'}[op];
+    await check('edit',after,result?[result]:['Gap','A'],result??'A');
+    const atUndo=op==='ungroup'?['A','Gap']:['Gap','A'];
+    await select('Gap','A');
+    await check('before Undo',after,atUndo,'Gap');
+    await undo();
+    await check('Undo',before,['Gap','A'],exchange?'A':'Gap');
+    await select('Gap','B');
+    await check('before Redo',before,['B','Gap'],'Gap');
+    await redo();
+    await check('Redo',after,exchange?atUndo:['B','Gap'],'Gap');
+    await undo();
+    await check('next Undo',before,['B','Gap'],'Gap');
+    await select();
+    await redo();
+    await check('Redo after clear',after,exchange?atUndo:[],exchange?'Gap':null);
+    await select(result??'B');
+    await undo();
+    await check('Undo to clear',before,exchange?[]:['B'],exchange?null:'B');
+    await redo();
+    await check('new focus',after,[result??'B'],result??'B');
+  }
+
+  if(raw){
+    await call('scene.new');
+    ids.clear();
+    for(const name of ['A','Gap','B'])await create(name);
+    await pos();
+    await select('A','Gap');
+    const commands=[
+      {name:'scene.create',as:'added',args:{type:'group',name:'New'}},
+      {name:'scene.update',args:{id:hash('A'),parent:{$ref:'added.hash'}}}
+    ];
+    const done=await raw('api.batch',{atomic:true,commands});
+    assert.equal(done.ok,true);
+    ids.set('New',done.results[0].result.hash);
+    const after=[['New'],moved[0],['Gap'],['A','New']];
+    async function check(step,rows,selection,primary){
+      const s=await call('scene.inspect');
+      assertDocument(host,step,s,rows,selection,hash);
+      assert.equal(s.selection.primary,hash(primary),host+' '+step+' primary');
+      checks++;
+    }
+    await check('atomic edit',after,['New'],'New');
+    await select('Gap','A');
+    await undo();
+    await check('atomic Undo',moved,['Gap','A'],'A');
+    const aborted=await raw('api.batch',{atomic:true,commands:[
+      ...commands,{name:'scene.ungroup',args:{ids:['f'.repeat(32)]}}
+    ]});
+    assert.equal(aborted.failedIndex,2);
+    assert.equal(aborted.rolledBack,true);
+    assert.equal(aborted.completed,0);
+    await check('rollback keeps focus',moved,['Gap','A'],'A');
+    await select('Gap','B');
+    await redo();
+    await check('retained atomic Redo',after,['Gap','A'],'Gap');
+    await undo();
+    await check('second atomic Undo',moved,['B','Gap'],'Gap');
+  }
+  console.log('PASS',host,checks,'hierarchy replay states, live membership and primary, clear and second exchange');
+  return checks;
+}
+
+// Submit five requests without awaiting any single call. Window shortcuts
+// and API requests must observe the same chronological order.
+export async function historyFifo(page){
+  const states=await page.evaluate(async () => {
+    await frameAI.call('scene.new');
+    const create=name=>frameAI.call('scene.create',{type:'group',name});
+    const inspect=()=>frameAI.call('scene.inspect');
+    const a=await create('A');
+    const [b,,before,,after]=await Promise.all([
+      create('B'),frameEngine.undoEdit(),inspect(),frameEngine.redoEdit(),inspect()
+    ]);
+    const names=new Map([[a.hash,'A'],[b.hash,'B']]);
+    const state=({objects,selection})=>[objects.map(o=>names.get(o.hash)),names.get(selection.primary)];
+    return [state(before),state(after)];
+  });
+  assert.deepEqual(states,[[['A'],'A'],[['B','A'],'B']]);
+  console.log('PASS browser API and window history in one FIFO, intermediate focus and restored ID');
+  return states;
+}

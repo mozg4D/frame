@@ -207,6 +207,14 @@ def public_rows(scan, sources, registry):
         locate(sources, WEB, 'function prepareParentChange(', 'function commitParentChanges('),
         'Preserve the row slot, cancel the shared ancestor path and write the new local frame. Host journals remain separate.',
         'U2.2', 'shared')
+    add('edit.history', 'portable keyboard admission',
+        locate(sources, WEB, 'function requestHistory(', 'enqueueHistory=enter=>enqueueCommand(', 'FrameWasmCore.openCommand(operation,') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_command_open_v1(', 'frame_wasm_command_step_v1(') +
+        locate(sources, APP, 'dispatchHistory(shortcutShift)', 'cmdBus.dispatch("edit.history"') +
+        locate(sources, 'editor/command_bus.cpp', 'service.open(', 'service.step(') +
+        locate(sources, 'editor/command_service.cpp', 'CommandService::open(', 'CommandService::step('),
+        'Admit a keyboard Undo or Redo once. Release its ticket after replay. The two journals still apply their own inverses.',
+        'U2.2', 'shared')
     add('scene.inspect', 'portable group description', locate(sources, 'editor/inspection.cpp', 'bool inspectGroups(') +
         locate(sources, 'editor/frame_ai_tools.cpp', 'return inspectGroups(rows)', 'inspection.read(scene,') +
         locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_inspect_groups_v1(') +
