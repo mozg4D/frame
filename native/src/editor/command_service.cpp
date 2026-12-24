@@ -8,9 +8,10 @@ namespace {
 // Pending migrations can only opt in if their effects are already journaled.
 // Moved commands derive eligibility exclusively from the typed registry.
 bool reversible(std::string_view name) {
-    if (const auto* spec = commandSpec(name)) return spec->history == HistoryPolicy::Reversible;
+    if (const auto* spec = commandSpec(name))
+        return spec->history == HistoryPolicy::Reversible || spec->history == HistoryPolicy::ReadOnly;
     constexpr std::string_view pending =
-        " app.describe scene.catalogue scene.inspect scene.create scene.update scene.duplicate scene.delete "
+        " app.describe scene.catalogue scene.create scene.update scene.duplicate scene.delete "
         "scene.connect scene.convert transform.set transform.apply "
         "mesh.inspect mesh.create mesh.replace mesh.edit mesh.toSplinePatch geometry.bevel "
         "spline.inspect spline.replace spline.rebuild spline.delete spline.border spline.tangents "
@@ -63,7 +64,8 @@ std::optional<uint32_t> BatchSymbols::resolve(std::string_view key, uint32_t ind
 }
 
 uint32_t CommandService::open(Operation op, uint32_t count, bool atomic, bool keepGoing, bool busy) {
-    if (owner_ || busy || !count || count > 1000 || (atomic && keepGoing)) return 0;
+    // Reads may observe a live gesture, but cannot steal another command or batch ticket.
+    if (owner_ || (busy && op != Operation::Inspect) || !count || count > 1000 || (atomic && keepGoing)) return 0;
     if (op != Operation::Batch) {
         if (count != 1 || atomic || keepGoing) return 0;
         bool known = false;

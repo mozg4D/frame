@@ -105,6 +105,11 @@ def link_report(registry, sources, desktop, wasm_dir):
     selection_abi = ['frame_wasm_order_selection_v1', 'frame_wasm_toggle_selection_v1']
     if not set(selection_abi) <= functions & set(exports) & refs:
         raise ValueError('Missing selection or toggle link evidence')
+    inspection = 'frame::editor::inspectGroups'
+    inspect_abi = 'frame_wasm_inspect_groups_v1'
+    if (inspection not in pc or 'inspection.cpp' not in objects or
+            inspect_abi not in functions or inspect_abi not in exports or inspect_abi not in refs):
+        raise ValueError('Missing group inspection link evidence')
     position = ['frame::editor::placePosition', 'frame::editor::writePosition']
     position_abi = ['frame_wasm_position_v1', 'frame_wasm_replay_position_v1']
     if ('position.cpp' not in objects or position[0] not in pc
@@ -122,6 +127,7 @@ def link_report(registry, sources, desktop, wasm_dir):
                    parentAssignment=dict(desktop=parent, selection=selection, selectionStandalone=selection in pc,
                                          selectionSortHelper=selection_sort, wasmExports=parent_abi),
                    selection=dict(desktop=selection, wasmExports=selection_abi),
+                   inspection=dict(desktop=inspection, wasmExport=inspect_abi, wasmStandalone=inspection in web),
                    position=dict(desktop=position[0], writeStandalone=position[1] in pc, wasmExports=position_abi),
                    browserDrop=dict(desktop=move, wasmExport=drop, wasmStandalone=move in web),
                    ungroup=dict(desktop=symbol, wasmExport=abi, wasmStandalone=symbol in web),

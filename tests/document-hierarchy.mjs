@@ -343,3 +343,120 @@ export async function objectSelection(host,call,raw) {
   console.log('PASS',host,checks,'selection states, ordered IDs, primary focus and replay');
   return checks;
 }
+
+// A group lists direct inputs in authored order. Bounds comprise real geometry
+// through arbitrary descendants. Empty helpers are view-sized and never inflate
+// a parent. Measure pixels via the public projection, independently of camera
+// layout, coordinate handedness, viewport size and the implementation's units.
+async function checkHelperPixels(host,call,bounds){
+  const {center,min,max}=bounds;
+  const r=max[1]-center[1];
+  assert.ok(r>0 && Number.isFinite(r),host+' positive helper radius');
+  assert.deepEqual(min,center.map(v=>v-r));
+  for(let k=0;k<3;k++)assert.ok(Math.abs(max[k]-center[k]-r)<1e-11);
+  const project=async (axis,d)=>(await call('view.project',{point:center.map((v,i)=>i===axis?v+d:v)})).screen;
+  // At an off-axis perspective point the smaller singular value gives
+  // pixels per world unit in the plane perpendicular to the view direction.
+  let xx=0,xy=0,yy=0;
+  for(let k=0;k<3;k++){
+    const a=await project(k,-r/16),b=await project(k,r/16);
+    assert.ok(a && b,host+' project visible helper');
+    const x=8*(b[0]-a[0]),y=8*(b[1]-a[1]);
+    xx+=x*x;xy+=x*y;yy+=y*y;
+  }
+  const px=Math.sqrt((xx+yy-Math.hypot(xx-yy,2*xy))/2);
+  assert.ok(Math.abs(px-12)<0.02,host+' empty group helper radius in pixels '+px);
+}
+
+export async function groupInspection(host,call,raw){
+  const ids=new Map(),hash=name=>name==null?null:ids.get(name);
+  const create=async(name,parent,type='group')=>{
+    const o=await call('scene.create',{type,name,...parent&&{parent:hash(parent)}});
+    ids.set(name,o.hash);
+  };
+  const roots=[['B',null,42.25],['Gap'],['A']];
+  const adopted=[...roots.slice(0,2),['A','B',-42.25,0]];
+  const before=['B'],selected=['B','Gap'],pivot=[1,0,0,0,1,0,0,0,1,0,0,0];
+  const history=action=>call('edit.history',{action});
+  const snapshots=new Map();
+  let checks=0;
+  async function check(label,rows,selection,focus,inputs={},solid=false,measure=false){
+    const state=await call('scene.inspect');
+    assertDocument(host,label,state,rows,selection,hash);
+    assert.equal(state.selection.primary,hash(focus),label+' focus');
+    assert.equal(state.selection.count,selection.length);
+    for(const o of state.objects){
+      if(o.name==='Solid'||o.name==='Goal')continue;
+      const msg=host+' '+label+' '+o.name;
+      assert.equal(o.type,'group',msg);
+      assert.deepEqual(o.sources,(inputs[o.name]??[]).map(hash),msg+' sources');
+      assert.deepEqual(o.pivot,pivot,msg+' pivot');
+      for(const [key,value] of Object.entries({visible:true,enabled:true,editable:false,
+          params:{},tags:[],buildError:null,mesh:null,spline:null,evaluation:null}))
+        assert.deepEqual(o[key],value,msg+' '+key);
+      assert.ok(o.bounds,msg+' missing bounds');
+      if(solid && ['A','B'].includes(o.name)){
+        for(const [key,v] of [['min',0],['center',50],['max',100]]){
+          assert.equal(o.bounds[key].length,3);
+          // The shipped EXE stores 100 mm as Float32 metres.
+          for(const x of o.bounds[key])assert.ok(Math.abs(x-v)<0.000003,msg+' '+key+' '+x);
+        }
+      }else{
+        assert.deepEqual(o.bounds.center,o.worldMatrix.slice(12,15),msg+' helper center');
+        const key=(label.startsWith('ortho')?'ortho':'perspective')+o.bounds.center.join();
+        if(measure && !snapshots.has(key))await checkHelperPixels(msg,call,o.bounds);
+        if(snapshots.has(key))assert.deepEqual(o.bounds,snapshots.get(key),msg+' stable helper');
+        else snapshots.set(key,o.bounds);
+      }
+    }
+    checks++;
+    return state;
+  }
+  await call('scene.new');
+  await call('view.set',{index:0,single:true});
+  await create('A');await create('Gap');await create('B');
+  await call('transform.set',{ids:[hash('B')],coordinates:'world',channel:'position',axis:0,value:42.25});
+  await call('scene.update',{id:hash('A'),parent:hash('B')});
+  await call('scene.select',{ids:['Gap','B'].map(hash)});
+  const one={B:['A']};
+  await check('assignment',adopted,selected,'Gap',one,false,true);
+  await check('repeat',adopted,selected,'Gap',one);
+  await history('undo');
+  await check('undo',roots,before,'B');
+  await history('redo');
+  await check('redo',adopted,selected,'Gap',one);
+  await call('view.set',{index:1,single:true});
+  await check('ortho view',adopted,selected,'Gap',one,false,true);
+  await create('C','B');
+  const more=[['C','B',0,42.25],...adopted],two={B:['C','A']};
+  await check('ortho child before parent',more,['C'],'C',two);
+  await create('Solid','A','cube');
+  const cube=[['Solid','A'],...more],withCube={...two,A:['Solid']};
+  await check('ortho real geometry',cube,['Solid'],'Solid',withCube,true);
+  await history('undo');
+  await check('ortho empty after Undo',more,['C'],'C',two);
+  await history('redo');
+  await check('ortho geometry after Redo',cube,['Solid'],'Solid',withCube,true);
+  // Use the group at world zero to isolate source filtering from the
+  // separate difference in Target placement under translated parents.
+  await create('Goal','A','target');
+  const goal=[['Goal','A'],...cube];
+  await check('ortho excluded input',goal,['Goal'],'Goal',withCube,true);
+  await call('view.set',{index:0,single:true});
+  if(raw){
+    const response=await raw('scene.inspect',{});
+    assert.ok(response.ok && response.result?.objects,host+' structured inspection result');
+    assert.deepEqual(response.result.objects.find(o=>o.name==='B').sources,two.B.map(hash));
+    const rejected=await raw('api.batch',{commands:[{name:'scene.select',args:{ids:[]}},
+      {name:'scene.inspect',args:{unexpected:true}}]});
+    assert.equal(rejected.code,'INVALID_ARGUMENT');
+    await check('preflight',goal,['Goal'],'Goal',withCube,true);
+    const atomic=await raw('api.batch',{atomic:true,commands:[{name:'scene.inspect',args:{}}]});
+    assert.equal(atomic.ok,true);
+    assert.deepEqual(atomic.results[0].result.objects.find(o=>o.name==='A').sources,[hash('Solid')]);
+    await history('undo');
+    await check('read-only batch kept Undo',cube,['Solid'],'Solid',withCube,true);
+  }
+  console.log('PASS',host,checks,'group inspection states, direct sources, projected helpers, descendant bounds and replay');
+  return checks;
+}

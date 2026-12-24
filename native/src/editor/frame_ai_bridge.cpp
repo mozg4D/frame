@@ -338,7 +338,8 @@ const char* jsonSchemaTypeName(ArgType t) {
 
 bool isReadOnlyToolName(std::string_view name) {
     if (name.starts_with("diagnostics.") || name.starts_with("measure.")) return true;
-    return name == "app.describe" || name == "scene.catalogue" || name == "scene.inspect" ||
+    if (const auto* spec = commandSpec(name)) return spec->history == HistoryPolicy::ReadOnly;
+    return name == "app.describe" || name == "scene.catalogue" ||
            name == "scene.file" || name == "scene.file.changes" || name == "scene.file.wait" ||
            name == "scene.export.read" || name == "scene.share" || name == "mesh.inspect" ||
            name == "spline.inspect" || name == "material.list" || name == "material.inspect" ||

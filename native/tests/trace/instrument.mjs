@@ -21,6 +21,9 @@ instrument('editor/command_service.cpp', [
   ['    if (success) ++completed_;', '    if (success) trace::onSuccess();', true],
   ['    owner_ = 0;', '    trace::operation = 0;']
 ]);
+instrument('editor/inspection.cpp', [
+  ['bool inspectGroups(std::span<InspectionRow> rows) {', '    trace::onInspection();']
+]);
 instrument('editor/position.cpp', [
   ['    change = {before, after};', '    trace::onPosition();'],
   ['    local.m[14] = position.z;', '    trace::onWrite(inverse);']

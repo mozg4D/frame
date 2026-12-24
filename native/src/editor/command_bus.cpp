@@ -217,7 +217,10 @@ CommandResult CommandBus::dispatch(std::string_view name, const CommandArgs& arg
     if (log_.size() >= kMaxLogEntries) {
         log_.erase(log_.begin());
     }
-    log_.push_back(CommandLogEntry{nextSeq_++, std::string(name), res});
+    // Keep the status of an inspection without pinning up to 256 complete
+    // scene descriptions in the command log.
+    log_.push_back(CommandLogEntry{nextSeq_++, std::string(name),
+        res.ok && operation == Operation::Inspect ? CommandResult{true, {}} : res});
     return res;
 }
 

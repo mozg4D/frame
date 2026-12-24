@@ -1,4 +1,4 @@
-// Supplement the existing ungroup replay with the two missing operations.
+// Measure assignment, grouping and the corresponding inspection results.
 // Use the release hosts and their actual API transports, never a trace build.
 import assert from 'node:assert/strict';
 import {readFileSync,writeFileSync} from 'node:fs';
@@ -19,18 +19,18 @@ async function replay(call) {
   const create=async(name,parent)=>(await call('scene.create',{type:'group',name,...parent&&{parent}})).hash;
   const p=await create('P'),a=await create('A',p),b=await create('B');
   const durations={},sizes={};
-  async function time(name,args) {
+  async function time(name,args,key=name) {
     const start=performance.now();
     const result=await call(name,args);
-    durations[name]=ms(performance.now()-start);
-    sizes[name]={request:bytes([name,args]),reply:bytes(result)};
+    durations[key]=ms(performance.now()-start);
+    sizes[key]={request:bytes([name,args]),reply:bytes(result)};
     return result;
   }
   await time('scene.update',{id:b,parent:p});
-  const adopted=await call('scene.inspect');
+  const adopted=await time('scene.inspect',{},'inspect.adopted');
   assert.equal(adopted.objects.find(o=>o.hash===b).parent,p);
   const result=await time('scene.group',{ids:[a,b]});
-  const grouped=await call('scene.inspect');
+  const grouped=await time('scene.inspect',{},'inspect.grouped');
   const wrap=grouped.objects.find(o=>![a,b,p].includes(o.hash));
   assert.equal(grouped.objects.length,4);
   assert.equal(wrap.parent,p);
@@ -42,7 +42,10 @@ async function replay(call) {
     assert.deepEqual(object.worldMatrix,adopted.objects.find(o=>o.hash===id).worldMatrix);
   }
   const order=s=>s.objects.map(o=>names.get(o.hash));
-  const fixture={before:order(adopted),after:order(grouped),returnedHash:result?.hash===wrap.hash,
+  const inputs=(s,h)=>s.objects.find(o=>o.hash===h).sources.map(id=>names.get(id));
+  const fixture={direct:inputs(adopted,p),nested:inputs(grouped,wrap.hash),
+    helpers:grouped.objects.every(o=>o.bounds?.center?.length===3),
+    before:order(adopted),after:order(grouped),returnedHash:result?.hash===wrap.hash,
     camera:digest(JSON.stringify(adopted.view.camera))};
   return {durations,sizes,fixture};
 }
@@ -54,11 +57,13 @@ async function measure(build,backend,counters) {
     if(build.label==='current'){
       assert.deepEqual(fixture.before,['B','A','P']);
       assert.deepEqual(fixture.after,['Group','B','A','P']);
-      assert.ok(fixture.returnedHash);
+      assert.ok(fixture.returnedHash && fixture.helpers);
+      assert.deepEqual(fixture.direct,['B','A']);
+      assert.deepEqual(fixture.nested,['B','A']);
     }
     for(let i=0;i<warmup;i++)await replay(host.call);
     const ids=await host.pids(),before=await counters.read(ids);
-    const raw={'scene.update':[],'scene.group':[]},sizes=[];
+    const raw=Object.fromEntries(Object.keys(coldMs).map(k=>[k,[]])),sizes=[];
     for(let i=0;i<samples;i++){
       const sample=await replay(host.call);
       assert.deepEqual(sample.fixture,fixture);
@@ -89,7 +94,7 @@ await withBuilds(async builds=>{
         assert.equal(r.fixture.camera,side[0].fixture.camera);
         assert.deepEqual(r.fixture,side.find(s=>s.build===r.build).fixture);
       }
-      for(const name of ['scene.update','scene.group'])for(const metric of ['median','p95','worst']){
+      for(const name of Object.keys(side[0].raw))for(const metric of ['median','p95','worst']){
         const values=build=>side.filter(s=>s.build===build).map(s=>s.summary[name][metric]);
         const old=values('accepted'),next=values('current');
         assert.equal(next.length,2);

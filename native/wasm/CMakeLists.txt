@@ -175,6 +175,7 @@ set(CORE_IO_EXPORTS
     _frame_wasm_command_close_v1
     _frame_wasm_edit_hierarchy_v1
     _frame_wasm_move_rows_v1
+    _frame_wasm_inspect_groups_v1
     _frame_wasm_position_v1
     _frame_wasm_replay_position_v1
     _frame_wasm_change_parent_v1
