@@ -1,6 +1,6 @@
 # Frame unified core plan
 
-**U2.3 in progress. Hold broad manual acceptance.** Both editors now [preserve the flat owner list and subsequent edits](native/WEB_SYNC.md#u23-hash-interchange) in the small document. Consolidate the remaining HASH writer and verify the streamed output. The first release candidate for user review must pass [the acceptance checklist](#manual-acceptance). Keep completed evidence in the sync log. This file is the single active migration backlog for both editors.
+**U2.3 in progress. Hold broad manual acceptance.** Both editors [encode HASH records in portable code](native/WEB_SYNC.md#u23-metadata-encoding). Share the remaining group fields and verify temporary memory during desktop export. The first release candidate for user review must pass [the acceptance checklist](#manual-acceptance). Keep completed evidence in the sync log. This file is the single active migration backlog for both editors.
 
 **Goal.** A user can validate a project in the PWA and trust the same modeling operations in the Windows editor. An edit from the Browser, a viewport, a numeric field, a script, a plugin or AI must reach the same operation. Working PWA behavior is the starting reference. Preserve the UI. When either implementation violates an invariant, write the intended behavior and a failing test before porting it. Protect existing documents and precision.
 
@@ -129,7 +129,9 @@ For the U1 inventory, store one row per behavior and input route with the follow
 - [ ] **U2.3** Stream this document to HASH, reopen in both directions, edit again and compare stable IDs, parent order, local and world matrices, selection and history after each edit. Include the U0 cases and the 42.25 mm control. Demonstrate one writer with no permanent second scene. Review speed, size and cleanup before repeating the pattern.
   - [x] Preserve flat order Z, Group, B, A, P in the owner record, including when a parent follows its children. Exercise chunk reads and release, cross-open, promotion and history on each editor. [First divergence](native/WEB_SYNC.md#cross-save-baseline) · [Reproduction](tests/NATIVE_TESTING.md#small-document-hash-interchange-u23).
   - [x] Retain exact UTF-8 names and group flags. Check compact camera records on desktop API export, subsequent layout and shading changes and reopening. [Results](native/evidence/U2.3a.json).
-  - [ ] Share the encoder for typed metadata and the group record decisions. Compare emitted bytes and memory bounds on both hosts. Keep file access and GPU data movement local.
+  - [x] Share typed metadata framing and compression. Compare complete records after cross-save and both browser output paths at the boundaries of the encoding window. [Measurements](native/evidence/U2.3b.json).
+  - [ ] Use the same field decisions for plain groups. Preserve folded rows and explicit pivots across hosts and Undo. Check omission of defaults against the PWA.
+  - [ ] Bound temporary storage on desktop export and measure it on both hosts. Keep file access and GPU data movement local. Verify cleanup on release and failure.
 
 **Dependency rule.** Complete U0–U2 before broad changes. Expand the document in U3. U4–U9 can then proceed by feature dependencies. Move each feature's save records, API, diagnostics, UI and tests in the same step. Start U10 with the first operation and finish after all families. Reserve U11 for the complete candidate. Coordinate changes to shared dispatch, history and generated outputs through one integration branch at a time.
 
