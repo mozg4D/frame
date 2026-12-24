@@ -10,7 +10,7 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {once} from 'node:events';
 import {launch,ready} from '../tools/browser.mjs';
 import {repoRoot,option,decodeNativeEnvelope} from './native-test-harness.mjs';
-import {documentHierarchy,parentAssignment} from './document-hierarchy.mjs';
+import {documentHierarchy,parentAssignment,absolutePosition} from './document-hierarchy.mjs';
 import {instrumentShell,traceBrowser} from './ungroup-trace-web.mjs';
 import {documentInput,browserInput} from './document-input.mjs';
 
@@ -103,7 +103,7 @@ try{
   const row=({name})=>[1205,{B:41,Gap:58,A:75,Group:41}[name]];
   const winInput={
     click:(object,ctrl)=>act(ctrl?'ctrl':'click',...row(object)),
-    async number(){await act('click',1258,814);await act('number');},
+    async number(cancel=false){await act('click',1258,814);await act(cancel?'cancel-number':'number');},
     drag:(from,to)=>act('drag',...row(from),...row(to)),
     release:()=>act('release',...row({name:'B'})),
     key:name=>act(name),
@@ -116,7 +116,7 @@ try{
   const digest=async path=>createHash('sha256').update(await readFile(path)).digest('hex');
   const embeddedHub=await digest(join(profile,'Frame','frame-hub.exe'));
   assert.equal(embeddedHub,await digest(join(release,'frame-hub.exe')),'Wrong Hub payload in the shipped EXE');
-  const report={role,second:'proxy',embeddedHub,coreSourceId:core,input:{},parent:{}};
+  const report={role,second:'proxy',embeddedHub,coreSourceId:core,input:{},parent:{},position:{}};
   for(const [kind,target] of [['pwa',webId],['native',nativeId]]){
     const call=async(tool,args={})=>{
       assert.equal(desktop.exitCode,null);
@@ -136,9 +136,9 @@ try{
     // Count actual C++ entries and successful CommandService steps. The
     // first counter detects moves outside an Update ticket.
     const counters=async()=>{
-      if(kind==='pwa')return page.evaluate(()=>[0,1,2,3,4,5].map(i=>window.testGestureCount(i)));
+      if(kind==='pwa')return page.evaluate(()=>[0,1,2,3,4,5,6,7,8,9].map(i=>window.testGestureCount(i)));
       const data=await readFile(tracePath,'utf8');
-      return [0,1,2,3,4,5].map(i=>data.split(String(i)).length-1);
+      return [0,1,2,3,4,5,6,7,8,9].map(i=>data.split(String(i)).length-1);
     };
     const start=trace?await counters():null;
     report.parent[kind]=await parentAssignment((trace?'Trace ':'Hub ')+kind,call);
@@ -149,12 +149,21 @@ try{
       assert.deepEqual(observed,{assignments:3,selections:1});
       (report.parentTrace??={})[kind]=observed;
     }
+    report.position[kind]=await absolutePosition((trace?'Trace ':'Hub ')+kind,call);
+    const end=trace?await counters():null;
+    if(trace){
+      const delta=end.map((n,i)=>n-before[i]);
+      const observed={steps:delta[3],changes:delta[6],forward:delta[7],inverse:delta[8],owned:delta[9]};
+      console.log(kind,'position trace',observed);
+      assert.deepEqual(observed,{steps:8,changes:6,forward:12,inverse:6,owned:6});
+      (report.positionTrace??={})[kind]=observed;
+    }
     report.input[kind]=await documentInput(kind,call,kind==='native'?winInput:browserInput(page));
     if(trace){
-      const delta=(await counters()).map((n,i)=>n-before[i]);
-      const observed={unowned:delta[0],moves:delta[1],updates:delta[2],transforms:delta[3],parents:delta[4]};
+      const delta=(await counters()).map((n,i)=>n-end[i]);
+      const observed={unowned:delta[0],moves:delta[1],updates:delta[2],transforms:delta[3],parents:delta[4],positions:delta[6],forward:delta[7],inverse:delta[8]};
       console.log(kind,'input trace',observed);
-      assert.deepEqual(observed,{unowned:0,moves:1,updates:1,transforms:1,parents:1});
+      assert.deepEqual(observed,{unowned:0,moves:1,updates:1,transforms:1,parents:1,positions:1,forward:2,inverse:1});
       (report.gestures??={})[kind]=observed;
     }
   }

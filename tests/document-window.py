@@ -113,11 +113,11 @@ def act(what, *args):
             time.sleep(.065)
     elif what == 'release':
         dispatch(0x202, 0, point(*args))
-    elif what == 'number':
-        for ch in '42.25':
+    elif what in ('number', 'cancel-number'):
+        for ch in ('99' if what == 'cancel-number' else '42.25'):
             dispatch(0x102, ord(ch), 1)
         time.sleep(.16)
-        key(13)
+        key(27 if what == 'cancel-number' else 13)
     else:
         shortcuts = {'undo': (ord('Z'), 17), 'redo': (ord('Y'), 17), 'group': (ord('G'), 18)}
         key(*shortcuts[what])

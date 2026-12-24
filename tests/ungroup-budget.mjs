@@ -1,4 +1,4 @@
-// Compare the current pair with the reviewed, uninstrumented U2.2b sample.
+// Compare the current pair with the reviewed, uninstrumented U2.2c sample.
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {isMainModule} from './test-policy.mjs';
@@ -30,8 +30,8 @@ export function compare(baseline,run) {
   // Only the pinned comparison revision changed. The ordered digest,
   // fixture, timing loop and counter reader must match the reviewed pair.
   const hosts='ungroup-baseline-hosts.mjs';
-  if (sources[hosts]==='2f3bfcf790c97e32de12e3fb67e92c6d199eaf43bc6301807d70f5231912be3f' &&
-      run.sources[hosts]==='93add45a6c1500a9611613ff792cf60150ee231f1dc22fb0e47b7eeb697429be')
+  if (sources[hosts]==='93add45a6c1500a9611613ff792cf60150ee231f1dc22fb0e47b7eeb697429be' &&
+      run.sources[hosts]==='e43110c7fb78053bf7d7ab6b678562183a6cf9baeacce303735d3033797ed909')
     sources[hosts]=run.sources[hosts];
   assert.deepEqual(run.sources,sources,'Review changed fixtures or test harness first');
   assert.equal(run.warmup,baseline.warmup);
@@ -63,7 +63,7 @@ export function compare(baseline,run) {
 
 if (isMainModule(import.meta.url)) {
   const json=path=>JSON.parse(readFileSync(new URL(path,import.meta.url),'utf8'));
-  const baseline=json('../native/evidence/U2.2b.json').measurements[0].report;
+  const baseline=json('../native/evidence/U2.2c.json').measurements[0].report;
   if (process.argv.includes('--self-test')) {
     const control=structuredClone(baseline);
     const blocks=control.runs.filter(r=>r.build==='current' && r.backend==='web').map(r=>r.blocks.expanded);
@@ -72,7 +72,7 @@ if (isMainModule(import.meta.url)) {
     changed.sources['native-test-harness.mjs']='unreviewed';
     assert.throws(()=>compare(baseline,changed),/test harness/);
     const ordered=structuredClone(baseline);
-    ordered.sources['ungroup-baseline-hosts.mjs']='93add45a6c1500a9611613ff792cf60150ee231f1dc22fb0e47b7eeb697429be';
+    ordered.sources['ungroup-baseline-hosts.mjs']='e43110c7fb78053bf7d7ab6b678562183a6cf9baeacce303735d3033797ed909';
     assert.deepEqual(compare(baseline,ordered).review,[]);
     ordered.runs.find(r=>r.build==='current'&&r.backend==='desktop').blocks.expanded.fixture.order=['A','B'];
     assert.throws(()=>compare(baseline,ordered),/replay differs/);

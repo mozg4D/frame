@@ -14,10 +14,10 @@ export function browserInput(page){
   };
   return {
     click:(object,ctrl)=>row(object).click({modifiers:ctrl?['Control']:[]}),
-    async number(){
+    async number(cancel=false){
       const field=page.locator('#px');
-      await field.fill('42.25');
-      await field.press('Enter');
+      await field.fill(cancel?'99':'42.25');
+      await field.press(cancel?'Escape':'Enter');
     },
     async drag(from,to){
       await page.mouse.move(...await position(from));
@@ -65,15 +65,22 @@ export async function documentInput(host,call,input){
     }
   }
   await check('create',base,['B']);
+  const gap=objects.get('Gap');
+  await input.click(a);
   await input.click(b);
   await input.number();
   await check('numeric',moved,['B']);
-  await input.click(b);
+  await input.click(gap);
   await input.key('undo');
-  await check('undo numeric',base,['B']);
+  await check('undo numeric',base,['Gap']);
+  await input.number(true);
+  await input.click(gap);
+  await check('Escape numeric',base,['Gap']);
   await input.key('redo');
-  await check('redo numeric',moved,['B']);
-  console.log('PASS',host,'numeric X, keyboard Undo and Redo');
+  await check('redo after Escape',moved,['Gap']);
+  await input.click(b);
+  await check('reselect B',moved,['B']);
+  console.log('PASS',host,'numeric X, unrelated selection, Escape and retained Redo');
   await input.drag(a,b);
   try{
     await assert.rejects(call('scene.group',{ids:[b.hash]}),

@@ -1,6 +1,7 @@
 #include "frame_wasm_abi.hpp"
 
 #include "editor/ungroup.hpp"
+#include "editor/position.hpp"
 #include "editor/command_service.hpp"
 #include "io/gzip_codec.hpp"
 #include "io/hash_codec.hpp"
@@ -86,6 +87,47 @@ FRAME_WASM_EXPORT const char* frame_wasm_batch_check_v1(const char* data, uint32
 
 // Input paths and a single changed parent/local record. No mutable memory
 // survives the call, including on invalid input and unchanged parenting.
+// A caller-owned packed frame followed by the six journal coordinates.
+// Planning appends a packed parent and the three local pivot coordinates.
+namespace {
+Mat4d positionFrame(const double* src) {
+    Mat4d frame{};
+    for (unsigned k = 0; k < 4; ++k)
+        std::memcpy(frame.m + 4 * k, src + 3 * k, 3 * sizeof(double));
+    return frame;
+}
+bool positionSpan(double* words, size_t count) {
+    return words && !(reinterpret_cast<uintptr_t>(words) % alignof(double)) &&
+           validInputBytes(words, count * sizeof(double));
+}
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_position_v1(double* words, uint32_t axis, double value, uint32_t objectSpace) {
+    using namespace editor;
+    if (!positionSpan(words, 33) || objectSpace > 1) return 0;
+    auto frame = positionFrame(words);
+    PositionChange change{};
+    const auto result = placePosition(frame, positionFrame(words + 18), {words[30], words[31], words[32]},
+                                      axis, value, objectSpace != 0, change);
+    if (result == PositionResult::Changed) {
+        if (!writePosition(frame, change, false)) return 0;
+        static_assert(sizeof(PositionChange) == 6 * sizeof(double));
+        std::memcpy(words + 12, &change, sizeof(change));
+        std::memcpy(words + 9, frame.m + 12, 3 * sizeof(double));
+    }
+    return static_cast<uint32_t>(result);
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_replay_position_v1(double* words, uint32_t inverse) {
+    if (!positionSpan(words, 18) || inverse > 1) return 0;
+    auto frame = positionFrame(words);
+    editor::PositionChange change{};
+    std::memcpy(&change, words + 12, sizeof(change));
+    if (!editor::writePosition(frame, change, inverse != 0)) return 0;
+    std::memcpy(words + 9, frame.m + 12, 3 * sizeof(double));
+    return 1;
+}
+
 FRAME_WASM_EXPORT uint32_t frame_wasm_change_parent_v1(editor::ParentFrame* rows, uint32_t from, uint32_t to) {
     using namespace frame::editor;
     static_assert(sizeof(ParentFrame) == 104 && sizeof(ParentChange) == 104);

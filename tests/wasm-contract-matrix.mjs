@@ -155,6 +155,18 @@ export async function wasmContractMatrix() {
     assert.deepEqual(core.orderSelection(rows,[other,first,other,leaf],lookup),[leaf,first,other]);
     const frame=(slot,x)=>({slot,local:[1,0,0,0,1,0,0,0,1,x,0,0]});
     const far=frame(3,2**54),a=frame(0,0.25),b=frame(1,42.25);
+    const identity=frame(0,0).local,pivot=[0,0,0];
+    const set=(x,parent=identity)=>core.position(far.local,parent,pivot,0,x,false);
+    const placed=set(42.25);
+    assert.deepEqual([...placed.local],b.local);
+    assert.deepEqual([...placed.edit],[2**54,0,0,42.25,0,0]);
+    assert.deepEqual([...core.replayPosition(placed.local,placed.edit,true)],far.local);
+    assert.deepEqual([...core.replayPosition(far.local,placed.edit,false)],b.local);
+    assert.deepEqual(set(2**54),{changed:false});
+    assert.deepEqual([...core.position(a.local,far.local,pivot,0,42.25,true).local],b.local);
+    assert.throws(()=>set(Infinity),/Invalid position/);
+    assert.throws(()=>set(2,identity.map(()=>0)),/Invalid position/);
+    assert.throws(()=>core.replayPosition(identity,[],true),/Invalid position/);
     assert.deepEqual(core.changeParent([a,far],[b,far]),{
       changed:true,before:3,after:1,local:new Float64Array(frame(0,-42).local)
     });
@@ -170,6 +182,12 @@ export async function wasmContractMatrix() {
     const drop=api.exports.frame_wasm_move_rows_v1;
     for(const [ptr,n] of [[0,1],[end-12,0],[end-13,1],[end-8,1],[end-12,0xffffffff]])
       assert.equal(drop(ptr,n,0,0),0);
+    const place=api.exports.frame_wasm_position_v1,replay=api.exports.frame_wasm_replay_position_v1;
+    for(const ptr of [0,end-265,end-256,0xfffffff8])assert.equal(place(ptr,0,42.25,0),0);
+    for(const ptr of [0,end-145,end-136,0xfffffff8])assert.equal(replay(ptr,1),0);
+    assert.equal(place(end-264,7,1,0),0);
+    assert.equal(place(end-264,0,1,2),0);
+    assert.equal(replay(end-144,2),0);
     const change=api.exports.frame_wasm_change_parent_v1,order=api.exports.frame_wasm_order_selection_v1;
     for(const [ptr,m,n] of [[0,1,0],[end-208,0,1],[end-209,1,0],[end-200,1,0],
       [end-208,1,1],[end-208,0xffffffff,2],[end-208,1,0xffffffff]])

@@ -41,7 +41,7 @@ INPUTS = [
     ('scene.update', 'native/Browser drop', 'ui/editor_ui_frame.cpp', 'bus.finishGesture(editor::Operation::Update', 'scene.reparentOrReorderRootsWithUndo('),
     ('transform.set', 'web/numeric field', WEB, 'window.frameEngine.applyNumeric(channel, axis,', 'globalThis.frameWasm.finishGesture(7,', 'function applyNumeric('),
     ('transform.set', 'native/numeric commit', 'ui/editor_ui_frame.cpp', 'bus.finishGesture(editor::Operation::Transform'),
-    ('transform.set', 'native/numeric field', 'ui/editor_ui_fields.cpp', 'EditorUi::applyCoordField(', 'scene.setLocalTransform(rid, afterLocal)'),
+    ('transform.set', 'native/numeric field', 'ui/editor_ui_fields.cpp', 'EditorUi::applyCoordField(', 'scene.setObjectPosition(', 'scene.setLocalTransform(rid, afterLocal)'),
     ('transform.set', 'native/Escape', 'ui/editor_ui_frame.cpp', 'auto revertActiveNumericField =', 'scene.setLocalTransform(rs.id, rs.beforeLocal)'),
     ('transform.set', 'native/window cancel', 'ui/editor_ui_windows.cpp', 'EditorUi::cancelActiveInteractions(', 'scene.setLocalTransform(rs.id, rs.beforeLocal)'),
     ('transform.set', 'web/numeric cancel', WEB, 'function settleNumericDrag(', 'function finishNumeric('),
@@ -192,6 +192,15 @@ def public_rows(scan, sources, registry):
         if route.startswith('native/') and name in TARGETS:
             sites += locate(sources, *TARGETS[name])
         add(name, route, sites, OUTCOMES[name])
+    add('transform.set', 'portable single-root position',
+        locate(sources, 'editor/position.cpp', 'PositionResult placePosition(', 'bool writePosition(') +
+        locate(sources, 'scene/scene_history.cpp', 'bool SceneStore::setObjectPosition(', 'editor::writePosition(') +
+        locate(sources, 'editor/frame_ai_editing.cpp', 'scene.setObjectPosition(') +
+        locate(sources, 'ui/editor_ui_fields.cpp', 'scene.setObjectPosition(') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_position_v1(', 'frame_wasm_replay_position_v1(') +
+        locate(sources, WEB, 'function applyObjectPosition(', 'FrameWasmCore.replayPosition('),
+        'Set one pivot coordinate, keep the unedited axes and replay both local translations by stable owner. Preserve live selection.',
+        'U2.2', 'shared')
     add('scene.update', 'portable parent assignment', locate(sources, 'editor/ungroup.cpp', 'ParentResult changeParent(') +
         locate(sources, 'scene/scene_hierarchy.cpp', 'editor::changeParent(') +
         locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_change_parent_v1(') +

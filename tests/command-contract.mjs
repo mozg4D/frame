@@ -1,7 +1,7 @@
 // The raw pipe must expose structured results. Do not let a harness silently
 // turn an old success message into a passing command contract.
 import assert from 'node:assert/strict';
-import {documentHierarchy,parentAssignment} from './document-hierarchy.mjs';
+import {documentHierarchy,parentAssignment,absolutePosition} from './document-hierarchy.mjs';
 import {launch,ready} from '../tools/browser.mjs';
 import {connectNativeBridge,repoRoot,option} from './native-test-harness.mjs';
 import {resolve} from 'node:path';
@@ -242,6 +242,8 @@ try {
   assert.equal(await documentHierarchy('EXE',desktop.call),documentStates);
   const parentStates=await parentAssignment('PWA',web,rawWeb);
   assert.equal(await parentAssignment('EXE',desktop.call,rawDesktop),parentStates);
+  const positionStates=await absolutePosition('PWA',web,rawWeb);
+  assert.equal(await absolutePosition('EXE',desktop.call,rawDesktop),positionStates);
   const browser=await probe('PWA',web,rawWeb);
   const native=await probe('EXE',desktop.call,rawDesktop);
   assert.deepEqual(browser,native);
@@ -251,7 +253,7 @@ try {
   await mkdir(dir,{recursive:true});
   const exe=createHash('sha256').update(await readFile(executable)).digest('hex');
   await writeFile(resolve(dir,'command-contract.json'),JSON.stringify({coreSourceId,exe,adapter,dx12,
-    descriptors:['scene.ungroup','scene.group','api.batch'],documentStates,parentStates,browserMenu:true,gesture:true,browser,native},null,2)+'\n');
+    descriptors:['scene.ungroup','scene.group','api.batch'],documentStates,parentStates,positionStates,browserMenu:true,gesture:true,browser,native},null,2)+'\n');
   console.log('PASS command contract',coreSourceId);
 } finally {
   await desktop?.close();

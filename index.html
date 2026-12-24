@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-v1l9mYivQLXJdwI/2hzBg0KHbdL1Ptmsk8+FntkG3Fw=">
-<meta name="frame-version" content="2026 24 dec 01:51">
+<meta name="frame-wasm" content="sha256-y6PMhLEFh2E0nBRHTtNOoAwXhZgMrOpu0PWTpyMBpXc=">
+<meta name="frame-version" content="2026 24 dec 03:07">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -38179,6 +38179,34 @@ const FrameWasmCore=(()=>{
       }
       finally{this.commandStep(ticket,ok);this.closeCommand(ticket);}
     },
+    position(local,parent,pivot,axis,value,objectSpace){
+      requireReady();
+      if(local.length!==12||parent.length!==12||pivot.length!==3||!Number.isInteger(axis)||axis<0||axis>2)
+        throw RangeError('Invalid position input');
+      const ptr=ex.frame_wasm_alloc(33*8)>>>0;
+      if(!ptr)throw Error('Frame WASM OOM');
+      try{
+        const words=new Float64Array(mem.buffer,ptr,33);
+        words.set(local); words.set(parent,18); words.set(pivot,30);
+        const result=ex.frame_wasm_position_v1(ptr,axis,value,objectSpace?1:0);
+        if(result===1)return {changed:false};
+        if(result!==2)throw RangeError('Invalid position or parent frame');
+        const output=new Float64Array(mem.buffer,ptr,18);
+        return {changed:true,local:output.slice(0,12),edit:output.slice(12)};
+      }finally{ex.frame_wasm_free(ptr);}
+    },
+    replayPosition(local,edit,inverse){
+      requireReady();
+      if(local.length!==12||edit.length!==6)throw RangeError('Invalid position history');
+      const ptr=ex.frame_wasm_alloc(18*8)>>>0;
+      if(!ptr)throw Error('Frame WASM OOM');
+      try{
+        const words=new Float64Array(mem.buffer,ptr,18);
+        words.set(local); words.set(edit,12);
+        if(!ex.frame_wasm_replay_position_v1(ptr,inverse?1:0))throw RangeError('Invalid position history');
+        return new Float64Array(mem.buffer,ptr,12).slice();
+      }finally{ex.frame_wasm_free(ptr);}
+    },
     changeParent(source,destination){
       requireReady();
       const count=source.length+destination.length,bytes=(count+1)*104;
@@ -43350,9 +43378,9 @@ window.frameEngine=(()=>{
       }
       return FM.translation(FM.point(FM.inv(objectWorld(h)), nodeBounds(h, inspection).center));
     }
-    function putFrame(h, field, m) {
+    function putFrame(h, field, m, tolerance) {
       const id = FrameHash.address(h, field);
-      if (field === 'matrix' && FM.equal(m, FM.I())) {
+      if (field === 'matrix' && FM.equal(m, FM.I(), tolerance)) {
         scene.records.delete(id);
         const o = poseRecordCache && (poseRecordCache.byHash ??=
             new Map(poseRecordCache.objects.map(row => [row.hash, row]))).get(h);
@@ -43401,9 +43429,16 @@ window.frameEngine=(()=>{
         componentPivot: componentPivot && new Float64Array(componentPivot)
       };
     }
-    function restoreFrames(snapshot,notify=true,opposite=null){poseRecordCache=null;
+    function restoreFrames(snapshot,notify=true,opposite=null,position=snapshot.position,inverse=true){
+      const placed=position&&FrameWasmCore.replayPosition(
+        snapshot.records.get(position.hash).matrix||FM.pack(FM.I()),position.edit,inverse);
+      poseRecordCache=null;
       for (const [h, v] of snapshot.records) {
         for (const field of ['matrix', 'pivot', 'projection']) {
+          if (field === 'matrix' && position?.hash===h) {
+            putFrame(h,field,FM.unpack(placed),0);
+            continue;
+          }
           if (field === 'matrix' && opposite && (frameNodeByHash(h)?.type === 'render') &&
               (opposite === true || v.navigation !== opposite.records.get(h)?.navigation ||
                 frameValueKey(v.matrix) === frameValueKey(opposite.records.get(h)?.matrix)))
@@ -43449,11 +43484,18 @@ window.frameEngine=(()=>{
       const scope = before.poseScope?.work;
       delete before.poseScope;
       const after = snapshotFrames(before.hashes);
-      if (frameSnapshotsEqual(before, after)) return false;
+      const position=before.position;
+      if (!position && frameSnapshotsEqual(before, after)) return false;
+      if(position){
+        // Both snapshots share the unchanged linear frame. The portable
+        // journal holds the only pair of position endpoints for replay.
+        after.records.get(position.hash).matrix=before.records.get(position.hash).matrix;
+        delete before.position;
+      }
       delete before.pivots;
       delete before.ancestorsFrozen;
       releaseRedo();
-      metaUndo.push({ before, after, sequence: ++transformSequence });
+      metaUndo.push({ before, after, position, sequence: ++transformSequence });
       trimMetadataHistory();
       notifyTransformUI(scope);
       return true;
@@ -43599,6 +43641,30 @@ window.frameEngine=(()=>{
       }
       before.poseScope={objects,nodes,nodeCount:nodes.length,meshes:scene.meshes,count:scene.meshes.length,topology:scene.topologyRevision,work};return work;
     }
+    function freezeObjectFrames(before,roots,editPivot){
+      if(!before.ancestorsFrozen&&!editPivot){freezeAncestorPivots(roots);before.ancestorsFrozen=true;}
+      if (!before.pivots) {
+        before.pivots = new Map(roots.map(h => [h, objectPivot(h)]));
+        if (!editPivot) {
+          const objects = poseObjects();
+          freezePivots(roots.flatMap(h => objectDescendants(h, objects)));
+        }
+      }
+    }
+    function publishObjectFrames(before,roots,editPivot){
+      const scope = transformPoseScope(before, roots);
+      let changed = scope ? syncPoseWorld(scope.meshes, scope.owners, scope.retain) : syncPoseWorld();
+      if (editPivot) changed = syncReplicas() || changed;
+      selectionBox = (selectionScope === 'objects' ?
+          objectBoundsUnion(objectSelection,
+          scope?.bounds && objectSelection.every(h => scope.owners.has(h)) ? scope.bounds : null
+        ) : unionSelectionBounds(currentSelectionMeshes().map(
+            m => ({ min: m.boundsMin, max: m.boundsMax })
+          )));
+      notifyTransformUI(scope);
+      const retained = !editPivot && retainObjectPose(scope);
+      draw(changed || objectSelection.some(h => splineDisplays.has(h)), false, retained);
+    }
     function applyObjectDelta(delta,before,roots=selectedRoots(),editPivot=pivotEditing,occurrence=objectOccurrenceTransform()){
       if(FM.equal(delta,FM.I())){if(before.pivots||before.ancestorsFrozen){restoreFrames(before);delete before.pivots;delete before.ancestorsFrozen;}return;}
       let stretch=delta._stretch||null,post=delta._post||null;
@@ -43621,31 +43687,13 @@ window.frameEngine=(()=>{
         else m=FM.applyStretch(m,stretch.axis,stretch.k,stretch.pivot);
         return post?FM.mul(post,m):m;
       };
-      if(!before.ancestorsFrozen&&!editPivot&&!FM.equal(delta,FM.I())){freezeAncestorPivots(roots);before.ancestorsFrozen=true;}
+      freezeObjectFrames(before,roots,editPivot);
       const saved = before.worlds;
-      if (!before.pivots) {
-        before.pivots = new Map(roots.map(h => [h, objectPivot(h)]));
-        if (!editPivot) {
-          const objects = poseObjects();
-          freezePivots(roots.flatMap(h => objectDescendants(h, objects)));
-        }
-      }
       if(editPivot){for(const h of roots){const original=before.pivots.get(h),world=saved.get(h);putFrame(h,'pivot',FM.mul(FM.inv(world),FM.mul(delta,FM.mul(world,original))));}}
       else{
         for(const h of roots){const parent=transformParent(h),parentWorld=parent?saved.get(parent):FM.I();putFrame(h,'matrix',FM.mul(FM.inv(parentWorld),applyWorld(saved.get(h))));}
       }
-      const scope = transformPoseScope(before, roots);
-      let changed = scope ? syncPoseWorld(scope.meshes, scope.owners, scope.retain) : syncPoseWorld();
-      if (editPivot) changed = syncReplicas() || changed;
-      selectionBox = (selectionScope === 'objects' ?
-          objectBoundsUnion(objectSelection,
-          scope?.bounds && objectSelection.every(h => scope.owners.has(h)) ? scope.bounds : null
-        ) : unionSelectionBounds(currentSelectionMeshes().map(
-            m => ({ min: m.boundsMin, max: m.boundsMax })
-          )));
-      notifyTransformUI(scope);
-      const retained = !editPivot && retainObjectPose(scope);
-      draw(changed || objectSelection.some(h => splineDisplays.has(h)), false, retained);
+      publishObjectFrames(before,roots,editPivot);
     }
     function poseRay(mesh, ray) {
       if (!mesh.posed) return ray;
@@ -44053,6 +44101,26 @@ window.frameEngine=(()=>{
       }
       return delta;
     }
+    function applyObjectPosition(t,axis,value){
+      const before=t.before,hash=t.roots[0],parent=transformParent(hash);
+      const local=before.records.get(hash).matrix||FM.pack(FM.I());
+      const ref=parent?before.worlds.get(parent):FM.I();
+      const pivot=before.pivots?.get(hash)||objectPivot(hash);
+      const output=FrameWasmCore.position(local,FM.pack(ref),pivot.slice(12,15),axis,value,coordinateMode==='object');
+      if(!output.changed){
+        if(before.position){
+          restoreFrames(before);
+          delete before.position;
+          delete before.pivots;
+          delete before.ancestorsFrozen;
+        }
+        return;
+      }
+      freezeObjectFrames(before,t.roots,false);
+      before.position={hash,edit:output.edit};
+      putFrame(hash,'matrix',FM.unpack(output.local),0);
+      publishObjectFrames(before,t.roots,false);
+    }
     function applyNumeric(channel,index,value){
       if (!Number.isFinite(value)) return;
       if (!coreNumeric) beginNumeric();
@@ -44060,7 +44128,10 @@ window.frameEngine=(()=>{
       if (!t) return;
       const kind = channel === 'position' ? 'move' : channel === 'rotation' ? 'rotate' : 'scale';
       t.kind = t.kind && t.kind !== kind ? 'mixed' : kind;
-      applyNumericDelta(t, numericDelta(t, channel, index, value));
+      if(channel==='position'&&t.scope==='objects'&&t.roots.length===1&&!pivotEditing&&!t.occurrence&&
+          frameNodeByHash(t.roots[0])?.type!=='render'&&!poseConstraints.has(t.roots[0]))
+        applyObjectPosition(t,index,value);
+      else applyNumericDelta(t, numericDelta(t, channel, index, value));
       t.display = { ...t.state, [channel]: t.state[channel].map((n, i) => i === index ? value : n) };
     }
     function applyNumericDelta(t,delta){
@@ -56516,7 +56587,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
               undoBusy = false;
               window.frameProgramRefresh?.('history-ready');
             }
-          } else restoreFrames(metadata.before, true, metadata.after);
+          } else restoreFrames(metadata.before, true, metadata.after, metadata.position, true);
           metaRedo.push(metadata);
           return true;
         }
@@ -56608,7 +56679,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
               undoBusy = false;
               window.frameProgramRefresh?.('history-ready');
             }
-          } else restoreFrames(action.after, true, action.before);
+          } else restoreFrames(action.after, true, action.before, action.position, false);
           metaUndo.push(action);
           return true;
         }

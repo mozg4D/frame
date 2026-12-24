@@ -21,6 +21,29 @@ void SceneStore::clearHistory() {
     if (hadEntries) ++historyEvictionRevision_;
 }
 
+bool SceneStore::setObjectPosition(EntityId id, u32 axis, f64 value, bool objectSpace, bool recordUndo) {
+    if (!isAlive(id)) return false;
+    const u32 slot = toDense(id);
+    const u32 parent = parentSlots_[slot];
+    const auto reference = parent == kInvalidU32 || kinds_[parent] == EntityKind::Cloner
+                             ? Mat4d::identity() : computeLiveWorldTransform(parent);
+    auto local = localTransforms_[slot];
+    editor::PositionChange edit{};
+    const auto result = editor::placePosition(local, reference, localPivots_[slot].translationVec(),
+                                              axis, value, objectSpace, edit);
+    if (result == editor::PositionResult::Invalid) return false;
+    if (result == editor::PositionResult::Unchanged) return true;
+    if (!editor::writePosition(local, edit, false)) return false;
+    setLocalTransform(id, local);
+    if (recordUndo) {
+        HistoryEntry history{};
+        history.label = "Position";
+        history.ops.emplace_back(HistoryPositionOp{guids_[slot], edit});
+        commitHistory(std::move(history));
+    }
+    return true;
+}
+
 void SceneStore::commitTransformDelta(TransformDeltaEntry&& entry) {
     if (entry.items.empty()) return;
     // A gesture commits directly from the UI. Reject the entire delta if any frame is invalid.
@@ -408,6 +431,12 @@ bool SceneStore::applyHistoryOp(const HistoryOp& op, bool isUndo) {
                 }
                 if (!toKill.empty()) destroyEntitiesBatch(toKill);
             }
+        } else if constexpr (std::is_same_v<T, HistoryPositionOp>) {
+            const auto target = findByGuid(item.owner);
+            if (!target.isValid()) { ok = false; return; }
+            auto local = localTransforms_[toDense(target)];
+            if (!editor::writePosition(local, item.change, isUndo)) { ok = false; return; }
+            setLocalTransform(target, local);
         } else if constexpr (std::is_same_v<T, HistoryReparentOp>) {
             EntityId id = findByGuid(item.entityGuid);
             if (!id.isValid()) { ok = false; return; }
