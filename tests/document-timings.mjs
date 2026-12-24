@@ -6,7 +6,8 @@ import {join} from 'node:path';
 import {cpus,release,totalmem} from 'node:os';
 import {counterReader,desktopHost,digest,driver,output,webHost,withBuilds} from './ungroup-baseline-hosts.mjs';
 
-const warmup=2, samples=10;
+const nested=process.argv.includes('--nested');
+const warmup=nested?5:2, samples=nested?40:10;
 const ms=x=>Number(x.toFixed(4));
 const bytes=x=>Buffer.byteLength(JSON.stringify(x??null));
 function stats(raw) {
@@ -49,23 +50,59 @@ async function replay(call) {
     camera:digest(JSON.stringify(adopted.view.camera))};
   return {durations,sizes,fixture};
 }
+// Time reads of one stable hierarchy. Include transport in each sample,
+// with setup, warmup and verification outside the timed call.
+async function prepareNested(call,checkGroups){
+  await call('scene.new');
+  const ids=[];
+  for(let i=0;i<96;i++){
+    const args={type:'group',name:'G'+i};
+    if(i)args.parent=ids[i-1];
+    const {hash}=await call('scene.create',args);
+    assert.match(hash,/^[0-9a-f]{32}$/);
+    ids.push(hash);
+  }
+  await call('transform.set',{ids:[ids[0]],coordinates:'world',channel:'position',axis:0,value:42.25});
+  return async()=>{
+    const start=performance.now();
+    const state=await call('scene.inspect',{});
+    const elapsed=ms(performance.now()-start);
+    const byId=new Map(state.objects.map(o=>[o.hash,o]));
+    assert.equal(byId.size,ids.length);
+    assert.equal(state.objects.length,ids.length);
+    for(const [i,id] of ids.entries()){
+      const o=byId.get(id);
+      assert.equal(o.parent,ids[i-1]??null);
+      assert.equal(o.worldMatrix[12],42.25);
+      if(checkGroups){
+        assert.deepEqual(o.sources,ids.slice(i+1,i+2));
+        assert.deepEqual(o.bounds.center,[42.25,0,0]);
+      }
+    }
+    return {durations:{'inspect.nested':elapsed},sizes:{'inspect.nested':{
+      request:bytes(['scene.inspect',{}]),reply:bytes(state)}},
+      fixture:{groups:ids.length,order:state.objects.map(o=>o.name),camera:digest(JSON.stringify(state.view.camera))}};
+  };
+}
+
 async function measure(build,backend,counters) {
   const host=await (backend==='web'?webHost:desktopHost)(build.dir);
   try {
     assert.equal((await host.call('diagnostics.frame')).coreSourceId,build.coreSourceId);
-    const {fixture,durations:coldMs}=await replay(host.call);
-    if(build.label==='current'){
+    const run=nested?await prepareNested(host.call,backend==='web'||build.label==='current'):()=>replay(host.call);
+    const {fixture,durations:coldMs}=await run();
+    if(!nested && build.label==='current'){
       assert.deepEqual(fixture.before,['B','A','P']);
       assert.deepEqual(fixture.after,['Group','B','A','P']);
       assert.ok(fixture.returnedHash && fixture.helpers);
       assert.deepEqual(fixture.direct,['B','A']);
       assert.deepEqual(fixture.nested,['B','A']);
     }
-    for(let i=0;i<warmup;i++)await replay(host.call);
+    for(let i=0;i<warmup;i++)await run();
     const ids=await host.pids(),before=await counters.read(ids);
     const raw=Object.fromEntries(Object.keys(coldMs).map(k=>[k,[]])),sizes=[];
     for(let i=0;i<samples;i++){
-      const sample=await replay(host.call);
+      const sample=await run();
       assert.deepEqual(sample.fixture,fixture);
       sizes.push(sample.sizes);
       for(const name in raw)raw[name].push(sample.durations[name]);
@@ -76,7 +113,8 @@ async function measure(build,backend,counters) {
     assert.ok(Number.isSafeInteger(cpuCycles) && cpuCycles>0);
     const block={cpuCycles,cpuMs:ms(after.cpuMs-before.cpuMs),gpuEngineMs:ms(after.gpuEngineMs-before.gpuEngineMs),before,after};
     const summary=Object.fromEntries(Object.entries(raw).map(([name,r])=>[name,stats(r)]));
-    console.log(build.label,backend,'group median',summary['scene.group'].median,'ms');
+    const metric=nested?'inspect.nested':'scene.group';
+    console.log(build.label,backend,metric,'median',summary[metric].median,'ms');
     return {build:build.label,backend,adapter:host.adapter,launchMs:ms(host.startup),fixture,coldMs,raw,summary,sizes,block};
   }finally{await host.close();}
 }
@@ -103,7 +141,7 @@ await withBuilds(async builds=>{
       }
     }
     const report={machine,source,warmup,samples,builds:builds.map(({dir,...b})=>b),runs,review};
-    writeFileSync(join(output,'document-timings.json'),JSON.stringify(report,null,2)+'\n');
-    console.log('PASS ordered reparent and group replay, timing signals for review',review.length);
+    writeFileSync(join(output,nested?'document-nested.json':'document-timings.json'),JSON.stringify(report,null,2)+'\n');
+    console.log('PASS',nested?'nested group inspection':'ordered reparent and group replay','timing signals for review',review.length);
   }finally{counters.close();}
 });
