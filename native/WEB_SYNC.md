@@ -2,6 +2,49 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U2.2 Group edit replies
+
+[Measured pair 2219da9](https://github.com/mozg4D/frame/commit/2219da94920acefbc24129b9a5d36361f987f28e) · [Receipt and samples](evidence/U2.2m.json) · [Reproduction](../tests/NATIVE_TESTING.md#small-document-hierarchy-u22)
+
+The previous desktop returned a null box for a new group, omitted direct inputs when wrapping and promoting branches, and returned a status for an updated group. A batch could not use the updated group's first source. The first direct comparison failed on the empty group. The browser passed the initial 14 states.
+
+Both editors now run [the group projection](src/editor/inspection.cpp) on the branches returned by `scene.create`, `scene.update`, `scene.group` and `scene.ungroup`. The [desktop adapter](src/editor/frame_ai_tools.cpp) encodes the API result before releasing the command. The menu and log retain the small handler status. A fresh group takes one row. Other replies use the existing child indices and one traversal of each returned branch. Rebuilding a stale index and scanning active generator occurrences can still cost work proportional to the scene. The browser uses one WASM call with 72 bytes of temporary storage per projected row. Neither projection requests a geometry readback.
+
+The [16-state test](../tests/document-hierarchy.mjs) compares 20 fields with an immediate inspection on the same host. The cameras can differ, so the independent projection test checks the 12 px helper radius. The direct pipe must return structured group results. Both Hub targets also selected the exact child referenced by `owner.sources.0` after updating its parent in a batch. The private probes recorded 13 edit projections, one batch projection and 16 inspection projections under 16 successful Inspect steps per host. No projection ran outside a ticket. Promoting two groups took one call.
+
+The release pair passed on WebGPU and DX12 on an RTX 2080 Ti at DPR 1. The Hub and private input runs covered 512 states per editor. Six native CPU suites passed 2,710 assertions. A naming fixture needed its isolated result adapter updated. Two CPU timing checks missed their budgets during concurrent linking. The subsequent run after linking passed all 720 Scene Control checks with unchanged limits. The live inventory saw 153 commands per editor and 27 shared routes. The independent desktop code sections and WASM matched the release.
+
+### Group response timings
+
+The table pools 160 warm round trips per build and host from two runs of `document-timings.mjs --replies`. Times are milliseconds. Bytes are median sizes of the decoded result encoded as JSON. The previous EXE results include incomplete descriptors or a status. The PWA returned complete descriptors in both releases.
+
+| Host and operation | U2.2l median / p95 | U2.2m median / p95 | U2.2m worst | Bytes before → after |
+| --- | ---: | ---: | ---: | ---: |
+| PWA create | 18.6346 / 19.4156 | 18.6531 / 19.3351 | 19.6854 | 520 → 520 |
+| PWA update | 3.1938 / 3.6465 | 3.2014 / 3.7633 | 5.6083 | 527 → 527 |
+| PWA group | 13.4011 / 14.1383 | 13.4278 / 14.1157 | 17.3415 | 593 → 593 |
+| PWA ungroup | 17.3291 / 17.7521 | 17.3615 / 17.8826 | 18.5199 | 1061 → 1061 |
+| EXE create | 0.2422 / 0.3902 | 0.2555 / 0.3630 | 0.7062 | 437 → 602 |
+| EXE update | 0.0577 / 0.0749 | 0.0813 / 0.1110 | 0.4510 | 88 → 609 |
+| EXE group | 0.0748 / 0.1056 | 0.0886 / 0.1176 | 0.4150 | 441 → 675 |
+| EXE ungroup | 0.0806 / 0.1150 | 0.0993 / 0.1302 | 0.1581 | 895 → 1225 |
+
+The PWA ungroup p95 and EXE update, group and ungroup medians triggered review twice. The 34-row assignment control also flagged the EXE median and p95 twice. Its pooled median rose from 0.0595 to 0.1018 ms with an 88 to 638 byte reply. The PWA assignment median went from 6.2543 to 6.1537 ms. Retained history after assignment, Undo and Redo stayed at 405 bytes in the PWA and 3,808 bytes in the EXE. The larger reply and branch projection are part of the measured cost. The measurement does not isolate their individual contributions.
+
+Both general timing comparisons requested review. Against U2.2l, 31 and 41 observations triggered review with ten in common. Against U2.2e, 31 and 33 triggered review with 20 in common. The 30-repetition control reproduced five paired EXE median signals. They covered group creation, three ungroup variants and atomic commit. The expanded explicit case went from 0.0880–0.0972 to 0.1127–0.1177 ms. The PWA worst times and transform p95 did not recur. The receipt retains both original runs, the longer checks and the counters. No threshold changed.
+
+| File | Raw bytes | Raw Δ vs U2.2l | gzip Δ | Raw Δ vs f0c7990 | gzip Δ |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| index.html | 4,115,191 | +613 | +250 | +41,947 | +12,184 |
+| frame-sw.js | 6,106 | 0 | +1 | 0 | +1 |
+| wasm/frame-core.wasm | 5,386,800 | 0 | +1 | +98,761 | +12,750 |
+| Frame.exe | 23,599,658 | +2,300 | +2,262 | +289,154 | +153,163 |
+| Frame.html | 8,855,014 | +336 | +228 | — | — |
+
+The existing 222 `frame_wasm_*` exports cover this change. Brotli quality 11 is 1,343,105 bytes, down 525 from U2.2l and up 10,498 from f0c7990. The EXE gained 512 bytes each in code and read-only data, 1,024 in data and 252 in the module overlay. Sections include linker alignment. The map gives 873 bytes for `inspectGroups` and 5,748 for the entire dispatch routine. The new host work comprises the reply callback, typed result handling and branch indexing.
+
+Continue with group row lifetime and journal replay. Other object families, two-way HASH acceptance and physical input remain open.
+
 ## U2.2 Selection replay and multi-row drops
 
 [Measured pair 5be12bb](https://github.com/mozg4D/frame/commit/5be12bb0ceddb8b23e0544d475d6302112549b57) · [Receipt and samples](evidence/U2.2l.json) · [Reproduction](../tests/NATIVE_TESTING.md#small-document-hierarchy-u22)
