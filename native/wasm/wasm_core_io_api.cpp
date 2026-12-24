@@ -84,6 +84,55 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_empty_perspective_v1(uint8_t* out, uint32_
     return bytes;
 }
 
+// Precompute every header and owner sequence once. A one-based index
+// selects a field descriptor. Trailing zeros complete each fixed row.
+namespace {
+struct HashLayout {
+    std::array<Guid128, 10> keys{};
+    std::array<u8, 10> types{};
+    std::array<u8, 4 * 4 + 64 * 6> rows{};
+};
+constexpr auto kHashLayout = [] {
+    HashLayout table{};
+    size_t count = 0, cursor = 0;
+    const auto describe = [&](auto, Guid128 key, hash::RecordType type) {
+        table.keys[count] = key;
+        table.types[count++] = static_cast<u8>(type);
+    };
+    hash::writeDocumentHeader(true, true, describe);
+    hash::writeOwnerFields(63, describe);
+    const auto append = [&](auto, Guid128 key, hash::RecordType) {
+        size_t i = 0;
+        while (table.keys[i] != key) ++i;
+        table.rows[cursor++] = static_cast<u8>(i + 1);
+    };
+    for (u8 layout = 0; layout < 4; ++layout) {
+        cursor = layout * 4;
+        hash::writeDocumentHeader(layout & 1, layout & 2, append);
+    }
+    for (u8 fields = 0; fields < 64; ++fields) {
+        cursor = 16 + fields * 6;
+        hash::writeOwnerFields(fields, append);
+    }
+    return table;
+}();
+} // namespace
+
+// Ten (16-byte wire key, type) descriptors followed by four possible
+// document headers and the 64 owner sequences. No scene data crosses here.
+FRAME_WASM_EXPORT uint32_t frame_wasm_hash_layout_v1(uint8_t* out, uint32_t bytes) {
+    constexpr auto& table = kHashLayout;
+    constexpr size_t size = table.keys.size() * 17 + table.rows.size();
+    if (!out || bytes != size || !validInputBytes(out, bytes)) return 0;
+    for (size_t i = 0; i < table.keys.size(); ++i) {
+        table.keys[i].toWireBytes(out);
+        out[16] = table.types[i];
+        out += 17;
+    }
+    std::memcpy(out, table.rows.data(), table.rows.size());
+    return bytes;
+}
+
 FRAME_WASM_EXPORT uint32_t frame_wasm_hash_write_units_v1(uint32_t display, uint32_t rescale) {
     return hash::writeUnits(display, rescale);
 }

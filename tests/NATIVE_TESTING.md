@@ -792,8 +792,12 @@ Undo of a successful batch, another rollback with Redo pending and Redo.
 Repeat the transfer with seven disabled, hidden groups. Check each name's
 UTF-8 bytes including empty text, leading U+FEFF, whitespace, non-BMP text
 and a compressed value. Compare both readers and the omitted default.
-Save the reopened document immediately. Compare complete encoded records
-at matching addresses, including headers and compressed payloads. Require
+Save the reopened document immediately. Require byte-identical files in
+both directions. Check the version, ordered owner IDs, optional units and
+optional camera first. For each owner in K.all order, expect its present
+type, name, parent, flags, local matrix and pivot records in that order.
+Read the physical header offsets and reject gaps, duplicates and trailing
+data. Compare headers, raw or compressed payloads and full files. Require
 the owners, version, non-default names, types, parents, non-identity local
 frames, explicit origins and hidden flags from the fixtures.
 Check six transfers in each direction for a parent with two children and
@@ -803,6 +807,15 @@ Redo restores them. Returning to zero removes only the matrix. Wrapping
 the two children preserves their pivots. The default pair of units takes
 no record. Check Enter, Undo, Escape and Redo in both numeric fields via
 the isolated Hub test below. Compare saved pivots after each action.
+
+The native PortableUngroup cases also cover dense, reverse, tied and
+interleaved keys and all four combinations of units and camera. Check that
+monotone keys use no ordering table when ties can keep their physical
+order. The WASM matrix verifies all four headers, all 64 combinations
+of owner fields and memory bounds for the fixed layout buffer. Also
+reverse the input record order, prepend the units record and have both
+editors reopen and save all four combinations of default and explicit
+display and rescale units. Check exact output length and file bytes.
 
 Exercise the exact export ID in both directions. Read the empty slice
 at EOF and reject an offset beyond EOF. Try a suffix, a space, a leading
