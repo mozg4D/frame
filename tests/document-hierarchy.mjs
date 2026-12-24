@@ -967,6 +967,131 @@ export async function groupLifetime(host,call,raw=call){
 
 // Measure the retained payload separately from the compact GUID pairs.
 // Each operation gets its own one-entry history at the same initial size.
+// A create record has one new row. Existing rows can acquire UI changes
+// while that entry is on either stack. Resolve its parent by live GUID.
+export async function groupCreationScope(page){
+  const call=(name,args={})=>page.evaluate(([n,a])=>frameAI.call(n,a),[name,args]);
+  const create=async(name,parent)=>(await call('scene.create',{type:'group',name,...parent&&{parent}})).hash;
+  const history=action=>call('edit.history',{action});
+  await call('scene.new');
+  const p=await create('P'),gap=await create('Gap'),leaf=await create('Leaf',gap);
+  await call('transform.set',{ids:[p],channel:'position',axis:0,coordinates:'world',value:42.25});
+  await call('scene.select',{ids:[gap,p]});
+  const initial=(await call('scene.inspect')).selection;
+  await history('clear');
+  const added=await create('New group',p);
+  // Inject an exact frame and pivot without adding a separate history step.
+  const saved=await page.evaluate(added=>{
+    const {matrix,pivot}=frameEngine.poseSnapshot([added]).poses[added];
+    matrix[3]=2**-42;
+    matrix[9]=0.25;
+    pivot[10]=-13.5;
+    frameEngine.restoreUIFrames([{hash:added,matrix,pivot}]);
+    return {id:frameNodeByHash(added).id,matrix,pivot};
+  },added);
+  const remember=folded=>page.evaluate(([gap,folded])=>{
+    window.savedGap=frameNodeByHash(gap);
+    if(window.savedGap.folded!==folded)toggleFold(window.savedGap);
+    if(window.savedGap.folded!==folded)throw Error('Browser fold did not change');
+  },[gap,folded]);
+  const check=async (present,folded)=>{
+    const {objects,selection}=await call('scene.inspect');
+    assert.deepEqual(objects.map(o=>o.hash),present?[added,leaf,gap,p]:[leaf,gap,p]);
+    assert.deepEqual(await page.evaluate(gap=>{
+      const n=frameNodeByHash(gap);
+      return [n===window.savedGap,n.folded];
+    },gap),[true,folded],'an unrelated Browser row must stay live');
+    if(present){
+      assert.equal(objects[0].name,'New group');
+      assert.equal(objects[0].parent,p);
+      assert.equal(objects[0].worldMatrix[12],42.5);
+      const pose=await page.evaluate(h=>frameEngine.poseSnapshot([h]).poses[h],added);
+      assert.deepEqual(pose.matrix,saved.matrix);
+      assert.deepEqual(pose.pivot,saved.pivot);
+      assert.deepEqual(selection.objects,[added]);
+      assert.equal(selection.primary,added);
+    }else assert.deepEqual(selection,initial);
+  };
+  await remember(true);
+  await history('undo');
+  await check(false,true);
+  const swap=id=>page.evaluate(([h,id])=>{
+    const n=frameNodeByHash(h),old=n.id;
+    n.id=id;
+    return old;
+  },[leaf,id]);
+  const old=await swap(saved.id),before=await history('status');
+  for(let i=0;i<2;i++){
+    const code=await page.evaluate(()=>frameAI.call('edit.history',{action:'redo'}).then(()=>null,e=>e.code));
+    assert.equal(code,'HISTORY_CONFLICT');
+    assert.deepEqual(await history('status'),before);
+  }
+  await swap(old);
+  await remember(false);
+  await page.evaluate(p=>{
+    const row=frameNodeByHash(p);
+    const id=row.id;
+    row.id='live-parent';
+    if(selected.delete(id))selected.add(row.id);
+    if(focusId===id)focusId=anchorId=row.id;
+  },p);
+  await history('redo');
+  await check(true,false);
+  assert.equal(await page.evaluate(added=>frameNodeByHash(added).parent,added),'live-parent');
+  await history('undo');
+  await check(false,false);
+  await history('redo');
+  await check(true,false);
+  await page.evaluate(()=>{delete window.savedGap;});
+  console.log('PASS PWA 4 creation exchanges keep unrelated Browser rows and use the live parent handle');
+  return 4;
+}
+
+// Child creation must see parents introduced by earlier records of the
+// same command. The selection and transform may live on different stacks.
+export async function nestedCreation(host,call,raw=call){
+  const history=action=>call('edit.history',{action});
+  await call('scene.new');
+  const p=(await call('scene.create',{type:'group',name:'P'})).hash;
+  await call('transform.set',{ids:[p],channel:'position',axis:0,coordinates:'world',value:0.25});
+  await history('clear');
+  const commands=[
+    {name:'scene.create',as:'first',args:{type:'group',name:'A',parent:p}},
+    {name:'scene.create',as:'next',args:{type:'group',name:'B',parent:{$ref:'first.hash'}}},
+    {name:'scene.create',as:'last',args:{type:'group',name:'C',parent:{$ref:'next.hash'}}},
+    {name:'transform.set',args:{ids:[{$ref:'first.hash'}],coordinates:'world',channel:'position',axis:0,value:42.25}}
+  ];
+  const result=await raw('api.batch',{commands,atomic:true});
+  assert.ok(result.ok,host+' '+JSON.stringify(result));
+  const [a,b,c]=result.results.slice(0,3).map(r=>r.result.hash);
+  let states=0;
+  const check=async applied=>{
+    const {objects,selection}=await call('scene.inspect');
+    assert.deepEqual(objects.map(o=>[o.hash,o.parent,o.worldMatrix[12]]),applied?
+      [[c,b,42.25],[b,a,42.25],[a,p,42.25],[p,null,0.25]]:[[p,null,0.25]]);
+    assert.deepEqual(selection.objects,applied?[a]:[p]);
+    assert.equal(selection.primary,applied?a:p);
+    const status=await history('status');
+    assert.deepEqual([status.undoDepth,status.redoDepth],applied?[1,0]:[0,1]);
+    states++;
+  };
+  await check(true);
+  for(let i=0;i<2;i++){
+    assert.ok((await history('undo')).changed);
+    await check(false);
+    if(!i){
+      const failed=await raw('api.batch',{commands:[...commands,
+        {name:'scene.ungroup',args:{ids:['f'.repeat(32)]}}],atomic:true});
+      assert.deepEqual([failed.failedIndex,failed.completed,failed.rolledBack],[4,0,true]);
+      await check(false);
+    }
+    assert.ok((await history('redo')).changed);
+    await check(true);
+  }
+  console.log('PASS',host,states,'nested creations, world matrix, selection and retained Redo');
+  return states;
+}
+
 export async function groupHistoryBytes(host,call){
   const history=action=>call('edit.history',{action});
   const create=name=>call('scene.create',{type:'group',name});
@@ -986,7 +1111,14 @@ export async function groupHistoryBytes(host,call){
         assert.ok(h.historyBytes>0);
         bytes.push(h.historyBytes);
       }
-      rows.push({extra,operation,bytes});
+      if(operation==='create'&&extra){
+        const prior=rows.find(r=>r.operation==='create');
+        // Only Redo stores the created row, including its local UI handle.
+        const handleDelta=host==='PWA'?result.id.length-prior.handleBytes:0;
+        assert.deepEqual(bytes,[prior.bytes[0],prior.bytes[1]+handleDelta,prior.bytes[2]],
+          host+' creation history grew with unrelated rows');
+      }
+      rows.push({extra,operation,bytes,...host==='PWA'&&operation==='create'&&{handleBytes:result.id.length}});
       return result;
     };
     await measure('create',()=>create('Life'));

@@ -11,7 +11,8 @@ const history=process.argv.includes('--history');
 const precision=process.argv.includes('--precision');
 const parent=process.argv.includes('--parent');
 const replies=process.argv.includes('--replies');
-const modes=[nested,history,precision,parent,replies].filter(Boolean);
+const creation=process.argv.includes('--creation');
+const modes=[nested,history,precision,parent,replies,creation].filter(Boolean);
 assert.ok(modes.length<=1,'Choose one fixture per measurement');
 const warmup=modes.length?5:2,samples=modes.length?40:10;
 const ms=x=>Number(x.toFixed(4));
@@ -225,6 +226,54 @@ async function prepareParent(call,modern){
   };
 }
 
+// Keep the same 34 unrelated rows through the entire run. A fresh owner
+// replaces the pending Redo on each iteration. Collect status and inspect
+// the branch outside the timed calls. Early hosts have no history status.
+async function prepareCreation(call,modern,backend){
+  // f0c7990 desktop compensated the parent translation on creation.
+  // Keep that observation separate from both sides of the paired check.
+  const worldX=!modern&&backend==='desktop'?0:42.25;
+  await call('scene.new');
+  const create=async name=>(await call('scene.create',{type:'group',name})).hash;
+  const parent=await create('Parent');
+  for(let i=0;i<33;i++)await create('Unrelated group '+i);
+  await call('transform.set',{ids:[parent],coordinates:'world',channel:'position',axis:0,value:42.25});
+  await call('scene.select',{ids:[]});
+  const history=action=>call('edit.history',{action});
+  if(modern)await history('clear');
+  return async()=>{
+    const durations={},sizes={};
+    let hash,camera;
+    const step=async (key,name,args,present)=>{
+      const start=performance.now();
+      const result=await call(name,args);
+      durations[key]=ms(performance.now()-start);
+      if(key==='create')hash=result.hash;
+      const size=sizes[key]={request:bytes([name,args]),reply:bytes(result)};
+      if(modern){
+        const status=await history('status');
+        assert.deepEqual([status.undoDepth,status.redoDepth],present?[1,0]:[0,1]);
+        size.historyBytes=status.historyBytes;
+      }
+      const s=await call('scene.inspect');
+      assert.equal(s.objects.length,present?35:34);
+      assert.equal(s.objects.find(o=>o.hash===parent).worldMatrix[12],42.25);
+      if(present){
+        const row=s.objects.find(o=>o.hash===hash);
+        assert.equal(row.parent,parent);
+        assert.equal(row.matrix[9],worldX-42.25);
+        assert.equal(row.worldMatrix[12],worldX);
+      }else assert.ok(!s.objects.some(o=>o.hash===hash));
+      camera??=digest(JSON.stringify(s.view.camera));
+    };
+    await step('create','scene.create',{type:'group',name:'Child',parent},true);
+    await step('undo','edit.history',{action:'undo'},false);
+    await step('redo','edit.history',{action:'redo'},true);
+    await history('undo');
+    return {durations,sizes,fixture:{camera,rows:34,worldX}};
+  };
+}
+
 // Time complete API round trips. The previous EXE has no group result on
 // update and incomplete groups on creation, wrap and promotion. Keep it in
 // the comparison and record each payload size, including those differences.
@@ -264,7 +313,8 @@ async function measure(build,backend,counters) {
   const host=await (backend==='web'?webHost:desktopHost)(build.dir);
   try {
     assert.equal((await host.call('diagnostics.frame')).coreSourceId,build.coreSourceId);
-    const run=replies?()=>replayReplies(host.call,build.label==='current'):
+    const run=creation?await prepareCreation(host.call,build.label!=='original',backend):
+      replies?()=>replayReplies(host.call,build.label==='current'):
       parent?await prepareParent(host.call,build.label!=='original'):
       precision?()=>replayPrecision(host.call,build.label==='current'):
       history?()=>replayHistory(host.call,build.label==='current'):
@@ -292,7 +342,7 @@ async function measure(build,backend,counters) {
     assert.ok(Number.isSafeInteger(cpuCycles) && cpuCycles>0);
     const block={cpuCycles,cpuMs:ms(after.cpuMs-before.cpuMs),gpuEngineMs:ms(after.gpuEngineMs-before.gpuEngineMs),before,after};
     const summary=Object.fromEntries(Object.entries(raw).map(([name,r])=>[name,stats(r)]));
-    const metric=parent?'assign':history?'redo':nested?'inspect.nested':'scene.group';
+    const metric=creation?'create':parent?'assign':history?'redo':nested?'inspect.nested':'scene.group';
     console.log(build.label,backend,metric,'median',summary[metric].median,'ms');
     return {build:build.label,backend,adapter:host.adapter,launchMs:ms(host.startup),fixture,coldMs,raw,summary,sizes,block};
   }finally{await host.close();}
@@ -320,7 +370,7 @@ await withBuilds(async builds=>{
       }
     }
     const report={machine,source,warmup,samples,builds:builds.map(({dir,...b})=>b),runs,review};
-    const name=replies?'replies':parent?'parent':precision?'precision':history?'history':nested?'nested':'timings';
+    const name=creation?'creation':replies?'replies':parent?'parent':precision?'precision':history?'history':nested?'nested':'timings';
     writeFileSync(join(output,'document-'+name+'.json'),JSON.stringify(report,null,2)+'\n');
     console.log('PASS',name,'timing signals for review',review.length);
   }finally{counters.close();}
