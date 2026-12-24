@@ -69,11 +69,6 @@ f64 readF64LE(const u8* p) {
     return v;
 }
 
-void writeU16LE(std::vector<u8>& out, u16 v) {
-    const size_t at = out.size();
-    out.resize(at + 2);
-    std::memcpy(out.data() + at, &v, 2);
-}
 void writeU32LE(std::vector<u8>& out, u32 v) {
     const size_t at = out.size();
     out.resize(at + 4);
@@ -90,25 +85,22 @@ void writeF64LE(std::vector<u8>& out, f64 v) {
     std::memcpy(out.data() + at, &v, 8);
 }
 
+constexpr size_t kHeaderBytes = sizeof(u16) + 16 + sizeof(u64);
+
 void writeHeader(std::vector<u8>& out, u16 encoding, Guid128 id, u64 length) {
-    writeU16LE(out, encoding);
-    u8 wire[16]{};
-    id.toWireBytes(wire);
-    out.insert(out.end(), std::begin(wire), std::end(wire));
-    writeU64LE(out, length);
+    const size_t at = out.size();
+    out.resize(at + kHeaderBytes);
+    auto* wire = out.data() + at;
+    std::memcpy(wire, &encoding, sizeof(encoding));
+    id.toWireBytes(wire + sizeof(encoding));
+    std::memcpy(wire + sizeof(encoding) + 16, &length, sizeof(length));
 }
 
 Mat4d unpackFrameMatrix12(std::span<const f64> v) {
     return v.size() < 12 ? Mat4d::identity() : Mat4d::unpackAffine(v.data());
 }
 
-bool isIdentityMat4d(const Mat4d& m) {
-    const Mat4d I = Mat4d::identity();
-    for (int i = 0; i < 16; ++i) {
-        if (m.m[i] != I.m[i]) return false;
-    }
-    return true;
-}
+constexpr std::array<f64, 12> identityFrame{1,0,0, 0,1,0, 0,0,1, 0,0,0};
 
 // Extract optional PatchUvTable from FrameValue `parameters.patchUV`
 bool extractPatchUv(const FrameValue* paramObj, PatchUvTable& outUv) {
@@ -552,7 +544,7 @@ bool restorePredict(std::span<const u8> encoded, RecordType type, std::vector<u8
 
 bool decodeHashBytes(std::span<const u8> bytes, HashDocument& outDoc, std::string* outError) {
     outDoc = HashDocument{};
-    if (bytes.size() < 26) {
+    if (bytes.size() < kHeaderBytes) {
         if (outError) *outError = "Empty or truncated HASH file";
         return false;
     }
@@ -569,7 +561,7 @@ bool decodeHashBytes(std::span<const u8> bytes, HashDocument& outDoc, std::strin
     std::unordered_map<Guid128, IndexedRow, Guid128Hash> index;
     size_t at = 0;
     while (at < bytes.size()) {
-        if (bytes.size() - at < 26) {
+        if (bytes.size() - at < kHeaderBytes) {
             if (outError) *outError = "Truncated HASH header";
             return false;
         }
@@ -577,7 +569,7 @@ bool decodeHashBytes(std::span<const u8> bytes, HashDocument& outDoc, std::strin
         const u16 base = enc & 0xFFu;
         const Guid128 id = Guid128::fromWireBytes(bytes.data() + at + 2);
         const u64 len64 = readU64LE(bytes.data() + at + 18);
-        if (len64 > bytes.size() - at - 26) {
+        if (len64 > bytes.size() - at - kHeaderBytes) {
             if (outError) *outError = "Invalid HASH record size";
             return false;
         }
@@ -591,9 +583,9 @@ bool decodeHashBytes(std::span<const u8> bytes, HashDocument& outDoc, std::strin
             ((enc & kFlagChunked) ? ((enc & (kFlagZip | kFlagPredict)) != 0)
                                   : ((enc & kFlagPredict) && (!(enc & kFlagZip) || (base != 3 && base != 5))));
         index.emplace(id, IndexedRow{
-            id, static_cast<RecordType>(base), enc, at + 26, static_cast<size_t>(len64), unsupported
+            id, static_cast<RecordType>(base), enc, at + kHeaderBytes, static_cast<size_t>(len64), unsupported
         });
-        at += 26 + static_cast<size_t>(len64);
+        at += kHeaderBytes + static_cast<size_t>(len64);
     }
     outDoc.totalRecordCount = index.size();
 
@@ -1008,8 +1000,7 @@ u8 ownerFields(u8 type, std::string_view name, bool hasParent, u8 flags,
     if (flags != 3) fields |= WriteFlags;
     // An arbitrarily small local offset is authored. The presence of
     // a pivot carries information even when its value is the identity.
-    constexpr std::array<f64, 12> identity{1,0,0, 0,1,0, 0,0,1, 0,0,0};
-    if (local && *local != identity) fields |= WriteMatrix;
+    if (local && *local != identityFrame) fields |= WriteMatrix;
     if (hasPivot) fields |= WritePivot;
     return fields;
 }
@@ -3905,9 +3896,9 @@ bool exportSceneToHash(const SceneStore& scene,
     const auto& parents  = scene.parentSlots();
     const auto& locals   = scene.localTransforms();
     const auto writeFrame = [sceneToMmScale](const SceneFrame& frame) {
-        if (sceneToMmScale == 1000.) return frame.millimetres();
-        auto m = frame.metres();
-        for (int k = 12; k < 15; ++k) m.m[k] *= sceneToMmScale;
+        if (sceneToMmScale == 1000.) return frame.packedMm();
+        auto m = frame.metres().packedAffine();
+        for (int k = 9; k < 12; ++k) m[k] *= sceneToMmScale;
         return m;
     };
     const auto& meshIdxs = scene.meshIndices();
@@ -4081,11 +4072,11 @@ bool exportSceneToHash(const SceneStore& scene,
         u64 bytes = 0;
         for (u32 slot = 0; slot < n; ++slot) {
             if (kinds[slot] != EntityKind::Group || (compress && names[slot].size() >= kHashCompressionMin)) return 0;
-            const auto local = writeFrame(scene.localFrames()[slot]).packedAffine();
+            const auto local = writeFrame(scene.localFrames()[slot]);
             const u8 mask = ownerFields(0, names[slot], parents[slot] < n, ownerFlags(slot), &local,
-                                        scene.hasGroupPivot(slot) || !isIdentityMat4d(writeFrame(scene.pivotFrames()[slot])));
+                                        scene.hasGroupPivot(slot) || writeFrame(scene.pivotFrames()[slot]) != identityFrame);
             writeOwnerFields(mask, [&](OwnerField, Guid128, RecordType type) {
-                bytes += sizeof(u16) + 16 + sizeof(u64);
+                bytes += kHeaderBytes;
                 switch (type) {
                 case RecordType::Text: bytes += names[slot].size(); break;
                 case RecordType::Float64: bytes += sizeof(local); break;
@@ -4168,30 +4159,31 @@ bool exportSceneToHash(const SceneStore& scene,
         const u8 objType = isLight ? 2u : (((hasMesh || isPolygonOwner) && !isPlant && !isExternalInstance) ? 1u : 0u);
 
         const u8 hFlags = ownerFlags(i);
-        const auto localMm = writeFrame(scene.localFrames()[i]).packedAffine();
+        const auto localMm = writeFrame(scene.localFrames()[i]);
         const auto pivotMm = writeFrame(scene.pivotFrames()[i]);
-        Mat4d implicitDefaultPivotMm = Mat4d::identity();
-        if (kinds[i] == EntityKind::Mesh && hasMesh && !sourceMesh->positions.empty()) {
-            Aabb3f b;
-            for (const auto& vp : sourceMesh->positions) b.expand(vp);
-            implicitDefaultPivotMm = Mat4d::translation({
-                (f64(b.min.x) + b.max.x) * (0.5 * sceneToMmScale),
-                (f64(b.min.y) + b.max.y) * (0.5 * sceneToMmScale),
-                (f64(b.min.z) + b.max.z) * (0.5 * sceneToMmScale),
-            });
-        } else if (kinds[i] == EntityKind::Extrude && hasMesh && sourceMesh->bounds.min.x <= sourceMesh->bounds.max.x) {
-            implicitDefaultPivotMm = Mat4d::translation({
-                f64(sourceMesh->bounds.min.x) * sceneToMmScale,
-                f64(sourceMesh->bounds.min.y) * sceneToMmScale,
-                f64(sourceMesh->bounds.min.z) * sceneToMmScale,
-            });
+        // Only an identity pivot can be elided. On a displaced mesh or
+        // Extrude the loader would derive a different default from geometry.
+        bool hasPivot = scene.hasGroupPivot(i) || pivotMm != identityFrame;
+        if (!hasPivot && hasMesh) {
+            Vec3d implicit{};
+            if (isPolygonOwner) {
+                Aabb3f b;
+                for (const auto& vp : sourceMesh->positions) b.expand(vp);
+                implicit = {
+                    (f64(b.min.x) + b.max.x) * (0.5 * sceneToMmScale),
+                    (f64(b.min.y) + b.max.y) * (0.5 * sceneToMmScale),
+                    (f64(b.min.z) + b.max.z) * (0.5 * sceneToMmScale)
+                };
+            } else if (kinds[i] == EntityKind::Extrude && sourceMesh->bounds.min.x <= sourceMesh->bounds.max.x) {
+                implicit = {
+                    f64(sourceMesh->bounds.min.x) * sceneToMmScale,
+                    f64(sourceMesh->bounds.min.y) * sceneToMmScale,
+                    f64(sourceMesh->bounds.min.z) * sceneToMmScale
+                };
+            }
+            hasPivot = std::abs(implicit.x) > 1e-9 || std::abs(implicit.y) > 1e-9 || std::abs(implicit.z) > 1e-9;
         }
-        bool differsFromImplicit = false;
-        for (int k = 0; k < 16; ++k) {
-            if (std::abs(pivotMm.m[k] - implicitDefaultPivotMm.m[k]) > 1e-9) { differsFromImplicit = true; break; }
-        }
-        const auto fields = ownerFields(objType, names[i], parents[i] < n, hFlags, &localMm,
-                                        scene.hasGroupPivot(i) || !isIdentityMat4d(pivotMm) || differsFromImplicit);
+        const auto fields = ownerFields(objType, names[i], parents[i] < n, hFlags, &localMm, hasPivot);
         writeOwnerFields(fields, [&](OwnerField column, Guid128 key, RecordType type) {
             const auto id = address(oid, key);
             switch (column) {
@@ -4207,11 +4199,9 @@ bool exportSceneToHash(const SceneStore& scene,
             case WriteMatrix:
                 emit(id, type, {reinterpret_cast<const u8*>(localMm.data()), sizeof(localMm)});
                 break;
-            case WritePivot: {
-                const auto packed = pivotMm.packedAffine();
-                emit(id, type, {reinterpret_cast<const u8*>(packed.data()), sizeof(packed)});
+            case WritePivot:
+                emit(id, type, {reinterpret_cast<const u8*>(pivotMm.data()), sizeof(pivotMm)});
                 break;
-            }
             }
         });
 

@@ -17854,6 +17854,37 @@ static void testPortableUngroup(JobSystem& jobs) {
         CHECK(checkOrder({3, 1, 4, 2}, {1, 3, 0, 2}, true), "Use one permutation for interleaved rows");
     }
     {
+        // Compare the packed writer with full authored matrices, including
+        // a retained metre component and a non-default export scale.
+        SceneStore doc;
+        EntityCreateDesc desc{};
+        desc.kind = EntityKind::Group;
+        desc.name = std::string(144, 'x');
+        desc.local = SceneFrame::fromMm(editor::PackedFrame{
+            -1., 0., 0., 0.125, 1., 0., 0., -0.25, 1., 42.25, 1e-28, -0.});
+        desc.pivot = Mat4d::translation({0.009, -0.04225, 1e-21});
+        desc.hasExplicitPivot = true;
+        const auto owner = doc.createEntity(desc);
+        CHECK(owner.isValid(), "Create a group with shear and an explicit pivot");
+        for (double scale : {1000., 25.4}) for (bool compressed : {false, true}) {
+            const auto expected = [scale](const SceneFrame& frame) {
+                if (scale == 1000.) return frame.millimetres().packedAffine();
+                auto m = frame.metres();
+                for (int k = 12; k < 15; ++k) m.m[k] *= scale;
+                return m.packedAffine();
+            };
+            std::vector<u8> raw;
+            hash::HashDocument saved;
+            CHECK(hash::exportSceneToHash(doc, {}, raw, scale, compressed) &&
+                  hash::decodeHashBytes(raw, saved) && saved.objects.size() == 1 &&
+                  saved.objects.front().name == desc.name &&
+                  saved.objects.front().hasMatrix && saved.objects.front().hasPivot &&
+                  saved.objects.front().matrix.packedAffine() == expected(desc.local) &&
+                  saved.objects.front().pivot.packedAffine() == expected(desc.pivot),
+                  "Packed local and pivot preserve all components in both encodings and scales");
+        }
+    }
+    {
         ViewportCamera cam;
         cam.resetEmptyPerspective();
         const auto initial = cam.toWebHashCameraArray();

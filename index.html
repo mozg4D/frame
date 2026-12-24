@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-PiOuCLeQBEyIejOK2zrNHJIb0s9+QEQzjKxausgEHb8=">
-<meta name="frame-version" content="2026 25 dec 01:40">
+<meta name="frame-wasm" content="sha256-3NB5c1D2dIGWDa8RDOcxgtbKlnBQBqmij9vP5NatSpc=">
+<meta name="frame-version" content="2026 25 dec 02:34">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -62224,7 +62224,9 @@ fn occupied(p:vec2i,channel:u32)->bool{
             }
           }
         }
-        for(const {key:field,type} of owners[mask]){
+        const columns=owners[mask];
+        for(let j=0;j<columns.length;j++){
+          const {key:field,type}=columns[j];
           const value=field==='matrix'?frames.matrices[slot]:field==='pivot'?frames.pivots[slot]:o[field];
           write(field,type,type===T.bytes?new Uint8Array([value]):type===T.ids?[value]:value);
         }
