@@ -13,6 +13,9 @@ std::string canonicalObjectType(const SceneStore& scene, EntityId id);
 
 // Format only on the public boundary. A large selection stays out of the bus log.
 std::string formatObjectSelectionJson(const SceneStore& scene);
+std::string formatLiveSelectionJson(const SceneStore& scene, std::string_view mode,
+                                    std::string_view scope, std::span<const std::string> components,
+                                    std::optional<bool> changed = {});
 
 // Canonical Web `window.frameAI` entity description JSON (mm/deg, sources, params, bounds, evaluation, mesh, spline, tags).
 std::string formatCanonicalEntityJson(const SceneStore& scene,

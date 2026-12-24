@@ -1235,7 +1235,8 @@ private:
     void publishHistory(HistoryEntry&& entry);
     bool exchangeSelection(HistorySelection& saved);
     void writeRowKeys(const HistoryRowsOp& edit, bool inverse);
-    bool replayUndo(HistoryEntry& entry);
+    bool transferHistory(bool isUndo);
+    bool replayHistory(HistoryEntry& entry, bool isUndo);
     bool applyHistoryOp(HistoryOp& op, bool isUndo);
     void enforceHistoryBudget();
     void prepareHistoryTextureLeases(HistoryEntry& entry) const;

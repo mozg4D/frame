@@ -986,8 +986,11 @@ CommandResult invokeToolFromJson(const JsonVal& callObj,
             cargs[k] = std::move(converted);
         }
     }
+    const auto replay = scene.historyReplayRevision();
     auto result = bus.dispatch(toolName, cargs, ticket);
-    if (result.ok && spec && spec->result == ResultType::Selection && result.message.empty()) {
+    if (result.ok && spec && spec->result == ResultType::History && result.message.empty()) {
+        result.message = formatLiveSelectionJson(scene, "object", "objects", {}, scene.historyReplayRevision() != replay);
+    } else if (result.ok && spec && spec->result == ResultType::Selection && result.message.empty()) {
         result.message = formatObjectSelectionJson(scene);
     } else if (result.ok && spec && spec->result == ResultType::GroupObject) {
         result.message = formatCanonicalEntityJson(scene, scene.canonicalMeshes(), result.affectedEntity);

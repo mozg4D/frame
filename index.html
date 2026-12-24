@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-NL/1gRbLRbICwtQ3SIJ4yy21SCq4Xlr7ZHMmj0fZybw=">
-<meta name="frame-version" content="2026 24 dec 07:51">
+<meta name="frame-wasm" content="sha256-2v+H++8TBHZYgStkq3cYscaNRmRUgk6ZPc4Z66EH28g=">
+<meta name="frame-version" content="2026 24 dec 11:57">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -56634,9 +56634,10 @@ fn occupied(p:vec2i,channel:u32)->bool{
           let completed=false;
           try{
             if(polygonTools.mode){endPolygonTool();renderAttributes();}
-            await (back?undoEdit():redoEdit());
+            const changed=await (back?undoEdit():redoEdit());
             await selectionQueue;
             completed=true;
+            return !!changed;
           }finally{
             if(ticket){
               FrameWasmCore.commandStep(ticket,completed);
@@ -56842,7 +56843,39 @@ fn occupied(p:vec2i,channel:u32)->bool{
         didAny = true;
       } while (group && (window.frameHistoryGroup?.(topRedoSeq()) || 0) === group);
       if (didAny && !globalThis.__frameSuppressHistoryEvent) globalThis.frameProgramNotifyHistory?.('redo');
+      return didAny;
     }
+
+    function historyStatus(){
+      // Count chronological transactions, including atomic edits whose
+      // records live in more than one store. Never decode a UI snapshot.
+      function branch(back){
+        let depth=0,head=0,label='';
+        const groups=new Set();
+        const add=(sequence,kind)=>{
+          if(!sequence)return;
+          const group=frameHistoryGroup(sequence);
+          if(!group||!groups.has(group))depth++;
+          if(group)groups.add(group);
+          if(!head||(back?sequence>head:sequence<head)){
+            head=sequence;
+            label=group?'Atomic Batch':kind;
+          }
+        };
+        for(const seq of back?frameUIUndoSequence:frameUIRedoSequence)add(seq,'UI');
+        for(const a of back?metaUndo:metaRedo)
+          add(a.sequence,a.copy?'Copy':a.geometry?'Geometry':a.position?'Position':'Transform');
+        if(back){
+          for(const r of undoRAM)add(r.sequence,'Geometry');
+          add(undoGPU?.sequence,'Geometry');
+        }
+        return {depth,label};
+      }
+      const undo=branch(true),redo=branch(false);
+      return {undoDepth:undo.depth,redoDepth:redo.depth,historyBytes:undoBytes+undoReservedBytes+frameUIUndoBytes(),
+        lastUndo:undo.label,lastRedo:redo.label};
+    }
+
 
     function reportUndo() {
       const [pending = [], pinned = []] = arguments,
@@ -57064,8 +57097,18 @@ fn occupied(p:vec2i,channel:u32)->bool{
         for(const state of record.states||[record])await readBounds(state.mesh);syncReplicas();await refreshSelectionBounds();await draw();reportUndo();
       }catch(error){if(owned)throw error;editError(error);}finally{if(renderer===gpu&&!owned){undoBusy=false;window.frameProgramRefresh?.('history-ready');touchActivity();}}
     }
+    function releaseEditHistory(){
+      releaseRedo();
+      for(const action of metaUndo)releaseMetadataAction(action);
+      metaUndo=[];
+      discardRecord(undoGPU);
+      for(const record of undoRAM)releaseMetadataAction(record);
+      undoRAM=[];
+      if(renderer)renderer.historyEpoch=(renderer.historyEpoch||0)+1;
+      undoBytes=undoReservedBytes=0;
+    }
     async function clearEdits(){
-      releaseRedo();for(const action of metaUndo)releaseMetadataAction(action);metaUndo=[];componentPivot=null;measurementCache=null;
+      componentPivot=null;measurementCache=null;
       touchActivity();
       selectionBusy = false;
       selectedMeshes = [];
@@ -57076,12 +57119,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
       creaseJobs.clear();
       if (archiveTask) await archiveTask.catch(() => {});
       if (lazyTask) await lazyTask.catch(() => {});
-      discardRecord(undoGPU);
-      for (const record of undoRAM) releaseMetadataAction(record);
-      undoRAM = [];
-      if (renderer) renderer.historyEpoch = (renderer.historyEpoch || 0) + 1;
-      undoBytes = 0;
-      undoReservedBytes = 0;
+      releaseEditHistory();
       updateHandles();
     }
     function transformPreservesAngles(s,t){
@@ -72055,7 +72093,7 @@ return splinePipelinePromise;
           }, run
         }
       );
-      const editorCommands={"scene.ungroup":["Ungroup selected Group roots, preserving child world transforms in one Undo.",{"type":"object","properties":{"ids":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000}},"additionalProperties":false}],"scene.group":["Group selected roots at the first Browser row, preserving hierarchy and world transforms.",{"type":"object","properties":{"ids":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000,"minItems":1}},"required":["ids"],"additionalProperties":false}],"scene.select":["Select objects or Vertex/Polygon components on one editable mesh or spline. Spline keys can include segment and handle IDs in Edge/Vertex. Object selection returns objects and ids in authored order, count and primary (the first requested hash or null).",{"type":"object","properties":{"ids":{"type":"array","items":{"type":"string","maxLength":4096}},"mode":{"type":"string","enum":["object","vertex","edge","polygon"]},"components":{"type":"array","items":{"type":["integer","string"]},"maxItems":100000}},"additionalProperties":false,"required":["ids"]}],"scene.inspect":["Read scene, selection, camera and performance state. Groups report direct inputs in authored order and world bounds in mm. Empty groups use a 12 pixel helper radius in the active view. No geometry readback.",{"type":"object","properties":{},"additionalProperties":false}],"api.batch":["Run commands in one FIFO slot. Use as and $ref for earlier results. Ordinary errors retain completed edits. Atomic commands share one Undo or roll back.",{"type":"object","properties":{"commands":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string","maxLength":4096},"args":{"type":"object","properties":{},"additionalProperties":true},"as":{"type":"string","maxLength":4096}},"additionalProperties":false,"required":["name"]},"maxItems":1000,"minItems":1},"continueOnError":{"type":"boolean"},"atomic":{"type":"boolean"}},"additionalProperties":false,"required":["commands"]}]}; // generated
+      const editorCommands={"scene.ungroup":["Ungroup selected Group roots, preserving child world transforms in one Undo.",{"type":"object","properties":{"ids":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000}},"additionalProperties":false}],"scene.group":["Group selected roots at the first Browser row, preserving hierarchy and world transforms.",{"type":"object","properties":{"ids":{"type":"array","items":{"type":"string","maxLength":4096},"maxItems":100000,"minItems":1}},"required":["ids"],"additionalProperties":false}],"scene.select":["Select objects or Vertex/Polygon components on one editable mesh or spline. Spline keys can include segment and handle IDs in Edge/Vertex. Object selection returns objects and ids in authored order, count and primary (the first requested hash or null).",{"type":"object","properties":{"ids":{"type":"array","items":{"type":"string","maxLength":4096}},"mode":{"type":"string","enum":["object","vertex","edge","polygon"]},"components":{"type":"array","items":{"type":["integer","string"]},"maxItems":100000}},"additionalProperties":false,"required":["ids"]}],"scene.inspect":["Read scene, selection, camera and performance state. Groups report direct inputs in authored order and world bounds in mm. Empty groups use a 12 pixel helper radius in the active view. No geometry readback.",{"type":"object","properties":{},"additionalProperties":false}],"edit.history":["Undo or redo one transaction. Return the current selection and changed (false on an empty stack). Status and inspect report both depths, memory and host labels. Clear discards both stacks and returns status. Excluded from atomic batches.",{"type":"object","properties":{"action":{"type":"string","enum":["undo","redo","status","inspect","clear"]}},"additionalProperties":false,"required":["action"]}],"api.batch":["Run commands in one FIFO slot. Use as and $ref for earlier results. Ordinary errors retain completed edits. Atomic commands share one Undo or roll back.",{"type":"object","properties":{"commands":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string","maxLength":4096},"args":{"type":"object","properties":{},"additionalProperties":true},"as":{"type":"string","maxLength":4096}},"additionalProperties":false,"required":["name"]},"maxItems":1000,"minItems":1},"continueOnError":{"type":"boolean"},"atomic":{"type":"boolean"}},"additionalProperties":false,"required":["commands"]}]}; // generated
       function preflightBatch(a){
         const tokens=[];
         function collect(value){
@@ -75770,16 +75808,20 @@ return splinePipelinePromise;
           clearanceViolations
         };
       });
-      register('edit.history',
-        'Undo or Redo one normal editor transaction, including metadata and geometry.',
-        reqObj({ action: choice('undo', 'redo') }, 'action'),
-        false,
-        async a => {
-          await requestHistory(a.action === 'undo',true);
+      register('edit.history',...editorCommands['edit.history'],false,async a=>{
+        if(a.action==='undo'||a.action==='redo'){
+          const changed=await requestHistory(a.action==='undo',true);
           await settle();
-          return selectionInfo();
+          return {...selectionInfo(),changed};
         }
-      );
+        if(a.action==='clear'){
+          if(archiveTask)await archiveTask;
+          releaseEditHistory();
+          undoStack=[];frameUIUndoSequence=[];frameAtomicGroups.clear();
+          reportUndo();
+        }
+        return historyStatus();
+      });
       register('view.windows','Inspect main and additional independent camera instances sharing one live scene and GPU device.',emptyObj,true,()=>FrameViewWindows.inspect());
       register('view.window',
         'Open an additional independent view from a main view (0..3), or focus/close an additional instance. Opening needs browser popup permission. Main views remain in place.',

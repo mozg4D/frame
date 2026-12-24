@@ -10,7 +10,7 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {once} from 'node:events';
 import {ready} from '../tools/browser.mjs';
 import {repoRoot,option,decodeNativeEnvelope} from './native-test-harness.mjs';
-import {documentHierarchy,parentAssignment,absolutePosition,objectSelection,groupInspection,hierarchyReplay,hierarchyPrecision} from './document-hierarchy.mjs';
+import {documentHierarchy,parentAssignment,absolutePosition,objectSelection,groupInspection,hierarchyReplay,hierarchyPrecision,historyReplies} from './document-hierarchy.mjs';
 import {instrumentShell,documentBrowser} from './ungroup-trace-web.mjs';
 import {documentInput,browserInput} from './document-input.mjs';
 
@@ -144,7 +144,8 @@ try{
       assert.equal(exact[0].kind,kind);
       if(kind==='native')assert.equal(exact[0].pid,window.pid);
       const r=await rpc('frame_call',{target,tool,args});
-      return kind==='native'?decodeNativeEnvelope(tool,r):r;
+      // The batch receipt is already the top-level response on both targets.
+      return kind==='native'&&tool!=='api.batch'?decodeNativeEnvelope(tool,r):r;
     };
     assert.equal((await call('diagnostics.frame')).coreSourceId,core);
     report[kind]=await documentHierarchy((trace?'Trace ':'Hub ')+kind,call);
@@ -227,6 +228,7 @@ try{
       assert.deepEqual(observed,{unowned:0,moves:1,updates:1,transforms:1,parents:1,positions:1,forward:2,inverse:1});
       (report.gestures??={})[kind]=observed;
     }
+    (report.replies??={})[kind]=await historyReplies((trace?'Trace ':'Hub ')+kind,call);
   }
   await mkdir(join(repoRoot,'tests/results/unified-core'),{recursive:true});
   await writeFile(join(repoRoot,trace?'native/build/trace/input.json':'tests/results/unified-core/document-hub.json'),JSON.stringify(report,null,2)+'\n');

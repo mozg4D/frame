@@ -6453,8 +6453,9 @@ int main(int argc, char** argv) {
     std::optional<FrozenMaterialClipboard> materialClipboard;
     auto dispatchHistory = [&](bool redo) {
         admitHistoryBarrier();
+        const auto revision = scene.historyReplayRevision();
         const auto result = cmdBus.dispatch("edit.history", {{"action", std::string(redo ? "redo" : "undo")}});
-        if (result.ok) compTopoDirty = true;
+        if (result.ok && scene.historyReplayRevision() != revision) compTopoDirty = true;
     };
 
     auto handleViewportShortcut = [&](const gpu::WindowInputState& kin,

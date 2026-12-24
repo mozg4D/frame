@@ -1,7 +1,7 @@
 // The raw pipe must expose structured results. Do not let a harness silently
 // turn an old success message into a passing command contract.
 import assert from 'node:assert/strict';
-import {documentHierarchy,parentAssignment,absolutePosition,objectSelection,groupInspection,hierarchyReplay,historyFifo,hierarchyPrecision} from './document-hierarchy.mjs';
+import {documentHierarchy,parentAssignment,absolutePosition,objectSelection,groupInspection,hierarchyReplay,historyFifo,hierarchyPrecision,historyReplies} from './document-hierarchy.mjs';
 import {launch,ready} from '../tools/browser.mjs';
 import {connectNativeBridge,repoRoot,option} from './native-test-harness.mjs';
 import {resolve} from 'node:path';
@@ -30,6 +30,42 @@ const invalid=[
   {commands:[make,{name:'scene.ungroup',args:ref('made')}]},
   {commands:[make,{name:'scene.create',args:{type:'group',parent:ref('missing.hash')}}]}
 ];
+async function mixedHistory(host,call){
+  const act=action=>call('edit.history',{action});
+  const read=()=>call('scene.inspect');
+  await call('scene.new');
+  const {hash}=await call('mesh.create',{vertices:[0,0,0,2,0,0,0,2,0],indices:[0,1,2]});
+  await act('clear');
+  await call('mesh.edit',{id:hash,op:'addPoint',edge:'0:1',t:.19});
+  await call('scene.select',{mode:'object',ids:[hash]});
+  await call('scene.create',{type:'group',name:'Frame'});
+  const saved=await act('status');
+  assert.equal(saved.undoDepth,2);
+  assert.equal((await act('undo')).changed,true);
+  const before=await read();
+  assert.equal(before.objects.length,1);
+  assert.equal(before.objects[0].mesh.vertices,4);
+  const held=await act('status');
+  assert.deepEqual([held.undoDepth,held.redoDepth],[1,1]);
+  assert.ok(held.historyBytes>0);
+  const cleared=await act('clear');
+  assert.deepEqual([cleared.undoDepth,cleared.redoDepth,cleared.historyBytes],[0,0,0]);
+  for(const action of ['undo','redo']){
+    const result=await act(action);
+    assert.equal(result.changed,false);
+    assert.deepEqual(result.objects,before.selection.objects);
+  }
+  const after=await read();
+  assert.deepEqual(after.objects,before.objects);
+  await call('mesh.edit',{id:hash,op:'addPoint',face:0,barycentric:[.2,.3,.5]});
+  assert.equal((await read()).objects[0].mesh.vertices,5);
+  assert.equal((await act('undo')).changed,true);
+  assert.equal((await read()).objects[0].mesh.vertices,4);
+  assert.equal((await act('redo')).changed,true);
+  assert.equal((await read()).objects[0].mesh.vertices,5);
+  console.log('PASS',host,'mixed history release, live mesh and new Undo branch');
+}
+
 async function selectionInputs(host,call,raw) {
   await call('scene.new');
   const {hash}=await call('mesh.create',{vertices:[0,0,0,2,0,0,0,2,0],indices:[0,1,2]});
@@ -237,7 +273,8 @@ try {
   },[name,args]);
   const rawDesktop=(tool,args)=>desktop.request({op:'call',tool,args});
   const tools=await page.evaluate(()=>frameAI.listTools());
-  for(const name of ['scene.ungroup','scene.group','scene.select','scene.inspect','api.batch']) {
+  const descriptors=['scene.ungroup','scene.group','scene.select','scene.inspect','edit.history','api.batch'];
+  for(const name of descriptors) {
     const a=tools.find(t=>t.name===name),b=desktop.listTools().find(t=>t.name===name);
     assert.deepEqual(b.inputSchema,a.inputSchema);
     assert.equal(b.description,a.description);
@@ -285,6 +322,10 @@ try {
   const fifo=await historyFifo(page);
   const replayStates=await hierarchyReplay('PWA',web,rawWeb);
   assert.equal(await hierarchyReplay('EXE',desktop.call,rawDesktop),replayStates);
+  const replyStates=await historyReplies('PWA',web,rawWeb);
+  assert.equal(await historyReplies('EXE',desktop.call,rawDesktop),replyStates);
+  await mixedHistory('PWA',web);
+  await mixedHistory('EXE',desktop.call);
   await selectionInputs('PWA',web,rawWeb);
   await selectionInputs('EXE',desktop.call,rawDesktop);
   const browser=await probe('PWA',web,rawWeb);
@@ -296,7 +337,7 @@ try {
   await mkdir(dir,{recursive:true});
   const exe=createHash('sha256').update(await readFile(executable)).digest('hex');
   await writeFile(resolve(dir,'command-contract.json'),JSON.stringify({coreSourceId,exe,adapter,dx12,
-    descriptors:['scene.ungroup','scene.group','scene.select','scene.inspect','api.batch'],documentStates,parentStates,positionStates,selectionStates,inspectionStates,replayStates,precisionStates,fifo,browserMenu:true,gesture:true,browser,native},null,2)+'\n');
+    descriptors,documentStates,parentStates,positionStates,selectionStates,inspectionStates,replayStates,replyStates,precisionStates,fifo,browserMenu:true,gesture:true,browser,native},null,2)+'\n');
   console.log('PASS command contract',coreSourceId);
 } finally {
   await desktop?.close();
