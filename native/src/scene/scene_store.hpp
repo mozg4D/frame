@@ -1066,6 +1066,8 @@ public:
         return materialId == 0u && !materials_.empty() && materials_[0].name == "Default";
     }
     u32  ensureDefaultMaterial();
+    // Only an unchanged, generated placeholder can be absent from HASH.
+    bool hasUnusedGroupDefault() const;
     u32  addTextureAsset(TextureAssetRecord asset);
     u32  deduplicateOrAddTextureAsset(TextureAssetRecord asset);
     u32  findTextureAssetByGuid(Guid128 guid) const;
@@ -1425,6 +1427,7 @@ private:
 
     // Scene material & texture asset library
     std::vector<MaterialRecord>                   materials_;
+    Guid128                                       generatedDefaultMaterial_{};
     std::vector<TextureAssetRecord>               textureAssets_;
     std::unordered_map<Guid128, u32, Guid128Hash> materialGuidMap_;
     std::unordered_map<Guid128, u32, Guid128Hash> assetGuidMap_;

@@ -3978,7 +3978,9 @@ bool exportSceneToHash(const SceneStore& scene,
     std::vector<Guid128> matOrder;
     const auto& sceneMats = scene.materials();
     matOrder.reserve(sceneMats.size() + 8);
-    for (const auto& m : sceneMats) {
+    const size_t firstSaved = scene.hasUnusedGroupDefault() ? 1u : 0u;
+    for (size_t index = firstSaved; index < sceneMats.size(); ++index) {
+        const auto& m = sceneMats[index];
         if (m.isRuntimeExternal) continue; // Scoped FileInstance runtime materials never pollute saved HASH!
         matOrder.push_back(m.uid);
         addText(address(m.uid, K::name), m.name.empty() ? "Material" : m.name);
@@ -4956,52 +4958,55 @@ bool exportSceneToHash(const SceneStore& scene,
                 if (!native.objectVal.empty()) native.objectVal.emplace_back("kind", makeStr("light"));
             }
             const AuthorEnvelope* originalEnvelope = scene.authorData().find(oid);
-            AuthorEnvelope authoring;
-            if (originalEnvelope) authoring = *originalEnvelope;
-            std::string extensionId;
-            for (auto it = authoring.records.begin(); it != authoring.records.end();) {
-                FrameValue prior;
-                if (it->second.kind == "opaque" && it->second.format == kNativeParametersFormat && it->second.payloadVersion == 1.0 &&
-                    decodeFrameValue(it->second.rawDataValue, prior) && validNativeParameters(prior) &&
-                    prior.findKey("kind")->strVal == nativeParameterKind(kinds[i])) {
-                    if (!extensionId.empty()) return false; // Conflicting reserved records are not overwritten.
-                    extensionId = it->first;
-                    it = authoring.records.erase(it);
-                } else ++it;
-            }
-            if (!native.objectVal.empty()) {
-                if (!validNativeParameters(native) || authoring.records.size() >= AuthorDataStore::kMaxRecordsPerOwner) return false;
-                if (extensionId.empty()) {
-                    // Never overwrite a user-authored record or reuse a tombstone.
-                    for (u64 attempt = 0;; ++attempt) {
-                        Guid128 id{mixHash64(oid.hi ^ 0x4E41544956455041ull ^ attempt), mixHash64(oid.lo ^ 0x52414D4554455253ull ^ attempt)};
-                        extensionId = id.toHex();
-                        if (id.isValid() && !authoring.records.contains(extensionId) && !authoring.retired.contains(extensionId)) break;
-                    }
+            // Empty authoring tables allocate buckets and sentinels on MSVC.
+            if (originalEnvelope || !native.objectVal.empty()) {
+                AuthorEnvelope authoring;
+                if (originalEnvelope) authoring = *originalEnvelope;
+                std::string extensionId;
+                for (auto it = authoring.records.begin(); it != authoring.records.end();) {
+                    FrameValue prior;
+                    if (it->second.kind == "opaque" && it->second.format == kNativeParametersFormat && it->second.payloadVersion == 1.0 &&
+                        decodeFrameValue(it->second.rawDataValue, prior) && validNativeParameters(prior) &&
+                        prior.findKey("kind")->strVal == nativeParameterKind(kinds[i])) {
+                        if (!extensionId.empty()) return false; // Conflicting reserved records are not overwritten.
+                        extensionId = it->first;
+                        it = authoring.records.erase(it);
+                    } else ++it;
                 }
-                const AuthorRecord* previous = originalEnvelope && originalEnvelope->records.contains(extensionId)
-                    ? &originalEnvelope->records.at(extensionId) : nullptr;
-                AuthorRecord record = previous ? *previous : AuthorRecord{};
-                record.id = extensionId;
-                if (record.name.empty()) record.name = "Native authoring parameters";
-                record.kind = "opaque";
-                record.format = kNativeParametersFormat;
-                record.payloadVersion = 1.0;
-                FrameValue prior;
-                const bool changed = !previous || !decodeFrameValue(previous->rawDataValue, prior) || !sameNativeParameters(prior, native);
-                if (changed && !encodeFrameValue(native, record.rawDataValue)) return false;
-                record.revision = changed ? ++authoring.revision : previous->revision;
-                authoring.records.emplace(extensionId, std::move(record));
-            } else if (!extensionId.empty()) {
-                if (authoring.retired.size() >= AuthorDataStore::kMaxRetiredPerOwner) return false;
-                authoring.retired.insert(extensionId);
-                ++authoring.revision;
-            }
-            if (!authoring.records.empty() || !authoring.retired.empty()) {
-                FrameValue envelope = exportAuthorDataEnvelope(authoring);
-                std::vector<u8> encodedEnvelope;
-                if (!encodeFrameValue(envelope, encodedEnvelope) || encodedEnvelope.size() > 4u * 1024u * 1024u) return false;
-                objParams.objectVal.push_back({"authorData", std::move(envelope)});
+                if (!native.objectVal.empty()) {
+                    if (!validNativeParameters(native) || authoring.records.size() >= AuthorDataStore::kMaxRecordsPerOwner) return false;
+                    if (extensionId.empty()) {
+                        // Never overwrite a user-authored record or reuse a tombstone.
+                        for (u64 attempt = 0;; ++attempt) {
+                            Guid128 id{mixHash64(oid.hi ^ 0x4E41544956455041ull ^ attempt), mixHash64(oid.lo ^ 0x52414D4554455253ull ^ attempt)};
+                            extensionId = id.toHex();
+                            if (id.isValid() && !authoring.records.contains(extensionId) && !authoring.retired.contains(extensionId)) break;
+                        }
+                    }
+                    const AuthorRecord* previous = originalEnvelope && originalEnvelope->records.contains(extensionId)
+                        ? &originalEnvelope->records.at(extensionId) : nullptr;
+                    AuthorRecord record = previous ? *previous : AuthorRecord{};
+                    record.id = extensionId;
+                    if (record.name.empty()) record.name = "Native authoring parameters";
+                    record.kind = "opaque";
+                    record.format = kNativeParametersFormat;
+                    record.payloadVersion = 1.0;
+                    FrameValue prior;
+                    const bool changed = !previous || !decodeFrameValue(previous->rawDataValue, prior) || !sameNativeParameters(prior, native);
+                    if (changed && !encodeFrameValue(native, record.rawDataValue)) return false;
+                    record.revision = changed ? ++authoring.revision : previous->revision;
+                    authoring.records.emplace(extensionId, std::move(record));
+                } else if (!extensionId.empty()) {
+                    if (authoring.retired.size() >= AuthorDataStore::kMaxRetiredPerOwner) return false;
+                    authoring.retired.insert(extensionId);
+                    ++authoring.revision;
+                }
+                if (!authoring.records.empty() || !authoring.retired.empty()) {
+                    FrameValue envelope = exportAuthorDataEnvelope(authoring);
+                    std::vector<u8> encodedEnvelope;
+                    if (!encodeFrameValue(envelope, encodedEnvelope) || encodedEnvelope.size() > 4u * 1024u * 1024u) return false;
+                    objParams.objectVal.push_back({"authorData", std::move(envelope)});
+                }
             }
             // Emit canonical web per-object parameters.animation (`[[path, framePackTrack], ...]`) for PSR & property tracks
             // Preserves full Bezier tangents (tin/hin/tout/hout), per-axis modes (soft/hard/step) and auto flags!

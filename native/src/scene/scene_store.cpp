@@ -672,6 +672,7 @@ void SceneStore::clear() {
 
 void SceneStore::clearMaterials() {
     materials_.clear();
+    generatedDefaultMaterial_ = {};
     textureAssets_.clear();
     materialGuidMap_.clear();
     assetGuidMap_.clear();
@@ -769,10 +770,13 @@ u32 SceneStore::ensureDefaultMaterial() {
     def.ior = 1.5; def.sss = 0.0; def.sssRadius = 1.0;
 
     if (materials_.empty()) {
-        return addMaterial(std::move(def));
+        const u32 id = addMaterial(std::move(def));
+        generatedDefaultMaterial_ = materials_[id].uid;
+        return id;
     }
 
     materials_.insert(materials_.begin(), std::move(def));
+    generatedDefaultMaterial_ = materials_.front().uid;
     materialGuidMap_.clear();
     for (u32 i = 0; i < static_cast<u32>(materials_.size()); ++i) {
         materialGuidMap_[materials_[i].uid] = i;
@@ -807,12 +811,34 @@ u32 SceneStore::ensureDefaultMaterial() {
     return 0u;
 }
 
+bool SceneStore::hasUnusedGroupDefault() const {
+    if (!generatedDefaultMaterial_.isValid() || materials_.empty()) return false;
+    const auto& first = materials_.front();
+    if (first.uid != generatedDefaultMaterial_ || first.name != "Default") return false;
+
+    // Mesh palettes and generator slots can use implicit library entries.
+    // Check the group document without guessing how those slots resolve.
+    if (!plantMatBindings_.empty()) return false;
+    for (const auto& entry : materialTags_) {
+        for (const auto& tag : entry.second) if (tag.materialId == 0u) return false;
+    }
+    for (size_t i = 0; i < kinds_.size(); ++i) {
+        if (kinds_[i] != EntityKind::Group || meshIndices_[i] != kInvalidU32 || materialIds_[i] == 0u)
+            return false;
+    }
+    const MaterialRecord defaults{};
+    return first.toParamsArray() == defaults.toParamsArray() &&
+           first.mapAssets == defaults.mapAssets && first.mapGuids == defaults.mapGuids;
+}
+
 u32 SceneStore::addMaterial(MaterialRecord mat) {
     captureMaterialTextureGuids(mat);
     if (!mat.uid.isValid()) {
         mat.uid = allocateFreshGuid();
     }
     if (auto it = materialGuidMap_.find(mat.uid); it != materialGuidMap_.end()) {
+        // An authored replacement owns this UID even if its values match.
+        if (generatedDefaultMaterial_ == mat.uid) generatedDefaultMaterial_ = {};
         materials_[it->second] = std::move(mat);
         refreshHistoryTextureBytes();
         if (!historyReplay_) enforceHistoryBudget();
