@@ -2,6 +2,50 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U2.2 Replay order
+
+[Measured pair 4d00048](https://github.com/mozg4D/frame/commit/4d000482e95c28a42bf22f2eadadeb31d276bf8f) · [Receipt and samples](evidence/U2.2v.json) · [Reproduction](../tests/NATIVE_TESTING.md#small-document-hierarchy-u22)
+
+The [previous browser](evidence/U2.2u.json) compared UI, metadata and geometry sequence numbers separately when preparing and applying an entry. A private test replaced the UI serial with the position serial in a two-command batch. Both orders advanced in both directions. This is a synthetic fault. No ordinary producer of duplicate serials is known.
+
+[The command service](src/editor/command_service.cpp) now selects the transaction and returns the traversal order. The desktop supplies one dense operation vector. Validation and replay consume the same range and direction. Rollback schedules the private entries and their operations. No index allocation is required for a dense entry.
+
+The PWA passes the top run of each stack as pairs of Float64 serials and transaction IDs. The core merges them in linear time using one caller-owned 32-bit index per record. A nonempty transfer makes one WASM call and retains the resulting indices for admission and publication. Each write checks the expected serial. The host still owns the UI, metadata and geometry records. No scene payload enters the scheduler.
+
+The browser rejected eight attempts with an ambiguous serial and completed all four repaired transfers. The [WASM tests](../tests/wasm-contract-matrix.mjs) compared 4,374 arrangements with a flat timeline and checked invalid input lengths, serials and split transactions. The release packaging script now reads command numbers only from the `Operation` enum. The earlier scan also read numeric parameter defaults. Seven isolated deployment cases verified that the command table stayed intact and invalid definitions failed.
+
+The isolated [CPU fixture](evidence/U2.2v.json) used the actual browser adapter and release WASM under Node. It includes allocation, packing, one crossing, the merge and retrieval of the ordered references. Median Undo / Redo times were 0.67 / 0.66 µs for one record, 0.79 / 0.79 µs for three, 1.75 / 1.73 µs for 30 and 37.41 / 37.54 µs for 1,000. Each size and direction used 30 warmups and 101 timed blocks. The caller span takes 20 bytes per candidate record. This measurement excludes taking snapshots, applying edits and rendering.
+
+### Replay after a parent change
+
+A second private test put a mesh under a group's GUID between edits. The original kind check covered a direct group removal. A preceding reparent supplied a projected link and bypassed the check. In a batch with an unrelated position, both Undo and Redo removed the mesh and changed X on the other object. Replay now verifies the kind of the projected row before publishing the first change, including when a preceding step has restored the group.
+
+Both failed requests kept the mesh, its parent, the other object's position, both depths and the memory charge. Undo kept 1,399 bytes and X = 42.25 mm. Redo kept 1,396 bytes and X = 0. Direct and projected tests rejected eight transfers and succeeded after repair. The desktop test used an actual replacement mesh and checked revisions and selection.
+
+### Private trace
+
+The isolated Hub trace counted calls inside `editor::replayOrder`. The API sequence produced 15 Undo and 15 Redo plans per host. The keyboard sequence produced seven and five. A group created, moved and removed within one batch produced two of each. A failed nested batch used one merged rollback plan in the PWA. The desktop scheduled the list of four entries and one operation range per entry, five plans in all. No observed plan lacked a command owner.
+
+### Timing review
+
+Each of two rounds passed 12 isolated launches and 138 series. Compared with U2.2u, the budget check flagged 16 metrics and then 13. Five repeated on the web. These were the worst group creation, p95 and worst rejection of an unknown command, and p95 and worst scene reset. Compared with the original build, the check flagged 11 and 36 metrics, with seven repeats. The longer control ran both web scenarios 30 times per launch. Only the worst creation time remained separated, at 19.5103 and 19.4738 ms before and 20.1201 and 23.5299 ms after. Each launch included 210 creations. With the current version first and last, maxima overlapped at 22.5661 and 20.2805 ms before and 21.7726 and 22.1977 ms after. The first control's medians were 16.441 and 16.429 ms before and 16.4302 and 16.4682 ms after.
+
+The group reply fixture flagged six metrics and then two, with no repeat. Across 160 calls per operation per build, browser group and ungroup medians moved from 13.2442 and 17.2762 to 13.282 and 17.2674 ms. Desktop medians moved from 0.0955 and 0.1081 to 0.0932 and 0.1079 ms. Median reply sizes were unchanged.
+
+The history fixture flagged three metrics and then none. Across 160 measurements per build, browser Undo and Redo medians moved from 4.1291 and 4.2098 to 3.963 and 4.1064 ms. Desktop medians moved from 0.1959 and 0.1935 to 0.1984 and 0.1936 ms. One launch of both the original and the previous web build had much higher latency in the second round. Browser Redo p95 moved from 7.3407 to 4.7148 ms in the combined sample. With the current version first and last and 60 samples per launch, the previous Redo p95 values were 5.183 and 5.9052 ms and the new ones were 5.5237 and 5.1162 ms. Worst times moved from 5.5682 and 6.788 ms to 6.3594 and 5.7997 ms. This control did not separate the two builds. It does not establish a speedup over U2.2t. The timing limits are unchanged.
+
+### Verification and size
+
+The release and trace Hub runs each checked 553 states per host on RTX 2080 Ti at DPR 1. The release pair passed U0, standalone and both Player checks. Three native CPU suites passed 2,834 assertions. The 214 WASM checks, polygon gestures on hardware, syntax, web sync, CPU Scene Control, history, affine, transform notifications, HASH, focused animation and texture checks, inventory tests and budget self-test passed. The inventory covered 153 commands and 36 shared routes. The private link maps agreed with release code and WASM.
+
+Relative to U2.2u the page added 781 raw / 371 gzip-9 bytes, the standalone editor 1,584 / 1,358, the EXE 2,477 / 2,146 and WASM 1,712 / 816. WASM added one export and 1,365 Brotli-11 bytes. Native code grew by 1,536 bytes and the overlay by 941. The service worker retained its size. Relative to `f0c7990` the increases were 63,769 / 18,668 for the page, 327,338 / 178,493 for the EXE and 114,020 / 18,428 for WASM, with 19 more exports and 15,389 extra Brotli-11 bytes.
+
+### Cross-save baseline
+
+Both releases created the same flat order Z, Group, B, A, P. The PWA wrote this sequence into the binary HASH owner list. The EXE wrote P, Z, Group, B, A. The [desktop exporter](src/io/hash_codec.cpp) switches to a tree traversal when the scene has a custom sibling order. This is visible on the very first promotion after opening the file. Removing P gives Z, Group, B, A instead of B, A, Z, Group.
+
+The [probe](evidence/U2.2v.json) found the changed order in six comparisons from EXE to PWA. For each GUID, the parent, local frame and world frame agreed. Opening cleared selection and history on both hosts. Selecting B and Z aligned both sessions for subsequent edits. The PWA-to-EXE sequence preserved all rows through two promotions and their Undo and Redo cycles. The small transfer used `includeData`. U2.3 still needs streamed transfers and a common writer. Broad manual acceptance remains on hold.
+
 ## U2.2 Position replay and history limits
 
 [Measured pair 78a675d](https://github.com/mozg4D/frame/commit/78a675dd0ef1a009ea593768078c77a8898b5847) · [Receipt and samples](evidence/U2.2u.json) · [Reproduction](../tests/NATIVE_TESTING.md#small-document-hierarchy-u22)
