@@ -2,6 +2,46 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U2.3 Owner fields and folding
+
+[Measured pair](https://github.com/mozg4D/frame/tree/b9e08c0d5a9ee4e21503f99bf5cdabab2a32f1e9) · [Evidence](evidence/U2.3c.json) · [Reproduction](../tests/NATIVE_TESTING.md#small-document-hash-interchange-u23) · [Test](../tests/document-hash.mjs)
+
+### Branch visibility
+
+On [U2.3b](evidence/U2.3b.json) a folded branch saved 7. The desktop wrote 3 after Open, Ungroup and Undo. The web reader expanded the branch. Both hosts now use [ownerFields](src/io/hash_codec.cpp) to choose the type, name, parent and flags records. The [WASM adapter](wasm/wasm_core_io_api.cpp) reads up to 4,096 rows of 12 bytes per call. Only exact, short ASCII defaults can omit a name. Longer or non-ASCII names keep their full original text. The browser makes no second copy of the name to perform this comparison. It copies the result masks out of scratch before installing the records.
+
+The [native store](src/scene/scene_store.hpp) now retains a single folded bit per dense slot. In the render flags, the same bit number means hover. Relocation, bulk deletion, snapshot restoration and removal of a group carry the document bit separately. The Browser uses it for drawing and input. Fold All keeps the previous state of branches by GUID. A non-copy drop exchanges the fold of its destination with history when the edit expands a folded row. Neighbor folds stay live.
+
+The browser fast visibility path now writes a typed byte and evicts the default record while updating the pose cache. Previously Copy and Save hid the missing type by rebuilding the owner records. The [eight combinations](../tests/document-hash.mjs) passed on the hardware pair after desktop Ungroup and Undo, transfer back and web Open. The [isolated Windows test](../tests/document-hub.mjs) pressed Left over the parent. Neighbor became the second visible row and stayed there after reopening the file. Right restored Leaf to that row. The saved flags changed from 7 to 3 without an Undo step. These tests send Win32 messages to a private desktop at 96 DPI.
+
+### Cost and validation
+
+The two [budget comparisons](../tests/ungroup-budget.mjs) across 138 series raised 33 and 37 signals against U2.3b. Twelve recurred, including browser Redo and desktop rollback. None met the recurrence test again with 30 repetitions and reversed launch order within the four-launch control. Against the original baseline there were 89 and 57 flags with 45 in common. Those longer-term differences remain visible. No threshold changed.
+
+The [five-owner fixture](../tests/document-timings.mjs) produced the following warm times in milliseconds across the two rounds, 160 samples per build and host. The value after the slash is p95.
+
+| Operation | U2.3b PWA | U2.3c PWA | U2.3b EXE | U2.3c EXE |
+| --- | ---: | ---: | ---: | ---: |
+| Export | 2.321 / 3.867 | 2.405 / 3.526 | 0.110 / 0.185 | 0.099 / 0.170 |
+| Read | 1.018 / 1.947 | 1.041 / 1.399 | 0.094 / 0.151 | 0.090 / 0.141 |
+| Open | 30.109 / 45.111 | 29.794 / 45.009 | 0.259 / 0.440 | 0.230 / 0.348 |
+| Undo | 4.215 / 5.513 | 4.170 / 4.956 | 0.206 / 0.307 | 0.206 / 0.296 |
+| Redo | 4.300 / 5.370 | 4.216 / 4.753 | 0.201 / 0.305 | 0.199 / 0.295 |
+
+The first HASH round flagged the browser read median and worst Open. Only the browser export median was flagged on the repeat. It also rose when running U2.3c first and last, from 2.300–2.313 to 2.371–2.487 ms. That control also flagged browser export and read p95 and worst desktop Open. Reading one retained handle 200 times per launch produced overlapping median and p95 ranges. One read trial changed process membership and was discarded. Reopening the same 1,310 bytes 200 times gave overlapping median ranges on both hosts. In a separate run of 200 exports per launch from an unchanged scene, every read returned exactly the original bytes for that launch. The PWA export median rose from 1.637–1.671 to 1.683–1.731 ms. Its p95 ranges overlap. The EXE median ranges overlap, with a worst single export of 0.645 ms. Keep the browser export median under review.
+
+Both history rounds and the reverse control passed with zero flags against U2.3b. A longer desktop run with 200 calls per operation per launch showed small increases for both medians, Undo from 0.1825–0.1842 to 0.1848–0.1869 ms and Redo from 0.1794–0.1814 to 0.1825–0.1833 ms. Worst Redo also rose. Both p95 ranges overlap. Continue checking the desktop history differences from U2.3b when changing the journal.
+
+A separate CPU check ran both shipping WASM modules and their own installNativeRecords functions. It compared ordered entries before and after 31 alternating blocks per size. Author publication and pose work were stubbed. The five-row median rose by 0.00056 ms and by 0.00038 ms in the reverse control. The 512-row results changed sign. At 4,096 groups the medians were 12.518 to 12.521 ms and 12.224 to 12.549 ms. At 8,193 groups they were 27.153 to 28.648 ms and 26.458 to 27.617 ms. The latter run also showed a p95 rise from 42.147 to 46.625 ms. The added cost for large owner lists merits further measurement with the remaining fields.
+
+The pair passed the offline editor checks, both Player exports, the private traces, 553 existing Hub states on each host and the folded branch test. Hardware was an RTX 2080 Ti running WebGPU and DX12 at DPR 1. Other checks passed with 3,061 assertions across four native suites including nine real files, 217 WASM cases, 171 HASH CPU cases, 36 authoring cases and seven HASH browser checks. The inventory found 153 live tools per host and 39 shared routes. Release and private link builds matched in code and WASM.
+
+Compared with [U2.3b](evidence/U2.3b.json), WASM grew by one export, 316 raw, 170 gzip and 572 Brotli bytes. The raw and gzip increases were 1,487 and 409 bytes for index.html, 768 and 568 bytes for Frame.html and 3,546 and 2,096 bytes for Frame.exe. PE sections include alignment.
+
+### Next discrepancy
+
+After a 42.25 mm move the PWA writes identity pivots for Parent, A and B. Undo clears all three. Redo, moving back to zero and wrapping the children preserve them. The desktop drops them even when reopening the web file. All twelve inspection results agree numerically. The [record comparison](evidence/U2.3c.json) also found that only the EXE stores default millimetre units. Compare actual record presence on the next change. Desktop export storage, the live camera inspection and document defaults remain open. Physical Windows input, interactive WebView2, File menu saves and broad manual acceptance are on hold.
+
 ## U2.3 Metadata encoding
 
 [Measured pair](https://github.com/mozg4D/frame/tree/68f0c33c015d38f061bf688c64f7c4ac1d6aad1e) · [Evidence](evidence/U2.3b.json) · [Reproduction](../tests/NATIVE_TESTING.md#small-document-hash-interchange-u23) · [Test](../tests/document-hash.mjs)
