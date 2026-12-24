@@ -6,6 +6,7 @@
 #include "core/types.hpp"
 #include "core/utf8_path.hpp"
 #include "editor/command_bus.hpp"
+#include "editor/command_service.hpp"
 #include "editor/ungroup.hpp"
 #include "editor/inspection.hpp"
 #include "editor/scene_creation.hpp"
@@ -17881,19 +17882,22 @@ static void testPortableUngroup(JobSystem& jobs) {
     }
     // A different kind under the same GUID must not disappear after a
     // valid pose in the same transaction has already changed the document.
-    for (const bool redo : {false, true}) {
+    for (const bool reparent : {false, true}) for (const bool redo : {false, true}) {
         SceneStore doc;
         const auto other = doc.createGroup({}, "Other");
+        const auto parent = reparent ? doc.createGroup({}, "B") : EntityId::invalid();
         auto g = redo ? doc.createGroup({}, "G") : EntityId::invalid();
         doc.clearHistory();
-        CHECK(doc.beginAtomicBatch(2), "Begin compound group kind check");
+        CHECK(doc.beginAtomicBatch(reparent ? 3 : 2), "Begin compound group kind check");
         const auto pose = [&] { return doc.setObjectPositionMm(other, 0, 42.25, false, true); };
         if (redo) CHECK(pose(), "Set position before deleting empty group");
         else g = doc.createGroup({}, "G");
-        const auto snap = doc.snapshotEntity(g);
+        const auto guid = doc.guids()[doc.toDense(g)];
+        if (reparent) CHECK(doc.reparentEntity(g, parent), "Project the parent before removing the group");
         if (redo) CHECK(doc.ungroup(std::array{g}) == 1, "Promote empty group");
         else CHECK(pose(), "Set position after group creation");
         CHECK(doc.commitAtomicBatch() && (!redo || doc.undo()), "Prepare compound kind check");
+        const auto snap = doc.snapshotEntity(doc.findByGuid(guid));
         doc.destroyEntity(doc.findByGuid(snap.guid));
         auto changed = snap;
         changed.kind = EntityKind::Mesh;
@@ -18052,6 +18056,33 @@ static void testPortableUngroup(JobSystem& jobs) {
 }
 
 static void testReplayAdmission(JobSystem& jobs) {
+    for (const bool undo : {false, true}) {
+        const auto empty = editor::replayOrder(0, undo);
+        CHECK(!empty.count, "An empty branch has no replay steps");
+        constexpr double base = 4294967296.;
+        std::array<editor::HistoryKey, 5> keys = {{
+            {base + 1, 0}, {base + 4, 9}, {base + 2, 9}, {base + 5, 0}, {base + 3, 9}}};
+        if (undo) {
+            std::swap(keys[0], keys[1]);
+            std::swap(keys[2], keys[3]);
+        }
+        std::array<uint32_t, 5> index{};
+        const auto first = editor::replayOrder(keys.size(), undo, keys, index, 2, 2);
+        CHECK(first.count == 1 && keys[index[first.index(0)]].sequence == base + (undo ? 5 : 1),
+              "The next ungrouped action precedes the compound transaction");
+        std::array<editor::HistoryKey, 3> mixed = {{{base + 4, 9}, {base + 2, 9}, {base + 3, 9}}};
+        auto scratch = std::span(index).first(3);
+        const auto sparse = editor::replayOrder(3, undo, mixed, scratch, 1, 1);
+        const auto contiguous = editor::replayOrder(3, undo);
+        CHECK(sparse.count == 3 && contiguous.count == 3, "Each member of a three-journal entry transfers once");
+        for (size_t i = 0; i < 3; ++i)
+            CHECK(mixed[index[sparse.index(i)]].sequence == base + 2 + contiguous.index(i),
+                  "The dense entry and three sparse journals visit the same authored ordinal");
+        mixed[2].group = 12;
+        CHECK(!editor::replayOrder(3, undo, mixed, scratch, 1, 1).count, "Reject split transactions");
+        mixed[2] = mixed[0];
+        CHECK(!editor::replayOrder(3, undo, mixed, scratch, 1, 1).count, "Reject ambiguous serials");
+    }
     for (bool redo : {false, true}) for (std::string_view mode : {"single", "positions", "first", "last"}) {
         SceneStore doc;
         auto owner = doc.createGroup({}, "Owner");

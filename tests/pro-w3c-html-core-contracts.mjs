@@ -1267,6 +1267,7 @@ function historyChecks() {
       const trace = [], uiUndo = [seq.ui], uiRedo = [];
       const e = load(line('    function prepareHistoryReplay(') +
         take('    async function undoEdit(){', '    function reportUndo(){'), {
+        FrameWasmCore: frameWasm, frameUIUndoSequence: uiUndo, frameUIRedoSequence: uiRedo,
         editDrag: null, gizmoSession: null, editFinishing: false, undoBusy: false,
         button: {disabled: false}, coreNumeric: null, undoRAM: [], undoBytes: 0,
         undoGPU: {sequence: seq.geometry}, metaUndo: [{sequence: seq.meta, before: 'old', after: 'new'}],

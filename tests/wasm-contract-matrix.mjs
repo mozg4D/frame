@@ -73,6 +73,43 @@ export async function wasmContractMatrix() {
     assert.deepEqual(exports.sort(), [...references].sort());
   });
 
+  await check('History order, split journals, invalid serials and exact sequence IDs above 32 bits', async () => {
+    const core=await loadActualBrowserFrameWasmCore();
+    const base=2**42;
+    let cases=0;
+    for(const back of [false,true])for(let value=0;value<3**6;value++){
+      // Each disjoint journal owns its run top first. Compare the exact
+      // references returned by WASM against an independent flat timeline.
+      const steps=Array.from({length:6},(_,i)=>({
+        sequence:base+i+1,group:i===0||i===5?0:base+7,kind:Math.floor(value/3**i)%3
+      }));
+      if(back)steps.reverse();
+      for(const slice of [steps,steps.slice(1),steps.slice(1,5)]){
+        const lanes=[0,1,2].map(k=>slice.filter(s=>s.kind===k));
+        const result=core.historyOrder(back,lanes.flat(),lanes[0].length,lanes[1].length);
+        const expected=slice[0].group?slice.filter(s=>s.group===slice[0].group):slice.slice(0,1);
+        assert.equal(result.length,expected.length);
+        result.forEach((step,i)=>assert.equal(step,expected[i]));
+        ++cases;
+      }
+    }
+    assert.equal(cases,4374);
+    const order=api.exports.frame_wasm_history_order_v1,end=api.memory.buffer.byteLength;
+    for(const [ptr,n,undo] of [[0,1,0],[end-16,1,1],[end-32,0xffffffff,1],[end-31,1,0],[end-32,1,2]])
+      assert.equal(order(ptr,n,1,0,undo),0);
+    for(const seq of [0,-1,NaN,Infinity,1.5,2**53]){
+      assert.throws(()=>core.historyOrder(true,[{sequence:seq,group:0}],1,0),{code:'HISTORY_CONFLICT'});
+      assert.throws(()=>core.historyOrder(false,[{sequence:1,group:seq===0?-1:seq}],0,1),{code:'HISTORY_CONFLICT'});
+    }
+    const row=(sequence,group=42)=>({sequence,group});
+    for(const back of [true,false]){
+      for(const [rows,ui,meta] of [
+        [[row(2),row(2)],1,1],[[row(1),row(2,1),row(3)],1,1],[[row(1)],1,1],
+        [back?[row(1),row(2)]:[row(2),row(1)],2,0]
+      ])assert.throws(()=>core.historyOrder(back,rows,ui,meta),{code:'HISTORY_CONFLICT'});
+    }
+  });
+
   await check('Group inspection, geometry propagation, indirect inputs, cycles and scratch bounds', async () => {
     const core=await loadActualBrowserFrameWasmCore();
     const leaf={nativeHash:'leaf',parent:2,kind:1,origin:[42.25,0,0],scale:.25};

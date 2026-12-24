@@ -17,6 +17,7 @@ function instrument(path, edits) {
   if (!existsSync(file) || readFileSync(file,'utf8') !== source) writeFileSync(file,source);
 }
 instrument('editor/command_service.cpp', [
+  ['    ReplayOrder entry{0, size, undo};', '    if (size) trace::onReplayOrder(undo);'],
   ['    return owner_ = serial_;', '    trace::operation = static_cast<unsigned>(op);', true],
   ['    if (success) ++completed_;', '    if (success) trace::onSuccess();', true],
   ['    owner_ = 0;', '    trace::operation = 0;']

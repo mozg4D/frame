@@ -216,6 +216,13 @@ def public_rows(scan, sources, registry):
         locate(sources, WEB, 'function prepareParentWrites(', 'function publishParentWrites('),
         'Check the live source link and publish the chosen GUID and local frame on edit, replay and rollback.',
         'U2.2', 'shared')
+    add('edit.history', 'portable replay order',
+        locate(sources, 'editor/command_service.cpp', 'ReplayOrder replayOrder(', 'bool indexHistory(') +
+        locate(sources, 'scene/scene_history.cpp', 'const auto replay = editor::replayOrder(', 'projection.accept(entry.ops[replay.index(i)]', 'entry.ops[steps.index(i)]', 'const auto rollback = editor::replayOrder(') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_history_order_v1(') +
+        locate(sources, WEB, 'ex.frame_wasm_history_order_v1(', 'function historySchedule(', 'function prepareHistoryReplay(', 'async function transferHistory('),
+        'Choose the current transaction and its direction once. Admit and apply the same record sequence. Hosts retain their storage.',
+        'U2.2', 'shared')
     add('edit.history', 'portable keyboard admission',
         locate(sources, WEB, 'function requestHistory(', 'enqueueHistory=enter=>enqueueCommand(', 'FrameWasmCore.openCommand(operation,') +
         locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_command_open_v1(', 'frame_wasm_command_step_v1(') +
