@@ -2,6 +2,59 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U2.3 Metadata encoding
+
+[Measured pair](https://github.com/mozg4D/frame/tree/68f0c33c015d38f061bf688c64f7c4ac1d6aad1e) · [Evidence](evidence/U2.3b.json) · [Reproduction](../tests/NATIVE_TESTING.md#small-document-hash-interchange-u23) · [Test](../tests/document-hash.mjs)
+
+### One record encoder
+
+The desktop and WASM use [appendHashRecord](src/io/hash_codec.cpp) for the 26-byte header and the encoded data. Both also use `encodeHashBlock` to decide whether to apply prediction and gzip. This includes the separate block bridge and chunks of large native records. The [browser adapter](../index.html) packs contiguous CPU metadata in windows of up to 512 entries or 256 KiB of input. A GPU readback or a value of at least 65,536 bytes ends the window. Clipboard and both output paths take a copy before yielding. The existing 4 MiB write limit still applies.
+
+The shared export was absent in U2.3a. The previous and current pairs both passed byte comparisons for all common addresses in [the two documents](../tests/document-hash.mjs). After saving in the PWA, opening and saving on desktop preserved 19 records (944 bytes) for the hierarchy and 23 (877 bytes) for the names. In the other direction, the corresponding counts were 21 (977 bytes) and 25 (910 bytes). Both hosts passed all 13 subsequent editing states each way. We still need to reconcile which fields get omitted.
+
+[CPU checks](../tests/hash-cpu.mjs) covered lengths 127, 128, 65,535 and 65,536, offsets and short inlined records against a fresh index, failed writes and the sink limit. The 4,002 small records took eight calls per path. The browser exercised the batch and large block paths together on a real model.
+
+### Timing and size
+
+The [Node comparison](evidence/U2.3b.json) loaded the shipping WASM and JS of each revision. It verified identical bytes and alternated 31 measured blocks after seven warmups. The 4,096-group fixture contains 16,385 records and 935,488 bytes. These medians in milliseconds cover metadata packing, excluding GPU readback and disk writes.
+
+| Groups | Blob, previous → current | Writable, previous → current |
+| ---: | ---: | ---: |
+| 5 | 0.172 → 0.037 | 0.239 → 0.057 |
+| 512 | 14.338 → 2.561 | 4.718 → 2.592 |
+| 4,096 | 149.868 → 19.476 | 38.166 → 21.388 |
+
+Warm API timings in milliseconds for a five-group document, with 160 calls per host and build over two rounds.
+
+| Host and call | Median | p95 |
+| --- | ---: | ---: |
+| PWA export | 10.446 → 3.149 | 13.200 → 6.410 |
+| PWA read | 1.935 → 1.614 | 3.011 → 4.588 |
+| PWA open | 39.444 → 40.010 | 48.954 → 45.845 |
+| EXE export | 0.1365 → 0.1295 | 0.254 → 0.206 |
+| EXE read | 0.1140 → 0.1075 | 0.212 → 0.189 |
+| EXE open | 0.3631 → 0.3543 | 0.559 → 0.586 |
+
+The two rounds ran at different speeds. The PWA export median fell from 5.99–7.20 to 2.37–2.61 ms in the first and from 11.90–12.01 to 3.73–3.77 ms in the second. The slower rounds have a large influence on the pooled figures. The worst desktop Open was the only HASH metric flagged in both comparisons. The slowest web read increased from 4.139 to 21.879 ms.
+
+With 60 calls and launch order reversed, the browser export medians were 2.812–3.426 vs 7.280–7.616 ms. The browser's worst read and all three Open metrics rose. Desktop export p95 and maximum, read p95 and Open median and maximum rose. One attempt lost a process and an earlier command selected a different fixture. Both are excluded. A control then read a retained export 200 times per launch, verifying every response. The previous and current p95 ranges overlapped on each host.
+
+A second control reopened precisely the same 1,310 bytes in all eight launches, 15 warmups and 200 calls per launch without intervening saves. Web medians overlapped at 33.348–33.476 vs 33.398–33.442 ms. The slowest current p95 reached 47.380 ms vs 39.574 ms previously. Desktop Open medians increased from 0.187–0.204 to 0.229–0.230 ms, with maxima of 0.785–0.858 ms vs 0.592–0.604 ms. The desktop reader did the same work on the same bytes. Keep this small increase under review along with history and the web read stalls.
+
+The two 138-series comparisons flagged 86 and 14 metrics relative to U2.3a, with five in common. A control with 30 repetitions per launch found overlap in the browser median for implicit ungroup, p95 and maximum for group creation within an atomic call, and the worst desktop rejection of an empty target list. Desktop p95 for the rejection was lower in both control launches. One browser creation still reached 47.450 ms. No metric stayed above both prior launches. Relative to f0c7990 there were 106 and 142 flags with 105 in common. Keep this historical difference visible. No threshold changed.
+
+The separate history comparisons both flagged the four Undo and Redo medians and desktop Redo p95. Combined web Undo and Redo medians rose from 5.631 and 5.753 ms to 6.245 and 6.217 ms. The desktop medians rose from 0.285 and 0.256 ms to 0.381 and 0.304 ms. With 60 repetitions and launch order reversed, only desktop Redo median remained higher, at 0.2584–0.2728 vs 0.2504–0.2507 ms. A further desktop-only run with 200 calls per action per launch again showed higher medians for Undo (0.2504–0.2563 vs 0.2392–0.2436 ms) and Redo (0.2262–0.2303 vs 0.2213–0.2214 ms). The intervals for Redo p95 overlap. These are real increases in observed round trips. This release changed no native history source and the 29 measured native function lengths from U2.3a were unchanged, including replay and dispatch. Neither observation isolates the cause. Recheck this difference at the next history change. Only complete runs with stable process membership are included. Two initial history runs were discarded when the Windows counters lost a process.
+
+The release and private input traces covered 553 states per host, with isolated Chromium, DX12 and Win32 messages on a private desktop at DPR 1 on RTX 2080 Ti. The release pair, offline editor and both Player exports passed. Four native suites covered 2,972 assertions and nine real files. Additional checks included 216 WASM, 171 HASH CPU and seven HASH browser checks. The inventory identified 153 live tools per host and 38 shared routes. The measured code and WASM matched the private link build.
+
+Compared with [U2.3a](evidence/U2.3a.json), WASM gained one export, 1,928 raw and 753 gzip bytes. Brotli shrank by 290 bytes. index.html grew by 3,351 raw and 908 gzip bytes. Frame.html grew by 2,216 raw and 1,675 gzip bytes. Frame.exe shrank by nine raw bytes and grew by 1,412 gzip bytes. Its section sizes include alignment. No exception was adopted.
+
+### Remaining work
+
+The [visibility and folding check](evidence/U2.3b.json) clicked visibility in Chromium. The fast path staged a record with no type. Copy rebuilt the byte record and saving retained the hidden value 2. Folding a branch saved 7 on the web. The desktop reopened and wrote 3, expanding the branch on the next Open. Opening the original directly preserved the fold. Move this document state out of the desktop UI and test the full set of flags. Keep the renderer hover bit separate.
+
+The API still retains a full desktop export. Group fields, explicit identity pivots, default omissions and temporary memory remain open. The desktop live camera inspection differs from the saved pose. Physical Windows input, interactive WebView2, native File menu saves and broad manual acceptance remain on hold.
+
 ## U2.3 HASH interchange
 
 [Measured pair](https://github.com/mozg4D/frame/tree/389551098c900198904e13d39076d40c2c914f4e) · [Evidence](evidence/U2.3a.json) · [Reproduction](../tests/NATIVE_TESTING.md#small-document-hash-interchange-u23) · [Test](../tests/document-hash.mjs)
