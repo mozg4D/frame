@@ -2,6 +2,50 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U2.2 Group order replay
+
+[Measured pair 242c7d4](https://github.com/mozg4D/frame/commit/242c7d4bf73d495347bda18678cf12085c7872ea) · [Receipt and samples](evidence/U2.2s.json) · [Reproduction](../tests/NATIVE_TESTING.md#small-document-hierarchy-u22)
+
+A group can disappear on either side of a history entry. Wrapping creates one row before a child. Promotion removes one or more groups and moves their children into the deleted rows' positions. Anchoring the inverse to the old numeric keys fails when a neighbor returns at a different position. The [prior desktop test](evidence/U2.2r.json) admitted five of six transfers with missing neighbors and misplaced all six repairs.
+
+Both editors now enter [`editor::writeRowOrder`](src/editor/ungroup.cpp) to replay creation, wrapping and promotion. Restoration uses the current position of the next unchanged row. A new group with no anchor goes first. A disappearing group is placed in a trailing run and omitted when publishing the survivor list. This keeps it out of the opposite direction's neighbors. The desktop checks each live GUID before transfer, including before a position step in the same atomic entry. It limits ordinary replay to the affected rows, their neighbors and shifted keys when the structure revision and length of the original entry still match. Intermediate states of a batch and changed documents use the current full order.
+
+The [six cases](../tests/document-hierarchy.mjs) now reject two attempts each without transferring history. Moving the same GUID to the opposite end of the list with a new handle gives 18 correct exchanges per host. A separate native CPU test compared all 5040 orders of two groups, three children and two unrelated rows at key spacings of one and 16. Each of the 10,080 cases checked promotion and three complete Undo and Redo cycles against an independent splice.
+
+The private Hub probes counted one promotion capture and 18 group order exchanges per host. Four non-copy drops still caused four captures and 16 exchanges. All calls in both scenarios belonged to the expected command. Release and trace runs each checked 548 states per Hub target on RTX 2080 Ti at DPR 1.
+
+### Promotion scale
+
+A [CPU benchmark](evidence/U2.2s.json) timed promotion of two interleaved children and both history directions. It used two launches in opposite order with five warmups and 80 measurements per launch. The previous implementation used U2.2r hierarchy and history sources in the U2.2s CPU harness. Counts include the group, its children and two neighbors. Timings exclude rendering, input and command transport.
+
+| Variant and rows | Forward median / p95, ms | Undo median, µs | Redo median, µs |
+| --- | ---: | ---: | ---: |
+| Previous algorithm, 100,005 | 3.14385 / 3.3205 | 2.0 | 50.1 |
+| Search per row, 100,005 | 3.79705 / 5.4134 | 3.6 | 51.2 |
+| Reuse the last interval, 100,005 | 3.4803 / 4.368 | 3.5 | 51.1 |
+| Fixed limits, 100,005 | 3.35635 / 3.8055 | 3.2 | 51.0 |
+| Final, 5 | 0.007 / 0.0075 | 2.3 | 1.9 |
+| Final, 1,029 | 0.03685 / 0.039 | 2.4 | 2.5 |
+| Final, 100,005 | 3.3516 / 3.8338 | 3.2 | 50.9 |
+
+The first approach searched the displaced rows for every key. The final version skips keys below the first displaced row and narrows the upper bound whenever it finds a closer successor for the last run. It retains the dense slot tie break. The median difference from the previous implementation at 100,005 rows was +0.208 ms. The two bounded variants were close. The forward pass still reads the key array and uses scratch proportional to affected rows. The benchmark charged 15,408 bytes at all three sizes, up from 15,248 with the old algorithm. The isolated Hub fixtures added 32 unrelated rows without changing the measured charges in either editor.
+
+### Timing review
+
+Both rounds passed 12 isolated launches and 138 timing series. The timing gate requested review in both. Against U2.2r it flagged 34 and 26 metrics. Only the worst desktop `scene.inspect` in the common fixture repeated. Its highest previous and lowest current values were 0.2381 / 0.3176 ms and 0.3178 / 0.3495 ms. Two more launches per build with 30 samples each yielded worst times of 0.257 and 0.971 ms for U2.2r and 0.4664 and 0.2574 ms for U2.2s. The separation did not persist. The historical comparison flagged 86 then 101 metrics, including 70 repeats against the original build.
+
+Each group reply run flagged four metrics. Only web creation p95 repeated, at 19.4728 / 19.5274 ms and 19.7451 / 19.8315 ms. Pooled over 160 samples per build, creation p95 rose from 19.6425 to 20.2752 ms. The reversed web control put U2.2s first and last, with 60 samples per launch. Previous p95 values were 19.1549 and 19.1217 ms, current values 19.5737 and 19.3291 ms. Worst time also flagged in this control. This remains a performance observation. The new web insertion helper runs only on replay. The forward create fixture does not call it, so the samples do not isolate a cause.
+
+One web Redo worst time requested review in the first history run. No history metric flagged in the second. A lost process invalidated one collection attempt. The replacement passed the stable membership checks. Across 160 samples per build, the web Undo and Redo medians moved from 4.3718 and 4.442 to 4.2729 and 4.41 ms. Desktop medians moved from 0.2018 and 0.2001 to 0.2084 and 0.2021 ms. Thresholds are unchanged.
+
+### Verification and size
+
+The release pair passed including U0, standalone and both Player checks. Three native CPU suites passed 2695 assertions. The 212 WASM checks, syntax, web sync, CPU Scene Control, history, HASH, focused animation and texture checks, inventory tests and budget self-test passed. The inventory covered all 153 commands and 31 shared routes. Private link maps agreed with release code and WASM.
+
+Relative to U2.2r the page grew by 599 raw / 157 gzip-9 bytes, the standalone editor by 212 / 162 and the EXE by 8853 / 4349. The native change includes 7680 bytes of code, 512 each in read-only data and exception tables and 149 in the overlay. The observed function ranges include 9462 bytes for `applyHierarchy` and 5740 for `exchangeRows`. Worker size was unchanged. WASM kept the same raw size and exports, added one gzip-9 byte and shrank by 953 Brotli-11 bytes. Relative to `f0c7990`, raw / gzip-9 increases were 57,705 / 16,359 bytes for the page, 318,422 / 171,984 for the EXE and 111,358 / 17,136 for WASM, with 17 more exports and 13,553 extra Brotli-11 bytes.
+
+**U2.2 remains open.** A separate [property exchange](evidence/U2.2s.json) changed a live group's name, visibility, enabled state, local frame and pivot without adding a history step. Both hosts restored the parent. The PWA retained all 12 live payloads over two cycles each for creation, wrap, empty, single and two-group promotion. The desktop used the original payload in all 12 cases. This is an injected state change in a private scene. A normal rename has its own history entry. In a second private fixture a mesh replaced a group under the same GUID. The desktop accepted both compound transfers and removed the mesh after changing another position. The PWA refused four attempts and completed each transfer after repair. Check the kind before the first write, share group properties and integrate the two journals before U2.3. Hold broad manual acceptance.
+
 ## U2.2 Browser order replay
 
 [Measured pair 8c1dc9d](https://github.com/mozg4D/frame/commit/8c1dc9dd85107e43ddbf03ca3da5a1321992d22f) · [Receipt and samples](evidence/U2.2r.json) · [Reproduction](../tests/NATIVE_TESTING.md#small-document-hierarchy-u22)
