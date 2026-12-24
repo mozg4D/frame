@@ -498,9 +498,11 @@ try {
     assert.ok(afterCar.stats.hashBlocksDecoded > 0, 'Expected WASM HASH block decode on models/car.hash: ' + JSON.stringify(afterCar.stats));
 
     // Export HASH back via scene.export and verify WASM HASH encoder ran + round-trip opens cleanly
+    const beforeOwners=await page.evaluate(()=>window.frameWasm.diagnostics().stats.hashOwnerBlocks);
     const exported = await page.evaluate(() => window.frameAI.call('scene.export', { includeData: true }));
     assert.ok(exported.base64 && exported.base64.length > 1000, 'scene.export returned empty HASH');
     const afterExport = await page.evaluate(() => window.frameWasm.diagnostics());
+    assert.ok(afterExport.stats.hashOwnerBlocks>beforeOwners,'Expected shared K.all writer during export');
     assert.ok(afterExport.stats.hashBlocksEncoded > 0, 'Expected WASM HASH block encode on scene.export: ' + JSON.stringify(afterExport.stats));
     await page.evaluate(async (b64) => {
         await window.frameAI.call('scene.open', { name: 'car-roundtrip.hash', base64: b64 });

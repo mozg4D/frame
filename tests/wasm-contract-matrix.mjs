@@ -73,6 +73,23 @@ export async function wasmContractMatrix() {
     assert.deepEqual(exports.sort(), [...references].sort());
   });
 
+  await check('HASH owners preserve exact GUID order and bytes across multiple windows',async()=>{
+    const core=await loadActualBrowserFrameWasmCore(),base='fedcba987654321001234567';
+    const all=Array.from({length:100003},(_,i)=>base+(100003-i).toString(16).padStart(8,'0'));
+    for(const count of [0,1,5,4095,4096,4097,all.length]){
+      const ids=all.slice(0,count),before=core.diagnostics().stats.hashOwnerBlocks;
+      equalBytes(core.hashOwners(ids),Buffer.from(ids.join(''),'hex'),'flat owners '+count);
+      assert.equal(core.diagnostics().stats.hashOwnerBlocks-before,Math.ceil(count/4096));
+    }
+    const first=all[0],short=first.slice(1);
+    for(const bad of [[short,first+'0'],[first.toUpperCase()],[short+'!'],[short+'é'],[null],[...all.slice(0,4096),short+'g']])
+      assert.throws(()=>core.hashOwners(bad),/Invalid HASH identifier/);
+    equalBytes(core.hashOwners([first]),Buffer.from(first,'hex'),'valid retry');
+    const owners=api.exports.frame_wasm_hash_owners_v1,end=api.memory.buffer.byteLength;
+    for(const [ptr,len] of [[0,32],[end-32,0],[end-32,31],[end-31,32],[end-32,0xffffffe0]])
+      assert.equal(owners(ptr,len),0);
+  });
+
   await check('History order, split journals, invalid serials and exact sequence IDs above 32 bits', async () => {
     const core=await loadActualBrowserFrameWasmCore();
     const base=2**42;

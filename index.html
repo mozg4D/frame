@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-sUnniz22A+ovkHWDUmk/DW6DcxxV9mTsAjpI5UI5tts=">
-<meta name="frame-version" content="2026 24 dec 20:29">
+<meta name="frame-wasm" content="sha256-HrdVFSOlzVlO1njB/Zad0O6C2FHaKHXElJDBBT1oM2M=">
+<meta name="frame-version" content="2026 24 dec 21:04">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -8271,7 +8271,8 @@ function createFrameHashCodec(){
   const T = Object.freeze({ bytes: 0, uint32: 3, ids: 4, float32: 5, float64: 6, text: 7, value: 8 }),
     ZIP = 256, PREDICT = 512, CHUNKED = 1024, CHUNK_BYTES = 1572864, MAX_RECORD = Number.MAX_SAFE_INTEGER,
     LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1, enc = new TextEncoder(),
-    dec = new TextDecoder('utf-8', { fatal: true });
+    // HASH text is length-prefixed. An initial U+FEFF belongs to the value.
+    dec = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
   const TYPE_WIDTH=Object.freeze({0:1,3:4,4:16,5:4,6:8,7:1,8:1});
   const byteHex=Array.from({length:256},(_,i)=>i.toString(16).padStart(2,'0'));
   const hex=bytes=>{let value='';for(const b of bytes)value+=byteHex[b];return value;};
@@ -8505,8 +8506,8 @@ function createFrameHashCodec(){
     const encoding=type|CHUNKED;parts[0]=header(encoding,id,storedBytes);
     return {blob:new Blob(parts),storedBytes,rawBytes:rawByteLength,type:encoding,inline:null};
   }
-  function packForWrite(record){
-    const raw=typed(record.type,record.value);
+  function packForWrite(record,encoded){
+    const raw=encoded??typed(record.type,record.value);
     if(raw.length>=128)return pack(record,raw);
     // Keep inline bytes stable across an asynchronous sink callback or batch rollover.
     const inline=record.type===T.value||record.type===T.text||record.type===T.ids?raw:raw.slice();
@@ -36127,6 +36128,7 @@ const FrameWasmCore=(()=>{
   const stats = {
     hashBlocksDecoded: 0,
     hashBlocksEncoded: 0,
+    hashOwnerBlocks: 0,
     hashPredictPrepared: 0,
     hashPredictRestored: 0,
     workerInstantiations: 0,
@@ -38248,6 +38250,26 @@ const FrameWasmCore=(()=>{
     closeCommand(ticket,restored=false){
       const word=ex.frame_wasm_command_close_v1(ticket,restored?1:0)>>>0;
       return {completed:word&65535,failedIndex:(word>>>16)-1};
+    },
+    hashOwners(ids){
+      requireReady();
+      const result=new Uint8Array(ids.length*16);
+      if(!ids.length)return result;
+      const windowSize=Math.min(ids.length,4096),ptr=ex.frame_wasm_alloc(windowSize*32)>>>0;
+      if(!ptr)throw Error('Frame WASM OOM');
+      try{
+        for(let first=0;first<ids.length;first+=windowSize){
+          const chunk=ids.slice(first,first+windowSize);
+          for(const id of chunk)if(typeof id!=='string'||id.length!==32)throw Error('Invalid HASH identifier');
+          const size=chunk.length*32,view=new Uint8Array(mem.buffer,ptr,size);
+          const {read,written}=te.encodeInto(chunk.join(''),view);
+          if(read!==size||written!==size||ex.frame_wasm_hash_owners_v1(ptr,size)!==size/2)
+            throw Error('Invalid HASH identifier');
+          result.set(new Uint8Array(mem.buffer,ptr,size/2),first*16);
+          stats.hashOwnerBlocks++;
+        }
+        return result;
+      }finally{ex.frame_wasm_free(ptr);}
     },
     historyOrder(back,records,ui,metadata){
       requireReady();
@@ -56203,7 +56225,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
               new Float32Array(raw.buffer) : record.type === FrameHash.T.bytes ?
               raw.subarray(0, value.byteLength) : new Uint32Array(raw.buffer);
           }
-          parts.push((await FrameHash.pack({ ...record, value })).blob);
+          parts.push((await packNativeRecord(record,value,false)).blob);
         }
         return new Blob(parts, { type: 'application/x-frame-hash' });
       } finally {
@@ -65093,6 +65115,10 @@ state.pending = false; }
       }
       return blob;
     }
+    function packNativeRecord(record,value,writable){
+      const raw=record.id===FrameHash.K.all?FrameWasmCore.hashOwners(value):undefined;
+      return (writable?FrameHash.packForWrite:FrameHash.pack)({...record,value},raw);
+    }
     async function saveHash(writable = null) {
       if (typeof FrameScenePrograms !== 'undefined') await FrameScenePrograms.runBeforeSave?.({ format: 'hash' });
       await FramePlugins.flush({ author: true });
@@ -65182,7 +65208,7 @@ state.pending = false; }
               value=record.type===FrameHash.T.float32?new Float32Array(raw.buffer):record.type===FrameHash.T.bytes?raw.subarray(0,value.byteLength):new Uint32Array(raw.buffer);
             }
           }
-          if(!packed){const input={...record,value};packed=writable?FrameHash.packForWrite(input):FrameHash.pack(input);if(!packed.head)packed=await packed;}
+          if(!packed){packed=packNativeRecord(record,value,writable);if(!packed.head)packed=await packed;}
           if(writable?.indexRecord){const indexed=writable.indexRecord(record,packed,value);if(indexed)await indexed;}
           const size=26+packed.storedBytes;rawBytes+=packed.rawBytes;storedBytes+=size;
           if(batch){if(batch.size&&batch.size+size>batchLimit)await batch.flush();if(size>batchLimit)await writable.write(packed.blob);else batch.append(packed);}else parts.push(packed.blob);

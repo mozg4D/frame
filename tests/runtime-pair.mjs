@@ -13,6 +13,7 @@ import {launch, ready} from '../tools/browser.mjs';
 import {connectNativeBridge, option, repoRoot} from './native-test-harness.mjs';
 import {explicitUngroup} from './ungroup-replay.mjs';
 import {historyBoundary} from './document-hierarchy.mjs';
+import {documentHash} from './document-hash.mjs';
 import {compareGeneratorCages} from './generator-cage-parity.mjs';
 
 const executable = resolve(repoRoot, option('binary','Frame.exe'));
@@ -1262,6 +1263,9 @@ try {
   } else {
     await atomicHistoryPair(web,api);
     await atomicInterruptions(session);
+    const interchange=await documentHash(web,(name,args)=>name==='api.batch'?api.request({op:'call',tool:name,args}):native(name,args));
+    const resultDir=join(repoRoot,'tests/results/unified-core');
+    await writeFile(join(resultDir,'document-interchange.json'),JSON.stringify({coreSourceId:id,adapter,dx12,interchange},null,2));
   }
   if(!inventory && !process.argv.includes('--history-only')) {
   assert.deepEqual(await explicitUngroup(native),await explicitUngroup(web));

@@ -65,6 +65,18 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_command_close_v1(uint32_t ticket, uint32_t
     return (static_cast<uint32_t>(receipt.failedIndex + 1) << 16) | receipt.completed;
 }
 
+// Each ID is 32 ASCII bytes on entry. Compact the window in place. The
+// output prefix never reaches an unread ID, even for an unaligned window.
+FRAME_WASM_EXPORT uint32_t frame_wasm_hash_owners_v1(uint8_t* data, uint32_t bytes) {
+    if (!data || !bytes || bytes % 32 || !validInputBytes(data, bytes)) return 0;
+    const bool ok = hash::writeOwnerIds({data, bytes / 2}, bytes / 32, [&](size_t i) -> std::optional<Guid128> {
+        const std::string_view id(reinterpret_cast<const char*>(data + i * 32), 32);
+        for (const char c : id) if (c >= 'A' && c <= 'F') return std::nullopt;
+        return Guid128::fromHex(id);
+    });
+    return ok ? bytes / 2 : 0;
+}
+
 // Three top runs of (sequence, transaction) Float64 pairs, then one
 // uint32_t of scratch per pair. Replace the input prefix with ordered
 // record indices only after the complete transaction is admitted.

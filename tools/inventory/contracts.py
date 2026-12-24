@@ -223,6 +223,13 @@ def public_rows(scan, sources, registry):
         locate(sources, WEB, 'ex.frame_wasm_history_order_v1(', 'function historySchedule(', 'function prepareHistoryReplay(', 'async function transferHistory('),
         'Choose the current transaction and its direction once. Admit and apply the same record sequence. Hosts retain their storage.',
         'U2.2', 'shared')
+    add('scene.export', 'flat HASH owner list',
+        locate(sources, 'io/hash_codec.hpp', 'bool writeOwnerIds(') +
+        locate(sources, 'io/hash_codec.cpp', 'const auto slots = scene.authoredSlots()', 'writeOwnerIds(owners.payload,') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_hash_owners_v1(', 'hash::writeOwnerIds(') +
+        locate(sources, WEB, 'ex.frame_wasm_hash_owners_v1(', 'function packNativeRecord(', 'FrameWasmCore.hashOwners(value)'),
+        'Write K.all in flat authored order. A Browser traversal can move parents ahead of children.',
+        'U2.3', 'shared')
     add('edit.history', 'portable keyboard admission',
         locate(sources, WEB, 'function requestHistory(', 'enqueueHistory=enter=>enqueueCommand(', 'FrameWasmCore.openCommand(operation,') +
         locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_command_open_v1(', 'frame_wasm_command_step_v1(') +

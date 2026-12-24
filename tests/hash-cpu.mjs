@@ -107,21 +107,29 @@ const {hashSaveStreamingChecks} = await (async () => {
 
 async function hashSaveStreamingChecks(){
  const html=await readFile(new URL('../index.html',import.meta.url),'utf8'),source=extractFunction(html,'saveHash');
+ const {loadActualBrowserFrameWasmCore}=await import('./wasm-browser-core.mjs');
+ const core=await loadActualBrowserFrameWasmCore(),pack=extractFunction(html,'packNativeRecord');
  const id=i=>i.toString(16).padStart(32,'0'),rows=Array.from({length:4000},(_,i)=>({id:id(i+1),type:H.T.text,value:'Object '+i})),large={id:id(4001),type:H.T.bytes,value:randomBytes(5*1024*1024+7)},position={id:id(4002),type:H.T.float32,value:{gpu:true,field:'positions',mesh:{hashId:'mesh'},resource:'current',count:3}},base=new Float32Array([1,2,3]);rows.splice(2000,0,large,position);
  const checks=[],check=(name,pass)=>{assert(pass,name);checks.push({name,pass:true});};
  function harness(){
   let clock=0,yields=0,locks=0,unlocks=0,readbacks=0;
   const scene={records:new Map(rows.map(r=>[r.id,r])),meshes:[]},context={scene,renderer:{},nodes:[],FrameHash:H,createFrameHashWriteBatch,FramePlugins:{flush:async()=>{}},FrameMorph:{flush:async()=>{}},window:{FrameSpline:{flush:async()=>{}}},animationSerial:Promise.resolve(),appearanceQueue:Promise.resolve(),selectionQueue:Promise.resolve(),editSerial:Promise.resolve(),lazyTask:null,fastPatchFullLodLocks:0,ensureFastPatchFullLOD:async()=>{},frameSyncEngineVisibility(){},frameSyncMaterials(){},checkSession(){},ensureImportedUV(){},nativeCamera:()=>new Float64Array([1,2,3]),nativePut:(map,key,unused,type,value)=>map.set(key,{id:key,type,value}),nativeRecord:(id,type,value)=>({id,type,value}),displayUnitIndex:2,rescaleUnitIndex:2,morphStates:new Map([['mesh',{base:'rest'}]]),nativeReadGPU:async(gpu,resource,count)=>{assert.equal(resource,'rest');assert.equal(count,3);readbacks++;return new Uint8Array(base.slice().buffer);},performance:{now:()=>clock+=.25},setTimeout:fn=>{yields++;queueMicrotask(fn);},nativeIOStart:()=>{locks++;return ()=>{};},nativeIOEnd:()=>unlocks++,canvas:{dataset:{}}};
-  const save=Function('context','with(context){return '+source+';}')(context);
+  context.FrameWasmCore=core;
+  const save=Function('context','with(context){'+pack+';return '+source+';}')(context);
   return {context,save,stats:()=>({yields,locks,unlocks,readbacks})};
  }
+ const ids=[id(4),id(2),id(1),id(3),id(5)];
+ rows.unshift({id:H.K.all,type:H.T.ids,value:ids});
+ const start=core.diagnostics().stats.hashOwnerBlocks;
  const plain=harness(),blob=await plain.save(),bytes=Buffer.from(await blob.arrayBuffer()),digest=b=>createHash('sha256').update(b).digest('hex'),input=H.reader(blob),index=await input.index();
+ assert.deepEqual(await input.read(index.get(H.K.all)),ids);
  check('Every metadata record, camera and large payload survives native Blob save',index.size===rows.length+1&&digest(await input.read(index.get(large.id)))===digest(large.value));
  assert.deepEqual(await input.read(index.get(position.id)),base);
  check('GPU records serialize rest geometry exactly once',plain.stats().readbacks===1);
  const streamed=harness(),chunks=[];let closes=0,aborts=0;
  await streamed.save({write:async part=>chunks.push(part),close:async()=>closes++,abort:async()=>aborts++});
  check('Streaming preserves exact native record order and bytes',digest(Buffer.from(await new Blob(chunks).arrayBuffer()))===digest(bytes));
+ check('Blob and stream both pass K.all through the shared writer',core.diagnostics().stats.hashOwnerBlocks===start+2);
  check('Small metadata records share bounded writes around an oversized record',chunks.length===3&&chunks[0].size<=4*1024*1024&&chunks[1].size>4*1024*1024&&chunks[2].size<=4*1024*1024);
  check('Save yields by elapsed work instead of pausing for every record',streamed.stats().yields>0&&streamed.stats().yields<rows.length/10);
  check('Successful output closes once and releases native IO',closes===1&&aborts===0&&streamed.stats().locks===1&&streamed.stats().unlocks===1);
