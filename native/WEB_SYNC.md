@@ -2,6 +2,57 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U2.2 History replay
+
+[Measured pair 1d7c073](https://github.com/mozg4D/frame/commit/1d7c0734f5d4efef12f4f574ad8388362e21be4e) · [Receipt, timings and next case](evidence/U2.2i.json) · [Reproduction](../tests/NATIVE_TESTING.md#small-document-hierarchy-u22)
+
+**Keep U2.2 open.** The native journal now checks typed dependencies before applying a history entry. Both editors describe the result of an Undo or Redo, including an empty stack. Each still owns its journal.
+
+### Refusing a stale entry
+
+The [CPU test](src/tests/main_tests.cpp) deliberately removes B outside recorded history. Before the change, Undo of a detach and Redo of an attach succeeded even though A stayed detached. Redo of a wrap could also create a partial group. All three moved an entry and advanced the replay revision. This fault injection tests an internal invariant. We have no ordinary UI sequence that removes B this way.
+
+[SceneStore](src/scene/scene_history.cpp) visits operations in replay order and tracks changed links by GUID. A later operation can consume an ID restored earlier in the same entry. Rejection leaves both stacks, labels, revision, resource accounting, order, selection and frames in place. Restoring the missing ID permits the pending operation. Undo and Redo share the replay loop. Rollback of an unpublished atomic batch remains separate.
+
+The original fixture failed 14 assertions. All 730 now pass in AtomicHistory. The six selected native suites passed 1,071 assertions together. This covers the tested typed operations. The check cannot predict failures inside an opaque callback, midway through an allocation or while restoring web GPU resources.
+
+### History calls and input
+
+- [The shared registry](src/editor/command_service.hpp) describes `edit.history`. The browser uses its generated schema. Invalid arguments fail before a batch writes, and atomic batches exclude history commands. The release inventory found 153 live tools on each side and 120 schema differences, down from 121.
+- Undo and Redo return `changed` plus the live selection. Empty stacks return `false` in that field. A rejected pending replay in the EXE returns `HISTORY_CONFLICT`. Desktop consumers should read the structured result instead of parsing the former message. The object selection and primary can be referenced by later commands in a non-atomic batch.
+- `status` and `inspect` return depths, labels and byte accounting. `clear` releases both stacks without replacing the scene. The PWA counts an atomic group once across its history owners. Labels and retained bytes depend on the host. On a new empty scene both editors report object mode and no primary. The PWA reports `components` scope while the EXE reports `objects`. Both match their own inspection.
+- The [direct contract](../tests/command-contract.mjs) checked 21 reply states per editor, including raw results, plus 55 replay and 31 precision states. The [isolated Hub](../tests/document-hub.mjs) checked 217 states per editor, including 20 reply states. Traces recorded all 30 API and 12 keyboard operations in each host through command admission. The position trace counted 12 forward writes and 6 inverse writes after replacing scratch writes with a coordinate check.
+- The release pair passed U0 pressure, rollback and cancellation, the standalone editor and both exported Players on an RTX 2080 Ti at DPR 1. Scene Control passed 2,095 browser checks. A CPU run during compilation observed a worker still stopping after 30 ms. An isolated rerun passed all 716 checks at the original deadline. Physical input and interactive WebView2 remain unverified.
+
+### Measured cost
+
+Times below are API round trips in ms for Undo and Redo of a wrap. The [fixture](../tests/document-timings.mjs) includes the live selection and the 42.25 mm control. Values are median / p95 / maximum. The previous release is [e391e00](https://github.com/mozg4D/frame/commit/e391e00a2da833a6810003ca94320ae0ee4de928).
+
+| Host and samples per direction per build | Previous Undo | Current Undo | Previous Redo | Current Redo |
+| --- | --- | --- | --- | --- |
+| Web, 80 | 4.506 / 5.343 / 6.624 | 4.518 / 5.094 / 5.556 | 4.698 / 5.209 / 6.006 | 4.676 / 5.253 / 5.523 |
+| Desktop, 80 | 0.189 / 0.255 / 0.266 | 0.192 / 0.221 / 0.455 | 0.185 / 0.211 / 0.294 | 0.192 / 0.216 / 0.229 |
+| Desktop repeat, 800 | 0.189 / 0.230 / 0.438 | 0.200 / 0.303 / 0.610 | 0.188 / 0.229 / 0.415 | 0.197 / 0.295 / 0.838 |
+
+The first desktop comparison flagged the slowest Undo and the Redo median. In the longer comparison all four new processes had higher medians in both directions. The measured desktop result grew from 26 to 203 bytes. Each replay now checks dependencies and returns a structured selection. The keyboard shortcut avoids serializing the object selection.
+
+A separate CPU test bypassed both transports. With two groups, the median for an Undo and Redo pair rose from 1.046 to 1.766 **microseconds** for wrapping, 0.252 to 0.628 for parenting and 0.267 to 0.314 for position. These are medians of 64 block averages of 2,000 pairs each per build. The two experiments measure different workloads. They establish a cost in the journal and leave part of the API difference unattributed.
+
+Two [budget comparisons](../tests/ungroup-budget.mjs) returned 1. They raised 30 and 35 paired signals, eight recurring. The recorded U2.2e reference raised 32 and 26 signals, 15 recurring. Against the previous pair, longer repeats showed a lower desktop rollback median (0.682 to 0.664 ms) and higher web medians on the expanded fixture for Undo (3.994 to 4.112 ms) and Redo (3.796 to 3.934 ms). Web atomic cube creation rose at p95 (50.424 to 50.538 ms) and maximum (50.714 to 52.144 ms). No limits changed. The original f0c7990 measurements, cold calls and outliers are in the receipt.
+
+In the web history blocks, CPU time rose from 609–719 to 750–813 ms. GPU time went from 1,090–1,121 to 1,094–1,105 ms. The browser ended at 631–636 MiB private and 113 MiB dedicated. The longer desktop runs ended at 440–444 MiB private and 167 MiB dedicated. These counters include fixture setup and checks. End samples can miss transient peaks.
+
+The EXE grew by 8,614 bytes including 6,144 of code, 1,536 of read-only data and 934 of overlay. The shell grew by 1,993 bytes and the standalone editor by 1,160. The worker size stayed constant. WASM grew by 495 bytes, shrank by 905 under Brotli 11 and kept all 220 exports.
+
+### Pending Redo after promotion
+
+1. Create groups A and B. Give them world X positions of 0.25 and 42.25 mm.
+2. Assign A to B and ungroup B. A second route groups A and B together and ungroups the new wrapper.
+3. Set A to 12 mm and Undo. Both editors now have six Undo entries and one Redo. The PWA reports 0.25 mm. The EXE reports 0.2500000000000002 mm.
+4. Set A to 0.25 mm again. The PWA retains Redo. The EXE adds a seventh Undo entry and clears Redo. Redo moves A to 12 mm in the PWA and leaves it at 0.25 mm in the EXE.
+
+Both routes also reproduce at -13.5 mm. The [receipt](evidence/U2.2i.json) retains all four command sequences under `nextCase.cases`. Check where the EXE converts between metres and mm before changing comparison policy. Keep the deliberate 2^-42 mm edit from the preceding stage observable.
+
 ## U2.2 Group frame placement
 
 **Keep U2.2 open.** Both editors calculate the group's frame and the local frames of the adopted or promoted rows in [placeHierarchy](src/editor/ungroup.cpp). Each editor still records its own history.
