@@ -784,10 +784,10 @@ bool SceneStore::saveGroupPayload(EntitySnapshot& snap, u32 slot, bool transfer)
             (flags & kEntityVisible) != 0, (flags & kEntityEnabled) != 0, true, true},
             editor::GroupTransfer::Capture)) return false;
     if (transfer) {
-        // The row has been admitted for destruction. Move the string
-        // without allocating in the middle of a multi-step transfer.
+        // The row is about to be destroyed. Give it the old allocation
+        // even when the replacement name fits in the inline buffer.
         historyBytes_ -= stringHeapBytes(snap.name);
-        snap.name = std::move(names_[slot]);
+        snap.name.swap(names_[slot]);
         historyBytes_ += stringHeapBytes(snap.name);
     }
     snap.local = saved.local;

@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-sFOr5MUGXlLycZCuy7s5ZOkiXAMdyCA/LVmnym8cuUw=">
-<meta name="frame-version" content="2026 24 dec 19:14">
+<meta name="frame-wasm" content="sha256-nSB1WXRKfLHjs+BqCu89H6m5QT1XDBu6HzP2kOoT1p4=">
+<meta name="frame-version" content="2026 24 dec 19:41">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -17161,20 +17161,29 @@ const frameHistoryBudget = (() => {
 })();
 window.frameUIUndoBytes=()=>[...undoStack,...redoStack].reduce((sum,s)=>sum+s.byteLength,0)+FramePluginRecords.bytes();
 function frameTrimUIUndo() {
+  if(window.frameEngine?.replayingHistoryGroup)return;
+  const batch=window.frameAtomicPending?.();
+  const evict=(stack,sequences)=>{
+    stack.shift();
+    const sequence=sequences.shift();
+    return window.frameEngine?.retireHistoryThrough?.(sequence,stack===undoStack);
+  };
+  if(!batch)while(undoStack.length>frameHistoryBudget.steps)evict(undoStack,frameUIUndoSequence);
   const snapshotBytes = () => [...undoStack, ...redoStack].reduce((sum, s) => sum + s.byteLength, 0);
   let total = window.frameUIUndoBytes(), limit = window.frameEngine?.reserveUIUndo?.(total) ??
     frameHistoryBudget.bytes;
-  const batch = window.frameAtomicPending?.();
   if (batch) {
     if (total + batch.redoBytes > limit || snapshotBytes() + batch.redoBytes > frameHistoryBudget.uiBytes ||
         undoStack.length - batch.uiStart > frameHistoryBudget.steps) batch.over = true;
     return;
   }
+  // Reserving space can release an archived member of the same transaction.
+  if(total>limit)total=window.frameUIUndoBytes();
   for (const [stack, sequences] of [[undoStack, frameUIUndoSequence], [redoStack, frameUIRedoSequence]])
     while (stack.length && (snapshotBytes() > frameHistoryBudget.uiBytes || total > limit)) {
-    stack.shift();
-    sequences.shift();
+    const mixed=evict(stack,sequences);
     total = window.frameUIUndoBytes();
+    if(mixed)limit=window.frameEngine.reserveUIUndo(total);
   }
   while (total > limit && window.frameEngine?.retirePluginHistory?.()) {
     total = window.frameUIUndoBytes();
@@ -17232,10 +17241,6 @@ function checkpoint(before) {
       old.nodes.every((n,i)=>n.nativeHash===nodes[i].nativeHash)) frameStableRows.add(before);
   if (removedCards) frameTextureRemovalHistory.set(before, removedCards);
   frameUIUndoSequence.push(window.frameEngine?.noteUIUndo?.() || 0);
-  if (undoStack.length > frameHistoryBudget.steps && !window.frameAtomicPending?.()) {
-    undoStack.shift();
-    frameUIUndoSequence.shift();
-  }
   redoStack = [];
   frameUIRedoSequence = [];
   frameTrimUIUndo();
@@ -43722,16 +43727,26 @@ window.frameEngine=(()=>{
         componentPivot: componentPivot && new Float64Array(componentPivot)
       };
     }
-    function restoreFrames(snapshot,notify=true,opposite=null,position=snapshot.position,inverse=true){
-      const placed=position&&FrameWasmCore.replayPosition(
-        snapshot.records.get(position.hash).matrix||FM.pack(FM.I()),position.edit,inverse);
+    function restorePosition({hash,edit,frozen},inverse){
+      const local=nativeValue(hash,'matrix')||FM.pack(FM.I());
+      const placed=FrameWasmCore.replayPosition(local,edit,inverse);
+      poseRecordCache=null;
+      putFrame(hash,'matrix',FM.unpack(placed),0);
+      // A move can freeze measured defaults. Only release a pivot that
+      // still has the recorded value. A later explicit pivot wins.
+      if(frozen)for(const [h,pivot] of frozen){
+        if(!frameNodeByHash(h))continue;
+        const live=nativeValue(h,'pivot');
+        if(inverse){
+          if(live&&FM.equal(live,pivot,0))scene.records.delete(FrameHash.address(h,'pivot'));
+        }else if(!live)nativePut(scene.records,h,'pivot',FrameHash.T.float64,pivot.slice());
+      }
+      publishRestoredFrames(true);
+    }
+    function restoreFrames(snapshot,notify=true,opposite=null){
       poseRecordCache=null;
       for (const [h, v] of snapshot.records) {
         for (const field of ['matrix', 'pivot', 'projection']) {
-          if (field === 'matrix' && position?.hash===h) {
-            putFrame(h,field,FM.unpack(placed),0);
-            continue;
-          }
           if (field === 'matrix' && opposite && (frameNodeByHash(h)?.type === 'render') &&
               (opposite === true || v.navigation !== opposite.records.get(h)?.navigation ||
                 frameValueKey(v.matrix) === frameValueKey(opposite.records.get(h)?.matrix)))
@@ -43749,6 +43764,9 @@ window.frameEngine=(()=>{
       [displayUnitIndex, rescaleUnitIndex] = snapshot.units;
       document.getElementById('dV').textContent = units[displayUnitIndex];
       componentPivot = snapshot.componentPivot && new Float64Array(snapshot.componentPivot);
+      publishRestoredFrames(notify);
+    }
+    function publishRestoredFrames(notify){
       let changed = syncPoseWorld();
       changed = syncReplicas() || changed;
       if (selectionScope === 'objects') selectionBox = objectBoundsUnion();
@@ -43776,19 +43794,30 @@ window.frameEngine=(()=>{
     function commitFrames(before) {
       const scope = before.poseScope?.work;
       delete before.poseScope;
-      const after = snapshotFrames(before.hashes);
       const position=before.position;
-      if (!position && frameSnapshotsEqual(before, after)) return false;
+      let action;
       if(position){
-        // Both snapshots share the unchanged linear frame. The portable
-        // journal holds the only pair of position endpoints for replay.
-        after.records.get(position.hash).matrix=before.records.get(position.hash).matrix;
+        // Keep only the portable endpoints and newly frozen defaults.
+        // The gesture snapshots can be released as soon as the edit ends.
+        let identity;
+        for(const [h,row] of before.records)if(!row.pivot){
+          const pivot=nativeValue(h,'pivot');
+          if(!pivot)continue;
+          identity??=FM.pack(FM.I());
+          (position.frozen??=new Map()).set(h,FM.equal(pivot,identity,0)?identity:pivot.slice());
+        }
+        action={position};
         delete before.position;
+      }else{
+        const after=snapshotFrames(before.hashes);
+        if(frameSnapshotsEqual(before,after))return false;
+        action={before,after};
       }
       delete before.pivots;
       delete before.ancestorsFrozen;
       releaseRedo();
-      metaUndo.push({ before, after, position, sequence: ++transformSequence });
+      action.sequence=++transformSequence;
+      metaUndo.push(action);
       trimMetadataHistory();
       notifyTransformUI(scope);
       return true;
@@ -56484,6 +56513,59 @@ fn occupied(p:vec2i,channel:u32)->bool{
         action.held = null;
       }
     }
+    // An older snapshot could otherwise restore state across a discarded
+    // edit. Keep a continuous suffix of each branch, including complete
+    // atomic groups, regardless of which journal met its limit first.
+    let replayingHistoryGroup=0;
+    function evictableHistory(item){
+      return !window.frameAtomicPending?.()&&
+        (!replayingHistoryGroup||window.frameHistoryGroup?.(item.sequence)!==replayingHistoryGroup);
+    }
+    function retireHistoryThrough(sequence,back){
+      if(!sequence)return false;
+      const group=window.frameHistoryGroup?.(sequence);
+      const expired=seq=>(back?seq<=sequence:seq>=sequence)||group&&frameHistoryGroup(seq)===group;
+      const seq=back?frameUIUndoSequence:frameUIRedoSequence;
+      let n=0;
+      while(n<seq.length&&expired(seq[n]))n++;
+      if(n){
+        seq.splice(0,n);
+        (back?undoStack:redoStack).splice(0,n);
+      }
+      const trim=stack=>{
+        let count=0;
+        while(count<stack.length&&expired(stack[count].sequence))count++;
+        if(count)for(const item of stack.splice(0,count))releaseHistoryItem(item,stack===undoRAM);
+      };
+      trim(back?metaUndo:metaRedo);
+      if(back){
+        trim(undoRAM);
+        if(undoGPU&&undoGPU.sequence!==sequence&&expired(undoGPU.sequence))discardRecord(undoGPU);
+      }
+      return true;
+    }
+    function retireHistoryItem(stack,index=0){
+      const action=index?stack.splice(index,1)[0]:stack.shift();
+      releaseHistoryItem(action,stack===undoRAM);
+      return retireHistoryThrough(action.sequence,stack!==metaRedo);
+    }
+    function releaseHistoryItem(action,archived){
+      if(archived){
+        undoBytes-=action.bytes;
+        action.ram=null;
+      }
+      releaseMetadataAction(action);
+      if(action.geometry){
+        if(action.geometry.ram)undoBytes-=action.geometry.bytes;
+        discardRecord(action.geometry);
+      }
+    }
+    function reserveArchiveBytes(bytes,preserveRedo=false){
+      const over=()=>undoBytes+undoReservedBytes+(window.frameUIUndoBytes?.()||0)+bytes>RAM_UNDO_LIMIT;
+      while(undoRAM.length&&evictableHistory(undoRAM[0])&&over())retireHistoryItem(undoRAM);
+      while(!preserveRedo&&metaRedo.length&&evictableHistory(metaRedo[0])&&over())retireHistoryItem(metaRedo);
+      return !over();
+    }
     // History owns these snapshots across Undo/Redo moves. Charge typed payloads and
     // conservative JS container/string storage; copy archives have their own charge.
     function trimMetadataHistory(geometry = [], pinned = []) {
@@ -56493,7 +56575,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
       for (const action of actions) {
         const refs = [
           action.before, action.after, action.frames, action.frameBefore, action.frameAfter, action.morphs,
-          action.appearance
+          action.appearance, action.position
         ];
         if (action.metadataReferences && refs.every((value, i) => value === action.metadataReferences[i]))
           continue;
@@ -56524,38 +56606,31 @@ fn occupied(p:vec2i,channel:u32)->bool{
         action.historyGPU = renderer;
         action.historyEpoch = renderer?.historyEpoch || 0;
       }
-      const over = () => undoBytes + undoReservedBytes > RAM_UNDO_LIMIT,
-        retire = action => {
-        releaseMetadataAction(action);
-        if (action.geometry) {
-          if (action.geometry.ram) undoBytes -= action.geometry.bytes;
-          discardRecord(action.geometry);
-        }
-      };
+      const over = () => undoBytes + undoReservedBytes > RAM_UNDO_LIMIT;
       const batch = window.frameAtomicPending?.();
       if (batch) {
         if (metaUndo.length - batch.metaStart > frameHistoryBudget.steps || over()) batch.over = true;
         frameTrimUIUndo();
         return !over();
       }
-      while (metaUndo.length > frameHistoryBudget.steps) retire(metaUndo.shift());
+      while(metaUndo.length>frameHistoryBudget.steps&&evictableHistory(metaUndo[0]))retireHistoryItem(metaUndo);
+      while(undoRAM.length>frameHistoryBudget.steps&&evictableHistory(undoRAM[0]))retireHistoryItem(undoRAM);
       while (over()) {
-        const i = undoRAM.findIndex(r => !pinned.includes(r));
+        const i = undoRAM.findIndex(r => evictableHistory(r)&&!pinned.includes(r));
         if (i < 0) break;
-        const old = undoRAM.splice(i, 1)[0];
-        undoBytes -= old.bytes;
-        old.ram = null;
-        releaseMetadataAction(old);
+        retireHistoryItem(undoRAM,i);
       }
       for (const stack of [metaUndo, metaRedo])
         while (over()) {
-        const i = stack.findIndex(a => !pinned.includes(a) && !pinned.includes(a.geometry));
+        const i = stack.findIndex(a => evictableHistory(a)&&!pinned.includes(a)&&!pinned.includes(a.geometry));
         if (i < 0) break;
-        retire(stack.splice(i, 1)[0]);
+        retireHistoryItem(stack,i);
       }
       for (const record of geometry)
-        if (over() && record?.gpu && !pinned.includes(record))
-        discardRecord(record);
+        if (over() && record?.gpu && evictableHistory(record)&&!pinned.includes(record)){
+          if(record===undoGPU)retireHistoryThrough(record.sequence,true);
+          discardRecord(record);
+        }
       frameTrimUIUndo();
       return !over();
     }
@@ -56564,17 +56639,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
     function prepareObjectCopyArchive(action){
       if(action.archive)return null;
       const gpu=renderer,epoch=gpu.historyEpoch||0,bytes=action.created.reduce((sum,m)=>sum+(m.vertexCount*3+m.count)*4,0);
-      while(undoRAM.length&&undoBytes+undoReservedBytes+(window.frameUIUndoBytes?.()||0)+bytes>RAM_UNDO_LIMIT){const old=undoRAM.shift();undoBytes-=old.bytes;old.ram=null;releaseMetadataAction(old);}
-      while (metaRedo.length && undoBytes + undoReservedBytes + (window.frameUIUndoBytes?.() || 0) +
-          bytes > RAM_UNDO_LIMIT) {
-        const old = metaRedo.shift();
-        if (old.geometry) {
-          if (old.geometry.ram) undoBytes -= old.geometry.bytes;
-          discardRecord(old.geometry);
-        }
-        releaseMetadataAction(old);
-      }
-      if(undoBytes+undoReservedBytes+(window.frameUIUndoBytes?.()||0)+bytes>RAM_UNDO_LIMIT)return null;
+      if(!reserveArchiveBytes(bytes))return null;
       action.historyGPU=gpu;action.historyEpoch=epoch;undoReservedBytes+=bytes;action.archiveReserved=bytes;
       return (async()=>{
         try {
@@ -56614,17 +56679,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
       FrameAuthorData.history(action.before.authorData,FrameAuthorData.root());FrameAuthorData.restoreObjects(action.before.objects,poseObjects());
       const gpu=renderer,bytes=action.created.reduce((sum,m)=>sum+(m.vertexCount*3+m.count)*4,0);
       if(!action.archive){
-        while(undoRAM.length&&undoBytes+undoReservedBytes+(window.frameUIUndoBytes?.()||0)+bytes>RAM_UNDO_LIMIT){const old=undoRAM.shift();undoBytes-=old.bytes;old.ram=null;releaseMetadataAction(old);}
-        while (metaRedo.length && undoBytes + undoReservedBytes + (window.frameUIUndoBytes?.() || 0) +
-            bytes > RAM_UNDO_LIMIT) {
-          const old = metaRedo.shift();
-          if (old.geometry) {
-            if (old.geometry.ram) undoBytes -= old.geometry.bytes;
-            discardRecord(old.geometry);
-          }
-          releaseMetadataAction(old);
-        }
-        if(undoBytes+undoReservedBytes+(window.frameUIUndoBytes?.()||0)+bytes>RAM_UNDO_LIMIT)action.held=[...action.created];
+        if(!reserveArchiveBytes(bytes))action.held=[...action.created];
         else {
           const arrays = [];
           for (const m of action.created)
@@ -56780,29 +56835,21 @@ fn occupied(p:vec2i,channel:u32)->bool{
     }
     async function archiveRedoRecord(record,protect){
       if (record.bytes > RAM_UNDO_LIMIT) {
-        for (const action of metaRedo.filter(a => a.geometry && !a.geometry.ram)) {
-          const i = metaRedo.indexOf(action);
-          metaRedo.splice(i, 1);
-          releaseMetadataAction(action);
-          discardRecord(action.geometry);
+        for(const action of metaRedo.filter(a=>a.geometry&&!a.geometry.ram&&evictableHistory(a))){
+          const i=metaRedo.indexOf(action);
+          if(i>=0)retireHistoryItem(metaRedo,i);
         }
         return;
       }
       while (undoBytes + undoReservedBytes + (window.frameUIUndoBytes?.() || 0) + record.bytes > RAM_UNDO_LIMIT) {
-        let index = undoRAM.findIndex(r => r !== protect);
-        if (index >= 0) {
-          const old = undoRAM.splice(index, 1)[0];
-          undoBytes -= old.bytes;
-          old.ram = null;
-          releaseMetadataAction(old);
+        let index=undoRAM.findIndex(r=>r!==protect&&evictableHistory(r));
+        if(index>=0){
+          retireHistoryItem(undoRAM,index);
           continue;
         }
-        index = metaRedo.findIndex(a => a.geometry);
-        if (index >= 0) {
-          const action = metaRedo.splice(index, 1)[0], old = action.geometry;
-          if (old.ram) undoBytes -= old.bytes;
-          releaseMetadataAction(action);
-          discardRecord(old);
+        index=metaRedo.findIndex(a=>a.geometry&&evictableHistory(a));
+        if(index>=0){
+          retireHistoryItem(metaRedo,index);
           continue;
         }
         return;
@@ -56903,7 +56950,8 @@ fn occupied(p:vec2i,channel:u32)->bool{
               undoBusy = false;
               window.frameProgramRefresh?.('history-ready');
             }
-          } else restoreFrames(metadata.before, true, metadata.after, metadata.position, true);
+          } else if(metadata.position)restorePosition(metadata.position,true);
+          else restoreFrames(metadata.before,true,metadata.after);
           metaRedo.push(metadata);
           return true;
         }
@@ -56945,14 +56993,8 @@ fn occupied(p:vec2i,channel:u32)->bool{
       const firstSeq = topUndoSeq();
       if (!firstSeq) return;
       const group = window.frameHistoryGroup?.(firstSeq) || 0;
-      const parentPlan = group ? prepareParentGroup(true, group) : null;
-      let didAny = false;
-      do {
-        if (!(await stepUndo())) break;
-        didAny = true;
-      } while (group && (window.frameHistoryGroup?.(topUndoSeq()) || 0) === group);
-      if (didAny && !globalThis.__frameSuppressHistoryEvent) globalThis.frameProgramNotifyHistory?.('undo');
-      return didAny;
+      const parentPlan = prepareHistoryReplay(true,group,firstSeq);
+      return transferHistory(group,stepUndo,topUndoSeq,'undo');
     }
     async function redoEdit(){
       if (editDrag || gizmoSession || editFinishing || undoBusy || button.disabled)
@@ -56996,7 +57038,8 @@ fn occupied(p:vec2i,channel:u32)->bool{
               undoBusy = false;
               window.frameProgramRefresh?.('history-ready');
             }
-          } else restoreFrames(action.after, true, action.before, action.position, false);
+          } else if(action.position)restorePosition(action.position,false);
+          else restoreFrames(action.after,true,action.before);
           metaUndo.push(action);
           return true;
         }
@@ -57010,7 +57053,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
             throw Error('Redo frame metadata exceeds its RAM budget.');
           if (undoGPU) {
             await archiveUndo(false);
-            if (undoGPU) discardRecord(undoGPU);
+            if(undoGPU)retireGPUHistory();
           }
           restoring = true;
           if (record.topology) await restoreTopologyRecord(record);
@@ -57048,14 +57091,27 @@ fn occupied(p:vec2i,channel:u32)->bool{
       const firstSeq = topRedoSeq();
       if (!firstSeq) return;
       const group = window.frameHistoryGroup?.(firstSeq) || 0;
-      const parentPlan = group ? prepareParentGroup(false, group) : null;
-      let didAny = false;
-      do {
-        if (!(await stepRedo())) break;
-        didAny = true;
-      } while (group && (window.frameHistoryGroup?.(topRedoSeq()) || 0) === group);
-      if (didAny && !globalThis.__frameSuppressHistoryEvent) globalThis.frameProgramNotifyHistory?.('redo');
-      return didAny;
+      const parentPlan = prepareHistoryReplay(false,group,firstSeq);
+      return transferHistory(group,stepRedo,topRedoSeq,'redo');
+    }
+    async function transferHistory(group,step,top,action){
+      // Do not trim the opposite branch in the middle of a transfer.
+      // Its new snapshots can be larger than the original ones.
+      let changed=false;
+      if(group)replayingHistoryGroup=group;
+      try{
+        do{
+          if(!await step())break;
+          changed=true;
+        }while(group&&window.frameHistoryGroup(top())===group);
+      }finally{
+        if(group){
+          replayingHistoryGroup=0;
+          frameTrimUIUndo();
+        }
+      }
+      if(changed&&!globalThis.__frameSuppressHistoryEvent)globalThis.frameProgramNotifyHistory?.(action);
+      return changed;
     }
 
     function historyStatus(){
@@ -57103,6 +57159,10 @@ fn occupied(p:vec2i,channel:u32)->bool{
       scheduleMemoryStats();
       return admitted;
     }
+    function retireGPUHistory(){
+      retireHistoryThrough(undoGPU.sequence,true);
+      discardRecord(undoGPU);
+    }
     function discardRecord(record,keepMetadata=false){
       if(!record)return;for(const b of record.buffers)if(b.buffer){releaseGPU(b.buffer);b.buffer=null;}
       if (record.reserved) {
@@ -57120,7 +57180,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
       checkSession(gpu);
       if (undoGPU) {
         await archiveUndo(false, !capturingRedo);
-        if (undoGPU) discardRecord(undoGPU);
+        if(undoGPU)retireGPUHistory();
       }
       checkSession(gpu);
       const resources = meshes.flatMap(owner => (owner.paged ?
@@ -57154,17 +57214,11 @@ fn occupied(p:vec2i,channel:u32)->bool{
       if(record.bytes>RAM_UNDO_LIMIT){record.ramBlocked=true;reportUndo();return false;}
       if(interruptible&&!isIdle())return false;
       if(!record.ram){
-        while(undoRAM.length&&undoBytes+undoReservedBytes+(window.frameUIUndoBytes?.()||0)+record.bytes>RAM_UNDO_LIMIT){const old=undoRAM.shift();undoBytes-=old.bytes;old.ram=null;releaseMetadataAction(old);}
-        while (!preserveRedo && metaRedo.length && undoBytes + undoReservedBytes + (window.frameUIUndoBytes?.() ||
-              0) + record.bytes > RAM_UNDO_LIMIT) {
-          const old = metaRedo.shift();
-          if (old.geometry) {
-            if (old.geometry.ram) undoBytes -= old.geometry.bytes;
-            discardRecord(old.geometry);
-          }
-          releaseMetadataAction(old);
-        }
-        if(undoBytes+undoReservedBytes+(window.frameUIUndoBytes?.()||0)+record.bytes>RAM_UNDO_LIMIT)throw Error('Undo RAM reservation exceeds its budget.');
+        const admitted=reserveArchiveBytes(record.bytes,preserveRedo);
+        // Retiring an older member of this group can release the whole
+        // record before we start its readback.
+        if(undoGPU!==record)return false;
+        if(!admitted)throw Error('Undo RAM reservation exceeds its budget.');
         record.historyGPU=gpu;record.historyEpoch=gpu.historyEpoch||0;undoReservedBytes+=record.bytes;record.reserved=true;
         try{record.ram=record.buffers.map(b=>new Uint8Array(b.size));}catch(error){undoReservedBytes-=record.bytes;record.reserved=false;throw error;}
       }
@@ -57221,12 +57275,6 @@ fn occupied(p:vec2i,channel:u32)->bool{
         record.reserved = false;
         undoBytes += record.bytes;
         undoRAM.push(record);
-        while (undoRAM.length > frameHistoryBudget.steps) {
-          const old = undoRAM.shift();
-          undoBytes -= old.bytes;
-          old.ram = null;
-          releaseMetadataAction(old);
-        }
         reportUndo();
       }
       return true;
@@ -58224,7 +58272,7 @@ fn occupied(p:vec2i,channel:u32)->bool{
           if (next) replacements.push({ mesh, next });
         }
         if(!replacements.length){s.topologyKind=null;return false;}
-        if(undoGPU){await archiveUndo(false,true);if(undoGPU)discardRecord(undoGPU);}checkSession(gpu);
+        if(undoGPU){await archiveUndo(false,true);if(undoGPU)retireGPUHistory();}checkSession(gpu);
         const buffers=[],states=replacements.map(({mesh})=>{
           buffers.push(recordResource(mesh,'positions',mesh.positions),recordResource(mesh,'indices',mesh.indices),recordResource(mesh,'flags',mesh.connected.flags));
           for(const [i,part]of (mesh.parts||[mesh]).entries())buffers.push(recordResource(mesh,'lines',part.lines,mesh.paged?i:undefined));
@@ -63655,20 +63703,36 @@ state.pending = false; }
       const parents=state.parentEdits&&prepareParentWrites(state.parentEdits,back,state.nodes,null,links);
       return {parents,selection,groups,groupRows,placement};
     }
-    // Validate a whole atomic group before its first step. Carry only changed
-    // links across records. A metadata snapshot cannot repair a stale link by
-    // accident. The prepared output is consumed once by frameUndoUI.
-    function prepareParentGroup(back,group){
+    function admitPosition({hash,edit},links){
+      const present=links?.has(hash)?links.get(hash)!==undefined:!!frameNodeByHash(hash);
+      if(!present||edit.length!==6||!edit.every(Number.isFinite))
+        throw Object.assign(Error('Position history no longer matches this document'),{code:'HISTORY_CONFLICT'});
+    }
+    // A position can target a group that only exists between two UI
+    // records. Admit both journals in replay order before the first write.
+    function prepareHistoryReplay(back,group,first){
+      const meta=back?metaUndo:metaRedo;
+      if(!group){
+        const top=meta.at(-1);
+        if(top?.position&&top.sequence===first)admitPosition(top.position);
+        return null;
+      }
       const stack=back?undoStack:redoStack,seq=back?frameUIUndoSequence:frameUIRedoSequence;
+      const positions=[],earlier=(a,b)=>back?a>b:a<b;
+      for(let i=meta.length-1;i>=0&&frameHistoryGroup(meta[i].sequence)===group;i--)
+        if(meta[i].position)positions.push(meta[i]);
       let last=stack.length;
       for(let i=last-1;i>=0&&frameHistoryGroup(seq[i])===group;i--)
-        if(frameHierarchySnapshots.has(stack[i]))last=i;
-      // A single UI entry can follow a transform from the other journal.
-      // Its dependencies must be admitted before that transform replays.
-      if(last===stack.length)return null;
+        if(frameHierarchySnapshots.has(stack[i])||positions.length&&earlier(seq[i],positions.at(-1).sequence))last=i;
+      if(last===stack.length){
+        for(const a of positions)admitPosition(a.position);
+        return null;
+      }
       const plan=new Map(),links=new Map();
-      let current,projection=historyRows(nodes);
+      let current,projection=historyRows(nodes),next=0;
       for(let i=stack.length-1;i>=last;i--){
+        while(next<positions.length&&earlier(positions[next].sequence,seq[i]))
+          admitPosition(positions[next++].position,links);
         const state=FrameHash.openSnapshot(stack[i]);
         if(state.parentEdits||state.groupEdits||state.rowOrder){
           const writes=prepareHistoryWrite(state,back,links,projection);
@@ -63681,7 +63745,7 @@ state.pending = false; }
             }
           }
         }
-        if(i>last&&state.nodes&&!frameStableRows.has(stack[i])){
+        if((i>last||next<positions.length)&&state.nodes&&!frameStableRows.has(stack[i])){
           projection=historyRows(state.nodes);
           if(state.groupEdits)continue;
           if(!current){
@@ -63696,6 +63760,7 @@ state.pending = false; }
           current=next;
         }
       }
+      while(next<positions.length)admitPosition(positions[next++].position,links);
       return plan;
     }
     function publishParentWrites(writes){
@@ -70980,10 +71045,7 @@ return splinePipelinePromise;
     function setSplineError(hash,message){canvas.dataset.splineError=JSON.stringify({hash,message});}
     function reserveUIUndo(bytes) {
       while (!window.frameAtomicPending?.() && undoRAM.length && undoBytes + undoReservedBytes + bytes > RAM_UNDO_LIMIT) {
-        const old = undoRAM.shift();
-        undoBytes -= old.bytes;
-        old.ram = null;
-        releaseMetadataAction(old);
+        if(retireHistoryItem(undoRAM))bytes=window.frameUIUndoBytes();
       }
       return Math.max(0, RAM_UNDO_LIMIT - undoBytes - undoReservedBytes);
     }
@@ -72832,10 +72894,6 @@ return splinePipelinePromise;
           const finish = () => {
             frameAtomicHistory = null;
             for (const snapshot of pins) frameHistoryPins.delete(snapshot);
-            while (undoStack.length > frameHistoryBudget.steps) {
-              undoStack.shift();
-              frameUIUndoSequence.shift();
-            }
             reportUndo();
             // Forget groups once neither history branch owns any of their records.
             if (groups.size > 2 * frameHistoryBudget.steps) {
@@ -77703,7 +77761,8 @@ return splinePipelinePromise;
       resumeCameraRender,
       cameraSettingsChanged,
       viewRendering: i => pathTracerWantsDisplay(i),
-      reserveUIUndo,
+      reserveUIUndo, retireHistoryThrough,
+      get replayingHistoryGroup(){return !!replayingHistoryGroup;},
       installSplineSurface,
       installFastPatch,
       updateFastPatchInPlace,
@@ -77853,7 +77912,7 @@ return splinePipelinePromise;
       retirePluginHistory: () => {
         const stack = metaUndo.length ? metaUndo : metaRedo;
         if (!stack.length) return false;
-        releaseMetadataAction(stack.shift());
+        retireHistoryItem(stack);
         return true;
       }, detachInstances, pluginPivot: hash => Array.from(objectPivot(hash)),
       pluginSetPivot: (hash, m) => {

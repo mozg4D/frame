@@ -787,7 +787,7 @@ function historyChecks() {
     // The existing fixture executes the actual binary HASH codec, snapshot,
     // checkpoint, restore and frameUndoUI; only DOM/native transports are inert.
     const e = textureHistoryFixture(html);
-    Object.assign(e, {undoRAM: [], undoBytes: 0, undoReservedBytes: 0, RAM_UNDO_LIMIT: budget, frameHistoryBudget: desktop,
+    Object.assign(e, {undoGPU:null, undoRAM: [], undoBytes: 0, undoReservedBytes: 0, RAM_UNDO_LIMIT: budget, frameHistoryBudget: desktop,
       transformSequence: 0, disposed: [], collected: 0, frames: [], evaluations: []});
     e.FramePluginRecords.bytes = () => 0;
     e.FramePluginRecords.collect = () => e.collected++;
@@ -803,7 +803,8 @@ function historyChecks() {
     e.frameEvaluateAnimation = frame => e.evaluations.push(frame);
     run(e, line('window.frameUIUndoBytes=') + line('window.frameClearUIRedo=') +
       line('window.frameHistorySequence=') + line('function frameTrimUIUndo(){') +
-      line('    function releaseMetadataAction(') + line('    function trimMetadataHistory(') +
+      line('    function releaseMetadataAction(') + take('    let replayingHistoryGroup=', '    function trimMetadataHistory(') +
+      line('    function trimMetadataHistory(') +
       line('    function releaseRedo(') + line('    function reserveUIUndo('));
     const note = extractValue(html, 'noteUIUndo:');
     run(e, 'window.frameEngine.noteUIUndo=' + note + ';window.frameEngine.reserveUIUndo=reserveUIUndo;');
@@ -845,6 +846,42 @@ function historyChecks() {
     assert.deepEqual(e.frameUIRedoSequence, [3]);
     assert.equal(e.window.frameUIUndoBytes(), 40 * s * MiB);
     assert.equal(e.undoBytes + e.undoReservedBytes + e.window.frameUIUndoBytes(), budget);
+  });
+  check('UI byte pressure retires a whole mixed entry and keeps newer steps', () => {
+    const e=uiFixture();
+    e.frameHistoryGroup=e.window.frameHistoryGroup=seq=>seq>=1&&seq<=4?7:0;
+    e.window.frameEngine.retireHistoryThrough=e.retireHistoryThrough;
+    const archived={sequence:3,bytes:64,ram:[{}]},gpu={sequence:4},newer={sequence:6,metadataBytes:8};
+    Object.assign(e,{
+      undoStack:[{byteLength:desktop.uiBytes},{byteLength:1}],frameUIUndoSequence:[1,5],
+      redoStack:[],frameUIRedoSequence:[],undoRAM:[archived],undoGPU:gpu,undoBytes:104,
+      metaUndo:[{sequence:2,metadataBytes:32},newer],metaRedo:[]
+    });
+    e.frameTrimUIUndo();
+    assert.deepEqual(e.frameUIUndoSequence,[5]);
+    assert.deepEqual(e.metaUndo,[newer]);
+    assert.equal(e.undoRAM.length,0);
+    assert.equal(archived.ram,null);
+    assert.equal(gpu.discarded,true);
+    assert.equal(e.undoBytes,8);
+    assert.equal(e.window.frameUIUndoBytes(),1);
+  });
+  check('Redo eviction releases both metadata and archived geometry charges exactly once', () => {
+    const e=uiFixture();
+    e.frameHistoryGroup=e.window.frameHistoryGroup=seq=>seq===3||seq===4?1:0;
+    e.window.frameEngine.retireHistoryThrough=e.retireHistoryThrough;
+    const geometry={bytes:512,ram:[{}]},action={sequence:3,geometry,metadataBytes:32};
+    Object.assign(e,{
+      undoStack:[],frameUIUndoSequence:[],redoStack:[{byteLength:desktop.uiBytes},{byteLength:1}],
+      frameUIRedoSequence:[4,2],undoGPU:null,undoBytes:544,metaUndo:[],metaRedo:[action]
+    });
+    e.frameTrimUIUndo();
+    e.frameTrimUIUndo();
+    assert.deepEqual(e.frameUIRedoSequence,[2]);
+    assert.equal(e.metaRedo.length,0);
+    assert.equal(geometry.discarded,true);
+    assert.equal(action.metadataBytes,0);
+    assert.equal(e.undoBytes,0);
   });
   check('UI reservation evicts old geometry first and releases the retired RAM reference', () => {
     const s = budget / (256 * MiB), e = uiFixture(), old = {bytes: 32 * s * MiB, ram: [{}]};
@@ -1015,9 +1052,10 @@ function historyChecks() {
       released, stats, buffer,
     };
     const e = load(line('    function releaseMetadataAction(') +
+      take('    let replayingHistoryGroup=', '    function trimMetadataHistory(') +
       line('    function releaseRedo(') + line('    function reserveUIUndo(') +
       take('    async function archiveRedoRecord(', '    let historySerial=') +
-      take('    function discardRecord(', '    function restoreRecord('), globals);
+      take('    function retireGPUHistory(', '    function restoreRecord('), globals);
     // Functions supplied as native storage adapters close over globals; mutable
     // history itself always belongs to the vm, including both Redo branches.
     e.window.frameClearUIRedo = () => { e.uiRedo = []; };
@@ -1227,7 +1265,8 @@ function historyChecks() {
     for (const order of permutations) {
       const seq = Object.fromEntries(order.map((kind, i) => [kind, i + 1]));
       const trace = [], uiUndo = [seq.ui], uiRedo = [];
-      const e = load(take('    async function undoEdit(){', '    function reportUndo(){'), {
+      const e = load(line('    function prepareHistoryReplay(') +
+        take('    async function undoEdit(){', '    function reportUndo(){'), {
         editDrag: null, gizmoSession: null, editFinishing: false, undoBusy: false,
         button: {disabled: false}, coreNumeric: null, undoRAM: [], undoBytes: 0,
         undoGPU: {sequence: seq.geometry}, metaUndo: [{sequence: seq.meta, before: 'old', after: 'new'}],
@@ -1254,7 +1293,9 @@ function historyChecks() {
   check('Static history wiring uses shared admission and in-memory typed snapshots without disk archives', () => {
     const api = take('const api={publishPluginMesh', 'pluginHistoryRecords:');
     assert.ok(hasCode(api, 'undoEdit:()=>requestHistory(true)'));
-    assert.ok(take('pluginHistoryRecords:', 'pluginProject:').includes('releaseMetadataAction'));
+    assert.ok(take('pluginHistoryRecords:', 'pluginProject:').includes('retireHistoryItem'));
+    assert.ok(line('    function retireHistoryItem(').includes('releaseHistoryItem'));
+    assert.ok(line('    function releaseHistoryItem(').includes('releaseMetadataAction'));
     const memory = take('async function archiveRedoRecord(', 'function restoreRecord(');
     assert.doesNotMatch(memory, /indexedDB|localStorage|showSaveFilePicker|FileSystem|writeFile/);
     assert.ok(memory.includes('undoReservedBytes'));

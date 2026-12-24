@@ -18052,6 +18052,73 @@ static void testPortableUngroup(JobSystem& jobs) {
 }
 
 static void testReplayAdmission(JobSystem& jobs) {
+    for (bool redo : {false, true}) for (std::string_view mode : {"single", "positions", "first", "last"}) {
+        SceneStore doc;
+        auto owner = doc.createGroup({}, "Owner");
+        const auto other = doc.createGroup({}, "Other"), a = doc.createGroup({}, "A"), b = doc.createGroup({}, "B");
+        doc.selectSingle(a);
+        doc.clearHistory();
+        const auto position = [&] { return doc.setObjectPositionMm(owner, 0, 42.25, false, true); };
+        const auto valid = [&] { return doc.setObjectPositionMm(other, 0, -13.5, false, true); };
+        const auto parent = [&] { return doc.reparentEntity(a, b, true, true); };
+        if (mode == "single") CHECK(position(), "Record a position");
+        else {
+            CHECK(doc.beginAtomicBatch(3), "Begin position batch");
+            const bool recorded = mode == "positions" ? (redo ? valid() && position() : position() && valid()) :
+                (mode == "first") != redo ? parent() && position() : position() && valid() && parent();
+            CHECK(recorded && doc.commitAtomicBatch(), "Record position with neighboring steps");
+        }
+        doc.selectSingle(a);
+        if (redo) CHECK(doc.undo(), "Prepare position Redo");
+        doc.selectSingle(a);
+        const auto image = doc.snapshotEntity(owner);
+        doc.destroyEntity(owner);
+        const auto status = [&] {
+            return std::tuple{doc.undoDepth(), doc.redoDepth(), doc.historyReplayRevision(), doc.structureRevision(),
+                doc.transformRevision(), doc.historyBytes(), doc.guids(), doc.selectedEntity(),
+                doc.parentSlots(), doc.localFrames(), doc.worldFrames()};
+        };
+        const auto before = status();
+        const auto replay = [&] { return redo ? doc.redo() : doc.undo(); };
+        CHECK(!replay() && !replay() && before == status(), "A missing position owner stops every write before transfer");
+        owner = doc.restoreEntitySnapshot(image);
+        CHECK(doc.isAlive(owner) && replay(), "A repaired position owner accepts the same entry");
+        CHECK(doc.snapshotEntity(owner).local.packedMm()[9] == (redo ? 42.25 : 0.) &&
+              doc.parentOf(a) == (redo && (mode == "first" || mode == "last") ? b : EntityId::invalid()),
+              "Repair restores the expected position and link");
+    }
+    {
+        SceneStore doc;
+        const auto p = doc.createGroup({}, "P"), o = doc.createGroup(p, "Owner"), c = doc.createGroup(o, "Child");
+        const std::array ids{p, o, c};
+        doc.clearHistory();
+        CHECK(doc.setObjectPositionMm(o, 0, 42.25, false, true), "Move a group with a child");
+        const auto bytes = doc.historyBytes();
+        doc.selectSingle(c);
+        for (int i = 0; i < 4; ++i) {
+            std::array<SceneFrame, 3> frames, pivots;
+            for (int k = 0; k < 3; ++k) {
+                auto image = doc.snapshotEntity(ids[k]);
+                auto frame = image.local.packedMm(), pivot = image.pivot.packedMm();
+                frame[3] = 0x1p-42 + i + k;
+                frame[8] = 1.25 + i + k;
+                pivot[11] = -8.25 - i - k;
+                if (k != 1) frame[9] = 7. + i + k;
+                doc.setLocalTransform(ids[k], image.local.updatedMm(frame));
+                doc.setLocalPivot(ids[k], image.pivot.updatedMm(pivot));
+                if (k == 1) frame[9] = i % 2 ? 42.25 : 0.;
+                frames[k] = image.local.updatedMm(frame);
+                pivots[k] = image.pivot.updatedMm(pivot);
+            }
+            CHECK((i % 2 ? doc.redo() : doc.undo()) && doc.historyBytes() == bytes && doc.selectedEntity() == c,
+                  "Exchange only the position and keep the live selection");
+            for (int k = 0; k < 3; ++k) {
+                const auto image = doc.snapshotEntity(ids[k]);
+                CHECK(image.local.packedMm() == frames[k].packedMm() && image.pivot.packedMm() == pivots[k].packedMm(),
+                      "Keep live basis, pivot, parent and child frames on position exchange");
+            }
+        }
+    }
     // A live destination alone is insufficient. An out-of-band reparent
     // must not be overwritten even if both old endpoints still exist.
     for (bool redo : {false, true}) for (bool wrap : {false, true}) {

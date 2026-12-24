@@ -12,6 +12,7 @@ import {gunzipSync} from 'node:zlib';
 import {launch, ready} from '../tools/browser.mjs';
 import {connectNativeBridge, option, repoRoot} from './native-test-harness.mjs';
 import {explicitUngroup} from './ungroup-replay.mjs';
+import {historyBoundary} from './document-hierarchy.mjs';
 import {compareGeneratorCages} from './generator-cage-parity.mjs';
 
 const executable = resolve(repoRoot, option('binary','Frame.exe'));
@@ -1027,6 +1028,47 @@ async function checkStaleCore(session) {
   } finally {await context.close();}
 }
 
+async function mixedRetirement(page){
+  for(const pressure of ['metadata','ui','geometry']){
+    const result=await page.evaluate(async pressure=>{
+      const call=(n,a={})=>frameAI.call(n,a), history=action=>call('edit.history',{action});
+      await call('scene.new');
+      const {hash}=await call('mesh.create',{vertices:[0,0,0,2,0,0,0,2,0],indices:[0,1,2]});
+      const other=(await call('scene.create',{type:'group',name:'Other'})).hash;
+      await history('clear');
+      const pose=value=>({name:'transform.set',args:{ids:[other],coordinates:'world',channel:'position',axis:0,value}});
+      const group={name:'scene.create',args:{type:'group',name:'New'}};
+      const mesh=args=>({name:'mesh.edit',args:{id:hash,op:'addPoint',...args}});
+      const state=async()=>{
+        const s=await history('status'),{objects}=await call('scene.inspect');
+        return [s.undoDepth,s.redoDepth,objects.length,objects.find(n=>n.hash===hash)?.mesh?.vertices,
+          objects.find(n=>n.hash===other)?.worldMatrix[12]];
+      };
+      const batch=await call('api.batch',{atomic:true,commands:[mesh({edge:'0:1',t:.19}),group,pose(42.25)]});
+      if(!batch.ok)throw Error(JSON.stringify(batch));
+      const start=await state();
+      const cmd=pressure==='ui'?group:pressure==='metadata'?pose(9):mesh({face:0,barycentric:[.2,.3,.5]});
+      await call(cmd.name,cmd.args);
+      if(pressure==='metadata')await call(cmd.name,pose(10).args);
+      const full=await state();
+      if(pressure==='metadata')await history('undo');
+      await history('undo');
+      const recent=await state();
+      const changed=(await history('undo')).changed;
+      const last=await state();
+      return {pressure,start,full,recent,changed,last};
+    },pressure);
+    const {start,full,recent,changed,last}=result;
+    assert.deepEqual(start,[1,0,3,4,42.25]);
+    assert.deepEqual(full,pressure==='metadata'?[2,0,3,4,10]:
+      pressure==='ui'?[1,0,4,4,42.25]:[1,0,3,5,42.25]);
+    assert.deepEqual(recent,[0,full[0],3,4,42.25]);
+    assert.equal(changed,false);
+    assert.deepEqual(last,recent);
+    console.log('PASS mixed retirement',pressure);
+  }
+}
+
 async function atomicInterruptions(session) {
   const context=await session.browser.newContext({serviceWorkers:'block',deviceScaleFactor:1});
   try {
@@ -1077,6 +1119,14 @@ async function atomicInterruptions(session) {
       else assert.match(check.result.results.at(-1).error.message,fault==='allocation'?/allocation fixture/:/budget/i);
       console.log('PASS atomic interruption',fault);
     }
+    await historyBoundary(page);
+    // A mesh edit and a group creation each use one UI slot. Test
+    // eviction from either side once the mixed entry has been admitted.
+    const two=await context.newPage();
+    await two.route('**/index.html',route=>route.fulfill({contentType:'text/html',body:source.replace('steps: 1','steps: 2')}));
+    await two.goto(session.url+'/index.html');
+    await ready(two);
+    await mixedRetirement(two);
   } finally { await context.close(); }
 }
 

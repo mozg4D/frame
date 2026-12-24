@@ -4,12 +4,12 @@
 #include <emscripten/emscripten.h>
 namespace frame::trace {
 inline unsigned entries = 0;
-inline unsigned gestures[44] = {};
+inline unsigned gestures[48] = {};
 inline void gesture(unsigned kind) { ++gestures[kind]; }
 inline void enter() { ++entries; }
 #ifdef FRAME_PROBE_EXPORTS
 extern "C" EMSCRIPTEN_KEEPALIVE unsigned frame_test_gesture_count(unsigned kind) {
-    return kind < 44 ? gestures[kind] : 0;
+    return kind < 48 ? gestures[kind] : 0;
 }
 extern "C" EMSCRIPTEN_KEEPALIVE unsigned frame_test_ungroup_entries() { return entries; }
 #endif
@@ -58,8 +58,14 @@ inline thread_local unsigned operation = 0;
 inline void onPosition() {
     gesture(6);
     if (operation == 7) gesture(9);
+    if (operation == 2) gesture(44);
 }
-inline void onWrite(bool inverse) { gesture(inverse ? 8 : 7); }
+inline void onWrite(bool inverse) {
+    gesture(inverse ? 8 : 7);
+    if (operation == 2) gesture(45);
+    else if (operation == 8) gesture(46);
+    else if (operation != 7) gesture(47);
+}
 inline void onParent() { if (operation == 5) gesture(4); }
 inline void onGroupPayload(unsigned mode) {
     const bool owned = operation == 2 || (mode == 0 ? operation == 3 || operation == 4 :

@@ -198,8 +198,9 @@ def public_rows(scan, sources, registry):
         locate(sources, 'editor/frame_ai_editing.cpp', 'scene.setObjectPositionMm(') +
         locate(sources, 'ui/editor_ui_fields.cpp', 'scene.setObjectPositionMm(') +
         locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_position_v1(', 'frame_wasm_replay_position_v1(') +
-        locate(sources, WEB, 'function applyObjectPosition(', 'FrameWasmCore.replayPosition('),
-        'Set one pivot coordinate in mm, keep unedited axes and replay exact local translations by stable owner. Preserve live selection.',
+        locate(sources, WEB, 'function applyObjectPosition(', 'function admitPosition(', 'function prepareHistoryReplay(',
+               'function restorePosition(', 'FrameWasmCore.replayPosition('),
+        'Set one pivot coordinate in mm. Check the projected owner before transfer and replay exact local translations on the live basis. Preserve live selection.',
         'U2.2', 'shared')
     add('scene.update', 'portable parent assignment', locate(sources, 'editor/ungroup.cpp', 'ParentResult changeParent(') +
         locate(sources, 'scene/scene_hierarchy.cpp', 'editor::changeParent(') +

@@ -4,7 +4,8 @@ import assert from 'node:assert/strict';
 import {documentHierarchy,parentAssignment,absolutePosition,objectSelection,groupInspection,groupReplies,hierarchyReplay,
   historyFifo,hierarchyPrecision,historyReplies,positionRedo,emptySelectionScope,parentReplayAdmission,
   parentHistoryBytes,parentTransaction,selectionAdmission,lifetimeAdmission,groupLifetime,groupHistoryBytes,
-  nestedCreation,groupCreationScope,groupBranchScope,groupAnchorReplay,groupPayloadReplay,groupKindConflict} from './document-hierarchy.mjs';
+  nestedCreation,groupCreationScope,groupBranchScope,groupAnchorReplay,groupPayloadReplay,groupKindConflict,
+  transientPosition,positionAdmission,positionLiveReplay,historyBoundary} from './document-hierarchy.mjs';
 import {launch,ready} from '../tools/browser.mjs';
 import {connectNativeBridge,repoRoot,option} from './native-test-harness.mjs';
 import {resolve} from 'node:path';
@@ -319,6 +320,12 @@ try {
   const staleGroups=await lifetimeAdmission(page);
   const lifetimeStates=await groupLifetime('PWA',web,rawWeb);
   assert.equal(await groupLifetime('EXE',desktop.call,rawDesktop),lifetimeStates);
+  const transientStates=await transientPosition('PWA',web,rawWeb);
+  assert.equal(await transientPosition('EXE',desktop.call,rawDesktop),transientStates);
+  const missingPositions=await positionAdmission(page),livePositions=await positionLiveReplay(page);
+  assert.deepEqual(missingPositions,{blocked:16,repaired:8});
+  assert.equal(livePositions.states,8);
+  const retirement=await historyBoundary(page);
   const creationScope=await groupCreationScope(page);
   const branchScope=await groupBranchScope(page);
   const anchorStates=await groupAnchorReplay(page);
@@ -364,7 +371,7 @@ try {
   await mkdir(dir,{recursive:true});
   const exe=createHash('sha256').update(await readFile(executable)).digest('hex');
   await writeFile(resolve(dir,'command-contract.json'),JSON.stringify({coreSourceId,exe,adapter,dx12,
-    propertyStates,kindConflicts,
+    propertyStates,kindConflicts,transientStates,missingPositions,livePositions,retirement,
     descriptors,documentStates,parentStates,parentBytes,staleParents,staleSelections,staleGroups,lifetimeStates,groupBytes,creationScope,branchScope,anchorStates,nestedStates,atomicParents,positionStates,selectionStates,inspectionStates,groupReplyStates,replayStates,replyStates,precisionStates,positionRedoStates,scopeStates,fifo,browserMenu:true,gesture:true,browser,native},null,2)+'\n');
   console.log('PASS command contract',coreSourceId);
 } finally {
