@@ -265,7 +265,7 @@ Commit the candidate first. The harness rejects local changes to the
 measured release files and a different live core source ID. Run the separate
 release and trace checks above before accepting a comparison.
 
-The harness runs original `f0c7990`, accepted `e391e00` and the current
+The harness runs original `f0c7990`, accepted `b0dea80` and the current
 pair, then reverses the order. Byte-identical accepted and current packages
 share a run. Each launch uses a fresh browser profile and isolated server
 or a fresh `--ai-pipe` process. Startup ends at browser readiness or the
@@ -362,15 +362,28 @@ Set A and B to 0.25 and 42.25 mm under P while P is at zero. Repeat with
 P at 2^54 mm. Wrap the two rows, then in a separate scene assign A under
 B and ungroup B. After each operation, Undo and Redo, compare every
 local and world matrix, row, ID and focus. Bring the distant P back to
-zero and cross both edits again. Check -42 mm exactly. At 0.25 mm allow
-only four times Number.EPSILON times 42.25 mm on A's X axis for the
-desktop conversion from metres. In five more states wrap A at 1 mm and
-B at 1 + 2^-42 mm. The new local X of A is -2^-42 mm. Require this exact
-offset on the web and allow the same four-epsilon bound at the scale of B
-on the desktop. Require exact world positions on both hosts through
+zero and cross both edits again. Check -42 mm and 0.25 mm exactly. In
+five more states wrap A at 1 mm and B at 1 + 2^-42 mm. Require the exact
+-2^-42 mm local X of A and both world positions on both hosts through
 Undo, Redo and ungroup. The CPU and WASM tests also reject
 invalid spans, singular inverses and nonfinite results before publication.
 A rejected desktop command must retain a pending Redo.
+
+Run `positionRedo` on both APIs and both Hub targets. Its 227 states cover
+assignment or wrapping followed by promotion at (0.25, 42.25), (-13.5, 42.25)
+and (-2.39, -0.43) mm. Move A to 12, undo and skip the next input, repeat
+it or add 2^-42. The first two keep Redo and the last clears it. On a
+single A, change -1.9600000000000002 to -1.9600000000000004 and reverse
+the inputs. These coordinates collapse to one metre double. Each change
+must block Redo. Check the reply, row order, focus, both depths and both
+matrices. A final depth alone cannot distinguish these cases.
+
+Run the native CPU `PortableUngroup` suite to vary common parent rotation,
+shear, distance and independent Y translations for 288 combinations.
+It also saves and reopens an affine with a nonzero pivot, adjacent X and Y
+and a child with only a 2^-42 mm offset. `SoaScene500k` checks the packed
+frames through sparse evaluation, GPU instance preparation and compact
+delete history.
 
 Run `hierarchyReplay` for creation, group, ungroup, direct parent change and
 a position control. Change selection before Undo and again before Redo.
@@ -407,6 +420,12 @@ selection, revisions and leases. Restore B by GUID and repeat the same
 request. Also check an ID created and consumed within a single batch, a
 missing row key, a missing selection and a cycle through a live parent.
 
+Run `emptySelectionScope` after the history checks on each host. Compare a
+new document and an explicit empty object selection. Both must return
+`objects` for inspection and empty history. Select vertex 0 of a quad and
+check `components` on both routes and weights [1, 0, 0, 0]. The public
+mesh component arrays still differ between hosts.
+
 Run `historyReplies` in the command and Hub tests below. A successful Undo
 or Redo returns selection fields with `changed:true`. An empty stack returns
 the current selection with `changed:false`. Read both depths with `status`
@@ -427,7 +446,10 @@ The input test uses a fresh hardware browser at DPR 1 and Playwright keyboard
 and pointer events. The Hub test repeats the same 32 input states in the
 browser and a private Windows editor alongside the 31 hierarchy, 12 parent
 assignment, 19 absolute position, 12 selection, 10 group inspection, 50
-history and 31 placement precision states. Type
+history, 31 placement precision and 227 position Redo states. A further
+20 states use the numeric field and keyboard Undo and Redo to repeat
+0.25 and -2.39 mm after promotion and edit adjacent inputs in both directions.
+The isolated Windows driver dispatches Win32 messages at 96 DPI. Type
 X = 42.25 mm for B. Select Gap before Undo, type 99 for Gap, press Escape
 and redo the B edit without selecting B again. Ctrl-click B to add it
 ahead of Gap, then remove each row. Reverse the click order, select a

@@ -89,7 +89,8 @@ def key(vk, mod=0):
         dispatch(0x101, vk, 0xc0000001)
     finally:
         if mod:
-            setkeys((c.c_ubyte * 256)())
+            check(setkeys((c.c_ubyte * 256)()))
+            dispatch(0x101, mod, 0xc0000001)  # Release the latched modifier before text input.
             attach(thread, tid, False)
 
 
@@ -114,7 +115,8 @@ def act(what, *args):
     elif what == 'release':
         dispatch(0x202, 0, point(*args))
     elif what in ('number', 'cancel-number'):
-        for ch in ('99' if what == 'cancel-number' else '42.25'):
+        key(ord('A'), 17)  # Replace the field contents, even when the caret starts at the end.
+        for ch in ('99' if what == 'cancel-number' else args[0]):
             dispatch(0x102, ord(ch), 1)
         time.sleep(.16)
         key(27 if what == 'cancel-number' else 13)

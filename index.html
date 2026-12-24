@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-AUylW0cpLr14bxM407ewXu0HbhZLoP8MFfAHGRSHTIw=">
-<meta name="frame-version" content="2026 24 dec 12:07">
+<meta name="frame-wasm" content="sha256-XP1J8KxEOrgUTZOvcgqwxegKEBixi5ysF/aauJgRzlY=">
+<meta name="frame-version" content="2026 24 dec 13:16">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -65250,7 +65250,7 @@ state.pending = false; }
         installNativeRecords([]);
         metaUndo = [];
         metaRedo = [];
-        selectionScope = 'components';
+        selectionScope = elementMode === 'object' ? 'objects' : 'components';
         objectSelection = [];
         selectedMesh = null;
         selectedMeshes = [];

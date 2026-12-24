@@ -1226,8 +1226,8 @@ private:
     // Numeric text editing state (separates displayed rounding from authored value; dirty flag prevents writeback on bare focus!)
     struct ScrubRootSnap {
         EntityId id = EntityId::invalid();
-        Mat4d    beforeLocal = Mat4d::identity();
-        Mat4d    beforePivot = Mat4d::identity();
+        SceneFrame beforeLocal{};
+        SceneFrame beforePivot{};
     };
     u32                         editFieldId_             = kNumNone;
     std::string                 editBuffer_;
@@ -1255,8 +1255,8 @@ private:
     f64                         scrubStartValue_         = 0.0;
     f64                         scrubLastValue_          = 0.0;
     EntityId                    scrubEntity_             = EntityId::invalid();
-    Mat4d                       scrubBeforeLocal_        = Mat4d::identity();
-    Mat4d                       scrubBeforePivot_        = Mat4d::identity();
+    SceneFrame scrubBeforeLocal_{};
+    SceneFrame scrubBeforePivot_{};
     std::vector<ScrubRootSnap>  scrubBeforeRoots_;
     std::vector<AttrEntitySnap> scrubBeforeAttr_;
     bool                        scrubAffectsPivot_       = false;

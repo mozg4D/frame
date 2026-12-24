@@ -148,19 +148,13 @@ RestoreAuthoring captureUnkeyedAuthoring(SceneStore& scene, Guid128 target,
     if (bit <= 8u) {
         const EntityId id = scene.findByGuid(target);
         if (!id.isValid() || !scene.isAlive(id)) return {};
-        const Mat4d before = scene.localTransforms()[scene.toDense(id)];
+        const auto before = scene.localFrames()[scene.toDense(id)];
         return [&scene, target, bit, before]() {
             const EntityId currentId = scene.findByGuid(target);
             if (!currentId.isValid() || !scene.isAlive(currentId)) return;
-            Mat4d next = scene.localTransforms()[scene.toDense(currentId)];
-            if (bit < 3u) next.m[12u + bit] = before.m[12u + bit];
-            else {
-                // Restore the exact authored stretch as well as rotation. Other
-                // surviving PSR tracks are sampled at the current playhead below.
-                for (u32 column = 0; column < 3; ++column)
-                    for (u32 row = 0; row < 3; ++row) next.m[column * 4 + row] = before.m[column * 4 + row];
-            }
-            scene.setLocalTransform(currentId, next);
+            const auto& current = scene.localFrames()[scene.toDense(currentId)];
+            // Restore the exact stretch and rotation together, or one translation.
+            scene.setLocalTransform(currentId, current.withComponents(before, 1u << bit, bit >= 3u));
         };
     }
     if (channel >= AnimChannelKind::MatHue && channel <= AnimChannelKind::MatOpac) {
@@ -932,7 +926,8 @@ bool AnimationSystem::evaluateIntoScene(SceneStore& scene, f64 frame) {
     for (const auto& [raw, pe] : psrByEntityRaw) {
         const EntityId eid{raw};
         if (!scene.isAlive(eid)) continue;
-        scene.setLocalTransform(eid, applyPsrValues(scene.localTransforms()[scene.toDense(eid)], pe));
+        const auto& local = scene.localFrames()[scene.toDense(eid)];
+        scene.setLocalTransform(eid, local.withComponents(applyPsrValues(local.metres(), pe), pe.mask, (pe.mask & 0x1f8u) != 0));
         anyMutated = true;
     }
 

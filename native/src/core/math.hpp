@@ -182,23 +182,31 @@ struct Mat4d {
         return out;
     }
 
-    // Fast affine multiplication assuming bottom row [0,0,0,1]
+    // Same column order as the editor and the binary HASH matrix.
+    std::array<f64, 12> packedAffine() const {
+        return {m[0],m[1],m[2], m[4],m[5],m[6], m[8],m[9],m[10], m[12],m[13],m[14]};
+    }
+    static Mat4d unpackAffine(const f64* p) {
+        return {{p[0],p[1],p[2],0, p[3],p[4],p[5],0, p[6],p[7],p[8],0, p[9],p[10],p[11],1}};
+    }
+
+    // Packed 3x4 and full 4x4 affines share the same operation order.
+    // The result must not alias either input. The bottom row is implicit.
+    template<unsigned Stride>
+    static void mulAffineColumns(const f64* a, const f64* b, f64* out) {
+        static_assert(Stride == 3 || Stride == 4);
+        for (unsigned c = 0; c < 3; ++c) {
+            const unsigned i = c * Stride;
+            for (unsigned j = 0; j < 3; ++j)
+                out[i+j] = a[j]*b[i] + a[Stride+j]*b[i+1] + a[2*Stride+j]*b[i+2];
+        }
+        constexpr unsigned t = 3 * Stride;
+        for (unsigned j = 0; j < 3; ++j)
+            out[t+j] = a[j]*b[t] + a[Stride+j]*b[t+1] + a[2*Stride+j]*b[t+2] + a[t+j];
+    }
     static Mat4d mulAffine(const Mat4d& a, const Mat4d& b) {
         Mat4d out;
-        for (int c = 0; c < 3; ++c) {
-            const f64 b0 = b.m[c * 4 + 0];
-            const f64 b1 = b.m[c * 4 + 1];
-            const f64 b2 = b.m[c * 4 + 2];
-            out.m[c * 4 + 0] = a.m[0] * b0 + a.m[4] * b1 + a.m[8]  * b2;
-            out.m[c * 4 + 1] = a.m[1] * b0 + a.m[5] * b1 + a.m[9]  * b2;
-            out.m[c * 4 + 2] = a.m[2] * b0 + a.m[6] * b1 + a.m[10] * b2;
-            out.m[c * 4 + 3] = 0.0;
-        }
-        const f64 tx = b.m[12], ty = b.m[13], tz = b.m[14];
-        out.m[12] = a.m[0] * tx + a.m[4] * ty + a.m[8]  * tz + a.m[12];
-        out.m[13] = a.m[1] * tx + a.m[5] * ty + a.m[9]  * tz + a.m[13];
-        out.m[14] = a.m[2] * tx + a.m[6] * ty + a.m[10] * tz + a.m[14];
-        out.m[15] = 1.0;
+        mulAffineColumns<4>(a.m, b.m, out.m);
         return out;
     }
 

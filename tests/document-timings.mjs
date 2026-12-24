@@ -139,7 +139,7 @@ async function replayHistory(call,verify){
 
 // Measure a wrap and its inverse under a large translation. Retain the
 // previous builds' rounded coordinates in the report for comparison.
-async function replayPrecision(call,verify,metres){
+async function replayPrecision(call,verify){
   await call('scene.new');
   const create=async(name,parent)=>(await call('scene.create',{type:'group',name,...parent&&{parent}})).hash;
   const p=await create('P'),a=await create('A',p),b=await create('B',p);
@@ -173,8 +173,7 @@ async function replayPrecision(call,verify,metres){
   if(verify){
     assert.equal(fixture.anchor,42.25);
     assert.deepEqual(fixture.adopted,[-42,0]);
-    if(metres)assert.ok(Math.abs(fixture.promoted[0]-.25)<=4*Number.EPSILON*42.25);
-    else assert.equal(fixture.promoted[0],.25);
+    assert.equal(fixture.promoted[0],.25);
     assert.equal(fixture.promoted[1],42.25);
   }
   return {durations,sizes,fixture};
@@ -184,7 +183,7 @@ async function measure(build,backend,counters) {
   const host=await (backend==='web'?webHost:desktopHost)(build.dir);
   try {
     assert.equal((await host.call('diagnostics.frame')).coreSourceId,build.coreSourceId);
-    const run=precision?()=>replayPrecision(host.call,build.label==='current',backend==='desktop'):
+    const run=precision?()=>replayPrecision(host.call,build.label==='current'):
       history?()=>replayHistory(host.call,build.label==='current'):
       nested?await prepareNested(host.call,backend==='web'||build.label!=='original'):()=>replay(host.call);
     const {fixture,durations:coldMs}=await run();

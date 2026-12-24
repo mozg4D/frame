@@ -1494,8 +1494,8 @@ bool TransformGizmo::beginDrag(SceneStore& scene,
         snap.id          = id;
         snap.guid        = scene.guids()[s];
         snap.beforeWorld = scene.worldTransforms()[s];
-        snap.beforeLocal = scene.localTransforms()[s];
-        snap.beforePivot = scene.localPivots()[s];
+        snap.beforeLocal = scene.localFrames()[s];
+        snap.beforePivot = scene.pivotFrames()[s];
         const u32 pSlot  = scene.parentSlots()[s];
         snap.parentWorldInv = (pSlot != kInvalidU32 && scene.kinds()[pSlot] != EntityKind::Cloner)
                                   ? Mat4d::inverseAffine(scene.worldTransforms()[pSlot])
@@ -1655,7 +1655,7 @@ void TransformGizmo::updateDrag(SceneStore& scene,
         if (!scene.isAlive(snap.id)) continue;
         if (dragPivotEdit_) {
             const Mat4d invBeforeWorld = Mat4d::inverseAffine(snap.beforeWorld);
-            const Mat4d pivotWorldNew  = Mat4d::mulAffine(effectiveDelta, Mat4d::mulAffine(snap.beforeWorld, snap.beforePivot));
+            const Mat4d pivotWorldNew  = Mat4d::mulAffine(effectiveDelta, Mat4d::mulAffine(snap.beforeWorld, snap.beforePivot.metres()));
             const Mat4d newLocalPivot  = Mat4d::mulAffine(invBeforeWorld, pivotWorldNew);
             scene.setLocalPivot(snap.id, newLocalPivot);
         } else {
@@ -1707,8 +1707,8 @@ void TransformGizmo::endDrag(SceneStore& scene) {
             for (auto& sn : duplicatedCreateSnaps_) {
                 EntityId eid = scene.findByGuid(sn.guid);
                 if (eid.isValid()) {
-                    sn.local = scene.localTransforms()[scene.toDense(eid)];
-                    sn.pivot = scene.localPivots()[scene.toDense(eid)];
+                    sn.local = scene.localFrames()[scene.toDense(eid)];
+                    sn.pivot = scene.pivotFrames()[scene.toDense(eid)];
                 }
                 hist.ops.push_back(HistoryEntityCreateOp{sn});
             }
@@ -1745,9 +1745,9 @@ void TransformGizmo::endDrag(SceneStore& scene) {
             item.id           = snap.id;
             item.guid         = snap.guid;
             item.beforeLocal  = snap.beforeLocal;
-            item.afterLocal   = scene.localTransforms()[slot];
+            item.afterLocal   = scene.localFrames()[slot];
             item.beforePivot  = snap.beforePivot;
-            item.afterPivot   = scene.localPivots()[slot];
+            item.afterPivot   = scene.pivotFrames()[slot];
             item.affectsPivot = dragPivotEdit_;
             entry.items.push_back(item);
         }

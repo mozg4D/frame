@@ -331,13 +331,6 @@ bool materialsMatchAppearance(const MaterialRecord& a, const MaterialRecord& b) 
     return true;
 }
 
-bool mat4EqualBitwise(const Mat4d& a, const Mat4d& b) {
-    for (int i = 0; i < 16; ++i) {
-        if (a.m[i] != b.m[i]) return false;
-    }
-    return true;
-}
-
 std::string remapGuidHexInText(std::string text,
                                const std::unordered_map<std::string, std::string>& hexMap) {
     if (hexMap.empty() || text.size() < 32u) return text;

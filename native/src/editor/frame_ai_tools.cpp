@@ -108,7 +108,8 @@ struct SceneInspection {
             const auto& world = scene.worldTransforms()[slot];
             if (row.kind == InspectionKind::Group) {
                 const auto p = world.translationVec();
-                row.min = {p.x * 1000.0, p.y * 1000.0, p.z * 1000.0};
+                const auto mm = scene.worldFrames()[slot].millimetres().translationVec();
+                row.min = {mm.x, mm.y, mm.z};
                 row.max[0] = camera.worldPerPixelAt(p, height) * 1000.0;
             } else if (parent != kInvalidU32) {
                 includeMesh(row, scene.meshIndices()[slot], world);
@@ -140,10 +141,10 @@ std::string describeEntity(const SceneStore& scene, const std::vector<CanonicalM
     const std::string hashHex = scene.guids()[sl].toHex();
     const u32 pSlot = scene.parentSlots()[sl];
     const u32 mi = scene.meshIndices()[sl];
-    const Mat4d& localM = scene.localTransforms()[sl];
-    const Mat4d& pivotM = scene.localPivots()[sl];
-    const Mat4d& worldM = scene.worldTransforms()[sl];
-    const Vec3d wp = worldM.translationVec();
+    const auto localM = scene.localFrames()[sl].millimetres();
+    const auto pivotM = scene.pivotFrames()[sl].millimetres();
+    const auto worldMm = scene.worldFrames()[sl].millimetres();
+    const Vec3d wp = worldMm.translationVec();
     const bool editable = (k == EntityKind::Mesh || k == EntityKind::Spline);
 
     auto cleanZero = [](f64 v) -> f64 { return (v == 0.0) ? 0.0 : v; };
@@ -156,7 +157,6 @@ std::string describeEntity(const SceneStore& scene, const std::vector<CanonicalM
             for (int row = 0; row < rows; ++row) {
                 if (column || row) os.put(',');
                 f64 v = m.m[column * 4 + row];
-                if (column == 3 && row < 3) v *= 1000.0;
                 if (v == 0.0) os.put('0');
                 else if (v == 1.0) os.put('1');
                 else os << v;
@@ -179,7 +179,7 @@ std::string describeEntity(const SceneStore& scene, const std::vector<CanonicalM
         << ",\"enabled\":" << ((scene.flags()[sl] & kEntityEnabled) ? "true" : "false")
         << ",\"selected\":" << ((scene.flags()[sl] & kEntitySelected) ? "true" : "false")
         << ",\"editable\":" << (editable ? "true" : "false")
-        << ",\"pos\":[" << cleanZero(wp.x * 1000.0) << "," << cleanZero(wp.y * 1000.0) << "," << cleanZero(wp.z * 1000.0) << "]";
+        << ",\"pos\":[" << cleanZero(wp.x) << "," << cleanZero(wp.y) << "," << cleanZero(wp.z) << "]";
 
     oss.precision(12);
     // Direct generator sources (hashes of direct input children)
@@ -447,7 +447,7 @@ std::string describeEntity(const SceneStore& scene, const std::vector<CanonicalM
     oss.precision(std::numeric_limits<f64>::max_digits10);
     oss << ",\"matrix\":"; emitFrame(oss, localM, 3);
     oss << ",\"pivot\":";  emitFrame(oss, pivotM, 3);
-    oss << ",\"worldMatrix\":"; emitFrame(oss, worldM, 4);
+    oss << ",\"worldMatrix\":"; emitFrame(oss, worldMm, 4);
 
     // Group helpers retain the exact world origin, even far from zero.
     if (group) {
@@ -461,11 +461,12 @@ std::string describeEntity(const SceneStore& scene, const std::vector<CanonicalM
         oss << ",\"max\":";
         point(hi);
         oss << ",\"center\":";
-        if (!group->geometry) point({wp.x * 1000.0, wp.y * 1000.0, wp.z * 1000.0});
+        if (!group->geometry) point({wp.x, wp.y, wp.z});
         else point({lo[0] * .5 + hi[0] * .5, lo[1] * .5 + hi[1] * .5, lo[2] * .5 + hi[2] * .5});
         oss << '}';
     } else {
         oss.precision(12);
+        const auto worldM = scene.worldTransforms()[sl];
         Vec3d bmin{ 1e30,  1e30,  1e30};
         Vec3d bmax{-1e30, -1e30, -1e30};
         bool hasBounds = false;
@@ -1522,7 +1523,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             const bool beforeEn  = (scene.flags()[sl] & kEntityEnabled) != 0u;
             const EntityId beforePar = scene.parentOf(id);
             const Guid128 beforeParG = beforePar.isValid() ? scene.guids()[scene.toDense(beforePar)] : Guid128{};
-            const Mat4d beforeLocal = scene.localTransforms()[sl];
+            const auto beforeLocal = scene.localFrames()[sl];
 
             // Capture full pre-edit parametric state for exact single-Undo restoration (BUG-P028)!
             struct ParamStateBag {
@@ -1753,7 +1754,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
 
             HistoryEntry he{};
             he.label = "Update Entity";
-            const Mat4d afterLocal = scene.localTransforms()[scene.toDense(id)];
+            const auto afterLocal = scene.localFrames()[scene.toDense(id)];
             if (afterPar != beforePar) {
                 const auto afterParG = afterPar.isValid() ? scene.guids()[scene.toDense(afterPar)] : Guid128{};
                 he.ops.push_back(HistoryReparentOp{g, beforeParG, afterParG, beforeLocal, afterLocal,
@@ -2207,7 +2208,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     d.kind        = EntityKind::Spline;
                     d.parent      = par;
                     d.local       = localM;
-                    d.pivot       = scene.localPivots()[baseSl];
+                    d.pivot       = scene.pivotFrames()[baseSl];
                     d.splineData  = std::move(merged);
                     d.localSphere = spline_edit::computeCageSphere(d.splineData.cage);
                     d.colorRgba8  = packRgba8(128, 128, 128, 255);
@@ -2333,8 +2334,8 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     origDesc.guid        = scene.guids()[slot];
                     origDesc.kind        = scene.kinds()[slot];
                     origDesc.parent      = scene.parentOf(id);
-                    origDesc.local       = scene.localTransforms()[slot];
-                    origDesc.pivot       = scene.localPivots()[slot];
+                    origDesc.local       = scene.localFrames()[slot];
+                    origDesc.pivot       = scene.pivotFrames()[slot];
                     origDesc.meshIndex   = mIdx;
                     origDesc.materialId  = scene.materialIds()[slot];
                     origDesc.localSphere = (*meshes)[mIdx].sphere;

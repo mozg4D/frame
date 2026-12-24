@@ -568,6 +568,47 @@ export async function hierarchyReplay(host,call,raw){
   return checks;
 }
 
+// New and explicit deselection have the same object scope. Check the real
+// mesh flags separately because the hosts expose different component lists.
+export async function emptySelectionScope(host,call){
+  let checks=0;
+  const check=(s,scope,mode,id)=>{
+    assert.deepEqual([s.scope,s.mode,s.count,s.primary,s.objects],
+      [scope,mode,id?1:0,id,id?[id]:[]],host+' selection '+checks);
+    if(!id)assert.deepEqual(s.components,[]);
+    ++checks;
+  };
+  const inspect=async(...args)=>check((await call('scene.inspect')).selection,...args);
+  const emptyHistory=async(action,...args)=>{
+    const reply=await call('edit.history',{action});
+    assert.equal(reply.changed,false);
+    check(reply,...args);
+  };
+  const empty=['objects','object',null];
+  await call('scene.new');
+  await inspect(...empty);
+  await emptyHistory('undo',...empty);
+  await emptyHistory('redo',...empty);
+  const {hash}=await call('mesh.create',{vertices:[-60,-40,0,60,-40,0,60,40,0,-60,40,0],indices:[0,1,2,0,2,3]});
+  await call('scene.select',{ids:[hash],mode:'vertex',components:[0]});
+  await inspect('components','vertex',hash);
+  await emptyHistory('redo','components','vertex',hash);
+  await call('selection.soft',{enabled:true,radius:10});
+  try{
+    const result=await call('diagnostics.softSelection',{id:hash,vertices:[0,1,2,3]});
+    assert.deepEqual(result.weights,[1,0,0,0],host+' vertex 0');
+  }finally{await call('selection.soft',{enabled:false});}
+  await call('scene.select',{ids:[hash],mode:'object'});
+  await inspect('objects','object',hash);
+  await call('scene.select',{ids:[],mode:'object'});
+  await inspect(...empty);
+  await emptyHistory('redo',...empty);
+  await call('scene.new');
+  await inspect(...empty);
+  console.log('PASS',host,checks,'object and vertex selection scopes, vertex 0 weights');
+  return checks;
+}
+
 // Require the real transport result. A success message, a missing inverse or
 // a no-op that moves the other stack are three different failures.
 export async function historyReplies(host,call,raw){
@@ -679,7 +720,7 @@ export async function historyFifo(page){
 
 // Compare world positions as well as authored locals. A rounded world frame
 // can hide a displaced child until the common parent returns to the origin.
-export async function hierarchyPrecision(host,call,metres=false){
+export async function hierarchyPrecision(host,call){
   let checks=0;
   for(const ungroup of [false,true])for(const far of [0,2**54]){
     const names=new Map(),x=42.25;
@@ -698,16 +739,6 @@ export async function hierarchyPrecision(host,call,metres=false){
         ?changed?[['A','P',.25,p+.25],root]:[b,['A','B',-42,p+.25],root]
         :changed?[['Group','P',x,p+x],['B','Group',0,p+x],['A','Group',-42,p+.25],root]
           :[b,['A','P',.25,p+.25],root];
-      const a=state.objects.find(o=>o.hash===hash('A'));
-      // The desktop composes metre translations before converting to mm.
-      // Bound only the cancellation residue at 0.25 mm by the local operands.
-      if(metres)for(const [matrix,index] of [[a.matrix,9],[a.worldMatrix,12]]){
-        const expected=rows.find(r=>r[0]==='A')[index===9?2:3];
-        if(expected!==.25)continue;
-        assert.ok(Math.abs(matrix[index]-expected)<=4*Number.EPSILON*x,
-          step+(index===9?' local':' world')+' X '+matrix[index]+' should be 0.25');
-        rows.find(r=>r[0]==='A')[index===9?2:3]=matrix[index];
-      }
       assertDocument(host,step,state,rows,[focus],hash);
       assert.equal(state.selection.primary,hash(focus),step+' primary');
       checks++;
@@ -754,8 +785,7 @@ export async function hierarchyPrecision(host,call,metres=false){
     const state=await call('scene.inspect');
     const a=state.objects.find(o=>o.hash===hash('A'));
     const local=wrapped?-offset:1;
-    if(metres&&wrapped)assert.ok(Math.abs(a.matrix[9]-local)<=4*Number.EPSILON*x,step+' local A');
-    else assert.equal(a.matrix[9],local,step+' local A');
+    assert.equal(a.matrix[9],local,step+' local A');
     const rows=wrapped?[['Group',null,x],['B','Group',0,x],['A','Group',a.matrix[9],1]]:
       [['B',null,x],['A',null,1]];
     assertDocument(host,step,state,rows,selected,hash);
@@ -773,5 +803,74 @@ export async function hierarchyPrecision(host,call,metres=false){
   await call('scene.ungroup',{});
   await tiny('promote small local',false,['B','A']);
   console.log('PASS',host,checks,'hierarchy precision states, local position and return to origin');
+  return checks;
+}
+
+// A false edit drops pending Redo, and a missed edit incorrectly preserves it.
+// Check both branches against the authored coordinates at every transition.
+export async function positionRedo(host,call){
+  const first=-1.9600000000000002,second=-1.9600000000000004,tiny=2**-42;
+  const bits=x=>new BigUint64Array(new Float64Array([x]).buffer)[0];
+  assert.equal(bits(first)+1n,bits(second));
+  assert.equal(first/1000,second/1000);
+  assert.equal(-2.39-(-.43),first);
+  let checks=0;
+  async function run(x,next,route,y){
+    const label=[host,route,x,next??'skip'].join(' ');
+    const ids=new Map(),hash=n=>n==null?null:ids.get(n);
+    const create=async name=>ids.set(name,(await call('scene.create',{type:'group',name})).hash);
+    const set=async(name,value)=>{
+      const result=await call('transform.set',{ids:[hash(name)],coordinates:'world',channel:'position',axis:0,value});
+      assert.deepEqual(result.position,[value,0,0],label+' position reply');
+    };
+    const history=action=>call('edit.history',{action});
+    const check=async(step,rows,selected,undo,redo=0)=>{
+      const state=await call('scene.inspect'),status=await history('status');
+      assertDocument(label,step,state,rows,selected,hash);
+      assert.equal(state.selection.primary,hash(selected[0]),label+' '+step+' focus');
+      assert.deepEqual([status.undoDepth,status.redoDepth],[undo,redo],label+' '+step);
+      checks++;
+    };
+    await call('scene.new');
+    await check('empty',[],[],0);
+    await create('A');
+    await check('create A',[['A']],['A'],1);
+    const wrap=route==='wrap',single=route==='single',depth=single?2:6;
+    const a=value=>['A',null,value],b=['B',null,y];
+    const roots=value=>wrap?[b,a(value)]:[a(value)];
+    if(!single){
+      await create('B');
+      await check('create B',[['B'],['A']],['B'],2);
+    }
+    await set('A',x);
+    await check('place A',single?[a(x)]:[['B'],a(x)],['A'],single?2:3);
+    if(!single){
+      await set('B',y);
+      await check('place B',[b,a(x)],['B'],4);
+      const parent=wrap?'Group':'B';
+      if(wrap)ids.set(parent,(await call('scene.group',{ids:[hash('A'),hash('B')]})).hash);
+      else await call('scene.update',{id:hash('A'),parent:hash('B')});
+      const rows=wrap?[[parent,null,y],['B',parent,0,y]]:[b];
+      await check('adopt',[...rows,['A',parent,x-y,x]],[parent],5);
+      await call('scene.ungroup',{ids:[hash(parent)]});
+      await check('promote',roots(x),wrap?['B','A']:['A'],6);
+    }
+    await set('A',12);
+    await check('move',roots(12),['A'],depth+1);
+    assert.equal((await history('undo')).changed,true,label);
+    await check('Undo',roots(x),['A'],depth,1);
+    const retain=next==null||next===x;
+    if(next!=null){
+      await set('A',next);
+      await check('re-enter',roots(next),['A'],depth+Number(!retain),Number(retain));
+    }
+    assert.equal((await history('redo')).changed,retain,label+' Redo');
+    await check('Redo',roots(retain?12:next),['A'],depth+1);
+  }
+  for(const [x,y] of [[.25,42.25],[-13.5,42.25],[-2.39,-.43]])
+    for(const route of ['assign','wrap'])for(const next of [null,x,x+tiny])await run(x,next,route,y);
+  for(const [x,next] of [[first,first],[second,second],[first,second],[second,first],[first,first+tiny]])
+    await run(x,next,'single');
+  console.log('PASS',host,checks,'exact position and Redo states after assignment, wrap and adjacent inputs');
   return checks;
 }

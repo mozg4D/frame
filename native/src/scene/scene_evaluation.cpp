@@ -96,7 +96,26 @@ u32 SceneStore::evaluateHierarchy(JobSystem& jobs) {
         return 0;
     }
 
-    const bool doFull = allTransformsDirty_ || dirtyTransformList_.size() > (n / 8u);
+    bool doFull = allTransformsDirty_ || dirtyTransformList_.size() > (n / 8u);
+    if (!doFull) {
+        // Mark the affected descendant closure once. Direct Cloner inputs do not
+        // inherit its transform, but independently dirty inputs remain roots.
+        ensureChildIndex();
+        for (u32 slot : dirtyTransformList_) dirtyTransform_[slot] = 2;
+        for (size_t i = 0; i < dirtyTransformList_.size() && dirtyTransformList_.size() < n; ++i) {
+            const u32 slot = dirtyTransformList_[i];
+            if (kinds_[slot] == EntityKind::Cloner) continue;
+            for (u32 child : childSlotsOf(slot)) {
+                if (dirtyTransform_[child] != 2) {
+                    dirtyTransform_[child] = 2;
+                    dirtyTransformList_.push_back(child);
+                }
+            }
+        }
+        // A few edited roots can cover every slot. Reuse the parallel
+        // depth order and dense upload only when the closure is complete.
+        doFull = dirtyTransformList_.size() == n;
+    }
     u32 updatedCount = 0;
 
     const size_t numLevels = levelOffsets_.size() > 1 ? levelOffsets_.size() - 1 : 0;
@@ -122,7 +141,7 @@ u32 SceneStore::evaluateHierarchy(JobSystem& jobs) {
                         const u32 parent = parentSlots_[slot];
                         worldTransforms_[slot] = (kinds_[parent] == EntityKind::Cloner)
                                                      ? localTransforms_[slot]
-                                                     : Mat4d::mulAffine(worldTransforms_[parent], localTransforms_[slot]);
+                                                     : SceneFrame::compose(worldTransforms_[parent], localTransforms_[slot]);
                         dirtyTransform_[slot] = 0;
                     }
                 });
@@ -133,20 +152,6 @@ u32 SceneStore::evaluateHierarchy(JobSystem& jobs) {
         dirtyTransformList_.clear();
         fullGpuUploadPending_ = true;
     } else {
-        // Mark the affected descendant closure once. Direct Cloner inputs do not
-        // inherit its transform, but independently dirty inputs remain roots.
-        ensureChildIndex();
-        for (u32 slot : dirtyTransformList_) dirtyTransform_[slot] = 2;
-        for (size_t i = 0; i < dirtyTransformList_.size(); ++i) {
-            const u32 slot = dirtyTransformList_[i];
-            if (kinds_[slot] == EntityKind::Cloner) continue;
-            for (u32 child : childSlotsOf(slot)) {
-                if (dirtyTransform_[child] != 2) {
-                    dirtyTransform_[child] = 2;
-                    dirtyTransformList_.push_back(child);
-                }
-            }
-        }
         // Seed only roots of that closure, then traverse parent before child.
         // This is O(affected), including ordering; no full-scene scan or sort.
         hierarchyWork_.clear();
@@ -161,7 +166,7 @@ u32 SceneStore::evaluateHierarchy(JobSystem& jobs) {
             const u32 parent = parentSlots_[slot];
             worldTransforms_[slot] = (parent >= n || kinds_[parent] == EntityKind::Cloner)
                                         ? localTransforms_[slot]
-                                        : Mat4d::mulAffine(worldTransforms_[parent], localTransforms_[slot]);
+                                        : SceneFrame::compose(worldTransforms_[parent], localTransforms_[slot]);
             dirtyTransform_[slot] = 0;
             markDirtySlot(slot);
             if (kinds_[slot] != EntityKind::Cloner) {
@@ -200,10 +205,10 @@ u32 SceneStore::evaluateHierarchy(JobSystem& jobs) {
             if (ownerSlot >= n) continue;
 
             const Mat4d constrainedW = orientTargetWorldFrame(
-                worldTransforms_[ownerSlot],
-                localPivots_[ownerSlot],
+                worldTransforms_[ownerSlot].metres(),
+                localPivots_[ownerSlot].metres(),
                 true,
-                worldTransforms_[tSlot].translationVec(),
+                worldTransforms_[tSlot].metres().translationVec(),
                 kinds_[ownerSlot] == EntityKind::Camera);
 
             worldTransforms_[ownerSlot] = constrainedW;
@@ -217,7 +222,7 @@ u32 SceneStore::evaluateHierarchy(JobSystem& jobs) {
                 const u32 ps = hierarchyWork_[i];
                 if (kinds_[ps] == EntityKind::Cloner) continue;
                 for (u32 ds : childSlotsOf(ps)) {
-                    worldTransforms_[ds] = Mat4d::mulAffine(worldTransforms_[ps], localTransforms_[ds]);
+                    worldTransforms_[ds] = SceneFrame::compose(worldTransforms_[ps], localTransforms_[ds]);
                     markDirtySlot(ds);
                     hierarchyWork_.push_back(ds);
                 }
@@ -274,7 +279,7 @@ bool SceneStore::updateSplinePatchAutoLodViews(std::span<const AutoLodView> view
             return;
         }
         const BoundingSphere4f ls = localSpheres_[slot];
-        const Mat4d& w = worldTransforms_[slot];
+        const Mat4d& w = worldTransforms_[slot].metres();
         const Vec3d wc = w.transformPoint({ls.x, ls.y, ls.z});
         const f64 wr = std::max(static_cast<f64>(ls.r) * w.maxAxisScale(), 0.01);
         f32 maxPxDiam = 0.0f;
@@ -342,7 +347,7 @@ bool SceneStore::restoreSplinePatchFullLod() {
 void SceneStore::collectSplineCagesInGenSpace(EntityId genId, EntityId childId,
                                              std::vector<SplineCageData>& outCages) const {
     const u32 gSlot = handles_.toDense(genId);
-    const Mat4d invGenW = Mat4d::inverseAffine(worldTransforms_[gSlot]);
+    const Mat4d invGenW = Mat4d::inverseAffine(worldTransforms_[gSlot].metres());
     auto appendTransformedCage = [&](const SplineCageData& src, const Mat4d& srcWorld) {
         if (src.vertices.empty()) return;
         SplineCageData c = src;
@@ -364,15 +369,15 @@ void SceneStore::collectSplineCagesInGenSpace(EntityId genId, EntityId childId,
         const EntityKind ck = kinds_[cs];
         if (ck == EntityKind::Spline || ck == EntityKind::ParamSpline) {
             if (const SplineNodeData* sd = splineData(cur)) {
-                appendTransformedCage(sd->cage, Mat4d::mulAffine(prefix, worldTransforms_[cs]));
+                appendTransformedCage(sd->cage, Mat4d::mulAffine(prefix, worldTransforms_[cs].metres()));
             }
         } else if (ck == EntityKind::Instance && (flags_[cs] & kEntityEnabled)) {
             if (const auto* ip = instanceParams(cur); ip && ip->sourceGuid.isValid()) {
                 const EntityId src = findByGuid(ip->sourceGuid);
                 if (src.isValid() && src != cur && !isAncestorOf(src, cur)) {
                     const u32 ss = handles_.toDense(src);
-                    const Mat4d srcPivotW = Mat4d::mulAffine(worldTransforms_[ss], localPivots_[ss]);
-                    const Mat4d instPrefix = Mat4d::mulAffine(Mat4d::mulAffine(prefix, worldTransforms_[cs]),
+                    const Mat4d srcPivotW = Mat4d::mulAffine(worldTransforms_[ss].metres(), localPivots_[ss].metres());
+                    const Mat4d instPrefix = Mat4d::mulAffine(Mat4d::mulAffine(prefix, worldTransforms_[cs].metres()),
                                                               Mat4d::inverseAffine(srcPivotW));
                     self(self, src, instPrefix, depth + 1);
                 }
@@ -420,7 +425,7 @@ bool SceneStore::buildGeneratorCage(EntityId owner, ProfileSurface& out, Profile
     } else if (const auto* lp = latheParams(owner)) {
         gen.type = SplineShapeType::Lathe;
         gen.lathe = *lp;
-        const auto& pivot = localPivots_[slot];
+        const auto& pivot = localPivots_[slot].metres();
         gen.latheAxis = Mat4d::polarDecomposeBasis(pivot);
         for (int i = 12; i < 15; ++i) gen.latheAxis.m[i] = pivot.m[i];
     } else if (const auto* sp = sweepParams(owner)) {
@@ -1017,7 +1022,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
             auto applyExtrudeDefaultPivot = [&](const CanonicalMesh& m) {
                 if (extrudeDefaultPivotSet_.contains(id.raw)) return;
                 // Only set default minimum-corner pivot if pivot is still un-edited identity!
-                const Mat4d& piv = localPivots_[i];
+                const Mat4d& piv = localPivots_[i].metres();
                 const bool isId = std::abs(piv.m[12]) < 1e-12 && std::abs(piv.m[13]) < 1e-12 && std::abs(piv.m[14]) < 1e-12 &&
                                   std::abs(piv.m[0] - 1.0) < 1e-12 && std::abs(piv.m[5] - 1.0) < 1e-12 && std::abs(piv.m[10] - 1.0) < 1e-12;
                 if (isId && m.bounds.min.x <= m.bounds.max.x) {
@@ -1084,7 +1089,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
         if (kinds_[i] == EntityKind::Boolean) {
             const BooleanParams* bp = booleanParams(id);
             if (!bp) continue;
-            const Mat4d invGenW = Mat4d::inverseAffine(worldTransforms_[i]);
+            const Mat4d invGenW = Mat4d::inverseAffine(worldTransforms_[i].metres());
             struct BranchData {
                 std::vector<mesh_edit::ConnectSource> srcs;
                 u32 baseMat = kInvalidU32;
@@ -1455,7 +1460,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
             if (!up) continue;
             cad::UniteParams evalUp = *up;
             if (interactiveTransformActive_ && !evalUp.fast) evalUp.fast = true; // Live Fast preview during held drag!
-            const Mat4d invGenW = Mat4d::inverseAffine(worldTransforms_[i]);
+            const Mat4d invGenW = Mat4d::inverseAffine(worldTransforms_[i].metres());
             std::vector<EvaluatedOccurrence> occs;
             for (EntityId child : childrenOf(id)) {
                 collectSubtreeMeshes(child, Mat4d::identity(), EntityId::invalid(), kEntityVisible | kEntityEnabled, occs, 0, false, false, true);
@@ -1745,7 +1750,7 @@ bool SceneStore::stepSplinePhysics(f64 dtSec,
         if (auto* sd = splineDataMut(splineOwner)) {
             // Project bound scene-object colliders into spline-local exact Triangle-Mesh colliders (or Sphere fallback)!
             const u32 slot = handles_.toDense(splineOwner);
-            const Mat4d invOwnerW = Mat4d::inverseAffine(worldTransforms_[slot]);
+            const Mat4d invOwnerW = Mat4d::inverseAffine(worldTransforms_[slot].metres());
             const size_t staticCount = pt.colliders.size();
             pt.meshColliders.clear();
             for (const Guid128& cg : pt.colliderEntityGuids) {
@@ -1755,7 +1760,7 @@ bool SceneStore::stepSplinePhysics(f64 dtSec,
                 const u32 cMeshIdx = meshIndices_[cSlot];
                 if (cMeshIdx < meshes.size() && meshes[cMeshIdx].indices.size() >= 3 && meshes[cMeshIdx].indices.size() <= 48000u) {
                     const CanonicalMesh& cm = meshes[cMeshIdx];
-                    const Mat4d toLocal = Mat4d::mulAffine(invOwnerW, worldTransforms_[cSlot]);
+                    const Mat4d toLocal = Mat4d::mulAffine(invOwnerW, worldTransforms_[cSlot].metres());
                     const bool flipW = (toLocal.determinant3x3() < 0.0);
                     PhysicsMeshCollider mc{};
                     const size_t tc = cm.indices.size() / 3;
@@ -1780,10 +1785,10 @@ bool SceneStore::stepSplinePhysics(f64 dtSec,
                     }
                 }
                 const auto& ls = localSpheres_[cSlot];
-                const Vec3d cw = worldTransforms_[cSlot].transformPoint({ls.x, ls.y, ls.z});
-                const Vec3d scl = worldTransforms_[cSlot].columnLengths();
+                const Vec3d cw = worldTransforms_[cSlot].metres().transformPoint({ls.x, ls.y, ls.z});
+                const Vec3d scl = worldTransforms_[cSlot].metres().columnLengths();
                 const f64 maxS = std::max({scl.x, scl.y, scl.z, 1e-4});
-                const Vec3d ownerScl = worldTransforms_[slot].columnLengths();
+                const Vec3d ownerScl = worldTransforms_[slot].metres().columnLengths();
                 const f64 minOwnS = std::max(std::min({ownerScl.x, ownerScl.y, ownerScl.z}), 1e-4);
                 PhysicsCollider col{};
                 col.kind   = PhysicsCollider::Kind::Sphere;

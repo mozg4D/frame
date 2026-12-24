@@ -679,11 +679,11 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             TransformDeltaEntry entry{};
             for (EntityId id : roots) {
                 const u32 sl = scene.toDense(id);
-                const Mat4d before = scene.localTransforms()[sl];
-                const Mat4d beforePiv = scene.localPivots()[sl];
+                const auto before = scene.localFrames()[sl];
+                const auto beforePiv = scene.pivotFrames()[sl];
                 const Mat4d beforeW = scene.worldTransforms()[sl];
                 if (editPivot) {
-                    const Mat4d pivWNew = Mat4d::mulAffine(postDeltaW, Mat4d::mulAffine(beforeW, beforePiv));
+                    const Mat4d pivWNew = Mat4d::mulAffine(postDeltaW, Mat4d::mulAffine(beforeW, beforePiv.metres()));
                     const Mat4d afterPiv = Mat4d::mulAffine(Mat4d::inverseAffine(beforeW), pivWNew);
                     scene.setLocalPivot(id, afterPiv);
                     entry.items.push_back({id, before, before, beforePiv, afterPiv, true, scene.guids()[sl]});
@@ -710,13 +710,12 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             if (!entry.items.empty()) scene.commitTransformDelta(std::move(entry));
             scene.evaluateHierarchy(jobs);
 
-            const Mat4d afterFrame = Mat4d::mulAffine(scene.worldTransforms()[leadSl], scene.localPivots()[leadSl]);
-            const Mat4d afterRel = Mat4d::mulAffine(refInv, afterFrame);
-            const Vec3d outPos = afterRel.translationVec() * 1000.0;
+            const auto afterRel = scene.objectFrameMm(leadSl, !worldSpace);
+            const auto outPos = afterRel.translationVec();
             const Vec3d outRot = Mat4d::extractEulerXYZ(afterRel) * (180.0 / kPiD);
             const Vec3d outSz  = measureSizeMm(makeBasis());
             std::ostringstream oss;
-            oss.precision(12);
+            oss.precision(std::numeric_limits<f64>::max_digits10);
             oss << "{\"position\":[" << outPos.x << "," << outPos.y << "," << outPos.z << "]"
                 << ",\"rotation\":[" << outRot.x << "," << outRot.y << "," << outRot.z << "]"
                 << ",\"size\":[" << outSz.x << "," << outSz.y << "," << outSz.z << "]}";
@@ -1164,7 +1163,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             const bool position = ch == "position" && !editPivot && roots.size() == 1 &&
                                   scene.kinds()[leadSl] != EntityKind::Camera;
             if (position) {
-                if (!scene.setObjectPosition(lead, static_cast<u32>(axis), val / 1000., !worldSpace, true))
+                if (!scene.setObjectPositionMm(lead, static_cast<u32>(axis), val, !worldSpace, true))
                     return {false, "Invalid position or parent frame", {}, "INVALID_ARGUMENT"};
             } else if (ch == "position") {
                 Vec3d reqPos = curPosMm;
@@ -1209,11 +1208,11 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             TransformDeltaEntry entry{};
             if (!position) for (EntityId id : roots) {
                 const u32 sl = scene.toDense(id);
-                const Mat4d before = scene.localTransforms()[sl];
-                const Mat4d beforePiv = scene.localPivots()[sl];
+                const auto before = scene.localFrames()[sl];
+                const auto beforePiv = scene.pivotFrames()[sl];
                 const Mat4d beforeW = scene.worldTransforms()[sl];
                 if (editPivot) {
-                    const Mat4d pivWNew = Mat4d::mulAffine(deltaW, Mat4d::mulAffine(beforeW, beforePiv));
+                    const Mat4d pivWNew = Mat4d::mulAffine(deltaW, Mat4d::mulAffine(beforeW, beforePiv.metres()));
                     const Mat4d afterPiv = Mat4d::mulAffine(Mat4d::inverseAffine(beforeW), pivWNew);
                     scene.setLocalPivot(id, afterPiv);
                     entry.items.push_back({id, before, before, beforePiv, afterPiv, true, scene.guids()[sl]});
@@ -1233,9 +1232,8 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             if (!entry.items.empty()) scene.commitTransformDelta(std::move(entry));
             scene.evaluateHierarchy(jobs);
 
-            const Mat4d afterFrame = Mat4d::mulAffine(scene.worldTransforms()[leadSl], scene.localPivots()[leadSl]);
-            const Mat4d afterRel = Mat4d::mulAffine(refInv, afterFrame);
-            const Vec3d outPos = afterRel.translationVec() * 1000.0;
+            const auto afterRel = scene.objectFrameMm(leadSl, !worldSpace);
+            const auto outPos = afterRel.translationVec();
             const Vec3d outRot = Mat4d::extractEulerXYZ(afterRel) * (180.0 / kPiD);
             const Vec3d outSz  = measureSizeMm(makeBasis());
             std::ostringstream oss;

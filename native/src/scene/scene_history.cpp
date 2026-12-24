@@ -21,24 +21,45 @@ void SceneStore::clearHistory() {
     if (hadEntries) ++historyEvictionRevision_;
 }
 
-bool SceneStore::setObjectPosition(EntityId id, u32 axis, f64 value, bool objectSpace, bool recordUndo) {
+// Store both endpoints in their exact storage units. The write changes
+// only translation, even if the linear frame has changed independently.
+HistoryPositionOp HistoryPositionOp::capture(Guid128 owner, const SceneFrame& before, const SceneFrame& after) {
+    const auto translation = [](const SceneFrame& f) {
+        return Vec3d{f.values_[9], f.values_[10], f.values_[11]};
+    };
+    return {owner, {translation(before), translation(after)}, before.metreAxes_, after.metreAxes_};
+}
+
+bool HistoryPositionOp::apply(SceneFrame& frame, bool inverse) const {
+    auto local = editor::unpackLocal(frame.values_);
+    if (!editor::writePosition(local, change, inverse)) return false;
+    std::copy_n(local.m + 12, 3, frame.values_.data() + 9);
+    frame.metreAxes_ = inverse ? beforeMetres : afterMetres;
+    return true;
+}
+
+bool SceneStore::setObjectPositionMm(EntityId id, u32 axis, f64 value, bool objectSpace, bool recordUndo) {
     if (!isAlive(id)) return false;
     const u32 slot = toDense(id);
     const u32 parent = parentSlots_[slot];
     const auto reference = parent == kInvalidU32 || kinds_[parent] == EntityKind::Cloner
-                             ? Mat4d::identity() : computeLiveWorldTransform(parent);
-    auto local = localTransforms_[slot];
+                             ? Mat4d::identity() : liveWorldFrame(parent).millimetres();
+    const auto before = localTransforms_[slot];
+    auto local = before.millimetres();
     editor::PositionChange edit{};
-    const auto result = editor::placePosition(local, reference, localPivots_[slot].translationVec(),
+    const auto result = editor::placePosition(local, reference, localPivots_[slot].millimetres().translationVec(),
                                               axis, value, objectSpace, edit);
     if (result == editor::PositionResult::Invalid) return false;
     if (result == editor::PositionResult::Unchanged) return true;
     if (!editor::writePosition(local, edit, false)) return false;
-    setLocalTransform(id, local);
+    editor::PackedFrame packed{};
+    if (!editor::packLocal(local, packed)) return false;
+    const auto after = before.updatedMm(packed);
+    setLocalTransform(id, after);
     if (recordUndo) {
         HistoryEntry history{};
         history.label = "Position";
-        history.ops.emplace_back(HistoryPositionOp{guids_[slot], edit});
+        history.ops.emplace_back(HistoryPositionOp::capture(guids_[slot], before, after));
         commitHistory(std::move(history));
     }
     return true;
@@ -48,13 +69,12 @@ void SceneStore::commitTransformDelta(TransformDeltaEntry&& entry) {
     if (entry.items.empty()) return;
     // A gesture commits directly from the UI. Reject the entire delta if any frame is invalid.
     for (const auto& item : entry.items) {
-        for (const Mat4d* matrix : {&item.beforeLocal, &item.afterLocal, &item.beforePivot, &item.afterPivot})
-            for (const f64 value : matrix->m) if (!std::isfinite(value)) return;
+        if (!item.finite()) return;
     }
     // No-op guard (AGENTS.md:23): unchanged gestures must never create Undo or clear Redo!
     entry.items.erase(std::remove_if(entry.items.begin(), entry.items.end(), [](const TransformDeltaEntry::Item& it) {
-        return it.affectsPivot ? mat4EqualBitwise(it.beforePivot, it.afterPivot)
-                               : mat4EqualBitwise(it.beforeLocal, it.afterLocal);
+        return it.affectsPivot ? it.beforePivot == it.afterPivot
+                               : it.beforeLocal == it.afterLocal;
     }), entry.items.end());
     if (entry.items.empty()) return;
     // Stamp stable GUIDs so Undo/Redo stays valid even across create/delete cycles!
@@ -555,7 +575,7 @@ bool SceneStore::applyHistoryOp(HistoryOp& op, bool isUndo) {
                                                        ? item.detachedChildLocals[childIndex]
                                                        : (kinds_[rSlot] == EntityKind::Cloner)
                                                        ? worldTransforms_[cs]
-                                                       : Mat4d::mulAffine(Mat4d::inverseAffine(worldTransforms_[rSlot]), worldTransforms_[cs]);
+                                                       : SceneFrame::fromMm(Mat4d::mulAffine(Mat4d::inverseAffine(worldTransforms_[rSlot].millimetres()), worldTransforms_[cs].millimetres()));
                         }
                     }
                     depthOrderDirty_      = true;
@@ -585,7 +605,7 @@ bool SceneStore::applyHistoryOp(HistoryOp& op, bool isUndo) {
             const auto target = findByGuid(item.owner);
             if (!target.isValid()) { ok = false; return; }
             auto local = localTransforms_[toDense(target)];
-            if (!editor::writePosition(local, item.change, isUndo)) { ok = false; return; }
+            if (!item.apply(local, isUndo)) { ok = false; return; }
             setLocalTransform(target, local);
         } else if constexpr (std::is_same_v<T, HistoryRowsOp>) {
             ok = exchangeSelection(item.selection);

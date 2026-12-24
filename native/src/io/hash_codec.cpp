@@ -112,29 +112,13 @@ void writeHeader(std::vector<u8>& out, u16 encoding, Guid128 id, u64 length) {
 }
 
 Mat4d unpackFrameMatrix12(std::span<const f64> v) {
-    Mat4d m = Mat4d::identity();
-    if (v.size() < 12) return m;
-    // FM.unpack order: [0,1,2, 4,5,6, 8,9,10, 12,13,14]
-    m.m[0] = v[0]; m.m[1] = v[1]; m.m[2]  = v[2];
-    m.m[4] = v[3]; m.m[5] = v[4]; m.m[6]  = v[5];
-    m.m[8] = v[6]; m.m[9] = v[7]; m.m[10] = v[8];
-    m.m[12] = v[9]; m.m[13] = v[10]; m.m[14] = v[11];
-    return m;
-}
-
-std::array<f64, 12> packFrameMatrix12(const Mat4d& m) {
-    return {
-        m.m[0], m.m[1], m.m[2],
-        m.m[4], m.m[5], m.m[6],
-        m.m[8], m.m[9], m.m[10],
-        m.m[12], m.m[13], m.m[14]
-    };
+    return v.size() < 12 ? Mat4d::identity() : Mat4d::unpackAffine(v.data());
 }
 
 bool isIdentityMat4d(const Mat4d& m) {
     const Mat4d I = Mat4d::identity();
     for (int i = 0; i < 16; ++i) {
-        if (std::abs(m.m[i] - I.m[i]) > 1e-12) return false;
+        if (m.m[i] != I.m[i]) return false;
     }
     return true;
 }
@@ -1742,14 +1726,11 @@ bool importHashToSceneImpl(const HashDocument& doc,
             }
         }
 
-        Mat4d local = obj.matrix;
-        local.m[12] *= mmToSceneScale;
-        local.m[13] *= mmToSceneScale;
-        local.m[14] *= mmToSceneScale;
-        Mat4d pivot = obj.pivot;
-        pivot.m[12] *= mmToSceneScale;
-        pivot.m[13] *= mmToSceneScale;
-        pivot.m[14] *= mmToSceneScale;
+        const auto readFrame = [mmToSceneScale](Mat4d mm) {
+            if (mmToSceneScale == .001) return SceneFrame::fromMm(mm);
+            for (int k = 12; k < 15; ++k) mm.m[k] *= mmToSceneScale;
+            return SceneFrame(mm);
+        };
 
         EntityCreateDesc desc{};
         // Parent-first construction must not replace the authored flat K::all
@@ -1757,8 +1738,8 @@ bool importHashToSceneImpl(const HashDocument& doc,
         if (!merge && idx < static_cast<size_t>(std::numeric_limits<i32>::max() / 16 - 1)) desc.siblingOrder = static_cast<i32>(idx * 16);
         desc.name        = obj.name;
         desc.guid        = (merge && scene.findByGuid(obj.id).isValid()) ? scene.allocateFreshGuid() : obj.id;
-        desc.local            = local;
-        desc.pivot            = pivot;
+        desc.local            = readFrame(obj.matrix);
+        desc.pivot            = readFrame(obj.pivot);
         desc.hasExplicitPivot = obj.hasPivot;
         desc.meshIndex   = meshIdx;
         desc.materialId  = baseMatId;
@@ -3901,7 +3882,12 @@ bool exportSceneToHash(const SceneStore& scene,
     const auto& guids    = scene.guids();
     const auto& parents  = scene.parentSlots();
     const auto& locals   = scene.localTransforms();
-    const auto& pivots   = scene.localPivots();
+    const auto writeFrame = [sceneToMmScale](const SceneFrame& frame) {
+        if (sceneToMmScale == 1000.) return frame.millimetres();
+        auto m = frame.metres();
+        for (int k = 12; k < 15; ++k) m.m[k] *= sceneToMmScale;
+        return m;
+    };
     const auto& meshIdxs = scene.meshIndices();
     const auto& entMats  = scene.materialIds();
     const auto& flags    = scene.flags();
@@ -5189,19 +5175,13 @@ bool exportSceneToHash(const SceneStore& scene,
             }
         }
 
-        Mat4d localMm = locals[i];
-        localMm.m[12] *= sceneToMmScale;
-        localMm.m[13] *= sceneToMmScale;
-        localMm.m[14] *= sceneToMmScale;
+        const auto localMm = writeFrame(scene.localFrames()[i]);
         if (!isIdentityMat4d(localMm)) {
-            const auto packed = packFrameMatrix12(localMm);
+            const auto packed = localMm.packedAffine();
             addF64(address(oid, K::matrix), packed);
         }
 
-        Mat4d pivotMm = pivots[i];
-        pivotMm.m[12] *= sceneToMmScale;
-        pivotMm.m[13] *= sceneToMmScale;
-        pivotMm.m[14] *= sceneToMmScale;
+        const auto pivotMm = writeFrame(scene.pivotFrames()[i]);
         Mat4d implicitDefaultPivotMm = Mat4d::identity();
         if (kinds[i] == EntityKind::Mesh && hasMesh && !sourceMesh->positions.empty()) {
             Aabb3f b;
@@ -5223,7 +5203,7 @@ bool exportSceneToHash(const SceneStore& scene,
             if (std::abs(pivotMm.m[k] - implicitDefaultPivotMm.m[k]) > 1e-9) { differsFromImplicit = true; break; }
         }
         if (!isIdentityMat4d(pivotMm) || differsFromImplicit) {
-            const auto packed = packFrameMatrix12(pivotMm);
+            const auto packed = pivotMm.packedAffine();
             addF64(address(oid, K::pivot), packed);
         }
 
@@ -5239,7 +5219,7 @@ bool exportSceneToHash(const SceneStore& scene,
                 projMm.m[c * 4 + 1] *= sceneToMmScale;
                 projMm.m[c * 4 + 2] *= sceneToMmScale;
             }
-            const auto packedP = packFrameMatrix12(projMm);
+            const auto packedP = projMm.packedAffine();
             addF64(address(oid, K::projection), packedP);
         }
 

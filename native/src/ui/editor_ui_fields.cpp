@@ -739,7 +739,10 @@ void EditorUi::readSelectedCoords(const SceneStore& scene,
 
     const Mat4d relative = Mat4d::mulAffine(Mat4d::inverseAffine(ctx.refFrame), ctx.selFrame);
     const f64 uScale     = displayUnitScale(displayUnit_);
-    const Vec3d rawPos   = relative.translationVec();
+    const bool single = !ctx.symActive && !hasCompSel && ctx.rootsSpan().size() == 1;
+    const auto rawPos = single
+        ? scene.objectFrameMm(scene.toDense(ctx.rootsSpan().front()), space == editor::CoordSpace::Object).translationVec()
+        : relative.translationVec() * 1000.;
     const Vec3d rawRot   = Mat4d::extractEulerXYZ(relative) * (180.0 / kPiD);
 
     Vec3d sizeM{};
@@ -754,11 +757,12 @@ void EditorUi::readSelectedCoords(const SceneStore& scene,
         sizeM = ctx.selFrame.columnLengths();
     }
 
-    const f64 posScaleRef = std::max({length(rawPos), length(sizeM), 1.0});
+    const f64 posScaleRef = std::max({length(rawPos), length(sizeM) * 1000., 1000.});
+    const f64 displayPerMm = uScale / 1000.;
     outPos = {
-        clampDisplayZero(rawPos.x, posScaleRef) * uScale,
-        clampDisplayZero(rawPos.y, posScaleRef) * uScale,
-        clampDisplayZero(rawPos.z, posScaleRef) * uScale
+        clampDisplayZero(rawPos.x, posScaleRef) * displayPerMm,
+        clampDisplayZero(rawPos.y, posScaleRef) * displayPerMm,
+        clampDisplayZero(rawPos.z, posScaleRef) * displayPerMm
     };
     outRotDeg = {
         clampDisplayZero(rawRot.x, 360.0),
@@ -857,7 +861,7 @@ void EditorUi::applyCoordField(SceneStore& scene,
     const f64 unitScale = displayUnitScale(displayUnit_);
     if (fieldId >= kPosX && fieldId <= kPosZ && !pivotEdit && !hasCompEdit && !ctx.symActive &&
         ctx.rootsSpan().size() == 1 && scene.kinds()[scene.toDense(ctx.rootsSpan().front())] != EntityKind::Camera) {
-        scene.setObjectPosition(ctx.rootsSpan().front(), fieldId - kPosX, newValue / unitScale,
+        scene.setObjectPositionMm(ctx.rootsSpan().front(), fieldId - kPosX, newValue * (1000. / unitScale),
                                 space != editor::CoordSpace::World, recordUndo);
         return;
     }
@@ -948,12 +952,12 @@ void EditorUi::applyCoordField(SceneStore& scene,
     for (EntityId rid : applyRoots) {
         if (!scene.isAlive(rid)) continue;
         const u32 sl = scene.toDense(rid);
-        const Mat4d beforeLocal = scene.localTransforms()[sl];
-        const Mat4d beforePivot = scene.localPivots()[sl];
+        const auto beforeLocal = scene.localFrames()[sl];
+        const auto beforePivot = scene.pivotFrames()[sl];
         const Mat4d beforeWorld = scene.computeLiveWorldTransform(sl);
 
         if (pivotEdit) {
-            const Mat4d pivWorldNew = Mat4d::mulAffine(effectiveDelta, Mat4d::mulAffine(beforeWorld, beforePivot));
+            const Mat4d pivWorldNew = Mat4d::mulAffine(effectiveDelta, Mat4d::mulAffine(beforeWorld, beforePivot.metres()));
             const Mat4d afterPivot  = Mat4d::mulAffine(Mat4d::inverseAffine(beforeWorld), pivWorldNew);
             scene.setLocalPivot(rid, afterPivot);
             entry.items.push_back({rid, beforeLocal, beforeLocal, beforePivot, afterPivot, true, scene.guids()[sl]});

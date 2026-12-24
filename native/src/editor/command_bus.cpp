@@ -139,12 +139,9 @@ bool CommandBus::validate(std::string_view name, const CommandArgs& args, std::s
             }
         } else if (const auto* delta = std::get_if<TransformDeltaEntry>(&ait->second)) {
             for (const auto& item : delta->items) {
-                const Mat4d* matrices[] = {&item.beforeLocal, &item.afterLocal, &item.beforePivot, &item.afterPivot};
-                for (const Mat4d* matrix : matrices) for (f64 e : matrix->m) {
-                    if (!std::isfinite(e)) {
-                        outError = "Non-finite TransformDelta for parameter '" + p.name + "'";
-                        return false;
-                    }
+                if (!item.finite()) {
+                    outError = "Non-finite TransformDelta for parameter '" + p.name + "'";
+                    return false;
                 }
             }
         } else if (const auto* material = std::get_if<MaterialRecord>(&ait->second)) {
