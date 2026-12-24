@@ -2,6 +2,48 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U2.2 Reversible parent edits
+
+[Measured pair 2bcf3ae](https://github.com/mozg4D/frame/commit/2bcf3ae99a65b85e040311fb7ec8cab44a02dbef) · [Receipt and samples](evidence/U2.2k.json) · [Reproduction](../tests/NATIVE_TESTING.md#small-document-hierarchy-u22)
+
+With A under B, moving A under Gap outside recorded history left a stale source link. The previous EXE overwrote that link on Undo and Redo of both an assignment and a wrap. The previous PWA reported success on Undo and replaced the document. These were deliberate internal fault injections. The first browser fix checked each step in isolation. A stale second step could still leave the first step on Redo.
+
+The [parent writer](src/editor/parent_edit.cpp) validates the source GUID and both affine endpoints and returns the chosen link and local frame together. [Desktop replay](src/scene/scene_history.cpp) checks against the projected tree before any write. The [browser](../index.html) carries changed links across the UI records of an atomic entry and consumes the prepared results once. The [WASM adapter](wasm/wasm_core_io_api.cpp) takes 240 bytes of immutable edits and 112 bytes of scratch per changed link. Stable GUIDs survive native slot compaction and replacement of browser rows.
+
+The paired API and both Hub targets moved A under B, moved B under Gap, removed B while promoting A and returned A to the root in one batch. Undo recovered B at 42.25 mm with its original GUID. A rejected fifth operation rolled back all four edits and kept the prior Redo usable. Browser fault injection covered 12 conflicts and repairs, including two valid destinations separated by a metadata edit.
+
+| Private counter window | Forward per editor | Inverse per editor | Outside the owning command |
+| --- | ---: | ---: | ---: |
+| Assignment, no-op, rename, precision and replay | 6 | 3 | 0 |
+| Group, promotion, assignment and alternating focus | 17 | 12 | 0 |
+| Browser drag, menus and keyboard | 14 | 10 | 0 |
+| Atomic replay and failed fifth command | 16 | 12 | 0 |
+
+The release pair passed on RTX 2080 Ti with WebGPU and DX12 at DPR 1. The isolated release Hub checked 479 states per editor. Input used a headless browser and Win32 messages on a private desktop. The six native CPU suites passed 2,694 assertions including 762 in AtomicHistory. Physical Windows input, interactive WebView2, DPR 2, other plugins and full local gates remain unverified.
+
+### Parent edit cost
+
+An ordinary group assignment in object mode keeps only its binary parent edit and UI selection state in the browser journal. With selection empty, one assignment, its Undo and its Redo each retained 392 bytes in the PWA and 3,808 bytes in the EXE. The cost was unchanged when increasing the fixture from two groups to 34. These are journal charges. The hosts have different storage and allocation policies.
+
+At 34 groups the previous browser charged 6,380 bytes, 6,478 after Undo and 6,380 after Redo. Desktop charges were unchanged. The following API round trips include transport. Values in ms show median / p95 / worst across 80 warm samples per build. Two launches per host ran in opposite build order. Each repetition included a separate untimed check of the link, local and world positions and a final Undo.
+
+| Operation | Original f0c7990 | Previous 8385303 | Candidate 2bcf3ae |
+| --- | ---: | ---: | ---: |
+| PWA assign | 7.1300 / 10.1478 / 20.9094 | 7.1616 / 8.0957 / 9.5862 | 6.2332 / 6.9363 / 7.8289 |
+| PWA Undo | 7.6876 / 9.0274 / 15.6250 | 7.8948 / 9.4669 / 10.5286 | 6.4111 / 7.1288 / 7.4374 |
+| PWA Redo | 7.7392 / 10.2349 / 49.4889 | 8.0033 / 9.2082 / 11.0185 | 6.6451 / 7.6549 / 8.4839 |
+| EXE assign | 0.0915 / 0.1982 / 0.2400 | 0.0623 / 0.1202 / 0.5546 | 0.0629 / 0.1256 / 0.3580 |
+| EXE Undo | 0.2407 / 0.5141 / 0.6684 | 0.2097 / 0.2844 / 0.4344 | 0.2054 / 0.2981 / 0.4294 |
+| EXE Redo | 0.2277 / 0.5420 / 0.5995 | 0.2077 / 0.2470 / 0.2846 | 0.2041 / 0.2436 / 0.3638 |
+
+None of these assignment timings exceeded both previous launches in both candidate launches. The desktop median changed by less than 0.005 ms in each case. The browser median fell by 0.93 to 1.48 ms on this fixture.
+
+Both broader replay comparisons requested review. The paired counts were 33 and 19, with two recurring metrics for PWA `scene.new` in the expanded fixture. Its p95 and worst both measured the largest of ten samples, rising from 13.9750 to 16.7558 ms and from 15.3634 to 17.0327 ms. A separate check repeated the full explicit-ID case 30 times per launch in previous, candidate, candidate, previous order. Over 60 warm calls per build the median / p95 / worst fell from 10.7976 / 11.1949 / 11.6963 to 10.7097 / 11.1174 / 11.3862 ms. The increase did not repeat there. The historical comparison against U2.2e still flagged 24 recurring metrics including nested and atomic browser replay. The receipt retains both reviews, raw measurements and unchanged thresholds.
+
+The new span export brings the WASM total to 221. The module grew by 744 bytes. The hosted shell grew by 8,258 bytes for journal storage, admission, projection and publication. The standalone editor grew by 3,511 bytes. The EXE gained 1,024 bytes of code and 2,700 bytes of overlay. Release maps retain the native endpoint check and its SceneStore consumer. The small assignment wrapper has no standalone symbol after link-time optimization. The byte-matched WASM exposes the batch entry point. The separate counter builds identify the calls inside the wrapper.
+
+**U2.2 remains open.** Selection, primary focus, inspection and row lifetime still have host-specific publication paths. Compound browser changes use binary UI snapshots for other fields. The checks above cover ordinary group operations and non-copy moves. They exclude plugin detachment, opaque history callbacks and late resource failures. Keep U2.3 and broad manual acceptance pending.
+
 ## U2.2 Coordinate precision and empty selection
 
 [Measured pair 7716104](https://github.com/mozg4D/frame/commit/7716104fe0774ff1f10043b7a960e0262227257a) · [Receipt and samples](evidence/U2.2j.json) · [Reproduction](../tests/NATIVE_TESTING.md#small-document-hierarchy-u22)
