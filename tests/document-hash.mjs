@@ -268,13 +268,73 @@ async function cameraRoundTrip(web,desktop,dir){
   return result;
 }
 
-export async function documentHash(web,desktop) {
+// Exercise the actual Browser and a desktop history exchange. HASH bit 2
+// belongs to the folded row even if the desktop independently hovers it.
+async function branchFlags(page,web,desktop,dir){
+  const saved=async(call,path,hash)=>{
+    await stream(call,path);
+    const blob=new Blob([await readFile(path)]),record=(await H.index(blob)).get(H.address(hash,'flags'));
+    if(!record)return 3;
+    assert.equal(record.type,H.T.bytes);
+    const raw=await H.read(blob,record);
+    assert.equal(raw.length,1);
+    assert.notEqual(raw[0],3,'Omit default flags');
+    return raw[0];
+  };
+  const show=page.locator('.ob-show[title$=" Branch"]');
+  const toggle=page.locator('.ob-foldcell[title$=" Branch"]');
+  const verify=async flags=>{
+    assert.equal(await toggle.getAttribute('title'),(flags&4?'Expand':'Collapse')+' Branch');
+    assert.equal(await page.locator('.ob-name[title="Leaf"]').count(),flags&4?0:1);
+    const {visible,enabled}=(await web('scene.inspect')).objects.find(o=>o.name==='Branch');
+    assert.deepEqual([visible,enabled],[!!(flags&1),!!(flags&2)]);
+  };
+  const out=[];
+  for(const flags of [7,4,5,6,0,1,2,3]){
+    await web('scene.new');
+    const {hash}=await web('scene.create',{type:'group',name:'Branch'});
+    await web('scene.create',{type:'group',name:'Leaf',parent:hash});
+    await web('scene.select',{ids:[hash]});
+    if(!(flags&2))await web('scene.update',{id:hash,enabled:false});
+    if(flags&4)await toggle.click({timeout:3000});
+    if(!(flags&1))await show.click({timeout:3000});
+    const staged=()=>page.evaluate(id=>{
+      const key=FrameHash.address(id,'flags'),entry=frameEngine.scene.records.get(key);
+      return entry?[entry.type,entry.value[0]]:null;
+    },hash);
+    if(!(flags&1))assert.deepEqual(await staged(),[H.T.bytes,flags],'Typed visibility preview');
+    if(flags===2){
+      await web('edit.copy');
+      assert.deepEqual(await staged(),[H.T.bytes,2]);
+      await show.click({timeout:3000});
+      assert.equal(await staged(),null,'Restore default without a redundant record');
+      await show.click({timeout:3000});
+    }
+    await verify(flags);
+    const source=join(dir,'browser-flags-'+flags+'.hash'),target=join(dir,'desktop-flags-'+flags+'.hash');
+    assert.equal(await saved(web,source,hash),flags,'Browser HASH flags');
+    await desktop('scene.open',{path:source});
+    await desktop('scene.ungroup',{ids:[hash]});
+    await desktop('edit.history',{action:'undo'});
+    assert.equal(await saved(desktop,target,hash),flags,'Desktop HASH after Undo');
+    await web('scene.open',{url:'/'+relative(repoRoot,target).split(sep).join('/')});
+    await verify(flags);
+    out.push(flags);
+  }
+  await web('scene.new');
+  await desktop('scene.new');
+  console.log('PASS all',out.length,'Browser flag combinations after desktop Open, Ungroup, Undo and web Open');
+  return out;
+}
+
+export async function documentHash(web,desktop,page) {
   const results=join(repoRoot,'tests/results/unified-core');
   await mkdir(results,{recursive:true});
   const dir=await mkdtemp(join(results,'interchange-'));
   try {
     const forward=await direction(web,desktop,false,dir),back=await direction(desktop,web,true,dir);
     forward.cameras=await cameraRoundTrip(web,desktop,dir);
+    forward.flags=await branchFlags(page,web,desktop,dir);
     return [forward,back];
   } finally {
     await rm(dir,{recursive:true,force:true,maxRetries:3});

@@ -993,6 +993,19 @@ u16 encodeHashBlock(RecordType type, std::span<const u8> raw, std::vector<u8>& e
     return flags;
 }
 
+u8 ownerFields(u8 type, std::string_view name, bool hasParent, u8 flags) {
+    // Empty authored text is different from an omitted default. The
+    // browser passes up to eight code units, preserving ASCII exactly.
+    constexpr std::string_view group = "Scene", mesh = "Mesh";
+    static_assert(group.size() < 8 && mesh.size() < 8);
+    u8 fields = 0;
+    if (type != 1) fields |= WriteType;
+    if (name != (type == 0 ? group : mesh)) fields |= WriteName;
+    if (hasParent) fields |= WriteParent;
+    if (flags != 3) fields |= WriteFlags;
+    return fields;
+}
+
 bool appendHashRecord(std::vector<u8>& out, Guid128 id, RecordType type, std::span<const u8> raw, bool compress) {
     const u32 width = typeWidth(type);
     if (!width || raw.size() % width) return false;
@@ -1724,6 +1737,7 @@ bool importHashToSceneImpl(const HashDocument& doc,
         desc.materialId  = baseMatId;
         desc.localSphere = localSphere;
         desc.flags       = static_cast<u8>(((obj.flags & 1u) ? kEntityVisible : 0u) | ((obj.flags & 2u) ? kEntityEnabled : 0u));
+        desc.folded      = (obj.flags & 4u) != 0;
 
         std::vector<MaterialFaceTag> loadedStockTags;
         // Detect stock library objects (`parameters.library`: car / human / tree)
@@ -4095,19 +4109,13 @@ bool exportSceneToHash(const SceneStore& scene,
             scene.instanceParams(eids[i]) && !scene.instanceParams(eids[i])->externalFile.empty());
         const u8 objType = isLight ? 2u : (((hasMesh || isPolygonOwner) && !isPlant && !isExternalInstance) ? 1u : 0u);
 
-        if (objType != 1u) addU8(address(oid, K::type), objType);
-        const std::string& nm = names[i];
-        // An absent record means the default. An authored empty string
-        // needs a zero-length text record to survive the next open.
-        if (nm != (objType == 0 ? "Scene" : "Mesh")) {
-            addText(address(oid, K::name), nm);
-        }
-        if (parents[i] != kInvalidU32 && parents[i] < n) {
-            const Guid128 pGuid = guids[parents[i]];
-            addIds(address(oid, K::parent), std::span<const Guid128>(&pGuid, 1));
-        }
-        const u8 hFlags = static_cast<u8>(((flags[i] & kEntityVisible) ? 1u : 0u) | ((flags[i] & kEntityEnabled) ? 2u : 0u));
-        if (hFlags != 3u) addU8(address(oid, K::flags), hFlags);
+        const u8 hFlags = static_cast<u8>(((flags[i] & kEntityVisible) ? 1u : 0u) |
+            ((flags[i] & kEntityEnabled) ? 2u : 0u) | (scene.isFolded(eids[i]) ? 4u : 0u));
+        const auto fields = ownerFields(objType, names[i], parents[i] < n, hFlags);
+        if (fields & WriteType) addU8(address(oid, K::type), objType);
+        if (fields & WriteName) addText(address(oid, K::name), names[i]);
+        if (fields & WriteParent) addIds(address(oid, K::parent), std::span<const Guid128>(&guids[parents[i]], 1));
+        if (fields & WriteFlags) addU8(address(oid, K::flags), hFlags);
 
         if (isLight) {
             if (const LightParams* lp = scene.lightParams(eids[i])) {

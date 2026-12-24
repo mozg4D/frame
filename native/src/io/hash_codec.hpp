@@ -144,6 +144,11 @@ constexpr u32 typeWidth(RecordType t) {
     return 0;
 }
 
+enum OwnerField : u8 {
+    WriteType = 1, WriteName = 2, WriteParent = 4, WriteFlags = 8
+};
+u8 ownerFields(u8 type, std::string_view name, bool hasParent, u8 flags);
+
 // A zero flag uses the caller's raw bytes. Chunk slices have already
 // passed the eligibility checks on the complete record.
 u16 encodeHashBlock(RecordType type, std::span<const u8> raw, std::vector<u8>& encoded, bool chunk = false);
@@ -180,7 +185,7 @@ struct HashObject {
     u8          type  = 1; // 0=Group/Scene, 1=Mesh/Spline, 2=Light
     std::string name;
     Guid128     parent{};
-    u8          flags = 3; // bit0=visible, bit1=enabled
+    u8          flags = 3; // bit0=visible, bit1=enabled, bit2=folded
     Mat4d       matrix = Mat4d::identity();
     Mat4d       pivot  = Mat4d::identity();
     bool        hasMatrix = false;

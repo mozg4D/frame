@@ -394,6 +394,12 @@ bool SceneStore::exchangeRows(HistoryRowsOp& saved, bool inverse, bool unchanged
         }
     }
     if (!exchangeSelection(saved.selection)) return false;
+    if (saved.expandedOwner.isValid()) {
+        const auto target = findByGuid(saved.expandedOwner);
+        const bool current = isFolded(target);
+        setFolded(target, saved.folded);
+        saved.folded = current;
+    }
     // A new group always returns to the same anchor. For promotion the
     // two sets of neighbors form the next sparse projection together,
     // regardless of how the owners changed their relative order.
@@ -499,6 +505,10 @@ bool SceneStore::moveBrowserRows(std::span<const EntityId> roots, EntityId targe
     }
     if (last >= nextSiblingOrder_) nextSiblingOrder_ = static_cast<i32>(last + 16);
     writeRowKeys(state, false);
+    if (zone != 2 && setFolded(target, false)) {
+        state.expandedOwner = guid(target);
+        state.folded = true;
+    }
     state.placementRevision = structureRevision_;
     state.stepCount = hist.ops.size() + 1;
     if (primarySelected_ != focus && (flags_[handles_.toDense(focus)] & kEntitySelected)) {
@@ -686,6 +696,7 @@ EntitySnapshot SceneStore::snapshotEntity(EntityId id) const {
     snap.metallic8   = metallic8_[slot];
     snap.matType      = matTypes_[slot];
     snap.flags        = flags_[slot];
+    snap.folded       = folded_[slot];
     snap.siblingOrder = siblingOrders_[slot];
     if (auto it = instanceParams_.find(id.raw); it != instanceParams_.end()) {
         snap.hasInstance = true; snap.instanceParams = it->second;
@@ -793,6 +804,7 @@ bool SceneStore::saveGroupPayload(EntitySnapshot& snap, u32 slot, bool transfer)
     snap.local = saved.local;
     snap.pivot = saved.pivot;
     snap.flags = groupFlags(snap.flags, saved);
+    snap.folded = folded_[slot];
     snap.groupPayload = true;
     return true;
 }
@@ -803,6 +815,7 @@ EntityId SceneStore::restoreEntitySnapshot(const EntitySnapshot& snap) {
     d.kind        = snap.kind;
     d.parent      = snap.parentGuid.isValid() ? findByGuid(snap.parentGuid) : EntityId::invalid();
     d.flags       = static_cast<u8>(snap.flags & ~kEntityHovered);
+    d.folded      = snap.folded;
     if (snap.groupPayload) {
         editor::GroupPayload payload;
         if (snap.kind != EntityKind::Group || !editor::writeGroupPayload(payload,
@@ -875,6 +888,7 @@ void SceneStore::restoreCompactMeshBatch(std::span<const CompactMeshDeleteRecord
     metallic8_.reserve(newCap);
     matTypes_.reserve(newCap);
     flags_.reserve(newCap);
+    folded_.reserve(newCap);
     dirtyTransform_.reserve(newCap);
     dirtyGpu_.reserve(newCap);
     names_.reserve(newCap);
@@ -904,6 +918,7 @@ void SceneStore::restoreCompactMeshBatch(std::span<const CompactMeshDeleteRecord
         metallic8_.push_back(rec.metallic8);
         matTypes_.push_back(rec.matType);
         flags_.push_back(static_cast<u8>(rec.flags & ~(kEntitySelected | kEntityHovered)));
+        folded_.push_back(rec.folded);
         dirtyTransform_.push_back(1u);
         dirtyGpu_.push_back(1u);
         names_.emplace_back();
@@ -1630,6 +1645,7 @@ bool SceneStore::deleteEntitiesWithUndo(std::span<const EntityId> ids, bool dele
             rec.metallic8    = metallic8_[slot];
             rec.matType      = matTypes_[slot];
             rec.flags        = static_cast<u8>(flags_[slot] & ~(kEntitySelected | kEntityHovered));
+            rec.folded       = folded_[slot];
             compactBatch.records.push_back(rec);
             continue;
         }

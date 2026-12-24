@@ -796,6 +796,15 @@ Save the reopened document immediately. Compare complete encoded records
 at matching addresses, including headers and compressed payloads. Require
 the owners, version, non-default names, types, parents, non-identity local
 frames and hidden flags from the fixtures. Default omission may still vary.
+Exercise all eight combinations of visible, enabled and folded. Toggle
+visibility in the Browser and check the staged byte record before Copy.
+Default flags must remove it. Open on desktop, ungroup, undo and save.
+On web Open, check the fold button and the presence of the child row.
+Run `node tests/document-hub.mjs --isolated` to exercise Left and Right
+on a private desktop. Neighbor occupies the second row after collapsing
+the first branch, including on Open. Expanding puts Leaf in that row.
+Folding alone must leave history empty.
+
 Export each of the 12, 23 and 27 value web cameras, open on desktop and
 move Axis to X = 42.25 mm. Check exact Float64 values in the desktop API
 export, the reopened browser pose within 1e-9 and the retained coordinates
@@ -808,6 +817,10 @@ the second save and `HashCodecAndRealFiles` for nine repository fixtures.
 Run `node tests/hash-cpu.mjs` for Blob and writable sinks,
 `node tests/wasm-contract-matrix.mjs` for ID windows and malformed input and
 `node tests/hash-browser.mjs --only=wasmPwaBrowser` for live encoder use.
+Compare type, name, parent and flags decisions on 8,193 owners across three
+windows. Include non-ASCII characters with low bytes matching the ASCII
+defaults. Run `node tests/scene-control-ai-cpu.mjs --only=sceneControlData,sceneReservations,sceneAuthoringStartup`
+for authoring and reservation fixtures that install HASH records.
 Verify header order and stored lengths around 127 and 128 bytes. Include
 all seven types, incompressible data, predicted words, images, empty text
 and the transition from 65,535 to 65,536 bytes. After an invalid suffix,

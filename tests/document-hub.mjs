@@ -9,6 +9,7 @@ import {join,resolve,dirname} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 import {once} from 'node:events';
 import {ready} from '../tools/browser.mjs';
+import {H} from './hash-codec-fixture.mjs';
 import {repoRoot,option,decodeNativeEnvelope} from './native-test-harness.mjs';
 import {documentHierarchy,parentAssignment,absolutePosition,objectSelection,groupInspection,groupReplies,groupLifetime,nestedCreation,hierarchyReplay,transientPosition,
   hierarchyPrecision,historyReplies,positionRedo,emptySelectionScope,parentTransaction} from './document-hierarchy.mjs';
@@ -358,6 +359,42 @@ try{
     (report.replies??={})[kind]=await historyReplies((trace?'Trace ':'Hub ')+kind,call);
     (report.scope??={})[kind]=await emptySelectionScope((trace?'Trace ':'Hub ')+kind,call);
     (report.numericRedo??={})[kind]=await numericPositionRedo(kind,call,kind==='native'?winInput:browserInput(page));
+    if(kind==='native'){
+      // A folded Branch moves Neighbor into the second Browser row.
+      await call('scene.new');
+      const create=async(name,parent)=>(await call('scene.create',{type:'group',name,...parent&&{parent}})).hash;
+      const neighbor=await create('Neighbor'),branch=await create('Branch'),leaf=await create('Leaf',branch);
+      const clickRow=async(index,expected)=>{
+        await act('click',1205,41+17*index);
+        for(let i=0;i<40;i++){
+          const value=(await call('scene.inspect')).selection.primary;
+          if(value===expected)return;
+          if(i===39)assert.equal(value,expected,'Native fold row '+index);
+          await delay(30);
+        }
+      };
+      const save=async expected=>{
+        const r=await call('scene.export',{format:'hash',includeData:true});
+        if(r.transfer?.id)await call('scene.export.release',{id:r.transfer.id});
+        const blob=new Blob([Buffer.from(r.base64,'base64')]),index=await H.index(blob);
+        const flags=index.get(H.address(branch,'flags'));
+        assert.equal(flags?(await H.read(blob,flags))[0]:3,expected);
+        return r.base64;
+      };
+      await clickRow(0,branch);
+      await act('collapse');
+      await clickRow(1,neighbor);
+      const bytes=await save(7);
+      await call('scene.open',{name:'fold.hash',base64:bytes});
+      await clickRow(1,neighbor);
+      await clickRow(0,branch);
+      await act('expand');
+      await clickRow(1,leaf);
+      await save(3);
+      assert.equal((await call('edit.history',{action:'status'})).undoDepth,0);
+      report.nativeFold={saved:7,reopened:'Neighbor',expanded:'Leaf',afterExpand:3};
+      console.log('PASS Win32 Left, folded HASH, reopened row, Right, expanded HASH and history');
+    }
   }
   await mkdir(join(repoRoot,'tests/results/unified-core'),{recursive:true});
   await writeFile(join(repoRoot,trace?'native/build/trace/input.json':'tests/results/unified-core/document-hub.json'),JSON.stringify(report,null,2)+'\n');

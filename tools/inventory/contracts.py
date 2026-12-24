@@ -230,6 +230,12 @@ def public_rows(scan, sources, registry):
         locate(sources, WEB, 'ex.frame_wasm_hash_owners_v1(', 'function packNativeRecords(', 'FrameWasmCore.hashOwners(value)'),
         'Write K.all in flat authored order. A Browser traversal can move parents ahead of children.',
         'U2.3', 'shared')
+    add('scene.export', 'HASH owner fields',
+        locate(sources, 'io/hash_codec.cpp', 'u8 ownerFields(', 'const auto fields = ownerFields(objType,', 'if (fields & WriteFlags)') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_hash_owner_fields_v1(', 'hash::ownerFields(') +
+        locate(sources, WEB, 'ex.frame_wasm_hash_owner_fields_v1(', 'globalThis.frameWasm.hashOwnerFields(objects,i)', "if(mask&8)write('flags'"),
+        'Use the same type, name, parent and flag record decisions on both hosts. Preserve explicit text and the folded bit.',
+        'U2.3', 'shared')
     add('scene.export', 'HASH metadata encoding',
         locate(sources, 'io/hash_codec.cpp', 'u16 encodeHashBlock(', 'bool appendHashRecord(', 'if (!appendHashRecord(outBytes,', 'writeHeader(out, static_cast<u16>(type) | flags,') +
         locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_hash_records_v1(', 'hash::appendHashRecord(', 'hash::encodeHashBlock(') +

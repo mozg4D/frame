@@ -907,12 +907,11 @@ private:
 
     // Tree cache & Fold-All state
     bool                    treeAllFolded_    = false;
-    std::unordered_set<u32> foldSnapshotRaw_;
+    std::vector<std::pair<Guid128, bool>> foldSnapshot_;
     bool                    flatFastPath_     = false;
     u64                     cachedTreeRev_    = 0;
     bool                    treeDirty_        = true;
     std::vector<BrowserRow> treeRows_;
-    std::unordered_set<u32> collapsedEntityRaw_;
 
     // Tree Show/Enable drag-painting state (live preview during drag, 1 Undo on release, Escape reverts!)
     bool treePainting_       = false;

@@ -113,9 +113,8 @@ void EditorUi::resetForNewScene() {
     uvPanning_           = false;
     uvDraggingIsland_    = false;
     hasUvBeforeSnapshot_ = false;
-    collapsedEntityRaw_.clear();
     treeAllFolded_       = false;
-    foldSnapshotRaw_.clear();
+    foldSnapshot_.clear();
     treeRows_.clear();
     treeDirty_           = true;
 }
@@ -574,7 +573,7 @@ void EditorUi::ensureTreeCache(const SceneStore& scene) {
         stack.pop_back();
         const u32 b = childOffset[slot], e = childOffset[slot + 1u];
         const bool hasKids  = (e > b);
-        const bool expanded = !hasKids || !collapsedEntityRaw_.contains(eids[slot].raw);
+        const bool expanded = !hasKids || !scene.isFolded(eids[slot]);
         treeRows_.push_back(BrowserRow{slot, indent, hasKids, expanded});
         if (hasKids && expanded && indent < 32u) {
             for (u32 ci = e; ci > b; --ci) {

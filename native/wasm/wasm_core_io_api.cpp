@@ -71,6 +71,21 @@ static std::optional<Guid128> readHashId(const u8* data) {
     return Guid128::fromHex(id);
 }
 
+// Each input row is type, flags, parent presence, prefix length and
+// up to eight ASCII bytes. Replace the input prefix with one mask per row.
+FRAME_WASM_EXPORT uint32_t frame_wasm_hash_owner_fields_v1(uint8_t* data, uint32_t bytes) {
+    constexpr uint32_t stride = 12;
+    if (!data || !bytes || bytes % stride || bytes > 4096 * stride || !validInputBytes(data, bytes)) return 0;
+    const uint32_t count = bytes / stride;
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto* row = data + i * stride;
+        if (row[2] > 1 || row[3] > 8) return 0;
+        const std::string_view name(reinterpret_cast<const char*>(row + 4), row[3]);
+        data[i] = hash::ownerFields(row[0], name, row[2] != 0, row[1]);
+    }
+    return count;
+}
+
 // Metadata input is a series of uint16 type, uint16 payload size,
 // 32 ASCII ID bytes and raw typed bytes. The adapter alone owns this
 // temporary layout. Only complete HASH records reach the caller.
