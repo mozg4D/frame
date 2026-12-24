@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-o8Yx05NdQY1Vt8AsHF8BO+9I7xACkWafsTllctpfy3E=">
-<meta name="frame-version" content="2026 25 dec 00:54">
+<meta name="frame-wasm" content="sha256-PiOuCLeQBEyIejOK2zrNHJIb0s9+QEQzjKxausgEHb8=">
+<meta name="frame-version" content="2026 25 dec 01:40">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -37988,6 +37988,37 @@ const FrameWasmCore=(()=>{
     finally{ex.frame_wasm_mesh_free(h);}
   }
   function requireReady(){if(!ex)throw Error('Frame WASM core not ready'+(loadError?': '+loadError:''));}
+  let documentLayout=null;
+  function hashLayout(){
+    if(documentLayout)return documentLayout;
+    requireReady();
+    const bytes=10*17+4*4+64*6,ptr=ex.frame_wasm_alloc(bytes)>>>0;
+    if(!ptr)throw Error('Frame WASM OOM');
+    try{
+      if(ex.frame_wasm_hash_layout_v1(ptr,bytes)!==bytes)throw Error('Invalid HASH layout');
+      const data=new Uint8Array(mem.buffer,ptr,bytes);
+      const keys=new Map(Object.entries(FrameHash.K).map(([key,id])=>[id,key]));
+      let at=0;
+      const fields=Array.from({length:10},()=>{
+        const id=FrameHash.hex(data.subarray(at,at+16)),key=keys.get(id),type=data[at+16];
+        at+=17;
+        if(!key||!Object.values(FrameHash.T).includes(type))throw Error('Invalid HASH field');
+        return Object.freeze({id,key,type});
+      });
+      const rows=(length,width)=>Object.freeze(Array.from({length},()=>{
+        const row=[];
+        for(let i=0;i<width;i++){
+          const slot=data[at++];
+          if(slot>fields.length)throw Error('Invalid HASH column');
+          if(slot)row.push(fields[slot-1]);
+        }
+        return Object.freeze(row);
+      }));
+      // Retain only immutable descriptors, never a view of the WASM heap.
+      documentLayout=Object.freeze({headers:rows(4,4),owners:rows(64,6)});
+      return documentLayout;
+    }finally{ex.frame_wasm_free(ptr);}
+  }
   const hashBridge={
     hashPreparePredict(raw,type){
       const p=allocCopy(raw);
@@ -38298,6 +38329,7 @@ const FrameWasmCore=(()=>{
         return Array.from(new Float64Array(mem.buffer,ptr,12));
       }finally{ex.frame_wasm_free(ptr);}
     },
+    hashLayout,
     hashWriteUnits(display,rescale){
       requireReady();
       return !!ex.frame_wasm_hash_write_units_v1(display,rescale);
@@ -62118,8 +62150,13 @@ fn occupied(p:vec2i,channel:u32)->bool{
       const { K, T }= FrameHash, prior = scene.records, records = new Map();
       for (const id of scene.appearanceIds || [])
         if (prior?.has(id)) records.set(id, prior.get(id));
-      nativePut(records, K.version, null, T.uint32, new Uint32Array([1]));
-      nativePut(records, K.all, null, T.ids, objects.map(o => o.hash));
+      const {headers,owners}=globalThis.frameWasm.hashLayout(),unit=prior?.get(K.units);
+      const header=headers[(unit?1:0)|(camera?2:0)];
+      for(const {id,key,type} of header){
+        if(key==='units')records.set(id,unit);
+        else nativePut(records,id,null,type,key==='version'?new Uint32Array([1]):
+          key==='all'?objects.map(o=>o.hash):camera);
+      }
       const global = {
         version: 1,
         frame: frameCurves.morphPose?.saved.frame ?? timelineFrame,
@@ -62187,17 +62224,16 @@ fn occupied(p:vec2i,channel:u32)->bool{
             }
           }
         }
-        if(mask&16)write('matrix',T.float64,frames.matrices[slot]);
-        if(mask&32)write('pivot',T.float64,frames.pivots[slot]);
+        for(const {key:field,type} of owners[mask]){
+          const value=field==='matrix'?frames.matrices[slot]:field==='pivot'?frames.pivots[slot]:o[field];
+          write(field,type,type===T.bytes?new Uint8Array([value]):type===T.ids?[value]:value);
+        }
         for (const field of ['projection', 'light']) {
           const value = o[field] ?? prior?.get(key(field))?.value;
           if (value && !(field === 'light' && value[0] === 100 && value[1] === 6500 && value[2] === 30))
             write(field, T.float64, value);
         }
-        if(mask&1)write('type',T.bytes,new Uint8Array([o.type]));
-        if(mask&2)write('name',T.text,o.name);
-        if(mask&4)write('parent',T.ids,[o.parent]);
-        if(mask&8)write('flags',T.bytes,new Uint8Array([o.flags]));
+
         if(o.type===1&&o.index!==undefined){const mesh=scene.meshes[o.index];mesh.hashId=o.hash;mesh.splineGenerated=!!spline;
           for (const [field, type] of [['positions', T.float32], ['indices', T.uint32]])
             write(field, type,
@@ -62211,9 +62247,6 @@ fn occupied(p:vec2i,channel:u32)->bool{
           );
         }
       }
-      if (camera) nativePut(records, K.camera, null, T.float64, camera);
-      const unit = prior?.get(K.units);
-      if (unit) records.set(K.units, unit);
       scene.records = records;
       publishAuthorData();
       scene.lightObjects = objects.filter(o => o.type === 2).map(o => o.hash);
@@ -65298,12 +65331,13 @@ state.pending = false; }
         await selectionQueue;await editSerial;if(lazyTask)await lazyTask;checkSession(gpu);
         for(const m of scene.meshes)if(m.fastPatch&&!m.replicaMatrix)await ensureFastPatchFullLOD(m);
         for (const mesh of scene.meshes) ensureImportedUV(mesh);
-        nativePut(scene.records, FrameHash.K.camera, null, FrameHash.T.float64, nativeCamera());
-        if (FrameWasmCore.hashWriteUnits(displayUnitIndex, rescaleUnitIndex))
-          nativePut(scene.records, FrameHash.K.units, null, FrameHash.T.bytes,
-          new Uint8Array([displayUnitIndex, rescaleUnitIndex])
-        );
-        else scene.records.delete(FrameHash.K.units);
+        const hasUnits=FrameWasmCore.hashWriteUnits(displayUnitIndex, rescaleUnitIndex);
+        const header=FrameWasmCore.hashLayout().headers[hasUnits?3:2];
+        for(const {key,id,type} of header){
+          if(key==='camera')nativePut(scene.records,id,null,type,nativeCamera());
+          if(key==='units')nativePut(scene.records,id,null,type,new Uint8Array([displayUnitIndex,rescaleUnitIndex]));
+        }
+        if(!hasUnits)scene.records.delete(FrameHash.K.units);
         const stock = nodes.filter(n => !n.fileSource && ['car', 'tree', 'human'].includes(n.type)),
           excluded = new Set(stock.flatMap(n => [
               ...['positions', 'indices'].map(f => FrameHash.address(n.nativeHash, f)),
@@ -65315,31 +65349,36 @@ state.pending = false; }
               FrameHash.address(n.nativeHash, 'tags'),
               new Set(n.tags.filter(t => t.librarySlot).map(t => t.uid))
             ]));
-        const rawRecords = (window.frameFiles?.serialization(scene.records, writable?.projectPaths) ||
-            [...scene.records.values()]).filter(r => !stockTypes.has(r.id) &&
-            !excluded.has(r.id) && (!scene.appearanceIds?.has(r.id) || scene.appearanceActive?.has(r.id)) &&
-            !(r.value?.gpu && r.value.mesh?.splineGenerated && ['positions', 'indices'].includes(
-              r.value.field
-            ))).flatMap(r => {
-            const slots = stockTags.get(r.id);
-            if (slots) {
-              const value = r.value.filter(id => !slots.has(id));
-              return value.length ? [{ ...r, value }] : [];
-            }
-            return [r];
-          });
-        rawRecords.push(...stock.map(n => nativeRecord(FrameHash.address(n.nativeHash, 'type'),
-              FrameHash.T.bytes,
-              new Uint8Array([0])
-            )));
-        // Keep metadata contiguous at the start, then embedded images, then bulk GPU geometry grouped by owner.
+        // File references can change K.all and the live camera is supplied
+        // only at save time. Bind the final header while partitioning the
+        // outgoing records. Owner fields already follow the authored list.
+        const rawRecords=window.frameFiles?.serialization(scene.records,writable?.projectPaths)||scene.records.values();
         const assetIds=scene.records.get(FrameHash.K.assets)?.value||[],imageIds=assetIds.length?new Set(assetIds.map(uid=>FrameHash.address(uid,'image'))):null;
-        const metaRecords=[],imageRecords=[],geoRecords=[];
-        for(const r of rawRecords){
+        const pending=new Map(header.map(({id},i)=>[id,i]));
+        const metaRecords=new Array(header.length),imageRecords=[],geoRecords=[];
+        for(let r of rawRecords){
+          const index=pending.size?pending.get(r.id):undefined;
+          if(index!==undefined){
+            if(r.type!==header[index].type)throw Error('Invalid HASH header field');
+            metaRecords[index]=r;
+            pending.delete(r.id);
+            continue;
+          }
+          if(stockTypes.has(r.id)||excluded.has(r.id)||
+            (scene.appearanceIds?.has(r.id)&&!scene.appearanceActive?.has(r.id))||
+            (r.value?.gpu&&r.value.mesh?.splineGenerated&&['positions','indices'].includes(r.value.field)))continue;
+          const slots=stockTags.get(r.id);
+          if(slots){
+            const value=r.value.filter(id=>!slots.has(id));
+            if(!value.length)continue;
+            r={...r,value};
+          }
           if(r.value?.gpu&&(r.value.field==='positions'||r.value.field==='indices'||r.value.kind==='imported-uv')&&(r.value.count||0)*4>=4096)geoRecords.push(r);
           else if(imageIds?.has(r.id)&&r.value?.byteLength>=4096)imageRecords.push(r);
           else metaRecords.push(r);
         }
+        if(pending.size)throw Error('Missing HASH header field');
+        for(const n of stock)metaRecords.push(nativeRecord(FrameHash.address(n.nativeHash,'type'),FrameHash.T.bytes,new Uint8Array([0])));
         if(geoRecords.length>1){
           const ownerOrder=new Map((scene.records.get(FrameHash.K.all)?.value||[]).map((h,i)=>[h,i])),uvOwner=new Map(scene.meshes.filter(m=>m.uvSource).map(m=>[m.uvSource,m.hashId]));
           const geoRank = r => {
@@ -65350,7 +65389,7 @@ state.pending = false; }
           };
           geoRecords.sort((a,b)=>geoRank(a)-geoRank(b));
         }
-        const records=imageRecords.length||geoRecords.length?[...metaRecords,...imageRecords,...geoRecords]:rawRecords;
+        const records=imageRecords.length||geoRecords.length?[...metaRecords,...imageRecords,...geoRecords]:metaRecords;
         let done=0;
         for(const item of packNativeRecords(records)){
           if(scene!==space)throw Error('Scene changed during HASH Save.');

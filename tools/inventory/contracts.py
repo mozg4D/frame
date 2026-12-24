@@ -241,20 +241,28 @@ def public_rows(scan, sources, registry):
         'U2.3', 'shared')
     add('scene.export', 'flat HASH owner list',
         locate(sources, 'io/hash_codec.hpp', 'bool writeOwnerIds(') +
-        locate(sources, 'io/hash_codec.cpp', 'const auto slots = scene.authoredSlots()', 'writeOwnerIds(owners.payload,') +
+        locate(sources, 'scene/scene_hierarchy.cpp', 'SceneStore::AuthoredOrder SceneStore::authoredOrder() const') +
+        locate(sources, 'io/hash_codec.cpp', 'const auto order = scene.authoredOrder()', 'writeOwnerIds(owners, n,', 'const u32 i = order[authoredIndex]') +
         locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_hash_owners_v1(', 'hash::writeOwnerIds(') +
         locate(sources, WEB, 'ex.frame_wasm_hash_owners_v1(', 'function packNativeRecords(', 'FrameWasmCore.hashOwners(value)'),
         'Write K.all in flat authored order. A Browser traversal can move parents ahead of children.',
         'U2.3', 'shared')
     add('scene.export', 'HASH owner fields',
-        locate(sources, 'io/hash_codec.cpp', 'u8 ownerFields(', 'const auto fields = ownerFields(objType,', 'if (fields & WriteFlags)', 'if (fields & WriteMatrix)', 'if ((fields & WritePivot)') +
+        locate(sources, 'io/hash_codec.cpp', 'u8 ownerFields(', 'const auto fields = ownerFields(objType,') +
         locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_hash_owner_fields_v2(', 'hash::ownerFields(') +
-        locate(sources, WEB, 'ex.frame_wasm_hash_owner_fields_v2(', 'globalThis.frameWasm.hashOwnerFields(objects,i,frames)', "if(mask&8)write('flags'", "if(mask&16)write('matrix'", "if(mask&32)write('pivot'"),
+        locate(sources, WEB, 'ex.frame_wasm_hash_owner_fields_v2(', 'globalThis.frameWasm.hashOwnerFields(objects,i,frames)'),
         'Share type, name, parent, flags, matrix and pivot decisions for groups. Keep explicit origins and exact offsets.',
+        'U2.3', 'shared')
+    add('scene.export', 'ordered HASH record assembly',
+        locate(sources, 'io/hash_codec.hpp', 'void writeDocumentHeader(', 'void writeOwnerFields(', 'if (fields & WritePivot)') +
+        locate(sources, 'io/hash_codec.cpp', 'writeDocumentHeader(writeUnits(', 'writeOwnerFields(fields,') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_hash_layout_v1(', 'hash::writeDocumentHeader(layout & 1,', 'hash::writeOwnerFields(fields, append)') +
+        locate(sources, WEB, 'ex.frame_wasm_hash_layout_v1(', 'globalThis.frameWasm.hashLayout()', 'of owners[mask]', 'FrameWasmCore.hashLayout().headers['),
+        'Use one typed sequence per header and owner mask. Bind local payloads in that sequence and stream records in authored order.',
         'U2.3', 'shared')
     add('scene.export', 'HASH display and rescale units',
         locate(sources, 'io/hash_codec.hpp', 'constexpr bool writeUnits(') +
-        locate(sources, 'io/hash_codec.cpp', 'if (writeUnits(scene.savedDisplayUnit()') +
+        locate(sources, 'io/hash_codec.cpp', 'writeDocumentHeader(writeUnits(units[0], units[1])') +
         locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_hash_write_units_v1(', 'hash::writeUnits(') +
         locate(sources, WEB, 'ex.frame_wasm_hash_write_units_v1(', 'FrameWasmCore.hashWriteUnits(displayUnitIndex, rescaleUnitIndex)'),
         'Omit units only if both labels are the document default.',

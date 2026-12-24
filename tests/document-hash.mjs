@@ -74,6 +74,33 @@ async function state(call) {
     selected:selection.objects,primary:selection.primary,depth:[undoDepth,redoDepth]};
 }
 
+// Observe physical order independently of any core field mask. A retained
+// unknown record, a duplicate or a gap must not escape the byte comparison.
+async function orderedGroupFile(path){
+  const data=await readFile(path),blob=new Blob([data]),index=await H.index(blob);
+  const ids=await H.read(blob,index.get(H.K.all));
+  const order=[H.K.version,H.K.all,...(index.has(H.K.units)?[H.K.units]:[]),H.K.camera];
+  for(const id of ids){
+    for(const key of ['type','name','parent','flags','matrix','pivot']){
+      const address=H.address(id,key);
+      if(index.has(address))order.push(address);
+    }
+  }
+  assert.deepEqual([...index.keys()],order,'HASH records must follow the header, then each owner in K.all order');
+  let offset=0;
+  for(const key of order){
+    const record=index.get(key);
+    assert.equal(record.offset,offset+26,'Contiguous HASH record');
+    offset=record.offset+record.length;
+  }
+  assert.equal(offset,data.length);
+  return data;
+}
+
+async function sameGroupFile(source,target){
+  assert.deepEqual(await orderedGroupFile(target),await orderedGroupFile(source),'Complete group file bytes');
+}
+
 // Read the complete encoded records including their 26-byte headers.
 // Even a fresh desktop group file must declare its perspective.
 async function compareRecords(source,target,required) {
@@ -91,7 +118,8 @@ async function compareRecords(source,target,required) {
   }
   assert.ok(after.has(H.K.camera),'Cross-save includes the PWA camera');
   assert.equal(after.size,before.size,'Unexpected record added on cross-save');
-  return {before:before.size,after:after.size,common,bytes,required:required.length};
+  await sameGroupFile(source,target);
+  return {before:before.size,after:after.size,common,bytes,required:required.length,identical:true};
 }
 
 async function groupNames(from,to,webTarget,dir){
@@ -164,7 +192,8 @@ async function pivotPresence(from,to,webTarget,dir){
     assert.deepEqual((await state(to)).rows,(await state(from)).rows);
     await stream(to,target);
     await verify(target);
-    out.push({stage,x,pivots:expected.length});
+    await sameGroupFile(source,target);
+    out.push({stage,x,pivots:expected.length,identical:true});
   }
   const move=value=>from('transform.set',{ids:[p],channel:'position',coordinates:'world',axis:0,value});
   await check('create',0,false);
@@ -484,6 +513,7 @@ async function branchFlags(page,web,desktop,dir){
     await desktop('scene.ungroup',{ids:[hash]});
     await desktop('edit.history',{action:'undo'});
     assert.equal(await saved(desktop,target,hash),flags,'Desktop HASH after Undo');
+    await sameGroupFile(source,target);
     await web('scene.open',{url:'/'+relative(repoRoot,target).split(sep).join('/')});
     await verify(flags);
     out.push(flags);
@@ -540,6 +570,41 @@ async function materialRoundTrip(web,desktop,dir) {
   return out;
 }
 
+// A reader must accept any order. The writer always restores the same
+// header, including when the input supplies redundant default units.
+async function orderedUnits(web,desktop,dir){
+  await web('scene.new');
+  await web('scene.create',{type:'group',name:'Header'});
+  const path=join(dir,'unit-base.hash');
+  await stream(web,path);
+  const data=await readFile(path),headers=await H.index(new Blob([data]));
+  assert.ok(!headers.has(H.K.units));
+  const parts=[...headers.values()].reverse().map(h=>data.subarray(h.offset-26,h.offset+h.length));
+  const out=[];
+  for(const [display,rescale] of [[1,2],[2,3],[1,3],[2,2]]){
+    const pair=Uint8Array.of(display,rescale);
+    const units=(await H.pack({id:H.K.units,type:H.T.bytes,value:pair})).blob;
+    const input=Buffer.from(await new Blob([units,...parts]).arrayBuffer());
+    let ref;
+    for(const call of [desktop,web]){
+      await call('scene.open',{name:'unsorted.hash',base64:input.toString('base64')});
+      const target=join(dir,'units-'+out.length+'-'+(ref?'pwa':'desktop')+'.hash');
+      await stream(call,target);
+      const bytes=await orderedGroupFile(target);
+      const blob=new Blob([bytes]),index=await H.index(blob);
+      if(display===2&&rescale===2)assert.deepEqual(bytes,data);
+      else assert.deepEqual(await H.read(blob,index.get(H.K.units)),pair);
+      if(ref)assert.deepEqual(bytes,ref);
+      ref=bytes;
+    }
+    out.push({display,rescale,bytes:ref.length});
+  }
+  await web('scene.new');
+  await desktop('scene.new');
+  console.log('PASS',out.length,'unsorted HASH inputs, canonical headers and unit labels');
+  return out;
+}
+
 export async function documentHash(web,desktop,page) {
   const results=join(repoRoot,'tests/results/unified-core');
   await mkdir(results,{recursive:true});
@@ -550,6 +615,7 @@ export async function documentHash(web,desktop,page) {
     forward.perspectives=await livePerspective(page,web,desktop,dir);
     forward.flags=await branchFlags(page,web,desktop,dir);
     forward.libraries=await materialRoundTrip(web,desktop,dir);
+    forward.units=await orderedUnits(web,desktop,dir);
     return [forward,back];
   } finally {
     await rm(dir,{recursive:true,force:true,maxRetries:3});

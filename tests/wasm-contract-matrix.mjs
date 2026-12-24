@@ -109,6 +109,35 @@ export async function wasmContractMatrix() {
       assert.equal(call(ptr,len,n),0);
   });
 
+  await check('One HASH layout describes every header and owner sequence',async()=>{
+    const core=await loadActualBrowserFrameWasmCore();
+    const call=api.exports.frame_wasm_hash_layout_v1,ptr=api.exports.frame_wasm_alloc(584);
+    try{
+      const end=api.memory.buffer.byteLength,buf=new Uint8Array(api.memory.buffer,ptr,584);
+      buf.fill(0xa5);
+      for(const [where,size] of [[0,570],[ptr,569],[ptr,571],[end-569,570],[ptr,0xffffffff]])
+        assert.equal(call(where,size),0);
+      assert.ok(buf.every(x=>x===0xa5));
+      assert.equal(call(ptr+1,570),570);
+      assert.equal(buf[0],0xa5);
+      assert.ok(buf.subarray(571).every(x=>x===0xa5));
+    }finally{api.exports.frame_wasm_free(ptr);}
+    const layout=core.hashLayout();
+    assert.equal(layout,core.hashLayout());
+    const {headers,owners}=layout;
+    assert.ok(Object.isFrozen(layout)&&Object.isFrozen(owners)&&Object.isFrozen(headers));
+    const checkFields=(row,expected)=>{
+      assert.ok(Object.isFrozen(row)&&row.every(Object.isFrozen));
+      assert.deepEqual(row,expected.map(([key,type])=>({id:H.K[key],key,type})));
+    };
+    const fields=[['type',0],['name',7],['parent',4],['flags',0],['matrix',6],['pivot',6]];
+    assert.equal(headers.length,4);
+    for(let mask=0;mask<4;mask++)checkFields(headers[mask],[['version',3],['all',4],
+      ...(mask&1?[['units',0]]:[]),...(mask&2?[['camera',6]]:[])]);
+    assert.equal(owners.length,64);
+    for(let mask=0;mask<64;mask++)checkFields(owners[mask],fields.filter((_,i)=>mask&(1<<i)));
+  });
+
   await check('New restores the shared world perspective through a bounded output',async()=>{
     const core=await loadActualBrowserFrameWasmCore(),call=api.exports.frame_wasm_empty_perspective_v1;
     const a=-Math.PI/4,b=Math.PI/6,cy=Math.cos(a),sy=Math.sin(a),cx=Math.cos(b),sx=Math.sin(b),s=2/Math.sqrt(30000);

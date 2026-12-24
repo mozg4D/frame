@@ -977,9 +977,11 @@ bool loadHashFile(const std::filesystem::path& path, HashDocument& outDoc, std::
     return decodeHashBytes(bytes, outDoc, outError);
 }
 
+constexpr size_t kHashCompressionMin = 128;
+
 u16 encodeHashBlock(RecordType type, std::span<const u8> raw, std::vector<u8>& encoded, bool chunk) {
     encoded.clear();
-    if (!chunk && (raw.size() < 128 || (type == RecordType::Bytes && isPrecompressedImage(raw)))) return 0;
+    if (!chunk && (raw.size() < kHashCompressionMin || (type == RecordType::Bytes && isPrecompressedImage(raw)))) return 0;
     u16 flags = 0;
     if (io::gzipCompress(raw, encoded) && encoded.size() < raw.size()) flags = kFlagZip;
     if (type == RecordType::Float32 || type == RecordType::Uint32) {
@@ -3621,12 +3623,7 @@ bool exportSceneToHash(const SceneStore& scene,
     };
 
     const u32 n = scene.count();
-    auto addU32 = [&](Guid128 id, u32 val) {
-        emit(id, RecordType::Uint32, {reinterpret_cast<const u8*>(&val), sizeof(val)});
-    };
-    auto addU8 = [&](Guid128 id, u8 val) {
-        emit(id, RecordType::Bytes, {&val, 1});
-    };
+
     auto addText = [&](Guid128 id, const std::string& s) {
         emit(id, RecordType::Text, {reinterpret_cast<const u8*>(s.data()), s.size()});
     };
@@ -3645,24 +3642,34 @@ bool exportSceneToHash(const SceneStore& scene,
         emit(id, RecordType::Float64, {reinterpret_cast<const u8*>(vals.data()), vals.size_bytes()});
     };
 
-    // Global records include the optional 12, 23 or 27 value web camera.
-    addU32(K::version, 1u);
-    // K::all is the flat document order. A Browser walk would move each
-    // parent ahead of its children and change later promotion and replay.
-    {
-        const auto slots = scene.authoredSlots();
-        RawHashRecord owners{K::all, RecordType::Ids, 0, {}};
-        owners.payload.resize(slots.size() * 16);
-        if (!writeOwnerIds(owners.payload, slots.size(), [&](size_t i) { return scene.guids()[slots[i]]; }))
-            return false;
-        emit(owners.id, owners.type, owners.payload);
-    }
-    if (writeUnits(scene.savedDisplayUnit(), scene.savedRescaleUnit())) {
-        const u8 units[]{scene.savedDisplayUnit(), scene.savedRescaleUnit()};
-        emit(K::units, RecordType::Bytes, units);
-    }
+    // K::all and every owner record follow the same authored order.
+    const auto order = scene.authoredOrder();
     const auto viewport = cameraRecord(scene, perspectiveCamera, sceneToMmScale);
-    if (viewport.count) addF64(K::camera, viewport.values());
+    const u8 units[]{scene.savedDisplayUnit(), scene.savedRescaleUnit()};
+    writeDocumentHeader(writeUnits(units[0], units[1]), viewport.count != 0,
+        [&](HeaderField column, Guid128 key, RecordType type) {
+            switch (column) {
+            case VersionField: {
+                const u32 version = 1;
+                emit(key, type, {reinterpret_cast<const u8*>(&version), sizeof(version)});
+                break;
+            }
+            case OwnersField: {
+                std::vector<u8> owners(static_cast<size_t>(n) * 16);
+                if (!writeOwnerIds(owners, n, [&](size_t row) { return scene.guids()[order[row]]; })) {
+                    validOutput = false;
+                    return;
+                }
+                emit(key, type, owners);
+                break;
+            }
+            case UnitsField: emit(key, type, units); break;
+            case CameraField:
+                emit(key, type, {reinterpret_cast<const u8*>(viewport.data.data()), viewport.values().size_bytes()});
+                break;
+            }
+        });
+    if (!validOutput) return false;
 
     // Export Scene Documentation, Shading Mode (9 modes), Fields, Programs, Root AuthorData, Timeline & Animation tracks
     const AuthorEnvelope* rootAd = scene.authorData().find(K::zero);
@@ -4062,7 +4069,39 @@ bool exportSceneToHash(const SceneStore& scene,
     // 3. Export objects, transforms, lights, meshes, UVs, and per-triangle K::faces material tags
     const auto& kinds = scene.kinds();
     const auto& eids  = scene.entityIds();
-    for (u32 i = 0; i < n; ++i) {
+    const auto ownerFlags = [&](u32 slot) {
+        return static_cast<u8>(((flags[slot] & kEntityVisible) ? 1u : 0u) |
+            ((flags[slot] & kEntityEnabled) ? 2u : 0u) | (scene.isFolded(eids[slot]) ? 4u : 0u));
+    };
+
+    // Short group fields have a known wire size. Count them in storage
+    // order without building a second record list. Long names can compress
+    // to a much smaller value, so leave those documents on the streaming path.
+    const auto groupBytes = [&]() -> u64 {
+        u64 bytes = 0;
+        for (u32 slot = 0; slot < n; ++slot) {
+            if (kinds[slot] != EntityKind::Group || (compress && names[slot].size() >= kHashCompressionMin)) return 0;
+            const auto local = writeFrame(scene.localFrames()[slot]).packedAffine();
+            const u8 mask = ownerFields(0, names[slot], parents[slot] < n, ownerFlags(slot), &local,
+                                        scene.hasGroupPivot(slot) || !isIdentityMat4d(writeFrame(scene.pivotFrames()[slot])));
+            writeOwnerFields(mask, [&](OwnerField, Guid128, RecordType type) {
+                bytes += sizeof(u16) + 16 + sizeof(u64);
+                switch (type) {
+                case RecordType::Text: bytes += names[slot].size(); break;
+                case RecordType::Float64: bytes += sizeof(local); break;
+                case RecordType::Ids: bytes += 16; break;
+                default: bytes += typeWidth(type); break;
+                }
+            });
+        }
+        return bytes;
+    };
+    const auto predicted = groupBytes();
+    if (predicted <= output.max_size() - output.size())
+        output.reserve(output.size() + static_cast<size_t>(predicted));
+
+    for (u32 authoredIndex = 0; authoredIndex < order.size; ++authoredIndex) {
+        const u32 i = order[authoredIndex];
         const Guid128 oid = guids[i];
         const Guid128 baseMaterialUid = entMats[i] < sceneMats.size() ? sceneMats[entMats[i]].uid :
                                      fallbackMaterials.empty() ? Guid128{} : fallbackMaterials[i];
@@ -4128,16 +4167,53 @@ bool exportSceneToHash(const SceneStore& scene,
             scene.instanceParams(eids[i]) && !scene.instanceParams(eids[i])->externalFile.empty());
         const u8 objType = isLight ? 2u : (((hasMesh || isPolygonOwner) && !isPlant && !isExternalInstance) ? 1u : 0u);
 
-        const u8 hFlags = static_cast<u8>(((flags[i] & kEntityVisible) ? 1u : 0u) |
-            ((flags[i] & kEntityEnabled) ? 2u : 0u) | (scene.isFolded(eids[i]) ? 4u : 0u));
+        const u8 hFlags = ownerFlags(i);
         const auto localMm = writeFrame(scene.localFrames()[i]).packedAffine();
         const auto pivotMm = writeFrame(scene.pivotFrames()[i]);
+        Mat4d implicitDefaultPivotMm = Mat4d::identity();
+        if (kinds[i] == EntityKind::Mesh && hasMesh && !sourceMesh->positions.empty()) {
+            Aabb3f b;
+            for (const auto& vp : sourceMesh->positions) b.expand(vp);
+            implicitDefaultPivotMm = Mat4d::translation({
+                (f64(b.min.x) + b.max.x) * (0.5 * sceneToMmScale),
+                (f64(b.min.y) + b.max.y) * (0.5 * sceneToMmScale),
+                (f64(b.min.z) + b.max.z) * (0.5 * sceneToMmScale),
+            });
+        } else if (kinds[i] == EntityKind::Extrude && hasMesh && sourceMesh->bounds.min.x <= sourceMesh->bounds.max.x) {
+            implicitDefaultPivotMm = Mat4d::translation({
+                f64(sourceMesh->bounds.min.x) * sceneToMmScale,
+                f64(sourceMesh->bounds.min.y) * sceneToMmScale,
+                f64(sourceMesh->bounds.min.z) * sceneToMmScale,
+            });
+        }
+        bool differsFromImplicit = false;
+        for (int k = 0; k < 16; ++k) {
+            if (std::abs(pivotMm.m[k] - implicitDefaultPivotMm.m[k]) > 1e-9) { differsFromImplicit = true; break; }
+        }
         const auto fields = ownerFields(objType, names[i], parents[i] < n, hFlags, &localMm,
-                                        scene.hasGroupPivot(i) || !isIdentityMat4d(pivotMm));
-        if (fields & WriteType) addU8(address(oid, K::type), objType);
-        if (fields & WriteName) addText(address(oid, K::name), names[i]);
-        if (fields & WriteParent) addIds(address(oid, K::parent), std::span<const Guid128>(&guids[parents[i]], 1));
-        if (fields & WriteFlags) addU8(address(oid, K::flags), hFlags);
+                                        scene.hasGroupPivot(i) || !isIdentityMat4d(pivotMm) || differsFromImplicit);
+        writeOwnerFields(fields, [&](OwnerField column, Guid128 key, RecordType type) {
+            const auto id = address(oid, key);
+            switch (column) {
+            case WriteType: emit(id, type, {&objType, 1}); break;
+            case WriteName: emit(id, type, {reinterpret_cast<const u8*>(names[i].data()), names[i].size()}); break;
+            case WriteParent: {
+                u8 wire[16];
+                guids[parents[i]].toWireBytes(wire);
+                emit(id, type, wire);
+                break;
+            }
+            case WriteFlags: emit(id, type, {&hFlags, 1}); break;
+            case WriteMatrix:
+                emit(id, type, {reinterpret_cast<const u8*>(localMm.data()), sizeof(localMm)});
+                break;
+            case WritePivot: {
+                const auto packed = pivotMm.packedAffine();
+                emit(id, type, {reinterpret_cast<const u8*>(packed.data()), sizeof(packed)});
+                break;
+            }
+            }
+        });
 
         if (isLight) {
             if (const LightParams* lp = scene.lightParams(eids[i])) {
@@ -5190,32 +5266,6 @@ bool exportSceneToHash(const SceneStore& scene,
                     emit(address(oid, K::parameters), RecordType::Value, pvBytes);
                 }
             }
-        }
-
-        if (fields & WriteMatrix) addF64(address(oid, K::matrix), localMm);
-        Mat4d implicitDefaultPivotMm = Mat4d::identity();
-        if (kinds[i] == EntityKind::Mesh && hasMesh && !sourceMesh->positions.empty()) {
-            Aabb3f b;
-            for (const auto& vp : sourceMesh->positions) b.expand(vp);
-            implicitDefaultPivotMm = Mat4d::translation({
-                (f64(b.min.x) + b.max.x) * (0.5 * sceneToMmScale),
-                (f64(b.min.y) + b.max.y) * (0.5 * sceneToMmScale),
-                (f64(b.min.z) + b.max.z) * (0.5 * sceneToMmScale),
-            });
-        } else if (kinds[i] == EntityKind::Extrude && hasMesh && sourceMesh->bounds.min.x <= sourceMesh->bounds.max.x) {
-            implicitDefaultPivotMm = Mat4d::translation({
-                f64(sourceMesh->bounds.min.x) * sceneToMmScale,
-                f64(sourceMesh->bounds.min.y) * sceneToMmScale,
-                f64(sourceMesh->bounds.min.z) * sceneToMmScale,
-            });
-        }
-        bool differsFromImplicit = false;
-        for (int k = 0; k < 16; ++k) {
-            if (std::abs(pivotMm.m[k] - implicitDefaultPivotMm.m[k]) > 1e-9) { differsFromImplicit = true; break; }
-        }
-        if ((fields & WritePivot) || differsFromImplicit) {
-            const auto packed = pivotMm.packedAffine();
-            addF64(address(oid, K::pivot), packed);
         }
 
         const SplinePatchParams* spProj = (kinds[i] == EntityKind::SplinePatch) ? scene.splinePatchParams(eids[i]) : nullptr;

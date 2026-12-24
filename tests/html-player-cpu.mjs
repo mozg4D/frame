@@ -263,13 +263,17 @@ vm.runInContext(catchSource, readyContext);
 await assert.rejects(readyContext.api.ready, error => error === failure);
 check('API readiness rejects and exposes a visible player failure', readyContext.canvas.dataset.ready === 'error' && !readyContext.status.hidden && readyContext.status.textContent === failure.message);
 
-const cameraSource = extract('function applyNativeCamera(v,preservePerspective=false){', 'function nativeSceneEvent(', findCode(html, 'async function getRenderer(').start);
-const camera = vm.createContext({frameHTMLPlayer: {}, scene: {center: [0, 0, 0], scale: 1}, viewStates: [[], [], [], []], rotatePoint: point => point, defaultCamera: () => new Array(12).fill(0), viewIndex: 3, activeView: 3, mainActiveView: 3, single: false, viewShadings: [], viewShadingNames: ['solid', 'solid-wire', 'wire', 'off'], defaultViewShadings: [], shadingMode: '', restoreCamera(value) {camera.restored = value;}, orbitGeneration: 0, renderViews() {}, window: {dispatchEvent() {}}, CustomEvent: class {}, elementMode: 'object'});
+const cameraSource = extract('function nativeCamera(){', 'function nativeSceneEvent(', findCode(html, 'async function getRenderer(').start);
+const camera = vm.createContext({frameHTMLPlayer: {}, scene: {center: [15, 25, 50], scale: 0.5}, viewStates: [[], [], [], []], cameraRoll: 0, captureCamera: () => camera.viewStates[0].slice(), rotatePoint: point => point, defaultCamera: () => new Array(12).fill(0), viewIndex: 3, activeView: 3, mainActiveView: 3, single: false, viewShadings: [], viewShadingNames: ['solid', 'solid-wire', 'wire', 'off'], defaultViewShadings: [], shadingMode: '', restoreCamera(value) {camera.restored = value;}, orbitGeneration: 0, renderViews() {}, window: {dispatchEvent() {}}, CustomEvent: class {}, elementMode: 'object'});
 const applyCamera = vm.runInContext(cameraSource + '\napplyNativeCamera', camera);
-const saved = new Float64Array(27);saved[2] = 2;saved[11] = 5;saved[14] = saved[17] = saved[20] = 1;saved[21] = 3;saved[22] = 0;saved.set([1, 2, 0, 3], 23);
+const saved = new Float64Array(27);saved[2] = 2;saved.set([4, -6, 20, 29, 32, 31, 47, 61, 5], 3);saved[14] = saved[17] = saved[20] = 1;saved[21] = 3;saved[22] = 0;saved.set([1, 2, 0, 3], 23);
 applyCamera(saved);
 check('Player restores the saved Perspective camera in a single viewport', camera.single && camera.viewIndex === 0 && camera.activeView === 0 && camera.mainActiveView === 0 && camera.restored === camera.viewStates[0] && camera.viewStates[0][2] === saved[2]);
 check('Player preserves authored per-view shading', Array.from(camera.viewShadings).join(',') === 'solid-wire,wire,solid,off');
+assert.deepEqual(Array.from(camera.restored), [0, 0, 2, 2, -3, 2.5, 2, -9, -10, -8, 3.2 - 5.5, 2.5]);
+const restoredWorld = vm.runInContext('nativeCamera()', camera);
+check('Player preserves world eye, pivot, pan and depth through scene normalization',
+  Array.from(saved.slice(0, 12)).every((v, k) => Object.is(restoredWorld[k], v)));
 
 const fileStart = findCode(html, 'const FrameFileSources=(()=>{').start;
 const exportSource = extract('async function exportResources(add){', 'function inspect(){', fileStart);

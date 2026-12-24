@@ -12,7 +12,7 @@ import {repoRoot,connectNativeBridge} from './native-test-harness.mjs';
 export const digest = x=>createHash('sha256').update(x).digest('hex');
 export const output = join(repoRoot,'tests/results/unified-core');
 const original = 'f0c7990e0524c66ee19a23dc4753531830f1f9f4';
-const accepted = 'd10ce04b1425a4cb36d3f819aa8ec9341ab1ec79';
+const accepted = '4e17ba0af26cfbd48abcd9b8be1b5910860c06a5';
 // Retain the actual camera hash in every measurement. Only the two
 // archived desktop executables used the former 27-value default.
 export function checkInitialPerspective(builds,build,backend,camera) {

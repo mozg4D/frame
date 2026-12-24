@@ -119,10 +119,15 @@ async function hashSaveStreamingChecks(){
   return {context,save,stats:()=>({yields,locks,unlocks,readbacks})};
  }
  const ids=[id(4),id(2),id(1),id(3),id(5)];
- rows.unshift({id:H.K.all,type:H.T.ids,value:ids});
+ // The real visibility sync installs both mandatory records. Deliberately
+ // place them out of order in this isolated writer test.
+ const version={id:H.K.version,type:H.T.uint32,value:Uint32Array.of(1)};
+ rows.unshift({id:H.K.all,type:H.T.ids,value:ids},version);
  const counters=core.diagnostics().stats,start=counters.hashOwnerBlocks;
  const plain=harness(),blob=await plain.save(),bytes=Buffer.from(await blob.arrayBuffer()),digest=b=>createHash('sha256').update(b).digest('hex'),input=H.reader(blob),index=await input.index();
  assert.deepEqual(await input.read(index.get(H.K.all)),ids);
+ check('Save emits the ordered header before user metadata even when version was installed later',
+   [...index.keys()].slice(0,3).every((key,i)=>key===[H.K.version,H.K.all,H.K.camera][i]));
  check('Every metadata record, camera and large payload survives native Blob save',index.size===rows.length+1&&digest(await input.read(index.get(large.id)))===digest(large.value));
  assert.deepEqual(await input.read(index.get(position.id)),base);
  check('GPU records serialize rest geometry exactly once',plain.stats().readbacks===1);
@@ -131,11 +136,22 @@ async function hashSaveStreamingChecks(){
  check('Streaming preserves exact native record order and bytes',digest(Buffer.from(await new Blob(chunks).arrayBuffer()))===digest(bytes));
  check('Blob and stream both pass K.all through the shared writer',core.diagnostics().stats.hashOwnerBlocks===start+2);
  const after=core.diagnostics().stats;
- check('Both saves encode 4000 labels, owners and camera through bounded metadata batches',
-   after.hashRecordsEncoded-counters.hashRecordsEncoded===8004&&after.hashRecordBatches-counters.hashRecordBatches===16);
+ check('Both saves encode 4000 labels, version, owners and camera through bounded metadata batches',
+   after.hashRecordsEncoded-counters.hashRecordsEncoded===8006&&after.hashRecordBatches-counters.hashRecordBatches===16);
+ for(const badType of [false,true]){
+   const invalid=harness(),map=invalid.context.scene.records;
+   if(badType)map.set(H.K.version,{...version,type:H.T.bytes});
+   else map.delete(H.K.all);
+   let writes=0,aborts=0;
+   await assert.rejects(()=>invalid.save({write:async()=>writes++,abort:async()=>aborts++}),
+     badType?/Invalid HASH header field/:/Missing HASH header field/);
+   check((badType?'Mistyped version':'Missing owner list')+' aborts before stream output or GPU reads',
+     !writes&&aborts===1&&invalid.stats().unlocks===1&&!invalid.stats().readbacks);
+ }
  const fileIndex=Function('FrameHash','frameUTF8',extractFunction(html,'createFrameFileIndex')+';return createFrameFileIndex;')(H,new TextEncoder());
  const indexed=harness(),written=fileIndex(),chunksWithIndex=[],owner=id(51),long='\uFEFF'+'Ω'.repeat(240);
  const fields=[
+   version,
    {id:H.K.all,type:H.T.ids,value:[owner]},
    {id:H.address(owner,'name'),type:H.T.text,value:long},
    {id:H.address(owner,'matrix'),type:H.T.float64,value:new Float64Array([1,0,0,0,1,0,0,0,1,42.25,0,0])},
@@ -156,6 +172,7 @@ async function hashSaveStreamingChecks(){
  check('Save yields by elapsed work instead of pausing for every record',streamed.stats().yields>0&&streamed.stats().yields<rows.length/10);
  check('Successful output closes once and releases native IO',closes===1&&aborts===0&&streamed.stats().locks===1&&streamed.stats().unlocks===1);
  const bounded=harness(),payload=randomBytes(60000),medium=Array.from({length:150},(_,i)=>({id:id(i+1),type:H.T.bytes,value:payload})),boundedChunks=[];
+ medium.unshift(version,{id:H.K.all,type:H.T.ids,value:[]});
  bounded.context.scene.records=new Map(medium.map(r=>[r.id,r]));
  await bounded.save({write:async part=>boundedChunks.push(part),close:async()=>{},abort:async()=>{}});
  const boundedBlob=new Blob(boundedChunks),boundedReader=H.reader(boundedBlob),boundedIndex=await boundedReader.index();

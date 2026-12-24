@@ -17799,6 +17799,61 @@ static void testPortableUngroup(JobSystem& jobs) {
               "Prepending a runtime default preserves the authored tag and its material ID");
     }
     {
+        // Read the physical headers without using the document decoder.
+        // Dense order, reversed keys, ties and interleaved rows all use the
+        // same stable owner order for K.all and for their property records.
+        const auto checkOrder = [](std::array<i32, 4> keys, std::array<u32, 4> expected, bool mixed) {
+            SceneStore doc;
+            for (u32 i = 0; i < keys.size(); ++i) {
+                EntityCreateDesc desc{};
+                desc.kind = EntityKind::Group;
+                desc.name = "Owner " + std::to_string(i);
+                desc.siblingOrder = keys[i];
+                desc.folded = true;
+                desc.local = SceneFrame::fromMm(Mat4d::translation({42.25, 0., 0.}));
+                desc.hasExplicitPivot = true;
+                if (!doc.createEntity(desc).isValid()) return false;
+            }
+            const auto order = doc.authoredOrder();
+            if (order.size != expected.size() || order.slots.empty() == mixed) return false;
+            for (u32 i = 0; i < order.size; ++i) if (order[i] != expected[i]) return false;
+            ViewportCamera camera;
+            camera.resetEmptyPerspective();
+            for (u8 layout = 0; layout < 4; ++layout) {
+                doc.setSavedDisplayUnit(layout & 1 ? 1 : 2);
+                std::vector<u8> raw;
+                if (!hash::exportSceneToHash(doc, {}, raw, 1000., false, layout & 2 ? &camera : nullptr)) return false;
+                size_t at = 0;
+                const auto record = [&](Guid128 id, u16 type, size_t length) {
+                    if (at > raw.size() || raw.size() - at < 26 + length) return false;
+                    const auto* s = raw.data() + at;
+                    if (s[0] != type || s[1] != 0 || Guid128::fromWireBytes(s + 2) != id) return false;
+                    u64 count = 0;
+                    std::memcpy(&count, s + 18, sizeof(count));
+                    at += 26 + length;
+                    return count == length;
+                };
+                if (!record(hash::K::version, 3, 4) || !record(hash::K::all, 4, 64)) return false;
+                for (size_t i = 0; i < expected.size(); ++i)
+                    if (Guid128::fromWireBytes(raw.data() + at - 64 + i * 16) != doc.guids()[expected[i]]) return false;
+                if ((layout & 1) && !record(hash::K::units, 0, 2)) return false;
+                if ((layout & 2) && !record(hash::K::camera, 6, 96)) return false;
+                for (u32 slot : expected) {
+                    const auto h = doc.guids()[slot];
+                    if (!record(h ^ hash::K::type, 0, 1) || !record(h ^ hash::K::name, 7, 7) ||
+                        !record(h ^ hash::K::flags, 0, 1) || !record(h ^ hash::K::matrix, 6, 96) ||
+                        !record(h ^ hash::K::pivot, 6, 96)) return false;
+                }
+                if (at != raw.size()) return false;
+            }
+            return true;
+        };
+        CHECK(checkOrder({1, 2, 2, 3}, {0, 1, 2, 3}, false), "Dense order needs no slot table");
+        CHECK(checkOrder({4, 3, 2, 1}, {3, 2, 1, 0}, false), "Reverse order needs no slot table");
+        CHECK(checkOrder({4, 3, 3, 1}, {3, 1, 2, 0}, true), "Do not reverse equal row keys");
+        CHECK(checkOrder({3, 1, 4, 2}, {1, 3, 0, 2}, true), "Use one permutation for interleaved rows");
+    }
+    {
         ViewportCamera cam;
         cam.resetEmptyPerspective();
         const auto initial = cam.toWebHashCameraArray();

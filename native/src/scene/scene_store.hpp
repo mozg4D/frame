@@ -1027,6 +1027,19 @@ public:
     i32                   siblingOrderOf(EntityId id) const;
     bool                  hasCustomSiblingOrder() const { return hasCustomSiblingOrder_; }
     std::vector<u32>      orderedSlots() const;
+    // Both HASH passes consume the same order. A monotone row sequence
+    // needs no index vector. Only mixed orders retain a permutation.
+    struct AuthoredOrder {
+        u32 size = 0;
+        bool reverse = false;
+        std::vector<u32> slots;
+
+        u32 operator[](size_t i) const {
+            if (!slots.empty()) return slots[i];
+            return reverse ? size - 1 - static_cast<u32>(i) : static_cast<u32>(i);
+        }
+    };
+    AuthoredOrder         authoredOrder() const;
     std::vector<u32>      authoredSlots() const;
     EntityId              createGroup(EntityId parent, const std::string& name);
     EntityId              group(std::span<const EntityId> ids, const std::string& name, bool recordUndo = true);

@@ -151,6 +151,29 @@ u8 ownerFields(u8 type, std::string_view name, bool hasParent, u8 flags,
                const std::array<f64, 12>* local, bool hasPivot);
 constexpr bool writeUnits(u32 display, u32 rescale) { return display != 2 || rescale != 2; }
 
+// A sink consumes one field at a time. Windows supplies the addressed
+// payload immediately. WASM compiles the same finite sequences once so
+// the browser can bind values without copying full names or matrices.
+enum HeaderField : u8 { VersionField, OwnersField, UnitsField, CameraField };
+
+template<class Emit>
+constexpr void writeDocumentHeader(bool units, bool camera, Emit&& put) {
+    put(VersionField, K::version, RecordType::Uint32);
+    put(OwnersField, K::all, RecordType::Ids);
+    if (units) put(UnitsField, K::units, RecordType::Bytes);
+    if (camera) put(CameraField, K::camera, RecordType::Float64);
+}
+
+template<class Emit>
+constexpr void writeOwnerFields(u8 fields, Emit&& put) {
+    if (fields & WriteType) put(WriteType, K::type, RecordType::Bytes);
+    if (fields & WriteName) put(WriteName, K::name, RecordType::Text);
+    if (fields & WriteParent) put(WriteParent, K::parent, RecordType::Ids);
+    if (fields & WriteFlags) put(WriteFlags, K::flags, RecordType::Bytes);
+    if (fields & WriteMatrix) put(WriteMatrix, K::matrix, RecordType::Float64);
+    if (fields & WritePivot) put(WritePivot, K::pivot, RecordType::Float64);
+}
+
 // A zero flag uses the caller's raw bytes. Chunk slices have already
 // passed the eligibility checks on the complete record.
 u16 encodeHashBlock(RecordType type, std::span<const u8> raw, std::vector<u8>& encoded, bool chunk = false);

@@ -84,15 +84,30 @@ std::vector<u32> SceneStore::orderedSlots() const {
 
 // A document's flat authoring order differs from a Browser traversal. An
 // object can precede its parent. Never infer either order from recycled IDs.
-std::vector<u32> SceneStore::authoredSlots() const {
-    std::vector<u32> order(count());
-    for (u32 i = 0; i < count(); ++i) order[i] = i;
+SceneStore::AuthoredOrder SceneStore::authoredOrder() const {
+    AuthoredOrder order{count(), false, {}};
+    if (std::is_sorted(siblingOrders_.begin(), siblingOrders_.end())) return order;
+    // Equal keys keep increasing physical slot order even on a descending run.
+    if (std::adjacent_find(siblingOrders_.begin(), siblingOrders_.end(),
+                           [](i32 a, i32 b) { return a <= b; }) == siblingOrders_.end()) {
+        order.reverse = true;
+        return order;
+    }
+    order.slots.resize(count());
+    for (u32 i = 0; i < count(); ++i) order.slots[i] = i;
     const auto before = [&](u32 a, u32 b) {
         return siblingOrders_[a] != siblingOrders_[b] ? siblingOrders_[a] < siblingOrders_[b] : a < b;
     };
-    if (std::is_sorted(order.rbegin(), order.rend(), before)) std::reverse(order.begin(), order.end());
-    else if (!std::is_sorted(order.begin(), order.end(), before)) std::sort(order.begin(), order.end(), before);
+    std::sort(order.slots.begin(), order.slots.end(), before);
     return order;
+}
+
+std::vector<u32> SceneStore::authoredSlots() const {
+    auto order = authoredOrder();
+    if (!order.slots.empty()) return std::move(order.slots);
+    std::vector<u32> result(order.size);
+    for (u32 i = 0; i < order.size; ++i) result[i] = order[i];
+    return result;
 }
 
 std::vector<Guid128> SceneStore::orderedGuids() const {
