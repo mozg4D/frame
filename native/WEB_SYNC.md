@@ -2,6 +2,40 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U2.2 Group inspection
+
+**Keep U2.2 open.** On the 42.25 mm document both editors now describe A under B, including B's direct inputs and world bounds. Changing the selection between history commands still exposes a difference after creating a group, wrapping A and B or ungrouping B. Reparent and absolute position are separate controls.
+
+[Measured pair 858cea0](https://github.com/mozg4D/frame/commit/858cea0adb42350b0cf4d41126b6676b8f4355aa) · [Receipt and raw measurements](evidence/U2.2f.json) · [Reproduction](../tests/NATIVE_TESTING.md#small-document-hierarchy-u22)
+
+- On [d24598e](https://github.com/mozg4D/frame/commit/d24598e353e7a9bf6dcd7d0916282ce707c5fc82), the EXE reported no sources for B and null group bounds. In the seven before/after projections the PWA result stayed identical. The EXE changed eight source lists and 24 group boxes and supplied an explicit null build error for those 24 groups.
+- [The shared inspection code](src/editor/inspection.cpp) links direct inputs in authored order, then propagates world geometry boxes once from leaves to roots. An empty group gets a view-dependent box centered on its own world origin. The 12-pixel helper contributes no geometry to an ancestor. Each adapter supplies current geometry and the pixel scale in millimetres. Scratch costs 72 bytes per authored row plus the desktop slot lookup. A full browser inspection with groups uses one WASM projection, with no polygon transfer or GPU readback.
+- The typed read can run during a gesture and in a batch. It creates no Undo entry. The native bridge emits the structured result and the desktop command log keeps only success status. The private builds recorded ten calls to the handler and ten admitted reads per host, with no projection outside an admitted read. Private desktop code and WASM match the corresponding shipped code in the separate link audit.
+- Compared 84 live states per host, including 282 group descriptions. Checked local and world frames, stable IDs, pivots, flags, selection and ordered children. Checked the box radius with independent projections within 0.02 CSS px and the 100 mm cube within 0.000003 mm. The release Hub passed 113 states per target. Direct calls include four additional selection and inspection checks. Synthetic input does not qualify physical focus or device routing.
+- Other descriptors, individual mutation replies, geometry producers and general generator semantics remain outside this claim. Direct creation of a Target under B still places it at world X 42.25 mm in the PWA and X 0 mm in the EXE. Track this separate, unchanged discrepancy in U3.
+
+### Inspection measurements
+
+| Median on the 96-group chain | Original f0c7990 | Previous d24598e | Current 858cea0 |
+| --- | ---: | ---: | ---: |
+| PWA | 49.7009 ms | 50.0752 ms | 49.2774 ms |
+| Windows EXE | 4.0350 ms | 3.9372 ms | 2.4995 ms |
+
+Each figure includes 80 reads from two fresh launches. P95 went from 58.1191 to 55.9991 ms on the web and from 5.0824 to 3.0141 ms on Windows. The desktop reply grew from 54,710 to 73,972 bytes with the missing inputs and boxes. The first candidate [fe67ea5](https://github.com/mozg4D/frame/commit/fe67ea5ede35f2676c6ef6085c840f4ceb0fe650) took 4.6254 ms against 3.8979 ms on its paired control. Writing the literals 0 for either sign of zero and 1 for exact unit entries saved conversion time. All other entries retain 17-digit precision. The old and new encoders emitted identical bytes for 10,000 matrix pairs. Both editors retained the same 84 projected states after the optimization.
+
+The full measurement on the expanded fixture covered 400 repetitions per build on Windows and 120 on the web. Median inspection fell from 0.2804 to 0.1947 ms on desktop and from 3.7451 to 3.6673 ms in the browser. The two short budget comparisons returned 1 with 28 and 23 paired signals. The document timing comparisons returned no signals. The longer runs covered every recurring paired and historical signal in both launch orders.
+
+Three individual p95 increases stayed separate across launches. Browser grouping took 0.273 ms longer. Desktop Undo and Redo around an atomic edit took 0.066 and 0.065 ms longer. All three immediately followed inspection. Summing the calls for each repetition, p95 for assign, inspect, group and inspect fell from 20.932 to 20.749 ms in the PWA. For the EXE the first Undo bracketed by reads fell from 1.616 to 1.504 ms and Redo from 1.567 to 1.488 ms. After an untimed 25 ms pause the desktop p95 differences changed sign. With a 45 ms pause the browser group median remained 0.451 ms higher. The per-launch ranges overlapped. Keep this comparison for the history work. No budget changed.
+
+WASM grew by 1,529 bytes, 620 with gzip and 743 with Brotli. It has one new export for the shared projection. The shell grew by 3,288 bytes, the EXE by 10,308 and the offline editor by 2,188. The receipt includes cumulative sizes, process counters, raw samples and function sizes. Memory samples at measurement boundaries can miss short-lived allocations.
+
+### Checks and remaining work
+
+- Passed the release pair, U0 pressure and rollback, standalone editor, both Player exports, command contract, hardware Hub replay, six focused CPU suites, 16 syntax checks, 211 WASM checks, five web sync checks and seven inventory checks. Hardware was an RTX 2080 Ti at DPR 1.
+- Scene Control passed 716 CPU and 2,095 browser checks. The Force Color write crossed its 3,000 ms limit twice. Alternating the two builds reproduced an overrun and a pass on **each** version under variable machine load. The isolated retry took 2,258 ms and the final suite 2,034 ms. The limit stands and the intermittent timing remains open.
+- Skipped physical input, interactive WebView2, DPR 2, other plugins, full local suites and heavy projects. No exception was added.
+- The next [history comparison](evidence/U2.2f.json) changes the selection before Undo and before Redo. The EXE returned the wrong membership or focus in six of 35 states. The browser also lost primary focus on a failed batch. The API entered the browser History ticket 30 times out of 30. None of the twelve shortcut replays did. Resolve these before comparing the two journals and starting cross-save.
+
 ## U2.2 Object selection and primary focus
 
 **Keep U2.2 open.** The PWA and Windows editor agree on the selected rows and primary object in the 42.25 mm document. The next check is the object description from `scene.inspect` after adopting A under B with Gap between them.
