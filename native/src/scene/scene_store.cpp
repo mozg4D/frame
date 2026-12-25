@@ -686,7 +686,8 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo) 
         if (recordUndo && anyRootAdded) {
             const AuthorEnvelope afterRootEnv = *scene.authorData().find(Guid128{});
             HistoryCustomOp adOp{};
-            adOp.approxBytes = 256u + afterRootEnv.records.size() * 256u;
+            adOp.approxBytes = 256u + store_detail::authorEnvelopeHeapBytes(beforeRootEnv) +
+                               store_detail::authorEnvelopeHeapBytes(afterRootEnv);
             adOp.sceneUndoFn = [hadBeforeRoot, beforeRootEnv](SceneStore& self) {
                 if (hadBeforeRoot) self.authorData().restoreEnvelope(Guid128{}, beforeRootEnv);
                 else self.authorData().eraseOwner(Guid128{});
@@ -1777,22 +1778,10 @@ bool SceneStore::deleteMaterialsBatchWithUndo(std::span<const u32> materialIds) 
         if (canonicalMeshesMut_) {
             bool palMod = false;
             for (auto& m : *canonicalMeshesMut_) {
-                for (size_t pi = 0; pi < m.materialPalette.size(); ++pi) {
-                    const u32 oldM = m.materialPalette[pi];
-                    if (oldM < idxRemap.size()) {
-                        const u32 nm = idxRemap[oldM];
-                        if (nm == kInvalidU32) {
-                            const u16 slotNum = static_cast<u16>(pi + 1u);
-                            for (u16& tm : m.triMaterialIds) {
-                                if (tm == slotNum) tm = 0u;
-                            }
-                            m.materialPalette[pi] = 0u;
-                            palMod = true;
-                        } else if (nm != oldM) {
-                            m.materialPalette[pi] = nm;
-                            palMod = true;
-                        }
-                    }
+                if (store_detail::remapOrCompactMeshPalette(m, [&](u32 oldM) {
+                        return (oldM < idxRemap.size()) ? idxRemap[oldM] : oldM;
+                    })) {
+                    palMod = true;
                 }
             }
             if (palMod) ++meshPaletteRevision_;
@@ -1937,20 +1926,8 @@ bool SceneStore::deleteMaterialsBatchWithUndo(std::span<const u32> materialIds) 
         if (self.canonicalMeshesMut_) {
             bool palMod = false;
             for (auto& m : *self.canonicalMeshesMut_) {
-                for (size_t pi = 0; pi < m.materialPalette.size(); ++pi) {
-                    const u32 oldM = m.materialPalette[pi];
-                    const u32 nm = mapIdx(oldM);
-                    if (nm == kInvalidU32) {
-                        const u16 slotNum = static_cast<u16>(pi + 1u);
-                        for (u16& tm : m.triMaterialIds) {
-                            if (tm == slotNum) tm = 0u;
-                        }
-                        m.materialPalette[pi] = 0u;
-                        palMod = true;
-                    } else if (nm != oldM) {
-                        m.materialPalette[pi] = nm;
-                        palMod = true;
-                    }
+                if (store_detail::remapOrCompactMeshPalette(m, mapIdx)) {
+                    palMod = true;
                 }
             }
             if (palMod) ++self.meshPaletteRevision_;

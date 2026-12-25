@@ -286,7 +286,7 @@ bool SceneStore::commitAtomicBatch() {
         // Transfer every lease (including repeated owners) with its reference
         // count. No image can be freed between staging and publication.
     }
-    historyBytes_ -= stagedBytes;
+    historyBytes_ -= std::min(historyBytes_, stagedBytes);
     atomic_ = {};
     publishHistory(std::move(combined));
     return true;
@@ -294,6 +294,8 @@ bool SceneStore::commitAtomicBatch() {
 
 bool SceneStore::rollbackAtomicBatch() {
     if (!atomic_.active) return false;
+    u64 stagedBytes = 0;
+    for (const auto& entry : atomic_.entries) stagedBytes += entry.approxBytes();
     bool restored = true;
     const auto rollback = editor::replayOrder(atomic_.entries.size(), true);
     for (size_t i = 0; i < rollback.count; ++i) {
@@ -307,10 +309,10 @@ bool SceneStore::rollbackAtomicBatch() {
         setSelectionWithPrimary(selected, focus);
     else restored = false;
     for (const auto& entry : atomic_.entries) {
-        historyBytes_ -= entry.approxBytes();
         adjustHistoryTextureLeases(entry, false);
         adjustHistoryMeshLeases(entry, false);
     }
+    historyBytes_ -= std::min(historyBytes_, stagedBytes);
     atomic_ = {};
     refreshHistoryTextureBytes();
     return restored;
@@ -576,9 +578,7 @@ bool SceneStore::exchangeSelection(HistorySelection& saved) {
     // under pressure or charge one to the retained Redo branch.
     if (!atomic_.active) {
         auto live = captureSelection();
-        historyBytes_ -= vectorHeapBytes(saved.ordered);
         saved = std::move(live);
-        historyBytes_ += vectorHeapBytes(saved.ordered);
     }
     setSelectionWithPrimary(restored, primary);
     return true;

@@ -866,7 +866,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                             const u32 existingBark = findExistingPlantMat(barkName, barkTexIdx, barkTexGuid);
                             if (existingBark != kInvalidU32) {
                                 bind.barkMatId = existingBark;
-                            } else if (bind.barkMatId != kInvalidU32 && bind.barkMatId < materials_.size() && !isMaterialUsedByOther(bind.barkMatId)) {
+                            } else if (!presetChanged && bind.barkMatId != kInvalidU32 && bind.barkMatId < materials_.size() && !isMaterialUsedByOther(bind.barkMatId)) {
                                 MaterialRecord bm = materials_[bind.barkMatId];
                                 bm.name      = barkName;
                                 bm.h = 0.0; bm.s = 0.0; bm.l = 100.0;
@@ -909,7 +909,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                         const u32 existingFol = findExistingPlantMat(folName, folTexIdx, folTexGuid);
                         if (existingFol != kInvalidU32) {
                             bind.foliageMatId = existingFol;
-                        } else if (bind.foliageMatId != kInvalidU32 && bind.foliageMatId < materials_.size() && !isMaterialUsedByOther(bind.foliageMatId)) {
+                        } else if (bind.lastPreset == pp->preset && bind.foliageMatId != kInvalidU32 && bind.foliageMatId < materials_.size() && !isMaterialUsedByOther(bind.foliageMatId)) {
                             MaterialRecord fm = materials_[bind.foliageMatId];
                             fm.name        = folName;
                             fm.h = 0.0; fm.s = 0.0; fm.l = 100.0;
