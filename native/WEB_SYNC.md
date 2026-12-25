@@ -2,6 +2,30 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3n Security, crash-safety, `O(N)` Poisson Disk and Wave 63–88 parity
+
+[Measured pair](https://github.com/mozg4D/frame/tree/12bdb8aaf50a3c2b892d83fd77102ff6dffad9de) · [Evidence](evidence/U3n.json)
+
+Across 22 commits rebased cleanly onto `120f3af5` (`120f3af5 -> 12bdb8aa`, preserving Confirmat 59 sizes and DIN 125 M7), both editors closed Role C Waves 63–88 & PWA Waves 21–30 findings (`C-148..C-257`, `C-230`, `C-244`), eliminated MSVC `C4244`/`C4189` warnings (`0` compiler warnings in the shipping pair), and achieved `O(N)` Cloner Poisson Disk sampling plus bit-exact spline break scale invariance:
+
+- **Security, Overflow & Range Consolidation:** Unified overflow-safe `readableRange`/`readableStrideRange` (deleting 5 duplicates, rewriting 76 sites), blocked ADS/DOS device paths, GLB/glTF local reads, `FrameValue` bombs, SVG/DXF/ZIP64/3MF DoS, `1e306 m` STEP/SVG/DXF non-finite coords (`C-254`), and unbounded CPU Unite grids via `kMaxCpuUniteCells = 160M` (preventing `2048^3` 8.64B-cell CPU DoS while keeping DX12 GPU and `512^3` CPU intact).
+- **Geometry, PLA, Generators & Parity:** Added `CanonicalMesh::provenanceId` lineage-verified PLA Undo (`C-247`), validated piecewise knots and `f32` outputs in `SurfaceBuilder` (`C-248`), replaced 32-bit `std::lround` wraps with `clampRoundU32` (`C-249`), fixed `bevelSplineVertices` rounding and strict ID rejection (`C-250`), scaled Boolean prep by local bbox extent with overflow-safe deserialization (`C-251`), added non-finite HASH import preflight (`C-252`), hardened SplineGen/Extrude/Lathe/Sweep/`mesh.create`/`spline.replace`/`extrude`/`source_accuracy` (`C-253`, `C-255..C-257`), unified `syncSplineNextId`, fixed `C-230` rollback helper name in `index.html`, fixed `SceneControlHost` `auto&` loop, preserved non-atomic `api.batch` `state:"complete"` receipt parity (`C-244`), and replaced `O(N^2)` Cloner Poisson Disk scanning with an `O(N)` spatial hash grid (`4.03×` speedup, `4xScaleRatio 13.4× -> 3.7×` in `32954deb`).
+- **Release Gate Hardening:** Verified bit-exact `adaptiveCubicBreaks` scale invariance across 16 orders of magnitude (`tiny-1e-10 == unit == large-1e6`) in `tests/wasm-web-accel.mjs` (comparing `tiny-1e-10` against the unit-scaled frozen JS oracle), accepted MSVC LTO-inlined `changeParent` lambda helper evidence (`UParentChange@23@@` / `UParentChange@editor@frame@@` in `ungroup.cpp.obj`) in `tools/inventory/links.py` (`test_inventory.py` **13/13**), and eliminated `cage_resolver.cpp:1410` (`C4244` -> `u8{1}`) and `editor_ui_frame.cpp:1841` (`C4189` unused `matIds`).
+
+### Verification
+
+The measured build (`12bdb8aaf50a3c2b892d83fd77102ff6dffad9de`, version `2026 26 dec 00:27`, core `1a6b54349c15aec569805abcf0b618c627f064d39172be26f234544143b73dcc`) passed `build-pair.cmd` (**0 compiler warnings**, full live DX12 + WebGPU `runtime-pair.mjs`, `command-contract.mjs`, `standalone-editor.mjs`, Web & EXE Players), all **44 native CPU suites (`509,206` assertions, `0` failures; 5 pre-existing MSVC warnings solely in `main_tests.cpp`)**, `native-shared.mjs` (**2,821 checks**), `syntax.mjs` (16), `wasm-contract-matrix.mjs` (226), `wasm-web-accel.mjs` (33), `web-sync-contract.mjs`, `hash-cpu.mjs` (174), `hash-browser.mjs --headless --only=wasmPwaBrowser` (7), `pro-w3c-html-core-contracts.mjs` (106), `performance-cpu.mjs` (344), `ungroup-trace.mjs`, both isolated `document-hub.mjs` runs, `runtime-pair.mjs --inventory-only`, `document-hash.mjs`, `test_inventory.py` (13/13), `tools/inventory/report.py --check` (`shared: 51`, `shadowed: 31`, `sameCode: true`, `sameWasm: true`, `parentHelper: true`, `problems: []`), and `spline-surfaces-browser.mjs --headless` (**3,749 checks**). Prior to the `120f3af5` rebase, Role C standalone audits (`c46` 6/6, `c72` 8/8, `c75` 8/8, `c78` 5/5, `c85` 6/6, `c87` 6/6, `c88` 6/6, `c89` 6/6) and PWA `wave21..wave30` (**39/39 PASS**) were verified. Test-side notes: `C76-03` (`Float64Array = arrKind 7`, `Uint8ClampedArray = arrKind 8` per `index.html:8045`), `C86-05` (`coord1e13` `snprintf("%.6e")` edge truncation in test STEP text; full-precision `1e13 mm` quad verified in `main_tests.cpp`), `C-15.4` deferred to `U10`.
+
+| Artifact | Change from `120f3af5` in bytes | Change in gzip 9 |
+| --- | ---: | ---: |
+| Hosted HTML | +3,079 | +786 |
+| Service worker | 0 | +1 |
+| WASM | +10,869 | +4,988 |
+| Packaged EXE | +106,793 | +50,624 |
+| Standalone editor HTML | +7,703 | +6,032 |
+
+WASM exports remain at 237 (`0` delta; Brotli-11 `+4,219` bytes).
+
 ## 2026-12-25 | Confirmat and DIN 125 M7
 
 Web and desktop share the Confirmat generator, diameter and length controls, catalogue validation and HASH parameters. The [length fixture](../tests/hardware-length-reference.json) lists 59 internal-hex combinations over seven nominal diameters from D4.8 to D7. This includes the nine [ART 7541 sizes](https://1001krep.ru/vint-konfirmat-potay-oc-7x40-artikul-242778), the [FF43 drilled and undrilled lengths](https://www.fastenright.com/general-fixings/socket-confirmat-screw/ff43), industrial order sizes and additional retail options. The catalogue records listed combinations without implying local stock. The [dimension fixture](../tests/hardware-reference.json) also adds DIN 125 M7 at 7.4 × 14 × 1.6 mm.
