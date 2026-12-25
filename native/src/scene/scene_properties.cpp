@@ -401,7 +401,7 @@ bool SceneStore::removeEntityMaterialTagWithUndo(EntityId id, u32 chipIndex) {
         HistoryCustomOp cop{};
         cop.meshLeases.push_back(origMi);
         if (didCow && targetMi != origMi) cop.meshLeases.push_back(targetMi);
-        cop.sceneUndoFn = [g, origMi, targetMi, didCow, beforePal, beforePalGuids, beforeTriMats](SceneStore& self) {
+        cop.sceneUndoFn = [g, origMi, didCow, beforePal, beforePalGuids, beforeTriMats](SceneStore& self) {
             if (self.canonicalMeshesMut_) {
                 if (didCow) {
                     if (EntityId eid = self.findByGuid(g); eid.isValid() && origMi < self.canonicalMeshesMut_->size()) {
@@ -416,7 +416,7 @@ bool SceneStore::removeEntityMaterialTagWithUndo(EntityId id, u32 chipIndex) {
             ++self.materialRevision_;
             self.fullGpuUploadPending_ = true;
         };
-        cop.sceneRedoFn = [g, origMi, targetMi, didCow, afterPal, afterPalGuids, afterTriMats](SceneStore& self) {
+        cop.sceneRedoFn = [g, targetMi, didCow, afterPal, afterPalGuids, afterTriMats](SceneStore& self) {
             if (self.canonicalMeshesMut_ && targetMi < self.canonicalMeshesMut_->size()) {
                 if (didCow) {
                     if (EntityId eid = self.findByGuid(g); eid.isValid()) {
