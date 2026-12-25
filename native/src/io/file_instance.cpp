@@ -112,13 +112,7 @@ bool resolveContainedRelativePath(const std::filesystem::path& parentDir,
                                   const std::filesystem::path& containmentRoot,
                                   std::string_view relUtf8,
                                   std::filesystem::path& outResolved) {
-    if (relUtf8.empty() || relUtf8.find('\0') != std::string_view::npos) return false;
-    if (relUtf8.front() == '/' || relUtf8.front() == '\\') return false;
-    if (relUtf8.size() >= 2u &&
-        std::isalpha(static_cast<unsigned char>(relUtf8[0])) &&
-        relUtf8[1] == ':') {
-        return false;
-    }
+    if (hasUnsafeRelativePathSyntax(relUtf8, true)) return false;
     const std::filesystem::path relPath = pathFromUtf8(relUtf8);
     if (relPath.is_absolute() || relPath.has_root_name() || relPath.has_root_directory()) {
         return false;

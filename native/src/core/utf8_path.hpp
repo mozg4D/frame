@@ -20,18 +20,56 @@ inline std::string pathToUtf8(const std::filesystem::path& p) {
     return std::string(reinterpret_cast<const char*>(u8s.data()), u8s.size());
 }
 
+// Reject Windows reserved DOS device names (CON, PRN, AUX, NUL, COM1..COM9, LPT1..LPT9),
+// ignoring trailing spaces/dots and extensions (e.g. "sub/NUL.png", "COM1.txt").
+inline bool isReservedWindowsDeviceName(std::string_view seg) {
+    while (!seg.empty() && (seg.back() == ' ' || seg.back() == '.')) seg.remove_suffix(1);
+    const size_t dot = seg.find('.');
+    if (dot != std::string_view::npos) seg = seg.substr(0, dot);
+    if (seg.size() < 3u || seg.size() > 4u) return false;
+    char upper[4]{};
+    for (size_t i = 0; i < seg.size(); ++i) {
+        upper[i] = static_cast<char>(std::toupper(static_cast<unsigned char>(seg[i])));
+    }
+    const std::string_view stem(upper, seg.size());
+    if (stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL") return true;
+    if (stem.size() == 4u && (stem.starts_with("COM") || stem.starts_with("LPT")) &&
+        stem[3] >= '1' && stem[3] <= '9') {
+        return true;
+    }
+    return false;
+}
+
+// Reject unsafe relative asset paths: empty, NUL, ':', leading slashes, reserved DOS device
+// names, and optionally `..` segments.
+inline bool hasUnsafeRelativePathSyntax(std::string_view relUtf8, bool allowDotDot) {
+    if (relUtf8.empty() || relUtf8.find('\0') != std::string_view::npos) return true;
+    if (relUtf8.find(':') != std::string_view::npos) return true;
+    if (relUtf8.front() == '/' || relUtf8.front() == '\\') return true;
+    size_t start = 0;
+    while (start <= relUtf8.size()) {
+        size_t end = start;
+        while (end < relUtf8.size() && relUtf8[end] != '/' && relUtf8[end] != '\\') ++end;
+        const std::string_view seg = relUtf8.substr(start, end - start);
+        if (!seg.empty()) {
+            if (!allowDotDot && seg == "..") return true;
+            if (isReservedWindowsDeviceName(seg)) return true;
+        }
+        if (end >= relUtf8.size()) break;
+        start = end + 1u;
+    }
+    return false;
+}
+
 // Resolve a companion asset path strictly within `baseDir` (blocks absolute paths,
-// drive-prefixed paths, NUL bytes, `..` traversal, and symlinks escaping `baseDir`).
+// drive-prefixed paths, NTFS ADS ':', reserved DOS device names, NUL bytes,
+// `..` traversal, and symlinks escaping `baseDir`).
 inline bool resolveSafeRelativePath(const std::filesystem::path& baseDir,
                                     std::string_view relUtf8,
                                     std::filesystem::path& outResolved) {
-    if (relUtf8.empty() || relUtf8.find('\0') != std::string_view::npos) return false;
+    if (hasUnsafeRelativePathSyntax(relUtf8, false)) return false;
     std::string norm(relUtf8);
     std::replace(norm.begin(), norm.end(), '\\', '/');
-    if (norm.front() == '/' ||
-        (norm.size() >= 2u && std::isalpha(static_cast<unsigned char>(norm[0])) && norm[1] == ':')) {
-        return false;
-    }
     const std::filesystem::path relPath = pathFromUtf8(norm);
     if (relPath.is_absolute() || relPath.has_root_name() || relPath.has_root_directory()) return false;
     for (const auto& part : relPath) {

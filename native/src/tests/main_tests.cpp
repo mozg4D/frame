@@ -23129,6 +23129,217 @@ static void testAxisTravelBeltStockAndSurfaces(JobSystem& jobs) {
                           "meshRef clearHistory releases all history refs");
                     (void)mgB;
                 }
+
+                // U3n Batch 1 regressions: C-148, C-200, C-155, C-190, C-172/173/161, C-149, C-150, C-151, C-201, C-202.
+                {
+                    // C-148: exchangeSelection + saveGroupPayload + rollbackAtomicBatch exact historyBytes (no uint64 underflow)
+                    SceneStore hSc;
+                    const EntityId hgA = hSc.createGroup({}, "LongGroupName_0123456789_0123456789_0123456789");
+                    const EntityId hgB = hSc.createGroup(hgA, "Child");
+                    hSc.setSelection(std::array<EntityId, 2>{hgA, hgB});
+                    CHECK(hSc.ungroup(std::array<EntityId, 1>{hgA}) == 1u && hSc.undo() && hSc.redo() && hSc.undo(),
+                          "C-148 ungroup/undo/redo/undo succeeds");
+                    CHECK(hSc.historyBytes() < (1ull << 40) && hSc.redoDepth() == 1u,
+                          "C-148 exchangeSelection/saveGroupPayload do not underflow historyBytes");
+                    const u64 hb0 = hSc.historyBytes();
+                    CHECK(hSc.beginAtomicBatch(2u) && hSc.createGroup({}, "RollbackTemp").isValid() &&
+                          hSc.rollbackAtomicBatch() && hSc.historyBytes() == hb0 && hSc.redoDepth() == 1u,
+                          "C-148 rollbackAtomicBatch restores exact historyBytes and preserves Redo");
+
+                    // C-200: copyMode reparent rejects Cloner cycle & singular parent without leaking duplicate or wiping Redo
+                    SceneStore rSc;
+                    const EntityId rootGrp = rSc.createGroup({}, "RootGrp");
+                    EntityCreateDesc clD{}; clD.kind = EntityKind::Cloner; clD.name = "Cl"; clD.parent = rootGrp;
+                    const EntityId cl = rSc.createEntity(clD);
+                    const EntityId dstGrp = rSc.createGroup({}, "DstGrp");
+                    ClonerParams cp{}; cp.mode = ClonerMode::Surface; cp.targetGuid = rSc.guids()[rSc.toDense(dstGrp)];
+                    rSc.setClonerParams(cl, cp);
+                    rSc.setNameWithUndo(dstGrp, "DstRenamed");
+                    rSc.undo();
+                    const u32 cntBefore = rSc.count();
+                    const bool cycCopy = rSc.reparentOrReorderRootsWithUndo(std::array<EntityId, 1>{rootGrp}, dstGrp, 0, true);
+                    CHECK(!cycCopy && rSc.count() == cntBefore && rSc.redoDepth() == 1u,
+                          "C-200 copyMode Cloner cycle rejected with no leak or Redo wipe");
+                    rSc.setLocalTransform(dstGrp, Mat4d::scale({0.0, 1.0, 1.0}));
+                    rSc.evaluateHierarchy(jobs);
+                    const EntityId plain = rSc.createGroup({}, "Plain");
+                    rSc.setNameWithUndo(plain, "PlainRenamed");
+                    rSc.undo();
+                    const u32 cntSing = rSc.count();
+                    const bool singCopy = rSc.reparentOrReorderRootsWithUndo(std::array<EntityId, 1>{plain}, dstGrp, 0, true);
+                    CHECK(!singCopy && rSc.count() == cntSing && rSc.redoDepth() == 1u,
+                          "C-200 copyMode singular parent rejected with no leak or Redo wipe");
+
+                    // C-155: NTFS ADS and reserved Windows DOS device names rejected
+                    std::filesystem::path safeOut;
+                    const auto safeBase = std::filesystem::temp_directory_path() / "frame_u3n_safe_path";
+                    std::error_code pEc;
+                    std::filesystem::create_directories(safeBase, pEc);
+                    CHECK(resolveSafeRelativePath(safeBase, "tex/albedo.png", safeOut) &&
+                          !resolveSafeRelativePath(safeBase, "albedo.png:secret", safeOut) &&
+                          !resolveSafeRelativePath(safeBase, "CON", safeOut) &&
+                          !resolveSafeRelativePath(safeBase, "sub/NUL.png", safeOut) &&
+                          !resolveSafeRelativePath(safeBase, "COM1.txt", safeOut) &&
+                          hasUnsafeRelativePathSyntax("dir/lpt9.png", true) &&
+                          hasUnsafeRelativePathSyntax("a.png:ads", true),
+                          "C-155 path validation blocks NTFS ADS and reserved DOS device names");
+                    std::filesystem::remove_all(safeBase, pEc);
+
+                    // C-190: GLB & glTF JSON export never read asset.path from disk
+                    const auto exfilDir = std::filesystem::temp_directory_path() / "frame_u3n_glb_exfil";
+                    std::filesystem::create_directories(exfilDir, pEc);
+                    const auto nonImgPath = exfilDir / "note.txt";
+                    { std::ofstream f(nonImgPath, std::ios::binary); f << "PRIVATE_NON_IMG_TOKEN"; }
+                    SceneStore gSc; std::vector<CanonicalMesh> gMs; gSc.setCanonicalMeshesRef(&gMs); gSc.ensureDefaultMaterial();
+                    gMs.push_back(primitives::makeCube(1.0f));
+                    TextureAssetRecord ta{}; ta.uid = gSc.allocateFreshGuid(); ta.path = nonImgPath.generic_string();
+                    const u32 taIdx = gSc.addTextureAsset(ta);
+                    MaterialRecord gm{}; gm.uid = gSc.allocateFreshGuid(); gm.name = "ExtRef";
+                    gm.mapAssets[kMapColor] = taIdx; gm.mapGuids[kMapColor] = ta.uid;
+                    const u32 gmId = gSc.addMaterial(gm);
+                    EntityCreateDesc gd{}; gd.kind = EntityKind::Mesh; gd.name = "G"; gd.meshIndex = 0u; gd.materialId = gmId; gd.localSphere = gMs[0].sphere;
+                    gSc.createEntity(gd); gSc.evaluateHierarchy(jobs);
+                    std::vector<u8> glbOut, gltfOut;
+                    CHECK(io::exportSceneToGlbBytes(gSc, gMs, glbOut) &&
+                          io::exportSceneToGltfJsonBytes(gSc, gMs, gltfOut) &&
+                          std::string(glbOut.begin(), glbOut.end()).find("PRIVATE_NON_IMG_TOKEN") == std::string::npos &&
+                          std::string(gltfOut.begin(), gltfOut.end()).find("PRIVATE_NON_IMG_TOKEN") == std::string::npos,
+                          "C-190 GLB/glTF export never reads unembedded asset.path from disk");
+                    std::filesystem::remove_all(exfilDir, pEc);
+
+                    // C-172, C-173, C-161: Tag-8 bomb cap, Tag-7 strict UTF-8, Tag-11 alignment, int64 >= 2^56, raw Float32 NaN
+                    {
+                        std::vector<u8> bomb;
+                        auto pushU = [&](u64 n) { do { u8 b = static_cast<u8>(n & 0x7Fu); n >>= 7; if (n) b |= 0x80u; bomb.push_back(b); } while (n); };
+                        bomb.push_back(9u); pushU(4001u);
+                        bomb.push_back(7u); pushU(4096u); bomb.insert(bomb.end(), 4096u, static_cast<u8>('A'));
+                        for (u64 i = 0; i < 4000u; ++i) { bomb.push_back(8u); bomb.push_back(0u); }
+                        hash::FrameValue fvBomb{};
+                        CHECK(!hash::decodeFrameValue(bomb, fvBomb), "C-172 Tag-8 amplification bomb rejected");
+
+                        hash::FrameValue fvBad{};
+                        const std::vector<u8> badUtf8{7u, 3u, 0xFFu, 0xFEu, 0x80u};
+                        const std::vector<u8> badF64{11u, 7u, 5u, 1u, 2u, 3u, 4u, 5u};
+                        const std::vector<u8> okClamped{11u, 8u, 5u, 1u, 2u, 3u, 4u, 5u};
+                        CHECK(!hash::decodeFrameValue(badUtf8, fvBad) &&
+                              !hash::decodeFrameValue(badF64, fvBad) &&
+                              hash::decodeFrameValue(okClamped, fvBad),
+                              "C-173 Tag-7 strict UTF-8 and Tag-11 Float64(kind 7) alignment vs Uint8Clamped(kind 8)");
+
+                        hash::FrameValue fvBig{}; fvBig.kind = hash::FrameValue::Kind::Int; fvBig.intVal = (1LL << 57) + 42LL;
+                        std::vector<u8> encBig;
+                        CHECK(!hash::encodeFrameValue(fvBig, encBig), "C-161 encodeFrameValue rejects Int >= 2^56");
+
+                        std::vector<u8> rawNan(26u + 12u, 0u);
+                        const u16 f32Type = static_cast<u16>(hash::RecordType::Float32);
+                        const u64 f32Len = 12u;
+                        const f32 qnan = std::numeric_limits<f32>::quiet_NaN();
+                        std::memcpy(rawNan.data(), &f32Type, 2u);
+                        Guid128::fromSeed(98765ull).toWireBytes(rawNan.data() + 2u);
+                        std::memcpy(rawNan.data() + 18u, &f32Len, 8u);
+                        std::memcpy(rawNan.data() + 26u, &qnan, 4u);
+                        hash::HashDocument nanDoc{};
+                        CHECK(!hash::decodeHashBytes(rawNan, nanDoc), "C-161 decodeHashBytes rejects unpredicted raw Float32 NaN");
+                    }
+
+                    // C-149, C-150 Part 2, C-151 Part 2, C-201, C-202
+                    {
+                        // C-149: setPlantParamsAndNameWithUndo preserves customized Oak bark & librarySlots across species Undo
+                        SceneStore pSc; std::vector<CanonicalMesh> pMs; pSc.setCanonicalMeshesRef(&pMs); pSc.ensureDefaultMaterial();
+                        EntityCreateDesc pd{}; pd.kind = EntityKind::Plant; pd.name = "Oak";
+                        pd.plantParams.preset = plants::PlantPreset::Oak; pd.plantParams.growth = 0.5; pd.plantParams.density = 0.3;
+                        const EntityId pl = pSc.createEntity(pd);
+                        std::vector<u32> reb;
+                        pSc.evaluateCadGenerators(pMs, reb);
+                        u32 oakBark = kInvalidU32; Guid128 oakBarkUid{};
+                        for (u32 mi = 1u; mi < static_cast<u32>(pSc.materials().size()); ++mi) {
+                            if (pSc.materials()[mi].name.find("Bark") != std::string::npos) {
+                                oakBark = mi; oakBarkUid = pSc.materials()[mi].uid;
+                            }
+                        }
+                        if (oakBark != kInvalidU32) {
+                            MaterialRecord custom = pSc.materials()[oakBark];
+                            custom.h = 215.0; custom.s = 77.0; custom.l = 42.0;
+                            pSc.updateMaterial(oakBark, custom);
+                            plants::PlantParams pine = *pSc.plantParams(pl);
+                            pine.preset = plants::PlantPreset::Pine;
+                            pSc.setPlantParamsAndNameWithUndo(pl, pine, "Pine");
+                            pSc.evaluateCadGenerators(pMs, reb);
+                            CHECK(pSc.undo(), "C-149 Undo species+name switch");
+                            pSc.evaluateCadGenerators(pMs, reb);
+                            const u32 restored = pSc.findMaterialByGuid(oakBarkUid);
+                            CHECK(restored < pSc.materials().size() &&
+                                  pSc.materials()[restored].name.find("Oak") != std::string::npos &&
+                                  std::abs(pSc.materials()[restored].h - 215.0) < 1e-3,
+                                  "C-149 Plant species switch Undo preserves authored Oak Bark material");
+                        }
+
+                        // C-150 Part 2: no-op Car preset preserves Redo
+                        SceneStore cSc; std::vector<CanonicalMesh> cMs; cSc.setCanonicalMeshesRef(&cMs); cSc.ensureDefaultMaterial();
+                        MaterialRecord pMat{}; pMat.uid = cSc.allocateFreshGuid(); pMat.name = "Paint"; pMat.h = 210.0; pMat.s = 70.0; pMat.l = 45.0;
+                        const u32 pId = cSc.addMaterial(pMat);
+                        cMs.push_back(primitives::makeCube(1.0f));
+                        EntityCreateDesc cd{}; cd.kind = EntityKind::StockAsset; cd.name = "Car"; cd.meshIndex = 0u;
+                        cd.stockAssetParams.kind = "car"; cd.stockAssetParams.preset = "blue";
+                        const EntityId car = cSc.createEntity(cd);
+                        MaterialFaceTag ctg{}; ctg.tagUid = cSc.allocateFreshGuid(); ctg.materialId = pId;
+                        cSc.setMaterialTags(car, {ctg});
+                        CHECK(cSc.applyStockCarColorPreset(car, "red", true), "C-150 apply red");
+                        cSc.setNameWithUndo(car, "CarRenamed");
+                        cSc.undo();
+                        CHECK(cSc.redoDepth() == 1u && cSc.applyStockCarColorPreset(car, "red", true) && cSc.redoDepth() == 1u,
+                              "C-150 no-op Car preset preserves pending Redo");
+
+                        // C-151 Part 2: SceneClipboard::paste accounts real authorEnvelopeHeapBytes
+                        SceneStore clSc; std::vector<CanonicalMesh> clMs; clSc.setCanonicalMeshesRef(&clMs); clSc.ensureDefaultMaterial();
+                        clMs.push_back(primitives::makeCube(1.0f));
+                        EntityCreateDesc hd{}; hd.kind = EntityKind::Mesh; hd.name = "Hero"; hd.meshIndex = 0u;
+                        const EntityId hero = clSc.createEntity(hd);
+                        AuthorRecord bigR{}; bigR.id = "44444444444444444444444444444444"; bigR.name = "Big"; bigR.kind = "source";
+                        bigR.payload.assign(256u * 1024u, 'Z');
+                        bigR.refsJson = {"{\"kind\":\"object\",\"owner\":\"" + clSc.guids()[clSc.toDense(hero)].toHex() + "\"}"};
+                        clSc.authorData().replace(Guid128{}, bigR);
+                        clSc.setSelection(std::array<EntityId, 1>{hero});
+                        SceneClipboard clip; clip.copySelected(clSc);
+                        const u64 clHb0 = clSc.historyBytes();
+                        CHECK(!clip.paste(clSc, true).empty() && (clSc.historyBytes() - clHb0) >= 400000ull,
+                              "C-151 SceneClipboard::paste accounts root authorEnvelopeHeapBytes");
+
+                        // C-201: palette compaction removes ghost Default chip
+                        SceneStore mSc; std::vector<CanonicalMesh> mMs; mSc.setCanonicalMeshesRef(&mMs); mSc.ensureDefaultMaterial();
+                        MaterialRecord bM{}; bM.name = "Blue"; const u32 bId = mSc.addMaterialWithUndo(bM);
+                        MaterialRecord rM{}; rM.name = "Red";  const u32 rId = mSc.addMaterialWithUndo(rM);
+                        CanonicalMesh palCube = primitives::makeCube(1.0f);
+                        palCube.materialPalette = {rId};
+                        palCube.triMaterialIds.assign(palCube.indices.size() / 3u, 0u);
+                        palCube.triMaterialIds[0] = 1u;
+                        mMs.push_back(std::move(palCube));
+                        EntityCreateDesc pmD{}; pmD.kind = EntityKind::Mesh; pmD.name = "Pal"; pmD.meshIndex = 0u; pmD.materialId = bId; pmD.localSphere = mMs[0].sphere;
+                        const EntityId pmE = mSc.createEntityWithUndo(pmD, "Pal");
+                        CHECK(mSc.collectEntityMaterialChips(pmE).size() == 2u &&
+                              mSc.removeEntityMaterialTagWithUndo(pmE, 1u) &&
+                              mSc.collectEntityMaterialChips(pmE).size() == 1u &&
+                              mMs[mSc.meshIndices()[mSc.toDense(pmE)]].materialPalette.empty(),
+                              "C-201 removeEntityMaterialTagWithUndo compacts palette without ghost Default chip");
+
+                        // C-202: CurvatureTag cleared on convertMeshEntityToSplinePatchInPlace and restored on Undo
+                        SceneStore kSc; std::vector<CanonicalMesh> kMs; kSc.setCanonicalMeshesRef(&kMs); kSc.ensureDefaultMaterial();
+                        kMs.push_back(primitives::makeCube(1.0f));
+                        EntityCreateDesc kd{}; kd.kind = EntityKind::Mesh; kd.name = "KMesh"; kd.meshIndex = 0u; kd.localSphere = kMs[0].sphere;
+                        const EntityId kE = kSc.createEntity(kd);
+                        CurvatureTag ct{}; ct.retopology = true;
+                        kSc.addCurvatureTag(kE, ct);
+                        SplineCageData cage{};
+                        cage.vertices = {{"v1",{0,0,0}},{"v2",{1,0,0}},{"v3",{1,0,1}},{"v4",{0,0,1}}};
+                        cage.segments = {{"s1",0,1,{},{},"q1"},{"s2",1,2,{},{},"q1"},{"s3",2,3,{},{},"q1"},{"s4",3,0,{},{},"q1"}};
+                        cage.sequences = {{"q1",true,0,{0,1,2,3}}};
+                        CHECK(kSc.convertMeshEntityToSplinePatchInPlace(kE, std::move(cage), kMs, true) &&
+                              kSc.curvatureTags(kE) == nullptr,
+                              "C-202 convertMeshEntityToSplinePatchInPlace clears orphaned CurvatureTag");
+                        CHECK(kSc.undo() && kSc.curvatureTags(kE) != nullptr && kSc.curvatureTags(kE)->size() == 1u,
+                              "C-202 applyConvertedSnapInPlace restores CurvatureTag on Undo");
+                    }
+                }
             }
         }
     }
