@@ -843,7 +843,23 @@ bool extractOverlayEntries(const std::filesystem::path& exePath,
         if (std::filesystem::is_regular_file(dstPath, ec) && !ec) {
             const auto existSz = std::filesystem::file_size(dstPath, ec);
             if (!ec && existSz == static_cast<uintmax_t>(ent.rawSize)) {
-                continue;
+                std::ifstream ef(dstPath, std::ios::binary);
+                if (ef.is_open()) {
+                    u64 existHash = 14695981039346656037ull;
+                    std::array<u8, kCopyChunkBytes> hbuf{};
+                    bool hashOk = true;
+                    while (ef) {
+                        ef.read(reinterpret_cast<char*>(hbuf.data()), static_cast<std::streamsize>(hbuf.size()));
+                        const std::streamsize got = ef.gcount();
+                        if (got > 0) {
+                            existHash = overlayFnv1a64(std::span<const u8>(hbuf.data(), static_cast<size_t>(got)), existHash);
+                        }
+                        if (ef.bad()) { hashOk = false; break; }
+                    }
+                    if (hashOk && existHash == ent.contentHash) {
+                        continue;
+                    }
+                }
             }
         }
 
