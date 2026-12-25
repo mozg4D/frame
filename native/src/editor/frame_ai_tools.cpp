@@ -1578,7 +1578,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             const auto& targets = *CommandBus::getArg<std::vector<EntityId>>(args, "ids");
             if (targets.empty()) return {false, "No entities to delete"};
             for (EntityId id : targets) if (!scene.isAlive(id)) return {false, "Entity not alive"};
-            scene.deleteEntitiesWithUndo(targets, true);
+            if (!scene.deleteEntitiesWithUndo(targets, true)) return {false, "Could not delete the selected entities"};
             return {true, "Deleted " + std::to_string(targets.size()) + " entity(s)"};
         });
 

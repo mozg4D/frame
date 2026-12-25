@@ -1,6 +1,35 @@
 #include "editor/parent_edit.hpp"
 
+#include <algorithm>
+#include <cmath>
+
 namespace frame::editor {
+
+bool freezeTargetLocal(TargetFreeze& row) {
+    const auto valid = [](const auto& a) {
+        return std::all_of(a.begin(), a.end(), [](double v) { return std::isfinite(v); });
+    };
+    if (!valid(row.local) || !valid(row.parent) || !valid(row.world) || !valid(row.pivot)) return false;
+    Mat4d parent = unpackLocal(row.parent);
+    Mat4d world = unpackLocal(row.world);
+    const Mat4d local = unpackLocal(row.local);
+    // Only the basis changes. Ignore origin terms before inversion to
+    // avoid subtracting two large, already rounded world coordinates.
+    for (unsigned i = 12; i < 15; ++i) parent.m[i] = world.m[i] = 0.;
+    Mat4d inverse{};
+    if (!Mat4d::tryInverseAffine(parent, inverse)) return false;
+    auto frozen = Mat4d::mulAffine(inverse, world);
+    for (unsigned i = 0; i < 3; ++i) {
+        double shift = 0.;
+        for (unsigned j = 0; j < 3; ++j)
+            shift += (local.m[j * 4 + i] - frozen.m[j * 4 + i]) * row.pivot[j];
+        frozen.m[12 + i] = shift == 0. ? local.m[12 + i] : local.m[12 + i] + shift;
+    }
+    PackedFrame result{};
+    if (!packLocal(frozen, result)) return false;
+    row.local = result;
+    return true;
+}
 
 static bool solveTargetGraph(std::span<TargetRow> rows, u32* order) {
     using Row = TargetRow;

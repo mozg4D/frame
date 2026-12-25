@@ -32,6 +32,7 @@ instrument('editor/position.cpp', [
 instrument('editor/parent_edit.cpp', [
   ['bool validTargetLinks(std::span<TargetRow> rows) {', '    trace::onTargetLinks();'],
   ['u32 targetOrder(std::span<TargetRow> rows) {', '    trace::gesture(57);'],
+  ['bool freezeTargetLocal(TargetFreeze& row) {', '    trace::gesture(58);'],
   ['    target = next;', '    trace::onGroupPayload(static_cast<unsigned>(transfer));'],
   ['    live = *target;', '    trace::onParentWrite(inverse);'],
   ['        live = row.parent;', '        trace::onGroupRow(true);'],

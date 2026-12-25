@@ -1292,6 +1292,10 @@ private:
     };
     bool readTargetGraph(TargetGraph& graph, bool evaluate, EntityId owner = EntityId::invalid(),
                          EntityId parent = EntityId::invalid(), std::optional<Guid128> reference = {}) const;
+    SceneFrame targetWorldFrame(u32 slot, const SceneFrame* parent, const SceneFrame* goal) const;
+    bool freezeDeletedTargets(std::span<const EntityId> ids, std::span<const u8> removed,
+                              TransformDeltaEntry& delta) const;
+
     bool validTargetGraph(EntityId owner, EntityId parent, std::optional<Guid128> reference) const;
     void installTargetParams(EntityId id, const TargetParams& value);
     bool applyParentChange(EntityId id, EntityId newParent, bool preserveWorldFrame, bool recordUndo,

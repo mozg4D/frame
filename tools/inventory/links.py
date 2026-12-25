@@ -108,18 +108,20 @@ def link_report(registry, sources, desktop, wasm_dir):
                          and ' f ' in line and line.endswith(':ungroup.cpp.obj') for line in native.splitlines())
     parent_abi = ['frame_wasm_change_parent_v1', 'frame_wasm_order_selection_v1', 'frame_wasm_write_parents_v1',
                   'frame_wasm_write_group_rows_v1', 'frame_wasm_write_owner_payload_v1', 'frame_wasm_target_links_v1',
-                  'frame_wasm_target_order_v1']
+                  'frame_wasm_target_order_v1', 'frame_wasm_freeze_targets_v1']
     parent_write = 'frame::editor::writeParent'
     # Release LTO folds the small write wrapper into the adapter. Require
     # the endpoint check from its own unit and the consumer in SceneStore.
     # The private build counts writes independently of symbol visibility.
     # Both graph operations may fold into their only desktop callers.
+    freezer = 'frame::editor::freezeTargetLocal'
     scheduler = 'frame::editor::targetOrder'
     validator = 'frame::editor::validTargetLinks'
     parent_symbols = ['frame::editor::parentTarget', 'frame::SceneStore::installParentFrame',
                       'frame::editor::writeGroupRow', 'frame::editor::writeOwnerPayload',
                       'frame::SceneStore::validTargetGraph', 'frame::SceneStore::updateTargetPlacement',
-                      'frame::SceneStore::readTargetGraph', 'frame::SceneStore::evaluateHierarchy']
+                      'frame::SceneStore::readTargetGraph', 'frame::SceneStore::evaluateHierarchy',
+                      'frame::SceneStore::deleteEntitiesWithUndo']
     if 'parent_edit.cpp' not in objects or not set(parent_symbols) <= pc:
         raise ValueError('Missing parent edit or SceneStore publication evidence')
     if (parent not in pc or (selection not in pc and not selection_sort)
@@ -154,6 +156,7 @@ def link_report(registry, sources, desktop, wasm_dir):
                    parentAssignment=dict(desktop=parent, publication=parent_symbols,
                                          validatorStandalone=validator in pc, wasmValidatorStandalone=validator in web,
                                          orderStandalone=scheduler in pc, wasmOrderStandalone=scheduler in web,
+                                         freezeStandalone=freezer in pc, wasmFreezeStandalone=freezer in web,
                                          writeStandalone=parent_write in pc, wasmWriteStandalone=parent_write in web,
                                          selection=selection, selectionStandalone=selection in pc,
                                          selectionSortHelper=selection_sort, wasmExports=parent_abi),

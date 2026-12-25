@@ -1508,6 +1508,54 @@ std::vector<EntityId> SceneStore::duplicateEntities(std::span<const EntityId> ro
     return newRoots;
 }
 
+// Stage the local changes before touching the live scene. The same
+// selection of active bindings serves recoverable and oversized deletes.
+bool SceneStore::freezeDeletedTargets(std::span<const EntityId> ids, std::span<const u8> removed,
+                                      TransformDeltaEntry& delta) const {
+    using Row = editor::TargetRow;
+    if (targetParams_.empty() || std::none_of(ids.begin(), ids.end(), [&](EntityId id) {
+            const auto it = targetParams_.find(id.raw);
+            return it != targetParams_.end() && it->second.targetGuid.isValid() &&
+                   (flags_[handles_.toDense(id)] & kEntityEnabled) != 0;
+        })) return true;
+
+    TargetGraph graph;
+    if (!readTargetGraph(graph, true)) return false;
+    if (graph.rows.empty()) return true;
+    const auto head = editor::targetOrder(graph.rows);
+    if (head == Row::none) return false;
+    const auto slot = [&](u32 i) { return handles_.toDense(graph.owners[i]); };
+    // A batch may remove the Target before the next hierarchy evaluation.
+    // In that case compute only the pose paths in this graph, in order.
+    std::vector<SceneFrame> pending;
+    if (hasDirtyTransforms()) pending.resize(graph.rows.size());
+    const auto pose = [&](u32 i) -> const SceneFrame* {
+        if (i == Row::none) return nullptr;
+        return pending.empty() ? &worldTransforms_[slot(i)] : &pending[i];
+    };
+    for (u32 i = head; i != Row::none; i = graph.rows[i].incoming) {
+        const auto& row = graph.rows[i];
+        const u32 s = slot(i);
+        const auto* parent = pose(row.parent);
+        if (!pending.empty()) pending[i] = targetWorldFrame(s, parent, pose(row.first));
+        if (row.first == Row::none || removed[s] || !removed[slot(row.first)]) continue;
+
+        const auto pivot = localPivots_[s].millimetres().translationVec();
+        const auto& local = localTransforms_[s];
+        editor::TargetFreeze freeze{local.packedMm(), (parent ? *parent : SceneFrame{}).packedMm(),
+                                     pose(i)->packedMm(), {pivot.x, pivot.y, pivot.z}};
+        if (!editor::freezeTargetLocal(freeze)) return false;
+        const auto after = local.updatedMm(freeze.local);
+        if (after == local) continue;
+        auto& item = delta.items.emplace_back();
+        item.id = graph.owners[i];
+        item.guid = guids_[s];
+        item.beforeLocal = local;
+        item.afterLocal = after;
+    }
+    return true;
+}
+
 bool SceneStore::deleteEntitiesWithUndo(std::span<const EntityId> ids, bool deleteSubtrees) {
     const u32 n = count();
     if (ids.empty() || n == 0u) return false;
@@ -1591,27 +1639,10 @@ bool SceneStore::deleteEntitiesWithUndo(std::span<const EntityId> ids, bool dele
         atomic_.failed = true;
         return false;
     }
+    TransformDeltaEntry freezeDelta{};
+    if (!freezeDeletedTargets(toDelete, seenSlot, freezeDelta)) return false;
     if (minEntryBytes > kMaxHistoryBytes) {
-        if (!targetParams_.empty()) {
-            std::vector<u8> frozenSlot(n, 0u);
-            for (EntityId id : toDelete) {
-                const u32 tSlot = handles_.toDense(id);
-                if (tSlot >= n || (flags_[tSlot] & kEntityEnabled) == 0u) continue;
-                auto tit = targetParams_.find(id.raw);
-                if (tit == targetParams_.end() || !tit->second.targetGuid.isValid()) continue;
-                const EntityId ownerId = findByGuid(tit->second.targetGuid);
-                if (!ownerId.isValid() || ownerId == id || isAncestorOf(ownerId, id)) continue;
-                const u32 ownerSlot = handles_.toDense(ownerId);
-                if (ownerSlot >= n || seenSlot[ownerSlot] || frozenSlot[ownerSlot]) continue;
-                frozenSlot[ownerSlot] = 1u;
-                const u32 pSlot = parentSlots_[ownerSlot];
-                const bool parentInherits = (pSlot < n && !seenSlot[pSlot] && kinds_[pSlot] != EntityKind::Cloner);
-                const Mat4d frozenLocal = parentInherits
-                    ? Mat4d::mulAffine(Mat4d::inverseAffine(worldTransforms_[pSlot].metres()), worldTransforms_[ownerSlot].metres())
-                    : worldTransforms_[ownerSlot].metres();
-                setLocalTransform(ownerId, frozenLocal);
-            }
-        }
+        for (const auto& item : freezeDelta.items) setLocalTransform(item.id, item.afterLocal);
         destroyEntitiesBatch(toDelete);
         clearHistory();
         return true;
@@ -1656,39 +1687,10 @@ bool SceneStore::deleteEntitiesWithUndo(std::span<const EntityId> ids, bool dele
         }
     }
 
-    // Freeze any surviving entity constrained by an enabled Target being deleted,
-    // recording the transform delta BEFORE the delete op in the same history entry
-    // so Undo restores the Target then authored local, and Redo freezes then deletes.
-    if (!targetParams_.empty()) {
-        TransformDeltaEntry freezeDelta{};
-        std::vector<u8> frozenSlot(n, 0u);
-        for (EntityId id : toDelete) {
-            const u32 tSlot = handles_.toDense(id);
-            if (tSlot >= n || (flags_[tSlot] & kEntityEnabled) == 0u) continue;
-            auto tit = targetParams_.find(id.raw);
-            if (tit == targetParams_.end() || !tit->second.targetGuid.isValid()) continue;
-            const EntityId ownerId = findByGuid(tit->second.targetGuid);
-            if (!ownerId.isValid() || ownerId == id || isAncestorOf(ownerId, id)) continue;
-            const u32 ownerSlot = handles_.toDense(ownerId);
-            if (ownerSlot >= n || seenSlot[ownerSlot] || frozenSlot[ownerSlot]) continue;
-            frozenSlot[ownerSlot] = 1u;
-            const auto beforeLocal = localTransforms_[ownerSlot];
-            const u32 pSlot = parentSlots_[ownerSlot];
-            const bool parentInherits = (pSlot < n && kinds_[pSlot] != EntityKind::Cloner);
-            const Mat4d frozenLocal = parentInherits
-                ? Mat4d::mulAffine(Mat4d::inverseAffine(worldTransforms_[pSlot].metres()), worldTransforms_[ownerSlot].metres())
-                : worldTransforms_[ownerSlot].metres();
-            TransformDeltaEntry::Item item{};
-            item.id          = ownerId;
-            item.guid        = guids_[ownerSlot];
-            item.beforeLocal = beforeLocal;
-            item.afterLocal  = frozenLocal;
-            freezeDelta.items.push_back(item);
-            setLocalTransform(ownerId, frozenLocal);
-        }
-        if (!freezeDelta.items.empty()) {
-            hist.ops.push_back(std::move(freezeDelta));
-        }
+    // Record before the delete so Undo restores the Target first.
+    if (!freezeDelta.items.empty()) {
+        for (const auto& item : freezeDelta.items) setLocalTransform(item.id, item.afterLocal);
+        hist.ops.push_back(std::move(freezeDelta));
     }
 
     HistoryBatchDeleteOp compactBatch{};

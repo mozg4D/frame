@@ -431,6 +431,10 @@ construction. Verify every world transform and direct source list in the
 current builds. Record the number of projected Targets in all builds.
 Earlier desktop releases produced a smaller reply with null Target bounds.
 
+Use `node tests/document-timings.mjs --freeze` to delete an active
+Target from a 35-row scene, Undo and Redo. Check the owner's local
+and world axes and the presence of the Target outside the timer.
+
 Use `node tests/document-timings.mjs --aim` to enable the parent's
 Target above an independently constrained child. Measure the update,
 Undo and Redo among 31 unrelated rows. Inspect the child's origin and
@@ -758,6 +762,14 @@ matrices and public projections of the origin and unit X after binding,
 disable, Undo, Redo and enable. Include a goal 1e-8 mm away and one at a
 world X of 2^54 mm. Require 33 states on each side and a positive count
 of calls to `targetOrder` during the private trace.
+
+Run `targetDeletion` through the direct and Hub adapters. Compare both
+frames, the surviving goals and history depth over 42 states per host.
+Deleting the active goal freezes the current orientation. If an enabled
+goal loses to another binding, deleting the loser leaves the authored
+frame untouched. Check this again by disabling the survivor after Redo.
+Keep the child's local X at 42.25 mm under a parent at 2^54 mm. Require
+a call to `freezeTargetLocal` for each active removal in the private builds.
 
 Count successful `writeGroupRow` transitions in the private builds.
 The temporary wrapper fixture requires 18 inserts and 14 removals.
