@@ -961,16 +961,12 @@ static bool exportSceneToGlbBytesImpl(const SceneStore& scene,
     for (size_t i = 0; i < usedAssets.size(); ++i) {
         if (!usedAssets[i]) continue;
         const auto& asset = scene.textureAssets()[i];
-        std::vector<u8> externalBytes;
         std::span<const u8> data = asset.encodedBytes;
         if (data.empty()) {
             if (asset.path.empty()) return false;
-            if (!readGltfFileBytes(pathFromUtf8(asset.path), externalBytes, std::numeric_limits<u32>::max(), nullptr)) {
-                assetToImage[i] = static_cast<u32>(images.size());
-                images.push_back({0, asset.path, {}, asset.path});
-                continue;
-            }
-            data = externalBytes;
+            assetToImage[i] = static_cast<u32>(images.size());
+            images.push_back({0, asset.path, {}, asset.path});
+            continue;
         }
         const std::string mime = imageMime(data);
         if (mime.empty()) return false;
