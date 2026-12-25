@@ -1357,6 +1357,13 @@ bool parseDxfWeb(std::span<const u8> bytes,
     std::unordered_set<std::string> trail;
     auto visit = [&](auto& self, const std::vector<DxfRecord>& list, const Affine12& m,
                      const std::string& inherited, bool visible) -> DxfStatus {
+        if (list.empty()) {
+            if (++out.report.expanded > 2000000u) {
+                fatalMsg = "expanded entity limit";
+                return DxfStatus::Fatal;
+            }
+            return DxfStatus::Ok;
+        }
         for (size_t i = 0; i < list.size(); ++i) {
             const auto& r = list[i];
             const auto& a = r.tags;
@@ -1432,6 +1439,11 @@ bool parseDxfWeb(std::span<const u8> bytes,
                         } else {
                             for (int row = 0; row < rows && est == DxfStatus::Ok; ++row) {
                                 for (int col = 0; col < cols && est == DxfStatus::Ok; ++col) {
+                                    if (++out.report.expanded > 2000000u) {
+                                        fatalMsg = "expanded entity limit";
+                                        est = DxfStatus::Fatal;
+                                        break;
+                                    }
                                     const Vec3d placement = insertPt + dxfTransform(rotation, {col * colSp, row * rowSp, 0.0});
                                     Affine12 basis = dxfMul(rotation, scaleM);
                                     const Vec3d shift = placement - dxfTransform(basis, bit->second.base);

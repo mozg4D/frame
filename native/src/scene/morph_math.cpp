@@ -749,7 +749,8 @@ void evaluateCompiled(const CompiledModel& cm,
     outPts = cm.refMap.pts;
     for (size_t i = 0; i < cm.morphs.size(); ++i) {
         const auto& m = cm.morphs[i];
-        const f64 q = (i < values.size()) ? values[i] : m.value;
+        const f64 rawQ = (i < values.size()) ? values[i] : m.value;
+        const f64 q = std::isfinite(rawQ) ? rawQ : 0.0;
         if (m.nativeCurves) {
             evaluateCompiledNative(m, q, outPts, cm.inOut, cm.refMap.pts);
         } else if (m.directDeltas && !m.deltas.empty()) {
@@ -956,8 +957,8 @@ InverseResult runLocalInverse(const CompiledSubset& subset,
     }
 
     const size_t mAct = indices.size();
-    const f64 tolerance = options.tolerance;
-    const f64 damping   = options.damping;
+    const f64 tolerance = (std::isfinite(options.tolerance) && options.tolerance > 0.0) ? options.tolerance : 1e-6;
+    const f64 damping   = (std::isfinite(options.damping) && options.damping >= 0.0) ? options.damping : 1e-4;
     u32 iterations = 0u;
     std::vector<std::vector<f64>> columns(mAct, std::vector<f64>(resLen, 0.0));
     std::vector<f64> qs, resTmp, A(mAct * mAct), rhs(mAct), stepVec, nextVals, candRes;
@@ -2278,12 +2279,28 @@ PointMap evaluateModel(const MorphModel& model, std::span<const f64> values) {
 InverseResult solveInverse(const MorphModel& model,
                            std::span<const InverseTarget> targets,
                            const InverseOptions& options) {
-    const CompiledSubset subset = buildInverseSubset(model, targets);
-    std::vector<f64> original(model.morphs.size(), 0.0);
-    for (size_t i = 0; i < model.morphs.size(); ++i) original[i] = model.morphs[i].value;
+    InverseOptions safeOpts = options;
+    safeOpts.tolerance = (std::isfinite(options.tolerance) && options.tolerance > 0.0) ? options.tolerance : 1e-6;
+    safeOpts.damping   = (std::isfinite(options.damping) && options.damping >= 0.0) ? options.damping : 1e-4;
 
-    const InverseResult first = runLocalInverse(subset, original, targets, options);
-    if (first.error <= options.tolerance || first.active == 0u || !options.restart) {
+    std::vector<f64> original(model.morphs.size(), 0.0);
+    for (size_t i = 0; i < model.morphs.size(); ++i) {
+        original[i] = std::isfinite(model.morphs[i].value) ? model.morphs[i].value : 0.0;
+    }
+
+    if (targets.empty()) {
+        return {std::move(original), 0u, 0.0, false, 0u, false, 0u};
+    }
+    for (const auto& t : targets) {
+        if (!std::isfinite(t.position.x) || !std::isfinite(t.position.y) || !std::isfinite(t.position.z) ||
+            !std::isfinite(t.weight)) {
+            return {std::move(original), 0u, 0.0, false, 0u, false, 0u};
+        }
+    }
+
+    const CompiledSubset subset = buildInverseSubset(model, targets);
+    const InverseResult first = runLocalInverse(subset, original, targets, safeOpts);
+    if (first.error <= safeOpts.tolerance || first.active == 0u || !safeOpts.restart) {
         return first;
     }
 
@@ -2311,7 +2328,7 @@ InverseResult solveInverse(const MorphModel& model,
         for (f64 sign : {1.0, -1.0}) {
             std::vector<f64> seeded = original;
             seeded[mi] = std::max(lo, std::min(hi, original[mi] + sign * (hi - lo) * 0.1));
-            const InverseResult cand = runLocalInverse(subset, seeded, targets, options);
+            const InverseResult cand = runLocalInverse(subset, seeded, targets, safeOpts);
             if (cand.error < best.error - 1e-6 ||
                 (cand.error <= options.tolerance && best.error <= options.tolerance && distSq(cand) < distSq(best))) {
                 best = cand;

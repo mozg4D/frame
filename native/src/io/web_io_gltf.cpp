@@ -1407,11 +1407,21 @@ bool decodeGltfWeb(std::span<const u8> primaryBytes,
     }
 
     std::vector<u8> seenNode(nodeCount, 0u);
-    auto visitNode = [&](auto&& self, i32 id, i32 parentObjIdx) -> void {
-        if (id < 0 || static_cast<size_t>(id) >= nodeCount || seenNode[static_cast<size_t>(id)]) return;
+    struct NodeTask { i32 id; i32 parentObjIdx; };
+    std::vector<NodeTask> stack;
+    stack.reserve(roots.size() + 64u);
+    for (size_t ri = roots.size(); ri-- > 0;) stack.push_back({roots[ri], -1});
+
+    while (!stack.empty()) {
+        const NodeTask task = stack.back();
+        stack.pop_back();
+        const i32 id = task.id;
+        const i32 parentObjIdx = task.parentObjIdx;
+        if (id < 0 || static_cast<size_t>(id) >= nodeCount || seenNode[static_cast<size_t>(id)]) continue;
+        if (out.objects.size() >= 1000000u) break;
         seenNode[static_cast<size_t>(id)] = 1u;
         const JVal& n = nodesVal->arr[static_cast<size_t>(id)];
-        if (n.kind != JVal::Kind::Object) return;
+        if (n.kind != JVal::Kind::Object) continue;
         if (n.get("skin") && std::find(out.report.ignoredFeatures.begin(), out.report.ignoredFeatures.end(), "skin") == out.report.ignoredFeatures.end()) {
             out.report.ignoredFeatures.push_back("skin");
         }
@@ -1511,14 +1521,12 @@ bool decodeGltfWeb(std::span<const u8> primaryBytes,
         }
 
         if (const JVal* ch = n.get("children"); ch && ch->kind == JVal::Kind::Array) {
-            for (const auto& cv : ch->arr) {
-                i64 ci = -1;
-                if (cv.isSafeInt(ci)) self(self, static_cast<i32>(ci), thisObjIdx);
+            for (size_t ci = ch->arr.size(); ci-- > 0;) {
+                i64 cid = -1;
+                if (ch->arr[ci].isSafeInt(cid)) stack.push_back({static_cast<i32>(cid), thisObjIdx});
             }
         }
-    };
-
-    for (i32 r : roots) visitNode(visitNode, r, -1);
+    }
 
     auto anyObjHasMesh = [&]() {
         for (const auto& o : out.objects) if (o.meshIndex >= 0) return true;
