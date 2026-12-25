@@ -204,14 +204,46 @@ Vec2d loopWitnessPoint(const Loop2d& lp) {
     return sum * (1.0 / static_cast<f64>(n));
 }
 
+bool isFiniteVec3(const Vec3d& v) {
+    return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+}
+
+void collectSegmentTouchParams(const Vec2d& a0, const Vec2d& a1,
+                               const Vec2d& b0, const Vec2d& b1,
+                               std::vector<f64>& outTs) {
+    const Vec2d r = a1 - a0;
+    const f64 r2 = dot(r, r);
+    if (r2 <= 1e-24) return;
+    const Vec2d s = b1 - b0;
+    const f64 denom = cross2(r, s);
+    if (std::abs(denom) > 1e-13 * std::sqrt(r2 * std::max(dot(s, s), 1e-24))) {
+        const Vec2d qp = b0 - a0;
+        const f64 t = cross2(qp, s) / denom;
+        const f64 u = cross2(qp, r) / denom;
+        if (t > 1e-9 && t < 1.0 - 1e-9 && u >= -1e-9 && u <= 1.0 + 1e-9) {
+            outTs.push_back(t);
+        }
+    } else {
+        Vec2d c{};
+        for (const Vec2d& bp : {b0, b1}) {
+            if (pointToSegmentDistSq2D(bp, a0, a1, c) <= 1e-12) {
+                const f64 t = dot(bp - a0, r) / r2;
+                if (t > 1e-9 && t < 1.0 - 1e-9) outTs.push_back(t);
+            }
+        }
+    }
+}
+
 bool sampleCageWorld3D(const SplineCageData& rawCage, const Mat4d& worldMatrix, f64 coordScale,
                        std::vector<std::vector<Vec3d>>& outClosedLoops) {
     outClosedLoops.clear();
-    if (rawCage.vertices.empty() || rawCage.segments.empty()) return false;
+    if (rawCage.vertices.empty() || rawCage.segments.empty() || !std::isfinite(coordScale) || coordScale <= 0.0) {
+        return false;
+    }
 
     SplineCageData cage = rawCage;
     // Use tight sampling for accurate curved stock areas & clearances
-    cage.approxAngle = std::clamp(std::min(cage.approxAngle > 0.0 ? cage.approxAngle : 5.0, 3.0), 0.5, 10.0);
+    cage.approxAngle = std::clamp(std::min(std::isfinite(cage.approxAngle) && cage.approxAngle > 0.0 ? cage.approxAngle : 5.0, 3.0), 0.5, 10.0);
 
     std::vector<spline_edit::SampledPolyline> paths;
     if (!spline_sampling::sampleSplineCagePaths(cage, 1.0, paths)) return false;
@@ -226,6 +258,7 @@ bool sampleCageWorld3D(const SplineCageData& rawCage, const Mat4d& worldMatrix, 
         loop.reserve(path.points.size());
         for (const auto& pt : path.points) {
             const Vec3d wp = worldMatrix.transformPoint(pt * coordScale);
+            if (!isFiniteVec3(wp)) return false;
             if (!loop.empty() && length(wp - loop.back()) <= 1e-7) continue;
             loop.push_back(wp);
         }
@@ -381,6 +414,55 @@ ShapeDistResult shapeToShapeDistance(const Shape2d& a, const Shape2d& b) {
                 }
             }
         }
+        // Catch vertex-meeting overlaps where edge-0 witnesses stay disjoint and no edges strictly cross.
+        auto checkVertsAndMidpoints = [&](const Shape2d& src, const Shape2d& dst) -> bool {
+            std::vector<f64> ts;
+            for (const auto& lp : src.loops) {
+                const size_t nl = lp.pts.size();
+                for (size_t i = 0; i < nl; ++i) {
+                    const Vec2d& p0 = lp.pts[i];
+                    if (pointInShapeEvenOdd(p0, dst)) {
+                        Vec2d c{};
+                        if (pointToShapeEdgeDist(p0, dst, c) > 1e-6) {
+                            out.overlapping = true;
+                            out.gapMm = 0.0;
+                            out.pointA = p0;
+                            out.pointB = p0;
+                            return true;
+                        }
+                    }
+                    const Vec2d& p1 = lp.pts[(i + 1u) % nl];
+                    Box2d eb; eb.expand(p0); eb.expand(p1);
+                    ts.clear();
+                    ts.push_back(0.0);
+                    ts.push_back(1.0);
+                    for (const auto& dlp : dst.loops) {
+                        if (box2DistSq(eb, dlp.box) > 1e-12) continue;
+                        const size_t dn = dlp.pts.size();
+                        for (size_t j = 0; j < dn; ++j) {
+                            collectSegmentTouchParams(p0, p1, dlp.pts[j], dlp.pts[(j + 1u) % dn], ts);
+                        }
+                    }
+                    std::sort(ts.begin(), ts.end());
+                    for (size_t k = 0; k + 1u < ts.size(); ++k) {
+                        if (ts[k + 1u] - ts[k] <= 1e-7) continue;
+                        const Vec2d mid = p0 + (p1 - p0) * (0.5 * (ts[k] + ts[k + 1u]));
+                        if (pointInShapeEvenOdd(mid, dst)) {
+                            Vec2d c{};
+                            if (pointToShapeEdgeDist(mid, dst, c) > 1e-6) {
+                                out.overlapping = true;
+                                out.gapMm = 0.0;
+                                out.pointA = mid;
+                                out.pointB = mid;
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            return false;
+        };
+        if (checkVertsAndMidpoints(a, b) || checkVertsAndMidpoints(b, a)) return out;
     }
 
     // 2. Minimum segment-to-segment distance across all loops
@@ -427,6 +509,11 @@ StockSheetReport auditStockSheet(const StockSheetInput& input) {
     StockSheetReport rep{};
     rep.id = input.id;
     rep.name = input.name;
+    if (!std::isfinite(input.cutterAllowanceMm) || !std::isfinite(input.edgeAllowanceMm) ||
+        !std::isfinite(input.coordScale) || input.coordScale <= 0.0) {
+        rep.error = "Stock audit allowances and coordScale must be finite";
+        return rep;
+    }
     rep.cutterAllowanceMm = std::max(0.0, input.cutterAllowanceMm);
     rep.edgeAllowanceMm   = std::max(0.0, input.edgeAllowanceMm);
 
@@ -487,21 +574,18 @@ StockSheetReport auditStockSheet(const StockSheetInput& input) {
             Vec2d outsidePt{};
             Vec2d closestBorderPt{};
             f64 maxOutsideDist = 0.0;
-            f64 minEdgeDist = kInf;
+            f64 minEdgeDistSq = kInf;
             Vec2d bestContourEdgePt{};
             Vec2d bestSheetEdgePt{};
+            std::vector<f64> edgeTs;
 
             for (const auto& lp : shapes[i].loops) {
                 const size_t m = lp.pts.size();
                 for (size_t pi = 0; pi < m; ++pi) {
                     const Vec2d& pt = lp.pts[pi];
+                    const Vec2d& ptNext = lp.pts[(pi + 1u) % m];
                     Vec2d borderPt{};
                     const f64 ed = pointToShapeEdgeDist(pt, sheetShape, borderPt);
-                    if (ed < minEdgeDist) {
-                        minEdgeDist = ed;
-                        bestContourEdgePt = pt;
-                        bestSheetEdgePt = borderPt;
-                    }
                     if (!pointInShapeEvenOdd(pt, sheetShape) && ed > 1e-4) {
                         anyOutside = true;
                         if (ed > maxOutsideDist) {
@@ -510,22 +594,101 @@ StockSheetReport auditStockSheet(const StockSheetInput& input) {
                             closestBorderPt = borderPt;
                         }
                     }
-                    const Vec2d& ptNext = lp.pts[(pi + 1u) % m];
+                    Box2d segBox; segBox.expand(pt); segBox.expand(ptNext);
+                    edgeTs.clear();
+                    edgeTs.push_back(0.0);
+                    edgeTs.push_back(1.0);
                     for (const auto& slp : sheetShape.loops) {
                         const size_t sm = slp.pts.size();
-                        for (size_t sj = 0; sj < sm; ++sj) {
-                            Vec2d hit{};
-                            if (segmentsStrictlyCross2D(pt, ptNext, slp.pts[sj], slp.pts[(sj + 1u) % sm], hit)) {
+                        if (box2DistSq(segBox, slp.box) < minEdgeDistSq) {
+                            for (size_t sj = 0; sj < sm; ++sj) {
+                                Vec2d cA{}, cB{};
+                                const f64 d2 = segmentSegmentDistSq2D(pt, ptNext, slp.pts[sj], slp.pts[(sj + 1u) % sm], cA, cB);
+                                if (d2 < minEdgeDistSq) {
+                                    minEdgeDistSq = d2;
+                                    bestContourEdgePt = cA;
+                                    bestSheetEdgePt = cB;
+                                }
+                            }
+                        }
+                        if (box2DistSq(segBox, slp.box) <= 1e-12) {
+                            for (size_t sj = 0; sj < sm; ++sj) {
+                                const Vec2d& s0 = slp.pts[sj];
+                                const Vec2d& s1 = slp.pts[(sj + 1u) % sm];
+                                Vec2d hit{};
+                                if (segmentsStrictlyCross2D(pt, ptNext, s0, s1, hit)) {
+                                    anyOutside = true;
+                                    if (maxOutsideDist <= 0.0) {
+                                        outsidePt = hit;
+                                        closestBorderPt = hit;
+                                    }
+                                }
+                                collectSegmentTouchParams(pt, ptNext, s0, s1, edgeTs);
+                            }
+                        }
+                    }
+                    // Catch edges straddling a concave sheet bay through reflex vertices.
+                    std::sort(edgeTs.begin(), edgeTs.end());
+                    for (size_t k = 0; k + 1u < edgeTs.size(); ++k) {
+                        if (edgeTs[k + 1u] - edgeTs[k] <= 1e-7) continue;
+                        const Vec2d mid = pt + (ptNext - pt) * (0.5 * (edgeTs[k] + edgeTs[k + 1u]));
+                        if (!pointInShapeEvenOdd(mid, sheetShape)) {
+                            Vec2d mp{};
+                            const f64 md = pointToShapeEdgeDist(mid, sheetShape, mp);
+                            if (md > 1e-4) {
                                 anyOutside = true;
-                                if (maxOutsideDist <= 0.0) {
-                                    outsidePt = hit;
-                                    closestBorderPt = hit;
+                                if (md > maxOutsideDist) {
+                                    maxOutsideDist = md;
+                                    outsidePt = mid;
+                                    closestBorderPt = mp;
                                 }
                             }
                         }
                     }
                 }
+                const Vec2d cw = loopWitnessPoint(lp);
+                if (pointInShapeEvenOdd(cw, shapes[i]) && !pointInShapeEvenOdd(cw, sheetShape)) {
+                    Vec2d mp{};
+                    const f64 md = pointToShapeEdgeDist(cw, sheetShape, mp);
+                    if (md > 1e-4) {
+                        anyOutside = true;
+                        if (md > maxOutsideDist) {
+                            maxOutsideDist = md;
+                            outsidePt = cw;
+                            closestBorderPt = mp;
+                        }
+                    }
+                }
             }
+            // Catch reflex sheet vertices and interior sheet holes enveloped by this contour.
+            for (const auto& slp : sheetShape.loops) {
+                for (const Vec2d& sv : slp.pts) {
+                    if (pointInShapeEvenOdd(sv, shapes[i])) {
+                        Vec2d cp{};
+                        const f64 cd = pointToShapeEdgeDist(sv, shapes[i], cp);
+                        if (cd > 1e-4) {
+                            anyOutside = true;
+                            if (cd > maxOutsideDist) {
+                                maxOutsideDist = cd;
+                                outsidePt = sv;
+                                closestBorderPt = sv;
+                            }
+                        }
+                    }
+                }
+                const Vec2d hw = loopWitnessPoint(slp);
+                if (!pointInShapeEvenOdd(hw, sheetShape) && pointInShapeEvenOdd(hw, shapes[i])) {
+                    Vec2d hp{};
+                    const f64 hd = pointToShapeEdgeDist(hw, sheetShape, hp);
+                    anyOutside = true;
+                    if (hd > maxOutsideDist) {
+                        maxOutsideDist = hd;
+                        outsidePt = hw;
+                        closestBorderPt = hp;
+                    }
+                }
+            }
+            const f64 minEdgeDist = std::sqrt(std::max(0.0, minEdgeDistSq));
 
             if (anyOutside) {
                 cout.outOfBounds = true;

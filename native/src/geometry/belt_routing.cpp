@@ -11,6 +11,10 @@ namespace {
 
 constexpr f64 kEps = 1e-10;
 
+inline bool isFiniteVec3(const Vec3d& v) {
+    return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+}
+
 Vec3d safeNormalize(const Vec3d& v, const Vec3d& fallback) {
     const f64 len = length(v);
     return len > 1e-12 ? (v * (1.0 / len)) : fallback;
@@ -231,6 +235,16 @@ BeltRouteResult solveBeltRoute(const BeltRouteInput& input) {
     res.closed  = input.closed;
     res.section = input.section;
 
+    if (!std::isfinite(input.initialTwistDeg) ||
+        !std::isfinite(input.section.width) ||
+        !std::isfinite(input.section.backingOffset) ||
+        !std::isfinite(input.section.tipOffset) ||
+        (input.hasStartAttachment && !isFiniteVec3(input.startAttachment)) ||
+        (input.hasEndAttachment && !isFiniteVec3(input.endAttachment))) {
+        res.error = "Belt route inputs must be finite";
+        return res;
+    }
+
     const size_t n = input.rollers.size();
     if (n == 0u) {
         if (!input.closed && input.hasStartAttachment && input.hasEndAttachment) {
@@ -271,8 +285,13 @@ BeltRouteResult solveBeltRoute(const BeltRouteInput& input) {
     std::vector<bool> oddHalfTwists(n, false);
     f64 twistAccum = input.initialTwistDeg;
     for (size_t i = 0; i < n; ++i) {
-        if (!(input.rollers[i].pitchRadius > 0.0) || !std::isfinite(input.rollers[i].pitchRadius)) {
-            res.error = "Roller pitchRadius must be finite and positive";
+        if (!isFiniteVec3(input.rollers[i].center) ||
+            !isFiniteVec3(input.rollers[i].axis) ||
+            !(length(input.rollers[i].axis) > 1e-12) ||
+            !std::isfinite(input.rollers[i].pitchRadius) ||
+            !(input.rollers[i].pitchRadius > 0.0) ||
+            !std::isfinite(input.rollers[i].twistAfterDeg)) {
+            res.error = "Roller parameters must be finite with positive pitchRadius and non-zero axis";
             return res;
         }
         axes[i] = safeNormalize(input.rollers[i].axis, Vec3d{0.0, 1.0, 0.0});
@@ -658,28 +677,47 @@ bool buildBeltSurfaceCage(const BeltRouteResult& route,
         }
     }
 
-    // Longitudinal edges: railEdge[r][c] connects ring r corner c -> ring (r+1)%R corner c
+    // Longitudinal edges: railEdge[r][c] connects ring r corner c -> ring (r+1)%R corner c.
+    // On closed routes with an odd half-twist (e.g. 180-deg Möbius), pick cyclic corner shift minimizing seam jump.
+    int closeShift = 0;
+    if (route.closed && R >= 2u) {
+        f64 bestCost = std::numeric_limits<f64>::infinity();
+        for (int shift = 0; shift < 4; ++shift) {
+            f64 cost = 0.0;
+            for (int c = 0; c < 4; ++c) {
+                const Vec3d d = outCage.vertices[ringVerts[0][(c + shift) % 4]].pos -
+                                outCage.vertices[ringVerts[R - 1u][c]].pos;
+                cost += dot(d, d);
+            }
+            if (cost < bestCost) {
+                bestCost = cost;
+                closeShift = shift;
+            }
+        }
+    }
     const size_t stripCount = route.closed ? R : (R - 1u);
     std::vector<std::array<u32, 4>> railEdge(stripCount);
     for (size_t r = 0; r < stripCount; ++r) {
         const size_t rn = (r + 1u) % R;
+        const int shift = (route.closed && r + 1u == R) ? closeShift : 0;
         for (int c = 0; c < 4; ++c) {
-            railEdge[r][c] = addEdge(ringVerts[r][c], ringVerts[rn][c]);
+            railEdge[r][c] = addEdge(ringVerts[r][c], ringVerts[rn][(c + shift) % 4]);
         }
     }
 
     // Build 4 quad cells per strip
     for (size_t r = 0; r < stripCount; ++r) {
         const size_t rn = (r + 1u) % R;
+        const int shift = (route.closed && r + 1u == R) ? closeShift : 0;
         for (int c = 0; c < 4; ++c) {
             const int cn = (c + 1) % 4;
             SplineCell cell{};
             cell.gridKind = 1u;
             cell.loops.push_back({
-                {ringEdge[r][c],  false},
-                {railEdge[r][cn], false},
-                {ringEdge[rn][c], true},
-                {railEdge[r][c],  true},
+                {ringEdge[r][c],                  false},
+                {railEdge[r][cn],                 false},
+                {ringEdge[rn][(c + shift) % 4],   true},
+                {railEdge[r][c],                  true},
             });
             outCage.sourceCells.push_back(std::move(cell));
         }
