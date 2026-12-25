@@ -227,6 +227,18 @@ constexpr DinBoltRow kDinBolt965[] = {
     {"M8",    8.0, 14.5, 4.00, 8.7, 4.15, 1.25}, {"M10",  10.0, 18.0, 5.00, 9.6, 5.05, 1.50},
 };
 
+// Washer-head wood screws. Nominal shank envelope only, no pitch specification.
+// Head dimensions from Art. 9250, drive choices and length series in tests/hardware-*-reference.json.
+constexpr DinBoltRow kWoodTX[] = {
+    {"D3", 3, 9, 2.2, 2.8, 1.2, 0},  // TX10
+    {"D4", 4, 12, 3, 3.95, 1.6, 0},  // TX20
+    {"D4.5", 4.5, 13, 3.2, 4.5, 1.9, 0},  // TX25
+    {"D5", 5, 14, 3.5, 4.5, 2, 0},  // TX25
+    {"D6", 6, 15, 3.8, 5.6, 2.4, 0},  // TX30
+    {"D8", 8, 20, 4.6, 6.75, 2.8, 0},  // TX40
+    {"D10", 10, 25, 5, 6.75, 3.2, 0},  // TX40
+};
+
 constexpr DinBoltRow kDinBolt7982[] = {
     {"ST2.2", 2.2,  4.3, 1.3, 2.4, 1.10, 0.8}, {"ST2.9", 2.9,  5.5, 1.7, 3.0, 1.40, 1.1},
     {"ST3.5", 3.5,  6.8, 2.1, 4.2, 1.80, 1.3}, {"ST4.2", 4.2,  8.1, 2.5, 4.7, 2.35, 1.4},
@@ -273,6 +285,7 @@ std::string_view canonicalBoltLabel(std::string_view raw) {
     if (raw == "DIN933"  || raw == "DIN 933")                           return "DIN 933";
     if (raw == "DIN965"  || raw == "DIN 965 H")                         return "DIN 965 H";
     if (raw == "DIN7991" || raw == "DIN 7991")                          return "DIN 7991";
+    if (raw == "WoodTX" || raw == "Wood TX flange") return "Wood TX flange";
     if (raw == "DIN7982" || raw == "DIN 7982 C-H")                      return "DIN 7982 C-H";
     return "DIN 912";
 }
@@ -410,6 +423,41 @@ struct SolidCageBuilder {
             pts.push_back({std::cos(a) * rad, std::sin(a) * rad});
         }
         return makePolyProfile(std::move(pts), false);
+    }
+
+    // Six alternating pairs of tangent circular arcs. Split at the radial extrema.
+    static Profile2D makeTxProfile(f64 diameter) {
+        Profile2D out;
+        out.soft = true;
+        const f64 step = kTwoPi / 12.0;
+        const f64 R = diameter * 0.5, r = 0.1 * R, a = R - r, b = 0.72 * R;
+        const f64 fillet = (a*a + b*b - 2*a*b*std::cos(step) - r*r)
+                         / (2 * (r + a*std::cos(step) - b));
+        auto polar = [step](f64 radius, int n) {
+            return Vec2d{radius * std::cos(step*n), radius * std::sin(step*n)};
+        };
+        auto arc = [&](Vec2d start, Vec2d end, Vec2d center) {
+            const f64 x = start.x - center.x, y = start.y - center.y;
+            const f64 u = end.x - center.x, v = end.y - center.y;
+            const f64 k = (4.0 / 3.0) * std::tan(0.25 * std::atan2(x*v-y*u, x*u+y*v));
+            out.points.push_back(start);
+            out.handles.push_back({Vec2d{-k*y, k*x}, Vec2d{k*v, -k*u}});
+        };
+        for (int n = 0; n < 12; ++n) {
+            const int peak = n + n % 2, valley = n + 1 - n % 2;
+            const Vec2d c = polar(a, peak), d = polar(b + fillet, valley);
+            const f64 t = r / (r + fillet);
+            const Vec2d join{c.x + t*(d.x-c.x), c.y + t*(d.y-c.y)};
+            const Vec2d top = polar(R, peak), bottom = polar(b, valley);
+            if (n % 2) {
+                arc(bottom, join, d);
+                arc(join, top, c);
+            } else {
+                arc(top, join, c);
+                arc(join, bottom, d);
+            }
+        }
+        return out;
     }
 
     // Matches index.html xe(e, t=1)
@@ -1014,6 +1062,7 @@ bool buildParamSolidCageUnified(const ParamSolidDesc& desc,
         const bool isFlange  = (boltLabel == "DIN 6921");
         const bool isCsk7991 = (boltLabel == "DIN 7991");
         const bool isCsk965  = (boltLabel == "DIN 965 H");
+        const bool isWood = (boltLabel == "Wood TX flange");
         const bool isCsk7982 = (boltLabel == "DIN 7982 C-H");
         const bool isBtn7380 = (boltLabel == "ISO 7380-1");
         const bool isPan7985 = (boltLabel == "DIN 7985 H");
@@ -1023,6 +1072,7 @@ bool buildParamSolidCageUnified(const ParamSolidDesc& desc,
             isFlange  ? lookupDinRow(kDinBolt6921, sizeStr, "M6") :
             isCsk7991 ? lookupDinRow(kDinBolt7991, sizeStr, "M6") :
             isCsk965  ? lookupDinRow(kDinBolt965,  sizeStr, "M6") :
+            isWood ? lookupDinRow(kWoodTX, sizeStr, "D6") :
             isCsk7982 ? lookupDinRow(kDinBolt7982, sizeStr, "ST4.2") :
             isBtn7380 ? lookupDinRow(kIsoBolt7380, sizeStr, "M6") :
             isPan7985 ? lookupDinRow(kDinBolt7985, sizeStr, "M6") :
@@ -1045,7 +1095,7 @@ bool buildParamSolidCageUnified(const ParamSolidDesc& desc,
         const f64 p = isCsk ? 0.0 : o;
 
         std::vector<u32> mRing;
-        if (isCsk7982) {
+        if (isCsk7982 || isWood) {
             const u32 tipV = b.addV({0.0, -c, 0.0});
             mRing = addCirc(r * 0.5, -c + std::min(0.85 * r, 0.4 * (c - o)));
             for (u32 v : mRing) b.addBar(tipV, v);
@@ -1058,7 +1108,13 @@ bool buildParamSolidCageUnified(const ParamSolidDesc& desc,
         const auto gRing = addCirc(r * 0.5, d);
         b.connectRings(mRing, gRing);
 
-        if (isHex933) {
+        if (isWood) {
+            const auto rim = addCirc(s * 0.5, 0.30 * o);
+            b.connectRings(addCirc(s * 0.5, 0.0), rim);
+            const auto shoulder = addCirc(s * 0.37, 0.30 * o);
+            const auto top = addCirc(s * 0.28, o);
+            b.connectRings(shoulder, top);
+        } else if (isHex933) {
             const Profile2D hexP = SolidCageBuilder::makeHexProfile(a);
             b.connectRings(b.addRing(hexP, 0.0), b.addRing(hexP, o));
         } else if (isFlange) {
@@ -1098,9 +1154,12 @@ bool buildParamSolidCageUnified(const ParamSolidDesc& desc,
             }
         }
 
-        const bool hasHexDrive = isCsk7991 || isBtn7380 || (!isHex933 && !isFlange && !isCsk965 && !isCsk7982 && !isPan7985);
+        const bool hasHexDrive = isCsk7991 || isBtn7380 || (!isWood && !isHex933 && !isFlange && !isCsk965 && !isCsk7982 && !isPan7985);
         const bool hasPhDrive  = isCsk965 || isCsk7982 || isPan7985;
-        if (hasHexDrive) {
+        if (isWood) {
+            const Profile2D tx = SolidCageBuilder::makeTxProfile(a);
+            b.connectRings(b.addRing(tx, p), b.addRing(tx, p - i));
+        } else if (hasHexDrive) {
             const Profile2D hexP = SolidCageBuilder::makeHexProfile(a);
             b.connectRings(b.addRing(hexP, p), b.addRing(hexP, p - i));
         } else if (hasPhDrive) {
@@ -1453,7 +1512,7 @@ std::vector<std::string> hardwareTypesForShape(SplineShapeType shape) {
         return {"DIN 125", "DIN 9021", "DIN 6797J", "DIN 127A"};
     }
     if (shape == SplineShapeType::Bolt) {
-        return {"ISO 7380-1", "DIN 7985 H", "DIN 6921", "DIN 933", "DIN 965 H", "DIN 7991", "DIN 912", "DIN 7982 C-H"};
+        return {"ISO 7380-1", "DIN 7985 H", "DIN 6921", "DIN 933", "DIN 965 H", "DIN 7991", "DIN 912", "DIN 7982 C-H", "Wood TX flange"};
     }
     return {};
 }
@@ -1481,6 +1540,7 @@ std::vector<std::string> hardwareSizesForType(SplineShapeType shape, std::string
         if (type == "DIN 933")      return {"M2", "M2.5", "M3", "M4", "M5", "M6", "M8", "M10", "M12", "M16", "M20"};
         if (type == "DIN 965 H")    return {"M2", "M2.5", "M3", "M4", "M5", "M6", "M8", "M10"};
         if (type == "DIN 7991")     return {"M2", "M2.5", "M3", "M4", "M5", "M6", "M8", "M10", "M12", "M16"};
+        if (type == "Wood TX flange") return {"D3", "D4", "D4.5", "D5", "D6", "D8", "D10"};
         if (type == "DIN 7982 C-H") return {"ST2.2", "ST2.9", "ST3.5", "ST4.2", "ST4.8", "ST5.5", "ST6.3"};
         return {"M2", "M2.5", "M3", "M4", "M5", "M6", "M8", "M10", "M12", "M16", "M20"}; // DIN 912
     }
@@ -1488,6 +1548,16 @@ std::vector<std::string> hardwareSizesForType(SplineShapeType shape, std::string
 }
 
 std::vector<f64> boltLengthsMmForTypeSize(std::string_view type, std::string_view size) {
+    if (type == "Wood TX flange") {
+        if (size == "D3") return {20,25,30,35,40,45,50};
+        if (size == "D4") return {20,25,30,35,40,45,50,55,60,65,70,80};
+        if (size == "D4.5") return {20,25,30,35,40,45,50,55,60,65,70,80,90,100};
+        if (size == "D5") return {25,30,35,40,45,50,55,60,65,70,80,90,100,120};
+        if (size == "D6") return {30,35,40,45,50,55,60,65,70,80,90,100,110,120,130,140,150,160,170,180,190,200,220,240,260,280,300};
+        if (size == "D8") return {30,40,50,60,70,80,90,100,110,120,130,140,150,160,170,180,190,200,220,225,240,250,260,280,300,320,325,340,350,360,380,400,420,440,450};
+        if (size == "D10") return {60,70,80,90,100,110,120,130,140,150,160,170,180,190,200,220,240,250,260,280,300,320,340,350,360,380,400};
+        return {};
+    }
     if (type == "ISO 7380-1") {
         if (size == "M2")   return {3,4,5,6,8,10,12,14,16,20};
         if (size == "M2.5") return {4,5,6,8,10,12,14,16,20};
@@ -1683,6 +1753,7 @@ std::string hardwareCatalogueJson() {
         {"DIN7991", "DIN 7991",     "countersunk", "hex",      0.0,  false, kDinBolt7991},
         {"DIN912",  "DIN 912",      "cap",         "hex",      0.0,  false, kDinBolt912},
         {"DIN7982", "DIN 7982 C-H", "countersunk", "ph",       80.0, true,  kDinBolt7982},
+        {"WoodTX", "Wood TX flange", "flange", "tx",            0.0, true,  kWoodTX},
     };
     for (size_t i = 0; i < std::size(kBoltFamilies); ++i) {
         if (i) out += ',';

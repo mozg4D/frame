@@ -11502,9 +11502,9 @@ static void testWave6Cat10To12Parity(JobSystem& jobs,
     // =========================================================================
     {
         const auto boltTypes = parametric::hardwareTypesForShape(SplineShapeType::Bolt);
-        CHECK(boltTypes.size() == 8u && boltTypes[0] == "ISO 7380-1" &&
+        CHECK(boltTypes.size() == 9u && boltTypes[0] == "ISO 7380-1" &&
               std::find(boltTypes.begin(), boltTypes.end(), "DIN 933") != boltTypes.end(),
-              "OP-12.01 Bolt hardware types match HTML catalogue (all 8 DIN/ISO standards)");
+              "OP-12.01 Bolt hardware types match HTML catalogue (8 DIN/ISO standards and wood screws)");
         const auto nutSizes = parametric::hardwareSizesForType(SplineShapeType::Nut, "regular");
         CHECK(nutSizes.size() == 12u && nutSizes[0] == "M2" && nutSizes.back() == "M24",
               "OP-12.01 Regular Nut sizes match HTML catalogue (M2..M24)");
@@ -11514,6 +11514,10 @@ static void testWave6Cat10To12Parity(JobSystem& jobs,
         const auto tslotSizes = parametric::hardwareSizesForType(SplineShapeType::Nut, "T-slot slide");
         CHECK(tslotSizes.size() == 13u && tslotSizes[0] == "5/M3" && tslotSizes.back() == "10/M8",
               "OP-12.01 T-slot slide Nut sizes match HTML catalogue (5/M3..10/M8)");
+        const auto wood = parametric::boltLengthsMmForTypeSize("Wood TX flange", "D6");
+        CHECK(wood.size() == 27 && wood.front() == 30 && wood.back() == 300 &&
+              parametric::boltLengthsMmForTypeSize("Wood TX flange", "M6").empty(),
+              "Wood screw lengths use the diameter-specific, non-metric-thread series");
         const auto m6Lens = parametric::boltLengthsMmForTypeSize("DIN 933", "M6");
         CHECK(!m6Lens.empty() && std::abs(m6Lens.front() - 8.0) < 1e-6 && std::abs(m6Lens.back() - 150.0) < 1e-6,
               "OP-12.01 DIN 933 M6 bolt discrete lengths match HTML (8..150 mm)");
