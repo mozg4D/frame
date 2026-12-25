@@ -1218,8 +1218,8 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
         const auto completedCount = receipt.completed;
         const auto failedIndex = receipt.failedIndex;
         if (local) {
-            local->completed = allOk;
-            if (!allOk) {
+            local->completed = atomic ? allOk : true;
+            if (atomic && !allOk) {
                 if (failedIndex >= 0 && static_cast<size_t>(failedIndex) < prevResults.size() &&
                     prevResults[static_cast<size_t>(failedIndex)].code) {
                     local->errorCode = prevResults[static_cast<size_t>(failedIndex)].code;
