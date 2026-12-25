@@ -23579,6 +23579,114 @@ static void testAxisTravelBeltStockAndSurfaces(JobSystem& jobs) {
                         const u32 walls = spline_edit::extrudeSplinePatchCells(holeCell, selC, {0.0, 10.0, 0.0}, newCells);
                         CHECK(walls == 8u, "C-185 extrudeSplinePatchCells extrudes outer and hole walls");
                     }
+
+                    // U3n Batch 3C native regressions: C-165, C-152, C-176, C-178, C-181, C-179, C79-04, C-193, C-192.
+                    {
+                        // C-165: MorphTag::evaluatePolygon stays reversible across >44 deg crease split
+                        CanonicalMesh hinge{};
+                        hinge.creaseAngleDeg = 44.0f;
+                        hinge.positions = {{0, 0, 0}, {10, 0, 0}, {5, 0, 5}, {5, 0, -5}};
+                        hinge.indices = {0, 2, 1, 0, 1, 3};
+                        hinge.uvs = {{0, 0.5f}, {1, 0.5f}, {0.5f, 1}, {0.5f, 0}};
+                        hinge.hasAuthoredUv = true;
+                        hinge.computeCreaseNormals(); hinge.recomputeBounds();
+                        MorphTag mt{}; mt.capturePolygonRest(hinge);
+                        MorphPose mp{}; mp.id = "bend"; mp.name = "Bend"; mp.weight = 100.0;
+                        mp.deltas.push_back({2u, Vec3f{0.0f, 5.0f, 0.0f}});
+                        mt.poses.push_back(mp); mt.mode = MorphMode::Solve;
+                        CanonicalMesh bent = hinge;
+                        const bool e100 = mt.evaluatePolygon(bent);
+                        mt.poses[0].weight = 0.0;
+                        const bool e0 = mt.evaluatePolygon(bent);
+                        f32 maxY0 = -1e9f;
+                        for (const auto& p : bent.positions) maxY0 = std::max(maxY0, p.y);
+                        CHECK(e100 && e0 && std::abs(maxY0) < 1e-4f,
+                              "C-165 MorphTag::evaluatePolygon reverses crease-split mesh back to rest");
+
+                        // C-152: adaptPolygonReference remaps same-count reordered vertices
+                        CanonicalMesh box = primitives::makeCube(1.0f, 1.0f, 1.0f);
+                        MorphTag mtR{}; mtR.capturePolygonRest(box);
+                        MorphPose mpR{}; mpR.id = "up"; mpR.name = "Up"; mpR.weight = 100.0;
+                        for (u32 vi = 0; vi < box.positions.size(); ++vi) {
+                            if (box.positions[vi].y > 0.0f) mpR.deltas.push_back({vi, Vec3f{0.0f, 0.5f, 0.0f}});
+                        }
+                        mtR.poses.push_back(mpR);
+                        CanonicalMesh revBox = box;
+                        std::reverse(revBox.positions.begin(), revBox.positions.end());
+                        for (u32& idx : revBox.indices) idx = static_cast<u32>(revBox.positions.size() - 1u - idx);
+                        mtR.adaptPolygonReference(revBox);
+                        mtR.mode = MorphMode::Solve;
+                        CanonicalMesh revEval = revBox;
+                        mtR.evaluatePolygon(revEval);
+                        bool revOk = true;
+                        for (size_t vi = 0; vi < revBox.positions.size(); ++vi) {
+                            const f32 expY = revBox.positions[vi].y > 0.0f ? 1.0f : -0.5f;
+                            if (std::abs(revEval.positions[vi].y - expY) > 1e-3f) revOk = false;
+                        }
+                        CHECK(revOk, "C-152 adaptPolygonReference remaps same-count vertex reorder");
+
+                        // C-178: scene_programs rot.* preserves shear and extrude.bevel syncs start/endBevelSize
+                        SceneStore spSc{};
+                        Mat4d shMat = Mat4d::identity();
+                        shMat.m[4] = 0.5;
+                        EntityCreateDesc shD{}; shD.kind = EntityKind::Group; shD.name = "Sh"; shD.local = shMat;
+                        const EntityId shId = spSc.createEntity(shD);
+                        CHECK(spSc.applySceneControlProperty("Sh", "rot.z", 0.0, false),
+                              "C-178 applySceneControlProperty accepts rot.z");
+                        const Mat4d afterSh = spSc.localFrames()[spSc.toDense(shId)].millimetres();
+                        const Vec3d col0{afterSh.m[0], afterSh.m[1], afterSh.m[2]};
+                        const Vec3d col1{afterSh.m[4], afterSh.m[5], afterSh.m[6]};
+                        CHECK(std::abs(dot(col0, col1) - 0.5) < 1e-4,
+                              "C-178 scene_programs rot.z preserves entity shear");
+
+                        EntityCreateDesc exD{}; exD.kind = EntityKind::Extrude; exD.name = "Ex";
+                        exD.extrudeParams.bevelSize = 0.01; exD.extrudeParams.startBevelSize = 0.01; exD.extrudeParams.endBevelSize = 0.01;
+                        const EntityId exId = spSc.createEntity(exD);
+                        CHECK(spSc.applySceneControlProperty("Ex", "extrude.bevel", 0.05, false),
+                              "C-178 applySceneControlProperty accepts extrude.bevel");
+                        const auto* epAfter = spSc.extrudeParams(exId);
+                        CHECK(epAfter && std::abs(epAfter->startBevelSize - 0.05) < 1e-6 &&
+                                  std::abs(epAfter->endBevelSize - 0.05) < 1e-6,
+                              "C-178 extrude.bevel syncs startBevelSize and endBevelSize");
+
+                        // C-181: failed Unite sets entityError
+                        {
+                            JobSystem uJobs(1);
+                            SceneStore uSc{};
+                            std::vector<CanonicalMesh> uMs;
+                            uSc.setCanonicalMeshesRef(&uMs);
+                            CanonicalMesh bad = primitives::makeCube(1.0f, 1.0f, 1.0f);
+                            bad.positions[0].x = std::numeric_limits<f32>::quiet_NaN();
+                            uMs.push_back(std::move(bad));
+                            EntityCreateDesc ud{}; ud.kind = EntityKind::Unite; ud.name = "UBad"; ud.uniteParams.resolution = 16u; ud.uniteParams.fast = true;
+                            const EntityId uid = uSc.createEntity(ud);
+                            EntityCreateDesc cd{}; cd.kind = EntityKind::Mesh; cd.name = "BadC"; cd.parent = uid; cd.meshIndex = 0u;
+                            uSc.createEntity(cd);
+                            uSc.evaluateHierarchy(uJobs);
+                            std::vector<u32> uReb;
+                            uSc.evaluateCadGenerators(uMs, uReb);
+                            CHECK(uSc.entityError(uid) != nullptr,
+                                  "C-181 failed Unite sets entityError");
+                        }
+
+                        // C-192: SVG/DXF exporters skip hidden ancestor groups
+                        {
+                            JobSystem eJobs(1);
+                            SceneStore hidSc{};
+                            std::vector<CanonicalMesh> hMs;
+                            EntityCreateDesc hg{}; hg.kind = EntityKind::Group; hg.name = "HG"; hg.flags = kEntityEnabled;
+                            const EntityId hgId = hidSc.createEntity(hg);
+                            EntityCreateDesc hs{}; hs.kind = EntityKind::Spline; hs.name = "HS"; hs.parent = hgId;
+                            hs.flags = kEntityVisible | kEntityEnabled;
+                            hs.splineData.cage = spline_edit::makeSquareSpline(0.1, 0.1);
+                            hidSc.createEntity(hs);
+                            hidSc.evaluateHierarchy(eJobs);
+                            std::vector<u8> svgB, dxfB;
+                            CHECK(!io::exportSceneToSvgBytes(hidSc, hMs, svgB, 1000.0) &&
+                                      !io::exportSceneToDxfBytes(hidSc, hMs, dxfB, 1000.0),
+                                  "C-192 SVG and DXF exporters skip splines under hidden ancestor Groups");
+                        }
+                    }
                 }
             }
         }

@@ -510,17 +510,36 @@ void SceneStore::expandGeneratorLocal(EntityId genId, std::vector<EvaluatedOccur
                     return std::max({length(cross(a1, a2)), length(cross(a2, a0)), length(cross(a0, a1))});
                 };
                 if (cp->surfaceDistribution == 1u) {
-                    // Vertex mode: unique vertices across target meshes
-                    std::unordered_set<u64> seenV;
+                    // Vertex mode: exact 64-bit integer quantized keys (no 21-bit periodic wrap at 209.7 m)
+                    struct Quant3Key {
+                        i64 x, y, z;
+                        bool operator==(const Quant3Key&) const = default;
+                    };
+                    struct Quant3KeyHash {
+                        size_t operator()(const Quant3Key& k) const noexcept {
+                            auto mix = [](u64 v) -> u64 {
+                                v = (v ^ (v >> 30)) * 0xbf58476d1ce4e5b9ULL;
+                                v = (v ^ (v >> 27)) * 0x94d049bb133111ebULL;
+                                return v ^ (v >> 31);
+                            };
+                            const u64 h = mix(static_cast<u64>(k.x)) ^
+                                          mix(static_cast<u64>(k.y) + 0x9e3779b97f4a7c15ULL) ^
+                                          mix(static_cast<u64>(k.z) + 0x517cc1b727220a95ULL);
+                            return static_cast<size_t>(h);
+                        }
+                    };
+                    std::unordered_set<Quant3Key, Quant3KeyHash> seenV;
                     for (const auto& tr : targetRefs) {
                         const CanonicalMesh& tm = surfMeshes[tr.meshIdx];
                         const Mat4d invTargetW = Mat4d::inverseAffine(tr.world);
                         for (size_t vi = 0; vi < tm.positions.size() && cloneLocals.size() < maxClones; ++vi) {
                             const Vec3d lp{tm.positions[vi].x, tm.positions[vi].y, tm.positions[vi].z};
                             const Vec3d p = tr.toGen.transformPoint(lp);
-                            const u64 vk = (static_cast<u64>(static_cast<i64>(std::llround(p.x * 1e4)) & 0x1FFFFF) |
-                                           (static_cast<u64>(static_cast<i64>(std::llround(p.y * 1e4)) & 0x1FFFFF) << 21) |
-                                           (static_cast<u64>(static_cast<i64>(std::llround(p.z * 1e4)) & 0x1FFFFF) << 42));
+                            const Quant3Key vk{
+                                static_cast<i64>(std::llround(p.x * 1e4)),
+                                static_cast<i64>(std::llround(p.y * 1e4)),
+                                static_cast<i64>(std::llround(p.z * 1e4))
+                            };
                             if (!seenV.insert(vk).second) continue;
                             if (!fits(cloneLocals.size() + 1u, sizeof(Mat4d) + sizeof(EvaluatedOccurrence))) {
                                 path.fail("Cloner placements exceed available memory or 32-bit viewport IDs", true);
@@ -540,8 +559,25 @@ void SceneStore::expandGeneratorLocal(EntityId genId, std::vector<EvaluatedOccur
                         return;
                     }
                 } else if (cp->surfaceDistribution == 2u) {
-                    // Edge midpoint mode
-                    std::unordered_set<u64> seenE;
+                    // Edge midpoint mode: exact 64-bit integer quantized keys (no 21-bit periodic wrap at 209.7 m)
+                    struct Quant3Key {
+                        i64 x, y, z;
+                        bool operator==(const Quant3Key&) const = default;
+                    };
+                    struct Quant3KeyHash {
+                        size_t operator()(const Quant3Key& k) const noexcept {
+                            auto mix = [](u64 v) -> u64 {
+                                v = (v ^ (v >> 30)) * 0xbf58476d1ce4e5b9ULL;
+                                v = (v ^ (v >> 27)) * 0x94d049bb133111ebULL;
+                                return v ^ (v >> 31);
+                            };
+                            const u64 h = mix(static_cast<u64>(k.x)) ^
+                                          mix(static_cast<u64>(k.y) + 0x9e3779b97f4a7c15ULL) ^
+                                          mix(static_cast<u64>(k.z) + 0x517cc1b727220a95ULL);
+                            return static_cast<size_t>(h);
+                        }
+                    };
+                    std::unordered_set<Quant3Key, Quant3KeyHash> seenE;
                     for (const auto& tr : targetRefs) {
                         const CanonicalMesh& tm = surfMeshes[tr.meshIdx];
                         const Mat4d invTargetW = Mat4d::inverseAffine(tr.world);
@@ -558,9 +594,11 @@ void SceneStore::expandGeneratorLocal(EntityId genId, std::vector<EvaluatedOccur
                             for (int e = 0; e < 3 && cloneLocals.size() < maxClones; ++e) {
                                 const Vec3d lmid = (lpts[e] + lpts[(e + 1) % 3]) * 0.5;
                                 const Vec3d mid = tr.toGen.transformPoint(lmid);
-                                const u64 ek = (static_cast<u64>(static_cast<i64>(std::llround(mid.x * 1e4)) & 0x1FFFFF) |
-                                               (static_cast<u64>(static_cast<i64>(std::llround(mid.y * 1e4)) & 0x1FFFFF) << 21) |
-                                               (static_cast<u64>(static_cast<i64>(std::llround(mid.z * 1e4)) & 0x1FFFFF) << 42));
+                                const Quant3Key ek{
+                                    static_cast<i64>(std::llround(mid.x * 1e4)),
+                                    static_cast<i64>(std::llround(mid.y * 1e4)),
+                                    static_cast<i64>(std::llround(mid.z * 1e4))
+                                };
                                 if (!seenE.insert(ek).second) continue;
                                 if (!fits(cloneLocals.size() + 1u, sizeof(Mat4d) + sizeof(EvaluatedOccurrence))) {
                                     path.fail("Cloner placements exceed available memory or 32-bit viewport IDs", true);
@@ -662,9 +700,31 @@ void SceneStore::expandGeneratorLocal(EntityId genId, std::vector<EvaluatedOccur
                                             ? cp->poissonRadius
                                             : std::sqrt((0.5 * totalArea) / std::max<f64>(2.0 * maxClones, 1.0));
                     const f64 minDistSq = minDist * minDist;
+                    const f64 invCell = 1.0 / std::max(minDist, 1e-12);
                     const u64 maxTrials = u64(maxClones) * 12u;
+                    struct Quant3Key {
+                        i64 x, y, z;
+                        bool operator==(const Quant3Key&) const = default;
+                    };
+                    struct Quant3KeyHash {
+                        size_t operator()(const Quant3Key& k) const noexcept {
+                            auto mix = [](u64 v) -> u64 {
+                                v = (v ^ (v >> 30)) * 0xbf58476d1ce4e5b9ULL;
+                                v = (v ^ (v >> 27)) * 0x94d049bb133111ebULL;
+                                return v ^ (v >> 31);
+                            };
+                            const u64 h = mix(static_cast<u64>(k.x)) ^
+                                          mix(static_cast<u64>(k.y) + 0x9e3779b97f4a7c15ULL) ^
+                                          mix(static_cast<u64>(k.z) + 0x517cc1b727220a95ULL);
+                            return static_cast<size_t>(h);
+                        }
+                    };
                     std::vector<Vec3d> acceptedPts;
                     acceptedPts.reserve(maxClones);
+                    std::vector<u32> gridNext;
+                    gridNext.reserve(maxClones);
+                    std::unordered_map<Quant3Key, u32, Quant3KeyHash> gridHead;
+                    gridHead.reserve(static_cast<size_t>(maxClones) * 2u + 16u);
                     cloneLocals.reserve(maxClones);
                     u32 lcgSeed = cp->seed;
                     auto nextRand01 = [&]() -> f64 {
@@ -691,13 +751,33 @@ void SceneStore::expandGeneratorLocal(EntityId genId, std::vector<EvaluatedOccur
                         const Vec3d lc{tm.positions[ic].x, tm.positions[ic].y, tm.positions[ic].z};
                         const Vec3d lp = la * w0 + lb * w1 + lc * w2;
                         const Vec3d gp = tr.toGen.transformPoint(lp);
+                        const i64 qx = static_cast<i64>(std::floor(gp.x * invCell));
+                        const i64 qy = static_cast<i64>(std::floor(gp.y * invCell));
+                        const i64 qz = static_cast<i64>(std::floor(gp.z * invCell));
                         bool tooClose = false;
-                        for (const Vec3d& ap : acceptedPts) {
-                            const Vec3d dd = gp - ap;
-                            if (dot(dd, dd) < minDistSq) { tooClose = true; break; }
+                        for (i64 dz = -1; dz <= 1 && !tooClose; ++dz) {
+                            for (i64 dy = -1; dy <= 1 && !tooClose; ++dy) {
+                                for (i64 dx = -1; dx <= 1; ++dx) {
+                                    auto it = gridHead.find({qx + dx, qy + dy, qz + dz});
+                                    if (it == gridHead.end()) continue;
+                                    for (u32 idx = it->second; idx != kInvalidU32; idx = gridNext[idx]) {
+                                        const Vec3d dd = gp - acceptedPts[idx];
+                                        if (dot(dd, dd) < minDistSq) { tooClose = true; break; }
+                                    }
+                                    if (tooClose) break;
+                                }
+                            }
                         }
                         if (tooClose) continue;
+                        const u32 newIdx = static_cast<u32>(acceptedPts.size());
                         acceptedPts.push_back(gp);
+                        auto [it, inserted] = gridHead.emplace(Quant3Key{qx, qy, qz}, newIdx);
+                        if (inserted) {
+                            gridNext.push_back(kInvalidU32);
+                        } else {
+                            gridNext.push_back(it->second);
+                            it->second = newIdx;
+                        }
                         Vec3d ln = cross(lb - la, lc - la);
                         ln = (length(ln) > 1e-12) ? normalize(ln) : Vec3d{0.0, 1.0, 0.0};
                         cloneLocals.push_back(surfaceSampleToClonerFrame(tr.world, invTargetWorlds[rec.refIdx], invGenW, lp, ln));
@@ -938,8 +1018,15 @@ bool SceneStore::collectEvaluatedOccurrences(std::vector<EvaluatedOccurrence>& o
         for (u32 i = 0; i < n; ++i) {
             const EntityKind k = kinds_[i];
             if ((flags_[i] & (kEntityVisible | kEntityEnabled)) != (kEntityVisible | kEntityEnabled)) continue;
-            if (k == EntityKind::Boolean || k == EntityKind::Unite) {
+            if (k == EntityKind::Boolean) {
                 if (meshIndices_[i] == kInvalidU32) continue;
+                for (EntityId c : childrenOf(entityIds_[i])) {
+                    for (EntityId desc : subtreeOf(c)) consumed[handles_.toDense(desc)] = 1;
+                }
+            } else if (k == EntityKind::Unite) {
+                const bool hasTrustedEmptyUnite = (entityError(entityIds_[i]) == nullptr) &&
+                    (lastCsgEvalCache_.contains(entityIds_[i].raw) && lastCsgEvalCache_.at(entityIds_[i].raw).kind == 2u);
+                if (meshIndices_[i] == kInvalidU32 && !hasTrustedEmptyUnite) continue;
                 for (EntityId c : childrenOf(entityIds_[i])) {
                     for (EntityId desc : subtreeOf(c)) consumed[handles_.toDense(desc)] = 1;
                 }
@@ -1174,8 +1261,15 @@ bool SceneStore::syncGpuInstances(Vec3d cameraWorldPos,
     for (u32 i = 0; i < n; ++i) {
         const EntityKind k = kinds_[i];
         if ((flags_[i] & (kEntityVisible | kEntityEnabled)) != (kEntityVisible | kEntityEnabled)) continue;
-        if (k == EntityKind::Boolean || k == EntityKind::Unite) {
+        if (k == EntityKind::Boolean) {
             if (meshIndices_[i] == kInvalidU32) continue;
+            for (EntityId c : childrenOf(entityIds_[i])) {
+                for (EntityId desc : subtreeOf(c)) consumed[handles_.toDense(desc)] = 1;
+            }
+        } else if (k == EntityKind::Unite) {
+            const bool hasTrustedEmptyUnite = (entityError(entityIds_[i]) == nullptr) &&
+                (lastCsgEvalCache_.contains(entityIds_[i].raw) && lastCsgEvalCache_.at(entityIds_[i].raw).kind == 2u);
+            if (meshIndices_[i] == kInvalidU32 && !hasTrustedEmptyUnite) continue;
             for (EntityId c : childrenOf(entityIds_[i])) {
                 for (EntityId desc : subtreeOf(c)) consumed[handles_.toDense(desc)] = 1;
             }

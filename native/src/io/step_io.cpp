@@ -2691,7 +2691,13 @@ bool exportSceneToStepBytes(const SceneStore& scene,
         const Vec3d yCol = occ.world.transformVector({0.0, 1.0, 0.0});
         const Vec3d zCol = occ.world.transformVector({0.0, 0.0, 1.0});
         const f64 sx = length(xCol), sy = length(yCol), sz = length(zCol);
-        const bool uniformRigid = (sx > 1e-9 && std::abs(sx - sy) <= sx * 1e-4 && std::abs(sx - sz) <= sx * 1e-4 &&
+        const bool nonZeroCols = (sx > 1e-9 && sy > 1e-9 && sz > 1e-9);
+        const Vec3d nx = nonZeroCols ? (xCol * (1.0 / sx)) : Vec3d{};
+        const Vec3d ny = nonZeroCols ? (yCol * (1.0 / sy)) : Vec3d{};
+        const Vec3d nz = nonZeroCols ? (zCol * (1.0 / sz)) : Vec3d{};
+        const bool orthogonal = nonZeroCols && std::abs(dot(nx, ny)) < 1e-4 &&
+                                std::abs(dot(ny, nz)) < 1e-4 && std::abs(dot(nz, nx)) < 1e-4;
+        const bool uniformRigid = (orthogonal && std::abs(sx - sy) <= sx * 1e-4 && std::abs(sx - sz) <= sx * 1e-4 &&
                                    occ.world.determinant3x3() > 0.0);
 
         // 1. Analytic ParamSolid B-Rep surfaces (SPHERICAL_SURFACE, CYLINDRICAL_SURFACE, exact 6-PLANE Cube)!
@@ -2727,31 +2733,46 @@ bool exportSceneToStepBytes(const SceneStore& scene,
                     data << "#" << fCyl << "=ADVANCED_FACE('',(#" << fb1 << ",#" << fb2 << "),#" << idCyl << ",.T.);\n";
                     analyticFaces.push_back(fCyl);
 
+                    u32 inBot = 0u, inTop = 0u;
+                    bool hasInner = false;
                     if (pd->shape == SplineShapeType::Tube && pd->innerDiameter > 1e-5) {
                         const f64 rIn = pd->innerDiameter * 0.5 * scaleMm;
                         const u32 idCylIn = allocId();
                         data << "#" << idCylIn << "=CYLINDRICAL_SURFACE('',#" << idAx << "," << rIn << ");\n";
-                        const u32 inBot = emitCircleEdgeLoop(botC, wY, wX, rIn, true);
-                        const u32 inTop = emitCircleEdgeLoop(topC, wY, wX, rIn, false);
+                        inBot = emitCircleEdgeLoop(botC, wY, wX, rIn, true);
+                        inTop = emitCircleEdgeLoop(topC, wY, wX, rIn, false);
+                        hasInner = true;
                         const u32 ifb1 = allocId(), ifb2 = allocId(), fCylIn = allocId();
                         data << "#" << ifb1   << "=FACE_BOUND('',#" << inBot << ",.T.);\n";
                         data << "#" << ifb2   << "=FACE_BOUND('',#" << inTop << ",.T.);\n";
                         data << "#" << fCylIn << "=ADVANCED_FACE('',(#" << ifb1 << ",#" << ifb2 << "),#" << idCylIn << ",.F.);\n";
                         analyticFaces.push_back(fCylIn);
                     }
-                    // Bottom & Top analytic planar caps
+                    // Bottom & Top analytic planar caps (with inner bore FACE_BOUND on hollow Tubes)
                     const u32 axBot = emitAxis2(botC, wY * -1.0, wX);
                     const u32 plBot = allocId(), boBot = allocId(), fBot = allocId();
                     data << "#" << plBot << "=PLANE('',#" << axBot << ");\n";
                     data << "#" << boBot << "=FACE_OUTER_BOUND('',#" << loopBot << ",.T.);\n";
-                    data << "#" << fBot  << "=ADVANCED_FACE('',(#" << boBot << "),#" << plBot << ",.T.);\n";
+                    if (hasInner) {
+                        const u32 ibBot = allocId();
+                        data << "#" << ibBot << "=FACE_BOUND('',#" << inBot << ",.T.);\n";
+                        data << "#" << fBot  << "=ADVANCED_FACE('',(#" << boBot << ",#" << ibBot << "),#" << plBot << ",.T.);\n";
+                    } else {
+                        data << "#" << fBot  << "=ADVANCED_FACE('',(#" << boBot << "),#" << plBot << ",.T.);\n";
+                    }
                     analyticFaces.push_back(fBot);
 
                     const u32 axTop = emitAxis2(topC, wY, wX);
                     const u32 plTop = allocId(), boTop = allocId(), fTop = allocId();
                     data << "#" << plTop << "=PLANE('',#" << axTop << ");\n";
                     data << "#" << boTop << "=FACE_OUTER_BOUND('',#" << loopTop << ",.T.);\n";
-                    data << "#" << fTop  << "=ADVANCED_FACE('',(#" << boTop << "),#" << plTop << ",.T.);\n";
+                    if (hasInner) {
+                        const u32 ibTop = allocId();
+                        data << "#" << ibTop << "=FACE_BOUND('',#" << inTop << ",.T.);\n";
+                        data << "#" << fTop  << "=ADVANCED_FACE('',(#" << boTop << ",#" << ibTop << "),#" << plTop << ",.T.);\n";
+                    } else {
+                        data << "#" << fTop  << "=ADVANCED_FACE('',(#" << boTop << "),#" << plTop << ",.T.);\n";
+                    }
                     analyticFaces.push_back(fTop);
                 } else if (pd->shape == SplineShapeType::Capsule) {
                     const f64 rMm = pd->diameter * 0.5 * scaleMm;
@@ -2864,8 +2885,6 @@ bool exportSceneToStepBytes(const SceneStore& scene,
                                 self(self, src, instPrefix, depth + 1u);
                             }
                         }
-                    } else if (ck == EntityKind::Group) {
-                        for (EntityId gc : scene.childrenOf(cur)) self(self, gc, prefix, depth + 1u);
                     }
                 };
                 for (EntityId child : scene.childrenOf(owner)) {
@@ -2907,8 +2926,9 @@ bool exportSceneToStepBytes(const SceneStore& scene,
                             const Vec3d localB = cage.vertices[s.b].pos;
                             const Vec3d pa = occ.world.transformPoint(localA) * sceneToMmScale;
                             const Vec3d pb = occ.world.transformPoint(localB) * sceneToMmScale;
-                            const Vec3d ha = occ.world.transformPoint(localA + s.ha) * sceneToMmScale;
-                            const Vec3d hb = occ.world.transformPoint(localB + s.hb) * sceneToMmScale;
+                            const bool straight = (length(s.ha) < 1e-12 && length(s.hb) < 1e-12);
+                            const Vec3d ha = straight ? (pa + (pb - pa) * (1.0 / 3.0)) : (occ.world.transformPoint(localA + s.ha) * sceneToMmScale);
+                            const Vec3d hb = straight ? (pa + (pb - pa) * (2.0 / 3.0)) : (occ.world.transformPoint(localB + s.hb) * sceneToMmScale);
                             const bool rev = (ref.reversed != flipDir);
                             if (!rev) { outC[0] = pa; outC[1] = ha; outC[2] = hb; outC[3] = pb; }
                             else      { outC[0] = pb; outC[1] = hb; outC[2] = ha; outC[3] = pa; }

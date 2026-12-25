@@ -1527,6 +1527,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                         clearGeneratedMesh(id);
                     }
                 } else {
+                    setEntityError(id, "Unite failed to generate a surface");
                     clearGeneratedMesh(id);
                 }
             } else {

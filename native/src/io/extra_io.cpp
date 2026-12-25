@@ -1150,6 +1150,30 @@ static bool importSvgBytesImpl(std::span<const u8> bytes, const std::string& nam
     return true;
 }
 
+static bool isExportableVisibleSpline(const SceneStore& scene, u32 slot) {
+    if (!scene.isSlotVisibleEffective(slot)) return false;
+    const EntityKind k = scene.kinds()[slot];
+    if (k == EntityKind::Extrude || k == EntityKind::Lathe || k == EntityKind::Sweep ||
+        k == EntityKind::SplinePatch || k == EntityKind::ParamSolid ||
+        k == EntityKind::Boolean || k == EntityKind::Unite) {
+        return false;
+    }
+    const EntityId eid = scene.entityIds()[slot];
+    const u32 pSlot = scene.parentSlots()[slot];
+    if (pSlot != kInvalidU32 && pSlot < scene.count()) {
+        const EntityId pid = scene.entityIds()[pSlot];
+        const EntityKind pk = scene.kinds()[pSlot];
+        const bool pEnabled = (scene.flags()[pSlot] & kEntityEnabled) != 0;
+        const bool isGen = (pk == EntityKind::Extrude || pk == EntityKind::Lathe || pk == EntityKind::Sweep ||
+                            pk == EntityKind::SplinePatch || pk == EntityKind::Boolean || pk == EntityKind::Unite);
+        if (pEnabled && isGen && scene.entityError(pid) == nullptr) {
+            if (pk == EntityKind::Unite || scene.meshIndices()[pSlot] != kInvalidU32) return false;
+        }
+    }
+    (void)eid;
+    return true;
+}
+
 bool exportSceneToSvgBytes(const SceneStore& scene, std::span<const CanonicalMesh> meshes,
                            std::vector<u8>& outBytes, f64 sceneToMmScale) {
     outBytes.clear();
@@ -1162,9 +1186,9 @@ bool exportSceneToSvgBytes(const SceneStore& scene, std::span<const CanonicalMes
     };
     u32 exportedCount = 0;
 
-    // 1. Export all visible editable Splines & ParamSplines as exact cubic Bezier paths (XZ plane, SVG Y-down)!
+    // 1. Export all visible, unconsumed editable Splines & ParamSplines as exact cubic Bezier paths (XZ plane, SVG Y-down)!
     for (u32 i = 0; i < scene.count(); ++i) {
-        if ((scene.flags()[i] & kEntityVisible) == 0) continue;
+        if (!isExportableVisibleSpline(scene, i)) continue;
         const EntityId eid = scene.entityIds()[i];
         const auto* sd = scene.splineData(eid);
         if (!sd || sd->cage.segments.empty()) continue;
@@ -1512,9 +1536,9 @@ bool exportSceneToDxfBytes(const SceneStore& scene, std::span<const CanonicalMes
        << "0\nSECTION\n2\nENTITIES\n";
     u32 emitted = 0;
 
-    // 1. Export splines as cubic SPLINE or LINE entities in physical mm
+    // 1. Export visible, unconsumed splines as cubic SPLINE or LINE entities in physical mm
     for (u32 i = 0; i < scene.count(); ++i) {
-        if ((scene.flags()[i] & kEntityVisible) == 0) continue;
+        if (!isExportableVisibleSpline(scene, i)) continue;
         const EntityId eid = scene.entityIds()[i];
         const auto* sd = scene.splineData(eid);
         if (!sd || sd->cage.segments.empty()) continue;
