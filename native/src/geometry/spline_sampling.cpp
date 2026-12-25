@@ -41,19 +41,30 @@ struct TurnRate {
     Vec3d c{};
     Vec3d d{};
     Vec3d e{};
+    bool degenerate = false;
 
-    explicit TurnRate(const Vec3d cp[4])
-        : a(cp[1] - cp[0]),
-          b(cp[2] - cp[1]),
-          c(cp[3] - cp[2]),
-          d{cp[2].x - 2.0 * cp[1].x + cp[0].x,
-            cp[2].y - 2.0 * cp[1].y + cp[0].y,
-            cp[2].z - 2.0 * cp[1].z + cp[0].z},
-          e{cp[3].x - 2.0 * cp[2].x + cp[1].x,
-            cp[3].y - 2.0 * cp[2].y + cp[1].y,
-            cp[3].z - 2.0 * cp[2].z + cp[1].z} {}
+    explicit TurnRate(const Vec3d cp[4]) {
+        for (i32 k = 0; k < 4; ++k) {
+            if (!isFiniteVec(cp[k])) { degenerate = true; return; }
+        }
+        const Vec3d ha{cp[1].x * 0.5 - cp[0].x * 0.5, cp[1].y * 0.5 - cp[0].y * 0.5, cp[1].z * 0.5 - cp[0].z * 0.5};
+        const Vec3d hb{cp[2].x * 0.5 - cp[1].x * 0.5, cp[2].y * 0.5 - cp[1].y * 0.5, cp[2].z * 0.5 - cp[1].z * 0.5};
+        const Vec3d hc{cp[3].x * 0.5 - cp[2].x * 0.5, cp[3].y * 0.5 - cp[2].y * 0.5, cp[3].z * 0.5 - cp[2].z * 0.5};
+        const f64 maxComp = std::max({
+            std::abs(ha.x), std::abs(ha.y), std::abs(ha.z),
+            std::abs(hb.x), std::abs(hb.y), std::abs(hb.z),
+            std::abs(hc.x), std::abs(hc.y), std::abs(hc.z),
+        });
+        if (!std::isfinite(maxComp) || maxComp == 0.0) { degenerate = true; return; }
+        a = {ha.x / maxComp, ha.y / maxComp, ha.z / maxComp};
+        b = {hb.x / maxComp, hb.y / maxComp, hb.z / maxComp};
+        c = {hc.x / maxComp, hc.y / maxComp, hc.z / maxComp};
+        d = {b.x - a.x, b.y - a.y, b.z - a.z};
+        e = {c.x - b.x, c.y - b.y, c.z - b.z};
+    }
 
     f64 operator()(f64 t) const {
+        if (degenerate) return 0.0;
         const f64 u = 1.0 - t;
         const f64 w0 = 3.0 * u * u;
         const f64 w1 = 6.0 * u * t;
@@ -91,6 +102,10 @@ f64 turnIntegralVisit(const TurnRate& rate,
     const f64 first = (m - a) * (left + 4.0 * ml + middle) / 6.0;
     const f64 last = (b - m) * (middle + 4.0 * mr + right) / 6.0;
     const f64 sum = first + last;
+    if (!std::isfinite(sum) || !std::isfinite(whole)) {
+        if (intervals) intervals->push_back({b, 0.0});
+        return 0.0;
+    }
     if (depth >= 22 || std::abs(sum - whole) <= 15.0 * eps) {
         const f64 theta = std::max(0.0, sum + (sum - whole) / 15.0);
         if (intervals) intervals->push_back({b, theta});
@@ -524,11 +539,23 @@ bool adaptiveCubicBreaks(const Vec3d cp[4], f64 angleDeg, std::vector<AdaptiveBr
         if (!isFiniteVec(cp[k])) return false;
     }
     const f64 angle = normalizeAngleDeg(angleDeg);
+    const Vec3d h1{cp[1].x * 0.5 - cp[0].x * 0.5, cp[1].y * 0.5 - cp[0].y * 0.5, cp[1].z * 0.5 - cp[0].z * 0.5};
+    const Vec3d h2{cp[2].x * 0.5 - cp[0].x * 0.5, cp[2].y * 0.5 - cp[0].y * 0.5, cp[2].z * 0.5 - cp[0].z * 0.5};
+    const Vec3d h3{cp[3].x * 0.5 - cp[0].x * 0.5, cp[3].y * 0.5 - cp[0].y * 0.5, cp[3].z * 0.5 - cp[0].z * 0.5};
+    const f64 maxC = std::max({
+        std::abs(h1.x), std::abs(h1.y), std::abs(h1.z),
+        std::abs(h2.x), std::abs(h2.y), std::abs(h2.z),
+        std::abs(h3.x), std::abs(h3.y), std::abs(h3.z),
+    });
+    if (!std::isfinite(maxC) || maxC == 0.0) {
+        outBreaks = {{0.0, kBreakFlagHasPrecisionLimited}, {1.0, kBreakFlagHasPrecisionLimited}};
+        return true;
+    }
     const Vec3d rel[4] = {
         {0.0, 0.0, 0.0},
-        cp[1] - cp[0],
-        cp[2] - cp[0],
-        cp[3] - cp[0],
+        {h1.x / maxC, h1.y / maxC, h1.z / maxC},
+        {h2.x / maxC, h2.y / maxC, h2.z / maxC},
+        {h3.x / maxC, h3.y / maxC, h3.z / maxC},
     };
 
     std::vector<AdaptiveBreak> nearBreaks;

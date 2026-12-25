@@ -716,13 +716,14 @@ bool buildParamSolidCageUnified(const ParamSolidDesc& desc,
     outCage = SplineCageData{};
     if (outResolved) *outResolved = spline_generators::GeneratedCellPlan{};
 
-    const f64 scToMm = (desc.unitScale > 1e-12) ? (1.0 / desc.unitScale) : 1000.0;
+    const f64 scToMm = (std::isfinite(desc.unitScale) && desc.unitScale > 1e-12) ? (1.0 / desc.unitScale) : 1000.0;
     const f64 rawApprox = (std::isfinite(desc.approxAngleDeg) && desc.approxAngleDeg > 0.0)
                               ? desc.approxAngleDeg : 10.0;
     const f64 approx = (desc.shape == SplineShapeType::Cube)
                            ? 10.0
                            : std::clamp(jsRound(rawApprox), 1.0, 180.0);
 
+    if (!std::isfinite(desc.unitScale)) return false;
     const f64 sxMm   = std::max(0.0, desc.exactSizeX.resolve(desc.sizeX, scToMm));
     const f64 syMm   = std::max(0.0, desc.exactSizeY.resolve(desc.sizeY, scToMm));
     const f64 szMm   = std::max(0.0, desc.exactSizeZ.resolve(desc.sizeZ, scToMm));
@@ -732,6 +733,11 @@ bool buildParamSolidCageUnified(const ParamSolidDesc& desc,
     const f64 hMm    = std::max(0.0, desc.exactHeight.resolve(desc.height, scToMm));
     const f64 totHMm = std::max(0.0, desc.exactTotalHeight.resolve(desc.totalHeight, scToMm));
     f64 boltLenMm    = desc.exactBoltLength.resolve(desc.boltLength, scToMm);
+    if (!std::isfinite(sxMm) || !std::isfinite(syMm) || !std::isfinite(szMm) ||
+        !std::isfinite(diamMm) || !std::isfinite(odMm) || !std::isfinite(idMm) ||
+        !std::isfinite(hMm) || !std::isfinite(totHMm) || !std::isfinite(boltLenMm)) {
+        return false;
+    }
 
     spline_generators::GeneratedCellPlan localResolved{};
     bool ok = true;
@@ -1267,6 +1273,20 @@ bool buildParamSolidCageUnified(const ParamSolidDesc& desc,
         }
     }
 
+    for (const auto& v : outCage.vertices) {
+        if (!std::isfinite(v.pos.x) || !std::isfinite(v.pos.y) || !std::isfinite(v.pos.z)) {
+            outCage = SplineCageData{};
+            return false;
+        }
+    }
+    for (const auto& s : outCage.segments) {
+        if (!std::isfinite(s.ha.x) || !std::isfinite(s.ha.y) || !std::isfinite(s.ha.z) ||
+            !std::isfinite(s.hb.x) || !std::isfinite(s.hb.y) || !std::isfinite(s.hb.z)) {
+            outCage = SplineCageData{};
+            return false;
+        }
+    }
+
     if (outResolved) *outResolved = std::move(localResolved);
     return true;
 }
@@ -1321,7 +1341,9 @@ bool generateParamSolid(const ParamSolidDesc& desc, CanonicalMesh& outMesh) {
 bool generateParamSpline(const ParamSplineDesc& desc, SplineCageData& outCage) {
     outCage = SplineCageData{};
     outCage.version = 4;
-    outCage.approxAngle = std::clamp(desc.approxAngleDeg, 2.0, 60.0);
+    const f64 effApprox = (std::isfinite(desc.approxAngleDeg) && desc.approxAngleDeg > 0.0)
+                              ? std::clamp(desc.approxAngleDeg, 2.0, 60.0) : 10.0;
+    outCage.approxAngle = effApprox;
 
     const f64 scToMm = (desc.unitScale > 1e-12) ? (1.0 / desc.unitScale) : 1000.0;
     spline_primitives::ProfileKind kind{};
@@ -1353,7 +1375,7 @@ bool generateParamSpline(const ParamSplineDesc& desc, SplineCageData& outCage) {
     pp.pulleyProfile = desc.pulleyProfile;
     pp.text = desc.text.empty() ? std::string("Text") : desc.text;
     pp.textHeight = std::max(desc.exactTextHeight.resolve(desc.textHeight, scToMm), 1e-4);
-    pp.approximation = desc.approxAngleDeg;
+    pp.approximation = effApprox;
     pp.applyAuthoredOriginOffset = true;
     pp.outputScale = desc.unitScale;
     return spline_primitives::buildProfilePrimitive(kind, pp, outCage);
@@ -1414,6 +1436,7 @@ ParamSplineDesc paramSplineFromSplineBlob(const SplineAuthoringBlob& blob, f64 m
     d.unitScale      = mmToSceneScale;
     d.approxAngleDeg = 10.0;
     auto setMm = [&](f64& field, ExactMmEntry& exact, f64 mm) {
+        if (!std::isfinite(mm)) return;
         field = mm * mmToSceneScale;
         exact.record(mm, field);
     };
@@ -1429,19 +1452,19 @@ ParamSplineDesc paramSplineFromSplineBlob(const SplineAuthoringBlob& blob, f64 m
     if (auto v = blob.findNumberParam("side 1"))              setMm(d.side1, d.exactSide1, *v);
     if (auto v = blob.findNumberParam("side 2"))              setMm(d.side2, d.exactSide2, *v);
     if (auto v = blob.findNumberParam("diameter"))            setMm(d.diameter, d.exactDiameter, *v);
-    if (auto v = blob.findNumberParam("faces"))               d.faces = static_cast<u32>(std::max(3l, std::lround(*v)));
+    if (auto v = blob.findNumberParam("faces"); v && std::isfinite(*v)) d.faces = static_cast<u32>(std::clamp(std::round(*v), 3.0, 256.0));
     if (auto s = blob.findStringParam("text"))                d.text = *s;
     if (auto v = blob.findNumberParam("text height"))         setMm(d.textHeight, d.exactTextHeight, *v);
     else if (auto v2 = blob.findNumberParam("height"))        setMm(d.textHeight, d.exactTextHeight, *v2);
     if (auto v = blob.findNumberParam("start diameter"))      setMm(d.startDiameter, d.exactStartDiameter, *v);
     if (auto v = blob.findNumberParam("end diameter"))        setMm(d.endDiameter, d.exactEndDiameter, *v);
     if (auto v = blob.findNumberParam("pitch"))               setMm(d.pitch, d.exactPitch, *v);
-    if (auto v = blob.findNumberParam("turns"))               d.turns = *v;
-    if (auto v = blob.findNumberParam("teeth"))               d.teeth = static_cast<u32>(std::max(4l, std::lround(*v)));
-    if (auto v = blob.findNumberParam("module"))              d.moduleMm = *v;
+    if (auto v = blob.findNumberParam("turns"); v && std::isfinite(*v)) d.turns = std::clamp(*v, 0.01, 200.0);
+    if (auto v = blob.findNumberParam("teeth"); v && std::isfinite(*v)) d.teeth = static_cast<u32>(std::clamp(std::round(*v), 4.0, 512.0));
+    if (auto v = blob.findNumberParam("module"); v && std::isfinite(*v)) d.moduleMm = *v;
     if (auto v = blob.findNumberParam("bore diameter"))       setMm(d.boreDiameter, d.exactBoreDiameter, *v);
     if (auto s = blob.findStringParam("profile"))             d.pulleyProfile = *s;
-    if (auto v = blob.findNumberParam("angle approximation")) d.approxAngleDeg = std::clamp(*v, 1.0, 180.0);
+    if (auto v = blob.findNumberParam("angle approximation"); v && std::isfinite(*v)) d.approxAngleDeg = std::clamp(*v, 1.0, 180.0);
     return d;
 }
 

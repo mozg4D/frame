@@ -1504,6 +1504,10 @@ bool buildOpenExtrudeCage(const SplineCageData& profile,
                           SplineCageData& outData,
                           GeneratedCellPlan& outPlan,
                           std::string* outError) {
+    if (!std::isfinite(offsetVec.x) || !std::isfinite(offsetVec.y) || !std::isfinite(offsetVec.z)) {
+        if (outError) *outError = "Extrude offset must be finite";
+        return false;
+    }
     if (len3(offsetVec) <= 1e-9) {
         outData = profile;
         outPlan = {};
@@ -2068,7 +2072,8 @@ bool buildExtrudeFilletCage(const SplineCageData& profile,
 // =============================================================================
 
 inline bool directExtrusionSettings(const ExtrudeGenOptions& opts) {
-    return !((opts.startCap && opts.startFillet != 0.0) || (opts.endCap && opts.endFillet != 0.0)) &&
+    return std::isfinite(opts.offset) && std::isfinite(opts.startFillet) && std::isfinite(opts.endFillet) &&
+           !((opts.startCap && opts.startFillet != 0.0) || (opts.endCap && opts.endFillet != 0.0)) &&
            std::abs(opts.offset) > 1e-9;
 }
 
@@ -3930,6 +3935,33 @@ bool generateSplineCage(const GeneratorParams& params,
     if (inputs.empty()) {
         if (outError) *outError = "Choose a spline profile";
         return false;
+    }
+    auto fin3 = [](const Vec3d& v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); };
+    if (params.kind == GeneratorKind::Extrude) {
+        if (!std::isfinite(params.extrude.offset) || !std::isfinite(params.extrude.startFillet) ||
+            !std::isfinite(params.extrude.endFillet)) {
+            if (outError) *outError = "Extrude parameters must be finite";
+            return false;
+        }
+    } else if (params.kind == GeneratorKind::Lathe) {
+        if (!std::isfinite(params.lathe.angleDeg)) {
+            if (outError) *outError = "Lathe angle must be finite";
+            return false;
+        }
+    }
+    for (const auto& c : inputs) {
+        for (const auto& v : c.vertices) {
+            if (!fin3(v.pos)) {
+                if (outError) *outError = "Generator input contains non-finite vertices";
+                return false;
+            }
+        }
+        for (const auto& s : c.segments) {
+            if (!fin3(s.ha) || !fin3(s.hb)) {
+                if (outError) *outError = "Generator input contains non-finite handles";
+                return false;
+            }
+        }
     }
     if (params.kind == GeneratorKind::Extrude && params.direct) {
         std::vector<DirectExtrusionResult> parts;

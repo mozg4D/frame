@@ -180,7 +180,7 @@ std::vector<u32> SplineSelection::affectedVertices(const SplineCageData& cage) c
 SplineCageData makeCircleSpline(f64 radius, u8 planeAxis) {
     SplineCageData cage{};
     cage.version = 4;
-    const f64 r = std::max(radius, 1e-9);
+    const f64 r = (std::isfinite(radius) && radius > 1e-9) ? radius : 1e-9;
     const f64 k = r * 0.5522847498307933984; // 4*(sqrt(2)-1)/3 exact cubic Bezier circle constant
 
     const Vec3d pts[4] = {
@@ -224,9 +224,9 @@ SplineCageData makeCircleSpline(f64 radius, u8 planeAxis) {
 SplineCageData makeSquareSpline(f64 width, f64 height, f64 cornerRadius, u8 planeAxis) {
     SplineCageData cage{};
     cage.version = 4;
-    const f64 hw = std::max(width * 0.5, 1e-9);
-    const f64 hh = std::max(height * 0.5, 1e-9);
-    const f64 cr = std::clamp(cornerRadius, 0.0, std::min(hw, hh) * 0.99);
+    const f64 hw = (std::isfinite(width) && width * 0.5 > 1e-9) ? (width * 0.5) : 1e-9;
+    const f64 hh = (std::isfinite(height) && height * 0.5 > 1e-9) ? (height * 0.5) : 1e-9;
+    const f64 cr = std::isfinite(cornerRadius) ? std::clamp(cornerRadius, 0.0, std::min(hw, hh) * 0.99) : 0.0;
 
     SplineSequence seq{};
     seq.id     = nextIdStr(cage, "q");
@@ -1270,17 +1270,18 @@ u32 extrudeSplinePatchCells(SplineCageData& cage,
     }
     if (selCells.empty()) return 0;
 
-    // Count how many selected cells touch each segment: count == 1 means PERIMETER edge!
+    // Count how many selected cells touch each segment across outer AND hole loops: count == 1 means PERIMETER edge!
     std::unordered_map<u32, u32> segUseCount;
     std::unordered_set<u32> selVerts;
     for (u32 ci : selCells) {
         const auto& cell = cage.sourceCells[ci];
-        if (cell.loops.empty()) continue;
-        for (const auto& er : cell.loops[0]) {
-            if (er.edge >= cage.segments.size()) continue;
-            segUseCount[er.edge]++;
-            selVerts.insert(cage.segments[er.edge].a);
-            selVerts.insert(cage.segments[er.edge].b);
+        for (const auto& loop : cell.loops) {
+            for (const auto& er : loop) {
+                if (er.edge >= cage.segments.size()) continue;
+                segUseCount[er.edge]++;
+                selVerts.insert(cage.segments[er.edge].a);
+                selVerts.insert(cage.segments[er.edge].b);
+            }
         }
     }
 
@@ -1320,42 +1321,43 @@ u32 extrudeSplinePatchCells(SplineCageData& cage,
     u32 addedWalls = 0;
     for (u32 ci : selCells) {
         auto& cell = cage.sourceCells[ci];
-        if (cell.loops.empty()) continue;
-        for (auto& er : cell.loops[0]) {
-            const u32 oldS = er.edge;
-            if (oldS >= cage.segments.size()) continue;
-            if (segUseCount[oldS] == 1u) {
-                auto itTop = topSegOf.find(oldS);
-                u32 newTopS = kInvalidU32;
-                if (itTop == topSegOf.end()) {
-                    // Whole-cell extrusion removes old planar Border flags so hole walls close (AGENTS.md)
-                    cage.segments[oldS].boundary = false;
-                    const SplineSegment src = cage.segments[oldS];
-                    SplineSegment top = src;
-                    top.boundary = false;
-                    top.id = nextIdStr(cage, "s");
-                    top.a  = topVertOf[src.a];
-                    top.b  = topVertOf[src.b];
-                    newTopS = static_cast<u32>(cage.segments.size());
-                    cage.segments.push_back(std::move(top));
-                    topSegOf[oldS] = newTopS;
+        for (auto& loop : cell.loops) {
+            for (auto& er : loop) {
+                const u32 oldS = er.edge;
+                if (oldS >= cage.segments.size()) continue;
+                if (segUseCount[oldS] == 1u) {
+                    auto itTop = topSegOf.find(oldS);
+                    u32 newTopS = kInvalidU32;
+                    if (itTop == topSegOf.end()) {
+                        // Whole-cell extrusion removes old planar Border flags so hole walls close (AGENTS.md)
+                        cage.segments[oldS].boundary = false;
+                        const SplineSegment src = cage.segments[oldS];
+                        SplineSegment top = src;
+                        top.boundary = false;
+                        top.id = nextIdStr(cage, "s");
+                        top.a  = topVertOf[src.a];
+                        top.b  = topVertOf[src.b];
+                        newTopS = static_cast<u32>(cage.segments.size());
+                        cage.segments.push_back(std::move(top));
+                        topSegOf[oldS] = newTopS;
 
-                    // Side wall quad cell matching oriented edge (u -> v)
-                    const u32 u = er.reversed ? src.b : src.a;
-                    const u32 v = er.reversed ? src.a : src.b;
-                    SplineCell wall{};
-                    wall.loops.push_back({
-                        {oldS, er.reversed},
-                        {railSegOf[v], false},
-                        {newTopS, !er.reversed},
-                        {railSegOf[u], true}
-                    });
-                    cage.sourceCells.push_back(std::move(wall));
-                    ++addedWalls;
-                } else {
-                    newTopS = itTop->second;
+                        // Side wall quad cell matching oriented edge (u -> v)
+                        const u32 u = er.reversed ? src.b : src.a;
+                        const u32 v = er.reversed ? src.a : src.b;
+                        SplineCell wall{};
+                        wall.loops.push_back({
+                            {oldS, er.reversed},
+                            {railSegOf[v], false},
+                            {newTopS, !er.reversed},
+                            {railSegOf[u], true}
+                        });
+                        cage.sourceCells.push_back(std::move(wall));
+                        ++addedWalls;
+                    } else {
+                        newTopS = itTop->second;
+                    }
+                    er.edge = newTopS;
                 }
-                er.edge = newTopS;
             }
         }
         outNewCells.push_back(ci);

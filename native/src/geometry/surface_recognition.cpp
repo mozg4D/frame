@@ -2844,7 +2844,10 @@ bool recognizeMesh(const f32* posF32,
         return true;
     }
 
-    const f64 cosFeature = std::cos((options.featureAngle > 0.0 ? options.featureAngle : 28.0) * (kPiD / 180.0));
+    const f64 featDeg = (std::isfinite(options.featureAngle) && options.featureAngle > 0.0)
+                            ? std::clamp(options.featureAngle, 0.0, 180.0)
+                            : 28.0;
+    const f64 cosFeature = std::cos(featDeg * (kPiD / 180.0));
     std::vector<std::vector<u32>> smooth;
     if (options.hasGroups) {
         const u32 triCount = idxPtr ? (idxCount / 3u) : (vertCount / 3u);
