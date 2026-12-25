@@ -25,19 +25,7 @@ namespace {
 
 using namespace frame::morph_math;
 
-bool readableRange(const void* ptr, size_t count, size_t width, size_t alignment = 1u) {
-    if (!ptr) return count == 0u;
-    if (count > std::numeric_limits<size_t>::max() / width) return false;
-    const uintptr_t start = reinterpret_cast<uintptr_t>(ptr);
-    const size_t bytes = count * width;
-    if (alignment > 1u && (start % alignment) != 0u) return false;
-#ifdef __EMSCRIPTEN__
-    const size_t heapSize = emscripten_get_heap_size();
-    return start <= heapSize && bytes <= heapSize - start;
-#else
-    return bytes <= UINTPTR_MAX - start;
-#endif
-}
+
 
 struct WireReader {
     const uint8_t* data = nullptr;
@@ -49,6 +37,14 @@ struct WireReader {
 
     bool require(size_t n) {
         if (!ok || n > size - off) {
+            ok = false;
+            return false;
+        }
+        return true;
+    }
+
+    bool canReadCount(uint32_t count, size_t minRecordBytes) {
+        if (!ok || minRecordBytes == 0u || count > (size - off) / minRecordBytes) {
             ok = false;
             return false;
         }
@@ -127,10 +123,7 @@ struct WireReader {
 
     std::vector<std::string> readStringList() {
         const uint32_t n = readU32();
-        if (!ok || n > size - off) {
-            ok = false;
-            return {};
-        }
+        if (!canReadCount(n, 4u)) return {};
         std::vector<std::string> out;
         out.reserve(n);
         for (uint32_t i = 0u; i < n && ok; ++i) out.push_back(readString());
@@ -201,7 +194,7 @@ struct WireWriter {
 PointMap readPointMap(WireReader& r) {
     PointMap pm;
     const uint32_t n = r.readU32();
-    if (!r.ok) return pm;
+    if (!r.canReadCount(n, 28u)) return pm;
     pm.reserve(n);
     for (uint32_t i = 0u; i < n && r.ok; ++i) {
         std::string id = r.readString();
@@ -222,7 +215,7 @@ void writePointMap(WireWriter& w, const PointMap& pm) {
 ReferenceData readReferenceData(WireReader& r) {
     ReferenceData ref{};
     const uint32_t vc = r.readU32();
-    if (!r.ok) return ref;
+    if (!r.canReadCount(vc, 28u)) return ref;
     ref.vertices.reserve(vc);
     for (uint32_t i = 0u; i < vc && r.ok; ++i) {
         std::string id = r.readString();
@@ -230,7 +223,7 @@ ReferenceData readReferenceData(WireReader& r) {
         ref.vertices.emplace_back(std::move(id), p);
     }
     const uint32_t sc = r.readU32();
-    if (!r.ok) return ref;
+    if (!r.canReadCount(sc, 60u)) return ref;
     ref.segments.reserve(sc);
     for (uint32_t i = 0u; i < sc && r.ok; ++i) {
         SegmentDef s{};
@@ -242,7 +235,7 @@ ReferenceData readReferenceData(WireReader& r) {
         ref.segments.push_back(std::move(s));
     }
     const uint32_t fc = r.readU32();
-    if (!r.ok) return ref;
+    if (!r.canReadCount(fc, 5u)) return ref;
     ref.freeHandles.reserve(fc);
     for (uint32_t i = 0u; i < fc && r.ok; ++i) {
         FreeHandleDef fh{};
@@ -284,7 +277,7 @@ void writeReferenceData(WireWriter& w, const ReferenceData& ref) {
 MorphAnchor readAnchor(WireReader& r) {
     MorphAnchor a{};
     const uint32_t n = r.readU32();
-    if (!r.ok) return a;
+    if (!r.canReadCount(n, 12u)) return a;
     a.ids.reserve(n);
     a.w.reserve(n);
     for (uint32_t i = 0u; i < n && r.ok; ++i) a.ids.push_back(r.readString());
@@ -350,7 +343,7 @@ MorphKey readKey(WireReader& r) {
     if (k.hasSlopeIn)  k.slopeIn  = r.readF64();
     if (k.hasSlopeOut) k.slopeOut = r.readF64();
     const uint32_t rc = r.readU32();
-    if (!r.ok) return k;
+    if (!r.canReadCount(rc, 60u)) return k;
     k.regions.reserve(rc);
     for (uint32_t i = 0u; i < rc && r.ok; ++i) k.regions.push_back(readRegion(r));
     return k;
@@ -418,7 +411,7 @@ MorphChannel readChannel(WireReader& r) {
     ch.directDeltas = (fl & 2u) != 0u;
 
     const uint32_t dc = r.readU32();
-    if (!r.ok) return ch;
+    if (!r.canReadCount(dc, 28u)) return ch;
     ch.deltas.reserve(dc);
     for (uint32_t i = 0u; i < dc && r.ok; ++i) {
         std::string k = r.readString();
@@ -427,25 +420,25 @@ MorphChannel readChannel(WireReader& r) {
     }
 
     const uint32_t kc = r.readU32();
-    if (!r.ok) return ch;
+    if (!r.canReadCount(kc, 13u)) return ch;
     ch.keys.reserve(kc);
     for (uint32_t i = 0u; i < kc && r.ok; ++i) ch.keys.push_back(readKey(r));
 
     const uint32_t cmc = r.readU32();
-    if (!r.ok) return ch;
+    if (!r.canReadCount(cmc, 8u)) return ch;
     ch.curveMeta.reserve(cmc);
     for (uint32_t i = 0u; i < cmc && r.ok; ++i) {
         MorphCurveMetaEntry e{};
         e.path = r.readString();
         const uint32_t ekc = r.readU32();
-        if (!r.ok) return ch;
+        if (!r.canReadCount(ekc, 6u)) return ch;
         e.keys.reserve(ekc);
         for (uint32_t j = 0u; j < ekc && r.ok; ++j) e.keys.push_back(readCurveKeyMeta(r));
         ch.curveMeta.push_back(std::move(e));
     }
 
     const uint32_t tgc = r.readU32();
-    if (!r.ok) return ch;
+    if (!r.canReadCount(tgc, 20u)) return ch;
     ch.transformGroups.reserve(tgc);
     for (uint32_t i = 0u; i < tgc && r.ok; ++i) {
         MorphTransformGroup tg{};
@@ -460,7 +453,7 @@ MorphModel readModel(WireReader& r) {
     MorphModel m{};
     m.reference = readReferenceData(r);
     const uint32_t mc = r.readU32();
-    if (!r.ok) return m;
+    if (!r.canReadCount(mc, 40u)) return m;
     m.morphs.reserve(mc);
     for (uint32_t i = 0u; i < mc && r.ok; ++i) m.morphs.push_back(readChannel(r));
     m.hasSubsetPoints = r.readU8() != 0u;
@@ -635,7 +628,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_morph_adapt_polygon(
         setLastError("morph_adapt_polygon input out of bounds");
         return 0u;
     }
-    if (!readableRange(posPtr, static_cast<size_t>(vertexCount) * 3u, sizeof(float), alignof(float)) ||
+    if (!readableStrideRange(posPtr, static_cast<uint64_t>(vertexCount), 3u, sizeof(float), alignof(float)) ||
         !readableRange(idxPtr, indexCount, sizeof(uint32_t), alignof(uint32_t))) {
         setLastError("morph_adapt_polygon mesh buffers out of bounds");
         return 0u;
@@ -682,7 +675,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_morph_evaluate(const uint8_t* ptr, uint32_
     std::vector<f64> values;
     if (hasValues) {
         const uint32_t vc = r.readU32();
-        if (!r.ok) { setLastError("morph_evaluate truncated values"); return 0u; }
+        if (!r.canReadCount(vc, 8u)) { setLastError("morph_evaluate truncated values"); return 0u; }
         values.resize(vc);
         for (uint32_t i = 0u; i < vc && r.ok; ++i) values[i] = r.readF64();
     }
@@ -704,7 +697,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_morph_inverse(const uint8_t* ptr, uint32_t
     if (!r.expectTag("MRIN")) { setLastError("morph_inverse invalid header"); return 0u; }
     const MorphModel model = readModel(r);
     const uint32_t tc = r.readU32();
-    if (!r.ok) { setLastError("morph_inverse truncated targets"); return 0u; }
+    if (!r.canReadCount(tc, 36u)) { setLastError("morph_inverse truncated targets"); return 0u; }
     std::vector<InverseTarget> targets;
     targets.reserve(tc);
     for (uint32_t i = 0u; i < tc && r.ok; ++i) {
@@ -792,7 +785,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_morph_bake_skeleton(const uint8_t* ptr, ui
     SkeletonBakeInput in{};
     in.units = r.readF64();
     const uint32_t nc = r.readU32();
-    if (!r.ok) { setLastError("morph_bake_skeleton truncated nodes"); return 0u; }
+    if (!r.canReadCount(nc, 85u)) { setLastError("morph_bake_skeleton truncated nodes"); return 0u; }
     in.nodes.reserve(nc);
     for (uint32_t i = 0u; i < nc && r.ok; ++i) {
         SkeletonNode nd{};
@@ -808,11 +801,11 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_morph_bake_skeleton(const uint8_t* ptr, ui
     }
 
     const uint32_t jc = r.readU32();
-    if (!r.ok) { setLastError("morph_bake_skeleton truncated skin"); return 0u; }
+    if (!r.canReadCount(jc, 4u)) { setLastError("morph_bake_skeleton truncated skin"); return 0u; }
     in.skin.joints.resize(jc);
     for (uint32_t i = 0u; i < jc && r.ok; ++i) in.skin.joints[i] = r.readI32();
     const uint32_t ibmc = r.readU32();
-    if (!r.ok) { setLastError("morph_bake_skeleton truncated ibm"); return 0u; }
+    if (!r.canReadCount(ibmc, 128u)) { setLastError("morph_bake_skeleton truncated ibm"); return 0u; }
     in.skin.inverseBindMatrices.resize(ibmc);
     for (uint32_t i = 0u; i < ibmc && r.ok; ++i) {
         for (int k = 0; k < 16; ++k) in.skin.inverseBindMatrices[i][k] = r.readF64();
@@ -821,7 +814,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_morph_bake_skeleton(const uint8_t* ptr, ui
     in.hasAnimation = r.readU8() != 0u;
     if (in.hasAnimation) {
         const uint32_t sc = r.readU32();
-        if (!r.ok) { setLastError("morph_bake_skeleton truncated samplers"); return 0u; }
+        if (!r.canReadCount(sc, 13u)) { setLastError("morph_bake_skeleton truncated samplers"); return 0u; }
         in.animation.samplers.reserve(sc);
         for (uint32_t i = 0u; i < sc && r.ok; ++i) {
             SkeletonSampler sp{};
@@ -831,15 +824,17 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_morph_bake_skeleton(const uint8_t* ptr, ui
                                           : GltfSamplerInterp::Linear;
             sp.comps = r.readU32();
             const uint32_t tc = r.readU32();
+            if (!r.canReadCount(tc, 8u)) { setLastError("morph_bake_skeleton truncated sampler times"); return 0u; }
             sp.times.resize(tc);
             for (uint32_t j = 0u; j < tc && r.ok; ++j) sp.times[j] = r.readF64();
             const uint32_t vc = r.readU32();
+            if (!r.canReadCount(vc, 8u)) { setLastError("morph_bake_skeleton truncated sampler values"); return 0u; }
             sp.values.resize(vc);
             for (uint32_t j = 0u; j < vc && r.ok; ++j) sp.values[j] = r.readF64();
             in.animation.samplers.push_back(std::move(sp));
         }
         const uint32_t cc = r.readU32();
-        if (!r.ok) { setLastError("morph_bake_skeleton truncated channels"); return 0u; }
+        if (!r.canReadCount(cc, 9u)) { setLastError("morph_bake_skeleton truncated channels"); return 0u; }
         in.animation.channels.reserve(cc);
         for (uint32_t i = 0u; i < cc && r.ok; ++i) {
             SkeletonChannel ch{};
@@ -857,7 +852,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_morph_bake_skeleton(const uint8_t* ptr, ui
     in.hasSourceSkin = r.readU8() != 0u;
     if (in.hasSourceSkin) {
         const uint32_t svc = r.readU32();
-        if (!r.ok) { setLastError("morph_bake_skeleton truncated source skin"); return 0u; }
+        if (!r.canReadCount(svc, 36u)) { setLastError("morph_bake_skeleton truncated source skin"); return 0u; }
         in.sourceSkin.positions.resize(static_cast<size_t>(svc) * 3u);
         for (size_t i = 0u; i < in.sourceSkin.positions.size() && r.ok; ++i) in.sourceSkin.positions[i] = r.readF32();
         in.sourceSkin.joints.resize(static_cast<size_t>(svc) * 4u);
@@ -868,7 +863,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_morph_bake_skeleton(const uint8_t* ptr, ui
 
     in.isSpline = r.readU8() != 0u;
     const uint32_t tvc = r.readU32();
-    if (!r.ok) { setLastError("morph_bake_skeleton truncated targets"); return 0u; }
+    if (!r.canReadCount(tvc, 28u)) { setLastError("morph_bake_skeleton truncated targets"); return 0u; }
     in.targetVertexIds.reserve(tvc);
     in.targetPositions.reserve(tvc);
     for (uint32_t i = 0u; i < tvc && r.ok; ++i) {
@@ -877,7 +872,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_morph_bake_skeleton(const uint8_t* ptr, ui
     }
 
     const uint32_t tsc = r.readU32();
-    if (!r.ok) { setLastError("morph_bake_skeleton truncated segments"); return 0u; }
+    if (!r.canReadCount(tsc, 60u)) { setLastError("morph_bake_skeleton truncated segments"); return 0u; }
     in.targetSegments.reserve(tsc);
     for (uint32_t i = 0u; i < tsc && r.ok; ++i) {
         SkeletonSegmentTarget seg{};
@@ -890,7 +885,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_morph_bake_skeleton(const uint8_t* ptr, ui
     }
 
     const uint32_t stc = r.readU32();
-    if (!r.ok) { setLastError("morph_bake_skeleton truncated sampleTimes"); return 0u; }
+    if (!r.canReadCount(stc, 8u)) { setLastError("morph_bake_skeleton truncated sampleTimes"); return 0u; }
     in.sampleTimes.resize(stc);
     for (uint32_t i = 0u; i < stc && r.ok; ++i) in.sampleTimes[i] = r.readF64();
     if (!r.ok) { setLastError("morph_bake_skeleton truncated input"); return 0u; }

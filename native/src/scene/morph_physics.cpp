@@ -1076,7 +1076,12 @@ void stepSplineXpbdAndHandles(const XpbdStepInputs& in) {
     const u32 vCount = in.vCount;
     const u32 eCount = in.eCount;
     const u32 bendCount = in.bendCount;
-    if (vCount == 0u || !std::isfinite(in.dt) || in.dt <= 0.0) return;
+    if (vCount == 0u || !std::isfinite(in.dt) || in.dt <= 0.0 ||
+        !std::isfinite(in.gravity[0]) || !std::isfinite(in.gravity[1]) || !std::isfinite(in.gravity[2]) ||
+        !std::isfinite(in.damping) || in.damping < 0.0 ||
+        !std::isfinite(in.stiffness) || !std::isfinite(in.bendStiffness) ||
+        !std::isfinite(in.followStiffness) ||
+        (in.hasGroundY && !std::isfinite(in.groundY))) return;
 
     const u32 substeps = std::clamp(in.substeps, 1u, 32u);
     const f64 h = in.dt / static_cast<f64>(substeps);

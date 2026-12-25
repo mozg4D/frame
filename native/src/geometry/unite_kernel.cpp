@@ -334,7 +334,8 @@ struct Surface {
 };
 
 int prepare(V* soup, U n, U* levels, U* stats, U resolution, double* cellSize) {
-    *cellSize = 0.0;
+    if (cellSize) *cellSize = 0.0;
+    if (!soup || !levels || !stats || !cellSize || resolution == 0u) return -2;
     Vertices vt(n / 2 + 8);
     std::vector<F> faces, keys;
     faces.reserve(n);
@@ -614,12 +615,13 @@ struct Cell {
 
 Surface* begin_surface() { return new Surface(); }
 void end_surface(Surface* s) { delete s; }
-const V* surface_vertices(const Surface* s) { return s->vertices.points.data(); }
-V* surface_vertices_mut(Surface* s) { return s->vertices.points.data(); }
-const U* surface_indices(const Surface* s) { return s->indices.data(); }
-U* surface_indices_mut(Surface* s) { return s->indices.data(); }
+const V* surface_vertices(const Surface* s) { return s ? s->vertices.points.data() : nullptr; }
+V* surface_vertices_mut(Surface* s) { return s ? s->vertices.points.data() : nullptr; }
+const U* surface_indices(const Surface* s) { return s ? s->indices.data() : nullptr; }
+U* surface_indices_mut(Surface* s) { return s ? s->indices.data() : nullptr; }
 
 void surface_counts(const Surface* s, U* stats) {
+    if (!s || !stats) return;
     stats[0] = static_cast<U>(s->vertices.points.size());
     stats[1] = static_cast<U>(s->indices.size());
     stats[2] = s->regular;
@@ -627,6 +629,7 @@ void surface_counts(const Surface* s, U* stats) {
 }
 
 void perimeter_counts(const Surface* s, U* p) {
+    if (!s || !p) return;
     p[0] = s->perimeterPatches;
     p[1] = s->perimeterHoles;
     p[2] = s->perimeterCells;

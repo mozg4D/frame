@@ -21,18 +21,7 @@ namespace frame::wasm_abi {
 
 namespace {
 
-bool readableRange(const void* ptr, size_t count, size_t width) {
-    if (!ptr) return count == 0u;
-    if (count > std::numeric_limits<size_t>::max() / width) return false;
-    const uintptr_t start = reinterpret_cast<uintptr_t>(ptr);
-    const size_t bytes = count * width;
-#ifdef __EMSCRIPTEN__
-    const size_t heapSize = emscripten_get_heap_size();
-    return start <= heapSize && bytes <= heapSize - start;
-#else
-    return bytes <= UINTPTR_MAX - start;
-#endif
-}
+
 
 struct WireWriter {
     std::vector<uint8_t> buf;
@@ -350,7 +339,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_decode_gltf(const uint8_t* dataPtr,
             return true;
         };
         uint32_t count = 0;
-        if (!rdU32(count)) { setLastError("Truncated GLTE header"); return 0u; }
+        if (!rdU32(count) || count > (extLen - o) / 9u) { setLastError("Truncated GLTE external resource count"); return 0u; }
         externals.reserve(count);
         for (uint32_t i = 0; i < count; ++i) {
             if (o >= extLen) { setLastError("Truncated GLTE entry"); return 0u; }

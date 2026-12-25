@@ -1,3 +1,4 @@
+#include "frame_wasm_abi.hpp"
 #include "core/pure_math.hpp"
 #include "scene/animation_eval.hpp"
 
@@ -17,19 +18,7 @@
 
 namespace {
 
-bool readableRange(const void* ptr, size_t count, size_t width, size_t alignment = 1u) {
-    if (!ptr) return count == 0u;
-    if (count > std::numeric_limits<size_t>::max() / width) return false;
-    const uintptr_t start = reinterpret_cast<uintptr_t>(ptr);
-    const size_t bytes = count * width;
-    if (alignment > 1u && (start % alignment) != 0u) return false;
-#ifdef __EMSCRIPTEN__
-    const size_t heapSize = emscripten_get_heap_size();
-    return start <= heapSize && bytes <= heapSize - start;
-#else
-    return bytes <= UINTPTR_MAX - start;
-#endif
-}
+using frame::wasm_abi::readableRange;
 
 bool writableRange(void* ptr, size_t count, size_t width, size_t alignment = 1u) {
     return readableRange(ptr, count, width, alignment);

@@ -1664,6 +1664,11 @@ bool generateProceduralPlantWeb(const PlantParams& params,
                                 bool withPreview,
                                 WebPlantResult& out) {
     out = {};
+    if (!std::isfinite(params.heightMm) || params.heightMm < 0.0 ||
+        !std::isfinite(params.growth) || !std::isfinite(params.density) ||
+        !std::isfinite(params.dayOfYear) || !std::isfinite(params.creaseAngleDeg)) {
+        return false;
+    }
     const f64 age = std::clamp(params.growth, 0.0, 100.0) / 100.0;
     const f64 densPct = std::clamp(params.density, 0.0, 100.0);
     const bool ground = isGroundPreset(params.preset);

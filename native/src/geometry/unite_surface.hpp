@@ -145,11 +145,15 @@ static inline U dropSpecks(std::vector<V>& p, std::vector<U>& t, double pitch) {
 } // namespace unite_surface
 
 void resize_surface(Surface* s, U points, U indices) {
+    constexpr U kMaxUniteVerts = 16u * 1024u * 1024u;
+    constexpr U kMaxUniteIndices = 64u * 1024u * 1024u;
+    if (!s || points > kMaxUniteVerts || indices > kMaxUniteIndices) return;
     s->vertices.points.resize(points);
     s->indices.resize(indices);
 }
 
 void finish_surface(Surface* s, double pitch, U* stats) {
+    if (!s || !stats) return;
     std::vector<U>().swap(s->vertices.slots);
     if (s->fallbackTiles) unite_surface::compact(s->vertices.points, s->indices);
     stats[0] = s->referenceFaces ? s->referenceFaces : static_cast<U>(s->indices.size() / 3);
