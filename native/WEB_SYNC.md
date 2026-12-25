@@ -2,6 +2,77 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3b Target references and parent edits
+
+[Measured pair](https://github.com/mozg4D/frame/tree/12e01b705461c62079e4466330d46e285e904441) · [Evidence](evidence/U3b.json) · [Link test](../tests/document-hierarchy.mjs) · [Prior cases](evidence/U3a.json#nextCase)
+
+Changing both edges in one command can remove a cycle. For example, a Target aimed at D cannot move under D while it is still aimed at D. It can move there and switch its aim to E together. Validating one edit at a time rejected this case on both previous builds. Both also accepted a different combined edit that made a Target depend on its own parent.
+
+### One graph per edit
+
+The [desktop](src/scene/scene_hierarchy.cpp) and [browser](../index.html) collect the participating Targets, constrained objects and their parent paths. They substitute the proposed parent and reference before sending dense indices to [`editor::validTargetLinks`](src/editor/parent_edit.cpp). Each object depends on its parent and each constrained object also depends on its Target. A Target cannot be a constrained object. Removing sources in topological order must visit every row. The solver reuses the 16-byte rows for adjacency and the ready list. It allocates no second graph and uses no recursion.
+
+Both `scene.create` and `scene.update` resolve the object reference to a stable HASH. Callers can supply the object's name or HASH. Use an empty string to clear it. A missing object, another Target, the owner itself, an ancestor or an indirect cycle fails before the first write. The native creation snapshot already contains the validated reference. For a simultaneous move and replacement the desktop journal detaches the previous edge before replaying the parent and attaching the new edge. This order also works in reverse. The browser still uses the full authoring snapshot for this operation.
+
+### Checks
+
+The [native test](src/tests/main_tests.cpp) compared 810,000 four-row inputs with an independent reachability matrix. A 100,003-row chain accepted the safe direction and rejected the reverse. The WASM matrix covered both orientations and invalid pointers. The shared entry point `frame_wasm_target_links_v1` adds one export.
+
+In the direct and isolated Hub tests each editor rejected 14 edits, accepted eight changes, kept an empty link unchanged and rolled back two failed atomic batches. Each rejection preserved the prior object order, transforms, selection and pending Redo. The one-command batch receipt showed zero completions. The Hub driver checks this receipt even when the transport marks the response as an error. Both versions also ran the 40 cases recorded at U3a.
+
+| Instrumented editor | Create | Update | Batch | History | Outside command |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Browser | 3 | 8 | 14 | 0 | 0 |
+| Windows | 3 | 7 | 14 | 11 | 0 |
+
+The counters measure entries to the graph check. The browser validates one more update and restores its authoring snapshots without a graph call. Windows validates individual replay operations. No checks ran outside a command.
+
+### Cost of changing a link
+
+Each run switches the constrained object, undoes the change, redoes it and leaves a pending Redo for the next trial. The scene has 35 objects. The [timing test](../tests/document-timings.mjs) interleaved three release versions in opposite orders with five warmups and 40 measured sequences per launch. The tables show milliseconds for 80 warm samples per version and host, including API transport.
+
+| Host | Call | f0c7990 median | U3a median | U3b median | U3a p95 | U3b p95 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Browser | Link | 16.781 | 16.422 | 16.141 | 21.025 | 20.186 |
+| Browser | Undo | 10.509 | 10.768 | 10.693 | 13.546 | 12.964 |
+| Browser | Redo | 10.637 | 10.916 | 11.146 | 19.442 | 18.171 |
+| EXE | Link | 0.0927 | 0.0783 | 0.0632 | 0.1735 | 0.0965 |
+| EXE | Undo | 0.2418 | 0.2197 | 0.1980 | 0.4179 | 0.3369 |
+| EXE | Redo | 0.2385 | 0.2141 | 0.1937 | 0.4094 | 0.2819 |
+
+The Windows history charge fell from 10,014 to 3,808 bytes on all three operations. The update now journals the changed GUID directly and skips the generic parameter snapshot. The browser still charged 6,254 bytes. Browser Redo median triggered the only review signal in this fixture. Its median increased by 0.23 ms and its p95 fell by 1.27 ms. The slowest Redo rose from 20.59 to 21.17 ms.
+
+### Creating an unbound Target
+
+The placement fixture uses a parent at 42.25 mm. The original EXE created a child at world zero. U3a and U3b both place the child at the parent's origin. Results combine two rounds with 160 warm samples per version and host.
+
+| Host | Call | f0c7990 median | U3a median | U3b median | U3a p95 | U3b p95 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Browser | Create | 25.447 | 32.387 | 32.478 | 37.711 | 37.999 |
+| Browser | Undo | 7.304 | 7.480 | 7.386 | 9.336 | 8.881 |
+| Browser | Redo | 9.202 | 11.675 | 11.377 | 18.904 | 18.087 |
+| EXE | Create | 0.2882 | 0.2532 | 0.2497 | 0.5060 | 0.5340 |
+| EXE | Undo | 0.2172 | 0.2061 | 0.2046 | 0.3593 | 0.5114 |
+| EXE | Redo | 0.2174 | 0.2064 | 0.2096 | 0.3614 | 0.4986 |
+
+The first round flagged the worst browser Redo, the desktop Undo p95 and its worst sample. The second flagged none. The pooled desktop Undo and Redo p95 remain higher than U3a. Worst desktop Redo reached 2.81 ms, up from 0.51 ms. Treat desktop tail latency and the cost of browser snapshots as open issues.
+
+### Verification and remaining work
+
+The release pair passed on an RTX 2080 Ti with WebGPU at DPR 1 and DX12. Five native CPU sections passed 3,450 assertions and the WASM contract passed 222 checks. The 16 transfers with and without an object reference matched byte for byte after opening on the other host. HASH passed 174 CPU and seven browser checks. The history source test, reference helpers, standalone editor and two exported Players passed. The inventory found 153 commands per host and 46 shared routes.
+
+| Artifact | Change from U3a in bytes | Change in gzip 9 |
+| --- | ---: | ---: |
+| Hosted HTML | +789 | +276 |
+| Service worker | 0 | 0 |
+| WASM | +709 | +452 |
+| EXE | +7,399 | +5,094 |
+| Standalone editor | +972 | +683 |
+
+The Windows code section grew 5,632 bytes. The map shows the desktop graph builder and placement update. Neither optimizer emitted a standalone validator symbol. The [link check](../tools/inventory/links.py) now records that distinction and verifies the desktop consumers, matching code section and the published WASM export. Private counters provide the separate call evidence.
+
+The [next nine states per host](evidence/U3b.json#nextCase) cover the Target description. The EXE returned null bounds even for a Target with a child cube. A direct rename returned a status message. The PWA returned the updated object, a list of its direct inputs and the geometry bounds or a projected helper. Reuse the common inspection calculation for both editors. Physical input, interactive WebView2 and broad acceptance remain open.
+
 ## U3a Target placement and reference records
 
 [Measured pair](https://github.com/mozg4D/frame/tree/68c1f2d1c75de78d1ab23faa1f71ef98f85c088c) · [Evidence](evidence/U3a.json) · [Placement test](../tests/document-hierarchy.mjs) · [HASH exchange](../tests/document-hash.mjs)
