@@ -574,6 +574,9 @@ bool FileInstanceManager::localizeFileInstance(SceneStore& scene,
         hist.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(localGroup)});
     }
 
+    const size_t matsBefore   = scene.materials().size();
+    const size_t meshesBefore = meshes.size();
+
     std::unordered_set<std::string> visitedChain;
     if (!rootScenePath_.empty()) {
         visitedChain.insert(pathToUtf8(resolvedFilePath(rootScenePath_)));
@@ -581,12 +584,27 @@ bool FileInstanceManager::localizeFileInstance(SceneStore& scene,
 
     if (!localizeExternalFileRecursive(resolved, scene, meshes, jobs, localGroup,
                                        visitedChain, outCreated, hist, recordUndo, outError)) {
-        // Roll back created entities on failure
+        // Atomically roll back created entities, meshes, and imported materials on failure (C-17).
         for (auto it = outCreated.rbegin(); it != outCreated.rend(); ++it) {
             if (scene.isAlive(*it)) scene.destroyEntity(*it);
         }
         outCreated.clear();
+        meshes.resize(meshesBefore);
+        while (scene.materials().size() > matsBefore) {
+            scene.eraseMaterialAtAndRemap(static_cast<u32>(scene.materials().size() - 1u), &meshes);
+        }
         return false;
+    }
+
+    // Record newly-imported materials BEFORE entity creation ops so Undo removes entities
+    // first and prunes added materials second, while Redo restores materials first (C-17).
+    if (recordUndo && scene.materials().size() > matsBefore) {
+        std::vector<HistoryOp> matOps;
+        matOps.reserve(scene.materials().size() - matsBefore);
+        for (size_t mi = matsBefore; mi < scene.materials().size(); ++mi) {
+            matOps.push_back(HistoryMaterialOp{static_cast<u32>(mi), true, MaterialRecord{}, scene.materials()[mi]});
+        }
+        hist.ops.insert(hist.ops.begin(), std::make_move_iterator(matOps.begin()), std::make_move_iterator(matOps.end()));
     }
 
     // Reparent any existing children of the original Instance onto the new Group, then remove original Instance
@@ -596,7 +614,7 @@ bool FileInstanceManager::localizeFileInstance(SceneStore& scene,
             hist.ops.push_back(HistoryReparentOp{scene.guids()[cs], origSnap.guid, localGroupGuid,
                                                  scene.localFrames()[cs], scene.localFrames()[cs]});
         }
-        scene.reparentEntity(ch, localGroup, false);
+        scene.reparentEntity(ch, localGroup, false, false);
     }
     if (recordUndo) {
         hist.ops.push_back(HistoryEntityDeleteOp{origSnap});
@@ -786,6 +804,17 @@ bool FileInstanceManager::syncExternalInstances(SceneStore& scene,
         }
     }
 
+    // Prune orphaned runtimeExternal materials replaced during reload so live sync does not leak (C-40).
+    if (anyChanged) {
+        for (size_t i = scene.materials().size(); i > 0u; --i) {
+            const u32 mi = static_cast<u32>(i - 1u);
+            if (!scene.materials()[mi].isRuntimeExternal || scene.isDefaultMaterial(mi)) continue;
+            if (!scene.isMaterialReferencedLive(mi, &meshes)) {
+                scene.eraseMaterialAtAndRemap(mi, &meshes);
+            }
+        }
+    }
+
     if (outStatus) {
         outStatus->clear();
         for (const auto& failure : failures) {
@@ -839,6 +868,8 @@ u64 computeLocalAuthoringRev(const SceneStore& scene) {
            scene.visibilityRevision() +
            scene.lightRevision() +
            scene.cadGeneratorRevision() +
+           scene.animation().revision() +
+           scene.authorData().globalCasGeneration() +
            scene.documentation().revision() +
            scene.fields().revision() +
            scene.programs().revision() +

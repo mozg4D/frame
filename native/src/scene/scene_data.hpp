@@ -313,6 +313,8 @@ public:
         ++globalCasGeneration_;
     }
 
+    bool empty() const { return envelopes_.empty(); }
+
     const AuthorEnvelope* find(Guid128 ownerGuid) const {
         auto it = envelopes_.find(ownerGuid);
         return it != envelopes_.end() ? &it->second : nullptr;

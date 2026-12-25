@@ -1508,8 +1508,41 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
         }
     }
 
-    if (!genOrStructDirty && outRebuiltMeshIndices.size() == rebuiltBeforePass2) {
+    if (!genOrStructDirty && outRebuiltMeshIndices.size() == rebuiltBeforePass2 &&
+        pendingMeshSourceRestores_.empty()) {
         return !outRebuiltMeshIndices.empty();
+    }
+
+    // Drain removed CurvatureTag / QuadPatchTag source-mesh restores by stable Guid128 (C-30)
+    // before evaluating active retopology / QuadPatch tags.
+    if (!pendingMeshSourceRestores_.empty()) {
+        auto restores = std::move(pendingMeshSourceRestores_);
+        pendingMeshSourceRestores_.clear();
+        for (auto& r : restores) {
+            if (!r.backup || !r.ownerGuid.isValid()) continue;
+            const EntityId eid = findByGuid(r.ownerGuid);
+            if (!eid.isValid() || !isAlive(eid)) continue;
+            if (r.isCurvature) {
+                if (auto cit = curvatureTags_.find(eid.raw); cit != curvatureTags_.end()) {
+                    bool activeRetopo = false;
+                    for (const auto& ct : cit->second) {
+                        if (ct.retopology) { activeRetopo = true; break; }
+                    }
+                    if (activeRetopo) continue;
+                }
+            } else {
+                if (quadPatchTags_.find(eid.raw) != quadPatchTags_.end()) continue;
+            }
+            const u32 slot = handles_.toDense(eid);
+            const u32 mIdx = meshIndices_[slot];
+            if (mIdx == kInvalidU32 || mIdx >= meshes.size()) continue;
+            meshes[mIdx] = *r.backup;
+            meshes[mIdx].recomputeBounds();
+            localSpheres_[slot] = meshes[mIdx].sphere;
+            outRebuiltMeshIndices.push_back(mIdx);
+            markDirtySlot(slot);
+            fullGpuUploadPending_ = true;
+        }
     }
 
     // Pass 3: Live non-destructive CurvatureTag Retopology (supports MULTIPLE CurvatureTags per entity!) + per-face CurvatureMask sync
@@ -1558,24 +1591,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
         }
     }
 
-    // Pass 4: Drain removed QuadPatchTag source-mesh restores, then evaluate active live GPU QuadPatchTags!
-    if (!pendingQuadPatchRestores_.empty()) {
-        auto restores = std::move(pendingQuadPatchRestores_);
-        pendingQuadPatchRestores_.clear();
-        for (auto& [eid, backup] : restores) {
-            if (!backup || !isAlive(eid)) continue;
-            if (quadPatchTags_.find(eid.raw) != quadPatchTags_.end()) continue;
-            const u32 slot = handles_.toDense(eid);
-            const u32 mIdx = meshIndices_[slot];
-            if (mIdx == kInvalidU32 || mIdx >= meshes.size()) continue;
-            meshes[mIdx] = *backup;
-            meshes[mIdx].recomputeBounds();
-            localSpheres_[slot] = meshes[mIdx].sphere;
-            outRebuiltMeshIndices.push_back(mIdx);
-            markDirtySlot(slot);
-            fullGpuUploadPending_ = true;
-        }
-    }
+    // Pass 4: Evaluate active live GPU QuadPatchTags!
 
     if (!quadPatchTags_.empty()) {
         for (auto& [rawId, qt] : quadPatchTags_) {

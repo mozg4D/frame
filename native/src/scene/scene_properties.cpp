@@ -742,13 +742,45 @@ CurvatureTag& SceneStore::addCurvatureTag(EntityId id, CurvatureTag tag) {
 bool SceneStore::removeCurvatureTagAt(EntityId id, u32 tagIdx) {
     auto it = curvatureTags_.find(id.raw);
     if (it == curvatureTags_.end() || tagIdx >= it->second.size()) return false;
+    CanonicalMesh removedBackup{};
+    bool hadBackup = false;
+    if (it->second[tagIdx].hasSourceBackup && !it->second[tagIdx].sourceBackup.positions.empty()) {
+        removedBackup = std::move(it->second[tagIdx].sourceBackup);
+        hadBackup = true;
+    }
     it->second.erase(it->second.begin() + static_cast<ptrdiff_t>(tagIdx));
+    bool remainingHasBackup = false;
+    for (const auto& ct : it->second) {
+        if (ct.hasSourceBackup && !ct.sourceBackup.positions.empty()) { remainingHasBackup = true; break; }
+    }
     if (it->second.empty()) curvatureTags_.erase(it);
+    if (hadBackup && !remainingHasBackup && isAlive(id)) {
+        pendingMeshSourceRestores_.push_back(PendingMeshSourceRestore{
+            guids_[handles_.toDense(id)],
+            std::make_shared<CanonicalMesh>(std::move(removedBackup)),
+            true
+        });
+    }
     ++cadGeneratorRevision_;
     return true;
 }
 void SceneStore::removeCurvatureTag(EntityId id) {
-    if (curvatureTags_.erase(id.raw) > 0) ++cadGeneratorRevision_;
+    auto it = curvatureTags_.find(id.raw);
+    if (it == curvatureTags_.end()) return;
+    if (isAlive(id)) {
+        for (auto& ct : it->second) {
+            if (ct.hasSourceBackup && !ct.sourceBackup.positions.empty()) {
+                pendingMeshSourceRestores_.push_back(PendingMeshSourceRestore{
+                    guids_[handles_.toDense(id)],
+                    std::make_shared<CanonicalMesh>(std::move(ct.sourceBackup)),
+                    true
+                });
+                break;
+            }
+        }
+    }
+    curvatureTags_.erase(it);
+    ++cadGeneratorRevision_;
 }
 
 QuadPatchTag* SceneStore::quadPatchTag(EntityId id) {
@@ -766,8 +798,12 @@ QuadPatchTag& SceneStore::ensureQuadPatchTag(EntityId id) {
 void SceneStore::removeQuadPatchTag(EntityId id) {
     auto it = quadPatchTags_.find(id.raw);
     if (it == quadPatchTags_.end()) return;
-    if (it->second.hasSourceBackup && it->second.sourceBackup) {
-        pendingQuadPatchRestores_.emplace_back(id, it->second.sourceBackup);
+    if (it->second.hasSourceBackup && it->second.sourceBackup && isAlive(id)) {
+        pendingMeshSourceRestores_.push_back(PendingMeshSourceRestore{
+            guids_[handles_.toDense(id)],
+            it->second.sourceBackup,
+            false
+        });
     }
     quadPatchTags_.erase(it);
     ++cadGeneratorRevision_;

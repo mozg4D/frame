@@ -952,7 +952,7 @@ public:
                !latheParams_.empty() || !sweepParams_.empty() || !booleanParams_.empty() ||
                !uniteParams_.empty() || !paramSolidDescs_.empty() || !paramSplineDescs_.empty() ||
                !plantParams_.empty() || !morphTags_.empty() || !curvatureTags_.empty() ||
-               !quadPatchTags_.empty() || !pendingQuadPatchRestores_.empty();
+               !quadPatchTags_.empty() || !pendingMeshSourceRestores_.empty();
     }
     bool hasActivePhysics() const { return !physicsTags_.empty(); }
     void markCadDirty() { ++cadGeneratorRevision_; }
@@ -1077,7 +1077,9 @@ public:
 
     // Isolate Mode (Solo view: temporarily hides non-isolated entities without mutating kEntityVisible or Undo!)
     bool isIsolated() const { return isolated_; }
-    bool isEntityIsolated(EntityId id) const { return isolated_ && isolatedEntityRaw_.contains(id.raw); }
+    bool isEntityIsolated(EntityId id) const {
+        return isolated_ && isAlive(id) && isolatedEntityGuids_.contains(guids_[handles_.toDense(id)]);
+    }
     bool isSlotVisibleEffective(u32 denseSlot) const;
     bool isSlotEnabledEffective(u32 denseSlot) const;
     bool isCameraNavigationOwnedByAnimation(EntityId camId) const;
@@ -1090,6 +1092,8 @@ public:
     bool isDefaultMaterial(u32 materialId) const {
         return materialId == 0u && !materials_.empty() && materials_[0].name == "Default";
     }
+    bool isMaterialReferencedLive(u32 matIdx, const std::vector<CanonicalMesh>* meshesOverride = nullptr) const;
+    void eraseMaterialAtAndRemap(u32 removeIdx, std::vector<CanonicalMesh>* meshesOverride = nullptr);
     u32  ensureDefaultMaterial();
     // Only an unchanged, generated placeholder can be absent from HASH.
     bool hasUnusedHierarchyDefault() const;
@@ -1323,9 +1327,7 @@ private:
     bool replayHistory(HistoryEntry& entry, editor::ReplayOrder replay);
     bool applyHistoryOp(HistoryOp& op, bool isUndo, bool unchanged);
     void enforceHistoryBudget(const HistoryEntry* protectedTail = nullptr);
-    void eraseMaterialAtAndRemap(u32 removeIdx);
     void insertMaterialAtAndRemap(u32 insertIdx, MaterialRecord mat);
-    bool isMaterialReferencedLive(u32 matIdx) const;
     void prepareHistoryTextureLeases(HistoryEntry& entry) const;
     void adjustHistoryTextureLeases(const HistoryEntry& entry, bool retain);
     void refreshHistoryTextureBytes();
@@ -1415,9 +1417,14 @@ private:
 
     std::unordered_map<u32, MorphTag>                     morphTags_;
     std::unordered_map<u32, SplinePhysicsTag>             physicsTags_;
+    struct PendingMeshSourceRestore {
+        Guid128                        ownerGuid{};
+        std::shared_ptr<CanonicalMesh> backup;
+        bool                           isCurvature = false;
+    };
     std::unordered_map<u32, std::vector<CurvatureTag>>    curvatureTags_;
     std::unordered_map<u32, QuadPatchTag>                 quadPatchTags_;
-    std::vector<std::pair<EntityId, std::shared_ptr<CanonicalMesh>>> pendingQuadPatchRestores_;
+    std::vector<PendingMeshSourceRestore>                 pendingMeshSourceRestores_;
     std::unordered_map<u32, std::vector<MaterialFaceTag>> materialTags_;
     std::unordered_map<u32, std::vector<NamedSurfaceDef>> namedSurfaces_;
     std::unordered_map<u32, std::string>                  entityErrors_;
@@ -1529,8 +1536,8 @@ private:
     bool                             hasCustomSiblingOrder_ = false;
 
     // Non-destructive Isolate Mode (never mutates kEntityVisible or Undo history!)
-    bool                    isolated_ = false;
-    std::unordered_set<u32> isolatedEntityRaw_;
+    bool                                        isolated_ = false;
+    std::unordered_set<Guid128, Guid128Hash>    isolatedEntityGuids_;
 
     u64 structureRevision_   = 1;
     u64 transformRevision_   = 1;
