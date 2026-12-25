@@ -157,7 +157,8 @@ struct Mat4d {
     }
 
     static Mat4d trs(Vec3d t, Vec3d eulerXYZ, Vec3d s) {
-        Mat4d r = mul(mul(rotationZ(eulerXYZ.z), rotationY(eulerXYZ.y)), rotationX(eulerXYZ.x));
+        // Canonical Frame Euler order Rx * Ry * Rz matching PWA FM.fromEuler and ClonerPlacements (B-12).
+        Mat4d r = mul(mul(rotationX(eulerXYZ.x), rotationY(eulerXYZ.y)), rotationZ(eulerXYZ.z));
         // Scale columns
         r.m[0] *= s.x; r.m[1] *= s.x; r.m[2]  *= s.x;
         r.m[4] *= s.y; r.m[5] *= s.y; r.m[6]  *= s.y;
@@ -285,8 +286,9 @@ struct Mat4d {
         const Vec3d r1 = cross(s2, s0);
         const Vec3d r2 = cross(s0, s1);
         const f64 det = dot(s0, r0);
-        if (!std::isfinite(det) || std::abs(det) < 1e-30) return false;
+        if (!std::isfinite(det) || std::abs(det) < 1e-100) return false;
         const f64 invDet = invS / det;
+        if (!std::isfinite(invDet)) return false;
         Mat4d inv{};
         // Rows of adjugate divided by det = rows of A^{-1} -> write into columns
         inv.m[0] = r0.x * invDet; inv.m[4] = r0.y * invDet; inv.m[8]  = r0.z * invDet;
@@ -309,22 +311,34 @@ struct Mat4d {
     // Cancellation-free stretch of affine frame `m` by `factor` along unit `axisDir` about `pivot`.
     // Avoids O(1) - O(1) precision loss when scaling rotated frames down near zero and back.
     static Mat4d applyStretchAbout(const Mat4d& m, Vec3d axisDir, f64 factor, Vec3d pivot) {
-        const Vec3d u = normalize(axisDir);
-        if (length(u) < 1e-12 || !std::isfinite(factor)) return m;
+        if (!std::isfinite(factor) || !std::isfinite(axisDir.x) || !std::isfinite(axisDir.y) || !std::isfinite(axisDir.z)) {
+            return m;
+        }
+        // Scale-normalize axisDir so extreme magnitudes (1e-160..1e200) never underflow or overflow (B-16).
+        const f64 maxAxis = std::max({std::abs(axisDir.x), std::abs(axisDir.y), std::abs(axisDir.z)});
+        if (!(maxAxis > 0.0)) return m;
+        const Vec3d sa = axisDir * (1.0 / maxAxis);
+        const f64 saLen = std::sqrt(sa.x * sa.x + sa.y * sa.y + sa.z * sa.z);
+        if (!(saLen > 0.0) || !std::isfinite(saLen)) return m;
+        const Vec3d u = sa * (1.0 / saLen);
         Mat4d out = m;
         for (int j = 0; j < 3; ++j) {
             const Vec3d c{m.m[j * 4], m.m[j * 4 + 1], m.m[j * 4 + 2]};
-            const f64 len = length(c);
-            if (!(len > 0.0)) continue;
-            const f64 proj = dot(c, u);
-            const Vec3d perp = c - u * proj;
-            const f64 perpLen = length(perp);
+            const f64 maxC = std::max({std::abs(c.x), std::abs(c.y), std::abs(c.z)});
+            if (!(maxC > 0.0) || !std::isfinite(maxC)) continue;
+            const Vec3d sc = c * (1.0 / maxC);
+            const f64 sLen = std::sqrt(sc.x * sc.x + sc.y * sc.y + sc.z * sc.z);
+            const f64 sProj = dot(sc, u);
+            const Vec3d sPerp = sc - u * sProj;
+            const f64 sPerpLen = std::sqrt(sPerp.x * sPerp.x + sPerp.y * sPerp.y + sPerp.z * sPerp.z);
             Vec3d nc = c;
-            if (perpLen <= len * 1e-13) {
+            if (sPerpLen <= sLen * 1e-13) {
                 nc = c * factor;
-            } else if (std::abs(proj) <= len * 1e-13) {
+            } else if (std::abs(sProj) <= sLen * 1e-13) {
                 nc = c;
             } else {
+                const f64 proj = dot(c, u);
+                const Vec3d perp = c - u * proj;
                 nc = perp + u * (factor * proj);
             }
             out.m[j * 4]     = nc.x;
@@ -377,21 +391,30 @@ struct Mat4d {
             const Vec3d adj1 = cross(k2, k0);
             const Vec3d adj2 = cross(k0, k1);
             const f64 det = dot(k0, adj0);
-            if (!std::isfinite(det) || std::abs(det) < 1e-30) break;
+            if (!std::isfinite(det) || std::abs(det) < 1e-100) break;
             const f64 invDet = 1.0 / det;
+            if (!std::isfinite(invDet)) break;
             const f64 invT[9] = {
                 adj0.x * invDet, adj0.y * invDet, adj0.z * invDet,
                 adj1.x * invDet, adj1.y * invDet, adj1.z * invDet,
                 adj2.x * invDet, adj2.y * invDet, adj2.z * invDet
             };
-            f64 normQ2 = 0.0, normI2 = 0.0;
+            f64 maxI = 0.0;
+            for (f64 v : invT) maxI = std::max(maxI, std::abs(v));
+            if (!(maxI > 0.0) || !std::isfinite(maxI)) break;
+            f64 normQ2 = 0.0, normIScaled2 = 0.0;
+            const f64 invMaxI = 1.0 / maxI;
             for (int i = 0; i < 9; ++i) {
                 normQ2 += q[i] * q[i];
-                normI2 += invT[i] * invT[i];
+                const f64 s = invT[i] * invMaxI;
+                normIScaled2 += s * s;
             }
-            const f64 gain = std::sqrt(std::sqrt(normI2)) / std::max(std::sqrt(std::sqrt(normQ2)), 1e-30);
-            if (!(gain > 0.0) || !std::isfinite(gain)) break;
-            const f64 invGain = 1.0 / gain;
+            const f64 normQ = std::sqrt(normQ2);
+            const f64 normI = maxI * std::sqrt(normIScaled2);
+            if (!(normQ > 0.0) || !(normI > 0.0) || !std::isfinite(normI)) break;
+            const f64 gain = std::sqrt(normI / normQ);
+            const f64 invGain = std::sqrt(normQ / normI);
+            if (!(gain > 0.0) || !std::isfinite(gain) || !std::isfinite(invGain)) break;
             for (int i = 0; i < 9; ++i) {
                 q[i] = 0.5 * (gain * q[i] + invT[i] * invGain);
             }
@@ -418,19 +441,20 @@ struct Mat4d {
         return out;
     }
 
-    // Extracts XYZ Euler angles (radians) from polar-decomposed orthonormal rotation matching Mat4d::trs(t, euler, s)
+    // Extracts XYZ Euler angles (radians) from polar-decomposed orthonormal rotation matching Mat4d::trs (Rx * Ry * Rz, B-12)
     static Vec3d extractEulerXYZ(const Mat4d& a) {
         const Mat4d r = polarDecomposeBasis(a);
-        // R = Rz * Ry * Rx => r.m[2] = -sin(ry), r.m[0] = cos(rz)cos(ry), r.m[1] = sin(rz)cos(ry),
-        // r.m[6] = sin(rx)cos(ry), r.m[10] = cos(rx)cos(ry)
-        const f64 sy = std::clamp(-r.m[2], -1.0, 1.0);
+        // R = Rx * Ry * Rz => r.m[8] = sin(ry), r.m[0] = cos(ry)cos(rz), r.m[4] = -cos(ry)sin(rz),
+        // r.m[9] = -sin(rx)cos(ry), r.m[10] = cos(rx)cos(ry); gimbal lock (cos(ry) ~ 0, rz = 0):
+        // r.m[5] = cos(rx), r.m[6] = sin(rx).
+        const f64 sy = std::clamp(r.m[8], -1.0, 1.0);
         const f64 ry = std::asin(sy);
         f64 rx = 0.0, rz = 0.0;
-        if (std::abs(std::cos(ry)) > 1e-6) {
-            rx = std::atan2(r.m[6], r.m[10]);
-            rz = std::atan2(r.m[1], r.m[0]);
+        if (std::hypot(r.m[0], r.m[4]) > 1e-6) {
+            rx = std::atan2(-r.m[9], r.m[10]);
+            rz = std::atan2(-r.m[4], r.m[0]);
         } else {
-            rx = std::atan2(-r.m[9], r.m[5]);
+            rx = std::atan2(r.m[6], r.m[5]);
             rz = 0.0;
         }
         return {rx, ry, rz};

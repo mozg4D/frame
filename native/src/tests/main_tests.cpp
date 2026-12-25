@@ -208,6 +208,62 @@ static void testCoreMath() {
     CHECK(!pool.isAlive(a), "SlotMap freed handle invalid");
     const EntityId b = pool.allocate(42);
     CHECK(pool.isAlive(b) && b != a && !pool.isAlive(a), "SlotMap generational ABA protection");
+
+    // 5. B-12: Unified Rx*Ry*Rz Euler convention & near-gimbal precision (89.99 deg)
+    {
+        const Vec3d deg{30.0, 45.0, 60.0};
+        const Vec3d rad = deg * (kPiD / 180.0);
+        const Mat4d mTrs = Mat4d::trs({}, rad, {1.0, 1.0, 1.0});
+        const Mat4d mRxRyRz = Mat4d::mul(Mat4d::mul(Mat4d::rotationX(rad.x), Mat4d::rotationY(rad.y)), Mat4d::rotationZ(rad.z));
+        f64 maxD = 0.0;
+        for (int i = 0; i < 16; ++i) maxD = std::max(maxD, std::abs(mTrs.m[i] - mRxRyRz.m[i]));
+        CHECK(maxD < 1e-14, "B-12 Mat4d::trs matches canonical Rx*Ry*Rz order");
+
+        const Vec3d nearG = Vec3d{30.0, 89.99, 20.0} * (kPiD / 180.0);
+        const Mat4d mG = Mat4d::trs({}, nearG, {1.0, 1.0, 1.0});
+        const Mat4d mGRt = Mat4d::trs({}, Mat4d::extractEulerXYZ(mG), {1.0, 1.0, 1.0});
+        f64 maxG = 0.0;
+        for (int i = 0; i < 16; ++i) maxG = std::max(maxG, std::abs(mG.m[i] - mGRt.m[i]));
+        CHECK(maxG < 1e-11, "B-12 extractEulerXYZ preserves 89.99 deg near-gimbal rotation");
+    }
+
+    // 6. B-16 & B-23: Extreme scale applyStretchAbout & polarDecomposeBasis
+    {
+        const Mat4d r0 = Mat4d::rotationZ(0.5);
+        const Mat4d sRef = Mat4d::applyStretchAbout(r0, {1.0, 0.0, 0.0}, 2.0, {0.0, 0.0, 0.0});
+        const Mat4d sTiny = Mat4d::applyStretchAbout(r0, {1e-160, 0.0, 0.0}, 2.0, {0.0, 0.0, 0.0});
+        const Mat4d sHuge = Mat4d::applyStretchAbout(r0, {1e200, 0.0, 0.0}, 2.0, {0.0, 0.0, 0.0});
+        f64 dTiny = 0.0, dHuge = 0.0;
+        for (int i = 0; i < 16; ++i) {
+            dTiny = std::max(dTiny, std::abs(sTiny.m[i] - sRef.m[i]));
+            dHuge = std::max(dHuge, std::abs(sHuge.m[i] - sRef.m[i]));
+        }
+        CHECK(dTiny < 1e-14 && dHuge < 1e-14, "B-16 applyStretchAbout handles 1e-160 and 1e200 axes");
+
+        const Mat4d rotA = Mat4d::rotationAxisAngle(normalize(Vec3d{1.0, 2.0, 3.0}), 1.1);
+        const Mat4d extM = Mat4d::mulAffine(rotA, Mat4d::scale({1.0, 1e-16, 1e-16}));
+        const Mat4d qExt = Mat4d::polarDecomposeBasis(extM);
+        f64 dPol = 0.0;
+        for (int i = 0; i < 16; ++i) dPol = std::max(dPol, std::abs(qExt.m[i] - rotA.m[i]));
+        CHECK(dPol < 1e-12, "B-23 polarDecomposeBasis converges for (1, 1e-16, 1e-16) aspect ratio");
+    }
+
+    // 7. B-13: editor::placePosition double-double rotated parent & sub-ULP pivot precision
+    {
+        const Mat4d parRot = Mat4d::rotationY(kPiD * 0.25);
+        editor::PositionChange ch45{};
+        const auto r45 = editor::placePosition(Mat4d::translation({static_cast<f64>(1ull << 45), 0.0, 0.0}),
+                                               parRot, {0.0, 0.0, 0.0}, 0u, 42.25, false, ch45);
+        CHECK(r45 == editor::PositionResult::Changed && std::abs(parRot.transformPoint(ch45.after).x - 42.25) < 1e-9,
+              "B-13 placePosition avoids 2^45 rotated-parent cancellation");
+
+        editor::PositionChange chPiv{};
+        const f64 bigX = static_cast<f64>(1ull << 54);
+        const auto rPiv = editor::placePosition(Mat4d::translation({bigX, 0.0, 0.0}),
+                                                parRot, {1.0, 0.0, 0.0}, 0u, bigX * std::cos(kPiD * 0.25), false, chPiv);
+        CHECK(rPiv == editor::PositionResult::Changed,
+              "B-13 placePosition preserves sub-ULP pivot offset under rotated 2^54 parent");
+    }
 }
 
 static void testSoaScene500k(JobSystem& jobs) {
@@ -8373,6 +8429,47 @@ static void testGizmoAndCoordRegressions(JobSystem& jobs) {
               "Pivot Edit never moves object world transform or scales geometry");
         CHECK(std::abs(peP1.x - (peP0.x + 250.0)) < 1e-3 && std::abs(peS1.x - peS0.x) < 1e-3,
               "Pivot Edit updates pivot position and ignores Size edits");
+
+        // B-18 & B-19 & C12-01a: Gizmo scale floor at 120 km, local-space Rescale at 2^54 mm, and AutoPivot at 2^54 mm
+        {
+            SceneStore farSc;
+            std::vector<CanonicalMesh> farMs;
+            farMs.push_back(primitives::makeCube(0.01f, 0.01f, 0.01f)); // 10mm cube
+            EntityCreateDesc fd{};
+            fd.name = "FarPart"; fd.kind = EntityKind::Mesh; fd.meshIndex = 0u; fd.localSphere = farMs[0].sphere;
+            fd.local = SceneFrame::fromMm(Mat4d::translation({120000000.0, 0.0, 0.0})); // 120 km
+            const EntityId farId = farSc.createEntity(fd);
+            farSc.evaluateHierarchy(jobs);
+            farSc.selectSingle(farId);
+            ViewportCamera farCam(ViewKind::Perspective);
+            farCam.setTargetAndAngles({120000.0, 0.0, 0.0}, 0.0, 0.25, 0.2);
+            editor::TransformGizmo farGz;
+            farGz.setCoordSpace(editor::CoordSpace::Object);
+            CHECK(farGz.beginDrag(farSc, farCam, 1280u, 720u, 1.0f, 640.0f, 360.0f, false, farMs, editor::GizmoPart::ScaleUniform),
+                  "B-18 ScaleUniform begins at 120 km");
+            farGz.updateDrag(farSc, farCam, 1280u, 720u, 590.0f, 410.0f, false, farMs);
+            farSc.evaluateHierarchy(jobs);
+            CHECK(std::abs(farSc.localFrames()[farSc.toDense(farId)].millimetres().m[0] - 0.5) < 1e-3,
+                  "B-18 ScaleUniform scales 10mm cube down to 0.5 at 120 km without freezing");
+            farGz.cancelDrag(farSc);
+
+            const f64 bigX = 18014398509481988.0; // 2^54 + 4 mm
+            farSc.setLocalTransform(farId, SceneFrame::fromMm(Mat4d::translation({bigX, 12.0, -20.0})));
+            farSc.evaluateHierarchy(jobs);
+            CHECK(farSc.rescaleSelectedOrScene(10.0, true), "B-19 rescale x10 at 2^54+4 succeeds");
+            CHECK(farSc.localFrames()[farSc.toDense(farId)].millimetres().m[12] == bigX,
+                  "B-19 zero-pivot rescale at 2^54+4 has 0 mm drift");
+            CHECK(farSc.undo(), "B-19 rescale Undo succeeds");
+            CHECK(!farSc.rescaleSelectedOrScene(1.0, true) && farSc.redoDepth() == 1u,
+                  "C12-01a rescale factor==1.0 no-op preserves Redo");
+
+            const Vec3d farEyeM{bigX * 0.001 - 1.0, 1.0, -1.0};
+            farSc.evaluateHierarchy(jobs);
+            CHECK(farSc.autoPivotSelected(false, &farEyeM, farMs), "B-19 autoPivotSelected at 2^54 succeeds");
+            const Vec3d pivMm = farSc.pivotFrames()[farSc.toDense(farId)].millimetres().translationVec();
+            CHECK(std::abs(pivMm.x - 5.0) < 1e-4 && std::abs(pivMm.y + 5.0) < 1e-4 && std::abs(pivMm.z - 5.0) < 1e-4,
+                  "B-19 autoPivotSelected resolves 10mm cube corner at 2^54 mm");
+        }
 
         // Component Mode Coordinate Manager: single logical vertex, edge, and planar face on rotated Cube!
         EntityCreateDesc compDesc{};
