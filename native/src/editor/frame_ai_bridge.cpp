@@ -336,24 +336,6 @@ const char* jsonSchemaTypeName(ArgType t) {
     }
 }
 
-bool isReadOnlyToolName(std::string_view name) {
-    if (name.starts_with("diagnostics.") || name.starts_with("measure.")) return true;
-    if (const auto* spec = commandSpec(name)) return spec->history == HistoryPolicy::ReadOnly;
-    return name == "app.describe" || name == "scene.catalogue" ||
-           name == "scene.file" || name == "scene.file.changes" || name == "scene.file.wait" ||
-           name == "scene.export.read" || name == "scene.share" || name == "mesh.inspect" ||
-           name == "spline.inspect" || name == "material.list" || name == "material.inspect" ||
-           name == "uv.inspect" || name == "animation.inspect" || name == "animation.sampleTransforms" ||
-           name == "view.pick" || name == "view.project" || name == "view.windows" ||
-           name == "render.inspect" || name == "render.pixels" || name == "docs.get" ||
-           name == "docs.inspect" || name == "docs.search" || name == "plugins.list" ||
-           name == "plugins.describe" || name == "authorData.list" || name == "authorData.get" ||
-           name == "authorData.inspect" || name == "programs.describe" || name == "programs.status" ||
-           name == "programs.job" || name == "fields.list" || name == "fields.read" ||
-           name == "instance.files" || name == "stock.audit" || name == "collab.describe" || name == "collab.events" ||
-           name == "collab.session.inspect" || name == "collab.request.status" || name == "collab.claim.list";
-}
-
 bool coerceJsonToArg(const JsonVal& jv, ArgType expected, const SceneStore& scene, CommandArg& out) {
     auto resolveEntity = [&](const JsonVal& v, EntityId& outId) -> bool {
         if (v.kind == JsonVal::Kind::Null) {
@@ -1026,6 +1008,30 @@ std::string serializeResult(const CommandResult& r, const SceneStore& scene) {
 }
 
 } // namespace
+
+bool isReadOnlyToolName(std::string_view name) {
+    if (name.starts_with("diagnostics.") || name.starts_with("measure.")) return true;
+    if (const auto* spec = commandSpec(name)) return spec->history == HistoryPolicy::ReadOnly;
+    return name == "app.describe" || name == "scene.catalogue" ||
+           name == "scene.file" || name == "scene.file.changes" || name == "scene.file.wait" ||
+           name == "scene.export" || name == "scene.export.read" || name == "scene.export.release" ||
+           name == "scene.share" || name == "mesh.inspect" ||
+           name == "spline.inspect" || name == "curves.inspect" || name == "material.list" || name == "material.inspect" ||
+           name == "tag.list" || name == "tag.read" ||
+           name == "uv.inspect" || name == "uv.renderTemplate" ||
+           name == "physics.inspect" ||
+           name == "animation.inspect" || name == "animation.sampleTransforms" || name == "animation.trajectory" ||
+           name == "view.pick" || name == "view.project" || name == "view.windows" ||
+           name == "render.inspect" || name == "render.pixels" || name == "docs.get" ||
+           name == "docs.inspect" || name == "docs.search" || name == "plugins.list" ||
+           name == "plugins.describe" || name == "authorData.list" || name == "authorData.get" ||
+           name == "authorData.inspect" || name == "programs.describe" || name == "programs.status" ||
+           name == "programs.job" || name == "fields.list" || name == "fields.read" || name == "fields.readBatch" ||
+           name == "instance.files" || name == "stock.audit" ||
+           name == "collab.describe" || name == "collab.events" ||
+           name == "collab.participants" || name == "collab.claims" || name == "collab.request" ||
+           name == "collab.session.inspect" || name == "collab.request.status" || name == "collab.claim.list";
+}
 
 std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, SceneStore& scene,
                                LocalCallStatus* local) {

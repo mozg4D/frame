@@ -24,6 +24,8 @@ std::string formatCanonicalEntityJson(const SceneStore& scene,
                                       bool includeChildren = false,
                                       const std::string* storageHint = nullptr);
 
+bool isReadOnlyToolName(std::string_view name);
+
 // Platform-agnostic (WASM-clean) JSON Automation Bridge matching web `window.frameAI`:
 // Supports:
 //   {"op":"listTools"}

@@ -293,12 +293,15 @@ bool decodeFrameValue(std::span<const u8> bytes, FrameValue& out, std::string* o
         return true;
     };
     auto readUint = [&](u64& val) -> bool {
+        constexpr u64 kMaxSafeInt = 9007199254740991ull;
         val = 0;
         u64 factor = 1;
         for (int i = 0; i < 8; ++i) {
             u8 b = 0;
             if (!readByte(b)) return false;
-            val += static_cast<u64>(b & 0x7Fu) * factor;
+            const u64 contrib = static_cast<u64>(b & 0x7Fu) * factor;
+            if (contrib > kMaxSafeInt || val > kMaxSafeInt - contrib) return false;
+            val += contrib;
             if (!(b & 0x80u)) {
                 if (i > 0 && b == 0) return false; // Noncanonical
                 return true;
@@ -385,9 +388,12 @@ bool decodeFrameValue(std::span<const u8> bytes, FrameValue& out, std::string* o
                 if (!chargeCount(n, 2u * sizeof(void*))) return false;
                 dst.kind = FrameValue::Kind::Object;
                 dst.objectVal.reserve(static_cast<size_t>(n));
+                std::unordered_set<std::string> seenKeys;
+                seenKeys.reserve(static_cast<size_t>(std::min<u64>(n, 64u)));
                 for (u64 i = 0; i < n; ++i) {
                     FrameValue keyVal{};
                     if (!self(self, keyVal, depth + 1) || keyVal.kind != FrameValue::Kind::String) return false;
+                    if (!seenKeys.insert(keyVal.strVal).second) return false;
                     FrameValue itemVal{};
                     if (!self(self, itemVal, depth + 1)) return false;
                     dst.objectVal.emplace_back(std::move(keyVal.strVal), std::move(itemVal));
@@ -741,6 +747,10 @@ bool decodeHashBytes(std::span<const u8> bytes, HashDocument& outDoc, std::strin
     }
     outDoc.totalRecordCount = index.size();
 
+    constexpr size_t kMaxHashDefaultRecordBytes = 64u * 1024u * 1024u;
+    constexpr size_t kMaxHashTotalDecodedBytes  = 512u * 1024u * 1024u;
+    size_t totalDecodedBytes = 0u;
+
     auto readRowPayload = [&](const IndexedRow& row, std::vector<u8>& outRaw, size_t maxDecoded = 0u) -> bool {
         outRaw.clear();
         if (row.unsupported) return false;
@@ -757,6 +767,10 @@ bool decodeHashBytes(std::span<const u8> bytes, HashDocument& outDoc, std::strin
             if (static_cast<u64>(blockCount) != expectedBlocks) return false;
             if (16ull + static_cast<u64>(blockCount) * 8ull > slice.size()) return false;
             if (rawLen > 1024ull * 1024ull * 1024ull) return false;
+            if (rawLen > kMaxHashTotalDecodedBytes - totalDecodedBytes) {
+                if (outError) *outError = "HASH total decoded size limit";
+                return false;
+            }
             if (maxDecoded > 0u && rawLen > maxDecoded) {
                 if (outError) *outError = "HASH decoded record limit";
                 return false;
@@ -817,18 +831,31 @@ bool decodeHashBytes(std::span<const u8> bytes, HashDocument& outDoc, std::strin
             }
             if (fileAt != slice.size() || rawAt != static_cast<size_t>(rawLen)) return false;
             if (row.type == RecordType::Float32 && !validateFiniteFloat32(outRaw, outError)) return false;
+            totalDecodedBytes += static_cast<size_t>(rawLen);
             return true;
         }
 
-        if (!(row.encoding & kFlagZip) && maxDecoded > 0u && slice.size() > maxDecoded) {
+        const size_t remainingTotal = kMaxHashTotalDecodedBytes - totalDecodedBytes;
+        const size_t effectiveMax = std::min<size_t>(
+            (maxDecoded > 0u) ? maxDecoded : kMaxHashDefaultRecordBytes,
+            remainingTotal);
+        if (remainingTotal == 0u && !slice.empty()) {
+            if (outError) *outError = "HASH total decoded size limit";
+            return false;
+        }
+        if (!(row.encoding & kFlagZip) && slice.size() > effectiveMax) {
             if (outError) *outError = "HASH decoded record limit";
             return false;
         }
         std::vector<u8> tmp;
         if (row.encoding & kFlagZip) {
-            const size_t gzLimit = maxDecoded > 0u
-                                       ? ((row.encoding & kFlagPredict) ? (maxDecoded * 2u + 64u) : maxDecoded)
-                                       : 0u;
+            const size_t rawLimit = (effectiveMax > (kMaxHashTotalDecodedBytes - 64u) / 2u)
+                                        ? kMaxHashTotalDecodedBytes
+                                        : (effectiveMax * 2u + 64u);
+            const size_t gzLimit = std::max<size_t>(
+                1u,
+                (row.encoding & kFlagPredict) ? std::min<size_t>(kMaxHashTotalDecodedBytes, rawLimit)
+                                              : effectiveMax);
             if (!io::gzipDecompress(slice, tmp, gzLimit, outError)) return false;
         } else {
             tmp.assign(slice.begin(), slice.end());
@@ -838,13 +865,14 @@ bool decodeHashBytes(std::span<const u8> bytes, HashDocument& outDoc, std::strin
         } else {
             outRaw = std::move(tmp);
         }
-        if (maxDecoded > 0u && outRaw.size() > maxDecoded) {
+        if (outRaw.size() > effectiveMax || outRaw.size() > kMaxHashTotalDecodedBytes - totalDecodedBytes) {
             if (outError) *outError = "HASH decoded record limit";
             return false;
         }
         const u32 width = typeWidth(row.type);
         if (width == 0 || (outRaw.size() % width) != 0) return false;
         if (row.type == RecordType::Float32 && !validateFiniteFloat32(outRaw, outError)) return false;
+        totalDecodedBytes += outRaw.size();
         return true;
     };
 
@@ -866,18 +894,18 @@ bool decodeHashBytes(std::span<const u8> bytes, HashDocument& outDoc, std::strin
         return true;
     };
 
-    auto readF64Vec = [&](Guid128 id, std::vector<f64>& outVec) -> bool {
+    auto readF64Vec = [&](Guid128 id, std::vector<f64>& outVec, size_t maxDecoded = 0u) -> bool {
         std::vector<u8> raw;
-        if (!readTyped(id, RecordType::Float64, raw)) return false;
+        if (!readTyped(id, RecordType::Float64, raw, maxDecoded)) return false;
         const size_t n = raw.size() / 8;
         outVec.resize(n);
         if (n > 0) std::memcpy(outVec.data(), raw.data(), n * 8);
         return true;
     };
 
-    auto readText = [&](Guid128 id, std::string& outStr) -> bool {
+    auto readText = [&](Guid128 id, std::string& outStr, size_t maxDecoded = 0u) -> bool {
         std::vector<u8> raw;
-        if (!readTyped(id, RecordType::Text, raw)) return false;
+        if (!readTyped(id, RecordType::Text, raw, maxDecoded)) return false;
         if (raw.empty()) outStr.clear();
         else outStr.assign(reinterpret_cast<const char*>(raw.data()), raw.size());
         return true;
@@ -897,9 +925,22 @@ bool decodeHashBytes(std::span<const u8> bytes, HashDocument& outDoc, std::strin
         }
     }
 
+    const size_t maxAllBytes = std::max<size_t>(index.size(), 1u) * 3u * 16u;
+    constexpr size_t kMaxZipNameBytes    = 4u * 1024u * 1024u;
+    constexpr size_t kMaxParamValueBytes = 32u * 1024u * 1024u;
+    constexpr size_t kMaxImageBytes      = 128u * 1024u * 1024u;
+    constexpr size_t kMaxMaskBytes       = 16u * 1024u * 1024u;
+    auto nameMaxFor = [&](Guid128 id) -> size_t {
+        const auto it = index.find(id);
+        if (it != index.end() && (it->second.encoding & kFlagZip) && !(it->second.encoding & kFlagChunked)) {
+            return kMaxZipNameBytes;
+        }
+        return kMaxHashDefaultRecordBytes;
+    };
+
     // 2. Global optional records
     if (index.contains(K::camera)) {
-        if (!readF64Vec(K::camera, outDoc.camera)) {
+        if (!readF64Vec(K::camera, outDoc.camera, 512u)) {
             if (outError) *outError = "Invalid HASH camera record";
             return false;
         }
@@ -910,32 +951,44 @@ bool decodeHashBytes(std::span<const u8> bytes, HashDocument& outDoc, std::strin
             }
         }
     }
-    {
+    if (index.contains(K::units)) {
         std::vector<u8> uRaw;
-        if (readTyped(K::units, RecordType::Bytes, uRaw) && uRaw.size() >= 2) {
-            outDoc.units = {uRaw[0], uRaw[1]};
-            outDoc.hasUnits = true;
+        if (!readTyped(K::units, RecordType::Bytes, uRaw, 256u) || uRaw.size() < 2) {
+            if (outError) *outError = "Invalid HASH units record";
+            return false;
         }
+        outDoc.units = {uRaw[0], uRaw[1]};
+        outDoc.hasUnits = true;
     }
-    {
+    if (index.contains(K::parameters)) {
         std::vector<u8> gRaw;
-        if (readTyped(K::parameters, RecordType::Value, gRaw)) {
-            FrameValue gv{};
-            if (decodeFrameValue(gRaw, gv)) outDoc.globalParameters = std::move(gv);
+        FrameValue gv{};
+        if (!readTyped(K::parameters, RecordType::Value, gRaw, kMaxParamValueBytes) || !decodeFrameValue(gRaw, gv)) {
+            if (outError) *outError = "Invalid HASH global parameters record";
+            return false;
         }
+        outDoc.globalParameters = std::move(gv);
     }
 
     // 3. Materials library & texture assets (K::materials, K::assets)
     std::vector<Guid128> matIds;
-    if (readIds(K::materials, matIds)) {
+    if (index.contains(K::materials)) {
+        if (!readIds(K::materials, matIds, maxAllBytes)) {
+            if (outError) *outError = "Invalid HASH materials list";
+            return false;
+        }
         outDoc.materials.reserve(matIds.size());
         for (Guid128 uid : matIds) {
             HashMaterial m{};
             m.uid = uid;
-            readText(address(uid, K::name), m.name);
+            const Guid128 matNameId = address(uid, K::name);
+            if (index.contains(matNameId) && !readText(matNameId, m.name, nameMaxFor(matNameId))) {
+                if (outError) *outError = "Invalid HASH material name record";
+                return false;
+            }
             const Guid128 matParamsId = address(uid, K::parameters);
             if (index.contains(matParamsId)) {
-                if (!readF64Vec(matParamsId, m.params)) {
+                if (!readF64Vec(matParamsId, m.params, 512u)) {
                     if (outError) *outError = "Invalid HASH material parameters record";
                     return false;
                 }
@@ -946,26 +999,41 @@ bool decodeHashBytes(std::span<const u8> bytes, HashDocument& outDoc, std::strin
                     }
                 }
             }
-            readIds(address(uid, K::maps), m.maps);
+            const Guid128 matMapsId = address(uid, K::maps);
+            if (index.contains(matMapsId) && !readIds(matMapsId, m.maps, 1024u)) {
+                if (outError) *outError = "Invalid HASH material maps record";
+                return false;
+            }
             outDoc.materials.push_back(std::move(m));
         }
     }
 
     std::vector<Guid128> assetIds;
-    if (readIds(K::assets, assetIds)) {
+    if (index.contains(K::assets)) {
+        if (!readIds(K::assets, assetIds, maxAllBytes)) {
+            if (outError) *outError = "Invalid HASH assets list";
+            return false;
+        }
         outDoc.assets.reserve(assetIds.size());
         for (Guid128 aid : assetIds) {
             HashAsset a{};
             a.uid = aid;
-            readText(address(aid, K::path), a.path);
-            readTyped(address(aid, K::image), RecordType::Bytes, a.imageBytes);
+            const Guid128 assetPathId = address(aid, K::path);
+            if (index.contains(assetPathId) && !readText(assetPathId, a.path, nameMaxFor(assetPathId))) {
+                if (outError) *outError = "Invalid HASH asset path record";
+                return false;
+            }
+            const Guid128 assetImgId = address(aid, K::image);
+            if (index.contains(assetImgId) && !readTyped(assetImgId, RecordType::Bytes, a.imageBytes, kMaxImageBytes)) {
+                if (outError) *outError = "Invalid HASH asset image record";
+                return false;
+            }
             outDoc.assets.push_back(std::move(a));
         }
     }
 
     // 4. Objects list (K::all) — match PWA FrameHash.ownerIds bound (rows.size * 3 * 16, C-110 / C55-04).
     std::vector<Guid128> objIds;
-    const size_t maxAllBytes = std::max<size_t>(index.size(), 1u) * 3u * 16u;
     if (!readIds(K::all, objIds, maxAllBytes)) {
         if (outError && outError->empty()) *outError = "Missing HASH object list (K.all)";
         return false;
@@ -987,29 +1055,45 @@ bool decodeHashBytes(std::span<const u8> bytes, HashDocument& outDoc, std::strin
         obj.id = oid;
 
         std::vector<u8> tmp;
-        if (readTyped(address(oid, K::type), RecordType::Bytes, tmp) && tmp.size() == 1) {
+        const Guid128 typeRecId = address(oid, K::type);
+        if (index.contains(typeRecId)) {
+            if (!readTyped(typeRecId, RecordType::Bytes, tmp, 1u) || tmp.size() != 1u) {
+                if (outError) *outError = "Invalid HASH object type record";
+                return false;
+            }
             obj.type = tmp[0];
         }
-        if (!readText(address(oid, K::name), obj.name)) {
+        const Guid128 nameRecId = address(oid, K::name);
+        if (index.contains(nameRecId)) {
+            if (!readText(nameRecId, obj.name, nameMaxFor(nameRecId))) {
+                if (outError) *outError = "Invalid HASH object name record";
+                return false;
+            }
+        } else {
             obj.name = (obj.type == 0) ? "Scene" : "Mesh";
         }
         std::vector<Guid128> parents;
         const Guid128 parentRecId = address(oid, K::parent);
         if (index.contains(parentRecId)) {
-            if (!readIds(parentRecId, parents) || parents.size() != 1) {
+            if (!readIds(parentRecId, parents, 16u) || parents.size() != 1) {
                 if (outError) *outError = "Invalid HASH parent record";
                 return false;
             }
             obj.parent = parents[0];
         }
-        if (readTyped(address(oid, K::flags), RecordType::Bytes, tmp) && tmp.size() == 1) {
+        const Guid128 flagsRecId = address(oid, K::flags);
+        if (index.contains(flagsRecId)) {
+            if (!readTyped(flagsRecId, RecordType::Bytes, tmp, 1u) || tmp.size() != 1u) {
+                if (outError) *outError = "Invalid HASH flags record";
+                return false;
+            }
             obj.flags = tmp[0];
         }
 
         std::vector<f64> f64buf;
         const Guid128 matrixRecId = address(oid, K::matrix);
         if (index.contains(matrixRecId)) {
-            if (!readF64Vec(matrixRecId, f64buf) || f64buf.size() != 12) {
+            if (!readF64Vec(matrixRecId, f64buf, 96u) || f64buf.size() != 12) {
                 if (outError) *outError = "Invalid HASH affine matrix record";
                 return false;
             }
@@ -1024,7 +1108,7 @@ bool decodeHashBytes(std::span<const u8> bytes, HashDocument& outDoc, std::strin
         }
         const Guid128 pivotRecId = address(oid, K::pivot);
         if (index.contains(pivotRecId)) {
-            if (!readF64Vec(pivotRecId, f64buf) || f64buf.size() != 12) {
+            if (!readF64Vec(pivotRecId, f64buf, 96u) || f64buf.size() != 12) {
                 if (outError) *outError = "Invalid HASH pivot matrix record";
                 return false;
             }
@@ -1039,7 +1123,7 @@ bool decodeHashBytes(std::span<const u8> bytes, HashDocument& outDoc, std::strin
         }
         const Guid128 projRecId = address(oid, K::projection);
         if (index.contains(projRecId)) {
-            if (!readF64Vec(projRecId, obj.projection)) {
+            if (!readF64Vec(projRecId, obj.projection, 512u)) {
                 if (outError) *outError = "Invalid HASH projection record";
                 return false;
             }
@@ -1052,7 +1136,7 @@ bool decodeHashBytes(std::span<const u8> bytes, HashDocument& outDoc, std::strin
         }
         const Guid128 lightRecId = address(oid, K::light);
         if (index.contains(lightRecId)) {
-            if (!readF64Vec(lightRecId, obj.light) || (obj.light.size() != 3u && obj.light.size() != 6u)) {
+            if (!readF64Vec(lightRecId, obj.light, 128u) || (obj.light.size() != 3u && obj.light.size() != 6u)) {
                 if (outError) *outError = "Invalid HASH light record";
                 return false;
             }
@@ -1073,7 +1157,7 @@ bool decodeHashBytes(std::span<const u8> bytes, HashDocument& outDoc, std::strin
         // Geometry positions + indices (strict alignment, finiteness and index-bounds validation)
         const Guid128 posRecId = address(oid, K::positions);
         if (index.contains(posRecId)) {
-            if (!readTyped(posRecId, RecordType::Float32, tmp) || (tmp.size() % 12u) != 0u) {
+            if (!readTyped(posRecId, RecordType::Float32, tmp, kMaxHashDefaultRecordBytes) || (tmp.size() % 12u) != 0u) {
                 if (outError) *outError = "Invalid or misaligned HASH positions payload";
                 return false;
             }
@@ -1090,7 +1174,7 @@ bool decodeHashBytes(std::span<const u8> bytes, HashDocument& outDoc, std::strin
         }
         const Guid128 idxRecId = address(oid, K::indices);
         if (index.contains(idxRecId)) {
-            if (!readTyped(idxRecId, RecordType::Uint32, tmp) || (tmp.size() % 12u) != 0u) {
+            if (!readTyped(idxRecId, RecordType::Uint32, tmp, kMaxHashDefaultRecordBytes) || (tmp.size() % 12u) != 0u) {
                 if (outError) *outError = "Invalid or misaligned HASH indices payload";
                 return false;
             }
@@ -1108,51 +1192,87 @@ bool decodeHashBytes(std::span<const u8> bytes, HashDocument& outDoc, std::strin
         }
 
         // Spline blob (K::spline)
-        if (readTyped(address(oid, K::spline), RecordType::Bytes, tmp) && !tmp.empty()) {
+        const Guid128 splineRecId = address(oid, K::spline);
+        if (index.contains(splineRecId)) {
             SplineAuthoringBlob sb{};
-            if (decodeSplineBlob(tmp, sb)) obj.spline = std::move(sb);
+            if (!readTyped(splineRecId, RecordType::Bytes, tmp, kMaxHashDefaultRecordBytes) || tmp.empty() ||
+                !decodeSplineBlob(tmp, sb, outError)) {
+                if (outError && outError->empty()) *outError = "Invalid HASH spline record";
+                return false;
+            }
+            obj.spline = std::move(sb);
         }
 
         // Object parameters (RecordType::Value = 8)
-        if (readTyped(address(oid, K::parameters), RecordType::Value, tmp) && !tmp.empty()) {
+        const Guid128 objParamsId = address(oid, K::parameters);
+        if (index.contains(objParamsId)) {
             FrameValue pv{};
-            if (decodeFrameValue(tmp, pv)) {
-                // Consume binary K::faces bitmasks for any authored curvature tags (index.html:40697!)
-                if (const FrameValue* tagsV = pv.findKey("tags"); tagsV && tagsV->kind == FrameValue::Kind::Array) {
-                    for (const auto& tv : tagsV->arrayVal) {
-                        if (tv.kind != FrameValue::Kind::Object) continue;
-                        const FrameValue* kv = tv.findKey("kind");
-                        const FrameValue* uv = tv.findKey("uid");
-                        if (kv && kv->kind == FrameValue::Kind::String && kv->strVal == "curvature" &&
-                            uv && uv->kind == FrameValue::Kind::String) {
-                            if (auto tg = Guid128::fromHex(uv->strVal)) {
+            if (!readTyped(objParamsId, RecordType::Value, tmp, kMaxParamValueBytes) || tmp.empty() ||
+                !decodeFrameValue(tmp, pv)) {
+                if (outError) *outError = "Invalid HASH object parameters record";
+                return false;
+            }
+            // Consume binary K::faces bitmasks for any authored curvature tags (index.html:40697!)
+            if (const FrameValue* tagsV = pv.findKey("tags"); tagsV && tagsV->kind == FrameValue::Kind::Array) {
+                for (const auto& tv : tagsV->arrayVal) {
+                    if (tv.kind != FrameValue::Kind::Object) continue;
+                    const FrameValue* kv = tv.findKey("kind");
+                    const FrameValue* uv = tv.findKey("uid");
+                    if (kv && kv->kind == FrameValue::Kind::String && kv->strVal == "curvature" &&
+                        uv && uv->kind == FrameValue::Kind::String) {
+                        if (auto tg = Guid128::fromHex(uv->strVal)) {
+                            const Guid128 faceRecId = address(*tg, K::faces);
+                            if (index.contains(faceRecId)) {
                                 std::vector<u8> maskB;
-                                if (readTyped(address(*tg, K::faces), RecordType::Bytes, maskB) && !maskB.empty()) {
-                                    obj.curvatureTagMasks[*tg] = std::move(maskB);
+                                if (!readTyped(faceRecId, RecordType::Bytes, maskB, kMaxMaskBytes)) {
+                                    if (outError) *outError = "Invalid HASH curvature tag faces record";
+                                    return false;
                                 }
+                                if (!maskB.empty()) obj.curvatureTagMasks[*tg] = std::move(maskB);
                             }
                         }
                     }
                 }
-                obj.parameters = std::move(pv);
             }
+            obj.parameters = std::move(pv);
         }
 
         // Object tags (material references with optional K::faces masks, & imported UVs)
         std::vector<Guid128> tagIds;
-        if (readIds(address(oid, K::tags), tagIds)) {
+        const Guid128 tagsRecId = address(oid, K::tags);
+        if (index.contains(tagsRecId)) {
+            if (!readIds(tagsRecId, tagIds, maxAllBytes)) {
+                if (outError) *outError = "Invalid HASH object tags list";
+                return false;
+            }
             for (Guid128 tid : tagIds) {
-                std::vector<Guid128> matRefs;
-                if (readIds(address(tid, K::material), matRefs) && matRefs.size() == 1) {
+                const Guid128 matRefId = address(tid, K::material);
+                const Guid128 facesId  = address(tid, K::faces);
+                const Guid128 uvId     = address(tid, K::uv);
+                if (index.contains(matRefId)) {
+                    std::vector<Guid128> matRefs;
+                    if (!readIds(matRefId, matRefs, 16u) || matRefs.size() != 1) {
+                        if (outError) *outError = "Invalid HASH material tag reference";
+                        return false;
+                    }
                     HashMaterialTag tag{};
                     tag.tagUid      = tid;
                     tag.materialUid = matRefs[0];
-                    readTyped(address(tid, K::faces), RecordType::Bytes, tag.faceMaskBits);
+                    if (index.contains(facesId) && !readTyped(facesId, RecordType::Bytes, tag.faceMaskBits, kMaxMaskBytes)) {
+                        if (outError) *outError = "Invalid HASH material tag faces record";
+                        return false;
+                    }
                     obj.materialTags.push_back(std::move(tag));
-                } else if (obj.uv.empty() && readTyped(address(tid, K::uv), RecordType::Float32, tmp) && !tmp.empty()) {
-                    obj.uv.resize(tmp.size() / 4);
-                    std::memcpy(obj.uv.data(), tmp.data(), tmp.size());
-                    obj.uvTagUid = tid;
+                } else if (obj.uv.empty() && index.contains(uvId)) {
+                    if (!readTyped(uvId, RecordType::Float32, tmp, kMaxHashDefaultRecordBytes)) {
+                        if (outError) *outError = "Invalid HASH UV record";
+                        return false;
+                    }
+                    if (!tmp.empty()) {
+                        obj.uv.resize(tmp.size() / 4);
+                        std::memcpy(obj.uv.data(), tmp.data(), tmp.size());
+                        obj.uvTagUid = tid;
+                    }
                 }
             }
         }
@@ -1194,7 +1314,11 @@ bool decodeHashBytes(std::span<const u8> bytes, HashDocument& outDoc, std::strin
         if (consumedIds.contains(rid)) continue;
         if (row.type == RecordType::Float32 && !row.unsupported) {
             std::vector<u8> tmpRaw;
-            if (!readRowPayload(row, tmpRaw)) return false;
+            const size_t unkMax = (row.encoding & kFlagChunked)
+                                      ? 0u
+                                      : std::min<size_t>(kMaxHashDefaultRecordBytes,
+                                                           std::max<size_t>(row.length * 64u, 256u * 1024u));
+            if (!readRowPayload(row, tmpRaw, unkMax)) return false;
         }
         UnknownHashRecord ur{};
         ur.id       = row.id;

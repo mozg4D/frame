@@ -7738,7 +7738,19 @@ static void testQaParityAndRegressions(JobSystem& jobs, const std::filesystem::p
         // BUG-P007 + U3h: view.project exact Float64 mm, 4 views, eye boundaries, 2^50 mm, ortho preservation & negative checks
         const auto vp = bus.dispatch("view.project", {{"point", Vec3d{36.0, 12.3456, -3.91}}});
         double px0 = 0.0, py0 = 0.0, pz0 = 0.0;
-        const bool parsedPt = vp.ok && (std::sscanf(vp.message.c_str(), "{\"point\":[%lf,%lf,%lf]", &px0, &py0, &pz0) == 3);
+        bool parsedPt = false;
+        if (vp.ok && vp.message.rfind("{\"point\":[", 0) == 0) {
+            const char* p = vp.message.c_str() + 10;
+            char* e1 = nullptr; char* e2 = nullptr; char* e3 = nullptr;
+            px0 = std::strtod(p, &e1);
+            if (e1 && *e1 == ',') {
+                py0 = std::strtod(e1 + 1, &e2);
+                if (e2 && *e2 == ',') {
+                    pz0 = std::strtod(e2 + 1, &e3);
+                    parsedPt = (e3 && *e3 == ']');
+                }
+            }
+        }
         CHECK(parsedPt && px0 == 36.0 && py0 == 12.3456 && pz0 == -3.91 &&
               vp.message.find("\"screen\":[") != std::string::npos && vp.message.find("\"visible\":true") != std::string::npos,
               "U3h: view.project returns exact Float64 mm world point without metre round-trip");
@@ -8940,6 +8952,8 @@ static void testWave2CoreParity(JobSystem& jobs) {
 }
 
 static void testWave3RenderAndNavParity(JobSystem& jobs, const std::filesystem::path& shaderDir) {
+    (void)jobs;
+    (void)shaderDir;
     std::printf("[Test] Wave 3 Render & Nav Parity: Primitive edge masks, Pure Wire/Iso zero-flicker, MMB thresholds ...\n");
 
     // 1. All 10 primitives::make* meshes must populate canonical triEdgeFlags matching triangle count
@@ -10559,6 +10573,7 @@ static void testWave5SceneControlAndFirstClicks(JobSystem& jobs,
                                                 const std::filesystem::path& repoRoot) {
     std::printf("[Test] Wave 5: Portable Scene Control (WebView2), transform.setLiveBatch, Idle PSO Precompile & First-30-Clicks ...\n");
     (void)shaderDir;
+    (void)repoRoot;
 
     // -------------------------------------------------------------------------
     // 1. transform.setLiveBatch: local/world fast kinematic batch + 0 Undo + pre-mutation validation
@@ -11146,6 +11161,7 @@ static void testWave6Cat1To3Parity(JobSystem& jobs,
                                    const std::filesystem::path& shaderDir,
                                    const std::filesystem::path& repoRoot) {
     (void)shaderDir;
+    (void)repoRoot;
     std::printf("[Test] Wave 6.1 Categories 1-3 Parity (Chrome/Layout/Cursors, File I/O/Merge/Export/Share, Views/Nav/Shading) ...\n");
 
     // -------------------------------------------------------------------------
@@ -12763,6 +12779,7 @@ static void testWave6Cat4To6Parity(JobSystem& jobs,
 
 static void testWave6Cat7To9Parity(JobSystem& jobs, const std::filesystem::path& shaderDir, const std::filesystem::path& repoRoot) {
     (void)shaderDir;
+    (void)repoRoot;
     std::printf("\n=== Suite: Wave 6.3 Categories 7-9 Parity (Primitives, Stock/Plants, Generators, Make Editable/Connect, Splines) ===\n");
 
     auto meshSignedVolume = [](const CanonicalMesh& m) -> f64 {
@@ -13843,6 +13860,7 @@ static void testWave6Cat10To12Parity(JobSystem& jobs,
                                      const std::filesystem::path& shaderDir,
                                      const std::filesystem::path& repoRoot) {
     (void)shaderDir;
+    (void)repoRoot;
     std::printf("[Test] Wave 6.4 (Cat 10-12 Parity: Polygon Modeling, Objects Browser, Attributes Manager) ...\n");
 
     auto checkManifold = [](const CanonicalMesh& cm, u32& outOpenEdges, u32& outNonManifold, u32& outDegenerate) {
@@ -17366,8 +17384,8 @@ static void testSharedPwaCore(JobSystem& jobs) {
         srcDesc.localSphere = {0.0f, 0.0f, 0.0f, 0.01f};
         sc.createEntity(srcDesc);
 
-        JobSystem jobs(0);
-        sc.evaluateHierarchy(jobs);
+        JobSystem localJobs(0);
+        sc.evaluateHierarchy(localJobs);
 
         std::vector<spline_edit::SampledPolyline> refPaths;
         CHECK(spline_sampling::sampleSplineCagePaths(cage, 1000.0, refPaths) && refPaths.size() == 1u && refPaths[0].points.size() != 48u,
@@ -24388,6 +24406,145 @@ static void testAxisTravelBeltStockAndSurfaces(JobSystem& jobs) {
                                     });
                                     CHECK(!rSpDupAi.ok && !rSpParamAi.ok,
                                           "C-256 spline.replace rejects duplicate IDs and ParamSpline");
+
+                                    // U3o Batch 1 regressions: C-271, C-273, C-279, C-288..291, C-296
+                                    {
+                                        // C-271 & C-273: read-only CAS no-bump + strict top-level epoch & integer revision
+                                        const auto jRes = busAi.dispatch("collab.join", {{"name", std::string("Batch1Agent")}});
+                                        auto getJsonStr = [](const std::string& src, const char* key, std::string& out) {
+                                            const std::string pat = std::string("\"") + key + "\":\"";
+                                            const size_t p = src.find(pat);
+                                            if (p == std::string::npos) return false;
+                                            const size_t e = src.find('"', p + pat.size());
+                                            if (e == std::string::npos) return false;
+                                            out = src.substr(p + pat.size(), e - (p + pat.size()));
+                                            return true;
+                                        };
+                                        auto getJsonU64 = [](const std::string& src, const char* key, u64& out) {
+                                            const std::string pat = std::string("\"") + key + "\":";
+                                            const size_t p = src.find(pat);
+                                            if (p == std::string::npos) return false;
+                                            char* ep = nullptr;
+                                            out = std::strtoull(src.c_str() + p + pat.size(), &ep, 10);
+                                            return ep && ep != src.c_str() + p + pat.size();
+                                        };
+                                        std::string sid, epoch;
+                                        u64 rev0 = 0, revAfterRo = 0;
+                                        const size_t pPos = jRes.message.find("\"participant\":");
+                                        const bool jOk = jRes.ok && pPos != std::string::npos &&
+                                            getJsonStr(jRes.message.substr(pPos), "id", sid) &&
+                                            getJsonStr(jRes.message, "epoch", epoch) &&
+                                            getJsonU64(jRes.message, "revision", rev0);
+                                        const auto roRes = busAi.dispatch("collab.run", {
+                                            {"session", sid}, {"requestId", std::string("ro1")},
+                                            {"name", std::string("tag.list")}, {"args", std::string("{}")}
+                                        });
+                                        const auto pRes = busAi.dispatch("collab.participants", {});
+                                        (void)getJsonU64(pRes.message, "revision", revAfterRo);
+                                        const auto spoofRes = busAi.dispatch("collab.run", {
+                                            {"session", sid}, {"requestId", std::string("sp1")},
+                                            {"name", std::string("scene.create")}, {"args", std::string("{\"type\":\"cube\"}")},
+                                            {"expected", std::string("{\"meta\":{\"epoch\":\"") + epoch + "\"},\"epoch\":\"WRONG\",\"revision\":" + std::to_string(revAfterRo) + "}"}
+                                        });
+                                        const auto fracRes = busAi.dispatch("collab.run", {
+                                            {"session", sid}, {"requestId", std::string("fr1")},
+                                            {"name", std::string("scene.create")}, {"args", std::string("{\"type\":\"cube\"}")},
+                                            {"expected", std::string("{\"epoch\":\"") + epoch + "\",\"revision\":" + std::to_string(revAfterRo) + ".4}"}
+                                        });
+                                        CHECK(jOk && roRes.ok && revAfterRo == rev0 && !spoofRes.ok && !fracRes.ok,
+                                              "C-271/C-273 collab.run read-only CAS no-bump & strict top-level epoch/int revision");
+                                    }
+                                    {
+                                        // C-290: FrameValue rejects dup object keys & > MAX_SAFE_INTEGER
+                                        auto appendVar = [](std::vector<u8>& out, u64 n) {
+                                            do { u8 b = static_cast<u8>(n & 0x7Fu); n >>= 7; if (n) b |= 0x80u; out.push_back(b); } while (n);
+                                        };
+                                        std::vector<u8> dupObj = {10u, 2u, 7u, 1u, 'k', 4u, 1u, 8u, 0u, 4u, 2u};
+                                        std::vector<u8> bigInt = {4u};
+                                        appendVar(bigInt, 1ull << 54);
+                                        hash::FrameValue fv{};
+                                        CHECK(!hash::decodeFrameValue(dupObj, fv) && !hash::decodeFrameValue(bigInt, fv),
+                                              "C-290 decodeFrameValue rejects duplicate keys and 2^54");
+                                    }
+                                    {
+                                        // C-291: decodeSplineBlob rejects dup vertex IDs, negative approxAngle & trailing bytes
+                                        SplineAuthoringBlob sb{};
+                                        sb.type = SplineShapeType::Spline;
+                                        SplineCageData cd{};
+                                        cd.version = 2; cd.nextId = 5; cd.approxAngle = 10.0;
+                                        cd.vertices = {{"v1", {0,0,0}}, {"v2", {10,0,0}}};
+                                        cd.segments = {{"s1", 0, 1, {}, {}, "q1"}};
+                                        sb.data = cd;
+                                        std::vector<u8> goodSp;
+                                        const bool encGood = encodeSplineBlob(sb, goodSp);
+                                        std::vector<u8> trailSp = goodSp; trailSp.push_back(0xDEu);
+                                        std::vector<u8> dupSp = goodSp;
+                                        bool patchedDup = false;
+                                        for (size_t pi = 0; pi + 2u <= dupSp.size(); ++pi) {
+                                            if (dupSp[pi] == 'v' && dupSp[pi + 1u] == '2') { dupSp[pi + 1u] = '1'; patchedDup = true; break; }
+                                        }
+                                        SplineAuthoringBlob negSb = sb; negSb.data->approxAngle = -5.0;
+                                        std::vector<u8> negSp; (void)encodeSplineBlob(negSb, negSp);
+                                        SplineAuthoringBlob outSb{};
+                                        CHECK(encGood && patchedDup && decodeSplineBlob(goodSp, outSb) &&
+                                              !decodeSplineBlob(trailSp, outSb) &&
+                                              !decodeSplineBlob(dupSp, outSb) &&
+                                              !decodeSplineBlob(negSp, outSb),
+                                              "C-291 decodeSplineBlob rejects dup vertex ID, neg approxAngle & trailing bytes");
+                                    }
+                                    {
+                                        // C-288/C-289: HASH gzip bomb on K::flags & corrupt K::spline/K::flags rejected
+                                        auto addRec = [](std::vector<u8>& out, u16 enc, Guid128 id, std::span<const u8> p) {
+                                            out.push_back(static_cast<u8>(enc & 0xFFu));
+                                            out.push_back(static_cast<u8>((enc >> 8) & 0xFFu));
+                                            u8 wb[16]{}; id.toWireBytes(wb); out.insert(out.end(), wb, wb + 16);
+                                            const u64 sz = p.size();
+                                            for (int i = 0; i < 8; ++i) out.push_back(static_cast<u8>((sz >> (i * 8)) & 0xFFu));
+                                            out.insert(out.end(), p.begin(), p.end());
+                                        };
+                                        const Guid128 oid = *Guid128::fromHex("11111111222222223333333344444444");
+                                        std::vector<u8> base;
+                                        const u8 ver[4] = {1,0,0,0};
+                                        addRec(base, static_cast<u16>(hash::RecordType::Uint32), hash::K::version, ver);
+                                        u8 wb[16]{}; oid.toWireBytes(wb);
+                                        addRec(base, static_cast<u16>(hash::RecordType::Ids), hash::K::all, wb);
+                                        const u8 tp[1] = {1u};
+                                        addRec(base, static_cast<u16>(hash::RecordType::Bytes), hash::address(oid, hash::K::type), tp);
+                                        std::vector<u8> bomb(1024u * 1024u, 'A'), bombGz;
+                                        (void)io::gzipCompress(bomb, bombGz);
+                                        std::vector<u8> flagBomb = base;
+                                        addRec(flagBomb, static_cast<u16>(hash::RecordType::Bytes) | hash::kFlagZip, hash::address(oid, hash::K::flags), bombGz);
+                                        std::vector<u8> badFlag = base;
+                                        const u8 bf[2] = {3u, 99u};
+                                        addRec(badFlag, static_cast<u16>(hash::RecordType::Bytes), hash::address(oid, hash::K::flags), bf);
+                                        hash::HashDocument hd{};
+                                        CHECK(!hash::decodeHashBytes(flagBomb, hd) && !hash::decodeHashBytes(badFlag, hd),
+                                              "C-288/C-289 decodeHashBytes rejects K::flags gzip bomb & corrupt K::flags");
+                                    }
+                                    {
+                                        // C-296: STL/OBJ reject OOB indices and OBJ rejects NaN UVs/normals
+                                        SceneStore exSc;
+                                        std::vector<CanonicalMesh> exMs;
+                                        CanonicalMesh bad = primitives::makeCube(1.0f, 1.0f, 1.0f);
+                                        bad.recomputeBounds();
+                                        bad.indices[0] = 999999u;
+                                        exMs.push_back(bad);
+                                        EntityCreateDesc ed{}; ed.name = "Bad"; ed.kind = EntityKind::Mesh; ed.meshIndex = 0u; ed.localSphere = bad.sphere;
+                                        exSc.createEntity(ed);
+                                        exSc.evaluateHierarchy(jobs);
+                                        std::vector<u8> stlOut;
+                                        std::string objOut;
+                                        const bool stlRej = !io::exportSceneToStlBytes(exSc, exMs, stlOut);
+                                        const bool objRej = !io::exportSceneToObjText(exSc, exMs, objOut) && objOut.empty();
+                                        CanonicalMesh nanM = primitives::makeCube(1.0f, 1.0f, 1.0f);
+                                        nanM.recomputeBounds();
+                                        nanM.uvs.assign(nanM.positions.size(), {0.0f, 0.0f});
+                                        nanM.uvs[0].x = std::numeric_limits<f32>::quiet_NaN();
+                                        exMs[0] = nanM;
+                                        const bool nanObjRej = !io::exportSceneToObjText(exSc, exMs, objOut) && objOut.empty();
+                                        CHECK(stlRej && objRej && nanObjRej,
+                                              "C-296 STL/OBJ reject OOB indices and OBJ rejects NaN UVs");
+                                    }
                                 }
                             }
                         }
