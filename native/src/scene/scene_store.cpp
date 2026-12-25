@@ -811,20 +811,20 @@ u32 SceneStore::ensureDefaultMaterial() {
     return 0u;
 }
 
-bool SceneStore::hasUnusedGroupDefault() const {
+bool SceneStore::hasUnusedHierarchyDefault() const {
     if (!generatedDefaultMaterial_.isValid() || materials_.empty()) return false;
     const auto& first = materials_.front();
     if (first.uid != generatedDefaultMaterial_ || first.name != "Default") return false;
 
     // Mesh palettes and generator slots can use implicit library entries.
-    // Check the group document without guessing how those slots resolve.
+    // Only groups and Targets have no implicit geometry bindings here.
     if (!plantMatBindings_.empty()) return false;
     for (const auto& entry : materialTags_) {
         for (const auto& tag : entry.second) if (tag.materialId == 0u) return false;
     }
     for (size_t i = 0; i < kinds_.size(); ++i) {
-        if (kinds_[i] != EntityKind::Group || meshIndices_[i] != kInvalidU32 || materialIds_[i] == 0u)
-            return false;
+        if ((kinds_[i] != EntityKind::Group && kinds_[i] != EntityKind::Target) ||
+            meshIndices_[i] != kInvalidU32 || materialIds_[i] == 0u) return false;
     }
     const MaterialRecord defaults{};
     return first.toParamsArray() == defaults.toParamsArray() &&

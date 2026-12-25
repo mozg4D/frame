@@ -510,10 +510,9 @@ export async function groupInspection(host,call,raw){
   await check('ortho empty after Undo',more,['C'],'C',two);
   await history('redo');
   await check('ortho geometry after Redo',cube,['Solid'],'Solid',withCube,true);
-  // Use the group at world zero to isolate source filtering from the
-  // separate difference in Target placement under translated parents.
-  await create('Goal','A','target');
-  const goal=[['Goal','A'],...cube];
+  // The translated parent places its Target without consuming it as input.
+  await create('Goal','B','target');
+  const goal=[['Goal','B',0,42.25],...cube];
   await check('ortho excluded input',goal,['Goal'],'Goal',withCube,true);
   await call('view.set',{index:0,single:true});
   if(raw){
@@ -1045,6 +1044,75 @@ export async function groupCreationScope(page){
   await page.evaluate(()=>{delete window.savedGap;});
   console.log('PASS PWA 4 creation exchanges keep unrelated Browser rows and use the live parent handle');
   return 4;
+}
+
+// A child starts in its parent's frame. Reparenting an existing row keeps
+// the world placement. Compare both operations with the same translated B.
+export async function targetCreation(host,call,raw=call){
+  const history=action=>call('edit.history',{action});
+  const create=(type,name,parent)=>call('scene.create',{type,...name===undefined?{}:{name},...parent&&{parent}});
+  const move=(hash,value)=>call('transform.set',{ids:[hash],channel:'position',axis:0,coordinates:'world',value});
+  const identity=[1,0,0,0,1,0,0,0,1,0,0,0];
+  let states=0;
+  for(const [label,x,depth,name] of [
+    ['child',42.25,1,'Goal'],['default',-16.5,1],['blank',1.25,1,''],
+    ['root',42.25,0],['nested',42.25,2,'\ufeffTarget Ω'],['distant',2**54,1,'Far']
+  ]){
+    await call('scene.new');
+    const b=(await create('group','B')).hash,other=(await create('group','Other')).hash;
+    await move(b,x);
+    const nested=depth===2?(await create('group','Child',b)).hash:null;
+    const parent=nested||(depth===1?b:null),world=parent?x:0;
+    const order=[...nested?[nested]:[],other,b];
+    await call('scene.select',{ids:[other]});
+    await history('clear');
+    const row=await create('target',name,parent),hash=row.hash;
+    const why=host+' '+label;
+    assert.match(hash,/^[0-9a-f]{32}$/);
+    const expected=[1,0,0,0,0,1,0,0,0,0,1,0,world,0,0,1];
+    function target(o){
+      assert.deepEqual([o.type,o.hash,o.parent,o.name,o.visible,o.enabled,o.selected],
+        ['target',hash,parent,name??'Target',true,true,true],why);
+      assert.deepEqual(o.matrix,identity,why+' local origin');
+      assert.deepEqual(o.worldMatrix,expected,why+' world placement');
+      assert.deepEqual(o.pivot,identity,why+' pivot');
+      assert.equal(o.params.object,'',why+' empty binding');
+    }
+    target(row);
+    async function check(present){
+      const {objects,selection}=await call('scene.inspect'),selected=present?hash:other;
+      assert.deepEqual(objects.map(o=>o.hash),present?[hash,...order]:order,why+' order');
+      assert.deepEqual(selection.objects,[selected],why+' selection');
+      assert.equal(selection.primary,selected,why+' primary');
+      assert.equal(objects.find(o=>o.hash===b).worldMatrix[12],x);
+      if(present)target(objects[0]);
+      const {undoDepth,redoDepth}=await history('status');
+      assert.deepEqual([undoDepth,redoDepth],present?[1,0]:[0,1],why+' history');
+      states++;
+    }
+    await check(true);
+    assert.ok((await history('undo')).changed);
+    await check(false);
+    if(label==='child'){
+      const failed=await raw('api.batch',{atomic:true,commands:[
+        {name:'scene.create',args:{type:'target',name:'Transient',parent}},
+        {name:'scene.ungroup',args:{ids:['f'.repeat(32)]}}]});
+      assert.deepEqual([failed.failedIndex,failed.completed,failed.rolledBack],[1,0,true]);
+      await check(false);
+    }
+    assert.ok((await history('redo')).changed);
+    await check(true);
+    if(label==='root'){
+      await call('scene.update',{id:hash,parent:b});
+      const {objects}=await call('scene.inspect'),moved=objects.find(o=>o.hash===hash);
+      assert.equal(moved.parent,b);
+      assert.equal(moved.matrix[9],-x);
+      assert.deepEqual(moved.worldMatrix,expected,why+' world placement after reparent');
+      states++;
+    }
+  }
+  console.log('PASS',host,states,'Target placement, prior focus, Undo, rejection, Redo and reparent');
+  return states;
 }
 
 // Child creation must see parents introduced by earlier records of the

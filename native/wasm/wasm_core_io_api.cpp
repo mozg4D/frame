@@ -119,10 +119,11 @@ constexpr auto kHashLayout = [] {
 } // namespace
 
 // Ten (16-byte wire key, type) descriptors followed by four possible
-// document headers and the 64 owner sequences. No scene data crosses here.
+// document headers, the 64 owner sequences and two Target records.
+// The browser binds a 32-byte object ID in the second one.
 FRAME_WASM_EXPORT uint32_t frame_wasm_hash_layout_v1(uint8_t* out, uint32_t bytes) {
     constexpr auto& table = kHashLayout;
-    constexpr size_t size = table.keys.size() * 17 + table.rows.size();
+    constexpr size_t size = table.keys.size() * 17 + table.rows.size() + 8 + 51;
     if (!out || bytes != size || !validInputBytes(out, bytes)) return 0;
     for (size_t i = 0; i < table.keys.size(); ++i) {
         table.keys[i].toWireBytes(out);
@@ -130,6 +131,14 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_hash_layout_v1(uint8_t* out, uint32_t byte
         out += 17;
     }
     std::memcpy(out, table.rows.data(), table.rows.size());
+    out += table.rows.size();
+    std::vector<u8> record;
+    record.reserve(51);
+    if (!encodeTargetBlob({}, record) || record.size() != 8) return 0;
+    std::memcpy(out, record.data(), record.size());
+    out += record.size();
+    if (!encodeTargetBlob({1, 0}, record) || record.size() != 51) return 0;
+    std::memcpy(out, record.data(), record.size());
     return bytes;
 }
 
@@ -345,10 +354,12 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_write_row_order_v1(editor::RowWrite* write
     return editor::writeRowOrder({writes, count}, {inverse, count}, capacity);
 }
 
+// Bit 5 selects a Target at creation. Group history never stores it.
+static_assert(sizeof(editor::defaultGroupName) - 1 <= 8 && sizeof(editor::defaultTargetName) - 1 <= 8);
 // Each row has two header words, optional local and pivot frames, then
 // UTF-8 bytes padded to eight bytes. Scratch belongs to the caller. No
 // partially translated batch is published on failure.
-FRAME_WASM_EXPORT uint32_t frame_wasm_write_group_payload_v1(uint8_t* data, uint32_t bytes,
+FRAME_WASM_EXPORT uint32_t frame_wasm_write_owner_payload_v1(uint8_t* data, uint32_t bytes,
                                                              uint32_t count, uint32_t mode) {
     if (!data || !count || count > bytes / 8 || bytes % 8 || reinterpret_cast<uintptr_t>(data) % 8 ||
         mode > 2 || !validInputBytes(data, bytes)) return 0;
@@ -359,11 +370,12 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_write_group_payload_v1(uint8_t* data, uint
         auto* header = reinterpret_cast<uint32_t*>(data);
         const uint32_t flags = header[0], length = header[1];
         const bool omitted = (flags & 16) != 0;
-        if (flags > 31 || (omitted && (mode || length))) return 0;
+        if (flags > 63 || (omitted && (mode || length))) return 0;
         const uint32_t offset = 8 + ((flags & 4) ? 96 : 0) + ((flags & 8) ? 96 : 0);
         const uint64_t end = offset + (omitted ? 8ull : ((uint64_t(length) + 7) & ~7ull));
         if (end > bytes) return 0;
-        editor::GroupPayload input{}, output{};
+        editor::OwnerPayload input{}, output{};
+        input.isTarget = (flags & 32) != 0;
         auto* text = reinterpret_cast<char*>(data + offset);
         if (!omitted) input.name = std::string_view(text, length);
         input.visible = (flags & 1) != 0;
@@ -377,7 +389,7 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_write_group_payload_v1(uint8_t* data, uint
         };
         if (input.hasLocal) input.local = read(8);
         if (input.hasPivot) input.pivot = read(offset - 96);
-        if (!editor::writeGroupPayload(output, input, static_cast<editor::GroupTransfer>(mode))) return 0;
+        if (!editor::writeOwnerPayload(output, input, static_cast<editor::OwnerTransfer>(mode))) return 0;
         if (output.name.size() > end - offset || output.hasLocal != input.hasLocal ||
             output.hasPivot != input.hasPivot) return 0;
         header[0] = (output.visible ? 1u : 0u) | (output.enabled ? 2u : 0u) |

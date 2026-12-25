@@ -17744,6 +17744,53 @@ static void testPortableUngroup(JobSystem& jobs) {
     }
     {
         SceneStore doc;
+        EntityCreateDesc parent{};
+        parent.kind = EntityKind::Group;
+        auto frame = Mat4d::translation({42.25, 0.001, -8.});
+        frame.m[0] = -1.;
+        frame.m[4] = 0.375;
+        parent.local = SceneFrame::fromMm(frame);
+        const auto b = doc.createEntity(parent);
+        doc.selectSingle(b);
+        doc.clearHistory();
+        CHECK(!doc.createHierarchyOwner(EntityKind::Camera, b).isValid() &&
+              !doc.undoDepth() && doc.count() == 1 && doc.selectedEntity() == b,
+              "Unsupported hierarchy owner leaves the document intact");
+        auto target = doc.createHierarchyOwner(EntityKind::Target, b);
+        const auto ready = [&] {
+            if (!doc.isAlive(target) || doc.parentOf(target) != b || doc.selectedEntity() != target) return false;
+            const auto slot = doc.toDense(target);
+            return doc.kinds()[slot] == EntityKind::Target && doc.names()[slot] == "Target" &&
+                   doc.localFrames()[slot] == SceneFrame{} && doc.targetParams(target) &&
+                   !doc.targetParams(target)->targetGuid.isValid();
+        };
+        CHECK(ready() && doc.undoDepth() == 1, "Create the Target at the reflected and sheared parent origin");
+        const auto guid = doc.guids()[doc.toDense(target)];
+        CHECK(doc.undo() && !doc.findByGuid(guid).isValid() && doc.selectedEntity() == b && doc.redo(),
+              "Undo Target creation restores the previous focus");
+        target = doc.findByGuid(guid);
+        CHECK(ready() && doc.localFrames()[doc.toDense(b)] == parent.local,
+              "Redo restores the Target by GUID with no parent compensation");
+        const auto def = doc.ensureDefaultMaterial();
+        const auto uid = doc.materials()[def].uid;
+        hash::HashDocument decoded;
+        const auto saved = [&] {
+            std::vector<u8> bytes;
+            decoded = {};
+            return hash::exportSceneToHash(doc, {}, bytes) && hash::decodeHashBytes(bytes, decoded) &&
+                   decoded.objects.size() == 2 && decoded.objects.front().spline &&
+                   decoded.objects.front().spline->type == SplineShapeType::Target;
+        };
+        CHECK(saved() && decoded.materials.empty() && decoded.objects.front().spline->params.empty(),
+              "An unbound Target has no object field and adds no library entry");
+        doc.setEntityMaterial(target, def);
+        CHECK(saved() && decoded.materials.size() == 1 && decoded.materials.front().uid == uid &&
+              decoded.objects.front().materialTags.size() == 1 &&
+              decoded.objects.front().materialTags.front().materialUid == uid,
+              "A Target explicitly tagged with the stock material retains both references");
+    }
+    {
+        SceneStore doc;
         const auto group = doc.createGroup({}, "Shelf");
         const u32 def = doc.ensureDefaultMaterial();
         const auto stock = doc.materials()[def];

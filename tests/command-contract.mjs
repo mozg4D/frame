@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {documentHierarchy,parentAssignment,absolutePosition,objectSelection,groupInspection,groupReplies,hierarchyReplay,
   historyFifo,hierarchyPrecision,historyReplies,positionRedo,emptySelectionScope,parentReplayAdmission,
   parentHistoryBytes,parentTransaction,selectionAdmission,lifetimeAdmission,groupLifetime,groupHistoryBytes,
-  nestedCreation,groupCreationScope,groupBranchScope,groupAnchorReplay,groupPayloadReplay,groupKindConflict,
+  nestedCreation,targetCreation,groupCreationScope,groupBranchScope,groupAnchorReplay,groupPayloadReplay,groupKindConflict,
   transientPosition,positionAdmission,positionLiveReplay,historyBoundary,historyOrderConflict} from './document-hierarchy.mjs';
 import {launch,ready} from '../tools/browser.mjs';
 import {connectNativeBridge,repoRoot,option} from './native-test-harness.mjs';
@@ -134,6 +134,11 @@ async function probe(host,call,raw) {
   assert.deepEqual(after.selection,order);
   await undo();
   assert.deepEqual(await state(),before);
+  for(const args of [{inputs:[child]},{parent:missing}]){
+    const rejected=await raw('scene.create',{type:'target',...args});
+    assert.equal(rejected.ok,false,JSON.stringify(rejected));
+    assert.deepEqual(await state(),before,host+' invalid Target setup');
+  }
   for(const args of invalid) {
     const rejected=await batch(args);
     assert.equal(rejected.code,'INVALID_ARGUMENT',JSON.stringify({args,rejected}));
@@ -337,6 +342,9 @@ try {
   assert.equal(kindConflicts,8);
   const nestedStates=await nestedCreation('PWA',web,rawWeb);
   assert.equal(await nestedCreation('EXE',desktop.call,rawDesktop),nestedStates);
+  const targetStates=await targetCreation('PWA',web,rawWeb);
+  assert.equal(targetStates,20);
+  assert.equal(await targetCreation('EXE',desktop.call,rawDesktop),targetStates);
   const groupBytes={pwa:await groupHistoryBytes('PWA',web),native:await groupHistoryBytes('EXE',desktop.call)};
   const atomicParents=await parentTransaction('PWA',web,rawWeb);
   assert.equal(await parentTransaction('EXE',desktop.call,rawDesktop),atomicParents);
@@ -373,7 +381,7 @@ try {
   await mkdir(dir,{recursive:true});
   const exe=createHash('sha256').update(await readFile(executable)).digest('hex');
   await writeFile(resolve(dir,'command-contract.json'),JSON.stringify({coreSourceId,exe,adapter,dx12,
-    propertyStates,kindConflicts,transientStates,missingPositions,livePositions,retirement,ambiguous,
+    targetStates,propertyStates,kindConflicts,transientStates,missingPositions,livePositions,retirement,ambiguous,
     descriptors,documentStates,parentStates,parentBytes,staleParents,staleSelections,staleGroups,lifetimeStates,groupBytes,creationScope,branchScope,anchorStates,nestedStates,atomicParents,positionStates,selectionStates,inspectionStates,groupReplyStates,replayStates,replyStates,precisionStates,positionRedoStates,scopeStates,fifo,browserMenu:true,gesture:true,browser,native},null,2)+'\n');
   console.log('PASS command contract',coreSourceId);
 } finally {

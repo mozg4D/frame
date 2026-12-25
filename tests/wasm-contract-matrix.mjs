@@ -111,16 +111,16 @@ export async function wasmContractMatrix() {
 
   await check('One HASH layout describes every header and owner sequence',async()=>{
     const core=await loadActualBrowserFrameWasmCore();
-    const call=api.exports.frame_wasm_hash_layout_v1,ptr=api.exports.frame_wasm_alloc(584);
+    const call=api.exports.frame_wasm_hash_layout_v1,bytes=570+8+51,ptr=api.exports.frame_wasm_alloc(bytes+2);
     try{
-      const end=api.memory.buffer.byteLength,buf=new Uint8Array(api.memory.buffer,ptr,584);
+      const end=api.memory.buffer.byteLength,buf=new Uint8Array(api.memory.buffer,ptr,bytes+2);
       buf.fill(0xa5);
-      for(const [where,size] of [[0,570],[ptr,569],[ptr,571],[end-569,570],[ptr,0xffffffff]])
+      for(const [where,size] of [[0,bytes],[ptr,570],[ptr,bytes-1],[ptr,bytes+1],[end-bytes+1,bytes],[ptr,0xffffffff]])
         assert.equal(call(where,size),0);
       assert.ok(buf.every(x=>x===0xa5));
-      assert.equal(call(ptr+1,570),570);
+      assert.equal(call(ptr+1,bytes),bytes);
       assert.equal(buf[0],0xa5);
-      assert.ok(buf.subarray(571).every(x=>x===0xa5));
+      assert.equal(buf[bytes+1],0xa5);
     }finally{api.exports.frame_wasm_free(ptr);}
     const layout=core.hashLayout();
     assert.equal(layout,core.hashLayout());
@@ -136,6 +136,18 @@ export async function wasmContractMatrix() {
       ...(mask&1?[['units',0]]:[]),...(mask&2?[['camera',6]]:[])]);
     assert.equal(owners.length,64);
     for(let mask=0;mask<64;mask++)checkFields(owners[mask],fields.filter((_,i)=>mask&(1<<i)));
+  });
+
+  await check('Target HASH templates preserve object IDs and have independent byte storage',async()=>{
+    const {target}=(await loadActualBrowserFrameWasmCore()).hashLayout();
+    const id='0123456789abcdef'.repeat(2);
+    for(const [object,hex] of [['','534c503119000000'],[id,'534c503119010006006f626a656374012000'+Buffer.from(id).toString('hex')+'00']]){
+      const blob=target(object);
+      assert.equal(Buffer.from(blob).toString('hex'),hex);
+      blob.fill(0);
+      assert.equal(Buffer.from(target(object)).toString('hex'),hex);
+    }
+    for(const bad of [null,123,id.slice(1),id+'0','x'.repeat(32)])assert.equal(target(bad),null);
   });
 
   await check('New restores the shared world perspective through a bounded output',async()=>{
@@ -342,20 +354,26 @@ export async function wasmContractMatrix() {
     const core=await loadActualBrowserFrameWasmCore();
     const matrix=x=>new Float64Array([1,0,0,2**-42,1,0,0,0,1,x,0,0]);
     const birth=[{}, {name:''},{name:'\ufeffGroup \u{1f642}',creationFrame:matrix(42.25)}];
-    assert.ok(core.groupPayload(birth,0));
+    const targets=[{type:'target'},{type:'target',name:''},{type:'target',name:'Goal'}];
+    assert.ok(core.ownerPayload(targets,0));
+    assert.deepEqual(targets.map(row=>[row.name,row.enabled,row.visible]),[
+      ['Target',true,true],['',true,true],['Goal',true,true]]);
+    assert.equal(core.ownerPayload([{type:'target',creationFrame:matrix(42.25)}],0),null);
+    assert.equal(core.ownerPayload(targets,1),null);
+    assert.ok(core.ownerPayload(birth,0));
     assert.deepEqual(birth.map(row=>[row.name,row.enabled,row.visible]),[
       ['Group',true,true],['',true,true],['\ufeffGroup \u{1f642}',true,true]]);
     birth[0].creationPivot=matrix(-13.5);
     birth[1].visible=false;
     birth[2].enabled=false;
-    const data=core.groupPayload(birth,1);
+    const data=core.ownerPayload(birth,1);
     const out=[{},{},{}];
-    assert.ok(core.groupPayload(out,2,data));
+    assert.ok(core.ownerPayload(out,2,data));
     const values=rows=>rows.map(r=>[r.name,r.visible,r.enabled,
       r.creationFrame&&Array.from(r.creationFrame),r.creationPivot&&Array.from(r.creationPivot)]);
     assert.deepEqual(values(out),values(birth));
-    assert.equal(core.groupPayload([{},{},{}],2,data.subarray(0,data.length-8)),null);
-    assert.equal(core.groupPayload([{name:'bad',creationFrame:matrix(Infinity)}],1),null);
+    assert.equal(core.ownerPayload([{},{},{}],2,data.subarray(0,data.length-8)),null);
+    assert.equal(core.ownerPayload([{name:'bad',creationFrame:matrix(Infinity)}],1),null);
   });
 
   await check('Group and promotion local frames round-trip through the shared pose span', async () => {
@@ -528,7 +546,7 @@ export async function wasmContractMatrix() {
     try{
       const ids=new Uint8Array(api.memory.buffer,ptr,704),coords=new Float64Array(api.memory.buffer,ptr,88);
       {
-        const payload=api.exports.frame_wasm_write_group_payload_v1;
+        const payload=api.exports.frame_wasm_write_owner_payload_v1;
         for(const [p,size,n,mode] of [[0,8,1,0],[ptr+1,8,1,0],[ptr,0,1,0],[ptr,8,0,1],
           [end-8,16,1,0],[ptr,9,1,0],[ptr,8,0xffffffff,0],[ptr,8,1,3]])
           assert.equal(payload(p,size,n,mode),0);
@@ -541,7 +559,11 @@ export async function wasmContractMatrix() {
         ids.fill(0);
         assert.equal(payload(ptr,8,1,0),1);
         assert.deepEqual([...head.slice(0,2)],[3,0],'Explicit empty name');
-        for(const [flags,size,mode] of [[32,8,1],[16,16,2],[8,104,0],[4,96,1]]){
+        ids.fill(0);head[0]=48;
+        assert.equal(payload(ptr,16,1,0),1);
+        assert.deepEqual([...head.slice(0,2)],[3,6]);
+        assert.equal(new TextDecoder().decode(ids.slice(8,14)),'Target');
+        for(const [flags,size,mode] of [[64,8,0],[32,8,1],[32,8,2],[36,104,0],[16,16,2],[8,104,0],[4,96,1]]){
           ids.fill(0);head[0]=flags;
           assert.equal(payload(ptr,size,1,mode),0);
       }

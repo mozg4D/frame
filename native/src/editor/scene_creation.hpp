@@ -26,7 +26,7 @@ CommandResult createCloner(SceneStore& scene, ClonerMode mode = ClonerMode::Grid
                            std::span<const EntityId> inputs = {});
 CommandResult createLight(SceneStore& scene, bool isPoint = false);
 CommandResult createCamera(SceneStore& scene, const Mat4d& pose, const CameraParams& params = {});
-CommandResult createTarget(SceneStore& scene);
+CommandResult createTarget(SceneStore& scene, EntityId parent = EntityId::invalid(), std::string_view name = {});
 CommandResult createPlant(SceneStore& scene, const std::string& pStr = "oak");
 
 } // namespace frame::editor

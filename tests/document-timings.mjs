@@ -12,8 +12,9 @@ const precision=process.argv.includes('--precision');
 const parent=process.argv.includes('--parent');
 const replies=process.argv.includes('--replies');
 const creation=process.argv.includes('--creation');
+const target=process.argv.includes('--target');
 const hash=process.argv.includes('--hash');
-const modes=[nested,history,precision,parent,replies,creation,hash].filter(Boolean);
+const modes=[nested,history,precision,parent,replies,creation,target,hash].filter(Boolean);
 assert.ok(modes.length<=1,'Choose one fixture per measurement');
 const warmup=modes.length?5:2,samples=modes.length?40:10;
 const ms=x=>Number(x.toFixed(4));
@@ -230,10 +231,12 @@ async function prepareParent(call,modern){
 // Keep the same 34 unrelated rows through the entire run. A fresh owner
 // replaces the pending Redo on each iteration. Collect status and inspect
 // the branch outside the timed calls. Early hosts have no history status.
-async function prepareCreation(call,modern,backend){
-  // f0c7990 desktop compensated the parent translation on creation.
-  // Keep that observation separate from both sides of the paired check.
-  const worldX=!modern&&backend==='desktop'?0:42.25;
+async function prepareCreation(call,build,backend){
+  const modern=build.label!=='original',type=target?'target':'group';
+  // The original EXE compensated the parent on both kinds. By U2.3i
+  // only group placement was fixed. Keep the two measurements distinct.
+  const previousTarget=target&&build.revision==='10a9e981688ac300dfcb00e5d5e5bdee23616eb0';
+  const worldX=backend==='desktop'&&(!modern||previousTarget)?0:42.25;
   await call('scene.new');
   const create=async name=>(await call('scene.create',{type:'group',name})).hash;
   const parent=await create('Parent');
@@ -261,13 +264,14 @@ async function prepareCreation(call,modern,backend){
       assert.equal(s.objects.find(o=>o.hash===parent).worldMatrix[12],42.25);
       if(present){
         const row=s.objects.find(o=>o.hash===hash);
+        assert.equal(row.type,type);
         assert.equal(row.parent,parent);
         assert.equal(row.matrix[9],worldX-42.25);
         assert.equal(row.worldMatrix[12],worldX);
       }else assert.ok(!s.objects.some(o=>o.hash===hash));
       camera??=digest(JSON.stringify(s.view.camera));
     };
-    await step('create','scene.create',{type:'group',name:'Child',parent},true);
+    await step('create','scene.create',{type,name:'Child',parent},true);
     await step('undo','edit.history',{action:'undo'},false);
     await step('redo','edit.history',{action:'redo'},true);
     await history('undo');
@@ -355,7 +359,7 @@ async function measure(build,backend,counters) {
   try {
     assert.equal((await host.call('diagnostics.frame')).coreSourceId,build.coreSourceId);
     const run=hash?()=>replayHash(host.call,build.label==='current'):
-      creation?await prepareCreation(host.call,build.label!=='original',backend):
+      creation||target?await prepareCreation(host.call,build,backend):
       replies?()=>replayReplies(host.call,build.label==='current'):
       parent?await prepareParent(host.call,build.label!=='original'):
       precision?()=>replayPrecision(host.call,build.label==='current'):
@@ -384,7 +388,7 @@ async function measure(build,backend,counters) {
     assert.ok(Number.isSafeInteger(cpuCycles) && cpuCycles>0);
     const block={cpuCycles,cpuMs:ms(after.cpuMs-before.cpuMs),gpuEngineMs:ms(after.gpuEngineMs-before.gpuEngineMs),before,after};
     const summary=Object.fromEntries(Object.entries(raw).map(([name,r])=>[name,stats(r)]));
-    const metric=hash?'scene.export':creation?'create':parent?'assign':history?'redo':nested?'inspect.nested':'scene.group';
+    const metric=hash?'scene.export':creation||target?'create':parent?'assign':history?'redo':nested?'inspect.nested':'scene.group';
     console.log(build.label,backend,metric,'median',summary[metric].median,'ms');
     return {build:build.label,backend,adapter:host.adapter,launchMs:ms(host.startup),fixture,coldMs,raw,summary,sizes,block};
   }finally{await host.close();}
@@ -412,7 +416,7 @@ await withBuilds(async builds=>{
       }
     }
     const report={machine,source,warmup,samples,builds:builds.map(({dir,...b})=>b),runs,review};
-    const name=hash?'hash':creation?'creation':replies?'replies':parent?'parent':precision?'precision':history?'history':nested?'nested':'timings';
+    const name=hash?'hash':target?'target':creation?'creation':replies?'replies':parent?'parent':precision?'precision':history?'history':nested?'nested':'timings';
     writeFileSync(join(output,'document-'+name+'.json'),JSON.stringify(report,null,2)+'\n');
     console.log('PASS',name,'timing signals for review',review.length);
   }finally{counters.close();}

@@ -3978,7 +3978,7 @@ bool exportSceneToHash(const SceneStore& scene,
     std::vector<Guid128> matOrder;
     const auto& sceneMats = scene.materials();
     matOrder.reserve(sceneMats.size() + 8);
-    const size_t firstSaved = scene.hasUnusedGroupDefault() ? 1u : 0u;
+    const size_t firstSaved = scene.hasUnusedHierarchyDefault() ? 1u : 0u;
     for (size_t index = firstSaved; index < sceneMats.size(); ++index) {
         const auto& m = sceneMats[index];
         if (m.isRuntimeExternal) continue; // Scoped FileInstance runtime materials never pollute saved HASH!
@@ -4091,6 +4091,7 @@ bool exportSceneToHash(const SceneStore& scene,
     if (predicted <= output.max_size() - output.size())
         output.reserve(output.size() + static_cast<size_t>(predicted));
 
+    std::vector<u8> targetBytes;
     for (u32 authoredIndex = 0; authoredIndex < order.size; ++authoredIndex) {
         const u32 i = order[authoredIndex];
         const Guid128 oid = guids[i];
@@ -4184,6 +4185,14 @@ bool exportSceneToHash(const SceneStore& scene,
             hasPivot = std::abs(implicit.x) > 1e-9 || std::abs(implicit.y) > 1e-9 || std::abs(implicit.z) > 1e-9;
         }
         const auto fields = ownerFields(objType, names[i], parents[i] < n, hFlags, &localMm, hasPivot);
+        // The Target record precedes the common owner fields in the PWA.
+        bool exportedAuthoringSpline = false;
+        if (kinds[i] == EntityKind::Target) {
+            const auto* target = scene.targetParams(eids[i]);
+            if (!encodeTargetBlob(target ? target->targetGuid : Guid128{}, targetBytes)) return false;
+            emit(address(oid, K::spline), RecordType::Bytes, targetBytes);
+            exportedAuthoringSpline = true;
+        }
         writeOwnerFields(fields, [&](OwnerField column, Guid128 key, RecordType type) {
             const auto id = address(oid, key);
             switch (column) {
@@ -4223,7 +4232,6 @@ bool exportSceneToHash(const SceneStore& scene,
         }
 
         // Export authoring SPL1 spline/CAD/parametric/generator blobs (never baking away parametric authoring!)
-        bool exportedAuthoringSpline = false;
         auto writeSplineBlob = [&](const SplineAuthoringBlob& sb) {
             std::vector<u8> blobBytes;
             if (encodeSplineBlob(sb, blobBytes)) {
@@ -4375,13 +4383,6 @@ bool exportSceneToHash(const SceneStore& scene,
                 sb.params.push_back({"random scale z", cp->randomScale.z});
                 sb.params.push_back({"uniform scale", cp->uniformScale});
                 sb.params.push_back({"seed", static_cast<f64>(cp->seed)});
-                writeSplineBlob(sb);
-            }
-        } else if (kinds[i] == EntityKind::Target) {
-            if (const TargetParams* tp = scene.targetParams(eids[i])) {
-                SplineAuthoringBlob sb{};
-                sb.type = SplineShapeType::Target;
-                sb.params.push_back({"object", tp->targetGuid.isValid() ? tp->targetGuid.toHex() : std::string{}});
                 writeSplineBlob(sb);
             }
         } else if (kinds[i] == EntityKind::Camera) {
