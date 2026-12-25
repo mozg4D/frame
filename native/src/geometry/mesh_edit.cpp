@@ -444,8 +444,12 @@ u32 autoWeldSingleVertex(CanonicalMesh& mesh,
     const bool hadAuthoredUv = mesh.hasAuthoredUv;
     const auto oldMats  = std::move(mesh.triMaterialIds);
     const auto oldEdge  = std::move(mesh.triEdgeFlags);
+    const auto oldCells = std::move(mesh.triCellIds);
+    const auto oldCurv  = std::move(mesh.triCurvatureMask);
     const bool hasMats  = (oldMats.size() == oldTriCount);
     const bool hasEdge  = (oldEdge.size() == oldTriCount);
+    const bool hasCells = (oldCells.size() == oldTriCount);
+    const bool hasCurv  = (oldCurv.size() == oldTriCount);
 
     mesh.triMaterialIds.clear();
     mesh.triEdgeFlags.clear();
@@ -476,6 +480,20 @@ u32 autoWeldSingleVertex(CanonicalMesh& mesh,
         for (u32 f = 0; f < out.triCount; ++f) {
             const i32 s = out.sourceFaces[f];
             if (s >= 0 && static_cast<u32>(s) < oldTriCount) mesh.triEdgeFlags[f] = oldEdge[static_cast<u32>(s)];
+        }
+    }
+    if (hasCells && out.sourceFaces.size() == out.triCount) {
+        mesh.triCellIds.resize(out.triCount, 0u);
+        for (u32 f = 0; f < out.triCount; ++f) {
+            const i32 s = out.sourceFaces[f];
+            if (s >= 0 && static_cast<u32>(s) < oldTriCount) mesh.triCellIds[f] = oldCells[static_cast<u32>(s)];
+        }
+    }
+    if (hasCurv && out.sourceFaces.size() == out.triCount) {
+        mesh.triCurvatureMask.resize(out.triCount, 0u);
+        for (u32 f = 0; f < out.triCount; ++f) {
+            const i32 s = out.sourceFaces[f];
+            if (s >= 0 && static_cast<u32>(s) < oldTriCount) mesh.triCurvatureMask[f] = oldCurv[static_cast<u32>(s)];
         }
     }
 
@@ -1631,7 +1649,7 @@ std::vector<f32> computeSoftSelectionWeights(const LogicalMeshTopology& topo,
     const u32 nv = topo.logicalVertexCount();
     std::vector<f32> weights(nv, 0.0f);
     if (nv == 0 || seedLogicalVerts.empty()) return weights;
-    if (radius <= 1e-12f) {
+    if (!std::isfinite(radius) || radius <= 1e-12f) {
         for (u32 v : seedLogicalVerts) if (v < nv) weights[v] = 1.0f;
         return weights;
     }
@@ -1652,10 +1670,11 @@ void applySoftLogicalVertexDelta(CanonicalMesh& mesh,
     const u32 nv = std::min<u32>(topo.logicalVertexCount(), static_cast<u32>(weights.size()));
     for (u32 lv = 0; lv < nv; ++lv) {
         const f32 w = weights[lv];
-        if (w <= 1e-5f) continue;
+        if (!std::isfinite(w) || w <= 1e-5f) continue;
         for (u32 aliasIdx : topo.logicalToAliases[lv]) {
             const Vec3f p0 = beforePositions[aliasIdx];
             const Vec3d p1 = localDelta.transformPoint({p0.x, p0.y, p0.z});
+            if (!std::isfinite(p1.x) || !std::isfinite(p1.y) || !std::isfinite(p1.z)) continue;
             mesh.positions[aliasIdx] = {
                 p0.x + (static_cast<f32>(p1.x) - p0.x) * w,
                 p0.y + (static_cast<f32>(p1.y) - p0.y) * w,
@@ -1747,12 +1766,15 @@ bool insertVertexOnTriangleOrEdge(CanonicalMesh& mesh,
                                   u32& outNewLogicalVert,
                                   std::vector<i32>* outSourceFaces) {
     const size_t triCount = mesh.indices.size() / 3u;
-    if (triIdx >= triCount) return false;
+    if (triIdx >= triCount || !std::isfinite(hitLocal.x) || !std::isfinite(hitLocal.y) || !std::isfinite(hitLocal.z)) return false;
     const LogicalMeshTopology topo = LogicalMeshTopology::build(mesh);
     const u32 i0 = mesh.indices[triIdx * 3u + 0u];
     const u32 i1 = mesh.indices[triIdx * 3u + 1u];
     const u32 i2 = mesh.indices[triIdx * 3u + 2u];
     const Vec3f p[3] = {mesh.positions[i0], mesh.positions[i1], mesh.positions[i2]};
+    for (int k = 0; k < 3; ++k) {
+        if (!std::isfinite(p[k].x) || !std::isfinite(p[k].y) || !std::isfinite(p[k].z)) return false;
+    }
     const u32 lv[3]  = {topo.vertToLogical[i0], topo.vertToLogical[i1], topo.vertToLogical[i2]};
 
     if (snapToEdge) {

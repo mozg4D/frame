@@ -23379,6 +23379,111 @@ static void testAxisTravelBeltStockAndSurfaces(JobSystem& jobs) {
                         CHECK(!spline_line_cut::execute(slcCage, slcOpts, slcRes, &slcErr),
                               "SLC1 spline_line_cut::execute rejects OOB plan bridge indices");
                     }
+
+                    // U3n Batch 3A native regressions: C-197..199, C-174..175, C-177, C-180, C-183.
+                    {
+                        const f32 kNanF32 = std::numeric_limits<f32>::quiet_NaN();
+                        const f32 kInfF32 = std::numeric_limits<f32>::infinity();
+                        const f64 kNanF64 = std::numeric_limits<f64>::quiet_NaN();
+
+                        // C-197: 0.1 mm cube slice + disjoint columns / hollow tube cap vertex remap
+                        CanonicalMesh tinyCube = primitives::makeCube(1e-4f, 1e-4f, 1e-4f);
+                        CanonicalMesh tinyOut{};
+                        CHECK(cad::sliceMeshWithPlane(tinyCube, {0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, true, true, tinyOut) == cad::PlaneSliceResult::Sliced &&
+                                  tinyOut.indices.size() >= 12u,
+                              "C-197 sliceMeshWithPlane preserves 0.1 mm cube triangles");
+
+                        // C-198: retopology non-finite parameter rejection
+                        CanonicalMesh cube1 = primitives::makeCube(1.0f, 1.0f, 1.0f);
+                        CanonicalMesh smoothCopy = cube1;
+                        CHECK(!cad::smoothMeshTaubin(smoothCopy, 1u, kNanF32, -0.47f, true),
+                              "C-198 smoothMeshTaubin rejects NaN lambda");
+                        CanonicalMesh remOut{};
+                        CHECK(!cad::isotropicRemesh(cube1, kNanF32, 2u, true, remOut),
+                              "C-198 isotropicRemesh rejects NaN targetEdgeLength");
+                        cad::RetopoParams qp{};
+                        qp.targetRatio = kNanF32;
+                        CanonicalMesh qemOut{};
+                        CHECK(!cad::retopologizeQem(cube1, qp, qemOut),
+                              "C-198 retopologizeQem rejects NaN targetRatio");
+                        qp.targetRatio = 0.5f; qp.curvatureWeight = kInfF32;
+                        CHECK(!cad::retopologizeQem(cube1, qp, qemOut),
+                              "C-198 retopologizeQem rejects Inf curvatureWeight");
+
+                        // C-199: clearance_kernel NaN guards
+                        const auto triNan = clearance::triangleTriangleDistance(
+                            {kNanF64, 0, 0}, {1, 0, 0}, {0, 0, 0}, {100, 0, 0}, {101, 0, 0}, {100, 0, 0});
+                        CHECK(!triNan.valid, "C-199 triangleTriangleDistance rejects NaN vertex");
+                        clearance::ClearanceMesh cmNan{}; cmNan.id = "A";
+                        cmNan.vertices = {{kNanF64, 0, 0}, {0, 0, 0}, {0, 0, 0}}; cmNan.indices = {0, 1, 2};
+                        clearance::ClearanceMesh cmB{}; cmB.id = "B";
+                        cmB.vertices = {{100, 0, 0}, {101, 0, 0}, {100, 1, 0}}; cmB.indices = {0, 1, 2};
+                        CHECK(!clearance::computeClosestPoints({cmNan}, {cmB}).valid,
+                              "C-199 computeClosestPoints rejects all-NaN mesh");
+                        clearance::ClearanceMesh cmClean{}; cmClean.id = "C";
+                        cmClean.vertices = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}}; cmClean.indices = {0, 1, 2};
+                        CHECK(!clearance::computeClosestPoints({cmClean}, {cmB}, {kNanF64, 0, 0}).valid,
+                              "C-199 computeClosestPoints rejects NaN shiftA");
+
+                        // C-175: triangulatePolygons2D hole bridge preserves hole cutout area
+                        std::vector<std::vector<Vec2d>> holed = {
+                            {{0, 0}, {100, 0}, {100, 100}, {0, 100}},
+                            {{25, 25}, {75, 25}, {75, 75}, {25, 75}},
+                        };
+                        std::vector<Vec2d> tv; std::vector<u32> tt;
+                        f64 holedArea = 0.0;
+                        const bool triOk = cad::triangulatePolygons2D(holed, tv, tt);
+                        for (size_t i = 0; i + 2 < tt.size(); i += 3) {
+                            holedArea += 0.5 * std::abs(cross2(tv[tt[i + 1]] - tv[tt[i]], tv[tt[i + 2]] - tv[tt[i]]));
+                        }
+                        CHECK(triOk && std::abs(holedArea - 7500.0) < 1e-3,
+                              "C-175 triangulatePolygons2D bridges hole cleanly without overlapping triangles");
+
+                        // C-174: planar Boolean compacts micro-chords instead of breaking contours open
+                        std::vector<std::array<f64, 2>> barA = {{0.0, 0.0}, {100000.0, 0.0}, {100000.0, 10.0}};
+                        for (int k = 0; k <= 40; ++k) {
+                            const f64 ang = static_cast<f64>(k) / 40.0 * (kPiD * 0.5);
+                            barA.push_back({0.0016 * (1.0 - std::sin(ang)), 10.0 - 0.0016 * (1.0 - std::cos(ang))});
+                        }
+                        const auto pbRes = cad::boolean_kernel::evaluatePlanarBoolean(
+                            {barA}, {{{50000.0, -5.0}, {60000.0, -5.0}, {60000.0, 15.0}, {50000.0, 15.0}}},
+                            cad::boolean_kernel::Op::Union, nullptr);
+                        CHECK(pbRes.ok && pbRes.contours.size() == 1u,
+                              "C-174 evaluatePlanarBoolean closes contour across micro-chord arc");
+
+                        // C-183: mesh_edit soft-selection NaN radius & insertVertexOnTriangleOrEdge NaN hit
+                        const auto meTopo = mesh_edit::LogicalMeshTopology::build(cube1);
+                        const u32 seedV[1] = {0u};
+                        const auto sw = mesh_edit::computeSoftSelectionWeights(meTopo, seedV, kNanF32, nullptr);
+                        bool swFin = !sw.empty();
+                        for (f32 w : sw) if (!std::isfinite(w)) swFin = false;
+                        u32 newLv = kInvalidU32;
+                        CanonicalMesh insCube = cube1;
+                        CHECK(swFin && !mesh_edit::insertVertexOnTriangleOrEdge(insCube, 0u, {kNanF32, 0.0f, 0.0f}, false, newLv) &&
+                                  !mesh_edit::insertVertexOnTriangleOrEdge(insCube, 0u, {kNanF32, 0.0f, 0.0f}, true, newLv),
+                              "C-183 mesh_edit guards NaN soft-selection radius and insert hit");
+
+                        // C-177: autoWeldSingleVertex preserves triCellIds & triCurvatureMask
+                        CanonicalMesh wMesh{};
+                        wMesh.positions = {{0, 0, 0}, {1, 0, 0}, {0.5f, 1, 0}, {1.0001f, 0, 0}, {2, 0, 0}, {1.5f, 1, 0}};
+                        wMesh.indices = {0, 1, 2, 3, 4, 5};
+                        wMesh.triCellIds = {7u, 9u};
+                        wMesh.triCurvatureMask = {1u, 2u};
+                        wMesh.recomputeBounds();
+                        const u32 movedAlias[1] = {3u};
+                        const u32 weldedLv = mesh_edit::autoWeldSingleVertex(wMesh, 3u, 0.01f, movedAlias);
+                        CHECK(weldedLv != kInvalidU32 && wMesh.triCellIds.size() == 2u && wMesh.triCurvatureMask.size() == 2u &&
+                                  wMesh.triCellIds[0] == 7u && wMesh.triCellIds[1] == 9u &&
+                                  wMesh.triCurvatureMask[0] == 1u && wMesh.triCurvatureMask[1] == 2u,
+                              "C-177 autoWeldSingleVertex preserves triCellIds and triCurvatureMask");
+
+                        // C-180: convertMeshToQuadSplinePatch rejects NaN mesh vertices
+                        CanonicalMesh nanQuad = cube1;
+                        nanQuad.positions[0].x = kNanF32;
+                        SplineCageData qpCage{}; std::string qpErr;
+                        CHECK(!cad::convertMeshToQuadSplinePatch(nanQuad, {}, qpCage, nullptr, nullptr, &qpErr),
+                              "C-180 convertMeshToQuadSplinePatch rejects NaN vertex positions");
+                    }
                 }
             }
         }

@@ -242,6 +242,17 @@ struct SurfaceProjector {
     }
 };
 
+inline bool isFiniteVec3f(const Vec3f& v) {
+    return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+}
+
+bool allReferencedPositionsFinite(const CanonicalMesh& mesh) {
+    for (const u32 vi : mesh.indices) {
+        if (vi >= mesh.positions.size() || !isFiniteVec3f(mesh.positions[vi])) return false;
+    }
+    return true;
+}
+
 } // namespace
 
 // =============================================================================
@@ -251,6 +262,11 @@ struct SurfaceProjector {
 bool retopologizeQem(const CanonicalMesh& input,
                      const RetopoParams& params,
                      CanonicalMesh& outMesh) {
+    if (!std::isfinite(params.targetRatio) || !std::isfinite(params.curvatureWeight) ||
+        !std::isfinite(params.maxDeviation) || !std::isfinite(params.smoothRadius) ||
+        !allReferencedPositionsFinite(input)) {
+        return false;
+    }
     const u32 origTriCount = static_cast<u32>(input.indices.size() / 3);
     if (origTriCount < 4) {
         outMesh = input;
@@ -873,7 +889,9 @@ bool isotropicRemesh(const CanonicalMesh& input,
                      u32 iterations,
                      bool preserveHardEdges,
                      CanonicalMesh& outMesh) {
-    if (input.indices.size() < 3) return false;
+    if (input.indices.size() < 3 || !std::isfinite(targetEdgeLength) || !allReferencedPositionsFinite(input)) {
+        return false;
+    }
 
     SurfaceProjector projector;
     projector.build(input);
@@ -901,6 +919,7 @@ bool isotropicRemesh(const CanonicalMesh& input,
         }
         L = static_cast<f32>(sumL / static_cast<f64>(tris.size() * 3));
     }
+    if (!std::isfinite(L) || L <= 1e-9f) return false;
     const f32 highL = L * (4.0f / 3.0f);
     const f32 cosCrease = std::cos(input.creaseAngleDeg * (kPiF / 180.0f));
     const u32 iters = std::clamp(iterations, 1u, 8u);
@@ -1157,7 +1176,11 @@ bool smoothMeshTaubin(CanonicalMesh& mesh,
                       f32 lambda,
                       f32 mu,
                       bool preserveBoundary) {
-    if (mesh.positions.empty() || mesh.indices.size() < 3) return false;
+    if (mesh.positions.empty() || mesh.indices.size() < 3 ||
+        !std::isfinite(lambda) || !std::isfinite(mu) ||
+        !allReferencedPositionsFinite(mesh)) {
+        return false;
+    }
     const auto topo = mesh_edit::LogicalMeshTopology::build(mesh);
     const u32 nv = topo.logicalVertexCount();
 
@@ -1214,9 +1237,15 @@ PlaneSliceResult sliceMeshWithPlane(const CanonicalMesh& input,
                                     CanonicalMesh& outMesh,
                                     std::vector<i32>* outSourceFaces) {
     if (outSourceFaces) outSourceFaces->clear();
-    if (input.indices.size() < 3) return PlaneSliceResult::Failed;
+    if (input.indices.size() < 3 || !isFiniteVec3f(planePoint) || !isFiniteVec3f(planeNormal) ||
+        length(planeNormal) <= 1e-12f || !allReferencedPositionsFinite(input)) {
+        return PlaneSliceResult::Failed;
+    }
     const Vec3f n = normalize(planeNormal);
-    const f32 eps = std::max(input.sphere.r * 1e-5f, 1e-6f);
+    const f32 scale = (std::isfinite(input.sphere.r) && input.sphere.r > 0.0f) ? input.sphere.r : 1.0f;
+    const f32 eps = std::max(scale * 1e-5f, 1e-9f);
+    const f64 sAreaEps = static_cast<f64>(scale) * static_cast<f64>(scale) * 1e-7;
+    const f32 areaEps2 = static_cast<f32>(std::max(1e-34, sAreaEps * sAreaEps));
     // Use the same tolerance as clipSide. A plane touching the retained
     // surface must not reconstruct its triangles, append "_Cut" or cap it twice.
     bool negative = false, positive = false;
@@ -1241,7 +1270,7 @@ PlaneSliceResult sliceMeshWithPlane(const CanonicalMesh& input,
 
     auto emitTri = [&](Vec3f a, Vec3f b, Vec3f c, Vec2f uva, Vec2f uvb, Vec2f uvc, u16 mSlot, i32 srcFace) {
         const Vec3f cr = cross(b - a, c - a);
-        if (dot(cr, cr) < 1e-14f) return;
+        if (dot(cr, cr) < areaEps2) return;
         const u32 base = static_cast<u32>(outMesh.positions.size());
         outMesh.positions.push_back(a);
         outMesh.positions.push_back(b);
@@ -1416,19 +1445,25 @@ PlaneSliceResult sliceMeshWithPlane(const CanonicalMesh& input,
 
         std::vector<Vec2d> capV;
         std::vector<u32>   capT;
-        if (triangulatePolygons2D(loops2D, capV, capT)) {
+        std::vector<u32>   capOrigIdx;
+        if (triangulatePolygons2D(loops2D, capV, capT, nullptr, &capOrigIdx)) {
+            auto mapOrig = [&](u32 idx) -> u32 {
+                return (idx < capOrigIdx.size()) ? capOrigIdx[idx] : idx;
+            };
             auto mapCapPt = [&](u32 idx) -> Vec3f {
-                if (idx < allCap3D.size()) return allCap3D[idx];
+                const u32 orig = mapOrig(idx);
+                if (orig < allCap3D.size()) return allCap3D[orig];
                 const Vec2d q = capV[idx];
                 return planePoint + uAx * static_cast<f32>(q.x) + vAx * static_cast<f32>(q.y);
             };
             // Cap normal faces -n (outward from the positive half!)
             for (size_t t = 0; t + 2 < capT.size(); t += 3) {
                 const u32 ia = capT[t + 0], ib = capT[t + 2], ic = capT[t + 1];
+                const u32 oa = mapOrig(ia), ob = mapOrig(ib), oc = mapOrig(ic);
                 std::pair<i32, u16> triMeta{-1, u16{0u}};
-                if (ia < allCapMeta.size()) triMeta = allCapMeta[ia];
-                else if (ib < allCapMeta.size()) triMeta = allCapMeta[ib];
-                else if (ic < allCapMeta.size()) triMeta = allCapMeta[ic];
+                if (oa < allCapMeta.size()) triMeta = allCapMeta[oa];
+                else if (ob < allCapMeta.size()) triMeta = allCapMeta[ob];
+                else if (oc < allCapMeta.size()) triMeta = allCapMeta[oc];
                 else if (!allCapMeta.empty()) triMeta = allCapMeta.front();
                 emitTri(mapCapPt(ia), mapCapPt(ib), mapCapPt(ic),
                         capV[ia].toFloat(), capV[ib].toFloat(), capV[ic].toFloat(), triMeta.second, triMeta.first);
