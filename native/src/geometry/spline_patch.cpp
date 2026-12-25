@@ -2960,13 +2960,19 @@ bool evaluateSplinePatchIncidentCells(const SplineCageData& cage,
         return evaluateSplinePatchInternal(cage, options, cells, {}, inOutMesh, nullptr);
     }
 
-    // Preserve per-cell material slot assignments from existing triangles
+    // Preserve per-cell material slot and curvature mask assignments from existing triangles
     const bool hasTriMats = (inOutMesh.triMaterialIds.size() == existingTriCount);
+    const bool hasCurvMask = (inOutMesh.triCurvatureMask.size() == existingTriCount);
     std::unordered_map<u32, u16> cellMatSlot;
-    if (hasTriMats) {
+    std::unordered_map<u32, u8>  cellCurvMask;
+    if (hasTriMats || hasCurvMask) {
         for (size_t t = 0; t < existingTriCount; ++t) {
-            if (incidentSet.contains(inOutMesh.triCellIds[t]) && inOutMesh.triMaterialIds[t] != 0u) {
+            if (!incidentSet.contains(inOutMesh.triCellIds[t])) continue;
+            if (hasTriMats && inOutMesh.triMaterialIds[t] != 0u) {
                 cellMatSlot.try_emplace(inOutMesh.triCellIds[t], inOutMesh.triMaterialIds[t]);
+            }
+            if (hasCurvMask && inOutMesh.triCurvatureMask[t] != 0u) {
+                cellCurvMask.try_emplace(inOutMesh.triCellIds[t], inOutMesh.triCurvatureMask[t]);
             }
         }
     }
@@ -3004,6 +3010,7 @@ bool evaluateSplinePatchIncidentCells(const SplineCageData& cage,
         merged.triCellIds.push_back(inOutMesh.triCellIds[t]);
         if (hasTef) merged.triEdgeFlags.push_back(inOutMesh.triEdgeFlags[t]);
         if (hasTriMats) merged.triMaterialIds.push_back(inOutMesh.triMaterialIds[t]);
+        if (hasCurvMask) merged.triCurvatureMask.push_back(inOutMesh.triCurvatureMask[t]);
     }
 
     const u32 baseV = static_cast<u32>(merged.positions.size());
@@ -3031,6 +3038,10 @@ bool evaluateSplinePatchIncidentCells(const SplineCageData& cage,
             auto it = cellMatSlot.find(origCi);
             merged.triMaterialIds.push_back(it != cellMatSlot.end() ? it->second : 0u);
         }
+        if (hasCurvMask) {
+            auto it = cellCurvMask.find(origCi);
+            merged.triCurvatureMask.push_back(it != cellCurvMask.end() ? it->second : 0u);
+        }
     }
 
     merged.recomputeBounds();
@@ -3049,13 +3060,13 @@ bool SplinePatchGenerator::generate(const GeneratorInputBlob& input, CanonicalMe
         opts.mode = (*m == "organic") ? SplinePatchMode::Organic : SplinePatchMode::Cad;
     }
     if (auto sub = blob.findNumberParam("subdivision")) {
-        const i32 s = static_cast<i32>(std::lround(*sub));
-        opts.subdiv = (s > 0) ? static_cast<u32>(std::clamp(s, 1, static_cast<i32>(kFastPatchMaxSubdiv))) : 6u;
+        opts.subdiv = (std::isfinite(*sub) && *sub >= 0.5)
+                          ? static_cast<u32>(std::clamp(std::floor(*sub + 0.5), 1.0, static_cast<f64>(kFastPatchMaxSubdiv)))
+                          : 6u;
     } else if (auto fsub = blob.findNumberParam("fsubdivision")) {
-        const i32 s = static_cast<i32>(std::lround(*fsub));
-        if (s > 0) {
+        if (std::isfinite(*fsub) && *fsub >= 0.5) {
             opts.mode   = SplinePatchMode::Organic;
-            opts.subdiv = static_cast<u32>(std::clamp(s, 1, static_cast<i32>(kFastPatchMaxSubdiv)));
+            opts.subdiv = static_cast<u32>(std::clamp(std::floor(*fsub + 0.5), 1.0, static_cast<f64>(kFastPatchMaxSubdiv)));
         } else {
             opts.mode = SplinePatchMode::Cad;
         }

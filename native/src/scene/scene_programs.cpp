@@ -1,4 +1,5 @@
 #include "scene_store_internal.hpp"
+#include <cstring>
 
 namespace frame {
 
@@ -551,8 +552,51 @@ u32 SceneStore::evaluateSceneControlProgramWithUndo(const SceneControlProgram& p
         }
     }
 
-    for (auto& mop : log.metaOps) {
-        hist.ops.push_back(std::move(mop));
+    if (!log.metaOps.empty()) {
+        std::vector<HistoryEntityMetaOp> coalesced;
+        std::unordered_map<std::string, size_t> keyToIdx;
+        coalesced.reserve(log.metaOps.size());
+        for (auto& mop : log.metaOps) {
+            std::string key = mop.entityGuid.toHex();
+            key.push_back(':');
+            key += std::to_string(static_cast<u32>(mop.field));
+            auto it = keyToIdx.find(key);
+            if (it == keyToIdx.end()) {
+                keyToIdx.emplace(std::move(key), coalesced.size());
+                coalesced.push_back(std::move(mop));
+            } else {
+                auto& dst = coalesced[it->second];
+                if (dst.payload.index() == mop.payload.index()) {
+                    std::visit([](auto& d, auto&& s) {
+                        using D = std::decay_t<decltype(d)>;
+                        using S = std::decay_t<decltype(s)>;
+                        if constexpr (std::is_same_v<D, S> && !std::is_same_v<D, std::monostate>) {
+                            d.after = std::move(s.after);
+                        }
+                    }, dst.payload, std::move(mop.payload));
+                } else {
+                    dst.payload = std::move(mop.payload);
+                }
+            }
+        }
+        for (auto& mop : coalesced) {
+            const bool isNoOp = std::visit([](const auto& p) -> bool {
+                using P = std::decay_t<decltype(p)>;
+                if constexpr (std::is_same_v<P, std::monostate>) {
+                    return true;
+                } else {
+                    using T = std::decay_t<decltype(p.before)>;
+                    if constexpr (requires (const T& a, const T& b) { { a == b } -> std::convertible_to<bool>; }) {
+                        return static_cast<bool>(p.before == p.after);
+                    } else if constexpr (std::is_trivially_copyable_v<T>) {
+                        return std::memcmp(&p.before, &p.after, sizeof(T)) == 0;
+                    } else {
+                        return false;
+                    }
+                }
+            }, mop.payload);
+            if (!isNoOp) hist.ops.push_back(std::move(mop));
+        }
     }
 
     if (!log.fields.empty()) {

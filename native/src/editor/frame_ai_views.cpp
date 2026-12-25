@@ -145,6 +145,37 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 const std::string lc = toLowerCopy(*c);
                 if (lc != "world" && lc != "object") return {false, "Invalid coordinates: " + *c};
             }
+            const auto* foc = CommandBus::getArg<std::string>(args, "focus");
+            const auto* fs  = CommandBus::getArg<bool>(args, "focusSelection");
+            const bool hasFocus = (foc && !foc->empty());
+            const bool wantFocusSel = (fs && *fs);
+            if (hasFocus && wantFocusSel) {
+                return {false, "focus and focusSelection cannot be combined", {}, "INVALID_ARGUMENT"};
+            }
+            EntityId focusTarget = EntityId::invalid();
+            if (hasFocus) {
+                if (auto g = Guid128::fromHex(*foc)) focusTarget = scene.findByGuid(*g);
+                if (!focusTarget.isValid()) {
+                    char* ep = nullptr;
+                    const unsigned long raw = std::strtoul(foc->c_str(), &ep, 10);
+                    if (ep && ep != foc->c_str() && *ep == '\0' && scene.isAlive(EntityId{static_cast<u32>(raw)})) {
+                        focusTarget = EntityId{static_cast<u32>(raw)};
+                    }
+                }
+                if (!focusTarget.isValid()) {
+                    for (u32 i = 0; i < scene.count(); ++i) {
+                        if (scene.names()[i] == *foc) { focusTarget = scene.entityIds()[i]; break; }
+                    }
+                }
+                if (!focusTarget.isValid()) {
+                    return {false, "Unknown focus target: " + *foc, {}, "NOT_FOUND"};
+                }
+            }
+            const u32 targetViewIdx = newIndex.value_or(state->activeViewIndex);
+            if ((hasFocus || wantFocusSel) && targetViewIdx == 0u &&
+                scene.isCameraNavigationOwnedByAnimation(scene.firstEnabledCamera())) {
+                return {false, "Camera navigation is owned by animation", {}, "INVALID_ARGUMENT"};
+            }
             // Sync live host viewport camera before applying non-camera changes so shading/mode/snap
             // updates never overwrite a host-orbited viewport camera (C-47 / U3H-08).
             if (state->viewport.getActive) {
@@ -244,23 +275,9 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                     cameraOrViewChanged = true;
                 }
             };
-            if (const auto* foc = CommandBus::getArg<std::string>(args, "focus"); foc && !foc->empty()) {
-                EntityId target = EntityId::invalid();
-                if (auto g = Guid128::fromHex(*foc)) target = scene.findByGuid(*g);
-                if (!target.isValid()) {
-                    char* ep = nullptr;
-                    const unsigned long raw = std::strtoul(foc->c_str(), &ep, 10);
-                    if (ep && ep != foc->c_str() && *ep == '\0' && scene.isAlive(EntityId{static_cast<u32>(raw)})) {
-                        target = EntityId{static_cast<u32>(raw)};
-                    }
-                }
-                if (!target.isValid()) {
-                    for (u32 i = 0; i < scene.count(); ++i) {
-                        if (scene.names()[i] == *foc) { target = scene.entityIds()[i]; break; }
-                    }
-                }
-                if (target.isValid()) frameEntities({target});
-            } else if (const auto* fs = CommandBus::getArg<bool>(args, "focusSelection"); fs && *fs) {
+            if (hasFocus) {
+                frameEntities({focusTarget});
+            } else if (wantFocusSel) {
                 frameEntities(scene.selectedEntities());
             }
             if (cameraOrViewChanged) {

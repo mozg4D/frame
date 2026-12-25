@@ -603,16 +603,26 @@ bool exportSceneToStlBytes(const SceneStore& scene,
         const size_t tc = m.indices.size() / 3;
         const bool flipWinding = (occ.world.determinant3x3() < 0.0);
 
-        auto toStlZUp = [&](const Vec3f& lp) -> Vec3f {
+        auto toStlZUp = [&](const Vec3f& lp, Vec3f& outP) -> bool {
             const Vec3d wp = occ.world.transformPoint({lp.x, lp.y, lp.z}) * sceneToMmScale;
+            if (!std::isfinite(wp.x) || !std::isfinite(wp.y) || !std::isfinite(wp.z)) return false;
+            const f32 x = static_cast<f32>(wp.x);
+            const f32 y = static_cast<f32>(-wp.z);
+            const f32 z = static_cast<f32>(wp.y);
+            if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) return false;
             // Inverse of STL Z-up -> Frame Y-up: (x, y, z)_frame -> (x, -z, y)_stl
-            return {static_cast<f32>(wp.x), static_cast<f32>(-wp.z), static_cast<f32>(wp.y)};
+            outP = {x, y, z};
+            return true;
         };
 
         for (size_t t = 0; t < tc; ++t) {
-            Vec3f p0 = toStlZUp(m.positions[m.indices[t * 3 + 0]]);
-            Vec3f p1 = toStlZUp(m.positions[m.indices[t * 3 + (flipWinding ? 2 : 1)]]);
-            Vec3f p2 = toStlZUp(m.positions[m.indices[t * 3 + (flipWinding ? 1 : 2)]]);
+            Vec3f p0{}, p1{}, p2{};
+            if (!toStlZUp(m.positions[m.indices[t * 3 + 0]], p0) ||
+                !toStlZUp(m.positions[m.indices[t * 3 + (flipWinding ? 2 : 1)]], p1) ||
+                !toStlZUp(m.positions[m.indices[t * 3 + (flipWinding ? 1 : 2)]], p2)) {
+                outBytes.clear();
+                return false;
+            }
             Vec3f fn = normalize(cross(p1 - p0, p2 - p0));
             const f32 rec[12] = {fn.x, fn.y, fn.z, p0.x, p0.y, p0.z, p1.x, p1.y, p1.z, p2.x, p2.y, p2.z};
             std::memcpy(dst, rec, 48);
@@ -1035,10 +1045,20 @@ bool exportSceneToObjText(const SceneStore& scene,
         ++cnt;
     }
 
+    auto sanitizeDirectiveToken = [](std::string_view raw) -> std::string {
+        std::string out;
+        out.reserve(raw.size());
+        for (char c : raw) {
+            const unsigned char uc = static_cast<unsigned char>(c);
+            out.push_back((uc < 0x20u || uc == 0x7Fu) ? '_' : c);
+        }
+        return out;
+    };
+
     std::ostringstream obj;
     obj << std::setprecision(std::numeric_limits<f64>::max_digits10);
     obj << "# Frame Native OBJ Export (mm)\n";
-    if (!mtlFileName.empty()) obj << "mtllib " << mtlFileName << "\n";
+    if (!mtlFileName.empty()) obj << "mtllib " << sanitizeDirectiveToken(mtlFileName) << "\n";
 
     if (outMtlText) {
         std::ostringstream mtl;
@@ -1059,7 +1079,7 @@ bool exportSceneToObjText(const SceneStore& scene,
                     const auto& asset = scene.textureAssets()[assetId];
                     const std::string path = asset.encodedBytes.empty() || mtlFileName.empty()
                         ? asset.path : objTextureName(asset, assetId, mtlFileName);
-                    if (!path.empty()) mtl << objMapKeys[slot] << ' ' << path << "\n";
+                    if (!path.empty()) mtl << objMapKeys[slot] << ' ' << sanitizeDirectiveToken(path) << "\n";
                 }
             }
             mtl << "\n";
@@ -1091,6 +1111,11 @@ bool exportSceneToObjText(const SceneStore& scene,
         obj << "o " << objName << "\n";
         for (size_t v = 0; v < vc; ++v) {
             const Vec3d wp = occ.world.transformPoint({m.positions[v].x, m.positions[v].y, m.positions[v].z}) * sceneToMmScale;
+            if (!std::isfinite(wp.x) || !std::isfinite(wp.y) || !std::isfinite(wp.z) ||
+                !std::isfinite(static_cast<f32>(wp.x)) || !std::isfinite(static_cast<f32>(wp.y)) ||
+                !std::isfinite(static_cast<f32>(wp.z))) {
+                return false;
+            }
             obj << "v " << wp.x << " " << wp.y << " " << wp.z << "\n";
         }
         if (hasUv) {

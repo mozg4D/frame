@@ -233,6 +233,11 @@ bool collectExportableGeometry(const SceneStore& scene,
         const bool flip = (occ.world.determinant3x3() < 0.0);
         for (const Vec3f& p : cm.positions) {
             const Vec3d wp = occ.world.transformPoint({p.x, p.y, p.z}) * sceneToMmScale;
+            if (!std::isfinite(wp.x) || !std::isfinite(wp.y) || !std::isfinite(wp.z) ||
+                !std::isfinite(static_cast<f32>(wp.x)) || !std::isfinite(static_cast<f32>(wp.y)) ||
+                !std::isfinite(static_cast<f32>(wp.z))) {
+                return false;
+            }
             using Scalar = decltype(Position{}.x);
             outPos.push_back({static_cast<Scalar>(wp.x), static_cast<Scalar>(wp.y), static_cast<Scalar>(wp.z)});
         }
@@ -907,6 +912,11 @@ bool exportSceneTo3mfBytes(const SceneStore& scene, std::span<const CanonicalMes
         po.pos.reserve(cm.positions.size());
         for (const Vec3f& p : cm.positions) {
             const Vec3d wp = occ.world.transformPoint({p.x, p.y, p.z}) * sceneToMmScale;
+            if (!std::isfinite(wp.x) || !std::isfinite(wp.y) || !std::isfinite(wp.z) ||
+                !std::isfinite(static_cast<f32>(wp.x)) || !std::isfinite(static_cast<f32>(wp.y)) ||
+                !std::isfinite(static_cast<f32>(wp.z))) {
+                return false;
+            }
             po.pos.push_back({static_cast<f32>(wp.x), static_cast<f32>(wp.y), static_cast<f32>(wp.z)});
         }
         po.idx.reserve(cm.indices.size());

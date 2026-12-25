@@ -1213,11 +1213,21 @@ std::string executeFrameAiJson(std::string_view requestJson, CommandBus& bus, Sc
             rolledBack = scene.rollbackAtomicBatch();
             scene.evaluateHierarchy(batchJobs);
         }
-        if (local) local->completed = true;
         const auto receipt = bus.service.receipt(ticket, rolledBack);
         const bool allOk = receipt.ok();
         const auto completedCount = receipt.completed;
         const auto failedIndex = receipt.failedIndex;
+        if (local) {
+            local->completed = allOk;
+            if (!allOk) {
+                if (failedIndex >= 0 && static_cast<size_t>(failedIndex) < prevResults.size() &&
+                    prevResults[static_cast<size_t>(failedIndex)].code) {
+                    local->errorCode = prevResults[static_cast<size_t>(failedIndex)].code;
+                } else {
+                    local->errorCode = "BATCH_FAILED";
+                }
+            }
+        }
         oss << "],\"ok\":" << (allOk ? "true" : "false")
             << ",\"completed\":" << completedCount;
         if (atomic) {

@@ -219,7 +219,7 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
          {{"frame", ArgType::Int, true}, {"fromFrame", ArgType::Int, false}, {"includeObjects", ArgType::Bool, false}}},
         [&scene, meshes](const CommandArgs& args) -> CommandResult {
             const i64 fInt = *CommandBus::getArg<i64>(args, "frame");
-            if (fInt < 0) return {false, "frame must be >= 0"};
+            if (fInt < 0 || fInt > 10000000) return {false, "frame must be in [0, 10000000]", {}, "INVALID_ARGUMENT"};
             auto& tl = scene.animation().timeline();
             if (const auto* fromF = CommandBus::getArg<i64>(args, "fromFrame")) {
                 if (tl.playing || std::llround(tl.currentFrame) != *fromF) {
