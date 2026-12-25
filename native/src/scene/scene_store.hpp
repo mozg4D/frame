@@ -1322,7 +1322,10 @@ private:
     bool transferHistory(bool isUndo);
     bool replayHistory(HistoryEntry& entry, editor::ReplayOrder replay);
     bool applyHistoryOp(HistoryOp& op, bool isUndo, bool unchanged);
-    void enforceHistoryBudget();
+    void enforceHistoryBudget(const HistoryEntry* protectedTail = nullptr);
+    void eraseMaterialAtAndRemap(u32 removeIdx);
+    void insertMaterialAtAndRemap(u32 insertIdx, MaterialRecord mat);
+    bool isMaterialReferencedLive(u32 matIdx) const;
     void prepareHistoryTextureLeases(HistoryEntry& entry) const;
     void adjustHistoryTextureLeases(const HistoryEntry& entry, bool retain);
     void refreshHistoryTextureBytes();
@@ -1559,7 +1562,8 @@ private:
     u64 historyReplayRevision_   = 0;
     std::string lastHistoryReplayAction_;
     bool historyReplay_ = false;
-    static constexpr u64 kMaxHistoryBytes = 256ull * 1024ull * 1024ull;
+    static constexpr u64    kMaxHistoryBytes = 256ull * 1024ull * 1024ull;
+    static constexpr size_t kMaxHistorySteps = 500u;
 };
 
 } // namespace frame
