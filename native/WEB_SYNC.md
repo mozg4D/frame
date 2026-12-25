@@ -2,6 +2,54 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3h Point projection and handler consolidation
+
+[Measured pair](https://github.com/mozg4D/frame/tree/147eb43bd66c5acac0913ac622e5b0f7adf965f7) · [Test parse fix](https://github.com/mozg4D/frame/tree/79e9d93deb5077777a0221a30c1ea80577e349b8) · [Evidence](evidence/U3h.json) · [Point projection contract](../tests/document-hierarchy.mjs) · [Previous 40 captured projections](evidence/U3g.json#nextCase)
+
+Desktop `view.project` previously had two registrations (`native/src/editor/frame_ai_views.cpp` shadowed by `native/src/app_frame/main.cpp`), both converting millimetre points to metres before multiplying by the world transform and back by `1000` for the JSON response (corrupting 13 of 20 EXE points, e.g., `36 -> 36.00000000000001` and `2⁵⁴ − 2 -> 2⁵⁴ − 4`). In addition, `ViewportCamera::projectWorldToScreen` used Float32 basis/FOV and clipped orthographic depths past 1–3 km, `World - Eye` in metres lost `0.1433 px` at `2⁵⁰` mm, `ViewportCamera::extractFrustumPlanes` emitted `{0, 1, 0, 1e9}` for the Infinite Reverse-Z far plane, CPU bridge `view.set({camera})` dropped the three orthographic views' centers/half-heights, and PWA `view.project` returned inverted negative-depth screen points behind the eye and lost `authoredPerspective` on floating-origin rebase.
+
+### Single Float64 millimetre projection core and handler
+
+[`frame::projectPointMm`](src/core/pure_math.cpp) transforms optional packed 12-double local-to-world frames and subtracts `worldMm − eyeOrOriginMm` directly in Float64 millimetres across Perspective and all three Orthographic views, rejecting at-eye/behind-eye perspective points with a scale-aware eye-plane guard (`max(1e−9, 64ε·|rel|)`) while leaving `+0.005` mm in front visible and keeping orthographic points unclipped when `clipOrthoDepth=false`.
+
+- **Desktop:** Removed the shadowed `view.project` registration in [`main.cpp`](src/app_frame/main.cpp) (`shadowed: 32 -> 31`). The sole handler in [`frame_ai_views.cpp`](src/editor/frame_ai_views.cpp) validates finite `point` and alive `id`, reuses the host `JobSystem` when transforms are dirty (no per-call thread spawn), reads `scene.worldFrames()[slot].packedMm()`, and calls [`ViewportCamera::projectWorldMmToScreen`](src/scene/viewport_camera.cpp). `ViewportCamera` now keeps Float64 `fovYRad_`, exact millimetre orthographic parameters (`applyHashOrthoView`), and `{0, 0, 0, 1}` for the Infinite Reverse-Z far plane. Desktop `activeViewportForApi` unifies active pane/Quad View/detached window state across `hostViewport.getActive` and `diagnostics.pixels`; CPU bridge `FrameAiSessionState` retains all four `viewCams[4]`.
+- **Browser:** `view.project` routes through `FrameWasmCore.projectPoint` -> `frame_wasm_project_point_v1` -> `frame::projectPointMm`, passing exact `authoredPerspective` eye in Perspective and canonical orthographic axes in Top/Right/Front, returning `{ point, screen, visible }` (`screen: null, visible: false` at/behind eye; keeping page-CSS `rect.left/top` offsets for Playwright/UI callers while Desktop returns viewport-local `[0..vw, 0..vh]` matching `viewport: [vw, vh]`). `rebaseFloatingOrigin` now preserves `authoredPerspective` relative to the new sector center.
+
+### Verification
+
+The measured build (`147eb43bd66c5acac0913ac622e5b0f7adf965f7`, version `2026 25 dec 06:45`, core `0dcbc25a2bf493ade7234d55668254beadf6325918f70a45d6e8b547c0788733`; follow-up test commit `79e9d93deb5077777a0221a30c1ea80577e349b8` parsing exact Float64 coordinates in `QaParityAndRegressions` with zero binary delta) passed all seven native CPU suites (3,613 assertions incl. `QaParityAndRegressions` 69/69), syntax (16 checks), WASM contract matrix (226 checks incl. `frame_wasm_project_point_v1` pointer/alignment/OOB/NaN bounds), `wasm-web-accel.mjs`, `web-sync-contract.mjs`, HASH CPU/browser and bidirectional cross-save, standalone editor/Player checks, 12/12 inventory unit tests (`shared: 51`, `shadowed: 31`, `sameCode: true`, `sameWasm: true`, `problems: []`), and isolated release and traced Hub runs (`pointProjection: 40`, `targetOrigin: 35`, `cameraHorizon: 25`, `targetDeletion: 42` per host; private traces `projectCalls: {pwa: 55, native: 55}`). Re-capturing `u3h-project.mjs current` reduced drifted points from **13/20 EXE to 0/40**. An independent 100-digit Decimal oracle (`run_u3h_b5.py`, 43 cases covering Stage 1 exact mm, all 4 views, eye boundaries `0.005/0/−10` mm, ortho `±3001` km, `2⁵⁰` mm floating origin, 1000 km Float64 basis, and B-17 far plane) passed with `max_4view_rel_err = 3.152 × 10⁻¹⁶`, `max_2p50_err = 1.137 × 10⁻¹³ px` (down from `0.1433 px`), `max_1000km_err = 1.608 × 10⁻¹³ px`, and `far_plane = [0, 0, 0, 1]`. Hardware checks ran on RTX 2080 Ti at DPR 1 with DX12 and WebGPU; physical Windows input, interactive WebView2, DPR 2, full suites and broad manual acceptance remain skipped.
+
+### Projection and control timings
+
+Pooled elapsed milliseconds (`tests/document-timings.mjs --project` and `--origin`, 80 warm samples per host across both build orders):
+
+| Host | Call | f0c7990 median | U3g median | U3h median | U3g p95 | U3h p95 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Browser | World point (`project`) | 0.7455 | 0.6536 | 0.6911 | 0.8856 | 0.9725 |
+| Browser | Distant local (`distant`) | 0.7601 | 0.6576 | 0.6661 | 0.8639 | 0.8872 |
+| Browser | Sheared local (`sheared`) | 0.7453 | 0.6666 | 0.6956 | 0.7804 | 0.9339 |
+| EXE | World point (`project`) | 0.0649 | 0.0500 | 0.0536 | 0.0736 | 0.0950 |
+| EXE | Distant local (`distant`) | 0.0637 | 0.0499 | 0.0528 | 0.0722 | 0.0841 |
+| EXE | Sheared local (`sheared`) | 0.0639 | 0.0509 | 0.0572 | 0.0661 | 0.0809 |
+| Browser | Aim distant Target (`origin`) | 15.949 | 15.827 | 14.878 | 20.014 | 19.994 |
+| Browser | Undo `origin` | 9.764 | 10.478 | 10.611 | 14.381 | 14.504 |
+| Browser | Redo `origin` | 10.447 | 10.749 | 11.131 | 19.773 | 20.273 |
+| EXE | Aim distant Target (`origin`) | 0.0861 | 0.1085 | 0.1145 | 0.1769 | 0.1683 |
+| EXE | Undo `origin` | 0.2321 | 0.2073 | 0.2228 | 0.3474 | 0.3792 |
+| EXE | Redo `origin` | 0.2266 | 0.2075 | 0.2286 | 0.3058 | 0.3716 |
+
+`project` raised 7 small review signals retained in [`U3h.json`](evidence/U3h.json): adding the shared WASM crossing and Float64 full-precision formatting shifted medians by `+0.01–0.04 ms` on Browser (`0.654 -> 0.691 ms`, still faster than `f0c7990`'s `0.745 ms`) and `+0.003–0.006 ms` on EXE (`0.050 -> 0.054 ms`, still faster than `f0c7990`'s `0.065 ms`; `std::ostringstream` with 17-digit `max_digits10` replaced `snprintf` `%.6f`). `origin` raised 2 small review signals (`web.undo.median` `+0.11 ms` while `web.origin.median` improved `15.83 -> 14.88 ms`; `desktop.origin.median` `0.1139 -> 0.1141 ms` while `desktop.origin.p95` improved `0.1769 -> 0.1683 ms`).
+
+| Artifact | Change from U3g in bytes | Change in gzip 9 |
+| --- | ---: | ---: |
+| Hosted HTML | +3,567 | +1,026 |
+| Service worker | 0 | +1 |
+| WASM | +2,600 | +1,139 |
+| EXE | +10,463 | +3,850 |
+| Standalone editor | +2,888 | +2,831 |
+
+WASM exports increased by `+1` (`236 -> 237`, adding `frame_wasm_project_point_v1`; Brotli-11 shrank `−112` bytes). Desktop `.text` grew by 8,704 bytes, `.data` shrank by 512 bytes, `.pdata` grew by 512 bytes, and the overlay grew by 1,759 bytes.
+
 ## U3g Fixed pivots under rotation
 
 [Measured pair](https://github.com/mozg4D/frame/tree/bef3cdb21079c03de447c4791efc1a3ee4629bde) · [Test tolerance fix](https://github.com/mozg4D/frame/tree/fe363c527551cf3ef01a92cd5ebbb6fb0eeb07bb) · [Evidence](evidence/U3g.json) · [Fixed-pivot contract](../tests/document-hierarchy.mjs) · [Previous 70 captured origins](evidence/U3f.json#nextCase)
