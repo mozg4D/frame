@@ -30,7 +30,14 @@ void ViewportCamera::setViewKind(ViewKind kind) {
     recomputePose();
 }
 
+namespace {
+bool finiteVec3(Vec3d v) {
+    return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+}
+} // namespace
+
 void ViewportCamera::setTargetAndAngles(Vec3d target, f64 yawRad, f64 pitchRad, f64 distance) {
+    if (!finiteVec3(target) || !std::isfinite(yawRad) || !std::isfinite(pitchRad) || !std::isfinite(distance)) return;
     target_          = target;
     yaw_             = yawRad;
     pitch_           = pitchRad;
@@ -41,6 +48,7 @@ void ViewportCamera::setTargetAndAngles(Vec3d target, f64 yawRad, f64 pitchRad, 
 }
 
 void ViewportCamera::setOrthoCenterAndHalfHeight(Vec3d target, f64 halfHeight) {
+    if (!finiteVec3(target) || !std::isfinite(halfHeight)) return;
     target_          = target;
     orthoHalfHeight_ = std::clamp(halfHeight, 1e-4, 5e5);
     distance_        = std::clamp(orthoHalfHeight_ / std::tan(fovYRad_ * 0.5), 1e-4, 1e6);
@@ -49,6 +57,7 @@ void ViewportCamera::setOrthoCenterAndHalfHeight(Vec3d target, f64 halfHeight) {
 }
 
 void ViewportCamera::setOrthoCenterAndHalfHeightMm(Vec3d targetMm, f64 halfHeightMm) {
+    if (!finiteVec3(targetMm) || !std::isfinite(halfHeightMm)) return;
     setOrthoCenterAndHalfHeight(targetMm * 0.001, halfHeightMm * 0.001);
     orthoTargetMm_     = targetMm;
     orthoHalfHeightMm_ = std::max(halfHeightMm, 1e-9);
@@ -85,6 +94,7 @@ Vec3d ViewportCamera::projectionOriginMm() const {
 
 void ViewportCamera::orbit(f64 deltaYawRad, f64 deltaPitchRad) {
     if (isOrtho()) return; // Orthographic views keep fixed canonical axes
+    if (!std::isfinite(deltaYawRad) || !std::isfinite(deltaPitchRad)) return;
     yaw_ += deltaYawRad;
     pitch_ += deltaPitchRad;
     recomputePose();
@@ -153,8 +163,13 @@ OrbitDragAnchor ViewportCamera::beginOrbitDrag(Vec3d pivotWorld, bool rememberSu
 
 void ViewportCamera::updateOrbitDrag(const OrbitDragAnchor& anchor, f64 totalDeltaYawRad, f64 totalDeltaPitchRad) {
     if (isOrtho()) return;
+    if (!std::isfinite(totalDeltaYawRad) || !std::isfinite(totalDeltaPitchRad)) return;
     if (!anchor.valid) {
         orbit(totalDeltaYawRad, totalDeltaPitchRad);
+        return;
+    }
+    if (!finiteVec3(anchor.pivotWorld) || !std::isfinite(anchor.startYaw) || !std::isfinite(anchor.startPitch) ||
+        !std::isfinite(anchor.localX) || !std::isfinite(anchor.localY) || !std::isfinite(anchor.localZ)) {
         return;
     }
 
@@ -173,12 +188,13 @@ void ViewportCamera::updateOrbitDrag(const OrbitDragAnchor& anchor, f64 totalDel
 }
 
 void ViewportCamera::pan(f64 deltaRightPx, f64 deltaUpPx, f32 viewportHeightPx, f64 overrideDepth) {
+    if (!std::isfinite(deltaRightPx) || !std::isfinite(deltaUpPx) || !std::isfinite(viewportHeightPx)) return;
     const f64 h = std::max(static_cast<f64>(viewportHeightPx), 1.0);
     f64 worldPerPx = 0.0;
     if (isOrtho()) {
         worldPerPx = (2.0 * orthoHalfHeight_) / h;
     } else {
-        const f64 depth = (overrideDepth > 1e-4) ? overrideDepth : distance_;
+        const f64 depth = (std::isfinite(overrideDepth) && overrideDepth > 1e-4) ? overrideDepth : distance_;
         worldPerPx = (2.0 * depth * std::tan(static_cast<f64>(fovYRad_) * 0.5)) / h;
     }
     const Vec3d r{right_.x, right_.y, right_.z};
@@ -188,7 +204,9 @@ void ViewportCamera::pan(f64 deltaRightPx, f64 deltaUpPx, f32 viewportHeightPx, 
 }
 
 void ViewportCamera::zoom(f64 wheelSteps) {
+    if (!std::isfinite(wheelSteps)) return;
     const f64 factor = std::pow(0.87, wheelSteps);
+    if (!std::isfinite(factor) || !(factor > 0.0)) return;
     if (isOrtho()) {
         orthoHalfHeight_ = std::clamp(orthoHalfHeight_ * factor, 1e-4, 5e5);
         distance_ = std::clamp(orthoHalfHeight_ / std::tan(static_cast<f64>(fovYRad_) * 0.5), 1e-4, 1e6);
@@ -206,11 +224,14 @@ void ViewportCamera::zoomAtCursor(f64 wheelSteps,
                                   u32 viewH,
                                   const Vec3d* anchorWorld,
                                   bool rememberAnchorSurface) {
+    if (!std::isfinite(wheelSteps) || !std::isfinite(px) || !std::isfinite(py)) return;
     if (viewW == 0 || viewH == 0) {
         zoom(wheelSteps);
         return;
     }
     const f64 factor = std::pow(0.87, wheelSteps);
+    if (!std::isfinite(factor) || !(factor > 0.0)) return;
+    const Vec3d* safeAnchor = (anchorWorld && finiteVec3(*anchorWorld)) ? anchorWorld : nullptr;
     const f64 w = static_cast<f64>(viewW);
     const f64 h = static_cast<f64>(viewH);
     const f64 ndcX = (static_cast<f64>(px) / w) * 2.0 - 1.0;
@@ -236,7 +257,7 @@ void ViewportCamera::zoomAtCursor(f64 wheelSteps,
     // Perspective cursor-anchored zoom:
     // Prefer exact visible mesh/spline hit -> else camera-normal plane through remembered surface -> else finite XZ guide.
     bool fromSurface = false;
-    const Vec3d anchor = resolveNavigationAnchor(px, py, viewW, viewH, anchorWorld, true, &fromSurface);
+    const Vec3d anchor = resolveNavigationAnchor(px, py, viewW, viewH, safeAnchor, true, &fromSurface);
     if (fromSurface && rememberAnchorSurface) {
         rememberSurfacePoint(anchor);
     }
@@ -272,6 +293,7 @@ void ViewportCamera::zoomAtCursor(f64 wheelSteps,
 }
 
 void ViewportCamera::frameBounds(Vec3d center, f64 radius) {
+    if (!finiteVec3(center) || !std::isfinite(radius)) return;
     target_ = center;
     const f64 r = std::max(radius, 1e-4);
     distance_ = std::max(r / std::sin(static_cast<f64>(fovYRad_) * 0.45), 2e-4);

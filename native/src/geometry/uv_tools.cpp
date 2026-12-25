@@ -74,9 +74,54 @@ bool tryPackIslands(std::vector<Island2D>& islands, const std::vector<size_t>& s
     return true;
 }
 
+bool packIslandLayout(std::vector<Island2D>& islands,
+                      const std::vector<size_t>& order,
+                      f32 requestedMargin,
+                      f32& outScale) {
+    if (islands.empty() || !std::isfinite(requestedMargin)) return false;
+    f32 totalBoxArea = 0.0f;
+    f32 maxDim = 1e-5f;
+    for (const auto& isl : islands) {
+        if (!std::isfinite(isl.width) || !std::isfinite(isl.height)) return false;
+        totalBoxArea += isl.width * isl.height;
+        maxDim = std::max({maxDim, isl.width, isl.height});
+    }
+    f32 effMargin = std::clamp(requestedMargin, 0.001f, 0.05f);
+    if (islands.size() > 1u) {
+        const f32 gridN = std::ceil(std::sqrt(static_cast<f32>(islands.size())));
+        effMargin = std::min(effMargin, 0.25f / (gridN + 1.0f));
+    }
+    f32 hi = std::min(1.0f / std::max(std::sqrt(std::max(totalBoxArea, 1e-8f)), 1e-4f),
+                      (1.0f - 2.0f * effMargin) / maxDim);
+    if (!std::isfinite(hi) || !(hi > 0.0f)) return false;
+    f32 lo = hi * 0.01f;
+    while (!tryPackIslands(islands, order, lo, effMargin) && lo > 1e-8f) lo *= 0.5f;
+    while (!tryPackIslands(islands, order, lo, effMargin) && effMargin > 1e-6f) {
+        effMargin *= 0.5f;
+        hi = std::min(1.0f / std::max(std::sqrt(std::max(totalBoxArea, 1e-8f)), 1e-4f),
+                      (1.0f - 2.0f * effMargin) / maxDim);
+        lo = hi * 0.01f;
+        while (!tryPackIslands(islands, order, lo, effMargin) && lo > 1e-8f) lo *= 0.5f;
+    }
+    if (!tryPackIslands(islands, order, lo, effMargin)) {
+        effMargin = 0.0f;
+        while (!tryPackIslands(islands, order, lo, effMargin) && lo > 1e-9f) lo *= 0.5f;
+        if (!tryPackIslands(islands, order, lo, effMargin)) return false;
+    }
+    for (int iter = 0; iter < 18; ++iter) {
+        const f32 mid = 0.5f * (lo + hi);
+        if (tryPackIslands(islands, order, mid, effMargin)) lo = mid;
+        else                                                hi = mid;
+    }
+    if (!tryPackIslands(islands, order, lo, effMargin)) return false;
+    outScale = lo;
+    return true;
+}
+
 } // namespace
 
 bool projectUvBox(CanonicalMesh& mesh, f32 cubeSize) {
+    if (!std::isfinite(cubeSize)) return false;
     const size_t tc = mesh.indices.size() / 3;
     if (tc == 0) return false;
     const f32 invSize = 1.0f / std::max(cubeSize, 1e-5f);
@@ -209,6 +254,7 @@ bool projectUvSpherical(CanonicalMesh& mesh, u8 axis) {
 }
 
 bool unwrapUvSmart(CanonicalMesh& mesh, const UvUnwrapParams& params) {
+    if (!std::isfinite(params.angleLimitDeg) || !std::isfinite(params.islandMargin)) return false;
     const size_t tc = mesh.indices.size() / 3;
     if (tc == 0) return false;
 
@@ -329,24 +375,8 @@ bool unwrapUvSmart(CanonicalMesh& mesh, const UvUnwrapParams& params) {
         return islands[a].height > islands[b].height;
     });
 
-    f32 totalBoxArea = 0.0f;
-    f32 maxDim = 1e-5f;
-    for (const auto& isl : islands) {
-        totalBoxArea += isl.width * isl.height;
-        maxDim = std::max({maxDim, isl.width, isl.height});
-    }
-
-    const f32 margin = std::clamp(params.islandMargin, 0.001f, 0.05f);
-    f32 hi = std::min(1.0f / std::max(std::sqrt(std::max(totalBoxArea, 1e-8f)), 1e-4f), (1.0f - 2.0f * margin) / maxDim);
-    f32 lo = hi * 0.01f;
-    while (!tryPackIslands(islands, order, lo, margin) && lo > 1e-6f) lo *= 0.5f;
-
-    for (int iter = 0; iter < 18; ++iter) {
-        const f32 mid = 0.5f * (lo + hi);
-        if (tryPackIslands(islands, order, mid, margin)) lo = mid;
-        else                                             hi = mid;
-    }
-    tryPackIslands(islands, order, lo, margin);
+    f32 lo = 0.0f;
+    if (!packIslandLayout(islands, order, params.islandMargin, lo)) return false;
 
     // 3. Emit final packed per-corner UVs strictly inside [0, 1]^2
     std::vector<Vec2f> cornerUvs(tc * 3, {0.0f, 0.0f});
@@ -610,6 +640,11 @@ bool transformUvSelection(CanonicalMesh& mesh,
                           std::span<const u32> vertIndices,
                           const UvTransformParams& params) {
     if (mesh.uvs.size() != mesh.positions.size()) return false;
+    if (!std::isfinite(params.offset.x) || !std::isfinite(params.offset.y) ||
+        !std::isfinite(params.scale.x)  || !std::isfinite(params.scale.y)  ||
+        !std::isfinite(params.rotationDeg)) {
+        return false;
+    }
     if (vertIndices.empty()) return transformUv(mesh, params);
 
     Vec2f mn{+1e30f, +1e30f}, mx{-1e30f, -1e30f};
@@ -617,29 +652,44 @@ bool transformUvSelection(CanonicalMesh& mesh,
     for (u32 vi : vertIndices) {
         if (vi >= mesh.uvs.size()) continue;
         const Vec2f uv = mesh.uvs[vi];
+        if (!std::isfinite(uv.x) || !std::isfinite(uv.y)) return false;
         mn.x = std::min(mn.x, uv.x); mn.y = std::min(mn.y, uv.y);
         mx.x = std::max(mx.x, uv.x); mx.y = std::max(mx.y, uv.y);
         ++validCount;
     }
     if (validCount == 0) return false;
-    const Vec2f pivot = (mn + mx) * 0.5f;
+    const f64 pivotX = 0.5 * (static_cast<f64>(mn.x) + static_cast<f64>(mx.x));
+    const f64 pivotY = 0.5 * (static_cast<f64>(mn.y) + static_cast<f64>(mx.y));
 
-    const f32 rad = params.rotationDeg * (kPiF / 180.0f);
-    const f32 cs = std::cos(rad), sn = std::sin(rad);
+    const f64 rad = static_cast<f64>(params.rotationDeg) * (kPiD / 180.0);
+    const f64 cs = std::cos(rad), sn = std::sin(rad);
+    if (!std::isfinite(cs) || !std::isfinite(sn)) return false;
+
+    std::vector<std::pair<u32, Vec2f>> staged;
+    staged.reserve(validCount);
     for (u32 vi : vertIndices) {
         if (vi >= mesh.uvs.size()) continue;
-        Vec2f p = mesh.uvs[vi] - pivot;
-        if (params.flipU) p.x = -p.x;
-        if (params.flipV) p.y = -p.y;
-        p = {p.x * cs - p.y * sn, p.x * sn + p.y * cs};
-        mesh.uvs[vi] = {p.x * params.scale.x + pivot.x + params.offset.x,
-                        p.y * params.scale.y + pivot.y + params.offset.y};
+        f64 px = static_cast<f64>(mesh.uvs[vi].x) - pivotX;
+        f64 py = static_cast<f64>(mesh.uvs[vi].y) - pivotY;
+        if (params.flipU) px = -px;
+        if (params.flipV) py = -py;
+        const f64 rx = px * cs - py * sn;
+        const f64 ry = px * sn + py * cs;
+        const f32 nx = static_cast<f32>(rx * static_cast<f64>(params.scale.x) + pivotX + static_cast<f64>(params.offset.x));
+        const f32 ny = static_cast<f32>(ry * static_cast<f64>(params.scale.y) + pivotY + static_cast<f64>(params.offset.y));
+        if (!std::isfinite(nx) || !std::isfinite(ny)) return false;
+        staged.push_back({vi, {nx, ny}});
     }
+    for (const auto& [vi, uv] : staged) mesh.uvs[vi] = uv;
     mesh.hasAuthoredUv = true;
     return true;
 }
 
 bool packUvIslands(CanonicalMesh& mesh, f32 margin) {
+    if (!std::isfinite(margin)) return false;
+    for (const Vec2f& uv : mesh.uvs) {
+        if (!std::isfinite(uv.x) || !std::isfinite(uv.y)) return false;
+    }
     auto infoList = computeUvIslands(mesh);
     if (infoList.empty()) return false;
 
@@ -659,22 +709,8 @@ bool packUvIslands(CanonicalMesh& mesh, f32 margin) {
         return islands[a].height > islands[b].height;
     });
 
-    f32 totalBoxArea = 0.0f;
-    f32 maxDim = 1e-5f;
-    for (const auto& isl : islands) {
-        totalBoxArea += isl.width * isl.height;
-        maxDim = std::max({maxDim, isl.width, isl.height});
-    }
-    const f32 m = std::clamp(margin, 0.001f, 0.05f);
-    f32 hi = std::min(1.0f / std::max(std::sqrt(std::max(totalBoxArea, 1e-8f)), 1e-4f), (1.0f - 2.0f * m) / maxDim);
-    f32 lo = hi * 0.01f;
-    while (!tryPackIslands(islands, order, lo, m) && lo > 1e-6f) lo *= 0.5f;
-    for (int iter = 0; iter < 18; ++iter) {
-        const f32 mid = 0.5f * (lo + hi);
-        if (tryPackIslands(islands, order, mid, m)) lo = mid;
-        else                                        hi = mid;
-    }
-    tryPackIslands(islands, order, lo, m);
+    f32 lo = 0.0f;
+    if (!packIslandLayout(islands, order, margin, lo)) return false;
 
     // If two separate edge-disconnected islands share a vertex index at a kissing corner, split it before packing
     std::vector<u8> claimed(mesh.positions.size(), 0u);
@@ -715,38 +751,40 @@ bool packUvIslands(CanonicalMesh& mesh, f32 margin) {
 
 bool applyCubicBoxProjection(CanonicalMesh& mesh, const Mat4d& localBoxMatrix) {
     if (mesh.positions.empty() || mesh.indices.size() < 3) return false;
-    mesh.uvProjectionMatrix    = localBoxMatrix;
-    mesh.hasCustomUvProjection = true;
-    const Mat4d invProj        = Mat4d::inverseAffine(localBoxMatrix);
+    for (f64 v : localBoxMatrix.m) {
+        if (!std::isfinite(v)) return false;
+    }
+    const Mat4d invProj = Mat4d::inverseAffine(localBoxMatrix);
+    for (f64 v : invProj.m) {
+        if (!std::isfinite(v)) return false;
+    }
 
     const size_t nv = mesh.positions.size();
-    mesh.uvs.assign(nv, Vec2f{0.0f, 0.0f});
-    std::vector<u8> written(nv, 0u);
     const size_t triCount = mesh.indices.size() / 3;
+    std::vector<Vec2f> cornerUvs(triCount * 3u, Vec2f{0.0f, 0.0f});
     for (size_t t = 0; t < triCount; ++t) {
         const u32 i0 = mesh.indices[t * 3 + 0];
         const u32 i1 = mesh.indices[t * 3 + 1];
         const u32 i2 = mesh.indices[t * 3 + 2];
-        if (i0 >= nv || i1 >= nv || i2 >= nv) continue;
+        if (i0 >= nv || i1 >= nv || i2 >= nv) return false;
         const Vec3d p0 = invProj.transformPoint({mesh.positions[i0].x, mesh.positions[i0].y, mesh.positions[i0].z});
         const Vec3d p1 = invProj.transformPoint({mesh.positions[i1].x, mesh.positions[i1].y, mesh.positions[i1].z});
         const Vec3d p2 = invProj.transformPoint({mesh.positions[i2].x, mesh.positions[i2].y, mesh.positions[i2].z});
         const Vec3d fn = cross(p1 - p0, p2 - p0);
         const f64 ax = std::abs(fn.x), ay = std::abs(fn.y), az = std::abs(fn.z);
         const Vec3d pts[3] = {p0, p1, p2};
-        const u32   ids[3] = {i0, i1, i2};
         for (int c = 0; c < 3; ++c) {
             Vec2f uv{};
             if (ax >= ay && ax >= az)      uv = {static_cast<f32>(pts[c].z + 0.5), static_cast<f32>(pts[c].y + 0.5)};
             else if (ay >= ax && ay >= az) uv = {static_cast<f32>(pts[c].x + 0.5), static_cast<f32>(pts[c].z + 0.5)};
             else                           uv = {static_cast<f32>(pts[c].x + 0.5), static_cast<f32>(pts[c].y + 0.5)};
-            if (!written[ids[c]]) {
-                mesh.uvs[ids[c]] = uv;
-                written[ids[c]]  = 1u;
-            }
+            if (!std::isfinite(uv.x) || !std::isfinite(uv.y)) return false;
+            cornerUvs[t * 3u + static_cast<size_t>(c)] = uv;
         }
     }
-    mesh.hasAuthoredUv = true;
+    mesh.uvProjectionMatrix    = localBoxMatrix;
+    mesh.hasCustomUvProjection = true;
+    finalizeCornerUvs(mesh, cornerUvs);
     return true;
 }
 

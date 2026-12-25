@@ -530,27 +530,21 @@ void buildComponentOverlay(const SceneStore& scene,
 
 // Fast screen-space pick on visible Spline / ParamSpline / SplinePatch cages for navigation anchors
 // (O(1) early-out when scene has no CAD/spline generators — zero overhead on 500k polygon scenes!)
-// Walks up through Group containers to detect whether a Spline/ParamSpline is consumed
-// by an enabled CAD generator (SplinePatch/Extrude/Lathe/Sweep).
+// Detects whether a Spline/ParamSpline is a direct child consumed by an enabled CAD generator
+// (SplinePatch/Extrude/Lathe/Sweep) that currently has a built mesh.
 bool isConsumedGeneratorChildSpline(const SceneStore& scene, u32 slot, bool allowWhenGeneratorSelected) {
     const auto& kinds   = scene.kinds();
     const auto& flags   = scene.flags();
     const auto& parents = scene.parentSlots();
-    for (u32 p = parents[slot]; p != kInvalidU32;) {
-        const EntityKind pk = kinds[p];
-        if (pk == EntityKind::SplinePatch || pk == EntityKind::Extrude ||
-            pk == EntityKind::Lathe || pk == EntityKind::Sweep) {
-            if ((flags[p] & kEntityEnabled) != 0u && scene.meshIndices()[p] != kInvalidU32) {
-                if (allowWhenGeneratorSelected && (flags[p] & kEntitySelected) != 0u) return false;
-                return true;
-            }
-            return false;
+    const u32 p = parents[slot];
+    if (p == kInvalidU32) return false;
+    const EntityKind pk = kinds[p];
+    if (pk == EntityKind::SplinePatch || pk == EntityKind::Extrude ||
+        pk == EntityKind::Lathe || pk == EntityKind::Sweep) {
+        if ((flags[p] & kEntityEnabled) != 0u && scene.meshIndices()[p] != kInvalidU32) {
+            if (allowWhenGeneratorSelected && (flags[p] & kEntitySelected) != 0u) return false;
+            return true;
         }
-        if (pk == EntityKind::Group) {
-            p = parents[p];
-            continue;
-        }
-        break;
     }
     return false;
 }
