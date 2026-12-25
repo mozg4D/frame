@@ -1748,6 +1748,14 @@ bool SceneStore::deleteEntitiesWithUndo(std::span<const EntityId> ids, bool dele
                     }
                 }
             }
+            if (auto pit = plantMatBindings_.find(id.raw); pit != plantMatBindings_.end()) {
+                if (pit->second.barkMatId < origMatCount && !(hasDefaultMat && pit->second.barkMatId == 0u)) {
+                    candidatePruneMats[pit->second.barkMatId] = 1u;
+                }
+                if (pit->second.foliageMatId < origMatCount && !(hasDefaultMat && pit->second.foliageMatId == 0u)) {
+                    candidatePruneMats[pit->second.foliageMatId] = 1u;
+                }
+            }
             if (canonicalMeshesMut_ && meshIndices_[slot] < canonicalMeshesMut_->size()) {
                 for (u32 pm : (*canonicalMeshesMut_)[meshIndices_[slot]].materialPalette) {
                     if (pm < origMatCount && !(hasDefaultMat && pm == 0u)) candidatePruneMats[pm] = 1u;
@@ -1774,10 +1782,15 @@ bool SceneStore::deleteEntitiesWithUndo(std::span<const EntityId> ids, bool dele
             }
         }
         for (const auto& [rawId, tags] : materialTags_) {
-            (void)rawId;
+            if (!isAlive(EntityId{rawId})) continue;
             for (const auto& tg : tags) {
                 if (tg.materialId < origMatCount) stillUsed[tg.materialId] = 1u;
             }
+        }
+        for (const auto& [rawId, bind] : plantMatBindings_) {
+            if (!isAlive(EntityId{rawId})) continue;
+            if (bind.barkMatId < origMatCount) stillUsed[bind.barkMatId] = 1u;
+            if (bind.foliageMatId < origMatCount) stillUsed[bind.foliageMatId] = 1u;
         }
         std::vector<u32> matRemap(origMatCount, kInvalidU32);
         std::vector<MaterialRecord> newMats;
@@ -1821,6 +1834,26 @@ bool SceneStore::deleteEntitiesWithUndo(std::span<const EntityId> ids, bool dele
                     const Guid128 eg = guids_[handles_.toDense(eid)];
                     beforeTags.emplace_back(eg, std::move(copyBefore));
                     afterTags.emplace_back(eg, tags);
+                }
+            }
+            std::vector<std::pair<Guid128, PlantMaterialBinding>> beforePlantBinds, afterPlantBinds;
+            for (auto& [rawId, bind] : plantMatBindings_) {
+                const EntityId eid{rawId};
+                if (!isAlive(eid)) continue;
+                const PlantMaterialBinding copyBefore = bind;
+                bool changed = false;
+                if (bind.barkMatId < matRemap.size() && matRemap[bind.barkMatId] != bind.barkMatId) {
+                    bind.barkMatId = matRemap[bind.barkMatId];
+                    changed = true;
+                }
+                if (bind.foliageMatId < matRemap.size() && matRemap[bind.foliageMatId] != bind.foliageMatId) {
+                    bind.foliageMatId = matRemap[bind.foliageMatId];
+                    changed = true;
+                }
+                if (changed) {
+                    const Guid128 eg = guids_[handles_.toDense(eid)];
+                    beforePlantBinds.emplace_back(eg, copyBefore);
+                    afterPlantBinds.emplace_back(eg, bind);
                 }
             }
             std::vector<std::pair<u32, std::vector<u32>>> beforePals, afterPals;
@@ -1878,11 +1911,13 @@ bool SceneStore::deleteEntitiesWithUndo(std::span<const EntityId> ids, bool dele
             for (const Guid128& tg : newlyHiddenTex) pruneOp.textureLeases.push_back(tg);
             pruneOp.approxBytes = vectorHeapBytes(beforeMats) + vectorHeapBytes(newMats) +
                                   vectorHeapBytes(beforeEntMats) + vectorHeapBytes(afterEntMats) +
+                                  vectorHeapBytes(beforePlantBinds) + vectorHeapBytes(afterPlantBinds) +
                                   vectorHeapBytes(newlyHiddenTex) + 256u;
             pruneOp.sceneUndoFn = [beforeMats = std::move(beforeMats), beforeEntMats = std::move(beforeEntMats),
-                                   beforeTags = std::move(beforeTags), beforePals = std::move(beforePals),
-                                   newlyHiddenTex](SceneStore& self) {
+                                   beforeTags = std::move(beforeTags), beforePlantBinds = std::move(beforePlantBinds),
+                                   beforePals = std::move(beforePals), newlyHiddenTex](SceneStore& self) {
                 self.materials_ = beforeMats;
+                for (auto& m : self.materials_) self.resolveMaterialTextureGuids(m);
                 self.materialGuidMap_.clear();
                 for (u32 i = 0; i < self.materials_.size(); ++i) self.materialGuidMap_[self.materials_[i].uid] = i;
                 for (const Guid128& tg : newlyHiddenTex) self.hiddenTextureCards_.erase(tg);
@@ -1891,6 +1926,9 @@ bool SceneStore::deleteEntitiesWithUndo(std::span<const EntityId> ids, bool dele
                 }
                 for (const auto& [g, tgs] : beforeTags) {
                     if (EntityId eid = self.findByGuid(g); eid.isValid()) self.materialTags_[eid.raw] = tgs;
+                }
+                for (const auto& [g, bind] : beforePlantBinds) {
+                    if (EntityId eid = self.findByGuid(g); eid.isValid()) self.plantMatBindings_[eid.raw] = bind;
                 }
                 if (self.canonicalMeshesMut_ && !beforePals.empty()) {
                     for (const auto& [mi, pal] : beforePals) {
@@ -1902,9 +1940,10 @@ bool SceneStore::deleteEntitiesWithUndo(std::span<const EntityId> ids, bool dele
                 self.fullGpuUploadPending_ = true;
             };
             pruneOp.sceneRedoFn = [newMats = std::move(newMats), afterEntMats = std::move(afterEntMats),
-                                   afterTags = std::move(afterTags), afterPals = std::move(afterPals),
-                                   newlyHiddenTex](SceneStore& self) {
+                                   afterTags = std::move(afterTags), afterPlantBinds = std::move(afterPlantBinds),
+                                   afterPals = std::move(afterPals), newlyHiddenTex](SceneStore& self) {
                 self.materials_ = newMats;
+                for (auto& m : self.materials_) self.resolveMaterialTextureGuids(m);
                 self.materialGuidMap_.clear();
                 for (u32 i = 0; i < self.materials_.size(); ++i) self.materialGuidMap_[self.materials_[i].uid] = i;
                 for (const Guid128& tg : newlyHiddenTex) self.hiddenTextureCards_.insert(tg);
@@ -1913,6 +1952,9 @@ bool SceneStore::deleteEntitiesWithUndo(std::span<const EntityId> ids, bool dele
                 }
                 for (const auto& [g, tgs] : afterTags) {
                     if (EntityId eid = self.findByGuid(g); eid.isValid()) self.materialTags_[eid.raw] = tgs;
+                }
+                for (const auto& [g, bind] : afterPlantBinds) {
+                    if (EntityId eid = self.findByGuid(g); eid.isValid()) self.plantMatBindings_[eid.raw] = bind;
                 }
                 if (self.canonicalMeshesMut_ && !afterPals.empty()) {
                     for (const auto& [mi, pal] : afterPals) {

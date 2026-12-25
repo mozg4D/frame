@@ -2058,6 +2058,113 @@ static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
     CHECK(!scene.findByGuid(guidA).isValid() && !scene.findByGuid(guidB).isValid() && scene.count() == 2u,
           "Full Redo reproduced exact final state (Chassis subtree deleted, pasted copy subtree alive)");
 
+    // 1b. Commit 2C regressions: C-03/C-04 GUID-keyed material Undo, C-18 plantMatBindings prune,
+    // C-19 coalesceUndoEntriesSince texture leases, C-16 transferHistory protection & step cap, C-35 material Undo deadlock.
+    {
+        // C-03 & C-04: cleanupAndDeduplicateMaterialsWithUndo + deleteMaterialWithUndo + deduplicateMaterialIfIdenticalWithUndo
+        // across intervening Delete+Undo (swap-pop + EntityId generation bump).
+        SceneStore ms;
+        std::vector<CanonicalMesh> mMeshes;
+        ms.setCanonicalMeshesRef(&mMeshes);
+        ms.ensureDefaultMaterial();
+        auto mkMat = [&](const char* name, f64 h) {
+            MaterialRecord mr{}; mr.uid = ms.allocateFreshGuid(); mr.name = name; mr.h = h; mr.s = 80.0; mr.l = 50.0;
+            return ms.addMaterial(std::move(mr));
+        };
+        const u32 mRed  = mkMat("Red", 0.0);
+        const u32 mRed2 = mkMat("RedDup", 0.0);
+        const u32 mBlue = mkMat("Blue", 220.0);
+        const Guid128 redUid = ms.materials()[mRed].uid;
+        const Guid128 red2Uid = ms.materials()[mRed2].uid;
+        const Guid128 blueUid = ms.materials()[mBlue].uid;
+        mMeshes.push_back(cube);
+        auto mkEnt = [&](const char* name, u32 mid) {
+            EntityCreateDesc d{}; d.name = name; d.kind = EntityKind::Mesh; d.meshIndex = 0; d.materialId = mid; d.localSphere = cube.sphere;
+            return ms.createEntity(d);
+        };
+        const EntityId e0 = mkEnt("E0", mRed);
+        const EntityId e1 = mkEnt("E1", mRed2);
+        const EntityId e2 = mkEnt("E2", mBlue);
+        const Guid128 g0 = ms.guids()[ms.toDense(e0)];
+        const Guid128 g1 = ms.guids()[ms.toDense(e1)];
+        const Guid128 g2 = ms.guids()[ms.toDense(e2)];
+        MaterialFaceTag ft{}; ft.tagUid = ms.allocateFreshGuid(); ft.materialId = mBlue; ft.faceIndices = {0u, 1u};
+        ms.setMaterialTags(e0, {ft});
+        CHECK(ms.cleanupAndDeduplicateMaterialsWithUndo(mMeshes) == 1u, "C-03 cleanup removes 1 duplicate");
+        CHECK(ms.deleteEntitiesWithUndo(std::span<const EntityId>(&e0, 1u), true) && ms.undo(),
+              "C-03 Delete+Undo bumps E0 generation and swap-pops slots");
+        CHECK(ms.undo(), "C-03 Undo cleanupAndDeduplicateMaterialsWithUndo");
+        const EntityId e0n = ms.findByGuid(g0), e1n = ms.findByGuid(g1), e2n = ms.findByGuid(g2);
+        CHECK(ms.materials()[ms.materialIds()[ms.toDense(e0n)]].uid == redUid &&
+              ms.materials()[ms.materialIds()[ms.toDense(e1n)]].uid == red2Uid &&
+              ms.materials()[ms.materialIds()[ms.toDense(e2n)]].uid == blueUid &&
+              ms.materialTags(e0n) && ms.materialTags(e0n)->size() == 1u,
+              "C-03 cleanup Undo preserves GUID->material bindings and face tags across swap-pop");
+
+        // C-04: deleteMaterialWithUndo preserves face tags after generation bump
+        const u32 mUnused = mkMat("Unused", 90.0);
+        CHECK(ms.deleteMaterialWithUndo(mUnused), "C-04 delete unused material");
+        CHECK(ms.deleteEntitiesWithUndo(std::span<const EntityId>(&e0n, 1u), true) && ms.undo(),
+              "C-04 Delete+Undo bumps tagged entity generation");
+        CHECK(ms.undo(), "C-04 Undo deleteMaterialWithUndo");
+        const EntityId e0n2 = ms.findByGuid(g0);
+        CHECK(ms.materialTags(e0n2) && ms.materialTags(e0n2)->size() == 1u,
+              "C-04 deleteMaterialWithUndo Undo preserves face tags on bumped-generation entity");
+
+        // C-18 & C-35: Plant material pruning on sibling delete + Plant create Undo + HistoryMaterialOp non-tail Undo
+        SceneStore ps;
+        std::vector<CanonicalMesh> pMeshes;
+        ps.setCanonicalMeshesRef(&pMeshes);
+        ps.ensureDefaultMaterial();
+        ps.clearHistory();
+        MaterialRecord um{}; um.uid = ps.allocateFreshGuid(); um.name = "UserMat1"; um.h = 30.0; um.s = 80.0; um.l = 50.0;
+        const u32 umIdx = ps.addMaterialWithUndo(std::move(um));
+        editor::CommandBus pBus;
+        editor::registerCanonicalFrameAiCommands(pBus, ps, &pMeshes);
+        const auto treeRes = pBus.dispatch("scene.create", {{"type", std::string("tree")}, {"name", std::string("MyOak")}});
+        CHECK(treeRes.ok && ps.materials().size() == 4u, "C-35 Oak create adds Bark & Foliage materials");
+        CHECK(ps.undo() && ps.materials().size() == 2u, "C-35 Undo Oak create prunes unreferenced plant materials");
+        CHECK(ps.undo() && ps.materials().size() == 1u && ps.undoDepth() == 0u,
+              "C-35 Undo UserMat1 succeeds with zero deadlock");
+        // Also verify HistoryMaterialOp Undo works even when another material was appended after it!
+        CHECK(ps.redo() && ps.materials().size() == 2u, "C-35 Redo UserMat1");
+        MaterialRecord extra{}; extra.uid = ps.allocateFreshGuid(); extra.name = "Trailing"; extra.h = 180.0;
+        const Guid128 trailUid = extra.uid;
+        ps.addMaterial(std::move(extra));
+        CHECK(ps.undo() && ps.materials().size() == 2u && ps.findMaterialByGuid(trailUid) == 1u,
+              "C-35 non-tail HistoryMaterialOp Undo removes target by GUID and shifts trailing material");
+        (void)umIdx;
+
+        // C-19: coalesceUndoEntriesSince keeps leased texture payload intact
+        SceneStore cs;
+        cs.ensureDefaultMaterial();
+        TextureAssetRecord ta{}; ta.path = "coalesce.png"; ta.encodedBytes.assign(4096u, 0x5Au);
+        const u32 tIdx = cs.addTextureAsset(std::move(ta));
+        const Guid128 tGuid = cs.textureAssets()[tIdx].uid;
+        const u32 startD = cs.undoDepth();
+        HistoryEntry he1{}; he1.label = "S1";
+        HistoryCustomOp co1{}; co1.textureLeases.push_back(tGuid); co1.sceneUndoFn = [](SceneStore&) {};
+        he1.ops.push_back(std::move(co1));
+        cs.commitHistory(std::move(he1));
+        HistoryEntry he2{}; he2.label = "S2";
+        HistoryCustomOp co2{}; co2.sceneUndoFn = [](SceneStore&) {};
+        he2.ops.push_back(std::move(co2));
+        cs.commitHistory(std::move(he2));
+        cs.coalesceUndoEntriesSince(startD, "Merged");
+        CHECK(cs.textureAssets()[tIdx].encodedBytes.size() == 4096u && cs.textureAssets()[tIdx].path == "coalesce.png",
+              "C-19 coalesceUndoEntriesSince retains leased texture payload");
+
+        // C-16: step cap <= 500 + transferHistory(true) never evicts just-undone entry
+        SceneStore bs;
+        EntityCreateDesc gd{}; gd.kind = EntityKind::Group; gd.name = "StepGrp";
+        const EntityId gid = bs.createEntity(gd);
+        bs.clearHistory();
+        for (int i = 1; i <= 520; ++i) bs.setObjectPositionMm(gid, 0u, static_cast<f64>(i), false, true);
+        CHECK(bs.undoDepth() == 500u, "C-16 enforces 500-step cap on undo stack");
+        CHECK(bs.undo() && bs.redoDepth() == 1u && bs.redo() && bs.undoDepth() == 500u,
+              "C-16 Undo/Redo round-trip at step cap");
+    }
+
     // 2. Core Generators (Instance, Symmetry, Cloner, Light) + Make Editable + GPU Packing
     SceneStore genScene;
     EntityCreateDesc srcDesc{};
