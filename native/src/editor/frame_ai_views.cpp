@@ -1741,7 +1741,17 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 const size_t end = (nl == std::string::npos) ? src.size() : nl;
                 std::string_view line(src.data() + pos, end - pos);
                 while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) line.remove_prefix(1);
-                if (line.starts_with("Object:")) {
+                auto startsWithObjectPrefix = [](std::string_view s) -> bool {
+                    if (s.size() < 7u) return false;
+                    constexpr char kObj[7] = {'o', 'b', 'j', 'e', 'c', 't', ':'};
+                    for (size_t i = 0; i < 7u; ++i) {
+                        const unsigned char c = static_cast<unsigned char>(s[i]);
+                        const char lc = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c);
+                        if (lc != kObj[i]) return false;
+                    }
+                    return true;
+                };
+                if (startsWithObjectPrefix(line)) {
                     std::string_view tok = line.substr(7);
                     while (!tok.empty() && (tok.front() == ' ' || tok.front() == '\t')) tok.remove_prefix(1);
                     while (!tok.empty() && (tok.back() == ' ' || tok.back() == '\t' || tok.back() == '\r')) tok.remove_suffix(1);

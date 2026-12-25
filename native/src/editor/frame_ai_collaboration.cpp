@@ -1419,16 +1419,14 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 if (!parseMiniJsonValue(rec.payload, legacyPayload)) return {false, "Legacy author JSON payload is malformed"};
                 if (!validAuthorJson(legacyPayload, error)) return {false, error};
             }
-            if (const auto* revision = CommandBus::getArg<i64>(args, "expectedRevision"); revision && *revision < 0) {
+            const auto* expRevArg = CommandBus::getArg<i64>(args, "expectedRevision");
+            if (expRevArg && *expRevArg < 0) {
                 return {false, "AuthorData expectedRevision must be nonnegative"};
             }
-            const u64 expRev = CommandBus::getArg<i64>(args, "expectedRevision")
-                                   ? static_cast<u64>(std::max<i64>(0, *CommandBus::getArg<i64>(args, "expectedRevision")))
-                                   : 0ull;
             syncAuthorReservations();
             const auto* before = scene.authorData().find(ownerG);
             const AuthorEnvelope beforeEnv = before ? *before : AuthorEnvelope{};
-            if (expRev && expRev != beforeEnv.revision) return {false, "CAS revision mismatch"};
+            if (expRevArg && static_cast<u64>(*expRevArg) != beforeEnv.revision) return {false, "CAS revision mismatch"};
             if (rec.id.empty() || rec.id.size() > 128u) return {false, "Invalid authorData record id"};
             const auto allocated = state->authorAllocations.find(ownerG.toHex());
             if (beforeEnv.retired.contains(rec.id) || (!beforeEnv.records.contains(rec.id) &&

@@ -5151,6 +5151,132 @@ static void testStage38CoreCompleteness(JobSystem& jobs) {
               "C-17 missing nested FileInstance fails localization");
         CHECK(bSc.count() == 1u && bSc.materials().size() == 1u && bMeshes.empty(),
               "C-17 failed localization rolls back entities, materials, and meshes atomically");
+
+        // C-68..C-72 regressions: shared-meshIndex COW, GUID-resolved material Redo, legacy CAS 0,
+        // physics.configure no-op, material.create strict JSON, docs.inspect case-insensitive, localizeFileInstance metadata
+        {
+            SceneStore s7;
+            std::vector<CanonicalMesh> m7;
+            s7.setCanonicalMeshesRef(&m7);
+            s7.ensureDefaultMaterial();
+            editor::CommandBus bus7;
+            editor::registerCoreSceneCommands(bus7, s7, nullptr, &m7);
+            m7.push_back(primitives::makeCube(0.2f));
+            EntityCreateDesc d1{}; d1.name = "Shared1"; d1.kind = EntityKind::Mesh; d1.meshIndex = 0u; d1.localSphere = m7[0].sphere;
+            EntityCreateDesc d2{}; d2.name = "Shared2"; d2.kind = EntityKind::Mesh; d2.meshIndex = 0u; d2.localSphere = m7[0].sphere;
+            const EntityId sh1 = s7.createEntity(d1);
+            const EntityId sh2 = s7.createEntity(d2);
+            s7.evaluateHierarchy(jobs);
+
+            // C-71: material.create rejects malformed JSON
+            CHECK(!bus7.dispatch("material.create", {{"name", std::string("Bad1")}, {"params", std::string("{\"h\":10")}}).ok &&
+                  !bus7.dispatch("material.create", {{"name", std::string("Bad2")}, {"params", std::string("{\"h\":10} GARBAGE")}}).ok &&
+                  s7.materials().size() == 1u,
+                  "C-71 material.create rejects unclosed and trailing-garbage JSON");
+
+            // C-69: material.assign / uv.set / component transform.set COW-clone shared meshIndex
+            CHECK(bus7.dispatch("material.create", {{"name", std::string("Red7")}}).ok, "Created Red7 material");
+            CHECK(bus7.dispatch("material.assign", {{"id", sh1}, {"material", std::string("Red7")}, {"faces", std::string("[0,1]")}}).ok,
+                  "C-69 material.assign faces succeeds");
+            CHECK(s7.meshIndices()[s7.toDense(sh1)] != s7.meshIndices()[s7.toDense(sh2)] &&
+                  m7[s7.meshIndices()[s7.toDense(sh2)]].triMaterialIds.empty(),
+                  "C-69 material.assign COW-isolates sibling sharing meshIndex");
+            CHECK(s7.undo() && s7.meshIndices()[s7.toDense(sh1)] == 0u, "C-69 material.assign Undo restores shared meshIndex");
+
+            CHECK(bus7.dispatch("uv.set", {{"id", sh1}}).ok &&
+                  s7.meshIndices()[s7.toDense(sh1)] != 0u && !m7[0].hasAuthoredUv,
+                  "C-69 uv.set COW-isolates sibling sharing meshIndex");
+            CHECK(s7.undo() && s7.meshIndices()[s7.toDense(sh1)] == 0u, "C-69 uv.set Undo restores shared meshIndex");
+
+            const std::string sh1Hex = s7.guids()[s7.toDense(sh1)].toHex();
+            const std::string selVertResp = editor::executeFrameAiJson(
+                "{\"op\":\"call\",\"tool\":\"scene.select\",\"args\":{\"ids\":[\"" + sh1Hex + "\"],\"mode\":\"vertex\",\"components\":[0]}}",
+                bus7, s7);
+            const std::string movVertResp = editor::executeFrameAiJson(
+                "{\"op\":\"call\",\"tool\":\"transform.set\",\"args\":{\"channel\":\"position\",\"axis\":0,\"value\":5000,\"coordinates\":\"world\"}}",
+                bus7, s7);
+            CHECK(selVertResp.find("\"ok\":true") != std::string::npos &&
+                  movVertResp.find("\"ok\":true") != std::string::npos &&
+                  s7.meshIndices()[s7.toDense(sh1)] != 0u &&
+                  std::abs(m7[0].positions[0].x) < 0.5f,
+                  "C-69 component transform.set COW-isolates sibling sharing meshIndex");
+
+            // C-70: authorData.replace legacy explicit expectedRevision: 0 rejects when rev >= 1
+            CHECK(bus7.dispatch("authorData.replace", {{"owner", sh1Hex}, {"id", std::string("rec1")}, {"payload", std::string("v1")}}).ok &&
+                  !bus7.dispatch("authorData.replace", {{"owner", sh1Hex}, {"id", std::string("rec1")}, {"payload", std::string("v2")}, {"expectedRevision", static_cast<i64>(0)}}).ok,
+                  "C-70 legacy authorData.replace enforces CAS on explicit expectedRevision: 0");
+
+            // C-71: docs.inspect matches case-insensitive "object:"
+            const std::string docTxt = "Object: " + sh1Hex + "\nobject: " + s7.guids()[s7.toDense(sh2)].toHex();
+            CHECK(bus7.dispatch("docs.update", {{"text", docTxt}, {"version", std::string("0")}}).ok, "docs.update succeeded");
+            const auto dInsp = bus7.dispatch("docs.inspect", {});
+            CHECK(dInsp.ok && dInsp.message.find(sh1Hex) != std::string::npos &&
+                  dInsp.message.find(s7.guids()[s7.toDense(sh2)].toHex()) != std::string::npos,
+                  "C-71 docs.inspect recognizes both Object: and lowercase object:");
+
+            // C-71: physics.configure no-op preserves pending Redo
+            EntityCreateDesc spd{}; spd.name = "PhysSp"; spd.kind = EntityKind::Spline;
+            spd.splineData.cage.vertices = {{"v0", {0, 0, 0}}, {"v1", {0.1, 0, 0}}};
+            spd.splineData.cage.segments = {{"s0", 0u, 1u, {0, 0, 0}, {0, 0, 0}}};
+            const EntityId spId = s7.createEntity(spd);
+            CHECK(bus7.dispatch("physics.configure", {{"id", spId}, {"damping", 0.25}}).ok &&
+                  s7.undo() && s7.redoDepth() == 1u &&
+                  bus7.dispatch("physics.configure", {{"id", spId}, {"remove", true}}).ok &&
+                  s7.redoDepth() == 1u,
+                  "C-71 physics.configure remove no-op preserves pending Redo");
+
+            // C-68 & C-72: localizeFileInstance enforces Camera mutex, fresh tagUids, NamedSurfaceDefs & opaqueObjectParams
+            SceneStore extS; std::vector<CanonicalMesh> extM; extS.ensureDefaultMaterial();
+            MaterialRecord emr{}; emr.name = "ExtTagMat"; emr.h = 30.0; emr.s = 90.0; emr.l = 50.0;
+            const u32 eMid = extS.addMaterial(emr);
+            extM.push_back(primitives::makeCube(0.1f));
+            EntityCreateDesc extC{}; extC.name = "ExtCube"; extC.kind = EntityKind::Mesh; extC.meshIndex = 0u; extC.localSphere = extM[0].sphere;
+            const EntityId extEid = extS.createEntity(extC);
+            MaterialFaceTag mft{}; mft.tagUid = extS.allocateFreshGuid(); mft.materialId = eMid; mft.faceIndices = {0u, 1u};
+            extS.setMaterialTags(extEid, {mft});
+            NamedSurfaceDef nsd{}; nsd.name = "TopFace"; nsd.cellIndices = {0u}; nsd.cellKeys = {"0:1"};
+            extS.setNamedSurfaces(extEid, {nsd});
+            extS.setOpaqueObjectParams(extEid, {0x01u, 0x02u, 0x03u});
+            EntityCreateDesc extCam{}; extCam.name = "ExtCam"; extCam.kind = EntityKind::Camera; extCam.flags = kEntityVisible | kEntityEnabled;
+            extS.createEntity(extCam);
+            std::vector<u8> extBytes;
+            hash::exportSceneToHash(extS, extM, extBytes);
+            const auto extPath = fiDir / "c72_part.hash";
+            { std::ofstream ofs(extPath, std::ios::binary | std::ios::trunc); ofs.write(reinterpret_cast<const char*>(extBytes.data()), static_cast<std::streamsize>(extBytes.size())); }
+
+            SceneStore locDst; std::vector<CanonicalMesh> locM; locDst.setCanonicalMeshesRef(&locM); locDst.ensureDefaultMaterial();
+            EntityCreateDesc hostCam{}; hostCam.name = "HostCam"; hostCam.kind = EntityKind::Camera; hostCam.flags = kEntityVisible | kEntityEnabled;
+            locDst.createEntity(hostCam);
+            EntityCreateDesc fi1d{}; fi1d.name = "FI1"; fi1d.kind = EntityKind::Instance; fi1d.instanceParams.externalFile = "c72_part.hash";
+            EntityCreateDesc fi2d{}; fi2d.name = "FI2"; fi2d.kind = EntityKind::Instance; fi2d.instanceParams.externalFile = "c72_part.hash";
+            const EntityId fi1 = locDst.createEntity(fi1d);
+            const EntityId fi2 = locDst.createEntity(fi2d);
+            locDst.evaluateHierarchy(jobs);
+            std::vector<EntityId> c1, c2;
+            CHECK(mgr.localizeFileInstance(locDst, locM, jobs, fiDir, fi1, true, c1, &locErr) &&
+                  mgr.localizeFileInstance(locDst, locM, jobs, fiDir, fi2, true, c2, &locErr),
+                  "C-72 two FileInstances localize cleanly");
+            u32 activeCams = 0u, namedSurv = 0u, opaqueSurv = 0u;
+            std::unordered_set<std::string> seenTagUids;
+            u32 totalTagUids = 0u;
+            for (u32 idx = 0; idx < locDst.count(); ++idx) {
+                const EntityId eid = locDst.entityIds()[idx];
+                if (locDst.kinds()[idx] == EntityKind::Camera && (locDst.flags()[idx] & kEntityEnabled) != 0) ++activeCams;
+                if (const auto* ns = locDst.namedSurfaces(eid); ns && !ns->empty()) ++namedSurv;
+                if (const auto* op = locDst.opaqueObjectParams(eid); op && !op->empty()) ++opaqueSurv;
+                if (const auto* mt = locDst.materialTags(eid)) {
+                    for (const auto& t : *mt) {
+                        if (!SceneStore::isUnmaskedMaterialTag(t)) {
+                            ++totalTagUids;
+                            seenTagUids.insert(t.tagUid.toHex());
+                        }
+                    }
+                }
+            }
+            CHECK(activeCams == 1u && namedSurv == 2u && opaqueSurv == 2u &&
+                  totalTagUids == 2u && seenTagUids.size() == 2u,
+                  "C-68/C-72 localizeFileInstance enforces Camera mutex, unique tagUids, NamedSurfaces & opaqueObjectParams");
+        }
     }
 
     std::printf("  Stage 3.8 Core Completeness verified (Isolate, Materials/HDRI, Helpers/Gizmo, UV Islands, To-Patch, STEP, FileInstance)\n");

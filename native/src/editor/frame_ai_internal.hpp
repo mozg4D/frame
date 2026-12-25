@@ -553,6 +553,16 @@ inline auto makeEnsureMeshVec(std::vector<CanonicalMesh>* meshes) {
     // value: capturing its local lambda by reference leaves dangling state.
 }
 
+inline bool isMeshSlotShared(const SceneStore& scene, EntityId id, u32 mi) {
+    if (!id.isValid() || !scene.isAlive(id) || mi == kInvalidU32) return false;
+    const u32 slot = scene.toDense(id);
+    const u32 n = scene.count();
+    for (u32 i = 0u; i < n; ++i) {
+        if (i != slot && scene.meshIndices()[i] == mi) return true;
+    }
+    return false;
+}
+
 inline auto makeEnsureMeshSlot(SceneStore& scene, std::vector<CanonicalMesh>* meshes) {
     auto ensureMeshVec = makeEnsureMeshVec(meshes);
     return [&scene, ensureMeshVec](EntityId id, CanonicalMesh cm) -> u32 {

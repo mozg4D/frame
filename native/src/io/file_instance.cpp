@@ -420,6 +420,17 @@ bool localizeExternalFileRecursive(const std::filesystem::path& path,
         d.metallic8         = snap.metallic8;
         d.matType           = snap.matType;
         d.flags             = snap.flags;
+        if (d.kind == EntityKind::Camera && (d.flags & kEntityEnabled) != 0) {
+            bool dstHasActiveCam = false;
+            const u32 nDst = dstScene.count();
+            for (u32 ci = 0; ci < nDst; ++ci) {
+                if (dstScene.kinds()[ci] == EntityKind::Camera && (dstScene.flags()[ci] & kEntityEnabled) != 0) {
+                    dstHasActiveCam = true;
+                    break;
+                }
+            }
+            if (dstHasActiveCam) d.flags &= ~kEntityEnabled;
+        }
         d.lightParams       = snap.lightParams;
         d.cameraParams      = snap.cameraParams;
         d.instanceParams    = snap.instanceParams;
@@ -459,9 +470,11 @@ bool localizeExternalFileRecursive(const std::filesystem::path& path,
         createdBySlot[slot] = newEid;
         outCreated.push_back(newEid);
 
-        // Copy tags (morph, physics, curvature, materialTags) & authorData
+        // Copy tags (morph, physics, curvature, materialTags, namedSurfaces, opaqueObjectParams) & authorData
         if (const MorphTag* mt = tmpScene.morphTag(tid)) {
-            dstScene.ensureMorphTag(newEid) = *mt;
+            MorphTag mtCopy = *mt;
+            if (!mtCopy.uid.empty()) mtCopy.uid = dstScene.allocateFreshGuid().toHex();
+            dstScene.ensureMorphTag(newEid) = std::move(mtCopy);
         }
         if (const SplinePhysicsTag* ptOrig = tmpScene.physicsTag(tid)) {
             SplinePhysicsTag pt = *ptOrig;
@@ -471,9 +484,16 @@ bool localizeExternalFileRecursive(const std::filesystem::path& path,
         if (const auto* ctags = tmpScene.curvatureTags(tid)) {
             for (const auto& ct : *ctags) dstScene.addCurvatureTag(newEid, ct);
         }
+        if (const auto* nsurfs = tmpScene.namedSurfaces(tid); nsurfs && !nsurfs->empty()) {
+            dstScene.setNamedSurfaces(newEid, *nsurfs);
+        }
+        if (const auto* opBytes = tmpScene.opaqueObjectParams(tid); opBytes && !opBytes->empty()) {
+            dstScene.setOpaqueObjectParams(newEid, *opBytes);
+        }
         if (const auto* mtagsOrig = tmpScene.materialTags(tid); mtagsOrig && !mtagsOrig->empty()) {
             std::vector<MaterialFaceTag> mtags = *mtagsOrig;
             for (auto& mt : mtags) {
+                mt.tagUid = dstScene.allocateFreshGuid();
                 if (mt.materialId < matRemap.size() && matRemap[mt.materialId] != kInvalidU32) {
                     mt.materialId = matRemap[mt.materialId];
                 }

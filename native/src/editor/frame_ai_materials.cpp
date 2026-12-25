@@ -9,18 +9,47 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
     auto resolveEntity = makeResolveEntity(scene);
     auto ensureMeshVec = makeEnsureMeshVec(meshes);
 
+    struct TagMatBinding {
+        MaterialFaceTag tag;
+        Guid128         matGuid{};
+    };
+    auto captureTagBindings = [](const SceneStore& sc, const std::vector<MaterialFaceTag>& tags) {
+        std::vector<TagMatBinding> out;
+        out.reserve(tags.size());
+        const auto& mats = sc.materials();
+        for (const auto& t : tags) {
+            Guid128 mg{};
+            if (t.materialId < mats.size()) mg = mats[t.materialId].uid;
+            out.push_back({t, mg});
+        }
+        return out;
+    };
+    auto resolveTagBindings = [](const SceneStore& sc, const std::vector<TagMatBinding>& bindings) {
+        std::vector<MaterialFaceTag> out;
+        out.reserve(bindings.size());
+        for (const auto& b : bindings) {
+            MaterialFaceTag t = b.tag;
+            if (b.matGuid.isValid()) {
+                t.materialId = sc.findMaterialByGuid(b.matGuid);
+            }
+            out.push_back(std::move(t));
+        }
+        return out;
+    };
+
     // =========================================================================
     // 5. Materials & Tags (exact Web canonical schemas)
     // =========================================================================
     bus.registerCommand(
         {"material.remove", "Remove material tags from an object (1 Undo)",
          {{"id", ArgType::EntityId, true}, {"tag", ArgType::String, false}}},
-        [&scene, meshes](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, captureTagBindings, resolveTagBindings](const CommandArgs& args) -> CommandResult {
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
             const u32 slot = scene.toDense(id);
             const Guid128 ownerGuid = scene.guids()[slot];
             const u32 beforeBase = scene.materialIds()[slot];
+            const Guid128 beforeBaseGuid = (beforeBase < scene.materials().size()) ? scene.materials()[beforeBase].uid : Guid128{};
             std::vector<MaterialFaceTag> beforeTags;
             if (const auto* existing = scene.materialTags(id)) beforeTags = *existing;
 
@@ -50,29 +79,52 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 afterBase = kInvalidU32;
                 afterTags.clear();
             }
+            const Guid128 afterBaseGuid = (afterBase < scene.materials().size()) ? scene.materials()[afterBase].uid : Guid128{};
+            auto beforeBindings = captureTagBindings(scene, beforeTags);
+            auto afterBindings  = captureTagBindings(scene, afterTags);
 
-            auto applyMatState = [meshes, ownerGuid](SceneStore& self, u32 baseMat, const std::vector<MaterialFaceTag>& tags) {
+            const u32 origMi = scene.meshIndices()[slot];
+            u32 targetMi = origMi;
+            const bool didCow = (meshes && origMi < meshes->size() && isMeshSlotShared(scene, id, origMi));
+            if (didCow) {
+                targetMi = static_cast<u32>(meshes->size());
+                meshes->push_back((*meshes)[origMi]);
+            }
+
+            auto applyMatState = [meshes, ownerGuid, origMi, targetMi, didCow, resolveTagBindings](
+                SceneStore& self, u32 fallbackBase, const Guid128& baseGuid,
+                const std::vector<TagMatBinding>& bindings, bool isUndoStep) {
                 const EntityId eid = self.findByGuid(ownerGuid);
                 if (!eid.isValid() || !self.isAlive(eid)) return;
+                const u32 baseMat = baseGuid.isValid() ? self.findMaterialByGuid(baseGuid) : fallbackBase;
                 self.setEntityMaterial(eid, baseMat);
-                self.setMaterialTags(eid, tags);
-                const u32 sl = self.toDense(eid);
-                const u32 mIdx = self.meshIndices()[sl];
-                if (meshes && mIdx < meshes->size()) {
-                    (*meshes)[mIdx].triMaterialIds.clear();
-                    (*meshes)[mIdx].materialPalette.clear();
-                    self.applyMaterialTagsToMesh(eid, (*meshes)[mIdx]);
+                self.setMaterialTags(eid, resolveTagBindings(self, bindings));
+                if (meshes) {
+                    const u32 desiredMi = isUndoStep ? origMi : targetMi;
+                    if (didCow && desiredMi < meshes->size()) {
+                        self.setMeshIndex(eid, desiredMi, (*meshes)[desiredMi].sphere);
+                    }
+                    if (!(didCow && isUndoStep)) {
+                        const u32 mIdx = self.meshIndices()[self.toDense(eid)];
+                        if (mIdx < meshes->size()) {
+                            (*meshes)[mIdx].triMaterialIds.clear();
+                            (*meshes)[mIdx].materialPalette.clear();
+                            self.applyMaterialTagsToMesh(eid, (*meshes)[mIdx]);
+                        }
+                    }
                 }
             };
 
-            applyMatState(scene, afterBase, afterTags);
+            applyMatState(scene, afterBase, afterBaseGuid, afterBindings, false);
             HistoryCustomOp op{};
-            op.approxBytes = sizeof(MaterialFaceTag) * (beforeTags.size() + afterTags.size()) + 512u;
-            op.sceneUndoFn = [applyMatState, beforeBase, b = std::move(beforeTags)](SceneStore& self) {
-                applyMatState(self, beforeBase, b);
+            op.approxBytes = sizeof(TagMatBinding) * (beforeBindings.size() + afterBindings.size()) + 512u;
+            if (meshes && origMi < meshes->size()) op.meshLeases.push_back(origMi);
+            if (didCow && targetMi != origMi) op.meshLeases.push_back(targetMi);
+            op.sceneUndoFn = [applyMatState, beforeBase, beforeBaseGuid, b = std::move(beforeBindings)](SceneStore& self) {
+                applyMatState(self, beforeBase, beforeBaseGuid, b, true);
             };
-            op.sceneRedoFn = [applyMatState, afterBase, a = std::move(afterTags)](SceneStore& self) {
-                applyMatState(self, afterBase, a);
+            op.sceneRedoFn = [applyMatState, afterBase, afterBaseGuid, a = std::move(afterBindings)](SceneStore& self) {
+                applyMatState(self, afterBase, afterBaseGuid, a, false);
             };
             scene.commitHistory(HistoryEntry{"Remove Material", {std::move(op)}});
             return {true, "Removed material assignment", id};
@@ -83,7 +135,7 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
          {{"id", ArgType::EntityId, true}, {"material", ArgType::String, true},
           {"selection", ArgType::Bool, false}, {"faces", ArgType::Any, false},
           {"cells", ArgType::Any, false}, {"surface", ArgType::String, false}, {"surfaces", ArgType::Any, false}}},
-        [&scene, meshes, state, parseStrictJsonIntArray](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state, parseStrictJsonIntArray, captureTagBindings, resolveTagBindings](const CommandArgs& args) -> CommandResult {
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
             u32 matId = kInvalidU32;
@@ -254,24 +306,43 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
             afterTags.push_back(std::move(newTag));
 
             const Guid128 ownerGuid = scene.guids()[slot];
-            auto applyTags = [&scene, meshes, ownerGuid](const std::vector<MaterialFaceTag>& tags) {
-                const EntityId eid = scene.findByGuid(ownerGuid);
-                if (!eid.isValid() || !scene.isAlive(eid)) return;
-                scene.setMaterialTags(eid, tags);
-                const u32 sl = scene.toDense(eid);
-                const u32 mIdx = scene.meshIndices()[sl];
-                if (meshes && mIdx < meshes->size()) {
-                    (*meshes)[mIdx].triMaterialIds.clear();
-                    (*meshes)[mIdx].materialPalette.clear();
-                    scene.applyMaterialTagsToMesh(eid, (*meshes)[mIdx]);
+            auto beforeBindings = captureTagBindings(scene, beforeTags);
+            auto afterBindings  = captureTagBindings(scene, afterTags);
+            const u32 origMi = scene.meshIndices()[slot];
+            u32 targetMi = origMi;
+            const bool didCow = (meshes && origMi < meshes->size() && isMeshSlotShared(scene, id, origMi));
+            if (didCow) {
+                targetMi = static_cast<u32>(meshes->size());
+                meshes->push_back((*meshes)[origMi]);
+            }
+            auto applyTags = [meshes, ownerGuid, origMi, targetMi, didCow, resolveTagBindings](
+                SceneStore& self, const std::vector<TagMatBinding>& bindings, bool isUndoStep) {
+                const EntityId eid = self.findByGuid(ownerGuid);
+                if (!eid.isValid() || !self.isAlive(eid)) return;
+                self.setMaterialTags(eid, resolveTagBindings(self, bindings));
+                if (meshes) {
+                    const u32 desiredMi = isUndoStep ? origMi : targetMi;
+                    if (didCow && desiredMi < meshes->size()) {
+                        self.setMeshIndex(eid, desiredMi, (*meshes)[desiredMi].sphere);
+                    }
+                    if (!(didCow && isUndoStep)) {
+                        const u32 mIdx = self.meshIndices()[self.toDense(eid)];
+                        if (mIdx < meshes->size()) {
+                            (*meshes)[mIdx].triMaterialIds.clear();
+                            (*meshes)[mIdx].materialPalette.clear();
+                            self.applyMaterialTagsToMesh(eid, (*meshes)[mIdx]);
+                        }
+                    }
                 }
             };
 
-            applyTags(afterTags);
+            applyTags(scene, afterBindings, false);
             HistoryCustomOp op{};
-            op.approxBytes = sizeof(MaterialFaceTag) * (beforeTags.size() + afterTags.size()) + 512u;
-            op.undoFn = [applyTags, b = std::move(beforeTags)]() { applyTags(b); };
-            op.redoFn = [applyTags, a = std::move(afterTags)]() { applyTags(a); };
+            op.approxBytes = sizeof(TagMatBinding) * (beforeBindings.size() + afterBindings.size()) + 512u;
+            if (meshes && origMi < meshes->size()) op.meshLeases.push_back(origMi);
+            if (didCow && targetMi != origMi) op.meshLeases.push_back(targetMi);
+            op.sceneUndoFn = [applyTags, b = std::move(beforeBindings)](SceneStore& self) { applyTags(self, b, true); };
+            op.sceneRedoFn = [applyTags, a = std::move(afterBindings)](SceneStore& self) { applyTags(self, a, false); };
             scene.commitHistory(HistoryEntry{"Assign Material Mask", {std::move(op)}});
             return {true, "Assigned masked material", id};
         });
@@ -455,23 +526,40 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
             }
 
             const Guid128 ownerGuid = scene.guids()[sl];
-            auto applySurfs = [&scene, meshes, ownerGuid](const std::vector<NamedSurfaceDef>& s) {
-                const EntityId eid = scene.findByGuid(ownerGuid);
-                if (!eid.isValid() || !scene.isAlive(eid)) return;
-                scene.setNamedSurfaces(eid, s);
-                const u32 slot = scene.toDense(eid);
-                const u32 mIdx = scene.meshIndices()[slot];
-                if (meshes && mIdx < meshes->size()) {
-                    (*meshes)[mIdx].triMaterialIds.clear();
-                    (*meshes)[mIdx].materialPalette.clear();
-                    scene.applyMaterialTagsToMesh(eid, (*meshes)[mIdx]);
+            const u32 origMi = scene.meshIndices()[sl];
+            u32 targetMi = origMi;
+            const bool didCow = (meshes && origMi < meshes->size() && isMeshSlotShared(scene, id, origMi));
+            if (didCow) {
+                targetMi = static_cast<u32>(meshes->size());
+                meshes->push_back((*meshes)[origMi]);
+            }
+            auto applySurfs = [meshes, ownerGuid, origMi, targetMi, didCow](
+                SceneStore& self, const std::vector<NamedSurfaceDef>& s, bool isUndoStep) {
+                const EntityId eid = self.findByGuid(ownerGuid);
+                if (!eid.isValid() || !self.isAlive(eid)) return;
+                self.setNamedSurfaces(eid, s);
+                if (meshes) {
+                    const u32 desiredMi = isUndoStep ? origMi : targetMi;
+                    if (didCow && desiredMi < meshes->size()) {
+                        self.setMeshIndex(eid, desiredMi, (*meshes)[desiredMi].sphere);
+                    }
+                    if (!(didCow && isUndoStep)) {
+                        const u32 mIdx = self.meshIndices()[self.toDense(eid)];
+                        if (mIdx < meshes->size()) {
+                            (*meshes)[mIdx].triMaterialIds.clear();
+                            (*meshes)[mIdx].materialPalette.clear();
+                            self.applyMaterialTagsToMesh(eid, (*meshes)[mIdx]);
+                        }
+                    }
                 }
             };
-            applySurfs(after);
+            applySurfs(scene, after, false);
             HistoryCustomOp op{};
             op.approxBytes = 256u * (before.size() + after.size() + 1u);
-            op.undoFn = [applySurfs, b = std::move(before)]() { applySurfs(b); };
-            op.redoFn = [applySurfs, a = std::move(after)]() { applySurfs(a); };
+            if (meshes && origMi < meshes->size()) op.meshLeases.push_back(origMi);
+            if (didCow && targetMi != origMi) op.meshLeases.push_back(targetMi);
+            op.sceneUndoFn = [applySurfs, b = std::move(before)](SceneStore& self) { applySurfs(self, b, true); };
+            op.sceneRedoFn = [applySurfs, a = std::move(after)](SceneStore& self) { applySurfs(self, a, false); };
             scene.commitHistory(HistoryEntry{"Edit Named Surfaces", {std::move(op)}});
             return {true, emitList()};
         });
