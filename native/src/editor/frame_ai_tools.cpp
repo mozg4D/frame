@@ -1447,6 +1447,8 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 if (hierarchyOwner) return {false, "inputs require a generator"};
             }
             const auto sources = inputs ? std::span<const EntityId>(*inputs) : std::span<const EntityId>{};
+            const bool hasExplicitInputs = (inputs != nullptr);
+            const EntityId explicitParent = (parentArg && parentArg->isValid()) ? *parentArg : EntityId::invalid();
 
             CommandResult res{};
             const bool solid = t == "cube" || t == "cylinder" || t == "tube" || t == "sphere" ||
@@ -1468,14 +1470,16 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 }
                 std::string mStr;
                 if (extractJsonStringField(pView, "mode", mStr) && mStr == "organic") patch.mode = SplinePatchMode::Organic;
-                res = createPatch(scene, patch, sources);
+                res = createPatch(scene, patch, sources, explicitParent, hasExplicitInputs);
             } else if (profileGenerator) {
                 const auto kind = t == "extrude" ? EntityKind::Extrude : t == "lathe" ? EntityKind::Lathe : EntityKind::Sweep;
-                res = createProfileGenerator(scene, kind, sources);
+                const std::optional<std::span<const EntityId>> optSrc = hasExplicitInputs
+                    ? std::optional<std::span<const EntityId>>(sources) : std::nullopt;
+                res = createProfileGenerator(scene, kind, optSrc, 0.01, 0.0, explicitParent);
             } else if (t == "boolean") {
-                res = createBoolean(scene, sources);
+                res = createBoolean(scene, sources, explicitParent, hasExplicitInputs);
             } else if (t == "unite") {
-                res = createUnite(scene, {}, sources);
+                res = createUnite(scene, {}, sources, explicitParent, hasExplicitInputs);
             } else if (hierarchyOwner) {
                 const auto* name = CommandBus::getArg<std::string>(args, "name");
                 const auto label = name ? std::string_view{*name} : std::string_view{};
@@ -1568,9 +1572,9 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 commitCreationWithSelection(scene, std::move(history), id, std::move(beforeSelection));
                 res = {true, "Created " + displayName, id};
             } else if (t == "symmetry") {
-                res = createSymmetry(scene, 0, sources);
+                res = createSymmetry(scene, 0, sources, explicitParent, hasExplicitInputs);
             } else if (t == "cloner") {
-                res = createCloner(scene, ClonerMode::Grid, sources);
+                res = createCloner(scene, ClonerMode::Grid, sources, explicitParent, hasExplicitInputs);
             } else if (t == "light" || t == "infinite" || t == "pointlight" || t == "sunlight" || t == "point light" || t == "directional light") {
                 bool isPt = (t == "pointlight" || t == "point light");
                 extractJsonBoolField(pView, "point", isPt);
@@ -1621,7 +1625,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 if (!hierarchyOwner) {
                     if (const auto* nm = CommandBus::getArg<std::string>(args, "name"))
                         scene.setName(res.affectedEntity, *nm);
-                    if (!solid && parentArg && parentArg->isValid())
+                    if (!solid && parentArg && parentArg->isValid() && scene.parentOf(res.affectedEntity) != *parentArg)
                         scene.reparentEntity(res.affectedEntity, *parentArg, true, false);
                     if (!pView.empty()) applyCanonicalParamsJson(res.affectedEntity, pView);
                     scene.refreshLastCreateUndoSnapshot(res.affectedEntity, sources);
@@ -2757,6 +2761,17 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                             created.empty() ? EntityId::invalid() : created[0]};
                 }
             }
+            // Evaluate hierarchy and CAD generators BEFORE baking so dirty/reloaded/undone
+            // nested generators (e.g. Boolean(Unite(...))) have fresh meshes ready (C-142).
+            {
+                JobSystem jobs(1);
+                scene.evaluateHierarchy(jobs);
+                if (meshes && scene.hasCadGenerators()) {
+                    std::vector<u32> reb;
+                    scene.evaluateCadGenerators(*meshes, reb);
+                    scene.evaluateHierarchy(jobs);
+                }
+            }
             const auto baked = scene.bakeGeneratorToEntities(id, true);
             if (baked.empty()) return {false, "Selected entity is not an active generator"};
             CommandResult r{true, "Baked " + std::to_string(baked.size()) + " entity(s)", baked.front()};
@@ -3026,21 +3041,80 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 if (keepRaw.insert(sub.raw).second) queue.push_back(sub);
             }
         };
-        for (size_t qi = 0; qi < queue.size(); ++qi) {
-            const EntityId cur = queue[qi];
-            enqueueWithSubtree(cur);
-            if (const auto* ip = scene.instanceParams(cur); ip && ip->sourceGuid.isValid()) {
-                enqueueWithSubtree(scene.findByGuid(ip->sourceGuid));
+        std::unordered_set<std::string> wantedRootRecIds;
+        std::vector<std::string> rootRecQueue;
+        const AuthorEnvelope* rootEnv = scene.authorData().find(Guid128{});
+        auto enqueueAuthorRecordRefs = [&](const AuthorRecord& rec) {
+            auto handleRef = [&](bool unresolved, const std::string& owner, const std::string& kind, const std::string& rid) {
+                if (unresolved || owner.empty()) return;
+                if (owner == "scene") {
+                    if (kind == "record" && !rid.empty() && rootEnv && rootEnv->records.contains(rid)) {
+                        if (wantedRootRecIds.insert(rid).second) rootRecQueue.push_back(rid);
+                    }
+                } else if (auto og = Guid128::fromHex(owner)) {
+                    enqueueWithSubtree(scene.findByGuid(*og));
+                }
+            };
+            if (!rec.refsJson.empty()) {
+                for (const auto& rj : rec.refsJson) {
+                    SimpleJson rv{};
+                    if (!parseSimpleJson(rj, rv) || rv.k != SimpleJson::K::Obj) continue;
+                    bool unresolved = false;
+                    if (const SimpleJson* u = rv.find("unresolved"); u && u->k == SimpleJson::K::Bool) unresolved = u->b;
+                    std::string owner, kind, rid;
+                    if (const SimpleJson* o = rv.find("owner"); o && o->k == SimpleJson::K::Str) owner = o->s;
+                    if (const SimpleJson* k = rv.find("kind");  k && k->k == SimpleJson::K::Str) kind = k->s;
+                    if (const SimpleJson* idv = rv.find("id");  idv && idv->k == SimpleJson::K::Str) rid = idv->s;
+                    handleRef(unresolved, owner, kind, rid);
+                }
+            } else if (!rec.rawRefsValue.empty()) {
+                hash::FrameValue fv{};
+                if (hash::decodeFrameValue(rec.rawRefsValue, fv) && fv.kind == hash::FrameValue::Kind::Array) {
+                    for (const auto& item : fv.arrayVal) {
+                        if (item.kind != hash::FrameValue::Kind::Object) continue;
+                        bool unresolved = false;
+                        if (const auto* u = item.findKey("unresolved"); u && u->kind == hash::FrameValue::Kind::Bool) unresolved = u->boolVal;
+                        std::string owner, kind, rid;
+                        if (const auto* o = item.findKey("owner"); o && o->kind == hash::FrameValue::Kind::String) owner = o->strVal;
+                        if (const auto* k = item.findKey("kind");  k && k->kind == hash::FrameValue::Kind::String) kind = k->strVal;
+                        if (const auto* idv = item.findKey("id");  idv && idv->kind == hash::FrameValue::Kind::String) rid = idv->strVal;
+                        handleRef(unresolved, owner, kind, rid);
+                    }
+                }
             }
-            if (const auto* tp = scene.targetParams(cur); tp && tp->targetGuid.isValid()) {
-                enqueueWithSubtree(scene.findByGuid(tp->targetGuid));
+        };
+        size_t qi = 0, rqi = 0;
+        while (qi < queue.size() || rqi < rootRecQueue.size()) {
+            while (qi < queue.size()) {
+                const EntityId cur = queue[qi++];
+                enqueueWithSubtree(cur);
+                if (const auto* ip = scene.instanceParams(cur); ip && ip->sourceGuid.isValid()) {
+                    enqueueWithSubtree(scene.findByGuid(ip->sourceGuid));
+                }
+                if (const auto* tp = scene.targetParams(cur); tp && tp->targetGuid.isValid()) {
+                    enqueueWithSubtree(scene.findByGuid(tp->targetGuid));
+                }
+                if (const auto* cp = scene.clonerParams(cur); cp && cp->targetGuid.isValid()) {
+                    enqueueWithSubtree(scene.findByGuid(cp->targetGuid));
+                }
+                if (const auto* pt = scene.physicsTag(cur)) {
+                    for (const Guid128& cg : pt->colliderEntityGuids) {
+                        if (cg.isValid()) enqueueWithSubtree(scene.findByGuid(cg));
+                    }
+                }
+                if (const AuthorEnvelope* env = scene.authorData().find(scene.guids()[scene.toDense(cur)])) {
+                    for (const auto& [rid, rec] : env->records) {
+                        (void)rid;
+                        enqueueAuthorRecordRefs(rec);
+                    }
+                }
             }
-            if (const auto* cp = scene.clonerParams(cur); cp && cp->targetGuid.isValid()) {
-                enqueueWithSubtree(scene.findByGuid(cp->targetGuid));
-            }
-            if (const auto* pt = scene.physicsTag(cur)) {
-                for (const Guid128& cg : pt->colliderEntityGuids) {
-                    if (cg.isValid()) enqueueWithSubtree(scene.findByGuid(cg));
+            while (rqi < rootRecQueue.size()) {
+                const std::string& rid = rootRecQueue[rqi++];
+                if (rootEnv) {
+                    if (auto it = rootEnv->records.find(rid); it != rootEnv->records.end()) {
+                        enqueueAuthorRecordRefs(it->second);
+                    }
                 }
             }
         }
@@ -3078,6 +3152,19 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 }
             }
             subset.restoreEntitySnapshot(snap);
+        }
+        if (!wantedRootRecIds.empty() && rootEnv) {
+            AuthorEnvelope subsetRoot{};
+            subsetRoot.version  = rootEnv->version;
+            subsetRoot.revision = rootEnv->revision;
+            for (const auto& rid : wantedRootRecIds) {
+                if (auto it = rootEnv->records.find(rid); it != rootEnv->records.end()) {
+                    subsetRoot.records.emplace(rid, it->second);
+                }
+            }
+            if (!subsetRoot.records.empty()) {
+                subset.authorData().restoreEnvelope(Guid128{}, std::move(subsetRoot));
+            }
         }
         subset.animation().timeline() = scene.animation().timeline();
         for (const auto& tr : scene.animation().tracks()) {

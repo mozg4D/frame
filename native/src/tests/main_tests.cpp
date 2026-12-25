@@ -22614,6 +22614,350 @@ static void testAxisTravelBeltStockAndSurfaces(JobSystem& jobs) {
             CHECK(std::abs(mv.x - exactVal) < 1e-14,
                   "B-22: morph_math::samplePoseTrack matches analytic cubic Bezier at steep handle f=5e-10");
         }
+
+        // U3m Batch 1 regressions: C-143, C-135, C-136, C-147 + root closure, C-62, Plant/Car COW,
+        // C-138, C-137, C-144, C-141, C-142, C-145, C-146.
+        {
+            auto callU3m = [](editor::CommandBus& bus, SceneStore& sc, const std::string& tool, const std::string& args) {
+                return editor::executeFrameAiJson("{\"op\":\"call\",\"tool\":\"" + tool + "\",\"args\":" + args + "}", bus, sc);
+            };
+            auto isHex32 = [](const std::string& s) {
+                if (s.size() != 32u) return false;
+                for (char c : s) {
+                    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+                }
+                return true;
+            };
+            auto b64Enc = [](const std::string& in) {
+                static constexpr char kTab[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+                std::string out;
+                for (size_t i = 0; i < in.size(); i += 3u) {
+                    const u32 b0 = static_cast<unsigned char>(in[i]);
+                    const u32 b1 = (i + 1u < in.size()) ? static_cast<unsigned char>(in[i + 1u]) : 0u;
+                    const u32 b2 = (i + 2u < in.size()) ? static_cast<unsigned char>(in[i + 2u]) : 0u;
+                    const u32 v = (b0 << 16) | (b1 << 8) | b2;
+                    out.push_back(kTab[(v >> 18) & 63u]);
+                    out.push_back(kTab[(v >> 12) & 63u]);
+                    out.push_back((i + 1u < in.size()) ? kTab[(v >> 6) & 63u] : '=');
+                    out.push_back((i + 2u < in.size()) ? kTab[v & 63u] : '=');
+                }
+                return out;
+            };
+
+            // C-143: coalesceUndoEntriesSince preserves exact historyBytes accounting across repeated coalesces.
+            {
+                SceneStore sc;
+                sc.ensureDefaultMaterial();
+                for (int round = 0; round < 10; ++round) {
+                    const u32 mark = static_cast<u32>(sc.undoDepth());
+                    EntityCreateDesc gd{}; gd.kind = EntityKind::Group; gd.name = "G";
+                    sc.createEntityWithUndo(gd, "Step1");
+                    sc.createEntityWithUndo(gd, "Step2");
+                    sc.coalesceUndoEntriesSince(mark, "Coalesced");
+                }
+                while (sc.undo()) {}
+                EntityCreateDesc gd{}; gd.kind = EntityKind::Group; gd.name = "Drop";
+                sc.createEntityWithUndo(gd, "DropRedo");
+                CHECK(sc.historyBytes() < 64u * 1024u, "C-143 coalesceUndoEntriesSince does not leak historyBytes");
+            }
+
+            // C-135: transform.setLiveBatch, transform.apply, and transform.set reject post-inverse overflow atomically.
+            {
+                SceneStore sc; std::vector<CanonicalMesh> ms; sc.setCanonicalMeshesRef(&ms); sc.ensureDefaultMaterial();
+                editor::CommandBus bus; editor::registerCanonicalFrameAiCommands(bus, sc, &ms);
+                EntityCreateDesc pd{}; pd.kind = EntityKind::Group; pd.name = "SmallP";
+                pd.local = Mat4d::scale({0.001, 0.001, 0.001});
+                const EntityId par = sc.createEntity(pd);
+                ms.push_back(primitives::makeCube(1.0f, 1.0f, 1.0f));
+                EntityCreateDesc md{}; md.kind = EntityKind::Mesh; md.name = "Ch"; md.meshIndex = 0u; md.parent = par;
+                const EntityId ch = sc.createEntity(md);
+                EntityCreateDesc sd{}; sd.kind = EntityKind::Mesh; sd.name = "Sib"; sd.meshIndex = 0u;
+                const EntityId sib = sc.createEntity(sd);
+                sc.evaluateHierarchy(jobs);
+                const std::string chHex = sc.guids()[sc.toDense(ch)].toHex();
+                const std::string sibHex = sc.guids()[sc.toDense(sib)].toHex();
+                const std::string rBatch = callU3m(bus, sc, "transform.setLiveBatch",
+                    "{\"coordinates\":\"world\",\"items\":[{\"id\":\"" + sibHex + "\",\"position\":[123,0,0]},{\"id\":\"" + chHex + "\",\"position\":[1e307,0,0]}]}");
+                const std::string rApply = callU3m(bus, sc, "transform.apply",
+                    "{\"ids\":[\"" + chHex + "\"],\"position\":[1e307,0,0]}");
+                const std::string rSet = callU3m(bus, sc, "transform.set",
+                    "{\"ids\":[\"" + sibHex + "\",\"" + chHex + "\"],\"channel\":\"position\",\"axis\":0,\"value\":1e307}");
+                CHECK(rBatch.find("\"ok\":false") != std::string::npos &&
+                      rApply.find("\"ok\":false") != std::string::npos &&
+                      rSet.find("\"ok\":false") != std::string::npos &&
+                      std::abs(sc.localTransforms()[sc.toDense(sib)].translationVec().x) < 1e-9 &&
+                      sc.localFrames()[sc.toDense(ch)].finite(),
+                      "C-135 transform.setLiveBatch/apply/set reject post-inverse overflow atomically");
+            }
+
+            // C-136: mesh.toSplinePatch clears orphaned polygon MorphTag and restores it on Undo.
+            {
+                SceneStore sc; std::vector<CanonicalMesh> ms; sc.setCanonicalMeshesRef(&ms); sc.ensureDefaultMaterial();
+                editor::CommandBus bus; editor::registerCanonicalFrameAiCommands(bus, sc, &ms);
+                ms.push_back(primitives::makeCube(1.0f, 1.0f, 1.0f));
+                EntityCreateDesc md{}; md.kind = EntityKind::Mesh; md.name = "MorphBox"; md.meshIndex = 0u;
+                const EntityId mb = sc.createEntityWithUndo(md, "Create");
+                const std::string hex = sc.guids()[sc.toDense(mb)].toHex();
+                callU3m(bus, sc, "morph.edit", "{\"id\":\"" + hex + "\",\"action\":\"addTag\"}");
+                const std::string rConv = callU3m(bus, sc, "mesh.toSplinePatch", "{\"id\":\"" + hex + "\"}");
+                const bool cleared = rConv.find("\"ok\":true") != std::string::npos &&
+                                     sc.kinds()[sc.toDense(mb)] == EntityKind::SplinePatch &&
+                                     sc.morphTag(mb) == nullptr;
+                const bool restored = sc.undo() && sc.kinds()[sc.toDense(mb)] == EntityKind::Mesh &&
+                                      sc.morphTag(mb) != nullptr && !sc.morphTag(mb)->isSplineDomain;
+                CHECK(cleared && restored, "C-136 mesh.toSplinePatch clears orphaned polygon MorphTag and restores on Undo");
+            }
+
+            // C-147 + Hypothesis #3: SceneClipboard::paste mints canonical 32-hex root AuthorData IDs and remaps inter-record refs.
+            {
+                SceneStore sc; std::vector<CanonicalMesh> ms; sc.setCanonicalMeshesRef(&ms); sc.ensureDefaultMaterial();
+                ms.push_back(primitives::makeCube(1.0f, 1.0f, 1.0f));
+                EntityCreateDesc md{}; md.kind = EntityKind::Mesh; md.name = "Hero"; md.meshIndex = 0u;
+                const EntityId hero = sc.createEntity(md);
+                const Guid128 heroG = sc.guids()[sc.toDense(hero)];
+                AuthorRecord rB{}; rB.id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"; rB.name = "B"; rB.kind = "source"; rB.payload = "b";
+                AuthorRecord rA{}; rA.id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"; rA.name = "A"; rA.kind = "source"; rA.payload = "a";
+                rA.refsJson = {
+                    "{\"kind\":\"object\",\"owner\":\"" + heroG.toHex() + "\"}",
+                    "{\"kind\":\"record\",\"owner\":\"scene\",\"id\":\"" + rB.id + "\"}"
+                };
+                sc.authorData().replace(Guid128{}, rB);
+                sc.authorData().replace(Guid128{}, rA);
+                sc.setSelection(std::array<EntityId, 1>{hero});
+                SceneClipboard clip;
+                CHECK(clip.copySelected(sc), "C-147 clipboard copySelected succeeds");
+                const auto pasted = clip.paste(sc, true);
+                const AuthorEnvelope* env = sc.authorData().find(Guid128{});
+                bool idsOk = pasted.size() == 1u && env && env->records.size() == 4u;
+                bool refRemapped = false;
+                if (idsOk) {
+                    std::unordered_set<std::string> newIds;
+                    for (const auto& [rid, rec] : env->records) {
+                        if (!isHex32(rid) || !isHex32(rec.id)) idsOk = false;
+                        if (rid != rA.id && rid != rB.id) newIds.insert(rid);
+                    }
+                    for (const auto& nid : newIds) {
+                        for (const auto& rj : env->records.at(nid).refsJson) {
+                            if (rj.find("\"owner\":\"scene\"") != std::string::npos) {
+                                for (const auto& other : newIds) {
+                                    if (other != nid && rj.find(other) != std::string::npos) refRemapped = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                CHECK(idsOk && refRemapped, "C-147 clipboard paste allocates canonical 32-hex root AuthorData IDs and remaps inter-record refs");
+            }
+
+            // C-62: mesh.edit({op:"slice"}) assigns face tags to generated cap triangles.
+            {
+                SceneStore sc; std::vector<CanonicalMesh> ms; sc.setCanonicalMeshesRef(&ms); sc.ensureDefaultMaterial();
+                editor::CommandBus bus; editor::registerCanonicalFrameAiCommands(bus, sc, &ms);
+                ms.push_back(primitives::makeCube(0.4f, 0.4f, 0.4f));
+                EntityCreateDesc md{}; md.kind = EntityKind::Mesh; md.name = "CutBox"; md.meshIndex = 0u;
+                const EntityId cube = sc.createEntity(md);
+                MaterialRecord mat{}; mat.uid = sc.allocateFreshGuid(); mat.name = "Red";
+                const u32 mid = sc.addMaterial(mat);
+                MaterialFaceTag tg{}; tg.tagUid = sc.allocateFreshGuid(); tg.materialId = mid;
+                for (u32 f = 0; f < 12u; ++f) tg.faceIndices.push_back(f);
+                sc.setMaterialTags(cube, {tg});
+                const auto r = bus.dispatch("mesh.edit", {{"id", cube}, {"op", std::string("slice")}});
+                const u32 newTris = static_cast<u32>(ms[sc.meshIndices()[sc.toDense(cube)]].indices.size() / 3u);
+                const auto* tags = sc.materialTags(cube);
+                CHECK(r.ok && newTris > 0u && tags && !tags->empty() && (*tags)[0].faceIndices.size() == newTris,
+                      "C-62 slice preserves face-tag coverage on cap triangles");
+            }
+
+            // Hypothesis #1 & #2: Plant species-switch Undo restores materialTags; Car preset COW isolates sibling Car with 0 leaked mats on Undo.
+            {
+                SceneStore sc; std::vector<CanonicalMesh> ms; sc.setCanonicalMeshesRef(&ms); sc.ensureDefaultMaterial();
+                MaterialRecord bark{}; bark.uid = sc.allocateFreshGuid(); bark.name = "Bark";
+                const u32 barkId = sc.addMaterial(bark);
+                plants::PlantParams pp{}; pp.preset = plants::PlantPreset::Oak;
+                EntityCreateDesc pd{}; pd.kind = EntityKind::Plant; pd.name = "Oak"; pd.plantParams = pp;
+                const EntityId tree = sc.createEntity(pd);
+                MaterialFaceTag bt{}; bt.tagUid = sc.allocateFreshGuid(); bt.materialId = barkId; bt.faceIndices = {0u, 1u};
+                sc.setMaterialTags(tree, {bt});
+                plants::PlantParams pine = pp; pine.preset = plants::PlantPreset::Pine;
+                sc.setPlantParams(tree, pine, true);
+                const bool uPlant = sc.undo() && sc.plantParams(tree)->preset == plants::PlantPreset::Oak &&
+                                    sc.materialTags(tree) && sc.materialTags(tree)->size() == 1u;
+                CHECK(uPlant, "Plant species-switch Undo restores custom/species materialTags");
+
+                MaterialRecord paint{}; paint.uid = sc.allocateFreshGuid(); paint.name = "Car Paint"; paint.h = 210.0; paint.s = 80.0; paint.l = 50.0;
+                const u32 paintId = sc.addMaterial(paint);
+                const size_t matsBefore = sc.materials().size();
+                ms.push_back(primitives::makeCube(1.0f, 1.0f, 1.0f));
+                ms[0].materialPalette = {paintId};
+                EntityCreateDesc cd{}; cd.kind = EntityKind::StockAsset; cd.name = "CarA"; cd.meshIndex = 0u;
+                cd.stockAssetParams.kind = "car"; cd.stockAssetParams.preset = "blue";
+                const EntityId carA = sc.createEntity(cd);
+                MaterialFaceTag ct{}; ct.tagUid = sc.allocateFreshGuid(); ct.materialId = paintId; ct.faceIndices = {0u};
+                sc.setMaterialTags(carA, {ct});
+                EntityCreateDesc cd2 = cd; cd2.name = "CarB";
+                const EntityId carB = sc.createEntity(cd2);
+                MaterialFaceTag ct2 = ct; ct2.tagUid = sc.allocateFreshGuid();
+                sc.setMaterialTags(carB, {ct2});
+                const bool applied = sc.applyStockCarColorPreset(carB, "red", true);
+                const u32 bMat = (*sc.materialTags(carB))[0].materialId;
+                const bool isolated = applied && bMat != paintId &&
+                                      std::abs(sc.materials()[paintId].h - 210.0) < 1e-6 &&
+                                      sc.materials().size() == matsBefore + 1u;
+                const bool uCar = isolated && sc.undo() && sc.materials().size() == matsBefore &&
+                                  (*sc.materialTags(carB))[0].materialId == paintId;
+                const bool rCar = uCar && sc.redo() && sc.materials().size() == matsBefore + 1u &&
+                                  (*sc.materialTags(carB))[0].materialId != paintId;
+                CHECK(isolated && uCar && rCar, "Car preset COW isolates duplicated Car and Undo/Redo leaks zero materials");
+            }
+
+            // C-138, C-137, C-144: EXE Player traversal, FileInstance traversal, base64 temp dir isolation.
+            {
+                const auto root = std::filesystem::temp_directory_path() / "frame_u3m_sec_test";
+                const auto sub = root / "proj";
+                std::error_code ec;
+                std::filesystem::remove_all(root, ec);
+                std::filesystem::create_directories(sub, ec);
+                const std::string canary = "U3M_SEC_CANARY_42";
+                { std::ofstream f(root / "secret.txt", std::ios::binary); f << canary; }
+                const auto stub = root / "stub.exe";
+                { std::ofstream f(stub, std::ios::binary); f << std::string(512u, 'X'); }
+
+                // C-138
+                SceneStore pSc; std::vector<CanonicalMesh> pMs; pSc.ensureDefaultMaterial();
+                TextureAssetRecord pTa{}; pTa.uid = pSc.allocateFreshGuid(); pTa.path = "../secret.txt";
+                pSc.addTextureAsset(pTa);
+                io::ExePlayerExportOptions eOpts{}; eOpts.hostExePath = stub; eOpts.sceneBaseDir = sub; eOpts.appRootDir = sub;
+                std::string pErr;
+                CHECK(!io::exportSceneToExePlayerFile(pSc, pMs, root / "out.exe", eOpts, &pErr),
+                      "C-138 EXE Player export rejects ../ path traversal");
+
+                // C-137
+                SceneStore extSc; std::vector<CanonicalMesh> extMs; extSc.setCanonicalMeshesRef(&extMs); extSc.ensureDefaultMaterial();
+                TextureAssetRecord eTa{}; eTa.uid = extSc.allocateFreshGuid(); eTa.path = "../secret.txt";
+                extSc.addTextureAsset(eTa);
+                extMs.push_back(primitives::makeCube(1.0f, 1.0f, 1.0f));
+                EntityCreateDesc eMd{}; eMd.kind = EntityKind::Mesh; eMd.name = "M"; eMd.meshIndex = 0u;
+                extSc.createEntity(eMd);
+                std::vector<u8> hBytes; hash::exportSceneToHash(extSc, extMs, hBytes);
+                { std::ofstream f(sub / "ext.hash", std::ios::binary); f.write(reinterpret_cast<const char*>(hBytes.data()), static_cast<std::streamsize>(hBytes.size())); }
+                SceneStore fiSc; std::vector<CanonicalMesh> fiMs; fiSc.setCanonicalMeshesRef(&fiMs); fiSc.ensureDefaultMaterial();
+                EntityCreateDesc fiD{}; fiD.kind = EntityKind::Instance; fiD.name = "FI"; fiD.instanceParams.externalFile = "ext.hash";
+                fiSc.createEntity(fiD);
+                io::FileInstanceManager mgr; std::vector<u32> chg;
+                mgr.syncExternalInstances(fiSc, fiMs, jobs, sub, false, chg);
+                bool fiLeaked = false;
+                for (const auto& ta : fiSc.textureAssets()) {
+                    if (std::string(ta.encodedBytes.begin(), ta.encodedBytes.end()).find(canary) != std::string::npos) fiLeaked = true;
+                }
+                CHECK(!fiLeaked, "C-137 FileInstance blocks ../ texture exfiltration");
+
+                // C-144
+                const auto sibTex = std::filesystem::temp_directory_path() / "frame_u3m_sib.txt";
+                const auto sibMtl = std::filesystem::temp_directory_path() / "frame_u3m_sib.mtl";
+                { std::ofstream f(sibTex, std::ios::binary); f << canary; }
+                { std::ofstream f(sibMtl, std::ios::binary); f << "newmtl M\nKd 1 0 0\nmap_Kd frame_u3m_sib.txt\n"; }
+                SceneStore oSc; std::vector<CanonicalMesh> oMs; oSc.setCanonicalMeshesRef(&oMs); oSc.ensureDefaultMaterial();
+                editor::CommandBus oBus; editor::registerCanonicalFrameAiCommands(oBus, oSc, &oMs);
+                const std::string objB64 = b64Enc("mtllib frame_u3m_sib.mtl\nusemtl M\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n");
+                const std::string rOpen = callU3m(oBus, oSc, "scene.open", "{\"base64\":\"" + objB64 + "\",\"name\":\"t.obj\"}");
+                bool tmpLeaked = false;
+                for (const auto& ta : oSc.textureAssets()) {
+                    if (std::string(ta.encodedBytes.begin(), ta.encodedBytes.end()).find(canary) != std::string::npos) tmpLeaked = true;
+                }
+                std::filesystem::remove(sibTex, ec);
+                std::filesystem::remove(sibMtl, ec);
+                std::filesystem::remove_all(root, ec);
+                CHECK(rOpen.find("\"ok\":true") != std::string::npos && !tmpLeaked,
+                      "C-144 base64 scene.open isolates staging from shared temp directory");
+            }
+
+            // C-141, C-142, C-145, C-146: generator parent, convert eval, subset AuthorData closure, sampleTransforms GUID.
+            {
+                SceneStore sc; std::vector<CanonicalMesh> ms; sc.setCanonicalMeshesRef(&ms); sc.ensureDefaultMaterial();
+                editor::CommandBus bus; editor::registerCanonicalFrameAiCommands(bus, sc, &ms);
+
+                // C-141
+                callU3m(bus, sc, "scene.create", "{\"type\":\"group\",\"name\":\"Par\"}");
+                const EntityId par = sc.selectedEntity();
+                const std::string parHex = sc.guids()[sc.toDense(par)].toHex();
+                const std::string rU = callU3m(bus, sc, "scene.create", "{\"type\":\"unite\",\"name\":\"ChildU\",\"parent\":\"" + parHex + "\"}");
+                const EntityId cu = sc.selectedEntity();
+                CHECK(rU.find("\"ok\":true") != std::string::npos && sc.parentOf(cu) == par && !sc.parentOf(par).isValid(),
+                      "C-141 scene.create generator with explicit selected parent does not invert hierarchy");
+
+                // C-146
+                const std::string rSamp = callU3m(bus, sc, "animation.sampleTransforms", "{\"ids\":[\"" + parHex + "\"],\"timeSec\":0.0}");
+                CHECK(rSamp.find("\\\"id\\\":\\\"" + parHex + "\\\"") != std::string::npos,
+                      "C-146 animation.sampleTransforms emits canonical 32-hex GUID id");
+
+                // C-145
+                ms.push_back(primitives::makeCube(1.0f, 1.0f, 1.0f));
+                EntityCreateDesc dA{}; dA.kind = EntityKind::Mesh; dA.name = "PartA"; dA.meshIndex = 0u;
+                const EntityId eA = sc.createEntity(dA);
+                EntityCreateDesc dB{}; dB.kind = EntityKind::Mesh; dB.name = "DepB"; dB.meshIndex = 0u;
+                const EntityId eB = sc.createEntity(dB);
+                const Guid128 gA = sc.guids()[sc.toDense(eA)], gB = sc.guids()[sc.toDense(eB)];
+                AuthorRecord rec{}; rec.id = "33333333333333333333333333333333"; rec.name = "RefB"; rec.kind = "source"; rec.payload = "1";
+                rec.refsJson = {"{\"kind\":\"object\",\"owner\":\"" + gB.toHex() + "\"}"};
+                sc.authorData().replace(gA, rec);
+                const auto subPath = std::filesystem::temp_directory_path() / "frame_u3m_sub.hash";
+                const std::string rSave = callU3m(bus, sc, "scene.saveAs",
+                    "{\"path\":\"" + subPath.generic_string() + "\",\"ids\":[\"" + gA.toHex() + "\"]}");
+                SceneStore subSc; std::vector<CanonicalMesh> subMs; subSc.setCanonicalMeshesRef(&subMs);
+                hash::HashDocument doc{}; hash::HashImportResult hir{};
+                const bool subOk = rSave.find("\"ok\":true") != std::string::npos &&
+                                   hash::loadHashFile(subPath, doc) &&
+                                   hash::importHashToScene(doc, subSc, subMs, jobs, hir) &&
+                                   subSc.findByGuid(gA).isValid() && subSc.findByGuid(gB).isValid();
+                std::error_code ec; std::filesystem::remove(subPath, ec);
+                CHECK(subOk, "C-145 subset HASH export preserves AuthorData refs dependency closure");
+
+                // C-142: scene.convert evaluates dirty CAD generators before baking nested Boolean(Unite),
+                // and Boolean_Subtract(Unite(Cube, Sphere), Cylinder) stays watertight across Unite settings.
+                SceneStore cvSc; std::vector<CanonicalMesh> cvMs; cvSc.setCanonicalMeshesRef(&cvMs); cvSc.ensureDefaultMaterial();
+                editor::CommandBus cvBus; editor::registerCanonicalFrameAiCommands(cvBus, cvSc, &cvMs);
+                callU3m(cvBus, cvSc, "scene.create", "{\"type\":\"cube\",\"name\":\"C1\",\"params\":{\"size x\":200,\"size y\":200,\"size z\":200}}");
+                const std::string h1 = cvSc.guids()[cvSc.toDense(cvSc.selectedEntity())].toHex();
+                callU3m(cvBus, cvSc, "scene.create", "{\"type\":\"sphere\",\"name\":\"S1\",\"params\":{\"diameter\":240,\"angle approximation\":30}}");
+                const std::string h2 = cvSc.guids()[cvSc.toDense(cvSc.selectedEntity())].toHex();
+                callU3m(cvBus, cvSc, "scene.create", "{\"type\":\"cylinder\",\"name\":\"Cy\",\"params\":{\"diameter\":120,\"height\":300,\"angle approximation\":30}}");
+                const std::string h3 = cvSc.guids()[cvSc.toDense(cvSc.selectedEntity())].toHex();
+                const EntityId cyId = cvSc.findByGuid(*Guid128::fromHex(h3));
+                const CanonicalMesh cyMesh = cvMs[cvSc.meshIndices()[cvSc.toDense(cyId)]];
+                std::vector<f32> cyPos;
+                cyPos.reserve(cyMesh.positions.size() * 3u);
+                for (const auto& p : cyMesh.positions) { cyPos.push_back(p.x); cyPos.push_back(p.y); cyPos.push_back(p.z); }
+                cad::boolean_kernel::RawPart rpCy{cyPos.data(), static_cast<u32>(cyMesh.positions.size()), cyMesh.indices.data(), static_cast<u32>(cyMesh.indices.size()), nullptr};
+                for (const auto& [uRes, uFast] : std::vector<std::pair<int, bool>>{{12, true}, {16, true}, {24, false}, {32, false}}) {
+                    const std::string uArgs = "{\"type\":\"unite\",\"name\":\"U\",\"inputs\":[\"" + h1 + "\",\"" + h2 +
+                                              "\"],\"params\":{\"resolution\":" + std::to_string(uRes) + ",\"fast\":" + (uFast ? "true" : "false") + "}}";
+                    callU3m(cvBus, cvSc, "scene.create", uArgs);
+                    const EntityId uEnt = cvSc.selectedEntity();
+                    const u32 uMi = cvSc.meshIndices()[cvSc.toDense(uEnt)];
+                    CHECK(uMi < cvMs.size() && !cvMs[uMi].indices.empty(), "C-142 Unite operand built cleanly");
+                    if (uMi < cvMs.size()) {
+                        const CanonicalMesh& uMesh = cvMs[uMi];
+                        std::vector<f32> uPos;
+                        uPos.reserve(uMesh.positions.size() * 3u);
+                        for (const auto& p : uMesh.positions) { uPos.push_back(p.x); uPos.push_back(p.y); uPos.push_back(p.z); }
+                        cad::boolean_kernel::RawPart rpU{uPos.data(), static_cast<u32>(uMesh.positions.size()), uMesh.indices.data(), static_cast<u32>(uMesh.indices.size()), nullptr};
+                        const auto br = cad::boolean_kernel::evaluateBoolean3D(
+                            cad::boolean_kernel::Op::Difference, {&rpU, 1}, {&rpCy, 1}, {}, {}, &jobs);
+                        CHECK(br.ok && br.report.trusted && br.report.watertight &&
+                              br.report.postTransfer.boundaryEdges == 0u && br.report.postTransfer.nonManifoldEdges == 0u,
+                              "C-142 Boolean_Subtract(Unite(Cube, Sphere), Cylinder) stays watertight");
+                    }
+                }
+                callU3m(cvBus, cvSc, "scene.create", "{\"type\":\"unite\",\"name\":\"U1\",\"inputs\":[\"" + h1 + "\",\"" + h2 + "\"],\"params\":{\"resolution\":12,\"fast\":true}}");
+                const std::string hU = cvSc.guids()[cvSc.toDense(cvSc.selectedEntity())].toHex();
+                callU3m(cvBus, cvSc, "scene.create", "{\"type\":\"boolean\",\"name\":\"B1\",\"inputs\":[\"" + hU + "\",\"" + h3 + "\"]}");
+                const std::string hB = cvSc.guids()[cvSc.toDense(cvSc.selectedEntity())].toHex();
+                cvSc.markCadDirty();
+                const std::string rConv = callU3m(cvBus, cvSc, "scene.convert", "{\"id\":\"" + hB + "\"}");
+                CHECK(rConv.find("\"ok\":true") != std::string::npos,
+                      "C-142 scene.convert evaluates dirty CAD generators before baking nested Boolean(Unite)");
+            }
+        }
     }
 }
 

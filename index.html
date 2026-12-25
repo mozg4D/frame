@@ -15495,8 +15495,7 @@ const FrameSceneControl=(()=>{
  const ID_RE=/^[A-Za-z0-9_.:-]{1,128}$/,BG_BAD=/[;{}<>]/;
  const entries=new Map(),defaultMounted=new Map(),geometry=createFrameDocumentationGeometry('frame-control-window-v1'),inline=!!globalThis.frameHTMLPlayer;
  let child=inline?window:null,activeDocument=null,navigationOwners=0,seq=0,overlayHost=null,overlayHostObserver=null;
- let defaultMode = 'auto', defaultOverlayEl = null, defaultOverlayOpen = false,
-   defaultConfig = {
+ const makeDefaultConfig=()=>({
    anchor: 'top-left',
    x: 16,
    y: 16,
@@ -15513,7 +15512,9 @@ const FrameSceneControl=(()=>{
    title: 'Scene Control | Frame',
    resizable: true,
    background: '#202020'
- };
+ });
+ let defaultMode = 'auto', defaultOverlayEl = null, defaultOverlayOpen = false,
+   defaultConfig = makeDefaultConfig();
  const instruction = 'Scene Control runs AI-written code that can extend any part of Frame: add interfaces, tools, custom objects and behavior. Tell your AI assistant what you want and ask it to use Scene Control.';
  const report=error=>console.error('Scene Control panel failed',error);
  const isFullscreen=()=>typeof document!=='undefined'&&!!(document.fullscreenElement||document.webkitFullscreenElement);
@@ -15679,20 +15680,27 @@ const FrameSceneControl=(()=>{
    defaultNavigation:entry.defaultNavigation,computedRect:entry.computedRect?{...entry.computedRect}:null
   };
  }
- function claimNav(slot,owns){
-  slot.ownsNavigation=!!owns;
-  if(slot.ownsNavigation&&++navigationOwners===1)window.dispatchEvent(new Event('frame-player-navigation-claimed'));
+ function syncSlotNav(slot,owns){
+  if(!slot)return;
+  const next=!!owns;
+  if(slot.ownsNavigation===next)return;
+  slot.ownsNavigation=next;
+  if(next){
+   if(++navigationOwners===1)window.dispatchEvent(new Event('frame-player-navigation-claimed'));
+  }else{
+   navigationOwners=Math.max(0,navigationOwners-1);
+  }
  }
  function releaseSlot(slot){
   if(!slot)return;
   slot.live=false;
-  if(slot.ownsNavigation){slot.ownsNavigation=false;navigationOwners=Math.max(0,navigationOwners-1);}
+  syncSlotNav(slot,false);
   try{slot.dispose?.();}catch(error){report(error);}
   slot.root?.remove?.();
  }
  function invokeMount(entry,win,doc,root,ownsNav){
   const slot={root,live:true,dispose:null,ownsNavigation:false};
-  claimNav(slot,ownsNav);
+  syncSlotNav(slot,ownsNav);
   try{
    const result=entry.mount({window:win,document:doc,root,host:window,surface:entry.handle});
    Promise.resolve(result).then(dispose=>{
@@ -15920,8 +15928,14 @@ const FrameSceneControl=(()=>{
    if(k in p)entry[k]=p[k];
   }
   if(entry.mode!==prevMode){syncEntry(entry,false);}
-  else if(entry.mode==='overlay'){layoutOverlayEntry(entry);}
-  else if(entry.mode==='window'){
+  else if(entry.mode==='overlay'){
+   if('defaultNavigation' in p&&entry.slot)syncSlotNav(entry.slot,!entry.defaultNavigation);
+   layoutOverlayEntry(entry);
+  }else if(entry.mode==='auto'){
+   if('defaultNavigation' in p&&defaultMounted.has(entry)){
+    syncSlotNav(defaultMounted.get(entry),(defaultMode==='overlay'||(inline&&defaultMode==='auto'))&&!entry.defaultNavigation);
+   }
+  }else if(entry.mode==='window'){
    if(!entry.visible)teardownSurface(entry,true);
    else if(entry.win&&!entry.win.closed){
     try{
@@ -16002,7 +16016,7 @@ const FrameSceneControl=(()=>{
  function reset(){
   for(const entry of [...entries.values()])teardownSurface(entry,true);
   entries.clear();clearDefault();clearDefaultOverlay();defaultOverlayOpen=false;
-  defaultMode='auto';syncDefault();
+  defaultMode='auto';defaultConfig=makeDefaultConfig();syncDefault();
  }
  window.addEventListener('message',event=>{
   if(safeOrigin()&&event.origin!==safeOrigin())return;
