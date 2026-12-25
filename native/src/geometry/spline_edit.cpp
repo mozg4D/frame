@@ -1615,7 +1615,8 @@ std::vector<u32> outlineSplineSelection(SplineCageData& cage,
 
 u32 bevelSplineVertices(SplineCageData& cage,
                         std::span<const u32> vertIndices,
-                        f64 radius) {
+                        f64 radius,
+                        bool round) {
     if (vertIndices.empty() || !std::isfinite(radius) || radius <= 1e-9) return 0;
     SplineCageData work = cage;
     ensureCanonicalCageIds(work);
@@ -1623,7 +1624,7 @@ u32 bevelSplineVertices(SplineCageData& cage,
     frame::spline_bevel::BevelArgs args{};
     args.curve = true;
     args.size = radius;
-    args.round = true;
+    args.round = round;
     std::unordered_set<std::string> seen;
     for (u32 vi : vertIndices) {
         if (vi < work.vertices.size() && seen.insert(work.vertices[vi].id).second) {

@@ -14,6 +14,20 @@ bool sceneFrameMatFinite(const Mat4d& m) {
     return mat4dAllFinite(m) && SceneFrame(m).finite();
 }
 
+bool canonicalMeshMetricsFinite(const CanonicalMesh& cm) {
+    if (!std::isfinite(cm.sphere.x) || !std::isfinite(cm.sphere.y) ||
+        !std::isfinite(cm.sphere.z) || !std::isfinite(cm.sphere.r)) return false;
+    if (!std::isfinite(cm.bounds.min.x) || !std::isfinite(cm.bounds.min.y) || !std::isfinite(cm.bounds.min.z) ||
+        !std::isfinite(cm.bounds.max.x) || !std::isfinite(cm.bounds.max.y) || !std::isfinite(cm.bounds.max.z)) return false;
+    for (const auto& p : cm.positions) {
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) return false;
+    }
+    for (const auto& n : cm.normals) {
+        if (!std::isfinite(n.x) || !std::isfinite(n.y) || !std::isfinite(n.z)) return false;
+    }
+    return true;
+}
+
 bool descendantsWorldFinite(const SceneStore& scene, EntityId root, const Mat4d& rootWorld) {
     std::unordered_map<u32, Mat4d> descWorld;
     descWorld.emplace(root.raw, rootWorld);
@@ -1955,51 +1969,82 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             }
             if (sd) {
                 if (sizeVal == 0.0) return {true, "Beveled 0 spline corner(s)", reqId};
-                const f64 radius = std::max(1e-4, sizeVal * 0.001);
+                const f64 radius = sizeVal * 0.001;
                 const bool round = CommandBus::getArg<bool>(args, "round") ? *CommandBus::getArg<bool>(args, "round") : true;
                 SplineNodeData next = *sd;
                 std::vector<u32> verts, edges;
+                bool hasExplicitVerts = false;
+                bool hasExplicitEdges = false;
                 if (const auto* vs = CommandBus::getArg<std::string>(args, "vertices"); vs && !vs->empty()) {
+                    hasExplicitVerts = true;
                     SimpleJson arr{};
                     if (parseSimpleJson(*vs, arr) && arr.k == SimpleJson::K::Arr) {
                         for (const auto& el : arr.a) {
                             i64 iv = -1;
                             if (el.asExactInt(iv)) {
-                                if (iv >= 0 && static_cast<size_t>(iv) < next.cage.vertices.size()) verts.push_back(static_cast<u32>(iv));
+                                if (iv < 0 || static_cast<size_t>(iv) >= next.cage.vertices.size()) {
+                                    return {false, "Unknown spline vertex ID"};
+                                }
+                                verts.push_back(static_cast<u32>(iv));
                             } else if (el.k == SimpleJson::K::Str) {
+                                bool foundV = false;
                                 for (u32 i = 0; i < next.cage.vertices.size(); ++i) {
                                     const std::string vk = next.cage.vertices[i].id.empty() ? ("v" + std::to_string(i)) : next.cage.vertices[i].id;
-                                    if (vk == el.s || next.cage.vertices[i].id == el.s) { verts.push_back(i); break; }
+                                    if (vk == el.s || next.cage.vertices[i].id == el.s) { verts.push_back(i); foundV = true; break; }
                                 }
+                                if (!foundV) return {false, "Unknown spline vertex ID"};
+                            } else {
+                                return {false, "Invalid spline vertex ID"};
                             }
                         }
                     } else {
-                        for (f64 n : parseFlatNumbers(*vs)) {
-                            const i64 iv = std::llround(n);
-                            if (iv >= 0 && static_cast<size_t>(iv) < next.cage.vertices.size()) verts.push_back(static_cast<u32>(iv));
+                        const auto nums = parseFlatNumbers(*vs);
+                        if (nums.empty()) return {false, "Unknown spline vertex ID"};
+                        for (f64 n : nums) {
+                            if (!std::isfinite(n) || std::trunc(n) != n || n < 0.0 ||
+                                n >= static_cast<f64>(next.cage.vertices.size())) {
+                                return {false, "Unknown spline vertex ID"};
+                            }
+                            verts.push_back(static_cast<u32>(n));
                         }
                     }
                 }
                 if (const auto* es = CommandBus::getArg<std::string>(args, "edges"); es && !es->empty()) {
+                    hasExplicitEdges = true;
                     SimpleJson arr{};
                     if (parseSimpleJson(*es, arr) && arr.k == SimpleJson::K::Arr) {
                         for (const auto& el : arr.a) {
                             i64 iv = -1;
                             if (el.asExactInt(iv)) {
-                                if (iv >= 0 && static_cast<size_t>(iv) < next.cage.segments.size()) edges.push_back(static_cast<u32>(iv));
+                                if (iv < 0 || static_cast<size_t>(iv) >= next.cage.segments.size()) {
+                                    return {false, "Unknown spline edge ID"};
+                                }
+                                edges.push_back(static_cast<u32>(iv));
                             } else if (el.k == SimpleJson::K::Str) {
+                                bool foundE = false;
                                 for (u32 i = 0; i < next.cage.segments.size(); ++i) {
                                     const std::string ek = next.cage.segments[i].id.empty() ? ("e" + std::to_string(i)) : next.cage.segments[i].id;
-                                    if (ek == el.s || next.cage.segments[i].id == el.s) { edges.push_back(i); break; }
+                                    if (ek == el.s || next.cage.segments[i].id == el.s) { edges.push_back(i); foundE = true; break; }
                                 }
+                                if (!foundE) return {false, "Unknown spline edge ID"};
+                            } else {
+                                return {false, "Invalid spline edge ID"};
                             }
                         }
                     } else {
-                        for (f64 n : parseFlatNumbers(*es)) {
-                            const i64 iv = std::llround(n);
-                            if (iv >= 0 && static_cast<size_t>(iv) < next.cage.segments.size()) edges.push_back(static_cast<u32>(iv));
+                        const auto nums = parseFlatNumbers(*es);
+                        if (nums.empty()) return {false, "Unknown spline edge ID"};
+                        for (f64 n : nums) {
+                            if (!std::isfinite(n) || std::trunc(n) != n || n < 0.0 ||
+                                n >= static_cast<f64>(next.cage.segments.size())) {
+                                return {false, "Unknown spline edge ID"};
+                            }
+                            edges.push_back(static_cast<u32>(n));
                         }
                     }
+                }
+                if ((hasExplicitVerts || hasExplicitEdges) && verts.empty() && edges.empty()) {
+                    return {false, "No valid vertices or edges specified for bevel"};
                 }
                 if (!edges.empty() && verts.empty()) {
                     const u32 count = spline_edit::bevelSplineCageEdges(next.cage, edges, radius, round);
@@ -2010,7 +2055,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                     verts.resize(next.cage.vertices.size());
                     for (u32 i = 0; i < verts.size(); ++i) verts[i] = i;
                 }
-                const u32 count = spline_edit::bevelSplineVertices(next.cage, verts, radius);
+                const u32 count = spline_edit::bevelSplineVertices(next.cage, verts, radius, round);
                 if (count > 0u) scene.setSplineData(id, next, true);
                 return {true, "Beveled " + std::to_string(count) + " spline corner(s)", reqId};
             }
@@ -2064,12 +2109,17 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             }
             cm.creaseAngleDeg = static_cast<f32>(creaseDeg);
             mesh_edit::recomputeCreaseNormalsPreservingUvs(cm);
+            cm.recomputeBounds();
+            const Mat4d meshPivot = polygonBoundsPivot(pNums, 0.001);
+            if (!canonicalMeshMetricsFinite(cm) || !mat4dAllFinite(meshPivot)) {
+                return {false, "Mesh bounds or normals exceed Float32 finite range"};
+            }
             const u32 vc = static_cast<u32>(cm.positions.size());
             const u32 tc = static_cast<u32>(cm.indices.size() / 3u);
             EntityCreateDesc d{};
             d.name = nm;
             d.kind = EntityKind::Mesh;
-            d.pivot = polygonBoundsPivot(pNums, 0.001);
+            d.pivot = meshPivot;
             const EntityId id = createSelectedEntityWithUndo(scene, d, "Create Mesh");
             ensureMeshSlot(id, std::move(cm));
             scene.refreshLastCreateUndoSnapshot(id);
@@ -2309,6 +2359,9 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             }
             cm.computeCreaseNormals(cornerUvs);
             cm.recomputeBounds();
+            if (!canonicalMeshMetricsFinite(cm)) {
+                return {false, "Mesh bounds or normals exceed Float32 finite range"};
+            }
             const u32 outLogVerts = mesh_edit::LogicalMeshTopology::build(cm).logicalVertexCount();
             std::optional<std::vector<MaterialFaceTag>> beforeMatTags;
             if (const auto* curTags = scene.materialTags(id); curTags && !curTags->empty()) {
@@ -2603,11 +2656,20 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             } else if (op == "extrude") {
                 mesh_edit::ComponentSelection sel{};
                 sel.meshIndex = origMi;
+                const bool useSel = CommandBus::getArg<bool>(args, "useSelection") ? *CommandBus::getArg<bool>(args, "useSelection") : true;
                 if (const auto* fStr = CommandBus::getArg<std::string>(args, "faces"); fStr && !fStr->empty()) {
                     std::string err;
                     if (!parseStrictIntList(*fStr, static_cast<u32>(cm.indices.size() / 3u), sel.faces, err)) return {false, err};
+                    if (sel.faces.empty()) return {false, "faces must be a non-empty array"};
+                } else if (useSel && state->selectionMode == "polygon" && scene.selectedEntity() == id) {
+                    const u32 nTris = static_cast<u32>(cm.indices.size() / 3u);
+                    for (const auto& ck : state->selectedComponents) {
+                        char* ep = nullptr;
+                        const long fi = std::strtol(ck.c_str(), &ep, 10);
+                        if (ep && *ep == '\0' && fi >= 0 && static_cast<u32>(fi) < nTris) sel.faces.push_back(static_cast<u32>(fi));
+                    }
                 }
-                if (sel.faces.empty() && !cm.indices.empty()) sel.faces.push_back(0u);
+                if (sel.faces.empty()) return {false, "Select or pass at least one face to extrude"};
                 mesh_edit::extrudeSelectedFaces(cm, sel, 0.25f);
             } else if (op == "closehole" || op == "close_hole" || op == "fillhole") {
                 const auto topo = mesh_edit::LogicalMeshTopology::build(cm);
@@ -3203,14 +3265,20 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             const EntityId reqId = *CommandBus::getArg<EntityId>(args, "id");
             if (!reqId.isValid() || !scene.isAlive(reqId)) return {false, "Entity not alive"};
             const EntityKind reqKind = scene.kinds()[scene.toDense(reqId)];
+            if (reqKind == EntityKind::ParamSpline) {
+                return {false, "Parametric spline is not editable; make it editable first"};
+            }
             const auto [resId, curSd] = resolveEditableSpline(reqId);
             if (!curSd && reqKind == EntityKind::SplinePatch) {
                 return {false, "SplinePatch has multiple or non-editable sources; edit a specific source spline"};
             }
-            if (!curSd && reqKind != EntityKind::Spline && reqKind != EntityKind::ParamSpline) {
+            if (!curSd && reqKind != EntityKind::Spline) {
                 return {false, "Entity is not a spline"};
             }
             const EntityId id = resId.isValid() ? resId : reqId;
+            if (scene.kinds()[scene.toDense(id)] != EntityKind::Spline) {
+                return {false, "Parametric spline is not editable; make it editable first"};
+            }
             const auto* dStr = CommandBus::getArg<std::string>(args, "data");
             if (!dStr || dStr->empty()) return {false, "data is required"};
             SimpleJson root{};
@@ -3269,8 +3337,10 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                     Vec3d p{};
                     if (!parseVec3Mm(vv, p)) return {false, "Structured vertex '" + vk + "' must be a finite [x,y,z] triple"};
                     const u32 idx = static_cast<u32>(next.cage.vertices.size());
+                    if (vk.empty() || !vertIdxById.emplace(vk, idx).second) {
+                        return {false, "Duplicate or empty spline vertex ID: " + vk};
+                    }
                     next.cage.vertices.push_back({vk, p});
-                    vertIdxById[vk] = idx;
                     bumpSuffix(vk);
                 }
                 for (const auto& [sk, sv] : segsJ->o) {
@@ -3304,8 +3374,10 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                         seg.boundary    = bdJ->b;
                     }
                     const u32 idx = static_cast<u32>(next.cage.segments.size());
+                    if (sk.empty() || !segIdxById.emplace(sk, idx).second) {
+                        return {false, "Duplicate or empty spline segment ID: " + sk};
+                    }
                     next.cage.segments.push_back(std::move(seg));
-                    segIdxById[sk] = idx;
                     bumpSuffix(sk);
                 }
                 if (const SimpleJson* seqsJ = root.find("sequences")) {
@@ -3336,6 +3408,10 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                     }
                 }
                 next.cage.nextId = std::max<u32>(maxNumSuffix, static_cast<u32>(next.cage.vertices.size() + next.cage.segments.size() + next.cage.sequences.size() + 1u));
+                std::string valErr;
+                if (!spline_generators::validateSplineCage(next.cage, &valErr)) {
+                    return {false, valErr.empty() ? "Invalid spline cage" : valErr};
+                }
                 scene.setSplineData(id, next, true);
                 return {true, "Replaced structured spline cage (" + std::to_string(next.cage.vertices.size()) + " pts)", reqId};
             }

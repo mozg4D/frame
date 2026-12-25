@@ -1230,6 +1230,12 @@ bool computeMeshUnite(std::span<const UniteOperand> operands,
         rasterDoneOnGpu = gpu->rasterizeVolume(volume, triangles, ranges, origin, inv, dims, fp, hermiteOverflow);
     }
     if (!rasterDoneOnGpu) {
+        constexpr u64 kMaxCpuUniteCells = 160ull * 1024ull * 1024ull; // Allows default 512^3 (137M) & C46-04 (62M) on CPU; blocks multi-GB 1024^3..2048^3 CPU DoS
+        const u64 totalCells = static_cast<u64>(dims[0]) * static_cast<u64>(dims[1]) * static_cast<u64>(dims[2]);
+        if (totalCells > kMaxCpuUniteCells) {
+            unite_kernel::end_volume(volume);
+            return false;
+        }
         // Reinitialize clean volume if GPU hook failed partially before returning false.
         if (gpu) {
             unite_kernel::end_volume(volume);
