@@ -949,6 +949,10 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         auto setFlt = [&](f32& dst, f32 val) {
             if (std::abs(dst - val) > 1e-6f) { dst = val; changed = true; }
         };
+        auto clampRoundU32 = [](f64 v, u32 lo, u32 hi) -> u32 {
+            if (!std::isfinite(v)) return lo;
+            return static_cast<u32>(std::clamp(std::round(v), static_cast<f64>(lo), static_cast<f64>(hi)));
+        };
 
         if (kind == EntityKind::ParamSolid) {
             if (const auto* cur = scene.paramSolidDesc(id)) {
@@ -1030,7 +1034,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 if (extractJsonNumberField(pj, "side 1", nv))              setDim(ps.side1, ps.exactSide1, nv);
                 if (extractJsonNumberField(pj, "side 2", nv))              setDim(ps.side2, ps.exactSide2, nv);
                 if (extractJsonNumberField(pj, "diameter", nv))            setDim(ps.diameter, ps.exactDiameter, nv);
-                if (extractJsonNumberField(pj, "faces", nv))               setEq(ps.faces, static_cast<u32>(std::max(3l, std::lround(nv))));
+                if (extractJsonNumberField(pj, "faces", nv))               setEq(ps.faces, clampRoundU32(nv, 3u, 256u));
                 if (extractJsonStringField(pj, "text", sv))                setEq(ps.text, sv);
                 if (extractJsonNumberField(pj, "text height", nv) || extractJsonNumberField(pj, "height", nv)) {
                     setDim(ps.textHeight, ps.exactTextHeight, nv);
@@ -1039,7 +1043,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 if (extractJsonNumberField(pj, "end diameter", nv))        setDim(ps.endDiameter, ps.exactEndDiameter, nv);
                 if (extractJsonNumberField(pj, "pitch", nv))               setDim(ps.pitch, ps.exactPitch, nv);
                 if (extractJsonNumberField(pj, "turns", nv))               setDbl(ps.turns, std::clamp(nv, 0.1, 256.0));
-                if (extractJsonNumberField(pj, "teeth", nv))               setEq(ps.teeth, static_cast<u32>(std::max(4l, std::lround(nv))));
+                if (extractJsonNumberField(pj, "teeth", nv))               setEq(ps.teeth, clampRoundU32(nv, 4u, 256u));
                 if (extractJsonNumberField(pj, "module", nv))              setDbl(ps.moduleMm, std::clamp(nv, 0.1, 100.0));
                 if (extractJsonNumberField(pj, "bore diameter", nv))       setDim(ps.boreDiameter, ps.exactBoreDiameter, nv, 0.0);
                 if (extractJsonStringField(pj, "profile", sv))             setEq(ps.pulleyProfile, sv);
@@ -1071,7 +1075,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     setEq(sp.mode, (toLowerCopy(sv) == "organic") ? SplinePatchMode::Organic : SplinePatchMode::Cad);
                 }
                 if (extractJsonNumberField(pj, "subdivision", nv) || extractJsonNumberField(pj, "subdiv", nv)) {
-                    setEq(sp.subdiv, static_cast<u32>(std::clamp(std::lround(nv), 1l, 256l)));
+                    setEq(sp.subdiv, clampRoundU32(nv, 1u, 256u));
                 }
                 if (extractJsonBoolField(pj, "auto lod", bv)) setEq(sp.autoLod, bv);
                 if (changed) { scene.setSplinePatchParams(id, sp, false); scene.markCadDirty(); }
@@ -1114,9 +1118,9 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         } else if (kind == EntityKind::Unite) {
             if (const auto* cur = scene.uniteParams(id)) {
                 auto up = *cur;
-                if (extractJsonNumberField(pj, "resolution", nv)) setEq(up.resolution, static_cast<u32>(std::clamp(std::lround(nv), 8l, 2048l)));
+                if (extractJsonNumberField(pj, "resolution", nv)) setEq(up.resolution, clampRoundU32(nv, 8u, 2048u));
                 if (extractJsonNumberField(pj, "smoothing", nv))  setDbl(up.smoothing, std::max(0.0, nv * kMmToM));
-                if (extractJsonNumberField(pj, "optimize", nv))   setEq(up.optimize, static_cast<u32>(std::clamp(std::lround(nv), 0l, 100l)));
+                if (extractJsonNumberField(pj, "optimize", nv))   setEq(up.optimize, clampRoundU32(nv, 0u, 100u));
                 if (extractJsonBoolField(pj, "fast", bv))         setEq(up.fast, bv);
                 if (changed) { scene.setUniteParams(id, up, false); scene.markCadDirty(); }
             }
@@ -1194,9 +1198,9 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         } else if (kind == EntityKind::Camera) {
             if (const auto* cur = scene.cameraParams(id)) {
                 auto cp = *cur;
-                if (extractJsonNumberField(pj, "resolution x", nv)) setEq(cp.resX, static_cast<u32>(std::clamp<i64>(std::llround(nv), 8ll, 8192ll)));
-                if (extractJsonNumberField(pj, "resolution y", nv)) setEq(cp.resY, static_cast<u32>(std::clamp<i64>(std::llround(nv), 8ll, 8192ll)));
-                if (extractJsonNumberField(pj, "samples", nv))      setEq(cp.samples, static_cast<u32>(std::clamp<i64>(std::llround(nv), 1ll, static_cast<i64>(INT32_MAX))));
+                if (extractJsonNumberField(pj, "resolution x", nv)) setEq(cp.resX, clampRoundU32(nv, 8u, 8192u));
+                if (extractJsonNumberField(pj, "resolution y", nv)) setEq(cp.resY, clampRoundU32(nv, 8u, 8192u));
+                if (extractJsonNumberField(pj, "samples", nv))      setEq(cp.samples, clampRoundU32(nv, 1u, static_cast<u32>(INT32_MAX)));
                 if (extractJsonStringField(pj, "renderer", sv))     setEq(cp.usePathTracer, (toLowerCopy(sv).find("viewport") == std::string::npos));
                 if (extractJsonStringField(pj, "realtime", sv))     setEq(cp.realtime, (toLowerCopy(sv) == "on"));
                 else if (extractJsonBoolField(pj, "realtime", bv))  setEq(cp.realtime, bv);
@@ -1255,7 +1259,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     }
                 }
                 if (extractJsonNumberField(pj, "height", nv))           setDbl(pp.heightMm, std::clamp(nv, 100.0, 100000.0));
-                if (extractJsonNumberField(pj, "trunks", nv))           setEq(pp.trunks, static_cast<u32>(std::clamp(std::lround(nv), 1l, 8l)));
+                if (extractJsonNumberField(pj, "trunks", nv))           setEq(pp.trunks, clampRoundU32(nv, 1u, 8u));
                 if (extractJsonNumberField(pj, "spread", nv))           setDbl(pp.spread, std::clamp(nv, 0.0, 100.0));
                 if (extractJsonNumberField(pj, "conifer shape", nv))    setDbl(pp.coniferShape, std::clamp(nv, 0.0, 100.0));
                 if (extractJsonNumberField(pj, "branching", nv))        setDbl(pp.branching, std::clamp(nv, 0.0, 100.0));
@@ -1268,7 +1272,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     setDbl(pp.density, std::clamp(nv, 0.0, 100.0));
                 }
                 if (extractJsonNumberField(pj, "leaf slenderness", nv)) setDbl(pp.leafSlenderness, std::clamp(nv, 0.0, 100.0));
-                if (extractJsonNumberField(pj, "seed", nv))             setEq(pp.seed, static_cast<u32>(std::clamp<i64>(std::llround(nv), 0ll, 99999ll)));
+                if (extractJsonNumberField(pj, "seed", nv))             setEq(pp.seed, clampRoundU32(nv, 0u, 99999u));
                 if (changed) { scene.setPlantParams(id, pp, false); scene.markCadDirty(); }
             }
         } else if (kind == EntityKind::StockAsset) {
@@ -1317,8 +1321,15 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     }
                 } else if (sap.kind == "car") {
                     if (extractJsonStringField(pj, "color preset", sv) || extractJsonStringField(pj, "preset", sv)) {
-                        scene.applyStockCarColorPreset(id, sv, false);
-                        changed = true;
+                        const std::string prevPreset = sap.preset.empty() ? "blue" : sap.preset;
+                        const u64 matRevBefore = scene.materialRevision();
+                        if (scene.applyStockCarColorPreset(id, sv, false)) {
+                            const auto* afterSap = scene.stockAssetParams(id);
+                            const std::string afterPreset = (afterSap && !afterSap->preset.empty()) ? afterSap->preset : "blue";
+                            if (afterPreset != prevPreset || scene.materialRevision() != matRevBefore) {
+                                changed = true;
+                            }
+                        }
                     }
                 }
             }
@@ -1466,7 +1477,9 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 SplinePatchParams patch{};
                 f64 sub = 0.0;
                 if (extractJsonNumberField(pView, "subdiv", sub) || extractJsonNumberField(pView, "subdivision", sub)) {
-                    patch.subdiv = static_cast<u32>(std::clamp(std::lround(sub), 1l, 256l));
+                    patch.subdiv = std::isfinite(sub)
+                        ? static_cast<u32>(std::clamp(std::round(sub), 1.0, 256.0))
+                        : 1u;
                 }
                 std::string mStr;
                 if (extractJsonStringField(pView, "mode", mStr) && mStr == "organic") patch.mode = SplinePatchMode::Organic;
@@ -2012,8 +2025,52 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     he.ops.push_back(HistoryMaterialOp{static_cast<u32>(mi), true, {}, scene.materials()[mi]});
                 }
                 const ParamStateBag afterBag = paramsChanged ? captureParams(id) : ParamStateBag{};
+                auto paramStateBagHeapBytes = [](const ParamStateBag& b) -> u64 {
+                    u64 bytes = sizeof(ParamStateBag);
+                    if (b.splineData) {
+                        const auto& c = b.splineData->cage;
+                        bytes += c.vertices.capacity() * sizeof(SplineVertex);
+                        for (const auto& v : c.vertices) bytes += v.id.capacity();
+                        bytes += c.segments.capacity() * sizeof(SplineSegment);
+                        for (const auto& s : c.segments) bytes += s.id.capacity();
+                        bytes += c.sequences.capacity() * sizeof(SplineSequence);
+                        for (const auto& sq : c.sequences) {
+                            bytes += sq.id.capacity() + sq.segments.capacity() * sizeof(u32);
+                        }
+                        bytes += c.sourceCells.capacity() * sizeof(SplineCell);
+                        for (const auto& cell : c.sourceCells) {
+                            bytes += cell.loops.capacity() * sizeof(decltype(cell.loops)::value_type);
+                            for (const auto& lp : cell.loops) bytes += lp.capacity() * sizeof(SplineCellEdgeRef);
+                        }
+                    }
+                    if (b.stockMesh) {
+                        const auto& m = *b.stockMesh;
+                        bytes += m.name.capacity()
+                              + m.positions.capacity() * sizeof(Vec3f)
+                              + m.normals.capacity() * sizeof(Vec3f)
+                              + m.uvs.capacity() * sizeof(Vec2f)
+                              + m.indices.capacity() * sizeof(u32)
+                              + m.vertexEdgeFlags.capacity() * sizeof(u32)
+                              + m.vertexSoftWeights.capacity() * sizeof(f32)
+                              + m.triEdgeFlags.capacity() * sizeof(u8)
+                              + m.triCurvatureMask.capacity() * sizeof(u8)
+                              + m.triCellIds.capacity() * sizeof(u32)
+                              + m.triMaterialIds.capacity() * sizeof(u16)
+                              + m.materialPalette.capacity() * sizeof(u32);
+                    }
+                    bytes += b.carMaterials.capacity() * sizeof(std::pair<Guid128, MaterialRecord>);
+                    bytes += b.carSubtreeTags.capacity() * sizeof(std::pair<Guid128, std::vector<MaterialFaceTag>>);
+                    for (const auto& [_, tags] : b.carSubtreeTags) {
+                        bytes += tags.capacity() * sizeof(MaterialFaceTag);
+                    }
+                    if (b.plantMaterialTags) bytes += b.plantMaterialTags->capacity() * sizeof(MaterialFaceTag);
+                    if (b.stockMaterialTags) bytes += b.stockMaterialTags->capacity() * sizeof(MaterialFaceTag);
+                    bytes += b.meshCreases.capacity() * sizeof(ParamStateBag::MeshCreaseSnap);
+                    return bytes;
+                };
                 HistoryCustomOp op{};
-                op.approxBytes = 512u + 2 * sizeof(ParamStateBag) + beforeName.capacity() + afterName.capacity() +
+                op.approxBytes = 512u + paramStateBagHeapBytes(beforeBag) + paramStateBagHeapBytes(afterBag) +
+                                 beforeName.capacity() + afterName.capacity() +
                                  disabledPeerCams.size() * 32u;
                 for (const auto& mc : beforeBag.meshCreases) {
                     if (mc.meshIndex != kInvalidU32 &&

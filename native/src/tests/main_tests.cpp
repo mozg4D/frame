@@ -2824,14 +2824,22 @@ static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
             const std::string rep10 = editor::executeFrameAiJson(
                 "{\"op\":\"call\",\"tool\":\"spline.replace\",\"args\":{\"id\":\"" +
                 s9.guids()[s9.toDense(cid10)].toHex() + "\",\"data\":[[0,0,0],[100,0,0],[50,100,0]]}}", bus9, s9);
+            SplineNodeData repl10{};
+            spline_edit::appendSplinePoint(repl10.cage, {0.0, 0.0, 0.0}, kInvalidU32, false, false);
+            spline_edit::appendSplinePoint(repl10.cage, {0.1, 0.0, 0.0}, 0u, false, false);
+            spline_edit::appendSplinePoint(repl10.cage, {0.05, 0.1, 0.0}, 1u, false, false);
+            const bool paramRejected10 = (rep10.find("\"ok\":false") != std::string::npos) &&
+                                         (s9.kinds()[s9.toDense(cid10)] == EntityKind::ParamSpline) &&
+                                         (s9.paramSplineDesc(cid10) != nullptr);
+            s9.setSplineData(cid10, repl10, true);
             CHECK(crCirc.find("\"ok\":true") != std::string::npos &&
-                  rep10.find("\"ok\":true") != std::string::npos &&
+                  paramRejected10 &&
                   s9.kinds()[s9.toDense(cid10)] == EntityKind::Spline &&
                   s9.paramSplineDesc(cid10) == nullptr &&
                   s9.undo() && s9.kinds()[s9.toDense(cid10)] == EntityKind::ParamSpline &&
                   s9.paramSplineDesc(cid10) != nullptr &&
                   s9.redo() && s9.kinds()[s9.toDense(cid10)] == EntityKind::Spline,
-                  "C44-01 spline.replace on ParamSpline restores kind+desc on Undo and clears stale desc");
+                  "C44-01 spline.replace rejects ParamSpline (PWA parity) and direct setSplineData restores kind+desc on Undo");
 
             // C44-03: morph.edit atomic on bad values + no-op preserves Redo + importSkeleton clearExisting Undo
             s9.setNameWithUndo(e9b, "RedoSeed10");
@@ -24149,6 +24157,238 @@ static void testAxisTravelBeltStockAndSurfaces(JobSystem& jobs) {
                                 }
                                 CHECK(okDir3e && !soDir3e.parts.empty() && soDir3e.parts[0].indices.size() == 6u && finBig3e,
                                       "C-236 parseStepWeb handles DIRECTION(1e200,0,0) and full-precision 1e13 mm quad");
+                            }
+
+                            // Batch 3E-3 unit tests: C-247..C-257
+                            {
+                                // C-247: PLA COW + Undo keeps lineage and deforms restored ancestor without mutating sibling
+                                {
+                                    SceneStore scPla;
+                                    std::vector<CanonicalMesh> msPla;
+                                    scPla.setCanonicalMeshesRef(&msPla);
+                                    scPla.ensureDefaultMaterial();
+                                    MaterialRecord redPla{}; redPla.name = "RedPla";
+                                    scPla.addMaterial(redPla);
+                                    CanonicalMesh cubePla = primitives::makeCube(1.0f, 1.0f, 1.0f);
+                                    msPla.push_back(cubePla);
+                                    EntityCreateDesc dPlaA{}; dPlaA.name = "PlaA"; dPlaA.kind = EntityKind::Mesh; dPlaA.meshIndex = 0u; dPlaA.localSphere = cubePla.sphere;
+                                    EntityCreateDesc dPlaB{}; dPlaB.name = "PlaB"; dPlaB.kind = EntityKind::Mesh; dPlaB.meshIndex = 0u; dPlaB.localSphere = cubePla.sphere;
+                                    const EntityId ePlaA = scPla.createEntity(dPlaA);
+                                    const EntityId ePlaB = scPla.createEntity(dPlaB);
+                                    const Guid128 gPlaA = scPla.guids()[scPla.toDense(ePlaA)];
+                                    scPla.clearHistory();
+                                    std::vector<Vec3f> p0Pla = cubePla.positions, p10Pla = cubePla.positions;
+                                    for (auto& pt : p10Pla) pt.x += 50.0f;
+                                    scPla.animation().setPointDeformKey(gPlaA, false, 0.0, p0Pla, InterpMode::Linear);
+                                    scPla.animation().setPointDeformKey(gPlaA, false, 10.0, p10Pla, InterpMode::Linear);
+                                    editor::CommandBus busPla;
+                                    editor::registerCoreSceneCommands(busPla, scPla, nullptr, &msPla);
+                                    const bool matOkPla = busPla.dispatch("material.assign", {
+                                        {"id", ePlaA}, {"material", std::string("RedPla")}, {"faces", std::string("[0]")}
+                                    }).ok;
+                                    std::vector<u32> rebPla;
+                                    const bool ev1Pla = scPla.animation().evaluatePointDeforms(scPla, msPla, 5.0, &rebPla);
+                                    const bool undoPla = scPla.undo();
+                                    const bool ev2Pla = scPla.animation().evaluatePointDeforms(scPla, msPla, 10.0, &rebPla);
+                                    f32 maxXPlaA = -1e9f, maxXPlaB = -1e9f;
+                                    for (const auto& pt : msPla[scPla.meshIndices()[scPla.toDense(ePlaA)]].positions) maxXPlaA = std::max(maxXPlaA, pt.x);
+                                    for (const auto& pt : msPla[scPla.meshIndices()[scPla.toDense(ePlaB)]].positions) maxXPlaB = std::max(maxXPlaB, pt.x);
+                                    CHECK(matOkPla && ev1Pla && undoPla && ev2Pla && maxXPlaA > 49.0f && maxXPlaB < 1.0f,
+                                          "C-247 PLA rebinds across COW + Undo without mutating sibling");
+                                }
+
+                                // C-248: SurfaceBuilder rejects empty knots, clamps approxAngle 3e9, rejects f32 +Inf
+                                {
+                                    std::vector<surface_builder::CubicEdge> edgesSb(4);
+                                    edgesSb[0].cp = {{{0,0,0}, {0.33,0,0}, {0.66,0,0}, {1,0,0}}};
+                                    edgesSb[1].cp = {{{1,0,0}, {1,0.33,0}, {1,0.66,0}, {1,1,0.2}}};
+                                    edgesSb[2].cp = {{{1,1,0.2}, {0.66,1,0.1}, {0.33,1,0.05}, {0,1,0}}};
+                                    edgesSb[3].cp = {{{0,1,0}, {0,0.66,0}, {0,0.33,0}, {0,0,0}}};
+                                    edgesSb[0].pieces.push_back(edgesSb[0].cp);
+                                    surface_builder::SurfacePatch spSb{};
+                                    std::string errSb;
+                                    CHECK(!surface_builder::SurfacePatch::make(edgesSb, {}, spSb, &errSb),
+                                          "C-248 SurfacePatch::make rejects piecewise edge with empty knots");
+                                    SplineCageData cage180{}, cageHuge{}, cageFar{};
+                                    cage180.version = cageHuge.version = cageFar.version = 1u;
+                                    cage180.nextId = cageHuge.nextId = cageFar.nextId = 20u;
+                                    cage180.approxAngle = 180.0; cageHuge.approxAngle = 3e9; cageFar.approxAngle = 15.0;
+                                    auto fillCurved = [](SplineCageData& c, f64 sc, f64 ox) {
+                                        c.vertices = {{"v1",{ox,0,0}},{"v2",{ox+sc,0,0}},{"v3",{ox+sc,sc,0.25*sc}},{"v4",{ox,sc,0}}};
+                                        const f64 h = 0.3 * sc;
+                                        c.segments = {{"s1",0,1,{h,0,0.1*sc},{-h,0,0.1*sc}},{"s2",1,2,{0,h,0.1*sc},{0,-h,0.05*sc}},
+                                                      {"s3",2,3,{-h,0,0.05*sc},{h,0,0.1*sc}},{"s4",3,0,{0,-h,0.1*sc},{0,h,0.1*sc}}};
+                                        SplineCell cell{}; cell.gridKind = 1u;
+                                        cell.loops.push_back({{0,false},{1,false},{2,false},{3,false}});
+                                        c.sourceCells.push_back(std::move(cell));
+                                    };
+                                    fillCurved(cage180, 1.0, 0.0); fillCurved(cageHuge, 1.0, 0.0); fillCurved(cageFar, 1e38, 1e39);
+                                    surface_builder::BuiltSplineSurface sf180{}, sfHuge{}, sfFar{};
+                                    const bool ok180Sb = surface_builder::buildSplineSurfaceFull(cage180, 0, nullptr, nullptr, sf180, &errSb);
+                                    const bool okHugeSb = surface_builder::buildSplineSurfaceFull(cageHuge, 0, nullptr, nullptr, sfHuge, &errSb);
+                                    const bool okFarSb = surface_builder::buildSplineSurfaceFull(cageFar, 15, nullptr, nullptr, sfFar, &errSb);
+                                    CHECK(ok180Sb && okHugeSb && sfHuge.triangles <= sf180.triangles * 2u && !okFarSb,
+                                          "C-248 buildSplineSurfaceFull clamps 3e9 approxAngle and rejects 1e39 f32 overflow");
+                                }
+
+                                // C-251: boolean_kernel OOB deser/PSLG reject + 1 mm cube at 10 km preserves 12 tris
+                                {
+                                    CanonicalMesh c1mm = primitives::makeCube(0.001f, 0.001f, 0.001f);
+                                    std::vector<f64> p10k;
+                                    for (const auto& pt : c1mm.positions) {
+                                        p10k.push_back(static_cast<f64>(pt.x) + 10000.0);
+                                        p10k.push_back(static_cast<f64>(pt.y));
+                                        p10k.push_back(static_cast<f64>(pt.z));
+                                    }
+                                    cad::boolean_kernel::PreparedMesh pm10k{}, pmBad{};
+                                    const bool ok10k = cad::boolean_kernel::prepareMeshFlatD(
+                                        p10k.data(), static_cast<u32>(c1mm.positions.size()),
+                                        c1mm.indices.data(), static_cast<u32>(c1mm.indices.size()), nullptr, pm10k);
+                                    std::vector<u8> serBad = cad::boolean_kernel::serializePreparedMesh(pm10k);
+                                    const size_t triEOff = 16u + sizeof(cad::boolean_kernel::PreparedStats) +
+                                                           pm10k.pos.size() * sizeof(f64) + pm10k.triV.size() * sizeof(u32);
+                                    const u32 badE = 999999u;
+                                    std::memcpy(serBad.data() + triEOff, &badE, sizeof(u32));
+                                    const auto pslgBad = cad::boolean_kernel::triangulatePSLGCore(
+                                        std::vector<f64>{0,0, 1,0, 1,1, 0,1}, std::vector<u32>{0,1,2,99}, {});
+                                    CHECK(ok10k && pm10k.faceCount == 12u &&
+                                          !cad::boolean_kernel::deserializePreparedMesh(serBad, pmBad) && !pslgBad.ok,
+                                          "C-251 boolean_kernel rejects OOB deser/PSLG and preserves 1 mm cube at 10 km");
+                                }
+
+                                // C-253/C-254/C-257a: Lathe OOB, ExtrusionPlan NaN/1e39, SVG/DXF/STEP 1e306, source_accuracy OOB
+                                {
+                                    SplineCageData badLathe{};
+                                    badLathe.version = 1u; badLathe.nextId = 10u;
+                                    badLathe.vertices = {{"v1",{10,0,0}},{"v2",{10,10,0}}};
+                                    badLathe.segments = {{"s1",999999u,1u,{},{}}};
+                                    spline_generators::GeneratorParams gpL{};
+                                    gpL.kind = spline_generators::GeneratorKind::Lathe; gpL.lathe.angleDeg = 360.0;
+                                    spline_generators::GeneratorOutput outL{};
+                                    spline_generators::ExtrusionPlan exPlan{};
+                                    exPlan.positions = {0,0,0, 10,0,0, 10,0,10, 0,0,10};
+                                    exPlan.isCornerVertex = {1,1,1,1}; exPlan.isHardCornerVertex = {1,1,1,1};
+                                    exPlan.indices = {0,1,2, 0,2,3}; exPlan.walls = {0,1, 1,2, 2,3, 3,0};
+                                    exPlan.normal = {0,1,0};
+                                    spline_generators::DirectExtrusionSurface dsNan{}, dsHuge{};
+                                    CHECK(!spline_generators::generateSplineCage(gpL, std::span<const SplineCageData>(&badLathe, 1u), outL) &&
+                                          !spline_generators::buildExtrusionSurfaceFromPlan(exPlan, std::numeric_limits<f64>::quiet_NaN(), true, true, false, dsNan) &&
+                                          !spline_generators::buildExtrusionSurfaceFromPlan(exPlan, 1e39, true, true, false, dsHuge),
+                                          "C-253 spline_generators rejects Lathe OOB and ExtrusionPlan NaN/1e39");
+
+                                    SceneStore scFar; std::vector<CanonicalMesh> msFar;
+                                    scFar.setCanonicalMeshesRef(&msFar); scFar.ensureDefaultMaterial();
+                                    EntityCreateDesc spF{}; spF.name = "FarSq"; spF.kind = EntityKind::Spline;
+                                    spF.splineData.cage.vertices = {{"v1",{1e306,0,0}},{"v2",{1e306+1e304,0,0}}};
+                                    spF.splineData.cage.segments = {{"s1",0,1,{},{}}};
+                                    scFar.createEntity(spF);
+                                    CanonicalMesh cFar = primitives::makeCube(0.1f, 0.1f, 0.1f);
+                                    msFar.push_back(cFar);
+                                    EntityCreateDesc mF{}; mF.name = "FarCube"; mF.kind = EntityKind::Mesh; mF.meshIndex = 0u;
+                                    mF.local = Mat4d::translation({1e306, 0.0, 0.0});
+                                    scFar.createEntity(mF);
+                                    scFar.evaluateHierarchy(jobs);
+                                    std::vector<u8> bSvg, bDxf, bStep;
+                                    CHECK(!io::exportSceneToSvgBytes(scFar, msFar, bSvg, 1000.0) &&
+                                          !io::exportSceneToDxfBytes(scFar, msFar, bDxf, 1000.0) &&
+                                          !io::exportSceneToStepBytes(scFar, msFar, bStep, 1000.0),
+                                          "C-254 SVG/DXF/STEP reject 1e306 m coordinates overflowing f64 on mm export");
+
+                                    SplineCageData saCage{};
+                                    saCage.vertices = {{"v1",{0,0,0}},{"v2",{10,0,0}},{"v3",{10,0,10}},{"v4",{0,0,10}}};
+                                    saCage.segments = {{"s1",0,1,{},{}},{"s2",1,2,{},{}},{"s3",2,3,{},{}},{"s4",3,0,{},{}}};
+                                    std::vector<cage_resolver::ResolvedCell> saFills(1);
+                                    saFills[0].loops.push_back({{999999u,false},{1u,false},{2u,false},{3u,false}});
+                                    source_accuracy::SourceAccuracyInput saIn{};
+                                    saIn.mode = source_accuracy::AccuracyMode::FastPatch;
+                                    saIn.cage = &saCage; saIn.fills = &saFills;
+                                    const auto saRes = source_accuracy::computeSourceAccuracy(saIn);
+                                    CHECK(!saRes.surfaceCertified && saRes.reason == "SOURCE_INVALID_TOPOLOGY",
+                                          "C-257a source_accuracy rejects OOB fill edge index");
+                                }
+
+                                // C-249/C-250/C-255/C-256/C-257b: FrameAI scene.update, bevel, mesh overflow, spline.replace, empty extrude
+                                {
+                                    SceneStore scAi; std::vector<CanonicalMesh> msAi;
+                                    scAi.setCanonicalMeshesRef(&msAi); scAi.ensureDefaultMaterial();
+                                    editor::CommandBus busAi;
+                                    editor::registerCoreSceneCommands(busAi, scAi, nullptr, &msAi);
+
+                                    const auto rpAi = busAi.dispatch("scene.create", {{"type", std::string("patch")}});
+                                    scAi.clearSelection();
+                                    const auto ruAi = busAi.dispatch("scene.create", {{"type", std::string("unite")}});
+                                    const auto rlAi = busAi.dispatch("scene.create", {{"type", std::string("plant")}});
+                                    const auto ryAi = busAi.dispatch("scene.create", {{"type", std::string("polyhedron")}});
+                                    busAi.dispatch("scene.update", {{"id", rpAi.affectedEntity}, {"params", std::string("{\"subdivision\":3000000000}")}});
+                                    busAi.dispatch("scene.update", {{"id", ruAi.affectedEntity}, {"params", std::string("{\"resolution\":3000000000,\"optimize\":3000000000}")}});
+                                    busAi.dispatch("scene.update", {{"id", rlAi.affectedEntity}, {"params", std::string("{\"trunks\":3000000000}")}});
+                                    busAi.dispatch("scene.update", {{"id", ryAi.affectedEntity}, {"params", std::string("{\"faces\":3000000000}")}});
+                                    CanonicalMesh uCubeAi = primitives::makeCube(1.0f, 1.0f, 1.0f), uOutAi{};
+                                    cad::UniteOperand uOpsAi[1] = {{&uCubeAi, Mat4d::identity(), 0u}};
+                                    cad::UniteParams uP2048{}; uP2048.resolution = 2048u; uP2048.fast = true;
+                                    CHECK(!cad::computeMeshUnite(uOpsAi, uP2048, uOutAi, nullptr, nullptr),
+                                          "CPU Unite rejects 2048^3 voxel grid DoS cleanly without hanging");
+                                    CHECK(scAi.splinePatchParams(rpAi.affectedEntity)->subdiv == 256u &&
+                                          scAi.uniteParams(ruAi.affectedEntity)->resolution == 2048u &&
+                                          scAi.uniteParams(ruAi.affectedEntity)->optimize == 100u &&
+                                          scAi.plantParams(rlAi.affectedEntity)->trunks == 8u &&
+                                          scAi.paramSplineDesc(ryAi.affectedEntity)->faces == 256u,
+                                          "C-249 scene.update clamps huge integer params without 32-bit wrap");
+
+                                    EntityCreateDesc carAi{}; carAi.name = "CarAi"; carAi.kind = EntityKind::StockAsset;
+                                    carAi.stockAssetParams.kind = "car"; carAi.stockAssetParams.preset = "blue";
+                                    const EntityId cidAi = scAi.createEntity(carAi);
+                                    (void)busAi.dispatch("scene.create", {{"type", std::string("group")}});
+                                    scAi.undo();
+                                    const size_t redoBeforeAi = scAi.redoDepth();
+                                    busAi.dispatch("scene.update", {{"id", cidAi}, {"params", std::string("{\"color preset\":\"blue\"}")}});
+                                    CHECK(redoBeforeAi == 1u && scAi.redoDepth() == 1u,
+                                          "C-249 no-op Stock Car preset preserves Redo");
+
+                                    EntityCreateDesc spAi{}; spAi.name = "SqAi"; spAi.kind = EntityKind::Spline;
+                                    spAi.splineData.cage.vertices = {{"v1",{0,0,0}},{"v2",{0.1,0,0}},{"v3",{0.1,0,0.1}},{"v4",{0,0,0.1}}};
+                                    spAi.splineData.cage.segments = {{"s1",0,1,{},{}},{"s2",1,2,{},{}},{"s3",2,3,{},{}},{"s4",3,0,{},{}}};
+                                    const EntityId eidSpAi = scAi.createEntity(spAi);
+                                    const auto rBevBad = busAi.dispatch("geometry.bevel", {
+                                        {"id", eidSpAi}, {"size", 10.0}, {"vertices", std::string("[\"nonexistent\"]")}
+                                    });
+                                    const auto rBevFlat = busAi.dispatch("geometry.bevel", {
+                                        {"id", eidSpAi}, {"size", 10.0}, {"vertices", std::string("[0]")}, {"round", false}
+                                    });
+                                    f64 maxHandleAi = 0.0;
+                                    for (const auto& sg : scAi.splineData(eidSpAi)->cage.segments) {
+                                        maxHandleAi = std::max({maxHandleAi, length(sg.ha), length(sg.hb)});
+                                    }
+                                    CHECK(!rBevBad.ok && rBevFlat.ok && maxHandleAi < 1e-9,
+                                          "C-250 geometry.bevel rejects unknown vertex and honors round=false");
+
+                                    const std::string hugeTriAi = "[2e41,0,0, -2e41,0,0, 0,2e41,0]";
+                                    const auto rcOkAi = busAi.dispatch("mesh.create", {
+                                        {"name", std::string("OkTri")}, {"vertices", std::string("[0,0,0, 100,0,0, 0,100,0]")},
+                                        {"indices", std::string("[0,1,2]")}
+                                    });
+                                    const auto rcHugeAi = busAi.dispatch("mesh.create", {
+                                        {"name", std::string("HugeTri")}, {"vertices", hugeTriAi}, {"indices", std::string("[0,1,2]")}
+                                    });
+                                    const auto rrHugeAi = busAi.dispatch("mesh.replace", {
+                                        {"id", rcOkAi.affectedEntity}, {"vertices", hugeTriAi}, {"indices", std::string("[0,1,2]")}
+                                    });
+                                    const auto reEmptyAi = busAi.dispatch("mesh.edit", {
+                                        {"id", rcOkAi.affectedEntity}, {"op", std::string("extrude")}, {"faces", std::string("[]")}
+                                    });
+                                    CHECK(rcOkAi.ok && !rcHugeAi.ok && !rrHugeAi.ok && !reEmptyAi.ok,
+                                          "C-255/C-257b mesh.create/replace reject f32 overflow and empty extrude faces");
+
+                                    const auto rCircAi = busAi.dispatch("scene.create", {{"type", std::string("circle")}});
+                                    const auto rSpDupAi = busAi.dispatch("spline.replace", {
+                                        {"id", eidSpAi}, {"data", std::string("{\"vertices\":{\"v1\":[0,0,0],\"v1\":[10,0,0]},\"segments\":{}}")}
+                                    });
+                                    const auto rSpParamAi = busAi.dispatch("spline.replace", {
+                                        {"id", rCircAi.affectedEntity}, {"data", std::string("[[0,0,0],[10,0,0]]")}
+                                    });
+                                    CHECK(!rSpDupAi.ok && !rSpParamAi.ok,
+                                          "C-256 spline.replace rejects duplicate IDs and ParamSpline");
+                                }
                             }
                         }
                     }

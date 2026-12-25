@@ -200,7 +200,8 @@ std::vector<u32> outlineSplineSelection(SplineCageData& cage,
 // Rounds degree-2 spline corners in `vertIndices` by arc-length `radius` inserting smooth cubic Bezier fillets.
 u32 bevelSplineVertices(SplineCageData& cage,
                         std::span<const u32> vertIndices,
-                        f64 radius);
+                        f64 radius,
+                        bool round = true);
 
 // Bevels 3D spline cage edges in `segIndices` (empty = all) by `size` (round = fillet arc, false = chamfer).
 u32 bevelSplineCageEdges(SplineCageData& cage,

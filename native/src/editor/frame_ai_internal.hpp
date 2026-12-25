@@ -14,6 +14,7 @@
 #include "geometry/quad_spline_patch.hpp"
 #include "geometry/retopology.hpp"
 #include "geometry/spline_edit.hpp"
+#include "geometry/spline_generators.hpp"
 #include "geometry/uv_tools.hpp"
 #include "io/extra_io.hpp"
 #include "io/file_instance.hpp"
