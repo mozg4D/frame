@@ -2,6 +2,31 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3l Security, overflow, Morph/UV, Cloner cycle and Linux CI `shared.native` parity
+
+[Measured pair](https://github.com/mozg4D/frame/tree/a57d370c4b39f3456e0af8e971142e1642fa4180) · [Evidence](evidence/U3l.json)
+
+Across 4 commits on top of `U3k` (`cdb43c9 -> a57d370`), both editors closed the sole U3k Linux GCC CI `shared.native` failure and all 10 post-U3k independent audit findings across Waves 52–55 and PWA Wave 15 (`C-124..C-133`):
+
+- **Companion Asset Path-Traversal Security (`C-129`, `C62-04`, `C63-05`):** Added shared `frame::resolveSafeRelativePath` in `native/src/core/utf8_path.hpp` rejecting NUL bytes, absolute Unix/UNC paths, Windows drive-prefixed paths, `..` components, and symlinks resolving outside the companion base directory; enforced across `.gltf` `readGltfRelativeUri` (`gltf_io.cpp`), `.obj` `mtllib`, and `.mtl` `map_*` (`mesh_io.cpp`).
+- **Overflow Preflight & Finiteness Parity (`C-126`, `C-127`, `C-131`):** Extended `SceneFrame::finite()` to validate `packedMm()` when `metreAxes_` is non-zero and guarded `SceneControlProgram` transform writes (`scene_programs.cpp`) so `1e306` metre inputs leave transforms, HASH export, and Redo intact; added full finiteness preflight to PWA `index.html::rescaleScene` before mutating pivots, frames, or Undo (`PWA-W15-01`, bringing all 20/20 PWA suites green); and validated finite Float32-range coordinates across `morph.edit` `deltas`, `regions`, `groups`, and weights before mutating `MorphTag` or committing Undo.
+- **Canonical `uv.unwrap`, Polygon Morph/UV Remap & `mesh.edit` Modelling Adaptation (`shared.native`, `C-124`, `C-132`, `C-133`):** Restored canonical `'atlas'` and `'grid'` methods (plus explicit `axis` routing) in `uv.unwrap`, making `native-shared.mjs` 2,821/2,821 (439/439 cases) and Linux GCC CI 69/69 stages green. Remapped polygon `MorphTag` (`restPositions`, `restIndices`, pose deltas, `polygonLogicalAliases`) with atomic Undo/Redo across vertex-splitting `uv.set({triangles})` and `uv.unwrap` edits (`C-132`). Guarded `mesh.edit` against non-`Mesh` owners and `MorphMode::Solve`/`Edit` while preserving canonical `MorphMode::Modelling` adaptation via `adaptPolygonReference` with atomic Undo (`C-124`, verified against live PWA/EXE `runtime-pair.mjs` Phase 5a). Hardened `morph.importSkeleton` to reject missing/empty URLs and non-editable targets and guarded `tag.set` target kinds and curvature modes (`C-133`).
+- **Cloner Cycle Graph, Direct Palette Undo & Canonical 32-Hex GUIDs (`C-125`, `C-128`, `C-130`):** Extended `SceneStore::isInstanceLinkValid` and `wouldReparentCreateInstanceCycle` to follow both `Instance::sourceGuid` and `Cloner::targetGuid` edges and preflighted Cloner Surface `object` targets in `scene.update` (rejecting self, child, ancestor, and 2-hop cycles); preserved direct multi-material palettes on Undo/Redo and bumped `meshPaletteRevision` in `material.surfaces`; and emitted canonical 32-hex GUID strings in `plugins.create`, `instance.files`, and `diagnostics.softSelection`.
+
+### Verification
+
+The measured build (`a57d370c4b39f3456e0af8e971142e1642fa4180`, version `2026 25 dec 18:45`, core `1f474686c7cf18317c20d7c8cc81b71408faa56ba181695eb9aacda776e502bb`) passed all **44 native CPU suites (`509,068` assertions, `0` failures)**, `native-shared.mjs` (**2,821 checks**, 439/439 cases), `syntax.mjs` (16), `wasm-contract-matrix.mjs` (226), `wasm-web-accel.mjs` (33), `web-sync-contract.mjs`, `hash-cpu.mjs` (174), `hash-browser.mjs --headless --only=wasmPwaBrowser` (7), `pro-w3c-html-core-contracts.mjs` (106), `performance-cpu.mjs` (344), `runtime-pair.mjs`, `command-contract.mjs`, `standalone-editor.mjs` (Web + EXE Players), `ungroup-trace.mjs`, both isolated `document-hub.mjs` runs, `document-hash.mjs`, `test_inventory.py` (12/12), `tools/inventory/report.py --check` (`shared: 51`, `shadowed: 31`, `sameCode: true`, `sameWasm: true`, `problems: []`), `pwa_state_audit_wave15.mjs` (4/4), and Role C Waves 52–55 (`c61` 6/6, `c62` 5/5, `c63` 6/6, `c60` C60-02..07 + canonical Modelling-mode `C60-01`).
+
+| Artifact | Change from U3k in bytes | Change in gzip 9 |
+| --- | ---: | ---: |
+| Hosted HTML | +181 | +38 |
+| Service worker | 0 | 0 |
+| WASM | +335 | +80 |
+| Packaged EXE | +15,508 | +8,488 |
+| Standalone editor HTML | +160 | +290 |
+
+WASM exports remain at 237 (`0` delta; Brotli-11 `-119` bytes).
+
 ## U3k Plant Paste Undo, deep-hierarchy, HASH interop, COW and Linux CI hardening
 
 [Measured pair](https://github.com/mozg4D/frame/tree/63b62bf7193a771a3db8bf2c26c186a2cbc4384f) · [Evidence](evidence/U3k.json)
