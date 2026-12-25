@@ -2,6 +2,30 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3o Wave 89–96 security, crash-safety, Floating Origin Unite and `readOnlyHint` parity
+
+[Measured pair](https://github.com/mozg4D/frame/tree/d0dc54a15030282913df81cb25f6e9d21d78a126) · [Evidence](evidence/U3o.json)
+
+Across 5 commits on top of `U3n` (`3cac0ce2 -> d0dc54a1`), both editors closed all 43 Role C2 Wave 89–96 and PWA Wave 31–33 findings (`C-258..C-300`), fixed the U3n Linux GCC CI `view.set` `camera-lines-cpu` bug, reduced public `readOnlyHint` parity discrepancies from **12 to 0**, and achieved strictly **0 compiler warnings** across both the shipping pair and `frame_core_tests`:
+
+- **Collaboration, Security, Codecs & Exporters (`C-271`, `C-273`, `C-279`, `C-288..C-291`, `C-296`):** Exposed canonical `isReadOnlyToolName` (+12 read-only tools -> **`readOnlyHint: 0`**), guarded `collab.run` `pending` across `syncCollab()` (preventing TTL-expiry UAF) with strict JSON CAS (`parseSimpleJson`, duplicate-key & exact integer revision checks), capped `player_overlay` `rawSize` at `512 MiB` with `u64` wraparound elimination, bounded all `decodeHashBytes` records (gzip-bomb & fail-closed checks; `kMaxZipNameBytes = 4 MiB` preserving `PortableUngroup`), enforced JS safe-int & duplicate-key checks in `decodeFrameValue`, hardened `decodeSplineBlob`/`encodeSplineBlob`, and added OOB/NaN guards to STL/OBJ exporters.
+- **Unite, Floating Origin & Spline/Geometry Safety (`C-258..C-263`, `C-268..C-270`, `C-272`, `C-274..C-278`, `C-284..C-286`, `C-295`):** Hardened Unite surface/MDC/kernel/field OOB/null/NaN paths; added Float64 mm `rebaseOriginMm` subtraction/restoration in `mesh_unite.cpp` (`10km_0.4mm` restored `0 -> 1056/1056` tris, `2mm` span `1.953 mm`, `centerErr 0.000 mm`); fixed `scene.connect` spline IDs (`"s"` prefix + `syncSplineNextId`); hardened spline primitives, `quad_spline_patch`, `boolean_planar`, outline/lineCut/bevel, `procedural_plants` (full `PlantParams`/f32 validation), and `tag.set(physics, substeps)` (`3e9 -> 32`); guarded shared `animation_eval` (`+Inf`/`NaN` tangents) and `mesh_edit` (`applyLogicalVertexDelta`/`connectMeshes`/`extrude*`); added OOB/NaN guards to `retopology`, `uv_tools` (shared `validUvInputMesh` + Float64 `±inf` planar bounds), `canonical_mesh`, and `rayPickAllEntities` (plus scale-relative micro-triangle picking).
+- **Editing, Animation Budget, Gizmos & PWA Fixes (`C-208`, `C-287`, `C-292..C-294`, `C-297`, `C-264..C-267`, `C-280..C-283`, `C-298..C-300`, `view.set` CI fix):** Always depth-sorted `transform.setLiveBatch` with `stagedWorld.clear()` descendant overflow verification (+ component preflight preserving `C-208`); bounded `animation.key` to `[0, 10000000]`, rejected negative/overflow scale and non-finite worlds, reused `AnimationSystem::trackSnapshotBytes` (`undercount 78.1× -> 1.0×`); aligned `uv.set` strict explicit payload parity; synced `TransformGizmo::endSplineDrag` `tempCompPivotWorld_`; fixed all 11 PWA bugs (`animation.key`, `api.batch` `finish(true)` trim + `tests/ungroup-trace-web.mjs:64` anchor, deterministic `FrameSplinePhysics.onTimelineFrame` & strict collider schema, `connectObjectsNow` reparent compensation, `collab.events` DM leak filter, `scene.create(inputs)` dup-reject & reparent compensation, `transform.setLiveBatch` reflection/shear & descendant finiteness, `scene.update(instance)` mutual exclusion & canonical hash, `uv.unwrap` finiteness, `uv.set` non-empty `cells`); and split `view.set` pre-mutation guard to `a.camera && cameraNavigationOwned(0)` (`tests/camera-lines-cpu.mjs:159`).
+
+### Verification
+
+The measured build (`d0dc54a15030282913df81cb25f6e9d21d78a126`, version `2026 26 dec 01:47`, core `d2e77a658518badd3a212c4124a432d5645918f21dbf9dea1c06aa04120efc19`) passed `build-pair.cmd` (**0 compiler warnings**, full live DX12 + WebGPU `runtime-pair.mjs`, `command-contract.mjs`, `standalone-editor.mjs`, Web & EXE Players), all **44 native CPU suites (`509,226` assertions, `0` failures, `0` compiler warnings)**, **`npm run test:cpu` (`69/69` stages, `515,966` checks, `EXIT=0`)**, `ungroup-trace.mjs`, both isolated `document-hub.mjs` runs (`--trace-input --isolated` and `--isolated`), `runtime-pair.mjs --inventory-only`, `document-hash.mjs`, `native-shared.mjs` (**2,821 checks**), `syntax.mjs` (16), `wasm-contract-matrix.mjs` (226), `wasm-web-accel.mjs` (33), `web-sync-contract.mjs`, `hash-cpu.mjs` (174), `hash-browser.mjs --headless --only=wasmPwaBrowser` (7), `pro-w3c-html-core-contracts.mjs` (106), `performance-cpu.mjs` (344), `camera-lines-cpu.mjs` (233), `spline-surfaces-browser.mjs --headless` (**3,749 checks**), `test_inventory.py` (13/13), `tools/inventory/report.py --check` (`shared: 51`, `shadowed: 31`, `readOnlyHint: 0`, `sameCode: true`, `sameWasm: true`, `parentHelper: true`, `problems: []`), and Role C2 standalone audits (`c90` 5/6, `c91` 6/6, `c92` 6/6, `c93` 4/4, `c94` 4/4, `c95` 3/3, `c96` 3/3, `c54` 7/7, `wave30` 3/3, `wave31` 4/4, `wave32` 3/4 + full-wired `scene.create(inputs)`, `wave33` 3/3). Test-side notes: `C90-03` (`Vec3f` IEEE-754 1 ULP = `0.9765625 mm > 0.4 mm` at `10,000 m`), `PWA-W32-02` (isolated VM harness omits `prepareParentChange`/`putFrame`/`FM`; verified with full wiring `wx=10 mm, lx=-490 mm, parentEdits=1`), `PWA-W29-02` (isolated VM harness mocks `applyNativeCamera` writing `cams[activeView]`, whereas real `applyNativeCamera` always writes main Persp `viewStates[0]`).
+
+| Artifact | Change from `3cac0ce2` in bytes | Change in gzip 9 |
+| --- | ---: | ---: |
+| Hosted HTML | +7,031 | +1,874 |
+| Service worker | 0 | 0 |
+| WASM | +1,988 | +1,403 |
+| Packaged EXE | +18,970 | +14,004 |
+| Standalone editor HTML | +4,372 | +3,296 |
+
+WASM exports remain at 237 (`0` delta; Brotli-11 `+1,780` bytes).
+
 ## U3n Security, crash-safety, `O(N)` Poisson Disk and Wave 63–88 parity
 
 [Measured pair](https://github.com/mozg4D/frame/tree/12bdb8aaf50a3c2b892d83fd77102ff6dffad9de) · [Evidence](evidence/U3n.json)

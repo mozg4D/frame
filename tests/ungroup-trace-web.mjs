@@ -61,7 +61,7 @@ export function instrumentShell(html, wasm) {
     "window.testTrace.event(window.frameAtomicPending() ? 'stage' : 'commit');");
   after('redoBytes: savedUIRedo.stack.reduce((n,s)=>n+s.byteLength,0), over:false };',
     "window.testTrace.event('begin');");
-  after('releaseSavedMeta(savedMetaRedo);\n            finish();',
+  after('releaseSavedMeta(savedMetaRedo);\n            finish(true);',
     "window.testTrace.event('commit');");
   before('return receipt(rolledBack);',
     "window.testTrace.event('rollback');");
