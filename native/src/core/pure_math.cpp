@@ -418,43 +418,81 @@ f64 numericRoundoffTolerance(std::span<const f64> values) {
     return std::numeric_limits<f64>::epsilon() * 16.0 * scale;
 }
 
+namespace {
+
+bool safeUnit(Vec3d v, Vec3d& unit, f64& len, f64 minLen = 0.0) {
+    if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z)) return false;
+    const f64 m = std::max({std::abs(v.x), std::abs(v.y), std::abs(v.z)});
+    if (!(m > 0.0)) return false;
+    const f64 invM = 1.0 / m;
+    const Vec3d s{v.x * invM, v.y * invM, v.z * invM};
+    const f64 sl = std::sqrt(s.x * s.x + s.y * s.y + s.z * s.z);
+    if (!(sl > 0.0) || !std::isfinite(sl)) return false;
+    len = m * sl;
+    if (minLen > 0.0 && !(len > minLen)) return false;
+    unit = s * (1.0 / sl);
+    return true;
+}
+
+} // namespace
+
+void preservePivotTranslation(Mat4d& frame, const Mat4d& original, Vec3d pivot) {
+    // Solve t' + Bp = t + Ap without subtracting absolute pivot positions.
+    if (pivot.x == 0.0 && pivot.y == 0.0 && pivot.z == 0.0) {
+        frame.m[12] = original.m[12];
+        frame.m[13] = original.m[13];
+        frame.m[14] = original.m[14];
+        return;
+    }
+    for (unsigned i = 0; i < 3; ++i) {
+        const f64 shift = (original.m[i]     - frame.m[i])     * pivot.x +
+                          (original.m[4 + i] - frame.m[4 + i]) * pivot.y +
+                          (original.m[8 + i] - frame.m[8 + i]) * pivot.z;
+        const f64 t = original.m[12 + i];
+        frame.m[12 + i] = shift == 0. ? t : t + shift;
+    }
+}
+
 Mat4d orientTargetWorldFrame(const Mat4d& world,
                              const Mat4d& localPivot,
                              bool hasGoal,
                              Vec3d goal,
                              bool isCamera) {
     Mat4d constrainedW = world;
-    const Mat4d ownerPivotW = Mat4d::mulAffine(world, localPivot);
-    const Vec3d pivotPos = ownerPivotW.translationVec();
-
+    constrainedW.m[12] = 0.0;
+    constrainedW.m[13] = 0.0;
+    constrainedW.m[14] = 0.0;
+    const Vec3d pivot = localPivot.translationVec();
     if (hasGoal) {
-        const Vec3d toAim = goal - pivotPos;
-        const f64 dist = length(toAim);
-        if (dist > 1e-10) {
-            const Vec3d curX = normalize(ownerPivotW.transformVector({1.0, 0.0, 0.0}));
-            const Vec3d dstX = toAim * (1.0 / dist);
-            const Vec3d cr   = cross(curX, dstX);
-            const f64 sine   = length(cr);
-            const f64 cosA   = std::clamp(dot(curX, dstX), -1.0, 1.0);
-            Mat4d rotDelta   = Mat4d::identity();
+        const Vec3d toAim = (goal - world.translationVec()) - world.transformVector(pivot);
+        Vec3d dstX{}, curX{};
+        f64 dist = 0.0, curLen = 0.0;
+        if (safeUnit(toAim, dstX, dist, 1e-10) &&
+            safeUnit(world.transformVector({localPivot.m[0], localPivot.m[1], localPivot.m[2]}), curX, curLen)) {
+            const Vec3d cr = cross(curX, dstX);
+            const f64 sine = length(cr);
+            const f64 cosA = std::clamp(dot(curX, dstX), -1.0, 1.0);
             if (cosA < 0.999999999 || sine > 1e-10) {
-                const Vec3d axis = (sine > 1e-10)
-                                       ? (cr * (1.0 / sine))
-                                       : normalize(cross(curX, std::abs(curX.y) < 0.9 ? Vec3d{0.0, 1.0, 0.0} : Vec3d{0.0, 0.0, 1.0}));
-                const f64 al = length(axis);
-                if (al > 1e-12) {
-                    const Vec3d k = axis * (1.0 / al);
+                Vec3d k{};
+                f64 kLen = 0.0;
+                bool hasAxis = false;
+                if (sine > 1e-10) {
+                    k = cr * (1.0 / sine);
+                    hasAxis = true;
+                } else {
+                    const Vec3d ref = std::abs(curX.y) < 0.9 ? Vec3d{0.0, 1.0, 0.0} : Vec3d{0.0, 0.0, 1.0};
+                    hasAxis = safeUnit(cross(curX, ref), k, kLen, 1e-12);
+                }
+                if (hasAxis) {
+                    Mat4d rotDelta = Mat4d::identity();
                     const f64 ang = std::atan2(sine, cosA);
                     const f64 c = std::cos(ang), s = std::sin(ang), oc = 1.0 - c;
                     rotDelta.m[0] = c + k.x * k.x * oc;         rotDelta.m[4] = k.x * k.y * oc - k.z * s; rotDelta.m[8]  = k.x * k.z * oc + k.y * s;
                     rotDelta.m[1] = k.y * k.x * oc + k.z * s;   rotDelta.m[5] = c + k.y * k.y * oc;       rotDelta.m[9]  = k.y * k.z * oc - k.x * s;
                     rotDelta.m[2] = k.z * k.x * oc - k.y * s;   rotDelta.m[6] = k.z * k.y * oc + k.x * s; rotDelta.m[10] = c + k.z * k.z * oc;
+                    constrainedW = Mat4d::mulAffine(rotDelta, constrainedW);
                 }
             }
-            const Mat4d pivotDelta = Mat4d::mulAffine(
-                Mat4d::translation(pivotPos),
-                Mat4d::mulAffine(rotDelta, Mat4d::translation(-pivotPos)));
-            constrainedW = Mat4d::mulAffine(pivotDelta, world);
         }
     }
 
@@ -475,12 +513,10 @@ Mat4d orientTargetWorldFrame(const Mat4d& world,
         level.m[4] = ry.x; level.m[5] = ry.y; level.m[6] = ry.z;
         level.m[8] = rz.x; level.m[9] = rz.y; level.m[10] = rz.z;
         const Mat4d levelRot = Mat4d::mulAffine(level, Mat4d::inverseAffine(rig));
-        const Mat4d levelPivotDelta = Mat4d::mulAffine(
-            Mat4d::translation(pivotPos),
-            Mat4d::mulAffine(levelRot, Mat4d::translation(-pivotPos)));
-        constrainedW = Mat4d::mulAffine(levelPivotDelta, constrainedW);
+        constrainedW = Mat4d::mulAffine(levelRot, constrainedW);
     }
 
+    preservePivotTranslation(constrainedW, world, pivot);
     return constrainedW;
 }
 

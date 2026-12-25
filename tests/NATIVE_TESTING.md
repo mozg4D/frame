@@ -431,6 +431,10 @@ construction. Verify every world transform and direct source list in the
 current builds. Record the number of projected Targets in all builds.
 Earlier desktop releases produced a smaller reply with null Target bounds.
 
+Use `node tests/document-timings.mjs --origin` to turn an object at
+2^54 mm by 90 degrees, Undo and Redo. Check all three position values
+and both forward components after the measured calls.
+
 Use `node tests/document-timings.mjs --horizon` to release a rolled
 camera from its Target in a 35-row scene. Measure the update, Undo and
 Redo. Check the authored roll and the level world basis after each call.
@@ -766,6 +770,13 @@ matrices and public projections of the origin and unit X after binding,
 disable, Undo, Redo and enable. Include a goal 1e-8 mm away and one at a
 world X of 2^54 mm. Require 33 states on each side and a positive count
 of calls to `targetOrder` during the private trace.
+
+Run `targetOrigin` through the direct and Hub adapters. Use positive
+and negative world positions at 2^54 mm, a submicron offset, a free
+camera and an aimed camera. Require the evaluated and projected origins
+to equal the stored translation exactly, including across Undo and Redo.
+Also check the aimed direction and the local pivot correction in WASM
+and C++ when the pivot offset is below the spacing of world coordinates.
 
 Run `cameraHorizon` through the direct and Hub adapters. Inspect a
 camera and its child before binding, after binding, after disabling

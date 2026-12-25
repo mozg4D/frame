@@ -16388,6 +16388,51 @@ static void testSharedPwaCore(JobSystem& jobs) {
         CHECK(dot(aimedX, wantX) > 1.0 - 1e-12, "Phase 5c Target aims +X at goal");
         const Mat4d camLeveled = orientTargetWorldFrame(Mat4d::identity(), Mat4d::identity(), true, {30.0, 40.0, 50.0}, true);
         CHECK(std::abs(camLeveled.m[9]) < 1e-12, "Phase 5c Camera horizon leveling zeros local Z.y");
+        const Vec3d distant{0x1p54, 42.25, 35.125};
+        const Mat4d placed = Mat4d::translation(distant);
+        const Vec3d above = distant + Vec3d{0., 100., 0.};
+        const auto turned = orientTargetWorldFrame(placed, Mat4d::identity(), true, above, false);
+        CHECK(length(turned.translationVec() - distant) == 0., "Target preserves origin at a large X");
+        const auto unitPivot = Mat4d::translation({1., 0., 0.});
+        const auto offset = orientTargetWorldFrame(placed, unitPivot, true, above, false);
+        const Vec3d forward = normalize(Vec3d{-1., 100., 0.});
+        CHECK(length(offset.transformVector({1., 0., 0.}) - forward) < 1e-12,
+              "Target resolves an off-centre pivot smaller than the spacing of world floats");
+        CHECK(std::abs(offset.m[13] - (distant.y - forward.y)) < 1e-12,
+              "Target applies the pivot correction in the small axis");
+        // B-03: extreme-magnitude aim/col0 overflow, underflow, and degenerate zero-X no-op
+        const auto hugeGoal = orientTargetWorldFrame(Mat4d::identity(), Mat4d::identity(), true, {1e200, 1e200, 0.}, false);
+        const f64 invSqrt2 = 1.0 / std::sqrt(2.0);
+        CHECK(std::abs(hugeGoal.m[0] - invSqrt2) < 1e-12 && std::abs(hugeGoal.m[1] - invSqrt2) < 1e-12,
+              "Target handles 1e200 goal vector without length overflow");
+        Mat4d hugeX = Mat4d::identity(); hugeX.m[0] = 1e200;
+        const auto aimedHugeX = orientTargetWorldFrame(hugeX, Mat4d::identity(), true, {0., 100., 0.}, false);
+        CHECK(std::abs(aimedHugeX.m[0]) < 1e-12 && std::abs(aimedHugeX.m[1] - 1e200) < 1e188,
+              "Target handles 1e200 X column without overflow");
+        Mat4d tinyX = Mat4d::identity(); tinyX.m[0] = 1e-160;
+        const auto aimedTinyX = orientTargetWorldFrame(tinyX, Mat4d::identity(), true, {0., 0., 100.}, false);
+        CHECK(std::abs(aimedTinyX.m[2] - 1e-160) < 1e-172 && std::abs(aimedTinyX.m[5] - 1.0) < 1e-12,
+              "Target handles 1e-160 X column without underflow fallback spin");
+        Mat4d zeroX = Mat4d::identity(); zeroX.m[0] = 0.0;
+        const auto aimedZeroX = orientTargetWorldFrame(zeroX, Mat4d::identity(), true, {0., 0., 100.}, false);
+        CHECK(std::abs(aimedZeroX.m[5] - 1.0) < 1e-15 && std::abs(aimedZeroX.m[10] - 1.0) < 1e-15,
+              "Target treats degenerate zero X column as no-op");
+        // Antiparallel, coincident, negative scale, and camera leveling at distant zero pivot
+        const auto anti = orientTargetWorldFrame(placed, Mat4d::identity(), true, distant + Vec3d{-100., 0., 0.}, false);
+        CHECK(std::abs(anti.m[0] + 1.0) < 1e-12 && length(anti.translationVec() - distant) == 0.,
+              "Target handles antiparallel goal at distant origin");
+        const auto coinc = orientTargetWorldFrame(placed, Mat4d::identity(), true, distant, false);
+        CHECK(std::abs(coinc.m[0] - 1.0) < 1e-15 && length(coinc.translationVec() - distant) == 0.,
+              "Target treats coincident goal as exact no-op");
+        Mat4d mirrored = placed; mirrored.m[0] = -1.0;
+        const auto mirAim = orientTargetWorldFrame(mirrored, Mat4d::identity(), true, above, true);
+        CHECK(std::abs(mirAim.m[1] - 1.0) < 1e-12 && mirAim.determinant3x3() < 0.0 &&
+              length(mirAim.translationVec() - distant) == 0.,
+              "Target+camera preserves negative determinant and exact distant origin");
+        Mat4d rolledCam = Mat4d::mulAffine(placed, Mat4d::rotationAxisAngle({1., 0., 0.}, 0.45));
+        const auto freeCamFar = orientTargetWorldFrame(rolledCam, Mat4d::identity(), false, {}, true);
+        CHECK(std::abs(freeCamFar.m[9]) < 1e-12 && length(freeCamFar.translationVec() - distant) == 0.,
+              "Camera-only horizon leveling preserves distant zero-pivot origin bit-exact");
 
         // 4. author_rules validation & CAS status
         CHECK(author_rules::isForbiddenPropertyKey("__proto__") && !author_rules::isForbiddenPropertyKey("data"),

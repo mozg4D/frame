@@ -18,8 +18,11 @@ bool parseFiniteExpression(std::string_view input, f64& outValue);
 // Scale-relative computed-zero display tolerance (16 * DBL_EPSILON * max finite |value|).
 f64 numericRoundoffTolerance(std::span<const f64> values);
 
+// Change the basis while keeping a local point fixed in the parent frame.
+void preservePivotTranslation(Mat4d& frame, const Mat4d& original, Vec3d pivot);
+
 // Unified Target shortest-rotation (+X aims at goal about world pivot, preserving stretch/shear)
-// and Camera horizon leveling (preserves world pivot and aimed +X direction).
+// and Camera horizon leveling (levels the polar rigid basis about its +X axis while keeping the world pivot fixed).
 Mat4d orientTargetWorldFrame(const Mat4d& world,
                              const Mat4d& localPivot,
                              bool hasGoal,

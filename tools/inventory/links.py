@@ -231,13 +231,15 @@ def verify_pair(registry, desktop, wasm_dir):
 def require_orient_links(pc, web, objects, functions, exports, refs):
     """Verify shared Target/camera orientation linkage even when LTO folds the helper."""
     orient = 'frame::orientTargetWorldFrame'
+    pivot = 'frame::preservePivotTranslation'
     consumer = 'frame::SceneStore::evaluatedFrame'
     abi = 'frame_wasm_target_orient'
     if (consumer not in pc or {'pure_math.cpp', 'scene_evaluation.cpp'} - objects
             or abi not in (functions & set(exports) & refs)):
         raise ValueError('Missing camera/Target orientation link evidence')
     return dict(desktop=consumer, implementation=orient, wasmExport=abi,
-                orientStandalone=orient in pc, wasmOrientStandalone=orient in web)
+                orientStandalone=orient in pc, wasmOrientStandalone=orient in web,
+                pivotPreserveStandalone=pivot in pc, wasmPivotPreserveStandalone=pivot in web)
 
 
 def link_report(registry, sources, desktop, wasm_dir):

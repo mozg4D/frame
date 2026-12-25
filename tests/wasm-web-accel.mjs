@@ -3478,6 +3478,24 @@ async function main() {
                 null, [30, 40, 50], true
             );
             assert.ok(Math.abs(camL[9]) < 1e-12, `Camera horizon leveling Z.y=${camL[9]}`);
+            const far = new Float64Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 2**54,42.25,35.125,1]);
+            const above = [2**54,142.25,35.125];
+            const off = new Float64Array(localPivot);
+            off[12] = 1;
+            for (const api of [loader, browserCore]) {
+                const turned = api.orientTargetWorldFrame(far, null, above, false);
+                assertBitExact(turned.slice(12,15), far.slice(12,15), 'preserve distant origin');
+                const offset = api.orientTargetWorldFrame(far, off, above, false);
+                const inv = 1 / Math.hypot(1, 100);
+                assert.ok(Math.abs(offset[0] + inv) < 1e-12 && Math.abs(offset[1] - 100 * inv) < 1e-12);
+                assert.ok(Math.abs(offset[13] - (42.25 - 100 * inv)) < 1e-12);
+                const huge = api.orientTargetWorldFrame(new Float64Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]), null, [1e200, 1e200, 0], false);
+                assert.ok(Math.abs(huge[0] - Math.SQRT1_2) < 1e-12 && Math.abs(huge[1] - Math.SQRT1_2) < 1e-12);
+                const tiny = api.orientTargetWorldFrame(new Float64Array([1e-160,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]), null, [0, 0, 100], false);
+                assert.ok(Math.abs(tiny[2] - 1e-160) < 1e-172 && Math.abs(tiny[5] - 1) < 1e-12);
+                const zeroX = api.orientTargetWorldFrame(new Float64Array([0,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]), null, [0, 0, 100], false);
+                assert.ok(Math.abs(zeroX[5] - 1) < 1e-15 && Math.abs(zeroX[10] - 1) < 1e-15);
+            }
 
             // 4. AuthorData / FrameFields validation & CAS rules
             assert.equal(loader.authorValidateText('forbidden', '__proto__'), true);

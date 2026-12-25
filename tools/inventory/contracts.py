@@ -350,6 +350,11 @@ def public_rows(scan, sources, registry):
             locate(sources, WEB, 'function frameConstraintHierarchyValid(', 'globalThis.frameWasm.targetLinks(rows)', 'ex.frame_wasm_target_links_v1('),
             'Check the proposed parent and Target binding as a single dependency graph before publishing.',
             'U3', 'shared')
+    add('scene.inspect', 'Fixed pivot during orientation',
+        locate(sources, 'core/pure_math.cpp', 'void preservePivotTranslation(', 'preservePivotTranslation(constrainedW, world, pivot)') +
+        locate(sources, 'editor/parent_edit.cpp', 'preservePivotTranslation(frozen, local,'),
+        'Resolve the new translation from the change of basis during evaluation and Target removal.',
+        'U3', 'shared')
     add('scene.inspect', 'Evaluated camera horizon',
         locate(sources, 'core/pure_math.cpp', 'Mat4d orientTargetWorldFrame(') +
         locate(sources, 'scene/scene_evaluation.cpp', 'SceneFrame SceneStore::evaluatedFrame(', 'orientTargetWorldFrame(world.millimetres()') +
