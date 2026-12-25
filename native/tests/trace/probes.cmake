@@ -6,7 +6,7 @@ function(frame_test_probes)
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${dir}/instrument.mjs")
     execute_process(COMMAND node "${dir}/instrument.mjs" "${out}" "${PROJECT_NAME}"
         COMMAND_ERROR_IS_FATAL ANY)
-    foreach(target frame_scene frame_editor)
+    foreach(target frame_core frame_scene frame_editor)
         if(NOT TARGET ${target})
             continue()
         endif()

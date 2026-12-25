@@ -399,6 +399,91 @@ export async function solidPlacement(host,call){
   return checks;
 }
 
+// The camera's authored roll survives every evaluation. Check the live
+// axes through both scene data and independent point projections.
+export async function cameraHorizon(host,call){
+  let checks=0;
+  const delta=(a,b)=>a.map((v,i)=>v-b[i]);
+  const dot=(a,b)=>a.reduce((v,x,i)=>v+x*b[i],0);
+  const cross=([x,y,z],[u,v,w])=>[y*w-z*v,z*u-x*w,x*v-y*u];
+  const unit=a=>a.map(x=>x/Math.hypot(...a));
+  const axes=m=>[0,4,8].map(i=>m.slice(i,i+3));
+  const apply=(m,p)=>[0,1,2].map(i=>m[i+12]+p[0]*m[i]+p[1]*m[i+4]+p[2]*m[i+8]);
+  // Newton polar iteration separates rotation from stretch for the sheared eye.
+  function rotation(m){
+    let cols=axes(m);
+    for(let n=0;n<12;n++){
+      const co=cols.map((_,i)=>cross(cols[(i+1)%3],cols[(i+2)%3]));
+      const det=dot(cols[0],co[0]);
+      cols=cols.map((col,i)=>col.map((v,j)=>(v+co[i][j]/det)/2));
+    }
+    return cols;
+  }
+  const make=async(name,type='group',parent)=>(await call('scene.create',{name,type,...parent&&{parent}})).hash;
+  const roll=.45,c=Math.cos(roll),s=Math.sin(roll);
+  const frame=(x=0,y=0,z=0)=>[1,0,0,0,0,1,0,0,0,0,1,0,x,y,z,1];
+  const turned=(x=0,y=0,z=0)=>[1,0,0,0,0,c,s,0,0,-s,c,0,x,y,z,1];
+  for(const label of ['roll','inherit','shear','pole','level']){
+    await call('scene.new');
+    const root=await make('Rig');
+    const camera=await make('Eye','render',label==='inherit'?root:null);
+    const marker=await make('Mark','group',camera);
+    const goal=await make('Goal','target');
+    const inherited=label==='inherit',eye=label==='shear'?[1.5,.2,0,0, .125,1.2,.3,0, 0,.25,.8,0, -40,20,30,1]:
+      label==='pole'?[0,1,0,0,-c,0,s,0,s,0,c,0,-40,20,30,1]:
+      label==='level'||inherited?frame(-40,20,30):turned(-40,20,30);
+    await call('transform.setLiveBatch',{coordinates:'world',items:[{id:camera,matrix:eye},{id:goal,matrix:frame(60,45,-90)}]});
+    await call('transform.set',{ids:[marker],channel:'position',axis:1,value:10,coordinates:'object'});
+    if(inherited)await call('transform.setLiveBatch',{coordinates:'world',items:[{id:root,matrix:turned()}]});
+    let first;
+    const capture=async stage=>{
+      const why=host+' camera '+label+' '+stage;
+      const close=(a,b,what)=>assert.ok(a.length===b.length&&a.every((x,i)=>Math.abs(x-b[i])<1e-8),
+        why+' '+what+' expected '+b+' got '+a);
+      const info=await call('scene.inspect');
+      const cam=info.objects.find(o=>o.hash===camera);
+      const child=info.objects.find(o=>o.hash===marker);
+      const w=cam.worldMatrix;
+      const origin=inherited?apply(turned(),eye.slice(12,15)):eye.slice(12,15);
+      const bound=stage==='bound'||stage==='undo';
+      close(cam.matrix,eye.filter((_,i)=>i%4!==3),'authored');
+      close(w.slice(12,15),origin,'origin');
+      const r=rotation(w);
+      if(!bound&&label==='pole')close(w,eye,'pole');
+      else{
+        close([r[2][1]],[0],'horizon');
+        if(!bound)close(r[0],rotation(eye)[0],'forward');
+        else if(label!=='shear')close(r[0],unit(delta([60,45,-90],origin)),'aim');
+      }
+      const metric=m=>axes(m).flatMap(u=>axes(m).map(v=>dot(u,v)));
+      close(metric(w),metric(eye),'stretch');
+      if(!bound){
+        first??=w;
+        close(w,first,'released');
+      }
+      close(child.worldMatrix.slice(12,15),apply(w,child.matrix.slice(9,12)),'marker');
+      for(const row of [cam,child])for(const point of [[0,0,0],[10,0,0],[0,10,0],[0,0,10]]){
+        const result=await call('view.project',{id:row.hash,point});
+        close(result.point,apply(row.worldMatrix,point),'project '+row.name);
+      }
+      checks++;
+    };
+    await capture('free');
+    await call('scene.update',{id:goal,params:{object:camera}});
+    await capture('bound');
+    await call('edit.history',{action:'clear'});
+    await call('scene.update',{id:goal,enabled:false});
+    await capture('off');
+    await call('edit.history',{action:'undo'});
+    await capture('undo');
+    await call('edit.history',{action:'redo'});
+    await capture('redo');
+  }
+  assert.equal(checks,25);
+  console.log('PASS',host,checks,'Camera horizons, dependent projections, shear and pole');
+  return checks;
+}
+
 // The visible frame can agree even when the local origin was rounded or
 // an inactive binding overwrote the authored rotation. Inspect both.
 export async function targetDeletion(host,call){

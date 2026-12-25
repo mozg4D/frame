@@ -17917,6 +17917,47 @@ static void testPortableUngroup(JobSystem& jobs) {
     }
     {
         SceneStore doc;
+        auto add = [&](EntityKind kind, EntityId parent, const Mat4d& local) {
+            EntityCreateDesc d{};
+            d.kind = kind;
+            d.parent = parent;
+            d.local = SceneFrame::fromMm(local);
+            return doc.createEntity(d);
+        };
+        const auto root = EntityId::invalid();
+        const auto identity = Mat4d::identity();
+        auto rolled = identity;
+        rolled.m[5] = rolled.m[10] = std::cos(.45);
+        rolled.m[6] = std::sin(.45);
+        rolled.m[9] = -rolled.m[6];
+        const auto rig = add(EntityKind::Group, root, rolled);
+        const auto eye = add(EntityKind::Camera, rig, identity);
+        const auto marker = add(EntityKind::Group, eye, Mat4d::translation({0.,10.,0.}));
+        const auto goal = add(EntityKind::Target, root, Mat4d::translation({0.,0.,100.}));
+        for (int i = 0; i < 80; ++i) add(EntityKind::Group, root, identity);
+        const auto level = [&] {
+            const auto p = doc.worldFrames()[doc.toDense(marker)].millimetres().translationVec();
+            const auto m = doc.worldFrames()[doc.toDense(eye)].packedMm();
+            return std::abs(m[7]) < 1e-12 && std::abs(p.x) < 1e-10 &&
+                   std::abs(p.y - 10.) < 1e-10 && std::abs(p.z) < 1e-10;
+        };
+        doc.evaluateHierarchy(jobs);
+        CHECK(level(), "An unbound camera levels inherited roll before evaluating the child");
+        doc.setLocalTransform(rig, {});
+        doc.setLocalTransform(eye, SceneFrame::fromMm(rolled));
+        const auto sparseCount = doc.evaluateHierarchy(jobs);
+        CHECK(sparseCount > 0 && sparseCount < doc.count() && level(), "Sparse update levels local roll");
+        doc.setTargetParams(goal, TargetParams{doc.guids()[doc.toDense(rig)]});
+        doc.evaluateHierarchy(jobs);
+        CHECK(level() && std::abs(doc.worldFrames()[doc.toDense(eye)].packedMm()[2] - 1.) < 1e-10,
+              "Aiming a parent still levels an ordinary child camera during propagation");
+        doc.setEnabled(goal, false);
+        doc.evaluateHierarchy(jobs);
+        CHECK(level() && doc.localFrames()[doc.toDense(eye)] == SceneFrame::fromMm(rolled),
+              "Releasing a constrained parent preserves the authored camera roll");
+    }
+    {
+        SceneStore doc;
         EntityCreateDesc parent{};
         parent.kind = EntityKind::Group;
         auto frame = Mat4d::translation({42.25, 0.001, -8.});

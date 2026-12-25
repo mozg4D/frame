@@ -350,6 +350,13 @@ def public_rows(scan, sources, registry):
             locate(sources, WEB, 'function frameConstraintHierarchyValid(', 'globalThis.frameWasm.targetLinks(rows)', 'ex.frame_wasm_target_links_v1('),
             'Check the proposed parent and Target binding as a single dependency graph before publishing.',
             'U3', 'shared')
+    add('scene.inspect', 'Evaluated camera horizon',
+        locate(sources, 'core/pure_math.cpp', 'Mat4d orientTargetWorldFrame(') +
+        locate(sources, 'scene/scene_evaluation.cpp', 'SceneFrame SceneStore::evaluatedFrame(', 'orientTargetWorldFrame(world.millimetres()') +
+        locate(sources, 'native/wasm/wasm_pure_anim_api.cpp', 'frame_wasm_target_orient(', 'frame::orientTargetWorldFrame(') +
+        locate(sources, WEB, 'function orientWorldFrame(', 'globalThis.frameWasm.orientTargetWorldFrame(', 'ex.frame_wasm_target_orient('),
+        'Level evaluated cameras independently of an active Target and retain the authored pose.',
+        'U3', 'shared')
     add('scene.delete', 'Target removal',
         locate(sources, 'editor/parent_edit.cpp', 'bool freezeTargetLocal(') +
         locate(sources, 'scene/scene_hierarchy.cpp', 'bool SceneStore::freezeDeletedTargets(', 'editor::freezeTargetLocal(freeze)') +

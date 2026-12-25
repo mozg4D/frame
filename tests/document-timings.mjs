@@ -16,9 +16,10 @@ const creation=process.argv.includes('--creation');
 const target=process.argv.includes('--target');
 const link=process.argv.includes('--link');
 const aim=process.argv.includes('--aim');
+const horizon=process.argv.includes('--horizon');
 const freeze=process.argv.includes('--freeze');
 const hash=process.argv.includes('--hash');
-const modes=[nested,branches,history,precision,parent,replies,creation,target,link,aim,freeze,hash].filter(Boolean);
+const modes=[nested,branches,history,precision,parent,replies,creation,target,link,aim,horizon,freeze,hash].filter(Boolean);
 assert.ok(modes.length<=1,'Choose one fixture per measurement');
 const warmup=modes.length?5:2,samples=modes.length?40:10;
 const ms=x=>Number(x.toFixed(4));
@@ -327,6 +328,57 @@ async function prepareFreeze(call,build) {
   };
 }
 
+// Disable a Target on a rolled camera while preserving its authored basis.
+async function prepareHorizon(call,build) {
+  await call('scene.new');
+  const initial=(await call('scene.inspect')).view.camera;
+  const make=async(name,type='group')=>(await call('scene.create',{name,type})).hash;
+  const eye=await make('Eye','render'),goal=await make('Goal','target');
+  await call('scene.update',{id:eye,enabled:false});
+  // Creating a camera can change the active perspective. Keep the viewport
+  // fixed across builds while the disabled camera remains in the hierarchy.
+  if(JSON.stringify((await call('scene.inspect')).view.camera)!==JSON.stringify(initial))
+    await call('view.set',{camera:initial});
+  for(let i=0;i<33;i++)await make('Unrelated '+i);
+  const c=Math.cos(.45),s=Math.sin(.45);
+  await call('transform.setLiveBatch',{coordinates:'world',items:[
+    {id:eye,matrix:[1,0,0,0,0,c,s,0,0,-s,c,0,0,0,0,1]},
+    {id:goal,matrix:[1,0,0,0,0,1,0,0,0,0,1,0,100,0,0,1]}]});
+  await call('scene.update',{id:goal,params:{object:eye}});
+  const history=action=>call('edit.history',{action});
+  const modern=build.label!=='original';
+  if(modern)await history('clear');
+  return async()=>{
+    const durations={},sizes={};
+    let camera,correct=0;
+    async function step(key,name,args,disabled){
+      const start=performance.now();
+      const reply=await call(name,args);
+      durations[key]=ms(performance.now()-start);
+      const size=sizes[key]={request:bytes([name,args]),reply:bytes(reply)};
+      if(modern){
+        const status=await history('status');
+        assert.deepEqual([status.undoDepth,status.redoDepth],disabled?[1,0]:[0,1]);
+        size.historyBytes=status.historyBytes;
+      }
+      const scene=await call('scene.inspect'),row=scene.objects.find(o=>o.hash===eye);
+      assert.equal(scene.objects.length,35);
+      assert.equal(scene.objects.find(o=>o.hash===goal).enabled,!disabled);
+      assert.ok(Math.abs(row.matrix[5]-s)<1e-8);
+      const w=row.worldMatrix;
+      const level=Math.abs(w[9])<1e-8&&Math.abs(w[5]-1)<1e-8&&Math.abs(w[0]-1)<1e-8;
+      if(build.label==='current')assert.ok(level,key+' camera roll');
+      correct+=Number(level);
+      camera??=digest(JSON.stringify(scene.view.camera));
+    }
+    await step('horizon','scene.update',{id:goal,enabled:false},true);
+    await step('undo','edit.history',{action:'undo'},false);
+    await step('redo','edit.history',{action:'redo'},true);
+    await history('undo');
+    return {durations,sizes,fixture:{camera,rows:35,correct}};
+  };
+}
+
 // Enabling the parent's constraint moves the child's origin onto the Y
 // axis. Its own goal must still point along +X after parent propagation.
 async function prepareAim(call,build) {
@@ -494,6 +546,7 @@ async function measure(build,backend,counters) {
   try {
     assert.equal((await host.call('diagnostics.frame')).coreSourceId,build.coreSourceId);
     const run=hash?()=>replayHash(host.call,build.label==='current'):
+      horizon?await prepareHorizon(host.call,build):
       freeze?await prepareFreeze(host.call,build):
       aim?await prepareAim(host.call,build):
       link?await prepareLink(host.call,build):
@@ -527,7 +580,7 @@ async function measure(build,backend,counters) {
     assert.ok(Number.isSafeInteger(cpuCycles) && cpuCycles>0);
     const block={cpuCycles,cpuMs:ms(after.cpuMs-before.cpuMs),gpuEngineMs:ms(after.gpuEngineMs-before.gpuEngineMs),before,after};
     const summary=Object.fromEntries(Object.entries(raw).map(([name,r])=>[name,stats(r)]));
-    const metric=hash?'scene.export':freeze?'freeze':aim?'aim':link?'link':creation||target?'create':parent?'assign':history?'redo':nested||branches?'inspect.nested':'scene.group';
+    const metric=hash?'scene.export':horizon?'horizon':freeze?'freeze':aim?'aim':link?'link':creation||target?'create':parent?'assign':history?'redo':nested||branches?'inspect.nested':'scene.group';
     console.log(build.label,backend,metric,'median',summary[metric].median,'ms');
     return {build:build.label,backend,adapter:host.adapter,launchMs:ms(host.startup),fixture,coldMs,raw,summary,sizes,block};
   }finally{await host.close();}
@@ -555,7 +608,7 @@ await withBuilds(async builds=>{
       }
     }
     const report={machine,source,warmup,samples,builds:builds.map(({dir,...b})=>b),runs,review};
-    const name=hash?'hash':freeze?'freeze':aim?'aim':link?'link':target?'target':creation?'creation':replies?'replies':parent?'parent':precision?'precision':history?'history':branches?'target-inspect':nested?'nested':'timings';
+    const name=hash?'hash':horizon?'horizon':freeze?'freeze':aim?'aim':link?'link':target?'target':creation?'creation':replies?'replies':parent?'parent':precision?'precision':history?'history':branches?'target-inspect':nested?'nested':'timings';
     writeFileSync(join(output,'document-'+name+'.json'),JSON.stringify(report,null,2)+'\n');
     console.log('PASS',name,'timing signals for review',review.length);
   }finally{counters.close();}

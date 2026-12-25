@@ -11,7 +11,7 @@ import {once} from 'node:events';
 import {ready} from '../tools/browser.mjs';
 import {H} from './hash-codec-fixture.mjs';
 import {repoRoot,option,decodeNativeEnvelope} from './native-test-harness.mjs';
-import {documentHierarchy,parentAssignment,absolutePosition,objectSelection,groupInspection,groupReplies,groupLifetime,nestedCreation,targetCreation,targetLinks,targetReplies,targetDependencies,targetDeletion,hierarchyReplay,transientPosition,
+import {documentHierarchy,parentAssignment,absolutePosition,objectSelection,groupInspection,groupReplies,groupLifetime,nestedCreation,targetCreation,targetLinks,targetReplies,targetDependencies,targetDeletion,cameraHorizon,hierarchyReplay,transientPosition,
   hierarchyPrecision,historyReplies,positionRedo,emptySelectionScope,parentTransaction} from './document-hierarchy.mjs';
 import {instrumentShell,documentBrowser} from './ungroup-trace-web.mjs';
 import {documentInput,browserInput,numericPositionRedo,multiRowDrop,branchDrop,liveDropNeighbor} from './document-input.mjs';
@@ -167,9 +167,9 @@ try{
     // Count actual C++ entries and successful CommandService steps. The
     // first counter detects moves outside an Update ticket.
     const counters=async()=>{
-      if(kind==='pwa')return page.evaluate(()=>Array.from({length:59},(_,i)=>window.testGestureCount(i)));
+      if(kind==='pwa')return page.evaluate(()=>Array.from({length:61},(_,i)=>window.testGestureCount(i)));
       const data=await readFile(tracePath,'utf8');
-      return Array.from({length:59},(_,i)=>data.split(String.fromCharCode(48+i)).length-1);
+      return Array.from({length:61},(_,i)=>data.split(String.fromCharCode(48+i)).length-1);
     };
     function parentWrites(label,delta,forward,inverse){
       const observed={forward:delta[25],inverse:delta[26],unowned:delta[27]};
@@ -496,6 +496,15 @@ try{
       assert.ok(calls>=8,kind+' must freeze every removed active Target through the shared core');
       (report.targetFreezes??={})[kind]=calls;
       console.log(kind,'Target freezes',calls);
+    }
+    const horizonStart=trace?await counters():null;
+    (report.cameraHorizon??={})[kind]=await cameraHorizon((trace?'Trace ':'Hub ')+kind,call);
+    if(trace){
+      const counts=(await counters()).map((n,i)=>n-horizonStart[i]);
+      const calls={bound:counts[59],free:counts[60]};
+      assert.ok(calls.bound>0&&calls.free>0,kind+' must level cameras with and without a Target');
+      (report.horizonCalls??={})[kind]=calls;
+      console.log(kind,'Camera leveling',calls);
     }
   }
   await mkdir(join(repoRoot,'tests/results/unified-core'),{recursive:true});

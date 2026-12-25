@@ -16,6 +16,9 @@ function instrument(path, edits) {
   source = define+'#include "probe.hpp"\n'+source;
   if (!existsSync(file) || readFileSync(file,'utf8') !== source) writeFileSync(file,source);
 }
+instrument('core/pure_math.cpp', [
+  ['    Mat4d constrainedW = world;', '    if (isCamera) trace::gesture(hasGoal ? 59 : 60);'],
+]);
 instrument('editor/command_service.cpp', [
   ['    ReplayOrder entry{0, size, undo};', '    if (size) trace::onReplayOrder(undo);'],
   ['    return owner_ = serial_;', '    trace::operation = static_cast<unsigned>(op);', true],
