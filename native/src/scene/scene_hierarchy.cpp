@@ -364,12 +364,18 @@ bool SceneStore::isInstanceLinkValid(EntityId instanceEntity, EntityId sourceEnt
     for (size_t qi = 0; qi < queue.size(); ++qi) {
         const EntityId cur = queue[qi];
         if (forbidden.contains(cur.raw)) return false;
-        // Follow Instance reference edge
+        // Follow Instance source and Cloner target reference edges
         if (cur == instanceEntity) {
             if (visited.insert(sourceEntity.raw).second) queue.push_back(sourceEntity);
-        } else if (auto it = instanceParams_.find(cur.raw); it != instanceParams_.end() && it->second.sourceGuid.isValid()) {
-            const EntityId ref = findByGuid(it->second.sourceGuid);
-            if (ref.isValid() && isAlive(ref) && visited.insert(ref.raw).second) queue.push_back(ref);
+        } else {
+            if (auto it = instanceParams_.find(cur.raw); it != instanceParams_.end() && it->second.sourceGuid.isValid()) {
+                const EntityId ref = findByGuid(it->second.sourceGuid);
+                if (ref.isValid() && isAlive(ref) && visited.insert(ref.raw).second) queue.push_back(ref);
+            }
+            if (auto cit = clonerParams_.find(cur.raw); cit != clonerParams_.end() && cit->second.targetGuid.isValid()) {
+                const EntityId ref = findByGuid(cit->second.targetGuid);
+                if (ref.isValid() && isAlive(ref) && visited.insert(ref.raw).second) queue.push_back(ref);
+            }
         }
         // Follow child edges under effective parentage
         for (EntityId ch : childrenOf(cur)) {
@@ -384,7 +390,7 @@ bool SceneStore::isInstanceLinkValid(EntityId instanceEntity, EntityId sourceEnt
 }
 
 bool SceneStore::wouldReparentCreateInstanceCycle(EntityId id, EntityId newParent) const {
-    if (instanceParams_.empty() || !isAlive(id)) return false;
+    if ((instanceParams_.empty() && clonerParams_.empty()) || !isAlive(id)) return false;
     if (!newParent.isValid()) return false;
     if (!isAlive(newParent)) return true;
     if (id == newParent || isAncestorOf(id, newParent)) return true;
@@ -392,26 +398,33 @@ bool SceneStore::wouldReparentCreateInstanceCycle(EntityId id, EntityId newParen
     // Reparenting `id` under `newParent` adds edge `newParent -> id`.
     // Two invalid configurations must be rejected:
     //  1) Forward cycle: an ancestor of `newParent` (incl. `newParent`) is reachable from `id`
-    //     via child edges (subtree of `id`) + Instance source edges (e.g., Instance under its source).
-    //  2) Reverse containment: an ancestor of `newParent` (incl. `newParent`) is an Instance whose
-    //     source graph (following Instance->source and child edges, excluding old edge into `id`)
-    //     reaches any node in `subtreeOf(id)` (e.g., Source moved under its own Instance).
+    //     via child edges (subtree of `id`) + Instance/Cloner target edges.
+    //  2) Reverse containment: an ancestor of `newParent` (incl. `newParent`) is an Instance/Cloner whose
+    //     reference graph (following Instance/Cloner target and child edges, excluding old edge into `id`)
+    //     reaches any node in `subtreeOf(id)` (e.g., Source/Target moved under its own Instance/Cloner).
     std::unordered_set<u32> ancestors;
     std::vector<EntityId> ancestorList;
     for (EntityId anc = newParent; anc.isValid() && isAlive(anc); anc = parentOf(anc)) {
         if (!ancestors.insert(anc.raw).second) break;
         ancestorList.push_back(anc);
     }
+    auto pushRefEdges = [&](EntityId cur, std::vector<EntityId>& q, std::unordered_set<u32>& vis) {
+        if (auto it = instanceParams_.find(cur.raw); it != instanceParams_.end() && it->second.sourceGuid.isValid()) {
+            const EntityId ref = findByGuid(it->second.sourceGuid);
+            if (ref.isValid() && isAlive(ref) && vis.insert(ref.raw).second) q.push_back(ref);
+        }
+        if (auto cit = clonerParams_.find(cur.raw); cit != clonerParams_.end() && cit->second.targetGuid.isValid()) {
+            const EntityId ref = findByGuid(cit->second.targetGuid);
+            if (ref.isValid() && isAlive(ref) && vis.insert(ref.raw).second) q.push_back(ref);
+        }
+    };
     {
         std::vector<EntityId> queue{id};
         std::unordered_set<u32> visited{id.raw};
         for (size_t qi = 0; qi < queue.size(); ++qi) {
             const EntityId cur = queue[qi];
             if (ancestors.contains(cur.raw)) return true;
-            if (auto it = instanceParams_.find(cur.raw); it != instanceParams_.end() && it->second.sourceGuid.isValid()) {
-                const EntityId ref = findByGuid(it->second.sourceGuid);
-                if (ref.isValid() && isAlive(ref) && visited.insert(ref.raw).second) queue.push_back(ref);
-            }
+            pushRefEdges(cur, queue, visited);
             for (EntityId ch : childrenOf(cur)) {
                 if (ch == id) continue;
                 if (visited.insert(ch.raw).second) queue.push_back(ch);
@@ -421,19 +434,23 @@ bool SceneStore::wouldReparentCreateInstanceCycle(EntityId id, EntityId newParen
     std::unordered_set<u32> idSubtree;
     for (EntityId sub : subtreeOf(id)) idSubtree.insert(sub.raw);
     for (EntityId anc : ancestorList) {
-        const auto it = instanceParams_.find(anc.raw);
-        if (it == instanceParams_.end() || !it->second.sourceGuid.isValid()) continue;
-        const EntityId src = findByGuid(it->second.sourceGuid);
-        if (!src.isValid() || !isAlive(src)) continue;
-        std::vector<EntityId> queue{src};
-        std::unordered_set<u32> visited{src.raw};
+        std::vector<EntityId> seeds;
+        if (const auto it = instanceParams_.find(anc.raw); it != instanceParams_.end() && it->second.sourceGuid.isValid()) {
+            if (const EntityId src = findByGuid(it->second.sourceGuid); src.isValid() && isAlive(src)) seeds.push_back(src);
+        }
+        if (const auto cit = clonerParams_.find(anc.raw); cit != clonerParams_.end() && cit->second.targetGuid.isValid()) {
+            if (const EntityId tgt = findByGuid(cit->second.targetGuid); tgt.isValid() && isAlive(tgt)) seeds.push_back(tgt);
+        }
+        if (seeds.empty()) continue;
+        std::vector<EntityId> queue;
+        std::unordered_set<u32> visited;
+        for (EntityId s : seeds) {
+            if (visited.insert(s.raw).second) queue.push_back(s);
+        }
         for (size_t qi = 0; qi < queue.size(); ++qi) {
             const EntityId cur = queue[qi];
             if (idSubtree.contains(cur.raw)) return true;
-            if (auto iit = instanceParams_.find(cur.raw); iit != instanceParams_.end() && iit->second.sourceGuid.isValid()) {
-                const EntityId ref = findByGuid(iit->second.sourceGuid);
-                if (ref.isValid() && isAlive(ref) && visited.insert(ref.raw).second) queue.push_back(ref);
-            }
+            pushRefEdges(cur, queue, visited);
             for (EntityId ch : childrenOf(cur)) {
                 if (ch == id) continue; // `id` is detaching from its old parent
                 if (visited.insert(ch.raw).second) queue.push_back(ch);

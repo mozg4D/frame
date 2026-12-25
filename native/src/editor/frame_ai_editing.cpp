@@ -1891,14 +1891,14 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id) || !meshes) return {false, "Mesh not available"};
             const u32 entSlot = scene.toDense(id);
+            if (scene.kinds()[entSlot] != EntityKind::Mesh || scene.morphTag(id) != nullptr) {
+                return {false, "Choose editable polygons without Morph", {}, "UNSUPPORTED"};
+            }
             const u32 origMi = scene.meshIndices()[entSlot];
             if (origMi >= meshes->size()) return {false, "Entity has no polygon mesh"};
             const std::string op = toLowerCopy(*CommandBus::getArg<std::string>(args, "op"));
-            // Copy-on-write if another live entity shares this mesh slot so edits never corrupt siblings (C-62 / C27-04).
-            bool sharedMeshSlot = false;
-            for (u32 i = 0u; i < scene.count(); ++i) {
-                if (i != entSlot && scene.meshIndices()[i] == origMi) { sharedMeshSlot = true; break; }
-            }
+            // Copy-on-write if another live entity or history entry shares this mesh slot (C-62 / C-124).
+            const bool sharedMeshSlot = isMeshSlotShared(scene, id, origMi);
             const CompSelSnap beforeSel = captureCompSel();
             bool captureSelHistory = false;
             CanonicalMesh before = (*meshes)[origMi];
@@ -2953,7 +2953,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                     first = false;
                     const std::string* err = scene.entityError(eid);
                     const std::string status = err ? "error" : "ready";
-                    oss << "{\"id\":" << eid.raw << ",\"name\":" << jsonEscapeStr(scene.names()[i])
+                    oss << "{\"id\":" << jsonEscapeStr(scene.guids()[i].toHex()) << ",\"name\":" << jsonEscapeStr(scene.names()[i])
                         << ",\"path\":" << jsonEscapeStr(ip->externalFile)
                         << ",\"status\":" << jsonEscapeStr(status)
                         << ",\"version\":" << scene.structureRevision()

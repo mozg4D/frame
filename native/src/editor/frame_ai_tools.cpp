@@ -1891,6 +1891,25 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                             return {false, "Instance reference would create a cycle", {}, "INVALID_ARGUMENT"};
                         }
                     }
+                } else if (kind == EntityKind::Cloner) {
+                    if (const SimpleJson* objV = pobj.find("object"); objV && objV->k == SimpleJson::K::Str && !objV->s.empty() && objV->s != "Drop object") {
+                        Guid128 refG{};
+                        if (auto parsedG = Guid128::fromHex(objV->s)) {
+                            refG = *parsedG;
+                        } else {
+                            for (u32 k = 0; k < scene.count(); ++k) {
+                                if (scene.names()[k] == objV->s) { refG = scene.guids()[k]; break; }
+                            }
+                        }
+                        if (refG == g) return {false, "Cloner cannot reference itself (cycle rejected)", {}, "INVALID_ARGUMENT"};
+                        const EntityId targetE = refG.isValid() ? scene.findByGuid(refG) : EntityId::invalid();
+                        if (!targetE.isValid() || !scene.isAlive(targetE)) {
+                            return {false, "Cloner target object not found", {}, "NOT_FOUND"};
+                        }
+                        if (!scene.isInstanceLinkValid(id, targetE, afterPar)) {
+                            return {false, "Cloner target reference would create a cycle", {}, "INVALID_ARGUMENT"};
+                        }
+                    }
                 } else if (kind == EntityKind::Target && !readTargetReference(scene, pobj, reference)) {
                     return {false, "Invalid Target object reference", {}, "INVALID_ARGUMENT"};
                 }
