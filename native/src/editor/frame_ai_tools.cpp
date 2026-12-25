@@ -2487,6 +2487,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         [&scene, meshes, state](const CommandArgs&) -> CommandResult {
             scene.clear();
             if (meshes) meshes->clear();
+            state->clearExportHandles();
             state->currentFilePath.clear();
             state->externalModified = false;
             state->collabDocId    = scene.allocateFreshGuid().toHex();
@@ -2557,6 +2558,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
 
             auto resetOpenedDocument = [&](const std::string& pathStr, const std::filesystem::path& boundPath, const char* eventKind) {
                 if (meshes) scene.setSurfaceClonerMeshes(*meshes);
+                state->clearExportHandles();
                 state->currentFilePath       = pathStr;
                 state->externalModified      = false;
                 state->collabDocId           = scene.allocateFreshGuid().toHex();
@@ -2645,13 +2647,20 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 ok = io::loadExtraFormatFile(fp, scene, mv, jobs, ir, false, 0.001, &err);
             }
             if (!ok) return {false, err.empty() ? ("Failed to open " + p) : err};
-            if (meshes) {
-                state->fileMgr.setRootScenePath(fp);
-                std::vector<u32> changedMeshes;
-                state->fileMgr.syncExternalInstances(scene, *meshes, jobs, fp.parent_path(), false, changedMeshes);
-                scene.evaluateHierarchy(jobs);
+            if (ext == ".hash") {
+                if (meshes) {
+                    state->fileMgr.setRootScenePath(fp);
+                    std::vector<u32> changedMeshes;
+                    state->fileMgr.syncExternalInstances(scene, *meshes, jobs, fp.parent_path(), false, changedMeshes);
+                    scene.evaluateHierarchy(jobs);
+                }
+                resetOpenedDocument(p, fp, "opened");
+            } else {
+                // Non-HASH imports (STL/OBJ/GLB/STEP/SVG/DXF/etc.) must NEVER bind currentFilePath
+                // as a direct .hash save target, otherwise pathless scene.save overwrites the CAD file (C-55)!
+                if (meshes) scene.evaluateHierarchy(jobs);
+                resetOpenedDocument({}, {}, "reset");
             }
-            resetOpenedDocument(p, fp, "opened");
             return {true, "Opened " + p};
         });
 
@@ -2689,21 +2698,160 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             return ok ? CommandResult{true, "Merged " + p} : CommandResult{false, err.empty() ? "Merge failed" : err};
         });
 
-    auto doSaveHash = [&scene, meshes, state](const std::string& p) -> CommandResult {
-        if (p.empty()) return {false, "No save path specified"};
-        std::vector<u8> bytes;
+    auto exportHashBytesForIds = [&scene, meshes, state](const std::vector<EntityId>* filterIds,
+                                                         std::vector<u8>& outBytes,
+                                                         std::string& outErr) -> bool {
         const std::span<const CanonicalMesh> ms = meshes ? std::span<const CanonicalMesh>(*meshes) : std::span<const CanonicalMesh>{};
-        if (!hash::exportSceneToHash(scene, ms, bytes, 1000.0, true, state->perspective())) return {false, "HASH export failed"};
-        {
-            std::ofstream ofs(pathFromUtf8(p), std::ios::binary);
-            if (!ofs.is_open()) return {false, "Failed to write file: " + p};
-            ofs.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-            ofs.flush();
-            if (!ofs.good()) return {false, "Failed to write file: " + p};
+        if (!filterIds || filterIds->empty()) {
+            if (!hash::exportSceneToHash(scene, ms, outBytes, 1000.0, true, state->perspective())) {
+                outErr = "HASH export failed";
+                return false;
+            }
+            return true;
         }
-        state->currentFilePath  = p;
-        state->externalModified = false;
-        state->fileMgr.noteRootDocumentEvent(pathFromUtf8(p), "saved", scene);
+        std::unordered_set<u32> keepRaw;
+        std::vector<EntityId> queue;
+        for (EntityId id : *filterIds) {
+            if (!id.isValid() || !scene.isAlive(id)) {
+                outErr = "Entity not alive in ids filter";
+                return false;
+            }
+            queue.push_back(id);
+        }
+        auto enqueueWithSubtree = [&](EntityId root) {
+            if (!root.isValid() || !scene.isAlive(root)) return;
+            for (EntityId sub : scene.subtreeOf(root)) {
+                if (keepRaw.insert(sub.raw).second) queue.push_back(sub);
+            }
+        };
+        for (size_t qi = 0; qi < queue.size(); ++qi) {
+            const EntityId cur = queue[qi];
+            enqueueWithSubtree(cur);
+            if (const auto* ip = scene.instanceParams(cur); ip && ip->sourceGuid.isValid()) {
+                enqueueWithSubtree(scene.findByGuid(ip->sourceGuid));
+            }
+            if (const auto* tp = scene.targetParams(cur); tp && tp->targetGuid.isValid()) {
+                enqueueWithSubtree(scene.findByGuid(tp->targetGuid));
+            }
+            if (const auto* cp = scene.clonerParams(cur); cp && cp->targetGuid.isValid()) {
+                enqueueWithSubtree(scene.findByGuid(cp->targetGuid));
+            }
+            if (const auto* pt = scene.physicsTag(cur)) {
+                for (const Guid128& cg : pt->colliderEntityGuids) {
+                    if (cg.isValid()) enqueueWithSubtree(scene.findByGuid(cg));
+                }
+            }
+        }
+        SceneStore subset;
+        for (const auto& ta : scene.textureAssets()) subset.addTextureAsset(ta);
+        for (const auto& m : scene.materials()) subset.addMaterial(m);
+        subset.setSavedDisplayUnit(scene.savedDisplayUnit());
+        subset.setSavedRescaleUnit(scene.savedRescaleUnit());
+        subset.setSavedShadingMode(scene.savedShadingMode());
+        subset.setSavedActiveViewIndex(scene.savedActiveViewIndex());
+        subset.setSavedSingleView(scene.savedSingleView());
+        for (u8 vi = 0; vi < 4u; ++vi) subset.setSavedViewShading(vi, scene.savedViewShading(vi));
+
+        std::unordered_set<Guid128, Guid128Hash> keepGuids;
+        std::vector<EntityId> orderedKept;
+        orderedKept.reserve(keepRaw.size());
+        for (const Guid128& g : scene.orderedGuids()) {
+            const EntityId eid = scene.findByGuid(g);
+            if (eid.isValid() && keepRaw.contains(eid.raw)) {
+                keepGuids.insert(g);
+                orderedKept.push_back(eid);
+            }
+        }
+        for (EntityId eid : orderedKept) {
+            EntitySnapshot snap = scene.snapshotEntity(eid);
+            const EntityId par = scene.parentOf(eid);
+            if (par.isValid() && !keepRaw.contains(par.raw)) {
+                snap.parentGuid = Guid128{};
+                snap.local = scene.liveWorldFrame(scene.toDense(eid));
+            }
+            subset.restoreEntitySnapshot(snap);
+        }
+        subset.animation().timeline() = scene.animation().timeline();
+        for (const auto& tr : scene.animation().tracks()) {
+            if (keepGuids.contains(tr.targetGuid) || subset.findMaterialByGuid(tr.targetGuid) != kInvalidU32) {
+                subset.animation().tracksMut().push_back(tr);
+            }
+        }
+        for (const auto& pt : scene.animation().pointTracks()) {
+            if (keepGuids.contains(pt.targetGuid)) subset.animation().pointTracksMut().push_back(pt);
+        }
+        if (!hash::exportSceneToHash(subset, ms, outBytes, 1000.0, true, state->perspective())) {
+            outErr = "HASH subset export failed";
+            return false;
+        }
+        return true;
+    };
+
+    auto writeBytesToFile = [](const std::filesystem::path& outPath, std::span<const u8> bytes,
+                               bool createOnly, std::string& outErr) -> bool {
+        if (createOnly) {
+            std::error_code ec;
+            if (std::filesystem::exists(outPath, ec)) {
+                outErr = "FILE_EXISTS: File already exists and createOnly is true";
+                return false;
+            }
+#ifdef _WIN32
+            FILE* f = nullptr;
+            const errno_t err = _wfopen_s(&f, outPath.c_str(), L"wbx");
+            if (err != 0 || !f) {
+                outErr = (err == EEXIST) ? "FILE_EXISTS: File already exists and createOnly is true"
+                                         : "Failed to write file";
+                return false;
+            }
+#else
+            FILE* f = std::fopen(outPath.c_str(), "wbx");
+            if (!f) {
+                outErr = (errno == EEXIST) ? "FILE_EXISTS: File already exists and createOnly is true"
+                                           : "Failed to write file";
+                return false;
+            }
+#endif
+            const size_t wrote = bytes.empty() ? 0u : std::fwrite(bytes.data(), 1u, bytes.size(), f);
+            const bool good = (wrote == bytes.size()) && (std::fflush(f) == 0);
+            std::fclose(f);
+            if (!good) outErr = "Failed to write file";
+            return good;
+        }
+        std::ofstream ofs(outPath, std::ios::binary);
+        if (!ofs.is_open()) { outErr = "Failed to write file"; return false; }
+        if (!bytes.empty()) {
+            ofs.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        }
+        ofs.flush();
+        if (!ofs.good()) { outErr = "Failed to write file"; return false; }
+        return true;
+    };
+
+    auto doSaveHash = [&scene, state, exportHashBytesForIds, writeBytesToFile](
+                          const std::string& p,
+                          bool createOnly = false,
+                          const std::vector<EntityId>* filterIds = nullptr,
+                          bool bindPath = true) -> CommandResult {
+        if (p.empty()) return {false, "No save path specified"};
+        const std::filesystem::path outPath = pathFromUtf8(p);
+        if (createOnly) {
+            std::error_code ec;
+            if (std::filesystem::exists(outPath, ec)) {
+                return {false, "FILE_EXISTS: File already exists and createOnly is true: " + p};
+            }
+        }
+        std::vector<u8> bytes;
+        std::string expErr;
+        if (!exportHashBytesForIds(filterIds, bytes, expErr)) return {false, expErr};
+        std::string ioErr;
+        if (!writeBytesToFile(outPath, bytes, createOnly, ioErr)) {
+            return {false, ioErr + ": " + p};
+        }
+        if (bindPath) {
+            state->currentFilePath  = p;
+            state->externalModified = false;
+            state->fileMgr.noteRootDocumentEvent(outPath, "saved", scene);
+        }
         return {true, "Saved " + p + " (" + std::to_string(bytes.size()) + " B)"};
     };
 
@@ -2735,8 +2883,16 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             if (!checkStrictMaterialsBeforeSave(args, warns)) {
                 return {false, "MATERIAL_UNRESOLVED: " + std::to_string(warns.size()) + " unresolved material warning(s) — " + warns[0].message};
             }
-            const std::string p = CommandBus::getArg<std::string>(args, "path") ? *CommandBus::getArg<std::string>(args, "path") : state->currentFilePath;
-            return doSaveHash(p);
+            const auto* explicitPath = CommandBus::getArg<std::string>(args, "path");
+            const std::string p = (explicitPath && !explicitPath->empty()) ? *explicitPath : state->currentFilePath;
+            if (p.empty()) return {false, "No active .hash file path; use scene.saveAs with a .hash path"};
+            if (!explicitPath || explicitPath->empty()) {
+                const std::string ext = toLowerCopy(pathToUtf8(pathFromUtf8(p).extension()));
+                if (ext != ".hash") {
+                    return {false, "Active file is not a .hash project; use scene.saveAs with a .hash path"};
+                }
+            }
+            return doSaveHash(p, false, nullptr, true);
         });
 
     bus.registerCommand(
@@ -2744,17 +2900,23 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
          {{"path", ArgType::String, false}, {"name", ArgType::String, false}, {"ids", ArgType::EntityList, false},
           {"includeData", ArgType::Bool, false}, {"download", ArgType::Bool, false}, {"createOnly", ArgType::Bool, false},
           {"strictMaterials", ArgType::Bool, false}}},
-        [&scene, meshes, state, doSaveHash, checkStrictMaterialsBeforeSave, formatMaterialWarningsField](const CommandArgs& args) -> CommandResult {
+        [doSaveHash, exportHashBytesForIds, checkStrictMaterialsBeforeSave, formatMaterialWarningsField](const CommandArgs& args) -> CommandResult {
             std::vector<MaterialDiagnosticWarning> warns;
             if (!checkStrictMaterialsBeforeSave(args, warns)) {
                 return {false, "MATERIAL_UNRESOLVED: " + std::to_string(warns.size()) + " unresolved material warning(s) — " + warns[0].message};
             }
+            const bool createOnly = CommandBus::getArg<bool>(args, "createOnly") && *CommandBus::getArg<bool>(args, "createOnly");
+            const auto* idsArg = CommandBus::getArg<std::vector<EntityId>>(args, "ids");
+            const bool hasFilterIds = (idsArg && !idsArg->empty());
             if (const auto* p = CommandBus::getArg<std::string>(args, "path"); p && !p->empty()) {
-                return doSaveHash(*p);
+                return doSaveHash(*p, createOnly, hasFilterIds ? idsArg : nullptr, !hasFilterIds);
+            }
+            if (createOnly) {
+                return {false, "createOnly requires a file path"};
             }
             std::vector<u8> bytes;
-            const std::span<const CanonicalMesh> ms = meshes ? std::span<const CanonicalMesh>(*meshes) : std::span<const CanonicalMesh>{};
-            if (!hash::exportSceneToHash(scene, ms, bytes, 1000.0, true, state->perspective())) return {false, "HASH export failed"};
+            std::string expErr;
+            if (!exportHashBytesForIds(hasFilterIds ? idsArg : nullptr, bytes, expErr)) return {false, expErr};
             const bool inc = CommandBus::getArg<bool>(args, "includeData") ? *CommandBus::getArg<bool>(args, "includeData") : false;
             std::ostringstream oss;
             oss << "{\"bytes\":" << bytes.size();
@@ -2768,7 +2930,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
          {{"includeData", ArgType::Bool, false}, {"format", ArgType::String, false}, {"ids", ArgType::EntityList, false},
           {"name", ArgType::String, false}, {"transfer", ArgType::Bool, false}, {"download", ArgType::Bool, false},
           {"strictMaterials", ArgType::Bool, false}}},
-        [&scene, meshes, state, checkStrictMaterialsBeforeSave](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state, exportHashBytesForIds, checkStrictMaterialsBeforeSave](const CommandArgs& args) -> CommandResult {
             std::vector<MaterialDiagnosticWarning> warns;
             if (!checkStrictMaterialsBeforeSave(args, warns)) {
                 return {false, "MATERIAL_UNRESOLVED: " + std::to_string(warns.size()) + " unresolved material warning(s) — " + warns[0].message};
@@ -2801,7 +2963,9 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             const std::span<const CanonicalMesh> ms = meshes ? std::span<const CanonicalMesh>(*meshes) : std::span<const CanonicalMesh>{};
             std::vector<u8> bytes;
             bool ok = false;
-            if (fmt == "hash")             ok = hash::exportSceneToHash(scene, ms, bytes, 1000.0, true, state->perspective());
+            std::string hashErr;
+            const auto* idsArg = CommandBus::getArg<std::vector<EntityId>>(args, "ids");
+            if (fmt == "hash")             ok = exportHashBytesForIds((idsArg && !idsArg->empty()) ? idsArg : nullptr, bytes, hashErr);
             else if (fmt == "stl")         ok = io::exportSceneToStlBytes(scene, ms, bytes, 1000.0);
             else if (fmt == "obj") {
                 std::string objTxt;
@@ -2845,7 +3009,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             }
             else return {false, "Unsupported export format: " + fmt};
 
-            if (!ok) return {false, "Export failed for format: " + fmt};
+            if (!ok) return {false, !hashErr.empty() ? hashErr : ("Export failed for format: " + fmt)};
             const u32 handle = state->nextExportHandle++;
             const auto id = std::to_string(handle);
             const size_t totalBytes = bytes.size();
@@ -2863,7 +3027,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             if (incData) oss << ",\"base64\":" << jsonEscapeStr(b64);
             oss << "}";
             auto reply = std::move(oss).str();
-            if (!state->exportHandles.try_emplace(id, std::move(bytes)).second)
+            if (!state->retainExportHandle(id, std::move(bytes)))
                 return {false, "Export handle is still in use"};
             return {true, std::move(reply)};
         });
@@ -2902,7 +3066,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
          {{"id", ArgType::String, true}}},
         [state](const CommandArgs& args) -> CommandResult {
             const std::string& idS = *CommandBus::getArg<std::string>(args, "id");
-            const bool existed = (state->exportHandles.erase(idS) > 0);
+            const bool existed = state->releaseExportHandle(idS);
             return {true, std::string("{\"released\":") + (existed ? "true" : "false") + "}"};
         });
 

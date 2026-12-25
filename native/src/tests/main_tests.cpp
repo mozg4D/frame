@@ -6066,6 +6066,73 @@ static void testQaParityAndRegressions(JobSystem& jobs, const std::filesystem::p
             CHECK(hash::importHashToScene(diskDoc, diskSc, diskMeshes, jobs, diskIr) &&
                   diskSc.count() == 1u && diskSc.names()[0] == "ProjectA",
                   "C-42 original ProjectA file on disk remains untouched");
+
+            // C-49: saveAs({createOnly:true}) refuses overwrite & scene.new clears export handles
+            CHECK(!bus.dispatch("scene.saveAs", {{"path", tmpPath.string()}, {"createOnly", true}}).ok,
+                  "C-49 saveAs createOnly refuses overwriting existing file");
+            const auto expR = bus.dispatch("scene.export", {{"format", std::string("hash")}, {"includeData", true}});
+            std::string expId;
+            if (expR.ok) {
+                const size_t ip = expR.message.find("\"id\":\"");
+                if (ip != std::string::npos) {
+                    const size_t e1 = expR.message.find('"', ip + 6);
+                    if (e1 != std::string::npos) expId = expR.message.substr(ip + 6, e1 - (ip + 6));
+                }
+            }
+            CHECK(!expId.empty() && bus.dispatch("scene.export.read", {{"id", expId}}).ok,
+                  "C-49 export handle readable before scene.new");
+            CHECK(bus.dispatch("scene.new").ok, "C-49 scene.new resets document");
+            CHECK(!bus.dispatch("scene.export.read", {{"id", expId}}).ok,
+                  "C-49 scene.new clears retained export handles");
+
+            // C-55: opening non-HASH STL must NOT bind currentFilePath (pathless scene.save fails closed)
+            // and scene.saveAs({path, ids}) exports only requested subset
+            const auto stlPath = std::filesystem::temp_directory_path() / ("frame_c55_" + sc.allocateFreshGuid().toHex() + ".stl");
+            const auto subPath = std::filesystem::temp_directory_path() / ("frame_c55_sub_" + sc.allocateFreshGuid().toHex() + ".hash");
+            const auto svgPath = std::filesystem::temp_directory_path() / ("frame_c25_03_" + sc.allocateFreshGuid().toHex() + ".svg");
+            struct ExtraRm {
+                std::filesystem::path p1, p2, p3;
+                ~ExtraRm() {
+                    std::error_code ec;
+                    std::filesystem::remove(p1, ec);
+                    std::filesystem::remove(p2, ec);
+                    std::filesystem::remove(p3, ec);
+                }
+            } extraRm{stlPath, subPath, svgPath};
+            {
+                SceneStore stlSrc;
+                std::vector<CanonicalMesh> stlM{primitives::makeCube(1.0f)};
+                EntityCreateDesc stlD{}; stlD.name = "Gear"; stlD.kind = EntityKind::Mesh; stlD.meshIndex = 0u;
+                stlSrc.createEntity(stlD);
+                stlSrc.evaluateHierarchy(jobs);
+                CHECK(io::saveStlFile(stlPath, stlSrc, stlM, 1000.0), "C-55 write sample STL");
+            }
+            CHECK(bus.dispatch("scene.open", {{"path", stlPath.string()}}).ok, "C-55 open STL via scene.open");
+            CHECK(!bus.dispatch("scene.save").ok, "C-55 pathless scene.save refuses after opening STL");
+            {
+                SceneStore vSc; std::vector<CanonicalMesh> vM; io::MeshImportResult vIr{}; std::string vErr;
+                CHECK(io::loadStlFile(stlPath, vSc, vM, jobs, vIr, false, 0.001, &vErr),
+                      "C-55 STL file on disk remains valid STL");
+            }
+            CHECK(bus.dispatch("scene.new").ok, "C-55 reset for subset test");
+            const auto keepR = bus.dispatch("scene.create", {{"type", std::string("cube")}, {"name", std::string("KeepMe")}});
+            const auto dropR = bus.dispatch("scene.create", {{"type", std::string("cube")}, {"name", std::string("ExcludeMe")}});
+            CHECK(keepR.ok && dropR.ok &&
+                  bus.dispatch("scene.saveAs", {{"path", subPath.string()}, {"ids", std::vector<EntityId>{keepR.affectedEntity}}}).ok,
+                  "C-55 saveAs with ids subset succeeds");
+            {
+                hash::HashDocument sDoc{}; SceneStore sSc; std::vector<CanonicalMesh> sM; hash::HashImportResult sIr{};
+                CHECK(hash::loadHashFile(subPath, sDoc) && hash::importHashToScene(sDoc, sSc, sM, jobs, sIr) &&
+                      sSc.count() == 1u && sSc.names()[0] == "KeepMe",
+                      "C-55 saveAs ids subset contains only KeepMe");
+            }
+            // C25-03: non-merge SVG open clears previous canonical meshes
+            {
+                std::ofstream sf(svgPath);
+                sf << "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><path d='M 0 0 L 50 0 L 50 50 Z'/></svg>";
+            }
+            CHECK(bus.dispatch("scene.open", {{"path", svgPath.string()}}).ok && meshes.empty(),
+                  "C25-03 non-merge SVG open clears previous canonical meshes");
         }
     }
 

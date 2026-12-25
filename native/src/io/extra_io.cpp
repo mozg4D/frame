@@ -1459,7 +1459,11 @@ bool loadExtraFormatFile(const std::filesystem::path& path, SceneStore& scene,
         if (ext == ".ply") return importPlyBytes(bytes, stem, scene, meshes, jobs, outResult, merge, mmToSceneScale, outError);
         if (ext == ".vtk") return importVtkBytes(bytes, stem, scene, meshes, jobs, outResult, merge, mmToSceneScale, outError);
         if (ext == ".3mf") return import3mfBytes(bytes, stem, scene, meshes, jobs, outResult, merge, mmToSceneScale, outError);
-        if (ext == ".svg") return importSvgBytes(bytes, stem, scene, jobs, outResult, merge, mmToSceneScale, outError);
+        if (ext == ".svg") {
+            const bool ok = importSvgBytes(bytes, stem, scene, jobs, outResult, merge, mmToSceneScale, outError);
+            if (ok && !merge) meshes.clear();
+            return ok;
+        }
         if (ext == ".dxf") return importDxfBytes(bytes, stem, scene, meshes, jobs, outResult, merge, mmToSceneScale, outError);
         if (outError) *outError = "Unsupported file format: " + ext;
         return false;
