@@ -2,6 +2,83 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3e Deleting a Target
+
+[Measured pair](https://github.com/mozg4D/frame/tree/20ce27ea544ca46ae823c81edc21a76b02d36f19) · [Evidence](evidence/U3e.json) · [Deletion contract](../tests/document-hierarchy.mjs) · [Previous 42 states per host](evidence/U3d.json#nextCase)
+
+An owner may have two enabled Targets. Deleting the losing Target used to write the active rotation into the local matrix on Windows. The winning Target kept the object visually aligned. Disabling it later left the wrong axis. The original test expected +X and observed +Y. The two EXE deletion paths also repeated the same inverse-transform calculation in metres.
+
+A second case failed on both hosts. The parent sits at 2⁵⁴ mm. Its child has local X 42.25 mm and turns about its origin. After deletion the PWA wrote X 44 mm. The EXE wrote 42.96875 mm. Both values lead to the same rounded world coordinate in this scene. The test checks the local frame after deletion, Undo and Redo, even when the viewport cannot show a difference.
+
+### Keeping the pivot in place
+
+Use the [shared active binding](src/editor/parent_edit.cpp) before removing any objects. A deleted owner needs no transform. A surviving owner keeps its authored local frame unless its winning Target disappears. The new local basis is the evaluated world basis expressed in the parent's axes. For old basis A, new basis B, local pivot position p and translation t, the new translation is
+
+```text
+t + (A − B) p
+```
+
+This keeps the pivot at t + A p in the parent frame. At a zero pivot all three translation components remain exact, including values too small to resolve at the parent's world origin. The inverse uses only the parent's linear part. The same rule handles shear, reflection and an offset pivot.
+
+The [Windows deletion path](src/scene/scene_hierarchy.cpp) stages the transform deltas before deleting the subtree. If a batch edited transforms before evaluation, it computes the pending poses along the affected dependency paths. The undoable path reuses the same plan as the oversized path. The browser sends the surviving owners in one batch through `frame_wasm_freeze_targets_v1`. Each row uses 39 doubles for three frames and a pivot position. Publication waits for the entire batch to succeed.
+
+### Verification
+
+The command and Hub tests compare the local X axis, world X axis, remaining Targets, local origin and Undo/Redo depth. Ten fixtures cover a single Target, a disabled one, either competing link, simultaneous removal, deletion of a parent group, two translated parents, a constrained parent and the exact 42.25 mm offset under the distant parent.
+
+The native test removes a Target before the first hierarchy evaluation. One Undo restores its binding and the exact authored pose. The C++ and WASM tests include an offset pivot under a mirrored, sheared parent. The WASM test checks a singular second frame, non-finite input, alignment, overflow and an end-of-memory span. The first frame stays unpublished if the second fails.
+
+The Windows CPU tests passed 3,468 assertions. The WASM matrix passed 225 checks. The private Hub trace counted 16 local-frame calculations in WebGPU and eight in DX12. The eight qualifying deletions are repeated with Redo. Windows replays a stored transform delta. Both the instrumented and release sessions completed all 42 states per editor. An independent capture of local matrices, world matrices and projected unit vectors found a maximum difference of zero.
+
+The first Windows CPU build hit the standard COFF section limit in `main_tests.cpp` (MSVC C1128). The hardware test executable already uses large object files. The CPU test target now also requests `/bigobj` on MSVC. This change affects only tests. The first WASM link map build reported two missing standard headers in the shared Emscripten cache. Both were present on inspection. The retry used the same source and toolchain.
+
+The release passed the direct contracts, HASH cross-save, standalone editor and isolated Player exports. The RTX 2080 Ti ran at DPR 1. Win32 input checks used messages on a private desktop. Physical input, interactive WebView2 and broad manual acceptance remain open.
+
+### Deletion and replay time
+
+The figures are elapsed milliseconds per call, including the host bridge. Each column pools 160 warm operations per host for deletion and each replay, 80 for the two controls. Every run includes both orders. Only the checks outside the timed interval inspect the resulting matrices.
+
+| Host | Call | f0c7990 median | U3d median | U3e median | U3d p95 | U3e p95 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Browser | Delete Target | 12.607 | 8.785 | 9.918 | 19.853 | 19.283 |
+| Browser | Undo deletion | 10.988 | 14.659 | 13.162 | 21.321 | 20.826 |
+| Browser | Redo deletion | 7.984 | 9.479 | 8.536 | 13.658 | 11.211 |
+| EXE | Delete Target | 0.1100 | 0.0872 | 0.1106 | 0.2564 | 0.2888 |
+| EXE | Undo deletion | 0.2757 | 0.2501 | 0.3512 | 0.6122 | 0.8572 |
+| EXE | Redo deletion | 0.2675 | 0.2359 | 0.3277 | 0.6793 | 0.8200 |
+| Browser | Enable parent Target | 15.326 | 14.515 | 13.908 | 19.148 | 19.156 |
+| Browser | Undo enable | 13.316 | 13.714 | 13.276 | 22.858 | 17.372 |
+| Browser | Redo enable | 13.760 | 14.966 | 13.816 | 23.219 | 22.698 |
+| EXE | Enable parent Target | 0.1004 | 0.1148 | 0.1169 | 0.4000 | 0.4304 |
+| EXE | Undo enable | 0.3281 | 0.2527 | 0.2766 | 0.7477 | 0.9037 |
+| EXE | Redo enable | 0.2853 | 0.2387 | 0.2361 | 0.7665 | 0.9224 |
+| Browser | Bind | 15.429 | 14.761 | 15.536 | 21.702 | 22.696 |
+| Browser | Undo binding | 12.063 | 12.539 | 12.383 | 16.247 | 15.719 |
+| Browser | Redo binding | 11.906 | 12.504 | 12.368 | 17.320 | 15.935 |
+| EXE | Bind | 0.1079 | 0.1062 | 0.1097 | 0.3380 | 0.2711 |
+| EXE | Undo binding | 0.2750 | 0.2066 | 0.2157 | 0.7881 | 0.8418 |
+| EXE | Redo binding | 0.2601 | 0.2092 | 0.2168 | 0.7003 | 0.8826 |
+
+The first deletion round produced nine review signals during a concurrent Frame build. The second had four. The browser deletion median increased from 9.140 to 11.059 ms in the first round and from 8.323 to 8.858 ms in the second. The new path checks the active binding and sends a batch through WASM. In the second round p95 rose by 0.845 ms. The pooled p95 fell by 0.570 ms.
+
+On Windows the corresponding medians were 0.1004 to 0.1518 ms and 0.0727 to 0.0804 ms. The second round also reduced the Undo gap from 0.1553 to 0.0110 ms. The slower Windows Undo tail persisted. The active binding now requires a graph lookup during deletion. Windows Undo and Redo apply stored deltas without repeating this calculation. The history charges stayed at 19,440 bytes on Windows and 6,287 / 6,182 / 6,287 bytes on the web. Replies stayed the same size. The measurements cannot isolate scheduling, bridge time and the extra work in the deletion command.
+
+Enabling the parent's Target raised no review signal. Binding raised two, the browser median and the worst desktop Undo. This control does not delete any Target. The median increase on the web was 0.775 ms, and the maximum desktop Undo rose from 1.326 to 1.618 ms. Retain both controls and all deletion samples as performance warnings. No threshold changed.
+
+| Artifact | Change from U3d in bytes | Change in gzip 9 |
+| --- | ---: | ---: |
+| Hosted HTML | +1,284 | +258 |
+| Service worker | 0 | 0 |
+| WASM | +1,326 | +762 |
+| EXE | +3,476 | +2,273 |
+| Standalone editor | +1,360 | +1,032 |
+
+The release exports 236 Frame functions in WASM. The new entry processes a span of surviving owners with a single call.
+
+### Camera horizon without an active Target
+
+In [25 states per host](evidence/U3e.json#nextCase) the local camera and child matrices agreed. The evaluated frames differed in nine cases. Roll, inherited roll and shear each differed on the initial read, on disabling the Target and on Redo. With a 0.45 radian roll, a point 10 mm along the child Y axis differed by up to 8.6993 mm between hosts in the world coordinates returned by `view.project`. Active bindings, the level camera and the vertical camera agreed. The browser levels evaluated camera frames even when no Target is active. Windows currently applies the shared leveling function only inside the Target pass.
+
 ## U3d Target evaluation order
 
 [Measured pair](https://github.com/mozg4D/frame/tree/f56ad5e79884658172be3d4b4d17d77ab93f9b1a) · [Evidence](evidence/U3d.json) · [Command tests](../tests/document-hierarchy.mjs) · [Previous 33 states per host](evidence/U3c.json#nextCase)
