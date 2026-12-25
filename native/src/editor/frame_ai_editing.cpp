@@ -521,9 +521,24 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             std::vector<EntityId> roots;
             if (explicitIds) {
                 if (explicitIds->empty()) return {false, "Provide non-empty transform targets"};
+                std::unordered_set<u32> seenExplicit;
                 for (EntityId id : *explicitIds) {
                     if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
-                    roots.push_back(id);
+                    seenExplicit.insert(id.raw);
+                }
+                // Reduce explicit ids to top-level transform roots (deduping and omitting descendants
+                // whose transform-inheriting ancestor is also in ids, C-15.1 / C3-04).
+                std::unordered_set<u32> added;
+                for (EntityId id : *explicitIds) {
+                    if (!added.insert(id.raw).second) continue;
+                    bool hasSelectedAnc = false;
+                    EntityId cur = scene.parentOf(id);
+                    while (cur.isValid() && scene.isAlive(cur)) {
+                        if (scene.kinds()[scene.toDense(cur)] == EntityKind::Cloner) break;
+                        if (seenExplicit.contains(cur.raw)) { hasSelectedAnc = true; break; }
+                        cur = scene.parentOf(cur);
+                    }
+                    if (!hasSelectedAnc) roots.push_back(id);
                 }
             } else {
                 roots = scene.selectedRoots();
@@ -676,8 +691,28 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
 
             if (std::abs(postDeltaW.determinant3x3()) < 1e-24) return {false, "Transform is not invertible"};
 
+            auto isIdentityMat = [](const Mat4d& m) -> bool {
+                const Mat4d idM = Mat4d::identity();
+                for (int i = 0; i < 16; ++i) {
+                    if (std::abs(m.m[i] - idM.m[i]) > 1e-12) return false;
+                }
+                return true;
+            };
+            auto framesAlmostEq = [](const Mat4d& a, const Mat4d& b) -> bool {
+                for (int i = 0; i < 16; ++i) {
+                    const f64 tol = 1e-12 * std::max({1.0, std::abs(a.m[i]), std::abs(b.m[i])});
+                    if (std::abs(a.m[i] - b.m[i]) > tol) return false;
+                }
+                return true;
+            };
+            const bool anyStretch = hasStretch &&
+                                    (std::abs(stretchFactors[0] - 1.0) > 1e-12 ||
+                                     std::abs(stretchFactors[1] - 1.0) > 1e-12 ||
+                                     std::abs(stretchFactors[2] - 1.0) > 1e-12);
+            const bool netNoop = !anyStretch && isIdentityMat(postDeltaW);
+
             TransformDeltaEntry entry{};
-            for (EntityId id : roots) {
+            if (!netNoop) for (EntityId id : roots) {
                 const u32 sl = scene.toDense(id);
                 const auto before = scene.localFrames()[sl];
                 const auto beforePiv = scene.pivotFrames()[sl];
@@ -685,6 +720,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                 if (editPivot) {
                     const Mat4d pivWNew = Mat4d::mulAffine(postDeltaW, Mat4d::mulAffine(beforeW, beforePiv.metres()));
                     const Mat4d afterPiv = Mat4d::mulAffine(Mat4d::inverseAffine(beforeW), pivWNew);
+                    if (framesAlmostEq(beforePiv.metres(), afterPiv)) continue;
                     scene.setLocalPivot(id, afterPiv);
                     entry.items.push_back({id, before, before, beforePiv, afterPiv, true, scene.guids()[sl]});
                 } else {
@@ -693,9 +729,9 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                                               ? scene.worldTransforms()[pSlot]
                                               : Mat4d::identity();
                     Mat4d newW = beforeW;
-                    if (hasStretch) {
+                    if (anyStretch) {
                         for (int k = 0; k < 3; ++k) {
-                            if (stretchFactors[k] != 1.0) {
+                            if (std::abs(stretchFactors[k] - 1.0) > 1e-12) {
                                 const Vec3d ax{basis.m[k * 4], basis.m[k * 4 + 1], basis.m[k * 4 + 2]};
                                 newW = Mat4d::applyStretchAbout(newW, ax, stretchFactors[k], pivotW);
                             }
@@ -703,6 +739,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                     }
                     newW = Mat4d::mulAffine(postDeltaW, newW);
                     const Mat4d after = Mat4d::mulAffine(Mat4d::inverseAffine(parentW), newW);
+                    if (framesAlmostEq(before.metres(), after)) continue;
                     scene.setLocalTransform(id, after);
                     entry.items.push_back({id, before, after, beforePiv, beforePiv, false, scene.guids()[sl]});
                 }
@@ -1205,8 +1242,24 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                 state->coordSpace = worldSpace ? "world" : "object";
             }
 
+            auto isIdentityMatS = [](const Mat4d& m) -> bool {
+                const Mat4d idM = Mat4d::identity();
+                for (int i = 0; i < 16; ++i) {
+                    if (std::abs(m.m[i] - idM.m[i]) > 1e-12) return false;
+                }
+                return true;
+            };
+            auto framesAlmostEqS = [](const Mat4d& a, const Mat4d& b) -> bool {
+                for (int i = 0; i < 16; ++i) {
+                    const f64 tol = 1e-12 * std::max({1.0, std::abs(a.m[i]), std::abs(b.m[i])});
+                    if (std::abs(a.m[i] - b.m[i]) > tol) return false;
+                }
+                return true;
+            };
+            const bool setNoop = useStretch ? (std::abs(stretchRatio - 1.0) <= 1e-12) : isIdentityMatS(deltaW);
+
             TransformDeltaEntry entry{};
-            if (!position) for (EntityId id : roots) {
+            if (!position && !setNoop) for (EntityId id : roots) {
                 const u32 sl = scene.toDense(id);
                 const auto before = scene.localFrames()[sl];
                 const auto beforePiv = scene.pivotFrames()[sl];
@@ -1214,6 +1267,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                 if (editPivot) {
                     const Mat4d pivWNew = Mat4d::mulAffine(deltaW, Mat4d::mulAffine(beforeW, beforePiv.metres()));
                     const Mat4d afterPiv = Mat4d::mulAffine(Mat4d::inverseAffine(beforeW), pivWNew);
+                    if (framesAlmostEqS(beforePiv.metres(), afterPiv)) continue;
                     scene.setLocalPivot(id, afterPiv);
                     entry.items.push_back({id, before, before, beforePiv, afterPiv, true, scene.guids()[sl]});
                 } else {
@@ -1225,6 +1279,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                                            ? Mat4d::applyStretchAbout(beforeW, stretchAxis, stretchRatio, pivotW)
                                            : Mat4d::mulAffine(deltaW, beforeW);
                     const Mat4d after = Mat4d::mulAffine(Mat4d::inverseAffine(parentW), newW);
+                    if (framesAlmostEqS(before.metres(), after)) continue;
                     scene.setLocalTransform(id, after);
                     entry.items.push_back({id, before, after, beforePiv, beforePiv, false, scene.guids()[sl]});
                 }
@@ -1481,7 +1536,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                 }
                 if (!edges.empty() && verts.empty()) {
                     const u32 count = spline_edit::bevelSplineCageEdges(next.cage, edges, radius, round);
-                    scene.setSplineData(id, next, true);
+                    if (count > 0u) scene.setSplineData(id, next, true);
                     return {true, "Beveled " + std::to_string(count) + " spline edge(s)", reqId};
                 }
                 if (verts.empty()) {
@@ -1489,7 +1544,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                     for (u32 i = 0; i < verts.size(); ++i) verts[i] = i;
                 }
                 const u32 count = spline_edit::bevelSplineVertices(next.cage, verts, radius);
-                scene.setSplineData(id, next, true);
+                if (count > 0u) scene.setSplineData(id, next, true);
                 return {true, "Beveled " + std::to_string(count) + " spline corner(s)", reqId};
             }
             return {false, "Polygon bevel is unavailable; select an editable spline"};
