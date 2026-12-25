@@ -583,7 +583,7 @@ public:
             } else {
                 static_assert(std::is_same_v<T, HistoryCustomOp>);
                 // Some selection callbacks are intentionally Undo-only.
-                return bool(item.undoFn);
+                return bool(item.sceneUndoFn) || bool(item.undoFn);
             }
         }, op);
     }
@@ -763,8 +763,14 @@ bool SceneStore::applyHistoryOp(HistoryOp& op, bool isUndo, bool unchanged) {
                 updateMaterial(item.materialIndex, isUndo ? item.beforeMat : item.afterMat);
             }
         } else if constexpr (std::is_same_v<T, HistoryCustomOp>) {
-            if (isUndo) { if (item.undoFn) item.undoFn(); else ok = false; }
-            else        { if (item.redoFn) item.redoFn(); }
+            if (isUndo) {
+                if (item.sceneUndoFn) item.sceneUndoFn(*this);
+                else if (item.undoFn) item.undoFn();
+                else ok = false;
+            } else {
+                if (item.sceneRedoFn) item.sceneRedoFn(*this);
+                else if (item.redoFn) item.redoFn();
+            }
             if (!item.textureLeases.empty()) {
                 for (auto& material : materials_) resolveMaterialTextureGuids(material);
             }

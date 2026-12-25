@@ -3777,6 +3777,71 @@ static void testFullCoreModelingToolsAndExtraIo(JobSystem& jobs) {
                   "DXF import succeeds");
             CHECK(sd.count() >= 2 && !md.empty(), "DXF imported both Spline circle and 3DFACE mesh");
         }
+
+        // C-39 regression: HistoryCustomOp callbacks recorded inside SceneStore copy/move
+        // staging transactions (PLY, VTK, single-path SVG merge) must bind to the replaying
+        // SceneStore& rather than a dangling stack `this`, surviving Undo/Redo cleanly.
+        {
+            const std::string plyMerge =
+                "ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\n"
+                "element face 1\nproperty list uchar int vertex_indices\nend_header\n"
+                "0 0 0\n1 0 0\n0 1 0\n3 0 1 2\n";
+            const std::string vtkMerge =
+                "# vtk DataFile Version 3.0\ntri\nASCII\nDATASET POLYDATA\n"
+                "POINTS 3 float\n0 0 0\n1 0 0\n0 1 0\nPOLYGONS 1 4\n3 0 1 2\n";
+            const std::string svgOnePath =
+                "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\">"
+                "<path d=\"M 0 0 L 10 0 L 10 10 Z\"/></svg>";
+
+            auto runMergeUndoRedo = [&](const std::string& payload, bool isPly, bool isVtk) {
+                SceneStore dst;
+                std::vector<CanonicalMesh> mv;
+                EntityCreateDesc base{};
+                base.name = "Base";
+                base.kind = EntityKind::Group;
+                base.flags = kEntityVisible | kEntityEnabled | kEntitySelected;
+                const EntityId baseId = dst.createEntity(base);
+                const Guid128 baseGuid = dst.guids()[dst.toDense(baseId)];
+                dst.selectSingle(baseId);
+                io::MeshImportResult ir{};
+                const std::span<const u8> bytes(reinterpret_cast<const u8*>(payload.data()), payload.size());
+                bool ok = false;
+                if (isPly)      ok = io::importPlyBytes(bytes, "m", dst, mv, jobs, ir, true, 0.001, nullptr);
+                else if (isVtk) ok = io::importVtkBytes(bytes, "m", dst, mv, jobs, ir, true, 0.001, nullptr);
+                else            ok = io::importSvgBytes(bytes, "m", dst, jobs, ir, true, 0.001, nullptr);
+                CHECK(ok && dst.count() == 2u, "C-39 staged merge import adds entity with Undo");
+                CHECK(dst.undo(), "C-39 staged merge Undo succeeds without stack UAF");
+                CHECK(dst.count() == 1u && dst.findByGuid(baseGuid).isValid(),
+                      "C-39 staged merge Undo removes imported entity");
+                const auto selAfterUndo = dst.selectedEntities();
+                CHECK(selAfterUndo.size() == 1u && dst.guids()[dst.toDense(selAfterUndo[0])] == baseGuid,
+                      "C-39 staged merge Undo restores prior selection");
+                CHECK(dst.redo() && dst.count() == 2u, "C-39 staged merge Redo restores imported entity");
+            };
+            runMergeUndoRedo(plyMerge, true, false);
+            runMergeUndoRedo(vtkMerge, false, true);
+            runMergeUndoRedo(svgOnePath, false, false);
+
+            // Direct SceneStore move with recorded SceneStore-bound custom ops (entity create + anim key)
+            SceneStore movedDst;
+            Guid128 createdGuid{};
+            {
+                SceneStore temp;
+                EntityCreateDesc movedDesc{};
+                movedDesc.name = "MovedObj";
+                movedDesc.kind = EntityKind::Group;
+                movedDesc.flags = kEntityVisible | kEntityEnabled | kEntitySelected;
+                const EntityId eid = temp.createEntityWithUndo(movedDesc, "Create");
+                createdGuid = temp.guids()[temp.toDense(eid)];
+                temp.animation().setSingleChannelKeyWithUndo(temp, createdGuid, AnimChannelKind::PosX, 0.0, 5.0);
+                movedDst = std::move(temp);
+            }
+            CHECK(movedDst.undo(), "Animation HistoryCustomOp survives SceneStore move");
+            CHECK(!movedDst.animation().hasTracks(), "Moved SceneStore animation Undo removes track");
+            CHECK(movedDst.undo() && movedDst.count() == 0u, "Create selection HistoryCustomOp survives SceneStore move");
+            CHECK(movedDst.redo() && movedDst.count() == 1u && movedDst.findByGuid(createdGuid).isValid(),
+                  "Moved SceneStore Redo restores entity");
+        }
     }
     std::printf("  Polygon/Spline tools & PLY/VTK/3MF/SVG/DXF I/O verified\n");
 }
