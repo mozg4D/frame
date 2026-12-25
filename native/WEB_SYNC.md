@@ -2,6 +2,69 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3g Fixed pivots under rotation
+
+[Measured pair](https://github.com/mozg4D/frame/tree/bef3cdb21079c03de447c4791efc1a3ee4629bde) · [Test tolerance fix](https://github.com/mozg4D/frame/tree/fe363c527551cf3ef01a92cd5ebbb6fb0eeb07bb) · [Evidence](evidence/U3g.json) · [Fixed-pivot contract](../tests/document-hierarchy.mjs) · [Previous 70 captured origins](evidence/U3f.json#nextCase)
+
+Aiming a Target or leveling a camera used to wrap the world rotation in `T(pivotPos) * R * T(-pivotPos) * world`. At `X = 2⁵⁴`, `Y = 42.25`, `Z = 35.125`, subtracting and re-adding the large world origin shifted the evaluated translation by `[−2, −0.25, 0]` mm on both hosts even with a zero pivot (30 of 70 captured origins drifted). In addition, computing the aiming vector as `goal − ownerPivotW.translationVec()` lost off-center pivots smaller than the local ULP at `2⁵⁴`, and raw `length()`/`normalize()` overflowed or underflowed on extreme magnitudes (`1e±200`, `1e−160`) or spun a degenerate zero-X column.
+
+### Preserving pivots directly in local offset form
+
+[`frame::preservePivotTranslation`](src/core/pure_math.cpp) sets the translation directly to `t + (A − B) p` from the original affine frame `(A, t)` and rotated linear basis `B`, copying `t` bit-exact when `p == 0`. Both [`frame::orientTargetWorldFrame`](src/core/pure_math.cpp) and [`frame::editor::freezeTargetLocal`](src/editor/parent_edit.cpp) now share `preservePivotTranslation`. `orientTargetWorldFrame` zeroes translation before applying the linear aiming and camera-leveling rotations, forms the aiming vector without world-origin cancellation as `(goal − world.translationVec()) − world.transformVector(pivot)`, and normalizes `toAim`, `curX`, and fallback axes through scale-normalized `safeUnit` so `1e200`, `1e−160`, and zero-X inputs remain exact and finite.
+
+### Verification
+
+The measured build (`bef3cdb21079c03de447c4791efc1a3ee4629bde`, version `2026 25 dec 06:00`, core `865fbd83708bd92848e3bc62936fe5485e8f59fdc24b2c92f791b95ba98dacbd`; follow-up test commit `fe363c527551cf3ef01a92cd5ebbb6fb0eeb07bb` fixing the relative `1e188` tolerance on the `1e200` X-column check in `SharedPwaCore` and adding the same check to `tests/wasm-web-accel.mjs` with zero shipping binary delta) passed all six native CPU suites (3,544 assertions), syntax (16 checks), WASM contract matrix (225 checks), `wasm-web-accel.mjs`, HASH CPU/browser and bidirectional cross-save, standalone editor/Player checks, 11 inventory unit tests (`shared: 50`, `sameCode: true`, `sameWasm: true`, `problems: []`), and isolated release and traced Hub sessions (`targetOrigin: 35`, `cameraHorizon: 25`, `targetDeletion: 42`, `targetDependencies: 33` per host; private traces `originCalls: {pwa: 93, native: 28}`). Re-capturing the 70 origin states reduced drifted origins from **30/70 to 0/70** (`world[12..14] === local[9..11] === projection` on all 70 rows). An independent 100-digit decimal oracle and randomized fuzzer (Role B: 1,296 grid cases + 600 `orient` + 200 `freeze` trials covering `2⁵⁴`, sub-ULP pivots, `1e200`, `1e−160`, zero-X, shear, mirrors, antiparallel/coincident goals, and camera leveling) passed with **0** failures. Hardware checks ran on RTX 2080 Ti at DPR 1 with DX12 and WebGPU; physical Windows input, interactive WebView2, DPR 2, full suites and broad manual acceptance remain skipped.
+
+### Evaluation and replay time
+
+Direct WASM export microbenchmarks (`24` rounds × `30,000` calls, `6` warmup rounds, `0 B` linear memory growth at `16,777,216 B`) are 11.8–20.9% faster than U3f across all three paths:
+
+| Export path | f0c7990 median (ns) | U3f median (ns) | U3g median (ns) | U3f p95 (ns) | U3g p95 (ns) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `freeCamera` | 210.465 | 228.472 | 200.343 | 263.833 | 211.740 |
+| `target` | 135.488 | 141.909 | 112.283 | 151.147 | 131.873 |
+| `offsetCamera` | 313.555 | 327.042 | 288.607 | 346.213 | 309.943 |
+
+End-to-end pooled timings (`tests/document-timings.mjs --origin`, `--horizon`, `--freeze`, 80 warm samples per host across both build orders, elapsed ms including host bridge):
+
+| Host | Call | f0c7990 median | U3f median | U3g median | U3f p95 | U3g p95 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Browser | Aim distant Target (`origin`) | 15.815 | 16.525 | 16.725 | 20.162 | 20.656 |
+| Browser | Undo `origin` | 10.216 | 10.380 | 10.142 | 14.490 | 12.489 |
+| Browser | Redo `origin` | 10.305 | 10.728 | 10.939 | 19.835 | 19.593 |
+| EXE | Aim distant Target (`origin`) | 0.0839 | 0.1076 | 0.1062 | 0.2591 | 0.1387 |
+| EXE | Undo `origin` | 0.2257 | 0.2087 | 0.2079 | 0.3566 | 0.2425 |
+| EXE | Redo `origin` | 0.2220 | 0.2056 | 0.2083 | 0.2744 | 0.2384 |
+| Browser | Release camera Target (`horizon`) | 15.243 | 14.689 | 16.521 | 19.460 | 20.063 |
+| Browser | Undo `horizon` | 10.616 | 11.266 | 11.432 | 14.718 | 14.421 |
+| Browser | Redo `horizon` | 10.995 | 11.256 | 11.603 | 15.573 | 19.353 |
+| EXE | Release camera Target (`horizon`) | 0.0775 | 0.0957 | 0.0979 | 0.1911 | 0.1194 |
+| EXE | Undo `horizon` | 0.2199 | 0.2050 | 0.2094 | 0.2663 | 0.3670 |
+| EXE | Redo `horizon` | 0.2190 | 0.2052 | 0.2038 | 0.2354 | 0.2411 |
+| Browser | Freeze Target (`freeze`) | 9.969 | 16.068 | 16.353 | 17.553 | 17.612 |
+| Browser | Undo `freeze` | 9.494 | 11.255 | 11.356 | 12.460 | 12.847 |
+| Browser | Redo `freeze` | 7.061 | 7.325 | 7.312 | 8.012 | 8.117 |
+| EXE | Freeze Target (`freeze`) | 0.0851 | 0.0694 | 0.0683 | 0.0989 | 0.0901 |
+| EXE | Undo `freeze` | 0.2145 | 0.1997 | 0.1948 | 0.2609 | 0.2405 |
+| EXE | Redo `freeze` | 0.2132 | 0.1950 | 0.1893 | 0.2146 | 0.2274 |
+
+Desktop improved across all `origin` and `freeze` metrics and `horizon` p95 (`0.1911 -> 0.1194 ms`). Review warnings retained in [`U3g.json`](evidence/U3g.json): `origin` raised 2 small web signals (`web.origin.p95` `+0.38 ms`, `web.redo.median` `+0.02 ms`), `freeze` raised 1 (`web.freeze.worst` `+0.37 ms`), and `horizon` raised 6 (`web.horizon` accepted run #2 dipped to `13.68 ms` while current held `16.52 ms`, matching U3f's `16.514 ms`; desktop `undo.median` `+0.0026 ms` and `redo.worst` `0.2463 -> 0.3470 ms`).
+
+| Artifact | Change from U3f in bytes | Change in gzip 9 |
+| --- | ---: | ---: |
+| Hosted HTML | 0 | −6 |
+| Service worker | 0 | 0 |
+| WASM | −438 | −503 |
+| EXE | −731 | −585 |
+| Standalone editor | −680 | −1,044 |
+
+WASM exports remain at 236 (`0` delta; Brotli-11 `−137` bytes). Desktop `.text` shrank by 512 bytes and the overlay shrank by 219 bytes.
+
+### Point projection and handler consolidation (next: U3h)
+
+In [40 captured `view.project` checks](evidence/U3g.json#nextCase), 13 of 20 EXE projections drift from exact millimetre coordinates while all 20 PWA checks match (`0` error): e.g., `[36, 12.3456, -3.91]` returns `[36.00000000000001, 12.3456, -3.91]` (`+7.11 × 10⁻¹⁵`) and `[2⁵⁴ − 2, 0.25, −0.125]` returns `[2⁵⁴ − 4, 0.25, −0.125]` (`−2 mm`). Desktop `main.cpp` also registers a shadowed `view.project` handler on top of `frame_ai_views.cpp`, both convert `mm -> m -> mm`, `ViewportCamera::projectWorldToScreen` computes screen projection in Float32 and ignores active Quad View pane rectangles/detached windows, and creating a Camera diverges active viewport ownership between hosts. Resolve these in U3h.
+
 ## U3f Camera horizon without an active Target
 
 [Measured pair](https://github.com/mozg4D/frame/tree/631ecd9678b767c665ac365755fc176e59936696) · [Inventory audit](https://github.com/mozg4D/frame/tree/b40d6fdfef550d622ab4b6ae37927b6988441b39) · [Evidence](evidence/U3f.json) · [Camera horizon contract](../tests/document-hierarchy.mjs) · [Previous 25 states per host](evidence/U3e.json#nextCase)
