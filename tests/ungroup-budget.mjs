@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {isMainModule} from './test-policy.mjs';
 
-const reviewedHostSource='6eef303151c3335141957a00d595e28989a0bd11955821a434a95dc27917b054';
+const reviewedHostSource='8215f06d21a5ec446f53aa4920ffdf83245e885e5e01b9008be89159179629f1';
 
 const reviewedReplaySource='fdf48620dd33947f7a69643fba12f99791bf05ba758c96a17ff0913fe2c6ea43';
 const formerDesktopCamera='f706c9ec1ca6b1308f4293abf2970df8cfd8a19f446771541cfbd43fa2932813';
