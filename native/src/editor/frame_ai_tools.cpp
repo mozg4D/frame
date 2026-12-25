@@ -1685,7 +1685,10 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 std::optional<CameraParams>                camera;
                 std::optional<LightParams>                 light;
                 std::optional<plants::PlantParams>         plant;
+                std::optional<std::vector<MaterialFaceTag>> plantMaterialTags;
                 std::optional<StockAssetParams>            stockAsset;
+                std::vector<std::pair<Guid128, MaterialRecord>> carMaterials;
+                std::vector<std::pair<Guid128, std::vector<MaterialFaceTag>>> carSubtreeTags;
                 std::optional<CanonicalMesh>               stockMesh;
                 u32                                        stockMeshIndex = kInvalidU32;
                 std::optional<std::vector<MaterialFaceTag>> stockMaterialTags;
@@ -1715,12 +1718,51 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 if (const auto* p = scene.instanceParams(eid))    b.instance    = *p;
                 if (const auto* p = scene.cameraParams(eid))      b.camera      = *p;
                 if (const auto* p = scene.lightParams(eid))       b.light       = *p;
-                if (const auto* p = scene.plantParams(eid))       b.plant       = *p;
+                if (const auto* p = scene.plantParams(eid)) {
+                    b.plant = *p;
+                    if (const auto* mt = scene.materialTags(eid)) b.plantMaterialTags = *mt;
+                    else b.plantMaterialTags = std::vector<MaterialFaceTag>{};
+                }
                 if (const auto* p = scene.stockAssetParams(eid)) {
                     b.stockAsset = *p;
                     b.stockMaterialId = scene.materialIds()[scene.toDense(eid)];
                     if (const auto* mt = scene.materialTags(eid)) b.stockMaterialTags = *mt;
                     else b.stockMaterialTags = std::vector<MaterialFaceTag>{};
+                    if (p->kind == "car") {
+                        std::unordered_set<u32> seenMat;
+                        auto captureMat = [&](u32 mid) {
+                            if (mid == kInvalidU32 || mid >= scene.materials().size() || !seenMat.insert(mid).second) return;
+                            b.carMaterials.emplace_back(scene.materials()[mid].uid, scene.materials()[mid]);
+                        };
+                        captureMat(scene.materialIds()[scene.toDense(eid)]);
+                        if (const auto* mt = scene.materialTags(eid)) {
+                            for (const auto& tg : *mt) captureMat(tg.materialId);
+                        }
+                        for (const auto& sl : p->librarySlots) {
+                            if (auto ug = Guid128::fromHex(sl.materialUid)) captureMat(scene.findMaterialByGuid(*ug));
+                        }
+                        if (meshes) {
+                            const u32 mi = scene.meshIndices()[scene.toDense(eid)];
+                            if (mi < meshes->size()) {
+                                for (u32 pm : (*meshes)[mi].materialPalette) captureMat(pm);
+                            }
+                        }
+                        for (EntityId subId : scene.subtreeOf(eid)) {
+                            if (!scene.isAlive(subId)) continue;
+                            const u32 sSlot = scene.toDense(subId);
+                            captureMat(scene.materialIds()[sSlot]);
+                            if (const auto* smt = scene.materialTags(subId)) {
+                                b.carSubtreeTags.emplace_back(scene.guids()[sSlot], *smt);
+                                for (const auto& tg : *smt) captureMat(tg.materialId);
+                            }
+                            if (meshes) {
+                                const u32 sm = scene.meshIndices()[sSlot];
+                                if (sm < meshes->size()) {
+                                    for (u32 pm : (*meshes)[sm].materialPalette) captureMat(pm);
+                                }
+                            }
+                        }
+                    }
                 }
                 if (meshes) {
                     const u32 slot = scene.toDense(eid);
@@ -1759,12 +1801,25 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 if (b.instance)    { self.setInstanceParams(eid, *b.instance, false); }
                 if (b.camera)      { self.setCameraParams(eid, *b.camera, false); }
                 if (b.light)       { self.setLightParams(eid, *b.light, false); }
-                if (b.plant)       { self.setPlantParams(eid, *b.plant, false); needCad = true; }
+                if (b.plant) {
+                    self.setPlantParams(eid, *b.plant, false);
+                    if (b.plantMaterialTags) self.setMaterialTags(eid, *b.plantMaterialTags);
+                    needCad = true;
+                }
                 if (b.stockMaterialTags) { self.setMaterialTags(eid, *b.stockMaterialTags); }
                 if (b.stockMaterialId)   { self.setEntityMaterial(eid, *b.stockMaterialId); }
                 if (b.stockAsset) {
                     self.setStockAssetParams(eid, *b.stockAsset, false);
-                    if (b.stockAsset->kind == "car") self.applyStockCarColorPreset(eid, b.stockAsset->preset, false);
+                    if (b.stockAsset->kind == "car") {
+                        for (const auto& [mUid, mRec] : b.carMaterials) {
+                            const u32 mid = self.findMaterialByGuid(mUid);
+                            if (mid < self.materials().size()) self.updateMaterial(mid, mRec);
+                        }
+                        for (const auto& [subGuid, subTags] : b.carSubtreeTags) {
+                            const EntityId sid = self.findByGuid(subGuid);
+                            if (sid.isValid() && self.isAlive(sid)) self.setMaterialTags(sid, subTags);
+                        }
+                    }
                 }
                 if (b.stockMesh && meshes) {
                     const u32 curMi = self.meshIndices()[self.toDense(eid)];
@@ -1936,6 +1991,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             if (afterEn != beforeEn)     scene.setEnabled(id, afterEn);
 
             bool paramsChanged = false;
+            const size_t matsBeforeParams = scene.materials().size();
             if (const auto* pj = CommandBus::getArg<std::string>(args, "params"); editsParams && pj && !pj->empty()) {
                 paramsChanged = applyCanonicalParamsJson(id, *pj);
                 // Re-read name after params apply so Hardware/Plant auto-renames are captured for Redo (C-10 / C1-09).
@@ -1948,6 +2004,9 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
 
             const auto afterLocal = scene.localFrames()[scene.toDense(id)];
             if (afterName != beforeName || afterVis != beforeVis || afterEn != beforeEn || paramsChanged) {
+                for (size_t mi = matsBeforeParams; mi < scene.materials().size(); ++mi) {
+                    he.ops.push_back(HistoryMaterialOp{static_cast<u32>(mi), true, {}, scene.materials()[mi]});
+                }
                 const ParamStateBag afterBag = paramsChanged ? captureParams(id) : ParamStateBag{};
                 HistoryCustomOp op{};
                 op.approxBytes = 512u + 2 * sizeof(ParamStateBag) + beforeName.capacity() + afterName.capacity() +
