@@ -1243,20 +1243,32 @@ void evaluateSkeletonMatrices(const SkeletonBakeInput& in,
 
     outWorld.assign(nCount, mat4Identity());
     std::vector<u8> state(nCount, 0u); // 0=unvisited, 1=visiting, 2=done
-    auto computeWorld = [&](auto& self, size_t i) -> const std::array<f64, 16>& {
-        if (state[i] == 2u) return outWorld[i];
-        if (state[i] == 1u) return local[i]; // cycle guard
-        state[i] = 1u;
-        const i32 p = in.nodes[i].parent;
-        if (p >= 0 && static_cast<size_t>(p) < nCount) {
-            outWorld[i] = mat4Mul(self(self, static_cast<size_t>(p)), local[i]);
-        } else {
-            outWorld[i] = local[i];
+    std::vector<size_t> chain;
+    for (size_t start = 0; start < nCount; ++start) {
+        if (state[start] == 2u) continue;
+        chain.clear();
+        size_t cur = start;
+        std::array<f64, 16> baseWorld = mat4Identity();
+        while (true) {
+            if (state[cur] == 2u) { baseWorld = outWorld[cur]; break; }
+            if (state[cur] == 1u) { baseWorld = mat4Identity(); break; } // cycle guard
+            state[cur] = 1u;
+            chain.push_back(cur);
+            const i32 p = in.nodes[cur].parent;
+            if (p >= 0 && static_cast<size_t>(p) < nCount) {
+                cur = static_cast<size_t>(p);
+            } else {
+                baseWorld = mat4Identity();
+                break;
+            }
         }
-        state[i] = 2u;
-        return outWorld[i];
-    };
-    for (size_t i = 0; i < nCount; ++i) computeWorld(computeWorld, i);
+        for (size_t ci = chain.size(); ci-- > 0;) {
+            const size_t ni = chain[ci];
+            baseWorld = mat4Mul(baseWorld, local[ni]);
+            outWorld[ni] = baseWorld;
+            state[ni] = 2u;
+        }
+    }
 
     std::array<f64, 16> invMesh = mat4Identity();
     if (in.meshNodeIndex >= 0 && static_cast<size_t>(in.meshNodeIndex) < nCount) {

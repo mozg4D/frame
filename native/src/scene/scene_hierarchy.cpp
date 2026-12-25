@@ -238,12 +238,16 @@ std::vector<EntityId> SceneStore::subtreeOf(EntityId root) const {
     std::vector<EntityId> out;
     if (!isAlive(root)) return out;
     std::unordered_set<u32> seen;
-    auto visit = [&](auto& self, EntityId id) -> void {
-        if (!isAlive(id) || !seen.insert(id.raw).second) return;
+    std::vector<EntityId> stack;
+    stack.push_back(root);
+    while (!stack.empty()) {
+        const EntityId id = stack.back();
+        stack.pop_back();
+        if (!isAlive(id) || !seen.insert(id.raw).second) continue;
         out.push_back(id);
-        for (EntityId c : childrenOf(id)) self(self, c);
-    };
-    visit(visit, root);
+        const auto kids = childrenOf(id);
+        for (size_t k = kids.size(); k-- > 0;) stack.push_back(kids[k]);
+    }
     return out;
 }
 
@@ -1644,15 +1648,20 @@ std::vector<EntityId> SceneStore::duplicateEntities(std::span<const EntityId> ro
         if (isAlive(sid)) beforeSelGuids.push_back(guids_[handles_.toDense(sid)]);
     }
 
-    // Collect full subtrees in parent-before-child order
+    // Collect full subtrees iteratively in parent-before-child order (O(1) call stack, C-116 / C55-05)
     std::vector<EntitySnapshot> snaps;
     std::unordered_set<u32> visited;
-    auto collect = [&](auto& self, EntityId id) -> void {
-        if (!isAlive(id) || !visited.insert(id.raw).second) return;
+    std::vector<EntityId> work;
+    work.reserve(normalizedRoots.size());
+    for (size_t ri = normalizedRoots.size(); ri-- > 0;) work.push_back(normalizedRoots[ri]);
+    while (!work.empty()) {
+        const EntityId id = work.back();
+        work.pop_back();
+        if (!isAlive(id) || !visited.insert(id.raw).second) continue;
         snaps.push_back(snapshotEntity(id));
-        for (EntityId c : childrenOf(id)) self(self, c);
-    };
-    for (EntityId id : normalizedRoots) collect(collect, id);
+        const auto kids = childrenOf(id);
+        for (size_t ki = kids.size(); ki-- > 0;) work.push_back(kids[ki]);
+    }
     if (snaps.empty()) return newRoots;
 
     std::unordered_map<Guid128, Guid128, Guid128Hash> remap;
@@ -1826,16 +1835,28 @@ bool SceneStore::deleteEntitiesWithUndo(std::span<const EntityId> ids, bool dele
 
     if (deleteSubtrees) {
         ensureChildIndex();
-        // Post-order (children before parents) so Undo restores parents before children!
-        auto collectPost = [&](auto& self, u32 slot) -> void {
-            if (slot >= n || seenSlot[slot]) return;
+        // Iterative post-order (children before parents) so Undo restores parents before children (C-116 / C55-05)
+        struct PostFrame { u32 slot; bool expanded; };
+        std::vector<PostFrame> stack;
+        stack.reserve(ids.size());
+        for (size_t ii = ids.size(); ii-- > 0;) {
+            const u32 slot = handles_.toDense(ids[ii]);
+            if (slot < n) stack.push_back({slot, false});
+        }
+        while (!stack.empty()) {
+            const auto [slot, expanded] = stack.back();
+            stack.pop_back();
+            if (expanded) {
+                toDelete.push_back(entityIds_[slot]);
+                continue;
+            }
+            if (slot >= n || seenSlot[slot]) continue;
             seenSlot[slot] = 1u;
-            for (u32 cSlot : childSlotsOf(slot)) self(self, cSlot);
-            toDelete.push_back(entityIds_[slot]);
-        };
-        for (EntityId id : ids) {
-            const u32 slot = handles_.toDense(id);
-            if (slot < n) collectPost(collectPost, slot);
+            stack.push_back({slot, true});
+            const auto kids = childSlotsOf(slot);
+            for (size_t ki = kids.size(); ki-- > 0;) {
+                if (!seenSlot[kids[ki]]) stack.push_back({kids[ki], false});
+            }
         }
     } else {
         for (EntityId id : ids) {
@@ -3122,13 +3143,20 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
                         if (copy.hasMorphTag && !copy.morphTag.uid.empty()) {
                             copy.morphTag.uid = allocateFreshGuid().toHex();
                         }
-                        if (copy.kind == EntityKind::Mesh && copy.meshIndex != kInvalidU32 && cloneMeshFn_) {
-                            const u32 clonedIdx = cloneMeshFn_(copy.meshIndex);
+                        if (copy.kind == EntityKind::Mesh && copy.meshIndex != kInvalidU32) {
+                            const u32 clonedIdx = cloneMeshIndex(copy.meshIndex);
                             if (clonedIdx != kInvalidU32) copy.meshIndex = clonedIdx;
                         }
-                        if (ownMat != kInvalidU32 && copy.materialId == kInvalidU32 && si == 0) {
-                            copy.materialId = ownMat;
+                        if (ownMat != kInvalidU32) {
+                            // Owner/ancestor material on Instance overrides source material and face masks (C-113 / C54-03).
+                            copy.materialId = (si == 0) ? ownMat : kInvalidU32;
                             if (ownMat < materials_.size()) copy.colorRgba8 = materials_[ownMat].previewRgba8();
+                            copy.materialTags.clear();
+                            if (canonicalMeshesMut_ && copy.meshIndex < canonicalMeshesMut_->size()) {
+                                auto& cm = (*canonicalMeshesMut_)[copy.meshIndex];
+                                cm.triMaterialIds.clear();
+                                cm.materialPalette.clear();
+                            }
                         }
                         copy.flags &= static_cast<u8>(~(kEntitySelected | kEntityHovered));
                         // Enforce Camera mutual-exclusivity on internal-Instance bake (C-68 / C38-01).
@@ -3312,7 +3340,13 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
         md.matType     = occ.matType;
         md.flags       = kEntityVisible | kEntityEnabled;
         const EntityId eid = createEntity(md);
-        if (!sm.matTags.empty()) {
+        if (occ.overrideMeshMaterialMasks) {
+            if (canonicalMeshesMut_ && md.meshIndex < canonicalMeshesMut_->size()) {
+                auto& cm = (*canonicalMeshesMut_)[md.meshIndex];
+                cm.triMaterialIds.clear();
+                cm.materialPalette.clear();
+            }
+        } else if (!sm.matTags.empty()) {
             auto copiedTags = sm.matTags;
             for (auto& tg : copiedTags) tg.tagUid = allocateFreshGuid();
             materialTags_[eid.raw] = std::move(copiedTags);
@@ -3338,6 +3372,17 @@ bool SceneStore::convertMeshEntityToSplinePatchInPlace(EntityId meshId,
     const EntitySnapshot beforeSnap = snapshotEntity(meshId);
     const CanonicalMesh beforeMesh  = meshes[mi];
     const Guid128 ownerGuid         = guids_[slot];
+    bool miShared = false;
+    for (u32 j = 0u; j < count(); ++j) {
+        if (j != slot && meshIndices_[j] == mi) { miShared = true; break; }
+    }
+    if (!miShared && isMeshSlotReferencedInHistory(mi, ownerGuid)) miShared = true;
+    u32 workMi = mi;
+    if (miShared) {
+        workMi = static_cast<u32>(meshes.size());
+        meshes.push_back(meshes[mi]);
+        meshIndices_[slot] = workMi;
+    }
 
     EntityCreateDesc childDesc{};
     childDesc.name                      = names_[slot] + " Spline";
@@ -3356,7 +3401,7 @@ bool SceneStore::convertMeshEntityToSplinePatchInPlace(EntityId meshId,
 
     EntitySnapshot afterSnap = beforeSnap;
     afterSnap.kind              = EntityKind::SplinePatch;
-    afterSnap.meshIndex         = mi;
+    afterSnap.meshIndex         = workMi;
     afterSnap.hasSpline         = false;
     afterSnap.splineData        = SplineNodeData{};
     afterSnap.hasSplinePatch    = true;
@@ -3368,33 +3413,40 @@ bool SceneStore::convertMeshEntityToSplinePatchInPlace(EntityId meshId,
     evaluateCadGenerators(meshes, reb);
     selectSingle(meshId);
 
+    const u32 afterMi = meshIndices_[handles_.toDense(meshId)];
+    afterSnap.meshIndex = afterMi;
     if (recordUndo) {
-        const CanonicalMesh afterMesh = (mi < meshes.size()) ? meshes[mi] : CanonicalMesh{};
+        const CanonicalMesh afterMesh = (afterMi < meshes.size()) ? meshes[afterMi] : CanonicalMesh{};
+        const u32 undoMi = miShared ? workMi : mi;
+        EntitySnapshot undoSnap = beforeSnap;
+        undoSnap.meshIndex = undoMi;
         HistoryEntry he{};
         he.label = "To Spline Patch";
         HistoryCustomOp op{};
         op.approxBytes = sizeof(EntitySnapshot) * 3u +
                          canonicalMeshHeapBytes(beforeMesh) + canonicalMeshHeapBytes(afterMesh) + 1024u;
         op.meshLeases.push_back(mi);
-        op.sceneUndoFn = [&meshes, ownerGuid, childGuid, mi, beforeSnap, beforeMesh](SceneStore& self) {
+        if (workMi != mi) op.meshLeases.push_back(workMi);
+        if (afterMi != mi && afterMi != workMi && afterMi != kInvalidU32) op.meshLeases.push_back(afterMi);
+        op.sceneUndoFn = [&meshes, ownerGuid, childGuid, undoMi, undoSnap, beforeMesh](SceneStore& self) {
             if (EntityId ch = self.findByGuid(childGuid); ch.isValid() && self.isAlive(ch)) {
                 self.destroyEntity(ch);
             }
-            if (mi < meshes.size()) meshes[mi] = beforeMesh;
+            if (undoMi < meshes.size()) meshes[undoMi] = beforeMesh;
             if (EntityId eid = self.findByGuid(ownerGuid); eid.isValid() && self.isAlive(eid)) {
-                self.applyConvertedSnapInPlace(eid, beforeSnap);
-                if (mi < meshes.size()) self.setMeshIndex(eid, mi, meshes[mi].sphere);
+                self.applyConvertedSnapInPlace(eid, undoSnap);
+                if (undoMi < meshes.size()) self.setMeshIndex(eid, undoMi, meshes[undoMi].sphere);
                 self.selectSingle(eid);
             }
         };
-        op.sceneRedoFn = [&meshes, ownerGuid, childSnap, mi, afterSnap, afterMesh](SceneStore& self) {
+        op.sceneRedoFn = [&meshes, ownerGuid, childSnap, afterMi, afterSnap, afterMesh](SceneStore& self) {
             if (!self.findByGuid(childSnap.guid).isValid()) {
                 self.restoreEntitySnapshot(childSnap);
             }
-            if (mi < meshes.size()) meshes[mi] = afterMesh;
+            if (afterMi < meshes.size()) meshes[afterMi] = afterMesh;
             if (EntityId eid = self.findByGuid(ownerGuid); eid.isValid() && self.isAlive(eid)) {
                 self.applyConvertedSnapInPlace(eid, afterSnap);
-                if (mi < meshes.size()) self.setMeshIndex(eid, mi, meshes[mi].sphere);
+                if (afterMi < meshes.size()) self.setMeshIndex(eid, afterMi, meshes[afterMi].sphere);
                 self.markCadDirty();
                 self.selectSingle(eid);
             }
@@ -3420,7 +3472,16 @@ bool SceneStore::bakeQuadPatchTagToSplinePatchWithUndo(EntityId id,
     const EntitySnapshot beforeSnap = snapshotEntity(id);
     const CanonicalMesh beforeMesh  = meshes[mIdx];
     const Guid128 ownerGuid         = guids_[slot];
-    if (qt->hasSourceBackup && qt->sourceBackup) {
+    bool mIdxShared = false;
+    for (u32 j = 0u; j < count(); ++j) {
+        if (j != slot && meshIndices_[j] == mIdx) { mIdxShared = true; break; }
+    }
+    if (!mIdxShared && isMeshSlotReferencedInHistory(mIdx, ownerGuid)) mIdxShared = true;
+    u32 undoMi = mIdx;
+    if (mIdxShared) {
+        undoMi = static_cast<u32>(meshes.size());
+        meshes.push_back(beforeMesh);
+    } else if (qt->hasSourceBackup && qt->sourceBackup) {
         meshes[mIdx] = *qt->sourceBackup;
     }
 
@@ -3445,16 +3506,19 @@ bool SceneStore::bakeQuadPatchTagToSplinePatchWithUndo(EntityId id,
     markCadDirty();
 
     if (recordUndo) {
+        EntitySnapshot undoSnap = beforeSnap;
+        undoSnap.meshIndex = undoMi;
         HistoryEntry he{};
         he.label = "Bake Quad Patch";
         HistoryCustomOp op{};
         op.approxBytes = sizeof(EntitySnapshot) * 2u + snapshotHeapBytes(beforeSnap) + snapshotHeapBytes(afterSnap) +
                          canonicalMeshHeapBytes(beforeMesh) + 512u;
         op.meshLeases.push_back(mIdx);
-        op.sceneUndoFn = [&meshes, ownerGuid, mIdx, beforeSnap, beforeMesh](SceneStore& self) {
-            if (mIdx < meshes.size()) meshes[mIdx] = beforeMesh;
+        if (undoMi != mIdx) op.meshLeases.push_back(undoMi);
+        op.sceneUndoFn = [&meshes, ownerGuid, undoMi, undoSnap, beforeMesh](SceneStore& self) {
+            if (undoMi < meshes.size()) meshes[undoMi] = beforeMesh;
             if (const EntityId e = self.findByGuid(ownerGuid); e.isValid() && self.isAlive(e)) {
-                self.applyConvertedSnapInPlace(e, beforeSnap);
+                self.applyConvertedSnapInPlace(e, undoSnap);
                 self.selectSingle(e);
                 self.markCadDirty();
             }

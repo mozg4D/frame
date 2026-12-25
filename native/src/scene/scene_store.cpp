@@ -159,8 +159,17 @@ bool SceneClipboard::copySelected(const SceneStore& scene) {
     };
 
     const std::vector<CanonicalMesh>* srcMeshes = scene.canonicalMeshes();
-    auto captureTree = [&](auto& self, EntityId id, bool isRoot) -> void {
-        if (!scene.isAlive(id) || !captured.insert(id.raw).second) return;
+    struct CaptureFrame {
+        EntityId id;
+        bool     isRoot;
+    };
+    std::vector<CaptureFrame> captureStack;
+    captureStack.reserve(roots.size());
+    for (size_t ri = roots.size(); ri-- > 0;) captureStack.push_back({roots[ri], true});
+    while (!captureStack.empty()) {
+        const auto [id, isRoot] = captureStack.back();
+        captureStack.pop_back();
+        if (!scene.isAlive(id) || !captured.insert(id.raw).second) continue;
         EntitySnapshot snap = scene.snapshotEntity(id);
         if (isRoot) {
             // Preserve world frame for top-level clipboard items so Paste works even if original parent is deleted!
@@ -206,13 +215,10 @@ bool SceneClipboard::copySelected(const SceneStore& scene) {
             freezeMaterialById(snap.plantMatBinding.foliageMatId);
         }
         entries_.push_back(std::move(snap));
-        for (EntityId child : scene.childrenOf(id)) {
-            self(self, child, false);
+        const auto kids = scene.childrenOf(id);
+        for (size_t ki = kids.size(); ki-- > 0;) {
+            captureStack.push_back({kids[ki], false});
         }
-    };
-
-    for (EntityId root : roots) {
-        captureTree(captureTree, root, true);
     }
     // Capture transitive root authorData records referencing any copied entity GUID
     if (const AuthorEnvelope* rootEnv = scene.authorData().find(Guid128{})) {

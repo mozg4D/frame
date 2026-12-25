@@ -1075,6 +1075,15 @@ bool SceneStore::replayHistory(HistoryEntry& entry, editor::ReplayOrder steps) {
     }
     {
         ScopedHistoryReplay replay(historyReplay_);
+        std::unordered_set<Guid128, Guid128Hash> entryAddedMatGuids;
+        if (isUndo) {
+            for (const auto& op : entry.ops) {
+                if (const auto* mop = std::get_if<HistoryMaterialOp>(&op);
+                    mop && mop->isAdd && mop->afterMat.uid.isValid()) {
+                    entryAddedMatGuids.insert(mop->afterMat.uid);
+                }
+            }
+        }
         std::vector<EntityId> pendingDestroy;
         struct PendingPlantCreatePrune {
             HistoryEntityCreateOp* createOp = nullptr;
@@ -1158,9 +1167,17 @@ bool SceneStore::replayHistory(HistoryEntry& entry, editor::ReplayOrder steps) {
                             const auto notePlantMat = [&](u32 mid) {
                                 if (mid < materials_.size() && !isDefaultMaterial(mid)) {
                                     const Guid128 u = materials_[mid].uid;
-                                    const bool seen = std::any_of(pendingCreatePlantMats.begin(), pendingCreatePlantMats.end(),
+                                    // If a HistoryMaterialOp{isAdd=true} in the same entry owns this
+                                    // material, let that op erase/re-insert it (prevents double-prune
+                                    // deadlock on Paste Plant -> Undo, C-114 / C55-01).
+                                    if (!u.isValid() || entryAddedMatGuids.contains(u)) return;
+                                    auto it = std::find_if(pendingCreatePlantMats.begin(), pendingCreatePlantMats.end(),
                                         [&](const PendingPlantCreatePrune& p) { return p.matGuid == u; });
-                                    if (u.isValid() && !seen) {
+                                    if (it != pendingCreatePlantMats.end()) {
+                                        // Undo iterates in reverse order, so updating createOp attaches
+                                        // shared pruned materials to the EARLIEST Plant op in forward Redo order.
+                                        it->createOp = create;
+                                    } else {
                                         pendingCreatePlantMats.push_back(PendingPlantCreatePrune{create, u});
                                     }
                                 }

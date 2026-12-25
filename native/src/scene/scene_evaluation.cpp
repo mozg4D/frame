@@ -696,7 +696,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
         }
     };
 
-    // Copy-on-write helper: detach shared meshIndex before in-place geometry/tag evaluation.
+    // Copy-on-write helper: detach shared meshIndex (live or Undo/Redo leased) before in-place geometry/tag evaluation.
     auto ensureUniqueMeshSlot = [&](u32 slot) -> u32 {
         const u32 curMi = meshIndices_[slot];
         if (curMi == kInvalidU32 || curMi >= meshes.size()) return kInvalidU32;
@@ -704,6 +704,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
         for (u32 j = 0u; j < n; ++j) {
             if (j != slot && meshIndices_[j] == curMi) { shared = true; break; }
         }
+        if (!shared && isMeshSlotReferencedInHistory(curMi, guids_[slot])) shared = true;
         if (!shared) return curMi;
         const u32 newMi = static_cast<u32>(meshes.size());
         meshes.push_back(meshes[curMi]);
@@ -1797,6 +1798,7 @@ bool SceneStore::enterMorphEditSession(EntityId id) {
             for (u32 j = 0u; j < static_cast<u32>(meshIndices_.size()); ++j) {
                 if (j != sl && meshIndices_[j] == curMi) { shared = true; break; }
             }
+            if (!shared && isMeshSlotReferencedInHistory(curMi, guids_[sl])) shared = true;
             u32 targetMi = curMi;
             if (shared) {
                 targetMi = static_cast<u32>(canonicalMeshesMut_->size());
