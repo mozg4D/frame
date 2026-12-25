@@ -761,6 +761,22 @@ bool SceneStore::reparentOrReorderRootsWithUndo(std::span<const EntityId> rootId
                         return false;
                     }
                 }
+                if (const auto* cp = clonerParams(sub); cp && cp->targetGuid.isValid()) {
+                    const EntityId tgt = findByGuid(cp->targetGuid);
+                    if (tgt.isValid() && !copiedSet.contains(tgt.raw) &&
+                        !isInstanceLinkValid(EntityId::invalid(), tgt, newParent)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        const u32 newParentSlot = handles_.toDense(newParent);
+        for (EntityId r : topRoots) {
+            if (parentOf(r) != newParent) {
+                SceneFrame probeLocal{};
+                if (!prepareParentFrame(handles_.toDense(r), newParentSlot, probeLocal)) {
+                    return false;
+                }
             }
         }
     }
@@ -797,9 +813,15 @@ bool SceneStore::reparentOrReorderRootsWithUndo(std::span<const EntityId> rootId
             const Guid128 oldPGuid = oldP.isValid() ? guids_[handles_.toDense(oldP)] : Guid128{};
             const Guid128 newPGuid = newParent.isValid() ? guids_[handles_.toDense(newParent)] : Guid128{};
             const auto beforeLocal = localTransforms_[ms];
-            if (reparentEntity(m, newParent, true, false)) {
-                hist.ops.push_back(HistoryReparentOp{eGuid, oldPGuid, newPGuid, beforeLocal, localTransforms_[handles_.toDense(m)]});
+            if (!reparentEntity(m, newParent, true, false)) {
+                for (EntityId rm : moving) {
+                    if (isAlive(rm)) {
+                        for (EntityId sub : subtreeOf(rm)) destroyEntity(sub);
+                    }
+                }
+                return false;
             }
+            hist.ops.push_back(HistoryReparentOp{eGuid, oldPGuid, newPGuid, beforeLocal, localTransforms_[handles_.toDense(m)]});
         }
     }
 
@@ -1044,9 +1066,7 @@ bool SceneStore::saveGroupPayload(EntitySnapshot& snap, u32 slot, bool transfer)
     if (transfer) {
         // The row is about to be destroyed. Give it the old allocation
         // even when the replacement name fits in the inline buffer.
-        historyBytes_ -= stringHeapBytes(snap.name);
         snap.name.swap(names_[slot]);
-        historyBytes_ += stringHeapBytes(snap.name);
     }
     snap.local = saved.local;
     snap.pivot = saved.pivot;
@@ -2661,6 +2681,8 @@ void SceneStore::applyConvertedSnapInPlace(EntityId target, const EntitySnapshot
     if (snap.hasBoolean)     booleanParams_[target.raw]     = snap.booleanParams;
     if (!snap.materialTags.empty()) materialTags_[target.raw] = snap.materialTags;
     else materialTags_.erase(target.raw);
+    if (!snap.curvatureTags.empty()) curvatureTags_[target.raw] = snap.curvatureTags;
+    else curvatureTags_.erase(target.raw);
     if (snap.hasQuadPatchTag) quadPatchTags_[target.raw] = snap.quadPatchTag;
     else quadPatchTags_.erase(target.raw);
     if (snap.hasMorphTag) morphTags_[target.raw] = snap.morphTag;
@@ -3471,6 +3493,7 @@ bool SceneStore::convertMeshEntityToSplinePatchInPlace(EntityId meshId,
     afterSnap.splinePatchParams = SplinePatchParams{};
     afterSnap.hasMorphTag       = false;
     afterSnap.morphTag          = MorphTag{};
+    afterSnap.curvatureTags.clear();
     applyConvertedSnapInPlace(meshId, afterSnap);
 
     markCadDirty();
@@ -3553,6 +3576,7 @@ bool SceneStore::bakeQuadPatchTagToSplinePatchWithUndo(EntityId id,
     afterSnap.quadPatchTag                    = QuadPatchTag{};
     afterSnap.hasMorphTag                     = false;
     afterSnap.morphTag                        = MorphTag{};
+    afterSnap.curvatureTags.clear();
     afterSnap.hasSpline                       = true;
     afterSnap.splineData                      = SplineNodeData{};
     afterSnap.splineData.cage                 = std::move(bakedCage);

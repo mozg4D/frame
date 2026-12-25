@@ -85,4 +85,34 @@ std::string remapGuidHexInText(std::string text,
 
 bool materialRecordsEquivalent(const MaterialRecord& a, const MaterialRecord& b);
 
+template <typename MapFn>
+inline bool remapOrCompactMeshPalette(CanonicalMesh& cm, MapFn&& mapMat) {
+    const size_t oldSz = cm.materialPalette.size();
+    if (oldSz == 0u) return false;
+    std::vector<u16> slotRemap(oldSz + 1u, 0u);
+    std::vector<u32> nextPal;
+    nextPal.reserve(oldSz);
+    bool changed = false;
+    for (size_t pi = 0; pi < oldSz; ++pi) {
+        const u32 oldMat = cm.materialPalette[pi];
+        const u32 newMat = mapMat(oldMat);
+        if (newMat == kInvalidU32) {
+            slotRemap[pi + 1u] = 0u;
+            changed = true;
+        } else {
+            if (newMat != oldMat) changed = true;
+            nextPal.push_back(newMat);
+            const u16 newSlot = static_cast<u16>(nextPal.size());
+            slotRemap[pi + 1u] = newSlot;
+            if (newSlot != static_cast<u16>(pi + 1u)) changed = true;
+        }
+    }
+    if (!changed) return false;
+    cm.materialPalette = std::move(nextPal);
+    for (u16& tm : cm.triMaterialIds) {
+        tm = (tm < slotRemap.size()) ? slotRemap[tm] : 0u;
+    }
+    return true;
+}
+
 } // namespace frame::store_detail
