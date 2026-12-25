@@ -5,6 +5,7 @@
 #include "geometry/spline_generators.hpp"
 #include "geometry/spline_outline_cage.hpp"
 #include "geometry/spline_sampling.hpp"
+#include "geometry/uv_tools.hpp"
 
 #include <span>
 
@@ -587,7 +588,17 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                         countDistinctCells(cm, sd->cage)
                     };
                     cm.name = names_[i];
-                    cm.hasAuthoredUv = false;
+                    const u32 prevMi = meshIndices_[i];
+                    if (prevMi < meshes.size() && meshes[prevMi].hasAuthoredUv) {
+                        uv_tools::applyUvProjection(cm, uv_tools::UvProjectionKind::Box);
+                        cm.hasAuthoredUv = true;
+                        if (meshes[prevMi].hasCustomUvProjection) {
+                            cm.uvProjectionMatrix    = meshes[prevMi].uvProjectionMatrix;
+                            cm.hasCustomUvProjection = true;
+                        }
+                    } else {
+                        cm.hasAuthoredUv = false;
+                    }
                     assignGeneratedMesh(id, std::move(cm));
                 } else {
                     clearGeneratedMesh(id);
@@ -741,7 +752,17 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                         countDistinctCells(cm, cage)
                     };
                     cm.name = names_[i];
-                    cm.hasAuthoredUv = false;
+                    const u32 prevMi = meshIndices_[i];
+                    if (prevMi < meshes.size() && meshes[prevMi].hasAuthoredUv) {
+                        uv_tools::applyUvProjection(cm, uv_tools::UvProjectionKind::Box);
+                        cm.hasAuthoredUv = true;
+                        if (meshes[prevMi].hasCustomUvProjection) {
+                            cm.uvProjectionMatrix    = meshes[prevMi].uvProjectionMatrix;
+                            cm.hasCustomUvProjection = true;
+                        }
+                    } else {
+                        cm.hasAuthoredUv = false;
+                    }
                     assignGeneratedMesh(id, std::move(cm));
                 } else {
                     resolvedSplineSummaries_.erase(id.raw);

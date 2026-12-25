@@ -3402,6 +3402,31 @@ bool importHashToSceneImpl(const HashDocument& doc,
     // On HASH Merge with colliding GUIDs, remap internal cross-entity references
     // (Target, Instance, Cloner, SplinePhysics colliders, AuthorData refsJson) to the freshly
     // created merged GUIDs BEFORE recording HistoryEntityCreateOp snapshots or evaluating! (C5-08, C-81)
+    // Break any cyclic Instance or Target links imported from untrusted .hash files before hierarchy eval
+    // (and before merge Undo snapshots are recorded, C50-02).
+    for (const auto& [_, eid] : entityByGuid) {
+        if (!scene.isAlive(eid)) continue;
+        const u32 sl = scene.toDense(eid);
+        if (scene.kinds()[sl] == EntityKind::Instance) {
+            if (const auto* ip = scene.instanceParams(eid); ip && ip->sourceGuid.isValid()) {
+                const EntityId srcObj = scene.findByGuid(ip->sourceGuid);
+                if (srcObj.isValid() && !scene.isInstanceLinkValid(eid, srcObj, scene.parentOf(eid))) {
+                    InstanceParams next = *ip;
+                    next.sourceGuid = Guid128{};
+                    scene.setInstanceParams(eid, next, false);
+                }
+            }
+        } else if (scene.kinds()[sl] == EntityKind::Target) {
+            if (const auto* tp = scene.targetParams(eid); tp && tp->targetGuid.isValid()) {
+                if (!scene.validTargetGraph(eid, scene.parentOf(eid), tp->targetGuid)) {
+                    TargetParams next = *tp;
+                    next.targetGuid = Guid128{};
+                    scene.setTargetParams(eid, next, false);
+                }
+            }
+        }
+    }
+
     if (merge && !mergeCreatedEntities.empty()) {
         std::vector<std::pair<std::string, std::string>> hexRemap;
         for (const auto& [oldG, mappedEid] : entityByGuid) {
@@ -3422,11 +3447,24 @@ bool importHashToSceneImpl(const HashDocument& doc,
             if (!scene.isAlive(eid)) continue;
             if (const auto* tp = scene.targetParams(eid)) {
                 TargetParams next = *tp;
-                if (remapMergedGuid(next.targetGuid)) scene.setTargetParams(eid, next, false);
+                bool changed = remapMergedGuid(next.targetGuid);
+                if (next.targetGuid.isValid() && !scene.validTargetGraph(eid, scene.parentOf(eid), next.targetGuid)) {
+                    next.targetGuid = Guid128{};
+                    changed = true;
+                }
+                if (changed) scene.setTargetParams(eid, next, false);
             }
             if (const auto* ip = scene.instanceParams(eid)) {
                 InstanceParams next = *ip;
-                if (remapMergedGuid(next.sourceGuid)) scene.setInstanceParams(eid, next, false);
+                bool changed = remapMergedGuid(next.sourceGuid);
+                if (next.sourceGuid.isValid()) {
+                    const EntityId srcObj = scene.findByGuid(next.sourceGuid);
+                    if (srcObj.isValid() && !scene.isInstanceLinkValid(eid, srcObj, scene.parentOf(eid))) {
+                        next.sourceGuid = Guid128{};
+                        changed = true;
+                    }
+                }
+                if (changed) scene.setInstanceParams(eid, next, false);
             }
             if (const auto* cp = scene.clonerParams(eid)) {
                 ClonerParams next = *cp;
@@ -4718,6 +4756,7 @@ bool exportSceneToHash(const SceneStore& scene,
         output.reserve(output.size() + static_cast<size_t>(predicted));
 
     std::vector<u8> targetBytes;
+    std::unordered_set<Guid128, Guid128Hash> usedExportTagUids;
     for (u32 authoredIndex = 0; authoredIndex < order.size; ++authoredIndex) {
         const u32 i = order[authoredIndex];
         const Guid128 oid = guids[i];
@@ -5234,17 +5273,29 @@ bool exportSceneToHash(const SceneStore& scene,
                 objParams.objectVal.push_back({"creaseAngle", makeDbl(sourceMesh->creaseAngleDeg)});
             }
             auto retainedTagUid = [&](std::string_view kind, size_t ordinal, Guid128 fallback) {
-                if (!retainedTags || retainedTags->kind != FrameValue::Kind::Array) return fallback;
-                size_t index = 0;
-                for (const auto& tag : retainedTags->arrayVal) {
-                    const auto* tagKind = tag.findKey("kind");
-                    if (!tagKind || tagKind->kind != FrameValue::Kind::String || tagKind->strVal != kind) continue;
-                    if (index++ != ordinal) continue;
-                    const auto* uid = tag.findKey("uid");
-                    if (uid && uid->kind == FrameValue::Kind::String) if (const auto id = Guid128::fromHex(uid->strVal); id && id->isValid()) return *id;
-                    break;
+                Guid128 chosen = fallback;
+                if (retainedTags && retainedTags->kind == FrameValue::Kind::Array) {
+                    size_t index = 0;
+                    for (const auto& tag : retainedTags->arrayVal) {
+                        const auto* tagKind = tag.findKey("kind");
+                        if (!tagKind || tagKind->kind != FrameValue::Kind::String || tagKind->strVal != kind) continue;
+                        if (index++ != ordinal) continue;
+                        const auto* uid = tag.findKey("uid");
+                        if (uid && uid->kind == FrameValue::Kind::String) {
+                            if (const auto id = Guid128::fromHex(uid->strVal); id && id->isValid()) chosen = *id;
+                        }
+                        break;
+                    }
                 }
-                return fallback;
+                if (!usedExportTagUids.insert(chosen).second) {
+                    chosen = fallback;
+                    while (!usedExportTagUids.insert(chosen).second) {
+                        chosen.hi ^= 0xBF58476D1CE4E5B9ull;
+                        chosen.lo += 0x9E3779B97F4A7C15ull;
+                        if (!chosen.isValid()) chosen.lo = 1ull;
+                    }
+                }
+                return chosen;
             };
             if (const MorphTag* mt = scene.morphTag(eids[i])) {
                 const Guid128 morphUid{oid.hi ^ 0x4D4F525048544147ull, oid.lo ^ 0x517CC1B727220A95ull};
