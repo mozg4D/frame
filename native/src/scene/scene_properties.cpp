@@ -1478,6 +1478,14 @@ void SceneStore::setSplineData(EntityId id, const SplineNodeData& d, bool record
     const u32 slot = handles_.toDense(id);
     if (slot == kInvalidU32) return;
     const SplineNodeData before = splineData_.contains(id.raw) ? splineData_[id.raw] : SplineNodeData{};
+    const EntityKind beforeKind = kinds_[slot];
+    std::optional<parametric::ParamSplineDesc> beforeParamDesc;
+    if (beforeKind == EntityKind::ParamSpline) {
+        if (auto pit = paramSplineDescs_.find(id.raw); pit != paramSplineDescs_.end()) {
+            beforeParamDesc = pit->second;
+        }
+        paramSplineDescs_.erase(id.raw);
+    }
     if (kinds_[slot] != EntityKind::SplinePatch) kinds_[slot] = EntityKind::Spline;
     splineData_[id.raw] = d;
     localSpheres_[slot] = spline_edit::computeCageSphere(d.cage);
@@ -1505,8 +1513,39 @@ void SceneStore::setSplineData(EntityId id, const SplineNodeData& d, bool record
     ++cadGeneratorRevision_;
     ++structureRevision_;
     if (recordUndo) {
-        auto op = HistoryEntityMetaOp::make<SplineNodeData>(guids_[slot], EntityMetaField::SplineData, before, d);
-        HistoryEntry h{"Edit Spline", {std::move(op)}};
+        const Guid128 ownerGuid = guids_[slot];
+        HistoryEntry h{"Edit Spline", {}};
+        // Place ParamSpline kind/desc restoration BEFORE SplineData so Undo replays SplineData first,
+        // then restores EntityKind::ParamSpline + ParamSplineDesc; Redo removes ParamSplineDesc first,
+        // then replays SplineData as EntityKind::Spline (C44-01).
+        if (beforeKind == EntityKind::ParamSpline) {
+            HistoryCustomOp kop{};
+            kop.approxBytes = sizeof(parametric::ParamSplineDesc) + 128u;
+            kop.sceneUndoFn = [ownerGuid, beforeParamDesc](SceneStore& self) {
+                const EntityId eid = self.findByGuid(ownerGuid);
+                if (!eid.isValid() || !self.isAlive(eid)) return;
+                const u32 sl = self.handles_.toDense(eid);
+                if (sl == kInvalidU32) return;
+                self.kinds_[sl] = EntityKind::ParamSpline;
+                if (beforeParamDesc) self.paramSplineDescs_[eid.raw] = *beforeParamDesc;
+                ++self.cadGeneratorRevision_;
+                ++self.structureRevision_;
+                self.fullGpuUploadPending_ = true;
+            };
+            kop.sceneRedoFn = [ownerGuid](SceneStore& self) {
+                const EntityId eid = self.findByGuid(ownerGuid);
+                if (!eid.isValid() || !self.isAlive(eid)) return;
+                const u32 sl = self.handles_.toDense(eid);
+                if (sl == kInvalidU32) return;
+                self.paramSplineDescs_.erase(eid.raw);
+                self.kinds_[sl] = EntityKind::Spline;
+                ++self.cadGeneratorRevision_;
+                ++self.structureRevision_;
+                self.fullGpuUploadPending_ = true;
+            };
+            h.ops.push_back(std::move(kop));
+        }
+        h.ops.push_back(HistoryEntityMetaOp::make<SplineNodeData>(ownerGuid, EntityMetaField::SplineData, before, d));
         if (adaptedMorph && morphOwnerGuid.isValid()) {
             HistoryCustomOp mop{};
             mop.approxBytes = sizeof(MorphTag) * 2u + morphHeapBytes(beforeMorph) + morphHeapBytes(afterMorph) + 128u;

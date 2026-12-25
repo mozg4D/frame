@@ -2560,8 +2560,35 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             const auto [id, sd] = resolveEditableSpline(reqId);
             if (!sd) return {false, "Entity has no spline cage"};
             const auto* lStr = CommandBus::getArg<std::string>(args, "line");
-            const auto nums = lStr ? parseFlatNumbers(*lStr) : std::vector<f64>{};
-            if (nums.size() < 4u) return {false, "line requires 2 points"};
+            if (!lStr || lStr->empty()) return {false, "line requires 2 finite points"};
+            SimpleJson lJson{};
+            if (!parseSimpleJson(*lStr, lJson) || lJson.k != SimpleJson::K::Arr) {
+                return {false, "line must be a valid JSON array of 2 finite points"};
+            }
+            std::vector<f64> nums;
+            if (lJson.a.size() == 2u && lJson.a[0].k == SimpleJson::K::Arr && lJson.a[1].k == SimpleJson::K::Arr) {
+                const size_t dim = lJson.a[0].a.size();
+                if ((dim != 2u && dim != 3u) || lJson.a[1].a.size() != dim) {
+                    return {false, "line points must both have 2 or 3 finite coordinates"};
+                }
+                for (const auto& pt : lJson.a) {
+                    for (const auto& el : pt.a) {
+                        if (el.k != SimpleJson::K::Num || !std::isfinite(el.n)) {
+                            return {false, "line coordinates must be finite numbers"};
+                        }
+                        nums.push_back(el.n);
+                    }
+                }
+            } else if (lJson.a.size() == 4u || lJson.a.size() == 6u) {
+                for (const auto& el : lJson.a) {
+                    if (el.k != SimpleJson::K::Num || !std::isfinite(el.n)) {
+                        return {false, "line coordinates must be finite numbers"};
+                    }
+                    nums.push_back(el.n);
+                }
+            } else {
+                return {false, "line requires 2 points ([x0,y0,x1,y1] or [[x0,y0],[x1,y1]])"};
+            }
             Vec3d a{-2, 0, 0}, b{2, 0, 0};
             if (nums.size() >= 6u) {
                 a = {nums[0] * 0.001, nums[1] * 0.001, nums[2] * 0.001};
@@ -2782,6 +2809,9 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                     auto itB = vertIdxById.find(bJ->s);
                     if (itA == vertIdxById.end() || itB == vertIdxById.end()) {
                         return {false, "Segment '" + sk + "' references unknown vertex"};
+                    }
+                    if (itA->second == itB->second) {
+                        return {false, "Segment '" + sk + "' cannot connect a vertex to itself"};
                     }
                     SplineSegment seg{};
                     seg.id = sk;

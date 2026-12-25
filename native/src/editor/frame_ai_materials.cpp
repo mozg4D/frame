@@ -1467,18 +1467,21 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 if (hasPoseEdit && idx >= mt->poses.size()) return {false, "Add or select a Morph first"};
                 if (args.contains("regions") && args.contains("deltas")) return {false, "Choose region keys or sparse deltas"};
 
-                if (idx < mt->poses.size()) {
-                    mt->activePoseIndex = idx;
-                    mt->activePoseId = mt->poses[idx].id;
+                // Stage ALL mutations onto a temporary copy so late validation failures never partially mutate the live MorphTag (C44-03).
+                MorphTag working = *mt;
+                const bool hadStructuralEdit = args.contains("deltas") || args.contains("regions") || args.contains("groups");
+                const bool explicitPoseSel = (poseTok && !poseTok->empty() && idx < working.poses.size());
+                if (explicitPoseSel) {
+                    working.activePoseIndex = idx;
+                    working.activePoseId = working.poses[idx].id;
                 }
-                if (mt->editSession.active) scene.exitMorphEditSession(id);
 
                 if (const auto* dStr = CommandBus::getArg<std::string>(args, "deltas"); dStr && !dStr->empty()) {
                     SimpleJson arr{};
                     if (!parseSimpleJson(*dStr, arr) || arr.k != SimpleJson::K::Arr) {
                         return {false, "Invalid sparse delta array"};
                     }
-                    auto& p = mt->poses[idx];
+                    auto& p = working.poses[idx];
                     MorphInterp nextInterp = p.interp;
                     if (const auto* is = CommandBus::getArg<std::string>(args, "interpolation"); is && !is->empty()) {
                         const std::string lo = toLowerCopy(*is);
@@ -1493,7 +1496,7 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                     p.nativeCurves = false;
                     p.deltas.clear();
                     p.handleDeltas.clear();
-                    const morph_math::ReferenceData ref = mt->buildReferenceData();
+                    const morph_math::ReferenceData ref = working.buildReferenceData();
                     std::unordered_map<std::string, u32> vIdxMap;
                     for (u32 i = 0; i < ref.vertices.size(); ++i) vIdxMap.emplace(ref.vertices[i].first, i);
                     for (const auto& row : arr.a) {
@@ -1514,8 +1517,8 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                             std::string mk = morph_math::mathKeyFromRaw(keyStr);
                             auto vit = vIdxMap.find(mk);
                             if (vit == vIdxMap.end()) return {false, "Unknown Morph delta control: " + keyStr};
-                            if (!mt->isSplineDomain && !mt->polygonLogicalAliases.empty() && vit->second < mt->polygonLogicalAliases.size()) {
-                                for (u32 alias : mt->polygonLogicalAliases[vit->second]) p.deltas.emplace_back(alias, dv);
+                            if (!working.isSplineDomain && !working.polygonLogicalAliases.empty() && vit->second < working.polygonLogicalAliases.size()) {
+                                for (u32 alias : working.polygonLogicalAliases[vit->second]) p.deltas.emplace_back(alias, dv);
                             } else {
                                 p.deltas.emplace_back(vit->second, dv);
                             }
@@ -1524,7 +1527,7 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                     p.interp = nextInterp;
                     if (nextInterp != MorphInterp::Linear) {
                         // Exact PWA parity: non-Linear sparse deltas are captured into region keys!
-                        const morph_math::MorphModel tmpM = mt->buildMathModel(static_cast<i32>(idx), 1.0);
+                        const morph_math::MorphModel tmpM = working.buildMathModel(static_cast<i32>(idx), 1.0);
                         if (!tmpM.morphs.empty()) {
                             p.keys = tmpM.morphs[0].keys;
                             p.hasKeysField = true;
@@ -1539,8 +1542,8 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                     if (!parseSimpleJson(*rStr, arr) || arr.k != SimpleJson::K::Arr) {
                         return {false, "Invalid Morph regions"};
                     }
-                    auto& p = mt->poses[idx];
-                    const morph_math::ReferenceData ref = mt->buildReferenceData();
+                    auto& p = working.poses[idx];
+                    const morph_math::ReferenceData ref = working.buildReferenceData();
                     const morph_math::PointMap pts = morph_math::extractPoints(ref);
                     const f64 framePct = static_cast<f64>(CommandBus::getArg<i64>(args, "frame") ? *CommandBus::getArg<i64>(args, "frame") : 100);
                     const f64 q = p.minWeight + (framePct / 100.0) * (p.maxWeight - p.minWeight);
@@ -1607,8 +1610,8 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                     if (!parseSimpleJson(*gStr, arr) || arr.k != SimpleJson::K::Arr) {
                         return {false, "Invalid Morph transform groups"};
                     }
-                    auto& p = mt->poses[idx];
-                    const morph_math::ReferenceData ref = mt->buildReferenceData();
+                    auto& p = working.poses[idx];
+                    const morph_math::ReferenceData ref = working.buildReferenceData();
                     const morph_math::PointMap pts = morph_math::extractPoints(ref);
                     std::vector<MorphTransformGroup> builtGroups;
                     for (const auto& gj : arr.a) {
@@ -1651,20 +1654,20 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                     p.transformGroups = std::move(builtGroups);
                 }
 
-                if (idx < mt->poses.size()) {
-                    const f64 nextMin = args.contains("min") ? readDouble(args, "min", mt->poses[idx].minWeight) : mt->poses[idx].minWeight;
-                    const f64 nextMax = args.contains("max") ? readDouble(args, "max", mt->poses[idx].maxWeight) : mt->poses[idx].maxWeight;
+                if (idx < working.poses.size()) {
+                    const f64 nextMin = args.contains("min") ? readDouble(args, "min", working.poses[idx].minWeight) : working.poses[idx].minWeight;
+                    const f64 nextMax = args.contains("max") ? readDouble(args, "max", working.poses[idx].maxWeight) : working.poses[idx].maxWeight;
                     if (!std::isfinite(nextMin) || !std::isfinite(nextMax) || nextMax <= nextMin) {
                         return {false, "Invalid Morph limits (max must be > min)"};
                     }
-                    mt->poses[idx].minWeight = nextMin;
-                    mt->poses[idx].maxWeight = nextMax;
-                    if (const auto* nc = CommandBus::getArg<bool>(args, "nativeCurves")) mt->poses[idx].nativeCurves = *nc;
+                    working.poses[idx].minWeight = nextMin;
+                    working.poses[idx].maxWeight = nextMax;
+                    if (const auto* nc = CommandBus::getArg<bool>(args, "nativeCurves")) working.poses[idx].nativeCurves = *nc;
                     if (const auto* interpArg = CommandBus::getArg<std::string>(args, "interpolation"); interpArg && !interpArg->empty()) {
                         const std::string s = toLowerCopy(*interpArg);
-                        if (s == "arc") mt->poses[idx].interp = MorphInterp::Arc;
-                        else if (s == "spline") mt->poses[idx].interp = MorphInterp::Spline;
-                        else if (s == "linear") mt->poses[idx].interp = MorphInterp::Linear;
+                        if (s == "arc") working.poses[idx].interp = MorphInterp::Arc;
+                        else if (s == "spline") working.poses[idx].interp = MorphInterp::Spline;
+                        else if (s == "linear") working.poses[idx].interp = MorphInterp::Linear;
                         else return {false, "Unknown Morph interpolation: " + *interpArg};
                     }
                 }
@@ -1681,18 +1684,37 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                             return {false, "Morph weight for '" + pk + "' must be a finite number"};
                         }
                         u32 foundIdx = kInvalidU32;
-                        for (u32 i = 0; i < mt->poses.size(); ++i) {
-                            if (mt->poses[i].name == pk || mt->poses[i].id == pk) { foundIdx = i; break; }
+                        for (u32 i = 0; i < working.poses.size(); ++i) {
+                            if (working.poses[i].name == pk || working.poses[i].id == pk) { foundIdx = i; break; }
                         }
                         if (foundIdx == kInvalidU32) return {false, "Unknown morph pose: " + pk};
                         updates.emplace_back(foundIdx, pv.n);
                     }
-                    for (const auto& [pi, w] : updates) mt->setPoseWeight(pi, w);
-                } else if ((act == "setweight" || act == "weights" || act == "values") && idx < mt->poses.size()) {
-                    mt->setPoseWeight(idx, readDouble(args, "max", mt->poses[idx].weight));
+                    for (const auto& [pi, w] : updates) working.setPoseWeight(pi, w);
+                } else if ((act == "setweight" || act == "weights" || act == "values") && idx < working.poses.size()) {
+                    working.setPoseWeight(idx, readDouble(args, "max", working.poses[idx].weight));
                 }
 
-                mt->mode = MorphMode::Solve;
+                bool changed = hadStructuralEdit || mt->editSession.active ||
+                               (explicitPoseSel && (working.activePoseIndex != mt->activePoseIndex || working.activePoseId != mt->activePoseId)) ||
+                               (working.poses.size() != mt->poses.size());
+                if (!changed) {
+                    for (size_t i = 0; i < working.poses.size(); ++i) {
+                        const auto& a = mt->poses[i];
+                        const auto& b = working.poses[i];
+                        if (a.weight != b.weight || a.minWeight != b.minWeight || a.maxWeight != b.maxWeight ||
+                            a.interp != b.interp || a.nativeCurves != b.nativeCurves) {
+                            changed = true;
+                            break;
+                        }
+                    }
+                }
+                if (!changed) {
+                    return {true, "{\"tag\":" + formatTagJson(*mt) + "}", id};
+                }
+                working.mode = MorphMode::Solve;
+                if (mt->editSession.active) scene.exitMorphEditSession(id);
+                *mt = std::move(working);
                 ++mt->evalRevision;
                 evalNow();
                 commitMorphUndo(beforeSnap, "Edit Morph");
@@ -1854,17 +1876,17 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                     const MorphTag afterTag = dstTag;
                     HistoryCustomOp op{};
                     op.approxBytes = 1024u;
-                    op.undoFn = [&scene, targetGuid, beforeTag]() {
-                        if (EntityId e = scene.findByGuid(targetGuid); e.isValid()) {
-                            if (beforeTag) scene.ensureMorphTag(e) = *beforeTag;
-                            else scene.removeMorphTag(e);
-                            scene.markCadDirty();
+                    op.sceneUndoFn = [targetGuid, beforeTag](SceneStore& self) {
+                        if (EntityId e = self.findByGuid(targetGuid); e.isValid()) {
+                            if (beforeTag) self.ensureMorphTag(e) = *beforeTag;
+                            else self.removeMorphTag(e);
+                            self.markCadDirty();
                         }
                     };
-                    op.redoFn = [&scene, targetGuid, afterTag]() {
-                        if (EntityId e = scene.findByGuid(targetGuid); e.isValid()) {
-                            scene.ensureMorphTag(e) = afterTag;
-                            scene.markCadDirty();
+                    op.sceneRedoFn = [targetGuid, afterTag](SceneStore& self) {
+                        if (EntityId e = self.findByGuid(targetGuid); e.isValid()) {
+                            self.ensureMorphTag(e) = afterTag;
+                            self.markCadDirty();
                         }
                     };
                     scene.commitHistory(HistoryEntry{"Import Skeleton Morph", {std::move(op)}});
@@ -1879,6 +1901,8 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 return {true, "{\"inspectOnly\":true,\"animations\":0,\"skins\":0,\"poses\":" + std::to_string(poses) + "}", id};
             }
             if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
+            const Guid128 targetGuid = scene.guids()[scene.toDense(id)];
+            const std::optional<MorphTag> beforeTag = scene.morphTag(id) ? std::optional<MorphTag>(*scene.morphTag(id)) : std::nullopt;
             auto& mt = scene.ensureMorphTag(id);
             if (const auto* clr = CommandBus::getArg<bool>(args, "clearExisting"); clr && *clr) mt.poses.clear();
             const EntityId splineSrc = scene.resolveSplineSource(id);
@@ -1888,6 +1912,24 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 const u32 mi = scene.meshIndices()[scene.toDense(id)];
                 if (meshes && mi < meshes->size()) mt.capturePolygonRest((*meshes)[mi]);
             }
+            const MorphTag afterTag = mt;
+            HistoryCustomOp op{};
+            op.approxBytes = 1024u;
+            op.sceneUndoFn = [targetGuid, beforeTag](SceneStore& self) {
+                if (EntityId e = self.findByGuid(targetGuid); e.isValid()) {
+                    if (beforeTag) self.ensureMorphTag(e) = *beforeTag;
+                    else self.removeMorphTag(e);
+                    self.markCadDirty();
+                }
+            };
+            op.sceneRedoFn = [targetGuid, afterTag](SceneStore& self) {
+                if (EntityId e = self.findByGuid(targetGuid); e.isValid()) {
+                    self.ensureMorphTag(e) = afterTag;
+                    self.markCadDirty();
+                }
+            };
+            scene.commitHistory(HistoryEntry{"Import Skeleton Morph", {std::move(op)}});
+            scene.markCadDirty();
             return {true, "{\"poses\":" + std::to_string(mt.poses.size()) + "}", id};
         });
 

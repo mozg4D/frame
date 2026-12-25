@@ -1143,6 +1143,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 r && (*r < 0 || *r > 9007199254740991ll)) {
                 return {false, "FrameField expectedRevision must be a nonnegative safe integer"};
             }
+            const bool hasExpRev = args.contains("expectedRevision");
             const u64 expRev = CommandBus::getArg<i64>(args, "expectedRevision")
                                    ? static_cast<u64>(std::max<i64>(0, *CommandBus::getArg<i64>(args, "expectedRevision")))
                                    : 0ull;
@@ -1150,7 +1151,10 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             const std::optional<FrameFieldEntry> before = old ? std::optional<FrameFieldEntry>(*old) : std::nullopt;
             const auto currentRevision = typedFieldRevision();
             if (!currentRevision) return {false, "Legacy FrameField CAS revision capacity exhausted"};
-            if (expRev && (!before || *currentRevision != expRev)) return {false, "FrameField CAS revision mismatch"};
+            if (hasExpRev && ((expRev == 0ull && before.has_value()) ||
+                              (expRev > 0ull && (!before || *currentRevision != expRev)))) {
+                return {false, "FrameField CAS revision mismatch"};
+            }
             if (before && before->kind == fe.kind && before->numVal == fe.numVal &&
                 before->boolVal == fe.boolVal && before->strVal == fe.strVal) return {true, "FrameField unchanged"};
             if (*currentRevision >= 9007199254740991ull) return {false, "Legacy FrameField CAS revision capacity exhausted"};
@@ -1161,12 +1165,16 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             HistoryCustomOp op{};
             op.approxBytes = sizeof(FrameFieldEntry) * 2u + after.name.size() + after.kind.size() + after.strVal.size() +
                              (before ? before->name.size() + before->kind.size() + before->strVal.size() : 0u);
-            op.undoFn = [&scene, ownerG, name = *nm, before, typedFieldRevision]() {
-                if (before) scene.fields().write(ownerG, *before);
-                else scene.fields().remove(ownerG, name);
-                typedFieldRevision();
+            const SceneStore* origScenePtr = &scene;
+            op.sceneUndoFn = [origScenePtr, ownerG, name = *nm, before, typedFieldRevision](SceneStore& self) {
+                if (before) self.fields().write(ownerG, *before);
+                else self.fields().remove(ownerG, name);
+                if (&self == origScenePtr) typedFieldRevision();
             };
-            op.redoFn = [&scene, ownerG, after, typedFieldRevision]() { scene.fields().write(ownerG, after); typedFieldRevision(); };
+            op.sceneRedoFn = [origScenePtr, ownerG, after, typedFieldRevision](SceneStore& self) {
+                self.fields().write(ownerG, after);
+                if (&self == origScenePtr) typedFieldRevision();
+            };
             scene.commitHistory(HistoryEntry{"Write FrameField", {std::move(op)}});
             return {true, "FrameField saved"};
         });
