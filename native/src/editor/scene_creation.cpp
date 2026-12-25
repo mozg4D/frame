@@ -30,8 +30,21 @@ void splineCreationFrameAndPivot(u32 viewKindRaw, SceneFrame& local, SceneFrame&
 
 // Explicit sources determine generator order. They are never a temporary
 // selection, since creation must journal the user's original focus and IDs.
-std::vector<EntityId> generatorInputs(const SceneStore& scene, std::span<const EntityId> inputs) {
-    if (inputs.empty()) return scene.selectedRoots();
+// When auto-wrapping selected roots under an explicit parent, never steal
+// that parent or any of its ancestors into the new child generator (C-141).
+std::vector<EntityId> generatorInputs(const SceneStore& scene,
+                                      std::span<const EntityId> inputs,
+                                      bool explicitInputs = false,
+                                      EntityId parent = EntityId::invalid()) {
+    if (!explicitInputs && inputs.empty()) {
+        std::vector<EntityId> roots = scene.selectedRoots();
+        if (parent.isValid()) {
+            std::erase_if(roots, [&](EntityId r) {
+                return r == parent || scene.isAncestorOf(r, parent);
+            });
+        }
+        return roots;
+    }
     std::vector<EntityId> roots;
     std::unordered_set<u32> seen;
     roots.reserve(inputs.size());
@@ -40,8 +53,10 @@ std::vector<EntityId> generatorInputs(const SceneStore& scene, std::span<const E
     return roots;
 }
 
-CommandResult wrapChildren(SceneStore& scene, const EntityCreateDesc& d, std::span<const EntityId> children,
-                           const std::string& label, bool markCad = true) {
+CommandResult wrapChildren(SceneStore& scene, EntityCreateDesc& d, std::span<const EntityId> children,
+                           const std::string& label, bool markCad = true, EntityId parent = EntityId::invalid()) {
+    if (parent.isValid() && !scene.isAlive(parent)) return {false, "Parent entity not alive"};
+    d.parent = parent;
     auto beforeSelection = scene.captureSelection();
     const EntityId owner = scene.createEntity(d, SceneStore::Insert::Front);
     const Guid128 parentGuid = scene.guids()[scene.toDense(owner)];
@@ -49,6 +64,7 @@ CommandResult wrapChildren(SceneStore& scene, const EntityCreateDesc& d, std::sp
     hist.label = "Create " + label;
     hist.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(owner)});
     for (EntityId child : children) {
+        if (!scene.isAlive(child) || child == owner || scene.isAncestorOf(child, owner)) continue;
         const u32 slot = scene.toDense(child);
         const auto oldParent = scene.parentSlots()[slot];
         const Guid128 oldGuid = oldParent != kInvalidU32 ? scene.guids()[oldParent] : Guid128{};
@@ -203,7 +219,7 @@ CommandResult createEditableSpline(SceneStore& scene, std::string_view kind, u32
 
 CommandResult createProfileGenerator(SceneStore& scene, EntityKind kind,
                                      std::optional<std::span<const EntityId>> inputs,
-                                     f64 depth, f64 bevelSize) {
+                                     f64 depth, f64 bevelSize, EntityId parent) {
     EntityCreateDesc d{};
     d.kind = kind;
     switch (kind) {
@@ -226,22 +242,23 @@ CommandResult createProfileGenerator(SceneStore& scene, EntityKind kind,
         for (EntityId child : *inputs) {
             if (!scene.isAlive(child)) return {false, "Input entity not alive"};
         }
-        return wrapChildren(scene, d, *inputs, d.name);
+        return wrapChildren(scene, d, *inputs, d.name, true, parent);
     }
     std::vector<EntityId> children;
     for (EntityId child : scene.selectedRoots()) {
         if (!scene.isAlive(child)) continue;
+        if (parent.isValid() && (child == parent || scene.isAncestorOf(child, parent))) continue;
         const auto childKind = scene.kinds()[scene.toDense(child)];
         if (childKind != EntityKind::Spline && childKind != EntityKind::ParamSpline && childKind != EntityKind::Instance) continue;
         children.push_back(child);
         if (d.kind == EntityKind::Sweep && children.size() == 2) break;
     }
-    return wrapChildren(scene, d, children, d.name);
+    return wrapChildren(scene, d, children, d.name, true, parent);
 }
 
 CommandResult createPatch(SceneStore& scene, const SplinePatchParams& params,
-                          std::span<const EntityId> inputs) {
-    const auto roots = generatorInputs(scene, inputs);
+                          std::span<const EntityId> inputs, EntityId parent, bool explicitInputs) {
+    const auto roots = generatorInputs(scene, inputs, explicitInputs, parent);
     std::vector<EntityId> splineKids;
     for (EntityId r : roots) {
         if (!scene.isAlive(r)) continue;
@@ -260,12 +277,12 @@ CommandResult createPatch(SceneStore& scene, const SplinePatchParams& params,
         d.splineData.autoLod = d.splinePatchParams.autoLod;
     }
     d.colorRgba8 = packRgba8(128, 128, 128, 255);
-    return wrapChildren(scene, d, inputs.empty() ? splineKids : roots, d.name);
+    return wrapChildren(scene, d, (explicitInputs || !inputs.empty()) ? roots : std::span<const EntityId>(splineKids), d.name, true, parent);
 }
 
 CommandResult createBoolean(SceneStore& scene,
-                            std::span<const EntityId> inputs) {
-    const auto roots = generatorInputs(scene, inputs);
+                            std::span<const EntityId> inputs, EntityId parent, bool explicitInputs) {
+    const auto roots = generatorInputs(scene, inputs, explicitInputs, parent);
     std::vector<EntityId> solids;
     for (EntityId r : roots) {
         if (!scene.isAlive(r)) continue;
@@ -287,19 +304,25 @@ CommandResult createBoolean(SceneStore& scene,
     d.kind = EntityKind::Boolean;
     d.booleanParams.op = cad::BooleanOp::Subtract;
     d.local = scene.computeLiveWorldTransform(scene.toDense(solids[0]));
+    if (parent.isValid() && scene.isAlive(parent)) {
+        const u32 pSl = scene.toDense(parent);
+        if (scene.kinds()[pSl] != EntityKind::Cloner) {
+            d.local = Mat4d::mulAffine(Mat4d::inverseAffine(scene.computeLiveWorldTransform(pSl)), d.local.metres());
+        }
+    }
     d.colorRgba8 = scene.colors()[scene.toDense(solids[0])];
-    return wrapChildren(scene, d, inputs.empty() ? std::span(solids).first(2) : std::span(roots), "Boolean");
+    return wrapChildren(scene, d, (explicitInputs || !inputs.empty()) ? std::span<const EntityId>(roots) : std::span(solids).first(2), "Boolean", true, parent);
 }
 
 CommandResult createUnite(SceneStore& scene, const cad::UniteParams& params,
-                          std::span<const EntityId> inputs) {
-    const auto roots = generatorInputs(scene, inputs);
+                          std::span<const EntityId> inputs, EntityId parent, bool explicitInputs) {
+    const auto roots = generatorInputs(scene, inputs, explicitInputs, parent);
     EntityCreateDesc d{};
     d.name = "Unite";
     d.kind = EntityKind::Unite;
     d.uniteParams = params;
     d.colorRgba8 = packRgba8(128, 128, 128, 255);
-    return wrapChildren(scene, d, roots, d.name);
+    return wrapChildren(scene, d, roots, d.name, true, parent);
 }
 
 CommandResult createInstance(SceneStore& scene, EntityId src) {
@@ -332,9 +355,9 @@ CommandResult createFileInstance(SceneStore& scene, const std::string& path, con
 }
 
 CommandResult createSymmetry(SceneStore& scene, u32 axis,
-                             std::span<const EntityId> inputs) {
+                             std::span<const EntityId> inputs, EntityId parent, bool explicitInputs) {
     if (axis > 2u) return {false, "Invalid symmetry axis"};
-    const auto roots = generatorInputs(scene, inputs);
+    const auto roots = generatorInputs(scene, inputs, explicitInputs, parent);
     EntityCreateDesc d{};
     d.name = "Symmetry";
     d.kind = EntityKind::Symmetry;
@@ -343,18 +366,18 @@ CommandResult createSymmetry(SceneStore& scene, u32 axis,
     d.symmetryParams.axisY = (axis == 1u);
     d.symmetryParams.axisZ = (axis == 2u);
     d.symmetryParams.keepOriginal = true;
-    return wrapChildren(scene, d, roots, d.name, false);
+    return wrapChildren(scene, d, roots, d.name, false, parent);
 }
 
 CommandResult createCloner(SceneStore& scene, ClonerMode mode,
-                           std::span<const EntityId> inputs) {
-    const auto roots = generatorInputs(scene, inputs);
+                           std::span<const EntityId> inputs, EntityId parent, bool explicitInputs) {
+    const auto roots = generatorInputs(scene, inputs, explicitInputs, parent);
     EntityCreateDesc d{};
     d.name = "Cloner";
     d.kind = EntityKind::Cloner;
     d.clonerParams.radialOrObjectCount = 5u;
     d.clonerParams.mode = mode;
-    return wrapChildren(scene, d, roots, d.name, false);
+    return wrapChildren(scene, d, roots, d.name, false, parent);
 }
 
 CommandResult createLight(SceneStore& scene, bool isPoint) {

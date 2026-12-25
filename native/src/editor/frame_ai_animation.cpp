@@ -268,7 +268,7 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
                 const Mat4d wm = scene.animation().evaluateEntityWorldAt(scene, ids[i], targetF);
                 const Vec3d wp = wm.translationVec();
                 if (i > 0) oss << ",";
-                oss << "{\"id\":" << ids[i].raw
+                oss << "{\"id\":" << jsonEscapeStr(scene.guids()[scene.toDense(ids[i])].toHex())
                     << ",\"pos\":[" << wp.x << "," << wp.y << "," << wp.z << "]"
                     << ",\"matrix\":[";
                 for (int c = 0; c < 16; ++c) {
