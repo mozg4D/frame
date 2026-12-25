@@ -773,6 +773,7 @@ void SceneStore::clear() {
     worldTransforms_.clear();
     localSpheres_.clear();
     meshIndices_.clear();
+    liveMeshRefCounts_.clear();
     materialIds_.clear();
     colorRgba8_.clear();
     roughness8_.clear();
@@ -2771,6 +2772,7 @@ EntityId SceneStore::createEntity(const EntityCreateDesc& desc, Insert insert) {
     worldTransforms_.push_back(initWorld);
     localSpheres_.push_back(desc.localSphere);
     meshIndices_.push_back(desc.meshIndex);
+    adjustLiveMeshRef(desc.meshIndex, +1);
     materialIds_.push_back(desc.materialId);
     colorRgba8_.push_back(desc.colorRgba8);
     roughness8_.push_back(desc.roughness8);
@@ -2932,9 +2934,14 @@ void SceneStore::refreshLastCreateUndoSnapshot(EntityId id, std::span<const Enti
     for (auto& op : top.ops) {
         if (auto* cop = std::get_if<HistoryEntityCreateOp>(&op); cop && cop->snap.guid == g) {
             const u64 beforeBytes = top.approxBytes();
+            const u32 oldSnapMi = cop->snap.meshIndex;
             HistoryEntry previousLeases;
             previousLeases.textureLeases = top.textureLeases;
             cop->snap = snapshotEntity(id);
+            if (cop->snap.meshIndex != oldSnapMi) {
+                if (cop->snap.meshIndex != kInvalidU32) adjustHistoryMeshEntityRef(cop->snap.meshIndex, cop->snap.guid, true);
+                if (oldSnapMi != kInvalidU32) adjustHistoryMeshEntityRef(oldSnapMi, cop->snap.guid, false);
+            }
             if (changes && !changes->empty()) {
                 auto restore = [changes](SceneStore& self, bool redo) {
                     for (const auto& change : *changes) {
@@ -3070,6 +3077,7 @@ void SceneStore::destroyEntity(EntityId id, bool freezeTargetOwner) {
         localTransforms_[ci] = wf;
     }
 
+    adjustLiveMeshRef(meshIndices_[slot], -1);
     if (slot != last) {
         // Fix up children pointing to `last` before swap-pop
         for (u32 i = 0; i <= last; ++i) {
@@ -3227,6 +3235,7 @@ void SceneStore::destroyEntitiesBatch(std::span<const EntityId> ids) {
         worldTransforms_.clear();
         localSpheres_.clear();
         meshIndices_.clear();
+    liveMeshRefCounts_.clear();
         materialIds_.clear();
         colorRgba8_.clear();
         roughness8_.clear();
@@ -3414,7 +3423,10 @@ void SceneStore::destroyEntitiesBatch(std::span<const EntityId> ids) {
     std::vector<u32> oldToNew(n, kInvalidU32);
     u32 write = 0u;
     for (u32 read = 0u; read < n; ++read) {
-        if (doomed[read]) continue;
+        if (doomed[read]) {
+            adjustLiveMeshRef(meshIndices_[read], -1);
+            continue;
+        }
         oldToNew[read] = write;
         if (write != read) {
             entityIds_[write]       = entityIds_[read];
@@ -3628,10 +3640,32 @@ void SceneStore::setEntityMaterial(EntityId id, u32 materialId) {
     ++materialRevision_;
 }
 
+void SceneStore::adjustLiveMeshRef(u32 mi, i32 delta) {
+    if (mi == kInvalidU32 || delta == 0) return;
+    if (delta > 0) {
+        if (mi >= liveMeshRefCounts_.size()) liveMeshRefCounts_.resize(static_cast<size_t>(mi) + 1u, 0u);
+        liveMeshRefCounts_[mi] += static_cast<u32>(delta);
+    } else {
+        const u32 dec = static_cast<u32>(-delta);
+        if (mi < liveMeshRefCounts_.size()) {
+            liveMeshRefCounts_[mi] = (liveMeshRefCounts_[mi] > dec) ? (liveMeshRefCounts_[mi] - dec) : 0u;
+        }
+    }
+}
+
+void SceneStore::assignMeshIndexSlot(u32 slot, u32 newMi) {
+    if (slot >= meshIndices_.size()) return;
+    const u32 oldMi = meshIndices_[slot];
+    if (oldMi == newMi) return;
+    adjustLiveMeshRef(oldMi, -1);
+    meshIndices_[slot] = newMi;
+    adjustLiveMeshRef(newMi, +1);
+}
+
 void SceneStore::setMeshIndex(EntityId id, u32 meshIndex, BoundingSphere4f localSphere) {
     const u32 slot = handles_.toDense(id);
     if (slot == kInvalidU32) return;
-    meshIndices_[slot]  = meshIndex;
+    assignMeshIndexSlot(slot, meshIndex);
     localSpheres_[slot] = localSphere;
     markDirtySlot(slot);
     if (hasActiveGenerators()) fullGpuUploadPending_ = true;

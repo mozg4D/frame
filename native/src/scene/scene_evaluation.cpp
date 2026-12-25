@@ -489,31 +489,15 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
             generated.uvProjectionMatrix    = meshes[mIdx].uvProjectionMatrix;
             generated.hasCustomUvProjection = true;
         }
-        bool sharedWithOther = false;
-        if (mIdx != kInvalidU32 && mIdx < meshes.size()) {
-            const u32 nEnt = count();
-            for (u32 oi = 0; oi < nEnt; ++oi) {
-                if (oi != slot && meshIndices_[oi] == mIdx) {
-                    sharedWithOther = true;
-                    break;
-                }
-            }
-            if (!sharedWithOther && isMeshSlotReferencedInHistory(mIdx, guids_[slot])) {
-                sharedWithOther = true;
-            }
-        }
+        const bool sharedWithOther = (mIdx != kInvalidU32 && mIdx < meshes.size()) && isMeshSlotShared(id, mIdx, true);
         if (mIdx == kInvalidU32 || mIdx >= meshes.size() || sharedWithOther) {
             if (appendMeshFn_ && canonicalMeshesMut_ == &meshes) {
                 mIdx = appendMeshFn_(std::move(generated));
             } else {
                 // Reuse any dead/unreferenced slot in `meshes` before growing `meshes`
                 u32 freeSlot = kInvalidU32;
-                if (!meshes.empty()) {
-                    std::vector<u8> refMask;
-                    collectReferencedMeshSlots(static_cast<u32>(meshes.size()), refMask);
-                    for (u32 fi = 0; fi < static_cast<u32>(refMask.size()); ++fi) {
-                        if (refMask[fi] == 0u) { freeSlot = fi; break; }
-                    }
+                for (u32 fi = 0u; fi < static_cast<u32>(meshes.size()); ++fi) {
+                    if (!isMeshSlotReferencedAnywhere(fi)) { freeSlot = fi; break; }
                 }
                 if (freeSlot != kInvalidU32) {
                     mIdx = freeSlot;
@@ -526,7 +510,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
         } else {
             meshes[mIdx] = std::move(generated);
         }
-        meshIndices_[slot]  = mIdx;
+        assignMeshIndexSlot(slot, mIdx);
         localSpheres_[slot] = meshes[mIdx].sphere;
         markDirtySlot(slot);
         fullGpuUploadPending_ = true;
@@ -536,7 +520,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
     auto clearGeneratedMesh = [&](EntityId id) {
         const u32 slot = handles_.toDense(id);
         if (slot == kInvalidU32 || meshIndices_[slot] == kInvalidU32) return;
-        meshIndices_[slot]  = kInvalidU32;
+        assignMeshIndexSlot(slot, kInvalidU32);
         localSpheres_[slot] = {0.0f, 0.0f, 0.0f, 0.0f};
         markDirtySlot(slot);
         fullGpuUploadPending_ = true;
@@ -700,15 +684,10 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
     auto ensureUniqueMeshSlot = [&](u32 slot) -> u32 {
         const u32 curMi = meshIndices_[slot];
         if (curMi == kInvalidU32 || curMi >= meshes.size()) return kInvalidU32;
-        bool shared = false;
-        for (u32 j = 0u; j < n; ++j) {
-            if (j != slot && meshIndices_[j] == curMi) { shared = true; break; }
-        }
-        if (!shared && isMeshSlotReferencedInHistory(curMi, guids_[slot])) shared = true;
-        if (!shared) return curMi;
+        if (!isMeshSlotShared(entityIds_[slot], curMi, true)) return curMi;
         const u32 newMi = static_cast<u32>(meshes.size());
         meshes.push_back(meshes[curMi]);
-        meshIndices_[slot] = newMi;
+        assignMeshIndexSlot(slot, newMi);
         localSpheres_[slot] = meshes[newMi].sphere;
         ++structureRevision_;
         fullGpuUploadPending_ = true;
@@ -1794,16 +1773,12 @@ bool SceneStore::enterMorphEditSession(EntityId id) {
         const u32 sl = handles_.toDense(id);
         if (sl != kInvalidU32 && meshIndices_[sl] < canonicalMeshesMut_->size()) {
             const u32 curMi = meshIndices_[sl];
-            bool shared = false;
-            for (u32 j = 0u; j < static_cast<u32>(meshIndices_.size()); ++j) {
-                if (j != sl && meshIndices_[j] == curMi) { shared = true; break; }
-            }
-            if (!shared && isMeshSlotReferencedInHistory(curMi, guids_[sl])) shared = true;
+            const bool shared = isMeshSlotShared(id, curMi, true);
             u32 targetMi = curMi;
             if (shared) {
                 targetMi = static_cast<u32>(canonicalMeshesMut_->size());
                 canonicalMeshesMut_->push_back((*canonicalMeshesMut_)[curMi]);
-                meshIndices_[sl] = targetMi;
+                assignMeshIndexSlot(sl, targetMi);
                 localSpheres_[sl] = (*canonicalMeshesMut_)[targetMi].sphere;
                 ++structureRevision_;
                 fullGpuUploadPending_ = true;

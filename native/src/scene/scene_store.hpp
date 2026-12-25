@@ -24,6 +24,7 @@
 #include <atomic>
 #include <cmath>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <span>
 #include <ranges>
@@ -1201,6 +1202,8 @@ public:
     // Mesh slot garbage-collection & retention tracking across live entities + Undo/Redo history
     void collectReferencedMeshSlots(u32 slotCount, std::vector<u8>& outReferencedMask) const;
     void collectLiveMeshSlots(u32 slotCount, std::vector<u8>& outLiveMask) const;
+    bool isMeshSlotReferencedAnywhere(u32 meshIdx) const;
+    bool isMeshSlotShared(EntityId owner, u32 meshIdx, bool includeCustomLeases = true) const;
     bool isMeshSlotReferencedInHistory(u32 meshIdx, Guid128 ignoreSameEntityGuid = {}, bool includeCustomLeases = true) const;
     u32  reclaimUnreferencedMeshes(std::vector<CanonicalMesh>& meshes, std::vector<u32>* outFreeSlots = nullptr) const;
     u64  historyEvictionRevision() const { return historyEvictionRevision_; }
@@ -1621,6 +1624,37 @@ private:
     std::unordered_map<Guid128, u64, Guid128Hash> cameraNavRevisions_;
     std::unordered_map<Guid128, u64, Guid128Hash> manualAnimOverrideRev_;
     bool evaluatingAnimation_ = false;
+
+    std::vector<u32> liveMeshRefCounts_;
+    void adjustLiveMeshRef(u32 mi, i32 delta);
+    void assignMeshIndexSlot(u32 slot, u32 newMi);
+    struct HistoryMeshSlotRefs {
+        struct GuidCountMap {
+            std::unique_ptr<std::unordered_map<Guid128, u32, Guid128Hash>> ptr;
+            GuidCountMap() = default;
+            GuidCountMap(GuidCountMap&&) noexcept = default;
+            GuidCountMap& operator=(GuidCountMap&&) noexcept = default;
+            GuidCountMap(const GuidCountMap& o) {
+                if (o.ptr) ptr = std::make_unique<std::unordered_map<Guid128, u32, Guid128Hash>>(*o.ptr);
+            }
+            GuidCountMap& operator=(const GuidCountMap& o) {
+                if (this != &o) {
+                    if (o.ptr) ptr = std::make_unique<std::unordered_map<Guid128, u32, Guid128Hash>>(*o.ptr);
+                    else ptr.reset();
+                }
+                return *this;
+            }
+        };
+        u32          totalEntityRefs = 0u;
+        u32          customLeaseRefs = 0u;
+        Guid128      singleGuid{};
+        u32          singleCount = 0u;
+        GuidCountMap multiGuids;
+    };
+    std::unordered_map<u32, HistoryMeshSlotRefs> historyMeshRefs_;
+    void adjustHistoryMeshEntityRef(u32 mi, Guid128 ownerGuid, bool retain);
+    void adjustHistoryMeshCustomRef(u32 mi, bool retain);
+    void adjustHistoryMeshLeases(const HistoryEntry& entry, bool retain);
 
     std::vector<HistoryEntry> undoStack_;
     std::vector<HistoryEntry> redoStack_;

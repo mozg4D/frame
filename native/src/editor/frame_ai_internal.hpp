@@ -575,13 +575,7 @@ inline auto makeEnsureMeshVec(std::vector<CanonicalMesh>* meshes) {
 }
 
 inline bool isMeshSlotShared(const SceneStore& scene, EntityId id, u32 mi) {
-    if (!id.isValid() || !scene.isAlive(id) || mi == kInvalidU32) return false;
-    const u32 slot = scene.toDense(id);
-    const u32 n = scene.count();
-    for (u32 i = 0u; i < n; ++i) {
-        if (i != slot && scene.meshIndices()[i] == mi) return true;
-    }
-    return scene.isMeshSlotReferencedInHistory(mi, scene.guids()[slot], /*includeCustomLeases=*/false);
+    return scene.isMeshSlotShared(id, mi, false);
 }
 
 inline auto makeEnsureMeshSlot(SceneStore& scene, std::vector<CanonicalMesh>* meshes) {
@@ -590,13 +584,7 @@ inline auto makeEnsureMeshSlot(SceneStore& scene, std::vector<CanonicalMesh>* me
         auto& mv = ensureMeshVec();
         const u32 slot = scene.toDense(id);
         u32 mi = scene.meshIndices()[slot];
-        bool shared = false;
-        if (mi < mv.size()) {
-            const u32 n = scene.count();
-            for (u32 i = 0u; i < n; ++i) {
-                if (i != slot && scene.meshIndices()[i] == mi) { shared = true; break; }
-            }
-        }
+        const bool shared = (mi < mv.size()) && scene.isMeshSlotShared(id, mi, false);
         if (mi < mv.size() && !shared) {
             mv[mi] = std::move(cm);
             scene.setMeshIndex(id, mi, mv[mi].sphere);

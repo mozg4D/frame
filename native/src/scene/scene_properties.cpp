@@ -201,17 +201,6 @@ struct PropTagMatBinding {
     Guid128         matGuid{};
 };
 
-bool isMeshSlotSharedInStore(const SceneStore& self, EntityId owner, u32 mi) {
-    if (mi == kInvalidU32) return false;
-    const auto& ids = self.entityIds();
-    const auto& mis = self.meshIndices();
-    for (size_t i = 0; i < ids.size(); ++i) {
-        if (ids[i] != owner && mis[i] == mi) return true;
-    }
-    const Guid128 ownerGuid = (owner.isValid() && self.isAlive(owner)) ? self.guids()[self.toDense(owner)] : Guid128{};
-    return self.isMeshSlotReferencedInHistory(mi, ownerGuid);
-}
-
 std::vector<PropTagMatBinding> capturePropTagBindings(const SceneStore& self,
                                                       const std::vector<MaterialFaceTag>& tags) {
     std::vector<PropTagMatBinding> out;
@@ -332,7 +321,7 @@ bool SceneStore::removeEntityMaterialTagWithUndo(EntityId id, u32 chipIndex) {
         const u32 origMi = meshIndices_[slot];
         const bool hasMesh = (canonicalMeshesMut_ && origMi < canonicalMeshesMut_->size());
         u32 targetMi = origMi;
-        const bool didCow = (hasMesh && isMeshSlotSharedInStore(*this, id, origMi));
+        const bool didCow = (hasMesh && isMeshSlotShared(id, origMi, true));
         if (didCow) {
             targetMi = static_cast<u32>(canonicalMeshesMut_->size());
             canonicalMeshesMut_->push_back((*canonicalMeshesMut_)[origMi]);
@@ -383,7 +372,7 @@ bool SceneStore::removeEntityMaterialTagWithUndo(EntityId id, u32 chipIndex) {
     const u32 origMi = meshIndices_[slot];
     if (chip.isPaletteFallback && canonicalMeshesMut_ && origMi < canonicalMeshesMut_->size()) {
         u32 targetMi = origMi;
-        const bool didCow = isMeshSlotSharedInStore(*this, id, origMi);
+        const bool didCow = isMeshSlotShared(id, origMi, true);
         if (didCow) {
             targetMi = static_cast<u32>(canonicalMeshesMut_->size());
             canonicalMeshesMut_->push_back((*canonicalMeshesMut_)[origMi]);
@@ -478,7 +467,7 @@ bool SceneStore::replaceEntityMaterialTagWithUndo(EntityId id, u32 chipIndex, u3
         const u32 origMi = meshIndices_[slot];
         const bool hasMesh = (canonicalMeshesMut_ && origMi < canonicalMeshesMut_->size());
         u32 targetMi = origMi;
-        const bool didCow = (hasMesh && isMeshSlotSharedInStore(*this, id, origMi));
+        const bool didCow = (hasMesh && isMeshSlotShared(id, origMi, true));
         if (didCow) {
             targetMi = static_cast<u32>(canonicalMeshesMut_->size());
             canonicalMeshesMut_->push_back((*canonicalMeshesMut_)[origMi]);
@@ -565,7 +554,7 @@ bool SceneStore::assignMaskedMaterialWithUndo(EntityId id,
     const u32 origMi = meshIndices_[slot];
     const bool hasMesh = (canonicalMeshesMut_ && origMi < canonicalMeshesMut_->size());
     u32 targetMi = origMi;
-    const bool didCow = (hasMesh && isMeshSlotSharedInStore(*this, id, origMi));
+    const bool didCow = (hasMesh && isMeshSlotShared(id, origMi, true));
     std::vector<u32> beforePal;
     std::vector<Guid128> beforePalGuids;
     std::vector<u16> beforeTriMats;
@@ -704,7 +693,7 @@ bool SceneStore::transferMaterialTagWithUndo(EntityId srcId, u32 srcChipIndex, E
                 const u32 origMi = meshIndices_[srcSlot];
                 const bool hasMesh = (canonicalMeshesMut_ && origMi < canonicalMeshesMut_->size());
                 u32 targetMi = origMi;
-                const bool didCow = (hasMesh && isMeshSlotSharedInStore(*this, srcId, origMi));
+                const bool didCow = (hasMesh && isMeshSlotShared(srcId, origMi, true));
                 if (didCow) {
                     targetMi = static_cast<u32>(canonicalMeshesMut_->size());
                     canonicalMeshesMut_->push_back((*canonicalMeshesMut_)[origMi]);
@@ -2118,15 +2107,11 @@ bool SceneStore::applyStockCarColorPreset(EntityId id, const std::string& preset
                         if (cowRemap.contains(pm)) { hitsPal = true; break; }
                     }
                     if (hitsPal) {
-                        bool miShared = false;
-                        for (u32 j = 0u; j < count(); ++j) {
-                            if (j != esl && meshIndices_[j] == mi) { miShared = true; break; }
-                        }
-                        if (!miShared && isMeshSlotReferencedInHistory(mi, eg, false)) miShared = true;
+                        const bool miShared = isMeshSlotShared(eid, mi, false);
                         u32 targetMi = mi;
                         if (miShared) {
                             targetMi = cloneMeshIndex(mi);
-                            if (targetMi != kInvalidU32) meshIndices_[esl] = targetMi;
+                            if (targetMi != kInvalidU32) assignMeshIndexSlot(esl, targetMi);
                             else targetMi = mi;
                         }
                         if (targetMi < canonicalMeshesMut_->size()) {
@@ -2188,7 +2173,7 @@ bool SceneStore::applyStockCarColorPreset(EntityId id, const std::string& preset
                 }
                 for (const auto& ms : meshSnaps) {
                     if (EntityId eid = self.findByGuid(ms.ownerGuid); eid.isValid()) {
-                        self.meshIndices_[self.handles_.toDense(eid)] = ms.beforeMi;
+                        self.assignMeshIndexSlot(self.handles_.toDense(eid), ms.beforeMi);
                         if (self.canonicalMeshesMut_ && ms.beforeMi == ms.afterMi &&
                             ms.beforeMi < self.canonicalMeshesMut_->size()) {
                             (*self.canonicalMeshesMut_)[ms.beforeMi].materialPalette = ms.beforePalette;
@@ -2228,7 +2213,7 @@ bool SceneStore::applyStockCarColorPreset(EntityId id, const std::string& preset
                 }
                 for (const auto& ms : meshSnaps) {
                     if (EntityId eid = self.findByGuid(ms.ownerGuid); eid.isValid()) {
-                        self.meshIndices_[self.handles_.toDense(eid)] = ms.afterMi;
+                        self.assignMeshIndexSlot(self.handles_.toDense(eid), ms.afterMi);
                         if (self.canonicalMeshesMut_ && ms.afterMi < self.canonicalMeshesMut_->size()) {
                             (*self.canonicalMeshesMut_)[ms.afterMi].materialPalette = ms.afterPalette;
                         }
