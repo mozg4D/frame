@@ -120,6 +120,11 @@
 #include <unordered_map>
 #include <vector>
 
+// Legacy Win32 headers define far as an empty macro.
+#ifdef far
+#undef far
+#endif
+
 #if !defined(FRAME_TEST_CPU_ONLY)
 FRAME_EXPORT_DX12_AGILITY_SDK()
 #endif
@@ -14284,9 +14289,9 @@ static void testWave6Cat10To12Parity(JobSystem& jobs,
     // =========================================================================
     {
         const auto boltTypes = parametric::hardwareTypesForShape(SplineShapeType::Bolt);
-        CHECK(boltTypes.size() == 9u && boltTypes[0] == "ISO 7380-1" &&
+        CHECK(boltTypes.size() == 10u && boltTypes[0] == "ISO 7380-1" &&
               std::find(boltTypes.begin(), boltTypes.end(), "DIN 933") != boltTypes.end(),
-              "OP-12.01 Bolt hardware types match HTML catalogue (8 DIN/ISO standards and wood screws)");
+              "OP-12.01 Bolt hardware types match HTML catalogue (8 DIN/ISO standards, wood screws and Confirmat)");
         const auto nutSizes = parametric::hardwareSizesForType(SplineShapeType::Nut, "regular");
         CHECK(nutSizes.size() == 12u && nutSizes[0] == "M2" && nutSizes.back() == "M24",
               "OP-12.01 Regular Nut sizes match HTML catalogue (M2..M24)");
@@ -14296,6 +14301,12 @@ static void testWave6Cat10To12Parity(JobSystem& jobs,
         const auto tslotSizes = parametric::hardwareSizesForType(SplineShapeType::Nut, "T-slot slide");
         CHECK(tslotSizes.size() == 13u && tslotSizes[0] == "5/M3" && tslotSizes.back() == "10/M8",
               "OP-12.01 T-slot slide Nut sizes match HTML catalogue (5/M3..10/M8)");
+        const auto confirmat = parametric::boltLengthsMmForTypeSize("Confirmat", "D7");
+        CHECK(confirmat.size() == 15 && confirmat[7] == 40 && confirmat.back() == 100 &&
+              parametric::boltLengthsMmForTypeSize("Confirmat", "M7").empty(),
+              "Confirmat uses nominal diameters and commercial lengths");
+        const auto flatSizes = parametric::hardwareSizesForType(SplineShapeType::Washer, "DIN 125");
+        CHECK(std::find(flatSizes.begin(), flatSizes.end(), "M7") != flatSizes.end(), "DIN 125 includes M7");
         const auto wood = parametric::boltLengthsMmForTypeSize("Wood TX flange", "D6");
         CHECK(wood.size() == 27 && wood.front() == 30 && wood.back() == 300 &&
               parametric::boltLengthsMmForTypeSize("Wood TX flange", "M6").empty(),

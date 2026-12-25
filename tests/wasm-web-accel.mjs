@@ -2499,8 +2499,13 @@ async function main() {
         assert.equal(Object.keys(cat.carPaintPresets).length, 10, '10 carPaintPresets from C++');
         const {families} = JSON.parse(fs.readFileSync(new URL('./hardware-length-reference.json', import.meta.url), 'utf8'));
         assert.deepEqual(cat.boltLabels, Object.fromEntries(Object.entries(families).map(([id, family]) => [id, family.label])));
-        const {WoodTX, ...standards} = cat.bolts;
+        const {WoodTX, Confirmat, ...standards} = cat.bolts;
         assert.equal(Object.keys(standards).length, 8, '8 DIN/ISO bolt types');
+        assert.deepEqual(Object.keys(Confirmat.rows), Object.keys(families.Confirmat.rows), 'Confirmat diameters');
+        for (const [size, row] of Object.entries(families.Confirmat.rows))
+            assert.deepEqual(Confirmat.lengths[size], row.lengths, 'Confirmat lengths for ' + size);
+        assert.deepEqual(cat.washers.DIN125.M7, {id:7.4, od:14, t:1.6});
+        assert.equal(core.hardwareAutoName('bolt', { type: 'Confirmat', size: 'D7', length: 40 }), 'Confirmat D7*40');
         assert.deepEqual(Object.keys(WoodTX.rows), Object.keys(families.WoodTX.rows), 'Wood TX diameters');
         for (const [size, row] of Object.entries(families.WoodTX.rows))
             assert.deepEqual(WoodTX.lengths[size], row.lengths, 'Wood TX lengths for ' + size);
