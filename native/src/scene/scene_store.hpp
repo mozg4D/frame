@@ -1099,6 +1099,7 @@ public:
     bool hasUnusedHierarchyDefault() const;
     u32  addTextureAsset(TextureAssetRecord asset);
     u32  deduplicateOrAddTextureAsset(TextureAssetRecord asset);
+    bool removeTextureAssetByGuid(Guid128 guid);
     u32  findTextureAssetByGuid(Guid128 guid) const;
     bool isTextureReferencedLive(u32 assetIdx) const;
     bool isTextureCardHidden(Guid128 guid) const { return hiddenTextureCards_.contains(guid); }

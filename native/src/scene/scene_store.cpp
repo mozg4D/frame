@@ -712,6 +712,30 @@ u32 SceneStore::addTextureAsset(TextureAssetRecord asset) {
     return idx;
 }
 
+bool SceneStore::removeTextureAssetByGuid(Guid128 guid) {
+    if (!guid.isValid()) return false;
+    const auto it = assetGuidMap_.find(guid);
+    if (it == assetGuidMap_.end()) return false;
+    const u32 idx = it->second;
+    hiddenTextureCards_.erase(guid);
+    if (idx + 1u == textureAssets_.size()) {
+        assetGuidMap_.erase(it);
+        textureAssets_.pop_back();
+    } else {
+        for (auto& m : materials_) captureMaterialTextureGuids(m);
+        textureAssets_.erase(textureAssets_.begin() + static_cast<ptrdiff_t>(idx));
+        assetGuidMap_.clear();
+        for (u32 i = 0; i < static_cast<u32>(textureAssets_.size()); ++i) {
+            assetGuidMap_[textureAssets_[i].uid] = i;
+        }
+        for (auto& m : materials_) resolveMaterialTextureGuids(m);
+    }
+    refreshHistoryTextureBytes();
+    ++materialRevision_;
+    fullGpuUploadPending_ = true;
+    return true;
+}
+
 u32 SceneStore::deduplicateOrAddTextureAsset(TextureAssetRecord asset) {
     for (u32 i = 0; i < static_cast<u32>(textureAssets_.size()); ++i) {
         const auto& existing = textureAssets_[i];
