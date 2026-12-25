@@ -478,8 +478,11 @@ inline auto makeCommitMeshUndo(SceneStore& scene, std::vector<CanonicalMesh>* me
                                                                                const std::string& label,
                                                                                std::optional<CompSelSnap> beforeSel = std::nullopt,
                                                                                std::optional<CompSelSnap> afterSel = std::nullopt,
-                                                                               std::optional<std::vector<MaterialFaceTag>> beforeMatTags = std::nullopt) {
+                                                                               std::optional<std::vector<MaterialFaceTag>> beforeMatTags = std::nullopt,
+                                                                               bool beforeHadMesh = true,
+                                                                               u32 beforeMeshIdx = kInvalidU32) {
         if (!meshes || mi >= meshes->size()) return;
+        const u32 undoMeshIdx = (beforeMeshIdx != kInvalidU32) ? beforeMeshIdx : mi;
         CanonicalMesh after = (*meshes)[mi];
         auto matTagsBytes = [](const std::vector<MaterialFaceTag>& tags) -> u64 {
             u64 b = static_cast<u64>(tags.capacity()) * sizeof(MaterialFaceTag);
@@ -501,27 +504,33 @@ inline auto makeCommitMeshUndo(SceneStore& scene, std::vector<CanonicalMesh>* me
         op.approxBytes = canonicalMeshBytes(before) + canonicalMeshBytes(after) +
                          (hasMatTags ? (matTagsBytes(bTags) + matTagsBytes(aTags)) : 0ull) + 256u;
         op.meshLeases.push_back(mi);
+        if (beforeHadMesh && undoMeshIdx != mi && undoMeshIdx < meshes->size()) op.meshLeases.push_back(undoMeshIdx);
         const Guid128 g = scene.isAlive(id) ? scene.guids()[scene.toDense(id)] : Guid128{};
-        op.undoFn = [&scene, meshes, restoreCompSel, mi, g, b = std::move(before), bSel = std::move(beforeSel),
-                     hasMatTags, bt = std::move(bTags)]() {
-            if (mi < meshes->size()) {
-                (*meshes)[mi] = b;
-                const EntityId eid = scene.findByGuid(g);
-                if (eid.isValid() && scene.isAlive(eid)) {
-                    scene.setMeshIndex(eid, mi, (*meshes)[mi].sphere);
-                    if (hasMatTags) scene.setMaterialTags(eid, bt);
+        op.sceneUndoFn = [meshes, restoreCompSel, mi, undoMeshIdx, beforeHadMesh, g, b = std::move(before),
+                          bSel = std::move(beforeSel), hasMatTags, bt = std::move(bTags)](SceneStore& self) {
+            const EntityId eid = self.findByGuid(g);
+            if (beforeHadMesh) {
+                if (undoMeshIdx == mi && mi < meshes->size()) {
+                    (*meshes)[mi] = b;
                 }
+                if (eid.isValid() && self.isAlive(eid) && undoMeshIdx < meshes->size()) {
+                    self.setMeshIndex(eid, undoMeshIdx, (*meshes)[undoMeshIdx].sphere);
+                    if (hasMatTags) self.setMaterialTags(eid, bt);
+                }
+            } else if (eid.isValid() && self.isAlive(eid)) {
+                self.setMeshIndex(eid, kInvalidU32, BoundingSphere4f{});
+                if (hasMatTags) self.setMaterialTags(eid, bt);
             }
             if (bSel) restoreCompSel(*bSel);
         };
-        op.redoFn = [&scene, meshes, restoreCompSel, mi, g, a = std::move(after), aSel = std::move(afterSel),
-                     hasMatTags, at = std::move(aTags)]() {
+        op.sceneRedoFn = [meshes, restoreCompSel, mi, g, a = std::move(after),
+                          aSel = std::move(afterSel), hasMatTags, at = std::move(aTags)](SceneStore& self) {
             if (mi < meshes->size()) {
                 (*meshes)[mi] = a;
-                const EntityId eid = scene.findByGuid(g);
-                if (eid.isValid() && scene.isAlive(eid)) {
-                    scene.setMeshIndex(eid, mi, (*meshes)[mi].sphere);
-                    if (hasMatTags) scene.setMaterialTags(eid, at);
+                const EntityId eid = self.findByGuid(g);
+                if (eid.isValid() && self.isAlive(eid)) {
+                    self.setMeshIndex(eid, mi, (*meshes)[mi].sphere);
+                    if (hasMatTags) self.setMaterialTags(eid, at);
                 }
             }
             if (aSel) restoreCompSel(*aSel);
@@ -547,7 +556,14 @@ inline auto makeEnsureMeshSlot(SceneStore& scene, std::vector<CanonicalMesh>* me
         auto& mv = ensureMeshVec();
         const u32 slot = scene.toDense(id);
         u32 mi = scene.meshIndices()[slot];
+        bool shared = false;
         if (mi < mv.size()) {
+            const u32 n = scene.count();
+            for (u32 i = 0u; i < n; ++i) {
+                if (i != slot && scene.meshIndices()[i] == mi) { shared = true; break; }
+            }
+        }
+        if (mi < mv.size() && !shared) {
             mv[mi] = std::move(cm);
             scene.setMeshIndex(id, mi, mv[mi].sphere);
             return mi;

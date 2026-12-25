@@ -534,7 +534,7 @@ std::vector<EntityId> SceneClipboard::paste(SceneStore& scene, bool recordUndo) 
             cloned.id = rec.id + "_" + scene.allocateFreshGuid().toHex().substr(0, 8);
             for (auto& rj : cloned.refsJson) rj = remapGuidHexInText(std::move(rj), hexGuidRemap);
             std::string err;
-            if (scene.authorData().replace(Guid128{}, cloned, 0, &err)) {
+            if (scene.authorData().replace(Guid128{}, cloned, std::nullopt, &err)) {
                 addedRootRecords.push_back(std::move(cloned));
             }
         }
@@ -2788,6 +2788,12 @@ void SceneStore::destroyEntity(EntityId id) {
         }
     }
 
+    if (!morphTags_.empty()) {
+        if (auto mit = morphTags_.find(id.raw); mit != morphTags_.end() && mit->second.editSession.active) {
+            exitMorphEditSession(id);
+        }
+    }
+
     const Guid128 doomedGuid = guids_[slot];
     guidMap_.erase(doomedGuid);
     authorData_.eraseOwner(doomedGuid);
@@ -2977,6 +2983,17 @@ void SceneStore::destroyEntitiesBatch(std::span<const EntityId> ids) {
                     dirtyTransformList_.push_back(ownerSlot);
                 }
                 markDirtySlot(ownerSlot);
+            }
+        }
+    }
+
+    // Exit any active MorphEditSession on doomed entities before erasing morphTags_ so saved timeline restores (C14-05b)
+    if (!morphTags_.empty()) {
+        for (u32 slot = 0u; slot < n; ++slot) {
+            if (!doomed[slot]) continue;
+            const EntityId eid = entityIds_[slot];
+            if (auto mit = morphTags_.find(eid.raw); mit != morphTags_.end() && mit->second.editSession.active) {
+                exitMorphEditSession(eid);
             }
         }
     }

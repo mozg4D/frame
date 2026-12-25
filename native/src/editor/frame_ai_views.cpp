@@ -1657,6 +1657,7 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
         [&scene, docVersionStr, checkDocVersion](const CommandArgs& args) -> CommandResult {
             const std::string& ver = *CommandBus::getArg<std::string>(args, "version");
             if (!checkDocVersion(ver)) return {false, "Doc CAS version conflict"};
+            if (!scene.documentation().text().empty()) return {false, "Documentation already exists"};
             const std::string& txt = *CommandBus::getArg<std::string>(args, "text");
             if (SceneDocStore::utf16CodeUnitCount(txt) > SceneDocStore::kMaxUtf16CodeUnits) {
                 return {false, "Documentation exceeds 1048576 UTF-16 code unit limit"};

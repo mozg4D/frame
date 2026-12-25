@@ -185,12 +185,14 @@ static bool applySceneControlPropertyImpl(SceneStore& self,
                     if (self.names()[i] == targetNameOrGuid) { te = self.entityIds()[i]; break; }
                 }
             }
-            if (te.isValid() && self.isAlive(te)) owner = self.guids()[self.toDense(te)];
+            if (!te.isValid() || !self.isAlive(te)) return false;
+            owner = self.guids()[self.toDense(te)];
         }
         const std::string fname = p.substr(6);
         const FrameFieldEntry* prev = self.fields().read(owner, fname);
         const bool existed = (prev != nullptr);
         const FrameFieldEntry before = existed ? *prev : FrameFieldEntry{};
+        if (existed && before.kind == "number" && before.numVal == v) return true;
         FrameFieldEntry fe{};
         fe.name   = fname;
         fe.kind   = "number";
@@ -277,6 +279,7 @@ static bool applySceneControlPropertyImpl(SceneStore& self,
     }
     if (p == "physics.enabled") {
         if (auto* pt = self.physicsTag(target)) {
+            if (pt->enabled == boolVal) return true;
             const SplinePhysicsTag before = *pt;
             pt->enabled = boolVal;
             if (log) log->tagOps.push_back({tGuid, false, {}, {}, before, *pt});
@@ -286,8 +289,10 @@ static bool applySceneControlPropertyImpl(SceneStore& self,
     }
     if (p == "physics.gravityY") {
         if (auto* pt = self.physicsTag(target)) {
+            const f64 nextGy = std::clamp(v, -100.0, 100.0);
+            if (pt->gravity.y == nextGy) return true;
             const SplinePhysicsTag before = *pt;
-            pt->gravity.y = std::clamp(v, -100.0, 100.0);
+            pt->gravity.y = nextGy;
             if (log) log->tagOps.push_back({tGuid, false, {}, {}, before, *pt});
             return true;
         }
@@ -321,7 +326,9 @@ static bool applySceneControlPropertyImpl(SceneStore& self,
         if (auto* mt = self.morphTag(target)) {
             const MorphTag before = *mt;
             const u32 pi = static_cast<u32>(std::strtoul(p.c_str() + 6, nullptr, 10));
+            const f64 prevW = (pi < mt->poses.size()) ? mt->poses[pi].weight : std::numeric_limits<f64>::quiet_NaN();
             if (mt->setPoseWeight(pi, v)) {
+                if (pi < mt->poses.size() && mt->poses[pi].weight == prevW) return true;
                 self.markCadDirty();
                 if (log) log->tagOps.push_back({tGuid, true, before, *mt, {}, {}});
                 return true;
@@ -335,6 +342,7 @@ static bool applySceneControlPropertyImpl(SceneStore& self,
             cad::ExtrudeParams n = before;
             if (p == "extrude.depth") n.depth = v;
             else n.bevelSize = std::max(0.0, v);
+            if (n.depth == before.depth && n.bevelSize == before.bevelSize) return true;
             self.setExtrudeParams(target, n, false);
             if (log) {
                 log->metaOps.push_back(HistoryEntityMetaOp::make<cad::ExtrudeParams>(tGuid, EntityMetaField::ExtrudeParams, before, n));
@@ -348,6 +356,7 @@ static bool applySceneControlPropertyImpl(SceneStore& self,
             if (p == "plant.growth") n.growth = std::clamp(v, 0.0, 100.0);
             else if (p == "plant.day") n.dayOfYear = std::clamp(v, 1.0, 365.0);
             else n.density = std::clamp(v, 0.0, 100.0);
+            if (n.growth == before.growth && n.dayOfYear == before.dayOfYear && n.density == before.density) return true;
             self.setPlantParams(target, n, false);
             if (log) {
                 log->metaOps.push_back(HistoryEntityMetaOp::make<plants::PlantParams>(tGuid, EntityMetaField::PlantParams, before, n));
@@ -358,6 +367,7 @@ static bool applySceneControlPropertyImpl(SceneStore& self,
         if (const auto* cp = self.cameraParams(target)) {
             const CameraParams before = *cp;
             CameraParams n = before; n.fovDeg = std::clamp(v, 10.0, 140.0);
+            if (n.fovDeg == before.fovDeg) return true;
             self.setCameraParams(target, n, false);
             if (log) {
                 log->metaOps.push_back(HistoryEntityMetaOp::make<CameraParams>(tGuid, EntityMetaField::CameraParams, before, n));
@@ -370,6 +380,7 @@ static bool applySceneControlPropertyImpl(SceneStore& self,
             LightParams n = before;
             if (p == "light.intensity") n.intensity = static_cast<f32>(std::max(0.0, v));
             else n.radius = static_cast<f32>(std::max(0.01, v));
+            if (n.intensity == before.intensity && n.radius == before.radius) return true;
             self.setLightParams(target, n, false);
             if (log) {
                 log->metaOps.push_back(HistoryEntityMetaOp::make<LightParams>(tGuid, EntityMetaField::LightParams, before, n));
@@ -380,6 +391,7 @@ static bool applySceneControlPropertyImpl(SceneStore& self,
         if (const auto* lp = self.latheParams(target)) {
             const cad::LatheParams before = *lp;
             cad::LatheParams n = before; n.angleDeg = std::clamp(v, 0.0, 360.0);
+            if (n.angleDeg == before.angleDeg) return true;
             self.setLatheParams(target, n, false);
             if (log) {
                 log->metaOps.push_back(HistoryEntityMetaOp::make<cad::LatheParams>(tGuid, EntityMetaField::LatheParams, before, n));
@@ -393,6 +405,7 @@ static bool applySceneControlPropertyImpl(SceneStore& self,
             if (p == "cloner.radius") n.radius = std::max(0.0, v);
             else if (p == "cloner.countX") n.countX = clonerCount(v);
             else n.countZ = clonerCount(v);
+            if (n.radius == before.radius && n.countX == before.countX && n.countZ == before.countZ) return true;
             self.setClonerParams(target, n, false);
             if (log) {
                 log->metaOps.push_back(HistoryEntityMetaOp::make<ClonerParams>(tGuid, EntityMetaField::ClonerParams, before, n));

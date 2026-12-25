@@ -576,6 +576,9 @@ bool FileInstanceManager::localizeFileInstance(SceneStore& scene,
 
     const size_t matsBefore   = scene.materials().size();
     const size_t meshesBefore = meshes.size();
+    std::unordered_set<Guid128, Guid128Hash> texBeforeUids;
+    texBeforeUids.reserve(scene.textureAssets().size());
+    for (const auto& ta : scene.textureAssets()) texBeforeUids.insert(ta.uid);
 
     std::unordered_set<std::string> visitedChain;
     if (!rootScenePath_.empty()) {
@@ -584,7 +587,7 @@ bool FileInstanceManager::localizeFileInstance(SceneStore& scene,
 
     if (!localizeExternalFileRecursive(resolved, scene, meshes, jobs, localGroup,
                                        visitedChain, outCreated, hist, recordUndo, outError)) {
-        // Atomically roll back created entities, meshes, and imported materials on failure (C-17).
+        // Atomically roll back created entities, meshes, imported materials, and added textures on failure (C-17 / C-61).
         for (auto it = outCreated.rbegin(); it != outCreated.rend(); ++it) {
             if (scene.isAlive(*it)) scene.destroyEntity(*it);
         }
@@ -592,6 +595,13 @@ bool FileInstanceManager::localizeFileInstance(SceneStore& scene,
         meshes.resize(meshesBefore);
         while (scene.materials().size() > matsBefore) {
             scene.eraseMaterialAtAndRemap(static_cast<u32>(scene.materials().size() - 1u), &meshes);
+        }
+        std::vector<Guid128> addedTexUids;
+        for (const auto& ta : scene.textureAssets()) {
+            if (!texBeforeUids.contains(ta.uid)) addedTexUids.push_back(ta.uid);
+        }
+        for (auto it = addedTexUids.rbegin(); it != addedTexUids.rend(); ++it) {
+            scene.removeTextureAssetByGuid(*it);
         }
         return false;
     }

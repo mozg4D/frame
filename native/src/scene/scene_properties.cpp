@@ -742,6 +742,13 @@ CurvatureTag& SceneStore::addCurvatureTag(EntityId id, CurvatureTag tag) {
 bool SceneStore::removeCurvatureTagAt(EntityId id, u32 tagIdx) {
     auto it = curvatureTags_.find(id.raw);
     if (it == curvatureTags_.end() || tagIdx >= it->second.size()) return false;
+    bool earlierHasBackup = false;
+    for (u32 bi = 0u; bi < tagIdx; ++bi) {
+        if (it->second[bi].hasSourceBackup && !it->second[bi].sourceBackup.positions.empty()) {
+            earlierHasBackup = true;
+            break;
+        }
+    }
     CanonicalMesh removedBackup{};
     bool hadBackup = false;
     if (it->second[tagIdx].hasSourceBackup && !it->second[tagIdx].sourceBackup.positions.empty()) {
@@ -749,18 +756,22 @@ bool SceneStore::removeCurvatureTagAt(EntityId id, u32 tagIdx) {
         hadBackup = true;
     }
     it->second.erase(it->second.begin() + static_cast<ptrdiff_t>(tagIdx));
-    bool remainingHasBackup = false;
-    for (const auto& ct : it->second) {
-        if (ct.hasSourceBackup && !ct.sourceBackup.positions.empty()) { remainingHasBackup = true; break; }
+    if (hadBackup && !earlierHasBackup) {
+        if (!it->second.empty()) {
+            // The earliest CurvatureTag holds the true original pre-retopology mesh; later tags
+            // only back up intermediate retopologized outputs. Transfer the true original backup
+            // forward to the first remaining tag so removing tags in any order restores cleanly (C-61 / C26-01).
+            it->second.front().sourceBackup = std::move(removedBackup);
+            it->second.front().hasSourceBackup = true;
+        } else if (isAlive(id)) {
+            pendingMeshSourceRestores_.push_back(PendingMeshSourceRestore{
+                guids_[handles_.toDense(id)],
+                std::make_shared<CanonicalMesh>(std::move(removedBackup)),
+                true
+            });
+        }
     }
     if (it->second.empty()) curvatureTags_.erase(it);
-    if (hadBackup && !remainingHasBackup && isAlive(id)) {
-        pendingMeshSourceRestores_.push_back(PendingMeshSourceRestore{
-            guids_[handles_.toDense(id)],
-            std::make_shared<CanonicalMesh>(std::move(removedBackup)),
-            true
-        });
-    }
     ++cadGeneratorRevision_;
     return true;
 }
@@ -1139,7 +1150,7 @@ std::vector<MaterialDiagnosticWarning> SceneStore::validateMaterials(const std::
                         w.message = "Material tag references patch cell indices out of range";
                         warnings.push_back(std::move(w));
                     }
-                } else if (!tag.faceIndices.empty() && triCount > 0u) {
+                } else if (!tag.faceIndices.empty() && cm != nullptr) {
                     const u32 expectedBytes = static_cast<u32>((triCount + 7u) / 8u);
                     bool anyOob = false;
                     for (u32 fi : tag.faceIndices) if (fi >= triCount) { anyOob = true; break; }

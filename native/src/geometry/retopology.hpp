@@ -59,6 +59,7 @@ PlaneSliceResult sliceMeshWithPlane(const CanonicalMesh& input,
                                     Vec3f planeNormal,
                                     bool discardNegativeHalf,
                                     bool capCut,
-                                    CanonicalMesh& outMesh);
+                                    CanonicalMesh& outMesh,
+                                    std::vector<i32>* outSourceFaces = nullptr);
 
 } // namespace frame::cad

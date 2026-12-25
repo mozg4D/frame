@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -23,8 +24,28 @@ public:
     static constexpr size_t kMaxHistoryChars   = 4u * 1024u * 1024u; // 4 Mi character budget across local Undo/Redo history
 
     static bool isWhitespaceOnly(std::string_view s) {
-        for (char ch : s) {
-            if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n' && ch != '\f' && ch != '\v') return false;
+        size_t i = 0u;
+        while (i < s.size()) {
+            const u8 b0 = static_cast<u8>(s[i]);
+            if (b0 < 0x80u) {
+                if (b0 != ' ' && b0 != '\t' && b0 != '\r' && b0 != '\n' && b0 != '\f' && b0 != '\v') return false;
+                ++i;
+            } else if ((b0 & 0xE0u) == 0xC0u && i + 1u < s.size()) {
+                const u32 cp = ((b0 & 0x1Fu) << 6u) | (static_cast<u8>(s[i + 1u]) & 0x3Fu);
+                if (cp != 0x00A0u) return false;
+                i += 2u;
+            } else if ((b0 & 0xF0u) == 0xE0u && i + 2u < s.size()) {
+                const u32 cp = ((b0 & 0x0Fu) << 12u) |
+                               ((static_cast<u8>(s[i + 1u]) & 0x3Fu) << 6u) |
+                               (static_cast<u8>(s[i + 2u]) & 0x3Fu);
+                const bool isWs = (cp == 0x1680u) || (cp >= 0x2000u && cp <= 0x200Au) ||
+                                  (cp == 0x2028u) || (cp == 0x2029u) || (cp == 0x202Fu) ||
+                                  (cp == 0x205Fu) || (cp == 0x3000u) || (cp == 0xFEFFu);
+                if (!isWs) return false;
+                i += 3u;
+            } else {
+                return false;
+            }
         }
         return true;
     }
@@ -77,7 +98,17 @@ public:
             size_t lead = 0;
             while (lead < trimmed.size() && (trimmed[lead] == ' ' || trimmed[lead] == '\t')) ++lead;
             std::string_view rest = trimmed.substr(lead);
-            if (rest.size() >= 7u && rest.substr(0, 7u) == "Object:") {
+            auto isObjectPrefix = [](std::string_view sv) -> bool {
+                if (sv.size() < 7u || sv[6] != ':') return false;
+                static constexpr char kObj[6] = {'o', 'b', 'j', 'e', 'c', 't'};
+                for (size_t k = 0; k < 6u; ++k) {
+                    char c = sv[k];
+                    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+                    if (c != kObj[k]) return false;
+                }
+                return true;
+            };
+            if (isObjectPrefix(rest)) {
                 size_t p = 7u;
                 while (p < rest.size() && (rest[p] == ' ' || rest[p] == '\t')) ++p;
                 size_t hEnd = p;
@@ -172,12 +203,15 @@ public:
 
     bool undo() {
         if (undoStack_.empty()) return false;
+        const DocPatch& top = undoStack_.back();
+        if (top.offset > text_.size() || top.inserted.size() > text_.size() - top.offset ||
+            text_.compare(top.offset, top.inserted.size(), top.inserted) != 0) {
+            return false;
+        }
         groupSealed_ = true;
         DocPatch p = std::move(undoStack_.back());
         undoStack_.pop_back();
-        if (p.offset <= text_.size() && p.offset + p.inserted.size() <= text_.size()) {
-            text_.replace(p.offset, p.inserted.size(), p.removed);
-        }
+        text_.replace(p.offset, p.inserted.size(), p.removed);
         redoStack_.push_back(std::move(p));
         enforceHistoryCharBudget();
         ++revision_;
@@ -186,12 +220,15 @@ public:
 
     bool redo() {
         if (redoStack_.empty()) return false;
+        const DocPatch& top = redoStack_.back();
+        if (top.offset > text_.size() || top.removed.size() > text_.size() - top.offset ||
+            text_.compare(top.offset, top.removed.size(), top.removed) != 0) {
+            return false;
+        }
         groupSealed_ = true;
         DocPatch p = std::move(redoStack_.back());
         redoStack_.pop_back();
-        if (p.offset <= text_.size() && p.offset + p.removed.size() <= text_.size()) {
-            text_.replace(p.offset, p.removed.size(), p.inserted);
-        }
+        text_.replace(p.offset, p.removed.size(), p.inserted);
         undoStack_.push_back(std::move(p));
         enforceHistoryCharBudget();
         ++revision_;
@@ -327,25 +364,30 @@ public:
         return it != env->records.end() ? &it->second : nullptr;
     }
 
-    bool replace(Guid128 ownerGuid, AuthorRecord rec, u64 expectedRevision = 0, std::string* outError = nullptr) {
+    bool replace(Guid128 ownerGuid, AuthorRecord rec, std::optional<u64> expectedRevision = std::nullopt, std::string* outError = nullptr) {
         if (!author_rules::isValidAuthorRecordId(rec.id, false)) {
             if (outError) *outError = "Invalid authorData record id";
             return false;
         }
-        AuthorEnvelope& env = envelopes_[ownerGuid];
-        if (expectedRevision != 0 && env.revision != expectedRevision) {
+        const auto existingIt = envelopes_.find(ownerGuid);
+        const u64 curRev = (existingIt != envelopes_.end()) ? existingIt->second.revision : 0ull;
+        if (expectedRevision.has_value() && curRev != *expectedRevision) {
             if (outError) *outError = "CAS revision mismatch";
             return false;
         }
-        if (env.retired.count(rec.id)) {
-            if (outError) *outError = "Record id is permanently retired in this document";
-            return false;
+        if (existingIt != envelopes_.end()) {
+            const AuthorEnvelope& curEnv = existingIt->second;
+            if (curEnv.retired.count(rec.id)) {
+                if (outError) *outError = "Record id is permanently retired in this document";
+                return false;
+            }
+            const bool isNew = (curEnv.records.find(rec.id) == curEnv.records.end());
+            if (isNew && curEnv.records.size() >= kMaxRecordsPerOwner) {
+                if (outError) *outError = "Owner authorData record limit (512) reached";
+                return false;
+            }
         }
-        const bool isNew = (env.records.find(rec.id) == env.records.end());
-        if (isNew && env.records.size() >= kMaxRecordsPerOwner) {
-            if (outError) *outError = "Owner authorData record limit (512) reached";
-            return false;
-        }
+        AuthorEnvelope& env = (existingIt != envelopes_.end()) ? existingIt->second : envelopes_[ownerGuid];
         rec.revision = env.revision + 1;
         env.records[rec.id] = std::move(rec);
         ++env.revision;

@@ -664,15 +664,55 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                             return {false, "damping must be a finite number in [0, 1]"};
                         }
                     }
+                    if (const SimpleJson* sv = pObj.find("stiffness")) {
+                        if (sv->k != SimpleJson::K::Num || !std::isfinite(sv->n) || sv->n < 0.0 || sv->n > 1.0) {
+                            return {false, "stiffness must be a finite number in [0, 1]"};
+                        }
+                    }
+                    if (const SimpleJson* bv = pObj.find("bendStiffness")) {
+                        if (bv->k != SimpleJson::K::Num || !std::isfinite(bv->n) || bv->n < 0.0 || bv->n > 1.0) {
+                            return {false, "bendStiffness must be a finite number in [0, 1]"};
+                        }
+                    }
+                    if (const SimpleJson* fv = pObj.find("followStiffness")) {
+                        if (fv->k != SimpleJson::K::Num || !std::isfinite(fv->n) || fv->n < 0.0 || fv->n > 1.0) {
+                            return {false, "followStiffness must be a finite number in [0, 1]"};
+                        }
+                    }
                     if (const SimpleJson* dm = pObj.find("defaultMass")) {
                         if (dm->k != SimpleJson::K::Num || !std::isfinite(dm->n) || dm->n < 0.0) {
                             return {false, "defaultMass must be >= 0"};
+                        }
+                    }
+                    if (const SimpleJson* iv = pObj.find("substeps")) {
+                        if (iv->k != SimpleJson::K::Num || !std::isfinite(iv->n) || iv->n < 1.0) {
+                            return {false, "substeps must be a finite number >= 1"};
+                        }
+                    }
+                    if (const SimpleJson* gv = pObj.find("gravity")) {
+                        if (gv->k != SimpleJson::K::Arr || gv->a.size() != 3u) {
+                            return {false, "gravity must be a 3-element numeric array"};
+                        }
+                        for (size_t gi = 0u; gi < 3u; ++gi) {
+                            if (gv->a[gi].k != SimpleJson::K::Num || !std::isfinite(gv->a[gi].n)) {
+                                return {false, "gravity elements must be finite numbers"};
+                            }
                         }
                     }
                 } else if (k == "curvature") {
                     if (const SimpleJson* sv = pObj.find("smooth")) {
                         if (sv->k != SimpleJson::K::Num || !std::isfinite(sv->n) || sv->n < 0.0) {
                             return {false, "smooth must be non-negative"};
+                        }
+                    }
+                    if (const SimpleJson* av = pObj.find("angle")) {
+                        if (av->k != SimpleJson::K::Num || !std::isfinite(av->n) || av->n <= 0.0) {
+                            return {false, "angle must be a positive finite number"};
+                        }
+                    }
+                    if (const SimpleJson* dv = pObj.find("deviation")) {
+                        if (dv->k != SimpleJson::K::Num || !std::isfinite(dv->n) || dv->n < 0.0) {
+                            return {false, "deviation must be non-negative"};
                         }
                     }
                 }
@@ -696,33 +736,39 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 }
                 return s;
             };
-            auto restoreTag = [&scene, k](const TagSnap& s) {
-                const EntityId eid = scene.findByGuid(s.guid);
-                if (!eid.isValid() || !scene.isAlive(eid)) return;
+            auto restoreTag = [k](SceneStore& self, const TagSnap& s) {
+                const EntityId eid = self.findByGuid(s.guid);
+                if (!eid.isValid() || !self.isAlive(eid)) return;
                 if (k == "morph") {
-                    if (s.morph) scene.ensureMorphTag(eid) = *s.morph;
-                    else scene.removeMorphTag(eid);
+                    if (s.morph) self.ensureMorphTag(eid) = *s.morph;
+                    else self.removeMorphTag(eid);
                 } else if (k == "physics") {
-                    if (s.physics) scene.ensurePhysicsTag(eid) = *s.physics;
-                    else scene.removePhysicsTag(eid);
+                    if (s.physics) self.ensurePhysicsTag(eid) = *s.physics;
+                    else self.removePhysicsTag(eid);
                 } else if (k == "curvature") {
-                    scene.removeCurvatureTag(eid);
+                    self.removeCurvatureTag(eid);
                     if (s.curvature) {
-                        for (const auto& ct : *s.curvature) scene.addCurvatureTag(eid, ct);
+                        for (const auto& ct : *s.curvature) self.addCurvatureTag(eid, ct);
                     }
                 }
-                scene.markCadDirty();
+                self.markCadDirty();
             };
 
             std::vector<TagSnap> beforeSnaps;
             beforeSnaps.reserve(ids.size());
             for (EntityId id : ids) beforeSnaps.push_back(captureTag(id));
 
+            bool anyTagChanged = false;
             for (EntityId id : ids) {
                 if (k == "morph") {
+                    const bool existed = (scene.morphTag(id) != nullptr);
+                    const bool prevEn = existed && scene.morphTag(id)->enabled;
+                    if (!existed || prevEn != en) anyTagChanged = true;
                     auto& mt = scene.ensureMorphTag(id);
                     mt.enabled = en;
                 } else if (k == "physics") {
+                    const bool existed = (scene.physicsTag(id) != nullptr);
+                    const SplinePhysicsTag prevCopy = existed ? *scene.physicsTag(id) : SplinePhysicsTag{};
                     auto& pt = scene.ensurePhysicsTag(id);
                     pt.enabled = en;
                     if (hasParams) {
@@ -749,7 +795,17 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                             pt.gravity = Vec3d{gv->a[0].n, gv->a[1].n, gv->a[2].n} * 0.001;
                         }
                     }
+                    if (!existed || pt.enabled != prevCopy.enabled || pt.damping != prevCopy.damping ||
+                        pt.stretchStiff != prevCopy.stretchStiff || pt.bendStiff != prevCopy.bendStiff ||
+                        pt.followStiff != prevCopy.followStiff || pt.vertexMass != prevCopy.vertexMass ||
+                        pt.iterations != prevCopy.iterations || pt.gravity.x != prevCopy.gravity.x ||
+                        pt.gravity.y != prevCopy.gravity.y || pt.gravity.z != prevCopy.gravity.z ||
+                        pt.vertexMasses != prevCopy.vertexMasses) {
+                        anyTagChanged = true;
+                    }
                 } else if (k == "curvature") {
+                    const bool existed = (scene.curvatureTags(id) != nullptr && !scene.curvatureTags(id)->empty());
+                    const CurvatureTag prevCopy = existed ? scene.curvatureTags(id)->front() : CurvatureTag{};
                     auto& ct = scene.ensureCurvatureTag(id);
                     ct.retopology = en;
                     if (hasParams) {
@@ -766,8 +822,16 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                             ct.mode = (toLowerCopy(mv->s) == "gaussian") ? CurvatureMode::Gaussian : CurvatureMode::Bend;
                         }
                     }
-                    scene.markCadDirty();
+                    if (!existed || ct.retopology != prevCopy.retopology || ct.angleDeg != prevCopy.angleDeg ||
+                        ct.smooth != prevCopy.smooth || ct.deviation != prevCopy.deviation || ct.mode != prevCopy.mode) {
+                        anyTagChanged = true;
+                        scene.markCadDirty();
+                    }
                 }
+            }
+
+            if (!anyTagChanged) {
+                return {true, "Updated " + k + " tag", ids[0]};
             }
 
             std::vector<TagSnap> afterSnaps;
@@ -778,11 +842,11 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
             he.label = "Set " + k + " Tag";
             HistoryCustomOp op{};
             op.approxBytes = 512u * ids.size();
-            op.undoFn = [restoreTag, bs = std::move(beforeSnaps)]() {
-                for (const auto& s : bs) restoreTag(s);
+            op.sceneUndoFn = [restoreTag, bs = std::move(beforeSnaps)](SceneStore& self) {
+                for (const auto& s : bs) restoreTag(self, s);
             };
-            op.redoFn = [restoreTag, as = std::move(afterSnaps)]() {
-                for (const auto& s : as) restoreTag(s);
+            op.sceneRedoFn = [restoreTag, as = std::move(afterSnaps)](SceneStore& self) {
+                for (const auto& s : as) restoreTag(self, s);
             };
             he.ops.push_back(std::move(op));
             scene.commitHistory(std::move(he));
@@ -864,7 +928,9 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 u32                           meshIdx = kInvalidU32;
                 std::optional<CanonicalMesh>  mesh;
                 std::optional<SplineNodeData> spline;
-                EntityId                      splineOwner = EntityId::invalid();
+                Guid128                       splineOwnerGuid{};
+                std::vector<AnimationTrack>   ownerAnimTracks;
+                TimelineState                 timeline{};
             };
             auto captureMorphSnap = [&]() -> MorphSnap {
                 MorphSnap s{};
@@ -873,32 +939,68 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 s.meshIdx = scene.meshIndices()[scene.toDense(id)];
                 if (meshes && s.meshIdx < meshes->size()) s.mesh = (*meshes)[s.meshIdx];
                 const EntityId spSrc = scene.resolveSplineSource(id);
-                s.splineOwner = spSrc.isValid() ? spSrc : id;
-                if (const auto* sd = scene.splineData(s.splineOwner)) s.spline = *sd;
+                const EntityId spOwner = spSrc.isValid() ? spSrc : id;
+                if (spOwner.isValid() && scene.isAlive(spOwner)) {
+                    s.splineOwnerGuid = scene.guids()[scene.toDense(spOwner)];
+                    if (const auto* sd = scene.splineData(spOwner)) s.spline = *sd;
+                }
+                for (const auto& tr : scene.animation().tracks()) {
+                    if (tr.targetGuid == s.guid) s.ownerAnimTracks.push_back(tr);
+                }
+                s.timeline = scene.animation().timeline();
                 return s;
             };
-            auto restoreMorphSnap = [&scene, meshes](const MorphSnap& s) {
-                const EntityId eid = scene.findByGuid(s.guid);
-                if (!eid.isValid() || !scene.isAlive(eid)) return;
-                if (s.tag) scene.ensureMorphTag(eid) = *s.tag;
-                else scene.removeMorphTag(eid);
+            auto restoreMorphSnap = [meshes](SceneStore& self, const MorphSnap& s, bool restoreAnimTracks, bool restoreTimeline) {
+                const EntityId eid = self.findByGuid(s.guid);
+                if (!eid.isValid() || !self.isAlive(eid)) return;
+                if (s.tag) self.ensureMorphTag(eid) = *s.tag;
+                else self.removeMorphTag(eid);
                 if (s.mesh && meshes && s.meshIdx < meshes->size()) {
                     (*meshes)[s.meshIdx] = *s.mesh;
-                    scene.setMeshIndex(eid, s.meshIdx, (*meshes)[s.meshIdx].sphere);
+                    self.setMeshIndex(eid, s.meshIdx, (*meshes)[s.meshIdx].sphere);
                 }
-                if (s.spline && s.splineOwner.isValid() && scene.isAlive(s.splineOwner)) {
-                    scene.setSplineData(s.splineOwner, *s.spline, false);
+                if (s.spline && s.splineOwnerGuid.isValid()) {
+                    const EntityId spOwner = self.findByGuid(s.splineOwnerGuid);
+                    if (spOwner.isValid() && self.isAlive(spOwner)) {
+                        self.setSplineData(spOwner, *s.spline, false);
+                    }
                 }
-                scene.markCadDirty();
+                if (restoreAnimTracks) {
+                    auto& trks = self.animation().tracksMut();
+                    std::erase_if(trks, [&](const AnimationTrack& t) { return t.targetGuid == s.guid; });
+                    trks.insert(trks.end(), s.ownerAnimTracks.begin(), s.ownerAnimTracks.end());
+                }
+                if (restoreTimeline) {
+                    self.animation().timeline() = s.timeline;
+                }
+                self.markCadDirty();
             };
             auto commitMorphUndo = [&](const MorphSnap& before, const std::string& label) {
                 MorphSnap after = captureMorphSnap();
+                const bool animChanged = [&]() {
+                    if (before.ownerAnimTracks.size() != after.ownerAnimTracks.size()) return true;
+                    for (size_t i = 0u; i < before.ownerAnimTracks.size(); ++i) {
+                        if (before.ownerAnimTracks[i].propertyPath != after.ownerAnimTracks[i].propertyPath ||
+                            before.ownerAnimTracks[i].channel != after.ownerAnimTracks[i].channel ||
+                            before.ownerAnimTracks[i].keys.size() != after.ownerAnimTracks[i].keys.size()) return true;
+                    }
+                    return false;
+                }();
+                const bool tlChanged = (before.timeline.startFrame != after.timeline.startFrame ||
+                                        before.timeline.endFrame != after.timeline.endFrame ||
+                                        before.timeline.currentFrame != after.timeline.currentFrame ||
+                                        before.timeline.loop != after.timeline.loop);
                 HistoryEntry he{};
                 he.label = label;
                 HistoryCustomOp op{};
-                op.approxBytes = 1024u;
-                op.undoFn = [restoreMorphSnap, b = before]() { restoreMorphSnap(b); };
-                op.redoFn = [restoreMorphSnap, a = std::move(after)]() { restoreMorphSnap(a); };
+                op.approxBytes = 1024u + (before.ownerAnimTracks.size() + after.ownerAnimTracks.size()) * 256u;
+                if (before.meshIdx != kInvalidU32) op.meshLeases.push_back(before.meshIdx);
+                op.sceneUndoFn = [restoreMorphSnap, b = before, animChanged, tlChanged](SceneStore& self) {
+                    restoreMorphSnap(self, b, animChanged, tlChanged);
+                };
+                op.sceneRedoFn = [restoreMorphSnap, a = std::move(after), animChanged, tlChanged](SceneStore& self) {
+                    restoreMorphSnap(self, a, animChanged, tlChanged);
+                };
                 he.ops.push_back(std::move(op));
                 scene.commitHistory(std::move(he));
             };
@@ -1406,8 +1508,13 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 }
 
                 if (idx < mt->poses.size()) {
-                    if (args.contains("min")) mt->poses[idx].minWeight = readDouble(args, "min", mt->poses[idx].minWeight);
-                    if (args.contains("max")) mt->poses[idx].maxWeight = readDouble(args, "max", mt->poses[idx].maxWeight);
+                    const f64 nextMin = args.contains("min") ? readDouble(args, "min", mt->poses[idx].minWeight) : mt->poses[idx].minWeight;
+                    const f64 nextMax = args.contains("max") ? readDouble(args, "max", mt->poses[idx].maxWeight) : mt->poses[idx].maxWeight;
+                    if (!std::isfinite(nextMin) || !std::isfinite(nextMax) || nextMax <= nextMin) {
+                        return {false, "Invalid Morph limits (max must be > min)"};
+                    }
+                    mt->poses[idx].minWeight = nextMin;
+                    mt->poses[idx].maxWeight = nextMax;
                     if (const auto* nc = CommandBus::getArg<bool>(args, "nativeCurves")) mt->poses[idx].nativeCurves = *nc;
                     if (const auto* interpArg = CommandBus::getArg<std::string>(args, "interpolation"); interpArg && !interpArg->empty()) {
                         const std::string s = toLowerCopy(*interpArg);
@@ -1765,17 +1872,24 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
             }
             pt.syncNamedMasses(sd->cage);
             const SplinePhysicsTag afterTag = pt;
+            const bool changed = !beforeTag.has_value() ||
+                                 beforeTag->vertexMass != afterTag.vertexMass ||
+                                 beforeTag->namedMasses != afterTag.namedMasses ||
+                                 beforeTag->vertexMasses != afterTag.vertexMasses;
+            if (!changed) {
+                return {true, "Updated physics masses", id};
+            }
             HistoryCustomOp op{};
             op.approxBytes = 512u;
-            op.undoFn = [&scene, targetGuid, beforeTag]() {
-                if (EntityId eid = scene.findByGuid(targetGuid); eid.isValid()) {
-                    if (beforeTag) scene.ensurePhysicsTag(eid) = *beforeTag;
-                    else scene.removePhysicsTag(eid);
+            op.sceneUndoFn = [targetGuid, beforeTag](SceneStore& self) {
+                if (EntityId eid = self.findByGuid(targetGuid); eid.isValid()) {
+                    if (beforeTag) self.ensurePhysicsTag(eid) = *beforeTag;
+                    else self.removePhysicsTag(eid);
                 }
             };
-            op.redoFn = [&scene, targetGuid, afterTag]() {
-                if (EntityId eid = scene.findByGuid(targetGuid); eid.isValid()) {
-                    scene.ensurePhysicsTag(eid) = afterTag;
+            op.sceneRedoFn = [targetGuid, afterTag](SceneStore& self) {
+                if (EntityId eid = self.findByGuid(targetGuid); eid.isValid()) {
+                    self.ensurePhysicsTag(eid) = afterTag;
                 }
             };
             scene.commitHistory(HistoryEntry{"Set Physics Masses", {std::move(op)}});
