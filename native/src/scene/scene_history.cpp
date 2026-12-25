@@ -18,6 +18,7 @@ void SceneStore::clearHistory() {
     std::vector<HistoryEntry>{}.swap(undoStack_);
     std::vector<HistoryEntry>{}.swap(redoStack_);
     std::vector<HistoryTextureRef>{}.swap(historyTextureRefs_);
+    std::unordered_map<u32, HistoryMeshSlotRefs>{}.swap(historyMeshRefs_);
     historyBytes_ = 0;
     historyTextureBytes_ = 0;
     if (hadEntries) ++historyEvictionRevision_;
@@ -133,6 +134,7 @@ void SceneStore::commitHistory(HistoryEntry&& entry) {
         // A producer may record several inverses per command. Keep even the
         // first over-budget inverse until the dispatcher rolls the command back.
         adjustHistoryTextureLeases(entry, true);
+        adjustHistoryMeshLeases(entry, true);
         historyBytes_ += entry.approxBytes();
         atomic_.entries.push_back(std::move(entry));
         refreshHistoryTextureBytes();
@@ -150,6 +152,7 @@ void SceneStore::commitHistory(HistoryEntry&& entry) {
     // A branch may still need an image referenced by the discarded Redo
     // records. Publish the new lease before releasing the old one.
     adjustHistoryTextureLeases(entry, true);
+    adjustHistoryMeshLeases(entry, true);
     publishHistory(std::move(entry));
 }
 
@@ -158,6 +161,7 @@ void SceneStore::publishHistory(HistoryEntry&& entry) {
     for (const auto& e : redoStack_) {
         historyBytes_ -= std::min(historyBytes_, e.approxBytes());
         adjustHistoryTextureLeases(e, false);
+        adjustHistoryMeshLeases(e, false);
     }
     std::vector<HistoryEntry>{}.swap(redoStack_);
     if (hadRedo) ++historyEvictionRevision_;
@@ -305,6 +309,7 @@ bool SceneStore::rollbackAtomicBatch() {
     for (const auto& entry : atomic_.entries) {
         historyBytes_ -= entry.approxBytes();
         adjustHistoryTextureLeases(entry, false);
+        adjustHistoryMeshLeases(entry, false);
     }
     atomic_ = {};
     refreshHistoryTextureBytes();
@@ -336,9 +341,11 @@ void SceneStore::enforceHistoryBudget(const HistoryEntry* protectedTail) {
             const auto& victim = stack[i];
             historyBytes_ -= std::min(historyBytes_, victim.approxBytes());
             adjustHistoryTextureLeases(victim, false);
+            adjustHistoryMeshLeases(victim, false);
         }
         stack.erase(stack.begin(), stack.begin() + static_cast<ptrdiff_t>(n));
         if (stack.empty()) std::vector<HistoryEntry>{}.swap(stack);
+        if (historyMeshRefs_.empty()) std::unordered_map<u32, HistoryMeshSlotRefs>{}.swap(historyMeshRefs_);
         refreshHistoryTextureBytes();
         ++historyEvictionRevision_;
     };
@@ -364,102 +371,159 @@ void SceneStore::enforceHistoryBudget(const HistoryEntry* protectedTail) {
             const auto& victim = (*stack)[n++];
             historyBytes_ -= std::min(historyBytes_, victim.approxBytes());
             adjustHistoryTextureLeases(victim, false);
+            adjustHistoryMeshLeases(victim, false);
             if (!victim.textureLeases.empty()) refreshHistoryTextureBytes();
         } while (n < maxEvict && historyBytes() > target &&
                  (historyBytes() > kMaxHistoryBytes || n + 1 < maxEvict));
         stack->erase(stack->begin(), stack->begin() + static_cast<ptrdiff_t>(n));
         if (stack->empty()) std::vector<HistoryEntry>{}.swap(*stack);
         else if (historyBytes() > kMaxHistoryBytes) stack->shrink_to_fit();
+        if (historyMeshRefs_.empty()) std::unordered_map<u32, HistoryMeshSlotRefs>{}.swap(historyMeshRefs_);
         refreshHistoryTextureBytes();
         ++historyEvictionRevision_;
+    }
+}
+
+void SceneStore::adjustHistoryMeshEntityRef(u32 mi, Guid128 ownerGuid, bool retain) {
+    if (mi == kInvalidU32) return;
+    if (retain) {
+        auto& s = historyMeshRefs_[mi];
+        ++s.totalEntityRefs;
+        if (s.multiGuids.ptr) {
+            (*s.multiGuids.ptr)[ownerGuid] += 1u;
+        } else if (s.singleCount == 0u) {
+            s.singleGuid = ownerGuid;
+            s.singleCount = 1u;
+        } else if (s.singleGuid == ownerGuid) {
+            ++s.singleCount;
+        } else {
+            s.multiGuids.ptr = std::make_unique<std::unordered_map<Guid128, u32, Guid128Hash>>();
+            s.multiGuids.ptr->emplace(s.singleGuid, s.singleCount);
+            (*s.multiGuids.ptr)[ownerGuid] += 1u;
+            s.singleGuid = Guid128{};
+            s.singleCount = 0u;
+        }
+    } else {
+        auto it = historyMeshRefs_.find(mi);
+        if (it == historyMeshRefs_.end()) return;
+        auto& s = it->second;
+        if (s.totalEntityRefs > 0u) --s.totalEntityRefs;
+        if (s.multiGuids.ptr) {
+            auto git = s.multiGuids.ptr->find(ownerGuid);
+            if (git != s.multiGuids.ptr->end()) {
+                if (git->second > 1u) --git->second;
+                else s.multiGuids.ptr->erase(git);
+            }
+            if (s.multiGuids.ptr->size() == 1u) {
+                const auto only = *s.multiGuids.ptr->begin();
+                s.singleGuid = only.first;
+                s.singleCount = only.second;
+                s.multiGuids.ptr.reset();
+            } else if (s.multiGuids.ptr->empty()) {
+                s.multiGuids.ptr.reset();
+                s.singleGuid = Guid128{};
+                s.singleCount = 0u;
+            }
+        } else if (s.singleGuid == ownerGuid && s.singleCount > 0u) {
+            --s.singleCount;
+            if (s.singleCount == 0u) s.singleGuid = Guid128{};
+        }
+        if (s.totalEntityRefs == 0u && s.customLeaseRefs == 0u) {
+            historyMeshRefs_.erase(it);
+        }
+    }
+}
+
+void SceneStore::adjustHistoryMeshCustomRef(u32 mi, bool retain) {
+    if (mi == kInvalidU32) return;
+    if (retain) {
+        ++historyMeshRefs_[mi].customLeaseRefs;
+    } else {
+        auto it = historyMeshRefs_.find(mi);
+        if (it == historyMeshRefs_.end()) return;
+        if (it->second.customLeaseRefs > 0u) --it->second.customLeaseRefs;
+        if (it->second.totalEntityRefs == 0u && it->second.customLeaseRefs == 0u) {
+            historyMeshRefs_.erase(it);
+        }
+    }
+}
+
+void SceneStore::adjustHistoryMeshLeases(const HistoryEntry& entry, bool retain) {
+    for (const auto& op : entry.ops) {
+        std::visit([&](const auto& item) {
+            using T = std::decay_t<decltype(item)>;
+            if constexpr (std::is_same_v<T, HistoryEntityCreateOp> || std::is_same_v<T, HistoryEntityDeleteOp>) {
+                if (item.snap.meshIndex != kInvalidU32) {
+                    adjustHistoryMeshEntityRef(item.snap.meshIndex, item.snap.guid, retain);
+                }
+            } else if constexpr (std::is_same_v<T, HistoryBatchDeleteOp>) {
+                for (const auto& rec : item.records) {
+                    if (rec.meshIndex != kInvalidU32) {
+                        adjustHistoryMeshEntityRef(rec.meshIndex, rec.guid, retain);
+                    }
+                }
+            } else if constexpr (std::is_same_v<T, HistoryEntityMetaOp>) {
+                if (const auto* mb = std::get_if<MetaBeforeAfter<MetaMeshBinding>>(&item.payload)) {
+                    if (mb->before.meshIndex != kInvalidU32) {
+                        adjustHistoryMeshEntityRef(mb->before.meshIndex, item.entityGuid, retain);
+                    }
+                    if (mb->after.meshIndex != kInvalidU32) {
+                        adjustHistoryMeshEntityRef(mb->after.meshIndex, item.entityGuid, retain);
+                    }
+                }
+            } else if constexpr (std::is_same_v<T, HistoryCustomOp>) {
+                for (u32 mi : item.meshLeases) {
+                    if (mi != kInvalidU32) adjustHistoryMeshCustomRef(mi, retain);
+                }
+            }
+        }, op);
     }
 }
 
 void SceneStore::collectLiveMeshSlots(u32 slotCount, std::vector<u8>& outLiveMask) const {
     outLiveMask.assign(slotCount, 0u);
     if (slotCount == 0u) return;
-    const u32 n = count();
-    for (u32 i = 0; i < n; ++i) {
-        const u32 mi = meshIndices_[i];
-        if (mi < slotCount) outLiveMask[mi] = 1u;
+    const size_t limit = std::min<size_t>(slotCount, liveMeshRefCounts_.size());
+    for (size_t i = 0u; i < limit; ++i) {
+        if (liveMeshRefCounts_[i] > 0u) outLiveMask[i] = 1u;
     }
 }
 
 void SceneStore::collectReferencedMeshSlots(u32 slotCount, std::vector<u8>& outReferencedMask) const {
     collectLiveMeshSlots(slotCount, outReferencedMask);
     if (slotCount == 0u) return;
-    auto markStack = [&](const std::vector<HistoryEntry>& stack) {
-        for (const auto& entry : stack) {
-            for (const auto& op : entry.ops) {
-                std::visit([&](const auto& item) {
-                    using T = std::decay_t<decltype(item)>;
-                    if constexpr (std::is_same_v<T, HistoryEntityCreateOp> || std::is_same_v<T, HistoryEntityDeleteOp>) {
-                        if (item.snap.meshIndex < slotCount) outReferencedMask[item.snap.meshIndex] = 1u;
-                    } else if constexpr (std::is_same_v<T, HistoryBatchDeleteOp>) {
-                        for (const auto& rec : item.records) {
-                            if (rec.meshIndex < slotCount) outReferencedMask[rec.meshIndex] = 1u;
-                        }
-                    } else if constexpr (std::is_same_v<T, HistoryEntityMetaOp>) {
-                        if (const auto* mb = std::get_if<MetaBeforeAfter<MetaMeshBinding>>(&item.payload)) {
-                            if (mb->before.meshIndex < slotCount) outReferencedMask[mb->before.meshIndex] = 1u;
-                            if (mb->after.meshIndex < slotCount)  outReferencedMask[mb->after.meshIndex]  = 1u;
-                        }
-                    } else if constexpr (std::is_same_v<T, HistoryCustomOp>) {
-                        for (u32 mi : item.meshLeases) {
-                            if (mi < slotCount) outReferencedMask[mi] = 1u;
-                        }
-                    }
-                }, op);
-            }
-        }
-    };
-    markStack(undoStack_);
-    markStack(redoStack_);
-    markStack(atomic_.entries);
+    for (const auto& [mi, refs] : historyMeshRefs_) {
+        (void)refs;
+        if (mi < slotCount) outReferencedMask[mi] = 1u;
+    }
+}
+
+bool SceneStore::isMeshSlotReferencedAnywhere(u32 meshIdx) const {
+    return meshIdx != kInvalidU32 &&
+           ((meshIdx < liveMeshRefCounts_.size() && liveMeshRefCounts_[meshIdx] > 0u) ||
+            historyMeshRefs_.contains(meshIdx));
+}
+
+bool SceneStore::isMeshSlotShared(EntityId owner, u32 meshIdx, bool includeCustomLeases) const {
+    if (meshIdx == kInvalidU32) return false;
+    const u32 slot = (owner.isValid() && isAlive(owner)) ? handles_.toDense(owner) : kInvalidU32;
+    const u32 liveCount = (meshIdx < liveMeshRefCounts_.size()) ? liveMeshRefCounts_[meshIdx] : 0u;
+    const bool ownerHolds = (slot != kInvalidU32 && meshIndices_[slot] == meshIdx);
+    if (liveCount > (ownerHolds ? 1u : 0u)) return true;
+    const Guid128 ownerGuid = (slot != kInvalidU32) ? guids_[slot] : Guid128{};
+    return isMeshSlotReferencedInHistory(meshIdx, ownerGuid, includeCustomLeases);
 }
 
 bool SceneStore::isMeshSlotReferencedInHistory(u32 meshIdx, Guid128 ignoreSameEntityGuid, bool includeCustomLeases) const {
     if (meshIdx == kInvalidU32) return false;
-    auto scanStack = [&](const std::vector<HistoryEntry>& stack) -> bool {
-        for (const auto& entry : stack) {
-            for (const auto& op : entry.ops) {
-                bool hit = false;
-                std::visit([&](const auto& item) {
-                    using T = std::decay_t<decltype(item)>;
-                    if constexpr (std::is_same_v<T, HistoryEntityCreateOp> || std::is_same_v<T, HistoryEntityDeleteOp>) {
-                        if (item.snap.meshIndex == meshIdx &&
-                            (!ignoreSameEntityGuid.isValid() || item.snap.guid != ignoreSameEntityGuid)) {
-                            hit = true;
-                        }
-                    } else if constexpr (std::is_same_v<T, HistoryBatchDeleteOp>) {
-                        for (const auto& rec : item.records) {
-                            if (rec.meshIndex == meshIdx &&
-                                (!ignoreSameEntityGuid.isValid() || rec.guid != ignoreSameEntityGuid)) {
-                                hit = true;
-                                break;
-                            }
-                        }
-                    } else if constexpr (std::is_same_v<T, HistoryEntityMetaOp>) {
-                        if (const auto* mb = std::get_if<MetaBeforeAfter<MetaMeshBinding>>(&item.payload)) {
-                            if ((mb->before.meshIndex == meshIdx || mb->after.meshIndex == meshIdx) &&
-                                (!ignoreSameEntityGuid.isValid() || item.entityGuid != ignoreSameEntityGuid)) {
-                                hit = true;
-                            }
-                        }
-                    } else if constexpr (std::is_same_v<T, HistoryCustomOp>) {
-                        if (includeCustomLeases) {
-                            for (u32 mi : item.meshLeases) {
-                                if (mi == meshIdx) { hit = true; break; }
-                            }
-                        }
-                    }
-                }, op);
-                if (hit) return true;
-            }
-        }
-        return false;
-    };
-    return scanStack(undoStack_) || scanStack(redoStack_) || scanStack(atomic_.entries);
+    const auto it = historyMeshRefs_.find(meshIdx);
+    if (it == historyMeshRefs_.end()) return false;
+    const auto& s = it->second;
+    if (includeCustomLeases && s.customLeaseRefs > 0u) return true;
+    if (s.totalEntityRefs == 0u) return false;
+    if (!ignoreSameEntityGuid.isValid()) return true;
+    if (s.multiGuids.ptr) return true;
+    return s.singleGuid != ignoreSameEntityGuid;
 }
 
 u32 SceneStore::reclaimUnreferencedMeshes(std::vector<CanonicalMesh>& meshes, std::vector<u32>* outFreeSlots) const {
@@ -719,6 +783,7 @@ bool SceneStore::applyHistoryOp(HistoryOp& op, bool isUndo, bool unchanged) {
                         if (item.snap.meshIndex == kInvalidU32 && meshIndices_[slot] != kInvalidU32) {
                             item.snap.meshIndex = meshIndices_[slot];
                             item.snap.localSphere = localSpheres_[slot];
+                            adjustHistoryMeshEntityRef(item.snap.meshIndex, item.snap.guid, true);
                         }
                         if (canonicalMeshesMut_ && item.snap.meshIndex < canonicalMeshesMut_->size()) {
                             const auto& cm = (*canonicalMeshesMut_)[item.snap.meshIndex];
@@ -1151,6 +1216,7 @@ bool SceneStore::replayHistory(HistoryEntry& entry, editor::ReplayOrder steps) {
                             if (create->snap.meshIndex == kInvalidU32 && meshIndices_[slot] != kInvalidU32) {
                                 create->snap.meshIndex = meshIndices_[slot];
                                 create->snap.localSphere = localSpheres_[slot];
+                                adjustHistoryMeshEntityRef(create->snap.meshIndex, create->snap.guid, true);
                             }
                             if (canonicalMeshesMut_ && create->snap.meshIndex < canonicalMeshesMut_->size()) {
                                 const auto& cm = (*canonicalMeshesMut_)[create->snap.meshIndex];

@@ -22956,6 +22956,168 @@ static void testAxisTravelBeltStockAndSurfaces(JobSystem& jobs) {
                 const std::string rConv = callU3m(cvBus, cvSc, "scene.convert", "{\"id\":\"" + hB + "\"}");
                 CHECK(rConv.find("\"ok\":true") != std::string::npos,
                       "C-142 scene.convert evaluates dirty CAD generators before baking nested Boolean(Unite)");
+
+                // Batch 2: O(1) live & history mesh-slot ownership index parity & lifecycle coverage.
+                {
+                    SceneStore idxSc;
+                    std::vector<CanonicalMesh> idxMs;
+                    idxSc.setCanonicalMeshesRef(&idxMs);
+                    idxSc.ensureDefaultMaterial();
+                    auto pushBox = [&](const char* nm) -> u32 {
+                        CanonicalMesh cm{};
+                        cm.name = nm;
+                        cm.positions = {{-0.5f,-0.5f,-0.5f},{0.5f,-0.5f,-0.5f},{0.5f,0.5f,-0.5f},{-0.5f,0.5f,-0.5f},
+                                        {-0.5f,-0.5f,0.5f},{0.5f,-0.5f,0.5f},{0.5f,0.5f,0.5f},{-0.5f,0.5f,0.5f}};
+                        cm.indices = {0,2,1,0,3,2,4,5,6,4,6,7,0,1,5,0,5,4,2,3,7,2,7,6,0,4,7,0,7,3,1,2,6,1,6,5};
+                        cm.recomputeBounds();
+                        idxMs.push_back(std::move(cm));
+                        return static_cast<u32>(idxMs.size() - 1u);
+                    };
+                    const u32 m0 = pushBox("M0");
+                    const u32 m1 = pushBox("M1");
+                    const u32 m2 = pushBox("M2");
+                    const u32 m3 = pushBox("M3");
+
+                    // Live sharing + destroyEntity
+                    EntityCreateDesc da{}; da.kind = EntityKind::Mesh; da.name = "A"; da.meshIndex = m0; da.localSphere = idxMs[m0].sphere;
+                    EntityCreateDesc db{}; db.kind = EntityKind::Mesh; db.name = "B"; db.meshIndex = m0; db.localSphere = idxMs[m0].sphere;
+                    const EntityId idxA = idxSc.createEntity(da);
+                    const EntityId idxB = idxSc.createEntity(db);
+                    const Guid128 mgA = idxSc.guids()[idxSc.toDense(idxA)];
+                    const Guid128 mgB = idxSc.guids()[idxSc.toDense(idxB)];
+                    CHECK(idxSc.isMeshSlotShared(idxA, m0) && idxSc.isMeshSlotShared(idxB, m0) && idxSc.isMeshSlotReferencedAnywhere(m0),
+                          "meshRef live sharing marks m0 shared");
+                    idxSc.destroyEntity(idxB);
+                    CHECK(!idxSc.isMeshSlotShared(idxA, m0) && idxSc.isMeshSlotReferencedAnywhere(m0),
+                          "meshRef destroyEntity decrements live count");
+
+                    // destroyEntitiesBatch partial + full clear
+                    EntityCreateDesc dc{}; dc.kind = EntityKind::Mesh; dc.name = "C"; dc.meshIndex = m1; dc.localSphere = idxMs[m1].sphere;
+                    EntityCreateDesc dd{}; dd.kind = EntityKind::Mesh; dd.name = "D"; dd.meshIndex = m1; dd.localSphere = idxMs[m1].sphere;
+                    EntityCreateDesc de{}; de.kind = EntityKind::Mesh; de.name = "E"; de.meshIndex = m2; de.localSphere = idxMs[m2].sphere;
+                    const EntityId eC = idxSc.createEntity(dc);
+                    const EntityId eD = idxSc.createEntity(dd);
+                    const EntityId eE = idxSc.createEntity(de);
+                    const Guid128 gC = idxSc.guids()[idxSc.toDense(eC)];
+                    std::array<EntityId, 2> partialDel{eD, eE};
+                    idxSc.destroyEntitiesBatch(partialDel);
+                    CHECK(!idxSc.isMeshSlotShared(eC, m1) && idxSc.isMeshSlotReferencedAnywhere(m1) && !idxSc.isMeshSlotReferencedAnywhere(m2),
+                          "meshRef destroyEntitiesBatch partial updates counts accurately");
+                    std::array<EntityId, 2> fullDel{idxA, eC};
+                    idxSc.destroyEntitiesBatch(fullDel);
+                    CHECK(!idxSc.isMeshSlotReferencedAnywhere(m0) && !idxSc.isMeshSlotReferencedAnywhere(m1),
+                          "meshRef destroyEntitiesBatch full clear zeroes live counts");
+
+                    // HistoryEntityCreateOp late meshIndex capture on Undo + refreshLastCreateUndoSnapshot
+                    EntityCreateDesc lateD{}; lateD.kind = EntityKind::Mesh; lateD.name = "Late";
+                    const EntityId eLate = idxSc.createEntityWithUndo(lateD, "Create Late");
+                    const Guid128 gLate = idxSc.guids()[idxSc.toDense(eLate)];
+                    CHECK(!idxSc.isMeshSlotReferencedInHistory(m0, Guid128{}, false),
+                          "meshRef late create starts without history mesh ref");
+                    idxSc.setMeshIndex(eLate, m0, idxMs[m0].sphere);
+                    idxSc.refreshLastCreateUndoSnapshot(eLate);
+                    CHECK(idxSc.isMeshSlotReferencedInHistory(m0, Guid128{}, false) &&
+                          !idxSc.isMeshSlotReferencedInHistory(m0, gLate, false),
+                          "meshRef refreshLastCreateUndoSnapshot tracks updated snap meshIndex");
+                    CHECK(idxSc.undo() && idxSc.redo(), "meshRef Undo/Redo refreshed create entity");
+
+                    const EntityId eLate2 = idxSc.createEntityWithUndo(lateD, "Create Late 2");
+                    const Guid128 gLate2 = idxSc.guids()[idxSc.toDense(eLate2)];
+                    idxSc.setMeshIndex(eLate2, m1, idxMs[m1].sphere);
+                    CHECK(!idxSc.isMeshSlotReferencedInHistory(m1, Guid128{}, false),
+                          "meshRef unrefreshed m1 not yet in history");
+                    CHECK(idxSc.undo() && idxSc.isMeshSlotReferencedInHistory(m1, Guid128{}, false) &&
+                          !idxSc.isMeshSlotReferencedInHistory(m1, gLate2, false),
+                          "meshRef Undo captures late meshIndex into historyMeshRefs");
+                    CHECK(idxSc.redo(), "meshRef Redo restores late entity");
+
+                    // multiGuids promotion (1 -> 3 GUIDs) and demotion (3 -> 1 -> 0 GUIDs) + MetaMeshBinding + BatchDelete + CustomOp leases
+                    const Guid128 g1 = idxSc.allocateFreshGuid();
+                    const Guid128 g2 = idxSc.allocateFreshGuid();
+                    const Guid128 g3 = idxSc.allocateFreshGuid();
+                    {
+                        HistoryEntry he1{}; he1.label = "G1";
+                        HistoryEntityMetaOp mOp{}; mOp.entityGuid = g1;
+                        MetaMeshBinding b0{}; b0.meshIndex = m2;
+                        MetaMeshBinding b1{}; b1.meshIndex = m2;
+                        mOp.payload = MetaBeforeAfter<MetaMeshBinding>{b0, b1};
+                        he1.ops.push_back(mOp);
+                        idxSc.commitHistory(std::move(he1));
+                        CHECK(idxSc.isMeshSlotReferencedInHistory(m2, g2, false) &&
+                              !idxSc.isMeshSlotReferencedInHistory(m2, g1, false),
+                              "meshRef singleGuid ignores only owner");
+
+                        HistoryEntry he2{}; he2.label = "G23";
+                        HistoryBatchDeleteOp bd{};
+                        CompactMeshDeleteRecord r2{}; r2.guid = g2; r2.meshIndex = m2;
+                        CompactMeshDeleteRecord r3{}; r3.guid = g3; r3.meshIndex = m2;
+                        bd.records = {r2, r3};
+                        he2.ops.push_back(std::move(bd));
+                        idxSc.commitHistory(std::move(he2));
+                        CHECK(idxSc.isMeshSlotReferencedInHistory(m2, g1, false) &&
+                              idxSc.isMeshSlotReferencedInHistory(m2, g2, false) &&
+                              idxSc.isMeshSlotReferencedInHistory(m2, g3, false),
+                              "meshRef multiGuids promotion tracks 3 distinct owners");
+
+                        // Copy-construction isolation
+                        SceneStore copySc = idxSc;
+                        copySc.clearHistory();
+                        CHECK(!copySc.isMeshSlotReferencedInHistory(m2, Guid128{}, true) &&
+                              idxSc.isMeshSlotReferencedInHistory(m2, g1, false),
+                              "meshRef SceneStore copy isolates multiGuids map");
+                    }
+
+                    // CustomOp meshLeases (includeCustomLeases true vs false) + coalesce + atomic commit/rollback
+                    const auto mark = idxSc.undoMark();
+                    {
+                        HistoryEntry c1{}; c1.label = "Lease1";
+                        HistoryCustomOp cop{}; cop.meshLeases.push_back(m3);
+                        c1.ops.push_back(std::move(cop));
+                        idxSc.commitHistory(std::move(c1));
+
+                        HistoryEntry c2{}; c2.label = "Lease2";
+                        HistoryCustomOp cop2{}; cop2.meshLeases.push_back(m3);
+                        c2.ops.push_back(std::move(cop2));
+                        idxSc.commitHistory(std::move(c2));
+                    }
+                    idxSc.coalesceUndoEntriesSince(mark, "Coalesced Leases");
+                    CHECK(idxSc.isMeshSlotReferencedInHistory(m3, Guid128{}, true) &&
+                          !idxSc.isMeshSlotReferencedInHistory(m3, Guid128{}, false),
+                          "meshRef custom lease respected only when includeCustomLeases=true");
+
+                    CHECK(idxSc.beginAtomicBatch(1u), "meshRef beginAtomicBatch for rollback");
+                    {
+                        HistoryEntry a1{}; a1.label = "AtomRb";
+                        HistoryCustomOp aop{};
+                        aop.meshLeases.push_back(m0);
+                        aop.sceneUndoFn = [](SceneStore&) {};
+                        aop.sceneRedoFn = [](SceneStore&) {};
+                        a1.ops.push_back(std::move(aop));
+                        idxSc.commitHistory(std::move(a1));
+                    }
+                    CHECK(idxSc.rollbackAtomicBatch(), "meshRef rollbackAtomicBatch succeeds");
+                    std::vector<u8> refMask;
+                    idxSc.collectReferencedMeshSlots(static_cast<u32>(idxMs.size()), refMask);
+                    CHECK(refMask[m2] == 1u && refMask[m3] == 1u && idxSc.isMeshSlotReferencedAnywhere(m3),
+                          "meshRef collectReferencedMeshSlots agrees with historyMeshRefs");
+
+                    CHECK(idxSc.beginAtomicBatch(1u), "meshRef beginAtomicBatch for commit");
+                    {
+                        HistoryEntry a2{}; a2.label = "AtomCommit";
+                        HistoryEntityDeleteOp dop{}; dop.snap.guid = gC; dop.snap.meshIndex = m3;
+                        a2.ops.push_back(std::move(dop));
+                        idxSc.commitHistory(std::move(a2));
+                    }
+                    CHECK(idxSc.commitAtomicBatch() && idxSc.isMeshSlotReferencedInHistory(m3, mgA, false),
+                          "meshRef commitAtomicBatch retains entity mesh ref");
+
+                    idxSc.clearHistory();
+                    CHECK(!idxSc.isMeshSlotReferencedInHistory(m0, Guid128{}, true) &&
+                          !idxSc.isMeshSlotReferencedInHistory(m2, Guid128{}, true) &&
+                          !idxSc.isMeshSlotReferencedInHistory(m3, Guid128{}, true),
+                          "meshRef clearHistory releases all history refs");
+                    (void)mgB;
+                }
             }
         }
     }

@@ -1165,6 +1165,7 @@ void SceneStore::restoreCompactMeshBatch(std::span<const CompactMeshDeleteRecord
         worldTransforms_.push_back(rec.local);
         localSpheres_.push_back(rec.localSphere);
         meshIndices_.push_back(rec.meshIndex);
+        adjustLiveMeshRef(rec.meshIndex, +1);
         materialIds_.push_back(rec.materialId);
         colorRgba8_.push_back(rec.colorRgba8);
         roughness8_.push_back(rec.roughness8);
@@ -2633,7 +2634,7 @@ void SceneStore::applyConvertedSnapInPlace(EntityId target, const EntitySnapshot
     const u32 sl = handles_.toDense(target);
     if (sl == kInvalidU32) return;
     kinds_[sl]        = snap.kind;
-    meshIndices_[sl]  = snap.meshIndex;
+    assignMeshIndexSlot(sl, snap.meshIndex);
     localSpheres_[sl] = snap.localSphere;
     flags_[sl]        = static_cast<u8>((snap.flags & ~kEntityHovered) | (flags_[sl] & kEntitySelected));
     extrudeParams_.erase(target.raw);
@@ -2698,7 +2699,7 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
             nextSd.isSurfacePatch = false;
             localSpheres_[gSlot]  = spline_edit::computeCageSphere(nextSd.cage);
             splineData_[genId.raw] = std::move(nextSd);
-            meshIndices_[gSlot]   = kInvalidU32;
+            assignMeshIndexSlot(gSlot, kInvalidU32);
             markDirtySlot(gSlot);
             markCadDirty();
             ++structureRevision_;
@@ -3438,16 +3439,12 @@ bool SceneStore::convertMeshEntityToSplinePatchInPlace(EntityId meshId,
     const EntitySnapshot beforeSnap = snapshotEntity(meshId);
     const CanonicalMesh beforeMesh  = meshes[mi];
     const Guid128 ownerGuid         = guids_[slot];
-    bool miShared = false;
-    for (u32 j = 0u; j < count(); ++j) {
-        if (j != slot && meshIndices_[j] == mi) { miShared = true; break; }
-    }
-    if (!miShared && isMeshSlotReferencedInHistory(mi, ownerGuid)) miShared = true;
+    const bool miShared             = isMeshSlotShared(meshId, mi, true);
     u32 workMi = mi;
     if (miShared) {
         workMi = static_cast<u32>(meshes.size());
         meshes.push_back(meshes[mi]);
-        meshIndices_[slot] = workMi;
+        assignMeshIndexSlot(slot, workMi);
     }
 
     EntityCreateDesc childDesc{};
@@ -3540,11 +3537,7 @@ bool SceneStore::bakeQuadPatchTagToSplinePatchWithUndo(EntityId id,
     const EntitySnapshot beforeSnap = snapshotEntity(id);
     const CanonicalMesh beforeMesh  = meshes[mIdx];
     const Guid128 ownerGuid         = guids_[slot];
-    bool mIdxShared = false;
-    for (u32 j = 0u; j < count(); ++j) {
-        if (j != slot && meshIndices_[j] == mIdx) { mIdxShared = true; break; }
-    }
-    if (!mIdxShared && isMeshSlotReferencedInHistory(mIdx, ownerGuid)) mIdxShared = true;
+    const bool mIdxShared           = isMeshSlotShared(id, mIdx, true);
     u32 undoMi = mIdx;
     if (mIdxShared) {
         undoMi = static_cast<u32>(meshes.size());
