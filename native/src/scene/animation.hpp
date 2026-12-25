@@ -239,6 +239,8 @@ public:
         return entityTrackFingerprint(target, timeline_.currentFrame);
     }
 
+    static u64 trackSnapshotBytes(const std::vector<AnimationTrack>& tracks);
+
 private:
     TimelineState                 timeline_{};
     std::vector<AnimationTrack>   tracks_;

@@ -6376,7 +6376,13 @@ static void testStage38CoreCompleteness(JobSystem& jobs) {
                   "C-69 material.assign COW-isolates sibling sharing meshIndex");
             CHECK(s7.undo() && s7.meshIndices()[s7.toDense(sh1)] == 0u, "C-69 material.assign Undo restores shared meshIndex");
 
-            CHECK(bus7.dispatch("uv.set", {{"id", sh1}}).ok &&
+            std::string c69Tris = "[";
+            for (size_t i = 0; i < (m7[0].indices.size() / 3u) * 3u; ++i) {
+                if (i > 0u) c69Tris += ",";
+                c69Tris += "0.25,0.75";
+            }
+            c69Tris += "]";
+            CHECK(bus7.dispatch("uv.set", {{"id", sh1}, {"triangles", c69Tris}}).ok &&
                   s7.meshIndices()[s7.toDense(sh1)] != 0u && !m7[0].hasAuthoredUv,
                   "C-69 uv.set COW-isolates sibling sharing meshIndex");
             CHECK(s7.undo() && s7.meshIndices()[s7.toDense(sh1)] == 0u, "C-69 uv.set Undo restores shared meshIndex");
@@ -24613,6 +24619,123 @@ static void testAxisTravelBeltStockAndSurfaces(JobSystem& jobs) {
                                               !spline_line_cut::execute(badCage, lco, lcr) &&
                                               !spline_bevel::bevelCage(badCage, bva, bvr),
                                               "C-274/C-275/C-277 outline/lineCut/bevel reject OOB spline cage");
+                                    }
+                                    {
+                                        // Batch 3 (C-263/C-270/C-272/C-278/C-284..287/C-292..295/C-297) regressions
+                                        // C-263: procedural_plants rejects NaN spread and 1e42 heightMm; tag.set clamps substeps=3e9 -> 32
+                                        plants::PlantParams pp = plants::defaultPlantParams(plants::PlantPreset::Oak);
+                                        pp.spread = std::numeric_limits<f64>::quiet_NaN();
+                                        plants::WebPlantResult webOut{};
+                                        const bool plantNanRej = !plants::generateProceduralPlantWeb(pp, false, webOut);
+                                        pp = plants::defaultPlantParams(plants::PlantPreset::Oak);
+                                        pp.heightMm = 1.0e42;
+                                        const bool plantBigRej = !plants::generateProceduralPlantWeb(pp, false, webOut);
+                                        CHECK(plantNanRej && plantBigRej, "C-263 procedural_plants rejects NaN spread and 1e42 heightMm");
+
+                                        // C-270: animation_eval rejects +Inf/NaN tangents cleanly
+                                        anim::AxisKey ak[2]{};
+                                        ak[0].frame = 0.0; ak[0].value = 0.0; ak[0].mode = static_cast<u8>(anim::KeyMode::Soft); ak[0].hasTout = 1u; ak[0].tout = std::numeric_limits<f64>::infinity();
+                                        ak[1].frame = 10.0; ak[1].value = 100.0; ak[1].mode = static_cast<u8>(anim::KeyMode::Soft); ak[1].autoTangent = 1u;
+                                        f64 ctrl8[8]{};
+                                        const bool segOk = anim::segmentControl(ak, 2u, 0u, ctrl8);
+                                        bool ctrlFin = segOk;
+                                        for (f64 v : ctrl8) if (!std::isfinite(v)) ctrlFin = false;
+                                        const f64 segEval = anim::evalCubicSegment(0.0, 0.0, anim::KeyMode::Soft,
+                                            std::numeric_limits<f64>::infinity(), 10.0, 10.0, 100.0, anim::KeyMode::Soft, -3.0, 0.0, 5.0);
+                                        CHECK(ctrlFin && std::isfinite(segEval), "C-270 animation_eval guards +Inf/NaN tangents");
+
+                                        // C-278/C-284/C-285/C-286: OOB index rejection in retopology, uv_tools & canonical_mesh
+                                        CanonicalMesh oobM = primitives::makeCube(10.0f, 10.0f, 10.0f);
+                                        oobM.indices[0] = 0x3FFFFFFFu;
+                                        CanonicalMesh retopoOut{};
+                                        cad::RetopoParams rp{}; rp.targetTriangles = 4u;
+                                        const u32 selF[1] = {0u};
+                                        CHECK(!cad::subdivideMesh(oobM, 1u, false, retopoOut) &&
+                                              !cad::retopologizeSelectedFaces(oobM, selF, rp, retopoOut) &&
+                                              !uv_tools::projectUvBox(oobM, 1.0f) &&
+                                              !uv_tools::projectUvPlanar(oobM, 1u) &&
+                                              !uv_tools::unwrapUvSmart(oobM, {}) &&
+                                              uv_tools::computeUvDiagnostics(oobM).triCount == 0u &&
+                                              buildMeshlets(oobM).meshlets.empty(),
+                                              "C-278/C-284..286 retopo/uv_tools/canonical_mesh reject OOB indices");
+                                        oobM.computeSmoothNormals();
+
+                                        // C-285: projectUvPlanar handles >1e30f coordinates without hardcoded 1e30f clamp
+                                        CanonicalMesh farM = primitives::makeCube(1e29f, 1e29f, 1e29f);
+                                        for (Vec3f& p : farM.positions) p.x += 2e30f;
+                                        const bool farPlanarOk = uv_tools::projectUvPlanar(farM, 1u);
+                                        f32 minU = std::numeric_limits<f32>::infinity(), maxU = -std::numeric_limits<f32>::infinity();
+                                        for (const Vec2f& uv : farM.uvs) { minU = std::min(minU, uv.x); maxU = std::max(maxU, uv.x); }
+                                        CHECK(farPlanarOk && minU >= 0.0f && minU <= 0.05f && maxU >= 0.95f && maxU <= 1.0f,
+                                              "C-285 projectUvPlanar uses +/-inf bounds for >1e30f coordinates");
+
+                                        // C-272: connectMeshes rejects NaN transform and applyLogicalVertexDelta rejects NaN matrix
+                                        CanonicalMesh cm1 = primitives::makeCube(1.0f, 1.0f, 1.0f);
+                                        Mat4d nanMat = Mat4d::identity();
+                                        nanMat.m[12] = std::numeric_limits<f64>::quiet_NaN();
+                                        mesh_edit::ConnectSource cs{&cm1, nanMat, kInvalidU32};
+                                        CanonicalMesh connOut{};
+                                        const auto topo1 = mesh_edit::LogicalMeshTopology::build(cm1);
+                                        const auto beforePos1 = cm1.positions;
+                                        const u32 lv0 = 0u;
+                                        mesh_edit::applyLogicalVertexDelta(cm1, topo1, std::span(&lv0, 1), beforePos1, nanMat);
+                                        CHECK(!mesh_edit::connectMeshes(std::span(&cs, 1), connOut) &&
+                                              std::isfinite(cm1.positions[0].x),
+                                              "C-272 connectMeshes and applyLogicalVertexDelta reject NaN transforms");
+
+                                        // C-295: rayPickAllEntities handles OOB indices and picks 0.4 um micro-triangle
+                                        SceneStore microSc;
+                                        std::vector<CanonicalMesh> microMs;
+                                        CanonicalMesh micro{};
+                                        const f32 s = 4.0e-7f;
+                                        micro.positions = {{-s, -s, 0.0f}, {s, -s, 0.0f}, {-s, s, 0.0f}};
+                                        micro.indices = {0u, 1u, 2u};
+                                        micro.recomputeBounds();
+                                        microMs.push_back(micro);
+                                        EntityCreateDesc md{}; md.name = "Micro"; md.kind = EntityKind::Mesh; md.meshIndex = 0u; md.localSphere = micro.sphere;
+                                        const EntityId mId = microSc.createEntity(md);
+                                        microSc.evaluateHierarchy(jobs);
+                                        const auto mHits = editor::rayPickAllEntities(microSc, microMs, {-static_cast<f64>(s) / 3.0, -static_cast<f64>(s) / 3.0, 1.0e-4}, {0.0, 0.0, -1.0}, 8);
+                                        microMs[0].indices[0] = 999999u;
+                                        const auto oobHits = editor::rayPickAllEntities(microSc, microMs, {0.0, 0.0, 1.0e-4}, {0.0, 0.0, -1.0}, 8);
+                                        CHECK(!mHits.empty() && mHits[0].id == mId && oobHits.empty(),
+                                              "C-295 rayPickAllEntities picks 0.4um triangle and guards OOB indices");
+
+                                        // C-287/C-292/C-293/C-294: setLiveBatch(local) reverse-order overflow, animation.key bounds & budget, uv.set empty reject
+                                        SceneStore b3Sc;
+                                        std::vector<CanonicalMesh> b3Ms;
+                                        b3Sc.setCanonicalMeshesRef(&b3Ms);
+                                        b3Sc.ensureDefaultMaterial();
+                                        editor::CommandBus b3Bus;
+                                        editor::registerCoreSceneCommands(b3Bus, b3Sc, nullptr, &b3Ms);
+                                        b3Ms.push_back(primitives::makeCube(10.0f, 10.0f, 10.0f));
+                                        EntityCreateDesc pd{}; pd.name = "P"; pd.kind = EntityKind::Group;
+                                        const EntityId pId = b3Sc.createEntity(pd);
+                                        EntityCreateDesc cd{}; cd.name = "C"; cd.kind = EntityKind::Mesh; cd.meshIndex = 0u; cd.parent = pId;
+                                        const EntityId cId = b3Sc.createEntity(cd);
+                                        b3Sc.evaluateHierarchy(jobs);
+                                        const std::string pHex = b3Sc.guids()[b3Sc.toDense(pId)].toHex();
+                                        const std::string cHex = b3Sc.guids()[b3Sc.toDense(cId)].toHex();
+                                        const auto revRes = b3Bus.dispatch("transform.setLiveBatch", {
+                                            {"coordinates", std::string("local")},
+                                            {"items", "[{\"id\":\"" + cHex + "\",\"position\":[1e200,0,0]},{\"id\":\"" + pHex + "\",\"scale\":[1e200,1,1]}]"}
+                                        });
+                                        const auto hugeKey = b3Bus.dispatch("animation.key", {
+                                            {"id", cId}, {"path", std::string("position")}, {"frame", i64{1000000000}}, {"value", std::string("[1,0,0]")}
+                                        });
+                                        const auto negKey = b3Bus.dispatch("animation.key", {
+                                            {"id", cId}, {"path", std::string("scale")}, {"frame", i64{0}}, {"value", std::string("[-10,1,1]")}
+                                        });
+                                        const auto emptyUv = b3Bus.dispatch("uv.set", {{"id", cId}, {"remove", false}});
+                                        EntityCreateDesc sd{}; sd.name = "S"; sd.kind = EntityKind::Spline;
+                                        const EntityId spId = b3Sc.createEntity(sd);
+                                        const auto tagSub = b3Bus.dispatch("tag.set", {
+                                            {"ids", std::vector<EntityId>{spId}}, {"kind", std::string("physics")},
+                                            {"enabled", true}, {"params", std::string("{\"substeps\":3000000000}")}
+                                        });
+                                        CHECK(!revRes.ok && !hugeKey.ok && !negKey.ok && !emptyUv.ok &&
+                                              tagSub.ok && b3Sc.physicsTag(spId) && b3Sc.physicsTag(spId)->iterations == 32u,
+                                              "C-263/C-287/C-292/C-294 liveBatch overflow, anim.key bounds/negScale, uv.set empty & substeps clamp");
                                     }
                                 }
                             }

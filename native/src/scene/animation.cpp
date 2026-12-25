@@ -265,13 +265,6 @@ RestoreAuthoring captureUnkeyedAuthoring(SceneStore& scene, Guid128 target,
     return {};
 }
 
-u64 trackSnapshotBytes(const std::vector<AnimationTrack>& tracks) {
-    u64 bytes = sizeof(tracks) + tracks.capacity() * sizeof(AnimationTrack);
-    for (const auto& track : tracks)
-        bytes += track.keys.capacity() * sizeof(Keyframe) + track.propertyPath.capacity();
-    return bytes;
-}
-
 u64 pointTrackSnapshotBytes(const std::vector<PointDeformTrack>& tracks) {
     u64 bytes = sizeof(tracks) + tracks.capacity() * sizeof(PointDeformTrack);
     for (const auto& pt : tracks) {
@@ -301,7 +294,7 @@ void commitTrackHistory(SceneStore& scene, std::string label, std::vector<Animat
     HistoryCustomOp op{};
     // Include key/handle payloads and conservative bounds for the small field
     // captures, so animation history participates in the shared RAM budget.
-    op.approxBytes = trackSnapshotBytes(before) + trackSnapshotBytes(after) + sizeof(op) +
+    op.approxBytes = AnimationSystem::trackSnapshotBytes(before) + AnimationSystem::trackSnapshotBytes(after) + sizeof(op) +
                     (restoreBefore.capacity() + restoreAfter.capacity()) * (sizeof(RestoreAuthoring) + 256u) + 256u;
     if (includePoints) {
         op.approxBytes += pointTrackSnapshotBytes(beforePoints) + pointTrackSnapshotBytes(afterPoints) +
@@ -415,6 +408,13 @@ bool PointDeformTrack::evaluate(f64 frame, std::vector<Vec3f>& outPos) const {
 // =============================================================================
 // AnimationSystem
 // =============================================================================
+
+u64 AnimationSystem::trackSnapshotBytes(const std::vector<AnimationTrack>& tracks) {
+    u64 bytes = sizeof(tracks) + tracks.capacity() * sizeof(AnimationTrack);
+    for (const auto& track : tracks)
+        bytes += track.keys.capacity() * sizeof(Keyframe) + track.propertyPath.capacity();
+    return bytes;
+}
 
 void AnimationSystem::clear() {
     tracks_.clear();

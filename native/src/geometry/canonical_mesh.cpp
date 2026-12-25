@@ -49,10 +49,12 @@ bool detectClosedSolid(const CanonicalMesh& mesh) {
     };
 
     f64 signedVol6 = 0.0;
+    const size_t nv = mesh.positions.size();
     for (size_t t = 0; t < triCount; ++t) {
         const u32 i0 = mesh.indices[t * 3 + 0];
         const u32 i1 = mesh.indices[t * 3 + 1];
         const u32 i2 = mesh.indices[t * 3 + 2];
+        if (i0 >= nv || i1 >= nv || i2 >= nv) return false;
         const u64 k0 = posKey(i0);
         const u64 k1 = posKey(i1);
         const u64 k2 = posKey(i2);
@@ -232,12 +234,18 @@ void CanonicalMesh::recomputeBounds() {
 }
 
 void CanonicalMesh::computeSmoothNormals() {
-    normals.assign(positions.size(), Vec3f{0.0f, 0.0f, 0.0f});
+    const size_t nv = positions.size();
+    if (nv == 0) {
+        normals.clear();
+        return;
+    }
+    normals.assign(nv, Vec3f{0.0f, 0.0f, 0.0f});
     const size_t triCount = indices.size() / 3;
     for (size_t t = 0; t < triCount; ++t) {
         const u32 i0 = indices[t * 3 + 0];
         const u32 i1 = indices[t * 3 + 1];
         const u32 i2 = indices[t * 3 + 2];
+        if (i0 >= nv || i1 >= nv || i2 >= nv) continue;
         const Vec3f e1 = positions[i1] - positions[i0];
         const Vec3f e2 = positions[i2] - positions[i0];
         const Vec3f fn = cross(e1, e2);
@@ -266,6 +274,12 @@ void computeShadingNormalsImpl(CanonicalMesh& mesh,
     if (origVCount == 0 || triCount == 0) {
         normals.assign(origVCount, Vec3f{0.0f, 1.0f, 0.0f});
         return;
+    }
+    for (size_t c = 0; c < triCount * 3; ++c) {
+        if (indices[c] >= origVCount) {
+            normals.assign(origVCount, Vec3f{0.0f, 1.0f, 0.0f});
+            return;
+        }
     }
 
     const size_t cornerCount  = triCount * 3;
@@ -735,6 +749,9 @@ MeshletizedMesh buildMeshlets(const CanonicalMesh& mesh) {
     if (vCount == 0 || iCount < 3) return out;
 
     const size_t triCount = iCount / 3;
+    for (size_t c = 0; c < triCount * 3; ++c) {
+        if (mesh.indices[c] >= vCount) return out;
+    }
     out.localSphere    = mesh.sphere;
     out.totalTriangles   = static_cast<u32>(triCount);
     out.isClosedSolid         = detectClosedSolid(mesh);

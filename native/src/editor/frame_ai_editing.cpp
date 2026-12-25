@@ -1278,6 +1278,20 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                                 std::vector<u32> movedAliases;
                                 if (singleVertMove) movedAliases = topo.logicalToAliases[csel.vertices[0]];
 
+                                if (!mat4dAllFinite(localDelta)) {
+                                    return {false, "Component transform overflowed Float32 range", {}, "INVALID_ARGUMENT"};
+                                }
+                                for (u32 lv : affectedVerts) {
+                                    if (lv >= topo.logicalToAliases.size()) continue;
+                                    for (u32 aliasIdx : topo.logicalToAliases[lv]) {
+                                        if (aliasIdx >= beforePositions.size()) continue;
+                                        const Vec3f bp = beforePositions[aliasIdx];
+                                        const Vec3f nf = localDelta.transformPoint({bp.x, bp.y, bp.z}).toFloat();
+                                        if (!std::isfinite(nf.x) || !std::isfinite(nf.y) || !std::isfinite(nf.z)) {
+                                            return {false, "Component transform overflowed Float32 range", {}, "INVALID_ARGUMENT"};
+                                        }
+                                    }
+                                }
                                 mesh_edit::applyLogicalVertexDelta(working, topo, affectedVerts, beforePositions, localDelta);
                                 for (const Vec3f& wp : working.positions) {
                                     if (!std::isfinite(wp.x) || !std::isfinite(wp.y) || !std::isfinite(wp.z)) {
@@ -1881,7 +1895,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             // compose against the updated parent world frame and never double-translate (C-52 / C-135).
             std::vector<size_t> applyOrder(planned.size());
             for (size_t i = 0; i < planned.size(); ++i) applyOrder[i] = i;
-            if (worldSpace && planned.size() > 1u) {
+            if (planned.size() > 1u) {
                 std::stable_sort(applyOrder.begin(), applyOrder.end(), [&](size_t a, size_t b) {
                     return scene.depths()[scene.toDense(planned[a].id)] < scene.depths()[scene.toDense(planned[b].id)];
                 });
@@ -1923,6 +1937,7 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                     stagedWorld[p.id.raw] = world;
                 }
             }
+            stagedWorld.clear();
             for (const auto& p : planned) {
                 std::vector<EntityId> stack;
                 stack.push_back(p.id);

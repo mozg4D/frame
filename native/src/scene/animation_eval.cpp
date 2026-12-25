@@ -26,6 +26,7 @@ f64 roundInteger(f64 x) {
 }
 
 f64 clampTrackOutput(f64 v, TrackKind kind, f64 minVal, f64 maxVal) {
+    if (std::isnan(v)) return std::isfinite(minVal) ? minVal : 0.0;
     if (kind == TrackKind::Integer) v = roundInteger(v);
     if (v < minVal) v = minVal;
     if (v > maxVal) v = maxVal;
@@ -138,7 +139,8 @@ f64 keySecantSlope(const AxisKey* keys, u32 count, u32 idx) {
     if (a == b) return 0.0;
     const f64 df = keys[b].frame - keys[a].frame;
     if (!(df > 0.0)) return 0.0;
-    return (keys[b].value - keys[a].value) / df;
+    const f64 slope = (keys[b].value - keys[a].value) / df;
+    return std::isfinite(slope) ? slope : 0.0;
 }
 
 bool segmentControl(const AxisKey* keys, u32 count, u32 segIdx, f64 out8[8]) {
@@ -149,6 +151,10 @@ bool segmentControl(const AxisKey* keys, u32 count, u32 segIdx, f64 out8[8]) {
     const f64 fb = b.frame;
     const f64 va = a.value;
     const f64 vb = b.value;
+    if (!std::isfinite(fa) || !std::isfinite(fb) || !std::isfinite(va) || !std::isfinite(vb)) {
+        for (int i = 0; i < 8; ++i) out8[i] = 0.0;
+        return false;
+    }
     const f64 span = fb - fa;
     const bool finiteSpan = std::isfinite(span);
     const f64 thirdSpan = finiteSpan ? (span / 3.0) : (fb / 3.0 - fa / 3.0);
@@ -158,8 +164,8 @@ bool segmentControl(const AxisKey* keys, u32 count, u32 segIdx, f64 out8[8]) {
     const bool autoA = (a.autoTangent != 0u);
     const bool autoB = (b.autoTangent != 0u);
 
-    f64 da = hardA ? 0.0 : (autoA ? thirdSpan : (a.hasTout ? std::max(0.0, a.tout) : thirdSpan));
-    f64 db = hardB ? 0.0 : (autoB ? thirdSpan : (b.hasTin  ? std::max(0.0, b.tin)  : thirdSpan));
+    f64 da = hardA ? 0.0 : (autoA ? thirdSpan : (a.hasTout ? (std::isfinite(a.tout) ? std::max(0.0, a.tout) : 0.0) : thirdSpan));
+    f64 db = hardB ? 0.0 : (autoB ? thirdSpan : (b.hasTin  ? (std::isfinite(b.tin)  ? std::max(0.0, b.tin)  : 0.0) : thirdSpan));
 
     f64 ha = 0.0;
     if (!hardA) {
@@ -177,6 +183,7 @@ bool segmentControl(const AxisKey* keys, u32 count, u32 segIdx, f64 out8[8]) {
             ha = keySecantSlope(keys, count, segIdx) * da;
         }
     }
+    if (!std::isfinite(ha)) ha = 0.0;
 
     f64 hb = 0.0;
     if (!hardB) {
@@ -194,16 +201,19 @@ bool segmentControl(const AxisKey* keys, u32 count, u32 segIdx, f64 out8[8]) {
             hb = -keySecantSlope(keys, count, segIdx + 1u) * db;
         }
     }
+    if (!std::isfinite(hb)) hb = 0.0;
 
     if (finiteSpan && span > 0.0 && (da > span || db > span - da)) {
         const f64 largest = std::max(da, db);
         if (largest > 0.0) {
             const f64 sum = da / largest + db / largest;
             const f64 sc = (span / largest) / sum;
-            da *= sc;
-            db *= sc;
-            ha *= sc;
-            hb *= sc;
+            if (std::isfinite(sc)) {
+                da *= sc;
+                db *= sc;
+                ha *= sc;
+                hb *= sc;
+            }
         }
     } else if (!finiteSpan) {
         const f64 dtHalf = fb * 0.5 - fa * 0.5;
@@ -214,20 +224,22 @@ bool segmentControl(const AxisKey* keys, u32 count, u32 segIdx, f64 out8[8]) {
             if (largest > 0.0) {
                 const f64 sum = daHalf / largest + dbHalf / largest;
                 const f64 sc = (dtHalf / largest) / sum;
-                da *= sc;
-                db *= sc;
-                ha *= sc;
-                hb *= sc;
+                if (std::isfinite(sc)) {
+                    da *= sc;
+                    db *= sc;
+                    ha *= sc;
+                    hb *= sc;
+                }
             }
         }
     }
 
     out8[0] = fa;
     out8[1] = va;
-    out8[2] = fa + da;
-    out8[3] = va + ha;
-    out8[4] = fb - db;
-    out8[5] = vb + hb;
+    out8[2] = std::isfinite(fa + da) ? (fa + da) : fa;
+    out8[3] = std::isfinite(va + ha) ? (va + ha) : va;
+    out8[4] = std::isfinite(fb - db) ? (fb - db) : fb;
+    out8[5] = std::isfinite(vb + hb) ? (vb + hb) : vb;
     out8[6] = fb;
     out8[7] = vb;
     return true;
@@ -285,6 +297,10 @@ f64 evalCubicScalar(f64 y0, f64 y1, f64 y2, f64 y3, f64 u) {
 f64 evalCubicSegment(f64 f0, f64 v0, KeyMode mode0, f64 outDt0, f64 outDv0,
                      f64 f1, f64 v1, KeyMode mode1, f64 inDt1, f64 inDv1,
                      f64 targetF) {
+    if (!std::isfinite(f0) || !std::isfinite(f1) || !std::isfinite(v0) || !std::isfinite(v1) ||
+        !std::isfinite(targetF)) {
+        return std::isfinite(v0) ? v0 : 0.0;
+    }
     const f64 duration = f1 - f0;
     if (!(duration > 0.0)) return v0;
     if (mode0 == KeyMode::Step) return v0;
@@ -294,27 +310,34 @@ f64 evalCubicSegment(f64 f0, f64 v0, KeyMode mode0, f64 outDt0, f64 outDv0,
 
     const f64 scale = std::isfinite(duration) ? 1.0 : 0.5;
     const f64 dt = f1 * scale - f0 * scale;
-    const f64 da = (mode0 == KeyMode::Hard) ? 0.0 : std::max(0.0, outDt0) * scale;
-    const f64 db = (mode1 == KeyMode::Hard) ? 0.0 : std::max(0.0, -inDt1) * scale;
-    f64 ha = (mode0 == KeyMode::Hard) ? 0.0 : outDv0;
-    f64 hb = (mode1 == KeyMode::Hard) ? 0.0 : inDv1;
+    const f64 da = (mode0 == KeyMode::Hard || !std::isfinite(outDt0)) ? 0.0 : std::max(0.0, outDt0) * scale;
+    const f64 db = (mode1 == KeyMode::Hard || !std::isfinite(inDt1))  ? 0.0 : std::max(0.0, -inDt1) * scale;
+    f64 ha = (mode0 == KeyMode::Hard || !std::isfinite(outDv0)) ? 0.0 : outDv0;
+    f64 hb = (mode1 == KeyMode::Hard || !std::isfinite(inDv1))  ? 0.0 : inDv1;
 
     f64 u1 = 0.0, u2 = 1.0;
     if (da > dt || db > dt - da) {
         const f64 largest = std::max(da, db);
-        const f64 sum = da / largest + db / largest;
-        const f64 sc = (dt / largest) / sum;
-        u1 = (da / largest) / sum;
-        u2 = 1.0 - (db / largest) / sum;
-        ha *= sc;
-        hb *= sc;
+        if (largest > 0.0) {
+            const f64 sum = da / largest + db / largest;
+            const f64 sc = (dt / largest) / sum;
+            if (std::isfinite(sc)) {
+                u1 = (da / largest) / sum;
+                u2 = 1.0 - (db / largest) / sum;
+                ha *= sc;
+                hb *= sc;
+            }
+        }
     } else {
         u1 = da / dt;
         u2 = 1.0 - db / dt;
     }
 
     const f64 u = solveBezierTime(0.0, u1, u2, 1.0, segmentFraction(f0, f1, targetF));
-    return evalCubicScalar(v0, v0 + ha, v1 + hb, v1, u);
+    const f64 y1 = std::isfinite(v0 + ha) ? (v0 + ha) : v0;
+    const f64 y2 = std::isfinite(v1 + hb) ? (v1 + hb) : v1;
+    const f64 res = evalCubicScalar(v0, y1, y2, v1, u);
+    return std::isfinite(res) ? res : v0;
 }
 
 f64 evalTrackAxis(const AxisKey* keys,
