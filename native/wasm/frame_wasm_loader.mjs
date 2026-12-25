@@ -3537,6 +3537,40 @@ export async function loadFrameWasm(wasmSource) {
             return new Float64Array(mem.buffer, paOutMatPtr, 16).slice();
         },
 
+        projectPoint(world, point3, isOrtho, eye3, right3, up3, forward3, param, rect4) {
+            ensurePureAnimScratch(0, 0, 0);
+            const f64 = new Float64Array(mem.buffer);
+            let wPtr = 0;
+            if (world) {
+                wPtr = paWorldPtr;
+                const w = paWorldPtr >>> 3;
+                if (world.length === 12) { f64.set(world, w); }
+                else {
+                    f64[w] = world[0]; f64[w + 1] = world[1]; f64[w + 2] = world[2];
+                    f64[w + 3] = world[4]; f64[w + 4] = world[5]; f64[w + 5] = world[6];
+                    f64[w + 6] = world[8]; f64[w + 7] = world[9]; f64[w + 8] = world[10];
+                    f64[w + 9] = world[12]; f64[w + 10] = world[13]; f64[w + 11] = world[14];
+                }
+            }
+            const p = paProjPtr >>> 3;
+            f64[p] = +point3[0]; f64[p + 1] = +point3[1]; f64[p + 2] = +point3[2];
+            f64[p + 3] = isOrtho ? 1 : 0;
+            f64[p + 4] = +eye3[0]; f64[p + 5] = +eye3[1]; f64[p + 6] = +eye3[2];
+            f64[p + 7] = +right3[0]; f64[p + 8] = +right3[1]; f64[p + 9] = +right3[2];
+            f64[p + 10] = +up3[0]; f64[p + 11] = +up3[1]; f64[p + 12] = +up3[2];
+            f64[p + 13] = +forward3[0]; f64[p + 14] = +forward3[1]; f64[p + 15] = +forward3[2];
+            f64[p + 16] = +param;
+            f64[p + 17] = +rect4[0]; f64[p + 18] = +rect4[1]; f64[p + 19] = +rect4[2]; f64[p + 20] = +rect4[3];
+            const ok = ex.frame_wasm_project_point_v1(wPtr, paProjPtr, paCtrlPtr);
+            if (!ok) throw new Error('projectPoint failed');
+            const out = new Float64Array(mem.buffer, paCtrlPtr, 6);
+            return {
+                point: [out[0], out[1], out[2]],
+                screen: out[5] ? [out[3], out[4]] : null,
+                visible: !!out[5]
+            };
+        },
+
         animAutoSlope(fPrev, vPrev, fCur, vCur, fNext, vNext) {
             return ex.frame_wasm_anim_auto_slope(+fPrev, +vPrev, +fCur, +vCur, +fNext, +vNext);
         },
@@ -6479,7 +6513,7 @@ export async function loadFrameWasm(wasmSource) {
         splineCap = cap;
     }
 
-    let paRawPtr = 0, paOutValPtr = 0, paWorldPtr = 0, paPivotPtr = 0, paOutMatPtr = 0, paCtrlPtr = 0;
+    let paRawPtr = 0, paOutValPtr = 0, paWorldPtr = 0, paPivotPtr = 0, paOutMatPtr = 0, paCtrlPtr = 0, paProjPtr = 0;
     let paTextPtr = 0, paKeysPtr = 0, paFramesPtr = 0, paValuesPtr = 0;
     let paTextCap = 0, paKeyCap = 0, paFrameCap = 0;
     function ensurePureAnimScratch(minText, minKeys, minFrames) {
@@ -6487,7 +6521,7 @@ export async function loadFrameWasm(wasmSource) {
         const tCap = ((Math.max(16384, paTextCap * 2, minText) + 7) & ~7);
         const kCap = Math.max(64, paKeyCap * 2, minKeys);
         const fCap = Math.max(256, paFrameCap * 2, minFrames);
-        const total = 456 + tCap + kCap * 64 + fCap * 16 + 16;
+        const total = 632 + tCap + kCap * 64 + fCap * 16 + 16;
         const raw = ex.frame_wasm_alloc(total);
         if (!raw) throw new Error('WASM OOM');
         if (paRawPtr) ex.frame_wasm_free(paRawPtr);
@@ -6497,7 +6531,8 @@ export async function loadFrameWasm(wasmSource) {
         paPivotPtr = paWorldPtr + 128;
         paOutMatPtr = paPivotPtr + 128;
         paCtrlPtr = paOutMatPtr + 128;
-        paTextPtr = paCtrlPtr + 64;
+        paProjPtr = paCtrlPtr + 64;
+        paTextPtr = paProjPtr + 176;
         paKeysPtr = paTextPtr + tCap;
         paFramesPtr = paKeysPtr + kCap * 64;
         paValuesPtr = paFramesPtr + fCap * 8;

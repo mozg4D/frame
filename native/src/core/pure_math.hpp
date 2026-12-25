@@ -29,6 +29,32 @@ Mat4d orientTargetWorldFrame(const Mat4d& world,
                              Vec3d goal,
                              bool isCamera);
 
+struct ProjectedPoint {
+    Vec3d worldMm{};
+    Vec2d screen{};
+    f64   depthMm = 0.0;
+    bool  visible = false;
+};
+
+// Stage 1: exact Float64 mm local->world transform (or pass-through if world12 is null).
+// Stage 2+3: exact Float64 mm camera-relative projection (Perspective or Orthographic).
+// Perspective points with depthMm <= 0 are not visible; orthographic points remain visible
+// unless clipOrthoDepth is requested.
+ProjectedPoint projectPointMm(const f64* world12,
+                              Vec3d pointMm,
+                              bool isOrtho,
+                              Vec3d eyeOrOriginMm,
+                              Vec3d right,
+                              Vec3d up,
+                              Vec3d forward,
+                              f64 tanHalfFovYOrHalfHMm,
+                              f64 viewLeft,
+                              f64 viewTop,
+                              f64 viewW,
+                              f64 viewH,
+                              bool clipOrthoDepth = false,
+                              f64 orthoFarMm = 0.0);
+
 // Canonical AuthorData / FrameFields validation & CAS rules shared by AuthorDataStore and index.html.
 namespace author_rules {
 

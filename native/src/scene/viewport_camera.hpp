@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/math.hpp"
+#include "core/pure_math.hpp"
 #include "core/types.hpp"
 
 #include <array>
@@ -90,7 +91,9 @@ public:
     void setRollRad(f64 rollRad) { if (rollRad != roll_) { roll_ = rollRad; recomputePose(); } }
     f64  rollRad() const { return roll_; }
     void setOrthoCenterAndHalfHeight(Vec3d target, f64 halfHeight);
-    void setFovDeg(f32 deg) { fovYRad_ = std::clamp(deg, 10.0f, 120.0f) * (kPiF / 180.0f); }
+    void setOrthoCenterAndHalfHeightMm(Vec3d targetMm, f64 halfHeightMm);
+    void setFovDeg(f64 deg) { fovYRad_ = std::clamp(deg, 10.0, 120.0) * (kPiD / 180.0); }
+    static bool applyHashOrthoView(std::span<const f64> vals, u32 webViewIdx, ViewportCamera& dst);
     void orbit(f64 deltaYawRad, f64 deltaPitchRad);
     // First-person look-around: rotates view direction while keeping camera eye position fixed (Left+Right drag).
     void lookAround(f64 deltaYawRad, f64 deltaPitchRad);
@@ -146,6 +149,8 @@ public:
 
     Vec3d positionWorld() const { return positionWorld_; }
     Vec3d targetWorld() const { return target_; }
+    Vec3d projectionOriginMm() const;
+    f64   orthoHalfHeightMm() const { return hasOrthoMm_ ? orthoHalfHeightMm_ : orthoHalfHeight_ * 1000.0; }
     void  basisFloat64(Vec3d& outRight, Vec3d& outUp, Vec3d& outForward) const;
     f64   yawRad() const { return yaw_; }
     f64   pitchRad() const { return pitch_; }
@@ -153,7 +158,8 @@ public:
     f64   orthoHalfHeight() const { return orthoHalfHeight_; }
     f32   nearPlane() const { return nearPlane_; }
     f32   farPlane() const { return farPlane_; }
-    f32   fovYRad() const { return fovYRad_; }
+    f32   fovYRad() const { return static_cast<f32>(fovYRad_); }
+    f64   fovYRad64() const { return fovYRad_; }
     f32   lastAspect() const { return lastAspect_; }
 
     Vec3f right() const { return right_; }
@@ -180,6 +186,7 @@ public:
     // (works identically for Perspective & Orthographic in Gizmo, Click-Stacking, Component Pick & DXR!)
     void screenToWorldRay(f32 px, f32 py, u32 viewW, u32 viewH, Vec3d& outOriginWorld, Vec3d& outDirWorld) const;
     bool projectWorldToScreen(Vec3d worldPos, u32 viewW, u32 viewH, Vec2f& outPx, f32* outViewDepth = nullptr, bool clipOrthoDepth = true) const;
+    ProjectedPoint projectWorldMmToScreen(const f64* world12, Vec3d pointMm, u32 viewW, u32 viewH, bool clipOrthoDepth = false) const;
     f64  worldPerPixelAt(Vec3d worldPos, u32 viewH) const;
 
 private:
@@ -196,11 +203,14 @@ private:
     f64   roll_            = 0.0;
     f64   distance_        = 95.0;
     f64   orthoHalfHeight_ = 12.0;
+    Vec3d orthoTargetMm_{0.0, 0.0, 0.0};
+    f64   orthoHalfHeightMm_ = 12000.0;
+    bool  hasOrthoMm_ = false;
     f64   rememberedDepth_ = 95.0;
     Vec3d rememberedSurface_{0.0, 0.0, 0.0};
     bool  hasRememberedSurface_ = false;
 
-    f32 fovYRad_    = 45.0f * (kPiF / 180.0f);
+    f64 fovYRad_    = 45.0 * (kPiD / 180.0);
     f32 nearPlane_  = 0.05f;
     f32 farPlane_   = 10000.0f;
     f32 lastAspect_ = 16.0f / 9.0f;

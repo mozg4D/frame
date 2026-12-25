@@ -242,6 +242,21 @@ def require_orient_links(pc, web, objects, functions, exports, refs):
                 pivotPreserveStandalone=pivot in pc, wasmPivotPreserveStandalone=pivot in web)
 
 
+def require_project_links(pc, web, objects, functions, exports, refs):
+    """Verify shared Float64 mm point projection linkage even when LTO folds helpers."""
+    impl = 'frame::projectPointMm'
+    cam_method = 'frame::ViewportCamera::projectWorldMmToScreen'
+    consumer = 'frame::editor::ai_detail::registerViewAndDiagnostics'
+    abi = 'frame_wasm_project_point_v1'
+    if ({'pure_math.cpp', 'viewport_camera.cpp', 'frame_ai_views.cpp'} - objects
+            or consumer not in pc
+            or abi not in (functions & set(exports) & refs)):
+        raise ValueError('Missing portable point projection link evidence')
+    return dict(desktop=consumer, implementation=impl, wasmExport=abi,
+                projectStandalone=impl in pc, camMethodStandalone=cam_method in pc,
+                wasmProjectStandalone=impl in web)
+
+
 def link_report(registry, sources, desktop, wasm_dir):
     verify_pair(registry, desktop, wasm_dir)
     image = desktop / 'frame_native.exe'
@@ -332,6 +347,7 @@ def link_report(registry, sources, desktop, wasm_dir):
             or not set(parent_symbols) <= pc):
         raise ValueError('Missing parent edit or SceneStore publication evidence')
     orient_links = require_orient_links(pc, web, objects, functions, exports, refs)
+    project_links = require_project_links(pc, web, objects, functions, exports, refs)
     if (parent not in pc or (selection not in pc and not selection_sort)
             or not set(parent_abi) <= functions & set(exports) & refs):
         raise ValueError('Missing parent assignment or selection order link evidence')
@@ -370,6 +386,7 @@ def link_report(registry, sources, desktop, wasm_dir):
                                          selection=selection, selectionStandalone=selection in pc,
                                          selectionSortHelper=selection_sort, wasmExports=parent_abi),
                    cameraOrientation=orient_links,
+                   pointProjection=project_links,
                    selection=dict(desktop=selection, wasmExports=selection_abi,
                                   focusStandalone=focus in pc, exchangeStandalone=exchange in pc),
                    inspection=dict(desktop=inspection, wasmExport=inspect_abi, wasmStandalone=inspection in web),

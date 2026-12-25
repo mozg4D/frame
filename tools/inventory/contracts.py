@@ -355,6 +355,14 @@ def public_rows(scan, sources, registry):
         locate(sources, 'editor/parent_edit.cpp', 'preservePivotTranslation(frozen, local,'),
         'Resolve the new translation from the change of basis during evaluation and Target removal.',
         'U3', 'shared')
+    add('view.project', 'Point projection',
+        locate(sources, 'core/pure_math.cpp', 'ProjectedPoint projectPointMm(') +
+        locate(sources, 'scene/viewport_camera.cpp', 'ProjectedPoint ViewportCamera::projectWorldMmToScreen(', 'return projectPointMm(') +
+        locate(sources, 'editor/frame_ai_views.cpp', 'cam.projectWorldMmToScreen(') +
+        locate(sources, 'native/wasm/wasm_pure_anim_api.cpp', 'frame_wasm_project_point_v1(', 'frame::projectPointMm(') +
+        locate(sources, WEB, 'FrameWasmCore.projectPoint(', 'ex.frame_wasm_project_point_v1('),
+        'Project world or local millimetre points through the active camera in Float64 without metre round-trip or shadowed desktop handlers.',
+        'U3', 'shared')
     add('scene.inspect', 'Evaluated camera horizon',
         locate(sources, 'core/pure_math.cpp', 'Mat4d orientTargetWorldFrame(') +
         locate(sources, 'scene/scene_evaluation.cpp', 'SceneFrame SceneStore::evaluatedFrame(', 'orientTargetWorldFrame(world.millimetres()') +

@@ -6,7 +6,7 @@ import tempfile
 import unittest
 
 from contracts import command_union, differences
-from links import pe_text, require_orient_links, verify_exe_image, verify_wasm_symbols
+from links import pe_text, require_orient_links, require_project_links, verify_exe_image, verify_wasm_symbols
 from report import census, lexical_rows, review_recoveries
 from routes import Scan
 
@@ -183,6 +183,25 @@ class InventoryTests(unittest.TestCase):
         empty_wasm = b'\x00asm\x01\x00\x00\x00'
         with self.assertRaises(ValueError):
             verify_wasm_symbols(empty_wasm, '0:frame_wasm_ok\n', ['frame_wasm_ok'])
+
+    def test_project_link_proof_requires_objects_symbol_and_wasm_export(self):
+        pc = {'frame::editor::ai_detail::registerViewAndDiagnostics'}
+        web = set()
+        objects = {'pure_math.cpp', 'viewport_camera.cpp', 'frame_ai_views.cpp'}
+        functions = {'frame_wasm_project_point_v1'}
+        exports = ['frame_wasm_project_point_v1']
+        refs = {'frame_wasm_project_point_v1'}
+        proof = require_project_links(pc, web, objects, functions, exports, refs)
+        self.assertEqual(proof['desktop'], 'frame::editor::ai_detail::registerViewAndDiagnostics')
+        self.assertEqual(proof['implementation'], 'frame::projectPointMm')
+        self.assertEqual(proof['wasmExport'], 'frame_wasm_project_point_v1')
+        self.assertFalse(proof['projectStandalone'])
+        with self.assertRaises(ValueError):
+            require_project_links(set(), web, objects, functions, exports, refs)
+        with self.assertRaises(ValueError):
+            require_project_links(pc, web, {'pure_math.cpp'}, functions, exports, refs)
+        with self.assertRaises(ValueError):
+            require_project_links(pc, web, objects, set(), exports, refs)
 
 
 if __name__ == '__main__':

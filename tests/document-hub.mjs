@@ -11,7 +11,7 @@ import {once} from 'node:events';
 import {ready} from '../tools/browser.mjs';
 import {H} from './hash-codec-fixture.mjs';
 import {repoRoot,option,decodeNativeEnvelope} from './native-test-harness.mjs';
-import {documentHierarchy,parentAssignment,absolutePosition,objectSelection,groupInspection,groupReplies,groupLifetime,nestedCreation,targetCreation,targetLinks,targetReplies,targetDependencies,targetDeletion,cameraHorizon,targetOrigin,hierarchyReplay,transientPosition,
+import {documentHierarchy,parentAssignment,absolutePosition,objectSelection,groupInspection,groupReplies,groupLifetime,nestedCreation,targetCreation,targetLinks,targetReplies,targetDependencies,targetDeletion,cameraHorizon,targetOrigin,pointProjection,hierarchyReplay,transientPosition,
   hierarchyPrecision,historyReplies,positionRedo,emptySelectionScope,parentTransaction} from './document-hierarchy.mjs';
 import {instrumentShell,documentBrowser} from './ungroup-trace-web.mjs';
 import {documentInput,browserInput,numericPositionRedo,multiRowDrop,branchDrop,liveDropNeighbor} from './document-input.mjs';
@@ -167,9 +167,9 @@ try{
     // Count actual C++ entries and successful CommandService steps. The
     // first counter detects moves outside an Update ticket.
     const counters=async()=>{
-      if(kind==='pwa')return page.evaluate(()=>Array.from({length:62},(_,i)=>window.testGestureCount(i)));
+      if(kind==='pwa')return page.evaluate(()=>Array.from({length:63},(_,i)=>window.testGestureCount(i)));
       const data=await readFile(tracePath,'utf8');
-      return Array.from({length:62},(_,i)=>data.split(String.fromCharCode(48+i)).length-1);
+      return Array.from({length:63},(_,i)=>data.split(String.fromCharCode(48+i)).length-1);
     };
     function parentWrites(label,delta,forward,inverse){
       const observed={forward:delta[25],inverse:delta[26],unowned:delta[27]};
@@ -503,6 +503,14 @@ try{
       const counts=(await counters()).map((n,i)=>n-originStart[i]);
       assert.ok(counts[61]>0,kind+' must keep the pivot fixed during orientation');
       (report.originCalls??={})[kind]=counts[61];
+    }
+    const projectStart=trace?await counters():null;
+    (report.pointProjection??={})[kind]=await pointProjection((trace?'Trace ':'Hub ')+kind,call);
+    if(trace){
+      const counts=(await counters()).map((n,i)=>n-projectStart[i]);
+      assert.ok(counts[62]>=40,kind+' must project points through the shared core');
+      (report.projectCalls??={})[kind]=counts[62];
+      console.log(kind,'Point projections',counts[62]);
     }
     const horizonStart=trace?await counters():null;
     (report.cameraHorizon??={})[kind]=await cameraHorizon((trace?'Trace ':'Hub ')+kind,call);

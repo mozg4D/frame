@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-AKF4yzp5aZRyV1C7X/yhYtnyZOznMuHSM4Rat1GY1uo=">
-<meta name="frame-version" content="2026 25 dec 06:00">
+<meta name="frame-wasm" content="sha256-RnK6EG3RPZy9RyE6MfUYKE5UWRXPozqKsiTiqvWsRmo=">
+<meta name="frame-version" content="2026 25 dec 06:45">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -36163,16 +36163,16 @@ const FrameWasmCore=(()=>{
   let compiled=null,instance=null,ex=null,mem=null,compileMs=0,loadError=null,readyPromise=null;
   let physRawPtr=0,physPtr=0,physCap=0,viewBuf=null,memU8=null,memF64=null,memF32=null,memI32=null,memU32=null,memDV=null;
   let spRawPtr=0,spCpPtr=0,spDensPtr=0,spTPtr=0,spFlagsPtr=0,spCap=0;
-  let paRawPtr=0,paOutValPtr=0,paWorldPtr=0,paPivotPtr=0,paOutMatPtr=0,paCtrlPtr=0,paTextPtr=0,paKeysPtr=0,paFramesPtr=0,paValuesPtr=0,paTextCap=0,paKeyCap=0,paFrameCap=0;
+  let paRawPtr=0,paOutValPtr=0,paWorldPtr=0,paPivotPtr=0,paOutMatPtr=0,paCtrlPtr=0,paProjPtr=0,paTextPtr=0,paKeysPtr=0,paFramesPtr=0,paValuesPtr=0,paTextCap=0,paKeyCap=0,paFrameCap=0;
   function ensurePureAnimScratch(minText,minKeys,minFrames){
     if(paRawPtr&&minText<=paTextCap&&minKeys<=paKeyCap&&minFrames<=paFrameCap){syncMemViews();return;}
     const tCap=((Math.max(16384,paTextCap*2,minText)+7)&~7),kCap=Math.max(64,paKeyCap*2,minKeys),fCap=Math.max(256,paFrameCap*2,minFrames);
-    const total=456+tCap+kCap*64+fCap*16+16;
+    const total=632+tCap+kCap*64+fCap*16+16;
     const raw=ex.frame_wasm_alloc(total);
     if(!raw)throw Error('Frame WASM OOM');
     if(paRawPtr)ex.frame_wasm_free(paRawPtr);
-    paRawPtr=raw;paOutValPtr=(raw+7)&~7;paWorldPtr=paOutValPtr+8;paPivotPtr=paWorldPtr+128;paOutMatPtr=paPivotPtr+128;paCtrlPtr=paOutMatPtr+128;
-    paTextPtr=paCtrlPtr+64;paKeysPtr=paTextPtr+tCap;paFramesPtr=paKeysPtr+kCap*64;paValuesPtr=paFramesPtr+fCap*8;
+    paRawPtr=raw;paOutValPtr=(raw+7)&~7;paWorldPtr=paOutValPtr+8;paPivotPtr=paWorldPtr+128;paOutMatPtr=paPivotPtr+128;paCtrlPtr=paOutMatPtr+128;paProjPtr=paCtrlPtr+64;
+    paTextPtr=paProjPtr+176;paKeysPtr=paTextPtr+tCap;paFramesPtr=paKeysPtr+kCap*64;paValuesPtr=paFramesPtr+fCap*8;
     paTextCap=tCap;paKeyCap=kCap;paFrameCap=fCap;
     syncMemViews();
   }
@@ -39816,6 +39816,34 @@ const FrameWasmCore=(()=>{
       if(!ex.frame_wasm_target_orient(paWorldPtr,pivot16?paPivotPtr:0,goal3?1:0,goal3?+goal3[0]:0,goal3?+goal3[1]:0,goal3?+goal3[2]:0,isCamera?1:0,paOutMatPtr))throw Error('orientTargetWorldFrame failed');
       return new Float64Array(mem.buffer,paOutMatPtr,16).slice();
     },
+    projectPoint(world,point3,isOrtho,eye3,right3,up3,forward3,param,rect4){
+      requireReady();stats.pureAnimOps++;
+      ensurePureAnimScratch(0,0,0);
+      let wPtr=0;
+      if(world){
+        wPtr=paWorldPtr;
+        const w=paWorldPtr>>>3;
+        if(world.length===12){memF64.set(world,w);}
+        else{
+          memF64[w]=world[0];memF64[w+1]=world[1];memF64[w+2]=world[2];
+          memF64[w+3]=world[4];memF64[w+4]=world[5];memF64[w+5]=world[6];
+          memF64[w+6]=world[8];memF64[w+7]=world[9];memF64[w+8]=world[10];
+          memF64[w+9]=world[12];memF64[w+10]=world[13];memF64[w+11]=world[14];
+        }
+      }
+      const p=paProjPtr>>>3;
+      memF64[p]=+point3[0];memF64[p+1]=+point3[1];memF64[p+2]=+point3[2];
+      memF64[p+3]=isOrtho?1:0;
+      memF64[p+4]=+eye3[0];memF64[p+5]=+eye3[1];memF64[p+6]=+eye3[2];
+      memF64[p+7]=+right3[0];memF64[p+8]=+right3[1];memF64[p+9]=+right3[2];
+      memF64[p+10]=+up3[0];memF64[p+11]=+up3[1];memF64[p+12]=+up3[2];
+      memF64[p+13]=+forward3[0];memF64[p+14]=+forward3[1];memF64[p+15]=+forward3[2];
+      memF64[p+16]=+param;
+      memF64[p+17]=+rect4[0];memF64[p+18]=+rect4[1];memF64[p+19]=+rect4[2];memF64[p+20]=+rect4[3];
+      if(!ex.frame_wasm_project_point_v1(wPtr,paProjPtr,paCtrlPtr))throw Error('projectPoint failed');
+      const o=paCtrlPtr>>>3;
+      return {point:[memF64[o],memF64[o+1],memF64[o+2]],screen:memF64[o+5]?[memF64[o+3],memF64[o+4]]:null,visible:!!memF64[o+5]};
+    },
     animAutoSlope(fPrev,vPrev,fCur,vCur,fNext,vNext){
       requireReady();stats.pureAnimOps++;
       return ex.frame_wasm_anim_auto_slope(+fPrev,+vPrev,+fCur,+vCur,+fNext,+vNext);
@@ -43054,6 +43082,10 @@ window.frameEngine=(()=>{
       if(!scene?.center||!newCenter||!newCenter.every(Number.isFinite))return false;
       const oldCenter=scene.center.slice(),delta=[newCenter[0]-oldCenter[0],newCenter[1]-oldCenter[1],newCenter[2]-oldCenter[2]];
       const s=scene.scale,scaled=[delta[0]*s,delta[1]*s,delta[2]*s];
+      const st0=viewIndex===0?captureCamera():viewStates[0];
+      const src=typeof authoredPerspective!=='undefined'?authoredPerspective:null;
+      const keepAuthored=!!(src&&st0&&typeof normalizedPerspective==='function'&&src.scale===s&&src.roll===cameraRoll&&
+        src.center.every((x,k)=>x===oldCenter[k])&&src.state.every((v,k)=>v===st0[k]));
       scene.center=[newCenter[0],newCenter[1],newCenter[2]];
       const activeRot=rotatePoint(scaled);
       orbitOffset=[orbitOffset[0]+activeRot[0],orbitOffset[1]+activeRot[1],orbitOffset[2]+activeRot[2]];
@@ -43064,6 +43096,10 @@ window.frameEngine=(()=>{
         const r=rotatePoint(scaled,v[0],v[1],i);
         v[5]-=scaled[0];v[6]-=scaled[1];v[7]-=scaled[2];
         v[8]+=r[0];v[9]+=r[1];v[10]+=r[2];
+      }
+      if(keepAuthored){
+        viewStates[0]=normalizedPerspective(src.values);
+        if(viewIndex===0)restoreCamera(viewStates[0]);
       }
       floatingOriginRebases++;
       repackFloatingOriginMeshes();
@@ -76927,8 +76963,33 @@ return splinePipelinePromise;
         reqObj({ point: vector, id: str }, 'point'),
         true,
         a => {
-          const p = a.id ? FM.point(objectWorld(resolve(a.id).nativeHash), a.point) : a.point;
-          return { point: p, screen: worldScreen(p) };
+          const world = a.id ? objectWorld(resolve(a.id).nativeHash) : null;
+          const kind = frameViewKind(viewIndex), isOrtho = !!kind;
+          let eyeMm, right, up, forward;
+          if (isOrtho) {
+            const pX = (-panX - orbitOffset[0]) / scene.scale;
+            const pY = (-panY - orbitOffset[1]) / scene.scale;
+            const pZ = (3.2 - orbitOffset[2]) / scene.scale;
+            if (kind === 1) {
+              eyeMm = [scene.center[0] + pX, scene.center[1] + pZ, scene.center[2] + pY];
+              right = [1, 0, 0]; up = [0, 0, 1]; forward = [0, -1, 0];
+            } else if (kind === 2) {
+              eyeMm = [scene.center[0] + pX, scene.center[1] + pY, scene.center[2] + pZ];
+              right = [1, 0, 0]; up = [0, 1, 0]; forward = [0, 0, -1];
+            } else {
+              eyeMm = [scene.center[0] - pZ, scene.center[1] + pY, scene.center[2] + pX];
+              right = [0, 0, 1]; up = [0, 1, 0]; forward = [1, 0, 0];
+            }
+          } else {
+            const cf = cameraFrame(), st = captureCamera(), src = authoredPerspective;
+            eyeMm = (src && src.scale === scene.scale && src.roll === cameraRoll &&
+                src.center.every((x, k) => x === scene.center[k]) && src.state.every((v, k) => v === st[k]))
+              ? src.values.slice(8, 11) : cf.position;
+            right = cf.right; up = cf.up; forward = cf.forward;
+          }
+          const param = isOrtho ? 1 / (zoom * scene.scale) : 1 / cameraFocal();
+          const rect = canvas.getBoundingClientRect();
+          return FrameWasmCore.projectPoint(world, a.point, isOrtho, eyeMm, right, up, forward, param, [rect.left, rect.top, Math.max(rect.width, 1), Math.max(rect.height, 1)]);
         }
       );
       register('view.pick',

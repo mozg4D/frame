@@ -43,9 +43,44 @@ void ViewportCamera::setTargetAndAngles(Vec3d target, f64 yawRad, f64 pitchRad, 
 void ViewportCamera::setOrthoCenterAndHalfHeight(Vec3d target, f64 halfHeight) {
     target_          = target;
     orthoHalfHeight_ = std::clamp(halfHeight, 1e-4, 5e5);
-    distance_        = std::clamp(orthoHalfHeight_ / std::tan(static_cast<f64>(fovYRad_) * 0.5), 1e-4, 1e6);
+    distance_        = std::clamp(orthoHalfHeight_ / std::tan(fovYRad_ * 0.5), 1e-4, 1e6);
     rememberedDepth_ = distance_;
     recomputePose();
+}
+
+void ViewportCamera::setOrthoCenterAndHalfHeightMm(Vec3d targetMm, f64 halfHeightMm) {
+    setOrthoCenterAndHalfHeight(targetMm * 0.001, halfHeightMm * 0.001);
+    orthoTargetMm_     = targetMm;
+    orthoHalfHeightMm_ = std::max(halfHeightMm, 1e-9);
+    hasOrthoMm_        = true;
+}
+
+bool ViewportCamera::applyHashOrthoView(std::span<const f64> vals, u32 webViewIdx, ViewportCamera& dst) {
+    if (vals.size() < 23 || webViewIdx < 1u || webViewIdx > 3u) return false;
+    static constexpr ViewKind kWebIdxToViewKind[4] = {
+        ViewKind::Perspective, ViewKind::Top, ViewKind::Right, ViewKind::Front
+    };
+    dst.setViewKind(kWebIdxToViewKind[webViewIdx]);
+    const size_t j = 12u + 3u * (webViewIdx - 1u);
+    const f64 xMm = vals[j], yMm = vals[j + 1], halfHMm = vals[j + 2];
+    if (!std::isfinite(xMm) || !std::isfinite(yMm) || !std::isfinite(halfHMm) || !(halfHMm > 0.0)) return false;
+    const Vec3d centerMm = (webViewIdx == 1u) ? Vec3d{xMm, 0.0, yMm}
+                         : (webViewIdx == 2u) ? Vec3d{xMm, yMm, 0.0}
+                                              : Vec3d{0.0, yMm, xMm};
+    dst.setOrthoCenterAndHalfHeightMm(centerMm, halfHMm);
+    return true;
+}
+
+Vec3d ViewportCamera::projectionOriginMm() const {
+    if (isOrtho()) {
+        return hasOrthoMm_ ? orthoTargetMm_ : (target_ * 1000.0);
+    }
+    if (perspective_.mmToSceneScale > 0.0) {
+        const auto& v = perspective_.values;
+        const f64 factor = perspective_.mmToSceneScale * 1000.0;
+        return factor == 1.0 ? Vec3d{v[8], v[9], v[10]} : Vec3d{v[8] * factor, v[9] * factor, v[10] * factor};
+    }
+    return positionWorld_ * 1000.0;
 }
 
 void ViewportCamera::orbit(f64 deltaYawRad, f64 deltaPitchRad) {
@@ -446,7 +481,7 @@ bool ViewportCamera::fromHashCameraArray(std::span<const f64> vals,
             Vec3d right{}, up{}, forward{};
             computePerspBasisFloat64(yaw, pitch, 0.0, right, up, forward);
             roll_ = 0.0;
-            setFovDeg(45.0f);
+            setFovDeg(45.0);
             setTargetAndAngles(eye + forward * depth, yaw, pitch, depth);
             if (!isOrtho()) {
                 positionWorld_ = eye;
@@ -470,7 +505,7 @@ bool ViewportCamera::fromHashCameraArray(std::span<const f64> vals,
     const f64 dist = std::max(vals[5] * mmToSceneScale, 1e-4);
     setTargetAndAngles(tgt, vals[3], vals[4], dist);
     if (vals.size() >= 7 && vals[6] > 0.05 && vals[6] < 2.8) {
-        fovYRad_ = static_cast<f32>(vals[6]);
+        fovYRad_ = vals[6];
     }
     if (vals.size() >= 8 && vals[7] > 1e-4) {
         orthoHalfHeight_ = std::clamp(vals[7] * mmToSceneScale, 1e-4, 5e5);
@@ -506,6 +541,7 @@ void ViewportCamera::basisFloat64(Vec3d& outRight, Vec3d& outUp, Vec3d& outForwa
 
 void ViewportCamera::recomputePose() {
     perspective_.mmToSceneScale = 0.0;
+    hasOrthoMm_ = false;
     Vec3d fwdD{}, rightD{}, upD{};
 
     switch (viewKind_) {
@@ -566,7 +602,7 @@ void ViewportCamera::updateMatrices(f32 aspect, Vec3d gpuOrigin) {
         const f32 halfW = halfH * lastAspect_;
         projReverseZ_ = Mat4f::orthoReverseZ(halfW, halfH, nearPlane_, farPlane_);
     } else {
-        projReverseZ_ = Mat4f::perspectiveReverseZInfinite(fovYRad_, lastAspect_, nearPlane_);
+        projReverseZ_ = Mat4f::perspectiveReverseZInfinite(static_cast<f32>(fovYRad_), lastAspect_, nearPlane_);
     }
     viewProjCameraRel_    = Mat4f::mul(projReverseZ_, viewCameraRel_);
     invViewProjCameraRel_ = Mat4f::inverse(viewProjCameraRel_);
@@ -598,7 +634,7 @@ void ViewportCamera::extractFrustumPlanes() {
             const f32 inv = 1.0f / len;
             return {p.x * inv, p.y * inv, p.z * inv, p.w * inv};
         }
-        return {0.0f, 1.0f, 0.0f, 1e9f};
+        return {0.0f, 0.0f, 0.0f, 1.0f};
     };
 
     // Left:   w + x >= 0
@@ -640,10 +676,9 @@ void ViewportCamera::screenToWorldRay(f32 px, f32 py, u32 viewW, u32 viewH, Vec3
 }
 
 bool ViewportCamera::projectWorldToScreen(Vec3d worldPos, u32 viewW, u32 viewH, Vec2f& outPx, f32* outViewDepth, bool clipOrthoDepth) const {
+    Vec3d r{}, u{}, f{};
+    basisFloat64(r, u, f);
     const Vec3d rel = worldPos - positionWorld_;
-    const Vec3d r{right_.x, right_.y, right_.z};
-    const Vec3d u{up_.x, up_.y, up_.z};
-    const Vec3d f{forward_.x, forward_.y, forward_.z};
 
     const f64 vx = dot(rel, r);
     const f64 vy = dot(rel, u);
@@ -668,7 +703,7 @@ bool ViewportCamera::projectWorldToScreen(Vec3d worldPos, u32 viewW, u32 viewH, 
     }
 
     if (vz <= 1e-5) return false;
-    const f64 tanHalfY = std::tan(static_cast<f64>(fovYRad_) * 0.5);
+    const f64 tanHalfY = std::tan(fovYRad_ * 0.5);
     const f64 ndcX = vx / (vz * tanHalfY * aspect);
     const f64 ndcY = vy / (vz * tanHalfY);
     outPx = {
@@ -676,6 +711,16 @@ bool ViewportCamera::projectWorldToScreen(Vec3d worldPos, u32 viewW, u32 viewH, 
         static_cast<f32>((0.5 - ndcY * 0.5) * h)
     };
     return true;
+}
+
+ProjectedPoint ViewportCamera::projectWorldMmToScreen(const f64* world12, Vec3d pointMm, u32 viewW, u32 viewH, bool clipOrthoDepth) const {
+    Vec3d r{}, u{}, f{};
+    basisFloat64(r, u, f);
+    const f64 w = static_cast<f64>(std::max(viewW, 1u));
+    const f64 h = static_cast<f64>(std::max(viewH, 1u));
+    const f64 param = isOrtho() ? orthoHalfHeightMm() : std::tan(fovYRad_ * 0.5);
+    return projectPointMm(world12, pointMm, isOrtho(), projectionOriginMm(), r, u, f, param,
+                          0.0, 0.0, w, h, clipOrthoDepth, static_cast<f64>(farPlane_) * 1000.0);
 }
 
 f64 ViewportCamera::worldPerPixelAt(Vec3d worldPos, u32 viewH) const {

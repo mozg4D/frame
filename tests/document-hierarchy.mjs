@@ -448,6 +448,137 @@ export async function targetOrigin(host,call){
   return checks;
 }
 
+// Project world and local millimetre points without metre round-trip across
+// all four views, single and quad layouts, eye boundaries and 2^50 mm offsets.
+export async function pointProjection(host,call){
+  let checks=0;
+  const make=async(name,type='group',parent)=>(await call('scene.create',{name,type,...parent&&{parent}})).hash;
+  const at=(x,y,z)=>[1,0,0,0,0,1,0,0,0,0,1,0,x,y,z,1];
+  const place=(id,matrix)=>call('transform.setLiveBatch',{coordinates:'world',items:[{id,matrix}]});
+  const points=[[36,12.3456,-3.91],[2**54-2,.25,-.125],[.000000125,-.000000375,.00000625],[0,0,0],[-2,0,0]];
+  await call('scene.new');
+  await call('view.set',{index:0,single:true});
+  const root=await make('Root'),object=await make('Child','group',root),other=await make('Other');
+  const checkExact=async(label,id)=>{
+    const info=await call('scene.inspect');
+    const m=id?info.objects.find(o=>o.hash===id).worldMatrix:at(0,0,0);
+    for(const point of points){
+      const expected=[0,1,2].map(i=>point[0]*m[i]+point[1]*m[i+4]+point[2]*m[i+8]+m[i+12]);
+      const res=await call('view.project',{...id&&{id},point});
+      assert.deepEqual(res.point,expected,host+' '+label+' exact mm '+JSON.stringify(point));
+      checks++;
+    }
+  };
+  await checkExact('direct');
+  await checkExact('identity',object);
+  // Selection independence: selecting an unrelated object never alters projection.
+  await call('scene.select',{ids:[other]});
+  await checkExact('selection-independent',object);
+  await place(root,at(2**54,42.25,35.125));
+  await checkExact('distant-parent',object);
+  await place(root,[0,1,0,0,-1,.25,0,0,0,0,1,0,30,13,36,1]);
+  await checkExact('sheared-parent',object);
+  // Evaluated camera child keeps exact mm projection after horizon leveling.
+  const camEnt=await make('Cam','render'),marker=await make('Marker','group',camEnt);
+  const roll=.45,cr=Math.cos(roll),sr=Math.sin(roll);
+  await place(camEnt,[1,0,0,0,0,cr,sr,0,0,-sr,cr,0,100,200,300,1]);
+  await call('scene.update',{id:camEnt,enabled:false});
+  await checkExact('camera-child',marker);
+
+  // Exact screen NDC across Persp + 3 Ortho views, single and quad layouts,
+  // front/behind-eye boundaries, ortho deep depths and 2^50 mm floating origin.
+  const emptyPersp=[-Math.PI/4,Math.PI/6,.4,0,-34.64101615137755,-259.8076211353316,
+    0,155.88457268119896,441.18477472195775,400.22586011784745,-441.1847747219578,987.2689603142601];
+  const cam27=[...emptyPersp,120.5,-80.25,400,-50,75.5,300,200,-30,250,0,1,2,4,4,4];
+  const tanHalf=Math.tan(Math.PI/8);
+  const a=emptyPersp[0],b=emptyPersp[1],ca=Math.cos(a),sa=Math.sin(a),cb=Math.cos(b),sb=Math.sin(b);
+  const R=[ca,0,-sa],U=[sb*sa,cb,sb*ca],F=[cb*sa,-sb,cb*ca],eye=emptyPersp.slice(8,11);
+  const add=(p,v,s=1)=>p.map((x,i)=>x+v[i]*s);
+
+  await call('view.set',{camera:cam27});
+  let singlePerspHalfH=0;
+  for(const single of [true,false]){
+    await call('view.set',{index:0,single});
+    const c=await call('view.project',{point:add(eye,F,500)});
+    const top=await call('view.project',{point:add(add(eye,F,500),U,500*tanHalf)});
+    const test=await call('view.project',{point:add(add(add(eye,F,500),R,120),U,-80)});
+    assert.ok(c.visible&&top.visible&&test.visible&&c.screen&&top.screen&&test.screen,host+' persp visible single='+single);
+    const halfH=c.screen[1]-top.screen[1];
+    assert.ok(halfH>50,host+' positive halfH');
+    if(single)singlePerspHalfH=halfH;
+    else assert.ok(halfH<singlePerspHalfH*.7,host+' quad pane shrinks height');
+    const ndcX=(test.screen[0]-c.screen[0])/halfH,ndcY=(c.screen[1]-test.screen[1])/halfH;
+    assert.ok(Math.abs(ndcX-120/(500*tanHalf))<1e-9,host+' persp ndcX single='+single);
+    assert.ok(Math.abs(ndcY-(-80)/(500*tanHalf))<1e-9,host+' persp ndcY single='+single);
+    checks++;
+  }
+  await call('view.set',{index:0,single:true});
+  // Perspective eye boundaries: 0.005 mm in front is visible; 0 mm and -10 mm behind are not visible.
+  const tinyFront=await call('view.project',{point:add(add(eye,F,.005),R,.001)});
+  assert.ok(tinyFront.visible&&tinyFront.screen?.every(Number.isFinite),host+' 0.005mm front visible');
+  for(const d of [0,-10,-500]){
+    const behind=await call('view.project',{point:add(add(eye,F,d),R,10)});
+    assert.equal(behind.visible,false,host+' behind eye visible=false d='+d);
+    assert.equal(behind.screen,null,host+' behind eye screen=null d='+d);
+    checks++;
+  }
+  // All 3 Orthographic views (Top=1, Right=2, Front=3) + deep ±3001 km depth no-clip!
+  const orthoSpec=[
+    [1,[120.5,0,-80.25],400,[1,0,0],[0,0,1],[0,-1,0]],
+    [2,[-50,75.5,0],300,[1,0,0],[0,1,0],[0,0,-1]],
+    [3,[0,-30,200],250,[0,0,1],[0,1,0],[1,0,0]],
+  ];
+  for(const [idx,center,halfH,oR,oU,oF] of orthoSpec){
+    await call('view.set',{index:idx,single:true});
+    const c=await call('view.project',{point:center});
+    const top=await call('view.project',{point:add(center,oU,halfH)});
+    const off=await call('view.project',{point:add(add(add(center,oR,halfH*.4),oU,-halfH*.25),oF,-1001e6)});
+    const deep=await call('view.project',{point:add(center,oF,3001e6)});
+    assert.ok(c.visible&&top.visible&&off.visible&&deep.visible,host+' ortho visible idx='+idx);
+    const pxH=c.screen[1]-top.screen[1];
+    assert.ok(pxH>50,host+' ortho pxH');
+    assert.ok(Math.abs((off.screen[0]-c.screen[0])/pxH-.4)<1e-9,host+' ortho ndcX idx='+idx);
+    assert.ok(Math.abs((c.screen[1]-off.screen[1])/pxH-(-.25))<1e-9,host+' ortho ndcY idx='+idx);
+    assert.ok(Math.hypot(deep.screen[0]-c.screen[0],deep.screen[1]-c.screen[1])<1e-9,host+' ortho deep no-clip idx='+idx);
+    checks++;
+  }
+  // Floating-origin 2^50 mm perspective camera projection stays sub-1e-9 NDC!
+  const X0=2**50,farPersp=emptyPersp.slice();
+  farPersp[5]+=X0;farPersp[8]+=X0;
+  await call('view.set',{camera:[...farPersp,0,0,500,0,0,500,0,0,500,0,1,2,4,4,4]});
+  const farEye=farPersp.slice(8,11);
+  const dot3=(u,v)=>u[0]*v[0]+u[1]*v[1]+u[2]*v[2];
+  const exactNorm=pt=>{
+    const rel=[pt[0]-farEye[0],pt[1]-farEye[1],pt[2]-farEye[2]];
+    const vz=dot3(rel,F);
+    return [dot3(rel,R)/(vz*tanHalf),dot3(rel,U)/(vz*tanHalf)];
+  };
+  const pA=[X0+50,25,-30],pB=[X0+50,125,-30],pC=[X0+50,25,70];
+  const [fA,fB,fC]=await Promise.all([pA,pB,pC].map(point=>call('view.project',{point})));
+  assert.ok(fA.visible&&fB.visible&&fC.visible&&fA.screen&&fB.screen&&fC.screen,host+' 2^50 visible');
+  const [eA,eB,eC]=[pA,pB,pC].map(exactNorm);
+  const fHalfH=(fA.screen[1]-fB.screen[1])/(eB[1]-eA[1]);
+  assert.ok(fHalfH>50,host+' 2^50 positive halfH');
+  assert.ok(Math.abs((fC.screen[0]-fA.screen[0])/fHalfH-(eC[0]-eA[0]))<1e-9,host+' 2^50 ndcX');
+  assert.ok(Math.abs((fA.screen[1]-fC.screen[1])/fHalfH-(eC[1]-eA[1]))<1e-9,host+' 2^50 ndcY');
+  checks++;
+
+  // Negative cases & zero history side effects.
+  await call('edit.history',{action:'clear'});
+  const histBefore=await call('edit.history',{action:'status'});
+  await assert.rejects(()=>call('view.project',{id:'0'.repeat(32),point:[1,2,3]}));
+  await assert.rejects(()=>call('view.project',{point:[1,2]}));
+  const histAfter=await call('edit.history',{action:'status'});
+  assert.deepEqual([histAfter.undoDepth,histAfter.redoDepth],[histBefore.undoDepth,histBefore.redoDepth],host+' view.project zero history side effects');
+  checks++;
+
+  // Restore clean startup perspective for subsequent checks.
+  await call('scene.new');
+  assert.equal(checks,40);
+  console.log('PASS',host,checks,'exact mm point projections, 4 views, quad, eye bounds, 2^50 mm and negative checks');
+  return checks;
+}
+
 // The camera's authored roll survives every evaluation. Check the live
 // axes through both scene data and independent point projections.
 export async function cameraHorizon(host,call){

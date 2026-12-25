@@ -520,6 +520,81 @@ Mat4d orientTargetWorldFrame(const Mat4d& world,
     return constrainedW;
 }
 
+ProjectedPoint projectPointMm(const f64* world12,
+                              Vec3d pointMm,
+                              bool isOrtho,
+                              Vec3d eyeOrOriginMm,
+                              Vec3d right,
+                              Vec3d up,
+                              Vec3d forward,
+                              f64 tanHalfFovYOrHalfHMm,
+                              f64 viewLeft,
+                              f64 viewTop,
+                              f64 viewW,
+                              f64 viewH,
+                              bool clipOrthoDepth,
+                              f64 orthoFarMm) {
+    ProjectedPoint out{};
+    const auto finite3 = [](Vec3d v) {
+        return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+    };
+    if (!finite3(pointMm)) return out;
+    if (world12) {
+        for (int i = 0; i < 12; ++i) {
+            if (!std::isfinite(world12[i])) return out;
+        }
+        out.worldMm = {
+            world12[0] * pointMm.x + world12[3] * pointMm.y + world12[6] * pointMm.z + world12[9],
+            world12[1] * pointMm.x + world12[4] * pointMm.y + world12[7] * pointMm.z + world12[10],
+            world12[2] * pointMm.x + world12[5] * pointMm.y + world12[8] * pointMm.z + world12[11],
+        };
+    } else {
+        out.worldMm = pointMm;
+    }
+    if (!finite3(out.worldMm) || !finite3(eyeOrOriginMm) ||
+        !finite3(right) || !finite3(up) || !finite3(forward) ||
+        !std::isfinite(tanHalfFovYOrHalfHMm) || !(tanHalfFovYOrHalfHMm > 0.0) ||
+        !std::isfinite(viewLeft) || !std::isfinite(viewTop) ||
+        !std::isfinite(viewW) || !std::isfinite(viewH) || !(viewW > 0.0) || !(viewH > 0.0)) {
+        return out;
+    }
+
+    const Vec3d rel = out.worldMm - eyeOrOriginMm;
+    const f64 vx = dot(rel, right);
+    const f64 vy = dot(rel, up);
+    const f64 vz = dot(rel, forward);
+    out.depthMm = vz;
+    if (!std::isfinite(vx) || !std::isfinite(vy) || !std::isfinite(vz)) return out;
+
+    const f64 w = std::max(viewW, 1.0);
+    const f64 h = std::max(viewH, 1.0);
+    const f64 aspect = w / h;
+    f64 ndcX = 0.0;
+    f64 ndcY = 0.0;
+    if (isOrtho) {
+        if (clipOrthoDepth && (vz < 0.0 || vz > orthoFarMm)) return out;
+        const f64 halfH = std::max(tanHalfFovYOrHalfHMm, 1e-9);
+        const f64 halfW = halfH * aspect;
+        ndcX = vx / halfW;
+        ndcY = vy / halfH;
+    } else {
+        const f64 relMag = std::max({std::abs(rel.x), std::abs(rel.y), std::abs(rel.z), 1.0});
+        const f64 eyeEps = std::max(1e-9, 64.0 * std::numeric_limits<f64>::epsilon() * relMag);
+        if (!(vz > eyeEps)) return out;
+        const f64 denom = vz * tanHalfFovYOrHalfHMm;
+        if (!(denom > 0.0) || !std::isfinite(denom)) return out;
+        ndcX = vx / (denom * aspect);
+        ndcY = vy / denom;
+    }
+    const f64 sx = viewLeft + (ndcX * 0.5 + 0.5) * w;
+    const f64 sy = viewTop + (0.5 - ndcY * 0.5) * h;
+    if (std::isfinite(sx) && std::isfinite(sy)) {
+        out.screen = {sx, sy};
+        out.visible = true;
+    }
+    return out;
+}
+
 namespace author_rules {
 
 bool isForbiddenPropertyKey(std::string_view key) {

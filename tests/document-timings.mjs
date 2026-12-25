@@ -17,10 +17,11 @@ const target=process.argv.includes('--target');
 const link=process.argv.includes('--link');
 const aim=process.argv.includes('--aim');
 const origin=process.argv.includes('--origin');
+const project=process.argv.includes('--project');
 const horizon=process.argv.includes('--horizon');
 const freeze=process.argv.includes('--freeze');
 const hash=process.argv.includes('--hash');
-const modes=[nested,branches,history,precision,parent,replies,creation,target,link,aim,origin,horizon,freeze,hash].filter(Boolean);
+const modes=[nested,branches,history,precision,parent,replies,creation,target,link,aim,origin,project,horizon,freeze,hash].filter(Boolean);
 assert.ok(modes.length<=1,'Choose one fixture per measurement');
 const warmup=modes.length?5:2,samples=modes.length?40:10;
 const ms=x=>Number(x.toFixed(4));
@@ -378,6 +379,43 @@ async function prepareOrigin(call,build) {
   };
 }
 
+// Project direct world, distant parent and sheared local points without metre round-trip.
+async function prepareProject(call,build) {
+  await call('scene.new');
+  const make=async(name,parent)=>(await call('scene.create',{type:'group',name,...parent&&{parent}})).hash;
+  const farRoot=await make('FarRoot'),farChild=await make('FarChild',farRoot);
+  const shearRoot=await make('ShearRoot'),shearChild=await make('ShearChild',shearRoot);
+  for(let i=0;i<31;i++)await make('Unrelated '+i);
+  await call('transform.setLiveBatch',{coordinates:'world',items:[
+    {id:farRoot,matrix:[1,0,0,0,0,1,0,0,0,0,1,0,2**54,42.25,35.125,1]},
+    {id:shearRoot,matrix:[0,1,0,0,-1,.25,0,0,0,0,1,0,30,13,36,1]},
+  ]});
+  const info=await call('scene.inspect');
+  const camera=digest(JSON.stringify(info.view.camera));
+  const farW=info.objects.find(o=>o.hash===farChild).worldMatrix;
+  const shearW=info.objects.find(o=>o.hash===shearChild).worldMatrix;
+  const apply=(m,p)=>[0,1,2].map(i=>p[0]*m[i]+p[1]*m[i+4]+p[2]*m[i+8]+m[i+12]);
+  const ptWorld=[36,12.3456,-3.91],ptFar=[-2,.25,-.125],ptShear=[36,12.3456,-3.91];
+  const expFar=apply(farW,ptFar),expShear=apply(shearW,ptShear);
+  return async()=>{
+    const durations={},sizes={};
+    let exact=0;
+    async function step(key,args,expected){
+      const start=performance.now();
+      const reply=await call('view.project',args);
+      durations[key]=ms(performance.now()-start);
+      sizes[key]={request:bytes(['view.project',args]),reply:bytes(reply)};
+      const ok=reply.point.every((x,i)=>x===expected[i]);
+      if(build.label==='current')assert.ok(ok,key+' exact mm point');
+      exact+=Number(ok);
+    }
+    await step('project',{point:ptWorld},ptWorld);
+    await step('distant',{id:farChild,point:ptFar},expFar);
+    await step('sheared',{id:shearChild,point:ptShear},expShear);
+    return {durations,sizes,fixture:{camera,rows:35,exact}};
+  };
+}
+
 // Disable a Target on a rolled camera while preserving its authored basis.
 async function prepareHorizon(call,build) {
   await call('scene.new');
@@ -597,6 +635,7 @@ async function measure(build,backend,counters) {
     assert.equal((await host.call('diagnostics.frame')).coreSourceId,build.coreSourceId);
     const run=hash?()=>replayHash(host.call,build.label==='current'):
       origin?await prepareOrigin(host.call,build):
+      project?await prepareProject(host.call,build):
       horizon?await prepareHorizon(host.call,build):
       freeze?await prepareFreeze(host.call,build):
       aim?await prepareAim(host.call,build):
@@ -631,7 +670,7 @@ async function measure(build,backend,counters) {
     assert.ok(Number.isSafeInteger(cpuCycles) && cpuCycles>0);
     const block={cpuCycles,cpuMs:ms(after.cpuMs-before.cpuMs),gpuEngineMs:ms(after.gpuEngineMs-before.gpuEngineMs),before,after};
     const summary=Object.fromEntries(Object.entries(raw).map(([name,r])=>[name,stats(r)]));
-    const metric=hash?'scene.export':origin?'origin':horizon?'horizon':freeze?'freeze':aim?'aim':link?'link':creation||target?'create':parent?'assign':history?'redo':nested||branches?'inspect.nested':'scene.group';
+    const metric=hash?'scene.export':origin?'origin':project?'project':horizon?'horizon':freeze?'freeze':aim?'aim':link?'link':creation||target?'create':parent?'assign':history?'redo':nested||branches?'inspect.nested':'scene.group';
     console.log(build.label,backend,metric,'median',summary[metric].median,'ms');
     return {build:build.label,backend,adapter:host.adapter,launchMs:ms(host.startup),fixture,coldMs,raw,summary,sizes,block};
   }finally{await host.close();}
@@ -659,7 +698,7 @@ await withBuilds(async builds=>{
       }
     }
     const report={machine,source,warmup,samples,builds:builds.map(({dir,...b})=>b),runs,review};
-    const name=hash?'hash':origin?'origin':horizon?'horizon':freeze?'freeze':aim?'aim':link?'link':target?'target':creation?'creation':replies?'replies':parent?'parent':precision?'precision':history?'history':branches?'target-inspect':nested?'nested':'timings';
+    const name=hash?'hash':origin?'origin':project?'project':horizon?'horizon':freeze?'freeze':aim?'aim':link?'link':target?'target':creation?'creation':replies?'replies':parent?'parent':precision?'precision':history?'history':branches?'target-inspect':nested?'nested':'timings';
     writeFileSync(join(output,'document-'+name+'.json'),JSON.stringify(report,null,2)+'\n');
     console.log('PASS',name,'timing signals for review',review.length);
   }finally{counters.close();}

@@ -61,32 +61,49 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
         });
 
     bus.registerCommand(
-        {"view.project", "Project a world (or object-local) point to screen coordinates in the active viewport",
+        {"view.project", "Project a world point (or local point on an object) to CSS screen coordinates in the active view.",
          {{"point", ArgType::Vec3d, true}, {"id", ArgType::EntityId, false}}},
         [&scene, state](const CommandArgs& args) -> CommandResult {
-            Vec3d pMm = *CommandBus::getArg<Vec3d>(args, "point");
-            Vec3d worldM = pMm * 0.001;
-            if (const auto* id = CommandBus::getArg<EntityId>(args, "id"); id && id->isValid() && scene.isAlive(*id)) {
-                JobSystem jobs(1);
-                scene.evaluateHierarchy(jobs);
-                worldM = scene.worldTransforms()[scene.toDense(*id)].transformPoint(worldM);
+            const Vec3d pMm = *CommandBus::getArg<Vec3d>(args, "point");
+            if (!std::isfinite(pMm.x) || !std::isfinite(pMm.y) || !std::isfinite(pMm.z)) {
+                return {false, "point must be finite", {}, "INVALID_ARGUMENT"};
+            }
+            editor::PackedFrame packedWorld{};
+            const f64* world12 = nullptr;
+            if (const auto* id = CommandBus::getArg<EntityId>(args, "id")) {
+                if (!id->isValid() || !scene.isAlive(*id)) {
+                    return {false, "Entity not alive"};
+                }
+                if (scene.hasDirtyTransforms()) {
+                    if (state->viewport.evaluateHierarchy) {
+                        state->viewport.evaluateHierarchy();
+                    } else {
+                        JobSystem jobs(1);
+                        scene.evaluateHierarchy(jobs);
+                    }
+                }
+                packedWorld = scene.worldFrames()[scene.toDense(*id)].packedMm();
+                world12 = packedWorld.data();
             }
             ViewportCamera cam = state->activeViewCam;
             u32 vw = state->activeViewW, vh = state->activeViewH;
             if (state->viewport.getActive) {
                 state->viewport.getActive(cam, vw, vh);
+            } else {
+                vw = state->activeViewSingle ? state->activeViewW : std::max(state->activeViewW / 2u, 1u);
+                vh = state->activeViewSingle ? state->activeViewH : std::max(state->activeViewH / 2u, 1u);
             }
             vw = std::max(vw, 1u);
             vh = std::max(vh, 1u);
-            cam.updateMatrices(static_cast<f32>(vw) / static_cast<f32>(vh), {});
-            Vec2f px{};
-            const bool vis = cam.projectWorldToScreen(worldM, vw, vh, px);
+            const ProjectedPoint proj = cam.projectWorldMmToScreen(world12, pMm, vw, vh, false);
+            if (!std::isfinite(proj.worldMm.x) || !std::isfinite(proj.worldMm.y) || !std::isfinite(proj.worldMm.z)) {
+                return {false, "Projected point is not finite"};
+            }
             std::ostringstream oss;
             oss.precision(std::numeric_limits<f64>::max_digits10);
-            const Vec3d worldMm = worldM * 1000.0;
-            oss << "{\"point\":[" << worldMm.x << "," << worldMm.y << "," << worldMm.z << "]";
-            if (vis && std::isfinite(px.x) && std::isfinite(px.y)) {
-                oss << ",\"screen\":[" << px.x << "," << px.y << "],\"visible\":true";
+            oss << "{\"point\":[" << proj.worldMm.x << "," << proj.worldMm.y << "," << proj.worldMm.z << "]";
+            if (proj.visible && std::isfinite(proj.screen.x) && std::isfinite(proj.screen.y)) {
+                oss << ",\"screen\":[" << proj.screen.x << "," << proj.screen.y << "],\"visible\":true";
             } else {
                 oss << ",\"screen\":null,\"visible\":false";
             }
@@ -129,8 +146,14 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 if (lc != "world" && lc != "object") return {false, "Invalid coordinates: " + *c};
             }
             if (args.contains("camera")) {
-                const auto applied = applyViewCamera(scene, args, state->activeViewCam);
+                const auto applied = applyViewCamera(scene, args, state->viewCams[0]);
                 if (!applied.ok) return applied;
+                const auto& supplied = scene.savedHashCamera();
+                if (supplied.size() >= 23) {
+                    for (u32 vi = 1u; vi < 4u; ++vi) {
+                        ViewportCamera::applyHashOrthoView(supplied, vi, state->viewCams[vi]);
+                    }
+                }
                 if (!newIndex) newIndex = scene.savedActiveViewIndex();
                 state->activeViewSingle = scene.savedSingleView();
                 for (u8 i = 0; i < 4; ++i)
@@ -140,19 +163,8 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             if (newIndex) {
                 state->activeViewIndex = *newIndex;
                 scene.setSavedActiveViewIndex(static_cast<u8>(*newIndex));
-                // Canonical HTML view indices: 0=Perspective, 1=Top, 2=Right, 3=Front
-                // Native ViewKind enum: Perspective=0, Top=1, Front=2, Right=3
-                static constexpr ViewKind kWebIdxToViewKind[4] = {
-                    ViewKind::Perspective, ViewKind::Top, ViewKind::Right, ViewKind::Front
-                };
-                const bool restorePerspective = !*newIndex && state->activeViewCam.isOrtho();
-                state->activeViewCam.setViewKind(kWebIdxToViewKind[*newIndex]);
-                if (restorePerspective) {
-                    if (!scene.savedHashCamera().empty())
-                        state->activeViewCam.fromHashCameraArray(scene.savedHashCamera());
-                    else state->activeViewCam.resetEmptyPerspective();
-                }
             }
+            state->activeViewCam = state->viewCams[state->activeViewIndex];
             if (const auto* sg = CommandBus::getArg<bool>(args, "single")) {
                 state->activeViewSingle = *sg;
                 scene.setSavedSingleView(*sg);
@@ -233,6 +245,7 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
                 frameEntities(scene.selectedEntities());
             }
             state->activeViewCam.updateMatrices(static_cast<f32>(state->activeViewW) / static_cast<f32>(state->activeViewH), {});
+            state->viewCams[state->activeViewIndex] = state->activeViewCam;
             if (state->viewport.setActive) state->viewport.setActive(state->activeViewCam);
             const auto record = hash::cameraRecord(scene, state->perspective());
             const auto camArr = record.values();
