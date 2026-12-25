@@ -268,6 +268,15 @@ static bool applySceneControlPropertyImpl(SceneStore& self,
     if (p == "enabled") {
         const bool before = (self.flags()[sl] & kEntityEnabled) != 0;
         if (log) {
+            if (boolVal && !before && self.kinds()[sl] == EntityKind::Camera) {
+                for (u32 ci = 0; ci < self.count(); ++ci) {
+                    if (ci != sl && self.kinds()[ci] == EntityKind::Camera &&
+                        (self.flags()[ci] & kEntityEnabled) != 0) {
+                        log->metaOps.push_back(HistoryEntityMetaOp::make<bool>(
+                            self.guids()[ci], EntityMetaField::Enabled, true, false));
+                    }
+                }
+            }
             self.setEnabled(target, boolVal);
             if (before != boolVal) {
                 log->metaOps.push_back(HistoryEntityMetaOp::make<bool>(tGuid, EntityMetaField::Enabled, before, boolVal));

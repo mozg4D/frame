@@ -995,39 +995,72 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                     plan.push_back(std::move(pw));
                 }
 
-                auto applyPlan = [&scene, meshes, state](const std::vector<PendingWrite>& items, bool forward) {
+                auto applyPlan = [meshes](SceneStore& targetScene,
+                                          const std::vector<PendingWrite>& items,
+                                          const std::vector<Guid128>& displacedPeerCams,
+                                          bool forward) {
                     bool cadDirty = false;
                     for (const auto& pw : items) {
-                        const EntityId eid = scene.findByGuid(pw.guid);
-                        if (!eid.isValid() || !scene.isAlive(eid)) continue;
-                        if (pw.field == "name") scene.setName(eid, forward ? pw.afterName : pw.beforeName);
-                        else if (pw.field == "visible") scene.setVisible(eid, forward ? pw.afterBool : pw.beforeBool);
-                        else if (pw.field == "enabled") scene.setEnabled(eid, forward ? pw.afterBool : pw.beforeBool);
+                        const EntityId eid = targetScene.findByGuid(pw.guid);
+                        if (!eid.isValid() || !targetScene.isAlive(eid)) continue;
+                        if (pw.field == "name") targetScene.setName(eid, forward ? pw.afterName : pw.beforeName);
+                        else if (pw.field == "visible") targetScene.setVisible(eid, forward ? pw.afterBool : pw.beforeBool);
+                        else if (pw.field == "enabled") targetScene.setEnabled(eid, forward ? pw.afterBool : pw.beforeBool);
                         else if (pw.publishParameters && pw.beforeSolid && pw.afterSolid) {
-                            scene.setParamSolidDesc(eid, forward ? *pw.afterSolid : *pw.beforeSolid, false);
+                            targetScene.setParamSolidDesc(eid, forward ? *pw.afterSolid : *pw.beforeSolid, false);
                             cadDirty = true;
                         } else if (pw.publishParameters && pw.beforeSpline && pw.afterSpline) {
-                            scene.setParamSplineDesc(eid, forward ? *pw.afterSpline : *pw.beforeSpline, false);
+                            targetScene.setParamSplineDesc(eid, forward ? *pw.afterSpline : *pw.beforeSpline, false);
                             cadDirty = true;
                         } else if (pw.publishParameters && pw.beforeExtrude && pw.afterExtrude) {
-                            scene.setExtrudeParams(eid, forward ? *pw.afterExtrude : *pw.beforeExtrude, false);
+                            targetScene.setExtrudeParams(eid, forward ? *pw.afterExtrude : *pw.beforeExtrude, false);
                             cadDirty = true;
                         }
                     }
+                    if (!forward) {
+                        for (const auto& camGuid : displacedPeerCams) {
+                            const EntityId cid = targetScene.findByGuid(camGuid);
+                            if (cid.isValid() && targetScene.isAlive(cid)) targetScene.setEnabled(cid, true);
+                        }
+                    }
                     if (cadDirty) {
-                        scene.markCadDirty();
+                        targetScene.markCadDirty();
                         if (meshes) {
                             std::vector<u32> reb;
-                            scene.evaluateCadGenerators(*meshes, reb);
+                            targetScene.evaluateCadGenerators(*meshes, reb);
                         }
                     }
                 };
                 if (plan.empty()) return {true, "{\"epoch\":" + jsonEscapeStr(state->collabDocEpoch) + ",\"written\":0}"};
-                applyPlan(plan, true);
+                std::vector<Guid128> displacedPeerCams;
+                bool enablesCamera = false;
+                std::unordered_set<Guid128, Guid128Hash> explicitlyTouchedCams;
+                for (const auto& pw : plan) {
+                    if (pw.field == "enabled") {
+                        const EntityId eid = scene.findByGuid(pw.guid);
+                        if (eid.isValid() && scene.isAlive(eid) && scene.kinds()[scene.toDense(eid)] == EntityKind::Camera) {
+                            explicitlyTouchedCams.insert(pw.guid);
+                            if (pw.afterBool) enablesCamera = true;
+                        }
+                    }
+                }
+                if (enablesCamera) {
+                    for (u32 ci = 0; ci < scene.count(); ++ci) {
+                        if (scene.kinds()[ci] == EntityKind::Camera && (scene.flags()[ci] & kEntityEnabled) != 0u &&
+                            !explicitlyTouchedCams.contains(scene.guids()[ci])) {
+                            displacedPeerCams.push_back(scene.guids()[ci]);
+                        }
+                    }
+                }
+                applyPlan(scene, plan, displacedPeerCams, true);
                 HistoryCustomOp op{};
-                op.approxBytes = plan.size() * 256u + 256u;
-                op.undoFn = [applyPlan, p = plan]() { applyPlan(p, false); };
-                op.redoFn = [applyPlan, p = plan]() { applyPlan(p, true); };
+                op.approxBytes = plan.size() * 256u + displacedPeerCams.size() * 32u + 256u;
+                op.sceneUndoFn = [applyPlan, p = plan, displacedPeerCams](SceneStore& self) {
+                    applyPlan(self, p, displacedPeerCams, false);
+                };
+                op.sceneRedoFn = [applyPlan, p = plan, displacedPeerCams](SceneStore& self) {
+                    applyPlan(self, p, displacedPeerCams, true);
+                };
                 scene.commitHistory(HistoryEntry{"Fields Write", {std::move(op)}});
                 return {true, "{\"epoch\":" + jsonEscapeStr(state->collabDocEpoch) +
                               ",\"written\":" + std::to_string(plan.size()) + "}"};

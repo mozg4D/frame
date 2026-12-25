@@ -633,7 +633,7 @@ export async function cameraHorizon(host,call){
       else{
         close([r[2][1]],[0],'horizon');
         if(!bound)close(r[0],rotation(eye)[0],'forward');
-        else if(label!=='shear')close(r[0],unit(delta([60,45,-90],origin)),'aim');
+        else close(r[0],unit(delta([60,45,-90],origin)),'aim');
       }
       const metric=m=>axes(m).flatMap(u=>axes(m).map(v=>dot(u,v)));
       close(metric(w),metric(eye),'stretch');
