@@ -2,6 +2,30 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3j CI, shared-mesh COW, WASM Morph, ParamSpline and HASH hardening
+
+[Measured pair](https://github.com/mozg4D/frame/tree/ef4b083a81158b090877c18ac63fdb64f3ad4421) · [Evidence](evidence/U3j.json)
+
+Across 4 commits on top of `U3i` (`4a8107b -> ef4b083`), both editors closed all 14 post-U3i independent audit findings across Waves 37–43 (`C-88`, `C-93..C-103`, `C50-02`, `C51-01`, `C51-06`) and restored clean Linux GCC CI:
+
+- **Linux GCC CI & portable headers (`C-88`):** Added explicit `#include <cstring>` to `animation.cpp`, `frame_ai_values.cpp`, `viewport_bounds.cpp`, and `main.cpp`.
+- **Shared-mesh COW & Tag/Asset isolation (`C-94`, `C-95`, `C-96`, `C-99`, `C51-06`):** Added `ensureUniqueMeshSlot` COW isolation before in-place mutations in `scene_evaluation.cpp` (`MorphTag` Pass 0, `enterMorphEditSession`, `pendingMeshSourceRestores_`, `CurvatureTag` Pass 3, `QuadPatchTag` Pass 4) and `StockAsset` Human `scene.update` + safe Undo/Redo rebind (`frame_ai_tools.cpp`). Preserved authored UVs across `ParamSolid` `evaluateCadGenerators` rebuilds.
+- **Shared WASM+EXE Morph accuracy & session integrity (`C-97`, `C-98`):** Fixed `morph_math::capturePoseKey` so multi-component rigid keys anchor frames strictly on stationary controls (eliminating the `12.22 mm` cross-component drift in both `wasm/frame-core.wasm` and `Frame.exe` -> `0.000 mm` error across Linear, Arc, and Spline). Fixed `morph.edit` so `working.editSession` preserves the exited session after `exitMorphEditSession`.
+- **HASH security, localization & tag UIDs (`C-100`, `C50-02`, `C51-01`):** Guarded `FrameValue::asNumber` with `std::isfinite`, sanitized imported `MorphPose` ranges/weights without clamping valid finite weights, skipped non-finite animation keyframes, broke cyclic `Instance`/`Target` links on `.hash` open and merge, deduplicated exported `retainedTagUid` values so duplicate `K::faces` records cannot be emitted, and copied `QuadPatchTag` during `FileInstanceManager::localizeFileInstance`.
+- **Gizmo `ParamSpline` preservation, strict parsers & copy-safe Undo (`C-93`, `C-101`, `C-102`, `C-103`):** Added `SceneStore::restoreSplineDataNoUndo` and preserved `EntityKind::ParamSpline` + `ParamSplineDesc` across `TransformGizmo` and `main.cpp` spline drag Escape/cancel and Undo/Redo. Made `parseFlatNumbers` strictly reject non-JSON garbage strings, validated `uv.transform` translate/scale and `mesh.replace` editable-polygon-without-Morph preconditions, and converted the last 5 raw `[&scene]` editor undo closures (`command_bus.cpp`, `frame_ai_collaboration.cpp`, `frame_ai_editing.cpp`, `frame_ai_views.cpp`, `transform_gizmo.cpp`, plus `makeRestoreCompSel`) to `SceneStore& self`.
+
+### Verification
+
+The measured build (`ef4b083a81158b090877c18ac63fdb64f3ad4421`, version `2026 25 dec 16:37`, core `2a260e0a61be58ae7c0be036e526b27d7e95fcccd1e09c7e98835b72adfa542f`) passed all **44 native CPU suites (`509,042` assertions, `0` failures)**, `syntax.mjs` (16), `wasm-contract-matrix.mjs` (226), `wasm-web-accel.mjs` (33), `web-sync-contract.mjs`, `hash-cpu.mjs` (174), `hash-browser.mjs --headless --only=wasmPwaBrowser` (7), `runtime-pair.mjs`, `command-contract.mjs`, `standalone-editor.mjs` (Web + EXE Players), `ungroup-trace.mjs`, both isolated `document-hub.mjs` runs, `test_inventory.py` (12/12), `tools/inventory/report.py --check` (`shared: 51`, `shadowed: 31`, `sameCode: true`, `sameWasm: true`, `problems: []`), and all Role C Waves 37–43 suites (`c41`, `c45`–`c51` -> 49/49 PASS, including 25/25 Fuzzer V6 = 3,000 ops + periodic HASH round-trip, and PWA Waves 11–12 8/8 PASS + Wave 10 real WASM `endpoints=true`).
+
+| Artifact | Change from U3i in bytes | Change in gzip 9 |
+| --- | ---: | ---: |
+| Hosted HTML | 0 | -1 |
+| Service worker | 0 | 0 |
+| WASM | +2,195 | +594 |
+| Packaged EXE | +14,998 | +9,541 |
+| Standalone editor HTML | +788 | +998 |
+
 ## U3i State, history, math, HASH, Cloner/LCA and kernel hardening
 
 [Measured pair](https://github.com/mozg4D/frame/tree/28ccc491797f9ed9e1335dc718f13d15a5ccb709) · [Evidence](evidence/U3i.json)
