@@ -27,7 +27,13 @@ constexpr f64 kEps = std::numeric_limits<f64>::epsilon();
 inline f64 clampD(f64 x, f64 lo, f64 hi) { return std::max(lo, std::min(hi, x)); }
 inline f64 c01(f64 x) { return x <= 0.0 ? 0.0 : (x >= 1.0 ? 1.0 : x); }
 inline f64 s5(f64 x) { return x <= 0.0 ? 0.0 : (x >= 1.0 ? 1.0 : x * x * x * (x * (6.0 * x - 15.0) + 10.0)); }
-inline i32 jsRoundPos(f64 x) { return static_cast<i32>(std::floor(x + 0.5)); }
+inline i32 jsRoundPos(f64 x) {
+    if (!std::isfinite(x)) return 0;
+    const f64 r = std::floor(x + 0.5);
+    if (r <= static_cast<f64>(std::numeric_limits<i32>::min())) return std::numeric_limits<i32>::min();
+    if (r >= static_cast<f64>(std::numeric_limits<i32>::max())) return std::numeric_limits<i32>::max();
+    return static_cast<i32>(r);
+}
 
 inline Vec3d vadd(const Vec3d& a, const Vec3d& b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
 inline Vec3d vsub(const Vec3d& a, const Vec3d& b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
@@ -71,7 +77,7 @@ void bezPieceInto(const std::array<Vec3d, 4>& c, f64 t, f64 out[3]) {
 }
 
 void bezInto(const CubicEdge& c, f64 t, f64 out[3]) {
-    if (!c.pieces.empty()) {
+    if (!c.pieces.empty() && c.knots.size() == c.pieces.size() + 1u) {
         const auto& k = c.knots;
         size_t lo = 0;
         size_t hi = k.size() - 1;
@@ -99,7 +105,7 @@ void derivPieceInto(const std::array<Vec3d, 4>& c, f64 t, f64 out[3]) {
 }
 
 void derivInto(const CubicEdge& c, f64 t, f64 out[3]) {
-    if (!c.pieces.empty()) {
+    if (!c.pieces.empty() && c.knots.size() == c.pieces.size() + 1u) {
         const auto& k = c.knots;
         size_t lo = 0;
         size_t hi = k.size() - 1;
@@ -161,7 +167,7 @@ void tangentPieceInto(const std::array<Vec3d, 4>& c, f64 t, f64 out[3]) {
 void tangentInto(const CubicEdge& c, f64 t, f64 out[3]) {
     derivInto(c, t, out);
     if (out[0] * out[0] + out[1] * out[1] + out[2] * out[2] > 1e-24) return;
-    if (!c.pieces.empty()) {
+    if (!c.pieces.empty() && c.knots.size() == c.pieces.size() + 1u) {
         const auto& k = c.knots;
         size_t lo = 0;
         size_t hi = k.size() - 1;
@@ -1506,6 +1512,30 @@ bool SurfacePatch::make(const std::vector<CubicEdge>& rawIn,
         if (vlen(vsub(e.cp[3], e.cp[0])) < 1e-9) {
             if (outError) *outError = "Degenerate edge";
             return false;
+        }
+        if (!e.pieces.empty()) {
+            if (e.knots.size() != e.pieces.size() + 1u) {
+                if (outError) *outError = "Invalid piecewise cubic edge knots or control points";
+                return false;
+            }
+            for (size_t j = 0; j < e.knots.size(); ++j) {
+                if (!std::isfinite(e.knots[j]) || (j > 0u && e.knots[j] < e.knots[j - 1u])) {
+                    if (outError) *outError = "Invalid piecewise cubic edge knots or control points";
+                    return false;
+                }
+            }
+            if (!(e.knots.back() > e.knots.front())) {
+                if (outError) *outError = "Invalid piecewise cubic edge knots or control points";
+                return false;
+            }
+            for (const auto& piece : e.pieces) {
+                for (int k = 0; k < 4; ++k) {
+                    if (!isFinitePt(piece[k])) {
+                        if (outError) *outError = "Invalid piecewise cubic edge knots or control points";
+                        return false;
+                    }
+                }
+            }
         }
     }
 
@@ -3338,8 +3368,8 @@ bool buildSplineCell(const SplineCageData& cage,
                         list.push_back({0.0, cp[0], cellSampleTangent(cp, 0.0), 0u, false, false});
                         list.push_back({1.0, cp[3], cellSampleTangent(cp, 1.0), 1u, false, false});
                     } else {
-                        const f64 ang = seg.approxAngle.has_value() && *seg.approxAngle > 0.0
-                            ? std::max(1.0, std::floor(*seg.approxAngle + 0.5))
+                        const f64 ang = (seg.approxAngle.has_value() && std::isfinite(*seg.approxAngle) && *seg.approxAngle > 0.0)
+                            ? clampD(std::floor(*seg.approxAngle + 0.5), 1.0, 180.0)
                             : static_cast<f64>(defaultAngle);
                         const Vec3d rel[4] = {{0.0, 0.0, 0.0}, vsub(cp[1], cp[0]), vsub(cp[2], cp[0]), vsub(cp[3], cp[0])};
                         std::vector<spline_sampling::AdaptiveBreak> brks;
@@ -3677,8 +3707,8 @@ bool buildSplineCell(const SplineCageData& cage,
     i32 cellAngle = defaultAngle;
     for (const auto& ref : fill.loops[0]) {
         const auto& seg = cage.segments[ref.edge];
-        if (seg.approxAngle.has_value() && *seg.approxAngle > 0.0) {
-            cellAngle = std::min(cellAngle, jsRoundPos(*seg.approxAngle));
+        if (seg.approxAngle.has_value() && std::isfinite(*seg.approxAngle) && *seg.approxAngle > 0.0) {
+            cellAngle = std::min(cellAngle, std::clamp(jsRoundPos(*seg.approxAngle), 1, 180));
         }
     }
     cellAngle = std::max(1, cellAngle);
@@ -3777,7 +3807,7 @@ bool buildSplineSurfaceFull(const SplineCageData& cage,
                             BuiltSplineSurface& out,
                             std::string* outError) {
     out = {};
-    const i32 effAngle = std::max(1, std::min(180, angle > 0 ? angle : (cage.approxAngle > 0.0 ? jsRoundPos(cage.approxAngle) : 10)));
+    const i32 effAngle = std::max(1, std::min(180, angle > 0 ? angle : (std::isfinite(cage.approxAngle) && cage.approxAngle > 0.0 ? jsRoundPos(cage.approxAngle) : 10)));
     if (preResolved) {
         out.cells = *preResolved;
     } else {
@@ -3840,6 +3870,14 @@ bool buildSplineSurfaceFull(const SplineCageData& cage,
         return false;
     }
 
+    for (f64 v : pos64) {
+        if (!std::isfinite(v) || !std::isfinite(static_cast<f32>(v))) {
+            out = {};
+            if (outError) *outError = "Surface Builder: vertex coordinates exceed Float32 range";
+            return false;
+        }
+    }
+
     const bool closed = (out.cells.status == cage_resolver::ResolveStatus::ClosedCandidate);
     if (!orientSurfaceF64(pos64.data(), static_cast<u32>(pos64.size() / 3u),
                           idx.data(), static_cast<u32>(idx.size() / 3u),
@@ -3848,7 +3886,15 @@ bool buildSplineSurfaceFull(const SplineCageData& cage,
     }
 
     out.positions.resize(pos64.size());
-    for (size_t i = 0; i < pos64.size(); ++i) out.positions[i] = static_cast<f32>(pos64[i]);
+    for (size_t i = 0; i < pos64.size(); ++i) {
+        const f32 fv = static_cast<f32>(pos64[i]);
+        if (!std::isfinite(fv)) {
+            out = {};
+            if (outError) *outError = "Surface Builder: vertex coordinates exceed Float32 range";
+            return false;
+        }
+        out.positions[i] = fv;
+    }
     out.indices = std::move(idx);
     out.boundarySamples = static_cast<u32>(globalKeyMap.size());
     out.interiorVertices = static_cast<u32>(pos64.size() / 3u) - out.boundarySamples;

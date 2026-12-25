@@ -549,6 +549,26 @@ SourceAccuracyResult computeSourceAccuracy(const SourceAccuracyInput& input) {
     if (fills.size() > 4096u || cage.segments.size() * 12u > 65536u) {
         return makeUnknown("SOURCE_ACCURACY_WORK_LIMIT");
     }
+    auto fin3 = [](const Vec3d& v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); };
+    for (const auto& v : cage.vertices) {
+        if (!fin3(v.pos)) return makeUnknown("SOURCE_ACCURACY_NUMERIC");
+    }
+    for (const auto& s : cage.segments) {
+        if (s.a >= cage.vertices.size() || s.b >= cage.vertices.size()) {
+            return makeUnknown("SOURCE_INVALID_TOPOLOGY");
+        }
+        if (!fin3(s.ha) || !fin3(s.hb)) return makeUnknown("SOURCE_ACCURACY_NUMERIC");
+    }
+    for (const auto& fill : fills) {
+        for (const auto& lp : fill.loops) {
+            for (const auto& ref : lp) {
+                if (ref.edge >= cage.segments.size()) return makeUnknown("SOURCE_INVALID_TOPOLOGY");
+                if (input.mode == AccuracyMode::Worker && ref.edge >= input.edgeParams.size()) {
+                    return makeUnknown("SOURCE_INVALID_TOPOLOGY");
+                }
+            }
+        }
+    }
 
     ExactMemo memo;
     bool workLimitHit = false;
@@ -1053,6 +1073,9 @@ SourceAccuracyResult computeSourceAccuracy(const SourceAccuracyInput& input) {
     auto quadBound = [&](const surface_builder::ClassifiedQuad& q,
                          const cage_resolver::ResolvedCell& fill,
                          bool planar) -> CellBound {
+        if (fill.loops.empty() || fill.loops[0].size() < 4u) {
+            return CellBound{true, "SOURCE_INVALID_TOPOLOGY", 0.0, 0.0, false};
+        }
         const auto& E = q.edges;
         const std::array<f64, 4> w = q.hasW ? q.w : std::array<f64, 4>{0.0, 0.0, 1.0, 1.0};
         const auto& loop = fill.loops[0];
@@ -1249,7 +1272,7 @@ SourceAccuracyResult computeSourceAccuracy(const SourceAccuracyInput& input) {
         CellBound bound{};
 
         if (input.mode == AccuracyMode::Worker) {
-            hasQ = (i < input.fillHasQuad.size() && input.fillHasQuad[i] != 0u);
+            hasQ = (i < input.fillHasQuad.size() && input.fillHasQuad[i] != 0u && i < input.fillQuads.size());
             if (hasQ) q = input.fillQuads[i];
             if (hasQ) {
                 bound = quadBound(q, fill, fill.planar);

@@ -3,6 +3,7 @@
 #include "core/math.hpp"
 #include "core/types.hpp"
 
+#include <atomic>
 #include <span>
 #include <string>
 #include <vector>
@@ -124,6 +125,11 @@ Mat4d polygonBoundsPivot(const Coordinates& xyz, f64 mmToScene) {
                                 mid(bounds.min.z, bounds.max.z)});
 }
 
+inline u64 nextCanonicalMeshProvenanceId() noexcept {
+    static std::atomic<u64> sNext{1u};
+    return sNext.fetch_add(1u, std::memory_order_relaxed);
+}
+
 struct CanonicalMesh {
     std::string        name;
     std::vector<Vec3f> positions;
@@ -144,6 +150,7 @@ struct CanonicalMesh {
 
     Aabb3f           bounds{};
     BoundingSphere4f sphere{};
+    u64              provenanceId = nextCanonicalMeshProvenanceId();
 
     void recomputeBounds();
     void computeSmoothNormals();

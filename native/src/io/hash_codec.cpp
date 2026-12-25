@@ -898,7 +898,18 @@ bool decodeHashBytes(std::span<const u8> bytes, HashDocument& outDoc, std::strin
     }
 
     // 2. Global optional records
-    readF64Vec(K::camera, outDoc.camera);
+    if (index.contains(K::camera)) {
+        if (!readF64Vec(K::camera, outDoc.camera)) {
+            if (outError) *outError = "Invalid HASH camera record";
+            return false;
+        }
+        for (f64 v : outDoc.camera) {
+            if (!std::isfinite(v)) {
+                if (outError) *outError = "Non-finite value in HASH camera record";
+                return false;
+            }
+        }
+    }
     {
         std::vector<u8> uRaw;
         if (readTyped(K::units, RecordType::Bytes, uRaw) && uRaw.size() >= 2) {
@@ -922,7 +933,19 @@ bool decodeHashBytes(std::span<const u8> bytes, HashDocument& outDoc, std::strin
             HashMaterial m{};
             m.uid = uid;
             readText(address(uid, K::name), m.name);
-            readF64Vec(address(uid, K::parameters), m.params);
+            const Guid128 matParamsId = address(uid, K::parameters);
+            if (index.contains(matParamsId)) {
+                if (!readF64Vec(matParamsId, m.params)) {
+                    if (outError) *outError = "Invalid HASH material parameters record";
+                    return false;
+                }
+                for (f64 v : m.params) {
+                    if (!std::isfinite(v)) {
+                        if (outError) *outError = "Non-finite value in HASH material parameters";
+                        return false;
+                    }
+                }
+            }
             readIds(address(uid, K::maps), m.maps);
             outDoc.materials.push_back(std::move(m));
         }
@@ -1486,10 +1509,22 @@ void importAuthorDataEnvelope(const FrameValue& adVal, Guid128 ownerGuid, SceneS
                                             if (const FrameValue* v = wv.findKey("id"); v && v->kind == FrameValue::Kind::String) w.id = v->strVal;
                                             if (const FrameValue* v = wv.findKey("label"); v && v->kind == FrameValue::Kind::String) w.label = v->strVal;
                                             if (const FrameValue* v = wv.findKey("kind"); v && v->kind == FrameValue::Kind::String) w.kind = v->strVal;
-                                            if (const FrameValue* v = wv.findKey("min")) w.minVal = v->asNumber(0.0);
-                                            if (const FrameValue* v = wv.findKey("max")) w.maxVal = v->asNumber(100.0);
-                                            if (const FrameValue* v = wv.findKey("step")) w.step = v->asNumber(1.0);
-                                            if (const FrameValue* v = wv.findKey("value")) w.value = v->asNumber(0.0);
+                                            if (const FrameValue* v = wv.findKey("min")) {
+                                                const f64 n = v->asNumber(0.0);
+                                                w.minVal = std::isfinite(n) ? n : 0.0;
+                                            }
+                                            if (const FrameValue* v = wv.findKey("max")) {
+                                                const f64 n = v->asNumber(100.0);
+                                                w.maxVal = std::isfinite(n) ? n : 100.0;
+                                            }
+                                            if (const FrameValue* v = wv.findKey("step")) {
+                                                const f64 n = v->asNumber(1.0);
+                                                w.step = (std::isfinite(n) && n > 0.0) ? n : 1.0;
+                                            }
+                                            if (const FrameValue* v = wv.findKey("value")) {
+                                                const f64 n = v->asNumber(0.0);
+                                                w.value = std::isfinite(n) ? n : 0.0;
+                                            }
                                             if (const FrameValue* v = wv.findKey("boolVal"); v && v->kind == FrameValue::Kind::Bool) w.boolVal = v->boolVal;
                                             if (const FrameValue* v = wv.findKey("target"); v && v->kind == FrameValue::Kind::String) w.targetEntity = v->strVal;
                                             if (const FrameValue* v = wv.findKey("property"); v && v->kind == FrameValue::Kind::String) w.propertyPath = v->strVal;
@@ -1798,6 +1833,49 @@ bool importHashToSceneImpl(const HashDocument& doc,
     outResult = HashImportResult{};
 
     // Preflight document invariants BEFORE clearing or mutating live scene/meshes (C-31, C-14.5).
+    for (f64 v : doc.camera) if (!std::isfinite(v)) return false;
+    for (const HashMaterial& mat : doc.materials) {
+        for (f64 v : mat.params) if (!std::isfinite(v)) return false;
+    }
+    if (doc.globalParameters.has_value() && doc.globalParameters->kind == FrameValue::Kind::Object) {
+        if (const FrameValue* fArr = doc.globalParameters->findKey("fields"); fArr && fArr->kind == FrameValue::Kind::Array) {
+            for (const auto& fv : fArr->arrayVal) {
+                if (fv.kind != FrameValue::Kind::Object) continue;
+                if (const FrameValue* v = fv.findKey("numVal"); v && !std::isfinite(v->asNumber(0.0))) return false;
+            }
+        }
+        if (const FrameValue* pArr = doc.globalParameters->findKey("programs"); pArr && pArr->kind == FrameValue::Kind::Array) {
+            for (const auto& pv : pArr->arrayVal) {
+                if (pv.kind != FrameValue::Kind::Object) continue;
+                if (const FrameValue* wArr = pv.findKey("widgets"); wArr && wArr->kind == FrameValue::Kind::Array) {
+                    for (const auto& wv : wArr->arrayVal) {
+                        if (wv.kind != FrameValue::Kind::Object) continue;
+                        if (const FrameValue* v = wv.findKey("min"); v && !std::isfinite(v->asNumber(0.0))) return false;
+                        if (const FrameValue* v = wv.findKey("max"); v && !std::isfinite(v->asNumber(100.0))) return false;
+                        if (const FrameValue* v = wv.findKey("step"); v && !std::isfinite(v->asNumber(1.0))) return false;
+                        if (const FrameValue* v = wv.findKey("value"); v && !std::isfinite(v->asNumber(0.0))) return false;
+                    }
+                }
+            }
+        }
+        if (const FrameValue* ptArr = doc.globalParameters->findKey("pointTracks"); ptArr && ptArr->kind == FrameValue::Kind::Array) {
+            for (const auto& pv : ptArr->arrayVal) {
+                if (pv.kind != FrameValue::Kind::Object) continue;
+                if (const FrameValue* kArr = pv.findKey("keys"); kArr && kArr->kind == FrameValue::Kind::Array) {
+                    for (const auto& kv : kArr->arrayVal) {
+                        if (kv.kind != FrameValue::Kind::Object) continue;
+                        if (const FrameValue* v = kv.findKey("frame"); v && !std::isfinite(v->asNumber(0.0))) return false;
+                        if (const FrameValue* pArr2 = kv.findKey("positions"); pArr2 && pArr2->kind == FrameValue::Kind::Array) {
+                            for (const auto& el : pArr2->arrayVal) {
+                                const f64 n = el.asNumber(0.0);
+                                if (!std::isfinite(n) || !std::isfinite(static_cast<f32>(n * mmToSceneScale))) return false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     for (const HashObject& obj : doc.objects) {
         if (!obj.positions.empty() && !obj.indices.empty()) {
             const size_t vc = obj.positions.size() / 3u;
@@ -4114,7 +4192,7 @@ bool importHashToSceneImpl(const HashDocument& doc,
             const auto& cm = outMeshes[rec.meshIndex];
             if (rec.aliasToSource.size() != cm.positions.size()) continue;
             scene.animation().bindPointDeformAliases(pt.targetGuid, rec.meshIndex, rec.sourceCount,
-                                                     rec.aliasToSource, cm.indices);
+                                                     rec.aliasToSource, cm.indices, cm.provenanceId);
         }
     }
     if (scene.animation().hasTracks()) {
