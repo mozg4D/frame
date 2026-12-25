@@ -74706,7 +74706,7 @@ return splinePipelinePromise;
             try {
               detached = !!(await FramePlugins.dispatch('beforeReparent', n, parent));
             } catch (err) {
-              restoreSnapshot(reparentBefore);
+              restore(reparentBefore);
               throw err;
             } finally {
               frameBatchDepth--;
@@ -74738,7 +74738,7 @@ return splinePipelinePromise;
             if (detached) {
               frameBatchDepth--;
               if (committed) checkpoint(reparentBefore);
-              else if (reparentBefore) restoreSnapshot(reparentBefore);
+              else if (reparentBefore) restore(reparentBefore);
             }
           }
           await settle();
