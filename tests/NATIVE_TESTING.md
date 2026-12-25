@@ -431,6 +431,10 @@ construction. Verify every world transform and direct source list in the
 current builds. Record the number of projected Targets in all builds.
 Earlier desktop releases produced a smaller reply with null Target bounds.
 
+Use `node tests/document-timings.mjs --horizon` to release a rolled
+camera from its Target in a 35-row scene. Measure the update, Undo and
+Redo. Check the authored roll and the level world basis after each call.
+
 Use `node tests/document-timings.mjs --freeze` to delete an active
 Target from a 35-row scene, Undo and Redo. Check the owner's local
 and world axes and the presence of the Target outside the timer.
@@ -763,6 +767,14 @@ disable, Undo, Redo and enable. Include a goal 1e-8 mm away and one at a
 world X of 2^54 mm. Require 33 states on each side and a positive count
 of calls to `targetOrder` during the private trace.
 
+Run `cameraHorizon` through the direct and Hub adapters. Inspect a
+camera and its child before binding, after binding, after disabling
+the Target, after Undo and after Redo. Include direct and inherited
+roll, shear, a vertical axis and a level control. Check authored roll,
+stretch, forward direction and the world coordinates of projected
+points. Count calls to `orientTargetWorldFrame` with and without a
+goal in private builds.
+
 Run `targetDeletion` through the direct and Hub adapters. Compare both
 frames, the surviving goals and history depth over 42 states per host.
 Deleting the active goal freezes the current orientation. If an enabled
@@ -770,6 +782,14 @@ goal loses to another binding, deleting the loser leaves the authored
 frame untouched. Check this again by disabling the survivor after Redo.
 Keep the child's local X at 42.25 mm under a parent at 2^54 mm. Require
 a call to `freezeTargetLocal` for each active removal in the private builds.
+
+Run `cameraHorizon` over the direct and Hub adapters. Require the local
+camera matrix to preserve roll and the evaluated basis to keep a level
+horizon except at the vertical pole. Check inherited roll, shear and a
+level control. Compare four public point projections on the camera and a
+child before binding, after binding, on disabling the Target and across
+Undo and Redo. Require all 25 states and calls to `orientTargetWorldFrame`
+with and without an active Target in both private builds.
 
 Count successful `writeGroupRow` transitions in the private builds.
 The temporary wrapper fixture requires 18 inserts and 14 removals.

@@ -1537,7 +1537,7 @@ bool SceneStore::freezeDeletedTargets(std::span<const EntityId> ids, std::span<c
         const auto& row = graph.rows[i];
         const u32 s = slot(i);
         const auto* parent = pose(row.parent);
-        if (!pending.empty()) pending[i] = targetWorldFrame(s, parent, pose(row.first));
+        if (!pending.empty()) pending[i] = evaluatedFrame(s, parent, pose(row.first));
         if (row.first == Row::none || removed[s] || !removed[slot(row.first)]) continue;
 
         const auto pivot = localPivots_[s].millimetres().translationVec();

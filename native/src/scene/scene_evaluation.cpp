@@ -86,12 +86,15 @@ void SceneStore::rebuildDepthOrder() {
     depthOrderDirty_ = false;
 }
 
-SceneFrame SceneStore::targetWorldFrame(u32 slot, const SceneFrame* parent, const SceneFrame* goal) const {
+SceneFrame SceneStore::evaluatedFrame(u32 slot, const SceneFrame* parent, const SceneFrame* goal) const {
     auto world = parent ? SceneFrame::compose(*parent, localTransforms_[slot]) : localTransforms_[slot];
-    if (!goal) return world;
+    const bool camera = kinds_[slot] == EntityKind::Camera;
+    if (!goal && !camera) return world;
+    // Match objectWorld. The authored camera keeps its roll, but the
+    // evaluated camera levels its horizon even with no active locator.
     return SceneFrame::fromMm(orientTargetWorldFrame(world.millimetres(), localPivots_[slot].millimetres(),
-                                                    true, goal->millimetres().translationVec(),
-                                                    kinds_[slot] == EntityKind::Camera));
+                                                    goal != nullptr, goal ? goal->millimetres().translationVec() : Vec3d{},
+                                                    camera));
 }
 
 u32 SceneStore::evaluateHierarchy(JobSystem& jobs) {
@@ -138,7 +141,8 @@ u32 SceneStore::evaluateHierarchy(JobSystem& jobs) {
                 jobs.parallelFor(len, 4096, [&](u32 a, u32 b) {
                     for (u32 k = a; k < b; ++k) {
                         const u32 slot = depthOrder_[begin + k];
-                        worldTransforms_[slot] = localTransforms_[slot];
+                        worldTransforms_[slot] = kinds_[slot] == EntityKind::Camera
+                            ? evaluatedFrame(slot, nullptr) : localTransforms_[slot];
                         dirtyTransform_[slot] = 0;
                     }
                 });
@@ -147,9 +151,8 @@ u32 SceneStore::evaluateHierarchy(JobSystem& jobs) {
                     for (u32 k = a; k < b; ++k) {
                         const u32 slot = depthOrder_[begin + k];
                         const u32 parent = parentSlots_[slot];
-                        worldTransforms_[slot] = (kinds_[parent] == EntityKind::Cloner)
-                                                     ? localTransforms_[slot]
-                                                     : SceneFrame::compose(worldTransforms_[parent], localTransforms_[slot]);
+                        const auto* inherited = kinds_[parent] == EntityKind::Cloner ? nullptr : &worldTransforms_[parent];
+                        worldTransforms_[slot] = evaluatedFrame(slot, inherited);
                         dirtyTransform_[slot] = 0;
                     }
                 });
@@ -172,9 +175,9 @@ u32 SceneStore::evaluateHierarchy(JobSystem& jobs) {
         for (size_t i = 0; i < hierarchyWork_.size(); ++i) {
             const u32 slot = hierarchyWork_[i];
             const u32 parent = parentSlots_[slot];
-            worldTransforms_[slot] = (parent >= n || kinds_[parent] == EntityKind::Cloner)
-                                        ? localTransforms_[slot]
-                                        : SceneFrame::compose(worldTransforms_[parent], localTransforms_[slot]);
+            const auto* inherited = parent < n && kinds_[parent] != EntityKind::Cloner
+                ? &worldTransforms_[parent] : nullptr;
+            worldTransforms_[slot] = evaluatedFrame(slot, inherited);
             dirtyTransform_[slot] = 0;
             markDirtySlot(slot);
             if (kinds_[slot] != EntityKind::Cloner) {
@@ -211,7 +214,7 @@ u32 SceneStore::evaluateHierarchy(JobSystem& jobs) {
             const u32 s = slot(i);
             const auto* inherited = parent == kInvalidU32 ? nullptr : &worldTransforms_[parent];
             const auto* goal = constrained ? &worldTransforms_[slot(row.first)] : nullptr;
-            publish(s, targetWorldFrame(s, inherited, goal));
+            publish(s, evaluatedFrame(s, inherited, goal));
             if (constrained) ++updatedCount;
         }
         // Propagate once through remaining descendants. Every slot on a
@@ -222,7 +225,7 @@ u32 SceneStore::evaluateHierarchy(JobSystem& jobs) {
             if (kinds_[parent] == EntityKind::Cloner) continue;
             for (u32 child : childSlotsOf(parent)) {
                 if (dirtyTransform_[child] == 2) continue;
-                publish(child, SceneFrame::compose(worldTransforms_[parent], localTransforms_[child]));
+                publish(child, evaluatedFrame(child, &worldTransforms_[parent]));
             }
         }
         for (u32 slotIndex : hierarchyWork_) dirtyTransform_[slotIndex] = 0;
