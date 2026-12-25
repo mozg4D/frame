@@ -6,7 +6,7 @@ import tempfile
 import unittest
 
 from contracts import command_union, differences
-from links import pe_text, require_orient_links, require_project_links, verify_exe_image, verify_wasm_symbols
+from links import has_lto_parent_helper, pe_text, require_orient_links, require_project_links, verify_exe_image, verify_wasm_symbols
 from report import census, lexical_rows, review_recoveries
 from routes import Scan
 
@@ -202,6 +202,20 @@ class InventoryTests(unittest.TestCase):
             require_project_links(pc, web, {'pure_math.cpp'}, functions, exports, refs)
         with self.assertRaises(ValueError):
             require_project_links(pc, web, objects, set(), exports, refs)
+
+    def test_lto_change_parent_helper_requires_code_symbol_and_ungroup_obj(self):
+        good = (
+            ' 0001:00625c10       '
+            '??R<lambda_3>@?1??changeParent@editor@frame@@YA?AW4ParentResult@23@'
+            'V?$span@$$CBUParentFrame@editor@frame@@$0?0@std@@0AEAUParentChange@23@@Z@QEBA@0@Z '
+            '0000000140626c10 f   frame_scene:ungroup.cpp.obj'
+        )
+        self.assertTrue(has_lto_parent_helper(good))
+        self.assertTrue(has_lto_parent_helper(good.replace('UParentChange@23@@', 'UParentChange@editor@frame@@')))
+        self.assertFalse(has_lto_parent_helper(good.replace(' f   ', '     ').replace('0001:', '0002:').replace('??R', '$unwind$??R')))
+        self.assertFalse(has_lto_parent_helper(good.replace(':ungroup.cpp.obj', ':other.cpp.obj')))
+        self.assertFalse(has_lto_parent_helper(good.replace('UParentChange@23@@', 'UOther@23@@')))
+        self.assertFalse(has_lto_parent_helper(good.replace('??changeParent@editor@frame@@', '??other@editor@frame@@')))
 
 
 if __name__ == '__main__':
