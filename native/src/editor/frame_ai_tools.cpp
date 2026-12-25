@@ -940,49 +940,65 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             return Guid128{};
         };
 
+        auto setEq = [&](auto& dst, const auto& val) {
+            if (dst != val) { dst = val; changed = true; }
+        };
+        auto setDbl = [&](f64& dst, f64 val) {
+            if (std::abs(dst - val) > 1e-12) { dst = val; changed = true; }
+        };
+        auto setFlt = [&](f32& dst, f32 val) {
+            if (std::abs(dst - val) > 1e-6f) { dst = val; changed = true; }
+        };
+
         if (kind == EntityKind::ParamSolid) {
             if (const auto* cur = scene.paramSolidDesc(id)) {
                 auto ps = *cur;
-                if (extractJsonNumberField(pj, "size x", nv))              { ps.sizeX = std::max(nv * kMmToM, 1e-6); if (nv * kMmToM >= 1e-6) ps.exactSizeX.record(nv, ps.sizeX); changed = true; }
-                else if (extractJsonNumberField(pj, "sizeX", nv))          { ps.sizeX = std::max(nv * kMmToM, 1e-6); if (nv * kMmToM >= 1e-6) ps.exactSizeX.record(nv, ps.sizeX); changed = true; }
-                else if (extractJsonNumberField(pj, "width", nv))          { ps.sizeX = std::max(nv * kMmToM, 1e-6); if (nv * kMmToM >= 1e-6) ps.exactSizeX.record(nv, ps.sizeX); changed = true; }
-                if (extractJsonNumberField(pj, "size y", nv))              { ps.sizeY = std::max(nv * kMmToM, 1e-6); if (nv * kMmToM >= 1e-6) ps.exactSizeY.record(nv, ps.sizeY); changed = true; }
-                else if (extractJsonNumberField(pj, "sizeY", nv))          { ps.sizeY = std::max(nv * kMmToM, 1e-6); if (nv * kMmToM >= 1e-6) ps.exactSizeY.record(nv, ps.sizeY); changed = true; }
-                if (extractJsonNumberField(pj, "size z", nv))              { ps.sizeZ = std::max(nv * kMmToM, 1e-6); if (nv * kMmToM >= 1e-6) ps.exactSizeZ.record(nv, ps.sizeZ); changed = true; }
-                else if (extractJsonNumberField(pj, "sizeZ", nv))          { ps.sizeZ = std::max(nv * kMmToM, 1e-6); if (nv * kMmToM >= 1e-6) ps.exactSizeZ.record(nv, ps.sizeZ); changed = true; }
-                else if (extractJsonNumberField(pj, "depth", nv))          { ps.sizeZ = std::max(nv * kMmToM, 1e-6); if (nv * kMmToM >= 1e-6) ps.exactSizeZ.record(nv, ps.sizeZ); changed = true; }
+                auto setDim = [&](f64& dst, auto& ex, f64 mm, f64 minM = 1e-6) {
+                    const f64 nextM = std::max(mm * kMmToM, minM);
+                    if (std::abs(dst - nextM) > 1e-12) {
+                        dst = nextM;
+                        if (mm * kMmToM >= minM) ex.record(mm, dst);
+                        changed = true;
+                    }
+                };
+                if (extractJsonNumberField(pj, "size x", nv))              setDim(ps.sizeX, ps.exactSizeX, nv);
+                else if (extractJsonNumberField(pj, "sizeX", nv))          setDim(ps.sizeX, ps.exactSizeX, nv);
+                else if (extractJsonNumberField(pj, "width", nv))          setDim(ps.sizeX, ps.exactSizeX, nv);
+                if (extractJsonNumberField(pj, "size y", nv))              setDim(ps.sizeY, ps.exactSizeY, nv);
+                else if (extractJsonNumberField(pj, "sizeY", nv))          setDim(ps.sizeY, ps.exactSizeY, nv);
+                if (extractJsonNumberField(pj, "size z", nv))              setDim(ps.sizeZ, ps.exactSizeZ, nv);
+                else if (extractJsonNumberField(pj, "sizeZ", nv))          setDim(ps.sizeZ, ps.exactSizeZ, nv);
+                else if (extractJsonNumberField(pj, "depth", nv))          setDim(ps.sizeZ, ps.exactSizeZ, nv);
                 bool hasDiam = false, hasCylH = false, hasTotH = false;
-                if (extractJsonNumberField(pj, "diameter", nv))            { ps.diameter = std::max(nv * kMmToM, 1e-6); if (nv * kMmToM >= 1e-6) ps.exactDiameter.record(nv, ps.diameter); hasDiam = true; changed = true; }
+                if (extractJsonNumberField(pj, "diameter", nv))            { setDim(ps.diameter, ps.exactDiameter, nv); hasDiam = true; }
                 if (extractJsonNumberField(pj, "outer diameter", nv) || extractJsonNumberField(pj, "outerDiameter", nv)) {
-                    ps.outerDiameter = std::max(nv * kMmToM, 1e-6); if (nv * kMmToM >= 1e-6) ps.exactOuterDiameter.record(nv, ps.outerDiameter); changed = true;
+                    setDim(ps.outerDiameter, ps.exactOuterDiameter, nv);
                 }
                 if (extractJsonNumberField(pj, "inner diameter", nv) || extractJsonNumberField(pj, "innerDiameter", nv)) {
-                    ps.innerDiameter = std::max(nv * kMmToM, 1e-6); if (nv * kMmToM >= 1e-6) ps.exactInnerDiameter.record(nv, ps.innerDiameter); changed = true;
+                    setDim(ps.innerDiameter, ps.exactInnerDiameter, nv);
                 }
                 if (extractJsonNumberField(pj, "height", nv) || extractJsonNumberField(pj, "cylinder height", nv)) {
                     const f64 minH = (ps.shape == SplineShapeType::Capsule) ? 0.0 : 1e-6;
-                    ps.height = std::max(nv * kMmToM, minH);
-                    if (nv * kMmToM >= minH) ps.exactHeight.record(nv, ps.height);
-                    hasCylH = true; changed = true;
+                    setDim(ps.height, ps.exactHeight, nv, minH);
+                    hasCylH = true;
                 }
                 if (extractJsonNumberField(pj, "total height", nv)) {
-                    ps.totalHeight = std::max(nv * kMmToM, 1e-6);
-                    if (nv * kMmToM >= 1e-6) ps.exactTotalHeight.record(nv, ps.totalHeight);
-                    hasTotH = true; changed = true;
+                    setDim(ps.totalHeight, ps.exactTotalHeight, nv);
+                    hasTotH = true;
                 }
                 // Synchronize Capsule cylinder height / total height / diameter (BUG-P034)
                 if (ps.shape == SplineShapeType::Capsule) {
                     if (hasTotH && !hasCylH) {
-                        ps.totalHeight = std::max(ps.totalHeight, ps.diameter);
-                        ps.height = std::max(0.0, ps.totalHeight - ps.diameter);
+                        setDbl(ps.totalHeight, std::max(ps.totalHeight, ps.diameter));
+                        setDbl(ps.height, std::max(0.0, ps.totalHeight - ps.diameter));
                     } else if (hasCylH || hasDiam) {
-                        ps.totalHeight = ps.height + ps.diameter;
+                        setDbl(ps.totalHeight, ps.height + ps.diameter);
                     }
                 }
-                if (extractJsonNumberField(pj, "length", nv))              { ps.boltLength = std::max(nv * kMmToM, 1e-6); if (nv * kMmToM >= 1e-6) ps.exactBoltLength.record(nv, ps.boltLength); changed = true; }
-                if (extractJsonNumberField(pj, "angle approximation", nv)) { ps.approxAngleDeg = std::clamp(nv, 3.0, 60.0); changed = true; }
-                if (extractJsonStringField(pj, "type", sv))                { ps.hardwareType = sv; changed = true; }
-                if (extractJsonStringField(pj, "size", sv))                { ps.hardwareSize = sv; changed = true; }
+                if (extractJsonNumberField(pj, "length", nv))              setDim(ps.boltLength, ps.exactBoltLength, nv);
+                if (extractJsonNumberField(pj, "angle approximation", nv)) setDbl(ps.approxAngleDeg, std::clamp(nv, 3.0, 60.0));
+                if (extractJsonStringField(pj, "type", sv))                setEq(ps.hardwareType, sv);
+                if (extractJsonStringField(pj, "size", sv))                setEq(ps.hardwareSize, sv);
                 if (changed) {
                     const bool isHw = (ps.shape == SplineShapeType::Nut ||
                                        ps.shape == SplineShapeType::Washer ||
@@ -1003,23 +1019,31 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
         } else if (kind == EntityKind::ParamSpline) {
             if (const auto* cur = scene.paramSplineDesc(id)) {
                 auto ps = *cur;
-                if (extractJsonNumberField(pj, "side 1", nv))              { ps.side1 = std::max(nv * kMmToM, 1e-6); if (nv * kMmToM >= 1e-6) ps.exactSide1.record(nv, ps.side1); changed = true; }
-                if (extractJsonNumberField(pj, "side 2", nv))              { ps.side2 = std::max(nv * kMmToM, 1e-6); if (nv * kMmToM >= 1e-6) ps.exactSide2.record(nv, ps.side2); changed = true; }
-                if (extractJsonNumberField(pj, "diameter", nv))            { ps.diameter = std::max(nv * kMmToM, 1e-6); if (nv * kMmToM >= 1e-6) ps.exactDiameter.record(nv, ps.diameter); changed = true; }
-                if (extractJsonNumberField(pj, "faces", nv))               { ps.faces = static_cast<u32>(std::max(3l, std::lround(nv))); changed = true; }
-                if (extractJsonStringField(pj, "text", sv))                { ps.text = sv; changed = true; }
+                auto setDim = [&](f64& dst, auto& ex, f64 mm, f64 minM = 1e-6) {
+                    const f64 nextM = std::max(mm * kMmToM, minM);
+                    if (std::abs(dst - nextM) > 1e-12) {
+                        dst = nextM;
+                        if (mm * kMmToM >= minM) ex.record(mm, dst);
+                        changed = true;
+                    }
+                };
+                if (extractJsonNumberField(pj, "side 1", nv))              setDim(ps.side1, ps.exactSide1, nv);
+                if (extractJsonNumberField(pj, "side 2", nv))              setDim(ps.side2, ps.exactSide2, nv);
+                if (extractJsonNumberField(pj, "diameter", nv))            setDim(ps.diameter, ps.exactDiameter, nv);
+                if (extractJsonNumberField(pj, "faces", nv))               setEq(ps.faces, static_cast<u32>(std::max(3l, std::lround(nv))));
+                if (extractJsonStringField(pj, "text", sv))                setEq(ps.text, sv);
                 if (extractJsonNumberField(pj, "text height", nv) || extractJsonNumberField(pj, "height", nv)) {
-                    ps.textHeight = std::max(nv * kMmToM, 1e-6); if (nv * kMmToM >= 1e-6) ps.exactTextHeight.record(nv, ps.textHeight); changed = true;
+                    setDim(ps.textHeight, ps.exactTextHeight, nv);
                 }
-                if (extractJsonNumberField(pj, "start diameter", nv))      { ps.startDiameter = std::max(nv * kMmToM, 1e-6); if (nv * kMmToM >= 1e-6) ps.exactStartDiameter.record(nv, ps.startDiameter); changed = true; }
-                if (extractJsonNumberField(pj, "end diameter", nv))        { ps.endDiameter = std::max(nv * kMmToM, 1e-6); if (nv * kMmToM >= 1e-6) ps.exactEndDiameter.record(nv, ps.endDiameter); changed = true; }
-                if (extractJsonNumberField(pj, "pitch", nv))               { ps.pitch = std::max(nv * kMmToM, 1e-6); if (nv * kMmToM >= 1e-6) ps.exactPitch.record(nv, ps.pitch); changed = true; }
-                if (extractJsonNumberField(pj, "turns", nv))               { ps.turns = std::clamp(nv, 0.1, 256.0); changed = true; }
-                if (extractJsonNumberField(pj, "teeth", nv))               { ps.teeth = static_cast<u32>(std::max(4l, std::lround(nv))); changed = true; }
-                if (extractJsonNumberField(pj, "module", nv))              { ps.moduleMm = std::clamp(nv, 0.1, 100.0); changed = true; }
-                if (extractJsonNumberField(pj, "bore diameter", nv))       { ps.boreDiameter = std::max(nv * kMmToM, 0.0); if (nv >= 0.0) ps.exactBoreDiameter.record(nv, ps.boreDiameter); changed = true; }
-                if (extractJsonStringField(pj, "profile", sv))             { ps.pulleyProfile = sv; changed = true; }
-                if (extractJsonNumberField(pj, "angle approximation", nv)) { ps.approxAngleDeg = std::clamp(nv, 3.0, 60.0); changed = true; }
+                if (extractJsonNumberField(pj, "start diameter", nv))      setDim(ps.startDiameter, ps.exactStartDiameter, nv);
+                if (extractJsonNumberField(pj, "end diameter", nv))        setDim(ps.endDiameter, ps.exactEndDiameter, nv);
+                if (extractJsonNumberField(pj, "pitch", nv))               setDim(ps.pitch, ps.exactPitch, nv);
+                if (extractJsonNumberField(pj, "turns", nv))               setDbl(ps.turns, std::clamp(nv, 0.1, 256.0));
+                if (extractJsonNumberField(pj, "teeth", nv))               setEq(ps.teeth, static_cast<u32>(std::max(4l, std::lround(nv))));
+                if (extractJsonNumberField(pj, "module", nv))              setDbl(ps.moduleMm, std::clamp(nv, 0.1, 100.0));
+                if (extractJsonNumberField(pj, "bore diameter", nv))       setDim(ps.boreDiameter, ps.exactBoreDiameter, nv, 0.0);
+                if (extractJsonStringField(pj, "profile", sv))             setEq(ps.pulleyProfile, sv);
+                if (extractJsonNumberField(pj, "angle approximation", nv)) setDbl(ps.approxAngleDeg, std::clamp(nv, 3.0, 60.0));
                 if (changed) {
                     scene.setParamSplineDesc(id, ps, false);
                     scene.markCadDirty();
@@ -1030,52 +1054,51 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 auto sd = *cur;
                 if (extractJsonNumberField(pj, "angle approximation", nv)) {
                     const f64 ang = std::clamp(nv, 3.0, 60.0);
-                    sd.approxAngleDeg = ang;
-                    sd.cage.approxAngle = ang;
-                    for (auto& seg : sd.cage.segments) seg.approxAngle = ang;
-                    scene.setSplineData(id, sd, false);
-                    scene.markCadDirty();
-                    changed = true;
+                    if (std::abs(sd.approxAngleDeg - ang) > 1e-12) {
+                        sd.approxAngleDeg = ang;
+                        sd.cage.approxAngle = ang;
+                        for (auto& seg : sd.cage.segments) seg.approxAngle = ang;
+                        scene.setSplineData(id, sd, false);
+                        scene.markCadDirty();
+                        changed = true;
+                    }
                 }
             }
         } else if (kind == EntityKind::SplinePatch) {
             if (const auto* cur = scene.splinePatchParams(id)) {
                 auto sp = *cur;
                 if (extractJsonStringField(pj, "mode", sv)) {
-                    sp.mode = (toLowerCopy(sv) == "organic") ? SplinePatchMode::Organic : SplinePatchMode::Cad;
-                    changed = true;
+                    setEq(sp.mode, (toLowerCopy(sv) == "organic") ? SplinePatchMode::Organic : SplinePatchMode::Cad);
                 }
                 if (extractJsonNumberField(pj, "subdivision", nv) || extractJsonNumberField(pj, "subdiv", nv)) {
-                    sp.subdiv = static_cast<u32>(std::clamp(std::lround(nv), 1l, 256l));
-                    changed = true;
+                    setEq(sp.subdiv, static_cast<u32>(std::clamp(std::lround(nv), 1l, 256l)));
                 }
-                if (extractJsonBoolField(pj, "auto lod", bv)) { sp.autoLod = bv; changed = true; }
+                if (extractJsonBoolField(pj, "auto lod", bv)) setEq(sp.autoLod, bv);
                 if (changed) { scene.setSplinePatchParams(id, sp, false); scene.markCadDirty(); }
             }
         } else if (kind == EntityKind::Extrude) {
             if (const auto* cur = scene.extrudeParams(id)) {
                 auto ep = *cur;
-                if (extractJsonNumberField(pj, "offset", nv))       { ep.depth = nv * kMmToM; changed = true; }
-                if (extractJsonBoolField(pj, "start cap", bv))      { ep.capStart = bv; changed = true; }
-                if (extractJsonBoolField(pj, "end cap", bv))        { ep.capEnd = bv; changed = true; }
-                if (extractJsonNumberField(pj, "start fillet", nv)) { ep.startBevelSize = std::max(0.0, nv * kMmToM); changed = true; }
-                if (extractJsonNumberField(pj, "end fillet", nv))   { ep.endBevelSize = std::max(0.0, nv * kMmToM); changed = true; }
-                if (extractJsonStringField(pj, "start fillet type", sv)) { ep.startBevelRound = (toLowerCopy(sv) == "round"); changed = true; }
-                if (extractJsonStringField(pj, "end fillet type", sv))   { ep.endBevelRound = (toLowerCopy(sv) == "round"); changed = true; }
+                if (extractJsonNumberField(pj, "offset", nv))       setDbl(ep.depth, nv * kMmToM);
+                if (extractJsonBoolField(pj, "start cap", bv))      setEq(ep.capStart, bv);
+                if (extractJsonBoolField(pj, "end cap", bv))        setEq(ep.capEnd, bv);
+                if (extractJsonNumberField(pj, "start fillet", nv)) setDbl(ep.startBevelSize, std::max(0.0, nv * kMmToM));
+                if (extractJsonNumberField(pj, "end fillet", nv))   setDbl(ep.endBevelSize, std::max(0.0, nv * kMmToM));
+                if (extractJsonStringField(pj, "start fillet type", sv)) setEq(ep.startBevelRound, (toLowerCopy(sv) == "round"));
+                if (extractJsonStringField(pj, "end fillet type", sv))   setEq(ep.endBevelRound, (toLowerCopy(sv) == "round"));
                 if (changed) { scene.setExtrudeParams(id, ep, false); scene.markCadDirty(); }
             }
         } else if (kind == EntityKind::Lathe) {
             if (const auto* cur = scene.latheParams(id)) {
                 auto lp = *cur;
-                if (extractJsonNumberField(pj, "angle", nv))    { lp.angleDeg = std::clamp(nv, 0.0, 360.0); changed = true; }
+                if (extractJsonNumberField(pj, "angle", nv))    setDbl(lp.angleDeg, std::clamp(nv, 0.0, 360.0));
                 if (changed) { scene.setLatheParams(id, lp, false); scene.markCadDirty(); }
             }
         } else if (kind == EntityKind::Sweep) {
             if (const auto* cur = scene.sweepParams(id)) {
                 auto swp = *cur;
                 if (extractJsonStringField(pj, "movement", sv)) {
-                    swp.parallelMovement = (toLowerCopy(sv) == "parallel");
-                    changed = true;
+                    setEq(swp.parallelMovement, (toLowerCopy(sv) == "parallel"));
                 }
                 if (changed) { scene.setSweepParams(id, swp, false); scene.markCadDirty(); }
             }
@@ -1084,30 +1107,29 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 auto bp = *cur;
                 if (extractJsonStringField(pj, "op", sv) || extractJsonStringField(pj, "operation", sv)) {
                     const std::string lo = toLowerCopy(sv);
-                    bp.op = (lo == "union") ? cad::BooleanOp::Union : (lo == "intersect" ? cad::BooleanOp::Intersect : cad::BooleanOp::Subtract);
-                    changed = true;
+                    setEq(bp.op, (lo == "union") ? cad::BooleanOp::Union : (lo == "intersect" ? cad::BooleanOp::Intersect : cad::BooleanOp::Subtract));
                 }
                 if (changed) { scene.setBooleanParams(id, bp, false); scene.markCadDirty(); }
             }
         } else if (kind == EntityKind::Unite) {
             if (const auto* cur = scene.uniteParams(id)) {
                 auto up = *cur;
-                if (extractJsonNumberField(pj, "resolution", nv)) { up.resolution = static_cast<u32>(std::clamp(std::lround(nv), 8l, 2048l)); changed = true; }
-                if (extractJsonNumberField(pj, "smoothing", nv))  { up.smoothing = std::max(0.0, nv * kMmToM); changed = true; }
-                if (extractJsonNumberField(pj, "optimize", nv))   { up.optimize = static_cast<u32>(std::clamp(std::lround(nv), 0l, 100l)); changed = true; }
-                if (extractJsonBoolField(pj, "fast", bv))         { up.fast = bv; changed = true; }
+                if (extractJsonNumberField(pj, "resolution", nv)) setEq(up.resolution, static_cast<u32>(std::clamp(std::lround(nv), 8l, 2048l)));
+                if (extractJsonNumberField(pj, "smoothing", nv))  setDbl(up.smoothing, std::max(0.0, nv * kMmToM));
+                if (extractJsonNumberField(pj, "optimize", nv))   setEq(up.optimize, static_cast<u32>(std::clamp(std::lround(nv), 0l, 100l)));
+                if (extractJsonBoolField(pj, "fast", bv))         setEq(up.fast, bv);
                 if (changed) { scene.setUniteParams(id, up, false); scene.markCadDirty(); }
             }
         } else if (kind == EntityKind::Symmetry) {
             if (const auto* cur = scene.symmetryParams(id)) {
                 auto sp = *cur;
-                if (extractJsonBoolField(pj, "X", bv) || extractJsonBoolField(pj, "x", bv)) { sp.axisX = bv; changed = true; }
-                if (extractJsonBoolField(pj, "Y", bv) || extractJsonBoolField(pj, "y", bv)) { sp.axisY = bv; changed = true; }
-                if (extractJsonBoolField(pj, "Z", bv) || extractJsonBoolField(pj, "z", bv)) { sp.axisZ = bv; changed = true; }
-                if (extractJsonNumberField(pj, "offset", nv)) { sp.offset = nv * kMmToM; changed = true; }
-                if (extractJsonBoolField(pj, "weld", bv)) { sp.weld = bv; changed = true; }
+                if (extractJsonBoolField(pj, "X", bv) || extractJsonBoolField(pj, "x", bv)) setEq(sp.axisX, bv);
+                if (extractJsonBoolField(pj, "Y", bv) || extractJsonBoolField(pj, "y", bv)) setEq(sp.axisY, bv);
+                if (extractJsonBoolField(pj, "Z", bv) || extractJsonBoolField(pj, "z", bv)) setEq(sp.axisZ, bv);
+                if (extractJsonNumberField(pj, "offset", nv)) setDbl(sp.offset, nv * kMmToM);
+                if (extractJsonBoolField(pj, "weld", bv)) setEq(sp.weld, bv);
                 if (extractJsonBoolField(pj, "Morph symmetry", bv) || extractJsonBoolField(pj, "morph symmetry", bv)) {
-                    sp.morphSymmetry = bv; changed = true;
+                    setEq(sp.morphSymmetry, bv);
                 }
                 if (changed) scene.setSymmetryParams(id, sp, false);
             }
@@ -1116,46 +1138,42 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 auto cp = *cur;
                 if (extractJsonStringField(pj, "type", sv) || extractJsonStringField(pj, "mode", sv)) {
                     const std::string lo = toLowerCopy(sv);
-                    cp.mode = (lo == "radial") ? ClonerMode::Radial : (lo == "object" || lo == "surface" ? ClonerMode::Surface : (lo == "linear" ? ClonerMode::Linear : ClonerMode::Grid));
-                    changed = true;
+                    setEq(cp.mode, (lo == "radial") ? ClonerMode::Radial : (lo == "object" || lo == "surface" ? ClonerMode::Surface : (lo == "linear" ? ClonerMode::Linear : ClonerMode::Grid)));
                 }
                 if (extractJsonNumberField(pj, "count", nv)) {
                     const u32 c = clonerCount(nv);
-                    if (cp.mode == ClonerMode::Linear) cp.countX = c;
-                    else cp.radialOrObjectCount = c;
-                    changed = true;
+                    if (cp.mode == ClonerMode::Linear) setEq(cp.countX, c);
+                    else setEq(cp.radialOrObjectCount, c);
                 }
-                if (extractJsonNumberField(pj, "count x", nv))   { cp.countX = clonerCount(nv); changed = true; }
-                if (extractJsonNumberField(pj, "count y", nv))   { cp.countY = clonerCount(nv); changed = true; }
-                if (extractJsonNumberField(pj, "count z", nv))   { cp.countZ = clonerCount(nv); changed = true; }
-                if (extractJsonNumberField(pj, "spacing x", nv)) { cp.spacing.x = nv * kMmToM; changed = true; }
-                if (extractJsonNumberField(pj, "spacing y", nv)) { cp.spacing.y = nv * kMmToM; changed = true; }
-                if (extractJsonNumberField(pj, "spacing z", nv)) { cp.spacing.z = nv * kMmToM; changed = true; }
-                if (extractJsonNumberField(pj, "radius", nv))    { cp.radius = nv * kMmToM; changed = true; }
-                if (extractJsonNumberField(pj, "angle", nv))     { cp.endAngleDeg = nv; changed = true; }
+                if (extractJsonNumberField(pj, "count x", nv))   setEq(cp.countX, clonerCount(nv));
+                if (extractJsonNumberField(pj, "count y", nv))   setEq(cp.countY, clonerCount(nv));
+                if (extractJsonNumberField(pj, "count z", nv))   setEq(cp.countZ, clonerCount(nv));
+                if (extractJsonNumberField(pj, "spacing x", nv)) setDbl(cp.spacing.x, nv * kMmToM);
+                if (extractJsonNumberField(pj, "spacing y", nv)) setDbl(cp.spacing.y, nv * kMmToM);
+                if (extractJsonNumberField(pj, "spacing z", nv)) setDbl(cp.spacing.z, nv * kMmToM);
+                if (extractJsonNumberField(pj, "radius", nv))    setDbl(cp.radius, nv * kMmToM);
+                if (extractJsonNumberField(pj, "angle", nv))     setDbl(cp.endAngleDeg, nv);
                 if (extractJsonStringField(pj, "object", sv)) {
-                    cp.targetGuid = (sv.empty() || sv == "Drop object") ? Guid128{} : resolveGuidRef(sv);
-                    changed = true;
+                    setEq(cp.targetGuid, (sv.empty() || sv == "Drop object") ? Guid128{} : resolveGuidRef(sv));
                 }
-                if (extractJsonNumberField(pj, "seed", nv))      { cp.seed = clonerSeed(nv); changed = true; }
-                if (extractJsonBoolField(pj, "uniform scale", bv)) { cp.uniformScale = bv; changed = true; }
-                if (extractJsonNumberField(pj, "random position x", nv)) { cp.randomPos.x = std::max(0.0, nv * kMmToM); changed = true; }
-                if (extractJsonNumberField(pj, "random position y", nv)) { cp.randomPos.y = std::max(0.0, nv * kMmToM); changed = true; }
-                if (extractJsonNumberField(pj, "random position z", nv)) { cp.randomPos.z = std::max(0.0, nv * kMmToM); changed = true; }
-                if (extractJsonNumberField(pj, "random angle x", nv) || extractJsonNumberField(pj, "random rotation x", nv)) { cp.randomAngleDeg.x = std::max(0.0, nv); changed = true; }
-                if (extractJsonNumberField(pj, "random angle y", nv) || extractJsonNumberField(pj, "random rotation y", nv)) { cp.randomAngleDeg.y = std::max(0.0, nv); changed = true; }
-                if (extractJsonNumberField(pj, "random angle z", nv) || extractJsonNumberField(pj, "random rotation z", nv)) { cp.randomAngleDeg.z = std::max(0.0, nv); changed = true; }
-                if (extractJsonNumberField(pj, "random scale x", nv)) { cp.randomScale.x = std::clamp(nv, 0.0, 99.9); changed = true; }
-                if (extractJsonNumberField(pj, "random scale y", nv)) { cp.randomScale.y = std::clamp(nv, 0.0, 99.9); changed = true; }
-                if (extractJsonNumberField(pj, "random scale z", nv)) { cp.randomScale.z = std::clamp(nv, 0.0, 99.9); changed = true; }
-                if (extractJsonNumberField(pj, "step", nv))   { cp.splineStep = std::max(kClonerMinStep, nv * kMmToM); changed = true; }
-                if (extractJsonNumberField(pj, "offset", nv)) { cp.splineOffset = nv * kMmToM; changed = true; }
-                if (extractJsonStringField(pj, "align", sv))  { cp.splineAlignTangent = (toLowerCopy(sv) == "tangent"); changed = true; }
-                if (extractJsonBoolField(pj, "align", bv))    { cp.alignToCircle = bv; changed = true; }
+                if (extractJsonNumberField(pj, "seed", nv))      setEq(cp.seed, clonerSeed(nv));
+                if (extractJsonBoolField(pj, "uniform scale", bv)) setEq(cp.uniformScale, bv);
+                if (extractJsonNumberField(pj, "random position x", nv)) setDbl(cp.randomPos.x, std::max(0.0, nv * kMmToM));
+                if (extractJsonNumberField(pj, "random position y", nv)) setDbl(cp.randomPos.y, std::max(0.0, nv * kMmToM));
+                if (extractJsonNumberField(pj, "random position z", nv)) setDbl(cp.randomPos.z, std::max(0.0, nv * kMmToM));
+                if (extractJsonNumberField(pj, "random angle x", nv) || extractJsonNumberField(pj, "random rotation x", nv)) setDbl(cp.randomAngleDeg.x, std::max(0.0, nv));
+                if (extractJsonNumberField(pj, "random angle y", nv) || extractJsonNumberField(pj, "random rotation y", nv)) setDbl(cp.randomAngleDeg.y, std::max(0.0, nv));
+                if (extractJsonNumberField(pj, "random angle z", nv) || extractJsonNumberField(pj, "random rotation z", nv)) setDbl(cp.randomAngleDeg.z, std::max(0.0, nv));
+                if (extractJsonNumberField(pj, "random scale x", nv)) setDbl(cp.randomScale.x, std::clamp(nv, 0.0, 99.9));
+                if (extractJsonNumberField(pj, "random scale y", nv)) setDbl(cp.randomScale.y, std::clamp(nv, 0.0, 99.9));
+                if (extractJsonNumberField(pj, "random scale z", nv)) setDbl(cp.randomScale.z, std::clamp(nv, 0.0, 99.9));
+                if (extractJsonNumberField(pj, "step", nv))   setDbl(cp.splineStep, std::max(kClonerMinStep, nv * kMmToM));
+                if (extractJsonNumberField(pj, "offset", nv)) setDbl(cp.splineOffset, nv * kMmToM);
+                if (extractJsonStringField(pj, "align", sv))  setEq(cp.splineAlignTangent, (toLowerCopy(sv) == "tangent"));
+                if (extractJsonBoolField(pj, "align", bv))    setEq(cp.alignToCircle, bv);
                 if (extractJsonStringField(pj, "distribution", sv)) {
                     const std::string ld = toLowerCopy(sv);
-                    cp.surfaceDistribution = (ld == "vertex") ? 1u : (ld == "edge" ? 2u : (ld == "poisson" ? 3u : 0u));
-                    changed = true;
+                    setEq(cp.surfaceDistribution, static_cast<u8>((ld == "vertex") ? 1u : (ld == "edge" ? 2u : (ld == "poisson" ? 3u : 0u))));
                 }
                 if (changed) scene.setClonerParams(id, cp, false);
             }
@@ -1163,52 +1181,54 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             if (const auto* cur = scene.instanceParams(id)) {
                 auto ip = *cur;
                 if (extractJsonStringField(pj, "object", sv)) {
-                    ip.sourceGuid = resolveGuidRef(sv);
-                    if (ip.sourceGuid.isValid()) ip.externalFile.clear(); // Mutual exclusivity (AGENTS.md)
-                    changed = true;
+                    const Guid128 nextG = resolveGuidRef(sv);
+                    if (ip.sourceGuid != nextG) { ip.sourceGuid = nextG; changed = true; }
+                    if (ip.sourceGuid.isValid() && !ip.externalFile.empty()) { ip.externalFile.clear(); changed = true; }
                 }
                 if (extractJsonStringField(pj, "file", sv) || extractJsonStringField(pj, "path", sv)) {
-                    ip.externalFile = sv;
-                    if (!ip.externalFile.empty()) ip.sourceGuid = Guid128{}; // Mutual exclusivity
-                    changed = true;
+                    if (ip.externalFile != sv) { ip.externalFile = sv; changed = true; }
+                    if (!ip.externalFile.empty() && ip.sourceGuid.isValid()) { ip.sourceGuid = Guid128{}; changed = true; }
                 }
                 if (changed) scene.setInstanceParams(id, ip, false);
             }
         } else if (kind == EntityKind::Camera) {
             if (const auto* cur = scene.cameraParams(id)) {
                 auto cp = *cur;
-                if (extractJsonNumberField(pj, "resolution x", nv)) { cp.resX = static_cast<u32>(std::clamp<i64>(std::llround(nv), 8ll, 8192ll)); changed = true; }
-                if (extractJsonNumberField(pj, "resolution y", nv)) { cp.resY = static_cast<u32>(std::clamp<i64>(std::llround(nv), 8ll, 8192ll)); changed = true; }
-                if (extractJsonNumberField(pj, "samples", nv))      { cp.samples = static_cast<u32>(std::clamp<i64>(std::llround(nv), 1ll, static_cast<i64>(INT32_MAX))); changed = true; }
-                if (extractJsonStringField(pj, "renderer", sv))     { cp.usePathTracer = (toLowerCopy(sv).find("viewport") == std::string::npos); changed = true; }
-                if (extractJsonStringField(pj, "realtime", sv))     { cp.realtime = (toLowerCopy(sv) == "on"); changed = true; }
-                else if (extractJsonBoolField(pj, "realtime", bv))  { cp.realtime = bv; changed = true; }
+                if (extractJsonNumberField(pj, "resolution x", nv)) setEq(cp.resX, static_cast<u32>(std::clamp<i64>(std::llround(nv), 8ll, 8192ll)));
+                if (extractJsonNumberField(pj, "resolution y", nv)) setEq(cp.resY, static_cast<u32>(std::clamp<i64>(std::llround(nv), 8ll, 8192ll)));
+                if (extractJsonNumberField(pj, "samples", nv))      setEq(cp.samples, static_cast<u32>(std::clamp<i64>(std::llround(nv), 1ll, static_cast<i64>(INT32_MAX))));
+                if (extractJsonStringField(pj, "renderer", sv))     setEq(cp.usePathTracer, (toLowerCopy(sv).find("viewport") == std::string::npos));
+                if (extractJsonStringField(pj, "realtime", sv))     setEq(cp.realtime, (toLowerCopy(sv) == "on"));
+                else if (extractJsonBoolField(pj, "realtime", bv))  setEq(cp.realtime, bv);
                 if (extractJsonStringField(pj, "realtime during navigation", sv) || extractJsonStringField(pj, "navigation realtime", sv)) {
-                    cp.realtimeDuringNav = (toLowerCopy(sv) == "on"); changed = true;
+                    setEq(cp.realtimeDuringNav, (toLowerCopy(sv) == "on"));
                 } else if (extractJsonBoolField(pj, "realtime during navigation", bv) || extractJsonBoolField(pj, "navigation realtime", bv)) {
-                    cp.realtimeDuringNav = bv; changed = true;
+                    setEq(cp.realtimeDuringNav, bv);
                 }
-                if (extractJsonStringField(pj, "environment", sv))       { cp.environment = sv; changed = true; }
-                if (extractJsonStringField(pj, "environment image", sv)) { cp.envImagePath = sv; changed = true; }
-                if (extractJsonNumberField(pj, "fov", nv))               { cp.fovDeg = std::clamp(nv, 5.0, 160.0); changed = true; }
+                if (extractJsonStringField(pj, "environment", sv))       setEq(cp.environment, sv);
+                if (extractJsonStringField(pj, "environment image", sv)) setEq(cp.envImagePath, sv);
+                if (extractJsonNumberField(pj, "fov", nv))               setDbl(cp.fovDeg, std::clamp(nv, 5.0, 160.0));
                 if (changed) scene.setCameraParams(id, cp, false);
             }
         } else if (kind == EntityKind::Light) {
             if (const auto* cur = scene.lightParams(id)) {
                 auto lp = *cur;
-                if (extractJsonNumberField(pj, "intensity", nv))    { lp.intensity = static_cast<f32>(std::max(0.0, nv / 100.0)); changed = true; }
+                if (extractJsonNumberField(pj, "intensity", nv))    setFlt(lp.intensity, static_cast<f32>(std::max(0.0, nv / 100.0)));
                 if (extractJsonNumberField(pj, "angular size", nv) || extractJsonNumberField(pj, "radius", nv)) {
-                    lp.radius = static_cast<f32>(std::max(0.0, nv)); changed = true;
+                    setFlt(lp.radius, static_cast<f32>(std::max(0.0, nv)));
                 }
                 if (extractJsonNumberField(pj, "temperature K", nv) || extractJsonNumberField(pj, "temperature k", nv) ||
                     extractJsonNumberField(pj, "temperature", nv)) {
-                    lp.temperatureK = static_cast<f32>(std::clamp(nv, 1000.0, 40000.0));
-                    lp.color        = kelvinToLinearRgb(lp.temperatureK);
-                    changed = true;
+                    const f32 nextK = static_cast<f32>(std::clamp(nv, 1000.0, 40000.0));
+                    if (std::abs(lp.temperatureK - nextK) > 1e-4f) {
+                        lp.temperatureK = nextK;
+                        lp.color        = kelvinToLinearRgb(lp.temperatureK);
+                        changed = true;
+                    }
                 }
-                if (extractJsonBoolField(pj, "point", bv))          { lp.kind = bv ? LightKind::Point : LightKind::Directional; changed = true; }
+                if (extractJsonBoolField(pj, "point", bv))          setEq(lp.kind, bv ? LightKind::Point : LightKind::Directional);
                 if (extractJsonBoolField(pj, "show helper", bv) || extractJsonBoolField(pj, "helper", bv)) {
-                    lp.showHelper = bv; changed = true;
+                    setEq(lp.showHelper, bv);
                 }
                 if (changed) scene.setLightParams(id, lp, false);
             }
@@ -1218,35 +1238,37 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 if (extractJsonStringField(pj, "type", sv) || extractJsonStringField(pj, "preset", sv)) {
                     const std::string oldDefaultName = plants::plantPresetDisplayName(cur->preset);
                     const auto nextPreset = plants::parsePlantPreset(sv);
-                    pp = plants::defaultPlantParams(nextPreset, cur->unitScale);
-                    // Preserve user common parameters across preset switches (canonical HTML presetPatch!)
-                    pp.seed            = cur->seed;
-                    pp.growth          = cur->growth;
-                    pp.dayOfYear       = cur->dayOfYear;
-                    pp.density         = cur->density;
-                    pp.twigThickness   = cur->twigThickness;
-                    pp.creaseAngleDeg  = cur->creaseAngleDeg;
-                    const u32 slot = scene.toDense(id);
-                    if (scene.names()[slot] == oldDefaultName) {
-                        scene.setName(id, plants::plantPresetDisplayName(nextPreset));
+                    if (nextPreset != cur->preset) {
+                        pp = plants::defaultPlantParams(nextPreset, cur->unitScale);
+                        // Preserve user common parameters across preset switches (canonical HTML presetPatch!)
+                        pp.seed            = cur->seed;
+                        pp.growth          = cur->growth;
+                        pp.dayOfYear       = cur->dayOfYear;
+                        pp.density         = cur->density;
+                        pp.twigThickness   = cur->twigThickness;
+                        pp.creaseAngleDeg  = cur->creaseAngleDeg;
+                        const u32 slot = scene.toDense(id);
+                        if (scene.names()[slot] == oldDefaultName) {
+                            scene.setName(id, plants::plantPresetDisplayName(nextPreset));
+                        }
+                        changed = true;
                     }
-                    changed = true;
                 }
-                if (extractJsonNumberField(pj, "height", nv))           { pp.heightMm = std::clamp(nv, 100.0, 100000.0); changed = true; }
-                if (extractJsonNumberField(pj, "trunks", nv))           { pp.trunks = static_cast<u32>(std::clamp(std::lround(nv), 1l, 8l)); changed = true; }
-                if (extractJsonNumberField(pj, "spread", nv))           { pp.spread = std::clamp(nv, 0.0, 100.0); changed = true; }
-                if (extractJsonNumberField(pj, "conifer shape", nv))    { pp.coniferShape = std::clamp(nv, 0.0, 100.0); changed = true; }
-                if (extractJsonNumberField(pj, "branching", nv))        { pp.branching = std::clamp(nv, 0.0, 100.0); changed = true; }
-                if (extractJsonNumberField(pj, "crookedness", nv))      { pp.crookedness = std::clamp(nv, 0.0, 100.0); changed = true; }
-                if (extractJsonNumberField(pj, "trunk thickness", nv))  { pp.trunkThickness = std::clamp(nv, 0.0, 100.0); changed = true; }
-                if (extractJsonNumberField(pj, "growth", nv))           { pp.growth = std::clamp(nv, 0.0, 100.0); changed = true; }
-                if (extractJsonNumberField(pj, "day of year", nv))      { pp.dayOfYear = std::round(std::clamp(nv, 1.0, 365.0)); changed = true; }
-                if (extractJsonNumberField(pj, "twig thickness", nv))   { pp.twigThickness = std::clamp(nv, 0.0, 100.0); changed = true; }
+                if (extractJsonNumberField(pj, "height", nv))           setDbl(pp.heightMm, std::clamp(nv, 100.0, 100000.0));
+                if (extractJsonNumberField(pj, "trunks", nv))           setEq(pp.trunks, static_cast<u32>(std::clamp(std::lround(nv), 1l, 8l)));
+                if (extractJsonNumberField(pj, "spread", nv))           setDbl(pp.spread, std::clamp(nv, 0.0, 100.0));
+                if (extractJsonNumberField(pj, "conifer shape", nv))    setDbl(pp.coniferShape, std::clamp(nv, 0.0, 100.0));
+                if (extractJsonNumberField(pj, "branching", nv))        setDbl(pp.branching, std::clamp(nv, 0.0, 100.0));
+                if (extractJsonNumberField(pj, "crookedness", nv))      setDbl(pp.crookedness, std::clamp(nv, 0.0, 100.0));
+                if (extractJsonNumberField(pj, "trunk thickness", nv))  setDbl(pp.trunkThickness, std::clamp(nv, 0.0, 100.0));
+                if (extractJsonNumberField(pj, "growth", nv))           setDbl(pp.growth, std::clamp(nv, 0.0, 100.0));
+                if (extractJsonNumberField(pj, "day of year", nv))      setDbl(pp.dayOfYear, std::round(std::clamp(nv, 1.0, 365.0)));
+                if (extractJsonNumberField(pj, "twig thickness", nv))   setDbl(pp.twigThickness, std::clamp(nv, 0.0, 100.0));
                 if (extractJsonNumberField(pj, "leaf density", nv) || extractJsonNumberField(pj, "density", nv)) {
-                    pp.density = std::clamp(nv, 0.0, 100.0); changed = true;
+                    setDbl(pp.density, std::clamp(nv, 0.0, 100.0));
                 }
-                if (extractJsonNumberField(pj, "leaf slenderness", nv)) { pp.leafSlenderness = std::clamp(nv, 0.0, 100.0); changed = true; }
-                if (extractJsonNumberField(pj, "seed", nv))             { pp.seed = static_cast<u32>(std::clamp<i64>(std::llround(nv), 0ll, 99999ll)); changed = true; }
+                if (extractJsonNumberField(pj, "leaf slenderness", nv)) setDbl(pp.leafSlenderness, std::clamp(nv, 0.0, 100.0));
+                if (extractJsonNumberField(pj, "seed", nv))             setEq(pp.seed, static_cast<u32>(std::clamp<i64>(std::llround(nv), 0ll, 99999ll)));
                 if (changed) { scene.setPlantParams(id, pp, false); scene.markCadDirty(); }
             }
         } else if (kind == EntityKind::StockAsset) {
@@ -1741,9 +1763,11 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 if (!parseSimpleJson(*pj, pobj) || pobj.k != SimpleJson::K::Obj) {
                     return {false, "params must be a JSON object"};
                 }
-                if (kind == EntityKind::Extrude || kind == EntityKind::Lathe || kind == EntityKind::Sweep) {
+                if (!pluginAuthoring(scene, id).has_value()) {
                     std::string error;
-                    if (!validateCanonicalParamsKeys(canonicalObjectType(scene, id), *pj, error)) return {false, error};
+                    if (!validateCanonicalParamsKeys(canonicalObjectType(scene, id), *pj, error)) {
+                        return {false, error, {}, "INVALID_ARGUMENT"};
+                    }
                 }
                 if (kind == EntityKind::ParamSolid) {
                     if (const auto* cur = scene.paramSolidDesc(id)) {
@@ -1775,10 +1799,11 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                         }
                         if (refG == g) return {false, "Instance cannot reference itself (cycle rejected)"};
                         const EntityId targetE = refG.isValid() ? scene.findByGuid(refG) : EntityId::invalid();
-                        if (targetE.isValid() && scene.isAlive(targetE)) {
-                            if (!scene.isInstanceLinkValid(id, targetE, afterPar)) {
-                                return {false, "Instance reference would create a cycle", {}, "INVALID_ARGUMENT"};
-                            }
+                        if (!targetE.isValid() || !scene.isAlive(targetE)) {
+                            return {false, "Instance source object not found", {}, "NOT_FOUND"};
+                        }
+                        if (!scene.isInstanceLinkValid(id, targetE, afterPar)) {
+                            return {false, "Instance reference would create a cycle", {}, "INVALID_ARGUMENT"};
                         }
                     }
                 } else if (kind == EntityKind::Target && !readTargetReference(scene, pobj, reference)) {
@@ -1809,6 +1834,8 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             bool paramsChanged = false;
             if (const auto* pj = CommandBus::getArg<std::string>(args, "params"); editsParams && pj && !pj->empty()) {
                 paramsChanged = applyCanonicalParamsJson(id, *pj);
+                // Re-read name after params apply so Hardware/Plant auto-renames are captured for Redo (C-10 / C1-09).
+                afterName = scene.names()[scene.toDense(id)];
                 if (paramsChanged && meshes && scene.hasCadGenerators()) {
                     std::vector<u32> reb;
                     scene.evaluateCadGenerators(*meshes, reb);

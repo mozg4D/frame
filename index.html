@@ -17182,11 +17182,14 @@ function frameTrimUIUndo() {
   }
   // Reserving space can release an archived member of the same transaction.
   if(total>limit)total=window.frameUIUndoBytes();
-  for (const [stack, sequences] of [[undoStack, frameUIUndoSequence], [redoStack, frameUIRedoSequence]])
-    while (stack.length && (snapshotBytes() > frameHistoryBudget.uiBytes || total > limit)) {
-    const mixed=evict(stack,sequences);
-    total = window.frameUIUndoBytes();
-    if(mixed)limit=window.frameEngine.reserveUIUndo(total);
+  for (const [stack, sequences] of [[undoStack, frameUIUndoSequence], [redoStack, frameUIRedoSequence]]) {
+    // Protect the most-recent just-undone entry on redoStack from immediate budget eviction (PWA-BUDGET-04).
+    const minKeep = stack === redoStack ? 1 : 0;
+    while (stack.length > minKeep && (snapshotBytes() > frameHistoryBudget.uiBytes || total > limit)) {
+      const mixed=evict(stack,sequences);
+      total = window.frameUIUndoBytes();
+      if(mixed)limit=window.frameEngine.reserveUIUndo(total);
+    }
   }
   while (total > limit && window.frameEngine?.retirePluginHistory?.()) {
     total = window.frameUIUndoBytes();
