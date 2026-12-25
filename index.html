@@ -19296,21 +19296,54 @@ async function connectObjectsNow(targets){
           if (!d) throw Error('Spline is not ready');
           return frameEngine.splineInFrame(d, q.nativeHash, first.nativeHash);
         }
-      ), kind === 'spline_patch');
+      ), kind === 'spline_patch'),
+      removedPre = new Set(list.slice(1).map(n => n.id)),
+      sourcesPre = new Set(list.flatMap(n => n.type === 'spline_patch' ? [FrameSpline.sourceNode(n)].filter(Boolean).map(c => c.id) : [])),
+      mul12 = (a, b) => [
+        a[0]*b[0]+a[3]*b[1]+a[6]*b[2], a[1]*b[0]+a[4]*b[1]+a[7]*b[2], a[2]*b[0]+a[5]*b[1]+a[8]*b[2],
+        a[0]*b[3]+a[3]*b[4]+a[6]*b[5], a[1]*b[3]+a[4]*b[4]+a[7]*b[5], a[2]*b[3]+a[5]*b[4]+a[8]*b[5],
+        a[0]*b[6]+a[3]*b[7]+a[6]*b[8], a[1]*b[6]+a[4]*b[7]+a[7]*b[8], a[2]*b[6]+a[5]*b[7]+a[8]*b[8],
+        a[0]*b[9]+a[3]*b[10]+a[6]*b[11]+a[9], a[1]*b[9]+a[4]*b[10]+a[7]*b[11]+a[10], a[2]*b[9]+a[5]*b[10]+a[8]*b[11]+a[11]
+      ],
+      inv12 = m => {
+        const a=m[0],d=m[1],g=m[2],b=m[3],e=m[4],h=m[5],c=m[6],f=m[7],i=m[8];
+        const a00=e*i-f*h,a01=-(d*i-f*g),a02=d*h-e*g,det=a*a00+b*a01+c*a02;
+        if (!Number.isFinite(det) || Math.abs(det) < 1e-24) throw Error('Cannot invert transform');
+        const inv=1/det;
+        const r00=a00*inv,r01=(c*h-b*i)*inv,r02=(b*f-c*e)*inv;
+        const r10=a01*inv,r11=(a*i-c*g)*inv,r12=(c*d-a*f)*inv;
+        const r20=a02*inv,r21=(b*g-a*h)*inv,r22=(a*e-b*d)*inv;
+        const tx=m[9],ty=m[10],tz=m[11];
+        return [r00,r10,r20,r01,r11,r21,r02,r12,r22,
+          -(r00*tx+r01*ty+r02*tz),-(r10*tx+r11*ty+r12*tz),-(r20*tx+r21*ty+r22*tz)];
+      },
+      world12 = target => {
+        let m = frameEngine.packLocalFrame(target.nativeHash);
+        const seen = new Set([target.id]);
+        for (let p = node(target.parent); p && !seen.has(p.id); p = node(p.parent)) {
+          seen.add(p.id);
+          if (p.type === 'cloner') break;
+          m = mul12(frameEngine.packLocalFrame(p.nativeHash), m);
+        }
+        return m;
+      },
+      reparented = nodes.filter(n => removedPre.has(n.parent) && !sourcesPre.has(n.id)).map(n => ({
+        n,
+        local: typeof frameEngine.reparentLocalFrame === 'function'
+          ? frameEngine.reparentLocalFrame(n.nativeHash, first.nativeHash)
+          : mul12(inv12(world12(first)), world12(n))
+      }));
     commit(() => {
-        const removed = new Set(list.slice(1).map(n => n.id)),
-          sources = new Set(list.flatMap(n => n.type === 'spline_patch' ? [FrameSpline.sourceNode(n)].filter(
-              Boolean
-            ).map(c => c.id) : []));
-        for (const n of nodes)
-          if (removed.has(n.parent) && !sources.has(n.id))
-          n.parent = first.id;
+        const removed = removedPre, sources = sourcesPre;
+        for (const { n } of reparented) n.parent = first.id;
         for (const n of list) {
           frameEngine.removeSpline(n.nativeHash, kind === 'mesh');
           FrameSpline.states.delete(n.id);
         }
         nodes = nodes.filter(n => !removed.has(n.id) && !sources.has(n.id));
         first.nativeHash = FrameHash.newId();
+        for (const { n, local: childLocal } of reparented)
+          frameEngine.setLocalFrame?.(n.nativeHash, childLocal, first.nativeHash);
         for (const q of nodes)
           if (sourceRefs.has(q.params.object))
           q.params.object = first.nativeHash;
@@ -27078,7 +27111,16 @@ window.FrameSplinePhysics=(()=>{
     const active=activePhysicsNodes();
     if(!active.length){lastTimelineFrame=frame;return;}
     if(frame<=0&&!loopWrap){for(const n of active)resetNode(n);lastTimelineFrame=0;return;}
-    const steps=loopWrap?1:frame>lastTimelineFrame?Math.min(10,Math.round(frame-lastTimelineFrame)):1;
+    if(!loopWrap){
+      if(frame===lastTimelineFrame)return;
+      if(frame<lastTimelineFrame){
+        const targetSteps=Math.min(600,Math.max(0,Math.round(frame)));
+        for(const n of active){resetNode(n);for(let s=0;s<targetSteps;s++)stepNode(n,1/60);}
+        lastTimelineFrame=frame;
+        return;
+      }
+    }
+    const steps=loopWrap?1:Math.min(10,Math.max(1,Math.round(frame-lastTimelineFrame)));
     lastTimelineFrame=frame;
     for(const n of active)for(let s=0;s<steps;s++)stepNode(n,1/60);
   }
@@ -72896,8 +72938,8 @@ return splinePipelinePromise;
           nextCursor = rows.at(-1)?.cursor ?? cursor;
         return {
           ...state(),
-          events: clone(rows.filter(e => e.type !== 'message' || !a.session ||
-                !e.to || e.to === a.session || e.session === a.session)),
+          events: clone(rows.filter(e => e.type !== 'message' ||
+                !e.to || (!!a.session && (e.to === a.session || e.session === a.session)))),
           nextCursor,
           hasMore: nextCursor < cursor,
           truncated: after < oldest - 1,
@@ -73303,9 +73345,10 @@ return splinePipelinePromise;
           const failed=decision!==3; // Commit
           const groups = globalThis.frameAtomicGroups;
           const { pins } = frameAtomicHistory;
-          const finish = () => {
+          const finish = (trim = false) => {
             frameAtomicHistory = null;
             for (const snapshot of pins) frameHistoryPins.delete(snapshot);
+            if (trim) frameTrimUIUndo();
             reportUndo();
             // Forget groups once neither history branch owns any of their records.
             if (groups.size > 2 * frameHistoryBudget.steps) {
@@ -73352,7 +73395,7 @@ return splinePipelinePromise;
             }
           } else {
             releaseSavedMeta(savedMetaRedo);
-            finish();
+            finish(true);
           }
         }
         return receipt();
@@ -73701,7 +73744,8 @@ return splinePipelinePromise;
         }
     }
     if (type === 'instance') {
-      if (params.file && params.object)
+      const merged = { ...base, ...params };
+      if (merged.file && merged.object)
         fail('INVALID_ARGUMENT', 'Choose either Object or File');
       if (params.file)
         try {
@@ -74056,6 +74100,8 @@ return splinePipelinePromise;
           fail('UNSUPPORTED', 'Unsupported object type: ' + a.type);
         parameters(a.type, a.params || {});
         const parent = a.parent ? resolve(a.parent) : null, inputs = refs(a.inputs || []);
+        if (new Set(inputs).size !== inputs.length)
+          fail('INVALID_ARGUMENT', 'Duplicate generator input');
         if (inputs.length && !FrameSpline.generators.has(a.type) && !['cloner', 'symmetry'].includes(
             a.type
           ))
@@ -74083,6 +74129,11 @@ return splinePipelinePromise;
           fail('INVALID_ARGUMENT', 'Object reference does not exist');
         setViewerMode('element', 'object');
         const instanceSource = a.type === 'instance' ? objectReference(a.params?.object) : null;
+        const inputChanges = inputs.length && typeof prepareParentChange === 'function'
+          ? inputs.map(child => prepareParentChange(child, parent))
+          : null;
+        if (inputChanges && !inputChanges.every(Boolean))
+          fail('INVALID_ARGUMENT', 'Parent would create a transform cycle or invalid frame');
         const journal={createGroup:a.type==='group'};
         let n;
         commit(() => {
@@ -74098,6 +74149,17 @@ return splinePipelinePromise;
             }
             if (isSplineObject(n)) initializeSplineCreation(n);
             for (const child of inputs) child.parent = n.id;
+            if (inputChanges?.length) {
+              const moved = inputChanges.filter(c => c.changed).map(c => ({ ...c, after: n }));
+              if (moved.length) {
+                journal.parentEdits = parentJournal(moved);
+                for (const c of moved) {
+                  putFrame(c.owner.nativeHash, 'matrix', FM.unpack(c.local));
+                  nativePut(scene.records, FrameHash.K.parent, c.owner.nativeHash, FrameHash.T.id, n.nativeHash);
+                }
+                syncPoseWorld();
+              }
+            }
             if (inputs.length) {
               const set = new Set(inputs);
               nodes = [...nodes.filter(c => !set.has(c)), ...inputs];
@@ -74403,10 +74465,12 @@ return splinePipelinePromise;
             id: str, enabled: bool, defaultMass: numRange(0), gravity: vector,
             damping: unit01, stiffness: unit01, bendStiffness: unit01, followStiffness: unit01,
             substeps: intRange(1, 32), groundY: { type: ['number', 'null'] },
-            colliders: array(obj({
-                  type: choice('sphere', 'capsule'), center: vector, a: vector, b: vector,
-                  radius: { ...num, exclusiveMinimum: 0 }
-                }), 128),
+            colliders: array({
+                  anyOf: [
+                    reqObj({ type: choice('sphere'), center: vector, radius: { ...num, exclusiveMinimum: 0 } }, 'type', 'center', 'radius'),
+                    reqObj({ type: choice('capsule'), a: vector, b: vector, radius: { ...num, exclusiveMinimum: 0 } }, 'type', 'a', 'b', 'radius')
+                  ]
+                }, 128),
             remove: bool
           }, 'id'),
         false,
@@ -74478,13 +74542,15 @@ return splinePipelinePromise;
       register('animation.key',
         'Set a native PSR or numeric attribute key using the shared curve editor and editor Undo.',
         reqObj({
-            id: str, path: str, frame: integer,
+            id: str, path: str, frame: { ...integer, maximum: 10000000 },
             value: { type: ['number', 'array'], items: num, maxItems: 3 },
             interpolation: choice('soft', 'hard')
           }, 'id', 'path', 'frame', 'value'),
         false,
         async a => {
           const n = animationOwner(a.id);
+          if (a.frame < 0 || a.frame > 10000000)
+            fail('INVALID_ARGUMENT', 'Frame must be in 0..10000000');
           if (FramePlugins.dispatch('forbidAnimation', n, a.path))
             fail('INVALID_ARGUMENT', 'Only Fixed selections can animate internal transforms');
           if (frameIsPLAPath(a.path) && !n.splineData && !FrameSpline.sourceNode(n))
@@ -74501,8 +74567,11 @@ return splinePipelinePromise;
             if (!Number.isInteger(a.value) || a.value < 0 || a.value > limit)
               fail('INVALID_ARGUMENT', 'Invalid discrete attribute key');
           }
-          if (a.path === 'scale' && a.value.some(v => Math.abs(v) < 1e-9))
-            fail('INVALID_ARGUMENT', 'Scale must be nonzero');
+          if (a.path === 'scale' && a.value.some(v => !(v >= 1e-9 && v <= 1e150)))
+            fail('INVALID_ARGUMENT', 'Scale must be positive finite numbers within safe range');
+          if ((a.path === 'pos' || a.path === 'position' || a.path === 'rot' || a.path === 'rotation') &&
+              Array.isArray(a.value) && a.value.some(v => Math.abs(v) > 1e150))
+            fail('INVALID_ARGUMENT', 'Keyframe transform value overflows safe finite range');
           const before = snapshot();
           let tracks = frameChannels.get(n.id);
           if (!tracks) frameChannels.set(n.id, tracks = new Map());
@@ -74672,20 +74741,22 @@ return splinePipelinePromise;
           for (const k of ['name', 'visible'])
             if (a[k] !== undefined) FrameFields.validate(k, a[k]);
           parameters(n.type, a.params || {}, n.params);
+          let instanceRef = null;
           if (n.type === 'instance' && a.params?.object) {
             const ref = objectReference(a.params.object, a);
             if (!ref || ref === n || descendants(n.id).includes(ref.id))
               fail('INVALID_ARGUMENT', 'Invalid instance source');
+            instanceRef = ref;
           }
           const parent = a.parent ? resolve(a.parent) : null;
           const nextParent=a.parent===undefined?n.parent:parent?.id??null;
           const bind=n.type==='target'&&a.params?.object!==undefined;
-          const params=bind?targetParameters(n,nextParent,a.params):a.params;
+          const params=bind?targetParameters(n,nextParent,a.params):(instanceRef?{...a.params,object:instanceRef.nativeHash}:a.params);
           let change = a.parent !== undefined ? prepareParentChange(n, parent) : null;
           if (a.parent !== undefined && (!change || !bind&&!frameConstraintHierarchyValid(n,nextParent)))
             fail('INVALID_ARGUMENT', 'Parent would create a transform cycle or invalid frame');
           if (!FrameSpline.dependencyValid(a.parent !== undefined ? new Map([[n.id, parent?.id || null]]) : new Map(),
-              a.params?.object !== undefined ? new Map([[n.id, a.params.object]]) : new Map()
+              params?.object !== undefined ? new Map([[n.id, params.object]]) : new Map()
             ))
             fail('INVALID_ARGUMENT', 'Instance/generator dependency cycle');
           if (n.type === 'instance') {
@@ -74694,7 +74765,7 @@ return splinePipelinePromise;
               owner = node(owner.parent);
             if (owner && !['extrude', 'boolean'].includes(owner.type) &&
                 FrameSpline.generators.has(owner.type) && !FrameSpline.acceptsInput(
-                { ...n, params: { ...n.params, ...a.params } }
+                { ...n, params: { ...n.params, ...params } }
               ))
               fail('INVALID_ARGUMENT', 'Generator input Instance must reference native spline geometry');
           }
@@ -75460,6 +75531,7 @@ return splinePipelinePromise;
         return charts.map((pts,i)=>pts.map(p=>[(p[0]+placed[i].ox)/side,(p[1]+placed[i].oy)/side]));
       }
       function uvProjectPoints3D(loops3D,method,axis='y',padding=0.01,scale=1){
+        if(!Number.isFinite(scale)||!(scale>0))throw Object.assign(Error('Invalid UV scale'),{code:'INVALID_ARGUMENT'});
         if(method==='grid'){
           const count=loops3D.length,cols=Math.max(1,Math.ceil(Math.sqrt(count))),rows=Math.max(1,Math.ceil(count/cols));
           const pad=Math.max(0,Math.min(0.4,padding));
@@ -75484,12 +75556,14 @@ return splinePipelinePromise;
         if(method==='planar'){
           const ui=axis==='x'?2:0,vi=axis==='y'?2:1;
           const denom=Math.max(span[ui],span[vi])/scale;
+          if(!(denom>0&&Number.isFinite(denom)))throw Object.assign(Error('UV projection scale overflows finite range'),{code:'INVALID_ARGUMENT'});
           const pad=Math.max(0,Math.min(0.4,padding)),avail=1-2*pad;
           return loops3D.map(pts=>pts.map(p=>[pad+((p[ui]-min[ui])/denom)*avail,pad+(1-((p[vi]-min[vi])/denom))*avail]));
         }
         if(method==='box'){
           // Pack 6 directional tiles into 3x2 non-overlapping grid
           const pad=Math.max(0,Math.min(0.2,padding)),sMax=Math.max(span[0],span[1],span[2])/scale;
+          if(!(sMax>0&&Number.isFinite(sMax)))throw Object.assign(Error('UV projection scale overflows finite range'),{code:'INVALID_ARGUMENT'});
           const tw=(1-4*pad)/3,th=(1-3*pad)/2;
           return loops3D.map(pts=>{
             let nx=0,ny=0,nz=0;
@@ -75608,7 +75682,7 @@ return splinePipelinePromise;
         'Create, replace, partially update, or remove UV coordinates on a spline_patch (face-varying per cell) or polygon mesh (per triangle corner) in one native Undo.',
         reqObj({
             id: str,
-            cells: array(obj({ index: integer, edgeKey: str, uv: array(vec2, 1024) }), 200000),
+            cells: { ...array(obj({ index: integer, edgeKey: str, uv: array(vec2, 1024) }), 200000), minItems: 1 },
             triangles: array(num, 6000000),
             remove: bool
           }, 'id'),
@@ -75626,6 +75700,7 @@ return splinePipelinePromise;
         }
         if(n.type==='spline_patch'){
           if(!a.cells)fail('INVALID_ARGUMENT','spline_patch requires cells array');
+          if(!a.cells.length)fail('INVALID_ARGUMENT','cells must not be empty');
           const info=uvPatchCells(n);if(!info)fail('NOT_READY','Spline patch has no resolved cells');
           const byKeyLookup=new Map(info.fills.map(f=>[f.edgeKey,f]));
           const oldTag=n.tags.find(t=>t.kind==='uv');
@@ -75671,6 +75746,9 @@ return splinePipelinePromise;
           const subset=a.cells?a.cells:info.fills.map(f=>f.index);
           for(const ci of subset)if(ci<0||ci>=info.fills.length)fail('INVALID_ARGUMENT','Invalid cell index: '+ci);
           const projected=uvProjectPoints3D(subset.map(ci=>info.fills[ci].points),method,axis,padding,scale);
+          for(const loop of projected)for(const pt of loop)
+            if(!Number.isFinite(pt[0])||!Number.isFinite(pt[1])||!Number.isFinite(Math.fround(pt[0]))||!Number.isFinite(Math.fround(pt[1])))
+              fail('INVALID_ARGUMENT','UV coordinates overflow finite Float32 range');
           const oldTag=n.tags.find(t=>t.kind==='uv');
           const byIndex=oldTag?.patchUV?.byIndex?structuredClone(oldTag.patchUV.byIndex):new Array(info.fills.length).fill(null);
           const byKey=oldTag?.patchUV?.byKey?structuredClone(oldTag.patchUV.byKey):{};
@@ -75693,6 +75771,7 @@ return splinePipelinePromise;
             const existing=await readUV(mesh);out=existing?existing.slice():new Float32Array(T*6);
             for(let i=0;i<subArr.length;i++)out.set(projected.subarray(i*6,i*6+6),subArr[i]*6);
           }
+          if(!out||!out.every(Number.isFinite))fail('INVALID_ARGUMENT','UV coordinates overflow finite Float32 range');
           await uvCommitMesh(n,out);
           return {id:n.nativeHash,domain:'mesh',method,triangleCount:subLen,...FrameWasmCore.uvStats(out,T)};
         }
@@ -75708,6 +75787,7 @@ return splinePipelinePromise;
           const f=subset[i],tri=projected[i],o=f*6;
           out[o]=tri[0][0];out[o+1]=tri[0][1];out[o+2]=tri[1][0];out[o+3]=tri[1][1];out[o+4]=tri[2][0];out[o+5]=tri[2][1];
         }
+        if(!out.every(Number.isFinite))fail('INVALID_ARGUMENT','UV coordinates overflow finite Float32 range');
         await uvCommitMesh(n,out);
         return {id:n.nativeHash,domain:'mesh',method,triangleCount:subset.length,...uvComputeStats(uvTriangleLoops(out,T))};
       });
@@ -76443,6 +76523,12 @@ return splinePipelinePromise;
           while(cur&&!seen.has(cur)){seen.add(cur);d++;cur=transformParent(cur);}
           return d;
         };
+        const validAffine = m => {
+          if (!m || m.length < 16) return false;
+          for (let i = 0; i < 16; i++) if (!Number.isFinite(m[i])) return false;
+          const det = FM.determinant(m);
+          return Number.isFinite(det) && Math.abs(det) >= 1e-24;
+        };
         const entries=a.items.map((item,idx)=>{const n=resolve(item.id);return{item,idx,n,depth:depthOf(n.nativeHash)};});
         entries.sort((x,y)=>(x.depth-y.depth)||(x.idx-y.idx));
         for(const {item,n} of entries){
@@ -76454,34 +76540,59 @@ return splinePipelinePromise;
                 Math.abs(item.matrix[11]) > 1e-9 || Math.abs(item.matrix[15] - 1) > 1e-9)
               fail('INVALID_ARGUMENT', 'Matrix must be a valid column-major 4x4 affine matrix');
             target=Float64Array.from(item.matrix);
-            if(!Array.from(target).every(Number.isFinite)||Math.abs(FM.determinant(target))<1e-24)fail('INVALID_ARGUMENT','Matrix must be finite and invertible');
+            if(!validAffine(target))fail('INVALID_ARGUMENT','Matrix must be finite and invertible');
           }else{
             const cur=coords==='world'?getWorld(n.nativeHash):getLocal(n.nativeHash);
-            const sx0=Math.hypot(cur[0],cur[1],cur[2])||1,sy0=Math.hypot(cur[4],cur[5],cur[6])||1,sz0=Math.hypot(cur[8],cur[9],cur[10])||1;
-            const sc=item.scale||[sx0,sy0,sz0];
-            const basis=item.rotation?FM.fromEuler(item.rotation.map(v=>v*Math.PI/180)):FM.rigid(cur);
-            target=FM.I();
-            for(let col=0;col<3;col++){
-              const s=sc[col];
-              target[col*4+0]=basis[col*4+0]*s;
-              target[col*4+1]=basis[col*4+1]*s;
-              target[col*4+2]=basis[col*4+2]*s;
+            if(!item.rotation&&!item.scale){
+              target=Float64Array.from(cur);
+              target[12]=item.position[0];target[13]=item.position[1];target[14]=item.position[2];target[15]=1;
+            }else{
+              const sx0=Math.hypot(cur[0],cur[1],cur[2])||1,sy0=Math.hypot(cur[4],cur[5],cur[6])||1,sz0=Math.hypot(cur[8],cur[9],cur[10])||1;
+              const sc=item.scale||[sx0,sy0,sz0];
+              const basis=item.rotation?FM.fromEuler(item.rotation.map(v=>v*Math.PI/180)):FM.rigid(cur);
+              target=FM.I();
+              for(let col=0;col<3;col++){
+                const s=sc[col];
+                target[col*4+0]=basis[col*4+0]*s;
+                target[col*4+1]=basis[col*4+1]*s;
+                target[col*4+2]=basis[col*4+2]*s;
+              }
+              const pos=item.position||[cur[12],cur[13],cur[14]];
+              target[12]=pos[0];target[13]=pos[1];target[14]=pos[2];target[15]=1;
             }
-            const pos=item.position||[cur[12],cur[13],cur[14]];
-            target[12]=pos[0];target[13]=pos[1];target[14]=pos[2];target[15]=1;
-            if(!Array.from(target).every(Number.isFinite)||Math.abs(FM.determinant(target))<1e-24)fail('INVALID_ARGUMENT','Transform is not finite and invertible');
+            if(!validAffine(target))fail('INVALID_ARGUMENT','Transform is not finite and invertible');
           }
           const parent=transformParent(n.nativeHash);
           let local=target;
           if(coords==='world'&&parent){
             const invP=FM.inv(getWorld(parent));
+            if(!validAffine(invP))fail('INVALID_ARGUMENT','Parent transform is not invertible');
             local=FM.mul(invP,target);
           }
-          if(!Array.from(local).every(Number.isFinite)||Math.abs(FM.determinant(local))<1e-24)
+          if(!validAffine(local))
             fail('INVALID_ARGUMENT','Transform is not finite and invertible in parent space');
+          const world=coords==='world'?target:(parent?FM.mul(getWorld(parent),local):local);
+          if(!validAffine(world))
+            fail('INVALID_ARGUMENT','Transform overflows finite range');
           stagedLocal.set(n.nativeHash,local);
-          stagedWorld.set(n.nativeHash,coords==='world'?target:(parent?FM.mul(getWorld(parent),local):local));
+          stagedWorld.set(n.nativeHash,world);
           planned.push({hash:n.nativeHash,local});
+        }
+        stagedWorld.clear();
+        for(const p of planned)if(!validAffine(getWorld(p.hash)))fail('INVALID_ARGUMENT','Transform overflows finite range');
+        if(typeof nodes!=='undefined'){
+          for(const nd of nodes){
+            const nh=nd?.nativeHash;
+            if(!nh||stagedLocal.has(nh))continue;
+            let anc=transformParent(nh),touched=false;
+            const seen=new Set();
+            while(anc&&!seen.has(anc)){
+              seen.add(anc);
+              if(stagedLocal.has(anc)){touched=true;break;}
+              anc=transformParent(anc);
+            }
+            if(touched&&!validAffine(getWorld(nh)))fail('INVALID_ARGUMENT','Descendant transform overflows finite range');
+          }
         }
         for(const p of planned)putFrame(p.hash,'matrix',p.local);
         syncPoseWorld();notifyTransformUI();draw(false);
@@ -77026,7 +77137,9 @@ return splinePipelinePromise;
           const focusNode = a.focus ? resolve(a.focus) : null;
           if (a.camera && !validNativeCamera(a.camera))
             fail('INVALID_ARGUMENT', 'Invalid camera record');
-          if ((a.camera || a.focus || a.focusSelection) && cameraNavigationOwned(targetIdx))
+          if (a.camera && cameraNavigationOwned(0))
+            fail('INVALID_ARGUMENT', 'Camera animation owns the main view');
+          if ((a.focus || a.focusSelection) && cameraNavigationOwned(targetIdx))
             fail('INVALID_ARGUMENT', 'Camera animation owns the active view');
           if (a.index !== undefined && !activateFrameView(a.index))
             fail('BUSY', 'Cannot switch view during a gesture');
@@ -78250,6 +78363,13 @@ return splinePipelinePromise;
       latheAxis: hash => {const m=FM.rigid(objectPivot(hash));return FM.equal(m,FM.I(),0)?null:Array.from(m);},
       packLocalPivot: hash => Array.from(FM.pack(objectPivot(hash))),
       packLocalFrame: hash => Array.from(FM.pack(objectLocal(hash))),
+      reparentLocalFrame: (childHash, targetParentHash) => Array.from(FM.pack(FM.mul(FM.inv(objectWorld(targetParentHash)), objectWorld(childHash)))),
+      setLocalFrame: (hash, frame, parentHash) => {
+        if (!scene) return;
+        if (parentHash !== undefined) nativePut(scene.records, FrameHash.K.parent, hash, FrameHash.T.id, parentHash);
+        putFrame(hash, 'matrix', FM.unpack(frame));
+        syncPoseWorld();
+      },
       renderStart,
       renderStop,
       renderState,
