@@ -1838,7 +1838,6 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
             const auto& flags   = scene.flags();
             const auto& kinds   = scene.kinds();
             const auto& eids    = scene.entityIds();
-            const auto& matIds  = scene.materialIds();
             const auto& mIdxs   = scene.meshIndices();
 
             visibleRowNodes.reserve(drawRows);
