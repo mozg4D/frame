@@ -218,9 +218,17 @@ def run(args):
         raise ValueError(f'{len(problems)} unresolved entries: ' + str(problems[:4]))
     if args.check:
         expected = json.loads(read(RECEIPT))
-        for key in ('source', 'coreSourceId', 'public', 'artifacts', 'ungroup', 'reportSHA256', 'pluginReportSHA256'):
+        for key in ('stage', 'source', 'coreSourceId', 'public', 'artifacts', 'ungroup', 'reportSHA256', 'pluginReportSHA256'):
             if expected[key] != summary[key]:
                 raise ValueError('Review changed U1 inventory: ' + key)
+        if not summary['links']['sameCode'] or not summary['links']['sameWasm']:
+            raise ValueError('Review changed U1 inventory: links code/wasm identity')
+        for link_key in ('shippedText', 'sameCode', 'sameWasm', 'frameExports', 'libraries',
+                         'commands', 'parentAssignment', 'cameraOrientation', 'selection',
+                         'inspection', 'position', 'browserDrop', 'rowOrder',
+                         'hierarchyPlacement', 'ungroup'):
+            if expected['links'].get(link_key) != summary['links'].get(link_key):
+                raise ValueError('Review changed U1 inventory: links.' + link_key)
     print('PASS', public, 'routes', dict(dispositions), 'see', OUT / 'summary.json')
     if not links['summary']['sameCode']:
         print('NOTE native map is for a rebuild with different .text bytes. Keep that distinction in the receipt.')

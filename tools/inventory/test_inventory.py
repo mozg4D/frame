@@ -1,7 +1,12 @@
 """Focused scanner controls. No document, device or live registries required."""
+import gzip
+from pathlib import Path
+import struct
+import tempfile
 import unittest
 
 from contracts import command_union, differences
+from links import pe_text, require_orient_links, verify_exe_image, verify_wasm_symbols
 from report import census, lexical_rows, review_recoveries
 from routes import Scan
 
@@ -76,6 +81,108 @@ class InventoryTests(unittest.TestCase):
         scan = scan_text('function edit() { ??? }')
         with self.assertRaisesRegex(ValueError, 'Unreviewed parser recovery'):
             list(review_recoveries(scan, {'index.html':'function edit() { ??? }'}))
+
+    def test_orient_link_proof_requires_consumer_objects_and_wasm_export(self):
+        pc = {'frame::SceneStore::evaluatedFrame'}
+        web = set()
+        objects = {'pure_math.cpp', 'scene_evaluation.cpp'}
+        functions = {'frame_wasm_target_orient'}
+        exports = ['frame_wasm_target_orient']
+        refs = {'frame_wasm_target_orient'}
+        proof = require_orient_links(pc, web, objects, functions, exports, refs)
+        self.assertEqual(proof['desktop'], 'frame::SceneStore::evaluatedFrame')
+        self.assertEqual(proof['implementation'], 'frame::orientTargetWorldFrame')
+        self.assertEqual(proof['wasmExport'], 'frame_wasm_target_orient')
+        self.assertFalse(proof['orientStandalone'])
+        self.assertFalse(proof['wasmOrientStandalone'])
+        with self.assertRaises(ValueError):
+            require_orient_links(set(), web, objects, functions, exports, refs)
+        with self.assertRaises(ValueError):
+            require_orient_links(pc, web, {'scene_evaluation.cpp'}, functions, exports, refs)
+        with self.assertRaises(ValueError):
+            require_orient_links(pc, web, {'pure_math.cpp'}, functions, exports, refs)
+        with self.assertRaises(ValueError):
+            require_orient_links(pc, web, objects, set(), exports, refs)
+        with self.assertRaises(ValueError):
+            require_orient_links(pc, web, objects, functions, [], refs)
+        with self.assertRaises(ValueError):
+            require_orient_links(pc, web, objects, functions, exports, set())
+
+    def test_pe_timestamp_zero_padded_8_hex_digits(self):
+        pe = bytearray(0x200)
+        pe[0:2] = b'MZ'
+        struct.pack_into('<I', pe, 60, 0x80)
+        pe[0x80:0x84] = b'PE\0\0'
+        struct.pack_into('<HIIIH', pe, 0x86, 1, 0x01234567, 0, 0, 0x10)
+        struct.pack_into('<8sIIII', pe, 0x80 + 24 + 0x10, b'.text\0\0\0', 4, 0x1000, 4, 0x180)
+        pe[0x180:0x184] = b'\x90\x90\x90\xc3'
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / 'sample.exe'
+            exe.write_bytes(pe)
+            self.assertEqual(len(pe_text(exe, 'Timestamp is 01234567 (stub)\n')), 64)
+            with self.assertRaises(ValueError):
+                pe_text(exe, 'Timestamp is 01234568 (stub)\n')
+
+    def test_exe_image_rejects_tampered_core_id_and_overlay(self):
+        core_id = 'a' * 64
+        html = b'<html>ok</html>'
+        wasm = b'\x00asm\x01\x00\x00\x00'
+        pe = bytearray(0x200)
+        pe[0:2] = b'MZ'
+        struct.pack_into('<I', pe, 60, 0x80)
+        pe[0x80:0x84] = b'PE\0\0'
+        struct.pack_into('<HIIIH', pe, 0x86, 2, 0x65000000, 0, 0, 0x10)
+        struct.pack_into('<8sIIII', pe, 0x80 + 24 + 0x10, b'.text\0\0\0', 4, 0x1000, 4, 0x180)
+        struct.pack_into('<8sIIII', pe, 0x80 + 24 + 0x10 + 40, b'.rdata\0\0', 64, 0x2000, 64, 0x190)
+        pe[0x180:0x184] = b'\x90\x90\x90\xc3'
+        pe[0x190:0x190 + 64] = core_id.encode('ascii')
+
+        def build_overlay(html_payload, wasm_payload):
+            gz_html = gzip.compress(html_payload)
+            base = len(pe)
+            blob = gz_html + wasm_payload
+            pkg_name = b'web-exporter'
+            pkg_rec = struct.pack('<IIQQII', len(pkg_name), 0, 0, len(blob), 0, 2) + pkg_name
+            f1_name = b'index.html'
+            f1_rec = struct.pack('<IIQQQQ', len(f1_name), 1, 0, len(gz_html), len(html_payload), 0) + f1_name
+            f2_name = b'wasm/frame-core.wasm'
+            f2_rec = struct.pack('<IIQQQQ', len(f2_name), 0, len(gz_html), len(wasm_payload), len(wasm_payload), 0) + f2_name
+            directory = b'FRMD' + struct.pack('<IIIII', 1, 0, 1, 2, 0) + pkg_rec + f1_rec + f2_rec
+            footer = b'FRMP0001' + struct.pack('<QQQQQQQ', base, len(blob), len(blob), len(directory), 0, 0, 0)
+            return bytes(pe) + blob + directory + footer
+
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / 'Frame.exe'
+            exe.write_bytes(build_overlay(html, wasm))
+            verify_exe_image(exe, core_id, html_bytes=html, wasm_bytes=wasm)
+            # Tamper overlay html
+            exe.write_bytes(build_overlay(b'<html>stale</html>', wasm))
+            with self.assertRaises(ValueError):
+                verify_exe_image(exe, core_id, html_bytes=html, wasm_bytes=wasm)
+            # Tamper .rdata coreSourceId
+            bad_pe = bytearray(build_overlay(html, wasm))
+            bad_pe[0x190:0x190 + 64] = (b'b' * 64)
+            exe.write_bytes(bad_pe)
+            with self.assertRaises(ValueError):
+                verify_exe_image(exe, core_id, html_bytes=html, wasm_bytes=wasm)
+
+    def test_wasm_symbol_map_binding_rejects_stale_symbols(self):
+        # Minimal valid WASM module: 1 type ()->(), 1 function, 1 export frame_wasm_ok -> idx 0.
+        type_sec = bytes([1, 4, 1, 0x60, 0, 0])
+        func_sec = bytes([3, 2, 1, 0])
+        exp_name = b'frame_wasm_ok'
+        exp_body = bytes([1, len(exp_name)]) + exp_name + bytes([0, 0])
+        exp_sec = bytes([7, len(exp_body)]) + exp_body
+        code_sec = bytes([10, 4, 1, 2, 0, 0x0b])
+        good_wasm = b'\x00asm\x01\x00\x00\x00' + type_sec + func_sec + exp_sec + code_sec
+        verify_wasm_symbols(good_wasm, '0:frame_wasm_ok\n', ['frame_wasm_ok'])
+        with self.assertRaises(ValueError):
+            verify_wasm_symbols(good_wasm, '0:frame_wasm_other\n', ['frame_wasm_ok'])
+        with self.assertRaises(ValueError):
+            verify_wasm_symbols(good_wasm, '1:frame_wasm_ok\n', ['frame_wasm_ok'])
+        empty_wasm = b'\x00asm\x01\x00\x00\x00'
+        with self.assertRaises(ValueError):
+            verify_wasm_symbols(empty_wasm, '0:frame_wasm_ok\n', ['frame_wasm_ok'])
 
 
 if __name__ == '__main__':

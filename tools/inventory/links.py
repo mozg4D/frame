@@ -1,5 +1,6 @@
 """Release link evidence. Symbol presence alone never closes a behavior."""
 from base64 import b64encode
+import gzip
 from hashlib import sha256
 from pathlib import Path
 import re
@@ -15,17 +16,201 @@ def digest(path):
     return sha256(Path(path).read_bytes()).hexdigest()
 
 
-def pe_text(image, link_map=None):
-    data = image.read_bytes()
+def pe_layout(data):
+    if len(data) < 64 or data[:2] != b'MZ':
+        raise ValueError('Not a PE executable')
     pe = struct.unpack_from('<I', data, 60)[0]
+    if pe + 24 > len(data) or data[pe:pe + 4] != b'PE\0\0':
+        raise ValueError('Invalid PE header')
     count, stamp, _, _, size = struct.unpack_from('<HIIIH', data, pe + 6)
-    if link_map and f'Timestamp is {stamp:x} ' not in link_map[:256]:
-        raise ValueError('MSVC map timestamp differs from the mapped EXE')
+    sections = {}
+    end_pe = pe + 24 + size + count * 40
     for i in range(count):
         name, _, _, length, offset = struct.unpack_from('<8sIIII', data, pe + 24 + size + i * 40)
-        if name.rstrip(b'\0') == b'.text':
-            return sha256(data[offset:offset+length]).hexdigest()
-    raise ValueError('Missing PE code section')
+        key = name.rstrip(b'\0')
+        sections[key] = (offset, length)
+        if offset + length > end_pe:
+            end_pe = offset + length
+    if b'.text' not in sections:
+        raise ValueError('Missing PE code section')
+    return stamp, sections, end_pe
+
+
+def pe_text(image, link_map=None):
+    data = image.read_bytes()
+    stamp, sections, _ = pe_layout(data)
+    if link_map and f'Timestamp is {stamp:08x} ' not in link_map[:256]:
+        raise ValueError('MSVC map timestamp differs from the mapped EXE')
+    offset, length = sections[b'.text']
+    return sha256(data[offset:offset + length]).hexdigest()
+
+
+def verify_exe_image(path, core_id, html_bytes=None, wasm_bytes=None):
+    """Verify coreSourceId in the PE body and, for shipping EXE, the FRMP0001 web-exporter overlay."""
+    data = Path(path).read_bytes()
+    _, _, end_pe = pe_layout(data)
+    if core_id.encode('ascii') not in data[:end_pe]:
+        raise ValueError(f'EXE image does not contain current coreSourceId: {path}')
+    if html_bytes is None and wasm_bytes is None:
+        return
+    if len(data) < end_pe + 64:
+        raise ValueError(f'Shipping EXE missing FRMP0001 overlay: {path}')
+    footer = len(data) - 64
+    if data[footer:footer + 8] != b'FRMP0001':
+        raise ValueError(f'Shipping EXE missing FRMP0001 footer: {path}')
+    base = struct.unpack_from('<Q', data, footer + 8)[0]
+    dir_off = base + struct.unpack_from('<Q', data, footer + 24)[0]
+    dir_len = struct.unpack_from('<Q', data, footer + 32)[0]
+    if base < end_pe or dir_off + dir_len != footer or data[dir_off:dir_off + 4] != b'FRMD':
+        raise ValueError(f'Corrupt FRMP0001 overlay directory: {path}')
+    pkg_count, file_count = struct.unpack_from('<II', data, dir_off + 12)
+    cursor = dir_off + 24
+    exporter = None
+    for _ in range(pkg_count):
+        name_len = struct.unpack_from('<I', data, cursor)[0]
+        name = data[cursor + 32:cursor + 32 + name_len].decode('utf-8')
+        if name == 'web-exporter':
+            exporter = (
+                base + struct.unpack_from('<Q', data, cursor + 8)[0],
+                struct.unpack_from('<I', data, cursor + 24)[0],
+                struct.unpack_from('<I', data, cursor + 28)[0],
+            )
+        cursor += 32 + name_len
+    if exporter is None:
+        raise ValueError(f'Shipping EXE overlay has no web-exporter package: {path}')
+    expected = {}
+    if html_bytes is not None:
+        expected['index.html'] = html_bytes
+    if wasm_bytes is not None:
+        expected['wasm/frame-core.wasm'] = wasm_bytes
+    exp_offset, exp_first, exp_count = exporter
+    for i in range(file_count):
+        name_len = struct.unpack_from('<I', data, cursor)[0]
+        flags = struct.unpack_from('<I', data, cursor + 4)[0]
+        rel_off = struct.unpack_from('<Q', data, cursor + 8)[0]
+        raw_len = struct.unpack_from('<Q', data, cursor + 16)[0]
+        name = data[cursor + 40:cursor + 40 + name_len].decode('utf-8')
+        cursor += 40 + name_len
+        if exp_first <= i < exp_first + exp_count and name in expected:
+            payload = data[exp_offset + rel_off:exp_offset + rel_off + raw_len]
+            actual = gzip.decompress(payload) if (flags & 1) else payload
+            if actual != expected[name]:
+                raise ValueError(f'Stale EXE web-exporter resource: {name}')
+            del expected[name]
+    if expected:
+        raise ValueError('Missing EXE web-exporter resources: ' + ', '.join(sorted(expected)))
+
+
+def parse_wasm_function_exports(wasm_bytes):
+    """Parse WASM binary sections to get total function count and exported function indices."""
+    if len(wasm_bytes) < 8 or wasm_bytes[:8] != b'\x00asm\x01\x00\x00\x00':
+        raise ValueError('Invalid WASM binary header')
+    pos = 8
+    size = len(wasm_bytes)
+
+    def uleb():
+        nonlocal pos
+        res, shift = 0, 0
+        while True:
+            if pos >= size:
+                raise ValueError('Truncated WASM LEB128')
+            b = wasm_bytes[pos]
+            pos += 1
+            res |= (b & 0x7f) << shift
+            if not (b & 0x80):
+                return res
+            shift += 7
+            if shift > 35:
+                raise ValueError('Overflowing WASM LEB128')
+
+    def read_str():
+        nonlocal pos
+        n = uleb()
+        if pos + n > size:
+            raise ValueError('Truncated WASM string')
+        s = wasm_bytes[pos:pos + n].decode('utf-8')
+        pos += n
+        return s
+
+    imported_funcs = 0
+    defined_funcs = 0
+    exports = {}
+    while pos < size:
+        sec_id = wasm_bytes[pos]
+        pos += 1
+        sec_len = uleb()
+        sec_end = pos + sec_len
+        if sec_end > size:
+            raise ValueError('Truncated WASM section')
+        if sec_id == 2:  # import section
+            cnt = uleb()
+            for _ in range(cnt):
+                read_str()  # module
+                read_str()  # field
+                kind = wasm_bytes[pos]
+                pos += 1
+                if kind == 0:
+                    uleb()
+                    imported_funcs += 1
+                elif kind == 1:  # table
+                    pos += 1
+                    lim = wasm_bytes[pos]
+                    pos += 1
+                    uleb()
+                    if lim & 1:
+                        uleb()
+                elif kind == 2:  # memory
+                    lim = wasm_bytes[pos]
+                    pos += 1
+                    uleb()
+                    if lim & 1:
+                        uleb()
+                elif kind == 3:  # global
+                    pos += 2
+                elif kind == 4:  # tag
+                    pos += 1
+                    uleb()
+                else:
+                    raise ValueError(f'Unknown WASM import kind {kind}')
+        elif sec_id == 3:  # function section
+            defined_funcs = uleb()
+        elif sec_id == 7:  # export section
+            cnt = uleb()
+            for _ in range(cnt):
+                name = read_str()
+                kind = wasm_bytes[pos]
+                pos += 1
+                idx = uleb()
+                if kind == 0:
+                    exports[name] = idx
+        pos = sec_end
+    return imported_funcs + defined_funcs, exports
+
+
+def verify_wasm_symbols(wasm_bytes, symbol_map_text, expected_exports):
+    """Bind the Emscripten .symbols file to the actual WASM binary export indices."""
+    total_funcs, bin_exports = parse_wasm_function_exports(wasm_bytes)
+    sym_by_idx = {}
+    for line in symbol_map_text.splitlines():
+        if ':' not in line:
+            continue
+        idx_s, sym = line.split(':', 1)
+        if not idx_s.isdigit():
+            continue
+        idx = int(idx_s)
+        if idx >= total_funcs:
+            raise ValueError(f'WASM symbol index {idx} out of range for binary ({total_funcs} functions)')
+        sym_by_idx[idx] = sym
+    by_idx_names = {}
+    for name, idx in bin_exports.items():
+        by_idx_names.setdefault(idx, set()).add(name)
+    for name in expected_exports:
+        if name not in bin_exports:
+            raise ValueError(f'Missing WASM binary export: {name}')
+        idx = bin_exports[name]
+        mapped = sym_by_idx.get(idx)
+        if mapped not in by_idx_names[idx]:
+            raise ValueError(f'WASM symbol map mismatch for {name}: binary idx {idx} != map {mapped!r}')
 
 
 def verify_pair(registry, desktop, wasm_dir):
@@ -35,8 +220,24 @@ def verify_pair(registry, desktop, wasm_dir):
     for host, directory in [('desktop', desktop), ('wasm', wasm_dir)]:
         if registry['coreSourceId'] not in read(directory / 'generated/frame_core_id.hpp'):
             raise ValueError('Rebuild stale ' + host + ' link evidence')
-    if digest(wasm_dir / 'frame_core_io_wasm.wasm') != digest('wasm/frame-core.wasm'):
+    wasm_bytes = Path('wasm/frame-core.wasm').read_bytes()
+    if sha256((wasm_dir / 'frame_core_io_wasm.wasm').read_bytes()).hexdigest() != sha256(wasm_bytes).hexdigest():
         raise ValueError('Mapped WASM differs from the shipping module')
+    html_bytes = Path('index.html').read_bytes()
+    verify_exe_image(desktop / 'frame_native.exe', registry['coreSourceId'])
+    verify_exe_image(Path('Frame.exe'), registry['coreSourceId'], html_bytes=html_bytes, wasm_bytes=wasm_bytes)
+
+
+def require_orient_links(pc, web, objects, functions, exports, refs):
+    """Verify shared Target/camera orientation linkage even when LTO folds the helper."""
+    orient = 'frame::orientTargetWorldFrame'
+    consumer = 'frame::SceneStore::evaluatedFrame'
+    abi = 'frame_wasm_target_orient'
+    if (consumer not in pc or {'pure_math.cpp', 'scene_evaluation.cpp'} - objects
+            or abi not in (functions & set(exports) & refs)):
+        raise ValueError('Missing camera/Target orientation link evidence')
+    return dict(desktop=consumer, implementation=orient, wasmExport=abi,
+                orientStandalone=orient in pc, wasmOrientStandalone=orient in web)
 
 
 def link_report(registry, sources, desktop, wasm_dir):
@@ -61,6 +262,7 @@ def link_report(registry, sources, desktop, wasm_dir):
             pc.add('::'.join(reversed(m[1].split('@'))))
     web = set(re.findall(r'^\d+:(frame::[\w:]+)\(', wasm, re.M))
     exports = sorted(n for n in registry['exports'] if n.startswith('frame_wasm_'))
+    verify_wasm_symbols((wasm_dir / 'frame_core_io_wasm.wasm').read_bytes(), wasm, exports)
     # ICF can give two export names the same implementation address.
     functions = set(re.findall(r'^\d+:(frame_wasm_\w+)$', wasm, re.M))
     if not pc or not web or not functions or 'frame::editor::executeFrameAiJson' not in pc:
@@ -113,17 +315,21 @@ def link_report(registry, sources, desktop, wasm_dir):
     # Release LTO folds the small write wrapper into the adapter. Require
     # the endpoint check from its own unit and the consumer in SceneStore.
     # The private build counts writes independently of symbol visibility.
-    # Both graph operations may fold into their only desktop callers.
+    # Single-caller helpers in parent_edit.cpp and pure_math.cpp may fold
+    # into their desktop SceneStore consumers under MSVC LTO.
     freezer = 'frame::editor::freezeTargetLocal'
     scheduler = 'frame::editor::targetOrder'
     validator = 'frame::editor::validTargetLinks'
+    orient = 'frame::orientTargetWorldFrame'
     parent_symbols = ['frame::editor::parentTarget', 'frame::SceneStore::installParentFrame',
                       'frame::editor::writeGroupRow', 'frame::editor::writeOwnerPayload',
                       'frame::SceneStore::validTargetGraph', 'frame::SceneStore::updateTargetPlacement',
                       'frame::SceneStore::readTargetGraph', 'frame::SceneStore::evaluateHierarchy',
-                      'frame::SceneStore::deleteEntitiesWithUndo', 'frame::orientTargetWorldFrame']
-    if 'parent_edit.cpp' not in objects or not set(parent_symbols) <= pc:
+                      'frame::SceneStore::evaluatedFrame', 'frame::SceneStore::deleteEntitiesWithUndo']
+    if ({'parent_edit.cpp', 'pure_math.cpp', 'scene_evaluation.cpp'} - objects
+            or not set(parent_symbols) <= pc):
         raise ValueError('Missing parent edit or SceneStore publication evidence')
+    orient_links = require_orient_links(pc, web, objects, functions, exports, refs)
     if (parent not in pc or (selection not in pc and not selection_sort)
             or not set(parent_abi) <= functions & set(exports) & refs):
         raise ValueError('Missing parent assignment or selection order link evidence')
@@ -157,9 +363,11 @@ def link_report(registry, sources, desktop, wasm_dir):
                                          validatorStandalone=validator in pc, wasmValidatorStandalone=validator in web,
                                          orderStandalone=scheduler in pc, wasmOrderStandalone=scheduler in web,
                                          freezeStandalone=freezer in pc, wasmFreezeStandalone=freezer in web,
+                                         orientStandalone=orient in pc, wasmOrientStandalone=orient in web,
                                          writeStandalone=parent_write in pc, wasmWriteStandalone=parent_write in web,
                                          selection=selection, selectionStandalone=selection in pc,
                                          selectionSortHelper=selection_sort, wasmExports=parent_abi),
+                   cameraOrientation=orient_links,
                    selection=dict(desktop=selection, wasmExports=selection_abi,
                                   focusStandalone=focus in pc, exchangeStandalone=exchange in pc),
                    inspection=dict(desktop=inspection, wasmExport=inspect_abi, wasmStandalone=inspection in web),
