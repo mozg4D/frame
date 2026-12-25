@@ -1187,22 +1187,23 @@ bool SceneStore::replayHistory(HistoryEntry& entry, editor::ReplayOrder steps) {
         setLocalTransform(cid, desiredLocal);
     }
     if (animation_.hasTracks()) {
-        std::unordered_set<Guid128, Guid128Hash> skipGuids;
-        const u64 animRev = animation_.revision();
-        for (const auto& [g, rev] : manualAnimOverrideRev_) {
-            if (rev == animRev) skipGuids.insert(g);
-        }
+        std::unordered_set<Guid128, Guid128Hash> skipGuids = activeManualAnimOverrideGuids();
         for (const auto& [cg, _] : preservedNavCamWorlds) skipGuids.insert(cg);
+        auto noteTransformReplay = [&](Guid128 g) {
+            if (!g.isValid()) return;
+            skipGuids.insert(g);
+            manualAnimOverrideRev_[g] = animation_.entityTrackFingerprint(g);
+        };
         for (const auto& op : entry.ops) {
             if (const auto* td = std::get_if<TransformDeltaEntry>(&op)) {
                 for (const auto& it : td->items) {
-                    if (it.guid.isValid()) skipGuids.insert(it.guid);
-                    else if (isAlive(it.id)) skipGuids.insert(guids_[handles_.toDense(it.id)]);
+                    if (it.guid.isValid()) noteTransformReplay(it.guid);
+                    else if (isAlive(it.id)) noteTransformReplay(guids_[handles_.toDense(it.id)]);
                 }
             } else if (const auto* po = std::get_if<HistoryPositionOp>(&op)) {
-                if (po->owner.isValid()) skipGuids.insert(po->owner);
+                if (po->owner.isValid()) noteTransformReplay(po->owner);
             } else if (const auto* rep = std::get_if<HistoryReparentOp>(&op)) {
-                if (rep->edit.owner.isValid()) skipGuids.insert(rep->edit.owner);
+                if (rep->edit.owner.isValid()) noteTransformReplay(rep->edit.owner);
             }
         }
         animation_.evaluateIntoScene(*this, animation_.timeline().currentFrame, &skipGuids);

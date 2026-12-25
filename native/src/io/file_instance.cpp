@@ -515,6 +515,7 @@ bool localizeExternalFileRecursive(const std::filesystem::path& path,
                         }
                     }
                 }
+                if (!rec.refsJson.empty()) rec.rawRefsValue.clear();
                 dstScene.authorData().replace(d.guid, std::move(rec));
             }
         }

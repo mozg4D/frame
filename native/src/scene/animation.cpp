@@ -280,33 +280,54 @@ u64 pointTrackSnapshotBytes(const std::vector<PointDeformTrack>& tracks) {
     return bytes;
 }
 
+u64 pointBindingSnapshotBytes(const AnimationSystem::PointBindingMap& bindings) {
+    u64 bytes = sizeof(bindings) + bindings.size() * (sizeof(Guid128) + sizeof(AnimationSystem::PointDeformBinding) + 32u);
+    for (const auto& [_, b] : bindings) {
+        bytes += b.aliasToKey.capacity() * sizeof(u32) + b.publishedIndices.capacity() * sizeof(u32);
+    }
+    return bytes;
+}
+
 void commitTrackHistory(SceneStore& scene, std::string label, std::vector<AnimationTrack> before,
                         std::vector<AnimationTrack> after, AuthoringRestorers restoreBefore = {},
                         AuthoringRestorers restoreAfter = {},
                         bool includePoints = false,
                         std::vector<PointDeformTrack> beforePoints = {},
-                        std::vector<PointDeformTrack> afterPoints = {}) {
+                        std::vector<PointDeformTrack> afterPoints = {},
+                        AnimationSystem::PointBindingMap beforeBindings = {},
+                        AnimationSystem::PointBindingMap afterBindings = {}) {
     HistoryCustomOp op{};
     // Include key/handle payloads and conservative bounds for the small field
     // captures, so animation history participates in the shared RAM budget.
     op.approxBytes = trackSnapshotBytes(before) + trackSnapshotBytes(after) + sizeof(op) +
                     (restoreBefore.capacity() + restoreAfter.capacity()) * (sizeof(RestoreAuthoring) + 256u) + 256u;
     if (includePoints) {
-        op.approxBytes += pointTrackSnapshotBytes(beforePoints) + pointTrackSnapshotBytes(afterPoints);
+        op.approxBytes += pointTrackSnapshotBytes(beforePoints) + pointTrackSnapshotBytes(afterPoints) +
+                          pointBindingSnapshotBytes(beforeBindings) + pointBindingSnapshotBytes(afterBindings);
     }
     op.sceneUndoFn = [tracks = std::move(before), restore = std::move(restoreBefore),
-                      includePoints, pts = std::move(beforePoints)](SceneStore& self) {
+                      includePoints, pts = std::move(beforePoints),
+                      binds = std::move(beforeBindings)](SceneStore& self) {
         self.animation().tracksMut() = tracks;
-        if (includePoints) self.animation().pointTracksMut() = pts;
+        if (includePoints) {
+            self.animation().pointTracksMut() = pts;
+            self.animation().pointBindingsMut() = binds;
+        }
         for (const auto& apply : restore) apply(self);
-        self.animation().evaluateIntoScene(self, self.animation().timeline().currentFrame);
+        auto skips = self.activeManualAnimOverrideGuids();
+        self.animation().evaluateIntoScene(self, self.animation().timeline().currentFrame, &skips);
     };
     op.sceneRedoFn = [tracks = std::move(after), restore = std::move(restoreAfter),
-                      includePoints, pts = std::move(afterPoints)](SceneStore& self) {
+                      includePoints, pts = std::move(afterPoints),
+                      binds = std::move(afterBindings)](SceneStore& self) {
         self.animation().tracksMut() = tracks;
-        if (includePoints) self.animation().pointTracksMut() = pts;
+        if (includePoints) {
+            self.animation().pointTracksMut() = pts;
+            self.animation().pointBindingsMut() = binds;
+        }
         for (const auto& apply : restore) apply(self);
-        self.animation().evaluateIntoScene(self, self.animation().timeline().currentFrame);
+        auto skips = self.activeManualAnimOverrideGuids();
+        self.animation().evaluateIntoScene(self, self.animation().timeline().currentFrame, &skips);
     };
     scene.commitHistory(HistoryEntry{std::move(label), {std::move(op)}});
 }
@@ -554,6 +575,7 @@ bool AnimationSystem::removeAllTracksForWithUndo(SceneStore& scene, Guid128 targ
     if (!hasScalar && !hasPoints) return false;
     std::vector<AnimationTrack> beforeTracks = tracks_;
     std::vector<PointDeformTrack> beforePoints = hasPoints ? pointTracks_ : std::vector<PointDeformTrack>{};
+    PointBindingMap beforeBindings = hasPoints ? pointBindings_ : PointBindingMap{};
     std::vector<AnimationTrack> removedList;
     for (const auto& tr : tracks_) {
         if (tr.targetGuid == target) removedList.push_back(tr);
@@ -564,7 +586,8 @@ bool AnimationSystem::removeAllTracksForWithUndo(SceneStore& scene, Guid128 targ
             restoreAfter.push_back(std::move(r));
     }
     commitTrackHistory(scene, "Remove Animation", std::move(beforeTracks), tracks_, {}, std::move(restoreAfter),
-                       hasPoints, std::move(beforePoints), hasPoints ? pointTracks_ : std::vector<PointDeformTrack>{});
+                       hasPoints, std::move(beforePoints), hasPoints ? pointTracks_ : std::vector<PointDeformTrack>{},
+                       std::move(beforeBindings), hasPoints ? pointBindings_ : PointBindingMap{});
     return true;
 }
 
@@ -733,6 +756,7 @@ bool AnimationSystem::deleteEntityKeysAtFrameWithUndo(SceneStore& scene, EntityI
     const Guid128 guid = scene.guids()[scene.toDense(id)];
     std::vector<AnimationTrack> beforeTracks = tracks_;
     std::vector<PointDeformTrack> beforePoints = pointTracks_;
+    PointBindingMap beforeBindings = pointBindings_;
 
     struct TargetChan {
         AnimChannelKind ch;
@@ -774,7 +798,9 @@ bool AnimationSystem::deleteEntityKeysAtFrameWithUndo(SceneStore& scene, EntityI
 
     commitTrackHistory(scene, "Delete Keyframe", std::move(beforeTracks), tracks_, {}, std::move(restoreAfter),
                        removedPoint, removedPoint ? std::move(beforePoints) : std::vector<PointDeformTrack>{},
-                       removedPoint ? pointTracks_ : std::vector<PointDeformTrack>{});
+                       removedPoint ? pointTracks_ : std::vector<PointDeformTrack>{},
+                       removedPoint ? std::move(beforeBindings) : PointBindingMap{},
+                       removedPoint ? pointBindings_ : PointBindingMap{});
     return true;
 }
 
@@ -1185,10 +1211,43 @@ bool AnimationSystem::advancePlayback(SceneStore& scene, f64 dtSec) {
     return evaluateIntoScene(scene, timeline_.currentFrame);
 }
 
+u64 AnimationSystem::entityTrackFingerprint(Guid128 target, f64 frame) const {
+    u64 h = 14695981039346656037ull;
+    auto mix = [&](u64 v) {
+        h ^= v;
+        h *= 1099511628211ull;
+    };
+    auto mixF64 = [&](f64 d) {
+        if (d == 0.0) d = 0.0;
+        u64 bits = 0;
+        std::memcpy(&bits, &d, sizeof(bits));
+        mix(bits);
+    };
+    mixF64(frame);
+    for (const auto& tr : tracks_) {
+        if (tr.targetGuid != target) continue;
+        mix(static_cast<u64>(tr.channel));
+        for (unsigned char c : tr.propertyPath) mix(c);
+        mix(0xFFu);
+        mix(static_cast<u64>(tr.keys.size()));
+        for (const auto& k : tr.keys) {
+            mixF64(k.frame);
+            mixF64(k.value);
+            mix(static_cast<u64>(k.interp));
+            mix(k.autoTangent ? 1u : 0u);
+            mixF64(k.inTangent.x);
+            mixF64(k.inTangent.y);
+            mixF64(k.outTangent.x);
+            mixF64(k.outTangent.y);
+        }
+    }
+    return h;
+}
+
 Mat4d AnimationSystem::evaluateEntityWorldAt(const SceneStore& scene, EntityId id, f64 frame) const {
     if (!id.isValid() || !scene.isAlive(id)) return Mat4d::identity();
     std::vector<EntityId> chain;
-    for (EntityId cur = id; cur.isValid() && scene.isAlive(cur); cur = scene.parentOf(cur)) {
+    for (EntityId cur = id; cur.isValid() && scene.isAlive(cur); cur = scene.transformParentOf(cur)) {
         chain.push_back(cur);
         if (chain.size() > 64) break;
     }
@@ -1215,10 +1274,10 @@ std::function<void(SceneStore&)> AnimationSystem::captureUnkeyedAuthoringRestore
 
 Mat4d AnimationSystem::evaluateParentWorldAt(const SceneStore& scene, EntityId id, f64 frame) const {
     if (!id.isValid() || !scene.isAlive(id)) return Mat4d::identity();
-    const EntityId parentId = scene.parentOf(id);
+    const EntityId parentId = scene.transformParentOf(id);
     if (!parentId.isValid() || !scene.isAlive(parentId)) return Mat4d::identity();
     std::vector<EntityId> chain;
-    for (EntityId cur = parentId; cur.isValid() && scene.isAlive(cur); cur = scene.parentOf(cur)) {
+    for (EntityId cur = parentId; cur.isValid() && scene.isAlive(cur); cur = scene.transformParentOf(cur)) {
         chain.push_back(cur);
         if (chain.size() > 64) break;
     }
@@ -1233,7 +1292,7 @@ Mat4d AnimationSystem::evaluateParentWorldAt(const SceneStore& scene, EntityId i
             if (tr.targetGuid != ng || tr.keys.empty()) continue;
             setPsrValue(pe, loc, tr.channel, tr.evaluate(frame));
         }
-        acc = Mat4d::mulAffine(acc, applyPsrValues(loc, pe));
+        acc = Mat4d::mulAffine(acc, pe.touched ? applyPsrValues(loc, pe) : loc);
     }
     return acc;
 }
@@ -1252,9 +1311,9 @@ bool AnimationSystem::sampleEntityMotionPath(const SceneStore& scene,
     const u32 slot = scene.toDense(id);
     const Guid128 guid = scene.guids()[slot];
 
-    // Check if entity or any ancestor has position/rotation tracks
+    // Check if entity or any transform-inheriting ancestor (stopping at Cloner) has PSR tracks
     std::vector<EntityId> chain;
-    for (EntityId cur = id; cur.isValid() && scene.isAlive(cur); cur = scene.parentOf(cur)) {
+    for (EntityId cur = id; cur.isValid() && scene.isAlive(cur); cur = scene.transformParentOf(cur)) {
         chain.push_back(cur);
         if (chain.size() > 64) break;
     }
@@ -1285,7 +1344,7 @@ bool AnimationSystem::sampleEntityMotionPath(const SceneStore& scene,
                 if (tr.targetGuid != ng || tr.keys.empty()) continue;
                 setPsrValue(pe, loc, tr.channel, tr.evaluate(f));
             }
-            acc = Mat4d::mulAffine(acc, applyPsrValues(loc, pe));
+            acc = Mat4d::mulAffine(acc, pe.touched ? applyPsrValues(loc, pe) : loc);
         }
         return acc.translationVec();
     };
