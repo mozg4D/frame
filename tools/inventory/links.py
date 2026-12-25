@@ -257,6 +257,18 @@ def require_project_links(pc, web, objects, functions, exports, refs):
                 wasmProjectStandalone=impl in web)
 
 
+def has_lto_parent_helper(native_text):
+    # MSVC LTO may inline frame::editor::changeParent into its desktop caller
+    # and emit only its lambda helper from ungroup.cpp.obj.
+    return any(
+        ('UParentChange@23@@' in line or 'UParentChange@editor@frame@@' in line)
+        and '??changeParent@editor@frame@@' in line
+        and ' f ' in line
+        and line.endswith(':ungroup.cpp.obj')
+        for line in native_text.splitlines()
+    )
+
+
 def link_report(registry, sources, desktop, wasm_dir):
     verify_pair(registry, desktop, wasm_dir)
     image = desktop / 'frame_native.exe'
@@ -320,6 +332,7 @@ def link_report(registry, sources, desktop, wasm_dir):
     if row_order not in pc or row_abi not in functions or row_abi not in exports or row_abi not in refs:
         raise ValueError('Missing portable row order link evidence')
     parent = 'frame::editor::changeParent'
+    parent_helper = has_lto_parent_helper(native)
     selection = 'frame::editor::orderSelection'
     # MSVC may inline the selection wrapper and emit only its sort helpers.
     # Require a code symbol with this row, comparator and contributing object.
@@ -348,7 +361,7 @@ def link_report(registry, sources, desktop, wasm_dir):
         raise ValueError('Missing parent edit or SceneStore publication evidence')
     orient_links = require_orient_links(pc, web, objects, functions, exports, refs)
     project_links = require_project_links(pc, web, objects, functions, exports, refs)
-    if (parent not in pc or (selection not in pc and not selection_sort)
+    if ((parent not in pc and not parent_helper) or (selection not in pc and not selection_sort)
             or not set(parent_abi) <= functions & set(exports) & refs):
         raise ValueError('Missing parent assignment or selection order link evidence')
     selection_abi = ['frame_wasm_order_selection_v1', 'frame_wasm_toggle_selection_v1', 'frame_wasm_write_selection_v1']
@@ -377,7 +390,8 @@ def link_report(registry, sources, desktop, wasm_dir):
         raise ValueError('Missing portable command service or stale eligibility export')
     summary = dict(nativeMap=digest(map_file), wasmMap=digest(wasm_file),
                    commands=dict(desktop=command_symbols, wasmExports=command_abi),
-                   parentAssignment=dict(desktop=parent, publication=parent_symbols,
+                   parentAssignment=dict(desktop=parent, parentStandalone=parent in pc,
+                                         parentHelper=parent_helper, publication=parent_symbols,
                                          validatorStandalone=validator in pc, wasmValidatorStandalone=validator in web,
                                          orderStandalone=scheduler in pc, wasmOrderStandalone=scheduler in web,
                                          freezeStandalone=freezer in pc, wasmFreezeStandalone=freezer in web,

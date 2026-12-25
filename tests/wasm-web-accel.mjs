@@ -1509,8 +1509,14 @@ async function main() {
         const jsBreakCache = [];
         for (const c of breakCurves) {
             const rel = c.cp.map(p => [p[0] - c.cp[0][0], p[1] - c.cp[0][1], p[2] - c.cp[0][2]]);
+            // Unscaled JS reference stationaryParameters() has an absolute 1e-9 floor that triggers
+            // a false stationary point on tiny-1e-10; compare C++ scale-invariant breaks against the
+            // unit-scaled reference curve (same geometry) and verify bit-exact scale invariance below.
+            const refRel = c.name === 'tiny-1e-10'
+                ? rel.map(p => [p[0] * 1e10, p[1] * 1e10, p[2] * 1e10])
+                : rel;
             for (const angle of testAngles) {
-                jsBreakCache.push(splineRef.adaptiveCubicBreaks(rel, angle));
+                jsBreakCache.push(splineRef.adaptiveCubicBreaks(refRel, angle));
             }
         }
         const jsSplineMs = performance.now() - jsStart;
@@ -1519,7 +1525,7 @@ async function main() {
         let bi = 0;
         for (const c of breakCurves) {
             const rel = c.cp.map(p => [p[0] - c.cp[0][0], p[1] - c.cp[0][1], p[2] - c.cp[0][2]]);
-            const tTol = (c.name === 'tight-hairpin' || c.name === 'near-stat-spike' || c.name === 'large-1e6') ? 1e-6 : 1e-11;
+            const tTol = (c.name === 'tight-hairpin' || c.name === 'near-stat-spike' || c.name === 'large-1e6' || c.name === 'tiny-1e-10') ? 1e-6 : 1e-11;
             for (const angle of testAngles) {
                 const jr = jsBreakCache[bi++];
                 const cr = core.splineAdaptiveBreaks(c.cp, angle);
@@ -1544,6 +1550,18 @@ async function main() {
                     }
                 }
             }
+        }
+        // Bit-exact scale invariance across 16 orders of magnitude (tiny-1e-10 == unit == large-1e6)
+        const unitArcCp = [[0,0,0],[0,1,0],[1,1,0],[1,0,0]];
+        const tinyArcCp = breakCurves.find(c => c.name === 'tiny-1e-10').cp;
+        const largeArcCp = breakCurves.find(c => c.name === 'large-1e6').cp;
+        for (const angle of testAngles) {
+            const u = core.splineAdaptiveBreaks(unitArcCp, angle);
+            const t = core.splineAdaptiveBreaks(tinyArcCp, angle);
+            const l = core.splineAdaptiveBreaks(largeArcCp, angle);
+            assert.deepEqual(t, u, `adaptiveBreaks scale invariance tiny-1e-10 vs unit (angle=${angle})`);
+            assert.deepEqual(l, u, `adaptiveBreaks scale invariance large-1e6 vs unit (angle=${angle})`);
+            assert.ok(t.every(b => !b.stationary), `tiny-1e-10 must have no false stationary points (angle=${angle})`);
         }
         const wasmSplineMs = performance.now() - wasmStart;
 
