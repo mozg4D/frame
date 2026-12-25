@@ -1333,6 +1333,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                         }
                         outMm.sequences.push_back(std::move(seq));
                     }
+                    outMm.nextId = syncSplineNextId(outMm);
                     return true;
                 };
 

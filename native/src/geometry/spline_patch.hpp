@@ -4,7 +4,9 @@
 #include "core/types.hpp"
 #include "geometry/canonical_mesh.hpp"
 
+#include <algorithm>
 #include <array>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -110,6 +112,33 @@ struct SplineCageData {
     std::vector<SplineFreeHandle> freeHandles;
     std::vector<SplineCell>       sourceCells;
 };
+
+// Scans existing base-36/decimal IDs so minted IDs can never collide after stale nextId (e.g. Planar Boolean / imports).
+inline u32 syncSplineNextId(const SplineCageData& cage) {
+    const size_t minCount = cage.vertices.size() + cage.segments.size() + cage.sequences.size();
+    u32 needed = static_cast<u32>(std::min<size_t>(minCount + 1u, std::numeric_limits<u32>::max() - 1u));
+    needed = std::max(needed, std::max(1u, cage.nextId));
+    auto scanId = [&](const std::string& id) {
+        if (id.size() < 2u) return;
+        u64 val = 0u;
+        for (size_t i = 1u; i < id.size(); ++i) {
+            const unsigned char ch = static_cast<unsigned char>(id[i]);
+            u32 digit = 0u;
+            if (ch >= '0' && ch <= '9') digit = ch - '0';
+            else if (ch >= 'a' && ch <= 'z') digit = 10u + (ch - 'a');
+            else if (ch >= 'A' && ch <= 'Z') digit = 10u + (ch - 'A');
+            else return;
+            val = val * 36u + digit;
+            if (val >= static_cast<u64>(std::numeric_limits<u32>::max() - 1u)) return;
+        }
+        const u32 cand = static_cast<u32>(val + 1u);
+        if (cand > needed) needed = cand;
+    };
+    for (const auto& v : cage.vertices) scanId(v.id);
+    for (const auto& s : cage.segments) scanId(s.id);
+    for (const auto& q : cage.sequences) scanId(q.id);
+    return needed;
+}
 
 struct SplineAuthoringBlob {
     SplineShapeType               type = SplineShapeType::Spline;
