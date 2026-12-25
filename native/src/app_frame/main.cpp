@@ -504,14 +504,24 @@ int main(int argc, char** argv) {
             else scene.setSelected(id, mode == "add");
         }
     };
+    std::function<bool(ViewportCamera&, u32&, u32&, render::ShadingMode*)> activeDetachedViewport;
+    std::function<bool(const ViewportCamera&)>                             setDetachedViewportCam;
+    auto activeViewportForApi = [&](ViewportCamera& outCam, u32& outW, u32& outH, render::ShadingMode* outShade = nullptr) {
+        if (activeDetachedViewport && activeDetachedViewport(outCam, outW, outH, outShade)) return;
+        outCam = panes[activePaneIdx].cam;
+        if (outShade) *outShade = panes[activePaneIdx].shadingMode;
+        const u32 winW = std::max(mainWin.width(), 1u);
+        const u32 winH = std::max(mainWin.height(), 1u);
+        outW = quadView ? std::max(winW / 2u, 1u) : winW;
+        outH = quadView ? std::max(winH / 2u, 1u) : winH;
+    };
     editor::HostViewportAccessor hostViewport{
         [&](ViewportCamera& outCam, u32& outW, u32& outH) -> bool {
-            outCam = panes[activePaneIdx].cam;
-            outW   = std::max(mainWin.width(), 1u);
-            outH   = std::max(mainWin.height(), 1u);
+            activeViewportForApi(outCam, outW, outH);
             return true;
         },
         [&](const ViewportCamera& cam) {
+            if (setDetachedViewportCam && setDetachedViewportCam(cam)) return;
             panes[activePaneIdx].cam = cam;
         },
         [&]() -> bool {
@@ -540,6 +550,9 @@ int main(int argc, char** argv) {
         }
     };
     hostViewport.mainPerspective = &panes[0].cam;
+    hostViewport.evaluateHierarchy = [&]() {
+        if (scene.hasDirtyTransforms()) scene.evaluateHierarchy(jobs);
+    };
     hostViewport.stockSearchRoots = stockExtraSearchRoots();
     hostViewport.addStockMesh = [&](CanonicalMesh&& mesh) {
         gpuMeshesDirty = true;
@@ -4476,6 +4489,29 @@ int main(int argc, char** argv) {
         }
         return nullptr;
     };
+    activeDetachedViewport = [&](ViewportCamera& outCam, u32& outW, u32& outH, render::ShadingMode* outShade) -> bool {
+        auto* dw = findDetachedWindow(activeViewportWindowId);
+        if (!dw) {
+            activeViewportWindowId = 0u;
+            return false;
+        }
+        outCam = dw->panes[dw->activePaneIdx].cam;
+        if (outShade) *outShade = dw->panes[dw->activePaneIdx].shadingMode;
+        const u32 winW = std::max(dw->win->width(), 1u);
+        const u32 winH = std::max(dw->win->height(), 1u);
+        outW = dw->quadView ? std::max(winW / 2u, 1u) : winW;
+        outH = dw->quadView ? std::max(winH / 2u, 1u) : winH;
+        return true;
+    };
+    setDetachedViewportCam = [&](const ViewportCamera& cam) -> bool {
+        auto* dw = findDetachedWindow(activeViewportWindowId);
+        if (!dw) {
+            activeViewportWindowId = 0u;
+            return false;
+        }
+        dw->panes[dw->activePaneIdx].cam = cam;
+        return true;
+    };
     auto shadingModeToSavedCode = [](render::ShadingMode m) -> u8 {
         switch (m) {
         case render::ShadingMode::Solid:          return 0u;
@@ -4577,10 +4613,7 @@ int main(int argc, char** argv) {
                     for (u8 i = 0; i < 4; ++i) {
                         panes[i].shadingMode = savedCodeToShadingMode(scene.savedViewShading(i));
                         if (i == 0 || supplied.size() < 23) continue;
-                        const size_t j = 12 + 3 * (i - 1);
-                        const f64 x = supplied[j] * 0.001, y = supplied[j + 1] * 0.001;
-                        const Vec3d center = i == 1 ? Vec3d{x, 0, y} : i == 2 ? Vec3d{x, y, 0} : Vec3d{0, y, x};
-                        panes[i].cam.setOrthoCenterAndHalfHeight(center, supplied[j + 2] * 0.001);
+                        ViewportCamera::applyHashOrthoView(supplied, i, panes[i].cam);
                     }
                 }
             }
@@ -5342,38 +5375,6 @@ int main(int argc, char** argv) {
             }
             return {true, "{\"open\":" + std::string(isToolWindowOpen(ui::StandaloneToolKind::UvEditor) ? "true" : "false") + "}"};
         });
-    cmdBus.registerCommand({"view.project", "Project a world point (or local point on an object) to CSS screen coordinates in the active view.",
-        {{"point", editor::ArgType::Vec3d, true}, {"id", editor::ArgType::EntityId, false}}},
-        [&](const editor::CommandArgs& args) -> editor::CommandResult {
-            const Vec3d pMm = *editor::CommandBus::getArg<Vec3d>(args, "point");
-            if (!std::isfinite(pMm.x) || !std::isfinite(pMm.y) || !std::isfinite(pMm.z)) {
-                return {false, "point must be finite"};
-            }
-            Vec3d worldPt = pMm * 0.001;
-            if (const auto* target = editor::CommandBus::getArg<EntityId>(args, "id"); target && target->isValid()) {
-                if (!scene.isAlive(*target)) return {false, "Entity not alive"};
-                scene.evaluateHierarchy(jobs);
-                worldPt = scene.worldTransforms()[scene.toDense(*target)].transformPoint(worldPt);
-            }
-            const u32 vpW = std::max(mainWin.width(), 1u);
-            const u32 vpH = std::max(mainWin.height(), 1u);
-            ViewportCamera cam = panes[activePaneIdx].cam;
-            cam.updateMatrices(static_cast<f32>(vpW) / static_cast<f32>(vpH), scene.gpuOrigin());
-            Vec2f screenPx{};
-            const bool vis = cam.projectWorldToScreen(worldPt, vpW, vpH, screenPx);
-            const Vec3d worldMm = worldPt * 1000.0;
-            char buf[384];
-            if (vis && std::isfinite(screenPx.x) && std::isfinite(screenPx.y)) {
-                std::snprintf(buf, sizeof(buf),
-                    "{\"point\":[%.17g,%.17g,%.17g],\"screen\":[%.6f,%.6f],\"visible\":true,\"viewport\":[%u,%u]}",
-                    worldMm.x, worldMm.y, worldMm.z, screenPx.x, screenPx.y, vpW, vpH);
-            } else {
-                std::snprintf(buf, sizeof(buf),
-                    "{\"point\":[%.17g,%.17g,%.17g],\"screen\":null,\"visible\":false,\"viewport\":[%u,%u]}",
-                    worldMm.x, worldMm.y, worldMm.z, vpW, vpH);
-            }
-            return {true, buf};
-        });
 
     // Real synchronous DXR / VisBuf offscreen rendering for render.start / render.export / render.pixels / render.inspect (BUG-D002).
     bool            aiRenderRunning = false;
@@ -5695,10 +5696,9 @@ int main(int argc, char** argv) {
                                                      : (currentFilePath.empty() ? std::filesystem::path{} : currentFilePath.parent_path()));
         scene.setSurfaceClonerMeshes(assets.canonical);
 
-        outW = std::max(mainWin.width(), 1u);
-        outH = std::max(mainWin.height(), 1u);
-        ViewportCamera cam = panes[activePaneIdx].cam;
-        const render::ShadingMode shadeMode = panes[activePaneIdx].shadingMode;
+        ViewportCamera cam{};
+        render::ShadingMode shadeMode = render::ShadingMode::SolidIsoparms;
+        activeViewportForApi(cam, outW, outH, &shadeMode);
         const Vec3d rebaseFocus = cam.isOrtho() ? cam.targetWorld() : cam.positionWorld();
         std::vector<GpuInstanceData> tmpInst;
         std::vector<u32> tmpDirty;

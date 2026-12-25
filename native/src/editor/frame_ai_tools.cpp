@@ -2496,7 +2496,11 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             state->collabClaimOrder.clear();
             state->activeViewIndex  = 0u;
             state->activeViewSingle = true;
-            state->activeViewCam.resetEmptyPerspective();
+            state->viewCams[0].resetEmptyPerspective();
+            state->viewCams[1] = ViewportCamera{ViewKind::Top};
+            state->viewCams[2] = ViewportCamera{ViewKind::Right};
+            state->viewCams[3] = ViewportCamera{ViewKind::Front};
+            state->activeViewCam = state->viewCams[0];
             if (state->viewport.setActive) state->viewport.setActive(state->activeViewCam);
             scene.setSavedActiveViewIndex(0u);
             scene.setSavedSingleView(true);
@@ -2531,9 +2535,17 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 state->activeViewSingle = scene.savedSingleView();
                 for (u8 vi = 0; vi < 4u; ++vi)
                     state->viewShadings[vi] = canonicalShadingName(scene.savedViewShading(vi));
-                state->activeViewCam.resetEmptyPerspective();
-                if (!scene.savedHashCamera().empty())
-                    state->activeViewCam.fromHashCameraArray(scene.savedHashCamera());
+                state->viewCams[0].resetEmptyPerspective();
+                state->viewCams[1] = ViewportCamera{ViewKind::Top};
+                state->viewCams[2] = ViewportCamera{ViewKind::Right};
+                state->viewCams[3] = ViewportCamera{ViewKind::Front};
+                if (!scene.savedHashCamera().empty()) {
+                    state->viewCams[0].fromHashCameraArray(scene.savedHashCamera());
+                    for (u32 vi = 1u; vi < 4u; ++vi) {
+                        ViewportCamera::applyHashOrthoView(scene.savedHashCamera(), vi, state->viewCams[vi]);
+                    }
+                }
+                state->activeViewCam = state->viewCams[std::min<u32>(state->activeViewIndex, 3u)];
                 if (state->viewport.setActive) state->viewport.setActive(state->activeViewCam);
                 state->meshStorageHints.clear();
             };

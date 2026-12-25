@@ -3497,6 +3497,22 @@ async function main() {
                 assert.ok(Math.abs(tiny[2] - 1e-160) < 1e-172 && Math.abs(tiny[5] - 1) < 1e-12);
                 const zeroX = api.orientTargetWorldFrame(new Float64Array([0,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]), null, [0, 0, 100], false);
                 assert.ok(Math.abs(zeroX[5] - 1) < 1e-15 && Math.abs(zeroX[10] - 1) < 1e-15);
+                // U3h: projectPoint exact Float64 mm, behind-eye, ortho no-clip, and 2^50 mm
+                const p36 = api.projectPoint(null, [36, 12.3456, -3.91], false, [0, 0, 100], [1, 0, 0], [0, 1, 0], [0, 0, -1], Math.tan(Math.PI / 8), [0, 0, 1280, 720]);
+                assert.deepEqual(p36.point, [36, 12.3456, -3.91]);
+                assert.equal(p36.visible, true);
+                const pFar = api.projectPoint(null, [2 ** 54 - 2, 0.25, -0.125], true, [2 ** 54, 0, 0], [1, 0, 0], [0, 0, 1], [0, -1, 0], 400, [10, 20, 1280, 720]);
+                assert.deepEqual(pFar.point, [2 ** 54 - 2, 0.25, -0.125]);
+                assert.equal(pFar.visible, true);
+                const pBeh = api.projectPoint(null, [0, 0, 110], false, [0, 0, 100], [1, 0, 0], [0, 1, 0], [0, 0, -1], Math.tan(Math.PI / 8), [0, 0, 1280, 720]);
+                assert.equal(pBeh.visible, false);
+                assert.equal(pBeh.screen, null);
+                const X0 = 2 ** 50;
+                const pHuge = api.projectPoint(null, [X0 + 100, 50, -500], false, [X0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, -1], Math.tan(Math.PI / 8), [0, 0, 1280, 720]);
+                assert.equal(pHuge.visible, true);
+                const expX = (100 / (500 * Math.tan(Math.PI / 8) * (1280 / 720)) * 0.5 + 0.5) * 1280;
+                const expY = (0.5 - 50 / (500 * Math.tan(Math.PI / 8)) * 0.5) * 720;
+                assert.ok(Math.hypot(pHuge.screen[0] - expX, pHuge.screen[1] - expY) < 1e-10);
             }
 
             // 4. AuthorData / FrameFields validation & CAS rules

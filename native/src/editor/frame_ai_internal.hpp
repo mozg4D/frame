@@ -244,6 +244,12 @@ struct FrameAiSessionState {
     bool                                     renderRunning    = false;
     u32                                      renderSamples    = 64;
     std::vector<std::string>                 extraWindows;
+    std::array<ViewportCamera, 4>            viewCams{
+        ViewportCamera{ViewKind::Perspective},
+        ViewportCamera{ViewKind::Top},
+        ViewportCamera{ViewKind::Right},
+        ViewportCamera{ViewKind::Front}
+    };
     ViewportCamera                           activeViewCam{ViewKind::Perspective};
     u32                                      activeViewIndex  = 0u;
     bool                                     activeViewSingle = true;
@@ -256,7 +262,7 @@ struct FrameAiSessionState {
     bool                                     quantizeEnabled  = false;
     HostViewportAccessor                     viewport;
     const ViewportCamera* perspective() const {
-        return viewport.mainPerspective ? viewport.mainPerspective : &activeViewCam;
+        return viewport.mainPerspective ? viewport.mainPerspective : &viewCams[0];
     }
 
     // Canonical Frame Collaboration state (matches index.html:46718-46784, BUG-C001)

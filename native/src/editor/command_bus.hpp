@@ -157,6 +157,8 @@ struct HostViewportAccessor {
     std::function<u32(CanonicalMesh&&)> addStockMesh{};
     // Borrowed for synchronous reads. The main pane outlives the command bus.
     const ViewportCamera* mainPerspective = nullptr;
+    // Optional host hierarchy evaluator reusing the desktop JobSystem without per-call thread allocation.
+    std::function<void()> evaluateHierarchy{};
 };
 
 CommandResult applyViewCamera(SceneStore& scene, const CommandArgs& args,

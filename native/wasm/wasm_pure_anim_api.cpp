@@ -82,6 +82,41 @@ FRAME_WASM_EXPORT int32_t frame_wasm_target_orient(const double* world16,
     return 1;
 }
 
+FRAME_WASM_EXPORT int32_t frame_wasm_project_point_v1(const double* world12,
+                                                      const double* params21,
+                                                      double* out6) {
+    if (!params21 || !out6) return 0;
+    if (world12 && !readableRange(world12, 12u, sizeof(double), alignof(double))) return 0;
+    if (!readableRange(params21, 21u, sizeof(double), alignof(double))) return 0;
+    if (!writableRange(out6, 6u, sizeof(double), alignof(double))) return 0;
+
+    if (!std::isfinite(params21[0]) || !std::isfinite(params21[1]) || !std::isfinite(params21[2])) return 0;
+    if (world12) {
+        for (int i = 0; i < 12; ++i) {
+            if (!std::isfinite(world12[i])) return 0;
+        }
+    }
+    const frame::ProjectedPoint res = frame::projectPointMm(
+        world12,
+        frame::Vec3d{params21[0], params21[1], params21[2]},
+        params21[3] != 0.0,
+        frame::Vec3d{params21[4], params21[5], params21[6]},
+        frame::Vec3d{params21[7], params21[8], params21[9]},
+        frame::Vec3d{params21[10], params21[11], params21[12]},
+        frame::Vec3d{params21[13], params21[14], params21[15]},
+        params21[16],
+        params21[17], params21[18], params21[19], params21[20],
+        false, 0.0);
+    if (!std::isfinite(res.worldMm.x) || !std::isfinite(res.worldMm.y) || !std::isfinite(res.worldMm.z)) return 0;
+    out6[0] = res.worldMm.x;
+    out6[1] = res.worldMm.y;
+    out6[2] = res.worldMm.z;
+    out6[3] = res.visible ? res.screen.x : 0.0;
+    out6[4] = res.visible ? res.screen.y : 0.0;
+    out6[5] = res.visible ? 1.0 : 0.0;
+    return 1;
+}
+
 FRAME_WASM_EXPORT double frame_wasm_anim_auto_slope(double fPrev,
                                                     double vPrev,
                                                     double fCur,

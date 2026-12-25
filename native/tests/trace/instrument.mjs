@@ -19,6 +19,7 @@ function instrument(path, edits) {
 instrument('core/pure_math.cpp', [
   ['void preservePivotTranslation(Mat4d& frame, const Mat4d& original, Vec3d pivot) {', '    trace::gesture(61);'],
   ['    Mat4d constrainedW = world;', '    if (isCamera) trace::gesture(hasGoal ? 59 : 60);'],
+  ['    ProjectedPoint out{};', '    trace::gesture(62);'],
 ]);
 instrument('editor/command_service.cpp', [
   ['    ReplayOrder entry{0, size, undo};', '    if (size) trace::onReplayOrder(undo);'],

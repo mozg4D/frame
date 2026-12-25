@@ -5555,10 +5555,60 @@ static void testQaParityAndRegressions(JobSystem& jobs, const std::filesystem::p
               "BUG-P002: docs.replace [0,5) succeeds");
         CHECK(sc.documentation().text() == "Model note", "BUG-P002: docs.replace yields exact 'Model note'");
 
-        // BUG-P007: view.project returns finite [x,y] screen coordinates
-        const auto vp = bus.dispatch("view.project", {{"point", Vec3d{0.0, 0.0, 0.0}}});
-        CHECK(vp.ok && vp.message.find("\"screen\":[") != std::string::npos && vp.message.find("\"visible\":true") != std::string::npos,
-              "BUG-P007: view.project returns finite screen array");
+        // BUG-P007 + U3h: view.project exact Float64 mm, 4 views, eye boundaries, 2^50 mm, ortho preservation & negative checks
+        const auto vp = bus.dispatch("view.project", {{"point", Vec3d{36.0, 12.3456, -3.91}}});
+        CHECK(vp.ok && vp.message.find("\"point\":[36,12.3456,-3.91]") != std::string::npos &&
+              vp.message.find("\"screen\":[") != std::string::npos && vp.message.find("\"visible\":true") != std::string::npos,
+              "U3h: view.project returns exact Float64 mm world point without metre round-trip");
+        const auto vpFar = bus.dispatch("view.project", {{"point", Vec3d{static_cast<f64>((1ull << 54) - 2ull), 0.25, -0.125}}});
+        CHECK(vpFar.ok && vpFar.message.find("18014398509481982") != std::string::npos,
+              "U3h: view.project preserves 2^54 - 2 mm bit-exact");
+        const auto vpBadPt = bus.dispatch("view.project", {{"point", Vec3d{std::numeric_limits<f64>::quiet_NaN(), 0.0, 0.0}}});
+        CHECK(!vpBadPt.ok, "U3h: view.project rejects non-finite point");
+        const auto vpDeadId = bus.dispatch("view.project", {{"id", EntityId{0xDEAD0001u}}, {"point", Vec3d{1.0, 2.0, 3.0}}});
+        CHECK(!vpDeadId.ok, "U3h: view.project rejects dead entity id");
+        // B-08 CPU bridge: view.set({camera}) preserves all 3 ortho view centers and halfHeights
+        std::vector<f64> cam27(kEmptyPerspective.begin(), kEmptyPerspective.end());
+        const f64 orthoVals[] = {120.5, -80.25, 400.0, -50.0, 75.5, 300.0, 200.0, -30.0, 250.0, 1.0, 1.0, 2.0, 4.0, 4.0, 4.0};
+        cam27.insert(cam27.end(), std::begin(orthoVals), std::end(orthoVals));
+        CHECK(bus.dispatch("view.set", {{"camera", cam27}}).ok, "U3h: view.set(27-float camera) on Top view");
+        const auto vpTopDeep = bus.dispatch("view.project", {{"point", Vec3d{120.5, -3001e6, -80.25}}});
+        CHECK(vpTopDeep.ok && vpTopDeep.message.find("\"visible\":true") != std::string::npos &&
+              vpTopDeep.message.find("\"screen\":[720,430]") != std::string::npos,
+              "U3h B-08: CPU bridge Top ortho preserves center (120.5,-80.25) and projects deep -3001km point without clipping");
+        CHECK(bus.dispatch("view.set", {{"index", i64(0)}, {"single", true}}).ok, "U3h: restore perspective view");
+        // B-17: Infinite Reverse-Z far plane must be {0,0,0,1}, never {0,1,0,1e9}
+        {
+            ViewportCamera pcam(ViewKind::Perspective);
+            pcam.resetEmptyPerspective();
+            pcam.updateMatrices(16.0f / 9.0f, {});
+            const Vec4f farPl = pcam.frustumPlanesCameraRel()[5];
+            CHECK(farPl.x == 0.0f && farPl.y == 0.0f && farPl.z == 0.0f && farPl.w == 1.0f,
+                  "U3h B-17: Infinite Reverse-Z far frustum plane is {0,0,0,1}");
+            // B-09: Float64 mm subtraction at 2^50 mm keeps sub-1e-10 px precision
+            std::vector<f64> farCam(kEmptyPerspective.begin(), kEmptyPerspective.end());
+            const f64 X0 = static_cast<f64>(1ull << 50);
+            farCam[5] += X0; farCam[8] += X0;
+            pcam.fromHashCameraArray(farCam, 0.001, nullptr, nullptr, nullptr, false);
+            Vec3d r64{}, u64{}, f64v{};
+            pcam.basisFloat64(r64, u64, f64v);
+            const Vec3d eyeMm{farCam[8], farCam[9], farCam[10]};
+            const Vec3d testPt{X0 + 50.0, 25.0, -30.0};
+            const Vec3d relMm = testPt - eyeMm;
+            const ProjectedPoint pp = pcam.projectWorldMmToScreen(nullptr, testPt, 1280u, 720u, false);
+            const f64 tanH = std::tan(kPiD / 8.0);
+            const f64 vx = dot(relMm, r64), vy = dot(relMm, u64), vz = dot(relMm, f64v);
+            const f64 expX = (vx / (vz * tanH * (1280.0 / 720.0)) * 0.5 + 0.5) * 1280.0;
+            const f64 expY = (0.5 - (vy / (vz * tanH)) * 0.5) * 720.0;
+            CHECK(pp.visible && std::hypot(pp.screen.x - expX, pp.screen.y - expY) < 1e-10,
+                  "U3h B-09: 2^50 mm perspective projection stays < 1e-10 px");
+            // Eye boundaries: 0.005mm visible, 0mm & -10mm invisible
+            CHECK(pcam.projectWorldMmToScreen(nullptr, eyeMm + f64v * 0.005, 1280u, 720u).visible,
+                  "U3h B-08: +0.005 mm in front of perspective eye is visible");
+            CHECK(!pcam.projectWorldMmToScreen(nullptr, eyeMm, 1280u, 720u).visible &&
+                  !pcam.projectWorldMmToScreen(nullptr, eyeMm - f64v * 10.0, 1280u, 720u).visible,
+                  "U3h B-08: at-eye and behind-eye perspective points are invisible");
+        }
 
         // BUG-F003: reparent immediately after setLocalTransform preserves live transform
         CHECK(bus.dispatch("scene.new").ok, "Clear for reparent test");

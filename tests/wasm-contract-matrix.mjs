@@ -180,6 +180,35 @@ export async function wasmContractMatrix() {
     }finally{api.exports.frame_wasm_free(ptr);}
   });
 
+  await check('Point projection ABI validates pointers, alignment, finiteness and exact Float64 mm',async()=>{
+    const call=api.exports.frame_wasm_project_point_v1;
+    const pParams=api.exports.frame_wasm_alloc(21*8+16),pOut=api.exports.frame_wasm_alloc(6*8+16),pWorld=api.exports.frame_wasm_alloc(12*8+16);
+    try{
+      const aParams=(pParams+7)&~7,aOut=(pOut+7)&~7,aWorld=(pWorld+7)&~7;
+      const end=api.memory.buffer.byteLength;
+      const outBytes=new Uint8Array(api.memory.buffer,aOut,48);
+      outBytes.fill(0xa5);
+      // Null, unaligned, and OOB pointers must fail closed without touching out6.
+      for(const [w,p,o] of [[0,0,aOut],[0,aParams,0],[0,aParams+4,aOut],[0,aParams,aOut+4],[aWorld+4,aParams,aOut],[0,end-8,aOut],[0,aParams,end-8]])
+        assert.equal(call(w,p,o),0);
+      assert.ok(outBytes.every(v=>v===0xa5));
+      const f64=new Float64Array(api.memory.buffer);
+      f64.set([36,12.3456,-3.91, 0, 0,0,100, 1,0,0, 0,1,0, 0,0,-1, Math.tan(Math.PI/8), 0,0,1280,720],aParams>>>3);
+      assert.equal(call(0,aParams,aOut),1);
+      const res=Array.from(new Float64Array(api.memory.buffer,aOut,6));
+      assert.deepEqual(res.slice(0,3),[36,12.3456,-3.91]);
+      assert.equal(res[5],1);
+      // Non-finite input fails closed and leaves previous output intact.
+      f64[aParams>>>3]=NaN;
+      assert.equal(call(0,aParams,aOut),0);
+      assert.deepEqual(Array.from(new Float64Array(api.memory.buffer,aOut,3)),[36,12.3456,-3.91]);
+    }finally{
+      api.exports.frame_wasm_free(pWorld);
+      api.exports.frame_wasm_free(pOut);
+      api.exports.frame_wasm_free(pParams);
+    }
+  });
+
   await check('HASH omits only exact identity locals and retains every explicit pivot',async()=>{
     const core=await loadActualBrowserFrameWasmCore();
     const identity=Float64Array.of(1,0,0,0,1,0,0,0,1,0,0,0),rows=[],expected=[];

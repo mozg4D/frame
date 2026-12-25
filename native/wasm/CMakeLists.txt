@@ -338,6 +338,7 @@ set(CORE_IO_EXPORTS
     _frame_wasm_decode_gltf
     _frame_wasm_eval_expr
     _frame_wasm_target_orient
+    _frame_wasm_project_point_v1
     _frame_wasm_anim_auto_slope
     _frame_wasm_anim_segment_control
     _frame_wasm_anim_bezier_time
