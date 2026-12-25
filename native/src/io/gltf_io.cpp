@@ -112,7 +112,11 @@ bool readGltfRelativeUri(std::string_view uri, const std::filesystem::path& base
         if (!c) return gltfError(error, "NUL in glTF resource URI");
         decoded.push_back(c);
     }
-    return readGltfFileBytes(base / pathFromUtf8(decoded), out, std::numeric_limits<u32>::max(), error);
+    std::filesystem::path safePath;
+    if (!resolveSafeRelativePath(base, decoded, safePath)) {
+        return gltfError(error, "Blocked out-of-directory glTF resource URI: " + std::string(uri));
+    }
+    return readGltfFileBytes(safePath, out, std::numeric_limits<u32>::max(), error);
 }
 
 Mat4d unpackMat12(const std::array<f64, 12>& p) {

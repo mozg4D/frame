@@ -244,9 +244,11 @@ bool parseMtlFile(const std::filesystem::path& mtlPath,
                 asset.uid = nextImportGuid();
                 asset.path = rel;
                 // A missing external image is still an authored map reference.
-                // Keep its URI and binding, while available companions become
-                // bytes-backed assets independent of the MTL location.
-                if (!readFileAllBytes(mtlPath.parent_path() / pathFromUtf8(rel), asset.encodedBytes, nullptr))
+                // Keep its URI and binding, while available companions inside the MTL
+                // directory become bytes-backed assets independent of the MTL location.
+                std::filesystem::path safeMapPath;
+                if (!resolveSafeRelativePath(mtlPath.parent_path(), rel, safeMapPath) ||
+                    !readFileAllBytes(safeMapPath, asset.encodedBytes, nullptr))
                     asset.encodedBytes.clear();
                 const u32 ai = scene.addTextureAsset(std::move(asset));
                 curMat.mapAssets[slot] = ai;
@@ -742,8 +744,13 @@ static bool importObjBytesImpl(std::span<const u8> bytes,
 #ifndef __EMSCRIPTEN__
             std::string mtlRel;
             std::getline(iss >> std::ws, mtlRel);
-            if (!mtlRel.empty()) {
-                mtlPaths.push_back(searchDir / pathFromUtf8(mtlRel));
+            while (!mtlRel.empty() && (mtlRel.back() == '\r' || mtlRel.back() == ' ')) mtlRel.pop_back();
+            if (mtlRel.size() >= 2 && mtlRel.front() == '"' && mtlRel.back() == '"') {
+                mtlRel = mtlRel.substr(1, mtlRel.size() - 2);
+            }
+            std::filesystem::path safeMtl;
+            if (!mtlRel.empty() && resolveSafeRelativePath(searchDir, mtlRel, safeMtl)) {
+                mtlPaths.push_back(std::move(safeMtl));
             }
 #endif
         } else if (tok == "usemtl") {

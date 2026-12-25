@@ -81,7 +81,13 @@ public:
     }
     bool operator==(const SceneFrame&) const = default;
     bool finite() const {
-        return std::all_of(values_.begin(), values_.end(), [](double x) { return std::isfinite(x); });
+        const auto ok = [](double x) { return std::isfinite(x); };
+        if (!std::all_of(values_.begin(), values_.end(), ok)) return false;
+        if (metreAxes_) {
+            const auto mm = packedMm();
+            if (!std::all_of(mm.begin(), mm.end(), ok)) return false;
+        }
+        return true;
     }
 };
 
