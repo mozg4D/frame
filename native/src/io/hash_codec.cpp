@@ -4088,15 +4088,14 @@ bool importHashToSceneImpl(const HashDocument& doc,
         }
         if (const FrameValue* trArr = doc.globalParameters->findKey("tracks"); trArr && trArr->kind == FrameValue::Kind::Array) {
             std::vector<AnimationTrack> parsedTracks;
-            bool authoritative = true;
             for (const auto& tv : trArr->arrayVal) {
-                if (tv.kind != FrameValue::Kind::Object) { authoritative = false; continue; }
+                if (tv.kind != FrameValue::Kind::Object) continue;
                 const FrameValue* gVal = tv.findKey("target");
                 const FrameValue* cVal = tv.findKey("channel");
                 const FrameValue* kArr = tv.findKey("keys");
-                if (!gVal || gVal->kind != FrameValue::Kind::String || !cVal || !kArr || kArr->kind != FrameValue::Kind::Array) { authoritative = false; continue; }
+                if (!gVal || gVal->kind != FrameValue::Kind::String || !cVal || !kArr || kArr->kind != FrameValue::Kind::Array) continue;
                 const auto tgOpt = Guid128::fromHex(gVal->strVal);
-                if (!tgOpt.has_value()) { authoritative = false; continue; }
+                if (!tgOpt.has_value()) continue;
                 const Guid128 tg = *tgOpt;
                 const auto ch = static_cast<AnimChannelKind>(std::clamp<i64>(static_cast<i64>(std::llround(cVal->asNumber(0.0))), 0, 15));
                 AnimationTrack tr{};
