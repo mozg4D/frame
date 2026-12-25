@@ -944,9 +944,10 @@ bool SceneStore::applyHistoryOp(HistoryOp& op, bool isUndo, bool unchanged) {
                     }
                 }
             } else {
+                const bool hasGuid = item.afterMat.uid.isValid() || item.beforeMat.uid.isValid();
                 u32 idx = item.afterMat.uid.isValid() ? findMaterialByGuid(item.afterMat.uid) : kInvalidU32;
                 if (idx == kInvalidU32 && item.beforeMat.uid.isValid()) idx = findMaterialByGuid(item.beforeMat.uid);
-                if (idx == kInvalidU32) idx = item.materialIndex;
+                if (idx == kInvalidU32 && !hasGuid) idx = item.materialIndex;
                 if (idx < materials_.size()) {
                     updateMaterial(idx, isUndo ? item.beforeMat : item.afterMat);
                 } else ok = false;

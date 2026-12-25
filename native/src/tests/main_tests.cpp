@@ -2800,6 +2800,61 @@ static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
                   s9.undo() && s9.meshIndices()[s9.toDense(e9c)] == 0u &&
                   s9.redo() && s9.meshIndices()[s9.toDense(e9c)] == cMi,
                   "C43-04 scene.update crease angle COW-clones shared mesh and Undo/Redo restores cleanly");
+
+            // Slice 10 regressions (C44-01/02/03/05/06)
+            const std::string crCirc = editor::executeFrameAiJson(
+                "{\"op\":\"call\",\"tool\":\"scene.create\",\"args\":{\"type\":\"circle\",\"name\":\"Circ10\"}}", bus9, s9);
+            const EntityId cid10 = s9.selectedEntity();
+            std::vector<u32> reb10;
+            s9.evaluateCadGenerators(m9, reb10);
+            const std::string rep10 = editor::executeFrameAiJson(
+                "{\"op\":\"call\",\"tool\":\"spline.replace\",\"args\":{\"id\":\"" +
+                s9.guids()[s9.toDense(cid10)].toHex() + "\",\"data\":[[0,0,0],[100,0,0],[50,100,0]]}}", bus9, s9);
+            CHECK(crCirc.find("\"ok\":true") != std::string::npos &&
+                  rep10.find("\"ok\":true") != std::string::npos &&
+                  s9.kinds()[s9.toDense(cid10)] == EntityKind::Spline &&
+                  s9.paramSplineDesc(cid10) == nullptr &&
+                  s9.undo() && s9.kinds()[s9.toDense(cid10)] == EntityKind::ParamSpline &&
+                  s9.paramSplineDesc(cid10) != nullptr &&
+                  s9.redo() && s9.kinds()[s9.toDense(cid10)] == EntityKind::Spline,
+                  "C44-01 spline.replace on ParamSpline restores kind+desc on Undo and clears stale desc");
+
+            // C44-03: morph.edit atomic on bad values + no-op preserves Redo + importSkeleton clearExisting Undo
+            s9.setNameWithUndo(e9b, "RedoSeed10");
+            CHECK(s9.undo() && s9.redoDepth() == 1u, "C44-03 Redo seed ready");
+            const std::string badMorph10 = editor::executeFrameAiJson(
+                "{\"op\":\"call\",\"tool\":\"morph.edit\",\"args\":{\"id\":\"" +
+                s9.guids()[s9.toDense(e9b)].toHex() +
+                "\",\"action\":\"set\",\"pose\":\"0\",\"min\":10,\"max\":80,\"values\":\"{\\\"NoPose\\\":50}\"}}", bus9, s9);
+            const std::string noopMorph10 = editor::executeFrameAiJson(
+                "{\"op\":\"call\",\"tool\":\"morph.edit\",\"args\":{\"id\":\"" +
+                s9.guids()[s9.toDense(e9b)].toHex() +
+                "\",\"action\":\"set\",\"values\":\"{\\\"P0\\\":25}\"}}", bus9, s9);
+            CHECK(badMorph10.find("\"ok\":false") != std::string::npos &&
+                  std::abs(s9.morphTag(e9b)->poses[0].minWeight - 0.0) < 1e-6 &&
+                  noopMorph10.find("\"ok\":true") != std::string::npos &&
+                  s9.redoDepth() == 1u,
+                  "C44-03 morph.edit fails atomically on late error and preserves Redo on no-op");
+
+            // C44-05/06: spline.lineCut rejects non-JSON/NaN, spline.replace rejects self-loop, fields.write rejects expectedRevision:0
+            const std::string badCut10 = editor::executeFrameAiJson(
+                "{\"op\":\"call\",\"tool\":\"spline.lineCut\",\"args\":{\"id\":\"" +
+                s9.guids()[s9.toDense(cid10)].toHex() + "\",\"line\":\"garbage 0 0 100 100\"}}", bus9, s9);
+            const std::string badLoop10 = editor::executeFrameAiJson(
+                "{\"op\":\"call\",\"tool\":\"spline.replace\",\"args\":{\"id\":\"" +
+                s9.guids()[s9.toDense(cid10)].toHex() +
+                "\",\"data\":{\"vertices\":{\"v0\":[0,0,0]},\"segments\":{\"e0\":{\"a\":\"v0\",\"b\":\"v0\"}}}}}", bus9, s9);
+            const std::string fw1 = editor::executeFrameAiJson(
+                "{\"op\":\"call\",\"tool\":\"fields.write\",\"args\":{\"entity\":\"" +
+                s9.guids()[s9.toDense(e9b)].toHex() + "\",\"name\":\"k10\",\"kind\":\"number\",\"numValue\":42}}", bus9, s9);
+            const std::string fwStale0 = editor::executeFrameAiJson(
+                "{\"op\":\"call\",\"tool\":\"fields.write\",\"args\":{\"entity\":\"" +
+                s9.guids()[s9.toDense(e9b)].toHex() + "\",\"name\":\"k10\",\"kind\":\"number\",\"numValue\":99,\"expectedRevision\":0}}", bus9, s9);
+            CHECK(badCut10.find("\"ok\":false") != std::string::npos &&
+                  badLoop10.find("\"ok\":false") != std::string::npos &&
+                  fw1.find("\"ok\":true") != std::string::npos &&
+                  fwStale0.find("\"ok\":false") != std::string::npos,
+                  "C44-05/C44-06 spline.lineCut/replace validation and legacy fields.write expectedRevision:0 CAS");
         }
     }
 }
