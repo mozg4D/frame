@@ -2,6 +2,76 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3c Target descriptions and bounds
+
+[Measured pair](https://github.com/mozg4D/frame/tree/f0e7c29a2030254da7777b280dc652fade2908fa) · [Evidence](evidence/U3c.json) · [Command tests](../tests/document-hierarchy.mjs) · [Previous nine states per host](evidence/U3b.json#nextCase)
+
+The desktop used to return a Target with null bounds and no direct sources, even for a cube and an empty child group. A rename returned a status message. The browser reported the cube bounds, both inputs and the renamed object. The 12-case test passed on the PWA and stopped on the first solitary Target on the previous desktop.
+
+### Projection rules
+
+[The shared inspection pass](src/editor/inspection.cpp) accepts a Target in the same 72-byte scratch row as a group. It keeps direct input membership separate from geometry. A group, supported shape or Instance can appear in the ordered list of inputs. A Target can have its own list, but it never becomes a generator source. A real box propagates through all ancestors. Empty helpers contribute no geometry, even when a child is far from its parent.
+
+Once every descendant has contributed its box, an empty branch receives a 12 pixel radius in the active view. Its center retains the exact world origin, including 2⁵⁴ mm. Geometry uses the midpoint of the world bounds. An independent test projected offsets along three world axes with `view.project` to check the 12 pixel radius in perspective and orthographic views with a 0.02 pixel tolerance.
+
+The browser and desktop use the same pass for `scene.inspect`, new objects, updates and the children promoted by `scene.ungroup`. A single reply reads only the requested branches. Each host retains its own live ID. Use `hash` as the stable identifier. For Target updates the EXE now returns the object in the structured result. It exposes the same 20 public fields as inspection, including `buildError`, and retains the usual desktop fields `guid`, `kind` and `pos`. An `api.batch` fixture uses `goal.sources.0` from that update to select the cube.
+
+The [native test](src/tests/main_tests.cpp) propagates a box through 16,384 alternating rows. Both API fixtures check a child moved to X 200 mm, a cube at X 42.25 mm, Undo, Redo, a nested Target, promotion and a distant origin. The tolerance on the 100 mm cube is 0.000003 mm because the desktop stores the original box in Float32 metres.
+
+### Primitive placement
+
+The first Windows build with projected Target bounds failed at the lower X bound of the cube. The [U3b comparison](evidence/U3b.json#nextCase) had also put the desktop cube at world zero under the translated Target. We reproduced the same −42.25 mm local offset with all eight parametric solids. Undo removed the child and Redo restored the incorrect position.
+
+[`createSolid`](src/editor/scene_creation.cpp) now passes the requested parent in the initial entity descriptor. The desktop API skips the subsequent world-preserving move for that constructor. Menu creation without a parent keeps its existing defaults. The test covers Cube, Sphere, Cylinder, Tube, Capsule, Nut, Washer and Bolt. Every new child starts at local zero and X 42.25 mm in world space. A previously created cube moved under the same Target keeps world zero and takes local X −42.25 mm. Both behaviors must survive Undo and Redo. The largest absolute difference in any component of the eight world bounds was 0.00000149 mm.
+
+### Cost of the additional fields
+
+Each host ran two orders of the three builds with 40 measured calls per order. The table reports pooled milliseconds for a single command and its serialized reply. The deep scene alternates 48 groups and 48 Targets. Creation and binding use the smaller fixtures from U3a and U3b.
+
+| Host | Call | f0c7990 median | U3b median | U3c median | U3b p95 | U3c p95 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Browser | Inspect | 46.738 | 45.459 | 44.102 | 54.123 | 52.499 |
+| EXE | Inspect | 4.0553 | 2.0379 | 2.8459 | 2.4356 | 3.3434 |
+| Browser | Bind | 16.506 | 16.721 | 16.668 | 20.266 | 20.895 |
+| Browser | Undo binding | 10.210 | 10.757 | 10.570 | 13.411 | 12.023 |
+| Browser | Redo binding | 10.132 | 10.681 | 10.794 | 19.512 | 19.381 |
+| EXE | Bind | 0.0909 | 0.0688 | 0.1013 | 0.1142 | 0.1427 |
+| EXE | Undo binding | 0.2366 | 0.2094 | 0.1993 | 0.3211 | 0.3288 |
+| EXE | Redo binding | 0.2319 | 0.2043 | 0.1996 | 0.2518 | 0.2768 |
+| Browser | Create | 25.889 | 34.200 | 33.629 | 37.983 | 37.678 |
+| Browser | Undo creation | 7.345 | 7.319 | 7.458 | 9.262 | 9.391 |
+| Browser | Redo creation | 8.969 | 10.903 | 11.128 | 17.831 | 18.644 |
+| EXE | Create | 0.2995 | 0.2429 | 0.2457 | 0.3799 | 0.4453 |
+| EXE | Undo creation | 0.2304 | 0.2036 | 0.1999 | 0.3017 | 0.3443 |
+| EXE | Redo creation | 0.2242 | 0.2088 | 0.2056 | 0.2997 | 0.3923 |
+
+The Windows inspection reply gained 9,182 bytes for 48 previously missing boxes. Its median rose by 0.81 ms. The binding reply grew from 88 to 666 bytes and took another 0.033 ms at the median. The PWA replies already included these fields. Its binding p95 and several replay samples in both hosts also triggered review. The journal charges were unchanged for both fixtures. [Raw values, run order and signals](evidence/U3c.json#target-inspectTimings) remain available with the original thresholds.
+
+### Verification
+
+The direct contract checked 12 Target states and 27 solid placement states per host. The private and release Hub sessions ran the Target fixture again on an isolated desktop at 96 dpi. The traces counted the following entries in the inspection pass on each host.
+
+| Fixture | Direct edits | Batch | Inspect | Outside command |
+| --- | ---: | ---: | ---: | ---: |
+| Groups including one Target | 14 | 1 | 16 | 0 |
+| Target branches | 11 | 1 | 11 | 0 |
+
+Five native CPU sections passed 3,455 assertions. The WASM matrix passed 223 checks. The RTX 2080 Ti ran DX12 and WebGPU at DPR 1. HASH passed 174 CPU and seven browser checks. The release tests included the offline editor, Player exports, cross-save and the command registry. Physical input, interactive WebView2 and broad manual acceptance remain open.
+
+| Artifact | Change from U3b in bytes | Change in gzip 9 |
+| --- | ---: | ---: |
+| Hosted HTML | +180 | +69 |
+| Service worker | 0 | 0 |
+| WASM | +40 | +14 |
+| EXE | +3,633 | +2,766 |
+| Standalone editor | +108 | +122 |
+
+The application keeps all 234 WASM exports. Windows code grew 3,584 bytes. The overlay accounts for another 49. Both editors still pass the existing inspection row layout to the same C++ code.
+
+### Remaining constraints
+
+The [next 33 states per editor](evidence/U3c.json#nextCase) produced 13 differences in both the diagnostic comparison and the released pair. Three occurred when a child had its own Target created before its parent's Target. Three involved a locator under a constrained parent. Six involved two enabled Targets acting on the same owner. One occurred with a goal only 0.00000001 mm away. The desktop applies rotations in dense slot order and passes metres to the common math. The PWA uses transform dependencies, the last enabled binding in authored order and millimetre inputs. Address those differences separately from the description of a Target.
+
 ## U3b Target references and parent edits
 
 [Measured pair](https://github.com/mozg4D/frame/tree/12e01b705461c62079e4466330d46e285e904441) · [Evidence](evidence/U3b.json) · [Link test](../tests/document-hierarchy.mjs) · [Prior cases](evidence/U3a.json#nextCase)
