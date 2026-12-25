@@ -15,10 +15,66 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
     bus.registerCommand(
         {"material.remove", "Remove material tags from an object (1 Undo)",
          {{"id", ArgType::EntityId, true}, {"tag", ArgType::String, false}}},
-        [&scene](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes](const CommandArgs& args) -> CommandResult {
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id)) return {false, "Entity not alive"};
-            if (!scene.setEntityMaterialWithUndo(std::span<const EntityId>(&id, 1), kInvalidU32)) return {false, "Failed to clear material"};
+            const u32 slot = scene.toDense(id);
+            const Guid128 ownerGuid = scene.guids()[slot];
+            const u32 beforeBase = scene.materialIds()[slot];
+            std::vector<MaterialFaceTag> beforeTags;
+            if (const auto* existing = scene.materialTags(id)) beforeTags = *existing;
+
+            std::vector<MaterialFaceTag> afterTags = beforeTags;
+            u32 afterBase = beforeBase;
+            const std::string* tagArg = CommandBus::getArg<std::string>(args, "tag");
+            if (tagArg && !tagArg->empty()) {
+                const auto targetUid = Guid128::fromHex(*tagArg);
+                if (!targetUid) return {false, "Invalid material tag UID: " + *tagArg};
+                auto it = std::find_if(afterTags.begin(), afterTags.end(),
+                    [&](const MaterialFaceTag& t) { return t.tagUid == *targetUid; });
+                if (it == afterTags.end()) return {false, "Material tag not found: " + *tagArg};
+                const bool removedWasUnmasked = SceneStore::isUnmaskedMaterialTag(*it);
+                afterTags.erase(it);
+                if (removedWasUnmasked) {
+                    afterBase = kInvalidU32;
+                    for (const auto& t : afterTags) {
+                        if (SceneStore::isUnmaskedMaterialTag(t) && t.materialId < scene.materials().size()) {
+                            afterBase = t.materialId;
+                        }
+                    }
+                }
+            } else {
+                if (beforeBase == kInvalidU32 && beforeTags.empty()) {
+                    return {true, "No material assignment to remove", id};
+                }
+                afterBase = kInvalidU32;
+                afterTags.clear();
+            }
+
+            auto applyMatState = [meshes, ownerGuid](SceneStore& self, u32 baseMat, const std::vector<MaterialFaceTag>& tags) {
+                const EntityId eid = self.findByGuid(ownerGuid);
+                if (!eid.isValid() || !self.isAlive(eid)) return;
+                self.setEntityMaterial(eid, baseMat);
+                self.setMaterialTags(eid, tags);
+                const u32 sl = self.toDense(eid);
+                const u32 mIdx = self.meshIndices()[sl];
+                if (meshes && mIdx < meshes->size()) {
+                    (*meshes)[mIdx].triMaterialIds.clear();
+                    (*meshes)[mIdx].materialPalette.clear();
+                    self.applyMaterialTagsToMesh(eid, (*meshes)[mIdx]);
+                }
+            };
+
+            applyMatState(scene, afterBase, afterTags);
+            HistoryCustomOp op{};
+            op.approxBytes = sizeof(MaterialFaceTag) * (beforeTags.size() + afterTags.size()) + 512u;
+            op.sceneUndoFn = [applyMatState, beforeBase, b = std::move(beforeTags)](SceneStore& self) {
+                applyMatState(self, beforeBase, b);
+            };
+            op.sceneRedoFn = [applyMatState, afterBase, a = std::move(afterTags)](SceneStore& self) {
+                applyMatState(self, afterBase, a);
+            };
+            scene.commitHistory(HistoryEntry{"Remove Material", {std::move(op)}});
             return {true, "Removed material assignment", id};
         });
 

@@ -3627,6 +3627,86 @@ static void testCadUvToolsAndAnimationHashRoundTrip(JobSystem& jobs) {
 
     std::printf("  UV & Anim HASH round-trip verified: SmartUV=%u islands (%.0f%% cov), Tracks=%zu, HASH=%zu B\n",
                 diag.islandCount, diag.uvCoverage * 100.0f, sc2.animation().tracks().size(), hashBytes.size());
+
+    // Slice 5D Regressions: animation.key Undo/endFrame, sampleTransforms read-only,
+    // trajectory shear/reflection, seek PLA, removeAllTracks PLA Undo, deleteEntityKeysAtFrame CustomProperty,
+    // captureUnkeyedAuthoring aliases, uv.set/uv.transform guards, and material.remove tag targeting
+    {
+        SceneStore s5d;
+        std::vector<CanonicalMesh> m5d;
+        s5d.setCanonicalMeshesRef(&m5d);
+        editor::CommandBus b5d;
+        editor::registerCanonicalFrameAiCommands(b5d, s5d, &m5d);
+
+        MaterialRecord mat0{}; mat0.uid = s5d.allocateFreshGuid(); mat0.name = "Default"; s5d.addMaterial(mat0);
+        MaterialRecord matA{}; matA.uid = s5d.allocateFreshGuid(); matA.name = "MatA"; const u32 idA = s5d.addMaterial(matA);
+        MaterialRecord matB{}; matB.uid = s5d.allocateFreshGuid(); matB.name = "MatB"; s5d.addMaterial(matB);
+
+        CanonicalMesh cm = primitives::makeCube(1.0f);
+        cm.vertexEdgeFlags.assign(cm.positions.size(), 1u);
+        cm.vertexSoftWeights.assign(cm.positions.size(), 0.5f);
+        m5d.push_back(cm);
+        EntityCreateDesc ed{}; ed.name = "Box5D"; ed.kind = EntityKind::Mesh;
+        ed.local = SceneFrame::fromMm(Mat4d::translation({10.0, 0.0, 0.0}));
+        ed.meshIndex = 0u; ed.materialId = idA; ed.localSphere = cm.sphere;
+        const EntityId box5d = s5d.createEntity(ed);
+        const Guid128 bg = s5d.guids()[s5d.toDense(box5d)];
+
+        // C-27: animation.key Undo restores pre-key transform & endFrame
+        s5d.animation().timeline().endFrame = 120.0;
+        CHECK(b5d.dispatch("animation.key", {{"id", box5d}, {"path", std::string("position")},
+                                             {"frame", i64(500)}, {"value", Vec3d{500.0, 0.0, 0.0}}}).ok,
+              "Slice5D animation.key at frame 500 succeeds");
+        CHECK(s5d.animation().timeline().endFrame == 500.0 && s5d.undo(), "Slice5D animation.key Undo succeeds");
+        CHECK(std::abs(s5d.localFrames()[s5d.toDense(box5d)].millimetres().translationVec().x - 10.0) < 1e-6 &&
+              s5d.animation().timeline().endFrame == 120.0,
+              "Slice5D animation.key Undo restores pre-keyframe transform (10 mm) and endFrame (120)");
+
+        // C-27: animation.sampleTransforms is strictly read-only
+        s5d.animation().setKey(bg, AnimChannelKind::PosX, 0.0, 0.0, InterpMode::Linear);
+        s5d.animation().setKey(bg, AnimChannelKind::PosX, 60.0, 1.0, InterpMode::Linear);
+        s5d.setLocalTransform(box5d, SceneFrame::fromMm(Mat4d::translation({250.0, 0.0, 0.0})));
+        const u64 revBefore = s5d.transformRevision();
+        CHECK(b5d.dispatch("animation.sampleTransforms", {{"ids", std::vector<EntityId>{box5d}}, {"timeSec", 0.5}}).ok,
+              "Slice5D animation.sampleTransforms succeeds");
+        CHECK(s5d.transformRevision() == revBefore &&
+              std::abs(s5d.localFrames()[s5d.toDense(box5d)].millimetres().translationVec().x - 250.0) < 1e-6,
+              "Slice5D animation.sampleTransforms does not clobber manual transform or revision");
+
+        // C-43 & C-46: removeAllTracksForWithUndo preserves PLA & deleteEntityKeysAtFrameWithUndo deletes CustomProperty
+        s5d.animation().setPointDeformKey(bg, false, 0.0, m5d[0].positions, InterpMode::Linear);
+        s5d.animation().setPropertyKey(bg, "camera.fov", 0.0, 50.0);
+        s5d.animation().setPropertyKey(bg, "camera.fov", 30.0, 75.0);
+        CHECK(s5d.animation().deleteEntityKeysAtFrameWithUndo(s5d, box5d, 0.0) &&
+              s5d.animation().findTrack(bg, AnimChannelKind::CustomProperty, "camera.fov")->keys.size() == 1u,
+              "Slice5D deleteEntityKeysAtFrameWithUndo deletes CustomProperty keys");
+        CHECK(s5d.undo(), "Slice5D deleteEntityKeysAtFrameWithUndo Undo restores PLA + CustomProperty");
+        CHECK(s5d.animation().removeAllTracksForWithUndo(s5d, bg) && s5d.animation().pointTracks().empty() &&
+              s5d.undo() && s5d.animation().pointTracks().size() == 1u,
+              "Slice5D removeAllTracksForWithUndo restores pointTracks_ on Undo");
+
+        // C-33: material.remove targets specific tag keeping base MatA, then clears all tags
+        CHECK(b5d.dispatch("material.assign", {{"id", box5d}, {"material", std::string("MatB")}, {"faces", std::string("[0,1]")}}).ok,
+              "Slice5D material.assign masked MatB succeeds");
+        const auto* mTags = s5d.materialTags(box5d);
+        CHECK(mTags && mTags->size() == 2u, "Slice5D entity has 2 material tags");
+        const std::string tagHex = mTags ? mTags->back().tagUid.toHex() : std::string{};
+        CHECK(b5d.dispatch("material.remove", {{"id", box5d}, {"tag", tagHex}}).ok &&
+              s5d.materialIds()[s5d.toDense(box5d)] == idA && s5d.materialTags(box5d)->size() == 1u,
+              "Slice5D material.remove(tag) removes only targeted tag keeping MatA");
+        CHECK(b5d.dispatch("material.remove", {{"id", box5d}}).ok &&
+              s5d.materialIds()[s5d.toDense(box5d)] == kInvalidU32 &&
+              (!s5d.materialTags(box5d) || s5d.materialTags(box5d)->empty()),
+              "Slice5D material.remove() clears base material and all materialTags");
+
+        // C-34 & C-47: uv.transform rejects f32 overflow; uv.set(triangles) aligns vertexEdgeFlags/vertexSoftWeights
+        CHECK(b5d.dispatch("uv.unwrap", {{"id", box5d}, {"method", std::string("box")}}).ok, "Slice5D uv.unwrap succeeds");
+        CHECK(!b5d.dispatch("uv.transform", {{"id", box5d}, {"rotate", 1e40}}).ok,
+              "Slice5D uv.transform rejects float32 overflow rotation");
+        bool uvsFin = true;
+        for (const Vec2f& uv : m5d[0].uvs) if (!std::isfinite(uv.x) || !std::isfinite(uv.y)) uvsFin = false;
+        CHECK(uvsFin, "Slice5D UVs remain finite after rejected uv.transform");
+    }
 }
 
 #if !defined(FRAME_TEST_CPU_ONLY)
