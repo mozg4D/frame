@@ -98,7 +98,50 @@ std::string dependencyVersion(const std::vector<std::filesystem::path>& paths,
     return dependencyVersion(signatures);
 }
 
+bool isPathContainedIn(const std::filesystem::path& candidateCanon,
+                       const std::filesystem::path& rootCanon) {
+    const auto rel = candidateCanon.lexically_relative(rootCanon);
+    if (rel.empty() || rel == "." || rel.is_absolute()) return false;
+    for (const auto& part : rel) {
+        if (part == "..") return false;
+    }
+    return true;
+}
+
+bool resolveContainedRelativePath(const std::filesystem::path& parentDir,
+                                  const std::filesystem::path& containmentRoot,
+                                  std::string_view relUtf8,
+                                  std::filesystem::path& outResolved) {
+    if (relUtf8.empty() || relUtf8.find('\0') != std::string_view::npos) return false;
+    if (relUtf8.front() == '/' || relUtf8.front() == '\\') return false;
+    if (relUtf8.size() >= 2u &&
+        std::isalpha(static_cast<unsigned char>(relUtf8[0])) &&
+        relUtf8[1] == ':') {
+        return false;
+    }
+    const std::filesystem::path relPath = pathFromUtf8(relUtf8);
+    if (relPath.is_absolute() || relPath.has_root_name() || relPath.has_root_directory()) {
+        return false;
+    }
+    const std::filesystem::path rootCanon = resolvedFilePath(containmentRoot.empty() ? parentDir : containmentRoot);
+    const std::filesystem::path candCanon = resolvedFilePath(parentDir / relPath);
+    if (!isPathContainedIn(candCanon, rootCanon)) return false;
+    outResolved = candCanon;
+    return true;
+}
+
+std::filesystem::path computeContainmentRoot(const std::filesystem::path& sceneBaseDir,
+                                             const std::filesystem::path& resolvedTopPath) {
+    const std::filesystem::path topDir = resolvedFilePath(resolvedTopPath.parent_path());
+    if (!sceneBaseDir.empty()) {
+        const std::filesystem::path baseCanon = resolvedFilePath(sceneBaseDir);
+        if (isPathContainedIn(resolvedTopPath, baseCanon)) return baseCanon;
+    }
+    return topDir;
+}
+
 void collectCompanionDependencies(const std::filesystem::path& path,
+                                  const std::filesystem::path& containmentRoot,
                                   DependencySignatures& dependencies) {
     const auto ext = lowerExt(path);
     if (ext == ".obj") {
@@ -113,7 +156,7 @@ void collectCompanionDependencies(const std::filesystem::path& path,
             std::string name;
             std::getline(fields >> std::ws, name);
             std::filesystem::path safeComp;
-            if (!name.empty() && resolveSafeRelativePath(path.parent_path(), name, safeComp)) {
+            if (!name.empty() && resolveContainedRelativePath(path.parent_path(), containmentRoot, name, safeComp)) {
                 recordDependency(dependencies, safeComp);
             }
         }
@@ -129,7 +172,7 @@ void collectCompanionDependencies(const std::filesystem::path& path,
             const auto name = json.substr(start + 1u, end - start - 1u);
             std::filesystem::path safeComp;
             if (!name.empty() && name.find("base64,") == std::string::npos &&
-                resolveSafeRelativePath(path.parent_path(), name, safeComp)) {
+                resolveContainedRelativePath(path.parent_path(), containmentRoot, name, safeComp)) {
                 recordDependency(dependencies, safeComp);
             }
         }
@@ -139,6 +182,7 @@ void collectCompanionDependencies(const std::filesystem::path& path,
 std::vector<u32> importExternalAppearance(const SceneStore& source,
                                          SceneStore& destination,
                                          const std::filesystem::path& sourcePath,
+                                         const std::filesystem::path& containmentRoot,
                                          bool runtimeExternal,
                                          DependencySignatures* dependencies = nullptr) {
     std::vector<u32> textures(source.textureAssets().size(), kInvalidU32);
@@ -147,9 +191,9 @@ std::vector<u32> importExternalAppearance(const SceneStore& source,
         if (!asset.path.empty() && !asset.path.starts_with("data:")) {
             const auto baseDir = sourcePath.parent_path();
             std::filesystem::path safePath;
-            const bool safeRel = resolveSafeRelativePath(baseDir, asset.path, safePath);
+            const bool safeRel = resolveContainedRelativePath(baseDir, containmentRoot, asset.path, safePath);
             if (asset.encodedBytes.empty()) {
-                // Path-backed asset from an external source must stay strictly inside sourcePath.parent_path().
+                // Path-backed asset from an external source must stay strictly inside containmentRoot.
                 if (!safeRel) {
                     asset.path.clear();
                 } else {
@@ -170,15 +214,11 @@ std::vector<u32> importExternalAppearance(const SceneStore& source,
                 asset.path = pathToUtf8(safePath);
             } else {
                 // Importers may record a canonical absolute path for already-embedded images.
-                // Retain it only if it stays contained within sourcePath.parent_path().
-                const auto baseCanon = resolvedFilePath(baseDir.empty() ? std::filesystem::current_path() : baseDir);
+                // Retain it only if it stays contained within containmentRoot.
+                const auto rootCanon = resolvedFilePath(
+                    containmentRoot.empty() ? (baseDir.empty() ? std::filesystem::current_path() : baseDir) : containmentRoot);
                 const auto assetCanon = resolvedFilePath(pathFromUtf8(asset.path));
-                const auto rel = assetCanon.lexically_relative(baseCanon);
-                bool inside = !rel.empty() && rel != "." && !rel.is_absolute();
-                for (const auto& part : rel) {
-                    if (part == "..") { inside = false; break; }
-                }
-                if (inside) asset.path = pathToUtf8(assetCanon);
+                if (isPathContainedIn(assetCanon, rootCanon)) asset.path = pathToUtf8(assetCanon);
                 else asset.path.clear();
             }
         }
@@ -232,6 +272,7 @@ void remapMeshMaterials(CanonicalMesh& mesh, const std::vector<u32>& materials) 
 }
 
 bool loadExternalFileAsCombinedMesh(const std::filesystem::path& path,
+                                    const std::filesystem::path& containmentRoot,
                                     SceneStore& dstScene,
                                     JobSystem& jobs,
                                     CanonicalMesh& outMesh,
@@ -244,7 +285,7 @@ bool loadExternalFileAsCombinedMesh(const std::filesystem::path& path,
         return false;
     }
     recordDependency(dependencies, path);
-    collectCompanionDependencies(path, dependencies);
+    collectCompanionDependencies(path, containmentRoot, dependencies);
 
     SceneStore tmpScene;
     std::vector<CanonicalMesh> tmpMeshes;
@@ -280,13 +321,13 @@ bool loadExternalFileAsCombinedMesh(const std::filesystem::path& path,
         const auto* tip = tmpScene.instanceParams(tid);
         if (!tip || tip->externalFile.empty() || tip->sourceGuid.isValid()) continue;
         std::filesystem::path childP;
-        if (!resolveSafeRelativePath(path.parent_path(), tip->externalFile, childP)) {
+        if (!resolveContainedRelativePath(path.parent_path(), containmentRoot, tip->externalFile, childP)) {
             visitedChain.erase(key);
-            if (outError) *outError = "External File Instance path escapes parent directory: " + tip->externalFile;
+            if (outError) *outError = "External File Instance path escapes containment directory: " + tip->externalFile;
             return false;
         }
         CanonicalMesh nestedMesh{};
-        if (!loadExternalFileAsCombinedMesh(childP, tmpScene, jobs, nestedMesh, visitedChain, dependencies, outError)) {
+        if (!loadExternalFileAsCombinedMesh(childP, containmentRoot, tmpScene, jobs, nestedMesh, visitedChain, dependencies, outError)) {
             visitedChain.erase(key);
             return false;
         }
@@ -326,7 +367,7 @@ bool loadExternalFileAsCombinedMesh(const std::filesystem::path& path,
     // Deduplicate before Connect allocates its finite face-material palette.
     // dstScene is always temporary here, so a failed Connect still cannot change
     // the live scene; syncExternalInstances publishes appearance after validation.
-    const auto materials = importExternalAppearance(tmpScene, dstScene, path, true, &dependencies);
+    const auto materials = importExternalAppearance(tmpScene, dstScene, path, containmentRoot, true, &dependencies);
     for (auto& mesh : tmpMeshes) remapMeshMaterials(mesh, materials);
     for (auto& source : srcs) {
         source.baseMaterialId = source.baseMaterialId < materials.size()
@@ -341,6 +382,7 @@ bool loadExternalFileAsCombinedMesh(const std::filesystem::path& path,
 }
 
 bool localizeExternalFileRecursive(const std::filesystem::path& path,
+                                   const std::filesystem::path& containmentRoot,
                                    SceneStore& dstScene,
                                    std::vector<CanonicalMesh>& dstMeshes,
                                    JobSystem& jobs,
@@ -385,7 +427,7 @@ bool localizeExternalFileRecursive(const std::filesystem::path& path,
 
     // Localized materials are authored, but use the same complete appearance
     // comparison and document-scoped texture remapping as runtime imports.
-    const auto matRemap = importExternalAppearance(tmpScene, dstScene, path, false);
+    const auto matRemap = importExternalAppearance(tmpScene, dstScene, path, containmentRoot, false);
 
     // 3. Copy canonical meshes into dstMeshes (remapping per-face materialPalette indices)
     std::vector<u32> meshRemap(tmpMeshes.size(), kInvalidU32);
@@ -564,12 +606,12 @@ bool localizeExternalFileRecursive(const std::filesystem::path& path,
 
         if (isNestedExtFile) {
             std::filesystem::path childP;
-            if (!resolveSafeRelativePath(path.parent_path(), snap.instanceParams.externalFile, childP)) {
+            if (!resolveContainedRelativePath(path.parent_path(), containmentRoot, snap.instanceParams.externalFile, childP)) {
                 visitedChain.erase(key);
-                if (outError) *outError = "External File Instance path escapes parent directory: " + snap.instanceParams.externalFile;
+                if (outError) *outError = "External File Instance path escapes containment directory: " + snap.instanceParams.externalFile;
                 return false;
             }
-            if (!localizeExternalFileRecursive(childP, dstScene, dstMeshes, jobs, newEid,
+            if (!localizeExternalFileRecursive(childP, containmentRoot, dstScene, dstMeshes, jobs, newEid,
                                                visitedChain, outCreated, hist, recordUndo, outError)) {
                 visitedChain.erase(key);
                 return false;
@@ -649,7 +691,8 @@ bool FileInstanceManager::localizeFileInstance(SceneStore& scene,
         visitedChain.insert(pathToUtf8(resolvedFilePath(rootScenePath_)));
     }
 
-    if (!localizeExternalFileRecursive(resolved, scene, meshes, jobs, localGroup,
+    const auto containmentRoot = computeContainmentRoot(sceneBaseDir, resolved);
+    if (!localizeExternalFileRecursive(resolved, containmentRoot, scene, meshes, jobs, localGroup,
                                        visitedChain, outCreated, hist, recordUndo, outError)) {
         // Atomically roll back created entities, meshes, imported materials, and added textures on failure (C-17 / C-61).
         for (auto it = outCreated.rbegin(); it != outCreated.rend(); ++it) {
@@ -795,7 +838,8 @@ bool FileInstanceManager::syncExternalInstances(SceneStore& scene,
                     if (!rootScenePath_.empty()) {
                         visitedChain.insert(pathToUtf8(resolvedFilePath(rootScenePath_)));
                     }
-                    bool ok = loadExternalFileAsCombinedMesh(canon, appearance, jobs, loaded,
+                    const auto containmentRoot = computeContainmentRoot(sceneBaseDir, canon);
+                    bool ok = loadExternalFileAsCombinedMesh(canon, containmentRoot, appearance, jobs, loaded,
                                                             visitedChain, dependencies, &result.error);
                     if (ok) {
                         for (const auto& [dependency, signature] : dependencies) {
@@ -809,7 +853,7 @@ bool FileInstanceManager::syncExternalInstances(SceneStore& scene,
                     if (ok) {
                         // Only a completely validated load may touch live appearance.
                         // Nested failures cannot overwrite last-good textures/materials.
-                        const auto materials = importExternalAppearance(appearance, scene, canon, true);
+                        const auto materials = importExternalAppearance(appearance, scene, canon, containmentRoot, true);
                         remapMeshMaterials(loaded, materials);
                         const std::string version = dependencyVersion(dependencies);
                         const bool contentChanged = uncached || version != entry.contentSignature;
