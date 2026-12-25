@@ -517,7 +517,8 @@ inline auto makeCommitMeshUndo(SceneStore& scene, std::vector<CanonicalMesh>* me
         HistoryCustomOp op{};
         op.approxBytes = canonicalMeshBytes(before) + canonicalMeshBytes(after) +
                          (hasMatTags ? (matTagsBytes(bTags) + matTagsBytes(aTags)) : 0ull) +
-                         (hasMorph ? 2048ull : 0ull) + 256u;
+                         (hasMorph ? (sizeof(MorphTag) * (aMorph ? 2u : 1u) + morphTagHeapBytes(bMorph) +
+                                      (aMorph ? morphTagHeapBytes(*aMorph) : 0ull)) : 0ull) + 256u;
         op.meshLeases.push_back(mi);
         if (beforeHadMesh && undoMeshIdx != mi && undoMeshIdx < meshes->size()) op.meshLeases.push_back(undoMeshIdx);
         const Guid128 g = scene.isAlive(id) ? scene.guids()[scene.toDense(id)] : Guid128{};

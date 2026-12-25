@@ -312,20 +312,51 @@ static bool applySceneControlPropertyImpl(SceneStore& self,
         if (log) log->noteTransform(tGuid, before, after);
         return true;
     }
-    if (p == "rot.x" || p == "rot.y" || p == "rot.z" || p == "scl.x" || p == "scl.y" || p == "scl.z") {
+    if (p == "rot.x" || p == "rot.y" || p == "rot.z") {
         const auto before = self.localFrames()[sl];
         const auto mm = before.millimetres();
-        Vec3d r = Mat4d::extractEulerXYZ(mm);
-        Vec3d s = mm.columnLengths();
-        const bool reflected = (mm.determinant3x3() < 0.0);
-        if (reflected) s.x = -s.x;
+        Mat4d lin = mm;
+        lin.m[12] = 0.0; lin.m[13] = 0.0; lin.m[14] = 0.0;
+        Mat4d R = Mat4d::polarDecomposeBasis(lin);
+        R.m[12] = 0.0; R.m[13] = 0.0; R.m[14] = 0.0;
+        if (R.determinant3x3() < 0.0) {
+            R.m[0] = -R.m[0]; R.m[1] = -R.m[1]; R.m[2] = -R.m[2];
+        }
+        const Mat4d invR = Mat4d::inverseAffine(R);
+        const Mat4d S = Mat4d::mulAffine(invR, lin);
+        auto matFinite = [](const Mat4d& mat) {
+            for (f64 x : mat.m) if (!std::isfinite(x)) return false;
+            return true;
+        };
+        if (!matFinite(R) || !matFinite(S)) return false;
+        Vec3d r = Mat4d::extractEulerXYZ(R);
         if (p == "rot.x") r.x = v * (kPiD / 180.0);
         else if (p == "rot.y") r.y = v * (kPiD / 180.0);
-        else if (p == "rot.z") r.z = v * (kPiD / 180.0);
-        else if (p == "scl.x") s.x = (reflected ? -1.0 : 1.0) * std::max(v, 1e-4);
-        else if (p == "scl.y") s.y = std::max(v, 1e-4);
-        else s.z = std::max(v, 1e-4);
-        const auto after = before.withComponents(Mat4d::trs({}, r, s), 0, true);
+        else r.z = v * (kPiD / 180.0);
+        Mat4d nextLin = Mat4d::mulAffine(Mat4d::trs({}, r, {1.0, 1.0, 1.0}), S);
+        nextLin.m[12] = mm.m[12]; nextLin.m[13] = mm.m[13]; nextLin.m[14] = mm.m[14];
+        const auto after = before.withComponents(nextLin, 0, true);
+        if (!after.finite()) return false;
+        self.setLocalTransform(target, after);
+        if (log) log->noteTransform(tGuid, before, after);
+        return true;
+    }
+    if (p == "scl.x" || p == "scl.y" || p == "scl.z") {
+        const auto before = self.localFrames()[sl];
+        Mat4d mm = before.millimetres();
+        const int col = (p == "scl.x") ? 0 : (p == "scl.y" ? 4 : 8);
+        const f64 targetLen = std::max(v, 1e-4);
+        const Vec3d c{mm.m[col], mm.m[col + 1], mm.m[col + 2]};
+        const f64 curLen = length(c);
+        if (curLen > 1e-12 && std::isfinite(curLen)) {
+            const f64 ratio = targetLen / curLen;
+            mm.m[col] *= ratio; mm.m[col + 1] *= ratio; mm.m[col + 2] *= ratio;
+        } else {
+            mm.m[col] = (p == "scl.x") ? targetLen : 0.0;
+            mm.m[col + 1] = (p == "scl.y") ? targetLen : 0.0;
+            mm.m[col + 2] = (p == "scl.z") ? targetLen : 0.0;
+        }
+        const auto after = before.withComponents(mm, 0, true);
         if (!after.finite()) return false;
         self.setLocalTransform(target, after);
         if (log) log->noteTransform(tGuid, before, after);
@@ -363,8 +394,14 @@ static bool applySceneControlPropertyImpl(SceneStore& self,
             const cad::ExtrudeParams before = *ep;
             cad::ExtrudeParams n = before;
             if (p == "extrude.depth") n.depth = v;
-            else n.bevelSize = std::max(0.0, v);
-            if (n.depth == before.depth && n.bevelSize == before.bevelSize) return true;
+            else {
+                const f64 bv = std::max(0.0, v);
+                n.bevelSize = bv;
+                n.startBevelSize = bv;
+                n.endBevelSize = bv;
+            }
+            if (n.depth == before.depth && n.bevelSize == before.bevelSize &&
+                n.startBevelSize == before.startBevelSize && n.endBevelSize == before.endBevelSize) return true;
             self.setExtrudeParams(target, n, false);
             if (log) {
                 log->metaOps.push_back(HistoryEntityMetaOp::make<cad::ExtrudeParams>(tGuid, EntityMetaField::ExtrudeParams, before, n));

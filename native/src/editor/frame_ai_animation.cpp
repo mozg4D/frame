@@ -679,6 +679,84 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
             pose.deltas = std::move(remapped);
         }
 
+        if (!mt.polygonVertexIds.empty()) {
+            if (mt.polygonVertexIds.size() != beforeCount) {
+                mt.polygonVertexIds.clear();
+            } else if (newCount == beforeCount) {
+                std::vector<std::string> newIds(newCount);
+                for (size_t nv = 0u; nv < newCount; ++nv) newIds[nv] = mt.polygonVertexIds[newToOld[nv]];
+                mt.polygonVertexIds = std::move(newIds);
+            } else {
+                bool anyRegionKeys = false;
+                for (const auto& pose : mt.poses) {
+                    if (!pose.keys.empty() || pose.hasKeysField || pose.nativeCurves) {
+                        anyRegionKeys = true;
+                        break;
+                    }
+                }
+                if (anyRegionKeys) {
+                    const morph_math::MorphModel beforeModel = mt.buildMathModel(-1, 1.0);
+                    std::vector<std::string> beforeIds;
+                    beforeIds.reserve(beforeModel.reference.vertices.size());
+                    for (const auto& [vid, _] : beforeModel.reference.vertices) beforeIds.push_back(vid);
+                    std::vector<f32> flatPos(next.positions.size() * 3u);
+                    for (size_t i = 0u; i < next.positions.size(); ++i) {
+                        flatPos[i * 3u + 0u] = next.positions[i].x;
+                        flatPos[i * 3u + 1u] = next.positions[i].y;
+                        flatPos[i * 3u + 2u] = next.positions[i].z;
+                    }
+                    const auto adapted = morph_math::adaptPolygonModel(beforeModel, beforeIds, flatPos, next.indices);
+                    for (size_t pi = 0u; pi < mt.poses.size() && pi < adapted.morphs.size(); ++pi) {
+                        if (!mt.poses[pi].keys.empty() || mt.poses[pi].hasKeysField || mt.poses[pi].nativeCurves) {
+                            mt.poses[pi].keys = adapted.morphs[pi].keys;
+                        }
+                    }
+                    mt.polygonVertexIds = adapted.vertexIds;
+                } else {
+                    const auto oldIds = std::move(mt.polygonVertexIds);
+                    std::vector<std::string> newIds(newCount);
+                    std::unordered_set<std::string> usedIds(oldIds.begin(), oldIds.end());
+                    std::unordered_map<std::string, std::vector<std::string>> expandedByOldId;
+                    for (size_t ov = 0u; ov < beforeCount; ++ov) {
+                        const auto& list = oldToNew[ov];
+                        if (list.empty()) continue;
+                        std::vector<std::string> exp;
+                        exp.reserve(list.size());
+                        for (size_t k = 0u; k < list.size(); ++k) {
+                            std::string idStr = oldIds[ov];
+                            if (k > 0u) {
+                                u32 suffix = static_cast<u32>(k);
+                                do {
+                                    idStr = oldIds[ov] + "#" + std::to_string(suffix++);
+                                } while (!usedIds.insert(idStr).second);
+                            }
+                            newIds[list[k]] = idStr;
+                            exp.push_back(std::move(idStr));
+                        }
+                        if (exp.size() > 1u) expandedByOldId.emplace(oldIds[ov], std::move(exp));
+                    }
+                    for (auto& pose : mt.poses) {
+                        for (auto& tg : pose.transformGroups) {
+                            std::vector<std::string> nextTg;
+                            nextTg.reserve(tg.ids.size());
+                            for (const auto& idStr : tg.ids) {
+                                if (auto it = expandedByOldId.find(idStr); it != expandedByOldId.end()) {
+                                    nextTg.insert(nextTg.end(), it->second.begin(), it->second.end());
+                                } else {
+                                    nextTg.push_back(idStr);
+                                }
+                            }
+                            tg.ids = std::move(nextTg);
+                        }
+                    }
+                    mt.polygonVertexIds = std::move(newIds);
+                }
+                mt.polygonLogicalAliases.clear();
+                ++mt.evalRevision;
+                return true;
+            }
+        }
+
         if (!mt.polygonLogicalAliases.empty()) {
             for (auto& group : mt.polygonLogicalAliases) {
                 std::vector<u32> nextGroup;
