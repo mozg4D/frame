@@ -813,10 +813,43 @@ static bool importObjBytesImpl(std::span<const u8> bytes,
         return malformed("OBJ contains no valid geometry");
     // Parsing/validation above never mutates the loaded document.
     if (!merge) { scene.clear(); meshes.clear(); }
+    const size_t texBefore  = merge ? scene.textureAssets().size() : 0u;
+    const size_t matsBefore = merge ? scene.materials().size() : 0u;
     for (const auto& path : mtlPaths) parseMtlFile(path, scene, matByName, addedMats);
 
     HistoryEntry mergeHist{};
     mergeHist.label = "Import OBJ";
+    if (merge) {
+        if (scene.textureAssets().size() > texBefore) {
+            std::vector<TextureAssetRecord> addedTexRecords;
+            std::vector<Guid128> addedTexUids;
+            u64 approx = 128u;
+            for (size_t ti = texBefore; ti < scene.textureAssets().size(); ++ti) {
+                addedTexRecords.push_back(scene.textureAssets()[ti]);
+                addedTexUids.push_back(scene.textureAssets()[ti].uid);
+                approx += sizeof(TextureAssetRecord) + scene.textureAssets()[ti].path.size() +
+                          scene.textureAssets()[ti].encodedBytes.size();
+            }
+            HistoryCustomOp texOp{};
+            texOp.approxBytes = approx;
+            texOp.sceneUndoFn = [addedTexUids = std::move(addedTexUids)](SceneStore& self) {
+                for (auto it = addedTexUids.rbegin(); it != addedTexUids.rend(); ++it) {
+                    self.removeTextureAssetByGuid(*it);
+                }
+            };
+            texOp.sceneRedoFn = [addedTexRecords = std::move(addedTexRecords)](SceneStore& self) {
+                for (const auto& rec : addedTexRecords) {
+                    if (self.findTextureAssetByGuid(rec.uid) == kInvalidU32) {
+                        self.addTextureAsset(rec);
+                    }
+                }
+            };
+            mergeHist.ops.push_back(std::move(texOp));
+        }
+        for (size_t mi = matsBefore; mi < scene.materials().size(); ++mi) {
+            mergeHist.ops.push_back(HistoryMaterialOp{static_cast<u32>(mi), true, MaterialRecord{}, scene.materials()[mi]});
+        }
+    }
 
     for (const auto& part : parts) {
         if (part.posIdx.size() < 3) continue;

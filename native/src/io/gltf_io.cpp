@@ -149,6 +149,14 @@ static bool importGltfBytesImpl(std::span<const u8> bytes,
     opts.strictValidation = false;
     if (!decodeGltfWeb(bytes, externalResources, parsed, outError, opts)) return false;
 
+    // Capture pre-merge state so Undo/Redo atomically reverts imported textures, materials,
+    // MorphTags (incl. step 5 & step 7 skeleton baking), animation tracks, and timeline endFrame (C-28 / C25-01).
+    const size_t mergeTexBefore = merge ? scene.textureAssets().size() : 0u;
+    const size_t mergeMatsBefore = merge ? scene.materials().size() : 0u;
+    const auto mergeAnimBefore = merge ? scene.animation().tracks() : std::vector<AnimationTrack>{};
+    const auto mergePointBefore = merge ? scene.animation().pointTracks() : std::vector<PointDeformTrack>{};
+    const TimelineState mergeTimelineBefore = merge ? scene.animation().timeline() : TimelineState{};
+
     // 1. Images -> SceneStore::textureAssets()
     std::vector<u32> imageToAssetIdx(parsed.images.size(), kInvalidU32);
     for (size_t i = 0; i < parsed.images.size(); ++i) {
@@ -186,11 +194,17 @@ static bool importGltfBytesImpl(std::span<const u8> bytes,
         mr.alphaMode = gm.alphaMode;
         mr.alphaCutoff = std::clamp(gm.alphaCutoff, 0.0, 100.0);
         mr.ior = std::clamp(gm.ior, 1.0, 4.0);
-        if (const u32 a = resolveAsset(gm.image); a != kInvalidU32) mr.mapAssets[kMapColor] = a;
-        if (const u32 a = resolveAsset(gm.metalRoughImage); a != kInvalidU32) mr.mapAssets[kMapMetalRough] = a;
-        if (const u32 a = resolveAsset(gm.normalImage); a != kInvalidU32) mr.mapAssets[kMapNormal] = a;
-        if (const u32 a = resolveAsset(gm.aoImage); a != kInvalidU32) mr.mapAssets[kMapAo] = a;
-        if (const u32 a = resolveAsset(gm.emissionImage); a != kInvalidU32) mr.mapAssets[kMapEmission] = a;
+        auto bindMap = [&](u32 slot, i32 imgIdx) {
+            if (const u32 a = resolveAsset(imgIdx); a != kInvalidU32) {
+                mr.mapAssets[slot] = a;
+                if (a < scene.textureAssets().size()) mr.mapGuids[slot] = scene.textureAssets()[a].uid;
+            }
+        };
+        bindMap(kMapColor, gm.image);
+        bindMap(kMapMetalRough, gm.metalRoughImage);
+        bindMap(kMapNormal, gm.normalImage);
+        bindMap(kMapAo, gm.aoImage);
+        bindMap(kMapEmission, gm.emissionImage);
         gltfMatToSceneMat[i] = scene.addMaterial(std::move(mr));
         ++outResult.importedMaterials;
     }
@@ -323,8 +337,6 @@ static bool importGltfBytesImpl(std::span<const u8> bytes,
     }
 
     // 4. Objects -> SceneStore Hierarchy
-    HistoryEntry mergeHist{};
-    mergeHist.label = "Import GLB";
     std::vector<EntityId> objEntities(parsed.objects.size(), EntityId::invalid());
     std::unordered_map<i32, EntityId> gltfNodeToEntity;
 
@@ -357,7 +369,6 @@ static bool importGltfBytesImpl(std::span<const u8> bytes,
         const EntityId eid = scene.createEntity(desc);
         objEntities[oi] = eid;
         if (obj.gltfNodeIndex >= 0) gltfNodeToEntity[obj.gltfNodeIndex] = eid;
-        if (merge) mergeHist.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(eid)});
         if (!parentEid.isValid()) outResult.rootEntities.push_back(eid);
         ++outResult.importedEntities;
 
@@ -378,7 +389,6 @@ static bool importGltfBytesImpl(std::span<const u8> bytes,
             }
         }
     }
-    if (merge && !mergeHist.ops.empty()) scene.commitHistory(std::move(mergeHist));
 
     // 6. Optional glTF Animations -> 60fps AnimationSystem
     f64 importedAnimMaxSec = 0.0;
@@ -511,11 +521,76 @@ static bool importGltfBytesImpl(std::span<const u8> bytes,
                         scene.animation().setPropertyKey(skinnedGuid, prop, sampleFrames[s], (s == p) ? 100.0 : 0.0, InterpMode::Linear);
                     }
                 }
-                scene.animation().evaluateIntoScene(scene, 0.0);
+                scene.animation().evaluateIntoScene(scene, merge ? mergeTimelineBefore.currentFrame : 0.0);
             } else if (!bakedPoseIndices.empty()) {
                 mt.setPoseWeight(bakedPoseIndices[0], 100.0);
             }
         }
+    }
+
+    if (merge) {
+        HistoryEntry mergeHist{};
+        mergeHist.label = "Import GLB";
+        std::vector<TextureAssetRecord> addedTexRecords;
+        std::vector<Guid128> addedTexUids;
+        for (size_t ti = mergeTexBefore; ti < scene.textureAssets().size(); ++ti) {
+            addedTexRecords.push_back(scene.textureAssets()[ti]);
+            addedTexUids.push_back(scene.textureAssets()[ti].uid);
+        }
+        const auto mergeAnimAfter = scene.animation().tracks();
+        const auto mergePointAfter = scene.animation().pointTracks();
+        const TimelineState mergeTimelineAfter = scene.animation().timeline();
+        const bool animChanged = (mergeAnimAfter.size() != mergeAnimBefore.size()) ||
+                                 (mergePointAfter.size() != mergePointBefore.size()) ||
+                                 (mergeTimelineAfter.startFrame != mergeTimelineBefore.startFrame) ||
+                                 (mergeTimelineAfter.endFrame != mergeTimelineBefore.endFrame);
+        if (!addedTexRecords.empty() || animChanged) {
+            HistoryCustomOp auxOp{};
+            u64 approx = 256u + (mergeAnimBefore.size() + mergeAnimAfter.size()) * 256u +
+                         (mergePointBefore.size() + mergePointAfter.size()) * 512u;
+            for (const auto& tr : addedTexRecords) approx += sizeof(TextureAssetRecord) + tr.path.size() + tr.encodedBytes.size();
+            auxOp.approxBytes = approx;
+            auxOp.sceneUndoFn = [addedTexUids = std::move(addedTexUids), animChanged, mergeAnimBefore,
+                                 mergePointBefore, mergeTimelineBefore](SceneStore& self) {
+                for (auto it = addedTexUids.rbegin(); it != addedTexUids.rend(); ++it) {
+                    self.removeTextureAssetByGuid(*it);
+                }
+                if (animChanged) {
+                    const f64 liveFrame = self.animation().timeline().currentFrame;
+                    self.animation().tracksMut()      = mergeAnimBefore;
+                    self.animation().pointTracksMut() = mergePointBefore;
+                    self.animation().timeline()       = mergeTimelineBefore;
+                    self.animation().timeline().currentFrame = liveFrame;
+                }
+            };
+            auxOp.sceneRedoFn = [addedTexRecords = std::move(addedTexRecords), animChanged, mergeAnimAfter,
+                                 mergePointAfter, mergeTimelineAfter](SceneStore& self) {
+                for (const auto& rec : addedTexRecords) {
+                    if (self.findTextureAssetByGuid(rec.uid) == kInvalidU32) {
+                        self.addTextureAsset(rec);
+                    }
+                }
+                if (animChanged) {
+                    const f64 liveFrame = self.animation().timeline().currentFrame;
+                    self.animation().tracksMut()      = mergeAnimAfter;
+                    self.animation().pointTracksMut() = mergePointAfter;
+                    self.animation().timeline()       = mergeTimelineAfter;
+                    self.animation().timeline().currentFrame = liveFrame;
+                }
+            };
+            mergeHist.ops.push_back(std::move(auxOp));
+        }
+        // Record added materials BEFORE entities so Undo deletes entities first then prunes materials,
+        // and Redo restores materials first then restores entities (with final MorphTags!).
+        for (size_t mi = mergeMatsBefore; mi < scene.materials().size(); ++mi) {
+            mergeHist.ops.push_back(HistoryMaterialOp{static_cast<u32>(mi), true, MaterialRecord{}, scene.materials()[mi]});
+        }
+        for (EntityId eid : objEntities) {
+            if (eid.isValid() && scene.isAlive(eid)) {
+                mergeHist.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(eid)});
+            }
+        }
+        if (!mergeHist.ops.empty()) scene.commitHistory(std::move(mergeHist));
     }
 
     scene.evaluateHierarchy(jobs);
