@@ -1,4 +1,5 @@
 #include "scene/morph_math.hpp"
+#include "scene/animation_eval.hpp"
 
 #include <algorithm>
 #include <array>
@@ -157,21 +158,7 @@ inline f64 cubicNumber(f64 a, f64 b, f64 c, f64 d, f64 t) {
 }
 
 inline f64 bezierTime(f64 a, f64 b, f64 c, f64 d, f64 f) {
-    if (f <= a) return 0.0;
-    if (f >= d) return 1.0;
-    f64 lo = 0.0, hi = 1.0, u = (f - a) / (d - a);
-    const f64 tol = 1e-11 * std::max(1.0, std::abs(d - a));
-    for (int i = 0; i < 48; ++i) {
-        const f64 x = cubicNumber(a, b, c, d, u);
-        if (std::abs(x - f) <= tol) return u;
-        if (x < f) lo = u;
-        else       hi = u;
-        const f64 v = 1.0 - u;
-        const f64 slope = 3.0 * (v * v * (b - a) + 2.0 * v * u * (c - b) + u * u * (d - c));
-        const f64 next = (slope > 1e-18) ? (u + (f - x) / slope) : std::numeric_limits<f64>::quiet_NaN();
-        u = (next > lo && next < hi) ? next : (lo + hi) * 0.5;
-    }
-    return u;
+    return anim::solveBezierTime(a, b, c, d, f);
 }
 
 inline bool keyHasAxis(const PoseCurveKey& k, u8 axis) {

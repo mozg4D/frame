@@ -7,6 +7,79 @@ namespace frame {
 using namespace store_detail;
 
 // =============================================================================
+// LCA-Cancelling Relative Frames (PWA `objectRelativeFrame` parity)
+// =============================================================================
+
+EntityId SceneStore::transformParentOf(EntityId id) const {
+    if (!isAlive(id)) return EntityId::invalid();
+    const u32 ps = parentSlots_[handles_.toDense(id)];
+    if (ps == kInvalidU32 || kinds_[ps] == EntityKind::Cloner) return EntityId::invalid();
+    return entityIds_[ps];
+}
+
+bool SceneStore::isPoseConstrained(EntityId id) const {
+    if (!isAlive(id)) return false;
+    const u32 slot = handles_.toDense(id);
+    if (kinds_[slot] == EntityKind::Camera) return true;
+    if (targetParams_.empty()) return false;
+    const Guid128& g = guids_[slot];
+    for (const auto& [tRaw, tp] : targetParams_) {
+        if (tp.targetGuid != g) continue;
+        const EntityId tid{tRaw};
+        if (isAlive(tid) && (flags_[handles_.toDense(tid)] & kEntityEnabled) != 0) return true;
+    }
+    return false;
+}
+
+Mat4d SceneStore::objectRelativeFrame(EntityId source, EntityId target, bool inMm) const {
+    if (source == target) return Mat4d::identity();
+    auto localOf = [&](EntityId id) -> Mat4d {
+        const u32 s = handles_.toDense(id);
+        return inMm ? localTransforms_[s].millimetres() : localTransforms_[s].metres();
+    };
+    auto worldOf = [&](EntityId id) -> Mat4d {
+        if (!id.isValid() || !isAlive(id)) return Mat4d::identity();
+        const u32 s = handles_.toDense(id);
+        return inMm ? worldTransforms_[s].millimetres() : worldTransforms_[s].metres();
+    };
+    struct Step {
+        Mat4d matrix;
+        bool  constrained;
+    };
+    std::unordered_map<u32, Step> from;
+    EntityId cur = source;
+    Mat4d mat = Mat4d::identity();
+    bool constrained = false;
+    u32 guard = 0u;
+    const u32 maxSteps = count() + 2u;
+    while (cur.isValid() && isAlive(cur) && from.find(cur.raw) == from.end() && guard++ < maxSteps) {
+        from.emplace(cur.raw, Step{mat, constrained});
+        constrained = constrained || isPoseConstrained(cur);
+        mat = Mat4d::mulAffine(localOf(cur), mat);
+        cur = transformParentOf(cur);
+        if (cur == target && !constrained) return mat;
+    }
+    from.emplace(EntityId::invalid().raw, Step{mat, constrained});
+
+    cur = target;
+    mat = Mat4d::identity();
+    constrained = false;
+    guard = 0u;
+    std::unordered_set<u32> seenTarget;
+    while (from.find(cur.raw) == from.end() && cur.isValid() && isAlive(cur) &&
+           seenTarget.insert(cur.raw).second && guard++ < maxSteps) {
+        constrained = constrained || isPoseConstrained(cur);
+        mat = Mat4d::mulAffine(localOf(cur), mat);
+        cur = transformParentOf(cur);
+    }
+    const auto it = from.find(cur.raw);
+    if (it == from.end() || constrained || it->second.constrained) {
+        return Mat4d::mulAffine(Mat4d::inverseAffine(worldOf(target)), worldOf(source));
+    }
+    return (cur == target) ? it->second.matrix : Mat4d::mulAffine(Mat4d::inverseAffine(mat), it->second.matrix);
+}
+
+// =============================================================================
 // Generator Evaluation (Instance / Symmetry / Cloner) & Active Scene Lights
 // =============================================================================
 
@@ -18,11 +91,14 @@ void SceneStore::collectSubtreeMeshes(EntityId root,
                                       const GeneratorPath* path,
                                       bool fromSymmetry,
                                       bool ignoreRootVisibility,
-                                      bool requireEnabled) const {
+                                      bool requireEnabled,
+                                      EntityId relativeTo,
+                                      const Mat4d* worldSymmetryPrefix) const {
     if (!isAlive(root)) return;
     // Hierarchy depth is independent of generator dependencies. Walk ordinary
     // subtrees iteratively in browser order and detect cycles on generator edges.
     const EntityId start = root;
+    const Mat4d symWorld = worldSymmetryPrefix ? *worldSymmetryPrefix : transformPrefix;
     std::vector<EntityId> pending;
     do {
         if (!pending.empty()) {
@@ -44,8 +120,11 @@ void SceneStore::collectSubtreeMeshes(EntityId root,
             occ.ownerId              = ownerOverride.isValid() ? ownerOverride : root;
             occ.sourceId             = root;
             occ.symmetrySourceId     = fromSymmetry ? root : EntityId::invalid();
-            occ.world                = Mat4d::mulAffine(transformPrefix, worldTransforms_[slot].metres());
-            occ.sourceToOccurrence   = fromSymmetry ? transformPrefix : Mat4d::identity();
+            const Mat4d leafFrame    = relativeTo.isValid()
+                                           ? objectRelativeFrame(root, relativeTo)
+                                           : worldTransforms_[slot].metres();
+            occ.world                = Mat4d::mulAffine(transformPrefix, leafFrame);
+            occ.sourceToOccurrence   = fromSymmetry ? symWorld : Mat4d::identity();
             occ.meshIndex            = meshIndices_[slot];
             occ.materialId           = effectiveMaterialId(root);
             occ.localSphere          = localSpheres_[slot];
@@ -65,25 +144,35 @@ void SceneStore::collectSubtreeMeshes(EntityId root,
         } else if (k == EntityKind::Instance || k == EntityKind::Symmetry || k == EntityKind::Cloner) {
             std::vector<EvaluatedOccurrence> nested;
             if (!path) {
-                if (!collectGeneratorOccurrencesFor(root, nested, true)) return;
+                const bool okNested = relativeTo.isValid()
+                    ? collectGeneratorLocalOccurrencesFor(root, nested, true)
+                    : collectGeneratorOccurrencesFor(root, nested, true);
+                if (!okNested) return;
             } else {
                 for (auto* node = path; node; node = node->parent) {
                     if (node->id == root) { path->fail("Instance dependency cycle"); return; }
                 }
-                expandGenerator(root, nested, {root, path, path->ok, path->error, path->recoverable}, true);
+                if (relativeTo.isValid()) {
+                    expandGeneratorLocal(root, nested, {root, path, path->ok, path->error, path->recoverable}, true);
+                } else {
+                    expandGenerator(root, nested, {root, path, path->ok, path->error, path->recoverable}, true);
+                }
                 if (!path->ok) return;
             }
+            const Mat4d nestedPrefix = relativeTo.isValid()
+                ? Mat4d::mulAffine(transformPrefix, objectRelativeFrame(root, relativeTo))
+                : transformPrefix;
             for (auto& no : nested) {
-                no.world = Mat4d::mulAffine(transformPrefix, no.world);
+                no.world = Mat4d::mulAffine(nestedPrefix, no.world);
                 if (fromSymmetry) {
                     if (k == EntityKind::Symmetry && no.isSymmetryOccurrence) {
                         // Nested Symmetry: compose reflection maps and preserve authored leaf source!
-                        no.sourceToOccurrence = Mat4d::mulAffine(transformPrefix, no.sourceToOccurrence);
+                        no.sourceToOccurrence = Mat4d::mulAffine(symWorld, no.sourceToOccurrence);
                     } else {
                         // Instance or Cloner inside Symmetry: stop at Instance/Cloner owner!
                         no.isSymmetryOccurrence = true;
                         no.symmetrySourceId     = root;
-                        no.sourceToOccurrence   = transformPrefix;
+                        no.sourceToOccurrence   = symWorld;
                     }
                 } else {
                     no.isSymmetryOccurrence = false;
@@ -105,11 +194,11 @@ void SceneStore::collectSubtreeMeshes(EntityId root,
     } while (!pending.empty());
 }
 
-bool SceneStore::collectGeneratorOccurrencesFor(EntityId genId,
-                                                std::vector<EvaluatedOccurrence>& out,
-                                                bool ignoreRootVisibility,
-                                                std::string* outError,
-                                                bool* outRecoverable) const {
+bool SceneStore::collectGeneratorLocalOccurrencesFor(EntityId genId,
+                                                     std::vector<EvaluatedOccurrence>& out,
+                                                     bool ignoreRootVisibility,
+                                                     std::string* outError,
+                                                     bool* outRecoverable) const {
     const auto before = out.size();
     bool ok = true;
     bool recoverable = false;
@@ -117,7 +206,7 @@ bool SceneStore::collectGeneratorOccurrencesFor(EntityId genId,
 #ifdef __cpp_exceptions
     try {
 #endif
-        expandGenerator(genId, out, {genId, nullptr, ok, &err, &recoverable}, ignoreRootVisibility);
+        expandGeneratorLocal(genId, out, {genId, nullptr, ok, &err, &recoverable}, ignoreRootVisibility);
 #ifdef __cpp_exceptions
     } catch (const std::bad_alloc&) {
         ok = false;
@@ -139,15 +228,42 @@ bool SceneStore::collectGeneratorOccurrencesFor(EntityId genId,
     return ok;
 }
 
+bool SceneStore::collectGeneratorOccurrencesFor(EntityId genId,
+                                                std::vector<EvaluatedOccurrence>& out,
+                                                bool ignoreRootVisibility,
+                                                std::string* outError,
+                                                bool* outRecoverable) const {
+    const auto before = out.size();
+    if (!collectGeneratorLocalOccurrencesFor(genId, out, ignoreRootVisibility, outError, outRecoverable)) return false;
+    if (isAlive(genId) && out.size() > before) {
+        const Mat4d genWorld = worldTransforms_[handles_.toDense(genId)].metres();
+        for (size_t i = before; i < out.size(); ++i) {
+            out[i].world = Mat4d::mulAffine(genWorld, out[i].world);
+        }
+    }
+    return true;
+}
+
 void SceneStore::expandGenerator(EntityId genId, std::vector<EvaluatedOccurrence>& outOccurrences,
                                  const GeneratorPath& path, bool ignoreRootVisibility) const {
+    const size_t before = outOccurrences.size();
+    expandGeneratorLocal(genId, outOccurrences, path, ignoreRootVisibility);
+    if (!path.ok || !isAlive(genId) || outOccurrences.size() <= before) return;
+    const Mat4d genWorld = worldTransforms_[handles_.toDense(genId)].metres();
+    for (size_t i = before; i < outOccurrences.size(); ++i) {
+        outOccurrences[i].world = Mat4d::mulAffine(genWorld, outOccurrences[i].world);
+    }
+}
+
+void SceneStore::expandGeneratorLocal(EntityId genId, std::vector<EvaluatedOccurrence>& outOccurrences,
+                                      const GeneratorPath& path, bool ignoreRootVisibility) const {
     if (!isAlive(genId)) return;
     const u32 gSlot = handles_.toDense(genId);
     if ((!ignoreRootVisibility && (flags_[gSlot] & kEntityVisible) == 0) || (flags_[gSlot] & kEntityEnabled) == 0) return;
 
     const EntityKind k = kinds_[gSlot];
-    const Mat4d& genWorld = worldTransforms_[gSlot].metres();
-    const u8 ownerFlags   = flags_[gSlot];
+    const Mat4d genWorld = worldTransforms_[gSlot].metres();
+    const u8 ownerFlags  = flags_[gSlot];
 
     // Frame contract (index.html refreshMaterialOwners):
     // Replica owner material precedence: own -> source -> inherited ancestor.
@@ -183,7 +299,7 @@ void SceneStore::expandGenerator(EntityId genId, std::vector<EvaluatedOccurrence
                 EvaluatedOccurrence occ{};
                 occ.ownerId     = genId;
                 occ.sourceId    = genId;
-                occ.world       = genWorld;
+                occ.world       = Mat4d::identity();
                 occ.meshIndex   = meshIndices_[gSlot];
                 occ.materialId  = effectiveMaterialId(genId);
                 occ.localSphere = localSpheres_[gSlot];
@@ -200,12 +316,11 @@ void SceneStore::expandGenerator(EntityId genId, std::vector<EvaluatedOccurrence
         const EntityId src = findByGuid(ip->sourceGuid);
         if (!src.isValid() || src == genId || isAncestorOf(src, genId)) return;
         const u32 sSlot = handles_.toDense(src);
-        const Mat4d srcPivotW = Mat4d::mulAffine(worldTransforms_[sSlot].metres(), localPivots_[sSlot].metres());
-        const Mat4d prefix    = Mat4d::mulAffine(genWorld, Mat4d::inverseAffine(srcPivotW));
+        const Mat4d invSrcPivot = Mat4d::inverseAffine(localPivots_[sSlot].metres());
         const size_t beforeCount = outOccurrences.size();
         // Frame contract (AGENTS.md): Referenced root visibility is independent of Instance visibility;
         // hidden descendant groups still prune their subtree.
-        collectSubtreeMeshes(src, prefix, genId, ownerFlags, outOccurrences, &path, false, true);
+        collectSubtreeMeshes(src, invSrcPivot, genId, ownerFlags, outOccurrences, &path, false, true, true, src);
         applyGeneratorMaterialPrecedence(beforeCount, outOccurrences.size(), outOccurrences);
         return;
     }
@@ -243,7 +358,8 @@ void SceneStore::expandGenerator(EntityId genId, std::vector<EvaluatedOccurrence
                                  ? Mat4d::identity()
                                  : Mat4d::mulAffine(genWorld, Mat4d::mulAffine(symLocals[si], invGenW));
             for (u32 child : kids) {
-                collectSubtreeMeshes(entityIds_[child], mw, genId, ownerFlags, outOccurrences, &path, true, true);
+                collectSubtreeMeshes(entityIds_[child], symLocals[si], genId, ownerFlags, outOccurrences, &path,
+                                     true, true, true, genId, &mw);
                 if (!path.ok) return;
             }
         }
@@ -326,7 +442,7 @@ void SceneStore::expandGenerator(EntityId genId, std::vector<EvaluatedOccurrence
                     path.fail("Object Cloner failed to sample spline path");
                     return;
                 }
-                Mat4d toGen = Mat4d::mulAffine(invGenW, worldTransforms_[tSlot].metres());
+                Mat4d toGen = objectRelativeFrame(targetId, genId);
                 for (int j = 12; j < 15; ++j) toGen.m[j] *= 1000.0;
                 const char* err = nullptr;
                 if (!pathPlan.reset(cp->splineStep * 1000.0, cp->splineOffset * 1000.0, cp->splineAlignTangent, 0.001, &err)) {
@@ -358,14 +474,20 @@ void SceneStore::expandGenerator(EntityId genId, std::vector<EvaluatedOccurrence
                 struct TargetMeshRef { u32 meshIdx; Mat4d world; Mat4d toGen; };
                 std::vector<TargetMeshRef> targetRefs;
                 if (meshIndices_[tSlot] < surfMeshes.size() && surfMeshes[meshIndices_[tSlot]].indices.size() >= 3) {
-                    targetRefs.push_back({meshIndices_[tSlot], worldTransforms_[tSlot].metres(), Mat4d::mulAffine(invGenW, worldTransforms_[tSlot].metres())});
+                    targetRefs.push_back({meshIndices_[tSlot], worldTransforms_[tSlot].metres(), objectRelativeFrame(targetId, genId)});
                 } else {
                     std::vector<EvaluatedOccurrence> tgtOccs;
-                    collectSubtreeMeshes(targetId, Mat4d::identity(), targetId, flags_[tSlot], tgtOccs, &path, false, true);
+                    collectSubtreeMeshes(targetId, Mat4d::identity(), targetId, flags_[tSlot], tgtOccs, &path, false, true, true, targetId);
                     if (!path.ok) return;
+                    const Mat4d targetToGen = objectRelativeFrame(targetId, genId);
+                    const Mat4d targetWorld = worldTransforms_[tSlot].metres();
                     for (const auto& o : tgtOccs) {
                         if (o.meshIndex < surfMeshes.size() && surfMeshes[o.meshIndex].indices.size() >= 3) {
-                            targetRefs.push_back({o.meshIndex, o.world, Mat4d::mulAffine(invGenW, o.world)});
+                            targetRefs.push_back({
+                                o.meshIndex,
+                                Mat4d::mulAffine(targetWorld, o.world),
+                                Mat4d::mulAffine(targetToGen, o.world)
+                            });
                         }
                     }
                 }
@@ -599,9 +721,9 @@ void SceneStore::expandGenerator(EntityId genId, std::vector<EvaluatedOccurrence
         for (const u32 slot : kids) {
             if (!(flags_[slot] & kEntityEnabled)) continue;
             const size_t begin = leaves.size();
-            const Mat4d cancel = clonerFamilyPivotCancel(worldTransforms_[slot].metres(), localPivots_[slot].metres());
+            const Mat4d cancel = clonerFamilyPivotCanceledFrame(worldTransforms_[slot].metres(), localPivots_[slot].metres());
             collectSubtreeMeshes(entityIds_[slot], cancel, genId, ownerFlags,
-                                 leaves, &path, false, true);
+                                 leaves, &path, false, true, true, entityIds_[slot]);
             if (!path.ok) return;
             if (leaves.size() != begin) families.push_back({begin, leaves.size()});
         }
@@ -652,7 +774,7 @@ void SceneStore::expandGenerator(EntityId genId, std::vector<EvaluatedOccurrence
                                 {batchSamples[o + 0], batchSamples[o + 1], batchSamples[o + 2]},
                                 {batchSamples[o + 3], batchSamples[o + 4], batchSamples[o + 5]});
                             const auto local = placements.next(&sampleFrame);
-                            occ.world = Mat4d::mulAffine(genWorld, Mat4d::mulAffine(local, leaves[j].world));
+                            occ.world = Mat4d::mulAffine(local, leaves[j].world);
                             outOccurrences.push_back(occ);
                         }
                         i += static_cast<u64>(batchCount) * stride;
@@ -695,7 +817,7 @@ void SceneStore::expandGenerator(EntityId genId, std::vector<EvaluatedOccurrence
                         ln = (length(ln) > 1e-12) ? normalize(ln) : Vec3d{0.0, 1.0, 0.0};
                         const Mat4d sampleFrame = surfaceSampleToClonerFrame(mr.world, mr.invWorld, surfInvClonerWorld, lp, ln);
                         const auto local = placements.next(&sampleFrame);
-                        occ.world = Mat4d::mulAffine(genWorld, Mat4d::mulAffine(local, leaves[j].world));
+                        occ.world = Mat4d::mulAffine(local, leaves[j].world);
                         outOccurrences.push_back(occ);
                         surfSeed = skipMul * surfSeed + skipAdd;
                     }
@@ -703,13 +825,13 @@ void SceneStore::expandGenerator(EntityId genId, std::vector<EvaluatedOccurrence
                     for (u64 i = first; i < cloneCount; i += stride) {
                         const Mat4d sampleFrame = pathPlan.sampleFrame(i);
                         const auto local = placements.next(&sampleFrame);
-                        occ.world = Mat4d::mulAffine(genWorld, Mat4d::mulAffine(local, leaves[j].world));
+                        occ.world = Mat4d::mulAffine(local, leaves[j].world);
                         outOccurrences.push_back(occ);
                     }
                 } else {
                     for (u64 i = first; i < cloneCount; i += stride) {
                         const auto local = placements.next(surfaceLocals ? &cloneLocals[i] : nullptr);
-                        occ.world = Mat4d::mulAffine(genWorld, Mat4d::mulAffine(local, leaves[j].world));
+                        occ.world = Mat4d::mulAffine(local, leaves[j].world);
                         outOccurrences.push_back(occ);
                     }
                 }

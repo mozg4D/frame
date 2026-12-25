@@ -101,17 +101,54 @@ bool circleToCircleTangent(const Vec3d& cA, const Vec3d& nA, f64 rA, i32 sA,
         return true;
     }
 
-    // Skew 3D axes: alternating exact point-to-circle refinement.
+    // Skew 3D axes: alternating exact point-to-circle refinement with multi-seed initialization
+    // so valid 3D tangents still converge when cB projects inside rA's pitch circle.
     outCrossed = (sA != sB);
-    Vec3d pA = cA;
-    Vec3d pB = cB;
-    for (int iter = 0; iter < 16; ++iter) {
-        if (!circleToPointTangent(cA, nA, rA, sA, pB, outRadA, pA, err)) return false;
-        if (!pointToCircleTangent(pA, cB, nB, rB, sB, outRadB, pB, err)) return false;
+    const Vec3d uB = anyPerp(nB);
+    const Vec3d vB = cross(nB, uB);
+    std::vector<Vec3d> seeds;
+    seeds.reserve(6);
+    seeds.push_back(cB);
+    {
+        Vec3d initRadB{}, initPtB{};
+        std::string initErr;
+        if (pointToCircleTangent(cA, cB, nB, rB, sB, initRadB, initPtB, initErr)) {
+            seeds.push_back(initPtB);
+        }
     }
-    outPtA = pA;
-    outPtB = pB;
-    return true;
+    seeds.push_back(cB + uB * rB);
+    seeds.push_back(cB - uB * rB);
+    seeds.push_back(cB + vB * rB);
+    seeds.push_back(cB - vB * rB);
+
+    std::string lastErr;
+    for (const Vec3d& seedB : seeds) {
+        Vec3d pA = cA;
+        Vec3d pB = seedB;
+        Vec3d radA{}, radB{};
+        bool ok = true;
+        for (int iter = 0; iter < 48; ++iter) {
+            const Vec3d prevA = pA;
+            const Vec3d prevB = pB;
+            if (!circleToPointTangent(cA, nA, rA, sA, pB, radA, pA, lastErr)) { ok = false; break; }
+            if (!pointToCircleTangent(pA, cB, nB, rB, sB, radB, pB, lastErr)) { ok = false; break; }
+            if (iter > 0 && length(pA - prevA) <= 1e-12 && length(pB - prevB) <= 1e-12) break;
+        }
+        if (!ok) continue;
+        const Vec3d span = pB - pA;
+        const f64 spanLen = length(span);
+        if (!(spanLen > 1e-9)) continue;
+        const Vec3d dir = span * (1.0 / spanLen);
+        if (std::abs(dot(dir, radA)) <= 1e-5 && std::abs(dot(dir, radB)) <= 1e-5) {
+            outRadA = radA;
+            outPtA  = pA;
+            outRadB = radB;
+            outPtB  = pB;
+            return true;
+        }
+    }
+    err = lastErr.empty() ? "Adjacent skew rollers have no common tangent" : lastErr;
+    return false;
 }
 
 f64 computeWrapRad(const Vec3d& n, i32 wrapSign, const Vec3d& eIn, const Vec3d& eOut) {
@@ -211,7 +248,8 @@ BeltRouteResult solveBeltRoute(const BeltRouteInput& input) {
             sp.direction = d * (1.0 / len);
             sp.lengthMm = len;
             sp.twistDeg = input.initialTwistDeg;
-            sp.startWidthDir = Vec3d{0.0, 1.0, 0.0};
+            const Vec3d prefW = (std::abs(sp.direction.y) < 0.9) ? Vec3d{0.0, 1.0, 0.0} : Vec3d{0.0, 0.0, 1.0};
+            sp.startWidthDir = safeNormalize(prefW - sp.direction * dot(prefW, sp.direction), anyPerp(sp.direction));
             sp.endWidthDir = rotateAroundAxis(sp.startWidthDir, sp.direction, sp.twistDeg * kPiD / 180.0);
             sp.startToothDir = safeNormalize(cross(sp.startWidthDir, sp.direction), anyPerp(sp.direction));
             sp.endToothDir = rotateAroundAxis(sp.startToothDir, sp.direction, sp.twistDeg * kPiD / 180.0);
@@ -238,8 +276,9 @@ BeltRouteResult solveBeltRoute(const BeltRouteInput& input) {
             return res;
         }
         axes[i] = safeNormalize(input.rollers[i].axis, Vec3d{0.0, 1.0, 0.0});
-        const i64 halfTwists = static_cast<i64>(std::llround(twistAccum / 180.0));
-        oddHalfTwists[i] = ((halfTwists & 1ll) != 0ll);
+        // Only true half-twists (~±180 deg mod 360) invert the belt side; a 90 deg quarter-twist does not.
+        const f64 remDeg = std::abs(std::remainder(twistAccum, 360.0));
+        oddHalfTwists[i] = (remDeg > 135.0);
         twistAccum += input.rollers[i].twistAfterDeg;
     }
 
@@ -525,7 +564,8 @@ bool buildBeltSurfaceCage(const BeltRouteResult& route,
 
     auto pushRing = [&](const Vec3d& p, const Vec3d& toothDir, const Vec3d& widthDir) {
         if (!rings.empty() && length(p - rings.back().pos) <= 1e-6 &&
-            length(toothDir - rings.back().toothDir) <= 1e-5) {
+            length(toothDir - rings.back().toothDir) <= 1e-5 &&
+            length(widthDir - rings.back().widthDir) <= 1e-5) {
             return;
         }
         rings.push_back({p, toothDir, widthDir});
@@ -538,11 +578,14 @@ bool buildBeltSurfaceCage(const BeltRouteResult& route,
             ? std::max<u32>(3u, static_cast<u32>(std::ceil(std::abs(sp.twistDeg) / 30.0)))
             : 1u;
         const f64 totalRad = sp.twistDeg * (kPiD / 180.0);
+        const Vec3d baseW = (!rings.empty() && dot(sp.startWidthDir, rings.back().widthDir) < 0.0)
+            ? (-sp.startWidthDir)
+            : sp.startWidthDir;
         for (u32 k = 0; k <= segs; ++k) {
             const f64 u = static_cast<f64>(k) / static_cast<f64>(segs);
             const Vec3d p = sp.startPoint + (sp.endPoint - sp.startPoint) * u;
             const Vec3d td = rotateAroundAxis(sp.startToothDir, sp.direction, totalRad * u);
-            const Vec3d wd = rotateAroundAxis(sp.startWidthDir, sp.direction, totalRad * u);
+            const Vec3d wd = rotateAroundAxis(baseW, sp.direction, totalRad * u);
             pushRing(p, td, wd);
         }
     };
@@ -550,13 +593,16 @@ bool buildBeltSurfaceCage(const BeltRouteResult& route,
     auto emitRollerRings = [&](const BeltRollerResult& r) {
         const f64 totalRad = r.wrapAngleDeg * (kPiD / 180.0);
         if (totalRad <= 1e-9) return;
+        const Vec3d wDir = (!rings.empty() && dot(r.axis, rings.back().widthDir) < 0.0)
+            ? (-r.axis)
+            : r.axis;
         const u32 segs = std::max<u32>(2u, static_cast<u32>(std::ceil(r.wrapAngleDeg / 22.5)));
         for (u32 k = 0; k <= segs; ++k) {
             const f64 a = static_cast<f64>(r.wrapSign) * totalRad * (static_cast<f64>(k) / static_cast<f64>(segs));
             const Vec3d e = rotateAroundAxis(r.entryRadial, r.axis, a);
             const Vec3d p = r.center + e * r.pitchRadius;
             const Vec3d td = (r.side == BeltSide::Tooth) ? (-e) : e;
-            pushRing(p, td, r.axis);
+            pushRing(p, td, wDir);
         }
     };
 

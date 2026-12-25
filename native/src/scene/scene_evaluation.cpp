@@ -347,11 +347,9 @@ bool SceneStore::restoreSplinePatchFullLod() {
 void SceneStore::collectSplineCagesInGenSpace(EntityId genId, EntityId childId,
                                              std::vector<SplineCageData>& outCages) const {
     const u32 gSlot = handles_.toDense(genId);
-    const Mat4d invGenW = Mat4d::inverseAffine(worldTransforms_[gSlot].metres());
-    auto appendTransformedCage = [&](const SplineCageData& src, const Mat4d& srcWorld) {
+    auto appendTransformedCage = [&](const SplineCageData& src, const Mat4d& rel) {
         if (src.vertices.empty()) return;
         SplineCageData c = src;
-        const Mat4d rel = Mat4d::mulAffine(invGenW, srcWorld);
         for (auto& v : c.vertices) v.pos = rel.transformPoint(v.pos);
         for (auto& s : c.segments) {
             s.ha = rel.transformVector(s.ha);
@@ -363,30 +361,30 @@ void SceneStore::collectSplineCagesInGenSpace(EntityId genId, EntityId childId,
         }
         outCages.push_back(std::move(c));
     };
-    auto visit = [&](auto& self, EntityId cur, const Mat4d& prefix, u32 depth) -> void {
+    auto visit = [&](auto& self, EntityId cur, const Mat4d& relToGen, u32 depth) -> void {
         if (depth > 6 || !isAlive(cur)) return;
         const u32 cs = handles_.toDense(cur);
         const EntityKind ck = kinds_[cs];
         if (ck == EntityKind::Spline || ck == EntityKind::ParamSpline) {
             if (const SplineNodeData* sd = splineData(cur)) {
-                appendTransformedCage(sd->cage, Mat4d::mulAffine(prefix, worldTransforms_[cs].metres()));
+                appendTransformedCage(sd->cage, relToGen);
             }
         } else if (ck == EntityKind::Instance && (flags_[cs] & kEntityEnabled)) {
             if (const auto* ip = instanceParams(cur); ip && ip->sourceGuid.isValid()) {
                 const EntityId src = findByGuid(ip->sourceGuid);
                 if (src.isValid() && src != cur && !isAncestorOf(src, cur)) {
                     const u32 ss = handles_.toDense(src);
-                    const Mat4d srcPivotW = Mat4d::mulAffine(worldTransforms_[ss].metres(), localPivots_[ss].metres());
-                    const Mat4d instPrefix = Mat4d::mulAffine(Mat4d::mulAffine(prefix, worldTransforms_[cs].metres()),
-                                                              Mat4d::inverseAffine(srcPivotW));
-                    self(self, src, instPrefix, depth + 1);
+                    const Mat4d nextRel = Mat4d::mulAffine(relToGen, Mat4d::inverseAffine(localPivots_[ss].metres()));
+                    self(self, src, nextRel, depth + 1);
                 }
             }
         } else if (ck == EntityKind::Group && depth > 0 && kinds_[gSlot] == EntityKind::SplinePatch) {
-            for (EntityId gc : childrenOf(cur)) self(self, gc, prefix, depth + 1);
+            for (EntityId gc : childrenOf(cur)) {
+                self(self, gc, Mat4d::mulAffine(relToGen, objectRelativeFrame(gc, cur)), depth + 1);
+            }
         }
     };
-    visit(visit, childId, Mat4d::identity(), 0);
+    visit(visit, childId, objectRelativeFrame(childId, genId), 0);
 }
 
 bool SceneStore::buildGeneratorCage(EntityId owner, ProfileSurface& out, ProfilePurpose purpose) const {
@@ -1132,7 +1130,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                 }
 
                 std::vector<EvaluatedOccurrence> occs;
-                collectSubtreeMeshes(child, Mat4d::identity(), EntityId::invalid(), kEntityVisible | kEntityEnabled, occs, 0, false, false, true);
+                collectSubtreeMeshes(child, Mat4d::identity(), EntityId::invalid(), kEntityVisible | kEntityEnabled, occs, 0, false, false, true, id);
                 if (!occs.empty()) {
                     BranchData bd{};
                     bd.baseMat = occs[0].materialId;
@@ -1140,7 +1138,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                     const u32 branchIdx = static_cast<u32>(branches.size());
                     for (const auto& o : occs) {
                         if (o.meshIndex < meshes.size() && !meshes[o.meshIndex].indices.empty()) {
-                            const Mat4d relW = Mat4d::mulAffine(invGenW, o.world);
+                            const Mat4d& relW = o.world;
                             bd.srcs.push_back({&meshes[o.meshIndex], relW, o.materialId});
                             sig.operands.push_back({branchIdx, o.meshIndex, o.materialId, relW});
                         }
@@ -1470,10 +1468,9 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
             if (!up) continue;
             cad::UniteParams evalUp = *up;
             if (interactiveTransformActive_ && !evalUp.fast) evalUp.fast = true; // Live Fast preview during held drag!
-            const Mat4d invGenW = Mat4d::inverseAffine(worldTransforms_[i].metres());
             std::vector<EvaluatedOccurrence> occs;
             for (EntityId child : childrenOf(id)) {
-                collectSubtreeMeshes(child, Mat4d::identity(), EntityId::invalid(), kEntityVisible | kEntityEnabled, occs, 0, false, false, true);
+                collectSubtreeMeshes(child, Mat4d::identity(), EntityId::invalid(), kEntityVisible | kEntityEnabled, occs, 0, false, false, true, id);
             }
             std::vector<cad::UniteOperand> uOps;
             uOps.reserve(occs.size());
@@ -1486,7 +1483,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
             sig.hadMesh     = (meshIndices_[i] != kInvalidU32);
             for (const auto& o : occs) {
                 if (o.meshIndex < meshes.size() && !meshes[o.meshIndex].indices.empty()) {
-                    const Mat4d relW = Mat4d::mulAffine(invGenW, o.world);
+                    const Mat4d& relW = o.world;
                     uOps.push_back({&meshes[o.meshIndex], relW, o.materialId});
                     sig.operands.push_back({0u, o.meshIndex, o.materialId, relW});
                 }

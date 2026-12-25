@@ -63533,11 +63533,11 @@ state.pending = false; }
           const hash=root?.nativeHash||source.hashId;
           if(p.type==='object'&&!root)relative=sourceFrame(hash);
           else{
-            const W=objectWorld(hash),P=objectPivot(hash),cancel=FM.I(),px=P[12],py=P[13],pz=P[14];
-            cancel[12]=-(W[0]*px+W[4]*py+W[8]*pz+W[12]);
-            cancel[13]=-(W[1]*px+W[5]*py+W[9]*pz+W[13]);
-            cancel[14]=-(W[2]*px+W[6]*py+W[10]*pz+W[14]);
-            relative=FM.mul(FM.mul(cancel,W),sourceFrame(hash));
+            const W=objectWorld(hash),P=objectPivot(hash),cancel=W.slice(),px=P[12],py=P[13],pz=P[14];
+            cancel[12]=-(W[0]*px+W[4]*py+W[8]*pz);
+            cancel[13]=-(W[1]*px+W[5]*py+W[9]*pz);
+            cancel[14]=-(W[2]*px+W[6]*py+W[10]*pz);
+            relative=FM.mul(cancel,sourceFrame(hash));
           }
         }else relative=sourceFrame(n.nativeHash);
         const first=firstFor(source);
