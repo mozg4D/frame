@@ -741,10 +741,38 @@ PlanarBooleanResult evaluatePlanarBoolean(
         const auto& loops = *both[operand];
         for (size_t li = 0; li < loops.size(); ++li) {
             const auto& loop = loops[li];
-            for (size_t i = 0; i < loop.size(); ++i) {
-                const Vec2 p = loop[i], q = loop[(i + 1) % loop.size()];
-                const f64 ax = (p[0] - ox) / scale, ay = (p[1] - oy) / scale;
-                const f64 bx = (q[0] - ox) / scale, by = (q[1] - oy) / scale;
+            const size_t n = loop.size();
+            if (n < 3) continue;
+            std::vector<Vec2> npts(n);
+            for (size_t i = 0; i < n; ++i) {
+                npts[i] = {(loop[i][0] - ox) / scale, (loop[i][1] - oy) / scale};
+            }
+            // Compact micro-chord vertices before emitting edges so closed contours never break open.
+            std::vector<size_t> kept;
+            kept.reserve(n);
+            kept.push_back(0);
+            for (size_t i = 1; i < n; ++i) {
+                const Vec2& prev = npts[kept.back()];
+                if (std::hypot(npts[i][0] - prev[0], npts[i][1] - prev[1]) > eps) {
+                    kept.push_back(i);
+                }
+            }
+            while (kept.size() >= 2) {
+                const Vec2& first = npts[kept.front()];
+                const Vec2& last = npts[kept.back()];
+                if (std::hypot(last[0] - first[0], last[1] - first[1]) <= eps) {
+                    kept.pop_back();
+                } else {
+                    break;
+                }
+            }
+            if (kept.size() < 3) continue;
+            const size_t kn = kept.size();
+            for (size_t k = 0; k < kn; ++k) {
+                const size_t i0 = kept[k];
+                const size_t i1 = kept[(k + 1) % kn];
+                const f64 ax = npts[i0][0], ay = npts[i0][1];
+                const f64 bx = npts[i1][0], by = npts[i1][1];
                 const f64 dx = bx - ax, dy = by - ay;
                 const f64 len = std::hypot(dx, dy);
                 if (len <= eps) continue;
@@ -755,9 +783,32 @@ PlanarBooleanResult evaluatePlanarBoolean(
                 e.loY = std::min(ay, by); e.hiY = std::max(ay, by);
                 e.cuts = {0.0, 1.0};
                 e.operand = operand;
-                if (curveSource && li < curveSource->edges[operand].size() && i < curveSource->edges[operand][li].size()) {
-                    e.hasSource = true;
-                    e.source = curveSource->edges[operand][li][i];
+                if (curveSource && li < curveSource->edges[operand].size()) {
+                    const auto& row = curveSource->edges[operand][li];
+                    if (i0 < row.size()) {
+                        const size_t steps = (i1 + n - i0) % n;
+                        size_t bestIdx = i0;
+                        f64 bestLen = -1.0;
+                        bool sameCurve = true;
+                        const u32 refCurve = row[i0].curve;
+                        f64 spanT0 = row[i0].t0;
+                        f64 spanT1 = row[i0].t1;
+                        for (size_t s = 0; s < steps; ++s) {
+                            const size_t oi = (i0 + s) % n;
+                            const size_t ni = (oi + 1) % n;
+                            if (oi >= row.size()) { sameCurve = false; continue; }
+                            const f64 sl = std::hypot(npts[ni][0] - npts[oi][0], npts[ni][1] - npts[oi][1]);
+                            if (sl > bestLen) { bestLen = sl; bestIdx = oi; }
+                            if (row[oi].curve != refCurve) sameCurve = false;
+                            if (s + 1 == steps) spanT1 = row[oi].t1;
+                        }
+                        e.hasSource = true;
+                        e.source = row[bestIdx];
+                        if (sameCurve && steps > 1 && bestIdx < row.size()) {
+                            e.source.t0 = spanT0;
+                            e.source.t1 = spanT1;
+                        }
+                    }
                 }
                 byOperand[operand].push_back(edges.size());
                 edges.push_back(std::move(e));

@@ -36,27 +36,41 @@ bool pointInPoly2D(Vec2d p, const std::vector<Vec2d>& poly) {
     return inside;
 }
 
-bool pointInTri2D(Vec2d p, Vec2d a, Vec2d b, Vec2d c) {
+bool pointInTri2D(Vec2d p, Vec2d a, Vec2d b, Vec2d c, f64 scale = 1.0) {
+    const f64 tol = 1e-10 * scale * scale;
     const f64 c1 = cross2(b - a, p - a);
     const f64 c2 = cross2(c - b, p - b);
     const f64 c3 = cross2(a - c, p - c);
-    return (c1 >= -1e-10 && c2 >= -1e-10 && c3 >= -1e-10);
+    return (c1 >= -tol && c2 >= -tol && c3 >= -tol);
 }
 
-bool segsIntersectProper2D(Vec2d a, Vec2d b, Vec2d c, Vec2d d) {
+bool pointInClosedTriUnoriented2D(Vec2d p, Vec2d a, Vec2d b, Vec2d c, f64 areaTol) {
+    const f64 c1 = cross2(b - a, p - a);
+    const f64 c2 = cross2(c - b, p - b);
+    const f64 c3 = cross2(a - c, p - c);
+    const bool hasNeg = (c1 < -areaTol) || (c2 < -areaTol) || (c3 < -areaTol);
+    const bool hasPos = (c1 > areaTol) || (c2 > areaTol) || (c3 > areaTol);
+    return !(hasNeg && hasPos);
+}
+
+bool segsIntersectProper2D(Vec2d a, Vec2d b, Vec2d c, Vec2d d, f64 scale = 1.0) {
+    const f64 tol = 1e-10 * scale * scale;
     const f64 d1 = cross2(b - a, c - a);
     const f64 d2 = cross2(b - a, d - a);
     const f64 d3 = cross2(d - c, a - c);
     const f64 d4 = cross2(d - c, b - c);
-    return ((d1 > 1e-10 && d2 < -1e-10) || (d1 < -1e-10 && d2 > 1e-10)) &&
-           ((d3 > 1e-10 && d4 < -1e-10) || (d3 < -1e-10 && d4 > 1e-10));
+    return ((d1 > tol && d2 < -tol) || (d1 < -tol && d2 > tol)) &&
+           ((d3 > tol && d4 < -tol) || (d3 < -tol && d4 > tol));
 }
 
 // Ear-clipping triangulation of a single simple CCW polygon (indices into `verts`)
 void earClipSimpleCCW(const std::vector<Vec2d>& verts,
                       std::vector<u32> ring,
-                      std::vector<u32>& outTris) {
+                      std::vector<u32>& outTris,
+                      f64 scale = 1.0) {
     if (ring.size() < 3) return;
+    const f64 areaTol = 1e-12 * scale * scale;
+    const f64 coinTol = 1e-10 * scale;
     u32 guard = static_cast<u32>(ring.size() * ring.size()) + 16u;
     while (ring.size() > 3 && guard-- > 0) {
         bool earFound = false;
@@ -68,7 +82,7 @@ void earClipSimpleCCW(const std::vector<Vec2d>& verts,
             const Vec2d& a = verts[ia];
             const Vec2d& b = verts[ib];
             const Vec2d& c = verts[ic];
-            if (cross2(b - a, c - a) <= 1e-12) continue;
+            if (cross2(b - a, c - a) <= areaTol) continue;
 
             bool containsOther = false;
             for (size_t k = 0; k < n; ++k) {
@@ -76,8 +90,8 @@ void earClipSimpleCCW(const std::vector<Vec2d>& verts,
                 if (ik == ia || ik == ib || ik == ic) continue;
                 const Vec2d& p = verts[ik];
                 // Skip coincident bridge vertices
-                if (length(p - a) < 1e-10 || length(p - b) < 1e-10 || length(p - c) < 1e-10) continue;
-                if (pointInTri2D(p, a, b, c)) {
+                if (length(p - a) < coinTol || length(p - b) < coinTol || length(p - c) < coinTol) continue;
+                if (pointInTri2D(p, a, b, c, scale)) {
                     containsOther = true;
                     break;
                 }
@@ -214,7 +228,7 @@ std::vector<Vec2d> offsetLoop2D(const std::vector<Vec2d>& loop, f64 inset) {
     return out;
 }
 
-Vec2d cleanAndNormalizePoly(std::vector<Vec2d>& pts, std::vector<u8>* isKnot = nullptr, std::vector<u32>* origIdx = nullptr) {
+Vec2d cleanAndNormalizePoly(std::vector<Vec2d>& pts, std::vector<u8>* isKnot = nullptr, std::vector<u32>* origIdx = nullptr, f64 dedupEps = 1e-9) {
     std::vector<Vec2d> dedup;
     std::vector<u8>    dedupK;
     std::vector<u32>   dedupO;
@@ -225,7 +239,7 @@ Vec2d cleanAndNormalizePoly(std::vector<Vec2d>& pts, std::vector<u8>* isKnot = n
     if (hasO) dedupO.reserve(pts.size());
     for (size_t i = 0; i < pts.size(); ++i) {
         const auto& p = pts[i];
-        if (dedup.empty() || length(p - dedup.back()) > 1e-9) {
+        if (dedup.empty() || length(p - dedup.back()) > dedupEps) {
             dedup.push_back(p);
             if (hasK) dedupK.push_back((*isKnot)[i]);
             if (hasO) dedupO.push_back((*origIdx)[i]);
@@ -233,7 +247,7 @@ Vec2d cleanAndNormalizePoly(std::vector<Vec2d>& pts, std::vector<u8>* isKnot = n
             dedupK.back() = 1u;
         }
     }
-    if (dedup.size() >= 2 && length(dedup.front() - dedup.back()) < 1e-9) {
+    if (dedup.size() >= 2 && length(dedup.front() - dedup.back()) < dedupEps) {
         if (hasK && dedupK.back()) dedupK.front() = 1u;
         dedup.pop_back();
         if (hasK) dedupK.pop_back();
@@ -271,6 +285,21 @@ bool triangulatePolygons2D(const std::vector<std::vector<Vec2d>>& rawLoops,
         u32                baseIdx = 0;
     };
 
+    Vec2d bMin{std::numeric_limits<f64>::max(), std::numeric_limits<f64>::max()};
+    Vec2d bMax{-std::numeric_limits<f64>::max(), -std::numeric_limits<f64>::max()};
+    for (const auto& lp : rawLoops) {
+        for (const auto& p : lp) {
+            if (!std::isfinite(p.x) || !std::isfinite(p.y)) return false;
+            bMin.x = std::min(bMin.x, p.x); bMin.y = std::min(bMin.y, p.y);
+            bMax.x = std::max(bMax.x, p.x); bMax.y = std::max(bMax.y, p.y);
+        }
+    }
+    if (bMin.x > bMax.x) return false;
+    const f64 triScale = std::max({bMax.x - bMin.x, bMax.y - bMin.y, 1e-12});
+    const f64 dedupTol = 1e-9 * triScale;
+    const f64 areaMin  = 1e-14 * triScale * triScale;
+    const f64 areaTol  = 1e-10 * triScale * triScale;
+
     std::vector<LoopInfo> loops;
     u32 flatBase = 0u;
     for (auto lp : rawLoops) {
@@ -278,10 +307,10 @@ bool triangulatePolygons2D(const std::vector<std::vector<Vec2d>>& rawLoops,
         std::vector<u32> oi(rawSize);
         for (u32 k = 0; k < rawSize; ++k) oi[k] = flatBase + k;
         flatBase += rawSize;
-        cleanAndNormalizePoly(lp, nullptr, &oi);
+        cleanAndNormalizePoly(lp, nullptr, &oi, dedupTol);
         if (lp.size() < 3) continue;
         const f64 area = signedArea2D(lp);
-        if (std::abs(area) < 1e-14) continue;
+        if (std::abs(area) < areaMin) continue;
         LoopInfo info{};
         info.pts     = std::move(lp);
         info.origIdx = std::move(oi);
@@ -349,34 +378,153 @@ bool triangulatePolygons2D(const std::vector<std::vector<Vec2d>>& rawLoops,
             const u32 holeStartV = hl.baseIdx + h.rightmostLocal;
             const Vec2d hm = outVerts[holeStartV];
 
-            // Find closest visible vertex on current outer ring with x >= hm.x (or nearest overall visible vertex)
-            size_t bestRingPos = 0;
-            f64 bestDist = std::numeric_limits<f64>::max();
-            bool foundVisible = false;
-
-            for (size_t ri = 0; ri < ring.size(); ++ri) {
-                const Vec2d rv = outVerts[ring[ri]];
-                const f64 dist = length(rv - hm);
-                bool blocked = false;
-                for (size_t ei = 0; ei < ring.size(); ++ei) {
-                    const u32 ea = ring[ei];
-                    const u32 eb = ring[(ei + 1) % ring.size()];
-                    if (ea == ring[ri] || eb == ring[ri]) continue;
-                    if (segsIntersectProper2D(hm, rv, outVerts[ea], outVerts[eb])) {
-                        blocked = true;
-                        break;
+            // Eberly's horizontal +X ray visibility bridge guaranteed not to cross any hole or outer edge.
+            auto chooseRingPosForVertex = [&](u32 targetV) -> size_t {
+                auto angCCW = [](Vec2d from, Vec2d to) -> f64 {
+                    f64 a = std::atan2(cross2(from, to), dot(from, to));
+                    if (a < 0.0) a += 2.0 * kPiD;
+                    return a;
+                };
+                const size_t rn = ring.size();
+                size_t bestPos = 0;
+                bool foundPos = false;
+                bool foundInCone = false;
+                f64 bestCenterDist = std::numeric_limits<f64>::max();
+                const Vec2d cur = outVerts[targetV];
+                const Vec2d dir = hm - cur;
+                for (size_t ri = 0; ri < rn; ++ri) {
+                    if (ring[ri] != targetV) continue;
+                    const Vec2d vPrev = outVerts[ring[(ri + rn - 1u) % rn]] - cur;
+                    const Vec2d vNext = outVerts[ring[(ri + 1u) % rn]] - cur;
+                    f64 wedge = angCCW(vNext, vPrev);
+                    if (wedge <= 1e-12) wedge = 2.0 * kPiD;
+                    const f64 dAng = angCCW(vNext, dir);
+                    const bool inCone = (dAng <= wedge + 1e-9);
+                    const f64 centerDist = std::abs(dAng - 0.5 * wedge);
+                    if (!foundPos || (inCone && !foundInCone) || (inCone == foundInCone && centerDist < bestCenterDist)) {
+                        foundPos = true;
+                        foundInCone = inCone;
+                        bestCenterDist = centerDist;
+                        bestPos = ri;
                     }
                 }
-                if (!blocked && (!foundVisible || dist < bestDist)) {
-                    foundVisible = true;
-                    bestDist     = dist;
-                    bestRingPos  = ri;
+                return bestPos;
+            };
+
+            size_t bestRingPos = 0;
+            bool foundVisible = false;
+            const size_t rn = ring.size();
+            f64 bestX = std::numeric_limits<f64>::max();
+            Vec2d hitI{};
+            bool hitIsVertex = false;
+            u32 hitVert = 0u;
+            u32 hitEdgeA = 0u, hitEdgeB = 0u;
+
+            for (size_t ei = 0; ei < rn; ++ei) {
+                const u32 ea = ring[ei];
+                const u32 eb = ring[(ei + 1u) % rn];
+                const Vec2d a = outVerts[ea];
+                const Vec2d b = outVerts[eb];
+                if (std::abs(b.y - a.y) <= dedupTol * 1e-3) {
+                    if (std::abs(a.y - hm.y) <= dedupTol && std::max(a.x, b.x) >= hm.x - dedupTol) {
+                        const f64 xInt = std::max(hm.x, std::min(a.x, b.x));
+                        if (xInt < bestX - dedupTol) {
+                            bestX = xInt;
+                            hitI = {xInt, hm.y};
+                            foundVisible = true;
+                            if (length(a - hitI) <= dedupTol) { hitIsVertex = true; hitVert = ea; }
+                            else if (length(b - hitI) <= dedupTol) { hitIsVertex = true; hitVert = eb; }
+                            else { hitIsVertex = false; hitEdgeA = ea; hitEdgeB = eb; }
+                        }
+                    }
+                    continue;
+                }
+                if ((a.y <= hm.y && b.y >= hm.y) || (b.y <= hm.y && a.y >= hm.y)) {
+                    const f64 t = std::clamp((hm.y - a.y) / (b.y - a.y), 0.0, 1.0);
+                    const f64 xInt = a.x + t * (b.x - a.x);
+                    if (xInt < hm.x - dedupTol) continue;
+                    if (xInt < bestX - dedupTol) {
+                        bestX = xInt;
+                        hitI = {xInt, hm.y};
+                        foundVisible = true;
+                        if (length(a - hitI) <= dedupTol) { hitIsVertex = true; hitVert = ea; }
+                        else if (length(b - hitI) <= dedupTol) { hitIsVertex = true; hitVert = eb; }
+                        else { hitIsVertex = false; hitEdgeA = ea; hitEdgeB = eb; }
+                    }
                 }
             }
-            if (!foundVisible) {
-                for (size_t ri = 0; ri < ring.size(); ++ri) {
-                    const f64 dist = length(outVerts[ring[ri]] - hm);
-                    if (dist < bestDist) { bestDist = dist; bestRingPos = ri; }
+
+            if (foundVisible) {
+                u32 targetV = hitVert;
+                if (!hitIsVertex) {
+                    const Vec2d pa = outVerts[hitEdgeA];
+                    const Vec2d pb = outVerts[hitEdgeB];
+                    const bool pickA = (pa.x > pb.x) || (pa.x == pb.x && pa.y > pb.y);
+                    const u32 pVert = pickA ? hitEdgeA : hitEdgeB;
+                    const Vec2d P = pickA ? pa : pb;
+
+                    f64 bestAng = std::numeric_limits<f64>::max();
+                    f64 bestDist = std::numeric_limits<f64>::max();
+                    bool foundReflex = false;
+                    bool foundAny = false;
+                    u32 bestCand = pVert;
+                    for (size_t ri = 0; ri < rn; ++ri) {
+                        const u32 rvIdx = ring[ri];
+                        if (rvIdx == pVert) continue;
+                        const Vec2d R = outVerts[rvIdx];
+                        if (R.x < hm.x - dedupTol || length(R - hm) <= dedupTol) continue;
+                        if (!pointInClosedTriUnoriented2D(R, hm, hitI, P, areaTol)) continue;
+                        const Vec2d vPrev = outVerts[ring[(ri + rn - 1u) % rn]];
+                        const Vec2d vNext = outVerts[ring[(ri + 1u) % rn]];
+                        const bool isReflex = (cross2(R - vPrev, vNext - R) < -areaTol);
+                        const f64 ang = std::atan2(std::abs(R.y - hm.y), R.x - hm.x);
+                        const f64 d = length(R - hm);
+                        if (!foundAny || (isReflex && !foundReflex) ||
+                            (isReflex == foundReflex && (ang < bestAng - 1e-12 || (std::abs(ang - bestAng) <= 1e-12 && d < bestDist)))) {
+                            foundAny = true;
+                            foundReflex = isReflex;
+                            bestAng = ang;
+                            bestDist = d;
+                            bestCand = rvIdx;
+                        }
+                    }
+                    targetV = bestCand;
+                }
+                bestRingPos = chooseRingPosForVertex(targetV);
+            } else {
+                // Safe degenerate fallback: require rv.x >= hm.x, non-crossing vs ring and hole, midpoint inside outer and outside hole.
+                f64 bestDist = std::numeric_limits<f64>::max();
+                const size_t hn = hl.pts.size();
+                for (size_t ri = 0; ri < rn; ++ri) {
+                    const Vec2d rv = outVerts[ring[ri]];
+                    if (rv.x < hm.x - dedupTol) continue;
+                    const f64 dist = length(rv - hm);
+                    bool blocked = false;
+                    for (size_t ei = 0; ei < rn; ++ei) {
+                        const u32 ea = ring[ei], eb = ring[(ei + 1u) % rn];
+                        if (ea == ring[ri] || eb == ring[ri]) continue;
+                        if (segsIntersectProper2D(hm, rv, outVerts[ea], outVerts[eb], triScale)) { blocked = true; break; }
+                    }
+                    if (!blocked) {
+                        for (size_t hi = 0; hi < hn; ++hi) {
+                            const u32 ha = hl.baseIdx + static_cast<u32>(hi);
+                            const u32 hb = hl.baseIdx + static_cast<u32>((hi + 1u) % hn);
+                            if (ha == holeStartV || hb == holeStartV) continue;
+                            if (segsIntersectProper2D(hm, rv, outVerts[ha], outVerts[hb], triScale)) { blocked = true; break; }
+                        }
+                    }
+                    const Vec2d mid = (hm + rv) * 0.5;
+                    if (!blocked && pointInPoly2D(mid, loops[oi].pts) && !pointInPoly2D(mid, hl.pts) && dist < bestDist) {
+                        bestDist = dist;
+                        bestRingPos = ri;
+                        foundVisible = true;
+                    }
+                }
+                if (!foundVisible) {
+                    for (size_t ri = 0; ri < rn; ++ri) {
+                        const f64 dist = length(outVerts[ring[ri]] - hm);
+                        if (dist < bestDist) { bestDist = dist; bestRingPos = ri; }
+                    }
                 }
             }
 
@@ -392,7 +540,7 @@ bool triangulatePolygons2D(const std::vector<std::vector<Vec2d>>& rawLoops,
             ring.insert(ring.begin() + static_cast<ptrdiff_t>(bestRingPos + 1), splice.begin(), splice.end());
         }
 
-        earClipSimpleCCW(outVerts, std::move(ring), outTriIndices);
+        earClipSimpleCCW(outVerts, std::move(ring), outTriIndices, triScale);
     }
 
     if (outTriEdgeFlags && !outTriIndices.empty()) {

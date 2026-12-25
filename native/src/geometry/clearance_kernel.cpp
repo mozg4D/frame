@@ -323,6 +323,10 @@ bool trianglesIntersect(const Vec3d a[3], const Vec3d b[3], Vec3d& outPoint) {
     return false;
 }
 
+inline bool isFiniteVec3(const Vec3d& v) {
+    return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+}
+
 // Flat AABB-BVH over triangles of one ClearanceMesh.
 struct TriBvh {
     static constexpr u32 kLeafMax = 4u;
@@ -363,6 +367,7 @@ struct TriBvh {
             const Vec3d& p0 = m.vertices[i0];
             const Vec3d& p1 = m.vertices[i1];
             const Vec3d& p2 = m.vertices[i2];
+            if (!isFiniteVec3(p0) || !isFiniteVec3(p1) || !isFiniteVec3(p2)) continue;
             Box3d b;
             b.expand(p0);
             b.expand(p1);
@@ -531,7 +536,8 @@ f64 sweptTriTriDistance(const Vec3d& a0, const Vec3d& a1, const Vec3d& a2,
                         const Vec3d& b0, const Vec3d& b1, const Vec3d& b2,
                         f64 earlyExitThresh, bool earlyExit) {
     if (!(safeNorm3(delta.x, delta.y, delta.z) > 1e-15)) {
-        return triangleTriangleDistance(a0, a1, a2, b0, b1, b2).distance;
+        const ClosestPointsResult r0 = triangleTriangleDistance(a0, a1, a2, b0, b1, b2);
+        return r0.valid ? r0.distance : kInf;
     }
     // Check if b0 lies strictly inside the swept triangular prism (then B intersects Prism).
     Vec3d insideHit{};
@@ -700,6 +706,10 @@ ClearanceMesh buildClearanceMesh(std::string id,
 ClosestPointsResult triangleTriangleDistance(const Vec3d& a0, const Vec3d& a1, const Vec3d& a2,
                                              const Vec3d& b0, const Vec3d& b1, const Vec3d& b2) {
     ClosestPointsResult out{};
+    if (!isFiniteVec3(a0) || !isFiniteVec3(a1) || !isFiniteVec3(a2) ||
+        !isFiniteVec3(b0) || !isFiniteVec3(b1) || !isFiniteVec3(b2)) {
+        return out;
+    }
     const Vec3d rawA[3] = {a0, a1, a2};
     const Vec3d rawB[3] = {b0, b1, b2};
     const Vec3d origin = a0;
@@ -778,8 +788,10 @@ ClosestPointsResult triangleTriangleDistance(const Vec3d& a0, const Vec3d& a1, c
         }
     }
 
+    if (!std::isfinite(bestD2)) return ClosestPointsResult{};
     const f64 normDist = std::sqrt(std::max(0.0, bestD2));
     out.distance = normDist * scale;
+    if (!std::isfinite(out.distance)) return ClosestPointsResult{};
     out.intersecting = (normDist <= 1e-13);
     out.pointA = origin + bestA * scale;
     out.pointB = origin + bestB * scale;
@@ -796,6 +808,11 @@ ClosestPointsResult computeClosestPoints(const std::vector<ClearanceMesh>& setA,
     ClosestPointsResult globalBest{};
     u32 checked = 0u;
     u32 excluded = 0u;
+    if (!isFiniteVec3(shiftA)) {
+        if (outPairsChecked) *outPairsChecked = 0u;
+        if (outExcludedPairs) *outExcludedPairs = 0u;
+        return globalBest;
+    }
 
     std::vector<TriBvh> bvhA(setA.size());
     std::vector<TriBvh> bvhB(setB.size());
@@ -903,7 +920,7 @@ SweptClearanceResult computeSweptClearance(const std::vector<ClearanceMesh>& mov
         return x.sweptLb < y.sweptLb;
     });
 
-    out.valid = true;
+    out.valid = false;
     f64 globalMinDist = kInf;
     f64 bestContactProgress = kInf; // Progress from tStart along travel direction (0 .. |tEnd - tStart|)
 
@@ -912,7 +929,9 @@ SweptClearanceResult computeSweptClearance(const std::vector<ClearanceMesh>& mov
     };
 
     auto evalPairAt = [&](const TriBvh& a, const TriBvh& b, f64 t) -> ClosestPointsResult {
-        return bvhPairDistance(a, b, dir * t, kInf);
+        const ClosestPointsResult res = bvhPairDistance(a, b, dir * t, kInf);
+        if (res.valid) out.valid = true;
+        return res;
     };
 
     auto recordGlobalMin = [&](const ClosestPointsResult& res, f64 t) {

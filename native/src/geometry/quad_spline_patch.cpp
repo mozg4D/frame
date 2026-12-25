@@ -698,6 +698,17 @@ void midpointPureQuadSplit(const QuadPatchGpuBvh& bvh,
 
 } // namespace
 
+namespace {
+
+bool allPositionsFinite(const CanonicalMesh& mesh) {
+    for (const Vec3f& p : mesh.positions) {
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) return false;
+    }
+    return true;
+}
+
+} // namespace
+
 // ============================================================================
 // Stage 1A: Build Unit-Normalized Flat GPU BVH (Cacheable Per Mesh Revision!)
 // ============================================================================
@@ -705,6 +716,10 @@ bool buildQuadPatchGpuBvh(const CanonicalMesh& input, QuadPatchGpuBvh& outBvh, s
     outBvh = QuadPatchGpuBvh{};
     if (input.positions.empty() || input.indices.size() < 3u) {
         if (outError) *outError = "Input mesh has no triangles";
+        return false;
+    }
+    if (!allPositionsFinite(input)) {
+        if (outError) *outError = "Input mesh contains non-finite vertex positions";
         return false;
     }
 
@@ -1430,6 +1445,10 @@ bool convertMeshToQuadSplinePatch(const CanonicalMesh& input,
                                   const QuadPatchGpuSolveFn& gpuSolver,
                                   const QuadPatchGpuBvh* cachedBvh) {
     const auto tStart = std::chrono::steady_clock::now();
+    if (!allPositionsFinite(input)) {
+        if (outError) *outError = "Input mesh contains non-finite vertex positions";
+        return false;
+    }
     QuadPatchGpuBvh localBvh;
     const QuadPatchGpuBvh* bvhPtr = cachedBvh;
     if (!bvhPtr || bvhPtr->nodes.empty()) {
