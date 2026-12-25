@@ -5557,7 +5557,9 @@ static void testQaParityAndRegressions(JobSystem& jobs, const std::filesystem::p
 
         // BUG-P007 + U3h: view.project exact Float64 mm, 4 views, eye boundaries, 2^50 mm, ortho preservation & negative checks
         const auto vp = bus.dispatch("view.project", {{"point", Vec3d{36.0, 12.3456, -3.91}}});
-        CHECK(vp.ok && vp.message.find("\"point\":[36,12.3456,-3.91]") != std::string::npos &&
+        double px0 = 0.0, py0 = 0.0, pz0 = 0.0;
+        const bool parsedPt = vp.ok && (std::sscanf(vp.message.c_str(), "{\"point\":[%lf,%lf,%lf]", &px0, &py0, &pz0) == 3);
+        CHECK(parsedPt && px0 == 36.0 && py0 == 12.3456 && pz0 == -3.91 &&
               vp.message.find("\"screen\":[") != std::string::npos && vp.message.find("\"visible\":true") != std::string::npos,
               "U3h: view.project returns exact Float64 mm world point without metre round-trip");
         const auto vpFar = bus.dispatch("view.project", {{"point", Vec3d{static_cast<f64>((1ull << 54) - 2ull), 0.25, -0.125}}});
