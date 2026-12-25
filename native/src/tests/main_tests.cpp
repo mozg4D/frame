@@ -13434,6 +13434,41 @@ static void testWave6Cat15To17Parity(JobSystem& jobs,
               dInspRes.message.find("\"references\":[") != std::string::npos &&
               dInspRes.message.find("\"status\":\"present\"") != std::string::npos,
               "OP-17.01 docs.inspect reports exists, length, and resolved present object references");
+
+        // C-31 regression: Undo of HASH Merge reverts entities, materials, textures, animations, PLA & docs in 1 Undo!
+        CHECK(sc.undo() && sc.count() == 1u && sc.documentation().text() == ("Main doc\nObject: " + gAHex),
+              "C-31 HASH Merge single Undo reverts merged entity and documentation");
+        CHECK(sc.redo() && sc.count() == 2u &&
+              sc.documentation().text().find("--- Imported scene documentation ---") != std::string::npos,
+              "C-31 HASH Merge Redo restores merged entity and documentation");
+
+        // C-31 atomic rollback on OOB K::indices + C12-04a NaN light rejection
+        {
+            hash::HashDocument badDoc{};
+            hash::HashMaterial hm{}; hm.uid = sc.allocateFreshGuid(); hm.name = "PoisonMat";
+            badDoc.materials.push_back(hm);
+            hash::HashObject o0{}; o0.id = sc.allocateFreshGuid(); o0.name = "Ok0"; o0.type = 1;
+            o0.positions = {0,0,0, 100,0,0, 0,100,0}; o0.indices = {0, 1, 2};
+            hash::HashObject o1{}; o1.id = sc.allocateFreshGuid(); o1.name = "Bad1"; o1.type = 1;
+            o1.positions = {0,0,0, 100,0,0, 0,100,0}; o1.indices = {0, 1, 999};
+            badDoc.objects.push_back(o0);
+            badDoc.objects.push_back(o1);
+            const u32 countBefore = sc.count();
+            const size_t matsBefore = sc.materials().size();
+            const u32 undoBefore = sc.undoDepth();
+            hash::HashImportResult badRes{};
+            CHECK(!hash::mergeHashToScene(badDoc, sc, meshes, jobs, badRes, 0.001, true) &&
+                  sc.count() == countBefore && sc.materials().size() == matsBefore && sc.undoDepth() == undoBefore,
+                  "C-31 failed HASH merge with OOB K::indices rolls back atomically with zero leaks");
+
+            hash::HashDocument nanLightDoc{};
+            hash::HashObject lo{}; lo.id = sc.allocateFreshGuid(); lo.name = "NanL"; lo.type = 2;
+            lo.light = {std::numeric_limits<f64>::quiet_NaN(), 6500.0, 10.0};
+            nanLightDoc.objects.push_back(lo);
+            SceneStore lSc; std::vector<CanonicalMesh> lMeshes; hash::HashImportResult lRes{};
+            CHECK(!hash::importHashToScene(nanLightDoc, lSc, lMeshes, jobs, lRes),
+                  "C12-04a non-finite light record rejected on HASH import");
+        }
     }
 
     // -------------------------------------------------------------------------

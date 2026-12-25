@@ -1411,6 +1411,70 @@ bool importHashToSceneImpl(const HashDocument& doc,
                            bool recordUndo,
                            ViewportCamera* outCamera) {
     outResult = HashImportResult{};
+
+    // Preflight document invariants BEFORE clearing or mutating live scene/meshes (C-31, C-14.5).
+    for (const HashObject& obj : doc.objects) {
+        if (!obj.positions.empty() && !obj.indices.empty()) {
+            const size_t vc = obj.positions.size() / 3u;
+            for (u32 vi : obj.indices) {
+                if (static_cast<size_t>(vi) >= vc) return false;
+            }
+        }
+        for (f64 v : obj.matrix.m) if (!std::isfinite(v)) return false;
+        for (f64 v : obj.pivot.m) if (!std::isfinite(v)) return false;
+        for (f64 v : obj.light) {
+            if (!std::isfinite(v)) return false;
+        }
+    }
+
+    // Atomic rollback watermarks for merge mode so any mid-import failure leaves live scene untouched (C-31).
+    const size_t mergeMatsBefore   = merge ? scene.materials().size() : 0u;
+    const size_t mergeTexBefore    = merge ? scene.textureAssets().size() : 0u;
+    const size_t mergeMeshesBefore = merge ? outMeshes.size() : 0u;
+    const std::vector<AnimationTrack>   mergeAnimBefore     = merge ? scene.animation().tracks() : std::vector<AnimationTrack>{};
+    const std::vector<PointDeformTrack> mergePointBefore    = merge ? scene.animation().pointTracks() : std::vector<PointDeformTrack>{};
+    const TimelineState                 mergeTimelineBefore = merge ? scene.animation().timeline() : TimelineState{};
+    const std::string                   mergeDocBefore      = merge ? scene.documentation().text() : std::string{};
+    std::vector<EntityId>               mergeCreatedEntities;
+    std::vector<Guid128>                mergeAddedTextureUids;
+    std::vector<Guid128>                mergeAddedMaterialUids;
+    bool                                mergeCommitted = false;
+
+    struct MergeRollbackGuard {
+        bool&                               committed;
+        bool                                active;
+        SceneStore&                         scene;
+        std::vector<CanonicalMesh>&         meshes;
+        size_t                              meshesBefore;
+        const std::vector<EntityId>&        createdEntities;
+        const std::vector<Guid128>&         addedMatUids;
+        const std::vector<Guid128>&         addedTexUids;
+        const std::vector<AnimationTrack>&  animBefore;
+        const std::vector<PointDeformTrack>& pointBefore;
+        const TimelineState&                timelineBefore;
+        const std::string&                  docBefore;
+        ~MergeRollbackGuard() {
+            if (!active || committed) return;
+            for (auto it = createdEntities.rbegin(); it != createdEntities.rend(); ++it) {
+                if (scene.isAlive(*it)) scene.destroyEntity(*it);
+            }
+            if (meshes.size() > meshesBefore) meshes.resize(meshesBefore);
+            for (auto it = addedMatUids.rbegin(); it != addedMatUids.rend(); ++it) {
+                const u32 mid = scene.findMaterialByGuid(*it);
+                if (mid < scene.materials().size()) scene.eraseMaterialAtAndRemap(mid, &meshes);
+            }
+            for (auto it = addedTexUids.rbegin(); it != addedTexUids.rend(); ++it) {
+                scene.removeTextureAssetByGuid(*it);
+            }
+            scene.animation().tracksMut()      = animBefore;
+            scene.animation().pointTracksMut() = pointBefore;
+            scene.animation().timeline()       = timelineBefore;
+            if (scene.documentation().text() != docBefore) scene.documentation().setText(docBefore, false);
+        }
+    } mergeRollback{mergeCommitted, merge, scene, outMeshes, mergeMeshesBefore, mergeCreatedEntities,
+                    mergeAddedMaterialUids, mergeAddedTextureUids, mergeAnimBefore, mergePointBefore,
+                    mergeTimelineBefore, mergeDocBefore};
+
     if (!merge) {
         scene.clear();
         outMeshes.clear();
@@ -1437,7 +1501,22 @@ bool importHashToSceneImpl(const HashDocument& doc,
         rec.uid          = a.uid;
         rec.path         = a.path;
         rec.encodedBytes = a.imageBytes;
+        if (merge && rec.uid.isValid()) {
+            const u32 existingIdx = scene.findTextureAssetByGuid(rec.uid);
+            if (existingIdx < scene.textureAssets().size()) {
+                const auto& ex = scene.textureAssets()[existingIdx];
+                if (ex.path == rec.path && ex.encodedBytes == rec.encodedBytes) {
+                    assetIdByGuid[a.uid] = existingIdx;
+                    continue;
+                }
+                rec.uid = scene.allocateFreshGuid();
+            }
+        }
+        const size_t beforeTex = scene.textureAssets().size();
         const u32 aid = scene.addTextureAsset(std::move(rec));
+        if (merge && scene.textureAssets().size() > beforeTex) {
+            mergeAddedTextureUids.push_back(scene.textureAssets()[aid].uid);
+        }
         assetIdByGuid[a.uid] = aid;
         ++outResult.importedAssets;
     }
@@ -1452,15 +1531,28 @@ bool importHashToSceneImpl(const HashDocument& doc,
         const size_t mapCount = std::min<size_t>(hm.maps.size(), kMapSlotCount);
         for (size_t s = 0; s < mapCount; ++s) {
             if (hm.maps[s].isValid() && hm.maps[s] != K::zero) {
-                mr.mapGuids[s] = hm.maps[s];
                 auto ait = assetIdByGuid.find(hm.maps[s]);
-                if (ait != assetIdByGuid.end()) mr.mapAssets[s] = ait->second;
+                if (ait != assetIdByGuid.end() && ait->second < scene.textureAssets().size()) {
+                    mr.mapAssets[s] = ait->second;
+                    mr.mapGuids[s]  = scene.textureAssets()[ait->second].uid;
+                } else {
+                    mr.mapGuids[s] = hm.maps[s];
+                }
             }
         }
+        if (merge && mr.uid.isValid() && scene.findMaterialByGuid(mr.uid) != kInvalidU32) {
+            mr.uid = scene.allocateFreshGuid();
+        }
+        const size_t beforeMat = scene.materials().size();
         const u32 mid = scene.addMaterial(std::move(mr));
+        if (merge && scene.materials().size() > beforeMat) {
+            mergeAddedMaterialUids.push_back(scene.materials()[mid].uid);
+        }
         matIdByGuid[hm.uid] = mid;
         ++outResult.importedMaterials;
     }
+    (void)mergeMatsBefore;
+    (void)mergeTexBefore;
 
     // Identify children so spline_patch generators can consume their child spline cages
     std::unordered_map<Guid128, std::vector<const HashObject*>, Guid128Hash> childrenByParent;
@@ -3022,13 +3114,10 @@ bool importHashToSceneImpl(const HashDocument& doc,
             }
         }
         if (!desc.parent.isValid()) outResult.rootEntities.push_back(eid);
+        if (merge) mergeCreatedEntities.push_back(eid);
         if (merge && recordUndo) mergeHist.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(eid)});
         ++outResult.importedEntities;
         if (meshIdx == kInvalidU32) ++outResult.skippedEmptyNodes;
-    }
-
-    if (merge && recordUndo && !mergeHist.ops.empty()) {
-        scene.commitHistory(std::move(mergeHist));
     }
 
     scene.evaluateHierarchy(jobs);
@@ -3090,6 +3179,7 @@ bool importHashToSceneImpl(const HashDocument& doc,
     }
 
     // On HASH Merge, append incoming documentation with remapped "Object: <32-hex>" GUIDs (index.html:17780)
+    // and import incoming PLA pointTracks with remapped target GUIDs (C20-03b).
     if (merge && doc.globalParameters.has_value() && doc.globalParameters->kind == FrameValue::Kind::Object) {
         if (const FrameValue* docVal = doc.globalParameters->findKey("documentation");
             docVal && docVal->kind == FrameValue::Kind::String && !SceneDocStore::isWhitespaceOnly(docVal->strVal)) {
@@ -3101,6 +3191,43 @@ bool importHashToSceneImpl(const HashDocument& doc,
                 }
             }
             scene.documentation().mergeDocumentation(docVal->strVal, hexGuidRemap);
+        }
+        if (const FrameValue* ptArr = doc.globalParameters->findKey("pointTracks");
+            ptArr && ptArr->kind == FrameValue::Kind::Array) {
+            for (const auto& pv : ptArr->arrayVal) {
+                if (pv.kind != FrameValue::Kind::Object) continue;
+                const FrameValue* gVal = pv.findKey("target");
+                const FrameValue* kArr = pv.findKey("keys");
+                if (!gVal || gVal->kind != FrameValue::Kind::String || !kArr || kArr->kind != FrameValue::Kind::Array) continue;
+                auto tg = Guid128::fromHex(gVal->strVal);
+                if (!tg) continue;
+                Guid128 resolvedTarget = *tg;
+                if (auto eit = entityByGuid.find(*tg); eit != entityByGuid.end() && scene.isAlive(eit->second)) {
+                    resolvedTarget = scene.guids()[scene.toDense(eit->second)];
+                }
+                PointDeformTrack pt{};
+                pt.targetGuid = resolvedTarget;
+                if (const FrameValue* sv = pv.findKey("isSpline"); sv && sv->kind == FrameValue::Kind::Bool) pt.isSpline = sv->boolVal;
+                for (const auto& kv : kArr->arrayVal) {
+                    if (kv.kind != FrameValue::Kind::Object) continue;
+                    PointDeformKey pk{};
+                    if (const FrameValue* v = kv.findKey("frame")) pk.frame = v->asNumber(0.0);
+                    if (const FrameValue* v = kv.findKey("interp")) pk.interp = static_cast<InterpMode>(std::clamp<i64>(std::llround(v->asNumber(1.0)), 0ll, 2ll));
+                    if (const FrameValue* pArr2 = kv.findKey("positions"); pArr2 && pArr2->kind == FrameValue::Kind::Array) {
+                        const size_t n3 = pArr2->arrayVal.size() / 3;
+                        pk.positions.resize(n3);
+                        for (size_t i = 0; i < n3; ++i) {
+                            pk.positions[i] = {
+                                static_cast<f32>(pArr2->arrayVal[i * 3 + 0].asNumber(0.0) * mmToSceneScale),
+                                static_cast<f32>(pArr2->arrayVal[i * 3 + 1].asNumber(0.0) * mmToSceneScale),
+                                static_cast<f32>(pArr2->arrayVal[i * 3 + 2].asNumber(0.0) * mmToSceneScale),
+                            };
+                        }
+                    }
+                    if (!pk.positions.empty()) pt.keys.push_back(std::move(pk));
+                }
+                if (!pt.keys.empty()) scene.animation().pointTracksMut().push_back(std::move(pt));
+            }
         }
     }
 
@@ -3356,6 +3483,82 @@ bool importHashToSceneImpl(const HashDocument& doc,
         scene.animation().evaluatePointDeforms(scene, outMeshes, scene.animation().timeline().currentFrame);
         scene.evaluateHierarchy(jobs);
     }
+
+    // Commit ONE complete Undo entry covering merged textures, materials, entities, animations, PLA & docs (C-31).
+    if (merge && recordUndo) {
+        std::vector<HistoryOp> prefixOps;
+        std::vector<TextureAssetRecord> addedTexRecords;
+        addedTexRecords.reserve(mergeAddedTextureUids.size());
+        for (const Guid128& tu : mergeAddedTextureUids) {
+            const u32 ti = scene.findTextureAssetByGuid(tu);
+            if (ti < scene.textureAssets().size()) addedTexRecords.push_back(scene.textureAssets()[ti]);
+        }
+        const auto mergeAnimAfter     = scene.animation().tracks();
+        const auto mergePointAfter    = scene.animation().pointTracks();
+        const auto mergeTimelineAfter = scene.animation().timeline();
+        const std::string mergeDocAfter = scene.documentation().text();
+        const bool animChanged = (mergeAnimAfter.size() != mergeAnimBefore.size()) ||
+                                 (mergePointAfter.size() != mergePointBefore.size()) ||
+                                 (mergeTimelineAfter.startFrame != mergeTimelineBefore.startFrame) ||
+                                 (mergeTimelineAfter.endFrame != mergeTimelineBefore.endFrame) ||
+                                 (mergeTimelineAfter.currentFrame != mergeTimelineBefore.currentFrame);
+        const bool docChanged  = (mergeDocAfter != mergeDocBefore);
+        if (!addedTexRecords.empty() || animChanged || docChanged) {
+            HistoryCustomOp auxOp{};
+            u64 approx = 256u + mergeDocBefore.size() + mergeDocAfter.size();
+            for (const auto& tr : addedTexRecords) approx += sizeof(TextureAssetRecord) + tr.path.size() + tr.encodedBytes.size();
+            approx += (mergeAnimBefore.size() + mergeAnimAfter.size()) * 256u;
+            approx += (mergePointBefore.size() + mergePointAfter.size()) * 512u;
+            auxOp.approxBytes = approx;
+            std::vector<Guid128> texUids = mergeAddedTextureUids;
+            auxOp.sceneUndoFn = [texUids = std::move(texUids), animChanged, mergeAnimBefore, mergePointBefore,
+                                 mergeTimelineBefore, docChanged, mergeDocBefore](SceneStore& self) {
+                for (auto it = texUids.rbegin(); it != texUids.rend(); ++it) {
+                    self.removeTextureAssetByGuid(*it);
+                }
+                if (animChanged) {
+                    self.animation().tracksMut()      = mergeAnimBefore;
+                    self.animation().pointTracksMut() = mergePointBefore;
+                    self.animation().timeline()       = mergeTimelineBefore;
+                }
+                if (docChanged) {
+                    self.documentation().setText(mergeDocBefore, false);
+                }
+            };
+            auxOp.sceneRedoFn = [addedTexRecords = std::move(addedTexRecords), animChanged, mergeAnimAfter,
+                                 mergePointAfter, mergeTimelineAfter, docChanged, mergeDocAfter](SceneStore& self) {
+                for (const auto& rec : addedTexRecords) {
+                    if (self.findTextureAssetByGuid(rec.uid) == kInvalidU32) {
+                        self.addTextureAsset(rec);
+                    }
+                }
+                if (animChanged) {
+                    self.animation().tracksMut()      = mergeAnimAfter;
+                    self.animation().pointTracksMut() = mergePointAfter;
+                    self.animation().timeline()       = mergeTimelineAfter;
+                }
+                if (docChanged) {
+                    self.documentation().setText(mergeDocAfter, false);
+                }
+            };
+            prefixOps.push_back(std::move(auxOp));
+        }
+        for (const Guid128& mu : mergeAddedMaterialUids) {
+            const u32 mi = scene.findMaterialByGuid(mu);
+            if (mi < scene.materials().size()) {
+                prefixOps.push_back(HistoryMaterialOp{mi, true, MaterialRecord{}, scene.materials()[mi]});
+            }
+        }
+        if (!prefixOps.empty()) {
+            mergeHist.ops.insert(mergeHist.ops.begin(),
+                                 std::make_move_iterator(prefixOps.begin()),
+                                 std::make_move_iterator(prefixOps.end()));
+        }
+        if (!mergeHist.ops.empty()) {
+            scene.commitHistory(std::move(mergeHist));
+        }
+    }
+    mergeCommitted = true;
 
     if (!merge && doc.camera.size() >= 6) {
         if (doc.camera.size() == 27u) {
