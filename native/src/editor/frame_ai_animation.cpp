@@ -860,6 +860,19 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
             if (!id.isValid() || !scene.isAlive(id) || !meshes) return {false, "Mesh not available"};
             const u32 origMi = scene.meshIndices()[scene.toDense(id)];
             if (origMi >= meshes->size()) return {false, "Entity has no polygon mesh"};
+            const bool hasRemove = (CommandBus::getArg<bool>(args, "remove") && *CommandBus::getArg<bool>(args, "remove"));
+            const auto* triStr = CommandBus::getArg<std::string>(args, "triangles");
+            const bool hasTriangles = (triStr && !triStr->empty());
+            const bool hasCells = args.contains("cells");
+            if (hasRemove && (hasTriangles || hasCells)) {
+                return {false, "remove cannot be combined with cells or triangles", {}, "INVALID_ARGUMENT"};
+            }
+            if (hasCells) {
+                if (scene.kinds()[scene.toDense(id)] != EntityKind::SplinePatch) {
+                    return {false, "uv.set cells is only supported on spline_patch; polygon mesh requires triangles", {}, "INVALID_ARGUMENT"};
+                }
+                return {false, "uv.set cells is not supported on native spline_patch without cell UV payload", {}, "UNSUPPORTED"};
+            }
             CanonicalMesh before = (*meshes)[origMi];
             auto publishUvMesh = [&](CanonicalMesh&& next, const std::string& label, std::optional<MorphTag> beforeMorph = std::nullopt) {
                 u32 targetMi = origMi;
@@ -872,7 +885,7 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
                 scene.setMeshIndex(id, targetMi, (*meshes)[targetMi].sphere);
                 commitMeshUndo(id, targetMi, std::move(before), label, std::nullopt, std::nullopt, std::nullopt, true, origMi, std::move(beforeMorph));
             };
-            if (const auto* rem = CommandBus::getArg<bool>(args, "remove"); rem && *rem) {
+            if (hasRemove) {
                 if (!before.hasAuthoredUv && before.uvs.empty()) {
                     return {true, "{\"hasUV\":false}", id};
                 }
@@ -882,7 +895,7 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
                 publishUvMesh(std::move(next), "Remove UVs");
                 return {true, "{\"hasUV\":false}", id};
             }
-            if (const auto* triStr = CommandBus::getArg<std::string>(args, "triangles"); triStr && !triStr->empty()) {
+            if (hasTriangles) {
                 const auto nums = parseFlatNumbers(*triStr);
                 const size_t tc = before.indices.size() / 3u;
                 if (nums.size() != tc * 6u) {
@@ -950,55 +963,234 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
           {"rotate", ArgType::Double, false}, {"pivot", ArgType::Any, false}, {"flipU", ArgType::Bool, false},
           {"flipV", ArgType::Bool, false}, {"normalize", ArgType::Bool, false}, {"padding", ArgType::Double, false},
           {"cells", ArgType::Any, false}, {"faces", ArgType::Any, false}}},
-        [&scene, meshes, commitMeshUndo, readDouble](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, commitMeshUndo, readDouble, remapPolygonMorphForUvMesh](const CommandArgs& args) -> CommandResult {
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id) || !meshes) return {false, "Mesh not available"};
             const u32 origMi = scene.meshIndices()[scene.toDense(id)];
             if (origMi >= meshes->size()) return {false, "Entity has no polygon mesh"};
             CanonicalMesh before = (*meshes)[origMi];
-            uv_tools::UvTransformParams tp{};
+            if (before.uvs.empty() || before.uvs.size() != before.positions.size()) {
+                return {false, "Mesh has no UV coordinates", {}, "INVALID_ARGUMENT"};
+            }
+            const size_t tc = before.indices.size() / 3u;
+            f64 tx = 0.0, ty = 0.0;
             if (const auto* tStr = CommandBus::getArg<std::string>(args, "translate"); tStr && !tStr->empty()) {
                 const auto nums = parseFlatNumbers(*tStr);
-                if (nums.size() != 2u) return {false, "UV translate requires [u, v] finite numbers"};
-                const f32 ox = static_cast<f32>(nums[0]), oy = static_cast<f32>(nums[1]);
-                if (!std::isfinite(ox) || !std::isfinite(oy)) return {false, "UV translate must be finite in Float32 range"};
-                tp.offset = {ox, oy};
+                if (nums.size() != 2u || !std::isfinite(nums[0]) || !std::isfinite(nums[1]) ||
+                    !std::isfinite(static_cast<f32>(nums[0])) || !std::isfinite(static_cast<f32>(nums[1]))) {
+                    return {false, "UV translate requires [u, v] finite numbers in Float32 range", {}, "INVALID_ARGUMENT"};
+                }
+                tx = nums[0]; ty = nums[1];
             }
+            f64 sx = 1.0, sy = 1.0;
             if (const auto* sStr = CommandBus::getArg<std::string>(args, "scale"); sStr && !sStr->empty()) {
                 const auto nums = parseFlatNumbers(*sStr);
                 if (nums.size() == 2u) {
-                    const f32 sx = static_cast<f32>(nums[0]), sy = static_cast<f32>(nums[1]);
-                    if (!std::isfinite(sx) || !std::isfinite(sy)) return {false, "UV scale must be finite in Float32 range"};
-                    tp.scale = {sx, sy};
+                    if (!std::isfinite(nums[0]) || !std::isfinite(nums[1]) ||
+                        !std::isfinite(static_cast<f32>(nums[0])) || !std::isfinite(static_cast<f32>(nums[1]))) {
+                        return {false, "UV scale must be finite in Float32 range", {}, "INVALID_ARGUMENT"};
+                    }
+                    sx = nums[0]; sy = nums[1];
                 } else if (nums.size() == 1u) {
-                    const f32 sx = static_cast<f32>(nums[0]);
-                    if (!std::isfinite(sx)) return {false, "UV scale must be finite in Float32 range"};
-                    tp.scale = {sx, sx};
+                    if (!std::isfinite(nums[0]) || !std::isfinite(static_cast<f32>(nums[0]))) {
+                        return {false, "UV scale must be finite in Float32 range", {}, "INVALID_ARGUMENT"};
+                    }
+                    sx = nums[0]; sy = nums[0];
                 } else {
-                    return {false, "UV scale requires [u, v] or scalar finite number"};
+                    return {false, "UV scale requires [u, v] or scalar finite number", {}, "INVALID_ARGUMENT"};
                 }
             }
-            if (const auto* fu = CommandBus::getArg<bool>(args, "flipU"); fu && *fu) tp.scale.x = -tp.scale.x;
-            if (const auto* fv = CommandBus::getArg<bool>(args, "flipV"); fv && *fv) tp.scale.y = -tp.scale.y;
+            if (const auto* fu = CommandBus::getArg<bool>(args, "flipU"); fu && *fu) sx = -sx;
+            if (const auto* fv = CommandBus::getArg<bool>(args, "flipV"); fv && *fv) sy = -sy;
             const f64 rotD = readDouble(args, "rotate", 0.0);
-            const f32 rotF = static_cast<f32>(rotD);
-            if (!std::isfinite(rotD) || !std::isfinite(rotF)) {
-                return {false, "UV rotate must be finite in Float32 range"};
+            if (!std::isfinite(rotD) || !std::isfinite(static_cast<f32>(rotD))) {
+                return {false, "UV rotate must be finite in Float32 range", {}, "INVALID_ARGUMENT"};
             }
-            tp.rotationDeg = rotF;
+            const f64 rad = rotD * (kPiD / 180.0);
+            const f64 cosR = std::cos(rad), sinR = std::sin(rad);
+            if (!std::isfinite(cosR) || !std::isfinite(sinR)) {
+                return {false, "UV rotate produced non-finite trig value", {}, "INVALID_ARGUMENT"};
+            }
+            bool hasPivot = false;
+            f64 pu = 0.5, pv = 0.5;
+            if (const auto* pStr = CommandBus::getArg<std::string>(args, "pivot"); pStr && !pStr->empty()) {
+                const auto nums = parseFlatNumbers(*pStr);
+                if (nums.size() != 2u || !std::isfinite(nums[0]) || !std::isfinite(nums[1])) {
+                    return {false, "UV pivot requires [u, v] finite numbers", {}, "INVALID_ARGUMENT"};
+                }
+                hasPivot = true;
+                pu = nums[0]; pv = nums[1];
+            }
+            const bool doNormalize = (CommandBus::getArg<bool>(args, "normalize") && *CommandBus::getArg<bool>(args, "normalize"));
+            const f64 pad = args.contains("padding") ? readDouble(args, "padding", 0.01) : 0.01;
+            if (!std::isfinite(pad) || pad < 0.0 || pad > 0.4) {
+                return {false, "UV padding must be finite in [0, 0.4]", {}, "INVALID_ARGUMENT"};
+            }
+
+            std::vector<u32> selectedFaces;
+            if (args.contains("faces") && args.contains("cells")) {
+                return {false, "Specify either faces or cells, not both", {}, "INVALID_ARGUMENT"};
+            }
+            if (const auto* fStr = CommandBus::getArg<std::string>(args, "faces"); fStr && !fStr->empty()) {
+                MiniJson fj{};
+                if (!parseMiniJsonValue(*fStr, fj) || fj.kind != MiniJson::Kind::Array) {
+                    return {false, "faces must be an array of integer face indices", {}, "INVALID_ARGUMENT"};
+                }
+                std::vector<u8> seenF(tc, 0u);
+                selectedFaces.reserve(fj.arr.size());
+                for (const auto& el : fj.arr) {
+                    if (el.kind != MiniJson::Kind::Number || !std::isfinite(el.nVal) || std::floor(el.nVal) != el.nVal) {
+                        return {false, "Invalid face index in faces array", {}, "INVALID_ARGUMENT"};
+                    }
+                    const i64 fi = static_cast<i64>(el.nVal);
+                    if (fi < 0 || static_cast<size_t>(fi) >= tc) {
+                        return {false, "Invalid face index: " + std::to_string(fi), {}, "INVALID_ARGUMENT"};
+                    }
+                    if (!seenF[static_cast<size_t>(fi)]) {
+                        seenF[static_cast<size_t>(fi)] = 1u;
+                        selectedFaces.push_back(static_cast<u32>(fi));
+                    }
+                }
+            } else if (const auto* cStr = CommandBus::getArg<std::string>(args, "cells"); cStr && !cStr->empty()) {
+                if (scene.kinds()[scene.toDense(id)] != EntityKind::SplinePatch || before.triCellIds.size() != tc) {
+                    return {false, "cells is only supported on spline_patch", {}, "INVALID_ARGUMENT"};
+                }
+                MiniJson cj{};
+                if (!parseMiniJsonValue(*cStr, cj) || cj.kind != MiniJson::Kind::Array) {
+                    return {false, "cells must be an array of integer cell indices", {}, "INVALID_ARGUMENT"};
+                }
+                std::unordered_set<u32> wantCells;
+                for (const auto& el : cj.arr) {
+                    if (el.kind != MiniJson::Kind::Number || !std::isfinite(el.nVal) || std::floor(el.nVal) != el.nVal || el.nVal < 0.0) {
+                        return {false, "Invalid cell index in cells array", {}, "INVALID_ARGUMENT"};
+                    }
+                    wantCells.insert(static_cast<u32>(el.nVal));
+                }
+                std::unordered_set<u32> foundCells;
+                for (size_t fi = 0; fi < tc; ++fi) {
+                    if (wantCells.contains(before.triCellIds[fi])) {
+                        foundCells.insert(before.triCellIds[fi]);
+                        selectedFaces.push_back(static_cast<u32>(fi));
+                    }
+                }
+                if (foundCells.size() != wantCells.size()) {
+                    return {false, "Invalid cell index for spline_patch", {}, "INVALID_ARGUMENT"};
+                }
+            } else if (args.contains("cells")) {
+                return {false, "cells is only supported on spline_patch", {}, "INVALID_ARGUMENT"};
+            } else {
+                selectedFaces.reserve(tc);
+                for (size_t fi = 0; fi < tc; ++fi) selectedFaces.push_back(static_cast<u32>(fi));
+            }
+
+            std::vector<std::array<f64, 2>> outCorners;
+            outCorners.reserve(selectedFaces.size() * 3u);
+            f64 minU = std::numeric_limits<f64>::infinity(), minV = std::numeric_limits<f64>::infinity();
+            f64 maxU = -std::numeric_limits<f64>::infinity(), maxV = -std::numeric_limits<f64>::infinity();
+            for (u32 fi : selectedFaces) {
+                for (size_t k = 0; k < 3u; ++k) {
+                    const u32 vi = before.indices[static_cast<size_t>(fi) * 3u + k];
+                    const f64 u = static_cast<f64>(before.uvs[vi].x);
+                    const f64 v = static_cast<f64>(before.uvs[vi].y);
+                    if (!std::isfinite(u) || !std::isfinite(v)) {
+                        return {false, "Mesh contains non-finite UV coordinates", {}, "INVALID_ARGUMENT"};
+                    }
+                    minU = std::min(minU, u); maxU = std::max(maxU, u);
+                    minV = std::min(minV, v); maxV = std::max(maxV, v);
+                    outCorners.push_back({u, v});
+                }
+            }
+            if (!hasPivot && !outCorners.empty()) {
+                pu = 0.5 * (minU + maxU);
+                pv = 0.5 * (minV + maxV);
+            }
+            f64 loU = std::numeric_limits<f64>::infinity(), loV = std::numeric_limits<f64>::infinity();
+            f64 hiU = -std::numeric_limits<f64>::infinity(), hiV = -std::numeric_limits<f64>::infinity();
+            for (auto& c : outCorners) {
+                const f64 dx = (c[0] - pu) * sx;
+                const f64 dy = (c[1] - pv) * sy;
+                c[0] = pu + dx * cosR - dy * sinR + tx;
+                c[1] = pv + dx * sinR + dy * cosR + ty;
+                loU = std::min(loU, c[0]); hiU = std::max(hiU, c[0]);
+                loV = std::min(loV, c[1]); hiV = std::max(hiV, c[1]);
+            }
+            if (doNormalize && !outCorners.empty()) {
+                const f64 span = std::max({1e-6, hiU - loU, hiV - loV});
+                const f64 avail = 1.0 - 2.0 * pad;
+                for (auto& c : outCorners) {
+                    c[0] = pad + (c[0] - loU) / span * avail;
+                    c[1] = pad + (c[1] - loV) / span * avail;
+                }
+            }
+            for (const auto& c : outCorners) {
+                if (!std::isfinite(c[0]) || !std::isfinite(c[1]) ||
+                    !std::isfinite(static_cast<f32>(c[0])) || !std::isfinite(static_cast<f32>(c[1]))) {
+                    return {false, "UV transform produced non-finite coordinates", {}, "INVALID_ARGUMENT"};
+                }
+            }
+
             CanonicalMesh working = before;
-            if (!uv_tools::transformUv(working, tp)) return {false, "UV transform failed"};
-            bool uvChanged = (working.hasAuthoredUv != before.hasAuthoredUv) ||
-                             (working.uvs.size() != before.uvs.size());
-            if (!uvChanged) {
-                for (size_t k = 0; k < before.uvs.size(); ++k) {
-                    if (working.uvs[k].x != before.uvs[k].x || working.uvs[k].y != before.uvs[k].y) {
-                        uvChanged = true;
-                        break;
+            const bool isFullMesh = (selectedFaces.size() == tc);
+            std::vector<u8> isSelFace(tc, isFullMesh ? 1u : 0u);
+            std::vector<u8> usedByUnsel(before.positions.size(), 0u);
+            if (!isFullMesh) {
+                for (u32 fi : selectedFaces) isSelFace[fi] = 1u;
+                for (size_t fi = 0; fi < tc; ++fi) {
+                    if (isSelFace[fi]) continue;
+                    for (size_t k = 0; k < 3u; ++k) {
+                        const u32 vi = before.indices[fi * 3u + k];
+                        if (vi < usedByUnsel.size()) usedByUnsel[vi] = 1u;
                     }
                 }
             }
-            if (uvChanged) {
+            const bool hasNrm = (working.normals.size() == working.positions.size());
+            const bool hasEf  = (working.vertexEdgeFlags.size() == working.positions.size());
+            const bool hasSw  = (working.vertexSoftWeights.size() == working.positions.size());
+            std::unordered_map<u32, u32> splitMap;
+            bool uvChanged = false;
+            for (size_t sIdx = 0; sIdx < selectedFaces.size(); ++sIdx) {
+                const u32 fi = selectedFaces[sIdx];
+                for (size_t k = 0; k < 3u; ++k) {
+                    const size_t ci = static_cast<size_t>(fi) * 3u + k;
+                    const u32 oldVi = before.indices[ci];
+                    const Vec2f nextUv{static_cast<f32>(outCorners[sIdx * 3u + k][0]),
+                                       static_cast<f32>(outCorners[sIdx * 3u + k][1])};
+                    if (nextUv.x != before.uvs[oldVi].x || nextUv.y != before.uvs[oldVi].y) {
+                        uvChanged = true;
+                    }
+                    u32 dstVi = oldVi;
+                    if (!isFullMesh && oldVi < usedByUnsel.size() && usedByUnsel[oldVi]) {
+                        auto it = splitMap.find(oldVi);
+                        if (it == splitMap.end()) {
+                            dstVi = static_cast<u32>(working.positions.size());
+                            working.positions.push_back(before.positions[oldVi]);
+                            if (hasNrm) working.normals.push_back(before.normals[oldVi]);
+                            working.uvs.push_back(before.uvs[oldVi]);
+                            if (hasEf) working.vertexEdgeFlags.push_back(before.vertexEdgeFlags[oldVi]);
+                            if (hasSw) working.vertexSoftWeights.push_back(before.vertexSoftWeights[oldVi]);
+                            splitMap.emplace(oldVi, dstVi);
+                        } else {
+                            dstVi = it->second;
+                        }
+                        working.indices[ci] = dstVi;
+                    }
+                    working.uvs[dstVi] = nextUv;
+                }
+            }
+            if (uvChanged || !before.hasAuthoredUv) {
+                working.hasAuthoredUv = true;
+                std::optional<MorphTag> beforeMorph;
+                if (!splitMap.empty()) {
+                    if (MorphTag* mt = scene.morphTag(id); mt && !mt->isSplineDomain && !mt->restPositions.empty()) {
+                        MorphTag remapped = *mt;
+                        if (!remapPolygonMorphForUvMesh(before, working, remapped)) {
+                            return {false, "uv.transform cannot preserve polygon Morph vertex domain", {}, "UNSUPPORTED"};
+                        }
+                        beforeMorph = *mt;
+                        *mt = std::move(remapped);
+                        scene.markCadDirty();
+                    }
+                }
                 u32 targetMi = origMi;
                 if (isMeshSlotShared(scene, id, origMi)) {
                     targetMi = static_cast<u32>(meshes->size());
@@ -1007,7 +1199,7 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
                     (*meshes)[origMi] = std::move(working);
                 }
                 scene.setMeshIndex(id, targetMi, (*meshes)[targetMi].sphere);
-                commitMeshUndo(id, targetMi, std::move(before), "Transform UVs", std::nullopt, std::nullopt, std::nullopt, true, origMi);
+                commitMeshUndo(id, targetMi, std::move(before), "Transform UVs", std::nullopt, std::nullopt, std::nullopt, true, origMi, std::move(beforeMorph));
             }
             return {true, "Transformed UVs", id};
         });

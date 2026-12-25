@@ -1970,6 +1970,9 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                                   ",\"skins\":" + std::to_string(skinCount) +
                                   ",\"poses\":" + std::to_string(poseCount) + "}", id};
                 }
+                if (!bakedEnt.isValid()) {
+                    return {false, "glTF/GLB contains no skinned or morph pose animation", {}, "INVALID_ARGUMENT"};
+                }
                 auto& destMeshes = ensureMeshVec();
                 if (!id.isValid() || !scene.isAlive(id)) {
                     // Import the baked skinned mesh + MorphTag + tracks directly into scene in 1 Undo
@@ -1994,99 +1997,111 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                                   ",\"poses\":" + std::to_string(importedPoses) +
                                   ",\"domain\":\"polygon\"}", imported};
                 }
-                if (bakedEnt.isValid()) {
-                    const MorphTag& srcTag = *tmpScene.morphTag(bakedEnt);
-                    const Guid128 targetGuid = scene.guids()[scene.toDense(id)];
-                    const std::optional<MorphTag> beforeTag = scene.morphTag(id) ? std::optional<MorphTag>(*scene.morphTag(id)) : std::nullopt;
-                    auto& dstTag = scene.ensureMorphTag(id);
-                    if (const auto* clr = CommandBus::getArg<bool>(args, "clearExisting"); clr && *clr) dstTag.poses.clear();
-                    const EntityId splineSrc = scene.resolveSplineSource(id);
-                    if (splineSrc.isValid()) {
-                        if (const auto* sd = scene.splineData(splineSrc)) {
-                            dstTag.captureSplineRest(sd->cage);
-                            // Nearest-vertex transfer + local rigid polar handle rotation onto spline cage controls
-                            const size_t srcCount = srcTag.restPositions.size();
-                            for (const auto& sp : srcTag.poses) {
-                                SplineCageData posedCage = sd->cage;
-                                std::vector<Vec3d> srcDeltas(srcCount, Vec3d{0.0, 0.0, 0.0});
-                                for (const auto& [di, dd] : sp.deltas) {
-                                    if (di < srcCount) srcDeltas[di] = Vec3d{dd.x, dd.y, dd.z};
-                                }
-                                std::vector<std::array<f64, 4>> vertQuats(posedCage.vertices.size(), {0.0, 0.0, 0.0, 1.0});
-                                for (size_t vi = 0; vi < posedCage.vertices.size(); ++vi) {
-                                    const Vec3d vp = posedCage.vertices[vi].pos;
-                                    // Find up to 8 nearest source rest vertices for position transfer & local rigid fit
-                                    std::vector<std::pair<f64, size_t>> nearest;
-                                    nearest.reserve(srcCount);
-                                    for (size_t rvi = 0; rvi < srcCount; ++rvi) {
-                                        const Vec3d rp{srcTag.restPositions[rvi].x, srcTag.restPositions[rvi].y, srcTag.restPositions[rvi].z};
-                                        nearest.emplace_back(dot(vp - rp, vp - rp), rvi);
-                                    }
-                                    const size_t kNear = std::min<size_t>(nearest.size(), 8u);
-                                    if (kNear > 0u) {
-                                        std::nth_element(nearest.begin(), nearest.begin() + static_cast<std::ptrdiff_t>(kNear - 1u), nearest.end(),
-                                            [](const auto& a, const auto& b) { return a.first < b.first; });
-                                        std::sort(nearest.begin(), nearest.begin() + static_cast<std::ptrdiff_t>(kNear),
-                                            [](const auto& a, const auto& b) { return a.first < b.first; });
-                                        posedCage.vertices[vi].pos = posedCage.vertices[vi].pos + srcDeltas[nearest[0].second];
-                                        if (kNear >= 3u) {
-                                            morph_math::PointMap restPm, posedPm;
-                                            std::vector<std::string> fitIds;
-                                            fitIds.reserve(kNear);
-                                            for (size_t k = 0; k < kNear; ++k) {
-                                                const size_t rvi = nearest[k].second;
-                                                const Vec3d rp{srcTag.restPositions[rvi].x, srcTag.restPositions[rvi].y, srcTag.restPositions[rvi].z};
-                                                const std::string key = "k" + std::to_string(k);
-                                                restPm.set(key, rp);
-                                                posedPm.set(key, rp + srcDeltas[rvi]);
-                                                fitIds.push_back(key);
-                                            }
-                                            vertQuats[vi] = morph_math::fitRigid(restPm, posedPm, fitIds).rotation;
-                                        }
-                                    }
-                                }
-                                for (size_t si = 0; si < posedCage.segments.size(); ++si) {
-                                    auto& seg = posedCage.segments[si];
-                                    if (seg.a < vertQuats.size()) seg.ha = morph_math::rotateByQuat(seg.ha, vertQuats[seg.a]);
-                                    if (seg.b < vertQuats.size()) seg.hb = morph_math::rotateByQuat(seg.hb, vertQuats[seg.b]);
-                                }
-                                for (size_t fi = 0; fi < posedCage.freeHandles.size(); ++fi) {
-                                    auto& fh = posedCage.freeHandles[fi];
-                                    if (fh.vertex < vertQuats.size()) {
-                                        if (dot(fh.in,  fh.in)  > 1e-18) fh.in  = morph_math::rotateByQuat(fh.in,  vertQuats[fh.vertex]);
-                                        if (dot(fh.out, fh.out) > 1e-18) fh.out = morph_math::rotateByQuat(fh.out, vertQuats[fh.vertex]);
-                                    }
-                                }
-                                dstTag.addPoseFromSpline(posedCage, sp.name, MorphInterp::Linear);
+                const MorphTag& srcTag = *tmpScene.morphTag(bakedEnt);
+                const Guid128 targetGuid = scene.guids()[scene.toDense(id)];
+                const EntityId splineSrc = scene.resolveSplineSource(id);
+                const bool clearExisting = (CommandBus::getArg<bool>(args, "clearExisting") && *CommandBus::getArg<bool>(args, "clearExisting"));
+                if (!splineSrc.isValid()) {
+                    const u32 targetMi = scene.meshIndices()[scene.toDense(id)];
+                    if (!meshes || targetMi >= meshes->size()) {
+                        return {false, "Target entity has no polygon mesh", {}, "INVALID_ARGUMENT"};
+                    }
+                    if (srcTag.restPositions.size() != (*meshes)[targetMi].positions.size()) {
+                        return {false, "Skeleton/morph GLB vertex count does not match target polygon mesh", {}, "INVALID_ARGUMENT"};
+                    }
+                }
+                const std::optional<MorphTag> beforeTag = scene.morphTag(id) ? std::optional<MorphTag>(*scene.morphTag(id)) : std::nullopt;
+                auto& dstTag = scene.ensureMorphTag(id);
+                if (clearExisting) dstTag.poses.clear();
+                if (splineSrc.isValid()) {
+                    if (const auto* sd = scene.splineData(splineSrc)) {
+                        dstTag.captureSplineRest(sd->cage);
+                        // Nearest-vertex transfer + local rigid polar handle rotation onto spline cage controls
+                        const size_t srcCount = srcTag.restPositions.size();
+                        for (const auto& sp : srcTag.poses) {
+                            SplineCageData posedCage = sd->cage;
+                            std::vector<Vec3d> srcDeltas(srcCount, Vec3d{0.0, 0.0, 0.0});
+                            for (const auto& [di, dd] : sp.deltas) {
+                                if (di < srcCount) srcDeltas[di] = Vec3d{dd.x, dd.y, dd.z};
                             }
-                            dstTag.mode = MorphMode::Solve;
+                            std::vector<std::array<f64, 4>> vertQuats(posedCage.vertices.size(), {0.0, 0.0, 0.0, 1.0});
+                            for (size_t vi = 0; vi < posedCage.vertices.size(); ++vi) {
+                                const Vec3d vp = posedCage.vertices[vi].pos;
+                                // Find up to 8 nearest source rest vertices for position transfer & local rigid fit
+                                std::vector<std::pair<f64, size_t>> nearest;
+                                nearest.reserve(srcCount);
+                                for (size_t rvi = 0; rvi < srcCount; ++rvi) {
+                                    const Vec3d rp{srcTag.restPositions[rvi].x, srcTag.restPositions[rvi].y, srcTag.restPositions[rvi].z};
+                                    nearest.emplace_back(dot(vp - rp, vp - rp), rvi);
+                                }
+                                const size_t kNear = std::min<size_t>(nearest.size(), 8u);
+                                if (kNear > 0u) {
+                                    std::nth_element(nearest.begin(), nearest.begin() + static_cast<std::ptrdiff_t>(kNear - 1u), nearest.end(),
+                                        [](const auto& a, const auto& b) { return a.first < b.first; });
+                                    std::sort(nearest.begin(), nearest.begin() + static_cast<std::ptrdiff_t>(kNear),
+                                        [](const auto& a, const auto& b) { return a.first < b.first; });
+                                    posedCage.vertices[vi].pos = posedCage.vertices[vi].pos + srcDeltas[nearest[0].second];
+                                    if (kNear >= 3u) {
+                                        morph_math::PointMap restPm, posedPm;
+                                        std::vector<std::string> fitIds;
+                                        fitIds.reserve(kNear);
+                                        for (size_t k = 0; k < kNear; ++k) {
+                                            const size_t rvi = nearest[k].second;
+                                            const Vec3d rp{srcTag.restPositions[rvi].x, srcTag.restPositions[rvi].y, srcTag.restPositions[rvi].z};
+                                            const std::string key = "k" + std::to_string(k);
+                                            restPm.set(key, rp);
+                                            posedPm.set(key, rp + srcDeltas[rvi]);
+                                            fitIds.push_back(key);
+                                        }
+                                        vertQuats[vi] = morph_math::fitRigid(restPm, posedPm, fitIds).rotation;
+                                    }
+                                }
+                            }
+                            for (size_t si = 0; si < posedCage.segments.size(); ++si) {
+                                auto& seg = posedCage.segments[si];
+                                if (seg.a < vertQuats.size()) seg.ha = morph_math::rotateByQuat(seg.ha, vertQuats[seg.a]);
+                                if (seg.b < vertQuats.size()) seg.hb = morph_math::rotateByQuat(seg.hb, vertQuats[seg.b]);
+                            }
+                            for (size_t fi = 0; fi < posedCage.freeHandles.size(); ++fi) {
+                                auto& fh = posedCage.freeHandles[fi];
+                                if (fh.vertex < vertQuats.size()) {
+                                    if (dot(fh.in,  fh.in)  > 1e-18) fh.in  = morph_math::rotateByQuat(fh.in,  vertQuats[fh.vertex]);
+                                    if (dot(fh.out, fh.out) > 1e-18) fh.out = morph_math::rotateByQuat(fh.out, vertQuats[fh.vertex]);
+                                }
+                            }
+                            dstTag.addPoseFromSpline(posedCage, sp.name, MorphInterp::Linear);
                         }
-                    } else {
-                        dstTag = srcTag;
                         dstTag.mode = MorphMode::Solve;
                     }
-                    const MorphTag afterTag = dstTag;
-                    HistoryCustomOp op{};
-                    op.approxBytes = 1024u;
-                    op.sceneUndoFn = [targetGuid, beforeTag](SceneStore& self) {
-                        if (EntityId e = self.findByGuid(targetGuid); e.isValid()) {
-                            if (beforeTag) self.ensureMorphTag(e) = *beforeTag;
-                            else self.removeMorphTag(e);
-                            self.markCadDirty();
-                        }
-                    };
-                    op.sceneRedoFn = [targetGuid, afterTag](SceneStore& self) {
-                        if (EntityId e = self.findByGuid(targetGuid); e.isValid()) {
-                            self.ensureMorphTag(e) = afterTag;
-                            self.markCadDirty();
-                        }
-                    };
-                    scene.commitHistory(HistoryEntry{"Import Skeleton Morph", {std::move(op)}});
-                    scene.markCadDirty();
-                    return {true, "{\"poseCount\":" + std::to_string(dstTag.poses.size()) +
-                                  ",\"poses\":" + std::to_string(dstTag.poses.size()) +
-                                  ",\"domain\":" + jsonEscapeStr(dstTag.isSplineDomain ? "spline" : "polygon") + "}", id};
+                } else {
+                    const u32 targetMi = scene.meshIndices()[scene.toDense(id)];
+                    if (dstTag.isSplineDomain || dstTag.restPositions.size() != (*meshes)[targetMi].positions.size()) {
+                        dstTag.capturePolygonRest((*meshes)[targetMi]);
+                    }
+                    for (const auto& sp : srcTag.poses) dstTag.poses.push_back(sp);
+                    dstTag.mode = MorphMode::Solve;
                 }
+                const MorphTag afterTag = dstTag;
+                HistoryCustomOp op{};
+                op.approxBytes = 1024u;
+                op.sceneUndoFn = [targetGuid, beforeTag](SceneStore& self) {
+                    if (EntityId e = self.findByGuid(targetGuid); e.isValid()) {
+                        if (beforeTag) self.ensureMorphTag(e) = *beforeTag;
+                        else self.removeMorphTag(e);
+                        self.markCadDirty();
+                    }
+                };
+                op.sceneRedoFn = [targetGuid, afterTag](SceneStore& self) {
+                    if (EntityId e = self.findByGuid(targetGuid); e.isValid()) {
+                        self.ensureMorphTag(e) = afterTag;
+                        self.markCadDirty();
+                    }
+                };
+                scene.commitHistory(HistoryEntry{"Import Skeleton Morph", {std::move(op)}});
+                scene.markCadDirty();
+                return {true, "{\"poseCount\":" + std::to_string(dstTag.poses.size()) +
+                              ",\"poses\":" + std::to_string(dstTag.poses.size()) +
+                              ",\"domain\":" + jsonEscapeStr(dstTag.isSplineDomain ? "spline" : "polygon") + "}", id};
             }
             if (inspectOnly) {
                 const size_t poses = (id.isValid() && scene.isAlive(id) && scene.morphTag(id)) ? scene.morphTag(id)->poses.size() : 0u;

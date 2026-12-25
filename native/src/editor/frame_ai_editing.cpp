@@ -514,9 +514,274 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
     bus.registerCommand(
         {"selection.rectangle", "Select entities within a viewport rectangle [x0, y0, x1, y1]",
          {{"rect", ArgType::Any, true}, {"operation", ArgType::String, false}}},
-        [&scene](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, state, resolveEditableSpline](const CommandArgs& args) -> CommandResult {
             const auto* rs = CommandBus::getArg<std::string>(args, "rect");
-            if (!rs || parseFlatNumbers(*rs).size() < 4u) return {false, "rect must be [x0,y0,x1,y1]"};
+            if (!rs) return {false, "rect must be [x0,y0,x1,y1]", {}, "INVALID_ARGUMENT"};
+            const auto nums = parseFlatNumbers(*rs);
+            if (nums.size() != 4u) return {false, "rect must be [x0,y0,x1,y1]", {}, "INVALID_ARGUMENT"};
+            for (f64 v : nums) {
+                if (!std::isfinite(v)) return {false, "rect coordinates must be finite", {}, "INVALID_ARGUMENT"};
+            }
+            std::string opStr = "replace";
+            if (const auto* o = CommandBus::getArg<std::string>(args, "operation"); o && !o->empty()) {
+                opStr = toLowerCopy(*o);
+            }
+            if (opStr != "replace" && opStr != "add" && opStr != "toggle") {
+                return {false, "operation must be replace, add, or toggle", {}, "INVALID_ARGUMENT"};
+            }
+            const f64 rx0 = std::min(nums[0], nums[2]);
+            const f64 rx1 = std::max(nums[0], nums[2]);
+            const f64 ry0 = std::min(nums[1], nums[3]);
+            const f64 ry1 = std::max(nums[1], nums[3]);
+            const f64 cx = 0.5 * (rx0 + rx1);
+            const f64 cy = 0.5 * (ry0 + ry1);
+
+            auto ptInRect = [&](Vec2f p) -> bool {
+                return std::isfinite(p.x) && std::isfinite(p.y) &&
+                       p.x >= rx0 && p.x <= rx1 && p.y >= ry0 && p.y <= ry1;
+            };
+            auto segHitsRect = [&](Vec2f a, Vec2f b) -> bool {
+                if (!std::isfinite(a.x) || !std::isfinite(a.y) || !std::isfinite(b.x) || !std::isfinite(b.y)) return false;
+                f64 t0 = 0.0, t1 = 1.0;
+                const f64 dx = static_cast<f64>(b.x) - a.x;
+                const f64 dy = static_cast<f64>(b.y) - a.y;
+                auto clip = [&](f64 p, f64 q) -> bool {
+                    if (std::abs(p) < 1e-12) return q >= 0.0;
+                    const f64 r = q / p;
+                    if (p < 0.0) { if (r > t1) return false; if (r > t0) t0 = r; }
+                    else         { if (r < t0) return false; if (r < t1) t1 = r; }
+                    return true;
+                };
+                return clip(-dx, a.x - rx0) && clip(dx, rx1 - a.x) &&
+                       clip(-dy, a.y - ry0) && clip(dy, ry1 - a.y);
+            };
+            auto triHitsRect = [&](Vec2f a, Vec2f b, Vec2f c) -> bool {
+                if (!std::isfinite(a.x) || !std::isfinite(a.y) ||
+                    !std::isfinite(b.x) || !std::isfinite(b.y) ||
+                    !std::isfinite(c.x) || !std::isfinite(c.y)) return false;
+                if ((a.x < rx0 && b.x < rx0 && c.x < rx0) || (a.x > rx1 && b.x > rx1 && c.x > rx1) ||
+                    (a.y < ry0 && b.y < ry0 && c.y < ry0) || (a.y > ry1 && b.y > ry1 && c.y > ry1)) {
+                    return false;
+                }
+                if (ptInRect(a) || ptInRect(b) || ptInRect(c)) return true;
+                if (segHitsRect(a, b) || segHitsRect(b, c) || segHitsRect(c, a)) return true;
+                const f64 d1 = (cx - b.x) * (a.y - b.y) - (a.x - b.x) * (cy - b.y);
+                const f64 d2 = (cx - c.x) * (b.y - c.y) - (b.x - c.x) * (cy - c.y);
+                const f64 d3 = (cx - a.x) * (c.y - a.y) - (c.x - a.x) * (cy - a.y);
+                const bool hasNeg = (d1 < 0.0) || (d2 < 0.0) || (d3 < 0.0);
+                const bool hasPos = (d1 > 0.0) || (d2 > 0.0) || (d3 > 0.0);
+                return !(hasNeg && hasPos) && (hasNeg || hasPos);
+            };
+
+            JobSystem jobs(1);
+            scene.evaluateHierarchy(jobs);
+
+            ViewportCamera cam = state->activeViewCam;
+            u32 vw = state->activeViewW, vh = state->activeViewH;
+            if (state->viewport.getActive) state->viewport.getActive(cam, vw, vh);
+            vw = std::max(vw, 1u);
+            vh = std::max(vh, 1u);
+            cam.updateMatrices(static_cast<f32>(vw) / static_cast<f32>(vh), {});
+
+            const std::string liveMode = getLiveSelectionMode(state);
+            if (liveMode != "object") {
+                const EntityId target = scene.selectedEntity();
+                std::vector<std::string> hits;
+                if (target.isValid() && scene.isAlive(target) && scene.isSlotVisibleEffective(scene.toDense(target))) {
+                    const u32 tSl = scene.toDense(target);
+                    const EntityKind tk = scene.kinds()[tSl];
+                    const auto [splineEid, sd] = resolveEditableSpline(target);
+                    if (sd != nullptr && (tk == EntityKind::Spline || tk == EntityKind::SplinePatch)) {
+                        const Mat4d& wm = scene.worldTransforms()[scene.toDense(splineEid)];
+                        const auto& cage = sd->cage;
+                        if (liveMode == "vertex") {
+                            for (u32 vi = 0; vi < static_cast<u32>(cage.vertices.size()); ++vi) {
+                                Vec2f sp{};
+                                if (cam.projectWorldToScreen(wm.transformPoint(cage.vertices[vi].pos), vw, vh, sp) && ptInRect(sp)) {
+                                    hits.push_back(cage.vertices[vi].id.empty() ? ("v" + std::to_string(vi)) : cage.vertices[vi].id);
+                                }
+                            }
+                        } else if (liveMode == "edge") {
+                            for (u32 si = 0; si < static_cast<u32>(cage.segments.size()); ++si) {
+                                const auto& sg = cage.segments[si];
+                                if (sg.a >= cage.vertices.size() || sg.b >= cage.vertices.size()) continue;
+                                Vec2f prevSp{};
+                                bool hasPrev = false, hitSeg = false;
+                                for (int st = 0; st <= 16; ++st) {
+                                    const Vec3d lp = spline_edit::evalCubic(cage.vertices[sg.a].pos, sg.ha, sg.hb, cage.vertices[sg.b].pos, static_cast<f64>(st) / 16.0);
+                                    Vec2f sp{};
+                                    const bool vis = cam.projectWorldToScreen(wm.transformPoint(lp), vw, vh, sp);
+                                    if (vis && hasPrev && segHitsRect(prevSp, sp)) { hitSeg = true; break; }
+                                    prevSp = sp;
+                                    hasPrev = vis;
+                                }
+                                if (hitSeg) hits.push_back(sg.id.empty() ? ("e" + std::to_string(si)) : sg.id);
+                            }
+                        }
+                    } else if (tk == EntityKind::Mesh && meshes) {
+                        const u32 mi = scene.meshIndices()[tSl];
+                        if (mi < meshes->size()) {
+                            const CanonicalMesh& cm = (*meshes)[mi];
+                            const Mat4d& wm = scene.worldTransforms()[tSl];
+                            const auto topo = mesh_edit::LogicalMeshTopology::build(cm);
+                            if (liveMode == "vertex") {
+                                for (u32 lv = 0; lv < topo.logicalVertexCount(); ++lv) {
+                                    const Vec3f& lp = topo.logicalPositions[lv];
+                                    Vec2f sp{};
+                                    if (cam.projectWorldToScreen(wm.transformPoint({lp.x, lp.y, lp.z}), vw, vh, sp) && ptInRect(sp)) {
+                                        hits.push_back(std::to_string(lv));
+                                    }
+                                }
+                            } else if (liveMode == "edge") {
+                                for (const auto& ek : topo.uniqueEdges) {
+                                    const Vec3f& pa = topo.logicalPositions[ek.a];
+                                    const Vec3f& pb = topo.logicalPositions[ek.b];
+                                    Vec2f sa{}, sb{};
+                                    if (cam.projectWorldToScreen(wm.transformPoint({pa.x, pa.y, pa.z}), vw, vh, sa) &&
+                                        cam.projectWorldToScreen(wm.transformPoint({pb.x, pb.y, pb.z}), vw, vh, sb) &&
+                                        segHitsRect(sa, sb)) {
+                                        hits.push_back(std::to_string(ek.a) + ":" + std::to_string(ek.b));
+                                    }
+                                }
+                            } else {
+                                const size_t tc = cm.indices.size() / 3u;
+                                for (size_t fi = 0; fi < tc; ++fi) {
+                                    const Vec3f& p0 = cm.positions[cm.indices[fi * 3u + 0u]];
+                                    const Vec3f& p1 = cm.positions[cm.indices[fi * 3u + 1u]];
+                                    const Vec3f& p2 = cm.positions[cm.indices[fi * 3u + 2u]];
+                                    Vec2f s0{}, s1{}, s2{};
+                                    if (cam.projectWorldToScreen(wm.transformPoint({p0.x, p0.y, p0.z}), vw, vh, s0) &&
+                                        cam.projectWorldToScreen(wm.transformPoint({p1.x, p1.y, p1.z}), vw, vh, s1) &&
+                                        cam.projectWorldToScreen(wm.transformPoint({p2.x, p2.y, p2.z}), vw, vh, s2) &&
+                                        triHitsRect(s0, s1, s2)) {
+                                        hits.push_back(std::to_string(fi));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (opStr == "replace") state->selectedComponents = std::move(hits);
+                else if (opStr == "add") {
+                    for (const auto& h : hits) {
+                        if (std::find(state->selectedComponents.begin(), state->selectedComponents.end(), h) == state->selectedComponents.end()) {
+                            state->selectedComponents.push_back(h);
+                        }
+                    }
+                } else {
+                    for (const auto& h : hits) {
+                        auto it = std::find(state->selectedComponents.begin(), state->selectedComponents.end(), h);
+                        if (it != state->selectedComponents.end()) state->selectedComponents.erase(it);
+                        else state->selectedComponents.push_back(h);
+                    }
+                }
+                state->selectionScope = "components";
+                return {true, "{\"selected\":" + std::to_string(state->selectedComponents.size()) + "}"};
+            }
+
+            std::vector<EntityId> hitIds;
+            std::unordered_set<u32> seenHits;
+            auto recordHit = [&](EntityId eid) {
+                if (eid.isValid() && scene.isAlive(eid) && seenHits.insert(eid.raw).second) {
+                    hitIds.push_back(eid);
+                }
+            };
+
+            if (meshes && !meshes->empty()) {
+                std::vector<EvaluatedOccurrence> occs;
+                scene.collectEvaluatedOccurrences(occs, false);
+                for (const auto& occ : occs) {
+                    if (!occ.ownerId.isValid() || !scene.isAlive(occ.ownerId) || seenHits.contains(occ.ownerId.raw)) continue;
+                    if (!scene.isSlotVisibleEffective(scene.toDense(occ.ownerId))) continue;
+                    if (occ.meshIndex >= meshes->size()) continue;
+                    const CanonicalMesh& cm = (*meshes)[occ.meshIndex];
+                    if (cm.positions.empty()) continue;
+                    std::vector<Vec2f> proj(cm.positions.size());
+                    std::vector<u8> projOk(cm.positions.size(), 0u);
+                    bool hit = false;
+                    for (size_t vi = 0; vi < cm.positions.size(); ++vi) {
+                        const Vec3f& p = cm.positions[vi];
+                        if (cam.projectWorldToScreen(occ.world.transformPoint({p.x, p.y, p.z}), vw, vh, proj[vi])) {
+                            projOk[vi] = 1u;
+                            if (ptInRect(proj[vi])) { hit = true; break; }
+                        }
+                    }
+                    if (!hit) {
+                        const size_t tc = cm.indices.size() / 3u;
+                        for (size_t fi = 0; fi < tc; ++fi) {
+                            const u32 i0 = cm.indices[fi * 3u + 0u];
+                            const u32 i1 = cm.indices[fi * 3u + 1u];
+                            const u32 i2 = cm.indices[fi * 3u + 2u];
+                            if (i0 < projOk.size() && i1 < projOk.size() && i2 < projOk.size() &&
+                                projOk[i0] && projOk[i1] && projOk[i2] &&
+                                triHitsRect(proj[i0], proj[i1], proj[i2])) {
+                                hit = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (hit) recordHit(occ.ownerId);
+                }
+            }
+
+            const u32 cnt = scene.count();
+            for (u32 si = 0; si < cnt; ++si) {
+                const EntityId eid = scene.entityIds()[si];
+                if (seenHits.contains(eid.raw) || !scene.isSlotVisibleEffective(si)) continue;
+                const EntityKind k = scene.kinds()[si];
+                if (k != EntityKind::Spline && k != EntityKind::ParamSpline && k != EntityKind::SplinePatch) continue;
+                const u32 pSl = scene.parentSlots()[si];
+                if ((k == EntityKind::Spline || k == EntityKind::ParamSpline) && pSl != kInvalidU32) {
+                    const EntityKind pk = scene.kinds()[pSl];
+                    if ((pk == EntityKind::SplinePatch || pk == EntityKind::Extrude ||
+                         pk == EntityKind::Lathe || pk == EntityKind::Sweep) &&
+                        (scene.flags()[pSl] & kEntityEnabled) != 0u &&
+                        scene.meshIndices()[pSl] != kInvalidU32) {
+                        continue;
+                    }
+                }
+                const auto* sd = scene.splineData(eid);
+                if (!sd) continue;
+                const Mat4d& wm = scene.worldTransforms()[si];
+                bool hit = false;
+                for (const auto& v : sd->cage.vertices) {
+                    Vec2f sp{};
+                    if (cam.projectWorldToScreen(wm.transformPoint(v.pos), vw, vh, sp) && ptInRect(sp)) {
+                        hit = true;
+                        break;
+                    }
+                }
+                if (!hit) {
+                    for (const auto& sg : sd->cage.segments) {
+                        if (sg.a >= sd->cage.vertices.size() || sg.b >= sd->cage.vertices.size()) continue;
+                        Vec2f prevSp{};
+                        bool hasPrev = false;
+                        for (int st = 0; st <= 16; ++st) {
+                            const Vec3d lp = spline_edit::evalCubic(sd->cage.vertices[sg.a].pos, sg.ha, sg.hb, sd->cage.vertices[sg.b].pos, static_cast<f64>(st) / 16.0);
+                            Vec2f sp{};
+                            const bool vis = cam.projectWorldToScreen(wm.transformPoint(lp), vw, vh, sp);
+                            if (vis && hasPrev && segHitsRect(prevSp, sp)) { hit = true; break; }
+                            prevSp = sp;
+                            hasPrev = vis;
+                        }
+                        if (hit) break;
+                    }
+                }
+                if (hit) recordHit(eid);
+            }
+
+            if (opStr == "replace") {
+                scene.clearSelection();
+                for (EntityId eid : hitIds) scene.setSelected(eid, true);
+            } else if (opStr == "add") {
+                for (EntityId eid : hitIds) scene.setSelected(eid, true);
+            } else {
+                for (EntityId eid : hitIds) {
+                    const bool curSel = (scene.flags()[scene.toDense(eid)] & kEntitySelected) != 0u;
+                    scene.setSelected(eid, !curSel);
+                }
+            }
+            state->selectionScope = "objects";
             return {true, "{\"selected\":" + std::to_string(scene.selectedCount()) + "}"};
         });
 
@@ -854,7 +1119,14 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                 }
                 for (EntityId id : *explicitIds) {
                     EntityId parent = scene.parentOf(id);
-                    while (parent.isValid() && !requested.contains(parent.raw)) parent = scene.parentOf(parent);
+                    while (parent.isValid() && scene.isAlive(parent)) {
+                        if (scene.kinds()[scene.toDense(parent)] == EntityKind::Cloner) {
+                            parent = EntityId::invalid();
+                            break;
+                        }
+                        if (requested.contains(parent.raw)) break;
+                        parent = scene.parentOf(parent);
+                    }
                     if (!parent.isValid()) roots.push_back(id);
                 }
             } else {
@@ -993,6 +1265,16 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                                 if (singleVertMove) movedAliases = topo.logicalToAliases[csel.vertices[0]];
 
                                 mesh_edit::applyLogicalVertexDelta(working, topo, affectedVerts, beforePositions, localDelta);
+                                for (const Vec3f& wp : working.positions) {
+                                    if (!std::isfinite(wp.x) || !std::isfinite(wp.y) || !std::isfinite(wp.z)) {
+                                        return {false, "Component transform overflowed Float32 range", {}, "INVALID_ARGUMENT"};
+                                    }
+                                }
+                                working.recomputeBounds();
+                                if (!std::isfinite(working.sphere.r) || !std::isfinite(working.sphere.x) ||
+                                    !std::isfinite(working.sphere.y) || !std::isfinite(working.sphere.z)) {
+                                    return {false, "Component transform overflowed Float32 range", {}, "INVALID_ARGUMENT"};
+                                }
 
                                 if (singleVertMove) {
                                     const f32 weldTol = std::max(working.sphere.r * 1e-4f, 1e-4f);
@@ -1125,6 +1407,17 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                             for (const auto& s : nextSd.cage.segments) beforeHandles.push_back({s.ha, s.hb});
 
                             spline_edit::applySplineTransformDelta(nextSd.cage, ssel, beforeVerts, beforeHandles, localDelta, false);
+                            for (const auto& sv : nextSd.cage.vertices) {
+                                if (!std::isfinite(sv.pos.x) || !std::isfinite(sv.pos.y) || !std::isfinite(sv.pos.z)) {
+                                    return {false, "Spline component transform produced non-finite coordinates", {}, "INVALID_ARGUMENT"};
+                                }
+                            }
+                            for (const auto& sg : nextSd.cage.segments) {
+                                if (!std::isfinite(sg.ha.x) || !std::isfinite(sg.ha.y) || !std::isfinite(sg.ha.z) ||
+                                    !std::isfinite(sg.hb.x) || !std::isfinite(sg.hb.y) || !std::isfinite(sg.hb.z)) {
+                                    return {false, "Spline component transform produced non-finite handles", {}, "INVALID_ARGUMENT"};
+                                }
+                            }
 
                             if (ch == "position" && liveMode == "vertex" && ssel.vertices.size() == 1u) {
                                 const u32 destV = spline_edit::autoWeldSplineVertex(nextSd.cage, ssel.vertices[0]);
