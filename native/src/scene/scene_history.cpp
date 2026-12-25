@@ -184,8 +184,10 @@ void SceneStore::coalesceUndoEntriesSince(u32 startDepth, std::string label) {
     combined.seq   = undoStack_[startDepth].seq;
     std::vector<HistoryEntry> absorbed;
     absorbed.reserve(undoStack_.size() - startDepth);
+    u64 absorbedBytes = 0u;
     for (size_t i = startDepth; i < undoStack_.size(); ++i) {
         auto& e = undoStack_[i];
+        absorbedBytes += e.approxBytes();
         for (auto& op : e.ops) combined.ops.push_back(std::move(op));
         absorbed.push_back(std::move(e));
     }
@@ -198,8 +200,8 @@ void SceneStore::coalesceUndoEntriesSince(u32 startDepth, std::string label) {
         prepareHistoryTextureLeases(combined);
         adjustHistoryTextureLeases(combined, true);
     }
+    historyBytes_ -= std::min(historyBytes_, absorbedBytes);
     for (const auto& old : absorbed) {
-        historyBytes_ -= std::min(historyBytes_, old.approxBytes());
         adjustHistoryTextureLeases(old, false);
     }
     refreshHistoryTextureBytes();

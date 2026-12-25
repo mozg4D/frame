@@ -1,6 +1,44 @@
 #include "frame_ai_internal.hpp"
 
 namespace frame::editor::ai_detail {
+namespace {
+
+bool mat4dAllFinite(const Mat4d& m) {
+    for (f64 v : m.m) {
+        if (!std::isfinite(v)) return false;
+    }
+    return true;
+}
+
+bool sceneFrameMatFinite(const Mat4d& m) {
+    return mat4dAllFinite(m) && SceneFrame(m).finite();
+}
+
+bool descendantsWorldFinite(const SceneStore& scene, EntityId root, const Mat4d& rootWorld) {
+    std::unordered_map<u32, Mat4d> descWorld;
+    descWorld.emplace(root.raw, rootWorld);
+    std::vector<EntityId> stack;
+    for (EntityId childId : scene.childrenOf(root)) stack.push_back(childId);
+    while (!stack.empty()) {
+        const EntityId cur = stack.back();
+        stack.pop_back();
+        if (!scene.isAlive(cur)) continue;
+        const u32 cSl = scene.toDense(cur);
+        const u32 pSl = scene.parentSlots()[cSl];
+        if (pSl == kInvalidU32 || scene.kinds()[pSl] == EntityKind::Cloner) continue;
+        const auto pwIt = descWorld.find(scene.entityIds()[pSl].raw);
+        if (pwIt == descWorld.end()) continue;
+        const Mat4d cw = Mat4d::mulAffine(pwIt->second, scene.localTransforms()[cSl]);
+        if (!sceneFrameMatFinite(cw)) return false;
+        descWorld.emplace(cur.raw, cw);
+        if (scene.kinds()[cSl] != EntityKind::Cloner) {
+            for (EntityId childId : scene.childrenOf(cur)) stack.push_back(childId);
+        }
+    }
+    return true;
+}
+
+} // namespace
 
 void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMesh>* meshes,
     const std::shared_ptr<FrameAiSessionState>& state) {
@@ -711,37 +749,76 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                                      std::abs(stretchFactors[2] - 1.0) > 1e-12);
             const bool netNoop = !anyStretch && isIdentityMat(postDeltaW);
 
-            TransformDeltaEntry entry{};
-            if (!netNoop) for (EntityId id : roots) {
-                const u32 sl = scene.toDense(id);
-                const auto before = scene.localFrames()[sl];
-                const auto beforePiv = scene.pivotFrames()[sl];
-                const Mat4d beforeW = scene.worldTransforms()[sl];
-                if (editPivot) {
-                    const Mat4d pivWNew = Mat4d::mulAffine(postDeltaW, Mat4d::mulAffine(beforeW, beforePiv.metres()));
-                    const Mat4d afterPiv = Mat4d::mulAffine(Mat4d::inverseAffine(beforeW), pivWNew);
-                    if (framesAlmostEq(beforePiv.metres(), afterPiv)) continue;
-                    scene.setLocalPivot(id, afterPiv);
-                    entry.items.push_back({id, before, before, beforePiv, afterPiv, true, scene.guids()[sl]});
-                } else {
-                    const u32 pSlot = scene.parentSlots()[sl];
-                    const Mat4d parentW = (pSlot != kInvalidU32 && scene.kinds()[pSlot] != EntityKind::Cloner)
-                                              ? scene.worldTransforms()[pSlot]
-                                              : Mat4d::identity();
-                    Mat4d newW = beforeW;
-                    if (anyStretch) {
-                        for (int k = 0; k < 3; ++k) {
-                            if (std::abs(stretchFactors[k] - 1.0) > 1e-12) {
-                                const Vec3d ax{basis.m[k * 4], basis.m[k * 4 + 1], basis.m[k * 4 + 2]};
-                                newW = Mat4d::applyStretchAbout(newW, ax, stretchFactors[k], pivotW);
+            struct StagedTransformEdit {
+                EntityId   id;
+                bool       editPivot = false;
+                SceneFrame before{};
+                Mat4d      after{};
+                SceneFrame beforePiv{};
+                Mat4d      afterPiv{};
+                Guid128    guid{};
+            };
+            std::vector<StagedTransformEdit> staged;
+            std::unordered_map<u32, Mat4d> stagedRootWorld;
+            if (!netNoop) {
+                staged.reserve(roots.size());
+                for (EntityId id : roots) {
+                    const u32 sl = scene.toDense(id);
+                    const auto before = scene.localFrames()[sl];
+                    const auto beforePiv = scene.pivotFrames()[sl];
+                    const Mat4d beforeW = scene.worldTransforms()[sl];
+                    if (editPivot) {
+                        const Mat4d invBeforeW = Mat4d::inverseAffine(beforeW);
+                        if (!mat4dAllFinite(invBeforeW)) return {false, "Transform overflows finite range"};
+                        const Mat4d pivWNew = Mat4d::mulAffine(postDeltaW, Mat4d::mulAffine(beforeW, beforePiv.metres()));
+                        const Mat4d afterPiv = Mat4d::mulAffine(invBeforeW, pivWNew);
+                        if (!sceneFrameMatFinite(pivWNew) || !sceneFrameMatFinite(afterPiv)) {
+                            return {false, "Transform overflows finite range"};
+                        }
+                        if (framesAlmostEq(beforePiv.metres(), afterPiv)) continue;
+                        staged.push_back({id, true, before, before.metres(), beforePiv, afterPiv, scene.guids()[sl]});
+                    } else {
+                        const u32 pSlot = scene.parentSlots()[sl];
+                        const Mat4d parentW = (pSlot != kInvalidU32 && scene.kinds()[pSlot] != EntityKind::Cloner)
+                                                  ? scene.worldTransforms()[pSlot]
+                                                  : Mat4d::identity();
+                        const Mat4d invParentW = Mat4d::inverseAffine(parentW);
+                        if (!mat4dAllFinite(invParentW)) return {false, "Transform overflows finite range"};
+                        Mat4d newW = beforeW;
+                        if (anyStretch) {
+                            for (int k = 0; k < 3; ++k) {
+                                if (std::abs(stretchFactors[k] - 1.0) > 1e-12) {
+                                    const Vec3d ax{basis.m[k * 4], basis.m[k * 4 + 1], basis.m[k * 4 + 2]};
+                                    newW = Mat4d::applyStretchAbout(newW, ax, stretchFactors[k], pivotW);
+                                }
                             }
                         }
+                        newW = Mat4d::mulAffine(postDeltaW, newW);
+                        const Mat4d after = Mat4d::mulAffine(invParentW, newW);
+                        if (!sceneFrameMatFinite(newW) || !sceneFrameMatFinite(after)) {
+                            return {false, "Transform overflows finite range"};
+                        }
+                        if (framesAlmostEq(before.metres(), after)) continue;
+                        stagedRootWorld.emplace(id.raw, newW);
+                        staged.push_back({id, false, before, after, beforePiv, beforePiv.metres(), scene.guids()[sl]});
                     }
-                    newW = Mat4d::mulAffine(postDeltaW, newW);
-                    const Mat4d after = Mat4d::mulAffine(Mat4d::inverseAffine(parentW), newW);
-                    if (framesAlmostEq(before.metres(), after)) continue;
-                    scene.setLocalTransform(id, after);
-                    entry.items.push_back({id, before, after, beforePiv, beforePiv, false, scene.guids()[sl]});
+                }
+                // Verify all affected descendants (not crossing Cloner boundaries) stay finite in metres & packedMm.
+                for (const auto& s : staged) {
+                    if (!s.editPivot && !descendantsWorldFinite(scene, s.id, stagedRootWorld.at(s.id.raw))) {
+                        return {false, "Transform overflows finite range"};
+                    }
+                }
+            }
+
+            TransformDeltaEntry entry{};
+            for (const auto& s : staged) {
+                if (s.editPivot) {
+                    scene.setLocalPivot(s.id, s.afterPiv);
+                    entry.items.push_back({s.id, s.before, s.before, s.beforePiv, s.afterPiv, true, s.guid});
+                } else {
+                    scene.setLocalTransform(s.id, s.after);
+                    entry.items.push_back({s.id, s.before, s.after, s.beforePiv, s.beforePiv, false, s.guid});
                 }
             }
             if (!entry.items.empty()) scene.commitTransformDelta(std::move(entry));
@@ -1247,14 +1324,6 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             }
 
             if (std::abs(deltaW.determinant3x3()) < 1e-24) return {false, "Transform is not invertible"};
-            if (explicitIds) {
-                scene.setSelectionWithPrimary(*explicitIds, explicitIds->front());
-                setLiveSelectionMode(state, "object");
-                state->selectionScope = "objects";
-                state->selectedComponents.clear();
-                state->pivotEdit = false;
-                state->coordSpace = worldSpace ? "world" : "object";
-            }
 
             auto isIdentityMatS = [](const Mat4d& m) -> bool {
                 const Mat4d idM = Mat4d::identity();
@@ -1272,30 +1341,76 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
             };
             const bool setNoop = useStretch ? (std::abs(stretchRatio - 1.0) <= 1e-12) : isIdentityMatS(deltaW);
 
+            struct StagedSetEdit {
+                EntityId   id;
+                bool       editPivot = false;
+                SceneFrame before{};
+                Mat4d      after{};
+                SceneFrame beforePiv{};
+                Mat4d      afterPiv{};
+                Guid128    guid{};
+            };
+            std::vector<StagedSetEdit> stagedSet;
+            std::unordered_map<u32, Mat4d> stagedSetWorld;
+            if (!position && !setNoop) {
+                stagedSet.reserve(roots.size());
+                for (EntityId id : roots) {
+                    const u32 sl = scene.toDense(id);
+                    const auto before = scene.localFrames()[sl];
+                    const auto beforePiv = scene.pivotFrames()[sl];
+                    const Mat4d beforeW = scene.worldTransforms()[sl];
+                    if (editPivot) {
+                        const Mat4d invBeforeW = Mat4d::inverseAffine(beforeW);
+                        if (!mat4dAllFinite(invBeforeW)) return {false, "Transform overflows finite range"};
+                        const Mat4d pivWNew = Mat4d::mulAffine(deltaW, Mat4d::mulAffine(beforeW, beforePiv.metres()));
+                        const Mat4d afterPiv = Mat4d::mulAffine(invBeforeW, pivWNew);
+                        if (!sceneFrameMatFinite(pivWNew) || !sceneFrameMatFinite(afterPiv)) {
+                            return {false, "Transform overflows finite range"};
+                        }
+                        if (framesAlmostEqS(beforePiv.metres(), afterPiv)) continue;
+                        stagedSet.push_back({id, true, before, before.metres(), beforePiv, afterPiv, scene.guids()[sl]});
+                    } else {
+                        const u32 pSlot = scene.parentSlots()[sl];
+                        const Mat4d parentW = (pSlot != kInvalidU32 && scene.kinds()[pSlot] != EntityKind::Cloner)
+                                                  ? scene.worldTransforms()[pSlot]
+                                                  : Mat4d::identity();
+                        const Mat4d invParentW = Mat4d::inverseAffine(parentW);
+                        if (!mat4dAllFinite(invParentW)) return {false, "Transform overflows finite range"};
+                        const Mat4d newW = useStretch
+                                               ? Mat4d::applyStretchAbout(beforeW, stretchAxis, stretchRatio, pivotW)
+                                               : Mat4d::mulAffine(deltaW, beforeW);
+                        const Mat4d after = Mat4d::mulAffine(invParentW, newW);
+                        if (!sceneFrameMatFinite(newW) || !sceneFrameMatFinite(after)) {
+                            return {false, "Transform overflows finite range"};
+                        }
+                        if (framesAlmostEqS(before.metres(), after)) continue;
+                        stagedSetWorld.emplace(id.raw, newW);
+                        stagedSet.push_back({id, false, before, after, beforePiv, beforePiv.metres(), scene.guids()[sl]});
+                    }
+                }
+                for (const auto& s : stagedSet) {
+                    if (!s.editPivot && !descendantsWorldFinite(scene, s.id, stagedSetWorld.at(s.id.raw))) {
+                        return {false, "Transform overflows finite range"};
+                    }
+                }
+            }
+            if (explicitIds) {
+                scene.setSelectionWithPrimary(*explicitIds, explicitIds->front());
+                setLiveSelectionMode(state, "object");
+                state->selectionScope = "objects";
+                state->selectedComponents.clear();
+                state->pivotEdit = false;
+                state->coordSpace = worldSpace ? "world" : "object";
+            }
+
             TransformDeltaEntry entry{};
-            if (!position && !setNoop) for (EntityId id : roots) {
-                const u32 sl = scene.toDense(id);
-                const auto before = scene.localFrames()[sl];
-                const auto beforePiv = scene.pivotFrames()[sl];
-                const Mat4d beforeW = scene.worldTransforms()[sl];
-                if (editPivot) {
-                    const Mat4d pivWNew = Mat4d::mulAffine(deltaW, Mat4d::mulAffine(beforeW, beforePiv.metres()));
-                    const Mat4d afterPiv = Mat4d::mulAffine(Mat4d::inverseAffine(beforeW), pivWNew);
-                    if (framesAlmostEqS(beforePiv.metres(), afterPiv)) continue;
-                    scene.setLocalPivot(id, afterPiv);
-                    entry.items.push_back({id, before, before, beforePiv, afterPiv, true, scene.guids()[sl]});
+            for (const auto& s : stagedSet) {
+                if (s.editPivot) {
+                    scene.setLocalPivot(s.id, s.afterPiv);
+                    entry.items.push_back({s.id, s.before, s.before, s.beforePiv, s.afterPiv, true, s.guid});
                 } else {
-                    const u32 pSlot = scene.parentSlots()[sl];
-                    const Mat4d parentW = (pSlot != kInvalidU32 && scene.kinds()[pSlot] != EntityKind::Cloner)
-                                              ? scene.worldTransforms()[pSlot]
-                                              : Mat4d::identity();
-                    const Mat4d newW = useStretch
-                                           ? Mat4d::applyStretchAbout(beforeW, stretchAxis, stretchRatio, pivotW)
-                                           : Mat4d::mulAffine(deltaW, beforeW);
-                    const Mat4d after = Mat4d::mulAffine(Mat4d::inverseAffine(parentW), newW);
-                    if (framesAlmostEqS(before.metres(), after)) continue;
-                    scene.setLocalTransform(id, after);
-                    entry.items.push_back({id, before, after, beforePiv, beforePiv, false, scene.guids()[sl]});
+                    scene.setLocalTransform(s.id, s.after);
+                    entry.items.push_back({s.id, s.before, s.after, s.beforePiv, s.beforePiv, false, s.guid});
                 }
             }
             if (!entry.items.empty()) scene.commitTransformDelta(std::move(entry));
@@ -1453,9 +1568,10 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                 planned.push_back({eid, target});
             }
 
-            // Apply all validated transforms in one pass with ZERO Undo entries!
-            // In world coordinates, apply ancestors before descendants and read the live
-            // updated parent world transform so [parent, child] batches never double-translate (C-52).
+            // Stage and preflight all post-inverse local/world transforms (and descendants)
+            // BEFORE mutating any entity, with ZERO Undo entries!
+            // In world coordinates, stage ancestors before descendants so [parent, child] batches
+            // compose against the updated parent world frame and never double-translate (C-52 / C-135).
             std::vector<size_t> applyOrder(planned.size());
             for (size_t i = 0; i < planned.size(); ++i) applyOrder[i] = i;
             if (worldSpace && planned.size() > 1u) {
@@ -1463,17 +1579,61 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                     return scene.depths()[scene.toDense(planned[a].id)] < scene.depths()[scene.toDense(planned[b].id)];
                 });
             }
+            std::unordered_map<u32, Mat4d> stagedLocal;
+            std::unordered_map<u32, Mat4d> stagedWorld;
+            stagedLocal.reserve(planned.size());
+            stagedWorld.reserve(planned.size());
+            auto stagedWorldOf = [&](auto& self, u32 slot) -> Mat4d {
+                const u32 raw = scene.entityIds()[slot].raw;
+                if (auto wit = stagedWorld.find(raw); wit != stagedWorld.end()) return wit->second;
+                const auto lit = stagedLocal.find(raw);
+                const Mat4d loc = (lit != stagedLocal.end()) ? lit->second : scene.localTransforms()[slot];
+                const u32 pSlot = scene.parentSlots()[slot];
+                if (pSlot == kInvalidU32 || scene.kinds()[pSlot] == EntityKind::Cloner) return loc;
+                return Mat4d::mulAffine(self(self, pSlot), loc);
+            };
             for (size_t idx : applyOrder) {
                 const auto& p = planned[idx];
-                Mat4d local = p.target;
+                const u32 sl = scene.toDense(p.id);
+                const u32 pSlot = scene.parentSlots()[sl];
+                const Mat4d parentW = (pSlot != kInvalidU32 && scene.kinds()[pSlot] != EntityKind::Cloner)
+                                          ? stagedWorldOf(stagedWorldOf, pSlot)
+                                          : Mat4d::identity();
                 if (worldSpace) {
-                    const u32 sl = scene.toDense(p.id);
-                    const u32 pSlot = scene.parentSlots()[sl];
-                    if (pSlot != kInvalidU32 && scene.kinds()[pSlot] != EntityKind::Cloner) {
-                        local = Mat4d::mulAffine(Mat4d::inverseAffine(scene.computeLiveWorldTransform(pSlot)), p.target);
+                    const Mat4d invParent = Mat4d::inverseAffine(parentW);
+                    if (!mat4dAllFinite(invParent)) return {false, "Transform overflows finite range"};
+                    const Mat4d local = Mat4d::mulAffine(invParent, p.target);
+                    if (!sceneFrameMatFinite(local) || !sceneFrameMatFinite(p.target)) {
+                        return {false, "Transform overflows finite range"};
+                    }
+                    stagedLocal[p.id.raw] = local;
+                    stagedWorld[p.id.raw] = p.target;
+                } else {
+                    if (!sceneFrameMatFinite(p.target)) return {false, "Transform overflows finite range"};
+                    const Mat4d world = Mat4d::mulAffine(parentW, p.target);
+                    if (!sceneFrameMatFinite(world)) return {false, "Transform overflows finite range"};
+                    stagedLocal[p.id.raw] = p.target;
+                    stagedWorld[p.id.raw] = world;
+                }
+            }
+            for (const auto& p : planned) {
+                std::vector<EntityId> stack;
+                stack.push_back(p.id);
+                while (!stack.empty()) {
+                    const EntityId cur = stack.back();
+                    stack.pop_back();
+                    if (!scene.isAlive(cur)) continue;
+                    const u32 cSl = scene.toDense(cur);
+                    const Mat4d cw = stagedWorldOf(stagedWorldOf, cSl);
+                    if (!sceneFrameMatFinite(cw)) return {false, "Transform overflows finite range"};
+                    if (scene.kinds()[cSl] != EntityKind::Cloner) {
+                        for (EntityId childId : scene.childrenOf(cur)) stack.push_back(childId);
                     }
                 }
-                scene.setLocalTransform(p.id, local);
+            }
+            for (size_t idx : applyOrder) {
+                const auto& p = planned[idx];
+                scene.setLocalTransform(p.id, stagedLocal.at(p.id.raw));
             }
             scene.evaluateHierarchy(jobs);
 

@@ -1762,7 +1762,13 @@ void SceneStore::setPlantParams(EntityId id, const plants::PlantParams& p, bool 
     const plants::PlantParams before = plantParams_.contains(id.raw) ? plantParams_[id.raw] : plants::PlantParams{};
     kinds_[slot] = EntityKind::Plant;
     plants::PlantParams next = p;
-    if (before.preset != next.preset) {
+    const bool presetChanged = (before.preset != next.preset);
+    std::optional<std::vector<MaterialFaceTag>> beforeTags;
+    std::optional<PlantMaterialBinding> beforeBinding;
+    if (presetChanged) {
+        if (auto tIt = materialTags_.find(id.raw); tIt != materialTags_.end()) beforeTags = tIt->second;
+        else beforeTags = std::vector<MaterialFaceTag>{};
+        if (auto bIt = plantMatBindings_.find(id.raw); bIt != plantMatBindings_.end()) beforeBinding = bIt->second;
         // Switching plant species drops stale species-bound library slots & face tags so
         // duplicated trees never overwrite or inherit the original tree's materials.
         next.librarySlots.clear();
@@ -1779,9 +1785,46 @@ void SceneStore::setPlantParams(EntityId id, const plants::PlantParams& p, bool 
     fullGpuUploadPending_ = true;
     ++cadGeneratorRevision_;
     ++structureRevision_;
+    if (presetChanged) ++materialRevision_;
     if (recordUndo) {
-        auto op = HistoryEntityMetaOp::make<plants::PlantParams>(guids_[slot], EntityMetaField::PlantParams, before, next);
-        commitHistory(HistoryEntry{"Edit Plant", {std::move(op)}});
+        if (presetChanged) {
+            std::vector<MaterialFaceTag> afterTags;
+            if (auto tIt = materialTags_.find(id.raw); tIt != materialTags_.end()) afterTags = tIt->second;
+            const Guid128 g = guids_[slot];
+            HistoryCustomOp cop{};
+            cop.sceneUndoFn = [g, before, beforeTags, beforeBinding](SceneStore& self) {
+                const EntityId eid = self.findByGuid(g);
+                if (!eid.isValid()) return;
+                self.plantParams_[eid.raw] = before;
+                if (beforeTags && !beforeTags->empty()) self.materialTags_[eid.raw] = *beforeTags;
+                else self.materialTags_.erase(eid.raw);
+                if (beforeBinding) self.plantMatBindings_[eid.raw] = *beforeBinding;
+                else self.plantMatBindings_.erase(eid.raw);
+                self.fullGpuUploadPending_ = true;
+                ++self.cadGeneratorRevision_;
+                ++self.structureRevision_;
+                ++self.materialRevision_;
+            };
+            cop.sceneRedoFn = [g, next, afterTags, beforeBinding](SceneStore& self) {
+                const EntityId eid = self.findByGuid(g);
+                if (!eid.isValid()) return;
+                self.plantParams_[eid.raw] = next;
+                if (!afterTags.empty()) self.materialTags_[eid.raw] = afterTags;
+                else self.materialTags_.erase(eid.raw);
+                if (beforeBinding) self.plantMatBindings_[eid.raw] = *beforeBinding;
+                else self.plantMatBindings_.erase(eid.raw);
+                self.fullGpuUploadPending_ = true;
+                ++self.cadGeneratorRevision_;
+                ++self.structureRevision_;
+                ++self.materialRevision_;
+            };
+            cop.approxBytes = sizeof(plants::PlantParams) * 2u + plantHeapBytes(before) + plantHeapBytes(next) +
+                              ((beforeTags ? beforeTags->size() : 0u) + afterTags.size()) * sizeof(MaterialFaceTag) + 128u;
+            commitHistory(HistoryEntry{"Edit Plant", {std::move(cop)}});
+        } else {
+            auto op = HistoryEntityMetaOp::make<plants::PlantParams>(guids_[slot], EntityMetaField::PlantParams, before, next);
+            commitHistory(HistoryEntry{"Edit Plant", {std::move(op)}});
+        }
     }
 }
 
@@ -1894,43 +1937,210 @@ bool SceneStore::applyStockCarColorPreset(EntityId id, const std::string& preset
         MaterialRecord before{};
         MaterialRecord after{};
     };
-    std::vector<MatChange> changes;
-    const bool isBlue = (presetName == "blue");
-    if (paintMatId != kInvalidU32 && paintMatId < materials_.size()) {
-        MatChange mc{};
-        mc.fallbackIdx = paintMatId;
-        mc.before      = materials_[paintMatId];
-        mc.uid         = mc.before.uid;
-        mc.after       = mc.before;
-        if (isBlue && sp.hasAuthoredCarPaint) {
-            mc.after.h = sp.authoredPaintHsl[0];
-            mc.after.s = sp.authoredPaintHsl[1];
-            mc.after.l = sp.authoredPaintHsl[2];
-        } else {
-            mc.after.h = found->h;
-            mc.after.s = found->s;
-            mc.after.l = found->l;
+    const std::vector<EntityId> subIds = subtreeOf(id);
+    std::unordered_set<u32> subRaws;
+    subRaws.reserve(subIds.size() + 1u);
+    subRaws.insert(id.raw);
+    for (EntityId eid : subIds) subRaws.insert(eid.raw);
+
+    auto isMaterialSharedOutsideSubtree = [&](u32 mid) -> bool {
+        if (mid == kInvalidU32 || mid >= materials_.size()) return false;
+        if (isDefaultMaterial(mid)) return true;
+        const Guid128 mUid = materials_[mid].uid;
+        for (u32 j = 0u; j < count(); ++j) {
+            const EntityId ej = entityIds_[j];
+            if (subRaws.contains(ej.raw)) continue;
+            if (materialIds_[j] == mid) return true;
+            if (auto tIt = materialTags_.find(ej.raw); tIt != materialTags_.end()) {
+                for (const auto& tg : tIt->second) {
+                    if (tg.materialId == mid) return true;
+                }
+            }
+            if (canonicalMeshesMut_ && meshIndices_[j] < canonicalMeshesMut_->size()) {
+                for (u32 pm : (*canonicalMeshesMut_)[meshIndices_[j]].materialPalette) {
+                    if (pm == mid) return true;
+                }
+            }
+            if (mUid.isValid()) {
+                if (auto sIt = stockAssetParams_.find(ej.raw); sIt != stockAssetParams_.end()) {
+                    for (const auto& sl : sIt->second.librarySlots) {
+                        if (auto sg = Guid128::fromHex(sl.materialUid); sg && *sg == mUid) return true;
+                    }
+                }
+                if (auto pIt = plantParams_.find(ej.raw); pIt != plantParams_.end()) {
+                    for (const auto& sl : pIt->second.librarySlots) {
+                        if (auto sg = Guid128::fromHex(sl.materialUid); sg && *sg == mUid) return true;
+                    }
+                }
+            }
+            if (auto pbIt = plantMatBindings_.find(ej.raw); pbIt != plantMatBindings_.end()) {
+                if (pbIt->second.barkMatId == mid || pbIt->second.foliageMatId == mid) return true;
+            }
         }
+        return false;
+    };
+
+    struct AddedMatSnap {
+        u32            matIdx = kInvalidU32;
+        MaterialRecord rec{};
+    };
+    struct TagSnap {
+        Guid128                      ownerGuid{};
+        bool                         hadBefore = false;
+        std::vector<MaterialFaceTag> before{};
+        std::vector<MaterialFaceTag> after{};
+    };
+    struct EntMatSnap {
+        Guid128 ownerGuid{};
+        u32     beforeMat = kInvalidU32;
+        u32     afterMat  = kInvalidU32;
+    };
+    struct MeshPaletteSnap {
+        Guid128          ownerGuid{};
+        u32              beforeMi = kInvalidU32;
+        u32              afterMi  = kInvalidU32;
+        std::vector<u32> beforePalette{};
+        std::vector<u32> afterPalette{};
+    };
+
+    std::vector<AddedMatSnap>    addedMats;
+    std::vector<TagSnap>         tagSnaps;
+    std::vector<EntMatSnap>      entMatSnaps;
+    std::vector<MeshPaletteSnap> meshSnaps;
+    std::vector<MatChange>       changes;
+    std::unordered_map<u32, u32> cowRemap; // old shared mid -> newly cloned mid
+
+    auto prepareEditableMat = [&](u32 mid) -> u32 {
+        if (mid == kInvalidU32 || mid >= materials_.size()) return kInvalidU32;
+        if (auto it = cowRemap.find(mid); it != cowRemap.end()) return it->second;
+        if (!isMaterialSharedOutsideSubtree(mid)) return mid;
+        MaterialRecord copy = materials_[mid];
+        copy.uid = allocateFreshGuid();
+        const u32 newIdx = addMaterial(copy);
+        cowRemap.emplace(mid, newIdx);
+        addedMats.push_back({newIdx, copy});
+        return newIdx;
+    };
+
+    const bool isBlue = (presetName == "blue");
+    auto buildTargetMat = [&](u32 srcMid, bool isSeams) -> MaterialRecord {
+        MaterialRecord next = materials_[srcMid];
+        if (!isSeams) {
+            if (isBlue && sp.hasAuthoredCarPaint) {
+                next.h = sp.authoredPaintHsl[0];
+                next.s = sp.authoredPaintHsl[1];
+                next.l = sp.authoredPaintHsl[2];
+            } else {
+                next.h = found->h;
+                next.s = found->s;
+                next.l = found->l;
+            }
+        } else {
+            if (isBlue && sp.hasAuthoredCarSeams) {
+                next.h = sp.authoredSeamsHsl[0];
+                next.s = sp.authoredSeamsHsl[1];
+                next.l = sp.authoredSeamsHsl[2];
+            } else {
+                const f32 bodyL = std::max(sp.authoredPaintHsl[2], 1e-4f);
+                const f32 shade = sp.authoredSeamsHsl[2] / bodyL;
+                next.h = found->h;
+                next.s = found->s;
+                next.l = std::clamp(found->l * shade, 0.0f, 100.0f);
+            }
+        }
+        return next;
+    };
+
+    if (paintMatId != kInvalidU32 && paintMatId < materials_.size()) {
+        const u32 targetMid = prepareEditableMat(paintMatId);
+        MatChange mc{};
+        mc.fallbackIdx = targetMid;
+        mc.before      = materials_[targetMid];
+        mc.uid         = mc.before.uid;
+        mc.after       = buildTargetMat(paintMatId, false);
+        mc.after.uid   = mc.uid;
         changes.push_back(std::move(mc));
     }
     if (seamsMatId != kInvalidU32 && seamsMatId < materials_.size() && seamsMatId != paintMatId) {
+        const u32 targetMid = prepareEditableMat(seamsMatId);
         MatChange mc{};
-        mc.fallbackIdx = seamsMatId;
-        mc.before      = materials_[seamsMatId];
+        mc.fallbackIdx = targetMid;
+        mc.before      = materials_[targetMid];
         mc.uid         = mc.before.uid;
-        mc.after       = mc.before;
-        if (isBlue && sp.hasAuthoredCarSeams) {
-            mc.after.h = sp.authoredSeamsHsl[0];
-            mc.after.s = sp.authoredSeamsHsl[1];
-            mc.after.l = sp.authoredSeamsHsl[2];
-        } else {
-            const f32 bodyL = std::max(sp.authoredPaintHsl[2], 1e-4f);
-            const f32 shade = sp.authoredSeamsHsl[2] / bodyL;
-            mc.after.h = found->h;
-            mc.after.s = found->s;
-            mc.after.l = std::clamp(found->l * shade, 0.0f, 100.0f);
-        }
+        mc.after       = buildTargetMat(seamsMatId, true);
+        mc.after.uid   = mc.uid;
         changes.push_back(std::move(mc));
+    }
+
+    // Rebind Car subtree bindings whenever a shared paint/seams material was COW-cloned.
+    if (!cowRemap.empty()) {
+        for (auto& sl : sp.librarySlots) {
+            if (auto sg = Guid128::fromHex(sl.materialUid)) {
+                for (const auto& [oldMid, newMid] : cowRemap) {
+                    if (oldMid < materials_.size() && materials_[oldMid].uid == *sg) {
+                        sl.materialUid = materials_[newMid].uid.toHex();
+                        break;
+                    }
+                }
+            }
+        }
+        stockAssetParams_[id.raw] = sp;
+
+        for (u32 raw : subRaws) {
+            const EntityId eid{raw};
+            if (!isAlive(eid)) continue;
+            const u32 esl = handles_.toDense(eid);
+            const Guid128 eg = guids_[esl];
+            if (auto tIt = materialTags_.find(raw); tIt != materialTags_.end()) {
+                bool changedTags = false;
+                std::vector<MaterialFaceTag> beforeT = tIt->second;
+                for (auto& tg : tIt->second) {
+                    if (auto rm = cowRemap.find(tg.materialId); rm != cowRemap.end()) {
+                        tg.materialId = rm->second;
+                        changedTags = true;
+                    }
+                }
+                if (changedTags) {
+                    tagSnaps.push_back({eg, true, std::move(beforeT), tIt->second});
+                }
+            }
+            if (auto rm = cowRemap.find(materialIds_[esl]); rm != cowRemap.end()) {
+                const u32 oldEm = materialIds_[esl];
+                materialIds_[esl] = rm->second;
+                entMatSnaps.push_back({eg, oldEm, rm->second});
+            }
+            if (canonicalMeshesMut_) {
+                const u32 mi = meshIndices_[esl];
+                if (mi < canonicalMeshesMut_->size()) {
+                    const auto& pal = (*canonicalMeshesMut_)[mi].materialPalette;
+                    bool hitsPal = false;
+                    for (u32 pm : pal) {
+                        if (cowRemap.contains(pm)) { hitsPal = true; break; }
+                    }
+                    if (hitsPal) {
+                        bool miShared = false;
+                        for (u32 j = 0u; j < count(); ++j) {
+                            if (j != esl && meshIndices_[j] == mi) { miShared = true; break; }
+                        }
+                        if (!miShared && isMeshSlotReferencedInHistory(mi, eg, false)) miShared = true;
+                        u32 targetMi = mi;
+                        if (miShared) {
+                            targetMi = cloneMeshIndex(mi);
+                            if (targetMi != kInvalidU32) meshIndices_[esl] = targetMi;
+                            else targetMi = mi;
+                        }
+                        if (targetMi < canonicalMeshesMut_->size()) {
+                            std::vector<u32> beforePal = (*canonicalMeshesMut_)[targetMi].materialPalette;
+                            for (u32& pm : (*canonicalMeshesMut_)[targetMi].materialPalette) {
+                                if (auto rm = cowRemap.find(pm); rm != cowRemap.end()) pm = rm->second;
+                            }
+                            meshSnaps.push_back({eg, mi, targetMi, std::move(beforePal),
+                                                 (*canonicalMeshesMut_)[targetMi].materialPalette});
+                        }
+                    }
+                }
+            }
+        }
     }
 
     if (!changes.empty()) {
@@ -1944,13 +2154,51 @@ bool SceneStore::applyStockCarColorPreset(EntityId id, const std::string& preset
                 leaseSrc.push_back(mc.before);
                 approxBytes += sizeof(MaterialRecord) * 2u + stringHeapBytes(mc.before.name) + stringHeapBytes(mc.after.name);
             }
+            for (const auto& am : addedMats) approxBytes += sizeof(MaterialRecord) + stringHeapBytes(am.rec.name);
+            for (const auto& ts : tagSnaps) approxBytes += (ts.before.size() + ts.after.size()) * sizeof(MaterialFaceTag);
             ++materialRevision_;
             fullGpuUploadPending_ = true;
+            HistoryEntry he{};
+            he.label = "Car Paint Preset";
+            std::sort(addedMats.begin(), addedMats.end(),
+                      [](const AddedMatSnap& a, const AddedMatSnap& b) { return a.matIdx < b.matIdx; });
+            for (const auto& am : addedMats) {
+                if (am.matIdx < materials_.size()) {
+                    he.ops.push_back(HistoryMaterialOp{am.matIdx, true, {}, materials_[am.matIdx]});
+                }
+            }
             HistoryCustomOp cop{};
             cop.textureLeases = materialTextureLeases(leaseSrc);
-            cop.sceneUndoFn = [g, beforeSp, changes](SceneStore& self) {
+            for (const auto& ms : meshSnaps) {
+                cop.meshLeases.push_back(ms.beforeMi);
+                if (ms.afterMi != ms.beforeMi) cop.meshLeases.push_back(ms.afterMi);
+            }
+            cop.sceneUndoFn = [g, beforeSp, changes, addedMats, tagSnaps, entMatSnaps, meshSnaps](SceneStore& self) {
                 if (EntityId eid = self.findByGuid(g); eid.isValid()) self.stockAssetParams_[eid.raw] = beforeSp;
+                for (const auto& ts : tagSnaps) {
+                    if (EntityId eid = self.findByGuid(ts.ownerGuid); eid.isValid()) {
+                        if (ts.hadBefore && !ts.before.empty()) self.materialTags_[eid.raw] = ts.before;
+                        else self.materialTags_.erase(eid.raw);
+                    }
+                }
+                for (const auto& em : entMatSnaps) {
+                    if (EntityId eid = self.findByGuid(em.ownerGuid); eid.isValid()) {
+                        self.materialIds_[self.handles_.toDense(eid)] = em.beforeMat;
+                    }
+                }
+                for (const auto& ms : meshSnaps) {
+                    if (EntityId eid = self.findByGuid(ms.ownerGuid); eid.isValid()) {
+                        self.meshIndices_[self.handles_.toDense(eid)] = ms.beforeMi;
+                        if (self.canonicalMeshesMut_ && ms.beforeMi == ms.afterMi &&
+                            ms.beforeMi < self.canonicalMeshesMut_->size()) {
+                            (*self.canonicalMeshesMut_)[ms.beforeMi].materialPalette = ms.beforePalette;
+                        }
+                    }
+                }
                 for (const auto& mc : changes) {
+                    const bool isNewlyAdded = std::any_of(addedMats.begin(), addedMats.end(),
+                        [&](const AddedMatSnap& am) { return am.rec.uid == mc.uid; });
+                    if (isNewlyAdded) continue;
                     u32 idx = kInvalidU32;
                     if (auto it = self.materialGuidMap_.find(mc.uid); it != self.materialGuidMap_.end()) idx = it->second;
                     else if (mc.fallbackIdx < self.materials_.size()) idx = mc.fallbackIdx;
@@ -1959,7 +2207,7 @@ bool SceneStore::applyStockCarColorPreset(EntityId id, const std::string& preset
                 ++self.materialRevision_;
                 self.fullGpuUploadPending_ = true;
             };
-            cop.sceneRedoFn = [g, sp, changes](SceneStore& self) {
+            cop.sceneRedoFn = [g, sp, changes, tagSnaps, entMatSnaps, meshSnaps](SceneStore& self) {
                 if (EntityId eid = self.findByGuid(g); eid.isValid()) self.stockAssetParams_[eid.raw] = sp;
                 for (const auto& mc : changes) {
                     u32 idx = kInvalidU32;
@@ -1967,11 +2215,31 @@ bool SceneStore::applyStockCarColorPreset(EntityId id, const std::string& preset
                     else if (mc.fallbackIdx < self.materials_.size()) idx = mc.fallbackIdx;
                     if (idx < self.materials_.size()) self.materials_[idx] = mc.after;
                 }
+                for (const auto& ts : tagSnaps) {
+                    if (EntityId eid = self.findByGuid(ts.ownerGuid); eid.isValid()) {
+                        if (!ts.after.empty()) self.materialTags_[eid.raw] = ts.after;
+                        else self.materialTags_.erase(eid.raw);
+                    }
+                }
+                for (const auto& em : entMatSnaps) {
+                    if (EntityId eid = self.findByGuid(em.ownerGuid); eid.isValid()) {
+                        self.materialIds_[self.handles_.toDense(eid)] = em.afterMat;
+                    }
+                }
+                for (const auto& ms : meshSnaps) {
+                    if (EntityId eid = self.findByGuid(ms.ownerGuid); eid.isValid()) {
+                        self.meshIndices_[self.handles_.toDense(eid)] = ms.afterMi;
+                        if (self.canonicalMeshesMut_ && ms.afterMi < self.canonicalMeshesMut_->size()) {
+                            (*self.canonicalMeshesMut_)[ms.afterMi].materialPalette = ms.afterPalette;
+                        }
+                    }
+                }
                 ++self.materialRevision_;
                 self.fullGpuUploadPending_ = true;
             };
             cop.approxBytes = approxBytes;
-            commitHistory(HistoryEntry{"Car Paint Preset", {std::move(cop)}});
+            he.ops.push_back(std::move(cop));
+            commitHistory(std::move(he));
         } else {
             for (const auto& mc : changes) updateMaterial(mc.fallbackIdx, mc.after);
         }

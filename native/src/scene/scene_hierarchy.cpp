@@ -2662,6 +2662,8 @@ void SceneStore::applyConvertedSnapInPlace(EntityId target, const EntitySnapshot
     else materialTags_.erase(target.raw);
     if (snap.hasQuadPatchTag) quadPatchTags_[target.raw] = snap.quadPatchTag;
     else quadPatchTags_.erase(target.raw);
+    if (snap.hasMorphTag) morphTags_[target.raw] = snap.morphTag;
+    else morphTags_.erase(target.raw);
     if (snap.hasAuthorData) authorData_.restoreEnvelope(guids_[sl], snap.authorEnvelope);
     if (!snap.fields.empty()) fields_.restoreOwnerFields(guids_[sl], snap.fields);
     markDirtySlot(sl);
@@ -3470,6 +3472,8 @@ bool SceneStore::convertMeshEntityToSplinePatchInPlace(EntityId meshId,
     afterSnap.splineData        = SplineNodeData{};
     afterSnap.hasSplinePatch    = true;
     afterSnap.splinePatchParams = SplinePatchParams{};
+    afterSnap.hasMorphTag       = false;
+    afterSnap.morphTag          = MorphTag{};
     applyConvertedSnapInPlace(meshId, afterSnap);
 
     markCadDirty();
@@ -3554,6 +3558,8 @@ bool SceneStore::bakeQuadPatchTagToSplinePatchWithUndo(EntityId id,
     afterSnap.meshIndex                       = kInvalidU32;
     afterSnap.hasQuadPatchTag                 = false;
     afterSnap.quadPatchTag                    = QuadPatchTag{};
+    afterSnap.hasMorphTag                     = false;
+    afterSnap.morphTag                        = MorphTag{};
     afterSnap.hasSpline                       = true;
     afterSnap.splineData                      = SplineNodeData{};
     afterSnap.splineData.cage                 = std::move(bakedCage);

@@ -1236,7 +1236,7 @@ PlaneSliceResult sliceMeshWithPlane(const CanonicalMesh& input,
     outMesh.materialPalette = input.materialPalette;
 
     std::vector<Vec2f> cornerUvs;
-    struct CutSeg { Vec3f a, b; };
+    struct CutSeg { Vec3f a, b; i32 srcFace = -1; u16 mSlot = 0u; };
     std::vector<CutSeg> cutSegments;
 
     auto emitTri = [&](Vec3f a, Vec3f b, Vec3f c, Vec2f uva, Vec2f uvb, Vec2f uvc, u16 mSlot, i32 srcFace) {
@@ -1336,7 +1336,7 @@ PlaneSliceResult sliceMeshWithPlane(const CanonicalMesh& input,
         Vec3f sA{}, sB{};
         bool hasSeg = false;
         clipSide(v, d, +1.0f, polyPos, sA, sB, hasSeg);
-        if (hasSeg && discardNegativeHalf && capCut) cutSegments.push_back({sA, sB});
+        if (hasSeg && discardNegativeHalf && capCut) cutSegments.push_back({sA, sB, static_cast<i32>(t), mSlot});
 
         for (size_t k = 1; k + 1 < polyPos.size(); ++k) {
             emitTri(polyPos[0].p, polyPos[k].p, polyPos[k + 1].p, polyPos[0].uv, polyPos[k].uv, polyPos[k + 1].uv, mSlot, static_cast<i32>(t));
@@ -1361,24 +1361,33 @@ PlaneSliceResult sliceMeshWithPlane(const CanonicalMesh& input,
         std::vector<u8> used(cutSegments.size(), 0u);
         std::vector<std::vector<Vec2d>> loops2D;
         std::vector<Vec3f> allCap3D;
+        std::vector<std::pair<i32, u16>> allCapMeta;
         for (size_t i = 0; i < cutSegments.size(); ++i) {
             if (used[i]) continue;
             used[i] = 1u;
+            const std::pair<i32, u16> initMeta{cutSegments[i].srcFace, cutSegments[i].mSlot};
             std::vector<Vec3f> chain{cutSegments[i].a, cutSegments[i].b};
+            std::vector<std::pair<i32, u16>> chainMeta{initMeta, initMeta};
             bool extended = true;
             while (extended) {
                 extended = false;
                 for (size_t j = 0; j < cutSegments.size(); ++j) {
                     if (used[j]) continue;
+                    const std::pair<i32, u16> segMeta{cutSegments[j].srcFace, cutSegments[j].mSlot};
                     if (length(cutSegments[j].a - chain.back()) < eps * 10.0f) {
-                        chain.push_back(cutSegments[j].b); used[j] = 1u; extended = true; break;
+                        chain.push_back(cutSegments[j].b);
+                        chainMeta.push_back(segMeta);
+                        used[j] = 1u; extended = true; break;
                     } else if (length(cutSegments[j].b - chain.back()) < eps * 10.0f) {
-                        chain.push_back(cutSegments[j].a); used[j] = 1u; extended = true; break;
+                        chain.push_back(cutSegments[j].a);
+                        chainMeta.push_back(segMeta);
+                        used[j] = 1u; extended = true; break;
                     }
                 }
             }
             if (chain.size() >= 4 && length(chain.back() - chain.front()) < eps * 10.0f) {
                 chain.pop_back();
+                chainMeta.pop_back();
             }
             if (chain.size() >= 3) {
                 std::vector<Vec2d> lp;
@@ -1397,8 +1406,10 @@ PlaneSliceResult sliceMeshWithPlane(const CanonicalMesh& input,
                 if (area2 < 0.0) {
                     std::reverse(lp.begin(), lp.end());
                     std::reverse(chain.begin(), chain.end());
+                    std::reverse(chainMeta.begin(), chainMeta.end());
                 }
                 for (const Vec3f& p : chain) allCap3D.push_back(p);
+                for (const auto& md : chainMeta) allCapMeta.push_back(md);
                 loops2D.push_back(std::move(lp));
             }
         }
@@ -1414,8 +1425,13 @@ PlaneSliceResult sliceMeshWithPlane(const CanonicalMesh& input,
             // Cap normal faces -n (outward from the positive half!)
             for (size_t t = 0; t + 2 < capT.size(); t += 3) {
                 const u32 ia = capT[t + 0], ib = capT[t + 2], ic = capT[t + 1];
+                std::pair<i32, u16> triMeta{-1, u16{0u}};
+                if (ia < allCapMeta.size()) triMeta = allCapMeta[ia];
+                else if (ib < allCapMeta.size()) triMeta = allCapMeta[ib];
+                else if (ic < allCapMeta.size()) triMeta = allCapMeta[ic];
+                else if (!allCapMeta.empty()) triMeta = allCapMeta.front();
                 emitTri(mapCapPt(ia), mapCapPt(ib), mapCapPt(ic),
-                        capV[ia].toFloat(), capV[ib].toFloat(), capV[ic].toFloat(), 0u, -1);
+                        capV[ia].toFloat(), capV[ib].toFloat(), capV[ic].toFloat(), triMeta.second, triMeta.first);
             }
         }
     }
