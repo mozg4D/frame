@@ -2481,9 +2481,28 @@ bool compileFastPatchTopology(const FastPatchCageInput& cage,
     const size_t Ecage = cage.edges.size();
     const size_t Fcage = cage.fills.size();
 
+    if (!std::isfinite(cage.approxAngle)) {
+        if (outError) *outError = "Non-finite FastPatch approxAngle";
+        return false;
+    }
+    if (!std::isfinite(options.lodScale)) {
+        if (outError) *outError = "Non-finite FastPatch lodScale";
+        return false;
+    }
+    for (const auto& v : cage.vertices) {
+        if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z)) {
+            if (outError) *outError = "Non-finite FastPatch cage vertex";
+            return false;
+        }
+    }
     for (size_t i = 0; i < Ecage; ++i) {
         if (cage.edges[i].a >= Vcage || cage.edges[i].b >= Vcage) {
             if (outError) *outError = "Edge endpoint vertex index out of bounds";
+            return false;
+        }
+        if (!std::isfinite(cage.edges[i].ha.x) || !std::isfinite(cage.edges[i].ha.y) || !std::isfinite(cage.edges[i].ha.z) ||
+            !std::isfinite(cage.edges[i].hb.x) || !std::isfinite(cage.edges[i].hb.y) || !std::isfinite(cage.edges[i].hb.z)) {
+            if (outError) *outError = "Non-finite FastPatch edge handle";
             return false;
         }
     }
@@ -2515,6 +2534,34 @@ bool compileFastPatchTopology(const FastPatchCageInput& cage,
     std::unordered_set<u32> dirtyEdges;
     if (hasReuseParams) {
         for (u32 e : reuse->dirtyEdges) dirtyEdges.insert(e);
+        for (size_t eid = 0; eid < Ecage; ++eid) {
+            if (dirtyEdges.contains(static_cast<u32>(eid))) continue;
+            const u32 oldN = reuse->oldEdgeSubdivs[eid];
+            if (oldN < 1u || oldN > kFastPatchMaxSubdiv) {
+                if (outError) *outError = "Invalid FastPatch reuse edge subdivision";
+                return false;
+            }
+            if (angular && oldN > 1u) {
+                const u32 oldOff = reuse->oldEdgeVertOffset[eid];
+                if (static_cast<size_t>(oldOff) < Vcage) {
+                    if (outError) *outError = "Invalid FastPatch reuse parameter offsets";
+                    return false;
+                }
+                const size_t relOff = static_cast<size_t>(oldOff) - Vcage;
+                const size_t need = static_cast<size_t>(oldN - 1u);
+                if (relOff > reuse->oldParameters.size() || need > reuse->oldParameters.size() - relOff) {
+                    if (outError) *outError = "Invalid FastPatch reuse parameter offsets";
+                    return false;
+                }
+                for (size_t j = 0; j < need; ++j) {
+                    const f64 tp = reuse->oldParameters[relOff + j];
+                    if (!std::isfinite(tp) || tp < 0.0 || tp > 1.0) {
+                        if (outError) *outError = "Invalid FastPatch reuse parameter value";
+                        return false;
+                    }
+                }
+            }
+        }
     }
 
     std::vector<std::vector<f64>> angularKnots(angular ? Ecage : 0);

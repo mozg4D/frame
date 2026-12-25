@@ -1158,6 +1158,7 @@ bool decodeSvgWeb(std::span<const u8> bytes,
     }
 
     size_t totalSegments = 0;
+    size_t totalVisits = 0;
     std::unordered_set<u32> trail;
 
     auto isSkippedTag = [](std::string_view k) -> bool {
@@ -1169,6 +1170,7 @@ bool decodeSvgWeb(std::span<const u8> bytes,
     };
 
     auto visit = [&](auto& self, u32 nodeIdx, i32 parentObjIdx, const SvgMat& matrix) -> void {
+        if (++totalVisits > 100000u) return;
         const XmlNode& e = doc.nodes[nodeIdx];
         const bool eNsOk = options.strictNamespace
                                ? (e.nsUri == kSvgNs)
@@ -1607,8 +1609,11 @@ struct ZipReader {
             return false;
         }
         const ZipEntryMeta& e = it->second;
+        constexpr u64 kMaxDecoded = 512ull * 1024ull * 1024ull;
+        if (e.length > kMaxDecoded || totalDecoded > kMaxDecoded - e.length) {
+            return fail("Package decoded data limit");
+        }
         totalDecoded += e.length;
-        if (totalDecoded > 512u * 1024u * 1024u) return fail("Package decoded data limit");
 
         const size_t off = static_cast<size_t>(e.offset);
         if (cdStart - e.offset < 30u || readU32LE(bytes.data() + off) != 0x04034B50u ||
@@ -1729,6 +1734,12 @@ bool parse3mfTransformAttr(const XmlNode& node, f64 units, std::array<f64, 12>& 
     constexpr std::array<f64, 16> axisInv = {1, 0, 0, 0,  0, 0,  1, 0,  0,-1, 0, 0,  0, 0, 0, 1};
     const auto r = mul4x4(mul4x4(axis, m), axisInv);
     outPacked = {r[0], r[1], r[2], r[4], r[5], r[6], r[8], r[9], r[10], r[12], r[13], r[14]};
+    for (f64 v : outPacked) {
+        if (!std::isfinite(v)) {
+            if (outError) *outError = "Non-finite 3MF transform";
+            return false;
+        }
+    }
     return true;
 }
 

@@ -638,9 +638,13 @@ struct StepEvaluator {
     }
 
     bool unitVec(const Vec3d& a, Vec3d& out) {
-        const f64 n = length(a);
-        if (n < 1e-14) return fail("zero direction");
-        out = a * (1.0 / n);
+        if (!std::isfinite(a.x) || !std::isfinite(a.y) || !std::isfinite(a.z)) return fail("non-finite direction");
+        const f64 m = std::max({std::abs(a.x), std::abs(a.y), std::abs(a.z)});
+        if (!(m > 0.0)) return fail("zero direction");
+        const Vec3d s = a * (1.0 / m);
+        const f64 sn = length(s);
+        if (!std::isfinite(sn) || !(sn > 0.0) || (m < 1e-14 && m * sn < 1e-14)) return fail("zero direction");
+        out = s * (1.0 / sn);
         return true;
     }
 
@@ -1310,7 +1314,9 @@ bool parseStepWeb(std::span<const u8> bytes,
             u32 nextId = 1u;
             std::vector<Vec3d> vPos;
             std::vector<std::string> vIdStr;
-            std::unordered_map<std::array<i64, 3>, u32, I64TripleHash> vGrid;
+            std::unordered_map<std::array<i64, 3>, std::vector<u32>, I64TripleHash> vGrid;
+            bool hasVOrigin = false;
+            Vec3d vOrigin{};
 
             struct SegRec {
                 std::string id;
@@ -1324,20 +1330,31 @@ bool parseStepWeb(std::span<const u8> bytes,
 
             auto addVertex = [&](const Vec3d& pRaw, u32& outIdx) -> bool {
                 const Vec3d P = ev.mm(pRaw);
-                const std::array<i64, 3> key{
-                    static_cast<i64>(std::llround(P.x / 1e-7)),
-                    static_cast<i64>(std::llround(P.y / 1e-7)),
-                    static_cast<i64>(std::llround(P.z / 1e-7))
+                if (!std::isfinite(P.x) || !std::isfinite(P.y) || !std::isfinite(P.z)) {
+                    return ev.fail("non-finite vertex");
+                }
+                if (!hasVOrigin) {
+                    hasVOrigin = true;
+                    vOrigin = P;
+                }
+                const Vec3d rel = P - vOrigin;
+                auto quantCoord = [](f64 v) -> i64 {
+                    const f64 q = v / 1e-7;
+                    if (!std::isfinite(q)) return 0;
+                    return static_cast<i64>(std::llround(std::clamp(q, -4.0e18, 4.0e18)));
                 };
-                if (auto it = vGrid.find(key); it != vGrid.end()) {
-                    if (length(vPos[it->second] - P) > 2e-7) return ev.fail("vertex precision collision");
-                    outIdx = it->second;
-                    return true;
+                const std::array<i64, 3> key{quantCoord(rel.x), quantCoord(rel.y), quantCoord(rel.z)};
+                auto& bucket = vGrid[key];
+                for (u32 cand : bucket) {
+                    if (length(vPos[cand] - P) <= 2e-7) {
+                        outIdx = cand;
+                        return true;
+                    }
                 }
                 const u32 idx = static_cast<u32>(vPos.size());
                 vPos.push_back(P);
                 vIdStr.push_back("v" + std::to_string(nextId++));
-                vGrid.emplace(key, idx);
+                bucket.push_back(idx);
                 outIdx = idx;
                 return true;
             };
@@ -1383,25 +1400,35 @@ bool parseStepWeb(std::span<const u8> bytes,
                     !evalFn(ta + (tb - ta) / 3.0, A) || !evalFn(ta + 2.0 * (tb - ta) / 3.0, B)) {
                     return ev.fail("invalid rational evaluation");
                 }
-                const Vec3d D = A * 27.0 - P * 8.0 - Q;
-                const Vec3d E = B * 27.0 - P - Q * 8.0;
-                outCp = {P, (D * 2.0 - E) * (1.0 / 18.0), (E * 2.0 - D) * (1.0 / 18.0), Q};
+                const Vec3d dQ = Q - P, dA = A - P, dB = B - P;
+                const Vec3d D = dA * 27.0 - dQ;
+                const Vec3d E = dB * 27.0 - dQ * 8.0;
+                outCp = {P, P + (D * 2.0 - E) * (1.0 / 18.0), P + (E * 2.0 - D) * (1.0 / 18.0), Q};
                 return true;
             };
 
             struct FittedPiece { RawEdgeRef ref; };
+            auto coordRoundoffTol = [](f64 baseTol, f64 maxAbsCoord) -> f64 {
+                return std::max(baseTol, maxAbsCoord * 16.0 * std::numeric_limits<f64>::epsilon());
+            };
             auto fitPiecesRec = [&](auto&& self, auto&& evalFn, const EdgeCurveMeta& baseMeta,
                                     f64 ta, f64 tb, std::vector<FittedPiece>& pieces, int depth) -> bool {
                 std::array<Vec3d, 4> cp{};
                 if (!fitCubic(evalFn, ta, tb, cp)) return false;
                 static constexpr f64 kTests[5] = {0.125, 0.25, 0.5, 0.75, 0.875};
+                const std::array<Vec3d, 4> cpOff{Vec3d{0.0, 0.0, 0.0}, cp[1] - cp[0], cp[2] - cp[0], cp[3] - cp[0]};
                 f64 maxErr = 0.0;
+                f64 maxAbs = 0.0;
+                for (const Vec3d& q : cp) {
+                    maxAbs = std::max({maxAbs, std::abs(q.x), std::abs(q.y), std::abs(q.z)});
+                }
                 for (f64 t : kTests) {
                     Vec3d target{};
                     if (!evalFn(ta + (tb - ta) * t, target)) return ev.fail("invalid rational evaluation");
-                    maxErr = std::max(maxErr, length(evalBezier(cp, t) - target));
+                    maxAbs = std::max({maxAbs, std::abs(target.x), std::abs(target.y), std::abs(target.z)});
+                    maxErr = std::max(maxErr, length(evalBezier(cpOff, t) - (target - cp[0])));
                 }
-                if (maxErr > ev.tolerance * 0.1 || length(cp[0] - cp[3]) < ev.tolerance * 0.01) {
+                if (maxErr > coordRoundoffTol(ev.tolerance * 0.1, maxAbs) || length(cp[0] - cp[3]) < ev.tolerance * 0.01) {
                     if (depth >= 16 || pieces.size() > 200000u) return ev.fail("curve approximation limit");
                     const f64 mid = (ta + tb) * 0.5;
                     return self(self, evalFn, baseMeta, ta, mid, pieces, depth + 1) &&
@@ -1442,7 +1469,10 @@ bool parseStepWeb(std::span<const u8> bytes,
                 }
                 Vec3d evalA{}, evalB{};
                 if (!c->evaluate(ta, evalA) || !c->evaluate(tb, evalB)) { ev.fail("invalid rational evaluation"); return nullptr; }
-                if (length(evalA - P) > ev.tolerance || length(evalB - Q) > ev.tolerance) {
+                const f64 maxEndA = std::max({std::abs(evalA.x), std::abs(evalA.y), std::abs(evalA.z), std::abs(P.x), std::abs(P.y), std::abs(P.z)});
+                const f64 maxEndB = std::max({std::abs(evalB.x), std::abs(evalB.y), std::abs(evalB.z), std::abs(Q.x), std::abs(Q.y), std::abs(Q.z)});
+                if (length(evalA - P) > coordRoundoffTol(ev.tolerance, maxEndA) ||
+                    length(evalB - Q) > coordRoundoffTol(ev.tolerance, maxEndB)) {
                     ev.fail("edge endpoints disagree with curve #" + std::to_string(r.ref));
                     return nullptr;
                 }
