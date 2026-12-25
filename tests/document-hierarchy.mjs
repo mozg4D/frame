@@ -399,6 +399,55 @@ export async function solidPlacement(host,call){
   return checks;
 }
 
+// Re-orienting around a zero pivot must leave the origin at its authored
+// position even when one world axis is much larger than the other two.
+export async function targetOrigin(host,call){
+  let checks=0;
+  const make=async(name,type)=>(await call('scene.create',{name,type})).hash;
+  const frame=([x,y,z],t=0)=>[1,0,0,0,0,Math.cos(t),Math.sin(t),0,0,-Math.sin(t),Math.cos(t),0,x,y,z,1];
+  for(const [label,kind,p,offset,angle] of [
+    ['near','group',[500,42.25,35.125],[0,100,0],0],
+    ['target','group',[2**54,42.25,35.125],[0,100,0],0],
+    ['inverse','group',[-(2**54),42.25,35.125],[0,0,100],0],
+    ['diagonal','group',[2**54,42.25,35.125],[100,100,100],0],
+    ['camera','render',[120,42.25,2**54],[100,0,0],.45],
+    ['mixed','render',[2**54,42.25,35.125],[0,0,100],.45],
+    ['small','group',[2**30,.000000125,-.000000375],[0,100,0],0],
+  ]){
+    await call('scene.new');
+    const owner=await make('Owner',kind),goal=await make('Locator','target');
+    const end=offset.map((x,i)=>p[i]+x);
+    await call('transform.setLiveBatch',{coordinates:'world',items:[
+      {id:owner,matrix:frame(p,angle)},{id:goal,matrix:frame(end)}]});
+    const capture=async stage=>{
+      const why=host+' '+label+' '+stage;
+      const info=await call('scene.inspect'),row=info.objects.find(o=>o.hash===owner);
+      const projected=(await call('view.project',{id:owner,point:[0,0,0]})).point;
+      const active=stage==='active'||stage==='undo';
+      const dir=active?offset.map(x=>x/Math.hypot(...offset)):[1,0,0];
+      const local=row.matrix.slice(9,12),w=row.worldMatrix;
+      assert.ok(w.slice(0,3).every((x,i)=>Math.abs(x-dir[i])<1e-12),why+' aimed X');
+      assert.ok(local.every((x,i)=>Math.abs(x-p[i])<1e-18),why+' authored position');
+      assert.deepEqual(w.slice(12,15),local,why+' evaluated origin');
+      assert.deepEqual(projected,local,why+' projected origin');
+      checks++;
+    };
+    await capture('free');
+    await call('scene.update',{id:goal,params:{object:owner}});
+    await capture('active');
+    await call('edit.history',{action:'clear'});
+    await call('scene.update',{id:goal,enabled:false});
+    await capture('disabled');
+    await call('edit.history',{action:'undo'});
+    await capture('undo');
+    await call('edit.history',{action:'redo'});
+    await capture('redo');
+  }
+  assert.equal(checks,35);
+  console.log('PASS',host,checks,'Target and camera origins, tiny offsets and distant coordinates');
+  return checks;
+}
+
 // The camera's authored roll survives every evaluation. Check the live
 // axes through both scene data and independent point projections.
 export async function cameraHorizon(host,call){

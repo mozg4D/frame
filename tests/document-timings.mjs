@@ -16,10 +16,11 @@ const creation=process.argv.includes('--creation');
 const target=process.argv.includes('--target');
 const link=process.argv.includes('--link');
 const aim=process.argv.includes('--aim');
+const origin=process.argv.includes('--origin');
 const horizon=process.argv.includes('--horizon');
 const freeze=process.argv.includes('--freeze');
 const hash=process.argv.includes('--hash');
-const modes=[nested,branches,history,precision,parent,replies,creation,target,link,aim,horizon,freeze,hash].filter(Boolean);
+const modes=[nested,branches,history,precision,parent,replies,creation,target,link,aim,origin,horizon,freeze,hash].filter(Boolean);
 assert.ok(modes.length<=1,'Choose one fixture per measurement');
 const warmup=modes.length?5:2,samples=modes.length?40:10;
 const ms=x=>Number(x.toFixed(4));
@@ -328,6 +329,55 @@ async function prepareFreeze(call,build) {
   };
 }
 
+// Re-enable a quarter turn at a distant origin. A rotation around that
+// origin cannot change even the two small components of the translation.
+async function prepareOrigin(call,build) {
+  await call('scene.new');
+  const make=async(name,type='group')=>(await call('scene.create',{name,type})).hash;
+  const owner=await make('Owner'),goal=await make('Goal','target');
+  for(let i=0;i<33;i++)await make('Unrelated '+i);
+  const p=[2**54,42.25,35.125];
+  const at=y=>[1,0,0,0,0,1,0,0,0,0,1,0,p[0],y,p[2],1];
+  await call('transform.setLiveBatch',{coordinates:'world',items:[
+    {id:owner,matrix:at(p[1])},{id:goal,matrix:at(p[1]+100)}]});
+  await call('scene.update',{id:goal,params:{object:owner}});
+  await call('scene.update',{id:goal,enabled:false});
+  const history=action=>call('edit.history',{action});
+  const modern=build.label!=='original';
+  if(modern)await history('clear');
+  return async()=>{
+    const durations={},sizes={};
+    let camera,correct=0;
+    async function step(key,name,args,active){
+      const start=performance.now();
+      const reply=await call(name,args);
+      durations[key]=ms(performance.now()-start);
+      const size=sizes[key]={request:bytes([name,args]),reply:bytes(reply)};
+      if(modern){
+        const status=await history('status');
+        assert.deepEqual([status.undoDepth,status.redoDepth],active?[1,0]:[0,1]);
+        size.historyBytes=status.historyBytes;
+      }
+      const scene=await call('scene.inspect'),row=scene.objects.find(o=>o.hash===owner);
+      assert.equal(scene.objects.length,35);
+      assert.equal(scene.objects.find(o=>o.hash===goal).enabled,active);
+      const w=row.worldMatrix;
+      const kept=p.every((x,i)=>row.matrix[9+i]===x&&w[12+i]===x);
+      if(build.label==='current'){
+        assert.ok(kept,key+' exact pivot');
+        assert.ok(Math.abs(w[0]-(active?0:1))<1e-12&&Math.abs(w[1]-(active?1:0))<1e-12);
+      }
+      correct+=Number(kept);
+      camera??=digest(JSON.stringify(scene.view.camera));
+    }
+    await step('origin','scene.update',{id:goal,enabled:true},true);
+    await step('undo','edit.history',{action:'undo'},false);
+    await step('redo','edit.history',{action:'redo'},true);
+    await history('undo');
+    return {durations,sizes,fixture:{camera,rows:35,correct}};
+  };
+}
+
 // Disable a Target on a rolled camera while preserving its authored basis.
 async function prepareHorizon(call,build) {
   await call('scene.new');
@@ -546,6 +596,7 @@ async function measure(build,backend,counters) {
   try {
     assert.equal((await host.call('diagnostics.frame')).coreSourceId,build.coreSourceId);
     const run=hash?()=>replayHash(host.call,build.label==='current'):
+      origin?await prepareOrigin(host.call,build):
       horizon?await prepareHorizon(host.call,build):
       freeze?await prepareFreeze(host.call,build):
       aim?await prepareAim(host.call,build):
@@ -580,7 +631,7 @@ async function measure(build,backend,counters) {
     assert.ok(Number.isSafeInteger(cpuCycles) && cpuCycles>0);
     const block={cpuCycles,cpuMs:ms(after.cpuMs-before.cpuMs),gpuEngineMs:ms(after.gpuEngineMs-before.gpuEngineMs),before,after};
     const summary=Object.fromEntries(Object.entries(raw).map(([name,r])=>[name,stats(r)]));
-    const metric=hash?'scene.export':horizon?'horizon':freeze?'freeze':aim?'aim':link?'link':creation||target?'create':parent?'assign':history?'redo':nested||branches?'inspect.nested':'scene.group';
+    const metric=hash?'scene.export':origin?'origin':horizon?'horizon':freeze?'freeze':aim?'aim':link?'link':creation||target?'create':parent?'assign':history?'redo':nested||branches?'inspect.nested':'scene.group';
     console.log(build.label,backend,metric,'median',summary[metric].median,'ms');
     return {build:build.label,backend,adapter:host.adapter,launchMs:ms(host.startup),fixture,coldMs,raw,summary,sizes,block};
   }finally{await host.close();}
@@ -608,7 +659,7 @@ await withBuilds(async builds=>{
       }
     }
     const report={machine,source,warmup,samples,builds:builds.map(({dir,...b})=>b),runs,review};
-    const name=hash?'hash':horizon?'horizon':freeze?'freeze':aim?'aim':link?'link':target?'target':creation?'creation':replies?'replies':parent?'parent':precision?'precision':history?'history':branches?'target-inspect':nested?'nested':'timings';
+    const name=hash?'hash':origin?'origin':horizon?'horizon':freeze?'freeze':aim?'aim':link?'link':target?'target':creation?'creation':replies?'replies':parent?'parent':precision?'precision':history?'history':branches?'target-inspect':nested?'nested':'timings';
     writeFileSync(join(output,'document-'+name+'.json'),JSON.stringify(report,null,2)+'\n');
     console.log('PASS',name,'timing signals for review',review.length);
   }finally{counters.close();}

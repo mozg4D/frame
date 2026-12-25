@@ -1,4 +1,5 @@
 #include "editor/parent_edit.hpp"
+#include "core/pure_math.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -19,12 +20,7 @@ bool freezeTargetLocal(TargetFreeze& row) {
     Mat4d inverse{};
     if (!Mat4d::tryInverseAffine(parent, inverse)) return false;
     auto frozen = Mat4d::mulAffine(inverse, world);
-    for (unsigned i = 0; i < 3; ++i) {
-        double shift = 0.;
-        for (unsigned j = 0; j < 3; ++j)
-            shift += (local.m[j * 4 + i] - frozen.m[j * 4 + i]) * row.pivot[j];
-        frozen.m[12 + i] = shift == 0. ? local.m[12 + i] : local.m[12 + i] + shift;
-    }
+    preservePivotTranslation(frozen, local, {row.pivot[0], row.pivot[1], row.pivot[2]});
     PackedFrame result{};
     if (!packLocal(frozen, result)) return false;
     row.local = result;

@@ -17,6 +17,7 @@ function instrument(path, edits) {
   if (!existsSync(file) || readFileSync(file,'utf8') !== source) writeFileSync(file,source);
 }
 instrument('core/pure_math.cpp', [
+  ['void preservePivotTranslation(Mat4d& frame, const Mat4d& original, Vec3d pivot) {', '    trace::gesture(61);'],
   ['    Mat4d constrainedW = world;', '    if (isCamera) trace::gesture(hasGoal ? 59 : 60);'],
 ]);
 instrument('editor/command_service.cpp', [
