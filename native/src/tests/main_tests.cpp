@@ -3649,17 +3649,30 @@ static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
                               uvGrid.find("\"ok\":true") != std::string::npos,
                               "U3l uv.unwrap accepts canonical atlas and grid methods");
 
-                        // C-124: mesh.edit rejects ParamSolid & Morph-tagged meshes without wiping Redo
+                        // C-124: mesh.edit rejects ParamSolid & Morph-Solve meshes, and adapts MorphTag in Modelling mode with Undo
                         const std::string tubeHex = scM.guids()[scM.toDense(tubeId)].toHex();
                         const std::string badMeshEditParam = editor::executeFrameAiJson(
                             "{\"op\":\"call\",\"tool\":\"mesh.edit\",\"args\":{\"id\":\"" + tubeHex + "\",\"op\":\"subdivide\"}}",
                             busM, scM);
-                        const std::string badMeshEditMorph = editor::executeFrameAiJson(
+                        if (MorphTag* mtS = scM.morphTag(eM)) mtS->mode = MorphMode::Solve;
+                        const std::string badMeshEditSolve = editor::executeFrameAiJson(
                             "{\"op\":\"call\",\"tool\":\"mesh.edit\",\"args\":{\"id\":\"" + eMH + "\",\"op\":\"subdivide\"}}",
                             busM, scM);
+                        if (MorphTag* mtMod = scM.morphTag(eM)) mtMod->mode = MorphMode::Modelling;
+                        const size_t preModV = msM[scM.meshIndices()[scM.toDense(eM)]].positions.size();
+                        const std::string okMeshEditMod = editor::executeFrameAiJson(
+                            "{\"op\":\"call\",\"tool\":\"mesh.edit\",\"args\":{\"id\":\"" + eMH + "\",\"op\":\"addPoint\",\"edge\":\"0:1\",\"t\":0.5}}",
+                            busM, scM);
+                        const size_t postModV = msM[scM.meshIndices()[scM.toDense(eM)]].positions.size();
+                        const size_t postModRest = scM.morphTag(eM) ? scM.morphTag(eM)->restPositions.size() : 0u;
+                        const bool undoModOk = scM.undo() &&
+                                               msM[scM.meshIndices()[scM.toDense(eM)]].positions.size() == preModV &&
+                                               scM.morphTag(eM) && scM.morphTag(eM)->restPositions.size() == preModV;
                         CHECK(badMeshEditParam.find("\"ok\":false") != std::string::npos &&
-                              badMeshEditMorph.find("\"ok\":false") != std::string::npos,
-                              "C-124 mesh.edit rejects ParamSolid and Morph-tagged meshes");
+                              badMeshEditSolve.find("\"ok\":false") != std::string::npos &&
+                              okMeshEditMod.find("\"ok\":true") != std::string::npos &&
+                              postModV > preModV && postModV == postModRest && undoModOk,
+                              "C-124 mesh.edit rejects ParamSolid/Morph-Solve and adapts MorphTag in Modelling mode with Undo");
 
                         // C-125: diagnostics.softSelection returns 32-hex GUID id
                         const std::string ssw = editor::executeFrameAiJson(
