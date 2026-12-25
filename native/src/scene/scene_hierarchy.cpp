@@ -2722,7 +2722,7 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
         }
         for (EntityId child : toDestroy) {
             if (recordUndo) hist.ops.push_back(HistoryEntityDeleteOp{snapshotEntity(child)});
-            destroyEntity(child);
+            destroyEntity(child, /*freezeTargetOwner=*/false);
         }
 
         EntitySnapshot after = before;
@@ -2848,7 +2848,7 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
             for (EntityId desc : toDestroy) {
                 if (!isAlive(desc)) continue;
                 if (recordUndo) hist.ops.push_back(HistoryEntityDeleteOp{snapshotEntity(desc)});
-                destroyEntity(desc);
+                destroyEntity(desc, /*freezeTargetOwner=*/false);
             }
 
             EntitySnapshot after = before;
@@ -3237,7 +3237,7 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
     for (EntityId desc : toDestroy) {
         if (!isAlive(desc)) continue;
         if (recordUndo) hist.ops.push_back(HistoryEntityDeleteOp{snapshotEntity(desc)});
-        destroyEntity(desc);
+        destroyEntity(desc, /*freezeTargetOwner=*/false);
     }
 
     EntitySnapshot after = before;

@@ -481,8 +481,10 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             oss << "{" << collabStatePrefix() << ",\"events\":[";
             bool first = true;
             for (const CollabEvent* ev : page) {
-                if (ev->type == "message" && !sess.empty() && !ev->toSessionId.empty() &&
-                    ev->toSessionId != sess && ev->sessionId != sess) continue;
+                // Private direct messages (non-empty toSessionId) are only visible to sender or recipient,
+                // never to anonymous polls or third-party sessions (C-65 / C29-01).
+                if (ev->type == "message" && !ev->toSessionId.empty() &&
+                    (sess.empty() || (ev->toSessionId != sess && ev->sessionId != sess))) continue;
                 if (!first) oss << ",";
                 first = false;
                 oss << "{\"cursor\":" << ev->cursor
@@ -558,6 +560,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             emitCollabEvent("request.queued", sid, "",
                             "\"requestId\":" + jsonEscapeStr(reqId) + ",\"name\":" + jsonEscapeStr(name));
 
+            const u64 docGenBefore = scene.documentGeneration();
             const u64 revBefore = liveDocRev();
             const std::string callPayload = "{\"op\":\"call\",\"tool\":" + jsonEscapeStr(name) +
                                             ",\"args\":" + (argsJson.empty() ? "{}" : argsJson) + "}";
@@ -565,12 +568,17 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             const std::string rawResp = executeFrameAiJson(callPayload, bus, scene, &status);
             const bool callOk = status.completed;
 
+            // Sync collaboration document token/epoch BEFORE recording finalDocumentId so
+            // commands like scene.new/scene.open report the live post-command document ID (C-65 / C29-02).
+            syncCollab();
+
             rec.finishedAtMs    = nowMs();
             rec.finalDocumentId = state->collabDocId;
             rec.ok              = callOk;
             rec.state           = callOk ? "complete" : "failed";
             if (callOk) {
-                if (liveDocRev() == revBefore && name != "scene.inspect" && name != "app.describe" && !name.starts_with("diagnostics.")) {
+                if (scene.documentGeneration() == docGenBefore && liveDocRev() == revBefore &&
+                    name != "scene.inspect" && name != "app.describe" && !name.starts_with("diagnostics.")) {
                     ++state->collabWriteBump;
                 }
                 rec.resultJson = rawResp;
@@ -583,7 +591,35 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 else rec.errorMessage = rawResp;
             }
             sess.requests[reqId] = rec;
-            syncCollab();
+            sess.requestOrder.push_back(reqId);
+            if (rec.resultAvailable) {
+                sess.cachedResultOrder.push_back(reqId);
+                sess.cachedResultBytes += rec.resultJson.size();
+            }
+            // Enforce advertised policy bounds: resultHistory <= 128 cached payloads, resultBytes <= 4 MiB (C-29 / C29-03).
+            while ((sess.cachedResultOrder.size() > 128u || sess.cachedResultBytes > 4194304u) &&
+                   !sess.cachedResultOrder.empty()) {
+                const std::string oldId = std::move(sess.cachedResultOrder.front());
+                sess.cachedResultOrder.pop_front();
+                if (auto oit = sess.requests.find(oldId); oit != sess.requests.end() && oit->second.resultAvailable) {
+                    const size_t sz = oit->second.resultJson.size();
+                    sess.cachedResultBytes = (sess.cachedResultBytes >= sz) ? (sess.cachedResultBytes - sz) : 0u;
+                    oit->second.resultJson.clear();
+                    oit->second.resultAvailable = false;
+                }
+            }
+            // Bound total stored receipt metadata per session so repeated calls cannot grow RAM unboundedly.
+            while (sess.requestOrder.size() > 512u) {
+                const std::string dropId = std::move(sess.requestOrder.front());
+                sess.requestOrder.pop_front();
+                if (auto dit = sess.requests.find(dropId); dit != sess.requests.end()) {
+                    if (dit->second.resultAvailable) {
+                        const size_t sz = dit->second.resultJson.size();
+                        sess.cachedResultBytes = (sess.cachedResultBytes >= sz) ? (sess.cachedResultBytes - sz) : 0u;
+                    }
+                    sess.requests.erase(dit);
+                }
+            }
             emitCollabEvent(callOk ? "request.complete" : "request.failed", sid, "",
                             "\"requestId\":" + jsonEscapeStr(reqId) + ",\"name\":" + jsonEscapeStr(name));
             return {true, formatReceipt(rec, true)};
@@ -908,6 +944,9 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                     pw.val   = *vl;
                     if (pw.field == "name") {
                         if (vl->kind != MiniJson::Kind::String) return {false, "name must be a string"};
+                        if (vl->sVal.size() > 4096u || vl->sVal.find('\0') != std::string::npos) {
+                            return {false, "INVALID_ARGUMENT: name exceeds 4096 bytes or contains NUL"};
+                        }
                         pw.beforeName = scene.names()[sl];
                         pw.afterName  = vl->sVal;
                     } else if (pw.field == "visible") {
@@ -920,6 +959,10 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                         pw.afterBool  = vl->bVal;
                     } else if (pw.field.starts_with("param:")) {
                         const std::string pName = pw.field.substr(6);
+                        if (scene.animation().findTrack(guid, AnimChannelKind::CustomProperty, pw.field) != nullptr ||
+                            scene.animation().findTrack(guid, AnimChannelKind::CustomProperty, pName) != nullptr) {
+                            return {false, "UNSUPPORTED: Animated field cannot be written directly via fields.write"};
+                        }
                         if (vl->kind != MiniJson::Kind::Number || !std::isfinite(vl->nVal)) {
                             return {false, "Numeric parameter requires a finite number"};
                         }
@@ -993,6 +1036,15 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                         parameterPlans[guid] = plan.size();
                     }
                     plan.push_back(std::move(pw));
+                }
+
+                // Cross-field invariant check on final aggregated parameters (C14-04b: Tube inner < outer).
+                for (const auto& pw : plan) {
+                    if (pw.publishParameters && pw.afterSolid &&
+                        pw.afterSolid->shape == SplineShapeType::Tube &&
+                        pw.afterSolid->innerDiameter >= pw.afterSolid->outerDiameter) {
+                        return {false, "INVALID_ARGUMENT: Tube inner diameter must be less than outer diameter"};
+                    }
                 }
 
                 auto applyPlan = [meshes](SceneStore& targetScene,

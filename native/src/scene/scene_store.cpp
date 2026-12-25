@@ -2758,15 +2758,15 @@ void SceneStore::refreshLastCreateUndoSnapshot(EntityId id, std::span<const Enti
     }
 }
 
-void SceneStore::destroyEntity(EntityId id) {
+void SceneStore::destroyEntity(EntityId id, bool freezeTargetOwner) {
     const u32 slot = handles_.toDense(id);
     if (slot == kInvalidU32) return;
 
     // Frame contract (AGENTS.md / W4C-04): deleting an active Target freezes the
     // constrained owner's evaluated affine pose into its authored local frame
-    // (direct destruction outside history replay; deleteEntitiesWithUndo freezes
-    // and records the paired TransformDeltaEntry before calling destroyEntity).
-    if (!historyReplay_ && (flags_[slot] & kEntityEnabled) != 0) {
+    // (direct destruction outside history replay; callers that already froze via
+    // freezeTargetsForRemovedEntities pass freezeTargetOwner=false, C-66).
+    if (freezeTargetOwner && !historyReplay_ && (flags_[slot] & kEntityEnabled) != 0) {
         if (auto tit = targetParams_.find(id.raw); tit != targetParams_.end() && tit->second.targetGuid.isValid()) {
             const EntityId ownerId = findByGuid(tit->second.targetGuid);
             if (ownerId.isValid() && ownerId != id && !isAncestorOf(ownerId, id)) {
@@ -2774,9 +2774,10 @@ void SceneStore::destroyEntity(EntityId id) {
                 if (ownerSlot != kInvalidU32) {
                     const u32 pSlot = parentSlots_[ownerSlot];
                     const bool parentInherits = (pSlot != kInvalidU32 && kinds_[pSlot] != EntityKind::Cloner);
+                    const Mat4d ownerW = computeLiveWorldTransform(ownerSlot);
                     const Mat4d frozenLocal = parentInherits
-                        ? Mat4d::mulAffine(Mat4d::inverseAffine(worldTransforms_[pSlot].metres()), worldTransforms_[ownerSlot].metres())
-                        : worldTransforms_[ownerSlot].metres();
+                        ? Mat4d::mulAffine(Mat4d::inverseAffine(computeLiveWorldTransform(pSlot)), ownerW)
+                        : ownerW;
                     localTransforms_[ownerSlot] = frozenLocal;
                     if (!dirtyTransform_[ownerSlot]) {
                         dirtyTransform_[ownerSlot] = 1;

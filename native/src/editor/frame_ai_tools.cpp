@@ -2252,7 +2252,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                                         delOp.detachedChildLocals.push_back(scene.localFrames()[scene.toDense(ch)]);
                                     }
                                 }
-                                scene.destroyEntity(delId);
+                                scene.destroyEntity(delId, /*freezeTargetOwner=*/false);
                                 he.ops.push_back(std::move(delOp));
                             }
                             scene.commitHistory(std::move(he));
@@ -2376,7 +2376,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                                 delOp.detachedChildLocals.push_back(scene.localFrames()[scene.toDense(ch)]);
                             }
                         }
-                        scene.destroyEntity(sid);
+                        scene.destroyEntity(sid, /*freezeTargetOwner=*/false);
                         he.ops.push_back(std::move(delOp));
                     }
                     scene.commitHistory(std::move(he));
@@ -2473,7 +2473,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                         delOp.detachedChildLocals.push_back(scene.localFrames()[scene.toDense(ch)]);
                     }
                 }
-                scene.destroyEntity(srcId);
+                scene.destroyEntity(srcId, /*freezeTargetOwner=*/false);
                 he.ops.push_back(std::move(delOp));
             }
             scene.commitHistory(std::move(he));
