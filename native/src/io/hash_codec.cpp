@@ -682,10 +682,11 @@ bool decodeHashBytes(std::span<const u8> bytes, HashDocument& outDoc, std::strin
             if (outError) *outError = "Duplicate HASH record ID";
             return false;
         }
+        const bool chunkableBase = (base == 0 || base == 3 || base == 4 || base == 5 || base == 6);
         const bool unsupported =
             !isValidBaseType(base) ||
             (enc & ~(255u | kFlagZip | kFlagPredict | kFlagChunked)) != 0 ||
-            ((enc & kFlagChunked) ? ((enc & (kFlagZip | kFlagPredict)) != 0)
+            ((enc & kFlagChunked) ? ((enc & (kFlagZip | kFlagPredict)) != 0 || !chunkableBase)
                                   : ((enc & kFlagPredict) && (!(enc & kFlagZip) || (base != 3 && base != 5))));
         index.emplace(id, IndexedRow{
             id, static_cast<RecordType>(base), enc, at + kHeaderBytes, static_cast<size_t>(len64), unsupported
@@ -694,7 +695,7 @@ bool decodeHashBytes(std::span<const u8> bytes, HashDocument& outDoc, std::strin
     }
     outDoc.totalRecordCount = index.size();
 
-    auto readRowPayload = [&](const IndexedRow& row, std::vector<u8>& outRaw) -> bool {
+    auto readRowPayload = [&](const IndexedRow& row, std::vector<u8>& outRaw, size_t maxDecoded = 0u) -> bool {
         outRaw.clear();
         if (row.unsupported) return false;
         const std::span<const u8> slice(bytes.data() + row.offset, row.length);
@@ -710,15 +711,48 @@ bool decodeHashBytes(std::span<const u8> bytes, HashDocument& outDoc, std::strin
             if (static_cast<u64>(blockCount) != expectedBlocks) return false;
             if (16ull + static_cast<u64>(blockCount) * 8ull > slice.size()) return false;
             if (rawLen > 1024ull * 1024ull * 1024ull) return false;
+            if (maxDecoded > 0u && rawLen > maxDecoded) {
+                if (outError) *outError = "HASH decoded record limit";
+                return false;
+            }
+            // Validate every chunk header, flag bit, and slice bound BEFORE allocating rawLen (C-110 / C54-07 / C55-04).
+            const bool canPredict = (row.type == RecordType::Uint32 || row.type == RecordType::Float32);
+            size_t checkFileAt = 16u + static_cast<size_t>(blockCount) * 8u;
+            u64    checkRawAt  = 0u;
+            for (u32 b = 0; b < blockCount; ++b) {
+                if (checkRawAt >= rawLen) return false;
+                const u32 storedLen = readU32LE(slice.data() + 16 + b * 8);
+                const u32 bFlags    = readU32LE(slice.data() + 20 + b * 8);
+                const u64 expectedRaw = std::min<u64>(blockRawBytes, rawLen - checkRawAt);
+                const bool validFlags = (bFlags == 0u) || (bFlags == kFlagZip) ||
+                                        (canPredict && bFlags == (kFlagZip | kFlagPredict));
+                if (!validFlags) {
+                    if (outError) *outError = "Unsupported HASH chunk encoding";
+                    return false;
+                }
+                if (bFlags == 0u && storedLen != expectedRaw) {
+                    if (outError) *outError = "Invalid HASH chunk length";
+                    return false;
+                }
+                if (storedLen > slice.size() - checkFileAt) {
+                    if (outError) *outError = "Invalid HASH chunk table";
+                    return false;
+                }
+                checkFileAt += storedLen;
+                checkRawAt  += expectedRaw;
+            }
+            if (checkFileAt != slice.size() || checkRawAt != rawLen) {
+                if (outError) *outError = "Trailing HASH chunk bytes";
+                return false;
+            }
+
             outRaw.resize(static_cast<size_t>(rawLen));
             size_t fileAt = 16u + static_cast<size_t>(blockCount) * 8u;
             size_t rawAt  = 0;
             for (u32 b = 0; b < blockCount; ++b) {
-                if (rawAt >= rawLen) return false;
                 const u32 storedLen = readU32LE(slice.data() + 16 + b * 8);
                 const u32 bFlags    = readU32LE(slice.data() + 20 + b * 8);
                 const size_t expectedRaw = static_cast<size_t>(std::min<u64>(blockRawBytes, rawLen - rawAt));
-                if (fileAt + storedLen > slice.size()) return false;
                 const std::span<const u8> bSlice(slice.data() + fileAt, storedLen);
                 std::vector<u8> tmp, restored;
                 if (bFlags & kFlagZip) {
@@ -730,7 +764,6 @@ bool decodeHashBytes(std::span<const u8> bytes, HashDocument& outDoc, std::strin
                     if (tmp.size() != expectedRaw) return false;
                     std::memcpy(outRaw.data() + rawAt, tmp.data(), expectedRaw);
                 } else {
-                    if (storedLen != expectedRaw) return false;
                     std::memcpy(outRaw.data() + rawAt, bSlice.data(), expectedRaw);
                 }
                 fileAt += storedLen;
@@ -739,9 +772,16 @@ bool decodeHashBytes(std::span<const u8> bytes, HashDocument& outDoc, std::strin
             return fileAt == slice.size() && rawAt == static_cast<size_t>(rawLen);
         }
 
+        if (!(row.encoding & kFlagZip) && maxDecoded > 0u && slice.size() > maxDecoded) {
+            if (outError) *outError = "HASH decoded record limit";
+            return false;
+        }
         std::vector<u8> tmp;
         if (row.encoding & kFlagZip) {
-            if (!io::gzipDecompress(slice, tmp, 0, outError)) return false;
+            const size_t gzLimit = maxDecoded > 0u
+                                       ? ((row.encoding & kFlagPredict) ? (maxDecoded * 2u + 64u) : maxDecoded)
+                                       : 0u;
+            if (!io::gzipDecompress(slice, tmp, gzLimit, outError)) return false;
         } else {
             tmp.assign(slice.begin(), slice.end());
         }
@@ -750,22 +790,26 @@ bool decodeHashBytes(std::span<const u8> bytes, HashDocument& outDoc, std::strin
         } else {
             outRaw = std::move(tmp);
         }
+        if (maxDecoded > 0u && outRaw.size() > maxDecoded) {
+            if (outError) *outError = "HASH decoded record limit";
+            return false;
+        }
         const u32 width = typeWidth(row.type);
         return width > 0 && (outRaw.size() % width) == 0;
     };
 
     std::unordered_set<Guid128, Guid128Hash> consumedIds;
-    auto readTyped = [&](Guid128 id, RecordType expectedType, std::vector<u8>& outRaw) -> bool {
+    auto readTyped = [&](Guid128 id, RecordType expectedType, std::vector<u8>& outRaw, size_t maxDecoded = 0u) -> bool {
         auto it = index.find(id);
         if (it == index.end()) return false;
         if (it->second.type != expectedType) return false;
         consumedIds.insert(id);
-        return readRowPayload(it->second, outRaw);
+        return readRowPayload(it->second, outRaw, maxDecoded);
     };
 
-    auto readIds = [&](Guid128 id, std::vector<Guid128>& outIds) -> bool {
+    auto readIds = [&](Guid128 id, std::vector<Guid128>& outIds, size_t maxDecoded = 0u) -> bool {
         std::vector<u8> raw;
-        if (!readTyped(id, RecordType::Ids, raw)) return false;
+        if (!readTyped(id, RecordType::Ids, raw, maxDecoded)) return false;
         const size_t n = raw.size() / 16;
         outIds.resize(n);
         for (size_t i = 0; i < n; ++i) outIds[i] = Guid128::fromWireBytes(raw.data() + i * 16);
@@ -792,7 +836,7 @@ bool decodeHashBytes(std::span<const u8> bytes, HashDocument& outDoc, std::strin
     // 1. Validate schema version == 1
     {
         std::vector<u8> verRaw;
-        if (!readTyped(K::version, RecordType::Uint32, verRaw) || verRaw.size() != 4) {
+        if (!readTyped(K::version, RecordType::Uint32, verRaw, 4u) || verRaw.size() != 4) {
             if (outError) *outError = "Missing or invalid HASH schema version";
             return false;
         }
@@ -846,10 +890,11 @@ bool decodeHashBytes(std::span<const u8> bytes, HashDocument& outDoc, std::strin
         }
     }
 
-    // 4. Objects list (K::all)
+    // 4. Objects list (K::all) — match PWA FrameHash.ownerIds bound (rows.size * 3 * 16, C-110 / C55-04).
     std::vector<Guid128> objIds;
-    if (!readIds(K::all, objIds)) {
-        if (outError) *outError = "Missing HASH object list (K.all)";
+    const size_t maxAllBytes = std::max<size_t>(index.size(), 1u) * 3u * 16u;
+    if (!readIds(K::all, objIds, maxAllBytes)) {
+        if (outError && outError->empty()) *outError = "Missing HASH object list (K.all)";
         return false;
     }
     {
@@ -1145,9 +1190,13 @@ u8 ownerFields(u8 type, std::string_view name, bool hasParent, u8 flags,
 bool appendHashRecord(std::vector<u8>& out, Guid128 id, RecordType type, std::span<const u8> raw, bool compress) {
     const u32 width = typeWidth(type);
     if (!width || raw.size() % width) return false;
-    // Stream each large typed record into the destination. Reserve the
-    // wire table first. Offsets survive vector growth while pointers do not.
-    if (compress && raw.size() > kChunkBytes &&
+    // Stream each large typed binary array record into the destination.
+    // Text (7) and Value (8) MUST NOT use kFlagChunked because PWA FrameHash.index
+    // only allows chunked encoding on [Bytes, Uint32, Ids, Float32, Float64] (C-110 / C54-07).
+    const bool chunkableType = (type == RecordType::Bytes || type == RecordType::Uint32 ||
+                                type == RecordType::Ids || type == RecordType::Float32 ||
+                                type == RecordType::Float64);
+    if (compress && chunkableType && raw.size() > kChunkBytes &&
         !(type == RecordType::Bytes && isPrecompressedImage(raw))) {
         const u32 blockRaw = std::max(width, (kChunkBytes / width) * width);
         const auto blocks = 1 + (raw.size() - 1) / blockRaw;
@@ -1256,6 +1305,86 @@ u8 webShadingIndexToNative(u8 webIdx) {
 
 namespace {
 
+std::string jsonEscapeAuthorStr(std::string_view s) {
+    std::string out;
+    out.reserve(s.size() + 2u);
+    out.push_back('"');
+    for (unsigned char c : s) {
+        switch (c) {
+        case '"':  out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\b': out += "\\b";  break;
+        case '\f': out += "\\f";  break;
+        case '\n': out += "\\n";  break;
+        case '\r': out += "\\r";  break;
+        case '\t': out += "\\t";  break;
+        default:
+            if (c < 0x20u) {
+                char hexBuf[8];
+                std::snprintf(hexBuf, sizeof(hexBuf), "\\u%04x", static_cast<unsigned>(c));
+                out += hexBuf;
+            } else {
+                out.push_back(static_cast<char>(c));
+            }
+            break;
+        }
+    }
+    out.push_back('"');
+    return out;
+}
+
+bool parseJsonAuthorStr(std::string_view sv, size_t& p, size_t end, std::string& out) {
+    while (p < end && std::isspace(static_cast<unsigned char>(sv[p]))) ++p;
+    if (p >= end || sv[p] != '"') return false;
+    ++p;
+    out.clear();
+    while (p < end && sv[p] != '"') {
+        if (sv[p] == '\\') {
+            if (p + 1u >= end) return false;
+            const char esc = sv[++p];
+            ++p;
+            switch (esc) {
+            case '"':  out.push_back('"');  break;
+            case '\\': out.push_back('\\'); break;
+            case '/':  out.push_back('/');  break;
+            case 'b':  out.push_back('\b'); break;
+            case 'f':  out.push_back('\f'); break;
+            case 'n':  out.push_back('\n'); break;
+            case 'r':  out.push_back('\r'); break;
+            case 't':  out.push_back('\t'); break;
+            case 'u': {
+                if (p + 4u > end) return false;
+                u32 cp = 0u;
+                for (int k = 0; k < 4; ++k) {
+                    const char h = sv[p++];
+                    cp <<= 4u;
+                    if (h >= '0' && h <= '9') cp |= static_cast<u32>(h - '0');
+                    else if (h >= 'a' && h <= 'f') cp |= static_cast<u32>(10 + (h - 'a'));
+                    else if (h >= 'A' && h <= 'F') cp |= static_cast<u32>(10 + (h - 'A'));
+                    else return false;
+                }
+                if (cp < 0x80u) out.push_back(static_cast<char>(cp));
+                else if (cp < 0x800u) {
+                    out.push_back(static_cast<char>(0xC0u | (cp >> 6u)));
+                    out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+                } else {
+                    out.push_back(static_cast<char>(0xE0u | (cp >> 12u)));
+                    out.push_back(static_cast<char>(0x80u | ((cp >> 6u) & 0x3Fu)));
+                    out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+                }
+                break;
+            }
+            default: out.push_back(esc); break;
+            }
+        } else {
+            out.push_back(sv[p++]);
+        }
+    }
+    if (p >= end || sv[p] != '"') return false;
+    ++p;
+    return true;
+}
+
 // Parse FrameAuthorData envelope (supports BOTH canonical web array-of-records + retired AND legacy native object-map!)
 void importAuthorDataEnvelope(const FrameValue& adVal, Guid128 ownerGuid, SceneStore& scene) {
     if (adVal.kind != FrameValue::Kind::Object) return;
@@ -1337,15 +1466,17 @@ void importAuthorDataEnvelope(const FrameValue& adVal, Guid128 ownerGuid, SceneS
                     encodeFrameValue(*refs, ar.rawRefsValue);
                     for (const auto& rf : refs->arrayVal) {
                         if (rf.kind == FrameValue::Kind::String) {
-                            ar.refsJson.push_back("\"" + rf.strVal + "\"");
+                            ar.refsJson.push_back(jsonEscapeAuthorStr(rf.strVal));
                         } else if (rf.kind == FrameValue::Kind::Object) {
                             std::string s = "{";
                             for (size_t ri = 0; ri < rf.objectVal.size(); ++ri) {
                                 if (ri > 0) s += ",";
-                                s += "\"" + rf.objectVal[ri].first + "\":";
+                                s += jsonEscapeAuthorStr(rf.objectVal[ri].first);
+                                s += ":";
                                 const auto& fv = rf.objectVal[ri].second;
-                                if (fv.kind == FrameValue::Kind::String) s += "\"" + fv.strVal + "\"";
+                                if (fv.kind == FrameValue::Kind::String) s += jsonEscapeAuthorStr(fv.strVal);
                                 else if (fv.kind == FrameValue::Kind::Bool) s += (fv.boolVal ? "true" : "false");
+                                else if (fv.kind == FrameValue::Kind::Null) s += "null";
                                 else s += std::to_string(fv.asNumber(0.0));
                             }
                             s += "}";
@@ -1404,38 +1535,31 @@ FrameValue exportAuthorDataEnvelope(const AuthorEnvelope& env) {
                 while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) sv.remove_prefix(1);
                 while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) sv.remove_suffix(1);
                 if (sv.size() >= 2u && sv.front() == '"' && sv.back() == '"') {
-                    refsArr.arrayVal.push_back(makeStr(std::string(sv.substr(1, sv.size() - 2u))));
+                    size_t sp = 0u;
+                    std::string parsed;
+                    if (parseJsonAuthorStr(sv, sp, sv.size(), parsed) && sp == sv.size()) {
+                        refsArr.arrayVal.push_back(makeStr(std::move(parsed)));
+                    } else {
+                        refsArr.arrayVal.push_back(makeStr(std::string(sv.substr(1, sv.size() - 2u))));
+                    }
                 } else if (sv.size() >= 2u && sv.front() == '{' && sv.back() == '}') {
                     FrameValue obj{}; obj.kind = FrameValue::Kind::Object;
                     size_t p = 1u;
                     const size_t end = sv.size() - 1u;
                     auto skipWs = [&]() { while (p < end && std::isspace(static_cast<unsigned char>(sv[p]))) ++p; };
-                    auto parseStr = [&](std::string& out) -> bool {
-                        skipWs();
-                        if (p >= end || sv[p] != '"') return false;
-                        ++p;
-                        out.clear();
-                        while (p < end && sv[p] != '"') {
-                            if (sv[p] == '\\' && p + 1u < end) { ++p; out.push_back(sv[p++]); }
-                            else out.push_back(sv[p++]);
-                        }
-                        if (p >= end || sv[p] != '"') return false;
-                        ++p;
-                        return true;
-                    };
                     bool okObj = true;
                     while (p < end) {
                         skipWs();
                         if (p >= end) break;
                         std::string k;
-                        if (!parseStr(k)) { okObj = false; break; }
+                        if (!parseJsonAuthorStr(sv, p, end, k)) { okObj = false; break; }
                         skipWs();
                         if (p >= end || sv[p] != ':') { okObj = false; break; }
                         ++p;
                         skipWs();
                         if (p < end && sv[p] == '"') {
                             std::string v;
-                            if (!parseStr(v)) { okObj = false; break; }
+                            if (!parseJsonAuthorStr(sv, p, end, v)) { okObj = false; break; }
                             obj.objectVal.emplace_back(std::move(k), makeStr(std::move(v)));
                         } else if (sv.substr(p).starts_with("true")) {
                             FrameValue bv{}; bv.kind = FrameValue::Kind::Bool; bv.boolVal = true;
@@ -1445,6 +1569,10 @@ FrameValue exportAuthorDataEnvelope(const AuthorEnvelope& env) {
                             FrameValue bv{}; bv.kind = FrameValue::Kind::Bool; bv.boolVal = false;
                             obj.objectVal.emplace_back(std::move(k), std::move(bv));
                             p += 5u;
+                        } else if (sv.substr(p).starts_with("null")) {
+                            FrameValue nv{}; nv.kind = FrameValue::Kind::Null;
+                            obj.objectVal.emplace_back(std::move(k), std::move(nv));
+                            p += 4u;
                         } else {
                             const std::string numBuf(sv.substr(p, end - p));
                             char* ne = nullptr;
@@ -1768,27 +1896,36 @@ bool importHashToSceneImpl(const HashDocument& doc,
     }
 
     // Stable depth-sorted topological order: parents precede children while siblings preserve exact K::all order (BUG-C018)
+    // Iterative depth computation (O(1) stack on arbitrarily deep hierarchies, C-116 / C55-05)
     std::vector<u32> depths(doc.objects.size(), 0u);
     std::vector<u8> depthState(doc.objects.size(), 0u);
-    auto calcDepth = [&](auto& self, size_t idx) -> u32 {
-        if (depthState[idx] == 2u) return depths[idx];
-        if (depthState[idx] == 1u) return 0u; // Cycle guard
-        depthState[idx] = 1u;
-        u32 d = 0u;
-        const Guid128 p = doc.objects[idx].parent;
-        if (p.isValid()) {
-            auto it = objIdxById.find(p);
-            if (it != objIdxById.end()) d = 1u + self(self, it->second);
+    std::vector<size_t> depthChain;
+    for (size_t start = 0; start < doc.objects.size(); ++start) {
+        if (depthState[start] == 2u) continue;
+        depthChain.clear();
+        size_t cur = start;
+        u32 baseDepth = 0u;
+        while (true) {
+            if (depthState[cur] == 2u) { baseDepth = depths[cur] + 1u; break; }
+            if (depthState[cur] == 1u) { baseDepth = 0u; break; } // Cycle guard
+            depthState[cur] = 1u;
+            depthChain.push_back(cur);
+            const Guid128 p = doc.objects[cur].parent;
+            if (p.isValid()) {
+                auto it = objIdxById.find(p);
+                if (it != objIdxById.end()) { cur = it->second; continue; }
+            }
+            baseDepth = 0u;
+            break;
         }
-        depths[idx] = d;
-        depthState[idx] = 2u;
-        return d;
-    };
-    std::vector<size_t> order(doc.objects.size());
-    for (size_t i = 0; i < doc.objects.size(); ++i) {
-        order[i] = i;
-        calcDepth(calcDepth, i);
+        for (size_t ci = depthChain.size(); ci-- > 0;) {
+            const size_t ni = depthChain[ci];
+            depths[ni] = baseDepth++;
+            depthState[ni] = 2u;
+        }
     }
+    std::vector<size_t> order(doc.objects.size());
+    for (size_t i = 0; i < doc.objects.size(); ++i) order[i] = i;
     std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
         return depths[a] < depths[b];
     });
@@ -3399,34 +3536,9 @@ bool importHashToSceneImpl(const HashDocument& doc,
         if (meshIdx == kInvalidU32) ++outResult.skippedEmptyNodes;
     }
 
-    // On HASH Merge with colliding GUIDs, remap internal cross-entity references
+    // 1. On HASH Merge with colliding GUIDs, remap internal cross-entity references
     // (Target, Instance, Cloner, SplinePhysics colliders, AuthorData refsJson) to the freshly
-    // created merged GUIDs BEFORE recording HistoryEntityCreateOp snapshots or evaluating! (C5-08, C-81)
-    // Break any cyclic Instance or Target links imported from untrusted .hash files before hierarchy eval
-    // (and before merge Undo snapshots are recorded, C50-02).
-    for (const auto& [_, eid] : entityByGuid) {
-        if (!scene.isAlive(eid)) continue;
-        const u32 sl = scene.toDense(eid);
-        if (scene.kinds()[sl] == EntityKind::Instance) {
-            if (const auto* ip = scene.instanceParams(eid); ip && ip->sourceGuid.isValid()) {
-                const EntityId srcObj = scene.findByGuid(ip->sourceGuid);
-                if (srcObj.isValid() && !scene.isInstanceLinkValid(eid, srcObj, scene.parentOf(eid))) {
-                    InstanceParams next = *ip;
-                    next.sourceGuid = Guid128{};
-                    scene.setInstanceParams(eid, next, false);
-                }
-            }
-        } else if (scene.kinds()[sl] == EntityKind::Target) {
-            if (const auto* tp = scene.targetParams(eid); tp && tp->targetGuid.isValid()) {
-                if (!scene.validTargetGraph(eid, scene.parentOf(eid), tp->targetGuid)) {
-                    TargetParams next = *tp;
-                    next.targetGuid = Guid128{};
-                    scene.setTargetParams(eid, next, false);
-                }
-            }
-        }
-    }
-
+    // created merged GUIDs BEFORE cycle breaking, Undo snapshots, or evaluation! (C5-08, C-81)
     if (merge && !mergeCreatedEntities.empty()) {
         std::vector<std::pair<std::string, std::string>> hexRemap;
         for (const auto& [oldG, mappedEid] : entityByGuid) {
@@ -3447,24 +3559,11 @@ bool importHashToSceneImpl(const HashDocument& doc,
             if (!scene.isAlive(eid)) continue;
             if (const auto* tp = scene.targetParams(eid)) {
                 TargetParams next = *tp;
-                bool changed = remapMergedGuid(next.targetGuid);
-                if (next.targetGuid.isValid() && !scene.validTargetGraph(eid, scene.parentOf(eid), next.targetGuid)) {
-                    next.targetGuid = Guid128{};
-                    changed = true;
-                }
-                if (changed) scene.setTargetParams(eid, next, false);
+                if (remapMergedGuid(next.targetGuid)) scene.setTargetParams(eid, next, false);
             }
             if (const auto* ip = scene.instanceParams(eid)) {
                 InstanceParams next = *ip;
-                bool changed = remapMergedGuid(next.sourceGuid);
-                if (next.sourceGuid.isValid()) {
-                    const EntityId srcObj = scene.findByGuid(next.sourceGuid);
-                    if (srcObj.isValid() && !scene.isInstanceLinkValid(eid, srcObj, scene.parentOf(eid))) {
-                        next.sourceGuid = Guid128{};
-                        changed = true;
-                    }
-                }
-                if (changed) scene.setInstanceParams(eid, next, false);
+                if (remapMergedGuid(next.sourceGuid)) scene.setInstanceParams(eid, next, false);
             }
             if (const auto* cp = scene.clonerParams(eid)) {
                 ClonerParams next = *cp;
@@ -3499,7 +3598,61 @@ bool importHashToSceneImpl(const HashDocument& doc,
                     if (adChanged) scene.authorData().restoreEnvelope(eg, std::move(updated));
                 }
             }
-            if (recordUndo) mergeHist.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(eid)});
+        }
+    }
+
+    // 2. Deterministic incremental cycle breaker (C50-02, C-108 / C53-01):
+    // Temporarily detach all imported Instance/Target links and re-attach one by one
+    // in deterministic authored order so an unrelated cycle elsewhere in the file NEVER
+    // wipes innocent valid Targets or Instances!
+    {
+        std::vector<std::pair<EntityId, Guid128>> pendingInstances;
+        std::vector<std::pair<EntityId, Guid128>> pendingTargets;
+        for (size_t oi : order) {
+            auto it = entityByGuid.find(doc.objects[oi].id);
+            if (it == entityByGuid.end() || !scene.isAlive(it->second)) continue;
+            const EntityId eid = it->second;
+            const u32 sl = scene.toDense(eid);
+            if (scene.kinds()[sl] == EntityKind::Instance) {
+                if (const auto* ip = scene.instanceParams(eid); ip && ip->sourceGuid.isValid()) {
+                    pendingInstances.emplace_back(eid, ip->sourceGuid);
+                    InstanceParams cleared = *ip;
+                    cleared.sourceGuid = Guid128{};
+                    scene.setInstanceParams(eid, cleared, false);
+                }
+            } else if (scene.kinds()[sl] == EntityKind::Target) {
+                if (const auto* tp = scene.targetParams(eid); tp && tp->targetGuid.isValid()) {
+                    pendingTargets.emplace_back(eid, tp->targetGuid);
+                    TargetParams cleared = *tp;
+                    cleared.targetGuid = Guid128{};
+                    scene.setTargetParams(eid, cleared, false);
+                }
+            }
+        }
+        for (const auto& [eid, savedSrc] : pendingInstances) {
+            const EntityId srcObj = scene.findByGuid(savedSrc);
+            if (!srcObj.isValid() || scene.isInstanceLinkValid(eid, srcObj, scene.parentOf(eid))) {
+                if (const auto* ip = scene.instanceParams(eid)) {
+                    InstanceParams restored = *ip;
+                    restored.sourceGuid = savedSrc;
+                    scene.setInstanceParams(eid, restored, false);
+                }
+            }
+        }
+        for (const auto& [eid, savedTgt] : pendingTargets) {
+            if (scene.validTargetGraph(eid, scene.parentOf(eid), savedTgt)) {
+                if (const auto* tp = scene.targetParams(eid)) {
+                    TargetParams restored = *tp;
+                    restored.targetGuid = savedTgt;
+                    scene.setTargetParams(eid, restored, false);
+                }
+            }
+        }
+    }
+
+    if (merge && recordUndo && !mergeCreatedEntities.empty()) {
+        for (EntityId eid : mergeCreatedEntities) {
+            if (scene.isAlive(eid)) mergeHist.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(eid)});
         }
     }
 
@@ -4756,7 +4909,6 @@ bool exportSceneToHash(const SceneStore& scene,
         output.reserve(output.size() + static_cast<size_t>(predicted));
 
     std::vector<u8> targetBytes;
-    std::unordered_set<Guid128, Guid128Hash> usedExportTagUids;
     for (u32 authoredIndex = 0; authoredIndex < order.size; ++authoredIndex) {
         const u32 i = order[authoredIndex];
         const Guid128 oid = guids[i];
@@ -5287,15 +5439,11 @@ bool exportSceneToHash(const SceneStore& scene,
                         break;
                     }
                 }
-                if (!usedExportTagUids.insert(chosen).second) {
-                    chosen = fallback;
-                    while (!usedExportTagUids.insert(chosen).second) {
-                        chosen.hi ^= 0xBF58476D1CE4E5B9ull;
-                        chosen.lo += 0x9E3779B97F4A7C15ull;
-                        if (!chosen.isValid()) chosen.lo = 1ull;
-                    }
-                }
-                return chosen;
+                // Share the unified claimTag/usedTagUids registry with MaterialFaceTag and UV tags
+                // so no two exported tag records can ever collide (C-109 / C53-02).
+                if (claimTag(chosen)) return chosen;
+                if (chosen != fallback && claimTag(fallback)) return fallback;
+                return makeUniqueTagUid(oid, chosen, 0x52455441494E4544ull, static_cast<u64>(ordinal));
             };
             if (const MorphTag* mt = scene.morphTag(eids[i])) {
                 const Guid128 morphUid{oid.hi ^ 0x4D4F525048544147ull, oid.lo ^ 0x517CC1B727220A95ull};

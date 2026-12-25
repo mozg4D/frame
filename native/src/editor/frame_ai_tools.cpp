@@ -2931,6 +2931,13 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             if (par.isValid() && !keepRaw.contains(par.raw)) {
                 snap.parentGuid = Guid128{};
                 snap.local = scene.liveWorldFrame(scene.toDense(eid));
+                if (snap.materialId == kInvalidU32) {
+                    const u32 effMat = scene.effectiveMaterialId(eid);
+                    if (effMat != kInvalidU32 && effMat < scene.materials().size()) {
+                        snap.materialId = effMat;
+                        snap.colorRgba8 = scene.materials()[effMat].previewRgba8();
+                    }
+                }
             }
             subset.restoreEntitySnapshot(snap);
         }

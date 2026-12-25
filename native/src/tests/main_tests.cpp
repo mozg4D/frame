@@ -249,19 +249,27 @@ static void testCoreMath() {
         CHECK(dPol < 1e-12, "B-23 polarDecomposeBasis converges for (1, 1e-16, 1e-16) aspect ratio");
     }
 
-    // 7. B-13: editor::placePosition double-double rotated parent & sub-ULP pivot precision
+    // 7. B-13: editor::placePosition double-double rotated parent, refined inverse column & sub-ULP pivot precision
     {
         const Mat4d parRot = Mat4d::rotationY(kPiD * 0.25);
+        const f64 c45 = std::cos(kPiD * 0.25);
+        const f64 s45 = std::sin(kPiD * 0.25);
+        editor::PositionChange ch54{};
+        const f64 dist54 = static_cast<f64>(1ull << 54);
+        const auto r54 = editor::placePosition(Mat4d::translation({dist54 * c45, 0.0, dist54 * s45}),
+                                               parRot, {0.0, 0.0, 0.0}, 0u, 42.25, false, ch54);
+        CHECK(r54 == editor::PositionResult::Changed && std::abs(parRot.transformPoint(ch54.after).x - 42.25) < 1e-11,
+              "B-13 placePosition avoids 2^54 rotated-parent cancellation across libm");
+
         editor::PositionChange ch45{};
         const auto r45 = editor::placePosition(Mat4d::translation({static_cast<f64>(1ull << 45), 0.0, 0.0}),
                                                parRot, {0.0, 0.0, 0.0}, 0u, 42.25, false, ch45);
-        CHECK(r45 == editor::PositionResult::Changed && std::abs(parRot.transformPoint(ch45.after).x - 42.25) < 1e-9,
-              "B-13 placePosition avoids 2^45 rotated-parent cancellation");
+        CHECK(r45 == editor::PositionResult::Changed && std::abs(parRot.transformPoint(ch45.after).x - 42.25) <= 0.002,
+              "B-13 placePosition stays within output IEEE-754 ULP at 2^45 rotated parent");
 
         editor::PositionChange chPiv{};
-        const f64 bigX = static_cast<f64>(1ull << 54);
-        const auto rPiv = editor::placePosition(Mat4d::translation({bigX, 0.0, 0.0}),
-                                                parRot, {1.0, 0.0, 0.0}, 0u, bigX * std::cos(kPiD * 0.25), false, chPiv);
+        const auto rPiv = editor::placePosition(Mat4d::translation({dist54, 0.0, 0.0}),
+                                                parRot, {1.0, 0.0, 0.0}, 0u, dist54 * c45, false, chPiv);
         CHECK(rPiv == editor::PositionResult::Changed,
               "B-13 placePosition preserves sub-ULP pivot offset under rotated 2^54 parent");
     }
@@ -3165,6 +3173,353 @@ static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
                       psUpd.find("\"ok\":true") != std::string::npos &&
                       psMi < msCow.size() && msCow[psMi].hasAuthoredUv && !msCow[psMi].uvs.empty(),
                       "C51-06 uv.unwrap on ParamSolid persists across evaluateCadGenerators rebuild");
+            }
+
+            // U3k regressions (C-108..C-117 / C53..C55)
+            {
+                JobSystem jobsK(1);
+
+                // C-108 (C53-01): HASH Target cycle breaker preserves unrelated valid Targets
+                {
+                    SceneStore scT; std::vector<CanonicalMesh> msT; scT.setCanonicalMeshesRef(&msT);
+                    EntityCreateDesc ancD{}; ancD.name = "AncK"; ancD.kind = EntityKind::Group;
+                    const EntityId ancId = scT.createEntity(ancD);
+                    const Guid128 ancG = scT.guids()[scT.toDense(ancId)];
+                    std::vector<Guid128> goodTgts;
+                    for (int ti = 0; ti < 6; ++ti) {
+                        EntityCreateDesc od{}; od.name = "GoodO_" + std::to_string(ti); od.kind = EntityKind::Group;
+                        const EntityId own = scT.createEntity(od);
+                        EntityCreateDesc td{}; td.name = "GoodT_" + std::to_string(ti); td.kind = EntityKind::Target;
+                        td.parent = own; td.targetParams.targetGuid = ancG;
+                        const EntityId te = scT.createEntity(td);
+                        goodTgts.push_back(scT.guids()[scT.toDense(te)]);
+                    }
+                    EntityCreateDesc cAD{}; cAD.name = "CycAK"; cAD.kind = EntityKind::Group;
+                    EntityCreateDesc cBD{}; cBD.name = "CycBK"; cBD.kind = EntityKind::Group;
+                    const EntityId cA = scT.createEntity(cAD), cB = scT.createEntity(cBD);
+                    const Guid128 cAG = scT.guids()[scT.toDense(cA)], cBG = scT.guids()[scT.toDense(cB)];
+                    EntityCreateDesc tAD{}; tAD.name = "CycTAK"; tAD.kind = EntityKind::Target; tAD.parent = cA; tAD.targetParams.targetGuid = cBG;
+                    EntityCreateDesc tBD{}; tBD.name = "CycTBK"; tBD.kind = EntityKind::Target; tBD.parent = cB;
+                    scT.createEntity(tAD); scT.createEntity(tBD);
+                    std::vector<u8> bytesT;
+                    hash::exportSceneToHash(scT, msT, bytesT);
+                    hash::HashDocument docT{};
+                    hash::decodeHashBytes(bytesT, docT);
+                    for (auto& obj : docT.objects) {
+                        if (obj.name == "CycTBK" && obj.spline) obj.spline->params.push_back({"object", cAG.toHex()});
+                    }
+                    SceneStore dstT; std::vector<CanonicalMesh> dmsT; dstT.setCanonicalMeshesRef(&dmsT);
+                    hash::HashImportResult irT{};
+                    CHECK(hash::importHashToScene(docT, dstT, dmsT, jobsK, irT) &&
+                          dstT.validTargetGraph(EntityId::invalid(), EntityId::invalid(), std::nullopt),
+                          "C-108 HASH Target cycle breaker imports acyclic graph");
+                    int keptGood = 0;
+                    for (const Guid128& g : goodTgts) {
+                        const EntityId tid = dstT.findByGuid(g);
+                        if (tid.isValid()) {
+                            if (const auto* tp = dstT.targetParams(tid); tp && tp->targetGuid == ancG) ++keptGood;
+                        }
+                    }
+                    CHECK(keptGood == 6, "C-108 HASH Target cycle breaker preserves all unrelated valid Targets");
+                }
+
+                // C-109 (C53-02): MaterialFaceTag vs retained CurvatureTag UID collision unified via claimTag
+                {
+                    SceneStore scU; std::vector<CanonicalMesh> msU; scU.setCanonicalMeshesRef(&msU);
+                    scU.ensureDefaultMaterial();
+                    MaterialRecord mrU{}; mrU.uid = scU.allocateFreshGuid(); mrU.name = "RedU";
+                    scU.addMaterial(std::move(mrU));
+                    msU.push_back(primitives::makeCube(1.0f, 1.0f, 1.0f));
+                    EntityCreateDesc boxU{}; boxU.name = "BoxU"; boxU.kind = EntityKind::Mesh; boxU.meshIndex = 0;
+                    const EntityId eU = scU.createEntity(boxU);
+                    CurvatureTag ctU{}; ctU.retopology = true; ctU.maskedFaces = {0u, 1u};
+                    scU.addCurvatureTag(eU, ctU);
+                    std::vector<u8> bU1;
+                    hash::exportSceneToHash(scU, msU, bU1);
+                    hash::HashDocument dU1{};
+                    hash::decodeHashBytes(bU1, dU1);
+                    Guid128 curvUid{};
+                    if (!dU1.objects.empty() && dU1.objects[0].parameters) {
+                        if (const auto* tArr = dU1.objects[0].parameters->findKey("tags")) {
+                            for (const auto& tv : tArr->arrayVal) {
+                                const auto* k = tv.findKey("kind");
+                                const auto* u = tv.findKey("uid");
+                                if (k && k->strVal == "curvature" && u) {
+                                    if (auto g = Guid128::fromHex(u->strVal)) curvUid = *g;
+                                }
+                            }
+                        }
+                    }
+                    SceneStore scU2; std::vector<CanonicalMesh> msU2; scU2.setCanonicalMeshesRef(&msU2);
+                    hash::HashImportResult irU{};
+                    hash::importHashToScene(dU1, scU2, msU2, jobsK, irU);
+                    const EntityId eU2 = scU2.entityIds()[0];
+                    MaterialFaceTag mftU{}; mftU.tagUid = curvUid; mftU.materialId = 1u; mftU.faceIndices = {2u, 3u};
+                    scU2.setMaterialTags(eU2, {mftU});
+                    std::vector<u8> bU2; hash::HashDocument dU2{};
+                    CHECK(curvUid.isValid() && hash::exportSceneToHash(scU2, msU2, bU2) &&
+                          hash::decodeHashBytes(bU2, dU2),
+                          "C-109 MaterialFaceTag vs retained CurvatureTag UID collision deduplicated cleanly");
+                }
+
+                // C-110 (C54-07 / C55-04): >1.5 MiB Value/Text not chunked, invalid chunk bFlags & chunk bomb rejected
+                {
+                    SceneStore scBig; std::vector<CanonicalMesh> msBig; scBig.setCanonicalMeshesRef(&msBig);
+                    EntityCreateDesc gd{}; gd.name = "BigK"; gd.kind = EntityKind::Group;
+                    const EntityId eBig = scBig.createEntity(gd);
+                    AuthorRecord arBig{}; arBig.id = "bigk"; arBig.name = "Big"; arBig.kind = "opaque"; arBig.format = "text";
+                    arBig.payload.assign(1650000u, 'A');
+                    scBig.authorData().replace(scBig.guids()[scBig.toDense(eBig)], arBig);
+                    std::vector<u8> bigBytes;
+                    const bool bigExp = hash::exportSceneToHash(scBig, msBig, bigBytes);
+                    int chunkedTextOrVal = 0;
+                    size_t atB = 0;
+                    while (bigExp && atB + 26u <= bigBytes.size()) {
+                        const u16 enc = static_cast<u16>(bigBytes[atB]) | (static_cast<u16>(bigBytes[atB + 1u]) << 8u);
+                        const u16 base = enc & 255u;
+                        u64 lenB = 0;
+                        for (int k = 0; k < 8; ++k) lenB |= (static_cast<u64>(bigBytes[atB + 18u + k]) << (k * 8));
+                        if ((enc & hash::kFlagChunked) != 0u && (base == 7u || base == 8u)) ++chunkedTextOrVal;
+                        atB += 26u + static_cast<size_t>(lenB);
+                    }
+                    CHECK(bigExp && chunkedTextOrVal == 0, "C-110 >1.5 MiB RecordType::Value/Text never emits kFlagChunked");
+
+                    auto wr16 = [](std::vector<u8>& v, u16 x) { v.push_back(u8(x & 0xFF)); v.push_back(u8(x >> 8)); };
+                    auto wr32 = [](std::vector<u8>& v, u32 x) { for (int k = 0; k < 4; ++k) v.push_back(u8((x >> (k * 8)) & 0xFF)); };
+                    auto wr64 = [](std::vector<u8>& v, u64 x) { for (int k = 0; k < 8; ++k) v.push_back(u8((x >> (k * 8)) & 0xFF)); };
+                    auto wrHdr = [&](std::vector<u8>& v, u16 enc, Guid128 id, u64 len) {
+                        wr16(v, enc); u8 w[16]; id.toWireBytes(w); v.insert(v.end(), w, w + 16); wr64(v, len);
+                    };
+                    const Guid128 oidB = scBig.allocateFreshGuid();
+                    std::vector<u8> badChunk;
+                    wrHdr(badChunk, 3u, hash::K::version, 4u); wr32(badChunk, 1u);
+                    wrHdr(badChunk, 4u, hash::K::all, 16u);
+                    { u8 w[16]; oidB.toWireBytes(w); badChunk.insert(badChunk.end(), w, w + 16); }
+                    wrHdr(badChunk, 5u | hash::kFlagChunked, hash::address(oidB, hash::K::positions), 36u);
+                    wr64(badChunk, 12u); wr32(badChunk, 12u); wr32(badChunk, 1u); wr32(badChunk, 12u); wr32(badChunk, 0xDEADu);
+                    for (int k = 0; k < 12; ++k) badChunk.push_back(0u);
+                    hash::HashDocument badDoc{};
+                    CHECK(!hash::decodeHashBytes(badChunk, badDoc), "C-110 decodeHashBytes rejects unsupported chunk bFlags");
+                }
+
+                // C-111 (C54-01) & C-112 (C54-02): History-leased mesh COW & shared convertMeshEntityToSplinePatchInPlace
+                {
+                    SceneStore scH; std::vector<CanonicalMesh> msH; scH.setCanonicalMeshesRef(&msH);
+                    msH.push_back(primitives::makeCube(1.0f, 1.0f, 1.0f));
+                    const f32 origV0X = msH[0].positions[0].x;
+                    EntityCreateDesc d1{}; d1.name = "HM1"; d1.kind = EntityKind::Mesh; d1.meshIndex = 0;
+                    EntityCreateDesc d2{}; d2.name = "HM2"; d2.kind = EntityKind::Mesh; d2.meshIndex = 0;
+                    const EntityId hm1 = scH.createEntity(d1), hm2 = scH.createEntity(d2);
+                    const Guid128 hm2G = scH.guids()[scH.toDense(hm2)];
+                    const EntityId delArr[1] = {hm2};
+                    scH.deleteEntitiesWithUndo(delArr);
+                    MorphTag mtH{}; mtH.uid = scH.allocateFreshGuid().toHex();
+                    mtH.capturePolygonRest(msH[0]);
+                    CanonicalMesh posedH = msH[0];
+                    for (auto& p : posedH.positions) p.x += 5.0f;
+                    mtH.addPoseFromPolygon(posedH, "ShiftK", MorphInterp::Linear);
+                    mtH.setPoseWeight(0, 100.0); mtH.mode = MorphMode::Solve;
+                    scH.ensureMorphTag(hm1) = mtH;
+                    std::vector<u32> rebH;
+                    scH.evaluateCadGenerators(msH, rebH);
+                    const bool uHist = scH.undo();
+                    const EntityId hm2Back = scH.findByGuid(hm2G);
+                    const u32 hm2Mi = hm2Back.isValid() ? scH.meshIndices()[scH.toDense(hm2Back)] : kInvalidU32;
+                    CHECK(uHist && hm2Mi < msH.size() && std::abs(msH[hm2Mi].positions[0].x - origV0X) < 1e-4f,
+                          "C-111 ensureUniqueMeshSlot detaches meshIndex held in Undo history");
+
+                    SceneStore scC; std::vector<CanonicalMesh> msC; scC.setCanonicalMeshesRef(&msC);
+                    msC.push_back(primitives::makeCube(1.0f, 1.0f, 1.0f));
+                    const EntityId cm1 = scC.createEntity(d1), cm2 = scC.createEntity(d2);
+                    SplineCageData cageC{}; parametric::ParamSolidDesc pdC{}; pdC.shape = SplineShapeType::Cube;
+                    parametric::generateParamSolidCage(pdC, cageC);
+                    const bool cvOk = scC.convertMeshEntityToSplinePatchInPlace(cm1, std::move(cageC), msC, true);
+                    const u32 c2Mi = scC.meshIndices()[scC.toDense(cm2)];
+                    msC[c2Mi].positions[0].x = 9.0f;
+                    const bool cuOk = scC.undo();
+                    const f32 c2UndoX = msC[scC.meshIndices()[scC.toDense(cm2)]].positions[0].x;
+                    const bool crOk = scC.redo();
+                    const f32 c2RedoX = msC[scC.meshIndices()[scC.toDense(cm2)]].positions[0].x;
+                    const bool redoDet = scC.meshIndices()[scC.toDense(cm1)] != scC.meshIndices()[scC.toDense(cm2)];
+                    CHECK(cvOk && cuOk && crOk && std::abs(c2UndoX - 9.0f) < 1e-4f &&
+                          std::abs(c2RedoX - 9.0f) < 1e-4f && redoDet,
+                          "C-112 convertMeshEntityToSplinePatchInPlace isolates shared sibling on Undo/Redo");
+                }
+
+                // C-113 (C54-03): bakeGeneratorToEntities material override precedence on Instance & Cloner
+                {
+                    SceneStore scB; std::vector<CanonicalMesh> msB; scB.setCanonicalMeshesRef(&msB);
+                    scB.ensureDefaultMaterial();
+                    MaterialRecord mBlue{}; mBlue.uid = scB.allocateFreshGuid(); mBlue.name = "BlueB";
+                    MaterialRecord mRed{};  mRed.uid  = scB.allocateFreshGuid(); mRed.name  = "RedB";
+                    const u32 bId = scB.addMaterial(std::move(mBlue)), rId = scB.addMaterial(std::move(mRed));
+                    msB.push_back(primitives::makeCube(1.0f, 1.0f, 1.0f));
+                    EntityCreateDesc sD{}; sD.name = "SrcB"; sD.kind = EntityKind::Mesh; sD.meshIndex = 0; sD.materialId = bId;
+                    const EntityId srcB = scB.createEntity(sD);
+                    EntityCreateDesc iD{}; iD.name = "RedInstB"; iD.kind = EntityKind::Instance;
+                    iD.instanceParams.sourceGuid = scB.guids()[scB.toDense(srcB)]; iD.materialId = rId;
+                    const EntityId instB = scB.createEntity(iD);
+                    scB.evaluateHierarchy(jobsK);
+                    const auto bakedInst = scB.bakeGeneratorToEntities(instB, true);
+                    CHECK(!bakedInst.empty() && scB.effectiveMaterialId(bakedInst[0]) == rId,
+                          "C-113 Instance Make Editable preserves overriding owner material");
+
+                    EntityCreateDesc clD{}; clD.name = "RedClB"; clD.kind = EntityKind::Cloner;
+                    clD.clonerParams.mode = ClonerMode::Linear; clD.clonerParams.countX = 2u; clD.materialId = rId;
+                    const EntityId clB = scB.createEntity(clD);
+                    EntityCreateDesc chD{}; chD.name = "ChB"; chD.kind = EntityKind::Mesh; chD.parent = clB; chD.meshIndex = 0; chD.materialId = bId;
+                    const EntityId chB = scB.createEntity(chD);
+                    MaterialFaceTag bt{}; bt.tagUid = scB.allocateFreshGuid(); bt.materialId = bId; bt.faceIndices = {0u, 1u};
+                    scB.setMaterialTags(chB, {bt});
+                    scB.evaluateHierarchy(jobsK);
+                    const auto bakedCl = scB.bakeGeneratorToEntities(clB, true);
+                    bool noBlueLeak = !bakedCl.empty();
+                    if (!bakedCl.empty()) {
+                        for (EntityId kid : scB.childrenOf(bakedCl[0])) {
+                            if (scB.effectiveMaterialId(kid) != rId) noBlueLeak = false;
+                            if (const auto* ts = scB.materialTags(kid); ts && !ts->empty()) noBlueLeak = false;
+                        }
+                    }
+                    CHECK(noBlueLeak, "C-113 Cloner Make Editable drops overridden source material face tags");
+                }
+
+                // C-114 (C55-01): Multi-Plant Paste -> Undo -> Redo preserves both Plants' materials cleanly
+                {
+                    SceneStore srcP; std::vector<CanonicalMesh> srcMsP; srcP.setCanonicalMeshesRef(&srcMsP);
+                    srcP.ensureDefaultMaterial();
+                    EntityCreateDesc gP{}; gP.name = "GroveK"; gP.kind = EntityKind::Group;
+                    const EntityId grpP = srcP.createEntity(gP);
+                    EntityCreateDesc oP{}; oP.name = "OakK1"; oP.kind = EntityKind::Plant; oP.parent = grpP;
+                    oP.plantParams.preset = plants::PlantPreset::Oak; oP.plantParams.growth = 0.5; oP.plantParams.density = 0.3;
+                    srcP.createEntity(oP);
+                    oP.name = "OakK2";
+                    srcP.createEntity(oP);
+                    std::vector<u32> rebP;
+                    srcP.evaluateCadGenerators(srcMsP, rebP);
+                    srcP.selectSingle(grpP);
+                    SceneClipboard clipP;
+                    const bool cpOk = clipP.copySelected(srcP);
+                    SceneStore dstP; std::vector<CanonicalMesh> dstMsP; dstP.setCanonicalMeshesRef(&dstMsP);
+                    dstP.ensureDefaultMaterial();
+                    const auto pastedP = clipP.paste(dstP, true);
+                    dstP.evaluateCadGenerators(dstMsP, rebP);
+                    const size_t matsPasted = dstP.materials().size();
+                    const bool upOk = dstP.undo();
+                    const bool rpOk = upOk && dstP.redo();
+                    int validOaks = 0;
+                    for (u32 i = 0; i < dstP.count(); ++i) {
+                        if (dstP.kinds()[i] != EntityKind::Plant) continue;
+                        const u32 mi = dstP.meshIndices()[i];
+                        if (mi < dstMsP.size() && !dstMsP[mi].materialPalette.empty() && dstMsP[mi].materialPalette[0] > 0u) {
+                            ++validOaks;
+                        }
+                    }
+                    CHECK(cpOk && !pastedP.empty() && upOk && rpOk && dstP.materials().size() == matsPasted && validOaks == 2,
+                          "C-114 Multi-Plant Paste Undo/Redo restores both Oaks and shared Bark/Foliage materials");
+                }
+
+                // C-115 (C55-02): scene.saveAs({ids}) subset HASH preserves parent-inherited material on promoted child
+                {
+                    SceneStore scS; std::vector<CanonicalMesh> msS; scS.setCanonicalMeshesRef(&msS);
+                    scS.ensureDefaultMaterial();
+                    MaterialRecord redS{}; redS.uid = scS.allocateFreshGuid(); redS.name = "SubRedK";
+                    const u32 redSId = scS.addMaterial(std::move(redS));
+                    const Guid128 redSG = scS.materials()[redSId].uid;
+                    EntityCreateDesc pSD{}; pSD.name = "ParK"; pSD.kind = EntityKind::Group; pSD.materialId = redSId;
+                    const EntityId pS = scS.createEntity(pSD);
+                    msS.push_back(primitives::makeCube(1.0f, 1.0f, 1.0f));
+                    EntityCreateDesc cSD{}; cSD.name = "ChildK"; cSD.kind = EntityKind::Mesh; cSD.parent = pS; cSD.meshIndex = 0;
+                    const EntityId cS = scS.createEntity(cSD);
+                    const Guid128 cSG = scS.guids()[scS.toDense(cS)];
+                    scS.evaluateHierarchy(jobsK);
+                    editor::CommandBus busS;
+                    editor::registerCoreSceneCommands(busS, scS, nullptr, &msS);
+                    const std::filesystem::path subPath = std::filesystem::temp_directory_path() / "frame_u3k_subset_test.hash";
+                    const std::string subFile = subPath.generic_string();
+                    const std::string rSub = editor::executeFrameAiJson(
+                        "{\"op\":\"call\",\"tool\":\"scene.saveAs\",\"args\":{\"path\":\"" + subFile +
+                        "\",\"ids\":[\"" + cSG.toHex() + "\"]}}", busS, scS);
+                    SceneStore dstS; std::vector<CanonicalMesh> dmsS; dstS.setCanonicalMeshesRef(&dmsS);
+                    hash::HashDocument docS{}; hash::HashImportResult irS{};
+                    const bool loadedSub = (rSub.find("\"ok\":true") != std::string::npos) &&
+                                           hash::loadHashFile(subPath, docS) &&
+                                           hash::importHashToScene(docS, dstS, dmsS, jobsK, irS);
+                    std::error_code ecDel; std::filesystem::remove(subPath, ecDel);
+                    const EntityId dcS = loadedSub ? dstS.findByGuid(cSG) : EntityId::invalid();
+                    const u32 gotMatS = dcS.isValid() ? dstS.effectiveMaterialId(dcS) : kInvalidU32;
+                    CHECK(loadedSub && gotMatS < dstS.materials().size() && dstS.materials()[gotMatS].uid == redSG,
+                          "C-115 scene.saveAs({ids}) preserves parent-inherited material on promoted child");
+                }
+
+                // C-116 (C55-05): Deep 1,200-level hierarchy survives eval, subtreeOf, clipboard, HASH, duplicate, delete+Undo
+                {
+                    SceneStore scD; std::vector<CanonicalMesh> msD; scD.setCanonicalMeshesRef(&msD);
+                    EntityId curD = EntityId::invalid(), rootD = EntityId::invalid();
+                    for (int lv = 0; lv < 1200; ++lv) {
+                        EntityCreateDesc ld{}; ld.name = "DL" + std::to_string(lv); ld.kind = EntityKind::Group; ld.parent = curD;
+                        curD = scD.createEntity(ld);
+                        if (lv == 0) rootD = curD;
+                    }
+                    scD.evaluateHierarchy(jobsK);
+                    const auto subD = scD.subtreeOf(rootD);
+                    scD.selectSingle(rootD);
+                    SceneClipboard clipD;
+                    const bool clipCopyD = clipD.copySelected(scD);
+                    std::vector<u8> bytesD;
+                    const bool hashExpD = hash::exportSceneToHash(scD, msD, bytesD);
+                    SceneStore scD2; std::vector<CanonicalMesh> msD2; scD2.setCanonicalMeshesRef(&msD2);
+                    hash::HashDocument docD{}; hash::HashImportResult irD{};
+                    const bool hashImpD = hashExpD && hash::decodeHashBytes(bytesD, docD) &&
+                                          hash::importHashToScene(docD, scD2, msD2, jobsK, irD) && scD2.count() == 1200u;
+                    const EntityId dupArr[1] = {rootD};
+                    const auto dupsD = scD.duplicateEntities(dupArr, true);
+                    const bool uDupD = !dupsD.empty() && scD.undo() && scD.count() == 1200u;
+                    const bool delD = uDupD && scD.deleteEntitiesWithUndo(dupArr, true) && scD.count() == 0u;
+                    const bool uDelD = delD && scD.undo() && scD.count() == 1200u;
+                    CHECK(subD.size() == 1200u && clipCopyD && hashImpD && !dupsD.empty() && uDupD && delD && uDelD,
+                          "C-116 Deep 1200-level hierarchy avoids stack overflow across subtree/clipboard/HASH/duplicate/delete/Undo");
+                }
+
+                // C-117 (C55-03): AuthorRecord refs with escaped quotes & backslashes survive HASH -> Duplicate -> HASH
+                {
+                    SceneStore scQ; std::vector<CanonicalMesh> msQ; scQ.setCanonicalMeshesRef(&msQ);
+                    EntityCreateDesc hd{}; hd.name = "HostQ"; hd.kind = EntityKind::Group;
+                    const EntityId hQ = scQ.createEntity(hd);
+                    const Guid128 hQG = scQ.guids()[scQ.toDense(hQ)];
+                    AuthorRecord arQ{}; arQ.id = "refq1"; arQ.name = "Q"; arQ.kind = "source"; arQ.format = "text"; arQ.payload = "ok";
+                    arQ.refsJson.push_back("{\"kind\":\"field\",\"owner\":\"" + hQG.toHex() + "\",\"field\":\"param:\\\"a\\\\b\\\"\"}");
+                    scQ.authorData().replace(hQG, arQ);
+                    std::vector<u8> bQ1;
+                    hash::exportSceneToHash(scQ, msQ, bQ1);
+                    SceneStore scQ2; std::vector<CanonicalMesh> msQ2; scQ2.setCanonicalMeshesRef(&msQ2);
+                    hash::HashDocument dQ1{}; hash::HashImportResult irQ1{};
+                    hash::decodeHashBytes(bQ1, dQ1);
+                    hash::importHashToScene(dQ1, scQ2, msQ2, jobsK, irQ1);
+                    const EntityId hQ2 = scQ2.findByGuid(hQG);
+                    const EntityId oneQ[1] = {hQ2};
+                    const auto dupsQ = scQ2.duplicateEntities(oneQ, false);
+                    const Guid128 dupQG = !dupsQ.empty() ? scQ2.guids()[scQ2.toDense(dupsQ[0])] : Guid128{};
+                    std::vector<u8> bQ2;
+                    hash::exportSceneToHash(scQ2, msQ2, bQ2);
+                    SceneStore scQ3; std::vector<CanonicalMesh> msQ3; scQ3.setCanonicalMeshesRef(&msQ3);
+                    hash::HashDocument dQ2{}; hash::HashImportResult irQ2{};
+                    hash::decodeHashBytes(bQ2, dQ2);
+                    hash::importHashToScene(dQ2, scQ3, msQ3, jobsK, irQ2);
+                    bool qRefOk = false;
+                    if (const AuthorEnvelope* envQ = scQ3.authorData().find(dupQG)) {
+                        if (auto itQ = envQ->records.find("refq1"); itQ != envQ->records.end() && !itQ->second.rawRefsValue.empty()) {
+                            hash::FrameValue fvQ{};
+                            if (hash::decodeFrameValue(itQ->second.rawRefsValue, fvQ) &&
+                                fvQ.kind == hash::FrameValue::Kind::Array && !fvQ.arrayVal.empty() &&
+                                fvQ.arrayVal[0].kind == hash::FrameValue::Kind::Object) {
+                                const auto* owQ = fvQ.arrayVal[0].findKey("owner");
+                                const auto* flQ = fvQ.arrayVal[0].findKey("field");
+                                qRefOk = owQ && flQ && owQ->strVal == dupQG.toHex() && flQ->strVal == "param:\"a\\b\"";
+                            }
+                        }
+                    }
+                    CHECK(qRefOk, "C-117 AuthorRecord escaped quote/backslash refs survive HASH -> Duplicate -> HASH");
+                }
             }
         }
     }
