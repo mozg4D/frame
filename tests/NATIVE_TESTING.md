@@ -425,6 +425,15 @@ the current pair. Check `targetCreation` for 20 states including a
 failed atomic batch. The HASH tests compare the entire file before
 and after cross-save with empty and bound object references.
 
+Use `node tests/document-timings.mjs --link` to replace one Target
+reference and measure Update, Undo and Redo on the same 35 owners.
+Check the actual binding, parent and history after each measured call.
+Run `targetLinks` for direct and indirect cycles, an absent owner,
+combined moves, canonical name resolution and failed atomic batches.
+The CPU oracle compares all 810,000 four-row graphs with independent
+transitive closure. The CPU and WASM contracts include a chain of
+100,003 rows both with and without a cycle.
+
 Run `hierarchyPrecision` for 31 states in each editor and each Hub target.
 Set A and B to 0.25 and 42.25 mm under P while P is at zero. Repeat with
 P at 2^54 mm. Wrap the two rows, then in a separate scene assign A under

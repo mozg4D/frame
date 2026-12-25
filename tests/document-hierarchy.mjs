@@ -1046,6 +1046,90 @@ export async function groupCreationScope(page){
   return 4;
 }
 
+// A reference makes the constrained object depend on the Target. Test the
+// requested parent and reference as one graph, including mixed old/new cycles.
+export async function targetLinks(host,call,raw=call){
+  const history=action=>call('edit.history',{action});
+  const snapshot=async()=>{
+    const {objects,selection}=await call('scene.inspect');
+    const {undoDepth,redoDepth}=await history('status');
+    return {rows:objects.map(o=>[o.hash,o.name,o.parent,o.params.object??null,o.matrix,o.worldMatrix]),
+      selected:selection.objects,primary:selection.primary,depth:[undoDepth,redoDepth]};
+  };
+  const empty='f'.repeat(32);
+  const counts={rejected:0,changed:0,unchanged:0,rollback:0};
+  for(const create of [true,false]){
+    await call('scene.new');
+    const make=async(type,name,parent,object)=>(await call('scene.create',{
+      type,name,...parent&&{parent},...object&&{params:{object}}
+    })).hash;
+    const a=await make('group','A'),b=await make('group','B',a),c=await make('group','C');
+    const d=await make('group','D'),e=await make('group','E'),t=await make('target','T',c,a);
+    const owner=create?null:await make('target','Owner',b);
+    await history('clear');
+    const pending=await make('group','Pending');
+    assert.ok((await history('undo')).changed);
+    const before=await snapshot();
+    assert.deepEqual(before.depth,[0,1]);
+    const name=create?'scene.create':'scene.update';
+    const base=create?{type:'target',parent:b}:{id:owner};
+    const command=(object,changes={})=>({...base,name:'Edited',params:{object},...changes});
+    for(const [reason,object,changes] of [
+      ['missing',empty],['wrong type',42],['parent',b],['ancestor',a],['target',t],['indirect',c],
+      ...create?[]:[['self',owner],['combined',d,{parent:d}]]
+    ]){
+      const args=command(object,changes);
+      const error=await raw('api.batch',{commands:[{name,args}]});
+      const why=host+' '+name+' '+reason;
+      assert.equal(error.ok,false,why);
+      assert.equal(error.completed,0,why);
+      assert.deepEqual(await snapshot(),before,why+' before any write');
+      counts.rejected++;
+    }
+    assert.ok((await history('redo')).changed);
+    assert.equal((await snapshot()).rows[0][0],pending);
+    assert.ok((await history('undo')).changed);
+    if(!create){
+      await call(name,{id:owner,params:{object:''}});
+      assert.deepEqual(await snapshot(),before,host+' clearing an empty link keeps Redo');
+      counts.unchanged++;
+    }
+    const rejected=await raw('api.batch',{atomic:true,commands:[
+      {name,args:command(d)},{name,args:command(c)}
+    ]});
+    assert.deepEqual([rejected.failedIndex,rejected.completed,rejected.rolledBack],[1,0,true]);
+    assert.deepEqual(await snapshot(),before,host+' failed atomic link edit');
+    counts.rollback++;
+    const result=await call(name,command('D'));
+    const hash=create?result.hash:owner,edited=await snapshot();
+    const row=s=>s.rows.find(x=>x[0]===hash);
+    assert.deepEqual(row(edited).slice(1,4),['Edited',b,d],host+' canonical object reference');
+    assert.deepEqual(edited.depth,[1,0]);
+    assert.ok((await history('undo')).changed);
+    assert.deepEqual(await snapshot(),before,host+' prior state after Undo');
+    assert.ok((await history('redo')).changed);
+    assert.deepEqual(await snapshot(),edited,host+' canonical link after Redo');
+    counts.changed++;
+    // The old link D would forbid a move under D. The new one E permits it.
+    // Moving back to B and aiming at D also requires simultaneous replacement.
+    for(const [parent,object] of [[d,e],[b,d],[b,'']]){
+      const start=await snapshot();
+      await call('scene.update',{id:hash,parent,params:{object}});
+      const end=await snapshot();
+      assert.deepEqual(row(end).slice(2,4),[parent,object]);
+      assert.deepEqual(end.depth,[start.depth[0]+1,0]);
+      assert.ok((await history('undo')).changed);
+      assert.deepEqual(await snapshot(),{...start,depth:[start.depth[0],1]});
+      assert.ok((await history('redo')).changed);
+      assert.deepEqual(await snapshot(),end);
+      counts.changed++;
+    }
+  }
+  assert.deepEqual(counts,{rejected:14,changed:8,unchanged:1,rollback:2});
+  console.log('PASS',host,'Target references, parent cycles and combined replay',counts);
+  return counts;
+}
+
 // A child starts in its parent's frame. Reparenting an existing row keeps
 // the world placement. Compare both operations with the same translated B.
 export async function targetCreation(host,call,raw=call){

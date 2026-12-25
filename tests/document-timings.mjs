@@ -13,8 +13,9 @@ const parent=process.argv.includes('--parent');
 const replies=process.argv.includes('--replies');
 const creation=process.argv.includes('--creation');
 const target=process.argv.includes('--target');
+const link=process.argv.includes('--link');
 const hash=process.argv.includes('--hash');
-const modes=[nested,history,precision,parent,replies,creation,target,hash].filter(Boolean);
+const modes=[nested,history,precision,parent,replies,creation,target,link,hash].filter(Boolean);
 assert.ok(modes.length<=1,'Choose one fixture per measurement');
 const warmup=modes.length?5:2,samples=modes.length?40:10;
 const ms=x=>Number(x.toFixed(4));
@@ -279,6 +280,44 @@ async function prepareCreation(call,build,backend){
   };
 }
 
+// Keep the same target, parent and two constrained owners. Reset to the
+// first link outside the measured calls, with the previous Redo pending.
+async function prepareLink(call,build) {
+  await call('scene.new');
+  const group=async name=>(await call('scene.create',{type:'group',name})).hash;
+  const parent=await group('Parent'),a=await group('First'),b=await group('Next');
+  for(let i=0;i<31;i++)await group('Unrelated '+i);
+  const hash=(await call('scene.create',{type:'target',name:'Aim',parent,params:{object:a}})).hash;
+  const history=action=>call('edit.history',{action});
+  const modern=build.label!=='original';
+  if(modern)await history('clear');
+  return async()=>{
+    const durations={},sizes={};
+    let camera;
+    async function step(key,name,args,active){
+      const start=performance.now();
+      const reply=await call(name,args);
+      durations[key]=ms(performance.now()-start);
+      const size=sizes[key]={request:bytes([name,args]),reply:bytes(reply)};
+      if(modern){
+        const status=await history('status');
+        assert.deepEqual([status.undoDepth,status.redoDepth],active?[1,0]:[0,1]);
+        size.historyBytes=status.historyBytes;
+      }
+      const s=await call('scene.inspect'),row=s.objects.find(o=>o.hash===hash);
+      assert.equal(s.objects.length,35);
+      assert.equal(row.parent,parent);
+      assert.equal(row.params.object,active?b:a);
+      camera??=digest(JSON.stringify(s.view.camera));
+    }
+    await step('link','scene.update',{id:hash,params:{object:b}},true);
+    await step('undo','edit.history',{action:'undo'},false);
+    await step('redo','edit.history',{action:'redo'},true);
+    await history('undo');
+    return {durations,sizes,fixture:{camera,rows:35}};
+  };
+}
+
 // Time complete API round trips. The previous EXE has no group result on
 // update and incomplete groups on creation, wrap and promotion. Keep it in
 // the comparison and record each payload size, including those differences.
@@ -359,6 +398,7 @@ async function measure(build,backend,counters) {
   try {
     assert.equal((await host.call('diagnostics.frame')).coreSourceId,build.coreSourceId);
     const run=hash?()=>replayHash(host.call,build.label==='current'):
+      link?await prepareLink(host.call,build):
       creation||target?await prepareCreation(host.call,build,backend):
       replies?()=>replayReplies(host.call,build.label==='current'):
       parent?await prepareParent(host.call,build.label!=='original'):
@@ -388,7 +428,7 @@ async function measure(build,backend,counters) {
     assert.ok(Number.isSafeInteger(cpuCycles) && cpuCycles>0);
     const block={cpuCycles,cpuMs:ms(after.cpuMs-before.cpuMs),gpuEngineMs:ms(after.gpuEngineMs-before.gpuEngineMs),before,after};
     const summary=Object.fromEntries(Object.entries(raw).map(([name,r])=>[name,stats(r)]));
-    const metric=hash?'scene.export':creation||target?'create':parent?'assign':history?'redo':nested?'inspect.nested':'scene.group';
+    const metric=hash?'scene.export':link?'link':creation||target?'create':parent?'assign':history?'redo':nested?'inspect.nested':'scene.group';
     console.log(build.label,backend,metric,'median',summary[metric].median,'ms');
     return {build:build.label,backend,adapter:host.adapter,launchMs:ms(host.startup),fixture,coldMs,raw,summary,sizes,block};
   }finally{await host.close();}
@@ -416,7 +456,7 @@ await withBuilds(async builds=>{
       }
     }
     const report={machine,source,warmup,samples,builds:builds.map(({dir,...b})=>b),runs,review};
-    const name=hash?'hash':target?'target':creation?'creation':replies?'replies':parent?'parent':precision?'precision':history?'history':nested?'nested':'timings';
+    const name=hash?'hash':link?'link':target?'target':creation?'creation':replies?'replies':parent?'parent':precision?'precision':history?'history':nested?'nested':'timings';
     writeFileSync(join(output,'document-'+name+'.json'),JSON.stringify(report,null,2)+'\n');
     console.log('PASS',name,'timing signals for review',review.length);
   }finally{counters.close();}

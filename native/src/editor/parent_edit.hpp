@@ -3,9 +3,21 @@
 #include "scene/scene_frame.hpp"
 
 #include <optional>
+#include <span>
 #include <string_view>
 
 namespace frame::editor {
+
+// Each row is a transform owner. A Target may refer to one object whose
+// orientation depends on it. Each owner also depends on its parent.
+// Use dense, call-local indices. Both hosts discard this scratch after use.
+struct TargetRow {
+    static constexpr u32 none = 0xffffffffu, unbound = none - 1;
+    u32 parent = none;
+    u32 object = none;  // none for ordinary owners, unbound for an empty Target
+    u32 first = none, incoming = 0;
+};
+bool validTargetLinks(std::span<TargetRow> rows);
 
 // A slot is only valid for a single call. Keep both authored endpoints
 // together across deletion, compaction, Undo and Redo.

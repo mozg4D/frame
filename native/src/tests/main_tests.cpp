@@ -17743,6 +17743,58 @@ static void testPortableUngroup(JobSystem& jobs) {
               "History charges each frozen GUID once across consecutive moves");
     }
     {
+        using Row = editor::TargetRow;
+        // Independent transitive closure for all four-row inputs, including
+        // ordinary rows, empty Targets and every parent and reference choice.
+        const auto expected = [](const std::array<Row, 4>& rows) {
+            std::array<u32, 4> reach{};
+            for (u32 i = 0; i < 4; ++i) {
+                const auto& row = rows[i];
+                if (row.parent != Row::none) reach[i] |= 1u << row.parent;
+                if (row.object < 4) {
+                    if (rows[row.object].object != Row::none) return false;
+                    reach[row.object] |= 1u << i;
+                }
+            }
+            for (u32 via = 0; via < 4; ++via)
+                for (auto& mask : reach) if (mask & (1u << via)) mask |= reach[via];
+            for (u32 i = 0; i < 4; ++i) if (reach[i] & (1u << i)) return false;
+            return true;
+        };
+        u32 checked = 0;
+        for (u32 code = 0; code < 30u * 30u * 30u * 30u; ++code) {
+            auto digits = code;
+            std::array<Row, 4> rows{};
+            for (auto& row : rows) {
+                row.parent = digits % 5u - 1u;
+                digits /= 5u;
+                row.object = digits % 6u - 2u;
+                digits /= 6u;
+                row.first = 2u;
+                row.incoming = 17u;
+            }
+            const bool valid = expected(rows);
+            if (editor::validTargetLinks(rows) != valid) break;
+            ++checked;
+        }
+        CHECK(checked == 810000, "Every four-row graph agrees with transitive closure");
+        std::vector<Row> chain(100003);
+        const auto last = static_cast<u32>(chain.size() - 1);
+        const auto prepare = [&](bool cycle) {
+            for (u32 i = 0; i < last; ++i) chain[i] = {i + 1, Row::none};
+            chain[last] = {Row::none, cycle ? Row::none : 0u};
+            if (cycle) chain.front().object = last;
+        };
+        prepare(false);
+        CHECK(editor::validTargetLinks(chain), "A deep legal graph requires no recursive traversal");
+        prepare(true);
+        CHECK(!editor::validTargetLinks(chain), "A link in the other direction closes a cycle across 100003 rows");
+        chain.front() = {last + 1, Row::none};
+        CHECK(!editor::validTargetLinks(chain), "Reject an out-of-range parent");
+        chain.front() = {Row::none, last + 1};
+        CHECK(!editor::validTargetLinks(chain), "Reject an out-of-range reference");
+    }
+    {
         SceneStore doc;
         EntityCreateDesc parent{};
         parent.kind = EntityKind::Group;

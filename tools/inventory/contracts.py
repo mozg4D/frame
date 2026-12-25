@@ -341,6 +341,15 @@ def public_rows(scan, sources, registry):
             locate(sources, WEB, 'FrameWasmCore.editHierarchy(', 'ex.frame_wasm_place_hierarchy_v1(', 'function publishParentWrites('),
             'Resolve group and child frames before changing parents. Cancel common ancestors. Each host still records its own inverse.',
             'U2.2', 'shared')
+    for name in ('scene.create', 'scene.update'):
+        add(name, 'Target constraint validation',
+            locate(sources, 'editor/parent_edit.cpp', 'bool validTargetLinks(') +
+            locate(sources, 'scene/scene_hierarchy.cpp', 'bool SceneStore::validTargetGraph(', 'editor::validTargetLinks(rows)') +
+            locate(sources, 'editor/frame_ai_tools.cpp', 'bool readTargetReference(') +
+            locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_target_links_v1(', 'editor::validTargetLinks({rows, count})') +
+            locate(sources, WEB, 'function frameConstraintHierarchyValid(', 'globalThis.frameWasm.targetLinks(rows)', 'ex.frame_wasm_target_links_v1('),
+            'Check the proposed parent and Target binding as a single dependency graph before publishing.',
+            'U3', 'shared')
     for name in ('scene.create', 'scene.group', 'scene.ungroup', 'edit.history'):
         add(name, 'portable owner properties', locate(sources, 'editor/parent_edit.cpp', 'bool writeOwnerPayload(') +
             locate(sources, 'scene/scene_hierarchy.cpp', 'static void installOwnerPayload(',

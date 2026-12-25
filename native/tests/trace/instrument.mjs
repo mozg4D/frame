@@ -30,6 +30,7 @@ instrument('editor/position.cpp', [
   ['    local.m[14] = position.z;', '    trace::onWrite(inverse);']
 ]);
 instrument('editor/parent_edit.cpp', [
+  ['bool validTargetLinks(std::span<TargetRow> rows) {', '    trace::onTargetLinks();'],
   ['    target = next;', '    trace::onGroupPayload(static_cast<unsigned>(transfer));'],
   ['    live = *target;', '    trace::onParentWrite(inverse);'],
   ['        live = row.parent;', '        trace::onGroupRow(true);'],
