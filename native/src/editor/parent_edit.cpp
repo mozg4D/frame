@@ -2,6 +2,49 @@
 
 namespace frame::editor {
 
+bool validTargetLinks(std::span<TargetRow> rows) {
+    using Row = TargetRow;
+    if (rows.size() >= Row::unbound) return false;
+    const auto size = static_cast<u32>(rows.size());
+    // Validate all kinds before overwriting object indices with list links.
+    for (auto& row : rows) {
+        if (row.parent != Row::none && row.parent >= size) return false;
+        if (row.object < Row::unbound &&
+            (row.object >= size || rows[row.object].object != Row::none)) return false;
+        row.first = Row::none;
+        row.incoming = 0;
+    }
+    for (u32 i = 0; i < size; ++i) {
+        auto& row = rows[i];
+        if (row.parent != Row::none) ++rows[row.parent].incoming;
+        if (row.object < size) {
+            auto& head = rows[row.object].first;
+            row.object = head;
+            head = i;
+            ++row.incoming;
+        }
+    }
+    // Drop each source exactly once. A zero count can hold the next ready
+    // row, so even a deep chain needs neither recursion nor a second array.
+    u32 ready = Row::none;
+    auto push = [&](u32 i) {
+        rows[i].incoming = ready;
+        ready = i;
+    };
+    for (u32 i = 0; i < size; ++i) if (!rows[i].incoming) push(i);
+    u32 visited = 0;
+    while (ready != Row::none) {
+        const auto& row = rows[ready];
+        ready = row.incoming;
+        ++visited;
+        if (row.parent != Row::none && !--rows[row.parent].incoming) push(row.parent);
+        for (u32 i = row.first; i != Row::none; i = rows[i].object) {
+            if (!--rows[i].incoming) push(i);
+        }
+    }
+    return visited == size;
+}
+
 const ParentState* parentTarget(const ParentEdit& edit, Guid128 current, bool inverse) {
     const auto& source = inverse ? edit.after : edit.before;
     const auto& target = inverse ? edit.before : edit.after;

@@ -11,7 +11,7 @@ import {once} from 'node:events';
 import {ready} from '../tools/browser.mjs';
 import {H} from './hash-codec-fixture.mjs';
 import {repoRoot,option,decodeNativeEnvelope} from './native-test-harness.mjs';
-import {documentHierarchy,parentAssignment,absolutePosition,objectSelection,groupInspection,groupReplies,groupLifetime,nestedCreation,targetCreation,hierarchyReplay,transientPosition,
+import {documentHierarchy,parentAssignment,absolutePosition,objectSelection,groupInspection,groupReplies,groupLifetime,nestedCreation,targetCreation,targetLinks,hierarchyReplay,transientPosition,
   hierarchyPrecision,historyReplies,positionRedo,emptySelectionScope,parentTransaction} from './document-hierarchy.mjs';
 import {instrumentShell,documentBrowser} from './ungroup-trace-web.mjs';
 import {documentInput,browserInput,numericPositionRedo,multiRowDrop,branchDrop,liveDropNeighbor} from './document-input.mjs';
@@ -40,11 +40,15 @@ async function rpc(name,args={}){
     assert.ok(!reply.error,JSON.stringify(reply.error));
     const text=reply.result.content[0].text;
     if(reply.result.isError){
-      // A failed atomic batch also has a structured receipt. Its caller
-      // checks the failed command, rollback and retained Redo explicitly.
-      if(name==='frame_call'&&args.tool==='api.batch'&&args.args?.atomic){
+      // Preserve the receipt on an expected rejection. Tests also check
+      // the unchanged scene and pending Redo after a one-command batch.
+      if(name==='frame_call'&&args.tool==='api.batch'){
         const receipt=JSON.parse(text);
-        if(receipt.ok===false&&receipt.atomic===true&&receipt.rolledBack===true)return receipt;
+        if(args.args?.atomic){
+          if(receipt.ok===false&&receipt.atomic===true&&receipt.rolledBack===true)return receipt;
+        }else if(args.args?.commands?.length===1&&receipt.ok===false&&receipt.completed===0&&
+          receipt.results?.length===1&&receipt.results[0].ok===false&&
+          receipt.results[0].name===args.args.commands[0].name)return receipt;
       }
       throw Error(name+' failed: '+text.slice(0,300));
     }
@@ -163,9 +167,9 @@ try{
     // Count actual C++ entries and successful CommandService steps. The
     // first counter detects moves outside an Update ticket.
     const counters=async()=>{
-      if(kind==='pwa')return page.evaluate(()=>Array.from({length:52},(_,i)=>window.testGestureCount(i)));
+      if(kind==='pwa')return page.evaluate(()=>Array.from({length:57},(_,i)=>window.testGestureCount(i)));
       const data=await readFile(tracePath,'utf8');
-      return Array.from({length:52},(_,i)=>data.split(String.fromCharCode(48+i)).length-1);
+      return Array.from({length:57},(_,i)=>data.split(String.fromCharCode(48+i)).length-1);
     };
     function parentWrites(label,delta,forward,inverse){
       const observed={forward:delta[25],inverse:delta[26],unowned:delta[27]};
@@ -457,6 +461,16 @@ try{
       assert.equal((await call('edit.history',{action:'status'})).undoDepth,0);
       report.nativeFold={saved:7,reopened:'Neighbor',expanded:'Leaf',afterExpand:3};
       console.log('PASS Win32 Left, folded HASH, reopened row, Right, expanded HASH and history');
+    }
+    const linkStart=trace?await counters():null;
+    (report.targetLinks??={})[kind]=await targetLinks((trace?'Trace ':'Hub ')+kind,call);
+    if(trace){
+      const events=(await counters()).map((n,i)=>n-linkStart[i]).slice(52,57);
+      console.log(kind,'constraint checks on create, update, batch, history, unowned',events);
+      const [create,update,batch,history,unowned]=events;
+      assert.equal(unowned,0);
+      assert.ok(create>=3&&update>=7&&batch>=10);
+      (report.linkChecks??={})[kind]={create,update,batch,history,unowned};
     }
   }
   await mkdir(join(repoRoot,'tests/results/unified-core'),{recursive:true});

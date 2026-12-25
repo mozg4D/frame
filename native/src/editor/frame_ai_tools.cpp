@@ -650,6 +650,34 @@ std::string describeEntity(const SceneStore& scene, const std::vector<CanonicalM
     return oss.str();
 }
 
+// Resolve once, before changing parent, name, selection or history. A live
+// HASH wins over a display name. Repeated names follow authored row order.
+bool readTargetReference(const SceneStore& scene, const SimpleJson& params, std::optional<Guid128>& result) {
+    if (params.k != SimpleJson::K::Obj) return false;
+    if (params.o.empty()) return true;
+    const auto* field = params.find("object");
+    if (params.o.size() != 1 || !field || field->k != SimpleJson::K::Str) return false;
+    const auto& ref = field->s;
+    if (ref.empty() || ref == "Drop object") {
+        result = Guid128{};
+        return true;
+    }
+    if (auto guid = Guid128::fromHex(ref); guid && guid->isValid() && scene.isAlive(scene.findByGuid(*guid))) {
+        result = *guid;
+        return true;
+    }
+    i32 first{};
+    for (u32 slot = 0; slot < scene.count(); ++slot) {
+        if (scene.names()[slot] != ref) continue;
+        const auto order = scene.siblingOrderOf(scene.entityIds()[slot]);
+        if (!result || order < first) {
+            result = scene.guids()[slot];
+            first = order;
+        }
+    }
+    return result.has_value();
+}
+
 } // namespace
 
 std::string formatCanonicalEntityJson(const SceneStore& scene, const std::vector<CanonicalMesh>* meshes,
@@ -1143,20 +1171,6 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 }
                 if (changed) scene.setInstanceParams(id, ip, false);
             }
-        } else if (kind == EntityKind::Target) {
-            if (const auto* cur = scene.targetParams(id)) {
-                auto tp = *cur;
-                if (extractJsonStringField(pj, "object", sv)) {
-                    const Guid128 refG = resolveGuidRef(sv);
-                    if (refG.isValid()) {
-                        const EntityId refE = scene.findByGuid(refG);
-                        if (!refE.isValid() || !scene.isTargetLinkValid(id, refE)) return false;
-                    }
-                    tp.targetGuid = refG;
-                    changed = true;
-                }
-                if (changed) scene.setTargetParams(id, tp, false);
-            }
         } else if (kind == EntityKind::Camera) {
             if (const auto* cur = scene.cameraParams(id)) {
                 auto cp = *cur;
@@ -1337,7 +1351,12 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             const std::string t = toLowerCopy(*CommandBus::getArg<std::string>(args, "type"));
             const std::string* paramsJson = CommandBus::getArg<std::string>(args, "params");
             const std::string pView = paramsJson ? *paramsJson : std::string{};
-            if (!pView.empty()) {
+            std::optional<Guid128> reference;
+            if (t == "target" && !pView.empty()) {
+                SimpleJson params{};
+                if (!parseSimpleJson(pView, params) || !readTargetReference(scene, params, reference))
+                    return {false, "Invalid Target object reference", {}, "INVALID_ARGUMENT"};
+            } else if (!pView.empty()) {
                 std::string pErr;
                 if (!validateCanonicalParamsKeys(t, pView, pErr)) return {false, pErr};
                 if (t == "nut" || t == "washer" || t == "bolt") {
@@ -1401,7 +1420,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     const auto id = scene.createGroup(parent, label);
                     if (!id.isValid()) return {false, "Invalid group parent"};
                     res = {true, "Created Group", id};
-                } else res = createTarget(scene, parent, label);
+                } else res = createTarget(scene, parent, label, reference.value_or(Guid128{}));
             } else if (t == "instance" || t == "fileinstance" || t == "file_instance") {
                 std::string file, object;
                 if (t == "instance" || !extractJsonStringField(pView, "path", file))
@@ -1531,10 +1550,10 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     if (parentArg && parentArg->isValid() && scene.isAlive(*parentArg))
                         scene.reparentEntity(res.affectedEntity, *parentArg, true, false);
                 }
-                if (!pView.empty()) {
-                    applyCanonicalParamsJson(res.affectedEntity, pView);
+                if (!hierarchyOwner) {
+                    if (!pView.empty()) applyCanonicalParamsJson(res.affectedEntity, pView);
+                    scene.refreshLastCreateUndoSnapshot(res.affectedEntity, sources);
                 }
-                if (!groupType) scene.refreshLastCreateUndoSnapshot(res.affectedEntity, sources);
                 {
                     JobSystem jobs(1);
                     scene.evaluateHierarchy(jobs);
@@ -1591,7 +1610,6 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 std::optional<SymmetryParams>              symmetry;
                 std::optional<ClonerParams>                cloner;
                 std::optional<InstanceParams>              instance;
-                std::optional<TargetParams>                target;
                 std::optional<CameraParams>                camera;
                 std::optional<LightParams>                 light;
                 std::optional<plants::PlantParams>         plant;
@@ -1617,7 +1635,6 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 if (const auto* p = scene.symmetryParams(eid))    b.symmetry    = *p;
                 if (const auto* p = scene.clonerParams(eid))      b.cloner      = *p;
                 if (const auto* p = scene.instanceParams(eid))    b.instance    = *p;
-                if (const auto* p = scene.targetParams(eid))      b.target      = *p;
                 if (const auto* p = scene.cameraParams(eid))      b.camera      = *p;
                 if (const auto* p = scene.lightParams(eid))       b.light       = *p;
                 if (const auto* p = scene.plantParams(eid))       b.plant       = *p;
@@ -1658,7 +1675,6 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 if (b.symmetry)    { scene.setSymmetryParams(eid, *b.symmetry, false); }
                 if (b.cloner)      { scene.setClonerParams(eid, *b.cloner, false); }
                 if (b.instance)    { scene.setInstanceParams(eid, *b.instance, false); }
-                if (b.target)      { scene.setTargetParams(eid, *b.target, false); }
                 if (b.camera)      { scene.setCameraParams(eid, *b.camera, false); }
                 if (b.light)       { scene.setLightParams(eid, *b.light, false); }
                 if (b.plant)       { scene.setPlantParams(eid, *b.plant, false); needCad = true; }
@@ -1692,7 +1708,8 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 }
             };
 
-            const bool editsParams = args.contains("params");
+            std::optional<Guid128> reference;
+            const bool editsParams = kind != EntityKind::Target && args.contains("params");
             const ParamStateBag beforeBag = editsParams ? captureParams(id) : ParamStateBag{};
 
             std::string afterName = beforeName;
@@ -1765,39 +1782,24 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                             }
                         }
                     }
-                } else if (kind == EntityKind::Target) {
-                    if (const SimpleJson* objV = pobj.find("object"); objV && objV->k == SimpleJson::K::Str && !objV->s.empty() && objV->s != "Drop object") {
-                        Guid128 refG{};
-                        if (auto parsedG = Guid128::fromHex(objV->s)) {
-                            refG = *parsedG;
-                        } else {
-                            for (u32 k = 0; k < scene.count(); ++k) {
-                                if (scene.names()[k] == objV->s) { refG = scene.guids()[k]; break; }
-                            }
-                        }
-                        if (refG == g) {
-                            return {false, "Target cannot reference itself (cycle rejected)"};
-                        }
-                        const EntityId targetE = refG.isValid() ? scene.findByGuid(refG) : EntityId::invalid();
-                        if (targetE.isValid() && scene.isAlive(targetE)) {
-                            if (scene.isAncestorOf(id, targetE) || scene.isAncestorOf(targetE, id)) {
-                                return {false, "Target reference would create a hierarchy cycle"};
-                            }
-                        }
-                    }
+                } else if (kind == EntityKind::Target && !readTargetReference(scene, pobj, reference)) {
+                    return {false, "Invalid Target object reference", {}, "INVALID_ARGUMENT"};
                 }
             }
 
             HistoryEntry he{};
             he.label = "Update Entity";
-            if (afterPar != beforePar && !scene.reparentEntity(id, afterPar, true, true, &he))
+            if (reference) {
+                if (!scene.updateTargetPlacement(id, afterPar, *reference, he))
+                    return {false, "Invalid Target parent or constraint", {}, "INVALID_ARGUMENT"};
+            } else if (afterPar != beforePar && !scene.reparentEntity(id, afterPar, true, true, &he))
                 return {false, "Invalid parent or dependency cycle", {}, "INVALID_ARGUMENT"};
             if (afterName != beforeName) scene.setName(id, afterName);
             if (afterVis != beforeVis)   scene.setVisible(id, afterVis);
             if (afterEn != beforeEn)     scene.setEnabled(id, afterEn);
 
             bool paramsChanged = false;
-            if (const auto* pj = CommandBus::getArg<std::string>(args, "params"); pj && !pj->empty()) {
+            if (const auto* pj = CommandBus::getArg<std::string>(args, "params"); editsParams && pj && !pj->empty()) {
                 paramsChanged = applyCanonicalParamsJson(id, *pj);
                 if (paramsChanged && meshes && scene.hasCadGenerators()) {
                     std::vector<u32> reb;

@@ -1042,7 +1042,9 @@ public:
     };
     AuthoredOrder         authoredOrder() const;
     std::vector<u32>      authoredSlots() const;
-    EntityId              createHierarchyOwner(EntityKind kind, EntityId parent, std::string_view name = {});
+    EntityId              createHierarchyOwner(EntityKind kind, EntityId parent, std::string_view name = {},
+                                                Guid128 reference = {});
+    bool                  updateTargetPlacement(EntityId id, EntityId parent, Guid128 reference, HistoryEntry& entry);
     EntityId              createGroup(EntityId parent, std::string_view name) {
         return createHierarchyOwner(EntityKind::Group, parent, name);
     }
@@ -1283,7 +1285,11 @@ private:
     void collectSplineCagesInGenSpace(EntityId owner, EntityId child, std::vector<SplineCageData>& out) const;
     void ensureChildIndex() const;
     u32 applyHierarchy(editor::HierarchyOp op, std::span<const EntityId> ids, std::string_view name,
-                       bool recordUndo, EntityKind kind = EntityKind::Group);
+                       bool recordUndo, EntityKind kind = EntityKind::Group, Guid128 reference = {});
+    bool validTargetGraph(EntityId owner, EntityId parent, std::optional<Guid128> reference) const;
+    void installTargetParams(EntityId id, const TargetParams& value);
+    bool applyParentChange(EntityId id, EntityId newParent, bool preserveWorldFrame, bool recordUndo,
+                           HistoryEntry* transaction);
     std::vector<u32> orderedRootSlots() const;
     std::span<const u32> childSlotsOf(u32 parentSlot) const;
     void rebuildDepthOrder();

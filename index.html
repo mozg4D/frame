@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-hJRmsB9P2YvlqAxLEQeEYaDUQH12ND9FmgMgfXGDjhU=">
-<meta name="frame-version" content="2026 25 dec 02:54">
+<meta name="frame-wasm" content="sha256-uSJ8ZUoMB07b+QVxRc0M+6SN2xeMi2vtGPJGspGKfAQ=">
+<meta name="frame-version" content="2026 25 dec 03:19">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -18356,64 +18356,42 @@ function numberOptions(type,key){
   if(type==='unite'&&key==='smoothing')Object.assign(o,{min:0,prec:6});
   return o;
 }
-function frameConstraintHierarchyValid(id, parent) {
-  if (window.FrameSpline && !FrameSpline.dependencyValid(new Map([[id, parent]])))
-    return false;
-  const parents = new Map(nodes.map(n => [n.id, n.parent]));
-  parents.set(id, parent);
-  const links = new Map();
-  for (const n of nodes) {
-    const ref = n.type === 'target' && objectReference(n.params.object, n);
-    if (!ref) continue;
-    let list = links.get(ref.id);
-    if (!list) links.set(ref.id, list = []);
-    list.push(n.id);
+function frameConstraintHierarchyValid(owner,parent,reference){
+  // Only Targets, their constrained owners and the parent paths above them
+  // can take part in a constraint cycle. Include the pending creation here.
+  const rows=[],slots=new Map(),none=0xffffffff;
+  function slot(n){
+    if(!n)return none;
+    let i=slots.get(n);
+    if(i===undefined){
+      i=rows.length;
+      slots.set(n,i);
+      rows.push({node:n,parent:none,object:n.type==='target'?none-1:none});
+    }
+    return i;
   }
-  const active = new Set(), done = new Set();
-  function visit(id) {
-    if (active.has(id)) return false;
-    if (done.has(id)) return true;
-    active.add(id);
-    const p = parents.get(id);
-    if (p && !visit(p)) return false;
-    for (const next of links.get(id) || []) if (!visit(next)) return false;
-    active.delete(id);
-    done.add(id);
-    return true;
+  for(const n of nodes)if(n.type==='target'&&n!==owner&&n.params.object){
+    const ref=objectReference(n.params.object,n);
+    if(ref)rows[slot(n)].object=slot(ref);
   }
-  return nodes.every(n => visit(n.id));
+  if(owner.type==='target'){
+    const ref=reference===undefined?objectReference(owner.params.object,owner):reference;
+    if(ref)rows[slot(owner)].object=slot(ref);
+  }
+  if(!rows.length)return true;
+  for(let i=0;i<rows.length;i++){
+    const row=rows[i],id=row.node===owner?parent:row.node.parent;
+    if(id==null)continue;
+    const p=node(id);
+    if(!p)return false;
+    row.parent=slot(p);
+  }
+  return globalThis.frameWasm.targetLinks(rows);
 }
-function frameTargetValid(target, ref) {
-  const object = objectReference(ref);
-  if (!ref || ref === 'Drop object') return true;
-  if (!object || object === target || object.type === 'target' || descendants(object.id).includes(
-      target.id
-    ))
-    return false;
-  const links = new Map(),
-    link = (a, b) => {
-    if (!a) return;
-    let list = links.get(a);
-    if (!list) links.set(a, list = []);
-    list.push(b);
-  };
-  for (const n of nodes)
-    if (n !== target && n.type === 'target' && n.params.object)
-    link(objectReference(n.params.object, n)?.id, n.id);
-  link(object.id, target.id);
-  const visit = new Set(), done = new Set();
-  function check(id) {
-    if (visit.has(id)) return false;
-    if (done.has(id)) return true;
-    visit.add(id);
-    const parent = node(id)?.parent;
-    if (parent && !check(parent)) return false;
-    for (const next of links.get(id) || []) if (!check(next)) return false;
-    visit.delete(id);
-    done.add(id);
-    return true;
-  }
-  return [...links.keys()].every(check);
+function frameTargetValid(target,ref){
+  const object=objectReference(ref);
+  if(ref&&ref!=='Drop object'&&!object)return false;
+  return frameConstraintHierarchyValid(target,target.parent,object);
 }
 function objectReference(value, owner = null) {
   if (owner?.type === 'instance' && owner.params.file)
@@ -38548,6 +38526,21 @@ const FrameWasmCore=(()=>{
     },
     // One caller-owned batch per exchange. Keep names and Float64 frames
     // in the journal as the same opaque bytes returned by the writer.
+    targetLinks(rows){
+      requireReady();
+      const count=rows.length;
+      if(!count||count>0x0fffffff)return false;
+      const ptr=ex.frame_wasm_alloc(count*16)>>>0;
+      if(!ptr)throw Error('Frame WASM OOM');
+      try{
+        const data=new Uint32Array(mem.buffer,ptr,count*4);
+        for(let i=0;i<count;i++){
+          data[4*i]=rows[i].parent;
+          data[4*i+1]=rows[i].object;
+        }
+        return ex.frame_wasm_target_links_v1(ptr,count)===1;
+      }finally{ex.frame_wasm_free(ptr);}
+    },
     ownerPayload(rows,mode,saved){
       requireReady();
       const names=mode===2?null:rows.map(n=>n.name===undefined?null:te.encode(n.name));
@@ -73553,6 +73546,14 @@ return splinePipelinePromise;
         frameRefreshAnimationUI();
         return frameSelectEngineObjects();
       }
+      function targetParameters(owner,parent,params) {
+        const value=params.object,ref=objectReference(value);
+        if(value&&value!=='Drop object'&&!ref)
+          fail('INVALID_ARGUMENT','Object reference does not exist');
+        if(!frameConstraintHierarchyValid(owner,parent,ref))
+          fail('INVALID_ARGUMENT','Target link would create a transform cycle');
+        return {...params,object:ref?.nativeHash??''};
+      }
       function parameters(type,params,base={}){if(type==='render'){
         for(const key of ['rays per pixel'])if(Object.hasOwn(params,key)){
           if(!Number.isFinite(params[key]))fail('INVALID_ARGUMENT','Invalid Camera parameter '+key);
@@ -73933,7 +73934,9 @@ return splinePipelinePromise;
         if (!FrameSpline.dependencyValid(parents, new Map(), [pending]))
           fail('INVALID_ARGUMENT', 'Instance/generator dependency cycle');
         const placement = a.type === 'infinite' ? infinitePlacement() : null;
-        if (a.params?.object && a.params.object !== 'Drop object' && !nodes.some(
+        const params=a.type==='target'&&a.params?.object!==undefined
+          ?targetParameters(pending,pending.parent,a.params):a.params||{};
+        if (a.type!=='target' && a.params?.object && a.params.object !== 'Drop object' && !nodes.some(
             n => n.nativeHash === a.params.object || n.id === a.params.object ||
               n.name === a.params.object
           ))
@@ -73944,7 +73947,7 @@ return splinePipelinePromise;
         let n;
         commit(() => {
             n = createOwner(a.type, parent?.id || null, a.name,journal);
-            n.params = { ...n.params, ...FramePlugins.parameterPatch(n, a.params || {}) };
+            n.params = { ...n.params, ...FramePlugins.parameterPatch(n, params) };
             if(a.type!=='group'&&a.type!=='target')n.name = a.name ?? (hardwareName(n) || n.name);
             if (instanceSource) {
               n.name = a.name ?? instanceSource.name;
@@ -74512,7 +74515,7 @@ return splinePipelinePromise;
           return { objects: describeMany(nodes.filter(n => selected.has(n.id))) };
         }
       );
-      register('scene.update', 'Update object metadata/parameters through one editor Undo transaction.',
+      register('scene.update', 'Update metadata and parameters in one Undo. Target references resolve to a HASH. The final parent and reference must not create a transform cycle.',
         reqObj({ id: str, name: str, parent: str, visible: bool, enabled: bool, params: anyParams }, 'id'),
         false,
         async a => {
@@ -74525,12 +74528,12 @@ return splinePipelinePromise;
             if (!ref || ref === n || descendants(n.id).includes(ref.id))
               fail('INVALID_ARGUMENT', 'Invalid instance source');
           }
-          if (n.type === 'target' && a.params?.object !== undefined &&
-              !frameTargetValid(n, a.params.object))
-            fail('INVALID_ARGUMENT', 'Target link would create a transform cycle');
           const parent = a.parent ? resolve(a.parent) : null;
+          const nextParent=a.parent===undefined?n.parent:parent?.id??null;
+          const bind=n.type==='target'&&a.params?.object!==undefined;
+          const params=bind?targetParameters(n,nextParent,a.params):a.params;
           let change = a.parent !== undefined ? prepareParentChange(n, parent) : null;
-          if (a.parent !== undefined && (!change || !frameConstraintHierarchyValid(n.id, parent?.id || null)))
+          if (a.parent !== undefined && (!change || !bind&&!frameConstraintHierarchyValid(n,nextParent)))
             fail('INVALID_ARGUMENT', 'Parent would create a transform cycle or invalid frame');
           if (!FrameSpline.dependencyValid(a.parent !== undefined ? new Map([[n.id, parent?.id || null]]) : new Map(),
               a.params?.object !== undefined ? new Map([[n.id, a.params.object]]) : new Map()
@@ -74560,6 +74563,9 @@ return splinePipelinePromise;
             if (detached) {
               change = prepareParentChange(n, parent);
               if (!change) fail('INVALID_ARGUMENT', 'Invalid parent after detachment');
+              if (bind) targetParameters(n,nextParent,params);
+              else if (!frameConstraintHierarchyValid(n,nextParent))
+                fail('INVALID_ARGUMENT','Invalid constraint after detachment');
             }
             const compact=!!change&&!detached&&!frameBatchDepth&&n.type==='group'&&elementMode==='object'&&
               a.name===undefined&&a.visible===undefined&&a.enabled===undefined&&a.params===undefined;
@@ -74570,7 +74576,7 @@ return splinePipelinePromise;
                 for (const k of ['name', 'visible', 'enabled'])
                   if (a[k] !== undefined) n[k] = a[k];
                 const prior = hardwareName(n), auto = n.name === prior;
-                Object.assign(n.params, FramePlugins.parameterPatch(n, a.params));
+                Object.assign(n.params, FramePlugins.parameterPatch(n, params));
                 if (a.name === undefined && auto) n.name = hardwareName(n);
               },{compact});
           } finally {

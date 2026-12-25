@@ -535,7 +535,9 @@ async function targetRecords(from,to,dir,label) {
     const other=(await from('scene.create',{type:'group',name:'Other'})).hash;
     await from('transform.set',{ids:[b],channel:'position',axis:0,coordinates:'world',value:42.25});
     const parent=parented?b:null,object=linked?other:'';
-    const {hash}=await from('scene.create',{type:'target',name,...parent&&{parent},...linked&&{params:{object}}});
+    // Both a direct hash and the authored name must save the same kind of reference.
+    const reference=parented?object:'Other';
+    const {hash}=await from('scene.create',{type:'target',name,...parent&&{parent},...linked&&{params:{object:reference}}});
     const stem=join(dir,label+'-target-'+cases.length);
     async function check(call){
       const {objects}=await call('scene.inspect');

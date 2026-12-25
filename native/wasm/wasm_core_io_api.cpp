@@ -354,6 +354,15 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_write_row_order_v1(editor::RowWrite* write
     return editor::writeRowOrder({writes, count}, {inverse, count}, capacity);
 }
 
+// Rows are caller-owned scratch. Reject the whole graph before any edit.
+FRAME_WASM_EXPORT uint32_t frame_wasm_target_links_v1(editor::TargetRow* rows, uint32_t count) {
+    static_assert(sizeof(editor::TargetRow) == 16);
+    if (!rows || !count || count > UINT32_MAX / sizeof(*rows) ||
+        reinterpret_cast<uintptr_t>(rows) % alignof(editor::TargetRow) ||
+        !validInputBytes(rows, count * sizeof(*rows))) return 0;
+    return editor::validTargetLinks({rows, count});
+}
+
 // Bit 5 selects a Target at creation. Group history never stores it.
 static_assert(sizeof(editor::defaultGroupName) - 1 <= 8 && sizeof(editor::defaultTargetName) - 1 <= 8);
 // Each row has two header words, optional local and pivot frames, then

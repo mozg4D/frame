@@ -350,6 +350,34 @@ export async function wasmContractMatrix() {
     } finally {api.exports.frame_wasm_free(p);}
   });
 
+  await check('Target graphs cover both edge directions and long paths in caller scratch',async()=>{
+    const core=await loadActualBrowserFrameWasmCore();
+    const none=0xffffffff,unbound=none-1;
+    const row=(parent=none,object=none)=>({parent,object});
+    assert.equal(core.targetLinks([row(),row(),row(0,1),row(0,1)]),true);
+    assert.equal(core.targetLinks([row(),row(),row(0,1),row(1,0)]),false);
+    assert.equal(core.targetLinks([row(),row(0,unbound),row(none,1)]),false);
+    for(const bad of [row(1),row(none,1),row(0),row(none,0)])assert.equal(core.targetLinks([bad]),false);
+    const chain=Array.from({length:100003},(_,i)=>row(i?i-1:none));
+    chain[0].object=unbound;
+    assert.equal(core.targetLinks(chain),true);
+    chain[0].object=chain.length-1;
+    assert.equal(core.targetLinks(chain),true);
+    chain[0].object=none;
+    chain.at(-1).object=0;
+    assert.equal(core.targetLinks(chain),false);
+    const check=api.exports.frame_wasm_target_links_v1,p=api.exports.frame_wasm_alloc(32);
+    try{
+      const end=api.memory.buffer.byteLength,raw=new Uint32Array(api.memory.buffer,p,8);
+      raw.fill(none);
+      for(const [ptr,count] of [[0,1],[p,0],[p+1,1],[end-12,1],[p,0x10000000],[p,none]])
+        assert.equal(check(ptr,count),0);
+      assert.ok(raw.every(n=>n===none));
+      assert.equal(check(p,1),1);
+      assert.ok(raw.slice(4).every(n=>n===none));
+    }finally{api.exports.frame_wasm_free(p);}
+  });
+
   await check('Group property batches preserve explicit names, live flags and optional authored frames',async()=>{
     const core=await loadActualBrowserFrameWasmCore();
     const matrix=x=>new Float64Array([1,0,0,2**-42,1,0,0,0,1,x,0,0]);

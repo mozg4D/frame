@@ -111,7 +111,10 @@ async function pluginReferenceChecks(){
  const owner={id:'n1',nativeHash:A,type:'group',parent:null,params:{}},other={id:'n2',nativeHash:B,type:'group',parent:null,params:{}},ref={id:'n3',nativeHash:C,type:declaration.type,parent:null,params:{...metadata.plugin.params,Number:7}},wrong={id:'n4',nativeHash:E,type:'mesh',parent:null,params:{}},nodes=[owner,other,ref,wrong];
  const node=id=>nodes.find(n=>n.id===id),descendants=id=>nodes.filter(n=>n.parent===id).flatMap(n=>[n.id,...descendants(n.id)]);
  const objectReference=runtimeFunction('nodes',between('function createFrameNodeLookup(','let frameLoadNodeIndex=null;')+line('function objectReference(')+';return objectReference;')(nodes);
- const frameTargetValid=runtimeFunction('objectReference','descendants','nodes','node',line('function frameTargetValid(')+';return frameTargetValid;')(objectReference,descendants,nodes,node);
+ const {loadActualBrowserFrameWasmCore}=await import('./wasm-browser-core.mjs');
+ const frameWasm=await loadActualBrowserFrameWasmCore();
+ const frameTargetValid=runtimeFunction('objectReference','nodes','node','globalThis',
+   line('function frameConstraintHierarchyValid(')+'\n'+line('function frameTargetValid(')+';return frameTargetValid;')(objectReference,nodes,node,{frameWasm});
  let validates=0,history=[],errors=[];
  entry.editor={parameters(n,changes){validates++;for(const key of ['Owner','External'])if(Object.hasOwn(changes,key)&&changes[key]&&!nodes.some(q=>q.nativeHash===changes[key]&&q.type==='group'))throw Error('Expected canonical group reference');return {...changes};}};
  const definitions=Object.fromEntries(['instance','cloner','target'].map(type=>[type,[type,'icon',{object:''}]]));

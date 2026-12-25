@@ -1392,23 +1392,24 @@ void SceneStore::setSplinePatchParams(EntityId id, const SplinePatchParams& p, b
     }
 }
 
-void SceneStore::setTargetParams(EntityId id, const TargetParams& p, bool recordUndo) {
-    const u32 slot = handles_.toDense(id);
-    if (slot == kInvalidU32) return;
-    TargetParams sanitized = p;
-    if (sanitized.targetGuid.isValid()) {
-        const EntityId refId = findByGuid(sanitized.targetGuid);
-        if (!refId.isValid() || !isTargetLinkValid(id, refId)) return;
-    }
-    const TargetParams before = targetParams_.contains(id.raw) ? targetParams_[id.raw] : TargetParams{};
-    kinds_[slot] = EntityKind::Target;
-    targetParams_[id.raw] = sanitized;
+void SceneStore::installTargetParams(EntityId id, const TargetParams& value) {
+    kinds_[handles_.toDense(id)] = EntityKind::Target;
+    targetParams_[id.raw] = value;
     allTransformsDirty_ = true;
     fullGpuUploadPending_ = true;
     ++transformRevision_;
     ++structureRevision_;
+}
+
+void SceneStore::setTargetParams(EntityId id, const TargetParams& p, bool recordUndo) {
+    const u32 slot = handles_.toDense(id);
+    if (slot == kInvalidU32) return;
+    if (p.targetGuid.isValid() && !validTargetGraph(id, parentOf(id), p.targetGuid)) return;
+    const TargetParams before = targetParams_.contains(id.raw) ? targetParams_[id.raw] : TargetParams{};
+    if (kinds_[slot] == EntityKind::Target && before.targetGuid == p.targetGuid) return;
+    installTargetParams(id, p);
     if (recordUndo) {
-        auto op = HistoryEntityMetaOp::make<TargetParams>(guids_[slot], EntityMetaField::TargetParams, before, sanitized);
+        auto op = HistoryEntityMetaOp::make<TargetParams>(guids_[slot], EntityMetaField::TargetParams, before, p);
         commitHistory(HistoryEntry{"Edit Target", {std::move(op)}});
     }
 }

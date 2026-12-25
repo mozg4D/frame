@@ -228,80 +228,60 @@ std::vector<EntityId> SceneStore::subtreeOf(EntityId root) const {
     return out;
 }
 
-bool SceneStore::isTargetLinkValid(EntityId targetEntity, EntityId refEntity) const {
-    if (!targetEntity.isValid() || !isAlive(targetEntity)) return false;
-    if (!refEntity.isValid()) return true; // Clearing link is always valid
-    if (!isAlive(refEntity) || refEntity == targetEntity) return false;
-    const u32 refSlot = handles_.toDense(refEntity);
-    if (kinds_[refSlot] == EntityKind::Target) return false;
-    if (isAncestorOf(refEntity, targetEntity)) return false;
-    // Detect indirect cycles combining parent hierarchy and all Target constraint links (matches index.html:18852)
-    std::unordered_map<u32, std::vector<u32>> links;
-    for (const auto& [rawId, tp] : targetParams_) {
-        const EntityId tid{rawId};
-        if (!isAlive(tid) || tid == targetEntity || !tp.targetGuid.isValid()) continue;
-        const EntityId src = findByGuid(tp.targetGuid);
-        if (src.isValid()) links[src.raw].push_back(tid.raw);
-    }
-    links[refEntity.raw].push_back(targetEntity.raw);
-    std::unordered_set<u32> visiting, done;
-    auto check = [&](auto& self, u32 curRaw) -> bool {
-        if (visiting.contains(curRaw)) return false;
-        if (done.contains(curRaw)) return true;
-        visiting.insert(curRaw);
-        const EntityId curId{curRaw};
-        if (isAlive(curId)) {
-            const EntityId p = parentOf(curId);
-            if (p.isValid() && !self(self, p.raw)) return false;
+// Bind the transform graph once for both parent moves and Target edits.
+// An invalid owner with a proposed reference is a pending Target creation.
+// Unrelated rows do not need scratch. A parent's path is shared by all its
+// children and remains finite even when the proposed edit would cycle.
+bool SceneStore::validTargetGraph(EntityId owner, EntityId parent, std::optional<Guid128> reference) const {
+    using Row = editor::TargetRow;
+    if ((owner.isValid() && !isAlive(owner)) || (parent.isValid() && !isAlive(parent))) return false;
+    std::vector<Row> rows;
+    std::vector<EntityId> owners;
+    std::unordered_map<u32, u32> slots;
+    auto slot = [&](EntityId id) {
+        const auto [it, fresh] = slots.try_emplace(id.raw, static_cast<u32>(owners.size()));
+        if (fresh) {
+            owners.push_back(id);
+            const bool target = !id.isValid() || kinds_[handles_.toDense(id)] == EntityKind::Target;
+            rows.push_back({Row::none, target ? Row::unbound : Row::none});
         }
-        if (auto it = links.find(curRaw); it != links.end()) {
-            for (u32 nxt : it->second) {
-                if (!self(self, nxt)) return false;
-            }
-        }
-        visiting.erase(curRaw);
-        done.insert(curRaw);
-        return true;
+        return it->second;
     };
-    for (const auto& [k, _] : links) {
-        if (!check(check, k)) return false;
+    auto bind = [&](EntityId target, EntityId object) {
+        const auto i = slot(target);
+        const auto j = slot(object);
+        rows[i].object = j;
+    };
+    if (reference && reference->isValid()) {
+        const auto object = findByGuid(*reference);
+        if (!isAlive(object)) return false;
+        bind(owner, object);
     }
-    return true;
+    for (const auto& [raw, value] : targetParams_) {
+        const EntityId target{raw};
+        if ((target == owner && reference) || !value.targetGuid.isValid() || !isAlive(target)) continue;
+        const auto object = findByGuid(value.targetGuid);
+        if (isAlive(object)) bind(target, object);
+    }
+    if (rows.empty()) return true;
+    for (size_t i = 0; i < owners.size(); ++i) {
+        const auto next = owners[i] == owner ? parent : parentOf(owners[i]);
+        if (next.isValid()) {
+            const auto index = slot(next);
+            rows[i].parent = index;
+        }
+    }
+    return editor::validTargetLinks(rows);
+}
+
+bool SceneStore::isTargetLinkValid(EntityId target, EntityId object) const {
+    if (!isAlive(target)) return false;
+    if (!object.isValid()) return true;
+    return isAlive(object) && validTargetGraph(target, parentOf(target), guids_[handles_.toDense(object)]);
 }
 
 bool SceneStore::wouldReparentCreateTargetCycle(EntityId id, EntityId newParent) const {
-    if (targetParams_.empty() || !id.isValid() || !isAlive(id)) return false;
-    std::unordered_map<u32, std::vector<u32>> links;
-    for (const auto& [rawId, tp] : targetParams_) {
-        const EntityId tid{rawId};
-        if (!isAlive(tid) || !tp.targetGuid.isValid()) continue;
-        const EntityId src = findByGuid(tp.targetGuid);
-        if (src.isValid()) links[src.raw].push_back(tid.raw);
-    }
-    if (links.empty()) return false;
-    std::unordered_set<u32> visiting, done;
-    auto check = [&](auto& self, u32 curRaw) -> bool {
-        if (visiting.contains(curRaw)) return false;
-        if (done.contains(curRaw)) return true;
-        visiting.insert(curRaw);
-        const EntityId curId{curRaw};
-        if (isAlive(curId)) {
-            const EntityId p = (curId == id) ? newParent : parentOf(curId);
-            if (p.isValid() && !self(self, p.raw)) return false;
-        }
-        if (auto it = links.find(curRaw); it != links.end()) {
-            for (u32 nxt : it->second) {
-                if (!self(self, nxt)) return false;
-            }
-        }
-        visiting.erase(curRaw);
-        done.insert(curRaw);
-        return true;
-    };
-    for (const auto& [k, _] : links) {
-        if (!check(check, k)) return true;
-    }
-    return false;
+    return !targetParams_.empty() && !validTargetGraph(id, newParent, std::nullopt);
 }
 
 void SceneStore::writeRowKeys(const HistoryRowsOp& edit, bool inverse) {
@@ -1014,15 +994,47 @@ bool SceneStore::installParentFrame(u32 slot, const editor::ParentEdit& edit, bo
     return true;
 }
 
+bool SceneStore::updateTargetPlacement(EntityId id, EntityId parent, Guid128 reference, HistoryEntry& entry) {
+    const auto* current = targetParams(id);
+    if (!current || !isAlive(id)) return false;
+    const auto before = *current;
+    const bool moved = parent != parentOf(id);
+    if (before.targetGuid == reference)
+        return !moved || reparentEntity(id, parent, true, true, &entry);
+    if (!validTargetGraph(id, parent, reference)) return false;
+
+    // Publish only after both the proposed constraints and the affine have
+    // passed validation. Replay detaches the old reference before moving
+    // and restores the new one afterwards, in either direction.
+    const auto owner = guids_[handles_.toDense(id)];
+    const TargetParams after{reference}, empty{};
+    const auto start = entry.ops.size();
+    const auto edit = [&](TargetParams a, TargetParams b) {
+        return HistoryEntityMetaOp::make<TargetParams>(owner, EntityMetaField::TargetParams, a, b);
+    };
+    if (moved && !applyParentChange(id, parent, true, true, &entry)) return false;
+    if (moved && before.targetGuid.isValid())
+        entry.ops.insert(entry.ops.begin() + start, edit(before, empty));
+    if (!moved || reference.isValid())
+        entry.ops.emplace_back(edit(moved ? empty : before, after));
+    installTargetParams(id, after);
+    return true;
+}
+
 bool SceneStore::reparentEntity(EntityId id, EntityId newParent, bool preserveWorldFrame, bool recordUndo,
                                 HistoryEntry* transaction) {
+    if (wouldReparentCreateTargetCycle(id, newParent)) return false;
+    return applyParentChange(id, newParent, preserveWorldFrame, recordUndo, transaction);
+}
+
+bool SceneStore::applyParentChange(EntityId id, EntityId newParent, bool preserveWorldFrame, bool recordUndo,
+                                   HistoryEntry* transaction) {
     const u32 slot = handles_.toDense(id);
     if (slot == kInvalidU32) return false;
     if (newParent.isValid()) {
         if (!isAlive(newParent)) return false;
         if (!preserveWorldFrame && (id == newParent || isAncestorOf(id, newParent))) return false;
     }
-    if (wouldReparentCreateTargetCycle(id, newParent)) return false; // Reject parent+Target cycles!
 
     const u32 oldParentSlot = parentSlots_[slot];
     const u32 newParentSlot = newParent.isValid() ? handles_.toDense(newParent) : kInvalidU32;
@@ -1050,9 +1062,11 @@ bool SceneStore::reparentEntity(EntityId id, EntityId newParent, bool preserveWo
     return true;
 }
 
-EntityId SceneStore::createHierarchyOwner(EntityKind kind, EntityId parent, std::string_view name) {
+EntityId SceneStore::createHierarchyOwner(EntityKind kind, EntityId parent, std::string_view name, Guid128 reference) {
+    if (reference.isValid() && (kind != EntityKind::Target ||
+        !validTargetGraph(EntityId::invalid(), parent, reference))) return EntityId::invalid();
     const auto context = parent.isValid() ? std::span<const EntityId>(&parent, 1) : std::span<const EntityId>{};
-    return applyHierarchy(editor::HierarchyOp::Create, context, name, true, kind) ? selectedEntity() : EntityId::invalid();
+    return applyHierarchy(editor::HierarchyOp::Create, context, name, true, kind, reference) ? selectedEntity() : EntityId::invalid();
 }
 
 EntityId SceneStore::groupSelected(const std::string& name, bool recordUndo) {
@@ -1125,7 +1139,7 @@ static bool capturePromotion(HistoryRowsOp& state, std::span<const editor::Hiera
 }
 
 u32 SceneStore::applyHierarchy(editor::HierarchyOp op, std::span<const EntityId> ids,
-                               std::string_view name, bool recordUndo, EntityKind kind) {
+                               std::string_view name, bool recordUndo, EntityKind kind, Guid128 reference) {
     using namespace editor;
     if (kind != EntityKind::Group && (kind != EntityKind::Target || op != HierarchyOp::Create)) return 0;
     if (op != HierarchyOp::Create && ids.empty()) return 0;
@@ -1296,6 +1310,7 @@ u32 SceneStore::applyHierarchy(editor::HierarchyOp op, std::span<const EntityId>
     if (creates) {
         EntityCreateDesc desc{};
         desc.kind = kind;
+        desc.targetParams.targetGuid = reference;
         installOwnerPayload(desc, initial);
         desc.guid = birth.owner;
         desc.parent = destination->isValid() ? findByGuid(*destination) : EntityId::invalid();
