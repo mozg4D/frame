@@ -513,9 +513,11 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             const std::string& name  = *CommandBus::getArg<std::string>(args, "name");
             auto sit = state->collabSessions.find(sid);
             if (sit == state->collabSessions.end()) return {false, "SESSION_EXPIRED: Join collaboration again"};
-            auto& sess = sit->second;
-            sess.lastSeenMs  = nowMs();
-            sess.expiresAtMs = sess.lastSeenMs + static_cast<i64>(sess.ttlSeconds) * 1000ll;
+            {
+                auto& sess = sit->second;
+                sess.lastSeenMs  = nowMs();
+                sess.expiresAtMs = sess.lastSeenMs + static_cast<i64>(sess.ttlSeconds) * 1000ll;
+            }
 
             if (reqId.empty() || reqId.size() > 128u) return {false, "INVALID_ARGUMENT: Invalid requestId"};
             if (name.starts_with("collab.")) return {false, "INVALID_ARGUMENT: Coordination calls do not need collab.run"};
@@ -526,8 +528,8 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             const std::string sig = name + "|" + canonicalizeJsonText(argsJson) + "|" + docPin + "|" + canonicalizeJsonText(expJson);
 
             // Idempotent receipt replay / reuse protection
-            auto rit = sess.requests.find(reqId);
-            if (rit != sess.requests.end()) {
+            auto rit = sit->second.requests.find(reqId);
+            if (rit != sit->second.requests.end()) {
                 if (rit->second.signature != sig) {
                     return {false, "REQUEST_ID_REUSED: Use the same request ID only for the same command and arguments"};
                 }
@@ -539,13 +541,26 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 return {false, "CONFLICT: The document has been replaced; reread collaboration state"};
             }
             if (!expJson.empty()) {
-                std::string expEpoch;
-                f64 expRevD = -1.0;
-                if (!extractJsonStringField(expJson, "epoch", expEpoch) || !extractJsonNumberField(expJson, "revision", expRevD)) {
+                SimpleJson expObj{};
+                if (!parseSimpleJson(expJson, expObj) || expObj.k != SimpleJson::K::Obj) {
                     return {false, "INVALID_ARGUMENT: expected must specify epoch and revision"};
                 }
+                size_t epochCount = 0u, revCount = 0u;
+                for (const auto& kv : expObj.o) {
+                    if (kv.first == "epoch") ++epochCount;
+                    else if (kv.first == "revision") ++revCount;
+                }
+                const SimpleJson* epochV = expObj.find("epoch");
+                const SimpleJson* revV   = expObj.find("revision");
+                if (epochCount != 1u || revCount != 1u ||
+                    !epochV || epochV->k != SimpleJson::K::Str ||
+                    !revV || revV->k != SimpleJson::K::Num || !std::isfinite(revV->n) ||
+                    revV->n < 0.0 || revV->n > 9007199254740991.0 || std::trunc(revV->n) != revV->n) {
+                    return {false, "INVALID_ARGUMENT: expected must specify string epoch and non-negative integer revision"};
+                }
+                const u64 expRev = static_cast<u64>(revV->n);
                 const u64 curRev = liveDocRev();
-                if (expEpoch != state->collabDocEpoch || static_cast<u64>(std::llround(expRevD)) != curRev) {
+                if (epochV->s != state->collabDocEpoch || expRev != curRev) {
                     return {false, "CONFLICT: Scene changed since observation; reread before editing"};
                 }
             }
@@ -564,6 +579,8 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             const u64 revBefore = liveDocRev();
             const std::string callPayload = "{\"op\":\"call\",\"tool\":" + jsonEscapeStr(name) +
                                             ",\"args\":" + (argsJson.empty() ? "{}" : argsJson) + "}";
+            // Pin session across executeFrameAiJson and syncCollab so TTL expiry cannot UAF (C-271).
+            ++sit->second.pending;
             LocalCallStatus status;
             const std::string rawResp = executeFrameAiJson(callPayload, bus, scene, &status);
             const bool callOk = status.completed;
@@ -578,7 +595,7 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
             rec.state           = callOk ? "complete" : "failed";
             if (callOk) {
                 if (scene.documentGeneration() == docGenBefore && liveDocRev() == revBefore &&
-                    name != "scene.inspect" && name != "app.describe" && !name.starts_with("diagnostics.")) {
+                    !isReadOnlyToolName(name)) {
                     ++state->collabWriteBump;
                 }
                 rec.resultJson = rawResp;
@@ -590,34 +607,41 @@ void registerCollaborationAndData(CommandBus& bus, SceneStore& scene, std::vecto
                 if (extractJsonStringField(rawResp, "message", msg)) rec.errorMessage = msg;
                 else rec.errorMessage = rawResp;
             }
-            sess.requests[reqId] = rec;
-            sess.requestOrder.push_back(reqId);
-            if (rec.resultAvailable) {
-                sess.cachedResultOrder.push_back(reqId);
-                sess.cachedResultBytes += rec.resultJson.size();
-            }
-            // Enforce advertised policy bounds: resultHistory <= 128 cached payloads, resultBytes <= 4 MiB (C-29 / C29-03).
-            while ((sess.cachedResultOrder.size() > 128u || sess.cachedResultBytes > 4194304u) &&
-                   !sess.cachedResultOrder.empty()) {
-                const std::string oldId = std::move(sess.cachedResultOrder.front());
-                sess.cachedResultOrder.pop_front();
-                if (auto oit = sess.requests.find(oldId); oit != sess.requests.end() && oit->second.resultAvailable) {
-                    const size_t sz = oit->second.resultJson.size();
-                    sess.cachedResultBytes = (sess.cachedResultBytes >= sz) ? (sess.cachedResultBytes - sz) : 0u;
-                    oit->second.resultJson.clear();
-                    oit->second.resultAvailable = false;
+            if (auto sitAfter = state->collabSessions.find(sid); sitAfter != state->collabSessions.end()) {
+                auto& sessAfter = sitAfter->second;
+                if (sessAfter.pending > 0u) --sessAfter.pending;
+                const i64 doneNow = nowMs();
+                sessAfter.lastSeenMs  = doneNow;
+                sessAfter.expiresAtMs = doneNow + static_cast<i64>(sessAfter.ttlSeconds) * 1000ll;
+                sessAfter.requests[reqId] = rec;
+                sessAfter.requestOrder.push_back(reqId);
+                if (rec.resultAvailable) {
+                    sessAfter.cachedResultOrder.push_back(reqId);
+                    sessAfter.cachedResultBytes += rec.resultJson.size();
                 }
-            }
-            // Bound total stored receipt metadata per session so repeated calls cannot grow RAM unboundedly.
-            while (sess.requestOrder.size() > 512u) {
-                const std::string dropId = std::move(sess.requestOrder.front());
-                sess.requestOrder.pop_front();
-                if (auto dit = sess.requests.find(dropId); dit != sess.requests.end()) {
-                    if (dit->second.resultAvailable) {
-                        const size_t sz = dit->second.resultJson.size();
-                        sess.cachedResultBytes = (sess.cachedResultBytes >= sz) ? (sess.cachedResultBytes - sz) : 0u;
+                // Enforce advertised policy bounds: resultHistory <= 128 cached payloads, resultBytes <= 4 MiB (C-29 / C29-03).
+                while ((sessAfter.cachedResultOrder.size() > 128u || sessAfter.cachedResultBytes > 4194304u) &&
+                       !sessAfter.cachedResultOrder.empty()) {
+                    const std::string oldId = std::move(sessAfter.cachedResultOrder.front());
+                    sessAfter.cachedResultOrder.pop_front();
+                    if (auto oit = sessAfter.requests.find(oldId); oit != sessAfter.requests.end() && oit->second.resultAvailable) {
+                        const size_t sz = oit->second.resultJson.size();
+                        sessAfter.cachedResultBytes = (sessAfter.cachedResultBytes >= sz) ? (sessAfter.cachedResultBytes - sz) : 0u;
+                        oit->second.resultJson.clear();
+                        oit->second.resultAvailable = false;
                     }
-                    sess.requests.erase(dit);
+                }
+                // Bound total stored receipt metadata per session so repeated calls cannot grow RAM unboundedly.
+                while (sessAfter.requestOrder.size() > 512u) {
+                    const std::string dropId = std::move(sessAfter.requestOrder.front());
+                    sessAfter.requestOrder.pop_front();
+                    if (auto dit = sessAfter.requests.find(dropId); dit != sessAfter.requests.end()) {
+                        if (dit->second.resultAvailable) {
+                            const size_t sz = dit->second.resultJson.size();
+                            sessAfter.cachedResultBytes = (sessAfter.cachedResultBytes >= sz) ? (sessAfter.cachedResultBytes - sz) : 0u;
+                        }
+                        sessAfter.requests.erase(dit);
+                    }
                 }
             }
             emitCollabEvent(callOk ? "request.complete" : "request.failed", sid, "",

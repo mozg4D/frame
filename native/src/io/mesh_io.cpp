@@ -616,14 +616,25 @@ bool exportSceneToStlBytes(const SceneStore& scene,
         };
 
         for (size_t t = 0; t < tc; ++t) {
+            const u32 i0 = m.indices[t * 3 + 0];
+            const u32 i1 = m.indices[t * 3 + (flipWinding ? 2 : 1)];
+            const u32 i2 = m.indices[t * 3 + (flipWinding ? 1 : 2)];
+            if (i0 >= m.positions.size() || i1 >= m.positions.size() || i2 >= m.positions.size()) {
+                outBytes.clear();
+                return false;
+            }
             Vec3f p0{}, p1{}, p2{};
-            if (!toStlZUp(m.positions[m.indices[t * 3 + 0]], p0) ||
-                !toStlZUp(m.positions[m.indices[t * 3 + (flipWinding ? 2 : 1)]], p1) ||
-                !toStlZUp(m.positions[m.indices[t * 3 + (flipWinding ? 1 : 2)]], p2)) {
+            if (!toStlZUp(m.positions[i0], p0) ||
+                !toStlZUp(m.positions[i1], p1) ||
+                !toStlZUp(m.positions[i2], p2)) {
                 outBytes.clear();
                 return false;
             }
             Vec3f fn = normalize(cross(p1 - p0, p2 - p0));
+            if (!std::isfinite(fn.x) || !std::isfinite(fn.y) || !std::isfinite(fn.z)) {
+                outBytes.clear();
+                return false;
+            }
             const f32 rec[12] = {fn.x, fn.y, fn.z, p0.x, p0.y, p0.z, p1.x, p1.y, p1.z, p2.x, p2.y, p2.z};
             std::memcpy(dst, rec, 48);
             dst[48] = 0;
@@ -1114,12 +1125,17 @@ bool exportSceneToObjText(const SceneStore& scene,
             if (!std::isfinite(wp.x) || !std::isfinite(wp.y) || !std::isfinite(wp.z) ||
                 !std::isfinite(static_cast<f32>(wp.x)) || !std::isfinite(static_cast<f32>(wp.y)) ||
                 !std::isfinite(static_cast<f32>(wp.z))) {
+                outObjText.clear();
                 return false;
             }
             obj << "v " << wp.x << " " << wp.y << " " << wp.z << "\n";
         }
         if (hasUv) {
             for (size_t v = 0; v < vc; ++v) {
+                if (!std::isfinite(m.uvs[v].x) || !std::isfinite(m.uvs[v].y)) {
+                    outObjText.clear();
+                    return false;
+                }
                 obj << "vt " << m.uvs[v].x << " " << (1.0f - m.uvs[v].y) << "\n";
             }
         }
@@ -1127,6 +1143,10 @@ bool exportSceneToObjText(const SceneStore& scene,
             const Mat4d invT = Mat4d::inverseAffine(occ.world);
             for (size_t v = 0; v < vc; ++v) {
                 const Vec3f& ln = m.normals[v];
+                if (!std::isfinite(ln.x) || !std::isfinite(ln.y) || !std::isfinite(ln.z)) {
+                    outObjText.clear();
+                    return false;
+                }
                 // Inverse transpose row transform
                 Vec3d wn{
                     invT.m[0] * ln.x + invT.m[1] * ln.y + invT.m[2]  * ln.z,
@@ -1135,6 +1155,10 @@ bool exportSceneToObjText(const SceneStore& scene,
                 };
                 if (flipWinding) wn = -wn;
                 wn = normalize(wn);
+                if (!std::isfinite(wn.x) || !std::isfinite(wn.y) || !std::isfinite(wn.z)) {
+                    outObjText.clear();
+                    return false;
+                }
                 obj << "vn " << wn.x << " " << wn.y << " " << wn.z << "\n";
             }
         }
@@ -1153,6 +1177,10 @@ bool exportSceneToObjText(const SceneStore& scene,
             const u32 c0 = m.indices[t * 3 + 0];
             const u32 c1 = m.indices[t * 3 + (flipWinding ? 2 : 1)];
             const u32 c2 = m.indices[t * 3 + (flipWinding ? 1 : 2)];
+            if (c0 >= vc || c1 >= vc || c2 >= vc) {
+                outObjText.clear();
+                return false;
+            }
             obj << "f";
             const u32 cs[3] = {c0, c1, c2};
             for (u32 c : cs) {

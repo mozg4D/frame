@@ -26,7 +26,8 @@ constexpr char kDirMagic[4]    = {'F', 'R', 'M', 'D'};
 constexpr size_t kCopyChunkBytes = 64u * 1024u;
 constexpr u32 kMaxOverlayBlocks  = 64u;
 constexpr u32 kMaxOverlayEntries = 16384u;
-constexpr u64 kMaxDirBytes       = 16ull * 1024ull * 1024ull;
+constexpr u64 kMaxDirBytes            = 16ull * 1024ull * 1024ull;
+constexpr u64 kMaxOverlayEntryRawBytes = 512ull * 1024ull * 1024ull;
 
 std::mutex            gHostOverlayMutex;
 std::filesystem::path gHostOverlayExePath;
@@ -635,6 +636,12 @@ bool inspectPlayerOverlay(const std::filesystem::path& exePath,
         if (pathLen == 0u || pathLen > 4096u || pos + pathLen > dirBytes.size()) {
             return fail("Corrupt FRMD entry path");
         }
+        if (ent.rawSize > kMaxOverlayEntryRawBytes) {
+            return fail("FRMD entry rawSize exceeds safety limit");
+        }
+        if ((ent.entryFlags & kEntryFlagGzip) == 0u && ent.rawSize != ent.storedSize) {
+            return fail("FRMD uncompressed entry size mismatch");
+        }
         ent.path.assign(reinterpret_cast<const char*>(dirBytes.data() + pos), pathLen);
         pos += pathLen;
         entries.push_back(std::move(ent));
@@ -763,8 +770,13 @@ bool readOverlayEntry(const std::filesystem::path& exePath,
         return false;
     }
     if ((ent->entryFlags & kEntryFlagGzip) != 0u) {
+        if (ent->rawSize > kMaxOverlayEntryRawBytes) {
+            if (outError) *outError = "Overlay entry exceeds maximum decoded size: " + ent->path;
+            return false;
+        }
+        const u64 maxDecoded = (ent->rawSize == 0u) ? 1024u : ent->rawSize;
         std::string gErr;
-        if (!gzipDecompress(stored, outBytes, ent->rawSize + 1024u, &gErr)) {
+        if (!gzipDecompress(stored, outBytes, maxDecoded, &gErr)) {
             if (outError) *outError = "Failed decompressing overlay entry " + ent->path + ": " + gErr;
             return false;
         }
@@ -872,8 +884,13 @@ bool extractOverlayEntries(const std::filesystem::path& exePath,
         }
         std::vector<u8> raw;
         if ((ent.entryFlags & kEntryFlagGzip) != 0u) {
+            if (ent.rawSize > kMaxOverlayEntryRawBytes) {
+                if (outError) *outError = "Overlay entry exceeds maximum decoded size: " + ent.path;
+                return false;
+            }
+            const u64 maxDecoded = (ent.rawSize == 0u) ? 1024u : ent.rawSize;
             std::string gErr;
-            if (!gzipDecompress(stored, raw, ent.rawSize + 1024u, &gErr)) {
+            if (!gzipDecompress(stored, raw, maxDecoded, &gErr)) {
                 if (outError) *outError = "Failed decompressing packed file " + ent.path + ": " + gErr;
                 return false;
             }
