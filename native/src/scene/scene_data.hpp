@@ -379,6 +379,12 @@ public:
         ++globalCasGeneration_;
     }
 
+    bool eraseOwner(Guid128 ownerGuid) {
+        if (envelopes_.erase(ownerGuid) == 0u) return false;
+        ++globalCasGeneration_;
+        return true;
+    }
+
 private:
     std::unordered_map<Guid128, AuthorEnvelope, Guid128Hash> envelopes_;
     u64 globalCasGeneration_ = 1;
@@ -449,6 +455,25 @@ public:
         std::erase_if(order_, [&](const auto& p) { return p.first == owner && p.second == name; });
         ++globalRev_;
         return true;
+    }
+
+    bool eraseOwner(Guid128 owner) {
+        if (buckets_.erase(owner) == 0u) return false;
+        std::erase_if(order_, [&](const auto& p) { return p.first == owner; });
+        ++globalRev_;
+        return true;
+    }
+
+    void restoreOwnerFields(Guid128 owner, const std::vector<FrameFieldEntry>& entries) {
+        eraseOwner(owner);
+        if (entries.empty()) return;
+        auto& map = buckets_[owner];
+        for (const auto& e : entries) {
+            if (e.name.empty()) continue;
+            map[e.name] = e;
+            order_.emplace_back(owner, e.name);
+        }
+        ++globalRev_;
     }
 
     u64 revision() const { return globalRev_; }

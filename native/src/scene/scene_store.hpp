@@ -380,6 +380,7 @@ struct EntitySnapshot {
     bool             groupPayload = false;
     bool             folded = false;
     bool             hasGroupPivot = false;
+    bool             hasExtrudeDefaultPivot = false;
     i32              siblingOrder = kInvalidSiblingOrder;
 
     bool               hasInstance    = false;
@@ -429,6 +430,7 @@ struct EntitySnapshot {
     std::vector<CurvatureTag>    curvatureTags;
     QuadPatchTag                 quadPatchTag{};
     AuthorEnvelope               authorEnvelope{};
+    std::vector<FrameFieldEntry> fields;
     std::vector<u8>            opaqueObjectParams;
 };
 
@@ -1045,7 +1047,14 @@ public:
     std::vector<EntityId> subtreeOf(EntityId root) const;
     bool                  isAncestorOf(EntityId candidateAncestor, EntityId node) const;
     bool                  isTargetLinkValid(EntityId targetEntity, EntityId refEntity) const;
+    bool                  validTargetGraph(EntityId owner, EntityId parent,
+                                           std::optional<Guid128> reference = std::nullopt) const;
     bool                  wouldReparentCreateTargetCycle(EntityId id, EntityId newParent) const;
+    bool                  wouldReparentCreateInstanceCycle(EntityId id, EntityId newParent) const;
+    bool                  isInstanceLinkValid(EntityId instanceEntity, EntityId sourceEntity,
+                                              std::optional<EntityId> proposedParent = std::nullopt) const;
+    bool                  freezeTargetsForRemovedEntities(std::span<const EntityId> removedIds,
+                                                          TransformDeltaEntry& outDelta) const;
     bool                  reparentEntity(EntityId id, EntityId newParent, bool preserveWorldFrame = true,
                                          bool recordUndo = true, HistoryEntry* transaction = nullptr);
     bool                  reorderEntityRelativeTo(EntityId id, EntityId targetSibling, bool placeAfter, bool recordUndo = true);
@@ -1091,6 +1100,11 @@ public:
     std::vector<EntityId> bakeGeneratorToEntities(EntityId genId, bool recordUndo = true);
     bool                  convertMeshEntityToSplinePatchInPlace(EntityId meshId,
                                                                 SplineCageData&& cage,
+                                                                std::vector<CanonicalMesh>& meshes,
+                                                                bool recordUndo = true);
+    bool                  bakeQuadPatchTagToSplinePatchWithUndo(EntityId id,
+                                                                SplineCageData&& bakedCage,
+                                                                u32 subdiv,
                                                                 std::vector<CanonicalMesh>& meshes,
                                                                 bool recordUndo = true);
 
@@ -1335,7 +1349,6 @@ private:
     bool freezeDeletedTargets(std::span<const EntityId> ids, std::span<const u8> removed,
                               TransformDeltaEntry& delta) const;
 
-    bool validTargetGraph(EntityId owner, EntityId parent, std::optional<Guid128> reference) const;
     void installTargetParams(EntityId id, const TargetParams& value);
     bool applyParentChange(EntityId id, EntityId newParent, bool preserveWorldFrame, bool recordUndo,
                            HistoryEntry* transaction);

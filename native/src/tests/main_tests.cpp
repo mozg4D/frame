@@ -6134,6 +6134,207 @@ static void testQaParityAndRegressions(JobSystem& jobs, const std::filesystem::p
             CHECK(bus.dispatch("scene.open", {{"path", svgPath.string()}}).ok && meshes.empty(),
                   "C25-03 non-merge SVG open clears previous canonical meshes");
         }
+
+        // Commit 2F regressions: Hierarchy, Instance cycles, Target freeze, Make Editable, Duplicate/Paste, Extrude pivot, dirty create
+        {
+            SceneStore scF;
+            scF.ensureDefaultMaterial();
+            std::vector<CanonicalMesh> meshesF;
+            scF.setCanonicalMeshesRef(&meshesF);
+
+            auto makeBox = [&](const char* name, EntityId parent = EntityId::invalid(), Vec3d posM = {0, 0, 0}) {
+                CanonicalMesh cm = primitives::makeCube(0.2f);
+                cm.name = name;
+                cm.computeCreaseNormals();
+                cm.recomputeBounds();
+                const u32 mi = static_cast<u32>(meshesF.size());
+                const BoundingSphere4f sp = cm.sphere;
+                meshesF.push_back(std::move(cm));
+                EntityCreateDesc d{};
+                d.name = name; d.kind = EntityKind::Mesh; d.parent = parent;
+                d.local = Mat4d::translation(posM); d.meshIndex = mi; d.materialId = 0; d.localSphere = sp;
+                return scF.createEntity(d);
+            };
+
+            // C-11 / C10-01a/b / C10-02: Instance cycle rejection in both drop directions and Group
+            {
+                EntityId src = makeBox("InstSrc");
+                EntityId ch  = makeBox("InstSrcChild", src);
+                EntityCreateDesc id{}; id.name = "InstNode"; id.kind = EntityKind::Instance;
+                id.instanceParams.sourceGuid = scF.guids()[scF.toDense(src)];
+                EntityId inst = scF.createEntity(id);
+                CHECK(!scF.reparentOrReorderRootsWithUndo(std::array<EntityId, 1>{inst}, src, 0, false),
+                      "C-11 drop Instance under its source rejected");
+                CHECK(!scF.reparentOrReorderRootsWithUndo(std::array<EntityId, 1>{src}, inst, 0, false),
+                      "C-11 drop source under its Instance rejected");
+                CHECK(!scF.group(std::array<EntityId, 2>{ch, inst}, "BadGrp", true).isValid(),
+                      "C-11 Group creating Instance ancestor cycle rejected");
+                scF.deleteEntitiesWithUndo(std::array<EntityId, 2>{src, inst}, false);
+            }
+
+            // C-50 / C11-04b / C-15.5: Camera mutual-exclusivity, fields_, colliderEntityGuids remap & destroy cleanup
+            {
+                EntityCreateDesc cd{}; cd.name = "Cam1"; cd.kind = EntityKind::Camera;
+                cd.flags = kEntityVisible | kEntityEnabled;
+                EntityId cam1 = scF.createEntity(cd);
+                const Guid128 cam1G = scF.guids()[scF.toDense(cam1)];
+                FrameFieldEntry fe{}; fe.name = "tag"; fe.kind = "string"; fe.strVal = "hero";
+                CHECK(scF.fields().write(cam1G, fe), "C-50 write field on camera");
+                CHECK(scF.fields().write(Guid128{}, FrameFieldEntry{"rootKey", "number", 7.0, false, "", 1}),
+                      "C-15.5 write root field");
+
+                const auto dups = scF.duplicateEntities(std::array<EntityId, 1>{cam1}, true);
+                CHECK(dups.size() == 1u && (scF.flags()[scF.toDense(dups[0])] & kEntityEnabled) == 0u,
+                      "C-50 duplicated Camera disabled to keep mutual-exclusivity");
+                const Guid128 dupG = scF.guids()[scF.toDense(dups[0])];
+                CHECK(scF.fields().read(dupG, "tag") && scF.fields().read(dupG, "tag")->strVal == "hero",
+                      "C-50 duplicated entity copies fields_");
+
+                scF.selectSingle(cam1);
+                SceneClipboard clipF;
+                clipF.copySelected(scF);
+                const auto pasted = clipF.paste(scF, true);
+                CHECK(pasted.size() == 1u && (scF.flags()[scF.toDense(pasted[0])] & kEntityEnabled) == 0u &&
+                      scF.fields().read(scF.guids()[scF.toDense(pasted[0])], "tag") != nullptr,
+                      "C-50 pasted Camera disabled and copies fields_");
+
+                // Destroy cleans up entity fields_ while preserving root fields_
+                scF.destroyEntity(dups[0]);
+                CHECK(scF.fields().read(dupG, "tag") == nullptr && scF.fields().read(Guid128{}, "rootKey") != nullptr,
+                      "C-15.5 destroyEntity erases entity fields_ without touching root");
+
+                // Physics colliderEntityGuids remapped on Duplicate
+                EntityId col = makeBox("ColliderBox");
+                EntityCreateDesc sp{}; sp.name = "PhysSpline"; sp.kind = EntityKind::Spline;
+                sp.splineData.cage.vertices = {{"v0", {0, 0, 0}}, {"v1", {0, 1, 0}}};
+                sp.splineData.cage.segments = {{"s0", 0, 1}};
+                EntityId spl = scF.createEntity(sp);
+                scF.ensurePhysicsTag(spl).colliderEntityGuids = {scF.guids()[scF.toDense(col)]};
+                const auto pDups = scF.duplicateEntities(std::array<EntityId, 2>{col, spl}, true);
+                EntityId dCol = EntityId::invalid(), dSpl = EntityId::invalid();
+                for (EntityId d : pDups) {
+                    if (scF.kinds()[scF.toDense(d)] == EntityKind::Mesh) dCol = d;
+                    else if (scF.kinds()[scF.toDense(d)] == EntityKind::Spline) dSpl = d;
+                }
+                CHECK(dCol.isValid() && dSpl.isValid() && scF.physicsTag(dSpl) &&
+                      scF.physicsTag(dSpl)->colliderEntityGuids.size() == 1u &&
+                      scF.physicsTag(dSpl)->colliderEntityGuids[0] == scF.guids()[scF.toDense(dCol)],
+                      "C11-04b duplicateEntities remaps PhysicsTag::colliderEntityGuids");
+                scF.clearHistory();
+            }
+
+            // C-57 / C-58: Extrude explicit identity pivot survives Undo/Dup; createBoolean/createInstance use live world
+            {
+                SceneStore sc2;
+                sc2.ensureDefaultMaterial();
+                std::vector<CanonicalMesh> m2;
+                sc2.setCanonicalMeshesRef(&m2);
+                EntityCreateDesc ed{}; ed.name = "Ext0"; ed.kind = EntityKind::Extrude;
+                ed.hasExplicitPivot = true; ed.pivot = Mat4d::identity();
+                ed.extrudeParams.depth = 0.2f;
+                EntityId ext = sc2.createEntity(ed);
+                const Guid128 extG = sc2.guids()[sc2.toDense(ext)];
+                EntityCreateDesc rd{}; rd.name = "Rect"; rd.kind = EntityKind::Spline; rd.parent = ext;
+                rd.splineData.cage.vertices = {
+                    {"v0", {0.1, 0.05, 0}}, {"v1", {0.2, 0.05, 0}},
+                    {"v2", {0.2, 0.15, 0}}, {"v3", {0.1, 0.15, 0}}
+                };
+                rd.splineData.cage.segments = {{"s0", 0, 1}, {"s1", 1, 2}, {"s2", 2, 3}, {"s3", 3, 0}};
+                sc2.createEntity(rd);
+                std::vector<u32> reb;
+                sc2.evaluateHierarchy(jobs);
+                sc2.evaluateCadGenerators(m2, reb);
+                CHECK(sc2.localPivots()[sc2.toDense(ext)].translationVec().x == 0.0,
+                      "C-57 initial explicit identity pivot preserved on Extrude");
+                sc2.deleteEntitiesWithUndo(std::array<EntityId, 1>{ext}, true);
+                CHECK(sc2.undo(), "C-57 undo Extrude delete");
+                sc2.evaluateHierarchy(jobs);
+                sc2.evaluateCadGenerators(m2, reb);
+                const EntityId extU = sc2.findByGuid(extG);
+                CHECK(extU.isValid() && std::abs(sc2.localPivots()[sc2.toDense(extU)].translationVec().x) < 1e-9,
+                      "C-57 Extrude explicit identity pivot survives Delete+Undo");
+
+                // C-58: createInstance & createBoolean compute live world without prior evaluateHierarchy
+                CanonicalMesh cA = primitives::makeCube(0.2f), cB = primitives::makeCube(0.2f);
+                m2.push_back(cA); m2.push_back(cB);
+                EntityCreateDesc da{}; da.name = "A"; da.kind = EntityKind::Mesh; da.meshIndex = static_cast<u32>(m2.size() - 2);
+                EntityCreateDesc db{}; db.name = "B"; db.kind = EntityKind::Mesh; db.meshIndex = static_cast<u32>(m2.size() - 1);
+                EntityId ea = sc2.createEntity(da);
+                EntityId eb = sc2.createEntity(db);
+                sc2.setLocalTransform(ea, Mat4d::translation({0.5, 0.0, 0.0}));
+                sc2.setLocalTransform(eb, Mat4d::translation({0.0, 0.3, 0.0}));
+                const auto instRes = editor::createInstance(sc2, eb);
+                const std::array<EntityId, 2> boolInputs{ea, eb};
+                const auto boolRes = editor::createBoolean(sc2, boolInputs);
+                sc2.evaluateHierarchy(jobs);
+                CHECK(instRes.ok && instRes.affectedEntity.isValid() &&
+                      std::abs(sc2.worldTransforms()[sc2.toDense(instRes.affectedEntity)].m[13] - 0.3) < 1e-6 &&
+                      boolRes.ok && boolRes.affectedEntity.isValid() &&
+                      std::abs(sc2.worldTransforms()[sc2.toDense(boolRes.affectedEntity)].m[12] - 0.5) < 1e-6,
+                      "C-58 createInstance & createBoolean evaluate dirty world transforms");
+            }
+
+            // C-24 / C18-01a: Boolean Make Editable preserves externally-instanced operand & Instance bake mints fresh tagUid
+            {
+                SceneStore sc3;
+                sc3.ensureDefaultMaterial();
+                std::vector<CanonicalMesh> m3;
+                sc3.setCanonicalMeshesRef(&m3);
+                MaterialRecord red{}; red.uid = sc3.allocateFreshGuid(); red.name = "Red"; red.h = 0; red.s = 90; red.l = 50;
+                const u32 mRed = sc3.addMaterial(red);
+
+                auto addC = [&](const char* nm, Vec3d p) {
+                    CanonicalMesh cm = primitives::makeCube(0.2f); cm.name = nm;
+                    cm.computeCreaseNormals(); cm.recomputeBounds();
+                    const u32 mi = static_cast<u32>(m3.size());
+                    const BoundingSphere4f sp = cm.sphere;
+                    m3.push_back(std::move(cm));
+                    EntityCreateDesc d{}; d.name = nm; d.kind = EntityKind::Mesh;
+                    d.local = Mat4d::translation(p); d.meshIndex = mi; d.localSphere = sp;
+                    return sc3.createEntity(d);
+                };
+                EntityCreateDesc bd{}; bd.name = "Bool"; bd.kind = EntityKind::Boolean;
+                EntityId bId = sc3.createEntity(bd);
+                sc3.setBooleanParams(bId, BooleanParams{cad::BooleanOp::Subtract});
+                EntityId opA = addC("OpA", {0, 0, 0});
+                EntityId opB = addC("OpB", {0.1, 0, 0});
+                const Guid128 gOpA = sc3.guids()[sc3.toDense(opA)];
+                sc3.reparentEntity(opA, bId, false, false);
+                sc3.reparentEntity(opB, bId, false, false);
+                MaterialFaceTag tg{}; tg.tagUid = sc3.allocateFreshGuid(); tg.materialId = mRed;
+                tg.faceIndices = {0u}; tg.surfaceName = "FrontFace"; tg.cellKeys = {"0-1-2"};
+                sc3.setMaterialTags(opA, {tg});
+                EntityCreateDesc id{}; id.name = "ExtInst"; id.kind = EntityKind::Instance;
+                id.instanceParams.sourceGuid = gOpA;
+                EntityId extInst = sc3.createEntity(id);
+                sc3.evaluateHierarchy(jobs);
+                std::vector<u32> reb;
+                sc3.evaluateCadGenerators(m3, reb);
+                sc3.bakeGeneratorToEntities(bId, true);
+                CHECK(sc3.findByGuid(gOpA).isValid(), "C18-01a Boolean Make Editable keeps externally-instanced operand");
+
+                const auto bakedI = sc3.bakeGeneratorToEntities(extInst, true);
+                const auto* tSrc = sc3.materialTags(sc3.findByGuid(gOpA));
+                const auto* tBak = !bakedI.empty() ? sc3.materialTags(bakedI[0]) : nullptr;
+                CHECK(tSrc && tBak && !tSrc->empty() && !tBak->empty() && tSrc->front().tagUid != tBak->front().tagUid,
+                      "C-24 Instance Make Editable mints fresh MaterialFaceTag::tagUid");
+                std::vector<u8> hBytes;
+                CHECK(hash::exportSceneToHash(sc3, m3, hBytes), "C-24 export baked Instance to HASH");
+                hash::HashDocument hDoc{}; SceneStore scR; std::vector<CanonicalMesh> mR; hash::HashImportResult hIr{};
+                CHECK(hash::decodeHashBytes(hBytes, hDoc) && hash::importHashToScene(hDoc, scR, mR, jobs, hIr),
+                      "C-24 reload baked Instance HASH");
+                const EntityId bakR = scR.findByGuid(sc3.guids()[sc3.toDense(bakedI[0])]);
+                const auto* tBakR = bakR.isValid() ? scR.materialTags(bakR) : nullptr;
+                bool foundFrontFace = false;
+                if (tBakR) {
+                    for (const auto& t : *tBakR) {
+                        if (t.tagUid == tBak->front().tagUid && t.surfaceName == "FrontFace" &&
+                            t.faceIndices == std::vector<u32>{0u}) foundFrontFace = true;
+                    }
+                }
+                CHECK(foundFrontFace, "C-24 reloaded baked tag keeps fresh tagUid, surfaceName and faceIndices");
+            }
+        }
     }
 
     // 2. BUG-P006: flat rectangular 4-edge straight CAD SplinePatch evaluates to exact 4 verts / 2 tris

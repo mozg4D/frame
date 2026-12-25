@@ -138,44 +138,49 @@ bool SceneStore::reorderEntityRelativeTo(EntityId id, EntityId targetSibling, bo
         reparented = true;
     }
 
-    // Gather all siblings under targetParent in current display order
-    std::vector<EntityId> sibs;
-    const u32 pSlot = targetParent.isValid() ? handles_.toDense(targetParent) : kInvalidU32;
-    for (u32 i = 0; i < count(); ++i) {
-        if (parentSlots_[i] == pSlot) sibs.push_back(entityIds_[i]);
+    // Splice `id` into the global flat authoring order relative to `targetSibling`
+    // without colliding keys across distinct parents (B-06 / C-08).
+    auto flat = authoredSlots();
+    const u32 movedSlot  = handles_.toDense(id);
+    const u32 targetSlot = handles_.toDense(targetSibling);
+    flat.erase(std::remove(flat.begin(), flat.end(), movedSlot), flat.end());
+    auto posIt = std::find(flat.begin(), flat.end(), targetSlot);
+    if (posIt == flat.end()) return false;
+    if (placeAfter) {
+        ++posIt;
+        // Skip contiguous descendants of targetSibling so moved row follows its subtree in flat order.
+        while (posIt != flat.end() && isAncestorOf(targetSibling, entityIds_[*posIt])) ++posIt;
     }
-    std::stable_sort(sibs.begin(), sibs.end(), [&](EntityId a, EntityId b) {
-        return siblingOrderOf(a) < siblingOrderOf(b);
-    });
+    flat.insert(posIt, movedSlot);
 
-    // Capture exact GUID-keyed sibling orders before mutation (survives destroy+restore cycles!)
     std::vector<std::pair<Guid128, i32>> beforeOrders;
-    beforeOrders.reserve(sibs.size() + 1u);
-    for (EntityId sId : sibs) {
-        const u32 ss = handles_.toDense(sId);
-        beforeOrders.emplace_back(guids_[ss], (sId == id) ? movedBeforeOrder : siblingOrders_[ss]);
-    }
-
-    sibs.erase(std::remove(sibs.begin(), sibs.end(), id), sibs.end());
-    auto posIt = std::find(sibs.begin(), sibs.end(), targetSibling);
-    if (posIt == sibs.end()) return false;
-    if (placeAfter) ++posIt;
-    sibs.insert(posIt, id);
-
     std::vector<std::pair<Guid128, i32>> afterOrders;
-    afterOrders.reserve(sibs.size());
-    for (size_t i = 0; i < sibs.size(); ++i) {
-        const u32 ss = handles_.toDense(sibs[i]);
-        const i32 ord = static_cast<i32>(i * 16u);
-        siblingOrders_[ss] = ord;
-        afterOrders.emplace_back(guids_[ss], ord);
+    int64_t last = kInvalidSiblingOrder;
+    const size_t totalRows = flat.size();
+    for (size_t i = 0; i < totalRows; ++i) {
+        const u32 ss = flat[i];
+        const i32 oldOrd = (ss == movedSlot) ? movedBeforeOrder : siblingOrders_[ss];
+        const int64_t upper = INT32_MAX - 16LL - static_cast<int64_t>(totalRows - i - 1u);
+        const int64_t preferred = (ss == movedSlot)
+            ? (i > 0u ? last + 1 : static_cast<int64_t>(firstSiblingOrder_) - 1)
+            : static_cast<int64_t>(oldOrd);
+        last = std::clamp(preferred, last + 1, upper);
+        const i32 newOrd = static_cast<i32>(last);
+        if (newOrd != oldOrd) {
+            beforeOrders.emplace_back(guids_[ss], oldOrd);
+            afterOrders.emplace_back(guids_[ss], newOrd);
+            siblingOrders_[ss] = newOrd;
+            noteSiblingOrder(newOrd);
+        }
     }
-    if (static_cast<i32>(sibs.size() * 16u + 16u) > nextSiblingOrder_) {
-        nextSiblingOrder_ = static_cast<i32>(sibs.size() * 16u + 16u);
-    }
+    if (last >= nextSiblingOrder_) nextSiblingOrder_ = static_cast<i32>(last + 16);
     hasCustomSiblingOrder_ = true;
     ++structureRevision_;
     if (hasCadGenerators()) ++cadGeneratorRevision_;
+    if (!targetParams_.empty()) {
+        allTransformsDirty_ = true;
+        ++transformRevision_;
+    }
     fullGpuUploadPending_ = true;
 
     if (recordUndo) {
@@ -189,21 +194,35 @@ bool SceneStore::reorderEntityRelativeTo(EntityId id, EntityId targetSibling, bo
         auto undoFn = [b = std::move(beforeOrders), wasCustom](SceneStore& self) {
             for (const auto& [g, ord] : b) {
                 const EntityId eid = self.findByGuid(g);
-                if (eid.isValid()) self.siblingOrders_[self.handles_.toDense(eid)] = ord;
+                if (eid.isValid()) {
+                    self.siblingOrders_[self.handles_.toDense(eid)] = ord;
+                    self.noteSiblingOrder(ord);
+                }
             }
             self.hasCustomSiblingOrder_ = wasCustom;
             ++self.structureRevision_;
             if (self.hasCadGenerators()) ++self.cadGeneratorRevision_;
+            if (!self.targetParams_.empty()) {
+                self.allTransformsDirty_ = true;
+                ++self.transformRevision_;
+            }
             self.fullGpuUploadPending_ = true;
         };
         auto redoFn = [a = std::move(afterOrders)](SceneStore& self) {
             for (const auto& [g, ord] : a) {
                 const EntityId eid = self.findByGuid(g);
-                if (eid.isValid()) self.siblingOrders_[self.handles_.toDense(eid)] = ord;
+                if (eid.isValid()) {
+                    self.siblingOrders_[self.handles_.toDense(eid)] = ord;
+                    self.noteSiblingOrder(ord);
+                }
             }
             self.hasCustomSiblingOrder_ = true;
             ++self.structureRevision_;
             if (self.hasCadGenerators()) ++self.cadGeneratorRevision_;
+            if (!self.targetParams_.empty()) {
+                self.allTransformsDirty_ = true;
+                ++self.transformRevision_;
+            }
             self.fullGpuUploadPending_ = true;
         };
         cop.approxBytes += sizeof(undoFn) + sizeof(redoFn) + 64u; // Callable bodies and conservative type-erasure control storage.
@@ -308,6 +327,130 @@ bool SceneStore::wouldReparentCreateTargetCycle(EntityId id, EntityId newParent)
     return !targetParams_.empty() && !validTargetGraph(id, newParent, std::nullopt);
 }
 
+bool SceneStore::isInstanceLinkValid(EntityId instanceEntity, EntityId sourceEntity,
+                                     std::optional<EntityId> proposedParent) const {
+    if (!sourceEntity.isValid()) return true;
+    if (!isAlive(sourceEntity)) return false;
+    if (instanceEntity.isValid() && !isAlive(instanceEntity)) return false;
+    if (proposedParent && proposedParent->isValid() && !isAlive(*proposedParent)) return false;
+
+    const EntityId effInstParent = proposedParent ? *proposedParent
+                                                  : (instanceEntity.isValid() ? parentOf(instanceEntity) : EntityId::invalid());
+    if (instanceEntity.isValid() && sourceEntity == instanceEntity) return false;
+    // Direct ancestor/descendant checks under proposed parent
+    if (effInstParent.isValid()) {
+        if (sourceEntity == effInstParent || isAncestorOf(sourceEntity, effInstParent)) return false;
+    }
+    if (instanceEntity.isValid() && isAncestorOf(instanceEntity, sourceEntity)) return false;
+
+    // Transitive graph reachability from `sourceEntity`:
+    // edges: node -> children (using proposedParent for instanceEntity) and Instance -> sourceGuid.
+    // Forbidden targets: instanceEntity's subtree (if valid) and every ancestor of effInstParent (incl. effInstParent).
+    std::unordered_set<u32> forbidden;
+    if (instanceEntity.isValid()) {
+        for (EntityId sub : subtreeOf(instanceEntity)) forbidden.insert(sub.raw);
+    }
+    for (EntityId anc = effInstParent; anc.isValid() && isAlive(anc); anc = parentOf(anc)) {
+        if (!forbidden.insert(anc.raw).second) break;
+    }
+    if (forbidden.empty()) return true;
+
+    std::vector<EntityId> queue{sourceEntity};
+    std::unordered_set<u32> visited{sourceEntity.raw};
+    for (size_t qi = 0; qi < queue.size(); ++qi) {
+        const EntityId cur = queue[qi];
+        if (forbidden.contains(cur.raw)) return false;
+        // Follow Instance reference edge
+        if (cur == instanceEntity) {
+            if (visited.insert(sourceEntity.raw).second) queue.push_back(sourceEntity);
+        } else if (auto it = instanceParams_.find(cur.raw); it != instanceParams_.end() && it->second.sourceGuid.isValid()) {
+            const EntityId ref = findByGuid(it->second.sourceGuid);
+            if (ref.isValid() && isAlive(ref) && visited.insert(ref.raw).second) queue.push_back(ref);
+        }
+        // Follow child edges under effective parentage
+        for (EntityId ch : childrenOf(cur)) {
+            if (ch == instanceEntity && proposedParent && *proposedParent != cur) continue;
+            if (visited.insert(ch.raw).second) queue.push_back(ch);
+        }
+        if (proposedParent && *proposedParent == cur && instanceEntity.isValid()) {
+            if (visited.insert(instanceEntity.raw).second) queue.push_back(instanceEntity);
+        }
+    }
+    return true;
+}
+
+bool SceneStore::wouldReparentCreateInstanceCycle(EntityId id, EntityId newParent) const {
+    if (instanceParams_.empty() || !isAlive(id)) return false;
+    if (!newParent.isValid()) return false;
+    if (!isAlive(newParent)) return true;
+    if (id == newParent || isAncestorOf(id, newParent)) return true;
+
+    // Reparenting `id` under `newParent` adds edge `newParent -> id`.
+    // Two invalid configurations must be rejected:
+    //  1) Forward cycle: an ancestor of `newParent` (incl. `newParent`) is reachable from `id`
+    //     via child edges (subtree of `id`) + Instance source edges (e.g., Instance under its source).
+    //  2) Reverse containment: an ancestor of `newParent` (incl. `newParent`) is an Instance whose
+    //     source graph (following Instance->source and child edges, excluding old edge into `id`)
+    //     reaches any node in `subtreeOf(id)` (e.g., Source moved under its own Instance).
+    std::unordered_set<u32> ancestors;
+    std::vector<EntityId> ancestorList;
+    for (EntityId anc = newParent; anc.isValid() && isAlive(anc); anc = parentOf(anc)) {
+        if (!ancestors.insert(anc.raw).second) break;
+        ancestorList.push_back(anc);
+    }
+    {
+        std::vector<EntityId> queue{id};
+        std::unordered_set<u32> visited{id.raw};
+        for (size_t qi = 0; qi < queue.size(); ++qi) {
+            const EntityId cur = queue[qi];
+            if (ancestors.contains(cur.raw)) return true;
+            if (auto it = instanceParams_.find(cur.raw); it != instanceParams_.end() && it->second.sourceGuid.isValid()) {
+                const EntityId ref = findByGuid(it->second.sourceGuid);
+                if (ref.isValid() && isAlive(ref) && visited.insert(ref.raw).second) queue.push_back(ref);
+            }
+            for (EntityId ch : childrenOf(cur)) {
+                if (ch == id) continue;
+                if (visited.insert(ch.raw).second) queue.push_back(ch);
+            }
+        }
+    }
+    std::unordered_set<u32> idSubtree;
+    for (EntityId sub : subtreeOf(id)) idSubtree.insert(sub.raw);
+    for (EntityId anc : ancestorList) {
+        const auto it = instanceParams_.find(anc.raw);
+        if (it == instanceParams_.end() || !it->second.sourceGuid.isValid()) continue;
+        const EntityId src = findByGuid(it->second.sourceGuid);
+        if (!src.isValid() || !isAlive(src)) continue;
+        std::vector<EntityId> queue{src};
+        std::unordered_set<u32> visited{src.raw};
+        for (size_t qi = 0; qi < queue.size(); ++qi) {
+            const EntityId cur = queue[qi];
+            if (idSubtree.contains(cur.raw)) return true;
+            if (auto iit = instanceParams_.find(cur.raw); iit != instanceParams_.end() && iit->second.sourceGuid.isValid()) {
+                const EntityId ref = findByGuid(iit->second.sourceGuid);
+                if (ref.isValid() && isAlive(ref) && visited.insert(ref.raw).second) queue.push_back(ref);
+            }
+            for (EntityId ch : childrenOf(cur)) {
+                if (ch == id) continue; // `id` is detaching from its old parent
+                if (visited.insert(ch.raw).second) queue.push_back(ch);
+            }
+        }
+    }
+    return false;
+}
+
+bool SceneStore::freezeTargetsForRemovedEntities(std::span<const EntityId> removedIds,
+                                                 TransformDeltaEntry& outDelta) const {
+    if (removedIds.empty() || targetParams_.empty()) return true;
+    const u32 n = count();
+    std::vector<u8> removed(n, 0u);
+    for (EntityId id : removedIds) {
+        const u32 s = handles_.toDense(id);
+        if (s < n) removed[s] = 1u;
+    }
+    return freezeDeletedTargets(removedIds, removed, outDelta);
+}
+
 void SceneStore::writeRowKeys(const HistoryRowsOp& edit, bool inverse) {
     for (const auto& key : edit.keys) {
         const auto slot = handles_.toDense(findByGuid(key.guid));
@@ -319,6 +462,10 @@ void SceneStore::writeRowKeys(const HistoryRowsOp& edit, bool inverse) {
     if (edit.keys.empty()) return;
     ++structureRevision_;
     if (hasCadGenerators()) ++cadGeneratorRevision_;
+    if (!targetParams_.empty()) {
+        allTransformsDirty_ = true;
+        ++transformRevision_;
+    }
     fullGpuUploadPending_ = true;
 }
 
@@ -469,7 +616,9 @@ bool SceneStore::moveBrowserRows(std::span<const EntityId> roots, EntityId targe
     EntityId focus = EntityId::invalid();
     for (u32 i = 0; i < count(); ++i) {
         if (rows[i].role == RowRole::Primary) focus = entity(i);
-        if (rows[i].root() && wouldReparentCreateTargetCycle(entity(i), entity(rows[i].parent)))
+        if (rows[i].root() &&
+            (wouldReparentCreateTargetCycle(entity(i), entity(rows[i].parent)) ||
+             wouldReparentCreateInstanceCycle(entity(i), entity(rows[i].parent))))
             return false;
     }
 
@@ -569,6 +718,32 @@ bool SceneStore::reparentOrReorderRootsWithUndo(std::span<const EntityId> rootId
     const EntityId newParent = (dropZone == 2) ? EntityId::invalid()
                              : ((dropZone == 0) ? target : parentOf(target));
 
+    // Pre-validate Target and Instance cycle constraints BEFORE duplicating any entities (C-23 / C10-03)!
+    if (newParent.isValid()) {
+        std::unordered_set<u32> copiedSet;
+        for (EntityId r : topRoots) {
+            for (EntityId sub : subtreeOf(r)) copiedSet.insert(sub.raw);
+        }
+        for (EntityId r : topRoots) {
+            for (EntityId sub : subtreeOf(r)) {
+                if (const auto* tp = targetParams(sub); tp && tp->targetGuid.isValid()) {
+                    const EntityId tgt = findByGuid(tp->targetGuid);
+                    if (tgt.isValid() && !copiedSet.contains(tgt.raw) &&
+                        !validTargetGraph(EntityId::invalid(), newParent, tp->targetGuid)) {
+                        return false;
+                    }
+                }
+                if (const auto* ip = instanceParams(sub); ip && ip->sourceGuid.isValid()) {
+                    const EntityId src = findByGuid(ip->sourceGuid);
+                    if (src.isValid() && !copiedSet.contains(src.raw) &&
+                        !isInstanceLinkValid(EntityId::invalid(), src, newParent)) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+
     // Order topRoots in current display preorder
     if (topRoots.size() > 1) {
         std::unordered_map<u32, u32> rank;
@@ -607,72 +782,96 @@ bool SceneStore::reparentOrReorderRootsWithUndo(std::span<const EntityId> rootId
         }
     }
 
-    // Gather all siblings under newParent in current display order
-    const u32 pSlot = newParent.isValid() ? handles_.toDense(newParent) : kInvalidU32;
-    std::vector<EntityId> sibs;
-    for (u32 i = 0; i < count(); ++i) {
-        if (parentSlots_[i] == pSlot) sibs.push_back(entityIds_[i]);
+    // Splice duplicated roots into global flat authoring order without colliding keys across parents (B-06 / C-08).
+    auto flat = authoredSlots();
+    std::unordered_set<u32> movingSlots;
+    std::vector<u32> movingSlotOrder;
+    for (EntityId m : moving) {
+        const u32 ms = handles_.toDense(m);
+        movingSlots.insert(ms);
+        movingSlotOrder.push_back(ms);
     }
-    std::stable_sort(sibs.begin(), sibs.end(), [&](EntityId a, EntityId b) {
-        return siblingOrderOf(a) < siblingOrderOf(b);
-    });
+    flat.erase(std::remove_if(flat.begin(), flat.end(), [&](u32 s) { return movingSlots.contains(s); }), flat.end());
+
+    auto insertIt = flat.end();
+    if (dropZone == 0 && target.isValid()) {
+        const u32 tSlot = handles_.toDense(target);
+        insertIt = std::find(flat.begin(), flat.end(), tSlot);
+        if (insertIt != flat.end()) ++insertIt;
+    } else if (dropZone == 2) {
+        insertIt = flat.end();
+    } else if (target.isValid()) {
+        const u32 tSlot = handles_.toDense(target);
+        insertIt = std::find(flat.begin(), flat.end(), tSlot);
+        if (insertIt != flat.end() && dropZone > 0) {
+            ++insertIt;
+            while (insertIt != flat.end() && isAncestorOf(target, entityIds_[*insertIt])) ++insertIt;
+        }
+    }
+    flat.insert(insertIt, movingSlotOrder.begin(), movingSlotOrder.end());
 
     std::vector<std::pair<Guid128, i32>> beforeOrders;
-    beforeOrders.reserve(sibs.size());
-    for (EntityId sId : sibs) {
-        const u32 ss = handles_.toDense(sId);
-        beforeOrders.emplace_back(guids_[ss], siblingOrders_[ss]);
-    }
-
-    std::unordered_set<u32> movingSet;
-    for (EntityId m : moving) movingSet.insert(m.raw);
-    sibs.erase(std::remove_if(sibs.begin(), sibs.end(), [&](EntityId e) { return movingSet.contains(e.raw); }), sibs.end());
-
-    auto insertIt = sibs.end();
-    if (dropZone == 0) {
-        insertIt = sibs.begin(); // First child of target (matches canonical HTML index.html:19068)
-    } else if (dropZone == 2) {
-        insertIt = sibs.end();   // Last root
-    } else {
-        insertIt = std::find(sibs.begin(), sibs.end(), target);
-        if (insertIt != sibs.end() && dropZone > 0) ++insertIt;
-    }
-    sibs.insert(insertIt, moving.begin(), moving.end());
-
     std::vector<std::pair<Guid128, i32>> afterOrders;
-    afterOrders.reserve(sibs.size());
-    for (size_t i = 0; i < sibs.size(); ++i) {
-        const u32 ss = handles_.toDense(sibs[i]);
-        const i32 ord = static_cast<i32>(i * 16u);
-        siblingOrders_[ss] = ord;
-        afterOrders.emplace_back(guids_[ss], ord);
+    int64_t last = kInvalidSiblingOrder;
+    const size_t totalRows = flat.size();
+    for (size_t i = 0; i < totalRows; ++i) {
+        const u32 ss = flat[i];
+        const i32 oldOrd = siblingOrders_[ss];
+        const int64_t upper = INT32_MAX - 16LL - static_cast<int64_t>(totalRows - i - 1u);
+        const int64_t preferred = movingSlots.contains(ss)
+            ? (i > 0u ? last + 1 : static_cast<int64_t>(firstSiblingOrder_) - static_cast<int64_t>(movingSlotOrder.size()))
+            : static_cast<int64_t>(oldOrd);
+        last = std::clamp(preferred, last + 1, upper);
+        const i32 newOrd = static_cast<i32>(last);
+        if (newOrd != oldOrd) {
+            beforeOrders.emplace_back(guids_[ss], oldOrd);
+            afterOrders.emplace_back(guids_[ss], newOrd);
+            siblingOrders_[ss] = newOrd;
+            noteSiblingOrder(newOrd);
+        }
     }
-    if (static_cast<i32>(sibs.size() * 16u + 16u) > nextSiblingOrder_) {
-        nextSiblingOrder_ = static_cast<i32>(sibs.size() * 16u + 16u);
-    }
+    if (last >= nextSiblingOrder_) nextSiblingOrder_ = static_cast<i32>(last + 16);
     hasCustomSiblingOrder_ = true;
     ++structureRevision_;
     if (hasCadGenerators()) ++cadGeneratorRevision_;
+    if (!targetParams_.empty()) {
+        allTransformsDirty_ = true;
+        ++transformRevision_;
+    }
     fullGpuUploadPending_ = true;
 
     HistoryCustomOp ordOp{};
     ordOp.approxBytes = vectorHeapBytes(beforeOrders) + vectorHeapBytes(afterOrders) + 128u;
     ordOp.sceneUndoFn = [b = std::move(beforeOrders), wasCustom](SceneStore& self) {
         for (const auto& [g, ord] : b) {
-            if (EntityId eid = self.findByGuid(g); eid.isValid()) self.siblingOrders_[self.handles_.toDense(eid)] = ord;
+            if (EntityId eid = self.findByGuid(g); eid.isValid()) {
+                self.siblingOrders_[self.handles_.toDense(eid)] = ord;
+                self.noteSiblingOrder(ord);
+            }
         }
         self.hasCustomSiblingOrder_ = wasCustom;
         ++self.structureRevision_;
         if (self.hasCadGenerators()) ++self.cadGeneratorRevision_;
+        if (!self.targetParams_.empty()) {
+            self.allTransformsDirty_ = true;
+            ++self.transformRevision_;
+        }
         self.fullGpuUploadPending_ = true;
     };
     ordOp.sceneRedoFn = [a = std::move(afterOrders)](SceneStore& self) {
         for (const auto& [g, ord] : a) {
-            if (EntityId eid = self.findByGuid(g); eid.isValid()) self.siblingOrders_[self.handles_.toDense(eid)] = ord;
+            if (EntityId eid = self.findByGuid(g); eid.isValid()) {
+                self.siblingOrders_[self.handles_.toDense(eid)] = ord;
+                self.noteSiblingOrder(ord);
+            }
         }
         self.hasCustomSiblingOrder_ = true;
         ++self.structureRevision_;
         if (self.hasCadGenerators()) ++self.cadGeneratorRevision_;
+        if (!self.targetParams_.empty()) {
+            self.allTransformsDirty_ = true;
+            ++self.transformRevision_;
+        }
         self.fullGpuUploadPending_ = true;
     };
     hist.ops.push_back(std::move(ordOp));
@@ -717,6 +916,7 @@ EntitySnapshot SceneStore::snapshotEntity(EntityId id) const {
     snap.flags        = flags_[slot];
     snap.folded       = folded_[slot];
     snap.hasGroupPivot = groupPivots_[slot];
+    snap.hasExtrudeDefaultPivot = extrudeDefaultPivotSet_.contains(id.raw);
     snap.siblingOrder = siblingOrders_[slot];
     if (auto it = instanceParams_.find(id.raw); it != instanceParams_.end()) {
         snap.hasInstance = true; snap.instanceParams = it->second;
@@ -793,6 +993,7 @@ EntitySnapshot SceneStore::snapshotEntity(EntityId id) const {
     if (const auto* env = authorData_.find(snap.guid)) {
         snap.hasAuthorData = true; snap.authorEnvelope = *env;
     }
+    snap.fields = fields_.list(snap.guid);
     if (auto it = opaqueObjectParams_.find(id.raw); it != opaqueObjectParams_.end()) {
         snap.opaqueObjectParams = it->second;
     }
@@ -842,7 +1043,7 @@ EntityId SceneStore::restoreEntitySnapshot(const EntitySnapshot& snap) {
     d.parent      = snap.parentGuid.isValid() ? findByGuid(snap.parentGuid) : EntityId::invalid();
     d.flags       = static_cast<u8>(snap.flags & ~kEntityHovered);
     d.folded      = snap.folded;
-    d.hasExplicitPivot = snap.hasGroupPivot;
+    d.hasExplicitPivot = snap.hasGroupPivot || snap.hasExtrudeDefaultPivot;
     if (snap.groupPayload) {
         editor::OwnerPayload payload;
         if (snap.kind != EntityKind::Group || !editor::writeOwnerPayload(payload,
@@ -881,6 +1082,7 @@ EntityId SceneStore::restoreEntitySnapshot(const EntitySnapshot& snap) {
     if (snap.hasStockAsset)  d.stockAssetParams  = snap.stockAssetParams;
     const EntityId restored = createEntity(d);
     if (restored.isValid()) {
+        if (snap.hasExtrudeDefaultPivot) extrudeDefaultPivotSet_.insert(restored.raw);
         if (snap.hasPlantMatBinding)    plantMatBindings_[restored.raw] = snap.plantMatBinding;
         if (!snap.materialTags.empty()) materialTags_[restored.raw] = snap.materialTags;
         if (!snap.namedSurfaces.empty()) namedSurfaces_[restored.raw] = snap.namedSurfaces;
@@ -889,6 +1091,7 @@ EntityId SceneStore::restoreEntitySnapshot(const EntitySnapshot& snap) {
         if (!snap.curvatureTags.empty()) curvatureTags_[restored.raw] = snap.curvatureTags;
         if (snap.hasQuadPatchTag)       quadPatchTags_[restored.raw] = snap.quadPatchTag;
         if (snap.hasAuthorData)         authorData_.restoreEnvelope(snap.guid, snap.authorEnvelope);
+        if (!snap.fields.empty())       fields_.restoreOwnerFields(snap.guid, snap.fields);
         if (!snap.opaqueObjectParams.empty()) {
             opaqueObjectParams_[restored.raw] = snap.opaqueObjectParams;
         }
@@ -1062,6 +1265,7 @@ bool SceneStore::applyParentChange(EntityId id, EntityId newParent, bool preserv
     if (newParent.isValid()) {
         if (!isAlive(newParent)) return false;
         if (!preserveWorldFrame && (id == newParent || isAncestorOf(id, newParent))) return false;
+        if (wouldReparentCreateTargetCycle(id, newParent) || wouldReparentCreateInstanceCycle(id, newParent)) return false;
     }
 
     const u32 oldParentSlot = parentSlots_[slot];
@@ -1207,21 +1411,49 @@ u32 SceneStore::applyHierarchy(editor::HierarchyOp op, std::span<const EntityId>
     const auto entity = [&](u32 i) { return i == noParent ? EntityId::invalid() : entityIds_[slots[i]]; };
     const auto guid = [&](EntityId id) { return isAlive(id) ? guids_[handles_.toDense(id)] : Guid128{}; };
     // Wrapping beneath the first row's parent must not introduce an
-    // indirect Target dependency. Validate every adoption before insertion.
-    if (op == HierarchyOp::Group && !targetParams_.empty()) {
+    // indirect Target or Instance dependency. Validate every adoption before insertion.
+    if (op == HierarchyOp::Group && (!targetParams_.empty() || !instanceParams_.empty())) {
         const auto parent = entity(writes.front().parent);
         for (const auto& w : writes) if (w.parent == newGroup &&
-            wouldReparentCreateTargetCycle(entity(w.node), parent)) return 0;
+            (wouldReparentCreateTargetCycle(entity(w.node), parent) ||
+             wouldReparentCreateInstanceCycle(entity(w.node), parent))) return 0;
     }
     // Preflight every local frame before creating a group, assigning keys
     // or recording history. A singular relative destination rejects the edit.
     std::vector<editor::HierarchyPose> poses;
     if (op != HierarchyOp::Create) {
+        // On Ungroup with active Targets, evaluate live Target-aimed frames so promoted
+        // children of a Target-aimed Group preserve their aimed world pose (C-23 / C10-04).
+        std::unordered_map<u32, SceneFrame> aimedEffectiveLocals;
+        if (op == HierarchyOp::Ungroup && !targetParams_.empty()) {
+            TargetGraph graph;
+            if (readTargetGraph(graph, true) && !graph.rows.empty()) {
+                const u32 head = editor::targetOrder(graph.rows);
+                if (head != editor::TargetRow::none) {
+                    std::vector<SceneFrame> evaluated(graph.rows.size());
+                    auto gSlot = [&](u32 gi) { return handles_.toDense(graph.owners[gi]); };
+                    for (u32 gi = head; gi != editor::TargetRow::none; gi = graph.rows[gi].incoming) {
+                        const auto& gr = graph.rows[gi];
+                        const u32 gs = gSlot(gi);
+                        const SceneFrame* pF = (gr.parent == editor::TargetRow::none) ? nullptr : &evaluated[gr.parent];
+                        const SceneFrame* tF = (gr.first == editor::TargetRow::none) ? nullptr : &evaluated[gr.first];
+                        evaluated[gi] = evaluatedFrame(gs, pF, tF);
+                        if (gr.first != editor::TargetRow::none) {
+                            const Mat4d effLocalMm = pF
+                                ? Mat4d::mulAffine(Mat4d::inverseAffine(pF->millimetres()), evaluated[gi].millimetres())
+                                : evaluated[gi].millimetres();
+                            aimedEffectiveLocals.emplace(gs, SceneFrame::fromMm(effLocalMm));
+                        }
+                    }
+                }
+            }
+        }
         poses.resize(rows.size() + 1);
         for (u32 i = 0; i < slots.size(); ++i) {
             const u32 s = slots[i];
             if (kinds_[s] == EntityKind::Cloner) poses[i].basis = editor::HierarchyBasis::Cloner;
-            poses[i].local = localTransforms_[s].packedMm();
+            auto ait = aimedEffectiveLocals.find(s);
+            poses[i].local = (ait != aimedEffectiveLocals.end()) ? ait->second.packedMm() : localTransforms_[s].packedMm();
         }
         if (!editor::placeHierarchy(rows, writes, poses)) return 0;
     }
@@ -1460,6 +1692,11 @@ std::vector<EntityId> SceneStore::duplicateEntities(std::span<const EntityId> ro
                 copy.clonerParams.targetGuid = it->second;
             }
         }
+        if (copy.hasPhysicsTag) {
+            for (auto& cg : copy.physicsTag.colliderEntityGuids) {
+                if (auto it = remap.find(cg); it != remap.end()) cg = it->second;
+            }
+        }
         if (copy.hasAuthorData) {
             for (auto& [rid, rec] : copy.authorEnvelope.records) {
                 (void)rid;
@@ -1475,6 +1712,17 @@ std::vector<EntityId> SceneStore::duplicateEntities(std::span<const EntityId> ro
             if (clonedIdx != kInvalidU32) copy.meshIndex = clonedIdx;
         }
         copy.flags &= static_cast<u8>(~(kEntitySelected | kEntityHovered));
+        // Enforce Camera mutual-exclusivity on Duplicate (C-50): at most 1 enabled Camera in scene!
+        if (copy.kind == EntityKind::Camera && (copy.flags & kEntityEnabled) != 0u) {
+            bool hasEnabledCam = false;
+            for (u32 ci = 0; ci < count(); ++ci) {
+                if (kinds_[ci] == EntityKind::Camera && (flags_[ci] & kEntityEnabled) != 0u) {
+                    hasEnabledCam = true;
+                    break;
+                }
+            }
+            if (hasEnabledCam) copy.flags &= static_cast<u8>(~kEntityEnabled);
+        }
         const EntityId nid = restoreEntitySnapshot(copy);
         if (nid.isValid()) {
             if (rootGuidSet.contains(orig.guid)) newRoots.push_back(nid);
@@ -2270,6 +2518,10 @@ void SceneStore::applyConvertedSnapInPlace(EntityId target, const EntitySnapshot
     if (snap.hasBoolean)     booleanParams_[target.raw]     = snap.booleanParams;
     if (!snap.materialTags.empty()) materialTags_[target.raw] = snap.materialTags;
     else materialTags_.erase(target.raw);
+    if (snap.hasQuadPatchTag) quadPatchTags_[target.raw] = snap.quadPatchTag;
+    else quadPatchTags_.erase(target.raw);
+    if (snap.hasAuthorData) authorData_.restoreEnvelope(guids_[sl], snap.authorEnvelope);
+    if (!snap.fields.empty()) fields_.restoreOwnerFields(guids_[sl], snap.fields);
     markDirtySlot(sl);
     markCadDirty();
     ++structureRevision_;
@@ -2374,12 +2626,50 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
                 hist.ops.push_back(HistoryReparentOp{guids_[slot], oldParent, destGuid, local, localTransforms_[slot]});
         };
         const auto direct = childrenOf(genId);
+        // Preserve any consumed child referenced externally by outside Instances/Targets/Cloners/Physics.
+        std::unordered_set<u32> consumedSet;
+        for (EntityId child : consumed) consumedSet.insert(child.raw);
+        std::unordered_set<u32> keepExternalConsumed;
+        for (u32 i = 0; i < count(); ++i) {
+            const EntityId eid = entityIds_[i];
+            if (eid == genId || consumedSet.contains(eid.raw)) continue;
+            auto checkExt = [&](Guid128 refG) {
+                if (!refG.isValid()) return;
+                const EntityId refE = findByGuid(refG);
+                if (refE.isValid() && consumedSet.contains(refE.raw)) keepExternalConsumed.insert(refE.raw);
+            };
+            if (const auto* ip = instanceParams(eid)) checkExt(ip->sourceGuid);
+            if (const auto* tp = targetParams(eid))   checkExt(tp->targetGuid);
+            if (const auto* cp = clonerParams(eid))   checkExt(cp->targetGuid);
+            if (const auto* pt = physicsTag(eid)) {
+                for (const Guid128& cg : pt->colliderEntityGuids) checkExt(cg);
+            }
+        }
+        std::vector<EntityId> toDestroy;
+        toDestroy.reserve(consumed.size());
         for (EntityId child : direct) {
-            if (std::find(consumed.begin(), consumed.end(), child) != consumed.end()) {
-                for (EntityId nested : childrenOf(child)) lift(nested);
+            if (consumedSet.contains(child.raw)) {
+                if (keepExternalConsumed.contains(child.raw)) {
+                    // Lift externally-referenced consumed child out to parentOf(genId) intact
+                    const EntityId extDest = parentOf(genId);
+                    const Guid128 extDestGuid = extDest.isValid() ? guids_[handles_.toDense(extDest)] : Guid128{};
+                    const u32 slot = handles_.toDense(child);
+                    const auto oldParent = guids_[parentSlots_[slot]];
+                    const auto local = localTransforms_[slot];
+                    if (reparentEntity(child, extDest, true, false) && recordUndo)
+                        hist.ops.push_back(HistoryReparentOp{guids_[slot], oldParent, extDestGuid, local, localTransforms_[slot]});
+                } else {
+                    for (EntityId nested : childrenOf(child)) lift(nested);
+                    toDestroy.push_back(child);
+                }
             } else if (profile) lift(child);
         }
-        for (EntityId child : consumed) {
+        TransformDeltaEntry freezeDelta{};
+        if (freezeTargetsForRemovedEntities(toDestroy, freezeDelta) && !freezeDelta.items.empty()) {
+            for (const auto& item : freezeDelta.items) setLocalTransform(item.id, item.afterLocal);
+            if (recordUndo) hist.ops.push_back(std::move(freezeDelta));
+        }
+        for (EntityId child : toDestroy) {
             if (recordUndo) hist.ops.push_back(HistoryEntityDeleteOp{snapshotEntity(child)});
             destroyEntity(child);
         }
@@ -2444,6 +2734,7 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
         if (isPlanarSplineBool || isSolidMeshBool) {
             const EntitySnapshot before = snapshotEntity(genId);
             const Guid128 targetGuid = guids_[gSlot];
+            const EntityId boolParent = parentOf(genId);
             std::vector<EntityId> oldDescs;
             std::vector<EntityId> queue = childrenOf(genId);
             for (size_t qi = 0; qi < queue.size(); ++qi) {
@@ -2453,9 +2744,57 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
             }
             std::reverse(oldDescs.begin(), oldDescs.end());
 
+            // Preserve externally referenced operands/descendants (C18-01a / C-15.3)
+            std::unordered_set<u32> oldDescSet;
+            for (EntityId d : oldDescs) oldDescSet.insert(d.raw);
+            std::unordered_set<u32> keepExternal;
+            for (u32 i = 0; i < count(); ++i) {
+                const EntityId eid = entityIds_[i];
+                if (eid == genId || oldDescSet.contains(eid.raw)) continue;
+                auto markIfDesc = [&](Guid128 refG) {
+                    if (!refG.isValid()) return;
+                    const EntityId refE = findByGuid(refG);
+                    if (refE.isValid() && oldDescSet.contains(refE.raw)) {
+                        for (EntityId sub : subtreeOf(refE)) {
+                            if (oldDescSet.contains(sub.raw)) keepExternal.insert(sub.raw);
+                        }
+                    }
+                };
+                if (const auto* ip = instanceParams(eid)) markIfDesc(ip->sourceGuid);
+                if (const auto* tp = targetParams(eid))   markIfDesc(tp->targetGuid);
+                if (const auto* cp = clonerParams(eid))   markIfDesc(cp->targetGuid);
+                if (const auto* pt = physicsTag(eid)) {
+                    for (const Guid128& cg : pt->colliderEntityGuids) markIfDesc(cg);
+                }
+            }
+            std::vector<EntityId> toDestroy;
+            toDestroy.reserve(oldDescs.size());
+            for (EntityId desc : oldDescs) {
+                if (!keepExternal.contains(desc.raw)) toDestroy.push_back(desc);
+            }
+
             HistoryEntry hist{};
             hist.label = "Make Editable";
             for (EntityId desc : oldDescs) {
+                if (!keepExternal.contains(desc.raw) || !isAlive(desc)) continue;
+                const EntityId par = parentOf(desc);
+                if (par.isValid() && !keepExternal.contains(par.raw)) {
+                    const u32 ds = handles_.toDense(desc);
+                    const Guid128 dGuid = guids_[ds];
+                    const Guid128 oldPG = guids_[handles_.toDense(par)];
+                    const Guid128 newPG = boolParent.isValid() ? guids_[handles_.toDense(boolParent)] : Guid128{};
+                    const auto beforeLoc = localTransforms_[ds];
+                    if (reparentEntity(desc, boolParent, true, false) && recordUndo) {
+                        hist.ops.push_back(HistoryReparentOp{dGuid, oldPG, newPG, beforeLoc, localTransforms_[handles_.toDense(desc)]});
+                    }
+                }
+            }
+            TransformDeltaEntry freezeDelta{};
+            if (freezeTargetsForRemovedEntities(toDestroy, freezeDelta) && !freezeDelta.items.empty()) {
+                for (const auto& item : freezeDelta.items) setLocalTransform(item.id, item.afterLocal);
+                if (recordUndo) hist.ops.push_back(std::move(freezeDelta));
+            }
+            for (EntityId desc : toDestroy) {
                 if (!isAlive(desc)) continue;
                 if (recordUndo) hist.ops.push_back(HistoryEntityDeleteOp{snapshotEntity(desc)});
                 destroyEntity(desc);
@@ -2589,7 +2928,9 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
                 md.flags       = kEntityVisible | kEntityEnabled;
                 const EntityId eid = createEntity(md);
                 if (auto it = materialTags_.find(occ.sourceId.raw); it != materialTags_.end() && !it->second.empty()) {
-                    materialTags_[eid.raw] = it->second;
+                    auto copiedTags = it->second;
+                    for (auto& tg : copiedTags) tg.tagUid = allocateFreshGuid();
+                    materialTags_[eid.raw] = std::move(copiedTags);
                 }
                 if (occs.size() == 1) baked.push_back(eid);
                 if (recordUndo) hist.ops.push_back(HistoryEntityCreateOp{snapshotEntity(eid)});
@@ -2625,7 +2966,9 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
         md.flags       = kEntityVisible | kEntityEnabled;
         const EntityId eid = createEntity(md);
         if (auto it = materialTags_.find(genId.raw); it != materialTags_.end() && !it->second.empty()) {
-            materialTags_[eid.raw] = it->second;
+            auto copiedTags = it->second;
+            for (auto& tg : copiedTags) tg.tagUid = allocateFreshGuid();
+            materialTags_[eid.raw] = std::move(copiedTags);
         }
         baked.push_back(eid);
 
@@ -2703,6 +3046,12 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
                                 copy.targetParams.targetGuid = it->second;
                             }
                         }
+                        if (copy.hasPhysicsTag) {
+                            for (auto& cg : copy.physicsTag.colliderEntityGuids) {
+                                if (auto it = remap.find(cg); it != remap.end()) cg = it->second;
+                            }
+                        }
+                        for (auto& tg : copy.materialTags) tg.tagUid = allocateFreshGuid();
                         if (copy.kind == EntityKind::Mesh && copy.meshIndex != kInvalidU32 && cloneMeshFn_) {
                             const u32 clonedIdx = cloneMeshFn_(copy.meshIndex);
                             if (clonedIdx != kInvalidU32) copy.meshIndex = clonedIdx;
@@ -2772,6 +3121,37 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
     }
     std::reverse(oldDescs.begin(), oldDescs.end());
 
+    // Identify any descendants externally referenced by outside Instances/Targets/Cloners/Physics
+    // so Make Editable preserves externally needed sources instead of breaking them (C-15.3 / C4-06).
+    std::unordered_set<u32> oldDescSet;
+    for (EntityId d : oldDescs) oldDescSet.insert(d.raw);
+    std::unordered_set<u32> keepExternal;
+    for (u32 i = 0; i < count(); ++i) {
+        const EntityId eid = entityIds_[i];
+        if (eid == genId || oldDescSet.contains(eid.raw)) continue;
+        auto markIfDesc = [&](Guid128 refG) {
+            if (!refG.isValid()) return;
+            const EntityId refE = findByGuid(refG);
+            if (refE.isValid() && oldDescSet.contains(refE.raw)) {
+                for (EntityId sub : subtreeOf(refE)) {
+                    if (oldDescSet.contains(sub.raw)) keepExternal.insert(sub.raw);
+                }
+            }
+        };
+        if (const auto* ip = instanceParams(eid)) markIfDesc(ip->sourceGuid);
+        if (const auto* tp = targetParams(eid))   markIfDesc(tp->targetGuid);
+        if (const auto* cp = clonerParams(eid))   markIfDesc(cp->targetGuid);
+        if (const auto* pt = physicsTag(eid)) {
+            for (const Guid128& cg : pt->colliderEntityGuids) markIfDesc(cg);
+        }
+    }
+
+    std::vector<EntityId> toDestroy;
+    toDestroy.reserve(oldDescs.size());
+    for (EntityId desc : oldDescs) {
+        if (!keepExternal.contains(desc.raw)) toDestroy.push_back(desc);
+    }
+
     const EntitySnapshot before = snapshotEntity(genId);
     const Guid128 targetGuid = guids_[gSlot];
     const Mat4d genWorld = worldTransforms_[gSlot].metres();
@@ -2780,7 +3160,30 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
     HistoryEntry hist{};
     hist.label = "Make Editable";
 
+    // Reparent top-level externally needed sources out to genParent preserving world pose before deleting oldDescs
     for (EntityId desc : oldDescs) {
+        if (!keepExternal.contains(desc.raw) || !isAlive(desc)) continue;
+        const EntityId par = parentOf(desc);
+        if (par.isValid() && !keepExternal.contains(par.raw)) {
+            const u32 ds = handles_.toDense(desc);
+            const Guid128 dGuid = guids_[ds];
+            const Guid128 oldPG = guids_[handles_.toDense(par)];
+            const Guid128 newPG = genParent.isValid() ? guids_[handles_.toDense(genParent)] : Guid128{};
+            const auto beforeLoc = localTransforms_[ds];
+            if (reparentEntity(desc, genParent, true, false) && recordUndo) {
+                hist.ops.push_back(HistoryReparentOp{dGuid, oldPG, newPG, beforeLoc, localTransforms_[handles_.toDense(desc)]});
+            }
+        }
+    }
+
+    // Freeze any surviving Targets constrained by deleted descendants BEFORE destroying them (C-24 / C11-01)
+    TransformDeltaEntry freezeDelta{};
+    if (freezeTargetsForRemovedEntities(toDestroy, freezeDelta) && !freezeDelta.items.empty()) {
+        for (const auto& item : freezeDelta.items) setLocalTransform(item.id, item.afterLocal);
+        if (recordUndo) hist.ops.push_back(std::move(freezeDelta));
+    }
+
+    for (EntityId desc : toDestroy) {
         if (!isAlive(desc)) continue;
         if (recordUndo) hist.ops.push_back(HistoryEntityDeleteOp{snapshotEntity(desc)});
         destroyEntity(desc);
@@ -2828,7 +3231,11 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
         md.matType     = occ.matType;
         md.flags       = kEntityVisible | kEntityEnabled;
         const EntityId eid = createEntity(md);
-        if (!sm.matTags.empty()) materialTags_[eid.raw] = sm.matTags;
+        if (!sm.matTags.empty()) {
+            auto copiedTags = sm.matTags;
+            for (auto& tg : copiedTags) tg.tagUid = allocateFreshGuid();
+            materialTags_[eid.raw] = std::move(copiedTags);
+        }
         if (recordUndo) hist.ops.push_back(HistoryEntityCreateOp{snapshotEntity(eid)});
     }
 
@@ -2909,6 +3316,73 @@ bool SceneStore::convertMeshEntityToSplinePatchInPlace(EntityId meshId,
                 if (mi < meshes.size()) self.setMeshIndex(eid, mi, meshes[mi].sphere);
                 self.markCadDirty();
                 self.selectSingle(eid);
+            }
+        };
+        he.ops.push_back(std::move(op));
+        commitHistory(std::move(he));
+    }
+    return true;
+}
+
+bool SceneStore::bakeQuadPatchTagToSplinePatchWithUndo(EntityId id,
+                                                       SplineCageData&& bakedCage,
+                                                       u32 subdiv,
+                                                       std::vector<CanonicalMesh>& meshes,
+                                                       bool recordUndo) {
+    if (!isAlive(id)) return false;
+    const u32 slot = handles_.toDense(id);
+    const QuadPatchTag* qt = quadPatchTag(id);
+    if (!qt) return false;
+    const u32 mIdx = meshIndices_[slot];
+    if (mIdx >= meshes.size()) return false;
+
+    const EntitySnapshot beforeSnap = snapshotEntity(id);
+    const CanonicalMesh beforeMesh  = meshes[mIdx];
+    const Guid128 ownerGuid         = guids_[slot];
+    if (qt->hasSourceBackup && qt->sourceBackup) {
+        meshes[mIdx] = *qt->sourceBackup;
+    }
+
+    EntitySnapshot afterSnap = beforeSnap;
+    afterSnap.kind                            = EntityKind::SplinePatch;
+    afterSnap.meshIndex                       = kInvalidU32;
+    afterSnap.hasQuadPatchTag                 = false;
+    afterSnap.quadPatchTag                    = QuadPatchTag{};
+    afterSnap.hasSpline                       = true;
+    afterSnap.splineData                      = SplineNodeData{};
+    afterSnap.splineData.cage                 = std::move(bakedCage);
+    afterSnap.splineData.isSurfacePatch       = true;
+    afterSnap.splineData.subdiv               = subdiv;
+    afterSnap.hasSplinePatch                  = true;
+    afterSnap.splinePatchParams               = SplinePatchParams{};
+    afterSnap.splinePatchParams.mode          = SplinePatchMode::Organic;
+    afterSnap.splinePatchParams.subdiv        = subdiv;
+    afterSnap.splinePatchParams.autoLod       = false;
+    afterSnap.localSphere                     = spline_edit::computeCageSphere(afterSnap.splineData.cage);
+    applyConvertedSnapInPlace(id, afterSnap);
+    selectSingle(id);
+    markCadDirty();
+
+    if (recordUndo) {
+        HistoryEntry he{};
+        he.label = "Bake Quad Patch";
+        HistoryCustomOp op{};
+        op.approxBytes = sizeof(EntitySnapshot) * 2u + snapshotHeapBytes(beforeSnap) + snapshotHeapBytes(afterSnap) +
+                         canonicalMeshHeapBytes(beforeMesh) + 512u;
+        op.meshLeases.push_back(mIdx);
+        op.sceneUndoFn = [&meshes, ownerGuid, mIdx, beforeSnap, beforeMesh](SceneStore& self) {
+            if (mIdx < meshes.size()) meshes[mIdx] = beforeMesh;
+            if (const EntityId e = self.findByGuid(ownerGuid); e.isValid() && self.isAlive(e)) {
+                self.applyConvertedSnapInPlace(e, beforeSnap);
+                self.selectSingle(e);
+                self.markCadDirty();
+            }
+        };
+        op.sceneRedoFn = [ownerGuid, afterSnap](SceneStore& self) {
+            if (const EntityId e = self.findByGuid(ownerGuid); e.isValid() && self.isAlive(e)) {
+                self.applyConvertedSnapInPlace(e, afterSnap);
+                self.selectSingle(e);
+                self.markCadDirty();
             }
         };
         he.ops.push_back(std::move(op));

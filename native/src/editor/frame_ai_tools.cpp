@@ -1430,8 +1430,9 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 if (t == "instance" || !extractJsonStringField(pView, "path", file))
                     extractJsonStringField(pView, "file", file);
                 if (t == "instance" && file.empty()) {
+                    const bool explicitSource = !sources.empty() || (extractJsonStringField(pView, "object", object) && !object.empty());
                     EntityId source = sources.empty() ? scene.selectedEntity() : sources.front();
-                    if (extractJsonStringField(pView, "object", object) && !object.empty()) {
+                    if (!object.empty()) {
                         EntityId found = EntityId::invalid();
                         if (auto guid = Guid128::fromHex(object)) found = scene.findByGuid(*guid);
                         if (!found.isValid()) {
@@ -1440,6 +1441,14 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                             }
                         }
                         if (found.isValid()) source = found;
+                    }
+                    if (parentArg && parentArg->isValid() && source.isValid() &&
+                        !scene.isInstanceLinkValid(EntityId::invalid(), source, *parentArg)) {
+                        if (explicitSource) {
+                            return {false, "Instance parent/object would create a cycle", {}, "INVALID_ARGUMENT"};
+                        }
+                        // Auto-inferred selection would cycle with explicit parent: create unbound Instance instead (C-11 / C10-06)
+                        source = EntityId::invalid();
                     }
                     res = createInstance(scene, source);
                 } else {
@@ -1766,21 +1775,8 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                         if (refG == g) return {false, "Instance cannot reference itself (cycle rejected)"};
                         const EntityId targetE = refG.isValid() ? scene.findByGuid(refG) : EntityId::invalid();
                         if (targetE.isValid() && scene.isAlive(targetE)) {
-                            if (scene.isAncestorOf(id, targetE) || scene.isAncestorOf(targetE, id)) {
-                                return {false, "Instance reference would create a hierarchy cycle"};
-                            }
-                            // Detect indirect Instance -> Instance cycles
-                            std::unordered_set<u32> seenInst{id.raw};
-                            EntityId curE = targetE;
-                            for (int hop = 0; hop < 32 && curE.isValid() && scene.isAlive(curE); ++hop) {
-                                if (!seenInst.insert(curE.raw).second) {
-                                    return {false, "Instance reference would create a reference cycle"};
-                                }
-                                if (const auto* cip = scene.instanceParams(curE); cip && cip->sourceGuid.isValid()) {
-                                    curE = scene.findByGuid(cip->sourceGuid);
-                                } else {
-                                    break;
-                                }
+                            if (!scene.isInstanceLinkValid(id, targetE, afterPar)) {
+                                return {false, "Instance reference would create a cycle", {}, "INVALID_ARGUMENT"};
                             }
                         }
                     }
@@ -2183,11 +2179,64 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                             const EntityId nid = scene.createEntity(d);
                             he.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(nid)});
                             const auto sub = scene.subtreeOf(single);
+                            std::unordered_set<u32> subSet;
+                            for (EntityId sId : sub) subSet.insert(sId.raw);
+                            // Preserve any descendant externally referenced by outside Instances/Targets/Cloners/Physics (C-44 / C21-02a)
+                            std::unordered_set<u32> keepExt;
+                            for (u32 i = 0; i < scene.count(); ++i) {
+                                const EntityId eid = scene.entityIds()[i];
+                                if (eid == nid || subSet.contains(eid.raw)) continue;
+                                auto markExt = [&](Guid128 rg) {
+                                    if (!rg.isValid()) return;
+                                    const EntityId re = scene.findByGuid(rg);
+                                    if (re.isValid() && subSet.contains(re.raw)) {
+                                        for (EntityId ds : scene.subtreeOf(re)) {
+                                            if (subSet.contains(ds.raw)) keepExt.insert(ds.raw);
+                                        }
+                                    }
+                                };
+                                if (const auto* ip = scene.instanceParams(eid)) markExt(ip->sourceGuid);
+                                if (const auto* tp = scene.targetParams(eid))   markExt(tp->targetGuid);
+                                if (const auto* cp = scene.clonerParams(eid))   markExt(cp->targetGuid);
+                                if (const auto* pt = scene.physicsTag(eid)) {
+                                    for (const Guid128& cg : pt->colliderEntityGuids) markExt(cg);
+                                }
+                            }
+                            std::vector<EntityId> toDelete;
                             for (auto it = sub.rbegin(); it != sub.rend(); ++it) {
-                                if (!scene.isAlive(*it)) continue;
+                                if (!keepExt.contains(it->raw)) toDelete.push_back(*it);
+                            }
+                            for (EntityId ke : sub) {
+                                if (!keepExt.contains(ke.raw) || !scene.isAlive(ke)) continue;
+                                const EntityId kePar = scene.parentOf(ke);
+                                if (kePar.isValid() && !keepExt.contains(kePar.raw)) {
+                                    const u32 ks = scene.toDense(ke);
+                                    const Guid128 kG = scene.guids()[ks];
+                                    const Guid128 oldPG = scene.guids()[scene.toDense(kePar)];
+                                    const Guid128 newPG = par.isValid() ? scene.guids()[scene.toDense(par)] : Guid128{};
+                                    const auto beforeLoc = scene.localFrames()[ks];
+                                    if (scene.reparentEntity(ke, par, true, false)) {
+                                        he.ops.push_back(HistoryReparentOp{kG, oldPG, newPG, beforeLoc, scene.localFrames()[scene.toDense(ke)]});
+                                    }
+                                }
+                            }
+                            // Freeze any surviving Target constrained by a deleted entity BEFORE destroying (C-07 / C2-07)
+                            TransformDeltaEntry freezeDelta{};
+                            if (scene.freezeTargetsForRemovedEntities(toDelete, freezeDelta) && !freezeDelta.items.empty()) {
+                                for (const auto& item : freezeDelta.items) scene.setLocalTransform(item.id, item.afterLocal);
+                                he.ops.push_back(std::move(freezeDelta));
+                            }
+                            for (EntityId delId : toDelete) {
+                                if (!scene.isAlive(delId)) continue;
                                 HistoryEntityDeleteOp delOp{};
-                                delOp.snap = scene.snapshotEntity(*it);
-                                scene.destroyEntity(*it);
+                                delOp.snap = scene.snapshotEntity(delId);
+                                for (EntityId ch : scene.childrenOf(delId)) {
+                                    if (scene.isAlive(ch)) {
+                                        delOp.detachedChildren.push_back(scene.guids()[scene.toDense(ch)]);
+                                        delOp.detachedChildLocals.push_back(scene.localFrames()[scene.toDense(ch)]);
+                                    }
+                                }
+                                scene.destroyEntity(delId);
                                 he.ops.push_back(std::move(delOp));
                             }
                             scene.commitHistory(std::move(he));
@@ -2264,14 +2313,53 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                     d.splineData  = std::move(merged);
                     d.localSphere = spline_edit::computeCageSphere(d.splineData.cage);
                     d.colorRgba8  = packRgba8(128, 128, 128, 255);
+                    std::unordered_set<u32> consumedSplineSet;
+                    for (EntityId sid : consumedSplines) consumedSplineSet.insert(sid.raw);
+                    std::unordered_set<Guid128, Guid128Hash> externallyRefSplines;
+                    for (u32 i = 0; i < scene.count(); ++i) {
+                        const EntityId eid = scene.entityIds()[i];
+                        if (consumedSplineSet.contains(eid.raw)) continue;
+                        if (const auto* ip = scene.instanceParams(eid); ip && ip->sourceGuid.isValid()) externallyRefSplines.insert(ip->sourceGuid);
+                        if (const auto* tp = scene.targetParams(eid); tp && tp->targetGuid.isValid()) externallyRefSplines.insert(tp->targetGuid);
+                        if (const auto* cp = scene.clonerParams(eid); cp && cp->targetGuid.isValid()) externallyRefSplines.insert(cp->targetGuid);
+                        if (const auto* pt = scene.physicsTag(eid)) {
+                            for (const auto& cg : pt->colliderEntityGuids) if (cg.isValid()) externallyRefSplines.insert(cg);
+                        }
+                    }
+                    std::vector<EntityId> toDeleteSplines;
+                    for (EntityId sid : consumedSplines) {
+                        if (!scene.isAlive(sid)) continue;
+                        if (externallyRefSplines.contains(scene.guids()[scene.toDense(sid)])) continue;
+                        toDeleteSplines.push_back(sid);
+                    }
+                    auto splineDepth = [&](EntityId eid) -> u32 {
+                        u32 dep = 0u;
+                        for (EntityId p = scene.parentOf(eid); p.isValid() && dep < scene.count(); p = scene.parentOf(p)) ++dep;
+                        return dep;
+                    };
+                    std::sort(toDeleteSplines.begin(), toDeleteSplines.end(), [&](EntityId a, EntityId b) {
+                        return splineDepth(a) > splineDepth(b);
+                    });
+
                     HistoryEntry he{};
                     he.label = "Connect Splines";
                     const EntityId nid = scene.createEntity(d);
                     he.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(nid)});
-                    for (EntityId sid : consumedSplines) {
+                    TransformDeltaEntry freezeDelta{};
+                    if (scene.freezeTargetsForRemovedEntities(toDeleteSplines, freezeDelta) && !freezeDelta.items.empty()) {
+                        for (const auto& item : freezeDelta.items) scene.setLocalTransform(item.id, item.afterLocal);
+                        he.ops.push_back(std::move(freezeDelta));
+                    }
+                    for (EntityId sid : toDeleteSplines) {
                         if (!scene.isAlive(sid)) continue;
                         HistoryEntityDeleteOp delOp{};
                         delOp.snap = scene.snapshotEntity(sid);
+                        for (EntityId ch : scene.childrenOf(sid)) {
+                            if (scene.isAlive(ch)) {
+                                delOp.detachedChildren.push_back(scene.guids()[scene.toDense(ch)]);
+                                delOp.detachedChildLocals.push_back(scene.localFrames()[scene.toDense(ch)]);
+                            }
+                        }
                         scene.destroyEntity(sid);
                         he.ops.push_back(std::move(delOp));
                     }
@@ -2332,17 +2420,43 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 }
             }
 
-            HistoryEntry he{};
-            he.label = "Connect Meshes";
-            const EntityId nid = scene.createEntity(d);
-            he.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(nid)});
+            std::vector<EntityId> toDeleteMeshes;
             for (EntityId srcId : consumedIds) {
                 if (!scene.isAlive(srcId)) continue;
                 const u32 sl = scene.toDense(srcId);
                 if (scene.kinds()[sl] != EntityKind::Mesh) continue;
                 if (externallyReferenced.contains(scene.guids()[sl])) continue;
+                toDeleteMeshes.push_back(srcId);
+            }
+            // Destroy deepest children BEFORE parents so Undo recreates parents first (C-44 / C21-01)!
+            auto meshDepth = [&](EntityId eid) -> u32 {
+                u32 dep = 0u;
+                for (EntityId p = scene.parentOf(eid); p.isValid() && dep < scene.count(); p = scene.parentOf(p)) ++dep;
+                return dep;
+            };
+            std::sort(toDeleteMeshes.begin(), toDeleteMeshes.end(), [&](EntityId a, EntityId b) {
+                return meshDepth(a) > meshDepth(b);
+            });
+
+            HistoryEntry he{};
+            he.label = "Connect Meshes";
+            const EntityId nid = scene.createEntity(d);
+            he.ops.push_back(HistoryEntityCreateOp{scene.snapshotEntity(nid)});
+            TransformDeltaEntry freezeDelta{};
+            if (scene.freezeTargetsForRemovedEntities(toDeleteMeshes, freezeDelta) && !freezeDelta.items.empty()) {
+                for (const auto& item : freezeDelta.items) scene.setLocalTransform(item.id, item.afterLocal);
+                he.ops.push_back(std::move(freezeDelta));
+            }
+            for (EntityId srcId : toDeleteMeshes) {
+                if (!scene.isAlive(srcId)) continue;
                 HistoryEntityDeleteOp delOp{};
                 delOp.snap = scene.snapshotEntity(srcId);
+                for (EntityId ch : scene.childrenOf(srcId)) {
+                    if (scene.isAlive(ch)) {
+                        delOp.detachedChildren.push_back(scene.guids()[scene.toDense(ch)]);
+                        delOp.detachedChildLocals.push_back(scene.localFrames()[scene.toDense(ch)]);
+                    }
+                }
                 scene.destroyEntity(srcId);
                 he.ops.push_back(std::move(delOp));
             }
@@ -2378,71 +2492,10 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                             return {false, "Quad Patch bake failed"};
                         }
                     }
-                    if (qt->hasSourceBackup && qt->sourceBackup) {
-                        (*meshes)[mIdx] = *qt->sourceBackup;
+                    if (!scene.bakeQuadPatchTagToSplinePatchWithUndo(id, std::move(bakedCage), subdiv, *meshes, true)) {
+                        return {false, "Quad Patch bake failed"};
                     }
-                    EntityCreateDesc origDesc{};
-                    origDesc.name        = scene.names()[slot];
-                    origDesc.guid        = scene.guids()[slot];
-                    origDesc.kind        = scene.kinds()[slot];
-                    origDesc.parent      = scene.parentOf(id);
-                    origDesc.local       = scene.localFrames()[slot];
-                    origDesc.pivot       = scene.pivotFrames()[slot];
-                    origDesc.meshIndex   = mIdx;
-                    origDesc.materialId  = scene.materialIds()[slot];
-                    origDesc.localSphere = (*meshes)[mIdx].sphere;
-                    origDesc.colorRgba8  = scene.colors()[slot];
-                    origDesc.flags       = scene.flags()[slot];
-
-                    EntityCreateDesc patchDesc{};
-                    patchDesc.name                      = origDesc.name;
-                    patchDesc.guid                      = scene.allocateFreshGuid();
-                    patchDesc.kind                      = EntityKind::SplinePatch;
-                    patchDesc.parent                    = origDesc.parent;
-                    patchDesc.local                     = origDesc.local;
-                    patchDesc.pivot                     = origDesc.pivot;
-                    patchDesc.materialId                = origDesc.materialId;
-                    patchDesc.colorRgba8                = origDesc.colorRgba8;
-                    patchDesc.flags                     = origDesc.flags;
-                    patchDesc.splineData.cage           = std::move(bakedCage);
-                    patchDesc.splineData.isSurfacePatch = true;
-                    patchDesc.splineData.subdiv         = subdiv;
-                    patchDesc.splinePatchParams.mode    = SplinePatchMode::Organic;
-                    patchDesc.splinePatchParams.subdiv  = subdiv;
-                    patchDesc.splinePatchParams.autoLod = false;
-                    patchDesc.localSphere               = spline_edit::computeCageSphere(patchDesc.splineData.cage);
-
-                    const u32 savedCells   = cells;
-                    const Guid128 origGuid = origDesc.guid;
-                    const Guid128 patchGuid = patchDesc.guid;
-                    scene.destroyEntity(id);
-                    const EntityId pid = scene.createEntity(patchDesc);
-                    scene.selectSingle(pid);
-                    scene.markCadDirty();
-
-                    HistoryEntry he{};
-                    he.label = "Bake Quad Patch";
-                    HistoryCustomOp op{};
-                    op.approxBytes = 4096u;
-                    if (origDesc.meshIndex != kInvalidU32)  op.meshLeases.push_back(origDesc.meshIndex);
-                    if (patchDesc.meshIndex != kInvalidU32) op.meshLeases.push_back(patchDesc.meshIndex);
-                    op.undoFn = [s = &scene, origDesc, patchGuid, savedCells]() {
-                        if (EntityId p = s->findByGuid(patchGuid); p.isValid()) s->destroyEntity(p);
-                        EntityId e = s->createEntity(origDesc);
-                        auto& q = s->ensureQuadPatchTag(e);
-                        q.cells = savedCells;
-                        s->selectSingle(e);
-                        s->markCadDirty();
-                    };
-                    op.redoFn = [s = &scene, patchDesc, origGuid]() {
-                        if (EntityId e = s->findByGuid(origGuid); e.isValid()) s->destroyEntity(e);
-                        EntityId p = s->createEntity(patchDesc);
-                        s->selectSingle(p);
-                        s->markCadDirty();
-                    };
-                    he.ops.push_back(std::move(op));
-                    scene.commitHistory(std::move(he));
-                    return {true, "Baked Quad Patch to editable SplinePatch", pid};
+                    return {true, "Baked Quad Patch to editable SplinePatch", id};
                 }
             }
             if (scene.kinds()[slot] == EntityKind::Instance) {
