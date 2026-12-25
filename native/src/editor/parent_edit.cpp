@@ -2,7 +2,7 @@
 
 namespace frame::editor {
 
-bool validTargetLinks(std::span<TargetRow> rows) {
+static bool solveTargetGraph(std::span<TargetRow> rows, u32* order) {
     using Row = TargetRow;
     if (rows.size() >= Row::unbound) return false;
     const auto size = static_cast<u32>(rows.size());
@@ -32,17 +32,35 @@ bool validTargetLinks(std::span<TargetRow> rows) {
         ready = i;
     };
     for (u32 i = 0; i < size; ++i) if (!rows[i].incoming) push(i);
-    u32 visited = 0;
+    u32 visited = 0, head = Row::none;
     while (ready != Row::none) {
-        const auto& row = rows[ready];
+        const u32 source = ready;
+        auto& row = rows[source];
         ready = row.incoming;
+        // Edges point at dependencies. Reverse the completed rows to put
+        // every inherited frame and locator before the owner that uses it.
+        if (order) {
+            row.incoming = head;
+            head = source;
+        }
         ++visited;
         if (row.parent != Row::none && !--rows[row.parent].incoming) push(row.parent);
         for (u32 i = row.first; i != Row::none; i = rows[i].object) {
             if (!--rows[i].incoming) push(i);
         }
     }
-    return visited == size;
+    if (visited != size) return false;
+    if (order) *order = head;
+    return true;
+}
+
+bool validTargetLinks(std::span<TargetRow> rows) {
+    return solveTargetGraph(rows, nullptr);
+}
+
+u32 targetOrder(std::span<TargetRow> rows) {
+    u32 head = TargetRow::none;
+    return solveTargetGraph(rows, &head) ? head : TargetRow::none;
 }
 
 const ParentState* parentTarget(const ParentEdit& edit, Guid128 current, bool inverse) {

@@ -431,6 +431,12 @@ construction. Verify every world transform and direct source list in the
 current builds. Record the number of projected Targets in all builds.
 Earlier desktop releases produced a smaller reply with null Target bounds.
 
+Use `node tests/document-timings.mjs --aim` to enable the parent's
+Target above an independently constrained child. Measure the update,
+Undo and Redo among 31 unrelated rows. Inspect the child's origin and
+X axis after every operation outside the timer. Require all three axes
+to match in the current pair. Record the earlier results separately.
+
 Use `node tests/document-timings.mjs --link` to replace one Target
 reference and measure Update, Undo and Redo on the same 35 owners.
 Check the actual binding, parent and history after each measured call.
@@ -744,6 +750,14 @@ world space across Undo and Redo. Reparenting an existing cube there
 preserves world zero and gives local X −42.25 mm.
 Both promoted groups share one projection per command. Reject any call
 without an owning ticket in either window.
+
+Run `targetDependencies` over both adapters and through the Hub. Reverse
+the order of creation for two constrained generations, a locator under
+a constrained parent and two active goals for one owner. Compare world
+matrices and public projections of the origin and unit X after binding,
+disable, Undo, Redo and enable. Include a goal 1e-8 mm away and one at a
+world X of 2^54 mm. Require 33 states on each side and a positive count
+of calls to `targetOrder` during the private trace.
 
 Count successful `writeGroupRow` transitions in the private builds.
 The temporary wrapper fixture requires 18 inserts and 14 removals.

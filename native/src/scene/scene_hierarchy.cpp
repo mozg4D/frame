@@ -228,15 +228,15 @@ std::vector<EntityId> SceneStore::subtreeOf(EntityId root) const {
     return out;
 }
 
-// Bind the transform graph once for both parent moves and Target edits.
+// Bind only the dependencies of Target edits, parent moves or evaluation.
 // An invalid owner with a proposed reference is a pending Target creation.
 // Unrelated rows do not need scratch. A parent's path is shared by all its
 // children and remains finite even when the proposed edit would cycle.
-bool SceneStore::validTargetGraph(EntityId owner, EntityId parent, std::optional<Guid128> reference) const {
+bool SceneStore::readTargetGraph(TargetGraph& graph, bool evaluate, EntityId owner, EntityId parent,
+                                 std::optional<Guid128> reference) const {
     using Row = editor::TargetRow;
     if ((owner.isValid() && !isAlive(owner)) || (parent.isValid() && !isAlive(parent))) return false;
-    std::vector<Row> rows;
-    std::vector<EntityId> owners;
+    auto& [rows, owners] = graph;
     std::unordered_map<u32, u32> slots;
     auto slot = [&](EntityId id) {
         const auto [it, fresh] = slots.try_emplace(id.raw, static_cast<u32>(owners.size()));
@@ -257,21 +257,45 @@ bool SceneStore::validTargetGraph(EntityId owner, EntityId parent, std::optional
         if (!isAlive(object)) return false;
         bind(owner, object);
     }
+    // Include enabled Targets once in flat authoring order. Exclude
+    // disabled bindings from evaluation while still checking them on edit.
+    std::vector<u32> targets;
     for (const auto& [raw, value] : targetParams_) {
         const EntityId target{raw};
         if ((target == owner && reference) || !value.targetGuid.isValid() || !isAlive(target)) continue;
-        const auto object = findByGuid(value.targetGuid);
-        if (isAlive(object)) bind(target, object);
+        if (evaluate) {
+            const auto index = handles_.toDense(target);
+            if ((flags_[index] & kEntityEnabled) != 0) targets.push_back(index);
+        } else {
+            const auto object = findByGuid(value.targetGuid);
+            if (isAlive(object)) bind(target, object);
+        }
+    }
+    if (evaluate) {
+        std::sort(targets.begin(), targets.end(), [&](u32 a, u32 b) {
+            return siblingOrders_[a] != siblingOrders_[b] ? siblingOrders_[a] < siblingOrders_[b] : a < b;
+        });
+        for (const u32 index : targets) {
+            const auto target = entityIds_[index];
+            const auto object = findByGuid(targetParams_.at(target.raw).targetGuid);
+            if (isAlive(object)) bind(target, object);
+        }
     }
     if (rows.empty()) return true;
     for (size_t i = 0; i < owners.size(); ++i) {
         const auto next = owners[i] == owner ? parent : parentOf(owners[i]);
-        if (next.isValid()) {
+        if (next.isValid() && !(evaluate && kinds_[handles_.toDense(next)] == EntityKind::Cloner)) {
             const auto index = slot(next);
             rows[i].parent = index;
         }
     }
-    return editor::validTargetLinks(rows);
+    return true;
+}
+
+bool SceneStore::validTargetGraph(EntityId owner, EntityId parent, std::optional<Guid128> reference) const {
+    TargetGraph graph;
+    if (!readTargetGraph(graph, false, owner, parent, reference)) return false;
+    return graph.rows.empty() || editor::validTargetLinks(graph.rows);
 }
 
 bool SceneStore::isTargetLinkValid(EntityId target, EntityId object) const {

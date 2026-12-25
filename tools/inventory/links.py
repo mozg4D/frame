@@ -107,17 +107,19 @@ def link_report(registry, sources, desktop, wasm_dir):
     selection_sort = any('USelectionRow@editor@frame@@' in line and '??orderSelection@' in line
                          and ' f ' in line and line.endswith(':ungroup.cpp.obj') for line in native.splitlines())
     parent_abi = ['frame_wasm_change_parent_v1', 'frame_wasm_order_selection_v1', 'frame_wasm_write_parents_v1',
-                  'frame_wasm_write_group_rows_v1', 'frame_wasm_write_owner_payload_v1', 'frame_wasm_target_links_v1']
+                  'frame_wasm_write_group_rows_v1', 'frame_wasm_write_owner_payload_v1', 'frame_wasm_target_links_v1',
+                  'frame_wasm_target_order_v1']
     parent_write = 'frame::editor::writeParent'
     # Release LTO folds the small write wrapper into the adapter. Require
     # the endpoint check from its own unit and the consumer in SceneStore.
     # The private build counts writes independently of symbol visibility.
-    # The validator has just one desktop call site. MSVC folds it into
-    # validTargetGraph. Record standalone emission separately on both hosts.
+    # Both graph operations may fold into their only desktop callers.
+    scheduler = 'frame::editor::targetOrder'
     validator = 'frame::editor::validTargetLinks'
     parent_symbols = ['frame::editor::parentTarget', 'frame::SceneStore::installParentFrame',
                       'frame::editor::writeGroupRow', 'frame::editor::writeOwnerPayload',
-                      'frame::SceneStore::validTargetGraph', 'frame::SceneStore::updateTargetPlacement']
+                      'frame::SceneStore::validTargetGraph', 'frame::SceneStore::updateTargetPlacement',
+                      'frame::SceneStore::readTargetGraph', 'frame::SceneStore::evaluateHierarchy']
     if 'parent_edit.cpp' not in objects or not set(parent_symbols) <= pc:
         raise ValueError('Missing parent edit or SceneStore publication evidence')
     if (parent not in pc or (selection not in pc and not selection_sort)
@@ -151,6 +153,7 @@ def link_report(registry, sources, desktop, wasm_dir):
                    commands=dict(desktop=command_symbols, wasmExports=command_abi),
                    parentAssignment=dict(desktop=parent, publication=parent_symbols,
                                          validatorStandalone=validator in pc, wasmValidatorStandalone=validator in web,
+                                         orderStandalone=scheduler in pc, wasmOrderStandalone=scheduler in web,
                                          writeStandalone=parent_write in pc, wasmWriteStandalone=parent_write in web,
                                          selection=selection, selectionStandalone=selection in pc,
                                          selectionSortHelper=selection_sort, wasmExports=parent_abi),

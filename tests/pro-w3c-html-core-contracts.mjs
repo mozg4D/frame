@@ -351,7 +351,7 @@ function numericChecks() {
     assert.equal(x.counts().commits, 0); assert.equal(x.captures.size, 0);
   });
   bug('W3C-N6', 'Length bounds remain canonical when editing in metres instead of millimetres', () => {
-    const context = load(take('function numberOptions(', '\nfunction frameConstraintHierarchyValid'), {
+    const context = load(take('function numberOptions(', '\nfunction frameTargetRows'), {
       framePolygonCreaseType: () => false, FramePlants: {options: {}}
     });
     const options = context.numberOptions('gear', 'module');

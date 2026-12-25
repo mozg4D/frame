@@ -17817,6 +17817,53 @@ static void testPortableUngroup(JobSystem& jobs) {
         CHECK(!editor::validTargetLinks(chain), "Reject an out-of-range parent");
         chain.front() = {Row::none, last + 1};
         CHECK(!editor::validTargetLinks(chain), "Reject an out-of-range reference");
+        prepare(false);
+        const auto head = editor::targetOrder(chain);
+        bool ordered = head == last && chain.front().first == last;
+        for (u32 i = last; i > 0; --i) ordered = ordered && chain[i].incoming == i - 1;
+        CHECK(ordered && chain.front().incoming == Row::none, "Deep dependency path runs from locator to owner");
+        prepare(true);
+        CHECK(editor::targetOrder(chain) == Row::none, "Do not publish a partial dependency order");
+        std::array<Row, 5> multiple{{{Row::none, 3}, {Row::none, 2}, {}, {2}, {2, 3}}};
+        CHECK(editor::targetOrder(multiple) != Row::none && multiple[2].first == 1 && multiple[3].first == 4,
+              "Use the last active binding for a child with a constrained parent");
+    }
+    {
+        SceneStore doc;
+        auto frame = [](double x, double y) { return SceneFrame::fromMm(Mat4d::translation({x, y, 0.})); };
+        auto add = [&](EntityKind kind, EntityId parent, SceneFrame local) {
+            EntityCreateDesc desc{};
+            desc.kind = kind;
+            desc.parent = parent;
+            desc.local = local;
+            return doc.createEntity(desc);
+        };
+        const auto root = EntityId::invalid();
+        const auto outer = add(EntityKind::Group, root, {});
+        const auto owner = add(EntityKind::Group, outer, frame(100, 0));
+        const auto child = add(EntityKind::Group, owner, frame(30, 0));
+        const auto goal = add(EntityKind::Target, root, frame(100, 100));
+        const auto turn = add(EntityKind::Target, root, frame(0, 100));
+        for (int i = 0; i < 100; ++i) add(EntityKind::Group, root, {});
+        doc.setTargetParams(goal, TargetParams{doc.guids()[doc.toDense(owner)]});
+        doc.setTargetParams(turn, TargetParams{doc.guids()[doc.toDense(outer)]});
+        auto at = [&](EntityId id, double x, double y) {
+            const auto p = doc.worldFrames()[doc.toDense(id)].millimetres().translationVec();
+            return std::abs(p.x - x) < 1e-9 && std::abs(p.y - y) < 1e-9;
+        };
+        doc.evaluateHierarchy(jobs);
+        CHECK(at(owner, 0, 100) && at(child, 30, 100), "An aimed child retains its own rotation under an aimed parent");
+        doc.setLocalTransform(goal, frame(-20, 100));
+        const u32 touched = doc.evaluateHierarchy(jobs);
+        CHECK(touched && touched < doc.count() && at(child, -30, 100), "Sparse goal move reaches an ordinary grandchild");
+        doc.setLocalTransform(turn, frame(100, 0));
+        doc.setLocalTransform(goal, frame(100, 100));
+        doc.evaluateHierarchy(jobs);
+        CHECK(at(owner, 100, 0) && at(child, 100, 30), "Rebuild each aim from the authored local frame");
+        doc.setEnabled(goal, false);
+        doc.evaluateHierarchy(jobs);
+        CHECK(at(child, 130, 0) && !doc.evaluateHierarchy(jobs), "Release the aim and drain dirty markers");
+        CHECK(doc.localFrames()[doc.toDense(owner)] == frame(100, 0), "Evaluation never writes the authored frame");
     }
     {
         SceneStore doc;

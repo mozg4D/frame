@@ -355,12 +355,20 @@ FRAME_WASM_EXPORT uint32_t frame_wasm_write_row_order_v1(editor::RowWrite* write
 }
 
 // Rows are caller-owned scratch. Reject the whole graph before any edit.
-FRAME_WASM_EXPORT uint32_t frame_wasm_target_links_v1(editor::TargetRow* rows, uint32_t count) {
+static bool validTargetRows(editor::TargetRow* rows, uint32_t count) {
     static_assert(sizeof(editor::TargetRow) == 16);
-    if (!rows || !count || count > UINT32_MAX / sizeof(*rows) ||
-        reinterpret_cast<uintptr_t>(rows) % alignof(editor::TargetRow) ||
-        !validInputBytes(rows, count * sizeof(*rows))) return 0;
-    return editor::validTargetLinks({rows, count});
+    return rows && count && count <= UINT32_MAX / sizeof(*rows) &&
+           reinterpret_cast<uintptr_t>(rows) % alignof(editor::TargetRow) == 0 &&
+           validInputBytes(rows, count * sizeof(*rows));
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_target_links_v1(editor::TargetRow* rows, uint32_t count) {
+    return validTargetRows(rows, count) && editor::validTargetLinks({rows, count});
+}
+
+FRAME_WASM_EXPORT uint32_t frame_wasm_target_order_v1(editor::TargetRow* rows, uint32_t count) {
+    if (!validTargetRows(rows, count)) return editor::TargetRow::none;
+    return editor::targetOrder({rows, count});
 }
 
 // Bit 5 selects a Target at creation. Group history never stores it.

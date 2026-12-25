@@ -114,7 +114,7 @@ async function pluginReferenceChecks(){
  const {loadActualBrowserFrameWasmCore}=await import('./wasm-browser-core.mjs');
  const frameWasm=await loadActualBrowserFrameWasmCore();
  const frameTargetValid=runtimeFunction('objectReference','nodes','node','globalThis',
-   line('function frameConstraintHierarchyValid(')+'\n'+line('function frameTargetValid(')+';return frameTargetValid;')(objectReference,nodes,node,{frameWasm});
+   line('function frameTargetRows(')+'\n'+line('function frameConstraintHierarchyValid(')+'\n'+line('function frameTargetValid(')+';return frameTargetValid;')(objectReference,nodes,node,{frameWasm});
  let validates=0,history=[],errors=[];
  entry.editor={parameters(n,changes){validates++;for(const key of ['Owner','External'])if(Object.hasOwn(changes,key)&&changes[key]&&!nodes.some(q=>q.nativeHash===changes[key]&&q.type==='group'))throw Error('Expected canonical group reference');return {...changes};}};
  const definitions=Object.fromEntries(['instance','cloner','target'].map(type=>[type,[type,'icon',{object:''}]]));

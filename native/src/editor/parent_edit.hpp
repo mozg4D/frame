@@ -18,6 +18,11 @@ struct TargetRow {
     u32 first = none, incoming = 0;
 };
 bool validTargetLinks(std::span<TargetRow> rows);
+// Submit enabled bindings in flat authoring order. The last binding to
+// each owner wins. Follow incoming from the returned head to evaluate
+// dependencies first. The `first` member names the winning Target or none.
+// An empty or invalid graph returns none. Discard scratch on failure.
+u32 targetOrder(std::span<TargetRow> rows);
 
 // A slot is only valid for a single call. Keep both authored endpoints
 // together across deletion, compaction, Undo and Redo.

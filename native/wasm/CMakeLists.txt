@@ -185,6 +185,7 @@ set(CORE_IO_EXPORTS
     _frame_wasm_write_group_rows_v1
     _frame_wasm_write_owner_payload_v1
     _frame_wasm_target_links_v1
+    _frame_wasm_target_order_v1
     _frame_wasm_write_row_order_v1
     _frame_wasm_write_selection_v1
     _frame_wasm_order_selection_v1
