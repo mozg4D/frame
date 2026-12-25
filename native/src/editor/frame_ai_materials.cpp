@@ -1714,6 +1714,7 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 }
                 working.mode = MorphMode::Solve;
                 if (mt->editSession.active) scene.exitMorphEditSession(id);
+                working.editSession = mt->editSession;
                 *mt = std::move(working);
                 ++mt->evalRevision;
                 evalNow();

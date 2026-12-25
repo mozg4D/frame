@@ -2873,6 +2873,251 @@ static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
                   s9.undo() && s9.parentOf(gt10) == e9b &&
                   s9.targetParams(gt10)->targetGuid == s9.guids()[s9.toDense(gd10)],
                   "Simultaneous Target reparent under old goal D while retargeting to E succeeds and Undoes cleanly");
+
+            // U3j regressions (C-93, C-94..C-102, C49-01/06)
+            {
+                // C-94/C-95/C-96: Shared meshIndex COW in MorphTag, CurvatureTag & QuadPatchTag evaluation
+                SceneStore scCow; std::vector<CanonicalMesh> msCow; scCow.setCanonicalMeshesRef(&msCow);
+                JobSystem jobsCow(1);
+                msCow.push_back(primitives::makeCube(1.0f, 1.0f, 1.0f));
+                EntityCreateDesc cdA{}; cdA.name = "CowA"; cdA.kind = EntityKind::Mesh; cdA.meshIndex = 0u;
+                EntityCreateDesc cdB{}; cdB.name = "CowB"; cdB.kind = EntityKind::Mesh; cdB.meshIndex = 0u;
+                const EntityId ca = scCow.createEntity(cdA);
+                const EntityId cb = scCow.createEntity(cdB);
+                const f32 bX0 = msCow[0].positions[0].x;
+                auto& mtCow = scCow.ensureMorphTag(ca);
+                mtCow.capturePolygonRest(msCow[0]);
+                CanonicalMesh posedCow = msCow[0];
+                for (auto& p : posedCow.positions) p.x += 5.0f;
+                mtCow.addPoseFromPolygon(posedCow, "MoveX", MorphInterp::Linear);
+                mtCow.setPoseWeight(0, 100.0);
+                scCow.markCadDirty();
+                std::vector<u32> rebCow;
+                scCow.evaluateCadGenerators(msCow, rebCow);
+                const u32 miA = scCow.meshIndices()[scCow.toDense(ca)];
+                const u32 miB = scCow.meshIndices()[scCow.toDense(cb)];
+                CHECK(miA != miB && std::abs(msCow[miA].positions[0].x - (bX0 + 5.0f)) < 1e-4f &&
+                      std::abs(msCow[miB].positions[0].x - bX0) < 1e-4f,
+                      "C-94 Polygon MorphTag COW-isolates shared meshIndex");
+
+                EntityCreateDesc cdC{}; cdC.name = "CowC"; cdC.kind = EntityKind::Mesh; cdC.meshIndex = miB;
+                const EntityId cc = scCow.createEntity(cdC);
+                auto& ctCow = scCow.ensureCurvatureTag(cc);
+                ctCow.maskedFaces = {0u, 1u};
+                scCow.markCadDirty();
+                scCow.evaluateCadGenerators(msCow, rebCow);
+                const u32 miC = scCow.meshIndices()[scCow.toDense(cc)];
+                CHECK(miC != miB && !msCow[miC].triCurvatureMask.empty() && msCow[miB].triCurvatureMask.empty(),
+                      "C-95 CurvatureTag COW-isolates shared meshIndex");
+
+                EntityCreateDesc cdD{}; cdD.name = "CowD"; cdD.kind = EntityKind::Mesh; cdD.meshIndex = miB;
+                const EntityId cd = scCow.createEntity(cdD);
+                auto& qtCow = scCow.ensureQuadPatchTag(cd);
+                qtCow.cells = 24u;
+                scCow.markCadDirty();
+                scCow.evaluateCadGenerators(msCow, rebCow);
+                const u32 miD = scCow.meshIndices()[scCow.toDense(cd)];
+                CHECK(miD != miB && msCow[miB].indices.size() == 36u && msCow[miD].indices.size() > 36u,
+                      "C-96 QuadPatchTag COW-isolates shared meshIndex");
+
+                // C-97: morph.edit exits editSession without clobbering active/suspendAutoEval back to true
+                editor::CommandBus busJ;
+                editor::registerCoreSceneCommands(busJ, scCow, nullptr, &msCow);
+                CHECK(scCow.enterMorphEditSession(ca) && scCow.morphTag(ca)->editSession.active,
+                      "C-97 enterMorphEditSession activates session");
+                const std::string rMe = editor::executeFrameAiJson(
+                    "{\"op\":\"call\",\"tool\":\"morph.edit\",\"args\":{\"id\":\"" +
+                    scCow.guids()[scCow.toDense(ca)].toHex() + "\",\"action\":\"set\",\"values\":{\"MoveX\":60}}}",
+                    busJ, scCow);
+                CHECK(rMe.find("\"ok\":true") != std::string::npos &&
+                      !scCow.morphTag(ca)->editSession.active &&
+                      !scCow.morphTag(ca)->editSession.suspendAutoEval &&
+                      std::abs(scCow.morphTag(ca)->poses[0].weight - 60.0) < 1e-6,
+                      "C-97 morph.edit keeps editSession exited and applies requested weight");
+
+                // C-98: morph_math::capturePoseKey multi-component exact reconstruction at q=100 (Linear/Arc/Spline)
+                morph_math::ReferenceData mref{};
+                mref.vertices = {
+                    {"v0", {0.0, 0.0, 0.0}}, {"v1", {100.0, 0.0, 0.0}},
+                    {"v2", {100.0, 100.0, 0.0}}, {"v3", {0.0, 100.0, 0.0}},
+                    {"v4", {50.0, 50.0, 80.0}},
+                };
+                mref.segments = {
+                    {"s0", "v0", "v1", {20, 0, 0}, {-20, 0, 0}},
+                    {"s1", "v1", "v2", {0, 20, 0}, {0, -20, 0}},
+                    {"s2", "v2", "v3", {-20, 0, 0}, {20, 0, 0}},
+                    {"s3", "v3", "v0", {0, -20, 0}, {0, 20, 0}},
+                    {"s4", "v0", "v4", {0, 0, 0}, {0, 0, 0}},
+                };
+                morph_math::PointMap tgtMap = morph_math::extractPoints(mref);
+                tgtMap.set("v2", {140.0, 120.0, 30.0});
+                tgtMap.set("v4", {70.0, 90.0, 110.0});
+                morph_math::MorphKey k100{};
+                CHECK(morph_math::capturePoseKey(mref, tgtMap, 100.0, k100), "C-98 capturePoseKey succeeds");
+                for (morph_math::InterpKind ik : {morph_math::InterpKind::Linear, morph_math::InterpKind::Arc, morph_math::InterpKind::Spline}) {
+                    morph_math::MorphModel mm{};
+                    mm.reference = mref;
+                    morph_math::MorphChannel ch{};
+                    ch.id = "p1"; ch.name = "Stretch"; ch.minVal = 0.0; ch.maxVal = 100.0; ch.interpolation = ik;
+                    ch.keys.push_back({0.0, {}});
+                    ch.keys.push_back(k100);
+                    mm.morphs.push_back(std::move(ch));
+                    const f64 q100 = 100.0;
+                    const auto ev = morph_math::evaluateModel(mm, std::span<const f64>(&q100, 1u));
+                    const Vec3d* ev2 = ev.find("v2");
+                    const Vec3d* ev4 = ev.find("v4");
+                    CHECK(ev2 && ev4 &&
+                          length(*ev2 - Vec3d{140.0, 120.0, 30.0}) < 1e-6 &&
+                          length(*ev4 - Vec3d{70.0, 90.0, 110.0}) < 1e-6,
+                          "C-98 multi-component capturePoseKey evaluates q=100 accurately across all interp modes");
+                }
+
+                // C-100: HASH import sanitizes NaN MorphTag weights/ranges and NaN AnimationTrack keyframes
+                {
+                    SceneStore srcNaN; std::vector<CanonicalMesh> msNaN; srcNaN.setCanonicalMeshesRef(&msNaN);
+                    msNaN.push_back(primitives::makeCube(1.0f, 1.0f, 1.0f));
+                    EntityCreateDesc nd{}; nd.name = "NaNCube"; nd.kind = EntityKind::Mesh; nd.meshIndex = 0u;
+                    const EntityId ne = srcNaN.createEntity(nd);
+                    auto& nmt = srcNaN.ensureMorphTag(ne);
+                    nmt.capturePolygonRest(msNaN[0]);
+                    MorphPose np{}; np.id = "p0"; np.name = "Bad"; np.minWeight = 100.0; np.maxWeight = 0.0;
+                    np.weight = std::numeric_limits<f64>::quiet_NaN();
+                    np.deltas.push_back({0u, {1.0f, 0.0f, 0.0f}});
+                    nmt.poses.push_back(np);
+                    AnimationTrack ntr{};
+                    ntr.targetGuid = srcNaN.guids()[srcNaN.toDense(ne)];
+                    ntr.channel = AnimChannelKind::PosX;
+                    ntr.keys.push_back(Keyframe{0.0, 10.0});
+                    ntr.keys.push_back(Keyframe{30.0, std::numeric_limits<f64>::quiet_NaN()});
+                    srcNaN.animation().tracksMut().push_back(ntr);
+                    std::vector<u8> hBytes;
+                    CHECK(hash::exportSceneToHash(srcNaN, msNaN, hBytes), "C-100 export NaN scene");
+                    SceneStore dstNaN; std::vector<CanonicalMesh> dmNaN; dstNaN.setCanonicalMeshesRef(&dmNaN);
+                    hash::HashDocument hdoc{}; hash::HashImportResult hres{};
+                    CHECK(hash::decodeHashBytes(hBytes, hdoc) &&
+                          hash::importHashToScene(hdoc, dstNaN, dmNaN, jobsCow, hres) &&
+                          dstNaN.count() == 1u, "C-100 import NaN scene");
+                    const auto* dmt = dstNaN.morphTag(dstNaN.entityIds()[0]);
+                    CHECK(dmt && !dmt->poses.empty() && std::isfinite(dmt->poses[0].weight) &&
+                          std::isfinite(dmt->poses[0].minWeight) && std::isfinite(dmt->poses[0].maxWeight) &&
+                          dmt->poses[0].maxWeight > dmt->poses[0].minWeight,
+                          "C-100 HASH import sanitizes NaN/inverted MorphPose");
+                    dstNaN.animation().evaluateIntoScene(dstNaN, 30.0);
+                    dstNaN.evaluateHierarchy(jobsCow);
+                    const Vec3d wt = dstNaN.worldFrames()[0].millimetres().translationVec();
+                    CHECK(std::isfinite(wt.x) && std::isfinite(wt.y) && std::isfinite(wt.z),
+                          "C-100 HASH import skips NaN animation keyframes keeping finite worldFrames");
+                }
+
+                // C-101 + C49-01 + C49-06: Strict JSON/number parsing + mesh.replace rejects ParamSolid
+                scCow.setNameWithUndo(cb, "RedoGuardJ");
+                CHECK(scCow.undo() && scCow.redoDepth() == 1u, "C-101 Redo guard primed");
+                const std::string bHex = scCow.guids()[scCow.toDense(cb)].toHex();
+                const std::string badMC = editor::executeFrameAiJson(
+                    "{\"op\":\"call\",\"tool\":\"mesh.create\",\"args\":{\"name\":\"Bad\",\"vertices\":\"garbage 0 0 0 100 0 0 0 100 0\",\"indices\":\"bogus 0 1 2\"}}",
+                    busJ, scCow);
+                const std::string badMR = editor::executeFrameAiJson(
+                    "{\"op\":\"call\",\"tool\":\"mesh.replace\",\"args\":{\"id\":\"" + bHex +
+                    "\",\"vertices\":\"garbage 0 0 0 100 0 0 0 100 0\",\"indices\":\"bogus 0 1 2\"}}",
+                    busJ, scCow);
+                const std::string badLC = editor::executeFrameAiJson(
+                    "{\"op\":\"call\",\"tool\":\"mesh.edit\",\"args\":{\"id\":\"" + bHex +
+                    "\",\"op\":\"lineCut\",\"line\":\"garbage 0 0 100 100\"}}",
+                    busJ, scCow);
+                const std::string badAK = editor::executeFrameAiJson(
+                    "{\"op\":\"call\",\"tool\":\"animation.setKey\",\"args\":{\"id\":\"" + bHex +
+                    "\",\"path\":\"position.x\",\"frame\":10,\"value\":\"not json 42\"}}",
+                    busJ, scCow);
+                const std::string badUV = editor::executeFrameAiJson(
+                    "{\"op\":\"call\",\"tool\":\"uv.transform\",\"args\":{\"id\":\"" + bHex +
+                    "\",\"translate\":\"not json 0.5 0.5\"}}",
+                    busJ, scCow);
+                CHECK(badMC.find("\"ok\":false") != std::string::npos &&
+                      badMR.find("\"ok\":false") != std::string::npos &&
+                      badLC.find("\"ok\":false") != std::string::npos &&
+                      badAK.find("\"ok\":false") != std::string::npos &&
+                      badUV.find("\"ok\":false") != std::string::npos &&
+                      scCow.redoDepth() == 1u,
+                      "C-101/C49-01 strict parseFlatNumbers rejects garbage strings and preserves Redo");
+
+                const std::string crPs = editor::executeFrameAiJson(
+                    "{\"op\":\"call\",\"tool\":\"scene.create\",\"args\":{\"type\":\"cube\",\"name\":\"PSolidJ\"}}",
+                    busJ, scCow);
+                const EntityId psJ = scCow.selectedEntity();
+                const std::string repPs = editor::executeFrameAiJson(
+                    "{\"op\":\"call\",\"tool\":\"mesh.replace\",\"args\":{\"id\":\"" +
+                    scCow.guids()[scCow.toDense(psJ)].toHex() +
+                    "\",\"vertices\":[0,0,0,1000,0,0,0,1000,0],\"indices\":[0,1,2]}}",
+                    busJ, scCow);
+                CHECK(crPs.find("\"ok\":true") != std::string::npos &&
+                      repPs.find("\"ok\":false") != std::string::npos,
+                      "C49-06 mesh.replace rejects non-Mesh ParamSolid");
+
+                // C-102: TransformGizmo spline drag on ParamSpline preserves kind+desc on Escape and Undo
+                const std::string crSp = editor::executeFrameAiJson(
+                    "{\"op\":\"call\",\"tool\":\"scene.create\",\"args\":{\"type\":\"circle\",\"name\":\"CircGizJ\"}}",
+                    busJ, scCow);
+                const EntityId spJ = scCow.selectedEntity();
+                scCow.evaluateHierarchy(jobsCow);
+                scCow.evaluateCadGenerators(msCow, rebCow);
+                ViewportCamera gCam{};
+                gCam.setViewKind(ViewKind::Top);
+                gCam.setOrthoCenterAndHalfHeight({0.0, 0.0, 0.0}, 2.0);
+                spline_edit::SplineSelection spSel{};
+                spSel.vertices = {0u};
+                editor::TransformGizmo spGiz{};
+                CHECK(crSp.find("\"ok\":true") != std::string::npos &&
+                      spGiz.beginSplineDrag(scCow, spJ, spSel, gCam, 800u, 600u, 1.0f, 400.0f, 300.0f, editor::GizmoPart::MoveX),
+                      "C-102 beginSplineDrag on ParamSpline");
+                spGiz.updateSplineDrag(scCow, spSel, gCam, 800u, 600u, 480.0f, 300.0f, false, msCow);
+                spGiz.cancelSplineDrag(scCow, &spSel);
+                CHECK(scCow.kinds()[scCow.toDense(spJ)] == EntityKind::ParamSpline && scCow.paramSplineDesc(spJ) != nullptr,
+                      "C-102 cancelSplineDrag preserves ParamSpline kind+desc");
+                CHECK(spGiz.beginSplineDrag(scCow, spJ, spSel, gCam, 800u, 600u, 1.0f, 400.0f, 300.0f, editor::GizmoPart::MoveX),
+                      "C-102 beginSplineDrag #2 on ParamSpline");
+                spGiz.updateSplineDrag(scCow, spSel, gCam, 800u, 600u, 480.0f, 300.0f, false, msCow);
+                CHECK(spGiz.endSplineDrag(scCow, spSel) &&
+                      scCow.kinds()[scCow.toDense(spJ)] == EntityKind::Spline &&
+                      scCow.undo() &&
+                      scCow.kinds()[scCow.toDense(spJ)] == EntityKind::ParamSpline &&
+                      scCow.paramSplineDesc(spJ) != nullptr &&
+                      scCow.redo() &&
+                      scCow.kinds()[scCow.toDense(spJ)] == EntityKind::Spline,
+                      "C-102 endSplineDrag + Undo/Redo preserves ParamSpline kind+desc");
+
+                // C-93: Copy-isolation of authorData.replace & transform.set spline component Undo
+                const auto awJ = busJ.dispatch("authorData.replace", {
+                    {"entity", cb}, {"id", std::string("r1")}, {"payload", std::string("hello")}
+                });
+                const Guid128 cbGuid = scCow.guids()[scCow.toDense(cb)];
+                SceneStore copyAw = scCow;
+                CHECK(awJ.ok && copyAw.undo() &&
+                      scCow.authorData().find(cbGuid) != nullptr &&
+                      !scCow.authorData().find(cbGuid)->records.empty(),
+                      "C-93 authorData.replace Undo is copy-isolated");
+
+                const std::string spHex = scCow.guids()[scCow.toDense(spJ)].toHex();
+                const std::string rawV0Id = scCow.splineData(spJ)->cage.vertices[0].id;
+                const std::string spV0Id = rawV0Id.empty() ? std::string("v0") : rawV0Id;
+                const std::string selSp = editor::executeFrameAiJson(
+                    "{\"op\":\"call\",\"tool\":\"scene.select\",\"args\":{\"ids\":[\"" + spHex +
+                    "\"],\"mode\":\"vertex\",\"components\":[\"" + spV0Id + "\"]}}",
+                    busJ, scCow);
+                const f64 beforeV0x = scCow.splineData(spJ)->cage.vertices[0].pos.x;
+                const std::string trSp = editor::executeFrameAiJson(
+                    "{\"op\":\"call\",\"tool\":\"transform.set\",\"args\":{\"channel\":\"position\",\"axis\":0,\"value\":420,\"coordinates\":\"world\"}}",
+                    busJ, scCow);
+                const f64 afterV0x = scCow.splineData(spJ)->cage.vertices[0].pos.x;
+                SceneStore copyTr = scCow;
+                CHECK(selSp.find("\"ok\":true") != std::string::npos &&
+                      trSp.find("\"ok\":true") != std::string::npos &&
+                      std::abs(afterV0x - beforeV0x) > 1e-4 &&
+                      copyTr.undo() &&
+                      std::abs(scCow.splineData(spJ)->cage.vertices[0].pos.x - afterV0x) < 1e-6 &&
+                      scCow.undo() &&
+                      std::abs(scCow.splineData(spJ)->cage.vertices[0].pos.x - beforeV0x) < 1e-6,
+                      "C-93 transform.set spline component Undo is copy-isolated");
+            }
         }
     }
 }

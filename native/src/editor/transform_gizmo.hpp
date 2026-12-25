@@ -582,6 +582,8 @@ private:
 
     // Spline-mode snapshots
     SplineNodeData                       splineBeforeData_{};
+    EntityKind                           splineBeforeKind_ = EntityKind::Spline;
+    std::optional<parametric::ParamSplineDesc> splineBeforeParamDesc_;
     spline_edit::SplineSelection         splineBeforeSel_{};
     std::vector<Vec3d>                   splineBeforePos_;
     std::vector<spline_edit::HandlePair> splineBeforeHandles_;

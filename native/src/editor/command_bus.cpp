@@ -18,17 +18,17 @@ void commitCreationWithSelection(SceneStore& scene,
     const Guid128 createdGuid = scene.guids()[scene.toDense(created)];
     HistoryCustomOp selection{};
     selection.approxBytes = static_cast<u64>(beforeSelection.ordered.capacity() + 2) * sizeof(Guid128);
-    selection.undoFn = [&scene, beforeSelection = std::move(beforeSelection)]() {
+    selection.sceneUndoFn = [beforeSelection = std::move(beforeSelection)](SceneStore& self) {
         std::vector<EntityId> selected;
         selected.reserve(beforeSelection.ordered.size());
         for (const Guid128& guid : beforeSelection.ordered) {
-            const EntityId id = scene.findByGuid(guid);
+            const EntityId id = self.findByGuid(guid);
             if (id.isValid()) selected.push_back(id);
         }
-        scene.setSelectionWithPrimary(selected, scene.findByGuid(beforeSelection.primary));
+        self.setSelectionWithPrimary(selected, self.findByGuid(beforeSelection.primary));
     };
-    selection.redoFn = [&scene, createdGuid]() {
-        scene.selectSingle(scene.findByGuid(createdGuid));
+    selection.sceneRedoFn = [createdGuid](SceneStore& self) {
+        self.selectSingle(self.findByGuid(createdGuid));
     };
     // Undo runs this last operation first, before deleting created entities.
     // Redo runs it after all snapshots/reparents, replacing any selected flags
