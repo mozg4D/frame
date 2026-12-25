@@ -1,0 +1,4058 @@
+{
+  "stage": "U3m",
+  "revision": "cf62b4503da8538b02dbfd8d60e4965bea47c0a3",
+  "coreSourceId": "c95c719c22619489bb435f3f90efd852140c12c9ba1ef7f80eca9f99904b46ea",
+  "device": "[DX12] Adapter: NVIDIA GeForce RTX 2080 Ti (10.8 GB VRAM) | SM 6.9 | MeshShaders=1 | EnhancedBarriers=1 | DXR1.1=1 | Tearing=1",
+  "browser": {
+    "vendor": "nvidia",
+    "description": "",
+    "fallback": false,
+    "dpr": 1
+  },
+  "source": {
+    "files": 264,
+    "scopes": 17624,
+    "sites": {
+      "call": 128007,
+      "entry": 885,
+      "write": 58301,
+      "mutator": 32139,
+      "case": 1508,
+      "conditional": 83
+    },
+    "scriptBlocks": 24,
+    "workerFragments": [
+      "parseInWorker/worker",
+      "hashWorkerSource/worker",
+      "polygonWorker/worker"
+    ],
+    "recoveries": 4,
+    "sourceSHA256": "939cee085755da1dd989ec1db759685e0bb4a067ab51b50912de91faed79e9dc",
+    "sitesSHA256": "f199e9338b55b81124bd654acf32db0adf267d880e8cb70a443bda235383902b"
+  },
+  "public": {
+    "live": {
+      "web": 153,
+      "native": 153
+    },
+    "mapped": 153,
+    "union": 153,
+    "registrations": {
+      "web": 153,
+      "native": 184,
+      "plugin": 18
+    },
+    "shadowed": 31,
+    "hub": 14,
+    "inputRoutes": 33,
+    "differences": {
+      "schema": 120,
+      "properties": 4,
+      "required": 4,
+      "readOnlyHint": 12
+    }
+  },
+  "links": {
+    "nativeMap": "ca6ff322f6a2fa04dca9b8064172217eedd7a0976c77710229d543222fc7d868",
+    "wasmMap": "ec67a206bd79e5842ab80e14e6e777ee9c1c97e051f8352a3de62a041612a641",
+    "commands": {
+      "desktop": [
+        "frame::editor::BatchSymbols::validate",
+        "frame::editor::CommandService::step"
+      ],
+      "wasmExports": [
+        "frame_wasm_batch_check_v1",
+        "frame_wasm_command_open_v1",
+        "frame_wasm_command_step_v1",
+        "frame_wasm_command_close_v1"
+      ]
+    },
+    "parentAssignment": {
+      "desktop": "frame::editor::changeParent",
+      "publication": [
+        "frame::editor::parentTarget",
+        "frame::SceneStore::installParentFrame",
+        "frame::editor::writeGroupRow",
+        "frame::editor::writeOwnerPayload",
+        "frame::SceneStore::validTargetGraph",
+        "frame::SceneStore::updateTargetPlacement",
+        "frame::SceneStore::readTargetGraph",
+        "frame::SceneStore::evaluateHierarchy",
+        "frame::SceneStore::evaluatedFrame",
+        "frame::SceneStore::deleteEntitiesWithUndo"
+      ],
+      "validatorStandalone": false,
+      "wasmValidatorStandalone": false,
+      "orderStandalone": true,
+      "wasmOrderStandalone": false,
+      "freezeStandalone": true,
+      "wasmFreezeStandalone": false,
+      "orientStandalone": true,
+      "wasmOrientStandalone": false,
+      "writeStandalone": false,
+      "wasmWriteStandalone": false,
+      "selection": "frame::editor::orderSelection",
+      "selectionStandalone": false,
+      "selectionSortHelper": true,
+      "wasmExports": [
+        "frame_wasm_change_parent_v1",
+        "frame_wasm_order_selection_v1",
+        "frame_wasm_write_parents_v1",
+        "frame_wasm_write_group_rows_v1",
+        "frame_wasm_write_owner_payload_v1",
+        "frame_wasm_target_links_v1",
+        "frame_wasm_target_order_v1",
+        "frame_wasm_freeze_targets_v1",
+        "frame_wasm_target_orient"
+      ]
+    },
+    "cameraOrientation": {
+      "desktop": "frame::SceneStore::evaluatedFrame",
+      "implementation": "frame::orientTargetWorldFrame",
+      "wasmExport": "frame_wasm_target_orient",
+      "orientStandalone": true,
+      "wasmOrientStandalone": false,
+      "pivotPreserveStandalone": true,
+      "wasmPivotPreserveStandalone": false
+    },
+    "pointProjection": {
+      "desktop": "frame::editor::ai_detail::registerViewAndDiagnostics",
+      "implementation": "frame::projectPointMm",
+      "wasmExport": "frame_wasm_project_point_v1",
+      "projectStandalone": false,
+      "camMethodStandalone": false,
+      "wasmProjectStandalone": false
+    },
+    "selection": {
+      "desktop": "frame::editor::orderSelection",
+      "wasmExports": [
+        "frame_wasm_order_selection_v1",
+        "frame_wasm_toggle_selection_v1",
+        "frame_wasm_write_selection_v1"
+      ],
+      "focusStandalone": false,
+      "exchangeStandalone": true
+    },
+    "inspection": {
+      "desktop": "frame::editor::inspectGroups",
+      "wasmExport": "frame_wasm_inspect_groups_v1",
+      "wasmStandalone": false
+    },
+    "position": {
+      "desktop": "frame::editor::placePosition",
+      "writeStandalone": false,
+      "wasmExports": [
+        "frame_wasm_position_v1",
+        "frame_wasm_replay_position_v1"
+      ]
+    },
+    "browserDrop": {
+      "desktop": "frame::editor::moveRows",
+      "wasmExport": "frame_wasm_move_rows_v1",
+      "wasmStandalone": false
+    },
+    "rowOrder": {
+      "desktop": "frame::editor::writeRowOrder",
+      "wasmExport": "frame_wasm_write_row_order_v1",
+      "wasmStandalone": false
+    },
+    "hierarchyPlacement": {
+      "desktop": "frame::editor::placeHierarchy",
+      "wasmExport": "frame_wasm_place_hierarchy_v1",
+      "wasmStandalone": true
+    },
+    "ungroup": {
+      "desktop": "frame::editor::editHierarchy",
+      "wasmExport": "frame_wasm_edit_hierarchy_v1",
+      "wasmStandalone": false
+    },
+    "mappedPE": "0dce1631de8483bd537aab6a06bf30fd7e9bda153a012f5f60241784ae6ada30",
+    "mappedText": "1d4d0ffea4c3c72bdc1551fcef531136b4144b7ab2737bf7c9922731becdf1ae",
+    "shippedText": "1d4d0ffea4c3c72bdc1551fcef531136b4144b7ab2737bf7c9922731becdf1ae",
+    "sameCode": true,
+    "sameWasm": true,
+    "libraries": {
+      "desktop": [
+        "frame_core",
+        "frame_d3d12ma",
+        "frame_editor",
+        "frame_geometry",
+        "frame_gpu",
+        "frame_io",
+        "frame_render",
+        "frame_scene",
+        "frame_ui",
+        "frame_yoga"
+      ],
+      "wasm": [
+        "frame_core",
+        "frame_geometry",
+        "frame_io",
+        "frame_scene"
+      ]
+    },
+    "frameExports": 237,
+    "commonQualifiedNames": 147,
+    "editorNames": {
+      "desktop": 176,
+      "wasm": 6
+    }
+  },
+  "ungroup": {
+    "web": {
+      "accepted": true,
+      "children": 2,
+      "x": 42.25,
+      "undo": true,
+      "redo": true,
+      "rejection": true,
+      "empty": true,
+      "nested": true,
+      "implicit": true,
+      "repeatedUndo": 3
+    },
+    "native": {
+      "accepted": true,
+      "children": 2,
+      "x": 42.25,
+      "undo": true,
+      "redo": true,
+      "rejection": true,
+      "empty": true,
+      "nested": true,
+      "implicit": true,
+      "repeatedUndo": 3
+    }
+  },
+  "shaders": 274,
+  "pluginRows": {
+    "atomic": 521
+  },
+  "pluginReportSHA256": "d46817d692d3aecd14afeb2ccf011a5c87701bf7908e7edf018f8fbd7af7b76c",
+  "routes": 46287,
+  "byWork": {
+    "U6": 2872,
+    "U0–U2": 27,
+    "U10": 2477,
+    "U9": 2906,
+    "U4": 11502,
+    "U5": 3193,
+    "U8": 8795,
+    "U7": 4476,
+    "U2–U3": 147,
+    "U3": 8764,
+    "U2.2": 26,
+    "U2.3": 7,
+    "U2.1": 10,
+    "U2": 1085
+  },
+  "dispositions": {
+    "pending": 46151,
+    "shared": 51,
+    "adapter": 85
+  },
+  "artifacts": {
+    "index.html": {
+      "bytes": 4157606,
+      "sha256": "2aeb94472854882ec22d608c0dc50b4c76ebaf5d1eb7acd6c00b003cb8fab8f9"
+    },
+    "frame-sw.js": {
+      "bytes": 6106,
+      "sha256": "9437ade5bd0c8e67ad22d6b593967a801010c81f991a65a2d27621d1b3c663b9"
+    },
+    "Frame.html": {
+      "bytes": 8898433,
+      "sha256": "e0f097957160ea1b33839ed2e9c1313bac728a6f38812f93c9fad4355e85fc32"
+    },
+    "wasm/frame-core.wasm": {
+      "bytes": 5440566,
+      "sha256": "91f02c9a1384c2b7eca8948f518a5fc40d538c6acb3557529ae1c761a7e50c61"
+    },
+    "Frame.exe": {
+      "bytes": 24096712,
+      "sha256": "e3e66312343ee0737ac06abfbbcc13a323bbc28db7ee0bdfda1626b672d9ce71"
+    }
+  },
+  "reportSHA256": "d86b02bb947249ecf6d1ce4bcbefb44f6548b4502ef28ce7a38c4810be093e23",
+  "problems": [],
+  "previous": "713c9abd52cae05f770cb5027ed733d2280f7ebf",
+  "indexSHA256": "2aeb94472854882ec22d608c0dc50b4c76ebaf5d1eb7acd6c00b003cb8fab8f9",
+  "version": "2026 25 dec 20:45",
+  "scope": "U3m. Closes all post-U3l Role C Waves 56-62 & PWA Wave 21 findings (C-135..C-147, C-62, plus Hypotheses #1-#3), fixes CSG conforming edge splits & feature classification, removes 2 new unused lambda-capture warnings, and consolidates mesh-slot ownership & history lease checks into O(1) SceneStore indexes: coalesceUndoEntriesSince sums absorbedBytes before moving e.ops fixing historyBytes_ budget leak (C-143); transform.apply/set/setLiveBatch preflight post-inverse SceneFrame::finite() and descendant world finiteness (C-135); convertMeshEntityToSplinePatchInPlace / bakeQuadPatchTagToSplinePatchWithUndo clear/restore MorphTag (C-136); ExePackState::resolveDiskFile, collectObjCompanions, collectGltfCompanions, and FileInstance companion/texture/nested-instance paths enforce resolveSafeRelativePath & containment root (C-138, C-137, S6.2); scene.open({base64}) isolates non-HASH imports in a unique RAII temp subdir (C-144); boolean_csg.cpp replaces destructive edge snapping with symmetric CSR EdgeFaces + edgeSplitsA/B and cross-product barycentrics with exact edge provenance, fixing all 8/8 Unite(Cube, Sphere) - Cylinder combos (C-142); explicit generator parent/ancestor exclusion (C-141) and dirty CAD evaluation before scene.convert bake (C-142); Clipboard fixed-point root AuthorData closure + 32-hex GUID remapping (C-147) and buildSubsetSceneForIds AuthorData closure (C-145); sliceMeshWithPlane preserves incident (srcFace, mSlot) on cap triangles (C-62); setPlantParams species switch Undo restores materialTags_/plantMatBindings_ and applyStockCarColorPreset COW-clones shared paint/seams materials with HistoryMaterialOp (Hypotheses #1-#2, unused lambda captures removed in 7cdb395); animation.sampleTransforms emits canonical 32-hex GUID string id (C-146); PWA FrameSceneControl idempotent syncSlotNav and makeDefaultConfig reset (C-139, C-140); SceneStore::isMeshSlotShared & isMeshSlotReferencedAnywhere use exact incremental liveMeshRefCounts_ and copy-safe historyMeshRefs_ (deleting 8 duplicated O(N)+O(H) inline scans across scene_evaluation, scene_hierarchy, scene_properties, frame_ai_internal).",
+  "commitsSinceU3l": [
+    "9b19c303ba8023a01c57b5b4cbdd8e280eb8920d",
+    "c655edd7f162918de7deaae75670e22ba386f81c",
+    "967f4b5400b9a7e2964d5c1a7a24c9a9ffa62010",
+    "dba8a89e0903c2f336f8076c4335461e2f8286bd",
+    "2b181aa3f6fc16d415deee1ff56a13c22dae2ff2",
+    "7cdb39536fe6ff9f7e6937ca630575044f972b79",
+    "cf62b4503da8538b02dbfd8d60e4965bea47c0a3"
+  ],
+  "tests": {
+    "cpuSuites": 44,
+    "cpuAssertions": 509111,
+    "cpuFailures": 0,
+    "nativeShared": 2821,
+    "commandContract": {
+      "coreSourceId": "c95c719c22619489bb435f3f90efd852140c12c9ba1ef7f80eca9f99904b46ea",
+      "exe": "e3e66312343ee0737ac06abfbbcc13a323bbc28db7ee0bdfda1626b672d9ce71",
+      "adapter": [
+        "nvidia",
+        false,
+        1
+      ],
+      "dx12": "[DX12] Adapter: NVIDIA GeForce RTX 2080 Ti (10.8 GB VRAM) | SM 6.9 | MeshShaders=1 | EnhancedBarriers=1 | DXR1.1=1 | Tearing=1",
+      "constraints": {
+        "rejected": 14,
+        "changed": 8,
+        "unchanged": 1,
+        "rollback": 2
+      },
+      "targetStates": 20,
+      "targetReplyStates": 12,
+      "dependencyStates": 33,
+      "deletionStates": 42,
+      "horizonStates": 25,
+      "originStates": 35,
+      "projectionStates": 40,
+      "solidStates": 27,
+      "propertyStates": 12,
+      "kindConflicts": 8,
+      "transientStates": 5,
+      "missingPositions": {
+        "blocked": 16,
+        "repaired": 8
+      },
+      "livePositions": {
+        "states": 8,
+        "charges": [
+          860,
+          860
+        ]
+      },
+      "retirement": [
+        {
+          "steps": 500,
+          "journal": "position",
+          "start": [
+            2,
+            0,
+            "Atomic Batch",
+            true,
+            42.25
+          ],
+          "full": [
+            500,
+            0,
+            "Position",
+            true,
+            500
+          ],
+          "recent": [
+            0,
+            500,
+            "",
+            true,
+            42.25
+          ],
+          "changed": false,
+          "last": [
+            0,
+            500,
+            "",
+            true,
+            42.25
+          ],
+          "replayed": [
+            500,
+            0,
+            "Position",
+            true,
+            500
+          ]
+        },
+        {
+          "steps": 500,
+          "journal": "parent",
+          "start": [
+            2,
+            0,
+            "Atomic Batch",
+            true,
+            42.25
+          ],
+          "full": [
+            500,
+            0,
+            "UI",
+            true,
+            42.25
+          ],
+          "recent": [
+            0,
+            500,
+            "",
+            true,
+            42.25
+          ],
+          "changed": false,
+          "last": [
+            0,
+            500,
+            "",
+            true,
+            42.25
+          ],
+          "replayed": [
+            500,
+            0,
+            "UI",
+            true,
+            42.25
+          ]
+        }
+      ],
+      "ambiguous": {
+        "blocked": 8,
+        "repaired": 4
+      },
+      "descriptors": [
+        "scene.ungroup",
+        "scene.group",
+        "scene.select",
+        "scene.inspect",
+        "edit.history",
+        "api.batch"
+      ],
+      "documentStates": 31,
+      "parentStates": 12,
+      "parentBytes": {
+        "pwa": [
+          [
+            405,
+            405,
+            405
+          ],
+          [
+            405,
+            405,
+            405
+          ]
+        ],
+        "native": [
+          [
+            4000,
+            4000,
+            4000
+          ],
+          [
+            4000,
+            4000,
+            4000
+          ]
+        ]
+      },
+      "staleParents": 12,
+      "staleSelections": 8,
+      "staleGroups": 28,
+      "lifetimeStates": 6,
+      "groupBytes": {
+        "pwa": [
+          {
+            "extra": 0,
+            "operation": "create",
+            "bytes": [
+              214,
+              424,
+              214
+            ],
+            "handleBytes": 4
+          },
+          {
+            "extra": 0,
+            "operation": "group",
+            "bytes": [
+              738,
+              948,
+              738
+            ],
+            "handleBytes": 4
+          },
+          {
+            "extra": 0,
+            "operation": "ungroup",
+            "bytes": [
+              1014,
+              820,
+              1014
+            ],
+            "handleBytes": 4
+          },
+          {
+            "extra": 32,
+            "operation": "create",
+            "bytes": [
+              214,
+              424,
+              214
+            ],
+            "handleBytes": 4
+          },
+          {
+            "extra": 32,
+            "operation": "group",
+            "bytes": [
+              738,
+              948,
+              738
+            ],
+            "handleBytes": 4
+          },
+          {
+            "extra": 32,
+            "operation": "ungroup",
+            "bytes": [
+              1014,
+              820,
+              1014
+            ],
+            "handleBytes": 4
+          }
+        ],
+        "native": [
+          {
+            "extra": 0,
+            "operation": "create",
+            "bytes": [
+              8152,
+              8184,
+              8152
+            ],
+            "handleBytes": 0
+          },
+          {
+            "extra": 0,
+            "operation": "group",
+            "bytes": [
+              15976,
+              16008,
+              15976
+            ],
+            "handleBytes": 0
+          },
+          {
+            "extra": 0,
+            "operation": "ungroup",
+            "bytes": [
+              16136,
+              16200,
+              16136
+            ],
+            "handleBytes": 0
+          },
+          {
+            "extra": 32,
+            "operation": "create",
+            "bytes": [
+              8152,
+              8184,
+              8152
+            ],
+            "handleBytes": 0
+          },
+          {
+            "extra": 32,
+            "operation": "group",
+            "bytes": [
+              15976,
+              16008,
+              15976
+            ],
+            "handleBytes": 0
+          },
+          {
+            "extra": 32,
+            "operation": "ungroup",
+            "bytes": [
+              16136,
+              16200,
+              16136
+            ],
+            "handleBytes": 0
+          }
+        ]
+      },
+      "creationScope": 4,
+      "branchScope": 16,
+      "anchorStates": 18,
+      "nestedStates": 6,
+      "atomicParents": 6,
+      "positionStates": 19,
+      "selectionStates": 14,
+      "inspectionStates": 12,
+      "groupReplyStates": 16,
+      "replayStates": 55,
+      "replyStates": 21,
+      "precisionStates": 31,
+      "positionRedoStates": 227,
+      "scopeStates": 9,
+      "fifo": [
+        [
+          [
+            "A"
+          ],
+          "A"
+        ],
+        [
+          [
+            "B",
+            "A"
+          ],
+          "B"
+        ]
+      ],
+      "browserMenu": true,
+      "gesture": true,
+      "browser": {
+        "bad": [
+          "Choose Group objects",
+          "arguments.ids[0] must be string",
+          "arguments.ids must be array",
+          "arguments.ids[0] is too long",
+          "Unknown arguments.id"
+        ],
+        "preflight": 24,
+        "ordered": true,
+        "retry": true,
+        "fifo": true,
+        "atomic": true
+      },
+      "native": {
+        "bad": [
+          "Choose Group objects",
+          "arguments.ids[0] must be string",
+          "arguments.ids must be array",
+          "arguments.ids[0] is too long",
+          "Unknown arguments.id"
+        ],
+        "preflight": 24,
+        "ordered": true,
+        "retry": true,
+        "fifo": true,
+        "atomic": true
+      }
+    },
+    "syntax": 16,
+    "wasmMatrix": 226,
+    "wasmAccel": 33,
+    "webSync": "PASS",
+    "proW3cContracts": 106,
+    "performanceCpu": 344,
+    "inventoryTests": 12,
+    "hashBrowser": {
+      "pass": true,
+      "suite": "hash-browser",
+      "dpr": 1,
+      "plugins": [
+        "atomic"
+      ],
+      "indexSHA256": "2aeb94472854882ec22d608c0dc50b4c76ebaf5d1eb7acd6c00b003cb8fab8f9",
+      "pluginRuntimeLoads": [],
+      "stages": [
+        {
+          "id": "wasmPwaBrowser",
+          "pass": true,
+          "checks": 7,
+          "ms": 5618.159600000001
+        }
+      ],
+      "checks": [
+        {
+          "name": "wasmPwaBrowser#1",
+          "pass": true
+        },
+        {
+          "name": "wasmPwaBrowser#2",
+          "pass": true
+        },
+        {
+          "name": "wasmPwaBrowser#3",
+          "pass": true
+        },
+        {
+          "name": "wasmPwaBrowser#4",
+          "pass": true
+        },
+        {
+          "name": "wasmPwaBrowser#5",
+          "pass": true
+        },
+        {
+          "name": "wasmPwaBrowser#6",
+          "pass": true
+        },
+        {
+          "name": "wasmPwaBrowser#7",
+          "pass": true
+        }
+      ],
+      "errors": [],
+      "consoleErrors": [],
+      "elapsedMs": 5835.1375,
+      "reportedChecks": 7
+    },
+    "hashCpu": 174,
+    "hashCpuStages": [
+      {
+        "id": "hashNativeState",
+        "pass": true,
+        "checks": 14,
+        "ms": 25.357499999999987
+      },
+      {
+        "id": "hashBulkReader",
+        "pass": true,
+        "checks": 6,
+        "ms": 272.66089999999997
+      },
+      {
+        "id": "hashBinaryContract",
+        "pass": true,
+        "checks": 1,
+        "ms": 553.0686000000001
+      },
+      {
+        "id": "hashSaveStreaming",
+        "pass": true,
+        "checks": 15,
+        "ms": 772.9182999999999
+      },
+      {
+        "id": "hashParentMembership",
+        "pass": true,
+        "checks": 11,
+        "ms": 290.41639999999984
+      },
+      {
+        "id": "hashBestEffort",
+        "pass": true,
+        "checks": 104,
+        "ms": 628.2360999999999
+      },
+      {
+        "id": "hashDocsLifecycle",
+        "pass": true,
+        "checks": 21,
+        "ms": 100.1215000000002
+      },
+      {
+        "id": "hashPhysicalRecordCount",
+        "pass": true,
+        "checks": 1,
+        "ms": 8.086700000000292
+      },
+      {
+        "id": "exportStreamingSha256",
+        "pass": true,
+        "checks": 1,
+        "ms": 483.64649999999983
+      }
+    ],
+    "independentAudits": {
+      "roleC_batch2_verifiedOn_2b181aa": "c34 (4/4), c51 (6/6), c60 (7/7), c61 (6/6), c63 (6/6), c65 (6/6), c70 (3/3), c71 (4/4)",
+      "roleC_batch1_verifiedOn_dba8a89": "c17 (7/7), c28 (8/8), c62 (5/5), c64 (6/6), c66 (5/5), c69 (4/4), c67 (C67-01/02/04 PASS; C67-03 behavioral flags init=5 disUR=1 delU=1 hashRT=1 conv=1 convU=1 convR=1 all 1, test-side line 430 asserts source/generator alive after redo of scene.convert)",
+      "roleC_pwaWave21_verifiedOn_dba8a89": "pwa_state_audit_wave21 (4/4 PASS, closing C-139/C-140)"
+    }
+  },
+  "meshOwnershipBenchmark": {
+    "baseline": "dba8a89",
+    "candidate": "2b181aa",
+    "harness": "bench_mesh_sharing.cpp (isolated, no concurrent builds)",
+    "owners50k_history45k": {
+      "isMeshSlotReferencedInHistory_us": {
+        "beforeMed": 481.2,
+        "beforeP95": 1757.0,
+        "afterMed": 0.0,
+        "afterP95": 0.1
+      },
+      "assignMaskedMaterialWithUndo_us": {
+        "beforeMed": 770.7,
+        "beforeP95": 2373.9,
+        "afterMed": 4.3,
+        "afterP95": 22.0,
+        "speedupMed": 179.2,
+        "speedupP95": 107.9
+      },
+      "sceneUpdateCreaseAngle_us": {
+        "beforeMed": 1456.0,
+        "beforeP95": 2918.2,
+        "afterMed": 543.7,
+        "afterP95": 682.2,
+        "speedupMed": 2.7,
+        "speedupP95": 4.3
+      },
+      "evaluateCadGenerators1_us": {
+        "beforeMed": 1166.0,
+        "beforeP95": 1848.2,
+        "afterMed": 479.1,
+        "afterP95": 537.6,
+        "speedupMed": 2.4,
+        "speedupP95": 3.4
+      },
+      "evaluateCadGenerators20_us": {
+        "beforeMed": 11189.0,
+        "beforeP95": 17503.8,
+        "afterMed": 3606.8,
+        "afterP95": 4164.9,
+        "speedupMed": 3.1,
+        "speedupP95": 4.2
+      }
+    },
+    "sharedCow20k_history45k": {
+      "sharedCad1_us": {
+        "beforeMed": 598.3,
+        "beforeP95": 838.0,
+        "afterMed": 282.1,
+        "afterP95": 588.4,
+        "speedupMed": 2.1
+      },
+      "undo_us": {
+        "beforeMed": 0.6,
+        "afterMed": 0.5,
+        "afterP95": 4.7
+      },
+      "redo_us": {
+        "beforeMed": 0.6,
+        "afterMed": 0.6,
+        "afterP95": 0.7
+      },
+      "rollback_us": {
+        "beforeMed": 1.0,
+        "afterMed": 0.8,
+        "afterP95": 7.5
+      }
+    },
+    "peakRssMB": {
+      "owners1k_45k": {
+        "before": 175.5,
+        "after": 175.5,
+        "delta": 0.0
+      },
+      "owners10k_45k": {
+        "before": 180.5,
+        "after": 180.9,
+        "delta": 0.4
+      },
+      "owners50k_45k": {
+        "before": 199.5,
+        "after": 202.7,
+        "delta": 3.2
+      }
+    }
+  },
+  "skipped": [
+    "Full browser suite",
+    "DPR 2",
+    "Other plugins",
+    "Physical Windows input",
+    "Interactive WebView2",
+    "Broad manual acceptance"
+  ],
+  "sizes": {
+    "713c9ab": {
+      "index.html": {
+        "bytes": 4157131,
+        "gzip9": 1077731,
+        "sha256": "8315c2d130a20970031f66d940f78dee1b75d63bde5d3b6d6029dcfae9a3217e"
+      },
+      "frame-sw.js": {
+        "bytes": 6106,
+        "gzip9": 2275,
+        "sha256": "b97817e301751a8b7fc97209e735847168dfb01c3bd500b4fdc0a12bbe819118"
+      },
+      "wasm/frame-core.wasm": {
+        "bytes": 5434866,
+        "gzip9": 1908460,
+        "sha256": "996991f4c1ffa442f446cff39f3f24d9638c1cbc73511a33a0ec2bd5612d9135",
+        "br11": 1356296,
+        "exports": 237
+      },
+      "Frame.exe": {
+        "bytes": 24007440,
+        "gzip9": 17026585,
+        "sha256": "f62c3a9cd07831b3d4673046c92e74e1560432489bcabaefa696014bae8c4a3b"
+      },
+      "Frame.html": {
+        "bytes": 8896649,
+        "gzip9": 6700547,
+        "sha256": "cf773e16c415a885f37b545f1ca3b70d31a283f1518d74e7de78ad7961bb1dd2"
+      }
+    },
+    "f0c7990": {
+      "index.html": {
+        "bytes": 4073244,
+        "gzip9": 1053278,
+        "sha256": "3f642cbc56dab5350154cbd78b4a00dcc480ce7191bd944ebe6051cf642d3bdc"
+      },
+      "frame-sw.js": {
+        "bytes": 6106,
+        "gzip9": 2274,
+        "sha256": "9af40a7917bcc003d442767f7aa48dbfd9e5767986bef4961c1f7a0fb6e0fb26"
+      },
+      "wasm/frame-core.wasm": {
+        "bytes": 5288039,
+        "gzip9": 1876765,
+        "sha256": "89340ebf53979356f4d59cc34a90c1de0110d03ec9d1f79a09a8716589024225",
+        "br11": 1332607,
+        "exports": 207
+      },
+      "Frame.exe": {
+        "bytes": 23310504,
+        "gzip9": 16672402,
+        "sha256": "afcd8a90462d53f9d00509bbcfbb94b74820eac17cf47a76bc3dfce320759aa9"
+      }
+    },
+    "candidate": {
+      "index.html": {
+        "bytes": 4157606,
+        "gzip9": 1077812,
+        "sha256": "2aeb94472854882ec22d608c0dc50b4c76ebaf5d1eb7acd6c00b003cb8fab8f9"
+      },
+      "frame-sw.js": {
+        "bytes": 6106,
+        "gzip9": 2275,
+        "sha256": "9437ade5bd0c8e67ad22d6b593967a801010c81f991a65a2d27621d1b3c663b9"
+      },
+      "wasm/frame-core.wasm": {
+        "bytes": 5440566,
+        "gzip9": 1909718,
+        "sha256": "91f02c9a1384c2b7eca8948f518a5fc40d538c6acb3557529ae1c761a7e50c61",
+        "br11": 1357966,
+        "exports": 237
+      },
+      "Frame.exe": {
+        "bytes": 24096712,
+        "gzip9": 17069532,
+        "sha256": "e3e66312343ee0737ac06abfbbcc13a323bbc28db7ee0bdfda1626b672d9ce71"
+      },
+      "Frame.html": {
+        "bytes": 8898433,
+        "gzip9": 6701800,
+        "sha256": "e0f097957160ea1b33839ed2e9c1313bac728a6f38812f93c9fad4355e85fc32"
+      }
+    },
+    "fromAccepted": {
+      "index.html": {
+        "bytes": 475,
+        "gzip9": 81
+      },
+      "frame-sw.js": {
+        "bytes": 0,
+        "gzip9": 0
+      },
+      "wasm/frame-core.wasm": {
+        "bytes": 5700,
+        "gzip9": 1258,
+        "br11": 1670,
+        "exports": 0
+      },
+      "Frame.exe": {
+        "bytes": 89272,
+        "gzip9": 42947
+      },
+      "Frame.html": {
+        "bytes": 1784,
+        "gzip9": 1253
+      }
+    },
+    "fromOriginal": {
+      "index.html": {
+        "bytes": 84362,
+        "gzip9": 24534
+      },
+      "frame-sw.js": {
+        "bytes": 0,
+        "gzip9": 1
+      },
+      "wasm/frame-core.wasm": {
+        "bytes": 152527,
+        "gzip9": 32953,
+        "br11": 25359,
+        "exports": 30
+      },
+      "Frame.exe": {
+        "bytes": 786208,
+        "gzip9": 397130
+      }
+    },
+    "nativeCode": {
+      "previous": {
+        ".text": 10807808,
+        ".rdata": 1304576,
+        ".data": 522240,
+        ".pdata": 278016,
+        ".fptable": 512,
+        ".rsrc": 5214720,
+        ".reloc": 15360,
+        "headersAndPadding": 1024,
+        "overlay": 5863184
+      },
+      "current": {
+        ".text": 10884608,
+        ".rdata": 1311232,
+        ".data": 523264,
+        ".pdata": 280576,
+        ".fptable": 512,
+        ".rsrc": 5214720,
+        ".reloc": 15872,
+        "headersAndPadding": 1024,
+        "overlay": 5864904
+      },
+      "delta": {
+        ".text": 76800,
+        ".rdata": 6656,
+        ".data": 1024,
+        ".pdata": 2560,
+        ".fptable": 0,
+        ".rsrc": 0,
+        ".reloc": 512,
+        "headersAndPadding": 0,
+        "overlay": 1720
+      }
+    }
+  },
+  "crossSave": {
+    "test": "tests/document-hash.mjs",
+    "after": {
+      "coreSourceId": "c95c719c22619489bb435f3f90efd852140c12c9ba1ef7f80eca9f99904b46ea",
+      "adapter": {
+        "vendor": "nvidia",
+        "description": "",
+        "fallback": false,
+        "dpr": 1
+      },
+      "dx12": "[DX12] Adapter: NVIDIA GeForce RTX 2080 Ti (10.8 GB VRAM) | SM 6.9 | MeshShaders=1 | EnhancedBarriers=1 | DXR1.1=1 | Tearing=1",
+      "interchange": [
+        {
+          "label": "PWA to EXE",
+          "transfer": {
+            "parts": 10,
+            "bytes": 1310
+          },
+          "owners": [
+            "Z",
+            "Group",
+            "B",
+            "A",
+            "P"
+          ],
+          "steps": [
+            {
+              "action": "select",
+              "order": [
+                "Z",
+                "Group",
+                "B",
+                "A",
+                "P"
+              ],
+              "selected": [
+                "Z",
+                "B"
+              ],
+              "primary": "B",
+              "depth": [
+                0,
+                0
+              ],
+              "x": 42.25
+            },
+            {
+              "action": "remove parent",
+              "order": [
+                "B",
+                "A",
+                "Z",
+                "Group"
+              ],
+              "selected": [
+                "Z",
+                "Group"
+              ],
+              "primary": "Z",
+              "depth": [
+                1,
+                0
+              ],
+              "x": 42.25
+            },
+            {
+              "action": "restore parent",
+              "order": [
+                "Z",
+                "Group",
+                "B",
+                "A",
+                "P"
+              ],
+              "selected": [
+                "Z",
+                "B"
+              ],
+              "primary": "B",
+              "depth": [
+                0,
+                1
+              ],
+              "x": 42.25
+            },
+            {
+              "action": "remove parent again",
+              "order": [
+                "B",
+                "A",
+                "Z",
+                "Group"
+              ],
+              "selected": [
+                "Z",
+                "Group"
+              ],
+              "primary": "Z",
+              "depth": [
+                1,
+                0
+              ],
+              "x": 42.25
+            },
+            {
+              "action": "remove wrapper",
+              "order": [
+                "Z",
+                "B",
+                "A"
+              ],
+              "selected": [
+                "B",
+                "A"
+              ],
+              "primary": "B",
+              "depth": [
+                2,
+                0
+              ],
+              "x": 42.25
+            },
+            {
+              "action": "restore wrapper",
+              "order": [
+                "B",
+                "A",
+                "Z",
+                "Group"
+              ],
+              "selected": [
+                "Z",
+                "Group"
+              ],
+              "primary": "Z",
+              "depth": [
+                1,
+                1
+              ],
+              "x": 42.25
+            },
+            {
+              "action": "remove wrapper again",
+              "order": [
+                "Z",
+                "B",
+                "A"
+              ],
+              "selected": [
+                "B",
+                "A"
+              ],
+              "primary": "B",
+              "depth": [
+                2,
+                0
+              ],
+              "x": 42.25
+            },
+            {
+              "action": "100 moves",
+              "order": [
+                "Z",
+                "B",
+                "A"
+              ],
+              "selected": [
+                "A"
+              ],
+              "primary": "A",
+              "depth": [
+                100,
+                0
+              ],
+              "x": 100
+            },
+            {
+              "action": "rollback",
+              "order": [
+                "Z",
+                "B",
+                "A"
+              ],
+              "selected": [
+                "A"
+              ],
+              "primary": "A",
+              "depth": [
+                100,
+                0
+              ],
+              "x": 100
+            },
+            {
+              "action": "commit",
+              "order": [
+                "Z",
+                "B",
+                "A"
+              ],
+              "selected": [
+                "A"
+              ],
+              "primary": "A",
+              "depth": [
+                101,
+                0
+              ],
+              "x": 202
+            },
+            {
+              "action": "undo atomic",
+              "order": [
+                "Z",
+                "B",
+                "A"
+              ],
+              "selected": [
+                "A"
+              ],
+              "primary": "A",
+              "depth": [
+                100,
+                1
+              ],
+              "x": 100
+            },
+            {
+              "action": "rollback with redo",
+              "order": [
+                "Z",
+                "B",
+                "A"
+              ],
+              "selected": [
+                "A"
+              ],
+              "primary": "A",
+              "depth": [
+                100,
+                1
+              ],
+              "x": 100
+            },
+            {
+              "action": "redo atomic",
+              "order": [
+                "Z",
+                "B",
+                "A"
+              ],
+              "selected": [
+                "A"
+              ],
+              "primary": "A",
+              "depth": [
+                101,
+                0
+              ],
+              "x": 202
+            }
+          ],
+          "payload": {
+            "parts": 7,
+            "bytes": 877,
+            "names": 7,
+            "compared": {
+              "before": 23,
+              "after": 23,
+              "common": 23,
+              "bytes": 877,
+              "required": 22,
+              "identical": true
+            }
+          },
+          "compared": {
+            "before": 22,
+            "after": 22,
+            "common": 22,
+            "bytes": 1310,
+            "required": 22,
+            "identical": true
+          },
+          "pivots": [
+            {
+              "stage": "create",
+              "x": 0,
+              "pivots": 0,
+              "identical": true
+            },
+            {
+              "stage": "move",
+              "x": 42.25,
+              "pivots": 3,
+              "identical": true
+            },
+            {
+              "stage": "undo",
+              "x": 0,
+              "pivots": 0,
+              "identical": true
+            },
+            {
+              "stage": "redo",
+              "x": 42.25,
+              "pivots": 3,
+              "identical": true
+            },
+            {
+              "stage": "return",
+              "x": 0,
+              "pivots": 3,
+              "identical": true
+            },
+            {
+              "stage": "group",
+              "x": 0,
+              "pivots": 3,
+              "identical": true
+            }
+          ],
+          "lifecycle": {
+            "variants": 4,
+            "eof": true,
+            "released": true
+          },
+          "cameras": [
+            {
+              "size": 12,
+              "expected": [
+                -0.7853981633974483,
+                0.5235987755982988,
+                0.4,
+                0,
+                -34.64101615137755,
+                -259.8076211353316,
+                0,
+                155.88457268119896,
+                441.18477472195775,
+                400.22586011784745,
+                -441.1847747219578,
+                987.2689603142601
+              ],
+              "saved": [
+                -0.7853981633974483,
+                0.5235987755982988,
+                0.4,
+                0,
+                -34.64101615137755,
+                -259.8076211353316,
+                0,
+                155.88457268119896,
+                441.18477472195775,
+                400.22586011784745,
+                -441.1847747219578,
+                987.2689603142601
+              ],
+              "reopened": [
+                -0.7853981633974483,
+                0.5235987755982988,
+                0.4,
+                0,
+                -34.64101615137755,
+                -259.8076211353316,
+                0,
+                155.88457268119896,
+                441.18477472195775,
+                400.22586011784745,
+                -441.1847747219578,
+                987.2689603142601
+              ],
+              "layout": [
+                -0.7853981633974483,
+                0.5235987755982988,
+                0.4,
+                0,
+                -34.64101615137755,
+                -259.8076211353316,
+                0,
+                155.88457268119896,
+                441.18477472195775,
+                400.22586011784745,
+                -441.1847747219578,
+                987.2689603142601,
+                -163.39152319254052,
+                163.39152319254035,
+                408.9401930721515,
+                -163.39152319254052,
+                -93.40862003928258,
+                408.9401930721515,
+                163.39152319254035,
+                -93.40862003928258,
+                408.9401930721515,
+                1,
+                0
+              ],
+              "expanded": [
+                -0.7853981633974483,
+                0.5235987755982988,
+                0.4,
+                0,
+                -34.64101615137755,
+                -259.8076211353316,
+                0,
+                155.88457268119896,
+                441.18477472195775,
+                400.22586011784745,
+                -441.1847747219578,
+                987.2689603142601,
+                -163.39152319254052,
+                163.39152319254035,
+                408.9401930721515,
+                -163.39152319254052,
+                -93.40862003928258,
+                408.9401930721515,
+                163.39152319254035,
+                -93.40862003928258,
+                408.9401930721515,
+                1,
+                0,
+                4,
+                2,
+                3,
+                3
+              ]
+            },
+            {
+              "size": 23,
+              "expected": [
+                -0.7853981633974483,
+                0.5235987755982988,
+                0.4,
+                0,
+                -34.64101615137755,
+                -259.8076211353316,
+                0,
+                155.88457268119896,
+                441.18477472195775,
+                400.22586011784745,
+                -441.1847747219578,
+                987.2689603142601,
+                2.5,
+                7.000000000000001,
+                300,
+                10,
+                -9,
+                450,
+                -7.000000000000001,
+                80,
+                900,
+                2,
+                0
+              ],
+              "saved": [
+                -0.7853981633974483,
+                0.5235987755982988,
+                0.4,
+                0,
+                -34.64101615137755,
+                -259.8076211353316,
+                0,
+                155.88457268119896,
+                441.18477472195775,
+                400.22586011784745,
+                -441.1847747219578,
+                987.2689603142601,
+                2.5,
+                7.000000000000001,
+                300,
+                10,
+                -9,
+                450,
+                -7.000000000000001,
+                80,
+                900,
+                2,
+                0
+              ],
+              "reopened": [
+                -0.7853981633974483,
+                0.5235987755982988,
+                0.4,
+                0,
+                -34.64101615137755,
+                -259.8076211353316,
+                0,
+                155.88457268119896,
+                441.18477472195775,
+                400.22586011784745,
+                -441.1847747219578,
+                987.2689603142601,
+                2.5,
+                7.000000000000001,
+                300,
+                10,
+                -9,
+                450,
+                -7.000000000000001,
+                80,
+                900,
+                2,
+                0
+              ],
+              "layout": [
+                -0.7853981633974483,
+                0.5235987755982988,
+                0.4,
+                0,
+                -34.64101615137755,
+                -259.8076211353316,
+                0,
+                155.88457268119896,
+                441.18477472195775,
+                400.22586011784745,
+                -441.1847747219578,
+                987.2689603142601,
+                2.5,
+                7.000000000000001,
+                300,
+                10,
+                -9,
+                450,
+                -7.000000000000001,
+                80,
+                900,
+                1,
+                0
+              ],
+              "expanded": [
+                -0.7853981633974483,
+                0.5235987755982988,
+                0.4,
+                0,
+                -34.64101615137755,
+                -259.8076211353316,
+                0,
+                155.88457268119896,
+                441.18477472195775,
+                400.22586011784745,
+                -441.1847747219578,
+                987.2689603142601,
+                2.5,
+                7.000000000000001,
+                300,
+                10,
+                -9,
+                450,
+                -7.000000000000001,
+                80,
+                900,
+                1,
+                0,
+                4,
+                2,
+                3,
+                3
+              ]
+            },
+            {
+              "size": 27,
+              "expected": [
+                -0.7853981633974483,
+                0.5235987755982988,
+                0.4,
+                0,
+                -34.64101615137755,
+                -259.8076211353316,
+                0,
+                155.88457268119896,
+                441.18477472195775,
+                400.22586011784745,
+                -441.1847747219578,
+                987.2689603142601,
+                2.5,
+                7.000000000000001,
+                300,
+                10,
+                -9,
+                450,
+                -7.000000000000001,
+                80,
+                900,
+                2,
+                0,
+                5,
+                1,
+                2,
+                0
+              ],
+              "saved": [
+                -0.7853981633974483,
+                0.5235987755982988,
+                0.4,
+                0,
+                -34.64101615137755,
+                -259.8076211353316,
+                0,
+                155.88457268119896,
+                441.18477472195775,
+                400.22586011784745,
+                -441.1847747219578,
+                987.2689603142601,
+                2.5,
+                7.000000000000001,
+                300,
+                10,
+                -9,
+                450,
+                -7.000000000000001,
+                80,
+                900,
+                2,
+                0,
+                5,
+                1,
+                2,
+                0
+              ],
+              "reopened": [
+                -0.7853981633974483,
+                0.5235987755982988,
+                0.4,
+                0,
+                -34.64101615137755,
+                -259.8076211353316,
+                0,
+                155.88457268119896,
+                441.18477472195775,
+                400.22586011784745,
+                -441.1847747219578,
+                987.2689603142601,
+                2.5,
+                7.000000000000001,
+                300,
+                10,
+                -9,
+                450,
+                -7.000000000000001,
+                80,
+                900,
+                2,
+                0,
+                5,
+                1,
+                2,
+                0
+              ],
+              "layout": [
+                -0.7853981633974483,
+                0.5235987755982988,
+                0.4,
+                0,
+                -34.64101615137755,
+                -259.8076211353316,
+                0,
+                155.88457268119896,
+                441.18477472195775,
+                400.22586011784745,
+                -441.1847747219578,
+                987.2689603142601,
+                2.5,
+                7.000000000000001,
+                300,
+                10,
+                -9,
+                450,
+                -7.000000000000001,
+                80,
+                900,
+                1,
+                0,
+                5,
+                1,
+                2,
+                0
+              ],
+              "expanded": [
+                -0.7853981633974483,
+                0.5235987755982988,
+                0.4,
+                0,
+                -34.64101615137755,
+                -259.8076211353316,
+                0,
+                155.88457268119896,
+                441.18477472195775,
+                400.22586011784745,
+                -441.1847747219578,
+                987.2689603142601,
+                2.5,
+                7.000000000000001,
+                300,
+                10,
+                -9,
+                450,
+                -7.000000000000001,
+                80,
+                900,
+                1,
+                0,
+                5,
+                2,
+                2,
+                0
+              ]
+            }
+          ],
+          "perspectives": [
+            {
+              "name": "new",
+              "expected": [
+                -0.7853981633974483,
+                0.5235987755982988,
+                0.4,
+                0,
+                -34.64101615137755,
+                -259.8076211353316,
+                0,
+                155.88457268119896,
+                441.18477472195775,
+                400.22586011784745,
+                -441.1847747219578,
+                987.2689603142601
+              ],
+              "live": [
+                -0.7853981633974483,
+                0.5235987755982988,
+                0.4,
+                0,
+                -34.64101615137755,
+                -259.8076211353316,
+                0,
+                155.88457268119896,
+                441.18477472195775,
+                400.22586011784745,
+                -441.1847747219578,
+                987.2689603142601
+              ],
+              "saved": [
+                -0.7853981633974483,
+                0.5235987755982988,
+                0.4,
+                0,
+                -34.64101615137755,
+                -259.8076211353316,
+                0,
+                155.88457268119896,
+                441.18477472195775,
+                400.22586011784745,
+                -441.1847747219578,
+                987.2689603142601
+              ],
+              "points": [
+                {
+                  "point": [
+                    294.21539015496705,
+                    280.22586011784745,
+                    -294.2153901549671
+                  ],
+                  "web": [
+                    -6.315935428978668e-17,
+                    0
+                  ],
+                  "desktop": [
+                    0,
+                    0
+                  ]
+                },
+                {
+                  "point": [
+                    -48.71317383467783,
+                    0.22586011784750326,
+                    48.71317383467783
+                  ],
+                  "web": [
+                    0,
+                    1.2631870857957337e-16
+                  ],
+                  "desktop": [
+                    1.321939973507163e-16,
+                    1.321939973507163e-16
+                  ]
+                },
+                {
+                  "point": [
+                    7.855368660245972,
+                    0.22586011784750326,
+                    105.28171632960164
+                  ],
+                  "web": [
+                    0.12071067811865469,
+                    1.2631870857957337e-16
+                  ],
+                  "desktop": [
+                    0.12071067811865492,
+                    1.321939973507163e-16
+                  ]
+                },
+                {
+                  "point": [
+                    -76.99744508213973,
+                    69.5078924206026,
+                    76.99744508213973
+                  ],
+                  "web": [
+                    -6.315935428978668e-17,
+                    -0.12071067811865469
+                  ],
+                  "desktop": [
+                    0,
+                    -0.1207106781186548
+                  ]
+                }
+              ]
+            },
+            {
+              "name": "loaded",
+              "expected": [
+                -0.7853981633974483,
+                0.5235987755982988,
+                0.4,
+                0,
+                -34.64101615137755,
+                -259.8076211353316,
+                0,
+                155.88457268119896,
+                441.18477472195775,
+                400.22586011784745,
+                -441.1847747219578,
+                987.2689603142601
+              ],
+              "live": [
+                -0.7853981633974483,
+                0.5235987755982988,
+                0.4,
+                0,
+                -34.64101615137755,
+                -259.8076211353316,
+                0,
+                155.88457268119896,
+                441.18477472195775,
+                400.22586011784745,
+                -441.1847747219578,
+                987.2689603142601
+              ],
+              "saved": [
+                -0.7853981633974483,
+                0.5235987755982988,
+                0.4,
+                0,
+                -34.64101615137755,
+                -259.8076211353316,
+                0,
+                155.88457268119896,
+                441.18477472195775,
+                400.22586011784745,
+                -441.1847747219578,
+                987.2689603142601
+              ],
+              "points": [
+                {
+                  "point": [
+                    294.21539015496705,
+                    280.22586011784745,
+                    -294.2153901549671
+                  ],
+                  "web": [
+                    -6.315935428978668e-17,
+                    0
+                  ],
+                  "desktop": [
+                    0,
+                    0
+                  ]
+                },
+                {
+                  "point": [
+                    -48.71317383467783,
+                    0.22586011784750326,
+                    48.71317383467783
+                  ],
+                  "web": [
+                    0,
+                    1.2631870857957337e-16
+                  ],
+                  "desktop": [
+                    1.321939973507163e-16,
+                    1.321939973507163e-16
+                  ]
+                },
+                {
+                  "point": [
+                    7.855368660245972,
+                    0.22586011784750326,
+                    105.28171632960164
+                  ],
+                  "web": [
+                    0.12071067811865469,
+                    1.2631870857957337e-16
+                  ],
+                  "desktop": [
+                    0.12071067811865492,
+                    1.321939973507163e-16
+                  ]
+                },
+                {
+                  "point": [
+                    -76.99744508213973,
+                    69.5078924206026,
+                    76.99744508213973
+                  ],
+                  "web": [
+                    -6.315935428978668e-17,
+                    -0.12071067811865469
+                  ],
+                  "desktop": [
+                    0,
+                    -0.1207106781186548
+                  ]
+                }
+              ]
+            },
+            {
+              "name": "pan",
+              "expected": [
+                -0.257,
+                0.67,
+                1.25,
+                28.25,
+                -13.5,
+                12.345,
+                3,
+                -1,
+                25,
+                531.25,
+                -273,
+                740
+              ],
+              "live": [
+                -0.257,
+                0.67,
+                1.25,
+                28.25,
+                -13.5,
+                12.345,
+                3,
+                -1,
+                25,
+                531.25,
+                -273,
+                740
+              ],
+              "saved": [
+                -0.257,
+                0.67,
+                1.25,
+                28.25,
+                -13.5,
+                12.345,
+                3,
+                -1,
+                25,
+                531.25,
+                -273,
+                740
+              ],
+              "points": [
+                {
+                  "point": [
+                    -22.815673010592583,
+                    382.2133631112257,
+                    -91.06115785949467
+                  ],
+                  "web": [
+                    0,
+                    -2.5263741715914673e-16
+                  ],
+                  "desktop": [
+                    1.321939973507163e-16,
+                    -1.9829099602607447e-16
+                  ]
+                },
+                {
+                  "point": [
+                    -134.38557670197528,
+                    34.46121037075221,
+                    333.46280713501767
+                  ],
+                  "web": [
+                    0,
+                    0
+                  ],
+                  "desktop": [
+                    1.321939973507163e-16,
+                    1.321939973507163e-16
+                  ]
+                },
+                {
+                  "point": [
+                    -57.013027111440266,
+                    34.46121037075221,
+                    353.79722549060875
+                  ],
+                  "web": [
+                    0.12071067811865469,
+                    0
+                  ],
+                  "desktop": [
+                    0.12071067811865506,
+                    1.321939973507163e-16
+                  ]
+                },
+                {
+                  "point": [
+                    -147.01296555533636,
+                    97.16694364122014,
+                    381.5100762120312
+                  ],
+                  "web": [
+                    -6.315935428978668e-17,
+                    -0.12071067811865475
+                  ],
+                  "desktop": [
+                    1.321939973507163e-16,
+                    -0.12071067811865473
+                  ]
+                }
+              ]
+            },
+            {
+              "name": "pole",
+              "expected": [
+                -0.257,
+                1.5707963267948966,
+                1.25,
+                28.25,
+                -13.5,
+                12.345,
+                3,
+                -1,
+                25,
+                531.25,
+                -273,
+                740
+              ],
+              "live": [
+                -0.257,
+                1.5707963267948966,
+                1.25,
+                28.25,
+                -13.5,
+                12.345,
+                3,
+                -1,
+                25,
+                531.25,
+                -273,
+                740
+              ],
+              "saved": [
+                -0.257,
+                1.5707963267948966,
+                1.25,
+                28.25,
+                -13.5,
+                12.345,
+                3,
+                -1,
+                25,
+                531.25,
+                -273,
+                740
+              ],
+              "points": [
+                {
+                  "point": [
+                    24.999999999999996,
+                    291.25,
+                    -273
+                  ],
+                  "web": [
+                    0,
+                    1.2631870857957337e-16
+                  ],
+                  "desktop": [
+                    0,
+                    1.321939973507163e-16
+                  ]
+                },
+                {
+                  "point": [
+                    24.999999999999986,
+                    -268.75,
+                    -272.99999999999994
+                  ],
+                  "web": [
+                    0,
+                    0
+                  ],
+                  "desktop": [
+                    0,
+                    0
+                  ]
+                },
+                {
+                  "point": [
+                    102.372549590535,
+                    -268.75,
+                    -252.66558164440886
+                  ],
+                  "web": [
+                    0.12071067811865469,
+                    0
+                  ],
+                  "desktop": [
+                    0.12071067811865466,
+                    0
+                  ]
+                },
+                {
+                  "point": [
+                    4.665581644408892,
+                    -268.75,
+                    -195.62745040946493
+                  ],
+                  "web": [
+                    0,
+                    -0.12071067811865475
+                  ],
+                  "desktop": [
+                    0,
+                    -0.1207106781186548
+                  ]
+                }
+              ]
+            },
+            {
+              "name": "flipped",
+              "expected": [
+                -0.257,
+                1.6,
+                1.25,
+                28.25,
+                -13.5,
+                12.345,
+                3,
+                -1,
+                25,
+                531.25,
+                -273,
+                740
+              ],
+              "live": [
+                -0.257,
+                1.6,
+                1.25,
+                28.25,
+                -13.5,
+                12.345,
+                3,
+                -1,
+                25,
+                531.25,
+                -273,
+                740
+              ],
+              "saved": [
+                -0.257,
+                1.6,
+                1.25,
+                28.25,
+                -13.5,
+                12.345,
+                3,
+                -1,
+                25,
+                531.25,
+                -273,
+                740
+              ],
+              "points": [
+                {
+                  "point": [
+                    26.781265906773456,
+                    291.3523352700388,
+                    -279.7777244618292
+                  ],
+                  "web": [
+                    0,
+                    1.2631870857957337e-16
+                  ],
+                  "desktop": [
+                    0,
+                    1.321939973507163e-16
+                  ]
+                },
+                {
+                  "point": [
+                    30.937553022578186,
+                    -268.4088824332041,
+                    -295.59241487276404
+                  ],
+                  "web": [
+                    0,
+                    0
+                  ],
+                  "desktop": [
+                    0,
+                    0
+                  ]
+                },
+                {
+                  "point": [
+                    108.3101026131132,
+                    -268.4088824332041,
+                    -275.25799651717296
+                  ],
+                  "web": [
+                    0.12071067811865482,
+                    0
+                  ],
+                  "desktop": [
+                    0.12071067811865466,
+                    1.321939973507163e-16
+                  ]
+                },
+                {
+                  "point": [
+                    10.611805201126678,
+                    -270.7448442173072,
+                    -218.25285670204542
+                  ],
+                  "web": [
+                    0,
+                    -0.12071067811865469
+                  ],
+                  "desktop": [
+                    0,
+                    -0.12071067811865473
+                  ]
+                }
+              ]
+            },
+            {
+              "name": "angles",
+              "expected": [
+                -0.13,
+                1.29,
+                1.25,
+                28.25,
+                -13.5,
+                12.345,
+                3,
+                -1,
+                25,
+                531.25,
+                -273,
+                740
+              ],
+              "live": [
+                -0.13,
+                1.29,
+                1.25,
+                28.25,
+                -13.5,
+                12.345,
+                3,
+                -1,
+                25,
+                531.25,
+                -273,
+                740
+              ],
+              "saved": [
+                -0.13,
+                1.29,
+                1.25,
+                28.25,
+                -13.5,
+                12.345,
+                3,
+                -1,
+                25,
+                531.25,
+                -273,
+                740
+              ],
+              "points": [
+                {
+                  "point": [
+                    16.378161510405658,
+                    300.64958459054253,
+                    -207.05220008184494
+                  ],
+                  "web": [
+                    0,
+                    0
+                  ],
+                  "desktop": [
+                    0,
+                    0
+                  ]
+                },
+                {
+                  "point": [
+                    -3.73946163198114,
+                    -237.41805136485812,
+                    -53.17400027281644
+                  ],
+                  "web": [
+                    0,
+                    -1.2631870857957337e-16
+                  ],
+                  "desktop": [
+                    0,
+                    -1.321939973507163e-16
+                  ]
+                },
+                {
+                  "point": [
+                    75.58548986520191,
+                    -237.41805136485812,
+                    -42.80326886324085
+                  ],
+                  "web": [
+                    0.12071067811865482,
+                    -1.2631870857957337e-16
+                  ],
+                  "desktop": [
+                    0.12071067811865466,
+                    -1.321939973507163e-16
+                  ]
+                },
+                {
+                  "point": [
+                    -13.704024011764634,
+                    -215.2483813603335,
+                    23.044194592123034
+                  ],
+                  "web": [
+                    0,
+                    -0.12071067811865495
+                  ],
+                  "desktop": [
+                    0,
+                    -0.12071067811865499
+                  ]
+                }
+              ]
+            }
+          ],
+          "flags": [
+            7,
+            4,
+            5,
+            6,
+            0,
+            1,
+            2,
+            3
+          ],
+          "libraries": [
+            {
+              "names": [],
+              "sizes": [
+                251,
+                251,
+                251
+              ]
+            },
+            {
+              "names": [
+                "Default"
+              ],
+              "sizes": [
+                406,
+                406,
+                406
+              ]
+            },
+            {
+              "names": [
+                "Lake"
+              ],
+              "sizes": [
+                405,
+                405,
+                405
+              ]
+            },
+            {
+              "names": [
+                "Lake",
+                "Default"
+              ],
+              "sizes": [
+                536,
+                536,
+                536
+              ]
+            },
+            {
+              "names": [
+                "Default",
+                "Default"
+              ],
+              "sizes": [
+                537,
+                537,
+                537
+              ]
+            }
+          ],
+          "units": [
+            {
+              "display": 1,
+              "rescale": 2,
+              "bytes": 281
+            },
+            {
+              "display": 2,
+              "rescale": 3,
+              "bytes": 281
+            },
+            {
+              "display": 1,
+              "rescale": 3,
+              "bytes": 281
+            },
+            {
+              "display": 2,
+              "rescale": 2,
+              "bytes": 253
+            }
+          ],
+          "targets": [
+            {
+              "name": "Goal",
+              "parented": true,
+              "linked": false,
+              "bytes": 715,
+              "record": 8
+            },
+            {
+              "name": "",
+              "parented": false,
+              "linked": false,
+              "bytes": 669,
+              "record": 8
+            },
+            {
+              "name": "Aim",
+              "parented": true,
+              "linked": true,
+              "bytes": 757,
+              "record": 51
+            },
+            {
+              "name": "Root",
+              "parented": false,
+              "linked": true,
+              "bytes": 716,
+              "record": 51
+            }
+          ]
+        },
+        {
+          "label": "EXE to PWA",
+          "transfer": {
+            "parts": 10,
+            "bytes": 1310
+          },
+          "owners": [
+            "Z",
+            "Group",
+            "B",
+            "A",
+            "P"
+          ],
+          "steps": [
+            {
+              "action": "select",
+              "order": [
+                "Z",
+                "Group",
+                "B",
+                "A",
+                "P"
+              ],
+              "selected": [
+                "Z",
+                "B"
+              ],
+              "primary": "B",
+              "depth": [
+                0,
+                0
+              ],
+              "x": 42.25
+            },
+            {
+              "action": "remove parent",
+              "order": [
+                "B",
+                "A",
+                "Z",
+                "Group"
+              ],
+              "selected": [
+                "Z",
+                "Group"
+              ],
+              "primary": "Z",
+              "depth": [
+                1,
+                0
+              ],
+              "x": 42.25
+            },
+            {
+              "action": "restore parent",
+              "order": [
+                "Z",
+                "Group",
+                "B",
+                "A",
+                "P"
+              ],
+              "selected": [
+                "Z",
+                "B"
+              ],
+              "primary": "B",
+              "depth": [
+                0,
+                1
+              ],
+              "x": 42.25
+            },
+            {
+              "action": "remove parent again",
+              "order": [
+                "B",
+                "A",
+                "Z",
+                "Group"
+              ],
+              "selected": [
+                "Z",
+                "Group"
+              ],
+              "primary": "Z",
+              "depth": [
+                1,
+                0
+              ],
+              "x": 42.25
+            },
+            {
+              "action": "remove wrapper",
+              "order": [
+                "Z",
+                "B",
+                "A"
+              ],
+              "selected": [
+                "B",
+                "A"
+              ],
+              "primary": "B",
+              "depth": [
+                2,
+                0
+              ],
+              "x": 42.25
+            },
+            {
+              "action": "restore wrapper",
+              "order": [
+                "B",
+                "A",
+                "Z",
+                "Group"
+              ],
+              "selected": [
+                "Z",
+                "Group"
+              ],
+              "primary": "Z",
+              "depth": [
+                1,
+                1
+              ],
+              "x": 42.25
+            },
+            {
+              "action": "remove wrapper again",
+              "order": [
+                "Z",
+                "B",
+                "A"
+              ],
+              "selected": [
+                "B",
+                "A"
+              ],
+              "primary": "B",
+              "depth": [
+                2,
+                0
+              ],
+              "x": 42.25
+            },
+            {
+              "action": "100 moves",
+              "order": [
+                "Z",
+                "B",
+                "A"
+              ],
+              "selected": [
+                "A"
+              ],
+              "primary": "A",
+              "depth": [
+                100,
+                0
+              ],
+              "x": 100
+            },
+            {
+              "action": "rollback",
+              "order": [
+                "Z",
+                "B",
+                "A"
+              ],
+              "selected": [
+                "A"
+              ],
+              "primary": "A",
+              "depth": [
+                100,
+                0
+              ],
+              "x": 100
+            },
+            {
+              "action": "commit",
+              "order": [
+                "Z",
+                "B",
+                "A"
+              ],
+              "selected": [
+                "A"
+              ],
+              "primary": "A",
+              "depth": [
+                101,
+                0
+              ],
+              "x": 202
+            },
+            {
+              "action": "undo atomic",
+              "order": [
+                "Z",
+                "B",
+                "A"
+              ],
+              "selected": [
+                "A"
+              ],
+              "primary": "A",
+              "depth": [
+                100,
+                1
+              ],
+              "x": 100
+            },
+            {
+              "action": "rollback with redo",
+              "order": [
+                "Z",
+                "B",
+                "A"
+              ],
+              "selected": [
+                "A"
+              ],
+              "primary": "A",
+              "depth": [
+                100,
+                1
+              ],
+              "x": 100
+            },
+            {
+              "action": "redo atomic",
+              "order": [
+                "Z",
+                "B",
+                "A"
+              ],
+              "selected": [
+                "A"
+              ],
+              "primary": "A",
+              "depth": [
+                101,
+                0
+              ],
+              "x": 202
+            }
+          ],
+          "payload": {
+            "parts": 7,
+            "bytes": 877,
+            "names": 7,
+            "compared": {
+              "before": 23,
+              "after": 23,
+              "common": 23,
+              "bytes": 877,
+              "required": 22,
+              "identical": true
+            }
+          },
+          "compared": {
+            "before": 22,
+            "after": 22,
+            "common": 22,
+            "bytes": 1310,
+            "required": 22,
+            "identical": true
+          },
+          "pivots": [
+            {
+              "stage": "create",
+              "x": 0,
+              "pivots": 0,
+              "identical": true
+            },
+            {
+              "stage": "move",
+              "x": 42.25,
+              "pivots": 3,
+              "identical": true
+            },
+            {
+              "stage": "undo",
+              "x": 0,
+              "pivots": 0,
+              "identical": true
+            },
+            {
+              "stage": "redo",
+              "x": 42.25,
+              "pivots": 3,
+              "identical": true
+            },
+            {
+              "stage": "return",
+              "x": 0,
+              "pivots": 3,
+              "identical": true
+            },
+            {
+              "stage": "group",
+              "x": 0,
+              "pivots": 3,
+              "identical": true
+            }
+          ],
+          "lifecycle": {
+            "variants": 4,
+            "eof": true,
+            "released": true
+          },
+          "targets": [
+            {
+              "name": "Goal",
+              "parented": true,
+              "linked": false,
+              "bytes": 715,
+              "record": 8
+            },
+            {
+              "name": "",
+              "parented": false,
+              "linked": false,
+              "bytes": 669,
+              "record": 8
+            },
+            {
+              "name": "Aim",
+              "parented": true,
+              "linked": true,
+              "bytes": 757,
+              "record": 51
+            },
+            {
+              "name": "Root",
+              "parented": false,
+              "linked": true,
+              "bytes": 716,
+              "record": 51
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "traces": {
+    "release": {
+      "role": "leader",
+      "second": "proxy",
+      "isolated": true,
+      "embeddedHub": "a4d7b69ef251a537eeb38ce50638de3ebb29e1eb84e9edd8e9f57c5cec2bbc38",
+      "coreSourceId": "c95c719c22619489bb435f3f90efd852140c12c9ba1ef7f80eca9f99904b46ea",
+      "input": {
+        "pwa": 32,
+        "native": 32
+      },
+      "parent": {
+        "pwa": 12,
+        "native": 12
+      },
+      "position": {
+        "pwa": 19,
+        "native": 19
+      },
+      "selection": {
+        "pwa": 12,
+        "native": 12
+      },
+      "inspection": {
+        "pwa": 10,
+        "native": 10
+      },
+      "replay": {
+        "pwa": 50,
+        "native": 50
+      },
+      "precision": {
+        "pwa": 31,
+        "native": 31
+      },
+      "pwa": 31,
+      "transientPosition": {
+        "pwa": 5,
+        "native": 5
+      },
+      "lifetime": {
+        "pwa": 6,
+        "native": 6
+      },
+      "nestedCreation": {
+        "pwa": 6,
+        "native": 6
+      },
+      "targetCreation": {
+        "pwa": 20,
+        "native": 20
+      },
+      "parentTransaction": {
+        "pwa": 6,
+        "native": 6
+      },
+      "groupReplies": {
+        "pwa": 16,
+        "native": 16
+      },
+      "multiDrop": {
+        "pwa": 17,
+        "native": 17
+      },
+      "branchDrop": {
+        "pwa": 24,
+        "native": 24
+      },
+      "branchHistory": {
+        "web": [
+          {
+            "extra": 0,
+            "zone": -1,
+            "charges": [
+              241,
+              241,
+              241,
+              241,
+              241
+            ]
+          },
+          {
+            "extra": 0,
+            "zone": 0,
+            "charges": [
+              498,
+              498,
+              498,
+              498,
+              498
+            ]
+          },
+          {
+            "extra": 32,
+            "zone": -1,
+            "charges": [
+              241,
+              241,
+              241,
+              241,
+              241
+            ]
+          },
+          {
+            "extra": 32,
+            "zone": 0,
+            "charges": [
+              498,
+              498,
+              498,
+              498,
+              498
+            ]
+          }
+        ],
+        "desktop": [
+          {
+            "extra": 0,
+            "zone": -1,
+            "charges": [
+              8072,
+              8072,
+              8072,
+              8072,
+              8072
+            ]
+          },
+          {
+            "extra": 0,
+            "zone": 0,
+            "charges": [
+              8072,
+              8072,
+              8072,
+              8072,
+              8072
+            ]
+          },
+          {
+            "extra": 32,
+            "zone": -1,
+            "charges": [
+              8072,
+              8072,
+              8072,
+              8072,
+              8072
+            ]
+          },
+          {
+            "extra": 32,
+            "zone": 0,
+            "charges": [
+              8072,
+              8072,
+              8072,
+              8072,
+              8072
+            ]
+          }
+        ]
+      },
+      "positionRedo": {
+        "pwa": 227,
+        "native": 227
+      },
+      "replies": {
+        "pwa": 20,
+        "native": 20
+      },
+      "scope": {
+        "pwa": 9,
+        "native": 9
+      },
+      "numericRedo": {
+        "pwa": 20,
+        "native": 20
+      },
+      "numericPivots": {
+        "pwa": [
+          {
+            "label": "initial",
+            "x": 0,
+            "depth": [
+              0,
+              0
+            ],
+            "pivots": 0
+          },
+          {
+            "label": "Enter",
+            "x": 42.25,
+            "depth": [
+              1,
+              0
+            ],
+            "pivots": 2
+          },
+          {
+            "label": "Undo",
+            "x": 0,
+            "depth": [
+              0,
+              1
+            ],
+            "pivots": 0
+          },
+          {
+            "label": "Escape",
+            "x": 0,
+            "depth": [
+              0,
+              1
+            ],
+            "pivots": 0
+          },
+          {
+            "label": "Redo",
+            "x": 42.25,
+            "depth": [
+              1,
+              0
+            ],
+            "pivots": 2
+          }
+        ],
+        "native": [
+          {
+            "label": "initial",
+            "x": 0,
+            "depth": [
+              0,
+              0
+            ],
+            "pivots": 0
+          },
+          {
+            "label": "Enter",
+            "x": 42.25,
+            "depth": [
+              1,
+              0
+            ],
+            "pivots": 2
+          },
+          {
+            "label": "Undo",
+            "x": 0,
+            "depth": [
+              0,
+              1
+            ],
+            "pivots": 0
+          },
+          {
+            "label": "Escape",
+            "x": 0,
+            "depth": [
+              0,
+              1
+            ],
+            "pivots": 0
+          },
+          {
+            "label": "Redo",
+            "x": 42.25,
+            "depth": [
+              1,
+              0
+            ],
+            "pivots": 2
+          }
+        ]
+      },
+      "targetLinks": {
+        "pwa": {
+          "rejected": 14,
+          "changed": 8,
+          "unchanged": 1,
+          "rollback": 2
+        },
+        "native": {
+          "rejected": 14,
+          "changed": 8,
+          "unchanged": 1,
+          "rollback": 2
+        }
+      },
+      "targetReplies": {
+        "pwa": 12,
+        "native": 12
+      },
+      "targetDependencies": {
+        "pwa": 33,
+        "native": 33
+      },
+      "targetDeletion": {
+        "pwa": 42,
+        "native": 42
+      },
+      "targetOrigin": {
+        "pwa": 35,
+        "native": 35
+      },
+      "pointProjection": {
+        "pwa": 40,
+        "native": 40
+      },
+      "cameraHorizon": {
+        "pwa": 25,
+        "native": 25
+      },
+      "native": 31,
+      "nativeFold": {
+        "saved": 7,
+        "reopened": "Neighbor",
+        "expanded": "Leaf",
+        "afterExpand": 3
+      }
+    },
+    "probes": {
+      "role": "leader",
+      "second": "proxy",
+      "isolated": true,
+      "embeddedHub": "8bfa67890606cab2c7eea12af7dc78459769a1e9c7af637bf8fb7ebad969f064",
+      "coreSourceId": "c95c719c22619489bb435f3f90efd852140c12c9ba1ef7f80eca9f99904b46ea",
+      "input": {
+        "pwa": 32,
+        "native": 32
+      },
+      "parent": {
+        "pwa": 12,
+        "native": 12
+      },
+      "position": {
+        "pwa": 19,
+        "native": 19
+      },
+      "selection": {
+        "pwa": 12,
+        "native": 12
+      },
+      "inspection": {
+        "pwa": 10,
+        "native": 10
+      },
+      "replay": {
+        "pwa": 50,
+        "native": 50
+      },
+      "precision": {
+        "pwa": 31,
+        "native": 31
+      },
+      "pwa": 31,
+      "transientPosition": {
+        "pwa": 5,
+        "native": 5
+      },
+      "transientWrites": {
+        "pwa": {
+          "changes": 1,
+          "forward": 3,
+          "inverse": 2,
+          "direct": 0,
+          "batch": 1,
+          "batchWrites": 1,
+          "historyWrites": 4,
+          "unowned": 0
+        },
+        "native": {
+          "changes": 1,
+          "forward": 3,
+          "inverse": 2,
+          "direct": 0,
+          "batch": 1,
+          "batchWrites": 1,
+          "historyWrites": 4,
+          "unowned": 0
+        }
+      },
+      "replayOrder": {
+        "pwa": {
+          "transient": [
+            2,
+            2,
+            0,
+            0
+          ],
+          "nested": [
+            2,
+            2,
+            1,
+            0
+          ],
+          "api": [
+            15,
+            15,
+            0,
+            0
+          ],
+          "keyboard": [
+            7,
+            5,
+            0,
+            0
+          ]
+        },
+        "native": {
+          "transient": [
+            2,
+            2,
+            0,
+            0
+          ],
+          "nested": [
+            2,
+            2,
+            5,
+            0
+          ],
+          "api": [
+            15,
+            15,
+            0,
+            0
+          ],
+          "keyboard": [
+            7,
+            5,
+            0,
+            0
+          ]
+        }
+      },
+      "lifetime": {
+        "pwa": 6,
+        "native": 6
+      },
+      "groupRows": {
+        "pwa": {
+          "lifetime": {
+            "insert": 18,
+            "remove": 14,
+            "unowned": 0
+          },
+          "nested": {
+            "insert": 13,
+            "remove": 9,
+            "unowned": 0
+          },
+          "creation": {
+            "insert": 20,
+            "remove": 0,
+            "unowned": 0
+          },
+          "atomic": {
+            "insert": 6,
+            "remove": 4,
+            "unowned": 0
+          },
+          "replies": {
+            "insert": 7,
+            "remove": 2,
+            "unowned": 0
+          },
+          "replay": {
+            "insert": 26,
+            "remove": 10,
+            "unowned": 0
+          }
+        },
+        "native": {
+          "lifetime": {
+            "insert": 18,
+            "remove": 14,
+            "unowned": 0
+          },
+          "nested": {
+            "insert": 13,
+            "remove": 9,
+            "unowned": 0
+          },
+          "creation": {
+            "insert": 20,
+            "remove": 0,
+            "unowned": 0
+          },
+          "atomic": {
+            "insert": 6,
+            "remove": 4,
+            "unowned": 0
+          },
+          "replies": {
+            "insert": 7,
+            "remove": 2,
+            "unowned": 0
+          },
+          "replay": {
+            "insert": 26,
+            "remove": 10,
+            "unowned": 0
+          }
+        }
+      },
+      "nestedCreation": {
+        "pwa": 6,
+        "native": 6
+      },
+      "selectionWrites": {
+        "pwa": {
+          "nested": {
+            "resolved": 15,
+            "published": 15,
+            "unowned": 0,
+            "drops": 0
+          },
+          "atomic": {
+            "resolved": 20,
+            "published": 20,
+            "unowned": 0,
+            "drops": 0
+          },
+          "replay": {
+            "resolved": 24,
+            "published": 24,
+            "unowned": 0,
+            "drops": 0
+          },
+          "input": {
+            "resolved": 10,
+            "published": 10,
+            "unowned": 0,
+            "drops": 1
+          },
+          "multiDrop": {
+            "resolved": 9,
+            "published": 9,
+            "unowned": 0,
+            "drops": 3
+          },
+          "branchDrop": {
+            "resolved": 16,
+            "published": 16,
+            "unowned": 0,
+            "drops": 4
+          }
+        },
+        "native": {
+          "nested": {
+            "resolved": 28,
+            "published": 15,
+            "unowned": 0,
+            "drops": 0
+          },
+          "atomic": {
+            "resolved": 37,
+            "published": 20,
+            "unowned": 0,
+            "drops": 0
+          },
+          "replay": {
+            "resolved": 48,
+            "published": 24,
+            "unowned": 0,
+            "drops": 0
+          },
+          "input": {
+            "resolved": 20,
+            "published": 10,
+            "unowned": 0,
+            "drops": 1
+          },
+          "multiDrop": {
+            "resolved": 18,
+            "published": 9,
+            "unowned": 0,
+            "drops": 3
+          },
+          "branchDrop": {
+            "resolved": 32,
+            "published": 16,
+            "unowned": 0,
+            "drops": 4
+          }
+        }
+      },
+      "targetCreation": {
+        "pwa": 20,
+        "native": 20
+      },
+      "creationPayload": {
+        "pwa": [
+          20,
+          0,
+          0,
+          0
+        ],
+        "native": [
+          20,
+          0,
+          0,
+          0
+        ]
+      },
+      "parentTransaction": {
+        "pwa": 6,
+        "native": 6
+      },
+      "parentWrites": {
+        "pwa": {
+          "atomic": {
+            "forward": 16,
+            "inverse": 12,
+            "unowned": 0
+          },
+          "assignment": {
+            "forward": 6,
+            "inverse": 3,
+            "unowned": 0
+          },
+          "replay": {
+            "forward": 17,
+            "inverse": 12,
+            "unowned": 0
+          },
+          "input": {
+            "forward": 14,
+            "inverse": 10,
+            "unowned": 0
+          },
+          "multiDrop": {
+            "forward": 4,
+            "inverse": 4,
+            "unowned": 0
+          },
+          "branchDrop": {
+            "forward": 6,
+            "inverse": 4,
+            "unowned": 0
+          }
+        },
+        "native": {
+          "atomic": {
+            "forward": 16,
+            "inverse": 12,
+            "unowned": 0
+          },
+          "assignment": {
+            "forward": 6,
+            "inverse": 3,
+            "unowned": 0
+          },
+          "replay": {
+            "forward": 17,
+            "inverse": 12,
+            "unowned": 0
+          },
+          "input": {
+            "forward": 14,
+            "inverse": 10,
+            "unowned": 0
+          },
+          "multiDrop": {
+            "forward": 4,
+            "inverse": 4,
+            "unowned": 0
+          },
+          "branchDrop": {
+            "forward": 6,
+            "inverse": 4,
+            "unowned": 0
+          }
+        }
+      },
+      "parentTrace": {
+        "pwa": {
+          "assignments": 3,
+          "selections": 2
+        },
+        "native": {
+          "assignments": 3,
+          "selections": 2
+        }
+      },
+      "positionTrace": {
+        "pwa": {
+          "steps": 8,
+          "changes": 6,
+          "forward": 12,
+          "inverse": 6,
+          "owned": 6
+        },
+        "native": {
+          "steps": 8,
+          "changes": 6,
+          "forward": 12,
+          "inverse": 6,
+          "owned": 6
+        }
+      },
+      "selectionTrace": {
+        "pwa": {
+          "selections": 8,
+          "steps": 8,
+          "unowned": 0
+        },
+        "native": {
+          "selections": 8,
+          "steps": 8,
+          "unowned": 0
+        }
+      },
+      "inspectionTrace": {
+        "pwa": {
+          "projections": 10,
+          "steps": 10,
+          "unowned": 0
+        },
+        "native": {
+          "projections": 10,
+          "steps": 10,
+          "unowned": 0
+        }
+      },
+      "groupReplies": {
+        "pwa": 16,
+        "native": 16
+      },
+      "groupReplyTrace": {
+        "pwa": {
+          "edits": 14,
+          "batch": 1,
+          "inspections": 16,
+          "steps": 16,
+          "unowned": 0
+        },
+        "native": {
+          "edits": 14,
+          "batch": 1,
+          "inspections": 16,
+          "steps": 16,
+          "unowned": 0
+        }
+      },
+      "historySteps": {
+        "pwa": {
+          "api": [
+            30,
+            15,
+            15,
+            0
+          ],
+          "keyboard": [
+            12,
+            7,
+            5,
+            0
+          ]
+        },
+        "native": {
+          "api": [
+            30,
+            15,
+            15,
+            0
+          ],
+          "keyboard": [
+            12,
+            7,
+            5,
+            0
+          ]
+        }
+      },
+      "groupOrder": {
+        "pwa": [
+          1,
+          18,
+          0
+        ],
+        "native": [
+          1,
+          18,
+          0
+        ]
+      },
+      "groupPayload": {
+        "pwa": [
+          17,
+          10,
+          9,
+          0
+        ],
+        "native": [
+          17,
+          10,
+          9,
+          0
+        ]
+      },
+      "placementTrace": {
+        "pwa": {
+          "api": [
+            3,
+            3,
+            0,
+            3,
+            3
+          ],
+          "input": [
+            2,
+            1,
+            0,
+            2,
+            1
+          ]
+        },
+        "native": {
+          "api": [
+            3,
+            3,
+            0,
+            3,
+            3
+          ],
+          "input": [
+            2,
+            1,
+            0,
+            2,
+            1
+          ]
+        }
+      },
+      "browserSelectionTrace": {
+        "pwa": {
+          "selections": 20,
+          "toggles": 7,
+          "steps": 20,
+          "unowned": 0
+        },
+        "native": {
+          "selections": 20,
+          "toggles": 7,
+          "steps": 20,
+          "unowned": 0
+        }
+      },
+      "gestures": {
+        "pwa": {
+          "unowned": 0,
+          "moves": 1,
+          "updates": 1,
+          "transforms": 1,
+          "parents": 1,
+          "positions": 1,
+          "forward": 2,
+          "inverse": 1
+        },
+        "native": {
+          "unowned": 0,
+          "moves": 1,
+          "updates": 1,
+          "transforms": 1,
+          "parents": 1,
+          "positions": 1,
+          "forward": 2,
+          "inverse": 1
+        }
+      },
+      "multiDrop": {
+        "pwa": 17,
+        "native": 17
+      },
+      "branchDrop": {
+        "pwa": 24,
+        "native": 24
+      },
+      "branchHistory": {
+        "web": [
+          {
+            "extra": 0,
+            "zone": -1,
+            "charges": [
+              241,
+              241,
+              241,
+              241,
+              241
+            ]
+          },
+          {
+            "extra": 0,
+            "zone": 0,
+            "charges": [
+              498,
+              498,
+              498,
+              498,
+              498
+            ]
+          },
+          {
+            "extra": 32,
+            "zone": -1,
+            "charges": [
+              241,
+              241,
+              241,
+              241,
+              241
+            ]
+          },
+          {
+            "extra": 32,
+            "zone": 0,
+            "charges": [
+              498,
+              498,
+              498,
+              498,
+              498
+            ]
+          }
+        ],
+        "desktop": [
+          {
+            "extra": 0,
+            "zone": -1,
+            "charges": [
+              8072,
+              8072,
+              8072,
+              8072,
+              8072
+            ]
+          },
+          {
+            "extra": 0,
+            "zone": 0,
+            "charges": [
+              8072,
+              8072,
+              8072,
+              8072,
+              8072
+            ]
+          },
+          {
+            "extra": 32,
+            "zone": -1,
+            "charges": [
+              8072,
+              8072,
+              8072,
+              8072,
+              8072
+            ]
+          },
+          {
+            "extra": 32,
+            "zone": 0,
+            "charges": [
+              8072,
+              8072,
+              8072,
+              8072,
+              8072
+            ]
+          }
+        ]
+      },
+      "rowOrder": {
+        "pwa": {
+          "capture": 4,
+          "replay": 16,
+          "unowned": 0
+        },
+        "native": {
+          "capture": 4,
+          "replay": 16,
+          "unowned": 0
+        }
+      },
+      "positionRedo": {
+        "pwa": 227,
+        "native": 227
+      },
+      "replies": {
+        "pwa": 20,
+        "native": 20
+      },
+      "scope": {
+        "pwa": 9,
+        "native": 9
+      },
+      "numericRedo": {
+        "pwa": 20,
+        "native": 20
+      },
+      "numericPivots": {
+        "pwa": [
+          {
+            "label": "initial",
+            "x": 0,
+            "depth": [
+              0,
+              0
+            ],
+            "pivots": 0
+          },
+          {
+            "label": "Enter",
+            "x": 42.25,
+            "depth": [
+              1,
+              0
+            ],
+            "pivots": 2
+          },
+          {
+            "label": "Undo",
+            "x": 0,
+            "depth": [
+              0,
+              1
+            ],
+            "pivots": 0
+          },
+          {
+            "label": "Escape",
+            "x": 0,
+            "depth": [
+              0,
+              1
+            ],
+            "pivots": 0
+          },
+          {
+            "label": "Redo",
+            "x": 42.25,
+            "depth": [
+              1,
+              0
+            ],
+            "pivots": 2
+          }
+        ],
+        "native": [
+          {
+            "label": "initial",
+            "x": 0,
+            "depth": [
+              0,
+              0
+            ],
+            "pivots": 0
+          },
+          {
+            "label": "Enter",
+            "x": 42.25,
+            "depth": [
+              1,
+              0
+            ],
+            "pivots": 2
+          },
+          {
+            "label": "Undo",
+            "x": 0,
+            "depth": [
+              0,
+              1
+            ],
+            "pivots": 0
+          },
+          {
+            "label": "Escape",
+            "x": 0,
+            "depth": [
+              0,
+              1
+            ],
+            "pivots": 0
+          },
+          {
+            "label": "Redo",
+            "x": 42.25,
+            "depth": [
+              1,
+              0
+            ],
+            "pivots": 2
+          }
+        ]
+      },
+      "targetLinks": {
+        "pwa": {
+          "rejected": 14,
+          "changed": 8,
+          "unchanged": 1,
+          "rollback": 2
+        },
+        "native": {
+          "rejected": 14,
+          "changed": 8,
+          "unchanged": 1,
+          "rollback": 2
+        }
+      },
+      "linkChecks": {
+        "pwa": {
+          "create": 3,
+          "update": 8,
+          "batch": 14,
+          "history": 0,
+          "unowned": 0
+        },
+        "native": {
+          "create": 3,
+          "update": 7,
+          "batch": 14,
+          "history": 11,
+          "unowned": 0
+        }
+      },
+      "targetReplies": {
+        "pwa": 12,
+        "native": 12
+      },
+      "targetReplyTrace": {
+        "pwa": {
+          "edits": 11,
+          "batch": 1,
+          "inspections": 11,
+          "steps": 11,
+          "unowned": 0
+        },
+        "native": {
+          "edits": 11,
+          "batch": 1,
+          "inspections": 11,
+          "steps": 11,
+          "unowned": 0
+        }
+      },
+      "targetDependencies": {
+        "pwa": 33,
+        "native": 33
+      },
+      "targetOrder": {
+        "pwa": 200,
+        "native": 39
+      },
+      "targetDeletion": {
+        "pwa": 42,
+        "native": 42
+      },
+      "targetFreezes": {
+        "pwa": 16,
+        "native": 8
+      },
+      "targetOrigin": {
+        "pwa": 35,
+        "native": 35
+      },
+      "originCalls": {
+        "pwa": 93,
+        "native": 28
+      },
+      "pointProjection": {
+        "pwa": 40,
+        "native": 40
+      },
+      "projectCalls": {
+        "pwa": 55,
+        "native": 55
+      },
+      "cameraHorizon": {
+        "pwa": 25,
+        "native": 25
+      },
+      "horizonCalls": {
+        "pwa": {
+          "bound": 55,
+          "free": 66
+        },
+        "native": {
+          "bound": 10,
+          "free": 46
+        }
+      },
+      "native": 31,
+      "nativeFold": {
+        "saved": 7,
+        "reopened": "Neighbor",
+        "expanded": "Leaf",
+        "afterExpand": 3
+      }
+    },
+    "ungroup": {
+      "operation": "scene.ungroup",
+      "symbol": "frame::editor::editHierarchy",
+      "coreSourceId": "c95c719c22619489bb435f3f90efd852140c12c9ba1ef7f80eca9f99904b46ea",
+      "cases": [
+        "explicit",
+        "emptyIds",
+        "unknownGuid",
+        "emptyGroup",
+        "repeat1",
+        "repeat2",
+        "repeat3",
+        "mixedTargets",
+        "nested",
+        "implicit"
+      ]
+    },
+    "indexSHA256": "2aeb94472854882ec22d608c0dc50b4c76ebaf5d1eb7acd6c00b003cb8fab8f9"
+  }
+}

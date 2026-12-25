@@ -2,6 +2,31 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3m Security, CSG Boolean, `O(1)` mesh-slot ownership and parity
+
+[Measured pair](https://github.com/mozg4D/frame/tree/cf62b4503da8538b02dbfd8d60e4965bea47c0a3) · [Evidence](evidence/U3m.json)
+
+Across 6 commits on top of `U3l` (`713c9ab -> cf62b45`), both editors closed all post-U3l Role C Waves 56–62 & PWA Wave 21 findings (`C-135..C-147`, `C-62`, plus Hypotheses #1–#3), eliminated 2 new `-Wunused-lambda-capture` warnings, and replaced 8 duplicated `O(N)+O(H)` mesh-slot ownership scans with `O(1)` incremental `SceneStore` indexes:
+
+- **History Budget, Transform Preflight, AuthorData, Slice Caps & Plant/Car COW (`C-143`, `C-135`, `C-136`, `C-147`, `C-145`, `C-62`, Hypotheses #1–#2):** Fixed `coalesceUndoEntriesSince` to sum `absorbedBytes` before moving `e.ops` (eliminating the `historyBytes_` budget leak); added staged post-inverse `SceneFrame::finite()` + descendant world finiteness preflight to `transform.apply`/`set`/`setLiveBatch`; cleared/restored orphaned polygon `MorphTag` across `mesh.toSplinePatch`; closed fixed-point root `AuthorData` `refs` with canonical 32-hex GUID remapping in `SceneClipboard` and `buildSubsetSceneForIds`; preserved incident `(srcFace, mSlot)` on `sliceMeshWithPlane` cap triangles; restored `materialTags_`/`plantMatBindings_` on Plant species switch Undo; COW-cloned shared paint/seams materials in `applyStockCarColorPreset` (and dropped 2 unused lambda captures in `7cdb395`).
+- **Path-Traversal & Temp Isolation Security (`C-138`, `C-137`, `S6.2`, `C-144`):** Hardened `ExePackState::resolveDiskFile`, `collectObjCompanions`, `collectGltfCompanions` (`player_overlay.cpp`), and `FileInstance` companion/texture/nested-instance paths (`file_instance.cpp`) via `frame::resolveSafeRelativePath` and `computeContainmentRoot` (allowing packed `links/g1/nested.hash -> ../../links/g2/part.stl` inside `sceneBaseDir` while blocking escape outside root); isolated `scene.open({base64})` non-HASH imports in a unique RAII temp subdirectory.
+- **CSG Conforming Edge Splits, Generators & PWA Parity (`C-142`, `C-141`, `C-146`, `C-139`, `C-140`):** Replaced destructive `pointOnSeg3`/`best=1e-12` edge snapping in `boolean_csg.cpp` with symmetric CSR `EdgeFaces` + `edgeSplitsA`/`B` and scale-invariant cross-product barycentrics with exact source edge provenance, passing **8/8** `Unite(Cube, Sphere) - Cylinder` combos (`res=12..32` × `fast=true/false`, `trusted=1, topo=1, ambig=0, wt=1, bnd=0, nonMan=0`). Excluded explicit generator parent/ancestors (`C-141`), evaluated dirty CAD generators before `scene.convert` bake (`C-142`), emitted canonical 32-hex GUID strings in `animation.sampleTransforms` (`C-146`), and fixed `FrameSceneControl` idempotent `syncSlotNav` and `makeDefaultConfig()` reset (`C-139`, `C-140`).
+- **`O(1)` Mesh-Slot Ownership & History Lease Indexes (`2b181aa`):** Added canonical `SceneStore::isMeshSlotShared` and `isMeshSlotReferencedAnywhere` backed by exact incremental `liveMeshRefCounts_` and copy-safe `historyMeshRefs_` (inline single-GUID fast path), deleting **8 duplicated inline `O(N)+O(H)` scans** across `scene_evaluation.cpp`, `scene_hierarchy.cpp`, `scene_properties.cpp`, and `frame_ai_internal.hpp`. Isolated benchmark at 50k owners / 45k history ops (`dba8a89 -> 2b181aa`): `isMeshSlotReferencedInHistory` `481.2 -> 0.0 us` (`p95 1757.0 -> 0.1 us`), `assignMaskedMaterialWithUndo` `770.7 -> 4.3 us` (**179×** med / **108×** p95), `scene.update` crease `1456.0 -> 543.7 us` (**2.7×**), `evaluateCadGenerators(1)` `1166.0 -> 479.1 us` (**2.4×**), `evaluateCadGenerators(20)` `11189.0 -> 3606.8 us` (**3.1×**); `undo`/`redo`/`rollback` `0.6->0.5` / `0.6->0.6` / `1.0->0.8 us`; peak RSS `+0.0` / `+0.4` / `+3.2 MB` at 1k / 10k / 50k owners.
+
+### Verification
+
+The measured build (`cf62b4503da8538b02dbfd8d60e4965bea47c0a3`, version `2026 25 dec 20:45`, core `c95c719c22619489bb435f3f90efd852140c12c9ba1ef7f80eca9f99904b46ea`) passed all **44 native CPU suites (`509,111` assertions, `0` failures, `0` new compiler warnings)**, `native-shared.mjs` (**2,821 checks**), `syntax.mjs` (16), `wasm-contract-matrix.mjs` (226), `wasm-web-accel.mjs` (33), `web-sync-contract.mjs`, `hash-cpu.mjs` (174), `hash-browser.mjs --headless --only=wasmPwaBrowser` (7), `pro-w3c-html-core-contracts.mjs` (106), `performance-cpu.mjs` (344), `runtime-pair.mjs`, `command-contract.mjs`, `standalone-editor.mjs` (Web + EXE Players), `ungroup-trace.mjs`, both isolated `document-hub.mjs` runs, `runtime-pair.mjs --inventory-only`, `document-hash.mjs`, `test_inventory.py` (12/12), `tools/inventory/report.py --check` (`shared: 51`, `shadowed: 31`, `sameCode: true`, `sameWasm: true`, `problems: []`), `pwa_state_audit_wave21.mjs` (4/4), and Role C C++ audit suites (`c34`, `c51`, `c60`, `c61`, `c63`, `c65`, `c70`, `c71` on `2b181aa`; `c17`, `c28`, `c62`, `c64`, `c66`, `c69` + `c67` C67-01/02/04 & 7/7 C67-03 behavioral flags on `dba8a89`).
+
+| Artifact | Change from U3l in bytes | Change in gzip 9 |
+| --- | ---: | ---: |
+| Hosted HTML | +475 | +81 |
+| Service worker | 0 | 0 |
+| WASM | +5,700 | +1,258 |
+| Packaged EXE | +89,272 | +42,947 |
+| Standalone editor HTML | +1,784 | +1,253 |
+
+WASM exports remain at 237 (`0` delta; Brotli-11 `+1,670` bytes).
+
 ## U3l Security, overflow, Morph/UV, Cloner cycle and Linux CI `shared.native` parity
 
 [Measured pair](https://github.com/mozg4D/frame/tree/a57d370c4b39f3456e0af8e971142e1642fa4180) · [Evidence](evidence/U3l.json)
