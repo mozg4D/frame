@@ -2163,6 +2163,77 @@ static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
         CHECK(bs.undoDepth() == 500u, "C-16 enforces 500-step cap on undo stack");
         CHECK(bs.undo() && bs.redoDepth() == 1u && bs.redo() && bs.undoDepth() == 500u,
               "C-16 Undo/Redo round-trip at step cap");
+
+        // C-56: UndoMark coalescing stays 1-Undo atomic even at 500-step cap eviction
+        auto cam1Res = editor::createCamera(bs, Mat4d::identity());
+        CHECK(cam1Res.ok && cam1Res.affectedEntity.isValid(), "C-56 create initial camera at step cap");
+        const EntityId cam1 = cam1Res.affectedEntity;
+        for (int i = 0; i < 505; ++i) bs.setNameWithUndo(cam1, "Cam_" + std::to_string(i));
+        CHECK(bs.undoDepth() == 500u, "C-56 at 500-step cap before second camera");
+        auto cam2Res = editor::createCamera(bs, Mat4d::translation({1.0, 2.0, 3.0}));
+        CHECK(cam2Res.ok && cam2Res.affectedEntity.isValid(), "C-56 create second camera at step cap");
+        const EntityId cam2 = cam2Res.affectedEntity;
+        CHECK(bs.undo() && !bs.isAlive(cam2) && (bs.flags()[bs.toDense(cam1)] & kEntityEnabled) != 0u,
+              "C-56 single Undo at step cap destroys Cam2 and re-enables Cam1");
+
+        // C25-05: Oak Plant Undo+Redo with assigned Cube and addMaterialWithUndo restores exact Oak Bark index
+        SceneStore os;
+        std::vector<CanonicalMesh> oMeshes;
+        os.setCanonicalMeshesRef(&oMeshes);
+        os.ensureDefaultMaterial();
+        MaterialRecord mA{}; mA.uid = os.allocateFreshGuid(); mA.name = "MatA";
+        os.addMaterialWithUndo(mA);
+        auto oakRes = editor::createPlant(os, "oak");
+        std::vector<u32> oReb;
+        os.evaluateCadGenerators(oMeshes, oReb);
+        u32 barkIdx = kInvalidU32;
+        for (u32 i = 0; i < os.materials().size(); ++i) if (os.materials()[i].name == "Oak Bark") barkIdx = i;
+        CHECK(oakRes.ok && barkIdx < os.materials().size(), "C25-05 Oak Bark created");
+        oMeshes.push_back(primitives::makeCube(1.0f));
+        EntityCreateDesc ocd{}; ocd.name = "BarkCube"; ocd.kind = EntityKind::Mesh;
+        ocd.meshIndex = static_cast<u32>(oMeshes.size() - 1u);
+        const EntityId ocube = os.createEntityWithUndo(ocd, "Create Cube");
+        const Guid128 ocubeG = os.guids()[os.toDense(ocube)];
+        os.setEntityMaterialWithUndo(std::array<EntityId, 1>{ocube}, barkIdx);
+        MaterialRecord mB{}; mB.uid = os.allocateFreshGuid(); mB.name = "MatB";
+        os.addMaterialWithUndo(mB);
+        CHECK(os.undo() && os.undo() && os.undo() && os.undo() && os.materials().size() == 2u,
+              "C25-05 4 Undos prune Oak Bark & Foliage cleanly");
+        CHECK(os.redo() && os.redo() && os.redo() && os.redo() && os.materials().size() == 5u,
+              "C25-05 4 Redos restore exact Oak Bark & Foliage + MatB");
+        const EntityId ocubeAfter = os.findByGuid(ocubeG);
+        const u32 ocubeMat = ocubeAfter.isValid() ? os.materialIds()[os.toDense(ocubeAfter)] : kInvalidU32;
+        CHECK(ocubeMat < os.materials().size() && os.materials()[ocubeMat].name == "Oak Bark",
+              "C25-05 BarkCube retains Oak Bark after full Undo+Redo");
+
+        // C25-06: cleanupAndDeduplicateMaterialsWithUndo Undo preserves live runtimeExternal materials
+        SceneStore es;
+        std::vector<CanonicalMesh> eMeshes;
+        es.setCanonicalMeshesRef(&eMeshes);
+        es.ensureDefaultMaterial();
+        MaterialRecord keepM{}; keepM.uid = es.allocateFreshGuid(); keepM.name = "KeepBlue"; keepM.h = 220.0; keepM.s = 80.0;
+        const u32 keepId = es.addMaterial(keepM);
+        MaterialRecord unM{}; unM.uid = es.allocateFreshGuid(); unM.name = "UnusedPurple"; unM.h = 290.0; unM.s = 70.0;
+        es.addMaterial(unM);
+        eMeshes.push_back(primitives::makeCube(1.0f));
+        EntityCreateDesc ed1{}; ed1.name = "Host"; ed1.kind = EntityKind::Mesh; ed1.meshIndex = 0u; ed1.materialId = keepId;
+        es.createEntity(ed1);
+        CHECK(es.cleanupAndDeduplicateMaterialsWithUndo(eMeshes) == 1u, "C25-06 cleanup removes UnusedPurple");
+        MaterialRecord extM{}; extM.uid = es.allocateFreshGuid(); extM.name = "ExtGold"; extM.h = 45.0; extM.s = 90.0; extM.isRuntimeExternal = true;
+        const u32 extIdx = es.addMaterial(extM);
+        CanonicalMesh fiMesh = primitives::makeCube(0.5f);
+        fiMesh.materialPalette = {extIdx};
+        fiMesh.triMaterialIds.assign(fiMesh.indices.size() / 3u, 1u);
+        eMeshes.push_back(std::move(fiMesh));
+        EntityCreateDesc ed2{}; ed2.name = "LinkedPart"; ed2.kind = EntityKind::Instance; ed2.meshIndex = 1u;
+        es.createEntity(ed2);
+        CHECK(es.undo(), "C25-06 cleanup Undo succeeds");
+        const u32 palMat = eMeshes[1].materialPalette[0];
+        CHECK(palMat < es.materials().size() && es.materials()[palMat].name == "ExtGold",
+              "C25-06 cleanup Undo preserves live runtimeExternal material and remaps palette");
+        CHECK(es.redo() && eMeshes[1].materialPalette[0] < es.materials().size() &&
+              es.materials()[eMeshes[1].materialPalette[0]].name == "ExtGold",
+              "C25-06 cleanup Redo preserves live runtimeExternal material and remaps palette");
     }
 
     // 2. Core Generators (Instance, Symmetry, Cloner, Light) + Make Editable + GPU Packing

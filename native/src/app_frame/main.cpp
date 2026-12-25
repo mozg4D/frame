@@ -1749,7 +1749,7 @@ int main(int argc, char** argv) {
         const std::vector<u32> beforeCells = selectedPatchCells;
         const mesh_edit::EditMode beforeMode = editMode;
         const Guid128 spGuid = scene.guids()[scene.toDense(sid)];
-        const u32 undoStart = scene.undoDepth();
+        const SceneStore::UndoMark undoStart = scene.undoMark();
         SplineNodeData next = *sd;
         const u32 rem = spline_edit::deleteSplineSelection(next.cage, splineSel);
         if (rem > 0) {
@@ -2015,7 +2015,7 @@ int main(int argc, char** argv) {
     // Bridge pre-selection & Line Cut polyline coalescing
     mesh_edit::ComponentSelection meshBridgePreSel{};
     bool                          meshBridgeHasPreSel       = false;
-    u32                           meshLineCutSessionUndoDep = 0u;
+    SceneStore::UndoMark          meshLineCutSessionUndoMark{};
     bool                          meshLineCutHasSessionUndo = false;
     u64                          lastPointDeformRev   = 0;
     f64                          lastPointDeformFrame = -1e30;
@@ -2033,8 +2033,8 @@ int main(int argc, char** argv) {
     std::vector<std::filesystem::path> pendingDroppedFiles;
 
     auto cancelPolygonTools = [&]() {
-        if (meshLineCutHasSessionUndo && scene.undoDepth() > meshLineCutSessionUndoDep + 1u) {
-            scene.coalesceUndoEntriesSince(meshLineCutSessionUndoDep, "Line Cut");
+        if (meshLineCutHasSessionUndo) {
+            scene.coalesceUndoEntriesSince(meshLineCutSessionUndoMark, "Line Cut");
         }
         meshLineCutHasSessionUndo = false;
         meshLineCutActive         = false;
@@ -2526,8 +2526,8 @@ int main(int argc, char** argv) {
     };
 
     auto commitMeshLineCut = [&]() {
-        if (meshLineCutHasSessionUndo && scene.undoDepth() > meshLineCutSessionUndoDep + 1u) {
-            scene.coalesceUndoEntriesSince(meshLineCutSessionUndoDep, "Line Cut");
+        if (meshLineCutHasSessionUndo) {
+            scene.coalesceUndoEntriesSince(meshLineCutSessionUndoMark, "Line Cut");
         }
         meshLineCutHasSessionUndo = false;
         if (meshLineCutPts.size() < 2) {
@@ -3387,7 +3387,7 @@ int main(int argc, char** argv) {
         const u32 assetIdx = scene.deduplicateOrAddTextureAsset(std::move(rec));
         if (scene.materials().empty()) cmdBus.dispatch("material.create");
 
-        const u32 startDepth = scene.undoDepth();
+        const SceneStore::UndoMark startMark = scene.undoMark();
         u32 matId = std::min(requestedMatId, static_cast<u32>(scene.materials().size()) - 1u);
         const bool wasDefault = scene.isDefaultMaterial(matId);
         if (createIfDefault && wasDefault) {
@@ -3431,7 +3431,7 @@ int main(int argc, char** argv) {
                 scene.updateMaterialWithUndo(matId, before, after);
             }
         }
-        scene.coalesceUndoEntriesSince(startDepth, "Assign Texture");
+        scene.coalesceUndoEntriesSince(startMark, "Assign Texture");
         materials.syncFromScene(scene, imgPath.parent_path());
         static const char* kSlotNames[8] = {"Color", "Opacity", "Emission", "MetalRough", "Rough", "Metal", "Normal", "AO"};
         statusBanner = std::string("Loaded ") + kSlotNames[mapSlot] + " map: " + imgPath.filename().string();
@@ -8154,7 +8154,7 @@ int main(int argc, char** argv) {
             if (pk.hitValid != 0u && (embAssetIdx < scene.textureAssets().size() || !editorUi.pendingTexturePath().empty())) {
                 const EntityId hitId{pk.entityRaw};
                 if (scene.isAlive(hitId)) {
-                    const u32 startDepth = scene.undoDepth();
+                    const SceneStore::UndoMark startMark = scene.undoMark();
                     u32 matId = kInvalidU32;
                     if (embAssetIdx < scene.textureAssets().size()) {
                         MaterialRecord m{};
@@ -8177,7 +8177,7 @@ int main(int argc, char** argv) {
                     }
                     if (matId != kInvalidU32) {
                         scene.setEntityMaterialWithUndo({&hitId, 1}, matId);
-                        scene.coalesceUndoEntriesSince(startDepth, "Assign Texture");
+                        scene.coalesceUndoEntriesSince(startMark, "Assign Texture");
                         statusBanner = "Applied texture to " + scene.names()[scene.toDense(hitId)];
                         editorUi.showToast(statusBanner);
                     }
@@ -9375,7 +9375,7 @@ int main(int argc, char** argv) {
         case ui::EditorHostEvent::DropMergeFiles: {
             const auto files = std::move(pendingDroppedFiles);
             pendingDroppedFiles.clear();
-            const u32 undoBefore = scene.undoDepth();
+            const SceneStore::UndoMark undoBefore = scene.undoMark();
             for (const auto& f : files) {
                 loadSceneFile(f, true);
             }
@@ -9921,7 +9921,7 @@ int main(int argc, char** argv) {
                     }
                 } else {
                     const EntityId spOwn = syncSplineSelOwner();
-                    const u32 undoBefore = scene.undoDepth();
+                    const SceneStore::UndoMark undoBefore = scene.undoMark();
                     spline_edit::SplineSelection beforeSpSel = splineSel;
                     u32 weldedV = kInvalidU32;
                     const bool committedSp = gizmo.endSplineDrag(scene, splineSel, &weldedV, &beforeSpSel);
@@ -10069,7 +10069,7 @@ int main(int argc, char** argv) {
                                 meshLineCutPts.clear();
                             }
                             if (meshLineCutPts.empty()) {
-                                meshLineCutSessionUndoDep = scene.undoDepth();
+                                meshLineCutSessionUndoMark = scene.undoMark();
                                 meshLineCutHasSessionUndo = true;
                             }
                             meshLineCutPts.push_back(meshLineCutDragStart);
@@ -11772,7 +11772,7 @@ int main(int argc, char** argv) {
                     }
                 } else {
                     const EntityId spOwn = syncSplineSelOwner();
-                    const u32 undoBefore = scene.undoDepth();
+                    const SceneStore::UndoMark undoBefore = scene.undoMark();
                     spline_edit::SplineSelection beforeSpSel = splineSel;
                     u32 weldedV = kInvalidU32;
                     const bool committedSp = gizmo.endSplineDrag(scene, splineSel, &weldedV, &beforeSpSel);

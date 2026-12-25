@@ -352,6 +352,14 @@ struct EntityCreateDesc {
     StockAssetParams           stockAssetParams{};
 };
 
+struct PlantMaterialBinding {
+    u32                 barkMatId        = kInvalidU32;
+    u32                 foliageMatId     = kInvalidU32;
+    plants::PlantPreset lastPreset       = plants::PlantPreset::Oak;
+    i32                 lastSeasonBucket = -999;
+    std::string         lastFoliageKey;
+};
+
 // Complete serializable snapshot of one entity (for Undo/Redo create/delete & Clipboard!)
 struct EntitySnapshot {
     Guid128          guid{};
@@ -390,6 +398,7 @@ struct EntitySnapshot {
     bool               hasParamSolid  = false;
     bool               hasParamSpline = false;
     bool               hasPlant       = false;
+    bool               hasPlantMatBinding = false;
     bool               hasStockAsset  = false;
     bool               hasMorphTag    = false;
     bool               hasPhysicsTag  = false;
@@ -411,6 +420,7 @@ struct EntitySnapshot {
     parametric::ParamSolidDesc paramSolidDesc{};
     parametric::ParamSplineDesc paramSplineDesc{};
     plants::PlantParams        plantParams{};
+    PlantMaterialBinding       plantMatBinding{};
     StockAssetParams           stockAssetParams{};
     std::vector<MaterialFaceTag> materialTags;
     std::vector<NamedSurfaceDef> namedSurfaces;
@@ -447,8 +457,20 @@ struct TransformDeltaEntry {
 // Unified Chronological History Operations (Single Undo/Redo stack, 256 MiB cap)
 // =============================================================================
 
+struct StashedPlantMaterial {
+    u32            originalIndex = kInvalidU32;
+    MaterialRecord record{};
+};
+
 struct HistoryEntityCreateOp {
-    EntitySnapshot snap;
+    EntitySnapshot                    snap;
+    std::vector<StashedPlantMaterial> prunedPlantMaterials;
+    bool                              hasStashedPlantBinding = false;
+    PlantMaterialBinding              stashedPlantBinding{};
+    Guid128                           stashedBarkMatGuid{};
+    Guid128                           stashedFoliageMatGuid{};
+    std::vector<Guid128>              stashedMeshPaletteGuids;
+    std::vector<u16>                  stashedMeshTriMats;
 };
 
 struct HistoryEntityDeleteOp {
@@ -638,6 +660,7 @@ struct HistoryEntry {
     std::string            label;
     std::vector<HistoryOp> ops;
     std::vector<Guid128>   textureLeases; // One reference per distinct image per contributing command.
+    u64                    seq = 0u;      // Monotonic publish sequence for eviction-proof coalescing.
     u64 approxBytes() const;
 };
 
@@ -1149,10 +1172,15 @@ public:
     u64  historyEvictionRevision() const { return historyEvictionRevision_; }
 
     // Unified Chronological Undo/Redo (256 MiB RAM cap)
+    struct UndoMark {
+        u64 seq = 0u;
+    };
+    UndoMark undoMark() const noexcept { return UndoMark{nextHistorySeq_}; }
     Mat4d objectFrameMm(u32 slot, bool objectSpace) const;
     bool setObjectPositionMm(EntityId id, u32 axis, f64 value, bool objectSpace, bool recordUndo);
     void commitTransformDelta(TransformDeltaEntry&& entry);
     void commitHistory(HistoryEntry&& entry);
+    void coalesceUndoEntriesSince(UndoMark mark, std::string label);
     void coalesceUndoEntriesSince(u32 startDepth, std::string label);
     bool beginAtomicBatch(size_t calls, u64 byteLimit = kMaxHistoryBytes);
     bool atomicBatchFailed() const { return atomic_.failed; }
@@ -1334,6 +1362,9 @@ private:
     void refreshHistoryTextureBytes();
     void resolveMaterialTextureGuids(MaterialRecord& material) const;
     void captureMaterialTextureGuids(MaterialRecord& material) const;
+    std::unordered_map<u32, u32> replaceMaterialsPreservingExternal(const std::vector<MaterialRecord>& targetMats);
+    void remapExternalMaterialReferences(const std::unordered_map<u32, u32>& extRemap,
+                                         const std::unordered_set<u32>* skipMeshIndices = nullptr);
     std::vector<Guid128> materialTextureLeases(std::span<const MaterialRecord> materials) const;
     struct GeneratorPath {
         EntityId id;
@@ -1406,13 +1437,6 @@ private:
     std::unordered_map<u32, plants::PlantParams>         plantParams_;
     std::unordered_map<u32, StockAssetParams>            stockAssetParams_;
 
-    struct PlantMaterialBinding {
-        u32                 barkMatId        = kInvalidU32;
-        u32                 foliageMatId     = kInvalidU32;
-        plants::PlantPreset lastPreset       = plants::PlantPreset::Oak;
-        i32                 lastSeasonBucket = -999;
-        std::string         lastFoliageKey;
-    };
     std::unordered_map<u32, PlantMaterialBinding> plantMatBindings_;
     std::unordered_set<u32>                       extrudeDefaultPivotSet_;
 
@@ -1568,6 +1592,7 @@ private:
     } atomic_;
     u64 historyEvictionRevision_ = 1;
     u64 historyReplayRevision_   = 0;
+    u64 nextHistorySeq_          = 1;
     std::string lastHistoryReplayAction_;
     bool historyReplay_ = false;
     static constexpr u64    kMaxHistoryBytes = 256ull * 1024ull * 1024ull;

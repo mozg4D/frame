@@ -1508,7 +1508,7 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 auto& destMeshes = ensureMeshVec();
                 if (!id.isValid() || !scene.isAlive(id)) {
                     // Import the baked skinned mesh + MorphTag + tracks directly into scene in 1 Undo
-                    const u32 startUndo = scene.undoDepth();
+                    const SceneStore::UndoMark startUndo = scene.undoMark();
                     io::MeshImportResult liveRes{};
                     if (!io::importGlbBytes(glbBytes, nm, scene, destMeshes, jobs, liveRes, true, &err)) {
                         return {false, err.empty() ? "Failed to import glTF skeleton" : err};

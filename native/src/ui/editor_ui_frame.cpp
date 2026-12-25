@@ -6248,10 +6248,10 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                                                           scene.materials()[activeMaterial_].mapAssets[s] == assetDragTexAssetIdx_);
                                 if (!isSelfSlot && !isSameAsset) {
                                     if (assetDragTexAssetIdx_ != kInvalidU32 && assetDragTexAssetIdx_ < scene.textureAssets().size()) {
-                                        const u32 startDepth = scene.undoDepth();
+                                        const SceneStore::UndoMark startMark = scene.undoMark();
                                         ensureEditableMaterial(scene, bus);
                                         scene.setMaterialMapAssetWithUndo(activeMaterial_, s, assetDragTexAssetIdx_);
-                                        scene.coalesceUndoEntriesSince(startDepth, "Assign Texture Map");
+                                        scene.coalesceUndoEntriesSince(startMark, "Assign Texture Map");
                                     } else {
                                         pendingTexturePath_ = assetDragTexPath_;
                                         hostEvent           = EditorHostEvent::ApplyLibraryTexture;
@@ -6266,7 +6266,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                         activeMapSlot_ = kMapColor;
                         if (assetDragTexAssetIdx_ != kInvalidU32 && assetDragTexAssetIdx_ < scene.textureAssets().size()) {
                             // Create/reuse an l:100 textured material and bind initial 1000mm cubic projection if un-unwrapped!
-                            const u32 startDepth = scene.undoDepth();
+                            const SceneStore::UndoMark startMark = scene.undoMark();
                             MaterialRecord m{};
                             m.name = "mat" + std::to_string(scene.materials().size());
                             m.h = 0.0; m.s = 0.0; m.l = 100.0;
@@ -6288,7 +6288,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                             }
                             const EntityId arr[1] = {dropRowEnt};
                             scene.setEntityMaterialWithUndo(arr, activeMaterial_);
-                            scene.coalesceUndoEntriesSince(startDepth, "Assign Texture");
+                            scene.coalesceUndoEntriesSince(startMark, "Assign Texture");
                         } else {
                             pendingTexturePath_ = assetDragTexPath_;
                             hostEvent           = EditorHostEvent::ApplyLibraryTexture;
@@ -7122,10 +7122,10 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                             switchMorphModeWithUndo(scene, menuContextEntity_, afterM, meshes);
                         }
                     } else if (item.uiAction == kActMenuClearMap && activeMaterial_ < scene.materials().size()) {
-                        const u32 startDepth = scene.undoDepth();
+                        const SceneStore::UndoMark startMark = scene.undoMark();
                         ensureEditableMaterial(scene, bus);
                         scene.clearMaterialMapWithUndo(activeMaterial_, menuContextSlot_);
-                        scene.coalesceUndoEntriesSince(startDepth, "Clear Texture Map");
+                        scene.coalesceUndoEntriesSince(startMark, "Clear Texture Map");
                     } else if (item.uiAction == kActMenuMapOrm && activeMaterial_ < scene.materials().size()) {
                         const auto& curM = scene.materials()[activeMaterial_];
                         u32 aIdx = curM.mapAssets[menuContextSlot_];
@@ -7490,7 +7490,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                                         showToast("Removed animation");
                                     }
                                 } else {
-                                    const u32 startDepth = scene.undoDepth();
+                                    const SceneStore::UndoMark startMark = scene.undoMark();
                                     for (u32 c = 0; c < 3u; ++c) {
                                         Guid128 g{}; AnimChannelKind ch = AnimChannelKind::PosX; std::string pp; f64 rv = 0.0;
                                         if (resolveFieldAnimChannel(scene, baseFid + c, g, ch, pp, &rv)) {
@@ -7501,7 +7501,7 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                                             }
                                         }
                                     }
-                                    scene.coalesceUndoEntriesSince(startDepth, item.uiAction == kActNumCtxSetKey ? "Set Key" : "Delete Key");
+                                    scene.coalesceUndoEntriesSince(startMark, item.uiAction == kActNumCtxSetKey ? "Set Key" : "Delete Key");
                                     showToast((item.uiAction == kActNumCtxSetKey ? "Set key at frame " : "Deleted key at frame ") +
                                               std::to_string(static_cast<i64>(std::llround(cf))));
                                 }
@@ -7700,10 +7700,10 @@ EditorHostEvent EditorUi::updateAndEmit(UiRenderer& uiRenderer,
                                      (scene.materials()[activeMaterial_].mapAssets[slotIdx] != kInvalidU32 ||
                                       ((slotIdx == kMapRough || slotIdx == kMapMetal) && scene.materials()[activeMaterial_].mapAssets[kMapMetalRough] != kInvalidU32)));
                 if (hasMap) {
-                    const u32 startDepth = scene.undoDepth();
+                    const SceneStore::UndoMark startMark = scene.undoMark();
                     ensureEditableMaterial(scene, bus);
                     scene.clearMaterialMapWithUndo(activeMaterial_, slotIdx);
-                    scene.coalesceUndoEntriesSince(startDepth, "Clear Texture Map");
+                    scene.coalesceUndoEntriesSince(startMark, "Clear Texture Map");
                 } else {
                     hostEvent = EditorHostEvent::LoadMaterialMap;
                 }

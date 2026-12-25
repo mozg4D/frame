@@ -968,7 +968,17 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
                     }
                 }
                 if (source->positions.size() != mt->restPositions.size()) continue;
-                if (source != &mesh) mesh = *source;
+                if (source != &mesh) {
+                    mesh = *source;
+                    for (size_t pi = 0; pi < mesh.materialPalette.size(); ++pi) {
+                        if (mesh.materialPalette[pi] >= materials_.size()) {
+                            const u16 sNum = static_cast<u16>(pi + 1u);
+                            for (u16& tm : mesh.triMaterialIds) if (tm == sNum) tm = 0u;
+                            mesh.materialPalette[pi] = 0u;
+                        }
+                    }
+                    applyMaterialTagsToMesh(id, mesh);
+                }
                 if (evaluatePolygonMorphPreservingVertices(*this, id, *mt, mesh)) {
                     // The following passes must capture this pose's source and
                     // rebuild their cached output rather than reuse an old pose.
@@ -1513,6 +1523,20 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
         return !outRebuiltMeshIndices.empty();
     }
 
+    auto sanitizeRestoredMeshPalette = [&](EntityId eid, CanonicalMesh& cm) {
+        if (!cm.materialPalette.empty()) {
+            const size_t mc = materials_.size();
+            for (size_t pi = 0; pi < cm.materialPalette.size(); ++pi) {
+                if (cm.materialPalette[pi] >= mc) {
+                    const u16 sNum = static_cast<u16>(pi + 1u);
+                    for (u16& tm : cm.triMaterialIds) if (tm == sNum) tm = 0u;
+                    cm.materialPalette[pi] = 0u;
+                }
+            }
+        }
+        applyMaterialTagsToMesh(eid, cm);
+    };
+
     // Drain removed CurvatureTag / QuadPatchTag source-mesh restores by stable Guid128 (C-30)
     // before evaluating active retopology / QuadPatch tags.
     if (!pendingMeshSourceRestores_.empty()) {
@@ -1537,6 +1561,7 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
             const u32 mIdx = meshIndices_[slot];
             if (mIdx == kInvalidU32 || mIdx >= meshes.size()) continue;
             meshes[mIdx] = *r.backup;
+            sanitizeRestoredMeshPalette(eid, meshes[mIdx]);
             meshes[mIdx].recomputeBounds();
             localSpheres_[slot] = meshes[mIdx].sphere;
             outRebuiltMeshIndices.push_back(mIdx);
@@ -1558,8 +1583,10 @@ bool SceneStore::evaluateCadGenerators(std::vector<CanonicalMesh>& meshes,
             bool anyMasked   = false;
             bool anyUnmasked = false;
             for (auto& ct : tagList) {
+                if (ct.hasSourceBackup) sanitizeRestoredMeshPalette(id, ct.sourceBackup);
                 if (ct.retopology || ct.hasSourceBackup) {
                     if (ct.applyLiveRetopology(m)) {
+                        sanitizeRestoredMeshPalette(id, m);
                         localSpheres_[slot] = m.sphere;
                         meshChanged = true;
                     }

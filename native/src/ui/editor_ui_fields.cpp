@@ -623,10 +623,10 @@ void EditorUi::commitOneShotMaterialEdit(SceneStore& scene,
     }
     // Single atomic Undo entry for value change + deduplicating rejoin!
     scene.updateMaterial(origId, beforeMat);
-    const u32 startDepth = scene.undoDepth();
+    const SceneStore::UndoMark startMark = scene.undoMark();
     scene.updateMaterialWithUndo(origId, beforeMat, afterMat);
     activeMaterial_ = scene.deduplicateMaterialIfIdenticalWithUndo(origId);
-    scene.coalesceUndoEntriesSince(startDepth, undoLabel ? undoLabel : "Edit Material");
+    scene.coalesceUndoEntriesSince(startMark, undoLabel ? undoLabel : "Edit Material");
 }
 
 void EditorUi::ensureEditableMaterial(SceneStore& scene, editor::CommandBus& bus) {
@@ -663,12 +663,12 @@ void EditorUi::ensureEditableMaterial(SceneStore& scene, editor::CommandBus& bus
         MaterialRecord cloned = scene.materials()[activeMaterial_];
         cloned.uid  = Guid128{};
         cloned.name = "mat" + std::to_string(scene.materials().size());
-        const u32 startDepth = scene.undoDepth();
+        const SceneStore::UndoMark startMark = scene.undoMark();
         activeMaterial_ = scene.addMaterialWithUndo(std::move(cloned));
         if (!sel.empty()) {
             scene.setEntityMaterialWithUndo(sel, activeMaterial_);
         }
-        scene.coalesceUndoEntriesSince(startDepth, "Split Material");
+        scene.coalesceUndoEntriesSince(startMark, "Split Material");
     }
 }
 
