@@ -41,13 +41,20 @@ struct Box3d {
         return {mn + d, mx + d};
     }
 
-    f64 extentSq() const {
-        const Vec3d e = mx - mn;
-        return dot(e, e);
+    f64 extentMax() const {
+        return std::max({mx.x - mn.x, mx.y - mn.y, mx.z - mn.z});
     }
 };
 
-inline f64 boxBoxDistSq(const Box3d& a, const Box3d& b) {
+inline f64 safeNorm3(f64 x, f64 y, f64 z) {
+    const f64 ax = std::abs(x), ay = std::abs(y), az = std::abs(z);
+    const f64 m = std::max({ax, ay, az});
+    if (!(m > 0.0) || !std::isfinite(m)) return m;
+    const f64 sx = ax / m, sy = ay / m, sz = az / m;
+    return m * std::sqrt(sx * sx + sy * sy + sz * sz);
+}
+
+inline f64 boxBoxDist(const Box3d& a, const Box3d& b) {
     f64 dx = 0.0;
     if (a.mx.x < b.mn.x) dx = b.mn.x - a.mx.x;
     else if (b.mx.x < a.mn.x) dx = a.mn.x - b.mx.x;
@@ -60,7 +67,7 @@ inline f64 boxBoxDistSq(const Box3d& a, const Box3d& b) {
     if (a.mx.z < b.mn.z) dz = b.mn.z - a.mx.z;
     else if (b.mx.z < a.mn.z) dz = a.mn.z - b.mx.z;
 
-    return dx * dx + dy * dy + dz * dz;
+    return safeNorm3(dx, dy, dz);
 }
 
 inline f64 distSq(const Vec3d& a, const Vec3d& b) {
@@ -129,23 +136,24 @@ f64 closestPointsSegmentSegment(const Vec3d& p1, const Vec3d& q1,
 
     f64 s = 0.0;
     f64 t = 0.0;
-    if (a <= kEps * kEps && e <= kEps * kEps) {
+    const f64 segTolSq = 1e-24;
+    if (a <= segTolSq && e <= segTolSq) {
         c1 = p1;
         c2 = p2;
         return distSq(c1, c2);
     }
-    if (a <= kEps * kEps) {
+    if (a <= segTolSq) {
         s = 0.0;
         t = std::clamp(f / e, 0.0, 1.0);
     } else {
         const f64 c = dot(d1, r);
-        if (e <= kEps * kEps) {
+        if (e <= segTolSq) {
             t = 0.0;
             s = std::clamp(-c / a, 0.0, 1.0);
         } else {
             const f64 b = dot(d1, d2);
             const f64 denom = a * e - b * b;
-            if (denom > kEps * kEps * std::max(1.0, a * e)) {
+            if (denom > segTolSq * (a * e)) {
                 s = std::clamp((b * f - c * e) / denom, 0.0, 1.0);
             } else {
                 s = 0.0;
@@ -166,6 +174,7 @@ f64 closestPointsSegmentSegment(const Vec3d& p1, const Vec3d& q1,
 }
 
 // Segment (s0, s1) vs triangle (t0, t1, t2) non-coplanar pierce check (Möller-Trumbore).
+// Scale-invariant on normalized O(1) coordinates.
 bool segmentIntersectsTriangle(const Vec3d& s0, const Vec3d& s1,
                                const Vec3d& t0, const Vec3d& t1, const Vec3d& t2,
                                Vec3d& outPoint) {
@@ -174,8 +183,8 @@ bool segmentIntersectsTriangle(const Vec3d& s0, const Vec3d& s1,
     const Vec3d e2  = t2 - t0;
     const Vec3d pvec = cross(dir, e2);
     const f64 det = dot(e1, pvec);
-    const f64 scale = std::max(1.0, length(dir) * length(cross(e1, e2)));
-    if (std::abs(det) <= 1e-13 * scale) return false;
+    const f64 scale = length(dir) * length(cross(e1, e2));
+    if (!(scale > 0.0) || std::abs(det) <= 1e-13 * scale) return false;
 
     const f64 invDet = 1.0 / det;
     const Vec3d tvec = s0 - t0;
@@ -194,20 +203,56 @@ bool segmentIntersectsTriangle(const Vec3d& s0, const Vec3d& s1,
     return true;
 }
 
+bool segmentIntersectsTriangleWorld(const Vec3d& s0, const Vec3d& s1,
+                                    const Vec3d& t0, const Vec3d& t1, const Vec3d& t2,
+                                    Vec3d& outPoint) {
+    const Vec3d d0 = s0 - t0, d1 = s1 - t0, d2 = t1 - t0, d3 = t2 - t0;
+    const f64 scale = std::max({
+        std::abs(d0.x), std::abs(d0.y), std::abs(d0.z),
+        std::abs(d1.x), std::abs(d1.y), std::abs(d1.z),
+        std::abs(d2.x), std::abs(d2.y), std::abs(d2.z),
+        std::abs(d3.x), std::abs(d3.y), std::abs(d3.z)
+    });
+    if (!(scale > 0.0) || !std::isfinite(scale)) return false;
+    const f64 invS = 1.0 / scale;
+    Vec3d normHit{};
+    if (!segmentIntersectsTriangle(d0 * invS, d1 * invS, {0.0, 0.0, 0.0}, d2 * invS, d3 * invS, normHit)) {
+        return false;
+    }
+    outPoint = t0 + normHit * scale;
+    return true;
+}
+
+inline f64 len2(const Vec2d& v) { return std::hypot(v.x, v.y); }
+
 bool pointInTriangle2D(const Vec2d& p, const Vec2d& a, const Vec2d& b, const Vec2d& c) {
-    const f64 d1 = cross2(b - a, p - a);
-    const f64 d2 = cross2(c - b, p - b);
-    const f64 d3 = cross2(a - c, p - c);
-    const bool hasNeg = (d1 < -1e-11) || (d2 < -1e-11) || (d3 < -1e-11);
-    const bool hasPos = (d1 > 1e-11) || (d2 > 1e-11) || (d3 > 1e-11);
+    const Vec2d ab = b - a;
+    const Vec2d bc = c - b;
+    const Vec2d ca = a - c;
+    const f64 area2 = std::abs(cross2(ab, c - a));
+    const f64 edgeScale = std::max({len2(ab), len2(bc), len2(ca)});
+    if (!(area2 > 1e-24 * edgeScale * edgeScale)) return false;
+    const f64 d1 = cross2(ab, p - a);
+    const f64 d2 = cross2(bc, p - b);
+    const f64 d3 = cross2(ca, p - c);
+    const f64 tol = 1e-12 * std::max({
+        area2,
+        len2(ab) * len2(p - a),
+        len2(bc) * len2(p - b),
+        len2(ca) * len2(p - c)
+    });
+    const bool hasNeg = (d1 < -tol) || (d2 < -tol) || (d3 < -tol);
+    const bool hasPos = (d1 > tol) || (d2 > tol) || (d3 > tol);
     return !(hasNeg && hasPos);
 }
 
 bool segmentsIntersect2D(const Vec2d& a0, const Vec2d& a1, const Vec2d& b0, const Vec2d& b1, f64& outT) {
     const Vec2d r = a1 - a0;
     const Vec2d s = b1 - b0;
+    const f64 rLen = len2(r);
+    const f64 sLen = len2(s);
     const f64 denom = cross2(r, s);
-    if (std::abs(denom) <= 1e-13) return false;
+    if (!(rLen > 0.0 && sLen > 0.0) || std::abs(denom) <= 1e-13 * rLen * sLen) return false;
     const Vec2d qp = b0 - a0;
     const f64 t = cross2(qp, s) / denom;
     const f64 u = cross2(qp, r) / denom;
@@ -262,15 +307,17 @@ bool trianglesIntersect(const Vec3d a[3], const Vec3d b[3], Vec3d& outPoint) {
     for (int j = 0; j < 3; ++j) {
         if (segmentIntersectsTriangle(b[j], b[(j + 1) % 3], a[0], a[1], a[2], outPoint)) return true;
     }
-    // Check coplanar overlap.
+    // Check coplanar overlap with scale-relative plane distance threshold (no false hits on parallel gaps).
     const Vec3d na = cross(a[1] - a[0], a[2] - a[0]);
     const f64 naLen = length(na);
-    if (naLen > 1e-14) {
+    const f64 maxEdgeA = std::max({length(a[1] - a[0]), length(a[2] - a[0]), length(a[2] - a[1])});
+    if (maxEdgeA > 0.0 && naLen > 1e-13 * maxEdgeA * maxEdgeA) {
         const Vec3d n = na * (1.0 / naLen);
+        const f64 planeTol = 1e-13 * std::max(maxEdgeA, 1e-30);
         const f64 d0 = std::abs(dot(b[0] - a[0], n));
         const f64 d1 = std::abs(dot(b[1] - a[0], n));
         const f64 d2 = std::abs(dot(b[2] - a[0], n));
-        if (d0 <= 1e-9 && d1 <= 1e-9 && d2 <= 1e-9) {
+        if (d0 <= planeTol && d1 <= planeTol && d2 <= planeTol) {
             if (coplanarTrianglesIntersect(a, b, n, outPoint)) return true;
         }
     }
@@ -359,7 +406,7 @@ struct TriBvh {
 
         const f64 maxExt = axis == 0 ? ext.x : (axis == 1 ? ext.y : ext.z);
         u32 mid = start + count / 2u;
-        if (maxExt > 1e-12) {
+        if (maxExt > 0.0) {
             const f64 splitVal = axis == 0
                 ? 0.5 * (cBounds.mn.x + cBounds.mx.x)
                 : (axis == 1 ? 0.5 * (cBounds.mn.y + cBounds.mx.y) : 0.5 * (cBounds.mn.z + cBounds.mx.z));
@@ -387,25 +434,25 @@ struct TriBvh {
 };
 
 struct NodePairItem {
-    f64 distSq;
+    f64 dist;
     u32 nodeA;
     u32 nodeB;
-    bool operator>(const NodePairItem& o) const { return distSq > o.distSq; }
+    bool operator>(const NodePairItem& o) const { return dist > o.dist; }
 };
 
-// Evaluates exact closest points between bvhA (shifted by shiftA) and bvhB, pruned by upperBoundSq.
+// Evaluates exact closest points between bvhA (shifted by shiftA) and bvhB, pruned by upperBoundDist.
 ClosestPointsResult bvhPairDistance(const TriBvh& bvhA, const TriBvh& bvhB,
-                                    const Vec3d& shiftA, f64 upperBoundSq = kInf) {
+                                    const Vec3d& shiftA, f64 upperBoundDist = kInf) {
     ClosestPointsResult best{};
     if (bvhA.empty() || bvhB.empty()) return best;
 
     const Box3d rootA = bvhA.rootBox.shifted(shiftA);
-    const f64 rootD2 = boxBoxDistSq(rootA, bvhB.rootBox);
-    if (rootD2 >= upperBoundSq) return best;
+    const f64 rootD = boxBoxDist(rootA, bvhB.rootBox);
+    if (rootD >= upperBoundDist) return best;
 
-    f64 bestDistSq = upperBoundSq;
+    f64 bestDist = upperBoundDist;
     std::priority_queue<NodePairItem, std::vector<NodePairItem>, std::greater<NodePairItem>> pq;
-    pq.push({rootD2, 0u, 0u});
+    pq.push({rootD, 0u, 0u});
 
     const ClearanceMesh& mA = *bvhA.mesh;
     const ClearanceMesh& mB = *bvhB.mesh;
@@ -413,7 +460,7 @@ ClosestPointsResult bvhPairDistance(const TriBvh& bvhA, const TriBvh& bvhB,
     while (!pq.empty()) {
         const NodePairItem cur = pq.top();
         pq.pop();
-        if (cur.distSq >= bestDistSq) break;
+        if (cur.dist >= bestDist) break;
 
         const TriBvh::Node& nA = bvhA.nodes[cur.nodeA];
         const TriBvh::Node& nB = bvhB.nodes[cur.nodeB];
@@ -430,16 +477,16 @@ ClosestPointsResult bvhPairDistance(const TriBvh& bvhA, const TriBvh& bvhB,
 
                 for (u32 ib = nB.left; ib < nB.left + nB.count; ++ib) {
                     const u32 tB = bvhB.triOrder[ib];
-                    if (boxBoxDistSq(tbA, bvhB.triBoxes[tB]) >= bestDistSq) continue;
+                    if (boxBoxDist(tbA, bvhB.triBoxes[tB]) >= bestDist) continue;
 
                     const Vec3d& b0 = mB.vertices[mB.indices[tB * 3u + 0u]];
                     const Vec3d& b1 = mB.vertices[mB.indices[tB * 3u + 1u]];
                     const Vec3d& b2 = mB.vertices[mB.indices[tB * 3u + 2u]];
 
                     const ClosestPointsResult res = triangleTriangleDistance(a0, a1, a2, b0, b1, b2);
-                    const f64 d2 = res.distance * res.distance;
-                    if (!best.valid || d2 < bestDistSq) {
-                        bestDistSq       = d2;
+                    if (!res.valid) continue;
+                    if (!best.valid || res.distance < bestDist) {
+                        bestDist         = res.distance;
                         best             = res;
                         best.idA         = mA.id;
                         best.idB         = mB.id;
@@ -447,7 +494,7 @@ ClosestPointsResult bvhPairDistance(const TriBvh& bvhA, const TriBvh& bvhB,
                         best.occurrenceB = mB.occurrenceId;
                         best.triA        = tA;
                         best.triB        = tB;
-                        if (best.intersecting || bestDistSq == 0.0) {
+                        if (best.intersecting || bestDist == 0.0) {
                             best.distance = 0.0;
                             return best;
                         }
@@ -457,25 +504,147 @@ ClosestPointsResult bvhPairDistance(const TriBvh& bvhA, const TriBvh& bvhB,
             continue;
         }
 
-        const bool splitA = !leafA && (leafB || nA.box.extentSq() >= nB.box.extentSq());
+        const bool splitA = !leafA && (leafB || nA.box.extentMax() >= nB.box.extentMax());
         if (splitA) {
             const u32 c0 = nA.left;
             const u32 c1 = nA.right;
-            const f64 d0 = boxBoxDistSq(bvhA.nodes[c0].box.shifted(shiftA), nB.box);
-            const f64 d1 = boxBoxDistSq(bvhA.nodes[c1].box.shifted(shiftA), nB.box);
-            if (d0 < bestDistSq) pq.push({d0, c0, cur.nodeB});
-            if (d1 < bestDistSq) pq.push({d1, c1, cur.nodeB});
+            const f64 d0 = boxBoxDist(bvhA.nodes[c0].box.shifted(shiftA), nB.box);
+            const f64 d1 = boxBoxDist(bvhA.nodes[c1].box.shifted(shiftA), nB.box);
+            if (d0 < bestDist) pq.push({d0, c0, cur.nodeB});
+            if (d1 < bestDist) pq.push({d1, c1, cur.nodeB});
         } else {
             const u32 c0 = nB.left;
             const u32 c1 = nB.right;
             const Box3d boxA = nA.box.shifted(shiftA);
-            const f64 d0 = boxBoxDistSq(boxA, bvhB.nodes[c0].box);
-            const f64 d1 = boxBoxDistSq(boxA, bvhB.nodes[c1].box);
-            if (d0 < bestDistSq) pq.push({d0, cur.nodeA, c0});
-            if (d1 < bestDistSq) pq.push({d1, cur.nodeA, c1});
+            const f64 d0 = boxBoxDist(boxA, bvhB.nodes[c0].box);
+            const f64 d1 = boxBoxDist(boxA, bvhB.nodes[c1].box);
+            if (d0 < bestDist) pq.push({d0, cur.nodeA, c0});
+            if (d1 < bestDist) pq.push({d1, cur.nodeA, c1});
         }
     }
     return best;
+}
+
+// Exact minimum distance over s in [0, 1] between translating triangle A + s*delta and static triangle B:
+// min_{s in [0, 1]} dist(A + s*delta, B) == dist(Prism(A, delta), B).
+f64 sweptTriTriDistance(const Vec3d& a0, const Vec3d& a1, const Vec3d& a2,
+                        const Vec3d& delta,
+                        const Vec3d& b0, const Vec3d& b1, const Vec3d& b2,
+                        f64 earlyExitThresh, bool earlyExit) {
+    if (!(safeNorm3(delta.x, delta.y, delta.z) > 1e-15)) {
+        return triangleTriangleDistance(a0, a1, a2, b0, b1, b2).distance;
+    }
+    // Check if b0 lies strictly inside the swept triangular prism (then B intersects Prism).
+    Vec3d insideHit{};
+    if (segmentIntersectsTriangleWorld(b0, b0 - delta, a0, a1, a2, insideHit)) {
+        return 0.0;
+    }
+    const Vec3d p0 = a0 + delta;
+    const Vec3d p1 = a1 + delta;
+    const Vec3d p2 = a2 + delta;
+    const Vec3d faces[8][3] = {
+        {a0, a1, a2},
+        {p0, p1, p2},
+        {a0, a1, p1}, {a0, p1, p0},
+        {a1, a2, p2}, {a1, p2, p1},
+        {a2, a0, p0}, {a2, p0, p2}
+    };
+    f64 best = kInf;
+    for (int f = 0; f < 8; ++f) {
+        const ClosestPointsResult r = triangleTriangleDistance(faces[f][0], faces[f][1], faces[f][2], b0, b1, b2);
+        if (!r.valid) continue;
+        if (r.intersecting || r.distance == 0.0) return 0.0;
+        if (r.distance < best) {
+            best = r.distance;
+            if (earlyExit && best <= earlyExitThresh) return best;
+        }
+    }
+    return best;
+}
+
+// Exact minimum distance over t in [min(t0, t1), max(t0, t1)] between translating bvhA and static bvhB.
+f64 bvhPairSweptMinDist(const TriBvh& bvhA, const TriBvh& bvhB,
+                        const Vec3d& dir, f64 t0, f64 t1,
+                        f64 upperBoundDist, bool earlyExitAtBound) {
+    if (bvhA.empty() || bvhB.empty()) return kInf;
+    const f64 tLo = std::min(t0, t1);
+    const f64 tHi = std::max(t0, t1);
+    const Vec3d shift0 = dir * tLo;
+    const Vec3d shift1 = dir * tHi;
+    const Vec3d delta  = dir * (tHi - tLo);
+    auto sweptBox = [&](const Box3d& bx) -> Box3d {
+        Box3d sb = bx.shifted(shift0);
+        sb.expand(bx.shifted(shift1));
+        return sb;
+    };
+
+    const f64 limit = earlyExitAtBound ? std::nextafter(upperBoundDist, kInf) : upperBoundDist;
+    const f64 rootD = boxBoxDist(sweptBox(bvhA.rootBox), bvhB.rootBox);
+    if (rootD >= limit) return kInf;
+
+    f64 bestDist = limit;
+    std::priority_queue<NodePairItem, std::vector<NodePairItem>, std::greater<NodePairItem>> pq;
+    pq.push({rootD, 0u, 0u});
+
+    const ClearanceMesh& mA = *bvhA.mesh;
+    const ClearanceMesh& mB = *bvhB.mesh;
+
+    while (!pq.empty()) {
+        const NodePairItem cur = pq.top();
+        pq.pop();
+        if (cur.dist >= bestDist) break;
+
+        const TriBvh::Node& nA = bvhA.nodes[cur.nodeA];
+        const TriBvh::Node& nB = bvhB.nodes[cur.nodeB];
+        const bool leafA = (nA.count > 0u);
+        const bool leafB = (nB.count > 0u);
+
+        if (leafA && leafB) {
+            for (u32 ia = nA.left; ia < nA.left + nA.count; ++ia) {
+                const u32 tA = bvhA.triOrder[ia];
+                const Box3d tbA = sweptBox(bvhA.triBoxes[tA]);
+                const Vec3d a0 = mA.vertices[mA.indices[tA * 3u + 0u]] + shift0;
+                const Vec3d a1 = mA.vertices[mA.indices[tA * 3u + 1u]] + shift0;
+                const Vec3d a2 = mA.vertices[mA.indices[tA * 3u + 2u]] + shift0;
+
+                for (u32 ib = nB.left; ib < nB.left + nB.count; ++ib) {
+                    const u32 tB = bvhB.triOrder[ib];
+                    if (boxBoxDist(tbA, bvhB.triBoxes[tB]) >= bestDist) continue;
+
+                    const Vec3d& b0 = mB.vertices[mB.indices[tB * 3u + 0u]];
+                    const Vec3d& b1 = mB.vertices[mB.indices[tB * 3u + 1u]];
+                    const Vec3d& b2 = mB.vertices[mB.indices[tB * 3u + 2u]];
+
+                    const f64 d = sweptTriTriDistance(a0, a1, a2, delta, b0, b1, b2, upperBoundDist, earlyExitAtBound);
+                    if (d < bestDist) {
+                        bestDist = d;
+                        if (bestDist == 0.0) return 0.0;
+                        if (earlyExitAtBound && bestDist <= upperBoundDist) return bestDist;
+                    }
+                }
+            }
+            continue;
+        }
+
+        const bool splitA = !leafA && (leafB || nA.box.extentMax() >= nB.box.extentMax());
+        if (splitA) {
+            const u32 c0 = nA.left;
+            const u32 c1 = nA.right;
+            const f64 d0 = boxBoxDist(sweptBox(bvhA.nodes[c0].box), nB.box);
+            const f64 d1 = boxBoxDist(sweptBox(bvhA.nodes[c1].box), nB.box);
+            if (d0 < bestDist) pq.push({d0, c0, cur.nodeB});
+            if (d1 < bestDist) pq.push({d1, c1, cur.nodeB});
+        } else {
+            const u32 c0 = nB.left;
+            const u32 c1 = nB.right;
+            const Box3d boxA = sweptBox(nA.box);
+            const f64 d0 = boxBoxDist(boxA, bvhB.nodes[c0].box);
+            const f64 d1 = boxBoxDist(boxA, bvhB.nodes[c1].box);
+            if (d0 < bestDist) pq.push({d0, cur.nodeA, c0});
+            if (d1 < bestDist) pq.push({d1, cur.nodeA, c1});
+        }
+    }
+    return bestDist;
 }
 
 bool isPairExcluded(const std::string& idA, const std::string& idB,
@@ -532,23 +701,44 @@ ClearanceMesh buildClearanceMesh(std::string id,
 ClosestPointsResult triangleTriangleDistance(const Vec3d& a0, const Vec3d& a1, const Vec3d& a2,
                                              const Vec3d& b0, const Vec3d& b1, const Vec3d& b2) {
     ClosestPointsResult out{};
-    out.valid = true;
+    const Vec3d rawA[3] = {a0, a1, a2};
+    const Vec3d rawB[3] = {b0, b1, b2};
+    const Vec3d origin = a0;
 
-    const Vec3d a[3] = {a0, a1, a2};
-    const Vec3d b[3] = {b0, b1, b2};
+    Vec3d da[3], db[3];
+    f64 scale = 0.0;
+    for (int i = 0; i < 3; ++i) {
+        da[i] = rawA[i] - origin;
+        db[i] = rawB[i] - origin;
+        scale = std::max({scale, std::abs(da[i].x), std::abs(da[i].y), std::abs(da[i].z),
+                          std::abs(db[i].x), std::abs(db[i].y), std::abs(db[i].z)});
+    }
+    if (!std::isfinite(scale)) return out;
+    out.valid = true;
+    if (scale == 0.0) {
+        out.intersecting = true;
+        out.distance = 0.0;
+        out.pointA = origin;
+        out.pointB = origin;
+        return out;
+    }
+
+    const f64 invScale = 1.0 / scale;
+    const Vec3d a[3] = {da[0] * invScale, da[1] * invScale, da[2] * invScale};
+    const Vec3d b[3] = {db[0] * invScale, db[1] * invScale, db[2] * invScale};
 
     Vec3d hitPt{};
     if (trianglesIntersect(a, b, hitPt)) {
         out.intersecting = true;
         out.distance = 0.0;
-        out.pointA = hitPt;
-        out.pointB = hitPt;
+        out.pointA = origin + hitPt * scale;
+        out.pointB = out.pointA;
         return out;
     }
 
     f64 bestD2 = kInf;
-    Vec3d bestA = a0;
-    Vec3d bestB = b0;
+    Vec3d bestA = a[0];
+    Vec3d bestB = b[0];
 
     // 9 edge-edge closest point pairs
     for (int i = 0; i < 3; ++i) {
@@ -569,7 +759,7 @@ ClosestPointsResult triangleTriangleDistance(const Vec3d& a0, const Vec3d& a1, c
 
     // 3 vertices of A vs triangle B
     for (int i = 0; i < 3; ++i) {
-        const Vec3d q = closestPointOnTriangle(a[i], b0, b1, b2);
+        const Vec3d q = closestPointOnTriangle(a[i], b[0], b[1], b[2]);
         const f64 d2 = distSq(a[i], q);
         if (d2 < bestD2) {
             bestD2 = d2;
@@ -580,7 +770,7 @@ ClosestPointsResult triangleTriangleDistance(const Vec3d& a0, const Vec3d& a1, c
 
     // 3 vertices of B vs triangle A
     for (int j = 0; j < 3; ++j) {
-        const Vec3d p = closestPointOnTriangle(b[j], a0, a1, a2);
+        const Vec3d p = closestPointOnTriangle(b[j], a[0], a[1], a[2]);
         const f64 d2 = distSq(p, b[j]);
         if (d2 < bestD2) {
             bestD2 = d2;
@@ -589,10 +779,11 @@ ClosestPointsResult triangleTriangleDistance(const Vec3d& a0, const Vec3d& a1, c
         }
     }
 
-    out.distance = std::sqrt(std::max(0.0, bestD2));
-    out.intersecting = (out.distance <= 1e-12);
-    out.pointA = bestA;
-    out.pointB = bestB;
+    const f64 normDist = std::sqrt(std::max(0.0, bestD2));
+    out.distance = normDist * scale;
+    out.intersecting = (normDist <= 1e-13);
+    out.pointA = origin + bestA * scale;
+    out.pointB = origin + bestB * scale;
     return out;
 }
 
@@ -613,7 +804,7 @@ ClosestPointsResult computeClosestPoints(const std::vector<ClearanceMesh>& setA,
     for (size_t j = 0; j < setB.size(); ++j) bvhB[j].build(setB[j]);
 
     struct MeshPair {
-        f64    lbSq;
+        f64    lb;
         size_t i;
         size_t j;
     };
@@ -628,24 +819,23 @@ ClosestPointsResult computeClosestPoints(const std::vector<ClearanceMesh>& setA,
                 ++excluded;
                 continue;
             }
-            pairs.push_back({boxBoxDistSq(boxA, bvhB[j].rootBox), i, j});
+            pairs.push_back({boxBoxDist(boxA, bvhB[j].rootBox), i, j});
         }
     }
     std::sort(pairs.begin(), pairs.end(), [](const MeshPair& x, const MeshPair& y) {
-        return x.lbSq < y.lbSq;
+        return x.lb < y.lb;
     });
 
-    f64 bestDistSq = kInf;
+    f64 bestDist = kInf;
     for (const auto& mp : pairs) {
         ++checked;
-        if (mp.lbSq >= bestDistSq) continue;
-        const ClosestPointsResult res = bvhPairDistance(bvhA[mp.i], bvhB[mp.j], shiftA, bestDistSq);
+        if (mp.lb >= bestDist) continue;
+        const ClosestPointsResult res = bvhPairDistance(bvhA[mp.i], bvhB[mp.j], shiftA, bestDist);
         if (res.valid) {
-            const f64 d2 = res.distance * res.distance;
-            if (!globalBest.valid || d2 < bestDistSq) {
-                bestDistSq = d2;
+            if (!globalBest.valid || res.distance < bestDist) {
+                bestDist = res.distance;
                 globalBest = res;
-                if (globalBest.intersecting || bestDistSq == 0.0) break;
+                if (globalBest.intersecting || bestDist == 0.0) break;
             }
         }
     }
@@ -659,8 +849,13 @@ SweptClearanceResult computeSweptClearance(const std::vector<ClearanceMesh>& mov
                                            const std::vector<ClearanceMesh>& staticSet,
                                            const SweptClearanceOptions& options) {
     SweptClearanceResult out{};
-    const f64 dirLen = length(options.direction);
-    if (dirLen <= 1e-12) return out;
+    if (!std::isfinite(options.direction.x) || !std::isfinite(options.direction.y) || !std::isfinite(options.direction.z) ||
+        !std::isfinite(options.travelMin) || !std::isfinite(options.travelMax) ||
+        !std::isfinite(options.clearanceMargin) || !std::isfinite(options.tolerance)) {
+        return out;
+    }
+    const f64 dirLen = safeNorm3(options.direction.x, options.direction.y, options.direction.z);
+    if (!(dirLen > 1e-12) || !std::isfinite(dirLen)) return out;
     const Vec3d dir = options.direction * (1.0 / dirLen);
 
     const f64 tStart = options.travelMin;
@@ -698,7 +893,7 @@ SweptClearanceResult computeSweptClearance(const std::vector<ClearanceMesh>& mov
                 ++out.excludedPairs;
                 continue;
             }
-            const f64 lb = std::sqrt(boxBoxDistSq(sweptBoxA, bvhB[j].rootBox));
+            const f64 lb = boxBoxDist(sweptBoxA, bvhB[j].rootBox);
             pairs.push_back({lb, i, j});
         }
     }
@@ -776,163 +971,94 @@ SweptClearanceResult computeSweptClearance(const std::vector<ClearanceMesh>& mov
             continue;
         }
 
-        // Exact 1-Lipschitz Piyavskii-Shubert search for global minimum on [tLo, tHi].
         const ClosestPointsResult rStart = evalPairAt(a, b, tStart);
         const ClosestPointsResult rEnd   = evalPairAt(a, b, tEnd);
         recordGlobalMin(rStart, tStart);
         recordGlobalMin(rEnd, tEnd);
 
+        // Exact continuous collision binary search using swept-prism BVH minimum distance.
+        // Converges in O(log(span/tol)) even at arbitrarily shallow grazing angles.
         if (rStart.valid && rStart.distance <= margin + tol) {
             recordFirstContact(rStart, tStart);
         } else if (sp.sweptLb <= margin + tol && bestContactProgress > 0.0) {
-            // Exact conservative advancement + 1-Lipschitz leftmost branch-and-bound for earliest contact.
-            // Parameterize by s in [0, span], where t(s) = tStart + s * stepSign, so earliest contact = min s!
             const f64 span = std::min(std::abs(tEnd - tStart), bestContactProgress);
             const f64 stepSign = reverseOrder ? -1.0 : 1.0;
-
-            struct ContactSeg {
-                f64 s0, s1;
-                f64 d0, d1;
-                bool operator>(const ContactSeg& o) const { return s0 > o.s0; }
+            const f64 contactThresh = margin + 1e-12;
+            auto hasContact = [&](f64 s0, f64 s1) -> bool {
+                const f64 ta = tStart + stepSign * s0;
+                const f64 tb = tStart + stepSign * s1;
+                return bvhPairSweptMinDist(a, b, dir, ta, tb, contactThresh, true) <= contactThresh;
             };
-            std::priority_queue<ContactSeg, std::vector<ContactSeg>, std::greater<ContactSeg>> cq;
-            const ClosestPointsResult rCap = (span < std::abs(tEnd - tStart) - 1e-12)
-                ? evalPairAt(a, b, tStart + stepSign * span)
-                : rEnd;
-            recordGlobalMin(rCap, tStart + stepSign * span);
-            if (rStart.valid && rCap.valid) {
-                cq.push({0.0, span, rStart.distance, rCap.distance});
-            }
-
-            constexpr u32 kMaxContactIters = 512u;
-            u32 iter = 0u;
-            while (!cq.empty() && iter < kMaxContactIters) {
-                ContactSeg seg = cq.top();
-                cq.pop();
-                if (seg.s0 >= bestContactProgress) break;
-
-                // Lower bound on [s0, s1] for 1-Lipschitz distance function:
-                const f64 lb = 0.5 * (seg.d0 + seg.d1 - (seg.s1 - seg.s0));
-                if (lb > margin + tol) continue;
-
-                // Conservative advancement: no contact can occur in [s0, s0 + (d0 - margin)).
-                const f64 adv = seg.d0 - margin;
-                if (adv > tol) {
-                    const f64 nextS = seg.s0 + adv;
-                    if (nextS >= seg.s1 - 1e-12) {
-                        if (seg.d1 <= margin + tol) {
-                            const f64 tHit = tStart + stepSign * seg.s1;
-                            const ClosestPointsResult rh = evalPairAt(a, b, tHit);
-                            recordGlobalMin(rh, tHit);
-                            if (rh.valid && rh.distance <= margin + tol) {
-                                recordFirstContact(rh, tHit);
-                                break;
-                            }
-                        }
-                        continue;
+            if (hasContact(0.0, span)) {
+                f64 lo = 0.0;
+                f64 hi = span;
+                for (u32 iter = 0u; iter < 64u && (hi - lo) > 0.5 * tol; ++iter) {
+                    const f64 mid = 0.5 * (lo + hi);
+                    if (hasContact(lo, mid)) {
+                        hi = mid;
+                    } else {
+                        lo = mid;
                     }
-                    const f64 tNext = tStart + stepSign * nextS;
-                    const ClosestPointsResult rn = evalPairAt(a, b, tNext);
-                    ++iter;
-                    recordGlobalMin(rn, tNext);
-                    if (!rn.valid) continue;
-                    if (rn.distance <= margin + tol) {
-                        recordFirstContact(rn, tNext);
-                        break;
+                }
+                // Check hi as well so minClearance records exact contact (e.g. dist == 0) when crossing margin.
+                const f64 candS[3] = {lo, 0.5 * (lo + hi), hi};
+                bool recorded = false;
+                for (f64 cs : candS) {
+                    const f64 tCand = tStart + stepSign * cs;
+                    const ClosestPointsResult rc = evalPairAt(a, b, tCand);
+                    recordGlobalMin(rc, tCand);
+                    if (!recorded && rc.valid && rc.distance <= margin + tol) {
+                        recordFirstContact(rc, tCand);
+                        recorded = true;
                     }
-                    cq.push({nextS, seg.s1, rn.distance, seg.d1});
-                    continue;
                 }
-
-                // Here d0 <= margin + tol: contact at s0!
-                if (seg.d0 <= margin + tol) {
-                    const f64 tHit = tStart + stepSign * seg.s0;
-                    const ClosestPointsResult rh = evalPairAt(a, b, tHit);
-                    recordGlobalMin(rh, tHit);
-                    recordFirstContact(rh, tHit);
-                    break;
-                }
-
-                // Subdivide at predicted minimum point (clamped for guaranteed shrinkage).
-                if (seg.s1 - seg.s0 <= tol) {
-                    if (seg.d1 <= margin + tol) {
-                        const f64 tHit = tStart + stepSign * seg.s1;
-                        const ClosestPointsResult rh = evalPairAt(a, b, tHit);
-                        recordGlobalMin(rh, tHit);
-                        recordFirstContact(rh, tHit);
-                        break;
-                    }
-                    continue;
-                }
-
-                f64 sMid = 0.5 * (seg.s0 + seg.s1 + seg.d0 - seg.d1);
-                const f64 pad = 0.1 * (seg.s1 - seg.s0);
-                sMid = std::clamp(sMid, seg.s0 + pad, seg.s1 - pad);
-                const f64 tMid = tStart + stepSign * sMid;
-                const ClosestPointsResult rm = evalPairAt(a, b, tMid);
-                ++iter;
-                recordGlobalMin(rm, tMid);
-                if (!rm.valid) continue;
-
-                const f64 lbLeft = 0.5 * (seg.d0 + rm.distance - (sMid - seg.s0));
-                if (lbLeft <= margin + tol) {
-                    cq.push({seg.s0, sMid, seg.d0, rm.distance});
-                }
-                if (rm.distance <= margin + tol) {
-                    recordFirstContact(rm, tMid);
-                    // Still keep left subsegment in queue in case an earlier contact exists!
-                } else {
-                    const f64 lbRight = 0.5 * (rm.distance + seg.d1 - (seg.s1 - sMid));
-                    if (lbRight <= margin + tol && sMid < bestContactProgress) {
-                        cq.push({sMid, seg.s1, rm.distance, seg.d1});
-                    }
+                if (!recorded) {
+                    const f64 tMid = tStart + stepSign * (0.5 * (lo + hi));
+                    const ClosestPointsResult rc = evalPairAt(a, b, tMid);
+                    recordGlobalMin(rc, tMid);
+                    if (rc.valid) recordFirstContact(rc, tMid);
                 }
             }
         }
 
-        // Now refine exact global minimum clearance for this pair if it can beat `globalMinDist`.
-        if (sp.sweptLb < globalMinDist - tol && rStart.valid && rEnd.valid) {
-            struct MinSeg {
-                f64 lb;
-                f64 a, b;
-                f64 da, db;
-                bool operator>(const MinSeg& o) const { return lb > o.lb; }
-            };
-            std::priority_queue<MinSeg, std::vector<MinSeg>, std::greater<MinSeg>> mq;
-            const f64 dLo = reverseOrder ? rEnd.distance : rStart.distance;
-            const f64 dHi = reverseOrder ? rStart.distance : rEnd.distance;
-            const f64 rootLb = std::max(sp.sweptLb, 0.5 * (dLo + dHi - (tHi - tLo)));
+        // Refine exact global minimum clearance for this pair using swept-prism lower bounds.
+        if (sp.sweptLb < globalMinDist - tol && rStart.valid && rEnd.valid && globalMinDist > 1e-12) {
+            const f64 rootLb = bvhPairSweptMinDist(a, b, dir, tLo, tHi, globalMinDist, false);
             if (rootLb < globalMinDist - tol) {
-                mq.push({rootLb, tLo, tHi, dLo, dHi});
-            }
+                struct MinSeg {
+                    f64 lb;
+                    f64 a, b;
+                    bool operator>(const MinSeg& o) const { return lb > o.lb; }
+                };
+                std::priority_queue<MinSeg, std::vector<MinSeg>, std::greater<MinSeg>> mq;
+                mq.push({rootLb, tLo, tHi});
 
-            constexpr u32 kMaxMinIters = 512u;
-            u32 iter = 0u;
-            while (!mq.empty() && iter < kMaxMinIters) {
-                const MinSeg seg = mq.top();
-                mq.pop();
-                if (seg.lb >= globalMinDist - tol) break;
-                if (seg.b - seg.a <= tol) continue;
+                constexpr u32 kMaxMinIters = 128u;
+                u32 iter = 0u;
+                while (!mq.empty() && iter < kMaxMinIters) {
+                    const MinSeg seg = mq.top();
+                    mq.pop();
+                    if (seg.lb >= globalMinDist - tol) break;
+                    if (seg.b - seg.a <= tol) continue;
 
-                f64 tMid = 0.5 * (seg.a + seg.b + seg.da - seg.db);
-                const f64 pad = 0.1 * (seg.b - seg.a);
-                tMid = std::clamp(tMid, seg.a + pad, seg.b - pad);
-                const ClosestPointsResult rm = evalPairAt(a, b, tMid);
-                ++iter;
-                if (!rm.valid) continue;
-                recordGlobalMin(rm, tMid);
-                if (rm.distance <= margin + tol) {
-                    recordFirstContact(rm, tMid);
-                }
-                if (globalMinDist <= 1e-12) break;
+                    const f64 tMid = 0.5 * (seg.a + seg.b);
+                    const ClosestPointsResult rm = evalPairAt(a, b, tMid);
+                    ++iter;
+                    if (!rm.valid) continue;
+                    recordGlobalMin(rm, tMid);
+                    if (rm.distance <= margin + tol) {
+                        recordFirstContact(rm, tMid);
+                    }
+                    if (globalMinDist <= 1e-12) break;
 
-                const f64 lbL = std::max(sp.sweptLb, 0.5 * (seg.da + rm.distance - (tMid - seg.a)));
-                if (lbL < globalMinDist - tol) {
-                    mq.push({lbL, seg.a, tMid, seg.da, rm.distance});
-                }
-                const f64 lbR = std::max(sp.sweptLb, 0.5 * (rm.distance + seg.db - (seg.b - tMid)));
-                if (lbR < globalMinDist - tol) {
-                    mq.push({lbR, tMid, seg.b, rm.distance, seg.db});
+                    const f64 lbL = bvhPairSweptMinDist(a, b, dir, seg.a, tMid, globalMinDist, false);
+                    if (lbL < globalMinDist - tol) {
+                        mq.push({lbL, seg.a, tMid});
+                    }
+                    const f64 lbR = bvhPairSweptMinDist(a, b, dir, tMid, seg.b, globalMinDist, false);
+                    if (lbR < globalMinDist - tol) {
+                        mq.push({lbR, tMid, seg.b});
+                    }
                 }
             }
         }

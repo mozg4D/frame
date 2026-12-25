@@ -3,6 +3,7 @@
 #include "core/pure_math.hpp"
 #include "core/slot_map.hpp"
 #include "scene/animation_eval.hpp"
+#include "scene/morph_math.hpp"
 #include "core/types.hpp"
 #include "core/utf8_path.hpp"
 #include "editor/command_bus.hpp"
@@ -21047,6 +21048,267 @@ static void testAxisTravelBeltStockAndSurfaces(JobSystem& jobs) {
         const auto expReject = bus.dispatch("scene.export", {{"strictMaterials", true}});
         CHECK(!expReject.ok && expReject.message.find("MATERIAL_UNRESOLVED") != std::string::npos,
               "scene.export with strictMaterials:true rejects unresolved surface");
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. Slice 6 Engineering, Hierarchy & Cloner Precision Regressions
+    //    (B-10, B-11, B-14, B-20, B-21, B-22)
+    // -------------------------------------------------------------------------
+    {
+        // B-10 & B-11: Exact LCA relative frames for Cloner, Instance, Nested Instance, Symmetry & SplinePatch at 2^54 mm
+        SceneStore s6;
+        Mat4d shearAnc = Mat4d::identity();
+        shearAnc.m[0] = 1.5; shearAnc.m[1] = 0.2;
+        shearAnc.m[4] = 0.125; shearAnc.m[5] = 1.2; shearAnc.m[6] = 0.3;
+        shearAnc.m[9] = 0.25; shearAnc.m[10] = 0.8;
+        shearAnc.m[12] = static_cast<f64>(1ULL << 54);
+        shearAnc.m[13] = 42.25;
+        shearAnc.m[14] = 35.125;
+
+        EntityCreateDesc ad{};
+        ad.kind = EntityKind::Group;
+        ad.name = "FarShearedAnc";
+        ad.local = SceneFrame::fromMm(shearAnc);
+        const EntityId anc = s6.createEntity(ad);
+
+        EntityCreateDesc srcd{};
+        srcd.kind = EntityKind::Group;
+        srcd.name = "SourceGrp";
+        srcd.parent = anc;
+        srcd.local = SceneFrame::fromMm(Mat4d::translation({10.0, 0.0, 0.0}));
+        srcd.pivot = SceneFrame::fromMm(Mat4d::translation({1.0, 0.5, 0.0}));
+        const EntityId src = s6.createEntity(srcd);
+
+        EntityCreateDesc leafd{};
+        leafd.kind = EntityKind::Mesh;
+        leafd.name = "LeafMesh";
+        leafd.parent = src;
+        leafd.meshIndex = 0u;
+        leafd.local = SceneFrame::fromMm(Mat4d::translation({0.25, -0.5, 1.125}));
+        s6.createEntity(leafd);
+
+        EntityCreateDesc inst1d{};
+        inst1d.kind = EntityKind::Instance;
+        inst1d.name = "Inst1";
+        inst1d.parent = anc;
+        inst1d.local = SceneFrame::fromMm(Mat4d::translation({50.0, 10.0, 0.0}));
+        inst1d.pivot = SceneFrame::fromMm(Mat4d::translation({2.0, -1.0, 0.25}));
+        inst1d.instanceParams.sourceGuid = s6.guids()[s6.toDense(src)];
+        const EntityId inst1 = s6.createEntity(inst1d);
+
+        EntityCreateDesc inst2d{};
+        inst2d.kind = EntityKind::Instance;
+        inst2d.name = "Inst2";
+        inst2d.parent = anc;
+        inst2d.local = SceneFrame::fromMm(Mat4d::translation({120.0, -30.0, 15.0}));
+        inst2d.instanceParams.sourceGuid = s6.guids()[s6.toDense(inst1)];
+        const EntityId inst2 = s6.createEntity(inst2d);
+
+        EntityCreateDesc clnd{};
+        clnd.kind = EntityKind::Cloner;
+        clnd.name = "ClonerFarInput";
+        clnd.clonerParams.mode = ClonerMode::Linear;
+        clnd.clonerParams.countX = 2u;
+        clnd.clonerParams.spacing = {0.01, 0.0, 0.0};
+        const EntityId cln = s6.createEntity(clnd);
+
+        EntityCreateDesc inRootd{};
+        inRootd.kind = EntityKind::Group;
+        inRootd.name = "FarInput";
+        inRootd.parent = cln;
+        inRootd.local = SceneFrame::fromMm(Mat4d::translation({static_cast<f64>(1ULL << 54), 42.25, 35.125}));
+        inRootd.pivot = SceneFrame::fromMm(Mat4d::translation({1.0, 0.0, 0.0}));
+        const EntityId inRoot = s6.createEntity(inRootd);
+
+        EntityCreateDesc inLeafd{};
+        inLeafd.kind = EntityKind::Mesh;
+        inLeafd.name = "FarLeaf";
+        inLeafd.parent = inRoot;
+        inLeafd.meshIndex = 0u;
+        inLeafd.local = SceneFrame::fromMm(Mat4d::translation({0.25, 2.0, 0.0}));
+        s6.createEntity(inLeafd);
+
+        EntityCreateDesc patchd{};
+        patchd.kind = EntityKind::SplinePatch;
+        patchd.name = "FarPatch";
+        patchd.parent = anc;
+        patchd.local = SceneFrame::fromMm(Mat4d::translation({10.0, 0.0, 0.0}));
+        patchd.splinePatchParams = SplinePatchParams{};
+        const EntityId farPatch = s6.createEntity(patchd);
+
+        EntityCreateDesc profd{};
+        profd.kind = EntityKind::Spline;
+        profd.name = "FarProfile";
+        profd.parent = farPatch;
+        profd.local = SceneFrame::fromMm(Mat4d::translation({0.25, 1.5, 0.0}));
+        profd.splineData.cage.vertices = {{"v0", {0.0, 0.0, 0.0}}, {"v1", {0.01, 0.0, 0.0}}};
+        profd.splineData.cage.segments = {{"s0", 0u, 1u, {0, 0, 0}, {0, 0, 0}}};
+        s6.createEntity(profd);
+
+        s6.evaluateHierarchy(jobs);
+
+        std::vector<EvaluatedOccurrence> loc1, loc2, clnOccs;
+        CHECK(s6.collectGeneratorLocalOccurrencesFor(inst1, loc1, true) && loc1.size() == 1u &&
+              std::abs(loc1[0].world.m[12] * 1000.0 + 0.75) < 1e-12 &&
+              std::abs(loc1[0].world.m[13] * 1000.0 + 1.0) < 1e-12 &&
+              std::abs(loc1[0].world.m[14] * 1000.0 - 1.125) < 1e-12,
+              "B-11: Instance local occurrence exact under 2^54 sheared ancestor");
+        CHECK(s6.collectGeneratorLocalOccurrencesFor(inst2, loc2, true) && loc2.size() == 1u &&
+              std::abs(loc2[0].world.m[12] * 1000.0 + 2.75) < 1e-12 &&
+              std::abs(loc2[0].world.m[13] * 1000.0) < 1e-12 &&
+              std::abs(loc2[0].world.m[14] * 1000.0 - 0.875) < 1e-12,
+              "B-11: Nested Instance local occurrence exact under 2^54 sheared ancestor");
+        CHECK(s6.collectGeneratorOccurrencesFor(cln, clnOccs, true) && clnOccs.size() == 2u &&
+              std::abs(clnOccs[0].world.m[12] * 1000.0 + 0.75) < 1e-12 &&
+              std::abs(clnOccs[0].world.m[13] * 1000.0 - 2.0) < 1e-12 &&
+              std::abs(clnOccs[1].world.m[12] * 1000.0 - 9.25) < 1e-12,
+              "B-10: Cloner pivot cancellation exact for 2^54 mm input");
+        SceneStore::ProfileSurface psurf{};
+        CHECK(s6.buildGeneratorCage(farPatch, psurf, SceneStore::ProfilePurpose::Display) &&
+              !psurf.cage.vertices.empty() &&
+              std::abs(psurf.cage.vertices[0].pos.x * 1000.0 - 0.25) < 1e-12 &&
+              std::abs(psurf.cage.vertices[0].pos.y * 1000.0 - 1.5) < 1e-12,
+              "B-11: SplinePatch generator cage exact under 2^54 sheared ancestor");
+
+        // B-14: surfaceSampleWorldFrame & buildSurfaceCofactorMeasure at scale 1e160
+        const Mat4d bigW = Mat4d::scale({1e160, 1e160, 1e160});
+        const Mat4d bigInv = Mat4d::scale({1e-160, 1e-160, 1e-160});
+        f64 bigCols[9]{};
+        CHECK(buildSurfaceCofactorMeasure(bigW, bigCols), "B-14: cofactor measure succeeds at scale 1e160");
+        const Mat4d bigSf = surfaceSampleWorldFrame(bigW, bigInv, {0.0, 0.0, 0.0}, {0.0, 1.0, 0.0});
+        const f64 bigDet = dot(Vec3d{bigSf.m[0], bigSf.m[1], bigSf.m[2]},
+                               cross(Vec3d{bigSf.m[4], bigSf.m[5], bigSf.m[6]},
+                                     Vec3d{bigSf.m[8], bigSf.m[9], bigSf.m[10]}));
+        CHECK(std::isfinite(bigDet) && std::abs(bigDet - 1.0) < 1e-12,
+              "B-14: surfaceSampleWorldFrame keeps orthonormal det=1 at scale 1e160");
+
+        // B-20: scale-invariant clearance_kernel triangle predicates & grazing swept collision
+        {
+            const f64 sm = 1e-6;
+            const auto pierce = clearance::triangleTriangleDistance(
+                {0, 0, 0}, {sm, 0, 0}, {0.5 * sm, sm, 0},
+                {0.4 * sm, 0.3 * sm, -0.5 * sm}, {0.6 * sm, 0.3 * sm, -0.5 * sm}, {0.5 * sm, 0.3 * sm, 0.5 * sm});
+            CHECK(pierce.valid && pierce.intersecting && pierce.distance == 0.0,
+                  "B-20: micro-scale 1e-6 perpendicular pierce detected");
+
+            const f64 sd = 1e-7;
+            const auto disj = clearance::triangleTriangleDistance(
+                {0, 0, 0}, {sd, 0, 0}, {0, sd, 0},
+                {6 * sd, 0, 0}, {7 * sd, 0, 0}, {6 * sd, sd, 0});
+            CHECK(disj.valid && !disj.intersecting && std::abs(disj.distance - 5.0 * sd) < 1e-15,
+                  "B-20: micro-scale 1e-7 disjoint coplanar triangles stay disjoint");
+
+            const auto gap = clearance::triangleTriangleDistance(
+                {0, 0, 0}, {10, 0, 0}, {0, 10, 0},
+                {1, 1, 1e-10}, {5, 1, 1e-10}, {1, 5, 1e-10});
+            CHECK(gap.valid && !gap.intersecting && std::abs(gap.distance - 1e-10) < 1e-18,
+                  "B-20: parallel 1e-10 gap not falsely reported as coplanar hit");
+
+            const f64 sc = 1e-8;
+            const auto star = clearance::triangleTriangleDistance(
+                {0, -sc, 0}, {sc, sc, 0}, {-sc, sc, 0},
+                {0, 1.5 * sc, 0}, {sc, -0.5 * sc, 0}, {-sc, -0.5 * sc, 0});
+            CHECK(star.valid && star.intersecting && star.distance == 0.0,
+                  "B-20: micro-scale 1e-8 Star-of-David coplanar crossing detected");
+
+            const f64 B = 1e160;
+            const auto huge = clearance::triangleTriangleDistance(
+                {B, 0, 0}, {B + 1e155, 0, 0}, {B, 1e155, 0},
+                {B, 0, 1e155}, {B + 1e155, 0, 1e155}, {B, 1e155, 1e155});
+            CHECK(huge.valid && !huge.intersecting && std::abs(huge.distance - 1e155) < 1e143,
+                  "B-20: 1e160 triangles compute exact 1e155 separation without overflow");
+
+            clearance::ClearanceMesh mA{"A", "A", {{0, 0, 0}, {-0.1, 0, -0.1}, {-0.1, 0, 0.1}}, {0, 1, 2}};
+            const f64 rad01 = 0.1 * kPiD / 180.0;
+            const f64 slope01 = std::tan(rad01);
+            const f64 exactHit01 = 1.0 / slope01;
+            const f64 xEnd01 = exactHit01 + 2.0;
+            const f64 yEnd01 = 1.0 - xEnd01 * slope01;
+            clearance::ClearanceMesh mB{"B", "B", {
+                {0.0, 1.0, -10.0}, {xEnd01, yEnd01, -10.0}, {xEnd01, yEnd01, 10.0},
+                {0.0, 1.0, -10.0}, {xEnd01, yEnd01,  10.0}, {0.0, 1.0,  10.0}
+            }, {0, 1, 2, 3, 4, 5}};
+            clearance::SweptClearanceOptions optNan{};
+            optNan.direction = {std::numeric_limits<f64>::quiet_NaN(), 0.0, 0.0};
+            optNan.travelMin = 0.0;
+            optNan.travelMax = 100.0;
+            CHECK(!clearance::computeSweptClearance({mA}, {mB}, optNan).valid,
+                  "B-20: computeSweptClearance rejects NaN direction");
+
+            clearance::SweptClearanceOptions optGraze{};
+            optGraze.direction = {1.0, 0.0, 0.0};
+            optGraze.travelMin = 0.0;
+            optGraze.travelMax = xEnd01 + 50.0;
+            optGraze.clearanceMargin = 0.0;
+            optGraze.tolerance = 1e-6;
+            const auto gr = clearance::computeSweptClearance({mA}, {mB}, optGraze);
+            CHECK(gr.valid && !gr.clear && gr.firstContact.hit &&
+                  std::abs(gr.firstContact.travel - exactHit01) < 1e-5,
+                  "B-20: 0.1 deg shallow grazing collision pinpointed within 1e-5 mm");
+        }
+
+        // B-21: belt_routing skew 90 deg, vertical +Y open span, 90 deg auto wrapSign, antiparallel Möbius-free cage
+        {
+            belt_routing::BeltRouteInput skewIn{};
+            skewIn.closed = true;
+            skewIn.rollers = {
+                {"R0", {0, 0, 0},   {0, 1, 0}, 30.0, belt_routing::BeltSide::Tooth, +1, 90.0},
+                {"R1", {10, 80, 0}, {0, 0, 1}, 50.0, belt_routing::BeltSide::Tooth, +1, -90.0},
+            };
+            const auto skewOut = belt_routing::solveBeltRoute(skewIn);
+            CHECK(skewOut.ok && skewOut.spans.size() == 2u,
+                  "B-21: 90 deg skew pulleys with cB projecting inside rA solve cleanly");
+
+            belt_routing::BeltRouteInput vertIn{};
+            vertIn.closed = false;
+            vertIn.hasStartAttachment = true; vertIn.startAttachment = {0, 0, 0};
+            vertIn.hasEndAttachment   = true; vertIn.endAttachment   = {0, 100, 0};
+            const auto vertOut = belt_routing::solveBeltRoute(vertIn);
+            SplineCageData vertCage{};
+            CHECK(vertOut.ok && belt_routing::buildBeltSurfaceCage(vertOut, 5.0, vertCage) &&
+                  std::abs(dot(vertOut.spans[0].direction, vertOut.spans[0].startWidthDir)) < 1e-12 &&
+                  vertCage.vertices.size() >= 4u &&
+                  std::abs(length(vertCage.vertices[3].pos - vertCage.vertices[0].pos) - vertIn.section.width) < 1e-9,
+                  "B-21: vertical +Y open belt keeps full orthogonal width");
+
+            belt_routing::BeltRouteInput antiIn{};
+            antiIn.closed = true;
+            antiIn.rollers = {
+                {"R0", {0, 0, 0},   {0, +1, 0}, 20.0, belt_routing::BeltSide::Tooth, +1, 0.0},
+                {"R1", {100, 0, 0}, {0, -1, 0}, 20.0, belt_routing::BeltSide::Tooth, -1, 0.0},
+            };
+            const auto antiOut = belt_routing::solveBeltRoute(antiIn);
+            SplineCageData antiCage{};
+            bool noFlips = antiOut.ok && belt_routing::buildBeltSurfaceCage(antiOut, 5.0, antiCage) && antiCage.vertices.size() >= 8u;
+            if (noFlips) {
+                const size_t nR = antiCage.vertices.size() / 4u;
+                for (size_t ri = 0; ri < nR; ++ri) {
+                    const size_t rj = (ri + 1u) % nR;
+                    const Vec3d wI = antiCage.vertices[ri * 4u + 3u].pos - antiCage.vertices[ri * 4u].pos;
+                    const Vec3d wJ = antiCage.vertices[rj * 4u + 3u].pos - antiCage.vertices[rj * 4u].pos;
+                    if (dot(wI, wJ) < 0.0) noFlips = false;
+                }
+            }
+            CHECK(noFlips, "B-21: antiparallel rollers (+Y,-Y) surface cage has zero Möbius width flips");
+        }
+
+        // B-22: morph_math::samplePoseTrack delegates Bezier time inversion to anim::solveBezierTime
+        {
+            morph_math::PoseCurveTrack tr{};
+            morph_math::PoseCurveKey k0{};
+            k0.frame = 0; k0.v = {0.0, 0.0, 0.0}; k0.axes = {0}; k0.modesSoft = {true, true, true};
+            k0.toutMask = 1u; k0.tout = {0.0, 0.0, 0.0};
+            k0.houtMask = 1u; k0.hout = {0.0, 0.0, 0.0};
+            morph_math::PoseCurveKey k1{};
+            k1.frame = 100; k1.v = {100.0, 0.0, 0.0}; k1.axes = {0}; k1.modesSoft = {true, true, true};
+            k1.tinMask = 1u; k1.tin = {100.0, 0.0, 0.0};
+            k1.hinMask = 1u; k1.hin = {0.0, 0.0, 0.0};
+            tr.keys = {k0, k1};
+            const Vec3d mv = morph_math::samplePoseTrack(tr, 5e-10);
+            const f64 exactVal = 8.771053214638599e-6;
+            CHECK(std::abs(mv.x - exactVal) < 1e-14,
+                  "B-22: morph_math::samplePoseTrack matches analytic cubic Bezier at steep handle f=5e-10");
+        }
     }
 }
 

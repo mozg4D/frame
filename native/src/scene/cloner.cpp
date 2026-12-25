@@ -2,11 +2,24 @@
 
 namespace frame {
 
+namespace {
+
+Vec3d safeUnitVec(const Vec3d& v, const Vec3d& fallback) {
+    const f64 mx = std::max({std::abs(v.x), std::abs(v.y), std::abs(v.z)});
+    if (!(mx > 0.0) || !std::isfinite(mx)) return fallback;
+    const Vec3d s = v * (1.0 / mx);
+    const f64 sl = length(s);
+    if (!(sl > 0.0) || !std::isfinite(sl)) return fallback;
+    return s * (1.0 / sl);
+}
+
+} // namespace
+
 std::optional<std::pair<u64,u64>> clonerPathIndices(f64 length, f64 step, f64 offset, bool closed) {
     if (!std::isfinite(length) || !std::isfinite(step) || !std::isfinite(offset) ||
         length <= 0 || step <= 0) return {};
     const f64 nominal = std::max(1.0, std::floor(length / step + 1e-10) + (closed ? 0 : 1));
-    if (nominal > 9007199254740991.0) return {};
+    if (!std::isfinite(nominal) || nominal > 9007199254740991.0) return {};
     const auto count = static_cast<u64>(nominal);
     if (closed) return std::pair<u64,u64>{0, count};
     auto boundary = [&](bool end) {
@@ -31,12 +44,9 @@ Mat4d clonerPathFrame(Vec3d a, Vec3d b, f64 start, f64 end, f64 distance, bool t
 }
 
 Mat4d placementFrame(Vec3d point, Vec3d direction, bool normalMode) {
-    const f64 dl = length(direction);
-    const Vec3d x = (dl > 1e-12) ? (direction * (1.0 / dl)) : Vec3d{1.0, 0.0, 0.0};
+    const Vec3d x = safeUnitVec(direction, Vec3d{1.0, 0.0, 0.0});
     const Vec3d up = (std::abs(x.y) < 0.95) ? Vec3d{0.0, 1.0, 0.0} : Vec3d{0.0, 0.0, 1.0};
-    const Vec3d cr = cross(x, up);
-    const f64 cl = length(cr);
-    const Vec3d z = (cl > 1e-12) ? (cr * (1.0 / cl)) : Vec3d{0.0, 0.0, 1.0};
+    const Vec3d z = safeUnitVec(cross(x, up), Vec3d{0.0, 0.0, 1.0});
     const Vec3d y = cross(z, x);
     const Vec3d c0 = normalMode ? y : x;
     const Vec3d c1 = normalMode ? x : y;
@@ -51,9 +61,19 @@ Mat4d placementFrame(Vec3d point, Vec3d direction, bool normalMode) {
 
 bool buildSurfaceCofactorMeasure(const Mat4d& world, f64 outCols9[9]) {
     if (!outCols9) return false;
-    const Vec3d a0{world.m[0], world.m[1], world.m[2]};
-    const Vec3d a1{world.m[4], world.m[5], world.m[6]};
-    const Vec3d a2{world.m[8], world.m[9], world.m[10]};
+    f64 maxAbs = 0.0;
+    for (int col = 0; col < 3; ++col) {
+        for (int row = 0; row < 3; ++row) {
+            const f64 v = std::abs(world.m[col * 4 + row]);
+            if (!std::isfinite(v)) return false;
+            if (v > maxAbs) maxAbs = v;
+        }
+    }
+    if (!(maxAbs > 0.0)) return false;
+    const f64 invS = 1.0 / maxAbs;
+    const Vec3d a0{world.m[0] * invS, world.m[1] * invS, world.m[2] * invS};
+    const Vec3d a1{world.m[4] * invS, world.m[5] * invS, world.m[6] * invS};
+    const Vec3d a2{world.m[8] * invS, world.m[9] * invS, world.m[10] * invS};
     const Vec3d c0 = cross(a1, a2);
     const Vec3d c1 = cross(a2, a0);
     const Vec3d c2 = cross(a0, a1);
@@ -76,18 +96,19 @@ Mat4d surfaceSampleWorldFrame(const Mat4d& targetWorld,
         localUnitN.x * invTargetWorld.m[4] + localUnitN.y * invTargetWorld.m[5] + localUnitN.z * invTargetWorld.m[6],
         localUnitN.x * invTargetWorld.m[8] + localUnitN.y * invTargetWorld.m[9] + localUnitN.z * invTargetWorld.m[10],
     };
-    const f64 yl = length(rawY);
-    const Vec3d y = (yl > 1e-12) ? (rawY * (1.0 / yl)) : Vec3d{0.0, 1.0, 0.0};
+    const Vec3d y = safeUnitVec(rawY, Vec3d{0.0, 1.0, 0.0});
     const Mat4d pf = placementFrame({0.0, 0.0, 0.0}, localUnitN, true);
     const Vec3d localTan{pf.m[0], pf.m[1], pf.m[2]};
-    const Vec3d cr = cross(targetWorld.transformVector(localTan), y);
+    // Scale-normalize transformed tangent before crossing with y to prevent overflow/underflow at 1e±160.
+    const Vec3d tanW = safeUnitVec(targetWorld.transformVector(localTan), Vec3d{0.0, 0.0, 0.0});
+    const Vec3d cr = cross(tanW, y);
     const f64 zl = length(cr);
     Vec3d z;
-    if (zl > 1e-12) {
+    if (zl > 1e-12 && std::isfinite(zl)) {
         z = cr * (1.0 / zl);
     } else {
         const Vec3d fb = cross(std::abs(y.x) < 0.8 ? Vec3d{1.0, 0.0, 0.0} : Vec3d{0.0, 0.0, 1.0}, y);
-        z = normalize(fb);
+        z = safeUnitVec(fb, Vec3d{0.0, 0.0, 1.0});
     }
     const Vec3d x = cross(y, z);
     Mat4d wf = Mat4d::identity();
@@ -108,6 +129,15 @@ Mat4d surfaceSampleToClonerFrame(const Mat4d& targetWorld,
 
 Mat4d clonerFamilyPivotCancel(const Mat4d& familyRootWorld, const Mat4d& familyRootPivot) {
     return Mat4d::translation(familyRootWorld.transformPoint(familyRootPivot.translationVec()) * -1.0);
+}
+
+Mat4d clonerFamilyPivotCanceledFrame(const Mat4d& familyRootWorld, const Mat4d& familyRootPivot) {
+    Mat4d out = familyRootWorld;
+    const Vec3d p = familyRootPivot.translationVec();
+    out.m[12] = -(familyRootWorld.m[0] * p.x + familyRootWorld.m[4] * p.y + familyRootWorld.m[8]  * p.z);
+    out.m[13] = -(familyRootWorld.m[1] * p.x + familyRootWorld.m[5] * p.y + familyRootWorld.m[9]  * p.z);
+    out.m[14] = -(familyRootWorld.m[2] * p.x + familyRootWorld.m[6] * p.y + familyRootWorld.m[10] * p.z);
+    return out;
 }
 
 bool ClonerPathPlan::reset(f64 step, f64 offset, bool tangent, f64 outCoordScale, const char** outError) {

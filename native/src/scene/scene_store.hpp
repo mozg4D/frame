@@ -1286,6 +1286,16 @@ public:
                                         bool ignoreRootVisibility = false,
                                         std::string* outError = nullptr,
                                         bool* outRecoverable = nullptr) const;
+    // Evaluates a generator's occurrences in `genId`'s own local space via LCA-cancelling
+    // relative frames (matching PWA `replicaMatrix` with zero shared-ancestor cancellation).
+    bool collectGeneratorLocalOccurrencesFor(EntityId genId,
+                                             std::vector<EvaluatedOccurrence>& outOccurrences,
+                                             bool ignoreRootVisibility = false,
+                                             std::string* outError = nullptr,
+                                             bool* outRecoverable = nullptr) const;
+    EntityId transformParentOf(EntityId id) const;
+    bool     isPoseConstrained(EntityId id) const;
+    Mat4d    objectRelativeFrame(EntityId source, EntityId target = EntityId::invalid(), bool inMm = false) const;
     bool validateGeneratorDiagnostic(EntityId genId, std::string* outError = nullptr) const;
 
     // Collects active scene Light entities packed relative to current gpuOrigin() (max 16 lights)
@@ -1395,6 +1405,8 @@ private:
     };
     void expandGenerator(EntityId genId, std::vector<EvaluatedOccurrence>& out, const GeneratorPath& path,
                          bool ignoreRootVisibility = false) const;
+    void expandGeneratorLocal(EntityId genId, std::vector<EvaluatedOccurrence>& out, const GeneratorPath& path,
+                              bool ignoreRootVisibility = false) const;
     void collectSubtreeMeshes(EntityId root,
                               const Mat4d& transformPrefix,
                               EntityId ownerOverride,
@@ -1403,7 +1415,9 @@ private:
                               const GeneratorPath* path,
                               bool fromSymmetry = false,
                               bool ignoreRootVisibility = false,
-                              bool requireEnabled = true) const;
+                              bool requireEnabled = true,
+                              EntityId relativeTo = EntityId::invalid(),
+                              const Mat4d* worldSymmetryPrefix = nullptr) const;
 
     HandlePool<EntityTag> handles_;
 
