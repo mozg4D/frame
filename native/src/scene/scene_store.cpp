@@ -660,6 +660,8 @@ void SceneStore::clear() {
     hasCustomSiblingOrder_ = false;
     cameraParams_.clear();
     cameraNavRevisions_.clear();
+    manualAnimOverrideRev_.clear();
+    evaluatingAnimation_ = false;
     splineData_.clear();
     splinePatchParams_.clear();
     targetParams_.clear();
@@ -3044,6 +3046,7 @@ void SceneStore::destroyEntitiesBatch(std::span<const EntityId> ids) {
         clonerParams_.clear();
         cameraParams_.clear();
         cameraNavRevisions_.clear();
+        manualAnimOverrideRev_.clear();
         targetParams_.clear();
         stockAssetParams_.clear();
         plantMatBindings_.clear();
@@ -3321,6 +3324,9 @@ void SceneStore::setLocalTransform(EntityId id, const SceneFrame& local) {
     const u32 slot = handles_.toDense(id);
     if (slot == kInvalidU32) return;
     localTransforms_[slot] = local;
+    if (!evaluatingAnimation_ && !historyReplay_) {
+        manualAnimOverrideRev_[guids_[slot]] = animation_.revision();
+    }
     if (!dirtyTransform_[slot]) {
         dirtyTransform_[slot] = 1;
         dirtyTransformList_.push_back(slot);

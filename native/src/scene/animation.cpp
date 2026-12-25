@@ -726,13 +726,21 @@ bool AnimationSystem::deleteEntityKeysAtFrameWithUndo(SceneStore& scene, EntityI
     return true;
 }
 
-bool AnimationSystem::evaluateIntoScene(SceneStore& scene, f64 frame) {
+bool AnimationSystem::evaluateIntoScene(SceneStore& scene, f64 frame,
+                                        const std::unordered_set<Guid128, Guid128Hash>* skipGuids) {
     if (tracks_.empty() || !std::isfinite(frame)) return false;
+    struct ScopedAnimEval {
+        SceneStore& s;
+        explicit ScopedAnimEval(SceneStore& ref) : s(ref) { s.setEvaluatingAnimation(true); }
+        ~ScopedAnimEval() { s.setEvaluatingAnimation(false); }
+    } evalGuard(scene);
+    if (!skipGuids) scene.clearManualAnimOverrides();
     std::unordered_map<u32, PsrEval> psrByEntityRaw;
     bool anyMutated = false;
 
     for (const auto& tr : tracks_) {
         if (tr.keys.empty()) continue;
+        if (skipGuids && skipGuids->contains(tr.targetGuid)) continue;
         const f64 val = tr.evaluate(frame);
 
         if ((tr.channel >= AnimChannelKind::MatHue && tr.channel <= AnimChannelKind::MatOpac) ||
