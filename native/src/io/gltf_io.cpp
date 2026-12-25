@@ -783,8 +783,17 @@ static bool exportSceneToGlbBytesImpl(const SceneStore& scene,
         std::vector<Vec3f> wNorm(vc);
         Aabb3f box{};
         for (size_t v = 0; v < vc; ++v) {
-            wPos[v] = occ.world.transformPoint({m.positions[v].x, m.positions[v].y, m.positions[v].z}).toFloat();
-            if (!std::isfinite(wPos[v].x) || !std::isfinite(wPos[v].y) || !std::isfinite(wPos[v].z)) return false;
+            const Vec3d wp = occ.world.transformPoint({m.positions[v].x, m.positions[v].y, m.positions[v].z});
+            const Vec3d wpMm = wp * 1000.0;
+            if (!std::isfinite(wp.x) || !std::isfinite(wp.y) || !std::isfinite(wp.z) ||
+                !std::isfinite(static_cast<f32>(wp.x)) || !std::isfinite(static_cast<f32>(wp.y)) ||
+                !std::isfinite(static_cast<f32>(wp.z)) ||
+                !std::isfinite(wpMm.x) || !std::isfinite(wpMm.y) || !std::isfinite(wpMm.z) ||
+                !std::isfinite(static_cast<f32>(wpMm.x)) || !std::isfinite(static_cast<f32>(wpMm.y)) ||
+                !std::isfinite(static_cast<f32>(wpMm.z))) {
+                return false;
+            }
+            wPos[v] = wp.toFloat();
             box.expand(wPos[v]);
             const Vec3f ln = (v < m.normals.size()) ? m.normals[v] : Vec3f{0, 1, 0};
             Vec3d wn{

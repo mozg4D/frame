@@ -264,6 +264,26 @@ inline u8 flipTriEdgeMask(u8 ef) {
     return static_cast<u8>((ef & 1u) | ((ef & 2u) << 1u) | ((ef & 4u) >> 1u));
 }
 
+bool cageIsFinite(const SplineCageData& c) {
+    for (const auto& v : c.vertices) {
+        if (!std::isfinite(v.pos.x) || !std::isfinite(v.pos.y) || !std::isfinite(v.pos.z)) return false;
+    }
+    for (const auto& s : c.segments) {
+        if (!std::isfinite(s.ha.x) || !std::isfinite(s.ha.y) || !std::isfinite(s.ha.z) ||
+            !std::isfinite(s.hb.x) || !std::isfinite(s.hb.y) || !std::isfinite(s.hb.z)) return false;
+    }
+    return true;
+}
+
+bool validTriScaleRel(Vec3f a, Vec3f b, Vec3f c) {
+    const Vec3d ab{static_cast<f64>(b.x) - a.x, static_cast<f64>(b.y) - a.y, static_cast<f64>(b.z) - a.z};
+    const Vec3d ac{static_cast<f64>(c.x) - a.x, static_cast<f64>(c.y) - a.y, static_cast<f64>(c.z) - a.z};
+    const Vec3d nd = cross(ab, ac);
+    const f64 n2 = dot(nd, nd);
+    const f64 maxE2 = std::max(dot(ab, ab), dot(ac, ac));
+    return (maxE2 > 0.0) && std::isfinite(n2) && (n2 > maxE2 * maxE2 * 1e-18);
+}
+
 } // namespace
 
 bool triangulatePolygons2D(const std::vector<std::vector<Vec2d>>& rawLoops,
@@ -584,6 +604,15 @@ bool generateExtrude(const SplineCageData& profileCage,
     outMesh = CanonicalMesh{};
     outMesh.name = "Extrude";
 
+    if (!cageIsFinite(profileCage) ||
+        !std::isfinite(params.depth) || !std::isfinite(params.bevelSize) ||
+        !std::isfinite(params.startBevelSize) || !std::isfinite(params.endBevelSize) ||
+        (params.hasCustomDir && (!std::isfinite(params.customDir.x) ||
+                                 !std::isfinite(params.customDir.y) ||
+                                 !std::isfinite(params.customDir.z)))) {
+        return false;
+    }
+
     std::vector<spline_edit::SampledPolyline> polylines;
     spline_edit::extractOrderedPolylines(profileCage, std::clamp(params.subdivPerCurve, 2u, 48u), polylines);
     if (polylines.empty()) return false;
@@ -895,6 +924,8 @@ bool generateLathe(const SplineCageData& profileCage,
     outMesh = CanonicalMesh{};
     outMesh.name = "Lathe";
 
+    if (!cageIsFinite(profileCage) || !std::isfinite(params.angleDeg)) return false;
+
     std::vector<spline_edit::SampledPolyline> polylines;
     spline_edit::extractOrderedPolylines(profileCage, std::clamp(params.subdivPerCurve, 2u, 48u), polylines);
     if (polylines.empty()) return false;
@@ -935,8 +966,7 @@ bool generateLathe(const SplineCageData& profileCage,
 
     std::vector<Vec2f> cornerUvs;
     auto pushTri = [&](Vec3f a, Vec3f b, Vec3f c, Vec2f uva, Vec2f uvb, Vec2f uvc, u8 edgeMask) {
-        const Vec3f n = cross(b - a, c - a);
-        if (dot(n, n) < 1e-14f) return;
+        if (!validTriScaleRel(a, b, c)) return;
         const u32 base = static_cast<u32>(outMesh.positions.size());
         outMesh.positions.push_back(a);
         outMesh.positions.push_back(b);
@@ -960,10 +990,14 @@ bool generateLathe(const SplineCageData& profileCage,
         const size_t np = pl.points.size();
         if (np < 2) continue;
 
+        f64 maxProfRad = 0.0;
+        for (const auto& pt : pl.points) maxProfRad = std::max(maxProfRad, radiusFromAxis(pt));
+        const f64 poleEps = std::min(1e-5, maxProfRad * 1e-4);
+
         // Compute normalized V arc length along profile
         std::vector<f64> arcV(np, 0.0);
         for (size_t i = 1; i < np; ++i) arcV[i] = arcV[i - 1] + length(pl.points[i] - pl.points[i - 1]);
-        const f64 invArc = arcV.back() > 1e-9 ? (1.0 / arcV.back()) : 1.0;
+        const f64 invArc = arcV.back() > 1e-12 ? (1.0 / arcV.back()) : 1.0;
 
         const size_t segLimit = pl.closed ? np : (np - 1);
         for (u32 s = 0; s < segs; ++s) {
@@ -981,8 +1015,8 @@ bool generateLathe(const SplineCageData& profileCage,
                 const f32 v0 = static_cast<f32>(arcV[i] * invArc);
                 const f32 v1 = static_cast<f32>((j == 0 ? arcV.back() : arcV[j]) * invArc);
 
-                const bool poleA = (radiusFromAxis(pa) < 1e-5);
-                const bool poleB = (radiusFromAxis(pb) < 1e-5);
+                const bool poleA = (radiusFromAxis(pa) < poleEps);
+                const bool poleB = (radiusFromAxis(pb) < poleEps);
                 if (poleA && poleB) continue;
 
                 const bool knotA = (pl.isKnot.size() != np) || (pl.isKnot[i] != 0u);
@@ -1034,9 +1068,11 @@ bool generateLathe(const SplineCageData& profileCage,
             std::vector<Vec2d> cVerts;
             std::vector<u32>   cTris;
             std::vector<u8>    cEdges;
-            if (triangulatePolygons2D({cap2D}, cVerts, cTris, &cEdges)) {
+            std::vector<u32>   cOrigIdx;
+            if (triangulatePolygons2D({cap2D}, cVerts, cTris, &cEdges, &cOrigIdx)) {
                 auto mapPt = [&](u32 idx) -> Vec3d {
-                    if (idx < cap3D.size()) return cap3D[idx];
+                    const u32 orig = (idx < cOrigIdx.size()) ? cOrigIdx[idx] : idx;
+                    if (orig < cap3D.size()) return cap3D[orig];
                     const Vec2d q = cVerts[idx];
                     return pOrig + pU * q.x + pV * q.y;
                 };
@@ -1082,6 +1118,11 @@ bool generateSweep(const SplineCageData& profileCage,
                    CanonicalMesh& outMesh) {
     outMesh = CanonicalMesh{};
     outMesh.name = "Sweep";
+
+    if (!cageIsFinite(profileCage) || !cageIsFinite(pathCage) ||
+        !std::isfinite(params.twistDeg) || !std::isfinite(params.scaleStart) || !std::isfinite(params.scaleEnd)) {
+        return false;
+    }
 
     std::vector<spline_edit::SampledPolyline> profLines;
     std::vector<spline_edit::SampledPolyline> pathLines;
@@ -1157,8 +1198,7 @@ bool generateSweep(const SplineCageData& profileCage,
 
     std::vector<Vec2f> cornerUvs;
     auto pushTri = [&](Vec3f a, Vec3f b, Vec3f c, Vec2f uva, Vec2f uvb, Vec2f uvc, u8 edgeMask) {
-        const Vec3f n = cross(b - a, c - a);
-        if (dot(n, n) < 1e-14f) return;
+        if (!validTriScaleRel(a, b, c)) return;
         const u32 base = static_cast<u32>(outMesh.positions.size());
         outMesh.positions.push_back(a);
         outMesh.positions.push_back(b);
@@ -1200,12 +1240,12 @@ bool generateSweep(const SplineCageData& profileCage,
         auto transportRmf = [](const RmfFrame& prev, Vec3d nextPos, Vec3d nextT) -> Vec3d {
             const Vec3d v1 = nextPos - prev.pos;
             const f64 c1 = dot(v1, v1);
-            if (c1 < 1e-14) return prev.r;
+            if (c1 < 1e-24) return prev.r;
             const Vec3d rL = prev.r - v1 * (2.0 * dot(v1, prev.r) / c1);
             const Vec3d tL = prev.t - v1 * (2.0 * dot(v1, prev.t) / c1);
             const Vec3d v2 = nextT - tL;
             const f64 c2 = dot(v2, v2);
-            Vec3d rNext = (c2 > 1e-14) ? (rL - v2 * (2.0 * dot(v2, rL) / c2)) : rL;
+            Vec3d rNext = (c2 > 1e-24) ? (rL - v2 * (2.0 * dot(v2, rL) / c2)) : rL;
             return normalize(rNext - nextT * dot(rNext, nextT));
         };
 

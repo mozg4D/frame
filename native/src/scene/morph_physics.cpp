@@ -759,7 +759,7 @@ bool MorphTag::solveWeightsFromTargets(std::span<const std::pair<u32, Vec3f>> ta
 
     morph_math::InverseOptions opts{};
     opts.tolerance  = 1e-6;
-    opts.damping    = std::max(damping, 1e-8);
+    opts.damping    = (std::isfinite(damping) && damping >= 0.0) ? std::max(damping, 1e-8) : 1e-4;
     opts.iterations = 32u;
     opts.restart    = true;
     const morph_math::InverseResult res = morph_math::solveInverse(model, targets, opts);
@@ -1466,6 +1466,13 @@ bool SplinePhysicsTag::restoreToRest(SplineCageData& cage) {
 
 bool SplinePhysicsTag::step(SplineCageData& cage, f64 dtSec, const std::vector<Vec3d>* kinematicTargets) {
     if (!enabled || cage.vertices.empty() || !std::isfinite(dtSec) || dtSec <= 0.0) return false;
+    for (const auto& v : cage.vertices) {
+        if (!std::isfinite(v.pos.x) || !std::isfinite(v.pos.y) || !std::isfinite(v.pos.z)) return false;
+    }
+    for (const auto& s : cage.segments) {
+        if (!std::isfinite(s.ha.x) || !std::isfinite(s.ha.y) || !std::isfinite(s.ha.z) ||
+            !std::isfinite(s.hb.x) || !std::isfinite(s.hb.y) || !std::isfinite(s.hb.z)) return false;
+    }
     const f64 dt = std::clamp(dtSec, 1.0 / 240.0, 1.0 / 20.0);
     if (!initialized || restPos.size() != cage.vertices.size() ||
         vel.size() != cage.vertices.size() || adjOffsets.size() != cage.vertices.size() + 1u ||
@@ -1480,9 +1487,12 @@ bool SplinePhysicsTag::step(SplineCageData& cage, f64 dtSec, const std::vector<V
     u32 dynCount = 0u, pinCount = 0u;
     for (size_t i = 0; i < nv; ++i) {
         const f64 m = i < vertexMasses.size() ? vertexMasses[i] : vertexMass;
-        const Vec3d tgt = (kinematicTargets && i < kinematicTargets->size())
+        if (!std::isfinite(m)) return false;
+        const bool hasKin = (kinematicTargets && i < kinematicTargets->size());
+        const Vec3d tgt = hasKin
                               ? (*kinematicTargets)[i]
                               : ((m <= 1e-9) ? cage.vertices[i].pos : restPos[i]);
+        if (hasKin && (!std::isfinite(tgt.x) || !std::isfinite(tgt.y) || !std::isfinite(tgt.z))) return false;
         if (m <= 1e-9) {
             invM[i] = 0.0;
             ++pinCount;

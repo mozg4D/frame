@@ -23920,6 +23920,237 @@ static void testAxisTravelBeltStockAndSurfaces(JobSystem& jobs) {
                                       "C-211 transform.set explicitIds moves both Cloner and child");
                             }
                         }
+
+                        // Batch 3E-1 unit tests: C-222..C-227, C-232..C-237, C-241..C-246
+                        {
+                            const f64 kNan3e = std::numeric_limits<f64>::quiet_NaN();
+                            const f64 kInf3e = std::numeric_limits<f64>::infinity();
+
+                            // C-234: iterative decodeGltfWeb handles 6000-node chain without stack overflow
+                            {
+                                const char* b64_3e = "AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA";
+                                std::ostringstream g3e;
+                                g3e << "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],"
+                                    << "\"buffers\":[{\"byteLength\":36,\"uri\":\"data:application/octet-stream;base64," << b64_3e << "\"}],"
+                                    << "\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36}],"
+                                    << "\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\",\"min\":[0,0,0],\"max\":[1,1,0]}],"
+                                    << "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}],\"nodes\":[";
+                                for (int ni3e = 0; ni3e < 6000; ++ni3e) {
+                                    if (ni3e > 0) g3e << ",";
+                                    if (ni3e + 1 < 6000) g3e << "{\"children\":[" << (ni3e + 1) << "]}";
+                                    else g3e << "{\"mesh\":0}";
+                                }
+                                g3e << "]}";
+                                const std::string gs3e = g3e.str();
+                                io::ParsedGltfScene go3e{};
+                                std::string ge3e;
+                                const bool gOk3e = io::decodeGltfWeb(
+                                    std::span<const u8>(reinterpret_cast<const u8*>(gs3e.data()), gs3e.size()), {}, go3e, &ge3e);
+                                CHECK(gOk3e && go3e.objects.size() == 6000u,
+                                      "C-234 decodeGltfWeb decodes 6000-node chain iteratively");
+                            }
+
+                            // C-235: FastPatch reuse OOB, NaN vertex, and +Inf lodScale rejected
+                            {
+                                fast_patch::FastPatchCageInput fp3e{};
+                                fp3e.approxAngle = 10.0;
+                                fp3e.vertices = {{0,0,0},{1,0,0},{1,1,0},{0,1,0}};
+                                auto addE3e = [&](const char* id3e, u32 a3e, u32 b3e) {
+                                    fast_patch::FastPatchEdgeInput e3e{}; e3e.id = id3e; e3e.a = a3e; e3e.b = b3e;
+                                    const Vec3d d3e = fp3e.vertices[b3e] - fp3e.vertices[a3e];
+                                    e3e.ha = d3e * (1.0 / 3.0); e3e.hb = d3e * (-1.0 / 3.0);
+                                    fp3e.edges.push_back(std::move(e3e));
+                                };
+                                addE3e("s1", 0, 1); addE3e("s2", 1, 2); addE3e("s3", 2, 3); addE3e("s4", 3, 0);
+                                fast_patch::FastPatchCellInput c3e{}; c3e.planar = true;
+                                c3e.loops.push_back({{0, false},{1, false},{2, false},{3, false}});
+                                fp3e.fills.push_back(std::move(c3e));
+                                fast_patch::FastPatchReuseInput ru3e{};
+                                ru3e.oldEdgeSubdivs = {4u, 4u, 4u, 4u};
+                                ru3e.oldEdgeVertOffset = {500000000u, 7u, 10u, 13u};
+                                ru3e.oldParameters = {0.25, 0.5, 0.75};
+                                fast_patch::FastPatchCompileOptions fo3e{}; fo3e.mode = fast_patch::FastPatchMode::Cad; fo3e.reuse = &ru3e;
+                                fast_patch::FastPatchTopologyResult fr3e{};
+                                const bool oobRej3e = !fast_patch::compileFastPatchTopology(fp3e, fo3e, fr3e);
+                                fast_patch::FastPatchCompileOptions fi3e{}; fi3e.lodScale = kInf3e;
+                                const bool infRej3e = !fast_patch::compileFastPatchTopology(fp3e, fi3e, fr3e);
+                                fp3e.vertices[0].x = kNan3e;
+                                fast_patch::FastPatchCompileOptions fn3e{};
+                                const bool nanRej3e = !fast_patch::compileFastPatchTopology(fp3e, fn3e, fr3e);
+                                CHECK(oobRej3e && infRej3e && nanRej3e,
+                                      "C-235 compileFastPatchTopology rejects reuse OOB, Inf lodScale, and NaN vertices");
+                            }
+
+                            // C-232/C-233: SVG <use> bomb & DXF empty-block bomb terminate fast
+                            {
+                                std::ostringstream svg3e;
+                                svg3e << "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"100\"><defs><g id=\"g0\"/>";
+                                for (int lv3e = 1; lv3e <= 20; ++lv3e) {
+                                    svg3e << "<g id=\"g" << lv3e << "\">";
+                                    for (int f3e = 0; f3e < 4; ++f3e) svg3e << "<use href=\"#g" << (lv3e - 1) << "\"/>";
+                                    svg3e << "</g>";
+                                }
+                                svg3e << "</defs><use href=\"#g20\"/><path d=\"M 0 0 L 10 0 L 10 10 Z\"/></svg>";
+                                const std::string ss3e = svg3e.str();
+                                io::ParsedSvgScene so3e{}; io::SvgDecodeOptions sop3e{}; sop3e.strictNamespace = false; sop3e.preserveGroups = false;
+                                const f64 svgT0 = Clock::nowMs();
+                                (void)io::decodeSvgWeb(std::span<const u8>(reinterpret_cast<const u8*>(ss3e.data()), ss3e.size()), "b.svg", so3e, nullptr, sop3e);
+                                CHECK((Clock::nowMs() - svgT0) < 500.0,
+                                      "C-232 decodeSvgWeb caps exponential <use> DAG visits");
+
+                                const std::string dxf3e =
+                                    "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n8\n0\n2\nE\n70\n0\n10\n0\n20\n0\n30\n0\n0\nENDBLK\n"
+                                    "0\nBLOCK\n8\n0\n2\nB\n70\n0\n10\n0\n20\n0\n30\n0\n"
+                                    "0\nINSERT\n8\n0\n2\nE\n10\n0\n20\n0\n30\n0\n70\n1000\n71\n100\n0\nENDBLK\n0\nENDSEC\n"
+                                    "0\nSECTION\n2\nENTITIES\n0\nINSERT\n8\n0\n2\nB\n10\n0\n20\n0\n30\n0\n70\n1000\n71\n100\n0\nENDSEC\n0\nEOF\n";
+                                io::ParsedDxfScene do3e{};
+                                CHECK(!io::parseDxfWeb(std::span<const u8>(reinterpret_cast<const u8*>(dxf3e.data()), dxf3e.size()), do3e),
+                                      "C-233 parseDxfWeb aborts empty-block INSERT bomb");
+                            }
+
+                            // C-237: morph_math NaN guards
+                            {
+                                morph_math::MorphModel mm3e{};
+                                mm3e.reference.vertices = {{"v0", {0,0,0}}, {"v1", {10,0,0}}};
+                                morph_math::MorphChannel mc3e{}; mc3e.id = "m0"; mc3e.minVal = 0.0; mc3e.maxVal = 1.0;
+                                mc3e.directDeltas = true; mc3e.deltas = {{"v0", {10,0,0}}};
+                                mm3e.morphs.push_back(mc3e);
+                                const std::vector<f64> nw3e = {kNan3e};
+                                const auto ev3e = morph_math::evaluateModel(mm3e, nw3e);
+                                const std::vector<morph_math::InverseTarget> tg3e = {{"v0", {5,0,0}, 1.0}};
+                                morph_math::InverseOptions io3e{}; io3e.damping = kNan3e;
+                                const auto ir3e = morph_math::solveInverse(mm3e, tg3e, io3e);
+                                const std::vector<morph_math::InverseTarget> nt3e = {{"v0", {kNan3e,0,0}, 1.0}};
+                                const auto nr3e = morph_math::solveInverse(mm3e, nt3e, {});
+                                CHECK(!ev3e.pts.empty() && std::isfinite(ev3e.pts[0].x) &&
+                                          ir3e.converged && std::abs(ir3e.values[0] - 0.5) < 1e-2 &&
+                                          std::isfinite(nr3e.error),
+                                      "C-237 morph_math guards NaN weight, damping, and target");
+                            }
+
+                            // C-222/C-223: CAD generators NaN reject & 0.4 mm micro Lathe/Sweep
+                            {
+                                SplineCageData tr3e{};
+                                tr3e.vertices = {{"v1",{0.0002,0,0}},{"v2",{0.0006,0,0}},{"v3",{0.0006,0.0004,0}},{"v4",{0.0002,0.0004,0}}};
+                                tr3e.segments = {{"s1",0,1,{},{},"q1"},{"s2",1,2,{},{},"q1"},{"s3",2,3,{},{},"q1"},{"s4",3,0,{},{},"q1"}};
+                                tr3e.sequences = {{"q1",true,0,{0,1,2,3}}};
+                                SplineCageData tp3e{};
+                                tp3e.vertices = {{"v1",{0,0,0}},{"v2",{0,0,0.00015}}};
+                                tp3e.segments = {{"s1",0,1,{},{},"q1"}};
+                                tp3e.sequences = {{"q1",false,0,{0}}};
+                                cad::ExtrudeParams ep3e{}; ep3e.depth = kNan3e;
+                                cad::LatheParams lp3e{}; lp3e.segments = 16u; lp3e.angleDeg = 360.0;
+                                cad::LatheParams lpn3e{}; lpn3e.angleDeg = kNan3e;
+                                cad::SweepParams sp3e{}; sp3e.pathSubdiv = 8u; sp3e.profileSubdiv = 4u;
+                                cad::SweepParams spn3e{}; spn3e.twistDeg = kNan3e;
+                                CanonicalMesh em3e, lm3e, sm3e;
+                                CHECK(!cad::generateExtrude(tr3e, ep3e, em3e) &&
+                                          !cad::generateLathe(tr3e, lpn3e, lm3e) &&
+                                          !cad::generateSweep(tr3e, tp3e, spn3e, sm3e) &&
+                                          cad::generateLathe(tr3e, lp3e, lm3e) && lm3e.indices.size() >= 30u &&
+                                          cad::generateSweep(tr3e, tp3e, sp3e, sm3e) && sm3e.indices.size() >= 30u,
+                                      "C-222/C-223 CAD generators reject NaN and preserve 0.4 mm micro Lathe/Sweep");
+                            }
+
+                            // C-226/C-242/C-243/C-244/C-245/C-246
+                            {
+                                JobSystem exJobs3e(1);
+                                SceneStore exSc3e{};
+                                std::vector<CanonicalMesh> exMs3e;
+                                exMs3e.push_back(primitives::makeCube(1.0f, 1.0f, 1.0f));
+                                exSc3e.setCanonicalMeshesRef(&exMs3e);
+                                exSc3e.ensureDefaultMaterial();
+                                TextureAssetRecord tx3e{}; tx3e.uid = exSc3e.allocateFreshGuid();
+                                tx3e.path = "a.png\nnewmtl Evil\nKd 1 0 0";
+                                const u32 ti3e = exSc3e.addTextureAsset(tx3e);
+                                MaterialRecord mr3e{}; mr3e.uid = exSc3e.allocateFreshGuid(); mr3e.name = "M"; mr3e.mapAssets[kMapColor] = ti3e;
+                                const u32 mi3e = exSc3e.addMaterial(mr3e);
+                                EntityCreateDesc ed3e{}; ed3e.name = "B"; ed3e.kind = EntityKind::Mesh; ed3e.meshIndex = 0u; ed3e.materialId = mi3e;
+                                ed3e.localSphere = exMs3e[0].sphere;
+                                exSc3e.createEntity(ed3e);
+                                exSc3e.evaluateHierarchy(exJobs3e);
+                                std::string o3e, mtl3e;
+                                CHECK(io::exportSceneToObjText(exSc3e, exMs3e, o3e, &mtl3e, "s.mtl", 1000.0) &&
+                                          mtl3e.find("\nnewmtl Evil") == std::string::npos,
+                                      "C-226 OBJ/MTL export strips newline directive injection");
+
+                                exSc3e.setLocalTransform(exSc3e.entityIds()[0], Mat4d::translation({1e36, 0.0, 0.0}));
+                                exSc3e.evaluateHierarchy(exJobs3e);
+                                std::vector<u8> sb3e, pb3e, gb3e;
+                                CHECK(!io::exportSceneToStlBytes(exSc3e, exMs3e, sb3e, 1000.0) &&
+                                          !io::exportSceneToPlyBytes(exSc3e, exMs3e, pb3e, true, 1000.0) &&
+                                          !io::exportSceneTo3mfBytes(exSc3e, exMs3e, sb3e, 1000.0) &&
+                                          !io::exportSceneToGlbBytes(exSc3e, exMs3e, gb3e),
+                                      "C-242 exporters reject coordinates overflowing Float32");
+
+                                SplineCageData pc3e = makeTestCurvedCubeCage(1.0f, 0.2f);
+                                SplinePatchOptions po3e{}; po3e.mode = SplinePatchMode::Organic; po3e.subdiv = 4u;
+                                CanonicalMesh pm3e{};
+                                const bool peOk3e = evaluateSplinePatch(pc3e, po3e, pm3e);
+                                pm3e.triCurvatureMask.assign(pm3e.indices.size() / 3u, 1u);
+                                pc3e.vertices[0].pos.x -= 0.1;
+                                const u32 ch3e[1] = {0u};
+                                const bool piOk3e = peOk3e && evaluateSplinePatchIncidentCells(pc3e, po3e, ch3e, pm3e);
+                                CHECK(piOk3e && pm3e.triCurvatureMask.size() == pm3e.indices.size() / 3u,
+                                      "C-243 evaluateSplinePatchIncidentCells preserves triCurvatureMask");
+
+                                SceneStore vSc3e{};
+                                std::vector<CanonicalMesh> vMs3e;
+                                editor::CommandBus vBus3e;
+                                editor::registerCoreSceneCommands(vBus3e, vSc3e, nullptr, &vMs3e);
+                                CHECK(!vBus3e.dispatch("view.set", {{"focus", std::string("deadbeefdeadbeefdeadbeefdeadbeef")}}).ok &&
+                                          !vBus3e.dispatch("animation.seek", {{"frame", i64(1000000000LL)}}).ok,
+                                      "C-245/C-246 view.set rejects missing focus and animation.seek bounds frame");
+                            }
+
+                            // C-236: STEP unitVec(1e200,0,0) and full-precision 1e13 mm quad
+                            {
+                                auto buildStep3e = [](const char* dirX3e, const char* x0_3e, const char* x1_3e) {
+                                    std::ostringstream st3e;
+                                    st3e << "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('t'),'2;1');\n"
+                                         << "FILE_NAME('t.stp','2026-01-01T00:00:00',('a'),('b'),'c','d','e');\n"
+                                         << "FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n"
+                                         << "#1=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n"
+                                         << "#100=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNIT_ASSIGNED_CONTEXT((#1))REPRESENTATION_CONTEXT('',''));\n"
+                                         << "#2=CARTESIAN_POINT('',(" << x0_3e << ",0.0,0.0));\n"
+                                         << "#3=CARTESIAN_POINT('',(" << x1_3e << ",0.0,0.0));\n"
+                                         << "#4=CARTESIAN_POINT('',(" << x1_3e << ",10.0,0.0));\n"
+                                         << "#5=CARTESIAN_POINT('',(" << x0_3e << ",10.0,0.0));\n"
+                                         << "#6=VERTEX_POINT('',#2);\n#7=VERTEX_POINT('',#3);\n"
+                                         << "#8=VERTEX_POINT('',#4);\n#9=VERTEX_POINT('',#5);\n"
+                                         << "#10=DIRECTION('',(" << dirX3e << ",0.0,0.0));\n"
+                                         << "#11=DIRECTION('',(0.0,1.0,0.0));\n#12=DIRECTION('',(-1.0,0.0,0.0));\n"
+                                         << "#13=DIRECTION('',(0.0,-1.0,0.0));\n#14=DIRECTION('',(0.0,0.0,1.0));\n"
+                                         << "#15=VECTOR('',#10,1.0);\n#16=VECTOR('',#11,1.0);\n"
+                                         << "#17=VECTOR('',#12,1.0);\n#18=VECTOR('',#13,1.0);\n"
+                                         << "#19=LINE('',#2,#15);\n#20=LINE('',#3,#16);\n"
+                                         << "#21=LINE('',#4,#17);\n#22=LINE('',#5,#18);\n"
+                                         << "#23=EDGE_CURVE('',#6,#7,#19,.T.);\n#24=EDGE_CURVE('',#7,#8,#20,.T.);\n"
+                                         << "#25=EDGE_CURVE('',#8,#9,#21,.T.);\n#26=EDGE_CURVE('',#9,#6,#22,.T.);\n"
+                                         << "#27=ORIENTED_EDGE('',*,*,#23,.T.);\n#28=ORIENTED_EDGE('',*,*,#24,.T.);\n"
+                                         << "#29=ORIENTED_EDGE('',*,*,#25,.T.);\n#30=ORIENTED_EDGE('',*,*,#26,.T.);\n"
+                                         << "#31=EDGE_LOOP('',(#27,#28,#29,#30));\n#32=FACE_OUTER_BOUND('',#31,.T.);\n"
+                                         << "#33=AXIS2_PLACEMENT_3D('',#2,#14,#10);\n#34=PLANE('',#33);\n"
+                                         << "#35=ADVANCED_FACE('',(#32),#34,.T.);\n#36=OPEN_SHELL('',(#35));\n"
+                                         << "#37=SHELL_BASED_SURFACE_MODEL('S',(#36));\nENDSEC;\nEND-ISO-10303-21;\n";
+                                    return st3e.str();
+                                };
+                                const std::string sd3e = buildStep3e("1.0E200", "0.0", "10.0");
+                                const std::string sb3e = buildStep3e("1.0", "10000000000000.0", "10000000000010.0");
+                                io::ParsedStepScene soDir3e{}, soBig3e{};
+                                std::string seDir3e, seBig3e;
+                                const bool okDir3e = io::parseStepWeb(
+                                    std::span<const u8>(reinterpret_cast<const u8*>(sd3e.data()), sd3e.size()), soDir3e, &seDir3e);
+                                const bool okBig3e = io::parseStepWeb(
+                                    std::span<const u8>(reinterpret_cast<const u8*>(sb3e.data()), sb3e.size()), soBig3e, &seBig3e);
+                                bool finBig3e = okBig3e && !soBig3e.parts.empty() && soBig3e.parts[0].indices.size() == 6u;
+                                if (finBig3e) {
+                                    for (f32 bv3e : soBig3e.parts[0].vertices) if (!std::isfinite(bv3e)) { finBig3e = false; break; }
+                                }
+                                CHECK(okDir3e && !soDir3e.parts.empty() && soDir3e.parts[0].indices.size() == 6u && finBig3e,
+                                      "C-236 parseStepWeb handles DIRECTION(1e200,0,0) and full-precision 1e13 mm quad");
+                            }
+                        }
                     }
                 }
             }
