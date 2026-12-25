@@ -3635,6 +3635,139 @@ static void testCoreSceneHistoryGeneratorsAndCommands(JobSystem& jobs) {
                         CHECK(clRem >= 1u && u59 && palRestored && palInBounds,
                               "C59-01/C59-03 Cleanup/Delete Materials Undo/Redo remaps COW/rebuilt Plant mesh palettes");
                     }
+
+                    // U3l regressions: uv.unwrap atlas/grid, C-124..C-133 (guards, GUIDs, Cloner cycles, path traversal, Morph/UV)
+                    {
+                        // uv.unwrap canonical 'atlas' and 'grid' methods
+                        const std::string uvAtlas = editor::executeFrameAiJson(
+                            "{\"op\":\"call\",\"tool\":\"uv.unwrap\",\"args\":{\"id\":\"" + eMH + "\",\"method\":\"atlas\",\"padding\":0.02}}",
+                            busM, scM);
+                        const std::string uvGrid = editor::executeFrameAiJson(
+                            "{\"op\":\"call\",\"tool\":\"uv.unwrap\",\"args\":{\"id\":\"" + eMH + "\",\"method\":\"grid\",\"padding\":0.02}}",
+                            busM, scM);
+                        CHECK(uvAtlas.find("\"ok\":true") != std::string::npos &&
+                              uvGrid.find("\"ok\":true") != std::string::npos,
+                              "U3l uv.unwrap accepts canonical atlas and grid methods");
+
+                        // C-124: mesh.edit rejects ParamSolid & Morph-tagged meshes without wiping Redo
+                        const std::string tubeHex = scM.guids()[scM.toDense(tubeId)].toHex();
+                        const std::string badMeshEditParam = editor::executeFrameAiJson(
+                            "{\"op\":\"call\",\"tool\":\"mesh.edit\",\"args\":{\"id\":\"" + tubeHex + "\",\"op\":\"subdivide\"}}",
+                            busM, scM);
+                        const std::string badMeshEditMorph = editor::executeFrameAiJson(
+                            "{\"op\":\"call\",\"tool\":\"mesh.edit\",\"args\":{\"id\":\"" + eMH + "\",\"op\":\"subdivide\"}}",
+                            busM, scM);
+                        CHECK(badMeshEditParam.find("\"ok\":false") != std::string::npos &&
+                              badMeshEditMorph.find("\"ok\":false") != std::string::npos,
+                              "C-124 mesh.edit rejects ParamSolid and Morph-tagged meshes");
+
+                        // C-125: diagnostics.softSelection returns 32-hex GUID id
+                        const std::string ssw = editor::executeFrameAiJson(
+                            "{\"op\":\"call\",\"tool\":\"diagnostics.softSelection\",\"args\":{\"id\":\"" + eMH + "\",\"vertices\":[0]}}",
+                            busM, scM);
+                        CHECK(ssw.find("\"ok\":true") != std::string::npos &&
+                              ssw.find("\\\"id\\\":\\\"" + eMH + "\\\"") != std::string::npos,
+                              "C-125 diagnostics.softSelection emits 32-hex GUID string");
+
+                        // C-127: SceneFrame::finite checks metreAxes_*1000 overflow & SceneControlProgram rejects 1e306 pos.x
+                        const SceneFrame ovFrame(Mat4d::translation({1e306, 0.0, 0.0}));
+                        SceneStore scOv; std::vector<CanonicalMesh> msOv; scOv.setCanonicalMeshesRef(&msOv);
+                        EntityCreateDesc ovD{}; ovD.name = "OvT"; ovD.kind = EntityKind::Group;
+                        ovD.local = Mat4d::translation({1.0, 2.0, 3.0});
+                        const EntityId ovE = scOv.createEntityWithUndo(ovD, "OvCreate");
+                        EntityCreateDesc ovTmp{}; ovTmp.name = "OvTmp"; ovTmp.kind = EntityKind::Group;
+                        scOv.createEntityWithUndo(ovTmp, "OvTmp");
+                        scOv.undo();
+                        const u32 ovRedo0 = scOv.redoDepth();
+                        SceneControlProgram ovProg{}; ovProg.id = "ov"; ovProg.enabled = true;
+                        SceneControlWidget ovW{}; ovW.id = "w"; ovW.kind = "slider"; ovW.targetEntity = "OvT"; ovW.propertyPath = "pos.x"; ovW.value = 1e306;
+                        ovProg.widgets.push_back(ovW);
+                        scOv.evaluateSceneControlProgramWithUndo(ovProg, "OvApply");
+                        CHECK(!ovFrame.finite() &&
+                              scOv.localFrames()[scOv.toDense(ovE)].finite() &&
+                              scOv.redoDepth() == ovRedo0,
+                              "C-127 SceneFrame::finite catches mm overflow and SceneControlProgram preserves state and Redo");
+
+                        // C-128: scene.update rejects self, child, and 2-hop cyclic Cloner Surface targets
+                        SceneStore scCl; std::vector<CanonicalMesh> msCl; scCl.setCanonicalMeshesRef(&msCl);
+                        scCl.ensureDefaultMaterial();
+                        editor::CommandBus busCl;
+                        editor::registerCanonicalFrameAiCommands(busCl, scCl, &msCl);
+                        EntityCreateDesc clAd{}; clAd.name = "ClA"; clAd.kind = EntityKind::Cloner; clAd.clonerParams.mode = ClonerMode::Surface;
+                        const EntityId clA = scCl.createEntityWithUndo(clAd, "ClA");
+                        EntityCreateDesc clBd{}; clBd.name = "ClB"; clBd.kind = EntityKind::Cloner; clBd.clonerParams.mode = ClonerMode::Surface;
+                        const EntityId clB = scCl.createEntityWithUndo(clBd, "ClB");
+                        EntityCreateDesc clChd{}; clChd.name = "ClCh"; clChd.kind = EntityKind::Group; clChd.parent = clA;
+                        const EntityId clCh = scCl.createEntityWithUndo(clChd, "ClCh");
+                        const std::string hA = scCl.guids()[scCl.toDense(clA)].toHex();
+                        const std::string hB = scCl.guids()[scCl.toDense(clB)].toHex();
+                        const std::string hC = scCl.guids()[scCl.toDense(clCh)].toHex();
+                        const std::string rClSelf = editor::executeFrameAiJson("{\"op\":\"call\",\"tool\":\"scene.update\",\"args\":{\"id\":\"" + hA + "\",\"params\":{\"object\":\"" + hA + "\"}}}", busCl, scCl);
+                        const std::string rClCh   = editor::executeFrameAiJson("{\"op\":\"call\",\"tool\":\"scene.update\",\"args\":{\"id\":\"" + hA + "\",\"params\":{\"object\":\"" + hC + "\"}}}", busCl, scCl);
+                        const std::string rClAB   = editor::executeFrameAiJson("{\"op\":\"call\",\"tool\":\"scene.update\",\"args\":{\"id\":\"" + hA + "\",\"params\":{\"object\":\"" + hB + "\"}}}", busCl, scCl);
+                        const std::string rClBA   = editor::executeFrameAiJson("{\"op\":\"call\",\"tool\":\"scene.update\",\"args\":{\"id\":\"" + hB + "\",\"params\":{\"object\":\"" + hA + "\"}}}", busCl, scCl);
+                        CHECK(rClSelf.find("\"ok\":false") != std::string::npos &&
+                              rClCh.find("\"ok\":false") != std::string::npos &&
+                              rClAB.find("\"ok\":true") != std::string::npos &&
+                              rClBA.find("\"ok\":false") != std::string::npos,
+                              "C-128 scene.update rejects self, child, and 2-hop Cloner target cycles");
+
+                        // C-129: resolveSafeRelativePath blocks ../, absolute, and drive-prefixed traversal
+                        std::filesystem::path safeRes;
+                        const std::filesystem::path safeBase = std::filesystem::temp_directory_path() / "frame_u3l_safe_base";
+                        CHECK(!resolveSafeRelativePath(safeBase, "../outside.bin", safeRes) &&
+                              !resolveSafeRelativePath(safeBase, "sub/../../outside.bin", safeRes) &&
+                              !resolveSafeRelativePath(safeBase, "/etc/passwd", safeRes) &&
+                              !resolveSafeRelativePath(safeBase, "C:/Windows/win.ini", safeRes) &&
+                              resolveSafeRelativePath(safeBase, "textures/albedo.png", safeRes),
+                              "C-129 resolveSafeRelativePath blocks parent/absolute/drive traversal and permits nested relative paths");
+
+                        // C-130..C-133: morph.edit Float32 overflow guard, uv.set MorphTag remap, morph.importSkeleton & tag.set guards
+                        SceneStore scU; std::vector<CanonicalMesh> msU; scU.setCanonicalMeshesRef(&msU);
+                        scU.ensureDefaultMaterial();
+                        editor::CommandBus busU;
+                        editor::registerCanonicalFrameAiCommands(busU, scU, &msU);
+                        msU.push_back(primitives::makeCube(1.0f));
+                        EntityCreateDesc uBd{}; uBd.name = "UBox"; uBd.kind = EntityKind::Mesh; uBd.meshIndex = 0u;
+                        const EntityId uBox = scU.createEntityWithUndo(uBd, "CreateUBox");
+                        const std::string uH = scU.guids()[scU.toDense(uBox)].toHex();
+                        editor::executeFrameAiJson("{\"op\":\"call\",\"tool\":\"morph.edit\",\"args\":{\"id\":\"" + uH + "\",\"action\":\"addTag\"}}", busU, scU);
+                        editor::executeFrameAiJson("{\"op\":\"call\",\"tool\":\"morph.edit\",\"args\":{\"id\":\"" + uH + "\",\"action\":\"add\",\"name\":\"Pull\"}}", busU, scU);
+                        const std::string rBadDelta = editor::executeFrameAiJson(
+                            "{\"op\":\"call\",\"tool\":\"morph.edit\",\"args\":{\"id\":\"" + uH + "\",\"action\":\"set\",\"pose\":\"Pull\",\"interpolation\":\"Linear\",\"deltas\":[[\"0\",[1e42,0,0]]],\"values\":{\"Pull\":100}}}",
+                            busU, scU);
+                        const std::string rGoodDelta = editor::executeFrameAiJson(
+                            "{\"op\":\"call\",\"tool\":\"morph.edit\",\"args\":{\"id\":\"" + uH + "\",\"action\":\"set\",\"pose\":\"Pull\",\"interpolation\":\"Linear\",\"deltas\":[[\"0\",[1500,0,0]]],\"values\":{\"Pull\":100}}}",
+                            busU, scU);
+                        const size_t uTc = msU[scU.meshIndices()[scU.toDense(uBox)]].indices.size() / 3u;
+                        std::string uUv = "[";
+                        for (size_t ui = 0; ui < uTc * 6u; ++ui) { if (ui) uUv += ","; uUv += (ui & 1u) ? "0.5" : "0.25"; }
+                        uUv += "]";
+                        const std::string rUvSet = editor::executeFrameAiJson(
+                            "{\"op\":\"call\",\"tool\":\"uv.set\",\"args\":{\"id\":\"" + uH + "\",\"triangles\":" + uUv + "}}",
+                            busU, scU);
+                        editor::executeFrameAiJson("{\"op\":\"call\",\"tool\":\"morph.edit\",\"args\":{\"id\":\"" + uH + "\",\"action\":\"set\",\"values\":{\"Pull\":0}}}", busU, scU);
+                        const f32 xW0 = msU[scU.meshIndices()[scU.toDense(uBox)]].bounds.max.x;
+                        editor::executeFrameAiJson("{\"op\":\"call\",\"tool\":\"morph.edit\",\"args\":{\"id\":\"" + uH + "\",\"action\":\"set\",\"values\":{\"Pull\":100}}}", busU, scU);
+                        const f32 xW100 = msU[scU.meshIndices()[scU.toDense(uBox)]].bounds.max.x;
+                        const std::string rBadSkel = editor::executeFrameAiJson(
+                            "{\"op\":\"call\",\"tool\":\"morph.importSkeleton\",\"args\":{\"id\":\"" + uH + "\",\"url\":\"C:/nonexistent_u3l/missing.glb\"}}",
+                            busU, scU);
+                        EntityCreateDesc psD{}; psD.name = "UParam"; psD.kind = EntityKind::ParamSolid; psD.paramSolidDesc.shape = SplineShapeType::Cube;
+                        const EntityId psE = scU.createEntityWithUndo(psD, "CreatePS");
+                        const std::string psH = scU.guids()[scU.toDense(psE)].toHex();
+                        const std::string rPsSkel = editor::executeFrameAiJson("{\"op\":\"call\",\"tool\":\"morph.importSkeleton\",\"args\":{\"id\":\"" + psH + "\"}}", busU, scU);
+                        const std::string rPsTag  = editor::executeFrameAiJson("{\"op\":\"call\",\"tool\":\"tag.set\",\"args\":{\"ids\":[\"" + psH + "\"],\"kind\":\"morph\",\"enabled\":true}}", busU, scU);
+                        CHECK(rBadDelta.find("\"ok\":false") != std::string::npos &&
+                              rGoodDelta.find("\"ok\":true") != std::string::npos &&
+                              rUvSet.find("\"ok\":true") != std::string::npos &&
+                              std::abs(xW100 - xW0) > 0.2f &&
+                              rBadSkel.find("\"ok\":false") != std::string::npos &&
+                              rPsSkel.find("\"ok\":false") != std::string::npos &&
+                              rPsTag.find("\"ok\":false") != std::string::npos &&
+                              scU.morphTag(psE) == nullptr,
+                              "C-131..C-133 morph.edit Float32 guard, uv.set MorphTag remap, and morph.importSkeleton/tag.set guards");
+                    }
                 }
             }
         }

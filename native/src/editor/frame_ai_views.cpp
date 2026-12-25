@@ -1646,7 +1646,7 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             }
             std::ostringstream oss;
             oss.precision(9);
-            oss << "{\"id\":" << id.raw
+            oss << "{\"id\":" << jsonEscapeStr(scene.guids()[scene.toDense(id)].toHex())
                 << ",\"enabled\":" << (state->softSelEnabled ? "true" : "false")
                 << ",\"influenced\":" << influenced
                 << ",\"radius\":" << state->softSelRadius
@@ -1946,7 +1946,7 @@ void registerViewAndDiagnostics(CommandBus& bus, SceneStore& scene, std::vector<
             };
             scene.commitHistory(HistoryEntry{"Create Plugin Authoring", {std::move(operation)}});
             return {true, "{\"plugin\":" + jsonEscapeStr(pid) + ",\"type\":" + jsonEscapeStr(type) +
-                          ",\"id\":" + std::to_string(id.raw) + ",\"runtime\":\"unavailable\",\"authoringOnly\":true}", id};
+                          ",\"id\":" + jsonEscapeStr(snapshot.guid.toHex()) + ",\"runtime\":\"unavailable\",\"authoringOnly\":true}", id};
         });
 
     bus.registerCommand(

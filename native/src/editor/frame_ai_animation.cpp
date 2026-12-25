@@ -633,12 +633,77 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
             return {true, oss.str(), id};
         });
 
+    auto remapPolygonMorphForUvMesh = [](const CanonicalMesh& before, const CanonicalMesh& next, MorphTag& mt) -> bool {
+        if (mt.isSplineDomain || mt.restPositions.empty()) return true;
+        const size_t beforeCount = before.positions.size();
+        const size_t newCount = next.positions.size();
+        if (mt.restPositions.size() != beforeCount) return false;
+        if (newCount == beforeCount && next.indices == before.indices) return true;
+        if (next.indices.size() != before.indices.size()) return false;
+
+        std::vector<u32> newToOld(newCount, kInvalidU32);
+        for (size_t c = 0u; c < next.indices.size(); ++c) {
+            const u32 nv = next.indices[c];
+            const u32 ov = before.indices[c];
+            if (nv >= newCount || ov >= beforeCount) return false;
+            if (newToOld[nv] == kInvalidU32) newToOld[nv] = ov;
+        }
+        for (size_t nv = 0u; nv < newCount; ++nv) {
+            if (newToOld[nv] == kInvalidU32) {
+                if (nv < beforeCount) newToOld[nv] = static_cast<u32>(nv);
+                else return false;
+            }
+        }
+        std::vector<std::vector<u32>> oldToNew(beforeCount);
+        for (size_t nv = 0u; nv < newCount; ++nv) {
+            oldToNew[newToOld[nv]].push_back(static_cast<u32>(nv));
+        }
+
+        std::vector<Vec3f> newRest(newCount);
+        for (size_t nv = 0u; nv < newCount; ++nv) {
+            newRest[nv] = mt.restPositions[newToOld[nv]];
+        }
+        mt.restPositions = std::move(newRest);
+        mt.restIndices = next.indices;
+
+        for (auto& pose : mt.poses) {
+            std::vector<std::pair<u32, Vec3f>> remapped;
+            remapped.reserve(pose.deltas.size() * 2u);
+            std::unordered_set<u32> emitted;
+            for (const auto& [ov, dv] : pose.deltas) {
+                if (ov >= beforeCount) continue;
+                for (u32 nv : oldToNew[ov]) {
+                    if (emitted.insert(nv).second) remapped.emplace_back(nv, dv);
+                }
+            }
+            pose.deltas = std::move(remapped);
+        }
+
+        if (!mt.polygonLogicalAliases.empty()) {
+            for (auto& group : mt.polygonLogicalAliases) {
+                std::vector<u32> nextGroup;
+                std::unordered_set<u32> seen;
+                for (u32 oa : group) {
+                    if (oa >= beforeCount) continue;
+                    for (u32 nv : oldToNew[oa]) {
+                        if (seen.insert(nv).second) nextGroup.push_back(nv);
+                    }
+                }
+                group = std::move(nextGroup);
+            }
+        } else if (newCount != beforeCount) {
+            mt.polygonLogicalAliases = std::move(oldToNew);
+        }
+        ++mt.evalRevision;
+        return true;
+    };
+
     bus.registerCommand(
         {"uv.unwrap", "Run Smart UV Unwrap or projection & shelf packing on entity mesh (1 Undo)",
          {{"id", ArgType::EntityId, true}, {"method", ArgType::String, false}, {"axis", ArgType::String, false},
           {"padding", ArgType::Double, false}, {"scale", ArgType::Double, false},
           {"cells", ArgType::Any, false}, {"faces", ArgType::Any, false}}},
-        [&scene, meshes, commitMeshUndo, readDouble](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, commitMeshUndo, readDouble, remapPolygonMorphForUvMesh](const CommandArgs& args) -> CommandResult {
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id) || !meshes) return {false, "Mesh not available"};
             const u32 origMi = scene.meshIndices()[scene.toDense(id)];
@@ -646,22 +711,31 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
             CanonicalMesh before = (*meshes)[origMi];
             CanonicalMesh working = before;
             const std::string meth = CommandBus::getArg<std::string>(args, "method") ? toLowerCopy(*CommandBus::getArg<std::string>(args, "method")) : "smart";
-            if (meth != "smart" && meth != "box" && meth != "cubic" &&
+            if (meth != "smart" && meth != "atlas" && meth != "grid" && meth != "box" && meth != "cubic" &&
                 meth != "planar" && meth != "cylindrical" && meth != "spherical") {
                 return {false, "Unknown UV unwrap method: " + meth, {}, "INVALID_ARGUMENT"};
+            }
+            u8 projAxis = 1u;
+            bool hasExplicitAxis = false;
+            if (const auto* axStr = CommandBus::getArg<std::string>(args, "axis"); axStr && !axStr->empty()) {
+                const std::string ax = toLowerCopy(*axStr);
+                if (ax == "x") { projAxis = 0u; hasExplicitAxis = true; }
+                else if (ax == "y") { projAxis = 1u; hasExplicitAxis = true; }
+                else if (ax == "z") { projAxis = 2u; hasExplicitAxis = true; }
+                else return {false, "Unknown UV axis: " + *axStr, {}, "INVALID_ARGUMENT"};
             }
             bool ok = false;
             if (meth == "box" || meth == "cubic") {
                 ok = uv_tools::applyUvProjection(working, uv_tools::UvProjectionKind::Box);
             } else if (meth == "planar") {
-                ok = uv_tools::applyUvProjection(working, uv_tools::UvProjectionKind::PlanarBestFit);
+                ok = uv_tools::projectUvPlanar(working, hasExplicitAxis ? projAxis : 3u);
             } else if (meth == "cylindrical") {
-                ok = uv_tools::applyUvProjection(working, uv_tools::UvProjectionKind::Cylindrical);
+                ok = uv_tools::projectUvCylindrical(working, projAxis);
             } else if (meth == "spherical") {
-                ok = uv_tools::applyUvProjection(working, uv_tools::UvProjectionKind::Spherical);
+                ok = uv_tools::projectUvSpherical(working, projAxis);
             } else {
                 uv_tools::UvUnwrapParams p{};
-                p.angleLimitDeg = 62.0f;
+                p.angleLimitDeg = (meth == "grid") ? 44.0f : 62.0f;
                 p.islandMargin  = static_cast<f32>(std::clamp(readDouble(args, "padding", 0.012), 0.0, 0.25));
                 ok = uv_tools::unwrapUvSmart(working, p);
             }
@@ -676,6 +750,16 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
                 tp.scale = {std::max(1e-4f, sc), std::max(1e-4f, sc)};
                 if (!uv_tools::transformUv(working, tp)) return {false, "UV scale transform failed"};
             }
+            std::optional<MorphTag> beforeMorph;
+            if (MorphTag* mt = scene.morphTag(id); mt && !mt->isSplineDomain && !mt->restPositions.empty()) {
+                MorphTag remapped = *mt;
+                if (!remapPolygonMorphForUvMesh(before, working, remapped)) {
+                    return {false, "UV unwrap cannot preserve polygon Morph vertex domain", {}, "UNSUPPORTED"};
+                }
+                beforeMorph = *mt;
+                *mt = std::move(remapped);
+                scene.markCadDirty();
+            }
             u32 targetMi = origMi;
             if (isMeshSlotShared(scene, id, origMi)) {
                 targetMi = static_cast<u32>(meshes->size());
@@ -684,7 +768,7 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
                 (*meshes)[origMi] = std::move(working);
             }
             scene.setMeshIndex(id, targetMi, (*meshes)[targetMi].sphere);
-            commitMeshUndo(id, targetMi, std::move(before), "UV Unwrap", std::nullopt, std::nullopt, std::nullopt, true, origMi);
+            commitMeshUndo(id, targetMi, std::move(before), "UV Unwrap", std::nullopt, std::nullopt, std::nullopt, true, origMi, std::move(beforeMorph));
             const auto d = uv_tools::computeUvDiagnostics((*meshes)[targetMi]);
             return {true, "{\"islands\":" + std::to_string(d.islandCount) + ",\"coverage\":" + std::to_string(d.uvCoverage) + "}", id};
         });
@@ -693,13 +777,13 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
         {"uv.set", "Set or remove explicit cell/triangle UVs on entity mesh (1 Undo)",
          {{"id", ArgType::EntityId, true}, {"cells", ArgType::Any, false},
           {"triangles", ArgType::Any, false}, {"remove", ArgType::Bool, false}}},
-        [&scene, meshes, commitMeshUndo](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes, commitMeshUndo, remapPolygonMorphForUvMesh](const CommandArgs& args) -> CommandResult {
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id) || !meshes) return {false, "Mesh not available"};
             const u32 origMi = scene.meshIndices()[scene.toDense(id)];
             if (origMi >= meshes->size()) return {false, "Entity has no polygon mesh"};
             CanonicalMesh before = (*meshes)[origMi];
-            auto publishUvMesh = [&](CanonicalMesh&& next, const std::string& label) {
+            auto publishUvMesh = [&](CanonicalMesh&& next, const std::string& label, std::optional<MorphTag> beforeMorph = std::nullopt) {
                 u32 targetMi = origMi;
                 if (isMeshSlotShared(scene, id, origMi)) {
                     targetMi = static_cast<u32>(meshes->size());
@@ -708,7 +792,7 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
                     (*meshes)[origMi] = std::move(next);
                 }
                 scene.setMeshIndex(id, targetMi, (*meshes)[targetMi].sphere);
-                commitMeshUndo(id, targetMi, std::move(before), label, std::nullopt, std::nullopt, std::nullopt, true, origMi);
+                commitMeshUndo(id, targetMi, std::move(before), label, std::nullopt, std::nullopt, std::nullopt, true, origMi, std::move(beforeMorph));
             };
             if (const auto* rem = CommandBus::getArg<bool>(args, "remove"); rem && *rem) {
                 if (!before.hasAuthoredUv && before.uvs.empty()) {
@@ -753,12 +837,32 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
                 }
                 next.hasAuthoredUv = true;
                 next.recomputeBounds();
-                publishUvMesh(std::move(next), "Set UVs");
+                std::optional<MorphTag> beforeMorph;
+                if (MorphTag* mt = scene.morphTag(id); mt && !mt->isSplineDomain && !mt->restPositions.empty()) {
+                    MorphTag remapped = *mt;
+                    if (!remapPolygonMorphForUvMesh(before, next, remapped)) {
+                        return {false, "uv.set cannot preserve polygon Morph vertex domain", {}, "UNSUPPORTED"};
+                    }
+                    beforeMorph = *mt;
+                    *mt = std::move(remapped);
+                    scene.markCadDirty();
+                }
+                publishUvMesh(std::move(next), "Set UVs", std::move(beforeMorph));
                 return {true, "{\"hasUV\":true,\"domain\":\"mesh\",\"triangleCount\":" + std::to_string(tc) + "}", id};
             }
             CanonicalMesh next = before;
             if (!uv_tools::applyUvProjection(next, uv_tools::UvProjectionKind::Box)) return {false, "UV set failed"};
-            publishUvMesh(std::move(next), "Set UVs");
+            std::optional<MorphTag> beforeMorph;
+            if (MorphTag* mt = scene.morphTag(id); mt && !mt->isSplineDomain && !mt->restPositions.empty()) {
+                MorphTag remapped = *mt;
+                if (!remapPolygonMorphForUvMesh(before, next, remapped)) {
+                    return {false, "uv.set cannot preserve polygon Morph vertex domain", {}, "UNSUPPORTED"};
+                }
+                beforeMorph = *mt;
+                *mt = std::move(remapped);
+                scene.markCadDirty();
+            }
+            publishUvMesh(std::move(next), "Set UVs", std::move(beforeMorph));
             return {true, "{\"hasUV\":true}", id};
         });
 

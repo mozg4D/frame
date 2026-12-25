@@ -599,25 +599,58 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                 targetMi = static_cast<u32>(meshes->size());
                 meshes->push_back((*meshes)[origMi]);
             }
-            auto applySurfs = [meshes, ownerGuid, origMi, targetMi, didCow](
+            // Preserve direct multi-material mesh palettes when no materialTags_ exist (C-130 / C63-01).
+            std::vector<u16> beforeTriMats;
+            std::vector<Guid128> beforePalGuids;
+            std::vector<u32> beforePalFallback;
+            if (meshes && origMi < meshes->size()) {
+                const auto& origCm = (*meshes)[origMi];
+                beforeTriMats = origCm.triMaterialIds;
+                beforePalFallback = origCm.materialPalette;
+                beforePalGuids.reserve(origCm.materialPalette.size());
+                for (u32 pm : origCm.materialPalette) {
+                    beforePalGuids.push_back(pm < scene.materials().size() ? scene.materials()[pm].uid : Guid128{});
+                }
+            }
+            auto applySurfs = [meshes, ownerGuid, origMi, targetMi, didCow,
+                               beforeTriMats = std::move(beforeTriMats),
+                               beforePalGuids = std::move(beforePalGuids),
+                               beforePalFallback = std::move(beforePalFallback)](
                 SceneStore& self, const std::vector<NamedSurfaceDef>& s, bool isUndoStep) {
                 const EntityId eid = self.findByGuid(ownerGuid);
                 if (!eid.isValid() || !self.isAlive(eid)) return;
                 self.setNamedSurfaces(eid, s);
-                if (meshes) {
+                auto* liveMeshes = self.canonicalMeshesMut() ? self.canonicalMeshesMut() : meshes;
+                if (liveMeshes) {
                     const u32 desiredMi = isUndoStep ? origMi : targetMi;
-                    if (didCow && desiredMi < meshes->size()) {
-                        self.setMeshIndex(eid, desiredMi, (*meshes)[desiredMi].sphere);
+                    if (didCow && desiredMi < liveMeshes->size()) {
+                        self.setMeshIndex(eid, desiredMi, (*liveMeshes)[desiredMi].sphere);
                     }
                     if (!(didCow && isUndoStep)) {
                         const u32 mIdx = self.meshIndices()[self.toDense(eid)];
-                        if (mIdx < meshes->size()) {
-                            (*meshes)[mIdx].triMaterialIds.clear();
-                            (*meshes)[mIdx].materialPalette.clear();
-                            self.applyMaterialTagsToMesh(eid, (*meshes)[mIdx]);
+                        if (mIdx < liveMeshes->size()) {
+                            auto& m = (*liveMeshes)[mIdx];
+                            const auto* tags = self.materialTags(eid);
+                            if (tags && !tags->empty()) {
+                                m.triMaterialIds.clear();
+                                m.materialPalette.clear();
+                                self.applyMaterialTagsToMesh(eid, m);
+                            } else if (!beforeTriMats.empty() && !beforePalGuids.empty()) {
+                                m.triMaterialIds = beforeTriMats;
+                                m.materialPalette.resize(beforePalGuids.size());
+                                for (size_t pi = 0; pi < beforePalGuids.size(); ++pi) {
+                                    const u32 resolved = beforePalGuids[pi].isValid()
+                                        ? self.findMaterialByGuid(beforePalGuids[pi]) : kInvalidU32;
+                                    m.materialPalette[pi] = (resolved != kInvalidU32)
+                                        ? resolved
+                                        : (pi < beforePalFallback.size() && beforePalFallback[pi] < self.materials().size()
+                                               ? beforePalFallback[pi] : 0u);
+                                }
+                            }
                         }
                     }
                 }
+                self.markMeshPaletteDirty();
             };
             applySurfs(scene, after, false);
             HistoryCustomOp op{};
@@ -850,7 +883,7 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
         {"tag.set", "Create, enable, disable, or configure a tag (morph|physics|curvature) on entities",
          {{"ids", ArgType::EntityList, true}, {"kind", ArgType::String, true}, {"enabled", ArgType::Bool, true},
           {"uid", ArgType::String, false}, {"add", ArgType::Bool, false}, {"params", ArgType::Any, false}}},
-        [&scene](const CommandArgs& args) -> CommandResult {
+        [&scene, meshes](const CommandArgs& args) -> CommandResult {
             const auto& ids = *CommandBus::getArg<std::vector<EntityId>>(args, "ids");
             if (ids.empty()) return {false, "ids must not be empty"};
             const std::string k = toLowerCopy(*CommandBus::getArg<std::string>(args, "kind"));
@@ -925,6 +958,33 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                             return {false, "deviation must be non-negative"};
                         }
                     }
+                    if (const SimpleJson* mv = pObj.find("mode")) {
+                        if (mv->k != SimpleJson::K::Str) {
+                            return {false, "Curvature mode must be 'bend' or 'gaussian'", {}, "INVALID_ARGUMENT"};
+                        }
+                        const std::string mlo = toLowerCopy(mv->s);
+                        if (mlo != "bend" && mlo != "gaussian") {
+                            return {false, "Unknown curvature mode: " + mv->s, {}, "INVALID_ARGUMENT"};
+                        }
+                    }
+                }
+            }
+
+            if (k == "morph") {
+                for (EntityId id : ids) {
+                    const EntityKind ek = scene.kinds()[scene.toDense(id)];
+                    if (!scene.resolveSplineSource(id).isValid() &&
+                        ek != EntityKind::Mesh && ek != EntityKind::Spline && ek != EntityKind::SplinePatch) {
+                        return {false, "Morph tag requires a polygon Mesh, Spline, or SplinePatch", {}, "UNSUPPORTED"};
+                    }
+                }
+            } else if (k == "physics") {
+                for (EntityId id : ids) {
+                    const EntityKind ek = scene.kinds()[scene.toDense(id)];
+                    if (!scene.resolveSplineSource(id).isValid() &&
+                        ek != EntityKind::Spline && ek != EntityKind::SplinePatch) {
+                        return {false, "Physics tag requires a Spline or SplinePatch", {}, "UNSUPPORTED"};
+                    }
                 }
             }
 
@@ -975,6 +1035,15 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                     const bool prevEn = existed && scene.morphTag(id)->enabled;
                     if (!existed || prevEn != en) anyTagChanged = true;
                     auto& mt = scene.ensureMorphTag(id);
+                    if (!existed) {
+                        const EntityId splineSrc = scene.resolveSplineSource(id);
+                        if (splineSrc.isValid()) {
+                            if (const auto* sd = scene.splineData(splineSrc)) mt.captureSplineRest(sd->cage);
+                        } else {
+                            const u32 mi = scene.meshIndices()[scene.toDense(id)];
+                            if (meshes && mi < meshes->size()) mt.capturePolygonRest((*meshes)[mi]);
+                        }
+                    }
                     mt.enabled = en;
                 } else if (k == "physics") {
                     const bool existed = (scene.physicsTag(id) != nullptr);
@@ -1567,15 +1636,25 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                     for (u32 i = 0; i < ref.vertices.size(); ++i) vIdxMap.emplace(ref.vertices[i].first, i);
                     for (const auto& row : arr.a) {
                         if (row.k != SimpleJson::K::Arr || row.a.size() != 2u || row.a[0].k != SimpleJson::K::Str ||
-                            row.a[1].k != SimpleJson::K::Arr || row.a[1].a.size() != 3u) {
+                            row.a[1].k != SimpleJson::K::Arr || row.a[1].a.size() != 3u ||
+                            row.a[1].a[0].k != SimpleJson::K::Num || row.a[1].a[1].k != SimpleJson::K::Num ||
+                            row.a[1].a[2].k != SimpleJson::K::Num) {
                             return {false, "Invalid sparse delta"};
                         }
-                        const std::string& keyStr = row.a[0].s;
+                        const f64 dx = row.a[1].a[0].n;
+                        const f64 dy = row.a[1].a[1].n;
+                        const f64 dz = row.a[1].a[2].n;
                         const Vec3f dv{
-                            static_cast<f32>(row.a[1].a[0].n * 0.001),
-                            static_cast<f32>(row.a[1].a[1].n * 0.001),
-                            static_cast<f32>(row.a[1].a[2].n * 0.001),
+                            static_cast<f32>(dx * 0.001),
+                            static_cast<f32>(dy * 0.001),
+                            static_cast<f32>(dz * 0.001),
                         };
+                        if (!std::isfinite(dx) || !std::isfinite(dy) || !std::isfinite(dz) ||
+                            !std::isfinite(dv.x) || !std::isfinite(dv.y) || !std::isfinite(dv.z) ||
+                            std::abs(dv.x) >= 1e30f || std::abs(dv.y) >= 1e30f || std::abs(dv.z) >= 1e30f) {
+                            return {false, "Morph delta coordinates must be finite and within Float32 range", {}, "INVALID_ARGUMENT"};
+                        }
+                        const std::string& keyStr = row.a[0].s;
                         if (keyStr.rfind("ha:", 0) == 0 || keyStr.rfind("hb:", 0) == 0 ||
                             keyStr.rfind("fi:", 0) == 0 || keyStr.rfind("fo:", 0) == 0) {
                             p.handleDeltas.emplace_back(keyStr, dv);
@@ -1623,9 +1702,18 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                         const auto* ang = rj.find("angle");
                         if (!ctrls || ctrls->k != SimpleJson::K::Arr || ctrls->a.empty() ||
                             !cen || cen->k != SimpleJson::K::Arr || cen->a.size() != 3u ||
+                            cen->a[0].k != SimpleJson::K::Num || cen->a[1].k != SimpleJson::K::Num || cen->a[2].k != SimpleJson::K::Num ||
                             !ax || ax->k != SimpleJson::K::Arr || ax->a.size() != 3u ||
+                            ax->a[0].k != SimpleJson::K::Num || ax->a[1].k != SimpleJson::K::Num || ax->a[2].k != SimpleJson::K::Num ||
                             !ang || ang->k != SimpleJson::K::Num || !std::isfinite(ang->n) || std::abs(ang->n) > 180.0) {
                             return {false, "Invalid Morph region"};
+                        }
+                        if (!std::isfinite(cen->a[0].n) || !std::isfinite(cen->a[1].n) || !std::isfinite(cen->a[2].n) ||
+                            !std::isfinite(static_cast<f32>(cen->a[0].n * 0.001)) ||
+                            !std::isfinite(static_cast<f32>(cen->a[1].n * 0.001)) ||
+                            !std::isfinite(static_cast<f32>(cen->a[2].n * 0.001)) ||
+                            !std::isfinite(ax->a[0].n) || !std::isfinite(ax->a[1].n) || !std::isfinite(ax->a[2].n)) {
+                            return {false, "Morph region coordinates must be finite and within Float32 range", {}, "INVALID_ARGUMENT"};
                         }
                         const Vec3d axisV{ax->a[0].n, ax->a[1].n, ax->a[2].n};
                         if (length(axisV) < 1e-12) return {false, "Invalid Morph region"};
@@ -1644,10 +1732,22 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                         tr.axis = axisV;
                         tr.angleDeg = ang->n;
                         if (const auto* pos = rj.find("position"); pos && pos->k == SimpleJson::K::Arr && pos->a.size() == 3u) {
+                            if (pos->a[0].k != SimpleJson::K::Num || pos->a[1].k != SimpleJson::K::Num || pos->a[2].k != SimpleJson::K::Num ||
+                                !std::isfinite(pos->a[0].n) || !std::isfinite(pos->a[1].n) || !std::isfinite(pos->a[2].n) ||
+                                !std::isfinite(static_cast<f32>(pos->a[0].n * 0.001)) ||
+                                !std::isfinite(static_cast<f32>(pos->a[1].n * 0.001)) ||
+                                !std::isfinite(static_cast<f32>(pos->a[2].n * 0.001))) {
+                                return {false, "Morph region position must be finite and within Float32 range", {}, "INVALID_ARGUMENT"};
+                            }
                             tr.position = {pos->a[0].n * 0.001, pos->a[1].n * 0.001, pos->a[2].n * 0.001};
                         }
                         if (const auto* scl = rj.find("scale"); scl && scl->k == SimpleJson::K::Arr && scl->a.size() == 3u) {
-                            if (scl->a[0].n <= 0.0 || scl->a[1].n <= 0.0 || scl->a[2].n <= 0.0) return {false, "Invalid Morph region"};
+                            if (scl->a[0].k != SimpleJson::K::Num || scl->a[1].k != SimpleJson::K::Num || scl->a[2].k != SimpleJson::K::Num ||
+                                !std::isfinite(scl->a[0].n) || !std::isfinite(scl->a[1].n) || !std::isfinite(scl->a[2].n) ||
+                                scl->a[0].n <= 0.0 || scl->a[1].n <= 0.0 || scl->a[2].n <= 0.0 ||
+                                !std::isfinite(static_cast<f32>(scl->a[0].n)) ||
+                                !std::isfinite(static_cast<f32>(scl->a[1].n)) ||
+                                !std::isfinite(static_cast<f32>(scl->a[2].n))) return {false, "Invalid Morph region"};
                             tr.scale = {scl->a[0].n, scl->a[1].n, scl->a[2].n};
                         }
                         if (const auto* rf = rj.find("referenceFrame"); rf && rf->k == SimpleJson::K::Bool) {
@@ -1709,6 +1809,13 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                         }
                         Vec3d cen = axPts[0];
                         if (const auto* cv = gj.find("center"); cv && cv->k == SimpleJson::K::Arr && cv->a.size() == 3u) {
+                            if (cv->a[0].k != SimpleJson::K::Num || cv->a[1].k != SimpleJson::K::Num || cv->a[2].k != SimpleJson::K::Num ||
+                                !std::isfinite(cv->a[0].n) || !std::isfinite(cv->a[1].n) || !std::isfinite(cv->a[2].n) ||
+                                !std::isfinite(static_cast<f32>(cv->a[0].n * 0.001)) ||
+                                !std::isfinite(static_cast<f32>(cv->a[1].n * 0.001)) ||
+                                !std::isfinite(static_cast<f32>(cv->a[2].n * 0.001))) {
+                                return {false, "Morph transform group center must be finite and within Float32 range", {}, "INVALID_ARGUMENT"};
+                            }
                             cen = {cv->a[0].n * 0.001, cv->a[1].n * 0.001, cv->a[2].n * 0.001};
                         }
                         std::string err;
@@ -1758,7 +1865,9 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
                     }
                     for (const auto& [pi, w] : updates) working.setPoseWeight(pi, w);
                 } else if ((act == "setweight" || act == "weights" || act == "values") && idx < working.poses.size()) {
-                    working.setPoseWeight(idx, readDouble(args, "max", working.poses[idx].weight));
+                    const f64 w = readDouble(args, "max", working.poses[idx].weight);
+                    if (!std::isfinite(w)) return {false, "Morph weight must be a finite number", {}, "INVALID_ARGUMENT"};
+                    working.setPoseWeight(idx, w);
                 }
 
                 bool changed = hadStructuralEdit || mt->editSession.active ||
@@ -1811,14 +1920,30 @@ void registerMaterialsAndPhysics(CommandBus& bus, SceneStore& scene, std::vector
         [&scene, meshes, ensureMeshVec, resolveEntity](const CommandArgs& args) -> CommandResult {
             const bool inspectOnly = CommandBus::getArg<bool>(args, "inspectOnly") ? *CommandBus::getArg<bool>(args, "inspectOnly") : false;
             const EntityId id = resolveEntity(args, "id");
+            if (id.isValid()) {
+                if (!scene.isAlive(id)) return {false, "Entity not alive"};
+                if (!inspectOnly) {
+                    const EntityKind ek = scene.kinds()[scene.toDense(id)];
+                    const EntityId splineSrc = scene.resolveSplineSource(id);
+                    if (!splineSrc.isValid() && ek != EntityKind::Mesh && ek != EntityKind::Spline && ek != EntityKind::SplinePatch) {
+                        return {false, "Morph tag requires a polygon Mesh, Spline, or SplinePatch", {}, "UNSUPPORTED"};
+                    }
+                }
+            }
             std::vector<u8> glbBytes;
             if (const auto* b64 = CommandBus::getArg<std::string>(args, "base64"); b64 && !b64->empty()) {
                 if (!decodeBase64Any(*b64, glbBytes) || glbBytes.empty()) {
                     return {false, "Invalid base64 glTF/GLB payload"};
                 }
             } else if (const auto* url = CommandBus::getArg<std::string>(args, "url"); url && !url->empty()) {
-                std::ifstream ifs(*url, std::ios::binary);
-                if (ifs) glbBytes.assign(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
+                std::ifstream ifs(pathFromUtf8(*url), std::ios::binary);
+                if (!ifs) {
+                    return {false, "Failed to open glTF/GLB skeleton file: " + *url, {}, "NOT_FOUND"};
+                }
+                glbBytes.assign(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
+                if (glbBytes.empty()) {
+                    return {false, "Empty glTF/GLB skeleton file: " + *url, {}, "INVALID_ARGUMENT"};
+                }
             }
             if (!glbBytes.empty()) {
                 SceneStore tmpScene;

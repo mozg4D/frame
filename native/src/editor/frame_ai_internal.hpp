@@ -486,7 +486,8 @@ inline auto makeCommitMeshUndo(SceneStore& scene, std::vector<CanonicalMesh>* me
                                                                                std::optional<CompSelSnap> afterSel = std::nullopt,
                                                                                std::optional<std::vector<MaterialFaceTag>> beforeMatTags = std::nullopt,
                                                                                bool beforeHadMesh = true,
-                                                                               u32 beforeMeshIdx = kInvalidU32) {
+                                                                               u32 beforeMeshIdx = kInvalidU32,
+                                                                               std::optional<MorphTag> beforeMorph = std::nullopt) {
         if (!meshes || mi >= meshes->size()) return;
         const u32 undoMeshIdx = (beforeMeshIdx != kInvalidU32) ? beforeMeshIdx : mi;
         CanonicalMesh after = (*meshes)[mi];
@@ -504,16 +505,25 @@ inline auto makeCommitMeshUndo(SceneStore& scene, std::vector<CanonicalMesh>* me
             bTags = std::move(*beforeMatTags);
             if (const auto* cur = scene.materialTags(id)) aTags = *cur;
         }
+        const bool hasMorph = beforeMorph.has_value();
+        MorphTag bMorph{};
+        std::optional<MorphTag> aMorph;
+        if (hasMorph) {
+            bMorph = std::move(*beforeMorph);
+            if (const auto* curM = scene.morphTag(id)) aMorph = *curM;
+        }
         HistoryEntry he{};
         he.label = label;
         HistoryCustomOp op{};
         op.approxBytes = canonicalMeshBytes(before) + canonicalMeshBytes(after) +
-                         (hasMatTags ? (matTagsBytes(bTags) + matTagsBytes(aTags)) : 0ull) + 256u;
+                         (hasMatTags ? (matTagsBytes(bTags) + matTagsBytes(aTags)) : 0ull) +
+                         (hasMorph ? 2048ull : 0ull) + 256u;
         op.meshLeases.push_back(mi);
         if (beforeHadMesh && undoMeshIdx != mi && undoMeshIdx < meshes->size()) op.meshLeases.push_back(undoMeshIdx);
         const Guid128 g = scene.isAlive(id) ? scene.guids()[scene.toDense(id)] : Guid128{};
         op.sceneUndoFn = [meshes, restoreCompSel, mi, undoMeshIdx, beforeHadMesh, g, b = std::move(before),
-                          bSel = std::move(beforeSel), hasMatTags, bt = std::move(bTags)](SceneStore& self) {
+                          bSel = std::move(beforeSel), hasMatTags, bt = std::move(bTags),
+                          hasMorph, bm = std::move(bMorph)](SceneStore& self) {
             const EntityId eid = self.findByGuid(g);
             if (beforeHadMesh) {
                 if (undoMeshIdx == mi && mi < meshes->size()) {
@@ -522,21 +532,29 @@ inline auto makeCommitMeshUndo(SceneStore& scene, std::vector<CanonicalMesh>* me
                 if (eid.isValid() && self.isAlive(eid) && undoMeshIdx < meshes->size()) {
                     self.setMeshIndex(eid, undoMeshIdx, (*meshes)[undoMeshIdx].sphere);
                     if (hasMatTags) self.setMaterialTags(eid, bt);
+                    if (hasMorph) { self.ensureMorphTag(eid) = bm; self.markCadDirty(); }
                 }
             } else if (eid.isValid() && self.isAlive(eid)) {
                 self.setMeshIndex(eid, kInvalidU32, BoundingSphere4f{});
                 if (hasMatTags) self.setMaterialTags(eid, bt);
+                if (hasMorph) { self.ensureMorphTag(eid) = bm; self.markCadDirty(); }
             }
             if (bSel) restoreCompSel(self, *bSel);
         };
         op.sceneRedoFn = [meshes, restoreCompSel, mi, g, a = std::move(after),
-                          aSel = std::move(afterSel), hasMatTags, at = std::move(aTags)](SceneStore& self) {
+                          aSel = std::move(afterSel), hasMatTags, at = std::move(aTags),
+                          hasMorph, am = std::move(aMorph)](SceneStore& self) {
             if (mi < meshes->size()) {
                 (*meshes)[mi] = a;
                 const EntityId eid = self.findByGuid(g);
                 if (eid.isValid() && self.isAlive(eid)) {
                     self.setMeshIndex(eid, mi, (*meshes)[mi].sphere);
                     if (hasMatTags) self.setMaterialTags(eid, at);
+                    if (hasMorph) {
+                        if (am) self.ensureMorphTag(eid) = *am;
+                        else self.removeMorphTag(eid);
+                        self.markCadDirty();
+                    }
                 }
             }
             if (aSel) restoreCompSel(self, *aSel);
