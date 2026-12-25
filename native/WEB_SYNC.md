@@ -2,6 +2,33 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## U3i State, history, math, HASH, Cloner/LCA and kernel hardening
+
+[Measured pair](https://github.com/mozg4D/frame/tree/28ccc491797f9ed9e1335dc718f13d15a5ccb709) · [Evidence](evidence/U3i.json)
+
+Across 23 commits on top of `U3h` (`f67f29c -> 28ccc49`), both editors were hardened against all 8 Critical crash, Undo-deadlock, and data-loss defects plus 80+ High/Medium independent geometry and state audit findings across memory safety, history atomicity, material/UV/morph COW isolation, bidirectional binary HASH interchange, Euler/coordinate/Rescale parity, Cloner/LCA relative frames, engineering kernels, SceneControl, and EXE Player overlays.
+
+### Summary of hardened areas
+
+- **History, memory safety & transactions:** Replaced raw `[this]`/`[&scene]` `HistoryCustomOp` lambdas with `SceneStore& self` (`sceneUndoFn`/`sceneRedoFn`) across scene, I/O, and editor paths (eliminating stack UAF crashes on PLY/VTK/SVG merge Undo). Added eviction-proof monotonic `UndoMark` coalescing across all 19 callers, protected the most-recent undone Redo entry on both Native (`transferHistory`) and PWA (`frameTrimUIUndo`), hardened `HistoryMaterialOp` GUID lookup (no fallback clobber on vanished external materials), prevented non-Undo SceneControl from wiping Redo, preserved `ParamSpline` kind/desc across `spline.replace` Undo/Redo, and preserved per-entity manual animation overrides across unrelated keys and Redo.
+- **Materials, UVs, Morph, Plants, Clipboard & Localize:** Keyed material deduplication/deletion/UI tag Undo and `frame_ai_materials` Undo/Redo by stable `Guid128`, added COW `meshIndex` cloning + `meshLeases` across all shared-mesh mutators (`material.assign`/`remove`/`surfaces`, direct UI material tag mutators, `uv.*`, `transform.set`, `scene.update` crease angle), fixed `SceneClipboard::paste` Plant material remapping / texture Undo cleanup / root `AuthorData` restoration, enforced unique `MaterialFaceTag::tagUid` & `MorphTag::uid` across duplicate/paste/localize/make-editable/self-merge, preserved `NamedSurfaceDef`s & `opaqueObjectParams` on `FileInstance` localization, enforced Camera mutual-exclusivity everywhere, staged `morph.edit` atomically with no-op Redo preservation, and added Undo for `morph.importSkeleton`.
+- **HASH, File I/O, Collaboration & Overlay:** Fixed bidirectional 3-tuple `"mat:<guid>"` material animations, empty polygon meshes, non-default generator `creaseAngle`, Extrude `"fillet"` persistence, `SceneControlProgram` formulas, UTF-16 tag-12 surrogates, chunked/duplicate-`K::all` validation, `AuthorData::refsJson` export/import & GUID remapping, non-HASH open/save protection (preventing `.stl`/CAD overwrite with binary HASH), bounded `exportHandles` (`kMaxExportHandles=16`), strict `expectedRevision: 0` CAS on legacy `authorData.replace`/`fields.write`, strict JSON validation in `material.create`/`spline.lineCut`/`spline.replace`, and content-hash validation in `extractOverlayEntries`.
+- **Geometry, Coordinates, Cloner/LCA & Engineering Kernels:** Aligned `Mat4d::trs`/`extractEulerXYZ` to `Rx*Ry*Rz` (`B-12`), hardened `placePosition`/`FM.inv`/`applyStretchAbout`/`polarDecomposeBasis`, decoupled `minimumScaleSize`/`TransformGizmo` floor from world-origin distance (`B-18`), implemented exact parent-canceling local `rescaleScene`/`rescaleSelectedOrScene` (`B-19`), aligned sheared Camera viewport parity (`B-15`) and Cloner parent policy across `AnimationSystem` & `scene.connect`, added exact Cloner pivot cancellation (`B-10`) & LCA `objectRelativeFrame` across Instance/Nested Instance/Cloner/SplinePatch/Boolean/Unite (`B-11`), fixed `clearance_kernel.cpp` scale-invariant swept-prism BVH CCD (`<= 3.2e-7 mm` at `0.1°`, `B-20`), fixed 3D skew/vertical/quarter-twist/Möbius routing in `belt_routing.cpp` (`B-21`), unified `morph_math.cpp::bezierTime` with `anim::solveBezierTime` (`B-22`), and allowed simultaneous Target reparent + reference swap in `updateTargetPlacement`.
+
+### Verification
+
+The measured build (`28ccc491797f9ed9e1335dc718f13d15a5ccb709`, version `2026 25 dec 15:35`, core `7a29052ea3e5b30115d57ad60e19b507602270dae7f06525231fc0253400b4e9`) passed all **44 native CPU suites (`509,015` assertions, `0` failures)**, `syntax.mjs` (16 checks), `wasm-contract-matrix.mjs` (226 checks), `wasm-web-accel.mjs` (33 checks), `web-sync-contract.mjs`, `hash-cpu.mjs` (174 checks), `hash-browser.mjs --headless --only=wasmPwaBrowser` (7 checks), `runtime-pair.mjs`, `command-contract.mjs`, `standalone-editor.mjs` (both Web & EXE isolated Players), `ungroup-trace.mjs`, both isolated `document-hub.mjs` runs (release + `--trace-input`), `test_inventory.py` (12/12), and `tools/inventory/report.py --check` (`shared: 51`, `shadowed: 31`, `sameCode: true`, `sameWasm: true`, `problems: []`). Independent audits verified 44/46 Role C C++ suites (the only 2 non-zero cases are intentional `sliceMeshWithPlane` cap `srcFace = -1` in `C28-08` and a `"worldPos"` vs `"pos"` parser key mismatch in `C36-01`), 3/3 UAF vectors, 10/10 PWA JS suites (51/51), 5/5 valid PWA `FrameHash` interop fixtures (+ 2/2 corrupt rejections), Fuzzers V2–V5 (22,960+ stateful ops, 0 violations), and Role B geometry harnesses. Hardware checks ran on RTX 2080 Ti at DPR 1 with DX12 and WebGPU; full browser suite, DPR 2, other plugins, physical Windows input, interactive WebView2, dedicated U3i timing rounds, and broad manual acceptance remain skipped.
+
+| Artifact | Change from U3h in bytes | Change in gzip 9 |
+| --- | ---: | ---: |
+| Hosted HTML | +1,191 | +399 |
+| Service worker | 0 | 0 |
+| WASM | +10,594 | +5,173 |
+| EXE | +251,095 | +115,311 |
+| Standalone editor | +7,431 | +5,138 |
+
+WASM exports remain at 237 (`0` delta; Brotli-11 `+5,240` bytes). EXE size reflects the hardened C++23 core, GUID-safe history snapshots, COW/lease isolation, and new regression coverage compiled across desktop subsystems.
+
 ## U3h Point projection and handler consolidation
 
 [Measured pair](https://github.com/mozg4D/frame/tree/147eb43bd66c5acac0913ac622e5b0f7adf965f7) · [Test parse fix](https://github.com/mozg4D/frame/tree/79e9d93deb5077777a0221a30c1ea80577e349b8) · [Evidence](evidence/U3h.json) · [Point projection contract](../tests/document-hierarchy.mjs) · [Previous 40 captured projections](evidence/U3g.json#nextCase)
