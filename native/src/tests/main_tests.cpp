@@ -5689,6 +5689,60 @@ static void testQaParityAndRegressions(JobSystem& jobs, const std::filesystem::p
         const Vec3d cw = sc.worldTransforms()[sc.toDense(cId)].translationVec();
         CHECK(std::abs(cw.x - 3.0) < 1e-9 && std::abs(cw.y - 5.0) < 1e-9 && std::abs(cw.z - 7.0) < 1e-9,
               "BUG-F003: reparent immediately after setLocalTransform preserves [3,5,7]");
+
+        // C-42: opening a #scene= share URL must clear currentFilePath, file watcher and collab claims
+        // so a subsequent pathless scene.save cannot overwrite the previously saved project on disk.
+        {
+            const auto tmpPath = std::filesystem::temp_directory_path() / ("frame_c42_" + sc.allocateFreshGuid().toHex() + ".hash");
+            struct TmpRm {
+                std::filesystem::path p;
+                ~TmpRm() { std::error_code ec; std::filesystem::remove(p, ec); }
+            } rmGuard{tmpPath};
+
+            CHECK(bus.dispatch("scene.new").ok, "C-42 reset for Project A");
+            CHECK(bus.dispatch("scene.create", {{"type", std::string("group")}, {"name", std::string("ProjectA")}}).ok,
+                  "C-42 create ProjectA");
+            CHECK(bus.dispatch("scene.saveAs", {{"path", tmpPath.string()}}).ok, "C-42 saveAs ProjectA");
+            const auto joined = bus.dispatch("collab.join", {{"name", std::string("agentA")}});
+            std::string sessId;
+            if (joined.ok) {
+                const size_t ppos = joined.message.find("\"participant\":{\"id\":\"");
+                if (ppos != std::string::npos) {
+                    const size_t s0 = ppos + 21;
+                    const size_t s1 = joined.message.find('"', s0);
+                    if (s1 != std::string::npos) sessId = joined.message.substr(s0, s1 - s0);
+                }
+            }
+            CHECK(!sessId.empty() &&
+                  bus.dispatch("collab.claim", {{"session", sessId}, {"ids", std::string("[\"scene\"]")}}).ok,
+                  "C-42 join and claim ProjectA");
+            const auto claimsBefore = bus.dispatch("collab.claims");
+            CHECK(claimsBefore.ok && claimsBefore.message.find(sessId) != std::string::npos,
+                  "C-42 claim active before share URL open");
+
+            SceneStore scShare;
+            std::vector<CanonicalMesh> shareMeshes;
+            EntityCreateDesc sd{}; sd.name = "SharedDemoB"; sd.kind = EntityKind::Group;
+            scShare.createEntity(sd);
+            std::string shareUrl;
+            CHECK(hash::encodeSceneToShareUrl(scShare, shareMeshes, shareUrl), "C-42 encode share URL");
+
+            CHECK(bus.dispatch("scene.open", {{"url", shareUrl}}).ok, "C-42 open share URL");
+            const auto claimsAfter = bus.dispatch("collab.claims");
+            CHECK(claimsAfter.ok && claimsAfter.message.find(sessId) == std::string::npos,
+                  "C-42 share URL open clears collab claims");
+            CHECK(!bus.dispatch("scene.save").ok,
+                  "C-42 pathless scene.save refuses after opening share URL");
+
+            hash::HashDocument diskDoc{};
+            CHECK(hash::loadHashFile(tmpPath, diskDoc), "C-42 reload saved ProjectA from disk");
+            SceneStore diskSc;
+            std::vector<CanonicalMesh> diskMeshes;
+            hash::HashImportResult diskIr{};
+            CHECK(hash::importHashToScene(diskDoc, diskSc, diskMeshes, jobs, diskIr) &&
+                  diskSc.count() == 1u && diskSc.names()[0] == "ProjectA",
+                  "C-42 original ProjectA file on disk remains untouched");
+        }
     }
 
     // 2. BUG-P006: flat rectangular 4-edge straight CAD SplinePatch evaluates to exact 4 verts / 2 tris
