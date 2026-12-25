@@ -1062,6 +1062,8 @@ bool SceneStore::replayHistory(HistoryEntry& entry, editor::ReplayOrder steps) {
                     }
                 } else if (const auto* po = std::get_if<HistoryPositionOp>(&op)) {
                     if (inChainGuid(po->owner)) explicitCameraTransform = true;
+                } else if (const auto* rep = std::get_if<HistoryReparentOp>(&op)) {
+                    if (inChainGuid(rep->edit.owner)) explicitCameraTransform = true;
                 }
                 if (explicitCameraTransform) break;
             }
@@ -1183,6 +1185,27 @@ bool SceneStore::replayHistory(HistoryEntry& entry, editor::ReplayOrder steps) {
             desiredLocal = Mat4d::mulAffine(Mat4d::inverseAffine(computeLiveWorldTransform(handles_.toDense(pId))), worldM);
         }
         setLocalTransform(cid, desiredLocal);
+    }
+    if (animation_.hasTracks()) {
+        std::unordered_set<Guid128, Guid128Hash> skipGuids;
+        const u64 animRev = animation_.revision();
+        for (const auto& [g, rev] : manualAnimOverrideRev_) {
+            if (rev == animRev) skipGuids.insert(g);
+        }
+        for (const auto& [cg, _] : preservedNavCamWorlds) skipGuids.insert(cg);
+        for (const auto& op : entry.ops) {
+            if (const auto* td = std::get_if<TransformDeltaEntry>(&op)) {
+                for (const auto& it : td->items) {
+                    if (it.guid.isValid()) skipGuids.insert(it.guid);
+                    else if (isAlive(it.id)) skipGuids.insert(guids_[handles_.toDense(it.id)]);
+                }
+            } else if (const auto* po = std::get_if<HistoryPositionOp>(&op)) {
+                if (po->owner.isValid()) skipGuids.insert(po->owner);
+            } else if (const auto* rep = std::get_if<HistoryReparentOp>(&op)) {
+                if (rep->edit.owner.isValid()) skipGuids.insert(rep->edit.owner);
+            }
+        }
+        animation_.evaluateIntoScene(*this, animation_.timeline().currentFrame, &skipGuids);
     }
     if (order && restored) order->placementRevision = structureRevision_;
     return restored;

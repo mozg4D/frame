@@ -8,6 +8,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace frame {
@@ -148,8 +149,11 @@ public:
     bool deleteSingleChannelKeyWithUndo(SceneStore& scene, Guid128 target, AnimChannelKind ch, f64 frame, std::string_view propertyPath = {});
     bool deleteEntityKeysAtFrameWithUndo(SceneStore& scene, EntityId id, f64 frame);
 
-    // Evaluates all animated channels into SceneStore at `frame` (returns true if any entity/generator/material changed)
-    bool evaluateIntoScene(SceneStore& scene, f64 frame);
+    // Evaluates all animated channels into SceneStore at `frame` (returns true if any entity/generator/material changed).
+    // Optional `skipGuids` preserves explicit/manual transform overrides during history replay while still re-evaluating
+    // unmodified animated entities at the current playhead.
+    bool evaluateIntoScene(SceneStore& scene, f64 frame,
+                           const std::unordered_set<Guid128, Guid128Hash>* skipGuids = nullptr);
     // Evaluates keyframed point deformation tracks onto CanonicalMesh / SplineCageData at `frame`
     bool evaluatePointDeforms(SceneStore& scene, std::vector<CanonicalMesh>& meshes, f64 frame, std::vector<u32>* outRebuiltMeshes = nullptr);
 
@@ -180,7 +184,6 @@ public:
     f64              findNextKeyFrame(f64 fromFrame, std::span<const Guid128> filterTargets) const;
     f64              findPrevKeyFrame(f64 fromFrame, std::span<const Guid128> filterTargets) const;
 
-private:
     // Runtime provenance only: crease/UV aliases can split, merge and reorder
     // without changing authored point IDs. No duplicate positions are retained.
     struct PointDeformBinding {
@@ -190,6 +193,27 @@ private:
         std::vector<u32> publishedIndices;
         bool visited = false;
     };
+
+    const PointDeformBinding* findPointBinding(Guid128 target) const {
+        auto it = pointBindings_.find(target);
+        return (it != pointBindings_.end()) ? &it->second : nullptr;
+    }
+
+    void bindPointDeformAliases(Guid128 target,
+                                u32 meshIndex,
+                                size_t keyCount,
+                                std::vector<u32> aliasToKey,
+                                std::vector<u32> publishedIndices) {
+        PointDeformBinding binding{};
+        binding.meshIndex        = meshIndex;
+        binding.keyCount         = keyCount;
+        binding.aliasToKey       = std::move(aliasToKey);
+        binding.publishedIndices = std::move(publishedIndices);
+        binding.visited          = true;
+        pointBindings_[target]   = std::move(binding);
+    }
+
+private:
     TimelineState                 timeline_{};
     std::vector<AnimationTrack>   tracks_;
     std::vector<PointDeformTrack> pointTracks_;

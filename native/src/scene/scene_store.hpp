@@ -1175,6 +1175,8 @@ public:
     u64                                    materialRevision() const { return materialRevision_; }
     void                                   bumpMaterialRevision() { ++materialRevision_; }
     u64                                    meshPaletteRevision() const { return meshPaletteRevision_; }
+    void                                   setEvaluatingAnimation(bool active) { evaluatingAnimation_ = active; }
+    void                                   clearManualAnimOverrides() { manualAnimOverrideRev_.clear(); }
     void                                   setCanonicalMeshesRef(std::vector<CanonicalMesh>* meshes) { canonicalMeshesMut_ = meshes; }
     const std::vector<CanonicalMesh>*      canonicalMeshesPtr() const { return canonicalMeshesMut_; }
 
@@ -1585,6 +1587,8 @@ private:
     std::vector<CanonicalMesh>* canonicalMeshesMut_ = nullptr;
     AppendMeshFn appendMeshFn_;
     std::unordered_map<Guid128, u64, Guid128Hash> cameraNavRevisions_;
+    std::unordered_map<Guid128, u64, Guid128Hash> manualAnimOverrideRev_;
+    bool evaluatingAnimation_ = false;
 
     std::vector<HistoryEntry> undoStack_;
     std::vector<HistoryEntry> redoStack_;

@@ -867,6 +867,174 @@ static void testHashCodecAndRealFiles(JobSystem& jobs, const std::filesystem::pa
             CHECK(imp.evaluatedSplines > 0, (std::string("Evaluated native SplinePatch from ") + fx.rel).c_str());
         }
     }
+
+    // 6. Slice 5C HASH Codec, Interop & Camera/History Regressions (C-12..14, C-15.6, C-21, C20-02b/04b, C-67, C-68)
+    {
+        // Tag-12 UTF-16 surrogate pair -> 4-byte UTF-8, and lone surrogate -> tag-12 re-encode (never invalid tag-7)
+        {
+            const std::vector<u8> pairBytes = {12u, 2u, 0x3Du, 0xD8u, 0x00u, 0xDEu};
+            hash::FrameValue pairFv{};
+            CHECK(hash::decodeFrameValue(pairBytes, pairFv) && pairFv.kind == hash::FrameValue::Kind::String &&
+                  pairFv.strVal == std::string("\xF0\x9F\x98\x80", 4),
+                  "HASH tag-12 surrogate pair decodes to valid 4-byte UTF-8");
+
+            const std::vector<u8> loneBytes = {12u, 2u, 0x00u, 0xD8u, 0x41u, 0x00u};
+            hash::FrameValue lfv{};
+            std::vector<u8> reenc;
+            CHECK(hash::decodeFrameValue(loneBytes, lfv) && hash::encodeFrameValue(lfv, reenc) &&
+                  !reenc.empty() && reenc[0] == 12u,
+                  "HASH tag-12 lone surrogate re-encodes as tag-12 UTF-16LE (not invalid UTF-8 tag-7)");
+        }
+
+        // Unbound neutral-gray entity exports 0 materials; empty poly uses type=0 + emptyMesh=true;
+        // ParamSolid with creaseAngle != 44 omits creaseAngle; dead-entity tracks/PLA dropped;
+        // 3-tuple mat:<guid> material animation + SceneControlProgram formulas + empty global.tracks preserved
+        {
+            SceneStore sc;
+            std::vector<CanonicalMesh> ms;
+            sc.setCanonicalMeshesRef(&ms);
+
+            // Empty polygon mesh
+            ms.push_back(CanonicalMesh{.name = "EmptyPoly"});
+            EntityCreateDesc ed{}; ed.name = "EmptyPoly"; ed.kind = EntityKind::Mesh;
+            ed.meshIndex = 0u; ed.colorRgba8 = packRgba8(128, 128, 128, 255);
+            sc.createEntity(ed);
+
+            // ParamSolid Cube with non-default creaseAngle
+            EntityCreateDesc cd{}; cd.name = "Box"; cd.kind = EntityKind::ParamSolid;
+            cd.paramSolidDesc.shape = SplineShapeType::Cube;
+            cd.colorRgba8 = packRgba8(128, 128, 128, 255);
+            const EntityId boxId = sc.createEntity(cd);
+            std::vector<u32> reb;
+            sc.evaluateCadGenerators(ms, reb);
+            const u32 boxMi = sc.meshIndices()[sc.toDense(boxId)];
+            if (boxMi < ms.size()) ms[boxMi].creaseAngleDeg = 25.0f;
+
+            // Dead-entity track + PLA must be dropped on export
+            const Guid128 deadGuid = sc.allocateFreshGuid();
+            sc.animation().setKey(deadGuid, AnimChannelKind::PosX, 0.0, 5.0);
+            sc.animation().setPointDeformKey(deadGuid, false, 0.0, {{0, 0, 0}});
+
+            // SceneControlProgram formulas + widget.formula
+            SceneControlProgram prog{};
+            prog.id = "rig"; prog.title = "Rig"; prog.enabled = true;
+            SceneControlWidget w{}; w.id = "w1"; w.formula = "w1 * 2";
+            prog.widgets.push_back(w);
+            prog.formulas.push_back(SceneControlFormula{"Box", "pos.x", "w1 * 10"});
+            sc.programs().set(prog);
+
+            std::vector<u8> hBytes;
+            CHECK(hash::exportSceneToHash(sc, ms, hBytes, 1000.0, true), "Slice 5C export succeeds");
+            hash::HashDocument hDoc{};
+            CHECK(hash::decodeHashBytes(hBytes, hDoc), "Slice 5C decode succeeds");
+            CHECK(hDoc.materials.empty(), "Unbound neutral-gray scene synthesizes 0 materials");
+            CHECK(hDoc.objects.size() == 2 && hDoc.objects[0].type == 0u &&
+                  hDoc.objects[0].parameters && hDoc.objects[0].parameters->findKey("emptyMesh") != nullptr,
+                  "Empty polygon mesh exports type=0 with parameters.emptyMesh=true");
+            CHECK(hDoc.objects[1].spline.has_value() &&
+                  (!hDoc.objects[1].parameters || hDoc.objects[1].parameters->findKey("creaseAngle") == nullptr),
+                  "ParamSolid with K::spline omits parameters.creaseAngle");
+
+            SceneStore rt;
+            std::vector<CanonicalMesh> rtMs;
+            hash::HashImportResult ir{};
+            CHECK(hash::importHashToScene(hDoc, rt, rtMs, jobs, ir, 0.001), "Slice 5C re-import succeeds");
+            CHECK(rt.kinds()[0] == EntityKind::Mesh && rt.materials().empty(),
+                  "Empty polygon mesh reloads as EntityKind::Mesh with 0 materials");
+            CHECK(rt.animation().tracks().empty() && rt.animation().pointTracks().empty(),
+                  "Dead-entity tracks and PLA are dropped on HASH export");
+            const auto* rtProg = rt.programs().get("rig");
+            CHECK(rtProg && rtProg->formulas.size() == 1 && !rtProg->widgets.empty() && rtProg->widgets[0].formula == "w1 * 2",
+                  "SceneControlProgram formulas & widget.formula round-trip via HASH");
+        }
+
+        // Material animation 3-tuple mat:<guid> + empty global.tracks preservation + creased 44deg PLA round-trip
+        {
+            SceneStore sc;
+            std::vector<CanonicalMesh> ms;
+            sc.setCanonicalMeshesRef(&ms);
+            MaterialRecord mr{}; mr.uid = sc.allocateFreshGuid(); mr.name = "Paint";
+            const u32 mid = sc.addMaterial(mr);
+            CanonicalMesh cube{};
+            cube.name = "PlaCube"; cube.creaseAngleDeg = 44.0f;
+            cube.positions = {{-0.5f,-0.5f,-0.5f},{0.5f,-0.5f,-0.5f},{0.5f,0.5f,-0.5f},{-0.5f,0.5f,-0.5f},
+                              {-0.5f,-0.5f,0.5f},{0.5f,-0.5f,0.5f},{0.5f,0.5f,0.5f},{-0.5f,0.5f,0.5f}};
+            cube.indices = {0,2,1,0,3,2, 4,5,6,4,6,7, 0,1,5,0,5,4, 2,3,7,2,7,6, 0,4,7,0,7,3, 1,2,6,1,6,5};
+            cube.computeSmoothNormals(); cube.recomputeBounds();
+            ms.push_back(cube);
+            EntityCreateDesc d{}; d.name = "PlaCube"; d.kind = EntityKind::Mesh; d.meshIndex = 0u; d.materialId = mid;
+            const EntityId cid = sc.createEntity(d);
+            const Guid128 cg = sc.guids()[sc.toDense(cid)];
+
+            sc.animation().setKey(mr.uid, AnimChannelKind::MatHue, 0.0, 100.0);
+            sc.animation().setKey(mr.uid, AnimChannelKind::MatHue, 30.0, 220.0);
+            sc.animation().setKey(cg, AnimChannelKind::PosX, 0.0, 0.0);
+            sc.animation().setKey(cg, AnimChannelKind::PosX, 30.0, 2.0);
+            std::vector<Vec3f> p0 = ms[0].positions, p1 = p0;
+            for (auto& v : p1) v = v * 2.0f;
+            sc.animation().setPointDeformKey(cg, false, 0.0, p0, InterpMode::Linear);
+            sc.animation().setPointDeformKey(cg, false, 30.0, p1, InterpMode::Linear);
+            sc.animation().evaluatePointDeforms(sc, ms, 30.0);
+            sc.animation().evaluatePointDeforms(sc, ms, 0.0);
+
+            std::vector<u8> bytes;
+            CHECK(hash::exportSceneToHash(sc, ms, bytes), "PLA + mat anim export succeeds");
+            hash::HashDocument doc{};
+            CHECK(hash::decodeHashBytes(bytes, doc), "PLA + mat anim decode succeeds");
+            const auto* gMats = doc.globalParameters ? doc.globalParameters->findKey("materials") : nullptr;
+            CHECK(gMats && gMats->arrayVal.size() == 1 && gMats->arrayVal[0].arrayVal.size() == 3 &&
+                  gMats->arrayVal[0].arrayVal[0].strVal.rfind("mat:", 0) == 0,
+                  "global.materials exports canonical PWA 3-tuple ['mat:<guid>', path, track]");
+            // Simulate Web re-save clearing global.tracks -> per-object & material tracks MUST survive!
+            if (doc.globalParameters) {
+                for (auto& [k, v] : doc.globalParameters->objectVal) if (k == "tracks") v.arrayVal.clear();
+            }
+            SceneStore rt;
+            std::vector<CanonicalMesh> rtMs;
+            hash::HashImportResult ir{};
+            CHECK(hash::importHashToScene(doc, rt, rtMs, jobs, ir), "PLA + mat anim re-import succeeds");
+            CHECK(rt.animation().findTrack(mr.uid, AnimChannelKind::MatHue) != nullptr &&
+                  rt.animation().findTrack(cg, AnimChannelKind::PosX) != nullptr,
+                  "3-tuple material animation and per-object animation survive empty global.tracks");
+            CHECK(rt.animation().evaluatePointDeforms(rt, rtMs, 30.0),
+                  "Creased 44-deg PLA mesh evaluates after HASH round-trip");
+            f32 maxX = 0.0f;
+            for (const auto& p : rtMs[0].positions) maxX = std::max(maxX, std::abs(p.x));
+            CHECK(std::abs(maxX - 1.0f) < 1e-4f, "Creased 44-deg PLA reaches scaled X=1.0 at frame 30");
+        }
+
+        // C-67 (navigated Camera Undo across HistoryReparentOp) & C-68 (Camera mutex on import/merge)
+        {
+            SceneStore sc;
+            std::vector<CanonicalMesh> ms;
+            EntityCreateDesc pd{}; pd.name = "P500"; pd.kind = EntityKind::Group;
+            pd.local = SceneFrame::fromMm(Mat4d::translation({500.0, 0.0, 0.0}));
+            const EntityId par = sc.createEntity(pd);
+            EntityCreateDesc cd{}; cd.name = "Cam1"; cd.kind = EntityKind::Camera;
+            cd.flags = kEntityVisible | kEntityEnabled;
+            cd.local = SceneFrame::fromMm(Mat4d::translation({10.0, 20.0, 30.0}));
+            const EntityId cam1 = sc.createEntity(cd);
+            sc.evaluateHierarchy(jobs);
+            sc.markCameraNavigated(cam1);
+            CHECK(sc.reparentEntity(cam1, par, false, true) && sc.undo(), "C-67 reparent + undo succeeds");
+            sc.evaluateHierarchy(jobs);
+            CHECK(std::abs(sc.localFrames()[sc.toDense(cam1)].packedMm()[9] - 10.0) < 1e-5,
+                  "C-67 navigated Camera Undo across HistoryReparentOp restores authored local X=10 mm");
+
+            // C-68 mergeHashToScene preserves single active Camera mutex
+            std::vector<u8> bytes;
+            hash::exportSceneToHash(sc, ms, bytes);
+            hash::HashDocument doc{};
+            hash::decodeHashBytes(bytes, doc);
+            hash::HashImportResult mr{};
+            CHECK(hash::mergeHashToScene(doc, sc, ms, jobs, mr, 0.001, true), "C-68 mergeHashToScene succeeds");
+            u32 enCams = 0;
+            for (u32 i = 0; i < sc.count(); ++i) {
+                if (sc.kinds()[i] == EntityKind::Camera && (sc.flags()[i] & kEntityEnabled) != 0u) ++enCams;
+            }
+            CHECK(enCams == 1u, "C-68 mergeHashToScene keeps at most 1 enabled Camera");
+        }
+    }
 }
 
 #if !defined(FRAME_TEST_CPU_ONLY)
