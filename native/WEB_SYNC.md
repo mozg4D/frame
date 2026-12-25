@@ -2,6 +2,14 @@
 
 Use the [unified core plan](../UNIFIED_CORE_PLAN.md) for open work and acceptance criteria. Treat older milestones, sizes, test counts and proposed next steps as historical evidence for their own builds.
 
+## 2026-12-25 | Confirmat and DIN 125 M7
+
+Web and desktop share the Confirmat generator, diameter and length controls, catalogue validation and HASH parameters. The [length fixture](../tests/hardware-length-reference.json) lists 59 internal-hex combinations over seven nominal diameters from D4.8 to D7. This includes the nine [ART 7541 sizes](https://1001krep.ru/vint-konfirmat-potay-oc-7x40-artikul-242778), the [FF43 drilled and undrilled lengths](https://www.fastenright.com/general-fixings/socket-confirmat-screw/ff43), industrial order sizes and additional retail options. The catalogue records listed combinations without implying local stock. The [dimension fixture](../tests/hardware-reference.json) also adds DIN 125 M7 at 7.4 × 14 × 1.6 mm.
+
+For [D7 × 40](https://krepcom.ru/catalog/samorezy/vint-konfirmat-vnutr-sh-gr-7-kh-40-ots.htm) the hex key is 4 mm, the head envelope is 10 mm and the blunt pilot is 4.5 mm. Overall length is measured from the head face. The nominal shank envelope omits helical threads. The short pilot land uses the minimum [listed guide length](https://www.metiz.net/main/konfirmat). A 90° cone, 0.1 mm rim and 45° lead are modelling assumptions. The smaller D4.8 series shares D5 head data and D6 variants share D6.3 details where the listing provides only diameter and length. Check actual supplied parts for precision seats.
+
+The paired build passed with core source ID f402cc41ff6b619eb2a021786c266d8501e00e518ddc6be6030173d32d6b0ad5. Syntax and WASM acceleration passed. The two browser hardware stages passed 2,304 checks in isolation. The catalogue timing exceeded 1.5 s during concurrent work. A separate native check generated all 59 variants and verified length, head diameter and mesh closure.
+
 ## U3m Security, CSG Boolean, `O(1)` mesh-slot ownership and parity
 
 [Measured pair](https://github.com/mozg4D/frame/tree/cf62b4503da8538b02dbfd8d60e4965bea47c0a3) · [Evidence](evidence/U3m.json)

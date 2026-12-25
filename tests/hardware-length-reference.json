@@ -8016,6 +8016,362 @@
           }
         }
       }
+    },
+    "Confirmat": {
+      "label": "Confirmat",
+      "rows": {
+        "D4.8": {
+          "lengths": [
+            18,
+            20,
+            25,
+            28,
+            30,
+            35,
+            38,
+            40,
+            45,
+            50,
+            60,
+            70,
+            80
+          ],
+          "previousLengths": [],
+          "catalogue": {},
+          "supplierCatalogue": {
+            "18": {
+              "source": "engineering, newspider",
+              "article": "D4.8 x 18"
+            },
+            "20": {
+              "source": "engineering, newspider",
+              "article": "D4.8 x 20"
+            },
+            "25": {
+              "source": "engineering, newspider",
+              "article": "D4.8 x 25"
+            },
+            "28": {
+              "source": "engineering, newspider",
+              "article": "D4.8 x 28"
+            },
+            "30": {
+              "source": "engineering, newspider",
+              "article": "D4.8 x 30"
+            },
+            "35": {
+              "source": "engineering, newspider",
+              "article": "D4.8 x 35"
+            },
+            "38": {
+              "source": "engineering, newspider",
+              "article": "D4.8 x 38"
+            },
+            "40": {
+              "source": "engineering, newspider",
+              "article": "D4.8 x 40"
+            },
+            "45": {
+              "source": "engineering, newspider",
+              "article": "D4.8 x 45"
+            },
+            "50": {
+              "source": "engineering, newspider",
+              "article": "D4.8 x 50"
+            },
+            "60": {
+              "source": "engineering, newspider",
+              "article": "D4.8 x 60"
+            },
+            "70": {
+              "source": "engineering, newspider",
+              "article": "D4.8 x 70"
+            },
+            "80": {
+              "source": "engineering, newspider",
+              "article": "D4.8 x 80"
+            }
+          }
+        },
+        "D5": {
+          "lengths": [
+            18,
+            20,
+            25,
+            28,
+            30,
+            35,
+            38,
+            40,
+            45,
+            50,
+            60,
+            70,
+            85
+          ],
+          "previousLengths": [],
+          "catalogue": {},
+          "supplierCatalogue": {
+            "18": {
+              "source": "engineering, newspider",
+              "article": "D5 x 18"
+            },
+            "20": {
+              "source": "engineering, newspider",
+              "article": "D5 x 20"
+            },
+            "25": {
+              "source": "engineering, newspider",
+              "article": "D5 x 25"
+            },
+            "28": {
+              "source": "engineering, newspider",
+              "article": "D5 x 28"
+            },
+            "30": {
+              "source": "apm, easydrive, engineering, newspider, ff43",
+              "article": "D5 x 30"
+            },
+            "35": {
+              "source": "engineering, newspider",
+              "article": "D5 x 35"
+            },
+            "38": {
+              "source": "engineering, newspider, ff43",
+              "article": "D5 x 38"
+            },
+            "40": {
+              "source": "apm, krep5, arvo, easydrive, engineering, newspider, ff43",
+              "article": "D5 x 40"
+            },
+            "45": {
+              "source": "engineering, newspider",
+              "article": "D5 x 45"
+            },
+            "50": {
+              "source": "apm, arvo, art7541, engineering, newspider, ff43",
+              "article": "D5 x 50"
+            },
+            "60": {
+              "source": "apm, engineering, newspider, ff43, stol60",
+              "article": "D5 x 60"
+            },
+            "70": {
+              "source": "apm, engineering, newspider, stol70",
+              "article": "D5 x 70"
+            },
+            "85": {
+              "source": "engineering, newspider",
+              "article": "D5 x 85"
+            }
+          }
+        },
+        "D6": {
+          "lengths": [
+            50
+          ],
+          "previousLengths": [],
+          "catalogue": {},
+          "supplierCatalogue": {
+            "50": {
+              "source": "kost, krepSeries",
+              "article": "D6 x 50"
+            }
+          }
+        },
+        "D6.2": {
+          "lengths": [
+            50
+          ],
+          "previousLengths": [],
+          "catalogue": {},
+          "supplierCatalogue": {
+            "50": {
+              "source": "krep62, fenix",
+              "article": "D6.2 x 50"
+            }
+          }
+        },
+        "D6.3": {
+          "lengths": [
+            18,
+            20,
+            25,
+            28,
+            30,
+            35,
+            38,
+            40,
+            45,
+            50,
+            60,
+            70,
+            85
+          ],
+          "previousLengths": [],
+          "catalogue": {},
+          "supplierCatalogue": {
+            "18": {
+              "source": "engineering, newspider",
+              "article": "D6.3 x 18"
+            },
+            "20": {
+              "source": "engineering, newspider",
+              "article": "D6.3 x 20"
+            },
+            "25": {
+              "source": "engineering, newspider",
+              "article": "D6.3 x 25"
+            },
+            "28": {
+              "source": "engineering, newspider",
+              "article": "D6.3 x 28"
+            },
+            "30": {
+              "source": "engineering, newspider",
+              "article": "D6.3 x 30"
+            },
+            "35": {
+              "source": "engineering, newspider",
+              "article": "D6.3 x 35"
+            },
+            "38": {
+              "source": "engineering, newspider",
+              "article": "D6.3 x 38"
+            },
+            "40": {
+              "source": "art7541, fischer7541, patta, metiz, engineering, newspider, ff43",
+              "article": "D6.3 x 40"
+            },
+            "45": {
+              "source": "engineering, newspider",
+              "article": "D6.3 x 45"
+            },
+            "50": {
+              "source": "art7541, fischer7541, patta, metiz, engineering, newspider, ff43",
+              "article": "D6.3 x 50"
+            },
+            "60": {
+              "source": "art7541, fischer7541, metiz, easydrive, engineering, newspider, ff43",
+              "article": "D6.3 x 60"
+            },
+            "70": {
+              "source": "barton, engineering, newspider, ff43",
+              "article": "D6.3 x 70"
+            },
+            "85": {
+              "source": "engineering, newspider",
+              "article": "D6.3 x 85"
+            }
+          }
+        },
+        "D6.4": {
+          "lengths": [
+            40,
+            50,
+            60
+          ],
+          "previousLengths": [],
+          "catalogue": {},
+          "supplierCatalogue": {
+            "40": {
+              "source": "ciesielskie",
+              "article": "D6.4 x 40"
+            },
+            "50": {
+              "source": "apm, krepSeries",
+              "article": "D6.4 x 50"
+            },
+            "60": {
+              "source": "apm, pamar",
+              "article": "D6.4 x 60"
+            }
+          }
+        },
+        "D7": {
+          "lengths": [
+            18,
+            20,
+            25,
+            28,
+            30,
+            35,
+            38,
+            40,
+            45,
+            50,
+            60,
+            70,
+            80,
+            85,
+            100
+          ],
+          "previousLengths": [],
+          "catalogue": {},
+          "supplierCatalogue": {
+            "18": {
+              "source": "engineering, newspider",
+              "article": "D7 x 18"
+            },
+            "20": {
+              "source": "engineering, newspider",
+              "article": "D7 x 20"
+            },
+            "25": {
+              "source": "engineering, newspider",
+              "article": "D7 x 25"
+            },
+            "28": {
+              "source": "engineering, newspider",
+              "article": "D7 x 28"
+            },
+            "30": {
+              "source": "art7541, fischer7541, arvo, engineering, newspider, ff43",
+              "article": "D7 x 30"
+            },
+            "35": {
+              "source": "apm, engineering, newspider, ff43",
+              "article": "D7 x 35"
+            },
+            "38": {
+              "source": "fixing, engineering, newspider, ff43",
+              "article": "D7 x 38"
+            },
+            "40": {
+              "source": "art7541, fischer7541, arvo, krep7, patta, metiz, engineering, newspider, ff43",
+              "article": "D7 x 40"
+            },
+            "45": {
+              "source": "engineering, newspider, ff43",
+              "article": "D7 x 45"
+            },
+            "50": {
+              "source": "art7541, fischer7541, arvo, patta, metiz, engineering, newspider, ff43",
+              "article": "D7 x 50"
+            },
+            "60": {
+              "source": "art7541, fischer7541, arvo, patta, metiz, engineering, newspider, ff43",
+              "article": "D7 x 60"
+            },
+            "70": {
+              "source": "art7541, fischer7541, arvo, patta, metiz, engineering, newspider, ff43",
+              "article": "D7 x 70"
+            },
+            "80": {
+              "source": "wintex, ff43",
+              "article": "D7 x 80"
+            },
+            "85": {
+              "source": "apm, arkadia, engineering, newspider, ff43",
+              "article": "D7 x 85"
+            },
+            "100": {
+              "source": "ff43",
+              "article": "D7 x 100"
+            }
+          }
+        }
+      }
     }
   },
   "crossChecks": [
@@ -8067,6 +8423,102 @@
     {
       "id": "rusconnectCT",
       "url": "https://rusconnect.ru/vars/files/PDF/Rusconnect_Wooden_Building_Construction.pdf#page=20"
+    },
+    {
+      "id": "krep5",
+      "url": "https://krepcom.ru/catalog/samorezy/vint_konfirmat_5kh40_potay_tsink_s_vnutrennim_shestigrannikom.htm"
+    },
+    {
+      "id": "krep7",
+      "url": "https://krepcom.ru/catalog/samorezy/vint-konfirmat-vnutr-sh-gr-7-kh-40-ots.htm"
+    },
+    {
+      "id": "art7541",
+      "url": "https://1001krep.ru/vint-konfirmat-potay-oc-7x40-artikul-242778"
+    },
+    {
+      "id": "fischer7541",
+      "url": "https://fischer-market.ru/f/pdf_vint_konfirmat_art_7541_oc_fischer-market.pdf"
+    },
+    {
+      "id": "arvo",
+      "url": "https://www.arvo-helat.fi/en/screws/confirmat-screw"
+    },
+    {
+      "id": "metiz",
+      "url": "https://www.metiz.net/main/konfirmat"
+    },
+    {
+      "id": "patta",
+      "url": "https://www.patta.com/pdp/confirmat-screws"
+    },
+    {
+      "id": "krepSeries",
+      "url": "https://krepcom.ru/catalog/vinty-razdel/vint-konfirmat.htm"
+    },
+    {
+      "id": "apm",
+      "url": "https://apm-trade.pl/pl/c/konfirmaty/76/1/full"
+    },
+    {
+      "id": "easydrive",
+      "url": "https://www.easydrive.cz/nabytkarsky-sroub-konfirmat-imbus-drazka/kat146.html"
+    },
+    {
+      "id": "kost",
+      "url": "https://kst21.ru/catalog/metricheskiy_krepezh_1/vinty/vint_styazhka_vint_konfirmat_mebelnyy/6kh50_konfirmat_/"
+    },
+    {
+      "id": "krep62",
+      "url": "https://krepcom.ru/catalog/samorezy/vint-konfirmat_6_2h50_potay_tsink_SW4.htm"
+    },
+    {
+      "id": "barton",
+      "url": "https://eshop.barton.cz/vrut-konfirmat-zapustena-hlava-6-3x70-imbus-zinek-bily"
+    },
+    {
+      "id": "ciesielskie",
+      "url": "https://tanieciesielskie.pl/konfirmaty/45752694-konfirmat-64x40-oc-bialy.html"
+    },
+    {
+      "id": "fixing",
+      "url": "https://fixingking.com/products/hafele-confirmat-screws-7mm-one-piece-furniture-connectors-38mm-50mm-70mm-sw4"
+    },
+    {
+      "id": "wintex",
+      "url": "https://egwintex.pl/konfirmat-7x80/3-231-6932"
+    },
+    {
+      "id": "arkadia",
+      "url": "https://arkadia-dyble.pl/pl/c/Konfirmaty/74"
+    },
+    {
+      "id": "ff43",
+      "url": "https://www.fastenright.com/general-fixings/socket-confirmat-screw/ff43"
+    },
+    {
+      "id": "engineering",
+      "url": "https://engineeringhardware.com/product/hex-head-furniture-confirmat-screw-for-hardwood-with-hexagon-hole-m5-m6-3-m7-x-50/"
+    },
+    {
+      "id": "newspider",
+      "url": "https://newspider.en.made-in-china.com/product/OGpYtqEHJhUy/China-7-mm-X-50-mm-Highpoint-Furniture-Screw-Tapping-Hex-Socket-Head-Confirmat-Screw-for-Wood.html"
+    },
+    {
+      "id": "fenix",
+      "url": "https://fenix.net.ua/uk/product/konfirmat-6-2h50-te/"
+    },
+    {
+      "id": "pamar",
+      "url": "https://e-pamar.net.pl/produkt/wkret-konfirmatowy-do-mebli-64x60-ocynk-galwaniczny.html"
+    },
+    {
+      "id": "stol60",
+      "url": "https://stolmet.pl/pl/p/Wkrety-hartowane-konfirmaty-do-drewna%2C-fi-5x60-mm%2C-200-szt.-WKRET-MET/12301"
+    },
+    {
+      "id": "stol70",
+      "url": "https://stolmet.pl/pl/p/Wkrety-hartowane-konfirmaty-do-drewna%2C-fi-5x70-mm%2C-200-szt.-WKRET-MET/12302"
     }
   ]
 }

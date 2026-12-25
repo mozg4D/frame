@@ -142,6 +142,7 @@ struct DinWasherSpring  { const char* key; f64 id, od, b, t, h; };
 constexpr DinWasherDim kDinWasher125[] = {
     {"M2",    2.2,  5.0, 0.3}, {"M2.5",  2.7,  6.0, 0.5}, {"M3",    3.2,  7.0, 0.5},
     {"M4",    4.3,  9.0, 0.8}, {"M5",    5.3, 10.0, 1.0}, {"M6",    6.4, 12.0, 1.6},
+    {"M7",    7.4, 14.0, 1.6},
     {"M8",    8.4, 16.0, 1.6}, {"M10",  10.5, 20.0, 2.0}, {"M12",  13.0, 24.0, 2.5},
     {"M16",  17.0, 30.0, 3.0}, {"M20",  21.0, 37.0, 3.0}, {"M24",  25.0, 44.0, 4.0},
 };
@@ -239,6 +240,19 @@ constexpr DinBoltRow kWoodTX[] = {
     {"D10", 10, 25, 5, 6.75, 3.2, 0},  // TX40
 };
 
+// Hex socket furniture connectors. L includes the head. Nominal 90 degree
+// bearing cone with a 0.1 mm rim. Dimensions and trade lengths are recorded
+// separately in the two hardware-reference fixtures.
+constexpr DinBoltRow kConfirmat[] = {
+    {"D4.8", 4.8,  7.3, 1.35, 3.0, 2.2, 2.4},
+    {"D5",   5.0,  7.3, 1.25, 3.0, 2.2, 2.4},
+    {"D6",   6.0, 10.0, 2.10, 4.0, 3.0, 2.4},
+    {"D6.2", 6.2, 10.0, 2.00, 4.0, 3.0, 2.4},
+    {"D6.3", 6.3, 10.0, 1.95, 4.0, 3.0, 2.4},
+    {"D6.4", 6.4, 10.0, 1.90, 4.0, 3.0, 2.4},
+    {"D7",   7.0, 10.0, 1.60, 4.0, 3.0, 3.0},
+};
+
 constexpr DinBoltRow kDinBolt7982[] = {
     {"ST2.2", 2.2,  4.3, 1.3, 2.4, 1.10, 0.8}, {"ST2.9", 2.9,  5.5, 1.7, 3.0, 1.40, 1.1},
     {"ST3.5", 3.5,  6.8, 2.1, 4.2, 1.80, 1.3}, {"ST4.2", 4.2,  8.1, 2.5, 4.7, 2.35, 1.4},
@@ -285,6 +299,7 @@ std::string_view canonicalBoltLabel(std::string_view raw) {
     if (raw == "DIN933"  || raw == "DIN 933")                           return "DIN 933";
     if (raw == "DIN965"  || raw == "DIN 965 H")                         return "DIN 965 H";
     if (raw == "DIN7991" || raw == "DIN 7991")                          return "DIN 7991";
+    if (raw == "Confirmat") return "Confirmat";
     if (raw == "WoodTX" || raw == "Wood TX flange") return "Wood TX flange";
     if (raw == "DIN7982" || raw == "DIN 7982 C-H")                      return "DIN 7982 C-H";
     return "DIN 912";
@@ -1062,6 +1077,7 @@ bool buildParamSolidCageUnified(const ParamSolidDesc& desc,
         const bool isFlange  = (boltLabel == "DIN 6921");
         const bool isCsk7991 = (boltLabel == "DIN 7991");
         const bool isCsk965  = (boltLabel == "DIN 965 H");
+        const bool isConfirmat = (boltLabel == "Confirmat");
         const bool isWood = (boltLabel == "Wood TX flange");
         const bool isCsk7982 = (boltLabel == "DIN 7982 C-H");
         const bool isBtn7380 = (boltLabel == "ISO 7380-1");
@@ -1072,6 +1088,7 @@ bool buildParamSolidCageUnified(const ParamSolidDesc& desc,
             isFlange  ? lookupDinRow(kDinBolt6921, sizeStr, "M6") :
             isCsk7991 ? lookupDinRow(kDinBolt7991, sizeStr, "M6") :
             isCsk965  ? lookupDinRow(kDinBolt965,  sizeStr, "M6") :
+            isConfirmat ? lookupDinRow(kConfirmat, sizeStr, "D7") :
             isWood ? lookupDinRow(kWoodTX, sizeStr, "D6") :
             isCsk7982 ? lookupDinRow(kDinBolt7982, sizeStr, "ST4.2") :
             isBtn7380 ? lookupDinRow(kIsoBolt7380, sizeStr, "M6") :
@@ -1090,12 +1107,21 @@ bool buildParamSolidCageUnified(const ParamSolidDesc& desc,
         auto addCirc = [&](f64 rad, f64 y) {
             return b.addRing(SolidCageBuilder::makeCircleProfile(rad, 4, false), y);
         };
-        const bool isCsk = isCsk7991 || isCsk965 || isCsk7982;
+        const bool isCsk = isCsk7991 || isCsk965 || isCsk7982 || isConfirmat;
         const f64 d = isCsk ? -o : 0.0;
         const f64 p = isCsk ? 0.0 : o;
 
         std::vector<u32> mRing;
-        if (isCsk7982 || isWood) {
+        if (isConfirmat) {
+            // Blunt guide land followed by the run-in of the major diameter.
+            // Use the short end of the guide length range (one pitch).
+            const f64 pilot = r == 7.0 ? 4.5 : r <= 5.0 ? 3.2 : 4.25;
+            const auto end = addCirc(pilot * 0.5, -c);
+            const auto guide = addCirc(pilot * 0.5, -c + l);
+            b.connectRings(end, guide);
+            mRing = addCirc(r * 0.5, -c + l + (r - pilot) * 0.5);
+            b.connectRings(guide, mRing);
+        } else if (isCsk7982 || isWood) {
             const u32 tipV = b.addV({0.0, -c, 0.0});
             mRing = addCirc(r * 0.5, -c + std::min(0.85 * r, 0.4 * (c - o)));
             for (u32 v : mRing) b.addBar(tipV, v);
@@ -1162,6 +1188,13 @@ bool buildParamSolidCageUnified(const ParamSolidDesc& desc,
         } else if (hasHexDrive) {
             const Profile2D hexP = SolidCageBuilder::makeHexProfile(a);
             b.connectRings(b.addRing(hexP, p), b.addRing(hexP, p - i));
+            // The cap bore is present only on the drilled-head series (Fastenright FF43).
+            if (isConfirmat && ((r == 5.0 && (c == 40 || c == 50)) ||
+                                (r == 6.3 && (c == 40 || c == 50 || c == 60 || c == 70)) ||
+                                (r == 7.0 && (c == 30 || c == 35 || c == 40 || c == 50 || c == 60 || c == 70)))) {
+                const f64 capRadius = r == 5.0 ? 1.25 : 1.5;
+                b.connectRings(addCirc(capRadius, p - i), addCirc(capRadius, p - (r == 5.0 ? 5.0 : 7.0)));
+            }
         } else if (hasPhDrive) {
             b.connectRings(
                 b.addRing(SolidCageBuilder::makePhillipsProfile(a, 1.0), p),
@@ -1512,7 +1545,7 @@ std::vector<std::string> hardwareTypesForShape(SplineShapeType shape) {
         return {"DIN 125", "DIN 9021", "DIN 6797J", "DIN 127A"};
     }
     if (shape == SplineShapeType::Bolt) {
-        return {"ISO 7380-1", "DIN 7985 H", "DIN 6921", "DIN 933", "DIN 965 H", "DIN 7991", "DIN 912", "DIN 7982 C-H", "Wood TX flange"};
+        return {"ISO 7380-1", "DIN 7985 H", "DIN 6921", "DIN 933", "DIN 965 H", "DIN 7991", "DIN 912", "DIN 7982 C-H", "Wood TX flange", "Confirmat"};
     }
     return {};
 }
@@ -1531,7 +1564,7 @@ std::vector<std::string> hardwareSizesForType(SplineShapeType shape, std::string
         if (type == "DIN 9021")  return {"M2.5", "M3", "M4", "M5", "M6", "M8", "M10", "M12", "M16", "M20"};
         if (type == "DIN 6797J") return {"M2.5", "M3", "M4", "M5", "M6", "M8", "M10", "M12", "M16", "M20"};
         if (type == "DIN 127A")  return {"M2", "M2.5", "M3", "M4", "M5", "M6", "M8", "M10", "M12", "M16", "M20"};
-        return {"M2", "M2.5", "M3", "M4", "M5", "M6", "M8", "M10", "M12", "M16", "M20", "M24"}; // DIN 125
+        return {"M2", "M2.5", "M3", "M4", "M5", "M6", "M7", "M8", "M10", "M12", "M16", "M20", "M24"}; // DIN 125
     }
     if (shape == SplineShapeType::Bolt) {
         if (type == "ISO 7380-1")   return {"M2", "M2.5", "M3", "M4", "M5", "M6", "M8", "M10", "M12"};
@@ -1540,6 +1573,7 @@ std::vector<std::string> hardwareSizesForType(SplineShapeType shape, std::string
         if (type == "DIN 933")      return {"M2", "M2.5", "M3", "M4", "M5", "M6", "M8", "M10", "M12", "M16", "M20"};
         if (type == "DIN 965 H")    return {"M2", "M2.5", "M3", "M4", "M5", "M6", "M8", "M10"};
         if (type == "DIN 7991")     return {"M2", "M2.5", "M3", "M4", "M5", "M6", "M8", "M10", "M12", "M16"};
+        if (type == "Confirmat") return {"D4.8", "D5", "D6", "D6.2", "D6.3", "D6.4", "D7"};
         if (type == "Wood TX flange") return {"D3", "D4", "D4.5", "D5", "D6", "D8", "D10"};
         if (type == "DIN 7982 C-H") return {"ST2.2", "ST2.9", "ST3.5", "ST4.2", "ST4.8", "ST5.5", "ST6.3"};
         return {"M2", "M2.5", "M3", "M4", "M5", "M6", "M8", "M10", "M12", "M16", "M20"}; // DIN 912
@@ -1548,6 +1582,14 @@ std::vector<std::string> hardwareSizesForType(SplineShapeType shape, std::string
 }
 
 std::vector<f64> boltLengthsMmForTypeSize(std::string_view type, std::string_view size) {
+    if (type == "Confirmat") {
+        if (size == "D4.8") return {18,20,25,28,30,35,38,40,45,50,60,70,80};
+        if (size == "D5" || size == "D6.3") return {18,20,25,28,30,35,38,40,45,50,60,70,85};
+        if (size == "D6" || size == "D6.2") return {50};
+        if (size == "D6.4") return {40,50,60};
+        if (size == "D7") return {18,20,25,28,30,35,38,40,45,50,60,70,80,85,100};
+        return {};
+    }
     if (type == "Wood TX flange") {
         if (size == "D3") return {20,25,30,35,40,45,50};
         if (size == "D4") return {20,25,30,35,40,45,50,55,60,65,70,80};
@@ -1754,6 +1796,7 @@ std::string hardwareCatalogueJson() {
         {"DIN912",  "DIN 912",      "cap",         "hex",      0.0,  false, kDinBolt912},
         {"DIN7982", "DIN 7982 C-H", "countersunk", "ph",       80.0, true,  kDinBolt7982},
         {"WoodTX", "Wood TX flange", "flange", "tx",            0.0, true,  kWoodTX},
+        {"Confirmat", "Confirmat", "countersunk", "hex",         90.0, false, kConfirmat},
     };
     for (size_t i = 0; i < std::size(kBoltFamilies); ++i) {
         if (i) out += ',';

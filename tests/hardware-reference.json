@@ -639,6 +639,12 @@
           1.6
         ],
         [
+          7,
+          7.4,
+          14,
+          1.6
+        ],
+        [
           8,
           8.4,
           16,
@@ -677,7 +683,9 @@
       ],
       "sources": [
         "boellhoff125",
-        "bossard670"
+        "bossard670",
+        "m7krep",
+        "m71001"
       ]
     },
     "DIN 9021": {
@@ -1743,6 +1751,101 @@
         "rusconnectCT",
         "tx10664"
       ]
+    },
+    "Confirmat": {
+      "kind": "bolt",
+      "columns": [
+        "d",
+        "head",
+        "h",
+        "drive",
+        "depth",
+        "pitch"
+      ],
+      "rows": [
+        [
+          4.8,
+          7.3,
+          1.35,
+          3,
+          2.2,
+          2.4
+        ],
+        [
+          5,
+          7.3,
+          1.25,
+          3,
+          2.2,
+          2.4
+        ],
+        [
+          6,
+          10,
+          2.1,
+          4,
+          3,
+          2.4
+        ],
+        [
+          6.2,
+          10,
+          2,
+          4,
+          3,
+          2.4
+        ],
+        [
+          6.3,
+          10,
+          1.95,
+          4,
+          3,
+          2.4
+        ],
+        [
+          6.4,
+          10,
+          1.9,
+          4,
+          3,
+          2.4
+        ],
+        [
+          7,
+          10,
+          1.6,
+          4,
+          3,
+          3
+        ]
+      ],
+      "sources": [
+        "krep5",
+        "krep7",
+        "art7541",
+        "fischer7541",
+        "arvo",
+        "metiz",
+        "patta",
+        "krepSeries",
+        "apm",
+        "easydrive",
+        "kost",
+        "krep62",
+        "barton",
+        "ciesielskie",
+        "fixing",
+        "wintex",
+        "arkadia",
+        "ff43",
+        "engineering",
+        "newspider",
+        "fenix",
+        "pamar",
+        "stol60",
+        "stol70"
+      ]
     }
   },
   "sources": {
@@ -1794,7 +1897,33 @@
     "krepKompTX": "https://krep-komp.ru/catalog/krepezh/samorezy/konstruktsionnye/s-pressshayboy-sam/",
     "krepgrad630": "https://krepgrad.ru/catalog/konstruktsionnye_s_pressshayboy/samorezy_s_pressshayboy_torx_po_derevu_zheltyy_tsink_6_0kh_30_mm_krep_komp_200_sht_/",
     "rusconnectCT": "https://rusconnect.ru/vars/files/PDF/Rusconnect_Wooden_Building_Construction.pdf#page=20",
-    "tx10664": "https://www.nedcad.eu/en/docs/ys-tables/iso-10664/"
+    "tx10664": "https://www.nedcad.eu/en/docs/ys-tables/iso-10664/",
+    "krep5": "https://krepcom.ru/catalog/samorezy/vint_konfirmat_5kh40_potay_tsink_s_vnutrennim_shestigrannikom.htm",
+    "krep7": "https://krepcom.ru/catalog/samorezy/vint-konfirmat-vnutr-sh-gr-7-kh-40-ots.htm",
+    "art7541": "https://1001krep.ru/vint-konfirmat-potay-oc-7x40-artikul-242778",
+    "fischer7541": "https://fischer-market.ru/f/pdf_vint_konfirmat_art_7541_oc_fischer-market.pdf",
+    "arvo": "https://www.arvo-helat.fi/en/screws/confirmat-screw",
+    "metiz": "https://www.metiz.net/main/konfirmat",
+    "patta": "https://www.patta.com/pdp/confirmat-screws",
+    "krepSeries": "https://krepcom.ru/catalog/vinty-razdel/vint-konfirmat.htm",
+    "apm": "https://apm-trade.pl/pl/c/konfirmaty/76/1/full",
+    "easydrive": "https://www.easydrive.cz/nabytkarsky-sroub-konfirmat-imbus-drazka/kat146.html",
+    "kost": "https://kst21.ru/catalog/metricheskiy_krepezh_1/vinty/vint_styazhka_vint_konfirmat_mebelnyy/6kh50_konfirmat_/",
+    "krep62": "https://krepcom.ru/catalog/samorezy/vint-konfirmat_6_2h50_potay_tsink_SW4.htm",
+    "barton": "https://eshop.barton.cz/vrut-konfirmat-zapustena-hlava-6-3x70-imbus-zinek-bily",
+    "ciesielskie": "https://tanieciesielskie.pl/konfirmaty/45752694-konfirmat-64x40-oc-bialy.html",
+    "fixing": "https://fixingking.com/products/hafele-confirmat-screws-7mm-one-piece-furniture-connectors-38mm-50mm-70mm-sw4",
+    "wintex": "https://egwintex.pl/konfirmat-7x80/3-231-6932",
+    "arkadia": "https://arkadia-dyble.pl/pl/c/Konfirmaty/74",
+    "m7krep": "https://krepcom.ru/catalog/shayby/shayba_prostaya.htm",
+    "m71001": "https://1001krep.ru/shajba-din-125a-m7-7-4x14x1-6mm-artikul-33714",
+    "ff43": "https://www.fastenright.com/general-fixings/socket-confirmat-screw/ff43",
+    "engineering": "https://engineeringhardware.com/product/hex-head-furniture-confirmat-screw-for-hardwood-with-hexagon-hole-m5-m6-3-m7-x-50/",
+    "newspider": "https://newspider.en.made-in-china.com/product/OGpYtqEHJhUy/China-7-mm-X-50-mm-Highpoint-Furniture-Screw-Tapping-Hex-Socket-Head-Confirmat-Screw-for-Wood.html",
+    "fenix": "https://fenix.net.ua/uk/product/konfirmat-6-2h50-te/",
+    "pamar": "https://e-pamar.net.pl/produkt/wkret-konfirmatowy-do-mebli-64x60-ocynk-galwaniczny.html",
+    "stol60": "https://stolmet.pl/pl/p/Wkrety-hartowane-konfirmaty-do-drewna%2C-fi-5x60-mm%2C-200-szt.-WKRET-MET/12301",
+    "stol70": "https://stolmet.pl/pl/p/Wkrety-hartowane-konfirmaty-do-drewna%2C-fi-5x70-mm%2C-200-szt.-WKRET-MET/12302"
   },
   "notes": [
     "Nominal reference geometry; threads are represented by the nominal envelope, not a helical manufacturing model.",
@@ -1803,6 +1932,7 @@
     "BRALO flat-head L excludes K; countersunk L includes the head.",
     "MISUMI HNTT external bodies are shared by thread sizes within one slot series.",
     "Manufacturer product listings establish commercial catalogue existence, not perpetual stock or suitability for an engineering load.",
-    "DIN 912 now includes the omitted 35 mm length for M3 through M16; M6 x 35 is cross-checked against Orbital, Dibolt and the Boellhoff dimensions."
+    "DIN 912 now includes the omitted 35 mm length for M3 through M16; M6 x 35 is cross-checked against Orbital, Dibolt and the Boellhoff dimensions.",
+    "Confirmat uses the internal-hex series. L includes the head. The 90 degree cone with 0.1 mm rim and 45 degree thread lead are modelling assumptions. The smooth guide is one pitch long, at the short end of the Metiz range. Diameter at the guide is 3.2 for D4.8 and D5, 4.25 for the D6 series and 4.5 for D7. For drilled-head lengths in FF43, cap bores use 2.5 by 5 and 3 by 7 from Krepcom. Other sizes have a hex socket only. The industrial D4.8 series shares the D5 head and pilot profile. The D6 group shares the D6.3 reference profile where sellers provide only the trade diameter and length. Individual vendors vary."
   ]
 }
