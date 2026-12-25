@@ -285,6 +285,7 @@ Volume* begin_volume(int x, int y, int z);
 void end_volume(Volume* v);
 
 void volume_slab(Volume* v, const int16_t* field, int first, int layers) {
+    if (!v || !field || first < 0 || layers <= 0 || first > v->raw.size[2] || layers > v->raw.size[2] - first) return;
     auto& g = v->raw;
     const int nx = g.size[0], ny = g.size[1];
     for (int z = first; z < first + layers; ++z)
@@ -302,11 +303,12 @@ void volume_slab(Volume* v, const int16_t* field, int first, int layers) {
 }
 
 int begin_filter(Volume* v, double radius) {
+    if (!v) return 1;
     v->filtered.reset();
     v->coarse.reset();
     v->working.reset();
     v->step = 1;
-    if (radius <= 0.0) return 1;
+    if (!std::isfinite(radius) || radius <= 0.0) return 1;
     while (radius / v->step > 8.0 && v->step < std::max({v->raw.size[0], v->raw.size[1], v->raw.size[2]})) {
         v->coarse = unite_field::half(v->base());
         v->step *= 2;
@@ -317,7 +319,9 @@ int begin_filter(Volume* v, double radius) {
 }
 
 int filter_tile(Volume* v, int x, int y, int z, int w, int h, int d, int pad, int16_t* dst) {
+    if (!v || !v->working || !dst || w <= 0 || h <= 0 || d <= 0 || pad < 0) return 0;
     const auto& g = v->base();
+    if (x < 0 || y < 0 || z < 0 || x >= g.size[0] || y >= g.size[1] || z >= g.size[2]) return 0;
     auto& out = *v->working;
     const int maxX = std::min(g.tiles[0] - 1, (x + w - 1 + pad) / 8);
     const int maxY = std::min(g.tiles[1] - 1, (y + h - 1 + pad) / 8);
@@ -361,6 +365,7 @@ int filter_tile(Volume* v, int x, int y, int z, int w, int h, int d, int pad, in
 }
 
 void accept_filter_tile(Volume* v, int x, int y, int z, int w, int h, int d, const int16_t* src) {
+    if (!v || !v->working || !src || x < 0 || y < 0 || z < 0 || w <= 0 || h <= 0 || d <= 0) return;
     auto& g = *v->working;
     for (int c = 0; c < d && c + z < g.size[2]; c += 8)
         for (int b = 0; b < h && b + y < g.size[1]; b += 8)
@@ -375,17 +380,27 @@ void accept_filter_tile(Volume* v, int x, int y, int z, int w, int h, int d, con
 }
 
 void finish_filter(Volume* v) {
+    if (!v) return;
+    if (!v->working) {
+        v->coarse.reset();
+        v->working.reset();
+        v->step = 1;
+        return;
+    }
     if (v->step == 1) v->filtered = std::move(v->working);
-    else v->filtered = unite_field::restoreDetail(v->raw, *v->coarse, *v->working, v->step);
+    else if (v->coarse) v->filtered = unite_field::restoreDetail(v->raw, *v->coarse, *v->working, v->step);
     v->coarse.reset();
     v->working.reset();
+    v->step = 1;
 }
 
 size_t volume_bytes(const Volume* v) {
+    if (!v) return 0u;
     return v->raw.bytes() + (v->filtered ? v->filtered->bytes() : 0);
 }
 
 int contour_volume(Surface* s, const Volume* v, double ox, double oy, double oz, double pitch, unsigned optimization) {
+    if (!s || !v || !std::isfinite(pitch) || !(pitch > 0.0)) return 1;
     const auto& g = v->field();
     const int width = optimization ? unite_contour::blockSize(optimization) : 16;
     const int row = width + 1;

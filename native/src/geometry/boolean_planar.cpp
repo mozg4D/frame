@@ -126,6 +126,15 @@ AlignResult alignPlanarCurveSamples(const std::vector<std::vector<Vec2>>& contou
 
     const auto& curves = srcIn.curves;
     const size_t N = curves.size();
+    for (const auto& c : curves) {
+        for (const auto& p : c.cp) {
+            if (!std::isfinite(p[0]) || !std::isfinite(p[1])) {
+                out.ok = false;
+                out.error = "Invalid planar Boolean curve control point";
+                return out;
+            }
+        }
+    }
     if (N < 2) {
         out.alignMs = nowMs() - started;
         return out;
@@ -141,6 +150,11 @@ AlignResult alignPlanarCurveSamples(const std::vector<std::vector<Vec2>>& contou
         }
     }
     const f64 scale = std::max({high[0] - low[0], high[1] - low[1], 1e-30});
+    if (!std::isfinite(scale) || !std::isfinite(low[0]) || !std::isfinite(low[1])) {
+        out.ok = false;
+        out.error = "Invalid planar Boolean curve bounds";
+        return out;
+    }
     constexpr f64 eps = 2e-11;
 
     std::vector<Cubic2> C(N);
@@ -720,9 +734,16 @@ PlanarBooleanResult evaluatePlanarBoolean(
         return out;
     }
 
-    const f64 scale = std::max({maxx - minx, maxy - miny, 1e-30});
-    const f64 ox = minx + (maxx - minx) * 0.5;
-    const f64 oy = miny + (maxy - miny) * 0.5;
+    const f64 boundsSpanX = maxx - minx;
+    const f64 boundsSpanY = maxy - miny;
+    const f64 scale = std::max({boundsSpanX, boundsSpanY, 1e-30});
+    const f64 ox = minx * 0.5 + maxx * 0.5;
+    const f64 oy = miny * 0.5 + maxy * 0.5;
+    if (!std::isfinite(scale) || !std::isfinite(ox) || !std::isfinite(oy)) {
+        out.ok = false;
+        out.error = "Planar Boolean bounds overflow";
+        return out;
+    }
     constexpr f64 eps = 1e-9;
 
     struct PlanarEdge {

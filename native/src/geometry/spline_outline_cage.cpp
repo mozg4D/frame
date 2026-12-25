@@ -86,6 +86,7 @@ struct CageLookup {
 GraphResult selectedSplineChains(const SplineCageData& data,
                                  const CageLookup& lk,
                                  const std::vector<std::string>& segmentIds) {
+    if (!isValidSplineCageGeometry(data)) return {false, "invalid-geometry", {}};
     std::set<std::string> uniq;
     for (const auto& sid : segmentIds) {
         if (lk.segById.contains(sid)) uniq.insert(sid);
@@ -1321,6 +1322,19 @@ bool applySplineOutline3D(const SplineCageData& data,
 OutlineAnalysis analyzeSplineOutline(const SplineCageData& data,
                                      const std::vector<std::string>& segmentIds,
                                      const OutlineOptions& options) {
+    if (!isValidSplineCageGeometry(data)) {
+        OutlineAnalysis out{};
+        out.ok = false;
+        out.reason = "invalid-geometry";
+        return out;
+    }
+    if (options.normal.has_value() &&
+        (!std::isfinite(options.normal->x) || !std::isfinite(options.normal->y) || !std::isfinite(options.normal->z))) {
+        OutlineAnalysis out{};
+        out.ok = false;
+        out.reason = "invalid-normal";
+        return out;
+    }
     CageLookup lk(data);
     auto graph = selectedSplineChains(data, lk, segmentIds);
     if (!graph.ok) {
@@ -1463,6 +1477,7 @@ bool prepareSplineOutlineFlexible(const SplineCageData& data,
         auto it = lk.segById.find(id);
         if (it == lk.segById.end()) continue;
         const auto& s = data.segments[it->second];
+        if (s.a >= data.vertices.size() || s.b >= data.vertices.size()) continue;
         if (++degree[data.vertices[s.a].id] > 2u) hasBranch = true;
         if (++degree[data.vertices[s.b].id] > 2u) hasBranch = true;
     }
@@ -1507,6 +1522,15 @@ bool applySplineOutline(const SplineCageData& data,
                         std::string* outError) {
     if (!std::isfinite(distance)) {
         if (outError) *outError = "Outline: distance must be finite";
+        return false;
+    }
+    if (!isValidSplineCageGeometry(data)) {
+        if (outError) *outError = "Outline: invalid spline cage geometry";
+        return false;
+    }
+    if (options.normal.has_value() &&
+        (!std::isfinite(options.normal->x) || !std::isfinite(options.normal->y) || !std::isfinite(options.normal->z))) {
+        if (outError) *outError = "Outline: invalid preferred normal";
         return false;
     }
     if (std::abs(distance) < 1e-12) {

@@ -175,10 +175,19 @@ struct SimpleMesh {
     f32 diag = 1.0f;
 };
 
+bool allIndicesValid(const CanonicalMesh& input) {
+    const size_t vc = input.positions.size();
+    const size_t usable = (input.indices.size() / 3u) * 3u;
+    for (size_t i = 0u; i < usable; ++i) {
+        if (input.indices[i] >= vc) return false;
+    }
+    return true;
+}
+
 void weldNormalizedMesh(const CanonicalMesh& input, Vec3d normCenter, f64 normScale, SimpleMesh& out) {
     out.pos.clear();
     out.idx.clear();
-    if (input.positions.empty() || input.indices.size() < 3u) return;
+    if (input.positions.empty() || input.indices.size() < 3u || !allIndicesValid(input)) return;
 
     const f64 invScale = 1.0 / std::max(normScale, 1e-9);
     out.diag = 1.0f;
@@ -722,6 +731,10 @@ bool buildQuadPatchGpuBvh(const CanonicalMesh& input, QuadPatchGpuBvh& outBvh, s
         if (outError) *outError = "Input mesh contains non-finite vertex positions";
         return false;
     }
+    if (!allIndicesValid(input)) {
+        if (outError) *outError = "Input mesh has out-of-range triangle indices";
+        return false;
+    }
 
     Vec3d rawMin{1e30, 1e30, 1e30}, rawMax{-1e30, -1e30, -1e30};
     for (const Vec3f& p : input.positions) {
@@ -839,6 +852,10 @@ bool buildQuadPatchGpuTopo(const CanonicalMesh& input,
     outTopo.inputTris  = bvh.origTris;
 
     const u32 targetCells = std::clamp<u32>(params.targetCells, 6u, 6000u);
+    if (!std::isfinite(params.creaseAngleDeg)) {
+        if (outError) *outError = "Non-finite creaseAngleDeg";
+        return false;
+    }
     const f32 creaseDeg   = std::clamp(params.creaseAngleDeg, 5.0f, 175.0f);
     const f32 creaseCos   = std::cos(creaseDeg * kPiF / 180.0f);
 
@@ -1430,6 +1447,7 @@ bool assembleQuadSplinePatch(const QuadPatchGpuTopo& topo,
         cell.loops.push_back(std::move(loop));
         outCage.sourceCells.push_back(std::move(cell));
     }
+    outCage.nextId = syncSplineNextId(outCage);
     return !outCage.sourceCells.empty();
 }
 
@@ -1447,6 +1465,10 @@ bool convertMeshToQuadSplinePatch(const CanonicalMesh& input,
     const auto tStart = std::chrono::steady_clock::now();
     if (!allPositionsFinite(input)) {
         if (outError) *outError = "Input mesh contains non-finite vertex positions";
+        return false;
+    }
+    if (!allIndicesValid(input)) {
+        if (outError) *outError = "Input mesh has out-of-range triangle indices";
         return false;
     }
     QuadPatchGpuBvh localBvh;

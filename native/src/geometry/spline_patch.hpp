@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <limits>
 #include <optional>
 #include <span>
@@ -138,6 +139,24 @@ inline u32 syncSplineNextId(const SplineCageData& cage) {
     for (const auto& s : cage.segments) scanId(s.id);
     for (const auto& q : cage.sequences) scanId(q.id);
     return needed;
+}
+
+inline bool isValidSplineCageGeometry(const SplineCageData& cage) {
+    const size_t vc = cage.vertices.size();
+    for (const auto& v : cage.vertices) {
+        if (!std::isfinite(v.pos.x) || !std::isfinite(v.pos.y) || !std::isfinite(v.pos.z)) return false;
+    }
+    for (const auto& s : cage.segments) {
+        if (s.a >= vc || s.b >= vc) return false;
+        if (!std::isfinite(s.ha.x) || !std::isfinite(s.ha.y) || !std::isfinite(s.ha.z) ||
+            !std::isfinite(s.hb.x) || !std::isfinite(s.hb.y) || !std::isfinite(s.hb.z)) return false;
+    }
+    for (const auto& fh : cage.freeHandles) {
+        if (fh.vertex >= vc) return false;
+        if (!std::isfinite(fh.in.x) || !std::isfinite(fh.in.y) || !std::isfinite(fh.in.z) ||
+            !std::isfinite(fh.out.x) || !std::isfinite(fh.out.y) || !std::isfinite(fh.out.z)) return false;
+    }
+    return true;
 }
 
 struct SplineAuthoringBlob {

@@ -24545,6 +24545,75 @@ static void testAxisTravelBeltStockAndSurfaces(JobSystem& jobs) {
                                         CHECK(stlRej && objRej && nanObjRej,
                                               "C-296 STL/OBJ reject OOB indices and OBJ rejects NaN UVs");
                                     }
+                                    // U3o Batch 2 regressions: C-258..262, C-268..269, C-274..277
+                                    {
+                                        // C-258/C-259: unite_kernel guards
+                                        auto* badVol = unite_kernel::begin_volume(-16, 16, 16);
+                                        CHECK(badVol == nullptr, "C-259 begin_volume rejects negative dims");
+                                        CHECK(unite_kernel::contour_slab(nullptr, nullptr, 4, 4, 4, 0, 0, 0, 0, 1.0, 0u, nullptr, nullptr, nullptr) != 0,
+                                              "C-259 contour_slab rejects null");
+                                        auto* sNan = unite_kernel::begin_surface();
+                                        unite_kernel::resize_surface(sNan, 4u, 3u);
+                                        auto* sv = unite_kernel::surface_vertices_mut(sNan);
+                                        sv[0] = {0,0,0}; sv[1] = {10,0,0}; sv[2] = {0,10,0}; sv[3] = {0,0,10};
+                                        auto* si = unite_kernel::surface_indices_mut(sNan);
+                                        si[0] = 0; si[1] = 1; si[2] = 999999u;
+                                        unite_kernel::U st[6] = {};
+                                        unite_kernel::finish_surface(sNan, std::numeric_limits<double>::quiet_NaN(), st);
+                                        unite_kernel::end_surface(sNan);
+                                        CHECK(st[1] == 0u, "C-258 finish_surface safely handles OOB/NaN pitch");
+
+                                        // C-260: Floating Origin rebase preserves 0.4 mm cube at 1 km & 2 mm at 10 km
+                                        cad::UniteParams up{}; up.resolution = 32u; up.smoothing = 0.0; up.optimize = 0u; up.fast = true;
+                                        CanonicalMesh cube04 = primitives::makeCube(0.0004f, 0.0004f, 0.0004f);
+                                        CanonicalMesh out1km{};
+                                        cad::UniteOperand op1km{&cube04, Mat4d::translation({1000.0, 0.0, 0.0}), kInvalidU32};
+                                        const bool ok1km = cad::computeMeshUnite(std::span(&op1km, 1), up, out1km, &jobs, nullptr);
+                                        const f64 span1kmMm = ok1km && !out1km.positions.empty()
+                                            ? (static_cast<f64>(out1km.bounds.max.x) - static_cast<f64>(out1km.bounds.min.x)) * 1000.0 : 0.0;
+                                        CHECK(ok1km && out1km.indices.size() >= 36u && std::abs(span1kmMm - 0.4) < 0.15,
+                                              "C-260 computeMeshUnite rebases Floating Origin for distant parts");
+
+                                        // C-262: spline_primitives rejects overflow/NaN/negative inputs
+                                        spline_primitives::ProfileParams pg{}; pg.teeth = 20.0; pg.moduleMm = 1e308;
+                                        spline_primitives::ProfileParams ps{}; ps.w = -10.0; ps.h = 5.0;
+                                        spline_primitives::ProfileParams pt{}; pt.text = "A"; pt.textHeight = -5.0;
+                                        spline_primitives::BuiltPrimitive bp{};
+                                        CHECK(!spline_primitives::buildProfilePrimitive(spline_primitives::ProfileKind::Gear, pg, bp) &&
+                                              !spline_primitives::buildProfilePrimitive(spline_primitives::ProfileKind::Square, ps, bp) &&
+                                              !spline_primitives::buildProfilePrimitive(spline_primitives::ProfileKind::Text, pt, bp),
+                                              "C-262 spline_primitives rejects overflow/negative dims");
+
+                                        // C-268: quad_spline_patch rejects OOB index & NaN creaseAngleDeg
+                                        CanonicalMesh badQ = primitives::makeCube(1.0f, 1.0f, 1.0f);
+                                        badQ.indices[0] = 999999u;
+                                        cad::QuadSplinePatchParams qp{};
+                                        SplineCageData qc{};
+                                        const bool oobRejQ = !cad::convertMeshToQuadSplinePatch(badQ, qp, qc);
+                                        qp.creaseAngleDeg = std::numeric_limits<f32>::quiet_NaN();
+                                        const bool nanCreaseRejQ = !cad::convertMeshToQuadSplinePatch(primitives::makeCube(1.0f, 1.0f, 1.0f), qp, qc);
+                                        CHECK(oobRejQ && nanCreaseRejQ, "C-268 quad_spline_patch rejects OOB and NaN creaseAngleDeg");
+
+                                        // C-269: boolean_planar rejects [-1e308,+1e308] overflow
+                                        using V2 = std::array<f64, 2>;
+                                        std::vector<std::vector<V2>> bigA = {{{-1e308,-1e308},{1e308,-1e308},{1e308,1e308},{-1e308,1e308}}};
+                                        std::vector<std::vector<V2>> bigB = {{{0,0},{1e307,0},{1e307,1e307},{0,1e307}}};
+                                        CHECK(!cad::boolean_kernel::evaluatePlanarBoolean(bigA, bigB, cad::boolean_kernel::Op::Union, nullptr).ok,
+                                              "C-269 boolean_planar rejects bounds overflow");
+
+                                        // C-274/C-275/C-277: spline tools reject OOB cage indices cleanly
+                                        SplineCageData badCage{};
+                                        badCage.vertices = {{"v1", {0,0,0}}, {"v2", {10,0,0}}};
+                                        badCage.segments = {{"s1", 0u, 999u, {}, {}, "q1"}};
+                                        spline_line_cut::Options lco{}; lco.line = {{-5, 5}, {15, 5}};
+                                        spline_line_cut::Result lcr{};
+                                        spline_bevel::BevelArgs bva{}; bva.curve = true; bva.size = 1.0;
+                                        spline_bevel::BevelResult bvr{};
+                                        CHECK(!spline_outline_cage::analyzeSplineOutline(badCage, {"s1"}).ok &&
+                                              !spline_line_cut::execute(badCage, lco, lcr) &&
+                                              !spline_bevel::bevelCage(badCage, bva, bvr),
+                                              "C-274/C-275/C-277 outline/lineCut/bevel reject OOB spline cage");
+                                    }
                                 }
                             }
                         }

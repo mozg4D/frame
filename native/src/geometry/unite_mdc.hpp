@@ -1963,7 +1963,14 @@ void volume_finish_restore(Volume* v) {
 
 U prepare_relax(Volume* v, const float* vertices, U nv, const U* indices, U ni,
                 const uint8_t* vertexClass, double smoothing, double pitch) {
-    if (!v || !vertices || !indices || nv == 0u || ni < 3u) return 0u;
+    if (!v || !vertices || !indices || nv == 0u || ni < 3u || (ni % 3u) != 0u ||
+        !std::isfinite(pitch) || !(pitch > 0.0) || !std::isfinite(smoothing)) return 0u;
+    for (size_t i = 0u; i < static_cast<size_t>(nv) * 3u; ++i) {
+        if (!std::isfinite(vertices[i])) return 0u;
+    }
+    for (U i = 0u; i < ni; ++i) {
+        if (indices[i] >= nv) return 0u;
+    }
     if (!v->hermite) v->hermite = std::make_unique<unite_mdc::HermiteState>();
     auto& hs = *v->hermite;
     hs.relaxFreeVertices = 0u;
