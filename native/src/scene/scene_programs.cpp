@@ -495,20 +495,20 @@ u32 SceneStore::evaluateSceneControlProgramWithUndo(const SceneControlProgram& p
             return bytes;
         };
         fop.approxBytes = payloadBytes(undoDeltas) + payloadBytes(redoDeltas);
-        auto undoFn = [this, deltas = std::move(undoDeltas)]() {
+        auto undoFn = [deltas = std::move(undoDeltas)](SceneStore& self) {
             for (auto it = deltas.rbegin(); it != deltas.rend(); ++it) {
-                if (it->existedBefore) fields_.write(it->owner, it->before);
-                else                   fields_.remove(it->owner, it->name);
+                if (it->existedBefore) self.fields_.write(it->owner, it->before);
+                else                   self.fields_.remove(it->owner, it->name);
             }
         };
-        auto redoFn = [this, deltas = std::move(redoDeltas)]() {
+        auto redoFn = [deltas = std::move(redoDeltas)](SceneStore& self) {
             for (const auto& d : deltas) {
-                fields_.write(d.owner, d.after);
+                self.fields_.write(d.owner, d.after);
             }
         };
         fop.approxBytes += sizeof(undoFn) + sizeof(redoFn) + 64u; // Callable bodies and conservative type-erasure control storage.
-        fop.undoFn = std::move(undoFn);
-        fop.redoFn = std::move(redoFn);
+        fop.sceneUndoFn = std::move(undoFn);
+        fop.sceneRedoFn = std::move(redoFn);
         hist.ops.push_back(std::move(fop));
     }
 
@@ -525,31 +525,31 @@ u32 SceneStore::evaluateSceneControlProgramWithUndo(const SceneControlProgram& p
             return bytes;
         };
         top.approxBytes = payloadBytes(undoDeltas) + payloadBytes(redoDeltas);
-        auto undoFn = [this, tdeltas = std::move(undoDeltas)]() {
+        auto undoFn = [tdeltas = std::move(undoDeltas)](SceneStore& self) {
             for (auto it = tdeltas.rbegin(); it != tdeltas.rend(); ++it) {
-                const EntityId eid = findByGuid(it->guid);
+                const EntityId eid = self.findByGuid(it->guid);
                 if (!eid.isValid()) continue;
                 if (it->isMorph) {
-                    if (auto* mt = morphTag(eid)) { *mt = it->beforeMorph; markCadDirty(); }
+                    if (auto* mt = self.morphTag(eid)) { *mt = it->beforeMorph; self.markCadDirty(); }
                 } else {
-                    if (auto* pt = physicsTag(eid)) { *pt = it->beforePhys; }
+                    if (auto* pt = self.physicsTag(eid)) { *pt = it->beforePhys; }
                 }
             }
         };
-        auto redoFn = [this, tdeltas = std::move(redoDeltas)]() {
+        auto redoFn = [tdeltas = std::move(redoDeltas)](SceneStore& self) {
             for (const auto& d : tdeltas) {
-                const EntityId eid = findByGuid(d.guid);
+                const EntityId eid = self.findByGuid(d.guid);
                 if (!eid.isValid()) continue;
                 if (d.isMorph) {
-                    if (auto* mt = morphTag(eid)) { *mt = d.afterMorph; markCadDirty(); }
+                    if (auto* mt = self.morphTag(eid)) { *mt = d.afterMorph; self.markCadDirty(); }
                 } else {
-                    if (auto* pt = physicsTag(eid)) { *pt = d.afterPhys; }
+                    if (auto* pt = self.physicsTag(eid)) { *pt = d.afterPhys; }
                 }
             }
         };
         top.approxBytes += sizeof(undoFn) + sizeof(redoFn) + 64u;
-        top.undoFn = std::move(undoFn);
-        top.redoFn = std::move(redoFn);
+        top.sceneUndoFn = std::move(undoFn);
+        top.sceneRedoFn = std::move(redoFn);
         hist.ops.push_back(std::move(top));
     }
 
@@ -566,11 +566,11 @@ u32 SceneStore::evaluateSceneControlProgramWithUndo(const SceneControlProgram& p
             SceneControlProgram beforeP = *beforeProgSnapshot;
             SceneControlProgram afterP  = prog;
             pop.approxBytes = sceneProgramHeapBytes(beforeP) + sceneProgramHeapBytes(afterP);
-            auto undoFn = [this, beforeP = std::move(beforeP)]() { programs_.set(beforeP); };
-            auto redoFn = [this, afterP = std::move(afterP)]() { programs_.set(afterP); };
+            auto undoFn = [beforeP = std::move(beforeP)](SceneStore& self) { self.programs_.set(beforeP); };
+            auto redoFn = [afterP = std::move(afterP)](SceneStore& self) { self.programs_.set(afterP); };
             pop.approxBytes += sizeof(undoFn) + sizeof(redoFn) + 64u;
-            pop.undoFn = std::move(undoFn);
-            pop.redoFn = std::move(redoFn);
+            pop.sceneUndoFn = std::move(undoFn);
+            pop.sceneRedoFn = std::move(redoFn);
             hist.ops.push_back(std::move(pop));
         }
     }

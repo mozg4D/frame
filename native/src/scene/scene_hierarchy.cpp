@@ -186,29 +186,29 @@ bool SceneStore::reorderEntityRelativeTo(EntityId id, EntityId targetSibling, bo
         }
         HistoryCustomOp cop{};
         cop.approxBytes = vectorHeapBytes(beforeOrders) + vectorHeapBytes(afterOrders);
-        auto undoFn = [this, b = std::move(beforeOrders), wasCustom]() {
+        auto undoFn = [b = std::move(beforeOrders), wasCustom](SceneStore& self) {
             for (const auto& [g, ord] : b) {
-                const EntityId eid = findByGuid(g);
-                if (eid.isValid()) siblingOrders_[handles_.toDense(eid)] = ord;
+                const EntityId eid = self.findByGuid(g);
+                if (eid.isValid()) self.siblingOrders_[self.handles_.toDense(eid)] = ord;
             }
-            hasCustomSiblingOrder_ = wasCustom;
-            ++structureRevision_;
-            if (hasCadGenerators()) ++cadGeneratorRevision_;
-            fullGpuUploadPending_ = true;
+            self.hasCustomSiblingOrder_ = wasCustom;
+            ++self.structureRevision_;
+            if (self.hasCadGenerators()) ++self.cadGeneratorRevision_;
+            self.fullGpuUploadPending_ = true;
         };
-        auto redoFn = [this, a = std::move(afterOrders)]() {
+        auto redoFn = [a = std::move(afterOrders)](SceneStore& self) {
             for (const auto& [g, ord] : a) {
-                const EntityId eid = findByGuid(g);
-                if (eid.isValid()) siblingOrders_[handles_.toDense(eid)] = ord;
+                const EntityId eid = self.findByGuid(g);
+                if (eid.isValid()) self.siblingOrders_[self.handles_.toDense(eid)] = ord;
             }
-            hasCustomSiblingOrder_ = true;
-            ++structureRevision_;
-            if (hasCadGenerators()) ++cadGeneratorRevision_;
-            fullGpuUploadPending_ = true;
+            self.hasCustomSiblingOrder_ = true;
+            ++self.structureRevision_;
+            if (self.hasCadGenerators()) ++self.cadGeneratorRevision_;
+            self.fullGpuUploadPending_ = true;
         };
         cop.approxBytes += sizeof(undoFn) + sizeof(redoFn) + 64u; // Callable bodies and conservative type-erasure control storage.
-        cop.undoFn = std::move(undoFn);
-        cop.redoFn = std::move(redoFn);
+        cop.sceneUndoFn = std::move(undoFn);
+        cop.sceneRedoFn = std::move(redoFn);
         h.ops.push_back(std::move(cop));
         commitHistory(std::move(h));
     }
@@ -657,23 +657,23 @@ bool SceneStore::reparentOrReorderRootsWithUndo(std::span<const EntityId> rootId
 
     HistoryCustomOp ordOp{};
     ordOp.approxBytes = vectorHeapBytes(beforeOrders) + vectorHeapBytes(afterOrders) + 128u;
-    ordOp.undoFn = [this, b = std::move(beforeOrders), wasCustom]() {
+    ordOp.sceneUndoFn = [b = std::move(beforeOrders), wasCustom](SceneStore& self) {
         for (const auto& [g, ord] : b) {
-            if (EntityId eid = findByGuid(g); eid.isValid()) siblingOrders_[handles_.toDense(eid)] = ord;
+            if (EntityId eid = self.findByGuid(g); eid.isValid()) self.siblingOrders_[self.handles_.toDense(eid)] = ord;
         }
-        hasCustomSiblingOrder_ = wasCustom;
-        ++structureRevision_;
-        if (hasCadGenerators()) ++cadGeneratorRevision_;
-        fullGpuUploadPending_ = true;
+        self.hasCustomSiblingOrder_ = wasCustom;
+        ++self.structureRevision_;
+        if (self.hasCadGenerators()) ++self.cadGeneratorRevision_;
+        self.fullGpuUploadPending_ = true;
     };
-    ordOp.redoFn = [this, a = std::move(afterOrders)]() {
+    ordOp.sceneRedoFn = [a = std::move(afterOrders)](SceneStore& self) {
         for (const auto& [g, ord] : a) {
-            if (EntityId eid = findByGuid(g); eid.isValid()) siblingOrders_[handles_.toDense(eid)] = ord;
+            if (EntityId eid = self.findByGuid(g); eid.isValid()) self.siblingOrders_[self.handles_.toDense(eid)] = ord;
         }
-        hasCustomSiblingOrder_ = true;
-        ++structureRevision_;
-        if (hasCadGenerators()) ++cadGeneratorRevision_;
-        fullGpuUploadPending_ = true;
+        self.hasCustomSiblingOrder_ = true;
+        ++self.structureRevision_;
+        if (self.hasCadGenerators()) ++self.cadGeneratorRevision_;
+        self.fullGpuUploadPending_ = true;
     };
     hist.ops.push_back(std::move(ordOp));
     setSelection(moving);
@@ -1486,21 +1486,21 @@ std::vector<EntityId> SceneStore::duplicateEntities(std::span<const EntityId> ro
         }
         HistoryCustomOp selOp{};
         selOp.approxBytes = (beforeSelGuids.size() + afterSelGuids.size()) * sizeof(Guid128) + 64u;
-        selOp.undoFn = [this, beforeSelGuids]() {
+        selOp.sceneUndoFn = [beforeSelGuids](SceneStore& self) {
             std::vector<EntityId> ids;
             for (const Guid128& g : beforeSelGuids) {
-                const EntityId eid = findByGuid(g);
-                if (eid.isValid() && isAlive(eid)) ids.push_back(eid);
+                const EntityId eid = self.findByGuid(g);
+                if (eid.isValid() && self.isAlive(eid)) ids.push_back(eid);
             }
-            setSelection(ids);
+            self.setSelection(ids);
         };
-        selOp.redoFn = [this, afterSelGuids]() {
+        selOp.sceneRedoFn = [afterSelGuids](SceneStore& self) {
             std::vector<EntityId> ids;
             for (const Guid128& g : afterSelGuids) {
-                const EntityId eid = findByGuid(g);
-                if (eid.isValid() && isAlive(eid)) ids.push_back(eid);
+                const EntityId eid = self.findByGuid(g);
+                if (eid.isValid() && self.isAlive(eid)) ids.push_back(eid);
             }
-            setSelection(ids);
+            self.setSelection(ids);
         };
         hist.ops.push_back(std::move(selOp));
         commitHistory(std::move(hist));
@@ -1667,21 +1667,21 @@ bool SceneStore::deleteEntitiesWithUndo(std::span<const EntityId> ids, bool dele
             }
             HistoryCustomOp selOp{};
             selOp.approxBytes = (beforeSelGuids.size() + afterSelGuids.size()) * sizeof(Guid128) + 64u;
-            selOp.undoFn = [this, beforeSelGuids]() {
+            selOp.sceneUndoFn = [beforeSelGuids](SceneStore& self) {
                 std::vector<EntityId> ids;
                 for (const Guid128& g : beforeSelGuids) {
-                    const EntityId eid = findByGuid(g);
-                    if (eid.isValid() && isAlive(eid)) ids.push_back(eid);
+                    const EntityId eid = self.findByGuid(g);
+                    if (eid.isValid() && self.isAlive(eid)) ids.push_back(eid);
                 }
-                setSelection(ids);
+                self.setSelection(ids);
             };
-            selOp.redoFn = [this, afterSelGuids]() {
+            selOp.sceneRedoFn = [afterSelGuids](SceneStore& self) {
                 std::vector<EntityId> ids;
                 for (const Guid128& g : afterSelGuids) {
-                    const EntityId eid = findByGuid(g);
-                    if (eid.isValid() && isAlive(eid)) ids.push_back(eid);
+                    const EntityId eid = self.findByGuid(g);
+                    if (eid.isValid() && self.isAlive(eid)) ids.push_back(eid);
                 }
-                setSelection(ids);
+                self.setSelection(ids);
             };
             hist.ops.push_back(std::move(selOp));
         }
@@ -1879,49 +1879,49 @@ bool SceneStore::deleteEntitiesWithUndo(std::span<const EntityId> ids, bool dele
             pruneOp.approxBytes = vectorHeapBytes(beforeMats) + vectorHeapBytes(newMats) +
                                   vectorHeapBytes(beforeEntMats) + vectorHeapBytes(afterEntMats) +
                                   vectorHeapBytes(newlyHiddenTex) + 256u;
-            pruneOp.undoFn = [this, beforeMats = std::move(beforeMats), beforeEntMats = std::move(beforeEntMats),
-                              beforeTags = std::move(beforeTags), beforePals = std::move(beforePals),
-                              newlyHiddenTex]() {
-                materials_ = beforeMats;
-                materialGuidMap_.clear();
-                for (u32 i = 0; i < materials_.size(); ++i) materialGuidMap_[materials_[i].uid] = i;
-                for (const Guid128& tg : newlyHiddenTex) hiddenTextureCards_.erase(tg);
+            pruneOp.sceneUndoFn = [beforeMats = std::move(beforeMats), beforeEntMats = std::move(beforeEntMats),
+                                   beforeTags = std::move(beforeTags), beforePals = std::move(beforePals),
+                                   newlyHiddenTex](SceneStore& self) {
+                self.materials_ = beforeMats;
+                self.materialGuidMap_.clear();
+                for (u32 i = 0; i < self.materials_.size(); ++i) self.materialGuidMap_[self.materials_[i].uid] = i;
+                for (const Guid128& tg : newlyHiddenTex) self.hiddenTextureCards_.erase(tg);
                 for (const auto& [g, mid] : beforeEntMats) {
-                    if (EntityId eid = findByGuid(g); eid.isValid()) materialIds_[handles_.toDense(eid)] = mid;
+                    if (EntityId eid = self.findByGuid(g); eid.isValid()) self.materialIds_[self.handles_.toDense(eid)] = mid;
                 }
                 for (const auto& [g, tgs] : beforeTags) {
-                    if (EntityId eid = findByGuid(g); eid.isValid()) materialTags_[eid.raw] = tgs;
+                    if (EntityId eid = self.findByGuid(g); eid.isValid()) self.materialTags_[eid.raw] = tgs;
                 }
-                if (canonicalMeshesMut_ && !beforePals.empty()) {
+                if (self.canonicalMeshesMut_ && !beforePals.empty()) {
                     for (const auto& [mi, pal] : beforePals) {
-                        if (mi < canonicalMeshesMut_->size()) (*canonicalMeshesMut_)[mi].materialPalette = pal;
+                        if (mi < self.canonicalMeshesMut_->size()) (*self.canonicalMeshesMut_)[mi].materialPalette = pal;
                     }
-                    ++meshPaletteRevision_;
+                    ++self.meshPaletteRevision_;
                 }
-                ++materialRevision_;
-                fullGpuUploadPending_ = true;
+                ++self.materialRevision_;
+                self.fullGpuUploadPending_ = true;
             };
-            pruneOp.redoFn = [this, newMats = std::move(newMats), afterEntMats = std::move(afterEntMats),
-                              afterTags = std::move(afterTags), afterPals = std::move(afterPals),
-                              newlyHiddenTex]() {
-                materials_ = newMats;
-                materialGuidMap_.clear();
-                for (u32 i = 0; i < materials_.size(); ++i) materialGuidMap_[materials_[i].uid] = i;
-                for (const Guid128& tg : newlyHiddenTex) hiddenTextureCards_.insert(tg);
+            pruneOp.sceneRedoFn = [newMats = std::move(newMats), afterEntMats = std::move(afterEntMats),
+                                   afterTags = std::move(afterTags), afterPals = std::move(afterPals),
+                                   newlyHiddenTex](SceneStore& self) {
+                self.materials_ = newMats;
+                self.materialGuidMap_.clear();
+                for (u32 i = 0; i < self.materials_.size(); ++i) self.materialGuidMap_[self.materials_[i].uid] = i;
+                for (const Guid128& tg : newlyHiddenTex) self.hiddenTextureCards_.insert(tg);
                 for (const auto& [g, mid] : afterEntMats) {
-                    if (EntityId eid = findByGuid(g); eid.isValid()) materialIds_[handles_.toDense(eid)] = mid;
+                    if (EntityId eid = self.findByGuid(g); eid.isValid()) self.materialIds_[self.handles_.toDense(eid)] = mid;
                 }
                 for (const auto& [g, tgs] : afterTags) {
-                    if (EntityId eid = findByGuid(g); eid.isValid()) materialTags_[eid.raw] = tgs;
+                    if (EntityId eid = self.findByGuid(g); eid.isValid()) self.materialTags_[eid.raw] = tgs;
                 }
-                if (canonicalMeshesMut_ && !afterPals.empty()) {
+                if (self.canonicalMeshesMut_ && !afterPals.empty()) {
                     for (const auto& [mi, pal] : afterPals) {
-                        if (mi < canonicalMeshesMut_->size()) (*canonicalMeshesMut_)[mi].materialPalette = pal;
+                        if (mi < self.canonicalMeshesMut_->size()) (*self.canonicalMeshesMut_)[mi].materialPalette = pal;
                     }
-                    ++meshPaletteRevision_;
+                    ++self.meshPaletteRevision_;
                 }
-                ++materialRevision_;
-                fullGpuUploadPending_ = true;
+                ++self.materialRevision_;
+                self.fullGpuUploadPending_ = true;
             };
             hist.ops.push_back(std::move(pruneOp));
         }
@@ -2212,18 +2212,18 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
                 op.approxBytes = sizeof(EntitySnapshot) * 2u + snapshotHeapBytes(beforeSnap) + snapshotHeapBytes(afterSnap) + 128u;
                 if (beforeSnap.meshIndex != kInvalidU32) op.meshLeases.push_back(beforeSnap.meshIndex);
                 if (afterSnap.meshIndex != kInvalidU32)  op.meshLeases.push_back(afterSnap.meshIndex);
-                op.undoFn = [this, targetGuid, beforeSnap]() {
-                    const EntityId e = findByGuid(targetGuid);
+                op.sceneUndoFn = [targetGuid, beforeSnap](SceneStore& self) {
+                    const EntityId e = self.findByGuid(targetGuid);
                     if (e.isValid()) {
-                        applyConvertedSnapInPlace(e, beforeSnap);
-                        selectSingle(e);
+                        self.applyConvertedSnapInPlace(e, beforeSnap);
+                        self.selectSingle(e);
                     }
                 };
-                op.redoFn = [this, targetGuid, afterSnap]() {
-                    const EntityId e = findByGuid(targetGuid);
+                op.sceneRedoFn = [targetGuid, afterSnap](SceneStore& self) {
+                    const EntityId e = self.findByGuid(targetGuid);
                     if (e.isValid()) {
-                        applyConvertedSnapInPlace(e, afterSnap);
-                        selectSingle(e);
+                        self.applyConvertedSnapInPlace(e, afterSnap);
+                        self.selectSingle(e);
                     }
                 };
                 hist.ops.push_back(std::move(op));
@@ -2292,14 +2292,14 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
             HistoryCustomOp op{};
             op.approxBytes = sizeof(EntitySnapshot) * 2u + snapshotHeapBytes(before) + snapshotHeapBytes(after) + 128u;
             if (before.meshIndex != kInvalidU32) op.meshLeases.push_back(before.meshIndex);
-            auto restore = [this, targetGuid](const EntitySnapshot& snap) {
-                if (const EntityId e = findByGuid(targetGuid); e.isValid()) {
-                    applyConvertedSnapInPlace(e, snap);
-                    selectSingle(e);
+            auto restore = [targetGuid](SceneStore& self, const EntitySnapshot& snap) {
+                if (const EntityId e = self.findByGuid(targetGuid); e.isValid()) {
+                    self.applyConvertedSnapInPlace(e, snap);
+                    self.selectSingle(e);
                 }
             };
-            op.undoFn = [restore, before]() { restore(before); };
-            op.redoFn = [restore, after = std::move(after)]() { restore(after); };
+            op.sceneUndoFn = [restore, before](SceneStore& self) { restore(self, before); };
+            op.sceneRedoFn = [restore, after = std::move(after)](SceneStore& self) { restore(self, after); };
             hist.ops.push_back(std::move(op));
         }
         if (toPatch) {
@@ -2404,14 +2404,14 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
                 op.approxBytes = sizeof(EntitySnapshot) * 2u + snapshotHeapBytes(before) + snapshotHeapBytes(after) + 128u;
                 if (before.meshIndex != kInvalidU32) op.meshLeases.push_back(before.meshIndex);
                 if (after.meshIndex != kInvalidU32)  op.meshLeases.push_back(after.meshIndex);
-                auto restore = [this, targetGuid](const EntitySnapshot& snap) {
-                    if (const EntityId e = findByGuid(targetGuid); e.isValid()) {
-                        applyConvertedSnapInPlace(e, snap);
-                        selectSingle(e);
+                auto restore = [targetGuid](SceneStore& self, const EntitySnapshot& snap) {
+                    if (const EntityId e = self.findByGuid(targetGuid); e.isValid()) {
+                        self.applyConvertedSnapInPlace(e, snap);
+                        self.selectSingle(e);
                     }
                 };
-                op.undoFn = [restore, before]() { restore(before); };
-                op.redoFn = [restore, after = std::move(after)]() { restore(after); };
+                op.sceneUndoFn = [restore, before](SceneStore& self) { restore(self, before); };
+                op.sceneRedoFn = [restore, after = std::move(after)](SceneStore& self) { restore(self, after); };
                 hist.ops.push_back(std::move(op));
                 commitHistory(std::move(hist));
             }
@@ -2695,14 +2695,14 @@ std::vector<EntityId> SceneStore::bakeGeneratorToEntities(EntityId genId, bool r
     if (recordUndo) {
         HistoryCustomOp op{};
         op.approxBytes = sizeof(EntitySnapshot) * 2u + snapshotHeapBytes(before) + snapshotHeapBytes(after) + 128u;
-        auto restore = [this, targetGuid](const EntitySnapshot& snap) {
-            if (const EntityId e = findByGuid(targetGuid); e.isValid()) {
-                applyConvertedSnapInPlace(e, snap);
-                selectSingle(e);
+        auto restore = [targetGuid](SceneStore& self, const EntitySnapshot& snap) {
+            if (const EntityId e = self.findByGuid(targetGuid); e.isValid()) {
+                self.applyConvertedSnapInPlace(e, snap);
+                self.selectSingle(e);
             }
         };
-        op.undoFn = [restore, before]() { restore(before); };
-        op.redoFn = [restore, after = std::move(after)]() { restore(after); };
+        op.sceneUndoFn = [restore, before](SceneStore& self) { restore(self, before); };
+        op.sceneRedoFn = [restore, after = std::move(after)](SceneStore& self) { restore(self, after); };
         hist.ops.push_back(std::move(op));
     }
 
@@ -2784,27 +2784,27 @@ bool SceneStore::convertMeshEntityToSplinePatchInPlace(EntityId meshId,
         op.approxBytes = sizeof(EntitySnapshot) * 3u +
                          canonicalMeshHeapBytes(beforeMesh) + canonicalMeshHeapBytes(afterMesh) + 1024u;
         op.meshLeases.push_back(mi);
-        op.undoFn = [this, &meshes, ownerGuid, childGuid, mi, beforeSnap, beforeMesh]() {
-            if (EntityId ch = findByGuid(childGuid); ch.isValid() && isAlive(ch)) {
-                destroyEntity(ch);
+        op.sceneUndoFn = [&meshes, ownerGuid, childGuid, mi, beforeSnap, beforeMesh](SceneStore& self) {
+            if (EntityId ch = self.findByGuid(childGuid); ch.isValid() && self.isAlive(ch)) {
+                self.destroyEntity(ch);
             }
             if (mi < meshes.size()) meshes[mi] = beforeMesh;
-            if (EntityId eid = findByGuid(ownerGuid); eid.isValid() && isAlive(eid)) {
-                applyConvertedSnapInPlace(eid, beforeSnap);
-                if (mi < meshes.size()) setMeshIndex(eid, mi, meshes[mi].sphere);
-                selectSingle(eid);
+            if (EntityId eid = self.findByGuid(ownerGuid); eid.isValid() && self.isAlive(eid)) {
+                self.applyConvertedSnapInPlace(eid, beforeSnap);
+                if (mi < meshes.size()) self.setMeshIndex(eid, mi, meshes[mi].sphere);
+                self.selectSingle(eid);
             }
         };
-        op.redoFn = [this, &meshes, ownerGuid, childSnap, mi, afterSnap, afterMesh]() {
-            if (!findByGuid(childSnap.guid).isValid()) {
-                restoreEntitySnapshot(childSnap);
+        op.sceneRedoFn = [&meshes, ownerGuid, childSnap, mi, afterSnap, afterMesh](SceneStore& self) {
+            if (!self.findByGuid(childSnap.guid).isValid()) {
+                self.restoreEntitySnapshot(childSnap);
             }
             if (mi < meshes.size()) meshes[mi] = afterMesh;
-            if (EntityId eid = findByGuid(ownerGuid); eid.isValid() && isAlive(eid)) {
-                applyConvertedSnapInPlace(eid, afterSnap);
-                if (mi < meshes.size()) setMeshIndex(eid, mi, meshes[mi].sphere);
-                markCadDirty();
-                selectSingle(eid);
+            if (EntityId eid = self.findByGuid(ownerGuid); eid.isValid() && self.isAlive(eid)) {
+                self.applyConvertedSnapInPlace(eid, afterSnap);
+                if (mi < meshes.size()) self.setMeshIndex(eid, mi, meshes[mi].sphere);
+                self.markCadDirty();
+                self.selectSingle(eid);
             }
         };
         he.ops.push_back(std::move(op));

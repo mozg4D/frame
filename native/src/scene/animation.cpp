@@ -114,7 +114,7 @@ Mat4d applyPsrValues(const Mat4d& original, const PsrEval& pe) {
     return result;
 }
 
-using RestoreAuthoring = std::function<void()>;
+using RestoreAuthoring = std::function<void(SceneStore&)>;
 using AuthoringRestorers = std::vector<RestoreAuthoring>;
 
 // Capture only the affected fields, never an entity/geometry/material snapshot.
@@ -129,14 +129,14 @@ RestoreAuthoring captureParameterFields(SceneStore& scene, Guid128 target,
     const Params* params = (scene.*get)(id);
     if (!params) return {};
     const auto fields = std::make_tuple(std::pair{members, params->*members}...);
-    return [&scene, target, get, set, fields]() {
-        const EntityId currentId = scene.findByGuid(target);
-        if (!currentId.isValid() || !scene.isAlive(currentId)) return;
-        const Params* current = (scene.*get)(currentId);
+    return [target, get, set, fields](SceneStore& self) {
+        const EntityId currentId = self.findByGuid(target);
+        if (!currentId.isValid() || !self.isAlive(currentId)) return;
+        const Params* current = (self.*get)(currentId);
         if (!current) return;
         Params next = *current;
         std::apply([&](const auto&... field) { ((next.*(field.first) = field.second), ...); }, fields);
-        (scene.*set)(currentId, next, false);
+        (self.*set)(currentId, next, false);
     };
 }
 
@@ -149,12 +149,12 @@ RestoreAuthoring captureUnkeyedAuthoring(SceneStore& scene, Guid128 target,
         const EntityId id = scene.findByGuid(target);
         if (!id.isValid() || !scene.isAlive(id)) return {};
         const auto before = scene.localFrames()[scene.toDense(id)];
-        return [&scene, target, bit, before]() {
-            const EntityId currentId = scene.findByGuid(target);
-            if (!currentId.isValid() || !scene.isAlive(currentId)) return;
-            const auto& current = scene.localFrames()[scene.toDense(currentId)];
+        return [target, bit, before](SceneStore& self) {
+            const EntityId currentId = self.findByGuid(target);
+            if (!currentId.isValid() || !self.isAlive(currentId)) return;
+            const auto& current = self.localFrames()[self.toDense(currentId)];
             // Restore the exact stretch and rotation together, or one translation.
-            scene.setLocalTransform(currentId, current.withComponents(before, 1u << bit, bit >= 3u));
+            self.setLocalTransform(currentId, current.withComponents(before, 1u << bit, bit >= 3u));
         };
     }
     if (channel >= AnimChannelKind::MatHue && channel <= AnimChannelKind::MatOpac) {
@@ -165,12 +165,12 @@ RestoreAuthoring captureUnkeyedAuthoring(SceneStore& scene, Guid128 target,
         if (channel == AnimChannelKind::MatMetal) member = &MaterialRecord::metal;
         if (channel == AnimChannelKind::MatOpac) member = &MaterialRecord::opac;
         const f64 before = scene.materials()[material].*member;
-        return [&scene, target, member, before]() {
-            const u32 current = scene.findMaterialByGuid(target);
-            if (current >= scene.materials().size()) return;
-            MaterialRecord next = scene.materials()[current];
+        return [target, member, before](SceneStore& self) {
+            const u32 current = self.findMaterialByGuid(target);
+            if (current >= self.materials().size()) return;
+            MaterialRecord next = self.materials()[current];
             next.*member = before;
-            scene.updateMaterial(current, next);
+            self.updateMaterial(current, next);
         };
     }
     if (channel == AnimChannelKind::LightIntensity ||
@@ -225,9 +225,9 @@ RestoreAuthoring captureUnkeyedAuthoring(SceneStore& scene, Guid128 target,
         const u32 material = scene.findMaterialByGuid(target);
         if (material >= scene.materials().size()) return {};
         const MaterialRecord before = scene.materials()[material];
-        return [&scene, target, before]() {
-            const u32 current = scene.findMaterialByGuid(target);
-            if (current < scene.materials().size() && !scene.isDefaultMaterial(current)) scene.updateMaterial(current, before);
+        return [target, before](SceneStore& self) {
+            const u32 current = self.findMaterialByGuid(target);
+            if (current < self.materials().size() && !self.isDefaultMaterial(current)) self.updateMaterial(current, before);
         };
     }
     if (path.starts_with("morph.") || path.starts_with("tag:")) {
@@ -249,11 +249,11 @@ RestoreAuthoring captureUnkeyedAuthoring(SceneStore& scene, Guid128 target,
         }
         if (pose >= morph->poses.size()) return {};
         const f64 before = morph->poses[pose].weight;
-        return [&scene, target, pose, before]() {
-            const EntityId currentId = scene.findByGuid(target);
-            if (!currentId.isValid() || !scene.isAlive(currentId)) return;
-            if (MorphTag* current = scene.morphTag(currentId); current && current->setPoseWeight(pose, before))
-                scene.markCadDirty();
+        return [target, pose, before](SceneStore& self) {
+            const EntityId currentId = self.findByGuid(target);
+            if (!currentId.isValid() || !self.isAlive(currentId)) return;
+            if (MorphTag* current = self.morphTag(currentId); current && current->setPoseWeight(pose, before))
+                self.markCadDirty();
         };
     }
     return {};
@@ -274,15 +274,15 @@ void commitTrackHistory(SceneStore& scene, std::string label, std::vector<Animat
     // captures, so animation history participates in the shared RAM budget.
     op.approxBytes = trackSnapshotBytes(before) + trackSnapshotBytes(after) + sizeof(op) +
                     (restoreBefore.capacity() + restoreAfter.capacity()) * (sizeof(RestoreAuthoring) + 256u) + 256u;
-    op.undoFn = [&scene, tracks = std::move(before), restore = std::move(restoreBefore)]() {
-        scene.animation().tracksMut() = tracks;
-        for (const auto& apply : restore) apply();
-        scene.animation().evaluateIntoScene(scene, scene.animation().timeline().currentFrame);
+    op.sceneUndoFn = [tracks = std::move(before), restore = std::move(restoreBefore)](SceneStore& self) {
+        self.animation().tracksMut() = tracks;
+        for (const auto& apply : restore) apply(self);
+        self.animation().evaluateIntoScene(self, self.animation().timeline().currentFrame);
     };
-    op.redoFn = [&scene, tracks = std::move(after), restore = std::move(restoreAfter)]() {
-        scene.animation().tracksMut() = tracks;
-        for (const auto& apply : restore) apply();
-        scene.animation().evaluateIntoScene(scene, scene.animation().timeline().currentFrame);
+    op.sceneRedoFn = [tracks = std::move(after), restore = std::move(restoreAfter)](SceneStore& self) {
+        self.animation().tracksMut() = tracks;
+        for (const auto& apply : restore) apply(self);
+        self.animation().evaluateIntoScene(self, self.animation().timeline().currentFrame);
     };
     scene.commitHistory(HistoryEntry{std::move(label), {std::move(op)}});
 }

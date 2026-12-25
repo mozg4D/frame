@@ -584,17 +584,23 @@ struct HistoryMaterialOp {
     MaterialRecord afterMat{};
 };
 
+class SceneStore;
+
 struct HistoryCustomOp {
     // Heap payload owned by the callbacks. The producer must include ALL nested
     // buffers: std::function does not expose the memory owned by its captures.
-    u64                   approxBytes = 256;
-    std::function<void()> undoFn;
-    std::function<void()> redoFn;
+    u64                              approxBytes = 256;
+    std::function<void()>            undoFn;
+    std::function<void()>            redoFn;
+    // SceneStore-bound callbacks receive the replaying SceneStore by reference
+    // so HistoryEntry survives SceneStore copy/move staging transactions safely.
+    std::function<void(SceneStore&)> sceneUndoFn;
+    std::function<void(SceneStore&)> sceneRedoFn;
     // Stable leases for material snapshots hidden inside callbacks. Their map
     // GUIDs are resolved after replay, so asset compaction cannot stale indices.
-    std::vector<Guid128>   textureLeases;
+    std::vector<Guid128>             textureLeases;
     // Mesh slot indices retained inside undoFn/redoFn closures while entities are destroyed or converted.
-    std::vector<u32>       meshLeases;
+    std::vector<u32>                 meshLeases;
 };
 
 struct CompactMeshDeleteRecord {
