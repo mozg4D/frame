@@ -344,6 +344,148 @@ export async function objectSelection(host,call,raw) {
   return checks;
 }
 
+// Target and group descriptions use the same public fields. The stable
+// identity across hosts is hash. Each host keeps its own live handle.
+function compareDescriptor(label,reply,expected){
+  for(const key of ['id','hash','type','name','parent','visible','enabled','selected','editable',
+      'sources','params','matrix','pivot','worldMatrix','bounds','tags','mesh','spline','evaluation','buildError']){
+    assert.ok(Object.hasOwn(reply,key),label+' missing '+key);
+    assert.deepEqual(reply[key],expected[key],label+' '+key);
+  }
+}
+
+export async function solidPlacement(host,call){
+  await call('scene.new');
+  const history=action=>call('edit.history',{action});
+  const group=(await call('scene.create',{type:'group'})).hash;
+  await call('transform.set',{ids:[group],channel:'position',axis:0,coordinates:'world',value:42.25});
+  const parent=(await call('scene.create',{type:'target',parent:group})).hash;
+  const read=async hash=>{
+    const {objects}=await call('scene.inspect');
+    const target=objects.find(o=>o.hash===parent),o=objects.find(o=>o.hash===hash);
+    const {undoDepth,redoDepth}=await history('status');
+    return {placement:o?[o.parent,o.matrix[9],o.worldMatrix[12]]:null,sources:target.sources,
+      bounds:target.bounds,depth:[undoDepth,redoDepth]};
+  };
+  const empty=(await read(null)).bounds;
+  let checks=0;
+  for(const type of ['cube','sphere','cylinder','tube','capsule','nut','washer','bolt']){
+    await history('clear');
+    const child=await call('scene.create',{type,parent});
+    const why=host+' '+type+' placement',placement=[parent,0,42.25];
+    assert.deepEqual([child.parent,child.matrix[9],child.worldMatrix[12]],placement,why);
+    const after=await read(child.hash);
+    assert.deepEqual(after.placement,placement,why);
+    assert.deepEqual(after.sources,[child.hash],why);
+    assert.deepEqual(after.depth,[1,0]);
+    assert.ok((await history('undo')).changed);
+    assert.deepEqual(await read(child.hash),{placement:null,sources:[],bounds:empty,depth:[0,1]},why+' Undo');
+    assert.ok((await history('redo')).changed);
+    assert.deepEqual(await read(child.hash),after,why+' Redo');
+    await history('undo');
+    checks+=3;
+  }
+  const root=(await call('scene.create',{type:'cube'})).hash;
+  await history('clear');
+  await call('scene.update',{id:root,parent});
+  const moved=await read(root);
+  assert.deepEqual(moved.placement,[parent,-42.25,0],host+' existing cube keeps world origin');
+  await history('undo');
+  assert.deepEqual((await read(root)).placement,[null,0,0]);
+  await history('redo');
+  assert.deepEqual(await read(root),moved);
+  checks+=3;
+  console.log('PASS',host,checks,'solid placement states, Target bounds and unchanged world frame on reparent');
+  return checks;
+}
+
+export async function targetReplies(host,call,raw=call){
+  const edit=async(name,args)=>{
+    if(call===raw)return call(name,args);
+    const r=await raw(name,args);
+    assert.ok(r.ok&&r.result,host+' structured '+name);
+    return r.result;
+  };
+  const create=(type,name,parent,object)=>edit('scene.create',{type,name,...parent&&{parent},...object&&{params:{object}}});
+  const move=(id,value)=>call('transform.set',{ids:[id],channel:'position',coordinates:'world',axis:0,value});
+  const update=(id,name)=>edit('scene.update',{id,name});
+  let checks=0;
+  async function check(label,hash,parent,object,sources,{reply,measure,solid,x=42.25}={}){
+    const why=host+' '+label;
+    const state=await call('scene.inspect');
+    const o=state.objects.find(o=>o.hash===hash);
+    assert.ok(o&&o.type==='target',why+' Target');
+    assert.ok(o.bounds,why+' missing bounds');
+    assert.deepEqual([o.parent,o.params.object,o.sources],[parent,object,sources],why+' branch');
+    assert.deepEqual([o.editable,o.mesh,o.spline,o.evaluation,o.buildError,o.tags],[false,null,null,null,null,[]]);
+    assert.equal(o.worldMatrix[12],x,why+' placement');
+    if(reply)compareDescriptor(why,reply,o);
+    if(parent){
+      const owner=state.objects.find(o=>o.hash===parent);
+      assert.deepEqual(owner.sources,[],why+' Target is not a generator source');
+      if(solid)assert.deepEqual(owner.bounds,o.bounds,why+' propagate real geometry');
+    }
+    if(!solid){
+      assert.deepEqual(o.bounds.center,[x,0,0],why+' helper');
+      if(measure)await checkHelperPixels(why,call,o.bounds);
+    }else{
+      for(const [key,d] of [['min',0],['max',100],['center',50]]){
+        const expected=[x+d,d,d];
+        for(const [k,v] of expected.entries())
+          assert.ok(Math.abs(o.bounds[key][k]-v)<3e-6,why+' cube '+key+' '+k);
+      }
+    }
+    checks++;
+    return o;
+  }
+  await call('scene.new');
+  await call('view.set',{index:0,single:true});
+  const alone=await create('target','Alone');
+  await check('alone',alone.hash,null,'',[],{reply:alone,x:0,measure:true});
+  await call('scene.new');
+  const b=(await create('group','B')).hash,c=(await create('group','Object')).hash;
+  await move(b,42.25);
+  const goal=await create('target','Goal',b,c),t=goal.hash;
+  await check('translated',t,b,c,[],{reply:goal,measure:true});
+  const rename=await update(t,'Revised');
+  assert.equal((await check('rename',t,b,c,[],{reply:rename})).name,'Revised');
+  await call('view.set',{index:1,single:true});
+  const ortho=await check('ortho',t,b,c,[],{measure:true});
+  const child=(await create('group','Child',t)).hash;
+  await move(child,200);
+  const empty=await check('empty child',t,b,c,[child]);
+  assert.deepEqual(empty.bounds,ortho.bounds,host+' helper cannot inflate a parent');
+  const solid=(await call('scene.create',{type:'cube',name:'Solid',parent:t})).hash;
+  const inputs=[solid,child];
+  await check('solid',t,b,c,inputs,{solid:true});
+  await call('edit.history',{action:'undo'});
+  assert.deepEqual((await check('undo',t,b,c,[child])).bounds,empty.bounds);
+  await call('edit.history',{action:'redo'});
+  await check('redo',t,b,c,inputs,{solid:true});
+  await create('target','Nested',t);
+  await check('nested Target',t,b,c,inputs,{reply:await update(t,'Nested parent'),solid:true});
+  const lifted=await edit('scene.ungroup',{ids:[b]});
+  assert.deepEqual(lifted.objects.map(o=>o.hash),[t]);
+  await check('promoted',t,null,c,inputs,{reply:lifted.objects[0],solid:true});
+  const batch=await raw('api.batch',{commands:[
+    {name:'scene.update',args:{id:t,name:'Final'},as:'goal'},
+    {name:'scene.select',args:{ids:[{$ref:'goal.sources.0'}]}}
+  ]});
+  assert.equal(batch.ok,true,host+' Target source reference');
+  assert.deepEqual(batch.results[0].result.sources,inputs);
+  assert.deepEqual(batch.results[1].result.objects,[solid]);
+  checks++;
+  await call('view.set',{index:0,single:true});
+  await call('scene.new');
+  const far=(await create('group','Far')).hash;
+  await move(far,2**54);
+  const distant=await create('target','Distant',far);
+  await check('distant',distant.hash,far,'',[],{reply:distant,x:2**54});
+  assert.equal(checks,12);
+  console.log('PASS',host,checks,'Target replies, projected helper radii, nested geometry, promotion and batch sources');
+  return checks;
+}
+
 // A returned group is a public object descriptor. It is also available to
 // the next command as a batch reference. Compare it with a fresh read while
 // the camera, membership and world frames are unchanged.
@@ -365,11 +507,7 @@ export async function groupReplies(host,call,raw=call){
     const expected=s.objects.find(o=>o.hash===hash);
     assert.ok(expected,host+' '+label+' live identity');
     assert.equal(expected.type,'group');
-    for(const key of ['id','hash','type','name','parent','visible','enabled','selected','editable',
-        'sources','params','matrix','pivot','worldMatrix','bounds','tags','mesh','spline','evaluation','buildError']){
-      assert.ok(Object.hasOwn(reply,key),host+' '+label+' missing '+key);
-      assert.deepEqual(reply[key],expected[key],host+' '+label+' '+key);
-    }
+    compareDescriptor(host+' '+label,reply,expected);
     checks++;
     return hash;
   };
@@ -438,7 +576,7 @@ async function checkHelperPixels(host,call,bounds){
     xx+=x*x;xy+=x*y;yy+=y*y;
   }
   const px=Math.sqrt((xx+yy-Math.hypot(xx-yy,2*xy))/2);
-  assert.ok(Math.abs(px-12)<0.02,host+' empty group helper radius in pixels '+px);
+  assert.ok(Math.abs(px-12)<0.02,host+' helper radius in pixels '+px);
 }
 
 export async function groupInspection(host,call,raw){

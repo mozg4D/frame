@@ -6,7 +6,7 @@ namespace frame::editor {
 
 // Shared creation transactions for interactive tools and scene.create.
 // An explicit empty profile list keeps API creation independent of selection.
-CommandResult createSolid(SceneStore& scene, const std::string& t);
+CommandResult createSolid(SceneStore& scene, const std::string& t, EntityId parent = EntityId::invalid());
 CommandResult createProfile(SceneStore& scene, const std::string& t, u32 viewKindRaw = 0, const std::string& text = "Text");
 CommandResult createEditableSpline(SceneStore& scene, std::string_view kind, u32 viewKindRaw);
 CommandResult createProfileGenerator(SceneStore& scene, EntityKind kind,

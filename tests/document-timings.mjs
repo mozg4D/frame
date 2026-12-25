@@ -7,6 +7,7 @@ import {cpus,release,totalmem} from 'node:os';
 import {checkInitialPerspective,counterReader,desktopHost,digest,driver,output,webHost,withBuilds} from './ungroup-baseline-hosts.mjs';
 
 const nested=process.argv.includes('--nested');
+const branches=process.argv.includes('--target-inspect');
 const history=process.argv.includes('--history');
 const precision=process.argv.includes('--precision');
 const parent=process.argv.includes('--parent');
@@ -15,7 +16,7 @@ const creation=process.argv.includes('--creation');
 const target=process.argv.includes('--target');
 const link=process.argv.includes('--link');
 const hash=process.argv.includes('--hash');
-const modes=[nested,history,precision,parent,replies,creation,target,link,hash].filter(Boolean);
+const modes=[nested,branches,history,precision,parent,replies,creation,target,link,hash].filter(Boolean);
 assert.ok(modes.length<=1,'Choose one fixture per measurement');
 const warmup=modes.length?5:2,samples=modes.length?40:10;
 const ms=x=>Number(x.toFixed(4));
@@ -62,11 +63,12 @@ async function replay(call) {
 }
 // Time reads of one stable hierarchy. Include transport in each sample,
 // with setup, warmup and verification outside the timed call.
-async function prepareNested(call,checkGroups){
+async function prepareNested(call,checkGroups,checkTarget){
+  const isTarget=i=>branches&&i%2===1;
   await call('scene.new');
   const ids=[];
   for(let i=0;i<96;i++){
-    const args={type:'group',name:'G'+i};
+    const args=isTarget(i)?{type:'target',name:'T'+i}:{type:'group',name:'G'+i};
     if(i)args.parent=ids[i-1];
     const {hash}=await call('scene.create',args);
     assert.match(hash,/^[0-9a-f]{32}$/);
@@ -84,14 +86,15 @@ async function prepareNested(call,checkGroups){
       const o=byId.get(id);
       assert.equal(o.parent,ids[i-1]??null);
       assert.equal(o.worldMatrix[12],42.25);
-      if(checkGroups){
-        assert.deepEqual(o.sources,ids.slice(i+1,i+2));
+      assert.equal(o.type,isTarget(i)?'target':'group');
+      if(isTarget(i)?checkTarget:checkGroups){
+        assert.deepEqual(o.sources,isTarget(i+1)?[]:ids.slice(i+1,i+2));
         assert.deepEqual(o.bounds.center,[42.25,0,0]);
       }
     }
     return {durations:{'inspect.nested':elapsed},sizes:{'inspect.nested':{
       request:bytes(['scene.inspect',{}]),reply:bytes(state)}},
-      fixture:{groups:ids.length,order:state.objects.map(o=>o.name),camera:digest(JSON.stringify(state.view.camera))}};
+      fixture:{groups:branches?48:ids.length,...branches&&{targets:48,projected:state.objects.filter(o=>o.type==='target'&&o.bounds).length},order:state.objects.map(o=>o.name),camera:digest(JSON.stringify(state.view.camera))}};
   };
 }
 
@@ -404,7 +407,8 @@ async function measure(build,backend,counters) {
       parent?await prepareParent(host.call,build.label!=='original'):
       precision?()=>replayPrecision(host.call,build.label==='current'):
       history?()=>replayHistory(host.call,build.label==='current'):
-      nested?await prepareNested(host.call,backend==='web'||build.label!=='original'):()=>replay(host.call);
+      nested||branches?await prepareNested(host.call,backend==='web'||build.label!=='original',
+        backend==='web'||build.label==='current'):()=>replay(host.call);
     const {fixture,durations:coldMs}=await run();
     if(!modes.length && build.label==='current'){
       assert.deepEqual(fixture.before,['B','A','P']);
@@ -428,7 +432,7 @@ async function measure(build,backend,counters) {
     assert.ok(Number.isSafeInteger(cpuCycles) && cpuCycles>0);
     const block={cpuCycles,cpuMs:ms(after.cpuMs-before.cpuMs),gpuEngineMs:ms(after.gpuEngineMs-before.gpuEngineMs),before,after};
     const summary=Object.fromEntries(Object.entries(raw).map(([name,r])=>[name,stats(r)]));
-    const metric=hash?'scene.export':link?'link':creation||target?'create':parent?'assign':history?'redo':nested?'inspect.nested':'scene.group';
+    const metric=hash?'scene.export':link?'link':creation||target?'create':parent?'assign':history?'redo':nested||branches?'inspect.nested':'scene.group';
     console.log(build.label,backend,metric,'median',summary[metric].median,'ms');
     return {build:build.label,backend,adapter:host.adapter,launchMs:ms(host.startup),fixture,coldMs,raw,summary,sizes,block};
   }finally{await host.close();}
@@ -456,7 +460,7 @@ await withBuilds(async builds=>{
       }
     }
     const report={machine,source,warmup,samples,builds:builds.map(({dir,...b})=>b),runs,review};
-    const name=hash?'hash':link?'link':target?'target':creation?'creation':replies?'replies':parent?'parent':precision?'precision':history?'history':nested?'nested':'timings';
+    const name=hash?'hash':link?'link':target?'target':creation?'creation':replies?'replies':parent?'parent':precision?'precision':history?'history':branches?'target-inspect':nested?'nested':'timings';
     writeFileSync(join(output,'document-'+name+'.json'),JSON.stringify(report,null,2)+'\n');
     console.log('PASS',name,'timing signals for review',review.length);
   }finally{counters.close();}

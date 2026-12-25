@@ -301,6 +301,23 @@ export async function wasmContractMatrix() {
       assert.equal(api.exports.frame_wasm_inspect_groups_v1(ptr,n),0);
   });
 
+  await check('Target inspection, source filtering and propagation through helpers',async()=>{
+    const core=await loadActualBrowserFrameWasmCore();
+    const root={kind:1,origin:[0,0,0],scale:1};
+    const target={kind:4,nativeHash:'target',parent:0,origin:[42.25,0,0],scale:.25};
+    const group={...root,parent:1,nativeHash:'group'};
+    const helper={...target,parent:1,nativeHash:'nested'};
+    const cube={kind:2,parent:1,nativeHash:'cube',box:{min:[0,0,0],max:[100,100,100]}};
+    const plan=core.inspectGroups([root,target,group,helper,cube],n=>n);
+    const bounds={...cube.box,center:[50,50,50]};
+    assert.equal(plan.size,4);
+    assert.deepEqual(plan.get(root),{sources:[],bounds});
+    assert.deepEqual(plan.get(target),{sources:['group','cube'],bounds});
+    assert.deepEqual(plan.get(helper),{sources:[],bounds:{min:[39.25,-3,-3],max:[45.25,3,3],center:[42.25,0,0]}});
+    for(const invalid of [{kind:5},{scale:Infinity},{origin:[0,NaN,0]},{parent:1}])
+      assert.throws(()=>core.inspectGroups([root,{...target,...invalid}],n=>n),/Invalid inspection/);
+  });
+
   await check('Command admission, stale completions and journal acknowledgments', async () => {
     const core=await loadActualBrowserFrameWasmCore();
     for(const [op,count,flags] of [[0,1,0],[1,0,0],[1,2,0],[2,1001,0],[2,1,3],[1,1,4],[2,1,8]])

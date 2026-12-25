@@ -292,7 +292,7 @@ def public_rows(scan, sources, registry):
         locate(sources, 'editor/frame_ai_tools.cpp', 'return inspectGroups(rows)', 'inspection.read(scene, meshes, cam, vh)') +
         locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_inspect_groups_v1(') +
         locate(sources, WEB, 'FrameWasmCore.inspectGroups(', 'function inspectSceneObjects('),
-        'Report ordered direct inputs and world bounds. Exclude empty helpers from descendant geometry.',
+        'Report ordered direct inputs and world bounds for groups and Targets. Exclude empty helpers from descendant geometry.',
         'U2.2', 'shared')
     for name, web in [('scene.create', 'inspectSceneObjects([n],true)'),
                       ('scene.update', 'inspectSceneObjects([n])'),
@@ -304,7 +304,7 @@ def public_rows(scan, sources, registry):
             locate(sources, 'editor/frame_ai_tools.cpp', 'bus.projectReply =', 'inspection.read(scene, meshes, cam, vh, ids') +
             locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_inspect_groups_v1(') +
             locate(sources, WEB, 'FrameWasmCore.inspectGroups(', web),
-            'Project returned group branches in the owning command. Share ordered sources and bounds with inspection.',
+            'Project group and Target branches in the owning command. Share ordered sources and bounds with inspection.',
             'U2.2', 'shared')
     add('scene.select', 'portable object selection and focus', locate(sources, 'editor/ungroup.cpp', 'SelectionPlan orderSelection(') +
         locate(sources, 'scene/scene_hierarchy.cpp', 'editor::orderSelection(rows, toggle)') +

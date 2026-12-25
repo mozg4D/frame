@@ -17424,9 +17424,33 @@ static void testPortableUngroup(JobSystem& jobs) {
               rows[2].min[2] == -1e-6, "Empty group helper uses 12 pixels at its own origin with a finite floor");
         CHECK(rows[1].geometry && rows[1].min[0] == -4. && rows[1].max[0] == 4. &&
               rows[1].min[1] == -1. && rows[1].max[1] == 9., "Only real bounds propagate and merge");
+        std::array<InspectionRow, 5> mixed{};
+        mixed[0].kind = Kind::Target;
+        mixed[0].parent = 1;
+        mixed[1].kind = Kind::Group;
+        mixed[2].kind = Kind::Group;
+        mixed[2].parent = 0;
+        mixed[3].kind = Kind::Target;
+        mixed[3].parent = 0;
+        mixed[3].min = {42.25, 0., 0.};
+        mixed[3].max[0] = .25;
+        mixed[4].kind = Kind::Shape;
+        mixed[4].parent = 0;
+        mixed[4].geometry = 1;
+        mixed[4].max = {100., 100., 100.};
+        CHECK(inspectGroups(mixed), "Read group and Target branches together");
+        CHECK(mixed[0].firstSource == 2 && mixed[2].nextSource == 4 && mixed[4].nextSource == noParent &&
+              mixed[1].firstSource == noParent, "Targets own inputs but never become generator sources");
+        CHECK(!mixed[3].geometry && mixed[3].min[0] == 39.25 && mixed[3].max[0] == 45.25,
+              "Empty Target projects its own 12 pixel helper");
+        CHECK(mixed[0].min == mixed[4].min && mixed[0].max == mixed[4].max &&
+              mixed[1].min == mixed[4].min && mixed[1].max == mixed[4].max,
+              "Geometry passes through Targets and ignores empty helper bounds");
+        mixed[3].kind = static_cast<Kind>(5);
+        CHECK(!inspectGroups(mixed), "Reject unknown inspection kinds");
         std::vector<InspectionRow> deep(16384);
         for (u32 i = 0; i < deep.size(); ++i) {
-            deep[i].kind = Kind::Group;
+            deep[i].kind = i % 2 ? Kind::Target : Kind::Group;
             if (i) deep[i].parent = i - 1;
         }
         deep.back().geometry = 1;
@@ -17764,8 +17788,8 @@ static void testPortableUngroup(JobSystem& jobs) {
         u32 checked = 0;
         for (u32 code = 0; code < 30u * 30u * 30u * 30u; ++code) {
             auto digits = code;
-            std::array<Row, 4> rows{};
-            for (auto& row : rows) {
+            std::array<Row, 4> graph{};
+            for (auto& row : graph) {
                 row.parent = digits % 5u - 1u;
                 digits /= 5u;
                 row.object = digits % 6u - 2u;
@@ -17773,8 +17797,8 @@ static void testPortableUngroup(JobSystem& jobs) {
                 row.first = 2u;
                 row.incoming = 17u;
             }
-            const bool valid = expected(rows);
-            if (editor::validTargetLinks(rows) != valid) break;
+            const bool valid = expected(graph);
+            if (editor::validTargetLinks(graph) != valid) break;
             ++checked;
         }
         CHECK(checked == 810000, "Every four-row graph agrees with transitive closure");
