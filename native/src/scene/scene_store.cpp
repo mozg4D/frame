@@ -615,7 +615,7 @@ void SceneStore::clear() {
     physicsTags_.clear();
     curvatureTags_.clear();
     quadPatchTags_.clear();
-    pendingQuadPatchRestores_.clear();
+    pendingMeshSourceRestores_.clear();
     materialTags_.clear();
     namedSurfaces_.clear();
     entityErrors_.clear();
@@ -659,7 +659,7 @@ void SceneStore::clear() {
     selectedList_.clear();
     ++selectionRevision_;
     isolated_ = false;
-    isolatedEntityRaw_.clear();
+    isolatedEntityGuids_.clear();
     depthOrderDirty_ = true;
     allTransformsDirty_ = true;
     fullGpuUploadPending_ = true;
@@ -1867,13 +1867,14 @@ u32 SceneStore::cleanupAndDeduplicateMaterialsWithUndo(std::span<CanonicalMesh> 
     return removedCount;
 }
 
-bool SceneStore::isMaterialReferencedLive(u32 matIdx) const {
+bool SceneStore::isMaterialReferencedLive(u32 matIdx, const std::vector<CanonicalMesh>* meshesOverride) const {
     if (matIdx >= materials_.size()) return false;
+    const std::vector<CanonicalMesh>* meshesPtr = meshesOverride ? meshesOverride : canonicalMeshesMut_;
     const u32 n = count();
     for (u32 i = 0; i < n; ++i) {
         if (materialIds_[i] == matIdx) return true;
-        if (canonicalMeshesMut_ && meshIndices_[i] < canonicalMeshesMut_->size()) {
-            for (u32 pm : (*canonicalMeshesMut_)[meshIndices_[i]].materialPalette) {
+        if (meshesPtr && meshIndices_[i] < meshesPtr->size()) {
+            for (u32 pm : (*meshesPtr)[meshIndices_[i]].materialPalette) {
                 if (pm == matIdx) return true;
             }
         }
@@ -1891,7 +1892,7 @@ bool SceneStore::isMaterialReferencedLive(u32 matIdx) const {
     return false;
 }
 
-void SceneStore::eraseMaterialAtAndRemap(u32 removeIdx) {
+void SceneStore::eraseMaterialAtAndRemap(u32 removeIdx, std::vector<CanonicalMesh>* meshesOverride) {
     if (removeIdx >= materials_.size()) return;
     if (removeIdx + 1u == materials_.size()) {
         materialGuidMap_.erase(materials_.back().uid);
@@ -1932,9 +1933,10 @@ void SceneStore::eraseMaterialAtAndRemap(u32 removeIdx) {
         bind.barkMatId    = remapIdx(bind.barkMatId);
         bind.foliageMatId = remapIdx(bind.foliageMatId);
     }
-    if (canonicalMeshesMut_) {
+    std::vector<CanonicalMesh>* meshesPtr = meshesOverride ? meshesOverride : canonicalMeshesMut_;
+    if (meshesPtr) {
         bool palMod = false;
-        for (auto& m : *canonicalMeshesMut_) {
+        for (auto& m : *meshesPtr) {
             for (size_t pi = 0; pi < m.materialPalette.size(); ++pi) {
                 const u32 oldM = m.materialPalette[pi];
                 if (oldM == removeIdx) {
@@ -2206,7 +2208,7 @@ bool SceneStore::isSlotVisibleEffective(u32 denseSlot) const {
     u32 guard = 0;
     while (cur != kInvalidU32 && cur < entityIds_.size() && guard++ < count()) {
         if ((flags_[cur] & kEntityVisible) == 0) return false;
-        if (isolated_ && isolatedEntityRaw_.contains(entityIds_[cur].raw)) inIsolated = true;
+        if (isolated_ && isolatedEntityGuids_.contains(guids_[cur])) inIsolated = true;
         cur = parentSlots_[cur];
     }
     return inIsolated;
@@ -2264,20 +2266,20 @@ bool SceneStore::isCameraNavigationOwnedByAnimation(EntityId camId) const {
 }
 
 bool SceneStore::setIsolated(std::span<const EntityId> ids) {
-    isolatedEntityRaw_.clear();
+    isolatedEntityGuids_.clear();
     for (EntityId id : ids) {
-        if (id.isValid() && isAlive(id)) isolatedEntityRaw_.insert(id.raw);
+        if (id.isValid() && isAlive(id)) isolatedEntityGuids_.insert(guids_[handles_.toDense(id)]);
     }
-    isolated_ = !isolatedEntityRaw_.empty();
+    isolated_ = !isolatedEntityGuids_.empty();
     fullGpuUploadPending_ = true;
     ++visibilityRevision_;
     return isolated_;
 }
 
 void SceneStore::clearIsolate() {
-    if (!isolated_ && isolatedEntityRaw_.empty()) return;
+    if (!isolated_ && isolatedEntityGuids_.empty()) return;
     isolated_ = false;
-    isolatedEntityRaw_.clear();
+    isolatedEntityGuids_.clear();
     fullGpuUploadPending_ = true;
     ++visibilityRevision_;
 }
@@ -2591,8 +2593,18 @@ void SceneStore::destroyEntity(EntityId id) {
     }
     if (primarySelected_ == id) primarySelected_ = EntityId::invalid();
     if (hovered_ == id) hovered_ = EntityId::invalid();
-    if (isolated_ && isolatedEntityRaw_.erase(id.raw) > 0 && isolatedEntityRaw_.empty()) {
-        isolated_ = false;
+    // Retain deleted entity's GUID in isolatedEntityGuids_ while other soloed entities
+    // remain alive so Undo restores its visibility in Solo mode (C-26). Exit Solo only
+    // when zero isolated entities remain live.
+    if (isolated_) {
+        bool anyLiveIsolated = false;
+        for (const Guid128& ig : isolatedEntityGuids_) {
+            if (guidMap_.contains(ig)) { anyLiveIsolated = true; break; }
+        }
+        if (!anyLiveIsolated) {
+            isolated_ = false;
+            isolatedEntityGuids_.clear();
+        }
     }
 
     const u32 last = static_cast<u32>(entityIds_.size()) - 1u;
@@ -2801,7 +2813,7 @@ void SceneStore::destroyEntitiesBatch(std::span<const EntityId> ids) {
         activeSymOcc_    = {};
         lastEvaluatedOccurrences_.clear();
         isolated_        = false;
-        isolatedEntityRaw_.clear();
+        isolatedEntityGuids_.clear();
         dirtyTransformList_.clear();
         dirtyGpuList_.clear();
         depthOrder_.clear();
@@ -2907,10 +2919,18 @@ void SceneStore::destroyEntitiesBatch(std::span<const EntityId> ids) {
         if (activeSymOcc_.active && (activeSymOcc_.sourceId == id || activeSymOcc_.ownerId == id)) {
             activeSymOcc_ = {};
         }
-        if (isolated_) isolatedEntityRaw_.erase(id.raw);
         handles_.free(id);
     }
-    if (isolated_ && isolatedEntityRaw_.empty()) isolated_ = false;
+    if (isolated_) {
+        bool anyLiveIsolated = false;
+        for (const Guid128& ig : isolatedEntityGuids_) {
+            if (guidMap_.contains(ig)) { anyLiveIsolated = true; break; }
+        }
+        if (!anyLiveIsolated) {
+            isolated_ = false;
+            isolatedEntityGuids_.clear();
+        }
+    }
 
     std::vector<u32> oldToNew(n, kInvalidU32);
     u32 write = 0u;

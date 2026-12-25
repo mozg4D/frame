@@ -1608,7 +1608,8 @@ bool SceneStore::deleteEntitiesWithUndo(std::span<const EntityId> ids, bool dele
     ensureChildIndex();
 
     const bool auxMapsEmpty = morphTags_.empty() && physicsTags_.empty() && curvatureTags_.empty() &&
-                              quadPatchTags_.empty() && materialTags_.empty() && opaqueObjectParams_.empty() &&
+                              quadPatchTags_.empty() && materialTags_.empty() && namedSurfaces_.empty() &&
+                              authorData_.empty() && opaqueObjectParams_.empty() &&
                               extrudeDefaultPivotSet_.empty();
     auto isCompactPlainMesh = [&](u32 slot, EntityId id) -> bool {
         if (kinds_[slot] != EntityKind::Mesh || parentSlots_[slot] < n || !names_[slot].empty()) return false;
@@ -1617,7 +1618,8 @@ bool SceneStore::deleteEntitiesWithUndo(std::span<const EntityId> ids, bool dele
         if (auxMapsEmpty) return true;
         return !morphTags_.contains(id.raw) && !physicsTags_.contains(id.raw) &&
                !curvatureTags_.contains(id.raw) && !quadPatchTags_.contains(id.raw) &&
-               !materialTags_.contains(id.raw) && !opaqueObjectParams_.contains(id.raw) &&
+               !materialTags_.contains(id.raw) && !namedSurfaces_.contains(id.raw) &&
+               authorData_.find(guids_[slot]) == nullptr && !opaqueObjectParams_.contains(id.raw) &&
                !extrudeDefaultPivotSet_.contains(id.raw);
     };
 

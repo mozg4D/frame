@@ -4464,6 +4464,152 @@ static void testStage38CoreCompleteness(JobSystem& jobs) {
         std::filesystem::remove(tmpObj, ec);
     }
 
+    // 7. Commit 2D regressions: C-30 Curvature/QuadPatch source restore across gen bump,
+    // C-17 FileInstance localizeFileInstance 1-Undo + atomic rollback, C-40 dirty rev & runtimeExternal prune,
+    // C-20 compact delete namedSurfaces_, C-26 Solo GUID survival across Delete+Undo.
+    {
+        // C-26: Solo mode survives Delete+Undo of one soloed entity
+        SceneStore sIso;
+        EntityCreateDesc d{}; d.kind = EntityKind::Group;
+        d.name = "SoloA"; const EntityId sa = sIso.createEntity(d); const Guid128 ga = sIso.guids()[sIso.toDense(sa)];
+        d.name = "SoloB"; const EntityId sb = sIso.createEntity(d);
+        d.name = "HideC"; const EntityId hc = sIso.createEntity(d);
+        sIso.setIsolated(std::array<EntityId, 2>{sa, sb});
+        CHECK(sIso.deleteEntitiesWithUndo(std::span<const EntityId>(&sa, 1u), true) && sIso.undo(),
+              "C-26 Delete+Undo of soloed entity");
+        const EntityId saNew = sIso.findByGuid(ga);
+        CHECK(sIso.isIsolated() && saNew.isValid() &&
+              sIso.isSlotVisibleEffective(sIso.toDense(saNew)) &&
+              !sIso.isSlotVisibleEffective(sIso.toDense(hc)),
+              "C-26 restored soloed entity stays visible inside active Solo mode");
+
+        // C-20: compact plain mesh delete does not drop namedSurfaces_
+        SceneStore sNs;
+        std::vector<CanonicalMesh> nsMeshes;
+        nsMeshes.push_back(primitives::makeCube(0.2f));
+        EntityCreateDesc mDesc{}; mDesc.kind = EntityKind::Mesh; mDesc.meshIndex = 0; mDesc.localSphere = nsMeshes[0].sphere;
+        const EntityId e1 = sNs.createEntity(mDesc); const Guid128 g1 = sNs.guids()[sNs.toDense(e1)];
+        const EntityId e2 = sNs.createEntity(mDesc);
+        NamedSurfaceDef nsDef{}; nsDef.name = "TopCap"; nsDef.cellIndices = {0u};
+        sNs.setNamedSurfaces(e1, {nsDef});
+        CHECK(sNs.deleteEntitiesWithUndo(std::array<EntityId, 2>{e1, e2}, false) && sNs.undo(),
+              "C-20 delete+undo mesh with namedSurfaces_");
+        const EntityId e1New = sNs.findByGuid(g1);
+        CHECK(e1New.isValid() && sNs.namedSurfaces(e1New) && sNs.namedSurfaces(e1New)->size() == 1u,
+              "C-20 namedSurfaces_ preserved across plain mesh delete+undo");
+
+        // C-30: CurvatureTag & QuadPatchTag pending source restore keyed by Guid128
+        SceneStore sCurv;
+        std::vector<CanonicalMesh> cMeshes;
+        sCurv.setCanonicalMeshesRef(&cMeshes);
+        cMeshes.push_back(primitives::makeCube(0.2f));
+        const size_t origCubeTris = cMeshes[0].indices.size() / 3u;
+        EntityCreateDesc cDesc{}; cDesc.name = "CurvCube"; cDesc.kind = EntityKind::Mesh;
+        cDesc.meshIndex = 0; cDesc.localSphere = cMeshes[0].sphere;
+        const EntityId ce = sCurv.createEntity(cDesc);
+        const Guid128 cg = sCurv.guids()[sCurv.toDense(ce)];
+        auto& ct = sCurv.ensureCurvatureTag(ce);
+        ct.retopology = true;
+        ct.hasSourceBackup = true;
+        ct.sourceBackup = cMeshes[0];
+        cMeshes[0] = primitives::makeSphere(0.2f, 12, 8);
+        sCurv.removeCurvatureTag(ce);
+        CHECK(sCurv.deleteEntitiesWithUndo(std::span<const EntityId>(&ce, 1u), true) && sCurv.undo(),
+              "C-30 Delete+Undo bumps entity generation before pending source restore drains");
+        std::vector<u32> rebC;
+        sCurv.evaluateCadGenerators(cMeshes, rebC);
+        const EntityId ceNew = sCurv.findByGuid(cg);
+        CHECK(ceNew.isValid() && cMeshes[sCurv.meshIndices()[sCurv.toDense(ceNew)]].indices.size() / 3u == origCubeTris,
+              "C-30 removed CurvatureTag restores sourceBackup across generation bump");
+
+        // C-17 & C-40: FileInstance localizeFileInstance 1-Undo + rollback + dirty rev + reload prune
+        const auto fiDir = std::filesystem::temp_directory_path() / ("frame_c17_" + sCurv.allocateFreshGuid().toHex());
+        std::filesystem::create_directories(fiDir);
+        struct DirRm {
+            std::filesystem::path p;
+            ~DirRm() { std::error_code ec; std::filesystem::remove_all(p, ec); }
+        } dirGuard{fiDir};
+
+        const auto writePart = [&](const std::filesystem::path& p, f64 hue, const char* nestedExt) {
+            SceneStore ps; std::vector<CanonicalMesh> pm; ps.ensureDefaultMaterial();
+            MaterialRecord mr{}; mr.name = "PartMat"; mr.h = hue; mr.s = 80.0; mr.l = 50.0;
+            const u32 mid = ps.addMaterial(mr);
+            pm.push_back(primitives::makeCube(0.2f));
+            EntityCreateDesc pd{}; pd.name = "PartCube"; pd.kind = EntityKind::Mesh; pd.meshIndex = 0; pd.materialId = mid;
+            pd.localSphere = pm[0].sphere;
+            ps.createEntity(pd);
+            if (nestedExt) {
+                EntityCreateDesc nd{}; nd.name = "BadNested"; nd.kind = EntityKind::Instance;
+                nd.instanceParams.externalFile = nestedExt;
+                ps.createEntity(nd);
+            }
+            std::vector<u8> bytes;
+            hash::exportSceneToHash(ps, pm, bytes);
+            std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+            ofs.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        };
+        const auto goodPart = fiDir / "good_part.hash";
+        const auto badPart  = fiDir / "bad_part.hash";
+        writePart(goodPart, 15.0, nullptr);
+        writePart(badPart, 120.0, "missing_nested.hash");
+
+        SceneStore fSc; std::vector<CanonicalMesh> fMeshes;
+        fSc.setCanonicalMeshesRef(&fMeshes);
+        fSc.ensureDefaultMaterial();
+        EntityCreateDesc fiD{}; fiD.name = "FI"; fiD.kind = EntityKind::Instance; fiD.instanceParams.externalFile = "good_part.hash";
+        const EntityId fiId = fSc.createEntity(fiD);
+        fSc.commitHistory(HistoryEntry{"Create FI", {HistoryEntityCreateOp{fSc.snapshotEntity(fiId)}}});
+        EntityCreateDesc chD{}; chD.name = "Child"; chD.kind = EntityKind::Group; chD.parent = fiId;
+        const EntityId chId = fSc.createEntity(chD);
+        fSc.commitHistory(HistoryEntry{"Create Child", {HistoryEntityCreateOp{fSc.snapshotEntity(chId)}}});
+        fSc.evaluateHierarchy(jobs);
+
+        io::FileInstanceManager mgr;
+        // C-40: reload churn prunes orphaned runtimeExternal materials
+        std::vector<u32> chg;
+        for (int iter = 0; iter < 4; ++iter) {
+            writePart(goodPart, 15.0 + iter * 40.0, nullptr);
+            mgr.syncExternalInstances(fSc, fMeshes, jobs, fiDir, true, chg);
+        }
+        CHECK(fSc.materials().size() <= 2u, "C-40 repeated FileInstance reloads prune orphaned runtimeExternal materials");
+        // C-40: isLocalDirty tracks animation & authorData
+        const auto rootFile = fiDir / "root.hash";
+        writePart(rootFile, 0.0, nullptr);
+        mgr.noteRootDocumentEvent(rootFile, "opened", fSc);
+        CHECK(!mgr.isLocalDirty(fSc), "C-40 clean right after noteRootDocumentEvent");
+        fSc.animation().setKey(fSc.guids()[fSc.toDense(chId)], AnimChannelKind::PosX, 0.0, 1.0);
+        CHECK(mgr.isLocalDirty(fSc), "C-40 animation edit marks isLocalDirty");
+        mgr.refreshLocalSavedRev(fSc);
+        AuthorRecord ar{}; ar.id = "k1"; ar.payload = "v";
+        fSc.authorData().replace(fSc.guids()[fSc.toDense(chId)], ar, 0);
+        CHECK(mgr.isLocalDirty(fSc), "C-40 authorData edit marks isLocalDirty");
+
+        // C-17: localizeFileInstance is strictly 1 Undo with zero material leak and no Undo-2 deadlock
+        const u32 undoBefore = fSc.undoDepth();
+        const size_t matsBefore = fSc.materials().size();
+        std::vector<EntityId> locCreated;
+        std::string locErr;
+        CHECK(mgr.localizeFileInstance(fSc, fMeshes, jobs, fiDir, fiId, true, locCreated, &locErr),
+              "C-17 localizeFileInstance succeeds");
+        CHECK(fSc.undoDepth() == undoBefore + 1u, "C-17 localizeFileInstance commits strictly 1 Undo");
+        CHECK(fSc.undo() && fSc.undoDepth() == undoBefore && fSc.materials().size() == matsBefore,
+              "C-17 single Undo reverts localized entities and imported materials");
+        CHECK(fSc.undo() && fSc.undoDepth() == undoBefore - 1u,
+              "C-17 prior Undo after localize Undo succeeds without deadlock");
+
+        // C-17: failed recursive localization rolls back materials & meshes atomically
+        SceneStore bSc; std::vector<CanonicalMesh> bMeshes;
+        bSc.setCanonicalMeshesRef(&bMeshes);
+        bSc.ensureDefaultMaterial();
+        EntityCreateDesc bD{}; bD.name = "BadFI"; bD.kind = EntityKind::Instance; bD.instanceParams.externalFile = "bad_part.hash";
+        const EntityId bId = bSc.createEntity(bD);
+        std::vector<EntityId> badCreated;
+        CHECK(!mgr.localizeFileInstance(bSc, bMeshes, jobs, fiDir, bId, true, badCreated, &locErr),
+              "C-17 missing nested FileInstance fails localization");
+        CHECK(bSc.count() == 1u && bSc.materials().size() == 1u && bMeshes.empty(),
+              "C-17 failed localization rolls back entities, materials, and meshes atomically");
+    }
+
     std::printf("  Stage 3.8 Core Completeness verified (Isolate, Materials/HDRI, Helpers/Gizmo, UV Islands, To-Patch, STEP, FileInstance)\n");
 }
 
