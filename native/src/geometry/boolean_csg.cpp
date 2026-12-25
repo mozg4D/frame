@@ -651,15 +651,18 @@ bool inTriRaw(const PreparedMesh& M, u32 tri, f64 px, f64 py, f64 pz) {
     const f64 v0x = pos[ib] - ax, v0y = pos[ib + 1] - ay, v0z = pos[ib + 2] - az;
     const f64 v1x = pos[ic] - ax, v1y = pos[ic + 1] - ay, v1z = pos[ic + 2] - az;
     const f64 v2x = px - ax, v2y = py - ay, v2z = pz - az;
+    const f64 nx = v0y * v1z - v0z * v1y;
+    const f64 ny = v0z * v1x - v0x * v1z;
+    const f64 nz = v0x * v1y - v0y * v1x;
+    const f64 n2 = nx * nx + ny * ny + nz * nz;
     const f64 d00 = v0x * v0x + v0y * v0y + v0z * v0z;
-    const f64 d01 = v0x * v1x + v0y * v1y + v0z * v1z;
     const f64 d11 = v1x * v1x + v1y * v1y + v1z * v1z;
-    const f64 d20 = v2x * v0x + v2y * v0y + v2z * v0z;
-    const f64 d21 = v2x * v1x + v2y * v1y + v2z * v1z;
-    const f64 den = d00 * d11 - d01 * d01;
-    if (std::abs(den) < 1e-30) return false;
-    const f64 v = (d11 * d20 - d01 * d21) / den;
-    const f64 w = (d00 * d21 - d01 * d20) / den;
+    if (d00 <= 0.0 || d11 <= 0.0 || n2 <= d00 * d11 * 1e-28) return false;
+    const f64 c0x = v0y * v2z - v0z * v2y, c0y = v0z * v2x - v0x * v2z, c0z = v0x * v2y - v0y * v2x;
+    const f64 c1x = v2y * v1z - v2z * v1y, c1y = v2z * v1x - v2x * v1z, c1z = v2x * v1y - v2y * v1x;
+    const f64 invN2 = 1.0 / n2;
+    const f64 w = (c0x * nx + c0y * ny + c0z * nz) * invN2;
+    const f64 v = (c1x * nx + c1y * ny + c1z * nz) * invN2;
     const f64 u = 1.0 - v - w;
     constexpr f64 eps = 1e-8;
     return u >= -eps && v >= -eps && w >= -eps && u <= 1.0 + eps && v <= 1.0 + eps && w <= 1.0 + eps;
@@ -676,15 +679,18 @@ u64 featurePacked(const PreparedMesh& M, u32 tri, f64 px, f64 py, f64 pz) {
     const f64 v0x = pos[ib] - ax, v0y = pos[ib + 1] - ay, v0z = pos[ib + 2] - az;
     const f64 v1x = pos[ic] - ax, v1y = pos[ic + 1] - ay, v1z = pos[ic + 2] - az;
     const f64 v2x = px - ax, v2y = py - ay, v2z = pz - az;
+    const f64 nx = v0y * v1z - v0z * v1y;
+    const f64 ny = v0z * v1x - v0x * v1z;
+    const f64 nz = v0x * v1y - v0y * v1x;
+    const f64 n2 = nx * nx + ny * ny + nz * nz;
     const f64 d00 = v0x * v0x + v0y * v0y + v0z * v0z;
-    const f64 d01 = v0x * v1x + v0y * v1y + v0z * v1z;
     const f64 d11 = v1x * v1x + v1y * v1y + v1z * v1z;
-    const f64 d20 = v2x * v0x + v2y * v0y + v2z * v0z;
-    const f64 d21 = v2x * v1x + v2y * v1y + v2z * v1z;
-    const f64 den = d00 * d11 - d01 * d01;
-    if (std::abs(den) < 1e-30) return (static_cast<u64>(tri) << 2) | 2u;
-    const f64 v = (d11 * d20 - d01 * d21) / den;
-    const f64 w = (d00 * d21 - d01 * d20) / den;
+    if (d00 <= 0.0 || d11 <= 0.0 || n2 <= d00 * d11 * 1e-28) return (static_cast<u64>(tri) << 2) | 2u;
+    const f64 c0x = v0y * v2z - v0z * v2y, c0y = v0z * v2x - v0x * v2z, c0z = v0x * v2y - v0y * v2x;
+    const f64 c1x = v2y * v1z - v2z * v1y, c1y = v2z * v1x - v2x * v1z, c1z = v2x * v1y - v2y * v1x;
+    const f64 invN2 = 1.0 / n2;
+    const f64 w = (c0x * nx + c0y * ny + c0z * nz) * invN2;
+    const f64 v = (c1x * nx + c1y * ny + c1z * nz) * invN2;
     const f64 u = 1.0 - v - w;
     constexpr f64 eps = 3e-8;
     const bool z0 = std::abs(u) < eps;
@@ -749,9 +755,9 @@ bool triSegmentFast(const PreparedMesh& A, u32 ia, const PreparedMesh& B, u32 ib
     if (std::sqrt(cx * cx + cy * cy + cz * cz) / (nla * nlb) < 1e-10) return false;
 
     int n = 0;
-    auto addCand = [&](f64 px, f64 py, f64 pz) {
-        const u64 ka = featurePacked(A, ia, px, py, pz);
-        const u64 kb = featurePacked(B, ib, px, py, pz);
+    auto addCand = [&](f64 px, f64 py, f64 pz, bool knownIsA, u64 knownFeat) {
+        const u64 ka = knownIsA ? knownFeat : featurePacked(A, ia, px, py, pz);
+        const u64 kb = knownIsA ? featurePacked(B, ib, px, py, pz) : knownFeat;
         for (int j = 0; j < n; ++j) {
             if (W.ka[j] == ka && W.kb[j] == kb) return;
         }
@@ -763,13 +769,16 @@ bool triSegmentFast(const PreparedMesh& A, u32 ia, const PreparedMesh& B, u32 ib
     };
     auto edgePlane = [&](f64 px, f64 py, f64 pz, f64 qx, f64 qy, f64 qz,
                          f64 rx, f64 ry, f64 rz, f64 nx, f64 ny, f64 nz,
-                         const PreparedMesh& other, u32 ot) {
+                         const PreparedMesh& other, u32 ot,
+                         bool srcIsA, u32 srcV0, u32 srcV1, u32 srcEdgeId) {
         const f64 dx = px - rx, dy = py - ry, dz = pz - rz;
         const f64 ex = qx - rx, ey = qy - ry, ez = qz - rz;
         const f64 dp = nx * dx + ny * dy + nz * dz;
         const f64 dq = nx * ex + ny * ey + nz * ez;
         const f64 eps = 1e-10 * std::sqrt(nx * nx + ny * ny + nz * nz);
-        if (std::abs(dp) < eps && inTriRaw(other, ot, px, py, pz)) addCand(px, py, pz);
+        if (std::abs(dp) < eps && inTriRaw(other, ot, px, py, pz)) {
+            addCand(px, py, pz, srcIsA, static_cast<u64>(srcV0) << 2);
+        }
         if (dp * dq < 0.0 || std::abs(dp) < eps || std::abs(dq) < eps) {
             const f64 den = dp - dq;
             if (std::abs(den) > eps * 1e-3) {
@@ -778,18 +787,23 @@ bool triSegmentFast(const PreparedMesh& A, u32 ia, const PreparedMesh& B, u32 ib
                     const f64 xx = px + (qx - px) * t;
                     const f64 yy = py + (qy - py) * t;
                     const f64 zz = pz + (qz - pz) * t;
-                    if (inTriRaw(other, ot, xx, yy, zz)) addCand(xx, yy, zz);
+                    if (inTriRaw(other, ot, xx, yy, zz)) {
+                        u64 feat = (static_cast<u64>(srcEdgeId) << 2) | 1u;
+                        if (t <= 3e-8) feat = static_cast<u64>(srcV0) << 2;
+                        else if (t >= 1.0 - 3e-8) feat = static_cast<u64>(srcV1) << 2;
+                        addCand(xx, yy, zz, srcIsA, feat);
+                    }
                 }
             }
         }
     };
 
-    edgePlane(a0x, a0y, a0z, a1x, a1y, a1z, b0x, b0y, b0z, nbX, nbY, nbZ, B, ib);
-    edgePlane(a1x, a1y, a1z, a2x, a2y, a2z, b0x, b0y, b0z, nbX, nbY, nbZ, B, ib);
-    edgePlane(a2x, a2y, a2z, a0x, a0y, a0z, b0x, b0y, b0z, nbX, nbY, nbZ, B, ib);
-    edgePlane(b0x, b0y, b0z, b1x, b1y, b1z, a0x, a0y, a0z, naX, naY, naZ, A, ia);
-    edgePlane(b1x, b1y, b1z, b2x, b2y, b2z, a0x, a0y, a0z, naX, naY, naZ, A, ia);
-    edgePlane(b2x, b2y, b2z, b0x, b0y, b0z, a0x, a0y, a0z, naX, naY, naZ, A, ia);
+    edgePlane(a0x, a0y, a0z, a1x, a1y, a1z, b0x, b0y, b0z, nbX, nbY, nbZ, B, ib, true, av[oa], av[oa + 1], A.triE[oa]);
+    edgePlane(a1x, a1y, a1z, a2x, a2y, a2z, b0x, b0y, b0z, nbX, nbY, nbZ, B, ib, true, av[oa + 1], av[oa + 2], A.triE[oa + 1]);
+    edgePlane(a2x, a2y, a2z, a0x, a0y, a0z, b0x, b0y, b0z, nbX, nbY, nbZ, B, ib, true, av[oa + 2], av[oa], A.triE[oa + 2]);
+    edgePlane(b0x, b0y, b0z, b1x, b1y, b1z, a0x, a0y, a0z, naX, naY, naZ, A, ia, false, bv[ob], bv[ob + 1], B.triE[ob]);
+    edgePlane(b1x, b1y, b1z, b2x, b2y, b2z, a0x, a0y, a0z, naX, naY, naZ, A, ia, false, bv[ob + 1], bv[ob + 2], B.triE[ob + 1]);
+    edgePlane(b2x, b2y, b2z, b0x, b0y, b0z, a0x, a0y, a0z, naX, naY, naZ, A, ia, false, bv[ob + 2], bv[ob], B.triE[ob + 2]);
     if (n < 2) return false;
 
     f64 best = -1.0;
@@ -3126,22 +3140,35 @@ struct FeatureMap {
     }
 };
 
-bool pointOnSeg3(const std::vector<f64>& pool, u32 p, u32 a, u32 b, f64& outT) {
-    const size_t ao = static_cast<size_t>(a) * 3;
-    const size_t bo = static_cast<size_t>(b) * 3;
-    const size_t po = static_cast<size_t>(p) * 3;
-    const f64 px = pool[po], py = pool[po + 1], pz = pool[po + 2];
-    const f64 dx = pool[bo] - pool[ao], dy = pool[bo + 1] - pool[ao + 1], dz = pool[bo + 2] - pool[ao + 2];
-    const f64 L = dx * dx + dy * dy + dz * dz;
-    if (L < 1e-30) return false;
-    const f64 t = ((px - pool[ao]) * dx + (py - pool[ao + 1]) * dy + (pz - pool[ao + 2]) * dz) / L;
-    const f64 qx = pool[ao] + dx * t, qy = pool[ao + 1] + dy * t, qz = pool[ao + 2] + dz * t;
-    if (t >= -1e-9 && t <= 1.0 + 1e-9 &&
-        std::hypot(px - qx, py - qy, pz - qz) <= std::max(2e-8, std::sqrt(L) * 1e-6)) {
-        outT = std::max(0.0, std::min(1.0, t));
-        return true;
+struct EdgeFaces {
+    std::vector<u32> off;
+    std::vector<u32> faces;
+};
+
+EdgeFaces buildEdgeFaces(const PreparedMesh& M) {
+    EdgeFaces out{};
+    out.off.assign(static_cast<size_t>(M.edgeCount) + 1u, 0u);
+    for (u32 t = 0; t < M.triCount(); ++t) {
+        const size_t o = static_cast<size_t>(t) * 3u;
+        for (int e = 0; e < 3; ++e) {
+            const u32 eid = M.triE[o + e];
+            if (eid < M.edgeCount) ++out.off[static_cast<size_t>(eid) + 1u];
+        }
     }
-    return false;
+    for (u32 eid = 0; eid < M.edgeCount; ++eid) {
+        out.off[static_cast<size_t>(eid) + 1u] += out.off[eid];
+    }
+    std::vector<u32> cur(out.off.begin(), out.off.begin() + M.edgeCount);
+    out.faces.resize(out.off[M.edgeCount]);
+    for (u32 t = 0; t < M.triCount(); ++t) {
+        const size_t o = static_cast<size_t>(t) * 3u;
+        const u32 f = M.triFace[t];
+        for (int e = 0; e < 3; ++e) {
+            const u32 eid = M.triE[o + e];
+            if (eid < M.edgeCount) out.faces[cur[eid]++] = f;
+        }
+    }
+    return out;
 }
 
 bool refineEdgeFace(const PreparedMesh& edgeM, const std::vector<u32>& ev, u32 eid,
@@ -3260,26 +3287,87 @@ struct SplitStats {
 
 bool splitFace(const PreparedMesh& M, u8 operand, u32 fi,
                const std::vector<std::pair<u32, u32>>& cuts,
-               const std::vector<f64>& pool, u32 sourceOffset,
+               const std::unordered_map<u32, std::vector<u32>>& edgeSplits,
+               const std::vector<f64>& pool, DSU& dsu, u32 sourceOffset,
                SplitStats& stats, std::vector<SplitPiece>& pieces) {
     const size_t o = static_cast<size_t>(fi) * 3;
-    if (cuts.empty()) {
-        pieces.push_back({{sourceOffset + M.triV[o], sourceOffset + M.triV[o + 1], sourceOffset + M.triV[o + 2]}, fi, operand});
-        return true;
-    }
     const u32 f[3] = {M.triV[o], M.triV[o + 1], M.triV[o + 2]};
+    const u32 cornerRoot[3] = {
+        dsu.find(sourceOffset + f[0]),
+        dsu.find(sourceOffset + f[1]),
+        dsu.find(sourceOffset + f[2]),
+    };
+
     std::vector<u32> handles;
-    handles.reserve(3 + cuts.size() * 2);
+    std::vector<u8> inCut;
+    std::vector<int> onEdge;
+    std::vector<f64> edgeT;
+    handles.reserve(3 + cuts.size() * 2 + 4);
+    inCut.reserve(3 + cuts.size() * 2 + 4);
+    onEdge.reserve(3 + cuts.size() * 2 + 4);
+    edgeT.reserve(3 + cuts.size() * 2 + 4);
+
+    for (int i = 0; i < 3; ++i) {
+        handles.push_back(sourceOffset + f[i]);
+        inCut.push_back(0u);
+        onEdge.push_back(-1);
+        edgeT.push_back(0.0);
+    }
+
     auto addh = [&](u32 h) -> u32 {
-        for (size_t i = 0; i < handles.size(); ++i) if (handles[i] == h) return static_cast<u32>(i);
+        const u32 hr = dsu.find(h);
+        for (u32 k = 0; k < 3u; ++k) {
+            if (hr == cornerRoot[k]) return k;
+        }
+        for (size_t i = 3; i < handles.size(); ++i) {
+            if (handles[i] == hr) return static_cast<u32>(i);
+        }
         const u32 idx = static_cast<u32>(handles.size());
-        handles.push_back(h);
+        handles.push_back(hr);
+        inCut.push_back(0u);
+        onEdge.push_back(-1);
+        edgeT.push_back(0.0);
         return idx;
     };
-    for (int i = 0; i < 3; ++i) addh(sourceOffset + f[i]);
+
     for (const auto& s : cuts) {
-        addh(s.first);
-        addh(s.second);
+        const u32 a = addh(s.first);
+        const u32 b = addh(s.second);
+        if (a != b) {
+            inCut[a] = 1u;
+            inCut[b] = 1u;
+        }
+    }
+
+    for (int e = 0; e < 3; ++e) {
+        const u32 eid = M.triE[o + e];
+        auto it = edgeSplits.find(eid);
+        if (it == edgeSplits.end() || it->second.empty()) continue;
+        const size_t ao = static_cast<size_t>(cornerRoot[e]) * 3u;
+        const size_t bo = static_cast<size_t>(cornerRoot[(e + 1) % 3]) * 3u;
+        const f64 dx = pool[bo] - pool[ao];
+        const f64 dy = pool[bo + 1u] - pool[ao + 1u];
+        const f64 dz = pool[bo + 2u] - pool[ao + 2u];
+        const f64 lenSq = dx * dx + dy * dy + dz * dz;
+        if (lenSq <= 1e-30) continue;
+        for (u32 hRaw : it->second) {
+            const u32 li = addh(hRaw);
+            if (li < 3u) continue;
+            const size_t ho = static_cast<size_t>(handles[li]) * 3u;
+            f64 t = ((pool[ho] - pool[ao]) * dx +
+                     (pool[ho + 1u] - pool[ao + 1u]) * dy +
+                     (pool[ho + 2u] - pool[ao + 2u]) * dz) / lenSq;
+            t = std::clamp(t, 1e-10, 1.0 - 1e-10);
+            if (onEdge[li] < 0) {
+                onEdge[li] = e;
+                edgeT[li] = t;
+            }
+        }
+    }
+
+    if (handles.size() == 3u && cuts.empty()) {
+        pieces.push_back({{sourceOffset + f[0], sourceOffset + f[1], sourceOffset + f[2]}, fi, operand});
+        return true;
     }
 
     const FaceFrame3D F = makeFaceFrame(M, fi);
@@ -3296,65 +3384,48 @@ bool splitFace(const PreparedMesh& M, u8 operand, u32 fi,
         pt.y /= localScale;
     }
 
-    // Condition local triangulation coordinates if a shared seam handle lies a few ULPs outside a face.
+    // Place explicit edge-split handles exactly on their parent edge; never snap interior handles onto edges.
     for (size_t i = 3; i < lp.size(); ++i) {
-        f64 best = 1e-12;
-        bool snapped = false;
-        Pt2 point{};
-        for (int e = 0; e < 3; ++e) {
+        if (onEdge[i] >= 0) {
+            const int e = onEdge[i];
             const Pt2 a = lp[e], b = lp[(e + 1) % 3];
-            const f64 dx = b.x - a.x, dy = b.y - a.y;
-            const f64 t = ((lp[i].x - a.x) * dx + (lp[i].y - a.y) * dy) / (dx * dx + dy * dy);
-            if (t < 0.0 || t > 1.0) continue;
-            const f64 x = a.x + t * dx, y = a.y + t * dy;
-            const f64 d = (lp[i].x - x) * (lp[i].x - x) + (lp[i].y - y) * (lp[i].y - y);
-            if (d < best) {
-                best = d;
-                point = {x, y};
-                snapped = true;
+            lp[i] = {a.x + edgeT[i] * (b.x - a.x), a.y + edgeT[i] * (b.y - a.y)};
+        } else {
+            for (int e = 0; e < 3; ++e) {
+                const Pt2 a = lp[e], b = lp[(e + 1) % 3];
+                const f64 dx = b.x - a.x, dy = b.y - a.y;
+                const f64 elen = std::hypot(dx, dy);
+                if (elen <= 1e-30) continue;
+                const f64 signedDist = (dx * (lp[i].y - a.y) - dy * (lp[i].x - a.x)) / elen;
+                if (signedDist < 1e-12 && signedDist > -1e-6) {
+                    const f64 shift = 1e-11 - signedDist;
+                    lp[i].x += (-dy / elen) * shift;
+                    lp[i].y += (dx / elen) * shift;
+                }
             }
         }
-        if (snapped) lp[i] = point;
     }
 
-    if (cuts.size() >= 1 && cuts.size() <= 4 && handles.size() <= 11) {
+    bool allHandlesInCut = true;
+    for (size_t i = 3; i < handles.size(); ++i) {
+        if (!inCut[i]) { allHandlesInCut = false; break; }
+    }
+    if (!cuts.empty() && cuts.size() <= 4 && handles.size() <= 11 && allHandlesInCut) {
         SplitPrepInput input{};
         input.n = static_cast<int>(handles.size());
         input.K = static_cast<int>(cuts.size());
         for (size_t i = 0; i < handles.size(); ++i) {
-            input.node[i] = {lp[i].x, lp[i].y, i < 3, i < 3 ? static_cast<f64>(i) : 0.0};
+            const bool isCorner = i < 3u;
+            const bool isBoundary = isCorner || (onEdge[i] >= 0);
+            const f64 s = isCorner ? static_cast<f64>(i) : (onEdge[i] >= 0 ? (static_cast<f64>(onEdge[i]) + edgeT[i]) : 0.0);
+            input.node[i] = {lp[i].x, lp[i].y, isBoundary, s};
         }
         bool prep = true;
-        for (size_t i = 3; i < handles.size(); ++i) {
-            bool bd = false;
-            f64 bestS = 0.0;
-            for (int e = 0; e < 3; ++e) {
-                f64 t = 0.0;
-                if (pointOnSeg3(pool, handles[i], sourceOffset + f[e], sourceOffset + f[(e + 1) % 3], t)) {
-                    if (t < 1e-10 || t > 1.0 - 1e-10) {
-                        prep = false;
-                        break;
-                    }
-                    bd = true;
-                    bestS = static_cast<f64>(e) + t;
-                    break;
-                }
-            }
-            input.node[i].boundary = bd;
-            input.node[i].s = bestS;
-            if (!prep) break;
-        }
-        for (size_t k = 0; k < cuts.size() && prep; ++k) {
-            int a = -1, b = -1;
-            for (size_t i = 0; i < handles.size(); ++i) {
-                if (handles[i] == cuts[k].first) a = static_cast<int>(i);
-                if (handles[i] == cuts[k].second) b = static_cast<int>(i);
-            }
-            if (a < 0 || b < 0) {
-                prep = false;
-                break;
-            }
-            input.seg[k] = {a, b};
+        for (size_t k = 0; k < cuts.size(); ++k) {
+            const u32 a = addh(cuts[k].first);
+            const u32 b = addh(cuts[k].second);
+            if (a == b) { prep = false; break; }
+            input.seg[k] = {static_cast<int>(a), static_cast<int>(b)};
         }
         if (prep) {
             std::vector<std::array<int, 3>> fastTris;
@@ -3372,19 +3443,12 @@ bool splitFace(const PreparedMesh& M, u8 operand, u32 fi,
     std::vector<u32> outer;
     outer.reserve(handles.size());
     for (int e = 0; e < 3; ++e) {
-        const u32 ha = sourceOffset + f[e];
-        const u32 hb = sourceOffset + f[(e + 1) % 3];
-        const u32 ia = addh(ha);
         std::vector<std::pair<f64, u32>> mid;
-        for (u32 li = 0; li < handles.size(); ++li) {
-            if (handles[li] == ha || handles[li] == hb) continue;
-            f64 t = 0.0;
-            if (pointOnSeg3(pool, handles[li], ha, hb, t) && t > 1e-8 && t < 1.0 - 1e-8) {
-                mid.push_back({t, li});
-            }
+        for (u32 li = 3u; li < static_cast<u32>(handles.size()); ++li) {
+            if (onEdge[li] == e) mid.push_back({edgeT[li], li});
         }
         std::stable_sort(mid.begin(), mid.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-        outer.push_back(ia);
+        outer.push_back(static_cast<u32>(e));
         for (const auto& q : mid) outer.push_back(q.second);
     }
 
@@ -3467,6 +3531,7 @@ TopoResult canonicalizeAndSplit(const PreparedMesh& A, const PreparedMesh& B,
 
     FeatureMap canon(static_cast<size_t>(epCount) + cpN + 16);
     std::vector<std::vector<std::pair<u32, u32>>> cutsA(A.faceCount), cutsB(B.faceCount);
+    std::unordered_map<u32, std::vector<u32>> edgeSplitsA, edgeSplitsB;
     res.hitA.assign(A.faceCount, 0);
     res.hitB.assign(B.faceCount, 0);
     std::vector<u8> consA(A.faceCount, 0), consB(B.faceCount, 0);
@@ -3556,6 +3621,12 @@ TopoResult canonicalizeAndSplit(const PreparedMesh& A, const PreparedMesh& B,
                 cpH[i] = getBy(v.featurePair.featureA.kind, v.featurePair.featureA.id,
                                v.featurePair.featureB.kind, v.featurePair.featureB.id,
                                v.featurePair.approxPosition);
+                if (v.featurePair.featureA.kind == 1 && v.featurePair.featureA.id < A.edgeCount) {
+                    edgeSplitsA[v.featurePair.featureA.id].push_back(cpH[i]);
+                }
+                if (v.featurePair.featureB.kind == 1 && v.featurePair.featureB.id < B.edgeCount) {
+                    edgeSplitsB[v.featurePair.featureB.id].push_back(cpH[i]);
+                }
             } else if (v.kind == 3) {
                 const u32 h = res.dsu.add();
                 res.pool.push_back(v.approxPosition[0]);
@@ -3592,10 +3663,21 @@ TopoResult canonicalizeAndSplit(const PreparedMesh& A, const PreparedMesh& B,
         const u32 fa = A.triFace[hits.triA[i]];
         const u32 fb = B.triFace[hits.triB[i]];
         if (consA[fa] && consB[fb]) continue;
-        const u32 a = getHit(i * 2), b = getHit(i * 2 + 1);
+        const u32 e0 = i * 2u, e1 = i * 2u + 1u;
+        const u32 a = getHit(e0), b = getHit(e1);
         if (a != b) {
-            if (!consA[fa]) { res.hitA[fa] = 1; cutsA[fa].push_back({a, b}); }
-            if (!consB[fb]) { res.hitB[fb] = 1; cutsB[fb].push_back({a, b}); }
+            if (!consA[fa]) {
+                res.hitA[fa] = 1;
+                cutsA[fa].push_back({a, b});
+                if (hits.kindA[e0] == 1 && hits.idA[e0] < A.edgeCount) edgeSplitsA[hits.idA[e0]].push_back(a);
+                if (hits.kindA[e1] == 1 && hits.idA[e1] < A.edgeCount) edgeSplitsA[hits.idA[e1]].push_back(b);
+            }
+            if (!consB[fb]) {
+                res.hitB[fb] = 1;
+                cutsB[fb].push_back({a, b});
+                if (hits.kindB[e0] == 1 && hits.idB[e0] < B.edgeCount) edgeSplitsB[hits.idB[e0]].push_back(a);
+                if (hits.kindB[e1] == 1 && hits.idB[e1] < B.edgeCount) edgeSplitsB[hits.idB[e1]].push_back(b);
+            }
         }
     }
 
@@ -3626,7 +3708,7 @@ TopoResult canonicalizeAndSplit(const PreparedMesh& A, const PreparedMesh& B,
 
     // Node crossing seam constraints once and propagate each split to both source faces.
     std::unordered_map<u64, std::vector<std::pair<f64, u32>>> sharedCuts;
-    const f64 atomTol = std::max(2e-8, seamTolerance);
+    const f64 atomTol = std::max(1e-12, seamTolerance);
     u32 crossingCount = 0;
 
     auto findOrAddSeamPoint = [&](f64 px, f64 py, f64 pz) -> u32 {
@@ -3786,40 +3868,114 @@ TopoResult canonicalizeAndSplit(const PreparedMesh& A, const PreparedMesh& B,
     atom(cutsB);
 
     if (cp && !cp->edgeSplits.empty()) {
-        auto edgeFaces = [](const PreparedMesh& M) {
-            std::vector<i32> a(M.edgeCount, -1), b(M.edgeCount, -1);
-            for (u32 t = 0; t < M.triCount(); ++t) {
-                const size_t o = static_cast<size_t>(t) * 3;
-                const i32 f = static_cast<i32>(M.triFace[t]);
-                for (int e = 0; e < 3; ++e) {
-                    const u32 id = M.triE[o + e];
-                    if (a[id] == -1) a[id] = f;
-                    else if (a[id] != f && b[id] == -1) b[id] = f;
-                }
-            }
-            return std::pair{std::move(a), std::move(b)};
-        };
-        const auto [a0, a1] = edgeFaces(A);
-        const auto [b0, b1] = edgeFaces(B);
         for (const auto& s : cp->edgeSplits) {
             if (s.vertex >= cpN) { res.stats.ambiguous = true; continue; }
             const PreparedMesh& M = s.operand ? B : A;
-            auto& cons = s.operand ? consB : consA;
-            auto& hit = s.operand ? res.hitB : res.hitA;
-            auto& cuts = s.operand ? cutsB : cutsA;
-            const auto& E0 = s.operand ? b0 : a0;
-            const auto& E1 = s.operand ? b1 : a1;
+            auto& edgeSplits = s.operand ? edgeSplitsB : edgeSplitsA;
             if (s.sourceEdge >= M.edgeCount) { res.stats.ambiguous = true; continue; }
-            const u32 h = res.dsu.find(cpH[s.vertex]);
-            const i32 incident[2] = {E0[s.sourceEdge], E1[s.sourceEdge]};
-            for (i32 f : incident) {
-                if (f >= 0 && !cons[static_cast<size_t>(f)]) {
-                    hit[static_cast<size_t>(f)] = 1;
-                    cuts[static_cast<size_t>(f)].push_back({h, h});
+            edgeSplits[s.sourceEdge].push_back(res.dsu.find(cpH[s.vertex]));
+        }
+    }
+
+    auto collectProximityEdgeSplits = [&](const PreparedMesh& M, u32 off,
+                                          const std::vector<u8>& cons,
+                                          const std::vector<std::vector<std::pair<u32, u32>>>& cuts,
+                                          std::unordered_map<u32, std::vector<u32>>& edgeSplits) {
+        for (u32 f = 0; f < M.faceCount; ++f) {
+            if (cons[f] || cuts[f].empty()) continue;
+            const size_t o = static_cast<size_t>(f) * 3u;
+            const u32 corners[3] = {
+                res.dsu.find(off + M.triV[o]),
+                res.dsu.find(off + M.triV[o + 1u]),
+                res.dsu.find(off + M.triV[o + 2u]),
+            };
+            for (int le = 0; le < 3; ++le) {
+                const u32 eid = M.triE[o + le];
+                if (eid >= M.edgeCount) continue;
+                const u32 va = corners[le];
+                const u32 vb = corners[(le + 1) % 3];
+                const size_t ao = static_cast<size_t>(va) * 3u;
+                const size_t bo = static_cast<size_t>(vb) * 3u;
+                const f64 dx = res.pool[bo] - res.pool[ao];
+                const f64 dy = res.pool[bo + 1u] - res.pool[ao + 1u];
+                const f64 dz = res.pool[bo + 2u] - res.pool[ao + 2u];
+                const f64 L = dx * dx + dy * dy + dz * dz;
+                if (L < 1e-30) continue;
+                const f64 tol = std::min(seamTolerance, std::sqrt(L) * 1e-7);
+                for (const auto& s : cuts[f]) {
+                    const u32 hs[2] = {res.dsu.find(s.first), res.dsu.find(s.second)};
+                    for (u32 h : hs) {
+                        if (h == va || h == vb) continue;
+                        const size_t ho = static_cast<size_t>(h) * 3u;
+                        const f64 t = ((res.pool[ho] - res.pool[ao]) * dx +
+                                       (res.pool[ho + 1u] - res.pool[ao + 1u]) * dy +
+                                       (res.pool[ho + 2u] - res.pool[ao + 2u]) * dz) / L;
+                        if (t > 1e-9 && t < 1.0 - 1e-9) {
+                            const f64 qx = res.pool[ao] + dx * t;
+                            const f64 qy = res.pool[ao + 1u] + dy * t;
+                            const f64 qz = res.pool[ao + 2u] + dz * t;
+                            if (std::hypot(res.pool[ho] - qx, res.pool[ho + 1u] - qy, res.pool[ho + 2u] - qz) <= tol) {
+                                edgeSplits[eid].push_back(h);
+                            }
+                        }
+                    }
                 }
             }
         }
-    }
+    };
+    collectProximityEdgeSplits(A, 0u, consA, cutsA, edgeSplitsA);
+    collectProximityEdgeSplits(B, offB, consB, cutsB, edgeSplitsB);
+
+    auto finalizeEdgeSplits = [&](const PreparedMesh& M, u32 off,
+                                  const std::vector<u32>& ev,
+                                  const std::vector<u8>& cons,
+                                  std::vector<u8>& hit,
+                                  std::unordered_map<u32, std::vector<u32>>& edgeSplits) {
+        if (edgeSplits.empty()) return;
+        const EdgeFaces ef = buildEdgeFaces(M);
+        for (auto it = edgeSplits.begin(); it != edgeSplits.end(); ) {
+            const u32 eid = it->first;
+            const size_t ek = static_cast<size_t>(eid) * 2u;
+            if (eid >= M.edgeCount || ek + 1u >= ev.size() || ev[ek] == kU32Max || ev[ek + 1u] == kU32Max) {
+                it = edgeSplits.erase(it);
+                continue;
+            }
+            const u32 va = res.dsu.find(off + ev[ek]);
+            const u32 vb = res.dsu.find(off + ev[ek + 1u]);
+            const size_t ao = static_cast<size_t>(va) * 3u;
+            const size_t bo = static_cast<size_t>(vb) * 3u;
+            const f64 dx = res.pool[bo] - res.pool[ao];
+            const f64 dy = res.pool[bo + 1u] - res.pool[ao + 1u];
+            const f64 dz = res.pool[bo + 2u] - res.pool[ao + 2u];
+            const f64 L = dx * dx + dy * dy + dz * dz;
+            if (L < 1e-30) { it = edgeSplits.erase(it); continue; }
+            auto& list = it->second;
+            for (u32& h : list) h = res.dsu.find(h);
+            sortUniqueU32(list);
+            std::vector<u32> kept;
+            kept.reserve(list.size());
+            for (u32 h : list) {
+                if (h == va || h == vb) continue;
+                const size_t ho = static_cast<size_t>(h) * 3u;
+                const f64 t = ((res.pool[ho] - res.pool[ao]) * dx +
+                               (res.pool[ho + 1u] - res.pool[ao + 1u]) * dy +
+                               (res.pool[ho + 2u] - res.pool[ao + 2u]) * dz) / L;
+                if (t > 1e-10 && t < 1.0 - 1e-10) kept.push_back(h);
+            }
+            if (kept.empty()) {
+                it = edgeSplits.erase(it);
+                continue;
+            }
+            list = std::move(kept);
+            for (u32 k = ef.off[eid]; k < ef.off[eid + 1u]; ++k) {
+                const u32 f = ef.faces[k];
+                if (f < M.faceCount && !cons[f]) hit[f] = 1;
+            }
+            ++it;
+        }
+    };
+    finalizeEdgeSplits(A, 0u, evA, consA, res.hitA, edgeSplitsA);
+    finalizeEdgeSplits(B, offB, evB, consB, res.hitB, edgeSplitsB);
 
     std::unordered_set<u64> finalSeamSet, nonCoplanarSeamSet;
     auto addSeam = [&](std::unordered_set<u64>& set, u32 a, u32 b) {
@@ -3860,7 +4016,7 @@ TopoResult canonicalizeAndSplit(const PreparedMesh& A, const PreparedMesh& B,
     for (u32 f = 0; f < A.faceCount; ++f) {
         if (res.hitA[f] && !consA[f]) {
             ++res.stats.cutFaces;
-            if (!splitFace(A, 0, f, cutsA[f], res.pool, 0, res.stats, res.piecesA)) {
+            if (!splitFace(A, 0, f, cutsA[f], edgeSplitsA, res.pool, res.dsu, 0, res.stats, res.piecesA)) {
                 res.stats.ambiguous = true;
                 res.stats.splitMs = nowMs() - t1;
                 res.ok = false;
@@ -3871,7 +4027,7 @@ TopoResult canonicalizeAndSplit(const PreparedMesh& A, const PreparedMesh& B,
     for (u32 f = 0; f < B.faceCount; ++f) {
         if (res.hitB[f] && !consB[f]) {
             ++res.stats.cutFaces;
-            if (!splitFace(B, 1, f, cutsB[f], res.pool, offB, res.stats, res.piecesB)) {
+            if (!splitFace(B, 1, f, cutsB[f], edgeSplitsB, res.pool, res.dsu, offB, res.stats, res.piecesB)) {
                 res.stats.ambiguous = true;
                 res.stats.splitMs = nowMs() - t1;
                 res.ok = false;
@@ -4027,7 +4183,7 @@ struct BandLabels {
 BandLabels labelBand(const std::vector<SplitPiece>& pieces, const EdgeSet& seam,
                      const FaceTopo& T, const std::vector<u8>& hit,
                      const ActiveClass& C, const std::vector<f64>& pool,
-                     const PreparedMesh& other, f64 minConf) {
+                     const PreparedMesh& other, f64 minConf, DSU& dsu) {
     BandLabels res{};
     const u32 n = static_cast<u32>(pieces.size());
     if (n == 0) return res;
@@ -4044,7 +4200,7 @@ BandLabels labelBand(const std::vector<SplitPiece>& pieces, const EdgeSet& seam,
     for (u32 i = 0; i < n; ++i) {
         const auto& p = pieces[i];
         for (int e = 0; e < 3; ++e) {
-            u32 a = p.v[e], b = p.v[(e + 1) % 3];
+            u32 a = dsu.find(p.v[e]), b = dsu.find(p.v[(e + 1) % 3]);
             if (a > b) std::swap(a, b);
             u32 s = hash2e(a, b) & mask;
             while (used[s] && !(ea[s] == a && eb[s] == b)) s = (s + 1u) & mask;
@@ -4554,8 +4710,8 @@ EvalRawOutput evaluatePreparedInternal(const PreparedMesh& A, const PreparedMesh
     const f64 t6 = nowMs();
     out.classifyMs = t6 - t5;
 
-    const BandLabels SA = labelBand(topo.piecesA, seam, TA, topo.hitA, CA, topo.pool, B, kMinConf);
-    const BandLabels SB = labelBand(topo.piecesB, seam, TB, topo.hitB, CB, topo.pool, A, kMinConf);
+    const BandLabels SA = labelBand(topo.piecesA, seam, TA, topo.hitA, CA, topo.pool, B, kMinConf, topo.dsu);
+    const BandLabels SB = labelBand(topo.piecesB, seam, TB, topo.hitB, CB, topo.pool, A, kMinConf, topo.dsu);
     const f64 t7 = nowMs();
     out.bandMs = t7 - t6;
 
