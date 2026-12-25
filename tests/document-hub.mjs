@@ -11,7 +11,7 @@ import {once} from 'node:events';
 import {ready} from '../tools/browser.mjs';
 import {H} from './hash-codec-fixture.mjs';
 import {repoRoot,option,decodeNativeEnvelope} from './native-test-harness.mjs';
-import {documentHierarchy,parentAssignment,absolutePosition,objectSelection,groupInspection,groupReplies,groupLifetime,nestedCreation,hierarchyReplay,transientPosition,
+import {documentHierarchy,parentAssignment,absolutePosition,objectSelection,groupInspection,groupReplies,groupLifetime,nestedCreation,targetCreation,hierarchyReplay,transientPosition,
   hierarchyPrecision,historyReplies,positionRedo,emptySelectionScope,parentTransaction} from './document-hierarchy.mjs';
 import {instrumentShell,documentBrowser} from './ungroup-trace-web.mjs';
 import {documentInput,browserInput,numericPositionRedo,multiRowDrop,branchDrop,liveDropNeighbor} from './document-input.mjs';
@@ -216,9 +216,9 @@ try{
     const nestedStart=trace?await counters():null;
     if(trace)groupRows('lifetime',nestedStart.map((n,i)=>n-lifetimeStart[i]),18,14);
     (report.nestedCreation??={})[kind]=await nestedCreation((trace?'Trace ':'Hub ')+kind,call);
-    const atomicStart=trace?await counters():null;
+    const targetStart=trace?await counters():null;
     if(trace){
-      const delta=atomicStart.map((n,i)=>n-nestedStart[i]);
+      const delta=targetStart.map((n,i)=>n-nestedStart[i]);
       groupRows('nested',delta,13,9);
       // Three created rows exchange membership on two Undo/Redo pairs
       // and one private rollback. The position has its own history item.
@@ -226,6 +226,17 @@ try{
       // One browser plan spans four journal records. The desktop also
       // plans each of the four private entries inside the rollback.
       replayOrder('nested',delta,[2,2,kind==='native'?5:1,0]);
+    }
+    (report.targetCreation??={})[kind]=await targetCreation((trace?'Trace ':'Hub ')+kind,call);
+    assert.equal(report.targetCreation[kind],20);
+    const atomicStart=trace?await counters():null;
+    if(trace){
+      const delta=atomicStart.map((n,i)=>n-targetStart[i]);
+      // Thirteen groups and seven Targets, including one private rollback.
+      groupRows('creation',delta,20,0);
+      const payload=delta.slice(40,44);
+      assert.deepEqual(payload,[20,0,0,0]);
+      (report.creationPayload??={})[kind]=payload;
     }
     (report.parentTransaction??={})[kind]=await parentTransaction((trace?'Trace ':'Hub ')+kind,call,call);
     const start=trace?await counters():null;
@@ -279,7 +290,7 @@ try{
       console.log(kind,'group reply trace',observed);
       assert.deepEqual(observed,{edits:13,batch:1,inspections:16,steps:16,unowned:0});
       (report.groupReplyTrace??={})[kind]=observed;
-      groupRows('replies',delta,6,2);
+      groupRows('replies',delta,7,2);
     }
     report.replay[kind]=await hierarchyReplay((trace?'Trace ':'Hub ')+kind,call);
     const precisionStart=trace?await counters():null;

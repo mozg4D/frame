@@ -1330,7 +1330,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
     };
 
     bus.registerCommand(
-        {"scene.create", "Create any Frame scene object by canonical type name in ONE Undo transaction",
+        {"scene.create", "Create a Frame object by canonical type in one Undo transaction. New groups and Targets start at the parent origin.",
          {{"type", ArgType::String, true}, {"name", ArgType::String, false}, {"parent", ArgType::EntityId, false},
           {"inputs", ArgType::EntityList, false}, {"params", ArgType::Any, false}}},
         [&scene, meshes, state, normalizeHumanPreset, normalizeHumanPose, applyCanonicalParamsJson, validateHardwareParamsJson](const CommandArgs& args) -> CommandResult {
@@ -1352,6 +1352,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 return {false, "Parent entity not alive"};
             }
             const bool groupType = t == "group" || t == "empty";
+            const bool hierarchyOwner = groupType || t == "target";
             const bool profileGenerator = t == "extrude" || t == "lathe" || t == "sweep";
             const auto* inputs = CommandBus::getArg<std::vector<EntityId>>(args, "inputs");
             if (inputs && !inputs->empty()) {
@@ -1361,7 +1362,7 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                         return {false, "Parent/input would create a hierarchy cycle"};
                     }
                 }
-                if (groupType) return {false, "inputs require a generator"};
+                if (hierarchyOwner) return {false, "inputs require a generator"};
             }
             const auto sources = inputs ? std::span<const EntityId>(*inputs) : std::span<const EntityId>{};
 
@@ -1392,11 +1393,15 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 res = createBoolean(scene, sources);
             } else if (t == "unite") {
                 res = createUnite(scene, {}, sources);
-            } else if (groupType) {
+            } else if (hierarchyOwner) {
                 const auto* name = CommandBus::getArg<std::string>(args, "name");
-                const auto id = scene.createGroup(parentArg ? *parentArg : EntityId::invalid(), name ? *name : defaultGroupName);
-                if (!id.isValid()) return {false, "Invalid group parent"};
-                res = {true, "Created Group", id};
+                const auto label = name ? std::string_view{*name} : std::string_view{};
+                const auto parent = parentArg ? *parentArg : EntityId::invalid();
+                if (groupType) {
+                    const auto id = scene.createGroup(parent, label);
+                    if (!id.isValid()) return {false, "Invalid group parent"};
+                    res = {true, "Created Group", id};
+                } else res = createTarget(scene, parent, label);
             } else if (t == "instance" || t == "fileinstance" || t == "file_instance") {
                 std::string file, object;
                 if (t == "instance" || !extractJsonStringField(pView, "path", file))
@@ -1490,8 +1495,6 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
                 camPose.m[8]  = -rF.x; camPose.m[9]  = -rF.y; camPose.m[10] = -rF.z;
                 camPose.m[12] = pos.x; camPose.m[13] = pos.y; camPose.m[14] = pos.z;
                 res = createCamera(scene, camPose);
-            } else if (t == "target") {
-                res = createTarget(scene);
             } else if (t == "plant" || t == "tree") {
                 std::string preset = "oak";
                 if (!extractJsonStringField(pView, "preset", preset)) extractJsonStringField(pView, "type", preset);
@@ -1520,12 +1523,13 @@ void registerCanonicalFrameAiCommands(CommandBus& bus,
             }
 
             if (res.ok && res.affectedEntity.isValid() && scene.isAlive(res.affectedEntity)) {
-                // Apply name, parent & ALL Web-canonical params inside the single create Undo snapshot (BUG-P005, BUG-P028)!
-                if (const auto* nm = CommandBus::getArg<std::string>(args, "name")) {
-                    scene.setName(res.affectedEntity, *nm);
-                }
-                if (!groupType && parentArg && parentArg->isValid() && scene.isAlive(*parentArg)) {
-                    scene.reparentEntity(res.affectedEntity, *parentArg, true, false);
+                // A new hierarchy row already has its name and parent. Reparenting
+                // it here would preserve the root world pose and shift the local origin.
+                if (!hierarchyOwner) {
+                    if (const auto* nm = CommandBus::getArg<std::string>(args, "name"))
+                        scene.setName(res.affectedEntity, *nm);
+                    if (parentArg && parentArg->isValid() && scene.isAlive(*parentArg))
+                        scene.reparentEntity(res.affectedEntity, *parentArg, true, false);
                 }
                 if (!pView.empty()) {
                     applyCanonicalParamsJson(res.affectedEntity, pView);

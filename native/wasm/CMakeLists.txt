@@ -183,7 +183,7 @@ set(CORE_IO_EXPORTS
     _frame_wasm_change_parent_v1
     _frame_wasm_write_parents_v1
     _frame_wasm_write_group_rows_v1
-    _frame_wasm_write_group_payload_v1
+    _frame_wasm_write_owner_payload_v1
     _frame_wasm_write_row_order_v1
     _frame_wasm_write_selection_v1
     _frame_wasm_order_selection_v1

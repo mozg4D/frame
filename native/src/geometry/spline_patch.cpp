@@ -94,6 +94,15 @@ struct ByteWriter {
                    reinterpret_cast<const u8*>(s.data()) + s.size());
         return true;
     }
+    void writeHeader(SplineShapeType type, u16 fields) {
+        writeU32(kSplineBlobMagic);
+        writeU8(static_cast<u8>(type));
+        writeU16(fields);
+    }
+    bool writeStringValue(std::string_view value) {
+        writeU8(1);
+        return writeString(value);
+    }
     bool writeVec3d(Vec3d p) {
         if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) return false;
         writeF64(p.x);
@@ -1183,16 +1192,24 @@ bool decodeSplineBlob(std::span<const u8> bytes, SplineAuthoringBlob& out, std::
     return true;
 }
 
+bool encodeTargetBlob(Guid128 object, std::vector<u8>& outBytes) {
+    outBytes.clear();
+    outBytes.reserve(object.isValid() ? 51 : 8);
+    ByteWriter bw{outBytes};
+    bw.writeHeader(SplineShapeType::Target, object.isValid() ? 1 : 0);
+    if (object.isValid() && (!bw.writeString("object") || !bw.writeStringValue(object.toHex()))) return false;
+    bw.writeU8(0);
+    return true;
+}
+
 bool encodeSplineBlob(const SplineAuthoringBlob& blob, std::vector<u8>& outBytes, std::string* outError) {
     outBytes.clear();
     ByteWriter bw{outBytes};
-    bw.writeU32(kSplineBlobMagic);
-    bw.writeU8(static_cast<u8>(blob.type));
     if (blob.params.size() > 256) {
         if (outError) *outError = "Too many spline parameters";
         return false;
     }
-    bw.writeU16(static_cast<u16>(blob.params.size()));
+    bw.writeHeader(blob.type, static_cast<u16>(blob.params.size()));
     for (const auto& p : blob.params) {
         if (!bw.writeString(p.key)) return false;
         if (std::holds_alternative<f64>(p.value)) {
@@ -1201,8 +1218,7 @@ bool encodeSplineBlob(const SplineAuthoringBlob& blob, std::vector<u8>& outBytes
             bw.writeU8(0);
             bw.writeF64(v);
         } else if (std::holds_alternative<std::string>(p.value)) {
-            bw.writeU8(1);
-            if (!bw.writeString(std::get<std::string>(p.value))) return false;
+            if (!bw.writeStringValue(std::get<std::string>(p.value))) return false;
         } else {
             bw.writeU8(2);
             bw.writeU8(std::get<bool>(p.value) ? 1u : 0u);

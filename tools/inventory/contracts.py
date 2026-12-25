@@ -260,6 +260,13 @@ def public_rows(scan, sources, registry):
         locate(sources, WEB, 'ex.frame_wasm_hash_layout_v1(', 'globalThis.frameWasm.hashLayout()', 'const columns=owners[mask]', 'FrameWasmCore.hashLayout().headers['),
         'Use one typed sequence per header and owner mask. Bind local payloads in that sequence and stream records in authored order.',
         'U2.3', 'shared')
+    add('scene.export', 'Target reference record',
+        locate(sources, 'geometry/spline_patch.cpp', 'bool encodeTargetBlob(') +
+        locate(sources, 'io/hash_codec.cpp', 'if (!encodeTargetBlob(target ?') +
+        locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'if (!encodeTargetBlob({}, record)', 'if (!encodeTargetBlob({1, 0}, record)') +
+        locate(sources, WEB, 'function target(object){', 'globalThis.frameWasm.hashLayout().target('),
+        'Emit the compact empty or single-reference SLP1 record before the common Target fields.',
+        'U3', 'shared')
     add('scene.export', 'HASH display and rescale units',
         locate(sources, 'io/hash_codec.hpp', 'constexpr bool writeUnits(') +
         locate(sources, 'io/hash_codec.cpp', 'writeDocumentHeader(writeUnits(units[0], units[1])') +
@@ -335,15 +342,15 @@ def public_rows(scan, sources, registry):
             'Resolve group and child frames before changing parents. Cancel common ancestors. Each host still records its own inverse.',
             'U2.2', 'shared')
     for name in ('scene.create', 'scene.group', 'scene.ungroup', 'edit.history'):
-        add(name, 'portable group properties', locate(sources, 'editor/parent_edit.cpp', 'bool writeGroupPayload(') +
-            locate(sources, 'scene/scene_hierarchy.cpp', 'static void installGroupPayload(',
-                   'bool SceneStore::saveGroupPayload(', 'writeGroupPayload(initial,') +
+        add(name, 'portable owner properties', locate(sources, 'editor/parent_edit.cpp', 'bool writeOwnerPayload(') +
+            locate(sources, 'scene/scene_hierarchy.cpp', 'static void installOwnerPayload(',
+                   'bool SceneStore::saveGroupPayload(', 'writeOwnerPayload(initial,') +
             locate(sources, 'scene/scene_history.cpp', '!saveGroupPayload(*snap') +
-            locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_write_group_payload_v1(') +
-            locate(sources, WEB, 'groupPayload(rows,mode,saved)', 'ex.frame_wasm_write_group_payload_v1(',
-                   'globalThis.frameWasm.groupPayload(', 'FrameWasmCore.groupPayload(state.groupRows,',
-                   'state.groupPayload=FrameWasmCore.groupPayload('),
-            'Create, capture and restore the current plain group name, enabled and visible flags, local frame and pivot. Hosts retain tags, UI identity and resource leases.',
+            locate(sources, 'native/wasm/wasm_core_io_api.cpp', 'frame_wasm_write_owner_payload_v1(') +
+            locate(sources, WEB, 'ownerPayload(rows,mode,saved)', 'ex.frame_wasm_write_owner_payload_v1(',
+                   'globalThis.frameWasm.ownerPayload(', 'FrameWasmCore.ownerPayload(state.groupRows,',
+                   'state.groupPayload=FrameWasmCore.ownerPayload('),
+            'Create groups and Targets in the requested frame. Capture and restore group names, flags, local frames and pivots. Hosts retain tags, UI identity and resource leases.',
             'U2.2', 'shared')
     for name in ('scene.create', 'scene.group', 'scene.ungroup'):
         add(name, 'portable group lifetime', locate(sources, 'editor/parent_edit.cpp', 'bool writeGroupRow(') +

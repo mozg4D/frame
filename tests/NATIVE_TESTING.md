@@ -418,6 +418,13 @@ with a -42.25 mm child translation. Record this result separately. Both
 paired builds require exactly zero local X and 42.25 mm world X on
 creation and Redo. The parent's world X must survive all three calls.
 
+Run `node tests/document-timings.mjs --target` to repeat the creation
+measurement with a Target under the same parent. The original desktop
+and `10a9e98` place this child at world zero. Require 42.25 mm on
+the current pair. Check `targetCreation` for 20 states including a
+failed atomic batch. The HASH tests compare the entire file before
+and after cross-save with empty and bound object references.
+
 Run `hierarchyPrecision` for 31 states in each editor and each Hub target.
 Set A and B to 0.25 and 42.25 mm under P while P is at zero. Repeat with
 P at 2^54 mm. Wrap the two rows, then in a separate scene assign A under

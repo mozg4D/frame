@@ -148,6 +148,8 @@ struct SplinePatchOptions {
 // Byte-for-byte compatible with index.html createFrameSplineCodec (SPL1 magic 0x31504c53).
 bool decodeSplineBlob(std::span<const u8> bytes, SplineAuthoringBlob& out, std::string* outError = nullptr);
 bool encodeSplineBlob(const SplineAuthoringBlob& blob, std::vector<u8>& outBytes, std::string* outError = nullptr);
+// Plain Target records have no cage and at most one canonical object ID.
+bool encodeTargetBlob(Guid128 object, std::vector<u8>& outBytes);
 
 // Clamps requested subdivision (1..256) so total quads stay within kFastPatchMaxQuads (2,000,000).
 u32 clampSplinePatchSubdiv(u32 requestedSubdiv, size_t cellCount);

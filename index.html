@@ -6,8 +6,8 @@
 <link rel="icon" href="./frame-icon.svg" type="image/svg+xml">
 <link rel="manifest" href="./manifest.webmanifest">
 <meta name="theme-color" content="#000000">
-<meta name="frame-wasm" content="sha256-3NB5c1D2dIGWDa8RDOcxgtbKlnBQBqmij9vP5NatSpc=">
-<meta name="frame-version" content="2026 25 dec 02:34">
+<meta name="frame-wasm" content="sha256-hJRmsB9P2YvlqAxLEQeEYaDUQH12ND9FmgMgfXGDjhU=">
+<meta name="frame-version" content="2026 25 dec 02:54">
 <title>Frame</title>
 <style>
 :root{color-scheme:dark;font:14px/16px ui-monospace,Menlo,Consolas,monospace;color:#cfcfcf}
@@ -19170,23 +19170,22 @@ function frameProjectGroups(edit,back,links,restored,projection){
   }
   return next;
 }
-function applyHierarchy(writes,name) {
+function applyHierarchy(writes,name,type='group') {
   const removed=new Set(),replace=new Map(),selection=[];
-  let group;
   for(const {node:n,parent,anchor,local,hash} of writes){
     if(n===undefined){
-      const payload={name,creationFrame:local};
-      if(!globalThis.frameWasm.groupPayload([payload],0))throw Error('Invalid group properties');
-      group=create('group',parent?.id??null,payload.name);
-      group.nativeHash=hash;
-      group.visible=payload.visible;
-      group.enabled=payload.enabled;
+      const payload={type,name,creationFrame:local};
+      if(!globalThis.frameWasm.ownerPayload([payload],0))throw Error('Invalid owner properties');
+      const owner=create(type,parent?.id??null,payload.name);
+      owner.nativeHash=hash;
+      owner.visible=payload.visible;
+      owner.enabled=payload.enabled;
       if(anchor){
-        group.creationFrame=payload.creationFrame;
+        owner.creationFrame=payload.creationFrame;
         nodes.shift();
-        nodes.splice(nodes.indexOf(anchor),0,group);
+        nodes.splice(nodes.indexOf(anchor),0,owner);
       }
-      selection.push(group);
+      selection.push(owner);
     }else if(n===anchor){
       replace.set(n,[]);
       removed.add(n);
@@ -19213,11 +19212,14 @@ function applyHierarchy(writes,name) {
   return selection;
 }
 function createOwner(type,parent,name,journal){
-  if(type!=='group')return create(type,parent,name);
+  if(type!=='group'&&type!=='target')return create(type,parent,name);
   const writes=globalThis.frameWasm.editHierarchy(3,parent==null?[]:[parent],frameLookupNode);
-  if(!writes)throw Error('Invalid group parent');
-  journal.groupEdits=frameGroupJournal(writes);
-  return applyHierarchy(writes,name)[0];
+  if(!writes)throw Error('Invalid parent');
+  // Preflight the new GUID and parent for both kinds. The Target reference
+  // still lives in the full authoring history.
+  const edits=frameGroupJournal(writes);
+  if(type==='group')journal.groupEdits=edits;
+  return applyHierarchy(writes,name,type)[0];
 }
 function commitHierarchy(op,ids){
   const byParent=op===1?frameHierarchyIndex().byParent:null;
@@ -30036,7 +30038,16 @@ if (drawing) {
     command,
     shape,
     restore,
-    encodeShape: shapeCodec.encode,
+    encodeShape(shape){
+      if(shape.type==='target'&&!shape.data){
+        const p=shape.params||{},keys=Object.keys(p);
+        if(!keys.length||keys.length===1&&keys[0]==='object'){
+          const record=globalThis.frameWasm.hashLayout().target(p.object??'');
+          if(record)return record;
+        }
+      }
+      return shapeCodec.encode(shape);
+    },
     decodeShape: shapeCodec.decode,
     request,
     flush,
@@ -37992,7 +38003,7 @@ const FrameWasmCore=(()=>{
   function hashLayout(){
     if(documentLayout)return documentLayout;
     requireReady();
-    const bytes=10*17+4*4+64*6,ptr=ex.frame_wasm_alloc(bytes)>>>0;
+    const bytes=10*17+4*4+64*6+8+51,ptr=ex.frame_wasm_alloc(bytes)>>>0;
     if(!ptr)throw Error('Frame WASM OOM');
     try{
       if(ex.frame_wasm_hash_layout_v1(ptr,bytes)!==bytes)throw Error('Invalid HASH layout');
@@ -38014,8 +38025,18 @@ const FrameWasmCore=(()=>{
         }
         return Object.freeze(row);
       }));
-      // Retain only immutable descriptors, never a view of the WASM heap.
-      documentLayout=Object.freeze({headers:rows(4,4),owners:rows(64,6)});
+      const headers=rows(4,4),owners=rows(64,6);
+      // Copy the two native SLP1 records before returning the heap lease.
+      // Keep the templates private. The object ID precedes the no-cage byte.
+      const empty=data.slice(at,at+8),bound=data.slice(at+8);
+      function target(object){
+        if(object==='')return empty.slice();
+        if(typeof object!=='string'||!/^[0-9a-f]{32}$/.test(object))return null;
+        const out=bound.slice(),start=out.length-33;
+        for(let i=0;i<32;i++)out[start+i]=object.charCodeAt(i);
+        return out;
+      }
+      documentLayout=Object.freeze({headers,owners,target});
       return documentLayout;
     }finally{ex.frame_wasm_free(ptr);}
   }
@@ -38527,7 +38548,7 @@ const FrameWasmCore=(()=>{
     },
     // One caller-owned batch per exchange. Keep names and Float64 frames
     // in the journal as the same opaque bytes returned by the writer.
-    groupPayload(rows,mode,saved){
+    ownerPayload(rows,mode,saved){
       requireReady();
       const names=mode===2?null:rows.map(n=>n.name===undefined?null:te.encode(n.name));
       let bytes=mode===2?saved?.byteLength:0;
@@ -38546,7 +38567,7 @@ const FrameWasmCore=(()=>{
           let at=0;
           for(let i=0;i<rows.length;i++){
             const row=rows[i],name=names[i],local=row.creationFrame,pivot=row.creationPivot;
-            words[at/4]=(row.visible?1:0)|(row.enabled?2:0)|(local?4:0)|(pivot?8:0)|(name?0:16);
+            words[at/4]=(row.visible?1:0)|(row.enabled?2:0)|(local?4:0)|(pivot?8:0)|(name?0:16)|(row.type==='target'?32:0);
             words[at/4+1]=name?.length??0;
             at+=8;
             for(const frame of [local,pivot])if(frame){
@@ -38558,7 +38579,7 @@ const FrameWasmCore=(()=>{
             at+=name?Math.ceil(name.length/8)*8:8;
           }
         }
-        if(!ex.frame_wasm_write_group_payload_v1(ptr,bytes,rows.length,mode))return null;
+        if(!ex.frame_wasm_write_owner_payload_v1(ptr,bytes,rows.length,mode))return null;
         if(mode===1)return raw.slice();
         let at=0;
         for(const row of rows){
@@ -63873,7 +63894,7 @@ state.pending = false; }
       let groupRows,placement;
       if(state.groupOnly){
         if(state.groupRows){
-          if(!FrameWasmCore.groupPayload(state.groupRows,2,state.groupPayload))parentConflict();
+          if(!FrameWasmCore.ownerPayload(state.groupRows,2,state.groupPayload))parentConflict();
           groupRows=FrameAuthorData.restoreNodes(state.groupRows,[]);
           for(const row of groupRows)if(row.pluginRecords?.$frameRecords)
             row.pluginRecords=FramePluginRecords.restore(row.pluginRecords);
@@ -64029,7 +64050,7 @@ state.pending = false; }
           if(pivot)row.creationPivot=pivot;
           rows.push(row);
         }
-        state.groupPayload=FrameWasmCore.groupPayload(rows,1);
+        state.groupPayload=FrameWasmCore.ownerPayload(rows,1);
         if(!state.groupPayload)parentConflict();
         for(const row of rows){
           delete row.name;delete row.visible;delete row.enabled;
@@ -73882,7 +73903,7 @@ return splinePipelinePromise;
         }
       );
       register('scene.create',
-        'Create an implemented primitive, editable spline, group, light or generator. An explicit name is preserved; omitted names use the final parameters. Parent/inputs are object ids or hashes.',
+        'Create a primitive, editable spline, group, Target, light or generator. New groups and Targets start at the parent origin. Explicit names are preserved. Omitted names use the final parameters. Parent and inputs accept object IDs or hashes.',
         reqObj({ type: str, name: str, parent: str, inputs: array(str, 128), params: anyParams }, 'type'),
         false,
         async a => {
@@ -73922,9 +73943,9 @@ return splinePipelinePromise;
         const journal={createGroup:a.type==='group'};
         let n;
         commit(() => {
-            n = createOwner(a.type, parent?.id || null, a.type==='group'?a.name:a.name??definitions[a.type][0],journal);
+            n = createOwner(a.type, parent?.id || null, a.name,journal);
             n.params = { ...n.params, ...FramePlugins.parameterPatch(n, a.params || {}) };
-            if(a.type!=='group')n.name = a.name ?? (hardwareName(n) || n.name);
+            if(a.type!=='group'&&a.type!=='target')n.name = a.name ?? (hardwareName(n) || n.name);
             if (instanceSource) {
               n.name = a.name ?? instanceSource.name;
               n.params.object = instanceSource.nativeHash;

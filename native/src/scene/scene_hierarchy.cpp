@@ -792,26 +792,26 @@ EntitySnapshot SceneStore::snapshotEntity(EntityId id) const {
     return snap;
 }
 
-static u8 groupFlags(u8 flags, const editor::GroupPayload& payload) {
+static u8 ownerFlags(u8 flags, const editor::OwnerPayload& payload) {
     return static_cast<u8>((flags & ~(kEntityVisible | kEntityEnabled)) |
                            (payload.visible ? kEntityVisible : 0) | (payload.enabled ? kEntityEnabled : 0));
 }
 
-static void installGroupPayload(EntityCreateDesc& row, const editor::GroupPayload& payload) {
+static void installOwnerPayload(EntityCreateDesc& row, const editor::OwnerPayload& payload) {
     row.name = payload.name;
     row.local = payload.local;
     row.pivot = payload.pivot;
     row.hasExplicitPivot = payload.hasPivot;
-    row.flags = groupFlags(row.flags, payload);
+    row.flags = ownerFlags(row.flags, payload);
 }
 
 bool SceneStore::saveGroupPayload(EntitySnapshot& snap, u32 slot, bool transfer) {
     const u8 flags = flags_[slot];
-    editor::GroupPayload saved;
-    if (!editor::writeGroupPayload(saved, {names_[slot], localTransforms_[slot], localPivots_[slot],
+    editor::OwnerPayload saved;
+    if (!editor::writeOwnerPayload(saved, {names_[slot], localTransforms_[slot], localPivots_[slot],
             (flags & kEntityVisible) != 0, (flags & kEntityEnabled) != 0, true,
             groupPivots_[slot] || localPivots_[slot] != SceneFrame{}},
-            editor::GroupTransfer::Capture)) return false;
+            editor::OwnerTransfer::Capture)) return false;
     if (transfer) {
         // The row is about to be destroyed. Give it the old allocation
         // even when the replacement name fits in the inline buffer.
@@ -822,7 +822,7 @@ bool SceneStore::saveGroupPayload(EntitySnapshot& snap, u32 slot, bool transfer)
     snap.local = saved.local;
     snap.pivot = saved.pivot;
     snap.hasGroupPivot = saved.hasPivot;
-    snap.flags = groupFlags(snap.flags, saved);
+    snap.flags = ownerFlags(snap.flags, saved);
     snap.folded = folded_[slot];
     snap.groupPayload = true;
     return true;
@@ -837,11 +837,11 @@ EntityId SceneStore::restoreEntitySnapshot(const EntitySnapshot& snap) {
     d.folded      = snap.folded;
     d.hasExplicitPivot = snap.hasGroupPivot;
     if (snap.groupPayload) {
-        editor::GroupPayload payload;
-        if (snap.kind != EntityKind::Group || !editor::writeGroupPayload(payload,
+        editor::OwnerPayload payload;
+        if (snap.kind != EntityKind::Group || !editor::writeOwnerPayload(payload,
             {snap.name, snap.local, snap.pivot, (snap.flags & kEntityVisible) != 0,
-             (snap.flags & kEntityEnabled) != 0, true, snap.hasGroupPivot}, editor::GroupTransfer::Restore)) return EntityId::invalid();
-        installGroupPayload(d, payload);
+             (snap.flags & kEntityEnabled) != 0, true, snap.hasGroupPivot}, editor::OwnerTransfer::Restore)) return EntityId::invalid();
+        installOwnerPayload(d, payload);
     } else {
         d.name = snap.name;
         d.local = snap.local;
@@ -1050,9 +1050,9 @@ bool SceneStore::reparentEntity(EntityId id, EntityId newParent, bool preserveWo
     return true;
 }
 
-EntityId SceneStore::createGroup(EntityId parent, const std::string& name) {
+EntityId SceneStore::createHierarchyOwner(EntityKind kind, EntityId parent, std::string_view name) {
     const auto context = parent.isValid() ? std::span<const EntityId>(&parent, 1) : std::span<const EntityId>{};
-    return applyHierarchy(editor::HierarchyOp::Create, context, name, true) ? selectedEntity() : EntityId::invalid();
+    return applyHierarchy(editor::HierarchyOp::Create, context, name, true, kind) ? selectedEntity() : EntityId::invalid();
 }
 
 EntityId SceneStore::groupSelected(const std::string& name, bool recordUndo) {
@@ -1125,8 +1125,9 @@ static bool capturePromotion(HistoryRowsOp& state, std::span<const editor::Hiera
 }
 
 u32 SceneStore::applyHierarchy(editor::HierarchyOp op, std::span<const EntityId> ids,
-                               const std::string& name, bool recordUndo) {
+                               std::string_view name, bool recordUndo, EntityKind kind) {
     using namespace editor;
+    if (kind != EntityKind::Group && (kind != EntityKind::Target || op != HierarchyOp::Create)) return 0;
     if (op != HierarchyOp::Create && ids.empty()) return 0;
     std::vector<HierarchyRow> rows;
     std::vector<u32> slots;
@@ -1188,7 +1189,7 @@ u32 SceneStore::applyHierarchy(editor::HierarchyOp op, std::span<const EntityId>
     if (recordUndo) state.selection = captureSelection();
 
     // Translate the portable placement anchors into the store's order keys.
-    // Creating a group at the front costs one key. A sole promoted child can
+    // Inserting at the front costs one key. A sole promoted child can
     // take its removed parent's key without inspecting unrelated siblings.
     auto assign = [&](u32 s, i32 key) {
         if (siblingOrders_[s] != key) state.keys.push_back({guids_[s], siblingOrders_[s], key});
@@ -1211,13 +1212,14 @@ u32 SceneStore::applyHierarchy(editor::HierarchyOp op, std::span<const EntityId>
         }
     }
     const u32 anchor = slot(writes.front().anchor);
-    GroupPayload initial;
+    OwnerPayload initial;
     if (creates) {
-        GroupPayload input{};
+        OwnerPayload input{};
+        input.isTarget = kind == EntityKind::Target;
         input.name = name;
         input.hasLocal = anchor != kInvalidU32;
         if (input.hasLocal) input.local = localTransforms_[anchor].updatedMm(poses.back().local);
-        if (!writeGroupPayload(initial, input, GroupTransfer::Create)) return 0;
+        if (!writeOwnerPayload(initial, input, OwnerTransfer::Create)) return 0;
     }
     if (recordUndo) {
         if (creates) {
@@ -1275,7 +1277,8 @@ u32 SceneStore::applyHierarchy(editor::HierarchyOp op, std::span<const EntityId>
     std::vector<EntityId> groups, selected;
     EntityId created = EntityId::invalid();
     HistoryEntry hist{};
-    hist.label = creates ? (anchor == kInvalidU32 ? "Create Group" : "Group") : "Ungroup";
+    if (initial.isTarget) hist.label = "Create Target";
+    else hist.label = creates ? (anchor == kInvalidU32 ? "Create Group" : "Group") : "Ungroup";
     size_t cursor = 0;
     if (recordUndo) {
         // Stage deletion payloads in their final journal slots before
@@ -1292,8 +1295,8 @@ u32 SceneStore::applyHierarchy(editor::HierarchyOp op, std::span<const EntityId>
     }
     if (creates) {
         EntityCreateDesc desc{};
-        desc.kind = EntityKind::Group;
-        installGroupPayload(desc, initial);
+        desc.kind = kind;
+        installOwnerPayload(desc, initial);
         desc.guid = birth.owner;
         desc.parent = destination->isValid() ? findByGuid(*destination) : EntityId::invalid();
         desc.siblingOrder = groupOrder;
@@ -1301,7 +1304,7 @@ u32 SceneStore::applyHierarchy(editor::HierarchyOp op, std::span<const EntityId>
         if (!isAlive(created)) return 0;
         if (recordUndo) {
             auto snap = snapshotEntity(created);
-            snap.groupPayload = true;
+            snap.groupPayload = kind == EntityKind::Group;
             hist.ops[cursor++] = HistoryEntityCreateOp{std::move(snap)};
         }
     }

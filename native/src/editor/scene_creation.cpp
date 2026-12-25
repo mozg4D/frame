@@ -409,13 +409,9 @@ CommandResult createCamera(SceneStore& scene, const Mat4d& pose, const CameraPar
     return {true, "Created Camera", cid};
 }
 
-CommandResult createTarget(SceneStore& scene) {
-    EntityCreateDesc d{};
-    d.name   = "Target";
-    d.kind   = EntityKind::Target;
-    d.parent = EntityId::invalid();
-    d.local  = Mat4d::identity();
-    const EntityId id = createSelectedEntityWithUndo(scene, d, "Create Target");
+CommandResult createTarget(SceneStore& scene, EntityId parent, std::string_view name) {
+    const EntityId id = scene.createHierarchyOwner(EntityKind::Target, parent, name);
+    if (!id.isValid()) return {false, "Invalid Target parent"};
     return {true, "Created Target constraint", id};
 }
 

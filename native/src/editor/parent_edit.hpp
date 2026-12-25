@@ -33,13 +33,15 @@ bool writeGroupRow(std::optional<Guid128>& live, const GroupRow& row, bool paren
 // A view lasts until the adapter publishes the row or moves its name
 // into the opposite journal. Selection and Browser folding have other owners.
 inline constexpr char defaultGroupName[] = "Group";
-enum class GroupTransfer : u32 { Create, Capture, Restore };
-struct GroupPayload {
+inline constexpr char defaultTargetName[] = "Target";
+enum class OwnerTransfer : u32 { Create, Capture, Restore };
+struct OwnerPayload {
     std::string_view name;
     SceneFrame local, pivot;
     bool visible = true, enabled = true;
     bool hasLocal = false, hasPivot = false;
+    bool isTarget = false;
 };
-bool writeGroupPayload(GroupPayload& target, const GroupPayload& source, GroupTransfer transfer);
+bool writeOwnerPayload(OwnerPayload& target, const OwnerPayload& source, OwnerTransfer transfer);
 
 } // namespace frame::editor

@@ -76,11 +76,12 @@ async function state(call) {
 
 // Observe physical order independently of any core field mask. A retained
 // unknown record, a duplicate or a gap must not escape the byte comparison.
-async function orderedGroupFile(path){
+async function orderedGroupFile(path,targetId){
   const data=await readFile(path),blob=new Blob([data]),index=await H.index(blob);
   const ids=await H.read(blob,index.get(H.K.all));
   const order=[H.K.version,H.K.all,...(index.has(H.K.units)?[H.K.units]:[]),H.K.camera];
   for(const id of ids){
+    if(id===targetId)order.push(H.address(id,'spline'));
     for(const key of ['type','name','parent','flags','matrix','pivot']){
       const address=H.address(id,key);
       if(index.has(address))order.push(address);
@@ -524,6 +525,50 @@ async function branchFlags(page,web,desktop,dir){
   return out;
 }
 
+// A plain Target stores one shape record before its common owner fields.
+// Use the actual GUID in a 51-byte reference and omit the empty property.
+async function targetRecords(from,to,dir,label) {
+  const cases=[];
+  for(const [name,parented,linked] of [['Goal',true,false],['',false,false],['Aim',true,true],['Root',false,true]]){
+    await from('scene.new');
+    const b=(await from('scene.create',{type:'group',name:'B'})).hash;
+    const other=(await from('scene.create',{type:'group',name:'Other'})).hash;
+    await from('transform.set',{ids:[b],channel:'position',axis:0,coordinates:'world',value:42.25});
+    const parent=parented?b:null,object=linked?other:'';
+    const {hash}=await from('scene.create',{type:'target',name,...parent&&{parent},...linked&&{params:{object}}});
+    const stem=join(dir,label+'-target-'+cases.length);
+    async function check(call){
+      const {objects}=await call('scene.inspect');
+      assert.deepEqual(objects.map(o=>o.hash),[hash,other,b]);
+      const t=objects[0];
+      assert.deepEqual([t.type,t.name,t.parent,t.params.object],['target',name,parent,object]);
+      assert.deepEqual(t.matrix,local(0));
+      assert.deepEqual(t.worldMatrix,world(parented?42.25:0));
+    }
+    await check(from);
+    assert.ok((await from('edit.history',{action:'undo'})).changed);
+    assert.deepEqual((await from('scene.inspect')).objects.map(o=>o.hash),[other,b]);
+    assert.ok((await from('edit.history',{action:'redo'})).changed);
+    await check(from);
+    await stream(from,stem+'.hash');
+    const source=await orderedGroupFile(stem+'.hash',hash);
+    const blob=new Blob([source]),index=await H.index(blob);
+    assert.ok(!index.has(H.K.materials),'Unused generated material');
+    assert.ok(!index.has(H.address(hash,'matrix')),'Identity at the parent origin');
+    const entry=index.get(H.address(hash,'spline'));
+    const hex=linked?'534c503119010006006f626a656374012000'+Buffer.from(object).toString('hex')+'00':'534c503119000000';
+    assert.equal(entry.type,H.T.bytes);
+    assert.equal(Buffer.from(await H.read(blob,entry)).toString('hex'),hex);
+    await to('scene.open',{name:'target.hash',base64:source.toString('base64')});
+    await check(to);
+    await stream(to,stem+'-saved.hash');
+    assert.deepEqual(await orderedGroupFile(stem+'-saved.hash',hash),source,'Complete Target file bytes');
+    cases.push({name,parented,linked,bytes:source.length,record:entry.length});
+  }
+  console.log('PASS',label,cases.length,'Target files, binding, local origin, Undo, Redo and complete cross-save');
+  return cases;
+}
+
 // An authored material can match the fallback in every field and name.
 // Build each library independently from the same clean group document.
 async function materialRoundTrip(web,desktop,dir) {
@@ -616,6 +661,8 @@ export async function documentHash(web,desktop,page) {
     forward.flags=await branchFlags(page,web,desktop,dir);
     forward.libraries=await materialRoundTrip(web,desktop,dir);
     forward.units=await orderedUnits(web,desktop,dir);
+    forward.targets=await targetRecords(web,desktop,dir,'PWA');
+    back.targets=await targetRecords(desktop,web,dir,'EXE');
     return [forward,back];
   } finally {
     await rm(dir,{recursive:true,force:true,maxRetries:3});

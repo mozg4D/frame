@@ -28,6 +28,7 @@
 #include <span>
 #include <ranges>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <variant>
@@ -1041,7 +1042,10 @@ public:
     };
     AuthoredOrder         authoredOrder() const;
     std::vector<u32>      authoredSlots() const;
-    EntityId              createGroup(EntityId parent, const std::string& name);
+    EntityId              createHierarchyOwner(EntityKind kind, EntityId parent, std::string_view name = {});
+    EntityId              createGroup(EntityId parent, std::string_view name) {
+        return createHierarchyOwner(EntityKind::Group, parent, name);
+    }
     EntityId              group(std::span<const EntityId> ids, const std::string& name, bool recordUndo = true);
     std::vector<Guid128>  orderedGuids() const;
     EntityId              groupSelected(const std::string& name = editor::defaultGroupName, bool recordUndo = true);
@@ -1080,7 +1084,7 @@ public:
     }
     u32  ensureDefaultMaterial();
     // Only an unchanged, generated placeholder can be absent from HASH.
-    bool hasUnusedGroupDefault() const;
+    bool hasUnusedHierarchyDefault() const;
     u32  addTextureAsset(TextureAssetRecord asset);
     u32  deduplicateOrAddTextureAsset(TextureAssetRecord asset);
     u32  findTextureAssetByGuid(Guid128 guid) const;
@@ -1278,7 +1282,8 @@ public:
 private:
     void collectSplineCagesInGenSpace(EntityId owner, EntityId child, std::vector<SplineCageData>& out) const;
     void ensureChildIndex() const;
-    u32 applyHierarchy(editor::HierarchyOp op, std::span<const EntityId> ids, const std::string& name, bool recordUndo);
+    u32 applyHierarchy(editor::HierarchyOp op, std::span<const EntityId> ids, std::string_view name,
+                       bool recordUndo, EntityKind kind = EntityKind::Group);
     std::vector<u32> orderedRootSlots() const;
     std::span<const u32> childSlotsOf(u32 parentSlot) const;
     void rebuildDepthOrder();
