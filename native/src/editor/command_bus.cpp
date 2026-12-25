@@ -452,35 +452,64 @@ void registerCoreSceneCommands(CommandBus& bus,
             const std::optional<SplinePhysicsTag> beforeTag = scene.physicsTag(target) ? std::optional<SplinePhysicsTag>(*scene.physicsTag(target)) : std::nullopt;
             const std::optional<SplineNodeData> beforeSpline = (splineSrc.isValid() && scene.splineData(splineSrc)) ? std::optional<SplineNodeData>(*scene.splineData(splineSrc)) : std::nullopt;
 
-            auto commitPhysUndo = [&](const std::string& label) {
+            auto physTagConfigEqual = [](const std::optional<SplinePhysicsTag>& a,
+                                         const std::optional<SplinePhysicsTag>& b) -> bool {
+                if (a.has_value() != b.has_value()) return false;
+                if (!a.has_value()) return true;
+                if (a->enabled != b->enabled ||
+                    a->gravity.x != b->gravity.x || a->gravity.y != b->gravity.y || a->gravity.z != b->gravity.z ||
+                    a->damping != b->damping || a->iterations != b->iterations ||
+                    a->stretchStiff != b->stretchStiff || a->bendStiff != b->bendStiff ||
+                    a->followStiff != b->followStiff || a->vertexMass != b->vertexMass ||
+                    a->hasGroundY != b->hasGroundY || (a->hasGroundY && a->groundY != b->groundY) ||
+                    a->namedMasses != b->namedMasses || a->colliders.size() != b->colliders.size()) {
+                    return false;
+                }
+                for (size_t i = 0; i < a->colliders.size(); ++i) {
+                    const auto& ca = a->colliders[i];
+                    const auto& cb = b->colliders[i];
+                    if (ca.kind != cb.kind || ca.radius != cb.radius ||
+                        ca.a.x != cb.a.x || ca.a.y != cb.a.y || ca.a.z != cb.a.z ||
+                        ca.b.x != cb.b.x || ca.b.y != cb.b.y || ca.b.z != cb.b.z) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+            auto commitPhysUndo = [&](const std::string& label) -> bool {
                 const std::optional<SplinePhysicsTag> afterTag = scene.physicsTag(target) ? std::optional<SplinePhysicsTag>(*scene.physicsTag(target)) : std::nullopt;
                 const std::optional<SplineNodeData> afterSpline = (splineSrc.isValid() && scene.splineData(splineSrc)) ? std::optional<SplineNodeData>(*scene.splineData(splineSrc)) : std::nullopt;
+                if (physTagConfigEqual(beforeTag, afterTag)) return false;
                 HistoryCustomOp op{};
                 op.approxBytes = 1024u;
-                op.undoFn = [&scene, targetGuid, srcGuid, beforeTag, beforeSpline]() {
-                    if (EntityId eid = scene.findByGuid(targetGuid); eid.isValid()) {
-                        if (beforeTag) scene.ensurePhysicsTag(eid) = *beforeTag;
-                        else scene.removePhysicsTag(eid);
+                op.sceneUndoFn = [targetGuid, srcGuid, beforeTag, beforeSpline](SceneStore& self) {
+                    if (EntityId eid = self.findByGuid(targetGuid); eid.isValid()) {
+                        if (beforeTag) self.ensurePhysicsTag(eid) = *beforeTag;
+                        else self.removePhysicsTag(eid);
                     }
                     if (beforeSpline && srcGuid.isValid()) {
-                        if (EntityId sid = scene.findByGuid(srcGuid); sid.isValid()) scene.setSplineData(sid, *beforeSpline, false);
+                        if (EntityId sid = self.findByGuid(srcGuid); sid.isValid()) self.setSplineData(sid, *beforeSpline, false);
                     }
-                    scene.markCadDirty();
+                    self.markCadDirty();
                 };
-                op.redoFn = [&scene, targetGuid, srcGuid, afterTag, afterSpline]() {
-                    if (EntityId eid = scene.findByGuid(targetGuid); eid.isValid()) {
-                        if (afterTag) scene.ensurePhysicsTag(eid) = *afterTag;
-                        else scene.removePhysicsTag(eid);
+                op.sceneRedoFn = [targetGuid, srcGuid, afterTag, afterSpline](SceneStore& self) {
+                    if (EntityId eid = self.findByGuid(targetGuid); eid.isValid()) {
+                        if (afterTag) self.ensurePhysicsTag(eid) = *afterTag;
+                        else self.removePhysicsTag(eid);
                     }
                     if (afterSpline && srcGuid.isValid()) {
-                        if (EntityId sid = scene.findByGuid(srcGuid); sid.isValid()) scene.setSplineData(sid, *afterSpline, false);
+                        if (EntityId sid = self.findByGuid(srcGuid); sid.isValid()) self.setSplineData(sid, *afterSpline, false);
                     }
-                    scene.markCadDirty();
+                    self.markCadDirty();
                 };
                 scene.commitHistory(HistoryEntry{label, {std::move(op)}});
+                return true;
             };
 
             if (const auto* rem = CommandBus::getArg<bool>(args, "remove"); rem && *rem) {
+                if (!beforeTag.has_value()) {
+                    return {true, "No SplinePhysicsTag to remove", target};
+                }
                 if (auto* pt = scene.physicsTag(target)) {
                     if (splineSrc.isValid()) {
                         if (auto* sd = scene.splineDataMut(splineSrc)) pt->restoreToRest(sd->cage);
@@ -695,9 +724,18 @@ void registerCoreSceneCommands(CommandBus& bus,
                         return {false, "Invalid material parameter: " + key};
                     }
                     skipWs();
-                    if (p < src.size() && src[p] == ',') { ++p; skipWs(); }
-                    else if (p < src.size() && src[p] != '}') return {false, "Expected ',' or '}' in material.create params"};
+                    if (p < src.size() && src[p] == ',') {
+                        ++p;
+                        skipWs();
+                        if (p >= src.size() || src[p] == '}') return {false, "Trailing comma in material.create params"};
+                    } else if (p < src.size() && src[p] != '}') {
+                        return {false, "Expected ',' or '}' in material.create params"};
+                    }
                 }
+                if (p >= src.size() || src[p] != '}') return {false, "Unterminated JSON object in material.create params"};
+                ++p;
+                skipWs();
+                if (p != src.size()) return {false, "Unexpected trailing content in material.create params"};
             }
             const u32 idx = scene.addMaterialWithUndo(std::move(m));
             const std::string uidHex = scene.materials()[idx].uid.toHex();

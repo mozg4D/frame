@@ -641,34 +641,43 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
         [&scene, meshes, commitMeshUndo, readDouble](const CommandArgs& args) -> CommandResult {
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id) || !meshes) return {false, "Mesh not available"};
-            const u32 mi = scene.meshIndices()[scene.toDense(id)];
-            if (mi >= meshes->size()) return {false, "Entity has no polygon mesh"};
-            CanonicalMesh before = (*meshes)[mi];
+            const u32 origMi = scene.meshIndices()[scene.toDense(id)];
+            if (origMi >= meshes->size()) return {false, "Entity has no polygon mesh"};
+            CanonicalMesh before = (*meshes)[origMi];
+            CanonicalMesh working = before;
             const std::string meth = CommandBus::getArg<std::string>(args, "method") ? toLowerCopy(*CommandBus::getArg<std::string>(args, "method")) : "smart";
             bool ok = false;
             if (meth == "box" || meth == "cubic") {
-                ok = uv_tools::applyUvProjection((*meshes)[mi], uv_tools::UvProjectionKind::Box);
+                ok = uv_tools::applyUvProjection(working, uv_tools::UvProjectionKind::Box);
             } else if (meth == "planar") {
-                ok = uv_tools::applyUvProjection((*meshes)[mi], uv_tools::UvProjectionKind::PlanarBestFit);
+                ok = uv_tools::applyUvProjection(working, uv_tools::UvProjectionKind::PlanarBestFit);
             } else if (meth == "cylindrical") {
-                ok = uv_tools::applyUvProjection((*meshes)[mi], uv_tools::UvProjectionKind::Cylindrical);
+                ok = uv_tools::applyUvProjection(working, uv_tools::UvProjectionKind::Cylindrical);
             } else if (meth == "spherical") {
-                ok = uv_tools::applyUvProjection((*meshes)[mi], uv_tools::UvProjectionKind::Spherical);
+                ok = uv_tools::applyUvProjection(working, uv_tools::UvProjectionKind::Spherical);
             } else {
                 uv_tools::UvUnwrapParams p{};
                 p.angleLimitDeg = 62.0f;
                 p.islandMargin  = static_cast<f32>(std::clamp(readDouble(args, "padding", 0.012), 0.0, 0.25));
-                ok = uv_tools::unwrapUvSmart((*meshes)[mi], p);
+                ok = uv_tools::unwrapUvSmart(working, p);
             }
             if (!ok) return {false, "UV unwrap failed"};
             if (args.contains("scale")) {
                 const f32 sc = static_cast<f32>(std::max(1e-4, readDouble(args, "scale", 1.0)));
                 uv_tools::UvTransformParams tp{};
                 tp.scale = {sc, sc};
-                uv_tools::transformUv((*meshes)[mi], tp);
+                uv_tools::transformUv(working, tp);
             }
-            commitMeshUndo(id, mi, std::move(before), "UV Unwrap");
-            const auto d = uv_tools::computeUvDiagnostics((*meshes)[mi]);
+            u32 targetMi = origMi;
+            if (isMeshSlotShared(scene, id, origMi)) {
+                targetMi = static_cast<u32>(meshes->size());
+                meshes->push_back(std::move(working));
+            } else {
+                (*meshes)[origMi] = std::move(working);
+            }
+            scene.setMeshIndex(id, targetMi, (*meshes)[targetMi].sphere);
+            commitMeshUndo(id, targetMi, std::move(before), "UV Unwrap", std::nullopt, std::nullopt, std::nullopt, true, origMi);
+            const auto d = uv_tools::computeUvDiagnostics((*meshes)[targetMi]);
             return {true, "{\"islands\":" + std::to_string(d.islandCount) + ",\"coverage\":" + std::to_string(d.uvCoverage) + "}", id};
         });
 
@@ -679,16 +688,28 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
         [&scene, meshes, commitMeshUndo](const CommandArgs& args) -> CommandResult {
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id) || !meshes) return {false, "Mesh not available"};
-            const u32 mi = scene.meshIndices()[scene.toDense(id)];
-            if (mi >= meshes->size()) return {false, "Entity has no polygon mesh"};
-            CanonicalMesh before = (*meshes)[mi];
+            const u32 origMi = scene.meshIndices()[scene.toDense(id)];
+            if (origMi >= meshes->size()) return {false, "Entity has no polygon mesh"};
+            CanonicalMesh before = (*meshes)[origMi];
+            auto publishUvMesh = [&](CanonicalMesh&& next, const std::string& label) {
+                u32 targetMi = origMi;
+                if (isMeshSlotShared(scene, id, origMi)) {
+                    targetMi = static_cast<u32>(meshes->size());
+                    meshes->push_back(std::move(next));
+                } else {
+                    (*meshes)[origMi] = std::move(next);
+                }
+                scene.setMeshIndex(id, targetMi, (*meshes)[targetMi].sphere);
+                commitMeshUndo(id, targetMi, std::move(before), label, std::nullopt, std::nullopt, std::nullopt, true, origMi);
+            };
             if (const auto* rem = CommandBus::getArg<bool>(args, "remove"); rem && *rem) {
                 if (!before.hasAuthoredUv && before.uvs.empty()) {
                     return {true, "{\"hasUV\":false}", id};
                 }
-                (*meshes)[mi].hasAuthoredUv = false;
-                (*meshes)[mi].uvs.clear();
-                commitMeshUndo(id, mi, std::move(before), "Remove UVs");
+                CanonicalMesh next = before;
+                next.hasAuthoredUv = false;
+                next.uvs.clear();
+                publishUvMesh(std::move(next), "Remove UVs");
                 return {true, "{\"hasUV\":false}", id};
             }
             if (const auto* triStr = CommandBus::getArg<std::string>(args, "triangles"); triStr && !triStr->empty()) {
@@ -724,13 +745,12 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
                 }
                 next.hasAuthoredUv = true;
                 next.recomputeBounds();
-                (*meshes)[mi] = std::move(next);
-                scene.setMeshIndex(id, mi, (*meshes)[mi].sphere);
-                commitMeshUndo(id, mi, std::move(before), "Set UVs");
+                publishUvMesh(std::move(next), "Set UVs");
                 return {true, "{\"hasUV\":true,\"domain\":\"mesh\",\"triangleCount\":" + std::to_string(tc) + "}", id};
             }
-            if (!uv_tools::applyUvProjection((*meshes)[mi], uv_tools::UvProjectionKind::Box)) return {false, "UV set failed"};
-            commitMeshUndo(id, mi, std::move(before), "Set UVs");
+            CanonicalMesh next = before;
+            if (!uv_tools::applyUvProjection(next, uv_tools::UvProjectionKind::Box)) return {false, "UV set failed"};
+            publishUvMesh(std::move(next), "Set UVs");
             return {true, "{\"hasUV\":true}", id};
         });
 
@@ -743,9 +763,9 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
         [&scene, meshes, commitMeshUndo, readDouble](const CommandArgs& args) -> CommandResult {
             const EntityId id = *CommandBus::getArg<EntityId>(args, "id");
             if (!id.isValid() || !scene.isAlive(id) || !meshes) return {false, "Mesh not available"};
-            const u32 mi = scene.meshIndices()[scene.toDense(id)];
-            if (mi >= meshes->size()) return {false, "Entity has no polygon mesh"};
-            CanonicalMesh before = (*meshes)[mi];
+            const u32 origMi = scene.meshIndices()[scene.toDense(id)];
+            if (origMi >= meshes->size()) return {false, "Entity has no polygon mesh"};
+            CanonicalMesh before = (*meshes)[origMi];
             uv_tools::UvTransformParams tp{};
             if (const auto* tStr = CommandBus::getArg<std::string>(args, "translate"); tStr && !tStr->empty()) {
                 const auto nums = parseFlatNumbers(*tStr);
@@ -775,19 +795,28 @@ void registerAnimationAndUv(CommandBus& bus, SceneStore& scene, std::vector<Cano
                 return {false, "UV rotate must be finite in Float32 range"};
             }
             tp.rotationDeg = rotF;
-            if (!uv_tools::transformUv((*meshes)[mi], tp)) return {false, "UV transform failed"};
-            bool uvChanged = ((*meshes)[mi].hasAuthoredUv != before.hasAuthoredUv) ||
-                             ((*meshes)[mi].uvs.size() != before.uvs.size());
+            CanonicalMesh working = before;
+            if (!uv_tools::transformUv(working, tp)) return {false, "UV transform failed"};
+            bool uvChanged = (working.hasAuthoredUv != before.hasAuthoredUv) ||
+                             (working.uvs.size() != before.uvs.size());
             if (!uvChanged) {
                 for (size_t k = 0; k < before.uvs.size(); ++k) {
-                    if ((*meshes)[mi].uvs[k].x != before.uvs[k].x || (*meshes)[mi].uvs[k].y != before.uvs[k].y) {
+                    if (working.uvs[k].x != before.uvs[k].x || working.uvs[k].y != before.uvs[k].y) {
                         uvChanged = true;
                         break;
                     }
                 }
             }
             if (uvChanged) {
-                commitMeshUndo(id, mi, std::move(before), "Transform UVs");
+                u32 targetMi = origMi;
+                if (isMeshSlotShared(scene, id, origMi)) {
+                    targetMi = static_cast<u32>(meshes->size());
+                    meshes->push_back(std::move(working));
+                } else {
+                    (*meshes)[origMi] = std::move(working);
+                }
+                scene.setMeshIndex(id, targetMi, (*meshes)[targetMi].sphere);
+                commitMeshUndo(id, targetMi, std::move(before), "Transform UVs", std::nullopt, std::nullopt, std::nullopt, true, origMi);
             }
             return {true, "Transformed UVs", id};
         });

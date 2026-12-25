@@ -905,25 +905,26 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                             if (!isNoOp) {
                                 const CompSelSnap beforeSel = captureCompSel();
                                 CanonicalMesh before = cm;
+                                CanonicalMesh working = before;
                                 std::optional<std::vector<MaterialFaceTag>> beforeMatTags;
                                 if (const auto* curTags = scene.materialTags(compOwner); curTags && !curTags->empty()) {
                                     beforeMatTags = *curTags;
                                 }
-                                const std::vector<Vec3f> beforePositions = cm.positions;
+                                const std::vector<Vec3f> beforePositions = working.positions;
                                 const bool singleVertMove = (ch == "position" && em == mesh_edit::EditMode::Vertex && csel.vertices.size() == 1u);
                                 std::vector<u32> movedAliases;
                                 if (singleVertMove) movedAliases = topo.logicalToAliases[csel.vertices[0]];
 
-                                mesh_edit::applyLogicalVertexDelta(cm, topo, affectedVerts, beforePositions, localDelta);
+                                mesh_edit::applyLogicalVertexDelta(working, topo, affectedVerts, beforePositions, localDelta);
 
                                 if (singleVertMove) {
-                                    const f32 weldTol = std::max(cm.sphere.r * 1e-4f, 1e-4f);
+                                    const f32 weldTol = std::max(working.sphere.r * 1e-4f, 1e-4f);
                                     std::vector<u32> oldToNewTri;
-                                    const u32 destLv = mesh_edit::autoWeldSingleVertex(cm, csel.vertices[0], weldTol, movedAliases, &oldToNewTri);
+                                    const u32 destLv = mesh_edit::autoWeldSingleVertex(working, csel.vertices[0], weldTol, movedAliases, &oldToNewTri);
                                     if (destLv != kInvalidU32) {
                                         state->selectedComponents = {std::to_string(destLv)};
                                         if (!oldToNewTri.empty() && beforeMatTags.has_value()) {
-                                            std::vector<i32> srcMap(cm.indices.size() / 3u, -1);
+                                            std::vector<i32> srcMap(working.indices.size() / 3u, -1);
                                             for (size_t oldFi = 0; oldFi < oldToNewTri.size(); ++oldFi) {
                                                 const u32 nfi = oldToNewTri[oldFi];
                                                 if (nfi < srcMap.size()) srcMap[nfi] = static_cast<i32>(oldFi);
@@ -932,9 +933,16 @@ void registerEditing(CommandBus& bus, SceneStore& scene, std::vector<CanonicalMe
                                         }
                                     }
                                 }
-                                scene.setMeshIndex(compOwner, mi, cm.sphere);
-                                commitMeshUndo(compOwner, mi, std::move(before), "Transform Component",
-                                               beforeSel, captureCompSel(), std::move(beforeMatTags));
+                                u32 targetMi = mi;
+                                if (isMeshSlotShared(scene, compOwner, mi)) {
+                                    targetMi = static_cast<u32>(meshes->size());
+                                    meshes->push_back(std::move(working));
+                                } else {
+                                    (*meshes)[mi] = std::move(working);
+                                }
+                                scene.setMeshIndex(compOwner, targetMi, (*meshes)[targetMi].sphere);
+                                commitMeshUndo(compOwner, targetMi, std::move(before), "Transform Component",
+                                               beforeSel, captureCompSel(), std::move(beforeMatTags), true, mi);
                             }
                             Vec3d outPos = curPosMm;
                             if (ch == "position") { if (axis == 0) outPos.x = val; else if (axis == 1) outPos.y = val; else outPos.z = val; }
