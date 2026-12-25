@@ -4020,6 +4020,173 @@ static void testFullCoreModelingToolsAndExtraIo(JobSystem& jobs) {
             CHECK(movedDst.redo() && movedDst.count() == 1u && movedDst.findByGuid(createdGuid).isValid(),
                   "Moved SceneStore Redo restores entity");
         }
+
+        // Importer merge Undo/Redo completeness (C-28 / C25-01 / C25-02 / C14-03):
+        // GLB (materials + MorphTag + animations + timeline endFrame + preserved currentFrame),
+        // OBJ+MTL (materials + texture assets), and 3MF (materials).
+        {
+            // 1. GLB merge Undo/Redo with PBR material, morph target, and 240-frame animation
+            std::vector<u8> glbBin;
+            auto pushF32 = [&](std::initializer_list<f32> vals) {
+                for (f32 v : vals) {
+                    const size_t o = glbBin.size();
+                    glbBin.resize(o + 4u);
+                    std::memcpy(glbBin.data() + o, &v, 4u);
+                }
+            };
+            auto pushU16 = [&](std::initializer_list<u16> vals) {
+                for (u16 v : vals) {
+                    const size_t o = glbBin.size();
+                    glbBin.resize(o + 2u);
+                    std::memcpy(glbBin.data() + o, &v, 2u);
+                }
+            };
+            const size_t oPos = glbBin.size();
+            pushF32({0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f, 0.f});
+            const size_t oMorph = glbBin.size();
+            pushF32({0.f, 0.5f, 0.f, 0.f, 0.5f, 0.f, 0.f, 1.0f, 0.f});
+            const size_t oIdx = glbBin.size();
+            pushU16({0u, 1u, 2u});
+            while ((glbBin.size() & 3u) != 0u) glbBin.push_back(0u);
+            const size_t oTimes = glbBin.size();
+            pushF32({0.f, 4.f}); // 0..240 frames @ 60fps
+            const size_t oTrans = glbBin.size();
+            pushF32({0.f, 0.f, 0.f, 2.f, 0.f, 0.f});
+            while ((glbBin.size() & 3u) != 0u) glbBin.push_back(0u);
+
+            std::ostringstream gjs;
+            gjs << "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],"
+                << "\"nodes\":[{\"name\":\"GlbMorphPart\",\"mesh\":0}],"
+                << "\"materials\":[{\"name\":\"GlbGold\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.9,0.7,0.2,1.0]}}],"
+                << "\"meshes\":[{\"name\":\"GlbMorphPart\",\"weights\":[0.25],\"primitives\":[{\"attributes\":{\"POSITION\":0},\"indices\":2,\"material\":0,\"targets\":[{\"POSITION\":1}]}]}],"
+                << "\"animations\":[{\"name\":\"Move\",\"channels\":[{\"sampler\":0,\"target\":{\"node\":0,\"path\":\"translation\"}}],\"samplers\":[{\"input\":3,\"output\":4,\"interpolation\":\"LINEAR\"}]}],"
+                << "\"buffers\":[{\"byteLength\":" << glbBin.size() << "}],"
+                << "\"bufferViews\":["
+                << "{\"buffer\":0,\"byteOffset\":" << oPos << ",\"byteLength\":36},"
+                << "{\"buffer\":0,\"byteOffset\":" << oMorph << ",\"byteLength\":36},"
+                << "{\"buffer\":0,\"byteOffset\":" << oIdx << ",\"byteLength\":6},"
+                << "{\"buffer\":0,\"byteOffset\":" << oTimes << ",\"byteLength\":8},"
+                << "{\"buffer\":0,\"byteOffset\":" << oTrans << ",\"byteLength\":24}],"
+                << "\"accessors\":["
+                << "{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\",\"min\":[0,0,0],\"max\":[1,1,0]},"
+                << "{\"bufferView\":1,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\",\"min\":[0,0.5,0],\"max\":[0,1,0]},"
+                << "{\"bufferView\":2,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"},"
+                << "{\"bufferView\":3,\"componentType\":5126,\"count\":2,\"type\":\"SCALAR\",\"min\":[0],\"max\":[4]},"
+                << "{\"bufferView\":4,\"componentType\":5126,\"count\":2,\"type\":\"VEC3\",\"min\":[0,0,0],\"max\":[2,0,0]}]}";
+            std::string jsonChunk = gjs.str();
+            while ((jsonChunk.size() & 3u) != 0u) jsonChunk.push_back(' ');
+
+            std::vector<u8> glbBytes;
+            auto pushU32 = [&](u32 v) {
+                const size_t o = glbBytes.size();
+                glbBytes.resize(o + 4u);
+                std::memcpy(glbBytes.data() + o, &v, 4u);
+            };
+            const u32 totalLen = static_cast<u32>(12u + 8u + jsonChunk.size() + 8u + glbBin.size());
+            pushU32(0x46546C67u); pushU32(2u); pushU32(totalLen);
+            pushU32(static_cast<u32>(jsonChunk.size())); pushU32(0x4E4F534Au);
+            glbBytes.insert(glbBytes.end(), jsonChunk.begin(), jsonChunk.end());
+            pushU32(static_cast<u32>(glbBin.size())); pushU32(0x004E4942u);
+            glbBytes.insert(glbBytes.end(), glbBin.begin(), glbBin.end());
+
+            CanonicalMesh cubeM = primitives::makeCube();
+            cubeM.computeCreaseNormals();
+            cubeM.recomputeBounds();
+
+            SceneStore dst;
+            std::vector<CanonicalMesh> dstMeshes;
+            dst.addMaterial(MaterialRecord{.name = "BaseMat"});
+            dst.animation().timeline().endFrame = 90.0;
+            dst.animation().timeline().currentFrame = 37.0;
+            io::MeshImportResult gr{};
+            std::string gErr;
+            CHECK(io::importGlbBytes(glbBytes, "MergedGlb", dst, dstMeshes, jobs, gr, true, &gErr),
+                  "C-28 GLB merge succeeds");
+            CHECK(dst.count() == 1u && dst.materials().size() == 2u && !dst.animation().tracks().empty(),
+                  "C-28 GLB merge imported entity, material, and animation tracks");
+            CHECK(dst.animation().timeline().endFrame >= 240.0,
+                  "C-28 GLB merge extended timeline endFrame");
+            CHECK(dst.morphTag(gr.rootEntities[0]) != nullptr,
+                  "C-28 GLB merge attached MorphTag");
+
+            dst.animation().timeline().currentFrame = 42.0;
+            CHECK(dst.undo(), "C-28 GLB merge Undo succeeds");
+            CHECK(dst.count() == 0u && dst.materials().size() == 1u && dst.animation().tracks().empty(),
+                  "C-28 GLB merge Undo reverts entities, materials, and animation tracks");
+            CHECK(std::abs(dst.animation().timeline().endFrame - 90.0) < 1e-6 &&
+                  std::abs(dst.animation().timeline().currentFrame - 42.0) < 1e-6,
+                  "C-28 GLB merge Undo restores endFrame while preserving live currentFrame");
+
+            CHECK(dst.redo(), "C-28 GLB merge Redo succeeds");
+            CHECK(dst.count() == 1u && dst.materials().size() == 2u && !dst.animation().tracks().empty(),
+                  "C-28 GLB merge Redo restores entities, materials, and animation tracks");
+            EntityId redoneEid = dst.entityIds()[0u];
+            CHECK(dst.morphTag(redoneEid) != nullptr && !dst.morphTag(redoneEid)->poses.empty(),
+                  "C-28 GLB merge Redo preserves MorphTag");
+            CHECK(std::abs(dst.animation().timeline().currentFrame - 42.0) < 1e-6,
+                  "C-28 GLB merge Redo preserves live currentFrame");
+
+            // 2. OBJ + MTL (with texture asset ref) merge Undo/Redo
+            const std::filesystem::path tmpDir = std::filesystem::temp_directory_path() / "frame_test_c28_obj_merge";
+            std::error_code ec;
+            std::filesystem::create_directories(tmpDir, ec);
+            const auto mtlFile = tmpDir / "part.mtl";
+            const auto objFile = tmpDir / "part.obj";
+            {
+                std::ofstream mf(mtlFile, std::ios::binary);
+                mf << "newmtl MtlRed\nKd 0.9 0.1 0.1\nmap_Kd albedo_ref.png\n";
+            }
+            {
+                std::ofstream of(objFile, std::ios::binary);
+                of << "mtllib part.mtl\nusemtl MtlRed\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
+            }
+            SceneStore objDst;
+            std::vector<CanonicalMesh> objDstMeshes;
+            objDst.addMaterial(MaterialRecord{.name = "Default"});
+            io::MeshImportResult objRes{};
+            std::string objErr;
+            CHECK(io::loadObjFile(objFile, objDst, objDstMeshes, jobs, objRes, true, 0.001, &objErr),
+                  "C-28 OBJ+MTL merge succeeds");
+            CHECK(objDst.count() == 1u && objDst.materials().size() == 2u && objDst.textureAssets().size() == 1u,
+                  "C-28 OBJ+MTL merge added entity, material, and texture asset");
+            CHECK(objDst.undo(), "C-28 OBJ+MTL merge Undo succeeds");
+            CHECK(objDst.count() == 0u && objDst.materials().size() == 1u && objDst.textureAssets().empty(),
+                  "C-28 OBJ+MTL merge Undo reverts entities, materials, and texture assets");
+            CHECK(objDst.redo(), "C-28 OBJ+MTL merge Redo succeeds");
+            CHECK(objDst.count() == 1u && objDst.materials().size() == 2u && objDst.textureAssets().size() == 1u,
+                  "C-28 OBJ+MTL merge Redo restores entities, materials, and texture assets");
+            std::filesystem::remove_all(tmpDir, ec);
+
+            // 3. 3MF merge Undo/Redo (added materials)
+            SceneStore mfSrc;
+            std::vector<CanonicalMesh> mfSrcMeshes;
+            MaterialRecord m3m{};
+            m3m.name = "3mfTeal"; m3m.h = 180.0; m3m.s = 80.0; m3m.l = 50.0;
+            const u32 m3Id = mfSrc.addMaterial(m3m);
+            mfSrcMeshes.push_back(cubeM);
+            EntityCreateDesc m3d{};
+            m3d.name = "Part3mf"; m3d.kind = EntityKind::Mesh;
+            m3d.meshIndex = 0u; m3d.materialId = m3Id; m3d.localSphere = cubeM.sphere;
+            mfSrc.createEntity(m3d);
+            mfSrc.evaluateHierarchy(jobs);
+            std::vector<u8> mfMergeBytes;
+            CHECK(io::exportSceneTo3mfBytes(mfSrc, mfSrcMeshes, mfMergeBytes) && !mfMergeBytes.empty(),
+                  "C-28 3MF export with material succeeds");
+            SceneStore mfDst;
+            std::vector<CanonicalMesh> mfDstMeshes;
+            mfDst.addMaterial(MaterialRecord{.name = "Default"});
+            io::MeshImportResult mfRes{};
+            CHECK(io::import3mfBytes(mfMergeBytes, "Merged3mf", mfDst, mfDstMeshes, jobs, mfRes, true, 0.001, nullptr),
+                  "C-28 3MF merge succeeds");
+            CHECK(mfDst.count() == 1u && mfDst.materials().size() >= 2u,
+                  "C-28 3MF merge added entity and material");
+            CHECK(mfDst.undo(), "C-28 3MF merge Undo succeeds");
+            CHECK(mfDst.count() == 0u && mfDst.materials().size() == 1u,
+                  "C-28 3MF merge Undo reverts entities and materials");
+            CHECK(mfDst.redo(), "C-28 3MF merge Redo succeeds");
+            CHECK(mfDst.count() == 1u && mfDst.materials().size() >= 2u,
+                  "C-28 3MF merge Redo restores entities and materials");
+        }
     }
     std::printf("  Polygon/Spline tools & PLY/VTK/3MF/SVG/DXF I/O verified\n");
 }

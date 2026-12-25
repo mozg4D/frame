@@ -685,6 +685,7 @@ static bool import3mfBytesImpl(std::span<const u8> bytes, const std::string& nam
     }
 
     if (!merge) { scene.clear(); meshes.clear(); }
+    const size_t matsBefore = merge ? scene.materials().size() : 0u;
 
     std::vector<u32> createdMats;
     createdMats.reserve(parsed.materials.size());
@@ -758,6 +759,11 @@ static bool import3mfBytesImpl(std::span<const u8> bytes, const std::string& nam
 
     HistoryEntry mergeHist{};
     mergeHist.label = "Import 3MF";
+    if (merge) {
+        for (size_t mi = matsBefore; mi < scene.materials().size(); ++mi) {
+            mergeHist.ops.push_back(HistoryMaterialOp{static_cast<u32>(mi), true, MaterialRecord{}, scene.materials()[mi]});
+        }
+    }
     std::vector<std::pair<EntityId, Aabb3f>> meshBoundsList;
 
     if (meshObjCount == 1u) {
